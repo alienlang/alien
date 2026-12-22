@@ -1,0 +1,1978 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/vlm/bench_vlm_pure_aln.aln -- Standalone Dual-Arch (A100 sm_80 + Hopper sm_90a)
+;;; Pure-Alien VLM Engine, Gate N Parity, Gate Z Check, Paired ABBA Harness, and Scorecard Emitter.
+
+(import str :as s)
+(import sh :as sh)
+(import crypto :as cr)
+(import sjson :as sj)
+(import vlm_ptx_all :as va)
+(import vlm_ptx_bench_sm80 :as vb)
+(import vlm_ptx_sm90_ext :as ve)
+
+;; ---------------------------------------------------------------------------
+;; Direct CUDA Driver, cuBLASLt, POSIX IPC & Monotonic Clock FFI
+;; ---------------------------------------------------------------------------
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
+(extern-c c-log "log" ((x f64)) -> f64)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-dup2 "dup2" ((old i32) (new i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+(extern-c c-gz-arm "vlm_gate_z_arm" ((on i32)) -> void)
+(extern-c c-gz-counts "vlm_gate_z_counts" ((d c-ptr) (p c-ptr) (r c-ptr)) -> u64)
+
+(extern-c c-cu-init "cuInit" ((flags u32)) -> i32)
+(extern-c c-cu-drv-ver "cuDriverGetVersion" ((out c-ptr)) -> i32)
+(extern-c c-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+(extern-c c-cu-dev-name "cuDeviceGetName" ((buf c-ptr) (len i32) (dev i32)) -> i32)
+(extern-c c-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+(extern-c c-cu-dev-mem "cuDeviceTotalMem_v2" ((out c-ptr) (dev i32)) -> i32)
+(extern-c c-cu-pctx-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+(extern-c c-cu-pctx-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+(extern-c c-cu-ctx-set "cuCtxSetCurrent" ((ctx u64)) -> i32)
+(extern-c c-cu-st-new "cuStreamCreate" ((out c-ptr) (fl u32)) -> i32)
+(extern-c c-cu-st-sync "cuStreamSynchronize" ((st u64)) -> i32)
+(extern-c c-cu-st-del "cuStreamDestroy_v2" ((st u64)) -> i32)
+(extern-c c-cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+(extern-c c-cu-free "cuMemFree_v2" ((p u64)) -> i32)
+(extern-c c-cu-minfo "cuMemGetInfo_v2" ((f c-ptr) (t c-ptr)) -> i32)
+(extern-c c-cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (n u64)) -> i32)
+(extern-c c-cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (n u64)) -> i32)
+(extern-c c-cu-dtod "cuMemcpyDtoDAsync_v2" ((dst u64) (src u64) (n u64) (st u64)) -> i32)
+(extern-c c-cu-memset8 "cuMemsetD8_v2" ((dst u64) (v u32) (n u64)) -> i32)
+(extern-c c-cu-mload "cuModuleLoadDataEx" ((out c-ptr) (img c-str) (no u32) (o c-ptr) (v c-ptr)) -> i32)
+(extern-c c-cu-munload "cuModuleUnload" ((m u64)) -> i32)
+(extern-c c-cu-mfn "cuModuleGetFunction" ((out c-ptr) (m u64) (nm c-str)) -> i32)
+(extern-c c-cu-fset "cuFuncSetAttribute" ((fn u64) (attr i32) (v i32)) -> i32)
+(extern-c c-cu-fget "cuFuncGetAttribute" ((out c-ptr) (attr i32) (fn u64)) -> i32)
+(extern-c c-cu-launch "cuLaunchKernel"
+          ((fn u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32)
+           (smem u32) (st u64) (ps c-ptr) (ex c-ptr)) -> i32)
+(extern-c c-cu-tmap-2d "cuTensorMapEncodeTiled"
+          ((tmap c-ptr) (dt i32) (rk u32) (ga u64) (gd c-ptr) (gs c-ptr)
+           (bd c-ptr) (es c-ptr) (inter i32) (swiz i32) (l2 i32) (oob i32)) -> i32)
+(extern-c c-cu-gbeg "cuStreamBeginCapture_v2" ((st u64) (mode i32)) -> i32)
+(extern-c c-cu-gend "cuStreamEndCapture" ((st u64) (out c-ptr)) -> i32)
+(extern-c c-cu-ginst "cuGraphInstantiateWithFlags" ((out c-ptr) (g u64) (fl u64)) -> i32)
+(extern-c c-cu-gup "cuGraphUpload" ((ge u64) (st u64)) -> i32)
+(extern-c c-cu-grun "cuGraphLaunch" ((ge u64) (st u64)) -> i32)
+(extern-c c-cu-gedel "cuGraphExecDestroy" ((ge u64)) -> i32)
+(extern-c c-cu-gdel "cuGraphDestroy" ((g u64)) -> i32)
+
+(extern-c c-lt-ver "cublasLtGetVersion" () -> u64)
+(extern-c c-lt-new "cublasLtCreate" ((out c-ptr)) -> i32)
+(extern-c c-lt-del "cublasLtDestroy" ((h u64)) -> i32)
+(extern-c c-lt-dnew "cublasLtMatmulDescCreate" ((out c-ptr) (ct i32) (st i32)) -> i32)
+(extern-c c-lt-ddel "cublasLtMatmulDescDestroy" ((d u64)) -> i32)
+(extern-c c-lt-dset "cublasLtMatmulDescSetAttribute" ((d u64) (a i32) (b c-ptr) (sz u64)) -> i32)
+(extern-c c-lt-lnew "cublasLtMatrixLayoutCreate" ((out c-ptr) (dt i32) (r u64) (c u64) (ld i64)) -> i32)
+(extern-c c-lt-ldel "cublasLtMatrixLayoutDestroy" ((l u64)) -> i32)
+(extern-c c-lt-pnew "cublasLtMatmulPreferenceCreate" ((out c-ptr)) -> i32)
+(extern-c c-lt-pdel "cublasLtMatmulPreferenceDestroy" ((p u64)) -> i32)
+(extern-c c-lt-pset "cublasLtMatmulPreferenceSetAttribute" ((p u64) (a i32) (b c-ptr) (sz u64)) -> i32)
+(extern-c c-lt-heur "cublasLtMatmulAlgoGetHeuristic"
+          ((h u64) (op u64) (ad u64) (bd u64) (cd u64) (dd u64) (pr u64) (req i32) (res c-ptr) (ret c-ptr)) -> i32)
+(extern-c c-lt-mm "cublasLtMatmul"
+          ((h u64) (op u64) (al c-ptr) (a u64) (ad u64) (b u64) (bd u64)
+           (be c-ptr) (c u64) (cd u64) (d u64) (dd u64) (algo c-ptr) (ws u64) (wssz u64) (st u64)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Core structs
+;; ---------------------------------------------------------------------------
+(struct Eng (dev i64) (ctx i64) (st i64) (cc-maj i64) (cc-min i64) (sm-cnt i64) (bus-w i64)
+            (drv-ver i64) (lt-ver i64) (tot-vram i64) (gpu-name str)
+            (m80 i64) (mb80 i64) (m90 i64) (me90 i64) (is-hopper bool)
+            (lt-h i64) (lt-op-tn i64) (lt-op-bias i64) (lt-op-gelu i64) (lt-ws i64) (lt-cache i64) (lt-ab i64)
+            (sc i64) (kargs i64) (kptrs i64) (tmaps i64) (d-l2 i64) (d-l2w i64)
+            (alloc-stats i64) (ptx-manifest-sha str) (fns (map str i64)))
+
+(struct Worker (pid i64) (wfd i64) (rfd i64) (rbuf i64))
+
+(struct QwenW (d-slab i64) (slab-bytes i64) (patch-w i64) (vit-base i64) (vit-stride i64)
+              (m-ln i64) (m-fc1-w i64) (m-fc1-b i64) (m-fc2-w i64) (m-fc2-b i64)
+              (embed i64) (fnorm i64) (lm-head i64) (llm-base i64) (llm-stride i64)
+              (fp8-slab i64) (fp8-llm-base i64) (fp8-llm-stride i64) (fp8-lm-w i64) (fp8-lm-s i64))
+
+(struct SiglipW (d-slab i64) (slab-bytes i64) (patch-w i64) (patch-b i64) (pos-emb i64)
+                (post-ln-w i64) (post-ln-b i64) (probe i64)
+                (mq-w i64) (mq-b i64) (mk-w i64) (mk-b i64) (mv-w i64) (mv-b i64)
+                (mo-w i64) (mo-b i64) (mln-w i64) (mln-b i64)
+                (mf1-w i64) (mf1-b i64) (mf2-w i64) (mf2-b i64)
+                (l-base i64) (l-stride i64))
+
+(struct QwenWork (d-act i64) (d-kv i64) (d-ctrl i64) (d-rgb i64) (d-ids i64) (d-vis-pairs i64)
+                 (d-perm i64) (d-invm i64) (d-pos-hw i64) (d-rope2d i64) (d-cu-win i64) (d-cu-full i64)
+                 (d-pos3d i64) (d-cos3d i64) (d-sin3d i64) (d-cu-llm i64)
+                 (d-bv i64) (d-bi i64) (d-bnf i64) (d-ot i64) (d-ptok i64) (d-nf i64)
+                 (H i64) (W i64) (ni i64) (n-patches i64) (n-vis i64) (n-wins i64) (seq-len i64) (max-pos i64)
+                 (ge-bf16 i64) (cg-bf16 i64) (ge-fp8 i64) (cg-fp8 i64))
+
+;; ---------------------------------------------------------------------------
+;; Basic low-level helpers
+;; ---------------------------------------------------------------------------
+(def- cu-ok! ((who str) (rc i64)) -> i64
+  (if (fx= rc 0) 0 (error (cat "CUDA FAIL [" who "]: rc=" (str rc)))))
+
+(def- assert! ((who str) (ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "FAIL [" who "]: " msg))))
+
+(def- has-flag ((args (list str)) (f str)) -> bool
+  (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag (cdr args) f))))
+
+(def- flag-val ((args (list str)) (pfx str) (defv str)) -> str
+  (cond ((null args) defv)
+        ((s/starts-with (car args) pfx) (sub (car args) (len pfx) (len (car args))))
+        (t (flag-val (cdr args) pfx defv))))
+
+(def- mono-ns ((sc i64)) -> i64 !ffi
+  (progn (c-clock 1 sc)
+         (fx+ (fx* (ffi-read-i64 sc 0) 1000000000) (ffi-read-i64 sc 8))))
+
+(def- align256 ((n i64)) -> i64 (fxand (fx+ n 255) -256))
+(def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+(def- list->vec-f64-go ((xs (list f64)) (v (vec f64))) -> (vec f64)
+  (if (null xs) v (list->vec-f64-go (cdr xs) (vec-push v (car xs)))))
+(def- list->vec-f64 ((xs (list f64))) -> (vec f64) (list->vec-f64-go xs (vec)))
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+(def- bf16->f64 ((h i64)) -> f64 (f32-bits->f64 (fxshl (fxand h 65535) 16)))
+
+(def- read-cstr-go ((p i64) (i i64) (sb any)) -> str !ffi
+  (let ((b (ffi-read-u8 p i)))
+    (if (or (fx= b 0) (fx>= i 127)) (strbuf-to-str sb)
+      (read-cstr-go p (fx+ i 1) (strbuf-push-byte! sb b)))))
+
+(def- read-cstr ((p i64)) -> str !ffi (read-cstr-go p 0 (strbuf-new 64)))
+
+;; Records the lowest observed device-wide free VRAM via cuMemGetInfo_v2 for concurrent peak tracking.
+(def- record-min-free! ((e Eng)) -> i64 !ffi
+  (let* ((sc (eng-sc e)) (as (eng-alloc-stats e))
+         (_ (cu-ok! "minfo" (c-cu-minfo sc (fx+ sc 8))))
+         (fr (ffi-read-i64 sc 0)) (minf (ffi-read-i64 as 16)))
+    (if (or (fx= minf 0) (fx< fr minf)) (ffi-write-i64 as 16 fr) 0) fr))
+
+(def- tracked-alloc ((e Eng) (bytes i64)) -> i64 !ffi
+  (let* ((sc (eng-sc e)) (as (eng-alloc-stats e))
+         (_ (cu-ok! "cuMemAlloc" (c-cu-alloc sc bytes)))
+         (ptr (ffi-read-i64 sc 0))
+         (cur (fx+ (ffi-read-i64 as 0) bytes))
+         (pk (ffi-read-i64 as 8)))
+    (ffi-write-i64 as 0 cur)
+    (if (fx> cur pk) (ffi-write-i64 as 8 cur) 0)
+    (record-min-free! e)
+    ptr))
+
+(def- tracked-free ((e Eng) (ptr i64) (bytes i64)) -> i64 !ffi
+  (if (fx= ptr 0) 0
+    (let* ((as (eng-alloc-stats e)) (cur (fx- (ffi-read-i64 as 0) bytes)))
+      (ffi-write-i64 as 0 (if (fx< cur 0) 0 cur))
+      (c-cu-free ptr) 0)))
+
+(def- kfn ((e Eng) (nm str)) -> i64 (get (eng-fns e) nm))
+
+(def- arg-u64! ((e Eng) (idx i64) (v i64)) -> i64 !ffi
+  (let ((sl (fx+ (eng-kargs e) (fx* idx 128))))
+    (ffi-write-i64 sl 0 v) (ffi-write-i64 (eng-kptrs e) (fx* idx 8) sl) 0))
+
+(def- arg-u32! ((e Eng) (idx i64) (v i64)) -> i64 !ffi
+  (let ((sl (fx+ (eng-kargs e) (fx* idx 128))))
+    (ffi-write-i32 sl 0 v) (ffi-write-i64 (eng-kptrs e) (fx* idx 8) sl) 0))
+
+(def- arg-f32! ((e Eng) (idx i64) (v f64)) -> i64 !ffi
+  (arg-u32! e idx (f64->f32-bits v)))
+
+(def- arg-ptr! ((e Eng) (idx i64) (p i64)) -> i64 !ffi
+  (progn (ffi-write-i64 (eng-kptrs e) (fx* idx 8) p) 0))
+
+(def- krun! ((e Eng) (nm str) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64)) -> i64 !ffi
+  (let ((fn (kfn e nm)))
+    (if (fx> smem 49152) (cu-ok! "fset" (c-cu-fset fn 8 smem)) 0)
+    (cu-ok! (cat "launch:" nm) (c-cu-launch fn gx gy gz bx by bz smem (eng-st e) (eng-kptrs e) 0))))
+
+(def- ksync! ((e Eng)) -> i64 !ffi (cu-ok! "sync" (c-cu-st-sync (eng-st e))))
+
+(def- encode-tmap-2d! ((tp i64) (ga i64) (cols i64) (rows i64) (bc i64) (br i64) (swiz i64)) -> i64 !ffi
+  (let* ((_ (assert! "tmap_align64" (fx= (fxand tp 63) 0) "CUtensorMap must be 64B aligned"))
+         (gd (c-malloc 16)) (gs (c-malloc 8)) (bd (c-malloc 8)) (es (c-malloc 8)))
+    (ffi-write-i64 gd 0 cols) (ffi-write-i64 gd 8 rows) (ffi-write-i64 gs 0 (fx* cols 2))
+    (ffi-write-i32 bd 0 bc) (ffi-write-i32 bd 4 br) (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 1)
+    (let ((rc (c-cu-tmap-2d tp 9 2 ga gd gs bd es 0 swiz 0 0)))
+      (c-free gd) (c-free gs) (c-free bd) (c-free es) (cu-ok! "tmap" rc))))
+
+;; ---------------------------------------------------------------------------
+;; Pre-cached cuBLASLt BF16 GEMM (C[M,N] = A[M,K] @ B[N,K]^T + optional bias/res)
+;; O(1) 512-slot open-addressing hash table: 96B/slot (0:M,4:N,8:K,12:epi,16:res,20:valid,24..87:algo)
+;; ---------------------------------------------------------------------------
+(def- lt-hash-slot ((m i64) (n i64) (k i64) (epi i64) (ares i64)) -> i64
+  (let ((h (fx+ (fx* m 1000003) (fx+ (fx* n 9176) (fx+ (fx* k 31) (fx+ (fx* epi 7) ares))))))
+    (fxand (fxxor h (fxshr h 9)) 511)))
+
+(def- lt-find-probe ((base i64) (idx i64) (probes i64) (m i64) (n i64) (k i64) (epi i64) (ares i64)) -> i64 !ffi
+  (if (fx>= probes 512) 0
+    (let ((sl (fx+ base (fx* idx 96))))
+      (cond
+        ((fx= (ffi-read-i32 sl 20) 0) 0)
+        ((and (fx= (ffi-read-i32 sl 0) m) (fx= (ffi-read-i32 sl 4) n)
+              (fx= (ffi-read-i32 sl 8) k) (fx= (ffi-read-i32 sl 12) epi)
+              (fx= (ffi-read-i32 sl 16) ares))
+         (fx+ sl 24))
+        (t (lt-find-probe base (fxand (fx+ idx 1) 511) (fx+ probes 1) m n k epi ares))))))
+
+(def- lt-find-slot ((base i64) (m i64) (n i64) (k i64) (epi i64) (ares i64)) -> i64 !ffi
+  (lt-find-probe base (lt-hash-slot m n k epi ares) 0 m n k epi ares))
+
+(def- lt-store-probe ((base i64) (idx i64) (probes i64) (m i64) (n i64) (k i64) (epi i64) (ares i64) (algo i64)) -> i64 !ffi
+  (if (fx>= probes 512) (error "lt-cache full (>512 shapes)")
+    (let ((sl (fx+ base (fx* idx 96))))
+      (if (fx= (ffi-read-i32 sl 20) 0)
+        (progn
+          (ffi-write-i32 sl 0 m) (ffi-write-i32 sl 4 n) (ffi-write-i32 sl 8 k)
+          (ffi-write-i32 sl 12 epi) (ffi-write-i32 sl 16 ares)
+          (c-memcpy (fx+ sl 24) algo 64) (ffi-write-i32 sl 20 1) (fx+ sl 24))
+        (lt-store-probe base (fxand (fx+ idx 1) 511) (fx+ probes 1) m n k epi ares algo)))))
+
+(def- lt-store-slot ((base i64) (m i64) (n i64) (k i64) (epi i64) (ares i64) (algo i64)) -> i64 !ffi
+  (lt-store-probe base (lt-hash-slot m n k epi ares) 0 m n k epi ares algo))
+
+;; Benchmarks up to ret candidate cuBLASLt heuristic algos (during warmup cache miss) and returns best idx.
+(def- lt-bench-reps ((h i64) (op i64) (ab i64) (pb i64) (la i64) (pa i64) (lb i64) (pc i64) (lc i64)
+                     (algo i64) (ws i64) (st i64) (r i64)) -> i64 !ffi
+  (if (fx<= r 0) 0
+    (progn
+      (c-lt-mm h op ab pb la pa lb (fx+ ab 4) pc lc pc lc algo ws 67108864 st)
+      (lt-bench-reps h op ab pb la pa lb pc lc algo ws st (fx- r 1)))))
+
+(def- lt-pick-best ((e Eng) (op i64) (la i64) (lb i64) (lc i64) (pa i64) (pb i64) (pc i64)
+                    (res i64) (ret i64) (c i64) (best i64) (best-ns i64)) -> i64 !ffi
+  (if (fx>= c ret) best
+    (let* ((ent (fx+ res (fx* c 96)))
+           (st-c (ffi-read-i32 ent 72)))
+      (if (not (fx= st-c 0))
+        (lt-pick-best e op la lb lc pa pb pc res ret (fx+ c 1) best best-ns)
+        (let* ((ab (eng-lt-ab e))
+               (_ (ffi-write-f32 ab 0 1.0)) (_ (ffi-write-f32 ab 4 0.0))
+               (rc0 (c-lt-mm (eng-lt-h e) op ab pb la pa lb (fx+ ab 4) pc lc pc lc ent (eng-lt-ws e) 67108864 (eng-st e))))
+          (if (not (fx= rc0 0))
+            (lt-pick-best e op la lb lc pa pb pc res ret (fx+ c 1) best best-ns)
+            (progn
+              (ksync! e)
+              (let* ((t0 (mono-ns (eng-sc e)))
+                     (_ (lt-bench-reps (eng-lt-h e) op ab pb la pa lb pc lc ent (eng-lt-ws e) (eng-st e) 3))
+                     (_ (ksync! e))
+                     (dt (fx- (mono-ns (eng-sc e)) t0)))
+                (if (fx< dt best-ns)
+                  (lt-pick-best e op la lb lc pa pb pc res ret (fx+ c 1) c dt)
+                  (lt-pick-best e op la lb lc pa pb pc res ret (fx+ c 1) best best-ns))))))))))
+
+(def- lt-gemm-ex! ((e Eng) (pa i64) (pb i64) (bias i64) (pc i64) (m i64) (n i64) (k i64) (epi i64) (ares i64)) -> i64 !ffi
+  (let* ((op (cond ((fx= epi 2) (eng-lt-op-gelu e)) ((fx= epi 1) (eng-lt-op-bias e)) (t (eng-lt-op-tn e))))
+         (sc (eng-sc e)) (ab (eng-lt-ab e))
+         (_ (if (and (fx> epi 0) (not (fx= bias 0))) (progn (ffi-write-i64 sc 0 bias) (cu-ok! "lt_bias" (c-lt-dset op 8 sc 8))) 0))
+         (_ (cu-ok! "la" (c-lt-lnew sc 14 k n k))) (la (ffi-read-i64 sc 0))
+         (_ (cu-ok! "lb" (c-lt-lnew sc 14 k m k))) (lb (ffi-read-i64 sc 0))
+         (_ (cu-ok! "lc" (c-lt-lnew sc 14 n m n))) (lc (ffi-read-i64 sc 0))
+         (hit (lt-find-slot (eng-lt-cache e) m n k epi ares))
+         (algo (if (not (fx= hit 0)) hit
+                 (let* ((_ (cu-ok! "pnew" (c-lt-pnew sc))) (pr (ffi-read-i64 sc 0))
+                        (_ (ffi-write-i64 sc 0 67108864))
+                        (_ (cu-ok! "pset" (c-lt-pset pr 1 sc 8)))
+                        (res (c-calloc 16 96))
+                        (_ (cu-ok! "heur" (c-lt-heur (eng-lt-h e) op la lb lc lc pr 16 res sc)))
+                        (ret (ffi-read-i32 sc 0))
+                        (_ (assert! "lt_heur" (fx> ret 0) (cat "0 algos for " (str m) "x" (str n) "x" (str k))))
+                        (bi (if (and (fx> ret 1) (fx>= m 512))
+                              (lt-pick-best e op la lb lc pa pb (if (fx= ares 0) pc (eng-d-l2 e)) res ret 0 0 1000000000000) 0))
+                        (saved (lt-store-slot (eng-lt-cache e) m n k epi ares (fx+ res (fx* bi 96)))))
+                   (c-lt-pdel pr) (c-free res) saved))))
+    (ffi-write-f32 ab 0 1.0)
+    (ffi-write-f32 ab 4 (if (fx= ares 0) 0.0 1.0))
+    (cu-ok! "lt_mm" (c-lt-mm (eng-lt-h e) op ab pb la pa lb (fx+ ab 4) pc lc pc lc algo (eng-lt-ws e) 67108864 (eng-st e)))
+    (c-lt-ldel lc) (c-lt-ldel lb) (c-lt-ldel la) 0))
+
+(def- lt-gemm! ((e Eng) (pa i64) (pb i64) (bias i64) (pc i64) (m i64) (n i64) (k i64) (ares i64)) -> i64 !ffi
+  (lt-gemm-ex! e pa pb bias pc m n k (if (fx= bias 0) 0 1) ares))
+
+;; ---------------------------------------------------------------------------
+;; Engine initialization & PTX module loading with length-framed SHA-256 manifest
+;; ---------------------------------------------------------------------------
+(def- load-fns-loop ((sc i64) (m i64) (names (list str)) (acc (map str i64))) -> (map str i64) !ffi
+  (if (null names) acc
+    (let* ((nm (car names)) (_ (cu-ok! (cat "mfn:" nm) (c-cu-mfn sc m nm))))
+      (load-fns-loop sc m (cdr names) (put acc nm (ffi-read-i64 sc 0))))))
+
+;; Enforces explicit A100 / H100 HBM3 SKU eligibility profile before module load (Section 1: >=75 GiB, exact bus).
+(def- sku-allowed-p ((profile str) (name str) (cc-maj i64) (cc-min i64) (bus-w i64) (tot-mem i64)) -> bool
+  (let ((mem-ok (fx>= tot-mem 80530636800)))
+    (cond
+      ((equal profile "a100")
+       (and (fx= cc-maj 8) (fx= cc-min 0) (fx= bus-w 5120) mem-ok
+            (or (equal name "NVIDIA A100-SXM4-80GB") (equal name "NVIDIA PG509-210"))))
+      ((equal profile "h100")
+       (and (fx= cc-maj 9) (fx= cc-min 0) (or (fx= bus-w 5120) (fx= bus-w 6144)) mem-ok
+            (or (equal name "NVIDIA H100 80GB HBM3") (equal name "NVIDIA H100 SXM5 80GB")
+                (equal name "NVIDIA H100 95GB HBM3") (equal name "NVIDIA H100"))))
+      (t nil))))
+
+(def- fill-l2-pattern! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 p (fx* i 4) (fxand (fx* i 2654435761) 4294967295))
+           (fill-l2-pattern! p (fx+ i 1) n))))
+
+;; Verifies Hopper JIT PAG-2 register bounds (144..168) and zero local spill bytes.
+(def- check-hopper-jit-attrs! ((sc i64) (fns (map str i64))) -> i64 !ffi
+  (let* ((f128 (get fns "k_vlm_sm90_fa3_d128_3s"))
+         (f80f (get fns "k_vlm_sm90_fa3_d80_full"))
+         (f80w (get fns "k_vlm_sm90_fa3_d80_win"))
+         (_ (cu-ok! "r128" (c-cu-fget sc 4 f128))) (r128 (ffi-read-i32 sc 0))
+         (_ (cu-ok! "l128" (c-cu-fget sc 3 f128))) (l128 (ffi-read-i32 sc 0))
+         (_ (assert! "jit_pag2_d128" (and (fx>= r128 144) (fx<= r128 168) (fx= l128 0)) (cat "R=" (str r128) " L=" (str l128))))
+         (_ (cu-ok! "r80f" (c-cu-fget sc 4 f80f))) (r80f (ffi-read-i32 sc 0))
+         (_ (cu-ok! "l80f" (c-cu-fget sc 3 f80f))) (l80f (ffi-read-i32 sc 0))
+         (_ (assert! "jit_pag2_d80f" (and (fx>= r80f 144) (fx<= r80f 168) (fx= l80f 0)) (cat "R=" (str r80f) " L=" (str l80f))))
+         (_ (cu-ok! "r80w" (c-cu-fget sc 4 f80w))) (r80w (ffi-read-i32 sc 0))
+         (_ (cu-ok! "l80w" (c-cu-fget sc 3 f80w))) (l80w (ffi-read-i32 sc 0)))
+    (assert! "jit_pag2_d80w" (and (fx<= r80w 255) (fx= l80w 0)) (cat "R=" (str r80w) " L=" (str l80w)))))
+
+(def- init-engine ((req-arch str)) -> Eng (!io !fs !ffi)
+  (let* ((_ (cu-ok! "cuInit" (c-cu-init 0)))
+         (sc (c-calloc 1 512)) (kargs (c-calloc 16 128)) (kptrs (c-calloc 16 8))
+         ;; 64-byte aligned CUtensorMap array (4 x 128 B = 512 B + 64 B alignment slack)
+         (tmaps-raw (c-calloc 1 576)) (tmaps (fxand (fx+ tmaps-raw 63) -64))
+         (nbuf (c-calloc 1 128)) (astats (c-calloc 4 8))
+         (_ (cu-ok! "dver" (c-cu-drv-ver sc))) (drv-ver (ffi-read-i32 sc 0))
+         (_ (cu-ok! "dget" (c-cu-dev-get sc 0))) (dev (ffi-read-i32 sc 0))
+         (_ (cu-ok! "dname" (c-cu-dev-name nbuf 128 dev))) (gname (read-cstr nbuf))
+         (_ (cu-ok! "ccmaj" (c-cu-dev-attr sc 75 dev))) (cc-maj (ffi-read-i32 sc 0))
+         (_ (cu-ok! "ccmin" (c-cu-dev-attr sc 76 dev))) (cc-min (ffi-read-i32 sc 0))
+         (_ (cu-ok! "smcnt" (c-cu-dev-attr sc 16 dev))) (sm-cnt (ffi-read-i32 sc 0))
+         (_ (cu-ok! "busw" (c-cu-dev-attr sc 37 dev))) (bus-w (ffi-read-i32 sc 0))
+         (_ (cu-ok! "tmem" (c-cu-dev-mem sc dev))) (tot-vram (ffi-read-i64 sc 0))
+         (is-h (and (fx= cc-maj 9) (fx= cc-min 0)))
+         (_ (if (and (not (equal req-arch "")) (not (equal req-arch "sm_80")) (not (equal req-arch "sm_90a")))
+              (error (cat "Unsupported --require-arch=" req-arch " (expected sm_80 or sm_90a)")) 0))
+         (_ (if (equal req-arch "sm_80")
+              (assert! "sku_a100" (sku-allowed-p "a100" gname cc-maj cc-min bus-w tot-vram)
+                       (cat "Ineligible A100 SKU: " gname " cc=" (str cc-maj) "." (str cc-min) " bus=" (str bus-w) " mem=" (str tot-vram))) 0))
+         (_ (if (equal req-arch "sm_90a")
+              (assert! "sku_h100" (sku-allowed-p "h100" gname cc-maj cc-min bus-w tot-vram)
+                       (cat "Ineligible H100 SKU: " gname " cc=" (str cc-maj) "." (str cc-min) " bus=" (str bus-w) " mem=" (str tot-vram))) 0))
+         (_ (if (and (equal req-arch "") (not (or (sku-allowed-p "a100" gname cc-maj cc-min bus-w tot-vram)
+                                                  (sku-allowed-p "h100" gname cc-maj cc-min bus-w tot-vram))))
+              (error (cat "Ineligible GPU SKU: " gname " cc=" (str cc-maj) "." (str cc-min) " bus=" (str bus-w) " mem=" (str tot-vram))) 0))
+         (_ (cu-ok! "pctx" (c-cu-pctx-ret sc dev))) (ctx (ffi-read-i64 sc 0))
+         (_ (cu-ok! "cset" (c-cu-ctx-set ctx)))
+         (_ (cu-ok! "stnew" (c-cu-st-new sc 0))) (st (ffi-read-i64 sc 0))
+         ;; Load PTX bundles in canonical (target, name) order and compute framed manifest SHA-256
+         (p80 (va/vlm-sm80-ptx-str)) (pb80 (vb/vlm-bench-sm80-ptx-str))
+         (p90 (if is-h (va/vlm-sm90-ptx-str) "")) (pe90 (if is-h (ve/vlm-sm90-ext-ptx-str) ""))
+         (_ (cu-ok! "m80" (c-cu-mload sc p80 0 0 0))) (m80 (ffi-read-i64 sc 0))
+         (_ (cu-ok! "mb80" (c-cu-mload sc pb80 0 0 0))) (mb80 (ffi-read-i64 sc 0))
+         (m90 (if is-h (progn (cu-ok! "m90" (c-cu-mload sc p90 0 0 0)) (ffi-read-i64 sc 0)) 0))
+         (me90 (if is-h (progn (cu-ok! "me90" (c-cu-mload sc pe90 0 0 0)) (ffi-read-i64 sc 0)) 0))
+         (man-str (cat "sm_80|vlm_sm80|38|" (str (len p80)) "|" (cr/sha256-hex p80) "\n"
+                       "sm_80|vlm_bench_sm80|15|" (str (len pb80)) "|" (cr/sha256-hex pb80) "\n"
+                       (if is-h (cat "sm_90a|vlm_sm90|3|" (str (len p90)) "|" (cr/sha256-hex p90) "\n"
+                                     "sm_90a|vlm_sm90_ext|4|" (str (len pe90)) "|" (cr/sha256-hex pe90) "\n") "")))
+         (man-sha (cr/sha256-hex man-str))
+         (f0 (load-fns-loop sc m80
+               (list "k_vlm_rmsnorm" "k_vlm_layernorm" "k_vlm_add_bias_res" "k_vlm_add_bias_inplace"
+                     "k_vlm_swiglu" "k_vlm_gelu_inplace" "k_vlm_vit_qkv_rope2d" "k_vlm_unpermute_to_persist"
+                     "k_vlm_embed_gather" "k_vlm_vis_scatter" "k_vlm_flash_varlen_bf16_d80"
+                     "k_vlm_flash_varlen_bf16_d128" "k_vlm_flash_siglip_direct_bf16"
+                     "k_vlm_siglip_add_bias_pos" "k_vlm_siglip_map_proj_q" "k_vlm_siglip_map_attn"
+                     "k_vlm_decode_gemv_bf16" "k_vlm_decode_gemv_res_bf16" "k_vlm_decode_gu_swiglu_bf16")
+               (make-map)))
+         (f1 (load-fns-loop sc mb80
+               (list "k_vlm_bench_init_bf16_2d" "k_vlm_bench_init_rgb8"
+                     "k_vlm_bench_qwen_patchify_pad" "k_vlm_bench_siglip_patchify_pad"
+                     "k_vlm_bench_siglip_qkv_pad80" "k_vlm_bench_rmsnorm_res"
+                     "k_vlm_bench_vit_swiglu_pad" "k_vlm_bench_l2_stabilize"
+                     "k_vlm_bench_prefill_rope3d_kv" "k_vlm_bench_decode_embed"
+                     "k_vlm_bench_decode_rope3d_kv" "k_vlm_bench_paged_gqa_split"
+                     "k_vlm_bench_paged_gqa_merge" "k_vlm_bench_greedy_stage1"
+                     "k_vlm_bench_greedy_stage2_commit") f0))
+         (f2 (if is-h (load-fns-loop sc m90 (list "k_vlm_bf16_to_fp8_rowwise" "k_vlm_decode_gemv_fp8") f1) f1))
+         (fns (if is-h (load-fns-loop sc me90
+                         (list "k_vlm_sm90_fa3_d128_3s" "k_vlm_sm90_fa3_d80_full"
+                               "k_vlm_sm90_fa3_d80_win" "k_vlm_sm90_decode_swiglu_fp8") f2) f2))
+         (_ (if is-h (check-hopper-jit-attrs! sc fns) 0))
+         ;; Init cuBLASLt handle + TN, BIAS, and GELU_BIAS matmul descriptors
+         (lt-ver (c-lt-ver))
+         (_ (cu-ok! "ltnew" (c-lt-new sc))) (lt-h (ffi-read-i64 sc 0))
+         (_ (cu-ok! "op0" (c-lt-dnew sc 68 0))) (op-tn (ffi-read-i64 sc 0))
+         (_ (ffi-write-i32 sc 0 1)) (_ (cu-ok! "ta0" (c-lt-dset op-tn 3 sc 4)))
+         (_ (cu-ok! "op1" (c-lt-dnew sc 68 0))) (op-bias (ffi-read-i64 sc 0))
+         (_ (ffi-write-i32 sc 0 1)) (_ (cu-ok! "ta1" (c-lt-dset op-bias 3 sc 4)))
+         (_ (ffi-write-i32 sc 0 0)) (_ (cu-ok! "tb1" (c-lt-dset op-bias 4 sc 4)))
+         (_ (ffi-write-i32 sc 0 4)) (_ (cu-ok! "ep1" (c-lt-dset op-bias 7 sc 4)))
+         (_ (ffi-write-i32 sc 0 14)) (_ (cu-ok! "bdt1" (c-lt-dset op-bias 26 sc 4)))
+         (_ (cu-ok! "op2" (c-lt-dnew sc 68 0))) (op-gelu (ffi-read-i64 sc 0))
+         (_ (ffi-write-i32 sc 0 1)) (_ (cu-ok! "ta2" (c-lt-dset op-gelu 3 sc 4)))
+         (_ (ffi-write-i32 sc 0 0)) (_ (cu-ok! "tb2" (c-lt-dset op-gelu 4 sc 4)))
+         (_ (ffi-write-i32 sc 0 36)) (_ (cu-ok! "ep2" (c-lt-dset op-gelu 7 sc 4)))
+         (_ (ffi-write-i32 sc 0 14)) (_ (cu-ok! "bdt2" (c-lt-dset op-gelu 26 sc 4)))
+         (lt-cache (c-calloc 512 96)) (lt-ab (c-calloc 1 16))
+         (e0 (make-eng dev ctx st cc-maj cc-min sm-cnt bus-w drv-ver lt-ver tot-vram gname
+                       m80 mb80 m90 me90 is-h lt-h op-tn op-bias op-gelu 0 lt-cache lt-ab
+                       sc kargs kptrs tmaps 0 0 astats man-sha fns))
+         (lt-ws (tracked-alloc e0 67108864))
+         (d-l2 (tracked-alloc e0 268435456))
+         (d-l2w (tracked-alloc e0 256))
+         (hl2 (c-malloc 268435456)))
+    (fill-l2-pattern! hl2 0 67108864)
+    (cu-ok! "htod_l2" (c-cu-htod d-l2 hl2 268435456))
+    (c-free hl2) (c-free nbuf)
+    (make-eng dev ctx st cc-maj cc-min sm-cnt bus-w drv-ver lt-ver tot-vram gname
+              m80 mb80 m90 me90 is-h lt-h op-tn op-bias op-gelu lt-ws lt-cache lt-ab
+              sc kargs kptrs tmaps d-l2 d-l2w astats man-sha fns)))
+
+;; ---------------------------------------------------------------------------
+;; Persistent PyTorch Worker IPC over POSIX pipes
+;; ---------------------------------------------------------------------------
+(def- write-all-fd ((fd i64) (buf i64) (off i64) (rem i64)) -> i64 !ffi
+  (if (fx<= rem 0) 0
+    (let ((n (c-write fd (fx+ buf off) rem)))
+      (if (fx<= n 0) (error "IPC write failed") (write-all-fd fd buf (fx+ off n) (fx- rem n))))))
+
+(def- copy-str-buf ((buf i64) (st str) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 buf i (at st i)) (copy-str-buf buf st (fx+ i 1) n))))
+
+(def- ipc-send-line ((w Worker) (line str)) -> i64 !ffi
+  (let* ((msg (cat line "\n")) (n (len msg)) (buf (c-malloc n)))
+    (copy-str-buf buf msg 0 n)
+    (write-all-fd (worker-wfd w) buf 0 n)
+    (c-free buf) 0))
+
+;; Buffered 4096-byte POSIX pipe line reader (rbuf[0..4095]=data, rbuf+4096=pos, rbuf+4104=end).
+(def- ipc-read-line-go ((fd i64) (rb i64) (sb any)) -> str !ffi
+  (let ((pos (ffi-read-i64 rb 4096)) (end (ffi-read-i64 rb 4104)))
+    (if (fx< pos end)
+      (let ((ch (ffi-read-u8 rb pos)))
+        (ffi-write-i64 rb 4096 (fx+ pos 1))
+        (if (fx= ch 10) (strbuf-to-str sb)
+          (ipc-read-line-go fd rb (strbuf-push-byte! sb ch))))
+      (let ((n (c-read fd rb 4096)))
+        (if (fx<= n 0) (strbuf-to-str sb)
+          (progn (ffi-write-i64 rb 4096 0) (ffi-write-i64 rb 4104 n)
+                 (ipc-read-line-go fd rb sb)))))))
+
+(def- ipc-rpc ((w Worker) (req-map any)) -> any !ffi
+  (progn
+    (ipc-send-line w (sj/encode req-map))
+    (let* ((ln (ipc-read-line-go (worker-rfd w) (worker-rbuf w) (strbuf-new 256)))
+           (dec (sj/decode ln)))
+      (if (and (pairp dec) (eq (car dec) 'ok)) (cdr dec)
+        (error (cat "IPC JSON decode failed: " ln))))))
+
+(def- str->cstr ((s0 str)) -> i64 !ffi
+  (let* ((n (len s0)) (p (c-malloc (fx+ n 1))))
+    (copy-str-buf p s0 0 n) (ffi-write-u8 p n 0) p))
+
+(def- spawn-worker ((pt-cmd str) (pt-worker str) (use-b-flag bool)) -> Worker !ffi
+  (let* ((p2c (c-malloc 8)) (c2p (c-malloc 8))
+         (_ (assert! "pipe1" (fx= (c-pipe p2c) 0) "pipe p2c"))
+         (_ (assert! "pipe2" (fx= (c-pipe c2p) 0) "pipe c2p"))
+         (p2c-r (ffi-read-i32 p2c 0)) (p2c-w (ffi-read-i32 p2c 4))
+         (c2p-r (ffi-read-i32 c2p 0)) (c2p-w (ffi-read-i32 c2p 4))
+         (pid (c-fork)))
+    (c-free p2c) (c-free c2p)
+    (if (fx= pid 0)
+      (progn
+        (c-dup2 p2c-r 0) (c-dup2 c2p-w 1)
+        (c-close p2c-r) (c-close p2c-w) (c-close c2p-r) (c-close c2p-w)
+        (let ((argv (c-calloc 4 8)))
+          (ffi-write-i64 argv 0 (str->cstr pt-cmd))
+          (cond
+            ((fx= (len pt-worker) 0) (ffi-write-i64 argv 8 0))
+            (use-b-flag
+             (progn (ffi-write-i64 argv 8 (str->cstr "-B"))
+                    (ffi-write-i64 argv 16 (str->cstr pt-worker))
+                    (ffi-write-i64 argv 24 0)))
+            (t
+             (progn (ffi-write-i64 argv 8 (str->cstr pt-worker))
+                    (ffi-write-i64 argv 16 0))))
+          (c-execv pt-cmd argv) (c-exit 127)
+          (make-worker 0 0 0 0)))
+      (progn
+        (c-close p2c-r) (c-close c2p-w)
+        (make-worker pid p2c-w c2p-r (c-calloc 1 4112))))))
+
+;; ---------------------------------------------------------------------------
+;; Keyed fmix32 GPU Weight Initializers for Qwen2.5-VL-7B & SigLIP-SO400M-384
+;; ---------------------------------------------------------------------------
+(def- gpu-init-bf16! ((e Eng) (dst i64) (tid i64) (rows i64) (ca i64) (cs i64) (base f64) (exp2 i64)) -> i64 !ffi
+  (let* ((tot (fx* rows cs))
+         (sc (c-pow 2.0 (f64 exp2))))
+    (arg-u64! e 0 dst) (arg-u32! e 1 tid) (arg-u32! e 2 rows)
+    (arg-u32! e 3 ca) (arg-u32! e 4 cs) (arg-f32! e 5 base) (arg-f32! e 6 sc)
+    (krun! e "k_vlm_bench_init_bf16_2d" (fx/ (fx+ tot 255) 256) 1 1 256 1 1 0)))
+
+(def- init-qwen-vit-layers ((e Eng) (base i64) (strd i64) (l i64)) -> i64 !ffi
+  (if (fx>= l 32) 0
+    (let* ((p (fx+ base (fx* l strd))) (tid (fx+ 1024 (fx* l 16)))
+           (o0 0) (o1 (align256 (fx+ o0 2560))) (o2 (align256 (fx+ o1 9830400)))
+           (o3 (align256 (fx+ o2 7680))) (o4 (align256 (fx+ o3 3276800)))
+           (o5 (align256 (fx+ o4 2560))) (o6 (align256 (fx+ o5 2560)))
+           (o7 (align256 (fx+ o6 8765440))) (o8 (align256 (fx+ o7 6848)))
+           (o9 (align256 (fx+ o8 8765440))) (o10 (align256 (fx+ o9 6848)))
+           (o11 (align256 (fx+ o10 8765440))))
+      (gpu-init-bf16! e (fx+ p o0) (fx+ tid 0) 1 1280 1280 1.0 -21)
+      (gpu-init-bf16! e (fx+ p o1) (fx+ tid 1) 3840 1280 1280 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o2) (fx+ tid 2) 1 3840 3840 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o3) (fx+ tid 3) 1280 1280 1280 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o4) (fx+ tid 4) 1 1280 1280 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o5) (fx+ tid 5) 1 1280 1280 1.0 -21)
+      ;; Gate/Up: 3420 active rows padded to 3424 rows (0x0000 on rows 3420..3423 via memset!)
+      (c-cu-memset8 (fx+ p (fx+ o6 (fx* 3420 2560))) 0 (fx* 4 2560))
+      (gpu-init-bf16! e (fx+ p o6) (fx+ tid 6) 3420 1280 1280 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o7) (fx+ tid 7) 1 3420 3424 0.0 -20)
+      (c-cu-memset8 (fx+ p (fx+ o8 (fx* 3420 2560))) 0 (fx* 4 2560))
+      (gpu-init-bf16! e (fx+ p o8) (fx+ tid 8) 3420 1280 1280 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o9) (fx+ tid 9) 1 3420 3424 0.0 -20)
+      ;; Down: [1280, 3420] padded to [1280, 3424]
+      (gpu-init-bf16! e (fx+ p o10) (fx+ tid 10) 1280 3420 3424 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o11) (fx+ tid 11) 1 1280 1280 0.0 -20)
+      (init-qwen-vit-layers e base strd (fx+ l 1)))))
+
+(def- init-qwen-llm-layers ((e Eng) (base i64) (strd i64) (l i64)) -> i64 !ffi
+  (if (fx>= l 28) 0
+    (let* ((p (fx+ base (fx* l strd))) (tid (fx+ 3024 (fx* l 16)))
+           (o0 0) (o1 (align256 (fx+ o0 7168))) (o2 (align256 (fx+ o1 33030144)))
+           (o3 (align256 (fx+ o2 9216))) (o4 (align256 (fx+ o3 25690112)))
+           (o5 (align256 (fx+ o4 7168))) (o6 (fx+ o5 135790592))
+           (o7 (align256 (fx+ o6 135790592))))
+      (gpu-init-bf16! e (fx+ p o0) (fx+ tid 0) 1 3584 3584 1.0 -21)
+      (gpu-init-bf16! e (fx+ p o1) (fx+ tid 1) 4608 3584 3584 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o2) (fx+ tid 2) 1 4608 4608 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o3) (fx+ tid 3) 3584 3584 3584 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o4) (fx+ tid 4) 1 3584 3584 1.0 -21)
+      ;; Contiguous W_gu [37888, 3584] = [W_gate (18944), W_up (18944)]!
+      (gpu-init-bf16! e (fx+ p o5) (fx+ tid 5) 18944 3584 3584 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o6) (fx+ tid 6) 18944 3584 3584 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o7) (fx+ tid 7) 3584 18944 18944 0.0 -21)
+      (init-qwen-llm-layers e base strd (fx+ l 1)))))
+
+(def- alloc-init-qwen ((e Eng)) -> QwenW !ffi
+  (let* ((vit-l 39436288)
+         (llm-l 466120704)
+         (o-pw 0) (o-vit (align256 (fx+ o-pw (fx* 1280 (fx* 1184 2)))))
+         (o-mln (align256 (fx+ o-vit (fx* 32 vit-l))))
+         (o-mf1w (align256 (fx+ o-mln 2560))) (o-mf1b (align256 (fx+ o-mf1w 52428800)))
+         (o-mf2w (align256 (fx+ o-mf1b 10240))) (o-mf2b (align256 (fx+ o-mf2w 36700160)))
+         (o-emb (align256 (fx+ o-mf2b 7168)))
+         (o-fn (align256 (fx+ o-emb (fx* 152064 (fx* 3584 2)))))
+         (o-lmh (align256 (fx+ o-fn 7168)))
+         (o-llm (align256 (fx+ o-lmh (fx* 152064 (fx* 3584 2)))))
+         (tot (align256 (fx+ o-llm (fx* 28 llm-l))))
+         (slab (tracked-alloc e tot)))
+    (gpu-init-bf16! e (fx+ slab o-pw) 1000 1280 1176 1184 0.0 -21)
+    (init-qwen-vit-layers e (fx+ slab o-vit) vit-l 0)
+    (gpu-init-bf16! e (fx+ slab o-mln) 2000 1 1280 1280 1.0 -21)
+    (gpu-init-bf16! e (fx+ slab o-mf1w) 2001 5120 5120 5120 0.0 -21)
+    (gpu-init-bf16! e (fx+ slab o-mf1b) 2002 1 5120 5120 0.0 -20)
+    (gpu-init-bf16! e (fx+ slab o-mf2w) 2003 3584 5120 5120 0.0 -21)
+    (gpu-init-bf16! e (fx+ slab o-mf2b) 2004 1 3584 3584 0.0 -20)
+    (gpu-init-bf16! e (fx+ slab o-emb) 3000 152064 3584 3584 0.0 -20)
+    (gpu-init-bf16! e (fx+ slab o-fn) 3001 1 3584 3584 1.0 -21)
+    (gpu-init-bf16! e (fx+ slab o-lmh) 3007 152064 3584 3584 0.0 -21)
+    (init-qwen-llm-layers e (fx+ slab o-llm) llm-l 0)
+    (ksync! e)
+    (make-qwenw slab tot (fx+ slab o-pw) (fx+ slab o-vit) vit-l
+                (fx+ slab o-mln) (fx+ slab o-mf1w) (fx+ slab o-mf1b) (fx+ slab o-mf2w) (fx+ slab o-mf2b)
+                (fx+ slab o-emb) (fx+ slab o-fn) (fx+ slab o-lmh) (fx+ slab o-llm) llm-l
+                0 0 0 0 0)))
+
+(def- init-siglip-layers ((e Eng) (base i64) (strd i64) (l i64)) -> i64 !ffi
+  (if (fx>= l 27) 0
+    (let* ((p (fx+ base (fx* l strd))) (tid (fx+ 4032 (fx* l 16)))
+           (o0 0) (o1 (align256 (fx+ o0 2304))) (o2 (align256 (fx+ o1 2304)))
+           (o3 (align256 (fx+ o2 7962624))) (o4 (align256 (fx+ o3 6912)))
+           (o5 (align256 (fx+ o4 2654208))) (o6 (align256 (fx+ o5 2304)))
+           (o7 (align256 (fx+ o6 2304))) (o8 (align256 (fx+ o7 2304)))
+           (o9 (align256 (fx+ o8 9916416))) (o10 (align256 (fx+ o9 8608)))
+           (o11 (align256 (fx+ o10 9916416))))
+      (gpu-init-bf16! e (fx+ p o0) (fx+ tid 0) 1 1152 1152 1.0 -21)
+      (gpu-init-bf16! e (fx+ p o1) (fx+ tid 1) 1 1152 1152 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o2) (fx+ tid 2) 3456 1152 1152 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o3) (fx+ tid 3) 1 3456 3456 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o4) (fx+ tid 4) 1152 1152 1152 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o5) (fx+ tid 5) 1 1152 1152 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o6) (fx+ tid 6) 1 1152 1152 1.0 -21)
+      (gpu-init-bf16! e (fx+ p o7) (fx+ tid 7) 1 1152 1152 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o8) (fx+ tid 8) 4304 1152 1152 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o9) (fx+ tid 9) 1 4304 4304 0.0 -20)
+      (gpu-init-bf16! e (fx+ p o10) (fx+ tid 10) 1152 4304 4304 0.0 -21)
+      (gpu-init-bf16! e (fx+ p o11) (fx+ tid 11) 1 1152 1152 0.0 -20)
+      (init-siglip-layers e base strd (fx+ l 1)))))
+
+(def- alloc-init-siglip ((e Eng)) -> SiglipW !ffi
+  (let* ((ls 30482432)
+         (o0 0) (o1 (align256 (fx+ o0 (fx* 1152 (fx* 592 2))))) (o2 (align256 (fx+ o1 2304)))
+         (o3 (align256 (fx+ o2 (fx* 729 2304)))) (o4 (align256 (fx+ o3 2304))) (o5 (align256 (fx+ o4 2304)))
+         (o6 (align256 (fx+ o5 2304))) (o7 (align256 (fx+ o6 2654208)))
+         (o8 (align256 (fx+ o7 2304))) (o9 (align256 (fx+ o8 2654208)))
+         (o10 (align256 (fx+ o9 2304))) (o11 (align256 (fx+ o10 2654208)))
+         (o12 (align256 (fx+ o11 2304))) (o13 (align256 (fx+ o12 2654208)))
+         (o14 (align256 (fx+ o13 2304))) (o15 (align256 (fx+ o14 2304)))
+         (o16 (align256 (fx+ o15 2304))) (o17 (align256 (fx+ o16 9916416)))
+         (o18 (align256 (fx+ o17 8608))) (o19 (align256 (fx+ o18 9916416)))
+         (ol (align256 (fx+ o19 2304))) (tot (align256 (fx+ ol (fx* 27 ls))))
+         (sb (tracked-alloc e tot)))
+    (gpu-init-bf16! e (fx+ sb o0) 4000 1152 588 592 0.0 -21)
+    (gpu-init-bf16! e (fx+ sb o1) 4001 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o2) 4002 729 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o3) 4003 1 1152 1152 1.0 -21)
+    (gpu-init-bf16! e (fx+ sb o4) 4004 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o5) 4005 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o6) 4006 1152 1152 1152 0.0 -21)
+    (gpu-init-bf16! e (fx+ sb o7) 4007 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o8) 4008 1152 1152 1152 0.0 -21)
+    (gpu-init-bf16! e (fx+ sb o9) 4009 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o10) 4010 1152 1152 1152 0.0 -21)
+    (gpu-init-bf16! e (fx+ sb o11) 4011 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o12) 4012 1152 1152 1152 0.0 -21)
+    (gpu-init-bf16! e (fx+ sb o13) 4013 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o14) 4014 1 1152 1152 1.0 -21)
+    (gpu-init-bf16! e (fx+ sb o15) 4015 1 1152 1152 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o16) 4016 4304 1152 1152 0.0 -21)
+    (gpu-init-bf16! e (fx+ sb o17) 4017 1 4304 4304 0.0 -20)
+    (gpu-init-bf16! e (fx+ sb o18) 4018 1152 4304 4304 0.0 -21)
+    (gpu-init-bf16! e (fx+ sb o19) 4019 1 1152 1152 0.0 -20)
+    (init-siglip-layers e (fx+ sb ol) ls 0)
+    (ksync! e)
+    (make-siglipw sb tot (fx+ sb o0) (fx+ sb o1) (fx+ sb o2) (fx+ sb o3) (fx+ sb o4) (fx+ sb o5)
+                  (fx+ sb o6) (fx+ sb o7) (fx+ sb o8) (fx+ sb o9) (fx+ sb o10) (fx+ sb o11)
+                  (fx+ sb o12) (fx+ sb o13) (fx+ sb o14) (fx+ sb o15) (fx+ sb o16) (fx+ sb o17)
+                  (fx+ sb o18) (fx+ sb o19) (fx+ sb ol) ls)))
+
+;; ---------------------------------------------------------------------------
+;; Qwen2.5-VL-7B Forward Execution (ViT + Prefill + CUDA-Graph Decode)
+;; ---------------------------------------------------------------------------
+(def- run-qwen-vit-layer ((e Eng) (qw QwenW) (wk QwenWork) (l i64) (dx i64) (dh i64) (dqkv i64)
+                          (dq i64) (dk i64) (dv i64) (dao i64) (dg i64) (du i64) (dact i64)) -> i64 !ffi
+  (if (fx>= l 32) 0
+    (let* ((N (qwenwork-n-patches wk))
+           (p (fx+ (qwenw-vit-base qw) (fx* l (qwenw-vit-stride qw))))
+           (o0 0) (o1 (align256 (fx+ o0 2560))) (o2 (align256 (fx+ o1 9830400)))
+           (o3 (align256 (fx+ o2 7680))) (o4 (align256 (fx+ o3 3276800)))
+           (o5 (align256 (fx+ o4 2560))) (o6 (align256 (fx+ o5 2560)))
+           (o7 (align256 (fx+ o6 8765440))) (o8 (align256 (fx+ o7 6848)))
+           (o9 (align256 (fx+ o8 8765440))) (o10 (align256 (fx+ o9 6848)))
+           (o11 (align256 (fx+ o10 8765440)))
+           (is-full (or (fx= l 7) (fx= l 15) (fx= l 23) (fx= l 31)))
+           (cu (if is-full (qwenwork-d-cu-full wk) (qwenwork-d-cu-win wk)))
+           (nseq (if is-full (qwenwork-ni wk) (qwenwork-n-wins wk))))
+      ;; RMSNorm -> QKV GEMM -> 2D RoPE + split
+      (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o0)) (arg-u64! e 2 dh) (arg-u32! e 3 N) (arg-u32! e 4 1280) (arg-f32! e 5 0.000001)
+      (krun! e "k_vlm_rmsnorm" N 1 1 256 1 1 0)
+      (lt-gemm! e dh (fx+ p o1) 0 dqkv N 3840 1280 0)
+      (arg-u64! e 0 dqkv) (arg-u64! e 1 (fx+ p o2)) (arg-u64! e 2 (qwenwork-d-pos-hw wk))
+      (arg-u64! e 3 (qwenwork-d-rope2d wk)) (arg-u64! e 4 dq) (arg-u64! e 5 dk) (arg-u64! e 6 dv)
+      (arg-u32! e 7 N) (arg-u32! e 8 128)
+      (krun! e "k_vlm_vit_qkv_rope2d" N 1 1 256 1 1 0)
+      ;; Attention: Hopper FA3 (full 3-WG or window 1-WG) on sm_90a, FA2 d80 on sm_80
+      (if (eng-is-hopper e)
+        (let ((tm (eng-tmaps e)))
+          (encode-tmap-2d! tm dk 1280 N 64 64 3)
+          (encode-tmap-2d! (fx+ tm 128) dk 1280 N 16 64 1)
+          (encode-tmap-2d! (fx+ tm 256) dv 1280 N 64 64 3)
+          (encode-tmap-2d! (fx+ tm 384) dv 1280 N 16 64 1)
+          (arg-ptr! e 0 tm) (arg-ptr! e 1 (fx+ tm 128)) (arg-ptr! e 2 (fx+ tm 256)) (arg-ptr! e 3 (fx+ tm 384))
+          (arg-u64! e 4 dq) (arg-u64! e 5 dao) (arg-u64! e 6 cu)
+          (arg-u32! e 7 nseq) (arg-u32! e 8 16) (arg-u32! e 9 80) (arg-f32! e 10 0.111803399)
+          (if is-full
+            (krun! e "k_vlm_sm90_fa3_d80_full" (fx/ (fx+ (fx/ N nseq) 127) 128) 16 nseq 384 1 1 61504)
+            (krun! e "k_vlm_sm90_fa3_d80_win" nseq 16 1 128 1 1 20544)))
+        (progn
+          (arg-u64! e 0 dq) (arg-u64! e 1 dk) (arg-u64! e 2 dv) (arg-u64! e 3 dao) (arg-u64! e 4 cu)
+          (arg-u32! e 5 nseq) (arg-u32! e 6 16) (arg-u32! e 7 16) (arg-f32! e 8 0.111803399)
+          (arg-u32! e 9 0) (arg-u64! e 10 0)
+          (krun! e "k_vlm_flash_varlen_bf16_d80" (if is-full (fx/ (fx+ (fx/ N nseq) 127) 128) 1) 16 nseq 256 1 1 0)))
+      ;; Fused O-proj + bias + residual inside cuBLASLt epilogue!
+      (lt-gemm! e dao (fx+ p o3) (fx+ p o4) dx N 1280 1280 1)
+      ;; RMSNorm -> Gate + Up -> SwiGLU (padded 3420->3424) -> Fused Down + bias + residual!
+      (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o5)) (arg-u64! e 2 dh) (arg-u32! e 3 N) (arg-u32! e 4 1280) (arg-f32! e 5 0.000001)
+      (krun! e "k_vlm_rmsnorm" N 1 1 256 1 1 0)
+      (lt-gemm! e dh (fx+ p o6) 0 dg N 3424 1280 0)
+      (lt-gemm! e dh (fx+ p o8) 0 du N 3424 1280 0)
+      (arg-u64! e 0 dg) (arg-u64! e 1 du) (arg-u64! e 2 (fx+ p o7)) (arg-u64! e 3 (fx+ p o9))
+      (arg-u64! e 4 dact) (arg-u32! e 5 N) (arg-u32! e 6 3420) (arg-u32! e 7 3424)
+      (krun! e "k_vlm_bench_vit_swiglu_pad" (fx/ (fx+ (fx* N 3424) 255) 256) 1 1 256 1 1 0)
+      (lt-gemm! e dact (fx+ p o10) (fx+ p o11) dx N 1280 3424 1)
+      (run-qwen-vit-layer e qw wk (fx+ l 1) dx dh dqkv dq dk dv dao dg du dact))))
+
+(def- run-qwen-vit ((e Eng) (qw QwenW) (wk QwenWork) (d-vis-out i64)) -> i64 !ffi
+  (let* ((N (qwenwork-n-patches wk)) (Nv (qwenwork-n-vis wk))
+         (a (qwenwork-d-act wk))
+         (d-pat a) (d-x0 (align256 (fx+ d-pat (fx* N 2368))))
+         (d-x (align256 (fx+ d-x0 (fx* N 2560)))) (d-h (align256 (fx+ d-x (fx* N 2560))))
+         (d-qkv (align256 (fx+ d-h (fx* N 2560)))) (d-q (align256 (fx+ d-qkv (fx* N 7680))))
+         (d-k (align256 (fx+ d-q (fx* N 2560)))) (d-v (align256 (fx+ d-k (fx* N 2560))))
+         (d-ao (align256 (fx+ d-v (fx* N 2560)))) (d-g (align256 (fx+ d-ao (fx* N 2560))))
+         (d-u (align256 (fx+ d-g (fx* N 6848)))) (d-sw (align256 (fx+ d-u (fx* N 6848)))))
+    ;; Patchify RGB8 -> [N, 1184] -> Linear(1184, 1280) -> window permute
+    (arg-u64! e 0 (qwenwork-d-rgb wk)) (arg-u64! e 1 d-pat)
+    (arg-u32! e 2 (qwenwork-h wk)) (arg-u32! e 3 (qwenwork-w wk)) (arg-u32! e 4 (qwenwork-ni wk))
+    (krun! e "k_vlm_bench_qwen_patchify_pad" N 1 1 256 1 1 0)
+    (lt-gemm! e d-pat (qwenw-patch-w qw) 0 d-x0 N 1280 1184 0)
+    (arg-u64! e 0 d-x0) (arg-u64! e 1 (qwenwork-d-perm wk)) (arg-u64! e 2 d-x)
+    (arg-u64! e 3 (qwenwork-d-nf wk)) (arg-u32! e 4 N) (arg-u32! e 5 1280)
+    (krun! e "k_vlm_unpermute_to_persist" N 1 1 256 1 1 0)
+    ;; 32 ViT encoder layers
+    (run-qwen-vit-layer e qw wk 0 d-x d-h d-qkv d-q d-k d-v d-ao d-g d-u d-sw)
+    ;; Merger: RMSNorm(1280) -> [Nv, 5120] -> FC1(5120,5120)+GELU(0) -> FC2(5120,3584)+bias -> inverse unperm
+    (arg-u64! e 0 d-x) (arg-u64! e 1 (qwenw-m-ln qw)) (arg-u64! e 2 d-h) (arg-u32! e 3 N) (arg-u32! e 4 1280) (arg-f32! e 5 0.000001)
+    (krun! e "k_vlm_rmsnorm" N 1 1 256 1 1 0)
+    (lt-gemm! e d-h (qwenw-m-fc1-w qw) 0 d-g Nv 5120 5120 0)
+    (arg-u64! e 0 d-g) (arg-u64! e 1 (qwenw-m-fc1-b qw)) (arg-u32! e 2 Nv) (arg-u32! e 3 5120) (arg-u32! e 4 0)
+    (krun! e "k_vlm_gelu_inplace" Nv 1 1 256 1 1 0)
+    (lt-gemm! e d-g (qwenw-m-fc2-w qw) 0 d-u Nv 3584 5120 0)
+    (arg-u64! e 0 d-u) (arg-u64! e 1 (qwenw-m-fc2-b qw)) (arg-u32! e 2 Nv) (arg-u32! e 3 3584)
+    (krun! e "k_vlm_add_bias_inplace" Nv 1 1 256 1 1 0)
+    (arg-u64! e 0 d-u) (arg-u64! e 1 (qwenwork-d-invm wk)) (arg-u64! e 2 d-vis-out)
+    (arg-u64! e 3 (qwenwork-d-nf wk)) (arg-u32! e 4 Nv) (arg-u32! e 5 3584)
+    (krun! e "k_vlm_unpermute_to_persist" Nv 1 1 256 1 1 0)))
+
+(def- run-qwen-llm-prefill-layer ((e Eng) (qw QwenW) (wk QwenWork) (l i64) (dx i64) (dh i64) (dqkv i64)
+                                  (dq i64) (dk i64) (dv i64) (dao i64) (dgu i64) (dact i64)) -> i64 !ffi
+  (if (fx>= l 28) 0
+    (let* ((S (qwenwork-seq-len wk))
+           (p (fx+ (qwenw-llm-base qw) (fx* l (qwenw-llm-stride qw))))
+           (o0 0) (o1 (align256 (fx+ o0 7168))) (o2 (align256 (fx+ o1 33030144)))
+           (o3 (align256 (fx+ o2 9216))) (o4 (align256 (fx+ o3 25690112)))
+           (o5 (align256 (fx+ o4 7168))) (o6 (fx+ o5 135790592)) (o7 (align256 (fx+ o6 135790592))))
+      (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o0)) (arg-u64! e 2 dh) (arg-u32! e 3 S) (arg-u32! e 4 3584) (arg-f32! e 5 0.000001)
+      (krun! e "k_vlm_rmsnorm" S 1 1 256 1 1 0)
+      (lt-gemm! e dh (fx+ p o1) 0 dqkv S 4608 3584 0)
+      (arg-u64! e 0 dqkv) (arg-u64! e 1 (fx+ p o2)) (arg-u64! e 2 dq) (arg-u64! e 3 dk) (arg-u64! e 4 dv)
+      (arg-u64! e 5 (qwenwork-d-kv wk)) (arg-u64! e 6 (qwenwork-d-ctrl wk))
+      (arg-u64! e 7 (qwenwork-d-pos3d wk)) (arg-u32! e 8 S) (arg-u32! e 9 l)
+      (arg-u32! e 10 256) (arg-u32! e 11 4096) (arg-u64! e 12 (qwenwork-d-cos3d wk)) (arg-u64! e 13 (qwenwork-d-sin3d wk))
+      (krun! e "k_vlm_bench_prefill_rope3d_kv" S 32 1 64 1 1 0)
+      (if (eng-is-hopper e)
+        (let ((tm (eng-tmaps e)))
+          (encode-tmap-2d! tm dk 512 S 64 64 3)
+          (encode-tmap-2d! (fx+ tm 128) dv 512 S 64 64 3)
+          (arg-ptr! e 0 tm) (arg-ptr! e 1 (fx+ tm 128))
+          (arg-u64! e 2 dq) (arg-u64! e 3 dv) (arg-u64! e 4 dao) (arg-u64! e 5 (qwenwork-d-cu-llm wk))
+          (arg-u32! e 6 1) (arg-u32! e 7 28) (arg-u32! e 8 4) (arg-f32! e 9 0.0883883476) (arg-u32! e 10 1)
+          (krun! e "k_vlm_sm90_fa3_d128_3s" (fx/ (fx+ S 127) 128) 28 1 384 1 1 98368))
+        (progn
+          (arg-u64! e 0 dq) (arg-u64! e 1 dk) (arg-u64! e 2 dv) (arg-u64! e 3 dao) (arg-u64! e 4 (qwenwork-d-cu-llm wk))
+          (arg-u32! e 5 1) (arg-u32! e 6 28) (arg-u32! e 7 4) (arg-f32! e 8 0.0883883476) (arg-u32! e 9 1) (arg-u64! e 10 0)
+          (krun! e "k_vlm_flash_varlen_bf16_d128" (fx/ (fx+ S 127) 128) 28 1 256 1 1 0)))
+      (lt-gemm! e dao (fx+ p o3) 0 dx S 3584 3584 1)
+      (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o4)) (arg-u64! e 2 dh) (arg-u32! e 3 S) (arg-u32! e 4 3584) (arg-f32! e 5 0.000001)
+      (krun! e "k_vlm_rmsnorm" S 1 1 256 1 1 0)
+      (lt-gemm! e dh (fx+ p o5) 0 dgu S 37888 3584 0)
+      (arg-u64! e 0 dgu) (arg-u64! e 1 0) (arg-u64! e 2 dact) (arg-u32! e 3 S) (arg-u32! e 4 18944)
+      (krun! e "k_vlm_swiglu" S 1 1 256 1 1 0)
+      (lt-gemm! e dact (fx+ p o7) 0 dx S 3584 18944 1)
+      (run-qwen-llm-prefill-layer e qw wk (fx+ l 1) dx dh dqkv dq dk dv dao dgu dact))))
+
+(def- run-qwen-prefill ((e Eng) (qw QwenW) (wk QwenWork) (d-vis i64) (d-logits-out i64) (d-lasth-out i64)) -> i64 !ffi
+  (let* ((S (qwenwork-seq-len wk)) (Nv (qwenwork-n-vis wk))
+         (a (qwenwork-d-act wk))
+         (dx a) (dh (align256 (fx+ dx (fx* S 7168)))) (dqkv (align256 (fx+ dh (fx* S 7168))))
+         (dq (align256 (fx+ dqkv (fx* S 9216)))) (dk (align256 (fx+ dq (fx* S 7168))))
+         (dv (align256 (fx+ dk (fx* S 1024)))) (dao (align256 (fx+ dv (fx* S 1024))))
+         (dgu (align256 (fx+ dao (fx* S 7168)))) (dact (align256 (fx+ dgu (fx* S 75776)))))
+    (arg-u64! e 0 (qwenwork-d-ids wk)) (arg-u64! e 1 (qwenw-embed qw)) (arg-u64! e 2 dx)
+    (arg-u32! e 3 S) (arg-u32! e 4 3584) (arg-u32! e 5 152064)
+    (krun! e "k_vlm_embed_gather" S 1 1 256 1 1 0)
+    (arg-u64! e 0 d-vis) (arg-u64! e 1 (qwenwork-d-vis-pairs wk)) (arg-u64! e 2 dx)
+    (arg-u32! e 3 Nv) (arg-u32! e 4 3584)
+    (krun! e "k_vlm_vis_scatter" Nv 1 1 256 1 1 0)
+    (run-qwen-llm-prefill-layer e qw wk 0 dx dh dqkv dq dk dv dao dgu dact)
+    ;; Final RMSNorm on last token -> LM-Head -> Greedy commit_mode=0
+    (arg-u64! e 0 (fx+ dx (fx* (fx- S 1) 7168))) (arg-u64! e 1 (qwenw-fnorm qw)) (arg-u64! e 2 d-lasth-out)
+    (arg-u32! e 3 1) (arg-u32! e 4 3584) (arg-f32! e 5 0.000001)
+    (krun! e "k_vlm_rmsnorm" 1 1 1 256 1 1 0)
+    (arg-u64! e 0 d-lasth-out) (arg-u64! e 1 (qwenw-lm-head qw)) (arg-u64! e 2 0) (arg-u64! e 3 d-logits-out)
+    (arg-u32! e 4 1) (arg-u32! e 5 152064) (arg-u32! e 6 3584) (arg-u32! e 7 0)
+    (krun! e "k_vlm_decode_gemv_bf16" (fx/ (fx+ 152064 7) 8) 1 1 256 1 1 0)
+    (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 d-logits-out) (arg-u64! e 2 (qwenwork-d-bv wk))
+    (arg-u64! e 3 (qwenwork-d-bi wk)) (arg-u64! e 4 (qwenwork-d-bnf wk)) (arg-u32! e 5 152064) (arg-u32! e 6 0)
+    (krun! e "k_vlm_bench_greedy_stage1" 128 1 1 256 1 1 0)
+    (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 (qwenwork-d-bv wk)) (arg-u64! e 2 (qwenwork-d-bi wk))
+    (arg-u64! e 3 (qwenwork-d-bnf wk)) (arg-u64! e 4 (qwenwork-d-ot wk)) (arg-u64! e 5 (qwenwork-d-ptok wk))
+    (arg-u32! e 6 128) (arg-u32! e 7 0)
+    (krun! e "k_vlm_bench_greedy_stage2_commit" 1 1 1 1 1 1 0)))
+
+(def- emit-decode-layers ((e Eng) (qw QwenW) (wk QwenWork) (l i64) (use-fp8 bool)
+                          (dx i64) (dh i64) (dqkv i64) (dq i64) (dpo i64) (dpml i64) (dao i64) (dact i64)) -> i64 !ffi
+  (if (fx>= l 28) 0
+    (let* ((p (fx+ (qwenw-llm-base qw) (fx* l (qwenw-llm-stride qw))))
+           (o0 0) (o1 (align256 (fx+ o0 7168))) (o2 (align256 (fx+ o1 33030144)))
+           (o3 (align256 (fx+ o2 9216))) (o4 (align256 (fx+ o3 25690112)))
+           (o5 (align256 (fx+ o4 7168))) (o6 (fx+ o5 135790592)) (o7 (align256 (fx+ o6 135790592))))
+      (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o0)) (arg-u64! e 2 dh) (arg-u32! e 3 1) (arg-u32! e 4 3584) (arg-f32! e 5 0.000001)
+      (krun! e "k_vlm_rmsnorm" 1 1 1 256 1 1 0)
+      (if use-fp8
+        (let* ((fp (fx+ (qwenw-fp8-llm-base qw) (fx* l (qwenw-fp8-llm-stride qw))))
+               (fqkv fp) (fsqkv (align256 (fx+ fqkv 16515072)))
+               (fo (align256 (fx+ fsqkv 18432))) (fso (align256 (fx+ fo 12845056)))
+               (fg (align256 (fx+ fso 14336))) (fsg (align256 (fx+ fg 67895296)))
+               (fu (align256 (fx+ fsg 75776))) (fsu (align256 (fx+ fu 67895296)))
+               (fd (align256 (fx+ fsu 75776))) (fsd (align256 (fx+ fd 67895296))))
+          (arg-u64! e 0 dh) (arg-u64! e 1 fqkv) (arg-u64! e 2 fsqkv) (arg-u64! e 3 dqkv)
+          (arg-u32! e 4 1) (arg-u32! e 5 4608) (arg-u32! e 6 3584) (arg-u32! e 7 0)
+          (krun! e "k_vlm_decode_gemv_fp8" 576 1 1 256 1 1 0)
+          (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 dqkv) (arg-u64! e 2 (fx+ p o2)) (arg-u64! e 3 dq)
+          (arg-u64! e 4 (qwenwork-d-kv wk)) (arg-u32! e 5 l) (arg-u64! e 6 (qwenwork-d-cos3d wk)) (arg-u64! e 7 (qwenwork-d-sin3d wk))
+          (krun! e "k_vlm_bench_decode_rope3d_kv" 32 1 1 64 1 1 0)
+          (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 dq) (arg-u64! e 2 (qwenwork-d-kv wk))
+          (arg-u64! e 3 dpo) (arg-u64! e 4 dpml) (arg-u32! e 5 l) (arg-f32! e 6 0.0883883476)
+          (krun! e "k_vlm_bench_paged_gqa_split" 32 4 1 256 1 1 0)
+          (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 dpo) (arg-u64! e 2 dpml) (arg-u64! e 3 dao)
+          (krun! e "k_vlm_bench_paged_gqa_merge" 28 1 1 128 1 1 0)
+          (arg-u64! e 0 dao) (arg-u64! e 1 fo) (arg-u64! e 2 fso) (arg-u64! e 3 dx)
+          (arg-u32! e 4 1) (arg-u32! e 5 3584) (arg-u32! e 6 3584) (arg-u32! e 7 1)
+          (krun! e "k_vlm_decode_gemv_fp8" 448 1 1 256 1 1 0)
+          (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o4)) (arg-u64! e 2 dh) (arg-u32! e 3 1) (arg-u32! e 4 3584) (arg-f32! e 5 0.000001)
+          (krun! e "k_vlm_rmsnorm" 1 1 1 256 1 1 0)
+          (arg-u64! e 0 dh) (arg-u64! e 1 fg) (arg-u64! e 2 fsg) (arg-u64! e 3 fu) (arg-u64! e 4 fsu) (arg-u64! e 5 dact)
+          (arg-u32! e 6 1) (arg-u32! e 7 18944) (arg-u32! e 8 3584)
+          (krun! e "k_vlm_sm90_decode_swiglu_fp8" 2368 1 1 256 1 1 0)
+          (arg-u64! e 0 dact) (arg-u64! e 1 fd) (arg-u64! e 2 fsd) (arg-u64! e 3 dx)
+          (arg-u32! e 4 1) (arg-u32! e 5 3584) (arg-u32! e 6 18944) (arg-u32! e 7 1)
+          (krun! e "k_vlm_decode_gemv_fp8" 448 1 1 256 1 1 0))
+        (progn
+          (arg-u64! e 0 dh) (arg-u64! e 1 (fx+ p o1)) (arg-u64! e 2 0) (arg-u64! e 3 dqkv)
+          (arg-u32! e 4 1) (arg-u32! e 5 4608) (arg-u32! e 6 3584) (arg-u32! e 7 0)
+          (krun! e "k_vlm_decode_gemv_bf16" 576 1 1 256 1 1 0)
+          (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 dqkv) (arg-u64! e 2 (fx+ p o2)) (arg-u64! e 3 dq)
+          (arg-u64! e 4 (qwenwork-d-kv wk)) (arg-u32! e 5 l) (arg-u64! e 6 (qwenwork-d-cos3d wk)) (arg-u64! e 7 (qwenwork-d-sin3d wk))
+          (krun! e "k_vlm_bench_decode_rope3d_kv" 32 1 1 64 1 1 0)
+          (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 dq) (arg-u64! e 2 (qwenwork-d-kv wk))
+          (arg-u64! e 3 dpo) (arg-u64! e 4 dpml) (arg-u32! e 5 l) (arg-f32! e 6 0.0883883476)
+          (krun! e "k_vlm_bench_paged_gqa_split" 32 4 1 256 1 1 0)
+          (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 dpo) (arg-u64! e 2 dpml) (arg-u64! e 3 dao)
+          (krun! e "k_vlm_bench_paged_gqa_merge" 28 1 1 128 1 1 0)
+          (arg-u64! e 0 dao) (arg-u64! e 1 (fx+ p o3)) (arg-u64! e 2 dx) (arg-u32! e 3 1) (arg-u32! e 4 3584) (arg-u32! e 5 3584)
+          (krun! e "k_vlm_decode_gemv_res_bf16" 448 1 1 256 1 1 0)
+          (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o4)) (arg-u64! e 2 dh) (arg-u32! e 3 1) (arg-u32! e 4 3584) (arg-f32! e 5 0.000001)
+          (krun! e "k_vlm_rmsnorm" 1 1 1 256 1 1 0)
+          (arg-u64! e 0 dh) (arg-u64! e 1 (fx+ p o5)) (arg-u64! e 2 dact) (arg-u32! e 3 1) (arg-u32! e 4 18944) (arg-u32! e 5 3584)
+          (krun! e "k_vlm_decode_gu_swiglu_bf16" 2368 1 1 256 1 1 0)
+          (arg-u64! e 0 dact) (arg-u64! e 1 (fx+ p o7)) (arg-u64! e 2 dx) (arg-u32! e 3 1) (arg-u32! e 4 3584) (arg-u32! e 5 18944)
+          (krun! e "k_vlm_decode_gemv_res_bf16" 448 1 1 256 1 1 0)))
+      (emit-decode-layers e qw wk (fx+ l 1) use-fp8 dx dh dqkv dq dpo dpml dao dact))))
+
+(def- emit-decode-one-step ((e Eng) (qw QwenW) (wk QwenWork) (use-fp8 bool) (d-logits i64)) -> i64 !ffi
+  (let* ((a (qwenwork-d-act wk))
+         (dx a) (dh (align256 (fx+ dx 7168))) (dqkv (align256 (fx+ dh 7168)))
+         (dq (align256 (fx+ dqkv 9216))) (dpo (align256 (fx+ dq 7168)))
+         (dpml (align256 (fx+ dpo 458752))) (dao (align256 (fx+ dpml 7168)))
+         (dact (align256 (fx+ dao 7168))))
+    (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 (qwenw-embed qw)) (arg-u64! e 2 dx) (arg-u32! e 3 3584)
+    (krun! e "k_vlm_bench_decode_embed" 1 1 1 256 1 1 0)
+    (emit-decode-layers e qw wk 0 use-fp8 dx dh dqkv dq dpo dpml dao dact)
+    (arg-u64! e 0 dx) (arg-u64! e 1 (qwenw-fnorm qw)) (arg-u64! e 2 dh) (arg-u32! e 3 1) (arg-u32! e 4 3584) (arg-f32! e 5 0.000001)
+    (krun! e "k_vlm_rmsnorm" 1 1 1 256 1 1 0)
+    (if use-fp8
+      (progn
+        (arg-u64! e 0 dh) (arg-u64! e 1 (qwenw-fp8-lm-w qw)) (arg-u64! e 2 (qwenw-fp8-lm-s qw)) (arg-u64! e 3 d-logits)
+        (arg-u32! e 4 1) (arg-u32! e 5 152064) (arg-u32! e 6 3584) (arg-u32! e 7 0)
+        (krun! e "k_vlm_decode_gemv_fp8" 19008 1 1 256 1 1 0))
+      (progn
+        (arg-u64! e 0 dh) (arg-u64! e 1 (qwenw-lm-head qw)) (arg-u64! e 2 0) (arg-u64! e 3 d-logits)
+        (arg-u32! e 4 1) (arg-u32! e 5 152064) (arg-u32! e 6 3584) (arg-u32! e 7 0)
+        (krun! e "k_vlm_decode_gemv_bf16" 19008 1 1 256 1 1 0)))
+    (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 d-logits) (arg-u64! e 2 (qwenwork-d-bv wk))
+    (arg-u64! e 3 (qwenwork-d-bi wk)) (arg-u64! e 4 (qwenwork-d-bnf wk)) (arg-u32! e 5 152064) (arg-u32! e 6 1)
+    (krun! e "k_vlm_bench_greedy_stage1" 128 1 1 256 1 1 0)
+    (arg-u64! e 0 (qwenwork-d-ctrl wk)) (arg-u64! e 1 (qwenwork-d-bv wk)) (arg-u64! e 2 (qwenwork-d-bi wk))
+    (arg-u64! e 3 (qwenwork-d-bnf wk)) (arg-u64! e 4 (qwenwork-d-ot wk)) (arg-u64! e 5 (qwenwork-d-ptok wk))
+    (arg-u32! e 6 128) (arg-u32! e 7 1)
+    (krun! e "k_vlm_bench_greedy_stage2_commit" 1 1 1 1 1 1 0)))
+
+;; ---------------------------------------------------------------------------
+;; SigLIP-SO400M-384 Forward Execution (27 layers + Post-LN + Exact MAP Head)
+;; Pads odd M=729 -> M_pad=736 (multiple of 8) for peak cuBLASLt Tensor Core tiles.
+;; ---------------------------------------------------------------------------
+(def- run-siglip-layers ((e Eng) (sw SiglipW) (l i64) (B i64) (N i64) (Mp i64)
+                         (dx i64) (dh i64) (dqkv i64) (dq i64) (dk i64) (dv i64) (dao i64) (dfc i64) (dcu i64)) -> i64 !ffi
+  (if (fx>= l 27) 0
+    (let* ((p (fx+ (siglipw-l-base sw) (fx* l (siglipw-l-stride sw))))
+           (o0 0) (o1 (align256 (fx+ o0 2304))) (o2 (align256 (fx+ o1 2304)))
+           (o3 (align256 (fx+ o2 7962624))) (o4 (align256 (fx+ o3 6912)))
+           (o5 (align256 (fx+ o4 2654208))) (o6 (align256 (fx+ o5 2304)))
+           (o7 (align256 (fx+ o6 2304))) (o8 (align256 (fx+ o7 2304)))
+           (o9 (align256 (fx+ o8 9916416))) (o10 (align256 (fx+ o9 8608)))
+           (o11 (align256 (fx+ o10 9916416))))
+      (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o0)) (arg-u64! e 2 (fx+ p o1)) (arg-u64! e 3 dh)
+      (arg-u32! e 4 N) (arg-u32! e 5 1152) (arg-f32! e 6 0.000001)
+      (krun! e "k_vlm_layernorm" N 1 1 256 1 1 0)
+      (lt-gemm! e dh (fx+ p o2) (if (eng-is-hopper e) 0 (fx+ p o3)) dqkv Mp 3456 1152 0)
+      (if (eng-is-hopper e)
+        (let ((tm (eng-tmaps e)))
+          (arg-u64! e 0 dqkv) (arg-u64! e 1 (fx+ p o3)) (arg-u64! e 2 dq) (arg-u64! e 3 dk) (arg-u64! e 4 dv) (arg-u32! e 5 N)
+          (krun! e "k_vlm_bench_siglip_qkv_pad80" N 1 1 256 1 1 0)
+          (encode-tmap-2d! tm dk 1280 N 64 64 3)
+          (encode-tmap-2d! (fx+ tm 128) dk 1280 N 16 64 1)
+          (encode-tmap-2d! (fx+ tm 256) dv 1280 N 64 64 3)
+          (encode-tmap-2d! (fx+ tm 384) dv 1280 N 16 64 1)
+          (arg-ptr! e 0 tm) (arg-ptr! e 1 (fx+ tm 128)) (arg-ptr! e 2 (fx+ tm 256)) (arg-ptr! e 3 (fx+ tm 384))
+          (arg-u64! e 4 dq) (arg-u64! e 5 dao) (arg-u64! e 6 dcu)
+          (arg-u32! e 7 B) (arg-u32! e 8 16) (arg-u32! e 9 72) (arg-f32! e 10 0.11785113)
+          (krun! e "k_vlm_sm90_fa3_d80_full" 6 16 B 384 1 1 61504))
+        (progn
+          (arg-u64! e 0 dqkv) (arg-u64! e 1 dao) (arg-u32! e 2 B) (arg-f32! e 3 0.11785113)
+          (krun! e "k_vlm_flash_siglip_direct_bf16" 12 16 B 256 1 1 0)))
+      ;; Fused O-proj + bias + residual inside cuBLASLt!
+      (lt-gemm! e dao (fx+ p o4) (fx+ p o5) dx Mp 1152 1152 1)
+      (arg-u64! e 0 dx) (arg-u64! e 1 (fx+ p o6)) (arg-u64! e 2 (fx+ p o7)) (arg-u64! e 3 dh)
+      (arg-u32! e 4 N) (arg-u32! e 5 1152) (arg-f32! e 6 0.000001)
+      (krun! e "k_vlm_layernorm" N 1 1 256 1 1 0)
+      ;; Fused FC1 + bias + GELU inside cuBLASLt epilogue!
+      (lt-gemm-ex! e dh (fx+ p o8) (fx+ p o9) dfc Mp 4304 1152 2 0)
+      ;; Fused FC2 + bias + residual inside cuBLASLt!
+      (lt-gemm! e dfc (fx+ p o10) (fx+ p o11) dx Mp 1152 4304 1)
+      (run-siglip-layers e sw (fx+ l 1) B N Mp dx dh dqkv dq dk dv dao dfc dcu))))
+
+(def- run-siglip ((e Eng) (sw SiglipW) (d-rgb i64) (d-act i64) (d-cu i64) (d-out i64) (B i64)) -> i64 !ffi
+  (let* ((N (fx* B 729)) (Mp (fxand (fx+ N 7) -8))
+         (dpat d-act) (dx (align256 (fx+ dpat (fx* Mp 1184))))
+         (dh (align256 (fx+ dx (fx* Mp 2304)))) (dqkv (align256 (fx+ dh (fx* Mp 2304))))
+         (dq (align256 (fx+ dqkv (fx* Mp 6912)))) (dk (align256 (fx+ dq (fx* Mp 2560))))
+         (dv (align256 (fx+ dk (fx* Mp 2560)))) (dao (align256 (fx+ dv (fx* Mp 2560))))
+         (dfc (align256 (fx+ dao (fx* Mp 2304))))
+         (dmq (align256 (fx+ dfc (fx* Mp 8608)))) (dmk (align256 (fx+ dmq 2560)))
+         (dmv (align256 (fx+ dmk (fx* Mp 2304)))) (dma (align256 (fx+ dmv (fx* Mp 2304))))
+         (dmc (align256 (fx+ dma (fx* B 2304)))) (dmh (align256 (fx+ dmc (fx* B 2304)))))
+    (arg-u64! e 0 d-rgb) (arg-u64! e 1 dpat) (arg-u32! e 2 B)
+    (krun! e "k_vlm_bench_siglip_patchify_pad" N 1 1 256 1 1 0)
+    (lt-gemm! e dpat (siglipw-patch-w sw) 0 dx Mp 1152 592 0)
+    (arg-u64! e 0 dx) (arg-u64! e 1 (siglipw-patch-b sw)) (arg-u64! e 2 (siglipw-pos-emb sw)) (arg-u32! e 3 N) (arg-u32! e 4 1152)
+    (krun! e "k_vlm_siglip_add_bias_pos" N 1 1 256 1 1 0)
+    (run-siglip-layers e sw 0 B N Mp dx dh dqkv dq dk dv dao dfc d-cu)
+    ;; Post-encoder LayerNorm + Exact MAP head (no residual after O-proj!)
+    (arg-u64! e 0 dx) (arg-u64! e 1 (siglipw-post-ln-w sw)) (arg-u64! e 2 (siglipw-post-ln-b sw)) (arg-u64! e 3 dh)
+    (arg-u32! e 4 N) (arg-u32! e 5 1152) (arg-f32! e 6 0.000001)
+    (krun! e "k_vlm_layernorm" N 1 1 256 1 1 0)
+    (arg-u64! e 0 (siglipw-probe sw)) (arg-u64! e 1 (siglipw-mq-w sw)) (arg-u64! e 2 (siglipw-mq-b sw)) (arg-u64! e 3 dmq)
+    (krun! e "k_vlm_siglip_map_proj_q" 5 1 1 256 1 1 0)
+    (lt-gemm! e dh (siglipw-mk-w sw) 0 dmk Mp 1152 1152 0)
+    (arg-u64! e 0 dmk) (arg-u64! e 1 (siglipw-mk-b sw)) (arg-u32! e 2 N) (arg-u32! e 3 1152)
+    (krun! e "k_vlm_add_bias_inplace" N 1 1 256 1 1 0)
+    (lt-gemm! e dh (siglipw-mv-w sw) 0 dmv Mp 1152 1152 0)
+    (arg-u64! e 0 dmv) (arg-u64! e 1 (siglipw-mv-b sw)) (arg-u32! e 2 N) (arg-u32! e 3 1152)
+    (krun! e "k_vlm_add_bias_inplace" N 1 1 256 1 1 0)
+    (arg-u64! e 0 dmq) (arg-u64! e 1 dmk) (arg-u64! e 2 dmv) (arg-u64! e 3 dma) (arg-u32! e 4 B) (arg-f32! e 5 0.11785113)
+    (krun! e "k_vlm_siglip_map_attn" B 16 1 128 1 1 0)
+    (lt-gemm! e dma (siglipw-mo-w sw) 0 d-out B 1152 1152 0)
+    (arg-u64! e 0 d-out) (arg-u64! e 1 (siglipw-mo-b sw)) (arg-u32! e 2 B) (arg-u32! e 3 1152)
+    (krun! e "k_vlm_add_bias_inplace" B 1 1 256 1 1 0)
+    (arg-u64! e 0 d-out) (arg-u64! e 1 (siglipw-mln-w sw)) (arg-u64! e 2 (siglipw-mln-b sw)) (arg-u64! e 3 dmc)
+    (arg-u32! e 4 B) (arg-u32! e 5 1152) (arg-f32! e 6 0.000001)
+    (krun! e "k_vlm_layernorm" B 1 1 256 1 1 0)
+    (lt-gemm! e dmc (siglipw-mf1-w sw) 0 dmh B 4304 1152 0)
+    (arg-u64! e 0 dmh) (arg-u64! e 1 (siglipw-mf1-b sw)) (arg-u32! e 2 B) (arg-u32! e 3 4304) (arg-u32! e 4 1)
+    (krun! e "k_vlm_gelu_inplace" B 1 1 256 1 1 0)
+    (lt-gemm! e dmh (siglipw-mf2-w sw) 0 dma B 1152 4304 0)
+    (arg-u64! e 0 d-out) (arg-u64! e 1 dma) (arg-u64! e 2 (siglipw-mf2-b sw)) (arg-u32! e 3 B) (arg-u32! e 4 1152)
+    (krun! e "k_vlm_add_bias_res" B 1 1 256 1 1 0)))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic Window/M-RoPE Planners + 5,000-Resample Whole-Block Bootstrap
+;; ---------------------------------------------------------------------------
+(def- fmix32-host ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxand (fxxor x (fxshr x 16)) 4294967295) 2246822507) 4294967295))
+         (b (fxand (fx* (fxand (fxxor a (fxshr a 13)) 4294967295) 3266489909) 4294967295)))
+    (fxand (fxxor b (fxshr b 16)) 4294967295)))
+
+(def- fill-rope2d-cs ((buf i64) (max-s i64) (pos i64) (d i64)) -> i64 !ffi
+  (cond
+    ((fx>= pos max-s) 0)
+    ((fx>= d 20) (fill-rope2d-cs buf max-s (fx+ pos 1) 0))
+    (t (let* ((freq (c-pow 10000.0 (f64- 0.0 (f64/ (f64 (fx* d 2)) 40.0))))
+              (ang (f64* (f64 pos) freq))
+              (off (fx* (fx+ (fx* pos 20) d) 4)))
+         (ffi-write-f32 buf off (c-cos ang))
+         (ffi-write-f32 buf (fx+ off (fx* (fx* max-s 20) 4)) (c-sin ang))
+         (fill-rope2d-cs buf max-s pos (fx+ d 1))))))
+
+(def- fill-rope3d-cs ((cbuf i64) (sbuf i64) (max-p i64) (pos i64) (d i64)) -> i64 !ffi
+  (cond
+    ((fx>= pos max-p) 0)
+    ((fx>= d 64) (fill-rope3d-cs cbuf sbuf max-p (fx+ pos 1) 0))
+    (t (let* ((freq (c-pow 1000000.0 (f64- 0.0 (f64/ (f64 (fx* d 2)) 128.0))))
+              (ang (f64* (f64 pos) freq))
+              (off (fx* (fx+ (fx* pos 64) d) 4)))
+         (ffi-write-f32 cbuf off (c-cos ang))
+         (ffi-write-f32 sbuf off (c-sin ang))
+         (fill-rope3d-cs cbuf sbuf max-p pos (fx+ d 1))))))
+
+(def- mean-f64-loop ((xs (vec f64)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) (f64/ acc (f64 n)) (mean-f64-loop xs (fx+ i 1) n (f64+ acc (at xs i)))))
+
+(def- boot-one ((rs (vec f64)) (n i64) (seed i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) (c-exp (f64/ acc (f64 n)))
+    (let* ((h (fmix32-host (fxand (fx+ seed (fx* i 2654435761)) 4294967295)))
+           (idx (fxmod h n)))
+      (boot-one rs n seed (fx+ i 1) (f64+ acc (at rs idx))))))
+
+;; O(N) 3-way Dutch National Flag quickselect on a C f64 array (linear even on all-equal duplicates).
+(def- qsel-swap! ((buf i64) (i i64) (j i64)) -> i64 !ffi
+  (let ((vi (ffi-read-f64 buf (fx* i 8))) (vj (ffi-read-f64 buf (fx* j 8))))
+    (ffi-write-f64 buf (fx* i 8) vj) (ffi-write-f64 buf (fx* j 8) vi) 0))
+
+(def- qsel-part3 ((buf i64) (lt i64) (i i64) (gt i64) (piv f64)) -> (pair i64 i64) !ffi
+  (if (fx> i gt) (cons lt gt)
+    (let ((v (ffi-read-f64 buf (fx* i 8))))
+      (cond
+        ((f64< v piv) (progn (qsel-swap! buf lt i) (qsel-part3 buf (fx+ lt 1) (fx+ i 1) gt piv)))
+        ((f64> v piv) (progn (qsel-swap! buf i gt) (qsel-part3 buf lt i (fx- gt 1) piv)))
+        (t (qsel-part3 buf lt (fx+ i 1) gt piv))))))
+
+(def- qsel-kth! ((buf i64) (lo i64) (hi i64) (k i64)) -> f64 !ffi
+  (if (fx>= lo hi) (ffi-read-f64 buf (fx* lo 8))
+    (let* ((piv (ffi-read-f64 buf (fx* (fxshr (fx+ lo hi) 1) 8)))
+           (rg (qsel-part3 buf lo lo hi piv))
+           (lt (car rg)) (gt (cdr rg)))
+      (cond ((fx< k lt) (qsel-kth! buf lo (fx- lt 1) k))
+            ((fx> k gt) (qsel-kth! buf (fx+ gt 1) hi k))
+            (t piv)))))
+
+(def- boot-fill! ((rs (vec f64)) (n i64) (buf i64) (b i64) (nb i64)) -> i64 !ffi
+  (if (fx>= b nb) 0
+    (progn
+      (ffi-write-f64 buf (fx* b 8) (boot-one rs n (fx+ 20261222 (fx* b 1315423911)) 0 0.0))
+      (boot-fill! rs n buf (fx+ b 1) nb))))
+
+;; Computes (geomean, ci95_lo, ci95_hi, fam_ci95_lo, fam_ci95_hi) in O(B) via quickselect.
+(def- bootstrap-ci ((rs (vec f64))) -> (vec f64) !ffi
+  (let* ((n (len rs))
+         (gm (c-exp (mean-f64-loop rs 0 n 0.0)))
+         (buf (c-malloc (fx* 5000 8)))
+         (_ (boot-fill! rs n buf 0 5000))
+         (c18 (qsel-kth! buf 0 4999 18))
+         (c125 (qsel-kth! buf 19 4999 125))
+         (c4874 (qsel-kth! buf 126 4999 4874))
+         (c4981 (qsel-kth! buf 4875 4999 4981)))
+    (c-free buf)
+    ;; Nominal 95%: indices 125 (2.5%) & 4874 (97.5%); Bonferroni alpha/7 (99.286%): 18 & 4981
+    (vec gm c125 c4874 c18 c4981)))
+
+;; ---------------------------------------------------------------------------
+;; Per-row / Per-step Gate N Numeric Parity Checker (BF16 GPU vs F32 PyTorch dump)
+;; ---------------------------------------------------------------------------
+;; NaN-safe fail-closed IEEE-754 float predicates (return nil on any NaN input).
+(def- f64-ge? ((a f64) (b f64)) -> bool (and (f64= a a) (f64= b b) (not (f64< a b))))
+(def- f64-le? ((a f64) (b f64)) -> bool (and (f64= a a) (f64= b b) (not (f64> a b))))
+(def- f64-min-nan ((a f64) (b f64)) -> f64 (cond ((not (f64= a a)) a) ((not (f64= b b)) b) ((f64< a b) a) (t b)))
+(def- f64-max-nan ((a f64) (b f64)) -> f64 (cond ((not (f64= a a)) a) ((not (f64= b b)) b) ((f64> a b) a) (t b)))
+
+(def- cmp-f32-bf16-row ((hb i64) (hf i64) (cols i64) (j i64) (dot f64) (aa f64) (bb f64) (d2 f64) (ma f64) (rm f64) (nf i64)) -> (vec f64) !ffi
+  (if (fx>= j cols)
+    (let* ((nr (c-sqrt bb)) (den (c-sqrt (f64* aa bb)))
+           (cos (cond ((f64< nr 0.000001) 1.0) ((f64> den 0.0) (f64/ dot den)) (t 0.0)))
+           (rl2 (if (f64< nr 0.000001) ma (f64/ (c-sqrt d2) nr))))
+      (vec cos rl2 ma rm (f64 nf) nr))
+    (let* ((u16 (ffi-read-u16 hb (fx* j 2))) (a (bf16->f64 u16)) (b (ffi-read-f32 hf (fx* j 4)))
+           (bad (or (fx= (fxand u16 32640) 32640) (not (f64= b b)) (f64> (f64-abs b) 340282350000000000000000000000000000000.0)))
+           (df (f64- a b)) (adf (f64-abs df)) (ab (f64-abs b)))
+      (cmp-f32-bf16-row hb hf cols (fx+ j 1) (f64+ dot (f64* a b)) (f64+ aa (f64* a a)) (f64+ bb (f64* b b))
+                        (f64+ d2 (f64* df df)) (f64-max-nan ma adf) (f64-max-nan rm ab) (if bad (fx+ nf 1) nf)))))
+
+(def- cmp-bf16-bf16-row ((ha i64) (hb i64) (cols i64) (j i64) (dot f64) (aa f64) (bb f64) (d2 f64) (ma f64) (rm f64) (nf i64)) -> (vec f64) !ffi
+  (if (fx>= j cols)
+    (let* ((nr (c-sqrt bb)) (den (c-sqrt (f64* aa bb)))
+           (cos (cond ((f64< nr 0.000001) 1.0) ((f64> den 0.0) (f64/ dot den)) (t 0.0)))
+           (rl2 (if (f64< nr 0.000001) ma (f64/ (c-sqrt d2) nr))))
+      (vec cos rl2 ma rm (f64 nf) nr))
+    (let* ((u0 (ffi-read-u16 ha (fx* j 2))) (u1 (ffi-read-u16 hb (fx* j 2)))
+           (bad (or (fx= (fxand u0 32640) 32640) (fx= (fxand u1 32640) 32640)))
+           (a (bf16->f64 u0)) (b (bf16->f64 u1)) (df (f64- a b)) (adf (f64-abs df)) (ab (f64-abs b)))
+      (cmp-bf16-bf16-row ha hb cols (fx+ j 1) (f64+ dot (f64* a b)) (f64+ aa (f64* a a)) (f64+ bb (f64* b b))
+                         (f64+ d2 (f64* df df)) (f64-max-nan ma adf) (f64-max-nan rm ab) (if bad (fx+ nf 1) nf)))))
+
+;; Per-row / per-step Section 5.3 Gate N predicate (enforces ||ref||_2 < 1e-6 -> max_abs <= 1e-4).
+(def- row-ok? ((c f64) (l2 f64) (ma f64) (rm f64) (nf f64) (nr f64) (cmin f64) (l2max f64) (afl f64) (rk f64)) -> bool
+  (if (f64< nr 0.000001)
+    (and (f64-le? ma 0.0001) (f64< nf 0.5))
+    (and (f64-ge? c cmin) (f64-le? l2 l2max) (f64-le? ma (f64-max afl (f64* rk rm))) (f64< nf 0.5))))
+
+(def- check-all-rows-f32 ((hb i64) (hf i64) (rows i64) (cols i64) (r i64) (cmin f64) (l2max f64) (afl f64) (rk f64)
+                          (min-c f64) (max-l2 f64) (max-a f64) (max-rm f64) (nf-tot i64) (bad-r i64)) -> (vec f64) !ffi
+  (if (fx>= r rows) (vec min-c max-l2 max-a max-rm (f64 nf-tot) (f64 bad-r))
+    (let* ((v (cmp-f32-bf16-row (fx+ hb (fx* r (fx* cols 2))) (fx+ hf (fx* r (fx* cols 4))) cols 0 0.0 0.0 0.0 0.0 0.0 0.0 0))
+           (c (at v 0)) (l2 (at v 1)) (ma (at v 2)) (rm (at v 3)) (nf (if (f64> (at v 4) 0.5) 1 0))
+           (ok (row-ok? c l2 ma rm (at v 4) (at v 5) cmin l2max afl rk)))
+      (check-all-rows-f32 hb hf rows cols (fx+ r 1) cmin l2max afl rk (f64-min-nan c min-c) (f64-max-nan max-l2 l2)
+                          (f64-max-nan max-a ma) (f64-max-nan max-rm rm) (fx+ nf-tot nf) (if ok bad-r (fx+ bad-r 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Qwen Workload Setup (Window Perm, 2D/3D RoPE tables, Static Graph Capture)
+;; ---------------------------------------------------------------------------
+(def- build-qwen-work ((e Eng) (qw QwenW) (wl str) (img-h i64) (img-w i64) (ni i64) (seq-len i64)
+                       (vis-runs (list (pair i64 i64))) (rgb-id i64) (pr-id i64) (cap-fp8 bool)) -> QwenWork (!io !ffi)
+  (let* ((hp (fx/ img-h 14)) (wp (fx/ img-w 14)) (hm (fx/ hp 2)) (wm (fx/ wp 2))
+         (n-per (fx* hp wp)) (n-patches (fx* ni n-per)) (n-vis (fx/ n-patches 4))
+         (h-perm (c-calloc n-patches 4)) (h-pos-hw (c-calloc (fx* n-patches 2) 4))
+         (h-invm (c-calloc n-vis 4)) (h-cuw (c-calloc 2048 4)) (h-cuf (c-calloc (fx+ ni 1) 4))
+         (h-mord (c-calloc n-vis 4))
+         ;; Build O(N_patches) window perm, pos_hw, cu_win, and inv_m
+         (n-wins (let ((out-c (c-calloc 4 4)))
+                   ;; Fill via clean helper loop
+                   (ffi-write-i32 out-c 0 0) (ffi-write-i32 out-c 4 0) (ffi-write-i32 out-c 8 0)
+                   (let ((res (fill-vit-plan-imgs h-perm h-pos-hw h-mord h-cuw h-cuf ni hm wm wp n-per 0 out-c)))
+                     (c-free out-c) res)))
+         (_ (invert-perm-loop h-mord h-invm 0 n-vis))
+         (h-r2d (c-calloc (fx* 2 (fx* 128 20)) 4))
+         (_ (fill-rope2d-cs h-r2d 128 0 0))
+         (h-c3d (c-calloc (fx* 4096 64) 4)) (h-s3d (c-calloc (fx* 4096 64) 4))
+         (_ (fill-rope3d-cs h-c3d h-s3d 4096 0 0))
+         ;; Build prompt IDs, vis scatter pairs, and 3D M-RoPE positions
+         (h-ids (c-calloc (if (fx> seq-len 0) seq-len 1) 4))
+         (h-vp (c-calloc (fx* (if (fx> n-vis 0) n-vis 1) 2) 4))
+         (h-p3d (c-calloc (fx* (if (fx> seq-len 0) seq-len 1) 3) 4))
+         (max-pos (if (fx> seq-len 0) (fill-prompt-and-mrope h-ids h-vp h-p3d seq-len hm wm vis-runs pr-id) 0))
+         (h-cullm (c-calloc 2 4)) (_ (ffi-write-i32 h-cullm 0 0)) (_ (ffi-write-i32 h-cullm 4 seq-len))
+         ;; Allocate GPU buffers
+         (act-bytes (max-i64 1073741824 (fx* (max-i64 n-patches seq-len) 131072)))
+         (d-act (tracked-alloc e act-bytes))
+         (d-kv (if (fx> seq-len 0) (tracked-alloc e 234881024) 0))
+         (d-ctrl (tracked-alloc e 2048))
+         (d-rgb (tracked-alloc e (fx* ni (fx* img-h (fx* img-w 3)))))
+         (d-ids (tracked-alloc e (max-i64 256 (fx* seq-len 4))))
+         (d-vp (tracked-alloc e (max-i64 256 (fx* n-vis 8))))
+         (d-perm (tracked-alloc e (fx* n-patches 4))) (d-invm (tracked-alloc e (fx* n-vis 4)))
+         (d-phw (tracked-alloc e (fx* n-patches 8))) (d-r2d (tracked-alloc e (fx* 2 (fx* 128 80))))
+         (d-cuw (tracked-alloc e (fx* (fx+ n-wins 1) 4))) (d-cuf (tracked-alloc e (fx* (fx+ ni 1) 4)))
+         (d-p3d (tracked-alloc e (max-i64 256 (fx* seq-len 12))))
+         (d-c3d (tracked-alloc e (fx* 4096 256))) (d-s3d (tracked-alloc e (fx* 4096 256)))
+         (d-cullm (tracked-alloc e 16))
+         (d-bv (tracked-alloc e 1024)) (d-bi (tracked-alloc e 1024)) (d-bnf (tracked-alloc e 1024))
+         (d-ot (tracked-alloc e 512)) (d-ptok (tracked-alloc e 64)) (d-nf (tracked-alloc e 64)))
+    ;; Upload metadata + generate RGB8 on GPU
+    (c-cu-htod d-perm h-perm (fx* n-patches 4)) (c-cu-htod d-invm h-invm (fx* n-vis 4))
+    (c-cu-htod d-phw h-pos-hw (fx* n-patches 8)) (c-cu-htod d-r2d h-r2d (fx* 2 (fx* 128 80)))
+    (c-cu-htod d-cuw h-cuw (fx* (fx+ n-wins 1) 4)) (c-cu-htod d-cuf h-cuf (fx* (fx+ ni 1) 4))
+    (if (fx> seq-len 0)
+      (progn (c-cu-htod d-ids h-ids (fx* seq-len 4)) (c-cu-htod d-vp h-vp (fx* n-vis 8))
+             (c-cu-htod d-p3d h-p3d (fx* seq-len 12)) (c-cu-htod d-cullm h-cullm 8)) 0)
+    (c-cu-htod d-c3d h-c3d (fx* 4096 256)) (c-cu-htod d-s3d h-s3d (fx* 4096 256))
+    (c-cu-memset8 d-nf 0 64)
+    (arg-u64! e 0 d-rgb) (arg-u32! e 1 rgb-id) (arg-u32! e 2 (fx* ni (fx* img-h (fx* img-w 3))))
+    (krun! e "k_vlm_bench_init_rgb8" (fx/ (fx+ (fx* ni (fx* img-h (fx* img-w 3))) 255) 256) 1 1 256 1 1 0)
+    (ksync! e)
+    (c-free h-perm) (c-free h-pos-hw) (c-free h-invm) (c-free h-cuw) (c-free h-cuf) (c-free h-mord)
+    (c-free h-r2d) (c-free h-c3d) (c-free h-s3d) (c-free h-ids) (c-free h-vp) (c-free h-p3d) (c-free h-cullm)
+    (let ((wk (make-qwenwork d-act d-kv d-ctrl d-rgb d-ids d-vp d-perm d-invm d-phw d-r2d d-cuw d-cuf
+                             d-p3d d-c3d d-s3d d-cullm d-bv d-bi d-bnf d-ot d-ptok d-nf
+                             img-h img-w ni n-patches n-vis n-wins seq-len max-pos 0 0 0 0)))
+      ;; Initialize d-ctrl immutable header + identity page_table[0..255] BEFORE any prefill launches!
+      (reset-ctrl! e wk 0)
+      wk)))
+
+;; Frees every tracked GPU buffer owned by a QwenWork instance symmetrically via tracked-free.
+(def- free-qwen-work! ((e Eng) (wk QwenWork)) -> i64 !ffi
+  (let* ((np (qwenwork-n-patches wk)) (nv (qwenwork-n-vis wk)) (nw (qwenwork-n-wins wk))
+         (sl (qwenwork-seq-len wk)) (ni (qwenwork-ni wk))
+         (act-bytes (max-i64 1073741824 (fx* (max-i64 np sl) 131072))))
+    (tracked-free e (qwenwork-d-act wk) act-bytes)
+    (if (not (fx= (qwenwork-d-kv wk) 0)) (tracked-free e (qwenwork-d-kv wk) 234881024) 0)
+    (tracked-free e (qwenwork-d-ctrl wk) 2048)
+    (tracked-free e (qwenwork-d-rgb wk) (fx* ni (fx* (qwenwork-H wk) (fx* (qwenwork-W wk) 3))))
+    (tracked-free e (qwenwork-d-ids wk) (max-i64 256 (fx* sl 4)))
+    (tracked-free e (qwenwork-d-vis-pairs wk) (max-i64 256 (fx* nv 8)))
+    (tracked-free e (qwenwork-d-perm wk) (fx* np 4))
+    (tracked-free e (qwenwork-d-invm wk) (fx* nv 4))
+    (tracked-free e (qwenwork-d-pos-hw wk) (fx* np 8))
+    (tracked-free e (qwenwork-d-rope2d wk) (fx* 2 (fx* 128 80)))
+    (tracked-free e (qwenwork-d-cu-win wk) (fx* (fx+ nw 1) 4))
+    (tracked-free e (qwenwork-d-cu-full wk) (fx* (fx+ ni 1) 4))
+    (tracked-free e (qwenwork-d-pos3d wk) (max-i64 256 (fx* sl 12)))
+    (tracked-free e (qwenwork-d-cos3d wk) (fx* 4096 256))
+    (tracked-free e (qwenwork-d-sin3d wk) (fx* 4096 256))
+    (tracked-free e (qwenwork-d-cu-llm wk) 16)
+    (tracked-free e (qwenwork-d-bv wk) 1024)
+    (tracked-free e (qwenwork-d-bi wk) 1024)
+    (tracked-free e (qwenwork-d-bnf wk) 1024)
+    (tracked-free e (qwenwork-d-ot wk) 512)
+    (tracked-free e (qwenwork-d-ptok wk) 64)
+    (tracked-free e (qwenwork-d-nf wk) 64) 0))
+
+(def- fill-vit-plan-rc ((h-perm i64) (h-phw i64) (h-mord i64) (base-p i64) (base-m i64)
+                        (wp i64) (wm i64) (wy i64) (wx i64) (mh i64) (mw i64) (r i64) (c i64) (oc i64)) -> i64 !ffi
+  (cond
+    ((fx>= r mh) 0)
+    ((fx>= c mw) (fill-vit-plan-rc h-perm h-phw h-mord base-p base-m wp wm wy wx mh mw (fx+ r 1) 0 oc))
+    (t (let* ((rr (fx+ wy r)) (cc (fx+ wx c))
+              (mi (ffi-read-i32 oc 4)) (pi (ffi-read-i32 oc 0))
+              (p0 (fx+ base-p (fx+ (fx* (fx* rr 2) wp) (fx* cc 2))))
+              (p1 (fx+ p0 1)) (p2 (fx+ p0 wp)) (p3 (fx+ p2 1)))
+         (ffi-write-i32 h-mord (fx* mi 4) (fx+ base-m (fx+ (fx* rr wm) cc)))
+         (ffi-write-i32 oc 4 (fx+ mi 1))
+         (ffi-write-i32 h-perm (fx* pi 4) p0) (ffi-write-i32 h-phw (fx* pi 8) (fx* rr 2)) (ffi-write-i32 h-phw (fx+ (fx* pi 8) 4) (fx* cc 2))
+         (ffi-write-i32 h-perm (fx* (fx+ pi 1) 4) p1) (ffi-write-i32 h-phw (fx* (fx+ pi 1) 8) (fx* rr 2)) (ffi-write-i32 h-phw (fx+ (fx* (fx+ pi 1) 8) 4) (fx+ (fx* cc 2) 1))
+         (ffi-write-i32 h-perm (fx* (fx+ pi 2) 4) p2) (ffi-write-i32 h-phw (fx* (fx+ pi 2) 8) (fx+ (fx* rr 2) 1)) (ffi-write-i32 h-phw (fx+ (fx* (fx+ pi 2) 8) 4) (fx* cc 2))
+         (ffi-write-i32 h-perm (fx* (fx+ pi 3) 4) p3) (ffi-write-i32 h-phw (fx* (fx+ pi 3) 8) (fx+ (fx* rr 2) 1)) (ffi-write-i32 h-phw (fx+ (fx* (fx+ pi 3) 8) 4) (fx+ (fx* cc 2) 1))
+         (ffi-write-i32 oc 0 (fx+ pi 4))
+         (fill-vit-plan-rc h-perm h-phw h-mord base-p base-m wp wm wy wx mh mw r (fx+ c 1) oc)))))
+
+(def- fill-vit-plan-wins ((h-perm i64) (h-phw i64) (h-mord i64) (h-cuw i64) (base-p i64) (base-m i64)
+                          (hm i64) (wm i64) (wp i64) (wy i64) (wx i64) (oc i64)) -> i64 !ffi
+  (cond
+    ((fx>= wy hm) 0)
+    ((fx>= wx wm) (fill-vit-plan-wins h-perm h-phw h-mord h-cuw base-p base-m hm wm wp (fx+ wy 4) 0 oc))
+    (t (let* ((mh (if (fx< (fx- hm wy) 4) (fx- hm wy) 4))
+              (mw (if (fx< (fx- wm wx) 4) (fx- wm wx) 4))
+              (wn (ffi-read-i32 oc 8)))
+         (ffi-write-i32 h-cuw (fx* wn 4) (ffi-read-i32 oc 0))
+         (fill-vit-plan-rc h-perm h-phw h-mord base-p base-m wp wm wy wx mh mw 0 0 oc)
+         (ffi-write-i32 oc 8 (fx+ wn 1))
+         (ffi-write-i32 h-cuw (fx* (fx+ wn 1) 4) (ffi-read-i32 oc 0))
+         (fill-vit-plan-wins h-perm h-phw h-mord h-cuw base-p base-m hm wm wp wy (fx+ wx 4) oc)))))
+
+(def- fill-vit-plan-imgs ((h-perm i64) (h-phw i64) (h-mord i64) (h-cuw i64) (h-cuf i64)
+                          (ni i64) (hm i64) (wm i64) (wp i64) (n-per i64) (im i64) (oc i64)) -> i64 !ffi
+  (if (fx>= im ni)
+    (progn (ffi-write-i32 h-cuf (fx* ni 4) (ffi-read-i32 oc 0)) (ffi-read-i32 oc 8))
+    (progn
+      (ffi-write-i32 h-cuf (fx* im 4) (ffi-read-i32 oc 0))
+      (fill-vit-plan-wins h-perm h-phw h-mord h-cuw (fx* im n-per) (fx* im (fx* hm wm)) hm wm wp 0 0 oc)
+      (fill-vit-plan-imgs h-perm h-phw h-mord h-cuw h-cuf ni hm wm wp n-per (fx+ im 1) oc))))
+
+(def- invert-perm-loop ((src i64) (dst i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 dst (fx* (ffi-read-i32 src (fx* i 4)) 4) i)
+           (invert-perm-loop src dst (fx+ i 1) n))))
+
+;; O(N) linear prompt/M-RoPE planner advancing sorted visual-run list head in a single pass.
+(def- fill-prompt-mrope-loop ((h-ids i64) (h-vp i64) (h-p3d i64) (seq-len i64) (hm i64) (wm i64)
+                              (runs (list (pair i64 i64))) (k0 i64) (k1 i64) (i i64) (p-cur i64) (vi i64) (mp i64)) -> i64 !ffi
+  (cond
+    ((fx>= i seq-len) mp)
+    ((and (not (null runs)) (fx= (car (car runs)) i))
+     (let* ((cnt (cdr (car runs)))
+            (mp2 (fill-vis-run-loop h-ids h-vp h-p3d i cnt p-cur vi wm 0 mp)))
+       (fill-prompt-mrope-loop h-ids h-vp h-p3d seq-len hm wm (cdr runs) k0 k1 (fx+ i cnt)
+                               (fx+ p-cur (if (fx> hm wm) hm wm)) (fx+ vi cnt) mp2)))
+    (t
+     (let* ((h (fmix32-host (fxxor (fmix32-host (fxxor i k1)) k0)))
+            (tok (fx+ 100 (fxmod h 30000))))
+       (ffi-write-i32 h-ids (fx* i 4) tok)
+       (ffi-write-i32 h-p3d (fx* (fx* i 3) 4) p-cur)
+       (ffi-write-i32 h-p3d (fx* (fx+ (fx* i 3) 1) 4) p-cur)
+       (ffi-write-i32 h-p3d (fx* (fx+ (fx* i 3) 2) 4) p-cur)
+       (fill-prompt-mrope-loop h-ids h-vp h-p3d seq-len hm wm runs k0 k1 (fx+ i 1)
+                               (fx+ p-cur 1) vi (if (fx> p-cur mp) p-cur mp))))))
+
+(def- fill-vis-run-loop ((h-ids i64) (h-vp i64) (h-p3d i64) (i0 i64) (cnt i64) (p-cur i64)
+                         (vi0 i64) (wm i64) (k i64) (mp i64)) -> i64 !ffi
+  (if (fx>= k cnt) mp
+    (let* ((tok-pos (fx+ i0 k)) (r (fx/ k wm)) (c (fxmod k wm))
+           (ph (fx+ p-cur r)) (pw (fx+ p-cur c))
+           (mp1 (if (fx> ph mp) ph mp)) (mp2 (if (fx> pw mp1) pw mp1)))
+      (ffi-write-i32 h-ids (fx* tok-pos 4) 151655)
+      (ffi-write-i32 h-vp (fx* (fx+ vi0 k) 8) tok-pos)
+      (ffi-write-i32 h-vp (fx+ (fx* (fx+ vi0 k) 8) 4) (fx+ vi0 k))
+      (ffi-write-i32 h-p3d (fx* (fx* tok-pos 3) 4) p-cur)
+      (ffi-write-i32 h-p3d (fx* (fx+ (fx* tok-pos 3) 1) 4) ph)
+      (ffi-write-i32 h-p3d (fx* (fx+ (fx* tok-pos 3) 2) 4) pw)
+      (fill-vis-run-loop h-ids h-vp h-p3d i0 cnt p-cur vi0 wm (fx+ k 1) mp2))))
+
+(def- fill-prompt-and-mrope ((h-ids i64) (h-vp i64) (h-p3d i64) (seq-len i64) (hm i64) (wm i64)
+                             (runs (list (pair i64 i64))) (pr-id i64)) -> i64 !ffi
+  (fill-prompt-mrope-loop h-ids h-vp h-p3d seq-len hm wm runs
+                          (fmix32-host pr-id) (fmix32-host (fxand (fxxor pr-id 2654435769) 4294967295))
+                          0 0 0 0))
+
+;; ---------------------------------------------------------------------------
+;; Reset BenchDecodeCtrl + Capture & Replay 63 Decode Steps
+;; ---------------------------------------------------------------------------
+(def- reset-ctrl! ((e Eng) (wk QwenWork) (tok0 i64)) -> i64 !ffi
+  (let ((hc (c-calloc 1 1200)))
+    (ffi-write-i32 hc 0 tok0) (ffi-write-i32 hc 4 (qwenwork-seq-len wk))
+    (ffi-write-i32 hc 8 (fx+ (qwenwork-max-pos wk) 1)) (ffi-write-i32 hc 12 0) (ffi-write-i32 hc 16 0)
+    (ffi-write-i32 hc 20 4096) (ffi-write-i32 hc 24 256) (ffi-write-i32 hc 28 256)
+    (ffi-write-i32 hc 32 4096) (ffi-write-i32 hc 36 63) (ffi-write-i32 hc 40 152064)
+    (let ((pt (fill-pt-id hc 0 256)))
+      (c-cu-htod (qwenwork-d-ctrl wk) hc 1152) (c-free hc) pt)))
+
+(def- fill-pt-id ((hc i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 hc (fx+ 128 (fx* i 4)) i) (fill-pt-id hc (fx+ i 1) n))))
+
+(def- capture-decode-graph ((e Eng) (qw QwenW) (wk QwenWork) (use-fp8 bool) (d-logits i64)) -> (pair i64 i64) !ffi
+  (progn
+    (reset-ctrl! e wk 100)
+    (cu-ok! "gbeg" (c-cu-gbeg (eng-st e) 0))
+    (emit-decode-one-step e qw wk use-fp8 d-logits)
+    (cu-ok! "gend" (c-cu-gend (eng-st e) (eng-sc e)))
+    (let* ((cg (ffi-read-i64 (eng-sc e) 0))
+           (_ (cu-ok! "ginst" (c-cu-ginst (eng-sc e) cg 0)))
+           (ge (ffi-read-i64 (eng-sc e) 0)))
+      (cu-ok! "gup" (c-cu-gup ge (eng-st e)))
+      (ksync! e)
+      (cons cg ge))))
+
+(def- replay-63 ((e Eng) (ge i64) (k i64)) -> i64 !ffi
+  (if (fx>= k 63) 0 (progn (cu-ok! "grun" (c-cu-grun ge (eng-st e))) (replay-63 e ge (fx+ k 1)))))
+
+(def- alien-l2-flush ((e Eng) (salt i64)) -> i64 !ffi
+  (progn
+    (arg-u64! e 0 (eng-d-l2 e)) (arg-u64! e 1 (eng-d-l2w e)) (arg-u32! e 2 67108864) (arg-u32! e 3 salt)
+    (krun! e "k_vlm_bench_l2_stabilize" 2048 1 1 256 1 1 0) (ksync! e)))
+
+;; Captures ViT + Prefill into a reusable CUDA Graph outside timed cuts for matched graph boundaries.
+(def- capture-prefill-graph ((e Eng) (qw QwenW) (wk QwenWork) (d-vis i64) (d-log i64) (d-lh i64)) -> (pair i64 i64) !ffi
+  (progn
+    (reset-ctrl! e wk 0)
+    (cu-ok! "gbeg_p" (c-cu-gbeg (eng-st e) 0))
+    (run-qwen-vit e qw wk d-vis)
+    (run-qwen-prefill e qw wk d-vis d-log d-lh)
+    (cu-ok! "gend_p" (c-cu-gend (eng-st e) (eng-sc e)))
+    (let* ((cg (ffi-read-i64 (eng-sc e) 0))
+           (_ (cu-ok! "ginst_p" (c-cu-ginst (eng-sc e) cg 0)))
+           (ge (ffi-read-i64 (eng-sc e) 0)))
+      (cu-ok! "gup_p" (c-cu-gup ge (eng-st e)))
+      (ksync! e)
+      (cons cg ge))))
+
+;; Builds a seeded balanced permutation of n/2 ABBA (0) and n/2 BAAB (1) blocks (seed = 20261222).
+(def- fill-sched-init! ((buf i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 buf (fx* i 4) (if (fx< i (fx/ n 2)) 0 1)) (fill-sched-init! buf (fx+ i 1) n))))
+
+(def- shuffle-sched! ((buf i64) (i i64)) -> i64 !ffi
+  (if (fx<= i 0) 0
+    (let* ((j (fxmod (fmix32-host (fx+ 20261222 (fx* i 2654435761))) (fx+ i 1)))
+           (vi (ffi-read-i32 buf (fx* i 4))) (vj (ffi-read-i32 buf (fx* j 4))))
+      (ffi-write-i32 buf (fx* i 4) vj) (ffi-write-i32 buf (fx* j 4) vi)
+      (shuffle-sched! buf (fx- i 1)))))
+
+(def- make-abba-sched ((n i64)) -> i64 !ffi
+  (let ((buf (c-calloc (max-i64 2 n) 4)))
+    (fill-sched-init! buf 0 n)
+    (shuffle-sched! buf (fx- n 1)) buf))
+
+;; Executes one timed Qwen2.5-VL E2E cut (ViT + Prefill graph + 63x Decode graph), verifying prefill & decode status.
+(def- alien-cut-qwen ((e Eng) (qw QwenW) (wk QwenWork) (pge i64) (ge i64) (d-vis i64) (d-log i64) (d-lh i64)) -> (vec f64) !ffi
+  (let* ((sc (eng-sc e))
+         (_ (c-cu-memset8 (qwenwork-d-kv wk) 0 234881024))
+         (_ (reset-ctrl! e wk 0))
+         (_ (ksync! e))
+         (t0 (mono-ns sc))
+         (_ (if (not (fx= pge 0))
+              (cu-ok! "grun_pre" (c-cu-grun pge (eng-st e)))
+              (progn (run-qwen-vit e qw wk d-vis) (run-qwen-prefill e qw wk d-vis d-log d-lh))))
+         (_ (ksync! e))
+         (t1 (mono-ns sc))
+         ;; Verify prefill status==0 BEFORE reset-ctrl! so prefill faults are never silently cleared!
+         (_ (cu-ok! "dtoh pst" (c-cu-dtoh sc (qwenwork-d-ctrl wk) 20)))
+         (_ (assert! "prefill_status==0" (fx= (ffi-read-i32 sc 16) 0) "fault latched during prefill"))
+         (_ (cu-ok! "dtoh tok0" (c-cu-dtoh sc (qwenwork-d-ptok wk) 4)))
+         (tok0 (ffi-read-i32 sc 0))
+         (_ (reset-ctrl! e wk tok0))
+         (_ (replay-63 e ge 0))
+         (_ (ksync! e))
+         (t2 (mono-ns sc))
+         (_ (cu-ok! "dtoh st" (c-cu-dtoh sc (qwenwork-d-ctrl wk) 20)))
+         (_ (assert! "decode_status==0" (fx= (ffi-read-i32 sc 16) 0) "fault latched during decode"))
+         (_ (assert! "decode_steps==63" (fx= (ffi-read-i32 sc 12) 63) "step_idx != 63")))
+    (vec (f64/ (f64 (fx- t1 t0)) 1000000.0) (f64/ (f64 (fx- t2 t1)) 1000000.0) (f64/ (f64 (fx- t2 t0)) 1000000.0))))
+
+;; ---------------------------------------------------------------------------
+;; Counterbalanced Seeded 20-Block Paired ABBA Runner (10 ABBA + 10 BAAB)
+;; ---------------------------------------------------------------------------
+(def- run-abba-blocks ((e Eng) (w Worker) (wl str) (arm str) (kind str)
+                       (qw (? QwenW)) (wk (? QwenWork)) (pge i64) (ge i64) (d-vis i64) (d-log i64) (d-lh i64)
+                       (sw (? SiglipW)) (d-srgb i64) (d-sact i64) (d-scu i64) (d-sout i64) (sb i64)
+                       (sched i64) (blk i64) (n-blks i64) (ra (list f64)) (rb (list f64)) (lrs (list f64))
+                       (a-ttft (list f64)) (b-ttft (list f64)) (a-dec (list f64)) (b-dec (list f64))) -> any (!io !ffi)
+  (if (fx>= blk n-blks)
+    (let* ((lrv (list->vec-f64 (reverse lrs)))
+           (ci (bootstrap-ci lrv))
+           (amed (s/median-f64 ra)) (bmed (s/median-f64 rb))
+           (gm (at ci 0)) (clo (at ci 1)) (chi (at ci 2)) (fclo (at ci 3)) (fchi (at ci 4))
+           (m (put (put (put (put (put (put (put (put (make-map)
+                  "alien_med_ms" amed) "rival_med_ms" bmed) "geomean_speedup" gm)
+                  "ci95_lo" clo) "ci95_hi" chi) "bonf_ci95_lo" fclo) "bonf_ci95_hi" fchi)
+                  "blocks" n-blks))
+           (m2 (if (equal kind "qwen")
+                 (put (put (put (put m "alien_ttft_med_ms" (s/median-f64 a-ttft))
+                                "rival_ttft_med_ms" (s/median-f64 b-ttft))
+                           "alien_dec63_med_ms" (s/median-f64 a-dec))
+                      "rival_dec63_med_ms" (s/median-f64 b-dec))
+                 m)))
+      (put (put m2 "raw_alien_ms" (list->vec-f64 (reverse ra))) "raw_rival_ms" (list->vec-f64 (reverse rb))))
+    (let* ((baab (fx= (ffi-read-i32 sched (fx* blk 4)) 1))
+           (salt0 (fx+ 1000 (fx* blk 4)))
+           (c0 (run-one-cut e w wl arm kind (if baab nil t) salt0 qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb))
+           (c1 (run-one-cut e w wl arm kind (if baab t nil) (fx+ salt0 1) qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb))
+           (c2 (run-one-cut e w wl arm kind (if baab t nil) (fx+ salt0 2) qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb))
+           (c3 (run-one-cut e w wl arm kind (if baab nil t) (fx+ salt0 3) qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb))
+           (va1 (if baab c1 c0)) (va2 (if baab c2 c3))
+           (vb1 (if baab c0 c1)) (vb2 (if baab c3 c2))
+           (ae1 (at va1 2)) (ae2 (at va2 2)) (be1 (at vb1 2)) (be2 (at vb2 2))
+           (lr (c-log (f64/ (f64+ be1 be2) (f64+ ae1 ae2)))))
+      (if (fx= (fxmod (fx+ blk 1) 5) 0)
+        (print (cat "  [ABBA] " wl " vs " arm " block " (str (fx+ blk 1)) "/" (str n-blks)
+                    " A=" (s/fmt-f64-2 (f64* 0.5 (f64+ ae1 ae2))) "ms B=" (s/fmt-f64-2 (f64* 0.5 (f64+ be1 be2))) "ms")) 0)
+      (run-abba-blocks e w wl arm kind qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb
+                       sched (fx+ blk 1) n-blks (cons ae2 (cons ae1 ra)) (cons be2 (cons be1 rb)) (cons lr lrs)
+                       (cons (at va2 0) (cons (at va1 0) a-ttft)) (cons (at vb2 0) (cons (at vb1 0) b-ttft))
+                       (cons (at va2 1) (cons (at va1 1) a-dec)) (cons (at vb2 1) (cons (at vb1 1) b-dec))))))
+
+;; Runs seeded ABBA blocks armed with real Gate Z LD_PRELOAD allocator interposer hooks and fail-closed validity.
+(def- run-abba-checked ((e Eng) (w Worker) (wl str) (arm str) (kind str)
+                        (qw any) (wk any) (pge i64) (ge i64) (d-vis i64) (d-log i64) (d-lh i64)
+                        (sw any) (d-srgb i64) (d-sact i64) (d-scu i64) (d-sout i64) (sb i64)
+                        (n-blks i64) (gates-ok bool)) -> any (!io !ffi)
+  (let* ((sc (eng-sc e)) (sched (make-abba-sched n-blks)) (a0 (ffi-read-i64 (eng-alloc-stats e) 0))
+         (rc0 (c-cu-minfo sc (fx+ sc 8))) (free0 (ffi-read-i64 sc 0)) (_ (c-gz-arm 1))
+         (m (run-abba-blocks e w wl arm kind qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb
+                             sched 0 n-blks nil nil nil nil nil nil nil))
+         (gz-tot (c-gz-counts sc (fx+ sc 8) (fx+ sc 16)))
+         (gz-dev (ffi-read-i64 sc 0)) (gz-pin (ffi-read-i64 sc 8)) (gz-drv (ffi-read-i64 sc 16)) (_ (c-gz-arm 0))
+         (rc1 (c-cu-minfo sc (fx+ sc 8))) (free1 (ffi-read-i64 sc 0)) (_ (c-free sched))
+         (a1 (ffi-read-i64 (eng-alloc-stats e) 0))
+         (vdelta (if (and (fx= rc0 0) (fx= rc1 0)) (fx- free1 free0) -1))
+         (gz-ok (and (fx= rc0 0) (fx= rc1 0) (fx= gz-tot 0) (fx= (fx- a1 a0) 0) (fx= vdelta 0)))
+         (mvalid (and gates-ok gz-ok (fx>= n-blks 20)))
+         (clo (sj/jget-f64 m "ci95_lo" 0.0)) (chi (sj/jget-f64 m "ci95_hi" 0.0))
+         (verd (cond ((not mvalid) "INVALID") ((f64> clo 1.0) "WIN") ((f64< chi 1.0) "LOSS") (t "TIE"))))
+    (put (put (put (put (put (put (put (put m "gate_z_alien_alloc_delta_bytes" (fx- a1 a0))
+                                       "gate_z_free_vram_delta_bytes" vdelta) "gate_z_hook_total" gz-tot)
+                             "gate_z_hook_dev" gz-dev) "gate_z_hook_pin" gz-pin) "gate_z_hook_drv" gz-drv)
+              "measurement_valid" (if mvalid (sj/json-true) (sj/json-false))) "verdict" verd)))
+
+(def- run-one-cut ((e Eng) (w Worker) (wl str) (arm str) (kind str) (is-alien bool) (salt i64)
+                   (qw any) (wk any) (pge i64) (ge i64) (d-vis i64) (d-log i64) (d-lh i64)
+                   (sw any) (d-srgb i64) (d-sact i64) (d-scu i64) (d-sout i64) (sb i64)) -> (vec f64) !ffi
+  (let ((res
+         (if is-alien
+           (progn
+             (alien-l2-flush e salt)
+             (cond
+               ((equal kind "qwen") (alien-cut-qwen e qw wk pge ge d-vis d-log d-lh))
+               ((equal kind "qwen_vit")
+                (let* ((t0 (mono-ns (eng-sc e)))
+                       (_ (if (not (fx= ge 0)) (cu-ok! "grun_vit" (c-cu-grun ge (eng-st e))) (run-qwen-vit e qw wk d-vis)))
+                       (_ (ksync! e)) (t1 (mono-ns (eng-sc e))))
+                  (vec 0.0 0.0 (f64/ (f64 (fx- t1 t0)) 1000000.0))))
+               (t (let* ((t0 (mono-ns (eng-sc e)))
+                         (_ (if (not (fx= ge 0)) (cu-ok! "grun_sig" (c-cu-grun ge (eng-st e))) (run-siglip e sw d-srgb d-sact d-scu d-sout sb)))
+                         (_ (ksync! e)) (t1 (mono-ns (eng-sc e))))
+                    (vec 0.0 0.0 (f64/ (f64 (fx- t1 t0)) 1000000.0))))))
+           (let* ((_ (ipc-rpc w (put (put (make-map) "cmd" "L2_FLUSH") "salt" salt)))
+                  (r (ipc-rpc w (put (put (put (make-map) "cmd" "CUT") "wl" wl) "arm" arm))))
+             (assert! "pt_cut_ok" (sj/jget-bool r "ok" nil) "PyTorch cut failed")
+             (assert! "pt_e2e_present" (f64> (sj/jget-f64 r "e2e_ms" 0.0) 0.0) "missing/zero e2e_ms")
+             (vec (sj/jget-f64 r "ttft_ms" 0.0) (sj/jget-f64 r "dec63_ms" 0.0) (sj/jget-f64 r "e2e_ms" 0.0))))))
+    (record-min-free! e) res))
+
+(def- warmups-loop ((e Eng) (w Worker) (wl str) (arm str) (kind str)
+                    (qw any) (wk any) (pge i64) (ge i64) (d-vis i64) (d-log i64) (d-lh i64)
+                    (sw any) (d-srgb i64) (d-sact i64) (d-scu i64) (d-sout i64) (sb i64) (k i64)) -> i64 !ffi
+  (if (fx>= k 3) 0
+    (progn
+      (run-one-cut e w wl arm kind t (fx+ 50 k) qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb)
+      (run-one-cut e w wl arm kind nil (fx+ 60 k) qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb)
+      (warmups-loop e w wl arm kind qw wk pge ge d-vis d-log d-lh sw d-srgb d-sact d-scu d-sout sb (fx+ k 1)))))
+
+;; Teacher-forced 63-step decode parity check (enforces Section 5.3 thresholds per step).
+(def- check-tf63-loop ((e Eng) (wk QwenWork) (ge i64) (d-log i64) (pt-toks (vec any))
+                       (h-ref-all i64) (h-al i64) (step i64) (cmin f64) (l2max f64) (afl f64) (rk f64)
+                       (min-c f64) (max-l2 f64) (max-a f64) (am i64) (max-rm f64) (nf-tot i64) (bad-s i64)) -> (vec f64) !ffi
+  (if (fx>= step 63) (vec min-c max-l2 max-a (f64 am) max-rm (f64 nf-tot) (f64 bad-s))
+    (let* ((tok-in (at pt-toks step))
+           (tok-exp (at pt-toks (fx+ step 1)))
+           (sc (eng-sc e))
+           (_ (ffi-write-i32 sc 0 tok-in))
+           (_ (c-cu-htod (qwenwork-d-ctrl wk) sc 4))
+           (_ (cu-ok! "tf_grun" (c-cu-grun ge (eng-st e))))
+           (_ (ksync! e))
+           (_ (c-cu-dtoh h-al d-log (fx* 152064 2)))
+           (_ (c-cu-dtoh sc (fx+ (qwenwork-d-ot wk) (fx* step 4)) 4))
+           (a-nxt (ffi-read-i32 sc 0))
+           (r (cmp-bf16-bf16-row h-al (fx+ h-ref-all (fx* step (fx* 152064 2))) 152064 0 0.0 0.0 0.0 0.0 0.0 0.0 0))
+           (c (at r 0)) (l2 (at r 1)) (ma (at r 2)) (rm (at r 3)) (nf (if (f64> (at r 4) 0.5) 1 0))
+           (ok (row-ok? c l2 ma rm (at r 4) (at r 5) cmin l2max afl rk)))
+      (check-tf63-loop e wk ge d-log pt-toks h-ref-all h-al (fx+ step 1) cmin l2max afl rk
+                       (f64-min-nan c min-c) (f64-max-nan max-l2 l2) (f64-max-nan max-a ma)
+                       (if (fx= a-nxt tok-exp) (fx+ am 1) am) (f64-max-nan max-rm rm)
+                       (fx+ nf-tot nf) (if ok bad-s (fx+ bad-s 1))))))
+
+(def- top12-margin-vec ((p i64) (is-f32 bool) (i i64) (n i64) (t1 f64) (t2 f64)) -> f64 !ffi
+  (if (fx>= i n) (f64- t1 t2)
+    (let ((v (if is-f32 (ffi-read-f32 p (fx* i 4)) (bf16->f64 (ffi-read-u16 p (fx* i 2))))))
+      (cond ((f64> v t1) (top12-margin-vec p is-f32 (fx+ i 1) n v t1))
+            ((f64> v t2) (top12-margin-vec p is-f32 (fx+ i 1) n t1 v))
+            (t (top12-margin-vec p is-f32 (fx+ i 1) n t1 t2))))))
+
+(def- check-vidx-pairs ((vp i64) (vr i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((and (fx= (ffi-read-i32 vp (fx* i 8)) (ffi-read-i32 vr (fx* i 4))) (fx= (ffi-read-i32 vp (fx+ (fx* i 8) 4)) i))
+         (check-vidx-pairs vp vr (fx+ i 1) n))
+        (t nil)))
+
+(def- check-patch-rows ((ha i64) (hr i64) (rows i64) (r i64)) -> bool !ffi
+  (if (fx>= r rows) t
+    (let* ((v (cmp-bf16-bf16-row (fx+ ha (fx* r 2368)) (fx+ hr (fx* r 2352)) 1176 0 0.0 0.0 0.0 0.0 0.0 0.0 0)))
+      (if (and (f64-le? (at v 2) 0.001) (f64< (at v 4) 0.5)) (check-patch-rows ha hr rows (fx+ r 1)) nil))))
+
+(def- count-prefix-loop ((h-ot i64) (pt-toks (vec any)) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i 63) 63)
+    ((fx= (ffi-read-i32 h-ot (fx* i 4)) (at pt-toks (fx+ i 1)))
+     (count-prefix-loop h-ot pt-toks (fx+ i 1)))
+    (t i)))
+
+(def- bytes-eq-loop ((a i64) (b i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((not (fx= (ffi-read-u8 a i) (ffi-read-u8 b i))) nil)
+        (t (bytes-eq-loop a b (fx+ i 1) n))))
+
+;; Quantizes all 28 LLM layers + lm_head into Hopper FP8 E4M3 slab (W8A16 ablation).
+(def- quant-one-fp8! ((e Eng) (src i64) (dst-w i64) (dst-s i64) (d-ff i64) (M i64) (K i64)) -> i64 !ffi
+  (progn
+    (arg-u64! e 0 src) (arg-u64! e 1 dst-w) (arg-u64! e 2 dst-s) (arg-u64! e 3 d-ff) (arg-u32! e 4 M) (arg-u32! e 5 K)
+    (krun! e "k_vlm_bf16_to_fp8_rowwise" M 1 1 256 1 1 0)))
+
+(def- quant-qwen-fp8-layers ((e Eng) (qw QwenW) (fbase i64) (fstrd i64) (d-ff i64) (l i64)) -> i64 !ffi
+  (if (fx>= l 28) 0
+    (let* ((p (fx+ (qwenw-llm-base qw) (fx* l (qwenw-llm-stride qw))))
+           (o0 0) (o1 (align256 (fx+ o0 7168))) (o2 (align256 (fx+ o1 33030144)))
+           (o3 (align256 (fx+ o2 9216))) (o4 (align256 (fx+ o3 25690112)))
+           (o5 (align256 (fx+ o4 7168))) (o6 (fx+ o5 135790592)) (o7 (align256 (fx+ o6 135790592)))
+           (fp (fx+ fbase (fx* l fstrd)))
+           (fqkv fp) (fsqkv (align256 (fx+ fqkv 16515072)))
+           (fo (align256 (fx+ fsqkv 18432))) (fso (align256 (fx+ fo 12845056)))
+           (fg (align256 (fx+ fso 14336))) (fsg (align256 (fx+ fg 67895296)))
+           (fu (align256 (fx+ fsg 75776))) (fsu (align256 (fx+ fu 67895296)))
+           (fd (align256 (fx+ fsu 75776))) (fsd (align256 (fx+ fd 67895296))))
+      (quant-one-fp8! e (fx+ p o1) fqkv fsqkv d-ff 4608 3584)
+      (quant-one-fp8! e (fx+ p o3) fo fso d-ff 3584 3584)
+      (quant-one-fp8! e (fx+ p o5) fg fsg d-ff 18944 3584)
+      (quant-one-fp8! e (fx+ p o6) fu fsu d-ff 18944 3584)
+      (quant-one-fp8! e (fx+ p o7) fd fsd d-ff 3584 18944)
+      (quant-qwen-fp8-layers e qw fbase fstrd d-ff (fx+ l 1)))))
+
+(def- attach-qwen-fp8 ((e Eng) (qw QwenW)) -> QwenW !ffi
+  (let* ((fstrd 233312256)
+         (lm-w-sz (align256 (fx* 152064 3584)))
+         (lm-s-sz (align256 (fx* 152064 4)))
+         (tot (align256 (fx+ (fx* 28 fstrd) (fx+ lm-w-sz (fx+ lm-s-sz 4096)))))
+         (fslab (tracked-alloc e tot))
+         (o-lmw (align256 (fx* 28 fstrd)))
+         (o-lms (align256 (fx+ o-lmw lm-w-sz)))
+         (d-ff (tracked-alloc e 64)))
+    (c-cu-memset8 d-ff 0 64)
+    (quant-qwen-fp8-layers e qw fslab fstrd d-ff 0)
+    (quant-one-fp8! e (qwenw-lm-head qw) (fx+ fslab o-lmw) (fx+ fslab o-lms) d-ff 152064 3584)
+    (ksync! e)
+    (c-cu-dtoh (eng-sc e) d-ff 4)
+    (assert! "fp8_quant_finite" (fx= (ffi-read-i32 (eng-sc e) 0) 0) "non-finite in FP8 quantization")
+    (tracked-free e d-ff 64)
+    (make-qwenw (qwenw-d-slab qw) (qwenw-slab-bytes qw) (qwenw-patch-w qw) (qwenw-vit-base qw) (qwenw-vit-stride qw)
+                (qwenw-m-ln qw) (qwenw-m-fc1-w qw) (qwenw-m-fc1-b qw) (qwenw-m-fc2-w qw) (qwenw-m-fc2-b qw)
+                (qwenw-embed qw) (qwenw-fnorm qw) (qwenw-lm-head qw) (qwenw-llm-base qw) (qwenw-llm-stride qw)
+                fslab fslab fstrd (fx+ fslab o-lmw) (fx+ fslab o-lms))))
+
+(def- read-bin-into ((path str) (dst i64) (bytes i64)) -> i64 (!fs-ro !ffi)
+  (let ((s0 (read-file path)))
+    (copy-str-buf dst s0 0 (if (fx< (len s0) bytes) (len s0) bytes))))
+
+(def- verify-qwen-input-parity ((e Eng) (wk QwenWork) (parity-dir str) (chk-vidx bool)) -> bool (!fs-ro !ffi)
+  (let* ((N (qwenwork-n-patches wk)) (nv (qwenwork-n-vis wk))
+         (_ (arg-u64! e 0 (qwenwork-d-rgb wk))) (_ (arg-u64! e 1 (qwenwork-d-act wk)))
+         (_ (arg-u32! e 2 (qwenwork-h wk))) (_ (arg-u32! e 3 (qwenwork-w wk))) (_ (arg-u32! e 4 (qwenwork-ni wk)))
+         (_ (krun! e "k_vlm_bench_qwen_patchify_pad" N 1 1 256 1 1 0)) (_ (ksync! e))
+         (hp-a (c-malloc (fx* N 2368))) (hp-r (c-malloc (fx* N 2352)))
+         (_ (c-cu-dtoh hp-a (qwenwork-d-act wk) (fx* N 2368)))
+         (_ (read-bin-into (sh/path-join parity-dir "patch.bf16") hp-r (fx* N 2352)))
+         (pat-ok (check-patch-rows hp-a hp-r N 0)) (_ (c-free hp-a)) (_ (c-free hp-r)))
+    (if (not chk-vidx) pat-ok
+      (let* ((hvp (c-malloc (fx* nv 8))) (hvr (c-malloc (fx* nv 4)))
+             (_ (c-cu-dtoh hvp (qwenwork-d-vis-pairs wk) (fx* nv 8)))
+             (_ (read-bin-into (sh/path-join parity-dir "vidx.i32") hvr (fx* nv 4)))
+             (vidx-ok (check-vidx-pairs hvp hvr 0 nv)))
+        (c-free hvp) (c-free hvr) (and pat-ok vidx-ok)))))
+
+(def- check-qwen-parity-arm ((e Eng) (w Worker) (qw QwenW) (wk QwenWork) (wl str) (kind str)
+                             (arm str) (pge i64) (ge i64) (d-vis i64) (d-log i64) (d-lh i64)
+                             (seq-len i64) (parity-dir str)) -> (pair bool any) (!io !fs !ffi)
+  (let* ((pd (ipc-rpc w (put (put (put (put (make-map) "cmd" "PARITY_DUMP") "wl" wl) "arm" arm) "out_dir" parity-dir)))
+         (_ (c-cu-memset8 (qwenwork-d-kv wk) 0 234881024)) (_ (reset-ctrl! e wk 0))
+         (_ (if (not (fx= pge 0)) (cu-ok! "gn_pre" (c-cu-grun pge (eng-st e)))
+              (progn (run-qwen-vit e qw wk d-vis) (if (equal kind "qwen") (run-qwen-prefill e qw wk d-vis d-log d-lh) 0))))
+         (_ (ksync! e))
+         (nv (qwenwork-n-vis wk)) (h-vis (c-malloc (fx* nv 7168))) (h-vref (c-malloc (fx* nv 14336)))
+         (_ (c-cu-dtoh h-vis d-vis (fx* nv 7168))) (_ (read-bin-into (sh/path-join parity-dir "vis.f32") h-vref (fx* nv 14336)))
+         (vr (check-all-rows-f32 h-vis h-vref nv 3584 0 0.999 0.04 0.15 0.02 1.0 0.0 0.0 0.0 0 0))
+         (_ (c-free h-vis)) (_ (c-free h-vref)) (vis-ok (and (f64< (at vr 4) 0.5) (f64< (at vr 5) 0.5))))
+    (if (not (equal kind "qwen"))
+      (let* ((pat-ok (verify-qwen-input-parity e wk parity-dir nil)) (w5-ok (and vis-ok pat-ok)))
+        (print (cat "  [Gate N:" arm "] vis=" (s/fmt-f64-2 (at vr 0)) " rel_l2=" (s/fmt-f64-2 (at vr 1))
+                    " pat=" (if pat-ok "ok" "FAIL") " ok=" (if w5-ok "true" "false")))
+        (cons w5-ok (put (put (put (put (make-map) "vis_min_cos" (at vr 0)) "vis_max_rel_l2" (at vr 1))
+                              "input_patch_ok" (if pat-ok (sj/json-true) (sj/json-false)))
+                         "gate_n_pass" (if w5-ok (sj/json-true) (sj/json-false)))))
+      (let* ((hl (c-malloc (fx* 152064 2))) (hr (c-malloc (fx* 152064 4)))
+             (hh-a (c-malloc 7168)) (hh-r (c-malloc 14336))
+             (_ (c-cu-dtoh hh-a d-lh 7168)) (_ (read-bin-into (sh/path-join parity-dir "lasth.f32") hh-r 14336))
+             (lhr (cmp-f32-bf16-row hh-a hh-r 3584 0 0.0 0.0 0.0 0.0 0.0 0.0 0)) (_ (c-free hh-a)) (_ (c-free hh-r))
+             (hp-a (c-malloc (fx* seq-len 12))) (hp-r (c-malloc (fx* seq-len 12)))
+             (_ (c-cu-dtoh hp-a (qwenwork-d-pos3d wk) (fx* seq-len 12)))
+             (_ (read-bin-into (sh/path-join parity-dir "pos3.i32") hp-r (fx* seq-len 12)))
+             (pos3-ok (bytes-eq-loop hp-a hp-r 0 (fx* seq-len 12))) (_ (c-free hp-a)) (_ (c-free hp-r))
+             (_ (c-cu-dtoh hl d-log (fx* 152064 2))) (_ (read-bin-into (sh/path-join parity-dir "lg0.f32") hr (fx* 152064 4)))
+             (lr (cmp-f32-bf16-row hl hr 152064 0 0.0 0.0 0.0 0.0 0.0 0.0 0))
+             (_ (c-cu-dtoh (eng-sc e) (qwenwork-d-ptok wk) 4)) (a-tok0 (ffi-read-i32 (eng-sc e) 0))
+             (pt-toks (sj/jget-vec pd "tokens" (vec))) (p-tok0 (if (fx> (len pt-toks) 0) (at pt-toks 0) -1))
+             (h-tf (c-malloc (fx* 63 (fx* 152064 2))))
+             (_ (read-bin-into (sh/path-join parity-dir "dec_all.bf16") h-tf (fx* 63 (fx* 152064 2))))
+             (_ (reset-ctrl! e wk p-tok0))
+             (tfr (check-tf63-loop e wk ge d-log pt-toks h-tf hl 0 0.9985 0.05 0.25 0.02 1.0 0.0 0.0 0 0.0 0 0))
+             (_ (c-cu-memset8 (qwenwork-d-kv wk) 0 234881024)) (_ (reset-ctrl! e wk 0))
+             (_ (if (not (fx= pge 0)) (cu-ok! "gn_pre2" (c-cu-grun pge (eng-st e))) (run-qwen-prefill e qw wk d-vis d-log d-lh)))
+             (_ (ksync! e)) (_ (reset-ctrl! e wk a-tok0)) (_ (replay-63 e ge 0)) (_ (ksync! e))
+             (hot (c-malloc 256)) (_ (c-cu-dtoh hot (qwenwork-d-ot wk) 252))
+             (cpfx (if (fx= a-tok0 p-tok0) (fx+ 1 (count-prefix-loop hot pt-toks 0)) 0))
+             (div-step (if (fx>= cpfx 64) -1 cpfx))
+             (div-mgn (cond ((fx>= cpfx 64) 0.0) ((fx= cpfx 0) (top12-margin-vec hr t 0 152064 -1e30 -1e30))
+                            (t (top12-margin-vec (fx+ h-tf (fx* (fx- cpfx 1) (fx* 152064 2))) nil 0 152064 -1e30 -1e30))))
+             (pfx-ok (or (fx>= cpfx 16) (and (f64-ge? (at tfr 3) 60.0) (f64< div-mgn 0.01))))
+             (_ (c-free h-tf)) (_ (c-free hot)) (_ (c-free hl)) (_ (c-free hr))
+             (inp-ok (verify-qwen-input-parity e wk parity-dir t))
+             (lh-ok (row-ok? (at lhr 0) (at lhr 1) (at lhr 2) (at lhr 3) (at lhr 4) (at lhr 5) 0.999 0.04 0.25 0.02))
+             (lg-ok (and (row-ok? (at lr 0) (at lr 1) (at lr 2) (at lr 3) (at lr 4) (at lr 5) 0.999 0.04 0.25 0.02) (fx= a-tok0 p-tok0)))
+             (tf-ok (and (f64-ge? (at tfr 3) 60.0) (f64< (at tfr 5) 0.5) (f64< (at tfr 6) 0.5)))
+             (all-ok (and vis-ok inp-ok pos3-ok lh-ok lg-ok tf-ok pfx-ok)))
+        (print (cat "  [Gate N:" arm "] vis=" (s/fmt-f64-2 (at vr 0)) " lh=" (s/fmt-f64-2 (at lhr 0))
+                    " inp=" (if inp-ok "ok" "FAIL") " pos3=" (if pos3-ok "ok" "FAIL") " lg0=" (s/fmt-f64-2 (at lr 0))
+                    " tok0=" (str a-tok0) "/" (str p-tok0) " tf63=" (s/fmt-f64-2 (at tfr 0)) " am=" (s/fmt-f64-1 (at tfr 3))
+                    "/63 pfx=" (str cpfx) "/64 pass=" (if all-ok "true" "false")))
+        (cons all-ok
+          (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                 "vis_min_cos" (at vr 0)) "lasth_cos" (at lhr 0)) "lasth_rel_l2" (at lhr 1))
+                 "input_patch_vidx_ok" (if inp-ok (sj/json-true) (sj/json-false)))
+                 "pos3_exact_match" (if pos3-ok (sj/json-true) (sj/json-false)))
+                 "cos" (at lr 0)) "rel_l2" (at lr 1)) "max_abs" (at lr 2))
+                 "argmax_match" (if (fx= a-tok0 p-tok0) (sj/json-true) (sj/json-false)))
+                 "tf63_min_cos" (at tfr 0)) "tf63_max_rel_l2" (at tfr 1)) "tf63_max_abs" (at tfr 2))
+                 "tf63_argmax_match" (at tfr 3)) "common_prefix_len" cpfx)
+                 "earliest_divergence_step" div-step) "earliest_divergence_margin" div-mgn))))))
+
+(def- run-qwen-wl ((e Eng) (w Worker) (qw QwenW) (wl str) (kind str) (img-h i64) (img-w i64) (ni i64)
+                   (seq-len i64) (vis-runs (list (pair i64 i64))) (rgb-id i64) (pr-id i64)
+                   (n-blks i64) (parity-dir str)) -> any (!io !fs !ffi)
+  (let* ((_ (print (cat "=== Workload " wl " ===")))
+         (wk (build-qwen-work e qw wl img-h img-w ni seq-len vis-runs rgb-id pr-id nil))
+         (d-vis (tracked-alloc e (fx* (qwenwork-n-vis wk) 7168)))
+         (d-log (tracked-alloc e (fx* 152064 2))) (d-lh (tracked-alloc e 7168))
+         (prep (ipc-rpc w (put (put (put (make-map) "cmd" "PREP_WL") "wl" wl) "compile" (sj/json-true))))
+         (sel-mode (sj/jget-str prep "selected_mode" "none")) (c-valid (sj/jget-bool prep "compile_valid" nil))
+         (m-ok (sj/jget-bool prep "mask_ok" nil)) (cg-rep (sj/jget-int prep "cg_replay_delta" 0))
+         (gbrk (sj/jget-int prep "graph_breaks" -1))
+         (_ (print (cat "  [PT] compile_valid=" (if c-valid "true" "false") " selected=" sel-mode
+                        " mask_ok=" (if m-ok "true" "false") " gbreaks=" (str gbrk) " cg_replays=" (str cg-rep))))
+         (_ (run-qwen-vit e qw wk d-vis)) (_ (if (equal kind "qwen") (run-qwen-prefill e qw wk d-vis d-log d-lh) 0)) (_ (ksync! e))
+         (pcge (if (equal kind "qwen") (capture-prefill-graph e qw wk d-vis d-log d-lh) (cons 0 0)))
+         (pcg (car pcge)) (pge (cdr pcge))
+         (cge (if (equal kind "qwen") (capture-decode-graph e qw wk nil d-log)
+                (progn (cu-ok! "gbeg_vit" (c-cu-gbeg (eng-st e) 0)) (run-qwen-vit e qw wk d-vis)
+                       (cu-ok! "gend_vit" (c-cu-gend (eng-st e) (eng-sc e)))
+                       (let* ((g0 (ffi-read-i64 (eng-sc e) 0)) (_ (cu-ok! "ginst_vit" (c-cu-ginst (eng-sc e) g0 0)))
+                              (ge0 (ffi-read-i64 (eng-sc e) 0)))
+                         (cu-ok! "gup_vit" (c-cu-gup ge0 (eng-st e))) (ksync! e) (cons g0 ge0)))))
+         (cg (car cge)) (ge (cdr cge))
+         (gn-e (check-qwen-parity-arm e w qw wk wl kind "eager" pge ge d-vis d-log d-lh seq-len parity-dir))
+         (gn-c (if c-valid (check-qwen-parity-arm e w qw wk wl kind "compile" pge ge d-vis d-log d-lh seq-len parity-dir) (cons nil (make-map))))
+         (wl-vram-ok (and (fx<= (ffi-read-i64 (eng-alloc-stats e) 8) 20401094656) (fx<= (sj/jget-int prep "reserved" 0) 30064771072)))
+         (gn-e-ok (and (car gn-e) m-ok wl-vram-ok)) (gn-c-ok (and (car gn-c) c-valid m-ok wl-vram-ok))
+         (_ (warmups-loop e w wl "eager" kind qw wk pge ge d-vis d-log d-lh nil 0 0 0 0 0 0))
+         (res-eager (run-abba-checked e w wl "eager" kind qw wk pge ge d-vis d-log d-lh nil 0 0 0 0 0 n-blks gn-e-ok))
+         (res-comp (if c-valid
+                     (progn (warmups-loop e w wl "compile" kind qw wk pge ge d-vis d-log d-lh nil 0 0 0 0 0 0)
+                            (run-abba-checked e w wl "compile" kind qw wk pge ge d-vis d-log d-lh nil 0 0 0 0 0 n-blks gn-c-ok))
+                     (put (put (make-map) "measurement_valid" (sj/json-false)) "verdict" "INVALID"))))
+    (if (not (fx= pge 0)) (progn (c-cu-gedel pge) (c-cu-gdel pcg) 0) 0)
+    (if (not (fx= ge 0)) (progn (c-cu-gedel ge) (c-cu-gdel cg) 0) 0)
+    (tracked-free e d-vis (fx* (qwenwork-n-vis wk) 7168)) (tracked-free e d-log (fx* 152064 2)) (tracked-free e d-lh 7168)
+    (free-qwen-work! e wk)
+    (put (put (put (put (put (put (put (put (put (make-map) "vs_pt_eager" res-eager) "vs_pt_compile" res-comp)
+           "selected_compile_mode" sel-mode) "compile_valid" (if c-valid (sj/json-true) (sj/json-false)))
+           "mask_ok" (if m-ok (sj/json-true) (sj/json-false))) "cg_replay_delta" cg-rep)
+           "gate_n_eager_ok" (if gn-e-ok (sj/json-true) (sj/json-false)))
+           "gate_n_compile_ok" (if gn-c-ok (sj/json-true) (sj/json-false))) "prefill_logits_parity" (cdr gn-e))))
+
+(def- check-siglip-parity-arm ((e Eng) (w Worker) (wl str) (arm str) (sge i64) (d-out i64) (B i64) (parity-dir str)) -> (pair bool (vec f64)) (!io !fs !ffi)
+  (let* ((_ (ipc-rpc w (put (put (put (put (make-map) "cmd" "PARITY_DUMP") "wl" wl) "arm" arm) "out_dir" parity-dir)))
+         (_ (cu-ok! "gn_sig" (c-cu-grun sge (eng-st e)))) (_ (ksync! e))
+         (ho (c-malloc (fx* B 2304))) (hr (c-malloc (fx* B 4608)))
+         (_ (c-cu-dtoh ho d-out (fx* B 2304))) (_ (read-bin-into (sh/path-join parity-dir "siglip.f32") hr (fx* B 4608)))
+         (sr (check-all-rows-f32 ho hr B 1152 0 0.9995 0.02 0.10 0.0 1.0 0.0 0.0 0.0 0 0))
+         (_ (c-free ho)) (_ (c-free hr))
+         (ok (and (f64< (at sr 4) 0.5) (f64< (at sr 5) 0.5))))
+    (print (cat "  [Gate N:" arm "] SigLIP MAP min_cos=" (s/fmt-f64-2 (at sr 0)) " rel_l2=" (s/fmt-f64-2 (at sr 1))
+                " max_abs=" (s/fmt-f64-2 (at sr 2)) " pass=" (if ok "true" "false")))
+    (cons ok sr)))
+
+(def- run-siglip-wl ((e Eng) (w Worker) (sw SiglipW) (wl str) (B i64) (rgb-id i64) (n-blks i64) (parity-dir str)) -> any (!io !fs !ffi)
+  (let* ((_ (print (cat "=== Workload " wl " ===")))
+         (d-rgb (tracked-alloc e (fx* B 442368))) (act-sz (fx* B 41943040))
+         (d-act (tracked-alloc e act-sz)) (d-cu (tracked-alloc e (fx* (fx+ B 1) 4))) (d-out (tracked-alloc e (fx* B 2304)))
+         (hcu (c-calloc (fx+ B 1) 4)) (_ (fill-siglip-cu hcu 0 B))
+         (_ (c-cu-htod d-cu hcu (fx* (fx+ B 1) 4))) (_ (c-free hcu))
+         (_ (arg-u64! e 0 d-rgb)) (_ (arg-u32! e 1 rgb-id)) (_ (arg-u32! e 2 (fx* B 442368)))
+         (_ (krun! e "k_vlm_bench_init_rgb8" (fx/ (fx+ (fx* B 442368) 255) 256) 1 1 256 1 1 0)) (_ (ksync! e))
+         (prep (ipc-rpc w (put (put (put (make-map) "cmd" "PREP_WL") "wl" wl) "compile" (sj/json-true))))
+         (sel-mode (sj/jget-str prep "selected_mode" "none")) (c-valid (sj/jget-bool prep "compile_valid" nil))
+         (cg-rep (sj/jget-int prep "cg_replay_delta" 0))
+         (_ (c-cu-memset8 d-act 0 act-sz)) (_ (run-siglip e sw d-rgb d-act d-cu d-out B)) (_ (ksync! e))
+         (_ (cu-ok! "gbeg_s" (c-cu-gbeg (eng-st e) 0))) (_ (run-siglip e sw d-rgb d-act d-cu d-out B))
+         (_ (cu-ok! "gend_s" (c-cu-gend (eng-st e) (eng-sc e))))
+         (sg (ffi-read-i64 (eng-sc e) 0)) (_ (cu-ok! "ginst_s" (c-cu-ginst (eng-sc e) sg 0)))
+         (sge (ffi-read-i64 (eng-sc e) 0)) (_ (cu-ok! "gup_s" (c-cu-gup sge (eng-st e)))) (_ (ksync! e))
+         (gn-e (check-siglip-parity-arm e w wl "eager" sge d-out B parity-dir))
+         (gn-c (if c-valid (check-siglip-parity-arm e w wl "compile" sge d-out B parity-dir) (cons nil (vec 0.0 1.0 1.0 0.0 1.0 1.0))))
+         (wl-vram-ok (and (fx<= (ffi-read-i64 (eng-alloc-stats e) 8) 2362232013) (fx<= (sj/jget-int prep "reserved" 0) 4080218931)))
+         (ge-ok (and (car gn-e) wl-vram-ok)) (gc-ok (and c-valid (car gn-c) wl-vram-ok))
+         (_ (warmups-loop e w wl "eager" "siglip" nil nil 0 sge 0 0 0 sw d-rgb d-act d-cu d-out B 0))
+         (res-eager (run-abba-checked e w wl "eager" "siglip" nil nil 0 sge 0 0 0 sw d-rgb d-act d-cu d-out B n-blks ge-ok))
+         (res-comp (if c-valid
+                     (progn (warmups-loop e w wl "compile" "siglip" nil nil 0 sge 0 0 0 sw d-rgb d-act d-cu d-out B 0)
+                            (run-abba-checked e w wl "compile" "siglip" nil nil 0 sge 0 0 0 sw d-rgb d-act d-cu d-out B n-blks gc-ok))
+                     (put (put (make-map) "measurement_valid" (sj/json-false)) "verdict" "INVALID"))))
+    (c-cu-gedel sge) (c-cu-gdel sg)
+    (tracked-free e d-rgb (fx* B 442368)) (tracked-free e d-act act-sz)
+    (tracked-free e d-cu (fx* (fx+ B 1) 4)) (tracked-free e d-out (fx* B 2304))
+    (put (put (put (put (put (put (put (put (make-map) "vs_pt_eager" res-eager) "vs_pt_compile" res-comp)
+                   "selected_compile_mode" sel-mode) "compile_valid" (if c-valid (sj/json-true) (sj/json-false)))
+              "cg_replay_delta" cg-rep) "gate_n_eager_ok" (if ge-ok (sj/json-true) (sj/json-false)))
+              "gate_n_compile_ok" (if gc-ok (sj/json-true) (sj/json-false))) "map_min_cos" (at (cdr gn-e) 0))))
+
+(def- fill-siglip-cu ((hcu i64) (i i64) (B i64)) -> i64 !ffi
+  (if (fx> i B) 0 (progn (ffi-write-i32 hcu (fx* i 4) (fx* i 729)) (fill-siglip-cu hcu (fx+ i 1) B))))
+
+(def- run-hopper-fp8-ablation ((e Eng) (w Worker) (qw QwenW) (n-blks i64) (parity-dir str)) -> any (!io !fs !ffi)
+  (let* ((_ (print "=== Hopper W8A16 FP8 Decode Ablation (W1_448x448_fp8_w8a16) ==="))
+         (qwf (attach-qwen-fp8 e qw))
+         (wkf (build-qwen-work e qwf "W1_448x448" 448 448 1 284 (list (cons 3 256)) 5001 5011 t))
+         (d-vf (tracked-alloc e (fx* 256 7168))) (d-lf (tracked-alloc e (fx* 152064 2))) (d-lhf (tracked-alloc e 7168))
+         (_ (run-qwen-vit e qwf wkf d-vf)) (_ (run-qwen-prefill e qwf wkf d-vf d-lf d-lhf)) (_ (ksync! e))
+         (pcgef (capture-prefill-graph e qwf wkf d-vf d-lf d-lhf)) (pcgf (car pcgef)) (pgef (cdr pcgef))
+         (cgef (capture-decode-graph e qwf wkf t d-lf)) (cgf (car cgef)) (gef (cdr cgef))
+         (prep (ipc-rpc w (put (put (put (make-map) "cmd" "PREP_WL") "wl" "W1_448x448") "compile" (sj/json-true))))
+         (c-valid (sj/jget-bool prep "compile_valid" nil))
+         (pd (ipc-rpc w (put (put (put (put (make-map) "cmd" "PARITY_DUMP") "wl" "W1_448x448") "arm" "eager") "out_dir" parity-dir)))
+         (pt-toks (sj/jget-vec pd "tokens" (vec))) (p-tok0 (if (fx> (len pt-toks) 0) (at pt-toks 0) -1))
+         (_ (c-cu-memset8 (qwenwork-d-kv wkf) 0 234881024)) (_ (reset-ctrl! e wkf 0))
+         (_ (cu-ok! "fp8_pre" (c-cu-grun pgef (eng-st e)))) (_ (ksync! e))
+         (h-tf (c-malloc (fx* 63 (fx* 152064 2)))) (h-al (c-malloc (fx* 152064 2)))
+         (_ (read-bin-into (sh/path-join parity-dir "dec_all.bf16") h-tf (fx* 63 (fx* 152064 2))))
+         (_ (reset-ctrl! e wkf p-tok0))
+         (tfr (check-tf63-loop e wkf gef d-lf pt-toks h-tf h-al 0 0.995 0.10 1.0 0.05 1.0 0.0 0.0 0 0.0 0 0))
+         (_ (c-free h-tf)) (_ (c-free h-al))
+         (fp8-pk (ffi-read-i64 (eng-alloc-stats e) 8))
+         (fp8-vram-ok (fx<= fp8-pk 27917287424))
+         (fp8-gn-ok (and c-valid fp8-vram-ok (f64-ge? (at tfr 3) 56.0) (f64< (at tfr 5) 0.5) (f64< (at tfr 6) 0.5)))
+         (_ (print (cat "  [Gate N:FP8] tf63 min_cos=" (s/fmt-f64-2 (at tfr 0)) " rel_l2=" (s/fmt-f64-2 (at tfr 1))
+                        " am=" (s/fmt-f64-1 (at tfr 3)) "/63 fp8_vram_ok=" (if fp8-vram-ok "true" "false")
+                        " pass=" (if fp8-gn-ok "true" "false"))))
+         (_ (warmups-loop e w "W1_448x448" "compile" "qwen" qwf wkf pgef gef d-vf d-lf d-lhf nil 0 0 0 0 0 0))
+         (rf (run-abba-checked e w "W1_448x448" "compile" "qwen" qwf wkf pgef gef d-vf d-lf d-lhf nil 0 0 0 0 0 n-blks fp8-gn-ok))
+         (fslab-sz (align256 (fx+ (fx* 28 233312256) (fx+ (align256 (fx* 152064 3584)) (fx+ (align256 (fx* 152064 4)) 4096))))))
+    (c-cu-gedel pgef) (c-cu-gdel pcgf) (c-cu-gedel gef) (c-cu-gdel cgf)
+    (tracked-free e d-vf (fx* 256 7168)) (tracked-free e d-lf (fx* 152064 2)) (tracked-free e d-lhf 7168)
+    (free-qwen-work! e wkf) (tracked-free e (qwenw-fp8-slab qwf) fslab-sz)
+    (put (put (put (put (put rf "fp8_tf63_min_cos" (at tfr 0)) "fp8_tf63_max_rel_l2" (at tfr 1))
+              "fp8_tf63_argmax_match" (at tfr 3)) "fp8_alloc_peak_bytes" fp8-pk)
+         "fp8_gate_n_ok" (if fp8-gn-ok (sj/json-true) (sj/json-false)))))
+
+(def- find-line-pfx ((ls (list str)) (pfx str)) -> str
+  (cond ((null ls) "") ((s/starts-with (car ls) pfx) (car ls)) (t (find-line-pfx (cdr ls) pfx))))
+
+(def- has-line-eq? ((ls (list str)) (want str)) -> bool
+  (cond ((null ls) nil) ((equal (s/trim (car ls)) want) t) (t (has-line-eq? (cdr ls) want))))
+
+(def- parse-kv-val ((txt str) (key str)) -> str
+  (let ((idx (s/index-of txt key)))
+    (if (fx< idx 0) ""
+      (let* ((st (fx+ idx (len key))) (rest (sub txt st (len txt)))
+             (sp (s/index-of rest " ")) (nl (s/index-of rest "\n"))
+             (e1 (if (and (fx>= sp 0) (or (fx< nl 0) (fx< sp nl))) sp nl)))
+        (if (fx>= e1 0) (sub rest 0 e1) rest)))))
+
+(def- derive-provenance ((e Eng) (args (list str)) (pt-worker str) (info any)) -> any (!io !fs-ro !exec !ffi)
+  (let* ((sroot (flag-val args "--source-root=" "."))
+         (r-rev (sh/exec-in-dir sroot nil (list "git" "rev-parse" "HEAD") ""))
+         (r-st (sh/exec-in-dir sroot nil (list "git" "status" "--porcelain") ""))
+         (r-tr (sh/exec-in-dir sroot nil (list "git" "ls-tree" "-r" "HEAD") ""))
+         (r-wb (sh/exec-in-dir sroot nil (list "git" "show" "HEAD:bench/ml/vlm/bench_vlm_pt_worker.py") ""))
+         (has-git (and (fx= (at r-rev 0) 0) (fx= (at r-tr 0) 0)))
+         (self-path (if (sh/file-p "/proc/self/exe") "/proc/self/exe" (car args)))
+         (bin-sha (if (sh/file-p self-path) (cr/sha256-hex (read-file self-path)) ""))
+         (wpath (if (fx> (len pt-worker) 0) pt-worker (sh/path-join sroot "bench/ml/vlm/bench_vlm_pt_worker.py")))
+         (wrk-sha (if (sh/file-p wpath) (cr/sha256-hex (read-file wpath)) ""))
+         (exec-wrk-sha (sj/jget-str info "worker_sha256" ""))
+         (ptx-sha (cr/sha256-hex (cat (va/vlm-sm80-ptx-str) (va/vlm-sm90-ptx-str) (vb/vlm-bench-sm80-ptx-str) (ve/vlm-sm90-ext-ptx-str))))
+         (live-arch (if (eng-is-hopper e) "sm_90a" (cat "sm_" (str (eng-cc-maj e)) (str (eng-cc-min e)))))
+         (gs-p (flag-val args "--gate-s-log=" "")) (gm-p (flag-val args "--gate-m-log=" "")) (br-p (flag-val args "--build-record=" ""))
+         (gs-txt (if (and (fx> (len gs-p) 0) (sh/file-p gs-p)) (read-file gs-p) ""))
+         (gm-txt (if (and (fx> (len gm-p) 0) (sh/file-p gm-p)) (read-file gm-p) ""))
+         (br-txt (if (and (fx> (len br-p) 0) (sh/file-p br-p)) (read-file br-p) ""))
+         (gs-ls (s/split-lines gs-txt)) (gm-ls (s/split-lines gm-txt)) (br-ls (s/split-lines br-txt))
+         (gs-ln (find-line-pfx gs-ls "[PROVENANCE] gate=S ")) (gm-ln (find-line-pfx gm-ls "[PROVENANCE] gate=M "))
+         (br-ln (find-line-pfx br-ls "[BUILD] "))
+         (gs-cm (parse-kv-val gs-ln " commit=")) (gs-tr (parse-kv-val gs-ln " tree_sha256=")) (gs-wk (parse-kv-val gs-ln " worker_sha256="))
+         (git-commit (cond (has-git (s/trim (at r-rev 1))) ((fx>= (len gs-cm) 40) gs-cm) (t "unknown")))
+         (src-sha (cond (has-git (cr/sha256-hex (at r-tr 1))) ((fx= (len gs-tr) 64) gs-tr) (t "")))
+         (head-wrk-sha (if (and has-git (fx= (at r-wb 0) 0)) (cr/sha256-hex (at r-wb 1)) gs-wk))
+         (wrk-match (and (fx= (len wrk-sha) 64) (equal wrk-sha head-wrk-sha) (equal exec-wrk-sha head-wrk-sha)))
+         (gs-ok (and (has-line-eq? gs-ls "VLM_SM90A_PTXAS_OK") (equal (parse-kv-val gs-ln " dual_ptxas=") "1")
+                     (equal (parse-kv-val gs-ln " ptx_sha256=") ptx-sha) (equal (parse-kv-val gs-ln " dirty=") "0")
+                     (fx>= (len git-commit) 40) (equal gs-cm git-commit) (fx= (len src-sha) 64) (equal gs-tr src-sha) (equal gs-wk head-wrk-sha)))
+         (gm-cbin (parse-kv-val gm-ln " cert_bin_sha256="))
+         (gm-ok (and (has-line-eq? gm-ls "VLM_SM90A_SANITIZERS_4X_OK") (equal (parse-kv-val gm-ln " ptx_sha256=") ptx-sha)
+                     (equal (parse-kv-val gm-ln " commit=") git-commit) (equal (parse-kv-val gm-ln " dirty=") "0")
+                     (equal (parse-kv-val gm-ln " tree_sha256=") src-sha) (fx= (len gm-cbin) 64)
+                     (equal (parse-kv-val gm-ln " arch=") live-arch) (s/ends-with (s/trim gm-ln) (cat " gpu=" (eng-gpu-name e)))))
+         (br-ok (and (equal (parse-kv-val br-ln " commit=") git-commit) (equal (parse-kv-val br-ln " dirty=") "0")
+                     (equal (parse-kv-val br-ln " tree_sha256=") src-sha) (equal (parse-kv-val br-ln " harness_bin_sha256=") bin-sha)
+                     (equal (parse-kv-val br-ln " cert_bin_sha256=") gm-cbin) (equal (parse-kv-val br-ln " worker_sha256=") head-wrk-sha)
+                     (equal (parse-kv-val br-ln " ptx_sha256=") ptx-sha)))
+         (dirty (if has-git (or (fx> (len (s/trim (at r-st 1))) 0) (not wrk-match)) (or (not gs-ok) (not wrk-match))))
+         (rid-cli (flag-val args "--run-id=" ""))
+         (run-id (if (fx> (len rid-cli) 0) rid-cli (sub (cr/sha256-hex (cat (str (c-getpid)) "|" (str (mono-ns (eng-sc e))) "|" bin-sha)) 0 32))))
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+           "source_git_commit" git-commit) "dirty_tree" (if dirty (sj/json-true) (sj/json-false)))
+           "source_tree_sha256" src-sha) "harness_binary_sha256" bin-sha) "pt_worker_sha256" exec-wrk-sha)
+           "ptx_sha256" ptx-sha) "gate_s_log_sha256" (if (fx> (len gs-txt) 0) (cr/sha256-hex gs-txt) ""))
+           "gate_m_log_sha256" (if (fx> (len gm-txt) 0) (cr/sha256-hex gm-txt) ""))
+           "build_record_sha256" (if (fx> (len br-txt) 0) (cr/sha256-hex br-txt) ""))
+           "gate_s_verified" (if gs-ok (sj/json-true) (sj/json-false))) "gate_m_verified" (if gm-ok (sj/json-true) (sj/json-false)))
+           "build_verified" (if br-ok (sj/json-true) (sj/json-false))) "run_id" run-id)
+           "loaded_ptx_manifest_sha256" (eng-ptx-manifest-sha e))))
+
+(def- run-phase-a ((e Eng) (w Worker) (only-wl str) (n-blks i64) (pdir str) (do-fp8 bool)) -> (tuple any i64 i64) (!io !fs !ffi)
+  (let* ((_ (print "[Phase A] Initializing distinct 32L ViT + Merger + 28L LLM weights (15.45 GiB BF16)..."))
+         (qw (alloc-init-qwen e)) (ptq (ipc-rpc w (put (make-map) "cmd" "LOAD_QWEN")))
+         (_ (print (cat "[Phase A] Weights loaded. PT digest=" (sj/jget-str ptq "digest" ""))))
+         (all-q (or (equal only-wl "all") (equal only-wl "qwen_all"))) (m0 (make-map))
+         (m1 (if (or all-q (equal only-wl "W1_448x448")) (put m0 "W1_448x448" (run-qwen-wl e w qw "W1_448x448" "qwen" 448 448 1 284 (list (cons 3 256)) 5001 5011 n-blks pdir)) m0))
+         (m2 (if (or all-q (equal only-wl "W2_1024x1024")) (put m1 "W2_1024x1024" (run-qwen-wl e w qw "W2_1024x1024" "qwen" 1036 1036 1 1397 (list (cons 3 1369)) 5002 5012 n-blks pdir)) m1))
+         (m3 (if (or all-q (equal only-wl "W3_1024x1536")) (put m2 "W3_1024x1536" (run-qwen-wl e w qw "W3_1024x1536" "qwen" 1036 1540 1 2063 (list (cons 3 2035)) 5003 5013 n-blks pdir)) m2))
+         (m4 (if (or all-q (equal only-wl "W4_4x448")) (put m3 "W4_4x448" (run-qwen-wl e w qw "W4_4x448" "qwen" 448 448 4 1064 (list (cons 3 256) (cons 265 256) (cons 527 256) (cons 789 256)) 5004 5014 n-blks pdir)) m3))
+         (m5 (if (or all-q (equal only-wl "W5_Qwen_B8_ViT")) (put m4 "W5_Qwen_B8_ViT" (run-qwen-wl e w qw "W5_Qwen_B8_ViT" "qwen_vit" 448 448 8 0 nil 5005 0 n-blks pdir)) m4))
+         (al-pk (ffi-read-i64 (eng-alloc-stats e) 8))
+         (fp8-r (if (and (eng-is-hopper e) (or do-fp8 (equal only-wl "all") (equal only-wl "W1_fp8")))
+                  (run-hopper-fp8-ablation e w qw n-blks pdir) nil))
+         (pt-res (sj/jget-int (ipc-rpc w (put (make-map) "cmd" "MEM_STATS")) "max_reserved_bytes" 0)))
+    (tracked-free e (qwenw-d-slab qw) (qwenw-slab-bytes qw))
+    (ipc-rpc w (put (make-map) "cmd" "FREE_QWEN"))
+    (vec (if (null fp8-r) m5 (put m5 "_hopper_fp8_ablation" fp8-r)) pt-res al-pk)))
+
+(def- run-phase-b ((e Eng) (w Worker) (wls any) (only-wl str) (n-blks i64) (pdir str)) -> (tuple any i64 i64) (!io !fs !ffi)
+  (let* ((_ (print "[Phase B] Initializing distinct 27L SigLIP + MAP weights (0.798 GiB BF16)..."))
+         (_ (ffi-write-i64 (eng-alloc-stats e) 8 (ffi-read-i64 (eng-alloc-stats e) 0)))
+         (sw (alloc-init-siglip e)) (pts (ipc-rpc w (put (make-map) "cmd" "LOAD_SIGLIP")))
+         (_ (print (cat "[Phase B] SigLIP loaded. PT digest=" (sj/jget-str pts "digest" ""))))
+         (all-s (or (equal only-wl "all") (equal only-wl "siglip_all")))
+         (m6 (if (or all-s (equal only-wl "W6_SigLIP_B1")) (put wls "W6_SigLIP_B1" (run-siglip-wl e w sw "W6_SigLIP_B1" 1 5006 n-blks pdir)) wls))
+         (m7 (if (or all-s (equal only-wl "W6_SigLIP_B16")) (put m6 "W6_SigLIP_B16" (run-siglip-wl e w sw "W6_SigLIP_B16" 16 5007 n-blks pdir)) m6))
+         (al-pk (ffi-read-i64 (eng-alloc-stats e) 8))
+         (pt-res (sj/jget-int (ipc-rpc w (put (make-map) "cmd" "MEM_STATS")) "max_reserved_bytes" 0)))
+    (tracked-free e (siglipw-d-slab sw) (siglipw-slab-bytes sw))
+    (vec m7 pt-res al-pk)))
+
+(def- build-dispatch-table ((e Eng)) -> any
+  (put (put (put (put (put (put (make-map)
+         "vit_full_attn" (if (eng-is-hopper e) "k_vlm_sm90_fa3_d80_full" "k_vlm_flash_varlen_bf16_d80"))
+         "vit_win_attn" (if (eng-is-hopper e) "k_vlm_sm90_fa3_d80_win" "k_vlm_flash_varlen_bf16_d80"))
+         "siglip_attn" (if (eng-is-hopper e) "k_vlm_sm90_fa3_d80_full" "k_vlm_flash_siglip_direct_bf16"))
+         "llm_prefill_attn" (if (eng-is-hopper e) "k_vlm_sm90_fa3_d128_3s" "k_vlm_flash_varlen_bf16_d128"))
+         "llm_decode_gqa" "k_vlm_bench_paged_gqa_split+merge") "llm_decode_gemv" "k_vlm_decode_gemv_bf16"))
+
+(def- invalidate-arm ((m any)) -> any
+  (put (put m "measurement_valid" (sj/json-false)) "verdict" "INVALID"))
+
+(def- apply-vram-invalid ((ks (list str)) (wls any)) -> any
+  (if (null ks) wls
+    (let* ((k (car ks)) (w (get wls k))
+           (w2 (cond ((not (has wls k)) w)
+                     ((has w "vs_pt_eager") (put (put w "vs_pt_eager" (invalidate-arm (get w "vs_pt_eager")))
+                                                 "vs_pt_compile" (invalidate-arm (get w "vs_pt_compile"))))
+                     (t (invalidate-arm w)))))
+      (apply-vram-invalid (cdr ks) (if (has wls k) (put wls k w2) wls)))))
+
+(def- all-wls-valid-loop ((ks (list str)) (wls any)) -> bool
+  (cond ((null ks) t) ((not (has wls (car ks))) nil)
+        (t (let* ((w (get wls (car ks))))
+             (if (and (sj/jget-bool (get w "vs_pt_eager") "measurement_valid" nil)
+                      (sj/jget-bool (get w "vs_pt_compile") "measurement_valid" nil))
+               (all-wls-valid-loop (cdr ks) wls) nil)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !ffi)
+  (let* ((args (sys-argv)) (req-arch (flag-val args "--require-arch=" ""))
+         (pt-cmd (flag-val args "--pt-cmd=" "/usr/bin/python3"))
+         (pt-worker (flag-val args "--pt-worker=" "bench/ml/vlm/bench_vlm_pt_worker.py"))
+         (out-json (flag-val args "--out=" "/tmp/vlm_abba_out.json"))
+         (n-blks0 (s/parse-int-strict (flag-val args "--blocks=" "20"))) (n-blks (if (null n-blks0) 20 n-blks0))
+         (only-wl (flag-val args "--wl=" "all")) (e (init-engine req-arch)))
+    (if (has-flag args "--gate-z-pos-ctrl")
+      (let* ((sc (eng-sc e)) (_ (c-gz-arm 1)) (_ (cu-ok! "pos_alloc" (c-cu-alloc sc 4096)))
+             (dp (ffi-read-i64 sc 0)) (cnt (c-gz-counts sc (fx+ sc 8) (fx+ sc 16)))
+             (_ (c-gz-arm 0)) (_ (c-cu-free dp)))
+        (assert! "gate_z_pos_ctrl" (fx>= cnt 1) "Gate Z interposer failed to detect cuMemAlloc_v2")
+        (print (cat "GATE_Z_POS_CTRL_OK hooks=" (str cnt))) 0)
+      (let* ((_ (print (cat "[INFO] AlienVLM Pure-Alien Harness on " (eng-gpu-name e)
+                            " (cc " (str (eng-cc-maj e)) "." (str (eng-cc-min e)) ", " (str (eng-sm-cnt e))
+                            " SMs, cuBLASLt " (str (eng-lt-ver e)) ")")))
+             (w (spawn-worker pt-cmd pt-worker (not (has-flag args "--no-py-b-flag"))))
+             (info (ipc-rpc w (put (make-map) "cmd" "INFO"))) (pdir (sh/mktemp-dir "vlm_parity"))
+             (run-q (or (equal only-wl "all") (equal only-wl "qwen_all") (s/starts-with only-wl "W1") (s/starts-with only-wl "W2")
+                        (s/starts-with only-wl "W3") (s/starts-with only-wl "W4") (s/starts-with only-wl "W5")))
+             (pa (if run-q (run-phase-a e w only-wl n-blks pdir (has-flag args "--fp8-ablation")) (vec (make-map) 0 0)))
+             (run-s (or (equal only-wl "all") (equal only-wl "siglip_all") (s/starts-with only-wl "W6")))
+             (pb (if run-s (run-phase-b e w (at pa 0) only-wl n-blks pdir) (vec (at pa 0) 0 0)))
+             (_ (ipc-rpc w (put (make-map) "cmd" "QUIT"))) (_ (c-waitpid (worker-pid w) (eng-sc e) 0)) (_ (sh/rm-rf pdir))
+             (al-a (at pa 2)) (pt-a (at pa 1)) (al-b (at pb 2)) (pt-b (at pb 1))
+             (al-peak (max-i64 al-a al-b)) (pt-peak (max-i64 pt-a pt-b))
+             (min-free (ffi-read-i64 (eng-alloc-stats e) 16))
+             (comb-peak (if (fx> min-free 0) (fx- (eng-tot-vram e) min-free) (fx+ al-peak pt-peak)))
+             (comb-cap (if (eng-is-hopper e) 57982058496 50465865728))
+             (va-ok (or (not run-q) (and (fx<= al-a 20401094656) (fx<= pt-a 30064771072))))
+             (vb-ok (or (not run-s) (and (fx<= al-b 2362232013) (fx<= pt-b 4080218931))))
+             (vram-ok (and va-ok vb-ok (fx<= comb-peak comb-cap)))
+             (prov (derive-provenance e args pt-worker info))
+             (wl-names (list "W1_448x448" "W2_1024x1024" "W3_1024x1536" "W4_4x448" "W5_Qwen_B8_ViT" "W6_SigLIP_B1" "W6_SigLIP_B16"))
+             (wls-fin (if vram-ok (at pb 0) (apply-vram-invalid (append wl-names (list "_hopper_fp8_ablation")) (at pb 0))))
+             (is-dirty (sj/jget-bool prov "dirty_tree" t)) (gs-ok (sj/jget-bool prov "gate_s_verified" nil))
+             (gm-ok (sj/jget-bool prov "gate_m_verified" nil)) (br-ok (sj/jget-bool prov "build_verified" nil))
+             (src-ok (fx= (len (sj/jget-str prov "source_tree_sha256" "")) 64))
+             (cert-ok (and (not is-dirty) src-ok gs-ok gm-ok br-ok vram-ok (fx>= n-blks 20) (all-wls-valid-loop wl-names wls-fin)))
+             (sku-prof (cond ((not (eng-is-hopper e)) "A100_80GB_SXM4") ((fx>= (eng-tot-vram e) 96636764160) "H100_95GB_HBM3") (t "H100_80GB_HBM3")))
+             (doc (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                    "scope" "standalone_pure_aln_vlm_exact_topology_synthetic_weights")
+                    "certified" (if cert-ok (sj/json-true) (sj/json-false)))
+                    "gpu" (eng-gpu-name e)) "sku_profile" sku-prof) "total_vram_bytes" (eng-tot-vram e))
+                    "cc" (cat (str (eng-cc-maj e)) "." (str (eng-cc-min e)))) "sm_count" (eng-sm-cnt e))
+                    "driver_version" (eng-drv-ver e)) "cublaslt_version" (eng-lt-ver e))
+                    "alien_alloc_peak_bytes" al-peak) "pt_reserved_peak_bytes" pt-peak)
+                    "phase_b_alien_alloc_peak_bytes" al-b) "phase_b_pt_reserved_peak_bytes" pt-b)
+                    "combined_vram_peak_bytes" comb-peak) "vram_caps_ok" (if vram-ok (sj/json-true) (sj/json-false)))
+                    "dispatch_table" (build-dispatch-table e)) "provenance" prov) "rival_env" info) "workloads" wls-fin)))
+        (write-file out-json (cat (sj/encode-pretty doc) "\n"))
+        (print (cat "[DONE] Wrote scorecard -> " out-json " (vram_caps_ok=" (if vram-ok "true" "false")
+                    " certified=" (if cert-ok "true" "false") ")")) 0))))

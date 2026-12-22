@@ -81,7 +81,7 @@ Canonical live doc: [`../media.md`](../media.md)
 - [`alien-mobile-media-w8-addendum.md`](media/alien-mobile-media-w8-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W8-ADDENDUM.md`)
 - [`alien-mobile-media-w9-addendum.md`](media/alien-mobile-media-w9-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W9-ADDENDUM.md`)
 
-## Alien-ML & GPU (`docs/designs/ml/`, 21 docs)
+## Alien-ML & GPU (`docs/designs/ml/`, 22 docs)
 
 Canonical live doc: [`../ml.md`](../ml.md)
 
@@ -103,6 +103,7 @@ Canonical live doc: [`../ml.md`](../ml.md)
 - [`alien-serve-scale-design.md`](ml/alien-serve-scale-design.md) (formerly `docs/ALIEN-SERVE-SCALE-DESIGN.md`)
 - [`alien-train-gpu-design.md`](ml/alien-train-gpu-design.md) (formerly `docs/ALIEN-TRAIN-GPU-DESIGN.md`)
 - [`alien-vlm-design.md`](ml/alien-vlm-design.md) (formerly `docs/ALIEN-VLM-DESIGN.md`)
+- [`alien-vlm-pure-aln-design.md`](ml/alien-vlm-pure-aln-design.md)
 - [`ml-ann.md`](ml/ml-ann.md) (formerly `docs/ML-ANN.md`)
 - [`ml-architecture-design.md`](ml/ml-architecture-design.md) (formerly `docs/ML.md`)
 - [`ml-infer.md`](ml/ml-infer.md) (formerly `docs/ML-INFER.md`)
