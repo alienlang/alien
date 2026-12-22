@@ -28,22 +28,45 @@
 (extern-c c-w9-init "adsp_w9_aec_16k_init" ((s c-ptr) (sr u32)) -> i32)
 
 (extern-c b-rt-scope "dup_rt_scope" ((enter i32)) -> void)
-(extern-c b-pair-close-fn "dup_pair_close_fn" () -> c-ptr)
-(extern-c b-prod-try "dup_prod_try" ((pg c-ptr)) -> i32)
+(extern-c b-fn "dup_fn" ((k i32)) -> c-ptr)
+(extern-c b-get-vt "dup_get_vt" ((is-w9 i32)) -> c-ptr)
+(extern-c b-gate-open "dup_gate_open" ((g c-ptr)) -> i32)
+(extern-c b-prod-try "adsp_producer_try_enter" ((pg c-ptr)) -> i32)
 (extern-c b-fifo-start-prod "dup_fifo_start_prod" ((f c-ptr) (total u32)) -> c-ptr)
 (extern-c b-fifo-join-prod "dup_fifo_join_prod" ((h c-ptr) (abort-it i32)) -> void)
-(extern-c b-ca-init "dup_ca_init"
-          ((ctx c-ptr) (is-w9 i32) (slab c-ptr) (sr u32) (hmax u32) (cc u32) (fc u32) (sc u32) (nc u32)
-           (cap c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (dst c-ptr)) -> i32)
-(extern-c b-aa-init "dup_aa_init"
-          ((ctx c-ptr) (slab c-ptr) (sr u32) (hmax u32) (sc u32) (nc u32) (mi c-ptr) (icap u32) (lo u32) (hi u32)
-           (cf c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (acct c-ptr) (open-g i32)) -> i32)
+(extern-c c-ca-dup-init "adsp_ca_duplex_ctx_init"
+          ((ctx c-ptr) (vt c-ptr) (slab c-ptr) (sr u32) (hmax u32) (cc u32) (fc u32) (sc u32) (nc u32)
+           (pull c-ptr) (cap c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (dst c-ptr)) -> i32)
+(extern-c c-aa-dup-init "adsp_aa_duplex_ctx_init"
+          ((ctx c-ptr) (vt c-ptr) (slab c-ptr) (sr u32) (hmax u32) (cc u32) (fc u32) (sc u32) (nc u32) (ins c-ptr)
+           (ops c-ptr) (icap u32) (lo u32) (hi u32) (cf c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (acct c-ptr)) -> i32)
 (extern-c b-acct-start "dup_acct_reader_start" ((a c-ptr) (nf i32)) -> c-ptr)
 (extern-c b-acct-stop "dup_acct_reader_stop" ((h c-ptr)) -> void)
 (extern-c b-aa-td-req "dup_aa_teardown_req" ((ctx c-ptr)) -> u32)
 (extern-c b-aa-acct-raw "dup_aa_read_acct" ((a c-ptr) (out13 c-ptr)) -> void)
-(extern-c c-ca-dstats "dup_ca_dstats" ((d c-ptr) (out5 c-ptr)) -> void)
-(extern-c c-shim-stats "dup_shim_stats" ((s c-ptr) (out3 c-ptr)) -> void)
+
+;; Direct `adsp_ca_duplex_ctx_init` over the spy (`is-w9` 0) or W9 vtable with the mock sine capture pull,
+;; opening the gate on success.
+(def- b-ca-init ((ctx int) (is-w9 i64) (slab int) (sr i64) (hmax i64) (cc i64) (fc i64) (sc i64) (nc i64)
+                 (cap int) (ff int) (sf int) (st int) (dst int)) -> i64 !ffi
+  (let ((rc (c-ca-dup-init ctx (b-get-vt is-w9) slab sr hmax cc fc sc nc (b-fn 0) cap ff sf st dst)))
+    (if (fx= rc 0) (b-gate-open ctx) 0)
+    rc))
+
+;; Direct 19-arg `adsp_aa_duplex_ctx_init` over the spy vtable with mock input ops `{mi, read, xrun, frames_read
+;; (mode 0 only)}` (copied by init) and stream 0x1111, opening the gate on success when `open-g` != 0.
+(def- b-aa-init ((ctx int) (slab int) (sr i64) (hmax i64) (sc i64) (nc i64) (mi int) (icap i64) (lo i64) (hi i64)
+                 (cf int) (ff int) (sf int) (st int) (acct int) (open-g i64)) -> i64 !ffi
+  (let ((ops (if (or (= ctx 0) (= slab 0) (= mi 0)) 0 (c-calloc 1 32))))
+    (if (= ops 0)
+      -1
+      (progn
+        (ffi-write-ptr ops 0 mi) (ffi-write-ptr ops 8 (b-fn 1)) (ffi-write-ptr ops 16 (b-fn 2))
+        (ffi-write-ptr ops 24 (if (fx= (ffi-read-i32 mi 0) 0) (b-fn 3) (ffi-null-ptr)))
+        (let ((rc (c-aa-dup-init ctx (b-get-vt 0) slab sr hmax 1 1 sc nc 4369 ops icap lo hi cf ff sf st acct)))
+          (c-free ops)
+          (if (and (fx= rc 0) (not (fx= open-g 0))) (b-gate-open ctx) 0)
+          rc)))))
 
 ;; Pure-Alien paired AAudio duplex teardown check (`adsp_aa_duplex_manager` 336 B).
 (def- b-aa-stop-pair ((ctx int) (owned i64) (has-cl i64) (cc-out int) (rc2-out int) (pe-out int)) -> i64 !ffi
@@ -53,7 +76,7 @@
       (progn (c-free mgr) (c-free cc) -1)
       (progn
         (if (not (fx= has-cl 0))
-          (progn (ffi-write-ptr mgr 0 cc) (ffi-write-ptr mgr 24 (b-pair-close-fn)))
+          (progn (ffi-write-ptr mgr 0 cc) (ffi-write-ptr mgr 24 (b-fn 4)))
           nil)
         (ffi-write-ptr mgr 280 ctx)
         (ffi-write-i32 mgr 288 owned)
@@ -138,14 +161,20 @@
           (c-free buf)
           rc)))))
 
-;; Read 5 CoreAudio duplex stats fields atomically into out5[0..4].
+;; Read CoreAudio duplex u64 stats (ts_disc@24, cap_pull_err@0, far_underflow@8, valid@32, invalid@40) into out5[0..4].
 (def- b-ca-dstats ((d int) (out5 int)) -> i64 !ffi
-  (c-ca-dstats d out5)
+  (ffi-write-u64 out5 0 (ffi-read-u64 d 24))
+  (ffi-write-u64 out5 8 (ffi-read-u64 d 0))
+  (ffi-write-u64 out5 16 (ffi-read-u64 d 8))
+  (ffi-write-u64 out5 24 (ffi-read-u64 d 32))
+  (ffi-write-u64 out5 32 (ffi-read-u64 d 40))
   0)
 
-;; Read 3 shim stats fields (frames_rendered, min_cb, max_cb) atomically into out3[0..2].
+;; Read shim stats frames_rendered@72 (u64), min_cb@88 and max_cb@92 (u32) into out3[0..2].
 (def- b-shim-stats ((s int) (out3 int)) -> i64 !ffi
-  (c-shim-stats s out3)
+  (ffi-write-u64 out3 0 (ffi-read-u64 s 72))
+  (ffi-write-u64 out3 8 (ffi-read-u32 s 88))
+  (ffi-write-u64 out3 16 (ffi-read-u32 s 92))
   0)
 
 ;; Populate mock_aa_in.src[0..4096) with `(i + 1) * 0.0001f`.
