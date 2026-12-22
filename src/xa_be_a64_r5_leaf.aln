@@ -700,7 +700,7 @@
               ((case op
                  ((movz movn mov-rr add-i sub-i add-i12 sub-i12 add-r sub-r
                    and-r bic-r orr-r eor-r orn-r and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-                   ubfm sbfm neg-r mvn-r mul madd msub lslv lsrv asrv ror-i32 ror-i64
+                   ubfm sbfm neg-r mvn-r mvn-w mul madd msub lslv lsrv asrv ror-i32 ror-i64
                    adr-lbl adr-lbl-add adr-ldr-x) t)
                  (else nil))
                t)
@@ -824,7 +824,7 @@
       and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       mul smulh umulh sdiv udiv udiv32 madd msub
       and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 ubfm sbfm rbit clz rev rev32 neg-r mvn-r
+      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 ubfm sbfm rbit clz rev rev32 neg-r mvn-r mvn-w
       cset csel csinc csinv csneg adr-lbl adr-lbl-add fmov-xd fmov-xs fcvtzs-xd
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
       ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
@@ -930,7 +930,7 @@
            ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
              ldr-b ldur-b ldrsb-x ldursb-x ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q
              movz movn movk mov-rr orr-bm orr-bm0 and-bm and-bm0 eor-bm eor-bm0
-             add-i sub-i add-i12 sub-i12 add-r sub-r ubfm sbfm neg-r mvn-r) t)
+             add-i sub-i add-i12 sub-i12 add-r sub-r ubfm sbfm neg-r mvn-r mvn-w) t)
            (else nil))
          (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil)) (rb (fxshl 1 r)))
            (and (fx= (fxand ud rb) 0)

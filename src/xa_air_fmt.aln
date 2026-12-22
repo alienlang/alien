@@ -365,7 +365,7 @@
 
 ;; Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
 (def- xa-air-op-takes-type0-p (op)
-  (xa-set-has op " l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd v.load v.store "))
+  (xa-set-has op " l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd l.xbor l.xband v.load v.store "))
 
 ;; Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
 (def- xa-air-op-takes-sym0-p (op)

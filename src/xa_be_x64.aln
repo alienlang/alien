@@ -507,7 +507,7 @@
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 (def- xa-be-x64-inst-may-use-tmp-p (ins)
   (let ((op (str (xa-air-inst-op ins))))
-    (or (xa-set-has op " l.bzhi l.select l.bswap l.rotr32 l.crc32c l.fence l.sys l.xchg l.xadd l.cas l.fma l.fmsub l.fsqrt l.ffloor l.fceil l.ftrunc l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax l.fcmp l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.store l.store.vol l.store.rel l.store.sc l.storex l.tc.load l.tc.store v.load v.store v.add v.mul v.min v.max v.div v.sqrt v.fma v.umulhs v.shr v.shl v.sar v.shufb v.unpcklq v.cmpeq v.cmpgt v.select v.movemask v.broadcast v.pack v.packh v.reduce l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+    (or (xa-set-has op " l.bzhi l.select l.bswap l.rotr32 l.crc32c l.fence l.sys l.xchg l.xadd l.xbor l.xband l.cas l.fma l.fmsub l.fsqrt l.ffloor l.fceil l.ftrunc l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax l.fcmp l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.store l.store.vol l.store.rel l.store.sc l.storex l.tc.load l.tc.store v.load v.store v.add v.mul v.min v.max v.div v.sqrt v.fma v.umulhs v.shr v.shl v.sar v.shufb v.unpcklq v.cmpeq v.cmpgt v.select v.movemask v.broadcast v.pack v.packh v.reduce l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
         (and (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
              (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2"))
         (and (equal op "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p (xa-air-inst-args ins)))))))
@@ -1604,7 +1604,7 @@
     (109 (cond ((equal op "l.mulh") 33) ((equal op "l.memcpy") 4) (t 0)))
     (99 (cond ((equal op "l.cas") 19) ((equal op "l.cycles") 16) (t 0)))
     (111 (if (equal op "l.or") 8 0))
-    (120 (if (equal op "l.xor") 8 0))
+    (120 (cond ((equal op "l.xor") 8) ((or (equal op "l.xbor") (equal op "l.xband")) 22) (t 0)))
     (102 (if (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fmin")
                  (equal op "l.fmax"))
            8
@@ -1790,7 +1790,7 @@
       ((and (fx= c2 99) (equal opstr "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p raw-args))) '("rax" "rcx" "rdx"))
       ((or (fx= ukind 1) (fx= con 16)) '("rax" "rdx"))
       ((and (fx= ukind 2) (pairp (cdr raw-args)) (not (eq (xa-air-v-op-tag (cadr raw-args)) 'imm-i))) '("rcx"))
-      ((fx= ukind 3) '("rax"))
+      ((or (fx= ukind 3) (fx= ukind 6)) '("rax"))
       ((fx= ukind 4) '("rdi" "rsi" "rdx" "rcx"))
       ((fx= ukind 5) '("rax" "rcx" "r11" "rdi" "rsi" "rdx" "r10" "r8" "r9"))
       (t nil))))

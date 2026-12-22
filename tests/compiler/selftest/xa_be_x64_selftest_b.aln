@@ -1241,6 +1241,8 @@
       (list "lcall-ovf-undo-keeps-r11" (equal (xa-be-x64-ovf-undo ir-ovf nil nil) ir-ovf) t)
       (list "lcall-ovf-undo-ext-ok" (equal (xa-be-x64-ovf-undo ir-ovf-ext nil nil) ir-ovf-ext) nil)
       (list "lcall-lv-step-all-live" (xa-be-x64-lv-step '(9 ".Lsub") 0 (map) nil nil 61501) 131071)
+      (list "xadd64-lv-step-kills-rflags" (xa-be-x64-lv-step '(72 0 0 1) 131071 (map) nil nil 61501) 65535)
+      (list "xadd32-lv-step-kills-rflags" (xa-be-x64-lv-step '(146 0 0 1) 131071 (map) nil nil 61501) 65535)
       (list "lcall-lv-body-ud-local" (xa-be-x64-lv-body-ud (list '(9 ".Lsub")) 0 0 nil nil) 131071)
       (list "lcall-lv-body-ud-ind59" (xa-be-x64-lv-body-ud (list '(59 10)) 0 0 nil t) 131071)
       (list "lcall-lv-body-ud-ext59" (fxand (xa-be-x64-lv-body-ud (list '(59 10)) 0 0 nil nil) 2048) 0)
