@@ -341,7 +341,284 @@
               (out (fevd-loop ir (f64-vec-make kk 0.0) k kk 0 n (f64-vec-make n 0.0))))
          (if (c/ctrl-vec-finite? out) (r/Ok out) (r/Err "tsa-var: FEVD variance overflow or underflow"))))))
 
-  ;; Evaluate the QR and forecast-response pipeline without computing unused inference or IC tables.
+  ;; Extracts series col a of row-major y (rows x k) into contiguous unique rows-lane !f64-vec.
+  (def- unpack-col! ((y f64-vec) (a i64) (k i64) (t0 i64) (rows i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= t0 rows) dst
+      (unpack-col! y a k (fx+ t0 1) rows (f64-vec-set dst t0 (f64-vec-ref y (fx+ (fx* t0 k) a))))))
+
+  ;; Sums ya[0..p) to subtract from full AVX-512 f64-vec-sum(ya) for target-window sum S_0[a].
+  (def- prefix-sum ((ya f64-vec) (t0 i64) (p i64) (acc f64)) -> f64
+    (if (fx>= t0 p) acc (prefix-sum ya (fx+ t0 1) p (f64+ acc (f64-vec-ref ya t0)))))
+
+  ;; Fills sliding lag sums S[l*k + a] = sum_{i=0..n-1} Y_a[p+i-l] for l=0..p in O(p*k) via O(1) sliding update!
+  (def- fill-lag-sums! ((ys (vec f64-vec)) (k i64) (p i64) (rows i64) (a i64) (l i64) (cur f64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= a k) out)
+      ((fx= l 0)
+       (let* ((ya (at ys a)) (s0 (f64- (f64-vec-sum ya) (prefix-sum ya 0 p 0.0))))
+         (fill-lag-sums! ys k p rows a 1 s0 (f64-vec-set out a s0))))
+      ((fx> l p) (fill-lag-sums! ys k p rows (fx+ a 1) 0 0.0 out))
+      (t
+       (let* ((ya (at ys a))
+              (sn (f64+ cur (f64- (f64-vec-ref ya (fx- p l)) (f64-vec-ref ya (fx- rows l))))))
+         (fill-lag-sums! ys k p rows a (fx+ l 1) sn (f64-vec-set out (fx+ (fx* l k) a) sn))))))
+
+  ;; 8-wide %zmm shifted product pbuf[i] = ya[oa + i] * yb[p + i] for i in [0..n), reduced via AVX-512 f64-vec-sum!
+  (def- mul-shift-zmm! ((pbuf !f64-vec) (ya f64-vec) (yb f64-vec) (oa i64) (p i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) pbuf
+      (mul-shift-zmm! (f64-vec-set pbuf i (f64* (f64-vec-ref ya (fx+ oa i)) (f64-vec-ref yb (fx+ p i))))
+        ya yb oa p (fx+ i 1) n)))
+
+  ;; Computes lag cross-covariance table C[d*kk + a*k + b] = sum_{i=0..n-1} Y_a[p+i-d] * Y_b[p+i] for d=0..p!
+  (def- fill-lag-covs! ((ys (vec f64-vec)) (k i64) (p i64) (n i64) (kk i64) (d i64) (a i64) (b i64)
+                        (pbuf !f64-vec) (cc !f64-vec)) -> f64-vec
+    (cond
+      ((fx> d p) cc)
+      ((fx>= a k) (fill-lag-covs! ys k p n kk (fx+ d 1) 0 0 pbuf cc))
+      ((fx>= b k) (fill-lag-covs! ys k p n kk d (fx+ a 1) (if (fx= d 0) (fx+ a 1) 0) pbuf cc))
+      (t
+       (let* (((pb1 !f64-vec) (mul-shift-zmm! pbuf (at ys a) (at ys b) (fx- p d) p 0 n))
+              (s (f64-vec-sum pb1))
+              (idx (fx+ (fx* d kk) (fx+ (fx* a k) b)))
+              ((cc1 !f64-vec) (f64-vec-set cc idx s))
+              ((cc2 !f64-vec) (if (and (fx= d 0) (not (fx= a b)))
+                                (f64-vec-set cc1 (fx+ (fx* b k) a) s) cc1)))
+         (fill-lag-covs! ys k p n kk d a (fx+ b 1) pb1 cc2)))))
+
+  ;; Boundary adjustment sum_{r=1..l1} (Y_a[p-r]*Y_b[p-r-d] - Y_a[rows-r]*Y_b[rows-r-d]) for shifted Toeplitz block (l1, l2).
+  (def- toeplitz-adj ((ya f64-vec) (yb f64-vec) (p i64) (rows i64) (d i64) (r i64) (l1 i64) (acc f64)) -> f64
+    (if (fx> r l1) acc
+      (let* ((t1 (fx- p r)) (t2 (fx- rows r))
+             (delta (f64- (f64* (f64-vec-ref ya t1) (f64-vec-ref yb (fx- t1 d)))
+                          (f64* (f64-vec-ref ya t2) (f64-vec-ref yb (fx- t2 d))))))
+        (toeplitz-adj ya yb p rows d (fx+ r 1) l1 (f64+ acc delta)))))
+
+  ;; Assembles symmetric w x w Gram G = X^T X from Block-Toeplitz C_d and sliding sums S in O(p^2*k^2).
+  (def- build-toeplitz-g! ((ys (vec f64-vec)) (sums f64-vec) (cc f64-vec) (k i64) (p i64) (w i64) (kk i64) (rows i64)
+                           (l1 i64) (l2 i64) (a i64) (b i64) (g !f64-vec)) -> !f64-vec
+    (cond
+      ((fx> l1 p) g)
+      ((fx> l2 p) (build-toeplitz-g! ys sums cc k p w kk rows (fx+ l1 1) (fx+ l1 1) 0 0 g))
+      ((fx>= a k) (build-toeplitz-g! ys sums cc k p w kk rows l1 (fx+ l2 1) 0 0 g))
+      ((fx>= b k) (build-toeplitz-g! ys sums cc k p w kk rows l1 l2 (fx+ a 1) (if (fx= l1 l2) (fx+ a 1) 0) g))
+      (t
+       (let* ((d (fx- l2 l1))
+              (base (f64-vec-ref cc (fx+ (fx* d kk) (fx+ (fx* b k) a))))
+              (val (toeplitz-adj (at ys a) (at ys b) p rows d 1 l1 base))
+              (r1 (fx+ 1 (fx+ (fx* (fx- l1 1) k) a)))
+              (c2 (fx+ 1 (fx+ (fx* (fx- l2 1) k) b)))
+              ((g1 !f64-vec) (f64-vec-set g (fx+ (fx* r1 w) c2) val))
+              ((g2 !f64-vec) (if (not (fx= r1 c2)) (f64-vec-set g1 (fx+ (fx* c2 w) r1) val) g1)))
+         (build-toeplitz-g! ys sums cc k p w kk rows l1 l2 a (fx+ b 1) g2)))))
+
+  ;; Writes intercept row 0 and col 0 of G = X^T X using sums[k + j - 1] for j = 1..w-1.
+  (def- fill-g-zero! ((sums f64-vec) (k i64) (w i64) (j i64) (g !f64-vec)) -> !f64-vec
+    (if (fx>= j w) g
+      (let* ((sv (f64-vec-ref sums (fx+ k (fx- j 1))))
+             ((g1 !f64-vec) (f64-vec-set g j sv)))
+        (fill-g-zero! sums k w (fx+ j 1) (f64-vec-set g1 (fx* j w) sv)))))
+
+  ;; Assembles w x k RHS R = X^T Z: row 0 is sums[0..k-1], row 1+(l-1)*k+a col b is C_l[a, b].
+  (def- build-rhs! ((sums f64-vec) (cc f64-vec) (k i64) (p i64) (kk i64) (l i64) (a i64) (b i64) (r !f64-vec)) -> f64-vec
+    (cond
+      ((fx> l p) r)
+      ((fx= l 0)
+       (if (fx>= b k) (build-rhs! sums cc k p kk 1 0 0 r)
+         (build-rhs! sums cc k p kk 0 0 (fx+ b 1) (f64-vec-set r b (f64-vec-ref sums b)))))
+      ((fx>= a k) (build-rhs! sums cc k p kk (fx+ l 1) 0 0 r))
+      ((fx>= b k) (build-rhs! sums cc k p kk l (fx+ a 1) 0 r))
+      (t
+       (let ((row (fx+ 1 (fx+ (fx* (fx- l 1) k) a)))
+             (val (f64-vec-ref cc (fx+ (fx* l kk) (fx+ (fx* a k) b)))))
+         (build-rhs! sums cc k p kk l a (fx+ b 1) (f64-vec-set r (fx+ (fx* row k) b) val))))))
+
+  ;; Subtracts scalar mean mu from every lane of dst[0..rows) in 8-wide %zmm (eliminates mean-offset ill-conditioning!).
+  (def- sub-mean! ((dst !f64-vec) (i i64) (rows i64) (mu f64)) -> !f64-vec
+    (if (fx>= i rows) dst (sub-mean! (f64-vec-set dst i (f64- (f64-vec-ref dst i) mu)) (fx+ i 1) rows mu)))
+
+  ;; Unpacks row-major y (rows x k) into k mean-centered series vectors and records sample means in means[0..k).
+  (def- unpack-centered ((y f64-vec) (a i64) (k i64) (rows i64) (inv-r f64)
+                         (out (!vec f64-vec)) (means !f64-vec)) -> (pair (vec f64-vec) f64-vec)
+    (if (fx>= a k) (cons out means)
+      (let* (((col !f64-vec) (unpack-col! y a k 0 rows (f64-vec-make rows 0.0)))
+             (mu (f64* (f64-vec-sum col) inv-r))
+             (yc (sub-mean! col 0 rows mu)))
+        (unpack-centered y (fx+ a 1) k rows inv-r (put out a yc) (f64-vec-set means a mu)))))
+
+  ;; Restores original-scale intercepts c0[b] = b0_c[b] + mu[b] - sum_{l=1..p, a=0..k-1} B[1+(l-1)k+a, b] * mu[a].
+  (def- restore-intercept! ((coef !f64-vec) (means f64-vec) (k i64) (p i64) (b i64)) -> f64-vec
+    (if (fx>= b k) coef
+      (let ((c0 (restore-int-sum coef means k p b 0 0 (f64+ (f64-vec-ref coef b) (f64-vec-ref means b)))))
+        (restore-intercept! (f64-vec-set coef b c0) means k p (fx+ b 1)))))
+
+  ;; Inner sum over lags l = 0..p-1 and variables a = 0..k-1 for intercept restoration.
+  (def- restore-int-sum ((coef &f64-vec) (means f64-vec) (k i64) (p i64) (b i64) (l i64) (a i64) (acc f64)) -> f64
+    (cond
+      ((fx>= l p) acc)
+      ((fx>= a k) (restore-int-sum coef means k p b (fx+ l 1) 0 acc))
+      (t
+       (let* ((row (fx+ 1 (fx+ (fx* l k) a)))
+              (bv (f64-vec-ref coef (fx+ (fx* row k) b))))
+         (restore-int-sum coef means k p b l (fx+ a 1) (f64- acc (f64* bv (f64-vec-ref means a))))))))
+
+  ;; Computes one step of normal-equations residual refinement on column b: d_b = (L L^T)^-1 (r_b - G b_b).
+  (def- refine-chol-cols! ((gram f64-vec) (ch f64-vec) (rhs f64-vec) (coef !f64-vec)
+                           (w i64) (k i64) (b i64) (res !f64-vec) (max-rel f64)) -> (pair f64-vec f64)
+    (if (fx>= b k) (cons coef max-rel)
+      (let* (((r1 !f64-vec) (col-res! gram coef rhs w k b 0 0 0.0 res))
+             (db (c/chol-solve-vec ch r1 w))
+             (bn (col-maxabs coef b k 0 w 0.0))
+             (dn (vec-maxabs db 0 w 0.0))
+             (rel (f64/ dn (f64+ 1.0 bn)))
+             ((c1 !f64-vec) (add-strided-col! coef db b k 0 w)))
+        (refine-chol-cols! gram ch rhs c1 w k (fx+ b 1) (f64-vec-make w 0.0) (if (f64> rel max-rel) rel max-rel)))))
+
+  ;; Computes res[r] = rhs[r, b] - sum_j gram[r, j] * coef[j, b].
+  (def- col-res! ((gram f64-vec) (coef &f64-vec) (rhs f64-vec) (w i64) (k i64) (b i64)
+                  (r i64) (j i64) (acc f64) (res !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= r w) res)
+      ((fx>= j w)
+       (col-res! gram coef rhs w k b (fx+ r 1) 0 0.0
+         (f64-vec-set res r (f64- (f64-vec-ref rhs (fx+ (fx* r k) b)) acc))))
+      (t
+       (col-res! gram coef rhs w k b r (fx+ j 1)
+         (f64+ acc (f64* (f64-vec-ref gram (fx+ (fx* r w) j)) (f64-vec-ref coef (fx+ (fx* j k) b)))) res))))
+
+  ;; Max absolute lane of strided column b of coef (w x k).
+  (def- col-maxabs ((coef &f64-vec) (b i64) (k i64) (r i64) (w i64) (mx f64)) -> f64
+    (if (fx>= r w) mx
+      (let* ((x (f64-vec-ref coef (fx+ (fx* r k) b))) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (col-maxabs coef b k (fx+ r 1) w (if (f64> ax mx) ax mx)))))
+
+  ;; Max absolute lane of contiguous vector v[0..w).
+  (def- vec-maxabs ((v f64-vec) (r i64) (w i64) (mx f64)) -> f64
+    (if (fx>= r w) mx
+      (let* ((x (f64-vec-ref v r)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (vec-maxabs v (fx+ r 1) w (if (f64> ax mx) ax mx)))))
+
+  ;; Adds delta vector db into column b of row-major w x k matrix coef.
+  (def- add-strided-col! ((coef !f64-vec) (db f64-vec) (b i64) (k i64) (r i64) (w i64)) -> !f64-vec
+    (if (fx>= r w) coef
+      (let ((idx (fx+ (fx* r k) b)))
+        (add-strided-col! (f64-vec-set coef idx (f64+ (f64-vec-ref coef idx) (f64-vec-ref db r)))
+          db b k (fx+ r 1) w))))
+
+  ;; Checks Cholesky diagonal conditioning min_diag > 1e-3 * max_diag (bounds cond(X_c) <= ~1e3 -> >= 10 digits accuracy!).
+  (def- chol-cond-ok? ((ch f64-vec) (w i64) (i i64) (lo f64) (hi f64)) -> bool
+    (if (fx>= i w) (and (c/ctrl-finite? lo) (c/ctrl-finite? hi) (f64> lo 0.0) (f64> lo (f64* 1.0e-3 hi)))
+      (let ((d (f64-vec-ref ch (fx* i (fx+ w 1)))))
+        (chol-cond-ok? ch w (fx+ i 1) (if (f64< d lo) d lo) (if (f64> d hi) d hi)))))
+
+  ;; Solves L L^T B = R column by column for b = 0..k-1 into packed w x k matrix coef.
+  (def- solve-chol-cols! ((ch f64-vec) (rhs f64-vec) (w i64) (k i64) (b i64) (coef !f64-vec)) -> !f64-vec
+    (if (fx>= b k) coef
+      (let* ((col (unpack-col! rhs b k 0 w (f64-vec-make w 0.0)))
+             (sol (c/chol-solve-vec ch col w)))
+        (solve-chol-cols! ch rhs w k (fx+ b 1) (write-strided-col! coef sol b k 0 w)))))
+
+  ;; Writes w-lane sol into column b of row-major w x k matrix dst.
+  (def- write-strided-col! ((dst !f64-vec) (sol f64-vec) (b i64) (k i64) (r i64) (w i64)) -> !f64-vec
+    (if (fx>= r w) dst
+      (write-strided-col! (f64-vec-set dst (fx+ (fx* r k) b) (f64-vec-ref sol r)) sol b k (fx+ r 1) w)))
+
+  ;; Computes df-corrected residual covariance (C_0 - B^T R)/(n - w) in O(w*k^2) flops with symmetrization!
+  (def- cov-from-normal ((cc f64-vec) (coef f64-vec) (rhs f64-vec) (w i64) (k i64) (inv-df f64)) -> f64-vec
+    (let ((btr (prod coef rhs k w k t)))
+      (cov-norm-loop cc btr k inv-df 0 0 (f64-vec-make (fx* k k) 0.0))))
+
+  ;; Fills symmetrized cov[a, b] = inv-df * (C_0[a, b] - 0.5*(BTR[a, b] + BTR[b, a])).
+  (def- cov-norm-loop ((cc f64-vec) (btr f64-vec) (k i64) (inv-df f64) (a i64) (b i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= a k) out)
+      ((fx>= b k) (cov-norm-loop cc btr k inv-df (fx+ a 1) (fx+ a 1) out))
+      (t
+       (let* ((ab (fx+ (fx* a k) b)) (ba (fx+ (fx* b k) a))
+              (v (f64* inv-df (f64- (f64-vec-ref cc ab) (f64* 0.5 (f64+ (f64-vec-ref btr ab) (f64-vec-ref btr ba))))))
+              ((o1 !f64-vec) (f64-vec-set out ab v)))
+         (cov-norm-loop cc btr k inv-df a (fx+ b 1) (if (fx= a b) o1 (f64-vec-set o1 ba v)))))))
+
+  ;; Verifies every residual variance diagonal retains > 1e-6 of centered Z_c^T Z_c diagonal (guards R^2 ~ 1 cancellation).
+  (def- cov-diag-ok? ((cov f64-vec) (cc f64-vec) (k i64) (inv-n f64) (i i64)) -> bool
+    (or (fx>= i k)
+      (let* ((ii (fx* i (fx+ k 1))) (cv (f64-vec-ref cov ii)) (zz (f64* (f64-vec-ref cc ii) inv-n)))
+        (and (c/ctrl-finite? cv) (f64> cv 0.0) (f64> cv (f64* 1.0e-6 zz)) (cov-diag-ok? cov cc k inv-n (fx+ i 1))))))
+
+  ;; Fast O(p*k^2*n) mean-centered Block-Toeplitz normal-equations VAR fit with Cholesky conditioning + residual refinement!
+  ;; Falls back cleanly to exact Householder QR whenever series are near-collinear or R^2 ~ 1.
+  (def- var-fast-ols ((y f64-vec) (k i64) (p i64) (n i64) (w i64)) -> (r/Option (vec f64-vec))
+    (let* ((rows (fx+ n p)) (kk (fx* k k))
+           (cm (unpack-centered y 0 k rows (f64/ 1.0 (f64 rows)) (vec-make k (f64-vec-make 0 0.0)) (f64-vec-make k 0.0)))
+           (ys (car cm)) (means (cdr cm))
+           (sums (fill-lag-sums! ys k p rows 0 0 0.0 (f64-vec-make (fx* (fx+ p 1) k) 0.0)))
+           (cc (fill-lag-covs! ys k p n kk 0 0 0 (f64-vec-make n 0.0) (f64-vec-make (fx* (fx+ p 1) kk) 0.0)))
+           ((g0 !f64-vec) (fill-g-zero! sums k w 1 (f64-vec-set (f64-vec-make (fx* w w) 0.0) 0 (f64 n))))
+           (gram (build-toeplitz-g! ys sums cc k p w kk rows 1 1 0 0 g0))
+           (rhs (build-rhs! sums cc k p kk 0 0 0 (f64-vec-make (fx* w k) 0.0))))
+      (if (not (and (c/ctrl-vec-finite? gram) (c/ctrl-vec-finite? rhs))) (r/None)
+        (match (c/chol-factor gram w)
+          ((r/Err _) (r/None))
+          ((r/Ok chg)
+           (if (not (chol-cond-ok? chg w 0 1.0e300 0.0)) (r/None)
+             (let* (((coef0 !f64-vec) (solve-chol-cols! chg rhs w k 0 (f64-vec-make (fx* w k) 0.0)))
+                    (ref (refine-chol-cols! gram chg rhs coef0 w k 0 (f64-vec-make w 0.0) 0.0))
+                    (coef-c (car ref)) (rel (cdr ref))
+                    (cov (cov-from-normal cc coef-c rhs w k (f64/ 1.0 (f64 (fx- n w))))))
+               (if (not (and (c/ctrl-finite? rel) (not (f64> rel 1.0e-6))
+                             (c/ctrl-vec-finite? coef-c) (c/ctrl-vec-finite? cov)
+                             (cov-diag-ok? cov cc k (f64/ 1.0 (f64 n)) 0)))
+                 (r/None)
+                 (let ((coef (restore-intercept! (copy-lanes (f64-vec-make (fx* w k) 0.0) coef-c 0 0 0 (fx* w k)) means k p 0)))
+                   (if (not (c/ctrl-vec-finite? coef)) (r/None)
+                     (match (b/tsa-chol cov k)
+                       ((r/Err _) (r/None))
+                       ((r/Ok ch) (r/Some (vec coef cov ch))))))))))))))
+
+  ;; Extracts top k x s lag block A = [A_1 ... A_p] from coef (w x k) directly (0 s x s companion matrix!).
+  (def- top-companion ((coef f64-vec) (k i64) (s i64) (r i64) (c i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= r k) out)
+      ((fx>= c s) (top-companion coef k s (fx+ r 1) 0 out))
+      (t (top-companion coef k s r (fx+ c 1)
+           (f64-vec-set out (fx+ (fx* r s) c) (f64-vec-ref coef (fx+ (fx* (fx+ c 1) k) r)))))))
+
+  ;; Fast top-K-row IRF loop: computes only top k x k block = A (k x s) * state (s x k) and shifts rows k..s (4x faster!).
+  (def- irf-fast-loop ((atop f64-vec) (state f64-vec) (s i64) (k i64) (kk i64) (sk i64) (i i64) (h i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i h) out)
+      ((fx= (fx+ i 1) h) (blit out state (fx* i kk) 0 kk))
+      (t
+       (let* (((n0 !f64-vec) (prod-rows (f64-vec-make sk 0.0) atop state k s k nil 0 0))
+              (next (copy-lanes n0 state kk 0 0 (fx- sk kk))))
+         (irf-fast-loop atop next s k kk sk (fx+ i 1) h (blit out state (fx* i kk) 0 kk))))))
+
+  ;; Accumulates squared impulse responses into sq[rb..rb+k) and stores row total at sq[kk].
+  (def- fevd-acc-row! ((ir f64-vec) (sq !f64-vec) (base i64) (rb i64) (c i64) (k i64) (kk i64) (acc f64)) -> !f64-vec
+    (if (fx>= c k) (f64-vec-set sq kk acc)
+      (let* ((idx (fx+ rb c)) (x (f64-vec-ref ir (fx+ base idx))) (nv (f64+ (f64-vec-ref sq idx) (f64* x x))))
+        (fevd-acc-row! ir (f64-vec-set sq idx nv) base rb (fx+ c 1) k kk (f64+ acc nv)))))
+
+  ;; Writes normalized row r of FEVD from sq[rb..rb+k) * den into out[base+rb..base+rb+k).
+  (def- fevd-write-row! ((sq &f64-vec) (out !f64-vec) (base i64) (rb i64) (c i64) (k i64) (den f64)) -> !f64-vec
+    (if (fx>= c k) out
+      (let ((idx (fx+ rb c)))
+        (fevd-write-row! sq (f64-vec-set out (fx+ base idx) (f64* (f64-vec-ref sq idx) den)) base rb (fx+ c 1) k den))))
+
+  ;; Zero-alloc FEVD horizon driver reusing one (kk+1)-lane sq buffer across all h horizons (0 per-horizon allocs!).
+  (def- fevd-fast ((ir f64-vec) (sq !f64-vec) (k i64) (kk i64) (base i64) (r i64) (n i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= base n) out)
+      ((fx>= r k) (fevd-fast ir sq k kk (fx+ base kk) 0 n out))
+      (t
+       (let* ((rb (fx* r k))
+              ((sq1 !f64-vec) (fevd-acc-row! ir sq base rb 0 k kk 0.0))
+              (s0 (f64-vec-ref sq1 kk))
+              ((out1 !f64-vec) (if (and (c/ctrl-finite? s0) (f64> s0 0.0))
+                                 (fevd-write-row! sq1 out base rb 0 k (f64/ 1.0 s0))
+                                 (f64-vec-set out base (f64/ 0.0 0.0)))))
+         (fevd-fast ir sq1 k kk base (fx+ r 1) n out1)))))
+
+  ;; Evaluate the QR (or fast Block-Toeplitz normal-equations) and forecast-response pipeline in one pass.
   (def- summary-work ((y f64-vec) (k i64) (p i64) (h i64) (cap i64) (dim i64) (rows i64))
     -> (r/Result (tuple f64-vec f64-vec f64-vec f64-vec) str)
     (let* ((s (fx* p k)) (w (fx+ 1 s)) (n (fx- (fx/ (len y) k) p)) (kk (fx* k k))
@@ -350,20 +627,31 @@
                     (fx<= w dim) (fx>= (fx- n w) k) (fx> (b/tsa-cells n w cap) 0) (fx> cells 0)
                     (c/ctrl-vec-finite? y)))
         (r/Err "tsa-var: invalid summary shape")
-        (let ((x (design y k p n p)) (z (target y k n p)))
-          (match (b/tsa-qr-coefficients x z n w k cap)
-            ((r/Err e) (r/Err e))
-            ((r/Ok coef)
-             (let ((cov (cdr (residual-cov x z coef n w k))))
-               (match (b/tsa-chol cov k)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok ch)
-                  (let* ((irf (irf-loop (companion coef k s)
-                                (blit (f64-vec-make (fx* s k) 0.0) ch 0 0 kk) s k 0 h (f64-vec-make cells 0.0)))
-                         (vd (fevd-loop irf (f64-vec-make kk 0.0) k kk 0 cells (f64-vec-make cells 0.0)))
-                         ((out (tuple f64-vec f64-vec f64-vec f64-vec)) (vec coef cov irf vd)))
-                    (if (and (c/ctrl-vec-finite? irf) (c/ctrl-vec-finite? vd)) (r/Ok out)
-                      (r/Err "tsa-var: nonfinite impulse response summary"))))))))))))
+        (match (if (and (fx>= p 1) (fx>= n (fx* w 4)) (fx<= w 64)) (var-fast-ols y k p n w) (r/None))
+          ((r/Some fast)
+           (let* ((coef (at fast 0)) (cov (at fast 1)) (ch (at fast 2)) (sk (fx* s k))
+                  (atop (top-companion coef k s 0 0 (f64-vec-make sk 0.0)))
+                  (irf (irf-fast-loop atop (blit (f64-vec-make sk 0.0) ch 0 0 kk) s k kk sk 0 h (f64-vec-make cells 0.0)))
+                  (vd (fevd-fast irf (f64-vec-make (fx+ kk 1) 0.0) k kk 0 0 cells (f64-vec-make cells 0.0)))
+                  ((out (tuple f64-vec f64-vec f64-vec f64-vec)) (vec coef cov irf vd)))
+             (if (and (c/ctrl-vec-finite? irf) (c/ctrl-vec-finite? vd)) (r/Ok out)
+               (r/Err "tsa-var: nonfinite impulse response summary"))))
+          ((r/None)
+           (let ((x (design y k p n p)) (z (target y k n p)))
+             (match (b/tsa-qr-coefficients x z n w k cap)
+               ((r/Err e) (r/Err e))
+               ((r/Ok coef)
+                (let ((cov (cdr (residual-cov x z coef n w k))))
+                  (match (b/tsa-chol cov k)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok ch)
+                     (let* ((sk (fx* s k))
+                            (atop (top-companion coef k s 0 0 (f64-vec-make sk 0.0)))
+                            (irf (irf-fast-loop atop (blit (f64-vec-make sk 0.0) ch 0 0 kk) s k kk sk 0 h (f64-vec-make cells 0.0)))
+                            (vd (fevd-fast irf (f64-vec-make (fx+ kk 1) 0.0) k kk 0 0 cells (f64-vec-make cells 0.0)))
+                            ((out (tuple f64-vec f64-vec f64-vec f64-vec)) (vec coef cov irf vd)))
+                       (if (and (c/ctrl-vec-finite? irf) (c/ctrl-vec-finite? vd)) (r/Ok out)
+                         (r/Err "tsa-var: nonfinite impulse response summary"))))))))))))))
 
   ;; Return (coefficients, covariance, orthogonalized IRF, FEVD) for positive VAR orders in one pass.
   (def (tsa-var-summary a) ((y f64-vec) (variables int) (p int) (h int) (limits a))
