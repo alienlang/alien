@@ -1071,31 +1071,42 @@
                           (emit-one-a64 tdir p-oi) (emit-one-a64 tdir p-om) (emit-one-a64 tdir p-or)
                           (emit-one-a64 tdir p-opx) (emit-one-a64 tdir p-r1) (emit-one-a64 tdir p-xfs)))
               (o-st (sh/path-join tdir "oracle_a64_neon.o"))
+              (o-st-s (sh/path-join tdir "oracle_a64_neon_s.o"))
               (cr (sh/exec-cmd
                     (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-fno-builtin"
                           "-fno-stack-protector" "-fno-unwind-tables" "-fno-asynchronous-unwind-tables"
                           "-ffixed-x18" "-Wall" "-Wextra" "-Werror"
                           (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                          "-c" (sh/path-join root "tests/audio_rt/oracle_a64_neon.c") "-o" o-st) "")))
-         (if (not (fx= (at cr 0) 0))
-           (progn (print-err (cat "[FAIL] clang compile oracle_a64_neon.c:\n" (at cr 2))) 1)
-           (match (link-a64-elf (cons (read-file o-st) objs) "_start")
-             ((res/Err m) (progn (print-err (cat "[FAIL] link-a64-elf: " m)) 1))
-             ((res/Ok bin-bs)
-              (let ((bin-p (sh/path-join tdir "oracle_a64_neon_bin")))
-                (progn
-                  (write-file bin-p bin-bs)
-                  (let* ((_ch (sh/exec-cmd (list "chmod" "+x" bin-p) ""))
-                         (rr (sh/exec-cmd (list qemu bin-p) ""))
-                         (out (s/trim (at rr 1))))
-                    (if (not (fx= (at rr 0) 0))
-                      (progn (print-err (cat "[FAIL] qemu-aarch64 exited " (str (at rr 0)) ":\n" out "\n" (at rr 2))) 1)
-                      (let ((rc (compare-lines (s/split-lines out) expected 0 0)))
-                        (if (fx= rc 0)
-                          (progn
-                            (print "[OK] a64_oracle (qemu-aarch64): 18 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR")
-                            0)
-                          rc))))))))))))))
+                          "-c" (sh/path-join root "tests/audio_rt/oracle_a64_neon.c") "-o" o-st) ""))
+              (crs (if (not (fx= (at cr 0) 0)) cr
+                     (sh/exec-cmd
+                       (list (sh/path-join root "build/alien") "--target" "aarch64-none" "--alien-s"
+                             "--hidden" "-O2" "--verify-ir"
+                             "--file" (sh/path-join root "tests/audio_rt/oracle_a64_neon_s.aln")
+                             "--out-obj" o-st-s) ""))))
+         (cond
+           ((not (fx= (at cr 0) 0))
+            (progn (print-err (cat "[FAIL] clang compile oracle_a64_neon.c:\n" (at cr 2))) 1))
+           ((not (fx= (at crs 0) 0))
+            (progn (print-err (cat "[FAIL] compile oracle_a64_neon_s.aln:\n" (at crs 1) (at crs 2))) 1))
+           (t
+            (match (link-a64-elf (cons (read-file o-st) (cons (read-file o-st-s) objs)) "_start")
+              ((res/Err m) (progn (print-err (cat "[FAIL] link-a64-elf: " m)) 1))
+              ((res/Ok bin-bs)
+               (let ((bin-p (sh/path-join tdir "oracle_a64_neon_bin")))
+                 (progn
+                   (write-file bin-p bin-bs)
+                   (let* ((_ch (sh/exec-cmd (list "chmod" "+x" bin-p) ""))
+                          (rr (sh/exec-cmd (list qemu bin-p) ""))
+                          (out (s/trim (at rr 1))))
+                     (if (not (fx= (at rr 0) 0))
+                       (progn (print-err (cat "[FAIL] qemu-aarch64 exited " (str (at rr 0)) ":\n" out "\n" (at rr 2))) 1)
+                       (let ((rc (compare-lines (s/split-lines out) expected 0 0)))
+                         (if (fx= rc 0)
+                           (progn
+                             (print "[OK] a64_oracle (qemu-aarch64): 18 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR")
+                             0)
+                           rc)))))))))))))))
 
 ;; Main entry point; prints 0 on pass.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
