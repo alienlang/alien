@@ -85,13 +85,13 @@
       v
       (small-emit (put v (fx+ o k) (fx- eta (fxand 15 (i64-vec-ref w k)))) o w eta (fx+ k 1))))
 
-  ;; Sample one ExpandS polynomial into v at o from all 1024 nibbles, OR-ing 256 - accepted into the status slot.
+  ;; @opt-hot Sample one ExpandS polynomial into v at o from all 1024 nibbles, OR-ing 256 - accepted into the status slot.
   (def- small-loop ((v !i64-vec) (o i64) (buf str) (eta i64)) -> !i64-vec
     (let* (((w !i64-vec) (compact (small-pack (i64-vec-make 1025 0) buf eta 0 0) 1024 4 0 10))
-           (cursor (i64-vec-ref w 1024))
+           (miss (fx- 256 (i64-vec-ref w 1024)))
            ((v !i64-vec) (small-emit v o w eta 0))
            (status (fxand (fx- (i64-vec-len v) 1) 8191)))
-      (put v status (fxor (i64-vec-ref v status) (fx- 256 cursor)))))
+      (put v status (fxor miss (i64-vec-ref v status)))))
 
   ;; Testable ExpandS polynomial sampler from a fixed 512-byte SHAKE prefix; fail closed on exhaustion.
   (def expand-s-poly ((buf str) (eta i64)) -> (res/Result i64-vec str)
@@ -130,14 +130,16 @@
              (e (fxor (fxor j (fxshl (fxand take 1) 8)) (fxshl (fx- i (fx- cursor first)) 9))))
         (ball-pack (put w i e) buf first (fx+ i 1) (fx- cursor take)))))
 
-  ;; Move every earlier ball entry sitting at position j (oblivious over the public prefix m < k) to position i.
+  ;; @opt-hot Move every earlier ball entry sitting at position j (oblivious over the public prefix m < k) to position i.
   (def- ball-move ((pos !i64-vec) (m i64) (k i64) (j i64) (i i64)) -> !i64-vec
     (if (fx>= m k)
       pos
-      (let ((p (i64-vec-ref pos m)))
-        (ball-move (put pos m (n/select-mask (n/eq-mask p j) i p)) (fx+ m 1) k j i))))
+      (let* ((p (i64-vec-ref pos m))
+             (x (fxxor p j))
+             (eq (fxxor -1 (fxshr (fxor x (fx- 0 x)) 60))))
+        (ball-move (put pos m (fxxor p (fxand eq (fxxor i p)))) (fx+ m 1) k j i))))
 
-  ;; Replay the tau Fisher-Yates steps on entry positions: step k swaps public slot first + k with the secret
+  ;; @opt-hot Replay the tau Fisher-Yates steps on entry positions: step k swaps public slot first + k with the secret
   ;; compacted choice j_k, so an earlier entry at j_k moves to first + k and entry k lands at j_k.
   (def- ball-steps ((pos !i64-vec) (w i64-vec) (first i64) (tau i64) (k i64)) -> !i64-vec
     (if (fx>= k tau)
@@ -151,7 +153,7 @@
     (if (fx= lane 50)
       word
       (let ((entry (if (fx< k tau)
-                     (fxor (i64-vec-ref pos k) (fxshl (fxand 1 (fxshr (byte buf (fxshr k 3)) (fxand k 7))) 9))
+                     (fxor (fxshl (fxand 1 (fxshr (byte buf (fxshr k 3)) (fxand k 7))) 9) (i64-vec-ref pos k))
                      256)))
         (ball-lanes pos buf tau (fx+ k 1) (fx+ lane 10) (fxor word (fxshl entry lane))))))
 
@@ -167,7 +169,7 @@
     (let* ((a (fxor x (fxshr x 20))) (b (fxor a (fxshr a 10))))
       (fxand 1 (fxshr (fxor b (fxshr x 40)) 9))))
 
-  ;; Adding 511 to each 9-bit XOR sets the lane's guard bit exactly when its position differs.
+  ;; @opt-hot Adding 511 to each 9-bit XOR sets the lane's guard bit exactly when its position differs.
   ;; No sum exceeds 1022, so there is no carry between lanes. At most one position matches.
   (def- ball-at ((words (i64-vec 12)) (slot i64) (i i64) (end i64) (hit i64) (neg i64)) -> i64
     (if (fx= i end)
@@ -393,15 +395,16 @@
       (let ((j (scratch-index i)))
         (w-high (put v j (n/high-bits (n/freeze (i64-vec-ref w j)) g)) w (fx+ i 1) end g))))
 
-  ;; Combine z = y + c*s1 and accumulate its strict norm violation in the final lane.
+  ;; @opt-hot Combine z = y + c*s1 and accumulate its strict norm violation in the final lane.
   (def- combine-z ((z !i64-vec) (y &i64-vec) (i i64) (end i64) (bound i64) (mask i64)) -> !i64-vec
     (if (fx= i end)
       (put z (scratch-index end) mask)
       (let* ((j (scratch-index i))
-             (x (n/reduce32 (fx+ (i64-vec-ref z j) (i64-vec-ref y j)))))
+             (zv (fx+ (i64-vec-ref z j) 0))
+             (x (n/reduce32 (fx+ zv (i64-vec-ref y j)))))
         (combine-z (put z j x) y (fx+ i 1) end bound (n/norm-accumulate mask x bound)))))
 
-  ;; Fill the hint bits and fold the r0, c*t0 and hint-weight bounds into the final lane, without early exit.
+  ;; @opt-hot Fill the hint bits and fold the r0, c*t0 and hint-weight bounds into the final lane, without early exit.
   (def- hints ((v !i64-vec) (r &i64-vec) (ct0 &i64-vec) (i i64) (end i64) (g i64) (bound i64)
                (omega i64) (weight i64) (mask i64)) -> !i64-vec
     (if (fx= i end)
