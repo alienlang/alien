@@ -623,7 +623,7 @@
     (list "mmio-u32-range" "(checks (if (and val (= w 4))" "(checks (if (and val (= w 9))")
     (list "version-swap" "(list (list 'if (xa-air-rt-s-lens-test lens) (xa-air-rt-s-hoist-while (car r1) assigned depth)\n                  (xa-air-rt-s-hoist-while (car r2) assigned depth))"
           "(list (list 'if (xa-air-rt-s-lens-test lens) (xa-air-rt-s-hoist-while (car r2) assigned depth)\n                  (xa-air-rt-s-hoist-while (car r1) assigned depth))")
-    (list "hoist-assigned" "((and (symbolp x) (not (null x)) (not (eq x t))) (not (xa-air-rt-in-list-p (symbol-to-string x) assigned)))"
+    (list "hoist-assigned" "((and (symbolp x) (not (null x)) (not (eq x t))) (not (xa-sb-has-p (symbol-to-string x) asgn-map)))"
           "((and (symbolp x) (not (null x)) (not (eq x t))) t)")
     (list "eager-negate" "(cond ((eq op '<) '>=) ((eq op '>=) '<)" "(cond ((eq op '<) '>) ((eq op '>=) '<)")
     (list "eager-demorgan" "(xa-air-rt-s-bl-fold (if (eq (eq op 'and) pol) 'and 'or) (car bits) (cdr bits))"

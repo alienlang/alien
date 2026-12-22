@@ -583,9 +583,10 @@
     (and (string-eq-at out 0 "IR-VERIFY PASS (") (> pos 16) (xa-os-kvm-decimal-range-p out 16 pos)
          (< start (len out)) (>= (at out start) 49) (<= (at out start) 57) (xa-os-kvm-decimal-line-p out start))))
 
-;; Runs the required verifier and refuses both command failures and misleading success counts.
+;; Runs the required verifier under explicit freestanding target (pure-integer, no --allow-fp-simd).
 (def xa-os-kvm-verify-mir-file (path arch) !exec
-  (let* ((r (sys-exec (list "timeout" "-k" "2" "--" "120" "./build/alien-ir-verify" "--strict-unpriv" "--arch" arch "--air-file" path) ""))
+  (let* ((tgt (if (equal arch "aarch64") "aarch64-none" "x86-64-none"))
+         (r (sys-exec (list "timeout" "-k" "2" "--" "120" "./build/alien-ir-verify" "--strict-unpriv" "--target" tgt "--air-file" path) ""))
          (out (nth 1 r)))
     (cond
       ((not (= (car r) 0))

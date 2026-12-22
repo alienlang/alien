@@ -702,6 +702,8 @@
     (v-smax (xa-be-a64-dproc2-word (fxor 237003776 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-umin (xa-be-a64-dproc2-word (fxor 773876736 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-umax (xa-be-a64-dproc2-word (fxor 773874688 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
+    (v-uqadd (xa-be-a64-dproc2-word (fxor 773852160 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
+    (v-uqsub (xa-be-a64-dproc2-word (fxor 773860352 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-uabd (xa-be-a64-dproc2-word (fxor 773878784 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-cmeq (xa-be-a64-dproc2-word (fxor 773884928 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fadd (xa-be-a64-dproc2-word (fxor 237032448 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
@@ -2773,7 +2775,7 @@
           fmov-dd fmov-dx scvtf-dx fmov-di
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
           v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
-          v-dup-s v-dup-d v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt
+          v-dup-s v-dup-d v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
@@ -2968,17 +2970,11 @@
       ((eq op 'lbl) (xa-be-a64-sprel-rw r1 0 frame-sz lr (cons ins acc) chg))
       ((and (equal ins '(mov-rr 31 29)) (pairp r1) (equal (car r1) '(ldp-post 29 30 31 2)))
        (xa-be-a64-sprel-rw (cdr r1) 'epi frame-sz lr (cons (car r1) (cons ins acc)) chg))
-      ((and (eq op 'sub-i) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31))
-       (xa-be-a64-sprel-rw r1 (fx+ sp-d (nth 3 ins)) frame-sz lr (cons ins acc) chg))
-      ((and (eq op 'add-i) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31))
-       (xa-be-a64-sprel-rw r1 (fx- sp-d (nth 3 ins)) frame-sz lr (cons ins acc) chg))
-      ((and (or (eq op 'stp-pre) (eq op 'stp-d-pre)) (equal (nth 3 ins) 31))
+      ((and (or (eq op 'sub-i) (eq op 'add-i)) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31))
+       (xa-be-a64-sprel-rw r1 (if (eq op 'sub-i) (fx+ sp-d (nth 3 ins)) (fx- sp-d (nth 3 ins))) frame-sz lr (cons ins acc) chg))
+      ((and (or (eq op 'stp-pre) (eq op 'stp-d-pre) (eq op 'ldp-post) (eq op 'ldp-d-post)) (equal (nth 3 ins) 31))
        (xa-be-a64-sprel-rw r1 (fx- sp-d (fx* (nth 4 ins) 8)) frame-sz lr (cons ins acc) chg))
-      ((and (or (eq op 'ldp-post) (eq op 'ldp-d-post)) (equal (nth 3 ins) 31))
-       (xa-be-a64-sprel-rw r1 (fx- sp-d (fx* (nth 4 ins) 8)) frame-sz lr (cons ins acc) chg))
-      ((and (eq op 'stp-q-pre) (equal (nth 3 ins) 31))
-       (xa-be-a64-sprel-rw r1 (fx- sp-d (fx* (nth 4 ins) 16)) frame-sz lr (cons ins acc) chg))
-      ((and (eq op 'ldp-q-post) (equal (nth 3 ins) 31))
+      ((and (or (eq op 'stp-q-pre) (eq op 'ldp-q-post)) (equal (nth 3 ins) 31))
        (xa-be-a64-sprel-rw r1 (fx- sp-d (fx* (nth 4 ins) 16)) frame-sz lr (cons ins acc) chg))
       (t (xa-be-a64-sprel-rw r1 sp-d frame-sz lr (cons ins acc) chg)))))
 ;; Replace 2-instruction deep-frame `sub r, x29, #imm; ldr/str` accesses (`off < -256`) with single-instruction

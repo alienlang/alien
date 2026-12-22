@@ -1763,6 +1763,8 @@
               (t (xa-be-a64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st)))))
          ((or (equal opstr "v.umin") (equal opstr "v.umax"))
           (xa-be-a64-emit-v-neon-uminmax (equal opstr "v.umin") d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
+         ((or (equal opstr "v.uadd.sat") (equal opstr "v.usub.sat"))
+          (xa-be-a64-emit-v-neon-bin (if (equal opstr "v.uadd.sat") 'v-uqadd 'v-uqsub) 'b16 d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
          ((equal opstr "v.sad") (xa-be-a64-emit-vsad d0-xloc args loc-map vmap fr data-map st))
          ((equal opstr "v.sqrt")
           (xa-be-a64-emit-v-neon-un 'v-fsqrt (xa-be-a64-v-arr-of d0-ty) d0-xloc (car args) loc-map vmap fr data-map st))

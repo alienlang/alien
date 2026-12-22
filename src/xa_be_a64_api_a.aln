@@ -240,7 +240,7 @@
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd
       fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
       cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 fmov-di
-      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
+      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
       v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx
       v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
       v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
@@ -638,7 +638,7 @@
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 fmov-di
-        v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
+        v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
         v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
         v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
        nil)
@@ -2037,7 +2037,7 @@
 (def- xa-be-a64-w256-bin-p (op)
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div")
       (equal op "v.xor") (equal op "v.or") (equal op "v.and") (equal op "v.min") (equal op "v.max")
-      (equal op "v.umin") (equal op "v.umax") (equal op "v.cmpeq") (equal op "v.cmpgt")))
+      (equal op "v.umin") (equal op "v.umax") (equal op "v.uadd.sat") (equal op "v.usub.sat") (equal op "v.cmpeq") (equal op "v.cmpgt")))
 
 ;; True when no block parameter in `ps` carries a vector type wider than 16 bytes.
 (def- xa-be-a64-w256-params-ok-p (ps)
@@ -2976,15 +2976,13 @@
   (let ((ir1
           (cond
             (ft-p (xa-be-a64-merge-tails ir fn-lbl))
-            ((or (not (xa-be-a64-dtl-len-ge-p ir 1024)) (xa-be-a64-peep-has-catch-top-p ir))
-             ir)
-            (t
-             (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
-                    (nonbr-m (xa-be-a64-peep-trap-nonbr-refs ir (map)))
-                    (pfx (cat ".Ldta_" (str fn-lbl) "_"))
-                    (r (xa-be-a64-dtl-scan iv 0 n nil nonbr-m pfx (map) (map) (map) (map) (map) 0 nil)))
-               (if (fx= (map-len (nth 0 r)) 0) ir
-                 (xa-be-a64-dtl-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) nil)))))))
+            ((or (not (xa-be-a64-dtl-len-ge-p ir 1024)) (xa-be-a64-peep-has-catch-top-p ir)) ir)
+            (t (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+                      (nonbr-m (xa-be-a64-peep-trap-nonbr-refs ir (map)))
+                      (pfx (cat ".Ldta_" (str fn-lbl) "_"))
+                      (r (xa-be-a64-dtl-scan iv 0 n nil nonbr-m pfx (map) (map) (map) (map) (map) 0 nil)))
+                 (if (fx= (map-len (nth 0 r)) 0) ir
+                   (xa-be-a64-dtl-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) nil)))))))
     (xa-be-a64-dedup-cold-stubs ir1)))
 ;; Legacy 2-arg wrapper forwarding to `xa-be-a64-dedup-tail-blks-ex`.
 (def xa-be-a64-dedup-tail-blks (ir fn-lbl) (xa-be-a64-dedup-tail-blks-ex ir fn-lbl nil))

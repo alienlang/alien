@@ -427,8 +427,52 @@
       (xaire-st-check "65d.t21c_vecx_error_precedence" m-prec "xa_main" nil 30000 nil 'done
         "#(#(err \"Runtime type error\") #(err \"Runtime type error\") #(err \"Runtime type error\") #(err \"Runtime type error\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"u8 element out of range (expected 0..255)\") #(err \"i32 element out of range (expected -2147483648..2147483647)\") #(err \"expected an f64 value, got string\") #(err \"Expected integer\"))"))))
 
+;; Regression tests for unsigned saturating byte-vector SIMD `v.uadd.sat` and `v.usub.sat` on `(vec i8 16)`
+;; covering all saturation boundaries (0+0, 200+100=255, 255+255=255, 10-20=0, 0-255=0, 255-100=155) and type traps.
+(def- xaire-tests-20c-usat ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((m-ok "(air-module m_usat
+                 (func main () -> (i64 i64 i64 i64)
+                   (block entry ()
+                     (= (pa ptr) (l.alloca (i 16))) (= (pb ptr) (l.alloca (i 16)))
+                     (= (poa ptr) (l.alloca (i 16))) (= (pos ptr) (l.alloca (i 16)))
+                     (l.store i64 pa (i 0) (i -9187344339162904576))
+                     (l.store i64 pa (i 8) (i 3054621431410163967))
+                     (l.store i64 pb (i 0) (i 72450115746358272))
+                     (l.store i64 pb (i 8) (i 3040603744833142784))
+                     (= (va (v i8 16)) (v.load (type (v i8 16)) pa (i 0)))
+                     (= (vb (v i8 16)) (v.load (type (v i8 16)) pb (i 0)))
+                     (= (vadd (v i8 16)) (v.uadd.sat va vb))
+                     (= (vsub (v i8 16)) (v.usub.sat va vb))
+                     (v.store (type (v i8 16)) poa (i 0) vadd)
+                     (v.store (type (v i8 16)) pos (i 0) vsub)
+                     (= (a0 i64) (l.load i64 poa (i 0))) (= (a1 i64) (l.load i64 poa (i 8)))
+                     (= (s0 i64) (l.load i64 pos (i 0))) (= (s1 i64) (l.load i64 pos (i 8)))
+                     (ret a0 a1 s0 s1))))")
+        (m-bad-w "(air-module m_usat_bw
+                    (func main () -> (i64)
+                      (block entry ()
+                        (= (a (v i8 8)) (v.broadcast (type (v i8 8)) (i 200)))
+                        (= (b (v i8 8)) (v.broadcast (type (v i8 8)) (i 100)))
+                        (= (r (v i8 8)) (v.uadd.sat a b))
+                        (= (x i8) (v.extract (type i8) r (i 0)))
+                        (= (w i64) (l.zext i64 x))
+                        (ret w))))")
+        (m-bad-f "(air-module m_usat_bf
+                    (func main () -> (i64)
+                      (block entry ()
+                        (= (a (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.0)))
+                        (= (b (v f32 4)) (v.broadcast (type (v f32 4)) (f 2.0)))
+                        (= (r (v f32 4)) (v.usub.sat a b))
+                        (ret (i 0)))))"))
+    (->> acc
+      (xaire-st-check "65e.usat_i8x16_boundaries" m-ok "main" nil 500 nil 'done
+        "(values -9115004174596047104 6095225171948339199 9186950714184721408 14073753080168703)")
+      (xaire-st-check "65f.usat_i8x8_type_trap" m-bad-w "main" nil 500 nil 'trap "type")
+      (xaire-st-check "65g.usat_f32x4_type_trap" m-bad-f "main" nil 500 nil 'trap "type"))))
+
 ;; Runs the Wave-T21 Pillar C AIR-eval self-test group (part 20).
 (def xaire-tests-20-t21 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
   (->> acc
     (xaire-tests-20a-values)
-    (xaire-tests-20b-signed64-and-errors)))
+    (xaire-tests-20b-signed64-and-errors)
+    (xaire-tests-20c-usat)))
