@@ -4,6 +4,7 @@
   (import result :as res)
   (import json :as json)
   (import json_scan :as scan)
+  (import msgpack_checked :as mc)
   (import msgpack_tape)
   (export MpVal MpOpts mpopts-p mp-default-opts mp-opts
           mpopts-max-depth mpopts-max-items mpopts-max-bytes mpopts-strict-utf8?
@@ -292,7 +293,7 @@
       ((MFloat w _ _) (values (fx+ w 1) 1 0))
       ((MBin s) (let ((n (string-length s))) (values (fx+ n (len-head n 0 t)) 1 0)))
       ((MTime h _ ns) (let ((w (time-width h ns))) (values (fx+ w (if (fx= w 12) 3 2)) 1 0)))
-      ((MExt _ s) (let ((n (string-length s))) (values (fx+ n (if (fx= (fixext n) 0) (fx+ 1 (len-head n 0 t)) 2)) 1 0)))
+      ((MExt _ s) (let ((n (string-length s))) (values (fx+ n (mc/msgpack-ext-hdr-size n)) 1 0)))
       (_ (values 1 1 0))))
   ;; Inspects immediate fields via an arity-indexed jump table; forged ADT vectors return nil.
   (def- (shape? a) ((raw a)) -> bool (not (eq (kind-of raw) 'invalid)))
@@ -306,7 +307,7 @@
                    ((mbin-p raw) (if (stringp (vec-ref v 1)) (let ((n (string-length (as-str (vec-ref v 1))))) (values (fx+ n (len-head n 0 t)) 1 0)) (values -1 0 0)))
                    (t (values -1 0 0))))
           (3 (cond ((mint-p raw) (with-int-fields v h l (values -1 0 0) (values (fx+ 1 (int-width (int-tag h l))) 1 0)))
-                   ((mext-p raw) (with-ext-fields v _c s (values -1 0 0) (let ((n (string-length s))) (values (fx+ n (if (fx= (fixext n) 0) (fx+ 1 (len-head n 0 t)) 2)) 1 0))))
+                   ((mext-p raw) (with-ext-fields v _c s (values -1 0 0) (let ((n (string-length s))) (values (fx+ n (mc/msgpack-ext-hdr-size n)) 1 0))))
                    (t (values -1 0 0))))
           (4 (cond ((mfloat-p raw) (with-float-fields v w _h _l (values -1 0 0) (values (fx+ w 1) 1 0)))
                    ((mtime-p raw) (with-time-fields v h _l ns (values -1 0 0) (let ((w (time-width h ns))) (values (fx+ w (if (fx= w 12) 3 2)) 1 0))))
@@ -860,7 +861,7 @@
                     (emit-int-bounded h l l0 bend sb))))
                ((mext-p raw)
                 (with-ext-fields v code s (strbuf-clear! sb)
-                  (let* ((n (string-length s)) (cost (fx+ n (if (fx= (fixext n) 0) (fx+ 1 (len-head n 0 t)) 2))))
+                  (let* ((n (string-length s)) (cost (fx+ n (mc/msgpack-ext-hdr-size n))))
                     (if (fx> (fx+ l0 cost) bend) (strbuf-clear! sb) (emit-ext code s sb)))))
                (t (strbuf-clear! sb))))
           (6 (cond
@@ -1009,7 +1010,7 @@
         ((fx> end limit) (if (fx> n (reader-byte-cap r)) (bad -4) (bad -1)))
         (ext (let ((code (signed (byte s p) 128)))
                (if (fx= code -1) (read-time s start n left)
-                 (let ((sz (fx+ n (if (fx= (fixext n) 0) (fx+ 1 (len-head n 0 t)) 2))))
+                 (let ((sz (fx+ n (mc/msgpack-ext-hdr-size n))))
                    (values (MExt code (if (fx= n 0) "" (sub s start end))) end left (fxshl sz 8))))))
         ((fx= family 0) (values (MBin (if (fx= n 0) "" (sub s start end))) end left (fxshl (fx+ n (len-head n 0 t)) 8)))
         ((and (reader-utf8 r) (not (span-utf8? s start n))) (bad -5))
@@ -1298,7 +1299,7 @@
           (12 (if (fx>= (fx+ i 1) tlen) nil
                 (let* ((code (signed (fxand (fxshr w 4) 255) 128)) (n (fxshr w 12)) (off (i64-vec-ref tv (fx+ i 1))) (end (fx+ off n)))
                   (if (or (fx= code -1) (fx< n 0) (fx< off 0) (fx> end slen)) nil
-                    (let ((sz (fx+ n (if (fx= (fixext n) 0) (fx+ 1 (len-head n 0 t)) 2))))
+                    (let ((sz (fx+ n (mc/msgpack-ext-hdr-size n))))
                       (unroll-leaf src slen tv (fx+ i 2) tlen (MExt code (if (fx= n 0) "" (sub src off end))) sz 1 0 ks))))))
           (13 (if (fx>= (fx+ i 2) tlen) nil
                 (let ((ns (fxshr w 4)) (h (i64-vec-ref tv (fx+ i 1))) (l (i64-vec-ref tv (fx+ i 2))))
@@ -1423,7 +1424,7 @@
           (12 (if (fx>= (fx+ i 1) tlen) (values (MNil) -1 0 0)
                 (let* ((code (signed (fxand (fxshr w 4) 255) 128)) (n (fxshr w 12)) (off (i64-vec-ref tv (fx+ i 1))) (end (fx+ off n)))
                   (if (or (fx= code -1) (fx< n 0) (fx< off 0) (fx> end slen)) (values (MNil) -1 0 0)
-                    (values (MExt code (if (fx= n 0) "" (sub src off end))) (fx+ i 2) (fx+ n (if (fx= (fixext n) 0) (fx+ 1 (len-head n 0 t)) 2)) 256)))))
+                    (values (MExt code (if (fx= n 0) "" (sub src off end))) (fx+ i 2) (fx+ n (mc/msgpack-ext-hdr-size n)) 256)))))
           (13 (if (fx>= (fx+ i 2) tlen) (values (MNil) -1 0 0)
                 (let ((ns (fxshr w 4)) (h (i64-vec-ref tv (fx+ i 1))) (l (i64-vec-ref tv (fx+ i 2))))
                   (if (and (fx>= h -2147483648) (fx<= h 2147483647) (fx>= l 0) (fx<= l 4294967295) (fx>= ns 0) (fx<= ns 999999999))
