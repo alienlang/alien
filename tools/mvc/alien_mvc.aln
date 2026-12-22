@@ -746,7 +746,7 @@
     "f64-vec-sum" "f64-vecp" "f64p" "f64sqrt" "f64-floor" "f64-ceil" "f64-trunc" "fd-close" "fd-fallocate" "fd-fallocate-keep-size" "fd-fdatasync"
     "fd-flock" "fd-fsync-dir" "fd-ftruncate" "fd-mmap-len" "fd-mmap-read-f32-vec" "fd-mmap-read-f64-vec"
     "fd-mmap-read-i32-vec" "fd-mmap-read-i64" "fd-mmap-read-i64-vec" "fd-mmap-read-u8" "fd-mmap-ro" "fd-munmap"
-    "fd-open" "fd-openat" "fd-unlinkat" "fd-fstat" "fd-pread" "fd-pread-u8" "fd-pwrite" "fd-pwrite-u8" "fd-pwrite-u8-slice" "fd-size" "fd-write-append"
+    "fd-open" "fd-openat" "fd-unlinkat" "fd-fstat" "fd-fstatat" "fd-pread" "fd-pread-u8" "fd-pwrite" "fd-pwrite-u8" "fd-pwrite-u8-slice" "fd-size" "fd-write-append"
     "ffi-aes128-ecb-block" "ffi-aes128-ecb-ctx-encrypt-block" "ffi-aes128-ecb-ctx-hp-mask" "ffi-aes128-ecb-ctx-init" "ffi-aes128-ecb-ctx-wipe"
     "ffi-aes128-gcm-ctx-init" "ffi-aes128-gcm-ctx-open" "ffi-aes128-gcm-ctx-open-noclobb" "ffi-aes128-gcm-ctx-seal" "ffi-aes128-gcm-ctx-wipe"
     "ffi-aes128-gcm-open" "ffi-aes128-gcm-open-noclobb" "ffi-aes128-gcm-seal"
