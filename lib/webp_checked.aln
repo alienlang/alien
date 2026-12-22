@@ -1,0 +1,648 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 9649 WebP (RIFF/VP8/VP8L/VP8X/ANIM/ANMF/ALPH)
+;;; Anti-CVE Checked Validator & Canonical 1x1 VP8L RGBA Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;;
+;;; Honest Scope:
+;;;   `webp_checked` validates the outer RIFF/WebP container, odd-size chunk pad
+;;;   alignment, simple `VP8 ` / `VP8L` bitstream headers, extended `VP8X` +
+;;;   `ICCP`/`ANIM`/`ANMF`/`ALPH`/`EXIF`/`XMP ` structure, `ANMF` sub-frame canvas
+;;;   containment, `ALPH` header/compression/filtering bounds, and dimension,
+;;;   pixel, frame, and chunk-count caps. Full VP8 boolean/DCT and VP8L
+;;;   Huffman/LZ77 entropy decoding remain in `lib/webp.aln`.
+;;;
+;;; RFC 9649 Vulnerability Classes Guarded:
+;;;   RIFF/chunk truncation & odd-size pad byte handling, VP8 keyframe
+;;;   `0x9D 0x01 0x2A` start code & dimension/partition-0 bounds, VP8L `0x2F`
+;;;   signature / version-0 / 14-bit dimension caps, VP8X reserved bits /
+;;;   canvas `w * h` 61-bit overflow bombs / header-flag vs chunk-presence
+;;;   mismatches, `ANIM` missing/duplicate & `ANMF` sub-frame canvas escape
+;;;   (`x*2 + w > canvas_w || y*2 + h > canvas_h`) + nested `ALPH`/`VP8`/`VP8L`
+;;;   validation, `ALPH` reserved/compression/raw-size bounds, chunk-count storm
+;;;   DoS, and trailing-byte smuggling.
+;;;
+;;; Error codes:
+;;;   -1  invalid args/bounds/flags/caps or undersized `< 10`-slot `meta`
+;;;       (all available slots `0..len(meta)` cleared to `-1`),
+;;;   -2  missing "RIFF"+"WEBP" magic, `< 20` B stream, `riff_size < 12`,
+;;;       `riff_size > 4294967286` (`2^32 - 10` per RFC 9649 s2.1), or
+;;;       `8 + riff_size > avail`,
+;;;   -3  malformed chunk header, `chunk_size` past `riff_end`, odd-size chunk
+;;;       pad byte missing or non-zero under `FLAG-STRICT-PAD`, unrecognized
+;;;       first chunk, or unknown FourCC under `FLAG-FORBID-UNKNOWN`,
+;;;   -4  invalid `VP8 ` bitstream header (`len < 10`, non-keyframe, version > 3,
+;;;       `show_frame == 0`, bad `0x9D 0x01 0x2A` start code, `w/h == 0`, or
+;;;       `first_part_size` past chunk end),
+;;;   -5  invalid `VP8L` bitstream header (`len < 5`, byte0 != `0x2F`, or
+;;;       reserved 3-bit version != 0),
+;;;   -6  invalid `VP8X` header (`len != 10`, reserved bits non-zero, `w * h`
+;;;       > 2^32 - 1 per RFC 9649 s2.7, duplicate `VP8X`, or simple `VP8 `/`VP8L`
+;;;       followed by extra chunks),
+;;;   -7  `VP8X` flag/chunk consistency or policy error (`ANIM`/`ICCP`/`EXIF`/`XMP`
+;;;       flag-chunk mismatch or bad order/duplicate, non-contiguous `ALPH -> VP8 `
+;;;       pairing such as interleaved `EXIF`/`XMP ` between `ALPH` and `VP8 `,
+;;;       `ALPH` without `VP8 `, still `VP8X(alpha=1) + VP8 ` without `ALPH`,
+;;;       `VP8X(alpha=0)` with `ALPH` or `VP8L(alpha_is_used=1)` in still or
+;;;       `ANMF`, missing/duplicate bitstream, `VP8X` canvas/alpha mismatch,
+;;;       `FLAG-FORBID-ANIMATION`, or `FLAG-FORBID-METADATA`),
+;;;   -8  invalid `ANIM` (`len != 6` or duplicate), invalid `ANMF` (`len < 16`,
+;;;       reserved bits non-zero, canvas escape, known top-level FourCC
+;;;       (`VP8X`/`ICCP`/`ANIM`/`ANMF`/`EXIF`/`XMP `) nested inside `ANMF`,
+;;;       missing/duplicate/invalid nested `ALPH`/`VP8`/`VP8L`, or nested
+;;;       dimensions != `frame_w x frame_h`), or invalid `ALPH` (`len < 1`,
+;;;       reserved bits non-zero, pre/comp > 1, raw alpha length != `w * h`, or
+;;;       compressed `comp == 1` with `len < 2`),
+;;;   -9  bomb cap exceeded (`w/h > max-dim`, `w * h > max-pixels`,
+;;;       `total_pixels > max-total-pixels`, or `frame_count > max-frames`),
+;;;   -10 chunk-count storm DoS (`chunks > max-chunks`),
+;;;   -11 trailing bytes after `pos + 8 + riff_size` unless `FLAG-ALLOW-TRAILING`,
+;;;   -12 undersized `dst` in `webp-encode-vp8l-1x1-into` (`dst` untouched).
+;;;
+;;; Alpha Policy (`has_alpha` in `meta[7]`):
+;;;   - Simple `VP8 `: `has_alpha = 0`; simple `VP8L`: `has_alpha = alpha_is_used`.
+;;;   - Extended `VP8X`: `has_alpha` reflects the `VP8X` alpha bit (`0x10`).
+;;;     When `VP8X` alpha bit is `0`, any `ALPH` chunk or `VP8L` with
+;;;     `alpha_is_used = 1` (still or inside `ANMF`) is rejected with `-7`.
+;;;     When `VP8X` alpha bit is `1`, still `VP8 ` MUST be immediately preceded
+;;;     by `ALPH` (a stricter canonical policy of `webp_checked` rejecting
+;;;     interleaved `EXIF`/`XMP ` between `ALPH` and `VP8 ` with `-7`; RFC 9649
+;;;     s2.7 requires relative reconstruction chunk order and allows metadata
+;;;     out of order), still `VP8L` is accepted regardless of its
+;;;     `alpha_is_used` hint, and animated `ANMF` frames may individually be
+;;;     opaque or carry `ALPH`/`VP8L`.
+;;;
+;;; Flags (`0..31`):
+;;;   1=FLAG-ALLOW-TRAILING, 2=FLAG-STRICT-PAD, 4=FLAG-FORBID-UNKNOWN,
+;;;   8=FLAG-FORBID-ANIMATION, 16=FLAG-FORBID-METADATA.
+;;;
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on ok/err, and
+;;; undersized `< 10`-slot `meta` is cleared to all `-1` on error):
+;;;   [0]=rc (riff_end_pos > 0 on ok, negative err on fail),
+;;;   [1]=format_kind (1=VP8, 2=VP8L, 3=VP8X still, 4=VP8X animated),
+;;;   [2]=width, [3]=height, [4]=frame_count, [5]=chunk_count,
+;;;   [6]=total_pixels, [7]=has_alpha (0|1), [8]=riff_end_pos, [9]=flags_seen.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module webp_checked
+  (export webp-flags-valid? webp-has-magic? webp-meta-new webp-meta-rc
+          webp-validate-into webp-validate webp-valid?
+          webp-encode-vp8l-1x1-size webp-encode-vp8l-1x1-check webp-encode-vp8l-1x1-into)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Safe integer division by a positive divisor (`0` when `den <= 0`, enabling typed Lean extraction).
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Read little-endian unsigned 16-bit integer at `buf[p..p+2)`.
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read little-endian unsigned 24-bit integer at `buf[p..p+3)`.
+  (def- get-le24 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (* (get-u8 buf (+ p 2)) 65536)))
+
+  ;; Read little-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+          (* (get-u8 buf (+ p 2)) 65536))
+       (* (get-u8 buf (+ p 3)) 16777216)))
+
+  ;; Write little-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def webp-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8, 16}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer for `webp-validate-into`.
+  (def webp-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `riff_end_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def webp-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized `meta` (`0..len(meta)`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; 2. RIFF Magic, Chunk Step & Bitstream Header Validators
+  ;; True iff `buf[pos..end)` begins with a valid >= 20 B `"RIFF" <size>=12..min(2^32-10, avail-8) "WEBP"` header.
+  (def webp-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (not (check-bounds (u8-vec-len buf) pos end)) (< (- end pos) 20))
+      nil
+      (let ((rsz (get-le32 buf (+ pos 4))))
+        (and (= (get-le32 buf pos) 1179011410)
+             (= (get-le32 buf (+ pos 8)) 1346520407)
+             (>= rsz 12)
+             (<= rsz 4294967286)
+             (<= rsz (- (- end pos) 8))))))
+
+  ;; Validate one RIFF chunk payload span and optional odd-size pad byte; return `next_pos` or `-3`.
+  (def- step-chunk-next ((buf &u8-vec) (cur i64) (limit i64) (flags i64) (sz i64)) -> i64
+    (let ((rem (- (- limit cur) 8)))
+      (cond
+        ((or (< sz 0) (> sz rem)) -3)
+        ((= (mod sz 2) 1)
+         (cond
+           ((< rem (+ sz 1)) -3)
+           ((and (flag-set? flags 2) (not (= (get-u8 buf (+ (+ cur 8) sz)) 0))) -3)
+           (t (+ (+ (+ cur 8) sz) 1))))
+        (t (+ (+ cur 8) sz)))))
+
+  ;; Validate a `VP8 ` keyframe bitstream header at `buf[data..data+sz)`.
+  ;; Returns packed `(w * 32768) + h` (`> 0`) on success, or `-4` on invalid header.
+  (def- vp8-parse-wh ((buf &u8-vec) (data i64) (sz i64)) -> i64
+    (if (< sz 10)
+      -4
+      (let* ((tag (get-le24 buf data))
+             (ftype (fxand tag 1))
+             (ver (fxand (fxshr tag 1) 7))
+             (show (fxand (fxshr tag 4) 1))
+             (p0 (fxshr tag 5)))
+        (cond
+          ((or (not (= ftype 0)) (> ver 3) (= show 0) (> p0 (- sz 10))) -4)
+          ((or (not (= (get-u8 buf (+ data 3)) 157))
+               (not (= (get-u8 buf (+ data 4)) 1))
+               (not (= (get-u8 buf (+ data 5)) 42)))
+           -4)
+          (t
+           (let ((w (fxand (get-le16 buf (+ data 6)) 16383))
+                 (h (fxand (get-le16 buf (+ data 8)) 16383)))
+             (if (or (= w 0) (= h 0)) -4 (+ (* w 32768) h))))))))
+
+  ;; Validate a `VP8L` lossless bitstream header at `buf[data..data+sz)`.
+  ;; Returns packed `(alpha * 1073741824) + (w * 32768) + h` (`> 0`) on success, or `-5`.
+  (def- vp8l-parse-wha ((buf &u8-vec) (data i64) (sz i64)) -> i64
+    (if (or (< sz 5) (not (= (get-u8 buf data) 47)))
+      -5
+      (let* ((hd (get-le32 buf (+ data 1)))
+             (ver (fxshr hd 29)))
+        (if (not (= ver 0))
+          -5
+          (let ((w (+ (fxand hd 16383) 1))
+                (h (+ (fxand (fxshr hd 14) 16383) 1))
+                (a (fxand (fxshr hd 28) 1)))
+            (+ (+ (* a 1073741824) (* w 32768)) h))))))
+
+  ;; Validate an `ALPH` chunk header, raw payload length (`comp == 0`), and non-empty compressed payload (`comp == 1`).
+  (def- alph-hdr-ok? ((buf &u8-vec) (data i64) (sz i64) (w i64) (h i64)) -> bool
+    (if (< sz 1)
+      nil
+      (let* ((hdr (get-u8 buf data))
+             (rsv (fxand (fxshr hdr 6) 3))
+             (pre (fxand (fxshr hdr 4) 3))
+             (comp (fxand hdr 3)))
+        (cond
+          ((or (not (= rsv 0)) (> pre 1) (> comp 1)) nil)
+          ((= comp 0) (and (> w 0) (> h 0) (= (- sz 1) (* w h))))
+          (t (>= sz 2))))))
+
+  ;; 3. Nested ANMF Sub-Chunk Scanner & Extended VP8X Walker
+  ;; Validate one nested sub-chunk at `cur` inside an `ANMF` chunk.
+  ;; On ok writes `meta[0]=next_pos`, `meta[1]=new_seen_img`, `meta[2]=new_alph_st`, `meta[9]=new_fseen`.
+  (def- handle-anmf-sub ((buf &u8-vec) (cur i64) (aend i64) (flags i64) (vp8x-alpha i64)
+                         (fw i64) (fh i64) (seen-img i64) (alph-st i64) (fseen i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (let* ((tag (get-le32 buf cur))
+           (sz (get-le32 buf (+ cur 4)))
+           (nxt (step-chunk-next buf cur aend flags sz))
+           (data (+ cur 8))
+           (fs1 (if (= (mod sz 2) 1) (fxor fseen 64) fseen)))
+      (cond
+        ((< nxt 0) (meta-fail meta -3))
+        ((and (= alph-st 1) (not (= tag 540561494))) (meta-fail meta -8))
+        ((= tag 1213221953)
+         (cond
+           ((= vp8x-alpha 0) (meta-fail meta -7))
+           ((or (not (= alph-st 0)) (not (= seen-img 0)) (not (alph-hdr-ok? buf data sz fw fh)))
+            (meta-fail meta -8))
+           (t (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 1 0) 2 1) 9 (fxor fs1 2)))))
+        ((= tag 540561494)
+         (let ((wh (vp8-parse-wh buf data sz)))
+           (if (or (not (= seen-img 0)) (< wh 0)
+                   (not (= (fxshr wh 15) fw)) (not (= (fxand wh 32767) fh)))
+             (meta-fail meta -8)
+             (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 1 1) 2 (if (= alph-st 1) 2 0)) 9 fs1))))
+        ((= tag 1278758998)
+         (let ((wha (vp8l-parse-wha buf data sz)))
+           (cond
+             ((or (not (= seen-img 0)) (not (= alph-st 0)) (< wha 0)
+                  (not (= (fxand (fxshr wha 15) 32767) fw)) (not (= (fxand wha 32767) fh)))
+              (meta-fail meta -8))
+             ((and (= (fxshr wha 30) 1) (= vp8x-alpha 0)) (meta-fail meta -7))
+             (t (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 1 2) 2 0) 9 fs1)))))
+        ((or (= tag 1480085590) (= tag 1346585417) (= tag 1296649793)
+             (= tag 1179471425) (= tag 1179211845) (= tag 542133592))
+         (meta-fail meta -8))
+        ((flag-set? flags 4) (meta-fail meta -3))
+        (t (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 1 seen-img) 2 alph-st) 9 (fxor fs1 32))))))
+
+  ;; Tail-recursive scanner for nested `ALPH`/`VP8 `/`VP8L` chunks inside one `ANMF` chunk.
+  ;; On ok writes `meta[0]=0`, `meta[5]=chunks`, `meta[9]=fseen`; on error calls `meta-fail`.
+  (def- scan-anmf-loop ((buf &u8-vec) (cur i64) (aend i64) (flags i64) (vp8x-alpha i64)
+                        (fw i64) (fh i64) (max-chunks i64) (chunks i64) (seen-img i64)
+                        (alph-st i64) (fseen i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur aend)
+       (if (or (= alph-st 1) (= seen-img 0))
+         (meta-fail meta -8)
+         (put-i64 (put-i64 (put-i64 meta 0 0) 5 chunks) 9 fseen)))
+      ((<= rem 0) (meta-fail meta -3))
+      ((< (- aend cur) 8) (meta-fail meta -3))
+      ((>= chunks max-chunks) (meta-fail meta -10))
+      (t
+       (let* (((m1 !i64-vec) (handle-anmf-sub buf cur aend flags vp8x-alpha fw fh seen-img alph-st fseen meta))
+              (nxt (webp-meta-rc m1)))
+         (if (< nxt 0)
+           m1
+           (let ((ni (get-i64 m1 1))
+                 (na (get-i64 m1 2))
+                 (nfs (get-i64 m1 9)))
+             (scan-anmf-loop buf nxt aend flags vp8x-alpha fw fh max-chunks (+ chunks 1)
+                             ni na nfs m1 (- rem 1))))))))
+
+  ;; Validate one `ANMF` chunk header, canvas containment, caps, and nested bitstream chunks.
+  ;; On ok writes `meta[0]=0`, `meta[4]=frames+1`, `meta[5]=new_chunks`, `meta[6]=new_total_px`, `meta[9]=new_fseen`.
+  (def- handle-anmf-chunk ((buf &u8-vec) (data i64) (sz i64) (flags i64) (vp8x-alpha i64)
+                           (cw i64) (ch i64) (max-frames i64) (max-total-px i64) (max-chunks i64)
+                           (frames i64) (chunks i64) (total-px i64) (fseen i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (if (< sz 16)
+      (meta-fail meta -8)
+      (let* ((fx (* (get-le24 buf data) 2))
+             (fy (* (get-le24 buf (+ data 3)) 2))
+             (fw (+ (get-le24 buf (+ data 6)) 1))
+             (fh (+ (get-le24 buf (+ data 9)) 1))
+             (af (get-u8 buf (+ data 15)))
+             (sub0 (+ data 16))
+             (aend (+ data sz)))
+        (cond
+          ((not (= (fxand af 252) 0)) (meta-fail meta -8))
+          ((or (> (+ fx fw) cw) (> (+ fy fh) ch)) (meta-fail meta -8))
+          ((>= frames max-frames) (meta-fail meta -9))
+          ((> fh (div-pos (- max-total-px total-px) fw)) (meta-fail meta -9))
+          ((> sub0 aend) (meta-fail meta -3))
+          (t
+           (let (((m1 !i64-vec) (scan-anmf-loop buf sub0 aend flags vp8x-alpha fw fh max-chunks
+                                                chunks 0 0 fseen meta (+ (- aend sub0) 1))))
+             (if (< (webp-meta-rc m1) 0)
+               m1
+               (put-i64 (put-i64 m1 4 (+ frames 1)) 6 (+ total-px (* fw fh))))))))))
+
+  ;; Validate one still `VP8 `/`VP8L`/`ALPH` chunk inside a non-animated `VP8X` container.
+  ;; On ok writes `meta[0]=new_st`, `meta[4]=new_frames`, `meta[6]=new_total_px`, `meta[9]=new_fseen`.
+  (def- handle-vp8x-still ((buf &u8-vec) (tag i64) (data i64) (sz i64) (cw i64) (ch i64)
+                           (max-frames i64) (max-total-px i64) (st i64) (frames i64)
+                           (total-px i64) (fseen i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((= tag 1213221953)
+       (cond
+         ((or (not (= (fxand st 16) 0)) (= (fxand st 2) 0)
+              (not (= (fxand st 1024) 0)) (not (= (fxand st 6144) 0)))
+          (meta-fail meta -7))
+         ((not (alph-hdr-ok? buf data sz cw ch)) (meta-fail meta -8))
+         (t (put-i64 (put-i64 (put-i64 (put-i64 meta 0 (fxor st 1536)) 4 frames) 6 total-px)
+                     9 (fxor fseen 2)))))
+      ((= tag 540561494)
+       (let ((wh (vp8-parse-wh buf data sz)))
+         (cond
+           ((or (not (= (fxand st 16) 0)) (not (= (fxand st 6144) 0))) (meta-fail meta -7))
+           ((< wh 0) (meta-fail meta -4))
+           ((or (not (= (fxshr wh 15) cw)) (not (= (fxand wh 32767) ch))) (meta-fail meta -7))
+           ((or (< max-frames 1) (> ch (div-pos max-total-px cw))) (meta-fail meta -9))
+           (t
+            (let ((st0 (fxor (fxand st -513) 2048)))
+              (put-i64 (put-i64 (put-i64 (put-i64 meta 0 st0) 4 1) 6 (* cw ch)) 9 fseen))))))
+      (t
+       (let ((wha (vp8l-parse-wha buf data sz)))
+         (cond
+           ((or (not (= (fxand st 16) 0)) (not (= (fxand st 6144) 0)) (not (= (fxand st 1024) 0)))
+            (meta-fail meta -7))
+           ((< wha 0) (meta-fail meta -5))
+           ((or (not (= (fxand (fxshr wha 15) 32767) cw)) (not (= (fxand wha 32767) ch)))
+            (meta-fail meta -7))
+           ((and (= (fxshr wha 30) 1) (= (fxand st 2) 0)) (meta-fail meta -7))
+           ((or (< max-frames 1) (> ch (div-pos max-total-px cw))) (meta-fail meta -9))
+           (t (put-i64 (put-i64 (put-i64 (put-i64 meta 0 (fxor st 4096)) 4 1) 6 (* cw ch)) 9 fseen)))))))
+
+  ;; Validate one top-level chunk at `cur` inside a `VP8X` container.
+  ;; On ok writes `meta[0]=next_pos`, `meta[3]=new_st`, `meta[4]=new_frames`,
+  ;; `meta[5]=new_chunks`, `meta[6]=new_total_px`, `meta[9]=new_fseen`.
+  (def- handle-vp8x-chunk ((buf &u8-vec) (cur i64) (riff-end i64) (flags i64)
+                           (cw i64) (ch i64) (max-frames i64) (max-total-px i64) (max-chunks i64)
+                           (st i64) (frames i64) (c1 i64) (total-px i64) (fseen i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (let* ((tag (get-le32 buf cur))
+           (sz (get-le32 buf (+ cur 4)))
+           (nxt (step-chunk-next buf cur riff-end flags sz))
+           (data (+ cur 8))
+           (fs1 (if (= (mod sz 2) 1) (fxor fseen 64) fseen)))
+      (cond
+        ((< nxt 0) (meta-fail meta -3))
+        ((and (not (= (fxand st 512) 0)) (not (= tag 540561494))) (meta-fail meta -7))
+        ((= tag 1480085590) (meta-fail meta -6))
+        ((= tag 1346585417)
+         (if (or (flag-set? flags 16) (= (fxand st 1) 0) (not (= (fxand st 288) 0))
+                 (not (= (fxand st 7168) 0)) (> frames 0))
+           (meta-fail meta -7)
+           (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 3 (fxor st 32)) 4 frames) 5 c1) 6 total-px)
+                    9 (fxor fs1 1))))
+        ((= tag 1179211845)
+         (if (or (flag-set? flags 16) (= (fxand st 4) 0) (not (= (fxand st 64) 0)))
+           (meta-fail meta -7)
+           (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 3 (fxor st 64)) 4 frames) 5 c1) 6 total-px)
+                    9 (fxor fs1 4))))
+        ((= tag 542133592)
+         (if (or (flag-set? flags 16) (= (fxand st 8) 0) (not (= (fxand st 128) 0)))
+           (meta-fail meta -7)
+           (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 3 (fxor st 128)) 4 frames) 5 c1) 6 total-px)
+                    9 (fxor fs1 8))))
+        ((= tag 1296649793)
+         (cond
+           ((= (fxand st 16) 0) (meta-fail meta -7))
+           ((or (not (= (fxand st 256) 0)) (> frames 0) (not (= sz 6))) (meta-fail meta -8))
+           (t (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 3 (fxor st 256)) 4 frames) 5 c1) 6 total-px)
+                       9 (fxor fs1 16)))))
+        ((= tag 1179471425)
+         (if (or (= (fxand st 16) 0) (= (fxand st 256) 0))
+           (meta-fail meta -7)
+           (let (((m1 !i64-vec) (handle-anmf-chunk buf data sz flags (if (= (fxand st 2) 0) 0 1)
+                                                   cw ch max-frames max-total-px max-chunks
+                                                   frames c1 total-px fs1 meta)))
+             (if (< (webp-meta-rc m1) 0) m1 (put-i64 (put-i64 m1 0 nxt) 3 st)))))
+        ((or (= tag 1213221953) (= tag 540561494) (= tag 1278758998))
+         (let* (((m1 !i64-vec) (handle-vp8x-still buf tag data sz cw ch max-frames max-total-px
+                                                  st frames total-px fs1 meta))
+                (nst (webp-meta-rc m1)))
+           (if (< nst 0) m1 (put-i64 (put-i64 (put-i64 m1 0 nxt) 3 nst) 5 c1))))
+        ((flag-set? flags 4) (meta-fail meta -3))
+        (t (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 nxt) 3 st) 4 frames) 5 c1) 6 total-px)
+                    9 (fxor fs1 32))))))
+
+  ;; Finalize `VP8X` stream at `cur == riff-end`, checking flag/chunk consistency and trailing bytes.
+  (def- finish-vp8x ((riff-end i64) (end i64) (flags i64) (cw i64) (ch i64)
+                     (st i64) (frames i64) (chunks i64) (total-px i64) (fseen i64)
+                     (meta !i64-vec)) -> !i64-vec
+    (let ((has-alpha (if (= (fxand st 2) 0) 0 1))
+          (is-anim (not (= (fxand st 16) 0))))
+      (cond
+        ((not (= (fxand st 512) 0)) (meta-fail meta -7))
+        ((and (not (= (fxand st 1) 0)) (= (fxand st 32) 0)) (meta-fail meta -7))
+        ((and (not (= (fxand st 4) 0)) (= (fxand st 64) 0)) (meta-fail meta -7))
+        ((and (not (= (fxand st 8) 0)) (= (fxand st 128) 0)) (meta-fail meta -7))
+        ((and is-anim (or (= (fxand st 256) 0) (< frames 1))) (meta-fail meta -7))
+        ((and (not is-anim) (= (fxand st 6144) 0)) (meta-fail meta -7))
+        ((and (not is-anim) (not (= (fxand st 2) 0)) (not (= (fxand st 2048) 0)) (= (fxand st 1024) 0))
+         (meta-fail meta -7))
+        ((and (not (flag-set? flags 1)) (< riff-end end)) (meta-fail meta -11))
+        (t (meta-write meta riff-end (if is-anim 4 3) cw ch frames chunks total-px
+                       has-alpha riff-end fseen)))))
+
+  ;; Tail-recursive `VP8X` top-level chunk stream walker.
+  (def- walk-vp8x-loop ((buf &u8-vec) (cur i64) (riff-end i64) (end i64) (flags i64)
+                        (cw i64) (ch i64) (max-frames i64) (max-total-px i64) (max-chunks i64)
+                        (st i64) (frames i64) (chunks i64) (total-px i64) (fseen i64)
+                        (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur riff-end) (finish-vp8x riff-end end flags cw ch st frames chunks total-px fseen meta))
+      ((<= rem 0) (meta-fail meta -3))
+      ((< (- riff-end cur) 8) (meta-fail meta -3))
+      ((>= chunks max-chunks) (meta-fail meta -10))
+      (t
+       (let* (((m1 !i64-vec) (handle-vp8x-chunk buf cur riff-end flags cw ch max-frames
+                                                max-total-px max-chunks st frames (+ chunks 1)
+                                                total-px fseen meta))
+              (nxt (webp-meta-rc m1)))
+         (if (< nxt 0)
+           m1
+           (let ((nst (get-i64 m1 3))
+                 (nf (get-i64 m1 4))
+                 (nc (get-i64 m1 5))
+                 (npx (get-i64 m1 6))
+                 (nfs (get-i64 m1 9)))
+             (walk-vp8x-loop buf nxt riff-end end flags cw ch max-frames max-total-px max-chunks
+                             nst nf nc npx nfs m1 (- rem 1))))))))
+
+  ;; 4. Top-Level WebP Container Dispatch & Public Validator API
+  ;; Validate simple `VP8 ` or `VP8L` single-chunk WebP container.
+  (def- validate-simple ((buf &u8-vec) (kind i64) (data i64) (sz i64) (nxt i64)
+                         (riff-end i64) (end i64) (flags i64) (max-dim i64)
+                         (max-pixels i64) (max-frames i64) (max-total-px i64)
+                         (fseen i64) (meta !i64-vec)) -> !i64-vec
+    (if (not (= nxt riff-end))
+      (meta-fail meta -6)
+      (let* ((res (if (= kind 1) (vp8-parse-wh buf data sz) (vp8l-parse-wha buf data sz)))
+             (w (if (= kind 1) (fxshr res 15) (fxand (fxshr res 15) 32767)))
+             (h (fxand res 32767))
+             (a (if (= kind 1) 0 (fxshr res 30))))
+        (cond
+          ((< res 0) (meta-fail meta res))
+          ((or (> w max-dim) (> h max-dim) (> h (div-pos max-pixels w))
+               (< max-frames 1) (> h (div-pos max-total-px w)))
+           (meta-fail meta -9))
+          ((and (not (flag-set? flags 1)) (< riff-end end)) (meta-fail meta -11))
+          (t (meta-write meta riff-end kind w h 1 1 (* w h) a riff-end fseen))))))
+
+  ;; Validate `VP8X` 10-byte chunk header and launch `walk-vp8x-loop`.
+  (def- validate-vp8x ((buf &u8-vec) (data i64) (sz i64) (nxt i64) (riff-end i64) (end i64)
+                       (flags i64) (max-dim i64) (max-pixels i64) (max-frames i64)
+                       (max-total-px i64) (max-chunks i64) (fseen i64) (meta !i64-vec)) -> !i64-vec
+    (if (not (= sz 10))
+      (meta-fail meta -6)
+      (let* ((fl (get-u8 buf data))
+             (rsv (+ (+ (+ (fxand fl 193) (get-u8 buf (+ data 1)))
+                        (get-u8 buf (+ data 2)))
+                     (get-u8 buf (+ data 3))))
+             (cw (+ (get-le24 buf (+ data 4)) 1))
+             (ch (+ (get-le24 buf (+ data 7)) 1)))
+        (cond
+          ((not (= rsv 0)) (meta-fail meta -6))
+          ((> ch (div-pos 4294967295 cw)) (meta-fail meta -6))
+          ((or (> cw max-dim) (> ch max-dim) (> ch (div-pos max-pixels cw))) (meta-fail meta -9))
+          ((and (flag-set? flags 8) (not (= (fxand fl 2) 0))) (meta-fail meta -7))
+          ((and (flag-set? flags 16) (not (= (fxand fl 44) 0))) (meta-fail meta -7))
+          ((> nxt riff-end) (meta-fail meta -3))
+          (t
+           (let ((st (+ (+ (+ (+ (if (= (fxand fl 32) 0) 0 1)
+                                 (if (= (fxand fl 16) 0) 0 2))
+                              (if (= (fxand fl 8) 0) 0 4))
+                           (if (= (fxand fl 4) 0) 0 8))
+                        (if (= (fxand fl 2) 0) 0 16))))
+             (walk-vp8x-loop buf nxt riff-end end flags cw ch max-frames max-total-px max-chunks
+                             st 0 1 0 fseen meta (+ (- riff-end nxt) 1))))))))
+
+  ;; Zero-alloc RFC 9649 WebP container & header validator populating caller's 10-slot `meta`.
+  ;; Validates RIFF framing, odd-size padding, VP8/VP8L headers, VP8X/ANIM/ANMF/ALPH structure,
+  ;; and dimension/pixel/frame/chunk caps; full entropy decoding remains in `lib/webp.aln`.
+  ;; Steady-state reuse performs `0` GC allocations and overwrites all 10 slots on ok or error.
+  (def webp-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-dim i64) (max-pixels i64) (max-frames i64)
+                           (max-total-pixels i64) (max-chunks i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (webp-flags-valid? flags))
+           (< max-dim 0) (< max-pixels 0) (< max-frames 0)
+           (< max-total-pixels 0) (< max-chunks 0))
+       (meta-fail meta -1))
+      ((not (webp-has-magic? buf pos end)) (meta-fail meta -2))
+      ((< max-chunks 1) (meta-fail meta -10))
+      (t
+       (let* ((rsz (get-le32 buf (+ pos 4)))
+              (riff-end (+ (+ pos 8) rsz))
+              (c0 (+ pos 12))
+              (tag (get-le32 buf c0))
+              (sz (get-le32 buf (+ c0 4)))
+              (nxt (step-chunk-next buf c0 riff-end flags sz))
+              (data (+ c0 8))
+              (fs0 (if (= (mod sz 2) 1) 64 0)))
+         (cond
+           ((< nxt 0) (meta-fail meta -3))
+           ((= tag 540561494)
+            (validate-simple buf 1 data sz nxt riff-end end flags max-dim max-pixels
+                             max-frames max-total-pixels fs0 meta))
+           ((= tag 1278758998)
+            (validate-simple buf 2 data sz nxt riff-end end flags max-dim max-pixels
+                             max-frames max-total-pixels fs0 meta))
+           ((= tag 1480085590)
+            (validate-vp8x buf data sz nxt riff-end end flags max-dim max-pixels
+                           max-frames max-total-pixels max-chunks fs0 meta))
+           (t (meta-fail meta -3)))))))
+
+  ;; Convenience WebP container/header validator returning `riff_end_pos > 0` or exact error `-1..-11`.
+  ;; Full VP8/VP8L entropy decoding remains in `lib/webp.aln`.
+  (def webp-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-dim i64) (max-pixels i64) (max-frames i64)
+                      (max-total-pixels i64) (max-chunks i64)) -> i64
+    (webp-meta-rc
+      (webp-validate-into buf pos end flags max-dim max-pixels max-frames
+                          max-total-pixels max-chunks (webp-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` passes WebP container/header validation.
+  ;; Full VP8/VP8L entropy decoding remains in `lib/webp.aln`.
+  (def webp-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-dim i64) (max-pixels i64) (max-frames i64)
+                    (max-total-pixels i64) (max-chunks i64)) -> bool
+    (> (webp-validate buf pos end flags max-dim max-pixels max-frames
+                      max-total-pixels max-chunks)
+       0))
+
+  ;; 5. Zero-Alloc Canonical 1x1 VP8L Lossless RGBA WebP Encoder
+  ;; True iff channel byte `c` is in `0..255`.
+  (def- u8-ok? ((c i64)) -> bool
+    (and (>= c 0) (<= c 255)))
+
+  ;; Exact encoded byte length of a canonical 1x1 VP8L RGBA WebP (`12 + 8 + 5 + 7 = 32`).
+  (def webp-encode-vp8l-1x1-size () -> i64 32)
+
+  ;; Validate RGBA channels and `dst[wp..dst-len)` capacity BEFORE encoding a 1x1 VP8L WebP.
+  ;; Returns `32` on success, `-1` on invalid RGBA/bounds, or `-12` if `dst` is too small.
+  (def webp-encode-vp8l-1x1-check ((r i64) (g i64) (b i64) (a i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (u8-ok? r)) (not (u8-ok? g)) (not (u8-ok? b)) (not (u8-ok? a))
+           (< dst-len 0) (< wp 0) (> wp dst-len))
+       -1)
+      ((< (- dst-len wp) 32) -12)
+      (t 32)))
+
+  ;; Zero-alloc canonical 1x1 VP8L lossless RGBA WebP encoder writing 32 bytes into `dst[wp..wp+32)`.
+  ;; Emits a valid RFC 9649 simple VP8L container with 5 trivial 1-symbol prefix codes decoding
+  ;; pixel-exact `(r, g, b, a)` in `lib/webp.aln`. Leaves `dst` untouched on `-1` or `-12`.
+  (def webp-encode-vp8l-1x1-into ((r i64) (g i64) (b i64) (a i64)
+                                  (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< (webp-encode-vp8l-1x1-check r g b a (u8-vec-len dst) wp) 0)
+      dst
+      (let* (((d0 !u8-vec) (put-le32 (put-le32 (put-le32 dst wp 1179011410) (+ wp 4) 24) (+ wp 8) 1346520407))
+             ((d1 !u8-vec) (put-le32 (put-le32 d0 (+ wp 12) 1278758998) (+ wp 16) 12))
+             ((d2 !u8-vec) (put-le32 (put-u8 d1 (+ wp 20) 47) (+ wp 21) (if (= a 255) 0 268435456)))
+             (b0 (+ 40 (* (fxand g 3) 64)))
+             (b1 (+ (fxshr g 2) 64))
+             (b2 (+ 1 (* (fxand r 127) 2)))
+             (b3 (+ (+ (fxshr r 7) 10) (* (fxand b 15) 16)))
+             (b4 (+ (+ (fxshr b 4) 80) (* (fxand a 1) 128)))
+             (b5 (+ (fxshr a 1) 128)))
+        (put-u8
+          (put-u8
+            (put-u8
+              (put-u8
+                (put-u8 (put-u8 (put-u8 d2 (+ wp 25) b0) (+ wp 26) b1) (+ wp 27) b2)
+                (+ wp 28) b3)
+              (+ wp 29) b4)
+            (+ wp 30) b5)
+          (+ wp 31) 0)))))
