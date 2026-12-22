@@ -1,5 +1,5 @@
 ;;; Alien Mobile Media Typed Alien-S zero-GC native leaf module (`lib/media_core_leaf_s.aln`).
-;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux,
+;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux,
 ;;; Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero libc, and 0 UND.
 ;;; Retires freestanding overlap, limits/wire packing, span/encode/NV21 validation, struct init,
 ;;; and output-contract/unpacking logic formerly in `ext/media_mobile/core/amm_core.c`.
@@ -301,4 +301,181 @@
   (if (>= lc 3) (return -9))
   (if (= lc 0) (return 2))
   (if (or (= lc 1) (!= slot_busy 0)) (return 1))
+  (return 0))
+
+;; Decide worker shutdown state-machine step: 0=init->shutdown, 1=wait starting, 2=wait draining, 3=finish, 4=drain+stop.
+(def amm_s_shutdown_action ((lc i64)) -> i64
+  (if (= lc 1) (return 1))
+  (if (= lc 0) (return 0))
+  (if (= lc 3) (return 2))
+  (if (= lc 4) (return 3))
+  (return 4))
+
+;; Validate simple 1-input/1-output op (exif/probe/extract_meta): 0=OK, 1=overlap, 2=invalid span, 3=exceeds cap.
+(def amm_s_validate_simple_op ((in_addr i64) (in_len i64) (out_addr i64) (out_sz i64) (eff_cap i64)) -> i64
+  (if (!= (call-leaf amm_s_spans_overlap in_addr in_len out_addr out_sz) 0) (return 1))
+  (let ((sr i64 (call-leaf amm_s_check_in_span in_addr in_len eff_cap)))
+    (if (= sr 1) (return 2))
+    (if (= sr 3) (return 3))
+    (return 0)))
+
+;; Append signed 32-bit decimal integer v into dst at pos (caller guarantees pos+12 <= len(dst)); returns new pos.
+(def- amm_s_put_i32 ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
+  (let* ((s i64 (sar (shl v 32) 32))
+         (p i64 pos)
+         (u i64 s))
+    (if (< s 0) (progn (put! dst p 45) (set! p (+ p 1)) (set! u (- 0 s))))
+    (if (= u 0) (progn (put! dst p 48) (return (+ p 1))))
+    (let ((st i64 p))
+      (while (> u 0)
+        (let* ((q i64 (shr (* u 3435973837) 35))
+               (d i64 (- u (* q 10))))
+          (put! dst p (+ 48 d))
+          (set! p (+ p 1))
+          (set! u q)))
+      (let ((l i64 st) (r i64 (- p 1)))
+        (while (< l r)
+          (let ((tmp i64 (at dst l)))
+            (put! dst l (at dst r))
+            (put! dst r tmp)
+            (set! l (+ l 1))
+            (set! r (- r 1)))))
+      (return p))))
+
+;; Format "amm: runtime teardown failed (detach=<d>, shutdown=<s>)" into dst[0..len) (requires len >= 80).
+(def amm_s_format_teardown_err ((dst (slice u8 mut)) (detach_rc i64) (shut_rc i64)) -> i64
+  (if (< (len dst) 80) (return 0))
+  (put-u64! dst 0 7959393399191989601)
+  (put-u64! dst 8 7018143276816230772)
+  (put-u64! dst 16 7018332728125777010)
+  (put-u64! dst 24 7306008615090220137)
+  (put! dst 32 116)
+  (put! dst 33 97)
+  (put! dst 34 99)
+  (put! dst 35 104)
+  (put! dst 36 61)
+  (let ((p i64 (call-leaf amm_s_put_i32 dst 37 detach_rc)))
+    (put-u64! dst p 8026668483493437484)
+    (put! dst (+ p 8) 119)
+    (put! dst (+ p 9) 110)
+    (put! dst (+ p 10) 61)
+    (let ((p2 i64 (call-leaf amm_s_put_i32 dst (+ p 11) shut_rc)))
+      (put! dst p2 41)
+      (put! dst (+ p2 1) 0)
+      (return (+ p2 1)))))
+
+;; Read endian-aware u16 from TIFF buffer tiff at off (caller verified off+2 <= len(tiff)).
+(def- amm_s_tiff_u16 ((tiff (slice u8)) (off i64) (le i64)) -> i64
+  (let ((a i64 (at tiff off)) (b i64 (at tiff (+ off 1))))
+    (if (!= le 0) (return (bit-or a (shl b 8))))
+    (return (bit-or (shl a 8) b))))
+
+;; Read endian-aware u32 from TIFF buffer tiff at off (caller verified off+4 <= len(tiff)).
+(def- amm_s_tiff_u32 ((tiff (slice u8)) (off i64) (le i64)) -> i64
+  (let ((a i64 (at tiff off)) (b i64 (at tiff (+ off 1)))
+        (c i64 (at tiff (+ off 2))) (d i64 (at tiff (+ off 3))))
+    (if (!= le 0) (return (bit-or (bit-or a (shl b 8)) (bit-or (shl c 16) (shl d 24)))))
+    (return (bit-or (bit-or (shl a 24) (shl b 16)) (bit-or (shl c 8) d)))))
+
+;; Parse EXIF IFD0 orientation (1..8) from normalized TIFF payload matching P15 bounds; defaults to 1.
+(def amm_s_tiff_exif_orient ((tiff (slice u8))) -> i64
+  (let ((n i64 (len tiff)))
+    (if (< n 8) (return 1))
+    (let* ((eff i64 (if (> n 65536) 65536 n))
+           (b0 i64 (at tiff 0))
+           (b1 i64 (at tiff 1))
+           (le i64 (if (and (= b0 73) (= b1 73)) 1 (if (and (= b0 77) (= b1 77)) 0 -1))))
+      (if (< le 0) (return 1))
+      (if (!= (call-leaf amm_s_tiff_u16 tiff 2 le) 42) (return 1))
+      (let ((ifd i64 (call-leaf amm_s_tiff_u32 tiff 4 le)))
+        (if (or (< ifd 8) (> ifd (- eff 2))) (return 1))
+        (let ((cnt i64 (call-leaf amm_s_tiff_u16 tiff ifd le)))
+          (if (or (> cnt 256) (> (+ (+ ifd 6) (* cnt 12)) eff)) (return 1))
+          (let ((idx i64 0))
+            (while (< idx cnt)
+              (let* ((eoff i64 (+ (+ ifd 2) (* idx 12)))
+                     (tag i64 (call-leaf amm_s_tiff_u16 tiff eoff le)))
+                (if (= tag 274)
+                  (let ((typ i64 (call-leaf amm_s_tiff_u16 tiff (+ eoff 2) le))
+                        (ecnt i64 (call-leaf amm_s_tiff_u32 tiff (+ eoff 4) le)))
+                    (if (and (= typ 3) (= ecnt 1))
+                      (let ((val i64 (call-leaf amm_s_tiff_u16 tiff (+ eoff 8) le)))
+                        (if (and (>= val 1) (<= val 8)) (return val))))
+                    (return 1))))
+              (set! idx (+ idx 1)))
+            (return 1)))))))
+
+;; Format JNI exception string "amm_error=<0..9>[: <sanitized printable ASCII <= 500B>]" into dst[0..len).
+(def amm_s_jni_format_error ((dst (slice u8 mut)) (code i64) (msg (ptr u8))) -> i64
+  (let ((n i64 (len dst)))
+    (if (< n 16) (return 0))
+    (put-u64! dst 0 8030606865273285985)
+    (put! dst 8 114)
+    (put! dst 9 61)
+    (put! dst 10 (+ 48 (if (and (>= code 0) (<= code 9)) code 8)))
+    (if (or (ptr-null? msg) (= (ptr-load-u8 msg 0) 0))
+      (progn (put! dst 11 0) (return 11)))
+    (put! dst 11 58)
+    (put! dst 12 32)
+    (let* ((avail i64 (- n 14))
+           (lim i64 (if (< avail 500) avail 500))
+           (i i64 0))
+      (while (< i lim)
+        (let ((c i64 (ptr-load-u8 msg i)))
+          (if (= c 0) (break))
+          (put! dst (+ 13 i) (if (and (>= c 32) (<= c 126)) c 63))
+          (set! i (+ i 1))))
+      (put! dst (+ 13 i) 0)
+      (return (+ 13 i)))))
+
+;; Validate JNI input byte array length: 0=OK, 1=INVALID_ARG (<= 0), 3=LIMIT_EXCEEDED (> 64 MiB).
+(def amm_s_jni_check_in_len ((n i64)) -> i64
+  (if (<= n 0) (return 1))
+  (if (u> n 67108864) (return 3))
+  (return 0))
+
+;; Validate JNI output byte span: 0=OK, 3=LIMIT_EXCEEDED (> INT32_MAX), 8=TRAPPED (len > 0 && src == NULL).
+(def amm_s_jni_check_out_span ((src_addr i64) (n i64)) -> i64
+  (if (u> n 2147483647) (return 3))
+  (if (and (u> n 0) (= src_addr 0)) (return 8))
+  (return 0))
+
+;; Validate AmmImage jint bounds and pack 6 LE i32 values into out_meta[24]; returns 1 on OK, 0 on overflow.
+(def amm_s_jni_pack_image_meta ((img (slice u8)) (out_meta (slice u8 mut))) -> i64
+  (if (or (< (len img) 48) (< (len out_meta) 24)) (return 0))
+  (let ((w i64 (load-u32 img 24)) (h i64 (load-u32 img 28)) (pf i64 (load-u32 img 36)))
+    (if (or (u> w 2147483647) (u> h 2147483647) (u> pf 2147483647)) (return 0))
+    (put-u32! out_meta 0 w)
+    (put-u32! out_meta 4 h)
+    (put-u32! out_meta 8 (at img 32))
+    (put-u32! out_meta 12 pf)
+    (put-u32! out_meta 16 (at img 40))
+    (put-u32! out_meta 20 (at img 41))
+    (return 1)))
+
+;; Validate AmmProbe jint bounds and pack 8 LE i32 values into out_probe[32]; returns 1 on OK, 0 on overflow.
+(def amm_s_jni_pack_probe ((pr (slice u8)) (out_probe (slice u8 mut))) -> i64
+  (if (or (< (len pr) 24) (< (len out_probe) 32)) (return 0))
+  (let ((fmt i64 (load-u32 pr 4)) (w i64 (load-u32 pr 8)) (h i64 (load-u32 pr 12)))
+    (if (or (u> fmt 2147483647) (u> w 2147483647) (u> h 2147483647)) (return 0))
+    (put-u32! out_probe 0 fmt)
+    (put-u32! out_probe 4 w)
+    (put-u32! out_probe 8 h)
+    (put-u32! out_probe 12 (at pr 16))
+    (put-u32! out_probe 16 (at pr 17))
+    (put-u32! out_probe 20 (at pr 18))
+    (put-u32! out_probe 24 (at pr 19))
+    (put-u32! out_probe 28 (at pr 20))
+    (return 1)))
+
+;; Validate JNI decodeRegion (kind=1) or decodeThumbnail (kind=2) signed jint arguments: 0=OK, 1=bad region, 2=bad thumb.
+(def amm_s_jni_validate_image_args ((kind i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (if (and (= kind 1) (or (< a 0) (< b 0) (<= c 0) (<= d 0))) (return 1))
+  (if (and (= kind 2) (or (<= a 0) (<= b 0) (> a 65535) (> b 65535))) (return 2))
+  (return 0))
+
+;; Validate JNI encode signed jint arguments: 0=OK, 2=UNSUPPORTED_FORMAT, 1=INVALID_ARG.
+(def amm_s_jni_validate_encode_args ((w i64) (h i64) (pix_fmt i64) (dst_fmt i64) (quality i64)) -> i64
+  (if (or (< dst_fmt 1) (> dst_fmt 4)) (return 2))
+  (if (or (< pix_fmt 1) (> pix_fmt 3) (<= w 0) (<= h 0) (< quality 0) (> quality 100)) (return 1))
   (return 0))

@@ -1428,7 +1428,7 @@
        (let* ((wdir (sh/path-join tmp "sdk_c"))
               (_ (sh/mkdir-p wdir))
               (leaf-obj (sh/path-join wdir "amm_core_leaf_s.o"))
-              (lb (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--target" htgt
+              (lb (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt
                                      "-O2" "--verify-ir" "--file" "lib/media_core_leaf_s.aln"
                                      "--out-obj" leaf-obj) "")))
          (if (not (= (at lb 0) 0))

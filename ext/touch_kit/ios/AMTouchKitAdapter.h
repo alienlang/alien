@@ -6,6 +6,45 @@
 #define ALIEN_TOUCH_KIT_IOS_ADAPTER_H
 #include "../../touch/ios/AMUIKitHost.h"
 #include "../../touch/core/am_native_service_val.h"
+enum { AM_TK_FLAT_MAX_KEYS = 4, AM_TK_FLAT_VAL_MAX = 2056 };
+typedef struct { uint8_t vals[AM_TK_FLAT_MAX_KEYS][AM_TK_FLAT_VAL_MAX + 1]; size_t lens[AM_TK_FLAT_MAX_KEYS]; uint32_t mask; } AmTkFlatJson;
+static inline int am_tk_eq(const uint8_t *b, size_t n, const char *lit) { size_t i = 0; while (lit[i] && i < n && b[i] == (uint8_t)lit[i]) i++; return i == n && !lit[i]; }
+static inline int am_tk_parse_flat_json(const uint8_t *s, size_t n, const char *const *keys, size_t nkeys, AmTkFlatJson *out) {
+  if (!s || !n || n > AM_NATIVE_EFF_BODY_MAX || !keys || nkeys > AM_TK_FLAT_MAX_KEYS || !out) return 0;
+  out->mask = 0u; size_t i = am_nsv_ws(s, n, 0); if (i >= n || s[i] != '{') return 0;
+  i = am_nsv_ws(s, n, i + 1); if (i < n && s[i] == '}') return am_nsv_ws(s, n, i + 1) == n;
+  for (uint8_t kbuf[32];;) {
+    size_t klen = 0, vlen = 0; int ki = -1;
+    if (!am_nsv_decode_str(s, n, &i, kbuf, sizeof(kbuf), &klen)) return 0;
+    for (size_t j = 0; j < nkeys; j++) if (am_tk_eq(kbuf, klen, keys[j])) { ki = (int)j; break; }
+    if (ki < 0 || (out->mask & (1u << (unsigned)ki))) return 0;
+    out->mask |= (1u << (unsigned)ki); i = am_nsv_ws(s, n, i); if (i >= n || s[i] != ':') return 0; i = am_nsv_ws(s, n, i + 1);
+    if (!am_nsv_decode_str(s, n, &i, out->vals[ki], AM_TK_FLAT_VAL_MAX, &vlen)) return 0;
+    out->vals[ki][vlen] = 0; out->lens[ki] = vlen; i = am_nsv_ws(s, n, i); if (i >= n) return 0;
+    if (s[i] == ',') { i = am_nsv_ws(s, n, i + 1); continue; } return s[i] == '}' && am_nsv_ws(s, n, i + 1) == n;
+  }
+}
+static inline int am_tk_has_bad_ctrl(const uint8_t *b, size_t n, int multi) { for (size_t i = 0; i < n; i++) if (b[i] == 0x7F || (b[i] < 0x20 && !(multi && (b[i] == '\n' || b[i] == '\r' || b[i] == '\t')))) return 1; return 0; }
+static inline int am_tk_parse_delay_sec(const uint8_t *b, size_t n) {
+  if (!b || n < 1u || n > 5u || (n > 1u && b[0] == '0')) return -1;
+  int v = 0; for (size_t i = 0; i < n; i++) { if (b[i] < '0' || b[i] > '9') return -1; v = v * 10 + (int)(b[i] - '0'); } return v <= 86400 ? v : -1;
+}
+static inline int am_tk_parse_vault_req(const uint8_t *s, size_t n, AmTkFlatJson *out, int *out_op) {
+  static const char *const k[3] = {"op", "key", "val"};
+  if (!out_op || !am_tk_parse_flat_json(s, n, k, 3u, out) || (out->mask & 3u) != 3u || out->lens[1] < 1u || out->lens[1] > 64u) return 0;
+  for (size_t i = 0; i < out->lens[1]; i++) { uint8_t c = out->vals[1][i]; if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return 0; }
+  int hv = (out->mask & 4u) != 0u;
+  if (am_tk_eq(out->vals[0], out->lens[0], "set")) return (hv && out->lens[2] >= 1u && out->lens[2] <= 2048u) ? (*out_op = 1, 1) : 0;
+  if (am_tk_eq(out->vals[0], out->lens[0], "exists") && !hv) { *out_op = 2; return 1; }
+  return (am_tk_eq(out->vals[0], out->lens[0], "delete") && !hv) ? (*out_op = 3, 1) : 0;
+}
+static inline int am_tk_parse_notify_req(const uint8_t *s, size_t n, AmTkFlatJson *out, int *out_delay) {
+  static const char *const k[3] = {"title", "body", "delay_s"};
+  if (!out_delay || !am_tk_parse_flat_json(s, n, k, 3u, out) || (out->mask & 3u) != 3u) return 0;
+  int d = (out->mask & 4u) ? am_tk_parse_delay_sec(out->vals[2], out->lens[2]) : 0;
+  if (out->lens[0] < 1u || out->lens[0] > 96u || am_tk_has_bad_ctrl(out->vals[0], out->lens[0], 0) || out->lens[1] < 1u || out->lens[1] > 256u || am_tk_has_bad_ctrl(out->vals[1], out->lens[1], 1) || d < 0) return 0;
+  *out_delay = d; return 1;
+}
 #if defined(__APPLE__) && !defined(ALIEN_TOUCH_IOS_SHIM) && defined(__OBJC__)
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
@@ -75,8 +114,7 @@ static const void *kAMTouchKitOriginTagKey = &kAMTouchKitOriginTagKey;
 - (uint32_t)tkNativeViewsMask { return _tkNativeViewsMask; }
 static inline BOOL tkHeapLess(AMTouchKitTimerEntry *a, AMTouchKitTimerEntry *b) { return a.dueSec != b.dueSec ? a.dueSec < b.dueSec : a.seq < b.seq; }
 static void tkHeapPush(NSMutableArray<AMTouchKitTimerEntry *> *h, AMTouchKitTimerEntry *en) {
-  [h addObject:en];
-  for (NSUInteger i = h.count - 1; i > 0;) { NSUInteger p = (i - 1) >> 1; if (!tkHeapLess(h[i], h[p])) break; [h exchangeObjectAtIndex:i withObjectAtIndex:p]; i = p; }
+  [h addObject:en]; for (NSUInteger i = h.count - 1; i > 0;) { NSUInteger p = (i - 1) >> 1; if (!tkHeapLess(h[i], h[p])) break; [h exchangeObjectAtIndex:i withObjectAtIndex:p]; i = p; }
 }
 static AMTouchKitTimerEntry *tkHeapPop(NSMutableArray<AMTouchKitTimerEntry *> *h) {
   if (!h.count) return nil;
@@ -93,64 +131,13 @@ static AMTouchKitTimerEntry *tkHeapPop(NSMutableArray<AMTouchKitTimerEntry *> *h
 static uint16_t tkUtf8ClampedLen(const uint8_t *b, NSUInteger len, uint16_t maxB) {
   if (!b || !len) return 0; NSUInteger n = MIN(len, (NSUInteger)maxB); if (n < len) while (n > 0 && (b[n] & 0xC0U) == 0x80U) n--; return (uint16_t)n;
 }
-static int tkHex4(const uint8_t *s, size_t n, size_t pos) {
-  if (pos + 4 > n) return -1; int v = 0;
-  for (size_t k = 0; k < 4; k++) { uint8_t c = s[pos + k]; int d = (c >= '0' && c <= '9') ? (c - '0') : (c >= 'a' && c <= 'f') ? (10 + c - 'a') : (c >= 'A' && c <= 'F') ? (10 + c - 'A') : -1; if (d < 0) return -1; v = (v << 4) | d; } return v;
-}
-static void tkAppendCp(NSMutableData *buf, uint32_t cp) {
-  uint8_t u[4]; size_t k = 0;
-  if (cp < 0x80) { u[0] = (uint8_t)cp; k = 1; }
-  else if (cp < 0x800) { u[0] = (uint8_t)(0xC0 | (cp >> 6)); u[1] = (uint8_t)(0x80 | (cp & 0x3F)); k = 2; }
-  else if (cp < 0x10000) { u[0] = (uint8_t)(0xE0 | (cp >> 12)); u[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); u[2] = (uint8_t)(0x80 | (cp & 0x3F)); k = 3; }
-  else { u[0] = (uint8_t)(0xF0 | (cp >> 18)); u[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); u[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); u[3] = (uint8_t)(0x80 | (cp & 0x3F)); k = 4; }
-  [buf appendBytes:u length:k];
-}
-static size_t tkSkipWs(const uint8_t *s, size_t n, size_t i) { while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++; return i; }
-static NSString *tkReadJsonStr(const uint8_t *s, size_t n, size_t *pos) {
-  size_t i = *pos; if (i >= n || s[i++] != '"') return nil; NSMutableData *buf = [NSMutableData dataWithCapacity:32];
-  while (i < n) {
-    uint8_t c = s[i++]; if (c == '"') { *pos = i; return [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding]; }
-    if (c < 0x20) return nil; if (c != '\\') { [buf appendBytes:&c length:1]; continue; } if (i >= n) return nil;
-    uint8_t e = s[i++], out = 0;
-    if (e == '"' || e == '\\' || e == '/') out = e;
-    else if (e == 'b') out = '\b'; else if (e == 'f') out = '\f'; else if (e == 'n') out = '\n'; else if (e == 'r') out = '\r'; else if (e == 't') out = '\t';
-    else if (e == 'u') {
-      int u = tkHex4(s, n, i); if (u <= 0 || (u >= 0xDC00 && u <= 0xDFFF)) return nil; i += 4;
-      if (u >= 0xD800 && u <= 0xDBFF) {
-        if (i + 6 > n || s[i] != '\\' || s[i + 1] != 'u') return nil; int lo = tkHex4(s, n, i + 2);
-        if (lo < 0xDC00 || lo > 0xDFFF) return nil; i += 6; tkAppendCp(buf, 0x10000U + (((uint32_t)(u - 0xD800) << 10) | (uint32_t)(lo - 0xDC00)));
-      } else tkAppendCp(buf, (uint32_t)u); continue;
-    } else return nil; [buf appendBytes:&out length:1];
-  } return nil;
-}
-static NSDictionary<NSString *, NSString *> *tkParseFlatJson(NSString *body, NSSet<NSString *> *keys) {
-  NSData *d = body.length ? [body dataUsingEncoding:NSUTF8StringEncoding] : nil; if (!d || d.length > AM_NATIVE_EFF_BODY_MAX) return nil;
-  const uint8_t *s = (const uint8_t *)d.bytes; size_t n = d.length, i = tkSkipWs(s, n, 0); if (i >= n || s[i] != '{') return nil;
-  i = tkSkipWs(s, n, i + 1); NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
-  if (i < n && s[i] == '}') return tkSkipWs(s, n, i + 1) == n ? out : nil;
-  for (;;) {
-    NSString *k = tkReadJsonStr(s, n, &i); if (!k || ![keys containsObject:k] || out[k] != nil) return nil;
-    i = tkSkipWs(s, n, i); if (i >= n || s[i] != ':') return nil; i = tkSkipWs(s, n, i + 1);
-    NSString *v = tkReadJsonStr(s, n, &i); if (!v) return nil; out[k] = v; i = tkSkipWs(s, n, i); if (i >= n) return nil;
-    if (s[i] == ',') { i = tkSkipWs(s, n, i + 1); continue; } return (s[i] == '}' && tkSkipWs(s, n, i + 1) == n) ? out : nil;
-  }
-}
-static BOOL tkHasBadCtrl(NSString *str, BOOL multi) {
-  NSData *d = [str dataUsingEncoding:NSUTF8StringEncoding]; if (!d) return YES; const uint8_t *b = (const uint8_t *)d.bytes;
-  for (NSUInteger i = 0; i < d.length; i++) if (b[i] == 0x7F || (b[i] < 0x20 && !(multi && (b[i] == '\n' || b[i] == '\r' || b[i] == '\t')))) return YES; return NO;
-}
-static NSInteger tkParseDelaySec(NSString *ds) {
-  if (!ds || ds.length < 1 || ds.length > 5 || (ds.length > 1 && [ds characterAtIndex:0] == '0')) return -1; NSInteger v = 0;
-  for (NSUInteger i = 0; i < ds.length; i++) { unichar c = [ds characterAtIndex:i]; if (c < '0' || c > '9') return -1; v = v * 10 + (NSInteger)(c - '0'); } return v <= 86400 ? v : -1;
-}
 static int64_t tkParseTimerMs(const uint8_t *p, uint16_t plen) {
-  size_t a = tkSkipWs(p, plen, 0), b = plen; while (b > a && (p[b - 1] == ' ' || p[b - 1] == '\t' || p[b - 1] == '\n' || p[b - 1] == '\r')) b--;
+  size_t a = am_nsv_ws(p, plen, 0), b = plen; while (b > a && (p[b - 1] == ' ' || p[b - 1] == '\t' || p[b - 1] == '\n' || p[b - 1] == '\r')) b--;
   if (a == b || b - a > 8) return 0; int64_t v = 0; for (size_t i = a; i < b; i++) { if (p[i] < '0' || p[i] > '9') return 0; v = v * 10 + (p[i] - '0'); } return MIN(86400000LL, v);
 }
-static BOOL tkValidVaultKey(NSString *k) {
-  if (k.length < 1 || k.length > 64) return NO;
-  for (NSUInteger i = 0; i < k.length; i++) { unichar c = [k characterAtIndex:i]; if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return NO; } return YES;
-}
+static NSString *tkUtf8Str(const uint8_t *b, size_t n) { return [[NSString alloc] initWithBytes:b length:n encoding:NSUTF8StringEncoding]; }
+static BOOL tkValidateStdSvc(const char *svc, NSString *body, AmNativeServiceArgs *a) { NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding]; return d != nil && am_validate_native_service_json(svc, d.bytes, d.length, a) == AM_OK; }
+static NSDictionary *tkJsonDict(NSString *cfg) { id d = cfg.length ? [NSJSONSerialization JSONObjectWithData:[cfg dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil; return [d isKindOfClass:[NSDictionary class]] ? (NSDictionary *)d : nil; }
 static NSString *tkOpaqueHandle(void) {
   uint8_t buf[16]; if (SecRandomCopyBytes(kSecRandomDefault, sizeof(buf), buf) != errSecSuccess) for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t)arc4random_uniform(256);
   NSMutableString *s = [NSMutableString stringWithString:@"tkv_"]; for (size_t i = 0; i < sizeof(buf); i++) [s appendFormat:@"%02x", buf[i]]; return s;
@@ -168,48 +155,41 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
   if (!_customServiceHandlers) _customServiceHandlers = [NSMutableDictionary dictionary];
   __weak AMTouchKitViewController *wSelf = self;
   _kitServiceHandlers[@"native.clipboard"] = ^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc; NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding]; AmNativeServiceArgs a;
-    if (!d || am_validate_native_service_json("native.clipboard", d.bytes, d.length, &a) != AM_OK) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
-    UIPasteboard.generalPasteboard.string = [[NSString alloc] initWithBytes:a.text length:a.text_len encoding:NSUTF8StringEncoding] ?: @""; done(AM_OK, @"");
+    (void)eid; (void)svc; AmNativeServiceArgs a; if (!tkValidateStdSvc("native.clipboard", body, &a)) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
+    UIPasteboard.generalPasteboard.string = tkUtf8Str(a.text, a.text_len) ?: @""; done(AM_OK, @"");
   };
   _kitServiceHandlers[@"native.open_url"] = ^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc; NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding]; AmNativeServiceArgs a;
-    if (!d || am_validate_native_service_json("native.open_url", d.bytes, d.length, &a) != AM_OK) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
-    NSURL *u = [NSURL URLWithString:[[NSString alloc] initWithBytes:a.url length:a.url_len encoding:NSUTF8StringEncoding] ?: @""];
-    if (!u) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
+    (void)eid; (void)svc; AmNativeServiceArgs a; if (!tkValidateStdSvc("native.open_url", body, &a)) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
+    NSURL *u = [NSURL URLWithString:tkUtf8Str(a.url, a.url_len) ?: @""]; if (!u) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
     [UIApplication.sharedApplication openURL:u options:@{} completionHandler:^(BOOL ok) { done(ok ? AM_OK : AM_ERR_UNAVAILABLE, @""); }];
   };
   _kitServiceHandlers[@"native.share"] = ^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc; AMTouchKitViewController *s = wSelf; NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding]; AmNativeServiceArgs a;
-    if (!s || !d || am_validate_native_service_json("native.share", d.bytes, d.length, &a) != AM_OK) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
+    (void)eid; (void)svc; AMTouchKitViewController *s = wSelf; AmNativeServiceArgs a;
+    if (!s || !tkValidateStdSvc("native.share", body, &a)) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
     NSMutableArray *items = [NSMutableArray array];
-    if (a.has_text) [items addObject:[[NSString alloc] initWithBytes:a.text length:a.text_len encoding:NSUTF8StringEncoding] ?: @""];
-    if (a.has_url) { NSURL *u = [NSURL URLWithString:[[NSString alloc] initWithBytes:a.url length:a.url_len encoding:NSUTF8StringEncoding] ?: @""]; if (u) [items addObject:u]; }
+    if (a.has_text) [items addObject:tkUtf8Str(a.text, a.text_len) ?: @""];
+    if (a.has_url) { NSURL *u = [NSURL URLWithString:tkUtf8Str(a.url, a.url_len) ?: @""]; if (u) [items addObject:u]; }
     UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
     avc.completionWithItemsHandler = ^(UIActivityType at, BOOL ok, NSArray *ri, NSError *err) { (void)at; (void)ri; (void)err; done(ok ? AM_OK : AM_ERR_CANCELLED, @""); };
     [s presentViewController:avc animated:YES completion:nil];
   };
   _kitServiceHandlers[@"touch_kit.secure_store"] = ^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc; NSDictionary<NSString *, NSString *> *m = tkParseFlatJson(body, [NSSet setWithObjects:@"op", @"key", @"val", nil]);
-    NSString *op = m[@"op"], *k = m[@"key"], *v = m[@"val"]; if (!m || !tkValidVaultKey(k)) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
-    NSDictionary *q = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword, (__bridge id)kSecAttrService: @"com.alien.touch_kit.vault", (__bridge id)kSecAttrAccount: k};
-    if ([op isEqualToString:@"set"]) {
-      NSData *vd = [v dataUsingEncoding:NSUTF8StringEncoding]; if (!v || !vd || vd.length < 1 || vd.length > 2048) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
-      NSDictionary *upd = @{(__bridge id)kSecValueData: vd, (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly};
+    (void)eid; (void)svc; NSData *bd = body.length ? [body dataUsingEncoding:NSUTF8StringEncoding] : nil; AmTkFlatJson fj; int op = 0;
+    if (!bd || !am_tk_parse_vault_req((const uint8_t *)bd.bytes, bd.length, &fj, &op)) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
+    NSDictionary *q = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword, (__bridge id)kSecAttrService: @"com.alien.touch_kit.vault", (__bridge id)kSecAttrAccount: tkUtf8Str(fj.vals[1], fj.lens[1])};
+    if (op == 1) {
+      NSDictionary *upd = @{(__bridge id)kSecValueData: [NSData dataWithBytes:fj.vals[2] length:fj.lens[2]], (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly};
       OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)upd);
       if (st == errSecItemNotFound) { NSMutableDictionary *add = [q mutableCopy]; [add addEntriesFromDictionary:upd]; st = SecItemAdd((__bridge CFDictionaryRef)add, NULL); }
       done(st == errSecSuccess ? AM_OK : AM_ERR_DISPATCH_FAILED, st == errSecSuccess ? tkOpaqueHandle() : @"");
-    } else if ([op isEqualToString:@"exists"] && !v) {
-      OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, NULL); done(st == errSecSuccess || st == errSecItemNotFound ? AM_OK : AM_ERR_DISPATCH_FAILED, st == errSecSuccess ? @"1" : @"0");
-    } else if ([op isEqualToString:@"delete"] && !v) {
-      OSStatus st = SecItemDelete((__bridge CFDictionaryRef)q); done((st == errSecSuccess || st == errSecItemNotFound) ? AM_OK : AM_ERR_DISPATCH_FAILED, @"");
-    } else done(AM_ERR_DISPATCH_FAILED, @"");
+    } else if (op == 2) { OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, NULL); done(st == errSecSuccess || st == errSecItemNotFound ? AM_OK : AM_ERR_DISPATCH_FAILED, st == errSecSuccess ? @"1" : @"0");
+    } else { OSStatus st = SecItemDelete((__bridge CFDictionaryRef)q); done((st == errSecSuccess || st == errSecItemNotFound) ? AM_OK : AM_ERR_DISPATCH_FAILED, @""); }
   };
   _kitServiceHandlers[@"touch_kit.notify"] = ^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc; NSDictionary<NSString *, NSString *> *m = tkParseFlatJson(body, [NSSet setWithObjects:@"title", @"body", @"delay_s", nil]);
-    NSString *ti = m[@"title"], *tx = m[@"body"]; NSInteger dsec = tkParseDelaySec(m[@"delay_s"] ?: @"0");
-    if (!m || !ti.length || [ti lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 96 || tkHasBadCtrl(ti, NO) || !tx.length || [tx lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 256 || tkHasBadCtrl(tx, YES) || dsec < 0) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
-    AMTouchKitViewController *s = wSelf; if (s && s.tkNotifyHandler) s.tkNotifyHandler(ti, tx, dsec); done(AM_OK, @"");
+    (void)eid; (void)svc; NSData *bd = body.length ? [body dataUsingEncoding:NSUTF8StringEncoding] : nil; AmTkFlatJson fj; int dsec = 0;
+    if (!bd || !am_tk_parse_notify_req((const uint8_t *)bd.bytes, bd.length, &fj, &dsec)) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
+    NSString *ti = tkUtf8Str(fj.vals[0], fj.lens[0]), *tx = tkUtf8Str(fj.vals[1], fj.lens[1]); AMTouchKitViewController *s = wSelf;
+    if (!ti || !tx) { done(AM_ERR_DISPATCH_FAILED, @""); return; } if (s && s.tkNotifyHandler) s.tkNotifyHandler(ti, tx, (NSInteger)dsec); done(AM_OK, @"");
   };
   [self registerNativeViewKind:@"touch_kit.caps" create:^UIView *(NSString *k, NSString *cfg, UIViewController *pvc, AMNativeEventEmitBlock emit) {
     (void)k; (void)pvc; UIView *v = [[UIView alloc] initWithFrame:CGRectZero]; v.hidden = YES;
@@ -233,8 +213,7 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
   }
 }
 - (void)tkCaptureCapsIdsFromConfig:(NSString *)cfg {
-  NSDictionary *d = cfg.length ? [NSJSONSerialization JSONObjectWithData:[cfg dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-  if (![d isKindOfClass:[NSDictionary class]]) return;
+  NSDictionary *d = tkJsonDict(cfg); if (!d) return;
   if ([d[@"node_id"] isKindOfClass:[NSNumber class]]) _capsNodeId = [d[@"node_id"] unsignedIntValue];
   if ([d[@"handler_id"] isKindOfClass:[NSNumber class]]) _capsHandlerId = [d[@"handler_id"] unsignedIntValue];
 }
@@ -243,8 +222,7 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
   dispatch_async(dispatch_get_main_queue(), ^{ AMTouchKitViewController *s = wSelf; if (s && box.alive && (box.fallback || box.configFallback) && ci == s.activeInstanceId && box.bindId == fbid && box.cfgGen == g && box.emit) box.emit(-1, box.kindBit, 0, @""); });
 }
 - (void)tkUpdateCtrl:(AMTouchKitCtrlBox *)box config:(NSString *)cfg {
-  NSDictionary *d = cfg.length ? [NSJSONSerialization JSONObjectWithData:[cfg dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-  if (![d isKindOfClass:[NSDictionary class]]) return;
+  NSDictionary *d = tkJsonDict(cfg); if (!d) return;
   box.cfgGen++; int64_t bid = [d[@"bind_id"] longLongValue]; if (bid != box.bindId) { box.bindId = bid; box.bindInc++; }
   if (box.fallback) { [self tkEmitFallback:box bindId:bid]; return; }
   if (box.slider) {
