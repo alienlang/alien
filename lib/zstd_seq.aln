@@ -10,7 +10,7 @@
           direct-exec-seqs exec-seqs-borrow exec-seqs-borrow-0 build-htab2-borrow decode-lits-borrow
           emit-u8-parse-fse fill-table-1280-wksp fill-lane-scratch-wksp sequence-count
           choose-lbase ensure-u8-room u8-copy-str-loop dict-len-of
-          decode-frames-into-u8! direct-u8-err-msg
+          mf-open-wksp! direct-u8-err-msg
           expand-budget expand-stream-budget
           prepare-table pack-fse-1280 pad-dict-range validate-block-header)
   (import compress_bytes :as b)
@@ -68,19 +68,24 @@
              (let ((lg (f/fse-log prev)))
                (if (fx< lg 0) (values -1 -1 -1 empty) (values lg p -1 empty)))))))
 
+  ;; Copies a repeated FSE section `dst[off..off+2^lg)` from `prev-packed` or unpacked `prev`.
+  (def- copy-prev-1280 ((kind i64) (off i64) (lg i64) (prev f/Fse) (prev-packed (? (i64-vec 1280)))
+                        (dst (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((sz (fxshl 1 lg)))
+      (if (not (null prev-packed))
+        (copy-fse-range dst off prev-packed off 0 sz)
+        (let ((pt (f/fse-tab prev)))
+          (if (fx= kind 1)
+            (copy-off-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt)))
+            (copy-len-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt))))))))
+
   ;; Populates one section dst[off..off+size) of the packed (!i64-vec 1280) directly from parsed table metadata.
   (def- fill-table-1280 ((mode i64) (kind i64) (off i64) (lg i64) (rle i64) (counts i32-vec)
                          (prev f/Fse) (prev-packed (? (i64-vec 1280))) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (cond ((fx= mode 0) (f/copy-default-into-1280 kind off dst))
           ((fx= mode 1) (i64-vec-set dst off (f/decorate-entry-1280 rle kind)))
           ((fx= mode 2) (f/build-into-1280 counts lg kind off dst))
-          (t (let ((sz (fxshl 1 lg)))
-               (if (not (null prev-packed))
-                 (copy-fse-range dst off prev-packed off 0 sz)
-                 (let ((pt (f/fse-tab prev)))
-                   (if (fx= kind 1)
-                     (copy-off-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt)))
-                     (copy-len-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt))))))))))
+          (t (copy-prev-1280 kind off lg prev prev-packed dst))))
 
   ;; Parses the variable-length sequence count, with -1 for missing bytes.
   (def sequence-count ((s str) (p i64) (end i64)) -> (values i64 i64)
@@ -717,6 +722,25 @@
        (t (let (((oa0# !u8-vec) (u8-self-copy64 ,out ,o ,lp)))
             (u8-self-copy64 oa0# (fx+ ,o 64) (fx+ ,lp 64))))))
 
+  ;; Branchless-64B in-place literal copy for `leb > 0` (`l >= 16`, `0` `l <= 32` coin-flip branch).
+  (defmacro copy-lit-arm3 (out o lp l)
+    `(let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16))
+            ((oa# !u8-vec) (u8-vec-copy o1# (fx+ ,o 16) o1# (fx+ ,lp 16) 16))
+            ((ob# !u8-vec) (u8-vec-copy oa# (fx+ ,o 32) oa# (fx+ ,lp 32) 16))
+            ((oc# !u8-vec) (u8-vec-copy ob# (fx+ ,o 48) ob# (fx+ ,lp 48) 16)))
+       (if (fx<= ,l 64)
+         oc#
+         (let* (((od# !u8-vec) (u8-vec-copy oc# (fx+ ,o 64) oc# (fx+ ,lp 64) 16))
+                ((oe# !u8-vec) (u8-vec-copy od# (fx+ ,o 80) od# (fx+ ,lp 80) 16))
+                ((of# !u8-vec) (u8-vec-copy oe# (fx+ ,o 96) oe# (fx+ ,lp 96) 16)))
+           (u8-vec-copy of# (fx+ ,o 112) of# (fx+ ,lp 112) 16)))))
+
+  ;; Copies `16..64` in-place match bytes at `(dst, s0)` after initial `16B` copy into `m1`.
+  (defmacro copy-match-17-64 (m1 dst s0)
+    `(let* (((ma# !u8-vec) (u8-vec-copy ,m1 (fx+ ,dst 16) ,m1 (fx+ ,s0 16) 16))
+            ((mb# !u8-vec) (u8-vec-copy ma# (fx+ ,dst 32) ma# (fx+ ,s0 32) 16)))
+       (u8-vec-copy mb# (fx+ ,dst 48) mb# (fx+ ,s0 48) 16)))
+
   ;; Emits recursive tail call for `seq-u8-bulk` (`extra-arg == nil`) or `seq-u8-bulk-at` (`extra-arg != nil`).
   (defmacro seq-u8-bulk-rec (rec-fn extra-arg s tab lw ofw q1 cnt1 lp1 st1 d1 cd1 on1 out1)
     (if (null extra-arg)
@@ -843,14 +867,22 @@
                     ((or (fx> onext (fxand ,ofw 268435455)) (fx> l 128))
                      (exit-seq-5 ,out l m q ,count ,lp st1 dist cd1 ,o))
                     (t
-                     (let (((o1 !u8-vec) (copy-lit-128 ,out ,o ,lp l)))
+                     (let (((o1 !u8-vec) (copy-lit-arm3 ,out ,o ,lp l)))
                        (if (fx>= dist 16)
                          (let* ((s0 (fx- dst dist))
-                                ((m1 !u8-vec) (u8-self-copy64 o1 dst s0)))
-                           (if (fx<= m 64)
+                                ((m1 !u8-vec) (u8-vec-copy o1 dst o1 s0 16)))
+                           (if (fx<= m 16)
                              (seq-u8-bulk-rec ,rec-fn ,extra-arg ,s ,tab ,lw ,ofw q (fx- ,count 1) lp1 st1 dist cd1 onext m1)
-                             (seq-u8-exit m1 (fxor 6 (fxshl (fx- m 64) 4)) (fx+ q 57) (fx- ,count 1) lp1 st1 dist cd1 (fx+ dst 64))))
-                         (seq-u8-exit o1 (fxor 6 (fxshl m 4)) (fx+ q 57) (fx- ,count 1) lp1 st1 dist cd1 dst)))))))))))))
+                             (let (((m2 !u8-vec) (copy-match-17-64 m1 dst s0)))
+                               (if (fx<= m 64)
+                                 (seq-u8-bulk-rec ,rec-fn ,extra-arg ,s ,tab ,lw ,ofw q (fx- ,count 1) lp1 st1 dist cd1 onext m2)
+                                 (seq-u8-exit m2 (fxor 6 (fxshl (fx- m 64) 4)) (fx+ q 57) (fx- ,count 1) lp1 st1 dist cd1 (fx+ dst 64))))))
+                         (if (and (fx>= dist 8) (fx<= m 16))
+                           (let* ((s0 (fx- dst dist))
+                                  ((m1 !u8-vec) (u8-vec-copy o1 dst o1 s0 8)))
+                             (seq-u8-bulk-rec ,rec-fn ,extra-arg ,s ,tab ,lw ,ofw q (fx- ,count 1) lp1 st1 dist cd1 onext
+                                              (if (fx<= m 8) m1 (u8-vec-copy m1 (fx+ dst 8) m1 (fx+ s0 8) 8))))
+                           (seq-u8-exit o1 (fxor 6 (fxshl m 4)) (fx+ q 57) (fx- ,count 1) lp1 st1 dist cd1 dst))))))))))))))
 
   ;; 12-param single-frame (`base == 0`) PWF-hoisted hot sequence decoder (`lw = lend | (wlim << 28)`, `ofw = ocap | (floor << 28)`).
   (def- seq-u8-bulk ((s str) (tab (&i64-vec 1280)) (lw i64) (ofw i64)
@@ -1427,13 +1459,7 @@
           ((fx= mode 1) (i64-vec-set dst off (f/decorate-entry-1280 rle kind)))
           ((fx= mode 2) (f/build-into-1280-sc fscr coff meta lg kind off dst))
           (in-scratch? dst)
-          (t (let ((sz (fxshl 1 lg)))
-               (if (not (null prev-packed))
-                 (copy-fse-range dst off prev-packed off 0 sz)
-                 (let ((pt (f/fse-tab prev)))
-                   (if (fx= kind 1)
-                     (copy-off-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt)))
-                     (copy-len-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt))))))))))
+          (t (copy-prev-1280 kind off lg prev prev-packed dst))))
 
   ;; Parses LL/OF/ML FSE headers/counts into reusable `fscr` (`!i32-vec 320`), stamping `(err, sstart, flogs1)` in `[272..274]`.
   (def emit-u8-parse-fse ((s str) (qs i64) (end i64) (mode i64) (flogs i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
@@ -1602,13 +1628,7 @@
           ((fx= mode 1) (i64-vec-set dst off (f/decorate-entry-1280 rle kind)))
           ((fx= mode 2) (f/build-into-1280-wksp fscr coff meta lg kind off dst))
           (in-scratch? dst)
-          (t (let ((sz (fxshl 1 lg)))
-               (if (not (null prev-packed))
-                 (copy-fse-range dst off prev-packed off 0 sz)
-                 (let ((pt (f/fse-tab prev)))
-                   (if (fx= kind 1)
-                     (copy-off-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt)))
-                     (copy-len-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt))))))))))
+          (t (copy-prev-1280 kind off lg prev prev-packed dst))))
 
   ;; Zero-alloc scratch-only FSE section filler (`in-scratch? = t`, zero `f/no-fse` allocation).
   (def fill-lane-scratch-wksp ((mode i64) (kind i64) (off i64) (lg i64) (rle i64) (coff i64) (meta i64)
@@ -1834,11 +1854,11 @@
                 flogs0 (entropy-r1 ent) (entropy-r2 ent) (entropy-r3 ent)))))
 
   ;; Opens one frame at `p0` and runs `mf-blocks-wksp!` reusing `(ftab, fscr, htab, htab2)` across frames.
-  (def- mf-open-wksp! ((dst !u8-vec) (o0 i64) (s str) (p0 i64) (send i64)
-                       (dict-id i64) (dict str) (dnf i64) (du8 u8-vec) (ent (? Entropy))
-                       (orig-cap i64) (cf i64) (win-cap i64) (seq-budget i64)
-                       (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
-                       (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048))) -> !u8-vec
+  (def mf-open-wksp! ((dst !u8-vec) (o0 i64) (s str) (p0 i64) (send i64)
+                      (dict-id i64) (dict str) (dnf i64) (du8 u8-vec) (ent (? Entropy))
+                      (orig-cap i64) (cf i64) (win-cap i64) (seq-budget i64)
+                      (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
+                      (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048))) -> !u8-vec
     (let ((cap-rem (fx- orig-cap o0)))
       (cond
         ((fx> (fx+ p0 4) send) (mf-stamp dst 0 25 cf))
@@ -1869,26 +1889,6 @@
                                  (mf-blocks-wksp! s send dict du8 dnf dict-id ent o0 n win cmax (fx+ o0 hcap)
                                                   orig-cap cf win-cap seq-budget end bf hs0 flogs0 r1 r2 r3 seq-budget o0
                                                   ftab fscr htab htab2 out0)))))))))))))))
-
-  ;; Decodes one or more Zstd + skippable frames within `s[start..send)` starting at `dst[o0..)` reusing 4 scratch tables.
-  (def decode-frames-into-u8! ((dst !u8-vec) (o0 i64) (s str) (start i64) (send i64)
-                               (dict-id i64) (dict str) (dstart i64) (du8 (? u8-vec)) (ent (? Entropy))
-                               (orig-cap i64) (cf i64) (win-cap i64) (seq-budget i64)) -> !u8-vec
-    (cond
-      ((or (fx< start 0) (fx< send start) (fx> send (len s))) (mf-stamp dst 0 22 cf))
-      ((fx= start send) (mf-stamp dst 0 23 cf))
-      ((or (fx< o0 0) (fx> o0 67108864)) (mf-stamp dst 0 4 cf))
-      (t (let ((p0 (if (and (fx<= (fx+ start 4) send) (fx= (bytes-u32-at s start) 4247762216))
-                     start
-                     (mf-skip-skippables s start send))))
-           (cond
-             ((fx< p0 0) (mf-stamp dst 0 24 cf))
-             ((fx= p0 send) (mf-stamp dst o0 0 cf))
-             (t (let ((du8v (if (null du8) (u8-vec-make 0 0) du8)))
-                  (mf-open-wksp! dst o0 s p0 send dict-id dict (dict-len-of dict dstart du8v) du8v ent
-                                 orig-cap cf win-cap seq-budget
-                                 (i64-vec-make 1280 0) (i32-vec-make 320 0)
-                                 (i32-vec-make 2048 0) (i32-vec-make 2048 0)))))))))
 
   ;; Decodes one frame directly into caller-owned `out[base..no)` (with optional `entropy`, `nil` when dictionary-free).
   (def expand-frame-into-u8-at! ((out !u8-vec) (base i64) (s str) (send i64) (dict str) (dstart i64) (dict-u8 u8-vec)
