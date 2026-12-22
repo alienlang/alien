@@ -18,7 +18,7 @@
 (def- guest-bmi2-select-src () -> str
   (cat
     "(module w10_sound\n"
-    "  (export main bmi2-run bmi2-collide unguarded-read unguarded-write cmp-spill-gc u16-chain-lp c3-wrap-read dsb-neg-oob-direct dsb-neg-oob-off run-dsb-underflow)\n"
+    "  (export main bmi2-run bmi2-collide unguarded-read unguarded-write cmp-spill-gc u16-chain-lp c3-wrap-read dsb-neg-oob-direct dsb-neg-oob-off run-dsb-underflow w168-spp5)\n"
     "  (def bmi2-run ((v u8-vec) (a i64) (b i64) (c i64) (n i64) (acc i64)) -> i64\n"
     "    (if (fx>= n (u8-vec-len v)) acc\n"
     "      (let* ((k1 (fxand (fx+ n (u8-vec-ref v n)) 15)) (k2 (fxand (fx+ n 3) 15)) (k3 (fxand (fx+ n 7) 15))\n"
@@ -179,6 +179,58 @@
     "        (let* ((a (fx+ u 1152921504606846975)) (b (fx+ a 1152921504606846975)) (c (fx+ b 20)))\n"
     "          (if (fx>= c 0) (u8-vec-ref v c) -1))\n"
     "        -2)))\n"
+    "  ;; Regressions for -O2 u64-fixnump, sar3-sel, split-packed-phi, rshift-chain, hoist-inv-sel, and x64/A64 shift peepholes.\n"
+    "  (def- w168-packed-rshift-lp ((out !u8-vec) (tab i32-vec) (p i64) (lim i64) (n i64)) -> !u8-vec\n"
+    "    (let* ((lo (fxand p 134217727)) (hi (fxshr p 27)))\n"
+    "      (if (or (fx<= n 0) (fx> lo lim) (fx> hi lim)) out\n"
+    "        (let* ((e (i32-vec-ref tab (fxand (fx+ lo hi) 15)))\n"
+    "               (v16 (fxshr e 8)) (d (fxand (fxshr e 24) 3))\n"
+    "               ((out !u8-vec) (u8-vec-set-u16 out lo v16))\n"
+    "               ((out !u8-vec) (u8-vec-set-u16 out hi v16))\n"
+    "               (nlo (fx+ lo d)) (nhi (fx+ hi (fxand (fxshr e 26) 3))))\n"
+    "          (w168-packed-rshift-lp out tab (fxor nlo (fxshl nhi 27)) lim (fx- n 1))))))\n"
+    "  (def- w168-packed-ovf-lp ((p i64) (n i64)) -> i64\n"
+    "    (if (fx<= n 0) (fx+ (fxand p 134217727) (fxshr p 27))\n"
+    "      (let* ((lo (fx+ (fxand p 134217727) 2)) (hi (fxshr p 27)))\n"
+    "        (w168-packed-ovf-lp (fxor lo (fxshl hi 27)) (fx- n 1)))))\n"
+    "  ;; Regression (H1): two backedges from one block to the same header with 3 differing args (defeating br-to-select) trigger split-packed-phi.\n"
+    "  (def w168-spp5 ((p i64) (n i64) (acc i64)) -> i64\n"
+    "    (let* ((lo (fxand p 255)) (hi (fxshr p 8)))\n"
+    "      (if (fx<= n 0) (fx+ acc (fx+ lo (fx* 1000 hi)))\n"
+    "        (let* ((pa (fxor (fxand (fx+ lo 1) 255) (fxshl (fxand (fx+ hi 1) 255) 8)))\n"
+    "               (pb (fxor (fxand (fx+ hi 7) 255) (fxshl (fxand (fx+ lo 3) 255) 8)))\n"
+    "               (n1 (fx- n 1)) (n2 (fx- n 2)) (a1 (fx+ acc (fx+ pa pb))) (a2 (fx+ acc pa)))\n"
+    "          (if (fx< lo 100) (w168-spp5 pa n1 a1) (w168-spp5 pb n2 a2))))))\n"
+    "  (def- w168-inv-sel-lp ((v i32-vec) (mode i64) (i i64) (n i64) (acc i64)) -> i64\n"
+    "    (if (fx>= i n) acc\n"
+    "      (let* ((base (if (fx= mode 0) 100 (if (fx= mode 1) 200 300)))\n"
+    "             (step (if (fx= mode 0) 1 2))\n"
+    "             (x (i32-vec-ref v (fxand i 15)))\n"
+    "             (sel (if (fx< x 0) (fx- base x) (fx+ base (fx* x step)))))\n"
+    "        (w168-inv-sel-lp v mode (fx+ i 1) n (fx+ acc sel)))))\n"
+    "  (def- w168-u64-boundary ((k i64)) -> bool\n"
+    "    (let* ((lo (u64-and (u64 k) (u64 255)))\n"
+    "           (hi1 (u64-shl (u64 1) (u64 60)))\n"
+    "           (hi2 (u64- (u64 0) (u64 1)))\n"
+    "           (m1 (u64- (u64-shl (u64 1) (u64 60)) (u64 1))))\n"
+    "      (and (fixnump lo) (fx= (if (fixnump lo) lo 0) (fxand k 255))\n"
+    "           (fixnump m1) (fx= (if (fixnump m1) m1 0) 1152921504606846975)\n"
+    "           (not (fixnump hi1)) (not (fixnump hi2)))))\n"
+    "  (def- run-w168-opts ((k i64)) -> bool\n"
+    "    (let* (((tab !i32-vec) (i32-vec-make 16 0))\n"
+    "           ((tab !i32-vec) (i32-vec-set tab 0 (fxor (fxshl 2 24) (fxor (fxshl 2 26) (fxshl 17185 8)))))\n"
+    "           ((tab !i32-vec) (i32-vec-set tab 4 (fxor (fxshl 2 24) (fxor (fxshl 2 26) (fxshl 17699 8)))))\n"
+    "           ((tab !i32-vec) (i32-vec-set tab 8 (fxor (fxshl 2 24) (fxor (fxshl 2 26) (fxshl 18213 8)))))\n"
+    "           ((tab !i32-vec) (i32-vec-set tab 12 (fxor (fxshl 2 24) (fxor (fxshl 2 26) (fxshl 18727 8)))))\n"
+    "           ((out !u8-vec) (w168-packed-rshift-lp (u8-vec-make 64 0) tab (fxor 0 (fxshl 32 27)) 60 4))\n"
+    "           (s-out (fx+ (u8-vec-ref out 0) (fx+ (u8-vec-ref out 1) (fx+ (u8-vec-ref out 32) (u8-vec-ref out 38)))))\n"
+    "           (ovf (w168-packed-ovf-lp (fxor 134217726 (fxshl 4 27)) 2))\n"
+    "           (s5a (w168-spp5 (fx+ k 662) (fx+ k 3) 0))\n"
+    "           (s5b (w168-spp5 (fx+ k 663) (fx+ k 4) 0))\n"
+    "           (v2 (i32-vec-set (i32-vec-set (i32-vec-make 16 3) 1 -5) 2 7))\n"
+    "           (is0 (w168-inv-sel-lp v2 0 0 8 0))\n"
+    "           (is1 (w168-inv-sel-lp v2 1 0 8 0)))\n"
+    "      (and (fx= s-out 172) (fx= ovf 7) (fx= s5a 197595) (fx= s5b 243291) (fx= is0 830) (fx= is1 1655) (w168-u64-boundary 301))))\n"
     "  (def main () -> i64 !try\n"
     "    (let* ((v (u8-vec-make 16 7))\n"
     "           (b1 (bmi2-run v 123456789 987654321 55555555 0 0))\n"
@@ -215,7 +267,7 @@
     "           (t-nop (fx= (dsb-neg-oob-off (u8-vec-make sz64 42) (i32-vec-make 4 4) n1 0) 11868309606246996))\n"
     "           (ufw (i64-vec-set (i64-vec-make 2 -2) 0 1152921504606846975))\n"
     "           (t-uf (fx= (run-dsb-underflow 16 0 ufw 3) 748))\n"
-    "           (t-neg (and t-nd1 (and t-nd2 (and t-ndp (and t-no1 (and t-no2 (and t-nop t-uf)))))))\n"
+    "           (t-neg (and t-nd1 (and t-nd2 (and t-ndp (and t-no1 (and t-no2 (and t-nop (and t-uf (run-w168-opts (if (fx= b1 0) 1 0))))))))))\n"
     "           (err (fx+ (if t-gd 0 1) (fx+ (if t-er 0 2) (fx+ (if t-ew 0 4) (fx+ (if t-cl 0 8)\n"
     "                 (fx+ (if t-su 0 16) (fx+ (if t-mo 0 32) (fx+ (if t-sw 0 64) (fx+ (if t-r4 0 128)\n"
     "                 (fx+ (if t-dm 0 256) (fx+ (if t-wr 0 512) (fx+ (if t-u3 0 1024)\n"
@@ -791,13 +843,143 @@
            (fail (cat "Wasm32 dsb-underflow mismatch: O1=" (cdr r1) " O2=" (cdr r2) " (want 748)")))
           (t 0))))))
 
-;; Resolves the selftest compiler via testkit and runs all PTW IPA, shift-factoring, and dom-span BCE AIR-L probes.
+;; Verifies `-O2 --emit-air-l` on `src-path` fires `split-packed-phi` (`_sppl_` and `_spph_`) on `w168-spp5`.
+(def- check-spp-airl ((alien str) (dir str) (src-path str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((ap (cat dir "/g_o2.airl"))
+         (r (run-out (list alien "-O2" "--emit-air-l" "--file" src-path "--out" ap) "" "emit-air-l -O2")))
+    (if (not (car r)) (fail (cdr r))
+      (let ((txt (read-file ap)))
+        (if (and (fx>= (string-find txt "_sppl_" 0) 0) (fx>= (string-find txt "_spph_" 0) 0))
+          0
+          (fail "split-packed-phi did not fire on multi-edge w168-spp5 (missing _sppl_/_spph_ in -O2 AIR-L)"))))))
+
+;; Regression (Neon M1 + Opus H1): `(l.fix.word x) (attr tag0 nil)` on `x in [1, 15]` must NOT stamp `(range 1 1)`,
+;; `-O1` (no `loop-opt`) must NOT trigger `tag0=t` IPA-LR, and `-O2` positive control `(attr tag0 t)` on `x in [8, 15]` stamps `(range 1 1)`.
+(def- check-tag0-nil-probe ((st str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((air-ev (if (sh/file-p "build/alien-air-eval") "build/alien-air-eval" "alien-air-eval"))
+         (mk (lambda ((lo str) (tg str) (opt str))
+               (cat "(air-module m\n"
+                    "  (func callee ((p val (fix))) -> (val)\n"
+                    "    (attrs private" opt ")\n"
+                    "    (block entry ((p val (fix))) (ret p)))\n"
+                    "  (func caller ((x i64)) -> (val)\n"
+                    "    (attrs (effects trap div)" opt ")\n"
+                    "    (block entry ((x i64))\n"
+                    "      (= (v val) (l.fix.word x) (attr tag0 " tg "))\n"
+                    "      (= (c0 b1) (l.ge x (i " lo ")))\n"
+                    "      (br c0 b1 bbad))\n"
+                    "    (block b1 ()\n"
+                    "      (= (c1 b1) (l.le x (i 15)))\n"
+                    "      (br c1 b2 bbad))\n"
+                    "    (block b2 ()\n"
+                    "      (= (r val) (call (sym callee) v))\n"
+                    "      (ret r))\n"
+                    "    (block bbad ()\n"
+                    "      (= (z val) (l.fix.word (i 0)) (attr tag0 t))\n"
+                    "      (ret z))))\n")))
+         (rn (run-out (list st "--call" "xa-air-opt-ipa-lr-text" "--arg" (funcall mk "1" "nil" " loop-opt")) "" "ipa-lr tag0=nil probe"))
+         (rp (if (car rn) (run-out (list st "--call" "xa-air-opt-ipa-lr-text" "--arg" (funcall mk "8" "t" " loop-opt")) "" "ipa-lr tag0=t probe") rn))
+         (r1 (if (car rp) (run-out (list st "--call" "xa-air-opt-ipa-lr-text" "--arg" (funcall mk "8" "t" "")) "" "ipa-lr O1 gate probe") rp)))
+    (if (not (car r1)) (fail (cdr r1))
+      (let* ((pn (parse-lisp (cdr rn))) (pp (parse-lisp (cdr rp))) (p1 (parse-lisp (cdr r1)))
+             (out-n (if (and (pairp pn) (stringp (car pn))) (car pn) ""))
+             (out-p (if (and (pairp pp) (stringp (car pp))) (car pp) ""))
+             (out-1 (if (and (pairp p1) (stringp (car p1))) (car p1) "")))
+        (cond
+          ((or (fx= (len out-n) 0) (fx= (len out-p) 0) (fx= (len out-1) 0)) (fail "ipa-lr tag0 probe returned unparseable output"))
+          ((fx>= (string-find out-n "(range 1 1)" 0) 0)
+           (fail (cat "ipa-lr unsoundly stamped (range 1 1) through (attr tag0 nil): " out-n)))
+          ((fx< (string-find out-p "(range 1 1)" 0) 0)
+           (fail (cat "ipa-lr positive control missed (range 1 1) on -O2 (attr tag0 t): " out-p)))
+          ((fx>= (string-find out-1 "(range 1 1)" 0) 0)
+           (fail (cat "ipa-lr leaked -O2 tag0 refinement into -O1: " out-1)))
+          (t
+           (let ((ev (run-out (list air-ev "--check-facts" "--eval" out-n "--call" "caller" "--args" "(1)") "" "air-eval tag0=nil")))
+             (cond
+               ((not (car ev)) (fail (cdr ev)))
+               ((not (equal (cdr ev) "0")) (fail (cat "air-eval tag0=nil expected 0, got: " (cdr ev))))
+               (t 0)))))))))
+
+;; Unit pins (Opus M2 + L2): AArch64 rshift-store/tst-bm peepholes, x86-64 r2-shift-tail, hoist-inv-sel & split-packed-phi parity.
+(def- check-w168b-unit-pins ((st str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((air-ev (if (sh/file-p "build/alien-air-eval") "build/alien-air-eval" "alien-air-eval"))
+         (a1 (run-out (list st "--call" "xa-be-a64-peep-post" "--args"
+                        "(((ubfm 1 2 3 63) (str-x 1 5 16) (ubfm 2 2 7 63) (movz 1 0 0) (add-r 0 2 1) (ret)))")
+               "" "a64 peep rshift-store"))
+         (a2 (if (car a1)
+               (run-out (list st "--call" "xa-be-a64-peep-post" "--args"
+                          "(((ubfm 1 2 9 63) (movz 3 0 0) (cmp-i 1 0) (csel 1 4 3 \"eq\") (add-r 0 1 3) (ret)))")
+                 "" "a64 peep lsr-tst") a1))
+         (x1 (if (car a2)
+               (run-out (list st "--call" "xa-be-x64-pp-try-r2-shift-tail" "--args"
+                          "((35 0 4) 35 ((28 0 0) (76 \"e\" 1 2) (28 1 1)) nil nil)")
+                 "" "x64 peep r2-shift-tail") a2))
+         (x2 (if (car x1)
+               (run-out (list st "--call" "xa-be-x64-pp-try-r2-shift-tail" "--args"
+                          "((35 0 4) 35 ((163 1 1) (28 0 0) (76 \"ne\" 1 2) (28 1 1)) nil nil)")
+                 "" "x64 peep r2-shift-tail xor32") x1))
+         (his-ir (cat "(air-module m\n"
+                      "  (func f ((k i64) (lim i64)) -> (i64)\n"
+                      "    (attrs (effects div) loop-opt)\n"
+                      "    (block entry ((k i64) (lim i64)) (= (z i64) (l.add k (i 1))) (jump (h0 (i 0) (i 0))))\n"
+                      "    (block h0 ((i0 i64) (acc i64)) (attrs loop-header) (= (c0 b1) (l.lt i0 lim)) (br c0 body ex0))\n"
+                      "    (block body () (= (ic b1) (l.eq z (i 5))) (= (is i64) (l.select ic (i 10) (i 20)))\n"
+                      "      (= (na i64) (l.add acc is)) (= (ni i64) (l.add i0 (i 1))) (jump (h0 ni na)))\n"
+                      "    (block ex0 () (ret acc))))\n"))
+         (spp-ir (cat "(air-module m\n"
+                      "  (func f ((p0 i64) (lim i64)) -> (i64)\n"
+                      "    (attrs (effects div) loop-opt)\n"
+                      "    (block entry ((p0 i64) (lim i64)) (= (m0 i64) (l.and p0 (i 65535))) (jump (h0 m0 (i 0))))\n"
+                      "    (block h0 ((pk i64) (i0 i64)) (attrs loop-header) (= (c0 b1) (l.lt i0 lim)) (br c0 body ex0))\n"
+                      "    (block body () (= (lo i64) (l.and pk (i 255))) (= (hi i64) (l.sar pk (i 8)))\n"
+                      "      (= (lo1 i64) (l.add lo (i 1))) (= (lo2 i64) (l.and lo1 (i 255)))\n"
+                      "      (= (hi1 i64) (l.add hi (i 3))) (= (hi2 i64) (l.and hi1 (i 255)))\n"
+                      "      (= (sh i64) (l.shl hi2 (i 8))) (= (npk i64) (l.or lo2 sh))\n"
+                      "      (= (ni i64) (l.add i0 (i 1))) (jump (h0 npk ni)))\n"
+                      "    (block ex0 () (ret pk))))\n"))
+         (rh (if (car x2) (run-out (list st "--call" "xa-air-opt-hoist-inv-sel-text" "--arg" his-ir) "" "hoist-inv-sel unit") x2))
+         (rs (if (car rh) (run-out (list st "--call" "xa-air-opt-split-packed-phi-text" "--arg" spp-ir) "" "split-packed-phi unit") rh)))
+    (if (not (car rs)) (fail (cdr rs))
+      (let* ((ph (parse-lisp (cdr rh))) (ps (parse-lisp (cdr rs)))
+             (out-h (if (and (pairp ph) (stringp (car ph))) (car ph) ""))
+             (out-s (if (and (pairp ps) (stringp (car ps))) (car ps) ""))
+             (body-ix (string-find out-h "(block body" 0))
+             (body-s (if (fx>= body-ix 0) (sub out-h body-ix (len out-h)) "")))
+        (cond
+          ((fx< (string-find (cdr a1) "(ubfm 2 2 4 63)" 0) 0)
+           (fail (cat "a64 peep-post missed (ubfm 2 2 4 63): " (cdr a1))))
+          ((fx< (string-find (cdr a2) "(tst-bm 2 55 54)" 0) 0)
+           (fail (cat "a64 peep-post missed (tst-bm 2 55 54): " (cdr a2))))
+          ((not (equal (s/trim (cdr x1)) "(((76 \"e\" 1 2) (35 0 4)) (28 1 1))"))
+           (fail (cat "x64 r2-shift-tail mismatch: " (cdr x1))))
+          ((not (equal (s/trim (cdr x2)) "(((76 \"ne\" 1 2) (35 0 4) (163 1 1)) (28 1 1))"))
+           (fail (cat "x64 r2-shift-tail xor32 mismatch: " (cdr x2))))
+          ((or (fx< (string-find out-h "l.select" 0) 0) (fx>= (string-find body-s "l.select" 0) 0))
+           (fail (cat "hoist-inv-sel failed to hoist l.select out of body: " out-h)))
+          ((or (fx< (string-find out-s "_sppl_" 0) 0) (fx< (string-find out-s "_spph_" 0) 0))
+           (fail (cat "split-packed-phi failed to emit _sppl_/_spph_: " out-s)))
+          (t
+           (let* ((eh0 (run-out (list air-ev "--check-facts" "--eval" his-ir "--call" "f" "--args" "(4 7)") "" "eval his pre"))
+                  (eh1 (if (car eh0) (run-out (list air-ev "--check-facts" "--eval" out-h "--call" "f" "--args" "(4 7)") "" "eval his post") eh0))
+                  (es0 (if (car eh1) (run-out (list air-ev "--check-facts" "--eval" spp-ir "--call" "f" "--args" "(515 9)") "" "eval spp pre") eh1))
+                  (es1 (if (car es0) (run-out (list air-ev "--check-facts" "--eval" out-s "--call" "f" "--args" "(515 9)") "" "eval spp post") es0)))
+             (cond
+               ((not (car es1)) (fail (cdr es1)))
+               ((not (and (equal (cdr eh0) "70") (equal (cdr eh1) "70")))
+                (fail (cat "hoist-inv-sel parity mismatch: " (cdr eh0) " vs " (cdr eh1))))
+               ((not (equal (cdr es0) (cdr es1)))
+                (fail (cat "split-packed-phi parity mismatch: " (cdr es0) " vs " (cdr es1))))
+               (t 0)))))))))
+
+;; Resolves the selftest compiler via testkit and runs all PTW IPA, shift-factoring, dom-span BCE, tag0=nil, and unit pin probes.
 (def- check-airl-probes ((dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let ((st (tk/resolve-selftest-compiler)))
     (cond
       ((not (fx= (check-ptw-ipa-probes st dir) 0)) 1)
       ((not (fx= (check-sf-probes st dir) 0)) 1)
       ((not (fx= (check-dsb-probes st dir) 0)) 1)
+      ((not (fx= (check-tag0-nil-probe st dir) 0)) 1)
+      ((not (fx= (check-w168b-unit-pins st dir) 0)) 1)
       (t 0))))
 
 ;; Compiles and executes the guest across -O1, -O2 --verify-ir, -Os, ALIEN_NO_BMI2=1, GC64K, freestanding, --image, and AArch64.
@@ -825,6 +1007,7 @@
                      (equal (cdr r-o1) (cdr r-nb)) (equal (cdr r-o1) (cdr r-gc))))
            (fail (cat "parity mismatch: O1=" (cdr r-o1) " O2v=" (cdr r-o2) " O2=" (cdr r-o2p) " Os=" (cdr r-os) " BMI2=0=" (cdr r-nb) " GC64K=" (cdr r-gc))))
           ((not (fx= (check-bmi2-disasm b-o2 b-os) 0)) 1)
+          ((not (fx= (check-spp-airl alien dir src-path) 0)) 1)
           ((not (fx= (check-fs-and-image alien irv dir src-path) 0)) 1)
           ((not (fx= (check-airl-probes dir) 0)) 1)
           ((not (fx= (check-wasm-uf alien dir) 0)) 1)
