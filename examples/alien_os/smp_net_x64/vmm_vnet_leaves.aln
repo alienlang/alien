@@ -234,13 +234,122 @@
       (if (= op 2) (return (call-leaf vnet_aln_push_used v dma (shr a0 32) (bit-and a0 4294967295))))
       (return -1))))
 
-;; Combined freestanding VirtIO-MMIO v2 leaf source list (13 leaves).
+;; Freestanding Typed Alien-S Vnet init, TX header validation, and Ethernet/ARP/UDP frame leaves.
+(def xa-vnet-wire-src ()
+  '(;; Zero Vnet fields past mutex[0..40) and initialize DMA aperture, socket fd, poll_mode, and MAC.
+    ;; Returns 1 if host mapping is not page-congruent with dma_base, 0 otherwise, -1 if slice too small.
+    (def vnet_aln_init_dev ((v (slice u8 mut)) (dma_ptr i64) (dma_base i64)
+                            (dma_size i64) (fd_poll i64)) -> i64
+      (if (< (len v) 400) (return -1))
+      (let* ((i i64 40))
+        (while (< i 400)
+          (put-u64! v i 0)
+          (set! i (+ i 8))))
+      (put-u64! v 40 dma_ptr)
+      (put-u64! v 48 dma_base)
+      (put-u64! v 56 dma_size)
+      (put-u32! v 64 (bit-and fd_poll 4294967295))
+      (put-u32! v 68 (shr fd_poll 32))
+      ;; GUEST_MAC_BYTES = 0x52, 0x54, 0x00, 0x12, 0x34, 0x56
+      (put-u8! v 184 82)
+      (put-u8! v 185 84)
+      (put-u8! v 186 0)
+      (put-u8! v 187 18)
+      (put-u8! v 188 52)
+      (put-u8! v 189 86)
+      (return (if (!= (bit-and (bit-xor dma_ptr dma_base) 4095) 0) 1 0)))
+
+    ;; Validate TX virtio_net_hdr + Ethernet minimum length: 0 ok, -1 runt, -2 bad hdr flags.
+    (def vnet_aln_tx_hdr_ok ((buf (slice u8 mut)) (total i64)) -> i64
+      (if (or (u< total 26) (u< (len buf) 2)) (return -1))
+      (if (or (!= (load-u8 buf 0) 0) (!= (load-u8 buf 1) 0)) (return -2))
+      (return 0))
+
+    ;; Accumulate big-endian 16-bit Internet checksum over p[off..off+n).
+    (def wf_sum ((p (slice u8 mut)) (off i64) (n i64) (s i64)) -> i64
+      (if (or (u> off (len p)) (u> n (- (len p) off))) (return 0))
+      (let* ((i i64 0) (acc i64 s))
+        (while (< (+ i 1) n)
+          (set! acc (+ acc (bit-or (shl (load-u8 p (+ off i)) 8) (load-u8 p (+ off (+ i 1))))))
+          (set! i (+ i 2)))
+        (if (!= (bit-and n 1) 0)
+          (set! acc (+ acc (shl (load-u8 p (+ off (- n 1))) 8))))
+        (return acc)))
+
+    ;; Fold 32-bit checksum sum into 16 bits.
+    (def wf_fold ((s i64)) -> i64
+      (let* ((x i64 s))
+        (while (!= (shr x 16) 0)
+          (set! x (+ (bit-and x 65535) (shr x 16))))
+        (return (bit-and x 65535))))
+
+    ;; Build host->guest UDP/IPv4 Ethernet frame into f; sp_dp=(sport<<16)|dport, id_fl=(ip_id<<32)|flags.
+    (def wf_udp_frame_s ((f (slice u8 mut)) (pl (slice u8 mut)) (sp_dp i64) (id_fl i64)) -> i64
+      (let* ((n i64 (len pl))
+             (fl i64 (bit-and id_fl 4294967295))
+             (ipid i64 (bit-and (shr id_fl 32) 65535))
+             (sport i64 (bit-and (shr sp_dp 16) 65535))
+             (dport i64 (bit-and sp_dp 65535))
+             (bc i64 (if (!= (bit-and fl 32) 0) 1 0)))
+        (if (or (u> n 1472) (u< (len f) (+ 42 n))) (return 0))
+        ;; Dst MAC (broadcast or guest 52:54:00:12:34:56) and Src MAC (host 02:00:00:00:00:02)
+        (put-u8! f 0 (if (!= bc 0) 255 82)) (put-u8! f 1 (if (!= bc 0) 255 84))
+        (put-u8! f 2 (if (!= bc 0) 255 0))  (put-u8! f 3 (if (!= bc 0) 255 18))
+        (put-u8! f 4 (if (!= bc 0) 255 52)) (put-u8! f 5 (if (!= bc 0) 255 86))
+        (put-u8! f 6 2) (put-u8! f 7 0) (put-u8! f 8 0) (put-u8! f 9 0) (put-u8! f 10 0) (put-u8! f 11 2)
+        (put-u8! f 12 8) (put-u8! f 13 0)
+        ;; IPv4 header at f[14..34)
+        (let* ((i i64 14))
+          (while (< i 34) (put-u8! f i 0) (set! i (+ i 1))))
+        (let* ((iplen i64 (+ 28 n)) (ulen i64 (+ 8 n)))
+          (put-u8! f 14 69)
+          (put-u8! f 16 (shr iplen 8)) (put-u8! f 17 (bit-and iplen 255))
+          (put-u8! f 18 (shr ipid 8))  (put-u8! f 19 (bit-and ipid 255))
+          (put-u8! f 20 64) (put-u8! f 22 64) (put-u8! f 23 17)
+          ;; Host IP 10.0.2.2 -> Guest IP 10.0.2.15
+          (put-u8! f 26 10) (put-u8! f 27 0) (put-u8! f 28 2) (put-u8! f 29 2)
+          (put-u8! f 30 10) (put-u8! f 31 0) (put-u8! f 32 2) (put-u8! f 33 15)
+          (let* ((ics i64 (bit-and (bit-not (call-leaf wf_fold (call-leaf wf_sum f 14 20 0))) 65535)))
+            (put-u8! f 24 (shr ics 8)) (put-u8! f 25 (bit-and ics 255)))
+          ;; UDP header at f[34..42) + payload at f[42..42+n)
+          (put-u8! f 34 (shr sport 8)) (put-u8! f 35 (bit-and sport 255))
+          (put-u8! f 36 (shr dport 8)) (put-u8! f 37 (bit-and dport 255))
+          (put-u8! f 38 (shr ulen 8))  (put-u8! f 39 (bit-and ulen 255))
+          (put-u8! f 40 0) (put-u8! f 41 0)
+          (let* ((k i64 0))
+            (while (< k n) (put-u8! f (+ 42 k) (load-u8 pl k)) (set! k (+ k 1))))
+          (let* ((ps i64 (+ (+ (call-leaf wf_sum f 26 8 0) 17) ulen))
+                 (uc0 i64 (bit-and (bit-not (call-leaf wf_fold (call-leaf wf_sum f 34 ulen ps))) 65535))
+                 (uc i64 (if (= uc0 0) 65535 uc0)))
+            (put-u8! f 40 (shr uc 8)) (put-u8! f 41 (bit-and uc 255)))
+          (return (+ 42 n)))))
+
+    ;; Build 42-byte host->broadcast ARP request frame for 4-byte target IP tip into f.
+    (def wf_arp_frame_s ((f (slice u8 mut)) (tip (slice u8 mut))) -> i64
+      (if (or (< (len f) 42) (< (len tip) 4)) (return 0))
+      (put-u8! f 0 255) (put-u8! f 1 255) (put-u8! f 2 255)
+      (put-u8! f 3 255) (put-u8! f 4 255) (put-u8! f 5 255)
+      (put-u8! f 6 2) (put-u8! f 7 0) (put-u8! f 8 0) (put-u8! f 9 0) (put-u8! f 10 0) (put-u8! f 11 2)
+      (put-u8! f 12 8) (put-u8! f 13 6)
+      (put-u8! f 14 0) (put-u8! f 15 1) (put-u8! f 16 8) (put-u8! f 17 0)
+      (put-u8! f 18 6) (put-u8! f 19 4) (put-u8! f 20 0) (put-u8! f 21 1)
+      (put-u8! f 22 2) (put-u8! f 23 0) (put-u8! f 24 0) (put-u8! f 25 0) (put-u8! f 26 0) (put-u8! f 27 2)
+      (put-u8! f 28 10) (put-u8! f 29 0) (put-u8! f 30 2) (put-u8! f 31 2)
+      (put-u8! f 32 0) (put-u8! f 33 0) (put-u8! f 34 0) (put-u8! f 35 0) (put-u8! f 36 0) (put-u8! f 37 0)
+      (put-u8! f 38 (load-u8 tip 0)) (put-u8! f 39 (load-u8 tip 1))
+      (put-u8! f 40 (load-u8 tip 2)) (put-u8! f 41 (load-u8 tip 3))
+      (return 42))))
+
+;; Combined freestanding VirtIO-MMIO v2 + wire-frame leaf source list (19 leaves).
 (def xa-vnet-leaves-src ()
-  (append (xa-vnet-ring-src) (append (xa-vnet-mmio-src) (xa-vnet-op-src))))
+  (append (xa-vnet-ring-src)
+          (append (xa-vnet-mmio-src)
+                  (append (xa-vnet-op-src) (xa-vnet-wire-src)))))
 
 ;; Public exported ABI symbols of vmm-vnet-leaves.o.
 (def xa-vnet-exports ()
-  '("vnet_aln_reg_op" "vnet_aln_ring_op"))
+  '("vnet_aln_reg_op" "vnet_aln_ring_op" "vnet_aln_init_dev"
+    "vnet_aln_tx_hdr_ok" "wf_udp_frame_s" "wf_arp_frame_s"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits vmm-vnet-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-vnet (raw wrapper dump) !fs-rw
