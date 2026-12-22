@@ -474,7 +474,8 @@
                         (list (cg/c-cp-wait 0)))
                       (cg/c-sync 0))
                     (conv64-compute (u/u32-and (u/v-u32 "kt") (u/u32-lit 1)))
-                    (list (cg/c-sync 0))))))
+                    (list (cg/c-sync 0)))))
+              (cg/c-cp-wait 0))
             (conv-epilogue))))
       2))
 

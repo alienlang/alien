@@ -1,0 +1,213 @@
+;;; lib/ptx_emit_cabi_verify.aln -- Structural & multi-entry ISA verifier for C-ABI PTX modules.
+;;;
+;;; 100% pure (--caps none, zero lambda). Verifies emitted PTX modules for zero NUL, zero .local,
+;;; balanced braces, unique .visible .entry definitions with bodies, strict opcode allowlist,
+;;; defined branch targets, and unconditional ml.ptx_verify_o2 ISA checks.
+
+(module ptx_emit_cabi_verify
+  (import ml.ptx_verify_o2 :as o2)
+  (export verify-cabi-ptx)
+
+  ;; Sequences (ok . v) / (err . msg) bindings left to right, short-circuiting on first err.
+  (defmacro with-ok (bindings body)
+    (let ((go (lambda (self xs next)
+                (if (null xs) next
+                  (let* ((b (car xs)) (v (car b)) (e (cadr b)))
+                    (self self (cdr xs)
+                          `(let ((r# ,e)) (if (eq (car r#) 'err) r# (let ((,v (cdr r#))) ,next)))))))))
+      (go go (reverse bindings) body)))
+
+  ;; Wraps val in an ok pair.
+  (def- ok ((val any)) -> (pair sym any) (cons 'ok val))
+
+  ;; Wraps msg in an err pair.
+  (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
+
+  ;; Advances i past leading spaces and tabs.
+  (def- skip-ws-fwd ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte s i))) (if (or (fx= c 32) (fx= c 9) (fx= c 13)) (skip-ws-fwd s (fx+ i 1) n) i))))
+
+  ;; Moves j backward past trailing spaces and tabs.
+  (def- skip-ws-bwd ((s str) (a i64) (j i64)) -> i64
+    (if (fx<= j a) a
+      (let ((c (byte s (fx- j 1))))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 13)) (skip-ws-bwd s a (fx- j 1)) j))))
+
+  ;; Trims leading and trailing ASCII whitespace from s.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s)) (a (skip-ws-fwd s 0 n)) (b (skip-ws-bwd s a n)))
+      (if (fx>= a b) "" (sub s a b))))
+
+  ;; Returns index of first ASCII space, tab, dot, or semicolon at or after i.
+  (def- scan-tok-sep ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 46) (fx= c 59)) i (scan-tok-sep s (fx+ i 1) n)))))
+
+  ;; Returns index of first ASCII space, tab, or semicolon at or after i.
+  (def- scan-ws-semi ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte s i))) (if (or (fx= c 32) (fx= c 9) (fx= c 59)) i (scan-ws-semi s (fx+ i 1) n)))))
+
+  ;; Inserts list of string keys into a map for O(1) opcode validation.
+  (def- build-op-map ((xs (list str)) (m any)) -> any
+    (if (null xs) m (build-op-map (cdr xs) (put m (car xs) t))))
+
+  ;; Strict allowlist of legal PTX instruction opcode roots emitted by ptx_emit_cabi.
+  (def- cabi-valid-op-map () -> any
+    (let ((ops '("mov" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "abs" "neg"
+                 "and" "or" "xor" "not" "shl" "shr" "setp" "selp" "cvt" "cvta" "prmt" "dp4a"
+                 "popc" "clz" "testp" "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
+                 "ld" "st" "ldmatrix" "mma" "cp" "shfl" "vote" "redux" "red" "atom"
+                 "bar" "membar" "fence" "mbarrier" "elect" "tcgen05" "bra" "ret" "trap" "exit")))
+      (build-op-map ops (map))))
+
+  ;; Checks that every branch target in refs is present in defined label map lbls.
+  (def- verify-branch-targets ((refs (list str)) (lbls any)) -> (pair sym any)
+    (cond
+      ((null refs) (ok t))
+      ((not (has lbls (car refs))) (err (cat "undefined branch target in PTX: " (car refs))))
+      (t (verify-branch-targets (cdr refs) lbls))))
+
+  ;; Returns t iff byte b is a PTX identifier character ([A-Za-z0-9_$]).
+  (def- ptx-ident-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
+
+  ;; Returns t iff every byte of s[i..n) is a valid PTX identifier character.
+  (def- ptx-ident-all-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (ptx-ident-byte-p (byte s i))) nil) (t (ptx-ident-all-p s (fx+ i 1) n))))
+
+  ;; Validates one instruction line inside a kernel body and records branch targets.
+  (def- verify-ptx-inst ((ln str) (opm any) (lbls any) (refs (list str))) -> (pair sym any)
+    (let ((n (len ln)))
+      (cond
+        ((or (fx= n 0) (fx= (byte ln 0) 46) (and (fx>= n 2) (fx= (byte ln 0) 47) (fx= (byte ln 1) 47)))
+         (ok (cons lbls refs)))
+        ((fx= (byte ln (fx- n 1)) 58)
+         (let ((nm (trim-ws (sub ln 0 (fx- n 1)))))
+           (cond
+             ((or (fx= (len nm) 0) (not (ptx-ident-all-p nm 0 (len nm))))
+              (err (cat "invalid label in PTX: " ln)))
+             ((has lbls nm) (err (cat "duplicate label in PTX: " nm)))
+             (t (ok (cons (put lbls nm t) refs))))))
+        (t
+         (let* ((s0 (if (fx= (byte ln 0) 64) (trim-ws (sub ln (scan-ws-semi ln 0 n) n)) ln))
+                (m (len s0)))
+           (cond
+             ((or (fx= m 0) (not (fx= (byte s0 (fx- m 1)) 59)))
+              (err (cat "malformed PTX instruction (missing ';'): " ln)))
+             (t
+              (let ((root (sub s0 0 (scan-tok-sep s0 0 m))))
+                (cond
+                  ((not (has opm root)) (err (cat "illegal PTX opcode root: " root " in: " ln)))
+                  ((equal root "bra")
+                   (let* ((sp (scan-ws-semi s0 0 m))
+                          (tgt (trim-ws (sub s0 sp (fx- m 1)))))
+                     (if (fx= (len tgt) 0)
+                       (err (cat "missing branch target: " ln))
+                       (ok (cons lbls (cons tgt refs))))))
+                  (t (ok (cons lbls refs))))))))))))
+
+  ;; Returns t iff string s contains a NUL byte at index >= i.
+  (def- has-nul-byte ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-byte s (fx+ i 1) n))))
+
+  ;; Returns t iff PTX contains any .local state-space directive or opcode modifier.
+  (def- has-local-dir ((ptx str) (pos i64) (n i64)) -> bool
+    (let ((idx (string-find ptx ".local" pos)))
+      (if (fx< idx 0)
+        nil
+        (let* ((end (fx+ idx 6))
+               (next-ok (or (fx>= end n) (not (ptx-ident-byte-p (byte ptx end))))))
+          (if next-ok t (has-local-dir ptx end n))))))
+
+  ;; Scans identifier prefix of s starting at index i.
+  (def- extract-entry-name-loop ((s str) (i i64) (n i64)) -> str
+    (if (or (fx>= i n) (not (ptx-ident-byte-p (byte s i))))
+      (sub s 0 i)
+      (extract-entry-name-loop s (fx+ i 1) n)))
+
+  ;; Returns the entry name if trimmed line ln starts with '.visible' <ws>+ '.entry' <ws>+ <name>, else "".
+  (def- parse-visible-entry ((ln str)) -> str
+    (let ((n (len ln)))
+      (if (or (fx< n 15) (not (equal (sub ln 0 8) ".visible")) (fx> (byte ln 8) 32))
+        ""
+        (let ((r1 (trim-ws (sub ln 8 n))))
+          (if (or (fx< (len r1) 7) (not (equal (sub r1 0 6) ".entry")) (fx> (byte r1 6) 32))
+            ""
+            (let ((r2 (trim-ws (sub r1 6 (len r1)))))
+              (extract-entry-name-loop r2 0 (len r2))))))))
+
+  ;; Skips leading ASCII whitespace in s[pos..n) in O(1) slice-free steps.
+  (def- skip-ws ((s str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (fx<= (byte s pos) 32)) (skip-ws s (fx+ pos 1) n) pos))
+
+  ;; Validates every semicolon-separated statement on a body line ln in O(len(ln)) time.
+  (def- verify-ptx-line-stmts ((ln str) (pos i64) (n i64) (opm any) (lbls any) (refs (list str))) -> (pair sym any)
+    (let ((p (skip-ws ln pos n)))
+      (if (fx>= p n)
+        (ok (cons lbls refs))
+        (let ((semi (string-find ln ";" p)))
+          (if (fx< semi 0)
+            (verify-ptx-inst (trim-ws (sub ln p n)) opm lbls refs)
+            (let ((stmt (trim-ws (sub ln p (fx+ semi 1)))))
+              (with-ok ((r (verify-ptx-inst stmt opm lbls refs)))
+                (verify-ptx-line-stmts ln (fx+ semi 1) n opm (car r) (cdr r)))))))))
+
+  ;; Scans all lines of PTX checking balanced braces, unique entries with bodies, opcodes, and branch targets.
+  (def- verify-ptx-lines ((ptx str) (pos i64) (n i64) (depth i64) (entries i64)
+                          (pending bool) (seen any) (opm any) (lbls any) (refs (list str))) -> (pair sym any)
+    (if (fx>= pos n)
+      (cond
+        ((not (fx= depth 0)) (err "unbalanced braces in emitted PTX"))
+        (pending (err "entry declaration without body in emitted PTX"))
+        ((fx<= entries 0) (err "no .visible .entry declarations in emitted PTX"))
+        (t (ok entries)))
+      (let* ((nl (string-find ptx "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (ln (trim-ws (sub ptx pos end))))
+        (cond
+          ((equal ln "{")
+           (if (and (fx= depth 0) (not pending))
+             (err "unexpected '{' without preceding .visible .entry")
+             (verify-ptx-lines ptx nxt n (fx+ depth 1) entries (if (fx= depth 0) nil pending) seen opm
+                               (if (fx= depth 0) (map) lbls) (if (fx= depth 0) nil refs))))
+          ((equal ln "}")
+           (cond
+             ((fx<= depth 0) (err "negative brace depth in emitted PTX"))
+             ((fx= depth 1)
+              (with-ok ((_ (verify-branch-targets refs lbls)))
+                (verify-ptx-lines ptx nxt n 0 entries nil seen opm (map) nil)))
+             (t
+              (verify-ptx-lines ptx nxt n (fx- depth 1) entries pending seen opm lbls refs))))
+          ((fx> depth 0)
+           (with-ok ((r (verify-ptx-line-stmts ln 0 (len ln) opm lbls refs)))
+             (verify-ptx-lines ptx nxt n depth entries pending seen opm (car r) (cdr r))))
+          ((or (fx>= (string-find ln "{" 0) 0) (fx>= (string-find ln "}" 0) 0))
+           (err (cat "unexpected inline brace at module scope: " ln)))
+          ((and (fx>= (len ln) 8) (equal (sub ln 0 8) ".visible"))
+           (let ((ename (parse-visible-entry ln)))
+             (cond
+               ((fx= (len ename) 0) (err (cat "malformed .visible .entry declaration: " ln)))
+               ((fx>= (string-find ln ";" 0) 0) (err (cat "entry forward declaration without body: " ln)))
+               (pending (err (cat "entry declaration without body before: " ename)))
+               ((map-has seen ename) (err (cat "duplicate .visible .entry name: " ename)))
+               (t (verify-ptx-lines ptx nxt n depth (fx+ entries 1) t (map-put seen ename t) opm lbls refs)))))
+          ((and pending (fx> (len ln) 0) (fx= (byte ln (fx- (len ln) 1)) 59))
+           (err (cat "entry forward declaration terminated by ';': " ln)))
+          (t
+           (verify-ptx-lines ptx nxt n depth entries pending seen opm lbls refs))))))
+
+  ;; Verifies a lowered C-ABI PTX module (zero NUL, comment-stripped zero .local, unique entries with bodies, balanced braces, valid uncommented header, strict per-entry opcode & branch target checks, and unconditional per-entry Oracle 2 ISA + TMEM + pipelined async ordering verification).
+  (def verify-cabi-ptx ((ptx str)) -> (pair sym any)
+    (if (has-nul-byte ptx 0 (len ptx))
+      (err "NUL byte in emitted PTX")
+      (with-ok ((clean (o2/strip-ptx-comments ptx)))
+        (if (has-local-dir clean 0 (len clean))
+          (err "forbidden .local storage or access in emitted PTX")
+          (with-ok ((ents (verify-ptx-lines clean 0 (len clean) 0 0 nil (map) (cabi-valid-op-map) (map) nil))
+                    (_ (o2/verify-lowered-ptx-cabi clean)))
+            (ok ents)))))))

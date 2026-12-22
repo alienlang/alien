@@ -577,6 +577,7 @@
                     (qk-tile-stmts hd kvm 1)
                     (softmax-pv-stmts hd kvm)
                     (list (cg/c-sync 0)))))
+              (cg/c-cp-wait 0)
               (cg/c-let "ews" 'u64 (cg/c-ld 'u64 'shared shdr))
               (cg/c-let "esem" 'u64 (cg/c-ld 'u64 'shared (u/u32-add shdr (u/u32-lit 8))))
               (cg/c-let "eout" 'u64 (cg/c-ld 'u64 'shared (u/u32-add shdr (u/u32-lit 16))))

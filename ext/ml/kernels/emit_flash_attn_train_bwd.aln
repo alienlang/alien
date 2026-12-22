@@ -452,7 +452,8 @@
                                                            (c/u-sub (c/u-add (c/vu "q0") (c/vu "nq")) (c/u32 1)))))))
                     (tbwd-dkv-phase-stmts d bm)
                     (tbwd-dq-phase-stmts d bm)
-                    (list (cg/c-set "buf" 'u32 (c/u-xor (c/vu "buf") (c/u32 1))))))))
+                    (list (cg/c-set "buf" 'u32 (c/u-xor (c/vu "buf") (c/u32 1)))))))
+              (cg/c-cp-wait 0))
             (c/unroll-stmts 0 d8 1
               (lambda ((n i64)) -> (list any)
                 (c/unroll-stmts 0 2 1

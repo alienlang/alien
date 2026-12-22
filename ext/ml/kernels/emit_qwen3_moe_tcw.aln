@@ -193,6 +193,7 @@
                         (cg/c-set "su0" 'f32 (u/v-f32 "nu0f")) (cg/c-set "su1" 'f32 (u/v-f32 "nu1f")))
                   nil)
                 (cg/c-sync 0)))
+            (cg/c-cp-wait 0)
             (cg/c-if (u/v-bool "ok") (tcw-gu-epilogue) nil))))
       2))
 
@@ -322,7 +323,8 @@
                         (cg/c-set "x00" 'f32 (u/v-f32 "n00f")) (cg/c-set "x01" 'f32 (u/v-f32 "n01f"))
                         (cg/c-set "x10" 'f32 (u/v-f32 "n10f")) (cg/c-set "x11" 'f32 (u/v-f32 "n11f")))
                   nil)
-                (cg/c-sync 0))))
+                (cg/c-sync 0)))
+            (cg/c-cp-wait 0))
           (tcw-dn-epilogue)))
       3))
 
