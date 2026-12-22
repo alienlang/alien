@@ -68,56 +68,60 @@
           (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p (if (fx> end mx) end mx)))
         (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p mx)))))
 
-;; Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` using scratch x16/x17/d30.
+;; Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` in O(arity) using scratch x16/x17/d30.
 (def- xa-be-a64-emit-ext-stack-args-loop (cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
-  (if (null cls-list)
-    st
-    (let* ((e (car cls-list)) (idx (nth 0 e)) (cls (nth 1 e)) (off (nth 2 e)) (sz (nth 3 e)))
-      (if (not (equal cls "stack"))
-        (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
-        (let* ((op (nth idx cargs))
-               (fty (nth idx arg-tys))
-               (var-p (and apple-p (fx> nfixed 0) (fx>= idx nfixed)))
-               (st1 (cond
-                      ((equal fty "f64")
-                       (->> st
-                         (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
-                         (xa-be-a64-emit-store-off 'd 30 31 off 17)))
-                      ((equal fty "f32")
-                       (if var-p
-                         (->> st
-                           (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
-                           (xa-be-a64-e3 'fcvt-ds 30 30)
-                           (xa-be-a64-emit-store-off 'd 30 31 off 17))
-                         (->> st
-                           (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
-                           (xa-be-a64-emit-store-off 's 30 31 off 17))))
-                      (t
-                       (let ((wk (cond ((not apple-p) 'x) ((fx= sz 1) 'b) ((fx= sz 4) 'w) (t 'x))))
-                         (->> st
-                           (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
-                           (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
-          (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) cargs arg-tys apple-p nfixed loc-map vmap fr data-map st1))))))
+  (cond
+    ((and (null cls-list) (null cargs) (null arg-tys)) st)
+    ((or (null cls-list) (null cargs) (null arg-tys))
+     (error "a64 call.ext stack-arg helper list length mismatch"))
+    (t
+     (let* ((e (car cls-list)) (idx (nth 0 e)) (cls (nth 1 e)) (off (nth 2 e)) (sz (nth 3 e))
+            (op (car cargs)) (fty (car arg-tys)))
+       (if (not (equal cls "stack"))
+         (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) (cdr cargs) (cdr arg-tys) apple-p nfixed loc-map vmap fr data-map st)
+         (let* ((var-p (and apple-p (fx> nfixed 0) (fx>= idx nfixed)))
+                (st1 (cond
+                       ((equal fty "f64")
+                        (->> st
+                          (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
+                          (xa-be-a64-emit-store-off 'd 30 31 off 17)))
+                       ((equal fty "f32")
+                        (if var-p
+                          (->> st
+                            (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
+                            (xa-be-a64-e3 'fcvt-ds 30 30)
+                            (xa-be-a64-emit-store-off 'd 30 31 off 17))
+                          (->> st
+                            (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
+                            (xa-be-a64-emit-store-off 's 30 31 off 17))))
+                       (t
+                        (let ((wk (cond ((not apple-p) 'x) ((fx= sz 1) 'b) ((fx= sz 4) 'w) (t 'x))))
+                          (->> st
+                            (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
+                            (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
+           (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) (cdr cargs) (cdr arg-tys) apple-p nfixed loc-map vmap fr data-map st1)))))))
 
-;; Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads.
+;; Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads in O(arity).
 (def- xa-be-a64-ext-reg-pairs-loop (cls-list cargs vmap loc-map reg-pairs imm-regs)
-  (if (null cls-list)
-    (cons (reverse reg-pairs) (reverse imm-regs))
-    (let* ((e (car cls-list)) (idx (nth 0 e)) (cls (nth 1 e)) (slot (nth 2 e)))
-      (cond
-        ((or (equal cls "gpr") (equal cls "fpr"))
-         (let* ((op (nth idx cargs))
-                (tag (xa-air-v-op-tag op))
-                (dst-reg (if (equal cls "fpr")
-                           (nth slot '("d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"))
-                           (nth slot '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")))))
-           (if (eq tag 'var)
-             (let ((loc0 (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))))
-               (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map
-                 (cons (cons dst-reg loc0) reg-pairs) imm-regs))
-             (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map
-               reg-pairs (cons (cons dst-reg op) imm-regs)))))
-        (t (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map reg-pairs imm-regs))))))
+  (cond
+    ((and (null cls-list) (null cargs)) (cons (reverse reg-pairs) (reverse imm-regs)))
+    ((or (null cls-list) (null cargs))
+     (error "a64 call.ext reg-arg helper list length mismatch"))
+    (t
+     (let* ((e (car cls-list)) (cls (nth 1 e)) (slot (nth 2 e)) (op (car cargs)))
+       (cond
+         ((or (equal cls "gpr") (equal cls "fpr"))
+          (let* ((tag (xa-air-v-op-tag op))
+                 (dst-reg (if (equal cls "fpr")
+                            (nth slot '("d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"))
+                            (nth slot '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")))))
+            (if (eq tag 'var)
+              (let ((loc0 (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))))
+                (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map
+                  (cons (cons dst-reg loc0) reg-pairs) imm-regs))
+              (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map
+                reg-pairs (cons (cons dst-reg op) imm-regs)))))
+         (t (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map reg-pairs imm-regs)))))))
 
 ;; Load register-classified C-ABI arguments into `x0..x7` / `d0..d7` via parallel copy.
 (def- xa-be-a64-emit-ext-reg-args (cls-list cargs loc-map vmap fr data-map st)
@@ -131,13 +135,16 @@
         (xa-be-a64-emit-parcopy-movs movs fr)
         (xa-be-a64-load-imm-call-args imm-regs loc-map vmap fr data-map)))))
 
-;; Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..16 Linux/Apple stack args and one combined 16B-aligned frame.
+;; Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..64 Linux/Apple stack args and one combined 16B-aligned frame.
 ;; Never touches x18; `call.ext.raw` performs zero x28/x27/x26/TC[70056] access.
 (def xa-be-a64-emit-call-ext (raw-p dsts args loc-map vmap fr valtbl data-map cmod-c tgt-desc st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
          (cargs (cddr args))
          (argc (xa-list-len cargs))
+         (_ac (if (fx> argc 64)
+                (error (cat (if raw-p "a64 call.ext.raw exceeds 64-parameter FFI limit: " "a64 call.ext exceeds 64-parameter FFI limit: ") c-name))
+                t))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
          (ffi (if (null cmod-c) nil (xa-cmod-ffi cmod-c)))
          (exts (if (pairp ffi) (car ffi) nil))
