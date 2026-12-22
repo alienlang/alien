@@ -2645,9 +2645,9 @@ Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numeri
   [`ml_mobile_host_native`](ml_mobile_host_native.aln) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
   packing, unified hex codec, handle-table ABA, admission-ledger/options/slab-align/pool-init helpers, sysfs path
   formatting, `cpu_set_t` extraction, and O(n) big-core tier selection),
-  and [`ml_mobile_metal_native`](ml_mobile_metal_native.aln) (`metal_e3_native.o` portable early-stop
-  strcmp/stats/footprint/argmax and `metal_apple_e3_native.o` Apple math/kernel probe tables, verifiers, 33 probe
-  packets, view resolvers, 14-opcode STEP decoder, and logits builder).
+  and [`ml_mobile_metal_native`](ml_mobile_metal_native.aln) (`metal_e3_native.o` portable stats/footprint/argmax and
+  `metal_apple_e3_native.o` Apple math/kernel probe tables, verifiers, 33 probe packets, view resolvers,
+  14-opcode STEP decoder, argmax/post-step/op-meta host helpers, and logits builder).
 
 Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer/speech/vision suites, build audits, and Lean 4 verification gate.
 

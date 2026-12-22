@@ -85,6 +85,8 @@
 (extern-c c-e4-pool-cfg "ampk_pool_e4_init_cfg"
   ((mem i64) (et i64) (sb i64) (ac i64) (out c-ptr) (olen i64)) -> i64)
 (extern-c c-e4-samp-bits "ampk_ffi_e4_sampling_bits" ((in c-ptr) (ilen i64) (out c-ptr) (olen i64)) -> i64)
+(extern-c c-e5-tok-slice "ampk_ffi_e5_tok_slice"
+  ((buf c-ptr) (blen i64) (a i64) (b i64) (c i64) (mode i64)) -> i64)
 
 ;; AMPK status codes (ext/ml_mobile/ampk.h) and header-pinned constants (verified by test_runtime.aln).
 (def- err-ok () -> i64 0)
@@ -287,6 +289,44 @@
                        (progn (print-err "[FAIL] dotprod tier reported supported with features=0") nil))
                       (t t))))))))))))
 
+;; Compare n raw bytes at pointers a and b for bit-exact equality.
+(def- bytes-eq-ptr ((a int) (b int) (i i64) (n i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq-ptr a b (fx+ i 1) n))
+    (t nil)))
+
+;; Verify READY-state ampk_decode and ampk_sample with NULL out_token each reject with AMPK_ERR_ARG
+;; without mutating committed_pos or any single logit bit (verified independently after each call).
+(def- check-ready-null-decode ((m int) (ids int) (sp int) (v-p int) (err int)) -> bool (!io !ffi)
+  (if (not (fx= (c-prefill m ids 2 err) (err-ok)))
+    (progn (print-err "[FAIL] READY null-decode setup prefill failed") nil)
+    (let* ((lp0 (c-logits m v-p))
+           (v0 (ffi-read-i32 v-p 0))
+           (nb (fx* v0 4))
+           (snap (if (and (not (= lp0 0)) (fx> v0 0)) (fc/xalloc nb) 0)))
+      (if (= snap 0)
+        (progn (print-err "[FAIL] READY null-decode snapshot OOM or empty logits") nil)
+        (progn
+          (ffi-memcpy snap lp0 nb)
+          (let* ((rc-dec (c-decode m sp (ffi-null-ptr) err))
+                 (lp1 (c-logits m v-p))
+                 (v1 (ffi-read-i32 v-p 0))
+                 (eq1 (and (not (= lp1 0)) (fx= v1 v0) (bytes-eq-ptr snap lp1 0 nb)))
+                 (rc-smp (c-sample m sp (ffi-null-ptr) err))
+                 (lp2 (c-logits m v-p))
+                 (v2 (ffi-read-i32 v-p 0))
+                 (eq2 (and (not (= lp2 0)) (fx= v2 v0) (bytes-eq-ptr snap lp2 0 nb)))
+                 ;; committed_pos must still be 2: reset(3) fails with ARG while reset(2) succeeds.
+                 (rc-r3 (c-reset m 3 err))
+                 (rc-r2 (c-reset m 2 err)))
+            (fc/xfree snap)
+            (if (and (fx= rc-dec (err-arg)) eq1 (fx= rc-smp (err-arg)) eq2
+                     (fx= rc-r3 (err-arg)) (fx= rc-r2 (err-ok)))
+              t
+              (progn (print-err "[FAIL] READY null out_token decode/sample mutated state or returned wrong rc")
+                     nil))))))))
+
 ;; Verify invalid-option opens, EMPTY/NO_LOGITS state errors, exact-size tokenize, and unsupported modality stubs.
 (def- check-open-and-stubs ((good-path str) (raw int) (fsz i64) (sc int) (rd int) (opts int) (out-m int)
                             (err int) (sp int)) -> bool (!io !ffi)
@@ -364,6 +404,7 @@
                                                (not (fx= (c-vad-reset m err) (err-unsupported)))
                                                (not (fx= (c-image-embed m (ffi-null-ptr) 0 0 0 0 (ffi-null-ptr) (ffi-null-ptr) err) (err-unsupported))))
                                            (progn (print-err "[FAIL] unsupported modality stub did not return UNSUPPORTED") nil))
+                                          ((not (check-ready-null-decode m ids2 sp v-p err)) nil)
                                           (t t))))
                                   (fc/close-model m)
                                   st-ok))))))))))))))
@@ -1124,6 +1165,41 @@
                                           "e4 sampling_bits"))))
           (fc/xfree out) (fc/xfree opts) (fc/xfree io) (fc/xfree tab) k5)))))
 
+;; Direct Wave E5 leaf tests for ampk_ffi_e5_tok_slice modes 0..2 (positive, boundary, short-slice -1, overflow).
+(def- check-e5-host-leaves () -> bool (!io !ffi)
+  (let ((buf (fc/xalloc 32)))
+    (if (= buf 0)
+      (e3-check-step nil "e5 alloc failed")
+      (let* ((_ (write-cstr buf "ABC"))
+             (ts0 (and (fx= (c-e5-tok-slice buf 3 0 0 0 0) 3)
+                       (fx= (c-e5-tok-slice buf 3 0 1 0 0) 65)
+                       (fx= (c-e5-tok-slice buf 3 2 1 0 0) 67)
+                       (fx= (c-e5-tok-slice buf 3 -1 1 0 0) -1)
+                       (fx= (c-e5-tok-slice buf 3 3 1 0 0) -1)
+                       (fx= (c-e5-tok-slice buf 3 0 0 1 0) -1)
+                       (fx= (c-e5-tok-slice buf 0 0 0 0 0) 0)
+                       (fx= (c-e5-tok-slice buf 0 0 1 0 0) -1)
+                       (fx= (c-e5-tok-slice buf 2147483648 0 0 0 0) -1)
+                       (fx= (c-e5-tok-slice buf 3 0 0 0 3) -1)))
+             (_ (ffi-write-i32 buf 0 1065353216)) (_ (ffi-write-i32 buf 4 -1090519040))
+             (ts1 (and ts0 (fx= (c-e5-tok-slice buf 8 0 2 0 1) 1065353216)
+                       (fx= (c-e5-tok-slice buf 8 1 2 0 1) 3204448256)
+                       (fx= (c-e5-tok-slice buf 7 1 2 0 1) -1)
+                       (fx= (c-e5-tok-slice buf 8 -1 2 0 1) -1)
+                       (fx= (c-e5-tok-slice buf 8 2 2 0 1) -1)
+                       (fx= (c-e5-tok-slice buf 8 0 0 0 1) -1)
+                       (fx= (c-e5-tok-slice buf 8 0 536870913 0 1) -1)))
+             (ts2 (and ts1 (fx= (c-e5-tok-slice buf 1 16 8 1 2) 768)
+                       (fx= (c-e5-tok-slice buf 0 16 8 1 2) -1)
+                       (fx= (c-e5-tok-slice buf 1 4096 4096 1 2) 100663296)
+                       (fx= (c-e5-tok-slice buf 1 4097 1 1 2) -1)
+                       (fx= (c-e5-tok-slice buf 384 16 8 0 2) 384)
+                       (fx= (c-e5-tok-slice buf 383 16 8 0 2) -1)
+                       (fx= (c-e5-tok-slice buf 385 16 8 0 2) -1)
+                       (fx= (c-e5-tok-slice buf 50331648 4096 4096 0 2) 50331648)))
+             (ok (e3-check-step ts2 "e5 tok_slice")))
+        (fc/xfree buf) ok))))
+
 (def- check-e3-host-leaves () -> bool (!io !ffi)
   (let* ((buf (fc/xalloc 128)) (dst (fc/xalloc 64)) (cpus (fc/xalloc 512))
          (freqs (fc/xalloc 1024)) (mask (fc/xalloc 128))
@@ -1177,7 +1253,7 @@
                (ok-t2 (and ok-tu (e3-check-step (and (fx= (c-e3-select-tiers cpus 512 freqs 1024 mask 128) 1)
                                                      (= (ffi-read-u64 mask 0) 65535))
                                                 "select_big_tiers n=128")))
-               (ok-all (and ok-t2 (check-e3-slot-and-err) (check-e4-open-pool-ffi))))
+               (ok-all (and ok-t2 (check-e3-slot-and-err) (check-e4-open-pool-ffi) (check-e5-host-leaves))))
           (fc/xfree sfx) (fc/xfree hx2) (fc/xfree hx1) (fc/xfree mask)
           (fc/xfree freqs) (fc/xfree cpus) (fc/xfree dst) (fc/xfree buf)
           ok-all)))))

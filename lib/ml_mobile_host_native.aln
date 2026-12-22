@@ -1,7 +1,7 @@
-;;; lib/ml_mobile_host_native.aln -- Wave E3 Freestanding Typed Alien-S leaves for ampk_ffi.c and
-;;; ampk_pool.c. Compiled via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir
-;;; --visibility hidden into host_e3_native.o: 0 call-leaf frames, 0 OOB traps, 0 relocs, 0 UND,
-;;; 0 data/rodata/bss, 0 FP/SIMD/SVE across all 7 native targets.
+;;; lib/ml_mobile_host_native.aln -- Wave E3/E4/E5 Freestanding Typed Alien-S leaves for ampk_ffi.c,
+;;; ampk_pool.c, and ampk_open.c. Compiled via ext/ml/kernels/build_fs_leaf_obj.aln with
+;;; --strict-unpriv --verify-ir --visibility hidden into host_e3_native.o: 0 call-leaf frames,
+;;; 0 OOB traps, 0 relocs, 0 UND, 0 data/rodata/bss, 0 FP/SIMD/SVE across all 7 native targets.
 ;;; Every struct size, field offset, and constant is pinned by _Static_assert in ext/ml_mobile/.
 
 ;; FFI leaves: compact unified hex codec and ABA-safe handle table (f32->f64 lives in ampk_ffi_e4_sampling_bits).
@@ -281,6 +281,36 @@
           (set! k (+ k 1))))
       (return 1))))
 
+;; Wave E5 host FFI slice-bounds leaf (atom-safe, 0 OOB traps, 0 FP/SIMD).
+(def- xa-mlm-host-e5 ()
+  '(;; FFI bounds-checked token/f32-bits/image-dim slice query (0 OOB traps, 0 FP/SIMD):
+    ;; mode 0 = ffi_token_query(buf=tok_bytes, a=idx, b=want_byte, c=rc): len (b==0) or byte (b!=0), else -1.
+    ;; mode 1 = bounds-checked u32 load (ffi_read_f32_bits & ampk_ffi_tok_out): buf[4*a..4*a+4) for 0<=a<b, else -1.
+    ;; mode 2 = ffi_image_embed dim/len check (a=w, b=h, c=is_hex): returns 6*w*h (hex) or 3*w*h (raw), else -1.
+    (def ampk_ffi_e5_tok_slice ((buf (slice u8)) (a i64) (b i64) (c i64) (mode i64)) -> i64
+      (let ((bn i64 (len buf)))
+        (if (= mode 0)
+          (progn
+            (if (or (!= c 0) (< bn 0) (> bn 2147483647)) (return -1))
+            (if (= b 0) (return bn))
+            (if (or (< a 0) (>= a bn)) (return -1))
+            (return (at buf a))))
+        (if (= mode 1)
+          (progn
+            (if (or (<= b 0) (> b 536870912) (< a 0) (>= a b)) (return -1))
+            (let ((off i64 (shl a 2)))
+              (if (or (< off 0) (> (+ off 4) bn)) (return -1))
+              (return (load-u32 buf off)))))
+        (if (= mode 2)
+          (progn
+            (if (or (< a 1) (> a 4096) (< b 1) (> b 4096)) (return -1))
+            (let ((px i64 (* a b)))
+              (if (!= c 0)
+                (return (if (> bn 0) (* 6 px) -1))
+                (let ((need i64 (* 3 px)))
+                  (return (if (= bn need) need -1)))))))
+        (return -1)))))
+
 ;; Combined freestanding Typed Alien-S source compiled via build_fs_leaf_obj.aln into host_e3_native.o.
 (def xa-mlm-host-e3-src ()
-  (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open)))
+  (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open) (xa-mlm-host-e5)))

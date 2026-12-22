@@ -86,7 +86,9 @@ _Static_assert(sizeof(void *) == 8u && sizeof(open_fit_state) == 48u &&
                sizeof(((ampk_open_opts *)0)->disable_avail_check) == 4u &&
                sizeof(((ampk_open_opts *)0)->metal_profile_policy) == 4u &&
                AMPK_BACKEND_METAL_REQUIRED == 3 && AMPK_METAL_POLICY_STRICT_ONLY == 1 &&
-               AMPK_MARGIN_FLOOR == 33554432ull, "open_native & ml_mobile_host_native LP64 ABI pin");
+               AMPK_SEC_TENSORS == 2u && AMPK_SEC_PLAN == 4u && AMPK_SEC_MEMPLAN == 5u &&
+               AMPK_SEC_TOKENIZER == 6u && AMPK_MARGIN_FLOOR == 33554432ull,
+               "open_native & ml_mobile_host_native LP64 ABI pin");
 
 /* Portable Step 4 fit leaf (open_native_fits.o; only member retained by Apple -dead_strip builds). */
 AMPK_INTERNAL int64_t ampk_open_ledger_fits(const void *bi, int64_t bi_len, const void *st, int64_t st_len,
@@ -107,15 +109,14 @@ static uint64_t g_reserved_tots[4] = {0u, 0u, 0u, 0u}; /* [0]=res, [1]=res_cg, [
 static ampk_avail_hook_fn g_avail_hook = NULL, g_cg_hook = NULL;
 static void *g_avail_ctx = NULL, *g_cg_ctx = NULL;
 
-AMPK_ALWAYS_INLINE void set_hook_locked(ampk_avail_hook_fn *dst_fn, void **dst_ctx, ampk_avail_hook_fn fn, void *ctx) {
+AMPK_ALWAYS_INLINE void set_hook_locked(ampk_avail_hook_fn *dst_fn, void **dst_ctx,
+                                        ampk_avail_hook_fn fn, void *ctx) {
     pthread_mutex_lock(&g_ledger_mu);
-    *dst_fn = fn;
-    *dst_ctx = ctx;
+    *dst_fn = fn; *dst_ctx = ctx;
     pthread_mutex_unlock(&g_ledger_mu);
 }
 
 void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *ctx) { set_hook_locked(&g_avail_hook, &g_avail_ctx, fn, ctx); }
-
 void ampk_test_set_cgroup_hook(ampk_avail_hook_fn fn, void *ctx) { set_hook_locked(&g_cg_hook, &g_cg_ctx, fn, ctx); }
 
 uint32_t ampk_test_model_stack_bytes(const ampk_model *m) {
@@ -158,11 +159,11 @@ AMPK_ALWAYS_INLINE int parse_cgroup2_mount_line(const char *line, size_t llen,
 
 /* Stream a mountinfo file descriptor line-by-line (unbounded file size, preserving lines across 4 KiB
  * read() boundaries) to locate the cgroup2 mount point and mount root (fields 4 and 5). */
-AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
+AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap,
+                                                  char *root_out, size_t root_cap) {
     if (fd < 0 || !mnt_out || mnt_cap == 0u || !root_out || root_cap == 0u) return 0;
     char rbuf[4096], line[4096];
-    size_t llen = 0u;
-    int overflow = 0;
+    size_t llen = 0u; int overflow = 0;
     for (;;) {
         ssize_t n = read(fd, rbuf, sizeof(rbuf));
         if (n < 0) { if (errno == EINTR) continue; return 0; }
@@ -170,15 +171,12 @@ AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t 
             if (i < n && rbuf[i] != '\n') {
                 if (llen + 1u < sizeof(line)) line[llen++] = rbuf[i];
                 else overflow = 1;
-                continue;
-            }
-            if (i < n || n == 0) {
+            } else if (i < n || n == 0) {
                 if (!overflow && llen > 0u) {
                     line[llen] = '\0';
                     if (parse_cgroup2_mount_line(line, llen, mnt_out, mnt_cap, root_out, root_cap)) return 1;
                 }
-                llen = 0u;
-                overflow = 0;
+                llen = 0u; overflow = 0;
             }
         }
         if (n == 0) return 0;
@@ -193,16 +191,11 @@ static ssize_t read_small_sysfile(const char *path, char *buf, size_t cap) {
     size_t got = 0u;
     while (got + 1u < cap) {
         ssize_t n = read(fd, buf + got, cap - 1u - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
+        if (n < 0) { if (errno == EINTR) continue; close(fd); return -1; }
         if (n == 0) break;
         got += (size_t)n;
     }
-    close(fd);
-    buf[got] = '\0';
+    close(fd); buf[got] = '\0';
     return (ssize_t)got;
 }
 
@@ -226,11 +219,9 @@ AMPK_ALWAYS_INLINE int read_cg_u64(char *path, size_t cur_len, const char *sfx, 
 
 /* Invoke a test memory hook when installed; returns 1 if valid, 0 otherwise. */
 AMPK_ALWAYS_INLINE int invoke_mem_hook(ampk_avail_hook_fn fn, void *ctx, uint64_t *out_bytes) {
-    int valid = 0;
-    uint64_t v = fn(ctx, &valid);
-    if (!valid) return 0;
-    *out_bytes = v;
-    return 1;
+    int valid = 0; uint64_t v = fn(ctx, &valid);
+    if (valid) *out_bytes = v;
+    return valid != 0;
 }
 
 /* Host available memory (Section 7.3 step 4): os_proc_available_memory on physical iOS (unless
@@ -240,25 +231,18 @@ static int probe_available_memory(uint64_t *out_bytes) {
 #if defined(__linux__)
     char buf[4096];
     ssize_t n = read_small_sysfile("/proc/meminfo", buf, sizeof(buf));
-    if (n <= 0) return 0;
-    return (int)ampk_open_parse_meminfo(buf, (int64_t)n, out_bytes, 8);
+    return n > 0 && ampk_open_parse_meminfo(buf, (int64_t)n, out_bytes, 8);
 #elif defined(__APPLE__)
 #if defined(AMPK_PHYSICAL_IOS)
-    if (!is_ios_app_on_mac()) {
-        *out_bytes = (uint64_t)os_proc_available_memory();
-        return 1;
-    }
+    if (!is_ios_app_on_mac()) { *out_bytes = (uint64_t)os_proc_available_memory(); return 1; }
 #endif
-    vm_size_t page_sz = 0;
-    host_page_size(mach_host_self(), &page_sz);
-    vm_statistics64_data_t st;
-    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    vm_size_t page_sz = 0; host_page_size(mach_host_self(), &page_sz);
+    vm_statistics64_data_t st; mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&st, &cnt) != KERN_SUCCESS) return 0;
     *out_bytes = ((uint64_t)st.free_count + (uint64_t)st.inactive_count) * (uint64_t)page_sz;
     return 1;
 #else
-    (void)out_bytes;
-    return 0;
+    (void)out_bytes; return 0;
 #endif
 }
 
@@ -268,27 +252,21 @@ static int probe_available_memory(uint64_t *out_bytes) {
 static int probe_cgroup_headroom(uint64_t *out_bytes) {
     if (g_cg_hook) return invoke_mem_hook(g_cg_hook, g_cg_ctx, out_bytes);
 #if defined(__linux__)
-    char cg[4096];
+    char cg[4096], dir[4096], mroot[4096];
     ssize_t cg_n = read_small_sysfile("/proc/self/cgroup", cg, sizeof(cg));
     if (cg_n <= 0) return 0;
-    if ((size_t)cg_n + 1u >= sizeof(cg)) { *out_bytes = 0u; return 1; }
+    if ((size_t)cg_n >= sizeof(cg) - 1u) { *out_bytes = 0u; return 1; }
     int64_t rp = ampk_open_find_cg0(cg, (int64_t)cg_n);
-    if (rp < 0) return 0;
-    char dir[4096], mroot[4096];
-    if (!find_cgroup2_mount(dir, sizeof(dir), mroot, sizeof(mroot))) return 0;
-    size_t dlen = 0u;
-    while (dir[dlen]) dlen++;
+    if (rp < 0 || !find_cgroup2_mount(dir, sizeof(dir), mroot, sizeof(mroot))) return 0;
+    size_t dlen = 0u; while (dir[dlen]) dlen++;
     int64_t cl = ampk_open_build_cg_dir(cg + rp, (int64_t)cg_n - rp, dir, (int64_t)sizeof(dir),
                                         mroot, (int64_t)sizeof(mroot));
-    if (cl == -2) { *out_bytes = 0u; return 1; }
-    if (cl < 0) return 0;
+    if (cl < 0) { if (cl == -2) *out_bytes = 0u; return cl == -2; }
     size_t cur_len = (size_t)cl;
-
-    int found = 0;
-    uint64_t best = UINT64_MAX;
+    uint64_t best = UINT64_MAX; int found = 0;
     for (;;) {
-        uint64_t mmax = 0u, mcur = 0u;
         /* ampk_open_build_cg_dir guarantees cur_len + 32 < sizeof(dir), so suffix writes stay in-place O(1). */
+        uint64_t mmax = 0u, mcur = 0u;
         if (read_cg_u64(dir, cur_len, "/memory.max", 12u, &mmax) &&
             read_cg_u64(dir, cur_len, "/memory.current", 16u, &mcur)) {
             uint64_t head = (mmax > mcur) ? (mmax - mcur) : 0u;
@@ -302,8 +280,7 @@ static int probe_cgroup_headroom(uint64_t *out_bytes) {
     if (found) *out_bytes = best;
     return found;
 #else
-    (void)out_bytes;
-    return 0;
+    (void)out_bytes; return 0;
 #endif
 }
 
@@ -317,14 +294,12 @@ static inline int host_is_ios_on_mac(void) {
 
 /* Evaluate Section 7.3 step 4 fit predicate via freestanding Typed Alien-S open_native_fits.o. */
 static inline int ledger_fits_unlocked(const open_fit_state *st, const ampk_budget_info *bi, int64_t fl,
-                                const char **out_msg) {
+                                       const char **out_msg) {
     int32_t rc = (int32_t)ampk_open_ledger_fits(bi, (int64_t)sizeof(*bi), st, (int64_t)sizeof(*st), fl);
     if (rc == 0) return 1;
-    if (out_msg) {
-        if (rc == 1) *out_msg = "model budget exceeds host memory ceiling";
-        else if (rc == 2) *out_msg = "insufficient host available memory";
-        else *out_msg = "insufficient cgroup memory headroom";
-    }
+    if (out_msg) *out_msg = (rc == 1) ? "model budget exceeds host memory ceiling"
+                          : (rc == 2) ? "insufficient host available memory"
+                                      : "insufficient cgroup memory headroom";
     return 0;
 }
 
@@ -337,12 +312,11 @@ static inline int validate_open_opts(const ampk_open_opts *o, int flags, ampk_er
 #endif
     int64_t rc = ampk_open_e4_validate_opts(o, (int64_t)sizeof(*o), (int64_t)flags, (int64_t)phys_ios);
     if (rc == 0) return AMPK_OK;
-    if (rc == 1) return open_err(e, AMPK_ERR_ARG, "unknown backend option");
-    if (rc == 2) return open_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
 #if defined(AMPK_PHYSICAL_IOS)
     if (rc == 3) return open_err(e, AMPK_ERR_ARG, "available-memory check cannot be disabled on physical iOS");
 #endif
-    return open_err(e, AMPK_ERR_ARG, (rc == 4) ? "disable_avail_check requires a non-zero memory_ceiling"
+    return open_err(e, AMPK_ERR_ARG, (rc == 2) ? "unknown metal_profile_policy"
+                                   : (rc == 4) ? "disable_avail_check requires a non-zero memory_ceiling"
                                                : "unknown backend option");
 }
 
@@ -351,13 +325,11 @@ static inline int validate_open_opts(const ampk_open_opts *o, int flags, ampk_er
 static int ledger_admit_step4(const ampk_open_opts *opts, const ampk_budget_info *cpu_bi, int try_metal,
                               int req_metal, const ampk_budget_info *metal_bi, int *out_admitted_metal,
                               uint32_t *out_mtl_reason, int *out_rc, ampk_err *e) {
-    int check_avail = !(opts && opts->disable_avail_check);
+    int check_avail = !(opts && opts->disable_avail_check), vrc = validate_open_opts(opts, 4, e), has_cg = 0;
     *out_admitted_metal = 0;
-    int vrc = validate_open_opts(opts, 4, e);
     if (vrc != AMPK_OK) { *out_rc = vrc; return -1; }
     pthread_mutex_lock(&g_ledger_mu);
     uint64_t avail = 0u, cg_head = 0u;
-    int has_cg = 0;
     if (check_avail) {
         if (!probe_available_memory(&avail)) {
             pthread_mutex_unlock(&g_ledger_mu);
@@ -372,19 +344,13 @@ static int ledger_admit_step4(const ampk_open_opts *opts, const ampk_budget_info
     const char *fail_msg = "insufficient memory";
     const ampk_budget_info *chosen = NULL;
     if (try_metal && ledger_fits_unlocked(&st, metal_bi, fl, &fail_msg)) {
-        chosen = metal_bi;
-        *out_admitted_metal = 1;
+        chosen = metal_bi; *out_admitted_metal = 1;
     } else if (!req_metal && ledger_fits_unlocked(&st, cpu_bi, fl, &fail_msg)) {
         chosen = cpu_bi;
         if (try_metal && out_mtl_reason) *out_mtl_reason = AMPK_MTL_REJ_BUDGET;
     }
-    if (!chosen) {
-        pthread_mutex_unlock(&g_ledger_mu);
-        *out_rc = open_err(e, AMPK_ERR_MEMORY, fail_msg);
-        return -1;
-    }
-    g_reserved_tots[2] = chosen->total_bytes;
-    g_reserved_tots[3] = chosen->cgroup_bytes;
+    if (!chosen) { pthread_mutex_unlock(&g_ledger_mu); *out_rc = open_err(e, AMPK_ERR_MEMORY, fail_msg); return -1; }
+    g_reserved_tots[2] = chosen->total_bytes; g_reserved_tots[3] = chosen->cgroup_bytes;
     int slot = (int)ampk_open_e4_ledger_op(g_ledger, (int64_t)sizeof(g_ledger), g_reserved_tots, 32, 0, 0);
     pthread_mutex_unlock(&g_ledger_mu);
     *out_rc = (slot < 0) ? open_err(e, AMPK_ERR_MEMORY, "admission ledger full") : AMPK_OK;
@@ -393,8 +359,7 @@ static int ledger_admit_step4(const ampk_open_opts *opts, const ampk_budget_info
 
 AMPK_ALWAYS_INLINE void ledger_slot_op(int slot, uint64_t new_b, uint64_t new_b_cg, int mode) {
     pthread_mutex_lock(&g_ledger_mu);
-    g_reserved_tots[2] = new_b;
-    g_reserved_tots[3] = new_b_cg;
+    g_reserved_tots[2] = new_b; g_reserved_tots[3] = new_b_cg;
     (void)ampk_open_e4_ledger_op(g_ledger, (int64_t)sizeof(g_ledger), g_reserved_tots, 32,
                                  (int64_t)slot, (int64_t)mode);
     pthread_mutex_unlock(&g_ledger_mu);
@@ -412,46 +377,29 @@ static uint8_t *map_aligned_slab(uint64_t slab_size) {
 }
 
 /* FD-backed ampk_reader adapter (uses pread exclusively on one fd). */
-typedef struct {
-    int fd;
-    uint64_t size;
-} fd_reader_ctx;
+typedef struct { int fd; uint64_t size; } fd_reader_ctx;
 
 static int fd_read_at(void *ctx, uint64_t off, uint8_t *dst, size_t n, size_t *out_n) {
-    fd_reader_ctx *fc = (fd_reader_ctx *)ctx;
-    for (;;) {
-        ssize_t r = pread(fc->fd, dst, n, (off_t)off);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        *out_n = (size_t)r;
-        return 0;
-    }
+    ssize_t r;
+    do { r = pread(((fd_reader_ctx *)ctx)->fd, dst, n, (off_t)off); } while (r < 0 && errno == EINTR);
+    if (r < 0) return -1;
+    *out_n = (size_t)r; return 0;
 }
 
-static int fd_size_fn(void *ctx, uint64_t *out_size) {
-    *out_size = ((fd_reader_ctx *)ctx)->size;
-    return 0;
-}
+static int fd_size_fn(void *ctx, uint64_t *out_size) { *out_size = ((fd_reader_ctx *)ctx)->size; return 0; }
 
 /* Forward-order streaming cursor over an ampk_reader (supports seekable and sequential streams). */
-typedef struct {
-    const ampk_reader *r;
-    uint64_t pos;
-    uint8_t *bounce;
-} stream_cursor;
+typedef struct { const ampk_reader *r; uint64_t pos; uint8_t *bounce; } stream_cursor;
+
+AMPK_ALWAYS_INLINE int reader_read_chunk(const ampk_reader *r, uint64_t pos, uint8_t *dst, size_t n, size_t *got) {
+    return r->read_at ? r->read_at(r->ctx, pos, dst, n, got) : r->read_seq(r->ctx, dst, n, got);
+}
 
 static int cursor_read(stream_cursor *c, uint8_t *dst, uint64_t n) {
-    uint64_t done = 0u;
-    while (done < n) {
-        size_t chunk = (n - done > AMPK_BOUNCE_BYTES) ? AMPK_BOUNCE_BYTES : (size_t)(n - done);
-        size_t got = 0u;
-        int rc = c->r->read_at ? c->r->read_at(c->r->ctx, c->pos, dst + done, chunk, &got)
-                               : c->r->read_seq(c->r->ctx, dst + done, chunk, &got);
-        if (rc != 0 || got == 0u || got > chunk) return 0;
-        c->pos += got;
-        done += got;
+    for (uint64_t done = 0u; done < n;) {
+        size_t chunk = (n - done > AMPK_BOUNCE_BYTES) ? AMPK_BOUNCE_BYTES : (size_t)(n - done), got = 0u;
+        if (reader_read_chunk(c->r, c->pos, dst + done, chunk, &got) != 0 || got == 0u || got > chunk) return 0;
+        c->pos += got; done += got;
     }
     return 1;
 }
@@ -461,8 +409,8 @@ static int cursor_skip(stream_cursor *c, uint64_t n, int mode) {
     if (mode == 0 && c->r->read_at) { c->pos += n; return 1; }
     for (uint64_t rem = n; rem > 0u;) {
         size_t chunk = (rem > AMPK_BOUNCE_BYTES) ? AMPK_BOUNCE_BYTES : (size_t)rem;
-        if (!cursor_read(c, c->bounce, chunk)) return 0;
-        if (mode == 2 && !ampk_open_e4_mem_is_zero(c->bounce, (int64_t)chunk)) return 0;
+        if (!cursor_read(c, c->bounce, chunk) ||
+            (mode == 2 && !ampk_open_e4_mem_is_zero(c->bounce, (int64_t)chunk))) return 0;
         rem -= chunk;
     }
     return 1;
@@ -470,26 +418,22 @@ static int cursor_skip(stream_cursor *c, uint64_t n, int mode) {
 
 /* Advance cursor over zero-padded gap up to target offset, setting AMPK_ERR_FORMAT on mismatch. */
 AMPK_ALWAYS_INLINE int cursor_skip_zero_to(stream_cursor *c, uint64_t target, const char *msg, ampk_err *e) {
-    if (target < c->pos || !cursor_skip(c, target - c->pos, 2)) return open_err(e, AMPK_ERR_FORMAT, msg);
-    return AMPK_OK;
+    return (target < c->pos || !cursor_skip(c, target - c->pos, 2)) ? open_err(e, AMPK_ERR_FORMAT, msg) : AMPK_OK;
 }
+
 /* Compute exact Region 0 struct bytes (model struct + optional pool struct). */
 static uint64_t r0_bytes_for(const ampk_prefix_info *pi, const ampk_open_opts *opts) {
-    uint32_t max_t = ampk_meta32(pi, AMPK_M_MAX_THREADS);
-    uint32_t req_t = (opts && opts->threads > 0u) ? opts->threads : max_t;
+    uint32_t max_t = ampk_meta32(pi, AMPK_M_MAX_THREADS), req_t = (opts && opts->threads > 0u) ? opts->threads : max_t;
     uint32_t eff_t = (req_t < 1u) ? 1u : (req_t > max_t ? max_t : req_t);
-    uint64_t m_sz = (sizeof(ampk_model) + 63u) & ~(uint64_t)63u;
-    return m_sz + (uint64_t)ampk_pool_struct_bytes(eff_t);
+    return ((sizeof(ampk_model) + 63u) & ~(uint64_t)63u) + (uint64_t)ampk_pool_struct_bytes(eff_t);
 }
 
 typedef struct {
     uint64_t fsize, r0_struct, stack_b;
-    ampk_prefix_info pi;
-    ampk_layout lay;
+    ampk_prefix_info pi; ampk_layout lay;
     ampk_budget_info cpu_bi, metal_bi;
     ampk_metal_qual_entry qe;
-    uint32_t mtl_reason;
-    int try_metal;
+    uint32_t mtl_reason; int try_metal;
 } open_prep;
 
 /* Shared Steps 2..3 prefix read, validation, layout computation, and Metal eligibility probe.
@@ -498,47 +442,33 @@ typedef struct {
 static int open_prepare_prefix(stream_cursor *cur, const ampk_open_opts *o, uint32_t backend, uint32_t wmode,
                                int is_budget, uint8_t *prefix, open_prep *p, ampk_err *e) {
     p->fsize = 0u;
-    if (cur->r->size(cur->r->ctx, &p->fsize) != 0 || p->fsize < AMPK_PREFIX_BYTES || p->fsize >= AMPK_FILE_LIMIT) {
+    if (cur->r->size(cur->r->ctx, &p->fsize) != 0 || p->fsize < AMPK_PREFIX_BYTES || p->fsize >= AMPK_FILE_LIMIT)
         return open_err(e, AMPK_ERR_FORMAT, is_budget ? "invalid package size" : "invalid package file size");
-    }
     if (!cursor_read(cur, prefix, AMPK_PREFIX_BYTES)) return open_err(e, AMPK_ERR_FORMAT, "short prefix read");
     ampk_diag diag;
-    if (ampk_validate_prefix(prefix, p->fsize, 0, &p->pi, &diag) != AMPK_OK) {
+    if (ampk_validate_prefix(prefix, p->fsize, 0, &p->pi, &diag) != AMPK_OK)
         return open_err(e, AMPK_ERR_FORMAT, "prefix validation failed");
-    }
-    p->stack_b = host_worker_stack_bytes();
-    p->r0_struct = r0_bytes_for(&p->pi, o);
+    p->stack_b = host_worker_stack_bytes(); p->r0_struct = r0_bytes_for(&p->pi, o);
     int rc = ampk_compute_layout(&p->pi, o, p->r0_struct, p->stack_b, &p->lay, &p->cpu_bi, e);
     if (rc != AMPK_OK) return rc;
-    if (is_budget) {
-        backend = o ? o->backend : AMPK_BACKEND_AUTO;
-        wmode = o ? o->weights : AMPK_WEIGHTS_COPY;
-    }
-    p->try_metal = 0;
-    p->mtl_reason = AMPK_MTL_OK;
-    AMPK_MEMSET(&p->qe, 0, sizeof(p->qe));
-    p->metal_bi = p->cpu_bi;
+    if (is_budget) { backend = o ? o->backend : AMPK_BACKEND_AUTO; wmode = o ? o->weights : AMPK_WEIGHTS_COPY; }
+    p->try_metal = 0; p->mtl_reason = AMPK_MTL_OK; AMPK_MEMSET(&p->qe, 0, sizeof(p->qe)); p->metal_bi = p->cpu_bi;
     if (backend != AMPK_BACKEND_CPU) {
         p->try_metal = ampk_metal_prefix_eligible(&p->pi, wmode, host_is_ios_on_mac(), &p->cpu_bi, o,
                                                   &p->qe, &p->metal_bi, &p->mtl_reason);
-        if (!p->try_metal && backend == AMPK_BACKEND_METAL_REQUIRED) {
+        if (!p->try_metal && backend == AMPK_BACKEND_METAL_REQUIRED)
             return open_err(e, AMPK_ERR_UNSUPPORTED, "Metal backend not eligible for this model or device");
-        }
     }
     return AMPK_OK;
 }
 
 int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info *out, ampk_err *e) {
-    if (!r || !r->size || (!r->read_at && !r->read_seq) || !out) {
+    if (!r || !r->size || (!r->read_at && !r->read_seq) || !out)
         return open_err(e, AMPK_ERR_ARG, "invalid arguments to ampk_budget");
-    }
-    int vrc = validate_open_opts(o, 3, e);
-    if (vrc != AMPK_OK) return vrc;
-    uint8_t prefix[AMPK_PREFIX_BYTES];
-    stream_cursor cur = {r, 0u, NULL};
-    open_prep p;
-    int rc = open_prepare_prefix(&cur, o, 0u, 0u, 1, prefix, &p, e);
+    int rc = validate_open_opts(o, 3, e);
     if (rc != AMPK_OK) return rc;
+    uint8_t prefix[AMPK_PREFIX_BYTES]; stream_cursor cur = {r, 0u, NULL}; open_prep p;
+    if ((rc = open_prepare_prefix(&cur, o, 0u, 0u, 1, prefix, &p, e)) != AMPK_OK) return rc;
     *out = p.try_metal ? p.metal_bi : p.cpu_bi;
     return AMPK_OK;
 }
@@ -548,39 +478,37 @@ int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info 
 static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r1, int verify_skip, ampk_err *e) {
     int w_slot = m->pi.idx[AMPK_SEC_WEIGHTS];
     if (w_slot < 0) return open_err(e, AMPK_ERR_FORMAT, "missing WEIGHTS section");
-    uint8_t *meta_dst = (uint8_t *)m->meta_sec, *ten_dst = (uint8_t *)m->tensors_sec;
-    uint8_t *plan_dst = (uint8_t *)m->plan_sec, *mp_dst = (uint8_t *)m->memplan_sec, *tok_dst = r1 + m->lay.tok_off;
+    uint8_t *meta_dst = (uint8_t *)m->meta_sec;
+    uint8_t *sec_dst[7] = {NULL, NULL, (uint8_t *)m->tensors_sec, NULL, (uint8_t *)m->plan_sec,
+                           (uint8_t *)m->memplan_sec, r1 + m->lay.tok_off};
     uint64_t meta_end = m->pi.sec[0].offset + m->pi.sec[0].size;
     if (meta_end > AMPK_PREFIX_BYTES) {
         uint64_t tail_len = meta_end - AMPK_PREFIX_BYTES;
-        if (!cursor_read(cur, meta_dst + AMPK_META_PREFIX_BYTES, tail_len)) {
+        if (!cursor_read(cur, meta_dst + AMPK_META_PREFIX_BYTES, tail_len))
             return open_err(e, AMPK_ERR_FORMAT, "short read of META tail");
-        }
         int trc = ampk_validate_meta_tail(meta_dst + AMPK_META_PREFIX_BYTES, tail_len,
-                                          ampk_meta32(&m->pi, AMPK_M_VOCAB), ampk_meta32(&m->pi, AMPK_M_MODEL_KIND), e);
+                                          ampk_meta32(&m->pi, AMPK_M_VOCAB),
+                                          ampk_meta32(&m->pi, AMPK_M_MODEL_KIND), e);
         if (trc != AMPK_OK) return trc;
     }
     for (int s = 1; s < w_slot; s++) {
-        uint64_t soff = m->pi.sec[s].offset, ssz = m->pi.sec[s].size;
-        uint32_t skind = m->pi.sec[s].kind;
+        uint64_t soff = m->pi.sec[s].offset, ssz = m->pi.sec[s].size; uint32_t skind = m->pi.sec[s].kind;
         int zrc = cursor_skip_zero_to(cur, soff, "non-zero structural gap", e);
         if (zrc != AMPK_OK) return zrc;
-        uint8_t *dst = (skind == AMPK_SEC_TENSORS) ? ten_dst : (skind == AMPK_SEC_PLAN) ? plan_dst
-                     : (skind == AMPK_SEC_MEMPLAN) ? mp_dst : (skind == AMPK_SEC_TOKENIZER) ? tok_dst : NULL;
-        const char *smsg = (skind == AMPK_SEC_TENSORS) ? "short TENSORS read"
-                         : (skind == AMPK_SEC_PLAN) ? "short PLAN read"
-                         : (skind == AMPK_SEC_MEMPLAN) ? "short MEMPLAN read" : "short TOKENIZER read";
-        if (dst) {
-            if (!cursor_read(cur, dst, ssz)) return open_err(e, AMPK_ERR_FORMAT, smsg);
-        } else if (!cursor_skip(cur, ssz, verify_skip ? 1 : 0)) {
-            return open_err(e, AMPK_ERR_FORMAT, "short optional section read");
+        uint8_t *dst = (skind < 7u) ? sec_dst[skind] : NULL;
+        if (dst ? !cursor_read(cur, dst, ssz) : !cursor_skip(cur, ssz, verify_skip ? 1 : 0)) {
+            const char *msg = !dst ? "short optional section read"
+                            : (skind == AMPK_SEC_TENSORS) ? "short TENSORS read"
+                            : (skind == AMPK_SEC_PLAN) ? "short PLAN read"
+                            : (skind == AMPK_SEC_MEMPLAN) ? "short MEMPLAN read" : "short TOKENIZER read";
+            return open_err(e, AMPK_ERR_FORMAT, msg);
         }
     }
     int rc = ampk_validate_loaded_sections(m, r1, meta_end, e);
     if (rc != AMPK_OK || (rc = ampk_init_roles(m, e)) != AMPK_OK) return rc;
-    if (m->lay.r2_size > 0u) AMPK_MEMSET(m->r2_static, 0, (size_t)m->lay.r2_size);
-    if (m->lay.r3_size > 0u) AMPK_MEMSET(m->r3_kv, 0, (size_t)m->lay.r3_size);
-    if (m->lay.r4_size > 0u) AMPK_MEMSET(m->r4_scratch, 0, (size_t)m->lay.r4_size);
+    uint8_t *zptr[3] = {m->r2_static, m->r3_kv, m->r4_scratch};
+    uint64_t zsz[3] = {m->lay.r2_size, m->lay.r3_size, m->lay.r4_size};
+    for (int i = 0; i < 3; i++) if (zsz[i] > 0u) AMPK_MEMSET(zptr[i], 0, (size_t)zsz[i]);
     return AMPK_OK;
 }
 
@@ -592,18 +520,16 @@ AMPK_ALWAYS_INLINE int fd_size_matches(int fd, uint64_t fsize) {
 
 /* Step 7: load or map WEIGHTS, verify trailing zero gaps and optional sections, and confirm exact EOF. */
 static int open_load_weights_and_eof(ampk_model *m, stream_cursor *cur, int map_fd, uint64_t fsize, ampk_err *e) {
-    int w_slot = m->pi.idx[AMPK_SEC_WEIGHTS];
+    int w_slot = m->pi.idx[AMPK_SEC_WEIGHTS], zrc;
     uint64_t w_off = m->pi.sec[w_slot].offset, w_size = m->pi.sec[w_slot].size;
-    int zrc = cursor_skip_zero_to(cur, w_off, "non-zero gap before WEIGHTS", e);
-    if (zrc != AMPK_OK) return zrc;
+    if ((zrc = cursor_skip_zero_to(cur, w_off, "non-zero gap before WEIGHTS", e)) != AMPK_OK) return zrc;
     if (m->weights_mode == AMPK_WEIGHTS_COPY) {
         uint8_t *w_dst = m->slab_base + m->lay.r5_off;
         if (!cursor_read(cur, w_dst, w_size)) return open_err(e, AMPK_ERR_FORMAT, "short WEIGHTS read");
         m->weights_base = w_dst;
     } else {
-        if (!fd_size_matches(map_fd, fsize)) {
+        if (!fd_size_matches(map_fd, fsize))
             return open_err(e, AMPK_ERR_FORMAT, "file size changed before WEIGHTS mmap");
-        }
         void *wmap = mmap(NULL, (size_t)w_size, PROT_READ, MAP_SHARED, map_fd, (off_t)w_off);
         if (wmap == MAP_FAILED) return open_err(e, AMPK_ERR_MAP, "mmap of WEIGHTS failed");
         m->weights_map_base = wmap; m->weights_map_size = w_size; m->weights_base = (const uint8_t *)wmap;
@@ -611,28 +537,24 @@ static int open_load_weights_and_eof(ampk_model *m, stream_cursor *cur, int map_
     }
     m->weights_size = w_size;
     for (uint32_t s = (uint32_t)w_slot + 1u; s < m->pi.count; s++) {
-        zrc = cursor_skip_zero_to(cur, m->pi.sec[s].offset, "non-zero trailing gap", e);
-        if (zrc != AMPK_OK) return zrc;
-        if (!cursor_skip(cur, m->pi.sec[s].size, map_fd < 0 ? 1 : 0)) {
+        if ((zrc = cursor_skip_zero_to(cur, m->pi.sec[s].offset, "non-zero trailing gap", e)) != AMPK_OK) return zrc;
+        if (!cursor_skip(cur, m->pi.sec[s].size, map_fd < 0 ? 1 : 0))
             return open_err(e, AMPK_ERR_FORMAT, "short trailing optional section");
-        }
     }
     if ((zrc = cursor_skip_zero_to(cur, fsize, "non-zero end gap", e)) != AMPK_OK) return zrc;
     uint8_t extra_b = 0u; size_t extra_n = 0u;
-    int eof_rc = cur->r->read_at ? cur->r->read_at(cur->r->ctx, fsize, &extra_b, 1u, &extra_n)
-                                 : cur->r->read_seq(cur->r->ctx, &extra_b, 1u, &extra_n);
-    if (eof_rc != 0 || extra_n != 0u) return open_err(e, AMPK_ERR_FORMAT, "trailing bytes past file size");
-    if (map_fd >= 0 && !fd_size_matches(map_fd, fsize)) {
+    if (reader_read_chunk(cur->r, fsize, &extra_b, 1u, &extra_n) != 0 || extra_n != 0u)
+        return open_err(e, AMPK_ERR_FORMAT, "trailing bytes past file size");
+    if (map_fd >= 0 && !fd_size_matches(map_fd, fsize))
         return open_err(e, AMPK_ERR_FORMAT, "file size changed during open");
-    }
     return AMPK_OK;
 }
 
 /* Step 9: initialize Metal when Step 4 admitted Metal, handling pre- and post-creation fallback
  * ledger rules per Section 7.3 step 9 and step 10. */
 static inline int open_step9_metal(ampk_model *m, int admitted_metal, int req_metal, uint32_t step4_reason,
-                            const ampk_metal_qual_entry *qe, const ampk_budget_info *cpu_bi,
-                            const ampk_budget_info *metal_bi, ampk_err *e) {
+                                   const ampk_metal_qual_entry *qe, const ampk_budget_info *cpu_bi,
+                                   const ampk_budget_info *metal_bi, ampk_err *e) {
     if (!admitted_metal) { ampk_metal_fill_stats(&m->metal_stats, 0u, step4_reason, 0u, 0u, qe); return AMPK_OK; }
     int obj_created = 0; ampk_err me = {0, NULL};
     int mrc = ampk_metal_init(m, qe, &obj_created, &me);
@@ -669,72 +591,52 @@ static void close_model_internal(ampk_model *m) {
 
 /* Core open implementation shared by path, fd and reader entry points (Section 7.3 steps 2..10). */
 static int open_core(const ampk_reader *r, int map_fd, const ampk_open_opts *opts, ampk_model **out, ampk_err *e) {
-    if (!r || !r->size || (!r->read_at && !r->read_seq) || !out) {
+    if (!r || !r->size || (!r->read_at && !r->read_seq) || !out)
         return open_err(e, AMPK_ERR_ARG, "invalid arguments to ampk_open");
-    }
-    uint32_t wmode = opts ? opts->weights : AMPK_WEIGHTS_COPY;
-    if (wmode == AMPK_WEIGHTS_MAP && map_fd < 0) {
+    uint32_t wmode = opts ? opts->weights : AMPK_WEIGHTS_COPY, backend = opts ? opts->backend : AMPK_BACKEND_AUTO;
+    if (wmode == AMPK_WEIGHTS_MAP && map_fd < 0)
         return open_err(e, AMPK_ERR_ARG, "AMPK_WEIGHTS_MAP requires a file path or descriptor");
-    }
     int rc = validate_open_opts(opts, 7, e);
     if (rc != AMPK_OK) return rc;
-    uint32_t backend = opts ? opts->backend : AMPK_BACKEND_AUTO;
     ampk_cpu_features feats = ampk_cpu_detect();
     const ampk_tier *tier = (opts && opts->force_tier) ? ampk_find_tier(opts->force_tier) : ampk_select_tier(feats);
-    if (!tier || !ampk_tier_supported(tier, feats)) {
+    if (!tier || !ampk_tier_supported(tier, feats))
         return open_err(e, AMPK_ERR_UNSUPPORTED, "requested CPU tier not supported on this CPU");
-    }
 
     uint8_t prefix[AMPK_PREFIX_BYTES]; stream_cursor cur = {r, 0u, NULL}; open_prep p;
     if ((rc = open_prepare_prefix(&cur, opts, backend, wmode, 0, prefix, &p, e)) != AMPK_OK) return rc;
-
     int req_metal = (backend == AMPK_BACKEND_METAL_REQUIRED), admitted_metal = 0, admit_rc = AMPK_OK;
     int slot = ledger_admit_step4(opts, &p.cpu_bi, p.try_metal, req_metal, &p.metal_bi,
                                   &admitted_metal, &p.mtl_reason, &admit_rc, e);
     if (slot < 0) return admit_rc;
     const ampk_budget_info *bi = admitted_metal ? &p.metal_bi : &p.cpu_bi;
-
     uint8_t *slab = map_aligned_slab(p.lay.slab_size);
     if (!slab) { ledger_slot_op(slot, 0u, 0u, 2); return open_err(e, AMPK_ERR_MEMORY, "failed to map static slab"); }
     AMPK_MEMSET(slab, 0, (size_t)(p.lay.r0_size + p.lay.r1_size));
     ampk_model *m = (ampk_model *)(void *)slab;
-    uint64_t m_sz = (sizeof(ampk_model) + 63u) & ~(uint64_t)63u;
-    uint8_t *r1 = slab + p.lay.r1_off;
+    uint64_t m_sz = (sizeof(ampk_model) + 63u) & ~(uint64_t)63u; uint8_t *r1 = slab + p.lay.r1_off;
     m->slab_base = slab; m->slab_size = p.lay.slab_size; m->ledger_slot = (uint32_t)slot;
     m->eff_ctx = p.lay.eff_ctx; m->eff_threads = p.lay.eff_threads; m->weights_mode = wmode;
     m->owned_bytes = bi->owned_bytes; m->budget_b = bi->total_bytes; m->budget_b_cg = bi->cgroup_bytes;
-    m->lay = p.lay; m->pi = p.pi; m->tier = tier;
-    m->r0_bounce = slab + p.r0_struct; cur.bounce = m->r0_bounce;
+    m->lay = p.lay; m->pi = p.pi; m->tier = tier; m->r0_bounce = slab + p.r0_struct; cur.bounce = m->r0_bounce;
     m->r2_static = slab + p.lay.r2_off; m->r3_kv = slab + p.lay.r3_off; m->r4_scratch = slab + p.lay.r4_off;
     AMPK_MEMCPY(r1 + p.lay.meta_off, prefix + AMPK_META_OFFSET, AMPK_META_PREFIX_BYTES);
     m->pi.meta = r1 + p.lay.meta_off; m->meta_sec = r1 + p.lay.meta_off;
     m->tensors_sec = r1 + p.lay.tensors_off; m->plan_sec = r1 + p.lay.plan_off; m->memplan_sec = r1 + p.lay.memplan_off;
-
-    rc = open_validate_structure(m, &cur, r1, map_fd < 0, e);
-    if (rc != AMPK_OK) goto fail_cleanup;
-    rc = open_load_weights_and_eof(m, &cur, map_fd, p.fsize, e);
-    if (rc != AMPK_OK) goto fail_cleanup;
-
+    if ((rc = open_validate_structure(m, &cur, r1, map_fd < 0, e)) != AMPK_OK ||
+        (rc = open_load_weights_and_eof(m, &cur, map_fd, p.fsize, e)) != AMPK_OK) goto fail_cleanup;
     if (p.lay.eff_threads > 1u) {
-        m->pool = slab + m_sz;
-        m->par_run = ampk_pool_run;
-        m->par_run_dyn = ampk_pool_run_dyn;
-        m->record_sp = ampk_pool_record_sp;
-        rc = ampk_pool_init(m->pool, p.lay.eff_threads, (size_t)p.stack_b,
-                            opts ? (int)opts->disable_thread_pinning : 0, &m->max_stack_used);
-        if (rc != AMPK_OK) {
-            m->pool = NULL;
-            open_err(e, rc, "worker pool init failed");
-            goto fail_cleanup;
+        m->pool = slab + m_sz; m->par_run = ampk_pool_run;
+        m->par_run_dyn = ampk_pool_run_dyn; m->record_sp = ampk_pool_record_sp;
+        if ((rc = ampk_pool_init(m->pool, p.lay.eff_threads, (size_t)p.stack_b,
+                                 opts ? (int)opts->disable_thread_pinning : 0, &m->max_stack_used)) != AMPK_OK) {
+            m->pool = NULL; open_err(e, rc, "worker pool init failed"); goto fail_cleanup;
         }
     }
     rc = open_step9_metal(m, admitted_metal, req_metal, p.mtl_reason, &p.qe, &p.cpu_bi, &p.metal_bi, e);
     if (rc != AMPK_OK) goto fail_cleanup;
-    m->state = AMPK_STATE_EMPTY;
-    m->enc_state = AMPK_ENC_NONE;
-    *out = m;
+    m->state = AMPK_STATE_EMPTY; m->enc_state = AMPK_ENC_NONE; *out = m;
     return AMPK_OK;
-
 fail_cleanup:
     close_model_internal(m);
     return rc;
@@ -743,6 +645,7 @@ fail_cleanup:
 int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
     return open_core(r, -1, o, out, e);
 }
+
 /* Verify regular-file descriptor, optionally clear O_NONBLOCK, run open_core, and always close fd. */
 static int open_from_reg_fd(int fd, int clear_nb, const ampk_open_opts *o, ampk_model **out, ampk_err *e,
                             const char *not_reg_msg) {
@@ -757,26 +660,28 @@ static int open_from_reg_fd(int fd, int clear_nb, const ampk_open_opts *o, ampk_
     fd_reader_ctx fc = {fd, (uint64_t)st.st_size};
     ampk_reader r = {fd_read_at, NULL, fd_size_fn, &fc};
     int rc = open_core(&r, fd, o, out, e);
-    close(fd);
-    return rc;
+    close(fd); return rc;
 }
+
 int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
     int vrc = validate_open_opts(o, 1, e);
     if (vrc != AMPK_OK) return vrc;
     if (fd < 0 || !out) return open_err(e, AMPK_ERR_ARG, "invalid fd or output pointer");
     int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (dup_fd < 0) return open_err(e, AMPK_ERR_ARG, "failed to duplicate fd");
-    return open_from_reg_fd(dup_fd, 0, o, out, e, "descriptor is not a regular file");
+    return (dup_fd < 0) ? open_err(e, AMPK_ERR_ARG, "failed to duplicate fd")
+                        : open_from_reg_fd(dup_fd, 0, o, out, e, "descriptor is not a regular file");
 }
+
 int ampk_open_path(const char *path, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
     int vrc = validate_open_opts(o, 1, e);
     if (vrc != AMPK_OK) return vrc;
     if (!path || !out) return open_err(e, AMPK_ERR_ARG, "invalid path or output pointer");
     /* O_NONBLOCK prevents hanging on a FIFO / named pipe with no writer before fstat rejects it. */
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return open_err(e, AMPK_ERR_FORMAT, "unable to open package path");
-    return open_from_reg_fd(fd, 1, o, out, e, "path is not a regular file");
+    return (fd < 0) ? open_err(e, AMPK_ERR_FORMAT, "unable to open package path")
+                    : open_from_reg_fd(fd, 1, o, out, e, "path is not a regular file");
 }
+
 void ampk_close(ampk_model *m) { if (m) close_model_internal(m); }
 #elif !defined(__wasm__)
 void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *ctx) { (void)fn; (void)ctx; }

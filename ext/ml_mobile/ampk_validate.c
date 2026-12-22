@@ -5,9 +5,8 @@
 #include "ampk_internal.h"
 
 static int all_zero(const uint8_t *p, size_t n) {
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++)
         if (p[i] != 0) return 0;
-    }
     return 1;
 }
 
@@ -38,16 +37,13 @@ static int check_header(const uint8_t *p, uint64_t observed, int wasm32, ampk_di
 
 /* Descriptor fields, unused slots, kinds and their uniqueness (Appendix A.2). */
 static int check_slots(const uint8_t *p, ampk_prefix_info *pi, ampk_diag *d) {
-    for (uint32_t i = pi->count; i < AMPK_SLOTS; i++) {
+    for (uint32_t i = pi->count; i < AMPK_SLOTS; i++)
         if (!all_zero(p + AMPK_TABLE_OFFSET + AMPK_SLOT_BYTES * i, AMPK_SLOT_BYTES)) return ampk_reject(d, AMPK_CHK_SLOT_UNUSED, i);
-    }
     for (uint32_t i = 0; i < pi->count; i++) {
         const uint8_t *s = p + AMPK_TABLE_OFFSET + AMPK_SLOT_BYTES * i;
         ampk_section *sec = &pi->sec[i];
-        sec->kind = ampk_le32(s + AMPK_S_KIND);
-        sec->flags = ampk_le32(s + AMPK_S_FLAGS);
-        sec->offset = ampk_le64(s + AMPK_S_OFFSET);
-        sec->size = ampk_le64(s + AMPK_S_SIZE);
+        sec->kind = ampk_le32(s + AMPK_S_KIND); sec->flags = ampk_le32(s + AMPK_S_FLAGS);
+        sec->offset = ampk_le64(s + AMPK_S_OFFSET); sec->size = ampk_le64(s + AMPK_S_SIZE);
         sec->align = ampk_le32(s + AMPK_S_ALIGN);
         int known = sec->kind >= AMPK_SEC_META && sec->kind <= AMPK_SEC_TOKENIZER;
         int required = sec->kind >= AMPK_SEC_META && sec->kind <= AMPK_SEC_MEMPLAN;
@@ -59,14 +55,12 @@ static int check_slots(const uint8_t *p, ampk_prefix_info *pi, ampk_diag *d) {
         }
         /* Kind 0 marks an unused slot and is never a section; another unknown kind needs the optional flag. */
         if (sec->kind == 0 || (!known && (sec->flags & AMPK_SEC_FLAG_OPTIONAL) == 0)) return ampk_reject(d, AMPK_CHK_KIND_UNKNOWN, i);
-        for (uint32_t j = 0; j < i; j++) {
+        for (uint32_t j = 0; j < i; j++)
             if (pi->sec[j].kind == sec->kind) return ampk_reject(d, AMPK_CHK_KIND_DUPLICATE, i); /* every kind at most once */
-        }
         if (known) pi->idx[sec->kind] = (int)i;
     }
-    for (uint32_t k = AMPK_SEC_META; k <= AMPK_SEC_MEMPLAN; k++) {
+    for (uint32_t k = AMPK_SEC_META; k <= AMPK_SEC_MEMPLAN; k++)
         if (pi->idx[k] < 0) return ampk_reject(d, AMPK_CHK_KIND_MISSING, k);
-    }
     return AMPK_OK;
 }
 
@@ -85,9 +79,8 @@ static int check_placement(ampk_prefix_info *pi, ampk_diag *d) {
         }
         prev_end = s->offset + s->size;
     }
-    for (uint32_t i = (uint32_t)pi->idx[AMPK_SEC_WEIGHTS] + 1; i < pi->count; i++) {
+    for (uint32_t i = (uint32_t)pi->idx[AMPK_SEC_WEIGHTS] + 1; i < pi->count; i++)
         if (pi->sec[i].kind >= AMPK_SEC_META && pi->sec[i].kind <= AMPK_SEC_TOKENIZER) return ampk_reject(d, AMPK_CHK_WEIGHTS_LAST, i);
-    }
     if (prev_end != pi->file_size) return ampk_reject(d, AMPK_CHK_FILE_END, pi->count - 1);
     uint64_t unknown = 0;
     for (uint32_t i = 0; i < pi->count; i++) {
@@ -149,18 +142,9 @@ static int check_meta_counts(const ampk_prefix_info *pi, ampk_diag *d) {
 /* One rule of the META field table (Appendix A.7): the field's offset, the model kinds that use it (bit
  * kind - 1), its kind of rule and bounds. A field a kind does not use must be zero. */
 enum { R_RANGE, R_KV_HEADS, R_HEAD_DIM, R_KV_FORMAT, R_F32_POS, R_AUDIO, R_MERGES, R_SPECIAL, R_F32_EPS };
-#define K_T 1u
-#define K_W 2u
-#define K_V 4u
-#define K_I 8u
+enum { K_T = 1u, K_W = 2u, K_V = 4u, K_I = 8u };
 
-typedef struct {
-    uint16_t off;
-    uint8_t kinds;
-    uint8_t rule;
-    uint32_t lo;
-    uint32_t hi;
-} meta_rule;
+typedef struct { uint16_t off; uint8_t kinds, rule; uint32_t lo, hi; } meta_rule;
 
 static const meta_rule k_meta_rules[] = {
     {AMPK_M_LAYERS, K_T | K_W | K_I, R_RANGE, 1, 256},
@@ -212,21 +196,16 @@ static int rule_ok(const meta_rule *r, uint32_t v, uint32_t kind, const uint8_t 
         case R_HEAD_DIM:
             if (v != 32 && v != 64 && v != 80 && v != 96 && v != 128 && v != 256) return 0;
             return kind == AMPK_KIND_VISION || ampk_le32(m + AMPK_M_KV_FORMAT) != AMPK_DT_Q8_0 || v % 32 == 0;
-        case R_KV_FORMAT:
-            return v == AMPK_DT_F16 || v == AMPK_DT_Q8_0;
-        case R_F32_POS:
-            return v != 0 && v < 0x7F800000u;
-        case R_AUDIO:
-            return kind == AMPK_KIND_VAD ? v == 512 : (v >= r->lo && v <= r->hi);
+        case R_KV_FORMAT: return v == AMPK_DT_F16 || v == AMPK_DT_Q8_0;
+        case R_F32_POS: return v != 0 && v < 0x7F800000u;
+        case R_AUDIO: return kind == AMPK_KIND_VAD ? v == 512 : (v >= r->lo && v <= r->hi);
         case R_MERGES:
             if (!has_tok) return v == 0;
             return kind == AMPK_KIND_WHISPER ? v == 0 : v <= r->hi;
         case R_SPECIAL:
             return has_tok ? v <= r->hi : v == 0;
-        case R_F32_EPS:
-            return v >= 0x2B800000u && v <= 0x3F800000u; /* [2^-40, 1], compared on the bits */
-        default:
-            return 0;
+        case R_F32_EPS: return v >= 0x2B800000u && v <= 0x3F800000u; /* [2^-40, 1], compared on the bits */
+        default: return 0;
     }
 }
 
@@ -253,19 +232,16 @@ static int check_meta_fields(const ampk_prefix_info *pi, ampk_diag *d) {
 
 int ampk_validate_prefix(const uint8_t *prefix, uint64_t observed_size, int wasm32, ampk_prefix_info *out,
                          ampk_diag *diag) {
-    diag->check = AMPK_CHK_OK;
-    diag->where = 0;
+    diag->check = AMPK_CHK_OK; diag->where = 0;
     for (int k = 0; k < 7; k++) out->idx[k] = -1;
-    out->unknown_optional = 0;
-    out->meta = prefix + AMPK_META_OFFSET;
+    out->unknown_optional = 0; out->meta = prefix + AMPK_META_OFFSET;
     int rc = check_header(prefix, observed_size, wasm32, diag);
     if (rc != AMPK_OK) return rc;
-    out->file_size = observed_size;
-    out->count = ampk_le32(prefix + AMPK_H_SECTION_COUNT);
-    if ((rc = check_slots(prefix, out, diag)) != AMPK_OK) return rc;
-    if ((rc = check_placement(out, diag)) != AMPK_OK) return rc;
-    if ((rc = check_caps(out, diag)) != AMPK_OK) return rc;
-    if ((rc = check_meta_counts(out, diag)) != AMPK_OK) return rc;
+    out->file_size = observed_size; out->count = ampk_le32(prefix + AMPK_H_SECTION_COUNT);
+    if ((rc = check_slots(prefix, out, diag)) != AMPK_OK ||
+        (rc = check_placement(out, diag)) != AMPK_OK ||
+        (rc = check_caps(out, diag)) != AMPK_OK ||
+        (rc = check_meta_counts(out, diag)) != AMPK_OK) return rc;
     return check_meta_fields(out, diag);
 }
 
@@ -357,8 +333,7 @@ static int check_tensor(const uint8_t *sec, uint32_t i, uint32_t nt, uint32_t ns
 }
 
 int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
-    d->check = AMPK_CHK_OK;
-    d->where = 0;
+    d->check = AMPK_CHK_OK; d->where = 0;
     if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_WEIGHTS] < 0) return AMPK_ERR_ARG; /* not an accepted prefix */
     if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size || len < AMPK_TENSORS_HEADER) {
         return ampk_reject(d, AMPK_CHK_TENSORS_LENGTH, 0);
@@ -371,8 +346,7 @@ int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_in
     if (ampk_le64(sec + 8) != 0) return ampk_reject(d, AMPK_CHK_TENSOR_RESERVED, 0);
     int rc = check_spans(sec, nt, ns, pi->sec[pi->idx[AMPK_SEC_WEIGHTS]].size, d);
     if (rc != AMPK_OK) return rc;
-    for (uint32_t i = 0; i < nt; i++) {
+    for (uint32_t i = 0; i < nt; i++)
         if ((rc = check_tensor(sec, i, nt, ns, d)) != AMPK_OK) return rc;
-    }
     return AMPK_OK;
 }
