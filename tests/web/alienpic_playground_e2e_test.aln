@@ -4,7 +4,7 @@
 ;;; Verifies static bundle completeness, Profile B + Trusted Types CSP, zero-innerHTML hygiene,
 ;;; binary Wasm32 0-import / 0-custom-section / stateful os_k_* export rules, pack manifest SHA-256,
 ;;; deterministic 500-case PRNG fuzz generation, Gate A & Gate B native oracle parity, and all
-;;; V8/JSC Wasm/DOM/OS/Worker/Share assertions via tests/web/alienpic_playground_e2e_shim.mjs.
+;;; V8/JSC Wasm/DOM/OS/Worker/Share assertions via shared tests/web/desktop_e2e_shim.mjs.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln [<dist-dir>]
 ;;;   NODE_BIN=/path/to/bun build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln [<dist-dir>]
@@ -14,6 +14,9 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_bridge :as b)
+(import alienpic_pg_ops_a :as pga)
+(import alienpic_pg_ops_b :as pgb)
 
 ;; True when string s matches SQL word boundary WITH\b (case-insensitive).
 (def- sql-has-with-p ((s str) (pos i64)) -> bool
@@ -662,8 +665,8 @@
               "hlAln" "(config :like-step 10) ;; live\n(def hi () \"ok\")")
          "hlAql" "(query :from posts :where (= world \"Europa\") :limit 10) ;; aql")))
 
-;; Build the complete 5-op JSON batch command array for alienpic_playground_e2e_shim.mjs.
-(def- build-shim-batch ((dist str) (packs (map str any)) (parity (map str any)) (ood-prompts (list str))) -> str !fs-ro
+;; Build the complete 5-op config vector for alienpic_pg_ops_a / alienpic_pg_ops_b.
+(def- build-shim-batch ((dist str) (packs (map str any)) (parity (map str any)) (ood-prompts (list str))) -> (vec any) !fs-ro
   (let* ((db-atoms (vec "(" ")" ":from" ":where" ":select" ":order-by" ":limit" ":join" "posts" "users" "follows"
                         "id" "likes" "caption" "planet" "author" "999999999999" "-1" "\"'; DROP TABLE posts; --\""
                         "(count *)" "(sum likes)" "true" "false" "nil" "unknown_col" "(concat caption caption)"
@@ -724,7 +727,7 @@
                    "persistTrapWasmB64" (build-synthetic-os-wasm-b64 t))
                    "transientTrapWasmB64" (build-synthetic-os-wasm-b64 nil))
                    "dbFuzzAqls" (to-jvec (cdr db-f)))))
-    (j/encode (vec (build-cmd-core) cmd-wh cmd-ml cmd-os cmd-hd))))
+    (vec (build-cmd-core) cmd-wh cmd-ml cmd-os cmd-hd)))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Pure-Alien Assertions for Groups 2..9
@@ -1662,19 +1665,19 @@
          (par-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_ml_feature_parity.json")) "alienpic_ml_feature_parity.json parse failed"))
          (ood-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_llm_ood_prompts.json")) "alienpic_llm_ood_prompts.json parse failed"))
          (ood-tcs (j/jget-vec ood-v "prompts" (vec)))
-         (batch (build-shim-batch dist packs par-v (extract-ood-prompts ood-tcs 0 nil)))
-         (shim (sh/path-join root "tests/web/alienpic_playground_e2e_shim.mjs"))
-         (res (sh/exec-cmd (list js-bin shim dist root) batch))
-         (_ (if (not (fx= (at res 0) 0))
-              (error (cat "alienpic_playground_e2e_shim.mjs failed (rc=" (str (at res 0)) "): " (at res 2)))
-              t))
-         (out (decode-json (at res 1) "shim output must be valid JSON"))
+         (cmds (build-shim-batch dist packs par-v (extract-ood-prompts ood-tcs 0 nil)))
+         (out (b/run-seq (list js-bin) root (pga/build-pg-init dist root cmds) (pgb/build-pg-seq) "alienpic_playground_e2e"))
          (_ (chk (fx= (len out) 5) "expected 5 shim batch results"))
          (r-core (at out 0))
          (r-wh (at out 1))
          (r-ml (at out 2))
          (r-os (at out 3))
-         (r-hd (at out 4)))
+         (r-hd (at out 4))
+         (_ (chk (not (jfalse r-core "ok")) (cat "pg seq[0] core failed: " (j/jget-str r-core "err" ""))))
+         (_ (chk (not (jfalse r-wh "ok")) (cat "pg seq[1] wh failed: " (j/jget-str r-wh "err" ""))))
+         (_ (chk (not (jfalse r-ml "ok")) (cat "pg seq[2] ml failed: " (j/jget-str r-ml "err" ""))))
+         (_ (chk (not (jfalse r-os "ok")) (cat "pg seq[3] os failed: " (j/jget-str r-os "err" ""))))
+         (_ (chk (not (jfalse r-hd "ok")) (cat "pg seq[4] hd failed: " (j/jget-str r-hd "err" "")))))
     (verify-groups-2-to-6 r-core)
     (verify-groups-7-to-9 r-core)
     (verify-group-10 r-wh)

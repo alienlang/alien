@@ -2,7 +2,7 @@
 ;;; tests/web/desktop_e2e_test.aln -- Pure-Alien E2E verification suite for Track osh-5-wasm-desktop-bench.
 ;;; Performs static manifest/digest/LOC/sink/CSP/CSS/Wasm-ABI checks, render_showcase_gif.aln confinement,
 ;;; and publish_pages.aln --out-dir/--check-dir + all negative tamper/CSP/SVG/Wasm checks directly in Pure Alien,
-;;; and asserts all 15 Node v24 E2E groups + optional Headless Chromium gate via desktop_e2e_shim.mjs.
+;;; and asserts all 15 Node v24 E2E groups + optional Headless Chromium gate via web_bridge + desktop_e2e_shim.mjs.
 ;;; Usage:
 ;;;   ALIEN_DESKTOP_DIST=<dir> build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln [--require-browser]
 
@@ -10,22 +10,24 @@
 (import sh :as sh)
 (import str :as s)
 (import web_test_helpers :as h)
+(import web_bridge :as b)
 (import desktop_e2e_static :as st)
 (import desktop_e2e_asserts :as va)
+(import desktop_e2e_ops_a :as oa)
+(import desktop_e2e_ops_b :as ob)
+(import desktop_e2e_ops_c :as oc)
 
 ;; Generate the 120-step seeded LCG fuzz plan (seed=0x51f2a31) directly in Pure Alien for Group 15.
-(def- build-g15-plan-loop ((i i64) (seed i64) (sb !strbuf)) -> str
-  (if (fx>= i 120)
-    (strbuf-to-str (strbuf-push-str! sb "]"))
+(def- build-g15-plan-vec ((i i64) (seed i64) (acc (vec any))) -> (vec any)
+  (if (fx>= i 120) acc
     (let* ((r (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
            (rh (fxshr r 8))
            (kind (fxmod i 6))
            (it (fx/ i 6))
            (now-ms (fx+ 1130 (fx* i 2)))
-           (entry (cat (if (fx= i 0) "[" ",")
-                       "{\"i\":" (str i) ",\"r\":" (str r) ",\"rh\":" (str rh)
-                       ",\"kind\":" (str kind) ",\"it\":" (str it) ",\"nowMs\":" (str now-ms) "}")))
-      (build-g15-plan-loop (fx+ i 1) r (strbuf-push-str! sb entry)))))
+           (entry (b/jmap (list (cons "i" i) (cons "r" r) (cons "rh" rh)
+                                (cons "kind" kind) (cons "it" it) (cons "nowMs" now-ms)))))
+      (build-g15-plan-vec (fx+ i 1) r (vec-push acc entry)))))
 
 ;; Run all static, publish_pages, render_showcase_gif, and Node v24 + browser checks for desktop_e2e_test.
 (def- run-desktop-e2e ((root str) (dist-dir str) (node-bin str) (req-browser bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
@@ -40,11 +42,16 @@
   (let* ((to-opt (sh/which "timeout"))
          (_to (h/chk (not (null to-opt)) "timeout executable required for bounded shim execution"))
          (to-bin (or to-opt ""))
-         (shim (sh/path-join root "tests/web/desktop_e2e_shim.mjs"))
-         (g15-plan (build-g15-plan-loop 0 85928497 (strbuf-new 8192)))
-         (req-json (cat "{\"ops\":[\"g1\",\"g2\",\"g3\",\"g4\",\"g5\",\"g6\",\"g7\",\"g8\",\"g9\",\"g10\",\"g11\",\"g12\",\"g13\",\"g14\",\"g15\",\"browser\"],\"g15Plan\":" g15-plan "}"))
+         (g15-plan (build-g15-plan-vec 0 85928497 (vec)))
          (shim-secs (if req-browser "300" "180"))
-         (res (h/run-json-shim (list to-bin "-k" "5" shim-secs node-bin shim dist-dir (st/EXPECTED_AOSD1)) req-json "desktop_e2e_shim")))
+         (init-steps (oa/build-desk-init dist-dir (st/EXPECTED_AOSD1) g15-plan))
+         (ops-pairs (list (cons "g1" (oa/op-g1)) (cons "g2" (oa/op-g2)) (cons "g3" (oa/op-g3 dist-dir (st/EXPECTED_AOSD1)))
+                          (cons "g4" (oa/op-g4)) (cons "g5" (oa/op-g5 dist-dir)) (cons "g6" (oa/op-g6))
+                          (cons "g7" (oa/op-g7)) (cons "g8" (ob/op-g8)) (cons "g9" (ob/op-g9))
+                          (cons "g10" (ob/op-g10)) (cons "g11" (ob/op-g11)) (cons "g12" (oc/op-g12))
+                          (cons "g13" (oc/op-g13)) (cons "g14" (oc/op-g14)) (cons "g15" (oc/op-g15))
+                          (cons "browser" (oc/op-browser))))
+         (res (b/run-ops (list to-bin "-k" "5" shim-secs node-bin) root init-steps ops-pairs "desktop_e2e")))
     (va/verify-g1 (j/jget-map res "g1" (map)))
     (va/verify-g2 (j/jget-map res "g2" (map)))
     (va/verify-g3 (j/jget-map res "g3" (map)))

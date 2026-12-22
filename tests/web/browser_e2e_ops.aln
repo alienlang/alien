@@ -1,0 +1,191 @@
+;;; tests/web/browser_e2e_ops.aln -- Pure-Alien Wasm32/WS/SSE/Chromium step builders
+;;; for tests/web/browser_e2e_test.aln via tests/web/desktop_e2e_shim.mjs.
+
+(module browser_e2e_ops
+  (export run-browser-cmds)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import web_test_helpers :as h)
+  (import web_bridge :as b)
+
+  ;; Helper steps defining openWs and openSse in node_bridge env.
+  (def- net-helpers () -> (list any)
+    (list
+      (b/s-let "openWs" (b/jafn (list "url" "origin") (list
+        (b/s-let "msgs" (b/jvec)) (b/s-let "waiters" (b/jvec)) (b/s-defer "openD")
+        (b/s-let "_opts" (b/jcond (b/r "origin") (b/jmap (list (cons "headers" (b/jmap (list (cons "Origin" (b/r "origin"))))))) (b/jundef)))
+        (b/s-new "ws" "WebSocket" (list (b/r "url") (b/r "_opts")))
+        (b/s-call "tm" "setTimeout" (list (b/jfn nil (list (b/s-try "_c" (list "ws" "close") nil) (b/s-reject "openD" (b/jmap (list (cons "message" "ws open timeout"))))) (b/jundef)) 5000))
+        (b/s-let "nextJson" (b/jafn nil (list
+          (b/s-let "_raw" "")
+          (b/s-if2 (b/jgt (b/jlen (b/r "msgs")) 0)
+            (list (b/s-call "_m" (list "msgs" "shift") nil) (b/s-mut "_raw" (b/r "_m")))
+            (list (b/s-defer "mD")
+              (b/s-call "_mt" "setTimeout" (list (b/jfn nil (list (b/s-reject "mD" (b/jmap (list (cons "message" "ws msg timeout"))))) (b/jundef)) 5000))
+              (b/s-push "waiters" (b/jfn (list "s") (list (b/s-call0 "clearTimeout" (list (b/r "_mt"))) (b/s-resolve "mD" (b/r "s"))) (b/jundef)))
+              (b/s-await "_m" (b/rp (list "mD" "promise"))) (b/s-mut "_raw" (b/r "_m"))))) (b/jparse (b/r "_raw"))))
+        (b/s-call0 (list "ws" "addEventListener") (list "open" (b/jfn nil (list
+          (b/s-call0 "clearTimeout" (list (b/r "tm")))
+          (b/s-resolve "openD" (b/jmap (list (cons "nextJson" (b/r "nextJson")) (cons "close" (b/jfn nil (list (b/s-try "_c" (list "ws" "close") nil)) (b/jundef))))))) (b/jundef))))
+        (b/s-call0 (list "ws" "addEventListener") (list "message" (b/jfn (list "ev") (list
+          (b/s-let "_s" (b/sstr (b/rp (list "ev" "data"))))
+          (b/s-if2 (b/jgt (b/jlen (b/r "waiters")) 0)
+            (list (b/s-call "_w" (list "waiters" "shift") nil) (b/s-call0 "_w" (list (b/r "_s"))))
+            (list (b/s-push "msgs" (b/r "_s"))))) (b/jundef))))
+        (b/s-call0 (list "ws" "addEventListener") (list "error" (b/jfn nil (list (b/s-call0 "clearTimeout" (list (b/r "tm"))) (b/s-reject "openD" (b/jmap (list (cons "message" "ws error"))))) (b/jundef))))
+        (b/s-await "_res" (b/rp (list "openD" "promise")))) (b/r "_res")))
+      (b/s-let "openSse" (b/jafn (list "url") (list
+        (b/s-new "ac" "AbortController" nil)
+        (b/s-call "resp" "fetch" (list (b/r "url") (b/jmap (list (cons "headers" (b/jmap (list (cons "Accept" "text/event-stream")))) (cons "signal" (b/rp (list "ac" "signal")))))))
+        (b/s-let "events" (b/jvec)) (b/s-let "waiters" (b/jvec))
+        (b/s-call "reader" (list "resp" "body" "getReader") nil) (b/s-new "dec" "TextDecoder" nil) (b/s-let "buf" "")
+        (b/s-let "pump" (b/jafn nil (list
+          (b/s-try-blk (list
+            (b/s-let "alive" (b/jt))
+            (b/s-while (b/r "alive") (list
+              (b/s-call "rd" (list "reader" "read") nil)
+              (b/s-if2 (b/rp (list "rd" "done")) (list (b/s-mut "alive" (b/jf)))
+                (list
+                  (b/s-call "_ch" (list "dec" "decode") (list (b/rp (list "rd" "value")) (b/jmap (list (cons "stream" (b/jt))))))
+                  (b/s-mut "buf" (b/jcat (list (b/r "buf") (b/r "_ch"))))
+                  (b/s-let "more" (b/jt))
+                  (b/s-while (b/r "more") (list
+                    (b/s-call "sep" (list "buf" "indexOf") (list "\n\n"))
+                    (b/s-if2 (b/jlt (b/r "sep") 0) (list (b/s-mut "more" (b/jf)))
+                      (list
+                        (b/s-let "blk" (b/jslice (b/r "buf") 0 (b/r "sep")))
+                        (b/s-mut "buf" (b/jslice (b/r "buf") (b/jadd (b/r "sep") 2) (b/jundef)))
+                        (b/s-let "evName" "message") (b/s-let "dl" (b/jvec))
+                        (b/s-each "ln" (b/jsplit (b/r "blk") "\n") (list
+                          (b/s-if (b/jnot (b/jsw (b/r "ln") ":")) (list
+                            (b/s-if2 (b/jsw (b/r "ln") "event:")
+                              (list (b/s-let "_sl" (b/jslice (b/r "ln") 6 (b/jundef))) (b/s-call "_t" (list "_sl" "trim") nil) (b/s-mut "evName" (b/r "_t")))
+                              (list (b/s-if (b/jsw (b/r "ln") "data:")
+                                (list (b/s-let "_sl" (b/jslice (b/r "ln") 5 (b/jundef))) (b/s-call "_t" (list "_sl" "trim") nil) (b/s-push "dl" (b/r "_t"))))))))))
+                        (b/s-if (b/jgt (b/jlen (b/r "dl")) 0) (list
+                          (b/s-call "_dj" (list "dl" "join") (list "\n"))
+                          (b/s-let "_ev" (b/jmap (list (cons "event" (b/r "evName")) (cons "data" (b/jparse (b/r "_dj"))))))
+                          (b/s-if2 (b/jgt (b/jlen (b/r "waiters")) 0)
+                            (list (b/s-call "_w" (list "waiters" "shift") nil) (b/s-call0 "_w" (list (b/r "_ev"))))
+                            (list (b/s-push "events" (b/r "_ev"))))))))))))))) "_sse_err" nil nil)) (b/jundef)))
+        (b/s-start "_bg" "pump" nil)
+        (b/s-call "_ct" (list "resp" "headers" "get") (list "content-type"))
+        (b/s-let "nextEvent" (b/jafn nil (list
+          (b/s-let "_r" (b/jn))
+          (b/s-if2 (b/jgt (b/jlen (b/r "events")) 0)
+            (list (b/s-call "_e" (list "events" "shift") nil) (b/s-mut "_r" (b/r "_e")))
+            (list (b/s-defer "eD")
+              (b/s-call "_et" "setTimeout" (list (b/jfn nil (list (b/s-reject "eD" (b/jmap (list (cons "message" "sse timeout"))))) (b/jundef)) 5000))
+              (b/s-push "waiters" (b/jfn (list "ev") (list (b/s-call0 "clearTimeout" (list (b/r "_et"))) (b/s-resolve "eD" (b/r "ev"))) (b/jundef)))
+              (b/s-await "_e" (b/rp (list "eD" "promise"))) (b/s-mut "_r" (b/r "_e"))))) (b/r "_r"))))
+        (b/jmap (list (cons "status" (b/rp (list "resp" "status"))) (cons "ct" (b/jor (list (b/r "_ct") "")))
+          (cons "nextEvent" (b/r "nextEvent")) (cons "close" (b/jfn nil (list (b/s-call0 (list "ac" "abort") nil)) (b/jundef)))))))))
+
+  ;; Helper step defining runChromium for optional Playwright Chromium verification.
+  (def- chromium-helper () -> (list any)
+    (list
+      (b/s-let "runChromium" (b/jafn (list "baseUrl" "port") (list
+        (b/s-mk "pw" "launch_chromium" (b/jmap (list (cons "repoRoot" (b/r "REPO_ROOT")))))
+        (b/s-let "res" (b/jmap (list (cons "skipped" (b/jt)) (cons "reason" (b/jor (list (b/ropt (list "pw" "reason")) "playwright not found"))))))
+        (b/s-if (b/rp (list "pw" "available")) (list
+          (b/s-let "br" (b/rp (list "pw" "browser")))
+          (b/s-try-blk
+            (list
+              (b/s-call "ctx" (list "br" "newContext") nil) (b/s-call "page" (list "ctx" "newPage") nil)
+              (b/s-let "cErrs" (b/jvec)) (b/s-let "pErrs" (b/jvec))
+              (b/s-call0 (list "page" "on") (list "console" (b/jfn (list "m") (list (b/s-call "_mt" (list "m" "type") nil) (b/s-if (b/jeq (b/r "_mt") "error") (list (b/s-call "_tx" (list "m" "text") nil) (b/s-push "cErrs" (b/r "_tx"))))) (b/jundef))))
+              (b/s-call0 (list "page" "on") (list "pageerror" (b/jfn (list "e") (list (b/s-push "pErrs" (b/sstr (b/r "e")))) (b/jundef))))
+              (b/s-call0 (list "page" "addInitScript") (list "window.__cspViolations = []; document.addEventListener('securitypolicyviolation', (e) => window.__cspViolations.push(e.violatedDirective + ':' + e.blockedURI));"))
+              (b/s-call "resp" (list "page" "goto") (list (b/jcat (list (b/r "baseUrl") "/")) (b/jmap (list (cons "waitUntil" "domcontentloaded")))))
+              (b/s-call0 (list "page" "waitForFunction") (list "() => document.getElementById('u-wasm-status')?.textContent === 'ready' && document.getElementById('u-ws-status')?.textContent === 'connected' && document.getElementById('u-sse-status')?.textContent === 'connected'" (b/jn) (b/jmap (list (cons "timeout" 10000)))))
+              (b/s-call "_locI" (list "page" "locator") (list "#u-items")) (b/s-call "itemsText" (list "_locI" "innerText") nil)
+              (b/s-call "xssRan" (list "page" "evaluate") (list "() => Boolean(window.__xss)"))
+              (b/s-call "loadCsp" (list "page" "evaluate") (list "() => [...window.__cspViolations]"))
+              (b/s-let "loadPE" (b/jslice (b/r "pErrs") 0 (b/jundef))) (b/s-let "loadCE" (b/jslice (b/r "cErrs") 0 (b/jundef)))
+              (b/s-call "_locC" (list "page" "locator") (list "#u-counter")) (b/s-call "_bT" (list "_locC" "textContent") nil) (b/s-let "before" (b/num (b/r "_bT")))
+              (b/s-call0 (list "page" "click") (list "#u-rpc-btn"))
+              (b/s-call0 (list "page" "waitForFunction") (list "(w) => Number(document.getElementById('u-counter')?.textContent) === w" (b/jadd (b/r "before") 1) (b/jmap (list (cons "timeout" 5000)))))
+              (b/s-call "_aT" (list "_locC" "textContent") nil) (b/s-let "after" (b/num (b/r "_aT")))
+              (b/s-call "bigMax" (list "page" "evaluate") (list "async () => window.__alienWeb.rpcClient.callHttpUnaryI61('/rpc', (1n << 60n) - 1n, window.__alienWeb.schemaHash)"))
+              (b/s-let "marker" (b/jcat (list "ChromiumLiveNote-" (b/r "port"))))
+              (b/s-call0 (list "page" "fill") (list "#u-note-input" (b/r "marker")))
+              (b/s-call0 (list "page" "click") (list "#u-add-btn"))
+              (b/s-call0 (list "page" "waitForFunction") (list "(m) => (document.getElementById('u-items')?.textContent || '').includes(m) && (document.getElementById('u-ws-log')?.textContent || '').includes(m) && (document.getElementById('u-sse-log')?.textContent || '').includes(m)" (b/r "marker") (b/jmap (list (cons "timeout" 5000)))))
+              (b/s-call "postCsp" (list "page" "evaluate") (list "() => [...window.__cspViolations]"))
+              (b/s-call "_st" (list "resp" "status") nil)
+              (b/s-mut "res" (b/jmap (list (cons "skipped" (b/jf)) (cons "status" (b/r "_st")) (cons "itemsText" (b/r "itemsText"))
+                (cons "xssRan" (b/r "xssRan")) (cons "loadCsp" (b/r "loadCsp")) (cons "loadPageErrs" (b/r "loadPE")) (cons "loadConsErrs" (b/r "loadCE"))
+                (cons "before" (b/r "before")) (cons "after" (b/r "after")) (cons "bigMax" (b/r "bigMax")) (cons "postCsp" (b/r "postCsp"))
+                (cons "postPageErrs" (b/r "pErrs")) (cons "postConsErrs" (b/r "cErrs"))))))
+            "" nil (list (b/s-call0 (list "br" "close") nil)))))) (b/r "res")))))
+
+  ;; Command dispatcher steps for validate, rpc_suite, fanout, and chromium.
+  (def- dispatch-steps ((cmds-vec (vec any))) -> (list any)
+    (list
+      (b/s-let "out" (b/jvec))
+      (b/s-try-blk
+        (list (b/s-each "c" (b/jraw cmds-vec) (list
+          (b/s-try-blk
+            (list
+              (b/s-let "op" (b/rp (list "c" "op")))
+              (b/s-if (b/jeq (b/r "op") "validate") (list
+                (b/s-wasm-val "_v" (b/r "wasmBytes")) (b/s-call "_e1" (list "cli" "encodeI61") (list (b/bi 1)))
+                (b/s-push "out" (b/jmap (list (cons "ok" (b/jt)) (cons "valid" (b/r "_v")) (cons "oneHex" (b/hexof (b/r "_e1"))))))))
+              (b/s-if (b/jeq (b/r "op") "rpc_suite") (list
+                (b/s-let "incs" (b/jvec))
+                (b/s-for "_i" 0 (b/rp (list "c" "count")) (list
+                  (b/s-call "_iv" (list "cli" "callHttpUnaryI61") (list (b/rp (list "c" "url")) (b/bi 1) (b/rp (list "c" "hash"))))
+                  (b/s-push "incs" (b/r "_iv"))))
+                (b/s-let "_eps" (b/jvec))
+                (b/s-each "_ev" (b/rp (list "c" "edges")) (list (b/s-start "_ep" (list "cli" "callHttpUnaryI61") (list (b/rp (list "c" "url")) (b/bi (b/r "_ev")) (b/rp (list "c" "hash")))) (b/s-push "_eps" (b/r "_ep"))))
+                (b/s-call "edges" (list "Promise" "all") (list (b/r "_eps")))
+                (b/s-try "badHash" (list "cli" "callHttpUnaryI61") (list (b/rp (list "c" "url")) (b/bi 1) "999999"))
+                (b/s-try "nullHash" (list "cli" "callHttpUnaryI61") (list (b/rp (list "c" "url")) (b/bi 1) (b/jn)))
+                (b/s-try "oobHi" (list "cli" "encodeI61") (list (b/bi (b/rp (list "c" "oobHi")))))
+                (b/s-try "oobLo" (list "cli" "encodeI61") (list (b/bi (b/rp (list "c" "oobLo")))))
+                (b/s-push "out" (b/jmap (list (cons "ok" (b/jt)) (cons "incs" (b/r "incs")) (cons "edges" (b/r "edges"))
+                  (cons "badHash" (b/r "badHash")) (cons "nullHash" (b/r "nullHash"))
+                  (cons "oobHi" (b/jmap (list (cons "ok" (b/rp (list "oobHi" "ok"))) (cons "name" (b/rp (list "oobHi" "name"))) (cons "isRangeError" (b/jinstof (b/rp (list "oobHi" "raw")) (b/r "RangeError"))))))
+                  (cons "oobLo" (b/jmap (list (cons "ok" (b/rp (list "oobLo" "ok"))) (cons "name" (b/rp (list "oobLo" "name"))) (cons "isRangeError" (b/jinstof (b/rp (list "oobLo" "raw")) (b/r "RangeError")))))))))))
+              (b/s-if (b/jeq (b/r "op") "fanout") (list
+                (b/s-let "ws1" (b/jn)) (b/s-let "ws2" (b/jn)) (b/s-let "sse" (b/jn))
+                (b/s-try-blk
+                  (list
+                    (b/s-call "_w1" "openWs" (list (b/rp (list "c" "wsUrl")) (b/rp (list "c" "baseUrl")))) (b/s-mut "ws1" (b/r "_w1"))
+                    (b/s-call "_w2" "openWs" (list (b/rp (list "c" "wsUrl")) (b/rp (list "c" "baseUrl")))) (b/s-mut "ws2" (b/r "_w2"))
+                    (b/s-call "_ss" "openSse" (list (b/jcat (list (b/rp (list "c" "baseUrl")) "/events")))) (b/s-mut "sse" (b/r "_ss"))
+                    (b/s-sleep 40) (b/s-let "postSt" (b/jvec))
+                    (b/s-each "_t" (b/rp (list "c" "titles")) (list
+                      (b/s-call "_pr" "fetch" (list (b/jcat (list (b/rp (list "c" "baseUrl")) "/api/items"))
+                        (b/jmap (list (cons "method" "POST") (cons "headers" (b/jmap (list (cons "content-type" "application/json")))) (cons "body" (b/jstr (b/jmap (list (cons "title" (b/r "_t"))))))))))
+                      (b/s-push "postSt" (b/rp (list "_pr" "status")))))
+                    (b/s-call "rpcCnt" (list "cli" "callHttpUnaryI61") (list (b/jcat (list (b/rp (list "c" "baseUrl")) "/rpc")) (b/bi (b/rp (list "c" "delta"))) (b/rp (list "c" "hash"))))
+                    (b/s-let "w1m" (b/jvec)) (b/s-let "w2m" (b/jvec)) (b/s-let "ssem" (b/jvec))
+                    (b/s-for "_i" 0 (b/jadd (b/jlen (b/rp (list "c" "titles"))) 1) (list
+                      (b/s-start "_p1" (list "ws1" "nextJson") nil) (b/s-start "_p2" (list "ws2" "nextJson") nil) (b/s-start "_p3" (list "sse" "nextEvent") nil)
+                      (b/s-all "_ms" (list (b/r "_p1") (b/r "_p2") (b/r "_p3")))
+                      (b/s-push "w1m" (b/rp (list "_ms" 0))) (b/s-push "w2m" (b/rp (list "_ms" 1))) (b/s-push "ssem" (b/rp (list "_ms" 2)))))
+                    (b/s-push "out" (b/jmap (list (cons "ok" (b/jt)) (cons "sseStatus" (b/rp (list "sse" "status"))) (cons "sseCt" (b/rp (list "sse" "ct")))
+                      (cons "postStatuses" (b/r "postSt")) (cons "rpcCount" (b/r "rpcCnt")) (cons "ws1" (b/r "w1m")) (cons "ws2" (b/r "w2m")) (cons "sse" (b/r "ssem"))))))
+                  "" nil (list (b/s-if (b/r "ws1") (list (b/s-call0 (list "ws1" "close") nil)))
+                               (b/s-if (b/r "ws2") (list (b/s-call0 (list "ws2" "close") nil)))
+                               (b/s-if (b/r "sse") (list (b/s-call0 (list "sse" "close") nil)))))))
+              (b/s-if (b/jeq (b/r "op") "chromium") (list
+                (b/s-call "_cr" "runChromium" (list (b/rp (list "c" "baseUrl")) (b/rp (list "c" "port"))))
+                (b/s-push "out" (b/jspread (list (b/jmap (list (cons "ok" (b/jt)))) (b/r "_cr")))))))
+            "_e" (list (b/s-push "out" (b/jmap (list (cons "ok" (b/jf)) (cons "err" (b/rp (list "_e" "err"))))))) nil))))
+        "" nil (list (b/s-call0 (list "cli" "close") nil)))
+      (b/s-out "out" (b/r "out"))))
+
+  ;; Execute browser_e2e commands JSON through bounded desktop_e2e_shim.mjs and return result vector.
+  (def run-browser-cmds ((to-bin str) (node-bin str) (root str) (wasm-path str) (cmds-json str)) -> (vec any) (!io !fs-ro !exec)
+    (let* ((dec (j/decode cmds-json))
+           (_ (h/chk (eq (car dec) 'ok) "browser_e2e_ops invalid cmds JSON"))
+           (init (list (b/s-imp "wb" (sh/path-join root "lib/web/wasm_bridge.mjs"))
+                       (b/s-read "wasmBytes" wasm-path "bin")
+                       (b/s-call "cli" (list "wb" "createAlienRpcWasmClient") (list (b/r "wasmBytes")))))
+           (steps (append init (append (net-helpers) (append (chromium-helper) (dispatch-steps (cdr dec))))))
+           (res (b/run-steps (list to-bin "-k" "5" "45" node-bin) root steps "browser_e2e")))
+      (j/jget-vec res "out" (vec))))
+)

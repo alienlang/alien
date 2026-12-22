@@ -1,0 +1,203 @@
+;;; tests/web/touch_wasm32_aot_ops.aln -- Pure-Alien Wasm32 VM+AOT step builders
+;;; for tests/web/touch_wasm32_aot_test.aln via tests/web/desktop_e2e_shim.mjs.
+
+(module touch_wasm32_aot_ops
+  (export build-aot-steps)
+
+  (import sh :as sh)
+  (import web_bridge :as b)
+
+  ;; Helper steps defining stepRaw, vpEv, tapEv, findTap, strsOf in node_bridge env.
+  (def- step-helpers () -> (list any)
+    (list
+      (b/s-let "hex" (b/jfn (list "b") nil (b/jcond (b/r "b") (b/hexof (b/r "b")) (b/jn))))
+      (b/s-let "stepRaw" (b/jfn (list "ex" "mem" "evBytes") (list
+        (b/s-call "_bp1" (list "ex" "am_wasm_buf_ptr") (list 1))
+        (b/s-new "_u8a" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "_bp1") (b/jlen (b/r "evBytes"))))
+        (b/s-call0 (list "_u8a" "set") (list (b/r "evBytes")))
+        (b/s-call "st" (list "ex" "am_wasm_step") (list (b/jlen (b/r "evBytes"))))
+        (b/s-call "outPtr" (list "ex" "am_wasm_out_ptr") nil)
+        (b/s-let "res" (b/jn))
+        (b/s-for "_loop" 0 64 (list
+          (b/s-if (b/jeq (b/r "st") (b/rp (list "pr" "AM_STATUS_MEASURE_PENDING"))) (list
+            (b/s-new "_dv" "DataView" (list (b/rp (list "mem" "buffer")) (b/r "outPtr") 32))
+            (b/s-call "_tok" (list "_dv" "getBigUint64") (list 8 (b/jt)))
+            (b/s-call "_p" (list "_dv" "getUint32") (list 16 (b/jt))) (b/s-call "_l" (list "_dv" "getUint32") (list 20 (b/jt)))
+            (b/s-call "_m0" (list "_dv" "getUint32") (list 24 (b/jt))) (b/s-call "_m1" (list "_dv" "getUint32") (list 28 (b/jt)))
+            (b/s-new "_qb" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "_p") (b/r "_l")))
+            (b/s-call "_q" (list "cd" "decodeAmmq") (list (b/r "_qb")))
+            (b/s-let "_mr" (b/jmap-arr (b/rp (list "_q" "reqs")) "rq"
+              (b/jmap (list (cons "id" (b/rp (list "rq" "id")))
+                            (cons "w" (b/jcond (b/jlt (b/jcond (b/jgt (b/rp (list "rq" "maxWQ4")) 0) (b/rp (list "rq" "maxWQ4")) 6400)
+                                                      (b/jcond (b/jgt (b/jmul (b/jlen (b/rp (list "rq" "text"))) 128) 16) (b/jmul (b/jlen (b/rp (list "rq" "text"))) 128) 16))
+                                               (b/jcond (b/jgt (b/rp (list "rq" "maxWQ4")) 0) (b/rp (list "rq" "maxWQ4")) 6400)
+                                               (b/jcond (b/jgt (b/jmul (b/jlen (b/rp (list "rq" "text"))) 128) 16) (b/jmul (b/jlen (b/rp (list "rq" "text"))) 128) 16)))
+                            (cons "h" 320)))))
+            (b/s-call "_ammr" (list "cd" "encodeAmmr") (list (b/r "_m1") (b/r "_tok") (b/r "_m0") (b/r "_mr")))
+            (b/s-call "_bp2" (list "ex" "am_wasm_buf_ptr") (list 2))
+            (b/s-new "_u8b" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "_bp2") (b/jlen (b/r "_ammr"))))
+            (b/s-call0 (list "_u8b" "set") (list (b/r "_ammr")))
+            (b/s-call "_st2" (list "ex" "am_wasm_provide_measures") (list (b/r "_tok") (b/jlen (b/r "_ammr"))))
+            (b/s-mut "st" (b/r "_st2"))))))
+        (b/s-if2 (b/jne (b/r "st") (b/rp (list "pr" "AM_STATUS_PATCH_PENDING")))
+          (list (b/s-mut "res" (b/jmap (list (cons "status" (b/r "st")) (cons "patch" (b/jn))))))
+          (list
+            (b/s-new "_dv2" "DataView" (list (b/rp (list "mem" "buffer")) (b/r "outPtr") 32))
+            (b/s-call "_tok2" (list "_dv2" "getBigUint64") (list 8 (b/jt)))
+            (b/s-call "_p2" (list "_dv2" "getUint32") (list 16 (b/jt))) (b/s-call "_l2" (list "_dv2" "getUint32") (list 20 (b/jt)))
+            (b/s-new "_pb" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "_p2") (b/r "_l2")))
+            (b/s-call "_cp" (list "_pb" "slice") nil)
+            (b/s-call "_cm" (list "ex" "am_wasm_commit") (list (b/r "_tok2")))
+            (b/s-if (b/jne (b/r "_cm") 0) (list (b/s-throw "commit failed" "")))
+            (b/s-call0 (list "ex" "am_wasm_read_effects") nil) (b/s-call0 (list "ex" "am_wasm_ack_effects") nil)
+            (b/s-mut "res" (b/jmap (list (cons "status" (b/r "st")) (cons "patch" (b/r "_cp")))))))) (b/r "res")))
+      (b/s-let "vpEv" (b/jfn (list "ex") (list
+        (b/s-call "_ve" (list "ex" "am_wasm_committed_view_epoch") nil) (b/s-call "_fs" (list "ex" "am_wasm_committed_frame_seq") nil)
+        (b/s-call "_r" (list "cd" "encodeEvBatch") (list 0 (b/r "_ve") (b/r "_fs") (b/jlist (list (b/jmap (list
+          (cons "kind" (b/rp (list "pr" "AM_EV_VIEWPORT"))) (cons "target" 0) (cons "handler" 0) (cons "ts" 0)
+          (cons "arg0" (b/bi 16)) (cons "arg1" 6288) (cons "arg2" 13632) (cons "arg3" 0) (cons "arg4" 0) (cons "aux" 1)))))))) (b/r "_r")))
+      (b/s-let "tapEv" (b/jfn (list "ex" "tid") (list
+        (b/s-call "_ve" (list "ex" "am_wasm_committed_view_epoch") nil) (b/s-call "_fs" (list "ex" "am_wasm_committed_frame_seq") nil)
+        (b/s-call "_r" (list "cd" "encodeEvBatch") (list 0 (b/r "_ve") (b/r "_fs") (b/jlist (list (b/jmap (list
+          (cons "kind" (b/rp (list "pr" "AM_EV_TAP"))) (cons "target" (b/r "tid")) (cons "handler" 1) (cons "ts" 100)
+          (cons "arg0" (b/bi 0)) (cons "arg1" 0) (cons "arg2" 0) (cons "arg3" (b/r "_ve")) (cons "arg4" 0) (cons "aux" 0)))))))) (b/r "_r")))
+      (b/s-let "findTap" (b/jfn (list "patch" "prof") (list
+        (b/s-call "_d" (list "cd" "decodeAmbp") (list (b/r "patch") (b/r "prof")))
+        (b/s-let "_f" (b/jfind (b/rp (list "_d" "ops")) "o"
+          (b/jand (list (b/jeq (b/rp (list "o" "op")) (b/rp (list "pr" "AM_BP_BIND_EVENT")))
+                        (b/jeq (b/rp (list "o" "ev")) (b/rp (list "pr" "AM_EV_TAP")))
+                        (b/jeq (b/rp (list "o" "handler")) 1)))))) (b/jor (list (b/ropt (list "_f" "id")) 0))))
+      (b/s-let "strsOf" (b/jfn (list "patch" "prof") (list
+        (b/s-let "_r" (b/jvec))
+        (b/s-if (b/r "patch") (list (b/s-call "_d" (list "cd" "decodeAmbp") (list (b/r "patch") (b/r "prof")))
+          (b/s-mut "_r" (b/jmap-arr (b/jfilter (b/rp (list "_d" "ops")) "o" (b/jne (b/ropt (list "o" "str")) (b/jundef))) "o" (b/rp (list "o" "str"))))))) (b/r "_r")))))
+
+  ;; Helper steps defining runVm and runAot in node_bridge env.
+  (def- runner-helpers () -> (list any)
+    (list
+      (b/s-let "runVm" (b/jafn (list "prefix" "prof" "tier") (list
+        (b/s-wasm-inst "_vi" (b/r "vmBytes") (b/jmap nil))
+        (b/s-let "ex" (b/rp (list "_vi" "exports"))) (b/s-let "mem" (b/rp (list "ex" "memory")))
+        (b/s-call "_ir" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier")))
+        (b/s-if (b/jne (b/r "_ir") 0) (list (b/s-throw "vm init" "")))
+        (b/s-read "bc" (b/jcat (list (b/r "prefix") ".ambc")) "bin")
+        (b/s-call "_bp0" (list "ex" "am_wasm_buf_ptr") (list 0))
+        (b/s-new "_u8" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "_bp0") (b/jlen (b/r "bc"))))
+        (b/s-call0 (list "_u8" "set") (list (b/r "bc")))
+        (b/s-call "_lr" (list "ex" "am_wasm_load_bytecode") (list (b/jlen (b/r "bc"))))
+        (b/s-if (b/jne (b/r "_lr") 0) (list (b/s-throw "vm load" "")))
+        (b/s-call "_ev1" "vpEv" (list (b/r "ex"))) (b/s-call "p1" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev1")))
+        (b/s-let "p2" (b/jn))
+        (b/s-if (b/rp (list "p1" "patch")) (list
+          (b/s-call "_tid" "findTap" (list (b/rp (list "p1" "patch")) (b/r "prof")))
+          (b/s-call "_ev2" "tapEv" (list (b/r "ex") (b/r "_tid")))
+          (b/s-call "_p2" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev2"))) (b/s-mut "p2" (b/r "_p2"))))
+        (b/s-call0 (list "ex" "am_wasm_destroy") nil)
+        (b/s-call "_h1" "hex" (list (b/rp (list "p1" "patch"))))
+        (b/s-let "_p2o" (b/jn)) (b/s-let "_strs" (b/jvec))
+        (b/s-if (b/r "p2") (list (b/s-call "_h2" "hex" (list (b/rp (list "p2" "patch"))))
+          (b/s-mut "_p2o" (b/jmap (list (cons "status" (b/rp (list "p2" "status"))) (cons "patch" (b/r "_h2")))))
+          (b/s-call "_st" "strsOf" (list (b/rp (list "p2" "patch")) (b/r "prof"))) (b/s-mut "_strs" (b/r "_st")))))
+        (b/jmap (list (cons "p1" (b/jmap (list (cons "status" (b/rp (list "p1" "status"))) (cons "patch" (b/r "_h1"))))) (cons "p2" (b/r "_p2o")) (cons "strs" (b/r "_strs"))))))
+      (b/s-let "runAot" (b/jafn (list "prefix" "prof" "tier" "restart" "hookMode") (list
+        (b/s-read "appBytes" (b/jcat (list (b/r "prefix") ".aot.wasm")) "bin")
+        (b/s-wasm-val "valid" (b/r "appBytes"))
+        (b/s-let "appExp" (b/jn)) (b/s-let "armed" (b/jf)) (b/s-let "fired" (b/jf)) (b/s-let "constCalls" 0)
+        (b/s-wasm-inst "_ci" (b/r "coreBytes") (b/jmap (list (cons "app" (b/jmap (list
+          (cons "init" (b/jfn (list "c" "o") (list (b/s-call "_r" (list "appExp" "init") (list (b/r "c") (b/r "o")))) (b/r "_r")))
+          (cons "update" (b/jfn (list "c" "s" "e" "o") (list (b/s-call "_r" (list "appExp" "update") (list (b/r "c") (b/r "s") (b/r "e") (b/r "o")))) (b/r "_r")))
+          (cons "view" (b/jfn (list "c" "s" "o") (list (b/s-call "_r" (list "appExp" "view") (list (b/r "c") (b/r "s") (b/r "o")))) (b/r "_r")))
+          (cons "render_row" (b/jfn (list "c" "s" "l" "i" "o") (list (b/s-call "_r" (list "appExp" "render_row") (list (b/r "c") (b/r "s") (b/r "l") (b/r "i") (b/r "o")))) (b/r "_r")))
+          (cons "meta" (b/jfn (list "w") (list (b/s-call "_r" (list "appExp" "meta") (list (b/r "w")))) (b/r "_r")))))))))
+        (b/s-let "ex" (b/rp (list "_ci" "exports"))) (b/s-let "mem" (b/rp (list "ex" "memory")))
+        (b/s-call "uninitRc" (list "ex" "am_wasm_register_aot") nil)
+        (b/s-call "_rdb" (list "ex" "am_wasm_rodata_base") nil) (b/s-call "_asb" (list "ex" "am_wasm_argstack_base") nil)
+        (b/s-new "roGlobal" (list "WebAssembly" "Global") (list (b/jmap (list (cons "value" "i32") (cons "mutable" (b/jf)))) (b/r "_rdb")))
+        (b/s-new "spGlobal" (list "WebAssembly" "Global") (list (b/jmap (list (cons "value" "i32") (cons "mutable" (b/jt)))) (b/r "_asb")))
+        (b/s-let "env" (b/jspread (list (b/r "ex") (b/jmap (list (cons "memory" (b/r "mem")) (cons "rodata_base" (b/r "roGlobal")) (cons "aot_sp" (b/r "spGlobal")))))))
+        (b/s-if (b/r "hookMode") (list
+          (b/s-each "_ent" (b/jentries (b/r "ex")) (list
+            (b/s-let "_nm" (b/rp (list "_ent" 0))) (b/s-let "_fn" (b/rp (list "_ent" 1)))
+            (b/s-if (b/jeq (b/jtypeof (b/r "_fn")) "function") (list
+              (b/s-set "env" (b/r "_nm") (b/jfn nil (list
+                (b/s-if (b/jand (list (b/jeq (b/r "hookMode") "fuel_zero") (b/r "armed") (b/jsw (b/r "_nm") "am_rt_")))
+                  (list (b/s-new "_dv" "DataView" (list (b/rp (list "mem" "buffer"))))
+                        (b/s-call0 (list "_dv" "setBigInt64") (list (b/jadd (b/rp (list "$args" 0)) 48) (b/bi 0) (b/jt)))
+                        (b/s-mut "armed" (b/jf)) (b/s-mut "fired" (b/jt))))
+                (b/s-if (b/jand (list (b/jeq (b/r "hookMode") "tail_fuel1") (b/r "armed") (b/jeq (b/r "_nm") "am_rt_const_str")))
+                  (list (b/s-inc "constCalls" 1)
+                        (b/s-if (b/jeq (b/r "constCalls") 1) (list (b/s-new "_dv" "DataView" (list (b/rp (list "mem" "buffer"))))
+                          (b/s-call0 (list "_dv" "setBigInt64") (list (b/jadd (b/rp (list "$args" 0)) 48) (b/bi 1) (b/jt)))))))
+                (b/s-call "_rv" (list "_fn" "apply") (list (b/jundef) (b/r "$args")))) (b/r "_rv")))))))))
+        (b/s-wasm-inst "_ai" (b/r "appBytes") (b/jmap (list (cons "env" (b/r "env")))))
+        (b/s-mut "appExp" (b/rp (list "_ai" "exports")))
+        (b/s-let "turn" (b/jfn nil (list
+          (b/s-call "_i1" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier")))
+          (b/s-call "_i2" (list "ex" "am_wasm_register_aot") nil)
+          (b/s-if (b/jor (list (b/jne (b/r "_i1") 0) (b/jne (b/r "_i2") 0))) (list (b/s-throw "aot init" "")))
+          (b/s-call "_ev1" "vpEv" (list (b/r "ex"))) (b/s-call "p1" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev1")))
+          (b/s-if (b/jand (list (b/rp (list "p1" "patch")) (b/r "hookMode"))) (list (b/s-mut "armed" (b/jt))))
+          (b/s-let "p2" (b/jn))
+          (b/s-if (b/rp (list "p1" "patch")) (list
+            (b/s-call "_tid" "findTap" (list (b/rp (list "p1" "patch")) (b/r "prof")))
+            (b/s-call "_ev2" "tapEv" (list (b/r "ex") (b/r "_tid")))
+            (b/s-call "_p2" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev2"))) (b/s-mut "p2" (b/r "_p2"))))
+          (b/s-call0 (list "ex" "am_wasm_destroy") nil)
+          (b/s-call "_as2" (list "ex" "am_wasm_argstack_base") nil)
+          (b/s-let "leaked" (b/jne (b/rp (list "spGlobal" "value")) (b/r "_as2")))
+          (b/s-call "_h1" "hex" (list (b/rp (list "p1" "patch")))) (b/s-let "_p2o" (b/jn))
+          (b/s-if (b/r "p2") (list (b/s-call "_h2" "hex" (list (b/rp (list "p2" "patch"))))
+            (b/s-mut "_p2o" (b/jmap (list (cons "status" (b/rp (list "p2" "status"))) (cons "patch" (b/r "_h2"))))))))
+          (b/jmap (list (cons "p1" (b/jmap (list (cons "status" (b/rp (list "p1" "status"))) (cons "patch" (b/r "_h1"))))) (cons "p2" (b/r "_p2o")) (cons "leaked" (b/r "leaked"))))))
+        (b/s-call "first" "turn" nil) (b/s-let "second" (b/jn))
+        (b/s-if (b/r "restart") (list (b/s-call "_sec" "turn" nil) (b/s-mut "second" (b/r "_sec")))))
+        (b/jmap (list (cons "valid" (b/r "valid")) (cons "uninitRc" (b/r "uninitRc")) (cons "first" (b/r "first"))
+                      (cons "second" (b/r "second")) (cons "fired" (b/r "fired")) (cons "constCalls" (b/r "constCalls"))))))))
+
+  ;; Build complete node_bridge steps for touch_wasm32_aot_test.aln.
+  (def build-aot-steps ((art-dir str) (cmds-vec (vec any))) -> (list any) !fs-ro
+    (let ((pic-path (sh/path-join art-dir "alienpic.aot.wasm")))
+      (append
+        (list
+          (b/s-imp "cd" "ext/touch/web/am_web_codec.mjs")
+          (b/s-imp "pr" "ext/touch/web/am_web_protocol.mjs")
+          (b/s-read "vmBytes" (sh/path-join art-dir "alien_touch_vm.wasm") "bin")
+          (b/s-read "coreBytes" (sh/path-join art-dir "alien_touch_core.wasm") "bin")
+          (b/s-wasm-val "coreValid" (b/r "coreBytes"))
+          (b/s-wasm-mod "_cm" (b/r "coreBytes"))
+          (b/s-call "_ce" (list "WebAssembly" "Module" "exports") (list (b/r "_cm")))
+          (b/s-let "coreExports" (b/jmap-arr (b/r "_ce") "e" (b/rp (list "e" "name")))))
+        (append (step-helpers)
+          (append (runner-helpers)
+            (list
+              (b/s-let "out" (b/jvec))
+              (b/s-each "c" (b/jraw cmds-vec) (list
+                (b/s-if2 (b/jeq (b/rp (list "c" "op")) "pair")
+                  (list
+                    (b/s-let "_vm" (b/jn))
+                    (b/s-if (b/jnot (b/rp (list "c" "noVm")))
+                      (list (b/s-call "_v" "runVm" (list (b/rp (list "c" "prefix")) (b/rp (list "c" "prof")) (b/rp (list "c" "tier")))) (b/s-mut "_vm" (b/r "_v"))))
+                    (b/s-call "_aot" "runAot" (list (b/rp (list "c" "prefix")) (b/rp (list "c" "prof")) (b/rp (list "c" "tier")) (b/rp (list "c" "restart")) (b/rp (list "c" "hook"))))
+                    (b/s-push "out" (b/jmap (list (cons "vm" (b/r "_vm")) (cons "aot" (b/r "_aot"))))))
+                  (list
+                    (b/s-read "_mb" (b/rp (list "c" "path")) "bin") (b/s-wasm-mod "_mm" (b/r "_mb"))
+                    (b/s-call "_mi" (list "WebAssembly" "Module" "imports") (list (b/r "_mm")))
+                    (b/s-let "_fi" (b/jmap-arr (b/jfilter (b/r "_mi") "i" (b/jand (list (b/jeq (b/rp (list "i" "module")) "env") (b/jeq (b/rp (list "i" "kind")) "function")))) "i" (b/rp (list "i" "name"))))
+                    (b/s-push "out" (b/jmap (list (cons "imps" (b/r "_fi")))))))))
+              (b/s-let "picGz9" -1)
+              (if (sh/file-p pic-path)
+                (b/s-read "_pb" pic-path "bin")
+                (b/s-let "_pb" (b/jn)))
+              (b/s-if (b/r "_pb") (list (b/s-mut "picGz9" (b/gz9-of (b/r "_pb")))))
+              (b/s-outs (list
+                (cons "runtime" (b/jcat (list "Node " (b/r "NODE_VERSION"))))
+                (cons "coreValid" (b/r "coreValid")) (cons "coreExports" (b/r "coreExports"))
+                (cons "coreGz9" (b/gz9-of (b/r "coreBytes"))) (cons "picGz9" (b/r "picGz9"))
+                (cons "proto" (b/jmap (list
+                  (cons "profLegacy" (b/rp (list "pr" "AM_PROFILE_LEGACY_V1"))) (cons "profUi" (b/rp (list "pr" "AM_PROFILE_UI_V1")))
+                  (cons "stPatch" (b/rp (list "pr" "AM_STATUS_PATCH_PENDING"))) (cons "errInvalid" (b/rp (list "pr" "AM_ERR_INVALID")))
+                  (cons "errOverflow" (b/rp (list "pr" "AM_ERR_OVERFLOW"))) (cons "errDivZero" (b/rp (list "pr" "AM_ERR_DIV_ZERO")))
+                  (cons "errFuel" (b/rp (list "pr" "AM_ERR_FUEL"))) (cons "errStack" (b/rp (list "pr" "AM_ERR_STACK")))
+                  (cons "errOom" (b/rp (list "pr" "AM_ERR_OOM"))))))
+                (cons "out" (b/r "out"))))))))))
+)
