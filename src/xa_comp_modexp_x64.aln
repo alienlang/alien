@@ -1166,7 +1166,7 @@
 ;;; ============================================================================
 
 ;; Pad compiler flags `cf` with nil to 14 slots and store `v` at slot 14 (`compiler-host-p`), preserving trailing slots.
-(def- xa-cflags-put14 (cf (i i64) v acc)
+(def xa-cflags-put14 (cf (i i64) v acc)
   (if (fx= i 14)
     (let ((tl (if (pairp cf) (cdr cf) nil)))
       (if (null tl) (reverse (cons v acc)) (xa-append-fast (reverse (cons v acc)) tl)))
