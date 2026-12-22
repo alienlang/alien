@@ -1,0 +1,621 @@
+;;; ext/ml/kernels/emit_moe_route.aln -- Pure-Alien GIR builders for MoE routing,
+;;; auxiliary-loss reduction, prefix scan, deterministic/atomic layout, and router backward.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Covers 7 of the 24 RT_CUDA_MOE_PTX kernels.
+
+(module emit_moe_route
+  (import ptx_emit_cabi :as cg)
+  (import emit_moe_util :as mu)
+  (export k-moe-route k-moe-aux-parts k-moe-prefix k-moe-layout k-moe-layout-det k-moe-router-bwd)
+
+  ;; Emits the fast path of moe_route_kernel when experts <= 32 (one expert per warp lane).
+  (def- route-small-e ((bf16p bool)) -> (list any)
+    (let* ((eb (mu/moe-elem-bytes bf16p))
+           (row (cg/c-var 'i32 "row")) (e (cg/c-var 'i32 "e")) (k (cg/c-var 'i32 "k"))
+           (lane (cg/c-var 'i32 "lane")) (active (cg/c-var 'bool "active"))
+           (val (cg/c-var 'f32 "val")) (key0 (cg/c-var 'u64 "key0"))
+           (win (cg/c-var 'u64 "winner")) (mval (cg/c-var 'f32 "maxval"))
+           (rnan (cg/c-var 'bool "row_nan")) (exp0 (cg/c-var 'f32 "exp0"))
+           (esum (cg/c-var 'f32 "esum")) (ainv (cg/c-var 'f32 "all_inv"))
+           (sel (cg/c-var 'f32 "selected")) (ssum (cg/c-var 'f32 "sel_sum"))
+           (ki (cg/c-var 'i32 "ki")) (j (cg/c-var 'i32 "j"))
+           (mass (cg/c-var 'f32 "mass")) (pb (cg/c-var 'u64 "pbase"))
+           (rb (cg/c-var 'u64 "rbase")) (qnan (cg/c-var 'f32 "qnan"))
+           (ninf (cg/c-var 'f32 "ninf")) (sc (cg/c-var 'u32 "sc_base"))
+           (lu64 (cg/c-cast 'u64 'i32 lane)))
+      (cg/c-for "row" 'i32
+                (cg/c-binop 'i32 'add (cg/c-binop 'i32 'mul (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'i32 4))
+                            (cg/c-var 'i32 "warp"))
+                (cg/c-var 'i32 "t") (cg/c-var 'i32 "stride")
+        (list
+          (cg/c-let "pbase" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 row) (cg/c-cast 'u32 'i32 e)))
+          (cg/c-let "rbase" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 row) (cg/c-cast 'u32 'i32 k)))
+          (cg/c-let "active" 'bool (cg/c-cmp 'lt 'i32 lane e))
+          (cg/c-let "val" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if active
+            (list (cg/c-set "val" 'f32
+                            (mu/moe-load-elem-f32 bf16p
+                              (cg/c-ptr-add (cg/c-var 'u64 "x")
+                                            (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'add pb lu64) (cg/c-lit 'u64 eb))))))
+            nil)
+          (cg/c-let "any_nan" 'bool
+                    (cg/c-vote 'bool 'any
+                               (cg/c-binop 'bool 'bit-and active (cg/c-cmp-u 'nan 'f32 val val))
+                               (cg/c-lit 'u32 4294967295)))
+          (cg/c-let "key0" 'u64 (cg/c-lit 'u64 0))
+          (cg/c-if active (list (mu/moe-rank-key-stmts "key0" val (cg/c-cast 'u32 'i32 lane))) nil)
+          (cg/c-let "winner" 'u64 key0)
+          (mu/moe-warp-max-u64 "winner")
+          (cg/c-let "maxval" 'f32 (mu/moe-rank-logit win))
+          (cg/c-let "row_nan" 'bool
+                    (cg/c-binop 'bool 'bit-or (cg/c-var 'bool "any_nan") (cg/c-cmp 'eq 'f32 mval ninf)))
+          (cg/c-let "exp0" 'f32 (cg/c-select 'f32 active (mu/moe-exp-rel val mval) (cg/c-lit 'f32 0.0)))
+          (cg/c-let "esum" 'f32 exp0)
+          (cg/c-warp-sum-f32 "esum")
+          (cg/c-let "all_inv" 'f32 (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) esum))
+          (cg/c-if active
+            (list (cg/c-st 'global 'f32
+                           (cg/c-ptr-add (cg/c-var 'u64 "probs")
+                                         (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add pb lu64) (cg/c-lit 'u32 2)))
+                           (cg/c-select 'f32 rnan qnan (cg/c-binop 'f32 'mul exp0 ainv))))
+            nil)
+          (cg/c-let "selected" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "sel_sum" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-for "ki" 'i32 (cg/c-lit 'i32 0) k (cg/c-lit 'i32 1)
+            (list
+              (cg/c-let "j" 'i32 (cg/c-binop 'i32 'sub (cg/c-lit 'i32 127)
+                                             (cg/c-cast 'i32 'u64 (cg/c-binop 'u64 'bit-and win (cg/c-lit 'u64 127)))))
+              (cg/c-let "mass" 'f32 (mu/moe-exp-rel (mu/moe-rank-logit win) mval))
+              (cg/c-set "sel_sum" 'f32 (cg/c-binop 'f32 'add ssum mass))
+              (cg/c-if (cg/c-cmp 'eq 'i32 lane ki)
+                (list
+                  (cg/c-st 'global 'i32
+                           (cg/c-ptr-add (cg/c-var 'u64 "idx")
+                                         (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add rb (cg/c-cast 'u64 'i32 ki))
+                                                     (cg/c-lit 'u32 2)))
+                           j)
+                  (cg/c-atom "" 'shared 'add 'u32
+                             (cg/c-binop 'u32 'add sc (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 j) (cg/c-lit 'u32 2)))
+                             (cg/c-lit 'u32 1))
+                  (cg/c-set "selected" 'f32 mass))
+                nil)
+              (cg/c-if (cg/c-cmp 'lt 'i32 (cg/c-binop 'i32 'add ki (cg/c-lit 'i32 1)) k)
+                (list
+                  (cg/c-set "key0" 'u64 (cg/c-select 'u64 (cg/c-cmp 'eq 'u64 key0 win) (cg/c-lit 'u64 0) key0))
+                  (cg/c-set "winner" 'u64 key0)
+                  (mu/moe-warp-max-u64 "winner"))
+                nil)))
+          (cg/c-if (cg/c-cmp 'lt 'i32 lane k)
+            (list (cg/c-st 'global 'f32
+                           (cg/c-ptr-add (cg/c-var 'u64 "weights")
+                                         (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add rb lu64) (cg/c-lit 'u32 2)))
+                           (cg/c-select 'f32 rnan qnan (cg/c-binop 'f32 'div sel ssum))))
+            nil)))))
+
+  ;; Emits the general path of moe_route_kernel when 32 < experts <= 128 (4 groups per lane).
+  (def- route-large-e ((bf16p bool)) -> (list any)
+    (let* ((eb (mu/moe-elem-bytes bf16p))
+           (row (cg/c-var 'i32 "row")) (e (cg/c-var 'i32 "e")) (k (cg/c-var 'i32 "k"))
+           (lane (cg/c-var 'i32 "lane")) (loc (cg/c-var 'u64 "local"))
+           (win (cg/c-var 'u64 "winner")) (mval (cg/c-var 'f32 "maxval"))
+           (rnan (cg/c-var 'bool "row_nan")) (asum (cg/c-var 'f32 "all_sum"))
+           (ainv (cg/c-var 'f32 "all_inv")) (sel (cg/c-var 'f32 "selected"))
+           (ssum (cg/c-var 'f32 "sel_sum")) (ki (cg/c-var 'i32 "ki"))
+           (j (cg/c-var 'i32 "j")) (mass (cg/c-var 'f32 "mass"))
+           (pb (cg/c-var 'u64 "pbase")) (rb (cg/c-var 'u64 "rbase"))
+           (qnan (cg/c-var 'f32 "qnan")) (ninf (cg/c-var 'f32 "ninf"))
+           (sc (cg/c-var 'u32 "sc_base")) (hnan (cg/c-var 'bool "has_nan")))
+      (cg/c-for "row" 'i32
+                (cg/c-binop 'i32 'add (cg/c-binop 'i32 'mul (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'i32 4))
+                            (cg/c-var 'i32 "warp"))
+                (cg/c-var 'i32 "t") (cg/c-var 'i32 "stride")
+        (list
+          (cg/c-let "pbase" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 row) (cg/c-cast 'u32 'i32 e)))
+          (cg/c-let "rbase" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 row) (cg/c-cast 'u32 'i32 k)))
+          (cg/c-let "local" 'u64 (cg/c-lit 'u64 0))
+          (cg/c-let "has_nan" 'bool (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 0)))
+          (cg/c-let "gval" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "gkey" 'u64 (cg/c-lit 'u64 0))
+          (mu/moe-unroll-n 4
+            (lambda ((g i64))
+              (let ((gj (cg/c-binop 'i32 'add (cg/c-lit 'i32 (fx* 32 g)) lane)))
+                (cg/c-seq
+                  (list
+                    (cg/c-set "gkey" 'u64 (cg/c-lit 'u64 0))
+                    (cg/c-if (cg/c-cmp 'lt 'i32 gj e)
+                      (list
+                        (cg/c-set "gval" 'f32
+                                  (mu/moe-load-elem-f32 bf16p
+                                    (cg/c-ptr-add (cg/c-var 'u64 "x")
+                                                  (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'add pb (cg/c-cast 'u64 'i32 gj))
+                                                              (cg/c-lit 'u64 eb)))))
+                        (cg/c-set "has_nan" 'bool
+                                  (cg/c-binop 'bool 'bit-or hnan
+                                              (cg/c-cmp-u 'nan 'f32 (cg/c-var 'f32 "gval") (cg/c-var 'f32 "gval"))))
+                        (mu/moe-rank-key-stmts "gkey" (cg/c-var 'f32 "gval") (cg/c-cast 'u32 'i32 gj)))
+                      nil)
+                    (cg/c-ra-set "keys" 'u64 g (cg/c-var 'u64 "gkey"))
+                    (cg/c-set "local" 'u64 (cg/c-binop 'u64 'max loc (cg/c-var 'u64 "gkey"))))))))
+          (cg/c-let "any_nan" 'bool (cg/c-vote 'bool 'any hnan (cg/c-lit 'u32 4294967295)))
+          (cg/c-let "winner" 'u64 loc)
+          (mu/moe-warp-max-u64 "winner")
+          (cg/c-let "maxval" 'f32 (mu/moe-rank-logit win))
+          (cg/c-let "row_nan" 'bool
+                    (cg/c-binop 'bool 'bit-or (cg/c-var 'bool "any_nan") (cg/c-cmp 'eq 'f32 mval ninf)))
+          (cg/c-let "all_sum" 'f32 (cg/c-lit 'f32 0.0))
+          (mu/moe-unroll-n 4
+            (lambda ((g i64))
+              (let* ((kg (cg/c-ra-get 'u64 "keys" g))
+                     (ev (cg/c-select 'f32 (cg/c-cmp 'ne 'u64 kg (cg/c-lit 'u64 0))
+                                      (mu/moe-exp-rel (mu/moe-rank-logit kg) mval) (cg/c-lit 'f32 0.0))))
+                (cg/c-seq
+                  (list (cg/c-ra-set "exps" 'f32 g ev)
+                        (cg/c-set "all_sum" 'f32 (cg/c-binop 'f32 'add asum (cg/c-ra-get 'f32 "exps" g))))))))
+          (cg/c-warp-sum-f32 "all_sum")
+          (cg/c-let "all_inv" 'f32 (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) asum))
+          (mu/moe-unroll-n 4
+            (lambda ((g i64))
+              (let ((gj (cg/c-binop 'i32 'add (cg/c-lit 'i32 (fx* 32 g)) lane)))
+                (cg/c-if (cg/c-cmp 'lt 'i32 gj e)
+                  (list (cg/c-st 'global 'f32
+                                 (cg/c-ptr-add (cg/c-var 'u64 "probs")
+                                               (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add pb (cg/c-cast 'u64 'i32 gj))
+                                                           (cg/c-lit 'u32 2)))
+                                 (cg/c-select 'f32 rnan qnan
+                                              (cg/c-binop 'f32 'mul (cg/c-ra-get 'f32 "exps" g) ainv))))
+                  nil))))
+          (cg/c-let "selected" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "sel_sum" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-for "ki" 'i32 (cg/c-lit 'i32 0) k (cg/c-lit 'i32 1)
+            (list
+              (cg/c-let "j" 'i32 (cg/c-binop 'i32 'sub (cg/c-lit 'i32 127)
+                                             (cg/c-cast 'i32 'u64 (cg/c-binop 'u64 'bit-and win (cg/c-lit 'u64 127)))))
+              (cg/c-let "mass" 'f32 (mu/moe-exp-rel (mu/moe-rank-logit win) mval))
+              (cg/c-set "sel_sum" 'f32 (cg/c-binop 'f32 'add ssum mass))
+              (cg/c-if (cg/c-cmp 'eq 'i32 lane ki)
+                (list
+                  (cg/c-st 'global 'i32
+                           (cg/c-ptr-add (cg/c-var 'u64 "idx")
+                                         (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add rb (cg/c-cast 'u64 'i32 ki))
+                                                     (cg/c-lit 'u32 2)))
+                           j)
+                  (cg/c-atom "" 'shared 'add 'u32
+                             (cg/c-binop 'u32 'add sc (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 j) (cg/c-lit 'u32 2)))
+                             (cg/c-lit 'u32 1))
+                  (cg/c-set "selected" 'f32 mass))
+                nil)
+              (cg/c-if (cg/c-cmp 'lt 'i32 (cg/c-binop 'i32 'add ki (cg/c-lit 'i32 1)) k)
+                (list
+                  (cg/c-set "local" 'u64 (cg/c-lit 'u64 0))
+                  (mu/moe-unroll-n 4
+                    (lambda ((g i64))
+                      (let ((kg (cg/c-ra-get 'u64 "keys" g)))
+                        (cg/c-seq
+                          (list
+                            (cg/c-ra-set "keys" 'u64 g
+                                         (cg/c-select 'u64 (cg/c-cmp 'eq 'u64 kg win) (cg/c-lit 'u64 0) kg))
+                            (cg/c-set "local" 'u64 (cg/c-binop 'u64 'max loc (cg/c-ra-get 'u64 "keys" g))))))))
+                  (cg/c-set "winner" 'u64 loc)
+                  (mu/moe-warp-max-u64 "winner"))
+                nil)))
+          (cg/c-if (cg/c-cmp 'lt 'i32 lane k)
+            (list (cg/c-st 'global 'f32
+                           (cg/c-ptr-add (cg/c-var 'u64 "weights")
+                                         (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add rb (cg/c-cast 'u64 'i32 lane))
+                                                     (cg/c-lit 'u32 2)))
+                           (cg/c-select 'f32 rnan qnan (cg/c-binop 'f32 'div sel ssum))))
+            nil)))))
+
+  ;; Builds moe_route_f32 or moe_route_bf16 (softmax + deterministic top-k + shared expert histogram).
+  (def k-moe-route ((bf16p bool)) -> cg/CabiKernel
+    (let ((tid (cg/c-var 'i32 "tid")) (e (cg/c-var 'i32 "e"))
+          (sc (cg/c-var 'u32 "sc_base")) (c (cg/c-var 'i32 "c")))
+      (cg/make-cabikernel
+        (if bf16p "moe_route_bf16" "moe_route_f32")
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "idx") (cg/cparam-ptr "weights")
+              (cg/cparam-ptr "probs") (cg/cparam-ptr "counts")
+              (cg/cparam-scalar "t" 'i32) (cg/cparam-scalar "e" 'i32) (cg/cparam-scalar "k" 'i32))
+        128 nil
+        (list (cg/csmem-static "s_counts" 4 512))
+        (list
+          (cg/c-reg-array "keys" 'u64 4)
+          (cg/c-reg-array "exps" 'f32 4)
+          (cg/c-let "sc_base" 'u32 (cg/c-smem-base "s_counts"))
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-if (cg/c-cmp 'lt 'i32 tid e)
+            (list (cg/c-st 'shared 'i32
+                           (cg/c-binop 'u32 'add sc (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 tid) (cg/c-lit 'u32 2)))
+                           (cg/c-lit 'i32 0)))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-let "lane" 'i32 (cg/c-binop 'i32 'bit-and tid (cg/c-lit 'i32 31)))
+          (cg/c-let "warp" 'i32 (cg/c-binop 'i32 'shr tid (cg/c-lit 'u32 5)))
+          (cg/c-let "stride" 'i32 (cg/c-binop 'i32 'mul (cg/c-cast 'i32 'u32 (cg/c-coord 'gdim-x)) (cg/c-lit 'i32 4)))
+          (cg/c-let "qnan" 'f32 (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 2143289344)))
+          (cg/c-let "ninf" 'f32 (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688)))
+          (cg/c-if (cg/c-cmp 'le 'i32 e (cg/c-lit 'i32 32))
+            (list (route-small-e bf16p))
+            (list (route-large-e bf16p)))
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'lt 'i32 tid e)
+            (list
+              (cg/c-let "c" 'i32
+                        (cg/c-ld 'i32 'shared
+                                 (cg/c-binop 'u32 'add sc (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 tid) (cg/c-lit 'u32 2)))))
+              (cg/c-if (cg/c-cmp 'gt 'i32 c (cg/c-lit 'i32 0))
+                (list (cg/c-red 'add 'u32
+                                (cg/c-ptr-add (cg/c-var 'u64 "counts")
+                                              (cg/c-idx-u64 (cg/c-cast 'u32 'i32 tid) 4))
+                                (cg/c-cast 'u32 'i32 c)))
+                nil))
+            nil)))))
+
+  ;; Builds moe_aux_parts (tiled 2D partial load-balancing auxiliary-loss reduction).
+  (def k-moe-aux-parts () -> cg/CabiKernel
+    (let* ((lane (cg/c-var 'i32 "lane")) (warp (cg/c-var 'i32 "warp"))
+           (e (cg/c-var 'i32 "e")) (ex (cg/c-var 'i32 "experts"))
+           (sum (cg/c-var 'f32 "sum")) (tb (cg/c-var 'u32 "tile_base"))
+           (comb (cg/c-var 'f32 "comb")) (t (cg/c-var 'i64 "t"))
+           (by (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-y)))
+           (gx (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x)))
+           (bx (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x))))
+      (cg/make-cabikernel
+        "moe_aux_parts"
+        (list (cg/cparam-ptr "prob") (cg/cparam-ptr "counts") (cg/cparam-ptr "partial")
+              (cg/cparam-scalar "tokens" 'i32) (cg/cparam-scalar "experts" 'i32)
+              (cg/cparam-scalar "scale" 'f32))
+        128 nil
+        (list (cg/csmem-static "tile" 4 512))
+        (list
+          (cg/c-let "tile_base" 'u32 (cg/c-smem-base "tile"))
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-let "lane" 'i32 (cg/c-binop 'i32 'bit-and (cg/c-var 'i32 "tid") (cg/c-lit 'i32 31)))
+          (cg/c-let "warp" 'i32 (cg/c-binop 'i32 'shr (cg/c-var 'i32 "tid") (cg/c-lit 'u32 5)))
+          (cg/c-let "e" 'i32 (cg/c-binop 'i32 'add
+                                         (cg/c-binop 'i32 'mul (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'i32 32))
+                                         lane))
+          (cg/c-let "sum" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if (cg/c-cmp 'lt 'i32 e ex)
+            (list
+              (cg/c-for "t" 'i64
+                        (cg/c-binop 'i64 'add (cg/c-binop 'i64 'mul (cg/c-cast 'i64 'u32 (cg/c-coord 'bid-y)) (cg/c-lit 'i64 4))
+                                    (cg/c-cast 'i64 'i32 warp))
+                        (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "tokens"))
+                        (cg/c-binop 'i64 'mul (cg/c-cast 'i64 'u32 (cg/c-coord 'gdim-y)) (cg/c-lit 'i64 4))
+                (list
+                  (cg/c-set "sum" 'f32
+                            (cg/c-binop 'f32 'add sum
+                                        (cg/c-ld 'f32 'global
+                                                 (cg/c-ptr-add (cg/c-var 'u64 "prob")
+                                                               (cg/c-binop 'u64 'shl
+                                                                           (cg/c-binop 'u64 'add
+                                                                                       (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i64 t)
+                                                                                                   (cg/c-cast 'u64 'i32 ex))
+                                                                                       (cg/c-cast 'u64 'i32 e))
+                                                                           (cg/c-lit 'u32 2)))))))))
+            nil)
+          (cg/c-st 'shared 'f32
+                   (cg/c-binop 'u32 'add tb
+                               (cg/c-binop 'u32 'shl
+                                           (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 warp) (cg/c-lit 'u32 5))
+                                                       (cg/c-cast 'u32 'i32 lane))
+                                           (cg/c-lit 'u32 2)))
+                   sum)
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'i32 warp (cg/c-lit 'i32 0))
+            (list
+              (cg/c-let "lo" 'u32 (cg/c-binop 'u32 'add tb (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 lane) (cg/c-lit 'u32 2))))
+              (cg/c-let "comb" 'f32
+                        (cg/c-binop 'f32 'add
+                                    (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared (cg/c-var 'u32 "lo"))
+                                                (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "lo") (cg/c-lit 'u32 128))))
+                                    (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "lo") (cg/c-lit 'u32 256)))
+                                                (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "lo") (cg/c-lit 'u32 384))))))
+              (cg/c-let "fac" 'f32 (cg/c-lit 'f32 0.0))
+              (cg/c-if (cg/c-cmp 'lt 'i32 e ex)
+                (list (cg/c-set "fac" 'f32
+                                (cg/c-binop 'f32 'mul
+                                            (cg/c-cast 'f32 'i32
+                                                       (cg/c-ld 'i32 'global
+                                                                (cg/c-ptr-add (cg/c-var 'u64 "counts")
+                                                                              (cg/c-idx-u64 (cg/c-cast 'u32 'i32 e) 4))))
+                                            (cg/c-var 'f32 "scale"))))
+                nil)
+              (cg/c-set "comb" 'f32 (cg/c-binop 'f32 'mul comb (cg/c-var 'f32 "fac")))
+              (cg/c-warp-sum-f32 "comb")
+              (cg/c-if (cg/c-cmp 'eq 'i32 lane (cg/c-lit 'i32 0))
+                (list (cg/c-st 'global 'f32
+                               (cg/c-ptr-add (cg/c-var 'u64 "partial")
+                                             (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul by gx) bx)
+                                                         (cg/c-lit 'u32 2)))
+                               comb))
+                nil))
+            nil)))))
+
+  ;; Builds moe_prefix (1-CTA inclusive-to-exclusive scan over <= 128 counts + aux loss sum).
+  (def k-moe-prefix () -> cg/CabiKernel
+    (let* ((th (cg/c-var 'i32 "thread")) (lane (cg/c-var 'i32 "lane"))
+           (warp (cg/c-var 'i32 "warp")) (ex (cg/c-var 'i32 "experts"))
+           (n (cg/c-var 'i32 "n")) (sc (cg/c-var 'i32 "scan"))
+           (we (cg/c-var 'u32 "we_base")) (aw (cg/c-var 'u32 "aw_base"))
+           (loss (cg/c-var 'f32 "loss")) (i (cg/c-var 'i32 "i")))
+      (cg/make-cabikernel
+        "moe_prefix"
+        (list (cg/cparam-ptr "counts") (cg/cparam-ptr "partial") (cg/cparam-ptr "offsets")
+              (cg/cparam-ptr "cursor") (cg/cparam-ptr "aux")
+              (cg/cparam-scalar "experts" 'i32) (cg/cparam-scalar "routes" 'i32)
+              (cg/cparam-scalar "parts" 'i32))
+        128 nil
+        (list (cg/csmem-static "warp_ends" 4 16) (cg/csmem-static "aux_warps" 4 16))
+        (list
+          (cg/c-let "we_base" 'u32 (cg/c-smem-base "warp_ends"))
+          (cg/c-let "aw_base" 'u32 (cg/c-smem-base "aux_warps"))
+          (cg/c-let "thread" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-let "lane" 'i32 (cg/c-binop 'i32 'bit-and th (cg/c-lit 'i32 31)))
+          (cg/c-let "warp" 'i32 (cg/c-binop 'i32 'shr th (cg/c-lit 'u32 5)))
+          (cg/c-let "n" 'i32 (cg/c-lit 'i32 0))
+          (cg/c-if (cg/c-cmp 'lt 'i32 th ex)
+            (list (cg/c-set "n" 'i32
+                            (cg/c-ld 'i32 'global
+                                     (cg/c-ptr-add (cg/c-var 'u64 "counts")
+                                                   (cg/c-idx-u64 (cg/c-cast 'u32 'i32 th) 4)))))
+            nil)
+          (cg/c-let "scan" 'i32 n)
+          (mu/moe-unroll-n 5
+            (lambda ((s i64))
+              (let ((step (fxshl 1 s)))
+                (cg/c-seq
+                  (list
+                    (cg/c-let "prior" 'i32
+                              (cg/c-shfl 'i32 'up sc (cg/c-lit 'u32 step) (cg/c-lit 'u32 0) (cg/c-lit 'u32 4294967295)))
+                    (cg/c-set "scan" 'i32
+                              (cg/c-select 'i32 (cg/c-cmp 'ge 'i32 lane (cg/c-lit 'i32 step))
+                                           (cg/c-binop 'i32 'add sc (cg/c-var 'i32 "prior")) sc)))))))
+          (cg/c-if (cg/c-cmp 'eq 'i32 lane (cg/c-lit 'i32 31))
+            (list (cg/c-st 'shared 'i32
+                           (cg/c-binop 'u32 'add we (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 warp) (cg/c-lit 'u32 2)))
+                           sc))
+            nil)
+          (cg/c-let "loss" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-for "i" 'i32 th (cg/c-var 'i32 "parts") (cg/c-lit 'i32 128)
+            (list (cg/c-set "loss" 'f32
+                            (cg/c-binop 'f32 'add loss
+                                        (cg/c-ld 'f32 'global
+                                                 (cg/c-ptr-add (cg/c-var 'u64 "partial")
+                                                               (cg/c-idx-u64 (cg/c-cast 'u32 'i32 i) 4)))))))
+          (cg/c-warp-sum-f32 "loss")
+          (cg/c-if (cg/c-cmp 'eq 'i32 lane (cg/c-lit 'i32 0))
+            (list (cg/c-st 'shared 'f32
+                           (cg/c-binop 'u32 'add aw (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 warp) (cg/c-lit 'u32 2)))
+                           loss))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-for "wi" 'i32 (cg/c-lit 'i32 0) warp (cg/c-lit 'i32 1)
+            (list (cg/c-set "scan" 'i32
+                            (cg/c-binop 'i32 'add sc
+                                        (cg/c-ld 'i32 'shared
+                                                 (cg/c-binop 'u32 'add we
+                                                             (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "wi"))
+                                                                         (cg/c-lit 'u32 2))))))))
+          (cg/c-if (cg/c-cmp 'lt 'i32 th ex)
+            (list
+              (cg/c-let "exc" 'i32 (cg/c-binop 'i32 'sub sc n))
+              (cg/c-st 'global 'i32
+                       (cg/c-ptr-add (cg/c-var 'u64 "offsets") (cg/c-idx-u64 (cg/c-cast 'u32 'i32 th) 4))
+                       (cg/c-var 'i32 "exc"))
+              (cg/c-st 'global 'i32
+                       (cg/c-ptr-add (cg/c-var 'u64 "cursor") (cg/c-idx-u64 (cg/c-cast 'u32 'i32 th) 4))
+                       (cg/c-var 'i32 "exc")))
+            nil)
+          (cg/c-if (cg/c-cmp 'eq 'i32 th (cg/c-lit 'i32 0))
+            (list
+              (cg/c-st 'global 'i32
+                       (cg/c-ptr-add (cg/c-var 'u64 "offsets") (cg/c-idx-u64 (cg/c-cast 'u32 'i32 ex) 4))
+                       (cg/c-var 'i32 "routes"))
+              (cg/c-st 'global 'f32 (cg/c-var 'u64 "aux")
+                       (cg/c-binop 'f32 'add
+                                   (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared aw)
+                                               (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add aw (cg/c-lit 'u32 4))))
+                                   (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add aw (cg/c-lit 'u32 8)))
+                                               (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add aw (cg/c-lit 'u32 12)))))))
+            nil)))))
+
+  ;; Builds moe_layout (atomic cursor-based expert bucket assignment).
+  (def k-moe-layout () -> cg/CabiKernel
+    (let ((i (cg/c-var 'i64 "i")))
+      (cg/make-cabikernel
+        "moe_layout"
+        (list (cg/cparam-ptr "indices") (cg/cparam-ptr "cursor") (cg/cparam-ptr "mapping")
+              (cg/cparam-scalar "routes" 'i32))
+        256 nil nil
+        (list
+          (cg/c-for "i" 'i64
+                    (cg/c-binop 'i64 'add
+                                (cg/c-mul-wide 'i64 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x))
+                                               (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)))
+                                (cg/c-cast 'i64 'u32 (cg/c-coord 'tid-x)))
+                    (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "routes"))
+                    (cg/c-mul-wide 'i64 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'gdim-x))
+                                   (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)))
+            (list
+              (cg/c-let "ei" 'i32
+                        (cg/c-ld 'i32 'global
+                                 (cg/c-ptr-add (cg/c-var 'u64 "indices")
+                                               (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 i) (cg/c-lit 'u32 2)))))
+              (cg/c-let "pos" 'u32 (cg/c-lit 'u32 0))
+              (cg/c-atom "pos" 'global 'add 'u32
+                         (cg/c-ptr-add (cg/c-var 'u64 "cursor")
+                                       (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "ei")) (cg/c-lit 'u32 2)))
+                         (cg/c-lit 'u32 1))
+              (cg/c-st 'global 'u32
+                       (cg/c-ptr-add (cg/c-var 'u64 "mapping")
+                                     (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 i) (cg/c-lit 'u32 2)))
+                       (cg/c-var 'u32 "pos"))))))))
+
+  ;; Builds moe_layout_det (zero-atomic deterministic expert-bucket rank scan using ballot + popc).
+  (def k-moe-layout-det () -> cg/CabiKernel
+    (let* ((e (cg/c-var 'i32 "e")) (tid (cg/c-var 'i32 "tid"))
+           (lane (cg/c-var 'i32 "lane")) (warp (cg/c-var 'i32 "warp"))
+           (wt (cg/c-var 'u32 "wt_base")) (cur (cg/c-var 'i32 "cursor"))
+           (chunk (cg/c-var 'i64 "chunk")) (i (cg/c-var 'i64 "i"))
+           (rts (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "routes")))
+           (match (cg/c-var 'bool "match")) (bal (cg/c-var 'u32 "ballot"))
+           (pref (cg/c-var 'i32 "prefix")) (ctot (cg/c-var 'i32 "cta_total")))
+      (cg/make-cabikernel
+        "moe_layout_det"
+        (list (cg/cparam-ptr "indices") (cg/cparam-ptr "offsets") (cg/cparam-ptr "mapping")
+              (cg/cparam-scalar "routes" 'i32))
+        256 nil
+        (list (cg/csmem-static "warp_totals" 4 32))
+        (list
+          (cg/c-let "wt_base" 'u32 (cg/c-smem-base "warp_totals"))
+          (cg/c-let "e" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)))
+          (cg/c-let "base" 'i32
+                    (cg/c-ld 'i32 'global
+                             (cg/c-ptr-add (cg/c-var 'u64 "offsets") (cg/c-idx-u64 (cg/c-cast 'u32 'i32 e) 4))))
+          (cg/c-let "end" 'i32
+                    (cg/c-ld 'i32 'global
+                             (cg/c-ptr-add (cg/c-var 'u64 "offsets")
+                                           (cg/c-idx-u64 (cg/c-cast 'u32 'i32 (cg/c-binop 'i32 'add e (cg/c-lit 'i32 1))) 4))))
+          (cg/c-if (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "base") (cg/c-var 'i32 "end"))
+            (list (cg/c-return)) nil)
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-let "lane" 'i32 (cg/c-binop 'i32 'bit-and tid (cg/c-lit 'i32 31)))
+          (cg/c-let "warp" 'i32 (cg/c-binop 'i32 'shr tid (cg/c-lit 'u32 5)))
+          (cg/c-let "lmask" 'u32 (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'shl (cg/c-lit 'u32 1) (cg/c-cast 'u32 'i32 lane))
+                                             (cg/c-lit 'u32 1)))
+          (cg/c-let "cursor" 'i32 (cg/c-var 'i32 "base"))
+          (cg/c-for "chunk" 'i64 (cg/c-lit 'i64 0) rts (cg/c-lit 'i64 256)
+            (list
+              (cg/c-let "i" 'i64 (cg/c-binop 'i64 'add chunk (cg/c-cast 'i64 'i32 tid)))
+              (cg/c-let "match" 'bool (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 0)))
+              (cg/c-if (cg/c-cmp 'lt 'i64 i rts)
+                (list (cg/c-set "match" 'bool
+                                (cg/c-cmp 'eq 'i32
+                                          (cg/c-ld 'i32 'global
+                                                   (cg/c-ptr-add (cg/c-var 'u64 "indices")
+                                                                 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 i) (cg/c-lit 'u32 2))))
+                                          e)))
+                nil)
+              (cg/c-let "ballot" 'u32 (cg/c-vote 'u32 'ballot match (cg/c-lit 'u32 4294967295)))
+              (cg/c-let "wrank" 'i32 (cg/c-cast 'i32 'u32 (cg/c-popc (cg/c-binop 'u32 'bit-and bal (cg/c-var 'u32 "lmask")))))
+              (cg/c-if (cg/c-cmp 'eq 'i32 lane (cg/c-lit 'i32 0))
+                (list (cg/c-st 'shared 'i32
+                               (cg/c-binop 'u32 'add wt (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 warp) (cg/c-lit 'u32 2)))
+                               (cg/c-cast 'i32 'u32 (cg/c-popc bal))))
+                nil)
+              (cg/c-sync 0)
+              (cg/c-let "prefix" 'i32 (cg/c-lit 'i32 0))
+              (cg/c-let "cta_total" 'i32 (cg/c-lit 'i32 0))
+              (mu/moe-unroll-n 8
+                (lambda ((w i64))
+                  (cg/c-seq
+                    (list
+                      (cg/c-let "wtv" 'i32 (cg/c-ld 'i32 'shared (cg/c-binop 'u32 'add wt (cg/c-lit 'u32 (fx* 4 w)))))
+                      (cg/c-set "prefix" 'i32
+                                (cg/c-select 'i32 (cg/c-cmp 'lt 'i32 (cg/c-lit 'i32 w) warp)
+                                             (cg/c-binop 'i32 'add pref (cg/c-var 'i32 "wtv")) pref))
+                      (cg/c-set "cta_total" 'i32 (cg/c-binop 'i32 'add ctot (cg/c-var 'i32 "wtv")))))))
+              (cg/c-if match
+                (list (cg/c-st 'global 'i32
+                               (cg/c-ptr-add (cg/c-var 'u64 "mapping")
+                                             (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 i) (cg/c-lit 'u32 2)))
+                               (cg/c-binop 'i32 'add (cg/c-binop 'i32 'add cur pref) (cg/c-var 'i32 "wrank"))))
+                nil)
+              (cg/c-set "cursor" 'i32 (cg/c-binop 'i32 'add cur ctot))
+              (cg/c-sync 0)))))))
+
+  ;; Builds moe_router_bwd (fused softmax-top-k + load-balance auxiliary-loss logit gradient).
+  (def k-moe-router-bwd () -> cg/CabiKernel
+    (let* ((lane (cg/c-var 'i32 "lane")) (row (cg/c-var 'i32 "row"))
+           (ex (cg/c-var 'i32 "experts")) (k (cg/c-var 'i32 "topk"))
+           (pb (cg/c-var 'u64 "pbase")) (rb (cg/c-var 'u64 "rbase"))
+           (avg (cg/c-var 'f32 "avg_cnt")) (sel (cg/c-var 'i32 "selected"))
+           (pv (cg/c-var 'f32 "p")) (dp (cg/c-var 'f32 "dp"))
+           (dpm (cg/c-var 'f32 "dp_mean")) (grad (cg/c-var 'f32 "grad"))
+           (ki (cg/c-var 'i32 "ki")) (sc (cg/c-var 'f32 "scale")))
+      (cg/make-cabikernel
+        "moe_router_bwd"
+        (list (cg/cparam-ptr "probs") (cg/cparam-ptr "indices") (cg/cparam-ptr "weights")
+              (cg/cparam-ptr "counts") (cg/cparam-ptr "dweights") (cg/cparam-ptr "dlogits")
+              (cg/cparam-scalar "tokens" 'i32) (cg/cparam-scalar "experts" 'i32)
+              (cg/cparam-scalar "topk" 'i32) (cg/cparam-scalar "scale" 'f32))
+        128 nil nil
+        (list
+          (cg/c-reg-array "prob" 'f32 4)
+          (cg/c-reg-array "cnt" 'f32 4)
+          (cg/c-reg-array "tot" 'f32 4)
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-let "lane" 'i32 (cg/c-binop 'i32 'bit-and (cg/c-var 'i32 "tid") (cg/c-lit 'i32 31)))
+          (cg/c-let "row" 'i32
+                    (cg/c-binop 'i32 'add
+                                (cg/c-binop 'i32 'mul (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'i32 4))
+                                (cg/c-binop 'i32 'shr (cg/c-var 'i32 "tid") (cg/c-lit 'u32 5))))
+          (cg/c-if (cg/c-cmp 'ge 'i32 row (cg/c-var 'i32 "tokens")) (list (cg/c-return)) nil)
+          (cg/c-let "pbase" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 row) (cg/c-cast 'u32 'i32 ex)))
+          (cg/c-let "rbase" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 row) (cg/c-cast 'u32 'i32 k)))
+          (cg/c-let "avg_cnt" 'f32 (cg/c-lit 'f32 0.0))
+          (mu/moe-unroll-n 4
+            (lambda ((g i64))
+              (let ((gj (cg/c-binop 'i32 'add (cg/c-lit 'i32 (fx* 32 g)) lane)))
+                (cg/c-seq
+                  (list
+                    (cg/c-ra-set "prob" 'f32 g (cg/c-lit 'f32 0.0))
+                    (cg/c-ra-set "cnt" 'f32 g (cg/c-lit 'f32 0.0))
+                    (cg/c-if (cg/c-cmp 'lt 'i32 gj ex)
+                      (list
+                        (cg/c-ra-set "prob" 'f32 g
+                                     (cg/c-ld 'f32 'global
+                                              (cg/c-ptr-add (cg/c-var 'u64 "probs")
+                                                            (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add pb (cg/c-cast 'u64 'i32 gj))
+                                                                        (cg/c-lit 'u32 2)))))
+                        (cg/c-ra-set "cnt" 'f32 g
+                                     (cg/c-cast 'f32 'i32
+                                                (cg/c-ld 'i32 'global
+                                                         (cg/c-ptr-add (cg/c-var 'u64 "counts")
+                                                                       (cg/c-idx-u64 (cg/c-cast 'u32 'i32 gj) 4))))))
+                      nil)
+                    (cg/c-set "avg_cnt" 'f32 (cg/c-fma 'f32 (cg/c-ra-get 'f32 "prob" g) (cg/c-ra-get 'f32 "cnt" g) avg)))))))
+          (cg/c-warp-sum-f32 "avg_cnt")
+          (cg/c-let "selected" 'i32 (cg/c-lit 'i32 -1))
+          (cg/c-let "p" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "dp" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if (cg/c-cmp 'lt 'i32 lane k)
+            (let ((off (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add rb (cg/c-cast 'u64 'i32 lane)) (cg/c-lit 'u32 2))))
+              (list
+                (cg/c-set "selected" 'i32 (cg/c-ld 'i32 'global (cg/c-ptr-add (cg/c-var 'u64 "indices") off)))
+                (cg/c-set "p" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (cg/c-var 'u64 "weights") off)))
+                (cg/c-set "dp" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (cg/c-var 'u64 "dweights") off)))))
+            nil)
+          (cg/c-let "dp_mean" 'f32 (cg/c-binop 'f32 'mul pv dp))
+          (cg/c-warp-sum-f32 "dp_mean")
+          (cg/c-let "grad" 'f32 (cg/c-binop 'f32 'mul pv (cg/c-binop 'f32 'sub dp dpm)))
+          (mu/moe-unroll-n 4
+            (lambda ((g i64))
+              (cg/c-ra-set "tot" 'f32 g
+                           (cg/c-binop 'f32 'mul
+                                       (cg/c-binop 'f32 'mul sc (cg/c-ra-get 'f32 "prob" g))
+                                       (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "cnt" g) avg)))))
+          (cg/c-for "ki" 'i32 (cg/c-lit 'i32 0) k (cg/c-lit 'i32 1)
+            (list
+              (cg/c-let "sj" 'i32
+                        (cg/c-shfl 'i32 'idx sel (cg/c-cast 'u32 'i32 ki) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+              (cg/c-let "delta" 'f32
+                        (cg/c-shfl 'f32 'idx grad (cg/c-cast 'u32 'i32 ki) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+              (mu/moe-unroll-n 4
+                (lambda ((g i64))
+                  (let ((gj (cg/c-binop 'i32 'add (cg/c-lit 'i32 (fx* 32 g)) lane)))
+                    (cg/c-ra-set "tot" 'f32 g
+                                 (cg/c-select 'f32 (cg/c-cmp 'eq 'i32 (cg/c-var 'i32 "sj") gj)
+                                              (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "tot" g) (cg/c-var 'f32 "delta"))
+                                              (cg/c-ra-get 'f32 "tot" g))))))))
+          (mu/moe-unroll-n 4
+            (lambda ((g i64))
+              (let ((gj (cg/c-binop 'i32 'add (cg/c-lit 'i32 (fx* 32 g)) lane)))
+                (cg/c-if (cg/c-cmp 'lt 'i32 gj ex)
+                  (list (cg/c-st 'global 'f32
+                                 (cg/c-ptr-add (cg/c-var 'u64 "dlogits")
+                                               (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add pb (cg/c-cast 'u64 'i32 gj))
+                                                           (cg/c-lit 'u32 2)))
+                                 (cg/c-ra-get 'f32 "tot" g)))
+                  nil)))))))))

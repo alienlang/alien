@@ -18,7 +18,7 @@
           emit-mma-sync-line emit-ldmatrix-line emit-cp-async-v2-line emit-shfl-sync-line
           emit-vote-sync-line emit-redux-sync-line emit-cvt-fp8x2-line emit-e2m1-decode4-lines
           emit-ld-mem-line emit-st-mem-line emit-atom-mem-line emit-fence-mem-line
-          emit-extern-smem-decl emit-reg-array-decls emit-ptx-sm80-module
+          emit-extern-smem-decl validate-reg-array emit-reg-array-decls emit-ptx-sm80-module
           certified-ptxas-targets ptxas-target-toolkit-floor ptxas-target-admits-p
           DeviceCaps make-devicecaps devicecaps-p devicecaps-backend-kind devicecaps-cc-major
           devicecaps-cc-minor devicecaps-sm-count devicecaps-driver-version devicecaps-max-ptx-isa
@@ -325,7 +325,8 @@
                        (eq c-ty 'f32) (eq d-ty 'f32))))
       (cond
         ((fx< sm 80) nil)
-        (sparse-p (and (eq shape 'm16n8k32) (or f16-ok bf16-ok i8-ok)))
+        (sparse-p (or (and (eq shape 'm16n8k32) (or f16-ok bf16-ok i8-ok))
+                      (and (eq shape 'm16n8k64) i8-ok)))
         ((eq shape 'm16n8k16) (or f16-ok bf16-ok))
         ((eq shape 'm16n8k8) (and (eq a-ty 'tf32) (eq b-ty 'tf32) (eq c-ty 'f32) (eq d-ty 'f32)))
         ((eq shape 'm16n8k32) (or i8-ok (and (fx>= sm 89) fp8-ok)))
@@ -451,7 +452,8 @@
     (if (not (mma-sync-legal-p shape a-ty b-ty c-ty d-ty sparse-p target))
       (err (cat "illegal mma.sync form for " (str target) ": " (str shape)))
       (let* ((cd (if (eq c-ty 'f16) 2 4)) (i8p (or (eq a-ty 's8) (eq a-ty 'u8)))
-             (ac (if (and sparse-p i8p) 2 4)) (bc (if sparse-p (if i8p 2 4) 2))
+             (ac (if (and sparse-p i8p (eq shape 'm16n8k32)) 2 4))
+             (bc (if sparse-p (if (and i8p (eq shape 'm16n8k32)) 2 4) 2))
              (meta (if (stringp sp-meta-reg) sp-meta-reg "")))
         (cond
           ((not (and (fx= (length d-regs) cd) (fx= (length a-regs) ac)
@@ -603,8 +605,8 @@
       (reg-array-lines-loop id pty (fx+ i 1) cnt
                             (cons (cat "    .reg ." pty " %ra_" id "_" (str i) ";") acc))))
 
-  ;; Emits unrolled scalar .reg declarations for a bounded register array (zero .local).
-  (def emit-reg-array-decls ((name str) (elem-ty sym) (count i64)) -> (pair sym any)
+  ;; Validates a register array (name, element type, 1..256 count) in O(1) without materializing per-slot lines.
+  (def validate-reg-array ((name str) (elem-ty sym) (count i64)) -> (pair sym any)
     (let ((id (ptx-ident name))
           (pty (if (mem-sym-p elem-ty '(f32 f64 i32 s32 u32 i64 u64 b32 b64 b16 u16 bool))
                  (v2-ptx-ty elem-ty) "")))
@@ -612,7 +614,13 @@
         ((fx= (len id) 0) (err "reg-array name must be non-empty"))
         ((fx= (len pty) 0) (err (cat "illegal reg-array element type: " (str elem-ty))))
         ((or (fx<= count 0) (fx> count 256)) (err (cat "reg-array count out of range: " (str count))))
-        (t (ok (reg-array-lines-loop id pty 0 count nil))))))
+        (t (ok (cons id pty))))))
+
+  ;; Emits unrolled scalar .reg declarations for a bounded register array (zero .local).
+  (def emit-reg-array-decls ((name str) (elem-ty sym) (count i64)) -> (pair sym any)
+    (let ((vr (validate-reg-array name elem-ty count)))
+      (if (not (eq (car vr) 'ok)) vr
+        (ok (reg-array-lines-loop (car (cdr vr)) (cdr (cdr vr)) 0 count nil)))))
 
   ;; --- Complete sm_80/sm_89 PTX module emitter (zero .local, exact min .version) ---
 

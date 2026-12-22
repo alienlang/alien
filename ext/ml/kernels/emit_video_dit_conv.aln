@@ -375,7 +375,8 @@
                 (cg/c-let "sA_c" 'u32 (u/u32+ (u/v-u32 "sbase") (u/u32<< (u/u32& (u/v-u32 "kt") (u/l-u32 3)) (u/l-u32 14))))
                 (cg/c-let "sB_c" 'u32 (u/u32+ (u/v-u32 "sA_c") (u/l-u32 8192)))
                 (conv-mma-kk 0 64 nil)
-                (conv-mma-kk 1 64 nil))))
+                (conv-mma-kk 1 64 nil)))
+            (cg/c-cp-wait 0))
           (conv-epilogue 136 2048 128 4 15)))
       2))
 
@@ -503,7 +504,8 @@
                 (conv-mma-kk 2 128 t)
                 (conv-mma-kk 3 128 t)
                 (cg/c-set "st" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 (u/v-u32 "st") (u/l-u32 2))
-                                                 (u/l-u32 0) (u/u32+ (u/v-u32 "st") (u/l-u32 1)))))))
+                                                 (u/l-u32 0) (u/u32+ (u/v-u32 "st") (u/l-u32 1))))))
+            (cg/c-cp-wait 0))
           (conv-epilogue 264 4096 256 5 31)))
       1))
 

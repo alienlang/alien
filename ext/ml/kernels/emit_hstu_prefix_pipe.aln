@@ -1,0 +1,341 @@
+;;; ext/ml/kernels/emit_hstu_prefix_pipe.aln -- Pure-Alien GIR emitters for
+;;; hstup_topk_merge_512_f32, hstup_topk_1d_f32, hstup_gather_tbe_csr,
+;;; hstup_prerank_concat_f32, hstup_bias_silu_f32, and hstup_gather_cand_emb_* (4 variants)
+;;; (9 of 26 RT_HSTUP_PTX kernels).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local).
+
+(module emit_hstu_prefix_pipe
+  (import ptx_emit_cabi :as cg)
+  (import emit_hstu_prefix_util :as u)
+  (export k-hstup-topk-merge-512 k-hstup-topk-1d k-hstup-gather-tbe-csr
+          k-hstup-prerank-concat k-hstup-bias-silu k-hstup-gather-cand-emb)
+
+  ;; Emits in-place 1024-entry SMEM bitonic sort on sv[1024]/si[1024] with 256 threads.
+  (def- bitonic-sort-1024 () -> (list any)
+    (list
+      (cg/c-let "bsz" 'u32 (u/u32-lit 2))
+      (cg/c-while (cg/c-cmp 'le 'u32 (u/v-u32 "bsz") (u/u32-lit 1024))
+        (list
+          (cg/c-let "bstr" 'u32 (u/u32-shr (u/v-u32 "bsz") (u/u32-lit 1)))
+          (cg/c-while (cg/c-cmp 'gt 'u32 (u/v-u32 "bstr") (u/u32-lit 0))
+            (list
+              (cg/c-sync 0)
+              (cg/c-seq
+                (u/unroll-stmts 0 2
+                  (lambda (step)
+                    (cg/c-seq
+                      (list
+                        (cg/c-let "bp" 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (fx* step 256))))
+                        (cg/c-let "bpos" 'u32 (u/u32-sub (u/u32-shl (u/v-u32 "bp") (u/u32-lit 1))
+                                                         (u/u32-and (u/v-u32 "bp") (u/u32-sub (u/v-u32 "bstr") (u/u32-lit 1)))))
+                        (cg/c-let "bpar" 'u32 (u/u32-add (u/v-u32 "bpos") (u/v-u32 "bstr")))
+                        (cg/c-let "bdesc" 'bool (cg/c-cmp 'eq 'u32 (u/u32-and (u/v-u32 "bpos") (u/v-u32 "bsz")) (u/u32-lit 0)))
+                        (cg/c-let "va" 'f32 (cg/c-ld 'f32 'shared (u/smem-off (u/v-u32 "svb") (u/v-u32 "bpos") 4)))
+                        (cg/c-let "vb" 'f32 (cg/c-ld 'f32 'shared (u/smem-off (u/v-u32 "svb") (u/v-u32 "bpar") 4)))
+                        (cg/c-let "ia" 'i32 (cg/c-ld 'i32 'shared (u/smem-off (u/v-u32 "sib") (u/v-u32 "bpos") 4)))
+                        (cg/c-let "ib" 'i32 (cg/c-ld 'i32 'shared (u/smem-off (u/v-u32 "sib") (u/v-u32 "bpar") 4)))
+                        (cg/c-let "bswap" 'bool
+                                  (cg/c-select 'bool (u/v-bool "bdesc")
+                                               (u/hp-better (u/v-f32 "vb") (u/v-i32 "ib") (u/v-f32 "va") (u/v-i32 "ia"))
+                                               (u/hp-better (u/v-f32 "va") (u/v-i32 "ia") (u/v-f32 "vb") (u/v-i32 "ib"))))
+                        (cg/c-if (u/v-bool "bswap")
+                          (list
+                            (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/v-u32 "bpos") 4) (u/v-f32 "vb"))
+                            (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/v-u32 "bpar") 4) (u/v-f32 "va"))
+                            (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/v-u32 "bpos") 4) (u/v-i32 "ib"))
+                            (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/v-u32 "bpar") 4) (u/v-i32 "ia")))
+                          nil))))))
+              (cg/c-set "bstr" 'u32 (u/u32-shr (u/v-u32 "bstr") (u/u32-lit 1)))))
+          (cg/c-set "bsz" 'u32 (u/u32-shl (u/v-u32 "bsz") (u/u32-lit 1)))))
+      (cg/c-sync 0)))
+
+  ;; Emits post-sort trim (clear slots [K..511] and [512..1023], refresh s_cnt/s_thv/s_thi).
+  (def- topk-trim-reset () -> (list any)
+    (list
+      (cg/c-seq
+        (u/unroll-stmts 0 2
+          (lambda (s)
+            (cg/c-seq
+              (list
+                (cg/c-let "tj" 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (fx* s 256))))
+                (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "tj") (u/v-u32 "K"))
+                  (list (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/v-u32 "tj") 4) (u/f32-ninf))
+                        (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/v-u32 "tj") 4) (u/i32-lit 2147483647)))
+                  nil)
+                (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/u32-add (u/u32-lit 512) (u/v-u32 "tj")) 4) (u/f32-ninf))
+                (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/u32-add (u/u32-lit 512) (u/v-u32 "tj")) 4) (u/i32-lit 2147483647)))))))
+      (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "tid") (u/u32-lit 0))
+        (list
+          (cg/c-let "km1" 'u32 (u/u32-sub (u/v-u32 "K") (u/u32-lit 1)))
+          (cg/c-st 'shared 'u32 (u/v-u32 "cntb") (u/u32-lit 0))
+          (cg/c-st 'shared 'f32 (u/v-u32 "thvb") (cg/c-ld 'f32 'shared (u/smem-off (u/v-u32 "svb") (u/v-u32 "km1") 4)))
+          (cg/c-st 'shared 'i32 (u/v-u32 "thib") (cg/c-ld 'i32 'shared (u/smem-off (u/v-u32 "sib") (u/v-u32 "km1") 4))))
+        nil)
+      (cg/c-sync 0)))
+
+  ;; Builds hstup_topk_merge_512_f32 (threshold-filtered bitonic merge up to K=512, 256 threads).
+  (def k-hstup-topk-merge-512 () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "hstup_topk_merge_512_f32"
+      (list (cg/cparam-ptr "part_val") (cg/cparam-ptr "part_idx")
+            (cg/cparam-ptr "out_val") (cg/cparam-ptr "out_idx")
+            (cg/cparam-scalar "Q" 'u32) (cg/cparam-scalar "M" 'u32) (cg/cparam-scalar "K" 'u32))
+      256 nil
+      (list (cg/csmem-static "sv" 16 4096) (cg/csmem-static "si" 16 4096)
+            (cg/csmem-static "s_cnt" 4 4) (cg/csmem-static "s_thv" 4 4) (cg/csmem-static "s_thi" 4 4))
+      (append
+        (list
+          (cg/c-let "svb" 'u32 (cg/c-smem-base "sv")) (cg/c-let "sib" 'u32 (cg/c-smem-base "si"))
+          (cg/c-let "cntb" 'u32 (cg/c-smem-base "s_cnt")) (cg/c-let "thvb" 'u32 (cg/c-smem-base "s_thv"))
+          (cg/c-let "thib" 'u32 (cg/c-smem-base "s_thi"))
+          (cg/c-let "q" 'u32 (cg/c-coord 'bid-x)) (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "q") (u/v-u32 "Q")) (list (cg/c-return)) nil)
+          (cg/c-let "qbase" 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "q") (u/v-u32 "M")))
+          (cg/c-seq
+            (u/unroll-stmts 0 4
+              (lambda (s)
+                (cg/c-seq
+                  (list
+                    (cg/c-let "j" 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (fx* s 256))))
+                    (cg/c-let "vv" 'f32 (u/f32-ninf)) (cg/c-let "vi" 'i32 (u/i32-lit 2147483647))
+                    (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 "j") (u/v-u32 "M"))
+                      (list
+                        (cg/c-let "id" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "part_idx") (u/u64-add (u/v-u64 "qbase") (u/u32->u64 (u/v-u32 "j"))) 4)))
+                        (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "id") (u/i32-lit 0))
+                          (list
+                            (cg/c-set "vv" 'f32 (u/hp-sanitize (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "part_val") (u/u64-add (u/v-u64 "qbase") (u/u32->u64 (u/v-u32 "j"))) 4))))
+                            (cg/c-set "vi" 'i32 (u/v-i32 "id")))
+                          nil))
+                      nil)
+                    (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/v-u32 "j") 4) (u/v-f32 "vv"))
+                    (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/v-u32 "j") 4) (u/v-i32 "vi"))))))))
+        (append
+          (bitonic-sort-1024)
+          (append
+            (topk-trim-reset)
+            (list
+              (cg/c-for "off" 'u32 (u/u32-lit 1024) (u/v-u32 "M") (u/u32-lit 256)
+                (list
+                  (cg/c-let "g" 'u32 (u/u32-add (u/v-u32 "off") (u/v-u32 "tid")))
+                  (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 "g") (u/v-u32 "M"))
+                    (list
+                      (cg/c-let "id" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "part_idx") (u/u64-add (u/v-u64 "qbase") (u/u32->u64 (u/v-u32 "g"))) 4)))
+                      (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "id") (u/i32-lit 0))
+                        (list
+                          (cg/c-let "sc" 'f32 (u/hp-sanitize (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "part_val") (u/u64-add (u/v-u64 "qbase") (u/u32->u64 (u/v-u32 "g"))) 4))))
+                          (cg/c-if (u/hp-better (u/v-f32 "sc") (u/v-i32 "id")
+                                                (cg/c-ld 'f32 'shared (u/v-u32 "thvb"))
+                                                (cg/c-ld 'i32 'shared (u/v-u32 "thib")))
+                            (list
+                              (cg/c-let "pos" 'u32 (u/u32-lit 0))
+                              (cg/c-atom "pos" 'shared 'add 'u32 (u/v-u32 "cntb") (u/u32-lit 1))
+                              (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/u32-add (u/u32-lit 512) (u/v-u32 "pos")) 4) (u/v-f32 "sc"))
+                              (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/u32-add (u/u32-lit 512) (u/v-u32 "pos")) 4) (u/v-i32 "id")))
+                            nil))
+                        nil))
+                    nil)
+                  (cg/c-sync 0)
+                  (cg/c-if (cg/c-cmp 'ge 'u32 (cg/c-ld 'u32 'shared (u/v-u32 "cntb")) (u/u32-lit 256))
+                    (append (bitonic-sort-1024) (topk-trim-reset)) nil)))
+              (cg/c-if (cg/c-cmp 'gt 'u32 (cg/c-ld 'u32 'shared (u/v-u32 "cntb")) (u/u32-lit 0))
+                (bitonic-sort-1024) nil)
+              (cg/c-let "obase" 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "q") (u/v-u32 "K")))
+              (cg/c-seq
+                (u/unroll-stmts 0 2
+                  (lambda (s)
+                    (cg/c-seq
+                      (list
+                        (cg/c-let "j" 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (fx* s 256))))
+                        (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 "j") (u/v-u32 "K"))
+                          (list
+                            (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "out_val") (u/u64-add (u/v-u64 "obase") (u/u32->u64 (u/v-u32 "j"))) 4)
+                                     (cg/c-ld 'f32 'shared (u/smem-off (u/v-u32 "svb") (u/v-u32 "j") 4)))
+                            (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "out_idx") (u/u64-add (u/v-u64 "obase") (u/u32->u64 (u/v-u32 "j"))) 4)
+                                     (cg/c-ld 'i32 'shared (u/smem-off (u/v-u32 "sib") (u/v-u32 "j") 4))))
+                          nil))))))))))))
+
+  ;; Builds hstup_topk_1d_f32 (single-vector 1D Top-K up to K=512, 256 threads).
+  (def k-hstup-topk-1d () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "hstup_topk_1d_f32"
+      (list (cg/cparam-ptr "scores") (cg/cparam-ptr "out_val") (cg/cparam-ptr "out_idx")
+            (cg/cparam-scalar "N" 'u32) (cg/cparam-scalar "K" 'u32))
+      256 nil
+      (list (cg/csmem-static "sv" 16 4096) (cg/csmem-static "si" 16 4096))
+      (list
+        (cg/c-let "svb" 'u32 (cg/c-smem-base "sv")) (cg/c-let "sib" 'u32 (cg/c-smem-base "si"))
+        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-for "i" 'u32 (u/v-u32 "tid") (u/u32-lit 1024) (u/u32-lit 256)
+          (list
+            (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/v-u32 "i") 4) (u/f32-ninf))
+            (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/v-u32 "i") 4) (u/i32-lit 2147483647))))
+        (cg/c-sync 0)
+        (cg/c-for "off" 'u32 (u/u32-lit 0) (u/v-u32 "N") (u/u32-lit 512)
+          (append
+            (list
+              (cg/c-seq
+                (u/unroll-stmts 0 2
+                  (lambda (s)
+                    (cg/c-seq
+                      (list
+                        (cg/c-let "j" 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (fx* s 256))))
+                        (cg/c-let "g" 'u32 (u/u32-add (u/v-u32 "off") (u/v-u32 "j")))
+                        (cg/c-let "vv" 'f32 (u/f32-ninf)) (cg/c-let "vi" 'i32 (u/i32-lit 2147483647))
+                        (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 "g") (u/v-u32 "N"))
+                          (list
+                            (cg/c-set "vv" 'f32 (u/hp-sanitize (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "scores") (u/u32->u64 (u/v-u32 "g")) 4))))
+                            (cg/c-set "vi" 'i32 (cg/c-cast 'i32 'u32 (u/v-u32 "g"))))
+                          nil)
+                        (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/u32-add (u/u32-lit 512) (u/v-u32 "j")) 4) (u/v-f32 "vv"))
+                        (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/u32-add (u/u32-lit 512) (u/v-u32 "j")) 4) (u/v-i32 "vi"))))))))
+            (append
+              (bitonic-sort-1024)
+              (list
+                (cg/c-seq
+                  (u/unroll-stmts 0 2
+                    (lambda (s)
+                      (cg/c-seq
+                        (list
+                          (cg/c-let "j" 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (fx* s 256))))
+                          (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "j") (u/v-u32 "K"))
+                            (list (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "svb") (u/v-u32 "j") 4) (u/f32-ninf))
+                                  (cg/c-st 'shared 'i32 (u/smem-off (u/v-u32 "sib") (u/v-u32 "j") 4) (u/i32-lit 2147483647)))
+                            nil))))))
+                (cg/c-sync 0)))))
+        (cg/c-seq
+          (u/unroll-stmts 0 2
+            (lambda (s)
+              (cg/c-seq
+                (list
+                  (cg/c-let "j" 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (fx* s 256))))
+                  (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 "j") (u/v-u32 "K"))
+                    (list
+                      (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "out_val") (u/u32->u64 (u/v-u32 "j")) 4)
+                               (cg/c-ld 'f32 'shared (u/smem-off (u/v-u32 "svb") (u/v-u32 "j") 4)))
+                      (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "out_idx") (u/u32->u64 (u/v-u32 "j")) 4)
+                               (cg/c-ld 'i32 'shared (u/smem-off (u/v-u32 "sib") (u/v-u32 "j") 4))))
+                    nil)))))))))
+
+  ;; Builds hstup_gather_tbe_csr (table-major CSR bag indices & offsets for TBE, 256 threads).
+  (def k-hstup-gather-tbe-csr () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "hstup_gather_tbe_csr"
+      (list (cg/cparam-ptr "cand_ids") (cg/cparam-ptr "item_sparse")
+            (cg/cparam-ptr "out_idx") (cg/cparam-ptr "out_offs")
+            (cg/cparam-scalar "K" 'u32) (cg/cparam-scalar "T_tables" 'u32)
+            (cg/cparam-scalar "L_bag" 'u32) (cg/cparam-scalar "N_items" 'u32))
+      256 nil nil
+      (list
+        (cg/c-let "tid_g" 'u64 (u/u64-add (u/u64-shl (u/u32->u64 (cg/c-coord 'bid-x)) (u/u32-lit 8)) (u/u32->u64 (cg/c-coord 'tid-x))))
+        (cg/c-let "n_bags" 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "K") (u/v-u32 "T_tables")))
+        (cg/c-let "l64" 'u64 (u/u32->u64 (u/v-u32 "L_bag")))
+        (cg/c-let "tot_idx" 'u64 (u/u64-mul (u/v-u64 "n_bags") (u/v-u64 "l64")))
+        (cg/c-if (cg/c-cmp 'le 'u64 (u/v-u64 "tid_g") (u/v-u64 "n_bags"))
+          (list (cg/c-st 'global 'i64 (u/ptr-off (u/v-u64 "out_offs") (u/v-u64 "tid_g") 8)
+                         (cg/c-cast 'i64 'u64 (u/u64-mul (u/v-u64 "tid_g") (u/v-u64 "l64")))))
+          nil)
+        (cg/c-if (cg/c-cmp 'lt 'u64 (u/v-u64 "tid_g") (u/v-u64 "tot_idx"))
+          (list
+            (cg/c-let "bag" 'u64 (u/u64-div (u/v-u64 "tid_g") (u/v-u64 "l64")))
+            (cg/c-let "l" 'u64 (u/u64-sub (u/v-u64 "tid_g") (u/u64-mul (u/v-u64 "bag") (u/v-u64 "l64"))))
+            (cg/c-let "k64" 'u64 (u/u32->u64 (u/v-u32 "K")))
+            (cg/c-let "t" 'u64 (u/u64-div (u/v-u64 "bag") (u/v-u64 "k64")))
+            (cg/c-let "k" 'u64 (u/u64-sub (u/v-u64 "bag") (u/u64-mul (u/v-u64 "t") (u/v-u64 "k64"))))
+            (cg/c-let "cid" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "cand_ids") (u/v-u64 "k") 4)))
+            (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (u/v-i32 "cid") (u/i32-lit 0))
+                                 (cg/c-cmp 'ge 'u32 (u/i32->u32 (u/v-i32 "cid")) (u/v-u32 "N_items")))
+              (list (cg/c-set "cid" 'i32 (u/i32-lit 0))) nil)
+            (cg/c-let "src" 'u64
+                      (u/u64-add (u/u64-mul (u/u64-add (cg/c-mul-wide 'u64 'u32 (u/i32->u32 (u/v-i32 "cid")) (u/v-u32 "T_tables")) (u/v-u64 "t"))
+                                            (u/v-u64 "l64")) (u/v-u64 "l")))
+            (cg/c-st 'global 'i64 (u/ptr-off (u/v-u64 "out_idx") (u/v-u64 "tid_g") 8)
+                     (cg/c-cast 'i64 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "item_sparse") (u/v-u64 "src") 4)))))
+          nil))))
+
+  ;; Builds hstup_prerank_concat_f32 (concatenates ret_score + item_dense + tbe_out, 256 threads).
+  (def k-hstup-prerank-concat () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "hstup_prerank_concat_f32"
+      (list (cg/cparam-ptr "cand_ids") (cg/cparam-ptr "ret_scores") (cg/cparam-ptr "item_dense")
+            (cg/cparam-ptr "tbe_out") (cg/cparam-ptr "out")
+            (cg/cparam-scalar "K" 'u32) (cg/cparam-scalar "D_dense" 'u32)
+            (cg/cparam-scalar "TD_tbe" 'u32) (cg/cparam-scalar "N_items" 'u32))
+      256 nil nil
+      (list
+        (cg/c-let "D_tot" 'u32 (u/u32-add (u/u32-add (u/u32-lit 1) (u/v-u32 "D_dense")) (u/v-u32 "TD_tbe")))
+        (cg/c-let "dt64" 'u64 (u/u32->u64 (u/v-u32 "D_tot")))
+        (cg/c-let "idx" 'u64 (u/u64-add (u/u64-shl (u/u32->u64 (cg/c-coord 'bid-x)) (u/u32-lit 8)) (u/u32->u64 (cg/c-coord 'tid-x))))
+        (cg/c-let "total" 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "K") (u/v-u32 "D_tot")))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (u/v-u64 "idx") (u/v-u64 "total")) (list (cg/c-return)) nil)
+        (cg/c-let "k64" 'u64 (u/u64-div (u/v-u64 "idx") (u/v-u64 "dt64")))
+        (cg/c-let "c" 'u32 (cg/c-cast 'u32 'u64 (u/u64-sub (u/v-u64 "idx") (u/u64-mul (u/v-u64 "k64") (u/v-u64 "dt64")))))
+        (cg/c-let "val" 'f32 (u/f32-lit 0.0))
+        (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "c") (u/u32-lit 0))
+          (list (cg/c-set "val" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "ret_scores") (u/v-u64 "k64") 4))))
+          (list
+            (cg/c-if (cg/c-cmp 'le 'u32 (u/v-u32 "c") (u/v-u32 "D_dense"))
+              (list
+                (cg/c-let "cid" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "cand_ids") (u/v-u64 "k64") 4)))
+                (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (u/v-i32 "cid") (u/i32-lit 0))
+                                     (cg/c-cmp 'ge 'u32 (u/i32->u32 (u/v-i32 "cid")) (u/v-u32 "N_items")))
+                  (list (cg/c-set "cid" 'i32 (u/i32-lit 0))) nil)
+                (cg/c-set "val" 'f32
+                          (cg/c-ld 'f32 'global
+                                   (u/ptr-off (u/v-u64 "item_dense")
+                                              (u/u64-add (cg/c-mul-wide 'u64 'u32 (u/i32->u32 (u/v-i32 "cid")) (u/v-u32 "D_dense"))
+                                                         (u/u32->u64 (u/u32-sub (u/v-u32 "c") (u/u32-lit 1)))) 4))))
+              (list
+                (cg/c-set "val" 'f32
+                          (cg/c-ld 'f32 'global
+                                   (u/ptr-off (u/v-u64 "tbe_out")
+                                              (u/u64-add (u/u64-mul (u/v-u64 "k64") (u/u32->u64 (u/v-u32 "TD_tbe")))
+                                                         (u/u32->u64 (u/u32-sub (u/u32-sub (u/v-u32 "c") (u/u32-lit 1)) (u/v-u32 "D_dense")))) 4)))))))
+        (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "out") (u/v-u64 "idx") 4) (u/v-f32 "val")))))
+
+  ;; Builds hstup_bias_silu_f32 (out[m, d] = silu(x[m, d] + bias[d]), 256 threads).
+  (def k-hstup-bias-silu () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "hstup_bias_silu_f32"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "bias") (cg/cparam-ptr "out")
+            (cg/cparam-scalar "M" 'u32) (cg/cparam-scalar "D" 'u32))
+      256 nil nil
+      (list
+        (cg/c-let "idx" 'u64 (u/u64-add (u/u64-shl (u/u32->u64 (cg/c-coord 'bid-x)) (u/u32-lit 8)) (u/u32->u64 (cg/c-coord 'tid-x))))
+        (cg/c-let "total" 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "M") (u/v-u32 "D")))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (u/v-u64 "idx") (u/v-u64 "total")) (list (cg/c-return)) nil)
+        (cg/c-let "d" 'u64 (u/u64-rem (u/v-u64 "idx") (u/u32->u64 (u/v-u32 "D"))))
+        (cg/c-let "xv" 'f32 (u/f32-add (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "x") (u/v-u64 "idx") 4))
+                                       (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "bias") (u/v-u64 "d") 4))))
+        (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "out") (u/v-u64 "idx") 4) (u/hp-silu (u/v-f32 "xv"))))))
+
+  ;; Parameterized builder for all 4 hstup_gather_cand_emb_{f32,bf16}_{f32,bf16} kernels.
+  (def k-hstup-gather-cand-emb ((in-bf16 bool) (out-bf16 bool)) -> cg/CabiKernel
+    (let ((name (cat "hstup_gather_cand_emb_" (if in-bf16 "bf16" "f32") "_" (if out-bf16 "bf16" "f32"))))
+      (cg/make-cabikernel
+        name
+        (list (cg/cparam-ptr "cand_ids") (cg/cparam-ptr "sel_pos") (cg/cparam-ptr "item_emb")
+              (cg/cparam-ptr "out_ids") (cg/cparam-ptr "out_emb")
+              (cg/cparam-scalar "C" 'u32) (cg/cparam-scalar "D_emb" 'u32)
+              (cg/cparam-scalar "N_items" 'u32) (cg/cparam-scalar "K_cands" 'u32))
+        256 nil nil
+        (list
+          (cg/c-let "idx" 'u64 (u/u64-add (u/u64-shl (u/u32->u64 (cg/c-coord 'bid-x)) (u/u32-lit 8)) (u/u32->u64 (cg/c-coord 'tid-x))))
+          (cg/c-let "total" 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "C") (u/v-u32 "D_emb")))
+          (cg/c-if (cg/c-cmp 'ge 'u64 (u/v-u64 "idx") (u/v-u64 "total")) (list (cg/c-return)) nil)
+          (cg/c-let "d64" 'u64 (u/u32->u64 (u/v-u32 "D_emb")))
+          (cg/c-let "c64" 'u64 (u/u64-div (u/v-u64 "idx") (u/v-u64 "d64")))
+          (cg/c-let "d" 'u64 (u/u64-sub (u/v-u64 "idx") (u/u64-mul (u/v-u64 "c64") (u/v-u64 "d64"))))
+          (cg/c-let "pos" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sel_pos") (u/v-u64 "c64") 4)))
+          (cg/c-let "cid" 'i32 (u/i32-lit 0))
+          (cg/c-pred-ld (cg/c-binop 'bool 'bit-and
+                                    (cg/c-cmp 'ge 'i32 (u/v-i32 "pos") (u/i32-lit 0))
+                                    (cg/c-cmp 'lt 'u32 (u/i32->u32 (u/v-i32 "pos")) (u/v-u32 "K_cands")))
+                        "cid" 'global 'i32 (u/ptr-off (u/v-u64 "cand_ids") (u/i32->u64 (u/v-i32 "pos")) 4) (u/i32-lit 0))
+          (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (u/v-i32 "cid") (u/i32-lit 0))
+                               (cg/c-cmp 'ge 'u32 (u/i32->u32 (u/v-i32 "cid")) (u/v-u32 "N_items")))
+            (list (cg/c-set "cid" 'i32 (u/i32-lit 0))) nil)
+          (cg/c-if (cg/c-cmp 'eq 'u64 (u/v-u64 "d") (u/u64-lit 0))
+            (list (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "out_ids") (u/v-u64 "c64") 4) (u/v-i32 "cid"))) nil)
+          (cg/c-let "src" 'u64 (u/u64-add (cg/c-mul-wide 'u64 'u32 (u/i32->u32 (u/v-i32 "cid")) (u/v-u32 "D_emb")) (u/v-u64 "d")))
+          (u/hp-st-elem out-bf16 (u/v-u64 "out_emb") (u/v-u64 "idx") (u/hp-ld-elem in-bf16 (u/v-u64 "item_emb") (u/v-u64 "src"))))))))

@@ -420,6 +420,31 @@
         ((pairp v) (if (fx= (num/u64-hi v) 0) (num/u64-lo v) -1)) ((or (not (numberp v)) (f64p v)) -1)
         (t (num/u32-mask v)))))
 
+  ;; Resolves a 'mem or 'mem-off operand to a synthetic 64-bit global address with checked intra-buffer byte offset.
+  (def- gmem-addr-from-op ((regs any) (op any)) -> any
+    (let ((base (pvec-ref regs (cadr op))))
+      (if (eq (car op) 'mem)
+        base
+        (let ((off (nth 2 op)))
+          (if (or (not (pairp base)) (fx< off 0) (fx> off 4294967295))
+            nil
+            (let ((nlo (fx+ (num/u64-lo base) off)))
+              (if (fx> nlo 4294967295) nil (num/u64-make nlo (num/u64-hi base)))))))))
+
+  ;; Resolves a 'mem or 'mem-off operand to a shared memory byte offset, returning -1 on overflow or invalid base.
+  (def- smem-addr-from-op ((regs any) (op any)) -> i64
+    (let ((base (smem-addr-off regs (cadr op))))
+      (cond
+        ((fx< base 0) -1)
+        ((eq (car op) 'mem) base)
+        (t
+         (let ((off (nth 2 op)))
+           (if (or (fx< off 0) (fx> off 1073741824)) -1 (fx+ base off)))))))
+
+  ;; Returns t when op is a direct or byte-offset memory operand ('mem or 'mem-off).
+  (def- mem-op-p ((op any)) -> bool
+    (and (pairp op) (or (eq (car op) 'mem) (eq (car op) 'mem-off))))
+
   ;; --- Numeric conversions (cvt.*) ---
 
   ;; Converts an f64 value to a saturating s32 by truncation toward zero (PTX ISA).
@@ -721,9 +746,9 @@
         (if (null ty) (cons 'err (cat "PTX unsupported atomic op: " op))
           (let* ((dst (car args))
                  (mem-op (cadr args)) (val-op (nth 2 args)))
-            (if (or (not (eq (car dst) 'reg)) (not (eq (car mem-op) 'mem)))
+            (if (or (not (eq (car dst) 'reg)) (not (mem-op-p mem-op)))
               (cons 'err (cat "PTX malformed atomic operands: " op))
-              (let* ((addr (pvec-ref regs (cadr mem-op)))
+              (let* ((addr (gmem-addr-from-op regs mem-op))
                      (ld-res (gmem-load gmem addr ty)))
                 (if (eq (car ld-res) 'err) ld-res
                   (let* ((old-val (cdr ld-res))
@@ -743,10 +768,10 @@
   (def- exec-red-global ((op str) (ctx any) (tid i64) (regs any) (args (list any)) (gmem any)) -> (pair sym any)
     (cond
       ((not (equal op "red.global.or.b32")) (cons 'err (cat "PTX unsupported reduction op: " op)))
-      ((or (not (fx= (length args) 2)) (not (eq (car (car args)) 'mem)))
+      ((or (not (fx= (length args) 2)) (not (mem-op-p (car args))))
        (cons 'err (cat "PTX malformed red.global.or.b32 operands")))
       (t
-       (let* ((addr (pvec-ref regs (cadr (car args))))
+       (let* ((addr (gmem-addr-from-op regs (car args)))
               (ld-res (gmem-load gmem addr 'u32)))
          (if (eq (car ld-res) 'err) ld-res
            (let* ((rhs (eval-op ctx tid regs (cadr args) 'u32))
@@ -797,22 +822,22 @@
                pc regs dst val smem gmem))))
         ((str-starts-with op "ld.global.")
          (let* ((dst (car args))
-                (ty (parse-ty-suffix (sub op 10 (len op)))) (addr (pvec-ref regs (cadr (cadr args))))
+                (ty (parse-ty-suffix (sub op 10 (len op)))) (addr (gmem-addr-from-op regs (cadr args)))
                 (res (gmem-load gmem addr ty)))
            (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))
         ((str-starts-with op "st.global.")
          (let* ((ty (parse-ty-suffix (sub op 10 (len op))))
-                (addr (pvec-ref regs (cadr (car args)))) (val (eval-op ctx tid regs (cadr args) ty))
+                (addr (gmem-addr-from-op regs (car args))) (val (eval-op ctx tid regs (cadr args) ty))
                 (res (gmem-store gmem addr ty val)))
            (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res))))))
         ((str-starts-with op "ld.shared.")
          (let* ((dst (car args))
-                (ty (parse-ty-suffix (sub op 10 (len op)))) (off (smem-addr-off regs (cadr (cadr args))))
+                (ty (parse-ty-suffix (sub op 10 (len op)))) (off (smem-addr-from-op regs (cadr args)))
                 (res (smem-load smem off ty)))
            (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))
         ((str-starts-with op "st.shared.")
          (let* ((ty (parse-ty-suffix (sub op 10 (len op))))
-                (off (smem-addr-off regs (cadr (car args)))) (val (eval-op ctx tid regs (cadr args) ty))
+                (off (smem-addr-from-op regs (car args))) (val (eval-op ctx tid regs (cadr args) ty))
                 (res (smem-store smem off ty val)))
            (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) (cdr res) gmem)))))
         ((equal op "cp.async.ca.shared.global")
@@ -820,8 +845,8 @@
            (let* ((dst-mem (car args))
                   (src-mem (cadr args)) (nbytes (eval-op ctx tid regs (nth 2 args) 'u32)))
              (if (not (fx= nbytes 4)) (cons 'err (cat "PTX cp.async unsupported byte count: " (str nbytes)))
-               (let* ((off (smem-addr-off regs (cadr dst-mem)))
-                      (addr (pvec-ref regs (cadr src-mem))) (ld-res (gmem-load gmem addr 'u32)))
+               (let* ((off (smem-addr-from-op regs dst-mem))
+                      (addr (gmem-addr-from-op regs src-mem)) (ld-res (gmem-load gmem addr 'u32)))
                  (if (eq (car ld-res) 'err) ld-res
                    (let ((st-res (smem-store smem off 'u32 (cdr ld-res))))
                      (if (eq (car st-res) 'err) st-res
@@ -1195,19 +1220,19 @@
         ((or (equal op "bar.sync") (equal op "cp.async.wait_group")) (and (fx= n 1) (src-op-p (car args))))
         ((equal op "cp.async.commit_group") (fx= n 0))
         ((str-starts-with op "atom.")
-         (and (fx= n 3) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'mem) (src-op-p (nth 2 args))))
-        ((str-starts-with op "red.") (and (fx= n 2) (tag-op-p (car args) 'mem) (src-op-p (cadr args))))
+         (and (fx= n 3) (tag-op-p (car args) 'reg) (mem-op-p (cadr args)) (src-op-p (nth 2 args))))
+        ((str-starts-with op "red.") (and (fx= n 2) (mem-op-p (car args)) (src-op-p (cadr args))))
         ((equal op "cp.async.ca.shared.global")
-         (and (fx= n 3) (tag-op-p (car args) 'mem) (tag-op-p (cadr args) 'mem) (src-op-p (nth 2 args))))
+         (and (fx= n 3) (mem-op-p (car args)) (mem-op-p (cadr args)) (src-op-p (nth 2 args))))
         ((equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
          (and (fx= n 4) (reg-vec-n-p (nth 0 args) 4) (reg-vec-n-p (nth 1 args) 4)
               (reg-vec-n-p (nth 2 args) 2) (reg-vec-n-p (nth 3 args) 4)))
         ((str-starts-with op "shfl.sync.") (and (fx<= n 5) (dst-srcs-ok-p args 2)))
         ((str-starts-with op "ld.param.") (and (fx= n 2) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'param)))
         ((or (str-starts-with op "ld.global.") (str-starts-with op "ld.shared."))
-         (and (fx= n 2) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'mem)))
+         (and (fx= n 2) (tag-op-p (car args) 'reg) (mem-op-p (cadr args))))
         ((or (str-starts-with op "st.global.") (str-starts-with op "st.shared."))
-         (and (fx= n 2) (tag-op-p (car args) 'mem) (src-op-p (cadr args))))
+         (and (fx= n 2) (mem-op-p (car args)) (src-op-p (cadr args))))
         ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "sqrt." "ex2." "lg2." "rsqrt."))
          (and (fx= n 2) (dst-srcs-ok-p args 1)))
         ((str-starts-with op "setp.") (and (fx= n 3) (dst-srcs-ok-p args 2)))
