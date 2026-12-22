@@ -87,7 +87,7 @@
             ((r/Ok ok) (r/Ok ok))
             ((r/Err _)
              (mac/let-result (r/Ok r/Err) ((q (e/econ-qr-cols-fast xc n k peak lim))
-                                          (ri (d/mat-inv (m/make-matrix k k (e/econqr-r q))))
+                                          (ri (e/econ-tri-inv (m/make-matrix k k (e/econqr-r q)) t))
                                           (rhs (qt-vec (e/econqr-q q) y))
                                           (beta (m/mat-vec-mul ri rhs))
                                           (pred (e/econ-gemv-cols xc beta lim)))
@@ -129,10 +129,6 @@
     (if (fx= i (len g)) v
       (let ((j (i64-vec-ref g i))) (counts g (fx+ i 1) (put v j (fx+ (i64-vec-ref v j) 1))))))
 
-  ;; Zeroes lanes [i..n) of a reusable scratch buffer in place (#505 BCE).
-  (def- zero-f64! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v (zero-f64! (f64-vec-set v i 0.0) (fx+ i 1) n)))
-
   ;; Converts integer group counts to f64 once per partition (zero rt_b_f64 in hot projection loops).
   (def- counts->f64 ((out !f64-vec) (c i64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
@@ -169,7 +165,7 @@
   ;; Computes group means of borrowed x in place inside reusable scratch buf (length g+1; buf[g] holds peak or NaN).
   (def- group-means-into! ((buf !f64-vec) (x &f64-vec) (p Partition) (n i64)) -> !f64-vec
     (let* ((cf (partition-counts p)) (g (len cf))
-           ((z !f64-vec) (zero-f64! buf 0 g))
+           ((z !f64-vec) (e/econ-tile-zero! buf 0 g))
            ((s !f64-vec) (group-sums z x (partition-labels p) 0 n)))
       (means-in! s cf 0 g 0.0 t)))
 
@@ -194,25 +190,27 @@
     (let ((n (len x)) (ga (len (partition-counts a))) (gb (len (partition-counts b))))
       (within-loop (f64-vec-scale x 1.0) (f64-vec-make (fx+ ga 1) 0.0) (f64-vec-make (fx+ gb 1) 0.0) a b tol steps n ga gb)))
 
-  ;; Anchored slice sum sum_{k=lo..hi-1} (x[k] - a) for one balanced-grid unit row.
-  (def- sum-diff-zmm ((x &f64-vec) (k i64) (hi i64) (a f64) (acc f64)) -> f64
-    (if (fx>= k hi) acc (sum-diff-zmm x (fx+ k 1) hi a (f64+ acc (f64- (f64-vec-ref x k) a)))))
+  ;; 8-wide %zmm anchored row difference: tmp[t] = x[base + t] - a for t in [0..nt).
+  (def- sub-anchor-zmm! ((tmp !f64-vec) (x &f64-vec) (base i64) (a f64) (t0 i64) (nt i64)) -> !f64-vec
+    (if (fx>= t0 nt) tmp
+      (sub-anchor-zmm! (f64-vec-set tmp t0 (f64- (f64-vec-ref x (fx+ base t0)) a)) x base a (fx+ t0 1) nt)))
 
-  ;; 8-wide %zmm anchored unit-centered row accumulation col[t] += (x[base + t] - a) - m over t in [0..nt).
-  (def- add-row-zmm! ((col !f64-vec) (x &f64-vec) (base i64) (t0 i64) (nt i64) (a f64) (m f64)) -> !f64-vec
+  ;; 8-wide %zmm unit-centered row accumulation from L1-resident tmp: col[t] += tmp[t] - m over t in [0..nt).
+  (def- add-row-zmm! ((col !f64-vec) (tmp &f64-vec) (t0 i64) (nt i64) (m f64)) -> !f64-vec
     (if (fx>= t0 nt) col
-      (add-row-zmm! (f64-vec-set col t0 (f64+ (f64-vec-ref col t0) (f64- (f64- (f64-vec-ref x (fx+ base t0)) a) m)))
-        x base (fx+ t0 1) nt a m)))
+      (add-row-zmm! (f64-vec-set col t0 (f64+ (f64-vec-ref col t0) (f64- (f64-vec-ref tmp t0) m)))
+        tmp (fx+ t0 1) nt m)))
 
   ;; Accumulates anchored row means (rmu[u]) and unit-centered time sums (csum[0..nt)) across all nu rows in 8-wide %zmm.
-  (def- grid-accum! ((x &f64-vec) (rmu !f64-vec) (csum !f64-vec) (u i64) (nu i64) (nt i64) (inv-nt f64) (base i64))
-      -> (pair f64-vec f64-vec)
+  (def- grid-accum! ((x &f64-vec) (rmu !f64-vec) (csum !f64-vec) (tmp !f64-vec)
+                     (u i64) (nu i64) (nt i64) (inv-nt f64) (base i64)) -> (pair f64-vec f64-vec)
     (if (fx>= u nu) (cons rmu csum)
       (let* ((a (f64-vec-ref x base))
-             (m (f64* (sum-diff-zmm x base (fx+ base nt) a 0.0) inv-nt))
+             ((t1 !f64-vec) (sub-anchor-zmm! tmp x base a 0 nt))
+             (m (f64* (f64-vec-sum t1) inv-nt))
              ((r1 !f64-vec) (f64-vec-set rmu u m))
-             ((c1 !f64-vec) (add-row-zmm! csum x base 0 nt a m)))
-        (grid-accum! x r1 c1 (fx+ u 1) nu nt inv-nt (fx+ base nt)))))
+             ((c1 !f64-vec) (add-row-zmm! csum t1 0 nt m)))
+        (grid-accum! x r1 c1 t1 (fx+ u 1) nu nt inv-nt (fx+ base nt)))))
 
   ;; Scales unit-centered time sums into time means cmu[t] = csum[t] * inv-nu.
   (def- center-cmu! ((cmu !f64-vec) (csum f64-vec) (t0 i64) (nt i64) (inv-nu f64)) -> f64-vec
@@ -236,21 +234,50 @@
   ;; Exact one-shot two-way within projection in place on uniquely owned !f64-vec v (zero n-lane copy!).
   (def- within-grid-ip! ((v !f64-vec) (nu i64) (nt i64)) -> (r/Result f64-vec str)
     (let* ((inv-nt (f64/ 1.0 (f64 nt))) (inv-nu (f64/ 1.0 (f64 nu)))
-           (rc (grid-accum! v (f64-vec-make nu 0.0) (f64-vec-make nt 0.0) 0 nu nt inv-nt 0))
+           (rc (grid-accum! v (f64-vec-make nu 0.0) (f64-vec-make nt 0.0) (f64-vec-make nt 0.0) 0 nu nt inv-nt 0))
            (cmu (center-cmu! (f64-vec-make nt 0.0) (cdr rc) 0 nt inv-nu))
            (w (grid-sub-all-ip! v (car rc) cmu 0 nu nt 0)))
       (if (m/f64-vec-all-finite-p w) (r/Ok w) (r/Err "econ: group projection overflow"))))
 
-  ;; Gather and demean all k columns of row-major x in place on a regular nu x nt grid (compact, zero 8 MB second copy!).
+  ;; Checks absorption and demeans one unique column !f64-vec in place on a regular nu x nt grid.
+  (def- demean-grid-col! ((col !f64-vec) (nu i64) (nt i64) (peak f64)) -> (r/Result (pair f64-vec f64) str)
+    (let ((s (e/econ-max-abs col)))
+      (mac/let-result (r/Ok r/Err) ((w (within-grid-ip! col nu nt)))
+        (let ((wm (e/econ-max-abs w)))
+          (if (not (f64> wm (f64* s 2.0e-13))) (r/Err "econ: regressor absorbed by the fixed effects")
+            (r/Ok (cons w (if (f64> wm peak) wm peak))))))))
+
+  ;; Demeans a 4-column group in place on a regular nu x nt grid (kept outside gather4-raw! for compact codegen).
+  (def- demean4! ((c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec)
+                  (nu i64) (nt i64) (peak f64) (acc (list f64-vec))) -> (r/Result (pair (list f64-vec) f64) str)
+    (mac/let-result (r/Ok r/Err)
+      ((r0 (demean-grid-col! c0 nu nt peak)) (r1 (demean-grid-col! c1 nu nt (cdr r0)))
+       (r2 (demean-grid-col! c2 nu nt (cdr r1))) (r3 (demean-grid-col! c3 nu nt (cdr r2))))
+      (r/Ok (cons (cons (car r3) (cons (car r2) (cons (car r1) (cons (car r0) acc)))) (cdr r3)))))
+
+  ;; Gathers 4 contiguous columns in one pass over row-major x then delegates demeaning to demean4!.
+  (def- gather4-demean! ((x f64-vec) (k i64) (p i64) (i i64) (n i64) (nu i64) (nt i64) (peak f64)
+                         (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec) (acc (list f64-vec)))
+      -> (r/Result (pair (list f64-vec) f64) str)
+    (if (fx>= i n) (demean4! c0 c1 c2 c3 nu nt peak acc)
+      (gather4-demean! x k (fx+ p k) (fx+ i 1) n nu nt peak
+        (f64-vec-set c0 i (f64-vec-ref x p)) (f64-vec-set c1 i (f64-vec-ref x (fx+ p 1)))
+        (f64-vec-set c2 i (f64-vec-ref x (fx+ p 2))) (f64-vec-set c3 i (f64-vec-ref x (fx+ p 3))) acc)))
+
+  ;; Gather (4 columns per pass) and demean all k columns of row-major x in place on a regular nu x nt grid.
   (def- within-cols-grid-ip ((x f64-vec) (j i64) (k i64) (n i64) (nu i64) (nt i64) (peak f64) (acc (list f64-vec)))
       -> (r/Result (pair (vec f64-vec) f64) str)
-    (if (fx>= j k) (r/Ok (cons (apply vec (reverse acc)) peak))
-      (let* (((col !f64-vec) (e/econ-gather-col! x k j 0 n (f64-vec-make n 0.0)))
-             (s (e/econ-max-abs col)))
-        (mac/let-result (r/Ok r/Err) ((w (within-grid-ip! col nu nt)))
-          (let ((wm (e/econ-max-abs w)))
-            (if (not (f64> wm (f64* s 2.0e-13))) (r/Err "econ: regressor absorbed by the fixed effects")
-              (within-cols-grid-ip x (fx+ j 1) k n nu nt (if (f64> wm peak) wm peak) (cons w acc))))))))
+    (cond
+      ((fx<= (fx+ j 4) k)
+       (mac/let-result (r/Ok r/Err)
+         ((g4 (gather4-demean! x k j 0 n nu nt peak
+                (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) acc)))
+         (within-cols-grid-ip x (fx+ j 4) k n nu nt (cdr g4) (car g4))))
+      ((fx< j k)
+       (mac/let-result (r/Ok r/Err)
+         ((r0 (demean-grid-col! (e/econ-gather-col! x k j 0 n (f64-vec-make n 0.0)) nu nt peak)))
+         (within-cols-grid-ip x (fx+ j 1) k n nu nt (cdr r0) (cons (car r0) acc))))
+      (t (r/Ok (cons (apply vec (reverse acc)) peak)))))
 
   ;; Center every design column independently on general unbalanced panels.
   (def- within-cols ((cols (vec f64-vec)) (j i64) (k i64) (a Partition) (b Partition) (steps i64) (peak f64))
