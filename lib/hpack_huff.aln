@@ -11,7 +11,7 @@
 
 (module hpack_huff
   (export huff-codes huff-enc-table-new huff-enc32-table-new huff-enc32-pair-new huff-encoded-len huff-encode-into
-          huff-encode-into-tbl huff-encode-into-tbl32 huff-encode-full huff-encode huff-push-str
+          huff-encode-into-tbl huff-encode-into-tbl32 huff-encode-full huff-encode huff-push-str huff-push-prefixed-str
           huff-lut-new huff-lut32-new huff-decode huff-decode-limit huff-decode-limit32 huff-decode-fast32
           huff-decode-fast32-s huff-decode-fast32-s-trusted huff-err-text)
 
@@ -90,8 +90,8 @@
   (def- copy-enc32-lo ((src i32-vec) (i i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i 771) dst (copy-enc32-lo src (fx+ i 1) (i32-vec-set dst i (i32-vec-ref src i)))))
 
-  ;; Fills column b0 of the 128x128 ASCII 2-byte pair encode table at dst[1024 + ((b1<<7) | b0)] for b1 in 0..127:
-  ;; admits all <=14-bit ASCII pairs with combined length l0+l1 <= 26 (fits signed i32 >= 0, covering all printable ASCII!).
+  ;; Fills column b0 of the compact 128x128 ASCII 2-byte pair encode table at dst[1024 + ((b1<<7) | b0)] for b1 in 0..127:
+  ;; admits all <=14-bit ASCII pairs with combined length l0+l1 <= 26 (fits signed i32 >= 0); indexed in 3 ops via w16 - ((w16 >> 1) & 16256)!
   (def- fill-pair-row ((src i32-vec) (c0 i64) (l0 i64) (b0 i64) (b1 i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= b1 128)
       dst
@@ -102,7 +102,7 @@
             (fill-pair-row src c0 l0 b0 (fx+ b1 1) (i32-vec-set dst (fx+ 1024 (fxor (fxshl b1 7) b0)) v)))
           (fill-pair-row src c0 l0 b0 (fx+ b1 1) dst)))))
 
-  ;; Fills all 128 columns of the transposed 128x128 ASCII 2-byte pair encode table (all <=14-bit pairs with l0+l1 <= 26 -> >= 0, else -1).
+  ;; Fills all 128 columns of the compact 128x128 ASCII 2-byte pair encode table (all <=14-bit pairs with l0+l1 <= 26 -> >= 0, else -1).
   (def- fill-pair-rows ((src i32-vec) (b0 i64) (dst !i32-vec)) -> i32-vec
     (if (fx>= b0 128)
       dst
@@ -112,7 +112,7 @@
                           (fill-pair-row src (fxshr t0 5) (fxand t0 31) b0 0 dst))
           (fill-pair-rows src (fx+ b0 1) dst)))))
 
-  ;; Promotes a 771-lane encode table into a fused 17,408-lane table ([0..770] single-byte, [1024..17407] 128x128 ASCII pairs).
+  ;; Promotes a 771-lane encode table into a fused 17,408-lane table ([0..770] single-byte, [1024..17407] 128x128 ASCII pairs, 68 KiB).
   ;; Tables with len >= 17,408 use the pair layout; shorter tables (>= 771 lanes) use the base single-byte layout.
   (def huff-enc32-pair-new ((base i32-vec)) -> i32-vec
     (fill-pair-rows base 0 (copy-enc32-lo base 0 (i32-vec-make 17408 -1))))
@@ -251,24 +251,25 @@
     (if (fx< v 128) (strbuf-push-byte! sb v)
       (push-int7-tail (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
 
-  ;; Compact 0..55-bit tail flusher: sb FIRST -> zero-COW!
+  ;; Inline compact zero-jump-table 1..55-bit (1..7 byte) big-endian EOS-padded tail flush (0 indirect jmp, 0 call overhead!).
+  (defmacro push-tail56-fx! (sb acc nb)
+    `(let* (((sb0# !strbuf) ,sb)
+            (nb# ,nb)
+            (nbytes# (fxshr (fx+ nb# 7) 3))
+            (pad# (fx- (fxshl nbytes# 3) nb#))
+            (p# (fxor (fxshl ,acc pad#) (fx- (fxshl 1 pad#) 1)))
+            (hi4# (fx>= nbytes# 4))
+            (r# (if hi4# (fx- nbytes# 4) nbytes#))
+            ((sb1# !strbuf) (if hi4# (strbuf-push-u32! sb0# (bswap32-inline (fxshr p# (fxshl r# 3)))) sb0#))
+            ((sb2# !strbuf) (if (fx>= r# 2)
+                              (let ((w# (fxshr p# (fxshl (fx- r# 2) 3))))
+                                (strbuf-push-u16! sb1# (fxor (fxshl (fxand w# 255) 8) (fxand (fxshr w# 8) 255))))
+                              sb1#)))
+       (if (fx= (fxand r# 1) 1) (strbuf-push-byte! sb2# (fxand p# 255)) sb2#)))
+
+  ;; Compact zero-jump-table 0..55-bit tail flusher: sb FIRST -> zero-COW __pwf!.
   (def- enc-tail56 ((sb !strbuf) (acc i64) (nb i64)) -> !strbuf
-    (if (fx<= nb 0)
-      sb
-      (let* ((nbytes (fxshr (fx+ nb 7) 3))
-             (pad (fx- (fxshl nbytes 3) nb))
-             (p (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1))))
-        (case nbytes
-          ((1) (strbuf-push-byte! sb (fxand p 255)))
-          ((2) (strbuf-push-u16! sb (fxor (fxshl (fxand p 255) 8) (fxand (fxshr p 8) 255))))
-          ((3) (strbuf-push-byte!
-                 (strbuf-push-u16! sb (fxor (fxshl (fxand (fxshr p 8) 255) 8) (fxand (fxshr p 16) 255)))
-                 (fxand p 255)))
-          ((4) (strbuf-push-u32! sb (bswap32-inline p)))
-          ((5) (strbuf-push-byte! (strbuf-push-u32! sb (bswap32-inline (fxshr p 8))) (fxand p 255)))
-          ((6) (strbuf-push-u16! (strbuf-push-u32! sb (bswap32-inline (fxshr p 16)))
-                                 (fxor (fxshl (fxand p 255) 8) (fxand (fxshr p 8) 255))))
-          (else (strbuf-push-u56! sb (u64-shr (u64-bswap (u64 p)) 8)))))))
+    (if (fx<= nb 0) sb (push-tail56-fx! sb acc nb)))
 
   ;; Pushes 1 length byte (128|hl) + 7-byte big-endian word w0 (ZERO u64/BigInt boxing!).
   (defmacro push-hl-be56! (sb hl w)
@@ -278,106 +279,8 @@
   (defmacro push-be56! (sb w)
     `(strbuf-push-u56! ,sb (u64-shr (u64-bswap (u64 ,w)) 8)))
 
-  ;; Single-call spill-free 100%-fixnum 21-byte (3 x 56-bit!) Huffman encoder for <= 40 B strings (ZERO non-tail calls,
-  ;; ZERO u64 boxing, 4-byte <=7-bit fast path splits right across 56-bit boundaries with zero 1-byte fall-through!).
-  ;; ik = i | (k << 16) where k in 0..2 is completed 56-bit words; returns (values w0 w1 w2 meta) with meta=(k<<6)|nb,
-  ;; -1 on a > 14-bit code, or -2 - ((i << 17) | (racc << 4) | rnb) when a 4th word is needed (w0..w2 full, resume at i).
-  (def- enc-all56 ((tbl i32-vec) (s str) (ik i64) (acc i64) (nb i64) (w0 i64) (w1 i64)) -> (values i64 i64 i64 i64)
-    (let ((_g (i32-vec-ref tbl 256))
-          (i (fxand ik 65535))
-          (n (len s)))
-      (cond
-        ((fx<= (fx+ i 4) n)
-         (let* ((w32 (bytes-u32-at s i))
-                (t0 (i32-vec-ref tbl (fxand w32 255)))
-                (t1 (i32-vec-ref tbl (fxand (fxshr w32 8) 255)))
-                (u01 (fxor t0 t1)))
-           (cond
-             ((fx< u01 32768)
-              (let* ((l0 (fxand t0 31)) (l1 (fxand t1 31)) (p01 (fx+ l0 l1))
-                     (c01 (fxor (fxshl (fxshr t0 5) l1) (fxshr t1 5)))
-                     (t2 (i32-vec-ref tbl (fxand (fxshr w32 16) 255)))
-                     (t3 (i32-vec-ref tbl (fxshr w32 24))))
-                (if (fx< (fxor t2 t3) 32768)
-                  (let* ((l2 (fxand t2 31)) (l3 (fxand t3 31)) (p23 (fx+ l2 l3))
-                         (c03 (fxor (fxshl c01 p23) (fxor (fxshl (fxshr t2 5) l3) (fxshr t3 5))))
-                         (p03 (fx+ p01 p23))
-                         (n2 (fx+ nb p03)))
-                    (if (fx< n2 56)
-                      (enc-all56 tbl s (fx+ ik 4) (fxor (fxshl acc p03) c03) n2 w0 w1)
-                      (let* ((rnb (fx- n2 56))
-                             (w56 (fxor (fxshl acc (fx- 56 nb)) (fxshr c03 rnb)))
-                             (racc (fxand c03 (fx- (fxshl 1 rnb) 1)))
-                             (k (fxshr ik 16)))
-                        (cond
-                          ((fx= k 0) (enc-all56 tbl s (fx+ ik 65540) racc rnb w56 0))
-                          ((fx= k 1) (enc-all56 tbl s (fx+ ik 65540) racc rnb w0 w56))
-                          ((and (fx>= (fx+ i 4) n) (fx= rnb 0)) (values w0 w1 w56 192))
-                          ((fx<= rnb 13) (values w0 w1 w56 (fx- -2 (fxor (fxshl (fx+ i 4) 17) (fxor (fxshl racc 4) rnb)))))
-                          (t (values 0 0 0 -1))))))
-                  (let ((n1 (fx+ nb p01)))
-                    (if (fx< n1 56)
-                      (enc-all56 tbl s (fx+ ik 2) (fxor (fxshl acc p01) c01) n1 w0 w1)
-                      (let* ((rnb (fx- n1 56)) (w56 (fxor (fxshl acc (fx- 56 nb)) (fxshr c01 rnb)))
-                             (racc (fxand c01 (fx- (fxshl 1 rnb) 1))) (k (fxshr ik 16)))
-                        (cond
-                          ((fx= k 0) (enc-all56 tbl s (fx+ ik 65538) racc rnb w56 0))
-                          ((fx= k 1) (enc-all56 tbl s (fx+ ik 65538) racc rnb w0 w56))
-                          ((and (fx>= (fx+ i 2) n) (fx= rnb 0)) (values w0 w1 w56 192))
-                          ((fx<= rnb 13) (values w0 w1 w56 (fx- -2 (fxor (fxshl (fx+ i 2) 17) (fxor (fxshl racc 4) rnb)))))
-                          (t (values 0 0 0 -1)))))))))
-             ((fx< t0 1048576)
-              (let* ((l0 (fxand t0 31)) (c0 (fxshr t0 5)) (n2 (fx+ nb l0)))
-                (if (fx< n2 56)
-                  (enc-all56 tbl s (fx+ ik 1) (fxor (fxshl acc l0) c0) n2 w0 w1)
-                  (let* ((rnb (fx- n2 56)) (w56 (fxor (fxshl acc (fx- 56 nb)) (fxshr c0 rnb)))
-                         (racc (fxand c0 (fx- (fxshl 1 rnb) 1))) (k (fxshr ik 16)))
-                    (cond
-                      ((fx= k 0) (enc-all56 tbl s (fx+ ik 65537) racc rnb w56 0))
-                      ((fx= k 1) (enc-all56 tbl s (fx+ ik 65537) racc rnb w0 w56))
-                      ((fx<= rnb 13) (values w0 w1 w56 (fx- -2 (fxor (fxshl (fx+ i 1) 17) (fxor (fxshl racc 4) rnb)))))
-                      (t (values 0 0 0 -1)))))))
-             (t (values 0 0 0 -1)))))
-        ((fx>= i n)
-         (let ((k (fxshr ik 16)))
-           (values (if (fx= k 0) acc w0) (if (fx= k 1) acc w1) acc (fxor (fxshl k 6) nb))))
-        ((fx<= (fx+ i 2) n)
-         (let* ((w16 (bytes-u16-at s i))
-                (t0 (i32-vec-ref tbl (fxand w16 255)))
-                (t1 (i32-vec-ref tbl (fxshr w16 8)))
-                (u01 (fxor t0 t1)))
-           (cond
-             ((fx< u01 1048576)
-              (let* ((l0 (fxand t0 31)) (l1 (fxand t1 31)) (plen (fx+ l0 l1))
-                     (c01 (fxor (fxshl (fxshr t0 5) l1) (fxshr t1 5)))
-                     (n2 (fx+ nb plen)))
-                (if (fx< n2 56)
-                  (enc-all56 tbl s (fx+ ik 2) (fxor (fxshl acc plen) c01) n2 w0 w1)
-                  (let* ((rnb (fx- n2 56)) (w56 (fxor (fxshl acc (fx- 56 nb)) (fxshr c01 rnb)))
-                         (racc (fxand c01 (fx- (fxshl 1 rnb) 1))) (k (fxshr ik 16)))
-                    (cond
-                      ((fx= k 0) (enc-all56 tbl s (fx+ ik 65538) racc rnb w56 0))
-                      ((fx= k 1) (enc-all56 tbl s (fx+ ik 65538) racc rnb w0 w56))
-                      ((and (fx>= (fx+ i 2) n) (fx= rnb 0)) (values w0 w1 w56 192))
-                      ((fx<= rnb 13) (values w0 w1 w56 (fx- -2 (fxor (fxshl (fx+ i 2) 17) (fxor (fxshl racc 4) rnb)))))
-                      (t (values 0 0 0 -1)))))))
-             (t (values 0 0 0 -1)))))
-        (t
-         (let ((t0 (i32-vec-ref tbl (byte s i))))
-           (if (fx< t0 1048576)
-             (let* ((l0 (fxand t0 31)) (c0 (fxshr t0 5)) (n2 (fx+ nb l0)))
-               (if (fx< n2 56)
-                 (enc-all56 tbl s (fx+ ik 1) (fxor (fxshl acc l0) c0) n2 w0 w1)
-                 (let* ((rnb (fx- n2 56)) (w56 (fxor (fxshl acc (fx- 56 nb)) (fxshr c0 rnb)))
-                        (racc (fxand c0 (fx- (fxshl 1 rnb) 1))) (k (fxshr ik 16)))
-                   (cond
-                     ((fx= k 0) (enc-all56 tbl s (fx+ ik 65537) racc rnb w56 0))
-                     ((fx= k 1) (enc-all56 tbl s (fx+ ik 65537) racc rnb w0 w56))
-                     ((fx= rnb 0) (values w0 w1 w56 192))
-                     (t (values w0 w1 w56 (fx- -2 (fxor (fxshl (fx+ i 1) 17) (fxor (fxshl racc 4) rnb)))))))))
-             (values 0 0 0 -1)))))))
-
-  ;; General two-pass Section 5.2 string emitter (also handles h == 0 literal policy, > 40 B strings, or rare > 14-bit codes).
+  ;; General two-pass Section 5.2 string emitter (also handles h == 0 literal policy, > 40 B strings, cold < 16-insert
+  ;; encoders with len(tbl) == 771, or rare > 14-bit codes).
   (def- huff-push-str-slow ((sb !strbuf) (tbl i32-vec) (s str) (n i64) (h i64)) -> !strbuf
     (if (fx= h 0)
       (strbuf-push-str! (if (fx< n 127) (strbuf-push-byte! sb n) (push-int7-tail (strbuf-push-byte! sb 127) (fx- n 127))) s)
@@ -403,8 +306,8 @@
   (defmacro push-hl-w0-u64! (sb hl w)
     `(strbuf-push-u64! ,sb (u64-or (u64-bswap (u64 ,w)) (u64 (fxor 128 ,hl)))))
 
-  ;; 4-GPR-return 28-byte (3 full 56-bit words + up to 50-bit tail packed in meta!) zero-BCE transposed 128x128 pair encoder:
-  ;; eliminates %gs:0xe8 TLS spills, covers all printable ASCII pairs (l0+l1 <= 26) in 4B fast path, and hands >28B to huff-push-ovf.
+  ;; @opt-hot 4-GPR-return 28-byte (3 full 56-bit words + up to 50-bit tail packed in meta!) zero-BCE 128x128 pair encoder:
+  ;; indexes compact 17,408-lane table (68 KiB) via 3-op w16 - ((w16 >> 1) & 16256) with zero dead lanes!
   ;; Returns (values w0 w1 w2 meta): meta = nb(0..5) | k<<6(6..7) | (k==3 ? acc<<8 : 0), -1 on rare fallback, or <=-2 ovf.
   (def- enc-all56-pair ((tbl i32-vec) (s str) (ik i64) (acc i64) (nb i64) (w0 i64) (w1 i64) (w2 i64)) -> (values i64 i64 i64 i64)
     (let ((_g (i32-vec-ref tbl 17407))
@@ -414,9 +317,10 @@
         ((fx<= (fx+ i 4) n)
          (let ((w32 (bytes-u32-at s i)))
            (if (fx= (fxand w32 2155905152) 0)
-             (let* ((p01 (i32-vec-ref tbl (fx+ 1024 (fxand (fxor (fxand w32 127) (fxand (fxshr w32 1) 16256)) 16383))))
-                    (w32h (fxshr w32 16))
-                    (p23 (i32-vec-ref tbl (fx+ 1024 (fxand (fxor (fxand w32h 127) (fxand (fxshr w32h 1) 16256)) 16383)))))
+             (let* ((lo (fxand w32 32767))
+                    (p01 (i32-vec-ref tbl (fx+ 1024 (fxand (fx- lo (fxand (fxshr lo 1) 16256)) 16383))))
+                    (hi (fxshr w32 16))
+                    (p23 (i32-vec-ref tbl (fx+ 1024 (fxand (fx- hi (fxand (fxshr hi 1) 16256)) 16383)))))
                (if (fx>= (fxor p01 p23) 0)
                  (let* ((l01 (fxand p01 31)) (l23 (fxand p23 31))
                         (c03 (fxor (fxshl (fxshr p01 5) l23) (fxshr p23 5)))
@@ -447,7 +351,7 @@
         ((fx<= (fx+ i 2) n)
          (let ((w16 (bytes-u16-at s i)))
            (if (fx= (fxand w16 32896) 0)
-             (let ((p01 (i32-vec-ref tbl (fx+ 1024 (fxand (fxor (fxand w16 127) (fxand (fxshr w16 1) 16256)) 16383)))))
+             (let ((p01 (i32-vec-ref tbl (fx+ 1024 (fxand (fx- w16 (fxand (fxshr w16 1) 16256)) 16383)))))
                (if (fx>= p01 0)
                  (let* ((plen (fxand p01 31)) (c01 (fxshr p01 5)) (n2 (fx+ nb plen)))
                    (if (fx< n2 56)
@@ -476,45 +380,34 @@
                      (t (values 0 0 0 -1))))))
              (values 0 0 0 -1)))))))
 
-  ;; Cold single-byte 21-byte fast path for cold connections (< 16 inserts, len(tbl) == 771), keeping huff-push-str tiny in L1i!
-  (def- huff-push-str-cold ((sb !strbuf) (tbl i32-vec) (s str) (n i64) (h i64)) -> !strbuf
-    (bind ((w0 i64) (w1 i64) (w2 i64) (meta i64)) (enc-all56 tbl s 0 0 0 0 0)
-      (if (fx< meta 0)
-        (if (fx= meta -1) (huff-push-str-slow sb tbl s n h) (huff-push-ovf sb tbl s n h w0 w1 w2 (fx- -2 meta)))
-        (let* ((k (fxshr meta 6)) (nb (fxand meta 63)) (hl (fx+ (fx* k 7) (fxshr (fx+ nb 7) 3))))
-          (if (or (fx= h 1) (fx< hl n))
-            (let* (((sb0 !strbuf) (strbuf-push-byte! sb (fxor 128 hl)))
-                   ((sb1 !strbuf) (if (fx>= k 1) (push-be56! sb0 w0) sb0))
-                   ((sb2 !strbuf) (if (fx>= k 2) (push-be56! sb1 w1) sb1))
-                   ((sb3 !strbuf) (if (fx>= k 3) (push-be56! sb2 w2) sb2)))
-              (if (fx= nb 0) sb3 (enc-tail56 sb3 (cond ((fx= k 0) w0) ((fx= k 1) w1) (t w2)) nb)))
-            (strbuf-push-str! (strbuf-push-byte! sb n) s))))))
+  ;; @opt-hot Fused prefix (pfx < 0: none; 0..255: 1 byte; >= 65536: 2-byte LE u16 pfx & 65535) + Section 5.2 HPACK string emitter:
+  ;; sb FIRST -> zero-COW __pwf!, warm 17,408-lane compact 128x128 pair path + zero-jump-table push-tail56-fx!.
+  (def huff-push-prefixed-str ((sb !strbuf) (tbl i32-vec) (pfx i64) (s str) (h i64)) -> !strbuf
+    (let (((sb0 !strbuf) (cond ((fx< pfx 0) sb)
+                               ((fx< pfx 65536) (strbuf-push-byte! sb (fxand pfx 255)))
+                               (t (strbuf-push-u16! sb (fxand pfx 65535)))))
+          (n (len s)))
+      (if (or (fx= h 0) (fx= n 0) (fx> n 40) (fx< (i32-vec-len tbl) 17408))
+        (huff-push-str-slow sb0 tbl s n h)
+        (bind ((w0 i64) (w1 i64) (w2 i64) (meta i64)) (enc-all56-pair tbl s 0 0 0 0 0 0)
+          (if (fx< meta 0)
+            (if (fx= meta -1) (huff-push-str-slow sb0 tbl s n h) (huff-push-ovf sb0 tbl s n h w0 w1 w2 (fx- -2 meta)))
+            (let* ((k (fxand (fxshr meta 6) 3))
+                   (nb (fxand meta 63))
+                   (hl (fx+ (fx* k 7) (fxshr (fx+ nb 7) 3))))
+              (if (or (fx= h 1) (fx< hl n))
+                (if (fx= k 0)
+                  (if (fx= nb 0) (strbuf-push-byte! sb0 128) (enc-tail56 (strbuf-push-byte! sb0 (fxor 128 hl)) w0 nb))
+                  (let* (((sb1 !strbuf) (push-hl-w0-u64! sb0 hl w0))
+                         ((sb2 !strbuf) (if (fx>= k 2) (push-be56! sb1 w1) sb1))
+                         ((sb3 !strbuf) (if (fx>= k 3) (push-be56! sb2 w2) sb2)))
+                    (if (fx= nb 0) sb3
+                      (push-tail56-fx! sb3 (case k ((1) w1) ((2) w2) (else (fxshr meta 8))) nb))))
+                (strbuf-push-str! (strbuf-push-byte! sb0 n) s))))))))
 
-  ;; Fused single-call Section 5.2 HPACK string emitter: warm 17,408-lane pair path returns ONLY 4 GPRs (zero %gs:0xe8 TLS spill!)
-  ;; covering up to 28 encoded bytes (3 full words + 50-bit tail in meta), with single-call-site enc-tail56 and exact huff-push-ovf handoff.
+  ;; Fused single-call Section 5.2 HPACK string emitter (delegates directly to huff-push-prefixed-str with no prefix).
   (def huff-push-str ((sb !strbuf) (tbl i32-vec) (s str) (h i64)) -> !strbuf
-    (let ((n (len s)))
-      (cond
-        ((or (fx= h 0) (fx= n 0) (fx> n 40))
-         (huff-push-str-slow sb tbl s n h))
-        ((fx< (i32-vec-len tbl) 17408)
-         (huff-push-str-cold sb tbl s n h))
-        (t
-         (bind ((w0 i64) (w1 i64) (w2 i64) (meta i64)) (enc-all56-pair tbl s 0 0 0 0 0 0)
-           (if (fx< meta 0)
-             (if (fx= meta -1) (huff-push-str-slow sb tbl s n h) (huff-push-ovf sb tbl s n h w0 w1 w2 (fx- -2 meta)))
-             (let* ((k (fxand (fxshr meta 6) 3))
-                    (nb (fxand meta 63))
-                    (hl (fx+ (fx* k 7) (fxshr (fx+ nb 7) 3))))
-               (if (or (fx= h 1) (fx< hl n))
-                 (if (fx= k 0)
-                   (if (fx= nb 0) (strbuf-push-byte! sb 128) (enc-tail56 (strbuf-push-byte! sb (fxor 128 hl)) w0 nb))
-                   (let* (((sb1 !strbuf) (push-hl-w0-u64! sb hl w0))
-                          ((sb2 !strbuf) (if (fx>= k 2) (push-be56! sb1 w1) sb1))
-                          ((sb3 !strbuf) (if (fx>= k 3) (push-be56! sb2 w2) sb2)))
-                     (if (fx= nb 0) sb3
-                       (enc-tail56 sb3 (case k ((1) w1) ((2) w2) (else (fxshr meta 8))) nb))))
-                 (strbuf-push-str! (strbuf-push-byte! sb n) s)))))))))
+    (huff-push-prefixed-str sb tbl -1 s h))
 
   ;; Zero-call NHR sub-slice 6-register-arg packed i32-vec Huffman encoder (offset-0 zero-BCE on both 771-lane and 17,408-lane tables).
   (def- enc-loop32 ((sb !strbuf) (tbl i32-vec) (s str) (i-n i64) (acc i64) (nb i64)) -> !strbuf
@@ -738,8 +631,8 @@
                   ((fx= sym# -1) ,sb)
                   (t (strbuf-new 0))))))))
 
-  ;; Ultra-compact L1i-resident strictly self-tail-recursive 6-GPR `!strbuf` 13-bit fast Huffman decoder (O(1) Wasm32 stack!):
-  ;; checks nb >= 26 FIRST (0 i/n unpack!), zero-backedge 32-bit refill into 4-arm 13-bit dec32-step24!.
+  ;; @opt-hot Ultra-compact L1i-resident strictly self-tail-recursive 6-GPR `!strbuf` 13-bit fast Huffman decoder (O(1) Wasm32 stack!):
+  ;; checks nb >= 26 FIRST (0 i/n unpack!), zero-backedge 32-bit refill into 4-arm 13-bit dec32-step24! and zero-backedge EOF tail.
   (def- dec32-fast-core ((sb !strbuf) (lut i32-vec) (s str) (i-n i64) (acc i64) (nb i64)) -> !strbuf
     (let ((_g (i32-vec-ref lut 8544)))
       (if (fx>= nb 26)
@@ -761,11 +654,32 @@
             (t (let* ((e (i32-vec-ref lut (fxand (fxshr acc 47) 8191)))
                       (l2 (fxand e 15)))
                  (if (and (fx>= e 0) (fx<= l2 nb))
-                   (dec32-fast-core (strbuf-push-u16! sb (fxshr e 8)) lut s i-n (fxshl acc l2) (fx- nb l2))
+                   (let* ((nb1 (fx- nb l2)) (a1 (fxshl acc l2)))
+                     (cond
+                       ((fx= nb1 0) (strbuf-push-u16! sb (fxshr e 8)))
+                       ((and (fx<= nb1 7)
+                             (let ((m1 (fx- (fxshl 1 nb1) 1))) (fx= (fxand (fxshr a1 (fx- 60 nb1)) m1) m1)))
+                        (strbuf-push-u16! sb (fxshr e 8)))
+                       (t (let* ((e2 (i32-vec-ref lut (fxand (fxshr a1 47) 8191)))
+                                 (l2b (fxand e2 15)))
+                            (if (and (fx>= e2 0) (fx<= l2b nb1))
+                              (let* ((nb2 (fx- nb1 l2b)) (a2 (fxshl a1 l2b))
+                                     (w01 (fxor (fxshr e 8) (fxshl (fxshr e2 8) 16))))
+                                (cond
+                                  ((fx= nb2 0) (strbuf-push-u32! sb w01))
+                                  ((let ((m2 (fx- (fxshl 1 nb2) 1))) (fx= (fxand (fxshr a2 (fx- 60 nb2)) m2) m2))
+                                   (strbuf-push-u32! sb w01))
+                                  (t (dec32-fast-core (strbuf-push-u32! sb w01) lut s i-n a2 nb2))))
+                              (dec32-fast-core (strbuf-push-u16! sb (fxshr e 8)) lut s i-n a1 nb1))))))
                    (let ((l1 (fxand (fxshr e 4) 15)))
                      (cond
                        ((and (fx> l1 0) (fx<= l1 nb))
-                        (dec32-fast-core (strbuf-push-byte! sb (fxand (fxshr e 8) 255)) lut s i-n (fxshl acc l1) (fx- nb l1)))
+                        (let* ((nb1 (fx- nb l1)) (a1 (fxshl acc l1)))
+                          (if (or (fx= nb1 0)
+                                  (and (fx<= nb1 7)
+                                       (let ((m1 (fx- (fxshl 1 nb1) 1))) (fx= (fxand (fxshr a1 (fx- 60 nb1)) m1) m1))))
+                            (strbuf-push-byte! sb (fxand (fxshr e 8) 255))
+                            (dec32-fast-core (strbuf-push-byte! sb (fxand (fxshr e 8) 255)) lut s i-n a1 nb1))))
                        ((and (fx= l1 0) (fx>= nb 13))
                         (bind ((sym i64) (in2 i64) (a2 i64) (nb2 i64)) (dec32-long-sym lut s i-n acc nb)
                           (cond ((fx>= sym 0) (dec32-fast-core (strbuf-push-byte! sb sym) lut s in2 a2 nb2))
@@ -808,7 +722,7 @@
   ;; Zero-cost narrowing of a statically fit61 u64 result to fixnum i64.
   (defmacro u64->fx (x) `(let ((uf--x (u64->i64 ,x))) (if (fixnump uf--x) uf--x 0)))
 
-  ;; Single-return fast Huffman decode for caller-prechecked non-empty slices (0 <= i < n <= len(s), n < 2^28, len(lut) >= 8545):
+  ;; @opt-hot Single-return fast Huffman decode for caller-prechecked non-empty slices (0 <= i < n <= len(s), n < 2^28, len(lut) >= 8545):
   ;; pre-loads the first 56 bits (m >= 8) or 32 bits (m >= 4) so dec32-fast-core runs 2x dec32-step24! before refilling!
   (def huff-decode-fast32-s-trusted ((lut i32-vec) (s str) (i i64) (n i64)) -> str
     (let ((m (fx- n i)))

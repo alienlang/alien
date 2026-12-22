@@ -6131,10 +6131,18 @@
             "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http2_frame/h2-prefetch-span,http2_frame/h2-prefetch-loop,http2_frame/h2-prefetch-tail"
             "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln")
       nil nil)
+    (run-marker-check repo-dir "h2_ws driver -O2 --fail-on-opt-fallback (12 HPACK hot kernels)"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback"
+            "--opt-notes-fn"
+            "hpack/hpack-encode,hpack/enc-loop,hpack/enc-cold-plan,hpack/enc-cold-emit,hpack/hpack-decode,hpack/dec-fields-fast,hpack/dec-lit-idx-fast,hpack/tb-insert,hpack_huff/huff-push-prefixed-str,hpack_huff/enc-all56-pair,hpack_huff/dec32-fast-core,hpack_huff/huff-decode-fast32-s-trusted"
+            "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln")
+      nil nil)
     (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress Huffman limit allocation" "tests/h2_ws_regress_test.aln"
       (list "--strict-types" "--caps" "none") (list "huff-alloc") "H2WS_HUFF_ALLOC_OK" (mem-limits 16777216 33554432 0) (all-modes))
     (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress per-encoder setup allocation (256 encoders)" "tests/h2_ws_regress_test.aln"
       (list "--strict-types" "--caps" "none") (list "enc-alloc") "H2WS_ENC_ALLOC_OK" (mem-limits 1048576 8388608 0) (all-modes))
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress warmed-encoder pair-table allocation (64 warmed encoders)" "tests/h2_ws_regress_test.aln"
+      (list "--strict-types" "--caps" "none") (list "enc-warm-alloc") "H2WS_ENC_WARM_ALLOC_OK" (mem-limits 1048576 8388608 0) (all-modes))
     (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress pending SETTINGS O(1) queue allocation (2500 pipelined)" "tests/h2_ws_regress_test.aln"
       (list "--strict-types" "--caps" "none") (list "pendq-alloc") "H2WS_PENDQ_ALLOC_OK" (mem-limits 4194304 33554432 0) (all-modes))
     (run-modes repo-dir alien "h2_ws_hostile crafted attacks + 100,000 mutants + Go/Node oracles" "tests/h2_ws_hostile_test.aln"
