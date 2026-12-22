@@ -3733,6 +3733,9 @@
     (vec "Lz4CheckedExtracted" 'extracted "bench/verify/lz4_checked/Lz4CheckedExtracted.lean"
          "lib/lz4_checked.aln"
          "@manifest:bench/verify/lz4_checked/lz4_roots.txt")
+    (vec "FlacCheckedExtracted" 'extracted "bench/verify/flac_checked/FlacCheckedExtracted.lean"
+         "lib/flac_checked.aln"
+         "@manifest:bench/verify/flac_checked/flac_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11563,6 +11566,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict lz4_checked Init-only allowlist")))
          ((null (member "Lz4CheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import Lz4CheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "FlacCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "FlacCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict flac_checked Init-only allowlist")))
+         ((null (member "FlacCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import FlacCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
