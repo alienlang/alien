@@ -87,6 +87,8 @@
 (extern-c c-e4-samp-bits "ampk_ffi_e4_sampling_bits" ((in c-ptr) (ilen i64) (out c-ptr) (olen i64)) -> i64)
 (extern-c c-e5-tok-slice "ampk_ffi_e5_tok_slice"
   ((buf c-ptr) (blen i64) (a i64) (b i64) (c i64) (mode i64)) -> i64)
+(extern-c c-e6-scan-line "ampk_open_e6_scan_line"
+  ((rb c-ptr) (rn i64) (ln c-ptr) (lcap i64) (st c-ptr) (slen i64)) -> i64)
 
 ;; AMPK status codes (ext/ml_mobile/ampk.h) and header-pinned constants (verified by test_runtime.aln).
 (def- err-ok () -> i64 0)
@@ -1200,6 +1202,46 @@
              (ok (e3-check-step ts2 "e5 tok_slice")))
         (fc/xfree buf) ok))))
 
+;; Verify every byte in buf[0..n) equals val (used for full-buffer poison and trailing guard checks).
+(def- e6-all-byte-p ((buf int) (n i64) (val i64) (i i64)) -> bool (!ffi)
+  (cond
+    ((>= i n) t)
+    ((fx= (ffi-read-u8 buf i) val) (e6-all-byte-p buf n val (fx+ i 1)))
+    (t nil)))
+
+;; Direct Wave E6 leaf tests for ampk_open_e6_scan_line (short-slice & rn=-1 no-write, multi-chunk split,
+;; empty line skip, overflow skip, EOF flush, and full 16B state + 8B trailing 0xA5 canaries).
+(def- check-e6-host-leaves () -> bool (!io !ffi)
+  (let* ((rb1 (fc/xalloc-cstr "a\n\nhello\npart"))
+         (rb2 (fc/xalloc-cstr "2\n0123456789\nok"))
+         (ln (fc/xalloc 16))
+         (st (fc/xalloc 24)))
+    (if (or (= rb1 0) (= rb2 0) (= ln 0) (= st 0))
+      (progn (fc/xfree st) (fc/xfree ln) (fc/xfree rb2) (fc/xfree rb1) (e3-check-step nil "e6 alloc failed"))
+      (let* ((_ (ffi-memset ln 165 16)) (_ (ffi-memset st 165 24))
+             (s0 (and (fx= (c-e6-scan-line rb1 13 ln 1 st 16) 0)
+                      (fx= (c-e6-scan-line rb1 13 ln 8 st 15) 0)
+                      (fx= (c-e6-scan-line rb1 -1 ln 8 st 16) 0)
+                      (e6-all-byte-p ln 16 165 0) (e6-all-byte-p st 24 165 0)))
+             (_ (ffi-memset st 0 16))
+             (s1 (and s0 (fx= (c-e6-scan-line rb1 13 ln 8 st 16) 1)
+                      (fx= (ffi-read-u32 st 12) 1) (equal (ffi-read-cstr ln 8) "a")
+                      (fx= (c-e6-scan-line rb1 13 ln 8 st 16) 1)
+                      (fx= (ffi-read-u32 st 12) 5) (equal (ffi-read-cstr ln 8) "hello")
+                      (fx= (c-e6-scan-line rb1 13 ln 8 st 16) 0)
+                      (fx= (ffi-read-u32 st 4) 4) (fx= (ffi-read-u32 st 8) 0)))
+             (_ (ffi-write-i32 st 0 0))
+             (s2 (and s1 (fx= (c-e6-scan-line rb2 15 ln 8 st 16) 1)
+                      (fx= (ffi-read-u32 st 12) 5) (equal (ffi-read-cstr ln 8) "part2")
+                      (fx= (c-e6-scan-line rb2 15 ln 8 st 16) 0)
+                      (fx= (ffi-read-u32 st 4) 2) (fx= (ffi-read-u32 st 8) 0)))
+             (s3 (and s2 (fx= (c-e6-scan-line rb2 0 ln 8 st 16) 1)
+                      (fx= (ffi-read-u32 st 12) 2) (equal (ffi-read-cstr ln 8) "ok")
+                      (fx= (c-e6-scan-line rb2 0 ln 8 st 16) 0)
+                      (e6-all-byte-p (+ ln 8) 8 165 0) (e6-all-byte-p (+ st 16) 8 165 0)))
+             (ok (e3-check-step s3 "e6 scan_line")))
+        (fc/xfree st) (fc/xfree ln) (fc/xfree rb2) (fc/xfree rb1) ok))))
+
 (def- check-e3-host-leaves () -> bool (!io !ffi)
   (let* ((buf (fc/xalloc 128)) (dst (fc/xalloc 64)) (cpus (fc/xalloc 512))
          (freqs (fc/xalloc 1024)) (mask (fc/xalloc 128))
@@ -1253,7 +1295,8 @@
                (ok-t2 (and ok-tu (e3-check-step (and (fx= (c-e3-select-tiers cpus 512 freqs 1024 mask 128) 1)
                                                      (= (ffi-read-u64 mask 0) 65535))
                                                 "select_big_tiers n=128")))
-               (ok-all (and ok-t2 (check-e3-slot-and-err) (check-e4-open-pool-ffi) (check-e5-host-leaves))))
+               (ok-all (and ok-t2 (check-e3-slot-and-err) (check-e4-open-pool-ffi)
+                            (check-e5-host-leaves) (check-e6-host-leaves))))
           (fc/xfree sfx) (fc/xfree hx2) (fc/xfree hx1) (fc/xfree mask)
           (fc/xfree freqs) (fc/xfree cpus) (fc/xfree dst) (fc/xfree buf)
           ok-all)))))

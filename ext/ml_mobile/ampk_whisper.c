@@ -8,14 +8,7 @@
 #pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 #endif
 
-static int whisper_id_in_arr(uint32_t id, const uint32_t *arr, uint32_t cnt) {
-    for (uint32_t i = 0u; i < cnt; i++) if (arr[i] == id) return 1;
-    return 0;
-}
-
-static int whisper_check_ctrl_range(uint32_t id, uint32_t eot, uint32_t first_ts) {
-    return id >= eot && id < first_ts;
-}
+static int w_fmt(ampk_err *e, const char *msg) { return ampk_set_err(e, AMPK_ERR_FORMAT, msg); }
 
 static inline void u32_sift(uint32_t *a, uint32_t i, uint32_t n) {
     for (uint32_t c; (c = 2u * i + 1u) < n; i = c) {
@@ -25,75 +18,48 @@ static inline void u32_sift(uint32_t *a, uint32_t i, uint32_t n) {
     }
 }
 
-static int whisper_check_distinct(const ampk_whisper_meta *wm) {
-    uint32_t ids[10u + AMPK_WHISPER_MAX_LANGS + AMPK_WHISPER_MAX_SUPPRESS], n = 0u;
-    ids[n++] = wm->eot; ids[n++] = wm->sot; ids[n++] = wm->prev;
-    ids[n++] = wm->nots; ids[n++] = wm->blank; ids[n++] = wm->first_ts;
-    if (wm->multilingual) {
-        ids[n++] = wm->transcribe; ids[n++] = wm->translate;
-        for (uint32_t i = 0u; i < wm->lang_count; i++) ids[n++] = wm->langs[i];
-    }
-    for (uint32_t i = 0u; i < wm->suppress_count; i++) ids[n++] = wm->suppress[i];
-    if (wm->has_solm) ids[n++] = wm->solm;
-    for (uint32_t i = n / 2u; i > 0u; i--) u32_sift(ids, i - 1u, n);
-    for (uint32_t e = n; e > 1u; e--) {
-        uint32_t t = ids[0]; ids[0] = ids[e - 1u]; ids[e - 1u] = t; u32_sift(ids, 0u, e - 1u);
-    }
-    for (uint32_t i = 1u; i < n; i++) if (ids[i] == ids[i - 1u]) return 0;
-    return 1;
-}
-
-static inline const char *whisper_scalar_err(uint32_t key) {
-    if (key == AMPK_META_K_WHISPER_EOT) return "Whisper EOT key must have 1 id";
-    if (key == AMPK_META_K_WHISPER_SOT) return "Whisper SOT key must have 1 id";
-    if (key == AMPK_META_K_WHISPER_PREV) return "Whisper PREV key must have 1 id";
-    if (key == AMPK_META_K_WHISPER_NOTS) return "Whisper NOTS key must have 1 id";
-    if (key == AMPK_META_K_WHISPER_BLANK) return "Whisper BLANK key must have 1 id";
-    if (key == AMPK_META_K_WHISPER_FIRST_TS) return "Whisper FIRST_TS key must have 1 id";
-    if (key == AMPK_META_K_WHISPER_TRANSCRIBE) return "Whisper TRANSCRIBE key must have 1 id";
-    return (key == AMPK_META_K_WHISPER_TRANSLATE) ? "Whisper TRANSLATE key must have 1 id"
-                                                  : "Whisper SOLM key must have 1 id";
-}
-
 static int parse_whisper_key(ampk_whisper_meta *wm, uint32_t key, const uint8_t *p, uint32_t len, ampk_err *e) {
-    if ((len & 3u) != 0u) return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper META key misaligned");
-    uint32_t cnt = len >> 2;
-    static const struct { uint16_t key, off; } k_u32_keys[9] = {
-        {AMPK_META_K_WHISPER_EOT, (uint16_t)offsetof(ampk_whisper_meta, eot)},
-        {AMPK_META_K_WHISPER_SOT, (uint16_t)offsetof(ampk_whisper_meta, sot)},
-        {AMPK_META_K_WHISPER_PREV, (uint16_t)offsetof(ampk_whisper_meta, prev)},
-        {AMPK_META_K_WHISPER_NOTS, (uint16_t)offsetof(ampk_whisper_meta, nots)},
-        {AMPK_META_K_WHISPER_BLANK, (uint16_t)offsetof(ampk_whisper_meta, blank)},
-        {AMPK_META_K_WHISPER_FIRST_TS, (uint16_t)offsetof(ampk_whisper_meta, first_ts)},
-        {AMPK_META_K_WHISPER_TRANSCRIBE, (uint16_t)offsetof(ampk_whisper_meta, transcribe)},
-        {AMPK_META_K_WHISPER_TRANSLATE, (uint16_t)offsetof(ampk_whisper_meta, translate)},
-        {AMPK_META_K_WHISPER_SOLM, (uint16_t)offsetof(ampk_whisper_meta, solm)}
+    static const uint8_t k_off[12] = {
+        (uint8_t)offsetof(ampk_whisper_meta, eot),        (uint8_t)offsetof(ampk_whisper_meta, sot),
+        (uint8_t)offsetof(ampk_whisper_meta, prev),       (uint8_t)offsetof(ampk_whisper_meta, nots),
+        (uint8_t)offsetof(ampk_whisper_meta, blank),      (uint8_t)offsetof(ampk_whisper_meta, first_ts),
+        0u,                                               (uint8_t)offsetof(ampk_whisper_meta, transcribe),
+        (uint8_t)offsetof(ampk_whisper_meta, translate),  0u,
+        (uint8_t)offsetof(ampk_whisper_meta, solm),       0u
     };
-    for (size_t i = 0u; i < sizeof(k_u32_keys) / sizeof(k_u32_keys[0]); i++) {
-        if (k_u32_keys[i].key == key) {
-            if (cnt != 1u) return ampk_set_err(e, AMPK_ERR_FORMAT, whisper_scalar_err(key));
-            uint32_t v = ampk_le32(p);
-            AMPK_MEMCPY((uint8_t *)wm + k_u32_keys[i].off, &v, sizeof(v));
-            if (key == AMPK_META_K_WHISPER_SOLM) wm->has_solm = 1u;
-            return AMPK_OK;
-        }
+    static const char *const k_err[12] = {
+        "Whisper EOT key must have 1 id",        "Whisper SOT key must have 1 id",
+        "Whisper PREV key must have 1 id",       "Whisper NOTS key must have 1 id",
+        "Whisper BLANK key must have 1 id",      "Whisper FIRST_TS key must have 1 id",
+        NULL,                                    "Whisper TRANSCRIBE key must have 1 id",
+        "Whisper TRANSLATE key must have 1 id",  NULL,
+        "Whisper SOLM key must have 1 id",       NULL
+    };
+    if ((len & 3u) != 0u) return w_fmt(e, "Whisper META key misaligned");
+    uint32_t cnt = len >> 2, ki = key - AMPK_META_K_WHISPER_EOT;
+    uint8_t off = k_off[ki];
+    if (off != 0u) {
+        if (cnt != 1u) return w_fmt(e, k_err[ki]);
+        uint32_t v = ampk_le32(p);
+        AMPK_MEMCPY((uint8_t *)wm + off, &v, sizeof(v));
+        if (key == AMPK_META_K_WHISPER_SOLM) wm->has_solm = 1u;
+        return AMPK_OK;
     }
-    if (key == AMPK_META_K_WHISPER_SUPPRESS) {
-        if (cnt > AMPK_WHISPER_MAX_SUPPRESS) return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper SUPPRESS exceeds cap");
-        wm->suppress_count = cnt;
-        for (uint32_t i = 0u; i < cnt; i++) wm->suppress[i] = ampk_le32(p + 4u * i);
-    } else if (key == AMPK_META_K_WHISPER_LANGUAGES) {
-        if (cnt < 1u || cnt > AMPK_WHISPER_MAX_LANGS) {
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper LANGUAGES count invalid");
-        }
-        wm->lang_count = cnt;
-        for (uint32_t i = 0u; i < cnt; i++) wm->langs[i] = ampk_le32(p + 4u * i);
-    } else if (key == AMPK_META_K_WHISPER_PARAMS) {
-        if (cnt != 3u) return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper PARAMS key must have 3 values");
+    if (key == AMPK_META_K_WHISPER_PARAMS) {
+        if (cnt != 3u) return w_fmt(e, "Whisper PARAMS key must have 3 values");
         wm->suppress_blank = ampk_le32(p);
         wm->suppress_nst = ampk_le32(p + 4u);
         wm->max_init_ts_ticks = ampk_le32(p + 8u);
+        return AMPK_OK;
     }
+    int is_lang = (key == AMPK_META_K_WHISPER_LANGUAGES);
+    uint32_t max_c = is_lang ? AMPK_WHISPER_MAX_LANGS : AMPK_WHISPER_MAX_SUPPRESS;
+    if ((is_lang && cnt < 1u) || cnt > max_c) {
+        return w_fmt(e, is_lang ? "Whisper LANGUAGES count invalid" : "Whisper SUPPRESS exceeds cap");
+    }
+    uint32_t *dst = is_lang ? wm->langs : wm->suppress;
+    if (is_lang) wm->lang_count = cnt; else wm->suppress_count = cnt;
+    for (uint32_t i = 0u; i < cnt; i++) dst[i] = ampk_le32(p + 4u * i);
     return AMPK_OK;
 }
 
@@ -103,95 +69,83 @@ int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_le
     if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
     AMPK_MEMSET(&m->wm, 0, sizeof(m->wm));
     if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_WHISPER) return AMPK_OK;
-    if (!m->has_tok || m->tok.family != 4u) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper model requires family-4 TOKENIZER");
-    }
-    if (!tail || tail_len < 4u) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper model missing META tail keys");
-    }
-    uint32_t nrec = ampk_le32(tail);
-    if (nrec > 64u || 4ull + 12ull * nrec > tail_len) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper META tail malformed");
-    }
+    if (!m->has_tok || m->tok.family != 4u) return w_fmt(e, "Whisper model requires family-4 TOKENIZER");
+    if (!tail || tail_len < 4u) return w_fmt(e, "Whisper model missing META tail keys");
+    uint32_t nrec = ampk_le32(tail), seen = 0u;
+    if (nrec > 64u || 4ull + 12ull * nrec > tail_len) return w_fmt(e, "Whisper META tail malformed");
     uint64_t blob_start = 4ull + 12ull * nrec;
-    uint32_t seen = 0u;
     ampk_whisper_meta wm;
     AMPK_MEMSET(&wm, 0, sizeof(wm));
 
     for (uint32_t i = 0u; i < nrec; i++) {
         const uint8_t *rec = tail + 4ull + 12ull * i;
-        uint32_t key = ampk_le32(rec);
-        uint32_t off = ampk_le32(rec + 4u);
-        uint32_t len = ampk_le32(rec + 8u);
+        uint32_t key = ampk_le32(rec), off = ampk_le32(rec + 4u), len = ampk_le32(rec + 8u);
         if ((uint64_t)off < blob_start || (uint64_t)off > tail_len || (uint64_t)len > tail_len - (uint64_t)off) {
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper META tail out of bounds");
+            return w_fmt(e, "Whisper META tail out of bounds");
         }
         if (key < AMPK_META_K_WHISPER_EOT || key > AMPK_META_K_WHISPER_PARAMS) continue;
-        if ((seen & (1u << key)) != 0u) return ampk_set_err(e, AMPK_ERR_FORMAT, "duplicate Whisper META key");
+        if ((seen & (1u << key)) != 0u) return w_fmt(e, "duplicate Whisper META key");
         seen |= (1u << key);
         int rc = parse_whisper_key(&wm, key, tail + off, len, e);
         if (rc != AMPK_OK) return rc;
     }
 
-    uint32_t req_mask = (1u << AMPK_META_K_WHISPER_EOT) | (1u << AMPK_META_K_WHISPER_SOT) |
-                        (1u << AMPK_META_K_WHISPER_PREV) | (1u << AMPK_META_K_WHISPER_NOTS) |
-                        (1u << AMPK_META_K_WHISPER_BLANK) | (1u << AMPK_META_K_WHISPER_FIRST_TS) |
-                        (1u << AMPK_META_K_WHISPER_PARAMS);
-    if ((seen & req_mask) != req_mask) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "missing required Whisper META key");
-    }
-    uint32_t multi_mask = (1u << AMPK_META_K_WHISPER_TRANSCRIBE) | (1u << AMPK_META_K_WHISPER_TRANSLATE) |
-                          (1u << AMPK_META_K_WHISPER_LANGUAGES);
-    if ((seen & multi_mask) == multi_mask) {
-        wm.multilingual = 1u;
-    } else if ((seen & multi_mask) != 0u) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "partial multilingual Whisper META keys");
-    }
+#define WK_B(k) (1u << AMPK_META_K_WHISPER_##k)
+    uint32_t req = WK_B(EOT) | WK_B(SOT) | WK_B(PREV) | WK_B(NOTS) | WK_B(BLANK) | WK_B(FIRST_TS) | WK_B(PARAMS);
+    uint32_t multi = WK_B(TRANSCRIBE) | WK_B(TRANSLATE) | WK_B(LANGUAGES);
+#undef WK_B
+    if ((seen & req) != req) return w_fmt(e, "missing required Whisper META key");
+    if ((seen & multi) == multi) wm.multilingual = 1u;
+    else if ((seen & multi) != 0u) return w_fmt(e, "partial multilingual Whisper META keys");
 
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
     wm.vocab = vocab;
-    if (!(wm.eot < wm.first_ts && wm.first_ts < vocab)) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper eot/first_ts ordering invalid");
-    }
-    if (wm.blank >= wm.eot) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper blank token must be a text token");
-    }
+    if (!(wm.eot < wm.first_ts && wm.first_ts < vocab)) return w_fmt(e, "Whisper eot/first_ts ordering invalid");
+    if (wm.blank >= wm.eot) return w_fmt(e, "Whisper blank token must be a text token");
     const uint8_t *blank_b = NULL;
     size_t blank_len = 0u;
     if (ampk_token_bytes(m, (int32_t)wm.blank, &blank_b, &blank_len) != AMPK_OK ||
         blank_len != 1u || !blank_b || blank_b[0] != 0x20u) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper blank token bytes must be single space");
+        return w_fmt(e, "Whisper blank token bytes must be single space");
     }
-    if (!whisper_check_ctrl_range(wm.sot, wm.eot, wm.first_ts) ||
-        !whisper_check_ctrl_range(wm.prev, wm.eot, wm.first_ts) ||
-        !whisper_check_ctrl_range(wm.nots, wm.eot, wm.first_ts) ||
-        (wm.has_solm && !whisper_check_ctrl_range(wm.solm, wm.eot, wm.first_ts))) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper control id outside [eot, first_ts)");
-    }
+
+    /* Collect all named control ids in class order (control, task, language, suppress), validate [eot, first_ts)
+     * with class-specific diagnostics, then add {eot, blank, first_ts} for O(N log N) distinctness via heapsort. */
+    uint32_t ids[10u + AMPK_WHISPER_MAX_LANGS + AMPK_WHISPER_MAX_SUPPRESS], n = 0u;
+    ids[n++] = wm.sot; ids[n++] = wm.prev; ids[n++] = wm.nots;
+    if (wm.has_solm) ids[n++] = wm.solm;
+    uint32_t n_ctrl = n, n_task = n, n_lang = n;
     if (wm.multilingual) {
-        if (!whisper_check_ctrl_range(wm.transcribe, wm.eot, wm.first_ts) ||
-            !whisper_check_ctrl_range(wm.translate, wm.eot, wm.first_ts)) {
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper task id outside [eot, first_ts)");
-        }
-        for (uint32_t i = 0u; i < wm.lang_count; i++) {
-            if (!whisper_check_ctrl_range(wm.langs[i], wm.eot, wm.first_ts)) {
-                return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper language id outside [eot, first_ts)");
-            }
-        }
+        ids[n++] = wm.transcribe; ids[n++] = wm.translate;
+        n_task = n;
+        AMPK_MEMCPY(ids + n, wm.langs, (size_t)wm.lang_count * sizeof(uint32_t));
+        n += wm.lang_count;
+        n_lang = n;
     }
-    for (uint32_t i = 0u; i < wm.suppress_count; i++) {
-        if (!whisper_check_ctrl_range(wm.suppress[i], wm.eot, wm.first_ts)) {
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper suppress id outside [eot, first_ts)");
+    if (wm.suppress_count > 0u) {
+        AMPK_MEMCPY(ids + n, wm.suppress, (size_t)wm.suppress_count * sizeof(uint32_t));
+        n += wm.suppress_count;
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        if (ids[i] < wm.eot || ids[i] >= wm.first_ts) {
+            const char *msg = (i < n_ctrl) ? "Whisper control id outside [eot, first_ts)"
+                            : (i < n_task) ? "Whisper task id outside [eot, first_ts)"
+                            : (i < n_lang) ? "Whisper language id outside [eot, first_ts)"
+                                           : "Whisper suppress id outside [eot, first_ts)";
+            return w_fmt(e, msg);
         }
     }
     if (wm.suppress_blank > 1u || (uint64_t)wm.first_ts + (uint64_t)wm.max_init_ts_ticks >= (uint64_t)vocab) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper logit-rule params out of range");
+        return w_fmt(e, "Whisper logit-rule params out of range");
     }
-    if (wm.suppress_nst != 0u) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper non-speech suppression unsupported in v1");
+    if (wm.suppress_nst != 0u) return w_fmt(e, "Whisper non-speech suppression unsupported in v1");
+    ids[n++] = wm.eot; ids[n++] = wm.blank; ids[n++] = wm.first_ts;
+    for (uint32_t i = n / 2u; i > 0u; i--) u32_sift(ids, i - 1u, n);
+    for (uint32_t e_i = n; e_i > 1u; e_i--) {
+        uint32_t t = ids[0]; ids[0] = ids[e_i - 1u]; ids[e_i - 1u] = t; u32_sift(ids, 0u, e_i - 1u);
     }
-    if (!whisper_check_distinct(&wm)) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper named token ids collide");
+    for (uint32_t i = 1u; i < n; i++) {
+        if (ids[i] == ids[i - 1u]) return w_fmt(e, "Whisper named token ids collide");
     }
     wm.valid = 1u;
     m->wm = wm;
@@ -206,50 +160,56 @@ uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int
     uint32_t t = (uint32_t)tok;
     if (wm->vocab > 0u && t >= wm->vocab) return UINT32_MAX;
     int is_text_or_ts = (t < wm->eot) || (t >= wm->first_ts);
-    if (st == AMPK_WPG_START || st == AMPK_WPG_IN_PREV) {
-        if (st == AMPK_WPG_START && t == wm->prev) return AMPK_WPG_IN_PREV;
-        if (t == wm->sot) {
-            if (wm->multilingual) return AMPK_WPG_AFTER_SOT;
-            if (io_hdr_len) *io_hdr_len = idx + 1u;
-            return AMPK_WPG_HDR_DONE;
-        }
-        return (st == AMPK_WPG_IN_PREV && is_text_or_ts) ? AMPK_WPG_IN_PREV : UINT32_MAX;
+    switch (st) {
+        case AMPK_WPG_START:
+        case AMPK_WPG_IN_PREV:
+            if (st == AMPK_WPG_START && t == wm->prev) return AMPK_WPG_IN_PREV;
+            if (t == wm->sot) {
+                if (wm->multilingual) return AMPK_WPG_AFTER_SOT;
+                if (io_hdr_len) *io_hdr_len = idx + 1u;
+                return AMPK_WPG_HDR_DONE;
+            }
+            return (st == AMPK_WPG_IN_PREV && is_text_or_ts) ? AMPK_WPG_IN_PREV : UINT32_MAX;
+        case AMPK_WPG_AFTER_SOT:
+            if (wm->multilingual) {
+                for (uint32_t i = 0u; i < wm->lang_count; i++) {
+                    if (wm->langs[i] == t) return AMPK_WPG_AFTER_LANG;
+                }
+            }
+            return UINT32_MAX;
+        case AMPK_WPG_AFTER_LANG:
+            if (wm->multilingual && (t == wm->transcribe || t == wm->translate)) {
+                if (io_hdr_len) *io_hdr_len = idx + 1u;
+                return AMPK_WPG_HDR_DONE;
+            }
+            return UINT32_MAX;
+        case AMPK_WPG_HDR_DONE:
+        case AMPK_WPG_SAMPLED:
+            if (st == AMPK_WPG_HDR_DONE && t == wm->nots) {
+                if (io_hdr_len) *io_hdr_len = idx + 1u;
+                if (io_has_nots) *io_has_nots = 1;
+                return AMPK_WPG_SAMPLED;
+            }
+            return (t == wm->eot) ? AMPK_WPG_AFTER_EOT : (is_text_or_ts ? AMPK_WPG_SAMPLED : UINT32_MAX);
+        default: return UINT32_MAX;
     }
-    if (st == AMPK_WPG_AFTER_SOT) {
-        return (wm->multilingual && whisper_id_in_arr(t, wm->langs, wm->lang_count)) ? AMPK_WPG_AFTER_LANG : UINT32_MAX;
+}
+
+static uint32_t wpg_run(const ampk_whisper_meta *wm, uint32_t st, const int32_t *toks, uint32_t base,
+                        uint32_t len, uint32_t *io_hdr_len, int *io_has_nots) {
+    for (uint32_t i = 0u; i < len && st != UINT32_MAX; i++) {
+        st = ampk_whisper_grammar_step(wm, st, toks[i], base + i, io_hdr_len, io_has_nots);
     }
-    if (st == AMPK_WPG_AFTER_LANG) {
-        if (wm->multilingual && (t == wm->transcribe || t == wm->translate)) {
-            if (io_hdr_len) *io_hdr_len = idx + 1u;
-            return AMPK_WPG_HDR_DONE;
-        }
-        return UINT32_MAX;
-    }
-    if (st == AMPK_WPG_HDR_DONE || st == AMPK_WPG_SAMPLED) {
-        if (st == AMPK_WPG_HDR_DONE && t == wm->nots) {
-            if (io_hdr_len) *io_hdr_len = idx + 1u;
-            if (io_has_nots) *io_has_nots = 1;
-            return AMPK_WPG_SAMPLED;
-        }
-        return (t == wm->eot) ? AMPK_WPG_AFTER_EOT : (is_text_or_ts ? AMPK_WPG_SAMPLED : UINT32_MAX);
-    }
-    return UINT32_MAX;
+    return st;
 }
 
 /* Recompute Whisper prompt grammar state purely from hist[0..len-1] (Section 7.2). */
 uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t len,
                                     uint32_t *out_hdr_len, int *out_has_nots) {
-    uint32_t hdr_len = 0u;
+    uint32_t hdr_len = 0u, st = UINT32_MAX;
     int has_nots = 0;
-    if (!wm || !wm->valid || (len > 0u && !hist)) {
-        if (out_hdr_len) *out_hdr_len = 0u;
-        if (out_has_nots) *out_has_nots = 0;
-        return UINT32_MAX;
-    }
-    uint32_t st = AMPK_WPG_START;
-    for (uint32_t i = 0u; i < len; i++) {
-        st = ampk_whisper_grammar_step(wm, st, hist[i], i, &hdr_len, &has_nots);
-        if (st == UINT32_MAX) break;
+    if (wm && wm->valid && (len == 0u || hist)) {
+        st = wpg_run(wm, AMPK_WPG_START, hist, 0u, len, &hdr_len, &has_nots);
     }
     if (out_hdr_len) *out_hdr_len = hdr_len;
     if (out_has_nots) *out_has_nots = has_nots;
@@ -263,12 +223,7 @@ int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *hist
     uint32_t hdr_len = 0u;
     int has_nots = 0;
     uint32_t st = ampk_whisper_grammar_state(wm, hist, cur_len, &hdr_len, &has_nots);
-    if (st == UINT32_MAX) return 0;
-    for (uint32_t i = 0u; i < n_add; i++) {
-        st = ampk_whisper_grammar_step(wm, st, add[i], cur_len + i, &hdr_len, &has_nots);
-        if (st == UINT32_MAX) return 0;
-    }
-    return 1;
+    return wpg_run(wm, st, add, cur_len, n_add, &hdr_len, &has_nots) != UINT32_MAX;
 }
 
 static inline void mask_clr(uint8_t *mask, uint32_t id) { mask[id >> 3] &= (uint8_t)~(1u << (id & 7u)); }
@@ -279,8 +234,7 @@ static void mask_fill_range(uint8_t *mask, uint32_t lo, uint32_t hi, int val) {
     if (lo >= hi) return;
     uint32_t b0 = lo >> 3, b1 = hi >> 3;
     uint8_t fill = val ? 0xFFu : 0x00u;
-    uint8_t m0 = (uint8_t)(0xFFu << (lo & 7u));
-    uint8_t m1 = (uint8_t)((1u << (hi & 7u)) - 1u);
+    uint8_t m0 = (uint8_t)(0xFFu << (lo & 7u)), m1 = (uint8_t)((1u << (hi & 7u)) - 1u);
     if (b0 == b1) { m0 &= m1; m1 = 0u; }
     mask[b0] = (uint8_t)((mask[b0] & (uint8_t)~m0) | (fill & m0));
     if (b0 + 1u < b1) AMPK_MEMSET(mask + b0 + 1u, (int)fill, (size_t)(b1 - b0 - 1u));
@@ -293,14 +247,11 @@ static int logits_all_finite(const float *logits, uint32_t vocab) {
 #if defined(AMPK_HAVE_V4)
     ampk_v4u exp_m = ampk_v4u_splat(0x7F800000u), bad = ampk_v4u_splat(0u);
     for (; id + 4u <= vocab; id += 4u) {
-        ampk_v4u u = ampk_v4f_bits(ampk_v4f_ld(logits + id));
-        bad = ampk_v4u_or(bad, ampk_v4u_eq(ampk_v4u_and(u, exp_m), exp_m));
+        bad = ampk_v4u_or(bad, ampk_v4u_eq(ampk_v4u_and(ampk_v4f_bits(ampk_v4f_ld(logits + id)), exp_m), exp_m));
     }
     if (__builtin_expect(ampk_v4u_any(bad), 0)) return 0;
 #endif
-    for (; id < vocab; id++) {
-        if (!ampk_is_finite(logits[id])) return 0;
-    }
+    for (; id < vocab; id++) if (!ampk_is_finite(logits[id])) return 0;
     return 1;
 }
 
@@ -347,20 +298,18 @@ static int max_elig_range(const float *logits, const uint8_t *mask, uint32_t lo,
 
 /* Exact 8-partial sum of expdiff(logits[id], max_ts) over contiguous eligible [ts_lo, ts_hi). */
 static float sum_ts_expdiff(const float *logits, uint32_t ts_lo, uint32_t ts_hi, float max_ts) {
-    float tmp[64], p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float tmp[64], p[8] = {0.0f};
 #if defined(AMPK_HAVE_V4)
     ampk_v4f p0 = ampk_v4f_splat(0.0f), p1 = p0;
 #endif
-    uint32_t pos = ts_lo;
-    while (pos < ts_hi) {
-        uint32_t cnt = ts_hi - pos;
-        if (cnt > 64u) cnt = 64u;
+    for (uint32_t pos = ts_lo, cnt; pos < ts_hi; pos += cnt) {
+        cnt = (ts_hi - pos > 64u) ? 64u : (ts_hi - pos);
         AMPK_MEMCPY(tmp, logits + pos, (size_t)cnt * sizeof(float));
         ampk_expdiff_row_f32(tmp, max_ts, cnt);
-        pos += cnt;
 #if defined(AMPK_HAVE_V4)
-        while ((cnt & 7u) != 0u) tmp[cnt++] = 0.0f;
-        for (uint32_t k = 0u; k < cnt; k += 8u) {
+        uint32_t pad = cnt;
+        while ((pad & 7u) != 0u) tmp[pad++] = 0.0f;
+        for (uint32_t k = 0u; k < pad; k += 8u) {
             p0 = ampk_v4f_add(p0, ampk_v4f_ld(tmp + k));
             p1 = ampk_v4f_add(p1, ampk_v4f_ld(tmp + k + 4u));
         }
@@ -380,11 +329,9 @@ static float sum_ts_expdiff(const float *logits, uint32_t ts_lo, uint32_t ts_hi,
  * (so the same timestamp may repeat), then the binary32 timestamp logsumexp versus best-text comparison. */
 static void apply_timestamp_rules(const ampk_whisper_meta *wm, const float *logits, uint32_t vocab,
                                   const int32_t *sampled, uint32_t s_len, uint32_t last_ts, uint8_t *mask) {
-    int last_was_ts = (s_len >= 1u && (uint32_t)sampled[s_len - 1u] >= wm->first_ts);
-    int penult_was_ts = (s_len < 2u || (uint32_t)sampled[s_len - 2u] >= wm->first_ts);
     uint32_t ts_lo = wm->first_ts, ts_hi = vocab, text_lo = 0u;
-    if (last_was_ts) {
-        if (penult_was_ts) {
+    if (s_len >= 1u && (uint32_t)sampled[s_len - 1u] >= wm->first_ts) {
+        if (s_len < 2u || (uint32_t)sampled[s_len - 2u] >= wm->first_ts) {
             mask_fill_range(mask, wm->first_ts, vocab, 0);
             ts_lo = ts_hi;
         } else {
@@ -402,13 +349,12 @@ static void apply_timestamp_rules(const ampk_whisper_meta *wm, const float *logi
         mask_fill_range(mask, wm->first_ts, hi_clr, 0);
         if (hi_clr > ts_lo) ts_lo = hi_clr;
     }
-    if (ts_lo >= ts_hi) return;
     float max_text = 0.0f, max_ts = 0.0f;
-    if (!max_elig_range(logits, mask, text_lo, wm->eot + 1u, &max_text)) return;
-    if (!max_elig_range(logits, mask, ts_lo, ts_hi, &max_ts)) return;
-    float sum_ts = sum_ts_expdiff(logits, ts_lo, ts_hi, max_ts);
-    float ts_lse = max_ts + ampk_log_f32(sum_ts);
-    if (ts_lse > max_text) {
+    if (ts_lo >= ts_hi || !max_elig_range(logits, mask, text_lo, wm->eot + 1u, &max_text) ||
+        !max_elig_range(logits, mask, ts_lo, ts_hi, &max_ts)) {
+        return;
+    }
+    if (max_ts + ampk_log_f32(sum_ts_expdiff(logits, ts_lo, ts_hi, max_ts)) > max_text) {
         mask_fill_range(mask, 0u, wm->first_ts, 0);
     }
 }
@@ -423,11 +369,8 @@ int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len) {
     const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];
     uint8_t *mask = m->role_ptr[AMPK_ROLE_LOGIT_MASK];
     if (!logits || !hist || !mask) return AMPK_ERR_BACKEND;
-    uint32_t mask_bytes = (vocab + 7u) / 8u;
-
     if (!logits_all_finite(logits, vocab)) return AMPK_ERR_NONFINITE;
-
-    uint32_t hdr_len = 0u, last_ts = 0u, st;
+    uint32_t mask_bytes = (vocab + 7u) / 8u, hdr_len = 0u, last_ts = 0u, st;
     int has_nots = 0;
     if (m->wpg_tent.valid && m->wpg_tent.len == total_len) {
         st = m->wpg_tent.st; hdr_len = m->wpg_tent.hdr_len;
