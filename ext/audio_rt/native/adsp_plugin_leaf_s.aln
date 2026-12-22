@@ -1,0 +1,254 @@
+;;; ext/audio_rt/native/adsp_plugin_leaf_s.aln -- Freestanding Typed Alien-S zero-GC leaves
+;;; for Windows WASAPI (`ext/audio_rt/windows/adsp_wasapi.c`) and Apple AUv3 render helper
+;;; (`ext/audio_rt/apple/adsp_auv3_render_c.c`). Compiled via `--alien-s --hidden -O2 --verify-ir`
+;;; with zero heap, zero locks, zero UND symbols, and strict little-endian ABI assertions.
+
+;; Count trailing zero bits in a 64-bit mask (returns 64 when x == 0).
+(def adsp_s_plg_ctz64 ((x i64)) -> i64
+  (return (ctz x)))
+
+;; Clamp IEEE-754 f64 bit pattern v to [lo, hi] with NaN -> df (exact integer total order).
+(def adsp_s_plg_clamp_bits ((v i64) (lo i64) (hi i64) (df i64)) -> i64
+  (let ((mask i64 9223372036854775807)
+        (nlim i64 9218868437227405312))
+    (if (u> (bit-and v mask) nlim) (return df))
+    (let ((kv i64 (if (< v 0) (- 0 (bit-and v mask)) v)))
+      (if (u<= (bit-and lo mask) nlim)
+        (let ((klo i64 (if (< lo 0) (- 0 (bit-and lo mask)) lo)))
+          (if (< kv klo) (return lo))))
+      (if (u<= (bit-and hi mask) nlim)
+        (let ((khi i64 (if (< hi 0) (- 0 (bit-and hi mask)) hi)))
+          (if (> kv khi) (return hi))))
+      (return v))))
+
+;; Populate one 24-byte struct adsp_event (ADSP_EV_PARAM, SINGLE); returns 1 on success else 0.
+(def adsp_s_plg_fill_param_ev ((ev (slice u8 mut)) (target i64) (when i64) (val_bits i64)) -> i64
+  (if (< (len ev) 24) (return 0))
+  (put-u16! ev 0 1)
+  (put-u16! ev 2 0)
+  (put-u32! ev 4 (bit-and target 4294967295))
+  (put-u32! ev 8 (bit-and when 4294967295))
+  (put-u32! ev 12 0)
+  (put-u64! ev 16 val_bits)
+  (return 1))
+
+;; Validate WASAPI init parameters & COM vtable flags:
+;; ptr_flags bits: 0=render_core_ok, 1=has_get_pad, 2=cap_ctl_ok, 3=cap_cli_present, 4=cap_cli_ok.
+(def adsp_s_plg_wasapi_init_ok ((share_mode i64) (has_val i64) (ci i64) (co i64) (ptr_flags i64)) -> i64
+  (if (= (bit-and ptr_flags 1) 0) (return 0))
+  (if (and (!= share_mode 0) (!= share_mode 1)) (return 0))
+  (if (and (= share_mode 0) (= (bit-and ptr_flags 2) 0)) (return 0))
+  (if (= (bit-and ptr_flags 4) 0) (return 0))
+  (if (and (!= (bit-and ptr_flags 8) 0) (= (bit-and ptr_flags 16) 0)) (return 0))
+  (if (or (< ci 0) (> ci 32) (<= co 0) (> co 32)) (return 0))
+  (if (and (!= has_val 0) (= ci 0)) (return 0))
+  (return 1))
+
+;; Validate WASAPI render buffer_frames in [1..16384] and return max(256, next_pow2(buf_frames * 4)), or 0 on invalid.
+(def adsp_s_plg_wasapi_fifo_cap ((buf_frames i64)) -> i64
+  (if (or (<= buf_frames 0) (> buf_frames 16384)) (return 0))
+  (let ((v i64 (- (shl buf_frames 2) 1)))
+    (set! v (bit-or v (shr v 1)))
+    (set! v (bit-or v (shr v 2)))
+    (set! v (bit-or v (shr v 4)))
+    (set! v (bit-or v (shr v 8)))
+    (set! v (bit-or v (shr v 16)))
+    (let ((p i64 (+ v 1)))
+      (return (if (< p 256) 256 p)))))
+
+;; Compute WASAPI available render frames (exclusive: buf_frames; shared: max(0, buf_frames - pad)).
+(def adsp_s_plg_wasapi_avail ((share_mode i64) (buf_frames i64) (pad i64)) -> i64
+  (if (= share_mode 0)
+    (return (if (u< pad buf_frames) (- buf_frames pad) 0)))
+  (return buf_frames))
+
+;; Pack WASAPI capture frames [off .. off+chunk) into interleaved dst (f32 bytes) with optional section 8.5 validity ch.
+;; meta packs: flags[0..7] | ci[8..15] | has_val[16] | raw_is_null[17]; off_chunk packs: off[0..31] | chunk[32..63].
+;; Preflights destination extent FIRST (returns -1 on invalid args or short dst so caller never pushes stale scratch).
+;; Preflights raw extent BEFORE copying (truncated raw becomes silent discontinuity: zeros audio, validity=0.0f, returns 1).
+;; Returns -1 on unwritable dst/invalid bounds, 1 on discontinuity/silent/timestamp_error/truncated-raw, else 0.
+(def adsp_s_plg_wasapi_pack_cap ((dst (slice u8 mut)) (raw (slice u8)) (meta i64) (off_chunk i64)) -> i64
+  (let* ((flags i64 (bit-and meta 255))
+         (ci i64 (bit-and (shr meta 8) 255))
+         (has_val i64 (bit-and (shr meta 16) 1))
+         (raw_null i64 (bit-and (shr meta 17) 1))
+         (off i64 (bit-and off_chunk 4294967295))
+         (chunk i64 (bit-and (shr off_chunk 32) 4294967295))
+         (audio_ci i64 (if (!= has_val 0) (- ci 1) ci)))
+    (if (or (<= ci 0) (> ci 32) (< audio_ci 0) (<= chunk 0) (> chunk 16384) (> off 1073741823))
+      (return -1))
+    (if (< (len dst) (shl (* chunk ci) 2)) (return -1))
+    (let* ((need_raw i64 (shl (* (+ off chunk) audio_ci) 2))
+           (raw_short i64 (if (and (> audio_ci 0) (or (!= raw_null 0) (< (len raw) need_raw))) 1 0))
+           (is_silent i64 (if (or (!= (bit-and flags 2) 0) (!= raw_null 0) (!= raw_short 0)) 1 0))
+           (is_discont i64 (if (or (!= is_silent 0) (!= (bit-and flags 5) 0)) 1 0))
+           (vmark i64 (if (!= is_discont 0) 0 1065353216))
+           (f i64 0))
+      (while (< f chunk)
+        (let ((doff i64 (shl (* f ci) 2))
+              (soff i64 (shl (* (+ off f) audio_ci) 2))
+              (c i64 0))
+          (while (< c audio_ci)
+            (let ((co i64 (shl c 2))
+                  (sv i64 0))
+              (if (= is_silent 0)
+                (set! sv (load-u32 raw (+ soff co))))
+              (put-u32! dst (+ doff co) sv))
+            (set! c (+ c 1)))
+          (if (!= has_val 0)
+            (put-u32! dst (+ doff (shl (- ci 1) 2)) vmark)))
+        (set! f (+ f 1)))
+      (return is_discont))))
+
+;; Zero-fill WASAPI capture FIFO underrun tail [popped..chunk) and apply section 8.5 frame-0 gate gap invalidation.
+;; ci_flags packs: ci[0..7] | has_val[8] | gap_off0[9]. Guarded against shift/mul overflow (ci <= 32, chunk <= 16384).
+;; Returns gap_frames_marked increment.
+(def adsp_s_plg_wasapi_chunk_fixup ((in_buf (slice u8 mut)) (ci_flags i64) (popped i64) (chunk i64)) -> i64
+  (let* ((ci i64 (bit-and ci_flags 255))
+         (has_val i64 (bit-and (shr ci_flags 8) 1))
+         (gap_off0 i64 (bit-and (shr ci_flags 9) 1))
+         (marked i64 0))
+    (if (or (<= ci 0) (> ci 32) (< popped 0) (< chunk popped) (> chunk 16384)) (return 0))
+    (if (< (len in_buf) (shl (* chunk ci) 2)) (return 0))
+    (if (< popped chunk)
+      (let ((p i64 (shl (* popped ci) 2))
+            (end i64 (shl (* chunk ci) 2)))
+        (while (< p end) (put-u32! in_buf p 0) (set! p (+ p 4)))
+        (if (!= has_val 0) (set! marked (+ marked (- chunk popped))))))
+    (if (and (!= gap_off0 0) (!= has_val 0) (> popped 0))
+      (progn
+        (put-u32! in_buf (shl (- ci 1) 2) 0)
+        (set! marked (+ marked 1))))
+    (return marked)))
+
+;; Overflow-free two-stage AUv3 timestamp clamp into [0, chunk-1] (handles INT64_MIN immediate & INT64_MAX saturation).
+(def adsp_s_plg_au_clamp_time ((base_ts i64) (off i64) (chunk i64) (ev_t i64)) -> i64
+  (let ((imax i64 9223372036854775807)
+        (imin i64 (shl 1 63))
+        (ch i64 (bit-and chunk 4294967295))
+        (uoff i64 (bit-and off 4294967295)))
+    (if (or (<= ch 1) (= ev_t imin)) (return 0))
+    (let* ((cs i64 (if (> base_ts (- imax uoff)) imax (+ base_ts uoff)))
+           (ch1 i64 (- ch 1))
+           (ce i64 (if (> cs (- imax ch1)) imax (+ cs ch1))))
+      (if (<= ev_t cs) (return 0))
+      (if (>= ev_t ce) (return ch1))
+      (return (bit-and (- ev_t cs) 4294967295)))))
+
+;; Compute saturated chunk_end = sat(sat(base_ts + off) + (chunk - 1)) for AUv3 event inclusion check.
+(def adsp_s_plg_au_chunk_end ((base_ts i64) (off i64) (chunk i64)) -> i64
+  (let* ((imax i64 9223372036854775807)
+         (ch i64 (bit-and chunk 4294967295))
+         (uoff i64 (bit-and off 4294967295))
+         (cs i64 (if (> base_ts (- imax uoff)) imax (+ base_ts uoff))))
+    (if (<= ch 1) (return cs))
+    (let ((ch1 i64 (- ch 1)))
+      (return (if (> cs (- imax ch1)) imax (+ cs ch1))))))
+
+;; Linear scan of struct adsp_param_desc[0..min(n_params,64)) (40 B each, id@0); returns slot 0..63 or 64 if absent.
+(def adsp_s_plg_au_find_slot ((params (slice u8)) (n_params i64) (param_id i64)) -> i64
+  (let ((lim i64 (if (> n_params 64) 64 n_params))
+        (want i64 (bit-and param_id 4294967295))
+        (n i64 (len params))
+        (i i64 0)
+        (po i64 0))
+    (while (and (< i lim) (<= (+ po 40) n))
+      (if (= (load-u32 params po) want) (return i))
+      (set! i (+ i 1))
+      (set! po (+ po 40)))
+    (return 64)))
+
+;; Validate all AUv3 input struct adsp_au_buffer entries (16 B: num_ch@0, bytes@4, data@8); returns 1 ok else 0.
+;; Guarded against shift wraparound (ch_in <= 32, len >= ch_in * 16).
+(def adsp_s_plg_au_check_in ((in_bufs (slice u8)) (ch_in i64) (need_bytes i64)) -> i64
+  (let ((nb i64 (bit-and need_bytes 4294967295))
+        (c i64 0))
+    (if (<= ch_in 0) (return 1))
+    (if (or (> ch_in 32) (< (len in_bufs) (shl ch_in 4))) (return 0))
+    (while (< c ch_in)
+      (let ((o i64 (shl c 4)))
+        (if (or (= (load-u64 in_bufs (+ o 8)) 0) (< (load-u32 in_bufs (+ o 4)) nb))
+          (return 0)))
+      (set! c (+ c 1)))
+    (return 1)))
+
+;; Validate ALL AUv3 output struct adsp_au_buffer entries BEFORE mutating, then assign out_ptrs[c] when data==NULL.
+;; Takes sized byte slice for out_ptrs (ch_out * 8 bytes) and guards ch_out <= 32 against shift wraparound.
+(def adsp_s_plg_au_prep_out ((out_bufs (slice u8 mut)) (out_ptrs (slice u8)) (ch_out i64) (need_bytes i64)) -> i64
+  (let ((nb i64 (bit-and need_bytes 4294967295))
+        (c i64 0))
+    (if (<= ch_out 0) (return 1))
+    (if (or (> ch_out 32) (< (len out_bufs) (shl ch_out 4)) (< (len out_ptrs) (shl ch_out 3))) (return 0))
+    (while (< c ch_out)
+      (let ((o i64 (shl c 4)))
+        (if (and (!= (load-u64 out_bufs (+ o 8)) 0) (< (load-u32 out_bufs (+ o 4)) nb))
+          (return 0)))
+      (set! c (+ c 1)))
+    (set! c 0)
+    (while (< c ch_out)
+      (let ((o i64 (shl c 4)))
+        (if (= (load-u64 out_bufs (+ o 8)) 0)
+          (progn
+            (put-u64! out_bufs (+ o 8) (load-u64 out_ptrs (shl c 3)))
+            (put-u32! out_bufs (+ o 4) nb))))
+      (set! c (+ c 1)))
+    (return 1)))
+
+;; Allocate an AUv3 voice in [0, min(vc, 64)) from struct adsp_au_voice_block (792 B:
+;; active@0, pending@8, key[64]@16, ch[64]@144, age[64]@272, age_counter@784). O(1) free lookup, oldest-age steal.
+(def adsp_s_plg_au_alloc_voice ((vs (slice u8)) (vc i64)) -> i64
+  (if (or (< (len vs) 792) (<= vc 0)) (return 0))
+  (let* ((lim i64 (if (> vc 64) 64 vc))
+         (act i64 (load-u64 vs 0))
+         (fv i64 (ctz (bit-not act))))
+    (if (< fv lim) (return fv))
+    (let ((best i64 0) (ba i64 (load-u64 vs 272)) (v i64 1))
+      (while (< v lim)
+        (let ((a i64 (load-u64 vs (+ 272 (shl v 3)))))
+          (if (u< a ba) (progn (set! ba a) (set! best v))))
+        (set! v (+ v 1)))
+      (return best))))
+
+;; Commit MIDI Note-On into AUv3 voice block[v]: increment age_counter, store key/ch/age, update masks.
+;; ch_key packs: key[0..15] | (ch[0..15] << 16).
+(def adsp_s_plg_au_commit_on ((vs (slice u8 mut)) (v i64) (ch_key i64)) -> i64
+  (if (or (< (len vs) 792) (< v 0) (>= v 64)) (return 0))
+  (let* ((age i64 (+ (load-u64 vs 784) 1))
+         (bit i64 (shl 1 v)))
+    (put-u64! vs 784 age)
+    (put-u16! vs (+ 16 (shl v 1)) (bit-and ch_key 65535))
+    (put-u16! vs (+ 144 (shl v 1)) (bit-and (shr ch_key 16) 65535))
+    (put-u64! vs (+ 272 (shl v 3)) age)
+    (put-u64! vs 0 (bit-or (load-u64 vs 0) bit))
+    (put-u64! vs 8 (bit-and (load-u64 vs 8) (bit-not bit)))
+    (return 1)))
+
+;; Return bitmask of active AUv3 voices in [0, min(vc, 64)) matching ch_key = key[0..15] | (ch[0..15] << 16).
+(def adsp_s_plg_au_match_midi ((vs (slice u8)) (vc i64) (ch_key i64)) -> i64
+  (if (or (< (len vs) 792) (<= vc 0)) (return 0))
+  (let ((lim i64 (if (> vc 64) 64 vc))
+        (key i64 (bit-and ch_key 65535))
+        (ch i64 (bit-and (shr ch_key 16) 65535))
+        (rem i64 (load-u64 vs 0))
+        (matched i64 0))
+    (while (!= rem 0)
+      (let ((v i64 (ctz rem)))
+        (set! rem (bit-and rem (- rem 1)))
+        (if (and (< v lim)
+                 (= (load-u16 vs (+ 144 (shl v 1))) ch)
+                 (= (load-u16 vs (+ 16 (shl v 1))) key))
+          (set! matched (bit-or matched (shl 1 v))))))
+    (return matched)))
+
+;; Arm pending_note_off_mask@8 for an AUv3 suffix Note-Off (or arm all active voices when arm_all!=0 or match==0).
+(def adsp_s_plg_au_suffix_arm ((vs (slice u8 mut)) (vc i64) (ch_key i64) (arm_all i64)) -> i64
+  (if (< (len vs) 792) (return 0))
+  (let ((act i64 (load-u64 vs 0))
+        (pnd i64 (load-u64 vs 8))
+        (add i64 0))
+    (if (!= arm_all 0)
+      (set! add act)
+      (let ((m i64 (call-leaf adsp_s_plg_au_match_midi vs vc ch_key)))
+        (set! add (if (!= m 0) m act))))
+    (put-u64! vs 8 (bit-or pnd add))
+    (return 1)))

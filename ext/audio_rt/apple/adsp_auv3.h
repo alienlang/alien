@@ -27,7 +27,7 @@ extern "C" {
 /* Matches Apple's AUEventSampleTimeImmediate == INT64_MIN. */
 #define ADSP_AU_EVENT_IMMEDIATE      INT64_MIN
 
-/* Bounded traversal ceilings (Phase 3 Design §4.3). */
+/* Bounded traversal ceilings (Phase 3 Design section 4.3). */
 #define ADSP_AU_MAX_EVENTS_PER_CALL   256u
 #define ADSP_AU_MAX_SUFFIX_SCAN       2048u
 #define ADSP_AU_MAX_SUFFIX_NOTE_OFFS  64u
@@ -68,7 +68,17 @@ struct adsp_au_render_event {
   uint8_t reserved;
 };
 
-/* Per-allocation active context (retired-list UAF-free adsp_gate lifecycle, identical to §4.2). */
+/* Audio-thread-owned contiguous voice block shared with Typed Alien-S (`adsp_plugin_leaf_s.aln`, 792 B). */
+struct adsp_au_voice_block {
+  uint64_t active_voice_mask;      /* @0 */
+  uint64_t pending_note_off_mask;  /* @8 */
+  int16_t voice_key[ADSP_MAX_VOICES]; /* @16 */
+  int16_t voice_ch[ADSP_MAX_VOICES];  /* @144 */
+  uint64_t voice_age[ADSP_MAX_VOICES]; /* @272 */
+  uint64_t age_counter;            /* @784 */
+};
+
+/* Per-allocation active context (retired-list UAF-free adsp_gate lifecycle, identical to section 4.2). */
 struct adsp_auv3_active_ctx {
   struct adsp_gate gate;
   void *slab;
@@ -90,12 +100,7 @@ struct adsp_auv3_active_ctx {
   float *out_ptrs[ADSP_AU_MAX_CHANS];
 
   /* Audio-thread-owned voice allocator & priority pending Note-Off mask. */
-  uint64_t active_voice_mask;
-  uint64_t pending_note_off_mask;
-  int16_t voice_key[ADSP_MAX_VOICES];
-  int16_t voice_ch[ADSP_MAX_VOICES];
-  uint64_t voice_age[ADSP_MAX_VOICES];
-  uint64_t age_counter;
+  struct adsp_au_voice_block voices;
 
   /* Preallocated disjoint event translation scratch (zero 82 KiB stack allocation on audio thread). */
   struct adsp_au_render_event ev_nodes[ADSP_AU_MAX_SUFFIX_SCAN + 1u];
@@ -129,7 +134,7 @@ static inline int adsp_add_i64_u32_checked(int64_t a, uint32_t b, int64_t *out) 
   return 1;
 }
 
-/* Overflow-free timestamp clamping into `[0, chunk - 1]` for chunk starting at `base + off` (Phase 3 Design §4.3). */
+/* Overflow-free timestamp clamping into `[0, chunk - 1]` for chunk starting at `base + off` (Phase 3 Design section 4.3). */
 uint32_t adsp_auv3_clamp_event_time(int64_t base_sample_time, uint32_t off, uint32_t chunk, int64_t ev_t);
 
 /* Pure C real-time AUv3 render helper for a caller that ALREADY holds `ctx->gate`
