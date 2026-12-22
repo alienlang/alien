@@ -311,7 +311,8 @@
              (objpfx (xa-cmod-xcmobjpfx smod2))
              (pbuf0 (xa-asm nil (label "xa_init_program")))
              (pbuf1 (xa-rt-pro-with nslots 0 pbuf0))
-             (pbuf2 (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod2)) objpfx (xa-rev-prepend pre-ir pbuf1)))
+             (pbuf2 (xa-init-syms-buf-fn (reverse (xa-cmod-xcmsymord smod2)) objpfx
+                      (if (fx= (len objpfx) 0) "rt_intern_init" "rt_intern_buf") (xa-rev-prepend pre-ir pbuf1)))
              (pbuf3 (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx pbuf2))
              (sst1 (xa-stream-add-ir (xa-peephole-for-mod (reverse pbuf3) smod2) 4194304 sst))
              (sst2 (xa-init-stream-par-quotes wquos rquos totw 0 (xa-cmod-o2-p smod2) smod2 4194304 sst1))
@@ -333,7 +334,8 @@
              (nslots (if (fx= (fxand nslots0 1) 0) (fx+ nslots0 1) nslots0))
              (buf (xa-asm nil (label "xa_init_program")))
              (buf (xa-rt-pro-with nslots 0 buf))
-             (buf (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod2)) objpfx (xa-rev-prepend pre-ir buf)))
+             (buf (xa-init-syms-buf-fn (reverse (xa-cmod-xcmsymord smod2)) objpfx
+                    (if (fx= (len objpfx) 0) "rt_intern_init" "rt_intern_buf") (xa-rev-prepend pre-ir buf)))
              (buf (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx buf))
              (buf (xa-rev-prepend quocode buf))
              (buf (xa-asm buf (call "rt_freeze_const_globals")))
@@ -369,7 +371,7 @@
 
 ;; Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
 (def xa-air-m4b-static-rt-roots ()
-  (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+  (list "rt_gc_run" "rt_intern_buf" "rt_intern_init" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
         "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
         "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
         "rt_w1s_init_heap"
@@ -380,7 +382,7 @@
 
 ;; Minimal startup roots for compact shaken static ELFs (`dd-p` adds `m4b_parse_cli_dashdash` deps when `cli-args` is live).
 (def xa-air-m4b-static-rt-roots-compact (dd-p)
-  (let ((base (list "rt_intern_buf" "rt_freeze_const_globals" "rt_sigaction_ign_pipe" "rt_init_main_stk"
+  (let ((base (list "rt_intern_init" "rt_freeze_const_globals" "rt_sigaction_ign_pipe" "rt_init_main_stk"
                     "rt_w1s_init_heap" "rt_find_export" "rt_write_cstr" "rt_write_all"
                     "rt_cli_env_telemetry" "rt_print_profile" "rt_fatal_str" "rt_call_clo")))
     (if dd-p (cons "rt_w1s_str_from_cstr" (cons "rt_b_cons" base)) base)))

@@ -501,6 +501,24 @@
 ;; Materialize a symbol literal into rax.
 (def- xa-cg-sym-lit (sname mod) (xa-cg-sym-lit-into sname 0 mod))
 
+;; Split emission-ordered `symord` into `(uniq . dups)` in O(N) by normalized symbol name:
+;; `uniq` retains the first `(sid . nm)` per lowercase name (preserving emission order), while `dups` collects
+;; `(dup-sid . first-sid)` pairs for duplicate slots merged across parallel chunks (skipping identical `sid` entries).
+(def- xa-symord-split-loop (xs seen urev drev)
+  (if (null xs)
+    (cons (reverse urev) (reverse drev))
+    (let* ((ent (car xs))
+           (sid (car ent))
+           (low (string-downcase (cdr ent)))
+           (hit (get seen low)))
+      (if (not (null hit))
+        (xa-symord-split-loop (cdr xs) seen urev (if (fx= sid hit) drev (cons (cons sid hit) drev)))
+        (xa-symord-split-loop (cdr xs) (put seen low sid) (cons ent urev) drev)))))
+
+;; Partition emission-ordered `symord` into `(uniq . dups)` so startup interns each normalized symbol name once.
+(def xa-symord-split-dups (symord)
+  (xa-symord-split-loop symord (map) nil nil))
+
 ;; True when every symbol name in `symord` fits a 1-byte length prefix (`<= 255` bytes) for O(1)-length startup interning.
 (def- xa-init-syms-len-ok-p (symord) -> bool
   (cond
@@ -514,7 +532,7 @@
     (and (fx>= n 4) (fx<= (fx* n 8) 2147483640) (xa-init-syms-len-ok-p symord))))
 
 ;; Emit unrolled startup code interning every module symbol literal directly onto a reverse IR accumulator.
-(def- xa-init-syms-unrolled (symord objpfx buf)
+(def- xa-init-syms-unrolled (symord objpfx fn buf)
   (if (null symord)
     buf
     (let* ((ent (car symord))
@@ -524,28 +542,46 @@
            (slbl (if (fx= (len objpfx) 0) (cat "xsym_" idstr) (xa-cat3 objpfx "xsym_" idstr)))
            (nlbl (if (fx= (len objpfx) 0) (cat "xsymn_" idstr) (xa-cat3 objpfx "xsymn_" idstr)))
            (b1 (xa-asm buf
-                 (lea-rip 7 nlbl) (mov-ri 6 (len nm)) (call "rt_intern_buf")
+                 (lea-rip 7 nlbl) (mov-ri 6 (len nm)) (call fn)
                  (mov-ripr slbl 0))))
-      (xa-init-syms-unrolled (cdr symord) objpfx b1))))
+      (xa-init-syms-unrolled (cdr symord) objpfx fn b1))))
 
-;; Emit startup code interning every module symbol literal onto `buf`: uses one compact GC-safe O(1)-length loop
-;; over contiguous `xsym_*` slots and 1-byte length-prefixed packed `xsymn_*` C-strings when `xa-init-syms-loop-p`
-;; holds (zero strlen loop; `rbx` = slot offset and `r14` = byte offset << 3 stay valid fixnums across `rt_intern_buf`).
-(def xa-init-syms-buf (symord objpfx buf)
-  (if (xa-init-syms-loop-p symord)
-    (let* ((n (xa-list-len symord))
-           (id0 (str (car (car symord))))
-           (slbl0 (if (fx= (len objpfx) 0) (cat "xsym_" id0) (xa-cat3 objpfx "xsym_" id0)))
-           (plbl0 (if (fx= (len objpfx) 0) (cat "xsymp_" id0) (xa-cat3 objpfx "xsymp_" id0)))
-           (l-lp (cat ".Lsi_lp_" objpfx))
-           (l-dn (cat ".Lsi_dn_" objpfx)))
-      (xa-asm buf
-        (mov-ri 3 0) (mov-ri 14 0) (label l-lp) (cmp-ri 3 (fx* n 8)) (jcc "ae" l-dn) (lea-rip 7 plbl0) (mov-rr 10 14)
-        (shr-ri 10 3) (add-rr 7 10) (movzx-rm8 6 7 0) (add-ri 7 1) (lea-rm 11 6 2) (shl-ri 11 3) (add-rr 14 11)
-        (call "rt_intern_buf") (lea-rip 11 slbl0) (add-rr 11 3) (mov-mr 11 0 0) (add-ri 3 8) (jmp l-lp) (label l-dn)
-        (mov-ri 3 7)
-        (mov-ri 14 7)))
-    (xa-init-syms-unrolled symord objpfx buf)))
+;; Copy each duplicate `xsym_*` slot (from parallel chunk merging) from its canonical first slot without re-interning.
+(def- xa-init-syms-copy-dups (dups objpfx buf)
+  (if (null dups)
+    buf
+    (let* ((ent (car dups))
+           (dstr (str (car ent)))
+           (fstr (str (cdr ent)))
+           (dlbl (if (fx= (len objpfx) 0) (cat "xsym_" dstr) (xa-cat3 objpfx "xsym_" dstr)))
+           (flbl (if (fx= (len objpfx) 0) (cat "xsym_" fstr) (xa-cat3 objpfx "xsym_" fstr)))
+           (b1 (xa-asm buf (mov-rrip 0 flbl) (mov-ripr dlbl 0))))
+      (xa-init-syms-copy-dups (cdr dups) objpfx b1))))
+
+;; Emit startup code interning every unique module symbol literal via `fn` (`rt_intern_init` in whole-program standalone
+;; ELFs, `rt_intern_buf` in multi-unit XAO/JIT/--lib), then copying any duplicate chunk slots from their canonical slot.
+(def xa-init-syms-buf-fn (symord objpfx fn buf)
+  (let* ((sp (xa-symord-split-dups symord))
+         (uniq (car sp))
+         (dups (cdr sp))
+         (b1 (if (xa-init-syms-loop-p uniq)
+               (let* ((n (xa-list-len uniq))
+                      (id0 (str (car (car uniq))))
+                      (slbl0 (if (fx= (len objpfx) 0) (cat "xsym_" id0) (xa-cat3 objpfx "xsym_" id0)))
+                      (plbl0 (if (fx= (len objpfx) 0) (cat "xsymp_" id0) (xa-cat3 objpfx "xsymp_" id0)))
+                      (l-lp (cat ".Lsi_lp_" objpfx))
+                      (l-dn (cat ".Lsi_dn_" objpfx)))
+                 (xa-asm buf
+                   (mov-ri 3 0) (mov-ri 14 0) (label l-lp) (cmp-ri 3 (fx* n 8)) (jcc "ae" l-dn) (lea-rip 7 plbl0) (mov-rr 10 14)
+                   (shr-ri 10 3) (add-rr 7 10) (movzx-rm8 6 7 0) (add-ri 7 1) (lea-rm 11 6 2) (shl-ri 11 3) (add-rr 14 11)
+                   (call fn) (lea-rip 11 slbl0) (add-rr 11 3) (mov-mr 11 0 0) (add-ri 3 8) (jmp l-lp) (label l-dn)
+                   (mov-ri 3 7)
+                   (mov-ri 14 7)))
+               (xa-init-syms-unrolled uniq objpfx fn buf))))
+    (xa-init-syms-copy-dups dups objpfx b1)))
+
+;; Emit startup code interning every module symbol literal via `rt_intern_buf` (XAO, JIT, and `--lib` units).
+(def xa-init-syms-buf (symord objpfx buf) (xa-init-syms-buf-fn symord objpfx "rt_intern_buf" buf))
 
 ;; Emit startup code parsing every module bignum literal directly onto a reverse IR accumulator without copying `mod`.
 (def xa-init-bigs-buf (bigord objpfx buf)
@@ -995,12 +1031,18 @@
     (let* ((qid (car (car quos))) (lbl (xa-obj-sym "xq_" qid mod)))
       (xa-asm acc (label lbl) (quad-data 7) (xa-emit-data-quoslots (cdr quos) mod)))))
 
-;; Emit nil-initialized (7) 8-byte data slots (`xsym_*`) for interned module symbols.
-(def xa-emit-data-symslots (symord mod acc)
-  (if (null symord)
+;; Emit nil-initialized (7) 8-byte data slots (`xsym_*`) for `ents` (each `(sid . _)`).
+(def- xa-emit-data-symslots-loop (ents mod acc)
+  (if (null ents)
     acc
-    (let* ((ent (car symord)) (sid (car ent)) (slbl (xa-obj-sym "xsym_" sid mod)))
-      (xa-asm acc (label slbl) (quad-data 7) (xa-emit-data-symslots (cdr symord) mod)))))
+    (let* ((sid (car (car ents))) (slbl (xa-obj-sym "xsym_" sid mod)))
+      (xa-asm acc (label slbl) (quad-data 7) (xa-emit-data-symslots-loop (cdr ents) mod)))))
+
+;; Emit nil-initialized (7) 8-byte data slots (`xsym_*`) for interned module symbols, placing canonical unique
+;; slots contiguously first (matching the packed startup loop) followed by any duplicate parallel-chunk slots.
+(def xa-emit-data-symslots (symord mod acc)
+  (let ((sp (xa-symord-split-dups symord)))
+    (xa-emit-data-symslots-loop (cdr sp) mod (xa-emit-data-symslots-loop (car sp) mod acc))))
 
 ;; Emit packed NUL-terminated C-string name buffers (`xsymn_*`) with optional 1-byte length prefix before each label.
 (def- xa-emit-data-symstrs-loop (symord mod pfx-p acc)
@@ -1011,13 +1053,14 @@
         (xa-rt-data-packed-cstr nlbl nm)
         (xa-emit-data-symstrs-loop (cdr symord) mod pfx-p)))))
 
-;; Emit packed NUL-terminated C-string name buffers (`xsymn_*`) passed to `rt_intern_buf` at startup, ending 8B-aligned.
+;; Emit packed NUL-terminated C-string name buffers (`xsymn_*`) for canonical unique symbols, ending 8B-aligned.
 ;; When `xa-init-syms-loop-p` holds, prefixes each `xsymn_*` label with its 1-byte length for zero-strlen O(1) interning.
 (def xa-emit-data-symstrs (symord mod acc)
-  (if (null symord) acc
-    (let* ((pfx-p (xa-init-syms-loop-p symord))
-           (acc1 (if pfx-p (xa-asm acc (label (xa-obj-sym "xsymp_" (car (car symord)) mod))) acc)))
-      (xa-emit-data-symstrs-loop symord mod pfx-p acc1))))
+  (let ((uniq (car (xa-symord-split-dups symord))))
+    (if (null uniq) acc
+      (let* ((pfx-p (xa-init-syms-loop-p uniq))
+             (acc1 (if pfx-p (xa-asm acc (label (xa-obj-sym "xsymp_" (car (car uniq)) mod))) acc)))
+        (xa-emit-data-symstrs-loop uniq mod pfx-p acc1)))))
 
 ;; Emit NUL-terminated decimal C-string buffers (`xbign_*`) passed to `rt_cstr_to_num` at startup.
 (def xa-emit-data-bigstrs (bigord mod acc)

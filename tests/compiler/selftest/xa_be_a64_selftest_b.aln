@@ -1193,6 +1193,7 @@
              (list 'lbl "rt_init_main_stk") (list 'ret)
              (list 'lbl "rt_w1s_init_heap") (list 'ret)
              (list 'lbl "rt_intern_buf") (list 'ret)
+             (list 'lbl "rt_intern_init") (list 'ret)
              (list 'lbl "xa_init_program") (list 'ret)
              (list 'lbl "rt_freeze_const_globals") (list 'ret)
              (list 'lbl "rt_w1s_str_from_cstr") (list 'ret)
