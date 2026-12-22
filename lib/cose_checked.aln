@@ -1,0 +1,1149 @@
+;;; Pure, zero-alloc, standalone RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0,
+;;; and CWT Claims Anti-CVE Wire Validator + Canonical Deterministic CBOR Encoders
+;;; (`--caps none --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes:
+;;;   -1  invalid args / OOB span / < 14-slot meta / invalid flags (0..15) / invalid alg-mask (1..1023) / bad max-payload
+;;;   -2  truncated input or invalid CBOR encoding (indefinite length, non-minimal int/float, reserved AI, bad UTF-8)
+;;;   -3  outer structure is not a 4-element CBOR array (or wrong/missing CBOR tag 18/17)
+;;;   -4  trailing bytes after outer COSE structure
+;;;   -5  malformed protected bucket (not bstr, empty, non-map, bad key type, unsorted/duplicate keys, trailing bytes)
+;;;   -6  malformed unprotected bucket (not deterministic CBOR map, bad key type, unsorted/duplicate keys)
+;;;   -7  header shadowing / collision CVE (RFC 9052 s3: label in both protected and unprotected, or alg in unprotected)
+;;;   -8  missing alg (label 1) in protected header or non-integer alg value
+;;;   -9  algorithm confusion / disallowed alg (unknown, not in alg-mask, or MAC/Sign1 mismatch)
+;;;  -10  malformed payload (not bstr, null without FLAG-ALLOW-DETACHED, > max-payload, or invalid deterministic CWT map)
+;;;  -11  forbidden or unknown crit (label 2) header parameter (or crit in unprotected header)
+;;;  -12  invalid signature / MAC tag (not bstr, or exact byte length mismatch for pinned algorithm)
+;;;  -13  malformed kid (label 4: non-empty bstr <= 64 B) or content type (label 3: uint or non-empty printable ASCII tstr)
+;;;  -14  invalid encoder arguments or insufficient destination buffer capacity (dst left completely untouched)
+;;; Flags (0..15): 1=REQUIRE-TAG, 2=ALLOW-DETACHED, 4=VALIDATE-CWT, 8=ALLOW-CRIT.
+;;; Meta `!i64-vec` layout (length >= 14):
+;;;   [0]=rc, [1]=kind (18/17), [2]=tagged (1/0), [3]=alg, [4]=prot-off, [5]=prot-len,
+;;;   [6]=unprot-off, [7]=unprot-len, [8]=pay-off, [9]=pay-len, [10]=sig-off, [11]=sig-len,
+;;;   [12]=kid-off, [13]=kid-len.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module cose_checked
+  (export cose-meta-new cose-meta-rc cose-alg-bit cose-alg-sig-len-ok?
+          cose-validate-sign1-into cose-validate-sign1 cose-sign1-valid?
+          cose-validate-mac0-into cose-validate-mac0 cose-mac0-valid?
+          cose-encode-sig-structure-size cose-encode-sig-structure-into
+          cose-encode-mac-structure-size cose-encode-mac-structure-into
+          cose-encode-sign1-size cose-encode-sign1-into)
+
+  ;; ==========================================================================
+  ;; 1. Overflow-Free Spans, Safe Buffer/Meta Access, Flags & Algorithm Policy
+  ;; ==========================================================================
+
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 14-slot `!i64-vec` metadata buffer for `cose-validate-*-into`.
+  (def cose-meta-new () -> !i64-vec
+    (i64-vec-make 14 -1))
+
+  ;; Read return code / consumed byte count from `meta[0]` without consuming `meta` (`-1` if `< 14` slots).
+  (def cose-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0)))
+
+  (def- meta-write-lo ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                       (s4 i64) (s5 i64) (s6 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 14)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2)
+              3 s3)
+            4 s4)
+          5 s5)
+        6 s6)))
+
+  (def- meta-write-hi ((meta !i64-vec) (s7 i64) (s8 i64) (s9 i64) (s10 i64)
+                       (s11 i64) (s12 i64) (s13 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 14)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64 (put-i64 (put-i64 meta 7 s7) 8 s8) 9 s9)
+              10 s10)
+            11 s11)
+          12 s12)
+        13 s13)))
+
+  ;; Store exact failure code in slot 0 and clear slots 1..13 to -1 so stale metadata never leaks.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Map IANA COSE algorithm integer to its allowlist bit (1..512), or 0 if unsupported.
+  ;; -7=ES256(1), -35=ES384(2), -36=ES512(4), -8=EdDSA(8), -37=PS256(16), -38=PS384(32),
+  ;; -39=PS512(64), 5=HMAC256(128), 6=HMAC384(256), 7=HMAC512(512).
+  (def cose-alg-bit ((alg i64)) -> i64
+    (case alg
+      (-7 1)
+      (-35 2)
+      (-36 4)
+      (-8 8)
+      (-37 16)
+      (-38 32)
+      (-39 64)
+      (5 128)
+      (6 256)
+      (7 512)
+      (else 0)))
+
+  (def- alg-to-idx ((alg i64)) -> i64
+    (case alg
+      (-7 0) (-35 1) (-36 2) (-8 3) (-37 4) (-38 5) (-39 6) (5 7) (6 8) (7 9) (else 10)))
+
+  (def- idx-to-alg ((idx i64)) -> i64
+    (case idx
+      (0 -7) (1 -35) (2 -36) (3 -8) (4 -37) (5 -38) (6 -39) (7 5) (8 6) (9 7) (else 0)))
+
+  ;; True iff `alg` is supported, matches `kind` (18=Sign1 sig alg, 17=Mac0 MAC alg), and is enabled in `alg-mask`.
+  (def- alg-allowed? ((kind i64) (alg-mask i64) (alg i64)) -> bool
+    (let ((bit (cose-alg-bit alg)))
+      (cond
+        ((<= bit 0) nil)
+        ((and (= kind 18) (> bit 64)) nil)
+        ((and (= kind 17) (< bit 128)) nil)
+        (t (= (mod (/ alg-mask bit) 2) 1)))))
+
+  ;; True iff `slen` matches the exact required signature or MAC tag byte length for IANA COSE `alg`.
+  (def cose-alg-sig-len-ok? ((alg i64) (slen i64)) -> bool
+    (case alg
+      (-7 (= slen 64))
+      (-35 (= slen 96))
+      (-36 (= slen 132))
+      (-8 (= slen 64))
+      (-37 (and (>= slen 256) (<= slen 512)))
+      (-38 (and (>= slen 256) (<= slen 512)))
+      (-39 (and (>= slen 256) (<= slen 512)))
+      (5 (= slen 32))
+      (6 (= slen 48))
+      (7 (= slen 64))
+      (else nil)))
+
+  ;; ==========================================================================
+  ;; 2. Strict RFC 3629 UTF-8, Bytewise Ordering & RFC 8949 Deterministic CBOR
+  ;; ==========================================================================
+
+  (def- read-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  (def- read-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+          (* (get-u8 buf (+ p 2)) 256))
+       (get-u8 buf (+ p 3))))
+
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224) (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  (def- utf8-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  (def- utf8-valid? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (cond
+      ((< p 0) nil)
+      ((< end p) nil)
+      ((> end (u8-vec-len buf)) nil)
+      (t (utf8-loop buf p end (- end p)))))
+
+  (def- printable-ascii-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (and (>= b 32) (<= b 126))
+           (printable-ascii-loop buf (+ i 1) end (- rem 1))
+           nil)))))
+
+  ;; Three-way bytewise lexicographical comparison: -1 if a < b, 0 if a == b, 1 if a > b.
+  (def- bytes-cmp-loop ((buf &u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= s1 e1) (if (< s2 e2) -1 0))
+      ((>= s2 e2) 1)
+      ((<= rem 0) 0)
+      (t
+       (let ((b1 (get-u8 buf s1)) (b2 (get-u8 buf s2)))
+         (cond
+           ((< b1 b2) -1)
+           ((> b1 b2) 1)
+           (t (bytes-cmp-loop buf (+ s1 1) e1 (+ s2 1) e2 (- rem 1))))))))
+
+  (def- bytes-cmp ((buf &u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64)) -> i64
+    (let ((l1 (- e1 s1)) (l2 (- e2 s2)))
+      (cond
+        ((< l1 0) 0)
+        ((< l2 0) 0)
+        (t (bytes-cmp-loop buf s1 e1 s2 e2 (if (< l1 l2) l1 l2))))))
+
+  (def- bytes-lt? ((buf &u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64)) -> bool
+    (= (bytes-cmp buf s1 e1 s2 e2) -1))
+
+  (def- pow2-small ((k i64)) -> i64
+    (case k
+      (0 1) (1 2) (2 4) (3 8) (4 16) (5 32) (6 64) (7 128) (8 256) (9 512) (10 1024)
+      (11 2048) (12 4096) (13 8192) (14 16384) (15 32768) (16 65536) (17 131072) (18 262144)
+      (19 524288) (20 1048576) (21 2097152) (22 4194304) (23 8388608) (else 16777216)))
+
+  ;; RFC 8949 s4.2.1 canonical shortest IEEE 754 float check for MT 7 AI 25/26/27.
+  (def- float-canon? ((ai i64) (hi i64) (lo i64)) -> bool
+    (cond
+      ((= ai 25) (and (= hi 0) (>= lo 0) (<= lo 65535) (or (<= (mod lo 32768) 31744) (= lo 32256))))
+      ((= ai 26)
+       (if (or (not (= hi 0)) (< lo 0) (> lo 4294967295))
+         nil
+         (let ((e (mod (/ lo 8388608) 256)) (m (mod lo 8388608)))
+           (cond
+             ((= e 255) nil)
+             ((= e 0) (> m 0))
+             ((and (>= e 113) (<= e 142)) (not (= (mod m 8192) 0)))
+             ((and (>= e 103) (<= e 112))
+              (let ((d (pow2-small (- 126 e))))
+                (if (> d 0) (not (= (mod m d) 0)) nil)))
+             (t t)))))
+      ((= ai 27)
+       (if (or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295))
+         nil
+         (let ((e (mod (/ hi 1048576) 2048)) (fhi (mod hi 1048576)))
+           (cond
+             ((= e 2047) nil)
+             ((= e 0) (or (> fhi 0) (> lo 0)))
+             ((and (>= e 897) (<= e 1150)) (not (= (mod lo 536870912) 0)))
+             ((= e 896) (not (= (mod lo 1073741824) 0)))
+             ((= e 895) (not (= (mod lo 2147483648) 0)))
+             ((and (>= e 874) (<= e 894))
+              (let ((d (pow2-small (- 894 e))))
+                (or (not (= lo 0)) (if (> d 0) (not (= (mod fhi d) 0)) nil))))
+             (t t)))))
+      (t nil)))
+
+  ;; Validate one deterministic RFC 8949 CBOR head at `buf[pos..end)`; returns `next-pos >= 0` or `-2`.
+  (def- cbor-head-next ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (< end 0) (> end (u8-vec-len buf)) (>= pos end))
+      -2
+      (let* ((ib (get-u8 buf pos))
+             (mt (/ ib 32))
+             (ai (mod ib 32))
+             (rem (- end pos)))
+        (cond
+          ((<= ai 23) (+ pos 1))
+          ((= ai 24)
+           (if (< rem 2) -2
+             (let ((v (get-u8 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) (< v 32)) -2)
+                 ((and (not (= mt 7)) (< v 24)) -2)
+                 (t (+ pos 2))))))
+          ((= ai 25)
+           (if (< rem 3) -2
+             (let ((v (read-be16 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) (not (float-canon? 25 0 v))) -2)
+                 ((and (not (= mt 7)) (< v 256)) -2)
+                 (t (+ pos 3))))))
+          ((= ai 26)
+           (if (< rem 5) -2
+             (let ((v (read-be32 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) (not (float-canon? 26 0 v))) -2)
+                 ((and (not (= mt 7)) (< v 65536)) -2)
+                 (t (+ pos 5))))))
+          ((= ai 27)
+           (if (< rem 9) -2
+             (let ((hi (read-be32 buf (+ pos 1))) (lo (read-be32 buf (+ pos 5))))
+               (cond
+                 ((and (= mt 7) (not (float-canon? 27 hi lo))) -2)
+                 ((and (not (= mt 7)) (= hi 0)) -2)
+                 (t (+ pos 9))))))
+          (t -2)))))
+
+  (def- cbor-mt ((buf &u8-vec) (pos i64)) -> i64 (/ (get-u8 buf pos) 32))
+  (def- cbor-ai ((buf &u8-vec) (pos i64)) -> i64 (mod (get-u8 buf pos) 32))
+
+  (def- cbor-arg-hi ((buf &u8-vec) (pos i64)) -> i64
+    (if (= (cbor-ai buf pos) 27) (read-be32 buf (+ pos 1)) 0))
+
+  (def- cbor-arg-lo ((buf &u8-vec) (pos i64)) -> i64
+    (let ((ai (cbor-ai buf pos)))
+      (cond
+        ((<= ai 23) ai)
+        ((= ai 24) (get-u8 buf (+ pos 1)))
+        ((= ai 25) (read-be16 buf (+ pos 1)))
+        ((= ai 26) (read-be32 buf (+ pos 1)))
+        (t (read-be32 buf (+ pos 5))))))
+
+  ;; ==========================================================================
+  ;; 3. Zero-Alloc Bounded-Depth Deterministic CBOR Item Validator (depth <= 5)
+  ;; ==========================================================================
+  ;; Packed frame stride S = 16777218 (supports up to 16 MiB spans inside 61-bit fixnum):
+  ;;   st = ((rem * S) + (cks + 1)) * 4 + kind   (kind: 0=ARR, 1=MAP_KEY, 2=MAP_VAL, 3=TAG)
+  ;;   pk = (pks + 1) * S + (pke + 1)            (prev key relative span; -1 encodes as 0)
+
+  (def- pack-st ((rem i64) (cks i64) (kind i64)) -> i64
+    (+ (* (+ (* rem 16777218) (+ cks 1)) 4) kind))
+
+  (def- st-kind ((st i64)) -> i64 (mod st 4))
+  (def- st-cks ((st i64)) -> i64 (- (mod (/ st 4) 16777218) 1))
+  (def- st-rem ((st i64)) -> i64 (/ (/ st 4) 16777218))
+
+  (def- pack-pk ((pks i64) (pke i64)) -> i64
+    (+ (* (+ pks 1) 16777218) (+ pke 1)))
+
+  (def- pk-ks ((pk i64)) -> i64 (- (/ pk 16777218) 1))
+  (def- pk-ke ((pk i64)) -> i64 (- (mod pk 16777218) 1))
+
+  ;; Non-recursive leaf/empty-container scanner at `buf[pos..end)`:
+  ;; returns `next-pos >= 0` for leaf/empty container, `-1` if non-empty container push needed, `-2` on error.
+  (def- cbor-det-leaf-end ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (let ((npos (cbor-head-next buf pos end)))
+      (if (< npos 0)
+        -2
+        (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+          (cond
+            ((or (= mt 0) (= mt 1) (= mt 7)) npos)
+            ((or (= mt 2) (= mt 3))
+             (cond
+               ((or (> hi 0) (< lo 0) (> lo (- end npos))) -2)
+               ((and (= mt 3) (not (utf8-valid? buf npos (+ npos lo)))) -2)
+               (t (+ npos lo))))
+            ((= mt 4)
+             (cond
+               ((or (> hi 0) (< lo 0) (> lo (- end npos))) -2)
+               ((= lo 0) npos)
+               (t -1)))
+            ((= mt 5)
+             (cond
+               ((or (> hi 0) (< lo 0) (> lo (/ (- end npos) 2))) -2)
+               ((= lo 0) npos)
+               (t -1)))
+            ((= mt 6) -1)
+            (t -2))))))
+
+  ;; Compute pushed frame `(st)` for non-empty container/tag at `buf[pos..end)` with head end `npos`.
+  (def- cbor-det-push-st ((buf &u8-vec) (base i64) (pos i64) (npos i64)) -> i64
+    (let ((mt (cbor-mt buf pos)) (lo (cbor-arg-lo buf pos)))
+      (cond
+        ((= mt 4) (pack-st lo -1 0))
+        ((= mt 5) (pack-st lo (- npos base) 1))
+        (t (pack-st 1 -1 3)))))
+
+  ;; Compute pushed frame `(pk)` for non-empty container/tag at `buf[pos..end)`.
+  (def- cbor-det-push-pk ((buf &u8-vec) (pos i64)) -> i64
+    (if (= (cbor-mt buf pos) 5) (pack-pk -1 -1) 0))
+
+  ;; Strictly self-tail-recursive zero-alloc deterministic CBOR validator for one item in `buf[base..end)`.
+  ;; `mode == 0`: read item at `pos`; `mode == 1`: item completed at `pos`, advance/pop top frame.
+  (def- cbor-det-loop ((buf &u8-vec) (base i64) (pos i64) (end i64) (mode i64) (d i64)
+                       (s0 i64) (p0 i64) (s1 i64) (p1 i64) (s2 i64) (p2 i64)
+                       (s3 i64) (p3 i64) (s4 i64) (p4 i64) (fuel i64)) -> i64
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond
+      ((<= fuel 0) -2)
+      ((= mode 1)
+       (if (= d 0)
+         pos
+         (let ((kind (st-kind s0))
+               (rem (st-rem s0)))
+           (cond
+             ((or (= kind 3) (and (not (= kind 1)) (<= rem 1)))
+              (cbor-det-loop buf base pos end 1 (- d 1) s1 p1 s2 p2 s3 p3 s4 p4 0 0 (- fuel 1)))
+             ((and (= kind 1) (>= (pk-ks p0) 0)
+                   (not (bytes-lt? buf (+ base (pk-ks p0)) (+ base (pk-ke p0)) (+ base (st-cks s0)) pos)))
+              -2)
+             (t
+              (let ((ns0
+                     (cond
+                       ((= kind 1) (pack-st rem -1 2))
+                       ((= kind 0) (pack-st (- rem 1) -1 0))
+                       (t (pack-st (- rem 1) (- pos base) 1))))
+                    (np0 (if (= kind 1) (pack-pk (st-cks s0) (- pos base)) p0)))
+                (cbor-det-loop buf base pos end 0 d ns0 np0 s1 p1 s2 p2 s3 p3 s4 p4 (- fuel 1))))))))
+      (t
+       (let ((le (cbor-det-leaf-end buf pos end)))
+         (cond
+           ((= le -2) -2)
+           ((>= le 0)
+            (if (= d 0) le
+              (cbor-det-loop buf base le end 1 d s0 p0 s1 p1 s2 p2 s3 p3 s4 p4 (- fuel 1))))
+           ((>= d 5) -2)
+           (t
+            (let ((npos (cbor-head-next buf pos end)))
+              (cbor-det-loop buf base npos end 0 (+ d 1)
+                             (cbor-det-push-st buf base pos npos) (cbor-det-push-pk buf pos)
+                             s0 p0 s1 p1 s2 p2 s3 p3 (- fuel 1)))))))))
+
+  ;; Validate and skip one deterministic RFC 8949 CBOR item at `buf[pos..end)`; returns `next-pos >= 0` or `-2`.
+  (def- cbor-skip-det-item ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((< pos 0) -2)
+      ((>= pos end) -2)
+      ((> end (u8-vec-len buf)) -2)
+      ((> (- end pos) 16777216) -2)
+      (t (cbor-det-loop buf pos pos end 0 0 0 0 0 0 0 0 0 0 0 0 (+ (* (- end pos) 3) 2)))))
+
+  ;; ==========================================================================
+  ;; 4. Pure Read-Only COSE Header Validators, Linear-Time Shadowing & CWT Map
+  ;; ==========================================================================
+
+  ;; Decode a COSE header map key (int MT 0/1 or valid UTF-8 tstr MT 3) at `buf[pos..end)`.
+  (def- parse-hdr-key-end ((buf &u8-vec) (pos i64) (end i64) (trunc-err i64) (bad-err i64)) -> i64
+    (let ((npos (cbor-head-next buf pos end)))
+      (if (< npos 0)
+        trunc-err
+        (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+          (cond
+            ((or (= mt 0) (= mt 1)) npos)
+            ((= mt 3)
+             (cond
+               ((or (> hi 0) (< lo 0) (> lo (- end npos))) trunc-err)
+               ((not (utf8-valid? buf npos (+ npos lo))) trunc-err)
+               (t (+ npos lo))))
+            (t bad-err))))))
+
+  (def- hdr-known-label ((buf &u8-vec) (pos i64)) -> i64
+    (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+      (if (and (= mt 0) (= hi 0) (>= lo 1) (<= lo 4)) lo 0)))
+
+  (def- crit-label-bit ((lo i64)) -> i64
+    (case lo (1 1) (3 2) (4 4) (else 0)))
+
+  (def- crit-bit-set? ((mask i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod mask 2) 1))
+      (2 (= (mod (/ mask 2) 2) 1))
+      (4 (= (mod (/ mask 4) 2) 1))
+      (else nil)))
+
+  ;; One non-recursive step of `crit` array validation returning packed `npos * 8 + mask'` or `-11`.
+  (def- crit-elem-step ((buf &u8-vec) (pos i64) (end i64) (mask i64)) -> i64
+    (let ((npos (cbor-head-next buf pos end)))
+      (if (< npos 0)
+        -11
+        (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+          (if (or (not (= mt 0)) (not (= hi 0)))
+            -11
+            (let ((bit (crit-label-bit lo)))
+              (if (or (= bit 0) (crit-bit-set? mask bit))
+                -11
+                (+ (* npos 8) (+ mask bit)))))))))
+
+  ;; Validate `crit` (label 2) array: non-empty array of unique integer labels in `{1, 3, 4}`.
+  ;; Returns packed `next-pos * 8 + crit-mask` (`>= 0`) or `-11`.
+  (def- crit-elems-loop ((buf &u8-vec) (pos i64) (end i64) (rem i64) (mask i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (+ (* pos 8) mask)
+      (let ((st (crit-elem-step buf pos end mask)))
+        (if (< st 0) -11 (crit-elems-loop buf (/ st 8) end (- rem 1) (mod st 8))))))
+
+  (def- validate-crit-val ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (let ((npos (cbor-head-next buf pos end)))
+      (if (< npos 0)
+        -11
+        (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+          (cond
+            ((not (= mt 4)) -11)
+            ((> hi 0) -11)
+            ((< lo 1) -11)
+            ((> lo 3) -11)
+            ((> lo (- end npos)) -11)
+            (t (crit-elems-loop buf npos end lo 0)))))))
+
+  ;; Validate `content type` (label 3): `uint` (MT 0) or non-empty printable ASCII `tstr` (MT 3).
+  (def- validate-ctype-val ((buf &u8-vec) (pos i64) (end i64) (cbor-err i64)) -> i64
+    (let ((npos (cbor-head-next buf pos end)))
+      (if (< npos 0)
+        cbor-err
+        (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+          (cond
+            ((= mt 0) npos)
+            ((= mt 3)
+             (cond
+               ((> hi 0) cbor-err)
+               ((< lo 0) cbor-err)
+               ((> lo (- end npos)) cbor-err)
+               ((= lo 0) -13)
+               ((not (printable-ascii-loop buf npos (+ npos lo) lo)) -13)
+               (t (+ npos lo))))
+            (t -13))))))
+
+  ;; Validate `kid` (label 4): non-empty `bstr` (MT 2) with length `1..64`; returns content start or error.
+  (def- validate-kid-val ((buf &u8-vec) (pos i64) (end i64) (cbor-err i64)) -> i64
+    (let ((npos (cbor-head-next buf pos end)))
+      (if (< npos 0)
+        cbor-err
+        (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+          (cond
+            ((not (= mt 2)) -13)
+            ((or (> hi 0) (< lo 0) (> lo (- end npos))) cbor-err)
+            ((or (< lo 1) (> lo 64)) -13)
+            (t npos))))))
+
+  (def- crit-subset? ((crit-mask i64) (seen-mask i64)) -> bool
+    (and (or (= (mod crit-mask 2) 0) (= (mod seen-mask 2) 1))
+         (or (= (mod (/ crit-mask 2) 2) 0) (= (mod (/ seen-mask 2) 2) 1))
+         (or (= (mod (/ crit-mask 4) 2) 0) (= (mod (/ seen-mask 4) 2) 1))))
+
+  (def- decode-alg-int ((buf &u8-vec) (pos i64)) -> i64
+    (let ((mt (cbor-mt buf pos)) (hi (cbor-arg-hi buf pos)) (lo (cbor-arg-lo buf pos)))
+      (cond
+        ((or (> hi 0) (> lo 1000000)) 0)
+        ((= mt 0) lo)
+        (t (- -1 lo)))))
+
+  ;; Pack validated protected-header summary into one non-negative 61-bit `i64`:
+  ;;   `(((kid-rel + 1) * 66 + (kid-len + 1)) * 8 + seen) * 16 + alg-idx` (`<= 1.42e11 << 2^60`).
+  (def- pack-prot-res ((kid-rel i64) (kid-len i64) (seen i64) (alg-idx i64)) -> i64
+    (+ (* (+ (* (+ (* (+ kid-rel 1) 66) (+ kid-len 1)) 8) seen) 16) alg-idx))
+
+  (def- prot-res-alg ((pr i64)) -> i64 (idx-to-alg (mod pr 16)))
+  (def- prot-res-seen ((pr i64)) -> i64 (mod (/ pr 16) 8))
+  (def- prot-res-kid-len ((pr i64)) -> i64 (- (mod (/ pr 128) 66) 1))
+  (def- prot-res-kid-rel ((pr i64)) -> i64 (- (/ (/ pr 128) 66) 1))
+
+  ;; Non-recursive final check after protected header map loop completes.
+  (def- parse-prot-finish ((pos i64) (end i64) (kind i64) (alg-mask i64) (seen i64)
+                           (cmask i64) (aidx i64) (krel i64) (klen i64)) -> i64
+    (cond
+      ((not (= pos end)) -5)
+      ((= (mod seen 2) 0) -8)
+      ((not (crit-subset? cmask seen)) -11)
+      ((not (alg-allowed? kind alg-mask (idx-to-alg aidx))) -9)
+      (t (pack-prot-res krel klen seen aidx))))
+
+  ;; Pack one protected-header step result into 42 bits (`>= 0`):
+  ;; `((((npos-rel * 65 + kstep) * 8 + cmask) * 8 + seen) * 16 + aidx)`.
+  (def- pack-pstep ((npos-rel i64) (kstep i64) (cmask i64) (seen i64) (aidx i64)) -> i64
+    (+ (* (+ (* (+ (* (+ (* npos-rel 65) kstep) 8) cmask) 8) seen) 16) aidx))
+
+  ;; Non-recursive single step of protected header map validation; returns packed `pstep >= 0` or exact error.
+  (def- parse-prot-step ((buf &u8-vec) (off i64) (pos i64) (end i64) (pks i64) (pke i64)
+                         (flags i64) (seen i64) (cmask i64) (aidx i64)) -> i64
+    (let ((ke (parse-hdr-key-end buf pos end -5 -5)))
+      (cond
+        ((< ke 0) -5)
+        ((and (>= pks 0) (not (bytes-lt? buf pks pke pos ke))) -5)
+        (t
+         (let ((lbl (hdr-known-label buf pos)))
+           (cond
+             ((= lbl 1)
+              (let ((vn (cbor-head-next buf ke end)))
+                (if (< vn 0)
+                  -5
+                  (let ((vmt (cbor-mt buf ke)))
+                    (if (and (not (= vmt 0)) (not (= vmt 1)))
+                      -8
+                      (pack-pstep (- vn off) 0 cmask (+ seen 1) (alg-to-idx (decode-alg-int buf ke))))))))
+             ((= lbl 2)
+              (if (not (flag-set? flags 8))
+                -11
+                (let ((cr (validate-crit-val buf ke end)))
+                  (if (< cr 0) -11 (pack-pstep (- (/ cr 8) off) 0 (mod cr 8) seen aidx)))))
+             ((= lbl 3)
+              (let ((vn (validate-ctype-val buf ke end -5)))
+                (if (< vn 0) vn (pack-pstep (- vn off) 0 cmask (+ seen 2) aidx))))
+             ((= lbl 4)
+              (let ((vp (validate-kid-val buf ke end -5)))
+                (if (< vp 0)
+                  vp
+                  (let ((kl (cbor-arg-lo buf ke)))
+                    (pack-pstep (- (+ vp kl) off) kl cmask (+ seen 4) aidx)))))
+             (t
+              (let ((vn (cbor-skip-det-item buf ke end)))
+                (if (< vn 0) -5 (pack-pstep (- vn off) 0 cmask seen aidx))))))))))
+
+  ;; Pure read-only protected header map walker returning packed `prot-res >= 0` or exact error `-5,-8,-9,-11,-13`.
+  (def- parse-prot-loop ((buf &u8-vec) (off i64) (pos i64) (end i64) (rem i64) (pks i64) (pke i64)
+                         (flags i64) (kind i64) (alg-mask i64) (seen i64) (cmask i64)
+                         (aidx i64) (krel i64) (klen i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (parse-prot-finish pos end kind alg-mask seen cmask aidx krel klen)
+      (let ((st (parse-prot-step buf off pos end pks pke flags seen cmask aidx)))
+        (if (< st 0)
+          st
+          (let* ((naidx (mod st 16))
+                 (q1 (/ st 16))
+                 (nseen (mod q1 8))
+                 (q2 (/ q1 8))
+                 (ncmask (mod q2 8))
+                 (q3 (/ q2 8))
+                 (kstep (mod q3 65))
+                 (nrel (/ q3 65))
+                 (nkrel (if (> kstep 0) (- nrel kstep) krel))
+                 (nklen (if (> kstep 0) kstep klen))
+                 (ke (parse-hdr-key-end buf pos end -5 -5)))
+            (parse-prot-loop buf off (+ off nrel) end (- rem 1) pos ke flags kind alg-mask
+                             nseen ncmask naidx nkrel nklen))))))
+
+  ;; Pure read-only protected bucket validator returning packed `prot-res >= 0` or exact error.
+  (def- validate-prot-bucket ((buf &u8-vec) (off i64) (prot-off i64) (prot-len i64)
+                              (flags i64) (kind i64) (alg-mask i64)) -> i64
+    (if (<= prot-len 0)
+      -5
+      (let* ((prot-end (+ prot-off prot-len))
+             (mpos (cbor-head-next buf prot-off prot-end)))
+        (if (< mpos 0)
+          -5
+          (let ((mt (cbor-mt buf prot-off)) (hi (cbor-arg-hi buf prot-off)) (lo (cbor-arg-lo buf prot-off)))
+            (cond
+              ((not (= mt 5)) -5)
+              ((> hi 0) -5)
+              ((<= lo 0) -5)
+              ((> lo (/ (- prot-end mpos) 2)) -5)
+              (t (parse-prot-loop buf off mpos prot-end lo -1 -1 flags kind alg-mask 0 0 10 -1 -1))))))))
+
+  ;; O(|prot| + |unprot|) two-pointer merge scan proving zero label collisions across ALL int & tstr labels.
+  (def- headers-disjoint-loop ((buf &u8-vec) (pp i64) (pend i64) (prem i64)
+                               (up i64) (uend i64) (urem i64) (fuel i64)) -> bool
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond
+      ((or (<= prem 0) (<= urem 0)) t)
+      ((<= fuel 0) nil)
+      (t
+       (let ((pke (parse-hdr-key-end buf pp pend -5 -5))
+             (uke (parse-hdr-key-end buf up uend -6 -6)))
+         (if (or (< pke 0) (< uke 0))
+           nil
+           (let ((cmp (bytes-cmp buf pp pke up uke)))
+             (cond
+               ((= cmp 0) nil)
+               ((< cmp 0)
+                (let ((pn (cbor-skip-det-item buf pke pend)))
+                  (if (< pn 0) nil
+                    (headers-disjoint-loop buf pn pend (- prem 1) up uend urem (- fuel 1)))))
+               (t
+                (let ((un (cbor-skip-det-item buf uke uend)))
+                  (if (< un 0) nil
+                    (headers-disjoint-loop buf pp pend prem un uend (- urem 1) (- fuel 1))))))))))))
+
+  ;; Pack validated unprotected-header summary into one non-negative 61-bit `i64`:
+  ;;   `((uend-rel * 16777218) + (ukid-rel + 1)) * 66 + (ukid-len + 1)` (`<= 1.86e16 << 2^60`).
+  (def- pack-unprot-res ((uend-rel i64) (ukrel i64) (uklen i64)) -> i64
+    (+ (* (+ (* uend-rel 16777218) (+ ukrel 1)) 66) (+ uklen 1)))
+
+  (def- unprot-res-kid-len ((ur i64)) -> i64 (- (mod ur 66) 1))
+  (def- unprot-res-kid-rel ((ur i64)) -> i64 (- (mod (/ ur 66) 16777218) 1))
+  (def- unprot-res-end-rel ((ur i64)) -> i64 (/ (/ ur 66) 16777218))
+
+  ;; Non-recursive single step of unprotected header map validation; returns packed `unprot-res >= 0` or error.
+  (def- parse-unprot-step ((buf &u8-vec) (off i64) (pos i64) (end i64) (pks i64) (pke i64)
+                           (prot-seen i64) (krel i64) (klen i64)) -> i64
+    (let ((ke (parse-hdr-key-end buf pos end -2 -6)))
+      (cond
+        ((< ke 0) ke)
+        ((and (>= pks 0) (not (bytes-lt? buf pks pke pos ke))) -6)
+        (t
+         (let ((lbl (hdr-known-label buf pos)))
+           (cond
+             ((= lbl 1) -7)
+             ((= lbl 2) -11)
+             ((= lbl 3)
+              (if (= (mod (/ prot-seen 2) 2) 1)
+                -7
+                (let ((vn (validate-ctype-val buf ke end -2)))
+                  (if (< vn 0) vn (pack-unprot-res (- vn off) krel klen)))))
+             ((= lbl 4)
+              (if (= (mod (/ prot-seen 4) 2) 1)
+                -7
+                (let ((vp (validate-kid-val buf ke end -2)))
+                  (if (< vp 0)
+                    vp
+                    (let ((kl (cbor-arg-lo buf ke)))
+                      (pack-unprot-res (- (+ vp kl) off) (- vp off) kl))))))
+             ((>= ke end) -2)
+             (t
+              (let ((vn (cbor-skip-det-item buf ke end)))
+                (if (< vn 0) -6 (pack-unprot-res (- vn off) krel klen))))))))))
+
+  ;; Pure read-only unprotected header map walker returning packed `unprot-res >= 0` or exact error.
+  (def- parse-unprot-loop ((buf &u8-vec) (off i64) (pos i64) (end i64) (rem i64) (pks i64) (pke i64)
+                           (prot-seen i64) (krel i64) (klen i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (pack-unprot-res (- pos off) krel klen)
+      (let ((st (parse-unprot-step buf off pos end pks pke prot-seen krel klen)))
+        (if (< st 0)
+          st
+          (let ((ke (parse-hdr-key-end buf pos end -2 -6)))
+            (parse-unprot-loop buf off (+ off (unprot-res-end-rel st)) end (- rem 1) pos ke prot-seen
+                               (unprot-res-kid-rel st) (unprot-res-kid-len st)))))))
+
+  ;; Pure read-only unprotected bucket validator + linear-time shadowing check.
+  (def- validate-unprot-bucket ((buf &u8-vec) (off i64) (upos i64) (end i64) (prot-body i64)
+                                (prot-end i64) (prot-cnt i64) (prot-seen i64)) -> i64
+    (let ((ubody (cbor-head-next buf upos end)))
+      (if (< ubody 0)
+        -2
+        (let ((mt (cbor-mt buf upos)) (hi (cbor-arg-hi buf upos)) (lo (cbor-arg-lo buf upos)))
+          (cond
+            ((not (= mt 5)) -6)
+            ((> hi 0) -2)
+            ((< lo 0) -2)
+            ((> lo (/ (- end ubody) 2)) -2)
+            (t
+             (let ((ur (parse-unprot-loop buf off ubody end lo -1 -1 prot-seen -1 -1)))
+               (if (< ur 0)
+                 ur
+                 (let ((uend (+ off (unprot-res-end-rel ur))))
+                   (if (and (> lo 0) (>= prot-cnt 0)
+                            (not (headers-disjoint-loop buf prot-body prot-end prot-cnt
+                                                        ubody uend lo (+ (+ prot-cnt lo) 1))))
+                     -7
+                     ur))))))))))
+
+  ;; Validate RFC 8392 CWT Claims Set CBOR map at `buf[pos..end)` (int keys, canonical bytewise order, no duplicates).
+  (def- cwt-map-loop ((buf &u8-vec) (pos i64) (end i64) (rem i64) (pks i64) (pke i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (if (= pos end) 0 -10)
+      (let ((ke (cbor-head-next buf pos end)))
+        (if (< ke 0)
+          -10
+          (let ((kmt (cbor-mt buf pos)))
+            (cond
+              ((and (not (= kmt 0)) (not (= kmt 1))) -10)
+              ((and (>= pks 0) (not (bytes-lt? buf pks pke pos ke))) -10)
+              (t
+               (let ((ve (cbor-skip-det-item buf ke end)))
+                 (if (< ve 0)
+                   -10
+                   (cwt-map-loop buf ve end (- rem 1) pos ke))))))))))
+
+  (def- validate-cwt-payload ((buf &u8-vec) (pay-off i64) (pay-len i64)) -> i64
+    (if (<= pay-len 0)
+      -10
+      (let* ((pay-end (+ pay-off pay-len))
+             (mpos (cbor-head-next buf pay-off pay-end)))
+        (if (< mpos 0)
+          -10
+          (let ((mt (cbor-mt buf pay-off)) (hi (cbor-arg-hi buf pay-off)) (lo (cbor-arg-lo buf pay-off)))
+            (cond
+              ((not (= mt 5)) -10)
+              ((> hi 0) -10)
+              ((< lo 0) -10)
+              ((> lo (/ (- pay-end mpos) 2)) -10)
+              (t (cwt-map-loop buf mpos pay-end lo -1 -1))))))))
+
+  ;; ==========================================================================
+  ;; 5. Core COSE_Sign1 (18) & COSE_Mac0 (17) Zero-Alloc Validators
+  ;; ==========================================================================
+
+  ;; Validate elements 2 (payload) and 3 (signature/MAC tag) + trailing bytes, then write all 14 meta slots once.
+  (def- finish-pay-and-sig ((buf &u8-vec) (off i64) (pos i64) (end i64) (flags i64)
+                            (kind i64) (tagged i64) (alg i64) (prot-off i64) (prot-len i64)
+                            (unprot-off i64) (unprot-len i64) (kid-off i64) (kid-len i64)
+                            (max-payload i64) (meta !i64-vec)) -> !i64-vec
+    (let ((pnext (cbor-head-next buf pos end)))
+      (if (< pnext 0)
+        (meta-fail meta -2)
+        (let* ((pmt (cbor-mt buf pos))
+               (pai (cbor-ai buf pos))
+               (phi (cbor-arg-hi buf pos))
+               (plo (cbor-arg-lo buf pos))
+               (is-null (and (= pmt 7) (= pai 22))))
+          (cond
+            ((and is-null (not (flag-set? flags 2))) (meta-fail meta -10))
+            ((and (not is-null) (not (= pmt 2))) (meta-fail meta -10))
+            ((and (not is-null) (or (> phi 0) (< plo 0) (> plo (- end pnext)))) (meta-fail meta -2))
+            ((and (not is-null) (> plo max-payload)) (meta-fail meta -10))
+            ((and (not is-null) (flag-set? flags 4) (< (validate-cwt-payload buf pnext plo) 0))
+             (meta-fail meta -10))
+            (t
+             (let* ((pay-off (if is-null -1 pnext))
+                    (pay-len (if is-null 0 plo))
+                    (spos (if is-null pnext (+ pnext plo)))
+                    (snext (cbor-head-next buf spos end)))
+               (if (< snext 0)
+                 (meta-fail meta -2)
+                 (let ((smt (cbor-mt buf spos)) (shi (cbor-arg-hi buf spos)) (slo (cbor-arg-lo buf spos)))
+                   (cond
+                     ((not (= smt 2)) (meta-fail meta -12))
+                     ((or (> shi 0) (< slo 0) (> slo (- end snext))) (meta-fail meta -2))
+                     ((not (cose-alg-sig-len-ok? alg slo)) (meta-fail meta -12))
+                     ((not (= (+ snext slo) end)) (meta-fail meta -4))
+                     (t
+                      (meta-write-hi
+                        (meta-write-lo meta (- end off) kind tagged alg prot-off prot-len unprot-off)
+                        unprot-len pay-off pay-len snext slo kid-off kid-len))))))))))))
+
+  ;; Validate elements 0..3 starting right after the outer 4-element CBOR array header (single meta write at exit).
+  (def- validate-cose-body ((buf &u8-vec) (off i64) (pos i64) (end i64) (flags i64)
+                            (kind i64) (tagged i64) (alg-mask i64) (max-payload i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (let ((pnext (cbor-head-next buf pos end)))
+      (if (< pnext 0)
+        (meta-fail meta -2)
+        (let ((pmt (cbor-mt buf pos))
+              (phi (cbor-arg-hi buf pos))
+              (plo (cbor-arg-lo buf pos)))
+          (cond
+            ((not (= pmt 2)) (meta-fail meta -5))
+            ((or (> phi 0) (< plo 0) (> plo (- end pnext))) (meta-fail meta -2))
+            (t
+             (let ((pr (validate-prot-bucket buf off pnext plo flags kind alg-mask)))
+               (if (< pr 0)
+                 (meta-fail meta pr)
+                 (let* ((prot-end (+ pnext plo))
+                        (prot-body (cbor-head-next buf pnext prot-end))
+                        (prot-cnt (cbor-arg-lo buf pnext))
+                        (ur (validate-unprot-bucket buf off prot-end end prot-body prot-end
+                                                    prot-cnt (prot-res-seen pr))))
+                   (if (< ur 0)
+                     (meta-fail meta ur)
+                     (let* ((uend (+ off (unprot-res-end-rel ur)))
+                            (pk-rel (prot-res-kid-rel pr))
+                            (uk-rel (unprot-res-kid-rel ur))
+                            (kid-off
+                              (cond
+                                ((>= pk-rel 0) (+ off pk-rel))
+                                ((>= uk-rel 0) (+ off uk-rel))
+                                (t -1)))
+                            (kid-len (if (>= pk-rel 0) (prot-res-kid-len pr) (unprot-res-kid-len ur))))
+                       (finish-pay-and-sig buf off uend end flags kind tagged (prot-res-alg pr)
+                                           pnext plo prot-end (- uend prot-end) kid-off kid-len
+                                           max-payload meta))))))))))))
+
+  ;; Shared zero-alloc entry for `COSE_Sign1` (kind=18) and `COSE_Mac0` (kind=17).
+  (def- validate-cose-into ((buf &u8-vec) (off i64) (n i64) (flags i64) (alg-mask i64)
+                            (max-payload i64) (kind i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 14)
+       (if (>= (i64-vec-len meta) 1) (put-i64 meta 0 -1) meta))
+      ((or (not (check-span (u8-vec-len buf) off n))
+           (> n 16777216)
+           (< flags 0) (> flags 15)
+           (< alg-mask 1) (> alg-mask 1023)
+           (< max-payload 0) (> max-payload 16777216))
+       (meta-fail meta -1))
+      ((= n 0) (meta-fail meta -2))
+      (t
+       (let* ((end (+ off n))
+              (hnext (cbor-head-next buf off end)))
+         (if (< hnext 0)
+           (meta-fail meta -2)
+           (let ((mt (cbor-mt buf off))
+                 (hi (cbor-arg-hi buf off))
+                 (lo (cbor-arg-lo buf off)))
+             (cond
+               ((= mt 6)
+                (if (or (not (= hi 0)) (not (= lo kind)))
+                  (meta-fail meta -3)
+                  (let ((anext (cbor-head-next buf hnext end)))
+                    (cond
+                      ((< anext 0) (meta-fail meta -2))
+                      ((and (= (cbor-mt buf hnext) 4) (= (cbor-arg-hi buf hnext) 0)
+                            (= (cbor-arg-lo buf hnext) 4))
+                       (validate-cose-body buf off anext end flags kind 1 alg-mask max-payload meta))
+                      (t (meta-fail meta -3))))))
+               ((flag-set? flags 1) (meta-fail meta -3))
+               ((and (= mt 4) (= hi 0) (= lo 4))
+                (validate-cose-body buf off hnext end flags kind 0 alg-mask max-payload meta))
+               (t (meta-fail meta -3)))))))))
+
+  ;; Zero-alloc RFC 9052 COSE_Sign1 (tag 18) validator populating 14-slot reusable `meta`.
+  (def cose-validate-sign1-into ((buf &u8-vec) (off i64) (n i64) (flags i64) (alg-mask i64)
+                                 (max-payload i64) (meta !i64-vec)) -> !i64-vec
+    (validate-cose-into buf off n flags alg-mask max-payload 18 meta))
+
+  ;; Convenience COSE_Sign1 validator returning consumed byte length (`>= 0`) or exact error (`-1..-13`).
+  (def cose-validate-sign1 ((buf &u8-vec) (off i64) (n i64) (flags i64) (alg-mask i64)
+                            (max-payload i64)) -> i64
+    (cond
+      ((or (not (check-span (u8-vec-len buf) off n))
+           (> n 16777216)
+           (< flags 0) (> flags 15)
+           (< alg-mask 1) (> alg-mask 1023)
+           (< max-payload 0) (> max-payload 16777216))
+       -1)
+      ((= n 0) -2)
+      (t (cose-meta-rc (cose-validate-sign1-into buf off n flags alg-mask max-payload (cose-meta-new))))))
+
+  ;; Boolean convenience predicate returning true iff `buf[off..off+n)` is a strictly valid COSE_Sign1.
+  (def cose-sign1-valid? ((buf &u8-vec) (off i64) (n i64) (flags i64) (alg-mask i64)
+                          (max-payload i64)) -> bool
+    (>= (cose-validate-sign1 buf off n flags alg-mask max-payload) 0))
+
+  ;; Zero-alloc RFC 9052 COSE_Mac0 (tag 17) validator populating 14-slot reusable `meta`.
+  (def cose-validate-mac0-into ((buf &u8-vec) (off i64) (n i64) (flags i64) (alg-mask i64)
+                                (max-payload i64) (meta !i64-vec)) -> !i64-vec
+    (validate-cose-into buf off n flags alg-mask max-payload 17 meta))
+
+  ;; Convenience COSE_Mac0 validator returning consumed byte length (`>= 0`) or exact error (`-1..-13`).
+  (def cose-validate-mac0 ((buf &u8-vec) (off i64) (n i64) (flags i64) (alg-mask i64)
+                           (max-payload i64)) -> i64
+    (cond
+      ((or (not (check-span (u8-vec-len buf) off n))
+           (> n 16777216)
+           (< flags 0) (> flags 15)
+           (< alg-mask 1) (> alg-mask 1023)
+           (< max-payload 0) (> max-payload 16777216))
+       -1)
+      ((= n 0) -2)
+      (t (cose-meta-rc (cose-validate-mac0-into buf off n flags alg-mask max-payload (cose-meta-new))))))
+
+  ;; Boolean convenience predicate returning true iff `buf[off..off+n)` is a strictly valid COSE_Mac0.
+  (def cose-mac0-valid? ((buf &u8-vec) (off i64) (n i64) (flags i64) (alg-mask i64)
+                         (max-payload i64)) -> bool
+    (>= (cose-validate-mac0 buf off n flags alg-mask max-payload) 0))
+
+  ;; ==========================================================================
+  ;; 6. Canonical Checked Encoders (Sig_structure, MAC_structure, COSE_Sign1)
+  ;; ==========================================================================
+
+  (def- cbor-uint-head-size ((v i64)) -> i64
+    (cond
+      ((or (< v 0) (> v 16777216)) -14)
+      ((< v 24) 1)
+      ((< v 256) 2)
+      ((< v 65536) 3)
+      (t 5)))
+
+  (def- cbor-bstr-size ((slen i64)) -> i64
+    (let ((hs (cbor-uint-head-size slen)))
+      (if (< hs 0) -14 (+ hs slen))))
+
+  (def- write-be16 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let (((o0 !u8-vec) (put-u8 out wp (mod (/ v 256) 256))))
+      (put-u8 o0 (+ wp 1) (mod v 256))))
+
+  (def- write-be32 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let* (((o0 !u8-vec) (put-u8 out wp (mod (/ v 16777216) 256)))
+           ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ v 65536) 256)))
+           ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ v 256) 256))))
+      (put-u8 o2 (+ wp 3) (mod v 256))))
+
+  (def- write-cbor-head ((out !u8-vec) (wp i64) (mt i64) (v i64)) -> !u8-vec
+    (let ((base (* mt 32)))
+      (cond
+        ((< v 24) (put-u8 out wp (+ base v)))
+        ((< v 256) (put-u8 (put-u8 out wp (+ base 24)) (+ wp 1) v))
+        ((< v 65536) (write-be16 (put-u8 out wp (+ base 25)) (+ wp 1) v))
+        (t (write-be32 (put-u8 out wp (+ base 26)) (+ wp 1) v)))))
+
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  (def- write-cbor-bstr ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64)) -> !u8-vec
+    (if (< slen 0)
+      out
+      (let* ((hs (cbor-uint-head-size slen))
+             ((o0 !u8-vec) (write-cbor-head out wp 2 slen)))
+        (copy-u8-span o0 (+ wp hs) src sp slen))))
+
+  ;; Exact deterministic CBOR size of RFC 9052 s4.4 Sig_structure: ["Signature1", prot, aad, pay], or -14.
+  (def cose-encode-sig-structure-size ((prot-len i64) (aad-len i64) (pay-len i64)) -> i64
+    (let ((ps (cbor-bstr-size prot-len))
+          (as (cbor-bstr-size aad-len))
+          (ys (cbor-bstr-size pay-len)))
+      (if (or (< ps 0) (< as 0) (< ys 0)) -14 (+ 12 (+ (+ ps as) ys)))))
+
+  (def- write-sig1-prefix ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst wp 132) (+ wp 1) 106) (+ wp 2) 83) (+ wp 3) 105))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ wp 4) 103) (+ wp 5) 110) (+ wp 6) 97) (+ wp 7) 116)))
+      (put-u8 (put-u8 (put-u8 (put-u8 d1 (+ wp 8) 117) (+ wp 9) 114) (+ wp 10) 101) (+ wp 11) 49)))
+
+  ;; Zero-alloc deterministic RFC 9052 s4.4 Sig_structure encoder; leaves `dst` completely untouched on error.
+  (def cose-encode-sig-structure-into ((prot &u8-vec) (prot-off i64) (prot-len i64)
+                                       (aad &u8-vec) (aad-off i64) (aad-len i64)
+                                       (pay &u8-vec) (pay-off i64) (pay-len i64)
+                                       (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (cose-encode-sig-structure-size prot-len aad-len pay-len)))
+      (if (or (< total 0)
+              (not (check-span (u8-vec-len prot) prot-off prot-len))
+              (not (check-span (u8-vec-len aad) aad-off aad-len))
+              (not (check-span (u8-vec-len pay) pay-off pay-len))
+              (not (check-span (u8-vec-len dst) dst-off total)))
+        dst
+        (let* ((p1 (+ dst-off 12))
+               (p2 (+ p1 (cbor-bstr-size prot-len)))
+               (p3 (+ p2 (cbor-bstr-size aad-len)))
+               ((d0 !u8-vec) (write-sig1-prefix dst dst-off))
+               ((d1 !u8-vec) (write-cbor-bstr d0 p1 prot prot-off prot-len))
+               ((d2 !u8-vec) (write-cbor-bstr d1 p2 aad aad-off aad-len)))
+          (write-cbor-bstr d2 p3 pay pay-off pay-len)))))
+
+  ;; Exact deterministic CBOR size of RFC 9052 s6.3 MAC_structure: ["MAC0", prot, aad, pay], or -14.
+  (def cose-encode-mac-structure-size ((prot-len i64) (aad-len i64) (pay-len i64)) -> i64
+    (let ((ps (cbor-bstr-size prot-len))
+          (as (cbor-bstr-size aad-len))
+          (ys (cbor-bstr-size pay-len)))
+      (if (or (< ps 0) (< as 0) (< ys 0)) -14 (+ 6 (+ (+ ps as) ys)))))
+
+  (def- write-mac0-prefix ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 (put-u8 (put-u8 (put-u8 dst wp 132) (+ wp 1) 100) (+ wp 2) 77) (+ wp 3) 65)
+        (+ wp 4) 67)
+      (+ wp 5) 48))
+
+  ;; Zero-alloc deterministic RFC 9052 s6.3 MAC_structure encoder; leaves `dst` completely untouched on error.
+  (def cose-encode-mac-structure-into ((prot &u8-vec) (prot-off i64) (prot-len i64)
+                                       (aad &u8-vec) (aad-off i64) (aad-len i64)
+                                       (pay &u8-vec) (pay-off i64) (pay-len i64)
+                                       (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (cose-encode-mac-structure-size prot-len aad-len pay-len)))
+      (if (or (< total 0)
+              (not (check-span (u8-vec-len prot) prot-off prot-len))
+              (not (check-span (u8-vec-len aad) aad-off aad-len))
+              (not (check-span (u8-vec-len pay) pay-off pay-len))
+              (not (check-span (u8-vec-len dst) dst-off total)))
+        dst
+        (let* ((p1 (+ dst-off 6))
+               (p2 (+ p1 (cbor-bstr-size prot-len)))
+               (p3 (+ p2 (cbor-bstr-size aad-len)))
+               ((d0 !u8-vec) (write-mac0-prefix dst dst-off))
+               ((d1 !u8-vec) (write-cbor-bstr d0 p1 prot prot-off prot-len))
+               ((d2 !u8-vec) (write-cbor-bstr d1 p2 aad aad-off aad-len)))
+          (write-cbor-bstr d2 p3 pay pay-off pay-len)))))
+
+  ;; Byte size of canonical protected bstr `{ 1: alg }` for Sign1 `alg`, or -14 if not a Sign1 alg.
+  (def- sign1-prot-bstr-size ((alg i64)) -> i64
+    (case alg
+      (-7 4)
+      (-8 4)
+      (-35 5)
+      (-36 5)
+      (-37 5)
+      (-38 5)
+      (-39 5)
+      (else -14)))
+
+  ;; Write canonical protected bstr `{ 1: alg }` at `dst[wp..]`.
+  (def- write-sign1-prot ((dst !u8-vec) (wp i64) (alg i64)) -> !u8-vec
+    (let ((mag (- -1 alg)))
+      (if (< mag 24)
+        (put-u8 (put-u8 (put-u8 (put-u8 dst wp 67) (+ wp 1) 161) (+ wp 2) 1) (+ wp 3) (+ 32 mag))
+        (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 68) (+ wp 1) 161) (+ wp 2) 1) (+ wp 3) 56)
+                (+ wp 4) mag))))
+
+  ;; Exact deterministic CBOR byte size of complete tagged/untagged RFC 9052 COSE_Sign1, or -14.
+  (def cose-encode-sign1-size ((tagged bool) (alg i64) (kid-len i64)
+                               (detached bool) (pay-len i64) (sig-len i64)) -> i64
+    (let ((prot-sz (sign1-prot-bstr-size alg)))
+      (cond
+        ((< prot-sz 0) -14)
+        ((or (< kid-len 0) (> kid-len 64)) -14)
+        ((and detached (not (= pay-len 0))) -14)
+        ((not (cose-alg-sig-len-ok? alg sig-len)) -14)
+        (t
+         (let ((pay-sz (if detached 1 (cbor-bstr-size pay-len)))
+               (sig-sz (cbor-bstr-size sig-len))
+               (unprot-sz (if (= kid-len 0) 1 (+ 2 (cbor-bstr-size kid-len))))
+               (hdr-sz (if tagged 2 1)))
+           (if (or (< pay-sz 0) (< sig-sz 0))
+             -14
+             (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))))))
+
+  ;; Zero-alloc deterministic RFC 9052 COSE_Sign1 encoder; emitted bytes immediately pass `cose-validate-sign1-into`.
+  ;; Leaves `dst` completely untouched on any invalid argument or insufficient buffer capacity.
+  (def cose-encode-sign1-into ((tagged bool) (alg i64)
+                               (kid &u8-vec) (kid-off i64) (kid-len i64)
+                               (detached bool) (pay &u8-vec) (pay-off i64) (pay-len i64)
+                               (sig &u8-vec) (sig-off i64) (sig-len i64)
+                               (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (cose-encode-sign1-size tagged alg kid-len detached pay-len sig-len)))
+      (if (or (< total 0)
+              (not (check-span (u8-vec-len kid) kid-off kid-len))
+              (not (check-span (u8-vec-len pay) pay-off pay-len))
+              (not (check-span (u8-vec-len sig) sig-off sig-len))
+              (not (check-span (u8-vec-len dst) dst-off total)))
+        dst
+        (let* ((p-arr (if tagged (+ dst-off 1) dst-off))
+               (p-prot (+ p-arr 1))
+               (p-unprot (+ p-prot (sign1-prot-bstr-size alg)))
+               (unprot-sz (if (= kid-len 0) 1 (+ 2 (cbor-bstr-size kid-len))))
+               (p-pay (+ p-unprot unprot-sz))
+               (p-sig (+ p-pay (if detached 1 (cbor-bstr-size pay-len))))
+               ((d0 !u8-vec) (if tagged (put-u8 dst dst-off 210) dst))
+               ((d1 !u8-vec) (put-u8 d0 p-arr 132))
+               ((d2 !u8-vec) (write-sign1-prot d1 p-prot alg))
+               ((d3 !u8-vec)
+                (if (= kid-len 0)
+                  (put-u8 d2 p-unprot 160)
+                  (write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 4)
+                                   (+ p-unprot 2) kid kid-off kid-len)))
+               ((d4 !u8-vec)
+                (if detached
+                  (put-u8 d3 p-pay 246)
+                  (write-cbor-bstr d3 p-pay pay pay-off pay-len))))
+          (write-cbor-bstr d4 p-sig sig sig-off sig-len))))))
