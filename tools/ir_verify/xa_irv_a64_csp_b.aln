@@ -1483,7 +1483,10 @@
                    (if (vecp af) (xav-a64-csp-air-tag0 af eqv) nil) s-mode-p))
          (li (if (vecp af) (xav-a64-csp-live-in af) nil))
          (ax (vec af (if (vecp af) (xav-a64-csp-param-ren (at af 4) 0 0 nil eqv epg) nil) ov eqv (if (vecp b) (at b 1) (map)) v
-                  (get-or dm -2 (map)) (if (vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv epe) nil)
+                  (get-or dm -2 (map))
+                  (cond ((vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv epe))
+                        ((and (fx>= (vec-len prep) 12) (at prep 11)) (xav-raw-s-csp-param-slots fent))
+                        (t nil))
                   gcs consts li (if s-mode-p (xav-a64-precompute-zinit v (at cfg 0) (at cfg 1) nil) nil)))
          (bstart (if (vecp b) (xav-a64-csp-dup-starts ov 1 n (xav-a64-csp-bstarts af (at b 1))) (map)))
          (fx0 (xav-a64-csp-fix v cfg cx0 ax bstart (list 0) (map) (map) (xav-a64-csp-fix-sweeps)))

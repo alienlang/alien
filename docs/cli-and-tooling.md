@@ -614,7 +614,7 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
 - **Direct Lean 4 extraction passthrough (`build/alien --lean --alien-s`):**
   - Accepts `--out <path>` only (rejecting `--lean-out`, `--render-out`, `--opt`, `--no-typecheck`, `--strict-types`, and hosted `--target` triples). Passing `--target x86-64-none` or `--target aarch64-none` automatically forwards `--isa-oracle x86-64` or `--isa-oracle aarch64` (rejecting conflicting pairs).
   - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).
-  - **`--standalone-leaves`:** Enable standalone runtime-leaf extraction (`xa-air-rt-s-expand` quoted-def shape, relaxing the 6-word ABI cap and `rt_*` name reservation while disallowing `struct-layout` and `call-leaf`).
+  - **`--standalone-leaves`:** Enable standalone runtime-leaf extraction (`xa-air-rt-s-expand` quoted-def shape, relaxing the 16-word module ABI cap and `rt_*` name reservation while disallowing `struct-layout` and `call-leaf`).
   - **`--roots <a,b,...>`:** Extract only the listed root leaves, their transitive `call-leaf` callees, and referenced `struct-layout` definitions.
   - **`--emit-prelude`:** Emit the complete versioned Init-only `AlienSModel.lean` prelude (`SRes`, `Flow`, `IoEnv`, checked RAM/MMIO/atomic/ISA operations, and proved `sPopcntSwar_eq_sPopcnt`).
   - **`--import-prelude` / `--prelude-module <Mod>`:** Import the shared prelude module (default `AlienSModel`; `--prelude-module` overrides the imported module name and requires `--import-prelude`).

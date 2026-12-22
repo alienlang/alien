@@ -1134,10 +1134,10 @@
         (def c ((x i64)) -> i64 (return (call-leaf a x)))) "recursive call-leaf cycle")
     (xa-s1f-reject "dead-branch-cycle"
       '((def a ((x i64)) -> i64 (if (= x 0) (return 0) (return (call-leaf a x))))) "recursive call-leaf cycle")
-    (xa-s1f-reject "seven-i64-words"
-      '((def f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64)) -> i64 (return a))) "exceeds 6")
-    (xa-s1f-reject "three-slices-plus-i64"
-      '((def f ((a (slice u8)) (b (slice u8)) (c (slice u8 mut)) (d i64)) -> i64 (return d))) "exceeds 6")
+    (xa-s1f-reject "seventeen-i64-words"
+      '((def f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64) (r i64)) -> i64 (return a))) "exceeds 16")
+    (xa-s1f-reject "eight-slices-plus-i64"
+      '((def f ((a (slice u8)) (b (slice u8)) (c (slice u8 mut)) (d (slice u8)) (e (slice u8)) (g (slice u8)) (h (slice u8)) (i (slice u8)) (j i64)) -> i64 (return j))) "exceeds 16")
     (xa-s1f-reject "mut-then-ro-same-var"
       '((def two ((a (slice u8 mut)) (b (slice u8))) -> i64 (return 0))
         (def c ((s (slice u8 mut))) -> i64 (return (call-leaf two s s)))) "same slice twice")
