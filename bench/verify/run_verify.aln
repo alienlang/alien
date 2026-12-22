@@ -3724,6 +3724,9 @@
     (vec "BmpCheckedExtracted" 'extracted "bench/verify/bmp_checked/BmpCheckedExtracted.lean"
          "lib/bmp_checked.aln"
          "@manifest:bench/verify/bmp_checked/bmp_roots.txt")
+    (vec "WebpCheckedExtracted" 'extracted "bench/verify/webp_checked/WebpCheckedExtracted.lean"
+         "lib/webp_checked.aln"
+         "@manifest:bench/verify/webp_checked/webp_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11527,6 +11530,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict bmp_checked Init-only allowlist")))
          ((null (member "BmpCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import BmpCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "WebpCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "WebpCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict webp_checked Init-only allowlist")))
+         ((null (member "WebpCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import WebpCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
