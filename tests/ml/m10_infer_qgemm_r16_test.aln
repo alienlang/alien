@@ -25,6 +25,7 @@
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import ml.quant :as qnt)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Pure helpers and assertions
@@ -1045,9 +1046,11 @@
   (let* ((c-path (sh/path-join tmp (cat "guard_test_" label ".c")))
          (bin-path (sh/path-join tmp (cat "guard_test_" label)))
          (_wr (write-file c-path (guard-harness-src)))
+         (fs (rb/w2-leaf-flags "." tmp))
          (comp (sh/exec-cmd
-                 (list cc "-O2" "-std=c11" "-march=native" "-ffp-contract=off" "-pthread"
-                       "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." c-path "-o" bin-path "-lm")
+                 (append (list cc "-O2" "-std=c11" "-march=native" "-ffp-contract=off" "-pthread"
+                               "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." c-path)
+                         (append fs (list "-o" bin-path "-lm")))
                  ""))
          (_chk-c (assert-true (cat "guard compile (" label ") failed: " (at comp 2))
                               (fx= (at comp 0) 0)))

@@ -685,7 +685,9 @@
                                   cc-cmd alien "lib" shim-c shim-o
                                   "tests/ml/m19_w32b_bigo_cabi_test.aln" test-o test-bin
                                   cppf eff-cf ldf ldlibs
-                                  (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                                  (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                        "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                        "-DALIEN_ML_HAVE_W2D_LEAVES"
                                         "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
                                         "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                         "-DALIEN_ML_HAVE_W5A_LEAVES"

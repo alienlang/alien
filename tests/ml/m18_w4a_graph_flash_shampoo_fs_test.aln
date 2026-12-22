@@ -428,7 +428,9 @@
          (o-path (sh/path-join tmp (cat "neg_" tag ".o")))
          (_w (write-file c-path src))
          (r (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-Iext/ml/build"
-                               "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                               "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                               "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                               "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
                                "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"

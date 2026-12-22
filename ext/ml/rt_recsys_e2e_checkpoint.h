@@ -1,11 +1,10 @@
 #ifndef RT_RECSYS_E2E_CHECKPOINT_H
 #define RT_RECSYS_E2E_CHECKPOINT_H
 
-/* ALNCKPT v1: 7 ASCII magic bytes + byte 1, canonical ASCII JSON array + LF (keys: name, dtype, rank,
- * shape, bytes, offset; unsigned decimal ints; escaped strings; non-ASCII rejected), payloads in caller
- * order, and trailing 32-byte SHA-256 of manifest+payload (corruption check). Includers must define
- * _POSIX_C_SOURCE=200809L before system headers. Save fsyncs temp file before same-dir atomic rename.
- * SHA-256 and JSON escaping run in freestanding Typed Alien-S (ext/ml/rt_recsys_e2e_leaves.aln). */
+/* ALNCKPT v1 checkpoint shell (thin C POSIX file I/O wrapper).
+ * SHA-256, JSON escaping, manifest serialization/validation, and FIPS digest
+ * oracles live in freestanding Typed Alien-S (rt_recsys_e2e_leaves.aln &
+ * ext/ml/kernels/rt_ckpt_e2e_leaves.aln). */
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -17,127 +16,119 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+typedef struct { const char *name, *dtype; uint32_t rank; uint64_t shape[4]; void *data; size_t bytes; } RsTensor;
+typedef struct { uint32_t h[8]; uint64_t bytes; unsigned char block[64]; } RsCkSha;
 typedef struct {
-    const char *name;
-    const char *dtype;
-    uint32_t rank;
-    uint64_t shape[4];
-    void *data;
-    size_t bytes;
-} RsTensor;
+    uint64_t name_off, name_len, dtype_off, dtype_len, rank, shape[4], bytes, has_data;
+} RsCkMetaRec;
 
-typedef struct {
-    uint32_t h[8];
-    uint64_t bytes;
-    unsigned char block[64];
-} RsCkSha;
+_Static_assert(sizeof(RsCkSha) == 104u && offsetof(RsCkSha, bytes) == 32u && offsetof(RsCkSha, block) == 40u, "RsCkSha ABI");
+_Static_assert(sizeof(RsCkMetaRec) == 88u && offsetof(RsCkMetaRec, shape) == 40u && offsetof(RsCkMetaRec, bytes) == 72u, "RsCkMetaRec ABI");
 
-_Static_assert(sizeof(RsCkSha) == 104u && offsetof(RsCkSha, h) == 0u &&
-               offsetof(RsCkSha, bytes) == 32u && offsetof(RsCkSha, block) == 40u, "RsCkSha ABI pin");
-
+#ifdef ALIEN_ML_HAVE_W2C_LEAVES
 extern int64_t rs_as_sha_init(uint8_t *st, int64_t st_len);
-extern int64_t rs_as_sha_add(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen,
-                             const uint8_t *data, int64_t dlen);
-extern int64_t rs_as_sha_end(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen,
-                             uint8_t *out32, int64_t olen);
-extern int64_t rs_as_escape_json_str(const uint8_t *src, int64_t slen, uint8_t *dst, int64_t dlen);
-extern int64_t rs_as_ck_fmt_meta(const uint8_t *meta, int64_t mlen, uint8_t *dst, int64_t dlen);
-extern int64_t rs_as_ck_selftest_sha(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen,
-                                     uint8_t *out32, int64_t olen);
+extern int64_t rs_as_sha_add(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen, const uint8_t *data, int64_t dlen);
+extern int64_t rs_as_sha_end(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen, uint8_t *out32, int64_t olen);
+extern int64_t rs_as_ck_selftest_sha(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen, uint8_t *out32, int64_t olen);
+extern int64_t rse_as_ck_build_manifest(const uint8_t *metas, int64_t mlen, const uint8_t *strs, int64_t slen, uint8_t *out, int64_t olen);
+extern int64_t rse_as_ck_check_digest(int64_t which, const uint8_t *got, int64_t glen);
+#else
+#error "ext/ml/rt_recsys_e2e_checkpoint.h requires -DALIEN_ML_HAVE_W2C_LEAVES + rt_ckpt_e2e_leaves.o + rt_recsys_e2e_leaves.o"
+#endif
 
-static inline RsCkSha rs_ck_sha_init(void) {
-    RsCkSha s;
-    rs_as_sha_init((uint8_t *)&s, (int64_t)sizeof(s));
-    return s;
-}
-
+static inline RsCkSha rs_ck_sha_init(void) { RsCkSha s; rs_as_sha_init((uint8_t *)&s, (int64_t)sizeof(s)); return s; }
 static inline void rs_ck_sha_add(RsCkSha *s, const void *data, size_t n) {
-    uint32_t wbuf[128];
-    rs_as_sha_add((uint8_t *)s, (int64_t)sizeof(*s), (uint8_t *)wbuf, (int64_t)sizeof(wbuf),
-                  (const uint8_t *)data, (int64_t)n);
+    uint32_t w[128]; uint8_t z = 0;
+    rs_as_sha_add((uint8_t *)s, (int64_t)sizeof(*s), (uint8_t *)w, (int64_t)sizeof(w), n ? (const uint8_t *)data : &z, (int64_t)n);
 }
-
 static inline void rs_ck_sha_end(RsCkSha *s, unsigned char out[32]) {
-    uint32_t wbuf[128];
-    rs_as_sha_end((uint8_t *)s, (int64_t)sizeof(*s), (uint8_t *)wbuf, (int64_t)sizeof(wbuf), out, 32);
+    uint32_t w[128];
+    rs_as_sha_end((uint8_t *)s, (int64_t)sizeof(*s), (uint8_t *)w, (int64_t)sizeof(w), out, 32);
 }
 
-typedef struct { FILE *file; bool save; RsCkSha sha; } RsCkStream;
-
-static inline bool rs_ck_text_n(RsCkStream *s, const char *text, size_t n) {
-    if (n > UINT64_MAX / 8 - s->sha.bytes) return false;
-    if (s->save) { if (fwrite(text, 1, n, s->file) != n) return false; }
-    else { for (size_t i = 0; i < n; ++i) if (fgetc(s->file) != (unsigned char)text[i]) return false; }
-    rs_ck_sha_add(&s->sha, text, n);
-    return true;
-}
-
-static inline bool rs_ck_text(RsCkStream *s, const char *text) { return rs_ck_text_n(s, text, strlen(text)); }
-
-static inline bool rs_ck_string(RsCkStream *s, const char *p) {
-    size_t slen = strlen(p), cap = slen * 6 + 2;
-    char sbuf[256], *dst = (cap <= sizeof(sbuf)) ? sbuf : (char *)malloc(cap);
-    if (!dst) return false;
-    int64_t en = rs_as_escape_json_str((const uint8_t *)p, (int64_t)slen, (uint8_t *)dst, (int64_t)cap);
-    bool ok = (en >= 2) && rs_ck_text_n(s, dst, (size_t)en);
-    if (dst != sbuf) free(dst);
-    return ok;
-}
-
-static inline bool rs_ck_manifest(RsCkStream *s, const RsTensor *t, size_t count) {
-    size_t offset = 0;
-    char b[192];
-    if (!rs_ck_text(s, "[")) return false;
-    for (size_t i = 0; i < count; ++i, ++t) {
-        uint64_t meta[7] = { t->rank, t->shape[0], t->shape[1], t->shape[2], t->shape[3], t->bytes, offset };
-        int64_t mn = rs_as_ck_fmt_meta((const uint8_t *)meta, (int64_t)sizeof(meta), (uint8_t *)b, (int64_t)sizeof(b));
-        if (mn <= 0 || !rs_ck_text(s, i ? ",{\"name\":" : "{\"name\":") || !rs_ck_string(s, t->name) ||
-            !rs_ck_text(s, ",\"dtype\":") || !rs_ck_string(s, t->dtype) || !rs_ck_text_n(s, b, (size_t)mn))
-            return false;
-        offset += t->bytes;
+static inline char *rs_ck_build_manifest_buf(const RsTensor *tensors, size_t count, size_t *out_len, size_t *out_total) {
+    size_t str_tot = 0, total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const RsTensor *t = &tensors[i];
+        if (!t->name || !t->dtype || t->rank > 4 || (t->bytes && !t->data) || t->bytes > SIZE_MAX - total) return NULL;
+        size_t nl = strlen(t->name), dl = strlen(t->dtype);
+        if (nl > SIZE_MAX - str_tot || dl > SIZE_MAX - (str_tot + nl)) return NULL;
+        str_tot += nl + dl; total += t->bytes;
     }
-    return rs_ck_text(s, "]\n");
+    if (count > SIZE_MAX / sizeof(RsCkMetaRec) || count > (size_t)INT64_MAX / sizeof(RsCkMetaRec) ||
+        str_tot > (size_t)INT64_MAX) return NULL;
+    RsCkMetaRec *ms = count ? (RsCkMetaRec *)malloc(count * sizeof(*ms)) : NULL;
+    uint8_t *sb = str_tot ? (uint8_t *)malloc(str_tot) : NULL;
+    if ((count && !ms) || (str_tot && !sb)) { free(ms); free(sb); return NULL; }
+    size_t so = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t nl = strlen(tensors[i].name), dl = strlen(tensors[i].dtype);
+        if (nl) memcpy(sb + so, tensors[i].name, nl);
+        ms[i].name_off = so; ms[i].name_len = nl; so += nl;
+        if (dl) memcpy(sb + so, tensors[i].dtype, dl);
+        ms[i].dtype_off = so; ms[i].dtype_len = dl; so += dl;
+        ms[i].rank = tensors[i].rank;
+        for (int k = 0; k < 4; ++k) ms[i].shape[k] = tensors[i].shape[k];
+        ms[i].bytes = tensors[i].bytes; ms[i].has_data = tensors[i].data ? 1u : 0u;
+    }
+    if (str_tot > (SIZE_MAX - 64) / 6 || count > (SIZE_MAX - 64 - str_tot * 6) / 192) { free(ms); free(sb); return NULL; }
+    size_t cap = str_tot * 6 + count * 192 + 64;
+    if (cap > (size_t)INT64_MAX) { free(ms); free(sb); return NULL; }
+    char *mbuf = (char *)malloc(cap);
+    uint8_t z = 0;
+    int64_t mlen = mbuf ? rse_as_ck_build_manifest(ms ? (const uint8_t *)ms : &z, (int64_t)(count * sizeof(*ms)),
+                                                   sb ? sb : &z, (int64_t)str_tot, (uint8_t *)mbuf, (int64_t)cap) : -1;
+    free(ms); free(sb);
+    if (mlen < 2) { free(mbuf); return NULL; }
+    *out_len = (size_t)mlen; *out_total = total;
+    return mbuf;
 }
 
 static inline bool rs_checkpoint(const char *path, bool save, const RsTensor *tensors, size_t count) {
     static const unsigned char magic[] = "ALNCKPT\x01";
     unsigned char got[32], digest[32];
-    size_t total = 0;
+    size_t mlen = 0, total = 0;
     if (!path || !*path || (count && !tensors)) return false;
-    for (size_t i = 0; i < count; ++i) {
-        const RsTensor *t = &tensors[i];
-        if (!t->name || !t->dtype || t->rank > 4 || (t->bytes && !t->data) || t->bytes > SIZE_MAX - total) return false;
-        total += t->bytes;
-    }
-    char *tmp = NULL;
-    FILE *file = NULL;
+    char *mbuf = rs_ck_build_manifest_buf(tensors, count, &mlen, &total);
+    if (!mbuf || mlen > UINT64_MAX / 8 || total > UINT64_MAX / 8 - mlen) { free(mbuf); return false; }
+    char *tmp = NULL; FILE *file = NULL;
     if (save) {
         size_t pn = strlen(path);
-        if (pn > SIZE_MAX - 12 || !(tmp = (char *)malloc(pn + 12))) return false;
+        if (pn > SIZE_MAX - 12 || !(tmp = (char *)malloc(pn + 12))) { free(mbuf); return false; }
         memcpy(tmp, path, pn); memcpy(tmp + pn, ".tmp.XXXXXX", 12);
         int fd = mkstemp(tmp);
-        if (fd < 0 || !(file = fdopen(fd, "wb"))) { if (fd >= 0) { close(fd); unlink(tmp); } free(tmp); return false; }
+        if (fd < 0 || !(file = fdopen(fd, "wb"))) { if (fd >= 0) { close(fd); unlink(tmp); } free(tmp); free(mbuf); return false; }
     } else {
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        struct stat st;
-        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !(file = fdopen(fd, "rb"))) { if (fd >= 0) close(fd); return false; }
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !(file = fdopen(fd, "rb"))) {
+            if (fd >= 0) close(fd);
+            free(mbuf);
+            return false;
+        }
     }
-    RsCkStream s = { file, save, rs_ck_sha_init() };
-    bool ok = save ? fwrite(magic, 1, 8, file) == 8 : (fread(got, 1, 8, file) == 8 && memcmp(got, magic, 8) == 0);
-    ok = ok && rs_ck_manifest(&s, tensors, count) && total <= UINT64_MAX / 8 - s.sha.bytes;
+    RsCkSha sha = rs_ck_sha_init();
+    bool ok = save ? (fwrite(magic, 1, 8, file) == 8 && fwrite(mbuf, 1, mlen, file) == mlen)
+                   : (fread(got, 1, 8, file) == 8 && memcmp(got, magic, 8) == 0);
+    if (ok && !save) {
+        char *rb = (char *)malloc(mlen);
+        ok = rb && fread(rb, 1, mlen, file) == mlen && memcmp(rb, mbuf, mlen) == 0;
+        free(rb);
+    }
+    if (ok) rs_ck_sha_add(&sha, mbuf, mlen);
+    free(mbuf);
     unsigned char *stage = NULL;
     if (ok && save) {
         for (size_t i = 0; ok && i < count; ++i) if (tensors[i].bytes) {
             ok = fwrite(tensors[i].data, 1, tensors[i].bytes, file) == tensors[i].bytes;
-            if (ok) rs_ck_sha_add(&s.sha, tensors[i].data, tensors[i].bytes);
+            if (ok) rs_ck_sha_add(&sha, tensors[i].data, tensors[i].bytes);
         }
     } else if (ok && total) {
         stage = (unsigned char *)malloc(total);
         ok = stage && fread(stage, 1, total, file) == total;
-        if (ok) rs_ck_sha_add(&s.sha, stage, total);
+        if (ok) rs_ck_sha_add(&sha, stage, total);
     }
     if (ok) {
-        rs_ck_sha_end(&s.sha, digest);
+        rs_ck_sha_end(&sha, digest);
         ok = save ? (fwrite(digest, 1, 32, file) == 32 && fflush(file) == 0 && fsync(fileno(file)) == 0)
                   : (fread(got, 1, 32, file) == 32 && memcmp(got, digest, 32) == 0 && fgetc(file) == EOF && feof(file) && !ferror(file));
     }
@@ -151,13 +142,11 @@ static inline bool rs_checkpoint(const char *path, bool save, const RsTensor *te
 static inline bool rs_checkpoint_test(const char *dir) {
     RsCkSha sha; uint32_t wbuf[128]; unsigned char digest[32], src[] = {0, 1, 255}, dst[] = {7, 7, 7};
     static const unsigned char k112[] = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
-    static const unsigned char e112[32] = {0xcf,0x5b,0x16,0xa7,0x78,0xaf,0x83,0x80,0x03,0x6c,0xe5,0x9e,0x7b,0x04,0x92,0x37,0x0b,0x24,0x9b,0x11,0xe8,0xf0,0x7a,0x51,0xaf,0xac,0x45,0x03,0x7a,0xfe,0xe9,0xd1};
-    static const unsigned char e1k[32] = {0x41,0xed,0xec,0xe4,0x2d,0x63,0xe8,0xd9,0xbf,0x51,0x5a,0x9b,0xa6,0x93,0x2e,0x1c,0x20,0xcb,0xc9,0xf5,0xa5,0xd1,0x34,0x64,0x5a,0xdb,0x5d,0xb1,0xb9,0x73,0x7e,0xa3};
     unsigned char bulk[1003]; memset(bulk, 'a', sizeof bulk);
     if (!rs_as_ck_selftest_sha((uint8_t *)&sha, (int64_t)sizeof(sha), (uint8_t *)wbuf, (int64_t)sizeof(wbuf), digest, 32) || !dir || !*dir) return false;
-    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, k112, 112); rs_ck_sha_end(&sha, digest); if (memcmp(digest, e112, 32) != 0) return false;
-    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, k112, 13); rs_ck_sha_add(&sha, k112 + 13, 77); rs_ck_sha_add(&sha, k112 + 90, 22); rs_ck_sha_end(&sha, digest); if (memcmp(digest, e112, 32) != 0) return false;
-    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, bulk + 3, 17); rs_ck_sha_add(&sha, bulk + 20, 983); rs_ck_sha_end(&sha, digest); if (memcmp(digest, e1k, 32) != 0) return false;
+    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, k112, 112); rs_ck_sha_end(&sha, digest); if (!rse_as_ck_check_digest(0, digest, 32)) return false;
+    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, k112, 13); rs_ck_sha_add(&sha, k112 + 13, 77); rs_ck_sha_add(&sha, k112 + 90, 22); rs_ck_sha_end(&sha, digest); if (!rse_as_ck_check_digest(0, digest, 32)) return false;
+    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, bulk + 3, 17); rs_ck_sha_add(&sha, bulk + 20, 983); rs_ck_sha_end(&sha, digest); if (!rse_as_ck_check_digest(1, digest, 32)) return false;
     size_t n = strlen(dir);
     char *path = (n <= SIZE_MAX - 24) ? (char *)malloc(n + 24) : NULL;
     if (!path) return false;

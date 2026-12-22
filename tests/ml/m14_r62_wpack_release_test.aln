@@ -118,7 +118,9 @@
          (_ws (write-file shim-c (r62-shim-src)))
          (rs (sh/exec-timeout 1800 nil
                               (append (list cc "-std=c11" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                            "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                                            "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                            "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                            "-DALIEN_ML_HAVE_W2D_LEAVES"
                                             "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
                                             "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                             "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
