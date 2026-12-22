@@ -33,7 +33,7 @@
   ;; and the DFA context.
   (struct Regex (pattern str) (prog i64-vec) (ctab str) (nstates i64) (group-count i64) (pf str) (pf1 i64)
     (anch bool) (lit str) (fixed-len i64) (exact-lit str) (alt-lits (vec str)) (cls-plus i64) (pf-sb i64-vec)
-    (pfs sx/PfSpec) (fixed-caps i64-vec) (pf-kind i64) (onepass (? dfa/OnePass)) (dfa dfa/Dfa))
+    (pfs sx/PfSpec) (fixed-caps i64-vec) (pf-kind i64) (onepass (? dfa/OnePass)) (dfa dfa/Dfa) (ftmpl i64-vec))
 
   ;; One match: span [start, end), capture group offsets 1..n (-1 if unset), and searched subject (text sliced lazily).
   (struct RegexMatch (start i64) (end i64) (groups i64-vec) (subject str))
@@ -1098,6 +1098,84 @@
           nil
           (pure-lit-pat? p (fx+ i 1) n)))))
 
+  ;; Encodes class table ctab[off..off+256) at byte index idx as packed range (idx<<16)|(lo<<8)|(hi-lo) if contiguous,
+  ;; else -1 - ((idx<<24)|off).
+  (def- ftmpl-cls-enc ((ctab str) (off i64) (idx i64) (b i64) (lo i64) (hi i64) (cnt i64)) -> i64
+    (cond
+      ((fx>= b 256)
+       (if (and (fx>= lo 0) (fx= cnt (fx+ (fx- hi lo) 1)))
+         (fxor (fxshl idx 16) (fxor (fxshl lo 8) (fx- hi lo)))
+         (fx- -1 (fxor (fxshl idx 24) off))))
+      ((fx= (byte ctab (fx+ off b)) 1)
+       (ftmpl-cls-enc ctab off idx (fx+ b 1) (if (fx< lo 0) b lo) b (fx+ cnt 1)))
+      (t (ftmpl-cls-enc ctab off idx (fx+ b 1) lo hi cnt))))
+
+  ;; Walks a straight-line BYTE/CLASS/JMP/SAVE -> MATCH program directly into dst[0..flen), putting literals first at head.
+  (def- ftmpl-walk ((code i64-vec) (ctab str) (m i64) (pc i64) (off i64) (steps i64) (hi i64) (lo i64)
+                    (dst !i64-vec)) -> i64-vec
+    (if (or (fx>= steps 256) (fx< pc 0) (fx>= pc m) (fx> off (len dst)))
+      (i64-vec-make 0 0)
+      (let* ((o (fx* 3 pc)) (op (at code o)) (a (at code (fx+ o 1))) (b (at code (fx+ o 2))))
+        (cond
+          ((fx= op 0)
+           (if (fx> lo hi) (i64-vec-make 0 0)
+             (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) hi (fx+ lo 1)
+                         (put dst lo (fxor (fxshl off 16) (fxshl a 8))))))
+          ((fx= op 1)
+           (if (fx> lo hi) (i64-vec-make 0 0)
+             (let ((enc (ftmpl-cls-enc ctab a off 0 -1 -1 0)))
+               (if (and (fx>= enc 0) (fx= (fxand enc 255) 0))
+                 (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) hi (fx+ lo 1) (put dst lo enc))
+                 (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) (fx- hi 1) lo (put dst hi enc))))))
+          ((fx= op 3) (ftmpl-walk code ctab m a off (fx+ steps 1) hi lo dst))
+          ((fx= op 5) (ftmpl-walk code ctab m (fx+ pc 1) off (fx+ steps 1) hi lo dst))
+          ((and (fx= op 2) (fx= off (len dst))) (let ((done dst)) done))
+          (t (i64-vec-make 0 0))))))
+
+  ;; Extracts a fixed-template byte verifier for straight-line fixed-length patterns with exact-offset SIMD anchor.
+  (def- extract-ftmpl ((code i64-vec) (ctab str) (m i64) (flen i64) (elit str) (anch bool)
+                       (pfs sx/PfSpec)) -> i64-vec
+    (let ((pk (sx/pfspec-kind pfs)))
+      (if (and (fx>= flen 1) (fx<= flen 64) (fx= (len elit) 0) (not anch)
+               (or (fx= pk 1) (fx= pk 2)) (fx= (sx/pfspec-min pfs) (sx/pfspec-max pfs)))
+        (ftmpl-walk code ctab m 0 0 0 (fx- flen 1) 0 (i64-vec-make flen 0))
+        (i64-vec-make 0 0))))
+
+  ;; Verifies all flen packed byte checks in ft[i..fn) at s[st..st+flen) (single-latch #505 BCE, literals checked first).
+  (def- ftmpl-ok? ((s str) (st i64) (ctab str) (ft i64-vec) (i i64) (fn i64)) -> bool
+    (if (fx>= i fn) t
+      (let* ((e (at ft i))
+             (ok (if (fx>= e 0)
+                   (let ((d (fx- (byte s (fx+ st (fxshr e 16))) (fxand (fxshr e 8) 255))))
+                     (and (fx>= d 0) (fx<= d (fxand e 255))))
+                   (let ((v (fx- -1 e)))
+                     (fx= (byte ctab (fx+ (fxand v 16777215) (byte s (fx+ st (fxshr v 24))))) 1)))))
+        (if ok (ftmpl-ok? s st ctab ft (fx+ i 1) fn) nil))))
+
+  ;; Finds first fixed-template match start >= pos in s[0..n) using SIMD anchor jump, or -1 if none.
+  (def- ftmpl-find-st ((s str) (n i64) (ctab str) (ft i64-vec) (flen i64) (lit str) (b1 i64) (mn i64)
+                       (b2 i64) (d2 i64) (from i64)) -> i64
+    (if (fx>= from n) -1
+      (let ((j (cond
+                 ((fx>= (len lit) 2) (string-find s lit from))
+                 ((fx>= b2 0) (pf-find-b1-b2 s from n b1 b2 d2))
+                 (t (bytes-find-byte s from b1)))))
+        (if (fx< j 0) -1
+          (let ((st (fx- j mn)))
+            (cond
+              ((fx> (fx+ st flen) n) -1)
+              ((ftmpl-ok? s st ctab ft 0 flen) st)
+              (t (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ j 1)))))))))
+
+  ;; Collects all non-overlapping matches of a group-free fixed-template pattern directly (zero DFA/mem allocation!).
+  (def- ftmpl-find-all ((s str) (n i64) (ctab str) (ft i64-vec) (flen i64) (lit str) (b1 i64) (mn i64)
+                        (b2 i64) (d2 i64) (pos i64) (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
+    (let ((st (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ pos mn))))
+      (if (fx< st 0)
+        (reverse acc)
+        (let ((e (fx+ st flen)))
+          (ftmpl-find-all s n ctab ft flen lit b1 mn b2 d2 e empty-g (cons (make-regexmatch st e empty-g s) acc))))))
+
   ;; Compiles pattern, or returns an error message for malformed, unsupported or oversized patterns.
   ;; Fast-paths pure non-empty literal patterns (1..64 bytes, zero regex metacharacters) without building NFA/DFA tables.
   (def regex-compile ((pattern str)) -> (r/Result Regex str)
@@ -1107,7 +1185,7 @@
                (b0 (byte pattern 0))
                (pfs (sx/make-pfspec 1 pattern b0 0 0 -1 0 "")))
           (r/Ok (make-regex pattern ev "" (fx+ pn 3) 0 "" b0 nil pattern pn pattern (vec) -1 ev pfs ev 1 nil
-                            (dfa/dfa-empty))))
+                            (dfa/dfa-empty) ev)))
         (match (sx/compile-pattern pattern)
           ((r/Err e) (r/Err e))
           ((r/Ok c)
@@ -1122,10 +1200,12 @@
                   (pfsb (extract-pf-sb (sx/prog-pf fw) pfk (sx/prog-anch fw)))
                   (raw-fcaps (sx/compiled-fixed-caps c))
                   (fcaps (if (all-fixed-caps? raw-fcaps 0 (len raw-fcaps)) raw-fcaps (i64-vec-make 0 0)))
-                  (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d (sx/prog-m fw) ng) nil)))
+                  (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d (sx/prog-m fw) ng) nil))
+                  (ftmpl (extract-ftmpl (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw)
+                                        (sx/compiled-fixed-len c) elit (sx/prog-anch fw) pfs)))
              (r/Ok (make-regex pattern (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng
                                (sx/prog-pf fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (sx/prog-lit fw)
-                               (sx/compiled-fixed-len c) elit alts cp pfsb pfs fcaps pfk op d))))))))
+                               (sx/compiled-fixed-len c) elit alts cp pfsb pfs fcaps pfk op d ftmpl))))))))
 
   ;; Zero-allocation full-match precheck before allocating Pike VM or DFA memory.
   (def- full-match-possible-p ((re Regex) (s str) (n i64)) -> bool
@@ -1250,6 +1330,10 @@
              (alt-find-all-loop s alts k (alt-init-posv s alts 0 0 k (i64-vec-make (fx+ k 2) -1)) 0 empty-g nil)))
           ((fx= cp -2) (word-find-all s 0 n (word-lut) empty-g nil))
           ((fx>= cp 0) (cls-find-all (regex-ctab re) cp s 0 n empty-g nil))
+          ((and (fx> (len (regex-ftmpl re)) 0) (fx= (regex-group-count re) 0))
+           (let ((pfs (regex-pfs re)))
+             (ftmpl-find-all s n (regex-ctab re) (regex-ftmpl re) (regex-fixed-len re) (sx/pfspec-lit pfs)
+                             (sx/pfspec-b1 pfs) (sx/pfspec-min pfs) (sx/pfspec-b2 pfs) (sx/pfspec-d2 pfs) 0 empty-g nil)))
           (t
            (let ((q (prefilter-pos re s 0 n)))
              (if (fx< q 0)
