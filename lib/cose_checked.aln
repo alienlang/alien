@@ -29,7 +29,8 @@
           cose-validate-mac0-into cose-validate-mac0 cose-mac0-valid?
           cose-encode-sig-structure-size cose-encode-sig-structure-into
           cose-encode-mac-structure-size cose-encode-mac-structure-into
-          cose-encode-sign1-size cose-encode-sign1-into)
+          cose-encode-sign1-size cose-encode-sign1-into
+          cose-encode-mac0-size cose-encode-mac0-into)
 
   ;; ==========================================================================
   ;; 1. Overflow-Free Spans, Safe Buffer/Meta Access, Flags & Algorithm Policy
@@ -101,8 +102,8 @@
     (meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 -1))
 
   ;; Map IANA COSE algorithm integer to its allowlist bit (1..512), or 0 if unsupported.
-  ;; -7=ES256(1), -35=ES384(2), -36=ES512(4), -8=EdDSA(8), -37=PS256(16), -38=PS384(32),
-  ;; -39=PS512(64), 5=HMAC256(128), 6=HMAC384(256), 7=HMAC512(512).
+  ;; -7=ES256(1), -35=ES384(2), -36=ES512(4), -8=EdDSA(8, Ed25519 64 B profile),
+  ;; -37=PS256(16), -38=PS384(32), -39=PS512(64), 5=HMAC256(128), 6=HMAC384(256), 7=HMAC512(512).
   (def cose-alg-bit ((alg i64)) -> i64
     (case alg
       (-7 1)
@@ -134,7 +135,9 @@
         ((and (= kind 17) (< bit 128)) nil)
         (t (= (mod (/ alg-mask bit) 2) 1)))))
 
-  ;; True iff `slen` matches the exact required signature or MAC tag byte length for IANA COSE `alg`.
+  ;; True iff `slen` matches the required signature or MAC tag byte length for IANA COSE `alg`.
+  ;; Note: `alg = -8` (EdDSA) enforces the Ed25519 64-byte signature profile (not 114-byte Ed448),
+  ;; and RSA-PSS (`-37`/`-38`/`-39`) enforces a 256..512 B (2048..4096-bit) structural length filter.
   (def cose-alg-sig-len-ok? ((alg i64) (slen i64)) -> bool
     (case alg
       (-7 (= slen 64))
@@ -253,6 +256,7 @@
       (19 524288) (20 1048576) (21 2097152) (22 4194304) (23 8388608) (else 16777216)))
 
   ;; RFC 8949 s4.2.1 canonical shortest IEEE 754 float check for MT 7 AI 25/26/27.
+  ;; Float16 (AI 25) canonical NaN is strictly `0x7e00` (32256, sign bit 0); negative NaN `0xfe00` (65024) is rejected.
   (def- float-canon? ((ai i64) (hi i64) (lo i64)) -> bool
     (cond
       ((= ai 25) (and (= hi 0) (>= lo 0) (<= lo 65535) (or (<= (mod lo 32768) 31744) (= lo 32256))))
@@ -663,30 +667,51 @@
               ((> lo (/ (- prot-end mpos) 2)) -5)
               (t (parse-prot-loop buf off mpos prot-end lo -1 -1 flags kind alg-mask 0 0 10 -1 -1))))))))
 
-  ;; O(|prot| + |unprot|) two-pointer merge scan proving zero label collisions across ALL int & tstr labels.
-  (def- headers-disjoint-loop ((buf &u8-vec) (pp i64) (pend i64) (prem i64)
-                               (up i64) (uend i64) (urem i64) (fuel i64)) -> bool
+  ;; Strictly O(|prot| + |unprot|) two-pointer merge scan proving zero label collisions across ALL int & tstr labels.
+  ;; Carries parsed `(pp, pke)` and `(up, uke)` forward so the stationary key is never reparsed or re-UTF-8-validated.
+  (def- headers-disjoint-loop ((buf &u8-vec) (pp i64) (pke i64) (pend i64) (prem i64)
+                               (up i64) (uke i64) (uend i64) (urem i64) (fuel i64)) -> bool
     (requires (>= fuel 0))
     (decreases fuel)
     (cond
       ((or (<= prem 0) (<= urem 0)) t)
       ((<= fuel 0) nil)
       (t
-       (let ((pke (parse-hdr-key-end buf pp pend -5 -5))
-             (uke (parse-hdr-key-end buf up uend -6 -6)))
-         (if (or (< pke 0) (< uke 0))
-           nil
-           (let ((cmp (bytes-cmp buf pp pke up uke)))
-             (cond
-               ((= cmp 0) nil)
-               ((< cmp 0)
-                (let ((pn (cbor-skip-det-item buf pke pend)))
-                  (if (< pn 0) nil
-                    (headers-disjoint-loop buf pn pend (- prem 1) up uend urem (- fuel 1)))))
-               (t
-                (let ((un (cbor-skip-det-item buf uke uend)))
-                  (if (< un 0) nil
-                    (headers-disjoint-loop buf pp pend prem un uend (- urem 1) (- fuel 1))))))))))))
+       (let ((cmp (bytes-cmp buf pp pke up uke)))
+         (cond
+           ((= cmp 0) nil)
+           ((< cmp 0)
+            (if (<= prem 1)
+              t
+              (let ((pn (cbor-skip-det-item buf pke pend)))
+                (if (< pn 0)
+                  nil
+                  (let ((npke (parse-hdr-key-end buf pn pend -5 -5)))
+                    (if (< npke 0)
+                      nil
+                      (headers-disjoint-loop buf pn npke pend (- prem 1) up uke uend urem (- fuel 1))))))))
+           (t
+            (if (<= urem 1)
+              t
+              (let ((un (cbor-skip-det-item buf uke uend)))
+                (if (< un 0)
+                  nil
+                  (let ((nuke (parse-hdr-key-end buf un uend -6 -6)))
+                    (if (< nuke 0)
+                      nil
+                      (headers-disjoint-loop buf pp pke pend prem un nuke uend (- urem 1) (- fuel 1)))))))))))))
+
+  ;; Parse each bucket's first key once before running the strictly linear carried-key merge scan.
+  (def- headers-disjoint? ((buf &u8-vec) (prot-body i64) (prot-end i64) (prot-cnt i64)
+                           (ubody i64) (uend i64) (ucnt i64)) -> bool
+    (if (or (<= prot-cnt 0) (<= ucnt 0))
+      t
+      (let ((pke (parse-hdr-key-end buf prot-body prot-end -5 -5))
+            (uke (parse-hdr-key-end buf ubody uend -6 -6)))
+        (if (or (< pke 0) (< uke 0))
+          nil
+          (headers-disjoint-loop buf prot-body pke prot-end prot-cnt
+                                 ubody uke uend ucnt (+ (+ prot-cnt ucnt) 1))))))
 
   ;; Pack validated unprotected-header summary into one non-negative 61-bit `i64`:
   ;;   `((uend-rel * 16777218) + (ukid-rel + 1)) * 66 + (ukid-len + 1)` (`<= 1.86e16 << 2^60`).
@@ -758,9 +783,8 @@
                (if (< ur 0)
                  ur
                  (let ((uend (+ off (unprot-res-end-rel ur))))
-                   (if (and (> lo 0) (>= prot-cnt 0)
-                            (not (headers-disjoint-loop buf prot-body prot-end prot-cnt
-                                                        ubody uend lo (+ (+ prot-cnt lo) 1))))
+                   (if (and (> lo 0) (> prot-cnt 0)
+                            (not (headers-disjoint? buf prot-body prot-end prot-cnt ubody uend lo)))
                      -7
                      ur))))))))))
 
@@ -1096,7 +1120,7 @@
         (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 68) (+ wp 1) 161) (+ wp 2) 1) (+ wp 3) 56)
                 (+ wp 4) mag))))
 
-  ;; Exact deterministic CBOR byte size of complete tagged/untagged RFC 9052 COSE_Sign1, or -14.
+  ;; Exact deterministic CBOR byte size of complete tagged/untagged RFC 9052 COSE_Sign1 (<= 16 MiB), or -14.
   (def cose-encode-sign1-size ((tagged bool) (alg i64) (kid-len i64)
                                (detached bool) (pay-len i64) (sig-len i64)) -> i64
     (let ((prot-sz (sign1-prot-bstr-size alg)))
@@ -1112,10 +1136,11 @@
                (hdr-sz (if tagged 2 1)))
            (if (or (< pay-sz 0) (< sig-sz 0))
              -14
-             (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))))))
+             (let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))
+               (if (> total 16777216) -14 total))))))))
 
   ;; Zero-alloc deterministic RFC 9052 COSE_Sign1 encoder; emitted bytes immediately pass `cose-validate-sign1-into`.
-  ;; Leaves `dst` completely untouched on any invalid argument or insufficient buffer capacity.
+  ;; Enforces total wire message length <= 16 MiB and leaves `dst` completely untouched on any error.
   (def cose-encode-sign1-into ((tagged bool) (alg i64)
                                (kid &u8-vec) (kid-off i64) (kid-len i64)
                                (detached bool) (pay &u8-vec) (pay-off i64) (pay-len i64)
@@ -1146,4 +1171,69 @@
                 (if detached
                   (put-u8 d3 p-pay 246)
                   (write-cbor-bstr d3 p-pay pay pay-off pay-len))))
-          (write-cbor-bstr d4 p-sig sig sig-off sig-len))))))
+          (write-cbor-bstr d4 p-sig sig sig-off sig-len)))))
+
+  ;; Byte size of canonical protected bstr `{ 1: alg }` for Mac0 `alg` (5/6/7), or -14 if not a Mac0 alg.
+  (def- mac0-prot-bstr-size ((alg i64)) -> i64
+    (case alg
+      (5 4)
+      (6 4)
+      (7 4)
+      (else -14)))
+
+  ;; Write canonical protected bstr `{ 1: alg }` for Mac0 `alg` (5/6/7) at `dst[wp..]`.
+  (def- write-mac0-prot ((dst !u8-vec) (wp i64) (alg i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 dst wp 67) (+ wp 1) 161) (+ wp 2) 1) (+ wp 3) alg))
+
+  ;; Exact deterministic CBOR byte size of complete tagged/untagged RFC 9052 COSE_Mac0 (<= 16 MiB), or -14.
+  (def cose-encode-mac0-size ((tagged bool) (alg i64) (kid-len i64)
+                              (detached bool) (pay-len i64) (tag-len i64)) -> i64
+    (let ((prot-sz (mac0-prot-bstr-size alg)))
+      (cond
+        ((< prot-sz 0) -14)
+        ((or (< kid-len 0) (> kid-len 64)) -14)
+        ((and detached (not (= pay-len 0))) -14)
+        ((not (cose-alg-sig-len-ok? alg tag-len)) -14)
+        (t
+         (let ((pay-sz (if detached 1 (cbor-bstr-size pay-len)))
+               (tag-sz (cbor-bstr-size tag-len))
+               (unprot-sz (if (= kid-len 0) 1 (+ 2 (cbor-bstr-size kid-len))))
+               (hdr-sz (if tagged 2 1)))
+           (if (or (< pay-sz 0) (< tag-sz 0))
+             -14
+             (let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz tag-sz))))
+               (if (> total 16777216) -14 total))))))))
+
+  ;; Zero-alloc deterministic RFC 9052 COSE_Mac0 encoder; emitted bytes immediately pass `cose-validate-mac0-into`.
+  ;; Enforces total wire message length <= 16 MiB and leaves `dst` completely untouched on any error.
+  (def cose-encode-mac0-into ((tagged bool) (alg i64)
+                              (kid &u8-vec) (kid-off i64) (kid-len i64)
+                              (detached bool) (pay &u8-vec) (pay-off i64) (pay-len i64)
+                              (tag &u8-vec) (tag-off i64) (tag-len i64)
+                              (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (cose-encode-mac0-size tagged alg kid-len detached pay-len tag-len)))
+      (if (or (< total 0)
+              (not (check-span (u8-vec-len kid) kid-off kid-len))
+              (not (check-span (u8-vec-len pay) pay-off pay-len))
+              (not (check-span (u8-vec-len tag) tag-off tag-len))
+              (not (check-span (u8-vec-len dst) dst-off total)))
+        dst
+        (let* ((p-arr (if tagged (+ dst-off 1) dst-off))
+               (p-prot (+ p-arr 1))
+               (p-unprot (+ p-prot (mac0-prot-bstr-size alg)))
+               (unprot-sz (if (= kid-len 0) 1 (+ 2 (cbor-bstr-size kid-len))))
+               (p-pay (+ p-unprot unprot-sz))
+               (p-tag (+ p-pay (if detached 1 (cbor-bstr-size pay-len))))
+               ((d0 !u8-vec) (if tagged (put-u8 dst dst-off 209) dst))
+               ((d1 !u8-vec) (put-u8 d0 p-arr 132))
+               ((d2 !u8-vec) (write-mac0-prot d1 p-prot alg))
+               ((d3 !u8-vec)
+                (if (= kid-len 0)
+                  (put-u8 d2 p-unprot 160)
+                  (write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 4)
+                                   (+ p-unprot 2) kid kid-off kid-len)))
+               ((d4 !u8-vec)
+                (if detached
+                  (put-u8 d3 p-pay 246)
+                  (write-cbor-bstr d3 p-pay pay pay-off pay-len))))
+          (write-cbor-bstr d4 p-tag tag tag-off tag-len))))))

@@ -4,6 +4,8 @@
   formal proofs for `lib/cose_checked.aln` (RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1,
   COSE_Mac0, and CWT Claims Anti-CVE Wire Validator + Canonical Deterministic CBOR Encoders),
   extracted mechanically into `CoseCheckedExtracted.lean`.
+  All concrete end-to-end witnesses reduce directly over the extracted `CoseCheckedExtracted`
+  functions with zero mirror definitions and zero bridge lemmas.
   Attribution: Clean-room checked-wire pattern inspired by `anthropics/rattle`
   (`https://github.com/anthropics/rattle`, Anthropic PBC, Apache-2.0).
 -/
@@ -255,7 +257,7 @@ theorem cose_pack_fix61_bounds
   · unfold cose_checked_cose_encode_mac_structure_size_typed; dsimp only
     split <;> (simp only [Bool.or_eq_true, decide_eq_true_eq] at *; omega)
 
-/-! ## Section 2: Universal Security Invariants (Algorithm Pinning, Sig Length, Header Anti-CVE, Encoder Atomicity) -/
+/-! ## Section 2: Universal Security Invariants (Algorithm Pinning, Sig Length, Float16 NaN, Header Anti-CVE, Encoder 16 MiB Cap & Atomicity) -/
 
 /-- Universal algorithm bitmask bounds and `alg <-> idx` round-trip bijection for all supported IANA COSE algorithms. -/
 theorem cose_alg_bit_bounds_and_roundtrip (alg : Int) :
@@ -342,7 +344,7 @@ theorem cose_disallowed_alg_rejected_with_neg9
              hseen, hcrit, hdis, Bool.not_false]
 
 /-- Universal exact signature / MAC tag byte-length enforcement (`cose-alg-sig-len-ok?`):
-    ES256/EdDSA/HMAC512 = 64, ES384 = 96, ES512 = 132, PS256/384/512 in 256..512,
+    ES256/EdDSA(Ed25519)/HMAC512 = 64, ES384 = 96, ES512 = 132, PS256/384/512 in 256..512,
     HMAC256 = 32, HMAC384 = 48, and all unsupported algorithms return `false`. -/
 theorem cose_alg_sig_len_exact_characterization (alg slen : Int) :
     cose_checked_cose_alg_sig_len_ok_p_typed alg slen = true ↔
@@ -374,6 +376,26 @@ theorem cose_alg_sig_len_exact_characterization (alg slen : Int) :
   by_cases h10 : alg = 7
   · subst h10; simp [decide_eq_true_eq]
   simp [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10]
+
+/-- Universal RFC 8949 s4.2.1 canonical float16 NaN uniqueness: `0x7e00` (`32256`) is accepted,
+    negative float16 NaN `0xfe00` (`65024`) is rejected, and across every float16 NaN bit pattern
+    (`lo % 32768 > 31744`), ONLY `0x7e00` is accepted. -/
+theorem cose_float16_canon_nan_rejects_neg_nan (lo : Int) :
+    cose_checked_float_canon_p_typed 25 0 32256 = true ∧
+    cose_checked_float_canon_p_typed 25 0 65024 = false ∧
+    (0 ≤ lo → lo ≤ 65535 → Int.fmod lo 32768 > 31744 →
+      (cose_checked_float_canon_p_typed 25 0 lo = true ↔ lo = 32256)) := by
+  refine ⟨by decide, by decide, ?_⟩
+  intro hlo0 hlo1 hnan
+  unfold cose_checked_float_canon_p_typed
+  simp only [↓reduceDIte, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h
+    rcases h with ⟨⟨⟨_, _⟩, _⟩, h1 | h2⟩
+    · omega
+    · exact h2
+  · intro h
+    exact ⟨⟨⟨trivial, hlo0⟩, hlo1⟩, Or.inr h⟩
 
 /-- Universal unprotected header security (`-7` / `-11`): for any valid, strictly-ordered unprotected
     header entry, label `1` (`alg`) is always rejected with `-7`, label `2` (`crit`) is always rejected
@@ -499,8 +521,28 @@ theorem cose_encode_sig_mac_error_leaves_dst_untouched
     unfold cose_checked_cose_encode_mac_structure_into_typed; dsimp only
     rw [nested_or5_true _ _ _ _ _ herr]; simp
 
-/-- Universal encoder atomicity (`COSE_Sign1`): on any invalid algorithm/length/detached mismatch
-    or OOB source/destination span, `cose-encode-sign1-into` returns `dst` completely untouched. -/
+/-- Universal total 16 MiB wire cap for `COSE_Sign1` and `COSE_Mac0` encoders:
+    both `cose-encode-sign1-size` and `cose-encode-mac0-size` NEVER exceed `16777216` (16 MiB),
+    and reject any payload whose envelope overhead pushes total wire length past `16777216` with `-14`
+    (exact boundary: `16777138 -> 16777216`, `16777139 -> -14` for tagged ES256;
+    `16777170 -> 16777216`, `16777171 -> -14` for tagged HMAC256). -/
+theorem cose_encode_total_16m_wire_cap
+    (tagged : Bool) (alg kid_len : Int) (detached : Bool) (pay_len sig_len : Int) :
+    cose_checked_cose_encode_sign1_size_typed tagged alg kid_len detached pay_len sig_len ≤ 16777216 ∧
+    cose_checked_cose_encode_mac0_size_typed tagged alg kid_len detached pay_len sig_len ≤ 16777216 ∧
+    cose_checked_cose_encode_sign1_size_typed true (-7) 0 false 16777138 64 = 16777216 ∧
+    cose_checked_cose_encode_sign1_size_typed true (-7) 0 false 16777139 64 = -14 ∧
+    cose_checked_cose_encode_mac0_size_typed true 5 0 false 16777170 32 = 16777216 ∧
+    cose_checked_cose_encode_mac0_size_typed true 5 0 false 16777171 32 = -14 := by
+  refine ⟨?_, ?_, by decide, by decide, by decide, by decide⟩
+  · unfold cose_checked_cose_encode_sign1_size_typed; dsimp only
+    repeat (first | split | omega)
+  · unfold cose_checked_cose_encode_mac0_size_typed; dsimp only
+    repeat (first | split | omega)
+
+/-- Universal encoder atomicity (`COSE_Sign1`): on any invalid algorithm/length/detached mismatch,
+    total length > 16 MiB (`-14`), or OOB source/destination span, `cose-encode-sign1-into` returns
+    `dst` completely untouched. -/
 theorem cose_encode_sign1_error_leaves_dst_untouched
     (tagged : Bool) (alg : Int)
     (kid : List Int) (kid_off kid_len : Int)
@@ -520,613 +562,188 @@ theorem cose_encode_sign1_error_leaves_dst_untouched
   unfold cose_checked_cose_encode_sign1_into_typed; dsimp only
   rw [nested_or5_true _ _ _ _ _ herr]; simp
 
-/-! ## Section 3: Concrete End-to-End Extracted Witnesses (RFC 9052 / RFC 9053 / RFC 8392) -/
+/-- Universal encoder atomicity (`COSE_Mac0`): on any invalid algorithm/length/detached mismatch,
+    total length > 16 MiB (`-14`), or OOB source/destination span, `cose-encode-mac0-into` returns
+    `dst` completely untouched. -/
+theorem cose_encode_mac0_error_leaves_dst_untouched
+    (tagged : Bool) (alg : Int)
+    (kid : List Int) (kid_off kid_len : Int)
+    (detached : Bool)
+    (pay : List Int) (pay_off pay_len : Int)
+    (tag : List Int) (tag_off tag_len : Int)
+    (dst : List Int) (dst_off : Int)
+    (herr :
+      cose_checked_cose_encode_mac0_size_typed tagged alg kid_len detached pay_len tag_len < 0 ∨
+      cose_checked_check_span_typed (aU8VecLenTyped kid) kid_off kid_len = false ∨
+      cose_checked_check_span_typed (aU8VecLenTyped pay) pay_off pay_len = false ∨
+      cose_checked_check_span_typed (aU8VecLenTyped tag) tag_off tag_len = false ∨
+      cose_checked_check_span_typed (aU8VecLenTyped dst) dst_off
+        (cose_checked_cose_encode_mac0_size_typed tagged alg kid_len detached pay_len tag_len) = false) :
+    cose_checked_cose_encode_mac0_into_typed
+      tagged alg kid kid_off kid_len detached pay pay_off pay_len tag tag_off tag_len dst dst_off = dst := by
+  unfold cose_checked_cose_encode_mac0_into_typed; dsimp only
+  rw [nested_or5_true _ _ _ _ _ herr]; simp
 
-private def eval_copy_u8_span (out : List Int) (wp : Int) (src : List Int) (sp : Int) : Nat → List Int
-  | 0 => out
-  | n + 1 =>
-    if (((decide (sp >= 0)) && (decide (sp < aU8VecLenTyped src))) &&
-        (decide (wp >= 0))) && (decide (wp < aU8VecLenTyped out))
-    then eval_copy_u8_span (cose_checked_put_u8_typed out wp (aU8VecRefTyped src sp)) (wp + 1) src (sp + 1) n
-    else out
-
-private theorem eval_copy_u8_span_eq (out : List Int) (wp : Int) (src : List Int) (sp rem : Int)
-    (h : rem ≥ 0) :
-    cose_checked_copy_u8_span_typed out wp src sp rem h =
-      eval_copy_u8_span out wp src sp rem.toNat := by
-  fun_induction cose_checked_copy_u8_span_typed out wp src sp rem h with
-  | case1 out wp sp rem h hle =>
-    rw [show rem.toNat = 0 by omega]; rfl
-  | case2 out wp sp rem h hgt hcond ih =>
-    rw [show rem.toNat = (rem - 1).toNat + 1 by omega]
-    simp only [eval_copy_u8_span, hcond, ↓reduceIte, ih]
-  | case3 out wp sp rem h hgt hcond =>
-    rw [show rem.toNat = (rem - 1).toNat + 1 by omega]
-    simp only [eval_copy_u8_span, hcond, Bool.false_eq_true, ↓reduceIte]
-
-private def eval_utf8_loop (buf : List Int) (i end_v : Int) : Nat → Bool
-  | 0 => if i >= end_v then decide (i = end_v) else false
-  | n + 1 =>
-    if i >= end_v then decide (i = end_v)
-    else
-      let st := cose_checked_utf8_step_typed buf i end_v
-      if (decide (st > 0)) && (decide (st <= end_v - i))
-      then eval_utf8_loop buf (i + st) end_v n
-      else false
-
-private theorem eval_utf8_loop_eq (buf : List Int) (i end_v rem : Int) (h : rem ≥ 0) :
-    cose_checked_utf8_loop_typed buf i end_v rem h = eval_utf8_loop buf i end_v rem.toNat := by
-  induction hn : rem.toNat generalizing i rem with
-  | zero =>
-    rw [cose_checked_utf8_loop_typed]
-    simp only [show rem ≤ 0 by omega, ↓reduceDIte, eval_utf8_loop, dite_eq_ite]
-  | succ k ih =>
-    rw [cose_checked_utf8_loop_typed]
-    simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte, eval_utf8_loop]
-    split; · rfl
-    · split
-      · exact ih _ (rem - 1) (by omega) (by omega)
-      · rfl
-
-private def eval_printable_ascii_loop (buf : List Int) (i end_v : Int) : Nat → Bool
-  | 0 => if i >= end_v then decide (i = end_v) else false
-  | n + 1 =>
-    if i >= end_v then decide (i = end_v)
-    else
-      let b := cose_checked_get_u8_typed buf i
-      if (decide (b >= 32)) && (decide (b <= 126))
-      then eval_printable_ascii_loop buf (i + 1) end_v n
-      else false
-
-private theorem eval_printable_ascii_loop_eq (buf : List Int) (i end_v rem : Int) (h : rem ≥ 0) :
-    cose_checked_printable_ascii_loop_typed buf i end_v rem h =
-      eval_printable_ascii_loop buf i end_v rem.toNat := by
-  induction hn : rem.toNat generalizing i rem with
-  | zero =>
-    rw [cose_checked_printable_ascii_loop_typed]
-    simp only [show rem ≤ 0 by omega, ↓reduceDIte, eval_printable_ascii_loop, dite_eq_ite]
-  | succ k ih =>
-    rw [cose_checked_printable_ascii_loop_typed]
-    simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte, eval_printable_ascii_loop]
-    split; · rfl
-    · split
-      · exact ih _ (rem - 1) (by omega) (by omega)
-      · rfl
-
-private def eval_bytes_cmp_loop (buf : List Int) (s1 e1 s2 e2 : Int) : Nat → Int
-  | 0 => if s1 >= e1 then (if s2 < e2 then (-1) else 0) else if s2 >= e2 then 1 else 0
-  | n + 1 =>
-    if s1 >= e1 then (if s2 < e2 then (-1) else 0)
-    else if s2 >= e2 then 1
-    else
-      let b1 := cose_checked_get_u8_typed buf s1
-      let b2 := cose_checked_get_u8_typed buf s2
-      if b1 < b2 then (-1) else if b1 > b2 then 1 else eval_bytes_cmp_loop buf (s1 + 1) e1 (s2 + 1) e2 n
-
-private theorem eval_bytes_cmp_loop_eq (buf : List Int) (s1 e1 s2 e2 rem : Int) (h : rem ≥ 0) :
-    cose_checked_bytes_cmp_loop_typed buf s1 e1 s2 e2 rem h =
-      eval_bytes_cmp_loop buf s1 e1 s2 e2 rem.toNat := by
-  induction hn : rem.toNat generalizing s1 s2 rem with
-  | zero =>
-    rw [cose_checked_bytes_cmp_loop_typed]
-    simp only [show rem ≤ 0 by omega, ↓reduceDIte, eval_bytes_cmp_loop, dite_eq_ite]
-  | succ k ih =>
-    rw [cose_checked_bytes_cmp_loop_typed]
-    simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte, eval_bytes_cmp_loop]
-    split; · simp only [dite_eq_ite]
-    · split; · rfl
-      · split; · rfl
-        · split; · rfl
-          · exact ih _ _ (rem - 1) (by omega) (by omega)
-
-private def eval_crit_elems_loop (buf : List Int) (pos end_v : Int) (mask : Int) : Nat → Int
-  | 0 => pos * 8 + mask
-  | n + 1 =>
-    let st := cose_checked_crit_elem_step_typed buf pos end_v mask
-    if st < 0 then (-11) else eval_crit_elems_loop buf (Int.fdiv st 8) end_v (Int.fmod st 8) n
-
-private theorem eval_crit_elems_loop_eq (buf : List Int) (pos end_v rem mask : Int) (h : rem ≥ 0) :
-    cose_checked_crit_elems_loop_typed buf pos end_v rem mask h =
-      eval_crit_elems_loop buf pos end_v mask rem.toNat := by
-  induction hn : rem.toNat generalizing pos rem mask with
-  | zero =>
-    rw [cose_checked_crit_elems_loop_typed]
-    simp only [show rem ≤ 0 by omega, ↓reduceDIte, eval_crit_elems_loop]
-  | succ k ih =>
-    rw [cose_checked_crit_elems_loop_typed]
-    simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte, eval_crit_elems_loop]
-    split
-    · rfl
-    · exact ih _ (rem - 1) _ (by omega) (by omega)
-
-private def eval_bytes_lt (buf : List Int) (s1 e1 s2 e2 : Int) : Bool :=
-  decide ((let l1 := e1 - s1; let l2 := e2 - s2
-           if l1 < 0 then 0 else if l2 < 0 then 0
-           else eval_bytes_cmp_loop buf s1 e1 s2 e2 (if l1 < l2 then l1 else l2).toNat) = (-1))
-
-private def eval_cbor_det_leaf_end (buf : List Int) (pos end_v : Int) : Int :=
-  let npos := cose_checked_cbor_head_next_typed buf pos end_v
-  if npos < 0 then (-2)
-  else
-    let mt := cose_checked_cbor_mt_typed buf pos
-    let hi := cose_checked_cbor_arg_hi_typed buf pos
-    let lo := cose_checked_cbor_arg_lo_typed buf pos
-    if ((decide (mt = 0)) || (decide (mt = 1))) || (decide (mt = 7)) then npos
-    else if (decide (mt = 2)) || (decide (mt = 3)) then
-      if ((decide (hi > 0)) || (decide (lo < 0))) || (decide (lo > end_v - npos)) then (-2)
-      else if (if mt = 3 then
-                 !(if npos < 0 then false else if npos + lo < npos then false
-                   else if npos + lo > aU8VecLenTyped buf then false
-                   else eval_utf8_loop buf npos (npos + lo) ((npos + lo) - npos).toNat)
-               else false) then (-2)
-      else npos + lo
-    else if mt = 4 then
-      if ((decide (hi > 0)) || (decide (lo < 0))) || (decide (lo > end_v - npos)) then (-2)
-      else if lo = 0 then npos else (-1)
-    else if mt = 5 then
-      if ((decide (hi > 0)) || (decide (lo < 0))) || (decide (lo > Int.fdiv (end_v - npos) 2)) then (-2)
-      else if lo = 0 then npos else (-1)
-    else if mt = 6 then (-1) else (-2)
-
-private def eval_cbor_det_loop (buf : List Int) (base pos end_v mode d s0 p0 s1 p1 s2 p2 s3 p3 s4 p4 : Int) :
-    Nat → Int
-  | 0 => (-2)
-  | n + 1 =>
-    if mode = 1 then
-      if d = 0 then pos
-      else
-        let kind := cose_checked_st_kind_typed s0
-        let rem := cose_checked_st_rem_typed s0
-        if (decide (kind = 3)) || ((!(decide (kind = 1))) && (decide (rem <= 1))) then
-          eval_cbor_det_loop buf base pos end_v 1 (d - 1) s1 p1 s2 p2 s3 p3 s4 p4 0 0 n
-        else if (if kind = 1 then if cose_checked_pk_ks_typed p0 >= 0 then
-                  !eval_bytes_lt buf (base + cose_checked_pk_ks_typed p0)
-                    (base + cose_checked_pk_ke_typed p0) (base + cose_checked_st_cks_typed s0) pos
-                  else false else false) then (-2)
-        else
-          let ns0 := if kind = 1 then cose_checked_pack_st_typed rem (-1) 2
-                     else if kind = 0 then cose_checked_pack_st_typed (rem - 1) (-1) 0
-                     else cose_checked_pack_st_typed (rem - 1) (pos - base) 1
-          let np0 := if kind = 1 then cose_checked_pack_pk_typed (cose_checked_st_cks_typed s0) (pos - base) else p0
-          eval_cbor_det_loop buf base pos end_v 0 d ns0 np0 s1 p1 s2 p2 s3 p3 s4 p4 n
-    else
-      let le := eval_cbor_det_leaf_end buf pos end_v
-      if le = (-2) then (-2)
-      else if le >= 0 then
-        if d = 0 then le
-        else eval_cbor_det_loop buf base le end_v 1 d s0 p0 s1 p1 s2 p2 s3 p3 s4 p4 n
-      else if d >= 5 then (-2)
-      else
-        let npos := cose_checked_cbor_head_next_typed buf pos end_v
-        eval_cbor_det_loop buf base npos end_v 0 (d + 1)
-          (cose_checked_cbor_det_push_st_typed buf base pos npos)
-          (cose_checked_cbor_det_push_pk_typed buf pos) s0 p0 s1 p1 s2 p2 s3 p3 n
-
-private theorem eval_cbor_det_leaf_end_eq (buf : List Int) (pos end_v : Int) :
-    cose_checked_cbor_det_leaf_end_typed buf pos end_v = eval_cbor_det_leaf_end buf pos end_v := by
-  unfold cose_checked_cbor_det_leaf_end_typed cose_checked_utf8_valid_p_typed eval_cbor_det_leaf_end
-  dsimp only
-  simp -zeta -zetaDelta only [eval_utf8_loop_eq, dite_eq_ite]
-
-private theorem eval_bytes_lt_eq (buf : List Int) (s1 e1 s2 e2 : Int) :
-    cose_checked_bytes_lt_p_typed buf s1 e1 s2 e2 = eval_bytes_lt buf s1 e1 s2 e2 := by
-  unfold cose_checked_bytes_lt_p_typed cose_checked_bytes_cmp_typed eval_bytes_lt
-  dsimp only
-  congr 1
-  split
-  · rfl
-  · split
-    · rfl
-    · rw [eval_bytes_cmp_loop_eq]; rfl
-
-private theorem eval_cbor_det_loop_eq (buf : List Int)
-    (base pos end_v mode d s0 p0 s1 p1 s2 p2 s3 p3 s4 p4 fuel : Int) (h : fuel ≥ 0) :
-    cose_checked_cbor_det_loop_typed buf base pos end_v mode d s0 p0 s1 p1 s2 p2 s3 p3 s4 p4 fuel h =
-      eval_cbor_det_loop buf base pos end_v mode d s0 p0 s1 p1 s2 p2 s3 p3 s4 p4 fuel.toNat := by
-  induction hn : fuel.toNat generalizing pos mode d s0 p0 s1 p1 s2 p2 s3 p3 s4 p4 fuel with
-  | zero =>
-    rw [cose_checked_cbor_det_loop_typed, eval_cbor_det_loop]
-    simp only [show fuel ≤ 0 by omega, ↓reduceDIte]
-  | succ k ih =>
-    rw [cose_checked_cbor_det_loop_typed, eval_cbor_det_loop]
-    split
-    · omega
-    · split
-      · split
-        · rfl
-        · dsimp only
-          simp -zeta -zetaDelta only [eval_bytes_lt_eq, dite_eq_ite]
-          repeat (first | rfl | exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ (fuel - 1) (by omega) (by omega) | split)
-      · dsimp only
-        rw [eval_cbor_det_leaf_end_eq]
-        repeat (first | rfl | exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ (fuel - 1) (by omega) (by omega) | split)
-
-private def eval_cbor_skip_det_item (buf : List Int) (pos end_v : Int) : Int :=
-  if pos < 0 then (-2)
-  else if pos >= end_v then (-2)
-  else if end_v > aU8VecLenTyped buf then (-2)
-  else if end_v - pos > 16777216 then (-2)
-  else eval_cbor_det_loop buf pos pos end_v 0 0 0 0 0 0 0 0 0 0 0 0 (((end_v - pos) * 3) + 2).toNat
-
-private theorem eval_cbor_skip_det_item_eq (buf : List Int) (pos end_v : Int) :
-    cose_checked_cbor_skip_det_item_typed buf pos end_v = eval_cbor_skip_det_item buf pos end_v := by
-  unfold cose_checked_cbor_skip_det_item_typed eval_cbor_skip_det_item
-  simp -zeta -zetaDelta only [eval_cbor_det_loop_eq, dite_eq_ite]
-
-private def eval_parse_hdr_key_end (buf : List Int) (pos end_v trunc_err bad_err : Int) : Int :=
-  let npos := cose_checked_cbor_head_next_typed buf pos end_v
-  if npos < 0 then trunc_err
-  else
-    let mt := cose_checked_cbor_mt_typed buf pos
-    let hi := cose_checked_cbor_arg_hi_typed buf pos
-    let lo := cose_checked_cbor_arg_lo_typed buf pos
-    if (decide (mt = 0)) || (decide (mt = 1)) then npos
-    else if mt = 3 then
-      if ((decide (hi > 0)) || (decide (lo < 0))) || (decide (lo > end_v - npos)) then trunc_err
-      else if !(if npos < 0 then false else if npos + lo < npos then false
-                else if npos + lo > aU8VecLenTyped buf then false
-                else eval_utf8_loop buf npos (npos + lo) ((npos + lo) - npos).toNat) then trunc_err
-      else npos + lo
-    else bad_err
-
-private theorem eval_parse_hdr_key_end_eq (buf : List Int) (pos end_v trunc_err bad_err : Int) :
-    cose_checked_parse_hdr_key_end_typed buf pos end_v trunc_err bad_err =
-      eval_parse_hdr_key_end buf pos end_v trunc_err bad_err := by
-  unfold cose_checked_parse_hdr_key_end_typed eval_parse_hdr_key_end cose_checked_utf8_valid_p_typed
-  dsimp only
-  simp -zeta -zetaDelta only [eval_utf8_loop_eq, dite_eq_ite]
-
-private def eval_validate_crit_val (buf : List Int) (pos end_v : Int) : Int :=
-  let npos := cose_checked_cbor_head_next_typed buf pos end_v
-  if npos < 0 then (-11)
-  else
-    let mt := cose_checked_cbor_mt_typed buf pos
-    let hi := cose_checked_cbor_arg_hi_typed buf pos
-    let lo := cose_checked_cbor_arg_lo_typed buf pos
-    if !(decide (mt = 4)) then (-11) else if hi > 0 then (-11)
-    else if lo < 1 then (-11) else if lo > 3 then (-11)
-    else if lo > end_v - npos then (-11)
-    else eval_crit_elems_loop buf npos end_v 0 lo.toNat
-
-private theorem eval_validate_crit_val_eq (buf : List Int) (pos end_v : Int) :
-    cose_checked_validate_crit_val_typed buf pos end_v = eval_validate_crit_val buf pos end_v := by
-  unfold cose_checked_validate_crit_val_typed eval_validate_crit_val
-  dsimp only
-  repeat (first | rfl | (split <;> simp_all only [eval_crit_elems_loop_eq]))
-
-private def eval_validate_ctype_val (buf : List Int) (pos end_v cbor_err : Int) : Int :=
-  let npos := cose_checked_cbor_head_next_typed buf pos end_v
-  if npos < 0 then cbor_err
-  else
-    let mt := cose_checked_cbor_mt_typed buf pos
-    let hi := cose_checked_cbor_arg_hi_typed buf pos
-    let lo := cose_checked_cbor_arg_lo_typed buf pos
-    if mt = 0 then npos
-    else if mt = 3 then
-      if hi > 0 then cbor_err else if lo < 0 then cbor_err else if lo > end_v - npos then cbor_err
-      else if lo = 0 then (-13)
-      else if !(eval_printable_ascii_loop buf npos (npos + lo) lo.toNat) then (-13)
-      else npos + lo
-    else (-13)
-
-private theorem eval_validate_ctype_val_eq (buf : List Int) (pos end_v cbor_err : Int) :
-    cose_checked_validate_ctype_val_typed buf pos end_v cbor_err =
-      eval_validate_ctype_val buf pos end_v cbor_err := by
-  unfold cose_checked_validate_ctype_val_typed eval_validate_ctype_val
-  dsimp only
-  repeat (first | rfl | (split <;> simp_all only [eval_printable_ascii_loop_eq]))
-
-private def eval_parse_prot_step (buf : List Int) (off pos end_v pks pke flags seen cmask aidx : Int) : Int :=
-  let ke := eval_parse_hdr_key_end buf pos end_v (-5) (-5)
-  if ke < 0 then (-5)
-  else if (if pks >= 0 then !eval_bytes_lt buf pks pke pos ke else false) then (-5)
-  else
-    let lbl := cose_checked_hdr_known_label_typed buf pos
-    if lbl = 1 then
-      let vn := cose_checked_cbor_head_next_typed buf ke end_v
-      if vn < 0 then (-5)
-      else
-        let vmt := cose_checked_cbor_mt_typed buf ke
-        if (!(decide (vmt = 0))) && (!(decide (vmt = 1))) then (-8)
-        else cose_checked_pack_pstep_typed (vn - off) 0 cmask (seen + 1)
-               (cose_checked_alg_to_idx_typed (cose_checked_decode_alg_int_typed buf ke))
-    else if lbl = 2 then
-      if !(cose_checked_flag_set_p_typed flags 8) then (-11)
-      else
-        let cr := eval_validate_crit_val buf ke end_v
-        if cr < 0 then (-11)
-        else cose_checked_pack_pstep_typed (Int.fdiv cr 8 - off) 0 (Int.fmod cr 8) seen aidx
-    else if lbl = 3 then
-      let vn := eval_validate_ctype_val buf ke end_v (-5)
-      if vn < 0 then vn else cose_checked_pack_pstep_typed (vn - off) 0 cmask (seen + 2) aidx
-    else if lbl = 4 then
-      let vp := cose_checked_validate_kid_val_typed buf ke end_v (-5)
-      if vp < 0 then vp
-      else
-        let kl := cose_checked_cbor_arg_lo_typed buf ke
-        cose_checked_pack_pstep_typed (vp + kl - off) kl cmask (seen + 4) aidx
-    else
-      let vn := eval_cbor_skip_det_item buf ke end_v
-      if vn < 0 then (-5) else cose_checked_pack_pstep_typed (vn - off) 0 cmask seen aidx
-
-private theorem eval_parse_prot_step_eq (buf : List Int) (off pos end_v pks pke flags seen cmask aidx : Int) :
-    cose_checked_parse_prot_step_typed buf off pos end_v pks pke flags seen cmask aidx =
-      eval_parse_prot_step buf off pos end_v pks pke flags seen cmask aidx := by
-  unfold cose_checked_parse_prot_step_typed eval_parse_prot_step
-  simp only [eval_parse_hdr_key_end_eq, eval_bytes_lt_eq,
-    eval_validate_crit_val_eq, eval_validate_ctype_val_eq, eval_cbor_skip_det_item_eq, dite_eq_ite]
-  repeat (first | rfl | split)
-
-private def eval_parse_prot_loop (buf : List Int)
-    (off pos end_v pks pke flags kind alg_mask seen cmask aidx krel klen : Int) : Nat → Int
-  | 0 => cose_checked_parse_prot_finish_typed pos end_v kind alg_mask seen cmask aidx krel klen
-  | n + 1 =>
-    let st := eval_parse_prot_step buf off pos end_v pks pke flags seen cmask aidx
-    if st < 0 then st
-    else
-      let naidx := Int.fmod st 16
-      let q1 := Int.fdiv st 16
-      let nseen := Int.fmod q1 8
-      let q2 := Int.fdiv q1 8
-      let ncmask := Int.fmod q2 8
-      let q3 := Int.fdiv q2 8
-      let kstep := Int.fmod q3 65
-      let nrel := Int.fdiv q3 65
-      let nkrel := if kstep > 0 then nrel - kstep else krel
-      let nklen := if kstep > 0 then kstep else klen
-      let ke := eval_parse_hdr_key_end buf pos end_v (-5) (-5)
-      eval_parse_prot_loop buf off (off + nrel) end_v pos ke flags kind alg_mask nseen ncmask naidx nkrel nklen n
-
-private theorem eval_parse_prot_loop_eq (buf : List Int)
-    (off pos end_v rem pks pke flags kind alg_mask seen cmask aidx krel klen : Int) (h : rem ≥ 0) :
-    cose_checked_parse_prot_loop_typed buf off pos end_v rem pks pke flags kind alg_mask seen cmask aidx krel klen h =
-      eval_parse_prot_loop buf off pos end_v pks pke flags kind alg_mask seen cmask aidx krel klen rem.toNat := by
-  induction hn : rem.toNat generalizing pos rem pks pke seen cmask aidx krel klen with
-  | zero =>
-    rw [cose_checked_parse_prot_loop_typed]
-    simp only [show rem ≤ 0 by omega, ↓reduceDIte, eval_parse_prot_loop]
-  | succ k ih =>
-    rw [cose_checked_parse_prot_loop_typed]
-    simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte, eval_parse_prot_loop]
-    rw [eval_parse_prot_step_eq]
-    split
-    · rfl
-    · rw [eval_parse_hdr_key_end_eq]
-      simp only [dite_eq_ite]
-      exact ih _ (rem - 1) _ _ _ _ _ _ _ (by omega) (by omega)
-
-private def eval_headers_disjoint_loop (buf : List Int) (pp pend prem up uend urem : Int) : Nat → Bool
-  | 0 => if (decide (prem <= 0)) || (decide (urem <= 0)) then true else false
-  | n + 1 =>
-    if (decide (prem <= 0)) || (decide (urem <= 0)) then true
-    else
-      let pke := eval_parse_hdr_key_end buf pp pend (-5) (-5)
-      let uke := eval_parse_hdr_key_end buf up uend (-6) (-6)
-      if (decide (pke < 0)) || (decide (uke < 0)) then false
-      else
-        let cmp :=
-          let l1 := pke - pp; let l2 := uke - up
-          if l1 < 0 then 0 else if l2 < 0 then 0
-          else eval_bytes_cmp_loop buf pp pke up uke (if l1 < l2 then l1 else l2).toNat
-        if cmp = 0 then false
-        else if cmp < 0 then
-          let pn := eval_cbor_skip_det_item buf pke pend
-          if pn < 0 then false else eval_headers_disjoint_loop buf pn pend (prem - 1) up uend urem n
-        else
-          let un := eval_cbor_skip_det_item buf uke uend
-          if un < 0 then false else eval_headers_disjoint_loop buf pp pend prem un uend (urem - 1) n
-
-private theorem eval_headers_disjoint_loop_eq (buf : List Int) (pp pend prem up uend urem fuel : Int) (h : fuel ≥ 0) :
-    cose_checked_headers_disjoint_loop_typed buf pp pend prem up uend urem fuel h =
-      eval_headers_disjoint_loop buf pp pend prem up uend urem fuel.toNat := by
-  induction hn : fuel.toNat generalizing pp prem up urem fuel with
-  | zero =>
-    rw [cose_checked_headers_disjoint_loop_typed]
-    simp only [show fuel ≤ 0 by omega, ↓reduceDIte, eval_headers_disjoint_loop, dite_eq_ite]
-  | succ k ih =>
-    rw [cose_checked_headers_disjoint_loop_typed]
-    simp only [show ¬ (fuel ≤ 0) by omega, ↓reduceDIte, eval_headers_disjoint_loop]
-    split
-    · rfl
-    · rw [eval_parse_hdr_key_end_eq, eval_parse_hdr_key_end_eq]
-      split
-      · rfl
-      · have hcmp : cose_checked_bytes_cmp_typed buf pp (eval_parse_hdr_key_end buf pp pend (-5) (-5))
-              up (eval_parse_hdr_key_end buf up uend (-6) (-6)) =
-            (let l1 := eval_parse_hdr_key_end buf pp pend (-5) (-5) - pp
-             let l2 := eval_parse_hdr_key_end buf up uend (-6) (-6) - up
-             if l1 < 0 then 0 else if l2 < 0 then 0
-             else eval_bytes_cmp_loop buf pp (eval_parse_hdr_key_end buf pp pend (-5) (-5))
-                    up (eval_parse_hdr_key_end buf up uend (-6) (-6)) (if l1 < l2 then l1 else l2).toNat) := by
-          unfold cose_checked_bytes_cmp_typed; dsimp only
-          split; · rfl
-          · split; · rfl
-            · rw [eval_bytes_cmp_loop_eq]; rfl
-        rw [hcmp]
-        split
-        · rfl
-        · split
-          · rw [eval_cbor_skip_det_item_eq]
-            split; · rfl
-            · exact ih _ _ _ _ (fuel - 1) (by omega) (by omega)
-          · rw [eval_cbor_skip_det_item_eq]
-            split; · rfl
-            · exact ih _ _ _ _ (fuel - 1) (by omega) (by omega)
-
-private def eval_parse_unprot_step (buf : List Int) (off pos end_v pks pke prot_seen krel klen : Int) : Int :=
-  let ke := eval_parse_hdr_key_end buf pos end_v (-2) (-6)
-  if ke < 0 then ke
-  else if (if pks >= 0 then !eval_bytes_lt buf pks pke pos ke else false) then (-6)
-  else
-    let lbl := cose_checked_hdr_known_label_typed buf pos
-    if lbl = 1 then (-7)
-    else if lbl = 2 then (-11)
-    else if lbl = 3 then
-      if Int.fmod (Int.fdiv prot_seen 2) 2 = 1 then (-7)
-      else
-        let vn := eval_validate_ctype_val buf ke end_v (-2)
-        if vn < 0 then vn else cose_checked_pack_unprot_res_typed (vn - off) krel klen
-    else if lbl = 4 then
-      if Int.fmod (Int.fdiv prot_seen 4) 2 = 1 then (-7)
-      else
-        let vp := cose_checked_validate_kid_val_typed buf ke end_v (-2)
-        if vp < 0 then vp
-        else
-          let kl := cose_checked_cbor_arg_lo_typed buf ke
-          cose_checked_pack_unprot_res_typed (vp + kl - off) (vp - off) kl
-    else if ke >= end_v then (-2)
-    else
-      let vn := eval_cbor_skip_det_item buf ke end_v
-      if vn < 0 then (-6) else cose_checked_pack_unprot_res_typed (vn - off) krel klen
-
-private theorem eval_parse_unprot_step_eq (buf : List Int) (off pos end_v pks pke prot_seen krel klen : Int) :
-    cose_checked_parse_unprot_step_typed buf off pos end_v pks pke prot_seen krel klen =
-      eval_parse_unprot_step buf off pos end_v pks pke prot_seen krel klen := by
-  unfold cose_checked_parse_unprot_step_typed eval_parse_unprot_step
-  simp -zeta -zetaDelta only [eval_parse_hdr_key_end_eq, eval_bytes_lt_eq,
-    eval_validate_ctype_val_eq, eval_cbor_skip_det_item_eq, dite_eq_ite]
-
-private def eval_parse_unprot_loop (buf : List Int) (off pos end_v pks pke prot_seen krel klen : Int) : Nat → Int
-  | 0 => cose_checked_pack_unprot_res_typed (pos - off) krel klen
-  | n + 1 =>
-    let st := eval_parse_unprot_step buf off pos end_v pks pke prot_seen krel klen
-    if st < 0 then st
-    else
-      let ke := eval_parse_hdr_key_end buf pos end_v (-2) (-6)
-      eval_parse_unprot_loop buf off (off + cose_checked_unprot_res_end_rel_typed st) end_v
-        pos ke prot_seen (cose_checked_unprot_res_kid_rel_typed st) (cose_checked_unprot_res_kid_len_typed st) n
-
-private theorem eval_parse_unprot_loop_eq (buf : List Int)
-    (off pos end_v rem pks pke prot_seen krel klen : Int) (h : rem ≥ 0) :
-    cose_checked_parse_unprot_loop_typed buf off pos end_v rem pks pke prot_seen krel klen h =
-      eval_parse_unprot_loop buf off pos end_v pks pke prot_seen krel klen rem.toNat := by
-  induction hn : rem.toNat generalizing pos rem pks pke krel klen with
-  | zero =>
-    rw [cose_checked_parse_unprot_loop_typed]
-    simp only [show rem ≤ 0 by omega, ↓reduceDIte, eval_parse_unprot_loop]
-  | succ k ih =>
-    rw [cose_checked_parse_unprot_loop_typed]
-    simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte, eval_parse_unprot_loop]
-    rw [eval_parse_unprot_step_eq]
-    split
-    · rfl
-    · rw [eval_parse_hdr_key_end_eq]
-      exact ih _ (rem - 1) _ _ _ _ (by omega) (by omega)
-
-private def eval_cwt_map_loop (buf : List Int) (pos end_v pks pke : Int) : Nat → Int
-  | 0 => if pos = end_v then 0 else (-10)
-  | n + 1 =>
-    let ke := cose_checked_cbor_head_next_typed buf pos end_v
-    if ke < 0 then (-10)
-    else
-      let kmt := cose_checked_cbor_mt_typed buf pos
-      if (!(decide (kmt = 0))) && (!(decide (kmt = 1))) then (-10)
-      else if (if pks >= 0 then !eval_bytes_lt buf pks pke pos ke else false) then (-10)
-      else
-        let ve := eval_cbor_skip_det_item buf ke end_v
-        if ve < 0 then (-10) else eval_cwt_map_loop buf ve end_v pos ke n
-
-private theorem eval_cwt_map_loop_eq (buf : List Int) (pos end_v rem pks pke : Int) (h : rem ≥ 0) :
-    cose_checked_cwt_map_loop_typed buf pos end_v rem pks pke h =
-      eval_cwt_map_loop buf pos end_v pks pke rem.toNat := by
-  induction hn : rem.toNat generalizing pos rem pks pke with
-  | zero =>
-    rw [cose_checked_cwt_map_loop_typed]
-    simp only [show rem ≤ 0 by omega, ↓reduceDIte, eval_cwt_map_loop, dite_eq_ite]
-  | succ k ih =>
-    rw [cose_checked_cwt_map_loop_typed, eval_cwt_map_loop]
-    simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte]
-    simp only [eval_bytes_lt_eq, eval_cbor_skip_det_item_eq, dite_eq_ite]
-    repeat (first | rfl | exact ih _ (rem - 1) _ _ (by omega) (by omega) | split)
-
-private def eval_validate_prot_bucket (buf : List Int) (off prot_off prot_len flags kind alg_mask : Int) : Int :=
-  if prot_len <= 0 then (-5)
-  else
-    let prot_end := prot_off + prot_len
-    let mpos := cose_checked_cbor_head_next_typed buf prot_off prot_end
-    if mpos < 0 then (-5)
-    else
-      let mt := cose_checked_cbor_mt_typed buf prot_off
-      let hi := cose_checked_cbor_arg_hi_typed buf prot_off
-      let lo := cose_checked_cbor_arg_lo_typed buf prot_off
-      if !(decide (mt = 5)) then (-5) else if hi > 0 then (-5)
-      else if lo <= 0 then (-5) else if lo > Int.fdiv (prot_end - mpos) 2 then (-5)
-      else eval_parse_prot_loop buf off mpos prot_end (-1) (-1) flags kind alg_mask 0 0 10 (-1) (-1) lo.toNat
-
-private theorem eval_validate_prot_bucket_eq (buf : List Int) (off prot_off prot_len flags kind alg_mask : Int) :
-    cose_checked_validate_prot_bucket_typed buf off prot_off prot_len flags kind alg_mask =
-      eval_validate_prot_bucket buf off prot_off prot_len flags kind alg_mask := by
-  unfold cose_checked_validate_prot_bucket_typed eval_validate_prot_bucket
-  dsimp only
-  repeat (first | rfl | (split <;> simp_all only [eval_parse_prot_loop_eq]))
-
-private def eval_validate_unprot_bucket (buf : List Int)
-    (off upos end_v prot_body prot_end prot_cnt prot_seen : Int) : Int :=
-  let ubody := cose_checked_cbor_head_next_typed buf upos end_v
-  if ubody < 0 then (-2)
-  else
-    let mt := cose_checked_cbor_mt_typed buf upos
-    let hi := cose_checked_cbor_arg_hi_typed buf upos
-    let lo := cose_checked_cbor_arg_lo_typed buf upos
-    if !(decide (mt = 5)) then (-6) else if hi > 0 then (-2)
-    else if lo < 0 then (-2) else if lo > Int.fdiv (end_v - ubody) 2 then (-2)
-    else
-      let ur := eval_parse_unprot_loop buf off ubody end_v (-1) (-1) prot_seen (-1) (-1) lo.toNat
-      if ur < 0 then ur
-      else
-        let uend := off + cose_checked_unprot_res_end_rel_typed ur
-        if (if lo > 0 then if prot_cnt >= 0 then
-              !(eval_headers_disjoint_loop buf prot_body prot_end prot_cnt ubody uend lo ((prot_cnt + lo) + 1).toNat)
-            else false else false) then (-7) else ur
-
-private theorem eval_validate_unprot_bucket_eq (buf : List Int)
-    (off upos end_v prot_body prot_end prot_cnt prot_seen : Int) :
-    cose_checked_validate_unprot_bucket_typed buf off upos end_v prot_body prot_end prot_cnt prot_seen =
-      eval_validate_unprot_bucket buf off upos end_v prot_body prot_end prot_cnt prot_seen := by
-  unfold cose_checked_validate_unprot_bucket_typed eval_validate_unprot_bucket
-  dsimp only
-  repeat (first | rfl | (split <;> simp_all only [eval_parse_unprot_loop_eq, eval_headers_disjoint_loop_eq]))
-
-private def eval_validate_cwt_payload (buf : List Int) (pay_off pay_len : Int) : Int :=
-  if pay_len <= 0 then (-10)
-  else
-    let pay_end := pay_off + pay_len
-    let mpos := cose_checked_cbor_head_next_typed buf pay_off pay_end
-    if mpos < 0 then (-10)
-    else
-      let mt := cose_checked_cbor_mt_typed buf pay_off
-      let hi := cose_checked_cbor_arg_hi_typed buf pay_off
-      let lo := cose_checked_cbor_arg_lo_typed buf pay_off
-      if !(decide (mt = 5)) then (-10) else if hi > 0 then (-10)
-      else if lo < 0 then (-10) else if lo > Int.fdiv (pay_end - mpos) 2 then (-10)
-      else eval_cwt_map_loop buf mpos pay_end (-1) (-1) lo.toNat
-
-private theorem eval_validate_cwt_payload_eq (buf : List Int) (pay_off pay_len : Int) :
-    cose_checked_validate_cwt_payload_typed buf pay_off pay_len =
-      eval_validate_cwt_payload buf pay_off pay_len := by
-  unfold cose_checked_validate_cwt_payload_typed eval_validate_cwt_payload
-  dsimp only
-  repeat (first | rfl | (split <;> simp_all only [eval_cwt_map_loop_eq]))
-
-private def eval_write_cbor_bstr (out : List Int) (wp : Int) (src : List Int) (sp slen : Int) : List Int :=
-  if slen < 0 then out
-  else
-    let hs := cose_checked_cbor_uint_head_size_typed slen
-    let o0 := cose_checked_write_cbor_head_typed out wp 2 slen
-    eval_copy_u8_span o0 (wp + hs) src sp slen.toNat
-
-private theorem eval_write_cbor_bstr_eq (out : List Int) (wp : Int) (src : List Int) (sp slen : Int) :
-    cose_checked_write_cbor_bstr_typed out wp src sp slen =
-      eval_write_cbor_bstr out wp src sp slen := by
-  unfold cose_checked_write_cbor_bstr_typed eval_write_cbor_bstr
-  split <;> simp_all only [eval_copy_u8_span_eq]
+/-! ## Section 3: Direct End-to-End Extracted Witnesses (Zero Mirror Definitions) -/
 
 private def sig64 : List Int := List.replicate 64 171
 private def sig63 : List Int := List.replicate 63 171
 private def mac32 : List Int := List.replicate 32 205
 private def mac31 : List Int := List.replicate 31 205
 
-set_option maxRecDepth 4096 in
+private theorem u8_wrap_of_range (v : Int) (hv0 : 0 ≤ v) (hv1 : v ≤ 255) : aU8Wrap v = v := by
+  unfold aU8Wrap
+  have hm : v % 256 = v := Int.emod_eq_of_lt hv0 (by omega)
+  omega
+
+private theorem list_set_append_cons (pre : List Int) (x : Int) (rest : List Int) (v : Int) :
+    (pre ++ x :: rest).set pre.length v = (pre ++ [v]) ++ rest := by
+  induction pre with
+  | nil => rfl
+  | cons a tl ih => simp only [List.cons_append, List.length_cons, List.set_cons_succ, ih]
+
+private theorem u8_set_append_cons (pre : List Int) (x : Int) (rest : List Int) (v : Int)
+    (hv0 : 0 ≤ v) (hv1 : v ≤ 255) :
+    cose_checked_put_u8_typed (pre ++ x :: rest) (pre.length : Int) v = (pre ++ [v]) ++ rest := by
+  have hlen : aU8VecLenTyped (pre ++ x :: rest) = ((pre.length + 1 + rest.length : Nat) : Int) := by
+    unfold aU8VecLenTyped; rw [Int.ofNat_eq_natCast]; simp only [List.length_append, List.length_cons]; omega
+  have hcond :
+      ((((decide ((pre.length : Int) ≥ 0)) && (decide ((pre.length : Int) < aU8VecLenTyped (pre ++ x :: rest)))) &&
+        (decide (v ≥ 0))) && (decide (v ≤ 255))) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, hlen]; omega
+  unfold cose_checked_put_u8_typed
+  simp only [hcond, ↓reduceDIte]
+  unfold aU8VecSetTyped
+  simp only [show ¬ ((pre.length : Int) < 0) by omega, ↓reduceIte, Int.toNat_natCast,
+             u8_wrap_of_range v hv0 hv1]
+  exact list_set_append_cons pre x rest v
+
+private theorem copy_u8_span_const_tail (k : Nat) :
+    ∀ (pre : List Int) (v : Int) (_hv0 : 0 ≤ v) (_hv1 : v ≤ 255) (src : List Int) (sp : Int)
+      (_hsrc : ∀ j : Nat, j < k →
+        0 ≤ sp + (j : Int) ∧ sp + (j : Int) < aU8VecLenTyped src ∧ aU8VecRefTyped src (sp + (j : Int)) = v),
+    cose_checked_copy_u8_span_typed (pre ++ List.replicate k 0) (pre.length : Int) src sp (k : Int) (by omega) =
+      pre ++ List.replicate k v := by
+  induction k with
+  | zero =>
+    intro pre v _hv0 _hv1 src sp _hsrc
+    unfold cose_checked_copy_u8_span_typed
+    simp only [show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte, List.replicate_zero]
+  | succ m ih =>
+    intro pre v hv0 hv1 src sp hsrc
+    conv => lhs; unfold cose_checked_copy_u8_span_typed
+    have h0 := hsrc 0 (by omega)
+    have h0' : 0 ≤ sp ∧ sp < aU8VecLenTyped src ∧ aU8VecRefTyped src sp = v := by
+      simpa only [show sp + ((0 : Nat) : Int) = sp by omega] using h0
+    have hlen : aU8VecLenTyped (pre ++ List.replicate (m + 1) 0) = ((pre.length + (m + 1) : Nat) : Int) := by
+      unfold aU8VecLenTyped; rw [Int.ofNat_eq_natCast]; simp only [List.length_append, List.length_replicate]
+    have hcond :
+        ((((decide (sp ≥ 0)) && (decide (sp < aU8VecLenTyped src))) &&
+          (decide ((pre.length : Int) ≥ 0))) &&
+         (decide ((pre.length : Int) < aU8VecLenTyped (pre ++ List.replicate (m + 1) 0)))) = true := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq, hlen]; omega
+    simp only [show ¬ (((m + 1 : Nat) : Int) ≤ 0) by omega, hcond, ↓reduceDIte, h0'.2.2]
+    rw [List.replicate_succ, u8_set_append_cons pre 0 (List.replicate m 0) v hv0 hv1]
+    have hstep := ih (pre ++ [v]) v hv0 hv1 src (sp + 1) (fun j hj => by
+      have hm := hsrc (j + 1) (by omega)
+      have heq : sp + 1 + (j : Int) = sp + ((j + 1 : Nat) : Int) := by omega
+      rw [heq]; exact hm)
+    have hlenp : ((pre ++ [v]).length : Int) = (pre.length : Int) + 1 := by
+      simp only [List.length_append, List.length_singleton]; omega
+    rw [hlenp] at hstep
+    have hsub : ((m + 1 : Nat) : Int) - 1 = (m : Int) := by omega
+    simp only [hsub]
+    rw [hstep, List.append_assoc, List.singleton_append, ← List.replicate_succ]
+
+private theorem u8_ref_replicate (n : Nat) (v : Int) (hv0 : 0 ≤ v) (hv1 : v ≤ 255) (j : Nat) (hj : j < n) :
+    0 ≤ (j : Int) ∧ (j : Int) < aU8VecLenTyped (List.replicate n v) ∧
+      aU8VecRefTyped (List.replicate n v) (j : Int) = v := by
+  refine ⟨by omega, ?_, ?_⟩
+  · unfold aU8VecLenTyped; rw [Int.ofNat_eq_natCast]; simp only [List.length_replicate]; omega
+  · unfold aU8VecRefTyped
+    simp only [show ¬ ((j : Int) < 0) by omega, ↓reduceIte, Int.toNat_natCast,
+               List.getElem?_replicate, hj, ↓reduceIte, Option.getD_some,
+               u8_wrap_of_range v hv0 hv1]
+
+private theorem u8_len_put (out : List Int) (wp b : Int) :
+    aU8VecLenTyped (cose_checked_put_u8_typed out wp b) = aU8VecLenTyped out := by
+  unfold cose_checked_put_u8_typed; split
+  · unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)
+  · rfl
+
+private theorem put_u8_eq_set (xs : List Int) (wp b : Int)
+    (h0 : 0 ≤ wp) (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :
+    cose_checked_put_u8_typed xs wp b = xs.set wp.toNat b := by
+  unfold cose_checked_put_u8_typed
+  simp only [show ((((decide (wp ≥ 0)) && (decide (wp < aU8VecLenTyped xs))) && (decide (b ≥ 0))) && (decide (b ≤ 255))) = true by
+               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega,
+             ↓reduceDIte]
+  unfold aU8VecSetTyped
+  simp only [show ¬ (wp < 0) by omega, ↓reduceIte, u8_wrap_of_range b hb0 hb1]
+
+private theorem put_u8_append_left (xs tail : List Int) (wp b : Int)
+    (h0 : 0 ≤ wp) (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :
+    cose_checked_put_u8_typed (xs ++ tail) wp b = cose_checked_put_u8_typed xs wp b ++ tail := by
+  have hlt : wp.toNat < xs.length := by
+    unfold aU8VecLenTyped at h1; rw [Int.ofNat_eq_natCast] at h1; omega
+  have hlen : aU8VecLenTyped (xs ++ tail) = aU8VecLenTyped xs + aU8VecLenTyped tail := by
+    unfold aU8VecLenTyped
+    rw [List.length_append, Int.ofNat_eq_natCast, Int.ofNat_eq_natCast, Int.ofNat_eq_natCast]; omega
+  have htn : 0 ≤ aU8VecLenTyped tail := Int.natCast_nonneg _
+  unfold cose_checked_put_u8_typed
+  simp only [show ((((decide (wp ≥ 0)) && (decide (wp < aU8VecLenTyped (xs ++ tail)))) && (decide (b ≥ 0))) && (decide (b ≤ 255))) = true by
+               simp only [Bool.and_eq_true, decide_eq_true_eq, hlen]; omega,
+             show ((((decide (wp ≥ 0)) && (decide (wp < aU8VecLenTyped xs))) && (decide (b ≥ 0))) && (decide (b ≤ 255))) = true by
+               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega,
+             ↓reduceDIte]
+  unfold aU8VecSetTyped
+  simp only [show ¬ (wp < 0) by omega, ↓reduceIte]
+  simp [List.set_append_left, hlt]
+
+private theorem u8_len_write_cbor_head (out : List Int) (wp mt v : Int) :
+    aU8VecLenTyped (cose_checked_write_cbor_head_typed out wp mt v) = aU8VecLenTyped out := by
+  unfold cose_checked_write_cbor_head_typed cose_checked_write_be16_typed cose_checked_write_be32_typed
+  dsimp only
+  repeat (first | rfl | rw [u8_len_put] | split)
+
+private theorem u8_len_write_sign1_prot (out : List Int) (wp alg : Int) :
+    aU8VecLenTyped (cose_checked_write_sign1_prot_typed out wp alg) = aU8VecLenTyped out := by
+  unfold cose_checked_write_sign1_prot_typed; dsimp only
+  split <;> repeat rw [u8_len_put]
+
+private theorem u8_len_write_mac0_prot (out : List Int) (wp alg : Int) :
+    aU8VecLenTyped (cose_checked_write_mac0_prot_typed out wp alg) = aU8VecLenTyped out := by
+  unfold cose_checked_write_mac0_prot_typed
+  repeat rw [u8_len_put]
+
+private theorem copy_u8_span_2 (out : List Int) (wp b0 b1 : Int)
+    (hw0 : 0 ≤ wp) (hw1 : wp + 1 < aU8VecLenTyped out)
+    (hb0 : 0 ≤ b0 ∧ b0 ≤ 255) (hb1 : 0 ≤ b1 ∧ b1 ≤ 255) :
+    cose_checked_copy_u8_span_typed out wp [b0, b1] 0 2 (by omega) =
+      cose_checked_put_u8_typed (cose_checked_put_u8_typed out wp b0) (wp + 1) b1 := by
+  have hlen2 : aU8VecLenTyped [b0, b1] = 2 := rfl
+  have href0 : aU8VecRefTyped [b0, b1] 0 = b0 := by
+    unfold aU8VecRefTyped; simp only [show ¬ ((0 : Int) < 0) by omega, ↓reduceIte]
+    exact u8_wrap_of_range b0 hb0.1 hb0.2
+  have href1 : aU8VecRefTyped [b0, b1] 1 = b1 := by
+    unfold aU8VecRefTyped; simp only [show ¬ ((1 : Int) < 0) by omega, ↓reduceIte]
+    exact u8_wrap_of_range b1 hb1.1 hb1.2
+  conv => lhs; unfold cose_checked_copy_u8_span_typed
+  have hc0 : ((((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aU8VecLenTyped [b0, b1]))) &&
+               (decide (wp ≥ 0))) && (decide (wp < aU8VecLenTyped out))) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, hlen2]; omega
+  simp only [show ¬ ((2 : Int) ≤ 0) by omega, hc0, ↓reduceDIte, href0,
+             show (0 : Int) + 1 = 1 by omega, show (2 : Int) - 1 = 1 by omega]
+  conv => lhs; unfold cose_checked_copy_u8_span_typed
+  have hc1 : ((((decide ((1 : Int) ≥ 0)) && (decide ((1 : Int) < aU8VecLenTyped [b0, b1]))) &&
+               (decide (wp + 1 ≥ 0))) &&
+              (decide (wp + 1 < aU8VecLenTyped (cose_checked_put_u8_typed out wp b0)))) = true := by
+    rw [u8_len_put]; simp only [Bool.and_eq_true, decide_eq_true_eq, hlen2]; omega
+  simp only [show ¬ ((1 : Int) ≤ 0) by omega, hc1, ↓reduceDIte, href1,
+             show (1 : Int) - 1 = 0 by omega]
+  conv => lhs; unfold cose_checked_copy_u8_span_typed
+  simp only [show (0 : Int) ≤ 0 by omega, ↓reduceDIte]
+
 /-- Concrete end-to-end witness: valid tagged ES256 (`-7`) `COSE_Sign1` with unprotected `kid`
     passes `cose-validate-sign1-into` with exact metadata slots (`rc = 80`, `kind = 18`, `tagged = 1`,
     `alg = -7`, `sig_len = 64`, `kid_len = 2`) and `cose-sign1-valid? = true`. -/
@@ -1142,14 +759,21 @@ theorem witness_valid_es256_sign1 :
     aI64VecRefTyped m 13 = 2 ∧
     cose_checked_cose_sign1_valid_p_typed msg 0 80 1 1 1024 = true := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_sign1_valid_p_typed, cose_checked_cose_validate_sign1_typed,
-    cose_checked_cose_validate_sign1_into_typed, cose_checked_validate_cose_into_typed,
-    cose_checked_validate_cose_body_typed, cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  simp +ground [sig64, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cbor_head_next_typed,
+    cose_checked_validate_kid_val_typed, cose_checked_bytes_cmp_loop_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_headers_disjoint_loop_typed, cose_checked_headers_disjoint_p_typed,
+    cose_checked_parse_unprot_step_typed, cose_checked_parse_unprot_loop_typed,
+    cose_checked_validate_unprot_bucket_typed, cose_checked_cwt_map_loop_typed,
+    cose_checked_validate_cwt_payload_typed, cose_checked_finish_pay_and_sig_typed,
+    cose_checked_validate_cose_body_typed, cose_checked_validate_cose_into_typed,
+    cose_checked_cose_validate_sign1_typed]
 
-set_option maxRecDepth 4096 in
-/-- Concrete end-to-end witness: valid untagged EdDSA (`-8`) `COSE_Sign1` passes
+/-- Concrete end-to-end witness: valid untagged EdDSA (`-8`, Ed25519 64 B) `COSE_Sign1` passes
     `cose-validate-sign1-into` with `rc = 75`, `kind = 18`, `tagged = 0`, `alg = -8`, `sig_len = 64`. -/
 theorem witness_valid_eddsa_sign1 :
     let msg : List Int :=
@@ -1161,12 +785,17 @@ theorem witness_valid_eddsa_sign1 :
     aI64VecRefTyped m 3 = -8 ∧
     aI64VecRefTyped m 11 = 64 := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_validate_sign1_into_typed, cose_checked_validate_cose_into_typed,
-    cose_checked_validate_cose_body_typed, cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  simp +ground [sig64, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cbor_head_next_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_parse_unprot_loop_typed, cose_checked_validate_unprot_bucket_typed,
+    cose_checked_cwt_map_loop_typed, cose_checked_validate_cwt_payload_typed,
+    cose_checked_finish_pay_and_sig_typed, cose_checked_validate_cose_body_typed,
+    cose_checked_validate_cose_into_typed]
 
-set_option maxRecDepth 4096 in
 /-- Concrete end-to-end witness: valid tagged HMAC256 (`5`) `COSE_Mac0` passes
     `cose-validate-mac0-into` with `rc = 44`, `kind = 17`, `tagged = 1`, `alg = 5`, `sig_len = 32`,
     and `cose-mac0-valid? = true`. -/
@@ -1181,13 +810,17 @@ theorem witness_valid_hmac256_mac0 :
     aI64VecRefTyped m 11 = 32 ∧
     cose_checked_cose_mac0_valid_p_typed msg 0 44 1 128 1024 = true := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_mac0_valid_p_typed, cose_checked_cose_validate_mac0_typed,
-    cose_checked_cose_validate_mac0_into_typed, cose_checked_validate_cose_into_typed,
-    cose_checked_validate_cose_body_typed, cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  simp +ground [mac32, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cbor_head_next_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_parse_unprot_loop_typed, cose_checked_validate_unprot_bucket_typed,
+    cose_checked_cwt_map_loop_typed, cose_checked_validate_cwt_payload_typed,
+    cose_checked_finish_pay_and_sig_typed, cose_checked_validate_cose_body_typed,
+    cose_checked_validate_cose_into_typed, cose_checked_cose_validate_mac0_typed]
 
-set_option maxRecDepth 4096 in
 /-- Concrete end-to-end witness: CWT claims map validation (`FLAG-VALIDATE-CWT = 4`) accepts a valid
     deterministic CBOR CWT claims map `{1: "a", 4: 10}` and rejects a non-map payload with `-10`. -/
 theorem witness_valid_cwt_claims_map :
@@ -1198,34 +831,72 @@ theorem witness_valid_cwt_claims_map :
     cose_checked_cose_validate_sign1_typed cwt_ok 0 80 4 1 1024 = 80 ∧
     cose_checked_cose_validate_sign1_typed cwt_bad 0 76 4 1 1024 = -10 := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_validate_sign1_typed,
-    cose_checked_cose_validate_sign1_into_typed, cose_checked_validate_cose_into_typed,
-    cose_checked_validate_cose_body_typed, cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  simp +ground [sig64, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_utf8_step_typed, cose_checked_utf8_loop_typed,
+    cose_checked_bytes_cmp_loop_typed, cose_checked_cbor_head_next_typed,
+    cose_checked_cbor_det_leaf_end_typed, cose_checked_cbor_det_loop_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_parse_unprot_loop_typed, cose_checked_validate_unprot_bucket_typed,
+    cose_checked_cwt_map_loop_typed, cose_checked_validate_cwt_payload_typed,
+    cose_checked_finish_pay_and_sig_typed, cose_checked_validate_cose_body_typed,
+    cose_checked_validate_cose_into_typed, cose_checked_cose_validate_sign1_typed]
 
-set_option maxRecDepth 4096 in
-/-- Concrete end-to-end anti-CVE witness: header-shadowing (`kid` in both protected and unprotected)
-    is rejected with `-7`; unprotected `alg` is rejected with `-7` (when protected has `alg`) or
-    `-8` (when protected omits `alg`). -/
+/-- Concrete end-to-end witness: RFC 8949 s4.2.1 float16 canonical NaN (`0x7e00`) is accepted inside
+    a CWT claims map while negative float16 NaN (`0xfe00`) is rejected with `-10`. -/
+theorem witness_float16_nan_0xfe00_rejected :
+    let cwt_pos_nan : List Int :=
+      [210, 132, 67, 161, 1, 38, 160, 69, 161, 1, 249, 126, 0, 88, 64] ++ sig64
+    let cwt_neg_nan : List Int :=
+      [210, 132, 67, 161, 1, 38, 160, 69, 161, 1, 249, 254, 0, 88, 64] ++ sig64
+    cose_checked_cose_validate_sign1_typed cwt_pos_nan 0 79 4 1 1024 = 79 ∧
+    cose_checked_cose_validate_sign1_typed cwt_neg_nan 0 79 4 1 1024 = -10 := by
+  dsimp only
+  simp +ground [sig64, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_float_canon_p_typed,
+    cose_checked_cbor_head_next_typed, cose_checked_cbor_det_leaf_end_typed,
+    cose_checked_cbor_det_loop_typed, cose_checked_parse_hdr_key_end_typed,
+    cose_checked_parse_prot_step_typed, cose_checked_parse_prot_loop_typed,
+    cose_checked_validate_prot_bucket_typed, cose_checked_parse_unprot_loop_typed,
+    cose_checked_validate_unprot_bucket_typed, cose_checked_cwt_map_loop_typed,
+    cose_checked_validate_cwt_payload_typed, cose_checked_finish_pay_and_sig_typed,
+    cose_checked_validate_cose_body_typed, cose_checked_validate_cose_into_typed,
+    cose_checked_cose_validate_sign1_typed]
+
+/-- Concrete end-to-end anti-CVE witness: header-shadowing (`kid` or custom tstr key `"x"` in both
+    protected and unprotected via `headers-disjoint?` / `headers-disjoint-loop`) is rejected with `-7`;
+    unprotected `alg` is rejected with `-7` (when protected has `alg`) or `-8` (when protected omits `alg`). -/
 theorem witness_cve_header_shadowing_and_unprot_alg :
     let shadow_kid : List Int :=
       [210, 132, 70, 162, 1, 38, 4, 65, 1, 161, 4, 65, 2, 66, 104, 105, 88, 64] ++ sig64
+    let shadow_tstr : List Int :=
+      [210, 132, 70, 162, 1, 38, 97, 120, 1, 161, 97, 120, 2, 66, 104, 105, 88, 64] ++ sig64
     let unprot_alg_with_prot : List Int :=
       [210, 132, 67, 161, 1, 38, 161, 1, 38, 66, 104, 105, 88, 64] ++ sig64
     let unprot_alg_missing_prot : List Int :=
       [210, 132, 68, 161, 4, 65, 1, 161, 1, 38, 66, 104, 105, 88, 64] ++ sig64
     cose_checked_cose_validate_sign1_typed shadow_kid 0 82 0 1 1024 = -7 ∧
+    cose_checked_cose_validate_sign1_typed shadow_tstr 0 82 0 1 1024 = -7 ∧
     cose_checked_cose_validate_sign1_typed unprot_alg_with_prot 0 78 0 1 1024 = -7 ∧
     cose_checked_cose_validate_sign1_typed unprot_alg_missing_prot 0 79 0 1 1024 = -8 := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_validate_sign1_typed,
-    cose_checked_cose_validate_sign1_into_typed, cose_checked_validate_cose_into_typed,
-    cose_checked_validate_cose_body_typed, cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  simp +ground [sig64, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_utf8_step_typed, cose_checked_utf8_loop_typed, cose_checked_bytes_cmp_loop_typed,
+    cose_checked_cbor_head_next_typed, cose_checked_cbor_det_leaf_end_typed,
+    cose_checked_cbor_det_loop_typed, cose_checked_validate_kid_val_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_headers_disjoint_loop_typed, cose_checked_headers_disjoint_p_typed,
+    cose_checked_parse_unprot_step_typed, cose_checked_parse_unprot_loop_typed,
+    cose_checked_validate_unprot_bucket_typed, cose_checked_validate_cose_body_typed,
+    cose_checked_validate_cose_into_typed, cose_checked_cose_validate_sign1_typed]
 
-set_option maxRecDepth 4096 in
 /-- Concrete end-to-end anti-CVE witness: cross-kind algorithm confusion (HMAC256 in `COSE_Sign1`,
     ES256 in `COSE_Mac0`) is rejected with `-9` even with full `alg_mask = 1023`, and truncated
     signatures / MAC tags (63 B for ES256, 31 B for HMAC256) are rejected with `-12`. -/
@@ -1243,14 +914,18 @@ theorem witness_cve_alg_confusion_and_bad_sig_len :
     cose_checked_cose_validate_sign1_typed bad_es256_sig 0 75 0 1 1024 = -12 ∧
     cose_checked_cose_validate_mac0_typed bad_hmac_tag 0 43 0 128 1024 = -12 := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_validate_sign1_typed, cose_checked_cose_validate_mac0_typed,
-    cose_checked_cose_validate_sign1_into_typed, cose_checked_cose_validate_mac0_into_typed,
-    cose_checked_validate_cose_into_typed, cose_checked_validate_cose_body_typed,
-    cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  simp +ground [sig64, sig63, mac32, mac31, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cbor_head_next_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_parse_unprot_loop_typed, cose_checked_validate_unprot_bucket_typed,
+    cose_checked_cwt_map_loop_typed, cose_checked_validate_cwt_payload_typed,
+    cose_checked_finish_pay_and_sig_typed, cose_checked_validate_cose_body_typed,
+    cose_checked_validate_cose_into_typed, cose_checked_cose_validate_sign1_typed,
+    cose_checked_cose_validate_mac0_typed]
 
-set_option maxRecDepth 4096 in
 /-- Concrete end-to-end anti-CVE witness: protected `crit` (`{1: -7, 2: [1]}`) is rejected with `-11`
     when `FLAG-ALLOW-CRIT=0` (`flags = 0`) and accepted when `flags = 8`; detached `null` payload
     is rejected with `-10` when `FLAG-ALLOW-DETACHED=0` (`flags = 0`) and accepted when `flags = 2`. -/
@@ -1264,13 +939,19 @@ theorem witness_cve_forbidden_crit_and_detached_payload :
     cose_checked_cose_validate_sign1_typed detached_msg 0 74 0 1 1024 = -10 ∧
     cose_checked_cose_validate_sign1_typed detached_msg 0 74 2 1 1024 = 74 := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_validate_sign1_typed,
-    cose_checked_cose_validate_sign1_into_typed, cose_checked_validate_cose_into_typed,
-    cose_checked_validate_cose_body_typed, cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  simp +ground [sig64, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_bytes_cmp_loop_typed,
+    cose_checked_cbor_head_next_typed, cose_checked_crit_elem_step_typed,
+    cose_checked_crit_elems_loop_typed, cose_checked_validate_crit_val_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_parse_unprot_loop_typed, cose_checked_validate_unprot_bucket_typed,
+    cose_checked_cwt_map_loop_typed, cose_checked_validate_cwt_payload_typed,
+    cose_checked_finish_pay_and_sig_typed, cose_checked_validate_cose_body_typed,
+    cose_checked_validate_cose_into_typed, cose_checked_cose_validate_sign1_typed]
 
-set_option maxRecDepth 2048 in
 /-- Concrete end-to-end encoder witness: `cose-encode-sig-structure-size` and
     `cose-encode-sig-structure-into` produce exact RFC 9052 `Sig_structure` CBOR bytes. -/
 theorem witness_encode_sig_structure_roundtrip :
@@ -1282,11 +963,10 @@ theorem witness_encode_sig_structure_roundtrip :
     cose_checked_cose_encode_sig_structure_into_typed prot 0 3 aad 0 0 pay 0 2 dst 0 =
       [132, 106, 83, 105, 103, 110, 97, 116, 117, 114, 101, 49, 67, 161, 1, 38, 64, 66, 104, 105] := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_encode_sig_structure_into_typed,
-    eval_write_cbor_bstr_eq, dite_eq_ite]
-  decide
+  simp +ground [aU8VecLenTyped, aU8VecRefTyped, aU8VecSetTyped, aU8Wrap,
+    cose_checked_write_cbor_head_typed, cose_checked_copy_u8_span_typed,
+    cose_checked_write_sig1_prefix_typed, cose_checked_cose_encode_sig_structure_into_typed]
 
-set_option maxRecDepth 2048 in
 /-- Concrete end-to-end encoder witness: `cose-encode-mac-structure-size` and
     `cose-encode-mac-structure-into` produce exact RFC 9052 `MAC_structure` CBOR bytes. -/
 theorem witness_encode_mac_structure_roundtrip :
@@ -1298,14 +978,13 @@ theorem witness_encode_mac_structure_roundtrip :
     cose_checked_cose_encode_mac_structure_into_typed prot 0 3 aad 0 0 pay 0 2 dst 0 =
       [132, 100, 77, 65, 67, 48, 67, 161, 1, 5, 64, 66, 104, 105] := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_encode_mac_structure_into_typed,
-    eval_write_cbor_bstr_eq, dite_eq_ite]
-  decide
+  simp +ground [aU8VecLenTyped, aU8VecRefTyped, aU8VecSetTyped, aU8Wrap,
+    cose_checked_write_cbor_head_typed, cose_checked_copy_u8_span_typed,
+    cose_checked_cose_encode_mac_structure_into_typed]
 
-set_option maxRecDepth 4096 in
-/-- Concrete end-to-end encoder-to-validator round-trip witness: `cose-encode-sign1-into` produces
-    canonical tagged ES256 `COSE_Sign1` bytes that validate cleanly through `cose-validate-sign1-into`
-    with matching `rc`, `alg`, `sig_len`, and `kid_len`. -/
+/-- Concrete end-to-end encoder-to-validator round-trip witness (`COSE_Sign1`): `cose-encode-sign1-into`
+    produces canonical tagged ES256 `COSE_Sign1` bytes that validate cleanly through
+    `cose-validate-sign1-into` with matching `rc`, `alg`, `sig_len`, and `kid_len`. -/
 theorem witness_encode_sign1_roundtrip :
     let kid : List Int := [1, 2]
     let pay : List Int := [104, 105]
@@ -1322,11 +1001,222 @@ theorem witness_encode_sign1_roundtrip :
     aI64VecRefTyped m 11 = 64 ∧
     aI64VecRefTyped m 13 = 2 := by
   dsimp only
-  simp -zeta -zetaDelta only [cose_checked_cose_encode_sign1_into_typed, eval_write_cbor_bstr_eq,
-    cose_checked_cose_validate_sign1_into_typed, cose_checked_validate_cose_into_typed,
-    cose_checked_validate_cose_body_typed, cose_checked_finish_pay_and_sig_typed,
-    eval_validate_prot_bucket_eq, eval_validate_unprot_bucket_eq, eval_validate_cwt_payload_eq, dite_eq_ite]
-  decide
+  have hsz : cose_checked_cose_encode_sign1_size_typed true (-7) 2 false 2 64 = 80 := by
+    simp +ground [cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cose_encode_sign1_size_typed]
+  have hpre : cose_checked_cose_encode_sign1_into_typed
+      true (-7) [1, 2] 0 2 false [104, 105] 0 2 sig64 0 64 (List.replicate 16 0 ++ List.replicate 64 0) 0 =
+      cose_checked_copy_u8_span_typed
+        ([210, 132, 67, 161, 1, 38, 161, 4, 66, 1, 2, 66, 104, 105, 88, 64] ++ List.replicate 64 0)
+        16 sig64 0 64 (by omega) := by
+    unfold cose_checked_cose_encode_sign1_into_typed; dsimp only
+    rw [hsz]
+    have hlen_dst : aU8VecLenTyped (List.replicate 16 0 ++ List.replicate 64 0) = 80 := by decide
+    have hlen_sig : aU8VecLenTyped sig64 = 64 := by decide
+    have hok :
+        (if _h : (80 : Int) < 0 then true
+         else if _h : !cose_checked_check_span_typed (aU8VecLenTyped [1, 2]) 0 2 then true
+         else if _h : !cose_checked_check_span_typed (aU8VecLenTyped [104, 105]) 0 2 then true
+         else if _h : !cose_checked_check_span_typed (aU8VecLenTyped sig64) 0 64 then true
+         else !cose_checked_check_span_typed (aU8VecLenTyped (List.replicate 16 0 ++ List.replicate 64 0)) 0 80) =
+        false := by
+      rw [hlen_dst, hlen_sig]; decide
+    rw [hok]; simp only [Bool.false_eq_true, ↓reduceDIte]
+    unfold cose_checked_write_cbor_bstr_typed; dsimp only
+    simp only [show ¬ ((64 : Int) < 0) by omega, show ¬ ((2 : Int) < 0) by omega,
+               show (if true = true then (0 : Int) + 1 else 0) = 1 by decide,
+               show (if (2 : Int) = 0 then (1 : Int) else 2 + cose_checked_cbor_bstr_size_typed 2) = 5 by decide,
+               show (if false = true then (1 : Int) else cose_checked_cbor_bstr_size_typed 2) = 3 by decide,
+               show cose_checked_sign1_prot_bstr_size_typed (-7) = 4 by decide,
+               show cose_checked_cbor_uint_head_size_typed 2 = 1 by decide,
+               show cose_checked_cbor_uint_head_size_typed 64 = 2 by decide,
+               show cose_checked_cbor_bstr_size_typed 2 = 3 by decide,
+               show (2 : Int) = 0 ↔ False by decide, ite_false, dite_false,
+               show (false : Bool) = true ↔ False by decide,
+               show (true : Bool) = true ↔ True by decide, ite_true, dite_true,
+               show (0 : Int) + 1 = 1 by decide, show (1 : Int) + 1 = 2 by decide,
+               show (2 : Int) + 3 = 5 by decide, show (2 : Int) + 4 = 6 by decide,
+               show (6 : Int) + 1 = 7 by decide, show (6 : Int) + 2 = 8 by decide,
+               show (8 : Int) + 1 = 9 by decide, show (6 : Int) + 5 = 11 by decide,
+               show (11 : Int) + 1 = 12 by decide, show (11 : Int) + 3 = 14 by decide,
+               show (14 : Int) + 2 = 16 by decide]
+    rw [copy_u8_span_2 _ 9 1 2 (by omega)
+          (by simp only [u8_len_write_cbor_head, u8_len_put, u8_len_write_sign1_prot, hlen_dst]; omega)
+          ⟨by omega, by omega⟩ ⟨by omega, by omega⟩]
+    rw [copy_u8_span_2 _ 12 104 105 (by omega)
+          (by simp only [u8_len_write_cbor_head, u8_len_put, u8_len_write_sign1_prot, hlen_dst]; omega)
+          ⟨by omega, by omega⟩ ⟨by omega, by omega⟩]
+    have h16 :
+        (cose_checked_write_cbor_head_typed
+          (cose_checked_put_u8_typed (cose_checked_put_u8_typed
+            (cose_checked_write_cbor_head_typed
+              (cose_checked_put_u8_typed (cose_checked_put_u8_typed
+                (cose_checked_write_cbor_head_typed
+                  (cose_checked_put_u8_typed (cose_checked_put_u8_typed
+                    (cose_checked_write_sign1_prot_typed
+                      (cose_checked_put_u8_typed
+                        (cose_checked_put_u8_typed (List.replicate 16 0 ++ List.replicate 64 0) 0 210)
+                        1 132)
+                      2 (-7))
+                    6 161) 7 4)
+                  8 2 2)
+                9 1) (9 + 1) 2)
+              11 2 2)
+            12 104) (12 + 1) 105)
+          14 2 64) =
+        [210, 132, 67, 161, 1, 38, 161, 4, 66, 1, 2, 66, 104, 105, 88, 64] ++ List.replicate 64 0 := by
+      unfold cose_checked_write_cbor_head_typed cose_checked_write_sign1_prot_typed; dsimp only
+      simp only [show (2 : Int) < 24 ↔ True by decide, show (64 : Int) < 24 ↔ False by decide,
+                 show (64 : Int) < 256 ↔ True by decide, show (-1 : Int) - (-7) < 24 ↔ True by decide,
+                 dite_true, dite_false]
+      repeat rw [put_u8_append_left _ (List.replicate 64 0) _ _ (by omega)
+                   (by simp only [u8_len_put, show aU8VecLenTyped (List.replicate 16 0) = 16 by decide]; omega)
+                   (by omega) (by omega)]
+      apply congrArg (· ++ List.replicate 64 0)
+      repeat rw [put_u8_eq_set _ _ _ (by omega)
+                   (by simp only [u8_len_put, aU8VecLenTyped, List.length_set, List.length_replicate, Int.ofNat_eq_natCast]; omega)
+                   (by omega) (by omega)]
+      simp +ground
+    rw [h16]
+  have henc : cose_checked_cose_encode_sign1_into_typed
+      true (-7) [1, 2] 0 2 false [104, 105] 0 2 sig64 0 64 (List.replicate 80 0) 0 =
+      [210, 132, 67, 161, 1, 38, 161, 4, 66, 1, 2, 66, 104, 105, 88, 64] ++ sig64 := by
+    rw [show List.replicate 80 (0 : Int) = List.replicate 16 0 ++ List.replicate 64 0 by decide, hpre]
+    exact copy_u8_span_const_tail 64 [210, 132, 67, 161, 1, 38, 161, 4, 66, 1, 2, 66, 104, 105, 88, 64]
+      171 (by omega) (by omega) sig64 0 (fun j hj => by
+        unfold sig64
+        simpa only [Int.zero_add] using u8_ref_replicate 64 171 (by omega) (by omega) j hj)
+  rw [henc]
+  refine ⟨hsz, ?_⟩
+  simp +ground [sig64, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cbor_head_next_typed,
+    cose_checked_validate_kid_val_typed, cose_checked_bytes_cmp_loop_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_headers_disjoint_loop_typed, cose_checked_headers_disjoint_p_typed,
+    cose_checked_parse_unprot_step_typed, cose_checked_parse_unprot_loop_typed,
+    cose_checked_validate_unprot_bucket_typed, cose_checked_cwt_map_loop_typed,
+    cose_checked_validate_cwt_payload_typed, cose_checked_finish_pay_and_sig_typed,
+    cose_checked_validate_cose_body_typed, cose_checked_validate_cose_into_typed]
+
+/-- Concrete end-to-end encoder-to-validator round-trip witness (`COSE_Mac0`): `cose-encode-mac0-into`
+    produces canonical tagged HMAC256 `COSE_Mac0` bytes that validate cleanly through
+    `cose-validate-mac0-into` with matching `rc`, `kind = 17`, `tagged = 1`, `alg = 5`, `tag_len = 32`,
+    and `kid_len = 2`. -/
+theorem witness_encode_mac0_roundtrip :
+    let kid : List Int := [1, 2]
+    let pay : List Int := [104, 105]
+    let sz := cose_checked_cose_encode_mac0_size_typed true 5 2 false 2 32
+    let dst : List Int := List.replicate 48 0
+    let enc := cose_checked_cose_encode_mac0_into_typed
+                 true 5 kid 0 2 false pay 0 2 mac32 0 32 dst 0
+    let m := cose_checked_cose_validate_mac0_into_typed enc 0 48 1 128 1024 cose_checked_cose_meta_new_typed
+    sz = 48 ∧
+    cose_checked_cose_meta_rc_typed m = 48 ∧
+    aI64VecRefTyped m 1 = 17 ∧
+    aI64VecRefTyped m 2 = 1 ∧
+    aI64VecRefTyped m 3 = 5 ∧
+    aI64VecRefTyped m 11 = 32 ∧
+    aI64VecRefTyped m 13 = 2 := by
+  dsimp only
+  have hsz : cose_checked_cose_encode_mac0_size_typed true 5 2 false 2 32 = 48 := by
+    simp +ground [cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cose_encode_mac0_size_typed]
+  have hpre : cose_checked_cose_encode_mac0_into_typed
+      true 5 [1, 2] 0 2 false [104, 105] 0 2 mac32 0 32 (List.replicate 16 0 ++ List.replicate 32 0) 0 =
+      cose_checked_copy_u8_span_typed
+        ([209, 132, 67, 161, 1, 5, 161, 4, 66, 1, 2, 66, 104, 105, 88, 32] ++ List.replicate 32 0)
+        16 mac32 0 32 (by omega) := by
+    unfold cose_checked_cose_encode_mac0_into_typed; dsimp only
+    rw [hsz]
+    have hlen_dst : aU8VecLenTyped (List.replicate 16 0 ++ List.replicate 32 0) = 48 := by decide
+    have hlen_mac : aU8VecLenTyped mac32 = 32 := by decide
+    have hok :
+        (if _h : (48 : Int) < 0 then true
+         else if _h : !cose_checked_check_span_typed (aU8VecLenTyped [1, 2]) 0 2 then true
+         else if _h : !cose_checked_check_span_typed (aU8VecLenTyped [104, 105]) 0 2 then true
+         else if _h : !cose_checked_check_span_typed (aU8VecLenTyped mac32) 0 32 then true
+         else !cose_checked_check_span_typed (aU8VecLenTyped (List.replicate 16 0 ++ List.replicate 32 0)) 0 48) =
+        false := by
+      rw [hlen_dst, hlen_mac]; decide
+    rw [hok]; simp only [Bool.false_eq_true, ↓reduceDIte]
+    unfold cose_checked_write_cbor_bstr_typed; dsimp only
+    simp only [show ¬ ((32 : Int) < 0) by omega, show ¬ ((2 : Int) < 0) by omega,
+               show (if true = true then (0 : Int) + 1 else 0) = 1 by decide,
+               show (if (2 : Int) = 0 then (1 : Int) else 2 + cose_checked_cbor_bstr_size_typed 2) = 5 by decide,
+               show (if false = true then (1 : Int) else cose_checked_cbor_bstr_size_typed 2) = 3 by decide,
+               show cose_checked_mac0_prot_bstr_size_typed 5 = 4 by decide,
+               show cose_checked_cbor_uint_head_size_typed 2 = 1 by decide,
+               show cose_checked_cbor_uint_head_size_typed 32 = 2 by decide,
+               show cose_checked_cbor_bstr_size_typed 2 = 3 by decide,
+               show (2 : Int) = 0 ↔ False by decide, ite_false, dite_false,
+               show (false : Bool) = true ↔ False by decide,
+               show (true : Bool) = true ↔ True by decide, ite_true, dite_true,
+               show (0 : Int) + 1 = 1 by decide, show (1 : Int) + 1 = 2 by decide,
+               show (2 : Int) + 3 = 5 by decide, show (2 : Int) + 4 = 6 by decide,
+               show (6 : Int) + 1 = 7 by decide, show (6 : Int) + 2 = 8 by decide,
+               show (8 : Int) + 1 = 9 by decide, show (6 : Int) + 5 = 11 by decide,
+               show (11 : Int) + 1 = 12 by decide, show (11 : Int) + 3 = 14 by decide,
+               show (14 : Int) + 2 = 16 by decide]
+    rw [copy_u8_span_2 _ 9 1 2 (by omega)
+          (by simp only [u8_len_write_cbor_head, u8_len_put, u8_len_write_mac0_prot, hlen_dst]; omega)
+          ⟨by omega, by omega⟩ ⟨by omega, by omega⟩]
+    rw [copy_u8_span_2 _ 12 104 105 (by omega)
+          (by simp only [u8_len_write_cbor_head, u8_len_put, u8_len_write_mac0_prot, hlen_dst]; omega)
+          ⟨by omega, by omega⟩ ⟨by omega, by omega⟩]
+    have h16 :
+        (cose_checked_write_cbor_head_typed
+          (cose_checked_put_u8_typed (cose_checked_put_u8_typed
+            (cose_checked_write_cbor_head_typed
+              (cose_checked_put_u8_typed (cose_checked_put_u8_typed
+                (cose_checked_write_cbor_head_typed
+                  (cose_checked_put_u8_typed (cose_checked_put_u8_typed
+                    (cose_checked_write_mac0_prot_typed
+                      (cose_checked_put_u8_typed
+                        (cose_checked_put_u8_typed (List.replicate 16 0 ++ List.replicate 32 0) 0 209)
+                        1 132)
+                      2 5)
+                    6 161) 7 4)
+                  8 2 2)
+                9 1) (9 + 1) 2)
+              11 2 2)
+            12 104) (12 + 1) 105)
+          14 2 32) =
+        [209, 132, 67, 161, 1, 5, 161, 4, 66, 1, 2, 66, 104, 105, 88, 32] ++ List.replicate 32 0 := by
+      unfold cose_checked_write_cbor_head_typed cose_checked_write_mac0_prot_typed; dsimp only
+      simp only [show (2 : Int) < 24 ↔ True by decide, show (32 : Int) < 24 ↔ False by decide,
+                 show (32 : Int) < 256 ↔ True by decide, dite_true, dite_false]
+      repeat rw [put_u8_append_left _ (List.replicate 32 0) _ _ (by omega)
+                   (by simp only [u8_len_put, show aU8VecLenTyped (List.replicate 16 0) = 16 by decide]; omega)
+                   (by omega) (by omega)]
+      apply congrArg (· ++ List.replicate 32 0)
+      repeat rw [put_u8_eq_set _ _ _ (by omega)
+                   (by simp only [u8_len_put, aU8VecLenTyped, List.length_set, List.length_replicate, Int.ofNat_eq_natCast]; omega)
+                   (by omega) (by omega)]
+      simp +ground
+    rw [h16]
+  have henc : cose_checked_cose_encode_mac0_into_typed
+      true 5 [1, 2] 0 2 false [104, 105] 0 2 mac32 0 32 (List.replicate 48 0) 0 =
+      [209, 132, 67, 161, 1, 5, 161, 4, 66, 1, 2, 66, 104, 105, 88, 32] ++ mac32 := by
+    rw [show List.replicate 48 (0 : Int) = List.replicate 16 0 ++ List.replicate 32 0 by decide, hpre]
+    exact copy_u8_span_const_tail 32 [209, 132, 67, 161, 1, 5, 161, 4, 66, 1, 2, 66, 104, 105, 88, 32]
+      205 (by omega) (by omega) mac32 0 (fun j hj => by
+        unfold mac32
+        simpa only [Int.zero_add] using u8_ref_replicate 32 205 (by omega) (by omega) j hj)
+  rw [henc]
+  refine ⟨hsz, ?_⟩
+  simp +ground [mac32, aU8VecLenTyped, aU8VecRefTyped, aU8Wrap,
+    aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped,
+    cose_checked_cose_alg_bit_typed, cose_checked_alg_to_idx_typed, cose_checked_idx_to_alg_typed,
+    cose_checked_cose_alg_sig_len_ok_p_typed, cose_checked_cbor_head_next_typed,
+    cose_checked_validate_kid_val_typed, cose_checked_bytes_cmp_loop_typed,
+    cose_checked_parse_hdr_key_end_typed, cose_checked_parse_prot_step_typed,
+    cose_checked_parse_prot_loop_typed, cose_checked_validate_prot_bucket_typed,
+    cose_checked_headers_disjoint_loop_typed, cose_checked_headers_disjoint_p_typed,
+    cose_checked_parse_unprot_step_typed, cose_checked_parse_unprot_loop_typed,
+    cose_checked_validate_unprot_bucket_typed, cose_checked_cwt_map_loop_typed,
+    cose_checked_validate_cwt_payload_typed, cose_checked_finish_pay_and_sig_typed,
+    cose_checked_validate_cose_body_typed, cose_checked_validate_cose_into_typed]
 
 /-! ## Section 4: Complete Axiom Audit (100% of Public Theorems) -/
 
@@ -1341,19 +1231,24 @@ theorem witness_encode_sign1_roundtrip :
 #print axioms cose_mac0_forbids_sig_algs
 #print axioms cose_disallowed_alg_rejected_with_neg9
 #print axioms cose_alg_sig_len_exact_characterization
+#print axioms cose_float16_canon_nan_rejects_neg_nan
 #print axioms cose_unprot_alg_and_crit_forbidden
 #print axioms cose_prot_crit_forbidden_without_flag
 #print axioms cose_encode_sig_mac_error_leaves_dst_untouched
+#print axioms cose_encode_total_16m_wire_cap
 #print axioms cose_encode_sign1_error_leaves_dst_untouched
+#print axioms cose_encode_mac0_error_leaves_dst_untouched
 #print axioms witness_valid_es256_sign1
 #print axioms witness_valid_eddsa_sign1
 #print axioms witness_valid_hmac256_mac0
 #print axioms witness_valid_cwt_claims_map
+#print axioms witness_float16_nan_0xfe00_rejected
 #print axioms witness_cve_header_shadowing_and_unprot_alg
 #print axioms witness_cve_alg_confusion_and_bad_sig_len
 #print axioms witness_cve_forbidden_crit_and_detached_payload
 #print axioms witness_encode_sig_structure_roundtrip
 #print axioms witness_encode_mac_structure_roundtrip
 #print axioms witness_encode_sign1_roundtrip
+#print axioms witness_encode_mac0_roundtrip
 
 end CoseCheckedProof

@@ -3,7 +3,7 @@
 ;;; COSE_Sign1, COSE_Mac0, and CWT Claims Anti-CVE Wire Validator + Canonical
 ;;; Deterministic CBOR Encoders Lean 4.36.0 proof suite.
 ;;; Reads bench/verify/cose_checked/cose_roots.txt, positive-control checks unmutated
-;;; CoseCheckedProof.lean first, then injects 80 strictly non-equivalent planted faults
+;;; CoseCheckedProof.lean first, then injects 88 strictly non-equivalent planted faults
 ;;; directly into temp copies of lib/cose_checked.aln, re-extracts CoseCheckedExtracted
 ;;; via build/alien + build/alien-lean, verifies every mutated extraction compiles cleanly,
 ;;; and asserts Lean rejects the SPECIFIC pinned public target theorem in
@@ -30,25 +30,47 @@
         (nth 3 cols)
         (find-manifest-roots (cdr lines) mod-name)))))
 
-;; Locate 1-indexed end line of a public theorem definition inside proof-file lines.
-(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
-  (if (null lines)
-    ln
-    (let ((t0 (car lines)))
-      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-              (s/starts-with t0 "set_option maxRecDepth ")
-              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-              (s/starts-with t0 "private def ") (s/starts-with t0 "end ")
-              (s/starts-with t0 "#print axioms "))
-        (fx- ln 1)
-        (find-thm-end (cdr lines) (fx+ ln 1))))))
+;; True when a line begins a top-level Lean declaration (closes any open theorem span).
+(def- top-level-decl-start? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")
+      (s/starts-with t0 "#print axioms ")))
 
-;; Locate 1-indexed [start . end] line span of public `theorem <name>` (never `private theorem`).
-(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
-  (cond
-    ((null lines) (cons -1 -1))
-    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
-    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+;; True when byte c terminates a Lean theorem identifier on its header line.
+(def- ident-delim? ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 40) (fx= c 58) (fx= c 123) (fx= c 91)))
+
+;; Find exclusive end offset of Lean identifier starting at i in s.
+(def- parse-ident-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (ident-delim? (byte s i)))
+    i
+    (parse-ident-end s (fx+ i 1))))
+
+;; Index all top-level public `theorem <name>` 1-indexed [start . end] spans in a single O(N) pass.
+(def- index-public-thms-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                              (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (is-pub (s/starts-with t0 "theorem "))
+           (is-decl (or is-pub (top-level-decl-start? t0)))
+           (acc1 (if (and is-decl (fx> (len cur-name) 0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        (is-pub
+         (let ((nm (sub t0 8 (parse-ident-end t0 8))))
+           (index-public-thms-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        (is-decl
+         (index-public-thms-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (else
+         (index-public-thms-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(1)-lookup map of top-level public `theorem <name>` -> (start-line . end-line).
+(def- index-public-thms ((lines (list str))) -> (map str (pair i64 i64))
+  (index-public-thms-loop lines 1 "" -1 (map)))
 
 ;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
 (def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
@@ -334,7 +356,7 @@
           "((and (not is-null) (> plo max-payload)) (meta-fail meta -10))"
           "((and (not is-null) (<= plo max-payload)) (meta-fail meta -10))")))
 
-;; Mutant catalog E: canonical Sig_structure, MAC_structure, COSE_Sign1 encoders & fix61 bounds (14 mutants).
+;; Mutant catalog E: canonical Sig_structure, MAC_structure, COSE_Sign1/Mac0 encoders, 16 MiB cap, float16 NaN & merge (22 mutants).
 (def- cose-mutants-encoders () -> (list (list str))
   (list
     (list "C67_sig_struct_size_hdr11" "cose_checked.aln" "witness_encode_sig_structure_roundtrip"
@@ -359,8 +381,8 @@
           "(not (check-span (u8-vec-len dst) dst-off total)))\n        dst\n        (let* ((p1 (+ dst-off 6))"
           "(not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)\n        (let* ((p1 (+ dst-off 6))")
     (list "C74_encode_sign1_dst_clobber" "cose_checked.aln" "cose_encode_sign1_error_leaves_dst_untouched"
-          "(not (check-span (u8-vec-len dst) dst-off total)))\n        dst\n        (let* ((p-arr (if tagged (+ dst-off 1) dst-off))"
-          "(not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)\n        (let* ((p-arr (if tagged (+ dst-off 1) dst-off))")
+          "(not (check-span (u8-vec-len sig) sig-off sig-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        dst"
+          "(not (check-span (u8-vec-len sig) sig-off sig-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)")
     (list "C75_encode_sign1_tag_209" "cose_checked.aln" "witness_encode_sign1_roundtrip"
           "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 210) dst))"
           "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 209) dst))")
@@ -368,8 +390,8 @@
           "(-7 4)"
           "(-7 5)")
     (list "C77_encode_sign1_kid_lbl3" "cose_checked.aln" "witness_encode_sign1_roundtrip"
-          "(write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 4)"
-          "(write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 3)")
+          "((d2 !u8-vec) (write-sign1-prot d1 p-prot alg))\n               ((d3 !u8-vec)\n                (if (= kid-len 0)\n                  (put-u8 d2 p-unprot 160)\n                  (write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 4)"
+          "((d2 !u8-vec) (write-sign1-prot d1 p-prot alg))\n               ((d3 !u8-vec)\n                (if (= kid-len 0)\n                  (put-u8 d2 p-unprot 160)\n                  (write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 3)")
     (list "C78_pack_prot_res_neg" "cose_checked.aln" "cose_pack_fix61_bounds"
           "(+ (* (+ (* (+ (* (+ kid-rel 1) 66) (+ kid-len 1)) 8) seen) 16) alg-idx))"
           "(+ (* (+ (* (+ (* (+ kid-rel 0) 66) (+ kid-len 1)) 8) seen) 16) alg-idx))")
@@ -378,9 +400,33 @@
           "((or (< v 0) (> v 16777215)) -14)")
     (list "C80_cbor_bstr_head_24_break" "cose_checked.aln" "witness_encode_sign1_roundtrip"
           "((< v 24) 1)"
-          "((< v 65) 1)")))
+          "((< v 65) 1)")
+    (list "C81_float16_neg_nan_0xfe00_accepted" "cose_checked.aln" "cose_float16_canon_nan_rejects_neg_nan"
+          "(or (<= (mod lo 32768) 31744) (= lo 32256))"
+          "(or (<= (mod lo 32768) 31744) (= (mod lo 32768) 32256))")
+    (list "C82_float16_nan_0x7e00_rejected" "cose_checked.aln" "cose_float16_canon_nan_rejects_neg_nan"
+          "(or (<= (mod lo 32768) 31744) (= lo 32256))"
+          "(or (<= (mod lo 32768) 31744) (= lo 32257))")
+    (list "C83_encode_sign1_16m_cap_off_by_one" "cose_checked.aln" "cose_encode_total_16m_wire_cap"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               (if (> total 16777216) -14 total))"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               (if (> total 16777217) -14 total))")
+    (list "C84_encode_sign1_16m_cap_disabled" "cose_checked.aln" "cose_encode_total_16m_wire_cap"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               (if (> total 16777216) -14 total))"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               total)")
+    (list "C85_encode_mac0_16m_cap_off_by_one" "cose_checked.aln" "cose_encode_total_16m_wire_cap"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz tag-sz))))\n               (if (> total 16777216) -14 total))"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz tag-sz))))\n               (if (> total 16777217) -14 total))")
+    (list "C86_encode_mac0_dst_clobber" "cose_checked.aln" "cose_encode_mac0_error_leaves_dst_untouched"
+          "(not (check-span (u8-vec-len tag) tag-off tag-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        dst"
+          "(not (check-span (u8-vec-len tag) tag-off tag-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)")
+    (list "C87_encode_mac0_tag_210" "cose_checked.aln" "witness_encode_mac0_roundtrip"
+          "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 209) dst))"
+          "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 210) dst))")
+    (list "C88_headers_disjoint_skip_eq" "cose_checked.aln" "witness_cve_header_shadowing_and_unprot_alg"
+          "((= cmp 0) nil)"
+          "((= cmp 0) t)")))
 
-;; Full mutant catalog: 80 strictly non-equivalent planted faults across lib/cose_checked.aln.
+;; Full mutant catalog: 88 strictly non-equivalent planted faults across lib/cose_checked.aln.
 (def- cose-mutants () -> (list (list str))
   (append (cose-mutants-meta-args)
           (append (cose-mutants-alg-siglen)
@@ -440,50 +486,72 @@
                     (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
       (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
 
-;; Assert every job in a parallel phase exited with rc == 0.
-(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+;; Assert every job in a parallel phase exited with rc == 0 and exact result count matches expected.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
   (if (null rs)
     0
     (let ((r (car rs)))
       (if (fx= (at r 1) 0)
-        (check-all-rc0 phase-name (cdr rs))
+        (check-all-rc0-loop phase-name (cdr rs))
         (progn
           (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
                           (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (let ((n (length rs)))
+    (if (not (fx= n expected))
+      (progn
+        (print-err (cat "[FAIL] phase " phase-name ": result-count (" (str n) ") != mutant-count (" (str expected) ")"))
+        (fx+ 1 (check-all-rc0-loop phase-name rs)))
+      (check-all-rc0-loop phase-name rs))))
 
 ;; Verify every mutant failed Lean proof checking specifically inside its pinned public target theorem span.
-(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (cond
+    ((and (null ms) (null rs)) 0)
+    ((or (null ms) (null rs))
+     (progn (print-err "[FAIL] proof phase: result-count != mutant-count") 1))
+    (else
+     (let* ((m (car ms))
+            (r (car rs))
+            (label (car m))
+            (lib-file (nth 1 m))
+            (target-thm (nth 2 m))
+            (span (get-or thm-idx target-thm (cons -1 -1)))
+            (diag (cat (at r 2) (at r 3)))
+            (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+       (fx+
+         (cond
+           ((fx< (car span) 0)
+            (progn (print-err (cat "[FAIL] mutant " label ": public target theorem " target-thm " not found")) 1))
+           ((fx= (at r 1) 0)
+            (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+           ((not hit)
+            (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                   " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+           (else
+            (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                               " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+         (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs)))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
                          (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public target theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+  (let ((n-m (length ms))
+        (n-r (length rs)))
+    (if (not (fx= n-r n-m))
+      (progn
+        (print-err (cat "[FAIL] proof phase: result-count (" (str n-r) ") != mutant-count (" (str n-m) ")"))
+        1)
+      (check-proof-kills-loop proof-file thm-idx ms rs))))
 
 ;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
 (def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
                         (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
   (let* ((ms (cose-mutants))
-         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+         (n-ms (length ms))
+         (thm-idx (index-public-thms (s/split-lines (sh/read-file-or proof-file "")))))
     (sh/with-temp-dir "cose-mutants"
       (lambda ((dir str))
         (let ((base-dir (sh/path-join dir "base")))
@@ -493,19 +561,19 @@
               (if (fx> f-prep 0)
                 f-prep
                 (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                       (f-exp (check-all-rc0 "expand" r-exp)))
+                       (f-exp (check-all-rc0 "expand" n-ms r-exp)))
                   (if (fx> f-exp 0)
                     f-exp
                     (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                           (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
                       (if (fx> f-ext 0)
                         f-ext
                         (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                               (f-oln (check-all-rc0 "compile mutated CoseCheckedExtracted" r-oln)))
+                               (f-oln (check-all-rc0 "compile mutated CoseCheckedExtracted" n-ms r-oln)))
                           (if (fx> f-oln 0)
                             f-oln
                             (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+                              (check-proof-kills proof-file thm-idx ms r-prf))))))))))))))))
 
 ;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)

@@ -135,6 +135,13 @@
          (cwt-trail (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 1 0)) (sig-bstr 64)))
          (cwt-badf (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 250 0 0 0 0)) (sig-bstr 64)))
          (cwt-badu (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 98 192 128)) (sig-bstr 64)))
+         (cwt-f16-pnan (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 249 126 0)) (sig-bstr 64)))
+         (cwt-f16-nnan (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 249 254 0)) (sig-bstr 64)))
+         (cwt-f16-qnan (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 249 126 1)) (sig-bstr 64)))
+         (cwt-f16-snan (mk-cose 18 (prot-es256) (list 160) (cbor-bstr (list 161 1 249 124 1)) (sig-bstr 64)))
+         (unp-f16-pnan (mk-cose 18 (prot-es256) (list 161 10 249 126 0) (pay-hi) (sig-bstr 64)))
+         (unp-f16-nnan (mk-cose 18 (prot-es256) (list 161 10 249 254 0) (pay-hi) (sig-bstr 64)))
+         (prt-f16-nnan (mk-cose 18 (cbor-bstr (list 162 1 38 10 249 254 0)) (list 160) (pay-hi) (sig-bstr 64)))
          (crit-p (mk-cose 18 (cbor-bstr (list 162 1 38 2 129 1)) (list 160) (pay-hi) (sig-bstr 64)))
          (crit-unk (mk-cose 18 (cbor-bstr (list 162 1 38 2 129 9)) (list 160) (pay-hi) (sig-bstr 64)))
          (crit-emp (mk-cose 18 (cbor-bstr (list 162 1 38 2 128)) (list 160) (pay-hi) (sig-bstr 64)))
@@ -154,6 +161,14 @@
       (fx= (v-s1 det-null 0 1) -10) (fx= (v-s1 pay-tstr 0 1) -10) (fx= (cose/cose-validate-sign1 ok-es256 0 (u8-vec-len ok-es256) 0 1 1) -10)
       (fx= (v-s1 cwt-tstr-k 4 1) -10) (fx= (v-s1 cwt-unsort 4 1) -10) (fx= (v-s1 cwt-dup 4 1) -10) (fx= (v-s1 cwt-trail 4 1) -10)
       (fx= (v-s1 cwt-badf 4 1) -10) (fx= (v-s1 cwt-badu 4 1) -10)
+      ;; RFC 8949 s4.2.1 float16 NaN: canonical 0x7e00 accepted, negative 0xfe00 and payload/sNaN rejected
+      (fx= (v-s1 cwt-f16-pnan 4 1) (u8-vec-len cwt-f16-pnan))
+      (fx= (v-s1 cwt-f16-nnan 4 1) -10)
+      (fx= (v-s1 cwt-f16-qnan 4 1) -10)
+      (fx= (v-s1 cwt-f16-snan 4 1) -10)
+      (fx= (v-s1 unp-f16-pnan 0 1) (u8-vec-len unp-f16-pnan))
+      (fx= (v-s1 unp-f16-nnan 0 1) -6)
+      (fx= (v-s1 prt-f16-nnan 0 1) -5)
       (fx= (v-s1 crit-p 0 1) -11) (fx= (v-s1 crit-unk 8 1) -11) (fx= (v-s1 crit-emp 8 1) -11) (fx= (v-s1 crit-abs 8 1) -11) (fx= (v-s1 crit-u 8 1) -11)
       (fx= (v-s1 sig-63 0 1) -12) (fx= (v-s1 sig-65 0 1) -12) (fx= (v-s1 sig-nb 0 1) -12) (fx= (v-m0 mac-31 0 128) -12)
       (fx= (v-s1 kid-emp 0 1) -13) (fx= (v-s1 kid-65 0 1) -13) (fx= (v-s1 ct-emp 0 1) -13) (fx= (v-s1 ct-ctl 0 1) -13) (fx= (v-s1 ct-neg 0 1) -13))))
@@ -209,10 +224,91 @@
       (fx= rc3 c3sz) (fx= alg3 -35) (fx= po3 8) (fx= (u8-vec-ref c3buf ko3) 11)
       (fx= rc1 -2) (fx= s3-1 -1) (fx= s12-1 -1))))
 
+;; Helper: build CBOR map entries for `k = start..limit-1` with value `0` (all strictly sorted 1-byte uint keys).
+(def- build-uint-map-entries ((k i64) (limit i64) (acc (list i64))) -> (list i64)
+  (if (fx>= k limit)
+    (reverse acc)
+    (build-uint-map-entries (fx+ k 1) limit (cons 0 (cons k acc)))))
+
+;; Test exact 16 MiB total wire cap + largest round-trippable payload for COSE_Sign1.
+(def- test-16m-sign1-cap () -> bool
+  (let* ((aad (u8-of nil))
+         (sig64 (u8-of (repeat-byte 64 205 nil)))
+         (max-s1-pay 16777138)
+         (s1-max-sz (cose/cose-encode-sign1-size t -7 0 nil max-s1-pay 64))
+         (s1-over-sz (cose/cose-encode-sign1-size t -7 0 nil (fx+ max-s1-pay 1) 64))
+         ((s1-over-dst !u8-vec)
+          (cose/cose-encode-sign1-into t -7 aad 0 0 nil (u8-vec-make 8 0) 0 (fx+ max-s1-pay 1)
+                                       sig64 0 64 (u8-vec-make 8 55) 0))
+         (big-pay-s1 (u8-vec-make max-s1-pay 65))
+         ((s1-big !u8-vec)
+          (cose/cose-encode-sign1-into t -7 aad 0 0 nil big-pay-s1 0 max-s1-pay sig64 0 64
+                                       (u8-vec-make 16777216 0) 0))
+         ((s1-big-m !i64-vec)
+          (cose/cose-validate-sign1-into s1-big 0 16777216 1 1 16777216 (cose/cose-meta-new))))
+    (and
+      (fx= s1-max-sz 16777216) (fx= s1-over-sz -14)
+      (fx= (u8-vec-ref s1-over-dst 0) 55) (fx= (u8-vec-ref s1-over-dst 7) 55)
+      (fx= (cose/cose-meta-rc s1-big-m) 16777216) (fx= (i64-vec-ref s1-big-m 9) max-s1-pay))))
+
+;; Test exact 16 MiB total wire cap + largest round-trippable payload for COSE_Mac0.
+(def- test-16m-mac0-cap () -> bool
+  (let* ((aad (u8-of nil))
+         (tag32 (u8-of (repeat-byte 32 187 nil)))
+         (max-m0-pay 16777170)
+         (m0-max-sz (cose/cose-encode-mac0-size t 5 0 nil max-m0-pay 32))
+         (m0-over-sz (cose/cose-encode-mac0-size t 5 0 nil (fx+ max-m0-pay 1) 32))
+         ((m0-over-dst !u8-vec)
+          (cose/cose-encode-mac0-into t 5 aad 0 0 nil (u8-vec-make 8 0) 0 (fx+ max-m0-pay 1)
+                                      tag32 0 32 (u8-vec-make 8 66) 0))
+         (big-pay-m0 (u8-vec-make max-m0-pay 66))
+         ((m0-big !u8-vec)
+          (cose/cose-encode-mac0-into t 5 aad 0 0 nil big-pay-m0 0 max-m0-pay tag32 0 32
+                                      (u8-vec-make 16777216 0) 0))
+         ((m0-big-m !i64-vec)
+          (cose/cose-validate-mac0-into m0-big 0 16777216 1 128 16777216 (cose/cose-meta-new))))
+    (and
+      (fx= m0-max-sz 16777216) (fx= m0-over-sz -14)
+      (fx= (u8-vec-ref m0-over-dst 0) 66) (fx= (u8-vec-ref m0-over-dst 7) 66)
+      (fx= (cose/cose-meta-rc m0-big-m) 16777216) (fx= (i64-vec-ref m0-big-m 9) max-m0-pay))))
+
+;; Test Mac0 encoder, total 16 MiB wire cap, and O(|prot| + |unprot|) carried-key merge.
+(def- test-mac0-16m-cap-and-linear-merge () -> bool
+  (let* ((kid (u8-of (list 11 22 33 44))) (pay (u8-of (list 104 105))) (aad (u8-of nil))
+         (tag32 (u8-of (repeat-byte 32 187 nil)))
+         ;; COSE_Mac0 encoder round-trips (tagged + kid, untagged + detached, invalid args -> untouched dst)
+         (m1sz (cose/cose-encode-mac0-size t 5 4 nil 2 32))
+         ((m1buf !u8-vec) (cose/cose-encode-mac0-into t 5 kid 0 4 nil pay 0 2 tag32 0 32 (u8-vec-make m1sz 0) 0))
+         ((mm1 !i64-vec) (cose/cose-validate-mac0-into m1buf 0 m1sz 1 128 1024 (cose/cose-meta-new)))
+         (m2sz (cose/cose-encode-mac0-size nil 5 0 t 0 32))
+         ((m2buf !u8-vec) (cose/cose-encode-mac0-into nil 5 aad 0 0 t aad 0 0 tag32 0 32 (u8-vec-make m2sz 0) 0))
+         ((m-unt !u8-vec) (cose/cose-encode-mac0-into t -7 kid 0 4 nil pay 0 2 tag32 0 32 (u8-vec-make 10 99) 0))
+         ;; Strictly linear carried-key merge: 1 long 1024-byte UTF-8 text key in protected vs 18 short keys in unprotected
+         (long-key (cbor-tstr (repeat-byte 1024 97 nil)))
+         (prot-long (cbor-bstr (cat-all (list (list 162 1 38) long-key (list 1)))))
+         (unprot-many (cons 178 (build-uint-map-entries 5 23 nil)))
+         (msg-lin (mk-cose 18 prot-long unprot-many (pay-hi) (sig-bstr 64)))
+         (unprot-hit (cat-all (list (list 179) (build-uint-map-entries 5 23 nil) long-key (list 2))))
+         (msg-hit (mk-cose 18 prot-long unprot-hit (pay-hi) (sig-bstr 64))))
+    (and
+      ;; Mac0 encoder checks
+      (fx= (cose/cose-meta-rc mm1) m1sz) (fx= (i64-vec-ref mm1 1) 17) (fx= (i64-vec-ref mm1 3) 5)
+      (fx= (i64-vec-ref mm1 11) 32) (fx= (i64-vec-ref mm1 13) 4)
+      (fx= (cose/cose-validate-mac0 m2buf 0 m2sz 2 128 1024) m2sz)
+      (fx= (cose/cose-encode-mac0-size t -7 0 nil 2 64) -14)
+      (fx= (u8-vec-ref m-unt 0) 99) (fx= (u8-vec-ref m-unt 9) 99)
+      ;; 16 MiB total wire cap exact boundary + full round-trip
+      (test-16m-sign1-cap)
+      (test-16m-mac0-cap)
+      ;; Carried-key merge: disjoint passes, matching long text key collides with -7
+      (fx= (cose/cose-validate-sign1 msg-lin 0 (u8-vec-len msg-lin) 1 1 1024) (u8-vec-len msg-lin))
+      (fx= (cose/cose-validate-sign1 msg-hit 0 (u8-vec-len msg-hit) 1 1 1024) -7))))
+
 (def main () -> str
   (cond
     ((not (test-valid-sign1-mac0-cwt)) (error "cose_checked_test: valid Sign1/Mac0/CWT failed"))
     ((not (test-errors-1-to-8)) (error "cose_checked_test: errors -1..-8 failed"))
     ((not (test-errors-9-to-13)) (error "cose_checked_test: errors -9..-13 failed"))
     ((not (test-encoders-and-spin)) (error "cose_checked_test: encoders/spin failed"))
+    ((not (test-mac0-16m-cap-and-linear-merge)) (error "cose_checked_test: mac0/16m-cap/merge failed"))
     (t "COSE_CHECKED_OK ALL_TESTS_PASSED")))
