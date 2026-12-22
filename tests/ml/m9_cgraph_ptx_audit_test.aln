@@ -954,14 +954,23 @@
          (recsys (cdr mods)))
     ;; 2-byte tensors may hold 2^33 elements under RT_MAX_SLOT_BYTES: a 32-bit global id wraps.
     (assert-true "half kernels never form a 32-bit global thread index"
-                 (not (strx/contains half "mad.lo.u32 %r3, %r0, %r1, %r2")))
-    (assert-eq "all 12 half kernels form a 64-bit global thread index" 12
-               (count-occ half "mad.lo.u64 %rd7, %rd3, %rd4, %rd5" 0 0))
+                 (not (strx/contains half "mad.lo.u32")))
+    (assert-eq "all 15 half kernels form a 64-bit global thread index" 15
+               (count-occ half "mad.lo.u64 " 0 0))
     (assert-true "fill_u64 and adam_step use 64-bit indices" (not (strx/contains recsys "mad.lo.u32")))
     ;; f64 narrowing must round once, matching rt_f64_to_f16/rt_f64_to_bf16 bit-for-bit.
-    (assert-true "f64->f16 converts directly" (strx/contains half "cvt.rn.f16.f64 %h0, %fd0;"))
-    (assert-true "f64->bf16 rounds to f32 by round-to-odd"
-                 (and (strx/contains half "cvt.rz.f32.f64 %f0, %fd0;") (strx/contains half "@%p1 or.b32 %r4, %r4, 1;")))
+    (assert-true "f64->f16 converts directly" (strx/contains half "cvt.rn.f16.f64 "))
+    (let* ((f64-s (string-find half ".visible .entry alien_f64_to_bf16(" 0))
+           (f64-e (if (fx>= f64-s 0) (string-find half ".visible .entry " (fx+ f64-s 16)) -1))
+           (f64-blk (if (fx< f64-s 0) "" (sub half f64-s (if (fx< f64-e 0) (len half) f64-e))))
+           (p-rz (string-find f64-blk "cvt.rz.f32.f64 " 0))
+           (p-up (if (fx>= p-rz 0) (string-find f64-blk "cvt.f64.f32 " p-rz) -1))
+           (p-ne (if (fx>= p-up 0) (string-find f64-blk "setp.neu.f64 " p-up) -1))
+           (p-or (if (fx>= p-ne 0) (string-find f64-blk "or.b32 " p-ne) -1))
+           (p-sel (if (fx>= p-or 0) (string-find f64-blk "selp." p-or) -1))
+           (p-bf (if (fx>= p-sel 0) (string-find f64-blk "cvt.rn.bf16.f32 " p-sel) -1)))
+      (assert-true "f64->bf16 rounds to f32 by predicated round-to-odd chain"
+                   (and (fx>= p-bf 0) (strx/contains (sub f64-blk p-or p-sel) ", 1;"))))
     (assert-true "no f64->f32->half double rounding" (not (strx/contains half "cvt.rn.f32.f64")))
     ;; RowWiseAdagrad: lane 0 alone reads and updates row_acc and broadcasts the step through
     ;; shared memory; the other threads read it only after the barrier (no read of the global

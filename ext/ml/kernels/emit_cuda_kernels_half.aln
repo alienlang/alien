@@ -1,0 +1,455 @@
+;;; ext/ml/kernels/emit_cuda_kernels_half.aln -- Shared Pure-Alien GIR helpers and all 15
+;;; RT_CUDA_HALF_PTX kernels (half casts, u16 copies, and Murmur3 random fills).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local).
+
+(module emit_cuda_kernels_half
+  (import ptx_emit_cabi :as cg)
+  (export half-kernels u64-shl u64-shr ptr-shl grid-1d-u64 grid-2d-u64 aligned-nv vec-tail-loops
+          ld-v4 st-v4 unroll4 shfl-down-reduce smem4-reduce silu-f32-stmts row-copy-tail)
+
+
+  ;; Shifts u64 expression x left by constant bit count sh.
+  (def u64-shl ((x any) (sh i64)) -> any
+    (cg/c-binop 'u64 'shl x (cg/c-lit 'u32 sh)))
+
+  ;; Shifts u64 expression x right by constant bit count sh.
+  (def u64-shr ((x any) (sh i64)) -> any
+    (cg/c-binop 'u64 'shr x (cg/c-lit 'u32 sh)))
+
+  ;; Computes byte address ptr + (idx << sh) for u64 base pointer and u64 index.
+  (def ptr-shl ((ptr any) (idx any) (sh i64)) -> any
+    (cg/c-ptr-add ptr (u64-shl idx sh)))
+
+  ;; Emits 64-bit 1D grid-stride prologue binding "g" (global thread id) and "s" (grid stride).
+  (def grid-1d-u64 () -> (list any)
+    (let ((bdim (cg/c-cast 'u64 'u32 (cg/c-coord 'bdim-x))))
+      (list
+        (cg/c-let "g" 'u64
+                  (cg/c-mad 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x))
+                            bdim (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+        (cg/c-let "s" 'u64
+                  (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x)) bdim)))))
+
+  ;; Emits 64-bit 2D grid-stride prologue binding row0 "r0", row stride "rs", col0 "c0", col stride "cs".
+  (def grid-2d-u64 () -> (list any)
+    (let ((bdim (cg/c-cast 'u64 'u32 (cg/c-coord 'bdim-x))))
+      (list
+        (cg/c-let "r0" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-y)))
+        (cg/c-let "rs" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-y)))
+        (cg/c-let "c0" 'u64
+                  (cg/c-mad 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x))
+                            bdim (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+        (cg/c-let "cs" 'u64
+                  (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x)) bdim)))))
+
+  ;; Binds "nv" = (n >> vsh), zeroed when any pointer in ptrs-or is not 16-byte aligned.
+  (def aligned-nv ((n-e any) (vsh i64) (ptrs-or any)) -> (list any)
+    (cg/c-let "nv" 'u64
+              (cg/c-select 'u64
+                           (cg/c-cmp 'ne 'u64
+                                     (cg/c-binop 'u64 'bit-and ptrs-or (cg/c-lit 'u64 15))
+                                     (cg/c-lit 'u64 0))
+                           (cg/c-lit 'u64 0)
+                           (u64-shr n-e vsh))))
+
+  ;; Emits aligned vector grid-stride loop ("i" < "nv") followed by scalar tail loop ("i" < n).
+  (def vec-tail-loops ((vsh i64) (n-e any) (vec-body (list any)) (tail-body (list any))) -> (list any)
+    (let ((g (cg/c-var 'u64 "g"))
+          (s (cg/c-var 'u64 "s"))
+          (nv (cg/c-var 'u64 "nv")))
+      (list
+        (cg/c-for "i" 'u64 g nv s vec-body)
+        (cg/c-for "i" 'u64 (cg/c-binop 'u64 'add (u64-shl nv vsh) g) n-e s tail-body))))
+
+  ;; Loads 4 elements of type ty from global addr-e into reg-array ra[base..base+3].
+  (def ld-v4 ((ty sym) (ra str) (base i64) (addr-e any)) -> (list any)
+    (cg/c-ldv 'global ty 4
+              (list (cg/c-ra-slot ra base) (cg/c-ra-slot ra (fx+ base 1))
+                    (cg/c-ra-slot ra (fx+ base 2)) (cg/c-ra-slot ra (fx+ base 3)))
+              addr-e))
+
+  ;; Stores 4 elements of type ty from reg-array ra[base..base+3] to global addr-e.
+  (def st-v4 ((ty sym) (addr-e any) (ra str) (base i64)) -> (list any)
+    (cg/c-stv 'global ty 4 addr-e
+              (list (cg/c-ra-get ty ra base) (cg/c-ra-get ty ra (fx+ base 1))
+                    (cg/c-ra-get ty ra (fx+ base 2)) (cg/c-ra-get ty ra (fx+ base 3)))))
+
+  ;; Recursive helper building 4 unrolled lane statements for k = i..3.
+  (def- unroll4-go ((i i64) (f (fn (i64) (list any))) (acc (list any))) -> (list any)
+    (if (fx>= i 4)
+      (reverse acc)
+      (unroll4-go (fx+ i 1) f (cons (funcall f i) acc))))
+
+  ;; Unrolls statement builder f across lanes 0..3 into a single c-seq node.
+  (def unroll4 ((f (fn (i64) (list any)))) -> (list any)
+    (cg/c-seq (unroll4-go 0 f nil)))
+
+  ;; Emits one warp shfl.sync.down step on f32 variable acc-var with distance d.
+  (def- shfl-down-step ((acc-var str) (d i64) (op sym) (pred-e any)) -> (list any)
+    (let* ((av (cg/c-var 'f32 acc-var))
+           (sh (cg/c-shfl 'f32 'down av (cg/c-lit 'u32 d) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))
+      (if (null pred-e)
+        (cg/c-set acc-var 'f32 (cg/c-binop 'f32 op av sh))
+        (cg/c-seq
+          (list
+            (cg/c-let "st" 'f32 sh)
+            (cg/c-if pred-e
+              (list (cg/c-set acc-var 'f32 (cg/c-binop 'f32 'max-nan av (cg/c-var 'f32 "st"))))
+              (list (cg/c-set acc-var 'f32 (cg/c-binop 'f32 'add av (cg/c-var 'f32 "st"))))))))))
+
+  ;; Emits full 5-step warp shfl.sync.down reduction (16, 8, 4, 2, 1) on acc-var.
+  (def shfl-down-reduce ((acc-var str) (op sym) (pred-e any)) -> (list any)
+    (cg/c-seq
+      (list
+        (shfl-down-step acc-var 16 op pred-e)
+        (shfl-down-step acc-var 8 op pred-e)
+        (shfl-down-step acc-var 4 op pred-e)
+        (shfl-down-step acc-var 2 op pred-e)
+        (shfl-down-step acc-var 1 op pred-e))))
+
+  ;; Stores lane-0 warp partial to smem, syncs CTA, and tree-reduces 4 warp partials into dst-var.
+  (def smem4-reduce ((smem-name str) (acc-var str) (dst-var str) (op sym) (lane0 any) (woff any)) -> (list any)
+    (let* ((sb (cg/c-var 'u32 "sb"))
+           (s0 (cg/c-ld 'f32 'shared sb))
+           (s1 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add sb (cg/c-lit 'u32 4))))
+           (s2 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add sb (cg/c-lit 'u32 8))))
+           (s3 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add sb (cg/c-lit 'u32 12)))))
+      (cg/c-seq
+        (list
+          (cg/c-let "sb" 'u32 (cg/c-smem-base smem-name))
+          (cg/c-pred-st lane0 'shared 'f32 (cg/c-binop 'u32 'add sb woff) (cg/c-var 'f32 acc-var))
+          (cg/c-sync 0)
+          (cg/c-set dst-var 'f32 (cg/c-binop 'f32 op (cg/c-binop 'f32 op s0 s1) (cg/c-binop 'f32 op s2 s3)))))))
+
+  ;; Emits numerically stable non-FTZ IEEE SiLU(src-e) with exact -Inf -> +0.0 into dst-stmt-fn.
+  (def silu-f32-stmts ((src-e any) (dst-fn (fn (any) (list any)))) -> (list any)
+    (let* ((xv (cg/c-var 'f32 "sx"))
+           (ev (cg/c-var 'f32 "se"))
+           (nv (cg/c-var 'f32 "sn"))
+           (yv (cg/c-var 'f32 "sy"))
+           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688))))
+      (cg/c-seq
+        (list
+          (cg/c-let "sx" 'f32 src-e)
+          (cg/c-let "se" 'f32 (cg/c-expf-ieee (cg/c-unop 'f32 'neg (cg/c-unop 'f32 'abs xv))))
+          (cg/c-let "sn" 'f32
+                    (cg/c-select 'f32 (cg/c-cmp 'ge 'f32 xv (cg/c-lit 'f32 0.0)) (cg/c-lit 'f32 1.0) ev))
+          (cg/c-let "sy" 'f32
+                    (cg/c-binop 'f32 'mul xv
+                                (cg/c-binop 'f32 'div nv (cg/c-binop 'f32 'add (cg/c-lit 'f32 1.0) ev))))
+          (funcall dst-fn
+                   (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 xv ninf) (cg/c-lit 'f32 0.0) yv))))))
+
+  ;; Emits the shared 32-thread warp row-copy inner loop (v4 aligned fast path + scalar fallback).
+  (def row-copy-tail ((ra-name str)) -> (list any)
+    (let* ((ri (cg/c-var 'u64 "ri"))
+           (ro (cg/c-var 'u64 "ro"))
+           (tx (cg/c-var 'u64 "tx"))
+           (c (cg/c-var 'u64 "c"))
+           (use-v4 (cg/c-binop 'bool 'bit-and
+                               (cg/c-var 'bool "vok")
+                               (cg/c-cmp 'eq 'u64
+                                         (cg/c-binop 'u64 'bit-and (cg/c-binop 'u64 'bit-or ri ro) (cg/c-lit 'u64 15))
+                                         (cg/c-lit 'u64 0)))))
+      (list
+        (cg/c-let "ri" 'u64 (ptr-shl (cg/c-var 'u64 "in") (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "io")) 2))
+        (cg/c-let "ro" 'u64 (ptr-shl (cg/c-var 'u64 "out") (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "oo")) 2))
+        (cg/c-if use-v4
+          (list
+            (cg/c-for "c" 'u64 tx (cg/c-var 'u64 "vi") (cg/c-lit 'u64 32)
+              (list
+                (cg/c-let "b" 'u64 (u64-shl c 4))
+                (ld-v4 'f32 ra-name 0 (cg/c-ptr-add ri (cg/c-var 'u64 "b")))
+                (st-v4 'f32 (cg/c-ptr-add ro (cg/c-var 'u64 "b")) ra-name 0))))
+          (list
+            (cg/c-for "c" 'u64 tx (cg/c-var 'u64 "inner") (cg/c-lit 'u64 32)
+              (list
+                (cg/c-let "b" 'u64 (u64-shl c 2))
+                (cg/c-st 'global 'f32 (cg/c-ptr-add ro (cg/c-var 'u64 "b"))
+                         (cg/c-ld 'f32 'global (cg/c-ptr-add ri (cg/c-var 'u64 "b")))))))))))
+
+
+  ;; Standard 3-parameter C-ABI signature (p_in, p_out, p_n) shared by 1D half cast/copy kernels.
+  (def- params-1d () -> (list any)
+    (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-scalar "n" 'u64)))
+
+  ;; Wraps vec8 + scalar-tail body into a 1D (p_in, p_out, p_n) CabiKernel.
+  (def- mk-vec8-kernel ((name str) (decls (list any)) (vbody (list any)) (tbody (list any))) -> cg/CabiKernel
+    (cg/make-cabikernel
+      name (params-1d) nil nil nil
+      (append decls
+              (append (grid-1d-u64)
+                      (cons (aligned-nv (cg/c-var 'u64 "n") 3
+                                          (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "in") (cg/c-var 'u64 "out")))
+                            (vec-tail-loops 3 (cg/c-var 'u64 "n") vbody tbody))))))
+
+  ;; Builds alien_f32_to_bf16 (bf16p = t) or alien_f32_to_f16 (bf16p = nil).
+  (def- k-f32-to-half ((bf16p bool)) -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in"))
+          (out (cg/c-var 'u64 "out"))
+          (i (cg/c-var 'u64 "i")))
+      (mk-vec8-kernel
+        (if bf16p "alien_f32_to_bf16" "alien_f32_to_f16")
+        (list (cg/c-reg-array "f" 'f32 8) (cg/c-reg-array "w" 'u32 4))
+        (list
+          (cg/c-let "a" 'u64 (ptr-shl in i 5))
+          (ld-v4 'f32 "f" 0 (cg/c-var 'u64 "a"))
+          (ld-v4 'f32 "f" 4 (cg/c-ptr-add (cg/c-var 'u64 "a") (cg/c-lit 'u64 16)))
+          (unroll4
+            (lambda ((k i64)) -> (list any)
+              (let ((f0 (cg/c-ra-get 'f32 "f" (fx* 2 k)))
+                    (f1 (cg/c-ra-get 'f32 "f" (fx+ 1 (fx* 2 k)))))
+                (cg/c-ra-set "w" 'u32 k
+                             (if bf16p
+                               (cg/c-pack-bf16x2 f0 f1)
+                               (cg/c-pack-f16x2 f0 f1))))))
+          (st-v4 'u32 (ptr-shl out i 4) "w" 0))
+        (list
+          (cg/c-let "x" 'f32 (cg/c-ld 'f32 'global (ptr-shl in i 2)))
+          (cg/c-st 'global 'u16 (ptr-shl out i 1)
+                   (if bf16p (cg/c-f32-to-bf16 (cg/c-var 'f32 "x")) (cg/c-f32-to-f16 (cg/c-var 'f32 "x"))))))))
+
+  ;; Builds alien_bf16_to_f32 (bf16p = t) or alien_f16_to_f32 (bf16p = nil).
+  (def- k-half-to-f32 ((bf16p bool)) -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in"))
+          (out (cg/c-var 'u64 "out"))
+          (i (cg/c-var 'u64 "i"))
+          (out-ty (if bf16p 'u32 'f32)))
+      (mk-vec8-kernel
+        (if bf16p "alien_bf16_to_f32" "alien_f16_to_f32")
+        (list (cg/c-reg-array "w" 'u32 4) (cg/c-reg-array "o" out-ty 8))
+        (list
+          (ld-v4 'u32 "w" 0 (ptr-shl in i 4))
+          (unroll4
+            (lambda ((k i64)) -> (list any)
+              (let ((wk (cg/c-ra-get 'u32 "w" k))
+                    (j0 (fx* 2 k))
+                    (j1 (fx+ 1 (fx* 2 k))))
+                (if bf16p
+                  (cg/c-seq
+                    (list
+                      (cg/c-ra-set "o" 'u32 j0 (cg/c-binop 'u32 'shl wk (cg/c-lit 'u32 16)))
+                      (cg/c-ra-set "o" 'u32 j1 (cg/c-binop 'u32 'bit-and wk (cg/c-lit 'u32 4294901760)))))
+                  (cg/c-seq
+                    (list
+                      (cg/c-ra-set "o" 'f32 j0 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 wk)))
+                      (cg/c-ra-set "o" 'f32 j1
+                                   (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'shr wk (cg/c-lit 'u32 16)))))))))))
+          (cg/c-let "a" 'u64 (ptr-shl out i 5))
+          (st-v4 out-ty (cg/c-var 'u64 "a") "o" 0)
+          (st-v4 out-ty (cg/c-ptr-add (cg/c-var 'u64 "a") (cg/c-lit 'u64 16)) "o" 4))
+        (list
+          (cg/c-let "h" 'u16 (cg/c-ld 'u16 'global (ptr-shl in i 1)))
+          (if bf16p
+            (cg/c-st 'global 'u32 (ptr-shl out i 2)
+                     (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u16 (cg/c-var 'u16 "h")) (cg/c-lit 'u32 16)))
+            (cg/c-st 'global 'f32 (ptr-shl out i 2) (cg/c-f16-to-f32 (cg/c-var 'u16 "h"))))))))
+
+  ;; Wraps a scalar 1D elementwise body into a (p_in, p_out, p_n) CabiKernel.
+  (def- mk-scalar-1d-kernel ((name str) (body (list any))) -> cg/CabiKernel
+    (cg/make-cabikernel
+      name (params-1d) nil nil nil
+      (append (grid-1d-u64)
+              (list (cg/c-for "i" 'u64 (cg/c-var 'u64 "g") (cg/c-var 'u64 "n") (cg/c-var 'u64 "s") body)))))
+
+  ;; Builds alien_f64_to_bf16 with exact single-rounding via round-to-odd intermediate f32.
+  (def- k-f64-to-bf16 () -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in")) (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i"))
+          (d (cg/c-var 'f64 "d")) (f (cg/c-var 'f32 "f")) (r (cg/c-var 'u32 "r")))
+      (mk-scalar-1d-kernel
+        "alien_f64_to_bf16"
+        (list
+          (cg/c-let "d" 'f64 (cg/c-ld 'f64 'global (ptr-shl in i 3)))
+          (cg/c-let "f" 'f32 (cg/c-cvt-round 'rz 'f32 'f64 d))
+          (cg/c-let "r" 'u32 (cg/c-bitcast 'u32 'f32 f))
+          (cg/c-let "r2" 'u32
+                    (cg/c-select 'u32
+                                 (cg/c-cmp-u 'neu 'f64 (cg/c-cast 'f64 'f32 f) d)
+                                 (cg/c-binop 'u32 'bit-or r (cg/c-lit 'u32 1))
+                                 r))
+          (cg/c-st 'global 'u16 (ptr-shl out i 1)
+                   (cg/c-f32-to-bf16 (cg/c-bitcast 'f32 'u32 (cg/c-var 'u32 "r2"))))))))
+
+  ;; Builds alien_bf16_to_f64 (bf16p = t) or alien_f16_to_f64 (bf16p = nil).
+  (def- k-half-to-f64 ((bf16p bool)) -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in")) (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i")))
+      (mk-scalar-1d-kernel
+        (if bf16p "alien_bf16_to_f64" "alien_f16_to_f64")
+        (list
+          (cg/c-let "h" 'u16 (cg/c-ld 'u16 'global (ptr-shl in i 1)))
+          (cg/c-st 'global 'f64 (ptr-shl out i 3)
+                   (cg/c-cast 'f64 'f32
+                              (if bf16p
+                                (cg/c-bf16-to-f32 (cg/c-var 'u16 "h"))
+                                (cg/c-f16-to-f32 (cg/c-var 'u16 "h")))))))))
+
+  ;; Builds alien_f64_to_f16 with direct single-rounding cvt.rn.f16.f64.
+  (def- k-f64-to-f16 () -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in")) (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i")))
+      (mk-scalar-1d-kernel
+        "alien_f64_to_f16"
+        (list
+          (cg/c-let "d" 'f64 (cg/c-ld 'f64 'global (ptr-shl in i 3)))
+          (cg/c-st 'global 'u16 (ptr-shl out i 1)
+                   (cg/c-bitcast 'u16 'f16 (cg/c-cvt-round 'rn 'f16 'f64 (cg/c-var 'f64 "d"))))))))
+
+  ;; Builds alien_bf16_to_f16 (bf16-to-f16 = t) or alien_f16_to_bf16 (bf16-to-f16 = nil).
+  (def- k-half-cross-cast ((bf16-to-f16 bool)) -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in")) (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i")))
+      (mk-vec8-kernel
+        (if bf16-to-f16 "alien_bf16_to_f16" "alien_f16_to_bf16")
+        (list (cg/c-reg-array "w" 'u32 4))
+        (list
+          (cg/c-let "b" 'u64 (u64-shl i 4))
+          (ld-v4 'u32 "w" 0 (cg/c-ptr-add in (cg/c-var 'u64 "b")))
+          (unroll4
+            (lambda ((k i64)) -> (list any)
+              (let ((wk (cg/c-ra-get 'u32 "w" k)))
+                (cg/c-ra-set "w" 'u32 k
+                             (if bf16-to-f16
+                               (cg/c-pack-f16x2 (cg/c-bf16x2-lo-f32 wk) (cg/c-bf16x2-hi-f32 wk))
+                               (cg/c-pack-bf16x2
+                                 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 wk))
+                                 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'shr wk (cg/c-lit 'u32 16))))))))))
+          (st-v4 'u32 (cg/c-ptr-add out (cg/c-var 'u64 "b")) "w" 0))
+        (list
+          (cg/c-let "b" 'u64 (u64-shl i 1))
+          (cg/c-let "h" 'u16 (cg/c-ld 'u16 'global (cg/c-ptr-add in (cg/c-var 'u64 "b"))))
+          (cg/c-st 'global 'u16 (cg/c-ptr-add out (cg/c-var 'u64 "b"))
+                   (if bf16-to-f16
+                     (cg/c-f32-to-f16 (cg/c-bf16-to-f32 (cg/c-var 'u16 "h")))
+                     (cg/c-f32-to-bf16 (cg/c-f16-to-f32 (cg/c-var 'u16 "h")))))))))
+
+  ;; Builds alien_copy_u16 (aligned 128-bit vec8 copy + scalar u16 tail).
+  (def- k-copy-u16 () -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in")) (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i")))
+      (mk-vec8-kernel
+        "alien_copy_u16"
+        (list (cg/c-reg-array "w" 'u32 4))
+        (list
+          (cg/c-let "b" 'u64 (u64-shl i 4))
+          (ld-v4 'u32 "w" 0 (cg/c-ptr-add in (cg/c-var 'u64 "b")))
+          (st-v4 'u32 (cg/c-ptr-add out (cg/c-var 'u64 "b")) "w" 0))
+        (list
+          (cg/c-let "b" 'u64 (u64-shl i 1))
+          (cg/c-st 'global 'u16 (cg/c-ptr-add out (cg/c-var 'u64 "b"))
+                   (cg/c-ld 'u16 'global (cg/c-ptr-add in (cg/c-var 'u64 "b"))))))))
+
+  ;; Builds alien_copy_strided_u16 (strided up-to-8D u16 copy with negative-rank vec8 fast path).
+  (def- k-copy-strided-u16 () -> cg/CabiKernel
+    (let ((in (cg/c-var 'u64 "in")) (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i"))
+          (rk (cg/c-var 'i32 "rk")) (d (cg/c-var 'i32 "d"))
+          (rem (cg/c-var 'i64 "rm")) (io (cg/c-var 'i64 "io")) (oo (cg/c-var 'i64 "oo")))
+      (cg/make-cabikernel
+        "alien_copy_strided_u16"
+        (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-scalar "n" 'u64)
+              (cg/cparam-scalar "in_off" 'i64) (cg/cparam-scalar "out_off" 'i64)
+              (cg/cparam-scalar "rank" 'i32)
+              (cg/cparam-struct "dims" 8 64) (cg/cparam-struct "ist" 8 64) (cg/cparam-struct "ost" 8 64))
+        nil nil nil
+        (append
+          (list
+            (cg/c-reg-array "w" 'u32 4)
+            (cg/c-let "v8" 'bool (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "rank") (cg/c-lit 'i32 0)))
+            (cg/c-let "rk" 'i32
+                      (cg/c-select 'i32 (cg/c-var 'bool "v8")
+                                   (cg/c-unop 'i32 'neg (cg/c-var 'i32 "rank"))
+                                   (cg/c-var 'i32 "rank"))))
+          (grid-1d-u64)
+          (list
+            (cg/c-for "i" 'u64 (cg/c-var 'u64 "g") (cg/c-var 'u64 "n") (cg/c-var 'u64 "s")
+              (list
+                (cg/c-let "rm" 'i64 (cg/c-cast 'i64 'u64 i))
+                (cg/c-let "io" 'i64 (cg/c-var 'i64 "in_off"))
+                (cg/c-let "oo" 'i64 (cg/c-var 'i64 "out_off"))
+                (cg/c-let "d" 'i32 (cg/c-binop 'i32 'sub rk (cg/c-lit 'i32 1)))
+                (cg/c-while (cg/c-cmp 'ge 'i32 d (cg/c-lit 'i32 0))
+                  (list
+                    (cg/c-let "bo" 'u64 (u64-shl (cg/c-cast 'u64 'i32 d) 3))
+                    (cg/c-let "dm" 'i64 (cg/c-param-ld-dyn 'i64 "dims" (cg/c-var 'u64 "bo")))
+                    (cg/c-let "is" 'i64 (cg/c-param-ld-dyn 'i64 "ist" (cg/c-var 'u64 "bo")))
+                    (cg/c-let "os" 'i64 (cg/c-param-ld-dyn 'i64 "ost" (cg/c-var 'u64 "bo")))
+                    (cg/c-let "co" 'i64 (cg/c-binop 'i64 'rem rem (cg/c-var 'i64 "dm")))
+                    (cg/c-set "rm" 'i64 (cg/c-binop 'i64 'div rem (cg/c-var 'i64 "dm")))
+                    (cg/c-set "io" 'i64 (cg/c-mad 'i64 (cg/c-var 'i64 "co") (cg/c-var 'i64 "is") io))
+                    (cg/c-set "oo" 'i64 (cg/c-mad 'i64 (cg/c-var 'i64 "co") (cg/c-var 'i64 "os") oo))
+                    (cg/c-set "d" 'i32 (cg/c-binop 'i32 'sub d (cg/c-lit 'i32 1)))))
+                (cg/c-if (cg/c-var 'bool "v8")
+                  (list
+                    (ld-v4 'u32 "w" 0 (ptr-shl in (cg/c-cast 'u64 'i64 io) 4))
+                    (st-v4 'u32 (ptr-shl out (cg/c-cast 'u64 'i64 oo) 4) "w" 0))
+                  (list
+                    (cg/c-st 'global 'u16 (ptr-shl out (cg/c-cast 'u64 'i64 oo) 1)
+                             (cg/c-ld 'u16 'global (ptr-shl in (cg/c-cast 'u64 'i64 io) 1))))))))))))
+
+  ;; Builds alien_fill_rand_{f32,bf16,u32} deterministic Murmur3-mix random fill kernel.
+  (def- k-fill-rand ((dt str)) -> cg/CabiKernel
+    (let* ((is-f32 (equal dt "f32"))
+           (is-bf16 (equal dt "bf16"))
+           (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i"))
+           (h (cg/c-var 'u32 "h"))
+           (sc-init (if (or is-f32 is-bf16)
+                      (list (cg/c-let "sc" 'f32
+                                      (cg/c-binop 'f32 'mul (cg/c-var 'f32 "scale")
+                                                  (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 805306368)))))
+                      nil))
+           (store-ss
+             (cond
+               (is-f32
+                (list (cg/c-st 'global 'f32 (ptr-shl out i 2)
+                               (cg/c-binop 'f32 'mul (cg/c-cast 'f32 'i32 (cg/c-bitcast 'i32 'u32 h))
+                                           (cg/c-var 'f32 "sc")))))
+               (is-bf16
+                (list (cg/c-st 'global 'u16 (ptr-shl out i 1)
+                               (cg/c-f32-to-bf16
+                                 (cg/c-binop 'f32 'mul (cg/c-cast 'f32 'i32 (cg/c-bitcast 'i32 'u32 h))
+                                             (cg/c-var 'f32 "sc"))))))
+               (t (list (cg/c-st 'global 'u32 (ptr-shl out i 2) h))))))
+      (cg/make-cabikernel
+        (cat "alien_fill_rand_" dt)
+        (list (cg/cparam-ptr "out") (cg/cparam-scalar "n" 'u64)
+              (cg/cparam-scalar "seed" 'u32) (cg/cparam-scalar "scale" 'f32))
+        nil nil nil
+        (append
+          sc-init
+          (list
+            (cg/c-let "s1" 'u32 (cg/c-binop 'u32 'mul (cg/c-var 'u32 "seed") (cg/c-lit 'u32 2654435769)))
+            (cg/c-let "s2" 'u32 (cg/c-binop 'u32 'mul (cg/c-var 'u32 "seed") (cg/c-lit 'u32 3266489909))))
+          (grid-1d-u64)
+          (list
+            (cg/c-for "i" 'u64 (cg/c-var 'u64 "g") (cg/c-var 'u64 "n") (cg/c-var 'u64 "s")
+              (append
+                (list
+                  (cg/c-let "h" 'u32 (cg/c-binop 'u32 'mul
+                                                 (cg/c-binop 'u32 'add (cg/c-cast 'u32 'u64 i) (cg/c-var 'u32 "s1"))
+                                                 (cg/c-lit 'u32 2654435761)))
+                  (cg/c-set "h" 'u32 (cg/c-binop 'u32 'mul
+                                                 (cg/c-binop 'u32 'bit-xor h (cg/c-binop 'u32 'shr h (cg/c-lit 'u32 16)))
+                                                 (cg/c-lit 'u32 2246822507)))
+                  (cg/c-set "h" 'u32 (cg/c-binop 'u32 'mul
+                                                 (cg/c-binop 'u32 'bit-xor
+                                                             (cg/c-binop 'u32 'bit-xor h (cg/c-binop 'u32 'shr h (cg/c-lit 'u32 13)))
+                                                             (cg/c-var 'u32 "s2"))
+                                                 (cg/c-lit 'u32 3266489909)))
+                  (cg/c-set "h" 'u32 (cg/c-binop 'u32 'bit-xor h (cg/c-binop 'u32 'shr h (cg/c-lit 'u32 16)))))
+                store-ss)))))))
+
+  ;; Returns the ordered list of all 15 RT_CUDA_HALF_PTX CabiKernel definitions.
+  (def half-kernels () -> (list any)
+    (list
+      (k-f32-to-half t)
+      (k-half-to-f32 t)
+      (k-f32-to-half nil)
+      (k-half-to-f32 nil)
+      (k-f64-to-bf16)
+      (k-half-to-f64 t)
+      (k-f64-to-f16)
+      (k-half-to-f64 nil)
+      (k-half-cross-cast t)
+      (k-half-cross-cast nil)
+      (k-copy-u16)
+      (k-copy-strided-u16)
+      (k-fill-rand "f32")
+      (k-fill-rand "bf16")
+      (k-fill-rand "u32"))))

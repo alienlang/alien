@@ -28,7 +28,7 @@
           c-shfl c-vote c-redux
           c-let c-set c-st c-ldv c-stv c-pred-ld c-pred-st c-pred-ldv c-pred-stv
           c-cp-async c-cp-async-l2 c-cp-commit c-cp-wait c-cp-wait-all
-          c-ldmatrix c-mma c-mma-sp c-mma-3x-tf32 c-red c-red-scoped c-red-v4 c-atom c-sync c-sync-warp
+          c-ldmatrix c-mma c-mma-sp c-mma-3x-tf32 c-red c-red-scoped c-red-v4 c-atom c-atom-cas c-sync c-sync-warp
           c-membar c-fence c-fence-mbar-init c-fence-proxy-async c-barrier-cluster c-setmaxnreg c-trap c-pred-trap
           c-mbar-init c-mbar-arrive c-mbar-arrive-tx c-mbar-arrive-cluster c-mbar-arrive-tx-cluster c-mbar-wait
           c-tma-load-3d c-tma-load-4d c-tma-load-3d-cg2 c-tma-load-4d-cg2
@@ -278,6 +278,9 @@
   ;; Emits atomic op atom.<space>.<op>.<ty> dst-var, [addr], val; (dst-var may be "" to discard).
   (def c-atom ((dst-var any) (space sym) (op sym) (ty sym) (addr-e any) (val-e any)) -> (list any)
     (list 'c-atom dst-var space op ty addr-e val-e))
+  ;; Emits atomic compare-and-swap atom.<space>.cas.{b32,b64} dst-var, [addr], cmp, val; ("" discards).
+  (def c-atom-cas ((dst-var any) (space sym) (ty sym) (addr-e any) (cmp-e any) (val-e any)) -> (list any)
+    (list 'c-atom-cas dst-var space ty addr-e cmp-e val-e))
   ;; Emits CTA barrier synchronization bar.sync <id>;.
   (def c-sync ((id i64)) -> (list any) (list 'c-sync id))
   ;; Emits warp barrier synchronization bar.warp.sync <mask-e>;.
@@ -411,21 +414,13 @@
   (def c-logf-ieee ((dst-var str) (x-e any)) -> (list any) (s100/ast-logf-ieee dst-var x-e))
 
   ;; Fast SiLU(x) = x / (1 + exp(-x)) in GIR.
-  (def c-silu-fast ((x any)) -> any
-    (c-binop 'f32 'mul x
-             (c-math 'rcp-ftz (c-binop 'f32 'add (c-lit 'f32 1.0)
-                                       (c-expf-fast (c-unop 'f32 'neg x))))))
+  (def c-silu-fast ((x any)) -> any (s100/ast-silu-fast x))
 
   ;; IEEE-accurate tanhf(x) (< 1.5e-7 max abs err; preserves -0.0, +-Inf, NaN) writing into dst-var.
   (def c-tanhf-ieee ((dst-var str) (x-e any)) -> (list any) (s100/ast-tanhf-ieee dst-var x-e))
 
-  ;; Fast GELU tanh approximation: (0.5 * x) * (1 + tanh(0.7978845608 * fma(x, x * (x * 0.044715), x))).
-  ;; Preserves exact legacy inner FMA order and halves x before (1 + tanh) so x = 2^127 stays finite.
-  (def c-gelu-tanh-fast ((x any)) -> any
-    (let* ((inner (c-binop 'f32 'mul (c-lit 'f32 0.7978845608028654)
-                           (c-fma 'f32 x (c-binop 'f32 'mul x (c-binop 'f32 'mul x (c-lit 'f32 0.044715))) x)))
-           (th (c-math 'tanh-approx inner)))
-      (c-binop 'f32 'mul (c-binop 'f32 'mul (c-lit 'f32 0.5) x) (c-binop 'f32 'add (c-lit 'f32 1.0) th))))
+  ;; Fast GELU tanh approximation preserving legacy inner FMA order and pre-halving x.
+  (def c-gelu-tanh-fast ((x any)) -> any (s100/ast-gelu-tanh-fast x))
 
   ;; IEEE-accurate GELU tanh approximation writing into dst-var (matches CUDA libdevice tanhf).
   (def c-gelu-tanh-ieee ((dst-var str) (x-e any)) -> (list any) (s100/ast-gelu-tanh-ieee dst-var x-e))
@@ -538,11 +533,14 @@
   ;; Maps a GIR type symbol to its PTX parameter declaration suffix.
   (def- param-ptx-ty ((ty sym)) -> str
     (cond
-      ((mem-sym-p ty '(i32 s32 u32 bool b32)) "u32")
-      ((mem-sym-p ty '(i64 s64 u64 b64)) "u64")
+      ((mem-sym-p ty '(i32 s32)) "s32")
+      ((mem-sym-p ty '(u32 bool b32)) "u32")
+      ((mem-sym-p ty '(i64 s64)) "s64")
+      ((mem-sym-p ty '(u64 b64)) "u64")
       ((eq ty 'f32) "f32")
       ((eq ty 'f64) "f64")
-      ((mem-sym-p ty '(u16 s16 b16 bf16 f16)) "u16")
+      ((eq ty 's16) "s16")
+      ((mem-sym-p ty '(u16 b16 bf16 f16)) "u16")
       (t "u32")))
 
   ;; Allocates a permanent register %v<cls><n> for a named variable or parameter.
@@ -694,6 +692,10 @@
         ((eq op 'mul)
          (let ((m (if flt "rn." "lo.")))
            (ok (cons r (emit-ln s0 (cat "mul." m pty " " r ", " ra ", " rb ";"))))))
+        ((eq op 'mul-ftz)
+         (if (not (eq ty 'f32))
+           (err (cat "illegal mul-ftz type: " (str ty)))
+           (ok (cons r (emit-ln s0 (cat "mul.rn.ftz.f32 " r ", " ra ", " rb ";"))))))
         ((eq op 'div)
          (let ((m (if flt "rn." "")))
            (ok (cons r (emit-ln s0 (cat "div." m pty " " r ", " ra ", " rb ";"))))))
@@ -811,7 +813,7 @@
   ;; True when a binary op on type ty accepts direct PTX immediate operands.
   (def- binop-imm-ok-p ((ty sym) (op sym)) -> bool
     (and (not (eq ty 'bool))
-         (mem-sym-p op '(add sub mul bit-and bit-or bit-xor shl shr min max max-nan))))
+         (mem-sym-p op '(add sub mul mul-ftz bit-and bit-or bit-xor shl shr min max max-nan))))
 
   ;; Resolves the true declared PTX type of an expression (checking bound vars and reg-arrays, not just annotations).
   (def- resolved-expr-ty ((st CabiState) (e any)) -> any
@@ -1382,6 +1384,28 @@
                               (cat "atom." sp "." (str op) "." (ptx-ty ty) " "
                                    (car drs) ", [" (car ra) "], " (car rv) ";")))))))))))
 
+  ;; Emits validated 32/64-bit atomic compare-and-swap into optional destination var or temp register.
+  (def- emit-atom-cas-stmt ((st CabiState) (s any)) -> (pair sym any)
+    (let* ((dname (nth 1 s)) (sp (atom-space-str (nth 2 s))) (ty (nth 3 s))
+           (dty (cond ((and (stringp dname) (fx= (len dname) 0)) ty)
+                      ((pairp dname) (let ((ri (map-get-or (cabistate-reg-arrays st) (car dname) nil))) (if (null ri) nil (car ri))))
+                      (t (let ((vi (map-get-or (cabistate-vars st) dname nil))) (if (null vi) nil (car vi)))))))
+      (with-ok ((bc-info (s100/atom-cas-check sp (nth 2 s) ty (resolved-expr-ty st (nth 4 s))
+                                             (resolved-expr-ty st (nth 5 s))
+                                             (resolved-expr-ty st (nth 6 s)) dty))
+                (ra (emit-expr st (nth 4 s))) (rc (emit-expr (cdr ra) (nth 5 s)))
+                (rv (emit-expr (cdr rc) (nth 6 s))))
+        (let* ((bty (car bc-info)) (bcls (cdr bc-info))
+               (bc (alloc-treg (cdr rv) bcls)) (bv (alloc-treg (cdr bc) bcls)) (bd (alloc-treg (cdr bv) bcls))
+               (s0 (emit-lns (cdr bd)
+                             (list (cat "mov." bty " " (car bc) ", " (car rc) ";")
+                                   (cat "mov." bty " " (car bv) ", " (car rv) ";")
+                                   (cat "atom." sp ".cas." bty " " (car bd) ", [" (car ra) "], " (car bc) ", " (car bv) ";")))))
+          (if (and (stringp dname) (fx= (len dname) 0))
+            (ok (reset-temps s0))
+            (with-ok ((drs (resolve-vars s0 (list dname) nil)))
+              (ok (reset-temps (emit-ln s0 (cat "mov." bty " " (car drs) ", " (car bd) ";"))))))))))
+
   ;; Emits async copy, tensor core, reduction/atomic, barrier, and control-flow GIR statements.
   (def- emit-stmt-tc-cf ((st CabiState) (tag sym) (s any)) -> (pair sym any)
     (cond
@@ -1466,41 +1490,23 @@
              (ok (reset-temps (emit-ln (cdr rv) (cat "red.global." (str op) "." (ptx-ty ty)
                                                      " [" (car ra) "], " (car rv) ";"))))))))
       ((eq tag 'c-red-scoped)
-       (let ((sc (tbl-get (nth 1 s)
-                          '((release-gpu . "release.gpu") (release-cta . "release.cta")
-                            (relaxed-gpu-global . "relaxed.gpu.global")
-                            (release-gpu-global . "release.gpu.global")
-                            (shared . "shared")) ""))
-             (op (nth 2 s)) (ty (nth 3 s)))
-         (cond
-           ((fx= (len sc) 0) (err (cat "illegal reduction scope: " (str (nth 1 s)))))
-           ((not (atom-op-ok-p op ty nil))
-            (err (cat "illegal scoped reduction op/type: " (str op) "." (str ty))))
-           (t
-            (with-ok ((ra (emit-expr st (nth 4 s))) (rv (emit-expr (cdr ra) (nth 5 s))))
-              (ok (reset-temps
-                    (emit-ln (cdr rv) (cat "red." sc "." (str op) "." (ptx-ty ty)
-                                           " [" (car ra) "], " (car rv) ";")))))))))
+       (with-ok ((ra (emit-expr st (nth 4 s))) (rv (emit-expr (cdr ra) (nth 5 s)))
+                 (ln (s100/fmt-red-scoped-line (nth 1 s) (nth 2 s) (nth 3 s) (ptx-ty (nth 3 s)) (car ra) (car rv))))
+         (ok (reset-temps (emit-ln (cdr rv) ln)))))
       ((eq tag 'c-red-v4)
        (with-ok ((ra (emit-expr st (nth 3 s))) (rvs (emit-exprs (cdr ra) (nth 4 s) nil))
                  (ln (s100/fmt-red-v4-line (nth 1 s) (nth 2 s) (car ra) (car rvs) (cabistate-target st))))
          (ok (reset-temps (emit-ln (cdr rvs) ln)))))
       ((eq tag 'c-atom) (emit-atom-stmt st s))
+      ((eq tag 'c-atom-cas) (emit-atom-cas-stmt st s))
       ((eq tag 'c-sync) (ok (reset-temps (emit-ln st (cat "bar.sync " (str (nth 1 s)) ";")))))
       ((eq tag 'c-sync-warp)
        (with-ok ((rm (emit-atom st (nth 1 s))))
          (ok (reset-temps (emit-ln (cdr rm) (cat "bar.warp.sync " (car rm) ";"))))))
       ((eq tag 'c-membar)
-       (let ((lv (tbl-get (nth 1 s) '((gl . "gl") (cta . "cta") (sys . "sys")) "")))
-         (if (fx= (len lv) 0)
-           (err (cat "illegal membar level: " (str (nth 1 s))))
-           (ok (reset-temps (emit-ln st (cat "membar." lv ";")))))))
+       (with-ok ((ln (s100/fmt-membar-line (nth 1 s)))) (ok (reset-temps (emit-ln st ln)))))
       ((eq tag 'c-fence)
-       (let ((sm (tbl-get (nth 1 s) '((acq-rel . "acq_rel") (sc . "sc")) ""))
-             (sc (tbl-get (nth 2 s) '((gpu . "gpu") (cta . "cta") (sys . "sys")) "")))
-         (if (or (fx= (len sm) 0) (fx= (len sc) 0))
-           (err (cat "illegal fence modifier: " (str (nth 1 s)) " " (str (nth 2 s))))
-           (ok (reset-temps (emit-ln st (cat "fence." sm "." sc ";")))))))
+       (with-ok ((ln (s100/fmt-fence-line (nth 1 s) (nth 2 s)))) (ok (reset-temps (emit-ln st ln)))))
       ((eq tag 'c-fence-mbar-init)
        (if (not (s100/sm90-target-p (cabistate-target st)))
          (err "fence.mbarrier_init requires sm_90+ target")
@@ -1868,14 +1874,6 @@
                         (let ((ru (alloc-treg (cdr vr) 'ru)))
                           (emit-lns (cdr ru) (list (cat "ld.param.u32 " (car ru) ", [p_" id "];")
                                                    (cat "setp.ne.u32 " (car vr) ", " (car ru) ", 0;")))))
-                       ((mem-sym-p ty '(i32 s32))
-                        (let ((ru (alloc-treg (cdr vr) 'ru)))
-                          (emit-lns (cdr ru) (list (cat "ld.param.u32 " (car ru) ", [p_" id "];")
-                                                   (cat "mov.b32 " (car vr) ", " (car ru) ";")))))
-                       ((mem-sym-p ty '(i64 s64))
-                        (let ((ru (alloc-treg (cdr vr) 'rdu)))
-                          (emit-lns (cdr ru) (list (cat "ld.param.u64 " (car ru) ", [p_" id "];")
-                                                   (cat "mov.b64 " (car vr) ", " (car ru) ";")))))
                        (t (emit-ln (cdr vr) (cat "ld.param." pty " " (car vr) ", [p_" id "];"))))))
             (emit-prologue
               (reset-temps
