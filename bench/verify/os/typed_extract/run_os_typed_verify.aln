@@ -1,0 +1,238 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/os/typed_extract/run_os_typed_verify.aln -- Parallel Lean 4.36.0 verifier for AlienOS --typed extracted proofs.
+
+(import cli)
+(import sh)
+(import str)
+
+;; Return the proof files for the selected scope ("all", "os", or "alienfs").
+(def- scope-proof-files ((scope str)) -> (list str)
+  (cond
+    ((equal scope "os")
+     (list "bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsSpecTypedProofs.lean"))
+    ((equal scope "alienfs")
+     (list "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean"))
+    ((equal scope "all")
+     (list "bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsSpecTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean"))
+    (t nil)))
+
+;; True iff stdout line 1 carries the exact Lean 4.36.0 release header (rejecting prereleases like 4.36.0-rc1).
+(def- lean-version-4360-p ((stdout-str str)) -> bool
+  (let ((line1 (list-head-or (str/split-lines stdout-str) "")))
+    (str/starts-with line1 "Lean (version 4.36.0,")))
+
+;; Resolve the underlying compiler binary via `<cand> --print-prefix` (`<prefix>/bin/lean`), avoiding any
+;; Elan proxy/launcher regardless of hardlink, symlink, or sibling-directory layout. Falls back to cand when
+;; `--print-prefix` is unsupported or does not point to a safe executable.
+(def- resolve-compiler-from-prefix ((cand str)) -> str (!fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list cand "--print-prefix") ""))
+         (pfx (str/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx> (len pfx) 0))
+      (let ((bin (sh/path-join pfx "bin/lean")))
+        (if (sh/safe-exe-p bin) bin cand))
+      cand)))
+
+;; Resolve one compiler binary (via --print-prefix) and fail closed unless stdout pins exact Lean 4.36.0.
+(def- resolve-pinned-lean ((explicit-opt (? str))) -> (pair sym str) (!fs-ro !exec !try)
+  (let ((raw-cand (if (and (not (null explicit-opt)) (fx> (len explicit-opt) 0))
+                    explicit-opt
+                    (sh/find-lean))))
+    (cond
+      ((or (null raw-cand) (fx= (len raw-cand) 0))
+       (cons 'err "lean binary not found (exact Lean 4.36.0 required)"))
+      ((not (sh/safe-exe-p raw-cand))
+       (cons 'err (cat "lean path is not a safe executable: " raw-cand)))
+      (t
+       (let* ((cand (resolve-compiler-from-prefix raw-cand))
+              (vr (sh/exec-cmd (list cand "--version") ""))
+              (out (at vr 1)))
+         (cond
+           ((not (fx= (at vr 0) 0))
+            (cons 'err (cat "failed to execute " cand " --version: " (str/trim (cat out (at vr 2))))))
+           ((not (lean-version-4360-p out))
+            (cons 'err (cat "expected exact Lean 4.36.0 release on stdout, got: "
+                            (str/trim (list-head-or (str/split-lines out) ""))
+                            " (pass --lean <lean-4.36.0>)")))
+           (t (cons 'ok cand))))))))
+
+;; Build one sh/run-parallel JobSpec invoking run_verify.aln --lean <lean-bin> --verify-acr-file on proof-path.
+(def- make-job ((alien-run str) (lean-bin str) (proof-path str))
+  (vec proof-path
+       (list alien-run "--lib-dir" "lib" "bench/verify/run_verify.aln"
+             "--lean" lean-bin "--verify-acr-file" proof-path)
+       nil nil nil))
+
+;; Build JobSpecs for all selected proof paths.
+(def- build-jobs ((alien-run str) (lean-bin str) (paths (list str)))
+  (if (null paths)
+    nil
+    (cons (make-job alien-run lean-bin (car paths)) (build-jobs alien-run lean-bin (cdr paths)))))
+
+;; Print captured stdout/stderr for each job in order and return 0 iff all jobs succeeded.
+(def- report-results (results) -> i64 (!io)
+  (if (null results)
+    0
+    (let* ((r (car results))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3)))
+      (if (fx> (len out) 0) (print (str/trim-right out)) nil)
+      (if (fx> (len err) 0) (print-err (str/trim-right err)) nil)
+      (let ((rest (report-results (cdr results))))
+        (if (or (not (fx= rc 0)) (not (fx= rest 0))) 1 0)))))
+
+;; Negative self-test 1: verify run_verify.aln rejects a proof file that drops its required extracted import.
+(def- run-missing-import-selftest ((lean-bin str)) -> i64 (!io !fs !exec !try)
+  (let* ((src (sh/read-file-or "bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean" ""))
+         (needle "import OsRefKernelTypedExtracted\n")
+         (pos (str/index-of src needle)))
+    (if (fx< pos 0)
+      (progn (print-err "[FAIL] selftest(import): OsRefKernelTypedProofs.lean missing expected import line") 1)
+      (let* ((mutated (cat (sub src 0 pos) (sub src (fx+ pos (len needle)) (len src))))
+             (tmp (sh/mktemp-dir "os_typed_neg_imp")))
+        (if (null tmp)
+          (progn (print-err "[FAIL] selftest(import): failed to create temp dir") 1)
+          (let* ((mut-path (sh/path-join tmp "OsRefKernelTypedProofs.lean"))
+                 (wr (xa-try (lambda () (write-file mut-path mutated))))
+                 (res (if (eq (at wr 0) 'ok)
+                        (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                           "bench/verify/run_verify.aln" "--lean" lean-bin
+                                           "--verify-acr-file" mut-path)
+                                     "")
+                        (vec 0 "" "write failed")))
+                 (out (cat (at res 1) (at res 2))))
+            (sh/rm-rf tmp)
+            (if (and (not (fx= (at res 0) 0))
+                     (str/contains out "missing required extracted import 'OsRefKernelTypedExtracted'"))
+              (progn (print "[PASS] selftest(import): missing required extracted import rejected fail-closed") 0)
+              (progn
+                (print-err (cat "[FAIL] selftest(import): expected missing-import rejection, rc="
+                                (str (at res 0)) " out=" (str/trim out)))
+                1))))))))
+
+;; Negative self-test 2: verify parsed slicer binds declarations to owning module (decoy module must not satisfy os_vfs).
+(def- run-wrong-module-selftest () -> i64 (!io !fs !exec !actors !try)
+  (let* ((repo (sh/cwd))
+         (sys-src (sh/read-file-or "lib/os_sys.aln" ""))
+         (vfs-src (sh/read-file-or "lib/os_vfs.aln" ""))
+         (ext-src (sh/read-file-or "bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean" ""))
+         (needle "(def- quota-p ")
+         (pos (str/index-of vfs-src needle)))
+    (if (or (null repo) (fx< pos 0) (fx= (len sys-src) 0) (fx= (len ext-src) 0))
+      (progn (print-err "[FAIL] selftest(module): unable to load live os_sys/os_vfs/extracted sources") 1)
+      (let ((tmp (sh/mktemp-dir "os_typed_neg_mod")))
+        (if (null tmp)
+          (progn (print-err "[FAIL] selftest(module): failed to create temp dir") 1)
+          (let* ((decoy "\n(module decoy (def- quota-p ((x i64)) -> bool (fx>= x 0)))\n")
+                 (mut-vfs (cat (sub vfs-src 0 pos) "(def- quota-renamed-p "
+                               (sub vfs-src (fx+ pos (len needle)) (len vfs-src)) decoy))
+                 (_d1 (sh/mkdir-p (sh/path-join tmp "lib")))
+                 (_d2 (sh/mkdir-p (sh/path-join tmp "bench/verify/os/typed_extract")))
+                 (_d3 (sh/mkdir-p (sh/path-join tmp "build")))
+                 (stub-al (sh/path-join tmp "build/alien-lean"))
+                 (stub-a (sh/path-join tmp "build/alien"))
+                 (wr (xa-try (lambda ()
+                               (progn
+                                 (write-file (sh/path-join tmp "bench/verify/verif_targets.aln") "; marker\n")
+                                 (write-file stub-al "#!/bin/sh\nexit 99\n")
+                                 (write-file stub-a "#!/bin/sh\nexit 99\n")
+                                 (write-file (sh/path-join tmp "lib/os_sys.aln") sys-src)
+                                 (write-file (sh/path-join tmp "lib/os_vfs.aln") mut-vfs)
+                                 (write-file (sh/path-join tmp "bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean")
+                                             ext-src)))))
+                 (_ch (sh/exec-cmd (list "/bin/chmod" "700" stub-al stub-a) ""))
+                 (alien-run-abs (sh/path-join repo "build/alien-run"))
+                 (lib-abs (sh/path-join repo "lib"))
+                 (rv-abs (sh/path-join repo "bench/verify/run_verify.aln"))
+                 (job (vec "neg-mod"
+                           (list alien-run-abs "--lib-dir" lib-abs rv-abs
+                                 "--check-crypto-extraction" "OsRefKernelTypedExtracted")
+                           nil tmp 60))
+                 (res (if (eq (at wr 0) 'ok) (car (sh/run-parallel 1 (list job))) (vec "neg-mod" 0 "" "write failed" 0)))
+                 (rc (at res 1))
+                 (out (cat (at res 2) (at res 3))))
+            (sh/rm-rf tmp)
+            (if (and (not (fx= rc 0))
+                     (str/contains out "missing requested declaration 'quota-p' in lib/os_vfs.aln (module os_vfs)"))
+              (progn (print "[PASS] selftest(module): decoy-module quota-p rejected fail-closed") 0)
+              (progn
+                (print-err (cat "[FAIL] selftest(module): expected module-owner rejection, rc="
+                                (str rc) " out=" (str/trim out)))
+                1))))))))
+
+;; Negative self-test 3: verify Lean version pinning rejects prerelease (4.36.0-rc1) and stderr-only spoofs
+;; with the exact version-mismatch diagnostic after verified fixture setup.
+(def- run-lean-pin-selftest () -> i64 (!io !fs !exec !try)
+  (let ((tmp (sh/mktemp-dir "os_typed_neg_lean")))
+    (if (null tmp)
+      (progn (print-err "[FAIL] selftest(lean-pin): failed to create temp dir") 1)
+      (let* ((rc1-path (sh/path-join tmp "lean_rc1"))
+             (err-path (sh/path-join tmp "lean_stderr"))
+             (wr (xa-try (lambda ()
+                           (progn
+                             (write-file rc1-path
+                                         "#!/bin/sh\nif [ \"$1\" = \"--print-prefix\" ]; then exit 1; fi\necho 'Lean (version 4.36.0-rc1, x86_64-unknown-linux-gnu, Release)'\n")
+                             (write-file err-path
+                                         "#!/bin/sh\nif [ \"$1\" = \"--print-prefix\" ]; then exit 1; fi\necho 'Lean (version 4.36.0, x86_64-unknown-linux-gnu, Release)' >&2\n")))))
+             (ch (if (eq (at wr 0) 'ok)
+                   (sh/exec-cmd (list "/bin/chmod" "700" rc1-path err-path) "")
+                   (vec 1 "" "write failed"))))
+        (if (or (not (eq (at wr 0) 'ok)) (not (fx= (at ch 0) 0)))
+          (progn (sh/rm-rf tmp) (print-err "[FAIL] selftest(lean-pin): fixture setup failed") 1)
+          (let ((r1 (resolve-pinned-lean rc1-path))
+                (r2 (resolve-pinned-lean err-path))
+                (need "expected exact Lean 4.36.0 release on stdout"))
+            (sh/rm-rf tmp)
+            (if (and (eq (car r1) 'err) (str/contains (cdr r1) need)
+                     (eq (car r2) 'err) (str/contains (cdr r2) need))
+              (progn (print "[PASS] selftest(lean-pin): prerelease 4.36.0-rc1 and stderr-only version rejected fail-closed") 0)
+              (progn
+                (print-err (cat "[FAIL] selftest(lean-pin): expected version-mismatch errors, r1="
+                                (str r1) " r2=" (str r2)))
+                1))))))))
+
+;; Run all negative self-tests and return 0 iff every check passes.
+(def- run-all-selftests ((lean-bin str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((r1 (run-missing-import-selftest lean-bin)))
+    (if (not (fx= r1 0))
+      r1
+      (let ((r2 (run-wrong-module-selftest)))
+        (if (not (fx= r2 0)) r2 (run-lean-pin-selftest))))))
+
+;; Entry point: pin exact Lean 4.36.0 compiler binary once and verify selected AlienOS --typed proof suites in parallel.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((specs (list
+                  (list "only" 'str nil "all" "Scope to verify: all, os, or alienfs")
+                  (list "jobs" 'pos-int "j" 3 "Parallel worker count")
+                  (list "lean" 'str nil "" "Explicit Lean 4.36.0 executable path")
+                  (list "self-test" 'flag nil nil "Run negative import, module-owner, and Lean-pin self-tests")))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (cond
+      ((not (cli/ok-p parsed))
+       (progn (print-err (cat "ERROR: " (str (cdr parsed)))) 2))
+      ((get (cdr parsed) "help")
+       (progn (print (cli/format-usage "run_os_typed_verify.aln"
+                                       "Verify AlienOS --typed extracted Lean 4.36.0 proof suites in parallel"
+                                       specs))
+              0))
+      (t
+       (let* ((opts (cdr parsed))
+              (scope (get opts "only"))
+              (jobs (get opts "jobs"))
+              (lean-opt (get opts "lean"))
+              (do-st (get opts "self-test"))
+              (paths (scope-proof-files scope)))
+         (if (null paths)
+           (progn (print-err (cat "ERROR: unknown --only scope: " scope " (expected all, os, or alienfs)")) 2)
+           (let ((lp (resolve-pinned-lean lean-opt)))
+             (if (not (eq (car lp) 'ok))
+               (progn (print-err (cat "ERROR: " (cdr lp))) 1)
+               (let* ((lean-bin (cdr lp))
+                      (_ (print (cat "[INFO] pinned lean 4.36.0: " lean-bin)))
+                      (st-rc (if do-st (run-all-selftests lean-bin) 0)))
+                 (if (not (fx= st-rc 0))
+                   st-rc
+                   (report-results (sh/run-parallel jobs (build-jobs "build/alien-run" lean-bin paths)))))))))))))

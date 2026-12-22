@@ -553,6 +553,21 @@
             "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean"
             "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-ref-kernel-typed" "OsRefKernelTypedExtracted"
+      "bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean"
+      (list "lib/os_sys.aln" "lib/os_vfs.aln")
+      (list "bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-spec-typed" "OsSpecTypedExtracted"
+      "bench/verify/os/typed_extract/OsSpecTypedExtracted.lean"
+      (list "bench/verify/os/os_spec_extract.aln")
+      (list "bench/verify/os/typed_extract/OsSpecTypedProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-fs-flash-journal-typed" "OsFsFlashJournalTypedExtracted"
+      "bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean"
+      (list "lib/os_hal_flash_ej.aln")
+      (list "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-whole-system-v4" "OsWholeSystemV4Extracted" "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean"
       (list "lib/os_whole_v4_access.aln") (list "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean")
       "make crypto-extract")))

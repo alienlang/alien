@@ -3902,6 +3902,39 @@
     (vec "OsWholeSystemSafetyV3" 'proof "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean" nil nil)
     (vec "OsWholeSystemSafetyV4" 'proof "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean" nil nil)
     (vec "OsFsFlashJournalSafety" 'proof "bench/verify/os/OsFsFlashJournalSafety.lean" nil nil)
+    (vec "AlienOSModel" 'proof "bench/verify/os/AlienOSModel.lean" nil nil)
+    (vec "OsRefKernelTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean"
+         "lib/os_sys.aln,lib/os_vfs.aln"
+         (cat "os-right-r,os-right-w,os-right-x,os-right-s,os-right-v,os-right-g,os-right-k,os-right-i,"
+              "os-rights-p,os-cap-flag-oneshot,os-profile-all,os-ctr-max,os-ctr-p,os-ctr-next,"
+              "seg-end-ok-p,segs-scan,os-vfs-canon-p,os-vfs-rel-p,quota-p")
+         (cons 'parsed
+               (list (list "lib/os_sys.aln" "os_sys"
+                           (list "os-right-r" "os-right-w" "os-right-x" "os-right-s"
+                                 "os-right-v" "os-right-g" "os-right-k" "os-right-i"
+                                 "os-rights-p" "os-cap-flag-oneshot" "os-profile-all"
+                                 "os-ctr-max" "os-ctr-p" "os-ctr-next"))
+                     (list "lib/os_vfs.aln" "os_vfs"
+                           (list "seg-end-ok-p" "segs-scan" "os-vfs-canon-p"
+                                 "os-vfs-rel-p" "quota-p")))))
+    (vec "OsRefKernelTypedProofs" 'proof "bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean" nil nil)
+    (vec "OsSpecTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsSpecTypedExtracted.lean"
+         "bench/verify/os/os_spec_extract.aln" nil)
+    (vec "OsSpecTypedProofs" 'proof "bench/verify/os/typed_extract/OsSpecTypedProofs.lean" nil nil)
+    (vec "OsFsFlashJournalTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean"
+         "lib/os_hal_flash_ej.aln"
+         (cat "ej-nat-p,ej-block-bytes,ej-geometry-ok-p,record-shape-p,snapshot-limit,stride-span,"
+              "ej-round-up,ej-used-len,ej-rev-floor-new,"
+              "range-end-blk,ej-key-op4-ok-p,ej-step4-below-floor-code,ej-quiesce-fence-latch,ej-quiesce-can-attach-p")
+         (cons 'parsed
+               (list (list "lib/os_hal_flash_ej.aln" "os_hal_flash_ej"
+                           (list "ejgeometry" "revocationfloor" "quiescefence"
+                                 "ej-nat-p" "ej-geometry-ok-p" "record-shape-p"
+                                 "ej-block-bytes" "snapshot-limit" "stride-span"
+                                 "ej-used-len" "ej-round-up" "ej-rev-floor-new"
+                                 "range-end-blk" "ej-key-op4-ok-p"
+                                 "ej-step4-below-floor-code" "ej-quiesce-fence-latch" "ej-quiesce-can-attach-p")))))
+    (vec "OsFsFlashJournalTypedProofs" 'proof "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
     (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)
     (vec "InterlockFsm" 'proof "bench/verify/interlock/InterlockFsm.lean" nil nil)
@@ -4631,16 +4664,146 @@
                      (and active (or (equal line "") (s/starts-with line "    "))))))
       (rv-crypto-slice (cdr lines) heads keep (if keep (cons (cat line "\n") acc) acc)))))
 
-;; Reads every comma-separated source path in order and appends its sliced declaration blocks (the heads of
-;; entry) to acc. Returns ('ok . text) or ('err . msg) naming the first unreadable path.
-(def rv-crypto-slice-sources (root entry paths acc) (!fs-ro !exec !try)
+;; True when name is in the list of requested parsed declaration names.
+(def- rv-parsed-name-wanted-p (name wanted)
+  (and (not (null wanted))
+       (or (equal name (car wanted)) (rv-parsed-name-wanted-p name (cdr wanted)))))
+
+;; Return the declared top-level/module symbol name if form is a real declaration, else nil.
+(def- rv-parsed-decl-name (f)
+  (if (and (pairp f) (pairp (cdr f)))
+    (let ((head (str (car f))))
+      (if (or (equal head "def") (equal head "def-") (equal head "defun")
+              (equal head "defun-local") (equal head "struct")
+              (equal head "data") (equal head "type"))
+        (let ((nm (car (cdr f))))
+          (cond
+            ((symbolp nm) (str nm))
+            ((and (pairp nm) (symbolp (car nm))) (str (car nm)))
+            (t nil)))
+        nil))
+    nil))
+
+;; Return the parsed slice binding `(rel-path expected-mod wanted-names)` for rel-path, or nil.
+(def- rv-parsed-find-binding (rel-path bindings)
+  (cond
+    ((null bindings) nil)
+    ((equal (car (car bindings)) rel-path) (car bindings))
+    (t (rv-parsed-find-binding rel-path (cdr bindings)))))
+
+;; Format a readable owner tag `"<rel-path> (module <m>)"` or `"<rel-path> (top-level)"`.
+(def- rv-parsed-owner-label (rel-path expected-mod)
+  (if (null expected-mod)
+    (cat rel-path " (top-level)")
+    (cat rel-path " (module " expected-mod ")")))
+
+;; Collect requested declarations from forms strictly matching cur-mod == expected-mod, tracking seen declarations
+;; and whether expected-mod was entered. Fails closed on duplicate modules or duplicate/ambiguous declarations.
+(def- rv-collect-parsed-scoped (mod rel-path forms cur-mod expected-mod wanted seen-file seen-all mod-seen acc)
+  (if (null forms)
+    (cons 'ok (vec seen-file seen-all mod-seen acc))
+    (let ((f (car forms)))
+      (cond
+        ((and (null cur-mod) (pairp f) (equal (str (car f)) "module") (pairp (cdr f)) (symbolp (car (cdr f))))
+         (let ((mname (str (car (cdr f)))))
+           (if (and (not (null expected-mod)) (equal mname expected-mod))
+             (if mod-seen
+               (cons 'err (cat mod ": duplicate module '" expected-mod "' in " rel-path))
+               (let ((sub (rv-collect-parsed-scoped mod rel-path (cdr (cdr f)) mname expected-mod
+                                                    wanted seen-file seen-all t acc)))
+                 (if (eq (car sub) 'ok)
+                   (let ((sv (cdr sub)))
+                     (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
+                                               wanted (at sv 0) (at sv 1) (at sv 2) (at sv 3)))
+                   sub)))
+             (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
+                                       wanted seen-file seen-all mod-seen acc))))
+        ((equal cur-mod expected-mod)
+         (let ((dname (rv-parsed-decl-name f)))
+           (if (and (not (null dname)) (rv-parsed-name-wanted-p dname wanted))
+             (if (or (has seen-file dname) (has seen-all dname))
+               (cons 'err (cat mod ": duplicate/ambiguous declaration '" dname "' in "
+                               (rv-parsed-owner-label rel-path expected-mod)))
+               (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
+                                         wanted (put seen-file dname t) (put seen-all dname t)
+                                         mod-seen (cons (cat (format-sexp f) "\n") acc)))
+             (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
+                                       wanted seen-file seen-all mod-seen acc))))
+        (t
+         (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
+                                   wanted seen-file seen-all mod-seen acc))))))
+
+;; Check that every requested declaration name in wanted was found in its bound `(rel-path, expected-mod)`.
+(def- rv-check-parsed-missing (mod rel-path expected-mod wanted seen-file)
+  (cond
+    ((null wanted) (cons 'ok nil))
+    ((not (has seen-file (car wanted)))
+     (cons 'err (cat mod ": missing requested declaration '" (car wanted) "' in "
+                     (rv-parsed-owner-label rel-path expected-mod))))
+    (t (rv-check-parsed-missing mod rel-path expected-mod (cdr wanted) seen-file))))
+
+;; Verify every binding's source path was actually present in the module's source paths list.
+(def- rv-check-parsed-bindings-covered (mod bindings visited)
+  (cond
+    ((null bindings) (cons 'ok nil))
+    ((not (has visited (car (car bindings))))
+     (cons 'err (cat mod ": parsed slice binding for '" (car (car bindings)) "' not in source list")))
+    (t (rv-check-parsed-bindings-covered mod (cdr bindings) visited))))
+
+;; Reads comma-separated source paths, parses each with Alien's One Reader (`try-parse-lisp`), and slices
+;; exact requested declarations bound to `(rel-path, expected-mod)`, failing closed on parse errors,
+;; missing modules, missing declarations, unbound paths, or duplicates.
+(def- rv-crypto-slice-parsed-loop (root mod paths bindings visited seen-all acc) (!fs-ro !exec !try)
   (if (null paths)
-    (cons 'ok acc)
-    (let ((rd (rv-read-nonlink-file (sh/path-join root (car paths)))))
-      (if (not (car rd))
-        (cons 'err (cat (at entry 0) ": cannot read " (car paths) ": " (cdr rd)))
-        (rv-crypto-slice-sources root entry (cdr paths)
-          (cat acc (rv-crypto-slice (s/split-lines (cdr rd)) (at entry 5) nil nil)))))))
+    (let ((chk (rv-check-parsed-bindings-covered mod bindings visited)))
+      (if (eq (car chk) 'ok)
+        (cons 'ok (string-join (reverse acc) ""))
+        chk))
+    (let* ((rel (car paths))
+           (b (rv-parsed-find-binding rel bindings)))
+      (if (null b)
+        (cons 'err (cat mod ": no parsed slice binding for source '" rel "'"))
+        (let ((rd (rv-read-nonlink-file (sh/path-join root rel))))
+          (if (not (car rd))
+            (cons 'err (cat mod ": cannot read " rel ": " (cdr rd)))
+            (let ((pr (try-parse-lisp (cdr rd))))
+              (if (not (eq (at pr 0) 'ok))
+                (cons 'err (cat mod ": parse error in " rel ": " (str (at pr 1))))
+                (let* ((expected-mod (car (cdr b)))
+                       (wanted (car (cdr (cdr b))))
+                       (c (rv-collect-parsed-scoped mod rel (at pr 1) nil expected-mod
+                                                    wanted (map) seen-all nil acc)))
+                  (if (not (eq (car c) 'ok))
+                    c
+                    (let* ((sv (cdr c))
+                           (seen-file (at sv 0))
+                           (next-all (at sv 1))
+                           (mod-seen (at sv 2))
+                           (next-acc (at sv 3)))
+                      (cond
+                        ((and (not (null expected-mod)) (not mod-seen))
+                         (cons 'err (cat mod ": missing expected module '" expected-mod "' in " rel)))
+                        (t
+                         (let ((mc (rv-check-parsed-missing mod rel expected-mod wanted seen-file)))
+                           (if (eq (car mc) 'ok)
+                             (rv-crypto-slice-parsed-loop root mod (cdr paths) bindings
+                                                          (put visited rel t) next-all next-acc)
+                             mc)))))))))))))))
+
+;; Reads every comma-separated source path in order and appends its sliced declaration blocks (either parsed
+;; One-Reader file+module-bound declarations when `(at entry 5)` is `('parsed . bindings)` or legacy head-line slices).
+(def rv-crypto-slice-sources (root entry paths acc) (!fs-ro !exec !try)
+  (let ((spec (at entry 5)))
+    (cond
+      ((and (pairp spec) (eq (car spec) 'parsed))
+       (rv-crypto-slice-parsed-loop root (at entry 0) paths (cdr spec) (map) (map) nil))
+      ((null paths) (cons 'ok acc))
+      (t
+       (let ((rd (rv-read-nonlink-file (sh/path-join root (car paths)))))
+         (if (not (car rd))
+           (cons 'err (cat (at entry 0) ": cannot read " (car paths) ": " (cdr rd)))
+           (rv-crypto-slice-sources root entry (cdr paths)
+             (cat acc (rv-crypto-slice (s/split-lines (cdr rd)) spec nil nil)))))))))
 
 ;; Concatenates whole comma-separated pure module sources in order without declaration slicing.
 (def rv-crypto-concat-sources (root entry paths acc) (!fs-ro !exec !try)
@@ -10939,6 +11102,18 @@
            "OsUiMediaSmExtracted" "OsUiSessionSmExtracted"))
     ((equal label "OsFsFlashJournalSafety.lean")
      (list "Init"))
+    ((equal label "OsRefKernelTypedExtracted.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "OsRefKernelTypedProofs.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "AlienOSModel" "OsRefKernelTypedExtracted"))
+    ((equal label "OsSpecTypedExtracted.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "OsSpecTypedProofs.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "AlienOSModel" "OsSpecTypedExtracted"))
+    ((equal label "OsFsFlashJournalTypedExtracted.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "OsFsFlashJournalTypedProofs.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "OsFsFlashJournalSafety" "OsFsFlashJournalTypedExtracted"))
     ((equal label "OsWholeSystemObligations.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
            "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
@@ -11446,6 +11621,22 @@
          ((not (null bad)) (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienOS whole-OS local-only allowlist")))
          ((not (null miss))
           (cons 'err (cat label ": missing required direct import '" miss "' (the Section 5 header is the exact direct import set)")))
+         (t (cons 'ok nil)))))
+    ((or (equal label "OsRefKernelTypedProofs.lean")
+         (equal label "OsSpecTypedProofs.lean")
+         (equal label "OsFsFlashJournalTypedProofs.lean"))
+     (let* ((imps (rv-lean-file-imports raw))
+            (allowed (rv-alienfs-allowed-imports label))
+            (req-ext (cond
+                       ((equal label "OsRefKernelTypedProofs.lean") "OsRefKernelTypedExtracted")
+                       ((equal label "OsSpecTypedProofs.lean") "OsSpecTypedExtracted")
+                       (t "OsFsFlashJournalTypedExtracted")))
+            (bad (rv-first-disallowed-import imps allowed)))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienOS typed-extract allowlist")))
+         ((not (member req-ext imps))
+          (cons 'err (cat label ": missing required extracted import '" req-ext "'")))
          (t (cons 'ok nil)))))
     (t
      (let* ((fs (rv-alienfs-allowed-imports label))
@@ -12617,7 +12808,9 @@
              "os_boot_id_monotone_trace" "os_safe_inv_step" "os_nonfaulted_enforces_revocations"
              "os_failed_recovery_halts_fail_closed" "os_faulted_blocks_exec"
              "wasm_region_no_wrap32" "wasm_disjoint_no_byte_alias" "wasm_resize_cap_bounded")))
-    ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
+    ((equal label "OsAccessSafety.lean")
+     (rv-prefix-names "OsAccessSafety."
+       (append (rv-alienfs-safety-stems) (list "aCar_pair" "aCdr_pair" "filter_row_pred_eq"))))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
     ((equal label "OsBootAccessSafety.lean")
@@ -12959,6 +13152,76 @@
              "EJ6_two_phase_promotion_unaffected_equiv_and_genesis_disjoint"
              "EJ7_physical_wipe_non_forgery"
              "EJ8_constructive_non_vacuity_and_refutation_witnesses")))
+    ((equal label "OsRefKernelTypedExtracted.lean")
+     (rv-prefix-names "OsRefKernelTypedExtracted.AlienNative."
+       (list "os_right_r_aval_bridge" "os_right_w_aval_bridge" "os_right_x_aval_bridge"
+             "os_right_s_aval_bridge" "os_right_v_aval_bridge" "os_right_g_aval_bridge"
+             "os_right_k_aval_bridge" "os_right_i_aval_bridge" "os_cap_flag_oneshot_aval_bridge"
+             "os_profile_all_aval_bridge" "os_ctr_max_aval_bridge" "os_ctr_next_aval_bridge"
+             "seg_end_ok_p_aval_bridge")))
+    ((equal label "OsRefKernelTypedProofs.lean")
+     (rv-prefix-names "OsRefKernelTypedProofs."
+       (list "RK1_extracted_rights_match_model"
+             "RK2_extracted_rights_bitwise_disjoint_and_cover"
+             "RK3_extracted_rights_p_exact"
+             "RK4_extracted_constants_exact"
+             "RK5_extracted_ctr_p_exact"
+             "RK6_extracted_ctr_next_strict_monotone"
+             "RK7_extracted_ctr_next_saturates_fail_closed"
+             "RK8_extracted_quota_p_exact"
+             "RK9_extracted_seg_end_ok_p_rejects_empty_and_dot_traversal"
+             "RK10_extracted_vfs_canon_p_rejects_empty_and_non_slash"
+             "RK11_extracted_vfs_rel_p_disjoint_from_canon_p"
+             "RK12_extracted_vfs_concrete_traversal_witnesses"
+             "RK13_extracted_rights_cap_pack_and_refslot_bridge")))
+    ((equal label "OsSpecTypedExtracted.lean")
+     (rv-prefix-names "OsSpecTypedExtracted."
+       (list "os_rights_clamp_spec" "os_rights_clamp_mask_spec" "os_epoch_bump_spec"
+             "os_epoch_invalidated_after_bump_spec" "os_cap_epoch_match_spec"
+             "os_frame_alloc_free_cnt_spec" "os_frame_free_free_cnt_spec"
+             "os_bitmap_mark_alloc_spec" "os_bitmap_mark_free_spec"
+             "os_bitmap_init_free_spec" "os_bitmap_set_preserves_len_spec"
+             "os_ring_used_spec" "os_ring_push_tail_spec" "os_ring_pop_head_spec"
+             "os_ring_slot_idx_64_spec" "os_pte_wx_check_spec" "os_access_code_spec"
+             "os_moved_tombstone_err_spec" "os_unmapped_frame_err_spec"
+             "os_dead_domain_err_spec" "os_dom_gen_bump_spec" "os_reclaim_count_spec")))
+    ((equal label "OsSpecTypedProofs.lean")
+     (rv-prefix-names "OsSpecTypedProofs."
+       (list "OSP1_rights_clamp_bounds_and_idempotent"
+             "OSP2_rights_clamp_mask_monotonic"
+             "OSP3_epoch_bump_refines_model_no_aba"
+             "OSP4_epoch_invalidated_after_bump"
+             "OSP5_cap_epoch_match_refines_model"
+             "OSP6_frame_alloc_free_conservation"
+             "OSP7_ring_used_push_pop_bounds"
+             "OSP8_ring_slot_idx_64_matches_bitmask"
+             "OSP9_pte_wx_check_refines_model"
+             "OSP10_access_code_refines_model_access_page"
+             "OSP11_moved_unmapped_dead_err_distinct"
+             "OSP12_dom_gen_bump_strictly_monotone"
+             "OSP13_reclaim_count_terminates_zero"
+             "OSP14_bitmap_mark_alloc_free_and_len"
+             "OSP15_bitmap_init_free_refines_emptyBitmap")))
+    ((equal label "OsFsFlashJournalTypedExtracted.lean")
+     (rv-prefix-names "OsFsFlashJournalTypedExtracted.AlienNative."
+       (list "ej_nat_p_aval_bridge")))
+    ((equal label "OsFsFlashJournalTypedProofs.lean")
+     (rv-prefix-names "OsFsFlashJournalTypedProofs."
+       (list "FJE1_ej_nat_p_exact"
+             "FJE2_ej_geometry_ok_enforces_four_seg_floor_and_disjoint_extents"
+             "FJE3_ej_block_bytes_pos_and_bounded"
+             "FJE4_record_shape_p_exact"
+             "FJE5_snapshot_limit_bounded"
+             "FJE6_stride_span_aligned_and_ge"
+             "FJE7_ej_round_up_aligned_and_bounded"
+             "FJE8_range_end_blk_overflow_safe"
+             "FJE9_ej_key_op4_ok_p_exact_binding"
+             "FJE10_step4_below_floor_dominates_stale"
+             "FJE11_rev_floor_new_initial_state"
+             "FJE12_quiesce_fence_latch_blocks_reattach"
+             "FJE13_ej_used_len_bounds_and_non_ff_stop"
+             "FJE14_geometry_admits_safe_pool_restart_closure"
+             "FJE15_constructive_geometry_non_vacuity")))
     ((equal label "TvSemantics.lean")
      (rv-prefix-names "AlienTV."
        (list "NatMap.find?_insert" "evalAirFn_mono" "airBehav_det" "obsRel_excludes_ub"
