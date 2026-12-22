@@ -203,7 +203,7 @@
           (vec blocks blkidx (xa-air-fn-valtbl fn)
             (if (vecp pv) (xa-air-opt-pv-to-map pv 0 (vec-len blocks) (map)) pv)
             rpo idom hm (xa-air-opt-build-rpo-num rpo 0 (map))
-            (xa-air-opt-loop-lsr-pidx blocks 0 (vec-len blocks) (map))))))))
+            (xa-air-opt-loop-lsr-pidx blocks 0 (vec-len blocks) (map)) (xa-air-o2-only-fn-p fn)))))))
 ;; True when a non-header block of `bids` is itself a loop header (the loop is not innermost).
 (def xa-air-opt-loop-nested-p (bids h hm)
   (cond
@@ -1171,26 +1171,20 @@
 ;; cmin >= 0 and hi = s*Whi + T + cmax < N (W the endpoints times S, swapped for s < 0; shifted right by 3 under sar),
 ;; exactly the conjunction of its checks. Returns the state, or nil for a negative constant endpoint.
 (def- xa-air-opt-loop-gcond (g ep st fx)
-  (let* ((key (nth 0 g))
-         (s (nth 3 key))
-         (sv (nth 4 key))
-         (elo (xa-air-opt-loop-ep-lo (nth 1 key) ep))
-         (ehi (xa-air-opt-loop-ep-hi (nth 1 key) ep))
+  (let ((fg (xa-air-sbce-try-fast-gcond g ep st fx))) (cond ((eq fg 'fail) nil) ((not (null fg)) fg) (t
+  (let* ((key (nth 0 g)) (s (nth 3 key)) (sv (nth 4 key))
+         (elo (xa-air-opt-loop-ep-lo (nth 1 key) ep)) (ehi (xa-air-opt-loop-ep-hi (nth 1 key) ep))
          (st1 (if (null sv) st (xa-air-opt-loop-good "l.ge" sv (xa-air-iop 0) st fx)))
          (w0 (if (null sv) (cons elo st1) (xa-air-opt-loop-ovf "l.mul.ovf" elo sv st1 fx)))
          (w1 (if (null sv) (cons ehi (cdr w0)) (xa-air-opt-loop-ovf "l.mul.ovf" ehi sv (cdr w0) fx)))
          (tt (xa-air-opt-loop-tsum (nth 5 key) nil (cdr w1) fx))
          (lo (xa-air-opt-loop-gend (car (if (fx< s 0) w1 w0)) s (car tt) (nth 1 g) (nth 2 key) (cdr tt) fx))
          (hi (xa-air-opt-loop-gend (car (if (fx< s 0) w0 w1)) s (car tt) (nth 2 g) (nth 2 key) (cdr lo) fx))
-         (lv (xa-air-opt-loop-imm (car lo)))
-         (hv (xa-air-opt-loop-imm (car hi)))
-         (nv (xa-air-opt-loop-imm (nth 0 key)))
+         (lv (xa-air-opt-loop-imm (car lo))) (hv (xa-air-opt-loop-imm (car hi))) (nv (xa-air-opt-loop-imm (nth 0 key)))
          (st2 (if (numberp lv) (cdr hi) (xa-air-opt-loop-good "l.ge" (car lo) (xa-air-iop 0) (cdr hi) fx))))
-    (cond
-      ((and (numberp lv) (fx< lv 0)) nil)
-      ((and (numberp hv) (numberp nv)) (if (fx< hv nv) st2 nil))
+    (cond ((and (numberp lv) (fx< lv 0)) nil) ((and (numberp hv) (numberp nv)) (if (fx< hv nv) st2 nil))
       ((numberp hv) (xa-air-opt-loop-good "l.gt" (nth 0 key) (car hi) st2 fx))
-      (t (xa-air-opt-loop-good "l.lt" (car hi) (nth 0 key) st2 fx)))))
+      (t (xa-air-opt-loop-good "l.lt" (car hi) (nth 0 key) st2 fx))))))))
 ;; Dispatch terms of every group: returns the state or nil.
 (def xa-air-opt-loop-gconds (gs ep st fx)
   (if (or (null gs) (null st)) st (xa-air-opt-loop-gconds (cdr gs) ep (xa-air-opt-loop-gcond (car gs) ep st fx) fx)))
@@ -1206,7 +1200,7 @@
   (let* ((am (vec-ref dk 2))
          (pval (vec-ref iv 2))
          (c (vec-ref iv 5))
-         (b0 (xa-air-opt-loop-b0-lp lp iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx))
+         (b0 (xa-air-sbce-b0-const (xa-air-opt-loop-b0-lp lp iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx) lp iv fx))
          (ml (xa-air-opt-loop-mat (vec-ref iv 4) lp fx am (cdr b0) 0))
          (mt (cond ((and (not (null wf)) (null cks) (null fcks)) 1)
                    ((and (null fcks) (fx= (xa-list-len cks) 1)) 4)
