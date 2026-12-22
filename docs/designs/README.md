@@ -12,7 +12,7 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 24 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 25 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
@@ -27,6 +27,7 @@ Canonical live doc: [`../internals.md`](../internals.md)
 - [`alien-perf-guard-v3-design.md`](compiler/alien-perf-guard-v3-design.md) (formerly `docs/ALIEN-PERF-GUARD-V3-DESIGN.md`)
 - [`alien-pgo-design.md`](compiler/alien-pgo-design.md) (formerly `docs/ALIEN-PGO-DESIGN.md`)
 - [`alien-s-freestanding-lean-design.md`](compiler/alien-s-freestanding-lean-design.md) (formerly `docs/ALIEN-S-FREESTANDING-LEAN-DESIGN.md`)
+- [`alien-surface-syntax-design.md`](compiler/alien-surface-syntax-design.md) (Alien-H for humans: standalone Pure-Alien `.al` <-> `.aln` surface syntax, `ALMAP1` source-mapped diagnostics, Wasm32 playground API, and CLI hook)
 - [`alien-trust-oracle-design.md`](compiler/alien-trust-oracle-design.md) (formerly `docs/ALIEN-TRUST-ORACLE-DESIGN.md`)
 - [`alien-tv-design.md`](compiler/alien-tv-design.md) (formerly `docs/ALIEN-TV-DESIGN.md`)
 - [`alien-tv-x86-validators-design.md`](compiler/alien-tv-x86-validators-design.md) (formerly `docs/ALIEN-TV-X86-VALIDATORS-DESIGN.md`)

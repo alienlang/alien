@@ -428,6 +428,7 @@
       (or
         (if (null comp-st) (xac-output-alias-st-p output out-st compiler) (xac-output-alias-sts-p output out-st compiler comp-st))
         (cond ((null file-p) nil) ((null file-st) (xac-output-alias-st-p output out-st file-p)) (t (xac-output-alias-sts-p output out-st file-p file-st)))
+        (xac-output-alias-st-p output out-st (get opts "surface-orig-file"))
         (xac-output-alias-st-p output out-st manifest)
         (xac-output-alias-st-p output out-st (get opts "pgo-profile"))
         (xac-rt-from-output-alias-loop (get opts "rt-from-rev") output out-st)
@@ -630,30 +631,40 @@
        "--emit-modulemap path aliases the --emit-header path")
       (t nil))))
 
-;; Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output and failing under `-Werror`.
+;; Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output (remapped for .al) and failing under `-Werror`.
 (def- xac-run-static-warnings ((opts xac-Opts) (file-p str) (t0 i64)) -> (xac-Result any) (!io !fs !exec !try)
-  (let ((mask (map-get-or opts "warn-mask" 0)))
-    (if (fx= mask 0)
+  (let* ((mask (map-get-or opts "warn-mask" 0))
+         (is-json (not (null (get opts "json"))))
+         (need-wj (and is-json
+                       (or (get opts "warn-error")
+                           (get opts "check-only")
+                           (and (null (get opts "run"))
+                                (not (and (get opts "acr") (null (get opts "bin")))))))))
+    (if (or (fx= mask 0) (and is-json (not need-wj)))
       (cons t opts)
       (let* ((rd (xa-try (lambda () (read-file file-p))))
              (src (if (and (eq (at rd 0) 'ok) (stringp (at rd 1))) (at rd 1) ""))
              (ws (xac-warn-analyze-src src mask))
-             (wjson (xac-warn-json-array file-p ws nil)))
+             (smap-p (stringp (get opts "surface-map")))
+             (raw-wj (if (and need-wj (not (null ws))) (xac-warn-json-array file-p ws nil) "[]"))
+             (wjson (if (and smap-p (not (null ws)) need-wj)
+                      (let ((mr (xac-surface-map-run opts "--json-warnings" raw-wj)))
+                        (if (and (car mr) (fx> (len (xac-trim (cdr mr))) 0)) (xac-trim (cdr mr)) raw-wj))
+                      raw-wj))
+             (wtxt (if (or (null ws) is-json)
+                     ""
+                     (let* ((pl (xac-diag-plain-p opts)) (wt (xac-warn-format-text file-p src ws pl nil)))
+                       (if smap-p (let ((mr (xac-surface-map-run opts (if pl "--plain" "") wt))) (if (car mr) (cdr mr) wt)) wt)))))
         (cond
-          ((null ws) (cons t (if (get opts "json") (put opts "warn-json" "[]") opts)))
+          ((null ws) (cons t (if need-wj (put opts "warn-json" "[]") opts)))
           ((get opts "warn-error")
-           (if (get opts "json")
-             (let ((ms (xac-format-ms (- (sys-time-ns) t0))))
-               (print (cat "{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" wjson ",\"ms\":" ms "}")))
-             (progn
-               (xac-write-stderr (xac-warn-format-text file-p src ws (xac-diag-plain-p opts) nil))
-               (xac-write-stderr "xa_cli: error: warnings treated as errors (-Werror)\n")))
+           (if is-json
+             (print (cat "{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" wjson ",\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}"))
+             (progn (xac-write-stderr wtxt) (xac-write-stderr "xa_cli: error: warnings treated as errors (-Werror)\n")))
            (cons nil 1))
           (t
-           (if (not (get opts "json"))
-             (xac-write-stderr (xac-warn-format-text file-p src ws (xac-diag-plain-p opts) nil))
-             nil)
-           (cons t (if (get opts "json") (put opts "warn-json" wjson) opts))))))))
+           (if (not is-json) (xac-write-stderr wtxt) nil)
+           (cons t (if need-wj (put opts "warn-json" wjson) opts))))))))
 
 ;; Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 (def- xac-do-compile-st ((opts xac-Opts) (self-dir str) (t0 i64) (cached-file-st any)) -> i64 (!io !fs !net !exec !try)
