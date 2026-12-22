@@ -1724,7 +1724,8 @@
         (run-fp8-recsys repo-dir alien "M13_FP8_RECSYS_PASSED" (ml-modes) nil fresh))
       fresh)))
 
-;; Runs additional M13 CPU/cross-backend suites: hybrid TBE, Metal/MSL/NEON/Vulkan, and BugSwarm R45/R75 regressions.
+;; Runs additional M13 CPU/cross-backend suites: hybrid TBE, Metal/MSL/NEON/Vulkan, the TP4 trace comparator, and BugSwarm
+;; R45/R75 regressions.
 (def- run-m13-extra ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)
   (let* ((rt-env (env-nonempty-nil "ALIEN_ML_RT_BIN"))
          (env-rt (if (stringp rt-env) (list (cons "ALIEN_ML_RT_BIN" rt-env)) nil)))
@@ -1739,6 +1740,8 @@
         nil "xa-cli-main" "M13_METAL_MSL_EMU_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_vulkan_ml_test" "tests/ml/m13_vulkan_ml_test.aln"
         nil "xa-cli-main" "M13_VULKAN_ML_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m11_tp4_trace_cmp_test" "tests/ml/m11_tp4_trace_cmp_test.aln"
+        nil "xa-cli-main" "M11_TP4_TRACE_CMP_PASSED" (list 'o1))
       (run-modes repo-dir alien "m13_bug_swarm_opus2_r45_test" "tests/ml/m13_bug_swarm_opus2_r45_test.aln"
         nil "M13_BUG_SWARM_OPUS2_R45_ALL_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_bug_swarm_opus_rev2_r75_test" "tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln"

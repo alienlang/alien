@@ -1,0 +1,709 @@
+;;; tests/ml/fixtures/m13_vulkan_interp.aln -- Reference SPIR-V 1.0 compute interpreter in Pure Alien.
+;;;
+;;; Executes the ACTUAL SPIR-V words emitted by ext/ml/rt_vulkan_spirv.h on the CPU: cooperative
+;;; workgroup scheduling with barrier uniformity, storage-buffer and workgroup race detection, bounds and
+;;; uninitialised-read checks, FP32 IEEE arithmetic (double rounding through binary64 is exact for
+;;; + - * / sqrt, f32-fma fuses at binary32, expf comes from libm) and optional Adreno / Mali FTZ + DAZ.
+;;; Shared by tests/ml/fixtures/m13_vulkan_driver.aln and tests/multi_target/fixtures/p10_vulkan_llm_driver.aln.
+;;; Precondition: every module passed to `dispatch` has passed rt_spv_verify (operand ids < bound).
+;;;
+;;; Foreign layout (u32 slots): module block = 16 header slots, then one 48-slot record per id, then the
+;;; contiguous per-id initial value template (3 slots per id). Records: 0 kind, 1 elem, 2 count, 3 storage
+;;; class, 4 array stride, 5 member count, 6..21 member types, 22..37 member offsets, 38 result type,
+;;; 42 label offset, 43 binding, 44 builtin, 45 Function slot, 46 workgroup offset.
+
+(module m13_vulkan_interp
+  (export dispatch interp-kernel groups-for chain-off f32-to-f16 f16-to-f32)
+
+  (extern-c c-expf "expf" ((x f32)) -> f32)
+  (extern-c c-op-shape "m13vk_op_shape" ((op u32)) -> i32)
+  (extern-c c-kname "m13vk_kname" ((k i32)) -> c-ptr)
+  (extern-c c-words "m13vk_words" ((k i32)) -> c-ptr)
+  (extern-c c-nwords "m13vk_nwords" ((k i32)) -> u64)
+  (extern-c c-knbind "m13vk_knbind" ((k i32)) -> u32)
+  (extern-c c-kpcw "m13vk_kpcwords" ((k i32)) -> u32)
+
+  ;; Parsed read-only module: foreign block, word pointer and the header scalars.
+  (struct IMod (blk int) (w int) (n i64) (bound i64) (fn-start i64) (nfv i64) (wg-bytes i64) (glsl i64)
+    (lx i64) (ly i64) (lz i64) (ioff i64))
+
+  ;; One dispatch: module, storage bindings #(data bytes writer reader), push constants, workgroup shadows,
+  ;; invocation blocks and the mutable scalar block st (u64 slots: 0 steps, 1 fault, 2 code, 3 at, 4 epoch,
+  ;; 5..7 workgroup id).
+  (struct Disp (m IMod) (sbs any) (nsb i64) (pc int) (pc-bytes i64) (ng0 i64) (ng1 i64) (ng2 i64)
+    (wgm int) (wep int) (winv int) (rep int) (rinv int) (st int) (inv int) (vals int) (fmem int) (finit int)
+    (ninv i64) (vstride i64) (fstride i64) (ftz bool))
+
+  ;; Reads u32 slot i of foreign block p.
+  (def- r32 ((p int) (i i64)) -> i64 !ffi
+    (ffi-read-u32 p (fx* i 4)))
+
+  ;; Writes the u32 value v (0 .. 2^32-1) into slot i of foreign block p.
+  (def- w32 ((p int) (i i64) (v i64)) -> bool !ffi
+    (ffi-write-i32 p (fx* i 4) (if (fx>= v 2147483648) (fx- v 4294967296) v))
+    t)
+
+  ;; Reads 64-bit scalar slot i of the dispatch state block.
+  (def- sget ((d Disp) (i i64)) -> i64 !ffi
+    (ffi-read-i64 (Disp-st d) (fx* i 8)))
+
+  ;; Writes 64-bit scalar slot i of the dispatch state block.
+  (def- sset ((d Disp) (i i64) (v i64)) -> bool !ffi
+    (ffi-write-i64 (Disp-st d) (fx* i 8) v)
+    t)
+
+  ;; Reads module word at.
+  (def- word ((m IMod) (wa i64)) -> i64 !ffi
+    (ffi-read-u32 (IMod-w m) (fx* wa 4)))
+
+  ;; u32 slot index of field f in the record of id.
+  (def- rec ((id i64) (f i64)) -> i64
+    (fx+ 16 (fx+ (fx* id 48) f)))
+
+  ;; Reads field f of the record of id.
+  (def- tyf ((m IMod) (id i64) (f i64)) -> i64 !ffi
+    (r32 (IMod-blk m) (rec id f)))
+
+  ;; Records the first fault (code, word) of a dispatch; later faults are ignored. Returns nil.
+  (def- fault ((d Disp) (code i64) (wa i64)) -> bool !ffi
+    (if (fx= (sget d 1) 0)
+      (progn (sset d 1 1) (sset d 2 code) (sset d 3 wa) nil)
+      nil))
+
+  ;; Message text of fault code c.
+  (def- fault-msg ((c i64)) -> str
+    (at (vec "" "access to unbound storage buffer" "storage buffer access out of bounds"
+             "storage buffer race between invocations" "storage buffer write-after-read race"
+             "workgroup access out of bounds" "workgroup memory race (missing barrier)"
+             "workgroup write-after-read race" "read of uninitialised workgroup memory" "store to push constant"
+             "push constant read out of range" "read of uninitialised Function variable" "store to Input builtin"
+             "unsupported builtin" "load/store through non-pointer" "access chain base is not a pointer"
+             "struct member index out of range" "array index out of range" "access chain into scalar"
+             "access chain result type mismatch" "access chain offset overflow" "unknown extended instruction set"
+             "truncated PackHalf2x16" "truncated UnpackHalf2x16" "unsupported GLSL.std.450 instruction"
+             "unsupported opcode" "integer divide by zero / oversized shift" "pc out of module" "zero word count"
+             "unsupported composite construct" "unsupported composite extract" "fell off the end of the function"
+             "step limit exceeded (non-terminating loop?)" "invocations wait wa different barriers (non-uniform)"
+             "barrier reached by only part of the workgroup" "load/store through bad Function slot")
+        c))
+
+  ;; ------------------------------------------------------------------------------------------------
+  ;; Module parsing
+  ;; ------------------------------------------------------------------------------------------------
+
+  ;; Byte size of type t (scalars 4, vectors 4 * count, arrays count * elem; others 0), depth-bounded.
+  (def- type-size ((blk int) (t i64) (depth i64)) -> i64 !ffi
+    (let ((k (r32 blk (rec t 0))))
+      (cond
+        ((fx> depth 16) 0)
+        ((or (fx= k 2) (fx= k 3) (fx= k 4)) 4)
+        ((fx= k 5) (fx* 4 (r32 blk (rec t 2))))
+        ((fx= k 6) (fxand (fx* (r32 blk (rec t 2)) (type-size blk (r32 blk (rec t 1)) (fx+ depth 1))) 4294967295))
+        (t 0))))
+
+  ;; Records one type declaration (kinds: 1 void, 2 bool, 3 int, 4 float, 5 vec, 6 arr, 7 rtarr, 8 struct,
+  ;; 9 ptr, 10 fn).
+  (def- parse-type ((blk int) (w int) (wa i64) (wc i64) (op i64) (ioff i64)) -> bool !ffi
+    (let* ((id (r32 w (fx+ wa 1)))
+           (b (rec id 0)))
+      (case op
+        (19 (w32 blk b 1))
+        (20 (w32 blk b 2))
+        (21 (w32 blk b 3))
+        (22 (w32 blk b 4))
+        (23 (w32 blk b 5) (w32 blk (fx+ b 1) (r32 w (fx+ wa 2))) (w32 blk (fx+ b 2) (r32 w (fx+ wa 3))))
+        (28 (w32 blk b 6) (w32 blk (fx+ b 1) (r32 w (fx+ wa 2)))
+            (w32 blk (fx+ b 2) (r32 blk (fx+ ioff (fx* 3 (r32 w (fx+ wa 3)))))))
+        (29 (w32 blk b 7) (w32 blk (fx+ b 1) (r32 w (fx+ wa 2))))
+        (30 (let ((nm (if (fx> (fx- wc 2) 16) 16 (fx- wc 2))))
+              (w32 blk b 8) (w32 blk (fx+ b 5) nm)
+              (copy-members blk w (fx+ wa 2) (fx+ b 6) 0 nm)))
+        (32 (w32 blk b 9) (w32 blk (fx+ b 3) (r32 w (fx+ wa 2))) (w32 blk (fx+ b 1) (r32 w (fx+ wa 3))))
+        (33 (w32 blk b 10))
+        (else t))))
+
+  ;; Copies struct member type ids into the record.
+  (def- copy-members ((blk int) (w int) (src i64) (dst i64) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (progn (w32 blk (fx+ dst i) (r32 w (fx+ src i))) (copy-members blk w src dst (fx+ i 1) n))))
+
+  ;; Records the decorations the interpreter needs (strides, offsets, bindings, builtins).
+  (def- parse-decor ((blk int) (w int) (wa i64) (wc i64) (op i64)) -> bool !ffi
+    (let ((id (r32 w (fx+ wa 1))) (dec (r32 w (fx+ wa 2))))
+      (cond
+        ((and (fx= op 71) (fx>= wc 4))
+         (cond
+           ((fx= dec 6) (w32 blk (rec id 4) (r32 w (fx+ wa 3))))
+           ((fx= dec 33) (w32 blk (rec id 43) (r32 w (fx+ wa 3))))
+           ((fx= dec 11) (w32 blk (rec id 44) (r32 w (fx+ wa 3))))
+           (t t)))
+        ((and (fx= op 72) (fx>= wc 5) (fx= (r32 w (fx+ wa 3)) 35) (fx< dec 16))
+         (w32 blk (rec id (fx+ 22 dec)) (r32 w (fx+ wa 4))))
+        (t t))))
+
+  ;; Records a variable and seeds its pointer value (region, binding/slot/builtin, offset) in the template.
+  ;; Regions: 1 storage buffer, 2 push constant, 3 workgroup, 4 Function, 5 Input. Returns the new
+  ;; #(n-fvar wg-bytes) counters.
+  (def- parse-var ((blk int) (w int) (wa i64) (in-fn bool) (ioff i64) (nfv i64) (wgb i64)) -> any !ffi
+    (let* ((pt (r32 w (fx+ wa 1))) (id (r32 w (fx+ wa 2))) (sc (r32 w (fx+ wa 3))) (iv (fx+ ioff (fx* 3 id))))
+      (w32 blk (rec id 38) pt)
+      (cond
+        (in-fn (w32 blk (rec id 45) nfv) (w32 blk iv 4) (w32 blk (fx+ iv 1) nfv) (vec (fx+ nfv 1) wgb))
+        ((fx= sc 12) (w32 blk iv 1) (w32 blk (fx+ iv 1) 4294967295) (vec nfv wgb))
+        ((fx= sc 9) (w32 blk iv 2) (vec nfv wgb))
+        ((fx= sc 4)
+         (let ((sz (type-size blk (r32 blk (rec pt 1)) 0)))
+           (w32 blk iv 3) (w32 blk (fx+ iv 2) wgb) (w32 blk (rec id 46) wgb)
+           (vec nfv (fxand (fx+ wgb sz) 4294967295))))
+        ((fx= sc 1) (w32 blk iv 5) (w32 blk (fx+ iv 1) 4294967295) (vec nfv wgb))
+        (t (vec nfv wgb)))))
+
+  ;; True when every id the instruction defines or seeds lies below the bound (fail-closed parse guard).
+  (def- ids-in-bound ((w int) (wa i64) (wc i64) (op i64) (bound i64)) -> bool !ffi
+    (cond
+      ((and (fx>= op 19) (fx<= op 33)) (fx< (r32 w (fx+ wa 1)) bound))
+      ((or (fx= op 43) (fx= op 59)) (and (fx>= wc 4) (fx< (r32 w (fx+ wa 2)) bound) (fx< (r32 w (fx+ wa 1)) bound)))
+      ((or (fx= op 71) (fx= op 72) (fx= op 248)) (and (fx>= wc 2) (fx< (r32 w (fx+ wa 1)) bound)))
+      (t t)))
+
+  ;; Parse loop over instructions; returns #(ok fn-start n-fvar wg-bytes glsl lx ly lz).
+  (def- parse-loop ((blk int) (w int) (n i64) (bound i64) (ioff i64) (wa i64) (in-fn bool) (acc any)) -> any !ffi
+    (if (fx>= wa n)
+      acc
+      (let* ((w0 (r32 w wa)) (wc (fxshr w0 16)) (op (fxand w0 65535)))
+        (if (or (fx= wc 0) (fx> (fx+ wa wc) n) (not (ids-in-bound w wa wc op bound)))
+          (put acc 0 nil)
+          (let ((sh (c-op-shape op)))
+            (if (and (fx= sh 3) (fx>= wc 3) (fx< (r32 w (fx+ wa 2)) bound))
+              (w32 blk (rec (r32 w (fx+ wa 2)) 38) (r32 w (fx+ wa 1)))
+              nil)
+            (parse-ins blk w n bound ioff wa wc op in-fn acc))))))
+
+  ;; Applies one instruction to the parse tables and continues the parse loop.
+  (def- parse-ins ((blk int) (w int) (n i64) (bound i64) (ioff i64) (wa i64) (wc i64) (op i64) (in-fn bool) (acc any))
+    -> any !ffi
+    (let ((nx (fx+ wa wc)))
+      (cond
+        ((and (fx>= op 19) (fx<= op 33))
+         (parse-type blk w wa wc op ioff) (parse-loop blk w n bound ioff nx in-fn acc))
+        ((fx= op 43) (w32 blk (fx+ ioff (fx* 3 (r32 w (fx+ wa 2)))) (r32 w (fx+ wa 3)))
+         (parse-loop blk w n bound ioff nx in-fn acc))
+        ((or (fx= op 71) (fx= op 72)) (parse-decor blk w wa wc op) (parse-loop blk w n bound ioff nx in-fn acc))
+        ((fx= op 59)
+         (let ((c (parse-var blk w wa in-fn ioff (at acc 2) (at acc 3))))
+           (parse-loop blk w n bound ioff nx in-fn (put (put acc 2 (at c 0)) 3 (at c 1)))))
+        ((fx= op 11) (parse-loop blk w n bound ioff nx in-fn (put acc 4 (r32 w (fx+ wa 1)))))
+        ((and (fx= op 16) (fx>= wc 6) (fx= (r32 w (fx+ wa 2)) 17))
+         (parse-loop blk w n bound ioff nx in-fn
+                     (put (put (put acc 5 (r32 w (fx+ wa 3))) 6 (r32 w (fx+ wa 4))) 7 (r32 w (fx+ wa 5)))))
+        ((fx= op 54) (parse-loop blk w n bound ioff nx t (put acc 1 nx)))
+        ((fx= op 56) (parse-loop blk w n bound ioff nx nil acc))
+        ((fx= op 248) (w32 blk (rec (r32 w (fx+ wa 1)) 42) wa) (parse-loop blk w n bound ioff nx in-fn acc))
+        (t (parse-loop blk w n bound ioff nx in-fn acc)))))
+
+  ;; Patches storage-buffer bindings and Input builtins into the template once all decorations are known.
+  (def- patch-bindings ((blk int) (ioff i64) (id i64) (bound i64)) -> bool !ffi
+    (if (fx>= id bound)
+      t
+      (let* ((iv (fx+ ioff (fx* 3 id))) (reg (r32 blk iv)) (rt (r32 blk (rec id 38)))
+             (ptr (and (fx> rt 0) (fx< rt bound) (fx= (r32 blk (rec rt 0)) 9))))
+        (cond
+          ((and ptr (fx= reg 1)) (w32 blk (fx+ iv 1) (r32 blk (rec id 43))))
+          ((and ptr (fx= reg 5)) (w32 blk (fx+ iv 1) (r32 blk (rec id 44))))
+          (t t))
+        (patch-bindings blk ioff (fx+ id 1) bound))))
+
+  ;; Parses a verified module of n words at w; returns an IMod or nil (unsupported content). The caller
+  ;; frees the block with free-mod.
+  (def- parse-mod ((w int) (n i64)) -> (? IMod) !ffi
+    (if (or (fx< n 5) (not (fx= (r32 w 0) 119734787)) (fx< (r32 w 3) 1) (fx> (r32 w 3) 1048576))
+      nil
+      (let* ((bound (r32 w 3))
+             (ioff (fx+ 16 (fx* bound 48)))
+             (blk (ffi-alloc-buf (fx* 4 (fx+ ioff (fx* 3 bound)))))
+             (r (parse-loop blk w n bound ioff 5 nil (vec t 0 0 0 0 0 0 0)))
+             (m (make-imod blk w n bound (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) (at r 7) ioff))
+             (inv (fx* (at r 5) (fx* (at r 6) (at r 7)))))
+        (patch-bindings blk ioff 1 bound)
+        (if (and (at r 0) (fx> (at r 1) 0) (fx> inv 0) (fx<= inv 1024) (fx<= (at r 5) 1024) (fx<= (at r 6) 1024))
+          m
+          (progn (free-mod m) nil)))))
+
+  ;; Releases the foreign parse block of m.
+  (def- free-mod ((m IMod)) -> bool !ffi
+    (ffi-free-buf (IMod-blk m) (fx* 4 (fx+ (IMod-ioff m) (fx* 3 (IMod-bound m)))))
+    t)
+
+  ;; ------------------------------------------------------------------------------------------------
+  ;; Values and memory
+  ;; ------------------------------------------------------------------------------------------------
+
+  ;; Byte offset of word c of the value of id for the invocation whose value block starts at vo.
+  (def- vslot ((vo i64) (id i64) (c i64)) -> i64
+    (fx+ vo (fx* 4 (fx+ (fx* 3 id) c))))
+
+  ;; Reads word c of the value of id.
+  (def- vget ((d Disp) (vo i64) (id i64) (c i64)) -> i64 !ffi
+    (ffi-read-u32 (Disp-vals d) (vslot vo id c)))
+
+  ;; Writes word c of the value of id.
+  (def- vset ((d Disp) (vo i64) (id i64) (c i64) (v i64)) -> bool !ffi
+    (ffi-write-i32 (Disp-vals d) (vslot vo id c) (if (fx>= v 2147483648) (fx- v 4294967296) v))
+    t)
+
+  ;; Flushes subnormal binary32 bits to signed zero under FTZ + DAZ.
+  (def- flush ((d Disp) (b i64)) -> i64
+    (if (and (Disp-ftz d) (fx= (fxand b 2139095040) 0)) (fxand b 2147483648) b))
+
+  ;; Float operand: the (flushed) binary32 value of id widened to f64.
+  (def- fval ((d Disp) (vo i64) (id i64)) -> f64 !ffi
+    (f32-bits->f64 (flush d (vget d vo id 0))))
+
+  ;; Stores f64 x rounded to binary32 (then flushed) as word 0 of id.
+  (def- fset ((d Disp) (vo i64) (id i64) (x f64)) -> bool !ffi
+    (vset d vo id 0 (flush d (f64->f32-bits x))))
+
+  ;; Storage-buffer access with bounds, alignment and cross-invocation race checks.
+  (def- sb-access ((d Disp) (me i64) (p1 i64) (p2 i64) (write bool) (vo i64) (id i64) (wa i64)) -> bool !ffi
+    (if (or (fx>= p1 (Disp-nsb d)) (fx= (at (at (Disp-sbs d) p1) 0) 0))
+      (fault d 1 wa)
+      (let ((s (at (Disp-sbs d) p1)))
+        (if (or (not (fx= (fxand p2 3) 0)) (fx> (fx+ p2 4) (at s 1)))
+          (fault d 2 wa)
+          (let* ((wi (fxshr p2 2)) (wr (r32 (at s 2) wi)))
+            (cond
+              ((and (not (fx= wr 0)) (not (fx= wr me))) (fault d 3 wa))
+              (write
+               (let ((rd (r32 (at s 3) wi)))
+                 (if (and (not (fx= rd 0)) (not (fx= rd me)))
+                   (fault d 4 wa)
+                   (progn (w32 (at s 2) wi me) (w32 (at s 0) wi (vget d vo id 0))))))
+              (t
+               (let ((rd (r32 (at s 3) wi)))
+                 (w32 (at s 3) wi (if (or (fx= rd 0) (fx= rd me)) me 4294967295))
+                 (vset d vo id 0 (r32 (at s 0) wi))))))))))
+
+  ;; Workgroup-memory access with barrier-epoch race detection and uninitialised-read checks.
+  (def- wg-access ((d Disp) (me i64) (p2 i64) (write bool) (vo i64) (id i64) (wa i64)) -> bool !ffi
+    (if (or (not (fx= (fxand p2 3) 0)) (fx> (fx+ p2 4) (IMod-wg-bytes (Disp-m d))))
+      (fault d 5 wa)
+      (let ((wi (fxshr p2 2)) (ep (sget d 4)))
+        (cond
+          ((and (fx= (r32 (Disp-wep d) wi) ep) (not (fx= (r32 (Disp-winv d) wi) me))) (fault d 6 wa))
+          (write
+           (if (and (fx= (r32 (Disp-rep d) wi) ep) (not (fx= (r32 (Disp-rinv d) wi) me)))
+             (fault d 7 wa)
+             (progn (w32 (Disp-wep d) wi ep) (w32 (Disp-winv d) wi me) (w32 (Disp-wgm d) wi (vget d vo id 0)))))
+          ((fx= (r32 (Disp-wep d) wi) 0) (fault d 8 wa))
+          (t
+           (cond
+             ((not (fx= (r32 (Disp-rep d) wi) ep)) (w32 (Disp-rep d) wi ep) (w32 (Disp-rinv d) wi me))
+             ((not (fx= (r32 (Disp-rinv d) wi) me)) (w32 (Disp-rinv d) wi 4294967295))
+             (t t))
+           (vset d vo id 0 (r32 (Disp-wgm d) wi)))))))
+
+  ;; Reads one Input builtin vector into the value of id (24 NumWorkgroups, 26 WorkgroupId,
+  ;; 27 LocalInvocationId, 28 GlobalInvocationId).
+  (def- load-builtin ((d Disp) (io i64) (bi i64) (vo i64) (id i64) (wa i64)) -> bool !ffi
+    (let ((inv (Disp-inv d)))
+      (case bi
+        (28 (vset d vo id 0 (r32 inv (fx+ io 5))) (vset d vo id 1 (r32 inv (fx+ io 6))) (vset d vo id 2 (r32 inv (fx+ io 7))))
+        (27 (vset d vo id 0 (r32 inv (fx+ io 2))) (vset d vo id 1 (r32 inv (fx+ io 3))) (vset d vo id 2 (r32 inv (fx+ io 4))))
+        (26 (vset d vo id 0 (sget d 5)) (vset d vo id 1 (sget d 6)) (vset d vo id 2 (sget d 7)))
+        (24 (vset d vo id 0 (Disp-ng0 d)) (vset d vo id 1 (Disp-ng1 d)) (vset d vo id 2 (Disp-ng2 d)))
+        (else (fault d 13 wa)))))
+
+  ;; Loads or stores through the pointer value of pid (io = invocation slot base, vo = value block offset).
+  (def- mem-op ((d Disp) (io i64) (vo i64) (pid i64) (write bool) (id i64) (wa i64)) -> bool !ffi
+    (let ((reg (vget d vo pid 0)) (p1 (vget d vo pid 1)) (p2 (vget d vo pid 2)))
+      (case reg
+        (1 (sb-access d (fx+ (r32 (Disp-inv d) (fx+ io 8)) 1) p1 p2 write vo id wa))
+        (3 (wg-access d (fx+ (r32 (Disp-inv d) (fx+ io 8)) 1) p2 write vo id wa))
+        (2 (cond
+             (write (fault d 9 wa))
+             ((fx> (fx+ p2 4) (Disp-pc-bytes d)) (fault d 10 wa))
+             (t (vset d vo id 0 (ffi-read-u32 (Disp-pc d) p2)))))
+        (4 (let ((fo (fx+ (fx* (fxshr io 4) (Disp-fstride d)) p1)))
+             (cond
+               ((fx> p1 (IMod-nfv (Disp-m d))) (fault d 35 wa))
+               (write (w32 (Disp-fmem d) fo (vget d vo id 0)) (w32 (Disp-finit d) fo 1))
+               ((fx= (r32 (Disp-finit d) fo) 0) (fault d 11 wa))
+               (t (vset d vo id 0 (r32 (Disp-fmem d) fo))))))
+        (5 (if write (fault d 12 wa) (load-builtin d io p1 vo id wa)))
+        (else (fault d 14 wa)))))
+
+  ;; off + idx * st on u32 operands, saturated at 2^32 with the overflow test done BEFORE multiplying (so two
+  ;; 0xFFFFFFFF operands never wrap the 61-bit fixnum product); any saturated offset faults as overflow at the end.
+  (def chain-off ((off i64) (idx i64) (st i64)) -> i64
+    (cond
+      ((fx>= off 4294967296) 4294967296)
+      ((or (fx= idx 0) (fx= st 0)) off)
+      ((fx> st (fx/ (fx- 4294967295 off) idx)) 4294967296)
+      (t (fx+ off (fx* idx st)))))
+
+  ;; Walks access-chain indices from word i; returns #(type offset) or nil after a fault.
+  (def- chain-walk ((d Disp) (vo i64) (wa i64) (i i64) (wc i64) (t0 i64) (off i64)) -> any !ffi
+    (if (fx>= i wc)
+      (vec t0 off)
+      (let* ((m (Disp-m d)) (idx (vget d vo (word m (fx+ wa i)) 0)) (k (tyf m t0 0)))
+        (cond
+          ((fx= k 8)
+           (if (fx>= idx (tyf m t0 5))
+             (fault d 16 wa)
+             (chain-walk d vo wa (fx+ i 1) wc (tyf m t0 (fx+ 6 idx)) (chain-off off 1 (tyf m t0 (fx+ 22 idx))))))
+          ((or (fx= k 6) (fx= k 7))
+           (if (and (fx= k 6) (fx>= idx (tyf m t0 2)))
+             (fault d 17 wa)
+             (let ((st (tyf m t0 4)))
+               (chain-walk d vo wa (fx+ i 1) wc (tyf m t0 1) (chain-off off idx (if (fx= st 0) 4 st))))))
+          (t (fault d 18 wa))))))
+
+  ;; OpAccessChain: walks struct members (Offset) and arrays (ArrayStride, default 4).
+  (def- access-chain ((d Disp) (vo i64) (wa i64) (wc i64)) -> bool !ffi
+    (let* ((m (Disp-m d)) (base (word m (fx+ wa 3))) (pt (tyf m base 38)))
+      (if (or (fx= pt 0) (not (fx= (tyf m pt 0) 9)))
+        (fault d 15 wa)
+        (let ((r (chain-walk d vo wa 4 wc (tyf m pt 1) (vget d vo base 2))))
+          (if (null r)
+            nil
+            (let ((rt (word m (fx+ wa 1))) (dst (word m (fx+ wa 2))))
+              (cond
+                ((or (not (fx= (tyf m rt 0) 9)) (not (fx= (tyf m rt 1) (at r 0)))) (fault d 19 wa))
+                ((fx> (at r 1) 4294967295) (fault d 20 wa))
+                (t (vset d vo dst 0 (vget d vo base 0)) (vset d vo dst 1 (vget d vo base 1))
+                   (vset d vo dst 2 (at r 1))))))))))
+
+  ;; ------------------------------------------------------------------------------------------------
+  ;; Arithmetic
+  ;; ------------------------------------------------------------------------------------------------
+
+  ;; IEEE-754 binary32 bits -> binary16 bits (round-to-nearest-even), the PackHalf2x16 reference.
+  (def f32-to-f16 ((u i64)) -> i64
+    (let* ((s (fxand (fxshr u 16) 32768)) (e (fxand (fxshr u 23) 255)) (m (fxand u 8388607)) (ue (fx- e 112)))
+      (cond
+        ((fx= e 255) (fxor s (fxor 31744 (if (fx= m 0) 0 (fxor 512 (fxshr m 13))))))
+        ((fx>= ue 31) (fxor s 31744))
+        ((fx<= ue 0)
+         (if (fx< ue -10)
+           s
+           (let* ((sig (fxor m 8388608)) (sh (fx- 14 ue)) (half (fxshl 1 (fx- sh 1))) (q (fxshr sig sh))
+                  (rem (fxand sig (fx- (fxshl 1 sh) 1))))
+             (fxor s (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))))
+        (t
+         (let* ((q (fxshr m 13)) (rem (fxand m 8191))
+                (up (or (fx> rem 4096) (and (fx= rem 4096) (fx= (fxand q 1) 1))))
+                (q1 (if up (fx+ q 1) q))
+                (ue1 (if (fx= q1 1024) (fx+ ue 1) ue))
+                (q2 (if (fx= q1 1024) 0 q1)))
+           (if (fx>= ue1 31) (fxor s 31744) (fxor s (fxor (fxshl ue1 10) q2))))))))
+
+  ;; Normalises a binary16 subnormal mantissa; returns #(mantissa exponent).
+  (def- f16-norm ((m i64) (e i64)) -> any
+    (if (fx= (fxand m 1024) 0) (f16-norm (fxshl m 1) (fx- e 1)) (vec m e)))
+
+  ;; IEEE-754 binary16 bits -> binary32 bits, the UnpackHalf2x16 reference.
+  (def f16-to-f32 ((h i64)) -> i64
+    (let ((s (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+      (cond
+        ((and (fx= e 0) (fx= m 0)) s)
+        ((fx= e 0)
+         (let ((r (f16-norm m -14)))
+           (fxor s (fxor (fxshl (fx+ (at r 1) 127) 23) (fxshl (fxand (at r 0) 1023) 13)))))
+        ((fx= e 31) (fxor s (fxor 2139095040 (if (fx= m 0) 0 (fxor 4194304 (fxshl m 13))))))
+        (t (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+
+  ;; glibc generic fmaxf: x when x >= y or y is NaN, else y.
+  (def- fmax32 ((x f64) (y f64)) -> f64
+    (if (or (not (f64< x y)) (not (f64= y y))) (if (f64= x x) x y) y))
+
+  ;; GLSL.std.450 extended instructions used by the emitter.
+  (def- ext-op ((d Disp) (vo i64) (wa i64) (wc i64)) -> bool !ffi
+    (let* ((m (Disp-m d)) (r (word m (fx+ wa 2))) (e (word m (fx+ wa 4))))
+      (cond
+        ((not (fx= (word m (fx+ wa 3)) (IMod-glsl m))) (fault d 21 wa))
+        ((fx= e 58)
+         (if (fx< wc 6)
+           (fault d 22 wa)
+           (let ((src (word m (fx+ wa 5))))
+             (vset d vo r 0 (fxor (f32-to-f16 (flush d (vget d vo src 0)))
+                                  (fxshl (f32-to-f16 (flush d (vget d vo src 1))) 16))))))
+        ((fx= e 62)
+         (if (fx< wc 6)
+           (fault d 23 wa)
+           (let ((u (vget d vo (word m (fx+ wa 5)) 0)))
+             (vset d vo r 0 (flush d (f16-to-f32 (fxand u 65535))))
+             (vset d vo r 1 (flush d (f16-to-f32 (fxshr u 16)))))))
+        (t (ext-math d vo wa wc r e)))))
+
+  ;; The scalar GLSL.std.450 math subset (FAbs, Exp, Sqrt, InverseSqrt, FMax, Fma).
+  (def- ext-math ((d Disp) (vo i64) (wa i64) (wc i64) (r i64) (e i64)) -> bool !ffi
+    (let* ((m (Disp-m d)) (x (fval d vo (word m (fx+ wa 5)))))
+      (cond
+        ((fx= e 4) (vset d vo r 0 (fxand (flush d (vget d vo (word m (fx+ wa 5)) 0)) 2147483647)))
+        ((fx= e 27) (fset d vo r (c-expf x)))
+        ((fx= e 31) (fset d vo r (f64sqrt x)))
+        ((fx= e 32) (fset d vo r (f64/ 1.0 (f32-bits->f64 (f64->f32-bits (f64sqrt x))))))
+        ((and (fx= e 40) (fx>= wc 7)) (fset d vo r (fmax32 x (fval d vo (word m (fx+ wa 6))))))
+        ((and (fx= e 50) (fx>= wc 8))
+         (fset d vo r (f32-fma x (fval d vo (word m (fx+ wa 6))) (fval d vo (word m (fx+ wa 7))))))
+        (t (fault d 24 wa)))))
+
+  ;; Integer instructions on u32 words a and b (result word 0 of r).
+  (def- int-op ((d Disp) (vo i64) (op i64) (r i64) (a i64) (b i64) (wa i64)) -> bool !ffi
+    (case op
+      (128 (vset d vo r 0 (fxand (fx+ a b) 4294967295)))
+      (130 (vset d vo r 0 (fxand (fx- a b) 4294967295)))
+      (132 (vset d vo r 0 (fxand (fx* a b) 4294967295)))
+      (134 (if (fx= b 0) (fault d 26 wa) (vset d vo r 0 (fx/ a b))))
+      (137 (if (fx= b 0) (fault d 26 wa) (vset d vo r 0 (fxmod a b))))
+      (194 (if (fx>= b 32) (fault d 26 wa) (vset d vo r 0 (fxshr a b))))
+      (196 (if (fx>= b 32) (fault d 26 wa) (vset d vo r 0 (fxand (fxshl a b) 4294967295))))
+      (195 (if (fx>= b 32)
+             (fault d 26 wa)
+             (vset d vo r 0 (fxand (fxshr (if (fx>= a 2147483648) (fx- a 4294967296) a) b) 4294967295))))
+      (197 (vset d vo r 0 (fxor a b)))
+      (199 (vset d vo r 0 (fxand a b)))
+      (166 (vset d vo r 0 (if (fx= (fxor a b) 0) 0 1)))
+      (167 (vset d vo r 0 (if (and (not (fx= a 0)) (not (fx= b 0))) 1 0)))
+      (168 (vset d vo r 0 (if (fx= a 0) 1 0)))
+      (170 (vset d vo r 0 (if (fx= a b) 1 0)))
+      (171 (vset d vo r 0 (if (fx= a b) 0 1)))
+      (176 (vset d vo r 0 (if (fx< a b) 1 0)))
+      (174 (vset d vo r 0 (if (fx>= a b) 1 0)))
+      (112 (fset d vo r (f64 a)))
+      (111 (fset d vo r (f64 (if (fx>= a 2147483648) (fx- a 4294967296) a))))
+      (else (fault d 25 wa))))
+
+  ;; Float instructions on the (flushed) operands fa and fb (result word 0 of r).
+  (def- float-op ((d Disp) (vo i64) (op i64) (r i64) (fa f64) (fb f64) (wa i64)) -> bool !ffi
+    (case op
+      (129 (fset d vo r (f64+ fa fb)))
+      (131 (fset d vo r (f64- fa fb)))
+      (133 (fset d vo r (f64* fa fb)))
+      (136 (fset d vo r (f64/ fa fb)))
+      (127 (vset d vo r 0 (flush d (fxxor (flush d (vget d vo (word (Disp-m d) (fx+ wa 3)) 0)) 2147483648))))
+      (156 (vset d vo r 0 (if (f64= fa fa) 0 1)))
+      (157 (vset d vo r 0 (if (and (f64= fa fa) (not (f64= (f64- fa fa) 0.0))) 1 0)))
+      (180 (vset d vo r 0 (if (f64= fa fb) 1 0)))
+      (184 (vset d vo r 0 (if (f64< fa fb) 1 0)))
+      (186 (vset d vo r 0 (if (f64> fa fb) 1 0)))
+      (else (fault d 25 wa))))
+
+  ;; Arithmetic / comparison / logic instructions (result id = word 2).
+  (def- alu ((d Disp) (vo i64) (op i64) (wa i64) (wc i64)) -> bool !ffi
+    (let* ((m (Disp-m d)) (r (word m (fx+ wa 2))) (ia (word m (fx+ wa 3))) (ib (if (fx> wc 4) (word m (fx+ wa 4)) -1)))
+      (if (or (fx= op 129) (fx= op 131) (fx= op 133) (fx= op 136) (fx= op 127) (fx= op 156) (fx= op 157)
+              (fx= op 180) (fx= op 184) (fx= op 186))
+        (float-op d vo op r (fval d vo ia) (if (fx< ib 0) 0.0 (fval d vo ib)) wa)
+        (int-op d vo op r (vget d vo ia 0) (if (fx< ib 0) 0 (vget d vo ib 0)) wa))))
+
+  ;; ------------------------------------------------------------------------------------------------
+  ;; Scheduler
+  ;; ------------------------------------------------------------------------------------------------
+
+  ;; Copies the composite constituents (words 3..wc-1) into the value of id.
+  (def- construct ((d Disp) (vo i64) (wa i64) (wc i64) (id i64) (i i64)) -> bool !ffi
+    (if (fx>= i wc)
+      t
+      (progn (vset d vo id (fx- i 3) (vget d vo (word (Disp-m d) (fx+ wa i)) 0)) (construct d vo wa wc id (fx+ i 1)))))
+
+  ;; Structured control and value-movement instructions of one step (pc already advanced).
+  (def- step-ctl ((d Disp) (io i64) (vo i64) (op i64) (wa i64) (wc i64)) -> bool !ffi
+    (let ((m (Disp-m d)) (inv (Disp-inv d)))
+      (case op
+        ((248 246 247 59) t)
+        (249 (w32 inv io (tyf m (word m (fx+ wa 1)) 42)))
+        (250 (w32 inv io (tyf m (word m (fx+ wa (if (fx= (vget d vo (word m (fx+ wa 1)) 0) 0) 3 2))) 42)))
+        (253 (w32 inv (fx+ io 1) 2) nil)
+        (224 (w32 inv (fx+ io 1) 1) nil)
+        (61 (mem-op d io vo (word m (fx+ wa 3)) nil (word m (fx+ wa 2)) wa))
+        (62 (mem-op d io vo (word m (fx+ wa 1)) t (word m (fx+ wa 2)) wa))
+        (65 (access-chain d vo wa wc))
+        (80 (if (or (fx< wc 4) (fx> (fx- wc 3) 3)) (fault d 29 wa) (construct d vo wa wc (word m (fx+ wa 2)) 3)))
+        (81 (if (or (not (fx= wc 5)) (fx> (word m (fx+ wa 4)) 2))
+              (fault d 30 wa)
+              (vset d vo (word m (fx+ wa 2)) 0 (vget d vo (word m (fx+ wa 3)) (word m (fx+ wa 4))))))
+        (169 (let* ((src (word m (fx+ wa (if (fx= (vget d vo (word m (fx+ wa 3)) 0) 0) 5 4)))) (dst (word m (fx+ wa 2))))
+               (vset d vo dst 0 (vget d vo src 0)) (vset d vo dst 1 (vget d vo src 1)) (vset d vo dst 2 (vget d vo src 2))))
+        (12 (ext-op d vo wa wc))
+        (56 (fault d 31 wa))
+        (else (alu d vo op wa wc)))))
+
+  ;; Executes one instruction of invocation slot base io; returns nil when the invocation must yield.
+  (def- step ((d Disp) (io i64) (vo i64)) -> bool !ffi
+    (let* ((m (Disp-m d)) (wa (r32 (Disp-inv d) io)))
+      (if (fx>= wa (IMod-n m))
+        (fault d 27 wa)
+        (let* ((w0 (word m wa)) (wc (fxshr w0 16)))
+          (if (fx= wc 0)
+            (fault d 28 wa)
+            (progn (w32 (Disp-inv d) io (fx+ wa wc)) (step-ctl d io vo (fxand w0 65535) wa wc)))))))
+
+  ;; Runs invocation i until it yields, faults or exceeds the 200M-step dispatch budget.
+  (def- run-inv ((d Disp) (io i64) (vo i64)) -> bool !ffi
+    (cond
+      ((not (fx= (sget d 1) 0)) nil)
+      ((not (fx= (r32 (Disp-inv d) (fx+ io 1)) 0)) t)
+      ((fx>= (sget d 0) 200000000) (fault d 32 (r32 (Disp-inv d) io)))
+      (t (sset d 0 (fx+ (sget d 0) 1)) (if (step d io vo) (run-inv d io vo) t))))
+
+  ;; Runs every invocation of the group up to its next barrier or return.
+  (def- run-all ((d Disp) (i i64)) -> bool !ffi
+    (if (or (fx>= i (Disp-ninv d)) (not (fx= (sget d 1) 0)))
+      t
+      (progn (run-inv d (fx* i 16) (fx* i (Disp-vstride d))) (run-all d (fx+ i 1)))))
+
+  ;; Classifies the group after a round: #(done waiting) or nil after a non-uniform barrier fault.
+  (def- barrier-scan ((d Disp) (i i64) (done i64) (waiting i64) (bar i64)) -> any !ffi
+    (if (fx>= i (Disp-ninv d))
+      (vec done waiting bar)
+      (let* ((io (fx* i 16)) (s (r32 (Disp-inv d) (fx+ io 1))) (pc (r32 (Disp-inv d) io)))
+        (cond
+          ((fx= s 2) (barrier-scan d (fx+ i 1) (fx+ done 1) waiting bar))
+          ((and (fx= s 1) (fx= waiting 0)) (barrier-scan d (fx+ i 1) done 1 pc))
+          ((and (fx= s 1) (not (fx= pc bar))) (fault d 33 pc))
+          ((fx= s 1) (barrier-scan d (fx+ i 1) done (fx+ waiting 1) bar))
+          (t (barrier-scan d (fx+ i 1) done waiting bar))))))
+
+  ;; Releases every invocation waiting at the barrier for the next round.
+  (def- release-all ((d Disp) (i i64)) -> bool !ffi
+    (if (fx>= i (Disp-ninv d))
+      t
+      (progn (w32 (Disp-inv d) (fx+ (fx* i 16) 1) 0) (release-all d (fx+ i 1)))))
+
+  ;; Cooperative barrier rounds of one workgroup until every invocation returned or a fault.
+  (def- group-rounds ((d Disp)) -> bool !ffi
+    (run-all d 0)
+    (if (not (fx= (sget d 1) 0))
+      nil
+      (let ((r (barrier-scan d 0 0 0 0)))
+        (cond
+          ((null r) nil)
+          ((fx= (at r 0) (Disp-ninv d)) t)
+          ((not (fx= (at r 0) 0)) (fault d 34 (at r 2)))
+          (t (release-all d 0) (sset d 4 (fx+ (sget d 4) 1)) (group-rounds d))))))
+
+  ;; Seeds invocation i of the current workgroup (template values, cleared Function slots, ids).
+  (def- init-inv ((d Disp) (i i64)) -> bool !ffi
+    (let* ((m (Disp-m d)) (inv (Disp-inv d)) (io (fx* i 16)) (lx (IMod-lx m)) (ly (IMod-ly m))
+           (l0 (fxmod i lx)) (l1 (fxmod (fx/ i lx) ly)) (l2 (fx/ i (fx* lx ly)))
+           (g0 (sget d 5)) (g1 (sget d 6)) (g2 (sget d 7)))
+      (ffi-copy-at (Disp-vals d) (fx* i (Disp-vstride d)) (IMod-blk m) (fx* 4 (IMod-ioff m)) (fx* 12 (IMod-bound m)))
+      (ffi-memset (ffi-ptr-add (Disp-finit d) (fx* 4 (fx* i (Disp-fstride d)))) 0 (fx* 4 (Disp-fstride d)))
+      (w32 inv io (IMod-fn-start m))
+      (w32 inv (fx+ io 1) 0)
+      (w32 inv (fx+ io 2) l0) (w32 inv (fx+ io 3) l1) (w32 inv (fx+ io 4) l2)
+      (w32 inv (fx+ io 5) (fxand (fx+ (fx* g0 lx) l0) 4294967295))
+      (w32 inv (fx+ io 6) (fxand (fx+ (fx* g1 ly) l1) 4294967295))
+      (w32 inv (fx+ io 7) (fxand (fx+ (fx* g2 (IMod-lz m)) l2) 4294967295))
+      (w32 inv (fx+ io 8)
+           (fxand (fx+ (fx* (fx+ (fx* (fx+ (fx* g2 (Disp-ng1 d)) g1) (Disp-ng0 d)) g0) (Disp-ninv d)) i) 4294967295))))
+
+  ;; Seeds all invocations of the group.
+  (def- init-all ((d Disp) (i i64)) -> bool !ffi
+    (if (fx>= i (Disp-ninv d)) t (progn (init-inv d i) (init-all d (fx+ i 1)))))
+
+  ;; Runs one workgroup with cooperative scheduling between barriers.
+  (def- run-group ((d Disp)) -> bool !ffi
+    (let ((wgw4 (fx* 4 (fx+ (fxshr (IMod-wg-bytes (Disp-m d)) 2) 1))))
+      (init-all d 0)
+      (ffi-memset (Disp-wep d) 0 wgw4)
+      (ffi-memset (Disp-rep d) 0 wgw4)
+      (sset d 4 1)
+      (group-rounds d)))
+
+  ;; Iterates the (gx, gy, 1) grid row-major until done or a fault.
+  (def- run-grid ((d Disp) (x i64) (y i64) (gx i64) (gy i64)) -> bool !ffi
+    (cond
+      ((or (fx>= y gy) (not (fx= (sget d 1) 0))) t)
+      ((fx>= x gx) (run-grid d 0 (fx+ y 1) gx gy))
+      (t (sset d 5 x) (sset d 6 y) (sset d 7 0) (run-group d) (run-grid d (fx+ x 1) y gx gy))))
+
+  ;; ------------------------------------------------------------------------------------------------
+  ;; Dispatch
+  ;; ------------------------------------------------------------------------------------------------
+
+  ;; Largest byte size among bindings j >= i that alias data (one shared race shadow per buffer).
+  (def- alias-bytes ((binds (list any)) (data int) (best i64)) -> i64
+    (cond
+      ((null binds) best)
+      ((= (car (car binds)) data) (alias-bytes (cdr binds) data (if (fx> (cdr (car binds)) best) (cdr (car binds)) best)))
+      (t (alias-bytes (cdr binds) data best))))
+
+  ;; Finds the shadow pair of an earlier binding aliasing data, or nil.
+  (def- alias-shadow ((done (list any)) (data int)) -> any
+    (cond
+      ((null done) nil)
+      ((= (at (car done) 0) data) (car done))
+      (t (alias-shadow (cdr done) data))))
+
+  ;; Builds #(data bytes writer reader shadow-bytes owner) for the first nbind bindings (missing -> unbound).
+  (def- make-sbs ((binds (list any)) (i i64) (nbind i64) (acc (list any))) -> (list any) !ffi
+    (if (fx>= i nbind)
+      (reverse acc)
+      (let* ((b (if (null binds) (cons 0 0) (car binds)))
+             (data (car b)) (bytes (cdr b))
+             (prev (if (= data 0) nil (alias-shadow acc data))))
+        (make-sbs (if (null binds) nil (cdr binds)) (fx+ i 1) nbind
+                  (cons (cond
+                          ((= data 0) (vec 0 0 0 0 0 nil))
+                          ((not (null prev)) (vec data bytes (at prev 2) (at prev 3) (at prev 4) nil))
+                          (t (let ((sb (fx* 4 (fx+ (fxshr (alias-bytes binds data bytes) 2) 1))))
+                               (vec data bytes (ffi-alloc-buf sb) (ffi-alloc-buf sb) sb t))))
+                        acc)))))
+
+  ;; Frees the race shadows owned by the bindings.
+  (def- free-sbs ((sbs (list any))) -> bool !ffi
+    (cond
+      ((null sbs) t)
+      ((at (car sbs) 5) (ffi-free-buf (at (car sbs) 2) (at (car sbs) 4)) (ffi-free-buf (at (car sbs) 3) (at (car sbs) 4))
+       (free-sbs (cdr sbs)))
+      (t (free-sbs (cdr sbs)))))
+
+  ;; Allocates the dispatch state for m and runs the grid; returns #(rc err).
+  (def- run-dispatch ((m IMod) (binds (list any)) (nbind i64) (pc int) (pcw i64) (gx i64) (gy i64) (ftz bool)) -> any !ffi
+    (let* ((ninv (fx* (IMod-lx m) (fx* (IMod-ly m) (IMod-lz m))))
+           (wgw4 (fx* 4 (fx+ (fxshr (IMod-wg-bytes m) 2) 1)))
+           (vstride (fx* 12 (IMod-bound m)))
+           (fstride (fx+ (IMod-nfv m) 1))
+           (sbl (make-sbs binds 0 nbind nil))
+           (d (make-disp m (apply vec sbl) nbind pc (fx* 4 pcw) gx gy 1
+                    (ffi-alloc-buf wgw4) (ffi-alloc-buf wgw4) (ffi-alloc-buf wgw4) (ffi-alloc-buf wgw4) (ffi-alloc-buf wgw4)
+                    (ffi-alloc-buf 64) (ffi-alloc-buf (fx* 64 ninv)) (ffi-alloc-buf (fx* vstride ninv))
+                    (ffi-alloc-buf (fx* 4 (fx* fstride ninv))) (ffi-alloc-buf (fx* 4 (fx* fstride ninv)))
+                    ninv vstride fstride ftz)))
+      (run-grid d 0 0 gx gy)
+      (let ((res (if (fx= (sget d 1) 0)
+                   (vec 0 "")
+                   (vec -1 (cat (fault-msg (sget d 2)) " (word " (str (sget d 3)) ")")))))
+        (ffi-free-buf (Disp-wgm d) wgw4) (ffi-free-buf (Disp-wep d) wgw4) (ffi-free-buf (Disp-winv d) wgw4)
+        (ffi-free-buf (Disp-rep d) wgw4) (ffi-free-buf (Disp-rinv d) wgw4) (ffi-free-buf (Disp-st d) 64)
+        (ffi-free-buf (Disp-inv d) (fx* 64 ninv)) (ffi-free-buf (Disp-vals d) (fx* vstride ninv))
+        (ffi-free-buf (Disp-fmem d) (fx* 4 (fx* fstride ninv))) (ffi-free-buf (Disp-finit d) (fx* 4 (fx* fstride ninv)))
+        (free-sbs sbl)
+        res)))
+
+  ;; Dispatches the n-word module at w over (gx, gy, 1) workgroups against host bindings ((data . bytes) ...,
+  ;; first nbind used) with pcw push-constant words at pc; returns #(rc err) with rc 0 or -1.
+  (def dispatch ((w int) (n i64) (binds (list any)) (nbind i64) (pc int) (pcw i64) (gx i64) (gy i64) (ftz bool))
+    -> any !ffi
+    (cond
+      ((fx> nbind 8) (vec -1 "interpreter OOM"))
+      (t (let ((m (parse-mod w n)))
+           (if (null m)
+             (vec -1 "interpreter could not parse module")
+             (let ((r (run-dispatch m binds nbind pc pcw gx gy ftz)))
+               (free-mod m)
+               r))))))
+
+  ;; Clamps a workgroup count to [1, cap] like the driver's grid-strided launch planner.
+  (def groups-for ((need i64) (cap i64)) -> i64
+    (cond ((fx= need 0) 1) ((fx> need cap) cap) (t need)))
+
+  ;; Runs emitted kernel k (m13vk_emit) on the interpreter; prints the fault and returns 0 or -1.
+  (def interp-kernel ((k i64) (binds (list any)) (pc int) (gx i64) (gy i64) (ftz bool)) -> i64 (!io !ffi)
+    (let ((r (dispatch (c-words k) (c-nwords k) binds (c-knbind k) pc (c-kpcw k) gx gy ftz)))
+      (if (fx= (at r 0) 0)
+        0
+        (progn (print (cat "[FAIL] interpreter " (str (ffi-read-cstr (c-kname k) 256)) ": " (at r 1))) -1)))))

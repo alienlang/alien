@@ -234,7 +234,8 @@
          (fl (list "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                    "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir) "-I." "-Iext/ml"))
          (da (if (fx= (nth 0 lr) 0)
-               (p10-run (list al "-O2" "--caps" "io,fs,ffi" "--file" "tests/multi_target/fixtures/p10_vulkan_llm_driver.aln"
+               (p10-run (list al "-O2" "--caps" "io,fs,ffi" "--lib-dir" "tests/ml/fixtures"
+                              "--file" "tests/multi_target/fixtures/p10_vulkan_llm_driver.aln"
                               "--out-obj" (cat tmp "/p10drv_aln.o")))
                lr))
          (d (if (fx= (nth 0 da) 0)
@@ -322,6 +323,21 @@
         fails)
       (p10-opt-skip s4 "live Vulkan GPU execution: no Vulkan 1.1 loader / ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)"))))
 
+;; Valgrind Memcheck of the Pure-Alien P10 driver and the shared Pure-Alien SPIR-V interpreter (the -O2 Alien object's
+;; foreign-memory reads of C heap words are not ASan-instrumented); [SKIP] only when valgrind is absent.
+(def- p10-valgrind ((st any) (exe str)) -> any (!io !fs-ro !exec)
+  (let ((vg (p10-tool "valgrind"))
+        (timer (let ((t1 (p10-tool "timeout"))) (if (fx> (len t1) 0) t1 (p10-tool "gtimeout"))))
+        (label "Valgrind Memcheck: Pure-Alien P10 driver + shared SPIR-V interpreter, 0 errors, 0 definite / indirect leaks"))
+    (if (fx= (len vg) 0)
+      (p10-record st "SKIP" "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
+      (let* ((r (p10-run (append (if (fx> (len timer) 0) (list timer "1800") nil)
+                                 (list vg "-q" "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,indirect" exe))))
+             (out (nth 1 r)))
+        (p10-check st label (and (fx= (nth 0 r) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED"))
+                   (s/trunc (cat "rc=" (str (nth 0 r)) " " (nth 2 r)) 600 "..."))))))
+
 ;; Pillar 2 entry: build the driver with the first compiler and run it.
 (def- p10-test-vulkan ((st any) (ccs (list str)) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
   (if (null ccs)
@@ -330,7 +346,7 @@
            (err (p10-build-driver (car ccs) tmp exe))
            (s0 (p10-check st (cat (sh/basename (car ccs)) " driver build (driver C11, backend + dispatch strict C99)")
                  (fx= (len err) 0) err)))
-      (if (fx= (len err) 0) (p10-run-driver s0 exe tmp) s0))))
+      (if (fx= (len err) 0) (p10-valgrind (p10-run-driver s0 exe tmp) exe) s0))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pillar 3: aarch64-android ELF64 object and shared-library link plan
