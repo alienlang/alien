@@ -2255,7 +2255,8 @@
                          ((and (pairp cur) (fx= (car (cdr cur)) b)) (xa-air-shs-rec-ops (cdr ops) b lh-p cm um))
                          ((and (pairp cur) (fx>= (car cur) 48)) (xa-air-shs-rec-ops (cdr ops) b lh-p cm (put um v 'bad)))
                          (t (xa-air-shs-rec-ops (cdr ops) b lh-p cm (put um v (if (pairp cur) (cons (fx+ (car cur) 1) (cons b (cdr cur))) (cons 1 (list b)))))))))))
-            ((eq tg 'bref) (xa-air-shs-rec-ops (xa-append-fast (nth 2 op) (cdr ops)) b lh-p cm um))
+            ((eq tg 'blk-ref) (xa-air-shs-rec-ops (xa-append-fast (nth 2 op) (cdr ops)) b lh-p cm um))
+            ((eq tg 'sw-arm) (xa-air-shs-rec-ops (cons (nth 2 op) (cdr ops)) b lh-p cm um))
             (t (xa-air-shs-rec-ops (cdr ops) b lh-p cm um))))))
 ;; Scan one block's instructions + terminator once to populate candidate use-block map `um`.
 (def- xa-air-shs-scan-iv ((iv vec) (i i64) (n i64) (b i64) lh-p cm um)
