@@ -916,7 +916,7 @@
         (list nil defs has-st has-trap has-call nmem)
         (let* ((call-p (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "l.sys")))
                (mem-p (xa-set-has op " l.load l.load.imm l.load.acq l.load.sc l.store l.store.rel l.store.sc l.loadx l.storex v.load v.store "))
-               (st2 (or has-st call-p (xa-set-has op " l.store l.store.rel l.store.sc l.store.vol l.storex v.store l.tc.store l.memcpy l.memset l.cas l.xchg l.xadd l.hp.set l.hl.set ")))
+               (st2 (or has-st call-p (xa-set-has op " l.store l.store.rel l.store.sc l.store.vol l.storex v.store l.tc.store l.memcpy l.memset l.cas l.xchg l.xadd l.xbor l.xband l.hp.set l.hl.set ")))
                (tr2 (or has-trap call-p (xa-set-has op " l.sdiv l.srem l.udiv l.urem "))))
           (xa-be-wasm-lh-scan-insts insts (fx+ ii 1) n ng (xa-be-wasm-lh-add-params (xa-air-inst-dsts ins) defs)
             st2 tr2 (or has-call call-p) (if mem-p (fx+ nmem 1) nmem)))))))

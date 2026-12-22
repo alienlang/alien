@@ -1535,7 +1535,46 @@
                    (values t (xaire-st-with-mem st (fx+ pc 1) env agen nm hp tc 1 asize)))))))))
       (else (xaire-eval-l-mem-atomic inst st)))))
 
-;; Executes AIR-L atomics (`l.cas`, `l.xchg`, `l.xadd`), fuel-charged `l.memcpy`/`l.memset`,
+;; Validates that `l.xbor`/`l.xband` carries exactly one explicit `(ord ...)` clause in `(rlx acq rel acqrel sc)`.
+(def- xaire-xbit-ord-err ((attrs xaae-any-list) (op str) (found (? str)) (cnt i64)) -> (? str)
+  (if (null attrs)
+    (cond
+      ((fx= cnt 0) (cat op " requires explicit (ord rlx|acq|rel|acqrel|sc) clause"))
+      ((fx> cnt 1) (cat op " has duplicate (ord ...) clause"))
+      ((or (equal found "rlx") (equal found "acq") (equal found "rel")
+           (equal found "acqrel") (equal found "sc"))
+       nil)
+      (t (cat op " invalid ordering: " (if (stringp found) found ""))))
+    (let ((a (car attrs)))
+      (cond
+        ((and (pairp a) (eq (car a) 'ord))
+         (xaire-xbit-ord-err (cdr attrs) op (nth 1 a) (fx+ cnt 1)))
+        ((and (pairp a) (or (equal (car a) "ord") (equal (car a) "ordering")))
+         (xaire-xbit-ord-err (cdr attrs) op nil (fx+ cnt 1)))
+        (t (xaire-xbit-ord-err (cdr attrs) op found cnt))))))
+
+;; Validates the full instruction signature of `l.xbor`/`l.xband`: explicit scalar `(type i32|i64)`, single valid `(ord ...)`,
+;; exact 3 value operands (`base`, `off`, `val`), single destination matching `mty`, `val`/`ptr` base, `i64` offset, and `mty` mask.
+(def- xaire-xbit-sig-err ((op str) (mty any) (rem xaae-any-list) (dsts xaae-any-list) (attrs xaae-any-list) (vt xaae-str-map))
+  (let ((ord-err (xaire-xbit-ord-err attrs op nil 0)))
+    (cond
+      ((null mty) (cons "type" (cat op " requires explicit (type i32|i64) operand")))
+      ((not (and (stringp mty) (or (equal mty "i32") (equal mty "i64"))))
+       (cons "type" (cat op " requires i32 or i64 type, got: " (if (stringp mty) mty (format-sexp mty)))))
+      ((not (null ord-err)) (cons "type" ord-err))
+      ((not (= (xaire-list-len rem) 3)) (cons "arity" (cat op " expects exactly base, off, val")))
+      ((not (and (pairp dsts) (null (cdr dsts)) (equal (nth 1 (car dsts)) mty)))
+       (cons "type" (cat op " requires 1 destination matching " mty)))
+      ((let ((bty (xaire-op-val-type (nth 0 rem) vt)))
+         (not (or (equal bty "val") (equal bty "ptr"))))
+       (cons "type" (cat op " base must be val or ptr")))
+      ((not (equal (xaire-op-val-type (nth 1 rem) vt) "i64"))
+       (cons "type" (cat op " offset must be i64")))
+      ((not (equal (xaire-op-val-type (nth 2 rem) vt) mty))
+       (cons "type" (cat op " mask operand must match " mty)))
+      (t nil))))
+
+;; Executes AIR-L atomics (`l.cas`, `l.xchg`, `l.xadd`, `l.xbor`, `l.xband`), fuel-charged `l.memcpy`/`l.memset`,
 ;; and TC slot `l.tc.load`/`l.tc.store`, trapping on any other memory op.
 (def- xaire-eval-l-mem-atomic ((inst xaae-any-list) (st xaae-state))
   (xaire-with-lmem-ctx
@@ -1554,23 +1593,33 @@
                  (let ((res (if (= (xaire-list-len dsts) 2) (list cur (xaire-mk-b1 eqp)) (list cur))))
                    (xaire-finish-mem st dsts res facts agen nm hp tc 1 asize))))))))
 
-      (("l.xchg" "l.xadd")
-       (let* ((mr (xaire-extract-mty-and-rest args d0ty))
+      (("l.xchg" "l.xadd" "l.xbor" "l.xband")
+       (let* ((is-xbit (or (equal op "l.xbor") (equal op "l.xband")))
+              (mr (xaire-extract-mty-and-rest args (if is-xbit nil d0ty)))
               (mty (car mr))
-              (rem (cdr mr)))
-         (if (< (xaire-list-len rem) 3)
-           (xaire-trap "arity" (cat op " expects base, off, val"))
-           (xaire-ok* ((vals (xaire-eval-ops rem env mdata vt))
-                       (eff (xaire-resolve-mem-addr (nth 0 vals) (nth 1 vals) op dgen agen (xaire-type-bytes mty))))
-             (let ((cur (xaire-mem-load mem eff mty))
-                   (arg (nth 2 vals)))
-               (xaire-ok* ((newv (if (equal op "l.xchg")
-                                   (values t arg)
-                                   (xaire-ok* ((ia (xaire-req-int arg op)))
-                                     (let ((ic (xaire-unwrap-int cur)))
-                                       (values t (xaire-mk-int-typed (+ (if (numberp ic) ic 0) ia) mty))))))
-                           (nm (xaire-mem-store-safe mem eff mty newv op)))
-                 (xaire-finish-mem st dsts (list cur) facts agen nm hp tc 1 asize)))))))
+              (rem (cdr mr))
+              (sig-err (if is-xbit (xaire-xbit-sig-err op mty rem dsts (nth 6 inst) vt) nil)))
+         (cond
+           ((not (null sig-err))
+            (xaire-trap (car sig-err) (cdr sig-err)))
+           ((< (xaire-list-len rem) 3)
+            (xaire-trap "arity" (cat op " expects base, off, val")))
+           (t
+            (xaire-ok* ((vals (xaire-eval-ops rem env mdata vt))
+                        (eff (xaire-resolve-mem-addr (nth 0 vals) (nth 1 vals) op dgen agen (xaire-type-bytes mty))))
+              (let ((cur (xaire-mem-load mem eff mty))
+                    (arg (nth 2 vals)))
+                (xaire-ok* ((newv (if (equal op "l.xchg")
+                                    (values t arg)
+                                    (xaire-ok* ((ia (xaire-req-int arg op)))
+                                      (let* ((ic (xaire-unwrap-int cur))
+                                             (c0 (if (numberp ic) ic 0))
+                                             (nv (cond ((equal op "l.xadd") (+ c0 ia))
+                                                       ((equal op "l.xbor") (xaire-u64-or c0 ia))
+                                                       (t (xaire-u64-and c0 ia)))))
+                                        (values t (xaire-mk-int-typed nv mty))))))
+                            (nm (xaire-mem-store-safe mem eff mty newv op)))
+                  (xaire-finish-mem st dsts (list cur) facts agen nm hp tc 1 asize))))))))
 
       (("l.memcpy" "l.memset")
        (xaire-req-min-arity 3 op args

@@ -350,7 +350,7 @@
                      ((and (fx>= n 2) (string-eq-at op 0 "l."))
                       (cond ((xa-set-has op " l.add l.sub l.mul l.sdiv l.udiv l.srem l.urem l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.mulh l.umulh l.popcnt l.clz l.ctz l.bswap l.rotr32 l.zext l.sext l.trunc l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.bitcast l.val.bits l.val.from.i64 l.fix.word l.tag l.addr l.ptr.add l.ptr.to.i64 l.i64.to.ptr ") 0)
                             ((xa-set-has op " l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp l.select ") 1) ((xa-set-has op " l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.tc.load ") 2)
-                            ((xa-set-has op " l.store l.store.vol l.store.rel l.store.sc l.storex l.store.wb l.tc.store l.cas l.xchg l.xadd ") 3)
+                            ((xa-set-has op " l.store l.store.vol l.store.rel l.store.sc l.storex l.store.wb l.tc.store l.cas l.xchg l.xadd l.xbor l.xband ") 3)
                             ((or (xa-set-has op " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax ") (and (fx>= n 6) (string-eq-at op 0 "l.cvt."))) 7) (t -1)))
                      (t -1)))
            ((h1 !i64-vec) (if (fx< bk 0) hist (let ((c0 (i64-vec-ref hist bk))) (i64-vec-set hist bk (if (fx< c0 255) (fx+ c0 1) 255)))))

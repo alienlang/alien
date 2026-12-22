@@ -1736,7 +1736,7 @@
       ((fx= n 5) (or (equal op "l.cas") (equal op "l.sys")))
       ((or (equal op "call.rt") (equal op "tailcall.rt"))
        (let ((cn (xa-air-v-callee-name as))) (not (and (stringp cn) (xa-lrt-ur-ro-rt-p cn)))))
-      ((xa-set-has op " l.store l.storex l.store.wb l.store.vol l.store.rel l.store.sc l.tc.store l.xadd l.xchg l.memcpy l.memset v.store call.ext call.ext.raw call.clo h.mv.call tailcall.clo ") t)
+      ((xa-set-has op " l.store l.storex l.store.wb l.store.vol l.store.rel l.store.sc l.tc.store l.xadd l.xbor l.xband l.xchg l.memcpy l.memset v.store call.ext call.ext.raw call.clo h.mv.call tailcall.clo ") t)
       (t nil))))
 
 ;; Match inline 16B `f64` box triple (`l.alloc 16 4312 -> p`, `l.store f64 p 8 f`, `l.tag p 5 -> r`) at `iv[i..i+2]`: `(list p r f)` or nil.
@@ -2240,7 +2240,7 @@
   (let ((n (len op)))
     (and (fx>= n 5) (fx= (byte op 0) 108)
          (if (fx= n 5) (equal op "l.cas")
-           (xa-set-has op " l.load l.loadx l.load.imm l.load.vol l.load.acq l.load.sc l.load.zext l.loadx.zext l.store l.storex l.store.wb l.store.vol l.store.rel l.store.sc l.tc.load l.tc.store l.tc.addr l.xchg l.xadd "))
+           (xa-set-has op " l.load l.loadx l.load.imm l.load.vol l.load.acq l.load.sc l.load.zext l.loadx.zext l.store l.storex l.store.wb l.store.vol l.store.rel l.store.sc l.tc.load l.tc.store l.tc.addr l.xchg l.xadd l.xbor l.xband "))
          (or (and (pairp as) (equal (xa-air-sroa-imm-type (car as)) "ptr"))
              (xa-lrt-ur-has-ptr-p (xa-air-inst-dsts ins) t)))))
 
@@ -2277,7 +2277,7 @@
            (t (fxor fl (fxor 290 fbit))))))
       ((or (equal op "call.ext") (equal op "call.ext.raw")) (fxor fl 146))
       ((or (equal op "call.clo") (equal op "h.mv.call") (equal op "tailcall.clo")) (fxor fl 34))
-      ((xa-set-has op " l.store l.storex l.store.wb l.store.vol l.store.rel l.store.sc l.tc.store l.xadd l.xchg l.memcpy l.memset v.store ") (fxor fl 2))
+      ((xa-set-has op " l.store l.storex l.store.wb l.store.vol l.store.rel l.store.sc l.tc.store l.xadd l.xbor l.xband l.xchg l.memcpy l.memset v.store ") (fxor fl 2))
       (t fl))))
 
 ;; Scan `blks[b..nb)` of `nm` for raw heap ops or `ptr` memory moves (`'bail`), flags `fl`, and reverse call-graph edges `rev-cg`.

@@ -432,7 +432,7 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 410) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+      (if (or (not (numberp op)) (< op 0) (> op 410) (fx= op 149) (fx= op 182))
         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..410: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
@@ -1311,7 +1311,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 410) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 410) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
@@ -1834,7 +1834,7 @@
            (not (null (xav-fp-base-ea (nth 3 ins) rsp framed fpm)))
            (not (null (xav-fpm-tc-prov fpm (nth 2 ins))))
            (not (null (xav-fpm-tc-prov fpm (nth 3 ins))))))
-      ((72 73 74)
+      ((72 73 74 146 147)
        (or (not (null (xav-fp-base-ea (nth 1 ins) rsp framed fpm)))
            (xav-tc-raw-load-p (xav-fpm-tc-prov fpm (nth 1 ins)) (nth 2 ins))))
       (else nil))))
@@ -1865,8 +1865,8 @@
 ;; Destination register of an xav-amir-raw-load-p load: cmpxchg (74) leaves the old value in rax.
 (def xav-amir-load-dst ((ins list)) -> i64
   (case (car ins)
-    ((74) 0)
-    ((72 73) (nth 3 ins))
+    ((74 147) 0)
+    ((72 73 146) (nth 3 ins))
     (else (nth 1 ins))))
 
 ;; Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
@@ -2031,21 +2031,24 @@
       ;; lock-xadd / xchg / cmpxchg (72 / 73 / 74): the destination reg receives the slot's previous contents, classified
       ;; like a load before the overlapped tracked AIR stack slots are tainted raw or `'adr`; for cmpxchg (74), rax stays
       ;; unchanged when [base+off]==rax, so join dk/dnfx with rax's prior value kind so raw rax (2) never downgrades to any (3).
-      ((72 73 74)
+      ((72 73 74 146 147)
        (let* ((base (xav-i1 ins)) (off (xav-i2 ins)) (src (xav-i3 ins))
-              (d (if (fx= op 74) 0 src))
+              (is-cas (or (fx= op 74) (fx= op 147)))
+              (is-32 (or (fx= op 146) (fx= op 147)))
+              (d (if is-cas 0 src))
               (be (xav-fp-base-ea base rsp framed fpm))
               (fp (and framed (numberp be)))
               (roff (if fp (fx+ (fx+ be off) 8) 0))
               (lk (cond
                     ((eq be 'raw) 2)
+                    (is-32 2)
                     (fp (xav-frame-load-kind roff -16 rslots (xav-amir-is-gc-slot-p framed has-pushi nslots roff)))
                     ((numberp be) 2)
                     (t 3)))
-              (dk (if (fx= op 74) (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
-              (ln (and fp (fx= (fxand roff 7) 0)
+              (dk (if is-cas (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
+              (ln (and fp (not is-32) (fx= (fxand roff 7) 0)
                        (let ((rt (xav-rs-get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil)))))
-              (dnfx (if (fx= op 74) (or ln (xav-nfx-p nfx 0)) ln))
+              (dnfx (if is-cas (or ln (xav-nfx-p nfx 0)) ln))
               (nrslots (if fp (xav-amir-rmw-rslots op roff src amask aux nfx rslots fpm cd) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
       ;; Float/SIMD stores (96/98/107/115/122/128/151): mark fully covered tracked AIR stack slots (<= -16) raw (t) while preserving partially covered 'uninit/'adr;
@@ -2090,7 +2093,7 @@
 ;; GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 (def xav-amir-escape-src ((ins list)) -> i64
   (case (car ins)
-    ((3 39 41 43 45 188 190 248 389 72 73 74 136 144) (xav-i3 ins))
+    ((3 39 41 43 45 188 190 248 389 72 73 74 136 144 146 147) (xav-i3 ins))
     ((17 71 79 92 259 343 372) (xav-i2 ins))
     (18 (xav-i1 ins))
     ((243 244) 0)
@@ -2712,7 +2715,7 @@
 ;; `lock cmpxchg` (74), which keeps rax when the memory word equals it (xav-amir-elbl-step keeps rax's own mark).
 (def- xav-amir-addr-read-op-p ((op i64)) -> bool
   (or (fx= op 2) (fx= op 16) (fx= op 19) (fx= op 38) (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 187) (fx= op 53) (fx= op 70)
-      (fx= op 72) (fx= op 73) (fx= op 120) (fx= op 135) (fx= op 143) (fx= op 245) (fx= op 246) (fx= op 247) (fx= op 261)))
+      (fx= op 72) (fx= op 73) (fx= op 120) (fx= op 135) (fx= op 143) (fx= op 146) (fx= op 245) (fx= op 246) (fx= op 247) (fx= op 261)))
 
 ;; True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the
 ;; raw address of a static .rodata object that `tag` tags (xav-static-data-tag-p): the only arithmetic AIR code does on
@@ -2740,7 +2743,7 @@
            (values (fxand e0 (fxand (fxxor b 65535) 65535)) 0)
            (values (fxor (fxand e0 (fxand (fxxor b 65535) 65535)) b) 0))))
       ((fx= e0 0) (values 0 0))
-      ((fx= op 74) (values e0 0))
+      ((or (fx= op 74) (fx= op 147)) (values e0 0))
       ((xav-amir-setcc-zext-p ins prev-ins) (values (fxand e0 notw) 0))
       ((fx= op 1)
        (let ((b (xav-bit (nth 1 ins)))

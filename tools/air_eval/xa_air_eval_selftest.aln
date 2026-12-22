@@ -386,6 +386,30 @@
                      (= (fin i64) (l.load.acq i64 p (i 8)) (ord acq))
                      (ret old1 ok1 old2 fin))))")
          (acc (xaire-st-check "22.airl_atomics" m22 "xa_main" nil 1000 nil 'done "(values 10 t 25 30)" acc))
+         (m22u32 "(air-module m22u32
+                    (func xa_main () -> (i64 i64 i64 i64 i64)
+                      (block entry ()
+                        (= (p ptr) (l.alloc (i 16) (i 8)))
+                        (= (v0 i32) (l.trunc (type i32) (i 2147483648)))
+                        (= (m1 i32) (l.trunc (type i32) (i 15)))
+                        (= (m2 i32) (l.trunc (type i32) (i 2147483651)))
+                        (= (d1 i32) (l.trunc (type i32) (i 1)))
+                        (= (ex i32) (l.trunc (type i32) (i 2147483652)))
+                        (= (nw i32) (l.trunc (type i32) (i 4294967295)))
+                        (l.store.rel (type i32) p (i 4) v0)
+                        (= (a i32) (l.xbor (type i32) p (i 4) m1) (ord sc))
+                        (= (b i32) (l.xband (type i32) p (i 4) m2) (ord sc))
+                        (= (c i32) (l.xadd (type i32) p (i 4) d1) (ord sc))
+                        (= (d i32) (l.cas (type i32) p (i 4) ex nw) (ord sc))
+                        (= (e i32) (l.load.acq (type i32) p (i 4)) (ord acq))
+                        (= (za i64) (l.zext (type i64) a))
+                        (= (zb i64) (l.zext (type i64) b))
+                        (= (zc i64) (l.zext (type i64) c))
+                        (= (zd i64) (l.zext (type i64) d))
+                        (= (ze i64) (l.zext (type i64) e))
+                        (ret za zb zc zd ze))))")
+         (acc (xaire-st-check "22c.airl_atomics_u32" m22u32 "xa_main" nil 1000 nil 'done
+                "(values 2147483648 2147483663 2147483651 2147483652 4294967295)" acc))
 
          (m22b "(air-module m22b
                   (func xa_main () -> (i64)
@@ -2826,6 +2850,51 @@
         'trap
         "arity"))))
 
+;; Builds a minimal AIR module executing one `l.xbor`/`l.xband` instruction with custom type and trailing clauses.
+(def- xaire-xbit-neg-mod ((op str) (ty str) (init-inst str) (clauses str)) -> str
+  (cat "(air-module mx (func xa_main () -> (i64) (block entry () "
+       "(= (p ptr) (l.alloc (i 16) (i 8))) " init-inst
+       " (= (r " ty ") (" op " (type " ty ") p (i 8) v)" clauses ") (ret (i 0)))))"))
+
+;; Builds a minimal AIR module executing one custom `l.xbor`/`l.xband` statement after `init-inst`.
+(def- xaire-xbit-raw-mod ((init-inst str) (op-stmt str)) -> str
+  (cat "(air-module mx (func xa_main () -> (i64) (block entry () "
+       "(= (p ptr) (l.alloc (i 16) (i 8))) " init-inst " " op-stmt " (ret (i 0)))))"))
+
+;; Runs self-test cases `80a..80z` verifying `l.xbor`/`l.xband` reject non-i32/i64 types, bad signatures, and invalid `(ord ...)`.
+(def- xaire-tests-33-xbit-neg ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((i32-init "(= (v i32) (l.trunc (type i32) (i 1)))")
+        (i8-init "(= (v i8) (l.trunc (type i8) (i 1)))")
+        (i16-init "(= (v i16) (l.trunc (type i16) (i 1)))")
+        (val-init "(= v (h.const 1))"))
+    (->> acc
+      (xaire-st-check "80a.xbor_bad_type_i8" (xaire-xbit-neg-mod "l.xbor" "i8" i8-init " (ord sc)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80b.xband_bad_type_i16" (xaire-xbit-neg-mod "l.xband" "i16" i16-init " (ord sc)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80c.xbor_bad_type_val" (xaire-xbit-neg-mod "l.xbor" "val" val-init " (ord sc)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80d.xbor_missing_ord" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init "") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80e.xband_missing_ord" (xaire-xbit-neg-mod "l.xband" "i32" i32-init "") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80f.xbor_empty_ord" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init " (ord)") "xa_main" nil 500 nil 'trap "parse")
+      (xaire-st-check "80g.xband_extra_ord_arg" (xaire-xbit-neg-mod "l.xband" "i32" i32-init " (ord sc acq)") "xa_main" nil 500 nil 'trap "parse")
+      (xaire-st-check "80h.xbor_dup_ord" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init " (ord sc) (ord acq)") "xa_main" nil 500 nil 'trap "parse")
+      (xaire-st-check "80i.xbor_io_acq_ord" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init " (ord io-acq)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80j.xband_io_seq_ord" (xaire-xbit-neg-mod "l.xband" "i32" i32-init " (ord io-seq)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80k.xband_bogus_ord" (xaire-xbit-neg-mod "l.xband" "i32" i32-init " (ord bogus)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80l.xbor_attr_ord_spoof" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init " (attr ord sc)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80m.xbor_i8_dst" (xaire-xbit-raw-mod i32-init "(= (r i8) (l.xbor (type i32) p (i 8) v) (ord sc))") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80n.xband_i8_dst" (xaire-xbit-raw-mod i32-init "(= (r i8) (l.xband (type i32) p (i 8) v) (ord sc))") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80o.xbor_i8_mask" (xaire-xbit-raw-mod i8-init "(= (r i32) (l.xbor (type i32) p (i 8) v) (ord sc))") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80p.xband_i8_mask" (xaire-xbit-raw-mod i8-init "(= (r i32) (l.xband (type i32) p (i 8) v) (ord sc))") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80q.xbor_omitted_type" (xaire-xbit-raw-mod i32-init "(= (r i32) (l.xbor p (i 8) v) (ord sc))") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80r.xband_missing_dst" (xaire-xbit-raw-mod i32-init "(l.xband (type i32) p (i 8) v (ord sc))") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80s.xbor_extra_operand" (xaire-xbit-raw-mod i32-init "(= (r i32) (l.xbor (type i32) p (i 8) v v) (ord sc))") "xa_main" nil 500 nil 'trap "arity")
+      (xaire-st-check "80t.xband_vec_type" (xaire-xbit-raw-mod i32-init "(= (r i32) (l.xband (type (vec i32 4)) p (i 8) v) (ord sc))") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80u.xbor_attr_ord_and_ord" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init " (attr ord sc) (ord sc)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80v.xband_attr_ordering" (xaire-xbit-neg-mod "l.xband" "i32" i32-init " (attr ordering sc)") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80w.xbor_attr_ordering_str" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init " (attr ordering \"sc\")") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80x.xband_attr_ordering_str" (xaire-xbit-neg-mod "l.xband" "i32" i32-init " (attr ordering \"sc\")") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80y.xbor_attr_ord_str" (xaire-xbit-neg-mod "l.xbor" "i32" i32-init " (attr ord \"sc\")") "xa_main" nil 500 nil 'trap "type")
+      (xaire-st-check "80z.xband_ord_and_attr_ordering_str" (xaire-xbit-neg-mod "l.xband" "i32" i32-init " (ord sc) (attr ordering \"sc\")") "xa_main" nil 500 nil 'trap "type"))))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2866,6 +2935,7 @@
     (xaire-tests-30-f32-snan)
     (xaire-tests-31-vselect)
     (xaire-tests-32-crc32c)
+    (xaire-tests-33-xbit-neg)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

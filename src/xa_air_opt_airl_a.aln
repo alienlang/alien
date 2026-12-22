@@ -226,7 +226,7 @@
         (or (xa-air-v-any-call-op-p opstr) (equal opstr "h.mv.call") (equal opstr "l.alloc.fill")
             (equal opstr "l.store") (equal opstr "l.storex") (equal opstr "l.store.wb") (equal opstr "l.store.rel")
             (equal opstr "l.store.sc") (equal opstr "l.memcpy") (equal opstr "l.memset") (equal opstr "l.tc.store")
-            (equal opstr "v.store") (equal opstr "l.cas") (equal opstr "l.xchg") (equal opstr "l.xadd")
+            (equal opstr "v.store") (equal opstr "l.cas") (equal opstr "l.xchg") (equal opstr "l.xadd") (equal opstr "l.xbor") (equal opstr "l.xband")
             (equal opstr "l.sys") (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")
             (equal opstr "h.catch.enter") (equal opstr "h.catch.exit")
             (and (not (equal opstr "l.alloc")) (not (fx= (fxand eff 130) 0))))))))

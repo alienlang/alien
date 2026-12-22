@@ -2419,7 +2419,7 @@
     ((tbz tbnz tbz-far tbnz-far) (xa-be-a64-leaf-transfer ins defs 4 '(1) nil nil nil 0))
     ((movz movn) (xa-be-a64-leaf-transfer ins defs 4 nil nil t nil 0))
     ((movk) (xa-be-a64-leaf-transfer ins defs 4 '(1) nil t nil 0))
-    ((mov-rr neg-r mvn-r clz rbit rev rev32) (xa-be-a64-leaf-transfer ins defs 3 '(2) nil t nil 0))
+    ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32) (xa-be-a64-leaf-transfer ins defs 3 '(2) nil t nil 0))
     ((add-i sub-i add-i12 sub-i12 ror-i32) (xa-be-a64-leaf-transfer ins defs 4 '(2) nil t nil 0))
     ((ubfm sbfm and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0)
      (xa-be-a64-leaf-transfer ins defs 5 '(2) nil t nil 0))

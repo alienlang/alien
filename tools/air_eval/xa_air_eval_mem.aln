@@ -587,7 +587,7 @@
       (equal op "l.store") (equal op "l.loadx") (equal op "l.storex")
       (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.store.rel")
       (equal op "l.store.sc") (equal op "l.cas") (equal op "l.xchg")
-      (equal op "l.xadd") (equal op "v.load") (equal op "v.store")))
+      (equal op "l.xadd") (equal op "l.xbor") (equal op "l.xband") (equal op "v.load") (equal op "v.store")))
 
 ;; Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name.
 (def xaire-op-takes-sym0-p ((op str)) -> bool
@@ -871,6 +871,13 @@
     (xaire-split-tail-clauses (cdr rev-xs) (cons (car rev-xs) clauses))
     (cons (reverse rev-xs) clauses)))
 
+;; True when parsed clause attribute list `attrs` already carries an explicit `(ord ...)` entry.
+(def- xaire-attrs-has-ord-p ((attrs xaae-any-list)) -> bool
+  (cond
+    ((null attrs) nil)
+    ((and (pairp (car attrs)) (eq (car (car attrs)) 'ord)) t)
+    (t (xaire-attrs-has-ord-p (cdr attrs)))))
+
 ;; Parses trailing metadata clauses into `(facts src attrs)` for instructions and terminators.
 (def xaire-parse-clauses ((xs xaae-any-list) (facts xaae-any-list) (src any) (attrs xaae-any-list)) -> xaae-parse-res
   (if (null xs)
@@ -888,7 +895,11 @@
             ((equal hd "src")
              (xaire-parse-clauses (cdr xs) facts (nth 1 cl) attrs))
             ((equal hd "ord")
-             (xaire-parse-clauses (cdr xs) facts src (cons (list "ord" (xaire-ident-str (nth 1 cl))) attrs)))
+             (let ((ov (if (= (xaire-list-len cl) 2) (xaire-ident-str (nth 1 cl)) nil)))
+               (cond
+                 ((null ov) (xaire-err "malformed (ord ...) clause"))
+                 ((xaire-attrs-has-ord-p attrs) (xaire-err "duplicate (ord ...) clause"))
+                 (t (xaire-parse-clauses (cdr xs) facts src (cons (list 'ord ov) attrs))))))
             ((equal hd "reuse")
              (let ((rv (if (= (xaire-list-len cl) 2) (nth 1 cl) t)))
                (xaire-parse-clauses (cdr xs) facts src (cons (list "reuse" (not (null rv))) attrs))))

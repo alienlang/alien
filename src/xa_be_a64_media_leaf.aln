@@ -290,7 +290,7 @@
     (and (case op
            ((movz movn mov-rr add-i sub-i add-i12 sub-i12 add-r sub-r
              and-r bic-r orr-r eor-r orn-r and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-             ubfm sbfm neg-r mvn-r mul lslv lsrv asrv ror-i32 ror-i64
+             ubfm sbfm neg-r mvn-r mvn-w mul lslv lsrv asrv ror-i32 ror-i64
              ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
              ldr-b ldur-b ldrsb-x ldursb-x ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q
              ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx) t)
