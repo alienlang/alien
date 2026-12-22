@@ -144,7 +144,13 @@
                                                                                   "\"pq_ssh_mldsa65_ok\":" (jbool pq-ssh-ok) ","
                                                                                   "\"pq_ssh_sig_bytes\":" (i64-str (len ssh-sig)) ","
                                                                                   "\"wire_frame_bytes\":" (i64-str (len wire)) ","
-                                                                                  "\"envelope_bytes\":" (i64-str (pqs/vlt-pq-envelope-bytes-estimate c2 3)) "}")))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                                  "\"envelope_bytes\":" (i64-str (pqs/vlt-pq-envelope-bytes-estimate c2 3)) ","
+                                                                                  "\"card_lines\":[\"ek=" (i64-str (len (pqs/vaultpqmember-mlkem-ek ma)))
+                                                                                  " B | pk=" (i64-str (len (pqs/vaultpqmember-mldsa-pk ma)))
+                                                                                  " B | ep=" (i64-str (pqs/vaultpqstate-epoch sa2))
+                                                                                  " min=" (i64-str (pqs/vaultpqstate-min-sync-epoch sa2))
+                                                                                  " | pq_ssh=" (jbool pq-ssh-ok) " | down=" (jbool down-blk)
+                                                                                  " | df=" (jbool pt-ok) "\"]}")))))))))))))))))))))))))))))))))))))))))))))))))
 
 (def vlt-pq-wasm-hybrid-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (if (or (ffi-ptr-null? seed-ptr) (fx< seed-len 32) (fx> seed-len 256))
