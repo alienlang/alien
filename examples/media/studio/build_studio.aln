@@ -1,11 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; examples/media/studio/build_studio.aln -- Builds the zero-import Wasm32 Mobile Media Studio bundle.
 ;;; Compiles lib/media_ffi_full_wasm.aln into <OUT_DIR>/alien_media_full.wasm, compiles
-;;; examples/media/studio/studio_core_wasm.aln into <OUT_DIR>/studio_core.wasm,
-;;; and copies ext/media_mobile/web/index.mjs so examples/media/studio/ is self-contained.
+;;; examples/media/studio/studio_core_wasm.aln into <OUT_DIR>/studio_core.wasm, generates
+;;; <OUT_DIR>/index.html from the pure sibling studio_html.aln, and copies studio.mjs, studio.css, and
+;;; ext/media_mobile/web/index.mjs so <OUT_DIR> is a self-contained static site.
 ;;; Usage: ./build/alien-run --lib-dir lib examples/media/studio/build_studio.aln [OUT_DIR] [ALIEN_BIN]
 
 (import sh :as sh)
+(import studio_html :as html)
 
 ;; Compiles one Wasm32 media module with stripped flags and reports raw + gzip9 sizes.
 (def- compile-wasm-mod ((alien-bin str) (src-aln str) (out-wasm str) (extra-flags (list str))) -> i64 (!exec !fs-ro !io)
@@ -31,16 +33,21 @@
                         " B, gzip9=" (str (len (at gz-r 1))) " B)"))
             0))))))
 
-;; Copies ext/media_mobile/web/index.mjs into the studio dist directory.
-(def- copy-sdk-mjs ((out-dir str)) -> i64 (!fs !fs-ro !io)
-  (let* ((src "ext/media_mobile/web/index.mjs")
-         (dst (sh/path-join out-dir "index.mjs"))
-         (raw (read-file src))
+;; Writes `raw` to <OUT_DIR>/name and reports its size.
+(def- emit-file ((out-dir str) (name str) (raw str)) -> i64 (!fs !io)
+  (let* ((dst (sh/path-join out-dir name))
          (_w (write-file dst raw)))
-    (print (cat "Copied " dst " (" (str (len raw)) " B)"))
+    (print (cat "Wrote " dst " (" (str (len raw)) " B)"))
     0))
 
-;; Entrypoint: builds alien_media_full.wasm, studio_core.wasm, and copies index.mjs into OUT_DIR.
+;; Generates index.html and copies the studio shim, stylesheet, and media SDK into OUT_DIR.
+(def- emit-web-assets ((out-dir str)) -> i64 (!fs !fs-ro !io)
+  (+ (emit-file out-dir "index.html" (html/studio-index-html))
+     (emit-file out-dir "studio.mjs" (read-file "examples/media/studio/studio.mjs"))
+     (emit-file out-dir "studio.css" (read-file "examples/media/studio/studio.css"))
+     (emit-file out-dir "index.mjs" (read-file "ext/media_mobile/web/index.mjs"))))
+
+;; Entrypoint: builds alien_media_full.wasm, studio_core.wasm, and the static web assets into OUT_DIR.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
   (let* ((args (cdr (sys-argv)))
          (out-dir (if (pairp args) (car args) "examples/media/studio/dist"))
@@ -55,7 +62,7 @@
                          (sh/path-join out-dir "studio_core.wasm") (list "-O2" "--wasm-no-eh"))))
           (if (not (fx= rc-core 0))
             rc-core
-            (let ((rc2 (copy-sdk-mjs out-dir)))
+            (let ((rc2 (emit-web-assets out-dir)))
               (if (not (fx= rc2 0))
                 rc2
                 (progn
