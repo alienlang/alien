@@ -1,4 +1,4 @@
-;;; Phase 1 kernel differential replay. See test_phase1_diff_fuzz_c.c for the
+;;; Phase 1 kernel differential replay. See test_phase1_diff_fuzz_c.aln for the
 ;;; corpus format and build/run commands. Only the shell reads or prints files.
 ;;; Cases 520 and above replay under AM_PROFILE_UI_V1, all earlier ones under LEGACY_V1.
 
