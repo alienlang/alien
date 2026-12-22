@@ -2511,7 +2511,7 @@
                                 (xa-air-opt-l-sink-single-use-fn f7d) f7d))
                         (f7e1 (xa-air-opt-sf-sel-sar3-fn f7e0))
                         (f7e (if (eq f7e1 f7e0) f7e0 (xa-air-opt-l-sink-single-use-fn f7e1))))
-                   (xa-air-wproof-l-check f7e)))))
+                   (xa-air-wproof-l-check (xa-air-opt-l-f32-cvt-fold-fn f7e))))))
          (fa8 (xa-air-fn-attrs f8))
          (out (if (or (xa-air-v-has-attr-p fa8 "opt-size") (xa-air-v-has-attr-p fa8 "tgt-wasm"))
                 (xa-air-opt-dedup-traps-fn f8) f8)))
