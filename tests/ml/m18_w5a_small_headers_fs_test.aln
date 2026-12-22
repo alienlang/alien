@@ -425,7 +425,10 @@
   (let* ((cp-o (sh/path-join tmp "w5a_cuda_plan_leaves.o"))
          (ld-o (sh/path-join tmp "w5a_llama3_dist_leaves.o"))
          (md-o (sh/path-join tmp "w5a_metal_dw_recsys_leaves.o"))
-         (cp-want (list "w5a_cp_mw_plan" "w5a_cp_q3_bf16_plan"))
+         (cp-want (list "w5a_cp_adamw_desc" "w5a_cp_arena_pack" "w5a_cp_emb_blk"
+                        "w5a_cp_inplace_mask" "w5a_cp_mw_plan" "w5a_cp_philox"
+                        "w5a_cp_plan_iv_hit" "w5a_cp_plan_iv_merge" "w5a_cp_q3_bf16_plan"
+                        "w5a_cp_rwad_blk" "w5a_cp_spans_ok"))
          (ld-want (list "w5a_ld_dist_map_err" "w5a_ld_dist_validate_slots" "w5a_ld_dist_check_args"
                         "w5a_ld_dist_check_a2av_local" "w5a_ld_fsdp_validate"))
          (md-want (list "w5a_md_metal_sdpa_auto_split" "w5a_md_metal_copy3d_check"
@@ -445,12 +448,12 @@
          (objs (list cp-o ld-o md-o)))
     (cond
       ((not (and (car a1) (car a2) (car a3))) (cons nil nil))
-      ((not (fx= (length all-syms) 12))
-       (print-err (cat "[FAIL] Gate 2: expected exactly 12 total W5A leaf globals, got " (str (length all-syms))))
+      ((not (fx= (length all-syms) 21))
+       (print-err (cat "[FAIL] Gate 2: expected exactly 21 total W5A leaf globals, got " (str (length all-syms))))
        (cons nil nil))
       ((not (build-and-audit-private-rt-lib! ar al cc tmp objs all-syms)) (cons nil nil))
       (t
-       (print "[PASS] Gate 2: 3 W5A leaves (ELF64 STV_HIDDEN + aarch64 Mach-O 64 N_PEXT, --strict-unpriv, 0 UND, exact 2+5+5=12 globals, 0 leaked in self-contained libalien_ml_rt_test)")
+       (print "[PASS] Gate 2: 3 W5A leaves (ELF64 STV_HIDDEN + aarch64 Mach-O 64 N_PEXT, --strict-unpriv, 0 UND, exact 11+5+5=21 globals, 0 leaked in self-contained libalien_ml_rt_test)")
        (cons t objs)))))
 
 ;; Pure-Alien C-ABI driver preamble + extern-c imports for all 12 exported W5A leaf functions.
@@ -461,6 +464,15 @@
       "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
       "(extern-c c-mw-plan \"w5a_cp_mw_plan\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c c-q3-plan \"w5a_cp_q3_bf16_plan\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-arena \"w5a_cp_arena_pack\" ((io c-ptr) (in i64) (b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-spans \"w5a_cp_spans_ok\" ((s c-ptr) (sn i64) (n i64)) -> i64)"
+      "(extern-c c-adesc \"w5a_cp_adamw_desc\" ((io c-ptr) (in i64) (p c-ptr) (pn i64) (d c-ptr) (dn i64)) -> i64)"
+      "(extern-c c-ivm \"w5a_cp_plan_iv_merge\" ((iv c-ptr) (in i64) (n i64)) -> i64)"
+      "(extern-c c-ivh \"w5a_cp_plan_iv_hit\" ((iv c-ptr) (in i64) (m i64) (lo i64) (hi i64)) -> i64)"
+      "(extern-c c-emb-blk \"w5a_cp_emb_blk\" ((d c-ptr) (dn i64) (k i64) (bwd i64) (b c-ptr) (bn i64)) -> i64)"
+      "(extern-c c-rwad-blk \"w5a_cp_rwad_blk\" ((d c-ptr) (dn i64) (k i64) (b c-ptr) (bn i64)) -> i64)"
+      "(extern-c c-philox \"w5a_cp_philox\" ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (k0 i64) (k1 i64)) -> i64)"
+      "(extern-c c-ipmask \"w5a_cp_inplace_mask\" ((k i64)) -> i64)"
       "(extern-c c-dist-err \"w5a_ld_dist_map_err\" ((p i64) (s c-ptr) (sn i64)) -> i64)"
       "(extern-c c-dist-sl \"w5a_ld_dist_validate_slots\" ((r c-ptr) (rn i64)) -> i64)"
       "(extern-c c-dist-ar \"w5a_ld_dist_check_args\" ((r c-ptr) (rn i64)) -> i64)"
@@ -500,6 +512,63 @@
       "    (set-slot! sl 0 1 8 64 4096 128) (set-slot! sl 1 1 2 4 8192 16) (set-slot! sl 2 1 8 16384 12288 32768) (set-slot! sl 3 1 8 256 65536 512)"
       "    (chk! \"q3 gu ok\" (and (fx= (c-q3-plan r 48 sl 160 o 16) 0) (fx= (ffi-read-i64 o 0) 2) (fx= (ffi-read-i64 o 8) 4)))"
       "    (chk! \"q3 negative slice len -> -1\" (and (fx= (c-q3-plan r -1 sl 160 o 16) -1) (fx= (c-q3-plan r 48 sl -160 o 16) -1)))"
+      "    (let ((aio (c-calloc 16 8)) (abuf (c-calloc 64 8)) (aoff (c-calloc 8 8)))"
+      "      (ffi-write-i64 aio 0 3) (ffi-write-i64 aio 8 256) (ffi-write-i64 aio 16 0) (ffi-write-i64 aio 24 1048576) (ffi-write-i64 aio 32 1)"
+      "      (ffi-write-i64 abuf 0 1) (ffi-write-i64 abuf 8 256) (ffi-write-i64 abuf 16 128) (ffi-write-i64 abuf 24 1)"
+      "      (ffi-write-i64 abuf 32 2) (ffi-write-i64 abuf 40 256) (ffi-write-i64 abuf 48 128) (ffi-write-i64 abuf 56 1)"
+      "      (ffi-write-i64 abuf 64 2) (ffi-write-i64 abuf 72 256) (ffi-write-i64 abuf 80 128) (ffi-write-i64 abuf 88 1)"
+      "      (chk! \"arena pack reuse\" (and (fx= (c-arena aio 72 abuf 288 aoff 24) 1) (fx= (ffi-read-i64 aio 48) 512) (fx= (ffi-read-i64 aio 64) 3)))"
+      "      (chk! \"arena pack bad len -> 0\" (fx= (c-arena aio -1 abuf 288 aoff 24) 0))"
+      "      (c-free aio) (c-free abuf) (c-free aoff))"
+      "    (let ((sp (c-calloc 12 8)))"
+      "      (ffi-write-i64 sp 0 100) (ffi-write-i64 sp 8 200) (ffi-write-i64 sp 16 1)"
+      "      (ffi-write-i64 sp 24 200) (ffi-write-i64 sp 32 300) (ffi-write-i64 sp 40 1)"
+      "      (chk! \"spans disjoint\" (fx= (c-spans sp 48 2) 1))"
+      "      (ffi-write-i64 sp 24 150) (chk! \"spans overlap\" (fx= (c-spans sp 48 2) 0))"
+      "      (chk! \"spans neg n -> 0\" (fx= (c-spans sp 48 -1) 0))"
+      "      (c-free sp))"
+      "    (let ((iv (c-calloc 8 8)))"
+      "      (ffi-write-i64 iv 0 200) (ffi-write-i64 iv 8 300) (ffi-write-i64 iv 16 100) (ffi-write-i64 iv 24 250)"
+      "      (chk! \"iv merge\" (and (fx= (c-ivm iv 32 2) 1) (fx= (c-ivh iv 32 1 150 160) 1) (fx= (c-ivh iv 32 1 300 310) 0)))"
+      "      (c-free iv))"
+      "    (let ((dio (c-calloc 8 8)) (din (c-calloc 12 8)) (dbuf (c-calloc 64 8)))"
+      "      (ffi-write-i64 dio 0 1) (ffi-write-i64 dio 8 1) (ffi-write-i64 dio 16 0) (ffi-write-i64 dio 24 99)"
+      "      (ffi-write-i64 din 0 128) (ffi-write-i64 din 8 4096) (ffi-write-i64 din 40 8192)"
+      "      (chk! \"adamw desc size+fill\" (and (fx= (c-adesc dio 64 din 48 dbuf 0) 0) (fx= (ffi-read-i64 dio 56) 1)"
+      "                                        (fx= (c-adesc dio 64 din 48 dbuf 512) 0) (fx= (ffi-read-i64 dbuf 0) 99)"
+      "                                        (fx= (ffi-read-i64 dbuf 104) 8192)))"
+      "      (c-free dio) (c-free din) (c-free dbuf))"
+      "    (let ((ed (c-calloc 32 8)) (eb (c-calloc 16 8)))"
+      "      (ffi-write-i64 ed 40 10) (ffi-write-i64 ed 48 65) (ffi-write-i64 ed 56 4) (ffi-write-i64 ed 64 3)"
+      "      (ffi-write-i64 ed 168 5) (ffi-write-i64 ed 176 64) (ffi-write-i64 ed 184 2) (ffi-write-i64 ed 192 2)"
+      "      (chk! \"emb blk fwd count+fill\" (and (fx= (c-emb-blk ed 256 2 0 eb 0) 8)"
+      "                                          (fx= (c-emb-blk ed 256 2 0 eb 64) 8)"
+      "                                          (fx= (ffi-read-i64 eb 8) 4294967296)"
+      "                                          (fx= (ffi-read-i64 eb 48) 281474976710656)))"
+      "      (chk! \"emb blk bwd count+fill\" (and (fx= (c-emb-blk ed 256 2 1 eb 0) 3)"
+      "                                          (fx= (c-emb-blk ed 256 2 1 eb 24) 3)"
+      "                                          (fx= (ffi-read-i64 eb 16) 4294967296)))"
+      "      (chk! \"emb blk neg/short -> -1\" (and (fx= (c-emb-blk ed 256 -1 0 eb 0) -1)"
+      "                                           (fx= (c-emb-blk ed 128 2 0 eb 0) -1)"
+      "                                           (fx= (c-emb-blk ed 256 2 0 eb 16) -1)"
+      "                                           (fx= (c-emb-blk ed 256 2 0 eb -8) -1)))"
+      "      (c-free ed) (c-free eb))"
+      "    (let ((rd (c-calloc 16 8)) (rb (c-calloc 16 8)))"
+      "      (ffi-write-i64 rd 24 9) (ffi-write-i64 rd 32 16) (ffi-write-i64 rd 88 5) (ffi-write-i64 rd 96 8)"
+      "      (chk! \"rwad blk count+fill\" (and (fx= (c-rwad-blk rd 128 2 rb 0) 5)"
+      "                                       (fx= (c-rwad-blk rd 128 2 rb 40) 5)"
+      "                                       (fx= (ffi-read-i64 rb 16) 2)"
+      "                                       (fx= (ffi-read-i64 rb 24) 4294967296)"
+      "                                       (fx= (ffi-read-i64 rb 32) 4294967297)))"
+      "      (chk! \"rwad blk neg/short -> -1\" (and (fx= (c-rwad-blk rd 128 -1 rb 0) -1)"
+      "                                            (fx= (c-rwad-blk rd 64 2 rb 0) -1)"
+      "                                            (fx= (c-rwad-blk rd 128 2 rb 16) -1)"
+      "                                            (fx= (c-rwad-blk rd 128 2 rb -8) -1)))"
+      "      (c-free rd) (c-free rb))"
+      "    (chk! \"philox SC11 zero vector\" (fx= (c-philox 0 0 0 0 0 0) 1713891541))"
+      "    (chk! \"inplace mask\" (and (fx= (c-ipmask 27) 3) (fx= (c-ipmask 44) 1) (fx= (c-ipmask 45) 2)"
+      "                              (fx= (c-ipmask 46) 13) (fx= (c-ipmask 47) 5) (fx= (c-ipmask 48) 2)"
+      "                              (fx= (c-ipmask 1) 0) (fx= (c-ipmask -1) 0)))"
       "    (c-free r) (c-free o) (c-free sl))"
       "  (print \"[PASS] Gate 3a: w5a_cuda_plan_leaves.o C-ABI + hostile neg-len/alias checks\") t)")
     "\n"))

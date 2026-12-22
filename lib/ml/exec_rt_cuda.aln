@@ -889,7 +889,7 @@
                                      m d (car attrs) has-b st)))
         ;; CR1-W3 end
         ((cuda-recsys-verb-op-p op)
-         (let ((why (cuda-recsys-unsupported op ins attrs)))
+         (let ((why (cuda-recsys-unsupported op ins attrs (erl/lowerstate-plan-p st))))
            (if (null why) (erl/lower-op-node tn op ins in-refs attrs st)
              (cons 'err (cons (cat "ml-run!: CUDA " (str op) " " why) st)))))
         (t (cons 'err (cons (cat "ml-run!: unsupported op: " (str op)) st))))))
@@ -902,10 +902,13 @@
         (eq op 'dot-interact-fwd) (eq op 'dot-interact-bwd) (eq op 'tbe-fwd)))
   ;; Returns why the CUDA kernel behind a RecSys verb cannot take these operand dtypes (f32-only kernels,
   ;; i64 argsort along the innermost axis), or nil when the daemon verb runs on the device as is.
-  (def- cuda-recsys-unsupported ((op sym) (ins (list ten/Tensor)) (attrs any)) -> (? str)
+  (def- cuda-recsys-unsupported ((op sym) (ins (list ten/Tensor)) (attrs any) (plan-p bool)) -> (? str)
     (let ((dt0 (ten/tensor-dtype (car ins))))
       (cond
-        ((or (eq op 'embedding-bag) (eq op 'embedding-bag-bwd) (eq op 'rowwise-adagrad-state)
+        ((or (eq op 'embedding-bag) (eq op 'embedding-bag-bwd))
+         (if (or (eq dt0 'f32) (and plan-p (or (eq dt0 'f16) (eq dt0 'bf16))))
+           nil (cat (if plan-p "requires f32, f16, or bf16 inputs, got " "requires f32 inputs, got ") (str dt0))))
+        ((or (eq op 'rowwise-adagrad-state)
              (eq op 'rowwise-adagrad-param) (eq op 'jagged-to-padded) (eq op 'bucketize)
              (eq op 'dot-interact-fwd) (eq op 'hstu-attn-fwd))
          (if (eq dt0 'f32) nil (cat "requires f32 inputs, got " (str dt0))))

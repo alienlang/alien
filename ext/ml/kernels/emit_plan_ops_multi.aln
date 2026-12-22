@@ -3,8 +3,8 @@
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage). Compiles 3
 ;;; sm_80+ PTX 7.0 kernels via lib/ptx_emit_cabi.aln:
-;;;   1. alien_plan_emb_bag_multi_f32      (K-table CSR EmbeddingBag fwd, 0 pre-zero)
-;;;   2. alien_plan_emb_bag_bwd_multi_f32  (K-table deterministic 0-atomic CSR bwd)
+;;;   1. alien_plan_emb_bag_multi_f32      (K-table CSR EmbeddingBag fwd, f32/f16/bf16 I/O, f32 acc, 0 pre-zero)
+;;;   2. alien_plan_emb_bag_bwd_multi_f32  (K-table deterministic 0-atomic CSR bwd, f32/f16/bf16 in, exact f32 dtable)
 ;;;   3. alien_plan_rwad_multi_f32         (K-table warp-per-row RowwiseAdagrad + FP16 SR)
 
 (module emit_plan_ops_multi
@@ -25,6 +25,33 @@
   ;; Tests whether (flags & mask) != 0 as a bool GIR expression.
   (def- flag-set ((flags-e any) (mask i64)) -> any
     (cg/c-cmp 'ne 'u64 (cg/c-binop 'u64 'bit-and flags-e (cg/c-lit 'u64 mask)) (cg/c-lit 'u64 0)))
+
+  ;; Extracts a 2-bit dtype code (0=f32, 1=f16, 2=bf16) from flags at bit offset shift.
+  (def- flag-dt-code ((flags-e any) (shift i64)) -> any
+    (cg/c-cast 'u32 'u64
+      (cg/c-binop 'u64 'bit-and (cg/c-binop 'u64 'shr flags-e (cg/c-lit 'u32 shift)) (cg/c-lit 'u64 3))))
+
+  ;; Loads element at flat index idx from base (0=f32, 1=f16, 2=bf16) widened to f32 into dst-var.
+  (def- stmt-load-fp ((dst-var str) (space sym) (base any) (idx any) (dt-var any)) -> (list any)
+    (let ((hv (cat "h_" dst-var)))
+      (list
+        (cg/c-if (cg/c-cmp 'eq 'u32 dt-var (cg/c-lit 'u32 0))
+          (list (cg/c-set dst-var 'f32 (cg/c-ld 'f32 space (ptr-off-s64 base idx 2))))
+          (list
+            (cg/c-let hv 'u16 (cg/c-ld 'u16 space (ptr-off-s64 base idx 1)))
+            (cg/c-if (cg/c-cmp 'eq 'u32 dt-var (cg/c-lit 'u32 1))
+              (list (cg/c-set dst-var 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 hv))))
+              (list (cg/c-set dst-var 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 hv))))))))))
+
+  ;; Stores f32 value val-e at flat index idx of base according to dt-var (0=f32, 1=f16, 2=bf16).
+  (def- stmt-store-fp ((base any) (idx any) (val-e any) (dt-var any)) -> (list any)
+    (list
+      (cg/c-if (cg/c-cmp 'eq 'u32 dt-var (cg/c-lit 'u32 0))
+        (list (cg/c-st 'global 'f32 (ptr-off-s64 base idx 2) val-e))
+        (list
+          (cg/c-if (cg/c-cmp 'eq 'u32 dt-var (cg/c-lit 'u32 1))
+            (list (cg/c-st 'global 'u16 (ptr-off-s64 base idx 1) (cg/c-f32-to-f16 val-e)))
+            (list (cg/c-st 'global 'u16 (ptr-off-s64 base idx 1) (cg/c-f32-to-bf16 val-e))))))))
 
   ;; Loads CSR bag range (off_start, off_end) at bag index into pre-declared s64 vars.
   (def- stmt-load-off-pair ((off-ptr any) (bag any) (off-i64 any)) -> (list any)
@@ -65,7 +92,8 @@
   ;; ---------------------------------------------------------------------------
   ;; Kernel 1: alien_plan_emb_bag_multi_f32
   ;; Descriptor (128 B/table): [0]table [1]vals [2]offs [3]weights [4]out
-  ;;   [5]V [6]D [7]L [8]B [9]flags(bit0=mean,bit1=has_w,bit2=idx_i64,bit3=off_i64)
+  ;;   [5]V [6]D [7]L [8]B [9]flags(bit0=mean,bit1=has_w,bit2=idx_i64,bit3=off_i64,
+  ;;     bits4..5=p0_dt,bits6..7=out_dt,bits8..9=w_dt; 0=f32,1=f16,2=bf16)
   ;; Block table p_blk[ctaid.x] = (table_idx << 32) | bag_idx; bid.y = col_tile.
   ;; ---------------------------------------------------------------------------
 
@@ -83,21 +111,24 @@
       (list
         (cg/c-let "bag_len" 's64 (cg/c-binop 's64 'sub (cg/c-var 's64 "off_e") (cg/c-var 's64 "off_s")))
         (cg/c-let "idx" 's64 (cg/c-lit 's64 0))
+        (cg/c-let "elem" 'f32 (cg/c-lit 'f32 0.0))
+        (cg/c-let "wt" 'f32 (cg/c-lit 'f32 0.0))
         (cg/c-for "p" 's64 (cg/c-var 's64 "off_s") (cg/c-var 's64 "off_e") (cg/c-lit 's64 1)
           (append
             (stmt-load-idx v-val v-p (cg/c-var 'bool "idx_i64"))
             (list
               (cg/c-if (idx-in-bounds-expr v-idx v-v)
-                (list
-                  (cg/c-let "elem" 'f32
-                    (cg/c-ld 'f32 'global-nc
-                      (ptr-off-s64 v-tbl (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-idx v-d) v-col) 2)))
-                  (cg/c-if (cg/c-var 'bool "has_w")
-                    (list
-                      (cg/c-let "wt" 'f32 (cg/c-ld 'f32 'global-nc (ptr-off-s64 v-wgt v-p 2)))
-                      (cg/c-set "elem" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "elem") (cg/c-var 'f32 "wt"))))
-                    nil)
-                  (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'add v-acc (cg/c-var 'f32 "elem"))))
+                (append
+                  (stmt-load-fp "elem" 'global-nc v-tbl
+                                (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-idx v-d) v-col)
+                                (cg/c-var 'u32 "p0_dt"))
+                  (list
+                    (cg/c-if (cg/c-var 'bool "has_w")
+                      (append
+                        (stmt-load-fp "wt" 'global-nc v-wgt v-p (cg/c-var 'u32 "w_dt"))
+                        (list (cg/c-set "elem" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "elem") (cg/c-var 'f32 "wt")))))
+                      nil)
+                    (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'add v-acc (cg/c-var 'f32 "elem")))))
                 nil))))
         (cg/c-if (cg/c-binop 'bool 'bit-and
                    (cg/c-var 'bool "is_mean")
@@ -107,7 +138,7 @@
             (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'mul v-acc (cg/c-var 'f32 "inv_len"))))
           nil))))
 
-  ;; Constructs the CabiKernel for batched multi-table EmbeddingBag forward.
+  ;; Constructs the CabiKernel for batched multi-table EmbeddingBag forward (f32/f16/bf16).
   (def- k-emb-bag-multi-f32 () -> any
     (let ((dp (cg/c-var 'u64 "dp"))
           (fl (cg/c-var 'u64 "flags"))
@@ -152,6 +183,9 @@
             (cg/c-let "has_w" 'bool (flag-set fl 2))
             (cg/c-let "idx_i64" 'bool (flag-set fl 4))
             (cg/c-let "off_i64" 'bool (flag-set fl 8))
+            (cg/c-let "p0_dt" 'u32 (flag-dt-code fl 4))
+            (cg/c-let "out_dt" 'u32 (flag-dt-code fl 6))
+            (cg/c-let "w_dt" 'u32 (flag-dt-code fl 8))
             (cg/c-let "off_s" 's64 (cg/c-lit 's64 0))
             (cg/c-let "off_e" 's64 (cg/c-lit 's64 0)))
           (stmt-load-off-pair (cg/c-var 'u64 "off_p") v-bag (cg/c-var 'bool "off_i64"))
@@ -159,18 +193,20 @@
             (cg/c-let "acc" 'f32 (cg/c-lit 'f32 0.0))
             (cg/c-if (range-valid-expr (cg/c-var 's64 "off_s") (cg/c-var 's64 "off_e") (cg/c-var 's64 "L"))
               (emb-fwd-bag-body)
-              nil)
-            (cg/c-st 'global 'f32
-              (ptr-off-s64 (cg/c-var 'u64 "out_p")
-                           (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-bag v-d) v-col) 2)
-              (cg/c-var 'f32 "acc")))))))
+              nil))
+          (stmt-store-fp (cg/c-var 'u64 "out_p")
+                         (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-bag v-d) v-col)
+                         (cg/c-var 'f32 "acc")
+                         (cg/c-var 'u32 "out_dt"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernel 2: alien_plan_emb_bag_bwd_multi_f32
-  ;; Descriptor (128 B/table): [0]dout [1]vals [2]offs [3]weights [4]dtable
-  ;;   [5]V [6]D [7]L [8]B [9]flags(bit0=mean,bit1=has_w,bit2=idx_i64,bit3=off_i64)
-  ;; Block table p_blk[ctaid.x] = (table_idx << 32) | col_tile; 1 CTA owns (t, col).
-  ;; Zero global atomics, zero separate memset, 100% bit-exact deterministic!
+  ;; Descriptor (128 B/table): [0]dout [1]vals [2]offs [3]weights [4]dtable (always f32)
+  ;;   [5]V [6]D [7]L [8]B [9]flags(bit0=mean,bit1=has_w,bit2=idx_i64,bit3=off_i64,
+  ;;     bits4..5=p0_dt,bits8..9=w_dt; 0=f32,1=f16,2=bf16; out_dt bits6..7 must be 0)
+  ;; Block table p_blk[ctaid.x] = (table_idx << 32) | col_tile; 1 lane owns (t, col) for every row, so each
+  ;; dtable[row, col] cell is that lane's private f32 accumulator: contributions add in bag order with exactly one
+  ;; f32 rounding each (zero 16-bit intermediate rounding), zero global atomics, bit-exact deterministic.
   ;; ---------------------------------------------------------------------------
 
   ;; Builds the sequential bag scatter loop for one owned (table, col) lane.
@@ -191,44 +227,47 @@
         (cg/c-let "off_s" 's64 (cg/c-lit 's64 0))
         (cg/c-let "off_e" 's64 (cg/c-lit 's64 0))
         (cg/c-let "idx" 's64 (cg/c-lit 's64 0))
+        (cg/c-let "g" 'f32 (cg/c-lit 'f32 0.0))
+        (cg/c-let "wt" 'f32 (cg/c-lit 'f32 0.0))
         (cg/c-for "b" 's64 (cg/c-lit 's64 0) v-b (cg/c-lit 's64 1)
           (append
             (stmt-load-off-pair (cg/c-var 'u64 "off_p") v-bi (cg/c-var 'bool "off_i64"))
             (list
               (cg/c-if (range-valid-expr (cg/c-var 's64 "off_s") (cg/c-var 's64 "off_e") v-l)
-                (list
-                  (cg/c-let "g" 'f32
-                    (cg/c-ld 'f32 'global-nc
-                      (ptr-off-s64 v-dout (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-bi v-d) v-col) 2)))
-                  (cg/c-let "bag_len" 's64 (cg/c-binop 's64 'sub (cg/c-var 's64 "off_e") (cg/c-var 's64 "off_s")))
-                  (cg/c-if (cg/c-binop 'bool 'bit-and
-                             (cg/c-var 'bool "is_mean")
-                             (cg/c-cmp 'gt 's64 (cg/c-var 's64 "bag_len") (cg/c-lit 's64 1)))
-                    (list
-                      (cg/c-let "inv_len" 'f32 (cg/c-math 'rcp-rn (cg/c-cast 'f32 's64 (cg/c-var 's64 "bag_len"))))
-                      (cg/c-set "g" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g") (cg/c-var 'f32 "inv_len"))))
-                    nil)
-                  (cg/c-for "p" 's64 (cg/c-var 's64 "off_s") (cg/c-var 's64 "off_e") (cg/c-lit 's64 1)
-                    (append
-                      (stmt-load-idx v-val v-p (cg/c-var 'bool "idx_i64"))
+                (append
+                  (stmt-load-fp "g" 'global-nc v-dout
+                                (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-bi v-d) v-col)
+                                (cg/c-var 'u32 "p0_dt"))
+                  (list
+                    (cg/c-let "bag_len" 's64 (cg/c-binop 's64 'sub (cg/c-var 's64 "off_e") (cg/c-var 's64 "off_s")))
+                    (cg/c-if (cg/c-binop 'bool 'bit-and
+                               (cg/c-var 'bool "is_mean")
+                               (cg/c-cmp 'gt 's64 (cg/c-var 's64 "bag_len") (cg/c-lit 's64 1)))
                       (list
-                        (cg/c-if (idx-in-bounds-expr v-idx v-v)
-                          (list
-                            (cg/c-let "geff" 'f32 (cg/c-var 'f32 "g"))
-                            (cg/c-if (cg/c-var 'bool "has_w")
+                        (cg/c-let "inv_len" 'f32 (cg/c-math 'rcp-rn (cg/c-cast 'f32 's64 (cg/c-var 's64 "bag_len"))))
+                        (cg/c-set "g" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g") (cg/c-var 'f32 "inv_len"))))
+                      nil)
+                    (cg/c-for "p" 's64 (cg/c-var 's64 "off_s") (cg/c-var 's64 "off_e") (cg/c-lit 's64 1)
+                      (append
+                        (stmt-load-idx v-val v-p (cg/c-var 'bool "idx_i64"))
+                        (list
+                          (cg/c-if (idx-in-bounds-expr v-idx v-v)
+                            (append
                               (list
-                                (cg/c-let "wt" 'f32 (cg/c-ld 'f32 'global-nc (ptr-off-s64 v-wgt v-p 2)))
-                                (cg/c-set "geff" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "geff") (cg/c-var 'f32 "wt"))))
-                              nil)
-                            (cg/c-let "dst_a" 'u64
-                              (ptr-off-s64 v-dtbl (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-idx v-d) v-col) 2))
-                            (cg/c-let "cur" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "dst_a")))
-                            (cg/c-st 'global 'f32 (cg/c-var 'u64 "dst_a")
-                              (cg/c-binop 'f32 'add (cg/c-var 'f32 "cur") (cg/c-var 'f32 "geff"))))
-                          nil)))))
+                                (cg/c-let "geff" 'f32 (cg/c-var 'f32 "g"))
+                                (cg/c-if (cg/c-var 'bool "has_w")
+                                  (append
+                                    (stmt-load-fp "wt" 'global-nc v-wgt v-p (cg/c-var 'u32 "w_dt"))
+                                    (list (cg/c-set "geff" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "geff") (cg/c-var 'f32 "wt")))))
+                                  nil)
+                                (cg/c-let "dst_p" 'u64
+                                  (ptr-off-s64 v-dtbl (cg/c-binop 's64 'add (cg/c-binop 's64 'mul v-idx v-d) v-col) 2))
+                                (cg/c-st 'global 'f32 (cg/c-var 'u64 "dst_p")
+                                         (cg/c-binop 'f32 'add (cg/c-ld 'f32 'global (cg/c-var 'u64 "dst_p")) (cg/c-var 'f32 "geff")))))
+                            nil))))))
                 nil)))))))
 
-  ;; Constructs the CabiKernel for deterministic zero-atomic multi-table EmbeddingBag backward.
+  ;; Constructs the CabiKernel for deterministic zero-atomic multi-table EmbeddingBag backward (f32/f16/bf16).
   (def- k-emb-bag-bwd-multi-f32 () -> any
     (let ((dp (cg/c-var 'u64 "dp"))
           (fl (cg/c-var 'u64 "flags"))
@@ -268,7 +307,9 @@
           (cg/c-let "has_w" 'bool (flag-set fl 2))
           (cg/c-let "idx_i64" 'bool (flag-set fl 4))
           (cg/c-let "off_i64" 'bool (flag-set fl 8))
-          ;; Step 1: Coalesced zero-fill of dtable[0..V-1, col] with running byte pointer.
+          (cg/c-let "p0_dt" 'u32 (flag-dt-code fl 4))
+          (cg/c-let "w_dt" 'u32 (flag-dt-code fl 8))
+          ;; Step 1: Coalesced zero-fill of the f32 dtable[0..V-1, col] accumulators.
           (cg/c-let "zp" 'u64 (ptr-off-s64 (cg/c-var 'u64 "dtbl_p") v-col 2))
           (cg/c-let "rstride" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 v-d) (cg/c-lit 'u32 2)))
           (cg/c-for "r" 's64 (cg/c-lit 's64 0) v-v (cg/c-lit 's64 1)

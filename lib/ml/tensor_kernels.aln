@@ -3,6 +3,7 @@
 
 (module ml.tensor_kernels
   (import ml.num :as num)
+  (import ml.bin_codec :as bc)
   (import ml.math_pure :as mp)
   (import ml.shape :as sh)
   (export fill-pvec-loop to-f64 float-dtype-p
@@ -44,16 +45,24 @@
   (def- float-dtype-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
 
-  ;; Non-acyclic float rounding helper so reference kernels never inline f32-round at 35+ call sites.
+  ;; Non-acyclic float rounding helper so reference kernels never inline rounding at 35+ call sites.
   (def- eval-cast-flt-impl ((dt sym) (v f64) (tag str)) -> f64
     (cond
       ((fx< (len tag) 0) (eval-cast-flt-impl dt v tag))
       ((eq dt 'f32) (num/f32-round v))
+      ((eq dt 'bf16) (bc/bits-to-bf16 (bc/bf16-to-bits v)))
+      ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits v)))
       (t v)))
 
-  ;; Rounds a float value to the target dtype (f32 vs f64).
+  ;; Rounds a float value to the target dtype (f16, bf16, f32, or f64).
   (def- eval-cast-flt ((dt sym) (v f64)) -> f64
     (eval-cast-flt-impl dt v ""))
+
+  ;; Narrows each of the first n f32 accumulator values of pv once to half dtype dt (f16 or bf16).
+  (def- eval-round-pvec-loop ((dt sym) (pv any) (i i64) (n i64) (dst any)) -> any
+    (if (fx>= i n)
+      dst
+      (eval-round-pvec-loop dt pv (fx+ i 1) n (pvec-push dst (eval-cast-flt dt (to-f64 (pvec-ref pv i)))))))
 
   ;; Accumulates scale * src[src-off + j] into dst[dst-off + j] for j in [0, d).
   (def- eval-scaled-add-row ((src any) (src-off i64) (dst-off i64) (scale f64) (dt sym) (j i64) (d i64) (dst any)) -> any
@@ -828,7 +837,7 @@
   ;; Node-level pure evaluators for the 15 fused reference ops (dispatched via eval-fused-op-node).
   ;; ---------------------------------------------------------------------------
 
-  ;; Node evaluator for ops/t-embedding-bag.
+  ;; Node evaluator for ops/t-embedding-bag (f16/bf16 accumulate in f32 and narrow once, matching runtime).
   (def- eval-eb-node ((pvs (list any)) (shapes (list (list i64))) (dtypes (list sym)) (attrs any) (_dt sym)) -> any
     (let* ((wpv (if (pairp (cdr (cddr pvs))) (at pvs 3) nil))
            (mode (car attrs)))
@@ -837,11 +846,14 @@
         (let* ((tsh (car shapes)) (v (car tsh)) (d (cadr tsh))
                (bsz (fx- (sh/shape-numel (at shapes 2)) 1))
                (tpv (car pvs)) (vpv (cadr pvs)) (opv (at pvs 2))
-               (init (fill-pvec-loop (fx* bsz d) 0.0 (pvec-empty)))
-               (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag")))
-          (eval-eb-bags-loop tpv vpv opv wpv v 0 bsz d mode (car dtypes) init)))))
+               (dt (car dtypes)) (half-p (or (eq dt 'f16) (eq dt 'bf16)))
+               (n-out (fx* bsz d))
+               (init (fill-pvec-loop n-out 0.0 (pvec-empty)))
+               (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag"))
+               (acc (eval-eb-bags-loop tpv vpv opv wpv v 0 bsz d mode (if half-p 'f32 dt) init)))
+          (if half-p (eval-round-pvec-loop dt acc 0 n-out (pvec-empty)) acc)))))
 
-  ;; Node evaluator for ops/t-embedding-bag-bwd.
+  ;; Node evaluator for ops/t-embedding-bag-bwd (f16/bf16 accumulate in f32 and narrow once, matching runtime).
   (def- eval-eb-bwd-node ((pvs (list any)) (shapes (list (list i64))) (dtypes (list sym)) (attrs any) (_dt sym)) -> any
     (let* ((wpv (if (pairp (cdr (cddr pvs))) (at pvs 3) nil))
            (v (car attrs)) (mode (cadr attrs)))
@@ -849,9 +861,12 @@
         (error "ml-eval-pure: embedding-bag-bwd weighted mode only supports sum")
         (let* ((gsh (car shapes)) (bsz (car gsh)) (d (cadr gsh))
                (gpv (car pvs)) (vpv (cadr pvs)) (opv (at pvs 2))
-               (init (fill-pvec-loop (fx* v d) 0.0 (pvec-empty)))
-               (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag-bwd")))
-          (eval-eb-bwd-bags-loop gpv vpv opv wpv v 0 bsz d mode (car dtypes) init)))))
+               (dt (car dtypes)) (half-p (or (eq dt 'f16) (eq dt 'bf16)))
+               (n-out (fx* v d))
+               (init (fill-pvec-loop n-out 0.0 (pvec-empty)))
+               (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag-bwd"))
+               (acc (eval-eb-bwd-bags-loop gpv vpv opv wpv v 0 bsz d mode (if half-p 'f32 dt) init)))
+          (if half-p (eval-round-pvec-loop dt acc 0 n-out (pvec-empty)) acc)))))
 
   ;; Node evaluator for ops/t-jagged-to-padded.
   (def- eval-j2p-node ((pvs (list any)) (shapes (list (list i64))) (_dts (list sym)) (attrs any) (dt sym)) -> any

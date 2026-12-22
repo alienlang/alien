@@ -14915,7 +14915,7 @@ static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     int64_t vd = 0, bd = 0;
     if (!table || !values || !offsets ||
-        (table->dtype != DT_F32 && table->dtype != DT_F64) ||
+        (table->dtype != DT_F32 && table->dtype != DT_F64 && table->dtype != DT_F16 && table->dtype != DT_BF16) ||
         (values->dtype != DT_I32 && values->dtype != DT_I64) ||
         (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
         (weights && (weights->dtype != table->dtype || weights->numel < values->numel)) ||
@@ -14958,12 +14958,7 @@ static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *
             int64_t s1 = rt_read_idx_elem(offsets, b + 1);
             float *dst = op + b * D;
             for (int64_t k = s0; k < s1; ++k) {
-                int64_t r = rt_read_idx_elem(values, k);
-                if (r < 0 || r >= V) {
-                    rt_free_slot_idx(st, slot); *out_h = 0;
-                    return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag value index out of bounds");
-                }
-                const float *src = tp + r * D;
+                const float *src = tp + rt_read_idx_elem(values, k) * D;
                 int64_t d = 0;
                 if (!wp) {
 #if defined(__AVX512F__)
@@ -14998,6 +14993,29 @@ static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *
                 for (; d < D; ++d) dst[d] *= inv;
             }
         }
+    } else if (table->dtype == DT_F16 || table->dtype == DT_BF16) {
+        const uint16_t *tp = (const uint16_t *)table->host_ptr, *wp = weights ? (const uint16_t *)weights->host_ptr : NULL;
+        uint16_t *op = (uint16_t *)out->host_ptr;
+        bool bf = (table->dtype == DT_BF16);
+        float sbuf[256], *acc = (D <= 256) ? sbuf : (float *)malloc((size_t)D * sizeof(float));
+        if (!acc) { rt_free_slot_idx(st, slot); *out_h = 0; return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "oom"); }
+        for (int64_t b = 0; b < B; ++b) {
+            int64_t s0 = rt_read_idx_elem(offsets, b), s1 = rt_read_idx_elem(offsets, b + 1);
+            if (s0 == s1) continue;
+            memset(acc, 0, (size_t)D * sizeof(float));
+            for (int64_t k = s0; k < s1; ++k) {
+                const uint16_t *src = tp + rt_read_idx_elem(values, k) * D;
+                float w = wp ? (bf ? rt_bf16_to_f32(wp[k]) : rt_f16_to_f32(wp[k])) : 1.0f;
+                for (int64_t d = 0; d < D; ++d) {
+                    float v = bf ? rt_bf16_to_f32(src[d]) : rt_f16_to_f32(src[d]);
+                    acc[d] += wp ? (v * w) : v;
+                }
+            }
+            if (mode == 1 && (s1 - s0) > 1) { float inv = 1.0f / (float)(s1 - s0); for (int64_t d = 0; d < D; ++d) acc[d] *= inv; }
+            uint16_t *dst = op + b * D;
+            for (int64_t d = 0; d < D; ++d) dst[d] = bf ? rt_f32_to_bf16(acc[d]) : rt_f32_to_f16(acc[d]);
+        }
+        if (acc != sbuf) free(acc);
     } else {
         const double *tp = (const double *)table->host_ptr;
         const double *wp = weights ? (const double *)weights->host_ptr : NULL;
@@ -15007,12 +15025,7 @@ static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *
             int64_t s1 = rt_read_idx_elem(offsets, b + 1);
             double *dst = op + b * D;
             for (int64_t k = s0; k < s1; ++k) {
-                int64_t r = rt_read_idx_elem(values, k);
-                if (r < 0 || r >= V) {
-                    rt_free_slot_idx(st, slot); *out_h = 0;
-                    return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag value index out of bounds");
-                }
-                const double *src = tp + r * D;
+                const double *src = tp + rt_read_idx_elem(values, k) * D;
                 if (!wp) {
                     for (int64_t d = 0; d < D; ++d) dst[d] += src[d];
                 } else {
