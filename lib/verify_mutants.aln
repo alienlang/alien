@@ -996,7 +996,7 @@
   ;; Per-error-block poison (linter/unused) preventing that block or span from counting as a kill.
   (def- err-block-poison-patterns () -> (list str)
     (list "error(linter." "[linter." "note: linter." "this linter can be disabled"
-          "unusedvariables" "unused" "is not explicitly referenced"))
+          "unusedvariables" "unused_variables" "unused " "is unused" "is not explicitly referenced"))
   ;; True iff lowercased line lo carries an `unknown identifier` diagnostic (Sol H1/Opus M1).
   (def- line-unknown-ident? ((lo str)) -> bool
     (or (s/contains lo "unknown identifier") (s/contains lo "error(lean.unknownidentifier)")))
