@@ -1876,6 +1876,7 @@
       (list "m39_plan_optim_prof_test" "tests/ml/m39_plan_optim_prof_test.aln" "xa-cli-main" "M39_PLAN_OPTIM_PROF_PASS")
       (list "m39_plan_sparse_multi_test" "tests/ml/m39_plan_sparse_multi_test.aln" "main" "ALL GATES PASSED")
       (list "m39_plan_swish_ln_test" "tests/ml/m39_plan_swish_ln_test.aln" "main" "ALL m39_plan_swish_ln_test CHECKS PASSED!")
+      (list "m39_plan_ln_warp_row_test" "tests/ml/m39_plan_ln_warp_row_test.aln" "main" "ALL m39_plan_ln_warp_row_test CHECKS PASSED!")
       (list "m40_cuda_moe_gate_dispatch_test" "tests/ml/m40_cuda_moe_gate_dispatch_test.aln" "xa-cli-main" "M40_CUDA_MOE_GATE_DISPATCH_CPU_PASS")
       (list "m41_cuda_fused_flash_decode_test" "tests/ml/m41_cuda_fused_flash_decode_test.aln" "xa-cli-main" "M41_CUDA_FUSED_FLASH_DECODE_CPU_PASS")
       (list "m42_pr1_cuda_ops_test" "tests/ml/m42_pr1_cuda_ops_test.aln" "xa-cli-main" "M42_PR1_CUDA_OPS_CPU_PASS")

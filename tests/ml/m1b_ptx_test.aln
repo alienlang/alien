@@ -13,6 +13,8 @@
 (import ml.simt_sim :as sim)
 (import ml.kernels :as kern)
 (import ml.ptx_emit :as pe)
+(import ml.ptx_emit_sm80 :as sm80)
+(import ptx_emit_sm90a :as sm90a)
 (import ml.ptx_interp :as pi)
 
 ;; ---------------------------------------------------------------------------
@@ -1191,7 +1193,19 @@
     (assert-eq "direct PTX ordered setp.ne.f32(NaN, 1.0) -> false (0)" 0 (sim/buf-i32-ref ne-b 0))
     (assert-eq "Alien-S-GPU (!= nan 1.0) -> true (1)" 1 (sim/buf-i32-ref alien-b 0))))
 
-;; Verify ptx-emit rejects identifier collisions and unsupported non-32-bit shfl / f64 exp2-approx.
+;; Count non-overlapping occurrences of needle in haystack starting from index from.
+(def count-substr-loop (haystack needle from acc)
+  (let ((i (string-find haystack needle from)))
+    (if (fx< i 0) acc (count-substr-loop haystack needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Assert haystack does not contain needle.
+(def assert-not-contains (name haystack needle)
+  (if (and (stringp haystack) (not (strx/contains haystack needle)))
+    t
+    (error (cat "ASSERTION FAILED in " name ": unexpected substring \"" needle "\" found"))))
+
+;; Verify ptx-emit rejects identifier collisions, non-shuffleable bool shfl, and f64 exp2-approx, while 64-bit
+;; f64 / i64 shuffles lower to two exact 32-bit shfl.sync halves.
 (def test-ptx-emit-rejections ()
   (let* ((k-dup (ir/make-girkernel "test-dup-san"
                   (list (ir/make-girparam "a-b" 'scalar 'i32)
@@ -1212,6 +1226,12 @@
                        nil 32 1 1 nil nil t
                        (list (ir/s-let "y" 'i64
                                (ir/e-shfl-xor 'i64 (ir/e-lit 'i64 (cons 1 0)) (ir/e-lit 'i32 1))))))
+         (k-shfl-bool (ir/make-girkernel "test-shfl-bool"
+                        nil 32 1 1 nil nil t
+                        (list (ir/s-let "y" 'bool
+                                (ir/e-shfl-xor 'bool (ir/e-lit 'bool 1) (ir/e-lit 'i32 1))))))
+         (p-f64 (pe/emit-ptx k-shfl-f64 'sm_80))
+         (p-i64 (pe/emit-ptx k-shfl-i64 'sm_80))
          (k-exp2-f64 (ir/make-girkernel "test-exp2-f64"
                        nil 1 1 1 nil nil t
                        (list (ir/s-let "y" 'f64
@@ -1219,9 +1239,167 @@
     (assert-err "emit rejects duplicate sanitized params a-b / a_b" (pe/emit-ptx k-dup 'sm_80))
     (assert-err "emit rejects slice x + scalar x_ptr collision" (pe/emit-ptx k-ptr 'sm_80))
     (assert-err "emit rejects _err_flag param in checked kernel" (pe/emit-ptx k-err 'sm_80))
-    (assert-err "emit rejects non-32-bit f64 shfl-down" (pe/emit-ptx k-shfl-f64 'sm_80))
-    (assert-err "emit rejects non-32-bit i64 shfl-xor" (pe/emit-ptx k-shfl-i64 'sm_80))
+    (assert-ok "emit lowers f64 shfl-down" p-f64)
+    (assert-contains "f64 shfl-down splits into b32 halves" (cdr p-f64) "mov.b64 {")
+    (assert-eq "f64 shfl-down emits 2 shfl.sync.down.b32 (lo+hi halves)" 2
+      (count-substr-loop (cdr p-f64) "shfl.sync.down.b32" 0 0))
+    (assert-ok "emit lowers i64 shfl-xor" p-i64)
+    (assert-eq "i64 shfl-xor emits 2 shfl.sync.bfly.b32 (lo+hi halves)" 2
+      (count-substr-loop (cdr p-i64) "shfl.sync.bfly.b32" 0 0))
+    (assert-contains "i64 shfl-xor rejoins halves" (cdr p-i64) "mov.b64 %rd")
+    (assert-err "emit rejects bool shfl-xor" (pe/emit-ptx k-shfl-bool 'sm_80))
     (assert-err "emit rejects f64 exp2-approx" (pe/emit-ptx k-exp2-f64 'sm_80))))
+
+;; Generate 32 distinct f64 values with non-trivial low and high 32-bit halves.
+(def gen-f64-32 (i acc)
+  (if (fx< i 0) acc
+    (let ((v (f64+ 3.141592653589793 (f64* (f64 (fx- i 15)) 0.1234567890123456))))
+      (gen-f64-32 (fx- i 1) (cons v acc)))))
+
+;; Generate 32 distinct 64-bit U64 pairs with non-zero low and high 32-bit limbs (including negatives for i64).
+(def gen-u64-32 (i signed-p acc)
+  (if (fx< i 0) acc
+    (let* ((lo (num/u32-mask (fx+ 268435457 (fx* i 17))))
+           (hi (num/u32-mask (if (and signed-p (fx= (fxand i 1) 1)) (fx- 4294967295 (fx* i 13)) (fx+ 536870913 (fx* i 19))))))
+      (gen-u64-32 (fx- i 1) signed-p (cons (num/u64-make lo hi) acc)))))
+
+;; Verify 64-bit shuffles (f64/i64/u64) and dynamic i32 offset/mask coercion across legacy, sm_80, and sm_90a,
+;; plus bit-for-bit ptx_interp == simt_sim execution parity on legacy and sm_80 PTX.
+(def test-shfl64-and-dyn-i32 ()
+  (let* ((k-f64 (parse-and-verify "shfl64-f64"
+                  '(def-kernel test-shfl64-f64
+                     ((inp (slice f64 global)) (out (slice f64 global mut)) (delta i32))
+                     (:block (32 1 1))
+                     (let* ((idx i64 (cast i64 (tid-x)))
+                            (v f64 (at inp idx))
+                            (a f64 (warp-shfl-down v delta))
+                            (b f64 (warp-shfl-xor a 1)))
+                       (put! out idx b)))))
+         (k-i64 (parse-and-verify "shfl64-i64"
+                  '(def-kernel test-shfl64-i64
+                     ((inp (slice i64 global)) (out (slice i64 global mut)) (delta i32))
+                     (:block (32 1 1))
+                     (let* ((idx i64 (cast i64 (tid-x)))
+                            (v i64 (at inp idx))
+                            (a i64 (warp-shfl-xor v delta))
+                            (b i64 (warp-shfl-down a 3)))
+                       (put! out idx b)))))
+         (k-u64 (parse-and-verify "shfl64-u64"
+                  '(def-kernel test-shfl64-u64
+                     ((inp (slice u64 global)) (out (slice u64 global mut)) (delta i32))
+                     (:block (32 1 1))
+                     (let* ((idx i64 (cast i64 (tid-x)))
+                            (v u64 (at inp idx))
+                            (a u64 (warp-shfl-down v delta))
+                            (b u64 (warp-shfl-xor a 4)))
+                       (put! out idx b)))))
+         ;; Low-level e-shfl-sync with negative i32 literal mask (-1 -> 4294967295) and dynamic i32 offset & clamp.
+         (k-sync-dyn (ir/make-girkernel "test_shfl_sync_dyn_i32"
+                       (list (ir/make-girparam "inp" 'slice-ro 'i32)
+                             (ir/make-girparam "out" 'slice-mut 'i32)
+                             (ir/make-girparam "delta" 'scalar 'i32)
+                             (ir/make-girparam "clmp" 'scalar 'i32))
+                       32 1 1 nil nil nil
+                       (list (ir/s-let "idx" 'i64 (ir/e-cast 'i64 'i32 (ir/e-coord 'tid-x)))
+                             (ir/s-let "v" 'i32 (ir/e-load-global 'i32 "inp" (ir/e-var 'i64 "idx")))
+                             (ir/s-let "r" 'i32 (ir/e-shfl-sync 'i32 'bfly (ir/e-lit 'i32 -1)
+                                                  (ir/e-var 'i32 "v") (ir/e-var 'i32 "delta") (ir/e-var 'i32 "clmp")))
+                             (ir/s-store-global "out" 'i32 (ir/e-var 'i64 "idx") (ir/e-var 'i32 "r")))))
+         (k-f64-u (ir/girkernel-with-checked k-f64 nil))
+         (k-i64-u (ir/girkernel-with-checked k-i64 nil))
+         (k-u64-u (ir/girkernel-with-checked k-u64 nil))
+         (p-f64-leg (emit-and-check-ptx "shfl64-f64-leg" k-f64 'sm_80))
+         (p-i64-leg (emit-and-check-ptx "shfl64-i64-leg" k-i64 'sm_80))
+         (p-u64-leg (emit-and-check-ptx "shfl64-u64-leg" k-u64 'sm_80))
+         (p-f64-80 (assert-ok "shfl64-f64 sm80" (sm80/emit-ptx-sm80-module k-f64-u 'sm_80 t)))
+         (p-i64-80 (assert-ok "shfl64-i64 sm80" (sm80/emit-ptx-sm80-module k-i64-u 'sm_80 t)))
+         (p-u64-80 (assert-ok "shfl64-u64 sm80" (sm80/emit-ptx-sm80-module k-u64-u 'sm_80 t)))
+         (p-f64-90a (assert-ok "shfl64-f64 sm90a" (sm90a/emit-ptx-sm90a-module k-f64-u 'sm_90a t)))
+         (p-i64-90a (assert-ok "shfl64-i64 sm90a" (sm90a/emit-ptx-sm90a-module k-i64-u 'sm_90a t)))
+         (p-u64-90a (assert-ok "shfl64-u64 sm90a" (sm90a/emit-ptx-sm90a-module k-u64-u 'sm_90a t)))
+         (p-sync-80 (assert-ok "shfl-sync-dyn sm80" (sm80/emit-ptx-sm80-module k-sync-dyn 'sm_80 t)))
+         (p-sync-90a (assert-ok "shfl-sync-dyn sm90a" (sm90a/emit-ptx-sm90a-module k-sync-dyn 'sm_90a t)))
+         (f64-vals (gen-f64-32 31 nil))
+         (i64-vals (gen-u64-32 31 t nil))
+         (u64-vals (gen-u64-32 31 nil nil))
+         (f64-args (list (sim/sim-arg-slice 'f64 (sim/make-simbuf -1 'f64 (list-to-pvec f64-vals (pvec-empty))))
+                         (sim/sim-arg-slice 'f64 (buf-f64-make 32 0.0))
+                         (sim/sim-arg-scalar 'i32 5)))
+         (i64-args (list (sim/sim-arg-slice 'i64 (sim/make-simbuf -1 'i64 (list-to-pvec i64-vals (pvec-empty))))
+                         (sim/sim-arg-slice 'i64 (sim/make-simbuf -1 'i64 (pvec-fill-n 32 (num/u64-make 0 0) (pvec-empty))))
+                         (sim/sim-arg-scalar 'i32 16)))
+         (u64-args (list (sim/sim-arg-slice 'u64 (sim/make-simbuf -1 'u64 (list-to-pvec u64-vals (pvec-empty))))
+                         (sim/sim-arg-slice 'u64 (buf-u64-make 32 (num/u64-make 0 0)))
+                         (sim/sim-arg-scalar 'i32 7))))
+    ;; Parse all sm80 / sm90a outputs cleanly and verify 64-bit half-splitting + cvt.u32.s32 coercion.
+    (assert-ok "parse shfl64-f64 sm80" (pi/ptx-parse p-f64-80))
+    (assert-ok "parse shfl64-i64 sm80" (pi/ptx-parse p-i64-80))
+    (assert-ok "parse shfl64-u64 sm80" (pi/ptx-parse p-u64-80))
+    (assert-ok "parse shfl64-f64 sm90a" (pi/ptx-parse p-f64-90a))
+    (assert-ok "parse shfl64-i64 sm90a" (pi/ptx-parse p-i64-90a))
+    (assert-ok "parse shfl64-u64 sm90a" (pi/ptx-parse p-u64-90a))
+    (assert-ok "parse shfl-sync-dyn sm80" (pi/ptx-parse p-sync-80))
+    (assert-ok "parse shfl-sync-dyn sm90a" (pi/ptx-parse p-sync-90a))
+    (assert-contains "sm90a f64 shfl splits with mov.b64" p-f64-90a "mov.b64 {")
+    (assert-not-contains "sm90a f64 shfl never moves %fd into .b32" p-f64-90a "mov.b32 %rb")
+    (assert-not-contains "sm90a i64 shfl never moves %rd into .b32" p-i64-90a "mov.b32 %rb")
+    (assert-not-contains "sm90a u64 shfl never moves %rdu into .b32" p-u64-90a "mov.b32 %rb")
+    (assert-eq "sm90a f64 shfl emits 2 down + 2 bfly = 4 shfl.sync" 4
+      (count-substr-loop p-f64-90a "shfl.sync." 0 0))
+    (assert-eq "sm90a i64 shfl emits 4 shfl.sync" 4 (count-substr-loop p-i64-90a "shfl.sync." 0 0))
+    (assert-eq "sm90a u64 shfl emits 4 shfl.sync" 4 (count-substr-loop p-u64-90a "shfl.sync." 0 0))
+    (assert-contains "sm80 f64 dynamic i32 offset emits cvt.u32.s32" p-f64-80 "cvt.u32.s32")
+    (assert-contains "sm90a f64 dynamic i32 offset emits cvt.u32.s32" p-f64-90a "cvt.u32.s32")
+    (assert-contains "sm80 e-shfl-sync dynamic i32 emits cvt.u32.s32" p-sync-80 "cvt.u32.s32")
+    (assert-contains "sm90a e-shfl-sync dynamic i32 emits cvt.u32.s32" p-sync-90a "cvt.u32.s32")
+    (assert-contains "sm80 e-shfl-sync masks -1 i32 literal to 4294967295" p-sync-80 "4294967295")
+    (assert-contains "sm90a e-shfl-sync masks -1 i32 literal to 4294967295" p-sync-90a "4294967295")
+    ;; Bit-for-bit ptx_interp == simt_sim execution parity for f64, i64, u64 on BOTH legacy and sm_80 PTX.
+    (run-parity-f64 "shfl64-f64 legacy" k-f64 p-f64-leg (list 1 1 1) f64-args "out" 0 50000)
+    (run-parity-f64 "shfl64-f64 sm80" k-f64 p-f64-80 (list 1 1 1) f64-args "out" 0 50000)
+    (run-parity-i64 "shfl64-i64 legacy" k-i64 p-i64-leg (list 1 1 1) i64-args "out" 0 50000)
+    (run-parity-i64 "shfl64-i64 sm80" k-i64 p-i64-80 (list 1 1 1) i64-args "out" 0 50000)
+    (run-parity-u64 "shfl64-u64 legacy" k-u64 p-u64-leg (list 1 1 1) u64-args "out" 0 50000)
+    (run-parity-u64 "shfl64-u64 sm80" k-u64 p-u64-80 (list 1 1 1) u64-args "out" 0 50000)
+    ;; Also run ptx_interp directly on sm90a f64/i64/u64 PTX against simt_sim!
+    (run-parity-f64 "shfl64-f64 sm90a" k-f64 p-f64-90a (list 1 1 1) f64-args "out" 0 50000)
+    (run-parity-i64 "shfl64-i64 sm90a" k-i64 p-i64-90a (list 1 1 1) i64-args "out" 0 50000)
+    (run-parity-u64 "shfl64-u64 sm90a" k-u64 p-u64-90a (list 1 1 1) u64-args "out" 0 50000)
+    t))
+
+;; Verify mov.b64 brace pack/unpack through an .f64 register preserves arbitrary NaN payloads verbatim
+;; (never canonicalizing 0x7ff8deadbeef1234 -> 0x7ff8000000000000).
+(def test-mov-b64-nan-payload ()
+  (let* ((ptx (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                   ".visible .entry test_mov_b64_nan_payload(\n"
+                   "    .param .u64 p_out_ptr,\n"
+                   "    .param .u64 p_out_len\n"
+                   ")\n.maxntid 1, 1, 1\n{\n"
+                   "    .reg .u64 %rdu<4>;\n"
+                   "    .reg .b32 %b<4>;\n"
+                   "    .reg .f64 %fd<2>;\n"
+                   "    ld.param.u64 %rdu0, [p_out_ptr];\n"
+                   "    cvta.to.global.u64 %rdu1, %rdu0;\n"
+                   "    mov.b32 %b0, 0xbeef1234;\n"
+                   "    mov.b32 %b1, 0x7ff8dead;\n"
+                   "    mov.b64 %fd0, {%b0, %b1};\n"
+                   "    mov.b64 {%b2, %b3}, %fd0;\n"
+                   "    mov.b64 %rdu2, {%b2, %b3};\n"
+                   "    st.global.u64 [%rdu1], %rdu2;\n"
+                   "    add.u64 %rdu3, %rdu1, 8;\n"
+                   "    mov.b32 %b0, 0xbabe5678;\n"
+                   "    mov.b32 %b1, 0xfff0cafe;\n"
+                   "    mov.b64 %fd1, {%b0, %b1};\n"
+                   "    st.global.f64 [%rdu3], %fd1;\n"
+                   "    ret;\n}\n"))
+         (res (assert-ok "mov.b64 NaN payload roundtrip"
+                (pi/ptx-launch ptx (list 1 1 1) (list 1 1 1)
+                  (list (sim/sim-arg-slice 'u64 (buf-u64-make 2 (num/u64-make 0 0)))) 10000)))
+         (out-b (get-out-buf "mov.b64 NaN payload roundtrip" (cadr res) "out")))
+    (assert-eq "mov.b64 brace pack/unpack via .f64 preserves 0x7ff8deadbeef1234"
+      (num/u64-make 3203338804 2147016365) (buf-u64-ref out-b 0))
+    (assert-eq "mov.b64 brace pack + st.global.f64 preserves 0xfff0cafebabe5678"
+      (num/u64-make 3133036152 4293970686) (buf-u64-ref out-b 1))))
 
 ;; Verify negative ptx-parse tests reject malformed PTX syntax, duplicate decls, bad predicates, and >64-bit literals.
 (def test-ptx-parse-negative ()
@@ -1294,6 +1472,22 @@
          (p-maxntid (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
                          ".visible .entry k_maxntid()\n.maxntid 16, 1, 1\n{\n"
                          "    ret;\n}\n"))
+         (p-mov64-u16 (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                           ".visible .entry k_m64_u16()\n.maxntid 1, 1, 1\n{\n"
+                           "    .reg .u16 %h0;\n    .reg .u16 %h1;\n    .reg .u64 %rd0;\n"
+                           "    mov.b64 {%h0, %h1}, %rd0;\n    ret;\n}\n"))
+         (p-mov64-both (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                            ".visible .entry k_m64_both()\n.maxntid 1, 1, 1\n{\n"
+                            "    .reg .b32 %b0;\n    .reg .b32 %b1;\n"
+                            "    mov.b64 {%b0, %b1}, {%b0, %b1};\n    ret;\n}\n"))
+         (p-mov64-dst32 (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                             ".visible .entry k_m64_d32()\n.maxntid 1, 1, 1\n{\n"
+                             "    .reg .b32 %b0;\n    .reg .b32 %b1;\n    .reg .s32 %r0;\n"
+                             "    mov.b64 %r0, {%b0, %b1};\n    ret;\n}\n"))
+         (p-mov64-arity (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                             ".visible .entry k_m64_ar()\n.maxntid 1, 1, 1\n{\n"
+                             "    .reg .b32 %b0;\n    .reg .u64 %rd0;\n"
+                             "    mov.b64 {%b0}, %rd0;\n    ret;\n}\n"))
          (x-f32-args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))))
          (x-i32-args (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 4 0)))))
     (assert-err "ptx-interp rejects barrier divergence"
@@ -1309,13 +1503,23 @@
     (assert-err "ptx-interp rejects zero block dim"
       (pi/ptx-launch p-maxntid (list 1 1 1) (list 0 1 1) nil 10000))
     (assert-err "ptx-interp rejects block dims exceeding .maxntid"
-      (pi/ptx-launch p-maxntid (list 1 1 1) (list 32 1 1) nil 10000))))
+      (pi/ptx-launch p-maxntid (list 1 1 1) (list 32 1 1) nil 10000))
+    (assert-err "ptx-interp rejects mov.b64 brace with 16-bit regs"
+      (pi/ptx-launch p-mov64-u16 (list 1 1 1) (list 1 1 1) nil 10000))
+    (assert-err "ptx-interp rejects mov.b64 with two brace operands"
+      (pi/ptx-launch p-mov64-both (list 1 1 1) (list 1 1 1) nil 10000))
+    (assert-err "ptx-interp rejects mov.b64 brace pack into 32-bit reg"
+      (pi/ptx-launch p-mov64-dst32 (list 1 1 1) (list 1 1 1) nil 10000))
+    (assert-err "ptx-interp rejects mov.b64 1-register brace unpack"
+      (pi/ptx-launch p-mov64-arity (list 1 1 1) (list 1 1 1) nil 10000))))
 
 ;; Run all PTX hardware-conformance, emit rejection, and negative parse/interp regression tests.
 (def test-audit-regressions ()
   (test-isa-shift-saturation-vs-alien-mask)
   (test-isa-ordered-setp-ne-nan)
   (test-ptx-emit-rejections)
+  (test-shfl64-and-dyn-i32)
+  (test-mov-b64-nan-payload)
   (test-ptx-parse-negative)
   (test-ptx-interp-negative))
 
