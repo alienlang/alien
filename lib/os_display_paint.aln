@@ -812,21 +812,6 @@
                ((r4 !u8-vec) (cond ((fx= (fxand diff 2) 0) r3) ((fx= (fxand p0 2) 0) (u8-vec-set-u32 r3 (fx+ off 16) le-bg)) (t (u8-vec-set-u32 r3 (fx+ off 16) le-fg)))))
           (cond ((fx= (fxand diff 1) 0) r4) ((fx= (fxand p0 1) 0) (u8-vec-set-u32 r4 (fx+ off 20) le-bg)) (t (u8-vec-set-u32 r4 (fx+ off 20) le-fg)))))))
 
-  ;; Fast row-0 unclipped glyph writer (`sh = 35`) onto a clean background span: writes only set fg pixels (`p0 != 0`).
-  (def- draw-row0-str! ((row !u8-vec) (base4 i64) (s str) (i i64) (le-fg i64)) -> !u8-vec
-    (if (or (fx< i 0) (fx>= i (len s)))
-      row
-      (let ((p0 (fxshr (vec-ref (glyph-bits-tbl) (byte s i)) 35)))
-        (if (fx= p0 0)
-          (draw-row0-str! row base4 s (fx+ i 1) le-fg)
-          (let* ((off (fx+ base4 (fxshl i 5)))
-                 ((r1 !u8-vec) (if (fx= (fxand p0 16) 0) row (u8-vec-set-u32 row off le-fg)))
-                 ((r2 !u8-vec) (if (fx= (fxand p0 8) 0) r1 (u8-vec-set-u32 r1 (fx+ off 4) le-fg)))
-                 ((r3 !u8-vec) (if (fx= (fxand p0 4) 0) r2 (u8-vec-set-u32 r2 (fx+ off 8) le-fg)))
-                 ((r4 !u8-vec) (if (fx= (fxand p0 2) 0) r3 (u8-vec-set-u32 r3 (fx+ off 12) le-fg)))
-                 ((r5 !u8-vec) (if (fx= (fxand p0 1) 0) r4 (u8-vec-set-u32 r4 (fx+ off 16) le-fg))))
-            (draw-row0-str! r5 base4 s (fx+ i 1) le-fg))))))
-
   ;; Delta-skipping `u8-vec-set-u32` overwriter for n-full unclipped chars (used on clipped fallback spans).
   (def- draw-row-ow-full! ((row !u8-vec) (base i64) (s str) (i i64) (n-full i64) (sc i64)) -> !u8-vec
     (if (fx>= i n-full)
@@ -835,7 +820,7 @@
         (draw-row-ow-full! r1 base s (fx+ i 1) n-full sc))))
 
   ;; 5-arg delta-skipping unclipped glyph-row writer taking `base4 = base + 4` and `(len s)` as loop bound:
-  ;; skips spaces and unchanged glyph rows (`diff == 0`) and writes only changed pixels with zero select spills.
+  ;; skips spaces and unchanged glyph rows (`diff == 0`) and writes only changed pixels without nested select spills.
   (def- draw-row-ow-str! ((row !u8-vec) (base4 i64) (s str) (i i64) (sc i64)) -> !u8-vec
     (if (or (fx< i 0) (fx>= i (len s)))
       row
@@ -1087,14 +1072,6 @@
                ((fx= y 28)
                 (let (((wa !u8-vec) (u8-vec-copy work 64 work 0 32)))
                   (fill-span-rgb24! wa clk-off (fxshl (len clk-s) 5) (fxand clk-c 16777215))))
-               ((fx= y 12)
-                (let* (((wa !u8-vec) (write-glyph-ow-1! work 64 499893454368 (fxor btn-c (fxshl 35 48)))))
-                  (draw-row0-str! wa (fx+ clk-off 4) clk-s 0 (fxor (fxand (fxshr clk-c 24) 16777215) 4278190080))))
-               ((fx= y 21)
-                (let* (((wa !u8-vec) (draw-row0-str! work (fx+ r1-off 4) r2-s 0 (fxor (fxand (fxshr r2-c 24) 16777215) 4278190080))))
-                  (if (fx< s0-off 0)
-                    wa
-                    (draw-row0-str! wa (fx+ s0-off 20) s0-own 0 (fxor (fxand (fxshr s0-c2 24) 16777215) 4278190080)))))
                ((fx= (fxand y 1) 0)
                 (let* ((sh48 (fxshl (fx* 5 (fx- 7 (fxshr (fx- y 12) 1))) 48))
                        ((wa !u8-vec) (write-glyph-ow-1! work 64 499893454368 (fxor btn-c sh48))))
@@ -1118,44 +1095,29 @@
                               r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
                               s0-off s0-gbits s0-tag s0-c1 s0-own s0-c2)))))
 
-  ;; Flat zero-struct fast path for 0/1-active-slot unclipped strips: verifies 2x-doubled rows `3..10` (using
-  ;; `draw-row0-str!` on row 3), then hands off to `verify-fast-mid` (`11..28`) and `verify-fast-m2` (`29..36`).
+  ;; Flat zero-struct fast path for 0/1-active-slot unclipped strips: verifies 2x-doubled rows `3..10`,
+  ;; then hands off to `verify-fast-mid` (`11..28`) and `verify-fast-m2` (`29..36`).
   (def- verify-fast-01-rows ((work !u8-vec) (fb-px u8-vec) (rb i64) (off i64) (y i64)
                              (r1-off i64) (r1-s str) (r1-c i64) (r2-s str) (r2-c i64)
                              (clk-off i64) (clk-s str) (clk-c i64) (btn-c i64)
                              (s0-off i64) (s0-gbits i64) (s0-tag str) (s0-c1 i64) (s0-own str) (s0-c2 i64)) -> bool
-    (cond
-      ((fx> y 9)
-       (verify-fast-mid work fb-px rb off 11
-                        r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                        s0-off s0-gbits s0-tag s0-c1 s0-own s0-c2))
-      ((fx= y 3)
-       (let* (((w1 !u8-vec) (draw-row0-str! work (fx+ r1-off 4) r1-s 0 (fxor (fxand (fxshr r1-c 24) 16777215) 4278190080)))
-              ((w2 !u8-vec)
-               (if (fx< s0-off 0)
-                 w1
-                 (let* ((sc1 (fxor s0-c1 (fxshl 35 48)))
-                        ((wb !u8-vec) (write-glyph-ow-1! w1 (fx+ s0-off 16) s0-gbits sc1)))
-                   (draw-row0-str! wb (fx+ s0-off 84) s0-tag 0 (fxor (fxand (fxshr s0-c1 24) 16777215) 4278190080))))))
-         (and (u8-vec-eq-range fb-px off w2 0 rb)
-              (u8-vec-eq-range fb-px (fx+ off rb) w2 0 rb)
-              (verify-fast-01-rows w2 fb-px rb (fx+ off (fxshl rb 1)) 5
-                                   r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                                   s0-off s0-gbits s0-tag s0-c1 s0-own s0-c2))))
-      (t
-       (let* ((sh48 (fxshl (fx* 5 (fx- 7 (fxshr (fx- y 3) 1))) 48))
-              ((w1 !u8-vec) (draw-row-ow-str! work (fx+ r1-off 4) r1-s 0 (fxor r1-c sh48)))
-              ((w2 !u8-vec)
-               (if (fx< s0-off 0)
-                 w1
-                 (let* ((sc1 (fxor s0-c1 sh48))
-                        ((wb !u8-vec) (write-glyph-ow-1! w1 (fx+ s0-off 16) s0-gbits sc1)))
-                   (draw-row-ow-str! wb (fx+ s0-off 84) s0-tag 0 sc1)))))
-         (and (u8-vec-eq-range fb-px off w2 0 rb)
-              (u8-vec-eq-range fb-px (fx+ off rb) w2 0 rb)
-              (verify-fast-01-rows w2 fb-px rb (fx+ off (fxshl rb 1)) (fx+ y 2)
-                                   r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                                   s0-off s0-gbits s0-tag s0-c1 s0-own s0-c2))))))
+    (if (fx> y 9)
+      (verify-fast-mid work fb-px rb off 11
+                       r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
+                       s0-off s0-gbits s0-tag s0-c1 s0-own s0-c2)
+      (let* ((sh48 (fxshl (fx* 5 (fx- 7 (fxshr (fx- y 3) 1))) 48))
+             ((w1 !u8-vec) (draw-row-ow-str! work (fx+ r1-off 4) r1-s 0 (fxor r1-c sh48)))
+             ((w2 !u8-vec)
+              (if (fx< s0-off 0)
+                w1
+                (let* ((sc1 (fxor s0-c1 sh48))
+                       ((wb !u8-vec) (write-glyph-ow-1! w1 (fx+ s0-off 16) s0-gbits sc1)))
+                  (draw-row-ow-str! wb (fx+ s0-off 84) s0-tag 0 sc1)))))
+        (and (u8-vec-eq-range fb-px off w2 0 rb)
+             (u8-vec-eq-range fb-px (fx+ off rb) w2 0 rb)
+             (verify-fast-01-rows w2 fb-px rb (fx+ off (fxshl rb 1)) (fx+ y 2)
+                                  r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
+                                  s0-off s0-gbits s0-tag s0-c1 s0-own s0-c2)))))
 
   ;; Verify trailing pure body rows `[off, end-off)` against L1-resident `work`, then run the flat 0/1-slot fast path.
   (def- verify-fast-01-entry ((work !u8-vec) (fb-px u8-vec) (rb i64) (off i64) (end-off i64)
