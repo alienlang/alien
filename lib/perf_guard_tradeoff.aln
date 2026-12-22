@@ -172,6 +172,9 @@
   ;; True when JSON object `m` has only non-negative integer (`fixnump`) values.
   (def- all-int-map-p ((m any) (nonneg bool)) -> bool (if (not (mapp m)) nil
       (map-fold (lambda ((ok bool) (_k str) (v any)) -> bool (and ok (fixnump v) (or (not nonneg) (fx>= v 0)))) t m)))
+  ;; True when JSON object `m` has only exact non-negative safe integers (`fixnump`, `0 <= v <= 9007199254740991`), rejecting JSON floats like `4096.0`.
+  (def- all-safe-nonneg-int-map-p ((m any)) -> bool (if (not (mapp m)) nil
+      (map-fold (lambda ((ok bool) (_k str) (v any)) -> bool (and ok (fixnump v) (fx>= v 0) (fx<= v 9007199254740991))) t m)))
   ;; True when JSON object `m` has every required key in `ks` as a non-negative integer (`fixnump`).
   (def- has-int-keys-p ((m any) (ks (list str)) (nonneg bool)) -> bool (cond ((null ks) t)
           ((not (and (has m (car ks)) (fixnump (get m (car ks))) (or (not nonneg) (fx>= (get m (car ks)) 0)))) nil) (t (has-int-keys-p m (cdr ks) nonneg))))
@@ -205,7 +208,7 @@
                         (valid-profile-obj-p pr "fast-dev") (valid-profile-obj-p pr "footprint"))
                  e4 (cons "tradeoff.json: missing or malformed canonical profiles" e4)))
            (cl (if (and (has p "classification") (mapp (get p "classification"))) (get p "classification") nil))
-           (e6 (if (and (mapp cl) (has cl "rule2a_abs_limits") (all-num-map-p (get cl "rule2a_abs_limits") t)
+           (e6 (if (and (mapp cl) (has cl "rule2a_abs_limits") (all-safe-nonneg-int-map-p (get cl "rule2a_abs_limits"))
                         (has cl "rule2b_exact") (vecp (get cl "rule2b_exact")) (all-str-vec-p (get cl "rule2b_exact") 0 (len (get cl "rule2b_exact")))
                         (has cl "rule3_fast_dev_compile") (vecp (get cl "rule3_fast_dev_compile"))
                         (all-str-vec-p (get cl "rule3_fast_dev_compile") 0 (len (get cl "rule3_fast_dev_compile"))))
@@ -244,6 +247,27 @@
            (a2 (map-fold (lambda ((cur (list any)) (k str) (_v any)) -> (list any) (if (has om k) cur (let ((nv (js/jget-f64 nm k 0.0)))
                                (cons (vec (if (or hi-loose (and is-hurdle (f64-ge nv 0.0))) "loosen" "promote")
                                           (cat pfx "." k) "absent" (fmt-f64-exact nv)) cur)))) a1 nm))) a2))
+  ;; Diffs `classification.rule2a_abs_limits` (`om` vs `nm`) against `old-p`: deletion or `nv > ov` loosens, `nv < ov` promotes, and `absent -> nv` promotes strictly when `(classify-metric old-p k)` is unmapped (`rule6`) or non-Debt-Bank `rule4` (preventing unapproved eviction of Debt-Bank/Rule 1/2b/3/5 metrics via Rule 2a precedence).
+  (def- diff-rule2a-abs-limits ((old-p any) (om any) (nm any) (acc (list any))) -> (list any)
+    (let* ((pfx "classification.rule2a_abs_limits")
+           (a1 (map-fold (lambda ((cur (list any)) (k str) (ov0 any)) -> (list any)
+                           (let ((fk (cat pfx "." k)))
+                             (if (not (has nm k))
+                               (cons (vec "loosen" fk (if (fixnump ov0) (str ov0) (fmt-f64-exact (js/jget-f64 om k 0.0))) "deleted") cur)
+                               (let ((nv0 (get nm k)))
+                                 (if (and (fixnump ov0) (fixnump nv0))
+                                   (if (fx= ov0 nv0) cur
+                                     (cons (vec (if (fx> nv0 ov0) "loosen" "promote") fk (str ov0) (str nv0)) cur))
+                                   (diff-num-field fk (js/jget-f64 om k 0.0) (js/jget-f64 nm k 0.0) t cur))))))
+                         acc om))
+           (a2 (map-fold (lambda ((cur (list any)) (k str) (nv0 any)) -> (list any)
+                           (if (has om k) cur
+                             (let* ((nvs (if (fixnump nv0) (str nv0) (fmt-f64-exact (js/jget-f64 nm k 0.0))))
+                                    (cl (classify-metric old-p k)) (r0 (at cl 0)) (db0 (at cl 3))
+                                    (can-prom (and (not db0) (or (equal r0 "rule6") (equal r0 "rule4")))))
+                               (cons (vec (if can-prom "promote" "loosen") (cat pfx "." k) "absent" nvs) cur))))
+                         a1 nm)))
+      a2))
   ;; Diffs string-set membership (`om` vs `nm`) under `pfx` where adding elements tightens (`add-promotes` = t).
   (def- diff-str-set ((pfx str) (om (map str bool)) (nm (map str bool)) (add-promotes bool) (acc (list any))) -> (list any)
     (let* ((a1 (map-fold (lambda ((cur (list any)) (k str) (_v bool)) -> (list any) (if (has nm k) cur
@@ -315,8 +339,8 @@
                                     (js/jget-map old-p "profiles" (make-map)) (js/jget-map new-p "profiles" (make-map)) a17))
            (a19 (diff-str-set "sticky_zero_metrics" (get old-p "_sticky_set") (get new-p "_sticky_set") t a18))
            (ocl (js/jget-map old-p "classification" (make-map))) (ncl (js/jget-map new-p "classification" (make-map)))
-           (a20 (diff-num-map "classification.rule2a_abs_limits" (js/jget-map ocl "rule2a_abs_limits" (make-map))
-                              (js/jget-map ncl "rule2a_abs_limits" (make-map)) t nil a19))
+           (a20 (diff-rule2a-abs-limits old-p (js/jget-map ocl "rule2a_abs_limits" (make-map))
+                                        (js/jget-map ncl "rule2a_abs_limits" (make-map)) a19))
            (a21 (diff-str-set "classification.rule2b_exact" (get old-p "_r2b_set") (get new-p "_r2b_set") t a20))
            (a22 (diff-str-set "classification.rule3_fast_dev_compile" (get old-p "_r3_set") (get new-p "_r3_set") t a21))
            (orv (js/jget-vec old-p "rival_roster" (vec))) (nrv (js/jget-vec new-p "rival_roster" (vec)))
