@@ -299,7 +299,12 @@
       (list "bench/verify/wav_checked/WavCheckedExtracted.lean")
       (list "lib/wav_checked.aln" "bench/verify/wav_checked/wav_roots.txt")
       (list "bench/verify/wav_checked/WavCheckedProof.lean")
-      "./bench/verify/wav_checked/check-wav-extraction.aln --update")))
+      "./bench/verify/wav_checked/check-wav-extraction.aln --update")
+    (script-entry "webp-checked" "bench/verify/webp_checked/check-webp-extraction.aln" (list "--check")
+      (list "bench/verify/webp_checked/WebpCheckedExtracted.lean")
+      (list "lib/webp_checked.aln" "bench/verify/webp_checked/webp_roots.txt")
+      (list "bench/verify/webp_checked/WebpCheckedProof.lean")
+      "./bench/verify/webp_checked/check-webp-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
