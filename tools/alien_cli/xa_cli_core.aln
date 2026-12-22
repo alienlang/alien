@@ -1476,8 +1476,8 @@
         (list "wasm32-unknown-unknown" "wasm32" "wasm32-web")
         (list "wasm32-wasi" "wasm32-wasip1")
         (list "x86-64-none" "x86_64-none" "x86_64-unknown-none" "x86-64-unknown-none" "x86_64-none-elf")
-        (list "aarch64-none" "arm64-none" "aarch64-unknown-none" "aarch64-none-elf")
-        (list "aarch64-apple-none" "arm64-apple-none" "aarch64-apple-none-macho")))
+        (list "aarch64-none" "arm64-none" "aarch64-unknown-none" "aarch64-none-elf") (list "aarch64-apple-none" "arm64-apple-none" "aarch64-apple-none-macho")
+        (list "x86-64-alienos" "x86_64-alienos" "x86-64-unikernel") (list "aarch64-alienos" "arm64-alienos" "aarch64-unikernel")))
 
 ;; Scan the target table for a row whose canonical name or alias equals tgt, returning the canonical triple or nil.
 (def xac-normalize-target-loop ((rows any) (tgt str)) -> any
@@ -1490,9 +1490,9 @@
 (def xac-normalize-target ((tgt str)) -> any
   (xac-normalize-target-loop (xac-target-table) tgt))
 
-;; Human-readable list of the 13 canonical --target triples for diagnostics.
+;; Human-readable list of the 15 canonical --target triples for diagnostics.
 (def xac-target-expected-msg () -> str
-  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, aarch64-none, or aarch64-apple-none")
+  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, aarch64-none, aarch64-apple-none, x86-64-alienos, or aarch64-alienos")
 
 ;; Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 (def xac-take-target ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)

@@ -1,0 +1,148 @@
+;;; bench/web/bench_web_handlers.aln -- Pure shared W1 (JSON API), W4 (100-Row SSR HTML), and W8a (KV) handlers
+;;; Compiles cleanly with --caps none --strict-types (zero !actors, !fs-ro, !io), shared identically
+;;; by AlienWeb-on-Linux (bench/web/bench_web_alien.aln) and AlienWeb-on-AlienOS (uk_alienweb).
+
+(module bench_web_handlers
+  (export
+    make-bench-router build-kv-table-pure
+    w1-sec-hdrs json-hdrs html-hdrs kv-get
+    bench-http-handler w1-json-resp w4-page-resp w8-kv-resp)
+
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.router :as wr)
+  (import web.html :as wh)
+
+  ;; Build the compiled two-tier radix router for W1, W4, and W8a.
+  (def make-bench-router () -> wr/Router
+    (match (wr/router-build
+             (list (wr/make-routespec "GET" (cat "/u" "sers/:id<i64>/posts/:slug<str>") 1)
+                   (wr/make-routespec "GET" "/table/:page<i64>" 2)
+                   (wr/make-routespec "GET" "/kv/:id<i64>" 3)))
+      ((res/Ok r) r)
+      ((res/Err _) (error "bad router"))))
+
+  ;; Fixed record width of the W8a KV table (matching the C baseline's 32-byte value slots): one length byte + value.
+  (def- kv-rec () -> i64 32)
+
+  ;; Append k zero padding bytes.
+  (def- push-zeros ((k i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= k 0) sb (push-zeros (fx- k 1) (strbuf-push-byte! sb 0))))
+
+  ;; Append KV records i..n-1 ("val-<i>-tier<i&7>") as length-prefixed, zero-padded fixed-width slots.
+  (def- build-kv-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((v (cat "val-" (str i) "-tier" (str (fxand i 7))))
+             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb (len v)) v)))
+        (build-kv-loop (fx+ i 1) n (push-zeros (fx- (fx- (kv-rec) 1) (len v)) sb1)))))
+
+  ;; Build the n-entry 32-byte-stride flat immutable KV table purely with zero actor or I/O dependencies.
+  (def build-kv-table-pure ((n i64)) -> str
+    (strbuf-to-str (build-kv-loop 0 n (strbuf-new (fx* n (kv-rec))))))
+
+  ;; Response header lists built once at startup so each connection validates and serializes them only once.
+  (def w1-sec-hdrs () -> (list (pair str str))
+    (list (cons "content-type" "application/json; charset=utf-8")
+          (cons "x-content-type-options" "nosniff")
+          (cons "x-frame-options" "DENY")))
+
+  ;; Plain JSON response header list for W8a (same bytes as wt/resp-json).
+  (def json-hdrs () -> (list (pair str str))
+    (list (cons "content-type" "application/json; charset=utf-8")))
+
+  ;; HTML response header list for W4 (same bytes as wt/resp-html-safe with no extra headers).
+  (def html-hdrs () -> (list (pair str str))
+    (list (cons "content-type" "text/html; charset=utf-8")))
+
+  ;; Look up id in the flat 32-byte-stride KV table, returning "missing" outside [0, n).
+  (def kv-get ((kv str) (id i64)) -> str
+    (if (and (fx>= id 0) (fx< id (fxshr (len kv) 5)))
+      (let ((off (fxshl id 5)))
+        (sub kv (fx+ off 1) (fx+ (fx+ off 1) (byte kv off))))
+      "missing"))
+
+  ;; Fast scan returning t if s requires no JSON string escaping (zero-alloc benchmark hot path).
+  (def- json-clean-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx< c 32) (fx= c 34) (fx= c 92) (fx>= c 127))
+          nil
+          (json-clean-loop s (fx+ i 1) n)))))
+
+  ;; Hex digit byte for 0..15.
+  (def- hex-byte ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Escape JSON string bytes into !strbuf per RFC 8259.
+  (def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 34) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= c 92) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= c 8) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
+          ((fx= c 12) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
+          ((fx= c 10) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= c 13) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= c 9) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((or (fx< c 32) (fx= c 127))
+           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxshr c 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-byte (fxand c 15)))))
+             (json-esc-loop s (fx+ i 1) n s3)))
+          (t (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; RFC 8259 JSON string escaper with zero-alloc pass-through for clean ASCII.
+  (def- json-escape-str ((s str)) -> str
+    (let ((n (len s)))
+      (if (json-clean-loop s 0 n) s (strbuf-to-str (json-esc-loop s 0 n (strbuf-new (fx+ n 8)))))))
+
+  ;; W1: dynamic JSON from the two typed path captures and the fmt query parameter (canonical integer id + RFC 8259 strings).
+  (def w1-json-resp ((w1h (list (pair str str))) (req wt/WebReq) (ps (vec (pair str str)))) -> wt/WebResp
+    (let* ((id0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
+           (id-canon (if (null id0) "0" (str id0)))
+           (fmt0 (wt/req-query-get req "fmt"))
+           (fmt (json-escape-str (if (null fmt0) "full" fmt0)))
+           (slug (json-escape-str (cdr (at ps 1)))))
+      (wt/make-webresp 200 w1h nil
+        (wt/RespBytes (cat "{\"id\":" id-canon ",\"slug\":\"" slug "\",\"fmt\":\"" fmt "\",\"ok\":true}"))
+        nil)))
+
+  ;; W4: auto-escaped 100-row table page for the :page capture.
+  (def w4-page-resp ((hh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
+    (let* ((pg0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
+           (pg (if (null pg0) 0 pg0))
+           (base (fx* pg 100))
+           (doc (wh/html-render-table-page-safe (cat "Page " (str pg)) base 100
+                  (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+                  (lambda ((uid i64)) -> str
+                    (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+                  "profile")))
+      (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
+
+  ;; W8a: JSON lookup of the :id capture in the flat KV table (canonical decimal integer key).
+  (def w8-kv-resp ((kv str) (jh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
+    (let* ((id-s (cdr (at ps 0)))
+           (id0 (wt/parse-nonneg-i64-strict id-s))
+           (id (if (null id0) 0 id0)))
+      (wt/make-webresp 200 jh nil (wt/RespBytes (cat "{\"k\":" (str id) ",\"v\":\"" (kv-get kv id) "\"}")) nil)))
+
+  ;; Unified routed handler serving W1 (JSON API), W4 (auto-escaped 100-row SSR HTML), and W8a (in-mem KV).
+  (def bench-http-handler ((r wr/Router) (kv str) (w1h (list (pair str str))) (jh (list (pair str str)))
+                           (hh (list (pair str str))) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (match req
+      ((wt/WebReq _ method path _ _ _ _ _ _ _ _ _)
+       (match (wr/router-match-with-head r method path)
+         ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+         ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+         ((wr/RouteHit m)
+          (match m
+            ((wr/RouteMatch rid ps)
+             (cond
+               ((fx= rid 1) (w1-json-resp w1h req ps))
+               ((fx= rid 2) (w4-page-resp hh ps))
+               (t (w8-kv-resp kv jh ps))))
+            (_ (wt/resp-text 500 "Internal Server Error"))))))
+      (_ (wt/resp-text 500 "Internal Server Error")))))

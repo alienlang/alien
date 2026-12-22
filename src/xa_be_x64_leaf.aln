@@ -682,17 +682,20 @@
                  (xa-append-fast (xa-be-x64-win64-life-wrap0 (cat pfx "alien_last_error") "rt_lib_last_error")
                    (xa-be-x64-emit-win64-lib-helpers))))))))
       (tc-r15-p
-       (xa-append-fast
+       (let ((aos-p (xa-tgt-alienos-p td)))
          (xa-append-fast
-           (if eb-p (xa-be-x64-emit-eb-lifecycle-wrappers pfx) nil)
-           (list
-             (list 0 (cat pfx "alien_abi_version")) '(4 0 1) '(21)
-             (list 0 (cat pfx "alien_lib_init")) '(7 "rt_lib_init")
-             (list 0 (cat pfx "alien_lib_thread_detach")) '(7 "rt_lib_thread_detach")
-             (list 0 (cat pfx "alien_lib_thread_trim")) '(7 "rt_lib_thread_trim")
-             (list 0 (cat pfx "alien_lib_shutdown")) '(7 "rt_lib_shutdown")
-             (list 0 (cat pfx "alien_last_error")) '(7 "rt_lib_last_error")))
-         (xa-be-x64-emit-posix-r15-lib-helpers)))
+           (xa-append-fast
+             (if eb-p (xa-be-x64-emit-eb-lifecycle-wrappers pfx) nil)
+             (xa-append-fast
+               (if aos-p (list (list 0 (cat pfx "alienos_pal_set_ctx")) '(7 "rt_alienos_pal_set_ctx")) nil)
+               (list
+                 (list 0 (cat pfx "alien_abi_version")) '(4 0 1) '(21)
+                 (list 0 (cat pfx "alien_lib_init")) '(7 "rt_lib_init")
+                 (list 0 (cat pfx "alien_lib_thread_detach")) '(7 "rt_lib_thread_detach")
+                 (list 0 (cat pfx "alien_lib_thread_trim")) '(7 "rt_lib_thread_trim")
+                 (list 0 (cat pfx "alien_lib_shutdown")) '(7 "rt_lib_shutdown")
+                 (list 0 (cat pfx "alien_last_error")) '(7 "rt_lib_last_error"))))
+           (if aos-p (xa-be-x64-emit-alienos-r15-lib-helpers) (xa-be-x64-emit-posix-r15-lib-helpers)))))
       (t (xa-be-x64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p)))))
 
 ;; Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
