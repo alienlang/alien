@@ -1,0 +1,255 @@
+;;; ext/ml/serve/as_st.aln -- Pure-Alien safetensors repository reader for AlienServe: bounded JSON file
+;;; reads, path-traversal-safe shard resolution, O(S*H + T) shard-header cache, exact dtype/shape/byte-size
+;;; tensor contracts, and chunked checked uploads (BF16 / F16->BF16 / F32->BF16 / validated AWQ scales).
+;;;
+;;; Every upload is a SYNCHRONOUS cuMemcpyHtoD_v2 (never an async copy from freeable staging memory), so a host
+;;; staging buffer is released only after the driver has returned from the copy and its rc was checked.
+
+(module as_st
+  (import as_cuda_ffi :as cu)
+  (import sjson :as sj)
+  (export st-read-file st-open st-close st-find
+          st-upload-bf16! st-upload-raw! st-upload-scales-f32! st-shard-name-ok?
+          st-shape-eq? st-tensor-nbytes ST_CHUNK_BYTES)
+
+  ;; Returns the maximum host staging chunk size (16 MiB) used by every tensor upload.
+  (def ST_CHUNK_BYTES () -> i64 16777216)
+
+  ;; Reads a whole regular file (1..max-bytes) into an Alien string.
+  ;; Result: (cons 'ok str), (cons 'missing nil) when the file cannot be opened, or (cons 'err nil)
+  ;; on empty/oversized/short/embedded-NUL input.
+  (def st-read-file ((path str) (max-bytes i64)) -> (pair sym any) !ffi
+    (let ((fp (cu/c-fopen-rb path)))
+      (if (= fp 0) (cons 'missing nil)
+        (let ((sz (cu/c-fsize fp)))
+          (if (or (fx<= sz 0) (fx> sz max-bytes))
+            (progn (cu/c-fclose fp) (cons 'err nil))
+            (let ((buf (cu/c-calloc 1 (fx+ sz 1))))
+              (if (= buf 0) (progn (cu/c-fclose fp) (cons 'err nil))
+                (let ((rc (cu/c-fread-at fp 0 buf sz)))
+                  (cu/c-fclose fp)
+                  (let ((s (if (fx= rc 0) (cu/c-read-buf-str buf sz) nil)))
+                    (cu/c-free buf)
+                    (if (null s) (cons 'err nil) (cons 'ok s)))))))))))
+
+  ;; True iff name is a plain relative shard basename: no '/', '\\', "..", leading '.', or NUL byte, and ending
+  ;; in ".safetensors". The raw file is NUL-checked, but a JSON "\u0000" escape DECODES to a NUL inside the name,
+  ;; which fopen's C string would silently truncate: it is rejected here, before any open.
+  (def st-shard-name-ok? ((name any)) -> bool
+    (and (stringp name)
+         (fx> (len name) 12)
+         (fx<= (len name) 255)
+         (fx< (string-find name (bytes-byte 0) 0) 0)
+         (fx< (string-find name "/" 0) 0)
+         (fx< (string-find name "\\" 0) 0)
+         (fx< (string-find name ".." 0) 0)
+         (not (fx= (byte name 0) 46))
+         (equal (sub name (fx- (len name) 12) (len name)) ".safetensors")))
+
+  ;; Reads and decodes one safetensors header, KEEPING the file open for all later tensor reads (one fopen per
+  ;; shard). Returns (list fpath data-base file-size header-map FILE*) or nil (file closed on failure).
+  (def- open-shard-header ((fpath str)) -> any !ffi
+    (let ((fp (cu/c-fopen-rb fpath)))
+      (if (= fp 0) nil
+        (let ((fsz (cu/c-fsize fp)))
+          (if (fx< fsz 10) (progn (cu/c-fclose fp) nil)
+            (let ((hb (cu/c-calloc 1 16)))
+              (if (or (= hb 0) (not (fx= (cu/c-fread-at fp 0 hb 8) 0)))
+                (progn (cu/c-free hb) (cu/c-fclose fp) nil)
+                (let ((hlen-lo (ffi-read-u32 hb 0))
+                      (hlen-hi (ffi-read-u32 hb 4)))
+                  (cu/c-free hb)
+                  (if (or (not (fx= hlen-hi 0)) (fx<= hlen-lo 0) (fx> hlen-lo 67108864)
+                          (fx> (fx+ 8 hlen-lo) fsz))
+                    (progn (cu/c-fclose fp) nil)
+                    (let ((jbuf (cu/c-calloc 1 (fx+ hlen-lo 1))))
+                      (if (or (= jbuf 0) (not (fx= (cu/c-fread-at fp 8 jbuf hlen-lo) 0)))
+                        (progn (cu/c-free jbuf) (cu/c-fclose fp) nil)
+                        (let* ((jstr (cu/c-read-buf-str jbuf hlen-lo))
+                               (dec (if (null jstr) (cons 'err nil) (sj/decode jstr))))
+                          (cu/c-free jbuf)
+                          (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+                            (list fpath (fx+ 8 hlen-lo) fsz (cdr dec) fp)
+                            (progn (cu/c-fclose fp) nil))))))))))))))
+
+  ;; Closes all shard files of a repo returned by st-open (NULL-safe) in one unordered O(S) map-fold.
+  (def st-close ((repo any)) -> i64 !ffi
+    (if (null repo) 0
+      (map-fold (lambda (acc _fname rec) (cu/c-fclose (nth 4 rec)) acc) 0 (nth 2 repo))))
+
+  ;; Opens each distinct shard referenced by wmap exactly once with ONE unordered O(T) map-fold (tensor order is
+  ;; irrelevant: every name is validated before any open); returns (cons 'ok shards) with filename -> header-rec,
+  ;; or (cons 'err shards-opened-so-far) so the caller can close them.
+  (def- open-shards ((mdir str) (wmap any)) -> (pair sym any) !ffi
+    (map-fold
+      (lambda ((st (pair sym any)) (_tname any) (fname any)) -> (pair sym any)
+        (cond
+          ((eq (car st) 'err) st)
+          ((not (st-shard-name-ok? fname)) (cons 'err (cdr st)))
+          ((has (cdr st) fname) st)
+          (t (let ((hd (open-shard-header (cat mdir "/" fname))))
+               (if (null hd) (cons 'err (cdr st)) (cons 'ok (put (cdr st) fname hd)))))))
+      (cons 'ok (map)) wmap))
+
+  ;; Opens the checkpoint repository: sharded (model.safetensors.index.json) or single model.safetensors.
+  ;; Returns (list sharded-p weight-map shards-map) with every shard header decoded exactly once and every
+  ;; shard file opened exactly once (kept open until st-close), or nil.
+  (def st-open ((mdir str)) -> any !ffi
+    (let ((ir (st-read-file (cat mdir "/model.safetensors.index.json") 33554432)))
+      (cond
+        ((eq (car ir) 'err) nil)
+        ((eq (car ir) 'ok)
+         (let ((dec (sj/decode (cdr ir))))
+           (if (and (eq (car dec) 'ok) (mapp (cdr dec)) (has (cdr dec) "weight_map")
+                    (mapp (get (cdr dec) "weight_map")))
+             (let* ((wmap (get (cdr dec) "weight_map"))
+                    (sr (if (fx= (len wmap) 0) (cons 'err (map)) (open-shards mdir wmap))))
+               (if (eq (car sr) 'ok) (list t wmap (cdr sr))
+                 (progn (st-close (list nil nil (cdr sr))) nil)))
+             nil)))
+        (t (let ((hd (open-shard-header (cat mdir "/model.safetensors"))))
+             (if (null hd) nil (list nil nil (put (map) "model.safetensors" hd))))))))
+
+  ;; Product of dims acc * prod(shape) with overflow guard; -1 on a negative/non-fixnum dim or overflow.
+  (def- shape-elems ((shape any) (acc i64)) -> i64
+    (cond
+      ((null shape) acc)
+      ((or (not (fixnump (car shape))) (fx< (car shape) 0)) -1)
+      ((and (fx> (car shape) 0) (fx> acc (fx/ 4611686018427387 (car shape)))) -1)
+      (t (shape-elems (cdr shape) (fx* acc (car shape))))))
+
+  ;; Bytes per element for supported safetensors dtypes (0 when unsupported).
+  (def- dtype-size ((dt str)) -> i64
+    (cond ((or (equal dt "BF16") (equal dt "F16")) 2)
+          ((or (equal dt "F32") (equal dt "I32")) 4)
+          (t 0)))
+
+  ;; Converts a decoded JSON dims vec to a list of non-negative fixnums, or 'bad on malformed input.
+  (def- shape-list ((v any) (i i64) (acc any)) -> any
+    (cond
+      ((fx>= i (len v)) (reverse acc))
+      ((or (not (fixnump (at v i))) (fx< (at v i) 0)) 'bad)
+      (t (shape-list v (fx+ i 1) (cons (at v i) acc)))))
+
+  ;; Resolves tensor entry ent of shard rec into (list fpath dtype abs-off nbytes shape FILE*), validating
+  ;; offsets plus exact shape * dtype == data_offsets byte-size self-consistency; nil on any violation.
+  (def- entry-view ((rec any) (ent any)) -> any
+    (if (not (mapp ent)) nil
+      (let ((dt (sj/jget-str ent "dtype" ""))
+            (offs (if (has ent "data_offsets") (get ent "data_offsets") nil))
+            (shp (if (has ent "shape") (get ent "shape") nil)))
+        (if (or (not (vecp offs)) (not (fx= (len offs) 2)) (not (vecp shp)) (fx> (len shp) 4)
+                (not (fixnump (at offs 0))) (not (fixnump (at offs 1))))
+          nil
+          (let* ((s0 (at offs 0)) (s1 (at offs 1))
+                 (base (nth 1 rec)) (fsz (nth 2 rec))
+                 (sl (shape-list shp 0 nil))
+                 (elems (if (eq sl 'bad) -1 (shape-elems sl 1)))
+                 (dsz (dtype-size dt)))
+            (if (or (fx< elems 0) (fx= dsz 0) (fx< s0 0) (fx< s1 s0) (fx> (fx+ base s1) fsz)
+                    (not (fx= (fx- s1 s0) (fx* elems dsz))))
+              nil
+              (list (nth 0 rec) dt (fx+ base s0) (fx- s1 s0) sl (nth 4 rec))))))))
+
+  ;; Looks up tensor tname in repo -> (list fpath dtype abs-off nbytes shape FILE*) or nil.
+  ;; Sharded lookups are O(1) map reads against the pre-decoded shard-header cache.
+  (def st-find ((repo any) (tname str)) -> any
+    (let* ((sharded (nth 0 repo))
+           (wmap (nth 1 repo))
+           (shards (nth 2 repo))
+           (fname (if sharded (if (has wmap tname) (get wmap tname) nil) "model.safetensors"))
+           (rec (if (and (stringp fname) (has shards fname)) (get shards fname) nil)))
+      (if (null rec) nil
+        (let ((hdr (nth 3 rec)))
+          (if (has hdr tname) (entry-view rec (get hdr tname)) nil)))))
+
+  ;; Returns the byte size of a tensor view.
+  (def st-tensor-nbytes ((tv any)) -> i64 (nth 3 tv))
+
+  ;; True iff tensor view tv has exactly the dims in want (list of i64).
+  (def st-shape-eq? ((tv any) (want any)) -> bool (equal (nth 4 tv) want))
+
+  ;; Converts n source elements of src into dst; returns 0 or -30 on an invalid AWQ scale.
+  ;; mode 1 F16->BF16, 2 F32->BF16, 3 F16->F32*, 4 BF16->F32*, 5 F32->F32* (* = scale validated).
+  (def- conv-chunk! ((mode i64) (src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) 0)
+      ((fx= mode 1)
+       (ffi-write-u16 dst (fx* i 2) (cu/f32-bits-to-bf16-bits (cu/f16-bits-to-f32-bits (ffi-read-u16 src (fx* i 2)))))
+       (conv-chunk! mode src dst (fx+ i 1) n))
+      ((fx= mode 2)
+       (ffi-write-u16 dst (fx* i 2) (cu/f32-bits-to-bf16-bits (ffi-read-u32 src (fx* i 4))))
+       (conv-chunk! mode src dst (fx+ i 1) n))
+      (t
+       (let ((u (cond ((fx= mode 3) (cu/f16-bits-to-f32-bits (ffi-read-u16 src (fx* i 2))))
+                      ((fx= mode 4) (fxshl (ffi-read-u16 src (fx* i 2)) 16))
+                      (t (ffi-read-u32 src (fx* i 4))))))
+         (if (fx> (fxand u 2147483647) 1166016512) -30
+           (progn (ffi-write-i32 dst (fx* i 4) u)
+                  (conv-chunk! mode src dst (fx+ i 1) n)))))))
+
+  ;; Streams a tensor from fp at byte offset off to device d-dst in <= 16 MiB chunks, converting per mode
+  ;; (0 = raw copy). Each chunk is a synchronous HtoD whose rc is checked before the staging buffers are reused; a failed
+  ;; NULL-stream fence quarantines own (the engine that owns d-dst), see cu-htod-sync.
+  (def- upload-loop! ((fp int) (off i64) (done-src i64) (total-src i64) (esz i64) (mode i64)
+                      (d-dst int) (d-done i64) (sbuf int) (dbuf int) (cap-elems i64) (own int)) -> i64 !ffi
+    (if (fx>= done-src total-src) 0
+      (let* ((rem (fx/ (fx- total-src done-src) esz))
+             (n (if (fx< rem cap-elems) rem cap-elems))
+             (sb (fx* n esz))
+             (rr (cu/c-fread-at fp (fx+ off done-src) sbuf sb)))
+        (if (not (fx= rr 0)) -4
+          (let* ((cr (if (fx= mode 0) 0 (conv-chunk! mode sbuf dbuf 0 n)))
+                 (ob (cond ((fx= mode 0) sb) ((or (fx= mode 1) (fx= mode 2)) (fx* n 2)) (t (fx* n 4)))))
+            (if (not (fx= cr 0)) cr
+              (let ((hr (cu/cu-htod-sync own (+ d-dst d-done) (if (fx= mode 0) sbuf dbuf) ob)))
+                (if (not (fx= hr 0)) -6
+                  (upload-loop! fp off (fx+ done-src sb) total-src esz mode d-dst (fx+ d-done ob)
+                                sbuf dbuf cap-elems own)))))))))
+
+  ;; Allocates staging buffers, runs the chunked upload, and frees staging only after the last synchronous copy returned.
+  (def- upload-tensor! ((tv any) (d-dst int) (esz i64) (mode i64) (own int)) -> i64 !ffi
+    (let* ((total (nth 3 tv))
+           (cap (fx/ (ST_CHUNK_BYTES) esz))
+           (need (fx/ total esz))
+           (cap-e (cond ((fx< need 1) 1) ((fx< need cap) need) (t cap)))
+           (fp (nth 5 tv))
+           (sbuf (cu/c-calloc 1 (fx* cap-e esz)))
+           (dbuf (if (fx= mode 0) 0 (cu/c-calloc 1 (fx* cap-e 4)))))
+      (if (or (= fp 0) (= sbuf 0) (and (not (fx= mode 0)) (= dbuf 0)))
+        (progn (cu/c-free sbuf) (cu/c-free dbuf) -3)
+        (let ((r (upload-loop! fp (nth 2 tv) 0 total esz mode d-dst 0 sbuf dbuf cap-e own)))
+          (cu/c-free sbuf) (cu/c-free dbuf)
+          r))))
+
+  ;; Uploads tensor tname as exactly want-shape BF16 elements to d-dst (dtype BF16 raw, F16/F32 converted).
+  ;; Fails closed (< 0) on missing tensor, wrong dtype, wrong shape, or any byte-count mismatch.
+  (def st-upload-bf16! ((repo any) (tname str) (want-shape any) (d-dst int) (own int)) -> i64 !ffi
+    (let ((tv (st-find repo tname)))
+      (if (null tv) -1
+        (let ((dt (nth 1 tv)))
+          (cond
+            ((not (or (equal dt "BF16") (equal dt "F16") (equal dt "F32"))) -2)
+            ((not (st-shape-eq? tv want-shape)) -2)
+            (t (upload-tensor! tv d-dst (if (equal dt "F32") 4 2)
+                               (cond ((equal dt "BF16") 0) ((equal dt "F16") 1) (t 2)) own)))))))
+
+  ;; Uploads a raw 4-byte-element tensor of exact dtype want-dt and exact want-shape (AWQ I32 qweight/qzeros).
+  (def st-upload-raw! ((repo any) (tname str) (want-dt str) (want-shape any) (d-dst int) (own int)) -> i64 !ffi
+    (let ((tv (st-find repo tname)))
+      (cond
+        ((null tv) -1)
+        ((or (not (equal (nth 1 tv) want-dt)) (not (st-shape-eq? tv want-shape))) -2)
+        (t (upload-tensor! tv d-dst 4 0 own)))))
+
+  ;; Uploads AutoAWQ scales (F16/BF16/F32, exact want-shape) widened to FP32; every scale must be finite
+  ;; with |s| <= 4096 so dequantized FP16 products stay finite.
+  (def st-upload-scales-f32! ((repo any) (tname str) (want-shape any) (d-dst int) (own int)) -> i64 !ffi
+    (let ((tv (st-find repo tname)))
+      (if (null tv) -1
+        (let ((dt (nth 1 tv)))
+          (cond
+            ((not (or (equal dt "BF16") (equal dt "F16") (equal dt "F32"))) -2)
+            ((not (st-shape-eq? tv want-shape)) -2)
+            (t (upload-tensor! tv d-dst (if (equal dt "F32") 4 2)
+                               (cond ((equal dt "F16") 3) ((equal dt "BF16") 4) (t 5)) own))))))))

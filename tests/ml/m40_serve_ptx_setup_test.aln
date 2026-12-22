@@ -1,0 +1,190 @@
+#!/usr/bin/env alien-run
+;;; CPU-only gate for the ported AlienServe setup and TP signaling kernels.
+;;; This does not exercise the CUDA host engine or replace the existing mock CUDA suite.
+
+(import ml.ptx_verify_o2 :as o2)
+(import ptx_emit_cabi_verify :as cv)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails with a useful diagnostic instead of accepting an empty or failed emission.
+(def- expect ((name str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat name ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Returns the exact ordered kernel entries and CUDA Driver parameter spellings.
+(def- expected-abi () -> (list any)
+  '(("k_apply_block_deltas" "u64 p_block_table" "u64 p_desc")
+    ("k_embed_tokens" "u64 p_out" "u64 p_embed" "u64 p_desc" "u64 p_prev_sampled"
+      "s32 p_H" "s32 p_vocab_size" "s32 p_row_offset" "s32 p_M_eff")
+    ("k_zero_bf16_rows" "u64 p_buf" "u64 p_desc" "s32 p_valid_rows_ovr" "s32 p_M_eff" "s32 p_cols")
+    ("k_f16_to_bf16" "u64 p_dst" "u64 p_src" "u64 p_n")
+    ("k_bf16_to_f16_vec" "u64 p_dst" "u64 p_src" "s32 p_n_elem")
+    ("k_inc_u32" "u64 p_ptr")
+    ("k_publish_u64_flag" "u64 p_flag_ptr" "u64 p_meta")
+    ("k_spin_delay_ns" "u64 p_delay_ns" "u64 p_h_abort")
+    ("k_wait_dma_flag" "u64 p_my_flags" "u64 p_d_wait_ep" "u64 p_h_abort" "u64 p_d_local_abort"
+      "s32 p_num_peers" "u64 p_timeout_ns")
+    ("k_selftest_u64_writer" "u64 p_flag_ptr" "u64 p_done_ptr" "s32 p_iters")
+    ("k_selftest_u64_reader" "u64 p_flag_ptr" "u64 p_done_ptr" "u64 p_d_torn_count" "u64 p_d_last_obs"
+      "u64 p_timeout_ns")))
+
+;; Collects the declarations in a parameter block, independent of indentation and trailing commas.
+(def- params ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (error "unterminated parameter list")
+    (let* ((line (s/trim (car lines))) (n (len line)))
+      (cond
+        ((equal line ")") (reverse acc))
+        ((not (and (fx> n 8) (equal (sub line 0 8) ".param .")))
+         (error (cat "invalid parameter declaration: " line)))
+        (t (params (cdr lines) (cons (sub line 8 (if (fx= (byte line (fx- n 1)) 44) (fx- n 1) n)) acc)))))))
+
+;; Checks every emitted entry against its frozen name and argument order, count, and width.
+(def- check-abi ((entries (list str)) (abi (list any))) -> i64
+  (cond
+    ((and (null entries) (null abi)) 0)
+    ((or (null entries) (null abi)) (error "AlienServe PTX entry-set mismatch"))
+    (t (let* ((lines (s/split-lines (car entries))) (spec (car abi)))
+         (expect "entry name" (cat (car spec) "(") (car lines))
+         (expect (cat (car spec) " parameters") (cdr spec) (params (cdr lines) nil))
+         (check-abi (cdr entries) (cdr abi))))))
+
+;; Uses the public C header as the independent oracle for AsStepDesc byte offsets.
+(def- check-c-layout () -> i64 (!io !fs-ro !exec)
+  (let ((cc (sh/which "cc")))
+    (if (null cc) (progn (print "[SKIP] AlienServe C-ABI layout: cc not found") 0)
+      (let ((r (sh/exec-timeout 30 nil (list cc "-std=c11" "-fsyntax-only" "-x" "c" "-Iext/ml/serve" "-")
+                 (cat "#include \"alien_serve_cuda.h\"\n"
+                   "_Static_assert(AS_MAX_BATCH == 256 && AS_MAX_BLOCKS_PER_SEQ == 2560, \"block table limits\");\n"
+                   "_Static_assert(offsetof(AsStepDesc, num_tokens) == 8, \"num_tokens\");\n"
+                   "_Static_assert(offsetof(AsStepDesc, num_block_deltas) == 24, \"num_block_deltas\");\n"
+                   "_Static_assert(offsetof(AsStepDesc, token_ids) == 108, \"token_ids\");\n"
+                   "_Static_assert(offsetof(AsStepDesc, token_prev_out) == 49260, \"token_prev_out\");\n"
+                   "_Static_assert(offsetof(AsStepDesc, block_deltas) == 78960, \"block_deltas\");\n"
+                   "_Static_assert(sizeof(AsBlockDelta) == 12, \"block delta stride\");\n"
+                   "_Static_assert(offsetof(AsBlockDelta, seq_slot) == 0, \"seq_slot\");\n"
+                   "_Static_assert(offsetof(AsBlockDelta, logical_block) == 4, \"logical_block\");\n"
+                   "_Static_assert(offsetof(AsBlockDelta, physical_block) == 8, \"physical_block\");\n"))))
+        (expect (at r 2) 0 (at r 0))))))
+
+;; Supplies the interpreter's synthetic lengths and launch bound, keeping the emitted body verbatim.
+(def- sim-source ((ptx str) (name str) (sim-params str)) -> str
+  (let* ((tag ".visible .entry ") (header (string-find ptx tag 0))
+         (start (string-find ptx (cat tag name "(\n") header)) (body (string-find ptx "\n)\n" start))
+         (next (string-find ptx tag body)))
+    (cat (sub ptx 0 header) tag name "(\n" sim-params "\n)\n.maxntid 4, 1, 1\n"
+      (sub ptx (fx+ body 3) (if (fx< next 0) (len ptx) next)))))
+
+;; Runs an entry through the PTX interpreter with the given x-axis geometry.
+(def- simulate ((ptx str) (name str) (sig str) (grid i64) (block i64) (args (list any))) -> any
+  (let ((r (pi/ptx-launch (sim-source ptx name sig) (list grid 1 1) (list block 1 1) args 100000)))
+    (expect (format-sexp r) 'ok (car r))
+    (nth 1 (cdr r))))
+
+;; Checks that concurrent block and thread indices still produce only one increment and wrap at 2^32.
+(def- check-increment ((ptx str) (initial i64) (next i64)) -> i64
+  (let* ((sig ".param .u64 p_ptr,\n.param .u64 p_ptr_len")
+         (r (simulate ptx "k_inc_u32" sig 2 4 (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 2 initial))))))
+    (expect "single increment, untouched canary" (list next initial) (sim/buf-i32-to-list (get r "ptr")))))
+
+;; Finds opcode sequences in emitted order, failing if an instruction was weakened or removed.
+(def- check-op-order ((body str) (ops (list str)) (pos i64)) -> i64
+  (if (null ops) 0
+    (let ((i (string-find body (cat "\n" (car ops) " ") pos)))
+      (if (fx< i 0) (error (cat "missing ordered PTX instruction: " (car ops)))
+        (check-op-order body (cdr ops) (fx+ i 1))))))
+
+;; Pins layout constants and the distinct vector and scalar paths that the interpreter cannot execute.
+(def- check-setup ((entries (list str))) -> i64
+  (let ((deltas (nth 0 entries)) (embed (nth 1 entries)))
+    (expect "AsStepDesc block_deltas offset" t (fx>= (string-find deltas ", 78960;" 0) 0))
+    (expect "AsBlockDelta stride" t (fx>= (string-find deltas ", 12;" 0) 0))
+    (expect "AsStepDesc prev_out offset" t (fx>= (string-find embed ", 49260;" 0) 0))
+    (expect "AsStepDesc token_ids offset" t (fx>= (string-find embed ", 108;" 0) 0))
+    (check-op-order embed '("st.global.v4.u32" "ld.global.v4.u32" "st.global.v4.u32") 0)
+    (check-op-order (nth 2 entries) '("st.global.v4.u32" "st.global.u16") 0)
+    (check-op-order (nth 3 entries) '("ld.global.u16" "cvt.f32.f16" "cvt.rn.bf16.f32" "st.global.u16") 0)
+    (check-op-order (nth 4 entries) '("ld.global.v4.u32" "cvt.rn.f16x2.f32" "cvt.rn.f16x2.f32"
+                                      "cvt.rn.f16x2.f32" "cvt.rn.f16x2.f32" "st.global.v4.u32"
+                                      "ld.global.u16" "cvt.rn.f16.f32" "st.global.u16") 0)))
+
+;; Pins the TP signaling widths, scopes, timer use and the reader's post-done reload.
+(def- check-signals ((entries (list str))) -> i64
+  (check-op-order (nth 6 entries) '("ld.global.u64" "st.release.sys.global.u64") 0)
+  (check-op-order (nth 7 entries) '("ld.relaxed.sys.global.u32") 0)
+  (check-op-order (nth 8 entries) '("ld.relaxed.sys.global.u32" "ld.acquire.sys.global.u32"
+                                    "ld.relaxed.sys.global.u32" "st.release.sys.global.u32") 0)
+  (check-op-order (nth 9 entries) '("st.release.sys.global.u64" "st.release.sys.global.u64"
+                                    "st.release.sys.global.u32") 0)
+  (check-op-order (nth 10 entries) '("ld.acquire.sys.global.u64" "ld.acquire.sys.global.u32"
+                                     "ld.acquire.sys.global.u64") 0)
+  (expect "spin-delay timer" 2 (count-log (nth 7 entries) "%globaltimer;" 0 0))
+  (expect "DMA wait timer" 2 (count-log (nth 8 entries) "%globaltimer;" 0 0))
+  (expect "DMA peer stride" t (fx>= (string-find (nth 8 entries) ", 64;" 0) 0))
+  (expect "qualification reader timer" 2 (count-log (nth 10 entries) "%globaltimer;" 0 0)))
+
+;; Counts nonoverlapping instances of a fixed assembler diagnostic.
+(def- count-log ((log str) (needle str) (pos i64) (count i64)) -> i64
+  (let ((i (string-find log needle pos)))
+    (if (fx< i 0) count (count-log log needle (fx+ i (len needle)) (fx+ count 1)))))
+
+;; Checks assembler resource reports, including exact zero rather than an accidental 10-byte suffix.
+(def- zero-spill-lines ((lines (list str)) (count i64)) -> i64
+  (if (null lines) count
+    (let ((line (s/trim (car lines))))
+      (cond
+        ((fx>= (string-find line "warning" 0) 0) (error line))
+        ((fx< (string-find line "bytes stack frame" 0) 0) (zero-spill-lines (cdr lines) count))
+        (t (expect "ptxas stack and spills" "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+                   (if (s/starts-with line "ptxas info") (s/trim (sub line 10 (len line))) line))
+           (zero-spill-lines (cdr lines) (fx+ count 1)))))))
+
+;; Runs the optional assembler for the emitted module, requiring a resource report for every entry.
+(def- check-ptxas ((out str) (arch str) (count i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((cuda-home (sh/getenv-or "CUDA_HOME" "/usr/local/cuda"))
+         (default (sh/path-join cuda-home "bin/ptxas"))
+         (exe (or (sh/which "ptxas") (if (sh/exec-p default) default nil))))
+    (if (null exe) (progn (print (cat "[SKIP] AlienServe " arch " resource check: ptxas not found")) 0)
+      (let* ((r (sh/exec-timeout 90 nil
+                   (list exe "-O3" "-v" (cat "-arch=" arch) out "-o" (cat out ".cubin")) ""))
+             (log (cat (at r 1) "\n" (at r 2))))
+        (expect log 0 (at r 0))
+        (expect "ptxas entries" count (count-log log "Compiling entry function " 0 0))
+        (expect "ptxas zero-spill entries" count (zero-spill-lines (s/split-lines log) 0))))))
+
+;; Checks the exact ABI and runs the strict static ISA and CFG gates for one architecture.
+(def- check-arch ((dir str) (arch str)) -> i64 (!io !fs-ro !exec)
+  (let* ((out (sh/path-join dir (cat arch ".ptx")))
+         (r (sh/exec-timeout 90 nil (list "build/alien-run" "--lib-dir" "lib" "ext/ml/serve/emit_serve_ptx.aln" arch out) "")))
+    (expect (cat arch ": " (at r 2)) 0 (at r 0))
+    (let* ((ptx (read-file out)) (abi (expected-abi))
+           (isa (o2/verify-lowered-ptx-isa ptx))
+           (cfg (if (equal arch "sm_90a") (o2/verify-lowered-ptx-structure-sm90a ptx)
+                   (o2/verify-lowered-ptx-structure ptx))))
+      (expect (cat arch " ISA: " (format-sexp isa)) 'ok (car isa))
+      (expect (cat arch " CFG: " (format-sexp cfg)) 'ok (car cfg))
+      (expect "target" arch (get (cdr cfg) "target"))
+      (expect "strict C-ABI and no .local" (cons 'ok (len abi)) (cv/verify-cabi-ptx ptx))
+      (let ((entries (cdr (s/split-str ptx ".visible .entry "))))
+        (check-abi entries abi)
+        (check-setup entries)
+        (check-signals entries))
+      (check-ptxas out arch (len abi))
+      (check-increment ptx 42 43)
+      (check-increment ptx -1 0)
+      (print (cat "[PASS] " arch ": 11 entries, exact C-ABI, no .local, ISA + CFG checks and increment simulation"))
+      0)))
+
+;; Verifies both targets before printing the suite completion marker.
+(def- check-both ((dir str)) -> i64 (!io !fs-ro !exec)
+  (check-arch dir "sm_80")
+  (check-arch dir "sm_90a")
+  (print "ALIEN_SERVE_PTX_SETUP_PASSED")
+  0)
+
+;; Runs the migration slice in an isolated directory without affecting the legacy backend.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (check-c-layout)
+  (sh/with-temp-dir "alien-serve-ptx" check-both))

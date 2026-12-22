@@ -1,0 +1,298 @@
+;;; ext/ml/serve/as_engine_mem.aln -- AlienServe engine memory lifecycle: pinned host descriptor/result buffers,
+;;; stream/event creation (stored the moment each handle exists so rollback never leaks), non-KV device scratch,
+;;; memory-budgeted paged-KV sizing from cuMemGetInfo_v2 (gpu_mem_util / max_kv_blocks), and leak-free destroy.
+
+(module as_engine_mem
+  (import as_cuda_ffi :as cu)
+  (import as_ckpt :as ckpt)
+  (import as_quar :as quar)
+  (import as_fsm_host :as fsmh)
+  (export eng-alloc-host! eng-alloc-scratch! eng-alloc-kv! eng-destroy! eng-destroy-keep-ctx! KV_HEADROOM_BYTES)
+
+  ;; Fixed driver/runtime headroom (512 MiB) kept free in addition to the (1 - gpu_mem_util) reserve.
+  (def KV_HEADROOM_BYTES () -> i64 536870912)
+
+  ;; Returns max of two fixnums.
+  (def- fxmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Allocates one GPU buffer via cuMemAlloc_v2 (through quar/alloc!, which reserves the quarantine record its later failed
+  ;; free needs BEFORE the allocation), stores it (with its exact size) at off in eng IMMEDIATELY, and tracks exact bytes.
+  (def- alloc-dev! ((eng int) (off i64) (sz i64) (is-kv bool)) -> i64 !ffi
+    (let ((r (quar/alloc! (+ eng (cu/ENG_SCR)) (cu/eng-i32 eng (cu/ENG_DEV_ID)) sz)))
+      (if (not (fx= (car r) 0)) -1
+        (progn
+          (cu/eng-set-sized! eng off (cdr r) sz)
+          (cu/eng-set-u64 eng (cu/ENG_REAL_GPU_BYTES) (+ (cu/eng-u64 eng (cu/ENG_REAL_GPU_BYTES)) sz))
+          (if is-kv
+            (ffi-write-u64 (+ eng (cu/ENG_INFO)) 88 (+ (cu/info-u64 eng 88) sz))
+            (ffi-write-u64 (+ eng (cu/ENG_INFO)) 96 (+ (cu/info-u64 eng 96) sz)))
+          0))))
+
+  ;; Allocates one pinned host buffer (zeroed; its quarantine record is reserved first, quar/host-alloc!) and stores it at
+  ;; off in eng immediately.
+  (def- alloc-pinned! ((eng int) (off i64) (sz i64)) -> i64 !ffi
+    (let ((r (quar/host-alloc! (+ eng (cu/ENG_SCR)) (cu/eng-i32 eng (cu/ENG_DEV_ID)) sz)))
+      (if (not (fx= (car r) 0)) -1 (progn (cu/eng-set-u64 eng off (cdr r)) 0))))
+
+  ;; Allocates pinned AsStepDesc/AsStepResult host buffers (x2 slots), the block-table mirror (+32 KiB undo log),
+  ;; FSM host metadata, the persistent FSM-bound table, and the validation scratch.
+  (def eng-alloc-host! ((eng int)) -> i64 !ffi
+    (let* ((btm (cu/c-calloc 663552 4))
+           (fmeta (cu/c-calloc 1 512))
+           (bound (cu/c-calloc 1 256))
+           (vscr (cu/c-calloc 1 (cu/VS_BYTES))))
+      (cu/eng-set-u64 eng (cu/ENG_H_BT_MIRROR) btm)
+      (cu/eng-set-u64 eng (cu/ENG_H_FSM_META) fmeta)
+      (cu/eng-set-u64 eng (cu/ENG_H_FSM_BOUND) bound)
+      (cu/eng-set-u64 eng (cu/ENG_H_VSCRATCH) vscr)
+      (if (or (= btm 0) (= fmeta 0) (= bound 0) (= vscr 0)
+              (not (fx= (alloc-pinned! eng (cu/ENG_HDESC0) (cu/AS_STEP_DESC_BYTES)) 0))
+              (not (fx= (alloc-pinned! eng (cu/ENG_HDESC1) (cu/AS_STEP_DESC_BYTES)) 0))
+              (not (fx= (alloc-pinned! eng (cu/ENG_HRES0) (cu/AS_STEP_RESULT_BYTES)) 0))
+              (not (fx= (alloc-pinned! eng (cu/ENG_HRES1) (cu/AS_STEP_RESULT_BYTES)) 0)))
+        -1
+        (progn (cu/c-memset btm 255 2621440) 0))))
+
+  ;; Creates the stream and both completion events (each reserves its quarantine record first), storing each handle the
+  ;; moment it exists.
+  (def- create-stream-events! ((eng int)) -> i64 !ffi
+    (let* ((scr (+ eng (cu/ENG_SCR)))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (sr (quar/stream-new! scr dev)))
+      (if (not (fx= (car sr) 0)) -1
+        (progn
+          (cu/eng-set-u64 eng (cu/ENG_STREAM) (cdr sr))
+          (let ((e0 (quar/event-new! scr dev)))
+            (if (not (fx= (car e0) 0)) -1
+              (progn
+                (cu/eng-set-u64 eng (cu/ENG_EV0) (cdr e0))
+                (let ((e1 (quar/event-new! scr dev)))
+                  (if (not (fx= (car e1) 0)) -1
+                    (progn (cu/eng-set-u64 eng (cu/ENG_EV1) (cdr e1)) 0))))))))))
+
+  ;; Allocates the descriptor / sampler / spec / block-table device buffers.
+  (def- alloc-ctl-bufs! ((eng int) (mbat i64)) -> i64 !ffi
+    (if (and (fx= (alloc-dev! eng (cu/ENG_DDESC0) (cu/AS_STEP_DESC_BYTES) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DDESC1) (cu/AS_STEP_DESC_BYTES) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DSAMP0) (fx* mbat 4) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DSAMP1) (fx* mbat 4) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DSPEC0) 64 nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DSPEC1) 64 nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DBT) 2621440 nil) 0))
+      0 -1))
+
+  ;; Allocates the activation / split-K partial / decode-partial device buffers.
+  (def- alloc-act-bufs! ((eng int) (mtok i64) (mbat i64)) -> i64 !ffi
+    (let* ((h (cu/info-i32 eng 8)) (ffn (cu/info-i32 eng 12))
+           (nq (cu/info-i32 eng 20)) (nkv (cu/info-i32 eng 24)) (v (cu/info-i32 eng 32))
+           (qd-l (fx* nq 128)) (kvd-l (fx* nkv 128)) (qkv-n (fx+ qd-l (fx* 2 kvd-l)))
+           (max-k (fxmax h (fxmax ffn qd-l)))
+           (max-n (fxmax (fxmax h v) (fxmax qkv-n (fx* 2 ffn)))))
+      (if (and (fx= (alloc-dev! eng (cu/ENG_DHID) (fx* (fx* mtok h) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DNORM) (fx* (fx* mtok h) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DQKV) (fx* (fx* mtok qkv-n) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DQ) (fx* (fx* mtok qd-l) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DATTN) (fx* (fx* mtok qd-l) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DPROJ) (fx* (fx* mtok h) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DFFN) (fx* (fx* mtok (fx* 2 ffn)) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DMLP) (fx* (fx* mtok ffn) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DXF16) (fx* (fx* mtok max-k) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DLOG_HID) (fx* (fx* mbat h) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DLOGITS) (fx* (fx* mbat v) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DLOGITS1) (fx* (fx* mbat v) 2) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DPART) (fx* (fx* (fx* 8 mbat) max-n) 4) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DDEC_O) (fx* (fx* (fx* (fx* mbat nq) 16) 128) 4) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DDEC_M) (fx* (fx* (fx* mbat nq) 16) 4) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DDEC_L) (fx* (fx* (fx* mbat nq) 16) 4) nil) 0))
+        0 -1)))
+
+  ;; Allocates FSM tables and the (single-GPU, minimally sized) TP signalling buffers, then initializes them
+  ;; (including the device block table to -1 so it starts coherent with the host mirror).
+  (def- alloc-fsm-tp-bufs! ((eng int) (mbat i64) (st int)) -> i64 !ffi
+    (if (and (fx= (alloc-dev! eng (cu/ENG_DFSM_SID) (fx* mbat 4) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DFSM_ST) (fx* mbat 4) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DFSM_TAB) (fx* (cu/AS_FSM_MAX_SCHEMAS) 32) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DSHARED) 64 nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DTP_STAGE) 256 nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DTP_FLAGS) 4096 nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DTP_ABORT) 64 nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DTP_EPOCH) (fx* (cu/AS_TP_MAX_FUSED_ROWS) 4) nil) 0)
+             (fx= (alloc-dev! eng (cu/ENG_DTP_META) 64 nil) 0))
+      (let ((r1 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DFSM_SID)) 255 (fx* mbat 4) st))
+            (r2 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DFSM_ST)) 255 (fx* mbat 4) st))
+            (r3 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DFSM_TAB)) 0 (fx* (cu/AS_FSM_MAX_SCHEMAS) 32) st))
+            (r4 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_ABORT)) 0 64 st))
+            (r5 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_EPOCH)) 0 (fx* (cu/AS_TP_MAX_FUSED_ROWS) 4) st))
+            (r6 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DBT)) 255 2621440 st))
+            (sr (cu/cu-stream-sync st)))
+        (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= sr 0)) 0 -1))
+      -1))
+
+  ;; Creates stream/events and allocates every non-KV device scratch buffer; zeroes info scratch/weight counters.
+  (def eng-alloc-scratch! ((eng int)) -> i64 !ffi
+    (let ((mtok (cu/AS_MAX_TOKENS))
+          (mbat (cu/AS_MAX_BATCH)))
+      (cu/eng-set-i32 eng (cu/ENG_ALLOC_TOKS) mtok)
+      (cu/eng-set-i32 eng (cu/ENG_ALLOC_BATCH) mbat)
+      (ffi-write-u64 (+ eng (cu/ENG_INFO)) 88 0)
+      (ffi-write-u64 (+ eng (cu/ENG_INFO)) 96 0)
+      (cond
+        ((not (fx= (create-stream-events! eng) 0)) -1)
+        ((and (fx= (alloc-ctl-bufs! eng mbat) 0)
+              (fx= (alloc-act-bufs! eng mtok mbat) 0))
+         (alloc-fsm-tp-bufs! eng mbat (cu/eng-u64 eng (cu/ENG_STREAM))))
+        (t -1))))
+
+  ;; Assigns each layer's KV slice [l * n * nkv * 8192 B) inside the single paged KV allocation.
+  (def- assign-layer-kv! ((eng int) (l i64) (nl i64) (kv-base int) (kv-lbytes i64)) -> i64 !ffi
+    (if (fx>= l nl) 0
+      (progn
+        (ffi-write-u64 (+ (cu/eng-u64 eng (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))) (cu/LYR_KV)
+                       (+ kv-base (fx* l kv-lbytes)))
+        (assign-layer-kv! eng (fx+ l 1) nl kv-base kv-lbytes))))
+
+  ;; Computes the KV block count from cuMemGetInfo_v2 AFTER weights + scratch are resident:
+  ;; budget = free - (floor((1 - gpu_mem_util) * total) + 512 MiB), capped by max_kv_blocks (>0) and INT32_MAX / 16.
+  ;; Returns the block count (>= 1) or a negative error (-1 query failure, -2 no block fits / OOM).
+  (def- kv-block-budget ((eng int) (util f64) (req-cap i64) (bpb i64)) -> i64 !ffi
+    (let ((mi (cu/cu-mem-info (+ eng (fx+ (cu/ENG_SCR) (cu/ENG_SCR_MEM))))))
+      (if (not (fx= (car mi) 0)) -1
+        (let* ((free (car (cdr mi))) (total (cdr (cdr mi)))
+               (reserve (fx+ (f64->int (f64* (f64- 1.0 util) (f64 total))) (KV_HEADROOM_BYTES)))
+               (budget (if (fx> free reserve) (fx- free reserve) 0))
+               (raw0 (fx/ budget bpb))
+               (raw (if (fx> raw0 134217727) 134217727 raw0))
+               (n (if (and (fx> req-cap 0) (fx> raw req-cap)) req-cap raw)))
+          (if (fx< n 1) -2 n)))))
+
+  ;; Sizes (cuMemGetInfo_v2), allocates and zeroes the paged KV pool, assigns per-layer slices, and allocates
+  ;; the phys_ref table. Fails closed with OOM when less than one block fits.
+  (def eng-alloc-kv! ((eng int) (util f64) (req-cap i64)) -> i64 !ffi
+    (let* ((nl (cu/info-i32 eng 16)) (nkv (cu/info-i32 eng 24))
+           (bpb (fx* (fx* nl nkv) 8192))
+           (n (kv-block-budget eng util req-cap bpb)))
+      (if (fx< n 1) n
+        (let* ((kv-bytes (fx* n bpb))
+               (ar (alloc-dev! eng (cu/ENG_DKV) kv-bytes t))
+               (st (cu/eng-u64 eng (cu/ENG_STREAM)))
+               (prf (cu/c-calloc n 4)))
+          (cu/eng-set-u64 eng (cu/ENG_H_PHYS_REF) prf)
+          (if (or (not (fx= ar 0)) (= prf 0)) -3
+            (let* ((mr (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DKV)) 0 kv-bytes st))
+                   (sr (cu/cu-stream-sync st)))
+              (if (not (and (fx= mr 0) (fx= sr 0))) -4
+                (progn
+                  (ffi-write-i32 (+ eng (cu/ENG_INFO)) 40 n)
+                  (ffi-write-i32 (+ eng (cu/ENG_INFO)) 44 (fx* n 16))
+                  (assign-layer-kv! eng 0 nl (cu/eng-u64 eng (cu/ENG_DKV)) (fx* (fx* n nkv) 8192))
+                  n))))))))
+
+  ;; Frees the device scratch/control buffers (and the paged KV pool) that remain after weights/FSM are freed.
+  (def- dev-buf-offsets () -> (list i64)
+    (list (cu/ENG_DDESC0) (cu/ENG_DDESC1) (cu/ENG_DSAMP0) (cu/ENG_DSAMP1) (cu/ENG_DSPEC0) (cu/ENG_DSPEC1)
+          (cu/ENG_DBT) (cu/ENG_DKV) (cu/ENG_DHID) (cu/ENG_DNORM) (cu/ENG_DQKV) (cu/ENG_DQ) (cu/ENG_DATTN)
+          (cu/ENG_DPROJ) (cu/ENG_DFFN) (cu/ENG_DMLP) (cu/ENG_DXF16) (cu/ENG_DLOG_HID) (cu/ENG_DLOGITS)
+          (cu/ENG_DLOGITS1) (cu/ENG_DPART) (cu/ENG_DDEC_O) (cu/ENG_DDEC_M) (cu/ENG_DDEC_L) (cu/ENG_DFSM_SID)
+          (cu/ENG_DFSM_ST) (cu/ENG_DFSM_TAB) (cu/ENG_DSHARED) (cu/ENG_DTP_STAGE) (cu/ENG_DTP_FLAGS)
+          (cu/ENG_DTP_ABORT) (cu/ENG_DTP_EPOCH) (cu/ENG_DTP_META)))
+
+  ;; Frees (checked, through the process quarantine, with the exact size recorded at allocation) the device buffer stored
+  ;; at every engine offset of offs; returns the number of buffers whose cuMemFree FAILED (retained by the quarantine,
+  ;; never orphaned).
+  (def- free-dev-list! ((eng int) (scr int) (dev i64) (offs (list i64)) (acc i64)) -> i64 !ffi
+    (if (null offs) acc
+      (free-dev-list! eng scr dev (cdr offs)
+        (fx+ acc (quar/free-q! scr dev (cu/eng-u64 eng (car offs)) (cu/eng-sized eng (car offs)))))))
+
+  ;; Frees the temporaries parked by a FAILED stream drain (AWQ repack inputs, verifier buffers): the drain of destroy
+  ;; succeeded, so no kernel can still touch them. Returns the number of quarantined (failed) frees.
+  (def- free-parked! ((eng int) (scr int) (dev i64) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i 4) acc
+      (let* ((off (fx+ (cu/ENG_PARK) (fx* i 16)))
+             (q (quar/free-q! scr dev (cu/eng-u64 eng off) (ffi-read-i64-fx eng (fx+ off 8)))))
+        (cu/eng-set-u64 eng off 0)
+        (free-parked! eng scr dev (fx+ i 1) (fx+ acc q)))))
+
+  ;; Releases (checked, through the process quarantine) the completion events, the stream and the four pinned descriptor /
+  ;; result buffers; returns the number of failed releases (each retained by the quarantine, never orphaned).
+  (def- free-handles! ((eng int) (scr int) (dev i64)) -> i64 !ffi
+    (let* ((e0 (quar/event-del! scr dev (cu/eng-u64 eng (cu/ENG_EV0))))
+           (e1 (quar/event-del! scr dev (cu/eng-u64 eng (cu/ENG_EV1))))
+           (sq (quar/stream-del! scr dev (cu/eng-u64 eng (cu/ENG_STREAM))))
+           (d0 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_HDESC0)) (cu/AS_STEP_DESC_BYTES)))
+           (d1 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_HDESC1)) (cu/AS_STEP_DESC_BYTES)))
+           (r0 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_HRES0)) (cu/AS_STEP_RESULT_BYTES)))
+           (r1 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_HRES1)) (cu/AS_STEP_RESULT_BYTES))))
+      (fx+ (fx+ (fx+ e0 e1) (fx+ sq d0)) (fx+ (fx+ d1 r0) r1))))
+
+  ;; Frees every device scratch/control buffer and the KV pool; returns the number of quarantined (failed) frees.
+  (def- free-dev-bufs! ((eng int)) -> i64 !ffi
+    (free-dev-list! eng (+ eng (cu/ENG_SCR)) (cu/eng-i32 eng (cu/ENG_DEV_ID)) (dev-buf-offsets) 0))
+
+  ;; Drain-checked teardown. The stream is drained FIRST: when the drain FAILS, kernels or DMA may still touch the
+  ;; pinned descriptors/results and every device buffer, so NOTHING is freed (all of it, the engine record and the
+  ;; primary context reference are QUARANTINED = deliberately leaked), the engine is poisoned and -24 is returned. An
+  ;; engine already marked quarantined (a failed NULL-stream HtoD fence may leave DMA pending against any buffer it
+  ;; owns, see cu-htod-sync) is treated the same way even when this drain succeeds.
+  ;; After a clean drain the allocations that earlier engines / sessions could not release are retried first (process
+  ;; quarantine, as_quar.aln), then every allocation of eng is freed, including the temporaries parked by a failed stream
+  ;; drain of a repack / verifier (they were kept, never freed under in-flight work, until this confirmed drain). EVERY
+  ;; release is checked: the events, the stream and the pinned buffers too (a failed cuEventDestroy / cuStreamDestroy /
+  ;; cuMemFreeHost moves the handle into its pre-reserved quarantine record, retried like a device entry), and every
+  ;; cuMemFree carries the exact allocation size: a FAILED one is never dropped, its (pointer, bytes) moves
+  ;; into the process quarantine (still accounted, retried by every later create / destroy of the device, one extra
+  ;; primary-context reference held meanwhile), so no device bytes are orphaned while another engine keeps the primary
+  ;; context alive, and the destroy reports -25.
+  ;; The device context state is ENG_HAS_CTX: 1 = the primary context is retained, 2 = it was also installed as the
+  ;; current context. The quarantine drain and the restore of the caller's context run ONLY at 2 (an engine whose
+  ;; cuCtxSetCurrent failed never had its context current: a drain there would run under the caller's context); the
+  ;; engine's own reference is released at 1 and 2.
+  ;; THEN (restore = t) the caller's context prev is restored, and only when that restore succeeded is the engine's own
+  ;; primary context reference released (release-ref!: a reference the quarantine could not retain for itself is handed to
+  ;; it, a release that fails is retried): it is never released while it may still be current on this thread (matches the
+  ;; diagnostic sessions). A failed restore forfeits the release and yields -23.
+  ;; Zero allocation in teardown: the device header of the quarantine was reserved before the engine's first GPU allocation
+  ;; (quar/reserve-dev!, ENG_HAS_CTX >= 1) and every device allocation reserved its quarantine record before cuMemAlloc
+  ;; (quar/alloc!), so a failed cuMemFree below moves its pointer into a record that already exists and the teardown needs no
+  ;; calloc. The engine's reservation is released last (quar/release-dev!), after the context reference.
+
+  ;; Frees everything of eng after a checked drain (see the teardown rule above) and settles the caller's context.
+  ;; Returns 0, -23 (caller context not restored), -24 (drain failed, everything quarantined) or -25 (at least one
+  ;; cuMemFree failed and its allocation is retained by the process quarantine).
+  (def- destroy-core! ((eng int) (release-ctx bool) (restore bool) (prev int)) -> i64 !ffi
+    (let* ((st (cu/eng-u64 eng (cu/ENG_STREAM)))
+           (hc (cu/eng-i32 eng (cu/ENG_HAS_CTX)))
+           (has-ctx (fx>= hc 1))
+           (ctx-cur (fx= hc 2))
+           (scr (+ eng (cu/ENG_SCR)))
+           (dev-id (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (sr (if (= st 0) 0 (cu/cu-stream-sync st))))
+      (if (or (not (fx= sr 0)) (cu/quarantined? eng))
+        (progn (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil) (cu/eng-poison! eng -24))
+        (progn
+          (if ctx-cur (quar/drain! scr dev-id) nil)
+          (let* ((q-fsm (fsmh/as-free-all-fsm eng))
+                 (q-w (ckpt/as-free-layer-weights eng))
+                 (q-p (fx+ (free-parked! eng scr dev-id 0 0) (free-handles! eng scr dev-id)))
+                 (q-dev (free-dev-bufs! eng)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_BT_MIRROR)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_PHYS_REF)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_VSCRATCH)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_MODEL_DIR)))
+            (let ((rr (if (and restore ctx-cur) (cu/cu-ctx-set prev) 0)))
+              (if (and has-ctx release-ctx (fx= rr 0)) (quar/release-ref! dev-id) nil)
+              (if has-ctx (quar/release-dev! dev-id) nil)
+              (cu/c-free eng)
+              (cond
+                ((not (fx= rr 0)) -23)
+                ((fx> (fx+ (fx+ q-fsm q-p) (fx+ q-w q-dev)) 0) -25)
+                (t 0))))))))
+
+  ;; Drains + frees eng, restores the caller's context of the ctx-enter guard result g = (rc . prev), THEN releases the
+  ;; primary context (-24 and full quarantine when the drain fails); the primary context must be current on entry.
+  (def eng-destroy! ((eng int) (g (pair i64 int))) -> i64 !ffi (destroy-core! eng t (fx= (car g) 0) (cdr g)))
+
+  ;; Same teardown but FORFEITS both the context restore and the primary-context release: used when the caller's context
+  ;; could not be restored, so eng's primary context may still be current on this thread and must not be released.
+  (def eng-destroy-keep-ctx! ((eng int)) -> i64 !ffi (destroy-core! eng nil nil 0)))
