@@ -492,6 +492,11 @@
                                      (mp-tape-emit (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-u32! sb (fxor k3b 3640655872)) n2) src o2 e2) stk src tv (fx+ it 2) (fx- lrem (fx+ n2 5)) nt cur (fx- sdk1 1)))
                                     (t (mp-tape-emit (strbuf-push-u16! (strbuf-push-byte! sb 162) u16) stk src tv (fx+ it 1) (fx- lrem 3) (fx- top 2) cur sdk1)))
                                   (mp-tape-emit (strbuf-push-u16! (strbuf-push-byte! sb 162) u16) stk src tv (fx+ it 1) (fx- lrem 3) (fx- top 2) cur sdk1))))
+                             ((and (fx= k2 10) (let ((c2 (fxshr w2 4)) (sd2 (fx- sdk1 1)))
+                                                 (and (fx> c2 0) (fx< c2 16) (fx>= lrem 4) (fx< (fxand (fxshr sd2 30) 255) (fxand (fxshr sd2 38) 255)))))
+                              (let* ((c2 (fxshr w2 4)) (sd2 (fx- sdk1 1)) (sp (fxand (fxshr sd2 20) 1023))
+                                     ((stk1 !i32-vec) (put (put (put stk sp (fx- top 2)) (fx+ sp 1) (fxand cur 1073741823)) (fx+ sp 2) (fxshr cur 30))))
+                                (mp-tape-emit (strbuf-push-u32! sb (fxor k3b (fxshl (fx+ 144 c2) 24))) stk1 src tv (fx+ it 2) (fx- lrem 4) (fxshl c2 3) -1 (fx+ sd2 1076887552))))
                              (t (mp-tape-emit (strbuf-push-u16! (strbuf-push-byte! sb 162) u16) stk src tv (fx+ it 1) (fx- lrem 3) (fx- top 2) cur sdk1)))))
                         (t
                          (mp-tape-emit (strbuf-push-u16! (strbuf-push-byte! sb 162) u16) stk src tv (fx+ it 1) (fx- lrem 3) (fx- top 2) cur sdk1)))))
@@ -539,15 +544,8 @@
                       ((fx< m 2147483648) (if (fx< lrem 5) (mp-emit-fail sb) (mp-emit-next (put32 (strbuf-push-byte! sb 210) (fx- 4294967295 m)) stk src tv (fx+ it 1) (fx- lrem 5) top prev sdk1)))
                       (t (mp-emit-call-cold sb stk src tv it lrem top prev sdk1 w k)))))
                ((10 11)
-                 (let* ((c (fxshr w 4))
-                        (is-map (fx= k 11))
-                        (hd
-                          (cond
-                            ((fx< c 16) 1)
-                            ((fx< c 65536) 3)
-                            (t 5)))
-                        (curd (fxand (fxshr sdk1 30) 255))
-                        (dcap (fxand (fxshr sdk1 38) 255)))
+                (let* ((c (fxshr w 4)) (is-map (fx= k 11)) (hd (cond ((fx< c 16) 1) ((fx< c 65536) 3) (t 5)))
+                       (curd (fxand (fxshr sdk1 30) 255)) (dcap (fxand (fxshr sdk1 38) 255)))
                    (cond
                      ((or (fx< c 0) (fx> c 200000) (fx>= curd dcap) (fx< lrem hd)) (mp-emit-fail sb))
                      ((fx= c 0) (mp-emit-next (strbuf-push-byte! sb (if is-map 128 144)) stk src tv (fx+ it 1) (fx- lrem 1) top prev sdk1))
@@ -701,6 +699,13 @@
                (or (not ,utf8) (fx= (fxand __t2 31) 0) (mp-utf8-fast ,s (fx+ ,ke 1) (fxand __t2 31))))
           (let* ((__ln (fxand __t2 31)) (__st (fx+ ,ke 1)))
             (mp-tape-loop (put ,tv1 (fx+ ,ti 1) (fxor 8 (fxor (fxshl __ln 4) (fxshl __st 32)))) ,stk ,s ,limit (fx+ __st __ln) (fx+ ,ti 2) (fx+ ,sz (fx+ __ln 4)) (fx- ,left 2) __nt ,cur ,sp-d)))
+         ((and (fx> __t2 144) (fx< __t2 160)
+               (let ((__n2 (fxand __t2 15)) (__curd (fxand (fxshr ,sp-d 10) 255)) (__dcap (fxand (fxshr ,sp-d 26) 255)))
+                 (and (fx< __curd __dcap) (fx<= __n2 (fx- ,limit (fx+ ,ke 1))) (fx<= __n2 (fx- ,left 2)))))
+          (let* ((__n2 (fxand __t2 15)) (__curd (fxand (fxshr ,sp-d 10) 255)) (__md (fxand (fxshr ,sp-d 18) 255))
+                 (__inc (if (fx> (fx+ __curd 1) __md) 262144 0)) (__sp (fxand ,sp-d 1023))
+                 ((__stk1 !i32-vec) (put (put (put ,stk __sp (fx- ,top 2)) (fx+ __sp 1) (fxand ,cur 1073741823)) (fx+ __sp 2) (fxshr ,cur 30))))
+            (mp-tape-loop (put ,tv1 (fx+ ,ti 1) (fxor 10 (fxshl __n2 4))) __stk1 ,s ,limit (fx+ ,ke 1) (fx+ ,ti 2) (fx+ ,sz 4) (fx- ,left 2) (fxshl __n2 3) -1 (fx+ ,sp-d (fx+ 1027 __inc)))))
          (t (mp-tape-loop ,tv1 ,stk ,s ,limit ,ke (fx+ ,ti 1) (fx+ ,sz 3) (fx- ,left 1) (fx- ,top 2) ,cur ,sp-d)))))
 
   ;; Flat O(1)-stack 100% zero-alloc MessagePack preorder tape decoder (top < 0 pops/finishes in-loop; 0 wr_slow).

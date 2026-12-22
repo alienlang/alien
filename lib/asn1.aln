@@ -1240,33 +1240,15 @@
   (def- skip-lines ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 10) (fx= b 13))))
       (skip-lines s (after-line s i n) n) i))
-  ;; SWAR bad-lane mask for bytes outside [32..127] (nonzero iff any byte in u64 word w is < 32 or >= 128).
-  (defmacro u64-ctl-or-hi (w)
-    `(let ((__cw ,w)) (u64-or __cw (u64- __cw (u64 2314885530818453536)))))
-  ;; Verify no byte in s[i..end) is CR/LF/CTL/non-ASCII using 8-byte u64 SWAR.
-  (def- no-crlf-ascii? ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 8) end)
-       (if (u64= (u64-and (u64-ctl-or-hi (bytes-u64-at s i)) (u64 9259542123273814144)) (u64 0))
-         (no-crlf-ascii? s (fx+ i 8) end) nil))
-      ((fx< i end) (let ((b (byte s i))) (and (fx>= b 32) (fx< b 128) (no-crlf-ascii? s (fx+ i 1) end))))
-      (t t)))
-  ;; 64-byte unrolled u64 SWAR check (zero live u64 across loads -> clean MIR GC map) that s[i..i+64) lies in [32..127].
-  (def- no-crlf-64? ((s str) (i i64)) -> bool
-    (and (u64= (u64-and (u64-or (u64-ctl-or-hi (bytes-u64-at s i)) (u64-ctl-or-hi (bytes-u64-at s (fx+ i 8)))) (u64 9259542123273814144)) (u64 0))
-         (u64= (u64-and (u64-or (u64-ctl-or-hi (bytes-u64-at s (fx+ i 16))) (u64-ctl-or-hi (bytes-u64-at s (fx+ i 24)))) (u64 9259542123273814144)) (u64 0))
-         (u64= (u64-and (u64-or (u64-ctl-or-hi (bytes-u64-at s (fx+ i 32))) (u64-ctl-or-hi (bytes-u64-at s (fx+ i 40)))) (u64 9259542123273814144)) (u64 0))
-         (u64= (u64-and (u64-or (u64-ctl-or-hi (bytes-u64-at s (fx+ i 48))) (u64-ctl-or-hi (bytes-u64-at s (fx+ i 56)))) (u64 9259542123273814144)) (u64 0))))
-  ;; Fast 4-reg 64-col LF PEM body scanner returning affine !strbuf (zero-copy freeze); 1-byte "\n" signals fallback.
+  ;; Fast 64-col LF PEM body copier (defers character validation to strict b64/base64-decode, falling back to pem-body on any error).
   (def- pem-body-fast ((s str) (i i64) (end-pos i64) (acc !strbuf)) -> !strbuf
     (cond
       ((fx<= (fx+ i 65) end-pos)
-       (if (and (fx= (byte s (fx+ i 64)) 10) (not (fx= (byte s i) 45)) (no-crlf-64? s i))
+       (if (and (fx= (byte s (fx+ i 64)) 10) (not (fx= (byte s i) 45)))
          (pem-body-fast s (fx+ i 65) end-pos (strbuf-push-slice! acc s i (fx+ i 64)))
          (strbuf-push-byte! (strbuf-clear! acc) 10)))
       ((fx= i end-pos) acc)
-      ((and (fx< (fx+ i 1) end-pos) (fx= (byte s (fx- end-pos 1)) 10)
-            (not (fx= (byte s i) 45)) (no-crlf-ascii? s i (fx- end-pos 1)))
+      ((and (fx< (fx+ i 1) end-pos) (fx= (byte s (fx- end-pos 1)) 10) (not (fx= (byte s i) 45)))
        (strbuf-push-slice! acc s i (fx- end-pos 1)))
       (t (strbuf-push-byte! (strbuf-clear! acc) 10))))
   ;; Accumulate folded Base64 in one buffer for CRLF, short-line, or malformed PEM inputs.
@@ -1283,7 +1265,7 @@
              ((r/Err _) (values nil i))))
           ((or (fx= i end) (fx= (byte s i) 45)) (values nil i))
           (else (pem-body s next n nl1 cr1 label ending (strbuf-push-slice! acc s i end)))))))
-  ;; Dispatch a matched BEGIN header to pem-body-fast via SIMD '-' scan (Base64 never contains '-') with zero-copy freeze.
+  ;; Dispatch a matched BEGIN header to pem-body-fast via SIMD '-' scan; any non-Base64/CRLF/short-line byte triggers pem-body fallback.
   (def- pem-start-body ((s str) (start i64) (n i64) (label str) (ending str)) -> (values (? Pem) i64)
     (let ((ep (bytes-find-byte-in s start n 45)) (el (len ending)))
       (if (or (fx< ep 0) (fx> (fx+ ep el) n) (not (string-eq-at s ep ending)))
@@ -1296,7 +1278,7 @@
                 (pem-body s start n -1 -1 label ending (strbuf-new (fx- ep start)))
                 (match (b64/base64-decode b64s)
                   ((r/Ok bytes) (values (vec 'pem-block label bytes) (after-line s ep2 n)))
-                  ((r/Err _) (values nil start)))))
+                  ((r/Err _) (pem-body s start n -1 -1 label ending (strbuf-new (fx- ep start)))))))
             (pem-body s start n -1 -1 label ending (strbuf-new (fx- ep start))))))))
   ;; Require the BEGIN line at the current offset and carry its exact END line forward (fast path for CERTIFICATE).
   (def- pem-one ((s str) (i i64) (n i64)) -> (values (? Pem) i64)
@@ -1345,11 +1327,13 @@
   ;; Expose decoded octets, including an empty canonical payload.
   (def (pem-bytes a) ((v a)) -> (r/Option str)
     (if (pem-block? v) (r/Some (slot v 2)) (r/None)))
-  ;; Append folded 64-col Base64 without allocating a substring or list cell per line.
+  ;; Append folded 64-col Base64 into an affine !strbuf.
   (def- pem-wrap ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx= i n) sb
-      (let ((j (if (fx< (fx+ i 64) n) (fx+ i 64) n)))
-        (pem-wrap s j n (strbuf-push-byte! (strbuf-push-slice! sb s i j) 10)))))
+    (cond
+      ((fx<= (fx+ i 64) n)
+       (pem-wrap s (fx+ i 64) n (strbuf-push-byte! (strbuf-push-slice! sb s i (fx+ i 64)) 10)))
+      ((fx< i n) (strbuf-push-byte! (strbuf-push-slice! sb s i n) 10))
+      (t sb)))
   ;; Canonically encode a strict PEM label and binary payload with 64-column Base64.
   (def (pem-encode a c) ((label a) (raw c)) -> (r/Option str)
     (if (and (stringp label) (label-ok? label) (stringp raw) (fx<= (len raw) 16777216))
