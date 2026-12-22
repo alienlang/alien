@@ -259,14 +259,14 @@
 (def- check-panels ((responsive (list (pair str str))) (names (list str))) -> nil !fs-ro
   (if (null names) nil
     (let* ((name (car names)) (svg (asset responsive name)))
-      (require (equal svg (read-file (cat "docs/assets/bench/" name ".svg"))) (cat "stale panel: " name))
+      (require (equal svg (read-file (cat "docs/assets/bench/os/" name ".svg"))) (cat "stale panel: " name))
       (check-layout svg)
       (check-panels responsive (cdr names)))))
 
 ;; Pin the committed assets to the JSON and reject layout regressions in both color themes.
 (def- check-snapshot ((data map) (panels Panels) (standalone Standalone)) -> nil !fs-ro
   (let ((responsive (funcall panels "assets" data)) (combined (funcall standalone data)))
-    (require (equal combined (read-file "docs/assets/bench-os.svg")) "standalone SVG is stale")
+    (require (equal combined (read-file "docs/assets/charts/bench-os.svg")) "standalone SVG is stale")
     (check-layout combined)
     (check-panels responsive '("os-1-light" "os-1-dark" "os-2-light" "os-2-dark"
                                "os-3-light" "os-3-dark" "os-4-light" "os-4-dark"))))

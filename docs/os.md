@@ -23,10 +23,10 @@
 ## Headline Benchmarks (Microkernel, Bare-Metal `/dev/kvm` & Wasm32)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-1-light.svg"><img src="assets/bench/os-1-light.svg" alt="AlienOS Microkernel Benchmark 1" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-2-light.svg"><img src="assets/bench/os-2-light.svg" alt="AlienOS Microkernel Benchmark 2" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os/os-1-light.svg"><img src="assets/bench/os/os-1-light.svg" alt="AlienOS Microkernel Benchmark 1" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os/os-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os/os-2-light.svg"><img src="assets/bench/os/os-2-light.svg" alt="AlienOS Microkernel Benchmark 2" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-kvm-1-light.svg"><img src="assets/bench/os-kvm-1-light.svg" alt="AlienOS Bare-Metal KVM Boot Benchmark 1" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-kvm-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-kvm-2-light.svg"><img src="assets/bench/os-kvm-2-light.svg" alt="AlienOS Bare-Metal KVM Benchmark 2" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os/os-kvm-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os/os-kvm-2-light.svg"><img src="assets/bench/os/os-kvm-2-light.svg" alt="AlienOS Bare-Metal KVM Benchmark 2" width="390"></picture>
 </p>
 
 - **Bare-metal `/dev/kvm` & Wasm32 parity:** Runs identically across the reference microkernel, scoped POSIX host, `/dev/kvm` bare-metal Ring-3 target ([Boot Guide](os-boot.md), [Bare-Metal Boot GIF](assets/alien-os-metal-boot-showcase.gif)), and a **96.2 KiB** gzip zero-import Wasm32 kernel ([Desktop Guide](os-desktop.md) | [Wireless Guide](os-wireless.md)).

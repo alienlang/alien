@@ -5,9 +5,9 @@
 ;;; (so `--check` fails immediately on JSON/SVG drift), XML-escapes all text, and enforces iPhone 13 358px
 ;;; rendered font floors (`effective_px = font_size * 358 / 390 >= 12.0px` notes/badges, `>= 13.0px` labels,
 ;;; `>= 15.0px` titles):
-;;;   - `docs/assets/bench/audio-rt-mac-{light,dark}.svg`
-;;;   - `docs/assets/bench/audio-rt-voice-{light,dark}.svg`
-;;;   - `docs/assets/bench/audio-rt-phase3-{light,dark}.svg`
+;;;   - `docs/assets/bench/audio/audio-rt-mac-{light,dark}.svg`
+;;;   - `docs/assets/bench/audio/audio-rt-voice-{light,dark}.svg`
+;;;   - `docs/assets/bench/audio/audio-rt-phase3-{light,dark}.svg`
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/audio_rt/gen_charts.aln [--check]
 (import sh :as sh)
@@ -233,7 +233,7 @@
          (lin-doc (load-json (sh/path-join root "bench/audio_rt/results.json")))
          (mac-doc (load-json (sh/path-join root "bench/audio_rt/results_mac_a64.json")))
          (w45-doc (load-json (sh/path-join root "bench/audio_rt/results_w45.json")))
-         (dir (sh/path-join root "docs/assets/bench"))
+         (dir (sh/path-join root "docs/assets/bench/audio"))
          (_ (if check-p nil (sh/exec-cmd (list "mkdir" "-p" dir) "")))
          (r1 (sync-one (sh/path-join dir "audio-rt-mac-light.svg") (render-mac-svg nil mac-doc) check-p))
          (r2 (sync-one (sh/path-join dir "audio-rt-mac-dark.svg") (render-mac-svg t mac-doc) check-p))

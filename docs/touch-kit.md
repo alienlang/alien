@@ -11,27 +11,27 @@ Every screenshot below renders the exact same single-source pure-Alien [`example
 ### Controls Gallery (Light Mode): Native Sliders, Pickers, Switches, Chips & Badges
 
 <p align="center">
-  <img src="assets/touch-kit-gallery-ios-light.png" alt="AlienTouch Kit Controls Gallery on iPhone 17 Pro iOS 26.2 UIKit Light Mode" width="250" />
+  <img src="assets/screenshots/touch-kit-gallery-ios-light.png" alt="AlienTouch Kit Controls Gallery on iPhone 17 Pro iOS 26.2 UIKit Light Mode" width="250" />
   &nbsp;&nbsp;&nbsp;
-  <img src="assets/touch-kit-gallery-android-light.png" alt="AlienTouch Kit Controls Gallery on Android 15 Material 3 Light Mode" width="250" /><br>
+  <img src="assets/screenshots/touch-kit-gallery-android-light.png" alt="AlienTouch Kit Controls Gallery on Android 15 Material 3 Light Mode" width="250" /><br>
   <em>Left: iPhone 17 Pro (iOS 26.2 UIKit: <code>UISwitch</code>, <code>UISlider</code>, <code>UIPickerView</code>, <code>UITextField</code>, SF Symbols, and floating pill tab bar). Right: Android 15 (Material 3: native <code>Switch</code>, <code>SeekBar</code>, <code>Spinner</code>, outlined chips, and Material bottom navigation bar).</em>
 </p>
 
 ### Controls Gallery (Dark Mode): WCAG AA Theme Tokens
 
 <p align="center">
-  <img src="assets/touch-kit-gallery-ios-dark.png" alt="AlienTouch Kit Controls Gallery on iPhone 17 Pro iOS 26.2 UIKit Dark Mode" width="250" />
+  <img src="assets/screenshots/touch-kit-gallery-ios-dark.png" alt="AlienTouch Kit Controls Gallery on iPhone 17 Pro iOS 26.2 UIKit Dark Mode" width="250" />
   &nbsp;&nbsp;&nbsp;
-  <img src="assets/touch-kit-gallery-android-dark.png" alt="AlienTouch Kit Controls Gallery on Android 15 Material 3 Dark Mode" width="250" /><br>
+  <img src="assets/screenshots/touch-kit-gallery-android-dark.png" alt="AlienTouch Kit Controls Gallery on Android 15 Material 3 Dark Mode" width="250" /><br>
   <em>Left: iOS 26.2 Dark theme driven by <a href="../lib/touch_kit/mob/tk_theme.aln#L26"><code>tk-theme-dark</code></a>. Right: Android 15 Dark theme with native Material <code>Switch</code>, <code>SeekBar</code>, and <code>Spinner</code>.</em>
 </p>
 
 ### 1,000-Item Virtualized Feed & Collapsing Navigation
 
 <p align="center">
-  <img src="assets/touch-kit-feed-ios-light.png" alt="AlienTouch Kit 1,000-Item Virtualized Feed on iPhone 17 Pro iOS 26.2" width="250" />
+  <img src="assets/screenshots/touch-kit-feed-ios-light.png" alt="AlienTouch Kit 1,000-Item Virtualized Feed on iPhone 17 Pro iOS 26.2" width="250" />
   &nbsp;&nbsp;&nbsp;
-  <img src="assets/touch-kit-feed-android-light.png" alt="AlienTouch Kit 1,000-Item Virtualized Feed on Android 15 Material 3" width="250" /><br>
+  <img src="assets/screenshots/touch-kit-feed-android-light.png" alt="AlienTouch Kit 1,000-Item Virtualized Feed on Android 15 Material 3" width="250" /><br>
   <em>2-column virtualized feed (1,000 items / 500 logical rows via <a href="../lib/touch_kit/mob/tk_list.aln#L37"><code>tk-virtual-grid</code></a>) with atomic one-shot pagination and collapsing header state.</em>
 </p>
 

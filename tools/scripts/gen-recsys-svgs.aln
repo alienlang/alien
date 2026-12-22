@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100/H100/B300 ML/RecSys/Tabular/GBDT SVGs.
 ;;;
-;;; Emits up to 88 responsive Light/Dark panel SVGs under docs/assets/bench/:
+;;; Emits up to 88 responsive Light/Dark panel SVGs under docs/assets/bench/ml/:
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
@@ -1164,7 +1164,7 @@
   (cond
     ((sh/symlink-p path) nil)
     (check-p (and (sh/file-p path) (equal (read-file path) content)))
-    (t (sh/write-atomic path content 420))))
+    (t (and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path content 420)))))
 
 ;; Syncs all (path . svg) pairs, failing closed in --check mode or on symlink/write error.
 (def- sync-all! ((pairs (list (pair str str))) (check-p bool)) -> bool (!io !fs !fs-ro !try)
@@ -1192,11 +1192,18 @@
            (parse-cli-args (cdr (cdr args)) check-p (car (cdr args)))))
         (t (list nil nil check-p root (cat "unknown argument '" a "'")))))))
 
-;; Returns t when any SVG filename in names exists under bdir (for fail-closed --check guards).
+;; Strips the -light.svg / -dark.svg suffix from a panel SVG filename, yielding its emit-pair stem.
+(def- svg-name-stem ((nm str)) -> str
+  (cond
+    ((s/ends-with nm "-light.svg") (sub nm 0 (fx- (len nm) 10)))
+    ((s/ends-with nm "-dark.svg") (sub nm 0 (fx- (len nm) 9)))
+    (t nm)))
+
+;; Returns t when any panel SVG in names exists at its emit-pair output path under bdir (for fail-closed --check guards).
 (def- any-file-exists-p ((bdir str) (names (list str))) -> bool (!fs-ro)
   (cond
     ((null names) nil)
-    ((sh/file-p (sh/path-join bdir (car names))) t)
+    ((sh/file-p (sh/path-join (bresp/panel-dir bdir (svg-name-stem (car names))) (car names))) t)
     (t (any-file-exists-p bdir (cdr names)))))
 
 ;; Builds 8 Light/Dark 386x416 RecSys panel SVGs from bench/ml/results_a100_recsys.json when present.
@@ -1332,5 +1339,5 @@
          (sync-all! pairs check-p)
          (print (if check-p
                   (cat "[OK] All " (str ntot) " A100/H100/B300 ML/RecSys/Tabular SVG charts are up to date.")
-                  (cat "[OK] Generated " (str ntot) " A100/H100/B300 ML/RecSys/Tabular Light/Dark SVG charts under docs/assets/bench/.")))
+                  (cat "[OK] Generated " (str ntot) " A100/H100/B300 ML/RecSys/Tabular Light/Dark SVG charts under docs/assets/bench/ml/.")))
          0)))))

@@ -3,8 +3,8 @@
 [Results](results_clean_aot_compile.json) and [native codegen guide](../../docs/designs/touch/touch-native-codegen.md#clean-aot-compile-time-zero-hot-reload-and-real-app-stripped-binary-sizes).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/touch-clean-aot-dark.svg">
-  <img src="../../docs/assets/bench/touch-clean-aot-light.svg" alt="Raw bytes for linked, stripped iOS release executables across AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI)" width="390">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/touch/touch-clean-aot-dark.svg">
+  <img src="../../docs/assets/bench/touch/touch-clean-aot-light.svg" alt="Raw bytes for linked, stripped iOS release executables across AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI)" width="390">
 </picture>
 
 These measurements use public repository apps: the multi-screen [AlienPic](../../examples/alienpic/alienpic.aln), the 10,000-row [PulseFeed](../../examples/touch/pulse_feed.aln), and five [engine workloads](workloads/). The generated backends use the same app source. The handwritten comparators are separate: PulseFeed covers the same feed scenario; the compact AlienPic Compose comparator does not reproduce the full multi-screen app.

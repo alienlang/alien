@@ -64,12 +64,12 @@
     (at (vec "@zorp" "@xen" "@nova" "@lux" "@krix" "@vix" "@luma" "@kira" "@dex" "@syla" "@talo" "@mira")
         (fxmod (if (fx< c 0) 0 c) 12)))
 
-  ;; Read-only paths into committed examples/alienpic/assets/ media.
+  ;; Read-only paths into committed examples/alienpic/assets/{photos,avatars}/ media.
   (def ap-photo-asset-path ((idx i64)) -> str
-    (cat "examples/alienpic/assets/photo_" (str (fxmod (if (fx< idx 0) 0 idx) 24)) ".jpg"))
+    (cat "examples/alienpic/assets/photos/photo_" (str (fxmod (if (fx< idx 0) 0 idx) 24)) ".jpg"))
 
   (def ap-avatar-asset-path ((creator-id i64)) -> str
-    (cat "examples/alienpic/assets/avatar_" (str (fxmod (if (fx< creator-id 0) 0 creator-id) 12)) ".jpg"))
+    (cat "examples/alienpic/assets/avatars/avatar_" (str (fxmod (if (fx< creator-id 0) 0 creator-id) 12)) ".jpg"))
 
   ;; Deterministic composite keys guaranteeing unique (photo, user) and (creator, follower) pairs.
   (def ap-like-pk ((photo-id i64) (user-id i64)) -> i64

@@ -82,7 +82,7 @@
   (if check
     (if (equal (read-file path) content) 0
       (progn (print-err (cat "[DRIFT] " path)) 1))
-    (progn (write-file path content) 0)))
+    (progn (sh/mkdir-p (sh/dirname path)) (write-file path content) 0)))
 
 ;; Render both themes from the committed target-size snapshot.
 (def- run-chart ((root str) (check bool)) -> i64 (!fs !fs-ro !io)
@@ -101,7 +101,7 @@
              (pf-arm (raw-size pf-sz "alien_direct_arm64_linked_release_os"))
              (pf-c11 (raw-size pf-sz "c11_clang_o2_linked_release"))
              (pf-hw (raw-size hw-obj "stripped_release_size_no_demo_assets"))
-             (stem (sh/path-join root "docs/assets/bench/touch-clean-aot-"))
+             (stem (sh/path-join root "docs/assets/bench/touch/touch-clean-aot-"))
              (light (emit-chart (cat stem "light.svg") (svg ap-arm ap-c11 ap-sw pf-arm pf-c11 pf-hw nil) check))
              (dark (emit-chart (cat stem "dark.svg") (svg ap-arm ap-c11 ap-sw pf-arm pf-c11 pf-hw t) check)))
         (if (= (+ light dark) 0) 0 1)))))

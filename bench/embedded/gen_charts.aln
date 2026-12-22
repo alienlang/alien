@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/embedded/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator for bench/embedded/results.json.
-;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/embedded/:
 ;;;   - embedded-native-{light,dark}.svg
 ;;;   - embedded-wasm-{light,dark}.svg
 ;;; Usage: ./build/alien-run bench/embedded/gen_charts.aln [--root <dir>] [--check]
@@ -357,6 +357,7 @@
       0
       (error (cat "stale embedded SVG: " path " (run bench/embedded/gen_charts.aln)")))
     (progn
+      (sh/mkdir-p (sh/dirname path))
       (write-file path content)
       0)))
 
@@ -368,7 +369,7 @@
          (jpath (sh/path-join root "bench/embedded/results.json"))
          (dec (j/decode (read-file jpath)))
          (doc (if (car dec) (cdr dec) (error (cat "invalid JSON in " jpath))))
-         (outd (sh/path-join root "docs/assets/bench"))
+         (outd (sh/path-join root "docs/assets/bench/embedded"))
          (_ (validate-results doc))
          (nl (render-native-svg doc nil))
          (nd (render-native-svg doc t))

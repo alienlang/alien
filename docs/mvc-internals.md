@@ -81,14 +81,14 @@ make verify-mvc
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-1-light.svg"><img src="assets/bench/mvc-1-light.svg" alt="AlienMVC M1: SSR Index (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-2-light.svg"><img src="assets/bench/mvc-2-light.svg" alt="AlienMVC M2: JSON REST API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-2-light.svg"><img src="assets/bench/web/mvc-2-light.svg" alt="AlienMVC M2: JSON REST API (req/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-3-light.svg"><img src="assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST Create (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-4-light.svg"><img src="assets/bench/mvc-4-light.svg" alt="AlienMVC M4: Validation 422 (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-5-light.svg"><img src="assets/bench/mvc-5-light.svg" alt="AlienMVC: Feature-Parity App LOC" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-6-light.svg"><img src="assets/bench/mvc-6-light.svg" alt="AlienMVC: Peak Read RSS (VmHWM)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-4-light.svg"><img src="assets/bench/web/mvc-4-light.svg" alt="AlienMVC M4: Validation 422 (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-5-light.svg"><img src="assets/bench/web/mvc-5-light.svg" alt="AlienMVC: Feature-Parity App LOC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-6-light.svg"><img src="assets/bench/web/mvc-6-light.svg" alt="AlienMVC: Peak Read RSS (VmHWM)" width="390"></picture>
 </p>
 
-Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md) with mobile-readable Light/Dark panels above, [`results.json`](../bench/web/mvc/results.json), and desktop overview SVG [`docs/assets/alienmvc-benchmarks.svg`](assets/alienmvc-benchmarks.svg) via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)):
+Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md) with mobile-readable Light/Dark panels above, [`results.json`](../bench/web/mvc/results.json), and desktop overview SVG [`docs/assets/charts/alienmvc-benchmarks.svg`](assets/charts/alienmvc-benchmarks.svg) via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)):
 
 - **Key runtime & library optimizations**:
   - SWAR header lowering, compact `30-81 B` (`39 B` typical) ChaCha20 sessions over native AVX2/NEON AEAD, cached `CookieCfg` AAD, lazy BREACH CSRF remask, lazy SID encoding, and ChaCha20-expanded 16-turn entropy pools.
