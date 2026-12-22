@@ -18,6 +18,7 @@
     e4-fill-math e4-verify-math e4-probe-op-a e4-probe-op-b
     e5-encode-argmax e5-post-step e5-prep-op-meta
     e6-prep-logits e6-span-slice e6-plan-slice e6-fill-probe-common
+    e7-radix-step e7-verify-c1-kv e7-prep-c2 e7-verify-c2-kv e7-fill-mm-xf
     set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
@@ -115,6 +116,13 @@
             ((p c-ptr) (pl i64) (f i64) (c i64) (o c-ptr) (ol i64)) -> i64)
   (extern-c c-e6-fill-probe-common "ampk_mtl_e6_fill_probe_common"
             ((wb c-ptr) (wl i64) (sb c-ptr) (sl i64)) -> i64)
+  (extern-c c-e7-radix-step "ampk_mtl_e7_radix_step"
+            ((o c-ptr) (ol i64) (k c-ptr) (kl i64) (r c-ptr) (rl i64)) -> i64)
+  (extern-c c-e7-verify-c1-kv "ampk_mtl_e7_verify_class1_kv" ((sb c-ptr) (sl i64)) -> i64)
+  (extern-c c-e7-prep-c2 "ampk_mtl_e7_prep_class2"
+            ((sb c-ptr) (sl i64) (wb c-ptr) (wl i64) (st i64)) -> i64)
+  (extern-c c-e7-verify-c2-kv "ampk_mtl_e7_verify_class2_kv" ((sb c-ptr) (sl i64)) -> i64)
+  (extern-c c-e7-fill-mm-xf "ampk_mtl_e7_fill_matmul_xf" ((xf c-ptr) (xl i64) (r i64)) -> i64)
 
   ;; AMPK_OK status code.
   (def k-ok () -> i64 0)
@@ -303,6 +311,18 @@
   ;; Wave E6 Apple host leaf: initialize common open-probe w_q8, cos_t, sin_t, and sb[128..132).
   (def e6-fill-probe-common ((wb int) (wl i64) (sb int) (sl i64)) -> i64 (!ffi)
     (c-e6-fill-probe-common wb wl sb sl))
+  ;; Wave E7 portable leaf: MSD radix partition and deferred stack frame step.
+  (def e7-radix-step ((o int) (ol i64) (k int) (kl i64) (r int) (rl i64)) -> i64 (!ffi)
+    (c-e7-radix-step o ol k kl r rl))
+  ;; Wave E7 Apple host leaf: verify Class-1 subnormal KV_WRITE output half-words.
+  (def e7-verify-c1-kv ((sb int) (sl i64)) -> i64 (!ffi) (c-e7-verify-c1-kv sb sl))
+  ;; Wave E7 Apple host leaf: prepare Class-2 witness inputs directly into sb & wb.
+  (def e7-prep-c2 ((sb int) (sl i64) (wb int) (wl i64) (st i64)) -> i64 (!ffi)
+    (c-e7-prep-c2 sb sl wb wl st))
+  ;; Wave E7 Apple host leaf: verify Class-2 fused-RoPE KV_WRITE output half-words.
+  (def e7-verify-c2-kv ((sb int) (sl i64)) -> i64 (!ffi) (c-e7-verify-c2-kv sb sl))
+  ;; Wave E7 Apple host leaf: fill exact dyadic binary32 matmul probe vector xf.
+  (def e7-fill-mm-xf ((xf int) (xl i64) (r i64)) -> i64 (!ffi) (c-e7-fill-mm-xf xf xl r))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
   ;; Validate qualification table tab of cnt entries for prefix/profile invariants.
