@@ -170,9 +170,7 @@
     -> (pair f64-vec f64-vec)
     (if (fx> k oct)
       (tw-oct1 tre tim 1 oct q half-only)
-      (let* ((ang (f64* (f64 k) step))
-             (c (mp/cos ang))
-             (s (mp/sin ang)))
+      (mp/with-oct0-sincos-m c s (f64* (f64 k) step)
         (tw-oct0 (f64-vec-set tre k c) (f64-vec-set tim k (f64- 0.0 s)) (fx+ k 1) oct q step half-only))))
 
   ;; Pass 1 variant for half-twiddles W_(2n)[0..n): reuses strictly interior even lanes 0 < k < oct from tw(n)
@@ -187,9 +185,7 @@
          (tw-oct0-odd (f64-vec-set tre k (f64-vec-ref twr j)) (f64-vec-set tim k (f64-vec-ref twi j))
            twr twi (fx+ k 1) oct q step)))
       (t
-       (let* ((ang (f64* (f64 k) step))
-              (c (mp/cos ang))
-              (s (mp/sin ang)))
+       (mp/with-oct0-sincos-m c s (f64* (f64 k) step)
          (tw-oct0-odd (f64-vec-set tre k c) (f64-vec-set tim k (f64- 0.0 s))
            twr twi (fx+ k 1) oct q step)))))
 
@@ -267,8 +263,8 @@
     -> (pair f64-vec f64-vec)
     (if (fx>= k count)
       (cons cosines sines)
-      (let ((angle (f64* (f64 k) step)))
-        (real-twiddle-loop (f64-vec-set cosines k (mp/cos angle)) (f64-vec-set sines k (mp/sin angle))
+      (mp/with-sincos-m c s (f64* (f64 k) step)
+        (real-twiddle-loop (f64-vec-set cosines k c) (f64-vec-set sines k s)
           (fx+ k 1) count step))))
 
   ;; Copies [1..oct] of cached W_(2m) into (cosines, sines) bit-for-bit identically, then computes [oct+1..count).

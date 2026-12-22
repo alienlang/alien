@@ -201,9 +201,44 @@
        (near "exp2(1/128)" (mp/exp2 0.0078125) 4607206872900645685 1)
        (near "exp2(127/128)" (mp/exp2 0.9921875) 4611637374358614513 1)))
 
+;; Verifies one angle x has bit-identical outputs from both exported sincos macros vs mp/cos and mp/sin.
+(def- sincos-macros-one ((x f64)) -> bool
+  (let ((ec (f64->bits (mp/cos x)))
+        (es (f64->bits (mp/sin x))))
+    (and (mp/with-oct0-sincos-m c s x (and (u64= (f64->bits c) ec) (u64= (f64->bits s) es)))
+         (mp/with-sincos-m c s x (and (u64= (f64->bits c) ec) (u64= (f64->bits s) es))))))
+
+;; Sweeps k in [k..400] with x = (k - 200) * 0.123456789 across all 4 quadrants and negative angles.
+(def- sincos-macros-sweep ((k i64)) -> bool
+  (cond
+    ((fx> k 400) t)
+    ((sincos-macros-one (f64* (f64 (fx- k 200)) 0.123456789))
+     (sincos-macros-sweep (fx+ k 1)))
+    (t nil)))
+
+;; Verifies exported with-oct0-sincos-m and with-sincos-m across all quadrants, edge inputs, and output-name hygiene.
+(def- sincos-macros-all () -> bool
+  (and (sincos-macros-sweep 0)
+       (sincos-macros-one 0.0)
+       (sincos-macros-one -0.0)
+       (sincos-macros-one 0.7853981633974482)
+       (sincos-macros-one 0.7853981633974483)
+       (sincos-macros-one 1.5707963267948966)
+       (sincos-macros-one -1.0e7)
+       (sincos-macros-one 1.0e7)
+       (sincos-macros-one (f64/ 1.0 0.0))
+       (sincos-macros-one (f64/ -1.0 0.0))
+       (sincos-macros-one (f64/ 0.0 0.0))
+       (mp/with-oct0-sincos-m c bytes-f64-at 0.3
+         (and (u64= (f64->bits c) (f64->bits (mp/cos 0.3)))
+              (u64= (f64->bits bytes-f64-at) (f64->bits (mp/sin 0.3)))))
+       (mp/with-sincos-m c u64-xor 1.2
+         (and (u64= (f64->bits c) (f64->bits (mp/cos 1.2)))
+              (u64= (f64->bits u64-xor) (f64->bits (mp/sin 1.2)))))))
+
 ;; Runs every group and returns the marker.
 (def main () -> str
   (if (and (gelu-tanh-cliff) (gelu-tanh-tails) (silu-tail) (pow-near-one) (gelu-exact-bound) (snan-all)
-           (exp-wide-range) (trig-paths) (odd-and-root) (pow-paths) (exp-128-guard-seam))
+           (exp-wide-range) (trig-paths) (odd-and-root) (pow-paths) (exp-128-guard-seam) (sincos-macros-all))
     "MATH_PURE_REVIEW_OK ALL_TESTS_PASSED"
     "FAIL math_pure review"))
