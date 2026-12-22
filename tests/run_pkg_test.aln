@@ -100,9 +100,9 @@
 ;;;         --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode,
 ;;;         the tiny-stream 64 MiB dictionary-claim gate (ALLOC_BYTES <= 16 MiB, was 2.1 GB: history grows with output),
-;;;         live bidirectional references against bzip2, xz and Python (also under AArch64 QEMU), and bzip2_checked
-;;;         Bzip2 stream/first-block anti-CVE conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64,
-;;;         Wasm32 compact).
+;;;         live bidirectional references against bzip2, xz and Python (also under AArch64 QEMU), bzip2_checked
+;;;         Bzip2 stream/first-block anti-CVE conformance, and xz_checked XZ v1.0.4 anti-CVE checked codec
+;;;         conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   crypto crypto & PQC pure cryptography suites (--strict-types --caps none), standalone compile checks of all 12
 ;;;         zero-capability crypto modules (core, field/scalar25519, hash, bitsliced AES, SHA-3, ML-KEM, ML-DSA, SLH-DSA, HPKE),
 ;;;         codec memory/scale bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity and linked
@@ -1664,7 +1664,20 @@
     (run-pure-a64 repo-dir alien tmp-dir "bzip2_checked" "tests/bzip2_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "bzip2_checked" "tests/bzip2_checked_test.aln")))
 
-;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, and bzip2_checked.
+;; Section xz_checked: XZ File Format v1.0.4 anti-CVE checked codec across -O1/-O2/GC64K,
+;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
+(def run-xz-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "xz_checked --strict-types --caps none" "tests/xz_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "XZ_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "xz_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/xz_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "xz_checked" "tests/xz_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "xz_checked" "tests/xz_checked_test.aln")))
+
+;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, bzip2_checked, and xz_checked.
 (def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((pure (list "--strict-types" "--caps" "none")) (suite "tests/bzip2_xz_test.aln")
          (edge "tests/bzip2_xz_edge_test.aln"))
@@ -1680,7 +1693,8 @@
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK")
-      (run-bzip2-checked repo-dir alien tmp-dir))))
+      (run-bzip2-checked repo-dir alien tmp-dir)
+      (run-xz-checked repo-dir alien tmp-dir))))
 
 ;; Check both hardware dispatch settings without giving emulation any timing interpretation: `sha` is "sha256" (SHA-NI /
 ;; ARMv8 SHA-2 switches), "sha512" (ALIEN_NO_HW_SHA), "pqc" (ALIEN_NO_HW_PQC: AVX2 Keccak-4x and NTT leaves), "modexp"
@@ -9353,7 +9367,8 @@
          (t40c (if (equal section "lz4_checked") (run-lz4-checked repo-dir alien tmp-dir t40) t40))
          (t40b (if (or all-p (equal section "bzip2xz")) (run-bzip2xz repo-dir alien tmp-dir t40c) t40c))
          (t40bc (if (equal section "bzip2_checked") (run-bzip2-checked repo-dir alien tmp-dir t40b) t40b))
-         (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40bc) t40bc))
+         (t40x (if (equal section "xz_checked") (run-xz-checked repo-dir alien tmp-dir t40bc) t40bc))
+         (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40x) t40x))
          (t42 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t41) t41))
          (t43 (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42))
          (t44 (if (or all-p (equal section "thrift")) (run-thrift repo-dir alien tmp-dir t43) t43))
@@ -9858,7 +9873,7 @@
 
 ;; Valid CLI section names accepted by run_pkg_test.aln.
 (def valid-sections ()
-  (list "pv_solar" "rheo_poly" "cryst_xrd" "pelec_motor" "gnss_nav" "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "epi_pop" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "gzip_checked" "zstd" "lz4" "lz4_checked" "bzip2xz" "bzip2_checked" "crypto" "cryptoproto"
+  (list "pv_solar" "rheo_poly" "cryst_xrd" "pelec_motor" "gnss_nav" "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "epi_pop" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "gzip_checked" "zstd" "lz4" "lz4_checked" "bzip2xz" "bzip2_checked" "xz_checked" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "quic" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
