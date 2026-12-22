@@ -141,6 +141,16 @@
        (has-p out "q4_g32_gemv 2048x2048 threads=2 gbs=")
        (not (has-p out "bitexact=0"))))
 
+;; Builds freestanding Typed Alien-S NEON leaf object for ext/ml/rt_neon_ops.h (empty tgt uses host target).
+(def- build-neon-leaf ((out str) (tgt str) (fmt str)) -> bool (!exec)
+  (let* ((base (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                     "--src" "ext/ml/kernels/rt_neon_leaves.aln" "--quoted-def" "auto"
+                     "--visibility" "hidden" "--out" out
+                     "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
+         (a1 (if (fx> (len tgt) 0) (append base (list "--target" tgt)) base))
+         (a2 (if (fx> (len fmt) 0) (append a1 (list "--format" fmt)) a1)))
+    (fx= (at (sh/exec-cmd a2 "") 0) 0)))
+
 ;; Section 1: compile mobile_ml_sampler.aln + mobile_ml_kernel_bench.aln + mobile_ml_neon_shim.c natively and run parity + --bench.
 (def run-host-native-tests ((st (list i64)) (tmp str) (sampler-aln str) (bench-aln str) (shim-c str)) -> (list i64) (!io !fs !exec)
   (let ((cc (find-host-cc)))
@@ -151,6 +161,7 @@
              (obj (cat hdir "/sampler_host.o"))
              (hdr (cat hdir "/sampler_host.h"))
              (bobj (cat hdir "/bench_host.o"))
+             (nobj (cat hdir "/rt_neon_leaves.o"))
              (bin (cat hdir "/mobile_ml_host"))
              (rc1 (sh/exec-cmd (list "build/alien" "--file" sampler-aln "--lib"
                                      "--out-obj" obj "--emit-header" hdr) ""))
@@ -158,14 +169,16 @@
                      (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "tests/multi_target/fixtures"
                                         "--caps" "io,ffi" "--file" bench-aln "--out-obj" bobj) "")
                      (vec 1 "" "")))
+             (nok (and (fx= (at rc1b 0) 0) (build-neon-leaf nobj "" "")))
              (s1 (ml-check st "Host native: compile mobile_ml_sampler.aln (--lib) + C99 header + mobile_ml_kernel_bench.aln"
-                   (and (fx= (at rc1 0) 0) (fx= (at rc1b 0) 0) (sh/file-p obj) (sh/file-p hdr) (sh/file-p bobj))))
+                   (and (fx= (at rc1 0) 0) (fx= (at rc1b 0) 0) nok (sh/file-p obj) (sh/file-p hdr) (sh/file-p bobj))))
              (darwin-arm64 (and (host-darwin-p) (host-arm64-p)))
-             (base-flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DMOBILE_ML_WITH_ALIEN"))
+             (base-flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "-DMOBILE_ML_WITH_ALIEN" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"))
              (arch-flags (if darwin-arm64 (append base-flags (list "-march=armv8.2-a+dotprod")) base-flags))
              (link-flags (if (host-darwin-p) (list "-lm") (list "-pthread" "-lm")))
-             (cc-argv (append arch-flags (list shim-c bobj obj "-o" bin) link-flags))
-             (rc2 (if (and (fx= (at rc1 0) 0) (fx= (at rc1b 0) 0)) (sh/exec-cmd cc-argv "") (vec 1 "" "")))
+             (cc-argv (append arch-flags (list shim-c bobj obj nobj "-o" bin) link-flags))
+             (rc2 (if (and (fx= (at rc1 0) 0) (fx= (at rc1b 0) 0) nok) (sh/exec-cmd cc-argv "") (vec 1 "" "")))
              (s2 (ml-check s1 "Host native: link mobile_ml_kernel_bench.o + mobile_ml_neon_shim.c + sampler_host.o (-Werror)"
                    (and (fx= (at rc2 0) 0) (sh/file-p bin))))
              (rc3 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list bin "--bench") "") (vec 1 "" "")))
@@ -210,6 +223,8 @@
          (od (cat ndk-bin "/llvm-objdump"))
          (bo-a64 (cat adir "/bench_a64.o"))
          (bo-x64 (cat adir "/bench_x64.o"))
+         (no-a64 (cat adir "/rt_neon_leaves_a64.o"))
+         (no-x64 (cat adir "/rt_neon_leaves_x64.o"))
          (so-a64 (cat adir "/libmobile_ml_bench_arm64.so"))
          (so-x64 (cat adir "/libmobile_ml_bench_x86_64.so"))
          (b1 (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux-android" "-O2" "--lib"
@@ -218,15 +233,17 @@
          (b2 (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux-android" "-O2" "--lib"
                                 "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi"
                                 "--file" bench-aln "--out-obj" bo-x64) ""))
-         (r1 (if (fx= (at b1 0) 0)
+         (na-ok (and (fx= (at b1 0) 0) (build-neon-leaf no-a64 "aarch64-none" "elf64")))
+         (nx-ok (and (fx= (at b2 0) 0) (build-neon-leaf no-x64 "x86-64-none" "elf64")))
+         (r1 (if na-ok
                (sh/exec-cmd (list cc-a64 "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-march=armv8.2-a+dotprod" "-DMOBILE_ML_JNI"
-                                  "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" shim-c bo-a64 "-lm" "-o" so-a64) "")
+                                  "-march=armv8.2-a+dotprod" "-DMOBILE_ML_JNI" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                  "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" shim-c bo-a64 no-a64 "-lm" "-o" so-a64) "")
                (vec 1 "" "")))
-         (r2 (if (fx= (at b2 0) 0)
+         (r2 (if nx-ok
                (sh/exec-cmd (list cc-x64 "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-DMOBILE_ML_JNI"
-                                  "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" shim-c bo-x64 "-lm" "-o" so-x64) "")
+                                  "-DMOBILE_ML_JNI" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                  "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" shim-c bo-x64 no-x64 "-lm" "-o" so-x64) "")
                (vec 1 "" "")))
          (s1 (ml-check st "Android NDK: cross-compile mobile_ml_kernel_bench.aln + shim JNI .so (arm64-v8a +dotprod & x86_64)"
                (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p so-a64) (sh/file-p so-x64))))
@@ -251,6 +268,7 @@
              (_mk (sh/mkdir-p qdir))
              (obj (cat qdir "/sampler_a64.o"))
              (bobj (cat qdir "/bench_a64.o"))
+             (nobj (cat qdir "/rt_neon_leaves_a64.o"))
              (bin (cat qdir "/mobile_ml_a64_static"))
              (cc-s (cat ndk-bin "/aarch64-linux-android29-clang"))
              (r1 (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux-android" "--lib"
@@ -260,10 +278,12 @@
                                        "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi"
                                        "--file" bench-aln "--out-obj" bobj) "")
                     (vec 1 "" "")))
-             (r2 (if (fx= (at r1b 0) 0)
+             (nok (and (fx= (at r1b 0) 0) (build-neon-leaf nobj "aarch64-none" "elf64")))
+             (r2 (if nok
                    (sh/exec-cmd (list cc-s "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                      "-march=armv8.2-a+dotprod" "-static" "-DMOBILE_ML_WITH_ALIEN"
-                                      shim-c bobj obj "-lm" "-o" bin) "")
+                                      "-march=armv8.2-a+dotprod" "-static"
+                                      "-DMOBILE_ML_WITH_ALIEN" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                      shim-c bobj obj nobj "-lm" "-o" bin) "")
                    (vec 1 "" "")))
              (r3 (if (fx= (at r2 0) 0)
                    (sh/exec-cmd (list "timeout" "60" qemu bin) "")
@@ -329,14 +349,17 @@
     (if (and darwin-p (host-arm64-p))
       (let* ((cc (find-host-cc))
              (bobj (cat xdir "/bench_mac.o"))
+             (nobj (cat xdir "/rt_neon_leaves_mac.o"))
              (mbin (cat xdir "/mobile_ml_macos_slice"))
              (rb (sh/exec-cmd (list "build/alien" "--target" "aarch64-apple-darwin" "-O2"
                                     "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi"
                                     "--file" bench-aln "--out-obj" bobj) ""))
-             (rc1 (if (fx= (at rb 0) 0)
+             (nok (and (fx= (at rb 0) 0) (build-neon-leaf nobj "aarch64-none" "macho64")))
+             (rc1 (if nok
                     (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                        "-march=armv8.2-a+dotprod" "-DMOBILE_ML_WITH_ALIEN"
-                                       shim-c bobj o-mac "-lm" "-o" mbin) "")
+                                       "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                       shim-c bobj o-mac nobj "-lm" "-o" mbin) "")
                     (vec 1 "" "")))
              (rc2 (if (fx= (at rc1 0) 0) (sh/exec-cmd (list mbin "--bench") "") (vec 1 "" ""))))
         (ml-check s2 "Apple macOS arm64: live parity + --bench linked with macos-arm64 Mach-O slice"

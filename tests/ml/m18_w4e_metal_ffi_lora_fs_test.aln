@@ -449,8 +449,9 @@
              (r-w2b2 (if (eq (car r-w2b1) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w2b2") r-w2b1))
              (r-w5a (if (eq (car r-w2b2) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w5a") r-w2b2))
              (r-w3 (if (eq (car r-w5a) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w3") r-w5a))
-             (r-w4d (if (eq (car r-w3) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w4d") r-w3))
-             (w2-sp (if (eq (car r-w3) 'ok) (split-defs-objs (append (cdr r-w2b1) (cdr r-w2b2) (cdr r-w5a) (cdr r-w3)) nil nil) (cons nil nil)))
+             (r-w1b (if (eq (car r-w3) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w1b") r-w3))
+             (r-w4d (if (eq (car r-w1b) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w4d") r-w1b))
+             (w2-sp (if (eq (car r-w1b) 'ok) (split-defs-objs (append (cdr r-w2b1) (cdr r-w2b2) (cdr r-w5a) (cdr r-w3) (cdr r-w1b)) nil nil) (cons nil nil)))
              (w4d-objs (if (eq (car r-w4d) 'ok)
                          (list (sh/path-join so-dir "rt_w4d_vlm_vit_rl_leaves.o")
                                (sh/path-join so-dir "rt_w4d_quant_fp8_leaves.o")
@@ -470,6 +471,12 @@
                                (list "-Iext/ml" "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_metal_ops.m")
                                all-objs
                                (list "-Wl,-unexported_symbol,_dlp_as_*" "-Wl,-unexported_symbol,_dw_fs_*"
+                                     "-Wl,-unexported_symbol,_gemm_*" "-Wl,-unexported_symbol,_gm_*"
+                                     "-Wl,-unexported_symbol,_neon_*" "-Wl,-unexported_symbol,_nn_*"
+                                     "-Wl,-unexported_symbol,_qd_*" "-Wl,-unexported_symbol,_qdl_*"
+                                     "-Wl,-unexported_symbol,_pg_*" "-Wl,-unexported_symbol,_dw_*"
+                                     "-Wl,-unexported_symbol,_fp8_*" "-Wl,-unexported_symbol,_ckpt_*"
+                                     "-Wl,-unexported_symbol,_rse_*"
                                      "-Wl,-unexported_symbol,_ck_*" "-Wl,-unexported_symbol,_xf_*"
                                      "-Wl,-unexported_symbol,_w2gf_*" "-Wl,-unexported_symbol,_w2gm_*"
                                      "-Wl,-unexported_symbol,_w2gp_*" "-Wl,-unexported_symbol,_w2ga_*"
@@ -591,10 +598,11 @@
          (w2b1 (rb/emit-ptx-overlays-into "." tmp "w2b1"))
          (w5a (if (eq (car w2b1) 'ok) (rb/emit-ptx-overlays-into "." tmp "w5a") w2b1))
          (w3 (if (eq (car w5a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w3") w5a))
-         (rc (if (eq (car w3) 'ok)
+         (w1b (if (eq (car w3) 'ok) (rb/emit-ptx-overlays-into "." tmp "w1b") w3))
+         (rc (if (eq (car w1b) 'ok)
                (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" csrc)
-                                    (cdr w2b1) (cdr w5a) (cdr w3) (list "-o" exe "-pthread" "-ldl" "-lm")) "")
-               (list 1 "" (str (cdr w3)))))
+                                    (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (list "-o" exe "-pthread" "-ldl" "-lm")) "")
+               (list 1 "" (str (cdr w1b)))))
          (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc))
          (ov (rb/emit-ptx-overlays "." "metal-msl"))
          (ov-ok (if (eq (car ov) 'ok)

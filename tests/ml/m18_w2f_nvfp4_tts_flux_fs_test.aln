@@ -272,9 +272,10 @@
              (w2b2 (rb/emit-ptx-overlays-into "." tmp "w2b2"))
              (w5a (rb/emit-ptx-overlays-into "." tmp "w5a"))
              (w3 (rb/emit-ptx-overlays-into "." tmp "w3"))
-             (_ok (wa/chk! "emit w2e/w2h/w2b2/w5a/w3"
-                           (and (eq (car w2e) 'ok) (eq (car w2h) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok))))
-             (extra (wa/dedup-strs (append w2f-objs (append (cdr w2e) (append (cdr w2h) (append (cdr w2b2) (append (cdr w5a) (cdr w3))))))))
+             (w1b (rb/emit-ptx-overlays-into "." tmp "w1b"))
+             (_ok (wa/chk! "emit w2e/w2h/w2b2/w5a/w3/w1b"
+                           (and (eq (car w2e) 'ok) (eq (car w2h) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok))))
+             (extra (wa/dedup-strs (append w2f-objs (append (cdr w2e) (append (cdr w2h) (append (cdr w2b2) (append (cdr w5a) (append (cdr w3) (cdr w1b)))))))))
              (csrc (sh/path-join tmp "w2f_ubsan.c"))
              (exe (sh/path-join tmp "w2f_ubsan"))
              (_w (write-file csrc (ubsan-harness-src)))
@@ -318,7 +319,7 @@
                                       (sh/path-join tmp "rt_quant_suite_leaves.o")))
                               (objs (list nv-o tts-o flx-o vit-o qs-o))
                               (_so (wa/audit-so-leaks! "W2F leaves" objs))
-                              (d-w2h (list "-DALIEN_ML_HAVE_W2H_LEAVES"))
+                              (d-w2h (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"))
                               (_n1 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_cuda_nvfp4.h" "ALIEN_ML_HAVE_W2F_LEAVES" d-w2h))
                               (_n2 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_cuda_tts.h" "ALIEN_ML_HAVE_W2F_LEAVES" d-w2h))
                               (_n3 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_cuda_flux.h" "ALIEN_ML_HAVE_W2F_LEAVES" d-w2h))
