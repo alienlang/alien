@@ -1629,12 +1629,12 @@
                      (if (and (eq f-base1 f-base0b) (not hu)) f-base1 (xa-air-opt-l-shl-factor-core (if hu (xa-air-opt-r1-sink-br-fn f-base1) f-base1)))))
            (fb-blks (xa-air-fn-blocks f-base))
            (fb-nb (if (vecp fb-blks) (vec-len fb-blks) 0))
-           (fb-at (xa-air-fn-attrs f-base))
-           (no-sz (not (or (xa-air-v-has-attr-p fb-at "opt-size") (xa-air-v-has-attr-p fb-at "tgt-wasm"))))
+           (fb-at (xa-air-fn-attrs f-base)) (uiv-ok (not (or (xa-air-v-has-attr-p fb-at "opt-size") (xa-air-v-has-attr-p fb-at "wasm-compact") (xa-air-v-has-attr-p fb-at "wasm-compact-mod"))))
+           (no-sz (and uiv-ok (not (xa-air-v-has-attr-p fb-at "tgt-wasm"))))
            (res
              (if (or (fx< fb-nb 3) (not (xa-air-opt-sf-has-uiv-cand-p fb-blks 1 fb-nb)))
                f-base
-               (let* ((jpre (if (and no-sz (xa-air-opt-sf-has-join-val-p fb-blks 1 fb-nb)
+               (let* ((jpre (if (and uiv-ok (xa-air-opt-sf-has-join-val-p fb-blks 1 fb-nb)
                                      (xa-air-uiv2-has-fixword-p fb-blks 0 fb-nb))
                               (xa-air-opt-uiv2-joins-fn-ex f-base (map)) (cons f-base (map))))
                       (ur0 (xa-air-uiv2-rounds-ex (car jpre) 10 -1 (map) (cdr jpre)))
@@ -1659,7 +1659,7 @@
                               (best0 (cond ((and (fx< c-all c-base) (fx<= c-all c-td)) fc) ((fx< c-td c-base) ftd) (t f-base)))
                               (cb0 (cond ((eq best0 fc) c-all) ((eq best0 ftd) c-td) (t c-base)))
                               (np (xa-air-opt-sf-max-lh-ps fb-blks 1 fb-nb 16 0)))
-                         (if (or (not no-sz) (fx< c-td c-base) (fx<= np 1) (and (fx= (map-len (cdr (xa-air-opt-sf-split-f60 (map-keys f60-all) f60-all (map) (map)))) 0) (not has-ipa))) best0
+                         (if (or (not uiv-ok) (fx< c-td c-base) (fx<= np 1) (and (fx= (map-len (cdr (xa-air-opt-sf-split-f60 (map-keys f60-all) f60-all (map) (map)))) 0) (not has-ipa))) best0
                            (let* ((fg (xa-air-opt-sf-uiv-greedy f-base (map) 0 np c-base 0 0)) (c-g (if (eq fg f-base) c-base (xa-air-opt-sf-loop-cost fg))))
                              (if (fx< c-g cb0) fg best0))))))))))
            (out (if (and (or peeled-p (not (eq f-base0b f-base0))) (not (eq res fn1))) (xa-air-opt-licm-fn res) res)))

@@ -2131,11 +2131,12 @@
             (let* ((dx (xa-be-a64-vreg-loc (xa-air-v-dst-name (car d2s)) lm vm fr))
                    (dg (xa-be-x64-op-gpr-id dx)) (rd (if (fx>= dg 0) dg 16))
                    (rx (if (fx>= xg 0) xg 17)) (rk (if (fx>= kg 0) kg 17))
+                   (m1 (if (and (fx>= xg 0) (fx>= kg 0)) 17 16))
                    (s0 (xa-be-a64-ev-mark-fused-n ctx i 3 st))
                    (s1 (if (fx>= xg 0) s0 (xa-be-a64-load-op-gpr x-op 17 lm vm fr nil dm s0)))
                    (s2 (if (fx>= kg 0) s1 (xa-be-a64-load-op-gpr k-op 17 lm vm fr nil dm s1))))
               (cons 3 (->> s2
-                        (xa-be-a64-e4 'movn 16 0 0) (xa-be-a64-e4 'lslv 16 16 rk)
+                        (xa-be-a64-e4 'movn m1 0 0) (xa-be-a64-e4 'lslv 16 m1 rk)
                         (xa-be-a64-e4 'bic-r rd rx 16) (xa-be-a64-store-gpr dx rd))))))))))
 
 ;; Match 3-insn variable bit-test `(l.shl 1 idx) + (l.and mask _) + (l.eq|l.ne _ 0) + br` for `lsrv + tbz/tbnz`.

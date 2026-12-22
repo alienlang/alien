@@ -426,7 +426,8 @@
                  (xa-air-twin-r3-splice-loop f0 hot-cands (if (fx< mrem 4) mrem 4) 360 (if (fx< mnb 320) mnb 320) mni gbc gic t gw1 on-p sp0)
                  r0))
            (f1 (nth 0 r1)) (sp1 (nth 1 r1)) (gw2 (nth 2 r1))
-           (r2 (if (and ok (fx<= (vec-len blocks) 128) (not (xa-air-v-has-attr-p at "tgt-wasm")) (fx> (map-len big-cands) 0))
+           (r2 (if (and ok (fx<= (vec-len blocks) 128) (not (xa-air-v-has-attr-p at "wasm-compact"))
+                        (not (xa-air-v-has-attr-p at "wasm-compact-mod")) (fx> (map-len big-cands) 0))
                  (xa-air-twin-r3-splice-loop f1 big-cands (if (fx< mrem 8) mrem 8) 1800 mnb mni gbc gic nil gw2 on-p sp1)
                  r1))
            (f2 (nth 0 r2)) (sp (nth 1 r2)) (gw3 (nth 2 r2))
@@ -744,6 +745,175 @@
            (ref-m (xa-air-ptw-seed-wproof-refs r3))
            (pr (xa-air-ptw-prune-loop fns exp-m top-fn ptw-m ref-m twin-bases nil nil)))
       (if (car pr) (cdr pr) fns))))
+
+;; True when `iv[i..ni)` contains any call, GC/alloc, TC store, sandbox, or arena transition op that could alter writability.
+(def- xa-air-ptw-sw-iv-has-call-p ((iv vec) (i i64) (ni i64)) -> bool
+  (if (fx>= i ni) nil
+    (let ((op (str (xa-air-inst-op (vec-ref iv i)))))
+      (if (or (xa-air-v-any-call-op-p op)
+              (equal op "l.alloc") (equal op "l.alloc.fill") (equal op "l.alloc.clo")
+              (equal op "l.gc.safepoint") (equal op "l.tc.store")
+              (equal op "h.sb.enter") (equal op "h.sb.exit")
+              (equal op "h.arena.enter") (equal op "h.arena.exit"))
+        t (xa-air-ptw-sw-iv-has-call-p iv (fx+ i 1) ni)))))
+
+;; True when blocks `b..nb-1` contain zero non-tail call instructions (so `rt_w1d_vec_writable == 0` stays invariant until tailcall).
+(def- xa-air-ptw-sw-blks-nocall-p ((blks vec) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) t
+    (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+      (if (xa-air-ptw-sw-iv-has-call-p iv 0 (vec-len iv)) nil (xa-air-ptw-sw-blks-nocall-p blks (fx+ b 1) nb)))))
+
+;; Resolve the SSA variable name of `pnm` inside fallback block `b5` given `fbref` arguments `fargs` and `b5`'s params `b5ps`.
+;; If `pnm` is forwarded as `fargs[k]`, returns `b5ps[k]`; otherwise `pnm` is dominated directly from `ptw_sb`.
+(def- xa-air-ptw-sw-fb-pnm (pnm fargs b5ps)
+  (cond
+    ((or (null fargs) (null b5ps)) pnm)
+    ((and (eq (xa-air-v-op-tag (car fargs)) 'var) (equal (xa-air-v-op-arg1 (car fargs)) pnm))
+     (xa-air-v-param-name (car b5ps)))
+    (t (xa-air-ptw-sw-fb-pnm pnm (cdr fargs) (cdr b5ps)))))
+
+;; Match standard single-param `ptw-wrap` entry blocks `0..4` (`ptw_sb`, `ptw_tg`, `ptw_hd`, `ptw_ow`, `ptw_go` -> `<fn>__pwf`).
+;; Returns `(list idx sub fb-pnm nocall-p fbref priv-ok-p)` or nil.
+(def- xa-air-ptw-sw-info (fn cw-act exp-m top-fn)
+  (let* ((at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (or (not (xa-air-v-has-attr-p at "ptw-wrap")) (fx< nb 6)) nil
+      (let* ((b0 (vec-ref blks 0)) (b1 (vec-ref blks 1)) (b2 (vec-ref blks 2)) (b3 (vec-ref blks 3)) (b4 (vec-ref blks 4)) (b5 (vec-ref blks 5)))
+        (if (not (and (equal (str (xa-air-blk-name b0)) "ptw_sb") (equal (str (xa-air-blk-name b1)) "ptw_tg")
+                      (equal (str (xa-air-blk-name b2)) "ptw_hd") (equal (str (xa-air-blk-name b3)) "ptw_ow")
+                      (equal (str (xa-air-blk-name b4)) "ptw_go"))) nil
+          (let* ((t0 (xa-air-blk-term b0)) (t4 (xa-air-blk-term b4))
+                 (a0 (if (null t0) nil (xa-air-term-args t0))) (a4 (if (null t4) nil (xa-air-term-args t4)))
+                 (i1 (xa-air-blk-insts b1)) (i2 (xa-air-blk-insts b2))
+                 (twn (cat (str (xa-air-fn-name fn)) "__pwf")))
+            (if (not (and (not (null t0)) (equal (str (xa-air-term-op t0)) "br") (fx= (xa-list-len a0) 3)
+                          (eq (xa-air-v-op-tag (nth 2 a0)) 'blk-ref) (equal (str (xa-air-v-op-arg1 (nth 2 a0))) (str (xa-air-blk-name b5)))
+                          (not (null t4)) (equal (str (xa-air-term-op t4)) "tailcall") (pairp a4)
+                          (eq (xa-air-v-op-tag (car a4)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car a4))) twn)
+                          (fx>= (vec-len i1) 1) (equal (str (xa-air-inst-op (vec-ref i1 0))) "l.val.bits")
+                          (fx>= (vec-len i2) 3) (equal (str (xa-air-inst-op (vec-ref i2 2))) "l.eq"))) nil
+              (let* ((vb-as (xa-air-inst-args (vec-ref i1 0))) (eq-as (xa-air-inst-args (vec-ref i2 2)))
+                     (pnm (if (and (pairp vb-as) (eq (xa-air-v-op-tag (car vb-as)) 'var)) (xa-air-v-op-arg1 (car vb-as)) ""))
+                     (sub (if (and (fx= (xa-list-len eq-as) 2) (eq (xa-air-v-op-tag (nth 1 eq-as)) 'imm-i)) (xa-air-v-op-arg1 (nth 1 eq-as)) -1))
+                     (idx (xa-air-opt-ll-pidx (xa-air-blk-params b0) pnm 0))
+                     (fbref (nth 2 a0))
+                     (fb-pnm (xa-air-ptw-sw-fb-pnm pnm (xa-air-v-op-arg2 fbref) (xa-air-blk-params b5)))
+                     (vis-ok (if cw-act
+                               (and (not (xa-air-ptw-cw-fn-exported-p fn exp-m top-fn))
+                                    (or (xa-air-v-has-attr-p at "mod-local") (xa-air-v-has-attr-p at "closed-world") (xa-air-v-has-attr-p at "private")))
+                               (or (xa-air-v-has-attr-p at "mod-local") (xa-air-v-has-attr-p at "private")))))
+                (if (or (fx< idx 0) (fx< sub 0)) nil
+                  (list idx sub fb-pnm (xa-air-ptw-sw-blks-nocall-p blks 5 nb) fbref
+                        (and vis-ok (not (xa-air-v-has-attr-p at "entry")) (not (xa-air-v-has-attr-p at "ffi-export"))
+                             (not (xa-air-v-has-attr-p at "wproof-body")) (not (xa-air-v-has-attr-p at "isr")))))))))))))
+
+;; Collect `fn-name -> sw-info` for all single-param `ptw-wrap` functions in `fns`.
+(def- xa-air-ptw-sw-collect (fns cw-act exp-m top-fn acc)
+  (if (null fns) acc
+    (let ((inf (xa-air-ptw-sw-info (car fns) cw-act exp-m top-fn)))
+      (xa-air-ptw-sw-collect (cdr fns) cw-act exp-m top-fn (if (null inf) acc (put acc (str (xa-air-fn-name (car fns))) inf))))))
+
+;; Scan operand list `ops` (descending into `blk-ref`/`sw-arm`) marking any `info-m` fn as `bad` and any `__pwf` as referenced.
+(def- xa-air-ptw-sw-mark-ops (ops info-m pwf-m bad-m)
+  (if (null ops) (cons pwf-m bad-m)
+    (let* ((o (car ops)) (tg (car o)) (rem (cdr ops)))
+      (cond
+        ((eq tg 'imm-sym)
+         (let ((s (str (nth 1 o))))
+           (xa-air-ptw-sw-mark-ops rem info-m
+             (if (and (fx> (len s) 5) (string-eq-at s (fx- (len s) 5) "__pwf")) (put pwf-m s t) pwf-m)
+             (if (has info-m s) (put bad-m s t) bad-m))))
+        ((eq tg 'blk-ref)
+         (let ((ea (nth 2 o)))
+           (xa-air-ptw-sw-mark-ops (cond ((null ea) rem) ((null rem) ea) (t (xa-append-fast ea rem))) info-m pwf-m bad-m)))
+        ((eq tg 'sw-arm) (xa-air-ptw-sw-mark-ops (cons (nth 2 o) rem) info-m pwf-m bad-m))
+        (t (xa-air-ptw-sw-mark-ops rem info-m pwf-m bad-m))))))
+
+;; Scan instruction vector `iv[i..ni)` of caller `g` for symbol refs (`pwf-m` / `bad-m`).
+(def- xa-air-ptw-sw-scan-iv ((iv vec) (i i64) (ni i64) info-m pwf-m bad-m)
+  (if (fx>= i ni) (cons pwf-m bad-m)
+    (let ((r (xa-air-ptw-sw-mark-ops (xa-air-inst-args (vec-ref iv i)) info-m pwf-m bad-m)))
+      (xa-air-ptw-sw-scan-iv iv (fx+ i 1) ni info-m (car r) (cdr r)))))
+
+;; Scan blocks `b..nb-1` of `fn` (skipping `b == 4` when `skip-go-p` is true = own `ptw_go`), tracking valid guarded tailcalls.
+(def- xa-air-ptw-sw-scan-blks ((blks vec) (b i64) (nb i64) skip-go-p g-inf info-m pwf-m bad-m ok-m)
+  (cond
+    ((fx>= b nb) (list pwf-m bad-m ok-m))
+    ((and skip-go-p (fx= b 4))
+     (xa-air-ptw-sw-scan-blks blks (fx+ b 1) nb skip-go-p g-inf info-m pwf-m bad-m ok-m))
+    (t
+     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
+            (r0 (xa-air-ptw-sw-scan-iv iv 0 (vec-len iv) info-m pwf-m bad-m))
+            (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+            (tas (if (null tm) nil (xa-air-term-args tm))))
+       (if (and (equal top "tailcall") (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym))
+         (let* ((cnm (str (xa-air-v-op-arg1 (car tas)))) (cargs (cdr tas))
+                (r1 (xa-air-ptw-sw-mark-ops cargs info-m (car r0) (cdr r0)))
+                (pm1 (if (and (fx> (len cnm) 5) (string-eq-at cnm (fx- (len cnm) 5) "__pwf")) (put (car r1) cnm t) (car r1)))
+                (cinf (get info-m cnm))
+                (guarded (and (not (null cinf)) (not (null g-inf)) (nth 3 g-inf) (fx>= b 5)
+                              (fx= (nth 1 cinf) (nth 1 g-inf))
+                              (let ((fidx (nth 0 cinf)))
+                                (and (fx< fidx (xa-list-len cargs))
+                                     (let ((fa (nth fidx cargs)))
+                                       (and (eq (xa-air-v-op-tag fa) 'var)
+                                            (equal (xa-air-v-op-arg1 fa) (nth 2 g-inf)))))))))
+           (xa-air-ptw-sw-scan-blks blks (fx+ b 1) nb skip-go-p g-inf info-m pm1
+             (if (and (not (null cinf)) (not guarded)) (put (cdr r1) cnm t) (cdr r1))
+             (if guarded (put ok-m cnm t) ok-m)))
+         (let ((r1 (if (null tm) r0 (xa-air-ptw-sw-mark-ops tas info-m (car r0) (cdr r0)))))
+           (xa-air-ptw-sw-scan-blks blks (fx+ b 1) nb skip-go-p g-inf info-m (car r1) (cdr r1) ok-m)))))))
+
+;; Scan all functions in `fns` building `(list pwf-ext-ref bad-m ok-m)`.
+(def- xa-air-ptw-sw-scan-fns (fns info-m pwf-m bad-m ok-m)
+  (if (null fns) (list pwf-m bad-m ok-m)
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (ginf (get info-m nm))
+           (blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0))
+           (r (xa-air-ptw-sw-scan-blks blks 0 nb (not (null ginf)) ginf info-m pwf-m bad-m ok-m)))
+      (xa-air-ptw-sw-scan-fns (cdr fns) info-m (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; Collect wrappers `nm` eligible for dead `ptw-wrap` dispatch elision + dead `<nm>__pwf` deletion.
+(def- xa-air-ptw-sw-pick (ks info-m data-refs pwf-m bad-m ok-m kill-w kill-t)
+  (if (null ks) (cons kill-w kill-t)
+    (let* ((nm (car ks)) (inf (get info-m nm)) (twn (cat nm "__pwf"))
+           (go (and (nth 5 inf) (has ok-m nm) (not (has bad-m nm))
+                    (not (has data-refs nm)) (not (has data-refs twn)) (not (has pwf-m twn)))))
+      (xa-air-ptw-sw-pick (cdr ks) info-m data-refs pwf-m bad-m ok-m
+        (if go (put kill-w nm inf) kill-w) (if go (put kill-t twn t) kill-t)))))
+
+;; Rewrite `fns`, folding dead `ptw_sb` dispatch in `kill-w` straight to fallback `fbref` while preserving any hoisted SSA
+;; definitions in `b0` (then running CFG DCE + SSA DCE to drop unreachable `ptw_tg..ptw_go` and dead `ptw_sb` checks).
+(def- xa-air-ptw-sw-apply (fns kill-w acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))))
+      (if (has kill-w nm)
+        (let* ((inf (get kill-w nm)) (fbref (nth 4 inf)) (blks (xa-air-fn-blocks fn)) (b0 (vec-ref blks 0))
+               (nb0 (xa-air-mk-blk 0 (xa-air-blk-name b0) (xa-air-blk-params b0) (xa-air-blk-insts b0)
+                      (xa-air-mk-term "jump" (list fbref) nil nil) (xa-air-blk-attrs b0)))
+               (nblks (vec-set blks 0 nb0))
+               (fn1 (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                      (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (map) nil (map)
+                      (xa-air-ptw-drop-attr (xa-air-fn-attrs fn) "ptw-wrap" nil)))
+               (fn2 (xa-air-opt-dce-fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn1 nblks)))))
+          (xa-air-ptw-sw-apply (cdr fns) kill-w (cons fn2 acc)))
+        (xa-air-ptw-sw-apply (cdr fns) kill-w (cons fn acc))))))
+
+;; General-purpose whole-module dead `ptw-wrap` dispatch elision: after `__pwf` inlining leaves a private single-param
+;; `f__pwf` with zero callers outside `f`'s own `ptw_go` and every caller of `f` is a call-free `ptw-wrap` forwarding
+;; the same already-failed checked param, fold `f`'s redundant `ptw_sb` dispatch to fallback so `f__pwf` becomes dead.
+;; Requires whole-module function list (skipped when `cw-ctx` is `'subset`); honors `cw-ctx` exports when active.
+(def xa-air-ptw-strip-dead-wraps (fns mod-data cw-ctx)
+  (if (eq cw-ctx 'subset) fns
+    (let* ((cw-act (and (vecp cw-ctx) (vec-ref cw-ctx 0)))
+           (exp-m (if cw-act (vec-ref cw-ctx 1) (map)))
+           (top-fn (if cw-act (vec-ref cw-ctx 2) ""))
+           (info-m (xa-air-ptw-sw-collect fns cw-act exp-m top-fn (map))))
+      (if (fx< (map-len info-m) 2) fns
+        (let* ((sc (xa-air-ptw-sw-scan-fns fns info-m (map) (map) (map)))
+               (drefs (if (and cw-act (eq mod-data (vec-ref cw-ctx 4)))
+                        (vec-ref cw-ctx 5)
+                        (xa-air-ptw-build-roots mod-data exp-m top-fn)))
+               (pk (xa-air-ptw-sw-pick (map-keys info-m) info-m drefs (nth 0 sc) (nth 1 sc) (nth 2 sc) (map) (map))))
+          (if (fx= (map-len (car pk)) 0) fns (xa-air-ptw-sw-apply fns (car pk) nil)))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Section 3: Component A3 -- Stable-Ordinal Parallel --opt-notes Scatter
