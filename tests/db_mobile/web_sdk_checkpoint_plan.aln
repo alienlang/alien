@@ -1,0 +1,366 @@
+;;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors.
+
+(module web_sdk_checkpoint_plan
+  (export run-ckpt-sync-and-close)
+  (import web_sdk_plan :as w)
+
+  ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 1.
+  (def- run-ckpt-sync-and-close-part-1 () -> (list any)
+    '(
+      (bind "o23" (call (ref "mkOpfs")))
+      (bind "h23"
+        (call (ref "mkHost") (ref "o23") 901 (object (entry "core" (ref "coreWasmMod")))
+          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "CkptApp") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal") (entry "profile" "core")
+            (entry "host" (ref "h23")))))
+      (bind "d23"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "CkptApp") (entry "profile" "core") (entry "host" (ref "h23"))))))
+      (await
+        (call (field (ref "d23") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "alpha-before-ckpt" (big "10"))))))
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "beta-before-ckpt" (big "20")))))))))
+      (bind "ck1" (await (call (field (ref "d23") "maintainCheckpoint"))))
+      (await
+        (call (field (ref "d23") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "3")) (entry "values" (array (big "3") "gamma-after-ck1" (big "30")))))))))
+      (bind "ck2" (await (call (field (ref "d23") "maintainCheckpoint"))))
+      (bind "edF" (array))
+      (each-async (items "fn")
+        (call (field (field (field (call (field (ref "h23") "getDbInternalForTest") (field (ref "d23") "dbId")) "session") "edDir") "entries"))
+        ((call (field (ref "edF") "push") (ref "fn"))))
+      (await (call (field (ref "d23") "close")))
+      (bind "d23b"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "CkptApp") (entry "profile" "core") (entry "host" (ref "h23"))))))
+      (bind "g23"
+        (array (await (call (field (ref "d23b") "get") (big "1") (big "1"))) (await (call (field (ref "d23b") "get") (big "1") (big "2")))
+          (await (call (field (ref "d23b") "get") (big "1") (big "3")))))
+      (bind "st23" (await (call (field (ref "d23b") "stats"))))
+      (await (call (field (ref "d23b") "close")))
+      (await (call (field (ref "AlienDBMobile") "destroy") "CkptApp" (object (entry "host" (ref "h23")))))
+      (bind "o24" (call (ref "mkOpfs")))
+      (bind "h24"
+        (call (ref "mkHost") (ref "o24") 902 (object (entry "core" (ref "coreWasmMod")))
+          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "SyncRepA") (entry "tables" (ref "SYNC_SCHEMA")) (entry "durabilityMode" "full")
+            (entry "replicaId" (big "101"))
+            (entry "profile" "core")
+            (entry "host" (ref "h24")))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "SyncRepB") (entry "tables" (ref "SYNC_SCHEMA")) (entry "durabilityMode" "full")
+            (entry "replicaId" (big "202"))
+            (entry "profile" "core")
+            (entry "host" (ref "h24")))))
+      (bind "da"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepA") (entry "profile" "core") (entry "host" (ref "h24"))))))
+      (bind "db"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepB") (entry "profile" "core") (entry "host" (ref "h24"))))))
+      (bind "gA" (await (call (field (ref "da") "syncCreateGroup") (big "888"))))
+      (bind "gB" (await (call (field (ref "db") "syncJoin") (big "888"))))
+      (await
+        (call (field (ref "da") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "web-from-A" (big "10")))))))
+          (object (entry "physicalTimeMs" (big "1000")))))
+      (await
+        (call (field (ref "db") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "web-from-B" (big "20")))))))
+          (object (entry "physicalTimeMs" (big "1001")))))
+      (bind "sA" (await (call (field (ref "da") "syncPass") "repB" (big "1") (big "16"))))
+      (bind "sA0Ok"
+        (and (and (same (field (ref "sA") "kind") (big "1")) (instance (field (ref "sA") "wire") (ref "Uint8Array")))
+          (gt (field (field (ref "sA") "wire") "length") 0)))
+      (bind "roundOk" (true))))
+
+  ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 2.
+  (def- run-ckpt-sync-and-close-part-2 () -> (list any)
+    '(
+      (count ((bind "rt" 0)) (and (and (lt (ref "rt") 16) (same (field (ref "sA") "kind") (big "1"))) (field (ref "sA") "wire"))
+        (post-increment (ref "rt"))
+        (
+          (bind "rB"
+            (await
+              (call (field (ref "db") "syncStep")
+                (object (entry "role" (big "0")) (entry "peerId" "repA") (entry "wire" (field (ref "sA") "wire"))
+                  (entry "physicalTimeMs" (call (ref "BigInt") (add 2000 (ref "rt"))))
+                  (entry "maxRespRows" (big "256"))))))
+          (branch
+            (or (or (different (field (ref "rB") "role") (big "0")) (not (instance (field (ref "rB") "responseWire") (ref "Uint8Array"))))
+              (same (field (field (ref "rB") "responseWire") "length") 0))
+            ((set (ref "roundOk") (false)))
+            ())
+          (set (ref "sA")
+            (await
+              (call (field (ref "da") "syncStep")
+                (object (entry "role" (big "1")) (entry "peerId" "repB") (entry "wire" (field (ref "rB") "responseWire"))
+                  (entry "physicalTimeMs" (call (ref "BigInt") (add 2100 (ref "rt"))))
+                  (entry "maxRespRows" (big "256"))))))
+          (branch (different (field (ref "sA") "role") (big "1")) ((set (ref "roundOk") (false))) ())))
+      (bind "ckA" (await (call (field (ref "da") "maintainCheckpoint"))))
+      (bind "ckB" (await (call (field (ref "db") "maintainCheckpoint"))))
+      (await (call (field (ref "da") "close")))
+      (await (call (field (ref "db") "close")))
+      (bind "da2"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepA") (entry "profile" "core") (entry "host" (ref "h24"))))))
+      (bind "db2"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepB") (entry "profile" "core") (entry "host" (ref "h24"))))))
+      (bind "convOk"
+        (and
+          (and
+            (and (call (ref "rowEq") (await (call (field (ref "da2") "get") (big "1") (big "1"))) (big "1") "web-from-A" (big "10"))
+              (call (ref "rowEq") (await (call (field (ref "da2") "get") (big "1") (big "2"))) (big "2") "web-from-B" (big "20")))
+            (call (ref "rowEq") (await (call (field (ref "db2") "get") (big "1") (big "1"))) (big "1") "web-from-A" (big "10")))
+          (call (ref "rowEq") (await (call (field (ref "db2") "get") (big "1") (big "2"))) (big "2") "web-from-B" (big "20"))))
+      (bind "p2" (await (call (field (ref "da2") "syncPass") "repB" (big "2") (big "8"))))
+      (bind "ab2" (await (call (field (ref "da2") "syncAbort") "repB")))
+      (await (call (field (ref "da2") "close")))
+      (await (call (field (ref "db2") "close")))
+      (await (call (field (ref "AlienDBMobile") "destroy") "SyncRepA" (object (entry "host" (ref "h24")))))
+      (await (call (field (ref "AlienDBMobile") "destroy") "SyncRepB" (object (entry "host" (ref "h24")))))
+      (bind "o25" (call (ref "mkOpfs")))
+      (bind "h25"
+        (call (ref "mkHost") (ref "o25") 951 (object (entry "core" (ref "coreWasmMod")))
+          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "AdvWebDb") (entry "profile" "core") (entry "durabilityMode" "normal") (entry "tables" (ref "NOTES_SCHEMA"))
+            (entry "host" (ref "h25")))))
+      (bind "d25"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "AdvWebDb") (entry "profile" "core") (entry "host" (ref "h25"))))))
+      (bind "rm1"
+        (await (call (ref "tryAsync") (callback () ((return (call (field (ref "d25") "maintain") (array (big "1") (big "1") (big "1000")))))))))
+      (bind "rm2"
+        (await
+          (call (ref "tryAsync")
+            (callback () ((return (call (field (ref "d25") "maintain") (array (big "2") (big "2") (new (ref "Uint8Array") 8)))))))))
+      (bind "rec25" (call (field (ref "h25") "getDbInternalForTest") (field (ref "d25") "dbId")))
+      (bind "protErrs" (array))
+      (each "p" (array "manifest.0" "manifest.1" "genesis.adms" ".lock" ".stable" ".destroying" (field (ref "rec25") "activeLogName"))
+        (
+          (call (field (ref "protErrs") "push")
+            (await (call (ref "tryAsync") (callback () ((return (call (field (field (ref "rec25") "session") "deleteFile") (ref "p"))))))))))
+      (await
+        (call (field (ref "d25") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "keep-seg" (big "10")))))))
+          (object (entry "explicitFlush" (true)))))
+      (bind "oWm" (call (field (field (field (ref "rec25") "session") "writeManifestSlot") "bind") (field (ref "rec25") "session")))
+      (set (field (field (ref "rec25") "session") "writeManifestSlot")
+        (async-callback () ((throw (new (field (ref "C") "AlienDBError") "persist-failed" "mf")))))
+      (bind "mfR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "d25") "maintainCheckpoint"))))))))
+      (set (field (field (ref "rec25") "session") "writeManifestSlot") (ref "oWm"))
+      (bind "keptSeg"
+        (call (field (await (call (field (field (ref "rec25") "session") "listEngineFiles"))) "some")
+          (callback ("f") ((return (call (field (pattern "^seg-[0-9]+-[0-9]+\\.adms$" "") "test") (ref "f")))))))
+      (await (call (field (ref "d25") "close")))
+      (await (call (field (ref "AlienDBMobile") "destroy") "AdvWebDb" (object (entry "host" (ref "h25")))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "AdvCloseFailDb") (entry "profile" "core") (entry "durabilityMode" "normal")
+            (entry "tables" (ref "NOTES_SCHEMA"))
+            (entry "host" (ref "h25")))))
+      (bind "d25b"
+        (await
+          (call (field (ref "AlienDBMobile") "open")
+            (object (entry "name" "AdvCloseFailDb") (entry "profile" "core") (entry "host" (ref "h25"))))))
+      (bind "ev25" (array))))
+
+  ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 3.
+  (def- run-ckpt-sync-and-close-part-3 () -> (list any)
+    '(
+      (bind "pump"
+        (call
+          (async-callback ()
+            (
+              (each-async "e"
+                (call (field (ref "d25b") "subscribe")
+                  (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
+                ((call (field (ref "ev25") "push") (field (ref "e") "type"))))))))
+      (await
+        (call (field (ref "d25b") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "7")) (entry "values" (array (big "7") "unflushed-normal" (big "77")))))))))
+      (bind "r25b" (call (field (ref "h25") "getDbInternalForTest") (field (ref "d25b") "dbId")))
+      (bind "oFf" (call (field (field (field (ref "r25b") "session") "flushFile") "bind") (field (ref "r25b") "session")))
+      (set (field (field (ref "r25b") "session") "flushFile")
+        (async-callback () ((throw (new (field (ref "C") "AlienDBError") "persist-failed" "cf")))))
+      (bind "cfR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "d25b") "close"))))))))
+      (set (field (field (ref "r25b") "session") "flushFile") (ref "oFf"))
+      (await (ref "pump"))
+      (await (call (field (ref "AlienDBMobile") "destroy") "AdvCloseFailDb" (object (entry "host" (ref "h25")))))
+      (bind "o26" (call (ref "mkOpfs")))
+      (bind "h26"
+        (call (ref "mkHost") (ref "o26") 952 (object (entry "full" (ref "fullWasmMod")))
+          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "FullCkptReopenDb") (entry "profile" "full") (entry "durabilityMode" "full")
+            (entry "tables" (ref "NOTES_SCHEMA"))
+            (entry "host" (ref "h26")))))
+      (bind "d26"
+        (await
+          (call (field (ref "AlienDBMobile") "open")
+            (object (entry "name" "FullCkptReopenDb") (entry "profile" "full") (entry "host" (ref "h26"))))))
+      (await
+        (call (field (ref "d26") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "quantum vector engine" (big "10"))))))
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "solar wind turbine" (big "20")))))))))
+      (await
+        (call (field (ref "d26") "maintain") (array (big "10") (big "1") (big "1") (array (array (big "1") 1.5)) (false) (big "0") (false))))
+      (await (call (field (ref "d26") "maintain") (array (big "20") (big "100") (big "2") (big "4") (big "1048576") (big "1"))))
+      (await (call (field (ref "d26") "maintain") (array (big "21") (big "100") (big "1") (array 1 0 0 0) (big "1") (big "0"))))
+      (await (call (field (ref "d26") "maintain") (array (big "21") (big "100") (big "2") (array 0 1 0 0) (big "2") (big "0"))))
+      (await (call (field (ref "d26") "maintain") (array (big "11") (big "1"))))
+      (bind (items "sg" "sni" "sp") (await (call (field (ref "d26") "maintain") (array (big "13") (big "1")))))
+      (bind (items "admv") (await (call (field (ref "d26") "maintain") (array (big "25") (big "100")))))
+      (bind "ck26" (await (call (field (ref "d26") "maintainCheckpoint"))))
+      (await (call (field (ref "d26") "close")))
+      (bind "d26b"
+        (await
+          (call (field (ref "AlienDBMobile") "open")
+            (object (entry "name" "FullCkptReopenDb") (entry "profile" "full") (entry "host" (ref "h26"))))))
+      (bind "r26" (await (call (field (ref "d26b") "get") (big "1") (big "1"))))
+      (await
+        (call (field (ref "d26b") "maintain") (array (big "10") (big "1") (big "1") (array (array (big "1") 1.5)) (false) (big "0") (false))))
+      (await (call (field (ref "d26b") "maintain") (array (big "14") (big "1") (ref "sg") (ref "sni") (ref "sp"))))
+      (await (call (field (ref "d26b") "maintain") (array (big "26") (big "100") (big "1048576") (ref "admv") (big "1"))))
+      (bind "sr26"
+        (await
+          (call (field (ref "d26b") "search")
+            (object (entry "tableId" (big "1")) (entry "query" "quant") (entry "k" (big "5")) (entry "allPrefix" (true))))))
+      (bind "vh26"
+        (await
+          (call (field (ref "d26b") "vectorSearch")
+            (object (entry "structId" (big "100")) (entry "vector" (array 0.95 0.05 0 0)) (entry "k" (big "2")) (entry "efSearch" (big "16"))
+              (entry "exact" (true))))))
+      (await (call (field (ref "d26b") "close")))
+      (await (call (field (ref "AlienDBMobile") "destroy") "FullCkptReopenDb" (object (entry "host" (ref "h26")))))
+      (bind "o27" (call (ref "mkOpfs")))
+      (bind "h27"
+        (call (ref "mkHost") (ref "o27") 953 (object (entry "core" (ref "coreWasmMod")))
+          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "CloseFenceDb") (entry "profile" "core") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full")
+            (entry "host" (ref "h27")))))
+      (bind "d27"
+        (await
+          (call (field (ref "AlienDBMobile") "open")
+            (object (entry "name" "CloseFenceDb") (entry "profile" "core") (entry "host" (ref "h27"))))))
+      (bind "e27" (call (field (field (ref "h27") "_openDbs") "get") (field (ref "d27") "_dbId")))
+      (bind "oAp" (call (field (field (field (ref "e27") "session") "appendLog") "bind") (field (ref "e27") "session")))
+      (bind "relAp" (undefined))
+      (bind "stAp" (undefined))
+      (bind "apGate" (new (ref "Promise") (callback ("r") ((set (ref "relAp") (ref "r"))))))
+      (bind "apEnt" (new (ref "Promise") (callback ("r") ((set (ref "stAp") (ref "r"))))))
+      (bind "first" (true))
+      (set (field (field (ref "e27") "session") "appendLog")
+        (async-callback ("n" "b")
+          ( (branch (ref "first") ((set (ref "first") (false)) (call (ref "stAp")) (await (ref "apGate"))) ())
+            (return (await (call (ref "oAp") (ref "n") (ref "b")))))))
+      (bind "preW"
+        (call (field (ref "d27") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "pre-close" (big "10")))))))))
+      (await (ref "apEnt"))))
+
+  ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 4.
+  (def- run-ckpt-sync-and-close-part-4 () -> (list any)
+    '(
+      (bind "c1" (call (field (ref "d27") "close")))
+      (bind "c2" (call (field (ref "d27") "close")))
+      (bind "postW"
+        (call (field (ref "d27") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "post-close" (big "20")))))))))
+      (bind "postWR" (await (call (ref "tryAsync") (callback () ((return (ref "postW")))))))
+      (call (ref "relAp"))
+      (bind (items "prR" "c1R" "c2R") (await (call (field (ref "Promise") "allSettled") (array (ref "preW") (ref "c1") (ref "c2")))))
+      (bind "d27b"
+        (await
+          (call (field (ref "AlienDBMobile") "open")
+            (object (entry "name" "CloseFenceDb") (entry "profile" "core") (entry "host" (ref "h27"))))))
+      (bind "f1" (await (call (field (ref "d27b") "get") (big "1") (big "1"))))
+      (bind "f2" (await (call (field (ref "d27b") "get") (big "1") (big "2"))))
+      (await (call (field (ref "d27b") "close")))
+      (await (call (field (ref "AlienDBMobile") "destroy") "CloseFenceDb" (object (entry "host" (ref "h27")))))
+      (return
+        (object
+          (entry "s23"
+            (object
+              (entry "ok"
+                (array (same (field (ref "ck1") "checkpointId") (big "1"))
+                  (call (field (field (ref "ck1") "segmentName") "startsWith") "seg-1-")
+                  (same (field (ref "ck1") "registerSegmentName") (null))
+                  (same (field (ref "ck2") "checkpointId") (big "2"))
+                  (call (field (field (ref "ck2") "obsoleteFiles") "includes") (field (ref "ck1") "segmentName"))
+                  (not (call (field (ref "edF") "includes") (field (ref "ck1") "segmentName")))
+                  (call (field (ref "edF") "includes") (field (ref "ck2") "segmentName"))
+                  (call (ref "rowEq") (field (ref "g23") 0) (big "1") "alpha-before-ckpt" (big "10"))
+                  (call (ref "rowEq") (field (ref "g23") 1) (big "2") "beta-before-ckpt" (big "20"))
+                  (call (ref "rowEq") (field (ref "g23") 2) (big "3") "gamma-after-ck1" (big "30"))
+                  (ge (field (ref "st23") "cutLsn") (big "2"))))))
+          (entry "s24"
+            (object
+              (entry "ok"
+                (array (and (same (field (ref "gA") "groupId") (big "888")) (field (ref "gA") "flushBeforePublish"))
+                  (and (same (field (ref "gB") "groupId") (big "888")) (field (ref "gB") "flushBeforePublish"))
+                  (ref "sA0Ok")
+                  (ref "roundOk")
+                  (same (field (ref "sA") "kind") (big "2"))
+                  (call (ref "Boolean") (optional (call (maybe-field (field (ref "ckA") "registerSegmentName") "startsWith") "seg-1-2")))
+                  (call (ref "Boolean") (optional (call (maybe-field (field (ref "ckB") "registerSegmentName") "startsWith") "seg-1-2")))
+                  (ref "convOk")
+                  (same (field (ref "p2") "kind") (big "1"))
+                  (same (field (ref "ab2") "remainingPasses") (big "0"))))))
+          (entry "s25"
+            (object (entry "rm1" (ref "rm1")) (entry "rm2" (ref "rm2")) (entry "protErrs" (ref "protErrs")) (entry "mfR" (ref "mfR"))
+              (entry "keptSeg" (ref "keptSeg"))
+              (entry "cfR" (ref "cfR"))
+              (entry "hasDurLost" (call (field (ref "ev25") "includes") "durability-lost"))))
+          (entry "s26"
+            (object
+              (entry "ok"
+                (array (and (call (field (ref "Array") "isArray") (ref "sp")) (same (field (ref "sp") "length") 1))
+                  (and (instance (ref "admv") (ref "Uint8Array")) (gt (field (ref "admv") "length") 0))
+                  (call (ref "Boolean") (optional (call (maybe-field (field (ref "ck26") "segmentName") "startsWith") "seg-1-")))
+                  (call (ref "rowEq") (ref "r26") (big "1") "quantum vector engine" (big "10"))
+                  (and (same (field (field (ref "sr26") "hits") "length") 1)
+                    (same (field (field (field (ref "sr26") "hits") 0) "pk") (big "1")))
+                  (and (same (field (ref "vh26") "length") 2) (same (field (field (ref "vh26") 0) "pk") (big "1")))))))
+          (entry "s27"
+            (object (entry "c207" (call (field (ref "C") "errorCodeFromStatus") 207)) (entry "postWR" (ref "postWR"))
+              (entry "statuses" (array (field (ref "prR") "status") (field (ref "c1R") "status") (field (ref "c2R") "status")))
+              (entry "rowsOk" (and (call (ref "rowEq") (ref "f1") (big "1") "pre-close" (big "10")) (same (ref "f2") (null))))))))))
+
+  ;; Assemble the run-ckpt-sync-and-close browser test plan in step order.
+  (def run-ckpt-sync-and-close () -> (list any)
+    (list (list 'bind "runCkptSyncAndClose" (list 'async-callback '()
+      (w/concat-parts (list (run-ckpt-sync-and-close-part-1) (run-ckpt-sync-and-close-part-2) (run-ckpt-sync-and-close-part-3) (run-ckpt-sync-and-close-part-4)))))))
+)

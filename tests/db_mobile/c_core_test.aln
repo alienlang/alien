@@ -2,7 +2,7 @@
 ;;; tests/db_mobile/c_core_test.aln -- Native C11 conformance, POSIX fault-injection & multi-profile integration runner.
 ;;; Compiles and runs:
 ;;; (1) tests/db_mobile/c_store_conformance_suite.aln (+ thin C shim) with strict C11 and best available sanitizer.
-;;; (2) tests/db_mobile/posix_fault_test.c with -DADM_TEST_FAULT_INJECT (ENOSPC, short writes, fsync EIO quarantine,
+;;; (2) tests/db_mobile/posix_fault_suite.aln with -DADM_TEST_FAULT_INJECT (ENOSPC, short writes, fsync EIO quarantine,
 ;;;     corrupt manifest fallback, orphan/truncated log recovery, and fork/SIGKILL crash suite).
 ;;; (3) tests/db_mobile/c_core_integration_suite.aln (+ thin C shim) linked against profile_core_native.o,
 ;;;     profile_search_native.o, and profile_full_native.o on x86-64 Linux, plus cross-profile rejection check.
@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
+(import wipe_probe_fixtures :as wipe)
 
 ;; Locate Alien checkout root containing ext/db_mobile/core/adm_types.h.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -125,7 +126,9 @@
                               (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
                         nil))
                  (rr (sh/exec-env env (list exe) nil))
-                 (pass-tag (cat "[PASS] " name)))
+                 (pass-tag (if (equal name "posix_fault_test")
+                             "[PASS] posix_fault_test (150 checks, 0 failures)"
+                             (cat "[PASS] " name))))
             (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) pass-tag))
               (progn (print (s/rstrip-nl (at rr 1))) 0)
               (progn (print-err (cat "[FAIL] " name " run: " (cat (at rr 1) (at rr 2)))) 1))))))))
@@ -184,7 +187,8 @@
               (progn (print (s/rstrip-nl (at rr 1))) 0)
               (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test run: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
-;; Build and run full-engine R2 mmap + ADME v1 sealed crash-matrix inside posix_fault_test.c (under trapping UBSan).
+;; Prefer trapping UBSan for the full crash matrix. Without a supporting compiler, report the
+;; instrumentation skip and still run the behavioral assertions, as for other optional native tools.
 (def- run-fault-crash-matrix ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
@@ -195,16 +199,22 @@
          (p-trap (sp/probe-sanitizer-flags trap-flags nil))
          (use-cc (if (eq (car p-trap) 'ok) (cdr p-trap) cc))
          (ubsan-fl (if (eq (car p-trap) 'ok) trap-flags nil))
+         (suite-obj (compile-suite-obj root wd "posix_fault_matrix_suite" "tests/db_mobile/posix_fault_matrix_suite.aln"))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-prefix" "adm_seal_" "--lib-dir" lib-dir
                                  "--file" (sh/path-join root "lib/db_mobile/profile_seal_native.aln")
                                  "--out-obj" seal-obj) "")))
-    (if (not (fx= (at rc1 0) 0))
-      (progn (print-err (cat "[FAIL] profile_seal_native.o compile: " (at rc1 2))) 1)
-      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                         (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                         (sh/path-join root "tests/db_mobile/posix_fault_test.c")
-                         core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+    (cond
+      ((null suite-obj) 1)
+      ((not (fx= (at rc1 0) 0))
+       (progn (print-err (cat "[FAIL] profile_seal_native.o compile: " (at rc1 2))) 1))
+      (t
+       (if (null ubsan-fl) (print "[SKIP] posix_fault_crash_matrix trapping UBSan: compiler support not found") nil)
+       (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
+                          (sh/path-join root "tests/db_mobile/posix_fault_test.c") suite-obj
+                          core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-DADM_TEST_WRAP_SYNC"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))))
@@ -214,9 +224,9 @@
         (if (not (fx= (at rc2 0) 0))
           (progn (print-err (cat "[FAIL] posix_fault_crash_matrix link: " (at rc2 2))) 1)
           (let ((rr (sh/exec-cmd (list exe) "")))
-            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_fault_test"))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_fault_test (381 checks, 0 failures)"))
               (progn (print (cat "[PASS] posix_fault_crash_matrix: " (s/rstrip-nl (at rr 1)))) 0)
-              (progn (print-err (cat "[FAIL] posix_fault_crash_matrix run: " (cat (at rr 1) (at rr 2)))) 1))))))))
+              (progn (print-err (cat "[FAIL] posix_fault_crash_matrix run: " (cat (at rr 1) (at rr 2)))) 1)))))))))
 
 ;; Build and execute core, search, cross-profile rejection, full integration, R2 white-box, and crash-matrix suites.
 (def- run-integration ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -542,7 +552,9 @@
        "#define malloc wp_malloc\n#define calloc wp_calloc\n#define realloc wp_realloc\n#define free wp_free\n"
        "#include \"adm_core.c\"\n"
        "#undef free\n#undef realloc\n#undef calloc\n#undef malloc\n"
-       "#include \"adm_test_helpers.h\"\n"
+       "static int g_checks, g_fails;\n"
+       "#define CHECK(ok, label) do { ++g_checks; if (!(ok)) { ++g_fails; fprintf(stderr, \"[FAIL] %s\\n\", (label)); } } while (0)\n"
+       (wipe/render)
        "typedef struct WpFenceCtx { AdmShell *sh; bool armed; size_t cap; } WpFenceCtx;\n"
        "static void wp_fence_hook(AdmDbHandle *h, const char *seg_name, void *ctx) {\n"
        "    (void)seg_name;\n"
@@ -558,34 +570,33 @@
        "    f->fail_op = ADM_FAULT_FILE_WRITE; f->fail_match_name = NULL;\n"
        "    f->fail_errno = ENOSPC; f->fail_countdown = 0; f->fail_once = true;\n}\n"
        "static int32_t wp_write_row(AdmDbHandle *db, int64_t pk, uint8_t *resp, size_t rcap, size_t *rlen) {\n"
-       "    AdmTestBuf body, msg; adm_buf_init(&body, 256u); adm_buf_init(&msg, 256u);\n"
-       "    adm_mv_list(&body, 2u); adm_mv_list(&body, 1u); adm_mv_list(&body, 3u);\n"
-       "    adm_mv_int(&body, 1); adm_mv_int(&body, 1); adm_mv_list(&body, 2u); adm_mv_int(&body, pk);\n"
-       "    adm_mv_list(&body, 3u); adm_mv_int(&body, pk); adm_mv_str(&body, \"secret-pt\"); adm_mv_int(&body, pk * 10);\n"
-       "    adm_mv_int(&body, INT64_C(104857600));\n"
-       "    adm_finish_admq(&msg, 16u, &body);\n"
-       "    int32_t st = adm_db_write_raw(db, msg.data, msg.len, 0, resp, rcap, rlen);\n"
-       "    adm_buf_free(&body); adm_buf_free(&msg);\n"
-       "    return st;\n}\n"))
+       "    if (pk < 1 || pk > 12) return ADM_ERR_BAD_ARG;\n"
+       "    const uint8_t *req = wp_writes[pk - 1];\n"
+       "    return adm_db_write_raw(db, req, adm_get_le32(req + 8), 0, resp, rcap, rlen);\n}\n"))
 
 ;; Emit C white-box probe main testing T1..T5 sealed plaintext wipes before free across close/clear/drain/teardown.
 (def- wave5a-wipe-probe-main () -> str
-  (cat "int main(void) {\n"
-       "    char tmpdir[] = \"/tmp/adm_wipe_wb_XXXXXX\", root[512];\n"
+  (cat "int main(int argc, char **argv) {\n"
+       "    char tmpdir[1024], root[1100];\n"
+       "    if (argc != 2) return 1;\n"
+       "    int n = snprintf(tmpdir, sizeof(tmpdir), \"%s/adm_wipe_wb_XXXXXX\", argv[1]);\n"
+       "    if (n < 0 || (size_t)n >= sizeof(tmpdir)) return 1;\n"
        "    CHECK(mkdtemp(tmpdir) != NULL, \"mkdtemp\");\n"
+       "    if (g_fails != 0) return 1;\n"
        "    snprintf(root, sizeof(root), \"%s/AlienDB-Mobile-v1\", tmpdir);\n"
        "    AdmConfig cfg = { .root_dir = root, .container_dir = tmpdir };\n"
        "    AdmShell *sh = NULL;\n"
        "    CHECK(adm_shell_create(&cfg, &sh) == ADM_OK && sh != NULL, \"shell_create\");\n"
        "    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;\n"
-       "    uint8_t k_did[32], k_ar[32], k_sy[32], salt[8] = {1,2,3,4,5,6,7,8};\n"
+       "    uint8_t k_did[32], k_ar[32], k_sy[32];\n"
        "    for (int i = 0; i < 32; i++) { k_did[i] = (uint8_t)(16 + i); k_ar[i] = (uint8_t)(48 + i); k_sy[i] = (uint8_t)(80 + i); }\n"
        "    AdmSealKeyConfig scfg = { .db_id = k_did, .db_id_len = 32u, .dek_atrest = k_ar, .dek_atrest_len = 32u,\n"
        "                              .group_id = 1u, .dek_sync = k_sy, .dek_sync_len = 32u };\n"
        "    uint8_t *resp = (uint8_t *)malloc(262144u); size_t rlen = 0u;\n"
-       "    AdmTestBuf cmsg; adm_buf_init(&cmsg, 1024u); adm_build_create_3col_table(&cmsg, \"items\", salt);\n"
+       "    if (resp == NULL) return 1;\n"
+       "    const uint8_t *cmsg = wp_create[0]; size_t csz = adm_get_le32(cmsg + 8);\n"
        "    CHECK(adm_db_create_sealed(sh, \"wipe_t1\", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u, &scfg,\n"
-       "                               cmsg.data, cmsg.len, resp, 262144u, &rlen) == ADM_OK, \"T1: create\");\n"
+       "                               cmsg, csz, resp, 262144u, &rlen) == ADM_OK, \"T1: create\");\n"
        "    AdmDbHandle *db = NULL; int32_t sw = 0, sd = 0;\n"
        "    CHECK(adm_db_open_sealed(sh, \"wipe_t1\", 1, &scfg, &db, &sw, &sd) == ADM_OK && db != NULL, \"T1: open\");\n"
        "    CHECK(wp_write_row(db, 1, resp, 262144u, &rlen) == ADM_OK, \"T1: write\");\n"
@@ -628,7 +639,7 @@
        "    CHECK(wp_check_result(), \"T5: db_read_response_locked wiped full pending_pump_resp before free\");\n"
        "    CHECK(adm_db_close(db) == ADM_OK, \"T5: close\"); db = NULL;\n"
        "    CHECK(adm_db_create_sealed(sh, \"wipe_t4\", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u, &scfg,\n"
-       "                               cmsg.data, cmsg.len, resp, 262144u, &rlen) == ADM_OK, \"T4: create\");\n"
+       "                               cmsg, csz, resp, 262144u, &rlen) == ADM_OK, \"T4: create\");\n"
        "    for (int i = 1; i <= 12; i++) {\n"
        "        CHECK(adm_db_open_sealed(sh, \"wipe_t4\", 1, &scfg, &db, &sw, &sd) == ADM_OK && db != NULL, \"T4: prep open\");\n"
        "        CHECK(wp_write_row(db, i, resp, 262144u, &rlen) == ADM_OK, \"T4: prep write\");\n"
@@ -646,7 +657,7 @@
        "    CHECK(adm_db_destroy(sh, \"wipe_t1\") == ADM_OK, \"destroy wipe_t1\");\n"
        "    CHECK(adm_db_destroy(sh, \"wipe_t4\") == ADM_OK, \"destroy wipe_t4\");\n"
        "    CHECK(adm_shell_destroy(sh) == ADM_OK, \"shell_destroy\");\n"
-       "    free(resp); adm_buf_free(&cmsg); adm_test_rm_rf(tmpdir);\n"
+       "    free(resp);\n"
        "    if (g_fails != 0) { fprintf(stderr, \"[FAIL] wave5a_wipe_probe: %d/%d failed\\n\", g_fails, g_checks); return 1; }\n"
        "    printf(\"[PASS] wave5a_wipe_probe (%d checks, 0 failures)\\n\", g_checks);\n"
        "    return 0;\n}\n"))
@@ -670,14 +681,15 @@
                             (cat "-I" (sh/path-join root "tests/db_mobile")))
                       (append san-fl (append srcs (list "-pthread" "-lm" "-o" probe-exe)))))
          (rc (sh/exec-cmd cmd "")))
+    ;; wd owns the probe's scratch tree too; xa-cli-main removes it even if the probe exits nonzero.
     (if (not (fx= (at rc 0) 0))
       (progn (print-err (cat "[FAIL] wave5a_wipe_probe link: " (at rc 2))) 1)
       (let* ((env (if (eq (car p-asan) 'ok)
                     (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
                           (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
                     nil))
-             (rr (sh/exec-env env (list probe-exe) nil)))
-        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] wave5a_wipe_probe"))
+             (rr (sh/exec-env env (list probe-exe wd) nil)))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] wave5a_wipe_probe (67 checks, 0 failures)"))
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] wave5a_wipe_probe run: " (cat (at rr 1) (at rr 2)))) 1))))))
 
@@ -1625,7 +1637,9 @@
                                      (t (progn (print "[SKIP] c_store_wrap_test: Linux ELF --wrap unavailable") 0))))
                               (r2 (if (fx= r1w 0)
                                     (run-c-unit root wd cc hc-obj "posix_fault_test"
-                                                (list "tests/db_mobile/posix_fault_test.c")
+                                                (list "tests/db_mobile/posix_fault_suite.aln"
+                                                      "tests/db_mobile/adm_test_posix_shim.c"
+                                                      "tests/db_mobile/posix_fault_test.c")
                                                 (list "-DADM_TEST_FAULT_INJECT") nil)
                                     r1w))
                               (r2b (if (fx= r2 0)

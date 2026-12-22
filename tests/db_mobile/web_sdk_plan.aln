@@ -1,0 +1,81 @@
+;;; Pure builders for browser API test plans. Values in a plan stay in the JS realm
+;;; only while exercising Wasm, SDK promises, and synchronous host callbacks.
+
+(module web_sdk_plan
+  (export concat-parts batch pattern-bytes bytes-expr admc-bytes)
+  (import sjson :as j)
+  (import base64 :as b64)
+
+  ;; Reverse one step block onto the accumulated steps in linear time.
+  (def- rev-block ((steps (list any)) (acc (list any))) -> (list any)
+    (if (null steps) acc (rev-block (cdr steps) (cons (car steps) acc))))
+
+  ;; Consume each block once regardless of the number of blocks.
+  (def- collect ((parts (list (list any))) (acc (list any))) -> (list any)
+    (if (null parts) (reverse acc) (collect (cdr parts) (rev-block (car parts) acc))))
+
+  ;; Collect declarations and transitions in one lexical scope, preserving order.
+  (def concat-parts ((parts (list (list any)))) -> (list any)
+    (collect parts nil))
+
+  ;; Append an arithmetic byte pattern without per-byte work in the browser.
+  (def- push-pattern ((n i64) (byte0 i64) (stride i64) (buf !strbuf)) -> !strbuf
+    (if (fx= n 0) buf
+      (push-pattern (fx- n 1) (fxand (fx+ byte0 stride) 255) stride (strbuf-push-byte! buf byte0))))
+
+  ;; Build a typed byte-buffer fixture for the bridge (immutable on the wire).
+  (def bytes-expr ((bytes str)) -> (list any)
+    (list 'bytes (b64/base64-encode bytes)))
+
+  ;; Build ascending/wrapping byte patterns for large streaming inputs and keys.
+  (def pattern-bytes ((size i64) (first i64) (stride i64)) -> (list any)
+    (bytes-expr (strbuf-to-str (push-pattern size first stride (strbuf-new size)))))
+
+  ;; ADMC header, little-endian group ID, repeating digest, and two u64 counters.
+  (def- admc-byte ((i i64) (kind i64) (group i64)) -> i64
+    (cond ((fx< i 4) (byte "ADMC" i))
+          ((fx= i 4) 1)
+          ((fx= i 5) kind)
+          ((fx< i 8) 0)
+          ((fx< i 16) (fxand (fxshr group (fx* (fx- i 8) 8)) 255))
+          ((fx< i 48) (fx+ 48 (fxmod (fx- i 16) 10)))
+          ((or (fx= i 48) (fx= i 56)) 1)
+          (t 0)))
+
+  ;; Build the 64-byte CRC input for each fixture.
+  (def- admc-body ((i i64) (kind i64) (group i64) (buf !strbuf)) -> str
+    (if (fx= i 64) (strbuf-to-str buf)
+      (admc-body (fx+ i 1) kind group (strbuf-push-byte! buf (admc-byte i kind group)))))
+
+  ;; Encode the original ADMC request/response fixtures including the CRC32C trailer.
+  (def admc-bytes ((kind i64) (group i64)) -> (list any)
+    (let* ((pre (admc-body 0 kind group (strbuf-new 64)))
+           (crc (bytes-crc32c pre 0 64))
+           (buf (strbuf-new 68))
+           (b0 (strbuf-push-str! buf pre))
+           (b1 (strbuf-push-byte! b0 (fxand crc 255)))
+           (b2 (strbuf-push-byte! b1 (fxand (fxshr crc 8) 255)))
+           (b3 (strbuf-push-byte! b2 (fxand (fxshr crc 16) 255)))
+           (b4 (strbuf-push-byte! b3 (fxand (fxshr crc 24) 255))))
+      (bytes-expr (strbuf-to-str b4))))
+
+  ;; Lower quoted operation symbols and argument lists to JSON arrays.
+  (def- lower ((x any)) -> any
+    (cond ((null x) (vec))
+          ((pairp x) (lower-list x (vec)))
+          ((symbolp x) (str x))
+          ((vecp x) (lower-vec x 0 (vec)))
+          (t x)))
+
+  ;; Keep array order without building intermediate lists.
+  (def- lower-list ((xs (list any)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (lower-list (cdr xs) (vec-push acc (lower (car xs))))))
+
+  ;; Handle native fixture vectors passed by the Alien test runner.
+  (def- lower-vec ((xs (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len xs)) acc (lower-vec xs (fx+ i 1) (vec-push acc (lower (at xs i))))))
+
+  ;; Encode only structural commands and data. The host does not evaluate source text.
+  (def batch ((init (list any)) (cases (list any))) -> str
+    (j/encode (put (put (map) "init" (lower init)) "cases" (lower cases))))
+)

@@ -1,0 +1,151 @@
+;;; Shared fixture and exact-byte checks for the native POSIX fault suite.
+(module posix_fault_fixture
+  (import adm_test_ffi :as tf)
+  (export checked-alloc require open-store writable poisoned append-frame flush-log write-file read-exact
+          init-store create-store with-store arm reset-faults fixture-path fixture-name fixture-store fixture-handle
+          fixture-dir fixture-root fixture-edition store-close store-destroy write-slot FaultFixture)
+
+  (extern-c c-abort "abort" () -> void)
+  (extern-c c-init "adm_store_init" ((st c-ptr) (root c-str) (container c-str)) -> i32)
+  (extern-c c-destroy "adm_store_destroy" ((st c-ptr)) -> void)
+  (extern-c c-open "adm_fault_open_store" ((st c-ptr) (name c-str) (rw bool) (h c-ptr)) -> i32)
+  (extern-c c-fault-store-close "adm_store_handle_close" ((h c-ptr)) -> void)
+  (extern-c c-reset "adm_fault_reset" ((st c-ptr)) -> void)
+  (extern-c c-fail "adm_fault_arm" ((st c-ptr) (flush bool) (name c-ptr) (err i32)) -> void)
+  (extern-c c-boot "adm_fault_boot" ((st c-ptr) (boot c-str)) -> void)
+  (extern-c c-alog "adm_store_handle_append_log" ((h c-ptr) (seq u64) (lsn u64) (buf c-ptr) (n u64)) -> i32)
+  (extern-c c-flog "adm_store_handle_flush_log" ((h c-ptr) (seq u64) (lsn c-ptr)) -> i32)
+  (extern-c c-wf "adm_store_handle_write_file" ((h c-ptr) (name c-str) (off u64) (buf c-ptr) (n u64) (create bool)) -> i32)
+  (extern-c c-rf "adm_store_handle_read_file" ((h c-ptr) (name c-str) (off u64) (buf c-ptr) (n u64) (got c-ptr)) -> i32)
+  (extern-c c-slot "adm_store_handle_write_manifest_slot" ((h c-ptr) (idx i32) (slot c-ptr) (n u64)) -> i32)
+
+  ;; Abort rather than passing an allocation or invalid fixture state to native code.
+  (def require ((chk int) (ok bool) (label str)) -> bool (!io !ffi)
+    (if (tf/chk-ok chk ok label) t (progn (c-abort) nil)))
+
+  ;; Box native scratch buffers explicitly so the sanitizers can track them.
+  (def checked-alloc ((n i64)) -> int (!io !ffi)
+    (let ((p (tf/xalloc n)))
+      (if (= p 0) (progn (print-err "[FAIL] POSIX fault suite allocation") (c-abort)) nil)
+      p))
+
+  ;; Close the edition and release its descriptors before reopening.
+  (def store-close ((h int)) -> i64 !ffi (c-fault-store-close h) 0)
+
+  ;; Release all state in an initialized store before freeing its allocation.
+  (def store-destroy ((st int)) -> i64 !ffi (c-destroy st) 0)
+
+  ;; Reset all faults but keep the requested POWER durability override.
+  (def reset-faults ((st int)) -> i64 !ffi (c-reset st) 0)
+
+  ;; Reopen using a true C bool and header-owned options.
+  (def open-store ((st int) (name str) (rw bool) (h int)) -> i64 !ffi
+    (c-open st name rw h))
+
+  ;; The layout assertions for these two fields live in adm_test_posix_shim.c.
+  (def writable ((h int)) -> bool !ffi (fx= (ffi-read-u8 h 400) 1))
+
+  ;; Distinguish failed I/O status from a poisoned handle.
+  (def poisoned ((h int)) -> bool !ffi (fx= (ffi-read-u8 h 417) 1))
+
+  ;; Set the one-shot write or flush failure; the caller owns the matched name.
+  (def arm ((st int) (flush bool) (name int) (err i64)) -> i64 !ffi
+    (c-fail st flush name err)
+    0)
+
+  ;; Append an exact byte fixture; preserve the status code from the store.
+  (def append-frame ((h int) (seq i64) (lsn i64) (data str)) -> i64 (!io !ffi)
+    (let* ((p (checked-alloc (len data)))
+           (_ (ffi-write-bytes p (len data) data))
+           (rc (c-alog h seq lsn p (len data))))
+      (tf/xfree p)
+      rc))
+
+  ;; Require the flush to publish the expected confirmed LSN when it succeeds.
+  (def flush-log ((h int) (lsn i64) (want i64)) -> bool (!io !ffi)
+    (let* ((out (checked-alloc 8)) (rc (c-flog h 1 out))
+           (ok (and (fx= rc want) (or (not (fx= rc 0)) (= (ffi-read-u64 out 0) lsn)))))
+      (tf/xfree out)
+      ok))
+
+  ;; Write bytes through the store, not through a separate file descriptor.
+  (def write-file ((h int) (name str) (off i64) (data str) (create bool)) -> i64 (!io !ffi)
+    (let* ((p (checked-alloc (len data)))
+           (_ (ffi-write-bytes p (len data) data))
+           (rc (c-wf h name off p (len data) create)))
+      (tf/xfree p)
+      rc))
+
+  ;; Return nil for an error or short read; never expose an incomplete fixture.
+  (def read-exact ((h int) (name str) (off i64) (n i64)) -> (? str) (!io !ffi)
+    (let* ((p (checked-alloc n)) (got (checked-alloc 8))
+           (rc (c-rf h name off p n got))
+           (data (if (and (fx= rc 0) (= (ffi-read-u64 got 0) n)) (ffi-read-str p n) nil)))
+      (tf/xfree p) (tf/xfree got)
+      data))
+
+  ;; Publish a valid FULL/POWER ADMN slot at the requested generation.
+  (def write-slot ((h int) (idx i64) (gen i64)) -> i64 (!io !ffi)
+    (let* ((p (checked-alloc 65536))
+           (_ (tf/make-valid-slot p gen 2 2 4194304))
+           (rc (c-slot h idx p 65536)))
+      (tf/xfree p)
+      rc))
+
+  ;; Force the boot identity after a successful initialization.
+  (def init-store ((st int) (root str) (dir str) (boot str)) -> bool !ffi
+    (and (fx= (c-init st root dir) 0) (progn (c-boot st boot) t)))
+
+  ;; Build native create-file buffers with the shared ADMN fixture codec.
+  (def create-store ((st int) (name str) (gen-len i64) (fill i64) (edition int)) -> i64 (!io !ffi)
+    (let ((slot (checked-alloc 65536)) (gen (checked-alloc 64))
+          (log (checked-alloc 36)) (cf (checked-alloc 48)))
+      (tf/make-create-files slot gen log 2 2 4194304 cf)
+      (tf/mem-set gen fill gen-len)
+      (ffi-write-u64 cf 8 gen-len)
+      (let ((rc (tf/store-create-edition st name 2 2 4194304 cf edition 17)))
+        (tf/xfree cf) (tf/xfree log) (tf/xfree gen) (tf/xfree slot)
+        rc)))
+
+  ;; Keep native handles and their path metadata together during each case.
+  (struct FaultFixture (dir str) (root str) (name str) (edition str) (store int) (handle int))
+
+  ;; The configuration container is independent of the store root.
+  (def fixture-dir ((f FaultFixture)) -> str (faultfixture-dir f))
+
+  ;; The store root is needed when a case reopens under another boot ID.
+  (def fixture-root ((f FaultFixture)) -> str (faultfixture-root f))
+
+  ;; This is the raw database name, not the path component.
+  (def fixture-name ((f FaultFixture)) -> str (faultfixture-name f))
+
+  ;; The stable edition ID identifies quarantines and on-disk files.
+  (def fixture-edition ((f FaultFixture)) -> str (faultfixture-edition f))
+
+  ;; The store outlives all editions opened within the case.
+  (def fixture-store ((f FaultFixture)) -> int (faultfixture-store f))
+
+  ;; The edition handle can be closed and reused between operations.
+  (def fixture-handle ((f FaultFixture)) -> int (faultfixture-handle f))
+
+  ;; Derive the exact artifact path through the SDK name encoder.
+  (def fixture-path ((f FaultFixture) (filename str)) -> str !ffi
+    (tf/build-ed-path (fixture-root f) (fixture-name f) (fixture-edition f) filename))
+
+  ;; Run a single store case with an isolated directory and stable boot ID.
+  (def with-store ((chk int) (name str) (tag str) (gen-len i64) (fill i64)
+                   (run (fn (int FaultFixture) i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (let* ((dir (tf/mktemp-dir "adm_fault_"))
+           (root (cat dir "/AlienDB-Mobile-v1"))
+           (st (checked-alloc (tf/sizeof-store)))
+           (h (checked-alloc (tf/sizeof-store-handle)))
+           (ed (checked-alloc 17)))
+      (require chk (not (equal dir "")) tag)
+      (require chk (init-store st root dir "boot-fault-suite-0001") "adm_store_init")
+      (require chk (fx= (create-store st name gen-len fill ed) 0) tag)
+      (require chk (and (fx= (open-store st name t h) 0) (writable h)) tag)
+      (let ((rc (funcall run chk (make-faultfixture dir root name (tf/read-cstr ed 17) st h))))
+        (store-destroy st)
+        (tf/xfree ed) (tf/xfree h) (tf/xfree st)
+        (if (tf/rm-rf-ok dir) rc (progn (print-err "[FAIL] POSIX fault suite cleanup") 1)))))
+)

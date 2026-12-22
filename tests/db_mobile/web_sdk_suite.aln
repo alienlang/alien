@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/web_sdk_suite.aln -- Pure-Alien live Wasm32 + OPFS SDK conformance suite (34 suites).
-;;; Verifies zero-import Wasm32 binary ABI for web_codec + all profiles, owns status/golden/trap vectors,
-;;; invokes tests/db_mobile/web_sdk_shim.mjs under Node(V8) or Bun(JSC), and asserts all 34 suites in Pure Alien.
+;;; Live Wasm32 + OPFS SDK conformance suite (35 suites).
+;;; Builds the fixtures and scenario plans in Alien, verifies the zero-import Wasm32 ABI,
+;;; and drives the browser APIs through web_sdk_shim.mjs under Node (V8) or Bun (JSC).
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/db_mobile/web_sdk_suite.aln <wasm-dir> [--no-codec]
 ;;;   NODE_BIN=/path/to/bun build/alien-run --lib-dir lib tests/db_mobile/web_sdk_suite.aln <wasm-dir>
@@ -10,6 +10,7 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_sdk_batch :as sdk)
 
 ;; Raise a descriptive error when ok is false.
 (def- chk ((ok bool) (msg str)) -> bool
@@ -22,6 +23,22 @@
 ;; True when JSON map m has key with strict JSON boolean false.
 (def- jfalse ((m (map str any)) (key str)) -> bool
   (and (has m key) (eq (get m key) '__sjson_false)))
+
+;; Read an exact serialized JS Number, never a tagged BigInt or coerced string.
+(def- json-int ((m (map str any)) (key str) (default i64)) -> i64
+  (if (not (has m key)) default
+    (let ((v (get m key)))
+      (if (fixnump v) v (error (cat "expected safe integer Number at " key))))))
+
+;; Reject coercion of arrays, floats, BigInts and strings to integer observations.
+(def- json-int-at ((xs (vec any)) (i i64)) -> i64
+  (let ((v (at xs i)))
+    (if (fixnump v) v (error (cat "expected safe integer Number at index " (str i))))))
+
+;; Accept only a string observation, never a value's printed form.
+(def- json-str-at ((xs (vec any)) (i i64)) -> str
+  (let ((v (at xs i)))
+    (if (stringp v) v (error (cat "expected string at index " (str i))))))
 
 ;; True when JSON vector xs equals expected boolean list bs element-by-element.
 (def- jbools-eq ((xs (vec any)) (bs (list bool)) (i i64)) -> bool
@@ -51,7 +68,7 @@
   (cond
     ((null ns) (fx= i (len xs)))
     ((fx>= i (len xs)) nil)
-    ((fx= (int (at xs i)) (car ns)) (jints-eq xs (cdr ns) (fx+ i 1)))
+    ((fx= (json-int-at xs i) (car ns)) (jints-eq xs (cdr ns) (fx+ i 1)))
     (t nil)))
 
 ;; True when JSON string vector xs equals expected string list ss element-by-element.
@@ -59,7 +76,7 @@
   (cond
     ((null ss) (fx= i (len xs)))
     ((fx>= i (len xs)) nil)
-    ((equal (str (at xs i)) (car ss)) (jstrs-eq xs (cdr ss) (fx+ i 1)))
+    ((equal (json-str-at xs i) (car ss)) (jstrs-eq xs (cdr ss) (fx+ i 1)))
     (t nil)))
 
 ;; True when trySync/tryAsync map rejected with AlienDBError code == want.
@@ -81,7 +98,7 @@
 (def- vec-has-str ((xs (vec any)) (want str) (i i64)) -> bool
   (cond
     ((fx>= i (len xs)) nil)
-    ((equal (str (at xs i)) want) t)
+    ((equal (json-str-at xs i) want) t)
     (t (vec-has-str xs want (fx+ i 1)))))
 
 ;; Locate Alien checkout root containing ext/db_mobile/web/admp_codec.mjs.
@@ -153,25 +170,25 @@
          (b1 (j/jget-vec s1 "budgets" (vec)))
          (_ (chk (and (if disable-codec (and (jfalse s1 "initCodecRc") (jfalse s1 "hasCodecInit"))
                                         (and (jtrue s1 "initCodecRc") (jtrue s1 "hasCodecInit")))
-                      (fx= (j/jget-int s1 "crc9" 0) 3808858755)
+                      (fx= (json-int s1 "crc9" 0) 3808858755)
                       (jtrue s1 "codeEq") (jtrue s1 "rtEq")
                       (rej-ci (at e1 0) "61-bit") (rej-ci (at e1 1) "61-bit") (rej-ci (at e1 2) "61-bit")
                       (rej-ci (at e1 3) "61-bit") (rej-ci (at e1 4) "bigint") (rej-ci (at e1 5) "61-bit")
                       (rej-ci (at e1 6) "61-bit") (rej-ci (at e1 7) "60-bit") (rej-ci (at e1 8) "60-bit")
                       (rej-ci (at e1 9) "non-finite") (rej-ci (at e1 10) "non-finite") (rej-ci (at e1 11) "deeper than 8")
                       (rej-ci (at e1 12) "crc32c") (rej-ci (at e1 13) "trailing bytes") (rej-ci (at e1 14) "utf-8")
-                      (fx= (int (at b1 0)) (int (at b1 3))) (fx= (int (at b1 1)) 0) (fx= (int (at b1 2)) 0))
+                      (fx= (json-int-at b1 0) (json-int-at b1 3)) (fx= (json-int-at b1 1) 0) (fx= (json-int-at b1 2) 0))
                  "Suite 1 ADMQ/ADMR codec failed"))
          (p1 (pass-suite p "ADMQ/ADMR codec round-trips all types & enforces fail-closed limits"))
          (s2 (j/jget-map cs "s2" (map)))
          (en (j/jget-vec s2 "encNames" (vec)))
          (bn (j/jget-vec s2 "badNames" (vec)))
          (ln (j/jget-vec s2 "lens" (vec)))
-         (_ (chk (and (equal (str (at en 0)) "+my+d+b_1-a") (equal (str (at en 1)) "mydb_1-a") (eq (at en 2) '__sjson_true)
+         (_ (chk (and (equal (json-str-at en 0) "+my+d+b_1-a") (equal (json-str-at en 1) "mydb_1-a") (eq (at en 2) '__sjson_true)
                       (jbools-eq (j/jget-vec s2 "valFlags" (vec)) (list t nil t nil t t t nil nil t t) 0)
                       (rej-ci (at bn 0) "invalid database name") (rej-ci (at bn 1) "invalid database name")
-                      (fx= (int (at ln 0)) (int (at ln 1))) (fx= (int (at ln 2)) (int (at ln 3)))
-                      (fx= (int (at ln 4)) (int (at ln 5)))
+                      (fx= (json-int-at ln 0) (json-int-at ln 1)) (fx= (json-int-at ln 2) (json-int-at ln 3))
+                      (fx= (json-int-at ln 4) (json-int-at ln 5))
                       (all-true-n (j/jget-vec s2 "decOk" (vec)) 7) (all-true-n (j/jget-vec s2 "admn" (vec)) 6))
                  "Suite 2 ADMK/ADMT/ADMD/ADMF/ADMN parity failed"))
          (p2 (pass-suite p1 "ADMK/ADMT/ADMD/ADMF/ADMN binary parity & +-name encoding"))
@@ -184,16 +201,16 @@
 (def- verify-suites-4-to-7 ((of (map str any)) (p i64)) -> i64 !io
   (let* ((s4 (j/jget-map of "s4" (map)))
          (_ (chk (and (rej-code (j/jget-map s4 "c1" (map)) "persist-failed") (rej-code (j/jget-map s4 "c2" (map)) "not-found")
-                      (fx= (j/jget-int s4 "c3" -1) 0) (rej-code (j/jget-map s4 "q1" (map)) "persist-failed")
+                      (fx= (json-int s4 "c3" -1) 0) (rej-code (j/jget-map s4 "q1" (map)) "persist-failed")
                       (all-true-n (j/jget-vec s4 "qHas" (vec)) 2) (rej-code (j/jget-map s4 "qRw" (map)) "durability-unavailable")
                       (all-true-n (j/jget-vec s4 "qRo" (vec)) 2) (rej-code (j/jget-map s4 "q2" (map)) "persist-failed")
                       (jtrue s4 "q2Has") (rej-code (j/jget-map s4 "u1" (map)) "persist-failed")
                       (rej-code (j/jget-map s4 "uEx" (map)) "exists") (jfalse s4 "uOpRo")
                       (all-true-n (j/jget-vec s4 "roFb" (vec)) 2) (rej-code (j/jget-map s4 "roRw" (map)) "durability-unavailable")
                       (all-true-n (j/jget-vec s4 "roQ" (vec)) 2) (rej-code (j/jget-map s4 "qd1" (map)) "persist-failed")
-                      (jfalse s4 "qdRem") (fx= (j/jget-int s4 "unSz" -1) 0)
+                      (jfalse s4 "qdRem") (fx= (json-int s4 "unSz" -1) 0)
                       (rej-code (j/jget-map s4 "urR" (map)) "persist-failed") (jtrue s4 "urNoFl")
-                      (rej-code (j/jget-map s4 "pw1" (map)) "durability-unavailable") (fx= (j/jget-int s4 "pwSz" -1) 0))
+                      (rej-code (j/jget-map s4 "pw1" (map)) "durability-unavailable") (fx= (json-int s4 "pwSz" -1) 0))
                  "Suite 4 OPFS crash-at-every-step failed"))
          (p1 (pass-suite p "OPFS crash-at-every-step creation/open/destroy & QuotaExceededError on .destroying"))
          (s5 (j/jget-map of "s5" (map)))
@@ -201,15 +218,15 @@
          (re (j/jget-vec s5 "rEnd" (vec)))
          (_ (chk (and (rej-code (j/jget-map s5 "lOp" (map)) "locked") (rej-code (j/jget-map s5 "lDs" (map)) "locked")
                       (rej-code (j/jget-map s5 "lExt" (map)) "locked") (rej-code (j/jget-map s5 "lSync" (map)) "locked")
-                      (jtrue s5 "preOk") (fx= (int (at rm 0)) 64) (eq (at rm 1) '__sjson_false)
-                      (eq (at re 0) '__sjson_true) (fx= (int (at re 1)) 64)
+                      (jtrue s5 "preOk") (fx= (json-int-at rm 0) 64) (eq (at rm 1) '__sjson_false)
+                      (eq (at re 0) '__sjson_true) (fx= (json-int-at re 1) 64)
                       (eq (at re 2) '__sjson_true) (eq (at re 3) '__sjson_true))
                  "Suite 5 Web Lock exclusion & 64-entry quarantine latch failed"))
          (p2 (pass-suite p1 "Web Lock exclusion, NoModificationAllowedError -> locked, 64-entry quarantine latch"))
          (s6 (j/jget-map of "s6" (map)))
          (_ (chk (and (jtrue s6 "noneZero") (jtrue s6 "lruOk") (jtrue s6 "peakLe20")
-                      (fx= (j/jget-int s6 "ef448" 0) 448) (jfalse s6 "didFl") (jtrue s6 "noExFl")
-                      (fx= (j/jget-int s6 "ef447" 0) 447) (all-true-n (j/jget-vec s6 "evOk" (vec)) 3))
+                      (fx= (json-int s6 "ef448" 0) 448) (jfalse s6 "didFl") (jtrue s6 "noExFl")
+                      (fx= (json-int s6 "ef447" 0) 447) (all-true-n (j/jget-vec s6 "evOk" (vec)) 3))
                  "Suite 6 16-LRU & 448 early-flush table failed"))
          (p3 (pass-suite p2 "16-LRU handle cache, 448-segment early-flush table (<= 20 handles), & `none` 0 flushes/0 probes"))
          (s7 (j/jget-map of "s7" (map)))
@@ -224,7 +241,7 @@
          (p1 (pass-suite p "Live Wasm32 E2E: profile_core (create -> write -> query -> subscribe -> close -> reopen -> destroy)"))
          (s9 (j/jget-map lp "s9" (map)))
          (_ (chk (and (jints-eq (j/jget-vec s9 "sPks" (vec)) (list 10 30) 0)
-                      (fx= (j/jget-int s9 "vhLen" 0) 2) (fx= (j/jget-int s9 "vh0" 0) 1) (fx= (j/jget-int s9 "fu0" 0) 1))
+                      (fx= (json-int s9 "vhLen" 0) 2) (fx= (json-int s9 "vh0" 0) 1) (fx= (json-int s9 "fu0" 0) 1))
                  "Suite 9 live profile_search/full E2E failed"))
          (p2 (pass-suite p1 "Live Wasm32 E2E: profile_search (BM25 instant search) & profile_full (HNSW vectorSearch + RRF)"))
          (s10 (j/jget-map lp "s10" (map)))
@@ -245,9 +262,9 @@
          (p3 (pass-suite p2 "Platform feature floor check rejects missing secure-context / OPFS sync handles / Web Locks / tail calls"))
          (s11 (j/jget-map lp "s11" (map)))
          (_ (chk (and (rej-code (j/jget-map s11 "bo3" (map)) "capacity-exceeded")
-                      (fx= (j/jget-int s11 "u2" 0) 2) (fx= (j/jget-int s11 "u0" -1) 0)
-                      (fx= (j/jget-int s11 "u4" 0) 4) (rej-code (j/jget-map s11 "s5o" (map)) "capacity-exceeded")
-                      (rej-code (j/jget-map s11 "s5d" (map)) "capacity-exceeded") (fx= (j/jget-int s11 "uEnd" -1) 0))
+                      (fx= (json-int s11 "u2" 0) 2) (fx= (json-int s11 "u0" -1) 0)
+                      (fx= (json-int s11 "u4" 0) 4) (rej-code (j/jget-map s11 "s5o" (map)) "capacity-exceeded")
+                      (rej-code (j/jget-map s11 "s5d" (map)) "capacity-exceeded") (fx= (json-int s11 "uEnd" -1) 0))
                  "Suite 11 dual near-budget & 5th slot admission failed")))
     (pass-suite p3 "Dual near-budget instances & 5th slot rejected with capacity-exceeded (Storage Design s8)")))
 
@@ -259,15 +276,15 @@
          (evo (j/jget-vec s12 "evOkE" (vec)))
          (_ (chk (and (equal (j/jget-str s12 "ev0" "") "initial")
                       (rej-code (j/jget-map s12 "r1" (map)) "unknown-outcome") (rej-code (j/jget-map s12 "r2" (map)) "unknown-outcome")
-                      (rej-code (j/jget-map s12 "lck" (map)) "locked") (fx= (j/jget-int s12 "sl2" 0) 2)
+                      (rej-code (j/jget-map s12 "lck" (map)) "locked") (fx= (json-int s12 "sl2" 0) 2)
                       (jtrue s12 "lateOk") (jtrue s12 "bOk")
-                      (equal (str (at evd 0)) "durability-lost") (fx= (int (at evd 1)) 1) (fx= (int (at evd 2)) 1)
-                      (equal (str (at evc 0)) "closed") (equal (str (at evc 1)) "trapped") (eq (at evc 2) '__sjson_true)
-                      (fx= (j/jget-int s12 "sl1" 0) 1) (all-true-n (j/jget-vec s12 "arFlags" (vec)) 2)
+                      (equal (json-str-at evd 0) "durability-lost") (fx= (json-int-at evd 1) 1) (fx= (json-int-at evd 2) 1)
+                      (equal (json-str-at evc 0) "closed") (equal (json-str-at evc 1) "trapped") (eq (at evc 2) '__sjson_true)
+                      (fx= (json-int s12 "sl1" 0) 1) (all-true-n (j/jget-vec s12 "arFlags" (vec)) 2)
                       (rej-code (j/jget-map s12 "okTrap" (map)) "unknown-outcome")
-                      (equal (str (at evo 0)) "closed") (equal (str (at evo 1)) "trapped") (eq (at evo 2) '__sjson_true)
+                      (equal (json-str-at evo 0) "closed") (equal (json-str-at evo 1) "trapped") (eq (at evo 2) '__sjson_true)
                       (jtrue s12 "okSurv") (rej-code (j/jget-map s12 "nTrap" (map)) "unknown-outcome")
-                      (jtrue s12 "nNoFl") (fx= (j/jget-int s12 "slEnd" -1) 0))
+                      (jtrue s12 "nNoFl") (fx= (json-int s12 "slEnd" -1) 0))
                  "Suite 12 real Wasm trap drain failed"))
          (p1 (pass-suite p "Real Wasm trap in Instance A: Section 9 trap drain, durability-lost, locked until drain, Instance B unaffected"))
          (s13 (j/jget-map te "s13" (map)))
@@ -290,15 +307,15 @@
                  "Suite 15 WasmBridge rlen/readRc poison failed"))
          (p4 (pass-suite p3 "WasmBridge: rlen===0n traps; bad rlen or readRc!==rlen poisons & discards instance"))
          (s16 (j/jget-map te "s16" (map)))
-         (_ (chk (and (rej-code (j/jget-map s16 "m1" (map)) "unsupported-profile") (fx= (j/jget-int s16 "m1Sz" -1) 0)
+         (_ (chk (and (rej-code (j/jget-map s16 "m1" (map)) "unsupported-profile") (fx= (json-int s16 "m1Sz" -1) 0)
                       (rej-code (j/jget-map s16 "m2" (map)) "unsupported-profile")
-                      (rej-code (j/jget-map s16 "m3" (map)) "unsupported-profile") (fx= (j/jget-int s16 "m3Sl" -1) 0))
+                      (rej-code (j/jget-map s16 "m3" (map)) "unsupported-profile") (fx= (json-int s16 "m3Sl" -1) 0))
                  "Suite 16 profile mismatch failed"))
          (p5 (pass-suite p4 "Profile mismatch rejected with unsupported-profile before any storage mutation"))
          (s17 (j/jget-map te "s17" (map)))
          (_ (chk (and (rej-code (j/jget-map s17 "wR" (map)) "persist-failed")
                       (jbools-eq (j/jget-vec s17 "qFlags" (vec)) (list t nil nil) 0)
-                      (jfalse s17 "ro2") (fx= (j/jget-int s17 "unh" -1) 0))
+                      (jfalse s17 "ro2") (fx= (json-int s17 "unh" -1) 0))
                  "Suite 17 plain append QuotaExceededError failed")))
     (pass-suite p5 "Plain append QuotaExceededError poisons handle only (does NOT quarantine) & emits 0 unhandled rejections")))
 
@@ -314,8 +331,8 @@
          (p1 (pass-suite p "Already-poisoned session does NOT re-flush during trap drain and emits durability-lost"))
          (s19 (j/jget-map te "s19" (map)))
          (_ (chk (and (rej-code (j/jget-map s19 "r19a" (map)) "unknown-outcome")
-                      (equal (j/jget-str (j/jget-map s19 "ev19a" (map)) "reason" "") "trapped") (fx= (j/jget-int s19 "sl19a" -1) 0)
-                      (equal (j/jget-str (j/jget-map s19 "ev19b" (map)) "reason" "") "trapped") (fx= (j/jget-int s19 "sl19b" -1) 0))
+                      (equal (j/jget-str (j/jget-map s19 "ev19a" (map)) "reason" "") "trapped") (fx= (json-int s19 "sl19a" -1) 0)
+                      (equal (j/jget-str (j/jget-map s19 "ev19b" (map)) "reason" "") "trapped") (fx= (json-int s19 "sl19b" -1) 0))
                  "Suite 19 Wasm trap inside sub/close failed"))
          (p2 (pass-suite p1 "Wasm trap inside _notifyDirtySubscriptions and close() is NEVER swallowed and runs trap drain"))
          (s20 (j/jget-map te "s20" (map)))
@@ -326,16 +343,16 @@
          (s21 (j/jget-map te "s21" (map)))
          (_ (chk (and (rej-code (j/jget-map s21 "st21" (map)) "unknown-outcome")
                       (rej-code (j/jget-map s21 "lk21" (map)) "locked")
-                      (fx= (j/jget-int s21 "sl21a" 0) 1) (fx= (j/jget-int s21 "sl21b" -1) 0))
+                      (fx= (json-int s21 "sl21a" 0) 1) (fx= (json-int s21 "sl21b" -1) 0))
                  "Suite 21 stalled OPFS removeEntry during trap drain failed"))
          (p4 (pass-suite p3 "Real stalled OPFS removeEntry/sync-handle during trap drain holds Web Lock & slot until settled"))
          (s22 (j/jget-map te "s22" (map)))
-         (_ (chk (and (fx= (j/jget-int s22 "sp1" 0) 1) (fx= (j/jget-int s22 "sp2" 0) 1) (jtrue s22 "idStr")
-                      (rej-code (j/jget-map s22 "sh5" (map)) "capacity-exceeded") (fx= (j/jget-int s22 "sp3" 0) 1)
+         (_ (chk (and (fx= (json-int s22 "sp1" 0) 1) (fx= (json-int s22 "sp2" 0) 1) (jtrue s22 "idStr")
+                      (rej-code (j/jget-map s22 "sh5" (map)) "capacity-exceeded") (fx= (json-int s22 "sp3" 0) 1)
                       (jints-eq (j/jget-vec s22 "tr1" (vec)) (list 2 1) 0)
                       (jints-eq (j/jget-vec s22 "tr2" (vec)) (list 3 1) 0)
-                      (fx= (j/jget-int s22 "tr3" 0) 2) (jints-eq (j/jget-vec s22 "tr4" (vec)) (list 4 3) 0)
-                      (fx= (j/jget-int s22 "tmEnd" 0) 4))
+                      (fx= (json-int s22 "tr3" 0) 2) (jints-eq (j/jget-vec s22 "tr4" (vec)) (list 4 3) 0)
+                      (fx= (json-int s22 "tmEnd" 0) 4))
                  "Suite 22 shared module-level Worker failed")))
     (pass-suite p4 "Shared module-level Worker enforces 4-slot limit across create/open/destroy & terminates transient Workers")))
 
@@ -387,7 +404,7 @@
   (let* ((s31 (j/jget-map r2 "s31" (map)))
          (_ (chk (and (rej-code (j/jget-map s31 "ab1" (map)) "aborted") (jtrue s31 "ckSame")
                       (all-rej-code-n (j/jget-vec s31 "qAbs" (vec)) 5 "aborted")
-                      (jfalse s31 "staleF") (jtrue s31 "ckOk") (fx= (j/jget-int s31 "sz2" 0) 6144) (jtrue s31 "chOk"))
+                      (jfalse s31 "staleF") (jtrue s31 "ckOk") (fx= (json-int s31 "sz2" 0) 6144) (jtrue s31 "chOk"))
                  "Suite 31 R2 AbortSignal & writeFileChunk failed"))
          (p1 (pass-suite p "R2 Web SDK: AbortSignal cancellation, queue saturation, stale token & multi-chunk writeFileChunk"))
          (s32 (j/jget-map r2 "s32" (map)))
@@ -396,7 +413,7 @@
          (_ (chk (and (jtrue s32 "opRt") (all-rej-code-n (j/jget-vec s32 "badOps" (vec)) 2 "protocol-error")
                       (jints-eq (j/jget-vec s32 "golden" (vec)) g90 0)
                       (rej-code (j/jget-map s32 "badVer" (map)) "index-unavailable")
-                      (fx= (j/jget-int (j/jget-map s32 "badVer" (map)) "status" 0) 908)
+                      (fx= (json-int (j/jget-map s32 "badVer" (map)) "status" 0) 908)
                       (rej-code (j/jget-map s32 "noDefS" (map)) "index-unavailable")
                       (jints-eq (j/jget-vec s32 "pks" (vec)) (list 10 30) 0))
                  "Suite 32 R2 OP-OPEN-DEFS failed"))
@@ -404,9 +421,9 @@
          (s33 (j/jget-map r2 "s33" (map)))
          (sm (j/jget-vec s33 "stMap" (vec)))
          (rb (j/jget-vec s33 "rbErrs" (vec)))
-         (_ (chk (and (equal (str (at sm 0)) "busy") (equal (str (at sm 1)) "storage-full")
-                      (equal (str (at sm 2)) "capacity-exceeded") (equal (str (at sm 3)) "database-corrupt") (fx= (int (at sm 4)) 914)
-                      (all-rej-code-n (j/jget-vec s33 "act30" (vec)) 2 "bad-arg") (fx= (j/jget-int s33 "sf2" 0) 2)
+         (_ (chk (and (equal (json-str-at sm 0) "busy") (equal (json-str-at sm 1) "storage-full")
+                      (equal (json-str-at sm 2) "capacity-exceeded") (equal (json-str-at sm 3) "database-corrupt") (fx= (json-int-at sm 4) 914)
+                      (all-rej-code-n (j/jget-vec s33 "act30" (vec)) 2 "bad-arg") (fx= (json-int s33 "sf2" 0) 2)
                       (rej-code (j/jget-map (at rb 0) "r" (map)) "database-corrupt") (jtrue (at rb 0) "same")
                       (rej-code (j/jget-map (at rb 1) "r" (map)) "database-corrupt") (jtrue (at rb 1) "same")
                       (rej-code (j/jget-map (at rb 2) "r" (map)) "database-corrupt") (jtrue (at rb 2) "same")
@@ -423,7 +440,7 @@
          (s34 (j/jget-map cs "s34" (map)))
          (_ (chk (and (if disable-codec (jfalse s34 "hasCodec") (jtrue s34 "hasCodec"))
                       (rej-code (j/jget-map s34 "wrongMod" (map)) "unsupported-platform")
-                      (fx= (j/jget-int s34 "c9" 0) 3808858755) (jtrue s34 "bigEq") (fx= (j/jget-int s34 "lfLen" 0) 350000)
+                      (fx= (json-int s34 "c9" 0) 3808858755) (jtrue s34 "bigEq") (fx= (json-int s34 "lfLen" 0) 350000)
                       (or disable-codec (and (jtrue s34 "memEq") (jtrue s34 "memLe2m")))
                       (jbools-eq (j/jget-vec s34 "guards" (vec))
                         (list nil nil nil nil nil nil nil nil t t t nil nil t nil nil t nil t nil t nil nil t) 0)
@@ -450,100 +467,30 @@
 (def- has-flag ((xs (list str)) (f str)) -> bool
   (cond ((null xs) nil) ((equal (car xs) f) t) (t (has-flag (cdr xs) f))))
 
-;; Probe Wave 5B 3-LLM review regression invariants via Node ESM (zero non-.aln files added).
-(def- run-w5b-regress-probe ((js-bin str) (root str) (wasm-dir str) (disable-codec bool)) -> bool (!fs-ro !exec)
-  (let* ((wdir-url (cat "file://" root "/ext/db_mobile/web/"))
-         (code (cat
-                 "import fs from 'node:fs';\n"
-                 "import * as C from '" wdir-url "admp_codec.mjs';\n"
-                 "import { AlienDBMobile } from '" wdir-url "index.mjs';\n"
-                 "import { OpfsAdapter, OpfsDbSession, classifyEditionValues, ED_STATE } from '" wdir-url "opfs_adapter.mjs';\n"
-                 "import { WasmSealBridge } from '" wdir-url "wasm_bridge.mjs';\n"
-                 "import { AlienDBWorkerHost } from '" wdir-url "worker.mjs';\n"
-                 "const wd = process.argv[1], noCodec = process.argv[2] === '1';\n"
-                 "if (!noCodec) C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm')));\n"
-                 "const sealBytes = new Uint8Array(fs.readFileSync(wd + '/profile_seal.wasm'));\n"
-                 "const coreBytes = new Uint8Array(fs.readFileSync(wd + '/profile_core.wasm'));\n"
-                 "const minWasm = new Uint8Array([0,97,115,109,1,0,0,0]);\n"
-                 "const chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
-                 ;; 1. Sol H1: openPrepare releases lock if .stable decode throws
-                 "const locks = new Set(); let lockRel = 0;\n"
-                 "const mockLocks = { request(n, o, cb) { if (locks.has(n)) return cb(null); locks.add(n); return Promise.resolve(cb({ name: n })).finally(() => { locks.delete(n); lockRel++; }); } };\n"
-                 "const ad = new OpfsAdapter({ locks: mockLocks, storage: { getDirectory: async () => ({ getDirectoryHandle: async () => ({}) }) } });\n"
-                 "ad._getRootDir = async () => ({}); ad._getNameDir = async () => ({});\n"
-                 "ad._readFileVal = async () => ({ kind: 'absent' });\n"
-                 "ad.classifyNameDir = async () => [{ edId: '0000000000000001', edDir: {}, state: ED_STATE.UNSTABLE, rec: { mode: 1, cls: 1, heapBudget: 65536n, edId: '0000000000000001', encName: 'd' }, stbRv: { kind: 'ok', get bytes() { throw new Error('boom'); } }, slot0Rv: { kind: 'absent' }, slot1Rv: { kind: 'absent' } }];\n"
-                 "let threw = false; try { await ad.openPrepare('d'); } catch { threw = true; }\n"
-                 "chk(threw && lockRel === 1 && locks.size === 0, 'H1: lock leaked on openPrepare throw');\n"
-                 ;; 2. Neon H1 + Opus M1 + Sol M3: all host ops return rejected Promise & { host } subscribe on closed db yields closed event
-                 "const host = new AlienDBWorkerHost({ adapter: ad, storage: { getDirectory: async () => ({}) }, locks: mockLocks });\n"
-                 "const pGet = host.get('db-missing', 1n, 1n); chk(pGet instanceof Promise, 'H1: host.get not Promise');\n"
-                 "await pGet.then(() => chk(false, 'H1: expected reject'), (e) => chk(e.code === 'handle-poisoned', 'H1: bad code'));\n"
-                 "const pBad = host.write('db-missing', [{ kind: 'bad-op' }]); chk(pBad instanceof Promise, 'H1: host.write not Promise');\n"
-                 "await pBad.then(() => chk(false, 'H1: write expected reject'), () => {});\n"
-                 "const pSub = host.subscribe('db-missing', { targetTableIds: [1n], query: { kind: 'scan', tableId: 1n } }, { emit() {}, end() {} });\n"
-                 "chk(pSub instanceof Promise, 'H1: host.subscribe not Promise');\n"
-                 "await pSub.then(() => chk(false, 'H1: sub expected reject'), (e) => chk(e.code === 'handle-poisoned', 'H1: sub code'));\n"
-                 "const fakeDb = new AlienDBMobile({ call: (c, a) => host[c](a.dbId), subscribeStream: (id, sp, ob) => host.subscribe(id, sp, ob) }, { dbId: 'db-missing', name: 'x', profile: 'core' });\n"
-                 "const evs = []; for await (const ev of fakeDb.subscribe({ targetTableIds: [1n], query: { kind: 'scan', tableId: 1n } })) evs.push(ev);\n"
-                 "chk(evs.length === 1 && evs[0].type === 'closed' && evs[0].reason === 'closed', 'H1: closed subscribe stream');\n"
-                 ;; 3. Sol M1: bad seal wasm URL not cached
-                 "let fetchN = 0; const origFetch = globalThis.fetch;\n"
-                 "globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => (++fetchN === 1 ? minWasm : sealBytes).buffer });\n"
-                 "try {\n"
-                 "  let badOk = false; try { await host._resolveSealBridge(null, 'https://t.invalid/seal.wasm'); } catch (e) { badOk = e.code === 'unsupported-profile'; }\n"
-                 "  chk(badOk && !host._compiledModules.has('seal:https://t.invalid/seal.wasm'), 'M1: bad seal cached');\n"
-                 "  const sbGood = await host._resolveSealBridge(null, 'https://t.invalid/seal.wasm');\n"
-                 "  chk(host._compiledModules.has('seal:https://t.invalid/seal.wasm'), 'M1: valid seal not cached'); sbGood.dispose();\n"
-                 ;; 4. Opus L1: explicit codecWasmUrl:'' returns false without calling fetch
-                 "  C.initWebCodec(null); const preN = fetchN; const rcEmpty = await host._ensureWebCodec(null, '', null);\n"
-                 "  chk(rcEmpty === false && fetchN === preN, 'L1: empty codecWasmUrl called fetch');\n"
-                 "} finally { globalThis.fetch = origFetch; if (!noCodec) C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm'))); }\n"
-                 ;; 5. Sol M4: onLogFlushed preserves `this` receiver & ignores non-function
-                 "let gotThis = null, gotFn = null, closedOld = 0;\n"
-                 "const sess = new OpfsDbSession(ad, { name: 'd', encName: 'd', edId: '0000000000000001', edDirHandle: {}, lockLease: { release: async () => {} }, durMode: 1, durClass: 1, heapBudget: 65536n });\n"
-                 "sess._openSyncHandle = async () => ({ handle: { flush() {}, close() { closedOld++; } }, dirty: true, size: 0 });\n"
-                 "sess.onLogFlushed = function(f) { gotThis = this; gotFn = f; };\n"
-                 "await sess.setActiveLog('log-1.adml', true); await sess.setActiveLog('log-2.adml', true);\n"
-                 "chk(gotThis === sess && gotFn === 'log-1.adml' && closedOld === 1, 'M4: onLogFlushed receiver');\n"
-                 "sess.onLogFlushed = 'not-a-fn'; await sess.setActiveLog('log-3.adml', true);\n"
-                 "chk(!sess.poisoned && closedOld === 2, 'M4: non-fn onLogFlushed poisoned');\n"
-                 ;; 6. Sol M5: post-publication pin failure closes local session handles
-                 "let m5Closed = 0, m5ManWrote = 0; ad.runCreationBarrierAndStabilize = async () => {};\n"
-                 "const m5Sess = { writeFile: async () => {}, flushFile: async () => {}, writeManifestSlot: async () => { m5ManWrote++; }, pinFile: async () => { throw new Error('pin-fail'); }, setActiveLog: async () => {}, closeHandles() { m5Closed++; } };\n"
-                 "const m5Bridge = { exec: () => ({ status: 0, body: [[]] }) };\n"
-                 "let m5Threw = false; try { await host._publishWritableOpen(m5Bridge, { createSession: () => m5Sess, isUnstable: false }, { selGen: 1n, endBody: [true, false, 0n, new Uint8Array(64), 'log-2.adml', new Uint8Array(16), []] }, null, 1, 1, 65536n, true, async () => {}); } catch (e) { m5Threw = e.message === 'pin-fail'; }\n"
-                 "chk(m5Threw && m5ManWrote === 1 && m5Closed === 1, 'M5: post-pub pin fail leaked handles');\n"
-                 ;; 7. Sol M6: O(1) pendingCancelTokens map cancels & cleans up
-                 "const fakeRec = { trapped: false, draining: false, closed: false, closing: false, running: true, pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), activeCancelToken: null, activeCancelObserved: false };\n"
-                 "host._openDbs.set('db-m6', fakeRec);\n"
-                 "const pM6 = host._enqueue('db-m6', async () => 1, { cancelToken: 'tok-1' });\n"
-                 "chk(fakeRec.pendingCancelTokens.size === 1 && host.cancelCheckpoint('db-m6', 'tok-1') === true && fakeRec.pendingCancelTokens.size === 0, 'M6: O(1) cancel map');\n"
-                 "fakeRec.running = false; host._pumpQueue(fakeRec);\n"
-                 "await pM6.then(() => chk(false, 'M6: expected abort'), (e) => chk(e.code === 'aborted', 'M6: abort code'));\n"
-                 "host._openDbs.delete('db-m6');\n"
-                 ;; 8. Sol M7: _deleteObsoleteFiles uses _statFileVal, never _readFileVal
-                 "let readCalled = 0, statCalled = 0;\n"
-                 "const m7Ad = { _readFileVal: async () => { readCalled++; return { kind: 'absent' }; }, _statFileVal: async () => { statCalled++; return { kind: 'size', size: 1234 }; } };\n"
-                 "const m7Host = new AlienDBWorkerHost({ adapter: m7Ad });\n"
-                 "const delB = await m7Host._deleteObsoleteFiles({ edDir: {}, deleteFile: async () => {} }, 'log-2.adml', ['log-1.adml']);\n"
-                 "chk(delB === 1234n && statCalled === 1 && readCalled === 0, 'M7: obsolete delete read file');\n"
-                 ;; 9. Sol L1: disposed WasmSealBridge.isSealedMagic throws handle-poisoned even on detached buffer
-                 "const sb = new WasmSealBridge(new WebAssembly.Module(sealBytes)); sb.dispose();\n"
-                 "const ab = new ArrayBuffer(8); const u8 = new Uint8Array(ab); structuredClone(ab, { transfer: [ab] });\n"
-                 "let l1Code = ''; try { sb.isSealedMagic(u8); } catch (e) { l1Code = e.code || e.name; }\n"
-                 "chk(l1Code === 'handle-poisoned', 'L1: expected handle-poisoned got ' + l1Code);\n"
-                 ;; 10. Neon L1: classifyEditionValues works without double admdDecode
-                 "let destReads = 0;\n"
-                 "const destRv = { kind: 'ok', get bytes() { destReads++; return new Uint8Array(8); } };\n"
-                 "const abs = { kind: 'absent' };\n"
-                 "const cv = classifyEditionValues('0000000000000001', 'd', { destRv, creRv: abs, stbRv: abs, slot0Rv: abs, slot1Rv: abs, log1Stat: abs, filesLv: { kind: 'ok', files: [] } });\n"
-                 "chk(cv.state === ED_STATE.GARBAGE && destReads === 1, 'Neon L1: redundant destRv read ' + destReads);\n"
-                 "console.log('W5B_OK');\n"))
-         (res (sh/exec-cmd (list js-bin "--input-type=module" "-e" code wasm-dir (if disable-codec "1" "0")) "")))
-    (if (and (fx= (at res 0) 0) (s/contains (at res 1) "W5B_OK"))
-      t
-      (error (cat "Suite 35 Wave 5B regression probe failed (rc=" (str (at res 0)) "): " (at res 2))))))
+;; Prove that the strict JS comparison and the transport preserve non-JSON value types.
+(def- check-bridge-types ((result (vec any))) -> bool
+  (chk (and (fx= (len result) 8)
+            (all-true-n (at result 0) 5)
+            (equal (j/jget-str (at result 1) "$bigint" "") "9007199254740993")
+            (equal (j/jget-str (at result 2) "$number" "") "NaN")
+            (equal (j/jget-str (at result 3) "$number" "") "-0")
+            (jtrue (at result 4) "$undefined")
+            (equal (j/jget-str (at result 5) "$typed" "") "Uint8Array")
+            (equal (j/jget-str (at result 5) "hex" "") "00ff")
+            (equal (j/jget-str (at result 6) "$typed" "") "Buffer")
+            (equal (j/jget-str (at result 6) "hex" "") "00ff")
+            (j/json-null-p (at result 7)))
+    "web SDK host transport erased a JS value type"))
+
+;; Capture and validate results without hiding host errors or a malformed value type.
+(def- run-host ((argv (list str)) (batch str) (count i64) (label str)) -> (vec any) !exec
+  (let* ((res (sh/exec-cmd argv batch))
+         (_ (chk (fx= (at res 0) 0) (cat label " host failed (rc=" (str (at res 0)) "): " (at res 2))))
+         (dec (j/decode (at res 1)))
+         (_ (chk (eq (car dec) 'ok) (cat label " host output is not JSON")))
+         (out (cdr dec)))
+    (chk (and (vecp out) (fx= (len out) count)) (cat label " unexpected host result count"))
+    out))
 
 ;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 35 suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
@@ -563,23 +510,11 @@
          (_ (if (sh/file-p seal-p) (check-wasm-zero-imports seal-p "profile_seal.wasm") t))
          (st-codes (vec 101 102 103 104 105 106 107 108 109 110 111 112 113 114
                         901 902 903 904 905 906 907 908 909 910 911 912 913))
-         (batch (j/encode (vec (put (put (map) "op" "codec_states") "statusCodes" st-codes)
-                               (put (map) "op" "opfs_faults")
-                               (put (map) "op" "live_profiles")
-                               (put (put (map) "op" "trap_exchange") "trapWasmB64" (build-trap-wasm-b64))
-                               (put (map) "op" "ckpt_sync")
-                               (put (map) "op" "seal_e2e")
-                               (put (map) "op" "r2_sdk"))))
+         (batch (sdk/make-batch st-codes (build-trap-wasm-b64)))
          (shim (sh/path-join root "tests/db_mobile/web_sdk_shim.mjs"))
          (argv (if disable-codec (list js-bin shim wasm-dir "--no-codec") (list js-bin shim wasm-dir)))
-         (res (sh/exec-cmd argv batch))
-         (_ (if (not (fx= (at res 0) 0))
-              (error (cat "web_sdk_shim.mjs failed (rc=" (str (at res 0)) "): " (at res 2)))
-              t))
-         (dec (j/decode (at res 1)))
-         (_ (chk (eq (car dec) 'ok) "shim output must be valid JSON"))
-         (out (cdr dec))
-         (_ (chk (fx= (len out) 7) "expected 7 shim batch results"))
+         (out (run-host argv batch 8 "web SDK"))
+         (_ (check-bridge-types (at out 7)))
          (p1 (verify-suites-1-to-3 (at out 0) disable-codec 0))
          (p2 (verify-suites-4-to-7 (at out 1) p1))
          (p3 (verify-suites-8-to-11 (at out 2) p2))
@@ -587,7 +522,8 @@
          (p5 (verify-suites-18-to-22 (at out 3) p4))
          (p6 (verify-suites-23-to-30 (at out 4) (at out 5) p5))
          (p7 (verify-suites-31-to-34 (at out 6) (at out 0) disable-codec p6))
-         (_ (run-w5b-regress-probe js-bin root wasm-dir disable-codec))
+         (w5b (run-host argv (sdk/make-w5b-batch) 1 "Suite 35 Wave 5B regression probe"))
+         (_ (chk (j/json-true-p (at w5b 0)) "Suite 35 Wave 5B regression probe failed"))
          (p8 (pass-suite p7 "Wave 5B 3-LLM review regression invariants (lock, async host, seal cache, O(1) cancel, stat-delete, L1)")))
     (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p8) " test suites passed"))
     0))

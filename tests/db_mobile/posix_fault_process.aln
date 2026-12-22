@@ -1,0 +1,179 @@
+;;; Forked engine phases and crash injection at production persistence boundaries.
+(module posix_fault_process
+  (import adm_test_ffi :as tf)
+  (import posix_fault_fixture :as fx)
+  (import posix_fault_crash :as cr)
+  (import posix_fault_disk :as disk)
+  (import posix_fault_engine :as eng)
+  (export Crash run-phase run-phase-with-cleanup checkpoint-crash crash-partial crash-before-manifest crash-after-sync verify-partial)
+
+  (extern-c c-pipe "pipe" ((fd c-ptr)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-exit "_exit" ((status i32)) -> void)
+  (extern-c c-kill "adm_fault_kill" ((pid i32)) -> i32)
+  (extern-c c-exited "adm_fault_exited_success" ((status i32)) -> bool)
+  (extern-c c-notice-in "adm_fault_read_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
+  (extern-c c-notice-out "adm_fault_write_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
+  (extern-c c-pwrite "adm_fault_pwrite" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
+  (extern-c c-set-write "adm_fault_set_pwrite"
+    ((hook (c-fn ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)) (state c-ptr)) -> void)
+  (extern-c c-write-state "adm_fault_pwrite_state" () -> c-ptr)
+  (extern-c c-set-sync "adm_fault_set_sync"
+    ((hook (c-fn ((fd i32) (is-dir bool)) -> void))) -> void)
+  (extern-c c-sync-available "adm_fault_sync_available" () -> bool)
+
+  ;; Isolate engine allocations and report child assertions instead of trusting exit alone.
+  (def run-phase ((chk int) (label str) (run (fn (int) int (!io !ffi)))) -> int (!io !ffi)
+    (run-phase-with-cleanup chk label run (lambda () -> i64 0)))
+
+  ;; Free child copies of inherited fixture allocations on normal phase exit.
+  (def run-phase-with-cleanup ((chk int) (label str) (run (fn (int) int (!io !ffi)))
+                              (cleanup (fn () i64 !ffi))) -> int (!io !ffi)
+    (let ((pipe (fx/checked-alloc 8)))
+      (if (not (fx= (c-pipe pipe) 0))
+        (progn (tf/xfree pipe) (tf/chk-ok chk nil label) 0)
+        (let ((rd (ffi-read-i32 pipe 0)) (wr (ffi-read-i32 pipe 4)) (pid (c-fork)))
+          (tf/xfree pipe)
+          (if (fx= pid 0)
+            (progn (tf/fd-close rd) (tf/xfree chk) (phase-child wr run cleanup))
+            (progn
+              (tf/fd-close wr)
+              (if (fx< pid 0) (progn (tf/fd-close rd) (tf/chk-ok chk nil label) 0)
+                (phase-parent chk pid rd label))))))))
+
+  ;; The 24-byte report consists of two nonnegative counters and one u64 result.
+  (def- phase-child ((wr i64) (run (fn (int) int (!io !ffi))) (cleanup (fn () i64 !ffi))) -> int (!io !ffi)
+    (let* ((child (fx/checked-alloc 24)) (out (funcall run child))
+           (fails (tf/chk-fails child)))
+      (funcall cleanup)
+      (ffi-write-u64 child 16 out)
+      (let ((ok (c-notice-out wr child 24)))
+        (tf/fd-close wr) (tf/xfree child)
+        (c-exit (if (and ok (fx= fails 0)) 0 1))
+        0)))
+
+  ;; Reap the child on malformed or missing data and aggregate its exact check counts.
+  (def- phase-parent ((chk int) (pid i64) (rd i64) (label str)) -> int (!io !ffi)
+    (let* ((rep (fx/checked-alloc 24)) (status (fx/checked-alloc 4))
+           (got (c-notice-in rd rep 24)))
+      (tf/fd-close rd)
+      (if (not got) (c-kill pid) 0)
+      (let* ((waited (fx= (tf/waitpid-eintr pid status) pid))
+             (checks (tf/chk-checks rep)) (fails (tf/chk-fails rep))
+             (valid (and got (fx>= checks 0) (fx>= fails 0) (fx<= fails checks)))
+             (value (if valid (ffi-read-u64 rep 16) 0)))
+        (if valid
+          (progn (ffi-write-i64 chk 0 (fx+ (tf/chk-checks chk) checks))
+                 (ffi-write-i64 chk 8 (fx+ (tf/chk-fails chk) fails))) nil)
+        (tf/chk-ok chk (and valid waited (c-exited (ffi-read-i32 status 0))) label)
+        (tf/xfree status) (tf/xfree rep) value)))
+
+  ;; Crash policy is Alien-owned; C only notifies it of successful real sync calls.
+  (struct Crash (mode i64) (prefix str) (offset i64) (part i64) (report bool))
+
+  ;; Stop after an exact partial pwrite matching the filename prefix and minimum offset.
+  (def crash-partial ((prefix str) (off i64) (part i64)) -> Crash (make-crash 1 prefix off part t))
+
+  ;; Stop before the manifest write, after observing the full segment writes.
+  (def crash-before-manifest () -> Crash (make-crash 2 "" 0 0 nil))
+
+  ;; Stop only after the production directory fsync and manifest fdatasync succeeded.
+  (def crash-after-sync () -> Crash (make-crash 3 "" 0 0 nil))
+
+  ;; The caller-owned report includes basename, exact offset/length, and up to 16 bytes.
+  (def- signal-crash ((state int) (report bool)) -> i64 !ffi
+    (let ((fd (ffi-read-i32 state 0)) (signal (ffi-ptr-add state 152)))
+      (ffi-write-u8 signal 0 75)
+      (cr/child-require (c-notice-out fd signal 1) 97)
+      (if report (cr/child-require (c-notice-out fd (ffi-ptr-add state 48) 104) 96) 0)
+      (tf/fd-close fd)
+      (cr/wait-for-kill)))
+
+  ;; Inject and report the precise torn write observed before the parent's SIGKILL.
+  (def- partial-write ((state int) (fd i64) (name str) (buf int) (n int) (off int) (err int)) -> i64 !ffi
+    (let* ((want (ffi-read-u64 state 16))
+           (part
+             (cond
+               ((and (> want 0) (< want n)) want)
+               ((> n 1) (/ n 2))
+               (t n))))
+      (cr/child-require (and (> part 0) (fx< (len name) 64)) 98)
+      (cr/torn-write-all fd buf part off err)
+      (tf/write-cstr-at state 48 name)
+      (ffi-write-u64 state 112 off)
+      (ffi-write-u64 state 120 part)
+      (let ((prefix (if (< part 16) (ffi-read-i64 state 120) 16)))
+        (ffi-write-u64 state 128 prefix)
+        (tf/mem-copy (ffi-ptr-add state 136) buf prefix))
+      (signal-crash state t)))
+
+  ;; Track the manifest FD only when it has received the complete slot.
+  (def- manifest-write ((state int) (fd i64) (buf int) (n int) (off int) (err int)) -> i64 !ffi
+    (let ((wrote (c-pwrite fd buf n off err)))
+      (if (and (fx>= wrote 0) (= (+ off wrote) 65536))
+        (progn (ffi-write-i32 state 32 fd) (ffi-write-u8 state 36 1)) nil)
+      wrote))
+
+  ;; Classify pwrite events before forwarding them to the real POSIX write.
+  (def- write-hook ((fd i64) (name-p int) (buf int) (n int) (off int) (err int)) -> i64 !ffi
+    (let* ((state (c-write-state)) (mode (ffi-read-i32 state 4)) (name (tf/read-cstr name-p 64))
+           (seen (fx= (ffi-read-u8 state 37) 1)))
+      (cond
+        ((and (fx= mode 1) (>= off (ffi-read-u64 state 8))
+              (tf/str-starts-with name (tf/read-cstr (ffi-read-ptr state 24) 64)))
+         (partial-write state fd name buf n off err))
+        ((and (not (fx= mode 1)) (tf/str-starts-with name "seg-"))
+         (ffi-write-u8 state 37 1) (c-pwrite fd buf n off err))
+        ((and seen (tf/str-starts-with name "manifest."))
+         (if (fx= mode 2) (signal-crash state nil) (manifest-write state fd buf n off err)))
+        (t (c-pwrite fd buf n off err)))))
+
+  ;; Observe both successful real syncs regardless of their order.
+  (def- sync-hook ((fd i64) (dir bool)) -> i64 !ffi
+    (let ((state (c-write-state)))
+      (if (fx= (ffi-read-i32 state 4) 3)
+        (progn
+          (if (and dir (fx= (ffi-read-u8 state 37) 1)) (ffi-write-u8 state 38 1) nil)
+          (if (and (not dir) (fx= (ffi-read-u8 state 36) 1) (fx= fd (ffi-read-i32 state 32)))
+            (ffi-write-u8 state 39 1) nil)
+          (if (and (fx= (ffi-read-u8 state 38) 1) (fx= (ffi-read-u8 state 39) 1)) (signal-crash state nil) 0))
+        0)))
+
+  ;; Set callbacks only after the child has opened and stabilized its edition.
+  (def- arm-hooks ((c Crash) (wr i64)) -> i64 (!io !ffi)
+    (let ((state (fx/checked-alloc 160)) (p (tf/xalloc-cstr (crash-prefix c))))
+      (cr/child-require (not (= p 0)) 2)
+      (ffi-write-i32 state 0 wr) (ffi-write-i32 state 4 (crash-mode c))
+      (ffi-write-u64 state 8 (crash-offset c)) (ffi-write-u64 state 16 (crash-part c)) (ffi-write-ptr state 24 p)
+      (c-set-write (ffi-callback write-hook ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64) state)
+      (c-set-sync (ffi-callback sync-hook ((fd i32) (is-dir bool)) -> void))
+      0))
+
+  ;; Crash before the supplied mutation returns, after the pre-crash writes finish.
+  (def checkpoint-crash ((chk int) (c Crash) (report int) (pipe-label str) (stop-label str)
+                        (prepare (fn () (pair eng/Engine int) (!io !ffi)))
+                        (change (fn ((pair eng/Engine int)) i64 (!io !ffi)))) -> bool (!io !ffi)
+    (let ((pipe (fx/checked-alloc 8)))
+      (if (or (and (fx= (crash-mode c) 3) (not (c-sync-available))) (not (fx= (c-pipe pipe) 0)))
+        (progn (tf/xfree pipe) (tf/chk-ok chk nil pipe-label))
+        (let ((rd (ffi-read-i32 pipe 0)) (wr (ffi-read-i32 pipe 4)) (pid (c-fork)))
+          (tf/xfree pipe)
+          (if (fx= pid 0)
+            (progn
+              (tf/fd-close rd)
+              (let ((ctx (funcall prepare)))
+                (arm-hooks c wr)
+                (funcall change ctx)
+                (c-exit 5) nil))
+            (progn (tf/fd-close wr) (cr/reap-with-report chk pid rd report (if (crash-report c) 104 0) stop-label)))))))
+
+  ;; Confirm the partial artifact's exact on-disk length and prefix before reopening.
+  (def verify-partial ((chk int) (edition str) (report int) (min-off i64) (bytes i64) (label str)) -> bool (!io !ffi)
+    (let* ((name (tf/read-cstr report 64)) (path (cat edition "/" name))
+           (off (ffi-read-u64 report 64)) (n (ffi-read-u64 report 72))
+           (prefix (ffi-read-i64 report 80)) (regular (disk/regular-file path))
+           (size (tf/file-size path)))
+      (tf/chk-ok chk (and regular (>= off min-off) (= n bytes) (= size (+ off n))) label)
+      (if (and regular (> prefix 0))
+        (tf/chk-ok chk (and (<= prefix 16) (equal (disk/file-fragment path off prefix) (ffi-read-str (ffi-ptr-add report 88) prefix)))
+                   "partial_file: on-disk prefix bytes match exact partial pwrite") nil))))
