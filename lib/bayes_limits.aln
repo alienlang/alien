@@ -337,7 +337,7 @@
              (zlo (if (f64> zj -0.0) -0.0 zj)))
         (log-inplace-p4! (f64-vec-set e i (f64- zlo lp1)) z (fx+ i 1) n))))
 
-  ;; Pass 3 (8-wide %zmm / 4-wide %ymm SIMD): sig[i] = ((1 - sg)*e[i] + sg) / (1 + e[i]) using branchless fmin/fmax sign step (<= 3 ULP, 0 prep-sgn!).
+  ;; Pass 3 (8-wide %zmm / 4-wide %ymm SIMD): sig[i] = ((1 - sg)*e[i] + sg) / (1 + e[i]) using branchless fmin/fmax sign step.
   (def- sig-from-ez-p3! ((sig !f64-vec) (e &f64-vec) (z &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) sig
       (let* ((ei (f64-vec-ref e i))
@@ -348,12 +348,23 @@
              (num (f64+ (f64* (f64- 1.0 sg) ei) sg)))
         (sig-from-ez-p3! (f64-vec-set sig i (f64/ num (f64+ 1.0 ei))) e z (fx+ i 1) n))))
 
-  ;; Exported full-domain elementwise IEEE-754 SIMD sigmoid(-z): out[0..n) = 1 / (1 + exp(z[0..n))) (<= 3 ULP, fail-closed).
+  ;; Pass 3 in-place (8-wide %zmm / 4-wide %ymm SIMD): overwrites e[i] with ((1 - sg)*e[i] + sg) / (1 + e[i]) (zero temp alloc!).
+  (def- sig-inplace-p3! ((e !f64-vec) (z &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) e
+      (let* ((ei (f64-vec-ref e i))
+             (zj (f64-vec-ref z i))
+             (t0 (f64* (f64* (f64- 0.0 zj) 1.0e300) 1.0e300))
+             (sg0 (if (f64> t0 0.0) t0 0.0))
+             (sg (if (f64< sg0 1.0) sg0 1.0))
+             (num (f64+ (f64* (f64- 1.0 sg) ei) sg)))
+        (sig-inplace-p3! (f64-vec-set e i (f64/ num (f64+ 1.0 ei))) z (fx+ i 1) n))))
+
+  ;; Exported full-domain elementwise IEEE-754 SIMD sigmoid(-z): out[0..n) = 1 / (1 + exp(z[0..n))) (zero temp alloc, <= 3 ULP).
   (def vec-sigmoid-neg! ((out !f64-vec) (z &f64-vec) (n i64)) -> !f64-vec
     (if (and (fx>= n 0) (fx<= n (f64-vec-len out)) (fx<= n (f64-vec-len z)))
-      (let* (((m !f64-vec) (exp-m-p1! (exp-r-p1! (f64-vec-make n 0.0) z 0 n) 0 n))
+      (let* (((m !f64-vec) (exp-m-p1! (exp-r-p1! out z 0 n) 0 n))
              ((e !f64-vec) (exp-scale-p2! m z 0 n)))
-        (sig-from-ez-p3! out e z 0 n))
+        (sig-inplace-p3! e z 0 n))
       out))
 
   ;; Exported full-domain elementwise IEEE-754 SIMD log(sigmoid(z)): out[0..n) = log(sigmoid(z[0..n))) (<= 3 ULP, fail-closed).
@@ -706,22 +717,17 @@
         (normal-axpy-at-loop! (f64-vec-set out j (f64+ (f64-vec-ref src (fx+ off j)) (f64* v scale)))
           src off scale (u64-fix (u64-shr z2 32)) (u64-fix (u64-and z2 4294967295)) (fx+ j 1)))))
 
-  ;; Straight-line 4-lane __pwf Gaussian proposal out[0..3] = src[off..off+3] + scale * z over validated bounds (0 wrap).
+  ;; Straight-line 4-lane __pwf Gaussian proposal out[0..3] = src[off..off+3] + scale * z via 2x dual-sqrtsd bm2-from-hl!
   (def- normal-axpy4! ((out !f64-vec) (src &f64-vec) (off i64) (scale f64) (h i64) (l i64)) -> !f64-vec
     (let* ((_o (f64-vec-ref out 3))
-           (z0 (hl-u64 h l))
-           (v0 (bm-from-hl h l))
-           (z1 (u64+ z0 4354685564936845354))
-           (v1 (bm-from-hl (u64-fix (u64-shr z1 32)) (u64-fix (u64-and z1 4294967295))))
-           (z2 (u64+ z1 4354685564936845354))
-           (v2 (bm-from-hl (u64-fix (u64-shr z2 32)) (u64-fix (u64-and z2 4294967295))))
-           (z3 (u64+ z2 4354685564936845354))
-           (v3 (bm-from-hl (u64-fix (u64-shr z3 32)) (u64-fix (u64-and z3 4294967295))))
-           (y3 (f64+ (f64-vec-ref src (fx+ off 3)) (f64* v3 scale)))
-           (y0 (f64+ (f64-vec-ref src off) (f64* v0 scale)))
-           (y1 (f64+ (f64-vec-ref src (fx+ off 1)) (f64* v1 scale)))
-           (y2 (f64+ (f64-vec-ref src (fx+ off 2)) (f64* v2 scale))))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 3 y3) 0 y0) 1 y1) 2 y2)))
+           (z2 (u64+ (hl-u64 h l) 8709371129873690708)))
+      (mv-let (v0 v1) (bm2-from-hl h l)
+        (mv-let (v2 v3) (bm2-from-hl (u64-fix (u64-shr z2 32)) (u64-fix (u64-and z2 4294967295)))
+          (let* ((y3 (f64+ (f64-vec-ref src (fx+ off 3)) (f64* v3 scale)))
+                 (y0 (f64+ (f64-vec-ref src off) (f64* v0 scale)))
+                 (y1 (f64+ (f64-vec-ref src (fx+ off 1)) (f64* v1 scale)))
+                 (y2 (f64+ (f64-vec-ref src (fx+ off 2)) (f64* v2 scale))))
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 3 y3) 0 y0) 1 y1) 2 y2))))))
 
   ;; Gaussian random-walk proposal x + a * z with one standard normal per lane, consuming two words per lane.
   (def rng-normal-axpy ((x f64-vec) (a f64) (s BayesRng)) -> (pair f64-vec BayesRng)
