@@ -503,6 +503,38 @@
                     (cat "ku-mask round-trip mismatch: " (str m)) fails)))))
       (check-ku-masks k dn (cdr ms) f1))))
 
+;; Find the last occurrence of needle in hay, or -1.
+(def- find-last-sub ((hay str) (needle str) (pos i64) (last i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0) last (find-last-sub hay needle (fx+ hit 1) hit))))
+
+;; Wave 8C x509_checked regressions: valid v3 cert passes x509-parse-strict; NUL-in-SAN (CVE-2009-2408, -15),
+;; alg-substitution mismatch (-7), and trailing bytes (-4) fail closed with exact x509_checked codes.
+(def- test-x509-parse-strict ((fails (list str))) -> (list str)
+  (let* ((k (mk-ed-key "9d61b19deffd5a60ba844af492ec2cc4"))
+         (dn (list (cons "CN" "strict.example.com")))
+         (sp (x509/make-certbuildspec 4242 dn dn 1700000000 1800000000
+               nil nil 0 1 nil (list "san.strict.example.com") nil nil nil nil nil nil nil)))
+    (match (x509/x509-build-self-signed sp k)
+      ((r/Err e) (cons (cat "strict build failed: " e) fails))
+      ((r/Ok der)
+       (let* ((san-pos (string-find der "san.strict.example.com" 0))
+              (nul-san (cat (sub der 0 (fx+ san-pos 3)) (bytes-byte 0) (sub der (fx+ san-pos 4) (len der))))
+              (oid-pat (cat (bytes-byte 6) (bytes-byte 3) (bytes-byte 43) (bytes-byte 101) (bytes-byte 112)))
+              (oid-last (find-last-sub der oid-pat 0 -1))
+              (alg-sub (cat (sub der 0 (fx+ oid-last 4)) (bytes-byte 113) (sub der (fx+ oid-last 5) (len der))))
+              (trail (cat der (bytes-byte 0))))
+         (->> fails
+           (chk (match (x509/x509-parse-strict der) ((r/Ok _) t) (_ nil)) "x509-parse-strict valid v3 cert")
+           (chk (match (x509/x509-parse-strict-opts der (x509/x509-default-limits)) ((r/Ok _) t) (_ nil))
+             "x509-parse-strict-opts valid v3 cert")
+           (chk (match (x509/x509-parse-strict nul-san) ((r/Err e) (fx>= (string-find e "code -15" 0) 0)) (_ nil))
+             "x509-parse-strict rejects CVE-2009-2408 NUL-in-SAN (-15)")
+           (chk (match (x509/x509-parse-strict alg-sub) ((r/Err e) (fx>= (string-find e "code -7" 0) 0)) (_ nil))
+             "x509-parse-strict rejects alg-substitution (-7)")
+           (chk (match (x509/x509-parse-strict trail) ((r/Err e) (fx>= (string-find e "code -4" 0) 0)) (_ nil))
+             "x509-parse-strict rejects trailing bytes (-4)")))))))
+
 ;; Entry point returning ALL_TESTS_PASSED on zero failures or the list of failures.
 (def main () -> (or str (list str))
   (let* ((fails (->> nil
@@ -510,5 +542,6 @@
                   (test-crypto)
                   (test-bit-len-boundaries)
                   (test-rfc6125)
-                  (test-chains))))
+                  (test-chains)
+                  (test-x509-parse-strict))))
     (if (null fails) "ALL_TESTS_PASSED" (reverse fails))))
