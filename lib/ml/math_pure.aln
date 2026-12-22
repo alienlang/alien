@@ -679,10 +679,11 @@
     `(let* ((z# (f64* ,r ,r))
             (v# (f64* z# ,r))
             (z2# (f64* z# z#))
-            (p# (f64+ (f64+ (trig-c ,tab 0) (f64* z# (trig-c ,tab 1)))
-                      (f64* z2# (f64+ (f64+ (trig-c ,tab 2) (f64* z# (trig-c ,tab 3)))
-                                      (f64* z2# (f64+ (trig-c ,tab 4) (f64* z# (trig-c ,tab 5)))))))))
-       (f64+ ,r (f64+ (f64* v# (trig-c ,tab 6))
+            (p# (f64+ (f64+ (trig-c ,tab 0) (f64* (trig-c ,tab 1) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 2) (f64* (trig-c ,tab 3) z#))
+                                  (f64* (f64+ (trig-c ,tab 4) (f64* (trig-c ,tab 5) z#)) z2#))
+                            z2#))))
+       (f64+ ,r (f64+ (f64* (trig-c ,tab 6) v#)
                       (f64+ (f64* (f64* v# z#) p#)
                             (f64* ,dr (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) z#))))))))
 
@@ -717,8 +718,10 @@
   ;; Inline branchless quadrant kernel (sin, cos, -sin, -cos for q = 0..3) eliminating call overhead in trig-mid.
   (defmacro quad-kern-m (tab q r dr)
     `(let* ((sb# (f64->bits (sin-kern ,tab ,r ,dr)))
-            (cb# (f64->bits (cos-kern ,tab ,r ,dr))))
-       (bits->f64 (u64-xor (u64-xor sb# (u64-and (u64-xor sb# cb#) (fx- 0 (fxand ,q 1)))) (u64-shl (fxand ,q 2) 62)))))
+            (cb# (f64->bits (cos-kern ,tab ,r ,dr)))
+            (q1# (u64-and ,q 1))
+            (q2# (u64-and ,q 2)))
+       (bits->f64 (u64-xor (u64-xor sb# (u64-and (u64-xor sb# cb#) (u64- 0 q1#))) (u64-shl q2# 62)))))
 
   ;; Value at quadrant q of the reduced argument r + dr (cold callers: trig-mid4 and ph-finish).
   (def- quad-kern ((q i64) (r f64) (dr f64)) -> f64
@@ -733,10 +736,10 @@
             (w# (f64* (trig-c tab# 16) kd#))
             (y# (f64- t0# w#))
             (tt# (f64* (trig-c tab# 17) kd#))
-            (q# (fxand (fx+ (u64->fx (u64-and (f64->bits ks#) 3)) ,shift) 3)))
-       (if (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0)
-         (quad-kern-m tab# q# y# (f64- (f64- t0# y#) w#))
-         (trig-mid4 t0# kd# q#))))
+            (qu# (u64-and (u64+ (f64->bits ks#) ,shift) 3)))
+       (if (f64> (f64* (f64- y# tt#) (f64+ tt# y#)) 0.0)
+         (quad-kern-m tab# qu# y# (f64- (f64- t0# y#) w#))
+         (trig-mid4 t0# kd# (u64->fx qu#)))))
 
   ;; sin (shift 0) or cos (shift 1) for |x| < 2^20: 2-part Cody-Waite pi/2 + inlined branchless quad-kern-m.
   (def- trig-mid ((x f64) (shift i64)) -> f64
@@ -837,12 +840,33 @@
       ((f64< x 0.0) (ph-scale (f64* -1.0 x) shift (fx= shift 0)))
       (t (ph-scale x shift nil))))
 
-  ;; sin (shift 0) or cos (shift 1) of x: 1-call branchless Cody-Waite + quad-kern-m for all |x| < 2^20
-  ;; (eliminates the randomly mispredicted |x| < pi/4 branch on uniform angles while keeping exact <= 0.78 ULP & +-0.0!).
+  ;; @opt-hot
+  ;; sin (shift 0) or cos (shift 1) of x: direct small-angle kernel for |x| < 0.25 (z < 0.0625, matching tanh-k's
+  ;; small-angle threshold so uniform wider-range workloads stay >92% branch-predictable while small-angle control/
+  ;; kinematics loops skip Cody-Waite + quadrant select), and 1-call branchless Cody-Waite + quad-kern-m for |x| < 2^20.
   (def- trig-k ((x f64) (shift i64)) -> f64
     (let ((z (f64* x x)))
       (cond
-        ((f64< z 5.551115123125783e-17) (if (fx= shift 0) x 1.0))
+        ((f64< z 0.0625)
+         (if (f64< z 5.551115123125783e-17)
+           (if (fx= shift 0) x 1.0)
+           (let ((tab (trig-tab)))
+             (if (not (fx= shift 0))
+               (let* ((z2 (f64* z z))
+                      (q (f64+ (f64+ (trig-c tab 9) (f64* (trig-c tab 10) z))
+                               (f64* (f64+ (f64+ (trig-c tab 11) (f64* (trig-c tab 12) z))
+                                           (f64* (f64+ (trig-c tab 13) (f64* (trig-c tab 14) z)) z2))
+                                     z2)))
+                      (hz (f64* (trig-c tab 8) z))
+                      (w (f64- (trig-c tab 7) hz)))
+                 (f64+ w (f64+ (f64- (f64- (trig-c tab 7) w) hz) (f64* q z2))))
+               (let* ((v (f64* z x))
+                      (z2 (f64* z z))
+                      (p (f64+ (f64+ (trig-c tab 0) (f64* (trig-c tab 1) z))
+                               (f64* (f64+ (f64+ (trig-c tab 2) (f64* (trig-c tab 3) z))
+                                           (f64* (f64+ (trig-c tab 4) (f64* (trig-c tab 5) z)) z2))
+                                     z2))))
+                 (f64+ x (f64+ (f64* (trig-c tab 6) v) (f64* (f64* v z) p))))))))
         ((f64< z 1099511627776.0) (trig-mid-m x shift))
         ((fx< shift -1) (trig-mid x shift))
         (t (trig-large x shift "")))))
