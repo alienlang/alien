@@ -103,12 +103,13 @@
               base)
         ":"))))
 
-;; Test whether dir looks like an Alien repository root containing compiler sources and CLI tool.
+;; Test whether dir looks like an Alien repository root using stable layout-invariant markers.
 (def xrt-repo-root-p (dir) !fs-ro
-  (and (stringp dir)
-       (fx> (len dir) 0)
-       (sh/file-p (sh/path-join dir "src/xa_ir_asm.aln"))
-       (sh/file-p (sh/path-join dir "tools/xa_cli.aln"))))
+  (and (stringp dir) (fx> (len dir) 0)
+       (sh/file-p (sh/path-join dir "Makefile"))
+       (sh/dir-p (sh/path-join dir "src"))
+       (sh/file-p (sh/path-join dir "tools/xa_cli.aln"))
+       (sh/file-p (sh/path-join dir "tools/xa_run_tests.aln"))))
 
 ;; Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
 (def xrt-walk-up-repo ((dir (? str)) (depth i64)) -> (? str) !fs-ro
@@ -1067,14 +1068,37 @@
         "src/xa_acr_par.aln" "src/xa_acr_pass.aln" "src/xa_acr_compile.aln"
         "src/xa_acr_compile_a64.aln"))
 
-;; Populate stub compiler module files under temp-dir/src for assemble atomicity verification.
-(def xrt-write-stub-modules (dir mods) !fs
-  (if (null mods)
-    nil
+;; True iff every byte in `s[i..n)` is an allowed stub compiler module path byte ([A-Za-z0-9._-/]).
+(def- xrt-stub-chars-ok-p (s i n)
+  (if (fx>= i n) t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))
+              (fx= c 95) (fx= c 46) (fx= c 45) (fx= c 47))
+        (xrt-stub-chars-ok-p s (fx+ i 1) n) nil))))
+
+;; Validate every stub module path is a safe `src/.../*.aln` relative path before writing under `dir`.
+(def- xrt-validate-stub-mods (mods)
+  (if (null mods) t
     (let ((m (car mods)))
-      (progn
-        (write-file (sh/path-join dir m) (cat ";; " m "\n"))
-        (xrt-write-stub-modules dir (cdr mods))))))
+      (and (stringp m) (s/starts-with m "src/") (s/ends-with m ".aln") (fx> (len m) 8)
+           (xrt-stub-chars-ok-p m 0 (len m)) (not (s/contains m "..")) (not (s/contains m "//"))
+           (not (s/contains m "/.")) (not (s/ends-with m "/.aln")) (xrt-validate-stub-mods (cdr mods))))))
+
+;; Populate validated stub compiler module files under temp-dir/src; returns `(cons t nil)` or `(cons nil err-msg)`.
+(def- xrt-write-stub-modules-loop (dir mods) (!fs !try)
+  (if (null mods) (cons t nil)
+    (let* ((m (car mods)) (p (sh/path-join dir m)) (d (sh/dirname p)) (mk (xa-try (lambda () (sh/mkdir-p d)))))
+      (if (or (not (eq (at mk 0) 'ok)) (not (at mk 1)))
+        (cons nil (cat "xrt-write-stub-modules: failed to create directory " d))
+        (let ((wr (xa-try (lambda () (write-file p (cat ";; " m "\n"))))))
+          (if (not (eq (at wr 0) 'ok)) (cons nil (cat "xrt-write-stub-modules: failed to write " p))
+            (xrt-write-stub-modules-loop dir (cdr mods))))))))
+
+;; Validate complete manifest (every byte and component) before writing any stub under `dir`; returns `(cons ok err)`.
+(def xrt-write-stub-modules (dir mods) (!fs !try)
+  (if (not (xrt-validate-stub-mods mods))
+    (cons nil "xrt-write-stub-modules: invalid module path outside src/")
+    (xrt-write-stub-modules-loop dir mods)))
 
 ;; Compare two regular files byte-for-byte without nesting xa-try (caller provides error boundary).
 (def xrt-files-eq-raw (p1 p2) !fs-ro
@@ -1142,98 +1166,76 @@
     ((null (cdr xs)) (car xs))
     (t (xrt-last-item (cdr xs)))))
 
-;; Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
-(def xrt-assemble-atomicity-check ((repo-root str) make-cmd (aug-path str)) -> xrt-cmd-res (!fs !exec)
+;; Inner body of assemble-atomicity check run under scratch dir `d` (caller guarantees cleanup on both return and exception).
+(def- xrt-assemble-atomicity-body ((repo-root str) make-cmd (aug-path str) (d str)) -> xrt-cmd-res (!fs !exec !try)
+  (let* ((src-dir (sh/path-join d "src"))
+         (alien-bin (sh/path-join repo-root "build/alien"))
+         (out (sh/path-join d "src/xa_compiler_all.aln"))
+         (expected (sh/path-join d "expected"))
+         (mods (xrt-compiler-modules))
+         (last-mod (xrt-last-item mods))
+         (last (sh/path-join d last-mod))
+         (last-bak (sh/path-join d "last-module"))
+         (old-link (sh/path-join d "old")))
+    (if (not (sys-mkdir src-dir))
+      (vec 1 "" "assemble-atomicity: failed to create src dir\n")
+      (let ((ws (xrt-write-stub-modules d mods)))
+        (if (not (car ws))
+          (vec 1 "" (cat "assemble-atomicity: " (cdr ws) "\n"))
+          (let ((r0 (xrt-as-cmd-res (sh/exec-cmd (list alien-bin "--assemble" src-dir) ""))))
+            (cond
+              ((not (fx= (at r0 0) 0)) r0)
+              ((not (sh/file-p out)) (vec 1 "" "assemble-atomicity: build/alien --assemble produced no output\n"))
+              (t
+               (progn
+                 (write-file expected (read-file out))
+                 (if (not (and (sys-rename last last-bak) (sys-mkdir last)))
+                   (vec 1 "" "assemble-atomicity: failed to stage directory module\n")
+                   (let ((r1 (xrt-as-cmd-res (sh/exec-cmd (list alien-bin "--assemble" src-dir) ""))))
+                     (cond
+                       ((fx= (at r1 0) 0) (vec 1 "" "build/alien --assemble unexpectedly succeeded on directory module\n"))
+                       ((not (xrt-files-eq-raw out expected)) (vec 1 "" "assemble-atomicity: build/alien --assemble clobbered output on error\n"))
+                       (t
+                        (progn
+                          (sh/rm-rf last)
+                          (if (not (sys-rename last-bak last))
+                            (vec 1 "" "assemble-atomicity: failed to restore last module\n")
+                            (progn
+                              (write-file out "previous\n")
+                              (let* ((hl-ok (sh/hardlink out old-link))
+                                     (r2 (if hl-ok (xrt-as-cmd-res (sh/exec-cmd (list alien-bin "--assemble" src-dir) ""))
+                                           (vec 1 "" "assemble-atomicity: hardlink failed\n"))))
+                                (cond
+                                  ((not (fx= (at r2 0) 0)) r2)
+                                  ((or (not (sh/file-p old-link)) (not (equal (read-file old-link) "previous\n")))
+                                   (vec 1 "" "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n"))
+                                  ((not (xrt-files-eq-raw out expected)) (vec 1 "" "assemble-atomicity: hardlink replacement output mismatch\n"))
+                                  (t
+                                   (let* ((mp0 (s/split-ws (if (stringp make-cmd) make-cmd "")))
+                                          (mp (if (null mp0) (list "make") mp0))
+                                          (mbin (car mp))
+                                          (mres (xrt-resolve-bin-in-path mbin aug-path))
+                                          (tres (xrt-which-in-path "timeout" aug-path)))
+                                     (if (and (not (null mres)) (not (null tres)))
+                                       (xrt-assemble-make-checks repo-root d out expected last mp mres tres aug-path)
+                                       (vec 0 (cat (if (null mres) (cat "[SKIP] assemble-atomicity (make assemble checks): " mbin " not found\n") "")
+                                                   (if (null tres) "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n" "")) ""))))))))))))))))))))))
+
+;; Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks with checked scratch cleanup.
+(def xrt-assemble-atomicity-check ((repo-root str) make-cmd (aug-path str)) -> xrt-cmd-res (!fs !exec !try)
   (let ((d (sh/mktemp-dir "alien-asm")))
     (if (null d)
       (vec 1 "" "assemble-atomicity: failed to create temp dir\n")
-      (let* ((src-dir (sh/path-join d "src"))
-             (alien-bin (sh/path-join repo-root "build/alien"))
-             (out (sh/path-join d "src/xa_compiler_all.aln"))
-             (expected (sh/path-join d "expected"))
-             (mods (xrt-compiler-modules))
-             (last-mod (xrt-last-item mods))
-             (last (sh/path-join d last-mod))
-             (last-bak (sh/path-join d "last-module"))
-             (old-link (sh/path-join d "old")))
-        (if (not (sys-mkdir src-dir))
-          (progn
-            (sh/rm-rf d)
-            (vec 1 "" "assemble-atomicity: failed to create src dir\n"))
-          (progn
-            (xrt-write-stub-modules d mods)
-            (let ((r0 (xrt-as-cmd-res (sh/exec-cmd (list alien-bin "--assemble" src-dir) ""))))
-              (cond
-                ((not (fx= (at r0 0) 0))
-                 (progn
-                   (sh/rm-rf d)
-                   r0))
-                ((not (sh/file-p out))
-                 (progn
-                   (sh/rm-rf d)
-                   (vec 1 "" "assemble-atomicity: build/alien --assemble produced no output\n")))
-                (t
-                 (progn
-                   (write-file expected (read-file out))
-                   (if (not (and (sys-rename last last-bak) (sys-mkdir last)))
-                     (progn
-                       (sh/rm-rf d)
-                       (vec 1 "" "assemble-atomicity: failed to stage directory module\n"))
-                     (let ((r1 (xrt-as-cmd-res (sh/exec-cmd (list alien-bin "--assemble" src-dir) ""))))
-                       (cond
-                         ((fx= (at r1 0) 0)
-                          (progn
-                            (sh/rm-rf d)
-                            (vec 1 "" "build/alien --assemble unexpectedly succeeded on directory module\n")))
-                         ((not (xrt-files-eq-raw out expected))
-                          (progn
-                            (sh/rm-rf d)
-                            (vec 1 "" "assemble-atomicity: build/alien --assemble clobbered output on error\n")))
-                         (t
-                          (progn
-                            (sh/rm-rf last)
-                            (if (not (sys-rename last-bak last))
-                              (progn
-                                (sh/rm-rf d)
-                                (vec 1 "" "assemble-atomicity: failed to restore last module\n"))
-                              (progn
-                                (write-file out "previous\n")
-                                (let* ((hl-ok (sh/hardlink out old-link))
-                                       (r2 (if hl-ok (xrt-as-cmd-res (sh/exec-cmd (list alien-bin "--assemble" src-dir) ""))
-                                             (vec 1 "" "assemble-atomicity: hardlink failed\n"))))
-                                  (cond
-                                    ((not (fx= (at r2 0) 0))
-                                     (progn
-                                       (sh/rm-rf d)
-                                       r2))
-                                    ((or (not (sh/file-p old-link)) (not (equal (read-file old-link) "previous\n")))
-                                     (progn
-                                       (sh/rm-rf d)
-                                       (vec 1 "" "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n")))
-                                    ((not (xrt-files-eq-raw out expected))
-                                     (progn
-                                       (sh/rm-rf d)
-                                       (vec 1 "" "assemble-atomicity: hardlink replacement output mismatch\n")))
-                                    (t
-                                     (let* ((mp0 (s/split-ws (if (stringp make-cmd) make-cmd "")))
-                                            (mp (if (null mp0) (list "make") mp0))
-                                            (mbin (car mp))
-                                            (mres (xrt-resolve-bin-in-path mbin aug-path))
-                                            (tres (xrt-which-in-path "timeout" aug-path)))
-                                       (if (and (not (null mres)) (not (null tres)))
-                                         (let ((rm (xrt-assemble-make-checks repo-root d out expected last mp mres tres aug-path)))
-                                           (progn
-                                             (sh/rm-rf d)
-                                             rm))
-                                         (let ((sk (cat (if (null mres)
-                                                          (cat "[SKIP] assemble-atomicity (make assemble checks): " mbin " not found\n")
-                                                          "")
-                                                        (if (null tres)
-                                                          "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n"
-                                                          ""))))
-                                           (progn
-                                             (sh/rm-rf d)
-                                             (vec 0 sk "")))))))))))))))))))))))))
+      (let* ((tr (xa-try (lambda () (xrt-assemble-atomicity-body repo-root make-cmd aug-path d))))
+             (rm (xa-try (lambda () (sh/rm-rf d))))
+             (rm-ok (and (eq (at rm 0) 'ok) (at rm 1) (not (sh/exists-p d))))
+             (rm-err (if rm-ok ""
+                       (cat "assemble-atomicity: failed to remove temp dir " d
+                            (if (eq (at rm 0) 'ok) "" (cat ": " (str (at rm 1)))) "\n"))))
+        (if (eq (at tr 0) 'ok)
+          (let ((r (at tr 1)))
+            (if rm-ok r (vec (if (fx= (at r 0) 0) 1 (at r 0)) (at r 1) (cat (at r 2) rm-err))))
+          (vec 1 "" (cat "assemble-atomicity: " (str (at tr 1)) "\n" rm-err)))))))
 
 ;;; ============================================================================
 ;;; Section 6: Dual-Path Script Resolution & Example / Verification Helpers
@@ -2136,35 +2138,53 @@
     (xrt-mk-job 'temp-cmd "lean-typed-loop-wf" ""
       (vec repo need-cd "leantlwf" (xrt-aln-script repo "tests/lean_typed/loop_wf_test.aln" nil) env-s))))
 
-;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
-;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
-(def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
-  (list
-    (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
-    (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
-    (xrt-cmd-job "tooling-harness-check" "" (xrt-aln-script repo "tests/tooling_harness_check.aln" nil) env-s wd nil)
-    (xrt-mk-job 'temp-cmd "node-auth-negative" ""
-      (vec repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
-           (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
-    (xrt-mk-job 'temp-cmd "node-auth-negative (aarch64)" ""
-      (vec repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
-           (list (cons "PATH" script-path) (cons "TARGET" "aarch64"))))
-    (xrt-mk-job 'assemble-atomicity "assemble-atomicity" "" (vec repo (get cfg "make") aug-path))
-    (xrt-mk-job 'stage0-map "stage0-map-vs-vm" "" repo)
-    (xrt-mk-job 'stage0-vm "stage0_vm --self-test" "" (vec repo (get cfg "cc") aug-path))
-    (xrt-cmd-job "alien-opt --self-test" "" (list "build/alien-opt" "--self-test") env-s wd nil)
-    (xrt-cmd-job "alien-render --self-test" "" (list "build/alien-render" "--self-test") env-s wd nil)
-    (xrt-cmd-job "alien --reader-self-test" "" (list "build/alien" "--reader-self-test") env-s wd nil)
-    (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test" "--jobs" "4") env-s wd nil)
-    (xrt-cmd-job "loop-bce-eq-ct-o2 (x64)" ""
-      (list "build/alien-ir-verify" "--compiler" "build/alien-compiler" "--file" "tests/regress/loop_bce_eq_ct_o2.aln"
-            "--ct-check" "ct-load-fold:0s" "--ct-check" "ct-load-fold-ne:0s" "--ct-check" "ct-load-fold-swap:0s")
-      env-s wd nil)
-    (xrt-cmd-job "loop-bce-eq-ct-o2 (a64)" ""
-      (list "build/alien-ir-verify" "--arch" "aarch64" "--compiler" "build/alien-compiler"
-            "--file" "tests/regress/loop_bce_eq_ct_o2.aln" "--ct-check" "ct-load-fold:0s"
-            "--ct-check" "ct-load-fold-ne:0s" "--ct-check" "ct-load-fold-swap:0s")
-      env-s wd nil)
+;; True iff `sys-lstat` of `p` succeeds with exact file-type mode bits `want` (16384 dir, 32768 regular file).
+(def- xrt-lstat-kind-p (p want) (!fs-ro !try)
+  (let ((st (xa-try (lambda () (sys-lstat p)))))
+    (and (eq (at st 0) 'ok) (pairp (at st 1)) (fx= (fxand (nth 2 (at st 1)) 61440) want))))
+
+;; Resolve unique regular non-symlink regression fixture `fname` under `repo/tests/regress` (verifies `tests` and `tests/regress` non-symlink dirs).
+(def- xrt-resolve-regress-fixture (repo fname) (!io !fs-ro !exec !try)
+  (let* ((tdir (sh/path-join repo "tests")) (rdir (sh/path-join tdir "regress"))
+         (darg (if (or (s/starts-with rdir "/") (s/starts-with rdir "./")) rdir (cat "./" rdir))))
+    (if (not (and (xrt-lstat-kind-p tdir 16384) (xrt-lstat-kind-p rdir 16384)))
+      (cons nil (cat "regress dir missing/symlink: " rdir))
+      (let ((fr (sh/exec-cmd (list "find" "-P" darg "-mindepth" "1" "-name" fname "-print0") "")))
+        (if (not (fx= (at fr 0) 0)) (cons nil (cat "failed to scan " rdir " for " fname))
+          (let* ((out (at fr 1)) (n (len out)) (z1 (bytes-find-byte out 0 0)))
+            (cond
+              ((or (fx= n 0) (fx< z1 0)) (cons nil (cat "missing regress fixture: " fname)))
+              ((fx< (fx+ z1 1) n) (cons nil (cat "ambiguous regress fixture (" fname "): multiple matches")))
+              (t (let* ((hit (sub out 0 z1))
+                        (rel (if (s/starts-with hit (cat darg "/")) (cat "tests/regress/" (sub hit (fx+ (len darg) 1) (len hit))) hit)))
+                   (if (xrt-lstat-kind-p hit 32768) (cons t rel) (cons nil (cat "non-regular/symlink regress fixture: " rel))))))))))))
+
+;; Build Wave 1 tool self-test, stage0, sanitizer, fuzz, format, hygiene, and doc-link check jobs.
+(def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files) (!io !fs-ro !exec !try)
+  (let* ((ct-fix (xrt-resolve-regress-fixture repo "loop_bce_eq_ct_o2.aln"))
+         (ct-err (list "/bin/sh" "-c" "printf '%s\\n' \"$1\" >&2; exit 1" "_" (cdr ct-fix)))
+         (ct-tail (list "--file" (cdr ct-fix) "--ct-check" "ct-load-fold:0s" "--ct-check" "ct-load-fold-ne:0s" "--ct-check" "ct-load-fold-swap:0s"))
+         (ct-x64-cmd (if (car ct-fix) (append (list "build/alien-ir-verify" "--compiler" "build/alien-compiler") ct-tail) ct-err))
+         (ct-a64-cmd (if (car ct-fix) (append (list "build/alien-ir-verify" "--arch" "aarch64" "--compiler" "build/alien-compiler") ct-tail) ct-err)))
+    (list
+      (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
+      (xrt-cmd-job "tooling-harness-check" "" (xrt-aln-script repo "tests/tooling_harness_check.aln" nil) env-s wd nil)
+      (xrt-mk-job 'temp-cmd "node-auth-negative" ""
+        (vec repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
+             (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
+      (xrt-mk-job 'temp-cmd "node-auth-negative (aarch64)" ""
+        (vec repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
+             (list (cons "PATH" script-path) (cons "TARGET" "aarch64"))))
+      (xrt-mk-job 'assemble-atomicity "assemble-atomicity" "" (vec repo (get cfg "make") aug-path))
+      (xrt-mk-job 'stage0-map "stage0-map-vs-vm" "" repo)
+      (xrt-mk-job 'stage0-vm "stage0_vm --self-test" "" (vec repo (get cfg "cc") aug-path))
+      (xrt-cmd-job "alien-opt --self-test" "" (list "build/alien-opt" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-render --self-test" "" (list "build/alien-render" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien --reader-self-test" "" (list "build/alien" "--reader-self-test") env-s wd nil)
+      (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test" "--jobs" "4") env-s wd nil)
+      (xrt-cmd-job "loop-bce-eq-ct-o2 (x64)" "" ct-x64-cmd env-s wd nil)
+      (xrt-cmd-job "loop-bce-eq-ct-o2 (a64)" "" ct-a64-cmd env-s wd nil)
     (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
     (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd))
@@ -2191,10 +2211,10 @@
     (xrt-cmd-job "render_iteration_gif --check" ""
       (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "sync-doc-links --check" "" (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)
-    (xrt-cmd-job "update-bench-docs --check" "" (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) env-s wd nil)))
+    (xrt-cmd-job "update-bench-docs --check" "" (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) env-s wd nil))))
 
 ;; Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
-(def xrt-wave1-jobs (cfg irv-log) !fs-ro
+(def xrt-wave1-jobs (cfg irv-log) (!io !fs-ro !exec !try)
   (let* ((repo (get cfg "repo"))
          (need-cd (get cfg "need-cd"))
          (wd (if need-cd repo nil))
