@@ -1,0 +1,123 @@
+{
+  "suite": "recsys_realworld_e2e_v1",
+  "benchmark_status": "provisional_offline_host_pytorch",
+  "git_commit": "3df374e3",
+  "backend": "cuda",
+  "gpu": "NVIDIA PG509-210",
+  "compute_capability": "sm_80",
+  "cuda_version": "13.3.0",
+  "pytorch_device": "cuda",
+  "torch_version": "2.17.0a0",
+  "repro_cmd": "./build/alien -O1 --lib-dir lib --file bench/ml/bench_recsys_realworld_e2e.aln --out-elf /tmp/bench_rw_e2e && /tmp/bench_rw_e2e --backend 'cuda' --out-json 'bench/ml/results/results_a100_recsys_realworld_e2e.json'",
+  "stage_a_dlrm_v2": {
+    "dataset": "synthetic_criteo_zipf115",
+    "warmup_epochs": 1,
+    "epochs": 3,
+    "alien": {
+      "init_val_logloss": 0.6931110496458659,
+      "init_val_auc": 0.49513861926156005,
+      "final_val_logloss": 0.4257592387239126,
+      "final_val_ne": 0.7059998336336026,
+      "final_val_auc": 0.8586374729602307,
+      "epoch_losses": [
+        0.6000265078619123,
+        0.46732223918661475,
+        0.3866334115155041
+      ],
+      "epoch_wall_ms": 30.50895733333333,
+      "total_train_ms": 91.526872
+    },
+    "pytorch": {
+      "init_val_logloss": 0.6931110496454971,
+      "init_val_auc": 0.49513861926156005,
+      "final_val_logloss": 0.4257592407487282,
+      "final_val_ne": 0.7059998369911797,
+      "final_val_auc": 0.8586374729602307,
+      "epoch_wall_ms": 255.3828663318806,
+      "total_train_ms": 766.1485989956418
+    },
+    "parity": {
+      "logloss_diff": 2.0248155929714073e-09,
+      "auc_diff": 0.0,
+      "speedup_vs_pytorch": 8.370750384604445
+    }
+  },
+  "stage_a_hstu_seq": {
+    "dataset": "synthetic_movielens_jagged",
+    "warmup_epochs": 1,
+    "epochs": 8,
+    "alien": {
+      "init_val_logloss": 0.6931470159244928,
+      "init_val_auc": 0.502390604397551,
+      "init_val_ndcg10": 0.5418182483995472,
+      "final_val_logloss": 0.515434830402723,
+      "final_val_auc": 0.808554562899632,
+      "final_val_ndcg10": 0.8388085054994386,
+      "epoch_losses": [
+        0.6876328739488876,
+        0.6397706934206477,
+        0.5792896815026908,
+        0.5390193043169489,
+        0.5085551717107138,
+        0.4860120194850709,
+        0.46527482063421105,
+        0.44753089789706213
+      ],
+      "epoch_wall_ms": 41.98159,
+      "total_train_ms": 335.85272
+    },
+    "pytorch": {
+      "init_val_logloss": 0.6931470159245039,
+      "init_val_auc": 0.502390604397551,
+      "init_val_ndcg10": 0.5418182483995472,
+      "final_val_logloss": 0.5154348412527799,
+      "final_val_auc": 0.808554562899632,
+      "final_val_ndcg10": 0.8388085054994389,
+      "epoch_wall_ms": 146.6132165005547,
+      "total_train_ms": 1172.9057320044376
+    },
+    "parity": {
+      "logloss_diff": 1.0850056963995769e-08,
+      "auc_diff": 0.0,
+      "ndcg10_diff": 2.220446049250313e-16,
+      "speedup_vs_pytorch": 3.492321670059536
+    }
+  },
+  "stage_b_checkpoint_resume": {
+    "loss_diff": 0.0,
+    "max_param_diff": 0.0
+  },
+  "stage_c_quantization": {
+    "eval_ref": "quant-dlrm-cpu-fp64-ref",
+    "fp32_val_auc": 0.8586374729602307,
+    "int8_val_auc": 0.8586825392423318,
+    "int8_auc_delta": 4.506628210110275e-05,
+    "int8_compression_vs_fp32": 2.8296259781871957,
+    "int4_val_auc": 0.8586293841403665,
+    "int4_auc_delta": 8.088819864249253e-06,
+    "int4_compression_vs_fp32": 3.7848842001153877
+  },
+  "stage_d_http_serving_soak": {
+    "serving_backend": "cpu",
+    "requests_ok": 2048,
+    "requests_failed": 0,
+    "served_v1": 1040,
+    "served_v2": 1008,
+    "hot_reload_ok": true,
+    "max_score_drift": 9.5367431640625e-07,
+    "p50_ms": 4.715,
+    "p95_ms": 5.458,
+    "p99_ms": 7.805,
+    "p999_ms": 14.59,
+    "max_ms": 14.744,
+    "throughput_rps": 3301.846486709584
+  },
+  "provenance": {
+    "bench_source_sha256": "07dbd5f46f19744164dff2b076904b76cd762cd50b36af46f838ac4cad04ace1",
+    "pt_script_sha256": "4e474100004b095f8741679ae36fc5cba9c6fba6a2dd4572f49619741ff01b2f",
+    "bench_binary_sha256": "53236a1fe7a9ac169f71808bc6412dd5cf309ab641cac33697520cdad59dd065",
+    "rt_binary_sha256": "6808ce12854effe6625fc7a9f27d09d3277f0bbf286cf294dce095b046bd34d0",
+    "serve_binary_sha256": "15a58c3efbb039130f51ac47814290a6d7e874d4a07feefe1c402e1d3db250fa",
+    "soak_client_binary_sha256": "9cafc7455b8beae9b658e2cc6b1089360c709daebc4ad723c897fc6ba2411772"
+  }
+}

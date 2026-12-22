@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml/merge_a100_recsys.aln -- Merges one or more raw Alien, PyTorch, optional --parity,
 ;;; and interleaved RecSys JSONs (computing exact cell-wise medians in O(R) time via deterministic
-;;; BFPRT selection and unordered hash bucketing) into bench/ml/results_a100_recsys.json with
+;;; BFPRT selection and unordered hash bucketing) into bench/ml/results/results_a100_recsys.json with
 ;;; strict per-pass validation, tie-rule winners, live parity summaries, and dual-scope provenance.
 ;;;
 ;;; Usage:
@@ -10,7 +10,7 @@
 ;;;     --pytorch /tmp/pt_recsys_r1.json --pytorch /tmp/pt_recsys_r2.json --pytorch /tmp/pt_recsys_r3.json \
 ;;;     --parity /tmp/pt_parity.json \
 ;;;     --interleaved /tmp/retained_interleaved.json \
-;;;     --out bench/ml/results_a100_recsys.json
+;;;     --out bench/ml/results/results_a100_recsys.json
 
 (import str :as s)
 (import sjson :as j)
@@ -1022,7 +1022,7 @@
          (fmt-rep-flags "--interleaved" "/tmp/retained_interleaved" n-int t 1 nil)
          (if has-prov " --provenance-extra /tmp/prov_extra.json" "")
          " --git-commit " git-c " --date-utc " dt-utc
-         " --out bench/ml/results_a100_recsys.json\"\n"
+         " --out bench/ml/results/results_a100_recsys.json\"\n"
          "    }")))
 
 ;; Formats timing_protocol prose reflecting actual pass counts, row counts, observed mode names, Sparse MoE arm counts, and windows.
@@ -1098,7 +1098,7 @@
          (par-ps (flags-all argv "--parity" nil))
          (int-ps (flags-all argv "--interleaved" nil))
          (prov-p (flag-or argv "--provenance-extra" ""))
-         (out-p (flag-or argv "--out" "bench/ml/results_a100_recsys.json"))
+         (out-p (flag-or argv "--out" "bench/ml/results/results_a100_recsys.json"))
          (git-c (flag-or argv "--git-commit" (cmd-out (list "git" "rev-parse" "--short" "HEAD") "unknown")))
          (dt-utc (flag-or argv "--date-utc" (cmd-out (list "date" "-u" "+%Y-%m-%dT%H:%M:%SZ") "unknown")))
          (_chk (if (or (null aln-ps) (null pt-ps) (null int-ps))

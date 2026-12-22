@@ -23,6 +23,6 @@ Pure-Alien (`.aln -> PTX`, zero non-`.aln` LOC growth under [`ext/ml/`](../../..
 
 ## 4. Benchmark Artifacts and Release Boundary
 
-- **H100 Suite JSONs:** [`bench/ml/results_h100_recsys_cross.json`](../../../bench/ml/results_h100_recsys_cross.json), [`bench/ml/results_h100_recsys_mmoe.json`](../../../bench/ml/results_h100_recsys_mmoe.json), [`bench/ml/results_h100_recsys_loss.json`](../../../bench/ml/results_h100_recsys_loss.json), [`bench/ml/results_h100_listwise_attn.json`](../../../bench/ml/results_h100_listwise_attn.json).
-- **A100 Combined JSON (verbatim runner output):** [`bench/ml/results_a100_p1b_b2a_pure_aln.json`](../../../bench/ml/results_a100_p1b_b2a_pure_aln.json).
+- **H100 Suite JSONs:** [`bench/ml/results/results_h100_recsys_cross.json`](../../../bench/ml/results/results_h100_recsys_cross.json), [`bench/ml/results/results_h100_recsys_mmoe.json`](../../../bench/ml/results/results_h100_recsys_mmoe.json), [`bench/ml/results/results_h100_recsys_loss.json`](../../../bench/ml/results/results_h100_recsys_loss.json), [`bench/ml/results/results_h100_listwise_attn.json`](../../../bench/ml/results/results_h100_listwise_attn.json).
+- **A100 Combined JSON (verbatim runner output):** [`bench/ml/results/results_a100_p1b_b2a_pure_aln.json`](../../../bench/ml/results/results_a100_p1b_b2a_pure_aln.json).
 - **Provisional Offline-Host PyTorch Note:** All five JSON artifacts carry `"benchmark_status": "provisional_offline_host_pytorch"` (offline host PyTorch `2.17.0a0` build). Before external or upstream publication, re-run on an internet-connected GPU host against a pinned public PyPI PyTorch wheel.

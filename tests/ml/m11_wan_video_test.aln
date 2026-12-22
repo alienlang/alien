@@ -10,7 +10,7 @@
 ;;;      channel-blocked K orders) and the causal temporal (3,1,1) conv (frame-0 exclusion) vs host f64 references,
 ;;;      the sub-pixel phase form of the upsampler conv vs explicit upsample + conv, VD_GEMM (bf16 strided C, f32) vs cuBLAS / host f64, causal RMS norm statistics and
 ;;;      zero borders, the UniPC flow schedule, GIF / PNG writers, argument validation (bounds, aliasing, overflow)
-;;;   2. Synthetic Wan-architecture checkpoint (bench/ml/bench_wan_video_pt.py synth): per-step CFG velocity and
+;;;   2. Synthetic Wan-architecture checkpoint (bench/ml/multimodal/bench_wan_video_pt.py synth): per-step CFG velocity and
 ;;;      latents, cond-only velocity, VAE decode of identical latents and the free-running video vs PyTorch (TF32 off)
 ;;;   3. CUDA Graph replay of the whole video == eager (bit-identical RGB and decoder output)
 ;;;   4. Optional live Wan2.2-TI2V-5B checkpoint (--ckpt-dir) smoke (+ parity vs a PyTorch dump with --ref)
@@ -402,7 +402,7 @@
   (let ((py (sh/getenv "PYTHON3")))
     (if (or (not (stringp py)) (fx= (len py) 0))
       (print "[SKIP] synthetic Wan parity: PYTHON3 not set")
-      (let ((res (sh/exec-cmd (list py "-B" "bench/ml/bench_wan_video_pt.py" "synth" "--out" dir) "")))
+      (let ((res (sh/exec-cmd (list py "-B" "bench/ml/multimodal/bench_wan_video_pt.py" "synth" "--out" dir) "")))
         (if (not (fx= (at res 0) 0))
           (print (cat "[SKIP] synthetic Wan parity: PyTorch reference failed: " (at res 2)))
           (let* ((md (must "load tiny" (wv/wv-load! sess (wv/wv-config-tiny) (cat dir "/transformer.safetensors")

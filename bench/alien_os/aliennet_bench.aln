@@ -968,13 +968,13 @@
          (c-map
            (if (null gcc-p) (map)
              (let ((cb (sh/exec-cmd (list gcc-p "-O3" "-march=native" "-DNDEBUG"
-                                          "bench/alien_os/aliennet_c_ref.c" "-o" cbin) "")))
+                                          "bench/alien_os/rivals/aliennet_c_ref.c" "-o" cbin) "")))
                (if (not (fx= (at cb 0) 0)) (error (cat "C11 ref build failed: " (at cb 2))))
                (run-rival-best cbin wire-path 3 (map)))))
          (r-map
            (if (null rustc-p) (map)
              (let ((rb (sh/exec-cmd (list rustc-p "-C" "opt-level=3" "-C" "target-cpu=native"
-                                          "bench/alien_os/aliennet_rs_ref.rs" "-o" rbin) "")))
+                                          "bench/alien_os/rivals/aliennet_rs_ref.rs" "-o" rbin) "")))
                (if (not (fx= (at rb 0) 0)) (error (cat "Rust ref build failed: " (at rb 2))))
                (run-rival-best rbin wire-path 3 (map))))))
     (cons c-map r-map)))

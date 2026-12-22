@@ -465,7 +465,7 @@
         }
       ],
       "flags": "gcc -O3 -march=native",
-      "source": "bench/alien_os/aliennet_wireless_c_ref.c"
+      "source": "bench/alien_os/rivals/aliennet_wireless_c_ref.c"
     },
     "rust_o3": {
       "codecs": [
@@ -617,7 +617,7 @@
         }
       ],
       "flags": "rustc -C opt-level=3 -C target-cpu=native",
-      "source": "bench/alien_os/aliennet_wireless_rs_ref.rs"
+      "source": "bench/alien_os/rivals/aliennet_wireless_rs_ref.rs"
     }
   },
   "schema": "aliennet_wireless_bench_v1",

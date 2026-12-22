@@ -16,7 +16,7 @@
 ;;;   * Live FP64 per-element parity for all 12 sm_90a WGMMA kernels on Hopper sm_90 ([SKIP] on sm_80).
 ;;;   * Live 719 trap guards (undersized buffer -> ERR_SESSION_POISONED).
 ;;;   * Private-temp-dir CUDA driver-API alignment probe (+4B f32 + +2B u8 fallback; +1B/+2B f32 719).
-;;;   * Live bench/ml/bench_h100_recsys.aln --quick smoke run verifying JSON output.
+;;;   * Live bench/ml/recsys/bench_h100_recsys.aln --quick smoke run verifying JSON output.
 ;;; Gate 3 (ALIEN_CR18_SANITIZE=1):
 ;;;   * compute-sanitizer memcheck/racecheck/initcheck (0/0/0) on BOTH quant and dequant across
 ;;;     multiple shapes (2x8, 128x256, 17x131).
@@ -1163,7 +1163,7 @@
               (check-align-probe! dir tgt)
               (let* ((arun (if (sh/exec-p "build/alien-run") "build/alien-run" "alien-run"))
                      (out-j (sh/path-join dir "quick.json"))
-                     (rb (sh/exec-cmd (list arun "--lib-dir" "lib" "bench/ml/bench_h100_recsys.aln"
+                     (rb (sh/exec-cmd (list arun "--lib-dir" "lib" "bench/ml/recsys/bench_h100_recsys.aln"
                                             "--quick" "--out" out-j) "")))
                 (check (cat "bench_h100_recsys --quick failed: " (at rb 1) (at rb 2)) (fx= (at rb 0) 0))
                 (let ((js (read-file out-j)))

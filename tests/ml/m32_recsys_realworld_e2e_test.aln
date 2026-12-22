@@ -4,7 +4,7 @@
 ;;; Gate 1 (CPU / pure):
 ;;;   - Verifies lib/ml/recsys_serve_cli.aln & lib/ml/recsys_serve_http.aln helpers & bounds
 ;;;   - Verifies examples/ml/serve_recsys.aln compiles cleanly with --acr -O1
-;;;   - Verifies bench/ml/results_a100_recsys_realworld_e2e.json schema & invariants
+;;;   - Verifies bench/ml/results/results_a100_recsys_realworld_e2e.json schema & invariants
 ;;; Gate 2 (Live GPU E2E, [SKIP] if no CUDA GPU):
 ;;;   - Compiles & runs bench/ml/bench_recsys_realworld_e2e.aln on CUDA covering:
 ;;;     Stage A (DLRM-V2 + HSTU convergence), Stage B (mid-epoch checkpoint exact resume),
@@ -54,7 +54,7 @@
          (_rm (sh/rm-rf ctmp)))
     (check (cat "compile examples/ml/serve_recsys.aln (--acr -O1): " (at rc 2)) (fx= (at rc 0) 0)))
   ;; Verify checked-in real-world E2E results JSON schema & invariants
-  (let* ((raw (read-file "bench/ml/results_a100_recsys_realworld_e2e.json"))
+  (let* ((raw (read-file "bench/ml/results/results_a100_recsys_realworld_e2e.json"))
          (jr (sj/decode raw))
          (_ok (check "results JSON parses" (eq (car jr) 'ok)))
          (j (cdr jr))
