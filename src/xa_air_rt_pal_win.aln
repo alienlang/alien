@@ -575,7 +575,7 @@
           (let ((tp ptr (i64->ptr ts_i))) (set! ms (+ (* (load i64 tp 0) 1000) (sdiv (load i64 tp 8) 1000000)))))
         (ret (call "rt_pal_poll" fds nfds ms))))
     (routine "rt_pal_sys_pipe2" (($x7 fds flags)) i64 (ret -38))
-    (routine "rt_pal_sys_mkdirat" (($x7 dirfd path mode)) i64 (ret (call "rt_pal_mkdir" path mode)))
+    (routine "rt_pal_sys_mkdirat" (($x7 dirfd path mode)) i64 (if (!= dirfd -100) (ret -38)) (ret (call "rt_pal_mkdir" path mode)))
     (routine "rt_pal_sys_unlinkat" (($x7 dirfd path flags)) i64 (if (or (!= dirfd -100) (!= flags 0)) (ret -38)) (ret (call "rt_pal_unlink" path)))
     (routine "rt_pal_sys_renameat" (($x7 d1 src d2 dst)) i64 (ret (call "rt_pal_rename" src dst)))
     (routine "rt_pal_sys_renameat2" (($x7 d1 src d2 dst flags)) i64 (ret -38))
