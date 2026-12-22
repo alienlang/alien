@@ -1,171 +1,108 @@
-// examples/alien_os/desktop/web/desktop_vault_runtime.mjs -- Zero-import Worker-safe constants,
-// CSPRNG helpers & Wasm executors (shared by desktop_vault_worker.mjs and Node E2E fallback).
-
-export const TE = new TextEncoder(), TD = new TextDecoder();
-export const HEX64_RE = /^[0-9a-f]{64}$/, HEX_EVEN_RE = /^(?:[0-9a-fA-F]{2})+$/;
-export const DEMO_PASS = 'AlienKey-Demo-2026!', ARM_DELAY_MS = 400;
-export const STORAGE_KEY_SLOT0 = 'alienkey.vault.slot0.v2', STORAGE_KEY_SLOT1 = 'alienkey.vault.slot1.v2', STORAGE_KEY_ANCHOR = 'alienkey.vault.anchor.v2';
-const MAX_CALL_CAP = 1048576, MAX_IN_BYTES = 1048576, NON_FATAL_PFX = ['ERR_ARG:', 'ERR_SIZE:', 'ERR_LIMIT:', 'ERR_FORMAT:', 'ERR_RNG:'];
-
-export const VAULTD_REQUIRED_EXPORTS = Object.freeze([
-  'alien_wasm_alloc', 'alien_wasm_free', 'vlt_wasm_init_demo', 'vlt_wasm_unlock_list',
-  'vlt_wasm_begin_consent', 'vlt_wasm_issue_reveal_receipt', 'vlt_wasm_reveal_or_totp',
-  'vlt_wasm_mint_lease', 'vlt_wasm_revoke_lease', 'vlt_wasm_blind_exec', 'vlt_wasm_wipe_ack',
-  'vlt_wasm_add_entry', 'vlt_wasm_edit_entry', 'vlt_wasm_import_entry',
-  'vlt_wasm_export_portable_csv', 'vlt_wasm_delete_entry', 'vlt_wasm_gen_password',
-  'vlt_wasm_health_audit', 'vlt_wasm_rotate_pass',
-]);
-const LAB_FN_MAP = Object.assign(Object.create(null), {
-  rk1: 'vlt_v2_wasm_rk1_backup_demo', hw_uv1: 'vlt_v2_wasm_hw_uv1_demo',
-  sync_relay: 'vlt_v2_wasm_sync_relay_demo', webauthn_ssh: 'vlt_v2_wasm_webauthn_ssh_demo', pq_hybrid: 'vlt_pq_wasm_hybrid_demo',
-});
-
+// examples/alien_os/desktop/web/desktop_vault_runtime.mjs -- Worker-safe constants, CSPRNG & Wasm executors (zero ES dependencies).
+export const TE = new TextEncoder(), TD = new TextDecoder(), DEMO_PASS = 'AlienKey-Demo-2026!', ARM_DELAY_MS = 400;
+export const HEX64_RE = /^[0-9a-f]{64}$/, HEX_EVEN_RE = /^(?:[0-9a-fA-F]{2})+$/, STORAGE_KEY_SLOT0 = 'alienkey.vault.slot0.v2', STORAGE_KEY_SLOT1 = 'alienkey.vault.slot1.v2', STORAGE_KEY_ANCHOR = 'alienkey.vault.anchor.v2';
+const MAX_CAP = 1048576, NON_FATAL = ['ERR_ARG:', 'ERR_SIZE:', 'ERR_LIMIT:', 'ERR_FORMAT:', 'ERR_RNG:'], LAB_KINDS = new Set('rk1,hw_uv1,sync_relay,webauthn_ssh,pq_hybrid,import_user,backup_export'.split(','));
+export const VAULTD_REQUIRED_EXPORTS = Object.freeze('alien_wasm_alloc,alien_wasm_free,vlt_wasm_init_demo,vlt_wasm_unlock_list,vlt_wasm_begin_consent,vlt_wasm_issue_reveal_receipt,vlt_wasm_reveal_or_totp,vlt_wasm_mint_lease,vlt_wasm_revoke_lease,vlt_wasm_blind_exec,vlt_wasm_wipe_ack,vlt_wasm_add_entry,vlt_wasm_edit_entry,vlt_wasm_import_entry,vlt_wasm_export_portable_csv,vlt_wasm_delete_entry,vlt_wasm_gen_password,vlt_wasm_health_audit,vlt_wasm_rotate_pass'.split(','));
 export const monoNowMs = () => (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now());
-export function randomHex(nBytes = 32) {
-  if (typeof globalThis.crypto?.getRandomValues !== 'function') throw new Error('ERR_RNG: Web Crypto CSPRNG unavailable (fail closed)');
-  const b = new Uint8Array(nBytes);
-  try { globalThis.crypto.getRandomValues(b); let s = ''; for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0'); return s; }
-  finally { b.fill(0); }
-}
-export async function sha256HexVault(u8) {
-  if (!globalThis.crypto?.subtle) return '';
-  let out = ''; for (const b of new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', u8))) out += b.toString(16).padStart(2, '0'); return out;
-}
-export function hexToBytes(hex, maxBytes = 2097152) {
-  if (typeof hex !== 'string' || !hex.length || (hex.length & 1) !== 0 || hex.length > maxBytes * 2 || !HEX_EVEN_RE.test(hex)) return null;
-  const out = new Uint8Array(hex.length >> 1); for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16); return out;
-}
-export function wipeExportsFull(e) {
-  if (!e) return;
-  try { e.vlt_wasm_wipe_ack?.(); } catch (_) {} try { e.alien_wasm_reset?.(); } catch (_) {}
-  try { if (e.memory?.buffer) new Uint8Array(e.memory.buffer).fill(0); } catch (_) {}
-}
-const safeIntArg = (v, d = 0) => { if (v === undefined || v === null) return d; if (!Number.isSafeInteger(v) || v < 0) throw new Error('ERR_ARG: invalid non-negative integer argument'); return v; };
-const zeroFree = (e, p, len) => { try { if (len > 0 && p > 0 && e.memory) new Uint8Array(e.memory.buffer, p, len).fill(0); } catch (_) {} try { if (p > 0) e.alien_wasm_free?.(p); } catch (_) {} };
-function allocBytes(e, u8, label = 'vaultd') {
-  if (!(u8 instanceof Uint8Array)) throw new Error('ERR_ARG: expected Uint8Array');
-  if (u8.length > MAX_IN_BYTES) throw new Error('ERR_SIZE: binary input exceeds 1 MiB cap');
-  const allocLen = u8.length || 1, p = Number(e.alien_wasm_alloc(allocLen)); if (p <= 0) throw new Error(`ERR_NOMEM: ${label} alloc failed`);
-  if (u8.length > 0) new Uint8Array(e.memory.buffer, p, u8.length).set(u8); return { p, len: u8.length, allocLen };
-}
-function allocStr(e, s, label = 'vaultd') {
-  const str = String(s || ''); if (str.length > MAX_IN_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
-  const bytes = TE.encode(str); try { return allocBytes(e, bytes, label); } finally { bytes.fill(0); }
-}
+const toHex = (u8) => { let s = ''; for (let i = 0; i < u8.length; i++) s += u8[i].toString(16).padStart(2, '0'); return s; };
+export function randomHex(n = 32) { if (typeof globalThis.crypto?.getRandomValues !== 'function') throw new Error('ERR_RNG: Web Crypto CSPRNG unavailable (fail closed)'); const b = new Uint8Array(n);
+  try { globalThis.crypto.getRandomValues(b); return toHex(b); } finally { b.fill(0); } }
+export const sha256HexVault = async (u8) => (globalThis.crypto?.subtle ? toHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', u8))) : '');
+export function hexToBytes(hex, maxB = 2097152) { if (typeof hex !== 'string' || !hex.length || (hex.length & 1) || hex.length > maxB * 2 || !HEX_EVEN_RE.test(hex)) return null; const o = new Uint8Array(hex.length >> 1);
+  for (let i = 0; i < o.length; i++) o[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16); return o; }
+export const wipeExportsFull = (e) => { if (!e) return; try { e.vlt_wasm_wipe_ack?.(); } catch (_) {} try { e.alien_wasm_reset?.(); } catch (_) {} try { if (e.memory?.buffer) new Uint8Array(e.memory.buffer).fill(0); } catch (_) {} };
+const safeInt = (v, d = 0) => { if (v == null) return d; if (!Number.isSafeInteger(v) || v < 0) throw new Error('ERR_ARG: invalid non-negative integer argument'); return v; };
+const zFree = (e, p, n) => { try { if (n > 0 && p > 0 && e.memory) new Uint8Array(e.memory.buffer, p, n).fill(0); } catch (_) {} try { if (p > 0) e.alien_wasm_free?.(p); } catch (_) {} };
+function allocBytes(e, u8, lbl = 'vaultd') { if (!(u8 instanceof Uint8Array)) throw new Error('ERR_ARG: expected Uint8Array'); if (u8.length > MAX_CAP) throw new Error('ERR_SIZE: binary input exceeds 1 MiB cap');
+  const allocLen = u8.length || 1, p = Number(e.alien_wasm_alloc(allocLen)); if (p <= 0) throw new Error(`ERR_NOMEM: ${lbl} alloc failed`); if (u8.length > 0) new Uint8Array(e.memory.buffer, p, u8.length).set(u8);
+  return { p, len: u8.length, allocLen }; }
+function allocStr(e, s, lbl = 'vaultd') { const str = String(s || ''); if (str.length > MAX_CAP) throw new Error('ERR_SIZE: input exceeds 1 MiB cap'); const b = TE.encode(str); try { return allocBytes(e, b, lbl); } finally { b.fill(0); } }
 
 export function createVaultExec(inst, opts = {}) {
-  const e = inst.exports, B = BigInt, forceLocalSeed = Boolean(opts.forceLocalSeed), allowTestClock = opts.allowTestClock !== false, allowDirectPlaintextOps = opts.allowDirectPlaintextOps !== false;
-  e.alien_lib_init?.();
-  const baseEpochMs = Math.floor(Date.now()), baseMonoMs = monoNowMs(); let lastNow = 0, dead = false;
-  const nextNow = (advMs = 0) => { const cand = Math.max(baseEpochMs + Math.max(0, Math.floor(monoNowMs() - baseMonoMs)), lastNow + (Number.isFinite(advMs) && advMs > 0 ? Math.floor(advMs) : 0)); return B((lastNow = cand > lastNow ? cand : lastNow + 1)); };
-  const callJson = (fn, cap = MAX_CALL_CAP) => {
-    const c = Math.min(Math.max(cap, 4096), MAX_CALL_CAP), p = Number(e.alien_wasm_alloc(c)); if (p <= 0) throw new Error('ERR_NOMEM: vaultd out alloc failed');
-    let slice = null;
-    try {
-      const r = Number(fn(p, c));
-      if (Number.isSafeInteger(r) && r < 0) throw new Error(`ERR_LIMIT: vaultd output buffer cap (${c} B) exceeded (need ${-r - 1} B)`);
-      if (!Number.isSafeInteger(r) || r > c) throw new Error(`ERR_STATE: vaultd wasm rc=${r}`);
-      slice = new Uint8Array(e.memory.buffer, p, r).slice(); return JSON.parse(TD.decode(slice));
-    } finally { slice?.fill(0); zeroFree(e, p, c); }
+  const e = inst.exports, B = BigInt, forceLocal = Boolean(opts.forceLocalSeed), allowClk = opts.allowTestClock !== false, allowPt = opts.allowDirectPlaintextOps !== false;
+  e.alien_lib_init?.(); const baseEp = Math.floor(Date.now()), baseMo = monoNowMs(); let lastNow = 0, dead = false;
+  const nextNow = (adv = 0) => { const c = Math.max(baseEp + Math.max(0, Math.floor(monoNowMs() - baseMo)), lastNow + (Number.isFinite(adv) && adv > 0 ? Math.floor(adv) : 0)); return B((lastNow = c > lastNow ? c : lastNow + 1)); };
+  const cj = (fn, cap = MAX_CAP) => {
+    const c = Math.min(Math.max(cap, 4096), MAX_CAP), p = Number(e.alien_wasm_alloc(c)); if (p <= 0) throw new Error('ERR_NOMEM: vaultd out alloc failed'); let sl = null;
+    try { const r = Number(fn(p, B(c))); if (Number.isSafeInteger(r) && r < 0) throw new Error(`ERR_LIMIT: vaultd output buffer cap (${c} B) exceeded (need ${-r - 1} B)`);
+      if (!Number.isSafeInteger(r) || r > c) throw new Error(`ERR_STATE: vaultd wasm rc=${r}`); sl = new Uint8Array(e.memory.buffer, p, r).slice(); return JSON.parse(TD.decode(sl)); } finally { sl?.fill(0); zFree(e, p, c); }
   };
-  const withA = (ss, fn) => { const hs = []; try { for (const s of ss) hs.push(allocStr(e, s)); return fn(hs); } finally { for (const h of hs) zeroFree(e, h.p, h.allocLen); } };
-  const getSeed = (msg) => (forceLocalSeed ? randomHex(32) : (msg.seedHex || randomHex(32))), dispose = () => { dead = true; wipeExportsFull(e); };
-  const runCore = (msg, internal) => {
-    if (msg.op === 'WIPE_AND_ACK') { let ack = true; try { if (typeof e.vlt_wasm_wipe_ack === 'function') ack = Number(e.vlt_wasm_wipe_ack()) === 1; } catch (_) { ack = false; } dispose(); return { ok: true, op: 'WIPE_AND_ACK', acked: ack }; }
-    if (dead) return { ok: false, error: 'ERR_STATE: vaultd.wasm not initialized or wiped' };
-    const prod = B(msg.prodKdf ? 1 : 0), now = nextNow(allowTestClock && !internal ? (msg._testAdvanceMs || 0) : 0), bi = (v, d = 0) => B(safeIntArg(v, d));
-    try {
-      switch (msg.op) {
-        case 'INIT_DEMO': return withA([msg.pass, getSeed(msg)], ([ap, as]) => callJson((op, oc) => e.vlt_wasm_init_demo(ap.p, B(ap.len), as.p, B(as.len), prod, op, B(oc))));
-        case 'UNLOCK_LIST': return withA([msg.vaultHex, msg.expectedAnchorSha256 || '', msg.pass, getSeed(msg)], ([ah, aa, ap, as]) => callJson((op, oc) => e.vlt_wasm_unlock_list(ah.p, B(ah.len), aa.p, B(aa.len), ap.p, B(ap.len), as.p, B(as.len), prod, op, B(oc))));
-        case 'BEGIN_CONSENT': return callJson((op, oc) => e.vlt_wasm_begin_consent(bi(msg.entryId), bi(msg.actMask), B(safeIntArg(msg.agentDom) & 65535) | (B(safeIntArg(msg.authMode) & 255) << 16n) | (B(safeIntArg(msg.maxTier) & 255) << 24n), now, op, B(oc)), 4096);
-        case 'ISSUE_REVEAL_RECEIPT': return withA([msg.consentToken || ''], ([at]) => callJson((op, oc) => e.vlt_wasm_issue_reveal_receipt(bi(msg.entryId), bi(msg.consentId), at.p, B(at.len), now, op, B(oc)), 4096));
-        case 'REVEAL_OR_TOTP': return callJson((op, oc) => e.vlt_wasm_reveal_or_totp(bi(msg.callerDom), bi(msg.entryId), bi(msg.receiptId), now, op, B(oc)), 16384);
-        case 'MINT_LEASE': return withA([msg.consentToken || ''], ([at]) => callJson((op, oc) => e.vlt_wasm_mint_lease(bi(msg.agentDom), bi(msg.entryId), bi(msg.authMode), bi(msg.scopeTier, 1), bi(msg.consentId), at.p, B(at.len), now, op, B(oc)), 4096));
-        case 'REVOKE_LEASE': return callJson((op, oc) => e.vlt_wasm_revoke_lease(bi(msg.leaseId), op, B(oc)), 4096);
-        case 'BLIND_EXEC': return withA([msg.chalHex || '', getSeed(msg)], ([ac, as]) => callJson((op, oc) => e.vlt_wasm_blind_exec(bi(msg.leaseId), bi(msg.agentDom), bi(msg.entryId), bi(msg.authMode), B(msg.topFrame === 1 ? 1 : 0), ac.p, B(ac.len), as.p, B(as.len), now, op, B(oc))));
-        case 'ADD_ENTRY': case 'EDIT_ENTRY': {
-          const isAdd = msg.op === 'ADD_ENTRY', fn = isAdd ? e.vlt_wasm_add_entry : e.vlt_wasm_edit_entry;
-          return withA([msg.label || '', msg.username || '', msg.url || '', msg.secret || '', getSeed(msg)], ([al, au, ar, as0, asd]) => callJson((op, oc) => fn(isAdd ? bi(msg.catId, 3) : bi(msg.entryId), al.p, B(al.len), au.p, B(au.len), ar.p, B(ar.len), as0.p, B(as0.len), asd.p, B(asd.len), now, op, B(oc))));
-        }
-        case 'DELETE_ENTRY': return withA([getSeed(msg)], ([asd]) => callJson((op, oc) => e.vlt_wasm_delete_entry(bi(msg.entryId), asd.p, B(asd.len), now, op, B(oc))));
-        case 'GEN_PASSWORD': return withA([getSeed(msg)], ([asd]) => callJson((op, oc) => e.vlt_wasm_gen_password(bi(msg.length, 24), asd.p, B(asd.len), op, B(oc)), 4096));
-        case 'HEALTH_AUDIT': return callJson((op, oc) => e.vlt_wasm_health_audit(op, B(oc)), 4096);
-        case 'ROTATE_PASS': return withA([msg.oldPass || '', msg.newPass || '', getSeed(msg)], ([ao, an, asd]) => callJson((op, oc) => e.vlt_wasm_rotate_pass(ao.p, B(ao.len), an.p, B(an.len), asd.p, B(asd.len), prod, op, B(oc))));
-        case 'IMPORT_ENTRY': {
-          if (!internal && !allowDirectPlaintextOps) return { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(msg.op)}` };
-          const metaPack = B(safeIntArg(msg.catId, 3) & 255) | (B(safeIntArg(msg.credKind, 8) & 255) << 8n) | (B(safeIntArg(msg.totpAlg) & 255) << 16n) | (B(safeIntArg(msg.totpPer) & 255) << 24n) | (B(safeIntArg(msg.totpDig) & 255) << 32n);
-          const secU8 = msg.secretBytes instanceof Uint8Array ? msg.secretBytes : hexToBytes(msg.secretHex || ''); if (!secU8) throw new Error('ERR_FORMAT: invalid hex');
-          let hsSec = null;
-          try { hsSec = allocBytes(e, secU8); return withA([msg.label || '', msg.username || '', msg.url || '', getSeed(msg)], ([al, au, ar, asd]) => callJson((op, oc) => e.vlt_wasm_import_entry(metaPack, al.p, B(al.len), au.p, B(au.len), ar.p, B(ar.len), hsSec.p, B(hsSec.len), asd.p, B(asd.len), now, op, B(oc)))); }
-          finally { if (hsSec) zeroFree(e, hsSec.p, hsSec.allocLen); secU8.fill(0); }
-        }
-        case 'EXPORT_PORTABLE_CSV': return (!internal && !allowDirectPlaintextOps) ? { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(msg.op)}` } : callJson((op, oc) => e.vlt_wasm_export_portable_csv(op, B(oc)));
-        default: return { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(msg.op)}` };
-      }
-    } catch (err) { const em = String(err?.message || err); if (NON_FATAL_PFX.some((p) => em.startsWith(p))) return { ok: false, error: em }; dispose(); return { ok: false, error: `ERR_TRAP: ${em}` }; }
+  const cs = (fn, ss = [], pre = [], post = [], cap = MAX_CAP) => { const hs = [];
+    try { for (const s of ss) hs.push(allocStr(e, s)); return cj((p, c) => fn(...pre, ...hs.flatMap((h) => [h.p, B(h.len)]), ...post, p, c), cap); } finally { for (const h of hs) zFree(e, h.p, h.allocLen); } };
+  const gs = (m) => (forceLocal ? randomHex(32) : (m.seedHex || randomHex(32))), dispose = () => { dead = true; wipeExportsFull(e); }, bi = (v, d = 0) => B(safeInt(v, d));
+  const OPS = Object.assign(Object.create(null), {
+    INIT_DEMO: (m, pr) => cs(e.vlt_wasm_init_demo, [m.pass, gs(m)], [], [pr]), UNLOCK_LIST: (m, pr) => cs(e.vlt_wasm_unlock_list, [m.vaultHex, m.expectedAnchorSha256 || '', m.pass, gs(m)], [], [pr]),
+    BEGIN_CONSENT: (m, _, nw) => cs(e.vlt_wasm_begin_consent, [], [bi(m.entryId), bi(m.actMask), B(safeInt(m.agentDom) & 65535) | (B(safeInt(m.authMode) & 255) << 16n) | (B(safeInt(m.maxTier) & 255) << 24n)], [nw], 4096),
+    ISSUE_REVEAL_RECEIPT: (m, _, nw) => cs(e.vlt_wasm_issue_reveal_receipt, [m.consentToken || ''], [bi(m.entryId), bi(m.consentId)], [nw], 4096), REVEAL_OR_TOTP: (m, _, nw) => cs(e.vlt_wasm_reveal_or_totp, [],
+      [bi(m.callerDom), bi(m.entryId), bi(m.receiptId)], [nw], 16384),
+    MINT_LEASE: (m, _, nw) => cs(e.vlt_wasm_mint_lease, [m.consentToken || ''], [bi(m.agentDom), bi(m.entryId), bi(m.authMode), bi(m.scopeTier, 1), bi(m.consentId)], [nw], 4096), REVOKE_LEASE: (m) => cs(e.vlt_wasm_revoke_lease, [],
+      [bi(m.leaseId)], [], 4096),
+    BLIND_EXEC: (m, _, nw) => cs(e.vlt_wasm_blind_exec, [m.chalHex || '', gs(m)], [bi(m.leaseId), bi(m.agentDom), bi(m.entryId), bi(m.authMode), B(m.topFrame === 1 ? 1 : 0)], [nw]),
+    ADD_ENTRY: (m, _, nw) => cs(e.vlt_wasm_add_entry, [m.label || '', m.username || '', m.url || '', m.secret || '', gs(m)], [bi(m.catId, 3)], [nw]), EDIT_ENTRY: (m, _, nw) => cs(e.vlt_wasm_edit_entry,
+      [m.label || '', m.username || '', m.url || '', m.secret || '', gs(m)], [bi(m.entryId)], [nw]),
+    DELETE_ENTRY: (m, _, nw) => cs(e.vlt_wasm_delete_entry, [gs(m)], [bi(m.entryId)], [nw]), GEN_PASSWORD: (m) => cs(e.vlt_wasm_gen_password, [gs(m)], [bi(m.length, 24)], [], 4096), HEALTH_AUDIT: () => cs(e.vlt_wasm_health_audit, [],
+      [], [], 4096),
+    ROTATE_PASS: (m, pr) => cs(e.vlt_wasm_rotate_pass, [m.oldPass || '', m.newPass || '', gs(m)], [], [pr]),
+    IMPORT_ENTRY: (m, _, nw, intr) => {
+      if (!intr && !allowPt) return { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(m.op)}` };
+      const pk = B(safeInt(m.catId, 3) & 255) | (B(safeInt(m.credKind, 8) & 255) << 8n) | (B(safeInt(m.totpAlg) & 255) << 16n) | (B(safeInt(m.totpPer) & 255) << 24n) | (B(safeInt(m.totpDig) & 255) << 32n);
+      const sec = m.secretBytes instanceof Uint8Array ? m.secretBytes : hexToBytes(m.secretHex || ''); if (!sec) throw new Error('ERR_FORMAT: invalid hex');
+      const hs = []; let hb = null;
+      try { hb = allocBytes(e, sec); for (const s of [m.label || '', m.username || '', m.url || '', gs(m)]) hs.push(allocStr(e, s));
+        return cj((p, c) => e.vlt_wasm_import_entry(pk, hs[0].p, B(hs[0].len), hs[1].p, B(hs[1].len), hs[2].p, B(hs[2].len), hb.p, B(hb.len), hs[3].p, B(hs[3].len), nw, p, c)); } finally { for (const h of hs) zFree(e, h.p, h.allocLen);
+        if (hb) zFree(e, hb.p, hb.allocLen); sec.fill(0); }
+    },
+    EXPORT_PORTABLE_CSV: (m, _1, _2, intr) => (!intr && !allowPt) ? { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(m.op)}` } : cs(e.vlt_wasm_export_portable_csv),
+  });
+  const runCore = (m, intr) => {
+    if (m.op === 'WIPE_AND_ACK') { let ack = true; try { if (typeof e.vlt_wasm_wipe_ack === 'function') ack = Number(e.vlt_wasm_wipe_ack()) === 1; } catch (_) { ack = false; } dispose();
+      return { ok: true, op: 'WIPE_AND_ACK', acked: ack }; }
+    if (dead) return { ok: false, error: 'ERR_STATE: vaultd.wasm not initialized or wiped' }; const fn = OPS[m.op]; if (!fn) return { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(m.op)}` };
+    try { return fn(m, B(m.prodKdf ? 1 : 0), nextNow(allowClk && !intr ? (m._testAdvanceMs || 0) : 0), intr); } catch (err) { const em = String(err?.message || err);
+      if (NON_FATAL.some((p) => em.startsWith(p))) return { ok: false, error: em }; dispose(); return { ok: false, error: `ERR_TRAP: ${em}` }; }
   };
-  return { run: (msg) => runCore(msg, false), runInternal: (msg) => runCore(msg, true), terminate: dispose, isDead: () => dead };
+  return { run: (m) => runCore(m, false), runInternal: (m) => runCore(m, true), terminate: dispose, isDead: () => dead };
 }
 
-export const createInProcVaultExec = (wasmModule) => createVaultExec(new WebAssembly.Instance(wasmModule, {}));
-export const isValidLabKind = (k, allowSecrets = false) => Boolean(LAB_FN_MAP[k] || k === 'import_user' || k === 'backup_export' || (allowSecrets && k === 'backup_restore_file'));
-
-export function runV2LabInstance(inst, demoKind, seedHex, extra = {}, allowSecrets = false) {
-  const fnName = LAB_FN_MAP[demoKind] || '';
-  if (!isValidLabKind(demoKind, allowSecrets)) return { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(demoKind)}` };
-  const ex = inst.exports, B = BigInt, outCap = MAX_CALL_CAP, hs = [], allocS = (s) => { const h = allocStr(ex, s, 'lab wasm'); hs.push(h); return h; };
-  let op2 = 0, outSlice = null;
+export const createInProcVaultExec = (m) => createVaultExec(new WebAssembly.Instance(m, {})), isValidLabKind = (k, allowSec = false) => Boolean(LAB_KINDS.has(k) || (allowSec && k === 'backup_restore_file'));
+export function runV2LabInstance(inst, kind, seedHex, extra = {}, allowSec = false) {
+  if (!isValidLabKind(kind, allowSec)) return { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(kind)}` };
+  const ex = inst.exports, B = BigInt, hs = [], aS = (s) => { const h = allocStr(ex, s, 'lab wasm'); hs.push(h); return h; }; let op = 0, outSl = null;
   try {
-    ex.alien_lib_init?.();
-    if (typeof ex.alien_wasm_alloc !== 'function' || typeof ex.alien_wasm_free !== 'function' || !ex.memory) return { ok: false, error: 'ERR_CORRUPT: lab wasm missing allocator/memory exports' };
-    op2 = Number(ex.alien_wasm_alloc(outCap)); if (op2 <= 0) return { ok: false, error: 'ERR_NOMEM: lab wasm out alloc failed' };
-    let n2 = -1;
-    if (demoKind === 'import_user' && typeof ex.vlt_v2_wasm_import_user === 'function') {
-      const af = allocS(extra.importFormat || 'csv'), at = allocS(extra.importText || '');
-      n2 = Number(ex.vlt_v2_wasm_import_user(af.p, B(af.len), at.p, B(at.len), B(allowSecrets ? 1 : 0), op2, B(outCap)));
-    } else if (demoKind === 'backup_export' && typeof ex.vlt_v2_wasm_backup_export_restore === 'function') {
-      const sealMode = extra.sealMode === 'rk1' ? 1 : 0; if (sealMode === 0 && (!extra.backupPass || String(extra.backupPass).length < 8)) return { ok: false, error: 'ERR_ARG: backup passphrase must be >= 8 chars' };
-      const ap = allocS(sealMode === 1 ? '' : String(extra.backupPass || '')), as = allocS(seedHex), ac = allocS(extra.importText || '');
-      n2 = Number(ex.vlt_v2_wasm_backup_export_restore(B(sealMode), ap.p, B(ap.len), as.p, B(as.len), ac.p, B(ac.len), op2, B(outCap)));
-    } else if (allowSecrets && demoKind === 'backup_restore_file' && typeof ex.vlt_v2_wasm_backup_restore_file === 'function') {
-      if (!extra.backupKey || String(extra.backupKey).length < 1) return { ok: false, error: 'ERR_ARG: passphrase or AOSVLT-RK1 key required to restore .aosvltbk1' };
-      const ah = allocS(extra.backupHex || ''), ak = allocS(extra.backupKey);
-      n2 = Number(ex.vlt_v2_wasm_backup_restore_file(ah.p, B(ah.len), ak.p, B(ak.len), op2, B(outCap)));
-    } else if (fnName && typeof ex[fnName] === 'function') { const as = allocS(seedHex); n2 = Number(ex[fnName](as.p, B(as.len), op2, B(outCap))); }
-    else return { ok: false, error: `ERR_CORRUPT: lab wasm missing export ${fnName || demoKind}` };
-    if (!Number.isSafeInteger(n2) || n2 < 0 || n2 > outCap) return { ok: false, error: `ERR_STATE: lab wasm rc=${n2}` };
-    outSlice = new Uint8Array(ex.memory.buffer, op2, n2).slice(); return JSON.parse(TD.decode(outSlice));
-  } catch (err) { return { ok: false, error: String(err?.message || err) }; }
-  finally { outSlice?.fill(0); for (const h of hs) zeroFree(ex, h.p, h.allocLen); if (op2 > 0) zeroFree(ex, op2, outCap); wipeExportsFull(ex); }
+    ex.alien_lib_init?.(); if (typeof ex.alien_wasm_alloc !== 'function' || typeof ex.alien_wasm_free !== 'function' || !ex.memory) return { ok: false, error: 'ERR_CORRUPT: lab wasm missing allocator/memory exports' };
+    op = Number(ex.alien_wasm_alloc(MAX_CAP)); if (op <= 0) return { ok: false, error: 'ERR_NOMEM: lab wasm out alloc failed' }; let n = -1;
+    if (kind === 'pq_hybrid') { if (typeof ex.vlt_pq_wasm_hybrid_demo !== 'function') return { ok: false, error: 'ERR_CORRUPT: lab wasm missing export vlt_pq_wasm_hybrid_demo' }; const as = aS(seedHex);
+      n = Number(ex.vlt_pq_wasm_hybrid_demo(as.p, B(as.len), op, B(MAX_CAP))); }
+    else if (typeof ex.vlt_v2_wasm_run === 'function') {
+      const sm = extra.sealMode === 'rk1' ? 1 : 0; if (kind === 'backup_export' && sm === 0 && (!extra.backupPass || String(extra.backupPass).length < 8)) return { ok: false, error: 'ERR_ARG: backup passphrase must be >= 8 chars' };
+      if (kind === 'backup_restore_file' && (!extra.backupKey || !String(extra.backupKey).length)) return { ok: false, error: 'ERR_ARG: passphrase or AOSVLT-RK1 key required to restore .aosvltbk1' };
+      const [s1, s2, s3, fl] = kind === 'import_user' ? [extra.importFormat || 'csv', extra.importText || '', '', allowSec ? 1 : 0] : kind === 'backup_export' ? [sm === 1 ? '' : String(extra.backupPass || ''), seedHex,
+        extra.importText || '', sm] : kind === 'backup_restore_file' ? [extra.backupHex || '', extra.backupKey, '', allowSec ? 1 : 0] : [seedHex, '', '', 0];
+      const [ak, a1, a2, a3] = [kind, s1, s2, s3].map(aS); n = Number(ex.vlt_v2_wasm_run(ak.p, B(ak.len), a1.p, B(a1.len), a2.p, B(a2.len), a3.p, B(a3.len), B(fl), op, B(MAX_CAP)));
+    } else return { ok: false, error: 'ERR_CORRUPT: lab wasm missing export vlt_v2_wasm_run' };
+    if (!Number.isSafeInteger(n) || n < 0 || n > MAX_CAP) return { ok: false, error: `ERR_STATE: lab wasm rc=${n}` };
+    outSl = new Uint8Array(ex.memory.buffer, op, n).slice(); return JSON.parse(TD.decode(outSl));
+  } catch (e) { return { ok: false, error: String(e?.message || e) }; } finally { outSl?.fill(0); for (const h of hs) zFree(ex, h.p, h.allocLen); if (op > 0) zFree(ex, op, MAX_CAP); wipeExportsFull(ex); }
 }
-
-export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}, allowSecrets = false) {
-  try { return runV2LabInstance(new WebAssembly.Instance(wasmModule, {}), demoKind, seedHex, extra, allowSecrets); }
-  catch (err) { return { ok: false, error: String(err?.message || err) }; }
-}
+export const runInProcV2Lab = (mod, kind, seedHex, extra = {},
+  allowSec = false) => { try { return runV2LabInstance(new WebAssembly.Instance(mod, {}), kind, seedHex, extra, allowSec); } catch (e) { return { ok: false, error: String(e?.message || e) }; } };
 export function importParsedRowsIntoVault(exec, parsed, isAborted = null) {
   if (!parsed?.ok) return parsed || { ok: false, error: 'ERR_FORMAT: import failed' };
-  const execFn = typeof exec.runInternal === 'function' ? exec.runInternal : exec.run, rows = Array.isArray(parsed.entries) ? parsed.entries : [];
-  let added = 0, skipped = 0, lastCommit = null;
+  const run = typeof exec.runInternal === 'function' ? exec.runInternal : exec.run, rows = Array.isArray(parsed.entries) ? parsed.entries : []; let added = 0, skipped = 0, last = null;
   try {
-    for (const row of rows) {
+    for (const r of rows) {
       if (isAborted?.()) return { ok: false, error: 'ERR_REVOKED: locked during import commit' };
-      const secHex = typeof row?.secret_hex === 'string' ? row.secret_hex : '';
-      if (!row?.portable || !secHex || !row.target) { skipped++; continue; }
-      const ir = execFn({ op: 'IMPORT_ENTRY', catId: row.cat || 3, credKind: row.kind || 8, totpAlg: row.totp_alg || 0, totpPer: row.totp_period || 0, totpDig: row.totp_digits || 0, label: row.label || 'Imported', username: row.username || '', url: String(row.target || '') + String(row.path || ''), secretHex: secHex, seedHex: randomHex(32) });
-      row.secret_hex = '';
-      if (ir?.ok) { added++; lastCommit = ir; } else if (typeof ir?.error === 'string' && ir.error.startsWith('ERR_TRAP:')) return { ok: false, error: ir.error, importedCount: added }; else skipped++;
+      const sh = typeof r?.secret_hex === 'string' ? r.secret_hex : ''; if (!r?.portable || !sh || !r.target) { skipped++; continue; }
+      const ir = run({ op: 'IMPORT_ENTRY', catId: r.cat || 3, credKind: r.kind || 8, totpAlg: r.totp_alg || 0, totpPer: r.totp_period || 0, totpDig: r.totp_digits || 0, label: r.label || 'Imported', username: r.username || '',
+        url: String(r.target || '') + String(r.path || ''), secretHex: sh, seedHex: randomHex(32) });
+      r.secret_hex = ''; if (ir?.ok) { added++; last = ir; } else if (typeof ir?.error === 'string' && ir.error.startsWith('ERR_TRAP:')) return { ok: false, error: ir.error, importedCount: added }; else skipped++;
     }
-  } finally { for (const row of rows) if (row) { row.secret = ''; row.secret_hex = ''; } }
-  if (isAborted?.()) return { ok: false, error: 'ERR_REVOKED: locked during import commit' };
-  return lastCommit ? { ok: true, importedCount: added, skippedCount: skipped, totalParsed: rows.length, vault_hex: lastCommit.vault_hex, anchor_sha256: lastCommit.anchor_sha256, vault_gen: lastCommit.vault_gen, audit_head: lastCommit.audit_head, entries: lastCommit.entries } : { ok: false, error: 'ERR_ARG: no eligible portable entries imported' };
+  } finally { for (const r of rows) if (r) { r.secret = ''; r.secret_hex = ''; } }
+  return isAborted?.() ? { ok: false, error: 'ERR_REVOKED: locked during import commit' } : (last ? { ok: true, importedCount: added, skippedCount: skipped, totalParsed: rows.length, vault_hex: last.vault_hex,
+    anchor_sha256: last.anchor_sha256, vault_gen: last.vault_gen, audit_head: last.audit_head, entries: last.entries } : { ok: false, error: 'ERR_ARG: no eligible portable entries imported' });
 }
-export function runInProcLiveImport(inProc, v2Mod, format, textOrHex, backupKey) {
-  return importParsedRowsIntoVault(inProc, runInProcV2Lab(v2Mod, format === 'aosvltbk1' ? 'backup_restore_file' : 'import_user', randomHex(32), { importFormat: format, importText: textOrHex, backupHex: textOrHex, backupKey }, true));
-}
-export function runInProcLiveExport(inProc, v2Mod, sealMode, backupPass) {
-  const expCsv = inProc.run({ op: 'EXPORT_PORTABLE_CSV' }); if (!expCsv?.ok || !expCsv.count || !expCsv.csv) return { ok: false, error: expCsv?.error || 'ERR_NOENT: no portable entries to export' };
-  const r = runInProcV2Lab(v2Mod, 'backup_export', randomHex(32), { sealMode, backupPass, importText: expCsv.csv }, true);
-  expCsv.csv = ''; if (r?.ok) r.excluded_count = Number(expCsv.excluded_count || 0); return r;
-}
+export const runInProcLiveImport = (inProc, v2Mod, fmt, txt, key) => importParsedRowsIntoVault(inProc, runInProcV2Lab(v2Mod, fmt === 'aosvltbk1' ? 'backup_restore_file' : 'import_user', randomHex(32),
+  { importFormat: fmt, importText: txt, backupHex: txt, backupKey: key }, true));
+export function runInProcLiveExport(inProc, v2Mod, sealMode, backupPass) { const exp = inProc.run({ op: 'EXPORT_PORTABLE_CSV' });
+  if (!exp?.ok || !exp.count || !exp.csv) return { ok: false, error: exp?.error || 'ERR_NOENT: no portable entries to export' };
+  const r = runInProcV2Lab(v2Mod, 'backup_export', randomHex(32), { sealMode, backupPass, importText: exp.csv }, true); exp.csv = ''; if (r?.ok) r.excluded_count = Number(exp.excluded_count || 0); return r; }
