@@ -1,0 +1,538 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Checked RFC 7578 / RFC 2046
+;;; multipart/form-data anti-CVE validator, part-offset indexer, Content-Type
+;;; boundary extractor, and canonical checked encoders Lean 4.36.0 proof suite.
+;;; Reads bench/verify/multipart_checked/multipart_roots.txt, positive-control
+;;; checks unmutated MultipartCheckedProof.lean first, then injects 80 strictly
+;;; non-equivalent planted faults directly into temp copies of
+;;; lib/multipart_checked.aln, re-extracts MultipartCheckedExtracted via
+;;; build/alien + build/alien-lean, verifies every mutated extraction compiles
+;;; cleanly, and asserts Lean rejects the SPECIFIC pinned target theorem in
+;;; bench/verify/multipart_checked/MultipartCheckedProof.lean with a genuine
+;;; proof error.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/multipart_checked/multipart_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "set_option maxRecDepth ")
+              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+              (s/starts-with t0 "private def ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to 1..16.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j)))
+
+;; Parse optional `--jobs <N>` CLI argument, falling back to MP_MUTANT_JOBS env var or 16.
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "MP_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + unmutated MultipartCheckedExtracted.olean and verify proof passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "MultipartCheckedExtracted.olean")
+                                  "bench/verify/multipart_checked/MultipartCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated MultipartCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Mutant catalog A: flags, meta buffers, meta-fail hygiene & bad-flags clearing (14 mutants).
+(def- mp-mutants-flags-meta () -> (list (list str))
+  (list
+    (list "M01_flags_hi_16" "multipart_checked.aln" "mp_flags_valid_iff"
+          "(and (>= flags 0) (<= flags 15))"
+          "(and (>= flags 0) (<= flags 16))")
+    (list "M02_flags_lo_m1" "multipart_checked.aln" "mp_flags_valid_iff"
+          "(and (>= flags 0) (<= flags 15))"
+          "(and (>= flags -1) (<= flags 15))")
+    (list "M03_flag_set_bit1_inv" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
+          "(1 (= (mod flags 2) 1))"
+          "(1 (= (mod flags 2) 0))")
+    (list "M04_flag_set_bit2_inv" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
+          "(2 (= (mod (/ flags 2) 2) 1))"
+          "(2 (= (mod (/ flags 2) 2) 0))")
+    (list "M05_flag_set_bit8_always_t" "multipart_checked.aln" "witness_bare_cr_and_lf_rejected_neg5"
+          "(8 (= (mod (/ flags 8) 2) 1))"
+          "(8 t)")
+    (list "M06_meta_new_slots_7" "multipart_checked.aln" "witness_dup_cd_rejected_neg9"
+          "(i64-vec-make 8 -1)"
+          "(i64-vec-make 7 -1)")
+    (list "M07_meta_rc_small_9" "multipart_checked.aln" "witness_dup_cd_rejected_neg9"
+          "(if (< (i64-vec-len meta) 8) -1 (get-i64 meta 0)))"
+          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0)))")
+    (list "M08_buf_new_size_short" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(let ((n (+ 8 (* 8 max-parts))))"
+          "(let ((n (+ 7 (* 8 max-parts))))")
+    (list "M09_meta_write_skip_s0" "multipart_checked.aln" "meta_fail_hygiene"
+          "(put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)"
+          "(put-i64 (put-i64 (put-i64 (put-i64 meta 0 -1) 1 s1) 2 s2) 3 s3)")
+    (list "M10_meta_fail_slot1_0" "multipart_checked.aln" "meta_fail_hygiene"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1)")
+    (list "M11_meta_fail_slot7_0" "multipart_checked.aln" "meta_fail_hygiene"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 0)")
+    (list "M12_meta_write_guard_9" "multipart_checked.aln" "meta_fail_hygiene"
+          "(if (< (i64-vec-len meta) 8)\n      meta"
+          "(if (< (i64-vec-len meta) 9)\n      meta")
+    (list "M13_hdr_next_pos_cr_plus1" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(if (= (get-u8 buf eol) 13) (+ eol 2) (+ eol 1))"
+          "(if (= (get-u8 buf eol) 13) (+ eol 1) (+ eol 1))")
+    (list "M14_bad_flags_skip_check" "multipart_checked.aln" "mp_validate_bad_flags_clears_meta"
+          "             (not (mp-flags-valid? flags))"
+          "             nil")))
+
+;; Mutant catalog B: RFC 2046 bchar, boundary validation & Content-Type extraction (14 mutants).
+(def- mp-mutants-bchar-boundary () -> (list (list str))
+  (list
+    (list "M15_bchar_allow_at_64" "multipart_checked.aln" "mp_bchar_rfc2046_iff"
+          "(= b 61) (= b 63) (= b 95)))"
+          "(= b 61) (= b 63) (= b 64) (= b 95)))")
+    (list "M16_bchar_drop_underscore" "multipart_checked.aln" "mp_bchar_rfc2046_iff"
+          "(= b 61) (= b 63) (= b 95)))"
+          "(= b 61) (= b 63)))")
+    (list "M17_bchar_drop_space" "multipart_checked.aln" "mp_bchar_rfc2046_iff"
+          "(= b 32) (= b 39) (= b 40) (= b 41) (= b 43) (= b 44)"
+          "(= b 39) (= b 40) (= b 41) (= b 43) (= b 44)")
+    (list "M18_bchar_digit_hi_59" "multipart_checked.aln" "mp_bchar_rfc2046_iff"
+          "(and (>= b 48) (<= b 57))"
+          "(and (>= b 48) (<= b 59))")
+    (list "M19_bchar_upper_hi_91" "multipart_checked.aln" "mp_bchar_rfc2046_iff"
+          "(and (>= b 48) (<= b 57))\n        (and (>= b 65) (<= b 90))"
+          "(and (>= b 48) (<= b 57))\n        (and (>= b 65) (<= b 91))")
+    (list "M20_bchar_lower_hi_123" "multipart_checked.aln" "mp_bchar_rfc2046_iff"
+          "(and (>= b 97) (<= b 122))"
+          "(and (>= b 97) (<= b 123))")
+    (list "M21_bchar_drop_hyphen" "multipart_checked.aln" "mp_bchar_rfc2046_iff"
+          "(= b 45) (= b 46) (= b 47) (= b 58)"
+          "(= b 46) (= b 47) (= b 58)")
+    (list "M22_bnd_allow_len_71" "multipart_checked.aln" "mp_boundary_valid_bounds"
+          "((or (< n 1) (> n 70)) nil)"
+          "((or (< n 1) (> n 71)) nil)")
+    (list "M23_bnd_allow_empty" "multipart_checked.aln" "mp_boundary_valid_bounds"
+          "((or (< n 1) (> n 70)) nil)"
+          "((or (< n 0) (> n 70)) nil)")
+    (list "M24_bnd_allow_trailing_sp" "multipart_checked.aln" "mp_boundary_valid_bounds"
+          "((= (get-u8 buf (- (+ pos n) 1)) 32) nil)"
+          "((= (get-u8 buf (- (+ pos n) 1)) 9) nil)")
+    (list "M25_bnd_skip_scan_all" "multipart_checked.aln" "mp_boundary_valid_all_bchar"
+          "(t (= (scan-while buf pos (+ pos n) 0) (+ pos n)))))"
+          "(t t)))")
+    (list "M26_extract_ct_len_wrong" "multipart_checked.aln" "witness_extract_boundary_content_type"
+          "(if (< pk 0) pk (mod pk 128)))"
+          "(if (< pk 0) pk (+ (mod pk 128) 1)))")
+    (list "M27_extract_ct_into_skip_copy" "multipart_checked.aln" "witness_extract_boundary_content_type"
+          "(copy-u8-span dst dst-off ct boff blen))))))"
+          "dst)))))")
+    (list "M28_extract_ct_match_len_20" "multipart_checked.aln" "witness_extract_boundary_content_type"
+          "(and (= (- end pos) 19)\n         (ci-eq? buf pos 109)"
+          "(and (= (- end pos) 20)\n         (ci-eq? buf pos 109)")))
+
+;; Mutant catalog C: keyword/delimiter matchers, bitflags & anti-traversal -10 enforcement (13 mutants).
+(def- mp-mutants-filename-traversal () -> (list (list str))
+  (list
+    (list "M29_match_form_data_len_10" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(and (= (- end pos) 9)"
+          "(and (= (- end pos) 10)")
+    (list "M30_match_cd_hdr_len_20" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(and (= (- end pos) 19) (match-content-pfx? buf pos)"
+          "(and (= (- end pos) 20) (match-content-pfx? buf pos)")
+    (list "M31_match_ct_hdr_len_13" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(and (= (- end pos) 12) (match-content-pfx? buf pos)"
+          "(and (= (- end pos) 13) (match-content-pfx? buf pos)")
+    (list "M32_match_name_key_len_5" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(and (= (- end pos) 4)"
+          "(and (= (- end pos) 5)")
+    (list "M33_match_filename_key_len_9" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(and (= (- end pos) 8)\n         (ci-eq? buf pos 102)"
+          "(and (= (- end pos) 9)\n         (ci-eq? buf pos 102)")
+    (list "M34_match_boundary_key_len_9" "multipart_checked.aln" "witness_extract_boundary_content_type"
+          "(and (= (- end pos) 8)\n         (ci-eq? buf pos 98)"
+          "(and (= (- end pos) 9)\n         (ci-eq? buf pos 98)")
+    (list "M35_starts_dash_bnd_byte43" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(= (get-u8 buf pos) 45)"
+          "(= (get-u8 buf pos) 43)")
+    (list "M36_fn_allow_ctl_nul" "multipart_checked.aln" "witness_path_traversal_rejected_neg10"
+          "((or (ascii-ctl? b) (= b 34) (= b 47) (= b 58) (= b 92)) nil)"
+          "((or (= b 34) (= b 47) (= b 58) (= b 92)) nil)")
+    (list "M37_is_closing_delim_byte43" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(= (get-u8 buf after) 45)\n         (= (get-u8 buf (+ after 1)) 45)))"
+          "(= (get-u8 buf after) 45)\n         (= (get-u8 buf (+ after 1)) 43)))")
+    (list "M38_set_bit_1_noop" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(1 (if (= (mod mask 2) 1) mask (+ mask 1)))"
+          "(1 mask)")
+    (list "M39_cd_unsafe_fn_err_m9" "multipart_checked.aln" "witness_path_traversal_rejected_neg10"
+          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                 (put-i64 out (+ base 6) -10))"
+          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                 (put-i64 out (+ base 6) -9))")
+    (list "M40_cd_skip_fn_safe_check" "multipart_checked.aln" "cd_apply_unsafe_filename_rejects_neg10"
+          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                 (put-i64 out (+ base 6) -10))"
+          "((and is-fn nil)\n                 (put-i64 out (+ base 6) -10))")
+    (list "M41_fn_qstr_disallow_ctl" "multipart_checked.aln" "witness_path_traversal_rejected_neg10"
+          "(scan-qstr buf (+ v0 1) end (or is-name is-fn))"
+          "(scan-qstr buf (+ v0 1) end nil)")))
+
+;; Mutant catalog D: part headers, CTE smuggling, obs-fold, CTL & Content-Disposition (13 mutants).
+(def- mp-mutants-headers-cte-cd () -> (list (list str))
+  (list
+    (list "M42_cte_err_m8" "multipart_checked.aln" "witness_cte_rejected_neg13"
+          "(3 (set-hdr-rc out base -13))"
+          "(3 (set-hdr-rc out base -8))")
+    (list "M43_cte_allow_as_unknown" "multipart_checked.aln" "witness_cte_rejected_neg13"
+          "(3 (set-hdr-rc out base -13))"
+          "(3 (set-hdr-rc out base -1))")
+    (list "M44_classify_drop_cte" "multipart_checked.aln" "witness_cte_rejected_neg13"
+          "((match-cte-hdr? buf pos end) 3)"
+          "((match-cte-hdr? buf pos end) 0)")
+    (list "M45_match_cte_len_24" "multipart_checked.aln" "witness_cte_rejected_neg13"
+          "(= (- end pos) 25) (match-content-pfx? buf pos)"
+          "(= (- end pos) 24) (match-content-pfx? buf pos)")
+    (list "M46_obs_fold_err_m9" "multipart_checked.aln" "witness_obs_fold_rejected_neg8"
+          "((ows? (get-u8 buf pos)) (set-hdr-rc out base -8))"
+          "((ows? (get-u8 buf pos)) (set-hdr-rc out base -9))")
+    (list "M47_set_bit_2_noop" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(2 (if (= (mod (/ mask 2) 2) 1) mask (+ mask 2)))"
+          "(2 mask)")
+    (list "M48_ascii_lower_noop" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(if (and (>= b 65) (<= b 90)) (+ b 32) b)"
+          "b")
+    (list "M49_hdr_val_allow_ctl" "multipart_checked.aln" "parse_one_hdr_obs_fold_and_ctl_rejects_neg8"
+          "(else (set-hdr-rc out base (if (hdr-val-ok? buf vs eol) -1 -8))))))))))"
+          "(else (set-hdr-rc out base -1)))))))))")
+    (list "M50_dup_cd_err_m8" "multipart_checked.aln" "witness_dup_cd_rejected_neg9"
+          "(1 (if seen-cd (set-hdr-rc out base -9) (parse-cd-into buf vs eol out base)))"
+          "(1 (if seen-cd (set-hdr-rc out base -8) (parse-cd-into buf vs eol out base)))")
+    (list "M51_fcount_not_incremented" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(if has-fn (+ fcount 1) fcount)"
+          "fcount")
+    (list "M52_hdr_loop_forget_seen_cd" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(or seen-cd (= hk 1)) (or seen-ct (= hk 2))"
+          "nil (or seen-ct (= hk 2))")
+    (list "M53_ct_slots_swap" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(put-i64 (put-i64 out (+ base 4) cs) (+ base 5) clen)"
+          "(put-i64 (put-i64 out (+ base 4) clen) (+ base 5) cs)")
+    (list "M54_ctype_reject_slash" "multipart_checked.aln" "witness_valid_multipart_field_and_file_index"
+          "(not (= (get-u8 buf t1) 47))"
+          "(not (= (get-u8 buf t1) 58))")))
+
+;; Mutant catalog E: strict CRLF, preamble/epilogue, max-parts & max-part-bytes caps (13 mutants).
+(def- mp-mutants-crlf-delim-caps () -> (list (list str))
+  (list
+    (list "M55_finish_delim_bare_cr_m4" "multipart_checked.aln" "strict_crlf_rejects_bare_cr_and_bare_lf"
+          "(if (and (< (+ p 1) end) (= (get-u8 buf (+ p 1)) 10)) (+ p 2) -5))"
+          "(if (and (< (+ p 1) end) (= (get-u8 buf (+ p 1)) 10)) (+ p 2) -4))")
+    (list "M56_finish_delim_bare_lf_allow" "multipart_checked.aln" "strict_crlf_rejects_bare_cr_and_bare_lf"
+          "((= b 10) (if allow-lf (+ p 1) -5))"
+          "((= b 10) (+ p 1))")
+    (list "M57_finish_delim_bare_lf_m4" "multipart_checked.aln" "strict_crlf_rejects_bare_cr_and_bare_lf"
+          "((= b 10) (if allow-lf (+ p 1) -5))"
+          "((= b 10) (if allow-lf (+ p 1) -4))")
+    (list "M58_hdr_eol_bare_cr_eof_m7" "multipart_checked.aln" "strict_crlf_rejects_bare_cr_and_bare_lf"
+          "((>= (+ i 1) end) -5)"
+          "((>= (+ i 1) end) -7)")
+    (list "M59_hdr_eol_bare_cr_m7" "multipart_checked.aln" "strict_crlf_rejects_bare_cr_and_bare_lf"
+          "((= (get-u8 buf (+ i 1)) 10) (if (> (+ i 2) limit) -7 0))\n              (t -5)))"
+          "((= (get-u8 buf (+ i 1)) 10) (if (> (+ i 2) limit) -7 0))\n              (t -7)))")
+    (list "M60_hdr_eol_bare_lf_allow" "multipart_checked.aln" "strict_crlf_rejects_bare_cr_and_bare_lf"
+          "((= b 10) (if allow-lf 0 -5))"
+          "((= b 10) 0)")
+    (list "M61_preamble_forbid_err_m4" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
+          "((not (flag-set? flags 1))\n              (if (= part-base 0) out (meta-fail out -3)))"
+          "((not (flag-set? flags 1))\n              (if (= part-base 0) out (meta-fail out -4)))")
+    (list "M62_epilogue_forbid_err_m3" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
+          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base pcount -4))"
+          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base pcount -3))")
+    (list "M63_epilogue_allow_always" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
+          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base pcount -4))"
+          "(nil (fail-out out part-base pcount -4))")
+    (list "M64_max_parts_err_m12" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
+          "(fail-out out part-base pcount -6)))"
+          "(fail-out out part-base pcount -12)))")
+    (list "M65_max_parts_off_by_one" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
+          "(if (or (is-closing-delim? buf after end) (>= pcount max-parts))"
+          "(if (or (is-closing-delim? buf after end) (> pcount max-parts))")
+    (list "M66_max_part_bytes_err_m6" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
+          "(if (or (> body-len max-part) (> body-len rem-total)) -12 body-len)))))))"
+          "(if (or (> body-len max-part) (> body-len rem-total)) -6 body-len)))))))")
+    (list "M67_max_part_bytes_skip" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
+          "(if (or (> body-len max-part) (> body-len rem-total)) -12 body-len)))))))"
+          "(if (> body-len rem-total) -12 body-len)))))))")))
+
+;; Mutant catalog F: canonical checked encoders, anti-injection & dst-untouched hygiene (13 mutants).
+(def- mp-mutants-encoders () -> (list (list str))
+  (list
+    (list "M68_enc_part_size_hdr48" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "(hdr-tot (+ (+ (+ (+ 49 bnd-len) name-len) f-extra) c-extra))"
+          "(hdr-tot (+ (+ (+ (+ 48 bnd-len) name-len) f-extra) c-extra))")
+    (list "M69_enc_part_size_fextra12" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "(f-extra (if (> fname-len 0) (+ fname-len 13) 0))"
+          "(f-extra (if (> fname-len 0) (+ fname-len 12) 0))")
+    (list "M70_enc_part_size_cextra15" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "(c-extra (if (> ctype-len 0) (+ ctype-len 16) 0))"
+          "(c-extra (if (> ctype-len 0) (+ ctype-len 15) 0))")
+    (list "M71_enc_part_inj_err_m13" "multipart_checked.aln" "mp_encode_part_error_leaves_dst_untouched"
+          "((body-has-boundary? body body-pos body-len bnd blen) -14)"
+          "((body-has-boundary? body body-pos body-len bnd blen) -13)")
+    (list "M72_enc_part_skip_inj" "multipart_checked.aln" "mp_encode_part_error_leaves_dst_untouched"
+          "((body-has-boundary? body body-pos body-len bnd blen) -14)"
+          "(nil -14)")
+    (list "M73_enc_part_touch_dst_on_err" "multipart_checked.aln" "mp_encode_part_error_leaves_dst_untouched"
+          "(if (< sz 0)\n        dst\n        (let* ((blen (u8-vec-len bnd))\n               (nlen (u8-vec-len name))"
+          "(if (< sz 0)\n        (put-u8 dst dst-off 0)\n        (let* ((blen (u8-vec-len bnd))\n               (nlen (u8-vec-len name))")
+    (list "M74_enc_part_corrupt_dash" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "((d0 !u8-vec) (put-u8 (put-u8 dst dst-off 45) (+ dst-off 1) 45))\n               ((d1 !u8-vec) (copy-u8-span d0 (+ dst-off 2) bnd 0 blen))\n               (p1 (+ (+ dst-off 2) blen))\n               ((d2 !u8-vec) (write-crlf d1 p1))"
+          "((d0 !u8-vec) (put-u8 (put-u8 dst dst-off 43) (+ dst-off 1) 45))\n               ((d1 !u8-vec) (copy-u8-span d0 (+ dst-off 2) bnd 0 blen))\n               (p1 (+ (+ dst-off 2) blen))\n               ((d2 !u8-vec) (write-crlf d1 p1))")
+    (list "M75_enc_part_corrupt_cd_quote" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "((d5 !u8-vec) (put-u8 d4 p3 34))"
+          "((d5 !u8-vec) (put-u8 d4 p3 39))")
+    (list "M76_enc_close_size_5" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "(if (or (< bnd-len 1) (> bnd-len 70)) -14 (+ bnd-len 6))"
+          "(if (or (< bnd-len 1) (> bnd-len 70)) -14 (+ bnd-len 5))")
+    (list "M77_enc_close_bad_bnd_m2" "multipart_checked.aln" "mp_encode_close_error_leaves_dst_untouched"
+          "(if (not (mp-boundary-valid? bnd 0 blen))\n        -14"
+          "(if (not (mp-boundary-valid? bnd 0 blen))\n        -2")
+    (list "M78_enc_close_touch_dst_on_err" "multipart_checked.aln" "mp_encode_close_error_leaves_dst_untouched"
+          "(if (< sz 0)\n        dst\n        (let* ((blen (u8-vec-len bnd))\n               ((d0 !u8-vec)"
+          "(if (< sz 0)\n        (put-u8 dst dst-off 0)\n        (let* ((blen (u8-vec-len bnd))\n               ((d0 !u8-vec)")
+    (list "M79_enc_close_corrupt_end_dash" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "((d2 !u8-vec) (put-u8 (put-u8 d1 p1 45) (+ p1 1) 45)))"
+          "((d2 !u8-vec) (put-u8 (put-u8 d1 p1 45) (+ p1 1) 43)))")
+    (list "M80_body_has_bnd_mode2_skip" "multipart_checked.aln" "witness_encode_part_close_roundtrip_and_injection"
+          "(t (>= (find-delim-loop body pos end end bnd blen t 2 -1 n) 0)))))"
+          "(t nil))))")))
+
+;; Full mutant catalog: 80 strictly non-equivalent planted faults across lib/multipart_checked.aln.
+(def- mp-mutants () -> (list (list str))
+  (append (mp-mutants-flags-meta)
+          (append (mp-mutants-bchar-boundary)
+                  (append (mp-mutants-filename-traversal)
+                          (append (mp-mutants-headers-cte-cd)
+                                  (append (mp-mutants-crlf-delim-caps) (mp-mutants-encoders)))))))
+
+;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
+                  (copy-lib-files (list "multipart_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "multipart_checked.aln"))
+           (expanded (sh/path-join mdir "MultipartCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "MultipartCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "MultipartCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "MultipartCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0.
+(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0 phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
+(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (mp-mutants))
+         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+    (sh/with-temp-dir "mp-mutants"
+      (lambda ((dir str))
+        (let ((base-dir (sh/path-join dir "base")))
+          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+            1
+            (let ((f-prep (prep-all-mutants dir ms)))
+              (if (fx> f-prep 0)
+                f-prep
+                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                       (f-exp (check-all-rc0 "expand" r-exp)))
+                  (if (fx> f-exp 0)
+                    f-exp
+                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                      (if (fx> f-ext 0)
+                        f-ext
+                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-oln (check-all-rc0 "compile mutated MultipartCheckedExtracted" r-oln)))
+                          (if (fx> f-oln 0)
+                            f-oln
+                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg args))
+         (jobs (parse-jobs-arg args))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/multipart_checked/multipart_roots.txt" ""))
+         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "MultipartCheckedExtracted") ""))
+         (proof-file "bench/verify/multipart_checked/MultipartCheckedProof.lean"))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] multipart mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] multipart mutants: build/alien-lean not found") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] multipart mutants: missing MultipartCheckedExtracted in multipart_roots.txt") 1))
+      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] multipart mutants: lean not usable: " (at r-ver 2))) 1))
+      (else
+       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+         (if (fx= fails 0)
+           (progn (print (cat "[PASS] all " (str (length (mp-mutants))) "/" (str (length (mp-mutants)))
+                              " target-pinned real-production multipart mutants KILLED on " (s/trim (at r-ver 1))))
+                  0)
+           1))))))
