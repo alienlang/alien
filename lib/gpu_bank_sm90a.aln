@@ -26,6 +26,10 @@
           wgmma-tile-bytes
           sm90a-reg-array-ty-ok-p
           sm90a-ty-eq-p
+          sm90a-slice-ty-ok-p
+          sm90a-atomic-add-ty-ok-p
+          sm90a-atom-op-ty-ok-p
+          sm90a-global-write-ty-ok-p
           sm90a-expr-ty-compat-p
           sm90a-tma-coords-ok-p
           sm90a-tma-mcast-ty-ok-p
@@ -386,6 +390,31 @@
   ;; Returns t iff two GIR scalar types represent the same PTX register type (i32 == s32).
   (def sm90a-ty-eq-p ((a sym) (b sym)) -> bool
     (or (eq a b) (and (eq a 'i32) (eq b 's32)) (and (eq a 's32) (eq b 'i32))))
+
+  ;; Returns t iff slice access type ty matches slice element type elem-ty; when allow-u16-carrier is t
+  ;; (plain e-load-global / s-store-global only), u16 slices admit u32 carrier accesses.
+  (def sm90a-slice-ty-ok-p ((ty sym) (elem-ty sym) (allow-u16-carrier bool)) -> bool
+    (or (sm90a-ty-eq-p ty elem-ty) (and allow-u16-carrier (eq elem-ty 'u16) (eq ty 'u32))))
+
+  ;; Returns t iff ty is a legal legacy e-atomic-add / s-atomic-add-void scalar type (rejects u16).
+  (def sm90a-atomic-add-ty-ok-p ((ty sym)) -> bool
+    (sym-in-p ty '(u32 s32 i32 u64 i64 f32 f64)))
+
+  ;; Validates legal e-atom-mem (op, ty) pairs matching ptx_emit_sm80:emit-atom-mem-line (rejects u16).
+  (def sm90a-atom-op-ty-ok-p ((op any) (ty any)) -> bool
+    (cond
+      ((eq op 'add) (sym-in-p ty '(u32 s32 i32 u64 f32 f64)))
+      ((sym-in-p op '(min max)) (sym-in-p ty '(u32 s32 i32 u64 i64)))
+      ((sym-in-p op '(and or xor exch)) (sym-in-p ty '(b32 b64)))
+      ((sym-in-p op '(inc dec)) (eq ty 'u32))
+      (t nil)))
+
+  ;; Returns t iff global write op tag with type ty is legal on a mutable slice of elem-ty
+  ;; (allow-u16-carrier is t ONLY for plain s-store-global; nil for s-st-mem and s-atomic-add-void).
+  (def sm90a-global-write-ty-ok-p ((tag sym) (ty sym) (elem-ty sym)) -> bool
+    (if (eq tag 's-atomic-add-void)
+      (and (sm90a-atomic-add-ty-ok-p ty) (sm90a-ty-eq-p ty elem-ty))
+      (sm90a-slice-ty-ok-p ty elem-ty (eq tag 's-store-global))))
 
   ;; Returns exact validated GIR result type symbol of expression e, or nil if forged.
   (def- sm90a-expr-ty ((e any)) -> any
