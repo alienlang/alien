@@ -10,6 +10,8 @@ w4a3_sv_ctx:  .quad 0
 w4a3_sv_rsp0: .quad 0
         .text
         .globl w4a3_sv_call
+        .globl w4a3_raw_call
+        .set w4a3_raw_call, w4a3_sv_call
         .globl w4a3_sv_bad_rbx
         .globl w4a3_sv_bad_stk
 w4a3_sv_call:
