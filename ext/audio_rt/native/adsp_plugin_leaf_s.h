@@ -1,4 +1,4 @@
-/* Private hidden prototypes for Typed Alien-S zero-GC WASAPI & AUv3 plugin leaves
+/* Private hidden prototypes for Typed Alien-S zero-GC WASAPI, CLAP and AUv3 plugin leaves
  * (`ext/audio_rt/native/adsp_plugin_leaf_s.aln`, compiled via `--alien-s --hidden -O2 --verify-ir`). */
 #ifndef ALIEN_AUDIO_RT_ADSP_PLUGIN_LEAF_S_H
 #define ALIEN_AUDIO_RT_ADSP_PLUGIN_LEAF_S_H
@@ -33,8 +33,9 @@ ADSP_PLG_HIDDEN int64_t adsp_s_plg_au_alloc_voice(const uint8_t *vs_base, int64_
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_au_commit_on(uint8_t *vs_base, int64_t vs_len, int64_t v, int64_t ch_key);
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_au_match_midi(const uint8_t *vs_base, int64_t vs_len, int64_t vc, int64_t ch_key);
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_au_suffix_arm(uint8_t *vs_base, int64_t vs_len, int64_t vc, int64_t ch_key, int64_t arm_all);
+ADSP_PLG_HIDDEN int64_t adsp_s_plg_clap_ev_decode(const uint8_t *ev_base, int64_t ev_len, uint8_t *out_base, int64_t out_len);
 #else
-/* Ticketed temporary _WIN32 fallback for the 5 WASAPI leaves until --alien-s adds x86-64-pc-windows-msvc
+/* Ticketed temporary _WIN32 fallback for the 5 WASAPI + 1 CLAP leaves until --alien-s adds x86-64-pc-windows-msvc
  * COFF emission (matching ext/audio_rt/native/adsp_native_leaf_s.h; Phase 3 Design section 4.4). */
 #include <string.h>
 static inline uint32_t adsp_plg_w32_ru32(const uint8_t *p, size_t o) { uint32_t v; memcpy(&v, p + o, 4); return v; }
@@ -86,6 +87,19 @@ static inline int64_t adsp_s_plg_wasapi_chunk_fixup(uint8_t *in_b, int64_t il, i
   }
   if (g0 && hv && popped > 0) { adsp_plg_w32_wu32(in_b, (size_t)((ci - 1) << 2), 0u); mk += 1; }
   return mk;
+}
+static inline int64_t adsp_s_plg_clap_ev_decode(const uint8_t *ev, int64_t n, uint8_t *out, int64_t ol) {
+  uint16_t sp, ty, ch, key; uint32_t nid, xid; int64_t o[4] = {0, 0, 0, 0}, ex;
+  if (!ev || !out || n < 16 || ol < 32) return 0;
+  memcpy(&sp, ev + 8, 2); memcpy(&ty, ev + 10, 2);
+  if (sp != 0u || (ty == 5u ? n < 56 : (n < 40 || ty == 3u || ty > 4u))) return 0;
+  if (ty == 5u) { o[0] = (int64_t)adsp_plg_w32_ru32(ev, 16); memcpy(&o[2], ev + 48, 8); memcpy(out, o, 32); return 1; }
+  ex = ty == 4u ? 4 : 0; memcpy(&xid, ev + 16, 4); memcpy(&nid, ev + 16 + ex, 4);
+  memcpy(&ch, ev + 22 + ex, 2); memcpy(&key, ev + 24 + ex, 2);
+  if (ty == 4u && xid != 0u) return 0;
+  o[0] = (int64_t)((uint32_t)key | ((uint32_t)ch << 16)); o[1] = (int64_t)(int32_t)nid;
+  memcpy(&o[2], ev + 32, 8); o[3] = (int64_t)(int16_t)key; memcpy(out, o, 32);
+  return ty == 0u ? 2 : (ty == 4u ? 4 : 3);
 }
 #endif /* _WIN32 */
 #ifdef __cplusplus
