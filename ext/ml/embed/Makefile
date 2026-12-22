@@ -69,6 +69,9 @@ test-host:
 	$(HOST_CC) -O2 $(HOST_BUILD)/test_safetensors.o -lpthread -ldl -lm -o $(HOST_BUILD)/test_safetensors
 	./$(HOST_BUILD)/test_safetensors
 	$(ALIEN) --lib --freestanding -O2 --caps ffi --verify-ir --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/ae_cuda_host_stub_fs.o --file tests/cuda_stubs/ae_cuda_host_stub_fs.aln
+	$(ALIEN) -O2 --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/test_stub_fs_edges.o --file tests/cuda_stubs/test_stub_fs_edges.aln
+	$(HOST_CC) -O2 $(HOST_BUILD)/test_stub_fs_edges.o $(HOST_BUILD)/ae_cuda_host_stub_fs.o -lpthread -ldl -lm -o $(HOST_BUILD)/test_stub_fs_edges
+	./$(HOST_BUILD)/test_stub_fs_edges
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -Wl,--version-script=ae_exports.map tests/cuda_stubs/ae_cuda_host_stub.c $(HOST_BUILD)/ae_cuda_host_stub_fs.o -o $(HOST_BUILD)/libalien_embed_cuda_stub.so
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file test_embed_aln.aln --link-exe $(HOST_BUILD)/test_embed_aln --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
 	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_embed_aln

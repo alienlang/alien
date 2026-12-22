@@ -1,0 +1,469 @@
+;;; ext/ml/train/test_at_smoke.aln -- Pure-Alien GPU smoke suite for libalien_train_cuda.so (AlienTrain-GPU).
+;;;
+;;; Retires test_at_smoke.c (315 C LOC). Drives the public C-ABI v2 engine through 6 tiny pretrain/LoRA/GRPO
+;;; cases, the h64/dh128/qk-norm/M=1 zero-grad boundary, the generation-checked FFI lease guards, and the
+;;; Hopper FP8 suite (fail-closed AT_ERR_UNSUPPORTED on sm<90). Needs a CUDA device (or the m37 mock driver);
+;;; AtConfig (176 B), AtArenaPlan (1136 B) and AtStepMetrics (104 B) are pinned by byte offsets.
+;;; Usage: test_at_smoke [--fp8-eager]
+
+(import str :as s)
+
+(extern-c x-compute-plan "at_compute_plan" ((cfg c-ptr) (plan c-ptr)) -> i32)
+(extern-c x-eng-create "at_engine_create" ((cfg c-ptr) (plan c-ptr) (out c-ptr)) -> i32)
+(extern-c x-eng-destroy "at_engine_destroy" ((eng c-ptr)) -> i32)
+(extern-c x-init-weights "at_engine_init_weights" ((eng c-ptr) (seed u64)) -> i32)
+(extern-c x-dump-grads "at_engine_dump_grads_f32" ((eng c-ptr) (out c-ptr) (n u64)) -> i32)
+(extern-c x-step-pretrain "at_engine_step_pretrain"
+  ((eng c-ptr) (ids c-ptr) (tg c-ptr) (n u64) (lr f32) (sync i32) (m c-ptr)) -> i32)
+(extern-c x-step-lora "at_engine_step_lora_sft"
+  ((eng c-ptr) (ids c-ptr) (tg c-ptr) (n u64) (lr f32) (sync i32) (m c-ptr)) -> i32)
+(extern-c x-step-grpo "at_engine_step_grpo"
+  ((eng c-ptr) (ids c-ptr) (tg c-ptr) (lpo c-ptr) (adv c-ptr) (n u64) (lr f32) (sync i32) (m c-ptr)) -> i32)
+(extern-c x-ffi-create "at_ffi_create_preset"
+  ((pid i64) (mode i64) (b i64) (t i64) (k i64) (r i64) (ckpt i64) (graph i64) (det i64)) -> i64)
+(extern-c x-ffi-init "at_ffi_init_weights" ((h i64) (seed i64)) -> i64)
+(extern-c x-ffi-destroy "at_ffi_destroy" ((h i64)) -> i64)
+(extern-c x-ffi-acquire "at_ffi_window_acquire" ((h i64)) -> i64)
+(extern-c x-ffi-buf-ptr "at_ffi_window_buf_ptr" ((h i64) (tok i64) (field i64)) -> c-ptr)
+(extern-c x-ffi-commit "at_ffi_commit_window"
+  ((h i64) (tok i64) (n i64) (lr f64) (sync i64)) -> i64)
+(extern-c x-ffi-metric "at_ffi_last_metric" ((h i64) (field i64)) -> f64)
+(extern-c x-ffi-step-syn "at_ffi_step_synthetic" ((h i64) (step i64) (lr f64) (sync i64)) -> i64)
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+
+;; C-ABI success status.
+(def- AT_OK () -> i64 0)
+;; Status: unsupported.
+(def- AT_ERR_UNSUPPORTED () -> i64 -6)
+;; Training mode: pretrain.
+(def- MODE_PRETRAIN () -> i64 0)
+;; Training mode: LoRA SFT.
+(def- MODE_LORA () -> i64 1)
+;; Training mode: GRPO.
+(def- MODE_GRPO () -> i64 2)
+;; Checkpointing mode: none.
+(def- CKPT_NONE () -> i64 0)
+;; Checkpointing mode: full-layer.
+(def- CKPT_FULL () -> i64 1)
+
+;; Short-circuit guard: evaluates rest iff cond holds, otherwise yields failure code 1.
+(defmacro guard (c rest) `(if ,c ,rest 1))
+
+;; ---------------------------------------------------------------------------
+;; Number formatting and IEEE helpers
+;; ---------------------------------------------------------------------------
+
+;; True iff x is neither NaN nor an infinity.
+(def- finitep ((x f64)) -> bool
+  (and (f64= x x) (not (f64= x (f64 "inf"))) (not (f64= x (f64 "-inf")))))
+
+;; 10^p for small non-negative p.
+(def- pow10 ((p i64)) -> i64 (if (fx<= p 0) 1 (fx* 10 (pow10 (fx- p 1)))))
+
+;; Fixed-point rendering of x with places decimals (informational output only).
+(def- fixed ((x f64) (places i64)) -> str
+  (if (not (finitep x))
+    (f64->str x)
+    (let* ((neg (< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (sc (pow10 places))
+           (n (f64->int (f64+ (f64* ax (f64 sc)) 0.5))))
+      (cat (if neg "-" "") (str (fx/ n sc)) "." (s/pad-left (str (fxmod n sc)) places "0")))))
+
+;; Left-pads name with spaces to the C "%-28s" width (right pad).
+(def- name28 ((name str)) -> str (s/pad-right name 28 " "))
+
+;; Prints a [FAIL] diagnostic to stderr and returns 1.
+(def- fail ((msg str)) -> i64 (!io !ffi)
+  (progn (print-err (cat "[FAIL] " msg)) 1))
+
+;; ---------------------------------------------------------------------------
+;; AtConfig / AtStepMetrics byte-offset builders and readers
+;; ---------------------------------------------------------------------------
+
+;; Writes i32 field number idx (4-byte slot) of an AtConfig.
+(def- cfg-set! ((p int) (idx i64) (v i64)) -> i64 (!io !ffi)
+  (progn (ffi-write-i32 p (fx* idx 4) v) 0))
+
+;; Writes f32 field number idx of an AtConfig.
+(def- cfg-setf! ((p int) (idx i64) (v f64)) -> i64 (!io !ffi)
+  (progn (ffi-write-f32 p (fx* idx 4) v) 0))
+
+;; Fills the 12 mode/shape-dependent AtConfig integer fields of fill_tiny_cfg.
+(def- cfg-shape! ((c int) (mode i64) (b i64) (tt i64) (k i64) (r i64) (ckpt i64) (graph i64) (det i64)
+                  (dh i64) (qkn i64) (tie i64) (v i64)) -> i64 (!io !ffi)
+  (progn
+    (cfg-set! c 2 mode) (cfg-set! c 3 0) (cfg-set! c 4 2)
+    (cfg-set! c 5 (if (fx= dh 128) 256 128)) (cfg-set! c 6 (if (fx= dh 128) 512 256))
+    (cfg-set! c 7 2) (cfg-set! c 8 1) (cfg-set! c 9 dh) (cfg-set! c 10 v) (cfg-set! c 11 qkn)
+    (cfg-set! c 12 tie) (cfg-set! c 13 -100) (cfg-set! c 14 b) (cfg-set! c 15 tt) (cfg-set! c 16 k)
+    (cfg-set! c 17 (if (fx= mode (MODE_GRPO)) 32 64))
+    (cfg-set! c 18 (if (fx= mode (MODE_GRPO)) (fx/ b 2) 0))
+    (cfg-set! c 19 (if (fx= mode (MODE_GRPO)) 2 0))
+    (cfg-set! c 20 r) (cfg-set! c 21 ckpt) (cfg-set! c 22 graph) (cfg-set! c 23 det)
+    0))
+
+;; Allocates and fills a zeroed 176-byte AtConfig with the reference fill_tiny_cfg() values.
+(def- tiny-cfg ((mode i64) (b i64) (tt i64) (k i64) (r i64) (ckpt i64) (graph i64) (det i64)
+                (dh i64) (qkn i64) (tie i64) (v i64)) -> int (!io !ffi)
+  (let ((c (x-calloc 1 176)))
+    (progn
+      (ffi-write-i32 c 0 2)
+      (cfg-set! c 1 176)
+      (cfg-shape! c mode b tt k r ckpt graph det dh qkn tie v)
+      (cfg-set! c 25 0) (cfg-set! c 26 8192)
+      (cfg-setf! c 27 (if (fx> r 0) 16.0 0.0))
+      (cfg-setf! c 28 1e-5) (cfg-setf! c 29 500000.0) (cfg-setf! c 30 8.0) (cfg-setf! c 31 1.0)
+      (cfg-setf! c 32 4.0) (cfg-setf! c 33 1e-4) (cfg-setf! c 34 0.2) (cfg-setf! c 35 0.04)
+      (cfg-setf! c 36 0.1) (cfg-setf! c 37 0.9) (cfg-setf! c 38 0.95) (cfg-setf! c 39 1e-8)
+      (cfg-setf! c 40 1.0)
+      c)))
+
+;; Metrics accessors (AtStepMetrics: loss@0 kl@16 clip@24 gnorm@32 optim_step@72 step_skipped@92).
+(def- m-loss ((m int)) -> f64 (!io !ffi) (ffi-read-f64 m 0))
+;; Reads the KL metric (f64 at +16).
+(def- m-kl ((m int)) -> f64 (!io !ffi) (ffi-read-f64 m 16))
+;; Reads the clip-fraction metric (f64 at +24).
+(def- m-clip ((m int)) -> f64 (!io !ffi) (ffi-read-f64 m 24))
+;; Reads the gradient-norm metric (f64 at +32).
+(def- m-gnorm ((m int)) -> f64 (!io !ffi) (ffi-read-f64 m 32))
+;; Reads the step counter (u64 at +72).
+(def- m-step ((m int)) -> int (!io !ffi) (ffi-read-u64 m 72))
+;; Reads the skipped-step counter (u32 at +92).
+(def- m-skip ((m int)) -> i64 (!io !ffi) (ffi-read-u32 m 92))
+
+;; Slab size in MiB from AtArenaPlan.total_slab_bytes (offset 1128).
+(def- slab-mib ((plan int)) -> f64 (!io !ffi) (f64/ (f64 (ffi-read-u64 plan 1128)) 1048576.0))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic token windows
+;; ---------------------------------------------------------------------------
+
+;; Fills ids/targets/lp_old/advantages for index i: ids=(13i+3)%V, targets=-100 every 7th else (17i+5)%V.
+(def- fill-window! ((ids int) (tg int) (lpo int) (adv int) (i i64) (n i64) (v i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-i32 ids (fx* i 4) (fxmod (fx+ (fx* i 13) 3) v))
+      (ffi-write-i32 tg (fx* i 4) (if (fx= (fxmod i 7) 0) -100 (fxmod (fx+ (fx* i 17) 5) v)))
+      (ffi-write-f32 lpo (fx* i 4) -6.0)
+      (ffi-write-f32 adv (fx* i 4) (if (fx= (fxand i 1) 0) 0.5 -0.5))
+      (fill-window! ids tg lpo adv (fx+ i 1) n v))))
+
+;; Marks every target as ignore_index (-100) for the empty-window skip check.
+(def- ignore-all! ((tg int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (progn (ffi-write-i32 tg (fx* i 4) -100) (ignore-all! tg (fx+ i 1) n))))
+
+;; One optimizer step dispatched by mode; returns the engine rc.
+(def- do-step ((mode i64) (eng int) (ids int) (tg int) (lpo int) (adv int) (n i64) (sync i64) (m int)) -> i64 (!io !ffi)
+  (cond
+    ((fx= mode (MODE_PRETRAIN)) (x-step-pretrain eng ids tg n 1e-3 sync m))
+    ((fx= mode (MODE_LORA)) (x-step-lora eng ids tg n 1e-3 sync m))
+    (t (x-step-grpo eng ids tg lpo adv n 1e-3 sync m))))
+
+;; Runs 3 steps (the third syncs) and returns the first non-OK rc, or 0.
+(def- run-steps ((name str) (mode i64) (eng int) (ids int) (tg int) (lpo int) (adv int) (n i64)
+                 (step i64) (m int)) -> i64 (!io !ffi)
+  (if (fx>= step 3)
+    0
+    (let ((rc (do-step mode eng ids tg lpo adv n (if (fx= step 2) 1 0) m)))
+      (if (not (fx= rc (AT_OK)))
+        (fail (cat name " step " (str step) " rc=" (str rc)))
+        (run-steps name mode eng ids tg lpo adv n (fx+ step 1) m)))))
+
+;; Validates metrics after 3 steps: finite loss/gnorm, optim_step==3, not skipped.
+(def- metrics-ok ((m int)) -> bool (!io !ffi)
+  (and (finitep (m-loss m)) (finitep (m-gnorm m)) (u64= (m-step m) 3) (fx= (m-skip m) 0)))
+
+;; Body of one run_case with a live engine: 3 steps, metric checks, then the empty all-ignored window skip.
+(def- case-body ((name str) (mode i64) (eng int) (plan int) (n i64) (v i64)) -> i64 (!io !ffi)
+  (let ((ids (x-calloc n 4)) (tg (x-calloc n 4)) (lpo (x-calloc n 4)) (adv (x-calloc n 4))
+        (m (x-calloc 1 104)) (ms (x-calloc 1 104)))
+    (progn
+      (fill-window! ids tg lpo adv 0 n v)
+      (let ((rc (cond
+                  ((not (fx= (run-steps name mode eng ids tg lpo adv n 0 m) 0)) 1)
+                  ((not (metrics-ok m))
+                   (fail (cat name " bad metrics loss=" (fixed (m-loss m) 6) " gnorm=" (fixed (m-gnorm m) 6)
+                              " step=" (str (m-step m)) " skip=" (str (m-skip m)))))
+                  (t
+                   (progn
+                     (ignore-all! tg 0 n)
+                     (let ((rs (do-step mode eng ids tg lpo adv n 1 ms)))
+                       (if (and (fx= rs (AT_OK)) (fx= (m-skip ms) 1) (u64= (m-step ms) 3) (f64= (m-loss ms) 0.0))
+                         (progn
+                           (print (cat "[PASS] " (name28 name) " loss=" (fixed (m-loss m) 5)
+                                       " gnorm=" (fixed (m-gnorm m) 4) " kl=" (fixed (m-kl m) 5)
+                                       " clip=" (fixed (m-clip m) 3) " step=" (str (m-step m))
+                                       " slab=" (fixed (slab-mib plan) 2) " MiB"))
+                           0)
+                         (fail (cat name " empty skip rc=" (str rs) " skip=" (str (m-skip ms))
+                                    " step=" (str (m-step ms)))))))))))
+        (progn (x-free ids) (x-free tg) (x-free lpo) (x-free adv) (x-free m) (x-free ms) rc)))))
+
+;; Creates the engine for cfg/plan, initializes weights (seed 42), runs body, and always destroys the engine.
+(def- with-engine ((name str) (cfg int) (plan int) (mode i64) (n i64) (v i64)) -> i64 (!io !ffi)
+  (let* ((holder (x-calloc 1 8))
+         (rc (x-eng-create cfg plan holder)))
+    (if (not (fx= rc (AT_OK)))
+      (progn (x-free holder) (fail (cat name " create rc=" (str rc))))
+      (let* ((eng (ffi-read-ptr holder 0))
+             (ri (x-init-weights eng 42))
+             (res (if (fx= ri (AT_OK))
+                    (case-body name mode eng plan n v)
+                    (fail (cat name " init rc=" (str ri))))))
+        (progn (x-eng-destroy eng) (x-free holder) res)))))
+
+;; One tiny training case (pretrain/LoRA/GRPO) mirroring run_case(): plan, create, init, 3 steps, skip.
+(def- run-case ((name str) (mode i64) (b i64) (tt i64) (k i64) (r i64) (ckpt i64) (graph i64) (det i64)
+                (dh i64) (qkn i64) (tie i64) (v i64)) -> i64 (!io !ffi)
+  (let* ((cfg (tiny-cfg mode b tt k r ckpt graph det dh qkn tie v))
+         (plan (x-calloc 1 1136))
+         (rc (x-compute-plan cfg plan))
+         (res (if (fx= rc (AT_OK))
+                (with-engine name cfg plan mode (fx* (fx* k b) tt) v)
+                (fail (cat name " compute_plan rc=" (str rc))))))
+    (progn (x-free cfg) (x-free plan) res)))
+
+;; ---------------------------------------------------------------------------
+;; FFI lease/generation guards
+;; ---------------------------------------------------------------------------
+
+;; Fills ids[i]=i%1024 and targets[i]=(i+1)%1024 for i in [0, n).
+(def- fill-ffi-window! ((ids int) (tg int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-i32 ids (fx* i 4) (fxmod i 1024))
+      (ffi-write-i32 tg (fx* i 4) (fxmod (fx+ i 1) 1024))
+      (fill-ffi-window! ids tg (fx+ i 1) n))))
+
+;; Leased-window phase: token guards, staged buffers, 64-bit sync_after commit, finite positive loss, stale handle.
+(def- ffi-leased ((h i64) (forged i64) (tok i64)) -> i64 (!io !ffi)
+  (let ((ids (x-ffi-buf-ptr h tok 0)) (tg (x-ffi-buf-ptr h tok 1)))
+    (guard (and (not (u64= ids 0)) (not (u64= tg 0)))
+      (guard (u64= (x-ffi-buf-ptr h (fx+ tok 1) 0) 0)
+        (guard (u64= (x-ffi-buf-ptr forged tok 0) 0)
+          (progn
+            (fill-ffi-window! ids tg 0 64)
+            (guard (fx= (x-ffi-commit h tok 64 1e-3 4294967296) (AT_OK))
+              (let ((loss (x-ffi-metric h 0)))
+                (guard (and (finitep loss) (> loss 0.0))
+                  (guard (fx= (x-ffi-destroy h) (AT_OK))
+                    (guard (fx< (x-ffi-acquire h) 0)
+                      (progn (print (cat "[PASS] " (name28 "ffi_lease_and_gen_guard") " loss=" (fixed loss 5))) 0))))))))))))
+
+;; Pre-lease phase of run_ffi_smoke: forged handles, tiny negative lr, concurrent acquire/destroy while leased.
+(def- ffi-guards ((h i64)) -> i64 (!io !ffi)
+  (let ((forged (fxor h (fxshl 1 48))))
+    (guard (fx= (x-ffi-init h 99) (AT_OK))
+      (guard (fx< (x-ffi-acquire forged) 0)
+        (guard (not (fx= (x-ffi-destroy forged) (AT_OK)))
+          (guard (not (fx= (x-ffi-step-syn h 0 -1e-50 1) (AT_OK)))
+            (let ((tok (x-ffi-acquire h)))
+              (guard (fx> tok 0)
+                (guard (fx< (x-ffi-acquire h) 0)
+                  (guard (not (fx= (x-ffi-destroy h) (AT_OK)))
+                    (ffi-leased h forged tok)))))))))))
+
+;; Generation-checked, refcounted, token-bound FFI lease smoke.
+(def- run-ffi-smoke () -> i64 (!io !ffi)
+  (let ((h (x-ffi-create 0 (MODE_PRETRAIN) 1 64 1 0 (CKPT_NONE) 1 1)))
+    (if (fx<= h 0)
+      (fail (cat "ffi create h=" (str h)))
+      (ffi-guards h))))
+
+;; ---------------------------------------------------------------------------
+;; h64 / dh128 / qk-norm / M=1 boundary with post-commit zero-grad check
+;; ---------------------------------------------------------------------------
+
+;; Counts non-zero (or NaN) f32 elements of g[i..n).
+(def- count-nonzero ((g int) (i i64) (n i64) (acc i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    acc
+    (count-nonzero g (fx+ i 1) n (if (f64= (ffi-read-f32 g (fx* i 4)) 0.0) acc (fx+ acc 1)))))
+
+;; Number of logical gradient elements for the h64/dh128 boundary model.
+(def- boundary-nlogical () -> i64
+  (fx+ (fx+ (fx* 256 64)
+            (fx+ (fx+ (fx* (fx* 3 128) 64) (fx* 64 128)) (fx+ (fx* (fx* 2 128) 64) (fx* 64 128))))
+       (fx+ (fx+ (fx+ 64 64) (fx+ 128 128)) 64)))
+
+;; Dumps grads of a stepped boundary engine and requires every element to be exactly zero after commit.
+(def- boundary-grads ((eng int) (m int)) -> i64 (!io !ffi)
+  (let* ((n (boundary-nlogical))
+         (g (x-calloc n 4))
+         (rc (x-dump-grads eng g n)))
+    (if (not (fx= rc (AT_OK)))
+      (progn (x-free g) (fail (cat "dump_grads rc=" (str rc))))
+      (let ((nz (count-nonzero g 0 n 0)))
+        (progn
+          (x-free g)
+          (if (not (fx= nz 0))
+            (fail (cat "h64_dh128_qkn_m1 post-commit nonzero/nan grad elems=" (str nz)))
+            (progn
+              (print (cat "[PASS] " (name28 "h64_dh128_qkn_m1_zero_grad") " loss=" (fixed (m-loss m) 5)
+                          " gnorm=" (fixed (m-gnorm m) 4) " post_commit_nonzero=0"))
+              0)))))))
+
+;; Runs the single-token step on a live boundary engine and then the zero-grad verification.
+(def- boundary-run ((eng int)) -> i64 (!io !ffi)
+  (let ((id (x-calloc 1 4)) (tg (x-calloc 1 4)) (m (x-calloc 1 104)))
+    (progn
+      (ffi-write-i32 id 0 7)
+      (ffi-write-i32 tg 0 11)
+      (let* ((rc (x-step-pretrain eng id tg 1 1e-3 1 m))
+             (res (if (and (fx= rc (AT_OK)) (finitep (m-loss m)) (finitep (m-gnorm m)) (u64= (m-step m) 1))
+                    (boundary-grads eng m)
+                    (fail (cat "h64_dh128_qkn_m1 step rc=" (str rc) " loss=" (fixed (m-loss m) 6)
+                               " step=" (str (m-step m)))))))
+        (progn (x-free id) (x-free tg) (x-free m) res)))))
+
+;; Builds the boundary config (1 layer, H=64, I=128, 1 head, head_dim 128, chunk_rows 1).
+(def- boundary-cfg () -> int (!io !ffi)
+  (let ((c (tiny-cfg (MODE_PRETRAIN) 1 1 1 0 (CKPT_NONE) 0 1 128 1 1 256)))
+    (progn
+      (cfg-set! c 4 1) (cfg-set! c 5 64) (cfg-set! c 6 128) (cfg-set! c 7 1) (cfg-set! c 8 1)
+      (cfg-set! c 9 128) (cfg-set! c 17 1)
+      c)))
+
+;; Boundary case: H=64 with head_dim 128, qk-norm, M=1 token; grad slab must be zero after commit.
+(def- run-boundary () -> i64 (!io !ffi)
+  (let* ((cfg (boundary-cfg))
+         (plan (x-calloc 1 1136))
+         (holder (x-calloc 1 8))
+         (rc (x-compute-plan cfg plan))
+         (res (if (not (fx= rc (AT_OK)))
+                (fail (cat "h64_dh128_qkn_m1 plan rc=" (str rc)))
+                (let ((rc2 (x-eng-create cfg plan holder)))
+                  (if (not (fx= rc2 (AT_OK)))
+                    (fail (cat "h64_dh128_qkn_m1 create rc=" (str rc2)))
+                    (let* ((eng (ffi-read-ptr holder 0))
+                           (r (if (fx= (x-init-weights eng 77) (AT_OK)) (boundary-run eng) 1)))
+                      (progn (x-eng-destroy eng) r)))))))
+    (progn (x-free cfg) (x-free plan) (x-free holder) res)))
+
+;; ---------------------------------------------------------------------------
+;; Hopper FP8 suite
+;; ---------------------------------------------------------------------------
+
+;; FP8 case table: (name mode B T K r ckpt graph det dh qkn tie).
+(def- fp8-cases () -> any
+  (list
+    (vec "fp8_pretrain_d64_none_g1" 0 2 64 1 0 0 1 0 64 0 1)
+    (vec "fp8_pretrain_d64_none_k2" 0 2 64 2 0 0 1 1 64 1 0)
+    (vec "fp8_pretrain_d128_full_k2_d" 0 2 64 2 0 1 1 1 128 1 0)
+    (vec "fp8_lora_d128_r16_full_g1" 1 2 64 1 16 1 1 0 128 0 0)
+    (vec "fp8_lora_d64_r8_none_g1" 1 2 64 1 8 0 1 0 64 0 1)
+    (vec "fp8_grpo_d128_r16_full_g1" 2 4 64 1 16 1 1 0 128 0 0)
+    (vec "fp8_grpo_d64_r8_none_g1" 2 4 64 1 8 0 1 0 64 0 0)))
+
+;; Deterministic replay: re-init weights with seed 42, rerun 3 pretrain steps, require bit-identical loss/gnorm.
+(def- fp8-det-replay ((name str) (eng int) (ids int) (tg int) (n i64) (m int) (loss-a f64) (gn-a f64)) -> i64 (!io !ffi)
+  (if (not (fx= (x-init-weights eng 42) (AT_OK)))
+    1
+    (let ((rc (run-steps name (MODE_PRETRAIN) eng ids tg ids ids n 0 m)))
+      (cond
+        ((not (fx= rc 0)) 1)
+        ((and (f64= (m-loss m) loss-a) (f64= (m-gnorm m) gn-a)) 0)
+        (t (fail (cat name " det replay mismatch: " (fixed (m-loss m) 9) " vs " (fixed loss-a 9))))))))
+
+;; Body of one FP8 case with a live engine: 3 steps, metric checks, optional deterministic replay, PASS line.
+(def- fp8-body ((c any) (eng int) (plan int)) -> i64 (!io !ffi)
+  (let* ((name (at c 0)) (mode (at c 1)) (n (fx* (fx* (at c 4) (at c 2)) (at c 3)))
+         (ids (x-calloc n 4)) (tg (x-calloc n 4)) (lpo (x-calloc n 4)) (adv (x-calloc n 4))
+         (m (x-calloc 1 104)))
+    (progn
+      (fill-window! ids tg lpo adv 0 n 512)
+      (let ((rc (cond
+                  ((not (fx= (run-steps name mode eng ids tg lpo adv n 0 m) 0)) 1)
+                  ((not (metrics-ok m))
+                   (fail (cat name " bad metrics loss=" (fixed (m-loss m) 6) " gnorm=" (fixed (m-gnorm m) 6)
+                              " step=" (str (m-step m)) " skip=" (str (m-skip m)))))
+                  ((and (fx= (at c 8) 1)
+                        (not (fx= (fp8-det-replay name eng ids tg n m (m-loss m) (m-gnorm m)) 0)))
+                   1)
+                  (t
+                   (progn
+                     (print (cat "[PASS] " (name28 name) " loss=" (fixed (m-loss m) 5) " gnorm=" (fixed (m-gnorm m) 4)
+                                 " step=" (str (m-step m)) " slab=" (fixed (slab-mib plan) 2) " MiB"))
+                     0)))))
+        (progn (x-free ids) (x-free tg) (x-free lpo) (x-free adv) (x-free m) rc)))))
+
+;; Runs one FP8 case end to end (config, plan, create, init, body, destroy).
+(def- run-fp8-case ((c any) (force-eager bool)) -> i64 (!io !ffi)
+  (let* ((cfg (tiny-cfg (at c 1) (at c 2) (at c 3) (at c 4) (at c 5) (at c 6)
+                        (if force-eager 0 (at c 7)) (at c 8) (at c 9) (at c 10) (at c 11) 512))
+         (plan (x-calloc 1 1136))
+         (holder (x-calloc 1 8))
+         (res (progn
+                (cfg-set! cfg 24 1)
+                (let ((rc (x-compute-plan cfg plan)))
+                  (if (not (fx= rc (AT_OK)))
+                    (fail (cat (at c 0) " plan rc=" (str rc)))
+                    (let ((rc2 (x-eng-create cfg plan holder)))
+                      (if (not (fx= rc2 (AT_OK)))
+                        (fail (cat (at c 0) " create rc=" (str rc2)))
+                        (let* ((eng (ffi-read-ptr holder 0))
+                               (ri (x-init-weights eng 42))
+                               (r (if (fx= ri (AT_OK))
+                                    (fp8-body c eng plan)
+                                    (fail (cat (at c 0) " init rc=" (str ri))))))
+                          (progn (x-eng-destroy eng) r)))))))))
+    (progn (x-free cfg) (x-free plan) (x-free holder) res)))
+
+;; Runs every FP8 case in the table, summing failures.
+(def- run-fp8-cases ((cs any) (force-eager bool) (acc i64)) -> i64 (!io !ffi)
+  (if (null cs) acc (run-fp8-cases (cdr cs) force-eager (fx+ acc (run-fp8-case (car cs) force-eager)))))
+
+;; Probes FP8 support (sm90+): on sm<90 engine create MUST fail closed with AT_ERR_UNSUPPORTED, else run the 7 cases.
+(def- run-fp8-suite ((force-eager bool)) -> i64 (!io !ffi)
+  (let* ((cfg (tiny-cfg (MODE_PRETRAIN) 2 64 1 0 (CKPT_NONE) (if force-eager 0 1) 0 64 0 1 512))
+         (plan (x-calloc 1 1136))
+         (holder (x-calloc 1 8))
+         (res (progn
+                (cfg-set! cfg 24 1)
+                (let ((rc (x-compute-plan cfg plan)))
+                  (if (not (fx= rc (AT_OK)))
+                    (fail (cat "fp8 plan rc=" (str rc)))
+                    (let ((rc2 (x-eng-create cfg plan holder)))
+                      (cond
+                        ((fx= rc2 (AT_ERR_UNSUPPORTED))
+                         (progn
+                           (print (cat "[PASS] " (name28 "fp8_non_hopper_guard")
+                                       " fail-closed AT_ERR_UNSUPPORTED on sm<90"))
+                           0))
+                        ((not (fx= rc2 (AT_OK))) (fail (cat "fp8 create rc=" (str rc2))))
+                        (t (progn
+                             (x-eng-destroy (ffi-read-ptr holder 0))
+                             (run-fp8-cases (fp8-cases) force-eager 0))))))))))
+    (progn (x-free cfg) (x-free plan) (x-free holder) res)))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs the 6 tiny pretrain/LoRA/GRPO cases and returns their failure count.
+(def- run-tiny-cases () -> i64 (!io !ffi)
+  (fx+ (fx+ (fx+ (run-case "pretrain_d64_none_graph_K1" 0 2 65 1 0 0 1 0 64 0 1 1003)
+                 (run-case "pretrain_d128_full_det_qkn_K2" 0 2 63 2 0 1 1 1 128 1 0 512))
+            (fx+ (run-case "lora_d64_r8_none_graph_K1" 1 2 64 1 8 0 1 0 64 0 1 512)
+                 (run-case "lora_d128_r16_full_det_K2" 1 2 65 2 16 1 1 1 128 0 0 512)))
+       (fx+ (run-case "grpo_d64_r8_full_graph_K1" 2 4 64 1 8 1 1 0 64 0 0 512)
+            (run-case "grpo_d128_r16_none_det_K1" 2 4 65 1 16 0 0 1 128 1 0 512))))
+
+;; Full smoke run: 6 tiny cases, boundary zero-grad, FFI lease guards, and the FP8 suite.
+(def- run-full () -> i64 (!io !ffi)
+  (let ((fails (fx+ (fx+ (run-tiny-cases) (run-boundary))
+                    (fx+ (run-ffi-smoke) (run-fp8-suite nil)))))
+    (progn (if (fx= fails 0) (print "[SMOKE] ALL 9 SUITES PASSED") 0) fails)))
+
+;; Entry point: `--fp8-eager` runs only the eager FP8 suite; exit 0 iff every suite passes.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((args (sys-argv))
+         (eager (and (fx> (len args) 1) (equal (at args 1) "--fp8-eager")))
+         (fails (if eager (run-fp8-suite t) (run-full))))
+    (progn
+      (if (and eager (fx= fails 0)) (print "[SMOKE] FP8 EAGER SUITE PASSED") 0)
+      (if (fx= fails 0) 0 1))))
