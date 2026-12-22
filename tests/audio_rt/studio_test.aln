@@ -448,7 +448,7 @@
     "       'studio_worker must fail closed in order on all invalid inputs: ' + JSON.stringify(workerReplies));\n"
     "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
-;; Run the real Node.js Studio harness and web_worklet_browser.aln --studio-dir self-check.
+;; Run the real Node.js Studio harness plus web_worklet_browser.aln --studio-dir self-check and live browser run ([SKIP] without a headless browser).
 (def- test-studio-node-and-browser ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (node-bin (sh/which "node"))
     (if (equal node-bin "")
@@ -470,7 +470,12 @@
                (e2 (s/trim (at r2 2))))
           (if (not (equal o2 "")) (print o2) nil)
           (assert-true (fx= (at r2 0) 0) (cat "web_worklet_browser --studio-dir --self-check failed:\n" o2 "\n" e2))
-          0)))
+          (let* ((r3 (sh/exec-cmd (list ar "--lib-dir" lib-d br "--studio-dir" sdir) ""))
+                 (o3 (s/trim (at r3 1)))
+                 (e3 (s/trim (at r3 2))))
+            (if (not (equal o3 "")) (print o3) nil)
+            (assert-true (fx= (at r3 0) 0) (cat "web_worklet_browser --studio-dir live browser failed:\n" o3 "\n" e3))
+            0))))
     (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)))
 
 ;; Emit the Node.js verification harness for `examples/audio_rt/studio/audio_export_wasm.aln`.
@@ -662,16 +667,195 @@
         0))
     (progn (print "[SKIP] studio_test: node not found on PATH for opus_audition_wasm check") 0)))
 
+;; Emit Part 1 of the Node.js verification harness: Wasm span guards & differential DSP parity.
+(def- studio-core-dsp-node-src ((sdir str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import path from 'node:path';\n"
+    "import vm from 'node:vm';\n"
+    "import { pathToFileURL } from 'node:url';\n"
+    "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"
+    "const throws = (fn, m) => { let ok = false; try { fn(); } catch { ok = true; } assert(ok, m); };\n"
+    "const rejects = async (fn, m) => { let ok = false; try { await fn(); } catch { ok = true; } assert(ok, m); };\n"
+    "const sdir = \"" (mf/json-escape sdir) "\";\n"
+    "const wasmBytes = fs.readFileSync(path.join(sdir, 'studio_core.wasm'));\n"
+    "assert(wasmBytes.length > 1000 && wasmBytes.length <= 98304, 'studio_core.wasm <=96KB ratchet: ' + wasmBytes.length);\n"
+    "const mod = new WebAssembly.Module(wasmBytes);\n"
+    "assert(WebAssembly.Module.imports(mod).length === 0, 'studio_core.wasm must have 0 imports');\n"
+    "const ex = new WebAssembly.Instance(mod, {}).exports; ex.alien_lib_init();\n"
+    "// H1: Raw Wasm span & null-pointer negative controls across EVERY pointer export (must return -1/-1.0, never trap)\n"
+    "const tp = ex.alien_wasm_alloc(64); assert(tp !== 0, 'alloc nonzero');\n"
+    "assert(ex.studio_peaking_coeffs(1000, 48000, 3, 1.2, 0, 40n) === -1n && ex.studio_peaking_coeffs(1000, 48000, 3, 1.2, tp, 16n) === -1n, 'peaking span/null');\n"
+    "assert(ex.studio_eq_bank(0, 64n, 1n, 48000, tp, 320n) === -1n && ex.studio_eq_bank(tp, 64n, 1n, 48000, 0, 320n) === -1n && ex.studio_eq_bank(tp, 32n, 1n, 48000, tp, 320n) === -1n && ex.studio_eq_bank(0, 0n, 0n, 48000, tp, 64n) === -1n, 'eq_bank span/null');\n"
+    "assert(ex.studio_fft256(0, 2048n, tp, 2048n) === -1n && ex.studio_fft256(tp, 2048n, 0, 2048n) === -1n && ex.studio_fft256(tp, 1024n, tp, 2048n) === -1n && ex.studio_fft256(tp, 2048n, tp, 1024n) === -1n, 'fft256 span/null');\n"
+    "assert(ex.studio_build_wavetable(0, 8192n) === -1n && ex.studio_build_wavetable(tp, 64n) === -1n, 'wavetable span/null');\n"
+    "assert(ex.studio_build_convolver(0n, 48000, 1n, 0, 4096n) === -1n && ex.studio_build_convolver(0n, 48000, 1n, tp, 64n) === -1n && ex.studio_build_convolver(0n, 48000, 2049n, tp, 99999999n) === -1n, 'convolver span/null');\n"
+    "assert(ex.studio_build_hrtf(1n, 1n, 48000, 0, 0, 4096n) === -1n && ex.studio_build_hrtf(1n, 1n, 48000, 0, tp, 64n) === -1n && ex.studio_build_hrtf(129n, 1n, 48000, 0, tp, 99999999n) === -1n && ex.studio_build_hrtf(24n, 65n, 48000, 0, tp, 99999999n) === -1n, 'hrtf span/null');\n"
+    "assert(ex.studio_compute_rms(0, 64n, 16n) === -1 && ex.studio_compute_rms(tp, 32n, 16n) === -1 && ex.studio_compute_rms(tp, 64n, 0n) === -1, 'rms span/null');\n"
+    "assert(ex.studio_synth_demo_pcm(0, 128n, 48000, 512n) === -1n && ex.studio_synth_demo_pcm(tp, 128n, 48000, 64n) === -1n, 'demo_pcm span/null');\n"
+    "ex.alien_wasm_free(tp, 64);\n"
+    "// GPT L + Opus L1: independent null-pointer controls (EQ output, FFT imag, PCM) with VALID spans in a 4096-byte buffer, each paired with a passing positive control\n"
+    "const vp = ex.alien_wasm_alloc(4096); assert(vp !== 0, 'alloc 4096 nonzero'); new Uint8Array(ex.memory.buffer, vp, 4096).fill(0);\n"
+    "assert(ex.studio_eq_bank(vp, 64n, 1n, 48000, 0, 320n) === -1n && ex.studio_eq_bank(vp, 64n, 1n, 48000, vp + 2048, 320n) >= 0n, 'eq_bank null output only');\n"
+    "new Uint8Array(ex.memory.buffer, vp, 4096).fill(0);\n"
+    "assert(ex.studio_fft256(vp, 2048n, 0, 2048n) === -1n && ex.studio_fft256(vp, 2048n, vp + 2048, 2048n) >= 0n, 'fft256 null imag only');\n"
+    "assert(ex.studio_synth_demo_pcm(0, 128n, 48000, 512n) === -1n && ex.studio_synth_demo_pcm(vp, 128n, 48000, 512n) >= 0n, 'demo_pcm null output only');\n"
+    "ex.alien_wasm_free(vp, 4096);\n"
+    "const app = await import(pathToFileURL(path.join(sdir, 'studio_app.mjs')).href);\n"
+    "// Differential EQ, wavetable, FFT256 (TypedArray + plain Array), convolver, HRTF, demo PCM\n"
+    "const p1k = app.peakingCoeffs(1000, 48000, 6.0, 1.2);\n"
+    "const A = Math.pow(10, 6 / 40), w0 = 2 * Math.PI * 1000 / 48000, al = Math.sin(w0) / 2.4, a0 = 1 + al / A;\n"
+    "const ref1k = [(1 + al * A) / a0, -2 * Math.cos(w0) / a0, (1 - al * A) / a0, -2 * Math.cos(w0) / a0, (1 - al / A) / a0];\n"
+    "for (let k = 0; k < 5; k++) assert(Math.abs(p1k[k] - ref1k[k]) < 1e-12, 'peaking 1kHz diff k=' + k);\n"
+    "for (const bad of [[null,0,0,0,0], ['1',0,0,0,0], [1n,0,0,0,0], [{},0,0,0,0], [NaN,0,0,0,0], [1,0,0,2,0]]) assert(app.biquadSectionAdmissible(bad) === false, 'malformed/unstable section');\n"
+    "assert(app.computeDbReduction(null, 0.1) === 0 && app.computeDbReduction('0.5', 0.1) === 0 && app.computeDbReduction(1n, 0.1) === 0, 'strict computeDbReduction');\n"
+    "const re = new Float64Array(256), im = new Float64Array(256), reArr = new Array(256).fill(0), imArr = new Array(256).fill(0);\n"
+    "for (let n = 0; n < 256; n++) re[n] = reArr[n] = Math.cos(2 * Math.PI * 7 * n / 256);\n"
+    "app.fft256(re, im); app.fft256(reArr, imArr);\n"
+    "assert(Math.abs(re[7] - 128) < 1e-11 && Math.abs(im[7]) < 1e-11 && Math.abs(reArr[7] - 128) < 1e-11 && Math.abs(reArr[249] - 128) < 1e-11, 'fft256 TypedArray+Array');\n"
+    "throws(() => app.fft256(new Array(256).fill('1'), new Array(256).fill(0)), 'fft256 rejects string');\n"
+    "throws(() => app.fft256(new Array(256).fill(null), new Array(256).fill(0)), 'fft256 rejects null');\n"
+    "const wt = app.buildWavetableAtlas()[0].values;\n"
+    "assert(Math.abs(wt[64] - 0.55) < 1e-5, 'wt frame0 sin(pi/2)');\n"
+    "let wtRef = 0; for (let h = 1; h <= 7; h++) wtRef += Math.sin(h * 2 * Math.PI * 37 / 256) / h;\n"
+    "assert(Math.abs(wt[2 * 256 + 37] - wtRef * 0.55) < 1e-5, 'wt frame2 saw harmonic diff');\n"))
+
+;; Emit Part 2 of the Node.js verification harness: convolver/HRTF/PCM parity, zero-leak, swap, manifest & core retry.
+(def- studio-core-resilience-node-src () -> str
+  (cat
+    "// M5: Full non-trivial DSP parity: multi-bin non-DC real+imag DFT across all 4 convolver KTables, multi-az/bin HRTF, multi-frame PCM16\n"
+    "const t0 = performance.now(), cv = app.buildConvolverTables('hall', 48000, 375), cvMs = performance.now() - t0;\n"
+    "const isAllZero = (a) => a.every((v) => v === 0);\n"
+    "assert(isAllZero(new Float32Array(16)), 'all-zero detector sanity');\n"
+    "assert(cv.length === 4 && cv.every((t) => t.values.length === 49500 && t.values.every(Number.isFinite) && !isAllZero(t.values)), 'convolver 4 nontrivial tables');\n"
+    "let sl = 13371337, srSeed = (sl ^ 1515870810) >>> 0, step = Math.exp(-6.9 / 48000), env = 1;\n"
+    "const irL = new Float64Array(128), irR = new Float64Array(128); irL[0] = 0.45; irR[0] = 0.45;\n"
+    "for (let i = 1; i < 128; i++) { env *= step; sl = (Math.imul(sl, 1664525) + 1013904223) >>> 0; srSeed = (Math.imul(srSeed, 1664525) + 1013904223) >>> 0; irL[i] = 0.14 * env * ((sl / 4294967296) * 2 - 1); irR[i] = 0.14 * env * ((srSeed / 4294967296) * 2 - 1); }\n"
+    "const kIdx = (p, k) => (k >> 2) * 4 * 375 + p * 4 + (k & 3); // transposed 4-lane KTable layout: bin group, part, lane\n"
+    "for (const k of [0, 1, 7, 19, 64, 127]) {\n"
+    "  let rl = 0, il = 0, rr = 0, ir = 0;\n"
+    "  for (let n = 0; n < 128; n++) { const a = -2 * Math.PI * k * n / 256, c = Math.cos(a), s = Math.sin(a); rl += irL[n] * c; il += irL[n] * s; rr += irR[n] * c; ir += irR[n] * s; }\n"
+    "  assert(Math.abs(cv[0].values[kIdx(0, k)] - rl) < 1e-4 && Math.abs(cv[1].values[kIdx(0, k)] - il) < 1e-4 && Math.abs(cv[2].values[kIdx(0, k)] - rr) < 1e-4 && Math.abs(cv[3].values[kIdx(0, k)] - ir) < 1e-4, 'convolver part0 bin ' + k);\n"
+    "}\n"
+    "assert(cv.every((t) => Math.abs(t.values[kIdx(1, 7)]) > 1e-6), 'convolver part1 non-DC nontrivial across all 4 tables');\n"
+    "throws(() => app.buildConvolverTables('hall', 48000, 2049), 'convolver rejects nParts=2049');\n"
+    "throws(() => app.buildConvolverTables('hall', NaN, 8), 'convolver rejects NaN sr');\n"
+    "const hr = app.buildHrtfAtlasTable(24, 1, 48000, 0)[0].values;\n"
+    "assert(hr.length === 24 * 528 && hr.every(Number.isFinite) && !isAllZero(hr), 'hrtf nontrivial');\n"
+    "const dcD6L = hr[6 * 528], dcD6R = hr[6 * 528 + 264], dcD18L = hr[18 * 528], dcD18R = hr[18 * 528 + 264];\n"
+    "assert(Math.abs(dcD6L - dcD18R) < 1e-4 && Math.abs(dcD6R - dcD18L) < 1e-4 && Math.abs(dcD6L - 1.0) < 0.25 && Math.abs(hr[0] - 1.0) < 0.25, 'hrtf L/R symmetry & absolute near-unity DC');\n"
+    "let azDiff = 0; for (const k of [5, 17, 48, 96]) azDiff += Math.abs(hr[6 * 528 + k] - hr[0 * 528 + k]) + Math.abs(hr[6 * 528 + 132 + k] - hr[12 * 528 + 132 + k]);\n"
+    "assert(azDiff > 0.5, 'hrtf directional variation across azimuths');\n"
+    "for (const d of [1, 3, 6, 9]) {\n"
+    "  const dm = 24 - d;\n"
+    "  for (const k of [0, 1, 5, 17, 48, 96]) {\n"
+    "    assert(Math.abs(hr[d * 528 + k] - hr[dm * 528 + 264 + k]) < 1e-4 && Math.abs(hr[d * 528 + 132 + k] - hr[dm * 528 + 396 + k]) < 1e-4, 'hrtf L/R mirror re/im d=' + d + ' k=' + k);\n"
+    "    assert(Math.abs(hr[d * 528 + 264 + k] - hr[dm * 528 + k]) < 1e-4 && Math.abs(hr[d * 528 + 396 + k] - hr[dm * 528 + 132 + k]) < 1e-4, 'hrtf R/L mirror re/im d=' + d + ' k=' + k);\n"
+    "  }\n"
+    "}\n"
+    "throws(() => app.buildHrtfAtlasTable(129, 1, 48000, 0), 'hrtf rejects nDirs=129');\n"
+    "throws(() => app.buildHrtfAtlasTable(24, 1, 48000, NaN), 'hrtf rejects NaN elev');\n"
+    "const pcm = app.synthDemoPcmI16(0.1, 48000); assert(pcm.length === 9600, 'demo PCM len');\n"
+    "for (const iRef of [0, 1, 137, 1000, 2399, 4799]) {\n"
+    "  const tr = iRef / 48000, eRef = Math.min(1, tr * 25) * Math.exp(-1.4 * tr), wRef = 2 * Math.PI * tr;\n"
+    "  const lRef = Math.round(eRef * 22000 * (Math.sin(261.63 * wRef) * 0.28 + Math.sin(329.63 * wRef) * 0.16 + Math.sin(392 * wRef) * 0.28 + Math.sin(493.88 * wRef) * 0.16));\n"
+    "  const rRef = Math.round(eRef * 22000 * (Math.sin(261.63 * wRef + 0.35) * 0.16 + Math.sin(329.63 * wRef + 0.35) * 0.28 + Math.sin(392 * wRef + 0.35) * 0.16 + Math.sin(493.88 * wRef + 0.35) * 0.28));\n"
+    "  assert(Math.abs(pcm[iRef * 2] - lRef) <= 1 && Math.abs(pcm[iRef * 2 + 1] - rRef) <= 1, 'demo PCM analytical diff i=' + iRef);\n"
+    "}\n"
+    "// L10 + M4 (including vm cross-realm BigInt64Array/DataView rejection with 0 allocs) + H1 600-frame zero-leak\n"
+    "const memBeforeCap = app.getStudioCoreMemoryBytes();\n"
+    "throws(() => app.synthDemoPcmI16(100, 48000), 'demo PCM >2.88M frames rejected pre-alloc');\n"
+    "assert(app.getStudioCoreMemoryBytes() === memBeforeCap, 'oversized PCM did not grow Wasm memory');\n"
+    "const xBig = vm.runInNewContext('new BigInt64Array(256)'), xUBig = vm.runInNewContext('new BigUint64Array(256)'), xDv = vm.runInNewContext('new DataView(new ArrayBuffer(2048))');\n"
+    "const xSpoofBig = vm.runInNewContext('const a = new BigInt64Array(64); Object.defineProperty(a, Symbol.toStringTag, { value: \"Float32Array\" }); a');\n"
+    "const xSpoofDv = vm.runInNewContext('const d = new DataView(new ArrayBuffer(256)); Object.defineProperty(d, Symbol.toStringTag, { value: \"Float32Array\" }); Object.defineProperty(d, \"length\", { value: 64 }); d');\n"
+    "const xF32 = vm.runInNewContext('new Float32Array(64).fill(0.5)'), xF64 = vm.runInNewContext('new Float64Array(256)'), xF64I = vm.runInNewContext('new Float64Array(256)');\n"
+    "const memBeforeXRealm = app.getStudioCoreMemoryBytes(), allocsBeforeXRealm = app.getStudioCoreAllocCount();\n"
+    "for (const badV of [xBig, xUBig, xDv, xSpoofBig, xSpoofDv]) {\n"
+    "  let eR = null, eF = null;\n"
+    "  try { app.computeRms(badV); } catch (e) { eR = e; }\n"
+    "  try { app.fft256(badV, xF64I); } catch (e) { eF = e; }\n"
+    "  assert(eR instanceof TypeError && eF instanceof TypeError, 'cross-realm/spoofed view TypeError');\n"
+    "}\n"
+    "assert(app.getStudioCoreAllocCount() === allocsBeforeXRealm && app.getStudioCoreMemoryBytes() === memBeforeXRealm, 'cross-realm/spoofed rejections must perform 0 Wasm allocs');\n"
+    "assert(Math.abs(app.computeRms(xF32) - 0.5) < 1e-6, 'cross-realm Float32Array accepted');\n"
+    "xF64[0] = 1; app.fft256(xF64, xF64I); assert(Math.abs(xF64[10] - 1) < 1e-12, 'cross-realm Float64Array fft256 accepted');\n"
+    "throws(() => app.computeRms('bad'), 'computeRms rejects string');\n"
+    "throws(() => app.computeRms(new BigInt64Array(4)), 'computeRms rejects BigInt64Array');\n"
+    "throws(() => app.computeRms([0.5, '1']), 'computeRms rejects non-number array elem');\n"
+    "const mbuf = new Float32Array(512).fill(0.25); assert(Math.abs(app.computeRms(mbuf) - 0.25) < 1e-6, 'rms 0.25');\n"
+    "const memAfterWarmup = app.getStudioCoreMemoryBytes();\n"
+    "for (let i = 0; i < 600; i++) assert(Math.abs(app.computeRms(mbuf) - 0.25) < 1e-6, 'rms iter');\n"
+    "assert(app.getStudioCoreMemoryBytes() === memAfterWarmup, 'zero Wasm memory growth over 600 meter frames');\n"
+    "// M3: Overlapping rapid IR swap + duplicate-after-failure + click-while-starting IR controller sync\n"
+    "const rep1 = [], inst1 = []; let rel1;\n"
+    "const sw1 = app.createSwapRunner(async (k) => { if (k === 'hall') await new Promise((r) => { rel1 = r; }); inst1.push(k); return true; }, (_ok, k) => rep1.push(k), null, 'hall');\n"
+    "const pA = sw1('hall'); sw1('plate'); sw1('chamber'); rel1(); await pA;\n"
+    "assert(inst1.join(',') === 'hall,chamber' && rep1.join(',') === 'chamber', 'rapid IR swap');\n"
+    "const rep2 = [], errs2 = []; let rel2, tries2 = 0;\n"
+    "const sw2 = app.createSwapRunner(async (k) => { tries2++; if (tries2 === 1) { await new Promise((r) => { rel2 = r; }); throw new Error('boom'); } return true; }, (ok, k) => rep2.push([ok, k]), (_e, req, prev) => errs2.push([req, prev]), 'hall');\n"
+    "const pB = sw2('plate'); sw2('chamber'); sw2('plate'); rel2(); await pB;\n"
+    "assert(tries2 === 2 && errs2[0][0] === 'plate' && errs2[0][1] === 'hall' && rep2.length === 1 && rep2[0][0] === true && rep2[0][1] === 'plate', 'swap retries after throw');\n"
+    "const rep3 = []; let rel3, tries3 = 0;\n"
+    "const sw3 = app.createSwapRunner(async (k) => { tries3++; if (tries3 === 1) { await new Promise((r) => { rel3 = r; }); return false; } return true; }, (ok, k) => rep3.push([ok, k]), null, 'hall');\n"
+    "const pC = sw3('plate'); sw3('chamber'); sw3('plate'); rel3(); await pC;\n"
+    "assert(tries3 === 2 && rep3.length === 1 && rep3[0][0] === true && rep3[0][1] === 'plate', 'swap retries after false');\n"
+    "// IR controller: click Plate while Hall is starting -> highlight stays Hall until Plate is actually installed; failed swap keeps Hall & retries cleanly\n"
+    "let liveA = false, hiA = 'hall', appliedA = [];\n"
+    "const icA = app.createIrController({ isRunning: () => liveA, swapFn: async (k) => { appliedA.push(k); return true; }, onHighlight: (k) => { hiA = k; }, initialIr: 'hall' });\n"
+    "await icA.click('plate'); assert(hiA === 'hall' && icA.getInstalled() === 'hall' && icA.getQueued() === 'plate', 'pre-live click queues without desync');\n"
+    "liveA = true; await icA.onEngineLive('hall'); assert(appliedA.join(',') === 'plate' && hiA === 'plate' && icA.getInstalled() === 'plate', 'onEngineLive installs & highlights queued IR');\n"
+    "let liveB = false, hiB = 'hall', triesB = 0;\n"
+    "const icB = app.createIrController({ isRunning: () => liveB, swapFn: async () => { triesB++; if (triesB === 1) throw new Error('swap fail'); return true; }, onHighlight: (k) => { hiB = k; }, initialIr: 'hall' });\n"
+    "await icB.click('plate'); assert(hiB === 'hall', 'pre-live highlight stays hall');\n"
+    "liveB = true; await icB.onEngineLive('hall'); assert(triesB === 1 && hiB === 'hall' && icB.getInstalled() === 'hall', 'failed queued swap keeps hall highlighted');\n"
+    "await icB.click('plate'); assert(triesB === 2 && hiB === 'plate' && icB.getInstalled() === 'plate', 'retry after failed queued swap succeeds');\n"
+    "// Queue plate before live -> click chamber while plate is installing -> plate commits, chamber returns false -> highlight & getInstalled MUST stay plate\n"
+    "let liveC = false, hiC = 'hall', relPlate = null;\n"
+    "const icC = app.createIrController({ isRunning: () => liveC, swapFn: async (k) => { if (k === 'plate') { await new Promise((r) => { relPlate = r; }); return true; } return false; }, onHighlight: (k) => { hiC = k; }, initialIr: 'hall' });\n"
+    "await icC.click('plate'); liveC = true; const pLiveC = icC.onEngineLive('hall'); await Promise.resolve();\n"
+    "const pChamC = icC.click('chamber'); relPlate(); await Promise.all([pLiveC, pChamC]);\n"
+    "assert(hiC === 'plate' && icC.getInstalled() === 'plate', 'failed follow-up swap must preserve previously committed IR');\n"
+    "// M2 + H3: Manifest failure -> retry recovery & delayed shared promise; Wasm 404/corrupt/missing-exports -> retry\n"
+    "app.resetManifestForTest();\n"
+    "await rejects(() => app.ensureManifest({ fetchFn: async () => ({ ok: false, status: 503 }) }), 'manifest 503 fails');\n"
+    "let manCalls = 0; const mf = async () => { manCalls++; await new Promise((r) => setTimeout(r, 5)); return { ok: true, json: async () => ({ modules: { synth64: {} } }) }; };\n"
+    "const [mA, mB] = await Promise.all([app.ensureManifest({ fetchFn: mf }), app.ensureManifest({ fetchFn: mf })]);\n"
+    "assert(manCalls === 1 && Boolean(mA.modules.synth64) && mA === mB, 'shared manifest promise + retry');\n"
+    "app.resetStudioCoreForTest();\n"
+    "await rejects(() => app.ensureStudioCore({ fetchFn: async () => ({ ok: false, status: 404 }) }), '404 fails');\n"
+    "await rejects(() => app.ensureStudioCore({ fetchFn: async () => ({ ok: true, arrayBuffer: async () => new Uint8Array([1,2,3,4]).buffer }) }), 'corrupt fails');\n"
+    "await rejects(() => app.ensureStudioCore({ fetchFn: async () => ({ ok: true, arrayBuffer: async () => new Uint8Array([0,97,115,109,1,0,0,0]).buffer }) }), 'missing exports fails');\n"
+    "await app.ensureStudioCore({ bytes: wasmBytes });\n"
+    "assert(Math.abs(app.computeRms(mbuf) - 0.25) < 1e-6, 'core retry recovery');\n"
+    "console.log('[OK] studio_core_wasm: 0-import ' + wasmBytes.length + 'B, conv375=' + cvMs.toFixed(1) + 'ms, spans/diff/zero-leak/swap/manifest/retry verified');\n"))
+
+;; Verify the built `studio_core.wasm` and `studio_app.mjs` contracts live in Node.js.
+(def- test-studio-core-wasm ((tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for studio_core_wasm check") 0)
+      (let* ((hp (sh/path-join tdir "studio_core_verify.mjs"))
+             (_w (write-file hp (cat (studio-core-dsp-node-src sdir) (studio-core-resilience-node-src))))
+             (rn (sh/exec-cmd (list node-bin hp) ""))
+             (on (s/trim (at rn 1)))
+             (en (s/trim (at rn 2))))
+        (if (not (equal on "")) (print on) nil)
+        (assert-true (fx= (at rn 0) 0) (cat "studio_core_wasm harness failed:\n" on "\n" en))
+        0))
+    (progn (print "[SKIP] studio_test: node not found on PATH for studio_core_wasm check") 0)))
+
 ;; Run all Studio and CLI test suites inside an isolated temporary directory.
 (def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((sdir (sh/path-join tdir "studio_pages")))
     (test-studio-build-and-publish root tdir sdir)
     (test-studio-adversarial-controls root tdir sdir)
     (test-studio-node-and-browser root tdir sdir)
+    (test-studio-core-wasm tdir sdir)
     (test-opus-audition-wasm tdir sdir)
     (test-audio-export-wasm root tdir)
     (test-emit-kernel root tdir)
-    (print "[PASS] studio_test: ALL Studio build/publish/Wasm19/ExportWasm/OpusWasm/CSP/CLI/x64 gates PASSED")
+    (print "[PASS] studio_test: ALL Studio build/publish/Wasm19/CoreWasm/ExportWasm/OpusWasm/CSP/CLI/x64 gates PASSED")
     0))
 
 ;; Suite entry point (for `alien --run main`).

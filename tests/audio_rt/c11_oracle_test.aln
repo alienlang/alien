@@ -1143,12 +1143,23 @@
               (e9 (if (equal e8 "") (audit-kernel-targets clang dir "adsp_xf_fb" targets tls) e8)))
          (if (not (equal e9 "")) e9 (run-audit-negatives clang dir tls)))))))
 
+;; Compile Pure-Alien `oracle_x64_driver.aln` to a relocatable x86-64 object under `--strict-types --verify-ir`.
+(def- compile-x64-driver ((root str) (dir str)) -> str (!fs-ro !exec)
+  (let* ((obj (sh/path-join dir "oracle_x64_driver.o"))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                               "--target" "x86-64-linux"
+                               "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
+                               "--out-obj" obj) "")))
+    (if (fx= (at r 0) 0) "" (cat "compile oracle_x64_driver.aln failed: " (at r 1) (at r 2)))))
+
 ;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
 (def- run-x64-audited ((clang str) (root str) (dir str) (tag str) (obj-tag str) (expected (list str)))
     -> (pair str str) (!fs-ro !exec)
   (let* ((bin (sh/path-join dir (cat "oracle_x64_" tag)))
          (args (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math"
                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
+                     (sh/path-join dir "oracle_x64_driver.o")
                      (sh/path-join root "tests/audio_rt/oracle_x64_main.c")
                      (sh/path-join dir (cat "adsp_gm_f_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_gm_u_" obj-tag ".o"))
@@ -1159,7 +1170,7 @@
                      (sh/path-join dir (cat "adsp_w1_delay_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_core_chain_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_xf_fb_" obj-tag ".o"))
-                     "-o" bin))
+                     "-lm" "-o" bin))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
       (cons (cat "x64 audited oracle link (" tag ") failed: " (at br 2)) "")
@@ -1176,7 +1187,8 @@
                              "-fno-fast-math" "-fno-math-errno"
                              (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
                        (append san-flags
-                               (list (sh/path-join root "tests/audio_rt/oracle_x64_main.c")
+                               (list (sh/path-join dir "oracle_x64_driver.o")
+                                     (sh/path-join root "tests/audio_rt/oracle_x64_main.c")
                                      (sh/path-join dir "adsp_gm_f.c")
                                      (sh/path-join dir "adsp_gm_u.c")
                                      (sh/path-join dir "adsp_ops.c")
@@ -1186,7 +1198,7 @@
                                      (sh/path-join dir "adsp_w1_delay.c")
                                      (sh/path-join dir "adsp_core_chain.c")
                                      (sh/path-join dir "adsp_xf_fb.c")
-                                     "-o" bin))))
+                                     "-lm" "-o" bin))))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
       (cat "x64 sanitized build (" tag ") failed: " (at br 2))
@@ -1230,13 +1242,22 @@
              (o-cc (sh/path-join dir "adsp_core_chain_a64_gnu.o"))
              (o-xfb (sh/path-join dir "adsp_xf_fb_a64_gnu.o"))
              (o-st (sh/path-join dir "q_start.o"))
+             (o-st-s (sh/path-join dir "q_start_s.o"))
              (b4 (build-freestanding clang "aarch64-linux-gnu"
                                      (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
-                                     (sh/path-join root "tests/audio_rt/oracle_a64_start.c") o-st)))
-        (if (not (equal b4 "")) b4
-          (let ((lk (link-a64-elf (list (read-file o-st) (read-file o-gmf) (read-file o-gmu) (read-file o-ops)
-                                        (read-file o-w1gm) (read-file o-w1bq) (read-file o-w2sv) (read-file o-w1dl)
-                                        (read-file o-cc) (read-file o-xfb))
+                                     (sh/path-join root "tests/audio_rt/oracle_a64_start.c") o-st))
+             (r4s (if (not (equal b4 "")) nil
+                    (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "aarch64-none" "--alien-s"
+                                       "--hidden" "-O2" "--verify-ir"
+                                       "--file" (sh/path-join root "tests/audio_rt/oracle_a64_start_s.aln")
+                                       "--out-obj" o-st-s) "")))
+             (b4s (cond ((not (equal b4 "")) b4)
+                        ((not (fx= (at r4s 0) 0)) (cat "oracle_a64_start_s.aln build failed: " (at r4s 1) (at r4s 2)))
+                        (t ""))))
+        (if (not (equal b4s "")) b4s
+          (let ((lk (link-a64-elf (list (read-file o-st) (read-file o-st-s) (read-file o-gmf) (read-file o-gmu)
+                                        (read-file o-ops) (read-file o-w1gm) (read-file o-w1bq) (read-file o-w2sv)
+                                        (read-file o-w1dl) (read-file o-cc) (read-file o-xfb))
                                   "_start")))
             (match lk
               ((res/Err m) (cat "AArch64 static ELF link failed: " m))
@@ -1278,9 +1299,10 @@
                     (e-xfb (emit-to-dir (xf-fb-program) dir))
                     (_oh (write-file (sh/path-join dir "ops_offsets.h") (make-offsets-h pf po)))
                     (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4 e-cc e-xfb))
-                    (e-aud (if (equal e-em "") (run-audit-suite clang dir) (cat "emit failed: " e-em))))
-               (if (not (equal e-aud ""))
-                 (progn (print-err (cat "[FAIL] c11_oracle audit: " e-aud)) 1)
+                    (e-aud (if (equal e-em "") (run-audit-suite clang dir) (cat "emit failed: " e-em)))
+                    (e-drv (if (equal e-aud "") (compile-x64-driver root dir) e-aud)))
+               (if (not (equal e-drv ""))
+                 (progn (print-err (cat "[FAIL] c11_oracle audit: " e-drv)) 1)
                  (let* ((r-sw (run-x64-audited clang root dir "swfma" "x64_sw" expected))
                         (has-fma (s/contains (cdr r-sw) "FMA_PROBE 1"))
                         (r-hw (cond
