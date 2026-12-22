@@ -1291,9 +1291,9 @@
         (split-at-addr (cdr ls) lbl (cons (car ls) acc))))))
 
 ;; Verify `s41-only-mul` entry dispatch loads `rt_has_sse41` (`s41-addr`), tests `%rax`,
-;; and branches (`jne <tgt>`) before the first `pshufb` to distinct fallback vs clone bodies:
-;; - fallthrough (`jne`..<tgt>) locally reloads `rt_has_sse41` (>= 2), with >= 2 `pshufb`, >= 2 `mul`, 0 `mulx`;
-;; - taken clone (<tgt>..end) has 0 local `rt_has_sse41` reloads, >= 2 unguarded `pshufb`, >= 2 `mul`, 0 `mulx`.
+;; and branches (`je <tgt>` with cold fallback taken, or `jne <tgt>` with hot clone taken) before the first `pshufb`:
+;; - guarded fallback arm locally reloads `rt_has_sse41` (>= 2), with >= 2 `pshufb`, >= 2 `mul`, 0 `mulx`;
+;; - unguarded SSE4.1 clone arm has 0 local `rt_has_sse41` reloads, >= 2 unguarded `pshufb`, >= 2 `mul`, 0 `mulx`.
 (def- s41-clone-dispatch-ok-p ((ls (list str)) (s41-addr str)) -> bool
   (cond
     ((or (fx= (len s41-addr) 0) (null ls) (null (cdr ls)) (null (cdr (cdr ls)))) nil)
@@ -1302,22 +1302,25 @@
           (s/contains (car ls) "(%rip),%rax")
           (equal (tok-after (car ls) "# ") s41-addr)
           (s/contains (car (cdr ls)) "\ttest   %rax,%rax")
-          (s/contains (car (cdr (cdr ls))) "\tjne "))
-     (let* ((tgt (tok-after (car (cdr (cdr ls))) "\tjne "))
+          (or (s/contains (car (cdr (cdr ls))) "\tje ")
+              (s/contains (car (cdr (cdr ls))) "\tjne ")))
+     (let* ((jln (car (cdr (cdr ls))))
+            (je-p (s/contains jln "\tje "))
+            (tgt (tok-after jln (if je-p "\tje " "\tjne ")))
             (sp (if (fx> (len tgt) 0)
                   (split-at-addr (cdr (cdr (cdr ls))) (cat tgt ":") nil)
                   (cons nil nil)))
-            (fall (car sp))
-            (taken (cdr sp)))
-       (and (pairp taken)
-            (fx>= (count-lines-addr fall s41-addr 0) 2)
-            (fx>= (count-lines-sub fall "\tpshufb " 0) 2)
-            (fx>= (count-lines-sub fall "\tmul " 0) 2)
-            (fx= (count-lines-sub fall "\tmulx " 0) 0)
-            (fx= (count-lines-addr taken s41-addr 0) 0)
-            (fx>= (count-lines-sub taken "\tpshufb " 0) 2)
-            (fx>= (count-lines-sub taken "\tmul " 0) 2)
-            (fx= (count-lines-sub taken "\tmulx " 0) 0))))
+            (guarded (if je-p (cdr sp) (car sp)))
+            (clone (if je-p (car sp) (cdr sp))))
+       (and (pairp (cdr sp))
+            (fx>= (count-lines-addr guarded s41-addr 0) 2)
+            (fx>= (count-lines-sub guarded "\tpshufb " 0) 2)
+            (fx>= (count-lines-sub guarded "\tmul " 0) 2)
+            (fx= (count-lines-sub guarded "\tmulx " 0) 0)
+            (fx= (count-lines-addr clone s41-addr 0) 0)
+            (fx>= (count-lines-sub clone "\tpshufb " 0) 2)
+            (fx>= (count-lines-sub clone "\tmul " 0) 2)
+            (fx= (count-lines-sub clone "\tmulx " 0) 0))))
     (t (s41-clone-dispatch-ok-p (cdr ls) s41-addr))))
 
 ;; Pin named `mulx-rrr` IR opcode dispatch, 128-bit carry-add canonicalization (`l.shr` hoisted before `l.add.c`),
