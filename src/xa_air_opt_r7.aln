@@ -896,7 +896,7 @@
 (def- xa-air-r17hl-grow-owned (ks preds-m owned-m chg)
   (if (null ks) (cons owned-m chg)
     (let ((b (car ks)))
-      (if (and (not (has owned-m b)) (xa-be-leaf-nnz-roots-in-pm-p (get preds-m b) owned-m))
+      (if (and (not (has owned-m b)) (xa-be-leaf-nnz-roots-in-pm-p (xa-air-opt-dp-preds-at preds-m b) owned-m))
         (xa-air-r17hl-grow-owned (cdr ks) preds-m (put owned-m b t) t)
         (xa-air-r17hl-grow-owned (cdr ks) preds-m owned-m chg)))))
 (def- xa-air-r17hl-owned-fix (ks preds-m owned-m (rem i64))
@@ -909,7 +909,7 @@
       (xa-air-r17hl-mark-m (cdr ks) blks
         (if (and (fx> b 0) (xa-air-r17hl-plain-blk-p blk)) (put cold-m b t) cold-m)))))
 (def- xa-air-r17hl-try-arm ((b i64) (hot-bid i64) (cold-bid i64) (hbid i64) (blks vec) bi preds-m lset hm cold-m)
-  (let* ((ps (get preds-m cold-bid))
+  (let* ((ps (xa-air-opt-dp-preds-at preds-m cold-bid))
          (hc (if (and (not (fx= b hbid)) (not (has hm b)) (not (has hm cold-bid)) (not (has hm hot-bid))
                       (has lset hot-bid) (has lset cold-bid)
                       (pairp ps) (null (cdr ps)) (fx= (car ps) b)
@@ -993,7 +993,7 @@
 ;; True when `tgt` is strictly edge-dominated by `b -> tgt` (`tgt > 0`, single predecessor `b`, `tgt != b`, `tgt != other`).
 (def- xa-air-r17sf-sole-edge-p ((b i64) tgt other preds-m) -> bool
   (and (not (null tgt)) (fx> tgt 0) (not (fx= tgt b)) (or (null other) (not (fx= tgt other)))
-       (let ((ps (get preds-m tgt))) (and (pairp ps) (null (cdr ps)) (fx= (car ps) b)))))
+       (let ((ps (xa-air-opt-dp-preds-at preds-m tgt))) (and (pairp ps) (null (cdr ps)) (fx= (car ps) b)))))
 ;; Extract `(xnm . exclusive-lim)` (`0 <= xnm < lim <= 2^26`) proved by branch condition `ci` along true (`is-t`) or false edge.
 (def- xa-air-r17sf-br-ub (ci (is-t bool))
   (if (null ci) nil
@@ -1110,7 +1110,7 @@
 ;; unsigned upper bound targeting `b`, add `(cons b max(C_p))` to `nn-m`!
 (def- xa-air-r17sf-join-try (ub tgt (blks vec) bi vt preds-m def-m idom (nb i64) m)
   (if (or (null ub) (null tgt) (fx<= tgt 0)) m
-    (let ((ps (get preds-m tgt)))
+    (let ((ps (xa-air-opt-dp-preds-at preds-m tgt)))
       (if (not (and (pairp ps) (pairp (cdr ps)))) m
         (let ((hl (xa-air-r17sf-all-preds-lim ps tgt (car ub) blks bi vt def-m m idom nb 0)))
           (if (fx> hl 0) (put m (car ub) (cons (cons tgt hl) (get m (car ub)))) m))))))
@@ -1121,8 +1121,8 @@
                         (eq (xa-air-v-op-tag (nth 0 tas)) 'var)
                         (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref))
                  (let* ((tb (get bi (str (xa-air-v-op-arg1 (nth 1 tas))))) (fb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))))
-                        (t-mp (and (not (null tb)) (fx> tb 0) (let ((ps (get preds-m tb))) (and (pairp ps) (pairp (cdr ps))))))
-                        (f-mp (and (not (null fb)) (fx> fb 0) (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))) (let ((ps (get preds-m fb))) (and (pairp ps) (pairp (cdr ps)))))))
+                        (t-mp (and (not (null tb)) (fx> tb 0) (let ((ps (xa-air-opt-dp-preds-at preds-m tb))) (and (pairp ps) (pairp (cdr ps))))))
+                        (f-mp (and (not (null fb)) (fx> fb 0) (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))) (let ((ps (xa-air-opt-dp-preds-at preds-m fb))) (and (pairp ps) (pairp (cdr ps)))))))
                    (if (not (or t-mp f-mp)) m
                      (let* ((ci (get def-m (xa-air-v-op-arg1 (nth 0 tas))))
                             (m1 (if t-mp (xa-air-r17sf-join-try (xa-air-r17sf-br-ub ci t) tb blks bi vt preds-m def-m idom nb m) m)))
@@ -1299,7 +1299,7 @@
 (def- xa-air-r17sf-blks-rpo (rpo (blks vec) preds-m vt nn-m def-m idom (nb i64) out-m sub-m edits chg)
   (if (null rpo) (list (xa-air-r2-apply-edits blks 0 nb edits nil) sub-m chg)
     (let* ((b (car rpo)) (blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
-           (bnm (str (xa-air-blk-name blk))) (bps (xa-air-blk-params blk)) (ps (get preds-m b))
+           (bnm (str (xa-air-blk-name blk))) (bps (xa-air-blk-params blk)) (ps (xa-air-opt-dp-preds-at preds-m b))
            (in-ents (if (and (fx> b 0) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                              (pairp ps) (has out-m (car ps)))
                       (let ((e0 (xa-air-r17sf-pred-ents (car ps) blks bnm bps out-m)))
@@ -1318,7 +1318,7 @@
       (if (not (xa-air-r17sf-has-i32x-p blks 0 nb (vec) 0 0 0 nil)) fn
         (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn))
                (pri (if (null pri0) (xa-air-opt-blks-pri-iv blks bi) pri0))
-               (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (preds-m (let ((pv (nth 0 pri))) (if (vecp pv) (xa-air-opt-pv-to-map pv 0 nb (map)) pv))) (rpo (nth 1 pri)) (idom (nth 2 pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((def-m (if (null dm0) (xa-air-r4d3-all-defs blks 0 nb (map)) dm0))
                    (nn0 (xa-air-r17sf-scan-nn blks 0 nb bi preds-m def-m (xa-air-r17sf-param-nn (xa-air-fn-params fn) (map))))
@@ -1607,7 +1607,7 @@
   (if (fx<= rem 0) (map)
     (let ((nf (map-fold (lambda (acc b _v)
                           (if (or (fx= b hbid)
-                                  (and (fx> b 0) (pairp (get preds-m b)) (xa-be-leaf-nnz-roots-in-pm-p (get preds-m b) fset)))
+                                  (and (fx> b 0) (pairp (xa-air-opt-dp-preds-at preds-m b)) (xa-be-leaf-nnz-roots-in-pm-p (xa-air-opt-dp-preds-at preds-m b) fset)))
                             (put acc b t) acc))
                 (map) fset)))
       (if (fx= (map-len nf) (map-len fset)) fset (xa-air-r17sp-prune-h-fix hbid preds-m nf (fx- rem 1))))))
@@ -1719,7 +1719,7 @@
 (def- xa-air-r17sp-find-hdr (fn (blks vec) (h i64) (nb i64) bi preds-m vt nn-m add-nn-m hi-m def-m idom it st-ls wo-p)
   (if (fx>= h nb) nil
     (let* ((blk (vec-ref blks h))
-           (is-hdr (and (pairp (get preds-m h)) (or (fx= h 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")))))
+           (is-hdr (and (pairp (xa-air-opt-dp-preds-at preds-m h)) (or (fx= h 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")))))
       (if (not is-hdr)
         (xa-air-r17sp-find-hdr fn blks (fx+ h 1) nb bi preds-m vt nn-m add-nn-m hi-m def-m idom it st-ls wo-p)
         (let* ((cm (xa-air-r17sp-flt-cands st-ls fn blks nb h vt def-m idom (map)))
@@ -2031,13 +2031,13 @@
 ;; Collect blocks that can reach any store block in `sblks` backward over `preds-m` (`!map`).
 (def- xa-air-r18lp-reach-st-u (wl preds-m (vis !map)) -> !map
   (if (null wl) vis (let ((b (car wl))) (if (has vis b) (xa-air-r18lp-reach-st-u (cdr wl) preds-m vis)
-    (let ((ps (get preds-m b))) (xa-air-r18lp-reach-st-u (if (null ps) (cdr wl) (xa-rev-prepend ps (cdr wl))) preds-m (put vis b t)))))))
+    (let ((ps (xa-air-opt-dp-preds-at preds-m b))) (xa-air-r18lp-reach-st-u (if (null ps) (cdr wl) (xa-rev-prepend ps (cdr wl))) preds-m (put vis b t)))))))
 ;; Verify every block in `rpo` preserves packed-vec length invariants for `r18lp`.
 (def- xa-air-r18lp-rpo-safe-p (rpo (blks vec) (nb i64) preds-m idom pc def-m lp-m vt l1 m8 allow-fbip-p pvk-m0 sblks need-m out-m) -> bool
   (if (null rpo) t
     (let ((b (car rpo)))
       (if (not (has need-m b)) (xa-air-r18lp-rpo-safe-p (cdr rpo) blks nb preds-m idom pc def-m lp-m vt l1 m8 allow-fbip-p pvk-m0 sblks need-m out-m)
-        (let* ((blk (vec-ref blks b)) (ps (get preds-m b))
+        (let* ((blk (vec-ref blks b)) (ps (xa-air-opt-dp-preds-at preds-m b))
                (nn0 (cond ((fx= b 0) pvk-m0)
                           ((pairp ps) (let ((mg (xa-air-r18lp-merge-preds ps b blks def-m vt out-m l1 nil)))
                                         (if (not (null mg)) mg (let* ((id (xa-air-opt-dp-idom-at idom b)) (io (if (and (not (null id)) (fx>= id 0)) (get out-m id) nil))) (if (null io) pvk-m0 io)))))
@@ -2048,9 +2048,9 @@
 (def xa-air-r18lp-hdr-safe-p-ex (fn (blks vec) (nb i64) lp-m allow-fbip-p) -> bool
   (let* ((pre (xa-air-r3lp-hdr-prescan blks nb lp-m allow-fbip-p)) (st (nth 0 pre)) (stb (nth 1 pre)) (sblks (nth 2 pre)))
     (cond ((fx= st 0) nil) ((fx= st 1) (or (fx<= nb 1) (fx= (xa-list-len (xa-air-opt-blks-rpo-only blks (xa-air-fn-blkidx fn))) nb)))
-          (t (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri-iv blks bi)) (preds-m (nth 0 pri)) (rpo (nth 1 pri)))
+          (t (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri-v blks bi)) (preds-m (nth 0 pri)) (rpo (nth 1 pri)))
                (if (not (fx= (xa-list-len rpo) nb)) nil
-                 (let* ((pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map))) (def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
+                 (let* ((pc (xa-air-opt-l-dp-pred-counts-v blks nb bi t)) (def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
                         (m8-m (if (fx= st 3) (xa-air-r6-r3lp-collect-m8 blks nb def-m vt) nil)) (need-m (xa-air-r18lp-reach-st-u (map-keys sblks) preds-m (map)))
                         (pvk-m0 (put (put (map) "\x00pvk" (xa-air-r3lp-pvk-of-st vt nil stb)) "\x00stb" stb)))
                    (xa-air-r18lp-rpo-safe-p rpo blks nb preds-m (nth 2 pri) pc def-m lp-m vt nil m8-m allow-fbip-p pvk-m0 sblks need-m (map)))))))))
@@ -2726,7 +2726,7 @@
                 (xa-air-r20-rf-edge-rm b blks bi preds-m def-m vt out-rm-m idom iref-m eidx))
                (t
                 (let* ((idb (xa-air-opt-dp-idom-at idom b)) (r0 (if (and (not (null idb)) (has out-rm-m idb)) (get out-rm-m idb) (map)))
-                       (ps (get preds-m b)))
+                       (ps (xa-air-opt-dp-preds-at preds-m b)))
                   (if (and (pairp ps) (null (cdr ps)))
                     (xa-air-r20rf-refine-edge r0 (vec-ref blks (car ps)) (let ((n (xa-air-blk-name blk))) (if (stringp n) n (str n))) def-m vt) r0)))))
            (rm0 (xa-air-r18rf-bp-apply (xa-air-blk-params blk) bp-rm (xa-air-r18rf-seed-params (xa-air-blk-params blk) rm-in)))
@@ -2757,7 +2757,7 @@
           (if (or (not (nth 5 ps)) (and (not (nth 6 ps)) (fx= (map-len rm0) 0))) (cons fn pri0)
             (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn))
                    (pri (cond ((not (null pri0)) pri0) ((fx= nb 1) (list (map) '(0) (put (map) 0 0))) (t (xa-air-opt-blks-pri-iv blks bi))))
-                   (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+                   (preds-m (let ((pv (nth 0 pri))) (if (vecp pv) (xa-air-opt-pv-to-map pv 0 nb (map)) pv))) (rpo (nth 1 pri)) (idom (nth 2 pri)))
               (if (not (fx= (xa-list-len rpo) nb)) (cons fn pri)
                 (let* ((def-m (nth 0 ps)) (href-m (nth 1 ps)) (has-lh (nth 2 ps)) (has-ult (nth 3 ps)) (has-btrap (nth 4 ps))
                        (iref-m (xa-air-r22-iref-blks blks 0 nb (map))) (has-bp1 (xa-air-opt-sf-has-bp-p blks 1 nb))

@@ -2865,8 +2865,9 @@
     (t bad)))
 
 ;; Fused single-pass pre-split scanner: collects remat `defs`, `bad`, `(b . k)` safepoint `defpos`, per-block safepoint
-;; `totals` (`!i64-vec`), and `any-sp` in one pass over all blocks with zero persistent HAMT churn.
-(def- xa-air-ra-remat-pre-scan ((blocks vec) (b i64) (nb i64) (i i64) insts (ni i64) (k i64) tname (defs !map) (bad !map) (defpos !map) (totals !i64-vec) any-sp)
+;; `totals` (consed in block order into `tacc`, returned as one read-only `i64-vec`, so no mutable `nb`-sized table
+;; exists under Stage-0), and `any-sp` in one pass over all blocks with zero persistent HAMT churn.
+(def- xa-air-ra-remat-pre-scan ((blocks vec) (b i64) (nb i64) (i i64) insts (ni i64) (k i64) tname (defs !map) (bad !map) (defpos !map) tacc any-sp)
   (cond
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
@@ -2890,12 +2891,12 @@
          (let (((b1 !map) (if (and (null fvars) (null pvars)) bad (xa-air-ra-remat-mark-bad-u fvars pvars bad))))
            (if dup (put b1 dn t) b1))
          (if (and cand (not dup)) (put defpos dn (cons (fx- b 1) k)) defpos)
-         totals (or any-sp sp))))
-    ((fx>= b nb) (list defs bad defpos (if (fx> b 0) (i64-vec-set totals (fx- b 1) k) totals) any-sp))
+         tacc (or any-sp sp))))
+    ((fx>= b nb) (list defs bad defpos (i64-vec-from-list (reverse (if (fx> b 0) (cons k tacc) tacc))) any-sp))
     (t
      (let ((is (xa-air-blk-insts (vec-ref blocks b))))
        (xa-air-ra-remat-pre-scan blocks (fx+ b 1) nb 0 is (vec-len is) 0 tname defs bad defpos
-         (if (fx> b 0) (i64-vec-set totals (fx- b 1) k) totals) any-sp)))))
+         (if (fx> b 0) (cons k tacc) tacc) any-sp)))))
 
 ;; Adds to unique `!map` `split` every candidate variable in a flat `blk-ref` edge argument list.
 (def- xa-air-ra-remat-sp-bargs-u (args (b i64) (k i64) defpos (totals i64-vec) bad (split !map)) -> !map
@@ -2962,7 +2963,7 @@
          (sc (if (fx= nb 0)
                nil
                (xa-air-ra-remat-pre-scan blocks 0 nb 0 nil 0 0 (xa-air-ra-tgt-name target)
-                 (map) (map) (map) (i64-vec-make nb 0) nil))))
+                 (map) (map) (map) nil nil))))
     (if (or (null sc) (not (nth 4 sc)) (fx= (map-len (nth 0 sc)) 0))
       air-fn
       (let ((split (xa-air-ra-remat-presplit-keep-blks

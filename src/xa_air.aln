@@ -1880,15 +1880,17 @@
 (def xa-air-v-compute-idom-loop (rpo preds-m idom rpo-num)
   (let ((res (xa-air-v-chk-pass rpo preds-m idom rpo-num nil)))
     (if (null (cdr res)) (car res) (xa-air-v-compute-idom-loop rpo preds-m (car res) rpo-num))))
-;; Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom` (`i64-vec` or map).
-(def- xa-air-v-dom-kids (idom (k i64) (nb i64) (kids !vec)) -> !vec
-  (if (fx>= k nb)
-    kids
-    (let ((p (if (i64-vecp idom) (i64-vec-ref idom k) (xa-sb-get-val k idom))))
-      (xa-air-v-dom-kids idom (fx+ k 1) nb
-        (if (and (numberp p) (fx>= p 0) (fx< p nb) (not (fx= p k)))
-          (vec-set kids p (cons k (vec-ref kids p)))
-          kids)))))
+;; Reads the raw immediate-dominator entry of node `k` from a dense `i64-vec` (-1 when out of range) or a map.
+(def xa-air-v-idom-raw (idom (k i64))
+  (if (i64-vecp idom) (if (and (fx>= k 0) (fx< k (i64-vec-len idom))) (i64-vec-ref idom k) -1) (xa-sb-get-val k idom)))
+;; Populates dominator-tree child lists `kids[p]` for nodes `k..nn-1` (skipping `root`) from `idom` (`i64-vec` or map).
+(def- xa-air-v-dom-kids (idom (k i64) (nn i64) (root i64) (kids !vec)) -> !vec
+  (cond
+    ((fx>= k nn) kids)
+    ((fx= k root) (xa-air-v-dom-kids idom (fx+ k 1) nn root kids))
+    (t (let ((p (xa-air-v-idom-raw idom k)))
+         (xa-air-v-dom-kids idom (fx+ k 1) nn root
+           (if (and (numberp p) (fx>= p 0) (fx< p nn) (not (fx= p k))) (vec-set kids p (cons k (vec-ref kids p))) kids))))))
 ;; Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
 (def- xa-air-v-dom-dfs-push (cs stk) (if (null cs) stk (xa-air-v-dom-dfs-push (cdr cs) (cons (car cs) stk))))
 ;; Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
@@ -1903,21 +1905,48 @@
          (xa-air-v-dom-dfs
            (xa-air-v-dom-dfs-push (vec-ref kids x) (cons (fx- -1 x) rest))
            kids (i64-vec-set tin x tm) tout (fx+ tm 1)))))))
-;; Builds O(1) dominance Euler-tour `(tin . tout)` tables from `idom` for `nb` blocks in O(nb) time.
+;; Map twin of `xa-air-v-dom-kids` (identical child order) for node counts above the mutable flat-table cap.
+(def- xa-air-v-dom-kids-m (idom (k i64) (nn i64) (root i64) (kids !map)) -> !map
+  (cond
+    ((fx>= k nn) kids)
+    ((fx= k root) (xa-air-v-dom-kids-m idom (fx+ k 1) nn root kids))
+    (t (let ((p (xa-air-v-idom-raw idom k)))
+         (xa-air-v-dom-kids-m idom (fx+ k 1) nn root
+           (if (and (numberp p) (fx>= p 0) (fx< p nn) (not (fx= p k))) (put kids p (cons k (get kids p))) kids))))))
+;; Map twin of `xa-air-v-dom-dfs` returning identical timestamps as `(tin-m . tout-m)` (missing key = unreachable).
+(def- xa-air-v-dom-dfs-m (stk kids (tin !map) (tout !map) (tm i64))
+  (if (null stk)
+    (cons tin tout)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((fx< x 0) (xa-air-v-dom-dfs-m rest kids tin (put tout (fx- -1 x) tm) tm))
+        ((has tin x) (xa-air-v-dom-dfs-m rest kids tin tout tm))
+        (t (xa-air-v-dom-dfs-m (xa-air-v-dom-dfs-push (get kids x) (cons (fx- -1 x) rest)) kids (put tin x tm) tout (fx+ tm 1)))))))
+;; Euler tour of the dominator tree rooted at `root` over `nn` nodes: flat `i64-vec` timestamps when `alloc_len = nn`
+;; fits the mutable cap (Stage-0 256, native 32768), else identical `!map` timestamps (O(nn log nn) build, O(1) queries).
+(def xa-air-v-dom-tour (idom (nn i64) (root i64))
+  (if (xa-dense-alloc-ok-p nn)
+    (xa-air-v-dom-dfs (list root) (xa-air-v-dom-kids idom 0 nn root (xa-air-mk-vec-fill nn nil))
+      (i64-vec-make nn -1) (i64-vec-make nn -1) 0)
+    (xa-air-v-dom-dfs-m (list root) (xa-air-v-dom-kids-m idom 0 nn root (map)) (map) (map) 0)))
+;; Builds O(1) dominance Euler-tour `(tin . tout)` tables rooted at entry block 0 (dense or `!map` timestamps).
 (def xa-air-v-dom-euler (idom (nb i64))
-  (let ((kids (xa-air-v-dom-kids idom 1 nb (xa-air-mk-vec-fill nb nil))))
-    (xa-air-v-dom-dfs (list 0) kids (i64-vec-make nb -1) (i64-vec-make nb -1) 0)))
+  (if (fx<= nb 0) (cons (i64-vec-make 0 0) (i64-vec-make 0 0)) (xa-air-v-dom-tour idom nb 0)))
 ;; Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` (`i64-vec` or map).
 (def xa-air-v-dom-p (a b idom)
   (cond
     ((fx= a b) t)
     ((fx= b 0) nil)
     ((pairp idom)
-     (let* ((tin (car idom)) (tout (cdr idom)) (nb (i64-vec-len tin)))
-       (if (or (fx< a 0) (fx< b 0) (fx>= a nb) (fx>= b nb))
-         nil
-         (let ((ta (i64-vec-ref tin a)) (tb (i64-vec-ref tin b)))
-           (and (fx>= ta 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a)))))))
+     (let ((tin (car idom)) (tout (cdr idom)))
+       (if (i64-vecp tin)
+         (let ((nb (i64-vec-len tin)))
+           (if (or (fx< a 0) (fx< b 0) (fx>= a nb) (fx>= b nb))
+             nil
+             (let ((ta (i64-vec-ref tin a)) (tb (i64-vec-ref tin b)))
+               (and (fx>= ta 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a))))))
+         (let ((ta (get tin a)) (tb (get tin b)))
+           (and (numberp ta) (numberp tb) (fx<= ta tb) (fx< tb (get tout a)))))))
     ((i64-vecp idom)
      (let ((p (if (and (fx>= b 0) (fx< b (i64-vec-len idom))) (i64-vec-ref idom b) -1)))
        (if (or (fx< p 0) (fx= p b)) nil (xa-air-v-dom-p a p idom))))
@@ -2726,12 +2755,22 @@
          (xa-air-opt-dp-pcit-loop blocks (fx+ b 1) nb nis 0 (vec-len nis) blkidx has-hnd pv1 it)))))
 (def xa-air-opt-l-dp-pc-it-v ((blocks vec) (nb i64) blkidx has-hnd)
   (if (fx> nb (xa-air-opt-dense-cap))
-    (cons (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map)) (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
+    (cons (xa-air-opt-dp-pcm-loop blocks 0 nb blkidx has-hnd (map)) (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
     (xa-air-opt-dp-pcit-loop blocks 0 nb (vec) 0 0 blkidx has-hnd (i64-vec-make nb 0) (map))))
-;; Compute incoming CFG edge counts as dense `!i64-vec` up to `dense-cap`, else HAMT map fallback.
+;; Compute incoming CFG edge counts (terminator and `h.case` / `h.catch.enter` edges, entry pinned, handler blocks
+;; pinned exactly when `has-hnd`) as dense `!i64-vec` up to `dense-cap`, else the identical `!map` counts.
 (def xa-air-opt-l-dp-pred-counts-v ((blocks vec) (nb i64) blkidx has-hnd)
-  (if (fx> nb (xa-air-opt-dense-cap)) (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map))
+  (if (fx> nb (xa-air-opt-dense-cap)) (xa-air-opt-dp-pcm-loop blocks 0 nb blkidx has-hnd (map))
     (xa-air-opt-dp-pcv-loop blocks 0 nb (vec) 0 0 blkidx has-hnd (i64-vec-make nb 0))))
+;; `!map` twin of `xa-air-opt-dp-pcv-loop` honoring the same `has-hnd` handler-pinning policy.
+(def- xa-air-opt-dp-pcm-loop ((blocks vec) (b i64) (nb i64) blkidx has-hnd (pm !map)) -> !map
+  (if (fx>= b nb)
+    pm
+    (let* ((blk (vec-ref blocks b)) (insts (vec-ref blk 4)) (tm (vec-ref blk 5))
+           ((pm0 !map) (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p (vec-ref blk 6) "handler")))
+                         (let ((c (get pm b))) (put pm b (if (null c) 2 (fx+ c 2)))) pm))
+           ((pm1 !map) (xa-air-opt-l-dp-count-insts insts 0 (vec-len insts) blkidx pm0)))
+      (xa-air-opt-dp-pcm-loop blocks (fx+ b 1) nb blkidx has-hnd (if (null tm) pm1 (xa-air-opt-l-dp-count-ops (vec-ref tm 2) blkidx pm1))))))
 ;; Dense-vector `blks-pri`: returns `(list pv rpo idom-v rn)` with zero HAMT allocations up to `dense-cap`.
 (def xa-air-opt-blks-pri-v (blocks blkidx)
   (let ((nb (vec-len blocks)))
@@ -2749,11 +2788,10 @@
 (def xa-air-opt-blks-pri-iv (blocks blkidx)
   (let* ((p (xa-air-opt-blks-pri-v blocks blkidx)) (pv (nth 0 p)))
     (list (if (vecp pv) (xa-air-opt-pv-to-map pv 0 (vec-len blocks) (map)) pv) (nth 1 p) (nth 2 p))))
-;; Fast RPO-only builder skipping predecessor collection and dominator tree construction completely.
+;; Fast RPO-only builder skipping predecessor collection and dominator tree construction completely, in both
+;; representations (the RPO walker switches to a sparse successor map above the dense cap by itself).
 (def xa-air-opt-blks-rpo-only (blocks blkidx)
-  (let ((nb (vec-len blocks)))
-    (if (fx> nb (xa-air-opt-dense-cap)) (nth 1 (xa-air-opt-blks-cfg-rpo blocks blkidx))
-      (xa-air-opt-rpo-dense blocks blkidx (xa-air-opt-has-handler-p blocks 0 nb) nil))))
+  (xa-air-opt-rpo-dense blocks blkidx (xa-air-opt-has-handler-p blocks 0 (vec-len blocks)) nil))
 ;; Prepend synthetic `(var P)` operands for each `(C P)` term of a `len-lin` fact onto worklist `rem`.
 (def- xa-air-opt-ll-peers-wl (terms rem)
   (if (null terms) rem
