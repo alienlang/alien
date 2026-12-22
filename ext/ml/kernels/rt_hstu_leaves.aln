@@ -1,0 +1,940 @@
+;;; ext/ml/kernels/rt_hstu_leaves.aln -- Zero-UND freestanding Alien-S CPU leaves for ext/ml/rt_hstu_ops.h.
+;;; Implements exact scalar SiLU and dSiLU, causal QK^T and WV tile kernels, 32x32 transpose,
+;;; scalar forward/backward SiLU+bias+dbias epilogues, dimension/offset validation, LPT task and
+;;; backward-wave heapsort planners, dense d_bias setup, and deterministic reduction leaves.
+;;; Compiled via:
+;;;   build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+;;;     --out-obj <out.o> --file ext/ml/kernels/rt_hstu_leaves.aln
+
+;; Rounds an f64 value to IEEE-754 binary32 precision and promotes back to f64.
+(defmacro f32r (x)
+  `(f32-bits->f64 (f64->f32-bits ,x)))
+
+;; Reads an i64 or i32 element at index i from raw offsets buffer base.
+(def- read-idx-at ((base int) (is64 i64) (i i64)) -> i64 !ffi
+  (if (not (fx= is64 0))
+    (ffi-read-i64-fx base (fx* i 8))
+    (ffi-read-i32 base (fx* i 4))))
+
+;; Clamps v into [0, n].
+(def- clamp-cols ((v i64) (n i64)) -> i64
+  (cond
+    ((fx<= v 0) 0)
+    ((fx>= v n) n)
+    (t v)))
+
+;; Computes exp(x) for x in [-87.0, 0.0] to < 0.5 ULP in f32 via Cody-Waite + degree-7 Horner.
+(def- exp-neg-f64 ((x f64)) -> f64
+  (let* ((y (f64+ (f64* (f64- 0.0 x) 1.4426950408889634) 0.5))
+         (u (f64->f32-bits y))
+         (eb (fxand (fxshr u 23) 255))
+         (k (if (fx< eb 127)
+              0
+              (fxshr (fxor (fxand u 8388607) 8388608) (fx- 150 eb))))
+         (kf (f64 k))
+         (r (f64+ (f64+ x (f64* kf 0.6931471805599453))
+                  (f64* kf 2.3190468138462996e-17)))
+         (p (f64+ 1.0
+              (f64* r
+                (f64+ 1.0
+                  (f64* r
+                    (f64+ 0.5
+                      (f64* r
+                        (f64+ 0.16666666666666666
+                          (f64* r
+                            (f64+ 0.041666666666666664
+                              (f64* r
+                                (f64+ 0.008333333333333333
+                                  (f64* r
+                                    (f64+ 0.001388888888888889
+                                      (f64* r 0.0001984126984126984)))))))))))))))
+         (pow2 (bits->f64 (u64-shl (fx- 1023 k) 52))))
+    (f64* p pow2)))
+
+;; Computes SiLU(s) for raw f32 bit pattern su, returning raw f32 bit pattern.
+(def- silu-bits ((su i64)) -> i64
+  (let* ((ax (fxand su 2147483647))
+         (sign (fxand (fxshr su 31) 1)))
+    (cond
+      ((fx> ax 2139095040) su)
+      ((fx> ax 1118699520) (if (fx= sign 0) su 0))
+      ((fx= sign 0)
+       (let* ((s (f32-bits->f64 su))
+              (e (f32r (exp-neg-f64 (f64- 0.0 s))))
+              (den (f32r (f64+ 1.0 e))))
+         (f64->f32-bits (f32r (f64/ s den)))))
+      (t
+       (let* ((s (f32-bits->f64 su))
+              (e (f32r (exp-neg-f64 s)))
+              (den (f32r (f64+ 1.0 e))))
+         (f64->f32-bits (f32r (f64* s (f32r (f64/ e den))))))))))
+
+;; Computes SiLU(s) and dSiLU/ds(s) for raw f32 bits su, storing [silu, dsilu] at out2.
+(def- silu-and-grad-store ((su i64) (out2 int)) -> i64 !ffi
+  (let* ((ax (fxand su 2147483647))
+         (sign (fxand (fxshr su 31) 1)))
+    (cond
+      ((fx> ax 2139095040)
+       (progn
+         (ffi-write-i32 out2 0 su)
+         (ffi-write-i32 out2 4 su)
+         0))
+      ((fx> ax 1118699520)
+       (if (fx= sign 0)
+         (progn
+           (ffi-write-i32 out2 0 su)
+           (ffi-write-i32 out2 4 1065353216)
+           0)
+         (progn
+           (ffi-write-i32 out2 0 0)
+           (ffi-write-i32 out2 4 0)
+           0)))
+      ((fx= sign 0)
+       (let* ((s (f32-bits->f64 su))
+              (e (f32r (exp-neg-f64 (f64- 0.0 s))))
+              (inv (f32r (f64/ 1.0 (f32r (f64+ 1.0 e)))))
+              (oms (f32r (f64* e inv))))
+         (ffi-write-f32 out2 0 (f32r (f64* s inv)))
+         (ffi-write-f32 out2 4 (f32r (f64* inv (f32r (f64+ 1.0 (f32r (f64* s oms)))))))
+         0))
+      (t
+       (let* ((s (f32-bits->f64 su))
+              (e (f32r (exp-neg-f64 s)))
+              (inv (f32r (f64/ 1.0 (f32r (f64+ 1.0 e)))))
+              (sig (f32r (f64* e inv))))
+         (ffi-write-f32 out2 0 (f32r (f64* s sig)))
+         (ffi-write-f32 out2 4 (f32r (f64* sig (f32r (f64+ 1.0 (f32r (f64* s inv)))))))
+         0)))))
+
+;; Scalar SiLU(s) entrypoint.
+(def hstu-silu-scalar ((s f64)) -> f64
+  (f32-bits->f64 (silu-bits (f64->f32-bits s))))
+
+;; C-ABI export: w2a_hstu_silu_scalar.
+(export-c "w2a_hstu_silu_scalar" hstu-silu-scalar ((s f32)) -> f32)
+
+;; Scalar SiLU(s) and dSiLU/ds(s) entrypoint writing [silu, dsilu] into out2.
+(def hstu-silu-and-grad-scalar ((s f64) (out2 int)) -> i64 !ffi
+  (silu-and-grad-store (f64->f32-bits s) out2))
+
+;; C-ABI export: w2a_hstu_silu_and_grad_scalar.
+(export-c "w2a_hstu_silu_and_grad_scalar" hstu-silu-and-grad-scalar ((s f32) (out2 c-ptr)) -> i32)
+
+;; Computes f32 dot product of row a and row b of length n-d.
+(def- dot-f32-loop ((a int) (b int) (d i64) (n-d i64) (acc f64)) -> f64 !ffi
+  (if (fx>= d n-d)
+    (f64+ acc -0.0)
+    (dot-f32-loop a b (fx+ d 1) n-d
+                  (f32r (f64+ acc (f32r (f64* (ffi-read-f32 a (fx* d 4))
+                                              (ffi-read-f32 b (fx* d 4)))))))))
+
+;; Zeroes f32 elements p[j..lim).
+(def- zero-f32-range ((p int) (j i64) (lim i64)) -> i64 !ffi
+  (if (fx>= j lim)
+    0
+    (progn
+      (ffi-write-i32 p (fx* j 4) 0)
+      (zero-f32-range p (fx+ j 1) lim))))
+
+;; Computes row r of causal QK^T tile C_tile[r][0..32).
+(def- qk-row-loop ((ar int) (b-mat int) (b-st-b i64) (cr int) (j i64) (jv i64) (n-d i64)) -> i64 !ffi
+  (if (fx>= j jv)
+    (zero-f32-range cr jv 32)
+    (progn
+      (ffi-write-f32 cr (fx* j 4)
+                     (f32r (dot-f32-loop ar (ffi-ptr-add b-mat (fx* j b-st-b)) 0 n-d 0.0)))
+      (qk-row-loop ar b-mat b-st-b cr (fx+ j 1) jv n-d))))
+
+;; Loops over rows r in [0, m) for scalar causal QK^T tile.
+(def- qk-tile-loop ((a-mat int) (a-st-b i64) (b-mat int) (b-st-b i64)
+                    (m i64) (n i64) (diag i64) (n-d i64) (c-mat int) (r i64)) -> i64 !ffi
+  (if (fx>= r m)
+    0
+    (progn
+      (qk-row-loop (ffi-ptr-add a-mat (fx* r a-st-b)) b-mat b-st-b
+                   (ffi-ptr-add c-mat (fx* r 128)) 0 (clamp-cols (fx+ diag r) n) n-d)
+      (qk-tile-loop a-mat a-st-b b-mat b-st-b m n diag n-d c-mat (fx+ r 1)))))
+
+;; Scalar causal QK^T / dO*V^T 32x32 tile C[m][32] = A[m][D] @ B[n][D]^T.
+(def hstu-qk-tile-causal-scalar ((a-mat int) (a-st i64) (b-mat int) (b-st i64)
+                                 (m i64) (n i64) (diag i64) (n-d i64) (c-mat int)) -> i64 !ffi
+  (qk-tile-loop a-mat (fx* a-st 4) b-mat (fx* b-st 4) m n diag n-d c-mat 0))
+
+;; C-ABI export: w2a_hstu_qk_tile_causal_scalar.
+(export-c "w2a_hstu_qk_tile_causal_scalar" hstu-qk-tile-causal-scalar
+  ((a-mat c-ptr) (a-st i64) (b-mat c-ptr) (b-st i64)
+   (m i32) (n i32) (diag i64) (n-d i64) (c-mat c-ptr)) -> i32)
+
+;; Adds w * V[j][0..n-d) into O[r][0..n-d).
+(def- axpy-f32-loop ((orow int) (vrow int) (w f64) (d i64) (n-d i64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (progn
+      (ffi-write-f32 orow (fx* d 4)
+                     (f32r (f64+ (ffi-read-f32 orow (fx* d 4))
+                                 (f32r (f64* w (ffi-read-f32 vrow (fx* d 4)))))))
+      (axpy-f32-loop orow vrow w (fx+ d 1) n-d))))
+
+;; Loops over j in [0, n) accumulating W[r][j] * V[j] into O[r].
+(def- wv-cols-loop ((wrow int) (v-mat int) (v-st-b i64) (orow int) (j i64) (n i64) (n-d i64)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (let ((w (ffi-read-f32 wrow (fx* j 4))))
+      (if (not (f64= w 0.0))
+        (axpy-f32-loop orow (ffi-ptr-add v-mat (fx* j v-st-b)) w 0 n-d)
+        0)
+      (wv-cols-loop wrow v-mat v-st-b orow (fx+ j 1) n n-d))))
+
+;; Loops over rows r in [0, m) for scalar WV accumulation.
+(def- wv-rows-loop ((w-mat int) (v-mat int) (o-mat int) (v-st-b i64) (o-st-b i64)
+                    (m i64) (n i64) (n-d i64) (zero-init i64) (r i64)) -> i64 !ffi
+  (if (fx>= r m)
+    0
+    (let ((orow (ffi-ptr-add o-mat (fx* r o-st-b))))
+      (if (not (fx= zero-init 0))
+        (ffi-memset orow 0 (fx* n-d 4))
+        0)
+      (wv-cols-loop (ffi-ptr-add w-mat (fx* r 128)) v-mat v-st-b orow 0 n n-d)
+      (wv-rows-loop w-mat v-mat o-mat v-st-b o-st-b m n n-d zero-init (fx+ r 1)))))
+
+;; Scalar O[m][D] (+)= W[m][n] @ V[n][D] with W stride 32.
+(def hstu-wv-tile-accum-scalar ((w-mat int) (v-mat int) (o-mat int) (v-st i64) (o-st i64)
+                                (m i64) (n i64) (n-d i64) (zero-init i64)) -> i64 !ffi
+  (wv-rows-loop w-mat v-mat o-mat (fx* v-st 4) (fx* o-st 4) m n n-d zero-init 0))
+
+;; C-ABI export: w2a_hstu_wv_tile_accum_scalar.
+(export-c "w2a_hstu_wv_tile_accum_scalar" hstu-wv-tile-accum-scalar
+  ((w-mat c-ptr) (v-mat c-ptr) (o-mat c-ptr) (v-st i64) (o-st i64)
+   (m i32) (n i32) (n-d i64) (zero-init i32)) -> i32)
+
+;; Copies column c of src[rows][32] into row c of dst[cols][32], zero-padding [rows, 32).
+(def- trans32-row-loop ((src int) (drow int) (c i64) (r i64) (rows i64)) -> i64 !ffi
+  (if (fx>= r rows)
+    (zero-f32-range drow rows 32)
+    (progn
+      (ffi-write-i32 drow (fx* r 4) (ffi-read-i32 src (fx* (fx+ (fx* r 32) c) 4)))
+      (trans32-row-loop src drow c (fx+ r 1) rows))))
+
+;; Transposes columns c in [0, cols) of a 32-stride f32 tile.
+(def- trans32-col-loop ((src int) (dst int) (rows i64) (cols i64) (c i64)) -> i64 !ffi
+  (if (fx>= c cols)
+    0
+    (progn
+      (trans32-row-loop src (ffi-ptr-add dst (fx* c 128)) c 0 rows)
+      (trans32-col-loop src dst rows cols (fx+ c 1)))))
+
+;; Scalar transpose of f32 tile src[rows][32] into dst[cols][32].
+(def hstu-transpose-tile32-scalar ((src int) (dst int) (rows i64) (cols i64)) -> i64 !ffi
+  (trans32-col-loop src dst rows cols 0))
+
+;; C-ABI export: w2a_hstu_transpose_tile32_scalar.
+(export-c "w2a_hstu_transpose_tile32_scalar" hstu-transpose-tile32-scalar
+  ((src c-ptr) (dst c-ptr) (rows i32) (cols i32)) -> i32)
+
+;; Forward scalar SiLU + bias epilogue for one row of SW_tile[r][0..bc).
+(def- fwd-sw-col-loop ((sw-row int) (bias int) (bbase i64) (dense i64)
+                      (scale f64) (nscale f64) (j i64) (jv i64) (bc i64)) -> i64 !ffi
+  (if (fx>= j jv)
+    (zero-f32-range sw-row jv bc)
+    (let* ((s0 (f32r (f64* (ffi-read-f32 sw-row (fx* j 4)) scale)))
+           (su (if (u64= bias 0)
+                 (f64->f32-bits s0)
+                 (let ((bidx (if (fx= dense 0) (fx- bbase j) (fx+ bbase j))))
+                   (f64->f32-bits (f32r (f64+ s0 (ffi-read-f32 bias (fx* bidx 4))))))))
+           (silu (f32-bits->f64 (silu-bits su))))
+      (ffi-write-f32 sw-row (fx* j 4) (f32r (f64* silu nscale)))
+      (fwd-sw-col-loop sw-row bias bbase dense scale nscale (fx+ j 1) jv bc))))
+
+;; Loops over rows r in [0, br) for forward scalar SiLU + bias epilogue.
+(def- fwd-sw-row-loop ((sw int) (bias int) (q0 i64) (k0 i64) (br i64) (bc i64) (max-s i64)
+                      (scale f64) (nscale f64) (causal i64) (dense i64) (r i64)) -> i64 !ffi
+  (if (fx>= r br)
+    0
+    (let* ((qi (fx+ q0 r))
+           (jv (if (fx= causal 0) bc (clamp-cols (fx+ (fx- qi k0) 1) bc)))
+           (bbase (if (fx= dense 0)
+                    (fx+ (fx- qi k0) (fx- max-s 1))
+                    (fx+ (fx* qi max-s) k0))))
+      (fwd-sw-col-loop (ffi-ptr-add sw (fx* r 128)) bias bbase dense scale nscale 0 jv bc)
+      (fwd-sw-row-loop sw bias q0 k0 br bc max-s scale nscale causal dense (fx+ r 1)))))
+
+;; Forward SiLU + scale + optional Toeplitz/dense bias + norm_scale on SW_tile[br][32].
+(def hstu-fwd-sw-scalar ((sw int) (bias int) (q0 i64) (k0 i64) (br i64) (bc i64) (max-s i64)
+                         (scale f64) (nscale f64) (causal i64) (dense i64)) -> i64 !ffi
+  (fwd-sw-row-loop sw bias q0 k0 br bc max-s scale nscale causal dense 0))
+
+;; C-ABI export: w2a_hstu_fwd_sw_scalar.
+(export-c "w2a_hstu_fwd_sw_scalar" hstu-fwd-sw-scalar
+  ((sw c-ptr) (bias c-ptr) (q0 i64) (k0 i64) (br i32) (bc i32) (max-s i64)
+   (scale f32) (nscale f32) (causal i32) (dense i32)) -> i32)
+
+;; Computes row offset of row i inside a dense d_bias region (mode 0 full, 1 causal tri, 2 square).
+(def- dense-row-off ((mode i64) (i i64) (lb i64) (max-s i64)) -> i64
+  (cond
+    ((fx= mode 1) (fx/ (fx* i (fx+ i 1)) 2))
+    ((fx= mode 2) (fx* i lb))
+    (t (fx* i max-s))))
+
+;; Backward scalar SiLU+grad+bias+dbias epilogue for one row of [S, dW] -> [W, dS, dbias].
+(def- bwd-sw-col-loop ((srow int) (dwrow int) (wrow int) (dsrow int) (bias int) (dbias int) (tmp2 int)
+                      (bbase i64) (dbbase i64) (row-mode i64) (scale f64) (nscale f64)
+                      (j i64) (jv i64) (bc i64)) -> i64 !ffi
+  (if (fx>= j jv)
+    (progn
+      (zero-f32-range wrow jv bc)
+      (zero-f32-range dsrow jv bc))
+    (let* ((s0 (f32r (f64* (ffi-read-f32 srow (fx* j 4)) scale)))
+           (su (if (u64= bias 0)
+                 (f64->f32-bits s0)
+                 (let ((bidx (if (fx< row-mode 0) (fx- bbase j) (fx+ bbase j))))
+                   (f64->f32-bits (f32r (f64+ s0 (ffi-read-f32 bias (fx* bidx 4))))))))
+           (st (silu-and-grad-store su tmp2))
+           (silu (ffi-read-f32 tmp2 0))
+           (dsilu (ffi-read-f32 tmp2 4))
+           (dw (ffi-read-f32 dwrow (fx* j 4)))
+           (ds-raw (f32r (f64* (f32r (f64* dw nscale)) dsilu))))
+      (ffi-write-f32 wrow (fx* j 4) (f32r (f64* silu nscale)))
+      (ffi-write-f32 dsrow (fx* j 4) (f32r (f64* ds-raw scale)))
+      (if (not (u64= dbias 0))
+        (if (fx< row-mode 0)
+          (let ((didx (fx* (fx- dbbase j) 4)))
+            (ffi-write-f32 dbias didx (f32r (f64+ (ffi-read-f32 dbias didx) ds-raw))))
+          (ffi-write-f32 dbias (fx* (fx+ dbbase j) 4) ds-raw))
+        st)
+      (bwd-sw-col-loop srow dwrow wrow dsrow bias dbias tmp2
+                       bbase dbbase row-mode scale nscale (fx+ j 1) jv bc))))
+
+;; Loops over rows r in [0, br) for backward scalar SiLU + grad + bias + dbias epilogue.
+(def- bwd-sw-row-loop ((s-mat int) (dw-mat int) (w-mat int) (ds-mat int) (bias int) (dbias int) (tmp2 int)
+                      (q0 i64) (k0 i64) (br i64) (bc i64) (lb i64) (max-s i64)
+                      (scale f64) (nscale f64) (causal i64) (row-mode i64) (r i64)) -> i64 !ffi
+  (if (fx>= r br)
+    0
+    (let* ((qi (fx+ q0 r))
+           (jv (if (fx= causal 0) bc (clamp-cols (fx+ (fx- qi k0) 1) bc)))
+           (off (fx* r 128))
+           (bbase (if (fx< row-mode 0)
+                    (fx+ (fx- qi k0) (fx- max-s 1))
+                    (fx+ (fx* qi max-s) k0)))
+           (dbbase (if (fx< row-mode 0)
+                     bbase
+                     (fx+ (dense-row-off row-mode qi lb max-s) k0))))
+      (bwd-sw-col-loop (ffi-ptr-add s-mat off) (ffi-ptr-add dw-mat off)
+                       (ffi-ptr-add w-mat off) (ffi-ptr-add ds-mat off)
+                       bias dbias tmp2 bbase dbbase row-mode scale nscale 0 jv bc)
+      (bwd-sw-row-loop s-mat dw-mat w-mat ds-mat bias dbias tmp2 q0 k0 br bc lb max-s
+                       scale nscale causal row-mode (fx+ r 1)))))
+
+;; Backward SiLU+grad + bias + dbias (row_mode < 0 Toeplitz, >= 0 dense) on [br][32].
+;; meta6 = [q0, k0, br, bc, lb, max_s, causal, row_mode] (8 x i64).
+(def hstu-bwd-sw-scalar ((s-mat int) (dw-mat int) (w-mat int) (ds-mat int)
+                         (bias int) (dbias int) (tmp2 int) (meta8 int)
+                         (scale f64) (nscale f64)) -> i64 !ffi
+  (let ((q0 (ffi-read-i64-fx meta8 0))
+        (k0 (ffi-read-i64-fx meta8 8))
+        (br (ffi-read-i64-fx meta8 16))
+        (bc (ffi-read-i64-fx meta8 24))
+        (lb (ffi-read-i64-fx meta8 32))
+        (max-s (ffi-read-i64-fx meta8 40))
+        (causal (ffi-read-i64-fx meta8 48))
+        (row-mode (ffi-read-i64-fx meta8 56)))
+    (bwd-sw-row-loop s-mat dw-mat w-mat ds-mat bias dbias tmp2 q0 k0 br bc lb max-s
+                     scale nscale causal row-mode 0)))
+
+;; C-ABI export: w2a_hstu_bwd_sw_scalar.
+(export-c "w2a_hstu_bwd_sw_scalar" hstu-bwd-sw-scalar
+  ((s-mat c-ptr) (dw-mat c-ptr) (w-mat c-ptr) (ds-mat c-ptr)
+   (bias c-ptr) (dbias c-ptr) (tmp2 c-ptr) (meta8 c-ptr)
+   (scale f32) (nscale f32)) -> i32)
+
+;; Checks signed positive u64 multiplication overflow (a >= 0, b >= 0) against INT64_MAX.
+(def- mul-ovf-pos ((a int) (b int)) -> i64
+  (let ((imax (u64-shr (u64- 0 1) 1)))
+    (cond
+      ((or (u64= a 0) (u64= b 0)) 0)
+      ((u64> b (u64-div imax a)) 1)
+      (t 0))))
+
+;; Checks signed non-negative u64 addition overflow against INT64_MAX.
+(def- add-ovf-nn ((a int) (b int)) -> i64
+  (let ((imax (u64-shr (u64- 0 1) 1)))
+    (if (u64> b (u64- imax a)) 1 0)))
+
+;; True iff two's-complement 64-bit value x is strictly negative (>= 2^63).
+(def- s64-neg ((x int)) -> bool
+  (u64>= x (u64-shl 1 63)))
+
+;; True iff two's-complement 64-bit value x is <= 0 (0 or >= 2^63).
+(def- s64-le0 ((x int)) -> bool
+  (or (u64= x 0) (u64>= x (u64-shl 1 63))))
+
+;; Checks whether finite double scale satisfies |scale| <= FLT_MAX without trapping.
+(def- scale-valid ((scale f64)) -> i64
+  (let* ((u (f64->bits scale))
+         (amask (u64-shr (u64- 0 1) 1))
+         (ax (u64-and u amask))
+         (fmax-bits (u64-or (u64-shl 1206910975 32) 3758096384)))
+    (if (u64> ax fmax-bits) 0 1)))
+
+;; Validates dense or Toeplitz bias dimensions (trap-free on any 64-bit input) and writes bias_numel to out2[1].
+(def- validate-bias ((q-dt int) (has-bias int) (bias-dt int) (bias-nel int)
+                     (n-b int) (n-h int) (max-s int) (bias-h int) (out2 int)) -> i64 !ffi
+  (cond
+    ((u64= has-bias 0)
+     (if (u64= bias-h 0)
+       (progn (ffi-write-u64 out2 8 0) 0)
+       14))
+    ((not (u64= bias-dt 0)) 3)
+    ((s64-neg bias-h)
+     (let ((neg-bh (u64- 0 bias-h)))
+       (cond
+         ((or (u64> neg-bh 4) (s64-le0 max-s) (s64-le0 n-b)) 8)
+         ((not (u64= q-dt 0)) 9)
+         (t
+          (let* ((code (u64- neg-bh 1))
+                 (bb (if (u64= (u64-and code 2) 0) 1 n-b))
+                 (hb (if (u64= (u64-and code 1) 0) 1 n-h)))
+            (if (or (fx= (mul-ovf-pos max-s max-s) 1)
+                    (fx= (mul-ovf-pos bb hb) 1)
+                    (fx= (mul-ovf-pos (u64* bb hb) (u64* max-s max-s)) 1))
+              10
+              (let ((n (u64* (u64* bb hb) (u64* max-s max-s))))
+                (if (u64= bias-nel n)
+                  (progn (ffi-write-u64 out2 8 n) 0)
+                  11))))))))
+    (t
+     (if (or (and (not (u64= bias-h 1)) (not (u64= bias-h n-h))) (s64-le0 max-s))
+       12
+       (let ((imax (u64-shr (u64- 0 1) 1)))
+         (if (or (u64> max-s (u64-div imax 2))
+                 (fx= (mul-ovf-pos bias-h (u64- (u64* max-s 2) 1)) 1))
+           13
+           (let ((n (u64* bias-h (u64- (u64* max-s 2) 1))))
+             (if (u64= bias-nel n)
+               (progn (ffi-write-u64 out2 8 n) 0)
+               15))))))))
+
+;; Validates HSTU shapes, dtypes, scale, and bias metadata from cfg22[0..22) (trap-free on INT64_MAX/MIN).
+(def hstu-validate-dims ((cfg int) (scale f64) (out2 int)) -> i64 !ffi
+  (let ((q-dt (ffi-read-u64 cfg 0))
+        (k-dt (ffi-read-u64 cfg 8))
+        (v-dt (ffi-read-u64 cfg 16))
+        (has-do (ffi-read-u64 cfg 24))
+        (do-dt (ffi-read-u64 cfg 32))
+        (offs-dt (ffi-read-u64 cfg 40))
+        (has-bias (ffi-read-u64 cfg 48))
+        (bias-dt (ffi-read-u64 cfg 56))
+        (q-nel (ffi-read-u64 cfg 64))
+        (k-nel (ffi-read-u64 cfg 72))
+        (v-nel (ffi-read-u64 cfg 80))
+        (do-nel (ffi-read-u64 cfg 88))
+        (offs-nel (ffi-read-u64 cfg 96))
+        (bias-nel (ffi-read-u64 cfg 104))
+        (n-b (ffi-read-u64 cfg 112))
+        (total-l (ffi-read-u64 cfg 120))
+        (n-h (ffi-read-u64 cfg 128))
+        (n-d (ffi-read-u64 cfg 136))
+        (max-s (ffi-read-u64 cfg 144))
+        (bias-h (ffi-read-u64 cfg 152))
+        (norm-mode (ffi-read-u64 cfg 160))
+        (causal (ffi-read-u64 cfg 168)))
+    (cond
+      ((or (and (not (u64= q-dt 0)) (not (u64= q-dt 8)))
+           (not (u64= k-dt q-dt)) (not (u64= v-dt q-dt))
+           (and (not (u64= has-do 0)) (not (u64= do-dt q-dt)))) 1)
+      ((and (not (u64= offs-dt 4)) (not (u64= offs-dt 2))) 2)
+      ((and (not (u64= has-bias 0)) (not (u64= bias-dt 0))) 3)
+      ((or (s64-neg n-b) (s64-neg total-l) (s64-le0 n-h) (s64-le0 n-d) (s64-neg max-s)
+           (u64> norm-mode 2) (u64> causal 1)
+           (fx= (scale-valid scale) 0)) 4)
+      ((and (u64= norm-mode 0) (s64-le0 max-s)) 5)
+      ((or (fx= (mul-ovf-pos n-h n-d) 1)
+           (and (not (u64= total-l 0)) (fx= (mul-ovf-pos total-l (u64* n-h n-d)) 1))) 6)
+      (t
+       (let ((nqkv (u64* total-l (u64* n-h n-d))))
+         (cond
+           ((or (not (u64= q-nel nqkv)) (not (u64= k-nel nqkv)) (not (u64= v-nel nqkv))
+                (and (not (u64= has-do 0)) (not (u64= do-nel nqkv)))) 7)
+           ((or (s64-le0 offs-nel) (not (u64= (u64- offs-nel 1) n-b))) 16)
+           (t
+            (ffi-write-u64 out2 0 nqkv)
+            (validate-bias q-dt has-bias bias-dt bias-nel n-b n-h max-s bias-h out2))))))))
+
+;; C-ABI export: w2a_hstu_validate_dims.
+(export-c "w2a_hstu_validate_dims" hstu-validate-dims
+  ((cfg c-ptr) (scale f64) (out2 c-ptr)) -> i32)
+
+;; Copies raw offsets (i64 or i32) into off_arr[0..n) without fixnum range traps.
+(def- copy-offs-loop ((src int) (is64 i64) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (if (not (fx= is64 0))
+        (ffi-write-u64 dst (fx* i 8) (ffi-read-u64 src (fx* i 8)))
+        (ffi-write-i64 dst (fx* i 8) (ffi-read-i32 src (fx* i 4))))
+      (copy-offs-loop src is64 dst (fx+ i 1) n))))
+
+;; Validates monotonicity, bounds, and max_S on off_arr[0..n-b] (trap-free on any 64-bit entry).
+(def- check-offs-loop ((off int) (n-b i64) (total-l i64) (max-s i64)
+                       (has-bias i64) (causal i64) (b i64) (pairs f64) (out-pairs int)) -> i64 !ffi
+  (if (fx>= b n-b)
+    (progn (ffi-write-f64 out-pairs 0 pairs) 0)
+    (let* ((s0 (ffi-read-u64 off (fx* b 8)))
+           (s1 (ffi-read-u64 off (fx* (fx+ b 1) 8))))
+      (cond
+        ((or (s64-neg s0) (s64-neg s1) (u64< s1 s0) (u64> s1 total-l)) 18)
+        ((and (not (fx= has-bias 0)) (u64> (u64- s1 s0) max-s)) 19)
+        ((fx= causal 0)
+         (let ((lb (f64 (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                             (ffi-read-i64-fx off (fx* b 8))))))
+           (check-offs-loop off n-b total-l max-s has-bias causal (fx+ b 1)
+                            (f64+ pairs (f64* lb lb)) out-pairs)))
+        (t
+         (let ((lb (f64 (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                             (ffi-read-i64-fx off (fx* b 8))))))
+           (check-offs-loop off n-b total-l max-s has-bias causal (fx+ b 1)
+                            (f64+ pairs (f64* 0.5 (f64* lb (f64+ lb 1.0)))) out-pairs)))))))
+
+;; Loads and validates seq_offsets into off_arr[0..n-b+1) and writes total_pairs to out_pairs.
+(def hstu-validate-offsets ((offs-p int) (offs-i64 i64) (n-b i64) (total-l i64)
+                            (max-s i64) (has-bias i64) (causal i64)
+                            (off-arr int) (out-pairs int)) -> i64 !ffi
+  (copy-offs-loop offs-p offs-i64 off-arr 0 (fx+ n-b 1))
+  (if (or (not (u64= (ffi-read-u64 off-arr 0) 0))
+          (not (u64= (ffi-read-u64 off-arr (fx* n-b 8)) total-l)))
+    17
+    (check-offs-loop off-arr n-b total-l max-s has-bias causal 0 0.0 out-pairs)))
+
+;; C-ABI export: w2a_hstu_validate_offsets.
+(export-c "w2a_hstu_validate_offsets" hstu-validate-offsets
+  ((offs-p c-ptr) (offs-i64 i32) (n-b i64) (total-l i64)
+   (max-s i64) (has-bias i32) (causal i32) (off-arr c-ptr) (out-pairs c-ptr)) -> i32)
+
+;; Counts live sequences (L_b > 0) and query-tile tasks across [0, n-b).
+(def- count-fwd-tasks-loop ((off int) (n-b i64) (n-h i64) (b i64) (nlive i64) (nq i64) (out2 int)) -> i64 !ffi
+  (if (fx>= b n-b)
+    (progn
+      (ffi-write-i64 out2 0 nlive)
+      (ffi-write-i64 out2 8 nq)
+      0)
+    (let ((lb (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                   (ffi-read-i64-fx off (fx* b 8)))))
+      (if (fx<= lb 0)
+        (count-fwd-tasks-loop off n-b n-h (fx+ b 1) nlive nq out2)
+        (count-fwd-tasks-loop off n-b n-h (fx+ b 1) (fx+ nlive 1)
+                              (fx+ nq (fx* (fx+ (fx/ (fx- lb 1) 32) 1) n-h)) out2)))))
+
+;; Counts live sequences and query-tile tasks, writing [n_live_b, n_q_tasks] to out2.
+(def hstu-count-fwd-tasks ((off-arr int) (n-b i64) (n-h i64) (out2 int)) -> i64 !ffi
+  (count-fwd-tasks-loop off-arr n-b n-h 0 0 0 out2))
+
+;; C-ABI export: w2a_hstu_count_fwd_tasks.
+(export-c "w2a_hstu_count_fwd_tasks" hstu-count-fwd-tasks
+  ((off-arr c-ptr) (n-b i64) (n-h i64) (out2 c-ptr)) -> i32)
+
+;; Returns 1 if RtHstuFwdTask at idx a comes strictly after b in descending LPT order.
+(def- fwd-task-worse ((tasks int) (a i64) (b i64)) -> i64 !ffi
+  (let* ((oa (fx* a 32))
+         (ob (fx* b 32))
+         (wa (ffi-read-i64-fx tasks (fx+ oa 24)))
+         (wb (ffi-read-i64-fx tasks (fx+ ob 24))))
+    (if (not (fx= wa wb))
+      (if (fx< wa wb) 1 0)
+      (let ((ba (ffi-read-i64-fx tasks oa))
+            (bb (ffi-read-i64-fx tasks ob)))
+        (if (not (fx= ba bb))
+          (if (fx> ba bb) 1 0)
+          (let ((ha (ffi-read-i64-fx tasks (fx+ oa 8)))
+                (hb (ffi-read-i64-fx tasks (fx+ ob 8))))
+            (cond
+              ((not (fx= ha hb)) (if (fx> ha hb) 1 0))
+              ((fx< (ffi-read-i64-fx tasks (fx+ oa 16))
+                    (ffi-read-i64-fx tasks (fx+ ob 16)))
+               1)
+              (t 0))))))))
+
+;; Swaps two 32-byte RtHstuFwdTask entries at indices i and j.
+(def- fwd-task-swap ((tasks int) (i i64) (j i64)) -> i64 !ffi
+  (let* ((oi (fx* i 32)) (oj (fx* j 32))
+         (b0 (ffi-read-i64-fx tasks oi))          (b1 (ffi-read-i64-fx tasks oj))
+         (h0 (ffi-read-i64-fx tasks (fx+ oi 8)))  (h1 (ffi-read-i64-fx tasks (fx+ oj 8)))
+         (q0 (ffi-read-i64-fx tasks (fx+ oi 16))) (q1 (ffi-read-i64-fx tasks (fx+ oj 16)))
+         (w0 (ffi-read-i64-fx tasks (fx+ oi 24))) (w1 (ffi-read-i64-fx tasks (fx+ oj 24))))
+    (ffi-write-i64 tasks oi b1)          (ffi-write-i64 tasks oj b0)
+    (ffi-write-i64 tasks (fx+ oi 8) h1)  (ffi-write-i64 tasks (fx+ oj 8) h0)
+    (ffi-write-i64 tasks (fx+ oi 16) q1) (ffi-write-i64 tasks (fx+ oj 16) q0)
+    (ffi-write-i64 tasks (fx+ oi 24) w1) (ffi-write-i64 tasks (fx+ oj 24) w0)
+    0))
+
+;; Sifts down index root in min-heap of worst RtHstuFwdTask elements over [0, n).
+(def- fwd-task-sift ((tasks int) (root i64) (n i64)) -> i64 !ffi
+  (let ((left (fx+ (fx* root 2) 1)))
+    (if (fx>= left n)
+      0
+      (let* ((right (fx+ left 1))
+             (best (if (and (fx< right n) (fx= (fwd-task-worse tasks right left) 1)) right left)))
+        (if (fx= (fwd-task-worse tasks best root) 1)
+          (progn
+            (fwd-task-swap tasks root best)
+            (fwd-task-sift tasks best n))
+          0)))))
+
+;; Builds min-heap bottom-up for RtHstuFwdTask heapsort.
+(def- fwd-task-heapify ((tasks int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx< i 0)
+    0
+    (progn
+      (fwd-task-sift tasks i n)
+      (fwd-task-heapify tasks (fx- i 1) n))))
+
+;; Extracts min elements to end so RtHstuFwdTask[0..n) is sorted descending by work.
+(def- fwd-task-extract ((tasks int) (end i64)) -> i64 !ffi
+  (if (fx<= end 0)
+    0
+    (progn
+      (fwd-task-swap tasks 0 end)
+      (fwd-task-sift tasks 0 end)
+      (fwd-task-extract tasks (fx- end 1)))))
+
+;; Populates q-tile tasks for one (b, h) pair.
+(def- fill-qtasks-q0 ((tasks int) (b i64) (h i64) (lb i64) (causal i64) (q0 i64) (ti i64)) -> i64 !ffi
+  (if (fx>= q0 lb)
+    ti
+    (let* ((qend (if (fx< (fx+ q0 32) lb) (fx+ q0 32) lb))
+           (o (fx* ti 32)))
+      (ffi-write-i64 tasks o b)
+      (ffi-write-i64 tasks (fx+ o 8) h)
+      (ffi-write-i64 tasks (fx+ o 16) q0)
+      (ffi-write-i64 tasks (fx+ o 24) (if (fx= causal 0) lb qend))
+      (fill-qtasks-q0 tasks b h lb causal (fx+ q0 32) (fx+ ti 1)))))
+
+;; Populates tasks across heads h in [0, n-h) for one live sequence b.
+(def- fill-tasks-h ((tasks int) (b i64) (lb i64) (n-h i64) (causal i64) (use-bh i64) (h i64) (ti i64)) -> i64 !ffi
+  (cond
+    ((fx>= h n-h) ti)
+    ((not (fx= use-bh 0))
+     (let ((o (fx* ti 32)))
+       (ffi-write-i64 tasks o b)
+       (ffi-write-i64 tasks (fx+ o 8) h)
+       (ffi-write-i64 tasks (fx+ o 16) -1)
+       (ffi-write-i64 tasks (fx+ o 24) lb)
+       (fill-tasks-h tasks b lb n-h causal use-bh (fx+ h 1) (fx+ ti 1))))
+    (t
+     (fill-tasks-h tasks b lb n-h causal use-bh (fx+ h 1)
+                   (fill-qtasks-q0 tasks b h lb causal 0 ti)))))
+
+;; Populates tasks across batches b in [0, n-b).
+(def- fill-tasks-b ((off int) (tasks int) (n-b i64) (n-h i64) (causal i64) (use-bh i64) (b i64) (ti i64)) -> i64 !ffi
+  (if (fx>= b n-b)
+    ti
+    (let ((lb (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                   (ffi-read-i64-fx off (fx* b 8)))))
+      (if (fx<= lb 0)
+        (fill-tasks-b off tasks n-b n-h causal use-bh (fx+ b 1) ti)
+        (fill-tasks-b off tasks n-b n-h causal use-bh (fx+ b 1)
+                      (fill-tasks-h tasks b lb n-h causal use-bh 0 ti))))))
+
+;; Builds and descending-LPT heapsorts RtHstuFwdTask[0..n_tasks) when n_tasks <= 32768.
+(def hstu-build-sort-fwd-tasks ((off-arr int) (n-b i64) (n-h i64) (causal i64)
+                                (use-bh i64) (tasks int) (n-tasks i64)) -> i64 !ffi
+  (let ((ti (fill-tasks-b off-arr tasks n-b n-h causal use-bh 0 0)))
+    (if (and (fx> n-tasks 1) (fx<= n-tasks 32768))
+      (progn
+        (fwd-task-heapify tasks (fx- (fx/ n-tasks 2) 1) n-tasks)
+        (fwd-task-extract tasks (fx- n-tasks 1)))
+      0)
+    ti))
+
+;; C-ABI export: w2a_hstu_build_sort_fwd_tasks.
+(export-c "w2a_hstu_build_sort_fwd_tasks" hstu-build-sort-fwd-tasks
+  ((off-arr c-ptr) (n-b i64) (n-h i64) (causal i32) (use-bh i32) (tasks c-ptr) (n-tasks i64)) -> i64)
+
+;; Returns 1 if RtHstuBwdOrder a comes after b in descending work (tie-break ascending bh).
+(def- bwd-ord-worse ((ord int) (a i64) (b i64)) -> i64 !ffi
+  (let* ((oa (fx* a 16))
+         (ob (fx* b 16))
+         (wa (ffi-read-i64-fx ord (fx+ oa 8)))
+         (wb (ffi-read-i64-fx ord (fx+ ob 8))))
+    (cond
+      ((not (fx= wa wb)) (if (fx< wa wb) 1 0))
+      ((fx> (ffi-read-i64-fx ord oa) (ffi-read-i64-fx ord ob)) 1)
+      (t 0))))
+
+;; Swaps two 16-byte RtHstuBwdOrder entries at indices i and j.
+(def- bwd-ord-swap ((ord int) (i i64) (j i64)) -> i64 !ffi
+  (let* ((oi (fx* i 16)) (oj (fx* j 16))
+         (a0 (ffi-read-i64-fx ord oi))         (a1 (ffi-read-i64-fx ord oj))
+         (w0 (ffi-read-i64-fx ord (fx+ oi 8))) (w1 (ffi-read-i64-fx ord (fx+ oj 8))))
+    (ffi-write-i64 ord oi a1)         (ffi-write-i64 ord oj a0)
+    (ffi-write-i64 ord (fx+ oi 8) w1) (ffi-write-i64 ord (fx+ oj 8) w0)
+    0))
+
+;; Sifts down root in min-heap of worst RtHstuBwdOrder elements over [0, n).
+(def- bwd-ord-sift ((ord int) (root i64) (n i64)) -> i64 !ffi
+  (let ((left (fx+ (fx* root 2) 1)))
+    (if (fx>= left n)
+      0
+      (let* ((right (fx+ left 1))
+             (best (if (and (fx< right n) (fx= (bwd-ord-worse ord right left) 1)) right left)))
+        (if (fx= (bwd-ord-worse ord best root) 1)
+          (progn
+            (bwd-ord-swap ord root best)
+            (bwd-ord-sift ord best n))
+          0)))))
+
+;; Builds min-heap bottom-up for RtHstuBwdOrder heapsort.
+(def- bwd-ord-heapify ((ord int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx< i 0)
+    0
+    (progn
+      (bwd-ord-sift ord i n)
+      (bwd-ord-heapify ord (fx- i 1) n))))
+
+;; Extracts min elements to end so RtHstuBwdOrder[0..n) is sorted descending by work.
+(def- bwd-ord-extract ((ord int) (end i64)) -> i64 !ffi
+  (if (fx<= end 0)
+    0
+    (progn
+      (bwd-ord-swap ord 0 end)
+      (bwd-ord-sift ord 0 end)
+      (bwd-ord-extract ord (fx- end 1)))))
+
+;; Populates RtHstuBwdOrder entries for wave [w0, w0 + nbh).
+(def- fill-bwd-ord ((off int) (live-b int) (w0 i64) (n-h i64) (ord int) (i i64) (nbh i64)) -> i64 !ffi
+  (if (fx>= i nbh)
+    0
+    (let* ((bh (fx+ w0 i))
+           (b (ffi-read-i64-fx live-b (fx* (fx/ bh n-h) 8)))
+           (lb (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                    (ffi-read-i64-fx off (fx* b 8))))
+           (o (fx* i 16)))
+      (ffi-write-i64 ord o bh)
+      (ffi-write-i64 ord (fx+ o 8) lb)
+      (fill-bwd-ord off live-b w0 n-h ord (fx+ i 1) nbh))))
+
+;; Builds and descending-LPT heapsorts RtHstuBwdOrder[0..nbh) for a dense backward wave.
+(def hstu-build-sort-bwd-order ((off-arr int) (live-b int) (w0 i64) (nbh i64) (n-h i64) (ord int)) -> i64 !ffi
+  (fill-bwd-ord off-arr live-b w0 n-h ord 0 nbh)
+  (if (fx> nbh 1)
+    (progn
+      (bwd-ord-heapify ord (fx- (fx/ nbh 2) 1) nbh)
+      (bwd-ord-extract ord (fx- nbh 1)))
+    0))
+
+;; C-ABI export: w2a_hstu_build_sort_bwd_order.
+(export-c "w2a_hstu_build_sort_bwd_order" hstu-build-sort-bwd-order
+  ((off-arr c-ptr) (live-b c-ptr) (w0 i64) (nbh i64) (n-h i64) (ord c-ptr)) -> i32)
+
+;; Computes compact region length for sequence length lb (causal triangle or full square).
+(def- dense-region-len ((lb i64) (causal i64)) -> i64
+  (if (fx= causal 0) (fx* lb lb) (fx/ (fx* lb (fx+ lb 1)) 2)))
+
+;; Collects live batch indices (L_b > 0) into live_b[0..n_live).
+(def- collect-live-b ((off int) (n-b i64) (live-b int) (b i64) (li i64)) -> i64 !ffi
+  (if (fx>= b n-b)
+    li
+    (let ((lb (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                   (ffi-read-i64-fx off (fx* b 8)))))
+      (if (fx<= lb 0)
+        (collect-live-b off n-b live-b (fx+ b 1) li)
+        (progn
+          (ffi-write-i64 live-b (fx* li 8) b)
+          (collect-live-b off n-b live-b (fx+ b 1) (fx+ li 1)))))))
+
+;; Builds prefix sum seq_off[0..n_live+1) with overflow checks, writing max_rl to out_max_rl.
+(def- build-seq-off ((off int) (live-b int) (seq-off int) (n-live i64) (n-h i64) (causal i64)
+                     (li i64) (cur i64) (max-rl i64) (out-max-rl int)) -> i64 !ffi
+  (if (fx>= li n-live)
+    (progn (ffi-write-i64 out-max-rl 0 max-rl) 0)
+    (let* ((b (ffi-read-i64-fx live-b (fx* li 8)))
+           (lb (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                    (ffi-read-i64-fx off (fx* b 8))))
+           (rl (dense-region-len lb causal)))
+      (if (fx= (mul-ovf-pos rl n-h) 1)
+        1
+        (let ((hrl (fx* rl n-h)))
+          (if (fx= (add-ovf-nn cur hrl) 1)
+            1
+            (let ((nxt (fx+ cur hrl))
+                  (nmax (if (fx> rl max-rl) rl max-rl)))
+              (ffi-write-i64 seq-off (fx* (fx+ li 1) 8) nxt)
+              (build-seq-off off live-b seq-off n-live n-h causal (fx+ li 1) nxt nmax out-max-rl))))))))
+
+;; Populates live_b and optional seq_off prefix sums for dense backward; returns 0 OK, 1 overflow.
+(def hstu-dense-bwd-setup ((off-arr int) (n-b i64) (n-h i64) (causal i64) (need-scratch i64)
+                           (live-b int) (seq-off int) (out-max-rl int)) -> i64 !ffi
+  (let ((nlive (collect-live-b off-arr n-b live-b 0 0)))
+    (if (fx= need-scratch 0)
+      0
+      (progn
+        (ffi-write-i64 seq-off 0 0)
+        (build-seq-off off-arr live-b seq-off nlive n-h causal 0 0 0 out-max-rl)))))
+
+;; C-ABI export: w2a_hstu_dense_bwd_setup.
+(export-c "w2a_hstu_dense_bwd_setup" hstu-dense-bwd-setup
+  ((off-arr c-ptr) (n-b i64) (n-h i64) (causal i32) (need-scratch i32)
+   (live-b c-ptr) (seq-off c-ptr) (out-max-rl c-ptr)) -> i32)
+
+;; Adds src[0..n) into dst[0..n) elementwise in f32.
+(def- add-f32-loop ((dst int) (src int) (j i64) (n i64)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (progn
+      (ffi-write-f32 dst (fx* j 4)
+                     (f32r (f64+ (ffi-read-f32 dst (fx* j 4))
+                                 (ffi-read-f32 src (fx* j 4)))))
+      (add-f32-loop dst src (fx+ j 1) n))))
+
+;; Reduces rows i in [i0, i1) of one pair into its dense d_bias slice.
+(def- reduce-rows-inner ((slice int) (pair-src int) (row-mode i64) (lb i64) (max-s i64)
+                         (causal i64) (i i64) (i1 i64)) -> i64 !ffi
+  (if (fx>= i i1)
+    0
+    (let ((jlim (if (fx= causal 0) lb (fx+ i 1))))
+      (add-f32-loop (ffi-ptr-add slice (fx* (fx* i max-s) 4))
+                    (ffi-ptr-add pair-src (fx* (dense-row-off row-mode i lb max-s) 4))
+                    0 jlim)
+      (reduce-rows-inner slice pair-src row-mode lb max-s causal (fx+ i 1) i1))))
+
+;; Walks strided row tiles starting at i0 across [first_row, L_b).
+(def- reduce-tiles-loop ((slice int) (pair-src int) (row-mode i64) (lb i64) (max-s i64)
+                         (causal i64) (i0 i64) (rcnt i64) (rstr i64)) -> i64 !ffi
+  (if (fx>= i0 lb)
+    0
+    (let ((i1 (if (fx< (fx+ i0 rcnt) lb) (fx+ i0 rcnt) lb)))
+      (reduce-rows-inner slice pair-src row-mode lb max-s causal i0 i1)
+      (reduce-tiles-loop slice pair-src row-mode lb max-s causal (fx+ i0 rstr) rcnt rstr))))
+
+;; Walks all pairs bh in [bh_begin, bh_end) reducing one row stripe on non-AVX-512 builds.
+(def- reduce-pairs-loop ((dbias int) (pair-src int) (live-b int) (off int)
+                         (n-h i64) (max-s i64) (bb i64) (hb i64) (causal i64)
+                         (bh i64) (bh-end i64) (first-row i64) (rcnt i64) (rstr i64)) -> i64 !ffi
+  (if (fx>= bh bh-end)
+    0
+    (let* ((b (ffi-read-i64-fx live-b (fx* (fx/ bh n-h) 8)))
+           (lb (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                    (ffi-read-i64-fx off (fx* b 8))))
+           (rl (dense-region-len lb causal)))
+      (if (fx< first-row lb)
+        (let* ((h (fx- bh (fx* (fx/ bh n-h) n-h)))
+               (si (fx+ (fx* (if (fx= bb 1) 0 b) hb) (if (fx= hb 1) 0 h)))
+               (slice (ffi-ptr-add dbias (fx* (fx* si (fx* max-s max-s)) 4))))
+          (reduce-tiles-loop slice pair-src (if (fx= causal 0) 2 1) lb max-s causal first-row rcnt rstr))
+        0)
+      (reduce-pairs-loop dbias (ffi-ptr-add pair-src (fx* rl 4)) live-b off
+                         n-h max-s bb hb causal (fx+ bh 1) bh-end first-row rcnt rstr))))
+
+;; Reduces one row stripe of compact dense d_bias scratch into dbias on non-AVX-512 builds.
+(def hstu-dense-reduce-stripe-scalar ((dbias int) (scratch int) (live-b int) (off-arr int)
+                                      (n-h i64) (max-s i64) (bb i64) (hb i64) (causal i64)
+                                      (bh-begin i64) (bh-end i64) (first-row i64)
+                                      (rcnt i64) (rstr i64)) -> i64 !ffi
+  (reduce-pairs-loop dbias scratch live-b off-arr n-h max-s bb hb causal bh-begin bh-end first-row rcnt rstr))
+
+;; C-ABI export: w2a_hstu_dense_reduce_stripe_scalar.
+(export-c "w2a_hstu_dense_reduce_stripe_scalar" hstu-dense-reduce-stripe-scalar
+  ((dbias c-ptr) (scratch c-ptr) (live-b c-ptr) (off-arr c-ptr)
+   (n-h i64) (max-s i64) (bb i64) (hb i64) (causal i32)
+   (bh-begin i64) (bh-end i64) (first-row i64) (rcnt i64) (rstr i64)) -> i32)
+
+;; Reduces n_chunks partial d_rel_bias buffers in-order into d_rel_bias[0..bnel).
+(def- reduce-dbias-chunks-loop ((dst int) (chunks int) (bnel i64) (ch i64) (nch i64)) -> i64 !ffi
+  (if (fx>= ch nch)
+    0
+    (progn
+      (add-f32-loop dst (ffi-ptr-add chunks (fx* (fx* ch bnel) 4)) 0 bnel)
+      (reduce-dbias-chunks-loop dst chunks bnel (fx+ ch 1) nch))))
+
+;; Deterministic in-order reduction of partial d_rel_bias chunks.
+(def hstu-reduce-dbias-chunks ((dst int) (chunks int) (bnel i64) (nch i64)) -> i64 !ffi
+  (reduce-dbias-chunks-loop dst chunks bnel 0 nch))
+
+;; C-ABI export: w2a_hstu_reduce_dbias_chunks.
+(export-c "w2a_hstu_reduce_dbias_chunks" hstu-reduce-dbias-chunks
+  ((dst c-ptr) (chunks c-ptr) (bnel i64) (nch i64)) -> i32)
+
+;; Computes compact scratch offset for live pair p in [0, n_live * H].
+(def- dense-pair-off ((off int) (live-b int) (seq-off int) (n-live i64) (n-h i64) (causal i64) (p i64)) -> i64 !ffi
+  (let ((li (fx/ p n-h)))
+    (if (fx>= li n-live)
+      (ffi-read-i64-fx seq-off (fx* n-live 8))
+      (let* ((b (ffi-read-i64-fx live-b (fx* li 8)))
+             (lb (fx- (ffi-read-i64-fx off (fx* (fx+ b 1) 8))
+                      (ffi-read-i64-fx off (fx* b 8))))
+             (rl (dense-region-len lb causal))
+             (h (fx- p (fx* li n-h))))
+        (fx+ (ffi-read-i64-fx seq-off (fx* li 8)) (fx* h rl))))))
+
+;; Advances greedy dense backward wave end w1 while wave floats <= budget.
+(def- dense-wave-step ((off int) (live-b int) (seq-off int) (n-live i64) (n-pairs i64)
+                       (n-h i64) (causal i64) (budget i64) (base i64) (w1 i64)) -> i64 !ffi
+  (if (fx>= w1 n-pairs)
+    w1
+    (let ((nxt (fx- (dense-pair-off off live-b seq-off n-live n-h causal (fx+ w1 1)) base)))
+      (if (fx<= nxt budget)
+        (dense-wave-step off live-b seq-off n-live n-pairs n-h causal budget base (fx+ w1 1))
+        w1))))
+
+;; Computes next wave end w1 > w0 for dense backward scratch reduction (returns n_pairs if !need_scratch).
+(def hstu-dense-next-wave ((off int) (live-b int) (seq-off int) (n-live i64) (n-pairs i64)
+                           (n-h i64) (causal i64) (need-scratch i64) (budget i64) (w0 i64)) -> i64 !ffi
+  (if (fx= need-scratch 0)
+    n-pairs
+    (let ((base (dense-pair-off off live-b seq-off n-live n-h causal w0)))
+      (dense-wave-step off live-b seq-off n-live n-pairs n-h causal budget base (fx+ w0 1)))))
+
+;; C-ABI export: w2a_hstu_dense_next_wave.
+(export-c "w2a_hstu_dense_next_wave" hstu-dense-next-wave
+  ((off c-ptr) (live-b c-ptr) (seq-off c-ptr) (n-live i64) (n-pairs i64)
+   (n-h i64) (causal i32) (need-scratch i32) (budget i64) (w0 i64)) -> i64)
+
+;; Loops over j in [j0, j1) accumulating W[r][j] * V[j] into O[r].
+(def- wv-range-cols ((wrow int) (v-mat int) (v-st-b i64) (orow int) (j i64) (j1 i64) (n-d i64)) -> i64 !ffi
+  (if (fx>= j j1)
+    0
+    (let ((w (ffi-read-f32 wrow (fx* j 4))))
+      (if (not (f64= w 0.0))
+        (axpy-f32-loop orow (ffi-ptr-add v-mat (fx* j v-st-b)) w 0 n-d)
+        0)
+      (wv-range-cols wrow v-mat v-st-b orow (fx+ j 1) j1 n-d))))
+
+;; Causal q-side WV row accumulation on non-AVX-512 builds: row r uses only j in [0, clamp(diag + r, 0, n)).
+(def- wv-causal-rows-loop ((w-mat int) (v-mat int) (o-mat int) (v-st-b i64) (o-st-b i64)
+                           (m i64) (n i64) (diag i64) (n-d i64) (zi i64) (r i64)) -> i64 !ffi
+  (if (fx>= r m)
+    0
+    (let ((orow (ffi-ptr-add o-mat (fx* r o-st-b)))
+          (jr (clamp-cols (fx+ diag r) n)))
+      (if (not (fx= zi 0)) (ffi-memset orow 0 (fx* n-d 4)) 0)
+      (wv-range-cols (ffi-ptr-add w-mat (fx* r 128)) v-mat v-st-b orow 0 jr n-d)
+      (wv-causal-rows-loop w-mat v-mat o-mat v-st-b o-st-b m n diag n-d zi (fx+ r 1)))))
+
+;; Scalar causal q-side WV accumulation (never multiplies masked future V rows).
+(def hstu-wv-causal-rows-scalar ((w-mat int) (v-mat int) (o-mat int) (v-st i64) (o-st i64)
+                                 (m i64) (n i64) (diag i64) (n-d i64) (zi i64)) -> i64 !ffi
+  (wv-causal-rows-loop w-mat v-mat o-mat (fx* v-st 4) (fx* o-st 4) m n diag n-d zi 0))
+
+;; C-ABI export: w2a_hstu_wv_causal_rows_scalar.
+(export-c "w2a_hstu_wv_causal_rows_scalar" hstu-wv-causal-rows-scalar
+  ((w-mat c-ptr) (v-mat c-ptr) (o-mat c-ptr) (v-st i64) (o-st i64)
+   (m i32) (n i32) (diag i64) (n-d i64) (zi i32)) -> i32)
+
+;; Causal key-side WV accumulation on non-AVX-512 builds: key c uses only j in [clamp(off + c, 0, n), n).
+(def- wv-causal-keys-loop ((w-mat int) (v-mat int) (o-mat int) (v-st-b i64) (o-st-b i64)
+                           (m i64) (n i64) (off i64) (n-d i64) (c i64)) -> i64 !ffi
+  (if (fx>= c m)
+    0
+    (let ((lo (clamp-cols (fx+ off c) n)))
+      (wv-range-cols (ffi-ptr-add w-mat (fx* c 128)) v-mat v-st-b
+                     (ffi-ptr-add o-mat (fx* c o-st-b)) lo n n-d)
+      (wv-causal-keys-loop w-mat v-mat o-mat v-st-b o-st-b m n off n-d (fx+ c 1)))))
+
+;; Scalar causal key-side WV accumulation (never multiplies masked earlier Q/dO rows).
+(def hstu-wv-causal-keys-scalar ((w-mat int) (v-mat int) (o-mat int) (v-st i64) (o-st i64)
+                                 (m i64) (n i64) (off i64) (n-d i64)) -> i64 !ffi
+  (wv-causal-keys-loop w-mat v-mat o-mat (fx* v-st 4) (fx* o-st 4) m n off n-d 0))
+
+;; C-ABI export: w2a_hstu_wv_causal_keys_scalar.
+(export-c "w2a_hstu_wv_causal_keys_scalar" hstu-wv-causal-keys-scalar
+  ((w-mat c-ptr) (v-mat c-ptr) (o-mat c-ptr) (v-st i64) (o-st i64)
+   (m i32) (n i32) (off i64) (n-d i64)) -> i32)

@@ -2749,7 +2749,12 @@
       "AMD ROCm 7.0 / HIP Pure-Alien + Typed Alien-S backend (5 pure modules, 20 Wave64 kernels, leaves)"
       (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/rocm" "tests/ml/m35_rocm_pure_aln_test.aln")
       nil
-      "M35_ROCM_PURE_ALN_OK")))
+      "M35_ROCM_PURE_ALN_OK")
+    (run-marker-check repo-dir
+      "Wave 2 W2A HSTU + ANN + TBE freestanding Alien-S CPU leaves (zero-UND, hidden .so, Clang UBSan C-ABI)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_w2a_hstu_tbe_ann_fs_test.aln")
+      nil
+      "M18_W2A_HSTU_TBE_ANN_FS_OK")))
 
 ;; Run AlienTrain-GPU host whitebox, Pure-Alien control-plane tests, and ext/ml pinned async DMA mock tests.
 (def- run-train-host ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)

@@ -6,7 +6,7 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into compute-rt-src-hash)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into compute-rt-src-hash build-w2a-leaf-objs)
 
   ;; Filters directory entry names to C, header, and Objective-C sources (*.c, *.h, *.m).
   (def- filter-c-h-files ((entries (list str)) (acc (list str))) -> (list str)
@@ -356,6 +356,29 @@
     (let ((local (sh/path-join (sh/path-join repo-root "build") name)))
       (if (sh/exec-p local) local (sh/which name))))
 
+  ;; Compiles the 3 W2A freestanding Alien-S CPU leaf objects (HSTU, ANN, TBE) into out-dir.
+  (def- build-w2a-leaves-loop ((al str) (lib-dir str) (kdir str) (out-dir str)
+                               (names (list str)) (acc (list str))) -> (pair sym any) (!fs !fs-ro !exec)
+    (if (null names)
+      (cons 'ok (cons "-DALIEN_ML_HAVE_W2A_LEAVES" (reverse acc)))
+      (let* ((stem (car names))
+             (src (sh/path-join kdir (cat stem ".aln")))
+             (obj (sh/path-join out-dir (cat stem ".o")))
+             (res (sh/exec-cmd (list al "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                                     "--verify-ir" "--lib-dir" lib-dir "--out-obj" obj "--file" src) "")))
+        (if (fx= (at res 0) 0)
+          (build-w2a-leaves-loop al lib-dir kdir out-dir (cdr names) (cons obj acc))
+          (cons 'err (cat "build-w2a-leaves: " stem " failed: " (at res 2)))))))
+
+  ;; Builds W2A CPU leaf objects into out-dir and returns (ok . (list "-DALIEN_ML_HAVE_W2A_LEAVES" o1 o2 o3)).
+  (def build-w2a-leaf-objs ((repo-root str) (out-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((al (find-leaf-tool repo-root "alien")))
+      (if (null al)
+        (cons 'err "build-w2a-leaves: alien compiler required for rt_{hstu,ann,tbe}_leaves.o")
+        (build-w2a-leaves-loop (str al) (sh/path-join repo-root "lib")
+                               (sh/path-join repo-root "ext/ml/kernels") out-dir
+                               (list "rt_hstu_leaves" "rt_ann_leaves" "rt_tbe_leaves") nil))))
+
   ;; Builds the freestanding Typed Alien-S SPIR-V verifier object into out-dir/vulkan_spirv_leaves.o.
   (def- build-spirv-leaf-obj ((repo-root str) (ar str) (lib-dir str) (ptx-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((al (find-leaf-tool repo-root "alien"))
@@ -457,12 +480,22 @@
                   (t "")))
            (no-msl (if gen-msl-p nil (list "-DALIEN_ML_NO_GEN_MSL=1"))))
       (if (fx= (len sel) 0)
-        (cons 'ok (cons nil no-msl))
+        (let ((raw-dir (sh/mktemp-dir "alien_ml_rt_w2a_")))
+          (if (not (stringp raw-dir))
+            (cons 'err "rt-build-daemon: mktemp-dir failed for W2A leaves")
+            (let ((w2a (build-w2a-leaf-objs repo-root raw-dir)))
+              (if (eq (car w2a) 'ok)
+                (cons 'ok (cons raw-dir (append (cdr w2a) no-msl)))
+                (progn (sh/rm-rf raw-dir) w2a)))))
         (let ((r (emit-ptx-overlays repo-root sel)))
-          (if (eq (car r) 'ok)
-            (cons 'ok (cons (car (cdr r)) (append (cdr (cdr r)) no-msl)))
+          (if (not (eq (car r) 'ok))
             (cons 'err (cat "rt-build-daemon: " (str (cdr r))
-                            " (set ALIEN_ML_NO_GEN_PTX=1, ALIEN_ML_NO_GEN_SPIRV=1, and/or ALIEN_ML_NO_GEN_MSL=1 to opt out)")))))))
+                            " (set ALIEN_ML_NO_GEN_PTX=1, ALIEN_ML_NO_GEN_SPIRV=1, and/or ALIEN_ML_NO_GEN_MSL=1 to opt out)"))
+            (let* ((pdir (str (car (cdr r))))
+                   (w2a (build-w2a-leaf-objs repo-root pdir)))
+              (if (eq (car w2a) 'ok)
+                (cons 'ok (cons pdir (append (cdr (cdr r)) (cdr w2a) no-msl)))
+                (progn (sh/rm-rf pdir) w2a))))))))
 
   ;; Computes the lowercase SHA-256 hex digest of an existing file on disk.
   (def- file-sha256-hex ((path str)) -> str !fs-ro

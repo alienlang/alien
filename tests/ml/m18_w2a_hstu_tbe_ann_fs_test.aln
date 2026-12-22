@@ -1,0 +1,246 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_w2a_hstu_tbe_ann_fs_test.aln -- Wave 2 W2A freestanding Alien-S CPU leaf test suite.
+;;; Verifies zero-UND compilation (--verify-ir + nm -u), hidden shared-library visibility (nm -D),
+;;; direct C-ABI unit + parity + boundary tests under Clang trapping UBSan across all 3 W2A leaf
+;;; modules (rt_hstu_leaves.aln, rt_ann_leaves.aln, rt_tbe_leaves.aln), and header guard hygiene.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; Fails the test suite immediately with a clear diagnostic message.
+(def- fail! ((msg str)) -> int !io
+  (print (cat "[FAIL] m18_w2a_hstu_tbe_ann_fs_test: " msg))
+  (error msg)
+  1)
+
+;; Asserts predicate cond holds, otherwise fails with msg.
+(def- check! ((msg str) (ok bool)) -> int !io
+  (if ok 0 (fail! msg)))
+
+;; Returns the C11 compiler + trapping UBSan flags (prefers clang, falls back to gcc/cc).
+(def- pick-ubsan-cc () -> (list str) (!fs-ro !exec)
+  (let ((cl (sh/which "clang"))
+        (gc (sh/which "gcc"))
+        (cc (sh/which "cc")))
+    (cond
+      ((not (null cl)) (list (str cl) "-std=c11" "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+      ((not (null gc)) (list (str gc) "-std=c11" "-O2"))
+      ((not (null cc)) (list (str cc) "-std=c11" "-O2"))
+      (t nil))))
+
+;; Runs nm -u on obj and asserts zero undefined symbols.
+(def- verify-zero-und! ((label str) (obj str)) -> int (!io !exec)
+  (let ((res (sh/exec-cmd (list "nm" "-u" obj) "")))
+    (check! (cat label ": nm -u exited 0") (fx= (at res 0) 0))
+    (check! (cat label ": zero undefined symbols (got: " (s/trim (at res 1)) ")")
+            (fx= (len (s/trim (at res 1))) 0))))
+
+;; Verifies that archiving the 3 leaf objects into libml_fs_leaves.a and linking a shared library
+;; with -fvisibility=hidden -Wl,--exclude-libs,libml_fs_leaves.a leaks zero w2a_ dynamic symbols.
+(def- verify-hidden-so! ((dir str) (objs (list str))) -> int (!io !fs !fs-ro !exec)
+  (let* ((cc-list (pick-ubsan-cc))
+         (cc (car cc-list))
+         (arch (sh/path-join dir "libml_fs_leaves.a"))
+         (stub-c (sh/path-join dir "so_stub.c"))
+         (so-out (sh/path-join dir "libw2a_vis_test.so"))
+         (_w (write-file stub-c
+                         "extern float w2a_hstu_silu_scalar(float);\n"
+                         ))
+         (_w2 (write-file stub-c
+                          (cat "extern float w2a_hstu_silu_scalar(float);\n"
+                               "extern unsigned int w2a_ann_crc32c_sw(unsigned int, const unsigned char *, long long);\n"
+                               "extern int w2a_tbe_philox4x32_10(unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int *);\n"
+                               "__attribute__((visibility(\"default\"))) float w2a_probe(float x) {\n"
+                               "  unsigned int o[4]; w2a_tbe_philox4x32_10(0,0,0,0,0,0,o);\n"
+                               "  return w2a_hstu_silu_scalar(x) + (float)(w2a_ann_crc32c_sw(0, (const unsigned char *)o, 4) & 1u);\n"
+                               "}\n")))
+         (r-ar (sh/exec-cmd (append (list "ar" "rcs" arch) objs) ""))
+         (_c1 (check! (cat "ar rcs failed: " (at r-ar 2)) (fx= (at r-ar 0) 0)))
+         (r-so (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
+                                  stub-c arch "-Wl,--exclude-libs,libml_fs_leaves.a" "-o" so-out) ""))
+         (_c2 (check! (cat "shared link failed: " (at r-so 2)) (fx= (at r-so 0) 0)))
+         (r-nm (sh/exec-cmd (list "nm" "-D" "--defined-only" so-out) ""))
+         (_c3 (check! "nm -D exited 0" (fx= (at r-nm 0) 0)))
+         (out (at r-nm 1)))
+    (check! "w2a_probe exported from test .so" (fx>= (string-find out "w2a_probe" 0) 0))
+    (check! (cat "0 leaked w2a_hstu_ symbols in .so: " out) (fx< (string-find out "w2a_hstu_" 0) 0))
+    (check! (cat "0 leaked w2a_ann_ symbols in .so: " out) (fx< (string-find out "w2a_ann_" 0) 0))
+    (check! (cat "0 leaked w2a_tbe_ symbols in .so: " out) (fx< (string-find out "w2a_tbe_" 0) 0))))
+
+;; Returns part 1 (headers + HSTU tests) of the direct C-ABI UBSan test harness.
+(def- c-harness-part1 () -> str
+  (cat
+    "#include <assert.h>\n#include <float.h>\n#include <limits.h>\n#include <math.h>\n"
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "extern float w2a_hstu_silu_scalar(float s);\n"
+    "extern int32_t w2a_hstu_silu_and_grad_scalar(float s, float *out2);\n"
+    "extern int32_t w2a_hstu_qk_tile_causal_scalar(const float*,int64_t,const float*,int64_t,int32_t,int32_t,int64_t,int64_t,float*);\n"
+    "extern int32_t w2a_hstu_wv_causal_rows_scalar(const float*,const float*,float*,int64_t,int64_t,int32_t,int32_t,int64_t,int64_t,int32_t);\n"
+    "extern int32_t w2a_hstu_wv_causal_keys_scalar(const float*,const float*,float*,int64_t,int64_t,int32_t,int32_t,int64_t,int64_t);\n"
+    "extern int32_t w2a_hstu_transpose_tile32_scalar(const float*,float*,int32_t,int32_t);\n"
+    "extern int32_t w2a_hstu_fwd_sw_scalar(float*,const float*,int64_t,int64_t,int32_t,int32_t,int64_t,float,float,int32_t,int32_t);\n"
+    "extern int32_t w2a_hstu_bwd_sw_scalar(const float*,const float*,float*,float*,const float*,float*,float*,const int64_t*,float,float);\n"
+    "extern int32_t w2a_hstu_validate_dims(const int64_t*,double,int64_t*);\n"
+    "extern int32_t w2a_hstu_validate_offsets(const void*,int32_t,int64_t,int64_t,int64_t,int32_t,int32_t,int64_t*,double*);\n"
+    "extern int32_t w2a_hstu_count_fwd_tasks(const int64_t*,int64_t,int64_t,int64_t*);\n"
+    "extern int64_t w2a_hstu_build_sort_fwd_tasks(const int64_t*,int64_t,int64_t,int32_t,int32_t,void*,int64_t);\n"
+    "extern int32_t w2a_hstu_build_sort_bwd_order(const int64_t*,const int64_t*,int64_t,int64_t,int64_t,void*);\n"
+    "extern int32_t w2a_hstu_dense_bwd_setup(const int64_t*,int64_t,int64_t,int32_t,int32_t,int64_t*,int64_t*,int64_t*);\n"
+    "extern int64_t w2a_hstu_dense_next_wave(const int64_t*,const int64_t*,const int64_t*,int64_t,int64_t,int64_t,int32_t,int32_t,int64_t,int64_t);\n"
+    "extern int32_t w2a_hstu_reduce_dbias_chunks(float*,const float*,int64_t,int64_t);\n"
+    "static uint32_t fbits(float x){ uint32_t u; memcpy(&u,&x,4); return u; }\n"
+    "static void test_hstu(void) {\n"
+    "  float vals[] = {-100.0f,-87.5f,-87.0f,-10.0f,-1.25f,-0.001f,-0.0f,0.0f,0.001f,1.25f,10.0f,87.0f,87.5f,100.0f,INFINITY,-INFINITY,NAN};\n"
+    "  for (size_t i = 0; i < sizeof(vals)/sizeof(vals[0]); ++i) {\n"
+    "    float s = vals[i], got = w2a_hstu_silu_scalar(s), og[2];\n"
+    "    w2a_hstu_silu_and_grad_scalar(s, og);\n"
+    "    if (isnan(s)) { assert(isnan(got) && isnan(og[0]) && isnan(og[1])); continue; }\n"
+    "    if (s < -87.0f) { assert(got == 0.0f && og[0] == 0.0f && og[1] == 0.0f); continue; }\n"
+    "    if (s > 87.0f) { assert(fbits(got) == fbits(s) && fbits(og[0]) == fbits(s) && og[1] == 1.0f); continue; }\n"
+    "    double sig = 1.0 / (1.0 + exp(-(double)s));\n"
+    "    float ref = (float)((double)s * sig), refg = (float)(sig * (1.0 + (double)s * (1.0 - sig)));\n"
+    "    assert(fabsf(got - ref) <= 1e-6f * (1.0f + fabsf(ref)));\n"
+    "    assert(fabsf(og[0] - ref) <= 1e-6f * (1.0f + fabsf(ref)));\n"
+    "    assert(fabsf(og[1] - refg) <= 1e-6f * (1.0f + fabsf(refg)));\n"
+    "  }\n"
+    "  /* Causal Inf isolation: V[1] = +Inf must not leak into O[0] (diag=1). */\n"
+    "  float W[64] = {0}; W[0] = 2.0f; W[1] = 0.0f; W[32] = 1.0f; W[33] = 0.5f;\n"
+    "  float V[4] = {3.0f, 4.0f, INFINITY, -INFINITY}, O[4] = {0};\n"
+    "  w2a_hstu_wv_causal_rows_scalar(W, V, O, 2, 2, 2, 2, 1, 2, 1);\n"
+    "  assert(O[0] == 6.0f && O[1] == 8.0f && isinf(O[2]));\n"
+    "  /* Validate dims trap-free on INT64_MAX/INT64_MIN and scale > FLT_MAX. */\n"
+    "  int64_t cfg[22] = {0,0,0,0,0, 4,0,0, 0,0,0,0, 2,0, INT64_MAX,0,2,4,8,0, 0,1}, out2[2] = {0};\n"
+    "  assert(w2a_hstu_validate_dims(cfg, 1.0, out2) == 16);\n"
+    "  cfg[14] = 1; cfg[15] = 4; cfg[8]=cfg[9]=cfg[10]=32;\n"
+    "  assert(w2a_hstu_validate_dims(cfg, 1e300, out2) == 4);\n"
+    "  assert(w2a_hstu_validate_dims(cfg, NAN, out2) == 4);\n"
+    "  assert(w2a_hstu_validate_dims(cfg, 0.5, out2) == 0 && out2[0] == 32 && out2[1] == 0);\n"
+    "  int64_t bad_offs[3] = {0, INT64_MAX, 4}, off_out[3]; double pairs = 0.0;\n"
+    "  assert(w2a_hstu_validate_offsets(bad_offs, 1, 2, 4, 8, 0, 1, off_out, &pairs) == 18);\n"
+    "  int64_t good_offs[3] = {0, 3, 4};\n"
+    "  assert(w2a_hstu_validate_offsets(good_offs, 1, 2, 4, 8, 0, 1, off_out, &pairs) == 0 && pairs == 7.0);\n"
+    "  int64_t tc[2]; w2a_hstu_count_fwd_tasks(off_out, 2, 2, tc); assert(tc[0] == 2 && tc[1] == 4);\n"
+    "  struct { int64_t b,h,q0,work; } tasks[4];\n"
+    "  assert(w2a_hstu_build_sort_fwd_tasks(off_out, 2, 2, 1, 0, tasks, 4) == 4 && tasks[0].work >= tasks[3].work);\n"
+    "  float dst[3] = {1.0f, 2.0f, 3.0f}, ch[6] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};\n"
+    "  w2a_hstu_reduce_dbias_chunks(dst, ch, 3, 2); assert(dst[0]==3.5f && dst[1]==5.5f && dst[2]==7.5f);\n"
+    "  printf(\"[OK] HSTU freestanding C-ABI leaves passed\\n\");\n"
+    "}\n"))
+
+;; Returns part 2 (ANN + TBE tests + main) of the direct C-ABI UBSan test harness.
+(def- c-harness-part2 () -> str
+  (cat
+    "typedef struct { float *s; int64_t *id; int64_t *aux; int64_t n, k; } AnnHeap;\n"
+    "extern int32_t w2a_ann_check_finite(const float*,int64_t);\n"
+    "extern uint32_t w2a_ann_crc32c_sw(uint32_t,const uint8_t*,int64_t);\n"
+    "extern int32_t w2a_ann_heap_push(AnnHeap*,float,int64_t,int64_t);\n"
+    "extern int32_t w2a_ann_heap_sort(AnnHeap*);\n"
+    "extern int32_t w2a_ann_validate_add_ids(const int64_t*,int64_t,int64_t,uint64_t,int64_t*);\n"
+    "extern int32_t w2a_ann_parse_create(char*const*,int32_t,int64_t*);\n"
+    "extern int32_t w2a_ann_parse_search_opts(char*const*,int32_t,int64_t*);\n"
+    "extern int32_t w2a_ann_sec_hdr_encode(uint8_t*,uint32_t,uint64_t);\n"
+    "extern int64_t w2a_ann_rsec_off(const uint8_t*,uint64_t,uint64_t*,uint32_t,uint64_t);\n"
+    "extern int32_t w2a_tbe_philox4x32_10(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t*);\n"
+    "extern uint32_t w2a_tbe_f32_to_bf16_sr(float,uint32_t);\n"
+    "extern uint32_t w2a_tbe_f32_to_f16_sr(float,uint32_t);\n"
+    "extern int32_t w2a_tbe_init_grad_scalar(float*,const float*,int64_t,float);\n"
+    "extern int32_t w2a_tbe_bwd_validate_args(const int64_t*,double,double,double);\n"
+    "extern int32_t w2a_tbe_validate_csr_hdr(const int64_t*,uint64_t,uint64_t,int64_t*);\n"
+    "extern float w2a_tbe_quant_stored_scale(double,double,float,float);\n"
+    "extern int32_t w2a_tbe_mmap_validate_args(const char*,int32_t,int64_t,int64_t,int64_t,int64_t*);\n"
+    "extern int32_t w2a_tbe_worker_slice(int32_t,int32_t,int64_t,int64_t,int64_t*);\n"
+    "extern int64_t w2a_tbe_ht_probe_insert(int64_t*,int64_t*,int64_t*,int64_t*,uint64_t,int64_t);\n"
+    "static void test_ann(void) {\n"
+    "  float fv[4] = {1.0f,-2.0f,0.0f,3.5f}, nf[2] = {1.0f,NAN};\n"
+    "  assert(w2a_ann_check_finite(fv,4) == 1 && w2a_ann_check_finite(nf,2) == 0);\n"
+    "  const uint8_t s9[9] = {'1','2','3','4','5','6','7','8','9'};\n"
+    "  assert((w2a_ann_crc32c_sw(0xFFFFFFFFu, s9, 9) ^ 0xFFFFFFFFu) == 0xE3069283u);\n"
+    "  float hs[4]; int64_t hid[4], haux[4]; AnnHeap h = {hs,hid,haux,0,3};\n"
+    "  w2a_ann_heap_push(&h, 5.0f, 10, 0); w2a_ann_heap_push(&h, 2.0f, 30, 0);\n"
+    "  w2a_ann_heap_push(&h, 2.0f, 20, 0); w2a_ann_heap_push(&h, 1.0f, 5, 0);\n"
+    "  w2a_ann_heap_sort(&h); assert(h.n==3 && hid[0]==5 && hid[1]==20 && hid[2]==30);\n"
+    "  int64_t ids_ok[2] = {0, (1LL<<60)-1}, ids_bad[1] = {1LL<<60}, mx = -1;\n"
+    "  assert(w2a_ann_validate_add_ids(ids_ok, 2, 0, (uint64_t)(int64_t)-1, &mx) == 1 && mx == (1LL<<60)-1);\n"
+    "  assert(w2a_ann_validate_add_ids(ids_bad, 1, 0, (uint64_t)(int64_t)-1, &mx) == 0);\n"
+    "  char *ctoks[8] = {\"1\",\"ANN_CREATE\",\"-\",\"ivf_pq\",\"l2\",\"64\",\"nlist=16\",\"m=8\"};\n"
+    "  int64_t cp[11]; assert(w2a_ann_parse_create(ctoks, 8, cp) == 0 && cp[0]==2 && cp[2]==64 && cp[3]==16 && cp[4]==8);\n"
+    "  char *stoks[10] = {\"1\",\"ANN_SEARCH\",\"-\",\"1\",\"h:2\",\"4\",\"5\",\"nprobe=3\",\"ef=32\",\"rerank=10\"};\n"
+    "  int64_t so[5]; assert(w2a_ann_parse_search_opts(stoks, 10, so) == 0 && so[0]==3 && so[1]==32 && so[2]==10);\n"
+    "  uint8_t sec[192] = {0}; w2a_ann_sec_hdr_encode(sec, 0x20534449u, 16);\n"
+    "  uint64_t off = 0; assert(w2a_ann_rsec_off(sec, 192, &off, 0x20534449u, 16) == 64 && off == 80);\n"
+    "  printf(\"[OK] ANN freestanding C-ABI leaves passed\\n\");\n"
+    "}\n"
+    "static void test_tbe(void) {\n"
+    "  uint32_t ph[4]; w2a_tbe_philox4x32_10(0,0,0,0,0,0,ph);\n"
+    "  assert(ph[0]==0x6627e8d5u && ph[1]==0xe169c58du && ph[2]==0xbc57ac4cu && ph[3]==0x9b00dbd8u);\n"
+    "  assert(w2a_tbe_f32_to_bf16_sr(1.0f, 0) == 0x3F80u && w2a_tbe_f32_to_f16_sr(1.0f, 0) == 0x3C00u);\n"
+    "  float gsrc[2] = {-0.0f, 2.0f}, gdst[2] = {9.0f, 9.0f};\n"
+    "  w2a_tbe_init_grad_scalar(gdst, gsrc, 2, 1.0f);\n"
+    "  assert(fbits(gdst[0]) == 0x00000000u && gdst[1] == 2.0f);\n"
+    "  int64_t cfg[12] = {0,0,0, 16, 0,0, 4, 2,2, 64,4,64};\n"
+    "  assert(w2a_tbe_bwd_validate_args(cfg, 0.01, 1e-8, 0.0) == 0);\n"
+    "  cfg[3] = INT64_MAX; assert(w2a_tbe_bwd_validate_args(cfg, 0.01, 1e-8, 0.0) == 3);\n"
+    "  int64_t chdr[9] = {4,4,4, 0,0,0, 10, 3, 5}, tb = 0;\n"
+    "  assert(w2a_tbe_validate_csr_hdr(chdr, (uint64_t)INT64_MAX, 2, &tb) == 3);\n"
+    "  assert(w2a_tbe_validate_csr_hdr(chdr, 2, 2, &tb) == 0 && tb == 4);\n"
+    "  float sc = w2a_tbe_quant_stored_scale(2.0 * (double)FLT_MAX / 255.0, 255.0, -FLT_MAX, FLT_MAX);\n"
+    "  assert(isfinite(sc) && (double)sc * 255.0 + (double)(-FLT_MAX) < 0x1.ffffffp127);\n"
+    "  int64_t nb = 0; assert(w2a_tbe_mmap_validate_args(\"/tmp/ok.bin\", 0, 16, 4, 1024, &nb) == 0 && nb == 64);\n"
+    "  assert(w2a_tbe_mmap_validate_args(\"/tmp/bad\\x01\", 0, 16, 4, 1024, &nb) == 2);\n"
+    "  int64_t sl[3]; assert(w2a_tbe_worker_slice(1, 4, 10, 2, sl) == 1 && sl[1] == 3 && sl[2] == 6);\n"
+    "  int64_t hk[16], hv[16], ar[16], na = 0; memset(hk, 0xFF, sizeof(hk));\n"
+    "  assert(w2a_tbe_ht_probe_insert(hk,hv,ar,&na,15,42) == 1 && w2a_tbe_ht_probe_insert(hk,hv,ar,&na,15,42) == 0 && na == 1);\n"
+    "  printf(\"[OK] TBE freestanding C-ABI leaves passed\\n\");\n"
+    "}\n"
+    "int main(void) { test_hstu(); test_ann(); test_tbe(); return 0; }\n"))
+
+;; Compiles and runs the direct C-ABI UBSan harness against the 3 freestanding leaf objects.
+(def- run-direct-cabi-ubsan! ((dir str) (objs (list str))) -> int (!io !fs !fs-ro !exec)
+  (let* ((cc-flags (pick-ubsan-cc))
+         (_ck (check! "C11 compiler available" (not (null cc-flags))))
+         (src (sh/path-join dir "w2a_cabi_test.c"))
+         (bin (sh/path-join dir "w2a_cabi_test"))
+         (_w (write-file src (cat (c-harness-part1) (c-harness-part2))))
+         (argv (append cc-flags
+                       (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src)
+                               (append objs (list "-o" bin "-lm")))))
+         (rc (sh/exec-cmd argv ""))
+         (_c1 (check! (cat "C-ABI UBSan compile failed: " (at rc 2)) (fx= (at rc 0) 0)))
+         (rr (sh/exec-cmd (list bin) "")))
+    (print (s/trim (at rr 1)))
+    (check! (cat "C-ABI UBSan run failed: " (at rr 2)) (fx= (at rr 0) 0))))
+
+;; Verifies W2A header guard macros, _Static_assert pins, and public prose/table hygiene.
+(def- verify-headers! () -> int (!io !fs-ro)
+  (let ((hs (list "ext/ml/rt_hstu_ops.h" "ext/ml/rt_ann_ops.h" "ext/ml/rt_tbe_ops.h")))
+    (check! "rt_hstu_ops.h has ALIEN_ML_HAVE_W2A_LEAVES guard"
+            (fx>= (string-find (read-file (nth 0 hs)) "ALIEN_ML_HAVE_W2A_LEAVES" 0) 0))
+    (check! "rt_ann_ops.h has ALIEN_ML_HAVE_W2A_LEAVES guard"
+            (fx>= (string-find (read-file (nth 1 hs)) "ALIEN_ML_HAVE_W2A_LEAVES" 0) 0))
+    (check! "rt_tbe_ops.h has ALIEN_ML_HAVE_W2A_LEAVES guard"
+            (fx>= (string-find (read-file (nth 2 hs)) "ALIEN_ML_HAVE_W2A_LEAVES" 0) 0))
+    (check! "rt_hstu_ops.h pins struct/enum layout with _Static_assert"
+            (fx>= (string-find (read-file (nth 0 hs)) "_Static_assert" 0) 0))
+    (check! "rt_ann_ops.h pins struct/enum layout with _Static_assert"
+            (fx>= (string-find (read-file (nth 1 hs)) "_Static_assert" 0) 0))
+    (check! "rt_tbe_ops.h pins struct/enum layout with _Static_assert"
+            (fx>= (string-find (read-file (nth 2 hs)) "_Static_assert" 0) 0))))
+
+;; Script entrypoint for m18_w2a_hstu_tbe_ann_fs_test.
+(def xa-cli-main () -> int (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/mktemp-dir "m18_w2a_fs_"))
+         (_d (check! "mktemp-dir succeeded" (stringp dir)))
+         (w2a (rb/build-w2a-leaf-objs "." (str dir))))
+    (if (not (eq (car w2a) 'ok))
+      (progn (sh/rm-rf (str dir)) (fail! (cat "build-w2a-leaf-objs failed: " (str (cdr w2a)))))
+      (let* ((objs (cdr (cdr w2a)))
+             (_u0 (verify-zero-und! "rt_hstu_leaves.o" (nth 0 objs)))
+             (_u1 (verify-zero-und! "rt_ann_leaves.o" (nth 1 objs)))
+             (_u2 (verify-zero-und! "rt_tbe_leaves.o" (nth 2 objs)))
+             (_so (verify-hidden-so! (str dir) objs))
+             (_cb (run-direct-cabi-ubsan! (str dir) objs))
+             (_hd (verify-headers!))
+             (_rm (sh/rm-rf (str dir))))
+        (print "M18_W2A_HSTU_TBE_ANN_FS_OK")
+        0))))
