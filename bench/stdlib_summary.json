@@ -1,12 +1,12 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 2.507,
+      "suite_geomean": 2.508,
       "suite_median": 2.404,
       "suites": 143,
       "suites_faster": 142,
-      "workload_geomean": 2.412,
-      "workload_median": 2.076,
+      "workload_geomean": 2.413,
+      "workload_median": 2.086,
       "workload_p25": 1.34,
       "workload_p75": 3.643,
       "workloads": 498,
@@ -25,11 +25,11 @@
       "workloads_faster": 462
     },
     "go": {
-      "suite_geomean": 4.431,
+      "suite_geomean": 4.434,
       "suite_median": 4.458,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 4.359,
+      "workload_geomean": 4.362,
       "workload_median": 4.033,
       "workload_p25": 2.405,
       "workload_p75": 6.887,
@@ -37,23 +37,23 @@
       "workloads_faster": 477
     },
     "node": {
-      "suite_geomean": 9.249,
+      "suite_geomean": 9.303,
       "suite_median": 9.67,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 9.372,
-      "workload_median": 8.98,
-      "workload_p25": 4.677,
+      "workload_geomean": 9.422,
+      "workload_median": 9.023,
+      "workload_p25": 4.679,
       "workload_p75": 16.652,
       "workloads": 460,
       "workloads_faster": 460
     },
     "python": {
-      "suite_geomean": 40.367,
+      "suite_geomean": 40.397,
       "suite_median": 38.912,
       "suites": 144,
       "suites_faster": 143,
-      "workload_geomean": 34.118,
+      "workload_geomean": 34.141,
       "workload_median": 41.467,
       "workload_p25": 8.919,
       "workload_p75": 117.884,
@@ -61,16 +61,16 @@
       "workloads_faster": 486
     },
     "rust": {
-      "suite_geomean": 2.844,
+      "suite_geomean": 2.846,
       "suite_median": 2.813,
       "suites": 125,
       "suites_faster": 125,
-      "workload_geomean": 2.781,
-      "workload_median": 2.382,
+      "workload_geomean": 2.783,
+      "workload_median": 2.402,
       "workload_p25": 1.548,
-      "workload_p75": 4.191,
+      "workload_p75": 4.192,
       "workloads": 411,
-      "workloads_faster": 404
+      "workloads_faster": 405
     }
   },
   "library_baselines": {
@@ -405,12 +405,12 @@
       "workloads": 3
     },
     "econ": {
-      "best_native": 3.895,
-      "c": 4.074,
-      "go": 5.99,
-      "node": 11.49,
-      "python": 3.688,
-      "rust": 4.476,
+      "best_native": 4.029,
+      "c": 4.173,
+      "go": 6.033,
+      "node": 11.301,
+      "python": 3.763,
+      "rust": 4.821,
       "workloads": 3
     },
     "em_fdtd": {
@@ -646,12 +646,12 @@
       "workloads": 3
     },
     "mat_constit": {
-      "best_native": 1.454,
-      "c": 1.454,
-      "go": 2.289,
-      "node": 2.306,
-      "python": 47.255,
-      "rust": 1.621,
+      "best_native": 1.469,
+      "c": 1.469,
+      "go": 2.315,
+      "node": 4.806,
+      "python": 46.418,
+      "rust": 1.612,
       "workloads": 3
     },
     "md_thermo": {
@@ -789,12 +789,12 @@
       "workloads": 4
     },
     "ot": {
-      "best_native": 13.511,
-      "c": 14.329,
-      "go": 22.964,
-      "node": 29.087,
-      "python": 23.203,
-      "rust": 13.631,
+      "best_native": 13.067,
+      "c": 13.841,
+      "go": 22.292,
+      "node": 28.304,
+      "python": 23.047,
+      "rust": 13.217,
       "workloads": 3
     },
     "parquet": {
@@ -1111,12 +1111,12 @@
       "workloads": 3
     },
     "smt": {
-      "best_native": 1.011,
-      "c": 1.024,
-      "go": 1.108,
-      "node": 12.568,
-      "python": 7.025,
-      "rust": 1.015,
+      "best_native": 1.007,
+      "c": 1.022,
+      "go": 1.201,
+      "node": 14.161,
+      "python": 7.543,
+      "rust": 1.063,
       "workloads": 3
     },
     "sonar_ray": {
@@ -1321,12 +1321,12 @@
       "workloads": 6
     },
     "vib_rotor": {
-      "best_native": 1.646,
-      "c": 1.711,
-      "go": 3.108,
-      "node": 3.809,
-      "python": 228.086,
-      "rust": 2.363,
+      "best_native": 1.696,
+      "c": 1.765,
+      "go": 3.19,
+      "node": 3.8,
+      "python": 237.656,
+      "rust": 2.418,
       "workloads": 3
     },
     "vision": {
