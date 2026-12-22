@@ -1182,7 +1182,7 @@ typedef struct {
     CUdeviceptr *owned;
     /* Slot generations referenced by captured FlashAttention nodes. */
     uint64_t *flash_handles;
-    size_t n_flash_handles, flash_handle_capacity;
+    size_t n_flash_handles, flash_handle_capacity, flash_sorted_n;
     /* Snapshot of live external handles at CGRAPH_END (for #168 stale-handle guard). */
     uint64_t *ref_handles;
     int n_ref_handles;
@@ -2885,6 +2885,24 @@ typedef struct {
 } W5aSlot;
 _Static_assert(sizeof(W5aSlot) == 40 && offsetof(W5aSlot, dtype) == 8 && offsetof(W5aSlot, numel) == 16 &&
                offsetof(W5aSlot, ptr) == 24 && offsetof(W5aSlot, nbytes) == 32, "W5aSlot ABI");
+
+/* Shared Wave 4C freestanding Typed Alien-S C-ABI request/slot/plan descriptors (single canonical definition). */
+typedef struct { uint64_t dev_ptr, nbytes; int64_t numel; uint32_t dtype, flags; } W4cSlot;
+typedef struct { uint64_t op; int64_t p[15]; } W4cReq;
+typedef struct { uint64_t gx, gy, gz, bx, by, smem, fn, flags, v[4]; } W4cPlan;
+_Static_assert(sizeof(W4cSlot) == 32 && offsetof(W4cSlot, dev_ptr) == 0 && offsetof(W4cSlot, nbytes) == 8 &&
+               offsetof(W4cSlot, numel) == 16 && offsetof(W4cSlot, dtype) == 24 && offsetof(W4cSlot, flags) == 28, "W4cSlot");
+_Static_assert(sizeof(W4cReq) == 128 && offsetof(W4cReq, op) == 0 && offsetof(W4cReq, p) == 8, "W4cReq");
+_Static_assert(sizeof(W4cPlan) == 96 && offsetof(W4cPlan, gx) == 0 && offsetof(W4cPlan, gy) == 8 &&
+               offsetof(W4cPlan, gz) == 16 && offsetof(W4cPlan, bx) == 24 && offsetof(W4cPlan, by) == 32 &&
+               offsetof(W4cPlan, smem) == 40 && offsetof(W4cPlan, fn) == 48 && offsetof(W4cPlan, flags) == 56 &&
+               offsetof(W4cPlan, v) == 64, "W4cPlan");
+_Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 && DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9, "RtDtype");
+static inline W4cSlot w4c_pack_slot(const RtSlot *s, bool tag) {
+    if (!s) return (W4cSlot){0, 0, 0, 0, 0};
+    return (W4cSlot){(uint64_t)s->dev_ptr, (uint64_t)s->nbytes, (int64_t)s->numel, (uint32_t)s->dtype,
+                     1u | ((s->is_cuda && s->dev_ptr) ? 2u : 0u) | (tag ? 4u : 0u)};
+}
 
 #endif /* ALIEN_ML_RT_COMMON_H */
 

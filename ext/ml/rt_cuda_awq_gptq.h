@@ -347,6 +347,10 @@ static int rt_awq_plan(RtState *st, char **a, char *payload, size_t psz,
         return -1;
     }
     uint32_t sp = rt_awq_default_splits(st, (uint32_t)M, (uint32_t)N, (uint32_t)K);
+    if (sp == 0u) {
+        RT_AWQ_ERR("ERR_NO_CUDA", "AWQ_PLAN split-K requires -DALIEN_ML_HAVE_W4B_LEAVES");
+        return -1;
+    }
     W2gAwqOut wo = {0};
     if (w2ga_as_plan(M, N, K, (int64_t)sp, (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_PLAN workspace overflow");
@@ -711,7 +715,12 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
                           w2ga_pack_slot(zr, 0), w2ga_pack_slot(perm, 0), w2ga_pack_slot(res, res_off),
                           w2ga_pack_slot(out, out_off), w2ga_pack_slot(ws, 0), w2ga_pack_slot(sem, 0),
                           w2ga_pack_slot(xgsum, 0)};
-    W2gAwqIn wi = {M, N, K, sp, (int64_t)rt_awq_default_splits(st, m, n, k), 0, 0, 0, 0, 0, 0, 0};
+    uint32_t def_sp = (x->dtype == DT_F32 || m == 1u || m > 64u) ? 1u : rt_awq_default_splits(st, m, n, k);
+    if (sp == 0 && def_sp == 0u) {
+        RT_AWQ_ERR("ERR_NO_CUDA", "AWQ_W4_GEMM split-K requires -DALIEN_ML_HAVE_W4B_LEAVES");
+        return -1;
+    }
+    W2gAwqIn wi = {M, N, K, sp, (int64_t)def_sp, 0, 0, 0, 0, 0, 0, 0};
     W2gAwqOut wo = {0};
     if (w2ga_as_w4_gemm_validate((const uint8_t *)wsl, (int64_t)sizeof(wsl), (const uint8_t *)&wi, (int64_t)sizeof(wi),
                                  (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {

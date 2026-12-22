@@ -1,0 +1,407 @@
+;;; ext/ml/kernels/rt_cuda_shampoo_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_shampoo.h (AdamClippy V1/V3, Sparse RowwiseAdagrad, Coupled Newton-Schulz, Shampoo):
+;;;   - Bit-exact IEEE-754 F32 <-> BF16 / F16 conversion (all 65,536 F16/BF16 patterns, canonical NaN)
+;;;   - Bit-exact IEEE-754 RNE binary32 hyperparameter & options validation (including lr*wd finiteness)
+;;;   - Sparse RowwiseAdagrad, Newton-Schulz root, and Shampoo step validators
+;;;   - Shampoo tile sharding, block layout, pitch/grid, and cuBLASLt GEMM cache planner
+;;;
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_shampoo.h.
+(def xa-sh-layout-src ()
+  '(
+    ;; rt_adam_clippy_options_t (40 B) / rt_adam_clippy_v3_options_t (48 B).
+    (struct-layout ShAdamV3Opts
+      (lr u32) (beta1 u32) (beta2 u32) (eps u32)
+      (weight_decay u32) (grad_scale u32) (gamma1 u32) (gamma2 u32)
+      (step u64) (flags u32) (reserved u32))
+
+    ;; rt_shampoo_options_t (28 B).
+    (struct-layout ShOpts
+      (lr u32) (beta1 u32) (beta2 u32) (eps u32)
+      (weight_decay u32) (graft u32) (root_iterations u32))
+
+    ;; rt_shampoo_block (24 B).
+    (struct-layout ShBlock
+      (index u64) (offset u64) (nr u32) (nc u32))
+
+    ;; ShStepMeta (24 B): Shampoo state validation snapshot.
+    (struct-layout ShStepMeta
+      (step u64) (beta1 u32) (beta2 u32) (graft u32) (failed u32))
+
+    ;; ShSparseReq (32 B): sparse rowwise Adagrad validation inputs.
+    (struct-layout ShSparseReq
+      (rows u32) (cols u32) (count u32) (wt u32)
+      (gt u32) (lr u32) (eps u32) (wd u32))
+
+    ;; ShPlan (56 B): Shampoo state init / block layout plan.
+    (struct-layout ShPlan
+      (rows u32) (cols u32) (block u32) (rank u32)
+      (world u32) (maxdim u32)
+      (pitch u64) (count u64) (state_bytes u64) (scratch_bytes u64))
+
+    ;; ShGemmKey (32 B): one entry in the 16-entry cuBLASLt GEMM cache.
+    (struct-layout ShGemmKey
+      (m u32) (n u32) (k u32) (ta u32) (tb u32) (type u32) (valid u32) (pad u32))
+
+    ;; ShGemmOut (40 B): cache lookup / eviction + transposed Lt layout descriptor.
+    (struct-layout ShGemmOut
+      (slot u32) (hit u32) (ct u32) (first u32) (second u32)
+      (ba u32) (ca u32) (bb u32) (cb u32) (next u32))))
+
+;; Bit-exact IEEE-754 F32/BF16/F16 codec and RNE hyperparameter validators.
+(def xa-sh-codec-src ()
+  '(
+    ;; Total trap-free unsigned 64-bit division for positive den and non-negative num.
+    (def- w4a_sh_udiv ((num i64) (den i64)) -> i64
+      (if (or (<= den 0) (< num 0)) (return 0))
+      (if (< num den) (return 0))
+      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
+        (while (>= sh 0)
+          (let ((dv i64 (shl den sh)))
+            (if (>= r dv)
+              (let () (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))
+          (set! sh (- sh 1)))
+        (return q)))
+
+    ;; Reads element i from buf (dtype: 0=F32, 1=BF16, 2=F16) and returns IEEE-754 binary32 bits.
+    (def w4a_sh_read_f32_bits ((buf (slice u8)) (idx i64) (dtype i64)) -> i64
+      (if (or (< (len buf) 0) (< idx 0)) (return 0))
+      (if (= dtype 0)
+        (let ()
+          (if (>= idx (shr (len buf) 2)) (return 0))
+          (return (load-u32 buf (shl idx 2)))))
+      (if (>= idx (shr (len buf) 1)) (return 0))
+      (let ((off i64 (shl idx 1)))
+        (let ((h i64 (load-u16 buf off)))
+          (if (= dtype 1) (return (shl h 16)))
+          (let* ((sign i64 (shl (bit-and h 32768) 16))
+                 (exp i64 (bit-and (shr h 10) 31))
+                 (frac i64 (bit-and h 1023)))
+            (if (= exp 0)
+              (let ()
+                (if (= frac 0) (return sign))
+                (let ((k i64 (- 63 (clz frac))))
+                  (return (bit-or sign (bit-or (shl (+ 103 k) 23)
+                                               (bit-and (shl frac (- 23 k)) 8388607)))))))
+            (let ((fe i64 (if (= exp 31) 255 (+ exp 112))))
+              (return (bit-or sign (bit-or (shl fe 23) (shl frac 13)))))))))
+
+    ;; Right-shifts unsigned 32-bit value n by shift (1..24) with round-to-nearest-even.
+    (def- w4a_sh_rshift_rne ((n i64) (shift i64)) -> i64
+      (let ((half i64 (shl 1 (- shift 1))))
+        (return (shr (+ (+ (+ n half) -1) (bit-and (shr n shift) 1)) shift))))
+
+    ;; Narrows IEEE-754 binary32 bits f to BF16 (dtype==1) or F16 (dtype==2) with canonical NaN 0x7fff.
+    (def w4a_sh_narrow_u16 ((n_in i64) (dtype i64)) -> i64
+      (let* ((n i64 (bit-and n_in 4294967295))
+             (ab i64 (bit-and n 2147483647)))
+        (if (= dtype 1)
+          (let ()
+            (if (> ab 2139095040) (return 32767))
+            (return (bit-and (call-leaf w4a_sh_rshift_rne n 16) 65535))))
+        (let* ((sign i64 (bit-and (shr n 16) 32768))
+               (exp i64 (- (shr ab 23) 127))
+               (frac i64 (bit-and n 8388607)))
+          (if (and (= exp 128) (!= frac 0)) (return 32767))
+          (if (> exp 15) (return (bit-or sign 31744)))
+          (if (< exp -25) (return sign))
+          (if (< exp -14)
+            (return (bit-or sign (call-leaf w4a_sh_rshift_rne (bit-or frac 8388608) (- -1 exp)))))
+          (return (bit-and (bit-or sign (+ (shl (+ exp 15) 10)
+                                           (call-leaf w4a_sh_rshift_rne frac 13)))
+                           65535)))))
+
+    ;; Returns 1 iff binary32 bits u is finite and >= 0 (including -0.0f).
+    (def- w4a_sh_f32_nonneg ((u_in i64)) -> i64
+      (let* ((u i64 (bit-and u_in 4294967295))
+             (ab i64 (bit-and u 2147483647)))
+        (if (= ab 0) (return 1))
+        (if (!= (shr u 31) 0) (return 0))
+        (return (if (< ab 2139095040) 1 0))))
+
+    ;; Returns 1 iff binary32 bits u is finite and strictly > 0.
+    (def- w4a_sh_f32_pos ((u_in i64)) -> i64
+      (let ((u i64 (bit-and u_in 4294967295)))
+        (if (!= (shr u 31) 0) (return 0))
+        (return (if (and (> u 0) (< u 2139095040)) 1 0))))
+
+    ;; Returns 1 iff binary32 bits u is finite in [0, 1) (incl_one==0) or [0, 1] (incl_one!=0).
+    (def- w4a_sh_f32_beta ((u_in i64) (incl_one i64)) -> i64
+      (let* ((u i64 (bit-and u_in 4294967295))
+             (ab i64 (bit-and u 2147483647)))
+        (if (= ab 0) (return 1))
+        (if (!= (shr u 31) 0) (return 0))
+        (if (!= incl_one 0) (return (if (<= ab 1065353216) 1 0)))
+        (return (if (< ab 1065353216) 1 0))))
+
+    ;; Exact IEEE-754 RNE finiteness check for binary32 product a * b of two non-negative finite floats.
+    (def- w4a_sh_f32_mul_finite ((a_in i64) (b_in i64)) -> i64
+      (let ((aa i64 (bit-and a_in 2147483647))
+            (bb i64 (bit-and b_in 2147483647)))
+        (if (or (= aa 0) (= bb 0)) (return 1))
+        (let ((ea i64 (shr aa 23)) (ma i64 (bit-and aa 8388607))
+              (eb i64 (shr bb 23)) (mb i64 (bit-and bb 8388607))
+              (ea_e i64 0) (sa i64 0) (eb_e i64 0) (sb i64 0))
+          (if (= ea 0)
+            (let ((k i64 (- 63 (clz ma))))
+              (set! ea_e (- k 149)) (set! sa (shl ma (- 23 k))))
+            (let () (set! ea_e (- ea 127)) (set! sa (bit-or ma 8388608))))
+          (if (= eb 0)
+            (let ((k i64 (- 63 (clz mb))))
+              (set! eb_e (- k 149)) (set! sb (shl mb (- 23 k))))
+            (let () (set! eb_e (- eb 127)) (set! sb (bit-or mb 8388608))))
+          (let ((prod i64 (* sa sb)) (er i64 (+ ea_e eb_e)) (sh i64 23))
+            (if (>= prod 140737488355328)
+              (let () (set! er (+ er 1)) (set! sh 24)))
+            (let* ((q0 i64 (shr prod sh))
+                   (half i64 (shl 1 (- sh 1)))
+                   (rem i64 (bit-and prod (- (shl 1 sh) 1)))
+                   (q i64 (if (or (> rem half) (and (= rem half) (!= (bit-and q0 1) 0))) (+ q0 1) q0)))
+              (if (= q 16777216) (set! er (+ er 1)))
+              (return (if (<= er 127) 1 0)))))))))
+
+;; Optimizer hyperparameter, options, sparse Adagrad, root, and step validators.
+(def xa-sh-valid-src ()
+  '(
+    ;; Validates core Shampoo / Adam hyperparameters (b2_incl_one: 0 for Shampoo/sparse, 1 for Adam).
+    (def- w4a_sh_hyper ((lr i64) (b1 i64) (b2 i64) (eps i64) (wd i64) (b2_incl i64)) -> i64
+      (if (or (= (call-leaf w4a_sh_f32_nonneg lr) 0)
+              (or (= (call-leaf w4a_sh_f32_beta b1 0) 0)
+                  (or (= (call-leaf w4a_sh_f32_beta b2 b2_incl) 0)
+                      (or (= (call-leaf w4a_sh_f32_pos eps) 0)
+                          (or (= (call-leaf w4a_sh_f32_nonneg wd) 0)
+                              (= (call-leaf w4a_sh_f32_mul_finite lr wd) 0))))))
+        (return 0))
+      (return 1))
+
+    ;; Validates rt_adam_clippy_options_t (is_v3==0, >=40 B) or rt_adam_clippy_v3_options_t (is_v3!=0, >=48 B).
+    (def w4a_sh_adam_valid ((dtype i64) (opts (slice u8)) (is_v3 i64)) -> i64
+      (if (and (!= dtype 0) (!= dtype 1)) (return 0))
+      (let ((need i64 (if (!= is_v3 0) 48 40)))
+        (if (< (len opts) need) (return 0))
+        (if (= (field-get ShAdamV3Opts step opts 0) 0) (return 0))
+        (if (= (call-leaf w4a_sh_hyper
+                 (field-get ShAdamV3Opts lr opts 0)
+                 (field-get ShAdamV3Opts beta1 opts 0)
+                 (field-get ShAdamV3Opts beta2 opts 0)
+                 (field-get ShAdamV3Opts eps opts 0)
+                 (field-get ShAdamV3Opts weight_decay opts 0) 1) 0)
+          (return 0))
+        (if (or (= (call-leaf w4a_sh_f32_nonneg (field-get ShAdamV3Opts grad_scale opts 0)) 0)
+                (or (= (call-leaf w4a_sh_f32_nonneg (field-get ShAdamV3Opts gamma1 opts 0)) 0)
+                    (= (call-leaf w4a_sh_f32_nonneg (field-get ShAdamV3Opts gamma2 opts 0)) 0)))
+          (return 0))
+        (if (!= is_v3 0)
+          (let ((fl i64 (field-get ShAdamV3Opts flags opts 0))
+                (rv i64 (field-get ShAdamV3Opts reserved opts 0)))
+            (if (or (!= (bit-and fl -2) 0) (!= rv 0)) (return 0))))
+        (return 1)))
+
+    ;; Validates sparse rowwise Adagrad request (ShSparseReq, 32 B).
+    (def w4a_sh_sparse_valid ((req (slice u8))) -> i64
+      (if (< (len req) 32) (return 0))
+      (let* ((rows i64 (field-get ShSparseReq rows req 0))
+             (cols i64 (field-get ShSparseReq cols req 0))
+             (cnt i64 (field-get ShSparseReq count req 0))
+             (wt i64 (field-get ShSparseReq wt req 0))
+             (gt i64 (field-get ShSparseReq gt req 0))
+             (lr i64 (field-get ShSparseReq lr req 0))
+             (eps i64 (field-get ShSparseReq eps req 0))
+             (wd i64 (field-get ShSparseReq wd req 0)))
+        ;; SIZE_MAX / 4 = 0x3fffffffffffffff = 4611686018427387903
+        (if (or (= cols 0) (or (> cnt 2147483647) (or (> wt 2) (> gt 2)))) (return 0))
+        (if (or (!= (umulh rows cols) 0) (!= (umulh cnt cols) 0)) (return 0))
+        (if (or (u> (* rows cols) 4611686018427387903) (u> (* cnt cols) 4611686018427387903))
+          (return 0))
+        (return (call-leaf w4a_sh_hyper lr 0 0 eps wd 0))))
+
+    ;; Validates coupled Newton-Schulz inverse root parameters (n, p, iterations).
+    (def w4a_sh_root_valid ((n i64) (p i64) (iters i64)) -> i64
+      (if (or (<= n 0) (or (> n 1024) (or (and (!= p 2) (!= p 4)) (or (< iters 0) (> iters 64)))))
+        (return 0))
+      (return 1))
+
+    ;; Returns 1 iff Newton-Schulz residual should be checked at iter with limit.
+    (def w4a_sh_check_iter ((iter i64) (limit i64)) -> i64
+      (if (or (= iter limit) (and (>= iter 8) (= (bit-and iter 3) 0))) (return 1))
+      (return 0))
+
+    ;; Normalizes -0.0f to +0.0f for exact IEEE-754 float equality of non-NaN betas.
+    (def- w4a_sh_f32_eq ((a i64) (b i64)) -> i64
+      (let ((na i64 (if (= (bit-and a 2147483647) 0) 0 (bit-and a 4294967295)))
+            (nb i64 (if (= (bit-and b 2147483647) 0) 0 (bit-and b 4294967295))))
+        (return (if (= na nb) 1 0))))
+
+    ;; Validates Shampoo step state (ShStepMeta 24 B) + options (ShOpts 28 B).
+    (def w4a_sh_step_valid ((meta (slice u8)) (opts (slice u8))) -> i64
+      (if (or (< (len meta) 24) (< (len opts) 28)) (return 0))
+      (let* ((st_step i64 (field-get ShStepMeta step meta 0))
+             (failed i64 (field-get ShStepMeta failed meta 0))
+             (lr i64 (field-get ShOpts lr opts 0))
+             (b1 i64 (field-get ShOpts beta1 opts 0))
+             (b2 i64 (field-get ShOpts beta2 opts 0))
+             (eps i64 (field-get ShOpts eps opts 0))
+             (wd i64 (field-get ShOpts weight_decay opts 0))
+             (gr i64 (field-get ShOpts graft opts 0))
+             (ri i64 (field-get ShOpts root_iterations opts 0)))
+        (if (or (!= failed 0) (or (= st_step -1) (or (> gr 1) (> ri 64)))) (return 0))
+        (if (= (call-leaf w4a_sh_hyper lr b1 b2 eps wd 0) 0) (return 0))
+        (if (!= st_step 0)
+          (if (or (= (call-leaf w4a_sh_f32_eq (field-get ShStepMeta beta1 meta 0) b1) 0)
+                  (or (= (call-leaf w4a_sh_f32_eq (field-get ShStepMeta beta2 meta 0) b2) 0)
+                      (!= (field-get ShStepMeta graft meta 0) gr)))
+            (return 0)))
+        (return 1)))))
+
+;; Pitch/grid math, Shampoo block sharding & layout planner, and cuBLASLt GEMM cache planner.
+(def xa-sh-plan-src ()
+  '(
+    ;; Rounds n up to a multiple of 64 elements.
+    (def w4a_sh_pitch ((n i64)) -> i64
+      (return (bit-and (+ n 63) -64)))
+
+    ;; Computes 256-thread launch grid ceil(n / 256) for unsigned 32-bit n without wrap.
+    (def w4a_sh_grid ((n_in i64)) -> i64
+      (let ((n i64 (bit-and n_in 4294967295)))
+        (return (+ (shr n 8) (if (!= (bit-and n 255) 0) 1 0)))))
+
+    ;; Computes 4 byte offsets of one (nr x nc) Shampoo block into out[0..32). Returns offsets[3].
+    (def w4a_sh_block_layout ((nr i64) (nc i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 32) (return 0))
+      (let* ((o0 i64 (shl (call-leaf w4a_sh_pitch (* nr nr)) 3))
+             (o1 i64 (+ o0 (shl (call-leaf w4a_sh_pitch (* nc nc)) 3)))
+             (mbytes i64 (shl (call-leaf w4a_sh_pitch (* nr nc)) 2))
+             (o2 i64 (+ o1 mbytes))
+             (o3 i64 (+ o2 mbytes)))
+        (put-u64! out 0 o0)
+        (put-u64! out 8 o1)
+        (put-u64! out 16 o2)
+        (put-u64! out 24 o3)
+        (return o3)))
+
+    ;; Validates and plans Shampoo state dimensions, sharding count, pitch, and scratch size (ShPlan 56 B).
+    ;; Returns 0 (RT_SHAMPOO_OK), -1 (RT_SHAMPOO_INVALID), or -2 (RT_SHAMPOO_OOM).
+    (def w4a_sh_plan_state ((plan (slice u8 mut))) -> i64
+      (if (< (len plan) 56) (return -1))
+      (let* ((rows i64 (field-get ShPlan rows plan 0))
+             (cols i64 (field-get ShPlan cols plan 0))
+             (blk0 i64 (field-get ShPlan block plan 0))
+             (blk i64 (if (= blk0 0) 128 blk0))
+             (rank i64 (field-get ShPlan rank plan 0))
+             (world i64 (field-get ShPlan world plan 0)))
+        (if (or (= rows 0) (or (= cols 0) (or (> blk 1024) (or (= world 0) (>= rank world)))))
+          (return -1))
+        (if (or (!= (umulh rows cols) 0) (u> (* rows cols) 4611686018427387903))
+          (return -1))
+        (let* ((md0 i64 (if (> rows cols) rows cols))
+               (md i64 (if (> md0 blk) blk md0))
+               (pitch i64 (call-leaf w4a_sh_pitch (* md md)))
+               ;; 6*sizeof(float) + 8*sizeof(double) = 24 + 64 = 88 bytes per pitch element.
+               (scratch i64 (* pitch 88))
+               (br i64 (+ 1 (call-leaf w4a_sh_udiv (- rows 1) blk)))
+               (bc i64 (+ 1 (call-leaf w4a_sh_udiv (- cols 1) blk))))
+          (if (!= (umulh br bc) 0) (return -2))
+          (let* ((tot i64 (* br bc))
+                 (cnt i64 (if (< rank tot) (+ 1 (call-leaf w4a_sh_udiv (- (- tot 1) rank) world)) 0)))
+            ;; SIZE_MAX / sizeof(rt_shampoo_block=24) = 768614336404564650
+            (if (u> cnt 768614336404564650) (return -2))
+            (field-put! ShPlan block plan 0 blk)
+            (field-put! ShPlan maxdim plan 0 md)
+            (field-put! ShPlan pitch plan 0 pitch)
+            (field-put! ShPlan count plan 0 cnt)
+            (field-put! ShPlan state_bytes plan 0 0)
+            (field-put! ShPlan scratch_bytes plan 0 scratch)
+            (return 0)))))
+
+    ;; Populates tiles[0..count) (each 24 B ShBlock) and writes total state_bytes in plan.
+    ;; Returns 0 (OK) or -2 (OOM on byte overflow / short tiles slice).
+    (def w4a_sh_fill_blocks ((plan (slice u8 mut)) (tiles (slice u8 mut))) -> i64
+      (if (< (len plan) 56) (return -2))
+      (let* ((rows i64 (field-get ShPlan rows plan 0))
+             (cols i64 (field-get ShPlan cols plan 0))
+             (blk i64 (field-get ShPlan block plan 0))
+             (rank i64 (field-get ShPlan rank plan 0))
+             (world i64 (field-get ShPlan world plan 0))
+             (cnt i64 (field-get ShPlan count plan 0)))
+        (if (= cnt 0) (let () (field-put! ShPlan state_bytes plan 0 0) (return 0)))
+        (if (or (= rows 0) (or (= cols 0) (or (= blk 0) (or (> blk 1024)
+              (or (= world 0) (or (>= rank world) (or (< cnt 0)
+              (or (< (len tiles) 0) (u> cnt (call-leaf w4a_sh_udiv (len tiles) 24))))))))))
+          (return -2))
+        (let* ((br i64 (+ 1 (call-leaf w4a_sh_udiv (- rows 1) blk)))
+               (bc i64 (+ 1 (call-leaf w4a_sh_udiv (- cols 1) blk))))
+          (if (!= (umulh br bc) 0) (return -2))
+          (let ((tot i64 (* br bc)) (bytes i64 0) (i i64 0))
+            (while (< i cnt)
+              (if (!= (umulh i world) 0) (return -2))
+              (let* ((iw i64 (* i world))
+                     (tile i64 (+ rank iw)))
+                (if (or (u< tile iw) (u>= tile tot)) (return -2))
+                (let* ((tr i64 (call-leaf w4a_sh_udiv tile bc))
+                       (tc i64 (- tile (* tr bc)))
+                       (row i64 (* tr blk)) (col i64 (* tc blk))
+                       (nr0 i64 (- rows row)) (nc0 i64 (- cols col))
+                       (nr i64 (if (> nr0 blk) blk nr0))
+                       (nc i64 (if (> nc0 blk) blk nc0))
+                       (bbytes i64 (+ (+ (shl (call-leaf w4a_sh_pitch (* nr nr)) 3)
+                                         (shl (call-leaf w4a_sh_pitch (* nc nc)) 3))
+                                      (shl (call-leaf w4a_sh_pitch (* nr nc)) 3))))
+                  (if (u> bytes (- -1 bbytes)) (return -2))
+                  (let ((toff i64 (* i 24)))
+                    (field-put! ShBlock index tiles toff (+ (* row cols) col))
+                    (field-put! ShBlock offset tiles toff bytes)
+                    (field-put! ShBlock nr tiles toff nr)
+                    (field-put! ShBlock nc tiles toff nc))
+                  (set! bytes (+ bytes bbytes))))
+              (set! i (+ i 1)))
+            (field-put! ShPlan state_bytes plan 0 bytes)
+            (return 0)))))
+
+    ;; Looks up or selects eviction slot in 16-entry cuBLASLt GEMM cache and computes Lt layout params.
+    ;; key_req (32 B ShGemmKey: m, n, k, ta, tb, type, valid=cur_next, pad=0).
+    (def w4a_sh_gemm_cache_plan ((keys (slice u8)) (key_req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len keys) 512) (or (< (len key_req) 32) (< (len out) 40))) (return -1))
+      (let* ((m i64 (field-get ShGemmKey m key_req 0))
+             (n i64 (field-get ShGemmKey n key_req 0))
+             (k i64 (field-get ShGemmKey k key_req 0))
+             (ta i64 (field-get ShGemmKey ta key_req 0))
+             (tb i64 (field-get ShGemmKey tb key_req 0))
+             (ty i64 (field-get ShGemmKey type key_req 0))
+             (nxt i64 (field-get ShGemmKey valid key_req 0))
+             (i i64 0))
+        (while (< i 16)
+          (let ((off i64 (shl i 5)))
+            (if (and (!= (field-get ShGemmKey valid keys off) 0)
+                     (and (= (field-get ShGemmKey type keys off) ty)
+                          (and (= (field-get ShGemmKey m keys off) m)
+                               (and (= (field-get ShGemmKey n keys off) n)
+                                    (and (= (field-get ShGemmKey k keys off) k)
+                                         (and (= (field-get ShGemmKey ta keys off) ta)
+                                              (= (field-get ShGemmKey tb keys off) tb)))))))
+              (let ()
+                (field-put! ShGemmOut slot out 0 i)
+                (field-put! ShGemmOut hit out 0 1)
+                (field-put! ShGemmOut next out 0 nxt)
+                (return 1))))
+          (set! i (+ i 1)))
+        (let* ((slot i64 (bit-and nxt 15))
+               ;; CUDA_R_64F == 1 -> CUBLAS_COMPUTE_64F (70), else CUBLAS_COMPUTE_32F (68).
+               (ct i64 (if (= ty 1) 70 68))
+               (first i64 (if (!= tb 0) 1 0))
+               (second i64 (if (!= ta 0) 1 0))
+               (ba i64 (if (!= tb 0) k n))
+               (ca i64 (if (!= tb 0) n k))
+               (bb i64 (if (!= ta 0) m k))
+               (cb i64 (if (!= ta 0) k m)))
+          (field-put! ShGemmOut slot out 0 slot)
+          (field-put! ShGemmOut hit out 0 0)
+          (field-put! ShGemmOut ct out 0 ct)
+          (field-put! ShGemmOut first out 0 first)
+          (field-put! ShGemmOut second out 0 second)
+          (field-put! ShGemmOut ba out 0 ba)
+          (field-put! ShGemmOut ca out 0 ca)
+          (field-put! ShGemmOut bb out 0 bb)
+          (field-put! ShGemmOut cb out 0 cb)
+          (field-put! ShGemmOut next out 0 (bit-and (+ nxt 1) 4294967295))
+          (return 0))))))
