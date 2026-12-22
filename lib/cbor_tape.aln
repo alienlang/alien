@@ -569,6 +569,12 @@
                                 (if (and (fx>= o2 0) (fx<= e2 (len src)) (fx>= n2 24) (fx< n2 256) (fx>= lrem (fx+ n2 5)) (cbor-utf8-fast src o2 n2))
                                   (cbor-tape-emit (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-u32! sb (fxor k3b 2013265920)) n2) src o2 e2) stk src tv (fx+ it 2) (fx- lrem (fx+ n2 5)) nt cur (fx- sdk1 1))
                                   (cbor-tape-emit (strbuf-push-u16! (strbuf-push-byte! sb 98) u16) stk src tv (fx+ it 1) (fx- lrem 3) (fx+ top 1) cur sdk1))))
+                             ((and (fx= k2 4) (let ((v2 (fxshr w2 4)))
+                                                (and (fx> v2 0) (fx< v2 24) (fx>= lrem 4)
+                                                     (fx< (fxand (fxshr (fx- sdk1 1) 40) 1023) (fxshr (fx- sdk1 1) 50)))))
+                              (let* ((v2 (fxshr w2 4)) (sd2 (fx- sdk1 1)) (sp (fxand (fxshr sd2 28) 4095))
+                                     ((stk1 !i32-vec) (put (put (put stk sp (fx+ top 1)) (fx+ sp 1) (fxand cur 1073741823)) (fx+ sp 2) (fxshr cur 30))))
+                                (cbor-tape-emit (strbuf-push-u32! sb (fxor k3b (fxshl (fxor 128 v2) 24))) stk1 src tv (fx+ it 2) (fx- lrem 4) (fxshl v2 3) -1 (fx+ sd2 1100316934144))))
                              (t (cbor-tape-emit (strbuf-push-u16! (strbuf-push-byte! sb 98) u16) stk src tv (fx+ it 1) (fx- lrem 3) (fx+ top 1) cur sdk1)))))
                         (t
                          (cbor-tape-emit (strbuf-push-u16! (strbuf-push-byte! sb 98) u16) stk src tv (fx+ it 1) (fx- lrem 3) (fx+ top 1) cur sdk1)))))
@@ -742,6 +748,14 @@
          ((and (fx= __b2 120) (fx<= (fx+ ,ke 2) ,n) (let ((__ln (byte ,s (fx+ ,ke 1)))) (and (or (not __det) (fx>= __ln 24)) (fx<= __ln (fx- ,n (fx+ ,ke 2))) (or (fx= __ln 0) (cbor-utf8-fast ,s (fx+ ,ke 2) __ln)))))
           (let* ((__ln (byte ,s (fx+ ,ke 1))) (__st (fx+ ,ke 2)))
             (cbor-tape-loop (put ,tv1 (fx+ ,ti 1) (fxor 3 (fxor (fxshl __ln 4) (fxshl __st 32)))) ,stk ,s ,n (fx+ __st __ln) (fx+ ,ti 2) (fx+ ,sz (fx+ (fx+ 3 __ln) (head-size-in 0 __ln))) (fx- ,krem 2) __nt ,cur ,sp-d)))
+         ((and (fx> __b2 128) (fx< __b2 152)
+               (let ((__lo (fxand __b2 31)) (__curd (fxand (fxshr ,sp-d 12) 1023)) (__mdc (fxand (fxshr ,sp-d 32) 1023)))
+                 (and (fx< __curd __mdc) (fx<= __lo (fx- ,n (fx+ ,ke 1))) (fx<= __lo (fx- ,krem 2)))))
+          (let* ((__lo (fxand __b2 31)) (__sp (fxand ,sp-d 4095))
+                 (__curd (fxand (fxshr ,sp-d 12) 1023)) (__md (fxand (fxshr ,sp-d 22) 1023))
+                 (__sd1 (fx+ ,sp-d (if (fx> (fx+ __curd 1) __md) 4198404 4100)))
+                 ((__stk1 !i32-vec) (put (put (put (put ,stk __sp (fx+ ,top 1)) (fx+ __sp 1) (fxand ,cur 1073741823)) (fx+ __sp 2) (fxshr ,cur 30)) (fx+ __sp 3) (fx+ ,ti 1))))
+            (cbor-tape-loop (put ,tv1 (fx+ ,ti 1) (fxor 4 (fxshl __lo 4))) __stk1 ,s ,n (fx+ ,ke 1) (fx+ ,ti 2) (fx+ ,sz 4) (fx- ,krem 2) (fxshl __lo 3) -1 __sd1)))
          (t (cbor-tape-loop ,tv1 ,stk ,s ,n ,ke (fx+ ,ti 1) (fx+ ,sz 3) (fx- ,krem 1) (fx+ ,top 1) ,cur ,sp-d)))))
 
   ;; Flat O(1)-stack zero-alloc CBOR preorder tape decoder (top < 0 pops/finishes in-loop; 0 wr_slow on hot path).
