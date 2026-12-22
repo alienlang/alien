@@ -1,5 +1,15 @@
 #!/usr/bin/env alien-run
 (import sh :as sh)
+(import str :as s)
+
+;; Resolve host --target triple for native Alien --out-obj compiles.
+(def- host-target () -> str !exec
+  (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal os-name "Darwin") "aarch64-apple-darwin")
+      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
 
 ;; Explicit source list avoids linking any incidental files added under core/.
 (def- core-srcs () -> (list str)
@@ -20,11 +30,20 @@
 (def- alien-build ((source str) (caps str) (bin str)) -> (list str)
   (list "./build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps "--file" source "--bin" bin))
 
-;; Compile a harness and the freestanding core for the local Linux host.
+;; Build a Pure-Alien FFI test module to a relocatable host object.
+(def- alien-obj ((source str) (caps str) (obj str)) -> (list str) !exec
+  (list "./build/alien" "--target" (host-target) "--strict-types" "--caps" caps "-O2" "--file" source "--out-obj" obj))
+
+;; Compile a C harness and the freestanding core for the local Linux host.
 (def- c-build ((cc str) (source str) (bin str)) -> (list str)
   (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
                 source "-pthread" "-o" bin)
           (core-srcs)))
+
+;; Link a Pure-Alien FFI object + ABI bridge against the freestanding core.
+(def- aln-link ((cc str) (obj str) (defs (list str)) (bin str)) -> (list str)
+  (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core")
+          (append defs (append (list obj "tests/touch/touch_test_abi.c" "-pthread" "-o" bin) (core-srcs)))))
 
 ;; Capture the replay output in binary-safe form without dumping its full byte stream.
 (def- replay ((bin str) (input str) (output str)) -> i64 (!exec !io !fs)
@@ -42,7 +61,9 @@
 ;; Exercise the freestanding C11 core, checked compiler and byte-exact parity.
 (def- smoke ((cc str) (dir str)) -> i64 (!io !exec !fs)
   (let* ((wave1a (cat dir "/wave1a"))
+         (wave1b-o (cat dir "/wave1b.o"))
          (wave1b (cat dir "/wave1b"))
+         (diff-c-o (cat dir "/diff-c.o"))
          (diff-c (cat dir "/diff-c"))
          (diff-alien (cat dir "/diff-alien"))
          (corpus (cat dir "/corpus"))
@@ -53,13 +74,15 @@
          (rc (run-stages
                (list (alien-build "tests/touch/test_wave1a_alien.aln" "io" wave1a)
                      (list wave1a "--call" "main")
-                     (c-build cc "tests/touch/test_wave1b_core.c" wave1b)
+                     (alien-obj "tests/touch/test_wave1b_core.aln" "ffi,io" wave1b-o)
+                     (aln-link cc wave1b-o (list "-DAM_TEST_WITH_PTHREAD") wave1b)
                      (list wave1b)
                      (alien-build "examples/touch/emit_bytecode.aln" "io,fs" emit)
                      (list emit "examples/touch/counter.aln" counter)
                      (c-build cc "tests/touch/test_counter_smoke.c" test-count)
                      (list test-count counter)
-                     (c-build cc "tests/touch/test_phase1_diff_fuzz_c.c" diff-c)
+                     (alien-obj "tests/touch/test_phase1_diff_fuzz_c.aln" "ffi,io" diff-c-o)
+                     (aln-link cc diff-c-o nil diff-c)
                      (alien-build "tests/touch/test_phase1_diff_fuzz.aln" "io,fs-ro" diff-alien)
                      (list diff-c "generate" corpus)))))
     (if (not (= rc 0)) rc
