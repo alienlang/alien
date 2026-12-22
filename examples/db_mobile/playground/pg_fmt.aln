@@ -1,0 +1,273 @@
+;;; examples/db_mobile/playground/pg_fmt.aln -- Pure-Alien formatting and JSON serialization helpers for the
+;;; AlienDB Mobile playground core: JS-parity byte/latency/toFixed/locale formatters, defensive JSON field
+;;; readers, manifest validation, and the render-node / UI-patch serializers shared by pg_layout and pg_view.
+
+(module pg_fmt
+  (export f64-round-js format-bytes-str format-latency-str valid-manifest-doc-p map-pos-int first-pos max-i64
+          f64-nan jstr jnum jint jtrue jlen fixed3-str group3 jq kt kb kn join-c sec vj vleaf vbox vnode vel vtx vid)
+  (import json :as json)
+
+  ;; Return max JS safe integer (2^53 - 1) for manifest field validation.
+  (def- max-safe-int () -> i64 9007199254740991)
+
+  ;; Check whether f64 value x is finite (neither NaN nor +/-Inf).
+  (def- f64-finite-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Round finite f64 x using JS Math.round semantics: floor(x + 0.5).
+  (def f64-round-js ((x f64)) -> f64
+    (f64-floor (f64+ x 0.5)))
+
+  ;; Format signed scaled integer q with 1 decimal place into a string.
+  (def- fmt-dec1 ((q i64)) -> str
+    (if (fx< q 0)
+      (cat "-" (fmt-dec1 (fx- 0 q)))
+      (cat (str (fx/ q 10)) "." (str (fxmod q 10)))))
+
+  ;; Format signed scaled integer q with 2 decimal places (zero-padded) into a string.
+  (def- fmt-dec2 ((q i64)) -> str
+    (if (fx< q 0)
+      (cat "-" (fmt-dec2 (fx- 0 q)))
+      (let ((frac (fxmod q 100)))
+        (cat (str (fx/ q 100)) "." (if (fx< frac 10) "0" "") (str frac)))))
+
+  ;; Exact Dekker TwoProd rounded integer for x * scale (scale in {10, 100, 1000}), matching JS toFixed(1|2|3) bit-for-bit.
+  (def- f64-round-scaled ((x f64) (scale f64)) -> i64
+    (if (f64< x 0.0)
+      (fx- 0 (f64-round-scaled (f64- 0.0 x) scale))
+      (let* ((p (f64* x scale))
+             (c (f64* 134217729.0 x))
+             (xh (f64- c (f64- c x)))
+             (xl (f64- x xh))
+             (err (f64+ (f64- (f64* xh scale) p) (f64* xl scale)))
+             (fl (f64-floor p))
+             (frac (f64- p fl))
+             (q (f64->int fl)))
+        (cond
+          ((f64> frac 0.5) (fx+ q 1))
+          ((f64< frac 0.5) q)
+          ((f64< err 0.0) q)
+          (t (fx+ q 1))))))
+
+  ;; Format byte count as B, KiB (1dp), or MiB (2dp) matching JS formatBytes edge-for-edge.
+  (def format-bytes-str ((raw f64)) -> str
+    (cond
+      ((not (f64= raw raw)) "0 B")
+      ((not (f64-finite-p raw)) (if (f64< raw 0.0) "-Infinity B" "Infinity MiB"))
+      ((f64< raw 1024.0)
+       (if (and (f64= raw (f64-trunc raw)) (f64> raw -1.0e15))
+         (cat (str (f64->int raw)) " B")
+         (cat (f64->str raw) " B")))
+      ((f64< raw 1048576.0)
+       (cat (fmt-dec1 (f64-round-scaled (f64/ raw 1024.0) 10.0)) " KiB"))
+      ((f64< raw 1.0e20)
+       (cat (fmt-dec2 (f64-round-scaled (f64/ raw 1048576.0) 100.0)) " MiB"))
+      (t (cat (f64->str (f64/ raw 1048576.0)) " MiB"))))
+
+  ;; Format latency in milliseconds as "--", "<n> us", "<2dp> ms", or "<1dp> ms" matching JS edge-for-edge.
+  (def format-latency-str ((ms f64)) -> str
+    (cond
+      ((not (f64-finite-p ms)) "--")
+      ((f64< ms 1.0)
+       (if (f64< ms -1.0e14)
+         (cat (f64->str (f64* ms 1000.0)) " us")
+         (let ((us (f64->int (f64-round-js (f64* ms 1000.0)))))
+           (cat (str us) " us"))))
+      ((f64< ms 10.0)
+       (cat (fmt-dec2 (f64-round-scaled ms 100.0)) " ms"))
+      ((f64< ms 1.0e16)
+       (cat (fmt-dec1 (f64-round-scaled ms 10.0)) " ms"))
+      (t (cat (f64->str ms) " ms"))))
+
+  ;; Check whether byte c is lowercase hex [0-9a-f].
+  (def- lower-hex-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+
+  ;; Verify s[i..n) consists solely of lowercase hex digits.
+  (def- lower-hex-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((lower-hex-byte-p (byte s i)) (lower-hex-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Check whether v is a 64-character lowercase hex SHA-256 string.
+  (def- (valid-sha256-p a) ((v a)) -> bool
+    (and (stringp v) (fx= (len v) 64) (lower-hex-loop v 0 64)))
+
+  ;; Check whether v is a positive safe integer in [1, 2^53 - 1].
+  (def- (pos-safe-int-p a) ((v a)) -> bool
+    (and (fixnump v) (fx> v 0) (fx<= v (max-safe-int))))
+
+  ;; Validate one manifest.modules entry against its expected filename.
+  (def- (valid-module-entry-p a) ((mods a) (key str) (fname str)) -> bool
+    (if (not (and (mapp mods) (has mods key)))
+      nil
+      (let ((m (get mods key)))
+        (and (mapp m)
+             (has m "file") (equal (get m "file") fname)
+             (has m "bytes") (pos-safe-int-p (get m "bytes"))
+             (has m "sha256") (valid-sha256-p (get m "sha256"))
+             (or (not (has m "gzip9_bytes")) (pos-safe-int-p (get m "gzip9_bytes")))))))
+
+  ;; Validate parsed playground_manifest.json document map.
+  (def (valid-manifest-doc-p a) ((doc a)) -> bool
+    (and (mapp doc)
+         (has doc "schema") (equal (get doc "schema") "alien.db_mobile.playground.v1")
+         (has doc "modules") (mapp (get doc "modules"))
+         (has doc "assets") (mapp (get doc "assets"))
+         (valid-module-entry-p (get doc "modules") "profile_full" "profile_full.wasm")
+         (valid-module-entry-p (get doc "modules") "profile_seal" "profile_seal.wasm")
+         (valid-module-entry-p (get doc "modules") "playground_core" "playground_core.wasm")
+         (or (not (has doc "scorecard")) (mapp (get doc "scorecard")))))
+
+  ;; Extract positive safe integer from map m at key k, or -1 if absent/invalid.
+  (def (map-pos-int a) ((m a) (k str)) -> i64
+    (if (and (mapp m) (has m k) (pos-safe-int-p (get m k)))
+      (json/get-int m k -1)
+      -1))
+
+  ;; Pick first positive safe integer from a, then fallback b, else -1.
+  (def first-pos ((a i64) (b i64)) -> i64
+    (cond
+      ((fx> a 0) a)
+      ((fx> b 0) b)
+      (t -1)))
+
+  ;; Return maximum of two i64 values.
+  (def max-i64 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Return IEEE-754 NaN for absent or non-numeric JSON view fields.
+  (def f64-nan () -> f64
+    (f64/ 0.0 0.0))
+
+  ;; Render a parsed JSON scalar as display text (strings verbatim, integers in decimal, floats via f64->str).
+  (def- (jdisp a) ((v a)) -> str
+    (cond
+      ((stringp v) v)
+      ((fixnump v) (str v))
+      ((f64p v) (f64->str v))
+      ((numberp v) (str v))
+      (t "")))
+
+  ;; Read field k of JSON object m as display text, or "" when absent or null.
+  (def (jstr a) ((m a) (k str)) -> str
+    (if (and (mapp m) (has m k)) (jdisp (get m k)) ""))
+
+  ;; Read numeric field k of JSON object m as f64, or NaN when absent, null, or non-numeric.
+  (def (jnum a) ((m a) (k str)) -> f64
+    (if (and (mapp m) (has m k))
+      (let ((v (get m k)))
+        (cond
+          ((fixnump v) (f64 v))
+          ((f64p v) v)
+          (t (f64-nan))))
+      (f64-nan)))
+
+  ;; Read fixnum field k of JSON object m, or dflt when absent or not an integer.
+  (def (jint a) ((m a) (k str) (dflt i64)) -> i64
+    (if (mapp m) (json/get-int m k dflt) dflt))
+
+  ;; Check whether field k of JSON object m is JSON true.
+  (def (jtrue a) ((m a) (k str)) -> bool
+    (and (mapp m) (has m k) (json/json-true-p (get m k))))
+
+  ;; Return the element count of JSON array field k of m, or 0 when absent or not an array.
+  (def (jlen a) ((m a) (k str)) -> i64
+    (if (and (mapp m) (has m k) (vecp (get m k))) (len (get m k)) 0))
+
+  ;; Format scaled non-negative integer q with 3 zero-padded decimal places.
+  (def- fmt-dec3 ((q i64)) -> str
+    (cat (str (fx/ q 1000)) "." (pad3 (fxmod q 1000))))
+
+  ;; Zero-pad a value r in [0, 999] to exactly 3 decimal digits.
+  (def- pad3 ((r i64)) -> str
+    (cat (cond ((fx< r 10) "00") ((fx< r 100) "0") (t "")) (str r)))
+
+  ;; Format f64 x with 3 decimals matching JS Number.prototype.toFixed(3) exactly for |x| < 1e12.
+  (def fixed3-str ((x f64)) -> str
+    (cond
+      ((not (f64= x x)) "NaN")
+      ((not (f64-finite-p x)) (if (f64< x 0.0) "-Infinity" "Infinity"))
+      ((f64< x 0.0) (cat "-" (fixed3-str (f64- 0.0 x))))
+      ((not (f64< x 1.0e12)) (f64->str x))
+      (t (fmt-dec3 (f64-round-scaled x 1000.0)))))
+
+  ;; Format integer n with en-US thousands separators (JS toLocaleString parity for document counts).
+  ;; Negative values split off the low 3 digits before negating, so the minimum i61 fixnum never overflows; the
+  ;; remainder fix-up is correct whether fx/ floors (as measured on wasm32: -1234 / 1000 = -2) or truncates.
+  (def group3 ((n i64)) -> str
+    (cond
+      ((fx< n 0)
+       (let* ((q (fx/ n 1000))
+              (r0 (fx- n (fx* q 1000)))
+              (hi (if (fx> r0 0) (fx- (fx- 0 q) 1) (fx- 0 q)))
+              (lo (if (fx> r0 0) (fx- 1000 r0) (fx- 0 r0))))
+         (if (fx= hi 0) (cat "-" (str lo)) (cat "-" (group3 hi) "," (pad3 lo)))))
+      ((fx< n 1000) (str n))
+      (t (cat (group3 (fx/ n 1000)) "," (pad3 (fxmod n 1000))))))
+
+  ;; Quote s as a JSON string literal.
+  (def jq ((s str)) -> str
+    (json/quote-str s))
+
+  ;; Serialize one "key":"text" JSON object member.
+  (def kt ((k str) (v str)) -> str
+    (cat (jq k) ":" (jq v)))
+
+  ;; Serialize one "key":true|false JSON object member.
+  (def kb ((k str) (v bool)) -> str
+    (cat (jq k) ":" (if v "true" "false")))
+
+  ;; Serialize one "key":[nodes] JSON object member from pre-joined render-node JSON.
+  (def kn ((k str) (nodes str)) -> str
+    (cat (jq k) ":[" nodes "]"))
+
+  ;; Append non-empty strings xs separated by commas into !strbuf sb in O(total) time.
+  (def- join-loop! ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (cond
+      ((null xs) sb)
+      ((equal (car xs) "") (join-loop! sb (cdr xs) first))
+      (t (join-loop! (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) (car xs)) (cdr xs) nil))))
+
+  ;; Join non-empty strings xs with commas.
+  (def join-c ((xs (list str))) -> str
+    (strbuf-to-str (join-loop! (strbuf-new 256) xs t)))
+
+  ;; Serialize one patch section "key":{members}, or "" when ms is empty.
+  (def sec ((k str) (ms (list str))) -> str
+    (if (null ms) "" (cat (jq k) ":{" (join-c ms) "}")))
+
+  ;; Assemble a UI patch object from pre-serialized sections (empty sections are skipped).
+  (def vj ((secs (list str))) -> str
+    (cat "{" (join-c secs) "}"))
+
+  ;; Serialize a text leaf render node {g, c, t}; the class is omitted when cls is empty.
+  (def vleaf ((tag str) (cls str) (txt str)) -> str
+    (cat "{\"g\":" (jq tag) (if (equal cls "") "" (cat ",\"c\":" (jq cls))) ",\"t\":" (jq txt) "}"))
+
+  ;; Serialize a container render node {g, c, k} around pre-joined child node JSON kids.
+  (def vbox ((tag str) (cls str) (kids str)) -> str
+    (cat "{\"g\":" (jq tag) (if (equal cls "") "" (cat ",\"c\":" (jq cls))) ",\"k\":[" kids "]}"))
+
+  ;; Serialize an element node from tag, class, attribute members, text, and child node JSON, plus an optional action
+  ;; id act dispatched on DOM event ev ("" means click); empty class, text, action, and event members are omitted.
+  (def vnode ((tag str) (cls str) (attrs (list str)) (txt str) (kids (list str)) (act str) (ev str)) -> str
+    (cat "{" (join-c (list (kt "g" tag) (if (equal cls "") "" (kt "c" cls))
+                           (if (null attrs) "" (cat "\"at\":{" (join-c attrs) "}"))
+                           (if (equal txt "") "" (kt "t" txt)) (if (equal act "") "" (kt "a" act))
+                           (if (equal ev "") "" (kt "on" ev)) (if (null kids) "" (cat "\"k\":[" (join-c kids) "]"))))
+         "}"))
+
+  ;; Serialize an action-free element node from tag, class, attribute members, and child node JSON strings.
+  (def vel ((tag str) (cls str) (attrs (list str)) (kids (list str))) -> str
+    (vnode tag cls attrs "" kids "" ""))
+
+  ;; Serialize a DOM text node.
+  (def vtx ((s str)) -> str
+    (cat "{\"g\":\"#t\",\"t\":" (jq s) "}"))
+
+  ;; Serialize a text-content element carrying an id attribute (and optional class).
+  (def vid ((tag str) (cls str) (id str) (txt str)) -> str
+    (cat "{\"g\":" (jq tag) (if (equal cls "") "" (cat ",\"c\":" (jq cls)))
+         ",\"at\":{\"id\":" (jq id) "},\"t\":" (jq txt) "}")))

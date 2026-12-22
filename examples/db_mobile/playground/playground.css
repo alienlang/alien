@@ -21,9 +21,9 @@
   --danger-bg: rgba(248, 113, 113, 0.14);
   --info-bg: rgba(56, 189, 248, 0.14);
   --bar-track: #1b2847;
-  --bar-alien: linear-gradient(90deg, #0ea5e9, #34d399);
-  --bar-sqljs: linear-gradient(90deg, #64748b, #94a3b8);
-  --bar-seal: linear-gradient(90deg, #a78bfa, #38bdf8);
+  --bar-alien-fill: #22c3a6;
+  --bar-sqljs-fill: #7c8ba1;
+  --bar-seal-fill: #7aa6f9;
   --radius: 14px;
   --radius-sm: 10px;
   --shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
@@ -51,9 +51,9 @@
     --danger-bg: rgba(220, 38, 38, 0.11);
     --info-bg: rgba(2, 132, 199, 0.11);
     --bar-track: #e2e8f0;
-    --bar-alien: linear-gradient(90deg, #0284c7, #10b981);
-    --bar-sqljs: linear-gradient(90deg, #64748b, #94a3b8);
-    --bar-seal: linear-gradient(90deg, #7c3aed, #0284c7);
+    --bar-alien-fill: #0ea38a;
+    --bar-sqljs-fill: #7c8ba1;
+    --bar-seal-fill: #4f5fe0;
     --shadow: 0 4px 18px rgba(15, 23, 42, 0.08);
   }
 }
@@ -871,47 +871,26 @@ code {
   color: var(--muted);
 }
 
-.bar-progress {
-  -webkit-appearance: none;
-  appearance: none;
+.bar-svg {
+  display: block;
   width: 100%;
   height: 10px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--bar-track);
-  overflow: hidden;
-  display: block;
 }
 
-.bar-progress::-webkit-progress-bar {
-  background: var(--bar-track);
-  border-radius: 999px;
+.bar-track {
+  fill: var(--bar-track);
 }
 
-.bar-progress::-webkit-progress-value {
-  background: var(--bar-alien);
-  border-radius: 999px;
+.bar-fill {
+  fill: var(--bar-alien-fill);
 }
 
-.bar-progress::-moz-progress-bar {
-  background: var(--bar-alien);
-  border-radius: 999px;
+.bar-fill-sqljs {
+  fill: var(--bar-sqljs-fill);
 }
 
-.bar-progress-sqljs::-webkit-progress-value {
-  background: var(--bar-sqljs);
-}
-
-.bar-progress-sqljs::-moz-progress-bar {
-  background: var(--bar-sqljs);
-}
-
-.bar-progress-seal::-webkit-progress-value {
-  background: var(--bar-seal);
-}
-
-.bar-progress-seal::-moz-progress-bar {
-  background: var(--bar-seal);
+.bar-fill-seal {
+  fill: var(--bar-seal-fill);
 }
 
 .latency-grid {

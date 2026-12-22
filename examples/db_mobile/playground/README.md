@@ -1,8 +1,16 @@
 # AlienDB Mobile Interactive Web Playground
 
-Zero-dependency, strict offline-CSP browser playground running live **AlienDB Mobile** in WebAssembly (`profile_full.wasm` + `playground_core.wasm` + lazy-loaded `profile_seal.wasm`, all zero-import and SHA-256 verified in a 12-file bundle) with Web Worker + OPFS SyncAccessHandle persistence and automatic in-memory fallback when OPFS is unavailable.
+Zero-dependency, strict offline-CSP browser playground running live **AlienDB Mobile** in WebAssembly (`profile_full.wasm` + `playground_core.wasm` + lazy-loaded `profile_seal.wasm`, all zero-import and SHA-256 verified with `web_codec.wasm` in a 13-file bundle) with Web Worker + OPFS SyncAccessHandle persistence and automatic in-memory fallback when OPFS is unavailable.
 
-`playground_core.wasm` (`~72 KiB` `gzip -9`, compiled on demand with `-Os --wasm-strip --wasm-no-eh --wasm-compact` from `playground_core_wasm.aln`, never checked in) trades a small cold transfer footprint to run all pure playground logic in compiled Pure-Alien Wasm32 rather than JS: corpus generation, 32-dim embeddings, ADMC framing, manifest/scorecard logic, UTF-8 validation, formatters, PK recovery, `O(N)` medians, the full panel layout, and every live UI patch (text, classes, enabled state, busy labels, result/note/footprint render trees) through one `pg_view_json` export (core ABI v2, checked via `pg_version` at instantiation; v1 exposed the retired `pg_build_scorecard`, `pg_wasm_size_label`, and `pg_seal_ui_json` exports). Decrypted seal readback is written to the DOM by JS and never enters the core, and replica note lists render in bounded 100-note view chunks. `index.html` is a thin CSP shell with mount slots, and `playground_app.mjs` only moves bytes across a bounds-checked bridge, drives the SDK, and applies patches with a whitelisted tag/attribute DOM builder (text is never parsed as HTML).
+`playground_core.wasm` (`~68 KiB` `gzip -9`, compiled on demand with `-Os --wasm-strip --wasm-no-eh --wasm-compact` from `playground_core_wasm.aln` plus its pure sibling modules, never checked in) trades a small cold transfer footprint to run all pure playground logic in compiled Pure-Alien Wasm32 rather than JS:
+
+- **`pg_data.aln`:** deterministic catalog corpus write ops, replica seed ops, and table schemas as JSON whose BigInt fields are exact `{"$bi": "<digits>"}` objects revived by the bridge, parity-lane PK recovery, sync round budgets and outcome codes, and the worst-case `O(N)` BFPRT median.
+- **`pg_layout.aln`:** the full panel layout, preset query chips, and mode buttons, with every interactive control carrying the action id (`p1:wasm`, `mode:vector`, `add:A`, `seal`, ...) that the bridge dispatches.
+- **`pg_view.aln`:** every live UI patch (text, classes, enabled state, busy labels, result, note, and SVG footprint-bar render trees) through one `pg_view_json` export.
+- **`pg_fmt.aln`:** JS-parity byte, latency, `toFixed(3)`, and locale formatters, manifest validation, and the render node serializers.
+- **`playground_core_wasm.aln`:** the C-ABI layer (core ABI v3, checked via `pg_version` at instantiation) for linear-memory work: 32-dim embeddings of inputs up to the bridge's 16 MiB span cap, ADMC framing, hex previews, zero-copy text validation, and medians.
+
+Decrypted seal readback is written to the DOM by JS and never enters the core, and replica note lists render in bounded 100-note view chunks. `index.html` is a thin CSP shell with mount slots, and `playground_app.mjs` only moves bytes across a bounds-checked bridge (disjoint input/output spans, temporary spans up to 16 MiB), drives the SDK, dispatches core action ids, and applies patches through one fail-closed `buildTree` (per-namespace HTML and SVG tag allowlists, per-tag attribute allowlists, no `on*`, `style`, `srcdoc`, or `javascript:` / `vbscript:` / `data:` values, and text never parsed as HTML). `tests/db_mobile/playground_core_suite.aln` checks the pure modules natively.
 
 ## Live Panels
 
@@ -23,8 +31,9 @@ Zero-dependency, strict offline-CSP browser playground running live **AlienDB Mo
 # 1. Build and verify the offline CSP-clean /db-mobile/ Pages bundle
 ./build/alien-run --lib-dir lib examples/db_mobile/playground/publish_pages.aln --out-dir build/db-mobile-pages
 
-# 2. Run automated Node.js E2E tests against the built bundle
+# 2. Run the Node.js E2E tests against the built bundle (or the full wrapper, which also runs the native core suite)
 node examples/db_mobile/playground/e2e_test.mjs build/db-mobile-pages
+./build/alien-run --lib-dir lib tests/db_mobile/playground_pages_test.aln
 
 # 3. Serve locally over HTTP (desktop or Mobile Safari on iOS Simulator)
 python3 -m http.server 8080 --directory build/db-mobile-pages
