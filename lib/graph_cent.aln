@@ -752,22 +752,6 @@
   (def- reset-bt-sig ((work !f64-vec) (io &i32-vec) (i i64) (tail i64)) -> !f64-vec
     (if (fx>= i tail) work (reset-bt-sig (f64-vec-set work (i32-vec-ref io i) 0.0) io (fx+ i 1) tail)))
 
-  ;; Checked edge relaxation fallback when su >= 1e290 on general recorded-DAG path (guards exact 1e300 overflow).
-  (def- bfs-bt-dag-chk ((su f64) (off i32-vec) (adj i32-vec) (p i64) (end i64) (nd i64)
-                        (ht i64) (dp i64) (st BtState) (io !i32-vec) (work !f64-vec) (out !f64-vec))
-    -> (r/Result f64-vec str)
-    (if (fx< p end)
-      (let* ((v (i32-vec-ref adj p)) (dv (i32-vec-ref io v)))
-        (if (fx< dv nd) (bfs-bt-dag-chk su off adj (fx+ p 1) end nd ht dp st io work out)
-          (let* ((m (f64+ su (f64-vec-ref work v)))
-                 (tail (fxand ht 67108863)) (is-new (if (fx> dv nd) 1 0)))
-            (if (f64< m 1e300)
-              (bfs-bt-dag-chk su off adj (fx+ p 1) end nd (fx+ ht is-new) (fx+ dp 1) st
-                (i32-vec-set (i32-vec-set (i32-vec-set io v nd) tail v) dp v)
-                (f64-vec-set work v m) out)
-              (r/Err "graph: shortest-path multiplicity exceeds numeric range")))))
-      (bfs-bt-dag su off adj end end nd ht dp st io work out)))
-
   ;; Division-free reverse Brandes sweep over recorded shortest-path DAG io[p..end) for general n > 64.
   (def- dep-bt-dag-fast ((work !f64-vec) (sum f64) (io &i32-vec) (p i64) (end i64) (i i64) (n i64)) -> !f64-vec
     (if (fx< p end)
@@ -812,9 +796,7 @@
            (let* ((u (i32-vec-ref io1 head)) (nsu (f64-vec-ref work u))
                   (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1)))
                   (nnd (fx+ (i32-vec-ref io1 u) 1)) (nht (fx+ ht 67108864)))
-             (if (f64< nsu 1e290)
-               (bfs-bt-dag nsu off adj lo hi nnd nht dp st io1 work out)
-               (bfs-bt-dag-chk nsu off adj lo hi nnd nht dp st io1 work out))))
+             (bfs-bt-dag nsu off adj lo hi nnd nht dp st io1 work out)))
           ((not (bt-sig-ok? work io1 n tail))
            (r/Err "graph: shortest-path multiplicity exceeds numeric range"))
           (t
