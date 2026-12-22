@@ -608,6 +608,19 @@
              (string-join (xal-axiom-audit-lines rnames nil) "")
              "\n")))))
 
+;; Renders `#print axioms AlienNative.<thm>` lines whenever a `--typed` module emits ANY explicit
+;; top-level `#print axioms` audit (from laws, contracts, or recursive specs), preserving ACR's
+;; full explicit-audit coverage invariant.
+(def- xal-typed-native-axiom-audits ((pre-nat str) (s-nat str)) -> str
+  (if (or (fx= (len s-nat) 0) (not (xal-str-contains-p pre-nat "#print axioms ")))
+    ""
+    (let ((rnames (xal-collect-theorem-names s-nat 0 nil)))
+      (if (null rnames)
+        ""
+        (cat "-- Axiom audits of emitted AlienNative bridge theorems\n"
+             (string-join (xal-nt-map (lambda (nm) (cat "#print axioms AlienNative." nm "\n")) (reverse rnames) nil) "")
+             "\n")))))
+
 ;; Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import;
 ;; `rec-preds` is the Lean text of the Wave-T15 record shape predicates, emitted after the type declarations.
 (def xal-translate-emit-opts (mod-name defuns tdecls-ord laws def-map tenv use-pre rec-preds)
@@ -621,6 +634,7 @@
              (cg-noself (xal-build-noself-cg-loop mutf cg (map)))
              (mutf-ord (xal-topo-sort mutf cg-noself))
              (s-pre (cond
+                      ((eq use-pre 'open-typed) (xal-emit-prelude-open-typed mod-name))
                       ((eq use-pre 'open) (xal-emit-prelude-open mod-name))
                       (use-pre (xal-emit-prelude-import mod-name))
                       (t (xal-emit-prelude mod-name))))
@@ -652,7 +666,12 @@
                   (vec nil (cdr rq) 0 0)
                   (let* ((s-rec-t (cat (at mut-t-res 1) (at wrap-t-res 1)))
                          (s-laws (xal-emit-laws-loop laws nf def-map cg tenv nil))
-                         (body (bytes-concat (list s-types rec-preds s-nonf s-mut s-wrap s-rec-t s-laws)))
+                         (s-nat (if (eq use-pre 'open-typed)
+                                  (xal-emit-typed-native-ns mod-name nonf-ord mutf-ord wrapf-ord tdecls-ord def-map cg nf cyc tenv rec-preds)
+                                  ""))
+                         (pre-nat (bytes-concat (list s-types (if (eq use-pre 'open-typed) (car rec-preds) rec-preds) s-nonf s-mut s-wrap s-rec-t s-laws)))
+                         (s-nat-ax (if (eq use-pre 'open-typed) (xal-typed-native-axiom-audits pre-nat s-nat) ""))
+                         (body (bytes-concat (list pre-nat s-nat s-nat-ax)))
                          (out (bytes-concat (list s-pre body (xal-prelude-axiom-audits s-pre body use-pre)
                                                   "end " mod-name "\n")))
                          (dcnt (xal-proper-list-len defuns))
@@ -690,25 +709,37 @@
     (let ((nm (xal-roots-def-name (car forms))))
       (xal-roots-def-map (cdr forms) (if (null nm) acc (put acc nm (car forms)))))))
 
-;; Definition names matching one requested root: the exact name, or a module-qualified `m/name` for `name`.
-(def- xal-roots-matches (root keys acc)
+;; Build O(D) lookup map from exact name and `/short` suffix -> list of matching definition symbols.
+(def- xal-roots-index-keys (keys idx)
   (if (null keys)
-    acc
-    (let* ((k (str (car keys)))
-           (hit (or (equal k root)
-                    (and (fx> (len k) (len root))
-                         (equal (sub k (fx- (len k) (fx+ (len root) 1)) (len k)) (cat "/" root))))))
-      (xal-roots-matches root (cdr keys) (if hit (cons (car keys) acc) acc)))))
+    idx
+    (let* ((sym (car keys))
+           (ks (str sym))
+           (sl (xal-str-rfind-slash ks (fx- (len ks) 1)))
+           (idx1 (put idx ks (cons sym (get-or idx ks nil))))
+           (idx2 (if (fx>= sl 0)
+                   (let ((suf (sub ks (fx+ sl 1) (len ks))))
+                     (put idx1 suf (cons sym (get-or idx1 suf nil))))
+                   idx1)))
+      (xal-roots-index-keys (cdr keys) idx2))))
 
-;; Resolves every root to exactly one definition, failing closed on a missing or ambiguous name.
-(def- xal-roots-resolve-all (roots keys acc)
+;; Return the last '/' byte index in `s` at or before `i`, or -1 if absent.
+(def- xal-str-rfind-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (xal-str-rfind-slash s (fx- i 1)))))
+
+;; Resolves every root to exactly one definition in O(D + R), failing closed on missing or ambiguous names.
+(def- xal-roots-resolve-idx (roots idx acc)
   (if (null roots)
     (cons t (reverse acc))
-    (let ((ms (xal-roots-matches (car roots) keys nil)))
+    (let ((ms (get-or idx (car roots) nil)))
       (cond
         ((null ms) (cons nil (cat "--roots: no definition named " (car roots))))
         ((not (null (cdr ms))) (cons nil (cat "--roots: ambiguous definition name " (car roots))))
-        (t (xal-roots-resolve-all (cdr roots) keys (cons (car ms) acc)))))))
+        (t (xal-roots-resolve-idx (cdr roots) idx (cons (car ms) acc)))))))
+
+;; Index all definition keys once and resolve every requested `--roots` entry in O(D + R).
+(def- xal-roots-resolve-all (roots keys acc)
+  (xal-roots-resolve-idx roots (xal-roots-index-keys keys (map)) acc))
 
 ;; Marks every definition reachable from the worklist: any symbol occurring in a kept body that names a definition
 ;; is kept (a conservative over-approximation of the call graph, so no callee is ever dropped).
@@ -756,44 +787,53 @@
 (def xal-translate-program-roots (forms0 mod-name use-pre roots)
   (xal-translate-program-roots-opts forms0 mod-name use-pre roots nil))
 
+;; Pipeline core with `aval-partial-vecs` and optional `--typed` mode (`typed-p`).
+(def- xal-translate-program-roots-core (forms0 mod-name use-pre roots aval-partial-vecs typed-p)
+  (let ((rmap-narrow (if typed-p (xal-nt-collect-refines forms0 (map)) nil)))
+    (xal-let-ok-or xal-fail-mv4
+        ((_internal (cond
+                      ((xal-has-sym-loop (list forms0) '__xat_match_field)
+                       (cons nil "Type error: reserved ADT field marker"))
+                      ((not (null (xal-t15-find-sym (list forms0) "__xal_t18_")))
+                       (cons nil "Reserved extractor name is not allowed in source: __xal_t18_"))
+                      (t (cons t nil))))
+         (t21af (xal-t21a-desugar forms0))
+         (rf0 (xal-t21-refine-desugar t21af))
+         (t18f (xal-t18a-desugar (xal-mv-box-forms rf0)))
+         (nforms (if (xal-mnorm-needed-p t18f nil) (xal-mnorm-eval t18f nil) (cons t t18f)))
+         (_pc (xal-t9c-precheck-raw nforms))
+         (mforms (xal-expand-modules nforms))
+         (t21f (xal-t21-dyn-desugar mforms nforms roots))
+         (t18bf (xal-t18b-desugar t21f roots))
+         (t15 (xal-t15-desugar t18bf))
+         (tforms (xal-t9c-desugar (at t15 0)))
+         (forms1 (xal-expand-thread-forms tforms))
+         (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))
+         (pinfo (xal-verify-purity-and-parse forms)))
+      (let ((parsed (cdr pinfo)))
+        (bind (defuns tdecls0 laws def-map tenv00 top-other)
+          (xal-collect-parsed-loop parsed nil nil nil nil (map) (map) (map) (map) (map))
+          (bind (tdecls tenv0) (xal-t21a-resolve-tenv tdecls0 tenv00)
+            (let* ((tenv (xal-tenv-with-rmap tenv0 (at t15 2)))
+                   (tc (if typed-p (xal-check-typed-collisions tdecls defuns laws) (cons t nil)))
+                   (vres (if (car tc) (with-arena (xal-translate-validate-opts tdecls defuns laws top-other tenv aval-partial-vecs)) tc)))
+              (if (null (car vres))
+                (values nil (cdr vres) 0 0)
+                (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
+                  (if (null (car t14))
+                    (values nil (cdr t14) 0 0)
+                    (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv
+                               (if typed-p 'open-typed use-pre)
+                               (if typed-p (cons (at t15 1) rmap-narrow) (at t15 1)))))
+                      (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))))))
+
 ;; Pipeline core with `aval-partial-vecs` option for law-free partial-correctness AVal extraction of `i64`/`i32`/`u8` make/ref/set ops.
 (def xal-translate-program-roots-opts (forms0 mod-name use-pre roots aval-partial-vecs)
-  (xal-let-ok-or xal-fail-mv4
-      ((_internal (cond
-                    ((xal-has-sym-loop (list forms0) '__xat_match_field)
-                     (cons nil "Type error: reserved ADT field marker"))
-                    ((not (null (xal-t15-find-sym (list forms0) "__xal_t18_")))
-                     (cons nil "Reserved extractor name is not allowed in source: __xal_t18_"))
-                    (t (cons t nil))))
-       (t21af (xal-t21a-desugar forms0))
-       (rf0 (xal-t21-refine-desugar t21af))
-       (t18f (xal-t18a-desugar (xal-mv-box-forms rf0)))
-       (nforms (if (xal-mnorm-needed-p t18f nil) (xal-mnorm-eval t18f nil) (cons t t18f)))
-       ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
-       ;; an ordinary top-level `m/ord` declaration.  The raw pre-check keeps a hand-written qualified trait
-       ;; or method name rejected, since only the flattener may introduce a `/`.
-       (_pc (xal-t9c-precheck-raw nforms))
-       (mforms (xal-expand-modules nforms))
-       (t21f (xal-t21-dyn-desugar mforms nforms roots))
-       (t18bf (xal-t18b-desugar t21f roots))
-       (t15 (xal-t15-desugar t18bf))
-       (tforms (xal-t9c-desugar (at t15 0)))
-       (forms1 (xal-expand-thread-forms tforms))
-       (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))
-       (pinfo (xal-verify-purity-and-parse forms)))
-    (let ((parsed (cdr pinfo)))
-      (bind (defuns tdecls0 laws def-map tenv00 top-other)
-        (xal-collect-parsed-loop parsed nil nil nil nil (map) (map) (map) (map) (map))
-        (bind (tdecls tenv0) (xal-t21a-resolve-tenv tdecls0 tenv00)
-          (let* ((tenv (xal-tenv-with-rmap tenv0 (at t15 2)))
-                 (vres (with-arena (xal-translate-validate-opts tdecls defuns laws top-other tenv aval-partial-vecs))))
-            (if (null (car vres))
-              (values nil (cdr vres) 0 0)
-             (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
-              (if (null (car t14))
-                (values nil (cdr t14) 0 0)
-              (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre (at t15 1))))
-                (values (at r 0) (at r 1) (at r 2) (at r 3))))))))))))
+  (xal-translate-program-roots-core forms0 mod-name use-pre roots aval-partial-vecs nil))
+
+;; Pipeline core for `--typed --import-prelude`.
+(def xal-translate-program-roots-typed (forms0 mod-name roots)
+  (xal-translate-program-roots-core forms0 mod-name 'open-typed roots nil t))
 
 ;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.
 (def xal-translate-program (forms0 mod-name)

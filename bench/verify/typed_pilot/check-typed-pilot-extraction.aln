@@ -1,0 +1,118 @@
+#!/usr/bin/env alien-run
+;;; Compare or regenerate the three `--typed` pilot Lean 4 extractions via run_verify.aln,
+;;; passing explicit ALIEN_TRUSTED_BIN_DIR / ALIEN_TRUSTED_SCRIPTS_DIR to every child and
+;;; staging ONE closed 0700 regular-file snapshot (via `pilot_snap`: O_NOFOLLOW|REGONLY open,
+;;; `/proc/self/fd/<fd>` exact confinement, and `fd-pread`) shared across freshness checks
+;;; and full-envelope raw byte-offset top-level `M` parity checks.
+(import sh :as sh)
+(import str :as s)
+(import pilot_snap :as ps)
+
+;; Enforce raw byte-for-byte equality of complete header + top-level `M` body against baseline under `sroot`.
+(def- check-top-m-parity ((sroot str) (base-rel str) (base-mod str) (typed-rel str) (typed-mod str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((br (ps/read-reg-fd sroot base-rel))
+         (tr (ps/read-reg-fd sroot typed-rel)))
+    (if (or (not (eq (car br) 'ok)) (not (eq (car tr) 'ok)))
+      (progn (print-err (cat "[FAIL] top-M parity: missing " base-rel " or " typed-rel)) 1)
+      (let ((bs (ps/raw-base-m-slice (cdr br) base-mod))
+            (ts (ps/raw-typed-m-slice (cdr tr) typed-mod)))
+        (if (and (stringp bs) (stringp ts) (fx> (len bs) 0) (equal bs ts))
+          (progn (print (cat "[PASS] " typed-mod " raw top-level M slice matches " base-mod " byte-for-byte (" (str (len bs)) " B)")) 0)
+          (progn (print-err (cat "[FAIL] " typed-mod " raw top-level M slice diverged from baseline " base-mod)) 1))))))
+
+;; Self-test full-envelope byte-offset comparator on exact match, pre-marker injection, CRLF body/tail, EOF newline, legacy axiom lines, and module-name drift.
+(def- run-slice-selftest () -> i64 !io
+  (let* ((bh (ps/expected-base-header "B"))
+         (th (ps/expected-typed-header "T"))
+         (b-ok (cat bh "\ndef f := 1\n#print axioms law1\n\nend B\n"))
+         (t-ok (cat th "\ndef f := 1\n#print axioms law1\n\nnamespace AlienNative\ndef f := 1\nend AlienNative\n\n#print axioms AlienNative.f_aval_bridge\n\nend T\n"))
+         (t-pre (s/replace-all t-ok "variable [AValModel]\n" "def sneaked := 1\nvariable [AValModel]\n"))
+         (t-crlf (cat th "\ndef f := 1\r\n#print axioms law1\n\nnamespace AlienNative\ndef f := 1\nend AlienNative\n\nend T\n"))
+         (t-tcrlf (cat th "\ndef f := 1\n#print axioms law1\n\nnamespace AlienNative\ndef f := 1\nend AlienNative\n\n#print axioms AlienNative.f_aval_bridge\r\n\nend T\n"))
+         (t-noeof (cat th "\ndef f := 1\n#print axioms law1\n\nnamespace AlienNative\ndef f := 1\nend AlienNative\n\nend T"))
+         (t-dropax (cat th "\ndef f := 1\n\nnamespace AlienNative\ndef f := 1\nend AlienNative\n\nend T\n"))
+         (b-mod (cat bh "\ndef f := B.x\n#print axioms law1\n\nend B\n"))
+         (t-mod (cat th "\ndef f := T.x\n#print axioms law1\n\nnamespace AlienNative\ndef f := 1\nend AlienNative\n\nend T\n")))
+    (if (and (ps/top-m-slices-equal-p b-ok "B" t-ok "T")
+             (not (ps/top-m-slices-equal-p b-ok "B" t-pre "T"))
+             (not (ps/top-m-slices-equal-p b-ok "B" t-crlf "T"))
+             (not (ps/top-m-slices-equal-p b-ok "B" t-tcrlf "T"))
+             (not (ps/top-m-slices-equal-p b-ok "B" t-noeof "T"))
+             (not (ps/top-m-slices-equal-p b-ok "B" t-dropax "T"))
+             (not (ps/top-m-slices-equal-p b-mod "B" t-mod "T")))
+      (progn (print "[PASS] typed-pilot extraction raw-slice selftest (exact, pre-marker decl, CRLF body/tail, EOF newline, legacy #print axioms, module-name)") 0)
+      (progn (print-err "[FAIL] typed-pilot extraction raw-slice selftest") 1))))
+
+;; Stage ONE private 0700 regular-file snapshot of `croot` (baselines from trusted `troot`) for both freshness and raw-slice parity.
+(def- stage-extract-snap ((troot str) (croot str)) -> (pair bool str) (!fs !fs-ro !exec !try)
+  (let ((sroot (ps/mktemp-dir-canon "typed_ext_snap")))
+    (if (null sroot)
+      (cons nil "failed to create private 0700 extraction snapshot dir")
+      (let* ((base-files (list "bench/verify/f32_math/F32MathExtracted.lean"
+                               "bench/verify/zstd/ZstdFseExtracted.lean"
+                               "bench/verify/db/AlienDbExtracted.lean"))
+             (cand-files (list "lean-toolchain" "bench/verify/verif_targets.aln"
+                               "bench/verify/f32_math/f32_math_roots.txt" "bench/verify/zstd/zstd_roots.txt"
+                               "bench/verify/typed_pilot/F32MathTypedExtracted.lean"
+                               "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean"
+                               "bench/verify/typed_pilot/AlienDbTypedExtracted.lean"))
+             (r0 (ps/copy-reg-files troot sroot base-files))
+             (r1 (if (eq (car r0) 'ok) (ps/copy-reg-files croot sroot cand-files) r0))
+             (r2 (if (eq (car r1) 'ok) (ps/copy-reg-tree croot sroot "lib") r1)))
+        (if (eq (car r2) 'ok)
+          (cons t sroot)
+          (progn (sh/rm-rf sroot) (cons nil (cdr r2))))))))
+
+;; Run one trusted `run_verify.aln --check-crypto-extraction <mod>` in `sroot` with explicit trusted bin/scripts env.
+(def- check-one ((tbin str) (troot str) (sroot str) (mod str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((runner (sh/path-join tbin "alien-run"))
+         (tlib (sh/path-join troot "lib"))
+         (trv (sh/path-join troot "bench/verify/run_verify.aln"))
+         (env (list (cons "ALIEN_TRUSTED_BIN_DIR" tbin) (cons "ALIEN_TRUSTED_SCRIPTS_DIR" troot)))
+         (r (sh/exec-timeout 180 env (list "/usr/bin/env" "-C" sroot runner "--lib-dir" tlib trv "--check-crypto-extraction" mod) "")))
+    (progn
+      (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
+      (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+      (at r 0))))
+
+;; CLI entry point supporting `--check` (default), `--update`, and `--selftest`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--selftest"))
+      (run-slice-selftest)
+      (let* ((troot (ps/resolve-trusted-root))
+             (tbin (if (fx> (len troot) 0) (ps/resolve-trusted-bin troot) ""))
+             (croot (if (fx> (len troot) 0) (ps/resolve-candidate-root troot) ""))
+             (runner (if (fx> (len tbin) 0) (sh/path-join tbin "alien-run") ""))
+             (tlib (sh/path-join troot "lib"))
+             (trv (sh/path-join troot "bench/verify/run_verify.aln"))
+             (env (list (cons "ALIEN_TRUSTED_BIN_DIR" tbin) (cons "ALIEN_TRUSTED_SCRIPTS_DIR" troot))))
+        (cond
+          ((fx= (len troot) 0)
+           (progn (print-err "[FAIL] typed-pilot extraction: invalid ALIEN_TRUSTED_SCRIPTS_DIR or ALIEN_SCRIPT_PATH") 1))
+          ((fx= (len tbin) 0)
+           (progn (print-err "[FAIL] typed-pilot extraction: trusted alien-run/alien/alien-lean not found") 1))
+          ((equal args (list "--update"))
+           (let ((r (sh/exec-timeout 300 env (list "/usr/bin/env" "-C" croot runner "--lib-dir" tlib trv "--typed-pilot-extract") "")))
+             (progn
+               (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
+               (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+               (at r 0))))
+          ((or (null args) (equal args (list "--check")))
+           (let ((snap (stage-extract-snap troot croot)))
+             (if (not (car snap))
+               (progn (print-err (cat "[FAIL] typed-pilot extraction: " (cdr snap))) 1)
+               (let* ((sroot (cdr snap))
+                      (rc1 (check-one tbin troot sroot "F32MathTypedExtracted"))
+                      (rc2 (check-one tbin troot sroot "ZstdFseTypedExtracted"))
+                      (rc3 (check-one tbin troot sroot "AlienDbTypedExtracted"))
+                      (p1 (check-top-m-parity sroot "bench/verify/f32_math/F32MathExtracted.lean" "F32MathExtracted"
+                                              "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "F32MathTypedExtracted"))
+                      (p2 (check-top-m-parity sroot "bench/verify/zstd/ZstdFseExtracted.lean" "ZstdFseExtracted"
+                                              "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean" "ZstdFseTypedExtracted"))
+                      (p3 (check-top-m-parity sroot "bench/verify/db/AlienDbExtracted.lean" "AlienDbExtracted"
+                                              "bench/verify/typed_pilot/AlienDbTypedExtracted.lean" "AlienDbTypedExtracted"))
+                      (_rm (sh/rm-rf sroot)))
+                 (if (and (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= p1 0) (fx= p2 0) (fx= p3 0)) 0 1)))))
+          (t
+           (progn (print-err "usage: check-typed-pilot-extraction.aln [--check | --update | --selftest]") 2)))))))

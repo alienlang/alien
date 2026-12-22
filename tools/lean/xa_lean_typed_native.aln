@@ -1,0 +1,722 @@
+;;; tools/lean/xa_lean_typed_native.aln
+;;; Wave 2 Lane B: Additive `--typed --import-prelude` native Lean 4 extractor (`M.AlienNative`).
+
+;; --- Section 1: Two-Pass Module- & Import-Aware Range-Refinement Collector ---
+
+;; Extract a single lower/upper integer bound on `v` from comparison atom `atom`, or nil.
+(def- xal-nt-cmp-bound (atom v)
+  (if (or (not (pairp atom)) (not (fx= (xal-proper-list-len atom) 3))) nil
+    (let* ((op (car atom)) (a (cadr atom)) (b (nth 2 atom))
+           (flip (and (eq b v) (numberp a))) (n (if flip a b)))
+      (if (not (or flip (and (eq a v) (numberp b)))) nil
+        (let ((ge (if flip '(<= fx<=) '(>= fx>=))) (gt (if flip '(< fx<) '(> fx>)))
+              (le (if flip '(>= fx>=) '(<= fx<=))) (lt (if flip '(> fx>) '(< fx<))))
+          (cond ((member op ge) (cons 'lo n)) ((member op gt) (cons 'lo (+ n 1)))
+                ((member op le) (cons 'hi n)) ((member op lt) (cons 'hi (- n 1))) (t nil)))))))
+
+;; Qualify bare symbol `nm` under module prefix `pfx` when non-empty.
+(def- xal-nt-qual-sym (pfx nm) (if (fx= (len pfx) 0) nm (sym (cat pfx "/" (string-downcase (str nm))))))
+
+;; Rewrite `alias/T` via module import-alias map `imp` to `target_mod/T` when present.
+(def- xal-nt-unalias-import (ty imp)
+  (let* ((s (string-downcase (str ty))) (sl (xal-str-rfind-slash s (fx- (len s) 1))))
+    (if (fx<= sl 0) ty
+      (let ((a (sub s 0 sl)))
+        (if (has imp a) (sym (cat (get imp a) "/" (sub s (fx+ sl 1) (len s)))) ty)))))
+
+;; Resolve a parameter type symbol through each alias's OWN defining module and import scope.
+(def- xal-nt-resolve-alias (ty aliases imp pfx depth)
+  (if (or (fx<= depth 0) (not (symbolp ty))) ty
+    (let* ((u (xal-nt-unalias-import ty imp)) (q (xal-nt-qual-sym pfx u))
+           (ent (cond ((and (fx> (len pfx) 0) (has aliases q)) (get aliases q)) ((has aliases u) (get aliases u)) (t nil))))
+      (if (null ent) u (xal-nt-resolve-alias (at ent 0) aliases (at ent 2) (at ent 1) (fx- depth 1))))))
+
+;; Match ONLY explicit two-sided conjunctions `(and lo hi)` proving both lower and upper carrier bounds.
+(def- xal-nt-refine-narrow-kind (ty)
+  (if (not (and (pairp ty) (fx= (xal-proper-list-len ty) 3) (symbolp (cadr ty))
+                (pairp (nth 2 ty)) (eq (car (nth 2 ty)) 'and) (fx= (xal-proper-list-len (nth 2 ty)) 3))) nil
+    (let* ((base (car ty)) (v (cadr ty)) (pred (nth 2 ty))
+           (b1 (xal-nt-cmp-bound (cadr pred) v)) (b2 (xal-nt-cmp-bound (nth 2 pred) v))
+           (lo (cond ((and (pairp b1) (eq (car b1) 'lo)) (cdr b1)) ((and (pairp b2) (eq (car b2) 'lo)) (cdr b2)) (t nil)))
+           (hi (cond ((and (pairp b1) (eq (car b1) 'hi)) (cdr b1)) ((and (pairp b2) (eq (car b2) 'hi)) (cdr b2)) (t nil))))
+      (cond ((or (null lo) (null hi)) nil) ((and (eq base 'i64) (= lo 0) (= hi 255)) 'u8)
+            ((and (eq base 'i64) (= lo -2147483648) (= hi 2147483647)) 'i32)
+            ((and (eq base 'i64) (= lo 0) (= hi 4294967295)) 'u32) ((and (eq base 'int) (= lo 0) (= hi 18446744073709551615)) 'u64) (t nil)))))
+
+;; Pass 1: Collect every `(type Name rhs)` paired with its defining module prefix and import map.
+(def- xal-nt-collect-aliases (forms pfx imp aliases)
+  (if (null forms) aliases
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (xaln-tag-p f 'type) (fx= (xal-proper-list-len f) 3) (symbolp (cadr f)))
+         (xal-nt-collect-aliases (cdr forms) pfx imp (put aliases (xal-nt-qual-sym pfx (cadr f)) (vec (nth 2 f) pfx imp))))
+        ((and (pairp f) (xaln-tag-p f 'module) (fx>= (xal-proper-list-len f) 3) (symbolp (cadr f)))
+         (let* ((ms (string-downcase (str (cadr f)))) (npfx (if (fx= (len pfx) 0) ms (cat pfx "/" ms)))
+                (mimp (xal-nt-collect-imports (cddr f) imp)))
+           (xal-nt-collect-aliases (cdr forms) pfx imp (xal-nt-collect-aliases (cddr f) npfx mimp aliases))))
+        (t (xal-nt-collect-aliases (cdr forms) pfx imp aliases))))))
+
+;; Collect `(import Mod :as Alias)` bindings in the current module scope into `imp`.
+(def- xal-nt-collect-imports (forms imp)
+  (xal-nt-foldl (lambda (a f) (if (and (pairp f) (xaln-tag-p f 'import) (fx>= (xal-proper-list-len f) 4) (symbolp (cadr f)) (eq (nth 2 f) ':as) (symbolp (nth 3 f)))
+                                (put a (string-downcase (str (nth 3 f))) (string-downcase (str (cadr f)))) a)) imp forms))
+
+;; Collect narrowed scalar kinds for each parameter of a single defun.
+(def- xal-nt-collect-param-refines (ps aliases imp pfx m)
+  (if (null ps) m
+    (let* ((p (car ps)) (nk (if (and (pairp p) (symbolp (car p)) (pairp (cdr p))) (xal-nt-refine-narrow-kind (xal-nt-resolve-alias (cadr p) aliases imp pfx 8)) nil)))
+      (xal-nt-collect-param-refines (cdr ps) aliases imp pfx (if (null nk) m (put m (car p) nk))))))
+
+;; Pass 2: Walk all defuns and nested modules resolving parameter refinements against the complete alias table.
+(def- xal-nt-collect-refines-walk (forms pfx aliases imp acc)
+  (if (null forms) acc
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (or (xaln-tag-p f 'def) (xaln-tag-p f 'def-) (xaln-tag-p f 'defun) (xaln-tag-p f 'defun-local)) (fx>= (xal-proper-list-len f) 4) (pairp (nth 2 f)))
+         (let* ((h (cadr f)) (nm (cond ((symbolp h) h) ((and (pairp h) (symbolp (car h))) (car h)) (t nil)))
+                (pm (if (null nm) (map) (xal-nt-collect-param-refines (nth 2 f) aliases imp pfx (map)))))
+           (xal-nt-collect-refines-walk (cdr forms) pfx aliases imp (if (fx> (len pm) 0) (put acc (xal-nt-qual-sym pfx nm) pm) acc))))
+        ((and (pairp f) (xaln-tag-p f 'module) (fx>= (xal-proper-list-len f) 3) (symbolp (cadr f)))
+         (let* ((ms (string-downcase (str (cadr f)))) (npfx (if (fx= (len pfx) 0) ms (cat pfx "/" ms))) (mimp (xal-nt-collect-imports (cddr f) imp)))
+           (xal-nt-collect-refines-walk (cdr forms) pfx aliases imp (xal-nt-collect-refines-walk (cddr f) npfx aliases mimp acc))))
+        (t (xal-nt-collect-refines-walk (cdr forms) pfx aliases imp acc))))))
+
+;; Two-pass collector returning `{qualified-fn-sym -> {param-sym -> narrow-kind}}`.
+(def xal-nt-collect-refines (forms acc)
+  (let ((top-imp (xal-nt-collect-imports forms (map)))) (xal-nt-collect-refines-walk forms "" (xal-nt-collect-aliases forms "" top-imp (map)) top-imp acc)))
+
+;; --- Section 2: Native Carrier Descriptors & Eligible Struct Emission ---
+
+;; Return primitive carrier descriptor `(vec kind lean-ty aof non-nil-p guard-kind extra)` for `k`.
+(def- xal-nt-prim-ti (k)
+  (let ((e (assoc k '((i64 "_root_.Int64" "aOfI64" t fix61) (int "_root_.Int" "aOfInt" t none) (bool "_root_.Bool" "aOfBool" nil none)
+                      (u8 "_root_.UInt8" "aOfU8" t none) (i32 "_root_.Int32" "aOfI32" t none) (u32 "_root_.UInt32" "aOfU32" t none)
+                      (u64 "_root_.UInt64" "aOfU64" t none) (str "(_root_.Array _root_.UInt8)" "aOfStr" t none) (nil-lit "_root_.Bool" "aOfBool" nil none)
+                      (u8vec "(_root_.Array _root_.UInt8)" "aOfU8Arr" t none) (i32vec "(_root_.Array _root_.Int32)" "aOfI32Arr" t none)
+                      (i64vec "(_root_.Array _root_.Int64)" "aOfI64Arr" t none)))))
+    (if (null e) nil (vec (car e) (nth 1 e) (cat "_root_.AlienTypedPrelude." (nth 2 e)) (nth 3 e) (nth 4 e) nil))))
+
+;; Return the zero/default Lean literal for scalar carrier descriptor `ti`, or nil if non-scalar.
+(def- xal-nt-default-val (ti)
+  (let ((e (assoc (at ti 0) '((int . "(0 : _root_.Int)") (i64 . "(0 : _root_.Int64)") (bool . "false")
+                              (u8 . "(0 : _root_.UInt8)") (i32 . "(0 : _root_.Int32)")
+                              (u32 . "(0 : _root_.UInt32)") (u64 . "(0 : _root_.UInt64)")))))
+    (if (null e) nil (cdr e))))
+
+;; Resolve a list of Alien type expressions to native carrier descriptors, or nil on any unsupported type.
+(def- xal-nt-type-list-info (tys el-s el-d smap dmap acc)
+  (if (null tys) (reverse acc)
+    (let ((ti (xal-nt-type-info (car tys) el-s el-d smap dmap)))
+      (if (null ti) nil (xal-nt-type-list-info (cdr tys) el-s el-d smap dmap (cons ti acc))))))
+
+;; Build canonical right-nested `Prod` type rope (unique shape across `pair`, `cons`, and `tuple2..4`).
+(def- xal-nt-prod-rope (a b) (list "(_root_.Prod " a " " b ")"))
+
+;; Build nested-`Prod` descriptor for a flat 1..4-element tuple carrier using canonical `xal-nt-prod-rope`.
+(def- xal-nt-tuple-info (tis)
+  (let ((k (xal-proper-list-len tis)))
+    (cond
+      ((fx= k 1) (let ((a (car tis))) (vec 'tuple1 (at a 1) (list "(_root_.AlienTypedPrelude.aOfTuple1 " (at a 2) ")") t 'none tis)))
+      ((fx= k 2) (let ((a (nth 0 tis)) (b (nth 1 tis))) (vec 'tuple2 (xal-nt-prod-rope (at a 1) (at b 1)) (list "(_root_.AlienTypedPrelude.aOfTuple2 " (at a 2) " " (at b 2) ")") t 'none tis)))
+      ((fx= k 3) (let ((a (nth 0 tis)) (b (nth 1 tis)) (c (nth 2 tis))) (vec 'tuple3 (xal-nt-prod-rope (at a 1) (xal-nt-prod-rope (at b 1) (at c 1))) (list "(_root_.AlienTypedPrelude.aOfTuple3 " (at a 2) " " (at b 2) " " (at c 2) ")") t 'none tis)))
+      ((fx= k 4) (let ((a (nth 0 tis)) (b (nth 1 tis)) (c (nth 2 tis)) (d (nth 3 tis))) (vec 'tuple4 (xal-nt-prod-rope (at a 1) (xal-nt-prod-rope (at b 1) (xal-nt-prod-rope (at c 1) (at d 1)))) (list "(_root_.AlienTypedPrelude.aOfTuple4 " (at a 2) " " (at b 2) " " (at c 2) " " (at d 2) ")") t 'none tis)))
+      (t nil))))
+
+;; Map a pure Alien type expression to its native Lean 4 carrier descriptor, or nil if unsupported.
+(def xal-nt-type-info (ty el-s el-d smap dmap)
+  (cond
+    ((null ty) nil)
+    ((symbolp ty)
+     (let ((pk (assoc ty '((i64 . i64) (int . int) (bool . bool) (str . str) (string . str)
+                           (u8-vec . u8vec) (i32-vec . i32vec) (i64-vec . i64vec)))))
+       (cond ((not (null pk)) (xal-nt-prim-ti (cdr pk)))
+             ((has el-s ty)
+              (let* ((sn (xal-lean-type-ident ty)) (srec (get smap ty))
+                     (raw-p (or (xal-struct-raw-i64-p srec) (xal-struct-raw-f64-p srec))))
+                (vec 'struct sn (cat "aOf_" sn) t (if raw-p 'none 'struct-valid) ty)))
+             (t nil))))
+    ((not (pairp ty)) nil)
+    (t (let ((hd (car ty)) (n (xal-proper-list-len ty)))
+         (cond
+           ((and (or (eq hd 'vec) (eq hd 'list) (eq hd '?)) (fx= n 2))
+            (let ((ei (xal-nt-type-info (cadr ty) el-s el-d smap dmap)))
+              (cond ((null ei) nil)
+                    ((eq hd 'vec) (vec 'vec (list "(_root_.Array " (at ei 1) ")") (list "(_root_.AlienTypedPrelude.aOfBoxedVec " (at ei 2) ")") t 'none ei))
+                    ((eq hd 'list) (vec 'list (list "(_root_.List " (at ei 1) ")") (list "(_root_.AlienTypedPrelude.aOfList " (at ei 2) ")") nil 'none ei))
+                    ((at ei 3) (vec 'opt (list "(_root_.Option " (at ei 1) ")") (list "(_root_.AlienTypedPrelude.aOfOpt " (at ei 2) ")") nil 'none ei))
+                    (t nil))))
+           ((and (eq hd 'pair) (fx= n 3))
+            (let ((t1 (xal-nt-type-info (cadr ty) el-s el-d smap dmap)) (t2 (xal-nt-type-info (nth 2 ty) el-s el-d smap dmap)))
+              (if (or (null t1) (null t2)) nil (vec 'pair (xal-nt-prod-rope (at t1 1) (at t2 1)) (list "(_root_.AlienTypedPrelude.aOfPair " (at t1 2) " " (at t2 2) ")") t 'none (cons t1 t2)))))
+           ((and (eq hd 'tuple) (fx>= n 2) (fx<= n 5))
+            (let ((tis (xal-nt-type-list-info (cdr ty) el-s el-d smap dmap nil))) (if (null tis) nil (xal-nt-tuple-info tis))))
+           (t nil))))))
+
+;; Select monomorphic immutable structs whose fields all have native carriers.
+(def- xal-nt-select-types (tdecls el-s el-d smap dmap)
+  (if (null tdecls) (cons el-s el-d)
+    (let* ((td (car tdecls)) (rec (cdr td)) (nm (at rec 0)))
+      (xal-nt-select-types (cdr tdecls)
+        (if (and (eq (car td) 'struct) (at rec 3) (null (at rec 4)) (null (at rec 5))
+                 (not (xal-t21a-nt-srec-p rec)) (not (null (xal-nt-type-list-info (at rec 2) el-s el-d smap dmap nil))))
+          (put el-s nm t) el-s)
+        el-d smap dmap))))
+
+;; Render field lines, `aOf_*` payload entries, and `*_valid` conjuncts for one eligible struct.
+(def- xal-nt-emit-struct-parts (fs fts el-s el-d smap dmap f-acc e-acc v-acc)
+  (if (null fs) (vec (bytes-concat (reverse f-acc)) (string-join (reverse e-acc) ", ") (if (null v-acc) "True" (string-join (reverse v-acc) " /\\ ")))
+    (let* ((ti (xal-nt-type-info (car fts) el-s el-d smap dmap)) (fl (xal-lean-ident (car fs))) (gk (at ti 4))
+           (t1 (xal-nt-rope-str (at ti 1))) (t2 (xal-nt-rope-str (at ti 2)))
+           (vc (cond ((eq gk 'fix61) (cat "_root_.AlienTypedPrelude.alienInFix61I64 s." fl))
+                     ((eq gk 'struct-valid) (cat t1 "_valid s." fl)) (t nil))))
+      (xal-nt-emit-struct-parts (cdr fs) (cdr fts) el-s el-d smap dmap
+        (cons (cat "  " fl " : " t1 "\n") f-acc) (cons (cat t2 " s." fl) e-acc) (if (null vc) v-acc (cons vc v-acc))))))
+
+;; Emit Lean `structure`, `<T>_valid`, and `aOf_<T>` definitions for all eligible structs.
+(def- xal-nt-emit-types (tdecls el-s el-d smap dmap acc)
+  (if (null tdecls) (bytes-concat (reverse acc))
+    (let* ((td (car tdecls)) (rec (cdr td)))
+      (xal-nt-emit-types (cdr tdecls) el-s el-d smap dmap
+        (if (and (eq (car td) 'struct) (has el-s (at rec 0)))
+          (let* ((sn (at rec 0)) (ln (xal-lean-type-ident sn)) (raw0 (xal-struct-raw-i64-p rec))
+                 (tag (xal-lean-str (cat "__struct_" (str sn))))
+                 (ps (xal-nt-emit-struct-parts (at rec 1) (at rec 2) el-s el-d smap dmap nil nil nil))
+                 (aof (if raw0 (cat "_root_.AlienPrelude.AVal.rawStruct 0 " tag " [" (at ps 1) "]")
+                        (cat "_root_.AlienPrelude.AVal.vec (_root_.AlienPrelude.AVal.sym " tag " :: [" (at ps 1) "])"))))
+            (cons (cat "structure " ln " where\n" (at ps 0) "\ndef " ln "_valid (s : " ln ") : Prop := " (if raw0 "True" (at ps 2))
+                       "\ndef aOf_" ln " (s : " ln ") : _root_.AlienPrelude.AVal := " aof "\n\n") acc))
+          acc)))))
+
+;; --- Section 3: Native Expression Lowering & Descriptor-Preserving Coercions ---
+
+;; Tail-recursively flatten nested rope stack `stk` into reverse chunk list `acc` in O(|r|) time, O(1) call stack.
+(def- xal-nt-rope-flat (stk acc)
+  (if (null stk) acc
+    (let ((h (car stk)) (tl (cdr stk)))
+      (cond ((null h) (xal-nt-rope-flat tl acc)) ((stringp h) (xal-nt-rope-flat tl (cons h acc)))
+            ((pairp h) (xal-nt-rope-flat (cons (car h) (cons (cdr h) tl)) acc)) (t (xal-nt-rope-flat tl acc))))))
+
+;; Materialize a nested expression or carrier-type rope once at emission boundary in O(|r|).
+(def xal-nt-rope-str (r) (bytes-concat (reverse (xal-nt-rope-flat (list r) nil))))
+
+;; Interleave separator `sep` between rope fragments `xs` in O(|xs|) without string copying.
+(def- xal-nt-rope-join (xs sep acc)
+  (cond ((null xs) (reverse acc)) ((null (cdr xs)) (reverse (cons (car xs) acc)))
+        (t (xal-nt-rope-join (cdr xs) sep (cons sep (cons (car xs) acc))))))
+
+;; Return the carrier kind tag of an expression-lowering result `(rope . ti)`.
+(def- xal-nt-res-kind (res) (at (cdr res) 0))
+
+;; Coerce a lowered numeric rope to exact `_root_.Int`, or nil if non-numeric.
+(def- xal-nt-as-int (res)
+  (let ((c (car res)) (k (xal-nt-res-kind res)))
+    (cond ((eq k 'int) c) ((or (eq k 'i64) (eq k 'i32)) (list "(" c ").toInt"))
+          ((member k '(u8 u32 u64)) (list "(_root_.Int.ofNat (" c ").toNat)")) (t nil))))
+
+;; Coerce a lowered numeric rope to target width `tk` (`'i64` or `'u64`), or nil if non-numeric.
+(def- xal-nt-as-w64 (res tk)
+  (if (eq (xal-nt-res-kind res) tk) (car res)
+    (let ((i (xal-nt-as-int res))) (if (null i) nil (list (if (eq tk 'i64) "(_root_.Int64.ofInt (" "(_root_.AlienPrelude.aU64OfInt (") i "))")))))
+
+;; Coerce a lowered expression result `res` to target carrier descriptor `ti`, or nil if incompatible.
+(def- xal-nt-coerce (res ti)
+  (if (or (null res) (null ti)) nil
+    (let ((rti (cdr res)) (k (xal-nt-res-kind res)) (tk (at ti 0)) (c (car res)))
+      (cond
+        ((and (eq k tk) (equal (at rti 1) (at ti 1))) c)
+        ((eq tk 'int) (xal-nt-as-int res)) ((or (eq tk 'i64) (eq tk 'u64)) (xal-nt-as-w64 res tk))
+        ((and (eq tk 'u8) (member k '(int i64))) (list "(_root_.UInt8.ofNat (" (xal-nt-as-int res) ").toNat)"))
+        ((and (eq tk 'i32) (member k '(int i64))) (list "(_root_.Int32.ofInt (" (xal-nt-as-int res) "))"))
+        ((and (eq tk 'u32) (member k '(int i64))) (list "(_root_.UInt32.ofNat (" (xal-nt-as-int res) ").toNat)"))
+        ((and (eq tk 'opt) (eq k 'nil-lit)) "_root_.Option.none")
+        ((and (eq tk 'opt) (equal (at rti 1) (at (at ti 5) 1))) (list "(_root_.Option.some (" c "))"))
+        ((and (eq tk 'list) (eq k 'nil-lit)) "[]") (t nil)))))
+
+;; Emit exact-`Int` arithmetic or comparison expression rope using fully root-qualified `_root_.Decidable.decide`.
+(def- xal-nt-int-bin-emit (op a b)
+  (let ((e (assoc op '((+ infix "+" int) (- infix "-" int) (* infix "*" int)
+                       (/ fn "_root_.Int.fdiv" int) (mod fn "_root_.Int.fmod" int)
+                       (< cmp "<" bool) (> cmp ">" bool) (<= cmp "<=" bool) (>= cmp ">=" bool) (= cmp "=" bool)))))
+    (if (null e) nil
+      (let ((m (nth 1 e)) (s (nth 2 e)) (ti (xal-nt-prim-ti (nth 3 e))))
+        (cond ((eq m 'infix) (cons (list "((" a ") " s " (" b "))") ti))
+              ((eq m 'fn) (cons (list "(" s " (" a ") (" b "))") ti))
+              (t (cons (list "(_root_.Decidable.decide ((" a ") " s " (" b ")))") ti)))))))
+
+;; Emit native `UInt64` binary arithmetic, shift, bitwise, or comparison rope.
+(def- xal-nt-u64-bin-emit (op a b)
+  (let ((e (assoc op '((u64+ infix "+" u64) (u64- infix "-" u64) (u64* infix "*" u64) (u64-div infix "/" u64)
+                       (u64-rem infix "%" u64) (u64-and infix "&&&" u64) (u64-or infix "|||" u64)
+                       (u64-xor infix "^^^" u64) (u64= infix "==" bool) (u64-shl sh "<<<" u64) (u64-shr sh ">>>" u64)
+                       (u64-mulhi fn "aU64MulHiN" u64) (u64-add-carry fn "aU64AddCarryN" int)
+                       (u64-sub-borrow fn "aU64SubBorrowN" int) (u64-sar fn "aU64SarN" u64)
+                       (u64-rotl fn "aU64RotlN" u64) (u64-rotr fn "aU64RotrN" u64)
+                       (u64< cmp "<" bool) (u64<= cmp "<=" bool) (u64> cmp ">" bool) (u64>= cmp ">=" bool)))))
+    (if (null e) nil
+      (let ((m (nth 1 e)) (s (nth 2 e)) (ti (xal-nt-prim-ti (nth 3 e))))
+        (cond ((eq m 'infix) (cons (list "((" a ") " s " (" b "))") ti))
+              ((eq m 'sh) (cons (list "((" a ") " s " ((" b ") &&& 63))") ti))
+              ((eq m 'fn) (cons (list "(_root_.AlienTypedPrelude." s " (" a ") (" b "))") ti))
+              (t (cons (list "(_root_.Decidable.decide ((" a ").toNat " s " (" b ").toNat))") ti)))))))
+
+;; Emit exact-`Int` `#(...)` boxed literal arrays without `Int64.ofInt` truncation.
+(def- xal-nt-vec-lit-ints (v i n acc)
+  (cond
+    ((fx>= i n) (let ((it (xal-nt-prim-ti 'int)))
+                  (cons (list "#[" (xal-nt-rope-join (reverse acc) ", " nil) "]")
+                        (vec 'vec (list "(_root_.Array " (at it 1) ")") (list "(_root_.AlienTypedPrelude.aOfBoxedVec " (at it 2) ")") t 'none it))))
+    ((numberp (at v i)) (xal-nt-vec-lit-ints v (fx+ i 1) n (cons (cat "(" (xal-lean-int (at v i)) " : _root_.Int)") acc)))
+    (t nil)))
+
+;; Clear any loop override for `sym` when an inner `let`/`let*` shadows it.
+(def- xal-nt-clear-ov (ov sym) (if (and (not (null ov)) (has ov sym)) (put ov sym nil) ov))
+
+;; Lower sequential `let*` (or 0/1-binding `let`) bindings in O(1) rope construction with override shadowing.
+(def- xal-nt-emit-let-star (binds body venv ctx acc)
+  (if (null binds)
+    (let ((br (xal-nt-emit-progn body venv ctx))) (if (null br) nil (cons (list (reverse acc) (car br)) (cdr br))))
+    (let ((b (car binds)))
+      (if (or (not (pairp b)) (not (fx= (xal-proper-list-len b) 2))) nil
+        (let* ((vs (xal-let-lhs-sym (car b))) (er (xal-nt-emit-expr (cadr b) venv ctx)))
+          (if (or (null vs) (null er)) nil
+            (let ((vn (xal-lean-var vs))
+                  (ctx2 (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (xal-nt-clear-ov (at ctx 4) vs) (at ctx 5) (at ctx 6))))
+              (xal-nt-emit-let-star (cdr binds) body (put venv vs (cons vn (cdr er))) ctx2 (cons (list "let " vn " := " (car er) "; ") acc)))))))))
+
+;; Lower multi-binding parallel `let` via `((fun x1 x2 => body) e1 e2)` in O(1) rope construction.
+(def- xal-nt-emit-let-par (binds body outer-venv outer-ctx venv ov ps es)
+  (if (null binds)
+    (let ((br (xal-nt-emit-progn body venv (vec (at outer-ctx 0) (at outer-ctx 1) (at outer-ctx 2) (at outer-ctx 3) ov (at outer-ctx 5) (at outer-ctx 6)))))
+      (if (null br) nil (cons (list "((fun " (xal-nt-rope-join (reverse ps) " " nil) " => " (car br) ") " (xal-nt-rope-join (reverse es) " " nil) ")") (cdr br))))
+    (let ((b (car binds)))
+      (if (or (not (pairp b)) (not (fx= (xal-proper-list-len b) 2))) nil
+        (let* ((vs (xal-let-lhs-sym (car b))) (er (xal-nt-emit-expr (cadr b) outer-venv outer-ctx)))
+          (if (or (null vs) (null er)) nil
+            (let ((vn (xal-lean-var vs)))
+              (xal-nt-emit-let-par (cdr binds) body outer-venv outer-ctx (put venv vs (cons vn (cdr er)))
+                (xal-nt-clear-ov ov vs) (cons vn ps) (cons (list "(" (car er) ")") es)))))))))
+
+;; Lower and coerce positional call arguments against callee parameter descriptors `ptis`.
+(def- xal-nt-emit-args (args ptis venv ctx acc)
+  (cond ((and (null args) (null ptis)) (reverse acc)) ((or (null args) (null ptis)) nil)
+        (t (let ((cs (xal-nt-coerce (xal-nt-emit-expr (car args) venv ctx) (car ptis))))
+             (if (null cs) nil (xal-nt-emit-args (cdr args) (cdr ptis) venv ctx (cons cs acc)))))))
+
+;; Unify two branch carriers (widening mixed numeric branches to exact `Int`).
+(def- xal-nt-unify-ti (a b)
+  (cond ((and (eq (at a 0) (at b 0)) (equal (at a 1) (at b 1))) a)
+        ((and (member (at a 0) '(int i64 u64 u32 i32 u8)) (member (at b 0) '(int i64 u64 u32 i32 u8))) (xal-nt-prim-ti 'int)) (t nil)))
+
+;; Build an O(1)-per-clause rope for collected `(cond-rope . br)` clauses and fallback `tail-br`.
+(def- xal-nt-flatten-ite (pairs tail-br ti parts closes)
+  (let* ((br (if (null pairs) tail-br (cdr (car pairs))))
+         (bs (if (and (eq (at (cdr br) 0) (at ti 0)) (equal (at (cdr br) 1) (at ti 1))) (car br) (xal-nt-as-int br))))
+    (cond ((null bs) nil) ((null pairs) (cons (list (reverse parts) bs closes) ti))
+          (t (xal-nt-flatten-ite (cdr pairs) tail-br ti (cons (list "(if (" (car (car pairs)) ") then (" bs ") else (") parts) (cons "))" closes))))))
+
+;; Lower `cond` (`sc` = nil) or integer `case` (`sc` = scrutinee var) clauses tail-recursively into an O(n) rope.
+(def- xal-nt-emit-branches (sc arms venv ctx acc ti)
+  (if (null arms) nil
+    (let* ((cl (car arms)) (k (car cl)) (br (xal-nt-emit-progn (cdr cl) venv ctx))
+           (ti2 (cond ((null br) nil) ((null ti) (cdr br)) (t (xal-nt-unify-ti ti (cdr br))))))
+      (cond ((null ti2) nil)
+            ((or (eq k 'else) (eq k t)) (if (null acc) br (xal-nt-flatten-ite (reverse acc) br ti2 nil nil)))
+            ((null sc)
+             (let ((tr (xal-nt-emit-expr k venv ctx)))
+               (if (or (null tr) (not (eq (xal-nt-res-kind tr) 'bool))) nil
+                 (xal-nt-emit-branches nil (cdr arms) venv ctx (cons (cons (car tr) br) acc) ti2))))
+            (t (let ((kn (cond ((numberp k) k) ((and (pairp k) (null (cdr k)) (numberp (car k))) (car k)) (t nil))))
+                 (if (null kn) nil
+                   (xal-nt-emit-branches sc (cdr arms) venv ctx (cons (cons (cat "(" sc ") == " (xal-lean-int kn)) br) acc) ti2))))))))
+
+;; Lower short-circuiting boolean `and`/`or` chains over native `Bool` into an O(n) rope.
+(def- xal-nt-emit-bool-chain (op args venv ctx parts closes)
+  (if (null args) (cons (if (eq op 'and) "true" "false") (xal-nt-prim-ti 'bool))
+    (let ((a (xal-nt-emit-expr (car args) venv ctx)))
+      (cond ((or (null a) (not (eq (xal-nt-res-kind a) 'bool))) nil)
+            ((null (cdr args)) (cons (if (null parts) (car a) (list (reverse parts) "(" (car a) ")" closes)) (xal-nt-prim-ti 'bool)))
+            (t (xal-nt-emit-bool-chain op (cdr args) venv ctx (cons (list "((" (car a) ") " (if (eq op 'and) "&&" "||") " ") parts) (cons ")" closes)))))))
+
+;; Lower every element of a flat 1..4-tuple `(vec ...)` constructor.
+(def- xal-nt-emit-tuple-elems (args venv ctx acc)
+  (if (null args) (reverse acc) (let ((r (xal-nt-emit-expr (car args) venv ctx))) (if (null r) nil (xal-nt-emit-tuple-elems (cdr args) venv ctx (cons r acc))))))
+
+;; Lower eligible struct constructors (`make`) and field accessors (`get`) into ropes.
+(def- xal-nt-emit-struct-op (info args venv ctx)
+  (let ((kind (at info 0)) (sn (at info 1)))
+    (cond
+      ((not (has (at ctx 3) sn)) nil)
+      ((eq kind 'make)
+       (let* ((ftis (xal-nt-type-list-info (at info 3) (at ctx 3) (map) (at ctx 2) (map) nil))
+              (ea (if (null ftis) nil (xal-nt-emit-args args ftis venv ctx nil)))
+              (sti (xal-nt-type-info sn (at ctx 3) (map) (at ctx 2) (map))))
+         (if (or (null ea) (null sti)) nil (cons (list "(" (xal-lean-type-ident sn) ".mk " (xal-nt-rope-join ea " " nil) ")") sti))))
+      ((and (eq kind 'get) (fx= (xal-proper-list-len args) 1))
+       (let ((sr (xal-nt-emit-expr (car args) venv ctx)) (ft (xal-nt-type-info (at info 3) (at ctx 3) (map) (at ctx 2) (map))))
+         (if (or (null sr) (not (eq (xal-nt-res-kind sr) 'struct)) (not (eq (at (cdr sr) 5) sn)) (null ft)) nil
+           (cons (list "(" (car sr) ")." (xal-lean-ident (at info 2))) ft))))
+      (t nil))))
+
+;; Lower string, byte-load, length, and signed-index-normalized typed/boxed vector ops into ropes.
+(def- xal-nt-emit-vec-str-op (op args n venv ctx)
+  (cond
+    ((and (member op '(char-code-at byte bytes-u16-at bytes-u32-at bytes-u64-at)) (fx= n 2))
+     (let* ((s (xal-nt-emit-expr (car args) venv ctx)) (o (xal-nt-emit-expr (cadr args) venv ctx)) (oi (if (null o) nil (xal-nt-as-int o)))
+            (e (assoc op '((char-code-at "aStrByteAtI" u8) (byte "aStrByteAtI" u8) (bytes-u16-at "aStrU16AtI" int)
+                           (bytes-u32-at "aStrU32AtI" int) (bytes-u64-at "aStrU64AtI" u64)))))
+       (if (or (null s) (not (eq (xal-nt-res-kind s) 'str)) (null oi)) nil (cons (list "(_root_.AlienTypedPrelude." (nth 1 e) " (" (car s) ") (" oi "))") (xal-nt-prim-ti (nth 2 e))))))
+    ((and (member op '(len string-length u8-vec-len i32-vec-len i64-vec-len vec-len)) (fx= n 1))
+     (let ((a (xal-nt-emit-expr (car args) venv ctx)))
+       (cond ((null a) nil)
+             ((member (xal-nt-res-kind a) '(str u8vec i32vec i64vec vec)) (cons (list "(_root_.Int.ofNat (" (car a) ").size)") (xal-nt-prim-ti 'int)))
+             ((eq (xal-nt-res-kind a) 'list) (cons (list "(_root_.Int.ofNat (" (car a) ").length)") (xal-nt-prim-ti 'int))) (t nil))))
+    ((and (member op '(at vec-ref)) (fx= n 2))
+     (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (i (xal-nt-emit-expr (cadr args) venv ctx)) (ii (if (null i) nil (xal-nt-as-int i)))
+            (ei (if (and (not (null a)) (eq (xal-nt-res-kind a) 'vec)) (at (cdr a) 5) nil)) (dv (if (null ei) nil (xal-nt-default-val ei))))
+       (if (or (null ii) (null dv)) nil (cons (list "(_root_.AlienTypedPrelude.aArrGetI (" (car a) ") (" ii ") " dv ")") ei))))
+    ((and (member op '(u8-vec-ref i32-vec-ref i64-vec-ref)) (fx= n 2))
+     (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (i (xal-nt-emit-expr (cadr args) venv ctx)) (ii (if (null i) nil (xal-nt-as-int i)))
+            (e (assoc op '((u8-vec-ref u8vec "aU8ArrRefI" u8) (i32-vec-ref i32vec "aI32ArrRefI" i32) (i64-vec-ref i64vec "aI64ArrRefI" i64)))))
+       (if (or (null a) (null ii) (not (eq (xal-nt-res-kind a) (nth 1 e)))) nil (cons (list "(_root_.AlienTypedPrelude." (nth 2 e) " (" (car a) ") (" ii "))") (xal-nt-prim-ti (nth 3 e))))))
+    ((and (member op '(u8-vec-set i32-vec-set i64-vec-set)) (fx= n 3))
+     (let* ((a (xal-nt-emit-expr (nth 0 args) venv ctx)) (i (xal-nt-emit-expr (nth 1 args) venv ctx)) (v (xal-nt-emit-expr (nth 2 args) venv ctx))
+            (ii (if (null i) nil (xal-nt-as-int i)))
+            (e (assoc op '((u8-vec-set u8vec "aU8ArrSetI" u8) (i32-vec-set i32vec "aI32ArrSetI" i32) (i64-vec-set i64vec "aI64ArrSetI" i64))))
+            (vs (if (null v) nil (xal-nt-coerce v (xal-nt-prim-ti (nth 3 e))))))
+       (if (or (null a) (null ii) (null vs) (not (eq (xal-nt-res-kind a) (nth 1 e)))) nil (cons (list "(_root_.AlienTypedPrelude." (nth 2 e) " (" (car a) ") (" ii ") (" vs "))") (xal-nt-prim-ti (nth 1 e))))))
+    (t nil)))
+
+;; Lower function and primitive operator calls (`fx*`, exact-`Int`, `u64*`, pairs/lists/tuples, structs, user calls).
+(def- xal-nt-emit-call-op (op args n venv ctx)
+  (let ((fxe (assoc op '((fx+ "aFx61Add" i64) (fx- "aFx61Sub" i64) (fx* "aFx61Mul" i64) (fxmulhi "aFx61MulHi" i64)
+                         (fx/ "aFx61Div" i64) (fxmod "aFx61Mod" i64) (fxand "aFx61And" i64) (fxor "aFx61Or" i64)
+                         (fxxor "aFx61Xor" i64) (fxshl "aFx61Shl" i64) (fxshr "aFx61Shr" i64)
+                         (fx< "aFx61Lt" bool) (fx> "aFx61Gt" bool) (fx<= "aFx61Le" bool) (fx>= "aFx61Ge" bool) (fx= "aFx61Eq" bool)))))
+    (cond
+      ((and (or (eq op 'fxshl) (eq op 'fxshr)) (fx= n 2) (numberp (cadr args)))
+       (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (ai (if (null a) nil (xal-nt-as-w64 a 'i64))))
+         (if (null ai) nil (cons (list "(_root_.AlienTypedPrelude." (if (eq op 'fxshl) "aFx61ShlLit" "aFx61ShrLit") " (" ai ") " (xal-lean-int (cadr args)) ")") (xal-nt-prim-ti 'i64)))))
+      ((and (not (null fxe)) (fx= n 2))
+       (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (b (xal-nt-emit-expr (cadr args) venv ctx))
+              (ai (if (null a) nil (xal-nt-as-w64 a 'i64))) (bi (if (null b) nil (xal-nt-as-w64 b 'i64))))
+         (if (or (null ai) (null bi)) nil (cons (list "(_root_.AlienTypedPrelude." (nth 1 fxe) " (" ai ") (" bi "))") (xal-nt-prim-ti (nth 2 fxe))))))
+      ((and (member op '(+ - * / mod < > <= >= =)) (fx= n 2))
+       (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (b (xal-nt-emit-expr (cadr args) venv ctx))
+              (ai (if (null a) nil (xal-nt-as-int a))) (bi (if (null b) nil (xal-nt-as-int b))))
+         (if (or (null ai) (null bi)) nil (xal-nt-int-bin-emit op ai bi))))
+      ((and (eq op '-) (fx= n 1))
+       (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (ai (if (null a) nil (xal-nt-as-int a))))
+         (if (null ai) nil (cons (list "(-(" ai "))") (xal-nt-prim-ti 'int)))))
+      ((and (member op '(u64 u64-not u64-bswap u64->i64 i64-popcnt i64-ctz i64-clz)) (fx= n 1))
+       (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (au (if (null a) nil (xal-nt-as-w64 a 'u64))))
+         (cond ((null au) nil) ((eq op 'u64) (cons au (xal-nt-prim-ti 'u64)))
+               ((eq op 'u64-not) (cons (list "(~~~(" au "))") (xal-nt-prim-ti 'u64)))
+               ((eq op 'u64-bswap) (cons (list "(_root_.AlienPrelude.aU64BswapU (" au "))") (xal-nt-prim-ti 'u64)))
+               ((eq op 'u64->i64) (cons (list "(_root_.AlienTypedPrelude.aU64ToI64N (" au "))") (xal-nt-prim-ti 'i64)))
+               ((eq op 'i64-popcnt) (cons (list "(_root_.Int.ofNat (_root_.AlienTypedPrelude.aPopcntU64 (" au ")))") (xal-nt-prim-ti 'int)))
+               ((eq op 'i64-ctz) (cons (list "(_root_.Int.ofNat (_root_.AlienTypedPrelude.aCtzU64 (" au ")))") (xal-nt-prim-ti 'int)))
+               (t (cons (list "(_root_.Int.ofNat (_root_.AlienTypedPrelude.aClzU64 (" au ")))") (xal-nt-prim-ti 'int))))))
+      ((and (fx= n 2) (not (null (xal-nt-u64-bin-emit op "x" "y"))))
+       (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (b (xal-nt-emit-expr (cadr args) venv ctx))
+              (au (if (null a) nil (xal-nt-as-w64 a 'u64))) (bu (if (null b) nil (xal-nt-as-w64 b 'u64))))
+         (if (or (null au) (null bu)) nil (xal-nt-u64-bin-emit op au bu))))
+      ((and (eq op 'cons) (fx= n 2))
+       (let ((a (xal-nt-emit-expr (car args) venv ctx)) (b (xal-nt-emit-expr (cadr args) venv ctx)))
+         (cond ((or (null a) (null b)) nil)
+               ((member (xal-nt-res-kind b) '(list nil-lit))
+                (let ((ea (cdr a)))
+                  (if (and (eq (xal-nt-res-kind b) 'list) (not (equal (at ea 1) (at (at (cdr b) 5) 1)))) nil
+                    (cons (list "((" (car a) ") :: (" (if (eq (xal-nt-res-kind b) 'nil-lit) "[]" (car b)) "))")
+                          (vec 'list (list "(_root_.List " (at ea 1) ")") (list "(_root_.AlienTypedPrelude.aOfList " (at ea 2) ")") nil 'none ea)))))
+               (t (let ((t1 (cdr a)) (t2 (cdr b)))
+                    (cons (list "(_root_.Prod.mk (" (car a) ") (" (car b) "))")
+                          (vec 'pair (xal-nt-prod-rope (at t1 1) (at t2 1)) (list "(_root_.AlienTypedPrelude.aOfPair " (at t1 2) " " (at t2 2) ")") t 'none (cons t1 t2))))))))
+      ((and (member op '(car cdr)) (fx= n 1))
+       (let ((a (xal-nt-emit-expr (car args) venv ctx)))
+         (if (and (not (null a)) (eq (xal-nt-res-kind a) 'pair))
+           (let ((pr (at (cdr a) 5))) (cons (list "(" (car a) ")." (if (eq op 'car) "1" "2")) (if (eq op 'car) (car pr) (cdr pr)))) nil)))
+      ((and (eq op 'null) (fx= n 1))
+       (let ((a (xal-nt-emit-expr (car args) venv ctx)))
+         (if (and (not (null a)) (eq (xal-nt-res-kind a) 'list)) (cons (list "(" (car a) ").isEmpty") (xal-nt-prim-ti 'bool)) nil)))
+      ((and (eq op 'vec) (fx>= n 1) (fx<= n 4))
+       (let ((es (xal-nt-emit-tuple-elems args venv ctx nil)))
+         (if (null es) nil
+           (let ((tti (xal-nt-tuple-info (xal-nt-map cdr es nil))))
+             (cond ((fx= n 1) (cons (car (car es)) tti))
+                   ((fx= n 2) (cons (list "(_root_.Prod.mk (" (car (nth 0 es)) ") (" (car (nth 1 es)) "))") tti))
+                   ((fx= n 3) (cons (list "(_root_.Prod.mk (" (car (nth 0 es)) ") (_root_.Prod.mk (" (car (nth 1 es)) ") (" (car (nth 2 es)) ")))") tti))
+                   (t (cons (list "(_root_.Prod.mk (" (car (nth 0 es)) ") (_root_.Prod.mk (" (car (nth 1 es)) ") (_root_.Prod.mk (" (car (nth 2 es)) ") (" (car (nth 3 es)) "))))") tti)))))))
+      ((and (symbolp op) (has (at ctx 1) op)) (xal-nt-emit-struct-op (get (at ctx 1) op) args venv ctx))
+      ((and (symbolp op) (has (at ctx 0) op))
+       (let* ((sig (get (at ctx 0) op))
+              (qfn (if (eq op (at ctx 6)) (xal-lean-ident op) (cat "_root_." (at ctx 5) ".AlienNative." (xal-lean-ident op)))))
+         (if (and (null args) (null (at sig 0))) (cons qfn (at sig 1))
+           (let ((ea (xal-nt-emit-args args (at sig 0) venv ctx nil)))
+             (if (null ea) nil (cons (list "(" qfn " " (xal-nt-rope-join ea " " nil) ")") (at sig 1)))))))
+      (t (xal-nt-emit-vec-str-op op args n venv ctx)))))
+
+;; Lower a pure Alien expression `e` to `(lean-rope . carrier-descriptor)`, or nil if unsupported.
+(def xal-nt-emit-expr (e venv ctx)
+  (cond
+    ((null e) (cons "false" (xal-nt-prim-ti 'nil-lit)))
+    ((eq e t) (cons "true" (xal-nt-prim-ti 'bool)))
+    ((numberp e) (cons (cat "(" (xal-lean-int e) " : _root_.Int)") (xal-nt-prim-ti 'int)))
+    ((vecp e) (xal-nt-vec-lit-ints e 0 (len e) nil))
+    ((symbolp e)
+     (let* ((ov (at ctx 4)) (ov-v (if (and (not (null ov)) (has ov e)) (get ov e) nil)))
+       (cond ((not (null ov-v)) ov-v) ((has venv e) (get venv e))
+             ((has (at ctx 0) e)
+              (let ((sig (get (at ctx 0) e)))
+                (if (null (at sig 0))
+                  (cons (if (eq e (at ctx 6)) (xal-lean-ident e) (cat "_root_." (at ctx 5) ".AlienNative." (xal-lean-ident e))) (at sig 1)) nil)))
+             (t nil))))
+    ((not (pairp e)) nil)
+    (t (let ((op (car e)) (args (cdr e)) (n (xal-proper-list-len (cdr e))))
+         (cond
+           ((and (eq op 'quote) (fx= n 1) (vecp (car args))) (xal-nt-vec-lit-ints (car args) 0 (len (car args)) nil))
+           ((eq op 'progn) (xal-nt-emit-progn args venv ctx))
+           ((and (eq op 'let) (fx>= n 2) (xal-proper-list-p (car args)))
+            (if (or (null (car args)) (null (cdr (car args)))) (xal-nt-emit-let-star (car args) (cdr args) venv ctx nil)
+              (xal-nt-emit-let-par (car args) (cdr args) venv ctx venv (at ctx 4) nil nil)))
+           ((and (eq op 'let*) (fx>= n 2) (xal-proper-list-p (car args))) (xal-nt-emit-let-star (car args) (cdr args) venv ctx nil))
+           ((and (eq op 'if) (fx= n 3))
+            (let ((tc (xal-nt-emit-expr (nth 0 args) venv ctx)) (tt (xal-nt-emit-expr (nth 1 args) venv ctx)) (te (xal-nt-emit-expr (nth 2 args) venv ctx)))
+              (cond ((or (null tc) (null tt) (null te) (not (eq (xal-nt-res-kind tc) 'bool))) nil)
+                    ((and (eq (xal-nt-res-kind tt) 'nil-lit) (at (cdr te) 3))
+                     (let ((ei (cdr te))) (cons (list "(if (" (car tc) ") then _root_.Option.none else (_root_.Option.some (" (car te) ")))")
+                                                (vec 'opt (list "(_root_.Option " (at ei 1) ")") (list "(_root_.AlienTypedPrelude.aOfOpt " (at ei 2) ")") nil 'none ei))))
+                    ((and (eq (xal-nt-res-kind te) 'nil-lit) (at (cdr tt) 3))
+                     (let ((ei (cdr tt))) (cons (list "(if (" (car tc) ") then (_root_.Option.some (" (car tt) ")) else _root_.Option.none)")
+                                                (vec 'opt (list "(_root_.Option " (at ei 1) ")") (list "(_root_.AlienTypedPrelude.aOfOpt " (at ei 2) ")") nil 'none ei))))
+                    (t (let ((ti (xal-nt-unify-ti (cdr tt) (cdr te)))) (if (null ti) nil (xal-nt-flatten-ite (list (cons (car tc) tt)) te ti nil nil)))))))
+           ((eq op 'cond) (xal-nt-emit-branches nil args venv ctx nil nil))
+           ((or (eq op 'and) (eq op 'or)) (xal-nt-emit-bool-chain op args venv ctx nil nil))
+           ((and (eq op 'not) (fx= n 1))
+            (let ((a (xal-nt-emit-expr (car args) venv ctx))) (if (or (null a) (not (eq (xal-nt-res-kind a) 'bool))) nil (cons (list "(!" (car a) ")") (xal-nt-prim-ti 'bool)))))
+           ((and (eq op 'case) (fx>= n 2))
+            (let* ((sr (xal-nt-emit-expr (car args) venv ctx)) (si (if (null sr) nil (xal-nt-as-int sr))))
+              (if (null si) nil (let ((ar (xal-nt-emit-branches "__xnt_sc" (cdr args) venv ctx nil nil)))
+                                  (if (null ar) nil (cons (list "(let __xnt_sc : _root_.Int := " si "; " (car ar) ")") (cdr ar)))))))
+           ((and (eq op 'fixnump) (fx= n 1))
+            (let* ((a (xal-nt-emit-expr (car args) venv ctx)) (ai (if (null a) nil (xal-nt-as-int a))))
+              (if (null ai) nil (cons (list "(_root_.AlienPrelude.aIsFix (" ai "))") (xal-nt-prim-ti 'bool)))))
+           (t (xal-nt-emit-call-op op args n venv ctx)))))))
+
+;; Lower a pure `progn` sequence to its final expression result.
+(def- xal-nt-emit-progn (es venv ctx) (cond ((null es) nil) ((null (cdr es)) (xal-nt-emit-expr (car es) venv ctx)) (t (xal-nt-emit-progn (cdr es) venv ctx))))
+
+;; --- Section 4: Sound, O(N) Compositional Automatic AVal Bridge Synthesis ---
+
+;; Verify every `i64` slot of a bridged callee receives an argument with an in-scope fix61 proof.
+(def- xal-nt-callee-args-ok (args ptis iv fx-p)
+  (cond ((and (null args) (null ptis)) t) ((or (null args) (null ptis)) nil)
+        ((and (eq (at (car ptis) 0) 'i64)
+              (let ((e (car args)))
+                (not (or (and (symbolp e) (has iv e))
+                         (and fx-p (numberp e) (>= e -1152921504606846976) (<= e 1152921504606846975))
+                         (and fx-p (pairp e) (member (car e) '(fx+ fx- fx* fxand fxor fxxor fxshl fxshr))))))) nil)
+        (t (xal-nt-callee-args-ok (cdr args) (cdr ptis) iv fx-p))))
+
+;; Remove any shadowed `let`/`let*` binder names from the proven fix61 parameter set `iv`.
+(def- xal-nt-drop-bound-i64 (bs iv)
+  (xal-nt-foldl (lambda (m b) (let ((s (if (pairp b) (xal-let-lhs-sym (car b)) nil))) (if (and (not (null s)) (has m s)) (del m s) m))) iv bs))
+
+;; True iff expression `e` lies inside the total auto-bridgeable fragment (`fx` or `int` mode).
+(def- xal-nt-auto-bridge-expr-p (e fb fs iv fx-p)
+  (cond
+    ((or (null e) (eq e t) (symbolp e)) t)
+    ((numberp e) (or (not fx-p) (and (>= e -1152921504606846976) (<= e 1152921504606846975))))
+    ((not (pairp e)) nil)
+    (t (let ((op (car e)) (args (cdr e)))
+         (cond
+           ((member op '(not if and or progn vec)) (xal-nt-auto-bridge-list-p args fb fs iv fx-p))
+           ((and fx-p (member op '(fx+ fx- fx* fxand fxor fxxor fxshl fxshr fx= fx< fx<= fx> fx>=))) (xal-nt-auto-bridge-list-p args fb fs iv t))
+           ((and (not fx-p) (member op '(u64 u64+ u64- u64* u64-mulhi u64-add-carry u64-sub-borrow
+                                         u64-and u64-or u64-xor u64-not u64-bswap u64-shl u64-shr u64-sar
+                                         u64-rotl u64-rotr u64= u64< u64<= u64> u64>= + - * < > <= >= =)))
+            (xal-nt-auto-bridge-list-p args fb fs iv nil))
+           ((and (or (eq op 'let) (eq op 'let*)) (pairp args) (xal-proper-list-p (car args)))
+            (let ((br (xal-nt-foldl (lambda (st b)
+                                      (if (and (car st) (pairp b) (fx= (xal-proper-list-len b) 2)
+                                               (xal-nt-auto-bridge-expr-p (cadr b) fb fs (cdr st) fx-p))
+                                        (cons t (xal-nt-drop-bound-i64 (list b) (cdr st))) (cons nil (cdr st))))
+                                    (cons t iv) (car args))))
+              (and (car br) (xal-nt-auto-bridge-list-p (cdr args) fb fs (cdr br) fx-p))))
+           ((and (eq op 'cond) (pairp args))
+            (xal-nt-foldl (lambda (ok c)
+                            (and ok (pairp c) (or (eq (car c) t) (eq (car c) 'else) (xal-nt-auto-bridge-expr-p (car c) fb fs iv fx-p))
+                                 (xal-nt-auto-bridge-list-p (cdr c) fb fs iv fx-p))) t args))
+           ((and (not fx-p) (symbolp op) (has fb op) (has fs op))
+            (and (xal-nt-callee-args-ok args (at (get fs op) 0) iv nil) (xal-nt-auto-bridge-list-p args fb fs iv nil)))
+           (t nil))))))
+
+;; Validate a list of expressions inside the auto-bridge fragment.
+(def- xal-nt-auto-bridge-list-p (es fb fs iv fx-p)
+  (xal-nt-foldl (lambda (ok e) (and ok (xal-nt-auto-bridge-expr-p e fb fs iv fx-p))) t es))
+
+;; Tail-recursive left fold shared by native and loop emitters.
+(def xal-nt-foldl (f acc xs) (if (null xs) acc (xal-nt-foldl f (f acc (car xs)) (cdr xs))))
+
+;; Tail-recursive list map shared by native and loop emitters.
+(def xal-nt-map (f xs acc) (if (null xs) (reverse acc) (xal-nt-map f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Collect deduplicated `<callee>_aval_bridge` theorem names referenced in `e` using O(1) map lookup.
+(def- xal-nt-collect-cb (e fb st)
+  (cond ((not (pairp e)) st)
+        ((and (symbolp (car e)) (has fb (car e)))
+         (let ((bn (cat (xal-lean-ident (car e)) "_aval_bridge")))
+           (xal-nt-collect-cb (cdr e) fb (if (has (car st) bn) st (cons (put (car st) bn t) (cons bn (cdr st)))))))
+        (t (xal-nt-collect-cb (cdr e) fb (xal-nt-collect-cb (car e) fb st)))))
+
+;; Collect deduplicated fix61 integer literals appearing in `e` using O(1) map lookup.
+(def- xal-nt-collect-fx-lits (e st)
+  (cond ((numberp e)
+         (let ((k (str e)))
+           (if (and (>= e -1152921504606846976) (<= e 1152921504606846975) (not (has (car st) k)))
+             (cons (put (car st) k t) (cons e (cdr st))) st)))
+        ((not (pairp e)) st) (t (xal-nt-collect-fx-lits (cdr e) (xal-nt-collect-fx-lits (car e) st)))))
+
+;; Emit local `have` lemmas converting each fix61 literal to `aOfI64 (Int64.ofInt k)`.
+(def- xal-nt-emit-fx-lit-haves (lits i hacc nacc)
+  (if (null lits) (cons (bytes-concat (reverse hacc)) (reverse nacc))
+    (let ((ks (xal-lean-int (car lits))) (si (str i)))
+      (xal-nt-emit-fx-lit-haves (cdr lits) (fx+ i 1)
+        (cons (cat "  have _he" si " : (_root_.Int64.ofInt " ks ").toInt = " ks " := _root_.AlienTypedPrelude.alien_i64_ofInt_toInt (by omega) (by omega)\n"
+                   "  have _hl" si " : _root_.AlienPrelude.AVal.int " ks " = _root_.AlienTypedPrelude.aOfI64 (_root_.Int64.ofInt " ks ") := by rw [_root_.AlienTypedPrelude.aOfI64, _he" si "]\n"
+                   "  have _hb" si " : _root_.AlienTypedPrelude.alienInFix61I64 (_root_.Int64.ofInt " ks ") := _root_.AlienTypedPrelude.alien_inFix61I64_ofInt _ (by unfold _root_.AlienPrelude.aFxHalf; omega) (by unfold _root_.AlienPrelude.aFxHalf; omega)\n") hacc)
+        (cons (cat "_hb" si) (cons (cat "_he" si) (cons (cat "_hl" si) nacc)))))))
+
+;; Zip parameter names and descriptors into `(vec hstr aof-args gterms)` for bridge headers.
+(def- xal-nt-bridge-parts (ps ts idx ha aa ga)
+  (if (null ps) (vec (string-join (reverse ha) " ") (string-join (reverse aa) " ") (reverse ga))
+    (let* ((vn (xal-lean-var (car ps))) (ti (car ts)) (gk (at ti 4))
+           (ha2 (cond ((eq gk 'fix61) (cons (cat "(_hfx" (str idx) " : _root_.AlienTypedPrelude.alienInFix61I64 " vn ")") ha))
+                      ((eq gk 'struct-valid) (cons (cat "(_hsv" (str idx) " : " (xal-nt-rope-str (at ti 1)) "_valid " vn ")") ha)) (t ha))))
+      (xal-nt-bridge-parts (cdr ps) (cdr ts) (fx+ idx 1) ha2 (cons (cat "(" (xal-nt-rope-str (at ti 2)) " " vn ")") aa)
+        (if (eq gk 'fix61) (cons (cat "_hfx" (str idx)) ga) ga)))))
+
+;; Emit a compositional `<fn>_aval_bridge` theorem and proof for a total native definition.
+(def- xal-nt-emit-auto-bridge (d mod-name ptis rti fn-bridged fx-mode-p)
+  (let* ((qj (lambda (p xs) (string-join (xal-nt-map (lambda (s) (cat p s)) xs nil) ", ")))
+         (nm (at d 0)) (lname (xal-lean-ident nm)) (params (at d 1)) (qmod (cat "_root_." mod-name "." lname))
+         (pstr (xal-nt-fmt-params params ptis nil)) (bp (xal-nt-bridge-parts params ptis 0 nil nil nil))
+         (hstr (at bp 0)) (aof-args (at bp 1)) (gterms (at bp 2))
+         (vargs (string-join (xal-nt-map xal-lean-var params nil) " "))
+         (hdr (cat "theorem " lname "_aval_bridge" (if (fx> (len pstr) 0) (cat " " pstr) "") (if (fx> (len hstr) 0) (cat " " hstr) "")
+                   " :\n    " qmod (if (fx> (len aof-args) 0) (cat " " aof-args) "") " = " (xal-nt-rope-str (at rti 2)) " (" lname (if (fx> (len vargs) 0) (cat " " vargs) "") ") := by\n"))
+         (cb (reverse (cdr (xal-nt-collect-cb (at d 2) fn-bridged (cons (map) nil)))))
+         (lits (if fx-mode-p (reverse (cdr (xal-nt-collect-fx-lits (at d 2) (cons (map) nil)))) nil))
+         (lh (xal-nt-emit-fx-lit-haves lits 0 nil nil))
+         (pre (string-join (xal-append-fast (list qmod lname) (xal-append-fast cb (xal-append-fast gterms (cdr lh)))) ", "))
+         (glh (string-join (xal-append-fast gterms (cdr lh)) ", "))
+         (fx-in (qj "_root_.AlienTypedPrelude." '("aFx61OfInt_inFix61" "aFx61Add_inFix61" "aFx61Sub_inFix61" "aFx61Mul_inFix61" "aFx61And_inFix61" "aFx61Or_inFix61" "aFx61Xor_inFix61" "aFx61Shl_inFix61" "aFx61Shr_inFix61" "aFx61ShlLit_inFix61" "aFx61ShrLit_inFix61")))
+         (base-s (if fx-mode-p
+                   (cat (qj "_root_.AlienTypedPrelude." '("aIn61_aOfI64" "aRet61_aOfI64" "aRet61_ite" "aOfBool_or_let" "aOfBool_and_ite" "aOfBool_or_ite" "aOfI64_ofInt_ite" "aTruth_aOfBool" "aNot_aOfBool" "aBool_and_aval" "aBool_or_aval" "aFxAdd_aOfI64" "aFxSub_aOfI64" "aFxMul_aOfI64" "aFxAnd_aOfI64" "aFxOr_aOfI64" "aFxXor_aOfI64" "aFxShl_aOfI64" "aFxShr_aOfI64" "aFxShlLit_aOfI64" "aFxShrLit_aOfI64" "aFxEq_aOfI64" "aFxLt_aOfI64" "aFxLe_aOfI64" "aFxGt_aOfI64" "aFxGe_aOfI64" "aFx61Shl" "aFx61Shr" "aFx61ShlLit" "aFx61ShrLit")) ", " fx-in ", _root_.AlienPrelude.aGuard, _root_.AlienPrelude.aNot, _root_.ite_true, _root_.ite_false")
+                   (cat (qj "_root_.AlienTypedPrelude." '("aOfI64" "aOfInt" "aOfU64" "aOfBool" "aOfTuple1" "aOfTuple2" "aOfTuple3" "aOfTuple4" "aIn61_aOfI64" "aU64OfInt_aOfU64" "aU64MulHiN" "aU64AddCarryN" "aU64SubBorrowN" "aU64SarN" "aU64RotlN" "aU64RotrN" "aTruth_aOfBool" "aNot_aOfBool" "aOfBool_and_ite" "aOfBool_or_ite" "aOfBool_or_let" "aBool_and_aval" "aBool_or_aval" "aBool_and_ite")) ", "
+                        (qj "_root_.AlienPrelude." '("aGuard" "aGuardTy" "aIsInt" "aIsTuple" "aAdd" "aSub" "aMul" "aLt" "aGt" "aLe" "aGe" "aNumEq" "aNot" "aTruth_aBool" "aU64" "aU64Val" "aU64Not" "aU64Bswap" "aU64Add" "aU64Sub" "aU64Mul" "aU64MulHi" "aU64AddCarry" "aU64SubBorrow" "aU64And" "aU64Or" "aU64Xor" "aU64Shl" "aU64Shr" "aU64Sar" "aU64Rotl" "aU64Rotr" "aU64Eq" "aU64Lt" "aU64Le" "aU64Gt" "aU64Ge")) ", _root_.Int.zero_sub, _root_.ite_true, _root_.ite_false")))
+         (st (cat (if (fx> (len glh) 0) (cat glh ", ") "") (qj "_root_.AlienTypedPrelude." '("aRet61_aOfI64" "aRet61_ite" "aTruth_aOfBool" "aBool_and_aval" "aBool_or_aval" "aOfBool_and_ite" "aOfBool_or_ite")) ", " fx-in ", _root_.AlienPrelude.aTruth_aBool"))
+         (step (cat "  all_goals repeat (first | rfl | omega | (split <;> simp_all [" st "]))\n")))
+    (cat hdr (car lh)
+         (if fx-mode-p "" (cat "  simp only [" pre ", " (qj "_root_.AlienTypedPrelude." '("aIn61_aOfI64" "aTruth_aOfBool" "aOfBool_and_ite" "aOfBool_or_ite" "aOfBool_or_let")) ", _root_.AlienPrelude.aGuard, _root_.ite_true, _root_.ite_false]\n"))
+         "  all_goals simp only [" pre ", " base-s "]\n" step step step "\n")))
+
+;; --- Section 5: Whole-Closure Function Emission & Namespace Assembly ---
+
+;; Resolve all parameter descriptors of a defun, applying two-sided refinement narrowing from `pmap`.
+(def- xal-nt-param-tis (params ptypes pmap el-s el-d smap dmap acc)
+  (cond ((and (null params) (null ptypes)) (reverse acc)) ((or (null params) (null ptypes)) nil)
+        (t (let* ((p (car params)) (nk (if (and (not (null pmap)) (has pmap p)) (get pmap p) nil))
+                  (ti (if (not (null nk)) (xal-nt-prim-ti nk) (xal-nt-type-info (car ptypes) el-s el-d smap dmap))))
+             (if (null ti) nil (xal-nt-param-tis (cdr params) (cdr ptypes) pmap el-s el-d smap dmap (cons ti acc)))))))
+
+;; Build initial lexical environment `{param-sym -> (lean-var . carrier-descriptor)}`.
+(def- xal-nt-build-venv (params ptis venv)
+  (if (null params) venv (xal-nt-build-venv (cdr params) (cdr ptis) (put venv (car params) (cons (xal-lean-var (car params)) (car ptis))))))
+
+;; Format Lean parameter binders `(v : T)` for native definitions, loops, and bridges.
+(def xal-nt-fmt-params (params ptis acc)
+  (if (null params) (string-join (reverse acc) " ") (xal-nt-fmt-params (cdr params) (cdr ptis) (cons (cat "(" (xal-lean-var (car params)) " : " (xal-nt-rope-str (at (car ptis) 1)) ")") acc))))
+
+;; Scan parameters into `(vec i64-set all-i64-p all-i64-or-int-p)` for bridge eligibility.
+(def- xal-nt-scan-params (ps ts iv a64 aii)
+  (if (null ps) (vec iv a64 aii)
+    (let ((k (at (car ts) 0)))
+      (xal-nt-scan-params (cdr ps) (cdr ts) (if (eq k 'i64) (put iv (car ps) t) iv) (and a64 (eq k 'i64)) (and aii (or (eq k 'i64) (eq k 'int)))))))
+
+;; Select automatic bridge mode (`'fx`, `'int`, or nil) for a non-recursive native defun.
+(def- xal-nt-auto-bridge-mode (d ptis rti pmap fb fs)
+  (let* ((rk (at rti 0)) (sc (xal-nt-scan-params (at d 1) ptis (map) t t)) (iv (at sc 0)))
+    (cond ((or (not (null pmap)) (not (null (at d 6))) (not (null (at d 7)))) nil)
+          ((and (or (eq rk 'i64) (eq rk 'bool)) (at sc 1) (xal-nt-auto-bridge-list-p (at d 2) fb fs iv t)) 'fx)
+          ((and (member rk '(int bool tuple1 tuple2 tuple3 tuple4)) (at sc 2) (xal-nt-auto-bridge-list-p (at d 2) fb fs iv nil)) 'int)
+          (t nil))))
+
+;; Render a deterministic fail-closed omission comment for a skipped native definition.
+(def- xal-nt-omit-msg (mod-name nm why) (cat "-- [alien-lean --typed] omitted " mod-name ".AlienNative." (xal-lean-ident nm) ": " why "\n"))
+
+;; Emit one non-recursive native definition and its optional automatic bridge, or an omission comment.
+(def- xal-nt-emit-nonf-one (d mod-name fn-sigs fn-bridged el-s el-d tenv rmap)
+  (let* ((nm (at d 0)) (params (at d 1)) (ptypes (at d 3)) (ret-ty (at d 4))
+         (smap (xal-tenv-smap tenv)) (dmap (xal-tenv-dmap tenv)) (sop (xal-tenv-sop tenv))
+         (pmap (if (and (not (null rmap)) (has rmap nm)) (get rmap nm) nil)))
+    (if (or (not (null (at d 12))) (at d 14) (null ret-ty))
+      (vec nil (xal-nt-omit-msg mod-name nm "generic/variadic/untyped signature") fn-sigs fn-bridged)
+      (let ((ptis (xal-nt-param-tis params ptypes pmap el-s el-d smap dmap nil)) (rti (xal-nt-type-info ret-ty el-s el-d smap dmap)))
+        (if (or (and (not (null params)) (null ptis)) (null rti)) (vec nil (xal-nt-omit-msg mod-name nm "unsupported parameter or return type") fn-sigs fn-bridged)
+          (let* ((venv (xal-nt-build-venv params ptis (map)))
+                 (bc (xal-nt-coerce (xal-nt-emit-progn (at d 2) venv (vec fn-sigs sop smap el-s nil mod-name nm)) rti)))
+            (if (null bc) (vec nil (xal-nt-omit-msg mod-name nm "unsupported body expression or callee") fn-sigs fn-bridged)
+              (let* ((ln (xal-lean-ident nm)) (ps (xal-nt-fmt-params params ptis nil))
+                     (def-s (cat "def " ln (if (fx= (len ps) 0) "" (cat " " ps)) " : " (xal-nt-rope-str (at rti 1)) " :=\n  " (xal-nt-rope-str bc) "\n\n"))
+                     (sigs2 (put fn-sigs nm (vec ptis rti)))
+                     (bm (xal-nt-auto-bridge-mode d ptis rti pmap fn-bridged fn-sigs))
+                     (br-s (if (not (null bm)) (xal-nt-emit-auto-bridge d mod-name ptis rti fn-bridged (eq bm 'fx))
+                             (cat "-- [unbridged: manual conditional AVal bridge required; reason: " ln " outside total auto-bridge fragment]\n\n"))))
+                (vec t (cat def-s br-s) sigs2 (if (not (null bm)) (put fn-bridged nm t) fn-bridged))))))))))
+
+;; Emit one self-recursive loop definition via `xal-wf-classify-loop` and `xal-wf-emit-loop-def`, or omit cleanly.
+(def- xal-nt-emit-rec-one (d mod-name cg cyc fn-sigs fn-bridged used-g gnext el-s el-d tenv rmap)
+  (let* ((nm (at d 0)) (params (at d 1)) (ptypes (at d 3)) (ret-ty (at d 4))
+         (smap (xal-tenv-smap tenv)) (dmap (xal-tenv-dmap tenv)) (sop (xal-tenv-sop tenv))
+         (pmap (if (and (not (null rmap)) (has rmap nm)) (get rmap nm) nil))
+         (linfo (xal-wf-classify-loop d cg cyc)))
+    (if (or (null linfo) (not (null (at d 12))) (at d 14) (null ret-ty))
+      (vec nil (xal-nt-omit-msg mod-name nm "unclassified or mutual recursive loop") fn-sigs fn-bridged gnext)
+      (let ((ptis (xal-nt-param-tis params ptypes pmap el-s el-d smap dmap nil)) (rti (xal-nt-type-info ret-ty el-s el-d smap dmap)))
+        (if (or (and (not (null params)) (null ptis)) (null rti)) (vec nil (xal-nt-omit-msg mod-name nm "unsupported recursive signature type") fn-sigs fn-bridged gnext)
+          (let* ((sigs2 (put fn-sigs nm (vec ptis rti))) (venv (xal-nt-build-venv params ptis (map)))
+                 (emit-fn (lambda (ex ov) (let ((r (xal-nt-coerce (xal-nt-emit-expr ex venv (vec sigs2 sop smap el-s ov mod-name nm)) rti))) (if (null r) nil (xal-nt-rope-str r)))))
+                 (res-p (xal-wf-emit-loop-def d linfo ptis rti (put used-g (xal-lean-ident nm) t) gnext emit-fn))
+                 (gnext2 (cdr res-p)))
+            (if (or (null (car res-p)) (fx= (len (car res-p)) 0))
+              (vec nil (xal-nt-omit-msg mod-name nm "unsupported loop body or refined carrier") fn-sigs fn-bridged gnext2)
+              (vec t (cat (car res-p) (xal-wf-emit-fuel-bridge d linfo)) sigs2 fn-bridged gnext2))))))))
+
+;; Public entry point: assemble the complete additive `namespace AlienNative ... end AlienNative` section.
+(def xal-emit-typed-native-ns (mod-name nonf-ord mutf-ord wrapf-ord tdecls-ord def-map cg nf cyc tenv rec-pair)
+  (let* ((rmap (if (pairp rec-pair) (cdr rec-pair) nil)) (smap (xal-tenv-smap tenv)) (dmap (xal-tenv-dmap tenv))
+         (sel (xal-nt-select-types tdecls-ord (map) (map) smap dmap)) (el-s (car sel)) (el-d (cdr sel))
+         (s-ty (xal-nt-emit-types tdecls-ord el-s el-d smap dmap nil))
+         (step (lambda (rec-p)
+                 (lambda (st d)
+                   (let* ((ug (at st 3)) (gn (at st 4))
+                          (r (if rec-p (xal-nt-emit-rec-one d mod-name cg cyc (at st 1) (at st 2) ug gn el-s el-d tenv rmap)
+                               (xal-nt-emit-nonf-one d mod-name (at st 1) (at st 2) el-s el-d tenv rmap))))
+                     (vec (cons (at r 1) (at st 0)) (at r 2) (at r 3) (if (at r 0) (put ug (xal-lean-ident (at d 0)) t) ug) (if rec-p (at r 4) gn))))))
+         (s1 (xal-nt-foldl (step nil) (vec (list s-ty "namespace AlienNative\n\n") (map) (map) (map) 0) nonf-ord))
+         (s2 (xal-nt-foldl (step t) s1 mutf-ord))
+         (s3 (xal-nt-foldl (step nil) s2 wrapf-ord)))
+    (bytes-concat (reverse (cons "end AlienNative\n\n" (at s3 0))))))
+
+;; Unit self-test covering two-sided refinements, forward aliases, module scoping, and defining-scope imported chains.
+(def xal-nt-selftest () -> bool
+  (let ((rm (xal-nt-collect-refines
+              '((def fwd-f ((b Byte)) -> i64 b) (type Byte (i64 x (and (>= x 0) (<= x 255))))
+                (module m0 (type Base (i64 x (and (>= x 0) (< x 4294967296)))))
+                (module m1 (import m0 :as b) (type U32 b/Base) (def f ((x (i64 x (and (>= x 0) (<= x 255))))) -> i64 x))
+                (module m2 (import m1 :as a) (type Base (i64 x (and (>= x 0) (<= x 255)))) (def f ((x a/U32)) -> i64 x))) (map))))
+    (and (eq (xal-nt-refine-narrow-kind '(i64 x (and (>= x 0) (<= x 255)))) 'u8) (eq (xal-nt-refine-narrow-kind '(i64 x (and (>= x 0) (< x 256)))) 'u8)
+         (eq (xal-nt-refine-narrow-kind '(i64 x (and (>= x -2147483648) (<= x 2147483647)))) 'i32) (eq (xal-nt-refine-narrow-kind '(i64 x (and (>= x 0) (< x 4294967296)))) 'u32)
+         (eq (xal-nt-refine-narrow-kind '(int x (and (>= x 0) (<= x 18446744073709551615)))) 'u64) (null (xal-nt-refine-narrow-kind '(i64 x (<= x 255))))
+         (null (xal-nt-refine-narrow-kind '(i64 x (>= x 0)))) (has rm 'fwd-f) (eq (get (get rm 'fwd-f) 'b) 'u8)
+         (has rm 'm1/f) (eq (get (get rm 'm1/f) 'x) 'u8) (has rm 'm2/f) (eq (get (get rm 'm2/f) 'x) 'u32) (not (has rm 'f)))))
