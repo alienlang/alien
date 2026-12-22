@@ -1,0 +1,2794 @@
+;;; tools/tv/tv_elf_obj_arch.aln -- TCB-Owned x86-64 MIR-to-GAS, Template Runtime Byte Verifier,
+;;; AArch64 32-bit Word-Exact .o Binder, and Source (export-c ...) Declaration Parser.
+;;; ZERO src/ imports (100% TCB-closure clean).
+
+(module tv_elf_obj_arch
+  (import sh :as sh)
+  (import str :as s)
+  (import crypto :as cr)
+  (export emit-x64-mir-to-gas
+          verify-x64-tmpl-rt-tail
+          verify-a64-code-and-mir
+          parse-src-export-c-decls
+          verify-exports-vs-source
+          tmpl-shards-pinned-sha256
+          validate-gas-safe-text
+          x64-ins-dst-regs
+          x64-leaf-entry-mnem-ok-p
+          verify-x64-tramp-cfg)
+
+  ;; ============================================================================
+  ;; 1. Source `(export-c ...)` Declaration Parser (Full Signature + :on-error)
+  ;; ============================================================================
+
+  (def- sym-name ((x any)) -> str
+    (cond ((symbolp x) (symbol-to-string x)) ((stringp x) x) ((numberp x) (str x)) (t "")))
+
+  (def- parse-export-c-params ((ps any) (acc (list str))) -> (list str)
+    (if (not (pairp ps)) (reverse acc)
+      (let* ((p (car ps))
+             (ty (if (and (pairp p) (pairp (cdr p))) (sym-name (nth 1 p)) "")))
+        (parse-export-c-params (cdr ps) (cons ty acc)))))
+
+  ;; Extract `(c-sym alien-fn param-tys ret-ty on-err)` records from parsed top-level source forms.
+  ;; Handles `(export-c "c_name" alien_fn ((a i64) ...) -> i64 [:on-error N])` and `(module ... (export-c ...))`.
+  (def- scan-export-c-forms ((forms any) (acc (list any))) -> (list any)
+    (if (not (pairp forms)) (reverse acc)
+      (let ((f (car forms)))
+        (cond
+          ((and (pairp f) (eq (car f) 'export-c) (pairp (cdr f)) (pairp (cdr (cdr f)))
+                (stringp (nth 1 f)))
+           (let* ((c-sym (nth 1 f))
+                  (afn (sym-name (nth 2 f)))
+                  (ps (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil))
+                  (ptys (parse-export-c-params ps nil))
+                  (r4 (if (pairp (cdr (cdr (cdr (cdr f))))) (cdr (cdr (cdr (cdr f)))) nil))
+                  (has-arr (and (pairp r4) (equal (sym-name (car r4)) "->") (pairp (cdr r4))))
+                  (ret-ty (cond (has-arr (sym-name (nth 1 r4))) ((pairp r4) (sym-name (car r4))) (t "")))
+                  (r6 (if (and has-arr (pairp (cdr (cdr r4)))) (cdr (cdr r4)) nil))
+                  (on-err (if (and (pairp r6) (pairp (cdr r6))
+                                   (equal (string-downcase (sym-name (car r6))) ":on-error")
+                                   (numberp (nth 1 r6)))
+                            (nth 1 r6) 0)))
+             (scan-export-c-forms (cdr forms) (cons (list c-sym afn ptys ret-ty on-err) acc))))
+          ((and (pairp f) (or (eq (car f) 'module) (eq (car f) 'progn) (eq (car f) 'do)))
+           (let ((inner (scan-export-c-forms (cdr f) nil)))
+             (scan-export-c-forms (cdr forms) (append (reverse inner) acc))))
+          (t (scan-export-c-forms (cdr forms) acc))))))
+
+  (def parse-src-export-c-decls ((src-path str)) -> any (!fs !try)
+    (if (or (equal src-path "") (not (sh/file-p src-path)))
+      (cons nil (cat "source file not readable for export-c verification: " src-path))
+      (let ((pr (xa-try (lambda () (parse-lisp (read-file src-path))))))
+        (if (not (eq (at pr 0) 'ok))
+          (cons nil (cat "failed parsing source file for export-c declarations: " src-path))
+          (cons t (scan-export-c-forms (at pr 1) nil))))))
+
+  (def- index-src-exps-map ((xs (list any)) (m (map str any))) -> (map str any)
+    (if (null xs) m (index-src-exps-map (cdr xs) (put m (nth 0 (car xs)) (car xs)))))
+
+  (def- param-tys-eq-p ((a any) (b any)) -> bool
+    (cond ((and (null a) (null b)) t)
+          ((or (not (pairp a)) (not (pairp b))) nil)
+          ((equal (sym-name (car a)) (sym-name (car b))) (param-tys-eq-p (cdr a) (cdr b)))
+          (t nil)))
+
+  (def- verify-exps-vs-src-loop ((exps any) (smap (map str any)) (flm (map str str))
+                                 (seen (map str bool)) (want-cnt i64)) -> any
+    (if (not (pairp exps))
+      (if (fx= (map-len seen) want-cnt) (cons t "ok")
+        (cons nil (cat "compiler export count (" (str (map-len seen)) ") disagrees with source (export-c ...) declarations (" (str want-cnt) ")")))
+      (let* ((e (car exps)) (cs (sym-name (nth 0 e))) (afn (sym-name (nth 1 e)))
+             (flbl (sym-name (nth 2 e))) (ptys (nth 3 e)) (rty (sym-name (nth 4 e)))
+             (on-err (if (and (fx>= (length e) 6) (numberp (nth 5 e))) (nth 5 e) 0)))
+        (cond
+          ((not (has smap cs))
+           (cons nil (cat "compiler export-c symbol not declared in source file: " cs)))
+          ((has seen cs)
+           (cons nil (cat "duplicate export-c symbol in compiler snapshot: " cs)))
+          (t
+           (let ((sd (get smap cs)))
+             (cond
+               ((not (equal afn (nth 1 sd)))
+                (cons nil (cat "export-c " cs " bound to wrong AIR fn: got=" afn " source=" (nth 1 sd))))
+               ((not (has flm afn))
+                (cons nil (cat "export-c " cs " target AIR fn missing from tv_meta.sexp fn-lbl-map: " afn)))
+               ((not (equal flbl (get flm afn)))
+                (cons nil (cat "export-c " cs " MIR label disagrees with tv_meta.sexp: got=" flbl " want=" (get flm afn))))
+               ((not (param-tys-eq-p ptys (nth 2 sd)))
+                (cons nil (cat "export-c " cs " parameter types disagree with source (export-c ...)")))
+               ((not (equal rty (nth 3 sd)))
+                (cons nil (cat "export-c " cs " return type disagrees with source: got=" rty " want=" (nth 3 sd))))
+               ((not (= on-err (nth 4 sd)))
+                (cons nil (cat "export-c " cs " :on-error sentinel disagrees with source: got=" (str on-err) " want=" (str (nth 4 sd)))))
+               (t (verify-exps-vs-src-loop (cdr exps) smap flm (put seen cs t) want-cnt)))))))))
+
+  ;; Verify full compiler export table against parsed source `(export-c ...)` declarations + `tv_meta.sexp`!
+  (def verify-exports-vs-source ((exps any) (src-decls (list any)) (flm (map str str))) -> any
+    (verify-exps-vs-src-loop exps (index-src-exps-map src-decls (map)) flm (map) (length src-decls)))
+
+  ;; ============================================================================
+  ;; 2. TCB-Owned x86-64 MIR -> Intel-Syntax GNU GAS Printer (Kills C-1 / H5!)
+  ;; ============================================================================
+
+  (def- x64-r64 ((r i64)) -> str
+    (case r
+      (0 "rax") (1 "rcx") (2 "rdx") (3 "rbx") (4 "rsp") (5 "rbp") (6 "rsi") (7 "rdi")
+      (8 "r8") (9 "r9") (10 "r10") (11 "r11") (12 "r12") (13 "r13") (14 "r14") (15 "r15")
+      (else "")))
+
+  (def- x64-r32 ((r i64)) -> str
+    (case r
+      (0 "eax") (1 "ecx") (2 "edx") (3 "ebx") (4 "esp") (5 "ebp") (6 "esi") (7 "edi")
+      (8 "r8d") (9 "r9d") (10 "r10d") (11 "r11d") (12 "r12d") (13 "r13d") (14 "r14d") (15 "r15d")
+      (else "")))
+
+  (def- x64-r8 ((r i64)) -> str
+    (case r
+      (0 "al") (1 "cl") (2 "dl") (3 "bl") (4 "spl") (5 "bpl") (6 "sil") (7 "dil")
+      (8 "r8b") (9 "r9b") (10 "r10b") (11 "r11b") (12 "r12b") (13 "r13b") (14 "r14b") (15 "r15b")
+      (else "")))
+
+  (def- x64-lbl ((x any)) -> str
+    (if (numberp x) (cat ".L" (str x)) (sym-name x)))
+
+  (def- x64-mem ((b i64) (d i64)) -> str
+    (let ((bn (x64-r64 b)))
+      (cond ((= d 0) (cat "[" bn "]"))
+            ((> d 0) (cat "[" bn " + " (str d) "]"))
+            (t (cat "[" bn " - " (str (- 0 d)) "]")))))
+
+  (def- x64-idxmem ((b i64) (ix i64) (sc i64) (d i64)) -> str
+    (let* ((bn (x64-r64 b)) (inm (x64-r64 ix))
+           (ip (if (fx= sc 1) inm (cat inm "*" (str sc))))
+           (dp (cond ((= d 0) "") ((> d 0) (cat " + " (str d))) (t (cat " - " (str (- 0 d)))))))
+      (cat "[" bn " + " ip dp "]")))
+
+  (def- x64-alu-mnem ((op i64)) -> str
+    (case op
+      ((23 11) "add") ((24 12) "sub") ((26 31) "and") ((25 32) "or") ((27 33) "xor")
+      (29 "adc") (30 "sbb") ((22 10) "cmp") ((28 13) "test")
+      (34 "shl") (35 "shr") (36 "sar") (37 "imul") (else "")))
+
+  (def- x64-idx-disp ((it any)) -> i64
+    (if (and (pairp (cdr (cdr (cdr (cdr it))))) (numberp (nth 4 it))) (nth 4 it) 0))
+
+  (def- fmt-x64-vsib ((it any)) -> str
+    (let* ((st-p (fx= (car it) 211)) (k (nth 6 it)) (r (if st-p (nth 3 it) (nth 1 it)))
+           (rn (cond ((and (fx>= k 4) (fx<= k 7)) (cat "zmm" (str r)))
+                     ((or (fx= k 2) (fx= k 3)) (cat "ymm" (str r)))
+                     (t (cat "xmm" (str r)))))
+           (pw (cond ((and (fx>= k 4) (fx<= k 7)) "zmmword ptr ")
+                     ((or (fx= k 2) (fx= k 3)) "ymmword ptr ")
+                     (t "xmmword ptr ")))
+           (m (cat pw (x64-idxmem (if st-p (nth 1 it) (nth 2 it)) (if st-p (nth 2 it) (nth 3 it))
+                        (fxshl 1 (nth 5 it)) (nth 4 it))))
+           (mn (case k (0 "  movupd ") (1 "  movdqu ") ((2 4) "  vmovupd ") (5 "  vmovups ")
+                     (6 "  vmovdqu32 ") (7 "  vmovdqu64 ") (else "  vmovdqu "))))
+      (if st-p (cat mn m ", " rn "\n") (cat mn rn ", " m "\n"))))
+
+  (def- fmt-x64-mir-inst ((it any)) -> any
+    (if (or (not (pairp it)) (not (numberp (car it))))
+      (cons nil (cat "malformed x64 MIR inst: " (format-sexp it)))
+      (let ((op (car it)))
+        (case op
+          (0 (cons t (cat (x64-lbl (nth 1 it)) ":\n")))
+          (1 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
+          (2 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (3 (cons t (cat "  mov qword ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (x64-r64 (nth 3 it)) "\n")))
+          (4 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", " (str (nth 2 it)) "\n")))
+          ((5 6) (cons t (cat "  j" (sym-name (nth 1 it)) " " (x64-lbl (nth 2 it)) "\n")))
+          ((7 8) (cons t (cat "  jmp " (x64-lbl (nth 1 it)) "\n")))
+          (9 (cons t (cat "  call " (x64-lbl (nth 1 it)) "\n")))
+          ((10 11 12 13 31 32 33 34 35 36)
+           (cons t (cat "  " (x64-alu-mnem op) " " (x64-r64 (nth 1 it)) ", " (str (nth 2 it)) "\n")))
+          (14 (cons t (cat "  lea " (x64-r64 (nth 1 it)) ", " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (15 (cons t (cat "  lea " (x64-r64 (nth 1 it)) ", [rip + " (x64-lbl (nth 2 it)) "]\n")))
+          (16 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr [rip + " (x64-lbl (nth 2 it)) "]\n")))
+          (17 (cons t (cat "  mov qword ptr [rip + " (x64-lbl (nth 1 it)) "], " (x64-r64 (nth 2 it)) "\n")))
+          (18 (cons t (cat "  push " (x64-r64 (nth 1 it)) "\n")))
+          (19 (cons t (cat "  pop " (x64-r64 (nth 1 it)) "\n")))
+          (20 (cons t (cat "  push " (str (nth 1 it)) "\n")))
+          (21 (cons t "  ret\n"))
+          ((22 23 24 25 26 27 28 29 30 37)
+           (cons t (cat "  " (x64-alu-mnem op) " " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
+          (38 (cons t (cat "  movzx " (x64-r64 (nth 1 it)) ", byte ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (39 (cons t (cat "  mov byte ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (x64-r8 (nth 3 it)) "\n")))
+          (40 (cons t (cat "  movzx " (x64-r64 (nth 1 it)) ", byte ptr " (x64-idxmem (nth 2 it) (nth 3 it) 1 (x64-idx-disp it)) "\n")))
+          (41 (cons t (cat "  mov byte ptr " (x64-idxmem (nth 1 it) (nth 2 it) 1 (x64-idx-disp it)) ", " (x64-r8 (nth 3 it)) "\n")))
+          (42 (cons t (cat "  mov " (x64-r32 (nth 1 it)) ", dword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 4 (x64-idx-disp it)) "\n")))
+          (43 (cons t (cat "  mov dword ptr " (x64-idxmem (nth 1 it) (nth 2 it) 4 (x64-idx-disp it)) ", " (x64-r32 (nth 3 it)) "\n")))
+          (44 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 8 (x64-idx-disp it)) "\n")))
+          (45 (cons t (cat "  mov qword ptr " (x64-idxmem (nth 1 it) (nth 2 it) 8 (x64-idx-disp it)) ", " (x64-r64 (nth 3 it)) "\n")))
+          (50 (cons t "  .p2align 3\n"))
+          (51 (cons t "  .p2align 4\n"))
+          (52 (cons t "  cqo\n"))
+          (56 (cons t (cat "  mov " (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) "\n")))
+          (57 (cons t (cat "  shl " (x64-r64 (nth 1 it)) ", cl\n")))
+          (58 (cons t (cat "  shr " (x64-r64 (nth 1 it)) ", cl\n")))
+          (61 (cons t (cat "  neg " (x64-r64 (nth 1 it)) "\n")))
+          (62 (cons t (cat "  not " (x64-r64 (nth 1 it)) "\n")))
+          (63 (cons t (cat "  mul " (x64-r64 (nth 1 it)) "\n")))
+          (64 (cons t (cat "  imul " (x64-r64 (nth 1 it)) "\n")))
+          (65 (cons t (cat "  div " (x64-r64 (nth 1 it)) "\n")))
+          (66 (cons t (cat "  idiv " (x64-r64 (nth 1 it)) "\n")))
+          (67 (cons t (cat "  sar " (x64-r64 (nth 1 it)) ", cl\n")))
+          (69 (cons t (cat "  popcnt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
+          (70 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr gs:[" (str (nth 2 it)) "]\n")))
+          (71 (cons t (cat "  mov qword ptr gs:[" (str (nth 1 it)) "], " (x64-r64 (nth 2 it)) "\n")))
+          (75 (cons t "  pause\n"))
+          (76 (cons t (cat "  cmov" (sym-name (nth 1 it)) " " (x64-r64 (nth 2 it)) ", " (x64-r64 (nth 3 it)) "\n")))
+          (77 (cons t (cat "  imul " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) ", " (str (nth 3 it)) "\n")))
+          (78 (cons t (cat "  bsf " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
+          (105 (cons t "  vzeroupper\n"))
+          (120 (cons t (cat "  movsxd " (x64-r64 (nth 1 it)) ", dword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 4 (x64-idx-disp it)) "\n")))
+          (135 (cons t (cat "  mov " (x64-r32 (nth 1 it)) ", dword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (136 (cons t (cat "  mov dword ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (x64-r32 (nth 3 it)) "\n")))
+          (139 (cons t (cat "  bsr " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
+          (140 (cons t (cat "  set" (sym-name (nth 1 it)) " " (x64-r8 (nth 2 it)) "\n")))
+          (141 (cons t (cat "  movzx " (x64-r32 (nth 1 it)) ", " (x64-r8 (nth 1 it)) "\n")))
+          (142 (cons t (cat "  mov qword ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (str (nth 3 it)) "\n")))
+          (148 (cons t (cat "  lea " (x64-r64 (nth 1 it)) ", " (x64-idxmem (nth 2 it) (nth 3 it) (fxshl 1 (nth 4 it)) (nth 5 it)) "\n")))
+          (150 (cons t (cat "  mov qword ptr gs:[" (str (nth 1 it)) "], " (str (nth 2 it)) "\n")))
+          (163 (cons t (cat "  xor " (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) "\n")))
+          (187 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 1 (x64-idx-disp it)) "\n")))
+          (188 (cons t (cat "  mov qword ptr " (x64-idxmem (nth 1 it) (nth 2 it) 1 (x64-idx-disp it)) ", " (x64-r64 (nth 3 it)) "\n")))
+          (189 (cons t (cat "  tzcnt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
+          (191 (cons t "  .p2align 5\n"))
+          ((210 211) (cons t (fmt-x64-vsib it)))
+          (261 (cons t (cat "  movsxd " (x64-r64 (nth 1 it)) ", dword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (263 (cons t (cat "  bt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
+          (267 (cons t "  .p2align 6\n"))
+          ((279 280 281 282 283)
+           (cons t (cat (case op (279 "  add ") (280 "  sub ") (281 "  or ") (282 "  and ") (else "  imul "))
+                        (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) "\n")))
+          (284 (cons t (cat "  imul " (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) ", " (str (nth 3 it)) "\n")))
+          ((285 286) (cons t (cat (if (fx= op 285) "  shl " "  shr ") (x64-r32 (nth 1 it)) ", " (str (nth 2 it)) "\n")))
+          (287 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-idxmem (nth 2 it) (nth 3 it) (fxshl 1 (nth 4 it)) (nth 5 it)) "\n")))
+          (288 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (388 (cons t (cat "  cmp " (x64-r64 (nth 1 it)) ", qword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (else (cons nil (cat "unsupported x64 MIR opcode in TCB MIR->GAS printer: " (str op))))))))
+
+  (def- emit-x64-mir-insts ((xs any) (acc (list str))) -> any
+    (if (not (pairp xs)) (cons t (string-join (reverse acc) ""))
+      (let ((r (fmt-x64-mir-inst (car xs))))
+        (if (not (car r)) r (emit-x64-mir-insts (cdr xs) (cons (cdr r) acc))))))
+
+  (def- check-all-seen ((ks (list str)) (seen (map str bool))) -> any
+    (cond ((null ks) (cons t "ok"))
+          ((not (has seen (car ks))) (cons nil (cat "verified MIR function missing from tv_x64_obj_mir.sexp: " (car ks))))
+          (t (check-all-seen (cdr ks) seen))))
+
+  (def- str-list-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (str-list-set (cdr xs) (put m (car xs) t))))
+
+  ;; Pre-index x86-64 MIR functions once into `lbl -> fe` (`O(F)` instead of `O(F^2)`).
+  (def- index-x64-mir-fns ((mfns any) (m (map str any))) -> (map str any)
+    (if (not (pairp mfns)) m
+      (let ((fe (car mfns)))
+        (index-x64-mir-fns (cdr mfns)
+          (if (and (pairp fe) (stringp (nth 0 fe))) (put m (nth 0 fe) fe) m)))))
+
+  (def- emit-x64-mir-req-loop ((req (list str)) (fn-m (map str any)) (acc (list str))) -> any
+    (if (null req) (cons t (string-join (reverse acc) ""))
+      (let ((lbl (car req)))
+        (if (not (has fn-m lbl))
+          (cons nil (cat "required MIR function missing from tv_x64_obj_mir.sexp: " lbl))
+          (let* ((fe (get fn-m lbl))
+                 (insts (nth 4 fe))
+                 (has-lbl0 (and (pairp insts) (pairp (car insts)) (fx= (car (car insts)) 0)
+                                (equal (x64-lbl (nth 1 (car insts))) lbl)))
+                 (hdr (cat ".global " lbl "\n.type " lbl ", @function\n" (if has-lbl0 "" (cat lbl ":\n"))))
+                 (r (emit-x64-mir-insts insts nil)))
+            (if (not (car r)) (cons nil (cat "MIR->GAS failed for " lbl ": " (cdr r)))
+              (emit-x64-mir-req-loop (cdr req) fn-m
+                (cons (cat hdr (cdr r) ".size " lbl ", .-" lbl "\n  .p2align 4\n") acc))))))))
+
+  (def emit-x64-mir-to-gas ((mir-sx any) (req-lbls (list str))) -> any
+    (let* ((mfns (if (and (pairp mir-sx) (pairp (cdr (cdr (cdr (cdr mir-sx)))))) (nth 4 mir-sx) nil))
+           (fn-m (index-x64-mir-fns mfns (map))))
+      (emit-x64-mir-req-loop req-lbls fn-m (list ".intel_syntax noprefix\n.text\n"))))
+
+  ;; ============================================================================
+  ;; 3. Authoritative x86-64 Template Runtime Tail Verifier (Kills B-C2 / C-C3!)
+  ;; ============================================================================
+
+  (def- b64-val ((c i64)) -> i64
+    (cond ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+          ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
+          ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
+          ((fx= c 43) 62) ((fx= c 47) 63) (t 64)))
+
+  (def- tmpl-idx ((s str) (i i64)) -> i64
+    (let ((a (b64-val (byte s i))) (b (b64-val (byte s (fx+ i 1)))))
+      (if (or (fx> a 63) (fx> b 63)) -1 (fxor a (fxshl b 6)))))
+
+  (def- tmpl-tok-end ((s str) (i i64) (end i64)) -> i64
+    (let ((sp (string-find s " " i)))
+      (if (or (fx< sp 0) (fx> sp end)) end sp)))
+
+  (def- tmpl-dec-w48 ((s str) (i i64) (acc (list str))) -> (list str)
+    (let ((v0 (b64-val (byte s i))) (v1 (b64-val (byte s (fx+ i 1))))
+          (v2 (b64-val (byte s (fx+ i 2)))) (v3 (b64-val (byte s (fx+ i 3))))
+          (v4 (b64-val (byte s (fx+ i 4)))) (v5 (b64-val (byte s (fx+ i 5))))
+          (v6 (b64-val (byte s (fx+ i 6)))) (v7 (b64-val (byte s (fx+ i 7)))))
+      (let ((w (fxor v0 (fxor (fxshl v1 6) (fxor (fxshl v2 12) (fxor (fxshl v3 18)
+                  (fxor (fxshl v4 24) (fxor (fxshl v5 30) (fxor (fxshl v6 36) (fxshl v7 42))))))))))
+        (cons (bytes-byte (fxand (fxshr w 40) 255))
+          (cons (bytes-byte (fxand (fxshr w 32) 255))
+            (cons (bytes-byte (fxand (fxshr w 24) 255))
+              (cons (bytes-byte (fxand (fxshr w 16) 255))
+                (cons (bytes-byte (fxand (fxshr w 8) 255))
+                  (cons (bytes-byte (fxand w 255)) acc)))))))))
+
+  (def- tmpl-dec-part-w ((s str) (i i64) (j i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i j) acc
+      (tmpl-dec-part-w s (fx+ i 1) j (fx+ sh 6) (fxor acc (fxshl (b64-val (byte s i)) sh)))))
+
+  (def- tmpl-push-nbytes ((w i64) (nb i64) (k i64) (acc (list str))) -> (list str)
+    (if (fx>= k nb) acc
+      (tmpl-push-nbytes (fxshr w 8) nb (fx+ k 1) (cons (bytes-byte (fxand w 255)) acc))))
+
+  (def- tmpl-dec-run ((s str) (i i64) (j i64) (acc (list str))) -> str
+    (if (fx<= (fx+ i 8) j)
+      (tmpl-dec-run s (fx+ i 8) j (tmpl-dec-w48 s i acc))
+      (let ((nc (fx- j i)))
+        (if (fx= nc 0) (bytes-concat (reverse acc))
+          (let* ((nb (fxshr (fx* nc 3) 2))
+                 (w (tmpl-dec-part-w s i j 0 0)))
+            (bytes-concat (reverse (tmpl-push-nbytes w nb 0 acc))))))))
+
+  (def- tmpl-parse-pieces ((s str) (i i64) (end i64) (acc (list str))) -> (vec str)
+    (if (fx>= i end) (apply vec (reverse acc))
+      (let ((j (tmpl-tok-end s i end)))
+        (tmpl-parse-pieces s (fx+ j 1) end (cons (tmpl-dec-run s i j nil) acc)))))
+
+  ;; Cryptographic SHA-256 pins for the 7 authoritative x86-64 template runtime shards!
+  ;; Missing/unreadable shards return `'infra` (exit 3); hash mismatches fail closed `'reject` (exit 1).
+  (def- tmpl-shard-sha-pin ((nm str)) -> str
+    (cond
+      ((equal nm "core") "35d96cdac34306581f285c714793be1b530ac81386168ecfe5b99aab050074fc")
+      ((equal nm "num")  "fdbdf896a93295950efc920d486cf04bcf75e59ff50dba6c45a84561561e836c")
+      ((equal nm "data") "15dc3892e36ae7239b7b3c8acd151a21998649044c8ab2893842ecaffbf83e4d")
+      ((equal nm "sys")  "1546b92b6ae346c0939ecb325344bc65bfd77493b8ab56a1effdc9eb17aab7d8")
+      ((equal nm "sb")   "9ebb0d2532eb82a6ca2fef169f86a4ce3e7e874d5c1152fa976b778a5910ef68")
+      ((equal nm "par")  "506a0c6cc5c802371a1f27f4f604967a267587bea285b384d720a123f6d5222e")
+      ((equal nm "pal")  "e587780aa38dae3850df05466c3ae1a0289f171e41a1b7ecec858783800ec9b0")
+      (t "")))
+
+  (def tmpl-shards-pinned-sha256 () -> str
+    (cr/sha256-hex
+      (cat (tmpl-shard-sha-pin "core") ":" (tmpl-shard-sha-pin "num") ":" (tmpl-shard-sha-pin "data") ":"
+           (tmpl-shard-sha-pin "sys") ":" (tmpl-shard-sha-pin "sb") ":" (tmpl-shard-sha-pin "par") ":"
+           (tmpl-shard-sha-pin "pal"))))
+
+  ;; Read, SHA-256 verify, and extract the table string from one authoritative template shard.
+  ;; Returns `(cons 'ok table-str)`, `(cons 'infra err)`, or `(cons 'reject err)`.
+  (def- read-shard-table-pinned ((path str) (nm str)) -> any (!fs !try)
+    (if (not (sh/file-p path))
+      (cons 'infra (cat "missing authoritative x86-64 template shard: " path))
+      (let ((rr (xa-try (lambda () (read-file path)))))
+        (if (not (eq (at rr 0) 'ok))
+          (cons 'infra (cat "failed reading authoritative x86-64 template shard: " path))
+          (let* ((raw (at rr 1))
+                 (got-sha (cr/sha256-hex raw))
+                 (want-sha (tmpl-shard-sha-pin nm)))
+            (if (not (equal got-sha want-sha))
+              (cons 'reject (cat "SHA-256 mismatch on x86-64 template shard " nm " (got " got-sha ", pinned " want-sha ")"))
+              (let ((pr (xa-try (lambda () (parse-lisp raw)))))
+                (if (not (eq (at pr 0) 'ok))
+                  (cons 'infra (cat "failed parsing x86-64 template shard: " path))
+                  (let* ((forms (at pr 1)) (f (if (pairp forms) (car forms) nil)))
+                    (if (and (pairp f) (eq (car f) 'def) (pairp (cdr (cdr (cdr f)))) (stringp (nth 3 f)) (fx> (len (nth 3 f)) 0))
+                      (cons 'ok (nth 3 f))
+                      (cons 'infra (cat "malformed x86-64 template shard table: " path))))))))))))
+
+  ;; Parse line 3 `~CANON ALIAS` entries (`~<2-char-canon><2-char-alias>`) into `alias-m[canon] -> (list alias)`.
+  (def- parse-shard-aliases-loop ((s str) (i i64) (end i64) (dict (vec str)) (am (map str any))) -> (map str any)
+    (if (fx>= i end) am
+      (let ((j (tmpl-tok-end s i end)))
+        (if (and (fx= (byte s i) 126) (fx= (fx- j i) 5))
+          (let* ((ci (tmpl-idx s (fx+ i 1))) (ai (tmpl-idx s (fx+ i 3)))
+                 (cn (if (and (fx>= ci 0) (fx< ci (vec-len dict))) (at dict ci) ""))
+                 (an (if (and (fx>= ai 0) (fx< ai (vec-len dict))) (at dict ai) "")))
+            (if (and (not (equal cn "")) (not (equal an "")))
+              (let ((prev (if (has am cn) (get am cn) nil)))
+                (parse-shard-aliases-loop s (fx+ j 1) end dict (put am cn (cons an prev))))
+              (parse-shard-aliases-loop s (fx+ j 1) end dict am)))
+          (parse-shard-aliases-loop s (fx+ j 1) end dict am)))))
+
+  ;; Parse one shard into `(text dict-vec pieces-vec)` and add `(name -> (shard-idx off))` into `o1-m` / `o2-m`.
+  (def- scan-shard-recs ((s str) (i i64) (n i64) (dict (vec str)) (sh-idx i64)
+                         (o1 (map str any)) (o2 (map str any))) -> any
+    (if (fx>= i n)
+      (cons o1 o2)
+      (let* ((eol (string-find s "\n" i))
+             (o2-p (and (fx< i n) (fx= (byte s i) 42)))
+             (st (if o2-p (fx+ i 1) i)))
+        (if (or (fx< eol 0) (fx< eol (fx+ st 3)))
+          (cons o1 o2)
+          (let* ((idx (tmpl-idx s st))
+                 (nm (if (and (fx>= idx 0) (fx< idx (vec-len dict))) (at dict idx) ""))
+                 (rec (cons sh-idx st)))
+            (cond
+              ((equal nm "")
+               (scan-shard-recs s (fx+ eol 1) n dict sh-idx o1 o2))
+              (o2-p
+               (scan-shard-recs s (fx+ eol 1) n dict sh-idx o1 (put o2 nm rec)))
+              (t
+               (scan-shard-recs s (fx+ eol 1) n dict sh-idx (put o1 nm rec) o2))))))))
+
+  (def- skip-fpre-lines ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (string-eq-at s i "(fpre "))) i
+      (let ((eol (string-find s "\n" i)))
+        (if (fx< eol 0) n (skip-fpre-lines s (fx+ eol 1) n)))))
+
+  (def- load-tmpl-shards-loop ((root str) (names (list str)) (idx i64)
+                               (subs (list any)) (o1 (map str any)) (o2 (map str any)) (am (map str any))) -> any (!fs !try)
+    (if (null names) (list 'ok (apply vec (reverse subs)) o1 o2 am)
+      (let* ((nm (car names))
+             (p (sh/path-join root (cat "src/xa_air_rt_x64_tmpl_" nm ".aln")))
+             (tr (read-shard-table-pinned p nm)))
+        (if (not (eq (car tr) 'ok)) tr
+          (let* ((txt (cdr tr)) (n (len txt))
+                 (e1 (string-find txt "\n" 0))
+                 (e2 (if (fx< e1 0) -1 (string-find txt "\n" (fx+ e1 1)))))
+            (if (fx< e2 0)
+              (cons 'infra (cat "malformed header lines in x86-64 template shard: " p))
+              (let* ((lk (if (and (fx< (fx+ e2 1) n) (fx= (byte txt (fx+ e2 1)) 61)) (fx+ e2 1) -1))
+                     (lk-end (if (fx< lk 0) -1 (string-find txt "\n" lk)))
+                     (r0 (if (fx< lk 0) (fx+ e2 1) (fx+ lk-end 1)))
+                     (r1 (skip-fpre-lines txt r0 n))
+                     (dict (apply vec (s/split-str (sub txt 0 e1) " ")))
+                     (pcs (tmpl-parse-pieces txt (fx+ e1 1) e2 nil))
+                     (am1 (if (fx< lk 0) am (parse-shard-aliases-loop txt (fx+ lk 1) lk-end dict am)))
+                     (rm (scan-shard-recs txt r1 n dict idx o1 o2)))
+                (load-tmpl-shards-loop root (cdr names) (fx+ idx 1)
+                  (cons (vec txt dict pcs) subs) (car rm) (cdr rm) am1))))))))
+
+  ;; Parse record metadata tokens (`^deps`, `$ID:STR`, `'ID:F64`, `&ID:PFX`, `%bclo`, `!LBLOFF`, `.A/.L/.N/.S/.Z/.R`)
+  ;; into `(code-start str-ev-m data-ev-m int-lbl-m)` for 100% byte-exact template hole & alias verification!
+  (def- tmpl-add-data-item ((cur-lbl str) (item any) (dm (map str any))) -> (map str any)
+    (if (equal cur-lbl "") dm
+      (let ((prev (if (has dm cur-lbl) (get dm cur-lbl) nil)))
+        (put dm cur-lbl (cons item prev)))))
+
+  (def- tmpl-rev-data-map ((ks (list str)) (dm (map str any)) (out (map str any))) -> (map str any)
+    (if (null ks) out
+      (let ((k (car ks))) (tmpl-rev-data-map (cdr ks) dm (put out k (reverse (get dm k)))))))
+
+  (def- tmpl-parse-meta-loop ((s str) (i i64) (end i64) (dict (vec str)) (str-m (map str str))
+                              (cur-dlbl str) (data-m (map str any)) (int-m (map str i64))) -> any
+    (if (fx>= i end)
+      (list i str-m (tmpl-rev-data-map (map-keys data-m) data-m (map)) int-m)
+      (let ((c (byte s i)))
+        (if (not (or (fx= c 94) (fx= c 36) (fx= c 39) (fx= c 38) (fx= c 37) (fx= c 33) (fx= c 46)))
+          (list i str-m (tmpl-rev-data-map (map-keys data-m) data-m (map)) int-m)
+          (let ((j (tmpl-tok-end s i end)))
+            (cond
+              ((fx= c 36) ;; $ID:B64STR -> `xstr_<ID>` exact UTF-8 payload!
+               (let ((col (string-find s ":" i)))
+                 (if (and (fx> col i) (fx< col j))
+                   (let ((lbl (cat "xstr_" (sub s (fx+ i 1) col)))
+                         (bs (tmpl-dec-run s (fx+ col 1) j nil)))
+                     (tmpl-parse-meta-loop s (fx+ j 1) end dict (put str-m lbl bs) cur-dlbl data-m int-m))
+                   (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl data-m int-m))))
+              ((fx= c 33) ;; !LBLOFF -> internal label at exact offset `OFF` inside routine!
+               (let* ((k (if (fx<= (fx+ i 3) j) (tmpl-idx s (fx+ i 1)) -1))
+                      (lnm (if (and (fx>= k 0) (fx< k (vec-len dict))) (at dict k) ""))
+                      (off (if (fx< (fx+ i 3) j) (string-to-number (sub s (fx+ i 3) j)) -1)))
+                 (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl data-m
+                   (if (and (not (equal lnm "")) (numberp off) (fx>= off 0)) (put int-m lnm off) int-m))))
+              ((fx= c 46) ;; .A / .LLBL / .NINT / .SB64 / .ZN / .RLBL
+               (let ((kc (if (fx< (fx+ i 1) j) (byte s (fx+ i 1)) 0)))
+                 (cond
+                   ((fx= kc 76) ;; .LLBL
+                    (let* ((k (if (fx<= (fx+ i 4) j) (tmpl-idx s (fx+ i 2)) -1))
+                           (lnm (if (and (fx>= k 0) (fx< k (vec-len dict))) (at dict k) "")))
+                      (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m lnm data-m int-m)))
+                   ((fx= kc 78) ;; .NINT (8B LE integer qword)
+                    (let ((v (string-to-number (sub s (fx+ i 2) j))))
+                      (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl
+                        (tmpl-add-data-item cur-dlbl (cons 'n v) data-m) int-m)))
+                   ((fx= kc 83) ;; .SB64 (raw bytes)
+                    (let ((bs (tmpl-dec-run s (fx+ i 2) j nil)))
+                      (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl
+                        (tmpl-add-data-item cur-dlbl (cons 's bs) data-m) int-m)))
+                   ((fx= kc 90) ;; .ZN (N zero bytes)
+                    (let ((nz (string-to-number (sub s (fx+ i 2) j))))
+                      (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl
+                        (tmpl-add-data-item cur-dlbl (cons 'z nz) data-m) int-m)))
+                   ((fx= kc 82) ;; .RLBL (8B absolute reloc to label)
+                    (let* ((k (if (fx<= (fx+ i 4) j) (tmpl-idx s (fx+ i 2)) -1))
+                           (lnm (if (and (fx>= k 0) (fx< k (vec-len dict))) (at dict k) "")))
+                      (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl
+                        (tmpl-add-data-item cur-dlbl (cons 'r lnm) data-m) int-m)))
+                   (t (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl data-m int-m)))))
+              (t (tmpl-parse-meta-loop s (fx+ j 1) end dict str-m cur-dlbl data-m int-m))))))))
+
+  ;; Decode one template record's code tokens into `(total-len . (list (off . bytes-or-lbl)))`:
+  ;; - `(off . bytes-str)` for literal byte segments
+  ;; - `(off . ('hole . lbl-str))` for 4-byte `@LBL` rel32 holes!
+  (def- tmpl-decode-code ((s str) (i i64) (end i64) (dict (vec str)) (pcs (vec str))
+                          (pos i64) (acc (list any))) -> any
+    (if (fx>= i end) (cons pos (reverse acc))
+      (let ((j (tmpl-tok-end s i end)) (c (byte s i)))
+        (cond
+          ((fx= c 64) ;; @LBL (4-byte rel32 hole)
+           (let* ((k (tmpl-idx s (fx+ i 1)))
+                  (lbl (if (and (fx>= k 0) (fx< k (vec-len dict))) (at dict k) "")))
+             (tmpl-decode-code s (fx+ j 1) end dict pcs (fx+ pos 4) (cons (cons pos (cons 'hole lbl)) acc))))
+          ((fx= c 35) ;; #P (pool piece)
+           (let* ((k (tmpl-idx s (fx+ i 1)))
+                  (bs (if (and (fx>= k 0) (fx< k (vec-len pcs))) (at pcs k) "")))
+             (tmpl-decode-code s (fx+ j 1) end dict pcs (fx+ pos (len bs)) (cons (cons pos bs) acc))))
+          (t
+           (let ((bs (tmpl-dec-run s i j nil)))
+             (tmpl-decode-code s (fx+ j 1) end dict pcs (fx+ pos (len bs)) (cons (cons pos bs) acc))))))))
+
+  ;; Returns `(list total-len parts str-ev-m data-ev-m int-lbl-m)`.
+  (def- decode-tmpl-rec ((subs (vec any)) (rec any)) -> any
+    (let* ((sub-v (at subs (car rec))) (s (at sub-v 0)) (dict (at sub-v 1)) (pcs (at sub-v 2))
+           (off (cdr rec)) (end (string-find s "\n" off))
+           (h (fx+ off 3)) (hend (tmpl-tok-end s h end))
+           (meta (tmpl-parse-meta-loop s (fx+ hend 1) end dict (map) "" (map) (map)))
+           (cd (tmpl-decode-code s (nth 0 meta) end dict pcs 0 nil)))
+      (list (car cd) (cdr cd) (nth 1 meta) (nth 2 meta) (nth 3 meta))))
+
+  ;; Read signed 32-bit LE integer from `bs` at `off`.
+  (def- rd-s32-le ((bs str) (off i64)) -> i64
+    (let ((u (fxor (byte bs off)
+               (fxor (fxshl (byte bs (fx+ off 1)) 8)
+                 (fxor (fxshl (byte bs (fx+ off 2)) 16) (fxshl (byte bs (fx+ off 3)) 24))))))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  (def- rd-u64-le-big ((bs str) (off i64)) -> any
+    (let ((lo (fxor (byte bs off)
+                (fxor (fxshl (byte bs (fx+ off 1)) 8)
+                  (fxor (fxshl (byte bs (fx+ off 2)) 16) (fxshl (byte bs (fx+ off 3)) 24)))))
+          (hi (fxor (byte bs (fx+ off 4))
+                (fxor (fxshl (byte bs (fx+ off 5)) 8)
+                  (fxor (fxshl (byte bs (fx+ off 6)) 16) (fxshl (byte bs (fx+ off 7)) 24))))))
+      (+ lo (* hi 4294967296))))
+
+  (def- i64-to-u64-big ((v any)) -> any
+    (if (< v 0) (+ v 18446744073709551616) v))
+
+  (def- all-zero-bytes-p ((bs str) (p i64) (end i64)) -> bool
+    (cond ((fx>= p end) t)
+          ((fx= (byte bs p) 0) (all-zero-bytes-p bs (fx+ p 1) end))
+          (t nil)))
+
+  ;; Verify an Alien static string object in `.rodata` at `off` matches exact template `$ID:STR` payload `want-s`!
+  ;; Alien string layout: `[hdr:8][len:8][UTF-8 bytes:n][NUL + zero pad]` where `words = 2 + ((n + 8) >> 3)`.
+  (def- rodata-matches-alien-str-p ((ro-bs str) (off i64) (want-s str)) -> bool
+    (let* ((n (len want-s))
+           (words (fx+ 2 (fxshr (fx+ n 8) 3)))
+           (want-hdr (fxor (fxshl words 11) 16))
+           (tot (fx+ 16 n)))
+      (and (fx>= off 0) (fx<= (fx+ off (fx+ tot 1)) (len ro-bs))
+           (= (rd-u64-le-big ro-bs off) want-hdr)
+           (= (rd-u64-le-big ro-bs (fx+ off 8)) n)
+           (equal (sub ro-bs (fx+ off 16) (fx+ off tot)) want-s)
+           (fx= (byte ro-bs (fx+ off tot)) 0))))
+
+  ;; Verify exact `.N`/`.S`/`.Z`/`.R` data payload of a template-defined data symbol at `(sec-bs, off)`!
+  (def- tmpl-data-items-match-p ((items (list any)) (sec-nm str) (sec-bs str) (off i64) (drel-m (map i64 any))) -> bool
+    (if (null items) t
+      (let* ((it (car items)) (k (car it)) (v (cdr it)))
+        (cond
+          ((eq k 'n)
+           (and (fx>= off 0) (fx<= (fx+ off 8) (len sec-bs))
+                (= (rd-u64-le-big sec-bs off) (i64-to-u64-big v))
+                (tmpl-data-items-match-p (cdr items) sec-nm sec-bs (fx+ off 8) drel-m)))
+          ((eq k 's)
+           (let ((n (len v)))
+             (and (fx>= off 0) (fx<= (fx+ off n) (len sec-bs))
+                  (equal (sub sec-bs off (fx+ off n)) v)
+                  (tmpl-data-items-match-p (cdr items) sec-nm sec-bs (fx+ off n) drel-m))))
+          ((eq k 'z)
+           (and (fx>= off 0) (fx<= (fx+ off v) (len sec-bs))
+                (all-zero-bytes-p sec-bs off (fx+ off v))
+                (tmpl-data-items-match-p (cdr items) sec-nm sec-bs (fx+ off v) drel-m)))
+          ((eq k 'r)
+           (let* ((pplus (s/index-of v "+"))
+                  (want-nm (if (fx>= pplus 0) (sub v 0 pplus) v))
+                  (wa-r (if (fx>= pplus 0) (x64t-parse-imm (sub v (fx+ pplus 1) (len v))) (cons t 0)))
+                  (want-add (if (pairp wa-r) (cdr wa-r) -999999999)))
+             (and (equal sec-nm ".data") (has drel-m off) (pairp wa-r)
+                  (let ((dr (get drel-m off)))
+                    (and (equal (nth 2 dr) want-nm) (= (nth 5 dr) want-add)))
+                  (tmpl-data-items-match-p (cdr items) sec-nm sec-bs (fx+ off 8) drel-m))))
+          (t nil)))))
+
+  (def- index-data-sym-offs ((syms (list any)) (m (map str any))) -> (map str any)
+    (if (null syms) m
+      (let* ((sy (car syms)) (nm (nth 0 sy)) (sec (nth 1 sy)) (sv (nth 4 sy)))
+        (index-data-sym-offs (cdr syms)
+          (if (and (not (equal nm "")) (or (equal sec ".data") (equal sec ".rodata") (equal sec ".bss")))
+            (put m nm (cons sec sv)) m)))))
+
+  ;; Byte-exact template hole verification (ZERO prefix wildcards! Kills Panel A H4 & Panel B C3!):
+  ;; - `$ID:STR` (`xstr_*`): MUST target `.rodata` at an offset whose exact `[hdr][len][bytes]` matches `str-ev-m[want-lbl]`!
+  ;; - `.L`/`.N`/`.S`/`.Z`/`.R` (`xbx_*` / routine data): MUST match exact bytes in `.rodata`/`.data`!
+  ;; - Fixed named symbol: exact symbol name with `add == -4`, OR exact section-relative `(sec, st_value - 4)`!
+  (def- tmpl-hole-target-ok-p ((want-lbl str) (got-sym str) (got-sec str) (got-add any)
+                               (dsym-m (map str any)) (str-ev-m (map str str)) (data-ev-m (map str any))
+                               (ro-bs str) (da-bs str) (drel-m (map i64 any))) -> bool
+    (cond
+      ;; 1. Template-interned string literal `$ID:STR` -> MUST point to exact read-only Alien string in `.rodata`!
+      ((has str-ev-m want-lbl)
+       (let* ((want-s (get str-ev-m want-lbl))
+              (t-sec (cond ((equal got-sym "") got-sec)
+                           ((has dsym-m got-sym) (car (get dsym-m got-sym)))
+                           (t "")))
+              (t-off (cond ((equal got-sym "") (+ got-add 4))
+                           ((has dsym-m got-sym) (+ (cdr (get dsym-m got-sym)) (+ got-add 4)))
+                           (t -1))))
+         (and (equal t-sec ".rodata") (rodata-matches-alien-str-p ro-bs t-off want-s))))
+      ;; 2. Template-defined static data item `.L<lbl> ...` -> MUST point to exact matching bytes in `.rodata`/`.data`!
+      ((has data-ev-m want-lbl)
+       (let* ((items (get data-ev-m want-lbl))
+              (t-sec (cond ((equal got-sym "") got-sec)
+                           ((has dsym-m got-sym) (car (get dsym-m got-sym)))
+                           (t "")))
+              (t-off (cond ((equal got-sym "") (+ got-add 4))
+                           ((has dsym-m got-sym) (+ (cdr (get dsym-m got-sym)) (+ got-add 4)))
+                           (t -1)))
+              (s-bs (cond ((equal t-sec ".rodata") ro-bs) ((equal t-sec ".data") da-bs) (t ""))))
+         (and (or (equal t-sec ".rodata") (equal t-sec ".data"))
+              (tmpl-data-items-match-p items t-sec s-bs t-off drel-m))))
+      ;; 3. Exact named symbol match (`got-add == -4` for standard PC32/PLT32)
+      ((and (equal want-lbl got-sym) (= got-add -4)) t)
+      ;; 4. Exact section-relative binding for any fixed named data/rodata/bss symbol in `.symtab` (`got-add == st_value - 4`)!
+      ((and (equal got-sym "") (has dsym-m want-lbl))
+       (let ((info (get dsym-m want-lbl)))
+         (and (equal got-sec (car info)) (= got-add (- (cdr info) 4)))))
+      (t nil)))
+
+  ;; Match one decoded template `(len parts str-ev-m data-ev-m int-lbl-m)` against `tx-bs` at `base`,
+  ;; consuming matching `.rela.text` holes!
+  (def- match-tmpl-parts ((tx-bs str) (base i64) (parts (list any)) (rel-m (map i64 any))
+                          (sym-va-m (map str i64)) (dsym-m (map str any))
+                          (str-ev-m (map str str)) (data-ev-m (map str any))
+                          (ro-bs str) (da-bs str) (drel-m (map i64 any)) (used-r (map i64 bool))) -> any
+    (if (null parts) (cons t used-r)
+      (let* ((p (car parts)) (off (fx+ base (car p))) (val (cdr p)))
+        (if (stringp val)
+          (let ((n (len val)))
+            (if (and (fx<= (fx+ off n) (len tx-bs)) (equal (sub tx-bs off (fx+ off n)) val))
+              (match-tmpl-parts tx-bs base (cdr parts) rel-m sym-va-m dsym-m str-ev-m data-ev-m ro-bs da-bs drel-m used-r)
+              (cons nil (cat "template literal byte mismatch at .text+0x" (str off)))))
+          (let ((wlbl (cdr val)))
+            (if (has rel-m off)
+              (let* ((r (get rel-m off))
+                     (rt (nth 1 r)) (snm (nth 2 r)) (ssec (nth 3 r)) (add (nth 5 r)))
+                (if (and (or (fx= rt 2) (fx= rt 4))
+                         (tmpl-hole-target-ok-p wlbl snm ssec add dsym-m str-ev-m data-ev-m ro-bs da-bs drel-m))
+                  (match-tmpl-parts tx-bs base (cdr parts) rel-m sym-va-m dsym-m str-ev-m data-ev-m ro-bs da-bs drel-m (put used-r off t))
+                  (cons nil (cat "template reloc mismatch at .text+0x" (str off) " want=" wlbl " got=" snm "/" ssec))))
+              ;; Intra-.text resolved PC-relative displacement!
+              (let* ((disp (rd-s32-le tx-bs off))
+                     (tgt-off (fx+ (fx+ off 4) disp)))
+                (if (and (has sym-va-m wlbl) (fx= (get sym-va-m wlbl) tgt-off))
+                  (match-tmpl-parts tx-bs base (cdr parts) rel-m sym-va-m dsym-m str-ev-m data-ev-m ro-bs da-bs drel-m used-r)
+                  (cons nil (cat "template intra-.text disp mismatch at .text+0x" (str off) " want=" wlbl))))))))))
+
+  ;; Match Intel SDM canonical 1..10-byte x86-64 NOP alignment padding sequences (zero non-NOP bytes accepted!).
+  (def- x64-nop-seq-len ((bs str) (p i64) (end i64)) -> i64
+    (let ((rem (fx- end p)))
+      (cond
+        ((fx<= rem 0) 0)
+        ((fx= (byte bs p) 144) 1)
+        ((and (fx>= rem 2) (fx= (byte bs p) 102) (fx= (byte bs (fx+ p 1)) 144)) 2)
+        ((and (fx>= rem 3) (fx= (byte bs p) 15) (fx= (byte bs (fx+ p 1)) 31) (fx= (byte bs (fx+ p 2)) 0)) 3)
+        ((and (fx>= rem 4) (fx= (byte bs p) 15) (fx= (byte bs (fx+ p 1)) 31)
+              (fx= (byte bs (fx+ p 2)) 64) (fx= (byte bs (fx+ p 3)) 0)) 4)
+        ((and (fx>= rem 5) (fx= (byte bs p) 15) (fx= (byte bs (fx+ p 1)) 31)
+              (fx= (byte bs (fx+ p 2)) 68) (fx= (byte bs (fx+ p 3)) 0) (fx= (byte bs (fx+ p 4)) 0)) 5)
+        ((and (fx>= rem 6) (fx= (byte bs p) 102) (fx= (byte bs (fx+ p 1)) 15) (fx= (byte bs (fx+ p 2)) 31)
+              (fx= (byte bs (fx+ p 3)) 68) (fx= (byte bs (fx+ p 4)) 0) (fx= (byte bs (fx+ p 5)) 0)) 6)
+        ((and (fx>= rem 7) (fx= (byte bs p) 15) (fx= (byte bs (fx+ p 1)) 31) (fx= (byte bs (fx+ p 2)) 128)
+              (fx= (byte bs (fx+ p 3)) 0) (fx= (byte bs (fx+ p 4)) 0) (fx= (byte bs (fx+ p 5)) 0) (fx= (byte bs (fx+ p 6)) 0)) 7)
+        ((and (fx>= rem 8) (fx= (byte bs p) 15) (fx= (byte bs (fx+ p 1)) 31) (fx= (byte bs (fx+ p 2)) 132)
+              (fx= (byte bs (fx+ p 3)) 0) (fx= (byte bs (fx+ p 4)) 0) (fx= (byte bs (fx+ p 5)) 0)
+              (fx= (byte bs (fx+ p 6)) 0) (fx= (byte bs (fx+ p 7)) 0)) 8)
+        ((and (fx>= rem 9) (fx= (byte bs p) 102) (fx= (byte bs (fx+ p 1)) 15) (fx= (byte bs (fx+ p 2)) 31)
+              (fx= (byte bs (fx+ p 3)) 132) (fx= (byte bs (fx+ p 4)) 0) (fx= (byte bs (fx+ p 5)) 0)
+              (fx= (byte bs (fx+ p 6)) 0) (fx= (byte bs (fx+ p 7)) 0) (fx= (byte bs (fx+ p 8)) 0)) 9)
+        ((and (fx>= rem 10) (fx= (byte bs p) 102) (fx= (byte bs (fx+ p 1)) 46) (fx= (byte bs (fx+ p 2)) 15)
+              (fx= (byte bs (fx+ p 3)) 31) (fx= (byte bs (fx+ p 4)) 132) (fx= (byte bs (fx+ p 5)) 0)
+              (fx= (byte bs (fx+ p 6)) 0) (fx= (byte bs (fx+ p 7)) 0) (fx= (byte bs (fx+ p 8)) 0) (fx= (byte bs (fx+ p 9)) 0)) 10)
+        (t 0))))
+
+  (def- check-nop-gap ((bs str) (p i64) (end i64)) -> bool
+    (if (fx>= p end) t
+      (let ((k (x64-nop-seq-len bs p end)))
+        (if (fx> k 0) (check-nop-gap bs (fx+ p k) end) nil))))
+
+  ;; Sort `(val size name)` list by `(val, -size)` via O(N log N) merge sort (puts canonical routine before 0-size alias!).
+  (def- merge-rt-syms ((a (list any)) (b (list any)) (acc (list any))) -> (list any)
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((or (fx< (nth 0 (car a)) (nth 0 (car b)))
+               (and (fx= (nth 0 (car a)) (nth 0 (car b))) (fx>= (nth 1 (car a)) (nth 1 (car b)))))
+           (merge-rt-syms (cdr a) b (cons (car a) acc)))
+          (t (merge-rt-syms a (cdr b) (cons (car b) acc)))))
+
+  (def- split-half ((xs (list any)) (n i64) (acc (list any))) -> any
+    (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs)
+      (split-half (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  (def- sort-rt-syms ((xs (list any))) -> (list any)
+    (let ((n (length xs)))
+      (if (fx<= n 1) xs
+        (let ((sp (split-half xs (fxshr n 1) nil)))
+          (merge-rt-syms (sort-rt-syms (car sp)) (sort-rt-syms (cdr sp)) nil)))))
+
+  (def- register-int-lbls ((ks (list str)) (int-m (map str i64)) (base i64) (va (map str bool))) -> (map str bool)
+    (if (null ks) va
+      (let ((k (car ks)))
+        (register-int-lbls (cdr ks) int-m base (put va (cat k "@" (str (fx+ base (get int-m k)))) t)))))
+
+  (def- register-alias-lbls ((als (list str)) (base i64) (va (map str bool))) -> (map str bool)
+    (if (null als) va
+      (register-alias-lbls (cdr als) base (put va (cat (car als) "@" (str base)) t))))
+
+  ;; Verify every routine & declared alias in `[rt-base, text-sz)` against the 7 pinned template shards!
+  (def- check-rt-syms-loop ((syms (list any)) (cur i64) (text-sz i64) (tx-bs str)
+                            (subs (vec any)) (o1 (map str any)) (o2 (map str any)) (am (map str any))
+                            (rel-m (map i64 any)) (sym-va-m (map str i64)) (dsym-m (map str any))
+                            (ro-bs str) (da-bs str) (drel-m (map i64 any))
+                            (valias (map str bool)) (used-r (map i64 bool))) -> any
+    (if (null syms)
+      (if (check-nop-gap tx-bs cur text-sz) (cons 'ok used-r)
+        (cons 'reject (cat "non-NOP trailing bytes in template runtime tail [" (str cur) ", " (str text-sz) ")")))
+      (let* ((sy (car syms)) (sv (nth 0 sy)) (sz (nth 1 sy)) (nm (nth 2 sy)))
+        (cond
+          ((fx< sv cur)
+           ;; Overlapping symbol inside already-verified routine MUST be an exact declared `!LBLOFF` or `~CANON ALIAS`!
+           (if (has valias (cat nm "@" (str sv)))
+             (check-rt-syms-loop (cdr syms) cur text-sz tx-bs subs o1 o2 am rel-m sym-va-m dsym-m ro-bs da-bs drel-m valias used-r)
+             (cons 'reject (cat "unverified alias/internal symbol inside template runtime tail: " nm " at .text+0x" (str sv)))))
+          ((not (s/starts-with nm "rt_"))
+           (cons 'reject (cat "non-runtime symbol inside template runtime tail: " nm)))
+          ((not (check-nop-gap tx-bs cur sv))
+           (cons 'reject (cat "non-NOP padding gap before template runtime routine " nm)))
+          (t
+           (let ((rec2 (if (has o2 nm) (get o2 nm) nil))
+                 (rec1 (if (has o1 nm) (get o1 nm) nil)))
+             (if (and (null rec1) (null rec2))
+               (cons 'reject (cat "runtime routine in [rt-base, text-sz) not found in pinned template shards: " nm))
+               (let* ((d2 (if (null rec2) nil (decode-tmpl-rec subs rec2)))
+                      (r2 (if (null d2) (cons nil "")
+                            (match-tmpl-parts tx-bs sv (nth 1 d2) rel-m sym-va-m dsym-m (nth 2 d2) (nth 3 d2) ro-bs da-bs drel-m used-r)))
+                      (ok2 (and (car r2) (fx<= (nth 0 d2) sz) (check-nop-gap tx-bs (fx+ sv (nth 0 d2)) (fx+ sv sz)))))
+                 (if ok2
+                   (let* ((va1 (register-int-lbls (map-keys (nth 4 d2)) (nth 4 d2) sv valias))
+                          (va2 (register-alias-lbls (if (has am nm) (get am nm) nil) sv va1)))
+                     (check-rt-syms-loop (cdr syms) (fx+ sv sz) text-sz tx-bs subs o1 o2 am rel-m sym-va-m dsym-m ro-bs da-bs drel-m va2 (cdr r2)))
+                   (let* ((d1 (if (null rec1) nil (decode-tmpl-rec subs rec1)))
+                          (r1 (if (null d1) (cons nil (cat "template mismatch for " nm))
+                                (match-tmpl-parts tx-bs sv (nth 1 d1) rel-m sym-va-m dsym-m (nth 2 d1) (nth 3 d1) ro-bs da-bs drel-m used-r)))
+                          (ok1 (and (car r1) (fx<= (nth 0 d1) sz) (check-nop-gap tx-bs (fx+ sv (nth 0 d1)) (fx+ sv sz)))))
+                     (if ok1
+                       (let* ((va1 (register-int-lbls (map-keys (nth 4 d1)) (nth 4 d1) sv valias))
+                              (va2 (register-alias-lbls (if (has am nm) (get am nm) nil) sv va1)))
+                         (check-rt-syms-loop (cdr syms) (fx+ sv sz) text-sz tx-bs subs o1 o2 am rel-m sym-va-m dsym-m ro-bs da-bs drel-m va2 (cdr r1)))
+                       (cons 'reject (cat "template runtime verification failed for " nm ": "
+                                          (if (not (car r1)) (cdr r1)
+                                            (cat "len/pad mismatch tmpl=" (str (nth 0 d1)) " sym=" (str sz))))))))))))))))
+
+  (def- collect-rt-tail-syms ((syms (list any)) (rt-base i64) (acc (list any))) -> (list any)
+    (if (null syms) (sort-rt-syms acc)
+      (let* ((sy (car syms)) (sec (nth 1 sy)) (ty (nth 3 sy)) (sv (nth 4 sy)) (sz (nth 5 sy)) (nm (nth 0 sy)))
+        (if (and (equal sec ".text") (not (fx= ty 3)) (not (equal nm "")) (fx>= sv rt-base))
+          (collect-rt-tail-syms (cdr syms) rt-base (cons (list sv sz nm) acc))
+          (collect-rt-tail-syms (cdr syms) rt-base acc)))))
+
+  (def- index-rels-by-off ((rels (list any)) (m (map i64 any))) -> (map i64 any)
+    (if (null rels) m (index-rels-by-off (cdr rels) (put m (nth 0 (car rels)) (car rels)))))
+
+  (def- index-text-sym-vas ((syms (list any)) (m (map str i64))) -> (map str i64)
+    (if (null syms) m
+      (let ((sy (car syms)))
+        (index-text-sym-vas (cdr syms)
+          (if (and (equal (nth 1 sy) ".text") (not (equal (nth 0 sy) ""))) (put m (nth 0 sy) (nth 4 sy)) m)))))
+
+  ;; Build map of exact pinned symbol entry VAs inside `[rt-base, text-sz)` for exact shaken-jump target binding.
+  (def- build-rt-va-set ((syms (list any)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null syms) m (build-rt-va-set (cdr syms) (put m (nth 0 (car syms)) t))))
+
+  ;; Check that NO `.text` relocation starts inside OR overlaps `[sv, sv + sz)` (max x86-64 reloc width is 8 B,
+  ;; so checking `[max(0, sv - 7), sv + sz)` guarantees zero overlapping relocations! Kills Panel B H2!).
+  (def- shaken-stub-reloc-free-p ((rmap (map i64 any)) (sv i64) (sz i64) (k i64)) -> bool
+    (cond
+      ((fx>= k sz) t)
+      ((has rmap (fx+ sv k))
+       (let* ((off (fx+ sv k)) (pw (if (fx= (nth 1 (get rmap off)) 1) 8 4)))
+         (if (fx> (fx+ off pw) sv) nil (shaken-stub-reloc-free-p rmap sv sz (fx+ k 1)))))
+      (t (shaken-stub-reloc-free-p rmap sv sz (fx+ k 1)))))
+
+  (def- shaken-tmpl-stub-p ((tx-bs str) (sv i64) (sz i64) (rt-base i64) (text-sz i64)
+                            (rt-va-set (map i64 bool)) (rel-m (map i64 any))) -> bool
+    (and (fx< rt-base text-sz)
+         (shaken-stub-reloc-free-p rel-m sv sz (if (fx>= sv 7) -7 (fx- 0 sv)))
+         (cond
+           ((and (fx= sz 1) (fx< sv text-sz) (fx= (byte tx-bs sv) 195)) t)
+           ((and (fx= sz 5) (fx<= (fx+ sv 5) text-sz) (fx= (byte tx-bs sv) 233))
+            (let* ((u (rd-u32-le tx-bs (fx+ sv 1)))
+                   (s (if (fx>= u 2147483648) (fx- u 4294967296) u))
+                   (tgt (fx+ (fx+ sv 5) s)))
+              (and (fx>= tgt rt-base) (fx< tgt text-sz) (has rt-va-set tgt))))
+           (t nil))))
+
+  ;; Exact 34-name positive allowlist of `--lib` `ncode` overrides whose ABI/TLS layout differs from standalone
+  ;; template shards (ZERO prefix wildcards; strictly enforced as non-empty range inside `[0, ncode-sz)` when `rt-base < text-sz`!).
+  (def- ncode-lib-override-sym-p ((nm str)) -> bool
+    (or (equal nm "rt_pal_init_fsgsbase") (equal nm "rt_pal_auxv_query") (equal nm "rt_pal_stack_limit_raw")
+        (equal nm "rt_gc_entry") (equal nm "rt_gc_run") (equal nm "rt_x64_wr_slow") (equal nm "rt_call_clo")
+        (equal nm "rt_bad_ret") (equal nm "rt_sb_longjmp") (equal nm "rt_jit_invoke_tramp")
+        (equal nm "rt_w1s_slab_pool_op") (equal nm "rt_w1s_perm_alloc_grow_try_nolock")
+        (equal nm "rt_str_cache_ensure")
+        (equal nm "rt_lib_leaf_gate_upd") (equal nm "rt_lib_err_active_add") (equal nm "rt_lib_thread_trim")
+        (equal nm "rt_lib_lock_acquire") (equal nm "rt_lib_lock_release") (equal nm "rt_lib_set_init_err")
+        (equal nm "rt_lib_free_perm_slabs") (equal nm "rt_lib_free_orphans_raw") (equal nm "rt_lib_tc_destroy")
+        (equal nm "rt_lib_release_globals") (equal nm "rt_lib_init_rollback") (equal nm "rt_lib_do_init")
+        (equal nm "rt_lib_ensure_init") (equal nm "rt_lib_attach_tc_slow") (equal nm "rt_lib_attach_tc")
+        (equal nm "rt_lib_thread_detach") (equal nm "rt_lib_eb_pagesz") (equal nm "rt_lib_eb_peek_tc")
+        (equal nm "rt_lib_eb_get_tc") (equal nm "rt_lib_shutdown") (equal nm "rt_lib_last_error")))
+
+  (def- check-no-tmpl-sym-below-rt-base ((syms (list any)) (tx-bs str) (ncode-sz i64) (rt-base i64) (text-sz i64)
+                                         (rt-va-set (map i64 bool)) (rel-m (map i64 any))
+                                         (o1 (map str any)) (o2 (map str any))) -> any
+    (if (null syms) (cons t "ok")
+      (let* ((sy (car syms)) (nm (nth 0 sy)) (sec (nth 1 sy)) (ty (nth 3 sy)) (sv (nth 4 sy)) (sz (nth 5 sy)))
+        (if (and (equal sec ".text") (not (fx= ty 3)) (not (equal nm "")) (fx< sv rt-base)
+                 (or (has o1 nm) (has o2 nm))
+                 (not (shaken-tmpl-stub-p tx-bs sv sz rt-base text-sz rt-va-set rel-m))
+                 (not (and (fx< rt-base text-sz) (fx> sz 0) (fx< sv ncode-sz) (fx<= (fx+ sv sz) ncode-sz)
+                           (ncode-lib-override-sym-p nm))))
+          (cons nil (cat "pinned template runtime symbol placed below rt-base (layout bypass): " nm " at .text+0x" (str sv)))
+          (check-no-tmpl-sym-below-rt-base (cdr syms) tx-bs ncode-sz rt-base text-sz rt-va-set rel-m o1 o2)))))
+
+  ;; Verify 100% of `[rt-base, text-sz)` against SHA-256-pinned `src/xa_air_rt_x64_tmpl_*.aln` shards,
+  ;; AND independently verify ZERO pinned template routines were placed below `rt-base` (even if `rt-base == text-sz`!).
+  ;; Returns `(cons 'ok used-rela-offs-map)`, `(cons 'infra err)`, or `(cons 'reject err)`.
+  (def verify-x64-tmpl-rt-tail ((root str) (tx-bs str) (ro-bs str) (da-bs str) (ncode-sz i64) (rt-base i64) (text-sz i64)
+                                (all-syms (list any)) (tx-rels (list any)) (da-rels (list any))) -> any (!fs !try)
+    (let* ((sh-names (list "core" "num" "data" "sys" "sb" "par" "pal"))
+           (idx (load-tmpl-shards-loop root sh-names 0 nil (map) (map) (map))))
+      (if (not (eq (car idx) 'ok))
+        idx
+        (let* ((subs (nth 1 idx))
+               (o1 (nth 2 idx))
+               (o2 (nth 3 idx))
+               (am (nth 4 idx))
+               (rel-m (index-rels-by-off tx-rels (map)))
+               (rt-syms (collect-rt-tail-syms all-syms rt-base nil))
+               (rt-va-set (build-rt-va-set rt-syms (map)))
+               (bck (check-no-tmpl-sym-below-rt-base all-syms tx-bs ncode-sz rt-base text-sz rt-va-set rel-m o1 o2)))
+          (cond
+            ((not (car bck)) (cons 'reject (cdr bck)))
+            ((fx>= rt-base text-sz) (cons 'ok (map)))
+            (t
+             (let* ((drel-m (index-rels-by-off da-rels (map)))
+                    (sym-va-m (index-text-sym-vas all-syms (map)))
+                    (dsym-m (index-data-sym-offs all-syms (map))))
+               (if (null rt-syms)
+                 (if (check-nop-gap tx-bs rt-base text-sz) (cons 'ok (map))
+                   (cons 'reject "non-NOP bytes in [rt-base, text-sz) with no template runtime symbols"))
+                 (check-rt-syms-loop rt-syms rt-base text-sz tx-bs subs o1 o2 am rel-m sym-va-m dsym-m ro-bs da-bs drel-m (map) (map))))))))))
+
+  ;; ============================================================================
+  ;; 4. TCB-Owned AArch64 32-bit Word-Exact .o & MIR Binder (Kills A-C2/B-C1/C-C2!)
+  ;; ============================================================================
+
+  (def- rd-u32-le ((bs str) (off i64)) -> i64
+    (fxor (byte bs off)
+      (fxor (fxshl (byte bs (fx+ off 1)) 8)
+        (fxor (fxshl (byte bs (fx+ off 2)) 16) (fxshl (byte bs (fx+ off 3)) 24)))))
+
+  (def- a64-cc-num ((cc any)) -> i64
+    (let ((cs (sym-name cc)))
+      (cond ((or (equal cs "eq") (equal cs "e")) 0) ((equal cs "ne") 1)
+            ((or (equal cs "cs") (equal cs "hs") (equal cs "ae")) 2)
+            ((or (equal cs "cc") (equal cs "lo") (equal cs "b")) 3)
+            ((or (equal cs "mi") (equal cs "s")) 4) ((or (equal cs "pl") (equal cs "ns")) 5)
+            ((or (equal cs "vs") (equal cs "o")) 6) ((or (equal cs "vc") (equal cs "no")) 7)
+            ((or (equal cs "hi") (equal cs "a")) 8) ((or (equal cs "ls") (equal cs "be")) 9)
+            ((equal cs "ge") 10) ((or (equal cs "lt") (equal cs "l")) 11)
+            ((or (equal cs "gt") (equal cs "g")) 12) ((equal cs "le") 13)
+            ((equal cs "al") 14) ((equal cs "nv") 15) (t -1))))
+
+  (def- a64-inv-cc ((c i64)) -> i64 (fxxor c 1))
+  (def- a64-u32 ((w i64)) -> i64 (fxand w 4294967295))
+  (def- a64-dp2 ((base i64) (rd i64) (rn i64) (rm i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd)))))
+  (def- a64-dp2sh ((base i64) (rd i64) (rn i64) (rm i64) (sh i64)) -> i64
+    (a64-u32 (fxor (a64-dp2 base rd rn rm) (fxshl sh 10))))
+  (def- a64-dp3 ((base i64) (rd i64) (rn i64) (rm i64) (ra i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl rm 16) (fxor (fxshl ra 10) (fxor (fxshl rn 5) rd))))))
+  (def- a64-imm12 ((base i64) (rd i64) (rn i64) (im i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl im 10) (fxor (fxshl rn 5) rd)))))
+  (def- a64-movw ((base i64) (rd i64) (im i64) (hw i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl hw 21) (fxor (fxshl im 5) rd)))))
+  (def- a64-bitm ((base i64) (rd i64) (rn i64) (n i64) (ir i64) (is i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl n 22) (fxor (fxshl ir 16) (fxor (fxshl is 10) (fxor (fxshl rn 5) rd)))))))
+  (def- a64-unsc ((base i64) (rt i64) (rn i64) (s9 i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl (fxand s9 511) 12) (fxor (fxshl rn 5) rt)))))
+  (def- a64-ldreg ((base i64) (rt i64) (rn i64) (rm i64) (sb i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl rm 16) (fxor (fxshl sb 12) (fxor (fxshl rn 5) rt))))))
+  (def- a64-pair ((base i64) (r1 i64) (r2 i64) (rn i64) (s7 i64)) -> i64
+    (a64-u32 (fxor base (fxor (fxshl (fxand s7 127) 15) (fxor (fxshl r2 10) (fxor (fxshl rn 5) r1))))))
+
+  (def- a64-lbl-key ((x any)) -> str (if (numberp x) (cat "#" (str x)) (sym-name x)))
+
+  ;; Compute instruction byte size (0 for `lbl`, 8 for 2-word `adr-*`/`*-far`, alignment pad for `align16-pad`, 4 otherwise).
+  (def- a64-inst-nbytes ((ins any) (pc i64)) -> i64
+    (let ((op (sym-name (car ins))))
+      (cond
+        ((equal op "lbl") 0)
+        ((equal op "align16-pad") (fxand (fx- 16 (fxand pc 15)) 15))
+        ((or (equal op "adr-lbl") (equal op "adr-lbl-add") (equal op "adr-ldr-x") (equal op "adr-str-x")
+             (equal op "bcond-far") (equal op "cbz-far") (equal op "cbnz-far") (equal op "tbz-far") (equal op "tbnz-far")) 8)
+        (t 4))))
+
+  ;; Pass 1: collect local label byte offsets relative to function/stream base.
+  (def- a64-collect-lbls ((xs any) (pc i64) (lm (map str i64))) -> any
+    (if (not (pairp xs)) (cons pc lm)
+      (let* ((ins (car xs)) (op (sym-name (car ins))))
+        (if (equal op "lbl")
+          (a64-collect-lbls (cdr xs) pc (put lm (a64-lbl-key (nth 1 ins)) pc))
+          (a64-collect-lbls (cdr xs) (fx+ pc (a64-inst-nbytes ins pc)) lm)))))
+
+  ;; Encode one single-word non-branch AArch64 MIR instruction (`>= 0` on success, `-1` if unknown/invalid).
+  (def- a64-enc-alu-word ((op str) (a1 any) (a2 any) (a3 any) (a4 any)) -> i64
+    (cond
+      ((equal op "movz") (a64-movw 3531603968 a1 a2 a3))
+      ((equal op "movk") (a64-movw 4068474880 a1 a2 a3))
+      ((equal op "movn") (a64-movw 2457862144 a1 a2 a3))
+      ((equal op "mov-rr") (if (or (fx= a1 31) (fx= a2 31)) (a64-imm12 2432696320 a1 a2 0) (a64-dp2 2852126720 a1 31 a2)))
+      ((equal op "add-r") (a64-dp2 2332033024 a1 a2 a3))
+      ((equal op "adds-r") (a64-dp2 2868903936 a1 a2 a3))
+      ((equal op "sub-r") (a64-dp2 3405774848 a1 a2 a3))
+      ((equal op "subs-r") (a64-dp2 3942645760 a1 a2 a3))
+      ((equal op "add-r-lsl") (a64-dp2sh 2332033024 a1 a2 a3 a4))
+      ((equal op "add-r-lsr") (a64-dp2sh 2336227328 a1 a2 a3 a4))
+      ((equal op "add-r-asr") (a64-dp2sh 2340421632 a1 a2 a3 a4))
+      ((equal op "sub-r-lsl") (a64-dp2sh 3405774848 a1 a2 a3 a4))
+      ((equal op "sub-r-lsr") (a64-dp2sh 3409969152 a1 a2 a3 a4))
+      ((equal op "sub-r-asr") (a64-dp2sh 3414163456 a1 a2 a3 a4))
+      ((equal op "and-r-lsl") (a64-dp2sh 2315255808 a1 a2 a3 a4))
+      ((equal op "and-r-lsr") (a64-dp2sh 2319450112 a1 a2 a3 a4))
+      ((equal op "orr-r-lsl") (a64-dp2sh 2852126720 a1 a2 a3 a4))
+      ((equal op "orr-r-lsr") (a64-dp2sh 2856321024 a1 a2 a3 a4))
+      ((equal op "eor-r-lsl") (a64-dp2sh 3388997632 a1 a2 a3 a4))
+      ((equal op "cmp-sp") (a64-dp2 3944767488 31 a1 a2))
+      ((equal op "add-i") (a64-imm12 2432696320 a1 a2 a3))
+      ((equal op "add-i12") (a64-imm12 2436890624 a1 a2 a3))
+      ((equal op "sub-i") (a64-imm12 3506438144 a1 a2 a3))
+      ((equal op "sub-i12") (a64-imm12 3510632448 a1 a2 a3))
+      ((equal op "adds-i") (a64-imm12 2969567232 a1 a2 a3))
+      ((equal op "subs-i") (a64-imm12 4043309056 a1 a2 a3))
+      ((equal op "cmp-r") (a64-dp2 3942645760 31 a1 a2))
+      ((equal op "cmp-r-lsl") (a64-dp2sh 3942645760 31 a1 a2 a3))
+      ((equal op "cmp-r-lsr") (a64-dp2sh 3946840064 31 a1 a2 a3))
+      ((equal op "cmp-i") (a64-imm12 4043309056 31 a1 a2))
+      ((equal op "cmp-i12") (a64-imm12 4047503360 31 a1 a2))
+      ((equal op "cmn-i") (a64-imm12 2969567232 31 a1 a2))
+      ((equal op "cmn-i12") (a64-imm12 2973761536 31 a1 a2))
+      ((equal op "ccmp-i") (a64-u32 (fxor 4198500352 (fxor (fxshl a2 16) (fxor (fxshl (a64-cc-num a4) 12) (fxor (fxshl a1 5) a3))))))
+      ((equal op "and-r") (a64-dp2 2315255808 a1 a2 a3))
+      ((equal op "bic-r") (a64-dp2 2317352960 a1 a2 a3))
+      ((equal op "orr-r") (a64-dp2 2852126720 a1 a2 a3))
+      ((equal op "eor-r") (a64-dp2 3388997632 a1 a2 a3))
+      ((equal op "mvn-r") (a64-dp2 2854223872 a1 31 a2))
+      ((equal op "tst-r") (a64-dp2 3925868544 31 a1 a2))
+      ((equal op "neg-r") (a64-dp2 3405774848 a1 31 a2))
+      ((equal op "and-bm") (a64-bitm 2449473536 a1 a2 1 a3 a4))
+      ((equal op "orr-bm") (a64-bitm 2986344448 a1 a2 1 a3 a4))
+      ((equal op "eor-bm") (a64-bitm 3523215360 a1 a2 1 a3 a4))
+      ((equal op "tst-bm") (a64-bitm 4060086272 31 a1 1 a2 a3))
+      ((equal op "and-bm0") (a64-bitm 2449473536 a1 a2 0 a3 a4))
+      ((equal op "orr-bm0") (a64-bitm 2986344448 a1 a2 0 a3 a4))
+      ((equal op "mul") (a64-dp2 2600500224 a1 a2 a3))
+      ((equal op "madd") (a64-dp3 2600468480 a1 a2 a3 a4))
+      ((equal op "msub") (a64-dp3 2600501248 a1 a2 a3 a4))
+      ((equal op "smulh") (a64-dp2 2604694528 a1 a2 a3))
+      ((equal op "umulh") (a64-dp2 2613083136 a1 a2 a3))
+      ((equal op "sdiv") (a64-dp2 2596277248 a1 a2 a3))
+      ((equal op "udiv") (a64-dp2 2596276224 a1 a2 a3))
+      ((equal op "lslv") (a64-dp2 2596282368 a1 a2 a3))
+      ((equal op "lsrv") (a64-dp2 2596283392 a1 a2 a3))
+      ((equal op "asrv") (a64-dp2 2596284416 a1 a2 a3))
+      ((equal op "ubfm") (a64-bitm 3544186880 a1 a2 1 a3 a4))
+      ((equal op "sbfm") (a64-bitm 2470445056 a1 a2 1 a3 a4))
+      ((equal op "clz") (a64-dp2 3670020096 a1 a2 0))
+      ((equal op "rbit") (a64-dp2 3670016000 a1 a2 0))
+      ((equal op "csel") (a64-u32 (fxor (a64-dp2 2592079872 a1 a2 a3) (fxshl (a64-cc-num a4) 12))))
+      ((equal op "csinc") (a64-u32 (fxor (a64-dp2 2592080896 a1 a2 a3) (fxshl (a64-cc-num a4) 12))))
+      ((equal op "csinv") (a64-u32 (fxor (a64-dp2 3665821696 a1 a2 a3) (fxshl (a64-cc-num a4) 12))))
+      ((equal op "csneg") (a64-u32 (fxor (a64-dp2 3665822720 a1 a2 a3) (fxshl (a64-cc-num a4) 12))))
+      ((equal op "cset") (a64-u32 (fxor (a64-dp2 2592080896 a1 31 31) (fxshl (a64-inv-cc (a64-cc-num a2)) 12))))
+      (t -1)))
+
+  (def- a64-enc-mem-word ((op str) (a1 any) (a2 any) (a3 any) (a4 any)) -> i64
+    (cond
+      ((equal op "ldur-x") (a64-unsc 4164943872 a1 a2 a3))
+      ((equal op "stur-x") (a64-unsc 4160749568 a1 a2 a3))
+      ((equal op "ldur-w") (a64-unsc 3091202048 a1 a2 a3))
+      ((equal op "stur-w") (a64-unsc 3087007744 a1 a2 a3))
+      ((equal op "ldursw-x") (a64-unsc 3095396352 a1 a2 a3))
+      ((equal op "ldur-b") (a64-unsc 943718400 a1 a2 a3))
+      ((equal op "stur-b") (a64-unsc 939524096 a1 a2 a3))
+      ((equal op "ldur-q") (a64-unsc 1019215872 a1 a2 a3))
+      ((equal op "stur-q") (a64-unsc 1015021568 a1 a2 a3))
+      ((equal op "ldr-x") (a64-imm12 4181721088 a1 a2 (fxshr a3 3)))
+      ((equal op "str-x") (a64-imm12 4177526784 a1 a2 (fxshr a3 3)))
+      ((equal op "ldr-b") (a64-imm12 960495616 a1 a2 a3))
+      ((equal op "str-b") (a64-imm12 956301312 a1 a2 a3))
+      ((equal op "ldr-rx") (a64-ldreg 4167067648 a1 a2 a3 a4))
+      ((equal op "str-rx") (a64-ldreg 4162873344 a1 a2 a3 a4))
+      ((equal op "ldr-rb") (a64-ldreg 945842176 a1 a2 a3 a4))
+      ((equal op "str-rb") (a64-ldreg 941647872 a1 a2 a3 a4))
+      ((equal op "ldrsb-rx") (a64-ldreg 950036480 a1 a2 a3 a4))
+      ((equal op "ldr-rq") (a64-ldreg 1021339648 a1 a2 a3 a4))
+      ((equal op "str-rq") (a64-ldreg 1017145344 a1 a2 a3 a4))
+      ((equal op "stp-pre") (a64-pair 2843738112 a1 a2 a3 a4))
+      ((equal op "ldp-post") (a64-pair 2831155200 a1 a2 a3 a4))
+      ((equal op "stp-off") (a64-pair 2835349504 a1 a2 a3 a4))
+      ((equal op "ldp-off") (a64-pair 2839543808 a1 a2 a3 a4))
+      ((equal op "stp-d-off") (a64-pair 1828716544 a1 a2 a3 a4))
+      ((equal op "ldp-d-off") (a64-pair 1832910848 a1 a2 a3 a4))
+      ((equal op "ldar-x") (a64-dp2 3370122240 a1 a2 0))
+      ((equal op "stlr-x") (a64-dp2 3365927936 a1 a2 0))
+      ((equal op "ldaxr-x") (a64-dp2 3361733632 a1 a2 0))
+      ((equal op "stlxr-x") (a64-dp2 3355507712 a2 a3 a1))
+      ((equal op "dmb-ish") 3573758911)
+      ((equal op "yield") 3573751871)
+      ((equal op "clrex") 3573759839)
+      ((equal op "br") (a64-dp2 3592355840 0 a1 0))
+      ((equal op "blr") (a64-dp2 3594452992 0 a1 0))
+      ((equal op "ret") 3596551104)
+      ((equal op "nop") 3573751839)
+      ((equal op "brk") (a64-u32 (fxor 3558866944 (fxshl a1 5))))
+      ((equal op "svc") (a64-u32 (fxor 3556769793 (fxshl a1 5))))
+      ((equal op "fmov-dx") (a64-dp2 2657550336 a1 a2 0))
+      ((equal op "fmov-xd") (a64-dp2 2657484800 a1 a2 0))
+      ((equal op "cnt-8b") (a64-dp2 237000704 a1 a2 0))
+      ((equal op "addv-8b") (a64-dp2 238139392 a1 a2 0))
+      (t -1)))
+
+  (def- a64-check-nop-range ((tx-bs str) (p i64) (end i64)) -> bool
+    (cond ((fx>= p end) t)
+          ((fx= (rd-u32-le tx-bs p) 3573751839) (a64-check-nop-range tx-bs (fx+ p 4) end))
+          (t nil)))
+
+  (def- a64-resolve-tgt ((tk str) (lm (map str i64)) (sym-va-m (map str i64))) -> i64
+    (cond ((has lm tk) (get lm tk))
+          ((has sym-va-m tk) (get sym-va-m tk))
+          (t -1)))
+
+  (def- index-all-sym-loc ((syms (list any)) (m (map str any))) -> (map str any)
+    (if (null syms) m
+      (let* ((sy (car syms)) (nm (nth 0 sy)) (sec (nth 1 sy)) (sv (nth 4 sy)))
+        (index-all-sym-loc (cdr syms)
+          (if (not (equal nm "")) (put m nm (cons sec sv)) m)))))
+
+  ;; Strict AArch64 instruction operand range validator (Kills Panel A H4: forbids reg >= 32 bit-5 aliasing
+  ;; into `rn`, out-of-range immediates, misaligned offsets, etc., across BOTH `mir` AND `code-ir`!).
+  (def- a64-r-ok ((x any)) -> bool (and (numberp x) (fx>= x 0) (fx<= x 31)))
+  (def- a64-u-ok ((x any) (hi i64)) -> bool (and (numberp x) (fx>= x 0) (fx<= x hi)))
+  (def- a64-s-ok ((x any) (lo i64) (hi i64)) -> bool (and (numberp x) (fx>= x lo) (fx<= x hi)))
+
+  (def- a64-operands-valid-p ((op str) (a1 any) (a2 any) (a3 any) (a4 any)) -> bool
+    (cond
+      ((or (equal op "lbl") (equal op "align16-pad") (equal op "ret") (equal op "nop")
+           (equal op "dmb-ish") (equal op "yield") (equal op "clrex") (equal op "b") (equal op "bl")) t)
+      ((or (equal op "bcond") (equal op "bcond-far")) (fx>= (a64-cc-num a1) 0))
+      ((or (equal op "cbz") (equal op "cbnz") (equal op "cbz-far") (equal op "cbnz-far")) (a64-r-ok a1))
+      ((or (equal op "tbz") (equal op "tbnz") (equal op "tbz-far") (equal op "tbnz-far"))
+       (and (a64-r-ok a1) (a64-u-ok a2 63)))
+      ((or (equal op "adr-lbl") (equal op "adr-ldr-x")) (a64-r-ok a1))
+      ((equal op "adr-lbl-add") (and (a64-r-ok a1) (numberp a3)))
+      ((equal op "adr-str-x") (and (a64-r-ok a1) (a64-r-ok a2)))
+      ((or (equal op "movz") (equal op "movk") (equal op "movn"))
+       (and (a64-r-ok a1) (a64-u-ok a2 65535) (a64-u-ok a3 3)))
+      ((or (equal op "mov-rr") (equal op "mvn-r") (equal op "neg-r") (equal op "clz") (equal op "rbit")
+           (equal op "cmp-sp") (equal op "cmp-r") (equal op "tst-r") (equal op "ldar-x") (equal op "stlr-x")
+           (equal op "ldaxr-x") (equal op "fmov-dx") (equal op "fmov-xd") (equal op "cnt-8b") (equal op "addv-8b"))
+       (and (a64-r-ok a1) (a64-r-ok a2)))
+      ((or (equal op "add-r") (equal op "adds-r") (equal op "sub-r") (equal op "subs-r")
+           (equal op "and-r") (equal op "bic-r") (equal op "orr-r") (equal op "eor-r")
+           (equal op "mul") (equal op "smulh") (equal op "umulh") (equal op "sdiv") (equal op "udiv")
+           (equal op "lslv") (equal op "lsrv") (equal op "asrv") (equal op "stlxr-x"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-r-ok a3)))
+      ((or (equal op "add-r-lsl") (equal op "add-r-lsr") (equal op "add-r-asr")
+           (equal op "sub-r-lsl") (equal op "sub-r-lsr") (equal op "sub-r-asr")
+           (equal op "and-r-lsl") (equal op "and-r-lsr") (equal op "orr-r-lsl")
+           (equal op "orr-r-lsr") (equal op "eor-r-lsl"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-r-ok a3) (a64-u-ok a4 63)))
+      ((or (equal op "cmp-r-lsl") (equal op "cmp-r-lsr"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-u-ok a3 63)))
+      ((or (equal op "add-i") (equal op "add-i12") (equal op "sub-i") (equal op "sub-i12")
+           (equal op "adds-i") (equal op "subs-i"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-u-ok a3 4095)))
+      ((or (equal op "cmp-i") (equal op "cmp-i12") (equal op "cmn-i") (equal op "cmn-i12"))
+       (and (a64-r-ok a1) (a64-u-ok a2 4095)))
+      ((equal op "ccmp-i")
+       (and (a64-r-ok a1) (a64-u-ok a2 31) (a64-u-ok a3 15) (fx>= (a64-cc-num a4) 0)))
+      ((or (equal op "and-bm") (equal op "orr-bm") (equal op "eor-bm") (equal op "and-bm0") (equal op "orr-bm0")
+           (equal op "ubfm") (equal op "sbfm"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-u-ok a3 63) (a64-u-ok a4 63)))
+      ((equal op "tst-bm") (and (a64-r-ok a1) (a64-u-ok a2 63) (a64-u-ok a3 63)))
+      ((or (equal op "madd") (equal op "msub"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-r-ok a3) (a64-r-ok a4)))
+      ((or (equal op "csel") (equal op "csinc") (equal op "csinv") (equal op "csneg"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-r-ok a3) (fx>= (a64-cc-num a4) 0)))
+      ((equal op "cset") (and (a64-r-ok a1) (fx>= (a64-cc-num a2) 0)))
+      ((or (equal op "ldur-x") (equal op "stur-x") (equal op "ldur-w") (equal op "stur-w")
+           (equal op "ldursw-x") (equal op "ldur-b") (equal op "stur-b") (equal op "ldur-q") (equal op "stur-q"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-s-ok a3 -256 255)))
+      ((or (equal op "ldr-x") (equal op "str-x"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (numberp a3) (fx>= a3 0) (fx= (fxand a3 7) 0) (fx<= (fxshr a3 3) 4095)))
+      ((or (equal op "ldr-b") (equal op "str-b"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-u-ok a3 4095)))
+      ((or (equal op "ldr-rx") (equal op "str-rx") (equal op "ldr-rb") (equal op "str-rb")
+           (equal op "ldrsb-rx") (equal op "ldr-rq") (equal op "str-rq"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-r-ok a3) (a64-u-ok a4 1)))
+      ((or (equal op "stp-pre") (equal op "ldp-post") (equal op "stp-off") (equal op "ldp-off")
+           (equal op "stp-d-off") (equal op "ldp-d-off"))
+       (and (a64-r-ok a1) (a64-r-ok a2) (a64-r-ok a3) (a64-s-ok a4 -64 63)))
+      ((or (equal op "br") (equal op "blr")) (a64-r-ok a1))
+      ((or (equal op "brk") (equal op "svc")) (a64-u-ok a1 65535))
+      (t nil)))
+
+  ;; Verify ONE AArch64 ADRP/ADD/LDR/STR relocation entry resolves to the exact `(want-sec, want-off)` of `want-lbl + opt-off`!
+  ;; Resolves MIR-local label `lm` FIRST (Kills Panel B H2: named-symbol match can NEVER shadow a local label!).
+  (def- a64-adr-reloc-matches-p ((r any) (want-rt i64) (want-lbl str) (opt-off i64)
+                                 (lm (map str i64)) (all-sym-m (map str any))) -> bool
+    (let* ((rt (nth 1 r))
+           (snm (nth 2 r))
+           (ssec (nth 3 r))
+           (sval (nth 4 r))
+           (add (nth 5 r)))
+      (cond
+        ((not (fx= rt want-rt)) nil)
+        ;; 1. Local label inside `.text` (`lm`) MUST resolve to exact `.text + (lm[want-lbl] + opt-off)`!
+        ((has lm want-lbl)
+         (and (equal ssec ".text") (= (+ sval add) (+ (get lm want-lbl) opt-off))
+              (or (equal snm "") (equal snm want-lbl))))
+        ;; 2. Defined symbol in `.text`/`.data`/`.rodata`/`.bss` -> exact effective `(sec, st_value + opt-off)`!
+        ((has all-sym-m want-lbl)
+         (let ((loc (get all-sym-m want-lbl)))
+           (if (equal (car loc) "")
+             (and (equal snm want-lbl) (= add opt-off))
+             (and (equal ssec (car loc)) (= (+ sval add) (+ (cdr loc) opt-off))
+                  (or (equal snm "") (equal snm want-lbl))))))
+        ;; 3. Undefined external symbol -> exact named symbol + addend!
+        (t (and (not (equal snm "")) (equal snm want-lbl) (= add opt-off))))))
+
+  ;; Verify signed 4-byte-aligned AArch64 branch displacement fits exact signed `nbits` word range BEFORE masking!
+  (def- a64-disp-in-range-p ((tgt i64) (pc i64) (min-w i64) (max-w i64)) -> bool
+    (let ((diff (fx- tgt pc)))
+      (and (fx= (fxand diff 3) 0)
+           (let ((dw (fxshr diff 2)))
+             (and (fx>= dw min-w) (fx<= dw max-w))))))
+
+  ;; Verify ONE AArch64 instruction (1 or 2 words) at `pc` against `tx-bs`, `rel-m`, and `all-sym-m`!
+  ;; Returns `(t . (next-pc . used-r'))` or `(nil . err-str)`.
+  (def- a64-verify-inst-at ((ins any) (pc i64) (tx-bs str) (lm (map str i64)) (sym-va-m (map str i64))
+                            (all-sym-m (map str any)) (rel-m (map i64 any)) (used-r (map i64 bool))) -> any
+    (let* ((op (sym-name (car ins)))
+           (args (cdr ins))
+           (a1 (if (pairp args) (car args) nil))
+           (r1 (if (pairp args) (cdr args) nil))
+           (a2 (if (pairp r1) (car r1) nil))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (a3 (if (pairp r2) (car r2) nil))
+           (r3 (if (pairp r2) (cdr r2) nil))
+           (a4 (if (pairp r3) (car r3) nil)))
+      (cond
+        ((not (a64-operands-valid-p op a1 a2 a3 a4))
+         (cons nil (cat "AArch64 out-of-range/invalid operand for " op " at .text+0x" (str pc))))
+        ((equal op "lbl") (cons t (cons pc used-r)))
+        ((equal op "align16-pad")
+         (let ((pad (fxand (fx- 16 (fxand pc 15)) 15)))
+           (if (a64-check-nop-range tx-bs pc (fx+ pc pad))
+             (cons t (cons (fx+ pc pad) used-r))
+             (cons nil (cat "non-NOP AArch64 align16-pad at .text+0x" (str pc))))))
+        ;; 2-word ADRP+ADD / ADRP+LDR / ADRP+STR with FULL paired target-symbol + addend binding!
+        ((or (equal op "adr-lbl") (equal op "adr-lbl-add") (equal op "adr-ldr-x") (equal op "adr-str-x"))
+         (let* ((w0 (rd-u32-le tx-bs pc)) (w1 (rd-u32-le tx-bs (fx+ pc 4)))
+                (rd (if (equal op "adr-str-x") a2 a1))
+                (want-lbl (a64-lbl-key (if (equal op "adr-str-x") a3 a2)))
+                (opt-off (if (and (equal op "adr-lbl-add") (numberp a3)) a3 0))
+                (want-w0 (a64-u32 (fxor 2415919104 rd)))
+                (want-w1 (cond
+                           ((or (equal op "adr-lbl") (equal op "adr-lbl-add")) (a64-imm12 2432696320 rd rd 0))
+                           ((equal op "adr-ldr-x") (a64-imm12 4181721088 a1 a1 0))
+                           (t (a64-imm12 4177526784 a1 a2 0))))
+                (want-rt1 (if (or (equal op "adr-lbl") (equal op "adr-lbl-add")) 277 286)))
+           (if (and (fx= w0 want-w0) (fx= w1 want-w1)
+                    (has rel-m pc) (has rel-m (fx+ pc 4))
+                    (let ((rl0 (get rel-m pc)) (rl1 (get rel-m (fx+ pc 4))))
+                      (and (a64-adr-reloc-matches-p rl0 275 want-lbl opt-off lm all-sym-m)
+                           (a64-adr-reloc-matches-p rl1 want-rt1 want-lbl opt-off lm all-sym-m)
+                           (equal (nth 2 rl0) (nth 2 rl1)) (equal (nth 3 rl0) (nth 3 rl1))
+                           (= (nth 4 rl0) (nth 4 rl1)) (= (nth 5 rl0) (nth 5 rl1)))))
+             (cons t (cons (fx+ pc 8) (put (put used-r pc t) (fx+ pc 4) t)))
+             (cons nil (cat "AArch64 " op " word/reloc target mismatch at .text+0x" (str pc) " want=" want-lbl)))))
+        ;; B / BL: MIR-local `lm` ALWAYS takes precedence over external relocations; external relocations
+        ;; MUST target a `.text` or `SHN_UNDEF` symbol with exact name + `r_addend == 0`! (Kills Panel B H4!)
+        ((or (equal op "b") (equal op "bl"))
+         (let* ((base (if (equal op "b") 335544320 2483027968))
+                (got (rd-u32-le tx-bs pc)) (tk (a64-lbl-key a1)))
+           (cond
+             ((and (has rel-m pc) (not (has lm tk)))
+              (let* ((r (get rel-m pc)) (rt (nth 1 r)) (snm (nth 2 r)) (ssec (nth 3 r)) (add (nth 5 r))
+                     (sec-ok (or (equal ssec "") (equal ssec ".text")))
+                     (sym-ok (or (not (has all-sym-m tk)) (equal (car (get all-sym-m tk)) ".text") (equal (car (get all-sym-m tk)) ""))))
+                (if (and (fx= got base) (fx= rt (if (equal op "b") 282 283))
+                         (equal snm tk) (= add 0) sec-ok sym-ok)
+                  (cons t (cons (fx+ pc 4) (put used-r pc t)))
+                  (cons nil (cat "AArch64 " op " reloc target/section/addend mismatch at .text+0x" (str pc) " want=" tk)))))
+             ((has rel-m pc)
+              (cons nil (cat "AArch64 " op " uses external relocation for MIR-local label " tk " at .text+0x" (str pc))))
+             (t
+              (let ((tgt (a64-resolve-tgt tk lm sym-va-m)))
+                (if (or (fx< tgt 0) (not (a64-disp-in-range-p tgt pc -33554432 33554431)))
+                  (cons nil (cat "unresolved or out-of-range AArch64 branch target: " tk))
+                  (let ((want (a64-u32 (fxor base (fxand (fxshr (fx- tgt pc) 2) 67108863)))))
+                    (if (fx= got want) (cons t (cons (fx+ pc 4) used-r))
+                      (cons nil (cat "AArch64 " op " word mismatch at .text+0x" (str pc)))))))))))
+        ((equal op "bcond")
+         (let* ((got (rd-u32-le tx-bs pc)) (tk (a64-lbl-key a2)) (tgt (a64-resolve-tgt tk lm sym-va-m))
+                (cc (a64-cc-num a1)))
+           (if (or (fx< tgt 0) (fx< cc 0) (not (a64-disp-in-range-p tgt pc -262144 262143)))
+             (cons nil (cat "invalid or out-of-range AArch64 bcond target/cc: " tk))
+             (let ((want (a64-u32 (fxor 1409286144 (fxor (fxshl (fxand (fxshr (fx- tgt pc) 2) 524287) 5) cc)))))
+               (if (fx= got want) (cons t (cons (fx+ pc 4) used-r))
+                 (cons nil (cat "AArch64 bcond word mismatch at .text+0x" (str pc))))))))
+        ((equal op "bcond-far")
+         (let* ((w0 (rd-u32-le tx-bs pc)) (w1 (rd-u32-le tx-bs (fx+ pc 4)))
+                (cc (a64-cc-num a1)) (tk (a64-lbl-key a2)) (tgt (a64-resolve-tgt tk lm sym-va-m))
+                (want0 (a64-u32 (fxor 1409286144 (fxor (fxshl 2 5) (a64-inv-cc cc)))))
+                (ok-rng (and (fx>= tgt 0) (a64-disp-in-range-p tgt (fx+ pc 4) -33554432 33554431)))
+                (want1 (if ok-rng (a64-u32 (fxor 335544320 (fxand (fxshr (fx- tgt (fx+ pc 4)) 2) 67108863))) -1)))
+           (if (and ok-rng (fx= w0 want0) (fx= w1 want1))
+             (cons t (cons (fx+ pc 8) used-r))
+             (cons nil (cat "AArch64 bcond-far word/range mismatch at .text+0x" (str pc))))))
+        ((or (equal op "cbz") (equal op "cbnz"))
+         (let* ((got (rd-u32-le tx-bs pc)) (tk (a64-lbl-key a2)) (tgt (a64-resolve-tgt tk lm sym-va-m))
+                (base (if (equal op "cbnz") 3036676096 3019898880)))
+           (if (or (fx< tgt 0) (not (a64-disp-in-range-p tgt pc -262144 262143)))
+             (cons nil (cat "unresolved or out-of-range AArch64 cbz target: " tk))
+             (let ((want (a64-u32 (fxor base (fxor (fxshl (fxand (fxshr (fx- tgt pc) 2) 524287) 5) a1)))))
+               (if (fx= got want) (cons t (cons (fx+ pc 4) used-r))
+                 (cons nil (cat "AArch64 " op " word mismatch at .text+0x" (str pc))))))))
+        ((or (equal op "tbz") (equal op "tbnz"))
+         (let* ((got (rd-u32-le tx-bs pc)) (tk (a64-lbl-key a3)) (tgt (a64-resolve-tgt tk lm sym-va-m))
+                (base (if (equal op "tbnz") 922746880 905969664))
+                (b5 (fxshr a2 5)) (b40 (fxand a2 31)))
+           (if (or (fx< tgt 0) (not (a64-disp-in-range-p tgt pc -8192 8191)))
+             (cons nil (cat "unresolved or out-of-range AArch64 tbz target: " tk))
+             (let ((want (a64-u32 (fxor base (fxor (fxshl b5 31) (fxor (fxshl b40 19) (fxor (fxshl (fxand (fxshr (fx- tgt pc) 2) 16383) 5) a1)))))))
+               (if (fx= got want) (cons t (cons (fx+ pc 4) used-r))
+                 (cons nil (cat "AArch64 " op " word mismatch at .text+0x" (str pc))))))))
+        (t
+         (let* ((w0 (a64-enc-alu-word op a1 a2 a3 a4))
+                (want (if (fx>= w0 0) w0 (a64-enc-mem-word op a1 a2 a3 a4)))
+                (got (rd-u32-le tx-bs pc)))
+           (cond
+             ((fx< want 0) (cons nil (cat "unsupported AArch64 IR op in word-exact verifier: " op)))
+             ((not (fx= got want)) (cons nil (cat "AArch64 word mismatch for " op " at .text+0x" (str pc))))
+             (t (cons t (cons (fx+ pc 4) used-r)))))))))
+
+  (def- a64-verify-insts-loop ((xs any) (pc i64) (tx-bs str) (lm (map str i64)) (sym-va-m (map str i64))
+                               (all-sym-m (map str any)) (rel-m (map i64 any)) (used-r (map i64 bool))) -> any
+    (if (not (pairp xs)) (cons t (cons pc used-r))
+      (let ((r (a64-verify-inst-at (car xs) pc tx-bs lm sym-va-m all-sym-m rel-m used-r)))
+        (if (not (car r)) r
+          (a64-verify-insts-loop (cdr xs) (car (cdr r)) tx-bs lm sym-va-m all-sym-m rel-m (cdr (cdr r)))))))
+
+  ;; Verify EVERY verified function in `tv_a64_mir.sexp` BIT-FOR-BIT against `cand.o` `.text`!
+  (def- a64-verify-mir-fns-loop ((mfns any) (want-m (map str bool)) (seen (map str bool))
+                                 (tx-bs str) (sym-va-m (map str i64)) (sym-sz-m (map str i64))
+                                 (all-sym-m (map str any)) (rel-m (map i64 any))) -> any
+    (if (not (pairp mfns))
+      (cons t seen)
+      (let* ((fe (car mfns))
+             (lbl (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "")))
+        (cond
+          ((not (has want-m lbl))
+           (a64-verify-mir-fns-loop (cdr mfns) want-m seen tx-bs sym-va-m sym-sz-m all-sym-m rel-m))
+          ((not (has sym-va-m lbl))
+           (cons nil (cat "verified AArch64 MIR function missing from .symtab: " lbl)))
+          (t
+           (let* ((base (get sym-va-m lbl)) (sz (get sym-sz-m lbl))
+                  (insts (nth 4 fe))
+                  (lr (a64-collect-lbls insts base (map)))
+                  (end-pc (car lr)) (lm (cdr lr)))
+             (if (fx> end-pc (fx+ base sz))
+               (cons nil (cat "AArch64 MIR function exceeds .symtab size for " lbl))
+               (let ((vr (a64-verify-insts-loop insts base tx-bs lm sym-va-m all-sym-m rel-m (map))))
+                 (cond
+                   ((not (car vr)) (cons nil (cat "AArch64 MIR->.o mismatch in " lbl ": " (cdr vr))))
+                   ((not (a64-check-nop-range tx-bs (car (cdr vr)) (fx+ base sz)))
+                    (cons nil (cat "non-NOP trailing bytes after AArch64 MIR function " lbl)))
+                   (t (a64-verify-mir-fns-loop (cdr mfns) want-m (put seen lbl t) tx-bs sym-va-m sym-sz-m all-sym-m rel-m)))))))))))
+
+  ;; Single-pass O(I) indexer over `code-ir` -> `(map fn-lbl (list entry-pc end-pc insts))`.
+  ;; Eliminates O(E * I) repeated slicing AND binds every slice to its exact ELF `.text` offset!
+  (def- a64-index-code-ir ((xs any) (pc i64) (cur-fn str) (cur-pc i64) (cur-acc (list any)) (m (map str any))) -> (map str any)
+    (if (not (pairp xs))
+      (if (equal cur-fn "") m (put m cur-fn (list cur-pc pc (reverse cur-acc))))
+      (let* ((it (car xs)) (op (if (pairp it) (sym-name (car it)) ""))
+             (is-fn (and (equal op "lbl") (stringp (nth 1 it)) (not (s/starts-with (nth 1 it) "."))))
+             (npc (cond
+                    ((equal op "lbl") pc)
+                    ((equal op "align16-pad") (fx+ pc (fxand (fx- 16 (fxand pc 15)) 15)))
+                    ((or (equal op "adr-lbl") (equal op "adr-lbl-add") (equal op "adr-ldr-x")
+                         (equal op "adr-str-x") (equal op "bcond-far")) (fx+ pc 8))
+                    (t (fx+ pc 4)))))
+        (if is-fn
+          (let ((m1 (if (equal cur-fn "") m (put m cur-fn (list cur-pc pc (reverse cur-acc))))))
+            (a64-index-code-ir (cdr xs) pc (nth 1 it) pc (list it) m1))
+          (a64-index-code-ir (cdr xs) npc cur-fn cur-pc (if (equal cur-fn "") cur-acc (cons it cur-acc)) m)))))
+
+  ;; Return ALL destination GPRs written by an AArch64 IR op via an EXPLICIT positive table
+  ;; (models BOTH regs + base writeback `rn` of `ldp-post`, base writeback `rn` of `stp-pre`,
+  ;; both regs of `ldp-off`, and caller-saved regs of `bl`; FAILS CLOSED `'unknown` on any unlisted op!
+  ;; Kills Panel A H3 + L2 & Panel C H-2!).
+  (def- a64-inst-dst-regs ((it any)) -> any
+    (let ((op (sym-name (car it))))
+      (cond
+        ((or (equal op "lbl") (equal op "align16-pad") (equal op "cmp-i") (equal op "cmp-i12") (equal op "cmp-r")
+             (equal op "cmp-sp") (equal op "tst-bm") (equal op "b") (equal op "bcond") (equal op "bcond-far")
+             (equal op "cbz") (equal op "cbnz") (equal op "tbz") (equal op "tbnz") (equal op "ret")
+             (equal op "str-x") (equal op "stur-x") (equal op "str-w") (equal op "str-b") (equal op "str-h")
+             (equal op "stp-off") (equal op "stp-d-off") (equal op "ldp-d-off") (equal op "adr-str-x")
+             (equal op "nop") (equal op "dmb-ish") (equal op "yield") (equal op "clrex") (equal op "brk")
+             (equal op "fmov-dx") (equal op "cnt-8b") (equal op "addv-8b")) nil)
+        ((equal op "bl") '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 30))
+        ((equal op "ldp-off")
+         (if (and (numberp (nth 1 it)) (numberp (nth 2 it))) (list (nth 1 it) (nth 2 it)) 'unknown))
+        ((equal op "ldp-post")
+         (if (and (numberp (nth 1 it)) (numberp (nth 2 it)) (numberp (nth 3 it)))
+           (list (nth 1 it) (nth 2 it) (nth 3 it)) 'unknown))
+        ((equal op "stp-pre")
+         (if (numberp (nth 3 it)) (list (nth 3 it)) 'unknown))
+        ((or (equal op "mov-rr") (equal op "movz") (equal op "movn") (equal op "movk")
+             (equal op "add-i") (equal op "add-i12") (equal op "add-r") (equal op "add-r-lsl")
+             (equal op "sub-i") (equal op "sub-i12") (equal op "sub-r") (equal op "neg-r")
+             (equal op "mul-r") (equal op "sdiv-r") (equal op "udiv-r") (equal op "msub-r")
+             (equal op "ldr-x") (equal op "ldur-x") (equal op "ldr-w") (equal op "ldr-b") (equal op "ldr-h")
+             (equal op "ldar-x") (equal op "adr-lbl") (equal op "adr-lbl-add") (equal op "adr-ldr-x")
+             (equal op "sbfm") (equal op "ubfm") (equal op "and-bm") (equal op "and-r") (equal op "orr-r")
+             (equal op "orr-r-lsl") (equal op "eor-r") (equal op "eor-r-lsl") (equal op "mvn-r")
+             (equal op "lslv") (equal op "lsrv") (equal op "asrv") (equal op "clz") (equal op "rbit")
+             (equal op "csel") (equal op "csinc") (equal op "csinv") (equal op "csneg")
+             (equal op "cset") (equal op "fmov-xd"))
+         (if (and (pairp (cdr it)) (numberp (nth 1 it))) (list (nth 1 it)) 'unknown))
+        (t 'unknown))))
+
+  (def- a64-dst-hits-range-p ((ds any) (lo i64) (hi i64)) -> i64
+    (cond
+      ((eq ds 'unknown) -2)
+      ((null ds) -1)
+      ((and (fx>= (car ds) lo) (fx< (car ds) hi)) (car ds))
+      (t (a64-dst-hits-range-p (cdr ds) lo hi))))
+
+  (def- a64-mark-written ((ds any) (w (map i64 bool))) -> (map i64 bool)
+    (if (or (eq ds 'unknown) (null ds)) w
+      (a64-mark-written (cdr ds) (put w (car ds) t))))
+
+  (def- a64-drop-key-i64 ((m (map i64 any)) (k i64) (ks (list i64)) (acc (map i64 any))) -> (map i64 any)
+    (cond
+      ((null ks) acc)
+      ((fx= (car ks) k) (a64-drop-key-i64 m k (cdr ks) acc))
+      (t (a64-drop-key-i64 m k (cdr ks) (put acc (car ks) (get m (car ks)))))))
+
+  (def- a64-drop-val-i64 ((m (map i64 i64)) (v i64) (ks (list i64)) (acc (map i64 i64))) -> (map i64 i64)
+    (cond
+      ((null ks) acc)
+      ((fx= (get m (car ks)) v) (a64-drop-val-i64 m v (cdr ks) acc))
+      (t (a64-drop-val-i64 m v (cdr ks) (put acc (car ks) (get m (car ks)))))))
+
+  (def- a64-drop-ds-keys ((ds any) (m (map i64 bool))) -> (map i64 bool)
+    (if (or (eq ds 'unknown) (null ds)) m
+      (a64-drop-ds-keys (cdr ds) (if (has m (car ds)) (a64-drop-key-i64 m (car ds) (map-keys m) (map)) m))))
+
+  (def- a64-mark-all-args ((xs (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null xs) m (a64-mark-all-args (cdr xs) (put m (car xs) t))))
+
+  (def- a64-drop-ds-any ((ds any) (m (map i64 any))) -> (map i64 any)
+    (if (or (eq ds 'unknown) (null ds)) m
+      (a64-drop-ds-any (cdr ds) (if (has m (car ds)) (a64-drop-key-i64 m (car ds) (map-keys m) (map)) m))))
+
+  (def- a64-ds-has-i64 ((ds any) (r i64)) -> bool
+    (cond ((or (eq ds 'unknown) (null ds)) nil) ((fx= (car ds) r) t) (t (a64-ds-has-i64 (cdr ds) r))))
+
+  ;; Strict AArch64 leaf-entry CFG/guard verifier (`c-sym` falling through directly into `xa_lf_fast_<c>`):
+  ;; Proves `adr-lbl -> ldar-x/ldr-x` actual load of `rt_lib_leaf_gate == 1`, invalidates `gate-r`/`gate-ld`/
+  ;; `bias-r`/`sbfm-m`/`comb-m` on EVERY destination register write, binds `bcond "ne"` strictly to the
+  ;; immediate preceding comparison, proves 61-bit range guard on EVERY arg, and verifies single `(ubfm r r 61 60)`!
+  ;; (Kills Panel B H1 & Panel C M-1!)
+  (def- a64-check-leaf-entry-loop ((xs (list any)) (slow-nm str) (arity i64) (raw61 bool)
+                                   (gate-r i64) (gate-ld bool) (gate-cmp bool) (gate-ok bool)
+                                   (sbfm-m (map i64 i64)) (cmp-arg i64) (bias-r i64)
+                                   (comb-m (map i64 (list i64))) (tst-args (list i64))
+                                   (rng-ok (map i64 bool)) (shifted (map i64 bool))) -> any
+    (if (null xs)
+      (cond
+        ((not gate-ok) (cons nil "AArch64 leaf entry missing rt_lib_leaf_gate == 1 guard"))
+        ((not (a64-all-args-shifted-p 0 arity rng-ok))
+         (cons nil "AArch64 leaf entry missing 61-bit range guard on one or more args"))
+        ((and (not raw61) (not (a64-all-args-shifted-p 0 arity shifted)))
+         (cons nil "AArch64 leaf entry missing (ubfm r r 61 60) tag shift on one or more args"))
+        (t (cons t shifted)))
+      (let* ((it (car xs)) (op (sym-name (car it))) (ds (a64-inst-dst-regs it))
+             (gr-k (if (and (fx>= gate-r 0) (a64-ds-has-i64 ds gate-r)) -1 gate-r))
+             (gld-k (if (fx< gr-k 0) nil gate-ld))
+             (br-k (if (and (fx>= bias-r 0) (a64-ds-has-i64 ds bias-r)) -1 bias-r))
+             (sf-k (a64-drop-ds-any ds sbfm-m))
+             (cm-k (a64-drop-ds-any ds comb-m)))
+        (cond
+          ((eq ds 'unknown) (cons nil (cat "forbidden AArch64 op in leaf entry: " op)))
+          ((equal op "lbl")
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gate-r gate-ld gate-cmp gate-ok sbfm-m cmp-arg bias-r comb-m tst-args rng-ok shifted))
+          ((and (equal op "adr-lbl") (equal (sym-name (nth 2 it)) "rt_lib_leaf_gate") (fx>= (nth 1 it) arity))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 (nth 1 it) nil nil gate-ok sf-k -1 br-k cm-k nil rng-ok shifted))
+          ((and (or (and (equal op "ldar-x") (fx= (nth 2 it) gate-r))
+                    (and (equal op "ldr-x") (fx= (nth 2 it) gate-r) (fx= (nth 3 it) 0)))
+                (fx>= gate-r arity) (not gate-ld) (fx>= (nth 1 it) arity))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 (nth 1 it) t nil gate-ok sf-k -1 br-k cm-k nil rng-ok shifted))
+          ((and (equal op "cmp-i") (fx= (nth 1 it) gate-r) (fx= (nth 2 it) 1) gate-ld (fx>= gate-r arity))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gate-r t t gate-ok sbfm-m -1 bias-r comb-m nil rng-ok shifted))
+          ((and (equal op "sbfm") (fx>= (nth 1 it) arity) (fx>= (nth 2 it) 0) (fx< (nth 2 it) arity)
+                (fx= (nth 3 it) 0) (fx= (nth 4 it) 60))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gr-k gld-k nil gate-ok (put sf-k (nth 1 it) (nth 2 it)) -1 br-k cm-k nil rng-ok shifted))
+          ((and (equal op "cmp-r")
+                (or (and (has sbfm-m (nth 2 it)) (fx= (get sbfm-m (nth 2 it)) (nth 1 it)))
+                    (and (has sbfm-m (nth 1 it)) (fx= (get sbfm-m (nth 1 it)) (nth 2 it)))))
+           (let ((a (if (has sbfm-m (nth 2 it)) (nth 1 it) (nth 2 it))))
+             (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gate-r gate-ld nil gate-ok sbfm-m a bias-r comb-m nil rng-ok shifted)))
+          ((and (equal op "movz") (fx>= (nth 1 it) arity) (fx= (nth 2 it) 4096) (fx= (nth 3 it) 3))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gr-k gld-k nil gate-ok sf-k -1 (nth 1 it) cm-k nil rng-ok shifted))
+          ((and (equal op "add-r") (fx>= (nth 1 it) arity) (fx>= bias-r arity)
+                (or (and (fx= (nth 3 it) bias-r) (fx>= (nth 2 it) 0) (fx< (nth 2 it) arity))
+                    (and (fx= (nth 2 it) bias-r) (fx>= (nth 3 it) 0) (fx< (nth 3 it) arity))))
+           (let ((a (if (fx= (nth 3 it) bias-r) (nth 2 it) (nth 3 it))))
+             (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gr-k gld-k nil gate-ok sf-k -1 br-k (put cm-k (nth 1 it) (list a)) nil rng-ok shifted)))
+          ((and (equal op "orr-r") (fx>= (nth 1 it) arity) (has comb-m (nth 2 it)) (has comb-m (nth 3 it)))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gr-k gld-k nil gate-ok sf-k -1 br-k
+             (put cm-k (nth 1 it) (append (get comb-m (nth 2 it)) (get comb-m (nth 3 it)))) nil rng-ok shifted))
+          ((and (equal op "tst-bm") (has comb-m (nth 1 it)) (fx= (nth 2 it) 3) (fx= (nth 3 it) 2))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gate-r gate-ld nil gate-ok sbfm-m -1 bias-r comb-m (get comb-m (nth 1 it)) rng-ok shifted))
+          ;; `ubfm` does NOT modify NZCV flags (`tst-args = nil`! Only `cbnz` may consume `cm-k`; Kills Panel B H1!).
+          ((and (equal op "ubfm") (fx>= (nth 1 it) arity) (has comb-m (nth 2 it)) (fx= (nth 3 it) 61) (fx= (nth 4 it) 63))
+           (let ((vs (get comb-m (nth 2 it))))
+             (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gr-k gld-k nil gate-ok sf-k -1 br-k (put cm-k (nth 1 it) vs) nil rng-ok shifted)))
+          ((and (equal op "bcond") (equal (nth 1 it) "ne") (equal (sym-name (nth 2 it)) slow-nm)
+                (or gate-cmp (fx>= cmp-arg 0) (pairp tst-args)))
+           (let ((g1 (or gate-ok gate-cmp))
+                 (r1 (cond ((fx>= cmp-arg 0) (put rng-ok cmp-arg t))
+                           ((pairp tst-args) (a64-mark-all-args tst-args rng-ok))
+                           (t rng-ok))))
+             (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gate-r gate-ld nil g1 sbfm-m -1 bias-r comb-m nil r1 shifted)))
+          ((and (equal op "cbnz") (equal (sym-name (nth 2 it)) slow-nm) (has comb-m (nth 1 it)))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gate-r gate-ld nil gate-ok sbfm-m -1 bias-r comb-m nil
+             (a64-mark-all-args (get comb-m (nth 1 it)) rng-ok) shifted))
+          ((and (equal op "ubfm") (not raw61) (fx>= (nth 1 it) 0) (fx< (nth 1 it) arity)
+                (fx= (nth 2 it) (nth 1 it)) (fx= (nth 3 it) 61) (fx= (nth 4 it) 60)
+                (has rng-ok (nth 1 it)) (not (has shifted (nth 1 it))))
+           (a64-check-leaf-entry-loop (cdr xs) slow-nm arity raw61 gate-r gate-ld nil gate-ok sbfm-m -1 bias-r comb-m nil rng-ok (put shifted (nth 1 it) t)))
+          (t (cons nil (cat "forbidden or unguarded AArch64 op in leaf entry: " op)))))))
+
+  (def- a64-all-args-shifted-p ((i i64) (arity i64) (shifted (map i64 bool))) -> bool
+    (if (fx>= i arity) t (and (has shifted i) (a64-all-args-shifted-p (fx+ i 1) arity shifted))))
+
+  ;; Split wrapper `code-ir` slice into labeled basic blocks `blk-m[lbl] = insts` and fallthrough `next-m[lbl] = next-lbl`.
+  (def- a64-split-tramp-blks ((xs (list any)) (cur-l str) (cur-acc (list any))
+                              (blk-m (map str any)) (next-m (map str str))) -> any
+    (if (null xs)
+      (cons (if (equal cur-l "") blk-m (put blk-m cur-l (reverse cur-acc))) next-m)
+      (let* ((it (car xs)) (op (sym-name (car it))))
+        (if (equal op "lbl")
+          (let* ((nl (sym-name (nth 1 it)))
+                 (bm1 (if (equal cur-l "") blk-m (put blk-m cur-l (reverse cur-acc))))
+                 (nm1 (if (equal cur-l "") next-m (put next-m cur-l nl))))
+            (a64-split-tramp-blks (cdr xs) nl nil bm1 nm1))
+          (a64-split-tramp-blks (cdr xs) cur-l (cons it cur-acc) blk-m next-m)))))
+
+  (def- a64-param-ffi-ok-p ((pty str) (fn str)) -> bool
+    (cond ((equal pty "i64") (equal fn "rt_ffi_i64_to_val"))
+          ((equal pty "i32") (or (equal fn "rt_ffi_i32_to_val") (equal fn "rt_ffi_i64_to_val")))
+          ((equal pty "u64") (equal fn "rt_ffi_u64_to_val"))
+          ((equal pty "f64") (equal fn "rt_ffi_f64_to_val"))
+          ((equal pty "bool") (equal fn "rt_ffi_bool_to_val"))
+          ((or (equal pty "str") (equal pty "cstr")) (equal fn "rt_ffi_cstr_to_val"))
+          (t nil)))
+
+  (def- a64-ret-ffi-ok-p ((rty str) (fn str)) -> bool
+    (cond ((equal rty "i64") (equal fn "rt_ffi_val_to_i64"))
+          ((equal rty "i32") (or (equal fn "rt_ffi_val_to_i32") (equal fn "rt_ffi_val_to_i64")))
+          ((equal rty "u64") (equal fn "rt_ffi_val_to_u64"))
+          ((equal rty "f64") (equal fn "rt_ffi_val_to_f64"))
+          ((equal rty "bool") (equal fn "rt_ffi_val_to_bool"))
+          ((or (equal rty "str") (equal rty "cstr")) (equal fn "rt_ffi_val_to_cstr"))
+          (t nil)))
+
+  (def- a64-find-spill-arg ((sp-m (map i64 i64)) (off i64) (i i64) (arity i64)) -> i64
+    (cond ((fx>= i arity) -1)
+          ((and (has sp-m i) (fx= (get sp-m i) off)) i)
+          (t (a64-find-spill-arg sp-m off (fx+ i 1) arity))))
+
+  (def- a64-all-spilled-p ((sp-m (map i64 i64)) (i i64) (arity i64)) -> bool
+    (if (fx>= i arity) t (and (has sp-m i) (a64-all-spilled-p sp-m (fx+ i 1) arity))))
+
+  (def- a64-i64-map-sig ((m (map i64 i64)) (i i64) (hi i64) (acc (list str))) -> str
+    (if (fx>= i hi) (string-join (reverse acc) ",")
+      (a64-i64-map-sig m (fx+ i 1) hi (if (has m i) (cons (cat (str i) "=" (str (get m i))) acc) acc))))
+
+  (def- a64-sort-i64s-ins ((x i64) (xs (list i64))) -> (list i64)
+    (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (a64-sort-i64s-ins x (cdr xs))))))
+
+  (def- a64-sort-i64s ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (a64-sort-i64s (cdr xs) (a64-sort-i64s-ins (car xs) acc))))
+
+  (def- a64-fp-map-sig-loop ((ks (list i64)) (m (map i64 i64)) (acc (list str))) -> str
+    (if (null ks) (string-join (reverse acc) ",")
+      (a64-fp-map-sig-loop (cdr ks) m (cons (cat (str (car ks)) "=" (str (get m (car ks)))) acc))))
+
+  (def- a64-bool-map-sig ((m (map i64 bool)) (i i64) (hi i64) (acc (list str))) -> str
+    (if (fx>= i hi) (string-join (reverse acc) ",")
+      (a64-bool-map-sig m (fx+ i 1) hi (if (has m i) (cons (str i) acc) acc))))
+
+  ;; Complete AArch64 trampoline state key: includes ALL safety-relevant facts (`ph`, `sp-m`, `fp-m`, `rdy-m`, `x0s`,
+  ;; `rslot`, `rx0`, `rok`, `eval`, `sp-bal`, `fp-set`, `echk`)! (Kills Panel A H-2, Panel B C1+C2, Panel C H-1.5!)
+  (def- a64-tramp-state-key ((lbl str) (st any)) -> str
+    (cat lbl "|" (str (nth 0 st)) "|" (a64-i64-map-sig (nth 1 st) 0 8 nil) "|"
+         (a64-fp-map-sig-loop (a64-sort-i64s (map-keys (nth 2 st)) nil) (nth 2 st) nil) "|"
+         (a64-bool-map-sig (nth 3 st) 0 8 nil) "|" (format-sexp (nth 4 st)) "|"
+         (str (nth 5 st)) "|" (if (nth 6 st) "1" "0") "|" (if (nth 7 st) "1" "0") "|"
+         (str (nth 8 st)) "|" (str (nth 9 st)) "|" (if (nth 10 st) "1" "0") "|" (sym-name (nth 11 st))))
+
+  ;; Phase-1 step helper with FULL provenance invalidation + mandatory `cbz x0` check after `bl rt_lib_attach_tc`!
+  (def- a64-tramp-step-p1 ((it any) (op str) (ds any) (cur-l str) (want-tgt str) (ptys (list str)) (rty str) (st any)) -> any
+    (let* ((arity (length ptys))
+           (sp-m (nth 1 st))
+           (fp-m (nth 2 st))
+           (rdy-m (nth 3 st))
+           (x0s (nth 4 st))
+           (spb (nth 9 st))
+           (fps (nth 10 st))
+           (echk (nth 11 st)))
+      (cond
+        ((not (eq echk 'done))
+         (cons nil (cat "AArch64 trampoline omits mandatory cbz x0 check after rt_lib_attach_tc before " op " in " cur-l)))
+        ((equal op "bl")
+         (let ((tl (sym-name (nth 1 it))))
+           (cond
+             ((equal tl want-tgt)
+              (if (not (a64-all-args-shifted-p 0 arity rdy-m))
+                (cons nil (cat "AArch64 trampoline calls " want-tgt " without marshaling all " (str arity) " args from exact spill slots"))
+                (cons t (list 2 sp-m fp-m (map) 'none -1 t (equal rty "void") 0 spb fps 'done))))
+             ((equal tl "__xa_a64_tramp_entry")
+              (cons t (list 1 sp-m fp-m (map) 'none -1 nil nil 0 spb fps 'done)))
+             ((and (pairp x0s) (eq (car x0s) 'raw) (a64-param-ffi-ok-p (nth (cdr x0s) ptys) tl))
+              (cons t (list 1 sp-m fp-m (map) (cons 'marsh (cdr x0s)) -1 nil nil 0 spb fps 'done)))
+             (t (cons nil (cat "unexpected AArch64 phase-1 call target: " tl))))))
+        ((and (or (equal op "ldur-x") (equal op "ldr-x")) (fx= (nth 1 it) 0) (fx= (nth 2 it) 31)
+              (fx>= (a64-find-spill-arg sp-m (nth 3 it) 0 arity) 0))
+         (let ((ai (a64-find-spill-arg sp-m (nth 3 it) 0 arity))
+               (rdy1 (if (has rdy-m 0) (a64-drop-key-i64 rdy-m 0 (map-keys rdy-m) (map)) rdy-m)))
+           (cons t (list 1 sp-m fp-m rdy1 (cons 'raw ai) -1 nil nil 0 spb fps 'done))))
+        ((and (or (equal op "stur-x") (equal op "str-x")) (fx= (nth 1 it) 0) (fx= (nth 2 it) 29)
+              fps (pairp x0s) (eq (car x0s) 'marsh))
+         (cons t (list 1 sp-m (put fp-m (nth 3 it) (cdr x0s)) rdy-m 'none -1 nil nil 0 spb fps 'done)))
+        ((and (or (equal op "ldur-x") (equal op "ldr-x")) (fx= (nth 2 it) 29) fps
+              (fx>= (nth 1 it) 0) (fx< (nth 1 it) arity)
+              (has fp-m (nth 3 it)) (fx= (get fp-m (nth 3 it)) (nth 1 it)))
+         (let ((x0n (if (fx= (nth 1 it) 0) 'none x0s)))
+           (cons t (list 1 sp-m fp-m (put rdy-m (nth 1 it) t) x0n -1 nil nil 0 spb fps 'done))))
+        ((and (equal op "add-i") (fx= (nth 1 it) 29) (fx= (nth 2 it) 31) (null (map-keys fp-m)))
+         (cons t (list 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb t 'done)))
+        ((and (or (equal op "str-x") (equal op "stur-x")) (fx= (nth 2 it) 29) fps
+              (or (fx= (nth 1 it) 31) (fx= (nth 1 it) 16)))
+         (let ((fp1 (if (has fp-m (nth 3 it)) (a64-drop-key-i64 fp-m (nth 3 it) (map-keys fp-m) (map)) fp-m)))
+           (cons t (list 1 sp-m fp1 rdy-m x0s -1 nil nil 0 spb fps 'done))))
+        ((and (or (equal op "mov-rr") (equal op "add-i") (equal op "add-i12") (equal op "ldr-x") (equal op "movz"))
+              (fx< (a64-dst-hits-range-p ds 0 arity) 0)
+              (fx< (a64-dst-hits-range-p ds 31 32) 0)
+              (fx< (a64-dst-hits-range-p ds 29 30) 0))
+         (let ((x0n (if (fx>= (a64-dst-hits-range-p ds 0 1) 0) 'none x0s)))
+           (cons t (list 1 sp-m fp-m (a64-drop-ds-keys ds rdy-m) x0n -1 nil nil 0 spb fps 'done))))
+        (t (cons nil (cat "forbidden or arg/slot-clobbering AArch64 phase-1 op: " op " in " cur-l))))))
+
+  ;; Phase-2 step helper for AArch64 trampoline (keeps `a64-tramp-exec-blk` <= 120 LOC for Phase 0).
+  (def- a64-tramp-step-p2 ((it any) (op str) (ds any) (want-tgt str) (rty str) (st any)) -> any
+    (let* ((sp-m (nth 1 st)) (fp-m (nth 2 st)) (rdy-m (nth 3 st))
+           (rslot (nth 5 st)) (rx0 (nth 6 st)) (rok (nth 7 st))
+           (spb (nth 9 st)) (fps (nth 10 st)))
+      (cond
+        ((equal op "bl")
+         (let ((tl (sym-name (nth 1 it))))
+           (cond
+             ((and (not rok) rx0 (a64-ret-ffi-ok-p rty tl))
+              (cons t (list 2 sp-m fp-m rdy-m 'none rslot t t 0 spb fps 'done)))
+             ((and rok (fx>= rslot 0) (equal tl "__xa_a64_tramp_exit"))
+              (cons t (list 2 sp-m fp-m rdy-m 'none rslot nil t 0 spb fps 'done)))
+             (t (cons nil (cat "unexpected AArch64 phase-2 call target: " tl))))))
+        ((and (equal op "sbfm") (not rok) rx0 (equal rty "i64")
+              (fx= (nth 1 it) 0) (fx= (nth 2 it) 0) (fx= (nth 3 it) 3) (fx= (nth 4 it) 63))
+         (cons t (list 2 sp-m fp-m rdy-m 'none rslot t t 0 spb fps 'done)))
+        ((and (or (equal op "str-x") (equal op "stur-x")) rok rx0 (fx= (nth 1 it) 0) (fx= (nth 2 it) 31))
+         (cons t (list 2 sp-m fp-m rdy-m 'none (nth 3 it) t t 0 spb fps 'done)))
+        ((and (or (equal op "ldr-x") (equal op "ldur-x")) rok (not rx0)
+              (fx= (nth 1 it) 0) (fx= (nth 2 it) 31) (fx>= rslot 0) (fx= (nth 3 it) rslot))
+         (cons t (list 2 sp-m fp-m rdy-m 'none rslot t t 0 spb fps 'done)))
+        ((and (equal op "add-i") (fx= (nth 1 it) 31) (fx= (nth 2 it) 31) rok rx0)
+         (cons t (list 2 sp-m fp-m rdy-m 'none -1 rx0 rok 0 (fx- spb (nth 3 it)) fps 'done)))
+        ((and (equal op "ldp-post") rok rx0 (fx= (nth 3 it) 31) (fx< (a64-dst-hits-range-p ds 0 1) 0))
+         (cons t (list 2 sp-m fp-m rdy-m 'none -1 rx0 rok 0 (fx- spb (fx* (nth 4 it) 8)) fps 'done)))
+        ((and (or (equal op "ldp-d-off") (equal op "ldp-off")
+                  (and (equal op "add-i") (fx= (nth 1 it) 9)))
+              (fx< (a64-dst-hits-range-p ds 0 1) 0))
+         (cons t st))
+        (t (cons nil (cat "AArch64 trampoline clobbers return register x0 or shifts sp before reload after calling " want-tgt " via " op))))))
+
+  ;; Execute ONE basic block in AArch64 trampoline CFG dataflow verifier:
+  ;; State `st` = `(list 0:phase 1:spill-m 2:fp-m 3:ready-m 4:x0-st 5:ret-slot 6:ret-in-x0 7:ret-ok 8:err-val 9:sp-bal 10:fp-set 11:echk)`
+  (def- a64-tramp-exec-blk ((xs (list any)) (cur-l str) (next-m (map str str)) (blk-m (map str any))
+                            (want-tgt str) (ptys (list str)) (rty str) (on-err i64)
+                            (st any) (edges (list any))) -> any
+    (let* ((arity (length ptys))
+           (ph (nth 0 st)) (sp-m (nth 1 st)) (fp-m (nth 2 st)) (rdy-m (nth 3 st))
+           (x0s (nth 4 st)) (rslot (nth 5 st)) (rx0 (nth 6 st)) (rok (nth 7 st)) (eval (nth 8 st))
+           (spb (nth 9 st)) (fps (nth 10 st)) (echk (nth 11 st)))
+      (if (null xs)
+        (if (has next-m cur-l)
+          (list t (cons (cons (get next-m cur-l) st) edges) nil)
+          (cons nil (cat "AArch64 trampoline falls off end of wrapper block " cur-l)))
+        (let* ((it (car xs)) (rest (cdr xs)) (op (sym-name (car it))) (ds (a64-inst-dst-regs it)))
+          (cond
+            ((eq ds 'unknown) (cons nil (cat "forbidden AArch64 op in trampoline: " op)))
+            ((equal op "align16-pad")
+             (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err st edges))
+            ((equal op "ret")
+             (cond
+               ((and (fx= ph 2) rok rx0 (fx= spb 0)) (list t edges t))
+               ((and (fx= ph 4) (= eval on-err) (fx= spb 0)) (list t edges nil))
+               (t (cons nil (cat "AArch64 trampoline reaches ret in invalid state (phase=" (str ph) " rok=" (if rok "t" "nil") " err=" (str eval) " sp-bal=" (str spb) ") at " cur-l)))))
+            ((equal op "b")
+             (let ((tl (sym-name (nth 1 it))))
+               (if (not (has blk-m tl))
+                 (cons nil (cat "AArch64 trampoline branches outside wrapper to " tl))
+                 (list t (cons (cons tl st) edges) nil))))
+            ((and (equal op "cbz") (fx= ph 1) (eq echk 'need-cbz) (fx= (nth 1 it) 0))
+             (let ((tl (sym-name (nth 2 it))))
+               (if (not (has blk-m tl))
+                 (cons nil (cat "AArch64 trampoline cbz target outside wrapper: " tl))
+                 (let ((err-st (list 3 sp-m fp-m (map) 'none -1 nil nil 0 spb fps 'done))
+                       (ok-st (list 1 sp-m fp-m rdy-m x0s rslot rx0 rok eval spb fps 'done)))
+                   (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err ok-st
+                     (cons (cons tl err-st) edges))))))
+            ((or (equal op "bcond") (equal op "bcond-far") (equal op "cbz") (equal op "cbnz") (equal op "tbz") (equal op "tbnz"))
+             (cons nil (cat "unexpected conditional branch " op " in AArch64 trampoline at " cur-l)))
+            ((and (equal op "adr-lbl") (fx= ph 1) (eq echk 'done) (or (fx= (nth 1 it) 11) (fx= (nth 1 it) 12)))
+             (let ((tl (sym-name (nth 2 it))))
+               (if (not (has blk-m tl))
+                 (cons nil (cat "AArch64 catch handler label outside wrapper: " tl))
+                 (let ((err-st (list 3 sp-m fp-m (map) 'none -1 nil nil 0 spb fps 'done)))
+                   (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err st
+                     (cons (cons tl err-st) edges))))))
+            ((fx= ph 0)
+             (cond
+               ((and (equal op "bl") (equal (sym-name (nth 1 it)) "rt_lib_attach_tc"))
+                (if (not (a64-all-spilled-p sp-m 0 arity))
+                  (cons nil (cat "AArch64 trampoline calls rt_lib_attach_tc before spilling all " (str arity) " args"))
+                  (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (list 1 sp-m fp-m (map) 'none -1 nil nil 0 spb nil 'need-cbz) edges)))
+               ((and (equal op "sub-i") (fx= (nth 1 it) 31) (fx= (nth 2 it) 31) (null (map-keys sp-m)))
+                (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                  (list 0 sp-m fp-m rdy-m x0s rslot rx0 rok eval (fx+ spb (nth 3 it)) fps 'none) edges))
+               ((and (or (equal op "stur-x") (equal op "str-x")) (fx= (nth 2 it) 31)
+                     (fx>= (nth 1 it) 0) (fx< (nth 1 it) arity))
+                (let* ((off (nth 3 it))
+                       (s0 (a64-drop-val-i64 sp-m off (map-keys sp-m) (map))))
+                  (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (list 0 (put s0 (nth 1 it) off) fp-m rdy-m x0s rslot rx0 rok eval spb fps 'none) edges)))
+               ((and (equal op "stp-off") (fx= (nth 3 it) 31))
+                (let* ((r1 (nth 1 it)) (r2 (nth 2 it)) (bo (fx* (nth 4 it) 8))
+                       (s0 (a64-drop-val-i64 (a64-drop-val-i64 sp-m bo (map-keys sp-m) (map)) (fx+ bo 8) (map-keys sp-m) (map)))
+                       (s1 (if (and (fx>= r1 0) (fx< r1 arity)) (put s0 r1 bo) s0))
+                       (s2 (if (and (fx>= r2 0) (fx< r2 arity)) (put s1 r2 (fx+ bo 8)) s1)))
+                  (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (list 0 s2 fp-m rdy-m x0s rslot rx0 rok eval spb fps 'none) edges)))
+               ((and (equal op "stp-d-off") (fx= (nth 3 it) 31))
+                (let* ((bo (fx* (nth 4 it) 8))
+                       (s0 (a64-drop-val-i64 (a64-drop-val-i64 sp-m bo (map-keys sp-m) (map)) (fx+ bo 8) (map-keys sp-m) (map))))
+                  (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (list 0 s0 fp-m rdy-m x0s rslot rx0 rok eval spb fps 'none) edges)))
+               (t (cons nil (cat "forbidden AArch64 op in trampoline phase 0: " op)))))
+            ((fx= ph 1)
+             (let ((p1r (a64-tramp-step-p1 it op ds cur-l want-tgt ptys rty st)))
+               (if (not (car p1r)) p1r
+                 (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err (cdr p1r) edges))))
+            ((fx= ph 2)
+             (let ((p2r (a64-tramp-step-p2 it op ds want-tgt rty st)))
+               (if (not (car p2r)) p2r
+                 (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err (cdr p2r) edges))))
+            ((fx= ph 3)
+             (cond
+               ((and (equal op "movz") (fx= (nth 1 it) 0))
+                (let* ((hw (nth 3 it))
+                       (p16 (cond ((fx= hw 0) 1) ((fx= hw 1) 65536) ((fx= hw 2) 4294967296) (t 281474976710656)))
+                       (v (* (nth 2 it) p16)))
+                  (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (list 4 sp-m fp-m rdy-m 'none -1 nil nil v spb fps 'done) edges)))
+               ((and (equal op "movn") (fx= (nth 1 it) 0))
+                (let* ((hw (nth 3 it))
+                       (p16 (cond ((fx= hw 0) 1) ((fx= hw 1) 65536) ((fx= hw 2) 4294967296) (t 281474976710656)))
+                       (v (- -1 (* (nth 2 it) p16))))
+                  (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (list 4 sp-m fp-m rdy-m 'none -1 nil nil v spb fps 'done) edges)))
+               ((and (equal it '(ldr-x 16 28 352)) (pairp rest) (equal (car rest) '(add-i 31 16 0)))
+                (a64-tramp-exec-blk (cdr rest) cur-l next-m blk-m want-tgt ptys rty on-err st edges))
+               ((and (equal op "add-i") (fx= (nth 1 it) 31) (fx= (nth 2 it) 31))
+                (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                  (list 3 sp-m fp-m rdy-m 'none -1 nil nil 0 (fx- spb (nth 3 it)) fps 'done) edges))
+               ((or (and (equal op "bl") (or (equal (sym-name (nth 1 it)) "__xa_a64_tramp_catch_f")
+                                             (equal (sym-name (nth 1 it)) "__xa_a64_tramp_catch_r")))
+                    (and (or (equal op "ldr-x") (and (equal op "add-i") (not (fx= (nth 1 it) 31))))
+                         (fx< (a64-dst-hits-range-p ds 0 1) 0)))
+                (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err st edges))
+               (t (cons nil (cat "forbidden AArch64 op in error/catch path: " op)))))
+            ((fx= ph 4)
+             (cond
+               ((and (equal op "movk") (fx= (nth 1 it) 0))
+                (let* ((hw (nth 3 it))
+                       (p16 (cond ((fx= hw 0) 1) ((fx= hw 1) 65536) ((fx= hw 2) 4294967296) (t 281474976710656)))
+                       (shv (* (nth 2 it) p16))
+                       (v1 (+ (- eval (* (fxand (fxshr eval (fx* hw 16)) 65535) p16)) shv)))
+                  (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (list 4 sp-m fp-m rdy-m 'none -1 nil nil v1 spb fps 'done) edges)))
+               ((and (equal op "add-i") (fx= (nth 1 it) 31) (fx= (nth 2 it) 31))
+                (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                  (list 4 sp-m fp-m rdy-m 'none -1 nil nil eval (fx- spb (nth 3 it)) fps 'done) edges))
+               ((and (equal op "ldp-post") (fx= (nth 3 it) 31) (fx< (a64-dst-hits-range-p ds 0 1) 0))
+                (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                  (list 4 sp-m fp-m rdy-m 'none -1 nil nil eval (fx- spb (fx* (nth 4 it) 8)) fps 'done) edges))
+               ((and (or (equal op "ldp-d-off") (equal op "ldp-off"))
+                     (fx< (a64-dst-hits-range-p ds 0 1) 0))
+                (a64-tramp-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err st edges))
+               (t (cons nil (cat "AArch64 error epilogue clobbers :on-error return register x0 via " op)))))
+            (t (cons nil "invalid AArch64 trampoline verifier state")))))))
+
+  (def- a64-tramp-dfs ((work (list any)) (vis (map str bool)) (blk-m (map str any)) (next-m (map str str))
+                       (want-tgt str) (ptys (list str)) (rty str) (on-err i64) (saw-norm bool)) -> any
+    (if (null work)
+      (if saw-norm (cons t "ok") (cons nil (cat "AArch64 trampoline has no reachable normal return path calling " want-tgt)))
+      (let* ((item (car work))
+             (lbl (car item))
+             (st (cdr item))
+             (k (a64-tramp-state-key lbl st)))
+        (cond
+          ((has vis k)
+           (a64-tramp-dfs (cdr work) vis blk-m next-m want-tgt ptys rty on-err saw-norm))
+          ((not (has blk-m lbl))
+           (cons nil (cat "missing AArch64 trampoline block: " lbl)))
+          (t
+           (let ((r (a64-tramp-exec-blk (get blk-m lbl) lbl next-m blk-m want-tgt ptys rty on-err st nil)))
+             (if (not (car r)) r
+               (a64-tramp-dfs (append (nth 1 r) (cdr work)) (put vis k t) blk-m next-m want-tgt ptys rty on-err
+                 (or saw-norm (nth 2 r))))))))))
+
+  (def- a64-check-tramp-cfg ((xs (list any)) (entry-lbl str) (want-tgt str) (ptys (list str)) (rty str) (on-err i64)) -> any
+    (let* ((sp (a64-split-tramp-blks xs "" nil (map) (map)))
+           (blk-m (car sp)) (next-m (cdr sp))
+           (st0 (list 0 (map) (map) (map) 'none -1 nil nil 0 0 nil 'none)))
+      (if (not (has blk-m entry-lbl))
+        (cons nil (cat "AArch64 trampoline missing entry label " entry-lbl))
+        (a64-tramp-dfs (list (cons entry-lbl st0)) (map) blk-m next-m want-tgt ptys rty on-err nil))))
+
+  ;; Tight AArch64 user-entry prefix stripper (Kills Panel A H3!):
+  ;; ONLY strips leading `(lbl ...)`, exact 3-insn stack-check `(ldr-x 16 28 504)(cmp-sp 31 16)(bcond "ls" "rt_sb_stack_err")`,
+  ;; and exact entry fixnum tag-checks `(tst-bm r 0 2)(bcond "ne" L)` or `(tst-bm r 0 2)(bcond "eq" Lok)(mov-rr 1 r)(b Lerr)(lbl Lok)`.
+  ;; Stops immediately at the first real body instruction (never drops body `ldr-x`, `b`, or `mov-rr`)!
+  (def- a64-drop-user-prefix ((xs (list any))) -> (list any)
+    (if (null xs) nil
+      (let* ((it (car xs)) (op (sym-name (car it))))
+        (cond
+          ((equal op "lbl") (a64-drop-user-prefix (cdr xs)))
+          ((and (equal it '(ldr-x 16 28 504)) (pairp (cdr xs)) (pairp (cdr (cdr xs)))
+                (equal (nth 1 xs) '(cmp-sp 31 16))
+                (equal (nth 2 xs) '(bcond "ls" "rt_sb_stack_err")))
+           (a64-drop-user-prefix (cdr (cdr (cdr xs)))))
+          ((and (equal op "tst-bm") (fx= (nth 2 it) 0) (fx= (nth 3 it) 2) (pairp (cdr xs))
+                (pairp (nth 1 xs)) (equal (sym-name (car (nth 1 xs))) "bcond") (equal (nth 1 (nth 1 xs)) "ne"))
+           (a64-drop-user-prefix (cdr (cdr xs))))
+          ((and (equal op "tst-bm") (fx= (nth 2 it) 0) (fx= (nth 3 it) 2)
+                (pairp (cdr xs)) (pairp (cdr (cdr xs))) (pairp (cdr (cdr (cdr xs)))) (pairp (cdr (cdr (cdr (cdr xs)))))
+                (pairp (nth 1 xs)) (equal (sym-name (car (nth 1 xs))) "bcond") (equal (nth 1 (nth 1 xs)) "eq")
+                (pairp (nth 2 xs)) (equal (sym-name (car (nth 2 xs))) "mov-rr") (fx= (nth 1 (nth 2 xs)) 1) (fx= (nth 2 (nth 2 xs)) (nth 1 it))
+                (pairp (nth 3 xs)) (equal (sym-name (car (nth 3 xs))) "b")
+                (pairp (nth 4 xs)) (equal (sym-name (car (nth 4 xs))) "lbl") (equal (nth 1 (nth 4 xs)) (nth 2 (nth 1 xs))))
+           (a64-drop-user-prefix (cdr (cdr (cdr (cdr (cdr xs)))))))
+          (t xs)))))
+
+  ;; Prune ONLY CFG-unreachable dead blocks (e.g. cold entry tag-error traps) without truncating at first `ret`,
+  ;; and strip `(str-x 31 28 224)` ONLY at true entry (`at-entry == t`) or immediately preceding `(ret)`! (Kills Panel B H1!)
+  (def- a64-split-user-blks ((xs (list any)) (cur-l str) (cur-acc (list any))
+                             (blks (list any)) (ord (list str))) -> any
+    (if (null xs)
+      (let* ((blks1 (if (equal cur-l "") blks (cons (cons cur-l (reverse cur-acc)) blks)))
+             (ord1 (if (equal cur-l "") ord (cons cur-l ord))))
+        (cons (reverse blks1) (reverse ord1)))
+      (let* ((it (car xs)) (op (sym-name (car it))))
+        (if (equal op "lbl")
+          (let* ((nl (a64-lbl-key (nth 1 it)))
+                 (blks1 (if (equal cur-l "") blks (cons (cons cur-l (reverse cur-acc)) blks)))
+                 (ord1 (if (equal cur-l "") ord (cons cur-l ord))))
+            (a64-split-user-blks (cdr xs) nl nil blks1 ord1))
+          (a64-split-user-blks (cdr xs) cur-l (cons it cur-acc) blks ord)))))
+
+  (def- a64-blk-succs ((xs (list any)) (ft str) (acc (list str))) -> (list str)
+    (if (null xs) (if (equal ft "") acc (cons ft acc))
+      (let* ((it (car xs)) (op (sym-name (car it))))
+        (cond
+          ((or (equal op "ret") (equal op "brk")) acc)
+          ((equal op "b") (cons (a64-lbl-key (nth 1 it)) acc))
+          ((or (equal op "bcond") (equal op "bcond-far") (equal op "cbz") (equal op "cbnz"))
+           (a64-blk-succs (cdr xs) ft (cons (a64-lbl-key (nth 2 it)) acc)))
+          ((or (equal op "tbz") (equal op "tbnz"))
+           (a64-blk-succs (cdr xs) ft (cons (a64-lbl-key (nth 3 it)) acc)))
+          (t (a64-blk-succs (cdr xs) ft acc))))))
+
+  (def- a64-reach-dfs ((work (list str)) (bm (map str any)) (nm (map str str)) (vis (map str bool))) -> (map str bool)
+    (if (null work) vis
+      (let ((l (car work)))
+        (if (or (has vis l) (not (has bm l))) (a64-reach-dfs (cdr work) bm nm vis)
+          (let ((ss (a64-blk-succs (get bm l) (if (has nm l) (get nm l) "") nil)))
+            (a64-reach-dfs (append ss (cdr work)) bm nm (put vis l t)))))))
+
+  (def- a64-strip-entry-epi-mv ((xs (list any)) (at-ent bool) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc)
+      (let* ((it (car xs)) (rest (cdr xs))
+             (is-mv (and (equal (sym-name (car it)) "str-x")
+                         (fx= (nth 1 it) 31) (fx= (nth 2 it) 28) (fx= (nth 3 it) 224)))
+             (is-epi (and (pairp rest) (equal (sym-name (car (car rest))) "ret"))))
+        (if (and is-mv (or at-ent is-epi))
+          (a64-strip-entry-epi-mv rest at-ent acc)
+          (a64-strip-entry-epi-mv rest nil (cons it acc))))))
+
+  (def- a64-build-user-bm ((blks (list any)) (bm (map str any)) (nm (map str str))) -> any
+    (if (null blks) (cons bm nm)
+      (let* ((b (car blks)) (l (car b))
+             (nxt (if (pairp (cdr blks)) (car (car (cdr blks))) "")))
+        (a64-build-user-bm (cdr blks) (put bm l (cdr b)) (if (equal nxt "") nm (put nm l nxt))))))
+
+  (def- a64-flatten-reach ((ord (list str)) (bm (map str any)) (reach (map str bool)) (first-p bool) (acc (list any))) -> (list any)
+    (if (null ord) (reverse acc)
+      (let ((l (car ord)))
+        (if (not (has reach l)) (a64-flatten-reach (cdr ord) bm reach first-p acc)
+          (let* ((ins (a64-strip-entry-epi-mv (get bm l) first-p nil))
+                 (with-l (if first-p ins (cons (list 'lbl l) ins))))
+            (a64-flatten-reach (cdr ord) bm reach nil (append (reverse with-l) acc)))))))
+
+  (def- a64-strip-user-tail ((xs (list any)) (acc (list any))) -> (list any)
+    (let* ((sp (a64-split-user-blks xs "__ent" nil nil nil))
+           (blks (car sp)) (ord (cdr sp))
+           (mp (a64-build-user-bm blks (map) (map)))
+           (reach (a64-reach-dfs (list "__ent") (car mp) (cdr mp) (map))))
+      (a64-flatten-reach ord (car mp) reach t acc)))
+
+  ;; Match AArch64 `xa_lf_fast_<c>` vs Lean-verified `xfn_*` tracking `written-m` so raw-61 constant scaling
+  ;; (`cmp-i r k` vs `cmp-i r 8*k`) is ONLY permitted on UNTOUCHED parameter registers `0 <= r < arity` (Kills Panel A H3!)
+  ;; and bare `(ret) == (ret)` is FORBIDDEN on tagged `i64` returns!
+  (def- a64-match-fast-vs-user ((fxs (list any)) (uxs (list any)) (ret-ty str) (raw61-p bool)
+                                (arity i64) (written (map i64 bool))) -> bool
+    (cond
+      ((and (null fxs) (null uxs)) t)
+      ;; Tagged i64 return conversion: fast emits `(sbfm 0 0 3 63) (ret)` vs user `(ret)`!
+      ((and (equal ret-ty "i64") (not raw61-p)
+            (pairp fxs) (pairp (cdr fxs)) (null (cdr (cdr fxs)))
+            (equal (car fxs) '(sbfm 0 0 3 63)) (equal (car (cdr fxs)) '(ret))
+            (pairp uxs) (null (cdr uxs)) (equal (car uxs) '(ret))) t)
+      ;; Tagged i64 return with retargeted final ALU dst register `r` into `(sbfm 0 r 3 63) (ret)` (x0..x18 caller-saved dead on ret)!
+      ((and (equal ret-ty "i64") (not raw61-p)
+            (pairp fxs) (pairp (cdr fxs)) (pairp (cdr (cdr fxs))) (null (cdr (cdr (cdr fxs))))
+            (pairp uxs) (pairp (cdr uxs)) (null (cdr (cdr uxs)))
+            (equal (car (cdr (cdr fxs))) '(ret)) (equal (car (cdr uxs)) '(ret))
+            (pairp (car fxs)) (pairp (car uxs))
+            (equal (car (car fxs)) (car (car uxs)))
+            (numberp (nth 1 (car fxs))) (fx>= (nth 1 (car fxs)) 0) (fx<= (nth 1 (car fxs)) 18)
+            (equal (nth 1 (car uxs)) 0)
+            (equal (cdr (cdr (car fxs))) (cdr (cdr (car uxs))))
+            (equal (car (cdr fxs)) (list 'sbfm 0 (nth 1 (car fxs)) 3 63))) t)
+      ;; Explicitly forbid bare `(ret) == (ret)` for tagged `i64` returns (must untag via `sbfm 0 r 3 63`)!
+      ((and (equal ret-ty "i64") (not raw61-p)
+            (pairp fxs) (pairp uxs) (equal (car fxs) '(ret)) (equal (car uxs) '(ret))) nil)
+      ;; Raw-61 leaf: user shifts result `(ubfm 0 0 61 60) (ret)` while fast omits the tag shift (`(ret)`)!
+      ((and (equal ret-ty "i64") raw61-p
+            (pairp fxs) (null (cdr fxs)) (equal (car fxs) '(ret))
+            (pairp uxs) (pairp (cdr uxs)) (null (cdr (cdr uxs)))
+            (equal (car uxs) '(ubfm 0 0 61 60)) (equal (car (cdr uxs)) '(ret))) t)
+      ;; Raw-61 leaf compares UNTOUCHED parameter reg `0 <= r < arity`: `(cmp-i/cmp-i12 r k)` vs user `(cmp-i/cmp-i12 r k*8)`!
+      ((and raw61-p (pairp fxs) (pairp uxs)
+            (or (equal (sym-name (car (car fxs))) "cmp-i") (equal (sym-name (car (car fxs))) "cmp-i12"))
+            (or (equal (sym-name (car (car uxs))) "cmp-i") (equal (sym-name (car (car uxs))) "cmp-i12"))
+            (fx= (nth 1 (car fxs)) (nth 1 (car uxs)))
+            (fx>= (nth 1 (car fxs)) 0) (fx< (nth 1 (car fxs)) arity)
+            (not (has written (nth 1 (car fxs))))
+            (let ((fv (if (equal (sym-name (car (car fxs))) "cmp-i12") (fxshl (nth 2 (car fxs)) 12) (nth 2 (car fxs))))
+                  (uv (if (equal (sym-name (car (car uxs))) "cmp-i12") (fxshl (nth 2 (car uxs)) 12) (nth 2 (car uxs)))))
+              (= (* fv 8) uv)))
+       (a64-match-fast-vs-user (cdr fxs) (cdr uxs) ret-ty raw61-p arity written))
+      ((and (pairp fxs) (pairp uxs) (equal (car fxs) (car uxs)))
+       (let ((w1 (a64-mark-written (a64-inst-dst-regs (car fxs)) written)))
+         (a64-match-fast-vs-user (cdr fxs) (cdr uxs) ret-ty raw61-p arity w1)))
+      (t nil)))
+
+  (def- a64-strip-leading-lbls ((xs (list any))) -> (list any)
+    (if (and (pairp xs) (pairp (car xs)) (equal (sym-name (car (car xs))) "lbl"))
+      (a64-strip-leading-lbls (cdr xs)) xs))
+
+  (def- a64-verify-exports-loop ((exps (list any)) (ir-m (map str any)) (mir-m (map str any)) (sym-va-m (map str i64))) -> any
+    (if (null exps) (cons t "ok")
+      (let* ((e (car exps)) (cs (nth 0 e)) (flbl (nth 2 e)) (ptys (nth 3 e)) (arity (length ptys))
+             (rty (nth 4 e)) (on-err (if (numberp (nth 5 e)) (nth 5 e) 0)) (lt (nth 6 e))
+             (fast-nm (cat "xa_lf_fast_" cs)) (slow-nm (cat "xa_lf_slow_" cs))
+             (has-fast (has sym-va-m fast-nm))
+             (c-ent (if (has ir-m cs) (get ir-m cs) nil)))
+        (cond
+          ((or (null c-ent) (not (has sym-va-m cs)) (not (fx= (nth 0 c-ent) (get sym-va-m cs))))
+           (cons nil (cat "AArch64 export-c " cs " code-ir entry does not match ELF .symtab st_value")))
+          ((not has-fast)
+           (let ((ck (a64-check-tramp-cfg (nth 2 c-ent) cs flbl ptys rty on-err)))
+             (if (not (car ck)) (cons nil (cat "AArch64 export-c " cs ": " (cdr ck)))
+               (a64-verify-exports-loop (cdr exps) ir-m mir-m sym-va-m))))
+          (t
+           (let* ((raw61 (and (pairp lt) (equal (car lt) "raw-i64-61")))
+                  (f-ent (if (has ir-m fast-nm) (get ir-m fast-nm) nil))
+                  (s-ent (if (has ir-m slow-nm) (get ir-m slow-nm) nil))
+                  (c-ck (a64-check-leaf-entry-loop (nth 2 c-ent) slow-nm arity raw61 -1 nil nil nil (map) -1 -1 (map) nil (map) (map)))
+                  (s-ck (if (null s-ent) (cons nil "missing slow slice")
+                          (a64-check-tramp-cfg (nth 2 s-ent) slow-nm flbl ptys rty on-err)))
+                  (f-ir (if (null f-ent) nil (a64-strip-leading-lbls (nth 2 f-ent))))
+                  (u-ir (if (has mir-m flbl) (a64-strip-user-tail (a64-drop-user-prefix (get mir-m flbl)) nil) nil)))
+             (cond
+               ((or (null f-ent) (not (fx= (nth 0 f-ent) (get sym-va-m fast-nm)))
+                    (not (fx= (nth 1 c-ent) (get sym-va-m fast-nm))))
+                (cons nil (cat "AArch64 leaf entry " cs " does not fall through to exact ELF " fast-nm)))
+               ((or (null s-ent) (not (has sym-va-m slow-nm)) (not (fx= (nth 0 s-ent) (get sym-va-m slow-nm))))
+                (cons nil (cat "AArch64 leaf slow " slow-nm " does not match ELF .symtab st_value")))
+               ((not (car c-ck)) (cons nil (cat "AArch64 leaf entry " cs ": " (cdr c-ck))))
+               ((and (not raw61) (not (a64-all-args-shifted-p 0 arity (cdr c-ck))))
+                (cons nil (cat "AArch64 leaf entry " cs " missing tag shift for one or more args")))
+               ((not (car s-ck)) (cons nil (cat "AArch64 leaf slow " slow-nm ": " (cdr s-ck))))
+               ((or (null f-ir) (null u-ir)) (cons nil (cat "missing AArch64 fast/user IR for " cs)))
+               ((not (a64-match-fast-vs-user f-ir u-ir rty raw61 arity (map)))
+                (cons nil (cat "AArch64 leaf fast clone mismatch vs Lean-verified MIR for " cs)))
+               (t (a64-verify-exports-loop (cdr exps) ir-m mir-m sym-va-m)))))))))
+
+  (def- index-a64-mir-body ((mfns any) (m (map str any))) -> (map str any)
+    (if (not (pairp mfns)) m
+      (let ((fe (car mfns)))
+        (index-a64-mir-body (cdr mfns) (if (and (pairp fe) (stringp (nth 0 fe))) (put m (nth 0 fe) (nth 4 fe)) m)))))
+
+  (def- index-text-sym-szs ((syms (list any)) (m (map str i64))) -> (map str i64)
+    (if (null syms) m
+      (let ((sy (car syms)))
+        (index-text-sym-szs (cdr syms)
+          (if (and (equal (nth 1 sy) ".text") (not (equal (nth 0 sy) ""))) (put m (nth 0 sy) (nth 5 sy)) m)))))
+
+  (def- check-all-rels-consumed ((rels (list any)) (used-r (map i64 bool))) -> any
+    (cond
+      ((null rels) (cons t "ok"))
+      ((not (has used-r (nth 0 (car rels))))
+       (cons nil (cat "unaccounted .rela.text relocation at offset 0x" (str (nth 0 (car rels))))))
+      (t (check-all-rels-consumed (cdr rels) used-r))))
+
+  ;; Full AArch64 ELF64 `.o` word-exact verifier:
+  ;; 1. Verifies EVERY verified `xfn_*` function in `tv_a64_mir.sexp` BIT-FOR-BIT against `cand.o` `.text` + exact reloc targets.
+  ;; 2. Verifies 100% of `cand.o` `.text` `[0, text-sz)` word-for-word against `code-ir` AND accounts for 100% of `.rela.text`.
+  ;; 3. Verifies EVERY certified AArch64 `export-c` wrapper + `xa_lf_fast_*` / `xa_lf_slow_*` bound to exact ELF `st_value`!
+  (def verify-a64-code-and-mir ((tx-bs str) (all-syms (list any)) (tx-rels (list any))
+                                (a64-mir-sx any) (code-ir any) (exps (list any)) (req-lbls (list str))) -> any
+    (let* ((sym-va-m (index-text-sym-vas all-syms (map)))
+           (sym-sz-m (index-text-sym-szs all-syms (map)))
+           (all-sym-m (index-all-sym-loc all-syms (map)))
+           (rel-m (index-rels-by-off tx-rels (map)))
+           (mfns (if (and (pairp a64-mir-sx) (pairp (cdr (cdr (cdr (cdr a64-mir-sx)))))) (nth 4 a64-mir-sx) nil))
+           (want-m (str-list-set req-lbls (map)))
+           ;; Step 1: Verify EVERY Lean-verified MIR function BIT-FOR-BIT against `cand.o` `.text`!
+           (mr (a64-verify-mir-fns-loop mfns want-m (map) tx-bs sym-va-m sym-sz-m all-sym-m rel-m)))
+      (if (not (car mr)) mr
+        (let ((sck (check-all-seen req-lbls (cdr mr))))
+          (if (not (car sck)) sck
+            ;; Step 2: Verify ENTIRE `[0, text-sz)` of `cand.o` `.text` word-for-word against `code-ir`!
+            (let* ((lr (a64-collect-lbls code-ir 0 (map)))
+                   (code-end (car lr)) (lm (cdr lr)))
+              (if (not (fx= code-end (len tx-bs)))
+                (cons nil (cat "AArch64 code-ir length mismatch: code-ir=" (str code-end) " .text=" (str (len tx-bs))))
+                (let ((cr (a64-verify-insts-loop code-ir 0 tx-bs lm sym-va-m all-sym-m rel-m (map))))
+                  (if (not (car cr)) cr
+                    (let ((rck (check-all-rels-consumed tx-rels (cdr (cdr cr)))))
+                      (if (not (car rck)) rck
+                        ;; Step 3: O(I + E) indexed, ELF-entry-bound export-c wrapper + leaf clone ABI verification!
+                        (let ((ir-m (a64-index-code-ir code-ir 0 "" 0 nil (map))))
+                          (a64-verify-exports-loop exps ir-m (index-a64-mir-body mfns (map)) sym-va-m)))))))))))))
+
+  ;; ============================================================================
+  ;; 5. Strict Whole-Line Section-Aware Positive-Grammar GAS Input Sanitizer (Kills Panel B C1 & Panel C C-1!)
+  ;;    Validates RAW bytes BEFORE line splitting (forbidding `\r`/CRLF/control chars), rejects uppercase
+  ;;    directives directly, forbids ALL data-emission directives inside `.text`, forbids switching back
+  ;;    into `.text` after leaving `.text`, and restricts `.p2align`/`.align`/`.balign` to a single uint!
+  ;; ============================================================================
+
+  (def- gas-has-bad-raw-ctrl-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte s i)))
+        (if (and (fx< c 32) (not (fx= c 9)) (not (fx= c 10))) t (gas-has-bad-raw-ctrl-p s (fx+ i 1) n)))))
+
+  (def- gas-uint-str-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((c (byte s i))) (if (and (fx>= c 48) (fx<= c 57)) (gas-uint-str-p s (fx+ i 1) n) nil))))
+
+  (def- gas-ident-str-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 46) (fx= c 36))
+          (gas-ident-str-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Every `:` in an instruction line MUST be an exact `gs:` or `fs:` segment override followed by `[` or digit.
+  (def- gas-colons-only-seg-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 58)) (gas-colons-only-seg-p s (fx+ i 1) n))
+      (t
+       (let ((ok-seg (and (fx>= i 2) (fx< (fx+ i 1) n)
+                          (or (equal (sub s (fx- i 2) i) "gs") (equal (sub s (fx- i 2) i) "fs"))
+                          (let ((nc (byte s (fx+ i 1))))
+                            (or (fx= nc 91) (and (fx>= nc 48) (fx<= nc 57)))))))
+         (if ok-seg (gas-colons-only-seg-p s (fx+ i 1) n) nil)))))
+
+  (def- gas-sec-name-tok ((s str) (i i64) (n i64)) -> str
+    (if (or (fx>= i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9) (fx= c 44))))
+      (sub s 0 i)
+      (gas-sec-name-tok s (fx+ i 1) n)))
+
+  ;; Validate directive in exact case with section-state transition `(ok . (in-text . left-text))`.
+  ;; Data-emitting directives are FORBIDDEN in `.text`; `.p2align`/`.align`/`.balign` allow ONLY a single uint;
+  ;; `.skip` in `.text` allows ONLY exact NOP fill `0x90`/`144`; re-entering `.text` after leaving is FORBIDDEN!
+  (def- gas-dir-step ((tok str) (ln str) (in-text bool) (left-text bool)) -> any
+    (let ((arg (s/trim (sub ln (len tok) (len ln)))))
+      (cond
+        ((equal tok ".text")
+         (if (and (equal ln ".text") (not left-text)) (cons t (cons t nil)) (cons nil nil)))
+        ((or (equal tok ".data") (equal tok ".rodata") (equal tok ".bss"))
+         (if (equal ln tok) (cons t (cons nil (or left-text in-text))) (cons nil nil)))
+        ((equal tok ".section")
+         (let ((sn (gas-sec-name-tok arg 0 (len arg))))
+           (cond
+             ((equal sn ".text") (if (not left-text) (cons t (cons t nil)) (cons nil nil)))
+             ((or (equal sn ".data") (equal sn ".rodata") (equal sn ".bss")
+                  (equal sn ".note.GNU-stack") (equal sn ".note.alien.leaf"))
+              (cons t (cons nil (or left-text in-text))))
+             (t (cons nil nil)))))
+        ((equal tok ".intel_syntax")
+         (if (equal arg "noprefix") (cons t (cons in-text left-text)) (cons nil nil)))
+        ((or (equal tok ".globl") (equal tok ".global") (equal tok ".local")
+             (equal tok ".type") (equal tok ".size"))
+         (cons t (cons in-text left-text)))
+        ((or (equal tok ".align") (equal tok ".p2align") (equal tok ".balign"))
+         ;; Single non-negative decimal integer operand ONLY (ZERO `,` fill-byte operand -> kills `.p2align 4, 0xc3`!)
+         (if (gas-uint-str-p arg 0 (len arg)) (cons t (cons in-text left-text)) (cons nil nil)))
+        ((equal tok ".skip")
+         (if in-text
+           (let ((cm (s/index-of arg ",")))
+             (if (and (fx> cm 0) (gas-uint-str-p (s/trim (sub arg 0 cm)) 0 (len (s/trim (sub arg 0 cm))))
+                      (let ((fv (s/trim (sub arg (fx+ cm 1) (len arg)))))
+                        (or (equal fv "0x90") (equal fv "144"))))
+               (cons t (cons in-text left-text)) (cons nil nil)))
+           (cons t (cons in-text left-text))))
+        ((and (not in-text)
+              (or (equal tok ".byte") (equal tok ".word") (equal tok ".short") (equal tok ".long")
+                  (equal tok ".int") (equal tok ".quad") (equal tok ".ascii") (equal tok ".asciz")
+                  (equal tok ".string") (equal tok ".zero") (equal tok ".space")))
+         (cons t (cons in-text left-text)))
+        (t (cons nil nil)))))
+
+  (def- gas-first-tok ((ln str) (i i64) (n i64)) -> str
+    (if (or (fx>= i n) (let ((c (byte ln i))) (or (fx= c 32) (fx= c 9))))
+      (sub ln 0 i)
+      (gas-first-tok ln (fx+ i 1) n)))
+
+  (def- gas-has-banned-kw-p ((lo str)) -> bool
+    (or (fx>= (s/index-of lo ".incbin") 0) (fx>= (s/index-of lo ".include") 0)
+        (fx>= (s/index-of lo ".macro") 0) (fx>= (s/index-of lo ".endm") 0)
+        (fx>= (s/index-of lo ".irp") 0) (fx>= (s/index-of lo ".irpc") 0)
+        (fx>= (s/index-of lo ".rept") 0) (fx>= (s/index-of lo ".altmacro") 0)
+        (fx>= (s/index-of lo ".fill") 0) (fx>= (s/index-of lo ".org") 0)
+        (fx>= (s/index-of lo ".equ") 0) (fx>= (s/index-of lo ".set") 0)
+        (fx>= (s/index-of lo ".if") 0) (fx>= (s/index-of lo ".endif") 0)))
+
+  (def- gas-line-step ((raw str) (in-text bool) (left-text bool)) -> any
+    (let* ((ln (s/trim raw)) (n (len ln)))
+      (cond
+        ((fx= n 0) (cons t (cons in-text left-text)))
+        ((fx= (byte ln 0) 35)
+         (if (and (fx< (s/index-of raw "/*") 0) (fx< (s/index-of raw "*/") 0))
+           (cons t (cons in-text left-text)) (cons nil nil)))
+        ((or (fx>= (s/index-of raw "/*") 0) (fx>= (s/index-of raw "*/") 0)
+             (fx>= (s/index-of raw "//") 0) (fx>= (s/index-of raw ";") 0)
+             (fx>= (s/index-of raw "`") 0) (fx>= (s/index-of ln "#") 0)) (cons nil nil))
+        (t
+         (let ((lo (string-downcase ln)))
+           (cond
+             ((gas-has-banned-kw-p lo) (cons nil nil))
+             ;; Standalone label line `^[A-Za-z0-9_.$]+:$` (zero trailing tokens after `:`!)
+             ((fx= (byte ln (fx- n 1)) 58)
+              (if (and (gas-ident-str-p (sub ln 0 (fx- n 1)) 0 (fx- n 1))
+                       (or (not (fx= (byte ln 0) 46)) (and (fx> n 2) (fx= (byte ln 1) 76))))
+                (cons t (cons in-text left-text)) (cons nil nil)))
+             ;; Directive line starting with `.` -> EXACT lowercase token + section state!
+             ((fx= (byte ln 0) 46)
+              (gas-dir-step (gas-first-tok ln 0 n) ln in-text left-text))
+             ;; Plain instruction line: ONLY inside `.text`, starts with lowercase `[a-z]`, no quotes, only `gs:`/`fs:`!
+             (t
+              (let ((c0 (byte ln 0)))
+                (if (and in-text (fx>= c0 97) (fx<= c0 122)
+                         (fx< (s/index-of ln "\"") 0)
+                         (gas-colons-only-seg-p lo 0 n))
+                  (cons t (cons in-text left-text)) (cons nil nil))))))))))
+
+  (def- gas-lines-safe-loop ((lns (list str)) (line-no i64) (in-text bool) (left-text bool)) -> any
+    (if (null lns) (cons t "ok")
+      (let ((sr (gas-line-step (car lns) in-text left-text)))
+        (if (not (car sr))
+          (cons nil (cat "disallowed/unsafe GAS directive or syntax at line " (str line-no) ": " (s/trim (car lns))))
+          (gas-lines-safe-loop (cdr lns) (fx+ line-no 1) (car (cdr sr)) (cdr (cdr sr)))))))
+
+  (def validate-gas-safe-text ((txt str)) -> any
+    (if (gas-has-bad-raw-ctrl-p txt 0 (len txt))
+      (cons nil "disallowed raw control byte (e.g. CR/NUL) in GAS input")
+      (gas-lines-safe-loop (s/split-lines txt) 1 nil nil)))
+
+  ;; ============================================================================
+  ;; 6. x86-64 Full Multi-Destination Register Model + Per-Branch CFG Trampoline Verifier
+  ;;    (Kills Panel A H1/L1, Panel B C2, Panel C H-1!)
+  ;; ============================================================================
+
+  (def- x64t-mnem ((s str)) -> str
+    (let ((sp (s/index-of s " "))) (if (fx> sp 0) (sub s 0 sp) s)))
+
+  (def- x64t-opnd ((s str)) -> str
+    (let ((sp (s/index-of s " "))) (if (fx> sp 0) (s/trim (sub s (fx+ sp 1) (len s))) "")))
+
+  (def- x64t-canon-reg ((r str)) -> str
+    (cond
+      ((or (equal r "rax") (equal r "eax") (equal r "ax") (equal r "al") (equal r "ah")) "rax")
+      ((or (equal r "rbx") (equal r "ebx") (equal r "bx") (equal r "bl") (equal r "bh")) "rbx")
+      ((or (equal r "rcx") (equal r "ecx") (equal r "cx") (equal r "cl") (equal r "ch")) "rcx")
+      ((or (equal r "rdx") (equal r "edx") (equal r "dx") (equal r "dl") (equal r "dh")) "rdx")
+      ((or (equal r "rsi") (equal r "esi") (equal r "si") (equal r "sil")) "rsi")
+      ((or (equal r "rdi") (equal r "edi") (equal r "di") (equal r "dil")) "rdi")
+      ((or (equal r "rbp") (equal r "ebp") (equal r "bp") (equal r "bpl")) "rbp")
+      ((or (equal r "rsp") (equal r "esp") (equal r "sp") (equal r "spl")) "rsp")
+      ((or (equal r "r8") (equal r "r8d") (equal r "r8w") (equal r "r8b")) "r8")
+      ((or (equal r "r9") (equal r "r9d") (equal r "r9w") (equal r "r9b")) "r9")
+      ((or (equal r "r10") (equal r "r10d") (equal r "r10w") (equal r "r10b")) "r10")
+      ((or (equal r "r11") (equal r "r11d") (equal r "r11w") (equal r "r11b")) "r11")
+      ((or (equal r "r12") (equal r "r12d") (equal r "r12w") (equal r "r12b")) "r12")
+      ((or (equal r "r13") (equal r "r13d") (equal r "r13w") (equal r "r13b")) "r13")
+      ((or (equal r "r14") (equal r "r14d") (equal r "r14w") (equal r "r14b")) "r14")
+      ((or (equal r "r15") (equal r "r15d") (equal r "r15w") (equal r "r15b")) "r15")
+      (t r)))
+
+  (def- x64t-jcc-p ((mn str)) -> bool
+    (or (equal mn "je") (equal mn "jne") (equal mn "jz") (equal mn "jnz")
+        (equal mn "jl") (equal mn "jle") (equal mn "jg") (equal mn "jge")
+        (equal mn "jb") (equal mn "jbe") (equal mn "ja") (equal mn "jae")
+        (equal mn "js") (equal mn "jns") (equal mn "jo") (equal mn "jno")))
+
+  (def- x64t-strip-pfx ((ins str) (extra (list str))) -> any
+    (let ((mn (x64t-mnem ins)))
+      (cond
+        ((equal mn "lock") (x64t-strip-pfx (x64t-opnd ins) extra))
+        ((or (equal mn "rep") (equal mn "repe") (equal mn "repz") (equal mn "repne") (equal mn "repnz"))
+         (x64t-strip-pfx (x64t-opnd ins) (append '("rcx" "rsi" "rdi") extra)))
+        (t (cons ins extra)))))
+
+  ;; Return ALL canonical 64-bit destination registers written by `ins` (strips `lock`/`rep*` prefixes first,
+  ;; models `cqo`/`cdq`/`mul`/`div`/`idiv`/1-op `imul`/`xchg`/`xadd`/`cmpxchg`/`rep*`! Kills Panel A H4 + L1!).
+  (def x64-ins-dst-regs ((ins0 str)) -> (list str)
+    (let* ((sp (x64t-strip-pfx ins0 nil)) (ins (car sp)) (extra (cdr sp))
+           (mn (x64t-mnem ins)) (op (x64t-opnd ins)) (cm (s/index-of op ","))
+           (core
+             (cond
+               ((or (equal mn "cmp") (equal mn "test") (equal mn "push") (equal mn "ret") (equal mn "nop")
+                    (equal mn "jmp") (x64t-jcc-p mn)) nil)
+               ((or (equal mn "cqo") (equal mn "cdq") (equal mn "cwd")) '("rdx"))
+               ((or (equal mn "cbw") (equal mn "cwde") (equal mn "cdqe")) '("rax"))
+               ((or (equal mn "mul") (equal mn "div") (equal mn "idiv")) '("rax" "rdx"))
+               ((and (equal mn "imul") (fx< cm 0)) '("rax" "rdx"))
+               ((or (equal mn "xchg") (equal mn "xadd"))
+                (if (fx> cm 0)
+                  (let* ((l (s/trim (sub op 0 cm))) (r (s/trim (sub op (fx+ cm 1) (len op))))
+                         (a1 (if (fx>= (s/index-of l "[") 0) nil (list (x64t-canon-reg l)))))
+                    (if (fx>= (s/index-of r "[") 0) a1 (cons (x64t-canon-reg r) a1)))
+                  '("rax" "rdi" "rsi" "rdx" "rcx" "r8" "r9")))
+               ((equal mn "cmpxchg")
+                (let ((l (if (fx> cm 0) (s/trim (sub op 0 cm)) "")))
+                  (if (or (equal l "") (fx>= (s/index-of l "[") 0)) '("rax") (list "rax" (x64t-canon-reg l)))))
+               ((fx> cm 0)
+                (let ((lhs (s/trim (sub op 0 cm))))
+                  (if (fx>= (s/index-of lhs "[") 0) nil (list (x64t-canon-reg lhs)))))
+               ((or (equal mn "pop") (equal mn "inc") (equal mn "dec") (equal mn "neg") (equal mn "not")
+                    (s/starts-with mn "set"))
+                (if (fx>= (s/index-of op "[") 0) nil (list (x64t-canon-reg op))))
+               (t '("rax" "rdi" "rsi" "rdx" "rcx" "r8" "r9")))))
+      (append core extra)))
+
+  (def x64-leaf-entry-mnem-ok-p ((mn str)) -> bool
+    (or (equal mn "mov") (equal mn "movabs") (equal mn "lea") (equal mn "shl") (equal mn "sar")
+        (equal mn "shr") (equal mn "or") (equal mn "xor") (equal mn "cmp") (equal mn "test")
+        (equal mn "jmp") (x64t-jcc-p mn)))
+
+  (def- x64t-list-has-p ((xs (list str)) (x str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) x) t) (t (x64t-list-has-p (cdr xs) x))))
+
+  (def- x64t-dst-hits-map ((ds (list str)) (m (map str bool))) -> str
+    (cond ((null ds) "") ((has m (car ds)) (car ds)) (t (x64t-dst-hits-map (cdr ds) m))))
+
+  (def- x64t-all-in-map ((ks (list str)) (m (map str bool))) -> bool
+    (cond ((null ks) t) ((has m (car ks)) (x64t-all-in-map (cdr ks) m)) (t nil)))
+
+  (def- x64t-drop-key ((m (map str any)) (k str) (ks (list str)) (acc (map str any))) -> (map str any)
+    (cond ((null ks) acc)
+          ((equal (car ks) k) (x64t-drop-key m k (cdr ks) acc))
+          (t (x64t-drop-key m k (cdr ks) (put acc (car ks) (get m (car ks)))))))
+
+  (def- x64t-drop-val ((m (map str str)) (v str) (ks (list str)) (acc (map str str))) -> (map str str)
+    (cond ((null ks) acc)
+          ((equal (get m (car ks)) v) (x64t-drop-val m v (cdr ks) acc))
+          (t (x64t-drop-val m v (cdr ks) (put acc (car ks) (get m (car ks)))))))
+
+  (def- x64t-map-has-val ((m (map str str)) (v str) (ks (list str))) -> bool
+    (cond ((null ks) nil)
+          ((equal (get m (car ks)) v) t)
+          (t (x64t-map-has-val m v (cdr ks)))))
+
+  ;; Parse exact signed integer immediate from normalized Intel operand (`0`, `-1`, `0x10`, etc.).
+  (def- x64t-parse-digits ((s str) (i i64) (n i64) (base i64) (acc any)) -> any
+    (if (fx>= i n) (cons t acc)
+      (let* ((c (byte s i))
+             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                      ((and (fx= base 16) (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+                      ((and (fx= base 16) (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+                      (t -1))))
+        (if (or (fx< d 0) (fx>= d base)) nil
+          (x64t-parse-digits s (fx+ i 1) n base (+ (* acc base) d))))))
+
+  (def- x64t-parse-imm ((s0 str)) -> any
+    (let* ((s (s/trim s0)) (n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((s/starts-with s "-0x")
+         (let ((r (x64t-parse-digits s 3 n 16 0))) (if (and (fx> n 3) (pairp r)) (cons t (- 0 (cdr r))) nil)))
+        ((s/starts-with s "0x")
+         (if (fx> n 2) (x64t-parse-digits s 2 n 16 0) nil))
+        ((s/starts-with s "-")
+         (let ((r (x64t-parse-digits s 1 n 10 0))) (if (and (fx> n 1) (pairp r)) (cons t (- 0 (cdr r))) nil)))
+        (t (x64t-parse-digits s 0 n 10 0)))))
+
+  ;; Extract `[base + off]` slot offset string (`"0"`, `"8"`, `"16"`, ...) for `[rsp...]` or `[r10...]`, or `""`!
+  (def- x64t-extract-slot-off ((mem str) (base str)) -> str
+    (let ((pb (s/index-of mem (cat "[" base))))
+      (if (fx< pb 0) ""
+        (let* ((after (sub mem (fx+ pb (fx+ 1 (len base))) (len mem)))
+               (rb (s/index-of after "]")))
+          (if (fx< rb 0) ""
+            (let ((mid (s/trim (sub after 0 rb))))
+              (cond
+                ((equal mid "") "0")
+                ((s/starts-with mid "+") (s/trim (sub mid 1 (len mid))))
+                (t ""))))))))
+
+  ;; Parse `mov rax,<imm>` / `xor eax,eax` / `xor rax,rax` -> `(cons t val)` or `nil`.
+  (def- x64t-parse-rax-imm ((ins str)) -> any
+    (let* ((mn (x64t-mnem ins)) (op (x64t-opnd ins)) (cm (s/index-of op ",")))
+      (cond
+        ((and (equal mn "xor") (or (equal op "eax,eax") (equal op "rax,rax"))) (cons t 0))
+        ((and (or (equal mn "mov") (equal mn "movabs")) (fx> cm 0)
+              (let ((l (s/trim (sub op 0 cm)))) (or (equal l "rax") (equal l "eax"))))
+         (x64t-parse-imm (sub op (fx+ cm 1) (len op))))
+        (t nil))))
+
+  ;; Extract exact RIP label from `lea rsi,[rip + LBL]` / `lea rdx,[rip+LBL]`, or `""`.
+  (def- x64t-rip-lea-lbl ((ins str)) -> str
+    (let* ((mn (x64t-mnem ins)) (op (x64t-opnd ins)) (pr (s/index-of op "[rip")))
+      (if (or (not (equal mn "lea")) (fx< pr 0)) ""
+        (let* ((rest (s/trim (sub op (fx+ pr 4) (len op))))
+               (rb (s/index-of rest "]")))
+          (if (and (fx> rb 0) (s/starts-with rest "+"))
+            (s/trim (sub rest 1 rb)) "")))))
+
+  (def- x64t-param-type-of-reg ((r str) (ptys (list str))) -> str
+    (let ((idx (cond ((equal r "rdi") 0) ((equal r "rsi") 1) ((equal r "rdx") 2)
+                     ((equal r "rcx") 3) ((equal r "r8") 4) ((equal r "r9") 5) (t -1))))
+      (if (and (fx>= idx 0) (fx< idx (length ptys))) (nth idx ptys) "")))
+
+  (def- x64t-int-shl-ok-p ((pty str)) -> bool
+    (or (equal pty "i64") (equal pty "int") (equal pty "i32") (equal pty "u32") (equal pty "u64") (equal pty "c-ptr")))
+
+  (def- x64t-rng-kind-matches-p ((kind any) (pty str)) -> bool
+    (cond ((eq kind 's61) (or (equal pty "i64") (equal pty "int")))
+          ((eq kind 'u60) (or (equal pty "u64") (equal pty "c-ptr")))
+          (t nil)))
+
+  (def- x64t-find-spill-by-off ((sp-m (map str str)) (off str) (ks (list str))) -> str
+    (cond ((or (equal off "") (null ks)) "")
+          ((equal (get sp-m (car ks)) off) (car ks))
+          (t (x64t-find-spill-by-off sp-m off (cdr ks)))))
+
+  (def- x64t-reg32-of ((r64 str)) -> str
+    (cond ((equal r64 "rdi") "edi") ((equal r64 "rsi") "esi") ((equal r64 "rdx") "edx")
+          ((equal r64 "rcx") "ecx") ((equal r64 "r8") "r8d") ((equal r64 "r9") "r9d")
+          ((equal r64 "rax") "eax") (t "")))
+
+  (def- x64t-reg64-of-32 ((r32 str)) -> str
+    (cond ((equal r32 "edi") "rdi") ((equal r32 "esi") "rsi") ((equal r32 "edx") "rdx")
+          ((equal r32 "ecx") "rcx") ((equal r32 "r8d") "r8") ((equal r32 "r9d") "r9")
+          ((equal r32 "eax") "rax") (t "")))
+
+  (def- x64t-drop-ds ((ds (list str)) (m (map str any))) -> (map str any)
+    (if (null ds) m
+      (x64t-drop-ds (cdr ds) (if (has m (car ds)) (x64t-drop-key m (car ds) (map-keys m) (map)) m))))
+
+  (def- x64t-amap-sig ((ks (list str)) (m (map str any)) (acc (list str))) -> str
+    (if (null ks) (string-join (reverse acc) ",")
+      (x64t-amap-sig (cdr ks) m (if (has m (car ks)) (cons (cat (car ks) "=" (sym-name (get m (car ks)))) acc) acc))))
+
+  (def- x64t-ret-ffi-ok-p ((rty str) (fn str)) -> bool
+    (cond ((or (equal rty "i64") (equal rty "int")) (equal fn "rt_ffi_val_to_i64"))
+          ((equal rty "i32") (or (equal fn "rt_ffi_val_to_i32") (equal fn "rt_ffi_val_to_i64")))
+          ((or (equal rty "u64") (equal rty "c-ptr")) (equal fn "rt_ffi_val_to_u64"))
+          ((equal rty "u32") (equal fn "rt_ffi_val_to_u32"))
+          ((equal rty "f64") (equal fn "rt_ffi_val_to_f64"))
+          ((equal rty "bool") (equal fn "rt_ffi_val_to_bool"))
+          ((or (equal rty "str") (equal rty "cstr") (equal rty "c-str")) (equal fn "rt_ffi_val_to_cstr"))
+          (t nil)))
+
+  (def- x64t-param-ffi-ok-p ((pty str) (fn str)) -> bool
+    (cond ((or (equal pty "i64") (equal pty "int")) (equal fn "rt_ffi_i64_to_val"))
+          ((equal pty "i32") (or (equal fn "rt_ffi_i32_to_val") (equal fn "rt_ffi_i64_to_val")))
+          ((or (equal pty "u64") (equal pty "c-ptr")) (equal fn "rt_ffi_u64_to_val"))
+          ((equal pty "u32") (equal fn "rt_ffi_u32_to_val"))
+          ((equal pty "f64") (equal fn "rt_ffi_f64_to_val"))
+          ((equal pty "bool") (equal fn "rt_ffi_bool_to_val"))
+          ((or (equal pty "str") (equal pty "cstr") (equal pty "c-str")) (equal fn "rt_ffi_cstr_to_val"))
+          (t nil)))
+
+  (def- x64t-sort-strs-ins ((x str) (xs (list str))) -> (list str)
+    (cond ((null xs) (list x)) ((fx<= (s/cmp x (car xs)) 0) (cons x xs)) (t (cons (car xs) (x64t-sort-strs-ins x (cdr xs))))))
+
+  (def- x64t-sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (x64t-sort-strs (cdr xs) (x64t-sort-strs-ins (car xs) acc))))
+
+  (def- x64t-map-sig ((ks (list str)) (m (map str str)) (acc (list str))) -> str
+    (if (null ks) (string-join (reverse acc) ",")
+      (x64t-map-sig (cdr ks) m (if (has m (car ks)) (cons (cat (car ks) "=" (get m (car ks))) acc) acc))))
+
+  (def- x64t-bmap-sig ((ks (list str)) (m (map str bool)) (acc (list str))) -> str
+    (if (null ks) (string-join (reverse acc) ",")
+      (x64t-bmap-sig (cdr ks) m (if (has m (car ks)) (cons (car ks) acc) acc))))
+
+  ;; Complete 23-field x86-64 trampoline state key (incl. `fp-m`, `echk`, `r10-ok`, `r10-slot`, `rng-m`,
+  ;; `r11-st`, `cmp-rng`, `bool-st`, `rdi-ret`, `sp-bal`, `r10-bal`, `rdi-raw`, `rax-tc`, `ext-m`!).
+  (def- x64t-state-key ((lbl str) (arg-ks (list str)) (st any)) -> str
+    (let ((fp-m (nth 10 st)))
+      (cat lbl "|" (str (nth 0 st)) "|" (x64t-map-sig arg-ks (nth 1 st) nil) "|"
+           (x64t-bmap-sig arg-ks (nth 2 st) nil) "|" (x64t-bmap-sig arg-ks (nth 3 st) nil) "|"
+           (format-sexp (nth 4 st)) "|" (nth 5 st) "|" (if (nth 6 st) "1" "0") "|"
+           (if (nth 7 st) "1" "0") "|" (sym-name (nth 8 st)) "|" (str (nth 9 st)) "|"
+           (x64t-map-sig (x64t-sort-strs (map-keys fp-m) nil) fp-m nil) "|"
+           (if (nth 11 st) "1" "0") "|" (nth 12 st) "|" (x64t-amap-sig arg-ks (nth 13 st) nil) "|"
+           (format-sexp (nth 14 st)) "|" (format-sexp (nth 15 st)) "|"
+           (str (nth 16 st)) "|" (if (nth 17 st) "1" "0") "|" (str (nth 18 st)) "|" (str (nth 19 st)) "|"
+           (nth 20 st) "|" (if (nth 21 st) "1" "0") "|" (x64t-amap-sig (cons "rax" arg-ks) (nth 22 st) nil))))
+
+  ;; Build a 23-field x86-64 trampoline verifier state vector concisely.
+  (def- x64t-mk-st ((ph i64) (sp-m (map str str)) (raw-m (map str bool)) (rdy-m (map str bool))
+                    (rax-s any) (rslot str) (rok bool) (rin bool) (echk any) (eval i64)
+                    (fp-m (map str str)) (r10ok bool) (r10sl str) (rng-m (map str any))
+                    (r11s any) (crng any) (bst i64) (rdir bool) (spb i64) (r10b i64)
+                    (rdiraw str) (raxtc bool) (ext-m (map str any))) -> any
+    (list ph sp-m raw-m rdy-m rax-s rslot rok rin echk eval fp-m r10ok r10sl rng-m r11s crng bst rdir spb r10b rdiraw raxtc ext-m))
+
+  ;; Phase-1 ALU/shift/marshaling sub-helper (keeps `x64t-step-p1` <= 120 LOC for Phase 0).
+  (def- x64t-step-p1-alu ((ins str) (mn str) (lhs str) (rhs str) (ds (list str))
+                          (arg-m (map str bool)) (ptys (list str)) (ctx str) (st any) (edges (list any))) -> any
+    (let* ((sp-m (nth 1 st)) (raw-m (nth 2 st)) (rdy-m (nth 3 st)) (rax-s (nth 4 st))
+           (fp-m (nth 10 st)) (r10ok (nth 11 st)) (r10sl (nth 12 st)) (rng-m (nth 13 st))
+           (r11s (nth 14 st)) (spb (nth 18 st)) (r10b (nth 19 st))
+           (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st))
+           (r64-32 (if (and (equal mn "mov") (equal lhs rhs)) (x64t-reg64-of-32 lhs) "")))
+      (cond
+        ((and (equal mn "mov") (equal lhs "rax")
+              (or (and (equal rhs "rdi") (not (equal rdiraw ""))) (has raw-m rhs)))
+         (let ((src (if (and (equal rhs "rdi") (not (equal rdiraw ""))) rdiraw rhs)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m (cons 'raw src) "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw nil (x64t-drop-ds '("rax") ext-m)) edges)))
+        ((and (equal mn "mov") (equal lhs "rdi") (has raw-m rhs))
+         (let ((rdy1 (if (and (not (equal rhs "rdi")) (has rdy-m "rdi")) (x64t-drop-key rdy-m "rdi" (map-keys rdy-m) (map)) rdy-m)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy1 rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rhs raxtc (x64t-drop-ds '("rdi") ext-m)) edges)))
+        ((and (equal mn "movsxd") (not (equal (x64t-reg32-of lhs) "")) (equal rhs (x64t-reg32-of lhs))
+              (or (has raw-m lhs) (and (equal lhs "rax") (pairp rax-s) (eq (car rax-s) 'raw))))
+         (let ((raxtc1 (if (equal lhs "rax") nil raxtc))
+               (rdir1 (if (equal lhs "rdi")
+                        (if (and (equal rdiraw "rdi") (equal (x64t-param-type-of-reg "rdi" ptys) "i32")) "rdi" "")
+                        rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc1 (put ext-m lhs 'sext32)) edges)))
+        ((and (not (equal r64-32 ""))
+              (or (has raw-m r64-32) (and (equal r64-32 "rax") (pairp rax-s) (eq (car rax-s) 'raw))))
+         (let ((raxtc1 (if (equal r64-32 "rax") nil raxtc))
+               (rdir1 (if (equal r64-32 "rdi")
+                        (if (and (equal rdiraw "rdi") (equal (x64t-param-type-of-reg "rdi" ptys) "u32")) "rdi" "")
+                        rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc1 (put ext-m r64-32 'zext32)) edges)))
+        ((and (equal ins "shl rax,3") (pairp rax-s) (eq (car rax-s) 'raw)
+              (x64t-int-shl-ok-p (x64t-param-type-of-reg (cdr rax-s) ptys)))
+         (let* ((a (cdr rax-s)) (pty (x64t-param-type-of-reg a ptys))
+                (ok-e (cond ((equal pty "i32") (and (has ext-m "rax") (eq (get ext-m "rax") 'sext32)))
+                            ((equal pty "u32") (and (has ext-m "rax") (eq (get ext-m "rax") 'zext32)))
+                            (t t)))
+                (tag (if (or (equal pty "i32") (equal pty "u32")) 'marsh 'shl3)))
+           (if (not ok-e)
+             (cons nil (cat "x86-64 shl rax,3 missing width extension for " pty " in " ctx))
+             (list t (x64t-mk-st 1 sp-m raw-m rdy-m (cons tag a) "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw nil ext-m) edges))))
+        ((and (equal mn "mov") (equal lhs "r11")
+              (or (and (equal rhs "rdi") (not (equal rdiraw ""))) (has raw-m rhs)))
+         (let ((src (if (and (equal rhs "rdi") (not (equal rdiraw ""))) rdiraw rhs)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'raw src) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+        ((and (equal ins "mov r11,rax") (pairp rax-s) (eq (car rax-s) 'shl3))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shl3 (cdr rax-s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+        ((and (equal ins "shl r11,3") (pairp r11s) (eq (car r11s) 'raw))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shl3 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+        ((and (equal ins "sar r11,3") (pairp r11s) (eq (car r11s) 'shl3))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'sar3 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+        ((and (or (equal ins "shr r11,60") (equal ins "shr r11,0x3c")) (pairp r11s) (eq (car r11s) 'raw))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shr60 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+        ((and (equal ins "test r11,r11") (pairp r11s) (eq (car r11s) 'shr60))
+         (let ((is-rax-shl (and (pairp rax-s) (eq (car rax-s) 'shl3) (equal (cdr rax-s) (cdr r11s)))))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s (list 'u60 (cdr r11s) is-rax-shl) 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+        ((and (equal mn "cmp") (pairp r11s) (eq (car r11s) 'sar3)
+              (or (and (equal lhs (cdr r11s)) (equal rhs "r11")) (and (equal lhs "r11") (equal rhs (cdr r11s)))
+                  (and (equal rdiraw (cdr r11s)) (or (and (equal lhs "rdi") (equal rhs "r11")) (and (equal lhs "r11") (equal rhs "rdi"))))))
+         (let ((is-rax-shl (and (pairp rax-s) (eq (car rax-s) 'shl3) (equal (cdr rax-s) (cdr r11s)))))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s (list 's61 (cdr r11s) is-rax-shl) 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+        ((and (equal mn "shl") (equal rhs "3") (has raw-m lhs) (not (has rdy-m lhs))
+              (let ((pty (x64t-param-type-of-reg lhs ptys)))
+                (cond ((or (equal pty "i64") (equal pty "int")) (and (has rng-m lhs) (eq (get rng-m lhs) 's61)))
+                      ((or (equal pty "u64") (equal pty "c-ptr")) (and (has rng-m lhs) (eq (get rng-m lhs) 'u60)))
+                      ((equal pty "i32") (and (has ext-m lhs) (eq (get ext-m lhs) 'sext32)))
+                      ((equal pty "u32") (and (has ext-m lhs) (eq (get ext-m lhs) 'zext32)))
+                      (t nil))))
+         (let ((raw1 (x64t-drop-key raw-m lhs (map-keys raw-m) (map)))
+               (rdir1 (if (equal lhs "rdi") "" rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc ext-m) edges)))
+        ((and (equal mn "mov") (equal rhs "rax") (pairp rax-s) (eq (car rax-s) 'marsh) (equal lhs (cdr rax-s)))
+         (let ((raw1 (if (has raw-m lhs) (x64t-drop-key raw-m lhs (map-keys raw-m) (map)) raw-m))
+               (rdir1 (if (equal lhs "rdi") "" rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc (x64t-drop-ds (list lhs) ext-m)) edges)))
+        ((and (equal mn "mov") (equal rhs "rax") (pairp rax-s) (eq (car rax-s) 'marsh) (fx>= (s/index-of lhs "[rbp") 0))
+         (let ((r10sl1 (if (equal lhs r10sl) "" r10sl)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m 'none "" nil nil 'done 0 (put fp-m lhs (cdr rax-s)) r10ok r10sl1 rng-m r11s 'none 0 nil spb r10b rdiraw nil ext-m) edges)))
+        ((and (equal mn "mov") (has arg-m lhs) (has fp-m rhs) (equal (get fp-m rhs) lhs))
+         (let ((raw1 (if (has raw-m lhs) (x64t-drop-key raw-m lhs (map-keys raw-m) (map)) raw-m))
+               (rdir1 (if (equal lhs "rdi") "" rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc (x64t-drop-ds (list lhs) ext-m)) edges)))
+        ((and (equal mn "mov") (fx>= (s/index-of lhs "[") 0))
+         (let ((sp-o (x64t-extract-slot-off lhs "rsp")))
+           (cond
+             ((and (not (equal sp-o "")) (not (x64t-map-has-val sp-m sp-o (map-keys sp-m))))
+              (list t st edges))
+             ((and raxtc (fx>= (s/index-of lhs "[rax") 0)) (list t st edges))
+             ((fx>= (s/index-of lhs "[rbp") 0)
+              (let ((fp1 (if (has fp-m lhs) (x64t-drop-key fp-m lhs (map-keys fp-m) (map)) fp-m))
+                    (r10sl1 (if (equal lhs r10sl) "" r10sl)))
+                (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp1 r10ok r10sl1 rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+             (t (cons nil (cat "forbidden memory store in x86-64 phase-1 trampoline " ctx ": " ins))))))
+        ((and (or (equal mn "mov") (equal mn "lea") (equal mn "cmp") (equal mn "test"))
+              (not (x64t-list-has-p ds "rsp")) (not (x64t-list-has-p ds "rbp"))
+              (equal (x64t-dst-hits-map ds raw-m) "") (equal (x64t-dst-hits-map ds rdy-m) ""))
+         (let ((raxs1 (if (x64t-list-has-p ds "rax") 'none rax-s))
+               (raxtc1 (if (x64t-list-has-p ds "rax") nil raxtc))
+               (r10ok1 (if (x64t-list-has-p ds "r10") nil r10ok))
+               (r11s1 (if (x64t-list-has-p ds "r11") 'none r11s))
+               (rdir1 (if (x64t-list-has-p ds "rdi") "" rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m raxs1 "" nil nil 'done 0 fp-m r10ok1 r10sl rng-m r11s1 'none 0 nil spb r10b rdir1 raxtc1 (x64t-drop-ds ds ext-m)) edges)))
+        (t (cons nil (cat "forbidden or arg/slot-clobbering x86-64 phase-1 op in " ctx ": " ins))))))
+
+  ;; Phase-1 step helper with FULL provenance tracking, mandatory `rt_lib_enter`/`rt_leaf_slow_enter` check,
+  ;; `rdi-raw` FFI input binding, `rax-tc` store guarding, and strict width/signedness rules!
+  ;; (Kills Panel A H-1/H-2/M-1, Panel B C2, Panel C H-1!)
+  (def- x64t-step-p1 ((ins str) (mn str) (op str) (lhs str) (rhs str) (ds (list str)) (cfg (map str any))
+                      (want-tgt str) (arg-ks (list str)) (arg-m (map str bool)) (ptys (list str)) (rty str)
+                      (is-fast-tgt bool) (raw61-p bool) (ctx str) (st any) (edges (list any))) -> any
+    (let* ((sp-m (nth 1 st)) (raw-m (nth 2 st)) (rdy-m (nth 3 st)) (rax-s (nth 4 st))
+           (echk (nth 8 st)) (fp-m (nth 10 st)) (r10ok (nth 11 st)) (r10sl (nth 12 st))
+           (rng-m (nth 13 st)) (r11s (nth 14 st)) (spb (nth 18 st)) (r10b (nth 19 st))
+           (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st)))
+      (cond
+        ((not (eq echk 'done))
+         (cond
+           ((and (equal ins "test rax,rax") (eq echk 'need-je))
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'test-je 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+           ((and (equal ins "test rax,rax") (eq echk 'need-jne))
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'test-jne 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+           (t (cons nil (cat "x86-64 trampoline " ctx " omits mandatory enter check (echk=" (sym-name echk) ") before: " ins)))))
+        ((equal mn "call")
+         (cond
+           ((equal op want-tgt)
+            (if (not (x64t-all-in-map arg-ks rdy-m))
+              (cons nil (cat "x86-64 trampoline " ctx " calls " want-tgt " without marshaling all args from exact spill slots"))
+              (let ((rok0 (or is-fast-tgt (equal rty "void"))))
+                (list t (x64t-mk-st 2 sp-m (map) (map) 'none "" rok0 t 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))))
+           ((equal op "__xa_x64_tramp_sysv_entry")
+            (list t (x64t-mk-st 1 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
+           ((and (not (equal rdiraw "")) (x64t-param-ffi-ok-p (x64t-param-type-of-reg rdiraw ptys) op))
+            (list t (x64t-mk-st 1 sp-m (map) (map) (cons 'marsh rdiraw) "" nil nil 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
+           (t (cons nil (cat "unauthorized x86-64 phase-1 call in " ctx ": " ins)))))
+        ((and (equal mn "lea") (or (equal lhs "rsi") (equal lhs "rdx")) (not (equal (x64t-rip-lea-lbl ins) "")))
+         (let ((clbl (x64t-rip-lea-lbl ins)))
+           (if (not (has cfg clbl))
+             (cons nil (cat "x86-64 catch handler label outside wrapper in " ctx ": " clbl))
+             (list t st (cons (cons clbl (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))) edges)))))
+        ((equal ins "mov r10,rsp")
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m t r10sl rng-m r11s 'none 0 nil spb spb rdiraw raxtc ext-m) edges))
+        ((and (equal mn "mov") (equal rhs "r10") r10ok (fx>= (s/index-of lhs "[rbp") 0))
+         (let ((fp1 (if (has fp-m lhs) (x64t-drop-key fp-m lhs (map-keys fp-m) (map)) fp-m)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp1 t lhs rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+        ((and (equal mn "mov") (equal lhs "r10") (not (equal r10sl "")) (equal rhs r10sl))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m t r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+        ((and (equal mn "mov") r10ok (not (equal (x64t-extract-slot-off rhs "r10") ""))
+              (or (and (has arg-m lhs) (has sp-m lhs) (equal (x64t-extract-slot-off rhs "r10") (get sp-m lhs)))
+                  (and (or (equal lhs "rdi") (equal lhs "rax"))
+                       (not (equal (x64t-find-spill-by-off sp-m (x64t-extract-slot-off rhs "r10") (map-keys sp-m)) "")))))
+         (let* ((off (x64t-extract-slot-off rhs "r10"))
+                (src (x64t-find-spill-by-off sp-m off (map-keys sp-m)))
+                (same-p (and (has arg-m lhs) (equal lhs src)))
+                (raw1 (cond (same-p (put raw-m lhs t)) ((has raw-m lhs) (x64t-drop-key raw-m lhs (map-keys raw-m) (map))) (t raw-m)))
+                (rdy0 (if (has rdy-m lhs) (x64t-drop-key rdy-m lhs (map-keys rdy-m) (map)) rdy-m))
+                (rdy1 (if (and same-p raw61-p) (put rdy0 lhs t) rdy0))
+                (rng1 (if (has rng-m lhs) (x64t-drop-key rng-m lhs (map-keys rng-m) (map)) rng-m))
+                (raxs1 (if (equal lhs "rax") (cons 'raw src) rax-s))
+                (raxtc1 (if (equal lhs "rax") nil raxtc))
+                (rdir1 (if (equal lhs "rdi") src rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw1 rdy1 raxs1 "" nil nil 'done 0 fp-m r10ok r10sl rng1 r11s 'none 0 nil spb r10b rdir1 raxtc1 (x64t-drop-ds (list lhs) ext-m)) edges)))
+        ((equal mn "push")
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb 8) r10b rdiraw raxtc ext-m) edges))
+        ((and (equal mn "sub") (equal lhs "rsp") (pairp (x64t-parse-imm rhs)))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb (cdr (x64t-parse-imm rhs))) r10b rdiraw raxtc ext-m) edges))
+        ((and (equal ins "mov rbp,rsp") (null (map-keys fp-m)) (equal r10sl ""))
+         (list t st edges))
+        (t (x64t-step-p1-alu ins mn lhs rhs ds arg-m ptys ctx st edges)))))
+
+  ;; Phase-2 step helper: strict `bool-st` flag invalidation on `cmp`/`test` + `r10sl` clear on `pop rbp`!
+  ;; (Kills Panel B C3 & Panel C H-1.3!)
+  (def- x64t-step-p2 ((ins str) (mn str) (op str) (lhs str) (rhs str) (ds (list str))
+                      (want-tgt str) (rty str) (ctx str) (st any)) -> any
+    (let* ((sp-m (nth 1 st)) (fp-m (nth 10 st)) (rslot (nth 5 st)) (rok (nth 6 st)) (rin (nth 7 st))
+           (r10ok (nth 11 st)) (r10sl (nth 12 st)) (bst (nth 16 st)) (rdir (nth 17 st))
+           (spb (nth 18 st)) (r10b (nth 19 st)))
+      (cond
+        ((equal mn "call")
+         (cond
+           ((and (not rok) rdir (x64t-ret-ffi-ok-p rty op))
+            (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
+           ((and rok (not (equal rslot "")) (equal op "__xa_x64_tramp_sysv_exit"))
+            (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
+           (t (cons nil (cat "unauthorized x86-64 phase-2 call in " ctx ": " ins)))))
+        ((and (equal ins "sar rax,3") (not rok) rin (or (equal rty "i64") (equal rty "int")))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
+        ((and (or (equal ins "cmp rax,7") (equal ins "cmp rax,0x7")) (not rok) rin (equal rty "bool"))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none 1 rdir spb r10b "" nil (map))))
+        ((and (equal ins "setne al") (not rok) (fx= bst 1) (equal rty "bool"))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 2 nil spb r10b "" nil (map))))
+        ((and (equal ins "movzx eax,al") (not rok) (fx= bst 2) (equal rty "bool"))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
+        ((and (equal ins "mov rdi,rax") (not rok) rin)
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none bst t spb r10b "" nil (map))))
+        ((and (equal mn "mov") (equal lhs "r10") (not (equal r10sl "")) (equal rhs r10sl))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot rok rin 'done 0 fp-m t r10sl (map) 'none 'none bst rdir spb r10b "" nil (map))))
+        ((and (equal mn "mov") (equal rhs "rax") rok rin
+              (or (and r10ok (not (equal (x64t-extract-slot-off lhs "r10") "")))
+                  (not (equal (x64t-extract-slot-off lhs "rsp") ""))))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none lhs t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir spb r10b "" nil (map))))
+        ((and (equal mn "mov") (equal lhs "rax") rok (not rin) (not (equal rslot "")) (equal rhs rslot)
+              (or r10ok (equal (x64t-extract-slot-off rslot "r10") "")))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir spb r10b "" nil (map))))
+        ((and (equal ins "mov rsp,r10") rok rin r10ok)
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none "" t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir r10b r10b "" nil (map))))
+        ((and (equal mn "add") (equal lhs "rsp") rok rin (pairp (x64t-parse-imm rhs)))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none "" t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir (fx- spb (cdr (x64t-parse-imm rhs))) r10b "" nil (map))))
+        ((and (equal mn "pop") rok rin (not (x64t-list-has-p ds "rax")))
+         (let ((r10sl1 (if (x64t-list-has-p ds "rbp") "" r10sl)))
+           (cons t (x64t-mk-st 2 sp-m (map) (map) 'none "" t t 'done 0 fp-m r10ok r10sl1 (map) 'none 'none 0 rdir (fx- spb 8) r10b "" nil (map)))))
+        ((and (or (equal mn "test") (equal mn "cmp") (equal mn "lea"))
+              (fx< (s/index-of lhs "[") 0) (not (x64t-list-has-p ds "rax")) (not (x64t-list-has-p ds "rsp")))
+         (let ((rdir1 (if (x64t-list-has-p ds "rdi") nil rdir))
+               (r10ok1 (if (x64t-list-has-p ds "r10") nil r10ok))
+               ;; `cmp`/`test` clobber EFLAGS -> MUST clear `bool-st`! Only `lea` preserves EFLAGS!
+               (bst1 (if (equal mn "lea") bst 0)))
+           (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot rok rin 'done 0 fp-m r10ok1 r10sl (map) 'none 'none bst1 rdir1 spb r10b "" nil (map)))))
+        (t (cons nil (cat "x86-64 trampoline " ctx " clobbers return register rax or slot/sp after calling " want-tgt " via: " ins))))))
+
+  ;; Execute ONE x86-64 trampoline block with TRUE per-branch dataflow propagation (ZERO end-of-block state bugs,
+  ;; ZERO label-name phase shortcuts, exact `ret` form, mandatory enter polarity, `r10ok`/`r10sl` Phase-4 safety!).
+  (def- x64t-exec-blk ((xs (list str)) (cur-l str) (ft-l str) (cfg (map str any)) (want-tgt str)
+                       (arg-ks (list str)) (arg-m (map str bool)) (ptys (list str)) (rty str)
+                       (on-err i64) (is-fast-tgt bool) (raw61-p bool) (ctx str)
+                       (st any) (edges (list any))) -> any
+    (let* ((ph (nth 0 st)) (sp-m (nth 1 st)) (raw-m (nth 2 st)) (rdy-m (nth 3 st))
+           (rax-s (nth 4 st)) (rslot (nth 5 st)) (rok (nth 6 st)) (rin (nth 7 st))
+           (echk (nth 8 st)) (eval (nth 9 st)) (fp-m (nth 10 st)) (r10ok (nth 11 st))
+           (r10sl (nth 12 st)) (rng-m (nth 13 st)) (r11s (nth 14 st)) (crng (nth 15 st))
+           (bst (nth 16 st)) (rdir (nth 17 st)) (spb (nth 18 st)) (r10b (nth 19 st))
+           (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st)))
+      (if (null xs)
+        (if (and (not (equal ft-l "")) (has cfg ft-l))
+          (list t (cons (cons ft-l st) edges) nil)
+          (cons nil (cat "x86-64 trampoline " ctx " falls off end of block " cur-l)))
+        (let* ((ins (car xs)) (rest (cdr xs)) (mn (x64t-mnem ins)) (op (x64t-opnd ins))
+               (cm (s/index-of op ","))
+               (lhs (if (fx> cm 0) (s/trim (sub op 0 cm)) ""))
+               (rhs (if (fx> cm 0) (s/trim (sub op (fx+ cm 1) (len op))) ""))
+               (ds (x64-ins-dst-regs ins)))
+          (cond
+            ((equal mn "ret")
+             (cond
+               ((not (equal ins "ret"))
+                (cons nil (cat "x86-64 trampoline " ctx " uses non-bare ret with immediate stack pop: " ins)))
+               ((and (fx= ph 2) rok rin (fx= spb 0)) (list t edges t))
+               ((and (fx= ph 4) (= eval on-err) (fx= spb 0)) (list t edges nil))
+               (t (cons nil (cat "x86-64 trampoline " ctx " reaches ret in invalid state (ph=" (str ph)
+                                 " rok=" (if rok "t" "nil") " err=" (str eval) " sp-bal=" (str spb) ") at " cur-l)))))
+            ((equal mn "jmp")
+             (cond
+               ((and (fx= ph 1) (not (eq echk 'done)))
+                (cons nil (cat "x86-64 trampoline " ctx " jumps before completing mandatory enter check: " ins)))
+               ((equal op want-tgt)
+                (if (and is-fast-tgt (fx= ph 1) (x64t-all-in-map arg-ks rdy-m) (fx= spb 0)) (list t edges t)
+                  (cons nil (cat "x86-64 trampoline " ctx " invalid tail-jmp to " want-tgt " (is-fast=" (if is-fast-tgt "t" "nil") " sp-bal=" (str spb) ")"))))
+               ((not (has cfg op))
+                (cons nil (cat "unauthorized x86-64 trampoline jmp target in " ctx ": " ins)))
+               (t (list t (cons (cons op st) edges) nil))))
+            ((x64t-jcc-p mn)
+             (if (not (has cfg op))
+               (cons nil (cat "unauthorized x86-64 trampoline branch target in " ctx ": " ins))
+               (let* ((is-eq (or (equal mn "je") (equal mn "jz")))
+                      (is-ne (or (equal mn "jne") (equal mn "jnz"))))
+                 (if (and (fx= ph 1) (not (eq echk 'done)))
+                   (if (or (and (eq echk 'test-je) is-eq) (and (eq echk 'test-jne) is-ne))
+                     (let ((tst (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)))
+                           (fst (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m)))
+                       (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges)))
+                     (cons nil (cat "x86-64 trampoline " ctx " wrong enter-check branch polarity (echk=" (sym-name echk) " br=" mn ")")))
+                   (let* ((taken-err (and (fx= ph 1) is-fast-tgt is-ne))
+                          (cr-ok (and (pairp crng) (x64t-rng-kind-matches-p (nth 0 crng) (x64t-param-type-of-reg (nth 1 crng) ptys))))
+                          (tst (cond
+                                 (taken-err (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)))
+                                 ((and (fx= ph 1) is-eq cr-ok (nth 2 crng))
+                                  (x64t-mk-st 1 sp-m raw-m rdy-m (cons 'marsh (nth 1 crng)) "" nil nil 'done 0 fp-m r10ok r10sl (put rng-m (nth 1 crng) (nth 0 crng)) 'none 'none 0 nil spb r10b rdiraw raxtc ext-m))
+                                 (t (x64t-mk-st ph sp-m raw-m rdy-m rax-s rslot rok rin 'done eval fp-m r10ok r10sl rng-m r11s 'none bst rdir spb r10b rdiraw raxtc ext-m))))
+                          (fst (cond
+                                 ((and (fx= ph 1) is-ne cr-ok)
+                                  (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl (put rng-m (nth 1 crng) (nth 0 crng)) 'none 'none 0 nil spb r10b rdiraw raxtc ext-m))
+                                 (t (x64t-mk-st ph sp-m raw-m rdy-m rax-s rslot rok rin 'done eval fp-m r10ok r10sl rng-m r11s 'none bst rdir spb r10b rdiraw raxtc ext-m)))))
+                     (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges)))))))
+            ((fx= ph 0)
+             (cond
+               ((and (equal mn "call") (equal op "rt_lib_enter"))
+                (if (not (x64t-all-in-map arg-ks sp-m))
+                  (cons nil (cat "x86-64 trampoline " ctx " calls rt_lib_enter before spilling all C args"))
+                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                    (x64t-mk-st 1 sp-m (map) (map) 'none "" nil nil 'need-je 0 (map) nil "" (map) 'none 'none 0 nil spb 0 "" t (map)) edges)))
+               ((and (equal mn "call") (equal op "rt_leaf_slow_enter") is-fast-tgt)
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 1 sp-m arg-m (if raw61-p arg-m (map)) 'none "" nil nil 'need-jne 0 (map) nil "" (map) 'none 'none 0 nil spb 0 "" nil (map)) edges))
+               ((and (equal mn "push") (null (map-keys sp-m)))
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 0 sp-m raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil "" rng-m 'none 'none 0 nil (fx+ spb 8) 0 "" nil (map)) edges))
+               ((and (equal mn "sub") (equal lhs "rsp") (null (map-keys sp-m)) (pairp (x64t-parse-imm rhs)))
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 0 sp-m raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil "" rng-m 'none 'none 0 nil (fx+ spb (cdr (x64t-parse-imm rhs))) 0 "" nil (map)) edges))
+               ((and (equal mn "mov") (has arg-m rhs) (not (equal (x64t-extract-slot-off lhs "rsp") "")))
+                (let* ((off (x64t-extract-slot-off lhs "rsp"))
+                       (sp0 (x64t-drop-val sp-m off (map-keys sp-m) (map))))
+                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                    (x64t-mk-st 0 (put sp0 rhs off) raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil "" rng-m 'none 'none 0 nil spb 0 "" nil (map)) edges)))
+               ((and (or (equal ins "mov rbp,rsp") (equal mn "movsd") (equal mn "movq"))
+                     (equal (x64t-dst-hits-map ds arg-m) ""))
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx st edges))
+               (t (cons nil (cat "forbidden or arg/slot-clobbering x86-64 phase-0 op in " ctx ": " ins)))))
+            ((fx= ph 1)
+             (let ((p1r (x64t-step-p1 ins mn op lhs rhs ds cfg want-tgt arg-ks arg-m ptys rty is-fast-tgt raw61-p ctx st edges)))
+               (if (not (car p1r)) p1r
+                 (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                   (nth 1 p1r) (nth 2 p1r)))))
+            ((fx= ph 2)
+             (let ((p2r (x64t-step-p2 ins mn op lhs rhs ds want-tgt rty ctx st)))
+               (if (not (car p2r)) p2r
+                 (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                   (cdr p2r) edges))))
+            ((fx= ph 3)
+             (let ((im (x64t-parse-rax-imm ins)))
+               (cond
+                 ((pairp im)
+                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                    (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done (cdr im) fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
+                 ((or (and (equal mn "call")
+                           (or (equal op "rt_pl_set_ovf_err") (equal op "__xa_x64_tramp_gs_rest")
+                               (equal op "__xa_x64_tramp_sysv_catch_f") (equal op "__xa_x64_tramp_sysv_catch_r")))
+                      (and (equal mn "lea") (not (x64t-list-has-p ds "rax"))))
+                  (let ((r10ok1 (cond ((or (equal op "__xa_x64_tramp_sysv_catch_f") (equal op "__xa_x64_tramp_sysv_catch_r"))
+                                       (not (equal r10sl "")))
+                                      ((equal op "__xa_x64_tramp_gs_rest") r10ok)
+                                      ((or (equal mn "call") (x64t-list-has-p ds "r10")) nil)
+                                      (t r10ok))))
+                    (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                      (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok1 r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges)))
+                 (t (cons nil (cat "forbidden x86-64 op in error/catch path of " ctx ": " ins))))))
+            ((fx= ph 4)
+             (cond
+               ((and (equal mn "mov") (equal lhs "r10") (not (equal r10sl "")) (equal rhs r10sl))
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m t r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
+               ((and (equal ins "mov rsp,r10") r10ok)
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m r10ok r10sl (map) 'none 'none 0 nil r10b r10b "" nil (map)) edges))
+               ((and (equal mn "add") (equal lhs "rsp") (pairp (x64t-parse-imm rhs)))
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m r10ok r10sl (map) 'none 'none 0 nil (fx- spb (cdr (x64t-parse-imm rhs))) r10b "" nil (map)) edges))
+               ((and (equal mn "pop") (not (x64t-list-has-p ds "rax")))
+                (let ((r10sl1 (if (x64t-list-has-p ds "rbp") "" r10sl)))
+                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                    (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m r10ok r10sl1 (map) 'none 'none 0 nil (fx- spb 8) r10b "" nil (map)) edges)))
+               (t (cons nil (cat "x86-64 error epilogue clobbers :on-error return register rax or stack in " ctx " via: " ins)))))
+            (t (cons nil "invalid x86-64 trampoline verifier state")))))))
+
+  (def- x64t-dfs ((work (list any)) (vis (map str bool)) (cfg (map str any)) (want-tgt str)
+                   (arg-ks (list str)) (arg-m (map str bool)) (ptys (list str)) (rty str)
+                   (on-err i64) (is-fast-tgt bool) (raw61-p bool) (ctx str) (saw-norm bool)) -> any
+    (if (null work)
+      (if saw-norm (cons t "ok") (cons nil (cat "x86-64 wrapper " ctx " has no reachable normal return path calling " want-tgt)))
+      (let* ((item (car work))
+             (lbl (car item))
+             (st (cdr item))
+             (k (x64t-state-key lbl arg-ks st)))
+        (cond
+          ((has vis k)
+           (x64t-dfs (cdr work) vis cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx saw-norm))
+          ((not (has cfg lbl))
+           (cons nil (cat "missing local block " lbl " in " ctx)))
+          (t
+           (let* ((ent (get cfg lbl)) (ins (car ent)) (ft (cdr ent))
+                  (r (x64t-exec-blk ins lbl ft cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx st nil)))
+             (if (not (car r)) r
+               (x64t-dfs (append (nth 1 r) (cdr work)) (put vis k t) cfg want-tgt arg-ks arg-m ptys rty
+                 on-err is-fast-tgt raw61-p ctx (or saw-norm (nth 2 r))))))))))
+
+  (def verify-x64-tramp-cfg ((entry-lbl str) (cfg (map str any)) (want-tgt str) (arg-ks (list str))
+                             (arg-m (map str bool)) (ptys (list str)) (rty str) (on-err i64)
+                             (is-fast-tgt bool) (raw61-p bool) (ctx str)) -> any
+    (let ((st0 (x64t-mk-st 0 (map) (map) (map) 'none "" nil nil 'none 0 (map) nil "" (map) 'none 'none 0 nil 0 0 "" nil (map))))
+      (if (not (has cfg entry-lbl))
+        (cons nil (cat "missing entry block " entry-lbl " in " ctx))
+        (x64t-dfs (list (cons entry-lbl st0)) (map) cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx nil)))))
