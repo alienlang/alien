@@ -28,6 +28,11 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"
+#include <stddef.h>
+
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4D_LEAVES)
+#error "rt_cuda_recsys_quant.h requires -DALIEN_ML_HAVE_W4D_LEAVES + W4D leaf .o on PTX builds"
+#endif
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_recsys_quant_ptx.h"
@@ -47,53 +52,79 @@ enum {
 };
 
 static const char *const RT_RQ_FN_NAMES[RT_RQ_FN_COUNT] = {
-    "rq_bias_act_quant_s8",
-    "rq_bias_act_bf16",
-    "rq_tbe_fp8_fwd_bf16",
-    "rq_rmsnorm_quant_bf16",
-    "rq_wukong_fm_bf16",
-    "rq_hstu_attn_bf16",
-    "rq_act_bwd_bf16",
-    "rq_bce_kl_grad",
-    "rq_mse_grad_bf16",
+    "rq_bias_act_quant_s8", "rq_bias_act_bf16", "rq_tbe_fp8_fwd_bf16", "rq_rmsnorm_quant_bf16", "rq_wukong_fm_bf16",
+    "rq_hstu_attn_bf16",    "rq_act_bwd_bf16",  "rq_bce_kl_grad",      "rq_mse_grad_bf16",
 };
 
 typedef struct {
     CUmodule mod;
     CUfunction fn[RT_RQ_FN_COUNT];
 } RtRqState;
+typedef struct {
+    uint64_t present, dtype;
+    int64_t numel;
+    uint64_t ptr, nbytes, slot_id;
+} W4dRqSlot;
+typedef struct {
+    uint64_t op;
+    int64_t p[6];
+    uint64_t f0, nslots;
+} W4dRqReq;
+typedef struct {
+    uint64_t gx, gy, bx, aux0, aux1, aux2, aux3;
+} W4dRqPlan;
 
-#define RT_RQ_ERR(code, fmt, ...) \
-    do { strcpy(errcode, (code)); snprintf(errbuf, errsz, fmt, ##__VA_ARGS__); } while (0)
+_Static_assert(sizeof(W4dRqSlot) == 48 && offsetof(W4dRqSlot, present) == 0 && offsetof(W4dRqSlot, dtype) == 8 &&
+                   offsetof(W4dRqSlot, numel) == 16 && offsetof(W4dRqSlot, ptr) == 24 &&
+                   offsetof(W4dRqSlot, nbytes) == 32 && offsetof(W4dRqSlot, slot_id) == 40,
+               "W4dRqSlot layout");
+_Static_assert(sizeof(W4dRqReq) == 72 && offsetof(W4dRqReq, op) == 0 && offsetof(W4dRqReq, p) == 8 &&
+                   offsetof(W4dRqReq, f0) == 56 && offsetof(W4dRqReq, nslots) == 64,
+               "W4dRqReq layout");
+_Static_assert(sizeof(W4dRqPlan) == 56 && offsetof(W4dRqPlan, gx) == 0 && offsetof(W4dRqPlan, gy) == 8 &&
+                   offsetof(W4dRqPlan, bx) == 16 && offsetof(W4dRqPlan, aux0) == 24 && offsetof(W4dRqPlan, aux3) == 48,
+               "W4dRqPlan layout");
+_Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_I64 == 4 && DT_BF16 == 8 && DT_U8 == 9, "RQ RtDtype pin");
+
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
+extern int64_t w4d_rq_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
+                              int64_t olen);
+#endif
+
+#define RT_RQ_ERR(code, fmt, ...)                                                                                      \
+    do {                                                                                                               \
+        strcpy(errcode, (code));                                                                                       \
+        snprintf(errbuf, errsz, fmt, ##__VA_ARGS__);                                                                   \
+    } while (0)
 
 static void rt_cuda_rq_teardown(void *vst) {
     RtState *st = (RtState *)vst;
-    if (!st || !st->cu.rq_state) return;
+    if (!st || !st->cu.rq_state)
+        return;
     RtRqState *rq = (RtRqState *)st->cu.rq_state;
     bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && !st->poisoned && !cap_blocked &&
-        rq->mod && st->cu.cuModuleUnload) {
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && !st->poisoned && !cap_blocked && rq->mod &&
+        st->cu.cuModuleUnload)
         (void)st->cu.cuModuleUnload(rq->mod);
-    } else if (cap_blocked && rq->mod) {
+    else if (cap_blocked && rq->mod)
         (void)rt_cublas_defer_stuck_handle((void *)rq->mod);
-    }
     free(rq);
     st->cu.rq_state = NULL;
     st->cu.rq_teardown = NULL;
 }
 
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
 static bool rt_rq_supported(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return false;
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock)
+        return false;
     int major = 0;
-    if (st->cu.cuDeviceGetAttribute &&
-        st->cu.cuDeviceGetAttribute(&major, 75, st->cu.dev) == CUDA_SUCCESS) {
-        return major >= 8;
-    }
-    return false;
+    return st->cu.cuDeviceGetAttribute && st->cu.cuDeviceGetAttribute(&major, 75, st->cu.dev) == CUDA_SUCCESS &&
+           major >= 8;
 }
 
 static RtRqState *rt_rq_ensure(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.rq_state) return (RtRqState *)st->cu.rq_state;
+    if (st->cu.rq_state)
+        return (RtRqState *)st->cu.rq_state;
     if (st->cu.is_capturing) {
         RT_RQ_ERR("ERR_INVALID_ARG", "RQ_PREPARE must be called before CUDA Graph capture");
         return NULL;
@@ -105,7 +136,10 @@ static RtRqState *rt_rq_ensure(RtState *st, char *errcode, char *errbuf, size_t 
     return NULL;
 #else
     RtRqState *rq = (RtRqState *)calloc(1, sizeof(*rq));
-    if (!rq) { RT_RQ_ERR("ERR_OOM", "out of host memory for recsys quant state"); return NULL; }
+    if (!rq) {
+        RT_RQ_ERR("ERR_OOM", "out of host memory for recsys quant state");
+        return NULL;
+    }
     CUresult r = st->cu.cuModuleLoadDataEx(&rq->mod, RT_RQ_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS) {
         free(rq);
@@ -113,8 +147,7 @@ static RtRqState *rt_rq_ensure(RtState *st, char *errcode, char *errbuf, size_t 
         return NULL;
     }
     for (int i = 0; i < RT_RQ_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&rq->fn[i], rq->mod, RT_RQ_FN_NAMES[i]);
-        if (r != CUDA_SUCCESS) {
+        if ((r = st->cu.cuModuleGetFunction(&rq->fn[i], rq->mod, RT_RQ_FN_NAMES[i])) != CUDA_SUCCESS) {
             (void)st->cu.cuModuleUnload(rq->mod);
             free(rq);
             RT_RQ_ERR("ERR_CUDA", "RT_RQ_PTX missing kernel %s: %d", RT_RQ_FN_NAMES[i], (int)r);
@@ -127,468 +160,209 @@ static RtRqState *rt_rq_ensure(RtState *st, char *errcode, char *errbuf, size_t 
 #endif
 }
 
-static void rt_cuda_rq_prepare_capture(RtState *st) {
-    if (!rt_rq_supported(st) || st->cu.is_capturing) return;
-    char ec[64] = {0}, eb[128] = {0};
-    (void)rt_rq_ensure(st, ec, eb, sizeof(eb));
-}
-
-static bool rt_rq_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
-    return !__builtin_mul_overflow(a, b, out);
-}
-
-static bool rt_rq_slot(RtState *st, const char *tok, bool optional, RtSlot **out) {
+static inline bool rt_rq_slot(RtState *st, const char *tok, bool optional, RtSlot **out, uint64_t *hid) {
     uint64_t h = 0;
-    if (!rt_parse_u64(tok, &h)) return false;
+    if (!rt_parse_u64(tok, &h))
+        return false;
+    *hid = h;
     if (h == 0) {
-        if (!optional) return false;
+        if (!optional)
+            return false;
         *out = NULL;
         return true;
     }
     RtSlot *s = rt_lookup_handle(st, h);
-    if (!s || !s->is_cuda || !s->in_use) return false;
+    if (!s || !s->is_cuda || !s->in_use)
+        return false;
     *out = s;
     return true;
 }
 
-static bool rt_rq_fits(const RtSlot *s, RtDtype dt, uint64_t elems, uint64_t align) {
-    /* Compare unsigned: a product in [2^63, 2^64) must never wrap negative and pass as "fits". */
-    if (!s || s->dtype != dt || s->numel < 0 || (uint64_t)s->numel < elems) return false;
-    if (align > 1u && ((uint64_t)s->dev_ptr % align) != 0u) return false;
-    return true;
-}
-
-static bool rt_rq_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b || a->dev_ptr == 0 || b->dev_ptr == 0) return false;
-    uint64_t a0 = (uint64_t)a->dev_ptr, a1 = a0 + (uint64_t)a->nbytes;
-    uint64_t b0 = (uint64_t)b->dev_ptr, b1 = b0 + (uint64_t)b->nbytes;
-    return (a0 < b1) && (b0 < a1);
-}
-
-static bool rt_rq_parse_f32(const char *s, float *out) {
-    if (!s || !s[0]) return false;
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (!end || *end != '\0' || !isfinite(v)) return false;
-    *out = (float)v;
-    return true;
-}
-
-static int rt_rq_launch(RtState *st, RtRqState *rq, int fn_id,
-                        unsigned gx, unsigned gy, unsigned bx, void **params,
-                        char *errcode, char *errbuf, size_t errsz) {
-    if (gx == 0u || gx > 0x7fffffffu || gy == 0u || gy > 65535u) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ kernel %s grid (%u,%u) out of bounds", RT_RQ_FN_NAMES[fn_id], gx, gy);
+/* RQ verb wire grammar (unsigned overflow-checked & planned by w4d_rq_plan_op; handles pinned during capture):
+ *   RQ_BIAS_ACT_QUANT_S8 x bias|0 res|0 inv_s|0 y_bf16|0 x_q x_scale M K act
+ *   RQ_BIAS_ACT_BF16 x bias|0 res|0 out M K act
+ *   RQ_TBE_FP8_FWD_BF16 q_tab r_sc row_offs indices offsets out B T D out_F out_f_off mode_mean
+ *   RQ_RMSNORM_QUANT x res|0 gamma inv_s|0 out|0 x_q|0 x_scale|0 M K eps
+ *   RQ_WUKONG_FM_BF16 x y out B F Kr Dh
+ *   RQ_HSTU_ATTN_BF16 q k v out B S H Dh
+ *   RQ_ACT_BWD_BF16 x_pre dy dx dbias|0 M K act
+ *   RQ_BCE_KL_GRAD logits targets teacher|0 dlogits out_loss|0 N kl_alpha
+ *   RQ_MSE_GRAD_BF16 pred ref dy N scale */
+static int rt_rq_dispatch_op(RtState *st, int op, char **a, char *errcode, char *errbuf, size_t errsz) {
+    /* ops 0..8: ns, opt_mask, nints, has_f0, is_i64_p0, pin_cap */
+    static const struct {
+        uint8_t ns, ni, hf, i64_p0, pin;
+        uint16_t opt;
+    } cfg[] = {
+        {7, 3, 0, 0, 1, 30},  /* 0: BIAS_ACT_QUANT_S8 (opt: 1,2,3,4 = 30) */
+        {4, 3, 0, 0, 1, 6},   /* 1: BIAS_ACT_BF16 (opt: 1,2 = 6) */
+        {6, 6, 0, 0, 1, 0},   /* 2: TBE_FP8_FWD_BF16 */
+        {7, 2, 1, 0, 1, 122}, /* 3: RMSNORM_QUANT (opt: 1,3,4,5,6 = 122) */
+        {3, 4, 0, 0, 1, 0},   /* 4: WUKONG_FM_BF16 */
+        {4, 4, 0, 0, 1, 0},   /* 5: HSTU_ATTN_BF16 */
+        {4, 3, 0, 0, 0, 8},   /* 6: ACT_BWD_BF16 (opt: 3 = 8) */
+        {5, 1, 1, 0, 0, 20},  /* 7: BCE_KL_GRAD (opt: 2,4 = 20) */
+        {3, 1, 1, 1, 0, 0},   /* 8: MSE_GRAD_BF16 */
+    };
+    const int ns = cfg[op].ns, ni = cfg[op].ni;
+    RtSlot *s[7] = {0};
+    uint64_t hs[7] = {0};
+    W4dRqSlot sm[7];
+    W4dRqReq req;
+    W4dRqPlan pl;
+    memset(sm, 0, sizeof(sm));
+    memset(&req, 0, sizeof(req));
+    memset(&pl, 0, sizeof(pl));
+    req.op = (uint64_t)op;
+    req.nslots = (uint64_t)ns;
+    for (int i = 0; i < ns; ++i) {
+        if (!rt_rq_slot(st, a[i], (cfg[op].opt & (1u << i)) != 0u, &s[i], &hs[i])) {
+            RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: invalid slot handle", op);
+            return -1;
+        }
+        if (s[i]) {
+            sm[i].present = 1u;
+            sm[i].dtype = (uint64_t)s[i]->dtype;
+            sm[i].numel = s[i]->numel;
+            sm[i].ptr = (uint64_t)s[i]->dev_ptr;
+            sm[i].nbytes = (uint64_t)s[i]->nbytes;
+            sm[i].slot_id = (uint64_t)(uintptr_t)s[i];
+        }
+    }
+    uint32_t u[6] = {0};
+    uint64_t u64_0 = 0;
+    float f0 = 0.0f;
+    if (cfg[op].i64_p0) {
+        int64_t v = 0;
+        if (!rt_parse_i64(a[ns], &v)) {
+            RT_RQ_ERR("ERR_INVALID_ARG", "RQ_MSE_GRAD_BF16: bad N");
+            return -1;
+        }
+        req.p[0] = v;
+        u64_0 = (uint64_t)v;
+    } else {
+        for (int i = 0; i < ni; ++i) {
+            int iv = 0;
+            if (!rt_parse_int(a[ns + i], &iv)) {
+                RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: bad int arg", op);
+                return -1;
+            }
+            req.p[i] = (int64_t)iv;
+            u[i] = (uint32_t)iv;
+        }
+    }
+    if (cfg[op].hf) {
+        const char *fs = a[ns + ni];
+        char *end = NULL;
+        if (!fs || !fs[0]) {
+            RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: bad float arg", op);
+            return -1;
+        }
+        double dv = strtod(fs, &end);
+        if (!end || *end != '\0' || !isfinite(dv)) {
+            RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: bad float arg", op);
+            return -1;
+        }
+        f0 = (float)dv;
+        uint32_t fb = 0u;
+        memcpy(&fb, &f0, 4u);
+        req.f0 = (uint64_t)fb;
+    }
+    if (w4d_rq_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)sm,
+                       (int64_t)(sizeof(W4dRqSlot) * (size_t)ns), (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0) {
+        RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: invalid args, dtype, alignment, or aliasing", op);
         return -1;
     }
-    CUresult r = st->cu.cuLaunchKernel(rq->fn[fn_id], gx, gy, 1u, bx, 1u, 1u, 0u,
+    if (cfg[op].pin && !rt_cuda_flash_capture_slots(st, hs, ns, errcode, errbuf, errsz))
+        return -1;
+    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
+    if (!rq)
+        return -1;
+    if (op == 7 && s[4] && st->cu.cuMemsetD32Async(s[4]->dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
+        RT_RQ_ERR("ERR_CUDA", "RQ_BCE_KL_GRAD: failed to zero loss slot");
+        return -1;
+    }
+    CUdeviceptr dp[7];
+    for (int i = 0; i < ns; ++i)
+        dp[i] = s[i] ? s[i]->dev_ptr : (CUdeviceptr)0;
+    uint32_t a0 = (uint32_t)pl.aux0, a1 = (uint32_t)pl.aux1, a2 = (uint32_t)pl.aux2, a3 = (uint32_t)pl.aux3;
+    uint64_t trows = pl.aux0, nnz_cap = pl.aux1;
+    float f_sc = (op == 4 || op == 5) ? (1.0f / sqrtf((float)u[3])) : 0.0f;
+    float f_invs = (op == 5) ? (1.0f / (float)u[1]) : 0.0f;
+    void *params[16];
+    int np = 0;
+    for (int i = 0; i < ns; ++i)
+        params[np++] = &dp[i];
+    if (cfg[op].i64_p0)
+        params[np++] = &u64_0;
+    else
+        for (int i = 0; i < ni; ++i)
+            params[np++] = &u[i];
+    if (op == 0)
+        params[np++] = &a0;
+    else if (op == 1) {
+        params[np++] = &a0;
+        params[np++] = &a1;
+    } else if (op == 2) {
+        params[np++] = &trows;
+        params[np++] = &nnz_cap;
+        params[np++] = &a2;
+        params[np++] = &a3;
+    } else if (op == 3 || op == 8)
+        params[np++] = &f0;
+    else if (op == 4)
+        params[np++] = &f_sc;
+    else if (op == 5) {
+        params[np++] = &f_sc;
+        params[np++] = &f_invs;
+    } else if (op == 7) {
+        params[np++] = &f0;
+        params[np++] = &a0;
+    }
+    CUresult r = st->cu.cuLaunchKernel(rq->fn[op], (unsigned)pl.gx, (unsigned)pl.gy, 1u, (unsigned)pl.bx, 1u, 1u, 0u,
                                        st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
-        RT_RQ_ERR("ERR_CUDA", "RQ kernel %s launch failed: %d", RT_RQ_FN_NAMES[fn_id], (int)r);
+        RT_RQ_ERR("ERR_CUDA", "RQ kernel %s launch failed: %d", RT_RQ_FN_NAMES[op], (int)r);
         return -1;
     }
     st->cuda_launches++;
     return 1;
 }
+#endif
 
-/* RQ_BIAS_ACT_QUANT_S8 x bias|0 res|0 inv_s|0 y_bf16|0 x_q x_scale M K act */
-static int rt_rq_bias_act_quant_s8(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sx = NULL, *sb = NULL, *sr = NULL, *sinv = NULL, *sy = NULL, *sq = NULL, *ss = NULL;
-    int M = 0, K = 0, act = 0;
-    uint64_t mk = 0;
-    if (!rt_rq_slot(st, a[0], false, &sx) || !rt_rq_slot(st, a[1], true, &sb) ||
-        !rt_rq_slot(st, a[2], true, &sr) || !rt_rq_slot(st, a[3], true, &sinv) ||
-        !rt_rq_slot(st, a[4], true, &sy) || !rt_rq_slot(st, a[5], false, &sq) ||
-        !rt_rq_slot(st, a[6], false, &ss) ||
-        !rt_parse_int(a[7], &M) || !rt_parse_int(a[8], &K) || !rt_parse_int(a[9], &act) ||
-        M < 1 || K < 1 || act < 0 || act > 2 ||
-        !rt_rq_mul_u64((uint64_t)M, (uint64_t)K, &mk)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_QUANT_S8: invalid args");
-        return -1;
-    }
-    uint32_t bias_f32 = 0u;
-    if (sb) {
-        if (sb->dtype == DT_F32) bias_f32 = 1u;
-        else if (sb->dtype != DT_BF16) {
-            RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_QUANT_S8: bias must be bf16 or f32");
-            return -1;
-        }
-    }
-    uint64_t al = ((K & 7) == 0 && K <= 2048) ? 16u : 2u;
-    if (!rt_rq_fits(sx, DT_BF16, mk, al) ||
-        (sb && !rt_rq_fits(sb, sb->dtype, (uint64_t)K, bias_f32 ? 4u : al)) ||
-        (sr && !rt_rq_fits(sr, DT_BF16, mk, al)) ||
-        (sinv && !rt_rq_fits(sinv, DT_F32, (uint64_t)K, ((K & 7) == 0 && K <= 2048) ? 16u : 4u)) ||
-        (sy && !rt_rq_fits(sy, DT_BF16, mk, al)) ||
-        !rt_rq_fits(sq, DT_U8, mk, ((K & 7) == 0 && K <= 2048) ? 8u : 1u) ||
-        !rt_rq_fits(ss, DT_F32, (uint64_t)M, 4u)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_QUANT_S8: dtype, size, or alignment mismatch");
-        return -1;
-    }
-    if (rt_rq_overlap(sq, sx) || rt_rq_overlap(sq, ss) || rt_rq_overlap(ss, sx) ||
-        (sb && (rt_rq_overlap(sq, sb) || rt_rq_overlap(ss, sb))) ||
-        (sr && (rt_rq_overlap(sq, sr) || rt_rq_overlap(ss, sr))) ||
-        (sinv && (rt_rq_overlap(sq, sinv) || rt_rq_overlap(ss, sinv))) ||
-        (sy && (rt_rq_overlap(sy, sq) || rt_rq_overlap(sy, ss) || (sy != sx && rt_rq_overlap(sy, sx)) ||
-                (sb && rt_rq_overlap(sy, sb)) || (sr && rt_rq_overlap(sy, sr)) ||
-                (sinv && rt_rq_overlap(sy, sinv))))) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_QUANT_S8: invalid output aliasing");
-        return -1;
-    }
-    uint64_t hs[7] = {0};
-    for (int i = 0; i < 7; ++i) (void)rt_parse_u64(a[i], &hs[i]);
-    if (!rt_cuda_flash_capture_slots(st, hs, 7, errcode, errbuf, errsz)) return -1;
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr px = sx->dev_ptr, pb = sb ? sb->dev_ptr : 0, pr = sr ? sr->dev_ptr : 0;
-    CUdeviceptr pi = sinv ? sinv->dev_ptr : 0, py = sy ? sy->dev_ptr : 0;
-    CUdeviceptr pq = sq->dev_ptr, ps = ss->dev_ptr;
-    uint32_t uM = (uint32_t)M, uK = (uint32_t)K, uAct = (uint32_t)act;
-    void *params[] = {&px, &pb, &pr, &pi, &py, &pq, &ps, &uM, &uK, &uAct, &bias_f32};
-    return rt_rq_launch(st, rq, RT_RQ_FN_BIAS_ACT_QUANT_S8, (unsigned)uM, 1u, 256u, params, errcode, errbuf, errsz);
+static void rt_cuda_rq_prepare_capture(RtState *st) {
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
+    if (!rt_rq_supported(st) || st->cu.is_capturing)
+        return;
+    char ec[64] = {0}, eb[128] = {0};
+    (void)rt_rq_ensure(st, ec, eb, sizeof(eb));
+#else
+    (void)st;
+#endif
 }
 
-/* RQ_BIAS_ACT_BF16 x bias|0 res|0 out M K act */
-static int rt_rq_bias_act_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sx = NULL, *sb = NULL, *sr = NULL, *so = NULL;
-    int M = 0, K = 0, act = 0;
-    uint64_t mk = 0;
-    if (!rt_rq_slot(st, a[0], false, &sx) || !rt_rq_slot(st, a[1], true, &sb) ||
-        !rt_rq_slot(st, a[2], true, &sr) || !rt_rq_slot(st, a[3], false, &so) ||
-        !rt_parse_int(a[4], &M) || !rt_parse_int(a[5], &K) || !rt_parse_int(a[6], &act) ||
-        M < 1 || K < 1 || act < 0 || act > 2 ||
-        !rt_rq_mul_u64((uint64_t)M, (uint64_t)K, &mk)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_BF16: invalid args");
-        return -1;
-    }
-    if (so->dtype != DT_BF16 && so->dtype != DT_F32) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_BF16: out must be bf16 or f32");
-        return -1;
-    }
-    uint32_t out_f32 = (so->dtype == DT_F32) ? 1u : 0u;
-    uint32_t bias_f32 = 0u;
-    if (sb) {
-        if (sb->dtype == DT_F32) bias_f32 = 1u;
-        else if (sb->dtype != DT_BF16) {
-            RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_BF16: bias must be bf16 or f32");
-            return -1;
-        }
-    }
-    uint64_t al = (!out_f32 && (K & 7) == 0 && K <= 2048) ? 16u : 2u;
-    if (!rt_rq_fits(sx, DT_BF16, mk, al) ||
-        (sb && !rt_rq_fits(sb, sb->dtype, (uint64_t)K, bias_f32 ? 4u : al)) ||
-        (sr && !rt_rq_fits(sr, DT_BF16, mk, al)) ||
-        !rt_rq_fits(so, so->dtype, mk, out_f32 ? 4u : al)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_BF16: dtype, size, or alignment mismatch");
-        return -1;
-    }
-    if ((so != sx && rt_rq_overlap(so, sx)) || (sb && rt_rq_overlap(so, sb)) ||
-        (sr && so != sr && rt_rq_overlap(so, sr))) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BIAS_ACT_BF16: invalid output aliasing");
-        return -1;
-    }
-    uint64_t hs[4] = {0};
-    for (int i = 0; i < 4; ++i) (void)rt_parse_u64(a[i], &hs[i]);
-    if (!rt_cuda_flash_capture_slots(st, hs, 4, errcode, errbuf, errsz)) return -1;
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr px = sx->dev_ptr, pb = sb ? sb->dev_ptr : 0, pr = sr ? sr->dev_ptr : 0, po = so->dev_ptr;
-    uint32_t uM = (uint32_t)M, uK = (uint32_t)K, uAct = (uint32_t)act;
-    void *params[] = {&px, &pb, &pr, &po, &uM, &uK, &uAct, &bias_f32, &out_f32};
-    return rt_rq_launch(st, rq, RT_RQ_FN_BIAS_ACT_BF16, (unsigned)uM, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* RQ_TBE_FP8_FWD_BF16 q_tab r_sc row_offs indices offsets out B T D out_F out_f_off mode_mean */
-static int rt_rq_tbe_fp8_fwd_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sq = NULL, *ssc = NULL, *sro = NULL, *sidx = NULL, *soff = NULL, *so = NULL;
-    int B = 0, T = 0, D = 0, out_F = 0, out_f_off = 0, mode_mean = 0;
-    if (!rt_rq_slot(st, a[0], false, &sq) || !rt_rq_slot(st, a[1], false, &ssc) ||
-        !rt_rq_slot(st, a[2], false, &sro) || !rt_rq_slot(st, a[3], false, &sidx) ||
-        !rt_rq_slot(st, a[4], false, &soff) || !rt_rq_slot(st, a[5], false, &so) ||
-        !rt_parse_int(a[6], &B) || !rt_parse_int(a[7], &T) || !rt_parse_int(a[8], &D) ||
-        !rt_parse_int(a[9], &out_F) || !rt_parse_int(a[10], &out_f_off) || !rt_parse_int(a[11], &mode_mean) ||
-        B < 1 || T < 1 || D < 1 || out_F < 1 || out_f_off < 0 ||
-        (int64_t)out_f_off + (int64_t)T > (int64_t)out_F ||
-        (mode_mean != 0 && mode_mean != 1)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_TBE_FP8_FWD_BF16: invalid args");
-        return -1;
-    }
-    if (sq->dtype != DT_U8 || ssc->dtype != DT_F32 || sro->dtype != DT_I64 ||
-        (sidx->dtype != DT_I32 && sidx->dtype != DT_I64) ||
-        (soff->dtype != DT_I32 && soff->dtype != DT_I64) ||
-        so->dtype != DT_BF16) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_TBE_FP8_FWD_BF16: dtype mismatch");
-        return -1;
-    }
-    uint64_t tb = 0, out_n = 0, tmp = 0;
-    if (!rt_rq_mul_u64((uint64_t)T, (uint64_t)B, &tb) ||
-        !rt_rq_mul_u64((uint64_t)B, (uint64_t)out_F, &tmp) ||
-        !rt_rq_mul_u64(tmp, (uint64_t)D, &out_n) ||
-        tb >= (uint64_t)INT64_MAX || out_n > (uint64_t)INT64_MAX ||
-        sro->numel < (int64_t)T + 1 || soff->numel < (int64_t)(tb + 1u) ||
-        so->numel < (int64_t)out_n || (sq->numel % D) != 0) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_TBE_FP8_FWD_BF16: shape mismatch");
-        return -1;
-    }
-    uint64_t total_rows = (uint64_t)(sq->numel / D);
-    if ((uint64_t)ssc->numel < total_rows) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_TBE_FP8_FWD_BF16: row_scales too small");
-        return -1;
-    }
-    if (rt_rq_overlap(so, sq) || rt_rq_overlap(so, ssc) || rt_rq_overlap(so, sro) ||
-        rt_rq_overlap(so, sidx) || rt_rq_overlap(so, soff)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_TBE_FP8_FWD_BF16: output aliases input");
-        return -1;
-    }
-    uint64_t hs[6] = {0};
-    for (int i = 0; i < 6; ++i) (void)rt_parse_u64(a[i], &hs[i]);
-    if (!rt_cuda_flash_capture_slots(st, hs, 6, errcode, errbuf, errsz)) return -1;
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr pq = sq->dev_ptr, psc = ssc->dev_ptr, pro = sro->dev_ptr;
-    CUdeviceptr pidx = sidx->dev_ptr, poff = soff->dev_ptr, po = so->dev_ptr;
-    uint32_t uB = (uint32_t)B, uT = (uint32_t)T, uD = (uint32_t)D;
-    uint32_t uOF = (uint32_t)out_F, uOFO = (uint32_t)out_f_off, uMM = (uint32_t)mode_mean;
-    uint64_t nnz_cap = (uint64_t)sidx->numel;
-    uint32_t idx_i64 = (sidx->dtype == DT_I64) ? 1u : 0u;
-    uint32_t off_i64 = (soff->dtype == DT_I64) ? 1u : 0u;
-    uint64_t gx64 = (tb + 7ULL) / 8ULL;
-    if (gx64 > 0x7fffffffULL) { RT_RQ_ERR("ERR_INVALID_ARG", "RQ_TBE_FP8_FWD_BF16: grid overflow"); return -1; }
-    void *params[] = {&pq, &psc, &pro, &pidx, &poff, &po, &uB, &uT, &uD, &uOF, &uOFO, &uMM,
-                      &total_rows, &nnz_cap, &idx_i64, &off_i64};
-    return rt_rq_launch(st, rq, RT_RQ_FN_TBE_FP8_FWD_BF16, (unsigned)gx64, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* RQ_RMSNORM_QUANT x res|0 gamma inv_s|0 out|0 x_q|0 x_scale|0 M K eps */
-static int rt_rq_rmsnorm_quant(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sx = NULL, *sr = NULL, *sg = NULL, *sinv = NULL, *so = NULL, *sq = NULL, *ss = NULL;
-    int M = 0, K = 0;
-    float eps = 1e-6f;
-    uint64_t mk = 0;
-    if (!rt_rq_slot(st, a[0], false, &sx) || !rt_rq_slot(st, a[1], true, &sr) ||
-        !rt_rq_slot(st, a[2], false, &sg) || !rt_rq_slot(st, a[3], true, &sinv) ||
-        !rt_rq_slot(st, a[4], true, &so) || !rt_rq_slot(st, a[5], true, &sq) ||
-        !rt_rq_slot(st, a[6], true, &ss) ||
-        !rt_parse_int(a[7], &M) || !rt_parse_int(a[8], &K) || !rt_rq_parse_f32(a[9], &eps) ||
-        M < 1 || K < 1 || eps < 0.0f || (sq && !ss) || (!sq && ss) || (!so && !sq) ||
-        !rt_rq_mul_u64((uint64_t)M, (uint64_t)K, &mk)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_RMSNORM_QUANT: invalid args");
-        return -1;
-    }
-    uint64_t al = ((K & 7) == 0 && K <= 2048) ? 16u : 2u;
-    if (!rt_rq_fits(sx, DT_BF16, mk, al) || (sr && !rt_rq_fits(sr, DT_BF16, mk, al)) ||
-        !rt_rq_fits(sg, DT_BF16, (uint64_t)K, al) ||
-        (sinv && !rt_rq_fits(sinv, DT_F32, (uint64_t)K, al >= 16u ? 16u : 4u)) ||
-        (so && !rt_rq_fits(so, DT_BF16, mk, al)) ||
-        (sq && (!rt_rq_fits(sq, DT_U8, mk, al >= 16u ? 8u : 1u) || !rt_rq_fits(ss, DT_F32, (uint64_t)M, 4u)))) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_RMSNORM_QUANT: dtype or size mismatch");
-        return -1;
-    }
-    if ((so && (rt_rq_overlap(so, sg) || (sinv && rt_rq_overlap(so, sinv)) ||
-                (sq && (rt_rq_overlap(so, sq) || rt_rq_overlap(so, ss))) ||
-                (so != sx && rt_rq_overlap(so, sx)) || (so != sr && sr && rt_rq_overlap(so, sr)))) ||
-        (sq && (rt_rq_overlap(sq, sx) || rt_rq_overlap(sq, sg) || rt_rq_overlap(sq, ss) ||
-                (sinv && rt_rq_overlap(sq, sinv)) ||
-                rt_rq_overlap(ss, sx) || rt_rq_overlap(ss, sg) ||
-                (sinv && rt_rq_overlap(ss, sinv)) ||
-                (sr && (rt_rq_overlap(sq, sr) || rt_rq_overlap(ss, sr)))))) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_RMSNORM_QUANT: invalid output aliasing");
-        return -1;
-    }
-    uint64_t hs[7] = {0};
-    for (int i = 0; i < 7; ++i) (void)rt_parse_u64(a[i], &hs[i]);
-    if (!rt_cuda_flash_capture_slots(st, hs, 7, errcode, errbuf, errsz)) return -1;
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr px = sx->dev_ptr, pr = sr ? sr->dev_ptr : 0, pg = sg->dev_ptr;
-    CUdeviceptr pi = sinv ? sinv->dev_ptr : 0, po = so ? so->dev_ptr : 0;
-    CUdeviceptr pq = sq ? sq->dev_ptr : 0, ps = ss ? ss->dev_ptr : 0;
-    uint32_t uM = (uint32_t)M, uK = (uint32_t)K;
-    void *params[] = {&px, &pr, &pg, &pi, &po, &pq, &ps, &uM, &uK, &eps};
-    return rt_rq_launch(st, rq, RT_RQ_FN_RMSNORM_QUANT_BF16, (unsigned)uM, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* RQ_WUKONG_FM_BF16 x y out B F Kr Dh */
-static int rt_rq_wukong_fm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sx = NULL, *sy = NULL, *so = NULL;
-    int B = 0, F = 0, Kr = 0, Dh = 0;
-    uint64_t bf = 0, bfd = 0, bkr = 0, bkrd = 0, fk = 0, bfk = 0;
-    if (!rt_rq_slot(st, a[0], false, &sx) || !rt_rq_slot(st, a[1], false, &sy) ||
-        !rt_rq_slot(st, a[2], false, &so) ||
-        !rt_parse_int(a[3], &B) || !rt_parse_int(a[4], &F) ||
-        !rt_parse_int(a[5], &Kr) || !rt_parse_int(a[6], &Dh) ||
-        B < 1 || B > 65535 || F < 1 || Kr < 1 || Dh < 1 ||
-        !rt_rq_mul_u64((uint64_t)B, (uint64_t)F, &bf) || !rt_rq_mul_u64(bf, (uint64_t)Dh, &bfd) ||
-        !rt_rq_mul_u64((uint64_t)B, (uint64_t)Kr, &bkr) || !rt_rq_mul_u64(bkr, (uint64_t)Dh, &bkrd) ||
-        !rt_rq_mul_u64((uint64_t)F, (uint64_t)Kr, &fk) || !rt_rq_mul_u64((uint64_t)B, fk, &bfk) ||
-        !rt_rq_fits(sx, DT_BF16, bfd, 2u) || !rt_rq_fits(sy, DT_BF16, bkrd, 2u) ||
-        !rt_rq_fits(so, DT_BF16, bfk, 2u) ||
-        rt_rq_overlap(so, sx) || rt_rq_overlap(so, sy)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_WUKONG_FM_BF16: invalid args or aliasing");
-        return -1;
-    }
-    uint64_t hs[3] = {0};
-    for (int i = 0; i < 3; ++i) (void)rt_parse_u64(a[i], &hs[i]);
-    if (!rt_cuda_flash_capture_slots(st, hs, 3, errcode, errbuf, errsz)) return -1;
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr px = sx->dev_ptr, py = sy->dev_ptr, po = so->dev_ptr;
-    uint32_t uB = (uint32_t)B, uF = (uint32_t)F, uKr = (uint32_t)Kr, uDh = (uint32_t)Dh;
-    float sc = 1.0f / sqrtf((float)Dh);
-    unsigned gx = 0u, gy = 0u;
-    if ((F & 15) == 0 && (Kr & 7) == 0 && (Dh & 15) == 0) {
-        uint64_t tpb = (uint64_t)(F >> 4) * (uint64_t)(Kr >> 3);
-        uint64_t tw = 0;
-        if (!rt_rq_mul_u64((uint64_t)B, tpb, &tw) || ((tw + 7ULL) / 8ULL) > 0x7fffffffULL) {
-            RT_RQ_ERR("ERR_INVALID_ARG", "RQ_WUKONG_FM_BF16: grid overflow");
-            return -1;
-        }
-        gx = (unsigned)((tw + 7ULL) / 8ULL);
-        gy = 1u;
-    } else {
-        uint64_t gx64 = (fk + 7ULL) / 8ULL;
-        if (gx64 > 0x7fffffffULL) { RT_RQ_ERR("ERR_INVALID_ARG", "RQ_WUKONG_FM_BF16: grid overflow"); return -1; }
-        gx = (unsigned)gx64;
-        gy = (unsigned)uB;
-    }
-    void *params[] = {&px, &py, &po, &uB, &uF, &uKr, &uDh, &sc};
-    return rt_rq_launch(st, rq, RT_RQ_FN_WUKONG_FM_BF16, gx, gy, 256u, params, errcode, errbuf, errsz);
-}
-
-/* RQ_HSTU_ATTN_BF16 q k v out B S H Dh */
-static int rt_rq_hstu_attn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sq = NULL, *sk = NULL, *sv = NULL, *so = NULL;
-    int B = 0, S = 0, H = 0, Dh = 0;
-    uint64_t bs = 0, bsh = 0, tot = 0, sh = 0;
-    if (!rt_rq_slot(st, a[0], false, &sq) || !rt_rq_slot(st, a[1], false, &sk) ||
-        !rt_rq_slot(st, a[2], false, &sv) || !rt_rq_slot(st, a[3], false, &so) ||
-        !rt_parse_int(a[4], &B) || !rt_parse_int(a[5], &S) ||
-        !rt_parse_int(a[6], &H) || !rt_parse_int(a[7], &Dh) ||
-        B < 1 || B > 65535 || S < 1 || H < 1 || Dh < 1 ||
-        !rt_rq_mul_u64((uint64_t)B, (uint64_t)S, &bs) ||
-        !rt_rq_mul_u64(bs, (uint64_t)H, &bsh) ||
-        !rt_rq_mul_u64(bsh, (uint64_t)Dh, &tot) ||
-        !rt_rq_mul_u64((uint64_t)S, (uint64_t)H, &sh) ||
-        !rt_rq_fits(sq, DT_BF16, tot, 2u) || !rt_rq_fits(sk, DT_BF16, tot, 2u) ||
-        !rt_rq_fits(sv, DT_BF16, tot, 2u) || !rt_rq_fits(so, DT_BF16, tot, 2u) ||
-        rt_rq_overlap(so, sq) || rt_rq_overlap(so, sk) || rt_rq_overlap(so, sv)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_HSTU_ATTN_BF16: invalid args or aliasing");
-        return -1;
-    }
-    uint64_t hs[4] = {0};
-    for (int i = 0; i < 4; ++i) (void)rt_parse_u64(a[i], &hs[i]);
-    if (!rt_cuda_flash_capture_slots(st, hs, 4, errcode, errbuf, errsz)) return -1;
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr pq = sq->dev_ptr, pk = sk->dev_ptr, pv = sv->dev_ptr, po = so->dev_ptr;
-    uint32_t uB = (uint32_t)B, uS = (uint32_t)S, uH = (uint32_t)H, uDh = (uint32_t)Dh;
-    float qk_scale = 1.0f / sqrtf((float)Dh);
-    float inv_s = 1.0f / (float)S;
-    uint64_t gx64 = (sh + 7ULL) / 8ULL;
-    if (gx64 > 0x7fffffffULL) { RT_RQ_ERR("ERR_INVALID_ARG", "RQ_HSTU_ATTN_BF16: grid overflow"); return -1; }
-    void *params[] = {&pq, &pk, &pv, &po, &uB, &uS, &uH, &uDh, &qk_scale, &inv_s};
-    return rt_rq_launch(st, rq, RT_RQ_FN_HSTU_ATTN_BF16, (unsigned)gx64, (unsigned)uB, 256u, params, errcode, errbuf, errsz);
-}
-
-/* RQ_ACT_BWD_BF16 x_pre dy dx dbias|0 M K act */
-static int rt_rq_act_bwd(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sx = NULL, *sdy = NULL, *sdx = NULL, *sdb = NULL;
-    int M = 0, K = 0, act = 0;
-    uint64_t mk = 0;
-    if (!rt_rq_slot(st, a[0], false, &sx) || !rt_rq_slot(st, a[1], false, &sdy) ||
-        !rt_rq_slot(st, a[2], false, &sdx) || !rt_rq_slot(st, a[3], true, &sdb) ||
-        !rt_parse_int(a[4], &M) || !rt_parse_int(a[5], &K) || !rt_parse_int(a[6], &act) ||
-        M < 1 || K < 1 || act < 0 || act > 2 ||
-        !rt_rq_mul_u64((uint64_t)M, (uint64_t)K, &mk) ||
-        !rt_rq_fits(sx, DT_BF16, mk, 2u) || !rt_rq_fits(sdy, DT_BF16, mk, 2u) ||
-        !rt_rq_fits(sdx, DT_BF16, mk, 2u) || (sdb && !rt_rq_fits(sdb, DT_F32, (uint64_t)K, 4u)) ||
-        (sdx != sdy && rt_rq_overlap(sdx, sdy)) || rt_rq_overlap(sdx, sx) ||
-        (sdb && (rt_rq_overlap(sdb, sx) || rt_rq_overlap(sdb, sdy) || rt_rq_overlap(sdb, sdx)))) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_ACT_BWD_BF16: invalid args or aliasing");
-        return -1;
-    }
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr px = sx->dev_ptr, pdy = sdy->dev_ptr, pdx = sdx->dev_ptr, pdb = sdb ? sdb->dev_ptr : 0;
-    uint32_t uM = (uint32_t)M, uK = (uint32_t)K, uAct = (uint32_t)act;
-    uint64_t gx64 = ((uint64_t)K + 255ULL) / 256ULL;
-    void *params[] = {&px, &pdy, &pdx, &pdb, &uM, &uK, &uAct};
-    return rt_rq_launch(st, rq, RT_RQ_FN_ACT_BWD_BF16, (unsigned)gx64, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* RQ_BCE_KL_GRAD logits targets teacher|0 dlogits out_loss|0 N kl_alpha */
-static int rt_rq_bce_kl_grad(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sl = NULL, *stgt = NULL, *stch = NULL, *sdl = NULL, *sol = NULL;
-    int N = 0;
-    float kl_alpha = 0.0f;
-    if (!rt_rq_slot(st, a[0], false, &sl) || !rt_rq_slot(st, a[1], false, &stgt) ||
-        !rt_rq_slot(st, a[2], true, &stch) || !rt_rq_slot(st, a[3], false, &sdl) ||
-        !rt_rq_slot(st, a[4], true, &sol) ||
-        !rt_parse_int(a[5], &N) || !rt_rq_parse_f32(a[6], &kl_alpha) ||
-        N < 1 || kl_alpha < 0.0f || kl_alpha > 1.0f ||
-        (sdl->dtype != DT_F32 && sdl->dtype != DT_BF16) ||
-        !rt_rq_fits(sl, DT_F32, (uint64_t)N, 4u) || !rt_rq_fits(stgt, DT_F32, (uint64_t)N, 4u) ||
-        (stch && !rt_rq_fits(stch, DT_F32, (uint64_t)N, 4u)) ||
-        !rt_rq_fits(sdl, sdl->dtype, (uint64_t)N, sdl->dtype == DT_F32 ? 4u : 2u) ||
-        (sol && !rt_rq_fits(sol, DT_F32, 1u, 4u)) ||
-        rt_rq_overlap(sdl, sl) || rt_rq_overlap(sdl, stgt) || (stch && rt_rq_overlap(sdl, stch)) ||
-        (sol && (rt_rq_overlap(sol, sl) || rt_rq_overlap(sol, stgt) || rt_rq_overlap(sol, sdl) ||
-                (stch && rt_rq_overlap(sol, stch))))) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_BCE_KL_GRAD: invalid args or aliasing");
-        return -1;
-    }
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    if (sol) {
-        if (st->cu.cuMemsetD32Async(sol->dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
-            RT_RQ_ERR("ERR_CUDA", "RQ_BCE_KL_GRAD: failed to zero loss slot");
-            return -1;
-        }
-    }
-    CUdeviceptr pl = sl->dev_ptr, pt = stgt->dev_ptr, ptc = stch ? stch->dev_ptr : 0;
-    CUdeviceptr pdl = sdl->dev_ptr, pol = sol ? sol->dev_ptr : 0;
-    uint32_t uN = (uint32_t)N, d_bf16 = (sdl->dtype == DT_BF16) ? 1u : 0u;
-    uint64_t gx64 = ((uint64_t)N + 255ULL) / 256ULL;
-    void *params[] = {&pl, &pt, &ptc, &pdl, &pol, &uN, &kl_alpha, &d_bf16};
-    return rt_rq_launch(st, rq, RT_RQ_FN_BCE_KL_GRAD, (unsigned)gx64, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* RQ_MSE_GRAD_BF16 pred ref dy N scale */
-static int rt_rq_mse_grad_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sp = NULL, *sr = NULL, *sdy = NULL;
-    int64_t N = 0;
-    float sc = 0.0f;
-    if (!rt_rq_slot(st, a[0], false, &sp) || !rt_rq_slot(st, a[1], false, &sr) ||
-        !rt_rq_slot(st, a[2], false, &sdy) ||
-        !rt_parse_i64(a[3], &N) || !rt_rq_parse_f32(a[4], &sc) ||
-        N < 1 || !rt_rq_fits(sp, DT_BF16, (uint64_t)N, 2u) ||
-        !rt_rq_fits(sr, DT_BF16, (uint64_t)N, 2u) ||
-        !rt_rq_fits(sdy, DT_BF16, (uint64_t)N, 2u) ||
-        (sdy != sp && rt_rq_overlap(sdy, sp)) || rt_rq_overlap(sdy, sr)) {
-        RT_RQ_ERR("ERR_INVALID_ARG", "RQ_MSE_GRAD_BF16: invalid args or aliasing");
-        return -1;
-    }
-    RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
-    if (!rq) return -1;
-    CUdeviceptr pp = sp->dev_ptr, pr = sr->dev_ptr, pdy = sdy->dev_ptr;
-    uint64_t uN = (uint64_t)N;
-    uint64_t gx64 = (uN + 255ULL) / 256ULL;
-    if (gx64 > 0x7fffffffULL) { RT_RQ_ERR("ERR_INVALID_ARG", "RQ_MSE_GRAD_BF16: grid overflow"); return -1; }
-    void *params[] = {&pp, &pr, &pdy, &uN, &sc};
-    return rt_rq_launch(st, rq, RT_RQ_FN_MSE_GRAD_BF16, (unsigned)gx64, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_cuda_rq_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                   char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "RQ_", 3) != 0) return 0;
+static int rt_cuda_rq_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    if (strncmp(verb, "RQ_", 3) != 0)
+        return 0;
     payload[0] = '\0';
+#ifndef ALIEN_ML_HAVE_W4D_LEAVES
+    (void)st;
+    (void)toks;
+    (void)ntoks;
+    (void)psz;
+    (void)RT_RQ_FN_NAMES;
+    (void)rt_cuda_rq_teardown;
+    RT_RQ_ERR("ERR_NO_CUDA", "RQ kernels require -DALIEN_ML_HAVE_W4D_LEAVES");
+    return -1;
+#else
     if (!rt_rq_supported(st)) {
         RT_RQ_ERR("ERR_UNSUPPORTED", "RQ kernels require a real NVIDIA CUDA device with sm_80 or newer");
         return -1;
     }
-    /* Pin handle arguments during CUDA graph capture. */
     if (st->cu.is_capturing) {
-        uint64_t handles[32]; int nh = 0;
+        uint64_t handles[32];
+        int nh = 0;
         for (int t = 3; t < ntoks && nh < 32; ++t) {
             uint64_t h = 0;
             if (rt_parse_u64(toks[t], &h) && h > 0 && rt_lookup_handle(st, h) != NULL)
@@ -597,51 +371,36 @@ static int rt_cuda_rq_try_dispatch(RtState *st, const char *verb, char **toks, i
         if (nh > 0 && !rt_cuda_flash_capture_slots(st, handles, nh, errcode, errbuf, errsz))
             return -1;
     }
-    char **a = toks + 3;
     int nargs = ntoks - 3;
     if (strcmp(verb, "RQ_PREPARE") == 0) {
-        if (nargs != 0) { RT_RQ_ERR("ERR_PARSE", "RQ_PREPARE takes no args"); return -1; }
-        if (!rt_rq_ensure(st, errcode, errbuf, errsz)) return -1;
+        if (nargs != 0) {
+            RT_RQ_ERR("ERR_PARSE", "RQ_PREPARE takes no args");
+            return -1;
+        }
+        if (!rt_rq_ensure(st, errcode, errbuf, errsz))
+            return -1;
         snprintf(payload, psz, "ready");
         return 1;
     }
-    if (strcmp(verb, "RQ_BIAS_ACT_QUANT_S8") == 0) {
-        if (nargs != 10) { RT_RQ_ERR("ERR_PARSE", "RQ_BIAS_ACT_QUANT_S8 expects 10 args"); return -1; }
-        return rt_rq_bias_act_quant_s8(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_BIAS_ACT_BF16") == 0) {
-        if (nargs != 7) { RT_RQ_ERR("ERR_PARSE", "RQ_BIAS_ACT_BF16 expects 7 args"); return -1; }
-        return rt_rq_bias_act_bf16(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_TBE_FP8_FWD_BF16") == 0) {
-        if (nargs != 12) { RT_RQ_ERR("ERR_PARSE", "RQ_TBE_FP8_FWD_BF16 expects 12 args"); return -1; }
-        return rt_rq_tbe_fp8_fwd_bf16(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_RMSNORM_QUANT") == 0) {
-        if (nargs != 10) { RT_RQ_ERR("ERR_PARSE", "RQ_RMSNORM_QUANT expects 10 args"); return -1; }
-        return rt_rq_rmsnorm_quant(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_WUKONG_FM_BF16") == 0) {
-        if (nargs != 7) { RT_RQ_ERR("ERR_PARSE", "RQ_WUKONG_FM_BF16 expects 7 args"); return -1; }
-        return rt_rq_wukong_fm(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_HSTU_ATTN_BF16") == 0) {
-        if (nargs != 8) { RT_RQ_ERR("ERR_PARSE", "RQ_HSTU_ATTN_BF16 expects 8 args"); return -1; }
-        return rt_rq_hstu_attn(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_ACT_BWD_BF16") == 0) {
-        if (nargs != 7) { RT_RQ_ERR("ERR_PARSE", "RQ_ACT_BWD_BF16 expects 7 args"); return -1; }
-        return rt_rq_act_bwd(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_BCE_KL_GRAD") == 0) {
-        if (nargs != 7) { RT_RQ_ERR("ERR_PARSE", "RQ_BCE_KL_GRAD expects 7 args"); return -1; }
-        return rt_rq_bce_kl_grad(st, a, errcode, errbuf, errsz);
-    }
-    if (strcmp(verb, "RQ_MSE_GRAD_BF16") == 0) {
-        if (nargs != 5) { RT_RQ_ERR("ERR_PARSE", "RQ_MSE_GRAD_BF16 expects 5 args"); return -1; }
-        return rt_rq_mse_grad_bf16(st, a, errcode, errbuf, errsz);
+    static const struct {
+        const char *name;
+        int nargs;
+    } verbs[9] = {
+        {"RQ_BIAS_ACT_QUANT_S8", 10}, {"RQ_BIAS_ACT_BF16", 7},  {"RQ_TBE_FP8_FWD_BF16", 12},
+        {"RQ_RMSNORM_QUANT", 10},     {"RQ_WUKONG_FM_BF16", 7}, {"RQ_HSTU_ATTN_BF16", 8},
+        {"RQ_ACT_BWD_BF16", 7},       {"RQ_BCE_KL_GRAD", 7},    {"RQ_MSE_GRAD_BF16", 5},
+    };
+    for (int i = 0; i < 9; ++i) {
+        if (strcmp(verb, verbs[i].name) == 0) {
+            if (nargs != verbs[i].nargs) {
+                RT_RQ_ERR("ERR_PARSE", "%s expects %d args", verb, verbs[i].nargs);
+                return -1;
+            }
+            return rt_rq_dispatch_op(st, i, toks + 3, errcode, errbuf, errsz);
+        }
     }
     return 0;
+#endif
 }
 
 #endif /* ALIEN_ML_RT_CUDA_RECSYS_QUANT_H */

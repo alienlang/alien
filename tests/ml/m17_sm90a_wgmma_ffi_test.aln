@@ -685,7 +685,20 @@
   (let* ((src (sh/path-join tmp "dense_bshd_guards.c"))
          (bin (sh/path-join tmp "dense_bshd_guards"))
          (_w (write-file src (dense-bshd-guard-probe-src)))
-         (inc-ml (if (sh/file-p "rt_cuda_sm90a_wgmma.h") "-I." "-Iext/ml"))
+         (in-ext (sh/file-p "rt_cuda_sm90a_wgmma.h"))
+         (root (if in-ext "../.." "."))
+         (w4e-o (sh/path-join ptx-dir "rt_w4e_metal_ffi_leaves.o"))
+         (ok-w4e (if (sh/file-p w4e-o)
+                   t
+                   (run-step! "build W4E metal/ffi leaf for dense_bshd probe"
+                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "ext/ml/kernels/build_fs_leaf_obj.aln")
+                                    "--src" (sh/path-join root "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln")
+                                    "--quoted-def" "xa-w4e-metal-ffi-leaves-src" "--visibility" "hidden"
+                                    "--out" w4e-o "--alien" (sh/path-join root "build/alien")
+                                    "--verifier" (sh/path-join root "build/alien-ir-verify"))
+                              nil nil)))
+         (inc-ml (if in-ext "-I." "-Iext/ml"))
          (cppf (env-flags "WGMMA_CPPFLAGS"))
          (cf (let ((e (env-flags "WGMMA_CFLAGS"))) (if (null e) (list "-O2") e)))
          (ldf (env-flags "WGMMA_LDFLAGS"))
@@ -695,11 +708,12 @@
                               (append cf
                                       (append (c-flags)
                                               (append (list "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                                            "-DALIEN_ML_HAVE_W4E_LEAVES"
                                                             (cat "-I" ptx-dir) inc-ml)
                                                       (append ldf
-                                                              (append (list src "-o" bin "-lm")
+                                                              (append (list src w4e-o "-o" bin "-lm")
                                                                       ldlibs))))))))
-         (ok1 (run-step! "build dense_bshd_attn host guard probe" cmd nil nil)))
+         (ok1 (and ok-w4e (run-step! "build dense_bshd_attn host guard probe" cmd nil nil))))
     (and ok1 (run-step! "run dense_bshd_attn host guard probe" (list bin) nil t))))
 
 ;; Alien source for the --link-exe driver testing ml.cuda_sm90a_wgmma end-to-end.
@@ -2769,8 +2783,9 @@
                       eok)))
          (ok3 (and ok2b
                    (let* ((w2c-r (rt-build/emit-ptx-overlays-into "." ptx-dir "common"))
-                          (w2c-flags (if (eq (car w2c-r) 'ok) (cdr w2c-r)
-                                       (error (cat "w2c leaf build failed: " (str (cdr w2c-r)))))))
+                          (w4e-r (if (eq (car w2c-r) 'ok) (rt-build/emit-ptx-overlays-into "." ptx-dir "w4e") w2c-r))
+                          (w2c-flags (if (eq (car w4e-r) 'ok) (append (cdr w2c-r) (cdr w4e-r))
+                                       (error (cat "w2c/w4e leaf build failed: " (str (cdr w4e-r)))))))
                      (run-step! "build 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe"
                                 (append cc-cmd
                                         (append (list "-O2" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"

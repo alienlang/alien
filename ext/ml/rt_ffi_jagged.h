@@ -24,6 +24,7 @@
  * Tensor arguments are session handles. LSE is optional in forward; out,
  * LSE and delta are optional in HSTU backward (0 = absent). No payload on OK.
  */
+#include <stddef.h>
 #include "rt_cuda_jagged_bmm_attn.h"
 
 static bool rt_streams_drain_all(RtState *st, bool teardown);
@@ -60,6 +61,66 @@ static void rt_jba_shutdown(RtState *st) {
     st->jba_state = NULL;
 }
 
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
+typedef struct {
+    uint64_t dev_ptr;
+    int64_t numel;
+    uint64_t nbytes;
+    uint64_t alloc_bytes;
+    uint32_t dtype;
+    uint32_t flags;
+} RtJbaW4eSlot;
+
+typedef struct {
+    int64_t count;
+    int64_t total;
+    int64_t prev;
+    int64_t max_len;
+    int64_t is_first;
+} RtJbaW4eScan;
+
+typedef struct {
+    int64_t bwd;
+    int64_t in_fmt;
+    int64_t out_fmt;
+    int64_t h;
+    int64_t hkv;
+    int64_t d;
+    int64_t mode;
+} RtJbaW4eAttnReq;
+
+typedef struct {
+    int64_t in_fmt;
+    int64_t out_fmt;
+    int64_t k;
+    int64_t n;
+    int64_t trans;
+    int64_t silu;
+} RtJbaW4eBmmReq;
+
+typedef struct {
+    int64_t v0;
+    int64_t v1;
+    int64_t v2;
+    int64_t err_slot;
+} RtJbaW4eOut;
+
+_Static_assert(sizeof(RtJbaW4eSlot) == 40u && offsetof(RtJbaW4eSlot, numel) == 8u &&
+               offsetof(RtJbaW4eSlot, alloc_bytes) == 24u && offsetof(RtJbaW4eSlot, dtype) == 32u &&
+               offsetof(RtJbaW4eSlot, flags) == 36u, "W4eSlot ABI pin");
+_Static_assert(sizeof(RtJbaW4eScan) == 40u && offsetof(RtJbaW4eScan, is_first) == 32u, "JbaScan ABI pin");
+_Static_assert(sizeof(RtJbaW4eAttnReq) == 56u && offsetof(RtJbaW4eAttnReq, mode) == 48u, "JbaAttnReq ABI pin");
+_Static_assert(sizeof(RtJbaW4eBmmReq) == 48u && offsetof(RtJbaW4eBmmReq, silu) == 40u, "JbaBmmReq ABI pin");
+_Static_assert(sizeof(RtJbaW4eOut) == 32u && offsetof(RtJbaW4eOut, err_slot) == 24u, "JbaPlanOut ABI pin");
+
+extern int64_t w4e_as_jba_fmt_id(const uint8_t *s, int64_t n);
+extern int64_t w4e_as_jba_grid_ok(int64_t batch, int64_t cols, int64_t len, int64_t tile);
+extern int64_t w4e_as_jba_scan_chunk(const uint8_t *buf, int64_t blen, uint8_t *st, int64_t slen);
+extern int64_t w4e_as_jba_plan_attn(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
+                                    uint8_t *out, int64_t olen);
+extern int64_t w4e_as_jba_plan_bmm(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
+                                   uint8_t *out, int64_t olen);
+
 static bool rt_jba_ready(RtState *st, RtJbaError e) {
     if (st->poisoned) return rt_jba_fail(e, "ERR_SESSION_POISONED", "jagged Tensor Core session is poisoned");
     if (!st->is_cuda || !st->cu.loaded)
@@ -76,18 +137,6 @@ static bool rt_jba_ready(RtState *st, RtJbaError e) {
     return true;
 }
 
-static bool rt_jba_format(const char *str, RtJagDtype *out) {
-    if (strcmp(str, "bf16") == 0) *out = RT_JAG_DT_BF16;
-    else if (strcmp(str, "e4m3") == 0) *out = RT_JAG_DT_E4M3;
-    else if (strcmp(str, "e5m2") == 0) *out = RT_JAG_DT_E5M2;
-    else return false;
-    return true;
-}
-
-static RtDtype rt_jba_storage(RtJagDtype fmt) {
-    return fmt == RT_JAG_DT_BF16 ? DT_BF16 : DT_U8;
-}
-
 static bool rt_jba_scale(const char *str, float *out) {
     char *end;
     float val = strtof(str, &end);
@@ -96,51 +145,48 @@ static bool rt_jba_scale(const char *str, float *out) {
     return true;
 }
 
-static bool rt_jba_slot(RtState *st, const char *arg, RtDtype dtype, bool optional,
-                        RtSlot **out, RtJbaError e) {
-    uint64_t h;
-    if (!rt_parse_u64(arg, &h)) return rt_jba_fail(e, "ERR_PARSE", "invalid jagged tensor handle");
-    *out = NULL;
-    if (optional && h == 0) return true;
-    RtSlot *s = rt_lookup_handle_peek(st, h);
-    if (!s) {
-        strcpy(e.code, "ERR_STALE_HANDLE");
-        snprintf(e.msg, e.msg_size, "stale jagged tensor handle: %s", arg);
-        return false;
+static bool rt_jba_pack_slots(RtState *st, char **a, unsigned count, RtSlot **slots, RtJbaW4eSlot *desc, RtJbaError e) {
+    memset(desc, 0, count * sizeof(*desc));
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t h = 0;
+        if (!rt_parse_u64(a[i], &h)) return rt_jba_fail(e, "ERR_PARSE", "invalid jagged tensor handle");
+        slots[i] = NULL;
+        if (h == 0) continue;
+        RtSlot *s = rt_lookup_handle_peek(st, h);
+        if (!s) {
+            strcpy(e.code, "ERR_STALE_HANDLE");
+            snprintf(e.msg, e.msg_size, "stale jagged tensor handle: %s", a[i]);
+            return false;
+        }
+        slots[i] = s;
+        desc[i] = (RtJbaW4eSlot){
+            (uint64_t)s->dev_ptr,
+            s->numel,
+            (uint64_t)s->nbytes,
+            (uint64_t)s->alloc_bytes,
+            (uint32_t)s->dtype,
+            1u | (s->is_cuda ? 2u : 0u) | (s->is_external ? 4u : 0u) |
+                (s->is_mmap ? 8u : 0u) | ((s->is_kv_pool || s->is_optim_state) ? 16u : 0u)
+        };
     }
-    if (s->dtype != dtype) {
-        strcpy(e.code, "ERR_DTYPE");
-        snprintf(e.msg, e.msg_size, "wrong dtype for jagged tensor handle: %s", arg);
-        return false;
-    }
-    size_t width = rt_dtype_size(dtype);
-    if (!s->is_cuda || s->is_external || s->is_mmap || s->is_kv_pool || s->is_optim_state || !s->dev_ptr ||
-        s->dev_ptr % width != 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / width ||
-        s->nbytes != (size_t)s->numel * width || s->nbytes > s->alloc_bytes ||
-        s->nbytes > UINT64_MAX - s->dev_ptr)
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged operands must be compact runtime-owned CUDA tensors");
-    *out = s;
     return true;
-}
-
-static bool rt_jba_size(const RtSlot *s, int64_t expected) {
-    return !s || s->numel == expected;
 }
 
 /* Read-only views may alias (Q=K=V or the same Q/K offsets). Any overlap
  * with a writable range would race across CTAs or across backward phases. */
-static bool rt_jba_disjoint(RtSlot *const *slots, unsigned count, unsigned write_mask, RtJbaError e) {
-    for (unsigned i = 0; i < count; ++i) {
-        const RtSlot *a = slots[i];
-        if (!a || !a->nbytes) continue;
-        for (unsigned j = i + 1; j < count; ++j) {
-            const RtSlot *b = slots[j];
-            if (!(write_mask & ((1u << i) | (1u << j))) || !b || !b->nbytes) continue;
-            if (a->dev_ptr < b->dev_ptr + b->nbytes && b->dev_ptr < a->dev_ptr + a->nbytes)
-                return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged writable tensors overlap an operand");
-        }
+static bool rt_jba_plan_err(int64_t rc, int64_t es, char **a, RtJbaError e) {
+    if (rc == -1) return rt_jba_fail(e, "ERR_DTYPE", "unsupported jagged format/flag combination");
+    if (rc == -3) {
+        strcpy(e.code, "ERR_STALE_HANDLE");
+        snprintf(e.msg, e.msg_size, "stale jagged tensor handle: %s", a[es]);
+        return false;
     }
-    return true;
+    if (rc == -4) {
+        strcpy(e.code, "ERR_DTYPE");
+        snprintf(e.msg, e.msg_size, "wrong dtype for jagged tensor handle: %s", a[es]);
+        return false;
+    }
+    return rt_jba_fail(e, "ERR_INVALID_ARG", "invalid jagged operand dimensions, compact layout, grid, or aliasing");
 }
 
 static bool rt_jba_sync(RtState *st, RtJbaError e) {
@@ -152,25 +198,24 @@ static bool rt_jba_sync(RtState *st, RtJbaError e) {
  * does not prevent overlapping output rows when offsets decrease. */
 static bool rt_jba_scan(RtState *st, CUdeviceptr offsets, int64_t count, int64_t total,
                         int64_t *max_len, RtJbaError e) {
-    int32_t buf[256], prev = 0;
-    *max_len = 0;
+    int32_t buf[256];
+    RtJbaW4eScan sc = { 0, total, 0, 0, 1 };
     for (int64_t base = 0; base < count;) {
         size_t n = count - base > 256 ? 256 : (size_t)(count - base);
         if (st->cu.cuMemcpyDtoH_v2(buf, offsets + (uint64_t)base * sizeof(*buf), n * sizeof(*buf)) != CUDA_SUCCESS)
             return rt_jba_fail(e, "ERR_CUDA", "failed to read jagged offset snapshot");
-        if (base == 0 && buf[0] != 0)
+        sc.count = (int64_t)n;
+        sc.is_first = (base == 0) ? 1 : 0;
+        int64_t rc = w4e_as_jba_scan_chunk((const uint8_t *)buf, (int64_t)(n * sizeof(*buf)),
+                                           (uint8_t *)&sc, (int64_t)sizeof(sc));
+        if (rc == 1)
             return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged offsets must start at zero");
-        for (size_t i = 0; i < n; ++i) {
-            int32_t v = buf[i];
-            if (v < prev || v > total)
-                return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged offsets must be nondecreasing and within the tensor");
-            int64_t len = (int64_t)v - prev;
-            if (len > *max_len) *max_len = len;
-            prev = v;
-        }
+        if (rc != 0)
+            return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged offsets must be nondecreasing and within the tensor");
         base += (int64_t)n;
     }
-    return prev == total || rt_jba_fail(e, "ERR_INVALID_ARG", "last jagged offset must equal the packed token count");
+    *max_len = sc.max_len;
+    return sc.prev == total || rt_jba_fail(e, "ERR_INVALID_ARG", "last jagged offset must equal the packed token count");
 }
 
 static bool rt_jba_reserve(RtState *st, RtJbaState *s, size_t bytes, RtJbaError e) {
@@ -234,10 +279,6 @@ static bool rt_jba_finish(RtState *st, CUresult rc, RtJbaError e) {
     return false;
 }
 
-static bool rt_jba_grid(int64_t batch, int64_t cols, int64_t len, int64_t tile) {
-    return (batch == 0 || cols <= INT32_MAX / batch) && len <= 65535 * tile;
-}
-
 static CUdeviceptr rt_jba_ptr(const RtSlot *slot) {
     return slot ? slot->dev_ptr : 0;
 }
@@ -245,142 +286,99 @@ static CUdeviceptr rt_jba_ptr(const RtSlot *slot) {
 enum { JBA_Q, JBA_K, JBA_V, JBA_CQ, JBA_CK, JBA_O, JBA_LSE,
        JBA_DO, JBA_DELTA, JBA_DQ, JBA_DK, JBA_DV, JBA_ATTN_MAX };
 
-typedef struct {
-    RtSlot *slot[JBA_ATTN_MAX];
-    RtJagDtype in, out;
-    int d, mode;
-    int64_t h, hkv, batch, tq, tk;
-    float scale[6];
-} RtJbaAttn;
-
-static bool rt_jba_attn_parse(char **a, bool bwd, RtJbaAttn *p, RtJbaError e) {
+static bool rt_jba_attn(RtState *st, char **a, bool bwd, RtJbaError e) {
     int fmt = bwd ? JBA_ATTN_MAX : JBA_DO;
-    if (!rt_jba_format(a[fmt], &p->in) || p->in == RT_JAG_DT_E5M2 ||
-        (!bwd && (!rt_jba_format(a[fmt + 1], &p->out) ||
-                  (p->out != RT_JAG_DT_BF16 && !(p->in == RT_JAG_DT_E4M3 && p->out == RT_JAG_DT_E4M3)))))
-        return rt_jba_fail(e, "ERR_DTYPE", "unsupported jagged attention format combination");
     int i = fmt + (bwd ? 1 : 2);
-    if (!rt_parse_i64(a[i], &p->h) || !rt_parse_i64(a[i + 1], &p->hkv) ||
-        !rt_parse_int(a[i + 2], &p->d) || !rt_parse_int(a[i + 3], &p->mode))
+    int d = 0;
+    int mode = 0;
+    int64_t h = 0;
+    int64_t hkv = 0;
+    float scale[6] = { 0 };
+    int64_t in_f = w4e_as_jba_fmt_id((const uint8_t *)a[fmt], (int64_t)strlen(a[fmt]));
+    int64_t out_f = bwd ? RT_JAG_DT_BF16 : w4e_as_jba_fmt_id((const uint8_t *)a[fmt + 1], (int64_t)strlen(a[fmt + 1]));
+    if (in_f < 0 || out_f < 0)
+        return rt_jba_fail(e, "ERR_DTYPE", "unsupported jagged attention format combination");
+    if (!rt_parse_i64(a[i], &h) || !rt_parse_i64(a[i + 1], &hkv) ||
+        !rt_parse_int(a[i + 2], &d) || !rt_parse_int(a[i + 3], &mode))
         return rt_jba_fail(e, "ERR_PARSE", "invalid jagged attention dimensions or mode");
-    if (rt_cuda_jag_dim_idx(p->d) < 0 || (unsigned)p->mode > 3u || p->h <= 0 || p->h > INT32_MAX ||
-        p->hkv <= 0 || p->h % p->hkv != 0)
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "require D=32/64/128, mode=0..3 and H a positive multiple of Hkv");
     for (int j = 0; j < (bwd ? 6 : 2); ++j) {
-        if (!rt_jba_scale(a[i + 4 + j], &p->scale[j]))
+        if (!rt_jba_scale(a[i + 4 + j], &scale[j]))
             return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged attention scales must be finite f32 values");
     }
-    return true;
-}
-
-static bool rt_jba_attn_slots(RtState *st, char **a, bool bwd, RtJbaAttn *p, RtJbaError e) {
-    RtSlot **s = p->slot;
-    const RtDtype in = rt_jba_storage(p->in);
-    const RtDtype dt[] = {in, in, in, DT_I32, DT_I32, rt_jba_storage(p->out), DT_F32,
-                          in, DT_F32, DT_BF16, DT_BF16, DT_BF16};
-    const bool hstu = (p->mode & 2) != 0;
-    unsigned count = bwd ? JBA_ATTN_MAX : JBA_DO;
-    for (unsigned i = 0; i < count; ++i) {
-        bool optional = bwd ? (hstu && (i == JBA_O || i == JBA_LSE || i == JBA_DELTA)) : i == JBA_LSE;
-        if (!rt_jba_slot(st, a[i], dt[i], optional, &s[i], e)) return false;
-    }
-    int64_t qw = p->h * p->d, kw = p->hkv * p->d;
-    int64_t qe = s[JBA_Q]->numel, ke = s[JBA_K]->numel;
-    int64_t offsets = s[JBA_CQ]->numel;
-    if (qe % qw || ke % kw || qe / qw > INT32_MAX || ke / kw > INT32_MAX ||
-        offsets < 1 || offsets - 1 > INT32_MAX || s[JBA_CK]->numel != offsets)
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "invalid jagged attention packed dimensions or offset counts");
-    p->batch = offsets - 1;
-    p->tq = qe / qw;
-    p->tk = ke / kw;
-    int64_t rows = qe / p->d;
-    if (!rt_jba_size(s[JBA_V], ke) || !rt_jba_size(s[JBA_O], qe) || !rt_jba_size(s[JBA_LSE], rows) ||
-        !rt_jba_size(s[JBA_DO], qe) || !rt_jba_size(s[JBA_DELTA], rows) || !rt_jba_size(s[JBA_DQ], qe) ||
-        !rt_jba_size(s[JBA_DK], ke) || !rt_jba_size(s[JBA_DV], ke))
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged attention tensor sizes do not match Q/K shapes");
-    unsigned writes = bwd ? ((1u << JBA_DQ) | (1u << JBA_DK) | (1u << JBA_DV) | (hstu ? 0u : 1u << JBA_DELTA))
-                          : ((1u << JBA_O) | (1u << JBA_LSE));
-    if (!rt_jba_grid(p->batch, p->h, 0, 64))
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged attention exceeds CUDA grid width");
-    return rt_jba_disjoint(s, count, writes, e);
-}
-
-static bool rt_jba_attn(RtState *st, char **a, bool bwd, RtJbaError e) {
-    RtJbaAttn p = {.out = RT_JAG_DT_BF16};
-    if (!rt_jba_attn_parse(a, bwd, &p, e) || !rt_jba_attn_slots(st, a, bwd, &p, e)) return false;
-    RtSlot **s = p.slot;
+    RtSlot *s[JBA_ATTN_MAX];
+    RtJbaW4eSlot desc[JBA_ATTN_MAX];
+    memset(desc, 0, sizeof(desc));
+    if (!rt_jba_pack_slots(st, a, bwd ? JBA_ATTN_MAX : JBA_DO, s, desc, e)) return false;
+    RtJbaW4eAttnReq req = { bwd ? 1 : 0, in_f, out_f, h, hkv, d, mode };
+    RtJbaW4eOut po = { 0, 0, 0, 0 };
+    int64_t prc = w4e_as_jba_plan_attn((const uint8_t *)&req, (int64_t)sizeof(req),
+                                       (const uint8_t *)desc, (int64_t)sizeof(desc),
+                                       (uint8_t *)&po, (int64_t)sizeof(po));
+    if (prc != 0) return rt_jba_plan_err(prc, po.err_slot, a, e);
     CUdeviceptr cq, ck;
     int64_t mq, mk;
     if (!rt_jba_snapshot(st, s[JBA_CQ], s[JBA_CK], &cq, &ck, e) ||
-        !rt_jba_scan(st, cq, s[JBA_CQ]->numel, p.tq, &mq, e) ||
-        !rt_jba_scan(st, ck, s[JBA_CK]->numel, p.tk, &mk, e)) return false;
-    if (!rt_jba_grid(p.batch, p.h, mq, 64) || (bwd && !rt_jba_grid(p.batch, p.hkv, mk, p.d == 128 ? 32 : 64)))
+        !rt_jba_scan(st, cq, s[JBA_CQ]->numel, po.v1, &mq, e) ||
+        !rt_jba_scan(st, ck, s[JBA_CK]->numel, po.v2, &mk, e)) return false;
+    if (!w4e_as_jba_grid_ok(po.v0, h, mq, 64) ||
+        (bwd && !w4e_as_jba_grid_ok(po.v0, hkv, mk, d == 128 ? 32 : 64)))
         return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged attention exceeds CUDA grid limits");
     RtJbaState *state = st->jba_state;
-    if (!rt_jba_load(st, state, p.out, e)) return false;
+    if (!rt_jba_load(st, state, (RtJagDtype)out_f, e)) return false;
     CUresult rc;
     if (bwd) {
-        rc = rt_cuda_jag_attn_bwd(st, &state->engine, p.in == RT_JAG_DT_E4M3, p.d,
+        rc = rt_cuda_jag_attn_bwd(st, &state->engine, in_f == RT_JAG_DT_E4M3, d,
             s[JBA_Q]->dev_ptr, s[JBA_K]->dev_ptr, s[JBA_V]->dev_ptr, rt_jba_ptr(s[JBA_O]),
             s[JBA_DO]->dev_ptr, rt_jba_ptr(s[JBA_LSE]), rt_jba_ptr(s[JBA_DELTA]), cq, ck,
-            s[JBA_DQ]->dev_ptr, s[JBA_DK]->dev_ptr, s[JBA_DV]->dev_ptr, p.batch, p.tq, p.tk, mq, mk, p.h, p.hkv,
-            p.scale[0], p.scale[1], p.scale[2], p.scale[3], p.scale[4], p.scale[5], (RtJagAttnMode)p.mode);
+            s[JBA_DQ]->dev_ptr, s[JBA_DK]->dev_ptr, s[JBA_DV]->dev_ptr, po.v0, po.v1, po.v2, mq, mk, h, hkv,
+            scale[0], scale[1], scale[2], scale[3], scale[4], scale[5], (RtJagAttnMode)mode);
     } else {
-        rc = rt_cuda_jag_attn_fwd(st, &state->engine, p.in, p.out, p.d,
+        rc = rt_cuda_jag_attn_fwd(st, &state->engine, (RtJagDtype)in_f, (RtJagDtype)out_f, d,
             s[JBA_Q]->dev_ptr, s[JBA_K]->dev_ptr, s[JBA_V]->dev_ptr, cq, ck, s[JBA_O]->dev_ptr,
-            rt_jba_ptr(s[JBA_LSE]), p.batch, p.tq, p.tk, mq, p.h, p.hkv,
-            p.scale[0], p.scale[1], (RtJagAttnMode)p.mode);
+            rt_jba_ptr(s[JBA_LSE]), po.v0, po.v1, po.v2, mq, h, hkv,
+            scale[0], scale[1], (RtJagAttnMode)mode);
     }
     return rt_jba_finish(st, rc, e);
 }
 
-static bool rt_jba_bmm_formats(RtJagDtype in, RtJagDtype out, bool trans, bool silu) {
-    if (in == RT_JAG_DT_BF16) return out == RT_JAG_DT_BF16 && !(trans && silu);
-    if (in == RT_JAG_DT_E4M3) return !silu && (out == RT_JAG_DT_BF16 || (!trans && out == RT_JAG_DT_E4M3));
-    return in == RT_JAG_DT_E5M2 && out == RT_JAG_DT_BF16 && !trans && !silu;
-}
-
 static bool rt_jba_bmm(RtState *st, char **a, RtJbaError e) {
-    RtJagDtype in, out;
-    int64_t k, n, dense_elems;
-    int trans, silu;
-    float ab, out_inv;
-    if (!rt_jba_format(a[4], &in) || !rt_jba_format(a[5], &out))
+    int64_t in_f = w4e_as_jba_fmt_id((const uint8_t *)a[4], (int64_t)strlen(a[4]));
+    int64_t out_f = w4e_as_jba_fmt_id((const uint8_t *)a[5], (int64_t)strlen(a[5]));
+    int64_t k = 0;
+    int64_t n = 0;
+    int trans = 0;
+    int silu = 0;
+    float ab = 0.0f;
+    float out_inv = 0.0f;
+    if (in_f < 0 || out_f < 0)
         return rt_jba_fail(e, "ERR_DTYPE", "invalid jagged dense BMM format");
     if (!rt_parse_i64(a[6], &k) || !rt_parse_i64(a[7], &n) ||
         !rt_parse_int(a[8], &trans) || !rt_parse_int(a[9], &silu))
         return rt_jba_fail(e, "ERR_PARSE", "invalid jagged dense BMM dimensions or flags");
-    if (k < 0 || k > INT32_MAX || n <= 0 || n > INT32_MAX || (unsigned)trans > 1u || (unsigned)silu > 1u ||
-        !rt_jba_scale(a[10], &ab) || !rt_jba_scale(a[11], &out_inv))
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "invalid jagged dense BMM dimensions, flags or scales");
-    if (!rt_jba_bmm_formats(in, out, trans, silu))
-        return rt_jba_fail(e, "ERR_DTYPE", "unsupported jagged dense BMM format/flag combination");
+    if (!rt_jba_scale(a[10], &ab) || !rt_jba_scale(a[11], &out_inv))
+        return rt_jba_fail(e, "ERR_INVALID_ARG", "invalid jagged dense BMM scales");
     RtSlot *s[4];
-    const RtDtype dt[] = {rt_jba_storage(in), rt_jba_storage(in), DT_I32, rt_jba_storage(out)};
-    for (unsigned i = 0; i < 4; ++i) {
-        if (!rt_jba_slot(st, a[i], dt[i], false, &s[i], e)) return false;
-    }
-    int64_t batch = s[2]->numel - 1, total = s[3]->numel / n;
-    if (batch < 0 || batch > INT32_MAX || total > INT32_MAX || s[3]->numel % n != 0 ||
-        __builtin_mul_overflow(batch, k * n, &dense_elems) ||
-        s[0]->numel != total * k || s[1]->numel != dense_elems)
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged dense BMM tensor sizes do not match [total,K], [B,K,N], [total,N]");
-    int64_t tiles = (n + 63) / 64;
-    if (!rt_jba_grid(batch, tiles, 0, 64))
-        return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged dense BMM exceeds CUDA grid width");
-    if (!rt_jba_disjoint(s, 4, 1u << 3, e)) return false;
+    RtJbaW4eSlot desc[4];
+    if (!rt_jba_pack_slots(st, a, 4, s, desc, e)) return false;
+    RtJbaW4eBmmReq req = { in_f, out_f, k, n, trans, silu };
+    RtJbaW4eOut po = { 0, 0, 0, 0 };
+    int64_t prc = w4e_as_jba_plan_bmm((const uint8_t *)&req, (int64_t)sizeof(req),
+                                      (const uint8_t *)desc, (int64_t)sizeof(desc),
+                                      (uint8_t *)&po, (int64_t)sizeof(po));
+    if (prc != 0) return rt_jba_plan_err(prc, po.err_slot, a, e);
     CUdeviceptr off, unused;
     int64_t max_len;
     if (!rt_jba_snapshot(st, s[2], NULL, &off, &unused, e) ||
-        !rt_jba_scan(st, off, s[2]->numel, total, &max_len, e)) return false;
-    if (!rt_jba_grid(batch, tiles, max_len, 64))
+        !rt_jba_scan(st, off, s[2]->numel, po.v1, &max_len, e)) return false;
+    if (!w4e_as_jba_grid_ok(po.v0, po.v2, max_len, 64))
         return rt_jba_fail(e, "ERR_INVALID_ARG", "jagged dense BMM exceeds CUDA grid limits");
     RtJbaState *state = st->jba_state;
-    if (!rt_jba_load(st, state, out, e)) return false;
-    CUresult rc = rt_cuda_jag_dense_bmm(st, &state->engine, in, out, trans, silu,
-        s[0]->dev_ptr, s[1]->dev_ptr, off, s[3]->dev_ptr, batch, total, max_len, k, n, ab, out_inv);
+    if (!rt_jba_load(st, state, (RtJagDtype)out_f, e)) return false;
+    CUresult rc = rt_cuda_jag_dense_bmm(st, &state->engine, (RtJagDtype)in_f, (RtJagDtype)out_f, trans, silu,
+        s[0]->dev_ptr, s[1]->dev_ptr, off, s[3]->dev_ptr, po.v0, po.v1, max_len, k, n, ab, out_inv);
     return rt_jba_finish(st, rc, e);
 }
+#endif
 
 /* Return 0 for unknown verbs, 1 for success, -1 for a protocol error. */
 static int rt_jba_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
@@ -395,8 +393,15 @@ static int rt_jba_try_dispatch(RtState *st, const char *verb, char **toks, int n
         rt_jba_fail(e, "ERR_PARSE", "wrong argument count for jagged Tensor Core operation");
         return -1;
     }
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
     if (!rt_jba_ready(st, e)) return -1;
     return (bmm ? rt_jba_bmm(st, toks + 3, e) : rt_jba_attn(st, toks + 3, bwd, e)) ? 1 : -1;
+#else
+    (void)st;
+    (void)toks;
+    rt_jba_fail(e, "ERR_UNSUPPORTED", "jagged Tensor Core operations require ALIEN_ML_HAVE_W4E_LEAVES");
+    return -1;
+#endif
 }
 
 #endif /* ALIEN_ML_RT_FFI_JAGGED_H */
