@@ -1,5 +1,7 @@
 ;;; Exact finite-domain oracles. These entrypoints run with no capabilities.
 (import cp :as cp)
+(import cp_core :as c)
+(import cp_verify :as verify)
 
 ;; Packs small literal fixtures in scope order.
 (def- packed ((xs (list i64))) -> i64-vec (i64-vec-from-list xs))
@@ -162,6 +164,113 @@
       ((cp/CpOptimal k a) (if (and (fx= k (job-oracle 0 100)) (fx= k 5) (cp/cp-verify-solution m a)) k -1))
       (_ -1))))
 
+;; True when m is a 48B pointer-free MOrd head node.
+(def- mord? ((m cp/CpModel)) -> bool (match m ((c/MOrd _ _ _) t) (_ nil)))
+
+;; R3/R4 normal-form parity: every exported observer, cp-freeze-vars, both verifier paths and the solver/builder
+;; entrypoints see m exactly as e = (mord->mbin2 m), i.e. its lossless MBin2 chain or (MErr (MDefRoot) ...) if malformed.
+(def- mord-nf? ((m cp/CpModel) (xs i64-vec)) -> bool
+  (let* ((e (c/mord->mbin2 m)) (n (c/cp-var-count e)) (v (packed (list 0 1))) (a (packed (list 1 -1)))
+         (d (packed (list 2 3))) (r (packed (list 1 1))))
+    (and (fx= (c/cp-model-st m) (c/cp-model-st e)) (fx= (c/cp-var-count m) n) (fx= (c/cp-last-var m) (c/cp-last-var e))
+         (fx= (c/cp-constraint-count m) (c/cp-constraint-count e)) (fx= (c/cpmodel-cells m) (c/cpmodel-cells e))
+         (fx= (c/cp-min-span m) (c/cp-min-span e)) (fx= (c/cp-any-bin-count m) (c/cp-any-bin-count e))
+         (fx= (c/cp-gen-count m) (c/cp-gen-count e)) (eq (c/cp-pure-alldiff? m) (c/cp-pure-alldiff? e))
+         (eq (c/cp-narrow? m) (c/cp-narrow? e)) (eq (c/cp-default-limits? m) (c/cp-default-limits? e))
+         (eq (c/cp-vhead-ok? m n) (c/cp-vhead-ok? e n)) (fx= (c/cp-model-span m) (c/cp-model-span e))
+         (fx= (c/cp-model-max-hi m) (c/cp-model-max-hi e)) (equal (c/cp-model-error m) (c/cp-model-error e))
+         (equal (c/cp-freeze-vars m) (c/cp-freeze-vars e)) (equal (c/cp-vars-list m) (c/cp-vars-list e))
+         (equal (c/cp-cons-list m) (c/cp-cons-list e))
+         (eq (cp/cp-verify-solution m xs) (cp/cp-verify-solution e xs))
+         (eq (verify/cp-verify-solution-n m xs (len xs)) (verify/cp-verify-solution-n e xs (len xs)))
+         (equal (cp/cp-solve m) (cp/cp-solve e)) (equal (cp/cp-minimize m 1) (cp/cp-minimize e 1))
+         (equal (cp/cp-minimize m n) (cp/cp-minimize e n))
+         (equal (cp/cp-int-var m 0 3) (cp/cp-int-var e 0 3)) (equal (cp/cp-add-alldiff m v) (cp/cp-add-alldiff e v))
+         (equal (cp/cp-add-distance-neq m 0 1 -1) (cp/cp-add-distance-neq e 0 1 -1))
+         (equal (c/mord->mbin2 (cp/cp-add-linear-le m v a -2)) (cp/cp-add-linear-le e v a -2))
+         (equal (c/mord->mbin2 (cp/cp-add-cumulative m v d r 1)) (cp/cp-add-cumulative e v d r 1)))))
+
+;; Flips each payload bit of seed s (61-bit ub, p0, w1), requiring normal-form parity of every valid or malformed variant.
+(def- mord-flips-ok? ((s cp/CpModel) (ws (vec i64-vec)) (b i64)) -> bool
+  (or (fx= b 192)
+    (match s
+      ((c/MOrd ub p0 w1)
+       (let* ((bit (fxshl 1 (fxand b 63))) (k (fxshr b 6))
+              (f (c/MOrd (if (fx= k 0) (fxxor ub bit) ub) (if (fx= k 1) (fxxor p0 bit) p0) (if (fx= k 2) (fxxor w1 bit) w1))))
+         (and (mord-nf? f (at ws (fxand b 3))) (mord-flips-ok? s ws (fx+ b 1)))))
+      (_ nil))))
+
+;; Uniform [0, h] prefix plus [0, h - 1]: promotes to MOrd (and stays narrow) exactly when h <= 59 (lo = 0).
+(def- mord-hi-ok? ((h i64)) -> bool
+  (let ((m (cp/cp-add-cumulative (cp/cp-int-var (cp/cp-int-var (empty-model) 0 h) 0 (fx- h 1))
+             (packed (list 0 1)) (packed (list 2 2)) (packed (list 1 1)) 1)))
+    (and (eq (mord? m) (fx<= h 59)) (eq (c/cp-narrow? m) (fx<= h 59))
+         (match (cp/cp-minimize m 0) ((cp/CpOptimal v xs) (and (fx= v 0) (fx= (at xs 1) 2))) (_ nil))
+         (mord-nf? m (packed (list 0 h))) (mord-nf? m (packed (list (fx- h 1) 0))))))
+
+;; Forged MVar2(MVarU) prefix (hi0, hi1, cached max-hi) promotes to MOrd only when all three are <= 59.
+(def- mord-promote? ((hi0 i64) (hi1 i64) (mhi i64)) -> bool
+  (mord? (cp/cp-add-cumulative (c/MVar2 (c/MVarU (fxor 16384 (fxshl hi0 7))) (fxor 536870912 (fxor (fxshl mhi 21) (fxshl hi1 7))))
+           (packed (list 0 1)) (packed (list 2 2)) (packed (list 1 1)) 1)))
+
+;; Lane i (of 7 lanes = 30) set to v: mord-hdr-ok? and the pk8 verifier accept exactly v <= 59, readers match normal form.
+(def- mord-lane-ok? ((i i64) (v i64)) -> bool
+  (or (fx= i 7)
+    (let* ((ub (fxxor 8477364004462110 (fxshl (fxxor 30 v) (fxshl i 3))))
+           (p0 (fxor (fxmod (fx+ i 1) 7) (fxshl (fxmod (fx+ i 2) 7) 3))) (w1 123214021787648) (f (c/MOrd ub p0 w1)))
+      (and (eq (c/mord-hdr-ok? ub p0 w1) (fx<= v 59))
+           (fx= (verify/cp-verify-model-pk8 f (fxshl v (fxshl i 3)) 458759) (if (fx<= v 59) 1 0))
+           (mord-nf? f (put (i64-vec-make 7 0) i v))
+           (if (fx= v 64) (mord-lane-ok? (fx+ i 1) 56) (mord-lane-ok? i (fx+ v 1)))))))
+
+;; Posts one capacity-1 two-task disjunctive on (x, y) with durations (dx, dy).
+(def- cum ((m cp/CpModel) (x i64) (y i64) (dx i64) (dy i64)) -> cp/CpModel
+  (cp/cp-add-cumulative m (packed (list x y)) (packed (list dx dy)) (packed (list 1 1)) 1))
+
+;; Round 3/4/5 MOrd pins (GPT M1/M2, Opus M1/L1/L2, Neon M1/L1): hi <= 59 parity, malformed-MOrd normal form, verifier
+;; exact parity and solver parity. Gates main, so the exact-oracle SHA-256 and the Node WASI exit cover every mode.
+(def mord-r3-pins-ok () -> bool
+  (let* ((job (job-shop)) (v (packed (list 0 1))) (a (packed (list 1 -1))) (r (packed (list 1 1)))
+         (m5 (cum (cp/cp-int-var (vars (empty-model) 4 0 6) 0 10) 0 3 3 2))
+         (pc (cum (cum (cp/cp-int-var (vars (empty-model) 2 0 14) 0 11) 0 1 1 7) 1 0 5 3))
+         (pd (precede (precede (precede (cum (cp/cp-int-var (vars (empty-model) 5 0 19) 0 24) 4 0 4 2) 1 4 0) 5 1 2) 5 2 0))
+         (lin-err "invalid linear constraint, arithmetic range or constraint limit")
+         (lo (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var (empty-model) 0 59) 0 59) 0 1))
+         (s2 (precede (precede (precede (precede (precede
+               (cp/cp-add-cumulative lo (packed (list 0 2)) r r 1) 2 0 1) 0 1 57) 2 1 58) 2 0 0) 2 1 1))
+         (h59 (cp/cp-add-cumulative (cp/cp-int-var (cp/cp-int-var (empty-model) 0 59) 0 58) v (packed (list 2 2)) r 1)))
+    (and (mord? job) (mord? s2) (mord? h59)
+         ;; Neon pin 1 (MOrd boundary edges): hi 56..63, guards, 7 lanes x 56..64, off 63/64, durations 63/64.
+         (mord-hi-ok? 56) (mord-hi-ok? 57) (mord-hi-ok? 58) (mord-hi-ok? 59)
+         (mord-hi-ok? 60) (mord-hi-ok? 61) (mord-hi-ok? 62) (mord-hi-ok? 63)
+         (mord-promote? 59 58 59) (not (mord-promote? 60 58 58)) (not (mord-promote? 58 60 58))
+         (not (mord-promote? 58 58 60)) (mord-lane-ok? 0 56)
+         (mord? (cp/cp-add-linear-le h59 v a -63)) (not (mord? (cp/cp-add-linear-le h59 v a -64)))
+         (mord? (cp/cp-add-cumulative h59 v (packed (list 63 63)) r 1))
+         (not (mord? (cp/cp-add-cumulative h59 v (packed (list 64 1)) r 1)))
+         ;; Neon pins 2 and 3 (verifier and solver parity) on every single-bit variant of three seeds.
+         (match (cp/cp-minimize job 4) ((cp/CpOptimal k _) (fx= k 5)) (_ nil))
+         (match (cp/cp-minimize s2 1) ((cp/CpOptimal k _) (fx= k 58)) (_ nil))
+         (mord-flips-ok? job (vec (packed (list 0 3 0 3 5)) (packed (list 0 3 0 3 60))
+                               (packed (list 0 3 0 3 64)) (packed (list -1 3 0 3 5))) 0)
+         (mord-flips-ok? s2 (vec (packed (list 1 58 0)) (packed (list 1 60 0)) (packed (list 1 64 0))
+                              (packed (list -1 58 0))) 0)
+         (mord-flips-ok? h59 (vec (packed (list 0 59)) (packed (list 0 60)) (packed (list 2 0))
+                               (packed (list 0 -1))) 0)
+         ;; Opus R4 M1 pins A-D: disj-branch2-rest ea[obj] >= bv1 and v3 <= lb cuts (MBin2), nd==2 slot order and
+         ;; p0-bad-topo? (MOrd) exact witnesses.
+         (equal (cp/cp-minimize (cum (cum (vars (empty-model) 3 0 5) 2 1 4 3) 0 1 1 3) 1)
+                (cp/CpOptimal 0 (packed (list 3 0 3))))
+         (equal (cp/cp-minimize (cum (cum (vars (empty-model) 4 0 58) 3 2 1 7) 1 2 4 1) 2)
+                (cp/CpOptimal 0 (packed (list 0 1 0 7))))
+         (mord? pc) (equal (cp/cp-minimize pc 2) (cp/CpOptimal 0 (packed (list 7 0 0))))
+         (mord? pd) (equal (cp/cp-minimize pd 1) (cp/CpOptimal 2 (packed (list 0 2 0 0 2 0))))
+         ;; Opus R4 M1 pin E (MOrd lin-le v0, v1 < nv) and L1 pins: arc y = 2 >= nv = 2, nd = 3 header, exact vhead count.
+         (mord? m5) (equal (c/cp-model-error (precede m5 0 5 1)) lin-err)
+         (equal (c/cp-model-error (precede m5 6 0 1)) lin-err)
+         (not (c/mord-ok? 1285 144 (fxshl 513 36))) (not (c/mord-hdr-ok? 1285 0 (fxor 8328 (fxshl 560 36))))
+         (c/cp-vhead-ok? m5 5) (not (c/cp-vhead-ok? m5 6)))))
+
 ;; Asymmetric travel matrix, indexed by source and destination.
 (def- distances () -> i64-vec (packed (list 0 4 9 6 3 0 5 8 7 2 0 4 6 3 5 0)))
 
@@ -295,6 +404,8 @@
       ((fx< magic 0) "CP_FAIL magic square")
       ((not (color-test)) "CP_FAIL Petersen")
       ((or (fx< job 0) (fx< route 0)) (cat "CP_FAIL optimization " (str job) " " (str route)))
+      ;; Raises (so Node WASI exits non-zero too) on the MOrd pins, reusing the optimization literal (zero new .data).
+      ((not (mord-r3-pins-ok)) (error "CP_FAIL optimization "))
       ((not (random-cases 100 1)) "CP_FAIL randomized Element/Table")
       (t (cat "CP_EXACT_OK queens=1,0,0,2,10,4,40,92,352,724,2680 first=" (str q50) "," (str q100)
            " sudoku=" (str s1) "," (str s2) " send=9567+1085=10652 magic=8," (str magic)
