@@ -2720,3 +2720,168 @@
                       (if (mapp bi)
                         (xa-air-opt-rebuild-fn-bi fn (car (xa-air-opt-dce-with-rpo blks2 bi nil)) bi)
                         (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn fn blks2))))))))))))))
+
+;; R3 window-guard dominator-subtree bucket queries (moved from `src/xa_air_opt_loop_vec_f32.aln` for the 3,000-LOC cap).
+;; Lower-bound binary search for first index in `tbv` with `tb >= t0`.
+(def- xa-air-r3wg-lb ((tbv i64-vec) (lo i64) (hi i64) (t0 i64)) -> i64
+  (if (fx>= lo hi) lo
+    (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+      (if (fx< (i64-vec-ref tbv mid) t0) (xa-air-r3wg-lb tbv (fx+ mid 1) hi t0) (xa-air-r3wg-lb tbv lo mid t0)))))
+;; Iterative bottom-up segment-tree range `(min . max)` over `[l, r)` in O(log n).
+(def- xa-air-r3wg-seg-q ((mnv i64-vec) (mxv i64-vec) (l i64) (r i64) (kmin i64) (kmax i64))
+  (if (fx>= l r) (cons kmin kmax)
+    (let* ((lo-odd (not (fx= (fxand l 1) 0)))
+           (mn1 (if lo-odd (let ((v (i64-vec-ref mnv l))) (if (fx< v kmin) v kmin)) kmin))
+           (mx1 (if lo-odd (let ((v (i64-vec-ref mxv l))) (if (fx> v kmax) v kmax)) kmax))
+           (l1 (if lo-odd (fx+ l 1) l))
+           (hi-odd (not (fx= (fxand r 1) 0)))
+           (r1 (if hi-odd (fx- r 1) r))
+           (mn2 (if hi-odd (let ((v (i64-vec-ref mnv r1))) (if (fx< v mn1) v mn1)) mn1))
+           (mx2 (if hi-odd (let ((v (i64-vec-ref mxv r1))) (if (fx> v mx1) v mx1)) mx1)))
+      (xa-air-r3wg-seg-q mnv mxv (fxshr l1 1) (fxshr r1 1) mn2 mx2))))
+;; O(log S) existence check: true when bucket `bkt` has at least one site in dominator subtree `[t0, t1]`.
+(def xa-air-r3wg-has-u-p (bkt (t0 i64) (t1 i64))
+  (let* ((tbv (nth 0 bkt)) (n (nth 3 bkt)) (lo (xa-air-r3wg-lb tbv 0 n t0)))
+    (and (fx< lo n) (fx<= (i64-vec-ref tbv lo) t1))))
+;; Query `(list cnt kmin kmax)` of all `(base, lk)` sites in dominator subtree `[t0, t1]` in O(log S) worst-case.
+(def xa-air-r3wg-query-u (bkt (t0 i64) (t1 i64))
+  (let* ((tbv (nth 0 bkt)) (n (nth 3 bkt)) (lo (xa-air-r3wg-lb tbv 0 n t0)) (hi (xa-air-r3wg-lb tbv lo n (fx+ t1 1))) (cnt (fx- hi lo)))
+    (if (fx<= cnt 0) (list 0 0 0)
+      (let* ((mnv (nth 1 bkt)) (mxv (nth 2 bkt)) (l0 (fx+ n lo))
+             (mm (xa-air-r3wg-seg-q mnv mxv l0 (fx+ n hi) (i64-vec-ref mnv l0) (i64-vec-ref mxv l0))))
+        (list cnt (car mm) (cdr mm))))))
+
+;; Record `(cons min-tin max-tin)` per referenced SSA variable into single `!map` `um` across `(ops . wl)`.
+(def- xa-air-r3wg-usp-ops (ops wl (tb i64) (um !map)) -> !map
+  (cond
+    ((null ops) (if (null wl) um (xa-air-r3wg-usp-ops (car wl) (cdr wl) tb um)))
+    (t (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+         (cond
+           ((eq tg 'var)
+            (let* ((v (xa-air-v-op-arg1 a)) (p (get um v))
+                   ((um1 !map) (cond ((null p) (put um v (cons tb tb)))
+                                     ((fx< tb (car p)) (put um v (cons tb (cdr p))))
+                                     ((fx> tb (cdr p)) (put um v (cons (car p) tb)))
+                                     (t um))))
+              (xa-air-r3wg-usp-ops (cdr ops) wl tb um1)))
+           ((eq tg 'blk-ref) (xa-air-r3wg-usp-ops (xa-air-v-op-arg2 a) (cons (cdr ops) wl) tb um))
+           ((eq tg 'sw-arm) (xa-air-r3wg-usp-ops (list (nth 2 a)) (cons (cdr ops) wl) tb um))
+           (t (xa-air-r3wg-usp-ops (cdr ops) wl tb um)))))))
+;; Walk all blocks collecting `!map` `um` (`var -> (min-tin . max-tin)`) of SSA variable use preorder spans in O(B+I).
+(def- xa-air-r3wg-usp-blks ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (tb i64) (tin i64-vec) (um !map)) -> !map
+  (cond
+    ((fx< i ni)
+     (xa-air-r3wg-usp-blks blocks b nb iv (fx+ i 1) ni tb tin (xa-air-r3wg-usp-ops (xa-air-inst-args (vec-ref iv i)) nil tb um)))
+    ((fx>= b nb) um)
+    (t (let* ((blk (vec-ref blocks b)) (t1 (i64-vec-ref tin b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+              ((um1 !map) (if (or (fx< t1 0) (null tm)) um (xa-air-r3wg-usp-ops (xa-air-term-args tm) nil t1 um))))
+         (xa-air-r3wg-usp-blks blocks (fx+ b 1) nb (if (fx< t1 0) (vec) is) 0 (if (fx< t1 0) 0 (vec-len is)) t1 tin um1)))))
+;; Fold min/max use `tin` across a param/dst list `ds` into `(cons lo hi)`.
+(def- xa-air-r3wg-ds-span (ds um (lo i64) (hi i64))
+  (if (null ds) (cons lo hi)
+    (let ((p (get um (xa-air-v-dst-name (car ds)))))
+      (if (null p) (xa-air-r3wg-ds-span (cdr ds) um lo hi)
+        (let ((u0 (car p)) (u1 (cdr p)))
+          (xa-air-r3wg-ds-span (cdr ds) um (if (fx< u0 lo) u0 lo) (if (fx> u1 hi) u1 hi)))))))
+;; Fold min/max use `tin` across instruction defs `iv[i..ni)` into `(cons lo hi)`.
+(def- xa-air-r3wg-iv-span ((iv vec) (i i64) (ni i64) um (lo i64) (hi i64))
+  (if (fx>= i ni) (cons lo hi)
+    (let ((r (xa-air-r3wg-ds-span (xa-air-inst-dsts (vec-ref iv i)) um lo hi)))
+      (xa-air-r3wg-iv-span iv (fx+ i 1) ni um (car r) (cdr r)))))
+;; Fold bottom-up child `(slo, shi)` spans across `cs`.
+(def- xa-air-r3wg-cs-span (cs (slo i64-vec) (shi i64-vec) (lo i64) (hi i64))
+  (if (null cs) (cons lo hi)
+    (let* ((c (car cs)) (cl (i64-vec-ref slo c)) (ch (i64-vec-ref shi c)))
+      (xa-air-r3wg-cs-span (cdr cs) slo shi (if (fx< cl lo) cl lo) (if (fx> ch hi) ch hi)))))
+;; Compute bottom-up dominator-subtree escape bounds `(cons slo shi)` in O(B+I) over `rev-ord` (folding `cs` inline).
+(def- xa-air-r3wg-sub-esc-lp (rev-ord cs (cb i64) (clo i64) (chi i64) (blocks vec) dch-m um (nb i64) (slo !i64-vec) (shi !i64-vec))
+  (cond
+    ((pairp cs)
+     (let* ((c (car cs)) (cl (i64-vec-ref slo c)) (ch (i64-vec-ref shi c)))
+       (xa-air-r3wg-sub-esc-lp rev-ord (cdr cs) cb (if (fx< cl clo) cl clo) (if (fx> ch chi) ch chi) blocks dch-m um nb slo shi)))
+    ((fx>= cb 0)
+     (xa-air-r3wg-sub-esc-lp rev-ord nil -1 nb -1 blocks dch-m um nb (i64-vec-set slo cb clo) (i64-vec-set shi cb chi)))
+    ((null rev-ord) (cons slo shi))
+    (t (let* ((b (car rev-ord)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+              (r0 (xa-air-r3wg-ds-span (xa-air-blk-params blk) um nb -1))
+              (r1 (xa-air-r3wg-iv-span iv 0 (vec-len iv) um (car r0) (cdr r0))))
+         (xa-air-r3wg-sub-esc-lp (cdr rev-ord) (xa-air-opt-dp-preds-at dch-m b) b (car r1) (cdr r1) blocks dch-m um nb slo shi)))))
+;; Build `(list um slo shi)` for O(deg(b0)+|iv0|) escape checks in `xa-air-r3wg-pick`.
+(def xa-air-r3wg-build-esc (rev-ord (blocks vec) (nb i64) dch-m (tin i64-vec))
+  (let ((um (xa-air-r3wg-usp-blks blocks 0 nb (vec) 0 0 0 tin (map))))
+    (if (xa-dense-alloc-ok-p nb)
+      (let ((ss (xa-air-r3wg-sub-esc-lp rev-ord nil -1 nb -1 blocks dch-m um nb (i64-vec-make nb nb) (i64-vec-make nb -1))))
+        (list um (car ss) (cdr ss)))
+      (let ((ss (xa-air-r3wg-sub-esc-lp-m rev-ord nil -1 nb -1 blocks dch-m um nb (map) (map))))
+        (list um (xa-dense-m2iv (car ss) nb nb) (xa-dense-m2iv (cdr ss) nb -1))))))
+;; `!map` twin of `xa-air-r3wg-sub-esc-lp` (missing child spans read as the dense fills `nb` / -1).
+(def- xa-air-r3wg-sub-esc-lp-m (rev-ord cs (cb i64) (clo i64) (chi i64) (blocks vec) dch-m um (nb i64) (slo !map) (shi !map))
+  (cond
+    ((pairp cs)
+     (let* ((c (car cs)) (cl0 (get slo c)) (ch0 (get shi c)) (cl (if (null cl0) nb cl0)) (ch (if (null ch0) -1 ch0)))
+       (xa-air-r3wg-sub-esc-lp-m rev-ord (cdr cs) cb (if (fx< cl clo) cl clo) (if (fx> ch chi) ch chi) blocks dch-m um nb slo shi)))
+    ((fx>= cb 0) (xa-air-r3wg-sub-esc-lp-m rev-ord nil -1 nb -1 blocks dch-m um nb (put slo cb clo) (put shi cb chi)))
+    ((null rev-ord) (cons slo shi))
+    (t (let* ((b (car rev-ord)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+              (r0 (xa-air-r3wg-ds-span (xa-air-blk-params blk) um nb -1))
+              (r1 (xa-air-r3wg-iv-span iv 0 (vec-len iv) um (car r0) (cdr r0))))
+         (xa-air-r3wg-sub-esc-lp-m (cdr rev-ord) (xa-air-opt-dp-preds-at dch-m b) b (car r1) (cdr r1) blocks dch-m um nb slo shi)))))
+;; O(deg(b0)+|iv0|-sp) exact check that no SSA def in `b0[sp..)` or any strict dom-descendant escapes `[t0, t1]`.
+(def xa-air-r3wg-no-esc-fast ((b0 i64) (sp i64) (iv0 vec) dch-m esc (t0 i64) (t1 i64)) -> bool
+  (let* ((r0 (xa-air-r3wg-cs-span (xa-air-opt-dp-preds-at dch-m b0) (nth 1 esc) (nth 2 esc) t0 t1))
+         (r1 (if (and (fx>= (car r0) t0) (fx<= (cdr r0) t1)) (xa-air-r3wg-iv-span iv0 sp (vec-len iv0) (nth 0 esc) t0 t1) r0)))
+    (and (fx>= (car r1) t0) (fx<= (cdr r1) t1))))
+;; True when any param/dst in `ds` appears in `frefs`.
+(def- xa-air-r3wg-ds-fref-p (ds frefs) -> bool
+  (and (pairp ds) (or (has frefs (xa-air-v-dst-name (car ds))) (xa-air-r3wg-ds-fref-p (cdr ds) frefs))))
+;; True when any instruction def in `iv[i..ni)` appears in `frefs`.
+(def- xa-air-r3wg-iv-fref-p ((iv vec) (i i64) (ni i64) frefs) -> bool
+  (and (fx< i ni) (or (xa-air-r3wg-ds-fref-p (xa-air-inst-dsts (vec-ref iv i)) frefs) (xa-air-r3wg-iv-fref-p iv (fx+ i 1) ni frefs))))
+;; True when any direct dom-child in `cs` has `sfr[c] != 0`.
+(def- xa-air-r3wg-cs-fref-p (cs (sfr i64-vec)) -> bool
+  (and (pairp cs) (or (not (fx= (i64-vec-ref sfr (car cs)) 0)) (xa-air-r3wg-cs-fref-p (cdr cs) sfr))))
+;; Build bottom-up `!i64-vec` `sfr[b] = 1` iff any def in `b`'s dominator subtree appears in `frefs` (folding `cs` inline).
+(def- xa-air-r3wg-sub-fref-lp (rev-ord cs (cb i64) hit (blocks vec) dch-m frefs (sfr !i64-vec)) -> !i64-vec
+  (cond
+    ((pairp cs)
+     (let ((h1 (or hit (not (fx= (i64-vec-ref sfr (car cs)) 0)))))
+       (xa-air-r3wg-sub-fref-lp rev-ord (if h1 nil (cdr cs)) cb h1 blocks dch-m frefs sfr)))
+    ((fx>= cb 0)
+     (xa-air-r3wg-sub-fref-lp rev-ord nil -1 nil blocks dch-m frefs (if hit (i64-vec-set sfr cb 1) sfr)))
+    ((null rev-ord) sfr)
+    (t (let* ((b (car rev-ord)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+              (h0 (or (xa-air-r3wg-ds-fref-p (xa-air-blk-params blk) frefs) (xa-air-r3wg-iv-fref-p iv 0 (vec-len iv) frefs))))
+         (xa-air-r3wg-sub-fref-lp (cdr rev-ord) (if h0 nil (xa-air-opt-dp-preds-at dch-m b)) b h0 blocks dch-m frefs sfr)))))
+;; Entry wrapper returning `(cons frefs sfr)` for O(deg(b0)+|iv0|-sp) fact-ref checks.
+(def xa-air-r3wg-build-fref (fn rev-ord (blocks vec) (nb i64) dch-m)
+  (let ((fr (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map)))))
+    (cons fr (if (xa-dense-alloc-ok-p nb)
+               (xa-air-r3wg-sub-fref-lp rev-ord nil -1 nil blocks dch-m fr (i64-vec-make nb 0))
+               (xa-dense-m2iv (xa-air-r3wg-sub-fref-lp-m rev-ord nil -1 nil blocks dch-m fr (map)) nb 0)))))
+;; `!map` twin of `xa-air-r3wg-sub-fref-lp` (missing entries read as 0).
+(def- xa-air-r3wg-sub-fref-lp-m (rev-ord cs (cb i64) hit (blocks vec) dch-m frefs (sfr !map)) -> !map
+  (cond
+    ((pairp cs)
+     (let ((h1 (or hit (has sfr (car cs)))))
+       (xa-air-r3wg-sub-fref-lp-m rev-ord (if h1 nil (cdr cs)) cb h1 blocks dch-m frefs sfr)))
+    ((fx>= cb 0) (xa-air-r3wg-sub-fref-lp-m rev-ord nil -1 nil blocks dch-m frefs (if hit (put sfr cb 1) sfr)))
+    ((null rev-ord) sfr)
+    (t (let* ((b (car rev-ord)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+              (h0 (or (xa-air-r3wg-ds-fref-p (xa-air-blk-params blk) frefs) (xa-air-r3wg-iv-fref-p iv 0 (vec-len iv) frefs))))
+         (xa-air-r3wg-sub-fref-lp-m (cdr rev-ord) (if h0 nil (xa-air-opt-dp-preds-at dch-m b)) b h0 blocks dch-m frefs sfr)))))
+;; True when no def in `b0[sp..)` or any strict dom-descendant of `b0` is referenced in `frefs`.
+(def xa-air-r3wg-fref-ok-fast ((b0 i64) (sp i64) (iv0 vec) dch-m frp) -> bool
+  (and (not (xa-air-r3wg-cs-fref-p (xa-air-opt-dp-preds-at dch-m b0) (cdr frp))) (not (xa-air-r3wg-iv-fref-p iv0 sp (vec-len iv0) (car frp)))))
+
+;; Zero-alloc `O(nb)` pre-gate for `xa-air-opt-l-norm-idx-fn`: true iff some block has a single `"i64"` block param.
+(def xa-air-ni-has-1i64-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb)
+       (or (let ((ps (xa-air-blk-params (vec-ref blocks b))))
+             (and (pairp ps) (null (cdr ps)) (equal (str (xa-air-v-param-type (car ps))) "i64")))
+           (xa-air-ni-has-1i64-p blocks (fx+ b 1) nb))))
+
+;; Exact edge-aware contracted-forest work ceiling `8*|V| + 8*|E| + acc` (`>=` worst-case `6*|E| + 2*|V|` pushes+pops on any CFG).
+(def xa-air-r3mb-edge-budget (rpo preds-m (acc i64)) -> i64
+  (if (null rpo) acc
+    (xa-air-r3mb-edge-budget (cdr rpo) preds-m
+      (fx+ acc (fx+ 8 (fx* 8 (xa-list-len (get preds-m (car rpo)))))))))

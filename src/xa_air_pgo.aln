@@ -1091,6 +1091,13 @@
         (if (and (numberp p) (fx>= p 0) (fx< p nb) (not (fx= p k)))
           (vec-set kids p (cons k (vec-ref kids p)))
           kids)))))
+;; `!map` twin of `xa-air-lvb-dom-kids` (identical ascending child lists) for `nb` above the mutable flat-table cap.
+(def- xa-air-lvb-dom-kids-m (idom (k i64) (nb i64) (kids !map)) -> !map
+  (if (fx<= k 0)
+    kids
+    (let ((p (xa-air-v-idom-raw idom k)))
+      (xa-air-lvb-dom-kids-m idom (fx- k 1) nb
+        (if (and (numberp p) (fx>= p 0) (fx< p nb) (not (fx= p k))) (put kids p (cons k (get kids p))) kids)))))
 
 ;; True when `ps` contains at least one predecessor dominated by loop header `h` (live back-edge).
 (def- xa-air-lvb-has-back-p (ps (h i64) euler) -> bool
@@ -1952,14 +1959,14 @@
     (let ((rr (xa-air-lvb-dsu-rep (car bs) owner)))
       (if (has seen (car rr)) (cons t (cdr rr)) (xa-air-lvb-any-in-cbody (cdr bs) seen (cdr rr))))))
 
-;; Collect eligible `lv-bce-fh` headers `blks[b..nb)` keyed by Euler `tin` in `by-tin`.
-(def- xa-air-lvb-collect-hdrs ((blks vec) (b i64) (nb i64) tin by-tin)
+;; Collect eligible `lv-bce-fh` headers `blks[b..nb)` keyed by Euler `tin` (dense or `!map` timestamps) in `by-tin`.
+(def xa-air-lvb-collect-hdrs ((blks vec) (b i64) (nb i64) tin by-tin)
   (if (fx>= b nb)
     by-tin
     (let* ((at (xa-air-blk-attrs (vec-ref blks b)))
            (elig (and (xa-air-v-has-attr-p at "lv-bce-fh") (xa-air-v-has-attr-p at "loop-header")
                       (not (xa-air-v-has-attr-p at "handler")) (not (xa-air-v-has-attr-p at "cold"))))
-           (t0 (if elig (i64-vec-ref tin b) -1)))
+           (t0 (if elig (xa-dense-i64-at tin b -1) -1)))
       (xa-air-lvb-collect-hdrs blks (fx+ b 1) nb tin (if (fx>= t0 0) (put by-tin t0 b) by-tin)))))
 
 ;; Emit headers from `by-tin` in descending `tin` (innermost-to-outermost dominator order) in O(nb).
@@ -1983,7 +1990,8 @@
       (let* ((bi (xa-air-fn-blkidx fn))
              (pri (xa-air-opt-blks-pri-iv blks bi)) (preds (nth 0 pri)) (idom (nth 2 pri))
              (euler (xa-air-v-dom-euler idom nb))
-             (dkids (xa-air-lvb-dom-kids idom (fx- nb 1) nb (xa-air-mk-vec-fill nb nil)))
+             (dkids (if (xa-dense-alloc-ok-p nb) (xa-air-lvb-dom-kids idom (fx- nb 1) nb (xa-air-mk-vec-fill nb nil))
+                      (xa-dense-m2v (xa-air-lvb-dom-kids-m idom (fx- nb 1) nb (map)) nb)))
              (it-m (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
              (uses (xa-air-opt-count-uses-blks blks 0 nb (map)))
              (ep-m (xa-air-fp-ep-pvecs (xa-air-blk-params (vec-ref blks 0)) (map)))

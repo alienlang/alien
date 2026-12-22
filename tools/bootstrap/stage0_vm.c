@@ -3526,7 +3526,7 @@ typedef enum {
     B_FUNCALL, B_APPLY, B_FORCE, B_FUTUREP, B_PMAP, B_PMAP_VEC, B_PFOLD,
     B_READ_FILE, B_MMAP_FILE, B_WRITE_FILE, B_READ_LINE, B_CLI_ARGS,
     B_FORMAT_SEXP, B_FORMAT_PROGRAM, B_PRINT, B_PRINT_ERR, B_XA_TRY, B_XA_JIT_SANDBOX, B_ERROR,
-    B_LEN, B_AT, B_PUT, B_STR, B_SYM, B_INT, B_MAP_MERGE, B_MAP_FOLD,
+    B_LEN, B_AT, B_PUT, B_STR, B_SYM, B_INT, B_MAP_MERGE, B_MAP_FOLD, B_STAGE0_P,
     B_COUNT
 } BuiltinId;
 
@@ -8438,6 +8438,9 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         }
         Val res = vm->roots[rsave]; vm->root_top = rsave; return res;
     }
+    case B_STAGE0_P:
+        if (argc != 0) vm_errorf(vm, "xa-stage0-p expects 0 args");
+        return T;
     case B_FORMAT_SEXP:
         if (argc != 1) vm_errorf(vm, "format-sexp expects 1 arg");
         return format_sexp_val(vm, a[0]);
@@ -10425,6 +10428,7 @@ static void vm_init(VM *vm, bool gc_stress) {
      * bytecode-step fuel so it returns a 2-element result; only native enforces the macro CPU pool). */
     vm->nbuiltins = (uint16_t)B_COUNT;
     vm->builtin_names = xcalloc(B_COUNT, sizeof(const char *));
+    vm->builtin_names[B_STAGE0_P] = "xa-stage0-p";
     static const struct { const char *name; BuiltinId bid; } k_builtins[] = {
         {"cons", B_CONS}, {"car", B_CAR}, {"cdr", B_CDR}, {"cadr", B_CADR}, {"cddr", B_CDDR},
         {"caar", B_CAAR}, {"cdar", B_CDAR}, {"list", B_LIST}, {"null", B_NULL}, {"not", B_NOT},
@@ -11418,22 +11422,20 @@ static Val s0_register_defmacro(VM *vm, Val form) {
     return make_sym(m_sym);
 }
 
+/* Reserved hook form: true iff top-level `f` is exactly the 4-element `(def xa-stage0-p () nil)` (any program; other defs keep theirs). */
+static bool s0_stage0_stub_p(VM *vm, Val f) {
+    Val p[4]; for (int i = 0; i < 4; i++) { if (!is_pair(f)) return false; p[i] = as_pair(f)->car; f = as_pair(f)->cdr; }
+    return is_nil(f) && is_nil(p[2]) && is_nil(p[3]) && p[0] == make_sym(vm->sp_syms.sym_def) && p[1] == make_sym(intern_sym(vm, "xa-stage0-p"));
+}
 static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
     SpecialSyms *ss = &vm->sp_syms;
     Val forms = parse_lisp(vm, src, len);
     size_t rsave = vm->root_top;
     root_push(vm, forms);
-    if (!is_nil(forms)) {
-        s0_max_mg(vm, forms);
-    }
-
-    size_t todo_slot = vm->root_top;
-    root_push(vm, forms);
-    size_t last_slot = vm->root_top;
-    root_push(vm, VAL_NIL);
-
-    Val todo = forms;
-    Val last = VAL_NIL;
+    if (!is_nil(forms)) s0_max_mg(vm, forms);
+    size_t todo_slot = vm->root_top; root_push(vm, forms);
+    size_t last_slot = vm->root_top; root_push(vm, VAL_NIL);
+    Val todo = forms, last = VAL_NIL;
     uint64_t top_expansions = 0;
     while (is_pair(todo)) {
         Val form = as_pair(todo)->car;
@@ -11453,9 +11455,7 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
             if (fhid == ss->sym_type && vm->globals[fhid] == VAL_UNDEF &&
                 !(vm->nmacros > 0 && s0_find_macro(vm, fhid))) {
                 s0_validate_type_decl(vm, as_pair(form)->cdr);
-                last = VAL_NIL;
-                vm->roots[last_slot] = last;
-                continue;
+                last = VAL_NIL; vm->roots[last_slot] = last; continue;
             }
             /* A Wave-T9C trait declares only signatures: like `type`, it never reaches macro expansion, so a user
                macro named after one of its methods cannot run inside the declaration. `impl` method bodies are
@@ -11463,16 +11463,12 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
             if (fhid == ss->sym_trait && vm->globals[fhid] == VAL_UNDEF &&
                 !(vm->nmacros > 0 && s0_find_macro(vm, fhid))) {
                 s0_validate_trait_decl(vm, as_pair(form)->cdr);
-                last = VAL_NIL;
-                vm->roots[last_slot] = last;
-                continue;
+                last = VAL_NIL; vm->roots[last_slot] = last; continue;
             }
             if (fhid == ss->sym_progn) {
                 Val sc = as_pair(form)->cdr;
                 if (is_nil(sc)) {
-                    last = VAL_NIL;
-                    vm->roots[last_slot] = last;
-                    continue;
+                    last = VAL_NIL; vm->roots[last_slot] = last; continue;
                 }
                 size_t sub_start = vm->root_top;
                 while (is_pair(sc)) {
@@ -11519,11 +11515,12 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
             }
         }
 
+        bool s0stub = s0_stage0_stub_p(vm, form); /* decided before expansion/eval: a macro-made `form` is unrooted there */
         Val exp = (vm->nmacros > 0) ? s0_expand_expr(vm, form, 0) : form;
         last = vm_eval_top(vm, exp);
+        if (s0stub) vm->globals[intern_sym(vm, "xa-stage0-p")] = make_builtin(B_STAGE0_P);
         vm->roots[last_slot] = last;
     }
-
     if (out_forms) *out_forms = forms;
     vm->root_top = rsave;
     return last;

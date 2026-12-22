@@ -646,6 +646,12 @@
            (s (cond ((fx< s0 0) 0) ((fx> s0 max-s) max-s) (t s0))))
       (xa-lvf-bc-bkt-fill (cdr ks) cnt zmap (vec-set bkts s (cons k (vec-ref bkts s))) max-s))))
 
+;; `!map` twin of `xa-lvf-bc-bkt-fill` (identical buckets) above the mutable flat-table cap.
+(def- xa-lvf-bc-bkt-fill-m (ks cnt zmap (bkts !map) (max-s i64)) -> !map
+  (if (null ks) bkts
+    (let* ((s0 (xa-lvf-bc-score (car ks) cnt zmap)) (s (cond ((fx< s0 0) 0) ((fx> s0 max-s) max-s) (t s0))))
+      (xa-lvf-bc-bkt-fill-m (cdr ks) cnt zmap (put bkts s (cons (car ks) (get bkts s))) max-s))))
+
 ;; Collect score buckets `bkts[s..max-s]` in ascending index order, prepending reversed buckets onto `acc`
 ;; so output is strictly descending by priority score and stable left-to-right on ties in O(N + K).
 (def- xa-lvf-bc-bkt-drain ((bkts vec) (s i64) (max-s i64) acc)
@@ -658,7 +664,8 @@
 (def- xa-lvf-bc-sort (ord cnt zmap (n1 i64))
   (if (null ord) nil
     (let* ((max-s (fx+ (fx* 4 n1) 1))
-           (bkts (xa-lvf-bc-bkt-fill ord cnt zmap (xa-air-mk-vec-fill (fx+ max-s 1) nil) max-s)))
+           (bkts (if (xa-dense-alloc-ok-p (fx+ max-s 1)) (xa-lvf-bc-bkt-fill ord cnt zmap (xa-air-mk-vec-fill (fx+ max-s 1) nil) max-s)
+                   (xa-dense-m2v (xa-lvf-bc-bkt-fill-m ord cnt zmap (map) max-s) (fx+ max-s 1)))))
       (xa-lvf-bc-bkt-drain bkts 0 max-s nil))))
 
 ;; Increment/decrement live broadcast-key count in `bcl` (keeping only keys with count > 0).
@@ -2648,13 +2655,6 @@
   (if (null fns) (reverse acc)
     (xa-air-u8fbip-inline-fns (cdr fns) (cons (xa-air-u8fbip-inline-fn (car fns)) acc))))
 
-;; Zero-alloc `O(nb)` pre-gate for `xa-air-opt-l-norm-idx-fn`: true iff some block has a single `"i64"` block param.
-(def xa-air-ni-has-1i64-p ((blocks vec) (b i64) (nb i64)) -> bool
-  (and (fx< b nb)
-       (or (let ((ps (xa-air-blk-params (vec-ref blocks b))))
-             (and (pairp ps) (null (cdr ps)) (equal (str (xa-air-v-param-type (car ps))) "i64")))
-           (xa-air-ni-has-1i64-p blocks (fx+ b 1) nb))))
-
 ;; True when any terminator target in `ops` jumps to a block index `<= b` (potential backedge / cycle).
 (def- xa-air-term-ops-back-p (ops (b i64) bi) -> bool
   (and (pairp ops)
@@ -2734,12 +2734,6 @@
   (cond ((null rpo) nil)
         ((let ((ls (get hm (car rpo)))) (and (pairp ls) (pairp (cdr ls)))) t)
         (t (xa-air-r3mb-any-2latch-rpo (cdr rpo) hm))))
-
-;; Exact edge-aware contracted-forest work ceiling `8*|V| + 8*|E| + acc` (`>=` worst-case `6*|E| + 2*|V|` pushes+pops on any CFG).
-(def xa-air-r3mb-edge-budget (rpo preds-m (acc i64)) -> i64
-  (if (null rpo) acc
-    (xa-air-r3mb-edge-budget (cdr rpo) preds-m
-      (fx+ acc (fx+ 8 (fx* 8 (xa-list-len (get preds-m (car rpo)))))))))
 
 ;; Inner-first contracted purity scan over `hdrs` (`O(V + E)` total even when all headers are 2-latch and inner loop has calls).
 (def- xa-air-r3mb-pure-ml-hdrs (hdrs (blocks vec) preds-m hm rn owner-m par-m imp-m ext-m (rem i64)) -> bool
