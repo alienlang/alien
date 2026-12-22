@@ -2313,10 +2313,16 @@
   ;; Perf-Guard deterministic vs volatile regression classification helpers
   ;; ===========================================================================
 
-  ;; True iff Perf-Guard size key k uses strict 3% rules (-Os, non--O2 *_a64, *_wasm32, app_*, hello_*, size.tests_non_aln.loc).
+  ;; True iff Perf-Guard size key k is a zero-allowance Rule 2a non-.aln freeze metric (any positive growth > 0 flags P1).
+  (def- pg-zero-allowance-key-p ((k str)) -> bool
+    (or (equal k "size.tests_non_aln.loc")
+        (equal k "size.tools_non_aln.loc")
+        (equal k "size.examples_non_aln.loc")))
+
+  ;; True iff Perf-Guard size key k uses strict 3% rules (-Os, non--O2 *_a64, *_wasm32, app_*, hello_*, size.{tests,tools,examples}_non_aln.loc).
   (def pg-strict-size-key-p ((k str)) -> bool
     (and (not (contains? k "_o2_"))
-         (or (equal k "size.tests_non_aln.loc")
+         (or (pg-zero-allowance-key-p k)
              (contains? k "_os_")
              (contains? k "_os.")
              (contains? k "_a64")
@@ -2355,7 +2361,11 @@
     (cond
       ((equal section "compile_wall_us") 'volatile)
       ((equal section "compile_insns") (if (pg-o01-stem-p k) 'headline-o01 default-kind))
-      ((equal section "sizes") (if (pg-strict-size-key-p k) 'strict-size 'compiler-size))
+      ((equal section "sizes")
+       (cond
+         ((pg-zero-allowance-key-p k) 'zero-allowance)
+         ((pg-strict-size-key-p k) 'strict-size)
+         (t 'compiler-size)))
       ((or (equal section "mem") (equal section "alloc_bytes")) default-kind)
       ((pg-volatile-metric-p mid) 'volatile)
       (t default-kind)))
@@ -2376,6 +2386,8 @@
          (t nil)))
       (zero-breach (cons "P1" "zero_cap_breach"))
       ((not has-rp) nil)
+      ((and (eq kind 'zero-allowance) (f64> rp 0.0))
+       (cons "P1" "zero_allowance_non_aln_growth"))
       ((and (or (eq kind 'headline-ratio) (eq kind 'headline-o01)) (f64-ge rp 10.0))
        (cons "P0" "headline_or_o01_ge_10pct"))
       ((and (eq kind 'strict-size) (f64-ge rp 3.0))

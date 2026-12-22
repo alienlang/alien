@@ -4,8 +4,12 @@
 ;;; (`make check-pre-push`, `.githooks/pre-push`, `tools/ci/pre-push-gate.yml`):
 ;;;   1. Zero committed binary blobs (*.a, *.o, *.so, *.so.*, *.dylib, *.dll, *.exe, and *.wasm outside docs/)
 ;;;      across both the net diff AND every introduced commit in `<base>..<head>`
-;;;   2. Zero net growth per frozen top-level tree on convertible non-.aln code outside narrow purpose-scoped
-;;;      exemptions (ext/ml/, tools/, src/, lib/, tests/, examples/, bench/, other + net CUDA <= 0) and zero binary
+;;;   2. Zero net growth (both LOC <= 0 and bytes <= 0) per frozen tree/subtree bucket on convertible non-.aln
+;;;      code outside strictly narrow exemptions (ext/<subdir>/, examples/<app>/, tests/<suite>/, tools/, src/,
+;;;      lib/, bench/, other + net CUDA <= 0), zero brand-new frozen non-.aln files (allowing only exact 1:1
+;;;      same-bucket `git mv` by OID, or cumulative <=60 LOC & <=4096 B .c/.h C-ABI stubs in strictly shrinking
+;;;      tests/ buckets), zero gitlinks (160000), zero symlinks under code trees, zero non-alien-run 100644/100755
+;;;      shebang scripts, zero newly tracked /node_modules/ or /build/ paths in frozen trees, and zero binary
 ;;;      diffs (`-\t-`) on .aln, .md, .lean, or frozen non-.aln paths
 ;;;   3. Zero OSS leak patterns (generic internal/corp domains, standalone local /home/<user>/, case-sensitive
 ;;;      /Users/<user>/, /data/repos/<repo>/, & /data/users/<user>/ paths, commit Author/Committer emails %ae/%ce,
@@ -35,6 +39,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as js)
+(import non_aln_scope :as nas)
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
 ;; ===========================================================================
@@ -69,16 +74,12 @@
 (def- generated-aln-p ((p str)) -> bool (equal-any-p p (list "src/xa_compiler_all.aln"
           "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_data.aln" "src/xa_air_rt_x64_tmpl_num.aln"
           "src/xa_air_rt_x64_tmpl_pal.aln" "src/xa_air_rt_x64_tmpl_par.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_sys.aln")))
-;; True when path p is a non-.aln source/script file subject to Pure-Alien dogfooding rules (case-insensitive).
-(def- non-aln-code-p ((p str)) -> bool (ends-with-any-p (ascii-lower p)
-    (list ".c" ".h" ".hpp" ".cpp" ".cc" ".cu" ".cuh" ".py" ".sh" ".js" ".mjs" ".cjs" ".ts" ".mts" ".cts"
-          ".go" ".rs" ".rb" ".pl" ".lua" ".php" ".java" ".kt" ".swift" ".m" ".mm")))
+;; True when path p is a non-.aln source/script/assembly/shader/html file subject to Pure-Alien dogfooding rules (shared 1:1 with bloat.aln via lib/non_aln_scope.aln).
+(def- non-aln-code-p ((p str)) -> bool (nas/non-aln-code-ext-p p))
 ;; True when path p is a CUDA source/header extension (.cu / .cuh, case-insensitive).
 (def- cuda-ext-p ((p str)) -> bool (ends-with-any-p (ascii-lower p) (list ".cu" ".cuh")))
 ;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
 (def- text-source-p ((p str)) -> bool (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean")))
-;; True when lowercased path lo has a native platform/interop shim language extension (excludes .py/.sh/.go/.rb/.pl).
-(def- shim-lang-p ((lo str)) -> bool (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".m" ".mm" ".swift" ".kt" ".java" ".js" ".mjs" ".ts")))
 ;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
 (def- rival-compiled-lang-p ((lo str)) -> bool (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
           ".java" ".swift" ".kt" ".erl" ".lua" ".rb")))
@@ -90,24 +91,37 @@
         ((rival-compiled-lang-p lo) t) ((s/ends-with lo ".py") (or (equal lo "bench/mini_alien.py") (contains-any-p lo (list "/py/" "/python/" "/rivals/"))
              (contains-any-p base (list "baseline" "reference" "oracle" "_ref" "_rival" "_py." "bench_" "_bench."))
              (equal-any-p base (list "bench.py" "arm.py" "scene.py" "workload.py" "cdcl.py" "dlx.py" "quant.py")))) (t nil)))))
-;; True when path p is a mobile/browser/OS host shell subfolder under `examples/<app>/<subdir>/`.
-(def- example-host-shell-p ((p str)) -> bool (and (s/starts-with p "examples/")
-       (or (contains-any-p p (list "/ios/" "/android/" "/swift/" "/web/" "/playground/" "/mobile/" "/studio/"))
-           (starts-with-any-p p (list "examples/alien_os/boot_" "examples/alien_os/unified_" "examples/alien_os/desktop_hw/" "examples/alien_os/smp_net_x64/"))
-           (equal p "examples/mvc/alienmvc_saas_client.ts"))))
-;; True when non-.aln path p falls inside the narrowly scoped, purpose-checked exemptions per AGENTS.md: 1. Genuine rival-language benchmark baselines under bench/* (rejects report/helper/tool/run_/wasm/shell scripts) 2. Mechanical docs/rendered/ language views + tests/ml/*_ref.py PyTorch parity references 3. Minimal C-ABI / mobile / browser interop caller tests (tests/multi_target/, tests/touch/, fixtures, diff_) 4. Razor-thin OS/mobile/touch/audio/game native shims & platform host shells (ext/ml/ stays frozen!) 5. Stage-0 bootstrap VM, dependency/merge setup scripts, and .githooks/
-(def- exempt-non-aln-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (bench-rival-baseline-p p lo)
-        (s/starts-with p "docs/rendered/") (s/starts-with p ".githooks/")
-        (and (s/starts-with p "tests/ml/") (s/ends-with lo "_ref.py")) (and (shim-lang-p lo) (or (starts-with-any-p p
-                   (list "ext/touch/" "ext/touch_kit/" "ext/db_mobile/" "ext/ml_mobile/" "ext/media_mobile/" "ext/audio_rt/" "ext/game/"
-                         "tests/multi_target/" "tests/touch/" "tests/db/fixtures/" "tests/crypto/diff_")) (example-host-shell-p p)))
-        (equal-any-p p (list "tests/node_auth_check.sh" "tools/bootstrap/stage0_vm.c" "tools/scripts/setup-deps.sh" "tools/scripts/git-merge-derived.sh")))))
+;; True when non-.aln path p falls inside the strictly narrow exemptions per AGENTS.md:
+;; 1. Genuine rival-language benchmark baselines under bench/* (rejects report/helper/tool/run_/wasm/shell scripts)
+;; 2. Mechanical docs/rendered/ language views
+;; 3. .githooks/ shell hooks
+;; 4. Exact fixed bootstrap/setup scripts: tests/node_auth_check.sh, tools/bootstrap/stage0_vm.c, tools/scripts/setup-deps.sh, tools/scripts/git-merge-derived.sh
+;; All ext/*, examples/*, lib/, tools/, src/, and remaining tests/* non-.aln files (including tests/ml/*_ref.py) are frozen.
+(def- exempt-non-aln-p ((p str)) -> bool
+  (let ((lo (ascii-lower p)))
+    (or (bench-rival-baseline-p p lo)
+        (s/starts-with p "docs/rendered/")
+        (s/starts-with p ".githooks/")
+        (equal-any-p p (list "tests/node_auth_check.sh" "tools/bootstrap/stage0_vm.c"
+                             "tools/scripts/setup-deps.sh" "tools/scripts/git-merge-derived.sh")))))
 ;; True when non-.aln path p is inside the repo-wide frozen convertible non-.aln scope.
 (def- frozen-convertible-non-aln-p ((p str)) -> bool (and (non-aln-code-p p) (not (exempt-non-aln-p p))))
-;; Maps a frozen convertible non-.aln path to its per-tree accounting bucket so one tree never offsets another.
-(def- frozen-bucket ((p str)) -> str (cond ((s/starts-with p "ext/ml/") "ext/ml/")
+;; True when non-extension-matched path p (across ALL non-exempt trees including src/, bench/perf_guard/, root, .aln/.ALN) requires line-1 `#!` shebang inspection on regular blobs (100644 & 100755).
+(def- shebang-watch-path-p ((p str)) -> bool
+  (and (not (exempt-non-aln-p p)) (not (non-aln-code-p p))))
+;; True when path p is frozen either by extension classifier or by inspected non-alien-run 100644/100755 shebang map xf.
+(def- frozen-path-p ((p str) (xf (map str bool))) -> bool (or (frozen-convertible-non-aln-p p) (has xf p)))
+;; Returns `<pfx><first-segment>/` when path p (already starting with pfx) has a subdirectory, else pfx.
+(def- first-subdir-bucket ((p str) (pfx str)) -> str
+  (let* ((pl (len pfx)) (sl (bytes-find-byte-in p pl (len p) 47)))
+    (if (fx> sl pl) (sub p 0 (fx+ sl 1)) pfx)))
+;; Maps a frozen convertible non-.aln path to its per-tree/per-subdir accounting bucket so no two trees or subtrees cross-offset.
+(def- frozen-bucket ((p str)) -> str (cond
+    ((s/starts-with p "ext/") (first-subdir-bucket p "ext/"))
+    ((s/starts-with p "examples/") (first-subdir-bucket p "examples/"))
+    ((s/starts-with p "tests/") (first-subdir-bucket p "tests/"))
     ((s/starts-with p "tools/") "tools/") ((s/starts-with p "src/") "src/") ((s/starts-with p "lib/") "lib/")
-    ((s/starts-with p "tests/") "tests/") ((s/starts-with p "examples/") "examples/") ((s/starts-with p "bench/") "bench/") (t "other")))
+    ((s/starts-with p "bench/") "bench/") (t "other")))
 ;; True when path p requires full 3-Frontier-LLM designated-panel review: compiler, ext, Lean proofs, security/crypto/vault/access/sig/TPM/entropy/TLS/auth/session/OIDC/MW/keystore/ACR, gate/verifier/perf-guard/doc-hygiene scripts, hooks/CI, and Makefile.
 (def- three-llm-path-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (starts-with-any-p p
           (list "src/" "ext/" "bench/verify/" "lib/crypto" "lib/acr_" "lib/acr/" "lib/db/acr_" "lib/db/vector_acr" "lib/db_mobile/seal_key" "lib/dw/aql_session"
@@ -117,7 +131,7 @@
                 ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/sync_doc_")) (and (s/starts-with p "lib/os_") (contains-any-p p
                (list "_access" "_vault" "_crypto" "_keystore" "_cert" "_policy"
                      "_tls" "_auth" "_kdf" "_sandbox" "_session" "_sig" "_tpm" "_entropy" "dns_sec")))
-        (equal-any-p p (list "Makefile" "bench/perf_guard/tradeoff.json" "tools/scripts/check_pre_push.aln"
+        (equal-any-p p (list "Makefile" "lib/non_aln_scope.aln" "bench/perf_guard/tradeoff.json" "tools/scripts/check_pre_push.aln"
                 "tools/scripts/check_perf_guard.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                 "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln" "tools/scripts/sync-doc-links.aln")) (s/ends-with lo ".lean"))))
 ;; True when path p is a generated benchmark result/summary/chart/README artifact under bench/ (outside bench/perf_guard/ and bench/verify/). Uses a strict positive allowlist for canonical generated outputs (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`, `*_measurements.json`, `*_timings*.json`) while rejecting specs, verifier metadata, oracle/pin/fixture/config paths (in BOTH directory and filename components), and SHA-256-audited ML parity scorecards (`bench/ml/results_*.json`) so all integrity inputs stay review-gated.
@@ -453,27 +467,213 @@
       (if (and (fx>= b 48) (fx<= b 57)) (parse-nonneg-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1))))
 ;; Parses a non-negative integer string, returning -1 on empty or non-digits.
 (def- parse-nonneg ((s str)) -> i64 (if (fx= (len s) 0) -1 (parse-nonneg-loop s 0 (len s) 0)))
-;; Accumulates per-tree net line deltas across frozen convertible non-.aln paths AND rejects binary diffs (`-\t-`) on frozen non-.aln, `.aln`, `.md`, and `.lean` paths. Returns #(errs bucket-map net-cuda).
-(def- check-numstat-z-loop ((recs (list str)) (errs (list str)) (bm any) (n-cu i64)) -> (vec any) (if (null recs)
-    (vec errs bm n-cu) (let ((ln (car recs))) (if (fx= (len ln) 0) (check-numstat-z-loop (cdr recs) errs bm n-cu)
+;; True when Git OID string s0 is empty or all ASCII '0' bytes (absent side of A/D diff).
+(def- zero-oid-loop ((s0 str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((fx= (at s0 i) 48) (zero-oid-loop s0 (fx+ i 1) n)) (t nil)))
+(def- zero-oid-p ((s0 str)) -> bool (or (fx= (len s0) 0) (zero-oid-loop s0 0 (len s0))))
+;; True when Git mode string m is a regular file blob (`100644` or `100755`).
+(def- reg-mode-p ((m str)) -> bool (or (equal m "100644") (equal m "100755")))
+;; Parses NUL-delimited `git diff --no-ext-diff --no-renames --raw --no-abbrev -r -z` pairs into `(list (vec path old-mode new-mode old-oid new-oid status))`.
+(def- parse-raw-diff-z ((recs (list str)) (acc (list any))) -> (list any)
+  (cond ((or (null recs) (null (cdr recs))) (reverse acc))
+    ((fx= (len (car recs)) 0) (parse-raw-diff-z (cdr recs) acc))
+    (t (let* ((meta (car recs)) (p (cadr recs)) (rest (cddr recs)) (ml (len meta))
+              (ok (and (fx>= ml 16) (fx= (at meta 0) 58) (fx> (len p) 0)))
+              (om (if ok (sub meta 1 7) "")) (nm (if ok (sub meta 8 14) ""))
+              (sp3 (if ok (bytes-find-byte-in meta 15 ml 32) -1))
+              (sp4 (if (fx> sp3 15) (bytes-find-byte-in meta (fx+ sp3 1) ml 32) -1))
+              (ooid (if (fx> sp3 15) (sub meta 15 sp3) ""))
+              (noid (if (fx> sp4 (fx+ sp3 1)) (sub meta (fx+ sp3 1) sp4) ""))
+              (st (if (and (fx> sp4 0) (fx< (fx+ sp4 1) ml)) (sub meta (fx+ sp4 1) ml) "")))
+         (parse-raw-diff-z rest (if (and ok (fx> (len st) 0)) (cons (vec p om nm ooid noid st) acc) acc))))))
+;; Collects `(path . old-oid)` pairs for ALL existing regular files (`100644`/`100755`) needing old-blob shebang inspection.
+(def- collect-old-shebang-pairs ((raws (list any)) (acc (list any))) -> (list any)
+  (if (null raws) (reverse acc)
+    (let* ((r (car raws)) (p (at r 0)) (om (at r 1)) (ooid (at r 3)))
+      (collect-old-shebang-pairs (cdr raws)
+        (if (and (reg-mode-p om) (not (zero-oid-p ooid)) (shebang-watch-path-p p)) (cons (cons p ooid) acc) acc)))))
+;; Inspects ALL regular files (`100644` & `100755`) in `shebang-watch-path-p` via line-1 `#!` shebangs (failing closed on missing old or new blobs), returning `#(xf-map new-xf-loc-map retired-xf-loc-map errs)`.
+(def- build-extra-frozen-maps ((raws (list any)) (blobs any) (old-blobs any) (xf (map str bool))
+                               (new-xf (map str i64)) (ret-xf (map str i64)) (errs (list str))) -> (vec any)
+  (if (null raws) (vec xf new-xf ret-xf errs)
+    (let* ((r (car raws)) (p (at r 0)) (om (at r 1)) (nm (at r 2)) (ooid (at r 3)) (noid (at r 4)) (st (at r 5)))
+      (if (not (shebang-watch-path-p p)) (build-extra-frozen-maps (cdr raws) blobs old-blobs xf new-xf ret-xf errs)
+        (let* ((old-reg (and (reg-mode-p om) (not (zero-oid-p ooid))))
+               (live-reg (and (reg-mode-p nm) (not (zero-oid-p noid))))
+               (miss-o (and old-reg (not (has old-blobs p)))) (miss-n (and live-reg (not (has blobs p))))
+               (e0 (if miss-o (cons (cat "cannot read previous git blob to inspect shebang (fail-closed): " p) errs) errs))
+               (e1 (if miss-n (cons (cat "cannot read git blob to inspect shebang (fail-closed): " p) e0) e0)))
+          (if (or miss-o miss-n) (build-extra-frozen-maps (cdr raws) blobs old-blobs xf new-xf ret-xf e1)
+            (let* ((old-b (if old-reg (get old-blobs p) "")) (live-b (if live-reg (get blobs p) ""))
+                   (old-sh (and old-reg (nas/shebang-non-aln-p old-b)))
+                   (live-sh (and live-reg (nas/shebang-non-aln-p live-b))))
+              (cond
+                ((and live-sh old-sh) (build-extra-frozen-maps (cdr raws) blobs old-blobs (put xf p t) new-xf ret-xf e1))
+                (live-sh (build-extra-frozen-maps (cdr raws) blobs old-blobs (put xf p t)
+                           (put new-xf p (count-lines-loop live-b 0 (len live-b) 0)) ret-xf e1))
+                (old-sh (let ((r1 (if (s/starts-with st "D") ret-xf (put ret-xf p (count-lines-loop old-b 0 (len old-b) 0)))))
+                          (build-extra-frozen-maps (cdr raws) blobs old-blobs (put xf p t) new-xf r1 e1)))
+                (t (build-extra-frozen-maps (cdr raws) blobs old-blobs xf new-xf ret-xf e1))))))))))
+;; Collects unique non-zero regular-file OIDs across frozen raw-diff records for one batched `cat-file --batch-check` call.
+(def- collect-frozen-oids ((raws (list any)) (xf (map str bool)) (new-xf (map str i64)) (ret-xf (map str i64))
+                           (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null raws) (reverse acc)
+    (let* ((r (car raws)) (p (at r 0)) (om (at r 1)) (nm (at r 2)) (ooid (at r 3)) (noid (at r 4)))
+      (if (not (frozen-path-p p xf)) (collect-frozen-oids (cdr raws) xf new-xf ret-xf seen acc)
+        (let* ((need-o (and (not (has new-xf p)) (not (has ret-xf p)) (reg-mode-p om) (not (zero-oid-p ooid)) (not (has seen ooid))))
+               (s1 (if need-o (put seen ooid t) seen)) (a1 (if need-o (cons ooid acc) acc))
+               (need-n (and (not (has ret-xf p)) (reg-mode-p nm) (not (zero-oid-p noid)) (not (has s1 noid))))
+               (s2 (if need-n (put s1 noid t) s1)) (a2 (if need-n (cons noid a1) a1)))
+          (collect-frozen-oids (cdr raws) xf new-xf ret-xf s2 a2))))))
+;; Collects ALL new-side regular-file OIDs written to non-frozen paths so deleting/truncating a frozen file while keeping its exact blob outside frozen scope yields 0 deletion credit.
+(def- collect-nonfrz-new-oids ((raws (list any)) (xf (map str bool)) (acc (map str bool))) -> (map str bool)
+  (if (null raws) acc
+    (let* ((r (car raws)) (p (at r 0)) (nm (at r 2)) (noid (at r 4)))
+      (collect-nonfrz-new-oids (cdr raws) xf
+        (if (and (not (frozen-path-p p xf)) (reg-mode-p nm) (not (zero-oid-p noid))) (put acc noid t) acc)))))
+;; Marks frozen paths whose exact previous blob OID reappears on any non-frozen new/modified path (credit-laundering guard).
+(def- collect-laundered-paths ((raws (list any)) (xf (map str bool)) (nonfrz-oids (map str bool)) (acc (map str bool))) -> (map str bool)
+  (if (null raws) acc
+    (let* ((r (car raws)) (p (at r 0)) (om (at r 1)) (ooid (at r 3)))
+      (collect-laundered-paths (cdr raws) xf nonfrz-oids
+        (if (and (frozen-path-p p xf) (reg-mode-p om) (not (zero-oid-p ooid)) (has nonfrz-oids ooid)) (put acc p t) acc)))))
+;; Parses `git cat-file --batch-check='%(objectname) %(objectsize)'` output lines verifying exact requested OID order and non-negative integer sizes.
+(def- parse-oid-sizes-loop ((oids (list str)) (lines (list str)) (m (map str i64))) -> (vec any)
+  (cond ((null oids) (vec t m))
+    ((null lines) (vec nil m))
+    (t (let* ((want (car oids)) (ln (car lines)) (sp (bytes-find-byte-in ln 0 (len ln) 32)))
+         (if (or (fx<= sp 0) (not (equal (sub ln 0 sp) want))) (vec nil m)
+           (let ((sz (parse-nonneg (sub ln (fx+ sp 1) (len ln)))))
+             (if (fx< sz 0) (vec nil m) (parse-oid-sizes-loop (cdr oids) (cdr lines) (put m want sz)))))))))
+;; Reads exact Git blob byte sizes for ALL unique OIDs in ONE batched `git cat-file --batch-check` call. Returns `#(ok size-map)`.
+(def- read-oid-sizes-batch ((oids (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (if (null oids) (vec t (make-map))
+    (let* ((stdin-s (cat (s/join-nonempty oids "\n") "\n"))
+           (r (sh/exec-cmd (list "git" "cat-file" "--batch-check=%(objectname) %(objectsize)") stdin-s)))
+      (if (fx= (at r 0) 0) (parse-oid-sizes-loop oids (s/split-lines (at r 1)) (make-map)) (vec nil (make-map))))))
+;; Accumulates per-bucket net line deltas and per-file added-line counts across frozen non-.aln paths (honoring in-place shebang retirement `ret-xf`, newly shebang-frozen `new-xf`, and `laundered` zero-credit guard) AND rejects binary diffs (`-\t-`) on frozen non-.aln, `.aln`, `.md`, and `.lean` paths. Returns #(errs bucket-map add-map net-cuda).
+(def- check-numstat-z-loop ((recs (list str)) (xf (map str bool)) (new-xf (map str i64)) (ret-xf (map str i64))
+                            (laundered (map str bool)) (errs (list str)) (bm any) (am any) (n-cu i64)) -> (vec any)
+  (if (null recs) (vec errs bm am n-cu)
+    (let ((ln (car recs)))
+      (if (fx= (len ln) 0) (check-numstat-z-loop (cdr recs) xf new-xf ret-xf laundered errs bm am n-cu)
         (let* ((t1 (bytes-find-byte-in ln 0 (len ln) 9)) (t2 (if (fx>= t1 0) (bytes-find-byte-in ln (fx+ t1 1) (len ln) 9) -1)))
-          (if (fx< t2 0) (check-numstat-z-loop (cdr recs) errs bm n-cu) (let* ((s-add (sub ln 0 t1))
-                   (s-del (sub ln (fx+ t1 1) t2)) (path (sub ln (fx+ t2 1) (len ln))) (add-n (parse-nonneg s-add))
-                   (del-n (parse-nonneg s-del)) (is-bin (and (equal s-add "-") (equal s-del "-"))) (is-frz (frozen-convertible-non-aln-p path))
+          (if (fx< t2 0) (check-numstat-z-loop (cdr recs) xf new-xf ret-xf laundered errs bm am n-cu)
+            (let* ((s-add (sub ln 0 t1)) (s-del (sub ln (fx+ t1 1) t2)) (path (sub ln (fx+ t2 1) (len ln)))
+                   (add-n (parse-nonneg s-add)) (del-n (parse-nonneg s-del))
+                   (is-bin (and (equal s-add "-") (equal s-del "-"))) (is-frz (frozen-path-p path xf))
                    (errs1 (if (and is-bin (or is-frz (text-source-p path) (bench-data-doc-p path)))
-                            (cons (cat "binary-classified diff forbidden on source/doc/bench-data path: " path) errs)
-                            errs)) (delta (if (and is-frz (fx>= add-n 0) (fx>= del-n 0)) (fx- add-n del-n) 0)) (bkt (if is-frz (frozen-bucket path) ""))
-                   (bm1 (if (and is-frz (not (fx= delta 0))) (put bm bkt (fx+ (if (has bm bkt) (get bm bkt) 0) delta))
-                          bm)) (n-cu1 (if (and is-frz (cuda-ext-p path)) (fx+ n-cu delta) n-cu))) (check-numstat-z-loop (cdr recs) errs1 bm1 n-cu1))))))))
-;; Checks every per-tree bucket in bucket-map for strictly positive net line growth.
-(def- check-bucket-growth ((ks (list str)) (bm any) (errs (list str))) -> (list str) (if (null ks) errs
-    (let* ((k (car ks)) (v (get bm k))) (check-bucket-growth (cdr ks) bm (if (fx> v 0)
-          (cons (cat "Pure-Alien freeze: net non-.aln growth in " k " (+" (str v) " lines)") errs) errs)))))
-;; Checks NUL-delimited numstat records: rejects binary diffs on text/frozen paths and enforces zero net growth per frozen top-level tree (allowing zero-growth renames/splits while forbidding cross-tree offsetting).
-(def- check-numstat-z ((recs (list str)) (errs (list str))) -> (list str)
-  (let* ((r (check-numstat-z-loop recs errs (map) 0)) (e0 (at r 0)) (bm (at r 1)) (n-cu (at r 2))
-         (e1 (check-bucket-growth (map-keys bm) bm e0)) (e2 (if (fx> n-cu 0)
-               (cons (cat "Pure-Alien freeze: net CUDA (.cu/.cuh) growth (+" (str n-cu) " lines)") e1) e1))) e2))
+                            (cons (cat "binary-classified diff forbidden on source/doc/bench-data path: " path) errs) errs))
+                   (raw-delta (cond ((not is-frz) 0)
+                                ((has new-xf path) (get new-xf path))
+                                ((has ret-xf path) 0)
+                                ((and (fx>= add-n 0) (fx>= del-n 0)) (fx- add-n del-n))
+                                (t 0)))
+                   (delta (if (and (has laundered path) (fx< raw-delta 0)) 0 raw-delta))
+                   (eff-add (if (has new-xf path) (get new-xf path) add-n))
+                   (bkt (if is-frz (frozen-bucket path) ""))
+                   (bm1 (if (and is-frz (not (fx= delta 0))) (put bm bkt (fx+ (if (has bm bkt) (get bm bkt) 0) delta)) bm))
+                   (am1 (if is-frz (put am path eff-add) am))
+                   (n-cu1 (if (and is-frz (cuda-ext-p path)) (fx+ n-cu delta) n-cu)))
+              (check-numstat-z-loop (cdr recs) xf new-xf ret-xf laundered errs1 bm1 am1 n-cu1))))))))
+;; Checks every per-bucket entry in `bm` for strictly positive net growth (`unit` = `"lines"` or `"bytes"`).
+(def- check-bucket-growth-unit ((ks (list str)) (bm any) (unit str) (errs (list str))) -> (list str)
+  (if (null ks) errs
+    (let* ((k (car ks)) (v (get bm k)))
+      (check-bucket-growth-unit (cdr ks) bm unit
+        (if (fx> v 0) (cons (cat "Pure-Alien freeze: net non-.aln growth in " k " (+" (str v) " " unit ")") errs) errs)))))
+;; Scans raw-diff records to enforce newly tracked `/node_modules/` & `/build/` blocks, compute per-bucket net byte deltas (with in-place Pure-Alien neutral 0-credit & zero-credit laundering guard), index deleted regular-file OIDs (per-bucket + global set), and collect added frozen entries.
+(def- scan-raw-freeze-loop ((raws (list any)) (oid-sz any) (xf (map str bool)) (new-xf (map str i64)) (ret-xf (map str i64))
+                            (laundered (map str bool)) (byte-bm any) (del-oids any) (all-del-oids (map str bool))
+                            (added-frz (list any)) (errs (list str))) -> (vec any)
+  (if (null raws) (vec byte-bm del-oids all-del-oids (reverse added-frz) errs)
+    (let* ((r (car raws)) (p (at r 0)) (om (at r 1)) (nm (at r 2)) (ooid (at r 3)) (noid (at r 4)) (st (at r 5))
+           (e0 (if (and (s/starts-with st "A") (nas/frozen-vendor-build-path-p p))
+                 (cons (cat "Pure-Alien freeze: newly tracked /node_modules/ or /build/ path forbidden in frozen tree: " p) errs) errs)))
+      (if (not (frozen-path-p p xf)) (scan-raw-freeze-loop (cdr raws) oid-sz xf new-xf ret-xf laundered byte-bm del-oids all-del-oids added-frz e0)
+        (let* ((bkt (frozen-bucket p)) (old-reg (reg-mode-p om)) (new-reg (reg-mode-p nm))
+               (is-new-sh (has new-xf p)) (is-ret-sh (has ret-xf p)) (is-laund (has laundered p))
+               (need-o (and (not is-new-sh) (not is-ret-sh) old-reg (not (zero-oid-p ooid))))
+               (need-n (and (not is-ret-sh) new-reg (not (zero-oid-p noid))))
+               (ok-o (or (not need-o) (has oid-sz ooid))) (ok-n (or (not need-n) (has oid-sz noid)))
+               (e1 (if ok-o e0 (cons (cat "cannot read previous git blob size (fail-closed) for frozen path: " p) e0)))
+               (e2 (if ok-n e1 (cons (cat "cannot read new git blob size (fail-closed) for frozen path: " p) e1)))
+               (osz (if (and need-o ok-o) (get oid-sz ooid) 0)) (nsz (if (and need-n ok-n) (get oid-sz noid) 0))
+               (raw-bd (fx- nsz osz)) (bd (if (and is-laund (fx< raw-bd 0)) 0 raw-bd))
+               (bm1 (if (fx= bd 0) byte-bm (put byte-bm bkt (fx+ (if (has byte-bm bkt) (get byte-bm bkt) 0) bd))))
+               (is-pure-del (and (s/starts-with st "D") old-reg (not (zero-oid-p ooid)) (not is-laund)))
+               (del1 (if is-pure-del (let ((dk (cat bkt "|" ooid))) (put del-oids dk (fx+ (if (has del-oids dk) (get del-oids dk) 0) 1))) del-oids))
+               (ad1 (if is-pure-del (put all-del-oids ooid t) all-del-oids))
+               (add1 (if (or (s/starts-with st "A") is-new-sh) (cons (vec p bkt nm noid nsz) added-frz) added-frz)))
+          (scan-raw-freeze-loop (cdr raws) oid-sz xf new-xf ret-xf laundered bm1 del1 ad1 add1 e2))))))
+;; True when path p is a `.c`/`.h` candidate under `tests/` (for C-ABI stub eligibility & blob preloading).
+(def- tests-cabi-ext-p ((p str)) -> bool
+  (and (s/starts-with p "tests/") (let ((lo (ascii-lower p))) (or (s/ends-with lo ".c") (s/ends-with lo ".h")))))
+;; True when blob b begins with a `#!` shebang prefix.
+(def- blob-has-shebang-p ((b str)) -> bool
+  (and (fx>= (len b) 2) (fx= (at b 0) 35) (fx= (at b 1) 33)))
+;; True when newly added frozen path p is eligible for the cumulative `tests/` C-ABI stub exception (strictly non-executable `100644` `.c`/`.h` blob, verified present with NO `#!` shebang prefix, positive lines, strictly shrinking `tests/` bucket in LOC and non-growing in bytes).
+(def- tests-cabi-stub-eligible-p ((p str) (nm str) (blobs any) (add-n i64) (bkt-loc i64) (bkt-byt i64)) -> bool
+  (and (equal nm "100644") (tests-cabi-ext-p p)
+       (has blobs p) (not (blob-has-shebang-p (get blobs p)))
+       (fx> add-n 0) (fx< bkt-loc 0) (fx<= bkt-byt 0)))
+;; Validates added frozen entries: consumes exact 1:1 same-bucket `git mv` matches by blob OID, rejects copies (1D->2A) and cross-bucket moves BEFORE checking `tests/` C-ABI stub eligibility, and accumulates per-bucket cumulative stub LOC & bytes.
+(def- check-added-frz-loop ((items (list any)) (loc-bm any) (byte-bm any) (add-loc-m any) (del-oids any)
+                            (all-del-oids (map str bool)) (blobs any) (stub-loc any) (stub-byt any) (errs (list str))) -> (vec any)
+  (if (null items) (vec stub-loc stub-byt errs)
+    (let* ((it (car items)) (p (at it 0)) (bkt (at it 1)) (nm (at it 2)) (noid (at it 3)) (nsz (at it 4))
+           (is-reg (reg-mode-p nm)) (has-oid (and is-reg (not (zero-oid-p noid)))) (mv-k (cat bkt "|" noid))
+           (mv-cnt (if (and has-oid (has del-oids mv-k)) (get del-oids mv-k) 0)))
+      (cond
+        ((fx> mv-cnt 0)
+         (check-added-frz-loop (cdr items) loc-bm byte-bm add-loc-m (put del-oids mv-k (fx- mv-cnt 1)) all-del-oids blobs stub-loc stub-byt errs))
+        ((and has-oid (has all-del-oids noid))
+         (check-added-frz-loop (cdr items) loc-bm byte-bm add-loc-m del-oids all-del-oids blobs stub-loc stub-byt
+           (cons (cat "Pure-Alien freeze: copy or cross-bucket move of deleted non-.aln blob forbidden (only exact 1:1 same-bucket git mv allowed): " p) errs)))
+        (t (let ((add-n (if (has add-loc-m p) (get add-loc-m p) -1))
+                 (bkt-loc (if (has loc-bm bkt) (get loc-bm bkt) 0))
+                 (bkt-byt (if (has byte-bm bkt) (get byte-bm bkt) 0)))
+             (if (tests-cabi-stub-eligible-p p nm blobs add-n bkt-loc bkt-byt)
+               (check-added-frz-loop (cdr items) loc-bm byte-bm add-loc-m del-oids all-del-oids blobs
+                 (put stub-loc bkt (fx+ (if (has stub-loc bkt) (get stub-loc bkt) 0) add-n))
+                 (put stub-byt bkt (fx+ (if (has stub-byt bkt) (get stub-byt bkt) 0) nsz)) errs)
+               (check-added-frz-loop (cdr items) loc-bm byte-bm add-loc-m del-oids all-del-oids blobs stub-loc stub-byt
+                 (cons (cat "Pure-Alien freeze: new non-.aln file forbidden in " bkt ": " p) errs)))))))))
+;; Enforces per-bucket cumulative `tests/` C-ABI stub limits (`<= 60` LOC AND `<= 4096` bytes across ALL newly added stubs in that bucket).
+(def- check-stub-caps-loop ((ks (list str)) (stub-loc any) (stub-byt any) (errs (list str))) -> (list str)
+  (if (null ks) errs
+    (let* ((k (car ks)) (sl (get stub-loc k)) (sb (if (has stub-byt k) (get stub-byt k) 0))
+           (e1 (if (or (fx> sl 60) (fx> sb 4096))
+                 (cons (cat "Pure-Alien freeze: cumulative new tests/ C-ABI stubs in " k " exceed cap ("
+                            (str sl) " LOC / " (str sb) " B; max 60 LOC & 4096 B)") errs) errs)))
+      (check-stub-caps-loop (cdr ks) stub-loc stub-byt e1))))
+;; Pure freeze evaluator over numstat + raw-diff + OID sizes + extra shebang maps + live blobs (100% unit-testable without Git).
+(def- check-freeze-core ((numstat-recs (list str)) (raws (list any)) (oid-sz any) (xf (map str bool))
+                         (new-xf (map str i64)) (ret-xf (map str i64)) (blobs any) (errs (list str))) -> (list str)
+  (let* ((nonfrz-oids (collect-nonfrz-new-oids raws xf (make-map)))
+         (laundered (collect-laundered-paths raws xf nonfrz-oids (make-map)))
+         (nr (check-numstat-z-loop numstat-recs xf new-xf ret-xf laundered errs (map) (map) 0))
+         (e0 (at nr 0)) (loc-bm (at nr 1)) (add-loc-m (at nr 2)) (n-cu (at nr 3))
+         (rr (scan-raw-freeze-loop raws oid-sz xf new-xf ret-xf laundered (map) (map) (make-map) nil e0))
+         (byte-bm (at rr 0)) (del-oids (at rr 1)) (all-del-oids (at rr 2)) (added-frz (at rr 3)) (e1 (at rr 4))
+         (e2 (check-bucket-growth-unit (map-keys loc-bm) loc-bm "lines" e1))
+         (e3 (check-bucket-growth-unit (map-keys byte-bm) byte-bm "bytes" e2))
+         (e4 (if (fx> n-cu 0) (cons (cat "Pure-Alien freeze: net CUDA (.cu/.cuh) growth (+" (str n-cu) " lines)") e3) e3))
+         (ar (check-added-frz-loop added-frz loc-bm byte-bm add-loc-m del-oids all-del-oids blobs (map) (map) e4)))
+    (check-stub-caps-loop (map-keys (at ar 0)) (at ar 0) (at ar 1) (at ar 2))))
+;; Executes the full Pure-Alien freeze gate (shebang inspection + batched blob-size lookup + pure core) on live Git outputs.
+(def- run-freeze-gate ((numstat-recs (list str)) (raw-z-recs (list str)) (blobs any) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let* ((raws (parse-raw-diff-z raw-z-recs nil))
+         (old-sh-pairs (collect-old-shebang-pairs raws nil))
+         (old-blobs (if (null old-sh-pairs) (map) (read-git-blobs-batch old-sh-pairs)))
+         (xfr (build-extra-frozen-maps raws blobs old-blobs (make-map) (make-map) (make-map) errs))
+         (xf (at xfr 0)) (new-xf (at xfr 1)) (ret-xf (at xfr 2)) (e0 (at xfr 3))
+         (oids (collect-frozen-oids raws xf new-xf ret-xf (make-map) nil))
+         (szr (read-oid-sizes-batch oids))
+         (e1 (if (at szr 0) e0 (cons "git cat-file --batch-check failed while reading frozen blob sizes (fail-closed)" e0))))
+    (check-freeze-core numstat-recs raws (at szr 1) xf new-xf ret-xf blobs e1)))
+;; Backward-compatible numstat-only wrapper for unit tests.
+(def- check-numstat-z ((recs (list str)) (errs (list str))) -> (list str) (check-freeze-core recs nil (make-map) (make-map) (make-map) (make-map) (map) errs))
 ;; True when byte b is an ASCII octal digit '0'..'7'.
 (def- oct-digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 55)))
 ;; Decodes Git's C-quoted string interior `s[i..n)` (\" \\ \t \n \r \a \b \f \v and \ooo octal escapes) in O(N).
@@ -557,17 +757,20 @@
 ;; True when git diff-tree --raw modes (old-mode, new-mode) represent a plain non-executable regular file (`100644` added/modified/deleted) with zero symlink (`120000`), executable (`100755`), or gitlink (`160000`) changes.
 (def- regular-data-mode-p ((old-m str) (new-m str)) -> bool (and (or (equal old-m "000000") (equal old-m "100644"))
        (or (equal new-m "000000") (equal new-m "100644"))))
-;; Parses NUL-delimited `git diff-tree --raw --full-index --no-renames -r -z` pairs (`:<old_mode> <new_mode> <old_40hex> <new_40hex> <st>\0<path>\0`) into `#(live-paths any-code need-3 bench-pairs)` while rejecting any non-100644 mode change from the bench data/doc exemption and collecting `(path . new-sha)` pairs for full-blob NUL verification on every exempt bench data/doc artifact.
-(def- parse-raw-commit-z ((recs (list str)) (live (list str)) (any-c bool) (need-3 bool) (bpairs (list any))) -> (vec any)
-  (cond ((or (null recs) (null (cdr recs))) (vec (reverse live) any-c need-3 (reverse bpairs))) (t
+;; Parses NUL-delimited `git diff-tree --ignore-submodules=none --raw --no-abbrev --no-renames -r -z` pairs into `#(live-paths any-code need-3 bench-pairs gitlinks symlinks)` while rejecting any non-100644 mode change from the bench data/doc exemption, recording mode `160000` gitlinks AND forbidden mode `120000` symlinks per commit, and collecting `(path . new-sha)` pairs for full-blob NUL verification on every exempt bench data/doc artifact.
+(def- parse-raw-commit-z ((recs (list str)) (live (list str)) (any-c bool) (need-3 bool)
+                          (bpairs (list any)) (gls (list str)) (syms (list str))) -> (vec any)
+  (cond ((or (null recs) (null (cdr recs))) (vec (reverse live) any-c need-3 (reverse bpairs) (reverse gls) (reverse syms))) (t
      (let* ((meta (car recs)) (p (car (cdr recs))) (rest (cdr (cdr recs))) (ml (len meta))
             (ok-hdr (and (fx>= ml 15) (fx= (at meta 0) 58))) (old-m (if ok-hdr (sub meta 1 7) ""))
             (new-m (if ok-hdr (sub meta 8 14) "")) (is-del (equal new-m "000000"))
             (mode-ok (and ok-hdr (regular-data-mode-p old-m new-m))) (is-bd (bench-data-doc-p p)) (p-code (or (code-path-p p) (and (not mode-ok) is-bd)))
             (sp3 (if ok-hdr (bytes-find-byte-in meta 15 ml 32) -1)) (sp4 (if (fx> sp3 15) (bytes-find-byte-in meta (fx+ sp3 1) ml 32) -1))
             (new-sha (if (and (fx> sp4 (fx+ sp3 1)) (not is-del)) (sub meta (fx+ sp3 1) sp4) ""))
-            (bp1 (if (and is-bd (not is-del) (equal new-m "100644")) (cons (cons p new-sha) bpairs) bpairs)))
-       (parse-raw-commit-z rest (if is-del live (cons p live)) (or any-c p-code) (or need-3 (three-llm-path-p p)) bp1)))))
+            (bp1 (if (and is-bd (not is-del) (equal new-m "100644")) (cons (cons p new-sha) bpairs) bpairs))
+            (gls1 (if (equal new-m "160000") (cons p gls) gls))
+            (syms1 (if (and (equal new-m "120000") (symlink-forbidden-p p)) (cons p syms) syms)))
+       (parse-raw-commit-z rest (if is-del live (cons p live)) (or any-c p-code) (or need-3 (three-llm-path-p p)) bp1 gls1 syms1)))))
 ;; ===========================================================================
 ;; Batched `--literal-pathspecs` mode/SHA lookup & SHA-verified cat-file --batch
 ;; ===========================================================================
@@ -610,19 +813,24 @@
             (let ((sz (parse-nonneg (sub hdr (fx+ sp2 1) (len hdr))))) (if (or (fx< sz 0) (fx> (fx+ (fx+ nl 1) sz) n)) m (let* ((d0 (fx+ nl 1)) (d1 (fx+ d0 sz))
                        (next-pos (if (and (fx< d1 n) (fx= (at out d1) 10)) (fx+ d1 1) d1)))
                   (parse-sha-batch-loop (cdr pairs) out next-pos n (put m p (sub out d0 d1))))))))))))
-;; Collects `(path . sha)` pairs for all non-symlink live paths whose blob contents are needed.
+;; Collects `(path . sha)` pairs for all regular live paths (`100644` & `100755`) whose blob contents are needed (including all `shebang-watch-path-p` regular blobs).
 (def- collect-needed-blob-pairs ((paths (list str)) (modes any) (shas any) (acc (list any))) -> (list any)
-  (if (null paths) (reverse acc) (let* ((p (car paths)) (is-sym (and (has modes p) (equal (get modes p) "120000")))
-           (need (and (not is-sym) (has shas p) (or (fx> (file-loc-cap p) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p))) (bench-data-doc-p p)
-                          (equal p "README.md"))))) (collect-needed-blob-pairs (cdr paths) modes shas (if need (cons (cons p (get shas p)) acc) acc)))))
+  (if (null paths) (reverse acc)
+    (let* ((p (car paths)) (mode (if (has modes p) (get modes p) ""))
+           (is-reg (reg-mode-p mode))
+           (need (and is-reg (has shas p)
+                      (or (fx> (file-loc-cap p) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p)))
+                          (bench-data-doc-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
+      (collect-needed-blob-pairs (cdr paths) modes shas (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
 (def- read-git-blobs-batch ((pairs (list any))) -> any (!io !fs-ro !exec !try) (if (null pairs) (map)
     (let* ((stdin-s (build-sha-batch-stdin pairs nil)) (r (sh/exec-cmd (list "git" "cat-file" "--batch") stdin-s)))
       (if (fx= (at r 0) 0) (parse-sha-batch-loop pairs (at r 1) 0 (len (at r 1)) (map)) (map)))))
-;; True when path p must be a regular Git file (never a symlink `120000`): source, Lean proofs, lib/, bench/verify/, frozen non-.aln, docs, perf_guard, or bench data!
+;; True when path p must be a regular Git file (never a symlink `120000`): ANY path under ext/, examples/, tests/, lib/, tools/, src/, bench/verify/, bench/perf_guard/, plus .aln/.lean/.md/frozen non-.aln/bench data!
 (def- symlink-forbidden-p ((p str)) -> bool (let ((lo (ascii-lower p)))
-    (or (s/ends-with p ".aln") (s/ends-with lo ".lean") (s/starts-with lo "lib/") (s/starts-with lo "bench/verify/")
-        (frozen-convertible-non-aln-p p) (s/starts-with lo "bench/perf_guard/") (bench-data-doc-p p) (s/ends-with lo ".md"))))
+    (or (starts-with-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
+        (s/ends-with lo ".aln") (s/ends-with lo ".lean") (s/ends-with lo ".md")
+        (frozen-convertible-non-aln-p p) (bench-data-doc-p p))))
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!): binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
 (def- kebab-stem-ok-loop ((s str) (i i64) (n i64) (prev-dash bool)) -> bool
   (if (fx>= i n) (not prev-dash)
@@ -666,16 +874,18 @@
 (def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (errs (list str))) -> (list str)
   (if (null paths) errs (let* ((p (car paths)) (e1 (if (binary-blob-p p) (cons (cat "binary blob forbidden in git: " p) errs) errs)) (has-m (has modes p))
            (mode (if has-m (get modes p) "")) (e1b (if (not has-m) (cons (cat "cannot verify git file mode (fail-closed) for: " p) e1) e1))
+           (is-gl (and has-m (equal mode "160000")))
+           (e1c (if is-gl (cons (cat "gitlink/submodule (mode 160000) forbidden in git: " p) e1b) e1b))
            (is-sym (and has-m (symlink-forbidden-p p) (equal mode "120000")))
-           (e2 (if is-sym (cons (cat "symlink forbidden on tracked source/doc/budget path: " p) e1b) e1b)) (cap (file-loc-cap p))
-           (e3 (if (and (fx> cap 0) has-m (not is-sym)) (if (has blobs p) (let* ((b (get blobs p)) (n (count-lines-loop b 0 (len b) 0)))
+           (e2 (if is-sym (cons (cat "symlink forbidden on tracked source/doc/budget path: " p) e1c) e1c)) (cap (file-loc-cap p))
+           (e3 (if (and (fx> cap 0) has-m (not is-sym) (not is-gl)) (if (has blobs p) (let* ((b (get blobs p)) (n (count-lines-loop b 0 (len b) 0)))
                      (if (fx> n cap) (cons (cat "file LOC cap exceeded: " p " has " (str n) " lines > " (str cap)) e2)
                        e2)) (cons (cat "cannot read git blob " head-sha ":" p " for LOC check") e2)) e2))
-           (e4 (if (and (equal p "README.md") has-m (not is-sym)) (if (has blobs p) (check-readme-tables (s/split-lines (get blobs p)) e3)
+           (e4 (if (and (equal p "README.md") has-m (not is-sym) (not is-gl)) (if (has blobs p) (check-readme-tables (s/split-lines (get blobs p)) e3)
                    (cons (cat "cannot read git blob " head-sha ":README.md for table check") e3)) e3))
            (dmsg (doc-root-violation-msg p))
            (e4b (if (fx> (len dmsg) 0) (cons dmsg e4) e4))
-           (e5 (if (and (bench-data-doc-p p) has-m (not is-sym)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
+           (e5 (if (and (bench-data-doc-p p) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
                      (cons (cat "binary/non-UTF-8/control byte forbidden in exempt bench data/doc blob: " p) e4b) e4b)
                    (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4b)) e4b)))
       (check-blob-paths-loop head-sha (cdr paths) modes blobs e5))))
@@ -731,6 +941,12 @@
                         (if (fx= (at sr 0) 0) (s/trim (at sr 1)) "")) rv))) (if (fx= (len target) 0) ""
           (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "rev-parse" "--verify" "--end-of-options" (cat target "^{commit}")) "")))
             (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))))))
+;; Flags any gitlink/submodule (mode `160000`) introduced in one commit's diff-tree.
+(def- check-commit-gitlinks ((sha str) (gls (list str)) (errs (list str))) -> (list str)
+  (if (null gls) errs (check-commit-gitlinks sha (cdr gls) (cons (cat "gitlink/submodule (mode 160000) introduced in outgoing commit " sha ": " (car gls)) errs))))
+;; Flags any forbidden symlink (mode `120000`) introduced in one commit's diff-tree (blocking add-then-delete history smuggling).
+(def- check-commit-symlinks ((sha str) (syms (list str)) (errs (list str))) -> (list str)
+  (if (null syms) errs (check-commit-symlinks sha (cdr syms) (cons (cat "symlink (mode 120000) introduced in outgoing commit " sha " on forbidden path: " (car syms)) errs))))
 ;; Flags any binary blob added/modified in one introduced commit's diff-tree.
 (def- check-commit-blobs ((sha str) (paths (list str)) (errs (list str))) -> (list str) (if (null paths) errs
     (let ((p (car paths))) (check-commit-blobs sha (cdr paths) (if (binary-blob-p p)
@@ -1015,7 +1231,7 @@
     (if (and (fx> (len oid) 0) (fx= (at rcat 0) 0) (fx= (at rr 0) 0))
       (parse-trusted-cat-lines (s/split-lines (at rr 1)) nil nil nil (make-map) oid tr-regs trusted-sha)
       (vec nil nil nil nil (make-map) oid tr-regs trusted-sha t))))
-;; Validates standalone schema, required frozen workload pins + exact 8 `abs_limit_bytes` defaults (via shared `pgv/check-workloads-meta`!), and exact trusted catalog membership of candidate `budgets.json` snapshot `root` (invoking differential comment-proof per-registry parsing ONLY when `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
+;; Validates standalone schema, required frozen workload pins + exact 9 `abs_limit_bytes` defaults (via shared `pgv/check-workloads-meta`!), and exact trusted catalog membership of candidate `budgets.json` snapshot `root` (invoking differential comment-proof per-registry parsing ONLY when `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
 (def- check-budget-snapshot-valid ((sha str) (root any) (tr-meta (vec any)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (if (not (at tr-meta 0)) (cons (cat "commit " sha ": fail-closed: cannot load trusted perf_guard/catalog.aln metadata") errs)
     (let* ((e0 (if (equal (js/jget-str root "schema" "") "alien-perf-guard/v3") errs
@@ -1326,20 +1542,21 @@
                              (em-cfg (vec any)) (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
         (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
-        (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
-                           "--no-commit-id" "--no-renames" "--raw" "--full-index" "-r" "-z" "--root" sha) "")) (r2 (sh/exec-cmd
+        (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
+                           "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")) (r2 (sh/exec-cmd
                      (list "git" "show" "-s" "--format=%(trailers:key=Reviewed-By,separator=%x1e)" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
                             "--format=%P%n%T%n%ae%n%ce%n%(trailers:key=Reviewed-By,key=Tradeoff,key=Tradeoff-Rationale,key=Perf-Exempt,key=Perf-Exempt-Confirmed,key=Perf-Policy-Change,key=Perf-Budget-Reconcile,key=Perf-Budget-Raise,key=Perf-Budget-Delete,key=Perf-Workload-Update,key=Perf-Profile-Rename,key=Maintainer-Approval,separator=%x1e)"
-                            sha) "")) (r3 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent" "-p" "--text"
+                            sha) "")) (r3 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent" "-p" "--text"
                            "--no-commit-id" "--no-ext-diff" "--no-textconv" "--no-renames"
                            "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" "--root" sha) ""))
-               (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
+               (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
           (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
             (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
-            (let* ((rc (parse-raw-commit-z (split-nul (at r1 1)) nil nil nil nil)) (live (at rc 0)) (bpairs (at rc 3))
+            (let* ((rc (parse-raw-commit-z (split-nul (at r1 1)) nil nil nil nil nil nil)) (live (at rc 0)) (bpairs (at rc 3)) (gls (at rc 4)) (syms (at rc 5))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
-                   (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap (check-commit-blobs sha live errs)))
+                   (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap
+                         (check-commit-symlinks sha syms (check-commit-gitlinks sha gls (check-commit-blobs sha live errs)))))
                    (e1 (check-commit-binary-z sha (split-nul (at r4 1)) e0))
                    (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
                    (need-3 (or force-3 (at rc 2))) (any-code (or force-3 (at rc 1)))
@@ -1558,10 +1775,11 @@
          (verify-lean (or verify-lean-flag (equal (sh/getenv-or "ALIEN_PRE_PUSH_VERIFY_LEAN" "") "1")))) (if (fx= (len tr-sha) 0)
       (progn (print (cat "check_pre_push --staged: cannot resolve trusted validator ref '" tr-name "' (pass explicit --trusted-ref <rev>)")) 1)
       (let* ((pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))) (em-cfg (load-email-guard-cfg)) (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
-             (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-ext-diff" "--no-renames" "-z" "--name-status") ""))
-             (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-ext-diff" "--no-renames" "-z" "--numstat") ""))
-             (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color") "")))
-        (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0))) (progn (print "check_pre_push --staged: git diff --cached failed") 1)
+             (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "-z" "--name-status") ""))
+             (r-rw (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "--raw" "--no-abbrev" "-r" "-z") ""))
+             (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "-z" "--numstat") ""))
+             (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--ignore-submodules=none" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color") "")))
+        (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-rw 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0))) (progn (print "check_pre_push --staged: git diff --cached failed") 1)
           (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0)) (del-paths (at ns 2)) (all-paths (at ns 3))
                  (e-em (check-staged-emails pats em-cfg nil)))
             (if (null all-paths)
@@ -1572,7 +1790,8 @@
                      (e00 (if (at es 0) e-em (cons "git ls-files --stage failed (fail-closed)" e-em)))
                      (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
                            (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
-                           e00)) (e1 (check-blob-paths-loop "" live-paths modes blobs e0)) (e2 (check-numstat-z (split-nul (at r-st 1)) e1))
+                           e00)) (e1 (check-blob-paths-loop "" live-paths modes blobs e0))
+                     (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                      (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
                      (e4 (run-batched-fmt-check "" (filter-fmt-aln live-paths nil) blobs e3)) (bud "bench/perf_guard/budgets.json")
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
@@ -1598,12 +1817,13 @@
            ((not (fx= (at r-mb 0) 0)) (progn (print (cat "check_pre_push: no common merge-base between " base-rev " and " head-rev)) 1))
            (t (let* ((mb-sha (s/trim (at r-mb 1))) (bud-base (if require-ff base0 mb-sha)) (rng (cat base0 ".." head-sha))
                    (pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))) (em-cfg (load-email-guard-cfg)) (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
-                   (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--no-ext-diff" "--no-renames" "-z" "--name-status" mb-sha head-sha "--") ""))
-                   (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--no-ext-diff" "--no-renames" "-z" "--numstat" mb-sha head-sha "--") ""))
-                   (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" mb-sha head-sha "--") ""))
-                   (r-bd (sh/exec-cmd (list "git" "diff" "--quiet" bud-base head-sha "--" "bench/perf_guard/budgets.json") ""))
+                   (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "-z" "--name-status" mb-sha head-sha "--") ""))
+                   (r-rw (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" mb-sha head-sha "--") ""))
+                   (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "-z" "--numstat" mb-sha head-sha "--") ""))
+                   (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--ignore-submodules=none" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" mb-sha head-sha "--") ""))
+                   (r-bd (sh/exec-cmd (list "git" "diff" "--ignore-submodules=none" "--quiet" bud-base head-sha "--" "bench/perf_guard/budgets.json") ""))
                    (r-lg (sh/exec-cmd (list "git" "rev-list" "--topo-order" "--reverse" rng) "")))
-              (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0) (fx= (at r-lg 0) 0)))
+              (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-rw 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0) (fx= (at r-lg 0) 0)))
                 (progn (print (cat "check_pre_push: git inspection failed for " rng)) 1)
                 (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0))
                        (del-paths (at ns 2)) (all-paths (at ns 3)) (bud-changed (not (fx= (at r-bd 0) 0)))
@@ -1612,7 +1832,8 @@
                        (e00 (if (at es 0) nil (list "git ls-tree failed (fail-closed)")))
                        (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
                              (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
-                             e00)) (e1 (check-blob-paths-loop head-sha live-paths modes blobs e0)) (e2 (check-numstat-z (split-nul (at r-st 1)) e1))
+                             e00)) (e1 (check-blob-paths-loop head-sha live-paths modes blobs e0))
+                       (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                        (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
                        (pol-r (load-protected-policy trusted-sha head-sha)) (pol (at pol-r 1)) (e3b (cond ((equal (at pol-r 0) "error")
                                    (cons (cat "fail-closed: invalid protected bench/perf_guard/tradeoff.json: " (get pol "error")) e3))
@@ -1656,9 +1877,10 @@
     (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st ver-lean (cat "unknown or incomplete argument: " (car args))))))
 ;; Verifies positive-allowlist bench data/doc exemption, mode-change gating, UTF-8 text checks, & --require-3-llm.
 (def- st-chk-bench-exempt ((fails i64)) -> i64 !io
-  (let* ((raw-ok (parse-raw-commit-z (list ":100644 100644 0000 1111 M" "bench/sysid/results.json") nil nil nil nil))
-         (raw-sym (parse-raw-commit-z (list ":100644 120000 0000 1111 T" "bench/sysid/results.json") nil nil nil nil))
-         (raw-exe (parse-raw-commit-z (list ":100644 100755 0000 1111 M" "bench/sysid/results.json") nil nil nil nil))
+  (let* ((raw-ok (parse-raw-commit-z (list ":100644 100644 0000 1111 M" "bench/sysid/results.json") nil nil nil nil nil nil))
+         (raw-sym (parse-raw-commit-z (list ":100644 120000 0000 1111 T" "bench/sysid/results.json") nil nil nil nil nil nil))
+         (raw-exe (parse-raw-commit-z (list ":100644 100755 0000 1111 M" "bench/sysid/results.json") nil nil nil nil nil nil))
+         (raw-gl (parse-raw-commit-z (list ":000000 160000 0000 1111 A" "ext/submod") nil nil nil nil nil nil))
          (pad8k (s/repeat "a" 9000)) (late-nul (cat pad8k (s/hex-to-bytes "00") "z")) (bad-utf8 (cat "{\"x\":\"" (s/hex-to-bytes "fffe") "\"}"))
          (bad-ctl (cat "{\"x\":\"" (s/hex-to-bytes "01") "\"}")) (nul-m (put (map) "bench/sysid/results.json" late-nul))
          (u8-m (put (map) "bench/sysid/results.json" bad-utf8)) (ctl-m (put (map) "bench/sysid/results.json" bad-ctl))
@@ -1695,7 +1917,8 @@
                  (any-lean-extract-trigger-p (list "bench/verify/db/AlienDbExtracted.lean"))
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
-                 (three-llm-path-p "bench/verify/check-lean-extraction.aln") (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (not (at raw-ok 1)) (at raw-sym 1) (at raw-exe 1)
+                 (three-llm-path-p "bench/verify/check-lean-extraction.aln") (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (three-llm-path-p "lib/non_aln_scope.aln")
+                 (not (at raw-ok 1)) (at raw-sym 1) (at raw-exe 1) (pairp (at raw-gl 4)) (null (at raw-ok 4)) (pairp (at raw-sym 5)) (null (at raw-ok 5))
                  (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil nil) 0))
                  (at (parse-cli (list "--verify-affected-lean") "origin/main" "HEAD" "" nil nil nil nil nil nil) 9)
                  (fx> (len (check-review-trailer "a" "" nil t)) 0))
@@ -1716,6 +1939,8 @@
          (bad-ex (pgt/validate-commit-perf-trailers pol "deadbeef" (list p1) t1 (map "perf-exempt" (list "invariant.codec_shake_leaks feature: bad")) nil t))
          (bad-r2a-ex (pgt/validate-commit-perf-trailers pol "deadbeef" (list p1) t1 (map "perf-exempt" (list "size.tests_non_aln.loc feature: bad")
                             "perf-exempt-confirmed" (list "size.tests_non_aln.loc gemini-4-neon")) t t))
+         (bad-ex-r2a (pgt/validate-commit-perf-trailers pol "deadbeef" (list p1) t1 (map "perf-exempt" (list "size.examples_non_aln.loc feature: bad")
+                            "perf-exempt-confirmed" (list "size.examples_non_aln.loc gemini-4-neon")) t t))
          (ci-tmap (parse-kv-trailers-loop (list (cat "Tradeoff: " ex1) "TRADEOFF: profile=bogus") (make-map)))
          (octo-empty (pgt/validate-commit-perf-trailers pol "octo" (list p1 p2 p3) t1 (make-map) nil nil)))
     (st-chk (and (pgt/policy-valid-p pol) (three-llm-path-p "bench/perf_guard/tradeoff.json")
@@ -1725,8 +1950,260 @@
                  (pairp (pgt/validate-commit-perf-trailers pol "a3" (list p1) t1 (map "tradeoff" (list bad-roi)) nil nil))
                  (pairp (pgt/validate-commit-perf-trailers pol "a4" (list p1 p2 p3) t1 (map "tradeoff" (list ex1)) nil nil))
                  (pairp octo-empty) (pairp (pgt/validate-commit-perf-trailers pol "a5" (list p1) t1 ci-tmap nil nil))
-                 (null ok-ex) (pairp bad-ex) (pairp bad-r2a-ex))
+                 (null ok-ex) (pairp bad-ex) (pairp bad-r2a-ex) (pairp bad-ex-r2a))
             "Tradeoff:, Maintainer-Approval:, Perf-Exempt:, case-insensitive dups, octopus merges, & protected tradeoff.json gates pass" fails)))
+;; Verifies every extension in `(nas/non-aln-code-exts)` returns t from zero-alloc `(nas/non-aln-code-ext-p)` in both lowercase & ASCII uppercase.
+(def- st-all-exts-ok-p ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((e (car xs)) (up (ascii-upper-str e 0 (len e) (strbuf-new (len e)))))
+      (and (nas/non-aln-code-ext-p (cat "examples/app/f" e))
+           (nas/non-aln-code-ext-p (cat "examples/app/F" up))
+           (st-all-exts-ok-p (cdr xs))))))
+(def- ascii-upper-str ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (at s0 i)))
+      (ascii-upper-str s0 (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b))))))
+;; Unit tests for comprehensive 93-ext zero-alloc non-.aln classification, per-subdir buckets, narrow exemptions, & tests/ml/*_ref.py freeze.
+(def- st-chk-non-aln-freeze ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((exts (nas/non-aln-code-exts))
+         (par-ok (and (fx= (len exts) 93) (st-all-exts-ok-p exts)
+                      (not (nas/non-aln-code-ext-p "src/a.aln")) (not (nas/non-aln-code-ext-p "src/A.ALN"))
+                      (not (nas/non-aln-code-ext-p "docs/a.md")) (not (nas/non-aln-code-ext-p "bench/x.json"))
+                      (not (nas/non-aln-code-ext-p "examples/app/style.css")) (not (nas/non-aln-code-ext-p "ext/README"))))
+         (cls-ok (and par-ok (frozen-convertible-non-aln-p "ext/ml/new.CU") (frozen-convertible-non-aln-p "tools/r3_fixture.go")
+                      (frozen-convertible-non-aln-p "bench/awfy/report.py") (frozen-convertible-non-aln-p "bench/awfy/report.go")
+                      (frozen-convertible-non-aln-p "bench/audio_rt/bench_wasm.mjs") (frozen-convertible-non-aln-p "bench/playground/run_bench.mjs")
+                      (frozen-convertible-non-aln-p "bench/perf_guard/helper.py")
+                      ;; Comprehensive 93-extension coverage (incl. .htm, .xhtml, .wat, .ll, .svelte, .cmake, .f90, .inc, .s, .html, .cxx)
+                      (frozen-convertible-non-aln-p "examples/alien_os/data.inc") (frozen-convertible-non-aln-p "examples/alien_os/boot.s")
+                      (frozen-convertible-non-aln-p "examples/alien_os/boot.S") (frozen-convertible-non-aln-p "examples/alienpic/playground/web/index.html")
+                      (frozen-convertible-non-aln-p "examples/alienpic/web/index.htm") (frozen-convertible-non-aln-p "examples/web/page.xhtml")
+                      (frozen-convertible-non-aln-p "examples/web/App.svelte") (frozen-convertible-non-aln-p "examples/wasm/mod.wat")
+                      (frozen-convertible-non-aln-p "tools/build.cmake") (frozen-convertible-non-aln-p "ext/touch/helper.CXX")
+                      (frozen-convertible-non-aln-p "ext/ml/kern.ptx") (frozen-convertible-non-aln-p "ext/game/shader.wgsl")
+                      (frozen-convertible-non-aln-p "ext/game/shader.glsl") (frozen-convertible-non-aln-p "tools/run.bash")
+                      (frozen-convertible-non-aln-p "examples/web/App.tsx") (frozen-convertible-non-aln-p "ext/touch/shim.m")
+                      (frozen-convertible-non-aln-p "ext/touch_kit/web/ui.mjs") (frozen-convertible-non-aln-p "ext/db_mobile/android/adm_jni.c")
+                      (frozen-convertible-non-aln-p "ext/ml_mobile/ampk.metal") (frozen-convertible-non-aln-p "ext/media_mobile/core/amm_core.c")
+                      (frozen-convertible-non-aln-p "ext/audio_rt/native/adsp_fifo.c") (frozen-convertible-non-aln-p "ext/game/web/game.mjs")
+                      (frozen-convertible-non-aln-p "examples/alienpic/ios/App.swift") (frozen-convertible-non-aln-p "examples/mvc/alienmvc_saas_client.ts")
+                      (frozen-convertible-non-aln-p "tests/multi_target/android/Host.java") (frozen-convertible-non-aln-p "tests/touch/test_core.c")
+                      (frozen-convertible-non-aln-p "tests/db/fixtures/fixture.c") (frozen-convertible-non-aln-p "tests/crypto/diff_ref.c")
+                      (frozen-convertible-non-aln-p "tests/ml/helpers/not_a_parity_ref.py") (frozen-convertible-non-aln-p "tests/ml/m11_llama4_ref.py")
+                      (frozen-convertible-non-aln-p "lib/helper.py")
+                      ;; Strictly preserved narrow exemptions & non-code assets
+                      (not (frozen-convertible-non-aln-p "bench/crypto/tls_baseline_openssl.c")) (not (frozen-convertible-non-aln-p "bench/sat/cdcl.rs"))
+                      (not (frozen-convertible-non-aln-p "bench/ml/llamacpp_greedy.c")) (not (frozen-convertible-non-aln-p "bench/ml/llm_pretrain_ref_pt.py"))
+                      (not (frozen-convertible-non-aln-p "bench/mini_alien.py")) (not (frozen-convertible-non-aln-p "bench/acoust_room/baseline.py"))
+                      (not (frozen-convertible-non-aln-p "bench/awfy/c/sieve.c")) (not (frozen-convertible-non-aln-p "docs/rendered/demo.cpp"))
+                      (not (frozen-convertible-non-aln-p ".githooks/helper.sh")) (not (frozen-convertible-non-aln-p "tests/node_auth_check.sh"))
+                      (not (frozen-convertible-non-aln-p "tools/bootstrap/stage0_vm.c")) (not (frozen-convertible-non-aln-p "tools/scripts/setup-deps.sh"))
+                      (not (frozen-convertible-non-aln-p "tools/scripts/git-merge-derived.sh"))
+                      (not (frozen-convertible-non-aln-p "ext/touch/core.aln")) (not (frozen-convertible-non-aln-p "examples/app/style.css"))))
+         (bkt-ok (and (equal (frozen-bucket "ext/touch/core/am.c") "ext/touch/") (equal (frozen-bucket "ext/touch_kit/web/ui.mjs") "ext/touch_kit/")
+                      (equal (frozen-bucket "ext/audio_rt/native/a.c") "ext/audio_rt/") (equal (frozen-bucket "ext/game/web/g.mjs") "ext/game/")
+                      (equal (frozen-bucket "ext/root.c") "ext/") (equal (frozen-bucket "examples/alienpic/web/index.html") "examples/alienpic/")
+                      (equal (frozen-bucket "examples/alien_os/boot.s") "examples/alien_os/") (equal (frozen-bucket "examples/root.c") "examples/")
+                      (equal (frozen-bucket "tests/touch/a.c") "tests/touch/") (equal (frozen-bucket "tests/ml/helpers/not_a_parity_ref.py") "tests/ml/"))))
+    (st-chk-non-aln-hardening (st-chk (and cls-ok bkt-ok)
+      "93-ext zero-alloc shared non-.aln classifier closes ext/*/examples/*/tests/* & .htm/.inc/.s/.html/.cxx loopholes with per-subdir buckets" fails))))
+;; Unit tests for bulletproof env shebang parser, universal 100644/100755 coverage (incl. src/, bench/perf_guard/, root, .ALN/.aln), & in-place Pure-Alien neutral 0-credit.
+(def- st-chk-shebang-hardening ((fails i64)) -> i64 !io
+  (let* ((z40 "0000000000000000000000000000000000000000") (o1 "1111111111111111111111111111111111111111")
+         (o2 "2222222222222222222222222222222222222222")
+         (env-ok (and (nas/shebang-non-aln-p "#!/usr/bin/env -Spython3\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env -iSpython3\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=python3 -u\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=FOO=1 python3\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env -P /tmp/evil alien-run\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env --bogus alien-run\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env -- -S alien-run\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env -S -u\\ alien-run python3\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env -S 'python3'\n")
+                      (nas/shebang-non-aln-p "#!/usr/bin/env python3 # alien-run\n")
+                      (not (nas/shebang-non-aln-p "#!/usr/bin/env alien-run\n"))
+                      (not (nas/shebang-non-aln-p "#!/usr/bin/env -S alien-run --lib-dir lib\n"))
+                      (not (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=-i alien-run\n"))
+                      (not (nas/shebang-non-aln-p "#!/usr/bin/env -uPATH --chdir=/tmp FOO=1 alien-run\n"))
+                      (not (nas/shebang-non-aln-p "#!/usr/bin/env -- FOO=1 alien-run\n"))
+                      (not (nas/shebang-non-aln-p "(module ok)\n"))))
+         (watch-ok (and (shebang-watch-path-p "src/poly.ALN") (shebang-watch-path-p "src/poly.aln")
+                        (shebang-watch-path-p "bench/perf_guard/run") (shebang-watch-path-p "root_helper")))
+         (rep-s (lambda ((n i64) (tok str)) -> str
+                  (let ((lp (lambda ((self any) (sb any) (k i64)) -> str
+                              (if (fx<= k 0) (strbuf-to-str sb) (self self (strbuf-push-str! sb tok) (fx- k 1))))))
+                    (lp lp (strbuf-new (fx* n (len tok))) n))))
+         (rep20k (cat "#!/usr/bin/env " (rep-s 20000 "-S") " alien-run\n"))
+         (rep110 (rep-s 110 "-S"))
+         (cr-pad (cat "#!/usr/bin/env alien-run" (s/hex-to-bytes "0d") (rep-s 20000 " ") "\n"))
+         (cr-mid (cat "#!/usr/bin/env alien-run" (s/hex-to-bytes "0d") "python3\n"))
+         (crlf-ok (cat "#!/usr/bin/env alien-run" (s/hex-to-bytes "0d") "\n"))
+         (sh-raw (list (vec "src/poly.ALN" "000000" "100644" z40 o1 "A")))
+         (sh-py (build-extra-frozen-maps sh-raw (map "src/poly.ALN" "#!/usr/bin/env -Spython3\nprint(1)\n") (map) (make-map) (make-map) (make-map) nil))
+         (sh-py-e (check-freeze-core (list "2\t0\tsrc/poly.ALN") sh-raw (map o1 35) (at sh-py 0) (at sh-py 1) (at sh-py 2) (map) (at sh-py 3)))
+         ;; chmod -x demotion (100755 -> 100644) stays frozen!
+         (sh-dm (build-extra-frozen-maps (list (vec "examples/app/tool" "100755" "100644" o1 o2 "M"))
+                  (map "examples/app/tool" "#!/bin/sh\necho hi\necho grow\n")
+                  (map "examples/app/tool" "#!/bin/sh\necho hi\n") (make-map) (make-map) (make-map) nil))
+         (sh-dm-e (check-freeze-core (list "1\t0\texamples/app/tool") (list (vec "examples/app/tool" "100755" "100644" o1 o2 "M"))
+                    (map o1 20 o2 35) (at sh-dm 0) (at sh-dm 1) (at sh-dm 2) (map) (at sh-dm 3)))
+         ;; In-place conversion #!/bin/sh -> #!/usr/bin/env alien-run is NEUTRAL (0 LOC, 0 B): passes alone, CANNOT subsidize growth in another file!
+         (sh-cv (build-extra-frozen-maps (list (vec "tests/multi_target/bsd_userland/chmod" "100755" "100755" o1 o2 "M"))
+                  (map "tests/multi_target/bsd_userland/chmod" "#!/usr/bin/env alien-run\n(def a 1)\n(def b 2)\n(def c 3)\n(def d 4)\n")
+                  (map "tests/multi_target/bsd_userland/chmod" "#!/bin/sh\necho x\n") (make-map) (make-map) (make-map) nil))
+         (sh-cv-e (check-freeze-core (list "5\t2\ttests/multi_target/bsd_userland/chmod")
+                    (list (vec "tests/multi_target/bsd_userland/chmod" "100755" "100755" o1 o2 "M"))
+                    (map) (at sh-cv 0) (at sh-cv 1) (at sh-cv 2) (map) (at sh-cv 3)))
+         (sh-sub-e (check-freeze-core (list "5\t50\ttests/multi_target/bsd_userland/chmod" "10\t0\ttests/multi_target/other.c")
+                     (list (vec "tests/multi_target/bsd_userland/chmod" "100755" "100755" o1 o2 "M")
+                           (vec "tests/multi_target/other.c" "100644" "100644" o1 o2 "M"))
+                     (map o1 1000 o2 1200) (at sh-cv 0) (at sh-cv 1) (at sh-cv 2) (map) (at sh-cv 3)))
+         ;; Missing old-blob fails closed!
+         (sh-miss (build-extra-frozen-maps (list (vec "ext/touch/run" "100644" "100644" o1 o2 "M"))
+                    (map "ext/touch/run" "ok\n") (map) (make-map) (make-map) (make-map) nil)))
+    (st-chk (and env-ok watch-ok (nas/shebang-non-aln-p rep20k)
+                 (nas/shebang-non-aln-p cr-pad) (nas/shebang-non-aln-p cr-mid) (not (nas/shebang-non-aln-p crlf-ok))
+                 (not (nas/shebang-non-aln-p (cat "#!/usr/bin/env " rep110 " alien-run\n")))
+                 (nas/shebang-non-aln-p (cat "#!/usr/bin/env " rep110 " python3\n"))
+                 (pairp sh-py-e) (pairp sh-dm-e) (null sh-cv-e) (pairp sh-sub-e) (pairp (at sh-miss 3)))
+            "strict linear <=256B env allowlist (bare-CR fail-closed), universal 100644/100755 shebang watch, neutral sh->alien-run retirement, & fail-closed old-blob pass" fails)))
+;; Unit tests for gitlinks (160000), extensionless symlinks, per-bucket net bytes, multi-stub caps, non-exec/non-#! stubs, 1:1 git mv, credit laundering, copy/cross-move stub blocking, & /node_modules/ + /build/.
+(def- st-chk-non-aln-hardening ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((f0 (st-chk-shebang-hardening fails))
+         (z40 "0000000000000000000000000000000000000000") (o1 "1111111111111111111111111111111111111111")
+         (o2 "2222222222222222222222222222222222222222") (o3 "3333333333333333333333333333333333333333")
+         (c-blb (map "tests/touch/stub.c" "int ok(void) { return 0; }\n" "tests/touch/s1.c" "int s1(void) { return 1; }\n"
+                     "tests/touch/s2.c" "int s2(void) { return 2; }\n" "tests/touch/s.c" "int s(void) { return 0; }\n"
+                     "tests/abi/exec_stub.c" "#!/bin/sh\necho pwn\n" "tests/abi/sh_stub.c" "#!/bin/sh\necho pwn\n"
+                     "tests/abi/x_stub.c" "int x(void) { return 0; }\n"))
+         (frz (lambda ((ns (list str)) (rw (list any)) (sz any)) -> (list str)
+                (check-freeze-core ns rw sz (make-map) (make-map) (make-map) c-blb nil)))
+         (gl-err (check-blob-paths-loop "h" (list "ext/submod") (map "ext/submod" "160000") (map) nil))
+         (sym-err (check-blob-paths-loop "h" (list "ext/touch/linked_dir") (map "ext/touch/linked_dir" "120000") (map) nil))
+         (sym-ok (and (pairp gl-err) (pairp sym-err) (symlink-forbidden-p "ext/touch/linked_dir")
+                      (symlink-forbidden-p "examples/app/link") (symlink-forbidden-p "tests/sub/link")
+                      (symlink-forbidden-p "lib/link") (symlink-forbidden-p "tools/link") (symlink-forbidden-p "src/link")))
+         (pack-e (frz (list "10\t13\ttests/game/a.c") (list (vec "tests/game/a.c" "100644" "100644" o1 o2 "M")) (map o1 1000 o2 1130)))
+         (ms-loc-e (frz (list "35\t0\ttests/touch/s1.c" "35\t0\ttests/touch/s2.c" "0\t500\ttests/touch/old.c")
+                     (list (vec "tests/touch/s1.c" "000000" "100644" z40 o1 "A") (vec "tests/touch/s2.c" "000000" "100644" z40 o2 "A")
+                           (vec "tests/touch/old.c" "100644" "000000" o3 z40 "D")) (map o1 900 o2 900 o3 20000)))
+         (ms-byt-e (frz (list "25\t0\ttests/touch/s1.c" "25\t0\ttests/touch/s2.c" "0\t500\ttests/touch/old.c")
+                     (list (vec "tests/touch/s1.c" "000000" "100644" z40 o1 "A") (vec "tests/touch/s2.c" "000000" "100644" z40 o2 "A")
+                           (vec "tests/touch/old.c" "100644" "000000" o3 z40 "D")) (map o1 2500 o2 2500 o3 20000)))
+         (ms-ok (frz (list "45\t0\ttests/touch/stub.c" "0\t500\ttests/touch/old.c")
+                  (list (vec "tests/touch/stub.c" "000000" "100644" z40 o1 "A") (vec "tests/touch/old.c" "100644" "000000" o3 z40 "D"))
+                  (map o1 1800 o3 20000)))
+         ;; Executable (100755) or #!-prefixed C-ABI stubs MUST be rejected even in a strictly shrinking tests/ bucket!
+         (st-ex-e (frz (list "2\t0\ttests/abi/exec_stub.c" "0\t500\ttests/abi/old.c")
+                    (list (vec "tests/abi/exec_stub.c" "000000" "100755" z40 o1 "A") (vec "tests/abi/old.c" "100644" "000000" o3 z40 "D"))
+                    (map o1 20 o3 20000)))
+         (st-sh-e (frz (list "2\t0\ttests/abi/sh_stub.c" "0\t500\ttests/abi/old.c")
+                    (list (vec "tests/abi/sh_stub.c" "000000" "100644" z40 o1 "A") (vec "tests/abi/old.c" "100644" "000000" o3 z40 "D"))
+                    (map o1 20 o3 20000)))
+         (st-xm-e (frz (list "1\t0\ttests/abi/x_stub.c" "0\t500\ttests/abi/old.c")
+                    (list (vec "tests/abi/x_stub.c" "000000" "100755" z40 o1 "A") (vec "tests/abi/old.c" "100644" "000000" o3 z40 "D"))
+                    (map o1 25 o3 20000)))
+         (mv-ok (frz (list "20\t0\text/touch/sub/a.c" "0\t20\text/touch/a.c")
+                  (list (vec "ext/touch/sub/a.c" "000000" "100644" z40 o1 "A") (vec "ext/touch/a.c" "100644" "000000" o1 z40 "D"))
+                  (map o1 800)))
+         (mv-xb-e (frz (list "20\t0\text/touch_kit/a.c" "0\t20\text/touch/a.c")
+                    (list (vec "ext/touch_kit/a.c" "000000" "100644" z40 o1 "A") (vec "ext/touch/a.c" "100644" "000000" o1 z40 "D"))
+                    (map o1 800)))
+         (mv-cp-e (frz (list "20\t0\text/touch/b.c" "20\t0\text/touch/c.c" "0\t20\text/touch/a.c")
+                    (list (vec "ext/touch/b.c" "000000" "100644" z40 o1 "A") (vec "ext/touch/c.c" "000000" "100644" z40 o1 "A")
+                          (vec "ext/touch/a.c" "100644" "000000" o1 z40 "D")) (map o1 800)))
+         ;; Copy (1D->2A) & cross-bucket move MUST be rejected BEFORE tests/ C-ABI stub eligibility!
+         (st-cp-e (frz (list "20\t0\ttests/touch/s1.c" "20\t0\ttests/touch/s2.c" "0\t20\ttests/touch/s0.c" "0\t500\ttests/touch/big.c")
+                    (list (vec "tests/touch/s1.c" "000000" "100644" z40 o1 "A") (vec "tests/touch/s2.c" "000000" "100644" z40 o1 "A")
+                          (vec "tests/touch/s0.c" "100644" "000000" o1 z40 "D") (vec "tests/touch/big.c" "100644" "000000" o3 z40 "D"))
+                    (map o1 600 o3 20000)))
+         (st-xb-e (frz (list "20\t0\ttests/touch/s.c" "0\t20\text/touch/s.c" "0\t500\ttests/touch/big.c")
+                    (list (vec "tests/touch/s.c" "000000" "100644" z40 o1 "A") (vec "ext/touch/s.c" "100644" "000000" o1 z40 "D")
+                          (vec "tests/touch/big.c" "100644" "000000" o3 z40 "D")) (map o1 600 o3 20000)))
+         ;; Credit laundering (deleting e2e.mjs while copying exact OID to e2e.mjs.txt) yields 0 deletion credit!
+         (laund-e (frz (list "0\t200\texamples/media/e2e.mjs" "200\t0\texamples/media/e2e.mjs.txt" "10\t0\texamples/media/studio.mjs")
+                    (list (vec "examples/media/e2e.mjs" "100644" "000000" o1 z40 "D")
+                          (vec "examples/media/e2e.mjs.txt" "000000" "100644" z40 o1 "A")
+                          (vec "examples/media/studio.mjs" "100644" "100644" o2 o3 "M")) (map o1 6000 o2 5000 o3 5300)))
+         (vb-e (frz (list "1\t0\texamples/app/node_modules/x.js")
+                 (list (vec "examples/app/node_modules/x.js" "000000" "100644" z40 o1 "A")) (map o1 20)))
+         (vb-b-e (frz (list "1\t0\texamples/app/build/gen.aln")
+                   (list (vec "examples/app/build/gen.aln" "000000" "100644" z40 o1 "A")) (map o1 20)))
+         (mlref-e (frz (list "10\t0\ttests/ml/helpers/not_a_parity_ref.py" "0\t50\ttests/ml/m11_llama4_ref.py")
+                    (list (vec "tests/ml/helpers/not_a_parity_ref.py" "000000" "100644" z40 o1 "A")
+                          (vec "tests/ml/m11_llama4_ref.py" "100644" "100644" o2 o3 "M")) (map o1 200 o2 5000 o3 3000)))
+         (mlref-ok (frz (list "2\t5\ttests/ml/m11_llama4_ref.py")
+                     (list (vec "tests/ml/m11_llama4_ref.py" "100644" "100644" o2 o3 "M")) (map o2 5000 o3 4800))))
+    (st-chk-live-git-freeze (st-chk (and sym-ok (pairp pack-e) (pairp ms-loc-e) (pairp ms-byt-e) (null ms-ok)
+                 (pairp st-ex-e) (pairp st-sh-e) (pairp st-xm-e)
+                 (null mv-ok) (pairp mv-xb-e) (pairp mv-cp-e) (pairp st-cp-e) (pairp st-xb-e) (pairp laund-e)
+                 (pairp vb-e) (pairp vb-b-e) (pairp mlref-e) (null mlref-ok))
+            "freeze hardening blocks 160000 gitlinks, symlinks, byte-packing, multi-stub splits, exec/#! stubs, copy/cross-move stub bypasses, credit laundering, /node_modules|build/, & new tests/ml/*_ref.py" f0))))
+;; End-to-end live temp-Git-repo regression test exercising real `--ignore-submodules=none`, `--raw --no-abbrev`, `cat-file --batch-check`, `.gitmodules ignore=all` gitlink rejection, `100644` `src/*.ALN` shebang rejection, in-place `sh -> alien-run` conversion, & intermediate-commit `120000` symlink rejection.
+(def- st-chk-live-git-freeze ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 "."))
+         (run-abs (cat repo-cwd "/build/alien-run")) (lib-abs (cat repo-cwd "/lib"))
+         (sc-abs (cat repo-cwd "/tools/scripts/check_pre_push.aln")))
+    (if (or (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") (not (sh/exec-p run-abs)) (not (sh/file-p sc-abs))) fails
+      (let* ((td (sh/mktemp-dir "prepush-live-frz-")) (g (list "git" "-c" "core.hooksPath=/dev/null" "-C" td))
+             (_i (sh/exec-cmd (append g (list "init" "-q")) ""))
+             (_u (sh/exec-cmd (append g (list "config" "user.name" "Test Dev")) ""))
+             (_e (sh/exec-cmd (append g (list "config" "user.email" "dev@open.example")) ""))
+             (_m (sh/mkdir-p (cat td "/ext/touch/sub"))) (_m2 (sh/mkdir-p (cat td "/tests/bsd"))) (_m3 (sh/mkdir-p (cat td "/src")))
+             (_m4 (sh/mkdir-p (cat td "/tests/abi")))
+             (_w0 (sh/write-atomic (cat td "/ext/touch/a.c") "int a = 1;\nint b = 2;\nint c = 3;\nint d = 4;\nint e = 5;\n" nil))
+             (_w0s (sh/write-atomic (cat td "/tests/bsd/chmod") "#!/bin/sh\necho 1\necho 2\n" nil))
+             (_w0a (sh/write-atomic (cat td "/tests/abi/old.c") "int a=1;\nint b=2;\nint c=3;\nint d=4;\nint e=5;\nint f=6;\nint g=7;\nint h=8;\n" nil))
+             (_ch0 (sh/exec-cmd (list "chmod" "+x" (cat td "/tests/bsd/chmod")) ""))
+             (_a0 (sh/exec-cmd (append g (list "add" "ext/touch/a.c" "tests/bsd/chmod" "tests/abi/old.c")) ""))
+             (_c0 (sh/exec-cmd (append g (list "commit" "-q" "-m" "init")) ""))
+             (c0-sha (s/trim (at (sh/exec-cmd (append g (list "rev-parse" "HEAD")) "") 1)))
+             (chk-st (lambda () -> i64 (at (sh/exec-in-dir td nil (list run-abs "--lib-dir" lib-abs sc-abs "--staged" "--trusted-ref" "HEAD") "") 0)))
+             ;; 1. Genuine shrink -> PASS (rc=0)
+             (_w1 (sh/write-atomic (cat td "/ext/touch/a.c") "int a = 1;\nint b = 2;\n" nil))
+             (_a1 (sh/exec-cmd (append g (list "add" "ext/touch/a.c")) "")) (rc-shr (chk-st))
+             ;; 2. Line-packed byte growth -> FAIL (rc!=0)
+             (_w2 (sh/write-atomic (cat td "/ext/touch/a.c")
+                    "int a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9,j=10,k=11,l=12,m=13,n=14,o=15,p=16,q=17,r=18,s=19,t=20;\nint z=999999999;\n" nil))
+             (_a2 (sh/exec-cmd (append g (list "add" "ext/touch/a.c")) "")) (rc-pk (chk-st))
+             ;; 3. Exact same-bucket git mv -> PASS (rc=0)
+             (_r2 (sh/exec-cmd (append g (list "reset" "--hard" "-q" "HEAD")) "")) (_m3b (sh/mkdir-p (cat td "/ext/touch/sub")))
+             (_mv (sh/exec-cmd (append g (list "mv" "ext/touch/a.c" "ext/touch/sub/a.c")) "")) (rc-mv (chk-st))
+             ;; 4. Staged 100644 non-executable src/poly.ALN with #!/usr/bin/env -Spython3 -> FAIL (rc!=0)
+             (_r3 (sh/exec-cmd (append g (list "reset" "--hard" "-q" "HEAD")) ""))
+             (_w4 (sh/write-atomic (cat td "/src/poly.ALN") "#!/usr/bin/env -Spython3\nprint(1)\n" nil))
+             (_a4 (sh/exec-cmd (append g (list "add" "src/poly.ALN")) "")) (rc-sh (chk-st))
+             ;; 5. Staged in-place conversion tests/bsd/chmod (#!/bin/sh 3 lines -> #!/usr/bin/env alien-run 7 lines) -> PASS (rc=0)
+             (_r4 (sh/exec-cmd (append g (list "reset" "--hard" "-q" "HEAD")) ""))
+             (_w5 (sh/write-atomic (cat td "/tests/bsd/chmod") "#!/usr/bin/env alien-run\n(def a 1)\n(def b 2)\n(def c 3)\n(def d 4)\n(def e 5)\n(def f 6)\n" nil))
+             (_a5 (sh/exec-cmd (append g (list "add" "tests/bsd/chmod")) "")) (rc-cv (chk-st))
+             ;; 6. Staged 160000 gitlink + .gitmodules `ignore = all` + repo `diff.ignoreSubmodules = all` -> FAIL (rc!=0)
+             (_r5 (sh/exec-cmd (append g (list "reset" "--hard" "-q" "HEAD")) ""))
+             (_igm (sh/exec-cmd (append g (list "config" "diff.ignoreSubmodules" "all")) ""))
+             (_wgm (sh/write-atomic (cat td "/.gitmodules") "[submodule \"ext/sub\"]\n\tpath = ext/sub\n\turl = https://example.invalid/x.git\n\tignore = all\n" nil))
+             (_agm (sh/exec-cmd (append g (list "add" ".gitmodules")) ""))
+             (_agl (sh/exec-cmd (append g (list "update-index" "--add" "--cacheinfo" (cat "160000," c0-sha ",ext/sub"))) ""))
+             (rc-gl (chk-st))
+             (_ugm (sh/exec-cmd (append g (list "config" "--unset" "diff.ignoreSubmodules")) ""))
+             ;; 7. Intermediate-commit add-then-delete 120000 symlink in outgoing range -> FAIL (rc!=0)
+             (_r6 (sh/exec-cmd (append g (list "reset" "--hard" "-q" "HEAD")) ""))
+             (_ln (sh/exec-cmd (list "ln" "-s" "a.c" (cat td "/ext/touch/sneaky")) ""))
+             (_as1 (sh/exec-cmd (append g (list "add" "ext/touch/sneaky")) ""))
+             (_cs1 (sh/exec-cmd (append g (list "commit" "-q" "-m" "add symlink")) ""))
+             (_rm1 (sh/exec-cmd (append g (list "rm" "-q" "ext/touch/sneaky")) ""))
+             (_cs2 (sh/exec-cmd (append g (list "commit" "-q" "-m" "del symlink")) ""))
+             (rc-sym (at (sh/exec-in-dir td nil (list run-abs "--lib-dir" lib-abs sc-abs "--base" c0-sha "--head" "HEAD" "--trusted-ref" c0-sha "--skip-review-trailer") "") 0))
+             ;; 8. Staged 100755 `#!/bin/sh` `tests/abi/stub.c` in a shrinking `tests/abi/` bucket -> FAIL (rc!=0)
+             (_r7 (sh/exec-cmd (append g (list "reset" "--hard" "-q" c0-sha)) ""))
+             (_rm-old (sh/exec-cmd (append g (list "rm" "-q" "tests/abi/old.c")) ""))
+             (_m8 (sh/mkdir-p (cat td "/tests/abi")))
+             (_w8 (sh/write-atomic (cat td "/tests/abi/stub.c") "#!/bin/sh\necho smuggled\n" nil))
+             (_ch8 (sh/exec-cmd (list "chmod" "+x" (cat td "/tests/abi/stub.c")) ""))
+             (_a8 (sh/exec-cmd (append g (list "add" "tests/abi/stub.c")) "")) (rc-st8 (chk-st))
+             (_rm (sh/rm-rf td)))
+        (st-chk (and (fx= rc-shr 0) (not (fx= rc-pk 0)) (fx= rc-mv 0) (not (fx= rc-sh 0))
+                     (fx= rc-cv 0) (not (fx= rc-gl 0)) (not (fx= rc-sym 0)) (not (fx= rc-st8 0)))
+                "live Git pipeline passes shrink/1:1 mv/in-place sh->alien-run while blocking line-pack, 100644 src/*.ALN shebang, 100755 #!/bin/sh tests/ stub, .gitmodules ignore=all 160000 gitlink, & intermediate-commit 120000 symlink" fails)))))
 ;; Runs pure unit self-tests covering all classifiers, O(N) home scanner, 2-col README check, SHA batching, & trailers.
 (def- run-self-test () -> i64 (!io !fs-ro !fs !exec !try) (let* ((em (s/hex-to-bytes "e28094")) (en (s/hex-to-bytes "e28093"))
          (pats (build-ip-patterns "secret-corp.example,my-priv-host")) (rs (s/hex-to-bytes "1e")) (f0 0)
@@ -1735,24 +2212,11 @@
                           (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln") (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln"))
                           (symlink-forbidden-p "bench/perf_guard/budgets.json") (symlink-forbidden-p "README.md"))
                      "binary blob, exact 8-file generated manifest, & budgets.json/README symlink guards pass" f0))
-         (f2 (st-chk (and (frozen-convertible-non-aln-p "ext/ml/new.CU") (frozen-convertible-non-aln-p "tools/r3_fixture.go")
-                          (frozen-convertible-non-aln-p "bench/awfy/report.py") (frozen-convertible-non-aln-p "bench/awfy/report.go")
-                          (frozen-convertible-non-aln-p "bench/audio_rt/bench_wasm.mjs") (frozen-convertible-non-aln-p "bench/playground/run_bench.mjs")
-                          (frozen-convertible-non-aln-p "ext/touch/report.py") (frozen-convertible-non-aln-p "bench/perf_guard/helper.py")
-                          (not (frozen-convertible-non-aln-p "bench/crypto/tls_baseline_openssl.c")) (not (frozen-convertible-non-aln-p "bench/sat/cdcl.rs"))
-                          (not (frozen-convertible-non-aln-p "bench/ml/llamacpp_greedy.c"))
-                          (not (frozen-convertible-non-aln-p "bench/ml/llm_pretrain_ref_pt.py")) (not (frozen-convertible-non-aln-p "bench/mini_alien.py"))
-                          (not (frozen-convertible-non-aln-p "bench/acoust_room/baseline.py")) (not (frozen-convertible-non-aln-p "bench/awfy/c/sieve.c"))
-                          (not (frozen-convertible-non-aln-p "docs/rendered/demo.cpp")) (not (frozen-convertible-non-aln-p "ext/touch/shim.m"))
-                          (not (frozen-convertible-non-aln-p "examples/alienpic/ios/App.swift"))
-                          (not (frozen-convertible-non-aln-p "examples/ml_mobile/android/Main.kt"))
-                          (not (frozen-convertible-non-aln-p "tests/multi_target/android/Host.java"))
-                          (not (frozen-convertible-non-aln-p "tests/ml/m5_conv_ref.py")))
-                     "purpose-scoped Pure-Alien freeze rejects report/wasm/run_bench harnesses while allowing rival baselines, shells, & *_ref.py" f1))
+         (f2 (st-chk-non-aln-freeze f1))
          (f3 (st-chk (and (fx> (len (check-numstat-z (list "10\t2\text/ml/rt_x.h") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\tdocs/a.md") nil)) 0)
                           (fx> (len (check-numstat-z (list "10\t0\tlib/x.py" "0\t20\text/ml/old.c") nil)) 0)
-                          (null (check-numstat-z (list "50\t0\text/ml/new_split.c" "0\t50\text/ml/old_big.c") nil)))
-                     "numstat-z isolates per-tree buckets (no cross-tree offset), allows same-tree split, and rejects binary .md/.aln" f2))
+                          (null (check-numstat-z (list "50\t0\text/ml/existing_a.c" "0\t50\text/ml/existing_b.c") nil)))
+                     "numstat-z isolates per-tree buckets (no cross-tree offset), allows zero-net edit of existing files, and rejects binary .md/.aln" f2))
          (f4 (st-chk (and (fx> (len (ip-hit-reason "src/a.aln" (cat "host svc." "internal.example") pats)) 0)
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "2>/" "home/jdoe/err.log") pats)) 0)
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "<code>/" "home/jdoe/x</code>") pats)) 0)
