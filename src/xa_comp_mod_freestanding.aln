@@ -133,6 +133,7 @@
         ((equal a "--out-elf") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "out-elf" rest a)))
         ((equal a "--out-bin") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "out-bin" rest a)))
         ((equal a "--emit-header") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-header" rest a)))
+        ((equal a "--header-size-t") (xa-fs-parse-cli rest (put opts "header-size-t" t)))
         ((equal a "--emit-symmap") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-symmap" rest a)))
         ((equal a "--emit-mir") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-mir" rest a)))
         ((equal a "--base-addr") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "base-addr" rest a)))
@@ -1727,13 +1728,13 @@
     (bytes-concat (list ehdr phdr (xa-fs-zeros (fx- text-off 120)) code-bytes
                         (xa-fs-zeros pad-sym) sym-str str-str shstr (xa-fs-zeros pad-shdr) shdrs))))
 
-;; True when `s` is a C99 or C++20 reserved keyword.
+;; True when `s` is a C99, C23, or C++20 reserved keyword or `<stddef.h>` C23 macro (`unreachable`).
 (def- xa-fs-c-keyword-p (s)
-  (xa-set-has s " alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq typeof typeof_unqual _Bool _Complex _Imaginary "))
+  (xa-set-has s " alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq typeof typeof_unqual unreachable _Bool _Complex _Imaginary "))
 
 ;; True when `s` collides with a standard `<stdint.h>` or `<stddef.h>` typedef or macro name.
 (def- xa-fs-stdint-ident-p (s)
-  (xa-set-has s " size_t ptrdiff_t max_align_t rsize_t nullptr_t offsetof NULL int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t intmax_t uintmax_t int_least8_t int_least16_t int_least32_t int_least64_t uint_least8_t uint_least16_t uint_least32_t uint_least64_t int_fast8_t int_fast16_t int_fast32_t int_fast64_t uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX SIZE_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C UINT64_C INTMAX_C UINTMAX_C "))
+  (xa-set-has s " size_t ptrdiff_t max_align_t rsize_t nullptr_t offsetof NULL wint_t sig_atomic_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t intmax_t uintmax_t int_least8_t int_least16_t int_least32_t int_least64_t uint_least8_t uint_least16_t uint_least32_t uint_least64_t int_fast8_t int_fast16_t int_fast32_t int_fast64_t uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX SIZE_MAX RSIZE_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C UINT64_C INTMAX_C UINTMAX_C INT8_WIDTH INT16_WIDTH INT32_WIDTH INT64_WIDTH UINT8_WIDTH UINT16_WIDTH UINT32_WIDTH UINT64_WIDTH INT_LEAST8_WIDTH INT_LEAST16_WIDTH INT_LEAST32_WIDTH INT_LEAST64_WIDTH UINT_LEAST8_WIDTH UINT_LEAST16_WIDTH UINT_LEAST32_WIDTH UINT_LEAST64_WIDTH INT_FAST8_WIDTH INT_FAST16_WIDTH INT_FAST32_WIDTH INT_FAST64_WIDTH UINT_FAST8_WIDTH UINT_FAST16_WIDTH UINT_FAST32_WIDTH UINT_FAST64_WIDTH INTPTR_WIDTH UINTPTR_WIDTH INTMAX_WIDTH UINTMAX_WIDTH PTRDIFF_WIDTH SIG_ATOMIC_WIDTH SIZE_WIDTH WCHAR_WIDTH WINT_WIDTH "))
 
 ;; Convert ASCII lowercase letters in `s` to uppercase for case-insensitive macro/header collision checks.
 (def- xa-fs-upcase-loop (s i n acc)
@@ -1755,9 +1756,15 @@
     ((fx>= (string-find s "__" 0) 0)
      (error (cat "freestanding --emit-header: reserved '__' identifier forbidden for " (cat ctx (cat ": " s)))))
     ((xa-fs-c-keyword-p s)
-     (error (cat "freestanding --emit-header: C99/C++20 keyword forbidden for " (cat ctx (cat ": " s)))))
+     (error (cat "freestanding --emit-header: C99/C23/C++20 keyword forbidden for " (cat ctx (cat ": " s)))))
+    ((xa-set-has s " linux unix errno stdin stdout stderr ")
+     (error (cat "freestanding --emit-header: predefined C/GNU macro forbidden for " (cat ctx (cat ": " s)))))
+    ((equal s "std")
+     (error (cat "freestanding --emit-header: C++ reserved namespace 'std' forbidden for " (cat ctx (cat ": " s)))))
     ((or (xa-fs-stdint-ident-p s) (xa-fs-stdint-ident-p (xa-fs-upcase s)))
      (error (cat "freestanding --emit-header: <stdint.h> identifier collision for " (cat ctx (cat ": " s)))))
+    ((xa-ffi-c-std-macro-p s)
+     (error (cat "freestanding --emit-header: C/C++ standard-header macro/type collision for " (cat ctx (cat ": " s)))))
     (t s)))
 
 ;; Sanitize header basename into an uppercase single-underscore guard token (never containing `__`).
@@ -1810,7 +1817,7 @@
       (xa-fs-hdr-structs (cdr structs) (car fr) (cons "\n" (cdr fr))))))
 
 ;; Build flattened C parameter list for one leaf, rejecting invalid/reserved/duplicate/macro-colliding parameter names.
-(def- xa-fs-hdr-params (ps fn-nm macro-m seen-p acc)
+(def- xa-fs-hdr-params (ps fn-nm macro-m seen-p size-t-p acc)
   (if (null ps)
     (if (null acc) "void" (xa-fs-join (reverse acc) ", " nil))
     (let* ((p (car ps)) (pnm (nth 0 p)) (pk (nth 1 p)))
@@ -1821,7 +1828,7 @@
                 (_dup (if (or (has seen-p uk) (has macro-m uk))
                         (error (cat "freestanding --emit-header: parameter name collision: " pnm)) t))
                 (cty (if (pairp pk) (xa-fs-hdr-ptr-ctype pk) (xa-fs-hdr-scalar-ctype pk))))
-           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put seen-p uk t) (cons (cat cty pnm) acc))))
+           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put seen-p uk t) size-t-p (cons (cat cty pnm) acc))))
         (t
          (let* ((bnm (cat pnm "_base")) (lnm (cat pnm "_len"))
                 (ub (xa-fs-upcase bnm)) (ul (xa-fs-upcase lnm))
@@ -1829,9 +1836,10 @@
                 (_ok2 (xa-fs-check-c-ident lnm (cat "slice len param of " fn-nm)))
                 (_d1 (if (or (has seen-p ub) (has macro-m ub) (has seen-p ul) (has macro-m ul) (equal ub ul))
                        (error (cat "freestanding --emit-header: slice parameter collision for " pnm)) t))
-                (ptyp (xa-fs-hdr-slice-ctype pk)))
-           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t)
-             (cons (cat "int64_t " lnm) (cons (cat ptyp bnm) acc)))))))))
+                (ptyp (xa-fs-hdr-slice-ctype pk))
+                (ltyp (if size-t-p "size_t " "int64_t ")))
+           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t) size-t-p
+             (cons (cat ltyp lnm) (cons (cat ptyp bnm) acc)))))))))
 
 ;; Collect uppercased exported leaf function names into `m` for pairwise parameter-vs-function header collision checks.
 (def- xa-fs-hdr-fn-set (leaves m)
@@ -1843,20 +1851,23 @@
     (xa-fs-pub-leaves (cdr leaves) (if (nth 5 (car leaves)) acc (cons (car leaves) acc)))))
 
 ;; Emit C prototypes for all exported leaves, enforcing pairwise collision rejection across macros, functions, and params.
-(def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m lines-acc)
+(def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m size-t-p lines-acc)
   (if (null leaves)
     (reverse lines-acc)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf)) (rty (nth 6 lf))
            (_ok (xa-fs-check-c-ident emit "exported leaf function"))
+           (_std (if (xa-ffi-c-stdlib-export-p emit)
+                   (error (cat "freestanding --emit-header: C/C++ standard-library symbol collision for exported leaf function: " emit))
+                   t))
            (uk (xa-fs-upcase emit))
            (_dup (if (or (has macro-m uk) (has glob-m uk))
                    (error (cat "freestanding --emit-header: identifier collision with " emit)) t))
-           (pstr (xa-fs-hdr-params ps emit all-fn-m (map) nil)))
-      (xa-fs-hdr-protos (cdr leaves) macro-m all-fn-m (put glob-m uk t)
+           (pstr (xa-fs-hdr-params ps emit all-fn-m (map) size-t-p nil)))
+      (xa-fs-hdr-protos (cdr leaves) macro-m all-fn-m (put glob-m uk t) size-t-p
         (cons (bytes-concat (list (xa-fs-hdr-ret-ctype rty) emit "(" pstr ");\n")) lines-acc)))))
 
 ;; Build complete freestanding C99/C11+C++20 `extern "C"` header text (`#include <stdint.h>` + `#include <stddef.h>`).
-(def- xa-fs-build-header (hdr-path structs leaves hidden-p)
+(def- xa-fs-build-header (hdr-path structs leaves hidden-p size-t-p)
   (let* ((pub (xa-fs-pub-leaves leaves nil))
          (guard (xa-fs-check-c-ident (xa-fs-header-guard hdr-path) "header guard"))
          (sr (xa-fs-hdr-structs structs (put (map) (xa-fs-upcase guard) t) nil))
@@ -1869,11 +1880,13 @@
          (vis-pop (if hidden-p
                     "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
                     "\n"))
-         (proto-lines (xa-fs-hdr-protos pub macro-m all-fn-m macro-m nil)))
+         (proto-lines (xa-fs-hdr-protos pub macro-m all-fn-m macro-m size-t-p nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n#include <stddef.h>\n\n"
-              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" (xa-fs-ptr-hdr-note pub))
+              (xa-fs-slice-szt-hdr-assert pub size-t-p)
+              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+              (xa-fs-ptr-hdr-note pub) (xa-fs-slice-szt-hdr-note pub size-t-p))
         (xa-append-fast struct-lines
           (xa-append-fast vis-push
             (xa-append-fast proto-lines
@@ -2099,6 +2112,8 @@
                    (error "freestanding: --android-api requires an Android target"))
                   ((and is-x64 (not (null (get opts "a64-lse"))))
                    (error "freestanding: --a64-lse/--no-a64-lse require an AArch64 target"))
+                  ((and (get opts "header-size-t") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
+                   (error "freestanding: --header-size-t requires --emit-header <path>"))
                   (t t)))
          (minos-v (xa-fs-validate-apple-ver (get opts "minos") "--minos"))
          (sdk-v (xa-fs-validate-apple-ver (get opts "sdk-version") "--sdk-version"))
@@ -2127,7 +2142,8 @@
          (get opts "emit-mir") sec-name sym-pfx leaf-align (car tm) (cdr tm) (not (null (get opts "o2")))
          (not (null (get opts "allow-priv-isa"))) (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
          (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v (not (null (get opts "hidden")))
-         (get opts "a64-lse") opt-sz (or (not (null (get opts "allow-crc32"))) static-crc32))))
+         (get opts "a64-lse") opt-sz (or (not (null (get opts "allow-crc32"))) static-crc32)
+         (not (null (get opts "header-size-t"))))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2183,6 +2199,7 @@
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc)) (flat-bytes (nth 4 enc))
          (hidden-p (vec-ref cfg 24))
+         (size-t-p (vec-ref cfg 28))
          (macho-obj (if (and (stringp out-obj) (xa-tgt-apple-p td))
                       (xa-fs-build-macho-obj td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
                         (xa-fs-layout-to-ldefs lay nil) (xa-fs-layout-to-gdefs lay hidden-p nil)
@@ -2190,7 +2207,7 @@
                       nil))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p)) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p)) outs) outs))
          (outs (if (stringp emit-mir) (cons (cons emit-mir (xa-fs-build-mir isa prepped leaves lfuncs)) outs) outs))
          (outs (if want-sym
                  (let* ((sym-pair (if (stringp macho-obj) (xa-fs-macho-extract-symmap-info macho-obj) (cons code-bytes r4s)))
