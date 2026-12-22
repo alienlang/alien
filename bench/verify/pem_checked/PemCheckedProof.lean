@@ -12,6 +12,8 @@ import PemCheckedExtracted
 
 namespace PemCheckedProof
 open AlienPrelude PemCheckedExtracted
+section Universal
+variable [AValModel]
 set_option linter.unusedSectionVars false
 set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
@@ -128,125 +130,223 @@ private theorem meta_fail_indep (mt1 mt2 : List Int)
   unfold pem_checked_meta_fail_typed
   exact meta_write_indep mt1 mt2 hm1 hm2 err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) i hi0 hi1
 
-private theorem scan_body_into_len_nat (k : Nat) :
-    ∀ (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int)
-      (mt : List Int),
-    aI64VecLenTyped (pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt (↑k) (by omega)) =
-      aI64VecLenTyped mt := by
-  induction k with
+
+/-! ### AVal-Level Meta & Body-Scan Helpers (Mechanical `AVal` Extraction) -/
+
+private theorem aTruth_aBool_true : aTruth (aBool true) = true := rfl
+private theorem aTruth_aBool_false : aTruth (aBool false) = false := rfl
+private theorem aGuardTy_true (x v : AVal) : aGuardTy true x v = v := rfl
+private theorem aIsU8Vec_u8vec (xs : List Int) : aIsU8Vec (AVal.u8vec xs) = true := rfl
+private theorem aIsI64Vec_i64vec (xs : List Int) : aIsI64Vec (AVal.i64vec xs) = true := rfl
+
+private theorem put_i64_av_eq (mt : List Int) (i v : Int)
+    (hi : aIn61 (AVal.int i) = true) (hv : aIn61 (AVal.int v) = true)
+    (h0 : 0 ≤ i) (h1 : i < (mt.length : Int)) :
+    pem_checked_put_i64 (AVal.i64vec mt) (AVal.int i) (AVal.int v) =
+      AVal.i64vec (mt.set i.toNat v) := by
+  have h1' : ¬ (i ≥ Int.ofNat mt.length) := by rw [Int.ofNat_eq_natCast]; omega
+  unfold pem_checked_put_i64
+  simp only [aIsI64Vec, hi, hv, aGuardTy, aGuard, aI64VecLen, aGe, aLt,
+             show (i ≥ 0) = true by simp; omega,
+             show (i < (mt.length : Int)) = true by simp; omega,
+             decide_true, aTruth_aBool_true, ↓reduceIte,
+             aI64VecSet, show ¬ (i < 0) by omega, h1', decide_false, Bool.or_self, Bool.false_eq_true]
+
+private theorem meta_write_av_eq (mt : List Int) (hm : 10 ≤ mt.length)
+    (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int)
+    (h0 : aIn61 (AVal.int s0) = true) (h1 : aIn61 (AVal.int s1) = true)
+    (h2 : aIn61 (AVal.int s2) = true) (h3 : aIn61 (AVal.int s3) = true)
+    (h4 : aIn61 (AVal.int s4) = true) (h5 : aIn61 (AVal.int s5) = true)
+    (h6 : aIn61 (AVal.int s6) = true) (h7 : aIn61 (AVal.int s7) = true)
+    (h8 : aIn61 (AVal.int s8) = true) (h9 : aIn61 (AVal.int s9) = true) :
+    ∃ mt', pem_checked_meta_write (AVal.i64vec mt) (AVal.int s0) (AVal.int s1) (AVal.int s2)
+        (AVal.int s3) (AVal.int s4) (AVal.int s5) (AVal.int s6) (AVal.int s7) (AVal.int s8) (AVal.int s9) =
+      AVal.i64vec mt' ∧
+      mt'.length = mt.length ∧
+      (∀ i : Int, 0 ≤ i → i < 10 →
+        aI64VecRef (AVal.i64vec mt') (AVal.int i) =
+        AVal.int (if i = 0 then s0 else if i = 1 then s1 else if i = 2 then s2 else if i = 3 then s3
+                  else if i = 4 then s4 else if i = 5 then s5 else if i = 6 then s6 else if i = 7 then s7
+                  else if i = 8 then s8 else s9)) := by
+  have hk : ∀ k : Int, 0 ≤ k → k < 10 → aIn61 (AVal.int k) = true := by
+    intro k hk0 hk1; simp only [aIn61, decide_eq_true_eq]; omega
+  unfold pem_checked_meta_write
+  simp only [aIsI64Vec, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, aGuardTy, aGuard,
+             aI64VecLen, aLt, show ¬ ((mt.length : Int) < 10) by omega,
+             decide_false, aTruth_aBool_false, ↓reduceIte]
+  rw [put_i64_av_eq mt 0 s0 (hk 0 (by omega) (by omega)) h0 (by omega) (by omega)]
+  rw [put_i64_av_eq _ 1 s1 (hk 1 (by omega) (by omega)) h1 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 2 s2 (hk 2 (by omega) (by omega)) h2 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 3 s3 (hk 3 (by omega) (by omega)) h3 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 4 s4 (hk 4 (by omega) (by omega)) h4 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 5 s5 (hk 5 (by omega) (by omega)) h5 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 6 s6 (hk 6 (by omega) (by omega)) h6 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 7 s7 (hk 7 (by omega) (by omega)) h7 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 8 s8 (hk 8 (by omega) (by omega)) h8 (by omega) (by simp; omega)]
+  rw [put_i64_av_eq _ 9 s9 (hk 9 (by omega) (by omega)) h9 (by omega) (by simp; omega)]
+  refine ⟨_, rfl, by simp, ?_⟩
+  intro i hi0 hi1
+  simp only [aI64VecRef, show ¬ (i < 0) by omega, ↓reduceIte]
+  have hcases : i = 9 ∨ i = 8 ∨ i = 7 ∨ i = 6 ∨ i = 5 ∨ i = 4 ∨ i = 3 ∨ i = 2 ∨ i = 1 ∨ i = 0 := by omega
+  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals
+    repeat (rw [List.getElem?_set_ne (by omega)])
+    rw [List.getElem?_set_self (by simp; omega)]
+    rfl
+
+private def metaEq (v1 v2 : AVal) : Prop :=
+  v1 = v2 ∨
+  (aIsI64Vec v1 = true ∧ aIsI64Vec v2 = true ∧
+   (∀ i : Int, 0 ≤ i → i < 10 → aI64VecRef v1 (AVal.int i) = aI64VecRef v2 (AVal.int i)) ∧
+   pem_checked_pem_meta_rc v1 = pem_checked_pem_meta_rc v2)
+
+private theorem metaEq_refl (v : AVal) : metaEq v v := Or.inl rfl
+
+private theorem metaEq_elim {v1 v2 : AVal} (h : metaEq v1 v2) :
+    (∀ i : Int, 0 ≤ i → i < 10 → aI64VecRef v1 (AVal.int i) = aI64VecRef v2 (AVal.int i)) ∧
+    pem_checked_pem_meta_rc v1 = pem_checked_pem_meta_rc v2 := by
+  rcases h with rfl | ⟨_, _, href, hrc⟩
+  · exact ⟨fun _ _ _ => rfl, rfl⟩
+  · exact ⟨href, hrc⟩
+
+private theorem metaEq_guard (b : Bool) (v1 v2 : AVal) (h : metaEq v1 v2) :
+    metaEq (aGuard b v1) (aGuard b v2) := by
+  cases b
+  · simp only [aGuard, Bool.false_eq_true, ↓reduceIte]; exact Or.inl rfl
+  · simp only [aGuard, ↓reduceIte]; exact h
+
+private theorem metaEq_ite (c : Prop) [Decidable c] (t1 t2 e1 e2 : AVal)
+    (ht : c → metaEq t1 t2) (he : ¬ c → metaEq e1 e2) :
+    metaEq (if c then t1 else e1) (if c then t2 else e2) := by
+  by_cases hc : c
+  · simp only [hc, ↓reduceIte]; exact ht hc
+  · simp only [hc, ↓reduceIte]; exact he hc
+
+private theorem metaEq_guardTy {v1 v2 : AVal} (h : metaEq v1 v2) :
+    metaEq (aGuardTy (aIsI64Vec v1) v1 v1) (aGuardTy (aIsI64Vec v2) v2 v2) := by
+  rcases h with rfl | ⟨h1, h2, href, hrc⟩
+  · exact Or.inl rfl
+  · simp only [aGuardTy, h1, h2, ↓reduceIte]
+    exact Or.inr ⟨h1, h2, href, hrc⟩
+
+private theorem meta_write_av_indep (mt1 mt2 : List Int) (hm1 : 10 ≤ mt1.length) (hm2 : 10 ≤ mt2.length)
+    (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : AVal) :
+    metaEq (pem_checked_meta_write (AVal.i64vec mt1) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9)
+           (pem_checked_meta_write (AVal.i64vec mt2) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) := by
+  by_cases h : aIn61 s0 = true ∧ aIn61 s1 = true ∧ aIn61 s2 = true ∧ aIn61 s3 = true ∧ aIn61 s4 = true ∧
+               aIn61 s5 = true ∧ aIn61 s6 = true ∧ aIn61 s7 = true ∧ aIn61 s8 = true ∧ aIn61 s9 = true
+  · rcases h with ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
+    cases s0 with | int n0 => ?_ | _ => simp [aIn61] at h0
+    cases s1 with | int n1 => ?_ | _ => simp [aIn61] at h1
+    cases s2 with | int n2 => ?_ | _ => simp [aIn61] at h2
+    cases s3 with | int n3 => ?_ | _ => simp [aIn61] at h3
+    cases s4 with | int n4 => ?_ | _ => simp [aIn61] at h4
+    cases s5 with | int n5 => ?_ | _ => simp [aIn61] at h5
+    cases s6 with | int n6 => ?_ | _ => simp [aIn61] at h6
+    cases s7 with | int n7 => ?_ | _ => simp [aIn61] at h7
+    cases s8 with | int n8 => ?_ | _ => simp [aIn61] at h8
+    cases s9 with | int n9 => ?_ | _ => simp [aIn61] at h9
+    obtain ⟨m1, heq1, hlen1, href1⟩ := meta_write_av_eq mt1 hm1 n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 h0 h1 h2 h3 h4 h5 h6 h7 h8 h9
+    obtain ⟨m2, heq2, hlen2, href2⟩ := meta_write_av_eq mt2 hm2 n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 h0 h1 h2 h3 h4 h5 h6 h7 h8 h9
+    rw [heq1, heq2]
+    refine Or.inr ⟨rfl, rfl, fun i hi0 hi1 => by rw [href1 i hi0 hi1, href2 i hi0 hi1], ?_⟩
+    unfold pem_checked_pem_meta_rc pem_checked_get_i64
+    have href01 := href1 0 (by omega) (by omega)
+    have href02 := href2 0 (by omega) (by omega)
+    simp only [aIsI64Vec, aGuardTy, aGuard, aI64VecLen, aLt, aGe,
+               show ¬ ((m1.length : Int) < 10) by omega, show ¬ ((m2.length : Int) < 10) by omega,
+               show ((0 : Int) < (m1.length : Int)) by omega, show ((0 : Int) < (m2.length : Int)) by omega,
+               show ((0 : Int) ≥ 0) by omega,
+               show aIn61 (AVal.int 0) = true by decide,
+               decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false,
+               href01, href02, Bool.false_eq_true, ↓reduceIte]
+  · refine Or.inl ?_
+    unfold pem_checked_meta_write
+    simp only [aIsI64Vec, aGuardTy, ↓reduceIte]
+    by_cases h0 : aIn61 s0 = true <;> simp only [h0, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h1 : aIn61 s1 = true <;> simp only [h1, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h2 : aIn61 s2 = true <;> simp only [h2, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h3 : aIn61 s3 = true <;> simp only [h3, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h4 : aIn61 s4 = true <;> simp only [h4, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h5 : aIn61 s5 = true <;> simp only [h5, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h6 : aIn61 s6 = true <;> simp only [h6, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h7 : aIn61 s7 = true <;> simp only [h7, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h8 : aIn61 s8 = true <;> simp only [h8, aGuard, Bool.false_eq_true, ↓reduceIte]
+    by_cases h9 : aIn61 s9 = true <;> simp only [h9, aGuard, Bool.false_eq_true, ↓reduceIte]
+    exact absurd ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ h
+
+private theorem meta_fail_av_indep (mt1 mt2 : List Int) (hm1 : 10 ≤ mt1.length) (hm2 : 10 ≤ mt2.length)
+    (err : AVal) :
+    metaEq (pem_checked_meta_fail (AVal.i64vec mt1) err)
+           (pem_checked_meta_fail (AVal.i64vec mt2) err) := by
+  unfold pem_checked_meta_fail
+  simp only [aIsI64Vec, aGuardTy, aGuard, ↓reduceIte]
+  by_cases herr : aIn61 err = true
+  · simp only [herr, ↓reduceIte]
+    exact metaEq_guardTy (meta_write_av_indep mt1 mt2 hm1 hm2 err (AVal.int (-1)) (AVal.int (-1))
+      (AVal.int (-1)) (AVal.int (-1)) (AVal.int (-1)) (AVal.int (-1)) (AVal.int (-1)) (AVal.int (-1)) (AVal.int (-1)))
+  · simp only [herr, ↓reduceIte]; exact Or.inl rfl
+
+private theorem meta_fail_av_rc (mt : List Int) (hm : 10 ≤ mt.length) (err : Int)
+    (herr : aIn61 (AVal.int err) = true) :
+    pem_checked_pem_meta_rc (pem_checked_meta_fail (AVal.i64vec mt) (AVal.int err)) = AVal.int err := by
+  have hneg : aIn61 (AVal.int (-1)) = true := by decide
+  obtain ⟨m, heq, hlen, href⟩ := meta_write_av_eq mt hm err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) herr hneg hneg hneg hneg hneg hneg hneg hneg hneg
+  unfold pem_checked_meta_fail
+  simp only [aIsI64Vec, herr, aGuardTy, aGuard, heq, ↓reduceIte]
+  unfold pem_checked_pem_meta_rc pem_checked_get_i64
+  have href0 := href 0 (by omega) (by omega)
+  simp only [aIsI64Vec, aGuardTy, aGuard, aI64VecLen, aLt, aGe,
+             show ¬ ((m.length : Int) < 10) by omega,
+             show ((0 : Int) < (m.length : Int)) by omega,
+             show ((0 : Int) ≥ 0) by omega,
+             show aIn61 (AVal.int 0) = true by decide,
+             decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false,
+             href0, aRet61, herr, Bool.false_eq_true, ↓reduceIte]
+
+private theorem meta_fail_av_isI64Vec (mt : List Int) (hm : 10 ≤ mt.length) (err : Int)
+    (herr : aIn61 (AVal.int err) = true) :
+    aIsI64Vec (pem_checked_meta_fail (AVal.i64vec mt) (AVal.int err)) = true := by
+  have hneg : aIn61 (AVal.int (-1)) = true := by decide
+  obtain ⟨m, heq, _, _⟩ := meta_write_av_eq mt hm err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) herr hneg hneg hneg hneg hneg hneg hneg hneg hneg
+  unfold pem_checked_meta_fail
+  simp only [aIsI64Vec, herr, aGuardTy, aGuard, heq, ↓reduceIte]
+
+private theorem scan_body_into_av_indep (fuel : Nat) :
+    ∀ (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev rem : AVal)
+      (mt1 mt2 : List Int) (_hm1 : 10 ≤ mt1.length) (_hm2 : 10 ≤ mt2.length),
+    metaEq (pem_checked_scan_body_into fuel (AVal.u8vec buf) cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev (AVal.i64vec mt1) rem)
+           (pem_checked_scan_body_into fuel (AVal.u8vec buf) cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev (AVal.i64vec mt2) rem) := by
+  induction fuel with
   | zero =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt
-    unfold pem_checked_scan_body_into_typed
-    by_cases h1 : cur ≥ cap <;> simp only [h1, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-    · exact meta_fail_len _ _
-    · exact meta_fail_len _ _
-  | succ m ih =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt
-    conv => lhs; unfold pem_checked_scan_body_into_typed
-    by_cases h1 : cur ≥ cap
-    · simp only [h1, ↓reduceDIte]; exact meta_fail_len _ _
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      by_cases h5 : pem_checked_has_5_hyphens_p_typed buf cur cap = true
-      · simp only [h5, ↓reduceDIte]
-        by_cases hle : pem_checked_scan_line_end_typed buf cur end_ cap flags < 0
-        · simp only [hle, ↓reduceDIte]; exact meta_fail_len _ _
-        · simp only [hle, ↓reduceDIte]
-          by_cases hd : pem_checked_validate_end_line_typed buf cur (pem_checked_scan_line_end_typed buf cur end_ cap flags) end_ ls le_ st cnt flags max_der < 0
-          · simp only [hd, ↓reduceDIte]; exact meta_fail_len _ _
-          · simp only [hd, ↓reduceDIte]; exact meta_write_len _ _ _ _ _ _ _ _ _ _ _
-      · simp only [h5, Bool.false_eq_true, ↓reduceDIte]
-        by_cases h5e : (if _h : cap < end_ then pem_checked_has_5_hyphens_p_typed buf cur end_ else false) = true
-        · simp only [h5e, ↓reduceDIte]; exact meta_fail_len _ _
-        · simp only [h5e, Bool.false_eq_true, ↓reduceDIte]
-          by_cases hps : (!decide (Int.fmod (Int.fdiv st 4) 4 = 0)) = true
-          · simp only [hps, ↓reduceDIte]; exact meta_fail_len _ _
-          · simp only [hps, Bool.false_eq_true, ↓reduceDIte]
-            by_cases hprev : ((pem_checked_flag_set_p_typed flags 8 && decide (prev ≥ 0)) && !decide (prev = 64)) = true
-            · simp only [hprev, ↓reduceDIte]; exact meta_fail_len _ _
-            · simp only [hprev, Bool.false_eq_true, ↓reduceDIte]
-              by_cases hpk : pem_checked_scan_b64_line_typed buf cur end_ cap flags st < 0
-              · simp only [hpk, ↓reduceDIte]; exact meta_fail_len _ _
-              · simp only [hpk, ↓reduceDIte]
-                generalize pem_checked_scan_b64_line_typed buf cur end_ cap flags st = pk
-                by_cases hll : Int.fdiv pk 1024 - cur ≤ 0
-                · simp only [hll, ↓reduceDIte]; exact meta_fail_len _ _
-                · simp only [hll, ↓reduceDIte]
-                  by_cases h64 : (pem_checked_flag_set_p_typed flags 8 && decide (Int.fdiv pk 1024 - cur > 64)) = true
-                  · simp only [h64, ↓reduceDIte]; exact meta_fail_len _ _
-                  · simp only [h64, Bool.false_eq_true, ↓reduceDIte]
-                    by_cases hmd : 3 * Int.fdiv (cnt + (Int.fdiv pk 1024 - cur)) 4 - 2 > max_der
-                    · simp only [hmd, ↓reduceDIte]; exact meta_fail_len _ _
-                    · simp only [hmd, ↓reduceDIte]; exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    intros; unfold pem_checked_scan_body_into; exact Or.inl rfl
+  | succ f ih =>
+    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev rem mt1 mt2 hm1 hm2
+    unfold pem_checked_scan_body_into
+    simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true]
+    repeat apply metaEq_guard
+    apply metaEq_guardTy
+    apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+    intro _
+    apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+    intro _
+    apply metaEq_ite
+    · intro _
+      apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+      intro _
+      apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+      intro _; exact meta_write_av_indep mt1 mt2 hm1 hm2 _ _ _ _ _ _ _ _ _ _
+    intro _
+    apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+    intro _
+    apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+    intro _; exact ih buf _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ mt1 mt2 hm1 hm2
 
-private theorem scan_body_into_len (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int)
-    (mt : List Int) (rem : Int) (hrem : rem ≥ 0) :
-    aI64VecLenTyped (pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt rem hrem) =
-      aI64VecLenTyped mt := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le hrem
-  exact scan_body_into_len_nat k buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt
-
-private theorem scan_body_into_indep_nat (k : Nat) :
-    ∀ (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int)
-      (mt1 mt2 : List Int) (_hm1 : 10 ≤ aI64VecLenTyped mt1) (_hm2 : 10 ≤ aI64VecLenTyped mt2)
-      (i : Int) (_hi0 : 0 ≤ i) (_hi1 : i < 10),
-    aI64VecRefTyped (pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt1 (↑k) (by omega)) i =
-    aI64VecRefTyped (pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt2 (↑k) (by omega)) i := by
-  induction k with
-  | zero =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt1 mt2 hm1 hm2 i hi0 hi1
-    unfold pem_checked_scan_body_into_typed
-    by_cases h1 : cur ≥ cap <;> simp only [h1, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-    · exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-    · exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-  | succ m ih =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt1 mt2 hm1 hm2 i hi0 hi1
-    conv => lhs; unfold pem_checked_scan_body_into_typed
-    conv => rhs; unfold pem_checked_scan_body_into_typed
-    by_cases h1 : cur ≥ cap
-    · simp only [h1, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      by_cases h5 : pem_checked_has_5_hyphens_p_typed buf cur cap = true
-      · simp only [h5, ↓reduceDIte]
-        by_cases hle : pem_checked_scan_line_end_typed buf cur end_ cap flags < 0
-        · simp only [hle, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-        · simp only [hle, ↓reduceDIte]
-          by_cases hd : pem_checked_validate_end_line_typed buf cur (pem_checked_scan_line_end_typed buf cur end_ cap flags) end_ ls le_ st cnt flags max_der < 0
-          · simp only [hd, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-          · simp only [hd, ↓reduceDIte]; exact meta_write_indep mt1 mt2 hm1 hm2 _ _ _ _ _ _ _ _ _ _ i hi0 hi1
-      · simp only [h5, Bool.false_eq_true, ↓reduceDIte]
-        by_cases h5e : (if _h : cap < end_ then pem_checked_has_5_hyphens_p_typed buf cur end_ else false) = true
-        · simp only [h5e, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-        · simp only [h5e, Bool.false_eq_true, ↓reduceDIte]
-          by_cases hps : (!decide (Int.fmod (Int.fdiv st 4) 4 = 0)) = true
-          · simp only [hps, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-          · simp only [hps, Bool.false_eq_true, ↓reduceDIte]
-            by_cases hprev : ((pem_checked_flag_set_p_typed flags 8 && decide (prev ≥ 0)) && !decide (prev = 64)) = true
-            · simp only [hprev, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-            · simp only [hprev, Bool.false_eq_true, ↓reduceDIte]
-              by_cases hpk : pem_checked_scan_b64_line_typed buf cur end_ cap flags st < 0
-              · simp only [hpk, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-              · simp only [hpk, ↓reduceDIte]
-                generalize pem_checked_scan_b64_line_typed buf cur end_ cap flags st = pk
-                by_cases hll : Int.fdiv pk 1024 - cur ≤ 0
-                · simp only [hll, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-                · simp only [hll, ↓reduceDIte]
-                  by_cases h64 : (pem_checked_flag_set_p_typed flags 8 && decide (Int.fdiv pk 1024 - cur > 64)) = true
-                  · simp only [h64, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-                  · simp only [h64, Bool.false_eq_true, ↓reduceDIte]
-                    by_cases hmd : 3 * Int.fdiv (cnt + (Int.fdiv pk 1024 - cur)) 4 - 2 > max_der
-                    · simp only [hmd, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-                    · simp only [hmd, ↓reduceDIte]
-                      exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ mt1 mt2 hm1 hm2 i hi0 hi1
-
-private theorem scan_body_into_indep (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int)
-    (mt1 mt2 : List Int) (hm1 : 10 ≤ aI64VecLenTyped mt1) (hm2 : 10 ≤ aI64VecLenTyped mt2)
-    (rem : Int) (hrem : rem ≥ 0) (i : Int) (hi0 : 0 ≤ i) (hi1 : i < 10) :
-    aI64VecRefTyped (pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt1 rem hrem) i =
-    aI64VecRefTyped (pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt2 rem hrem) i := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le hrem
-  exact scan_body_into_indep_nat k buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt1 mt2 hm1 hm2 i hi0 hi1
+private theorem meta_new_av_eq :
+    pem_checked_pem_meta_new = AVal.i64vec (List.replicate 10 (-1)) := by
+  unfold pem_checked_pem_meta_new
+  simp only [aI64VecMake, aIsI64Vec, aGuardTy, show ¬ ((10 : Int) < 0) by omega, ↓reduceIte]
+  rfl
 
 /-- Universal metadata constructor invariant: `pem-meta-new` allocates 10 slots all set to `-1`,
     with `pem-meta-rc = -1`. -/
@@ -470,201 +570,229 @@ theorem pem_b64_trailing_bits_impossibility_universal :
     and `pem-validate`. -/
 theorem pem_flags_bounds_universal :
     (∀ flags : Int, pem_checked_pem_flags_valid_p_typed flags = true ↔ (0 ≤ flags ∧ flags ≤ 15)) ∧
-    (∀ (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (mt : List Int),
-      (flags < 0 ∨ flags > 15) → 10 ≤ aI64VecLenTyped mt →
-      pem_checked_pem_meta_rc_typed
-        (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt) = -1) ∧
-    (∀ (buf : List Int) (pos end_ flags mask max_pem max_der : Int),
+    (∀ (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (mt : List Int),
+      aIn61 (AVal.int pos) = true → aIn61 (AVal.int end_) = true →
+      aIn61 (AVal.int flags) = true → aIn61 (AVal.int mask) = true →
+      aIn61 (AVal.int max_pem) = true → aIn61 (AVal.int max_der) = true →
+      (flags < 0 ∨ flags > 15) → 10 ≤ mt.length →
+      pem_checked_pem_meta_rc
+        (pem_checked_pem_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+          (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) (AVal.i64vec mt)) = AVal.int (-1)) ∧
+    (∀ (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : Int),
+      aIn61 (AVal.int pos) = true → aIn61 (AVal.int end_) = true →
+      aIn61 (AVal.int flags) = true → aIn61 (AVal.int mask) = true →
+      aIn61 (AVal.int max_pem) = true → aIn61 (AVal.int max_der) = true →
       (flags < 0 ∨ flags > 15) →
-      pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der = -1) := by
+      pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) = AVal.int (-1)) := by
   refine ⟨?_, ?_, ?_⟩
   · intro flags; unfold pem_checked_pem_flags_valid_p_typed
     simp only [Bool.and_eq_true, decide_eq_true_eq, ge_iff_le]
-  · intro buf pos end_ flags mask max_pem max_der mt hfl hmt
-    have hinv : pem_checked_pem_flags_valid_p_typed flags = false := by
-      unfold pem_checked_pem_flags_valid_p_typed
-      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
-    unfold pem_checked_pem_validate_into_typed
-    simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, hinv, Bool.not_false, ↓reduceDIte]
-    by_cases hcb : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true
-    · simp only [hcb, ↓reduceDIte]; exact meta_fail_rc mt hmt (-1)
-    · simp only [hcb, Bool.false_eq_true, ↓reduceDIte]; exact meta_fail_rc mt hmt (-1)
-  · intro buf pos end_ flags mask max_pem max_der hfl
-    have hinv : pem_checked_pem_flags_valid_p_typed flags = false := by
-      unfold pem_checked_pem_flags_valid_p_typed
-      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
-    unfold pem_checked_pem_validate_typed
-    simp only [hinv, Bool.not_false, ↓reduceDIte]
-    by_cases hcb : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true
-    · simp only [hcb, ↓reduceDIte]
-    · simp only [hcb, Bool.false_eq_true, ↓reduceDIte]
+  · intro fuel buf pos end_ flags mask max_pem max_der mt hpos hend hfl hmk hmp hmd hbad hmt
+    have hinv : pem_checked_pem_flags_valid_p (AVal.int flags) = AVal.nil := by
+      unfold pem_checked_pem_flags_valid_p
+      simp only [hfl, aGuard, aGe, aLe, ↓reduceIte]
+      rcases hbad with hlt | hgt
+      · simp only [show ¬ (flags ≥ 0) by omega, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      · by_cases h0 : flags ≥ 0
+        · simp only [h0, decide_true, aTruth_aBool_true, show ¬ (flags ≤ 15) by omega, decide_false, ↓reduceIte]; rfl
+        · simp only [h0, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+    have htr_not_nil : aTruth (aNot AVal.nil) = true := rfl
+    have hfb : pem_checked_pem_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int max_pem) (AVal.int max_der) = AVal.int (-1) := by
+      unfold pem_checked_pem_find_begin
+      simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmp, hmd, aGuardTy_true, aGuard, ↓reduceIte]
+      rw [hinv]
+      generalize aNot (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_)) = xcb
+      by_cases hcb : aTruth xcb = true
+      · simp only [hcb, ↓reduceIte]; rfl
+      · simp only [hcb, htr_not_nil, Bool.false_eq_true, ↓reduceIte]; rfl
+    unfold pem_checked_pem_validate_into
+    simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard,
+               aI64VecLen, aLt, show ¬ ((mt.length : Int) < 10) by omega,
+               decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte, hfb,
+               show ((-1 : Int) < 0) by omega, decide_true, aTruth_aBool_true]
+    rw [meta_fail_av_isI64Vec mt hmt (-1) (by decide), aGuardTy_true, meta_fail_av_rc mt hmt (-1) (by decide)]
+  · intro fuel buf pos end_ flags mask max_pem max_der hpos hend hfl hmk hmp hmd hbad
+    have hinv : pem_checked_pem_flags_valid_p (AVal.int flags) = AVal.nil := by
+      unfold pem_checked_pem_flags_valid_p
+      simp only [hfl, aGuard, aGe, aLe, ↓reduceIte]
+      rcases hbad with hlt | hgt
+      · simp only [show ¬ (flags ≥ 0) by omega, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      · by_cases h0 : flags ≥ 0
+        · simp only [h0, decide_true, aTruth_aBool_true, show ¬ (flags ≤ 15) by omega, decide_false, ↓reduceIte]; rfl
+        · simp only [h0, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+    have htr_not_nil : aTruth (aNot AVal.nil) = true := rfl
+    unfold pem_checked_pem_validate
+    simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard, ↓reduceIte]
+    rw [hinv]
+    generalize aNot (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_)) = xcb
+    by_cases hcb : aTruth xcb = true
+    · simp only [hcb, ↓reduceIte]; rfl
+    · simp only [hcb, htr_not_nil, Bool.false_eq_true, ↓reduceIte]; rfl
+
 
 /-- Universal undersized-meta fail-closed guarantee: if `mt.length < 10`, `pem-validate-into`
     leaves `mt` untouched and `pem-meta-rc` returns `-1`. -/
 theorem pem_validate_into_undersized_meta_universal
-    (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (mt : List Int)
-    (hsmall : aI64VecLenTyped mt < 10) :
-    pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt = mt ∧
-    pem_checked_pem_meta_rc_typed
-      (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt) = -1 := by
-  have heq : pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt = mt := by
-    unfold pem_checked_pem_validate_into_typed
-    simp only [hsmall, ↓reduceDIte]
+    (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (mt : List Int)
+    (hpos : aIn61 (AVal.int pos) = true) (hend : aIn61 (AVal.int end_) = true)
+    (hfl : aIn61 (AVal.int flags) = true) (hmk : aIn61 (AVal.int mask) = true)
+    (hmp : aIn61 (AVal.int max_pem) = true) (hmd : aIn61 (AVal.int max_der) = true)
+    (hsmall : mt.length < 10) :
+    pem_checked_pem_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+      (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) (AVal.i64vec mt) =
+      AVal.i64vec mt ∧
+    pem_checked_pem_meta_rc
+      (pem_checked_pem_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) (AVal.i64vec mt)) =
+      AVal.int (-1) := by
+  have heq :
+      pem_checked_pem_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) (AVal.i64vec mt) =
+      AVal.i64vec mt := by
+    unfold pem_checked_pem_validate_into
+    simp only [aIsU8Vec, aIsI64Vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy, aGuard,
+               aI64VecLen, aLt, show (mt.length : Int) < 10 by omega,
+               decide_true, aTruth_aBool_true, ↓reduceIte]
   refine ⟨heq, ?_⟩
-  rw [heq]; unfold pem_checked_pem_meta_rc_typed; simp only [hsmall, ↓reduceDIte]
+  rw [heq]; unfold pem_checked_pem_meta_rc
+  simp only [aIsI64Vec, aGuardTy, aI64VecLen, aLt, show (mt.length : Int) < 10 by omega,
+             decide_true, aTruth_aBool_true, aRet61, show aIn61 (AVal.int (-1)) = true by decide, ↓reduceIte]
+
+private theorem validate_into_av_indep (fuel : Nat)
+    (buf : List Int) (pos end_ flags mask max_pem max_der : AVal) (mt1 mt2 : List Int)
+    (hm1 : 10 ≤ mt1.length) (hm2 : 10 ≤ mt2.length) :
+    (∀ i : Int, 0 ≤ i → i < 10 →
+      aI64VecRef (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der (AVal.i64vec mt1)) (AVal.int i) =
+      aI64VecRef (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der (AVal.i64vec mt2)) (AVal.int i)) ∧
+    pem_checked_pem_meta_rc (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der (AVal.i64vec mt1)) =
+    pem_checked_pem_meta_rc (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der (AVal.i64vec mt2)) := by
+  apply metaEq_elim
+  unfold pem_checked_pem_validate_into
+  simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true, aI64VecLen, aLt,
+             show ¬ ((mt1.length : Int) < 10) by omega, show ¬ ((mt2.length : Int) < 10) by omega,
+             decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+  repeat apply metaEq_guard
+  apply metaEq_guardTy
+  apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+  intro _
+  apply metaEq_ite; · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+  intro _
+  unfold pem_checked_scan_body_meta
+  simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true]
+  repeat apply metaEq_guard
+  apply metaEq_guardTy
+  apply metaEq_ite
+  · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+  · intro _
+    unfold pem_checked_scan_body_into_run
+    simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true]
+    repeat apply metaEq_guard
+    apply metaEq_guardTy
+    apply metaEq_ite
+    · intro _; exact meta_fail_av_indep mt1 mt2 hm1 hm2 _
+    · intro _; exact scan_body_into_av_indep fuel buf _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ mt1 mt2 hm1 hm2
 
 /-- Universal reused-meta overwrite independence: for any two metadata buffers `mt1, mt2` of
     length `≥ 10`, `pem-validate-into` writes identical values to all 10 slots `[0..9]`
     regardless of any stale prior contents. -/
 theorem pem_validate_into_reused_overwrite_universal
-    (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (mt1 mt2 : List Int)
-    (hm1 : 10 ≤ aI64VecLenTyped mt1) (hm2 : 10 ≤ aI64VecLenTyped mt2) :
+    (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : AVal) (mt1 mt2 : List Int)
+    (hm1 : 10 ≤ mt1.length) (hm2 : 10 ≤ mt2.length) :
     ∀ i : Int, 0 ≤ i → i < 10 →
-      aI64VecRefTyped
-        (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt1) i =
-      aI64VecRefTyped
-        (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt2) i := by
-  intro i hi0 hi1
-  unfold pem_checked_pem_validate_into_typed
-  simp only [show ¬ (aI64VecLenTyped mt1 < 10) by omega,
-             show ¬ (aI64VecLenTyped mt2 < 10) by omega, ↓reduceDIte]
-  by_cases h1 : (if _h : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true then true else if _h : (!pem_checked_pem_flags_valid_p_typed flags) = true then true else if _h : max_pem < 0 then true else decide (max_der < 0)) = true
-  · simp only [h1, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 (-1) i hi0 hi1
-  · simp only [h1, Bool.false_eq_true, ↓reduceDIte]
-    by_cases h2 : ((!pem_checked_flag_set_p_typed flags 2) && decide (end_ - pos > max_pem)) = true
-    · simp only [h2, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 (-13) i hi0 hi1
-    · simp only [h2, Bool.false_eq_true, ↓reduceDIte]
-      by_cases h3 : pos = end_
-      · simp only [h3, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 (-2) i hi0 hi1
-      · simp only [h3, ↓reduceDIte]
-        generalize (if _h : end_ - pos > max_pem then pos + max_pem else end_) = cap
-        by_cases h4 : pos = cap
-        · simp only [h4, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-        · simp only [h4, ↓reduceDIte]
-          generalize pem_checked_find_begin_typed buf pos end_ cap flags = bs
-          by_cases h5 : bs < 0
-          · simp only [h5, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 bs i hi0 hi1
-          · simp only [h5, ↓reduceDIte]
-            generalize pem_checked_scan_line_end_typed buf bs end_ cap flags = ble
-            by_cases h6 : ble < 0
-            · simp only [h6, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 ble i hi0 hi1
-            · simp only [h6, ↓reduceDIte]
-              by_cases h7 : (if _h : ble - bs < 17 then true else !pem_checked_has_5_hyphens_p_typed buf (ble - 5) ble) = true
-              · simp only [h7, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 (-5) i hi0 hi1
-              · simp only [h7, Bool.false_eq_true, ↓reduceDIte]
-                generalize pem_checked_pem_classify_label_typed buf (bs + 11) (ble - 5) = lid
-                by_cases h8 : lid < 0
-                · simp only [h8, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 lid i hi0 hi1
-                · simp only [h8, ↓reduceDIte]
-                  by_cases h9 : (!pem_checked_pem_label_allowed_p_typed mask lid) = true
-                  · simp only [h9, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-                  · simp only [h9, Bool.false_eq_true, ↓reduceDIte]
-                    unfold pem_checked_scan_body_meta_typed
-                    by_cases h10 : pem_checked_line_next_typed buf ble end_ > cap
-                    · simp only [h10, ↓reduceDIte]; exact meta_fail_indep mt1 mt2 hm1 hm2 _ i hi0 hi1
-                    · simp only [h10, ↓reduceDIte]
-                      exact scan_body_into_indep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ mt1 mt2 hm1 hm2 _ _ i hi0 hi1
-
-private theorem validate_into_len (buf : List Int) (pos end_ flags mask max_pem max_der : Int)
-    (mt : List Int) :
-    aI64VecLenTyped (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt) =
-      aI64VecLenTyped mt := by
-  unfold pem_checked_pem_validate_into_typed
-  by_cases h0 : aI64VecLenTyped mt < 10
-  · simp only [h0, ↓reduceDIte]
-  · simp only [h0, ↓reduceDIte]
-    by_cases h1 : (if _h : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true then true else if _h : (!pem_checked_pem_flags_valid_p_typed flags) = true then true else if _h : max_pem < 0 then true else decide (max_der < 0)) = true
-    · simp only [h1, ↓reduceDIte]; exact meta_fail_len mt (-1)
-    · simp only [h1, Bool.false_eq_true, ↓reduceDIte]
-      by_cases h2 : ((!pem_checked_flag_set_p_typed flags 2) && decide (end_ - pos > max_pem)) = true
-      · simp only [h2, ↓reduceDIte]; exact meta_fail_len mt (-13)
-      · simp only [h2, Bool.false_eq_true, ↓reduceDIte]
-        by_cases h3 : pos = end_
-        · simp only [h3, ↓reduceDIte]; exact meta_fail_len mt (-2)
-        · simp only [h3, ↓reduceDIte]
-          generalize (if _h : end_ - pos > max_pem then pos + max_pem else end_) = cap
-          by_cases h4 : pos = cap
-          · simp only [h4, ↓reduceDIte]; exact meta_fail_len mt (-13)
-          · simp only [h4, ↓reduceDIte]
-            generalize pem_checked_find_begin_typed buf pos end_ cap flags = bs
-            by_cases h5 : bs < 0
-            · simp only [h5, ↓reduceDIte]; exact meta_fail_len mt bs
-            · simp only [h5, ↓reduceDIte]
-              generalize pem_checked_scan_line_end_typed buf bs end_ cap flags = ble
-              by_cases h6 : ble < 0
-              · simp only [h6, ↓reduceDIte]; exact meta_fail_len mt ble
-              · simp only [h6, ↓reduceDIte]
-                by_cases h7 : (if _h : ble - bs < 17 then true else !pem_checked_has_5_hyphens_p_typed buf (ble - 5) ble) = true
-                · simp only [h7, ↓reduceDIte]; exact meta_fail_len mt (-5)
-                · simp only [h7, Bool.false_eq_true, ↓reduceDIte]
-                  generalize pem_checked_pem_classify_label_typed buf (bs + 11) (ble - 5) = lid
-                  by_cases h8 : lid < 0
-                  · simp only [h8, ↓reduceDIte]; exact meta_fail_len mt lid
-                  · simp only [h8, ↓reduceDIte]
-                    by_cases h9 : (!pem_checked_pem_label_allowed_p_typed mask lid) = true
-                    · simp only [h9, ↓reduceDIte]; exact meta_fail_len mt (-8)
-                    · simp only [h9, Bool.false_eq_true, ↓reduceDIte]
-                      unfold pem_checked_scan_body_meta_typed
-                      by_cases h10 : pem_checked_line_next_typed buf ble end_ > cap
-                      · simp only [h10, ↓reduceDIte]; exact meta_fail_len mt _
-                      · simp only [h10, ↓reduceDIte]; exact scan_body_into_len _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ mt _ _
+      aI64VecRef (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der (AVal.i64vec mt1)) (AVal.int i) =
+      aI64VecRef (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der (AVal.i64vec mt2)) (AVal.int i) :=
+  (validate_into_av_indep fuel buf pos end_ flags mask max_pem max_der mt1 mt2 hm1 hm2).1
 
 /-- Universal wrapper propagation: `pem-validate` agrees with `pem-meta-rc (pem-validate-into ...)`
-    for any `mt` of length `≥ 10`, `pem-valid?` equals `decide (pem-validate > 0)`, and
+    for any `mt` of length `≥ 10`, `pem-valid?` equals `aGt (pem-validate ...) 0`, and
     `pem-validate-checked` wraps positive `r` in `result/ok r` and non-positive `r` in
     `result/err (pem-err-msg r)`. -/
 theorem pem_wrapper_propagation_universal
-    (buf : List Int) (pos end_ flags mask max_pem max_der : Int) :
-    (∀ mt : List Int, 10 ≤ aI64VecLenTyped mt →
-      pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der =
-      pem_checked_pem_meta_rc_typed
-        (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt)) ∧
-    pem_checked_pem_valid_p_typed buf pos end_ flags mask max_pem max_der =
-      decide (pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der > 0) ∧
-    (let r := pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der
-     (r > 0 → pem_checked_pem_validate_checked_typed buf pos end_ flags mask max_pem max_der =
-       ResultResult.result_ok r) ∧
-     (r ≤ 0 → pem_checked_pem_validate_checked_typed buf pos end_ flags mask max_pem max_der =
-       ResultResult.result_err (pem_checked_pem_err_msg_typed r))) := by
-  refine ⟨?_, rfl, ?_⟩
+    (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : Int)
+    (hpos : aIn61 (AVal.int pos) = true) (hend : aIn61 (AVal.int end_) = true)
+    (hfl : aIn61 (AVal.int flags) = true) (hmk : aIn61 (AVal.int mask) = true)
+    (hmp : aIn61 (AVal.int max_pem) = true) (hmd : aIn61 (AVal.int max_der) = true) :
+    (∀ mt : List Int, 10 ≤ mt.length →
+      pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) =
+      aRet61 (pem_checked_pem_meta_rc
+        (pem_checked_pem_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+          (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) (AVal.i64vec mt)))) ∧
+    pem_checked_pem_valid_p fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+      (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) =
+      aGt (pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+            (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)) (AVal.int 0) ∧
+    (let r := pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+                (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)
+     (aTruth (aGt r (AVal.int 0)) = true →
+       pem_checked_pem_validate_checked fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+         (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) =
+       AVal.vec [AVal.err "__data_13:result/result:result/ok", r]) ∧
+     (aTruth (aGt r (AVal.int 0)) = false →
+       pem_checked_pem_validate_checked fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+         (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) =
+       AVal.vec [AVal.err "__data_13:result/result:result/err", pem_checked_pem_err_msg r])) := by
+  refine ⟨?_, ?_, ?_⟩
   · intro mt hmt
-    have hnew : 10 ≤ aI64VecLenTyped pem_checked_pem_meta_new_typed := by
-      rw [pem_meta_new_exact.1]; omega
-    have hrc_eq :
-        pem_checked_pem_meta_rc_typed
-          (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der pem_checked_pem_meta_new_typed) =
-        pem_checked_pem_meta_rc_typed
-          (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt) := by
-      unfold pem_checked_pem_meta_rc_typed pem_checked_get_i64_typed
-      rw [validate_into_len, validate_into_len]
-      simp only [show ¬ (aI64VecLenTyped pem_checked_pem_meta_new_typed < 10) by omega,
-                 show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte,
-                 show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped pem_checked_pem_meta_new_typed))) = true by
-                   simp only [Bool.and_eq_true, decide_eq_true_eq]; omega,
-                 show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped mt))) = true by
-                   simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
-      exact pem_validate_into_reused_overwrite_universal buf pos end_ flags mask max_pem max_der
-        pem_checked_pem_meta_new_typed mt hnew hmt 0 (by omega) (by omega)
+    have hrc_eq := (validate_into_av_indep fuel buf (AVal.int pos) (AVal.int end_)
+      (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)
+      (List.replicate 10 (-1)) mt (by simp) hmt).2
+    rw [← meta_new_av_eq] at hrc_eq
     rw [← hrc_eq]
-    unfold pem_checked_pem_validate_typed
-    by_cases h1 : (if _h : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true then true else if _h : (!pem_checked_pem_flags_valid_p_typed flags) = true then true else if _h : max_pem < 0 then true else decide (max_der < 0)) = true
-    · simp only [h1, ↓reduceDIte]
-      unfold pem_checked_pem_validate_into_typed
-      simp only [show ¬ (aI64VecLenTyped pem_checked_pem_meta_new_typed < 10) by omega, h1, ↓reduceDIte]
-      exact (meta_fail_rc pem_checked_pem_meta_new_typed hnew (-1)).symm
-    · simp only [h1, Bool.false_eq_true, ↓reduceDIte]
-      by_cases h2 : ((!pem_checked_flag_set_p_typed flags 2) && decide (end_ - pos > max_pem)) = true
-      · simp only [h2, ↓reduceDIte]
-        unfold pem_checked_pem_validate_into_typed
-        simp only [show ¬ (aI64VecLenTyped pem_checked_pem_meta_new_typed < 10) by omega, h1, h2, Bool.false_eq_true, ↓reduceDIte]
-        exact (meta_fail_rc pem_checked_pem_meta_new_typed hnew (-13)).symm
-      · simp only [h2, Bool.false_eq_true, ↓reduceDIte]
+    unfold pem_checked_pem_validate
+    simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard, ↓reduceIte]
+    by_cases h1 : aTruth (let __xal_or := aNot (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_)); if aTruth __xal_or then __xal_or else let __xal_or := aNot (pem_checked_pem_flags_valid_p (AVal.int flags)); if aTruth __xal_or then __xal_or else let __xal_or := aLt (AVal.int max_pem) (AVal.int 0); if aTruth __xal_or then __xal_or else aLt (AVal.int max_der) (AVal.int 0)) = true
+    · have hfb : pem_checked_pem_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+          (AVal.int flags) (AVal.int max_pem) (AVal.int max_der) = AVal.int (-1) := by
+        unfold pem_checked_pem_find_begin
+        simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmp, hmd, aGuardTy_true, aGuard, h1, ↓reduceIte]; rfl
+      rw [h1]; simp only [↓reduceIte]
+      unfold pem_checked_pem_validate_into
+      rw [meta_new_av_eq]
+      simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard,
+                 aI64VecLen, show aTruth (aLt (AVal.int (List.replicate 10 (-1 : Int)).length) (AVal.int 10)) = false by decide,
+                 Bool.false_eq_true, ↓reduceIte]
+      rw [hfb]
+      simp only [aLt, show ((-1 : Int) < 0) by omega, decide_true, aTruth_aBool_true, ↓reduceIte]
+      rw [meta_fail_av_isI64Vec _ (by simp) (-1) (by decide), aGuardTy_true, meta_fail_av_rc _ (by simp) (-1) (by decide)]
+    · simp only [h1, ↓reduceIte]
+      by_cases h2 : aTruth (if aTruth (aNot (pem_checked_flag_set_p (AVal.int flags) (AVal.int 2))) then aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem) else AVal.nil) = true
+      · have hfb : pem_checked_pem_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+            (AVal.int flags) (AVal.int max_pem) (AVal.int max_der) = AVal.int (-13) := by
+          unfold pem_checked_pem_find_begin
+          simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmp, hmd, aGuardTy_true, aGuard, h1, h2, ↓reduceIte]; rfl
+        rw [h2]; simp only [↓reduceIte]
+        unfold pem_checked_pem_validate_into
+        rw [meta_new_av_eq]
+        simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard,
+                   aI64VecLen, show aTruth (aLt (AVal.int (List.replicate 10 (-1 : Int)).length) (AVal.int 10)) = false by decide,
+                   Bool.false_eq_true, ↓reduceIte]
+        rw [hfb]
+        simp only [aLt, show ((-13 : Int) < 0) by omega, decide_true, aTruth_aBool_true, ↓reduceIte]
+        rw [meta_fail_av_isI64Vec _ (by simp) (-13) (by decide), aGuardTy_true, meta_fail_av_rc _ (by simp) (-13) (by decide)]
+      · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+  · unfold pem_checked_pem_valid_p
+    simp only [aIsU8Vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy, aGuard, ↓reduceIte]
   · dsimp only
     constructor
-    · intro hpos; unfold pem_checked_pem_validate_checked_typed; simp only [hpos, ↓reduceDIte]
-    · intro hle; unfold pem_checked_pem_validate_checked_typed
-      simp only [show ¬ (pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der > 0) by omega, ↓reduceDIte]
-
+    · intro hgt
+      unfold pem_checked_pem_validate_checked
+      simp only [aIsU8Vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy, aGuard, hgt, ↓reduceIte]
+      have hok : aIsDataTag "__data_13:result/result:result/ok"
+          (AVal.vec [AVal.err "__data_13:result/result:result/ok",
+            pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+              (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)]) = true := rfl
+      simp only [hok, Bool.true_or, ↓reduceIte]
+    · intro hng
+      unfold pem_checked_pem_validate_checked
+      simp only [aIsU8Vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy, aGuard, hng, Bool.false_eq_true, ↓reduceIte]
+      have herr : aIsDataTag "__data_13:result/result:result/err"
+          (AVal.vec [AVal.err "__data_13:result/result:result/err",
+            pem_checked_pem_err_msg (pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+              (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der))]) = true := rfl
+      simp only [herr, Bool.or_true, ↓reduceIte]
 /-! ## Section 2: Universal Label, Cap, 61-Bit Fixnum Safety & Error-Unchanged `dst` -/
 
 /-- Universal BEGIN/END label-mismatch impossibility (`-7`):
@@ -698,10 +826,11 @@ theorem pem_label_mismatch_impossibility_universal
     exact Or.inr hlen_ne
   simp only [hor, ↓reduceDIte]
 
-private theorem dite_in_1_9 {p : Prop} [Decidable p] {a b : Int}
-    (ha : 1 ≤ a ∧ a ≤ 9) (hb : 1 ≤ b ∧ b ≤ 9) :
-    1 ≤ (if _h : p then a else b) ∧ (if _h : p then a else b) ≤ 9 := by
-  split <;> assumption
+private theorem ite_aval_in_1_9 {c : Prop} [Decidable c] {a b : AVal}
+    (ha : ∃ lid : Int, a = AVal.int lid ∧ 1 ≤ lid ∧ lid ≤ 9)
+    (hb : ∃ lid : Int, b = AVal.int lid ∧ 1 ≤ lid ∧ lid ≤ 9) :
+    ∃ lid : Int, (if c then a else b) = AVal.int lid ∧ 1 ≤ lid ∧ lid ≤ 9 := by
+  by_cases hc : c <;> simp only [hc, ↓reduceIte] <;> assumption
 
 /-- Universal RFC 7468 label classifier (`1..9` / `-5`) and allowlist-mask rejection (`-8`):
     - Invalid labels always classify to `-5`; valid labels always classify into `[1..9]`.
@@ -713,13 +842,16 @@ private theorem dite_in_1_9 {p : Prop} [Decidable p] {a b : Int}
     - In `pem-validate-into` / `pem-validate`, when a valid BEGIN label's ID is disallowed by
       `mask` (and earlier bounds/flags/cap/header checks pass), the validator returns `-8`. -/
 theorem pem_label_allowlist_and_classifier_universal :
-    (∀ (buf : List Int) (ls le : Int),
-      pem_checked_pem_label_valid_p_typed buf ls le = false →
-      pem_checked_pem_classify_label_typed buf ls le = -5) ∧
-    (∀ (buf : List Int) (ls le : Int),
-      pem_checked_pem_label_valid_p_typed buf ls le = true →
-      1 ≤ pem_checked_pem_classify_label_typed buf ls le ∧
-      pem_checked_pem_classify_label_typed buf ls le ≤ 9) ∧
+    (∀ (fuel : Nat) (buf : List Int) (ls le : Int),
+      aIn61 (AVal.int ls) = true → aIn61 (AVal.int le) = true →
+      aTruth (pem_checked_pem_label_valid_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le)) = false →
+      pem_checked_pem_classify_label fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le) = AVal.int (-5)) ∧
+    (∀ (fuel : Nat) (buf : List Int) (ls le : Int),
+      aIn61 (AVal.int ls) = true → aIn61 (AVal.int le) = true →
+      aTruth (pem_checked_pem_label_valid_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le)) = true →
+      ∃ lid : Int,
+        pem_checked_pem_classify_label fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le) = AVal.int lid ∧
+        1 ≤ lid ∧ lid ≤ 9) ∧
     (∀ (mask lid : Int), (mask < 0 ∨ lid < 1 ∨ lid > 9) →
       pem_checked_pem_label_allowed_p_typed mask lid = false) ∧
     (∀ lid : Int, pem_checked_pem_label_allowed_p_typed 0 lid = false) ∧
@@ -732,24 +864,46 @@ theorem pem_label_allowlist_and_classifier_universal :
       (pem_checked_get_u8_typed buf pos = 32 ∨ pem_checked_get_u8_typed buf pos = 45) →
       pem_checked_pem_label_valid_p_typed buf pos end_ = false) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro buf ls le hinv
-    unfold pem_checked_pem_classify_label_typed
-    simp only [hinv, Bool.not_false, ↓reduceDIte]
-  · intro buf ls le hval
-    unfold pem_checked_pem_classify_label_typed
-    simp only [hval, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
-    repeat (first | exact ⟨by omega, by omega⟩ | apply dite_in_1_9)
+  · intro fuel buf ls le hls hle hinv
+    have hnot : aTruth (aNot (pem_checked_pem_label_valid_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le))) = true := by
+      cases h : pem_checked_pem_label_valid_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le)
+      all_goals (rw [h] at hinv; simp [aTruth, aNot] at hinv ⊢)
+    unfold pem_checked_pem_classify_label
+    simp only [aIsU8Vec_u8vec, hls, hle, aGuardTy_true, aGuard, hnot, ↓reduceIte, aRet61]
+    rfl
+  · intro fuel buf ls le hls hle hval
+    have hnot : aTruth (aNot (pem_checked_pem_label_valid_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le))) = false := by
+      cases h : pem_checked_pem_label_valid_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.int le)
+      all_goals (rw [h] at hval; simp [aTruth, aNot] at hval ⊢)
+    unfold pem_checked_pem_classify_label
+    simp only [aIsU8Vec_u8vec, hls, hle, aGuardTy_true, aGuard, hnot, Bool.false_eq_true, ↓reduceIte]
+    have hbody : ∃ lid : Int,
+        (let __xal_var_n := aSub (AVal.int le) (AVal.int ls);
+         if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 11)) then pem_checked_match_cert_p fuel (AVal.u8vec buf) (AVal.int ls) else AVal.nil) then AVal.int 1
+         else if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 11)) then pem_checked_match_priv_key_p fuel (AVal.u8vec buf) (AVal.int ls) else AVal.nil) then AVal.int 2
+         else if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 10)) then pem_checked_match_str_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.str [80, 85, 66, 76, 73, 67, 32, 75, 69, 89]) (AVal.int 10) else AVal.nil) then AVal.int 3
+         else if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 19)) then pem_checked_match_str_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.str [67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 32, 82, 69, 81, 85, 69, 83, 84]) (AVal.int 19) else AVal.nil) then AVal.int 4
+         else if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 8)) then pem_checked_match_str_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.str [88, 53, 48, 57, 32, 67, 82, 76]) (AVal.int 8) else AVal.nil) then AVal.int 5
+         else if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 21)) then pem_checked_match_str_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.str [69, 78, 67, 82, 89, 80, 84, 69, 68, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89]) (AVal.int 21) else AVal.nil) then AVal.int 6
+         else if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 15)) then pem_checked_match_str_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.str [82, 83, 65, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89]) (AVal.int 15) else AVal.nil) then AVal.int 7
+         else if aTruth (if aTruth (aNumEq __xal_var_n (AVal.int 14)) then pem_checked_match_str_p fuel (AVal.u8vec buf) (AVal.int ls) (AVal.str [69, 67, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89]) (AVal.int 14) else AVal.nil) then AVal.int 8
+         else AVal.int 9) = AVal.int lid ∧ 1 ≤ lid ∧ lid ≤ 9 := by
+      dsimp only
+      repeat (first | exact ⟨_, rfl, by omega, by omega⟩ | apply ite_aval_in_1_9)
+    rcases hbody with ⟨lid, hlid, h1, h9⟩
+    refine ⟨lid, ?_, h1, h9⟩
+    rw [hlid]
+    simp only [aRet61, show aIn61 (AVal.int lid) = true by simp only [aIn61, decide_eq_true_eq]; omega, ↓reduceIte]
   · intro mask lid hbad
-    unfold pem_checked_pem_label_allowed_p_typed
+    unfold pem_checked_pem_label_allowed_p_typed pem_checked_pem_label_mask_typed
     by_cases hm : mask < 0
-    · simp only [hm, ↓reduceDIte]
-    · simp only [hm, ↓reduceDIte]
-      have hne : lid ≠ 1 ∧ lid ≠ 2 ∧ lid ≠ 3 ∧ lid ≠ 4 ∧ lid ≠ 5 ∧ lid ≠ 6 ∧ lid ≠ 7 ∧ lid ≠ 8 ∧ lid ≠ 9 := by omega
+    · simp only [hm, decide_true, Bool.true_or, ↓reduceDIte]
+    · have hne : lid ≠ 1 ∧ lid ≠ 2 ∧ lid ≠ 3 ∧ lid ≠ 4 ∧ lid ≠ 5 ∧ lid ≠ 6 ∧ lid ≠ 7 ∧ lid ≠ 8 ∧ lid ≠ 9 := by omega
       simp only [hne.1, hne.2.1, hne.2.2.1, hne.2.2.2.1, hne.2.2.2.2.1,
-                 hne.2.2.2.2.2.1, hne.2.2.2.2.2.2.1, hne.2.2.2.2.2.2.2.1, hne.2.2.2.2.2.2.2.2, ↓reduceDIte]
+                 hne.2.2.2.2.2.1, hne.2.2.2.2.2.2.1, hne.2.2.2.2.2.2.2.1, hne.2.2.2.2.2.2.2.2,
+                 show (0 : Int) ≤ 0 by omega, decide_true, Bool.or_true, ↓reduceDIte]
   · intro lid
-    unfold pem_checked_pem_label_allowed_p_typed
-    simp only [show ¬ ((0 : Int) < 0) by omega, ↓reduceDIte]
+    unfold pem_checked_pem_label_allowed_p_typed pem_checked_pem_label_mask_typed
     by_cases h1 : lid = 1
     · subst h1; decide
     · by_cases h2 : lid = 2
@@ -768,7 +922,8 @@ theorem pem_label_allowlist_and_classifier_universal :
                   · subst h8; decide
                   · by_cases h9 : lid = 9
                     · subst h9; decide
-                    · simp only [h1, h2, h3, h4, h5, h6, h7, h8, h9, ↓reduceDIte]
+                    · simp only [h1, h2, h3, h4, h5, h6, h7, h8, h9,
+                                 show (0 : Int) ≤ 0 by omega, decide_true, Bool.or_true, ↓reduceDIte]
   · intro lid h1 h9
     have hcases : lid = 1 ∨ lid = 2 ∨ lid = 3 ∨ lid = 4 ∨ lid = 5 ∨ lid = 6 ∨ lid = 7 ∨ lid = 8 ∨ lid = 9 := by omega
     rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
@@ -785,8 +940,8 @@ theorem pem_label_allowlist_and_classifier_universal :
                   · by_cases c8 : lid2 = 8; · (subst c8; first | contradiction | decide)
                     · by_cases c9 : lid2 = 9; · (subst c9; first | contradiction | decide)
                       · unfold pem_checked_pem_label_allowed_p_typed pem_checked_pem_label_mask_typed
-                        simp only [c1, c2, c3, c4, c5, c6, c7, c8, c9, ↓reduceDIte]
-                        split <;> rfl
+                        simp only [c1, c2, c3, c4, c5, c6, c7, c8, c9,
+                                   show (0 : Int) ≤ 0 by omega, decide_true, Bool.or_true, ↓reduceDIte]
   · intro buf pos end_ hsep
     unfold pem_checked_pem_label_valid_p_typed
     have hcond :
@@ -799,43 +954,124 @@ theorem pem_label_allowlist_and_classifier_universal :
       · simp only [h45, decide_true, ↓reduceDIte]; repeat (first | rfl | split)
     simp only [hcond, ↓reduceDIte]
 
+
 /-- Universal label-allowlist rejection (`-8`) in `pem-validate`: whenever all prefix checks
     succeed and `pem-label-allowed? mask lid = false`, `pem-validate` universally returns `-8`. -/
 theorem pem_validate_label_disallowed_universal
-    (buf : List Int) (pos end_ flags mask max_pem max_der : Int)
-    (hcb : pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true)
-    (hfl : pem_checked_pem_flags_valid_p_typed flags = true)
-    (hmp : 0 ≤ max_pem) (hmd : 0 ≤ max_der)
-    (hpost : ((!pem_checked_flag_set_p_typed flags 2) && decide (end_ - pos > max_pem)) = false)
-    (hne : pos ≠ end_)
-    (hcap_ne : pos ≠ (if _h : end_ - pos > max_pem then pos + max_pem else end_))
-    (hbs : pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags ≥ 0)
-    (hble : pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags ≥ 0)
-    (hblen : pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags -
-             pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags ≥ 17)
-    (hsuf : pem_checked_has_5_hyphens_p_typed buf
-             (pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags - 5)
-             (pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) = true)
-    (hlid : pem_checked_pem_classify_label_typed buf
-             (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags + 11)
-             (pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags - 5) ≥ 0)
-    (hdis : pem_checked_pem_label_allowed_p_typed mask
-             (pem_checked_pem_classify_label_typed buf
-               (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags + 11)
-               (pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags - 5)) = false) :
-    pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der = -8 := by
-  have hnew : 10 ≤ aI64VecLenTyped pem_checked_pem_meta_new_typed := by
-    rw [pem_meta_new_exact.1]; omega
-  unfold pem_checked_pem_validate_typed pem_checked_pem_validate_into_typed
-  simp only [show ¬ (aI64VecLenTyped pem_checked_pem_meta_new_typed < 10) by omega,
-             hcb, hfl, hpost, hne, hcap_ne, hsuf, hdis,
-             show ¬ (max_pem < 0) by omega, show ¬ (max_der < 0) by omega,
-             show ¬ (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags < 0) by omega,
-             show ¬ (pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags < 0) by omega,
-             show ¬ (pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags - pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags < 17) by omega,
-             show ¬ (pem_checked_pem_classify_label_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags + 11) (pem_checked_scan_line_end_typed buf (pem_checked_find_begin_typed buf pos end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags) end_ (if _h : end_ - pos > max_pem then pos + max_pem else end_) flags - 5) < 0) by omega,
-             Bool.not_true, Bool.not_false, Bool.false_eq_true, decide_false, ↓reduceDIte]
-  rw [meta_fail_rc pem_checked_pem_meta_new_typed hnew]
+    (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : Int)
+    (hpos : aIn61 (AVal.int pos) = true) (hend : aIn61 (AVal.int end_) = true)
+    (hfl : aIn61 (AVal.int flags) = true) (hmk : aIn61 (AVal.int mask) = true)
+    (hmp : aIn61 (AVal.int max_pem) = true) (hmd : aIn61 (AVal.int max_der) = true)
+    (hbad : aTruth (let __xal_or := aNot (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_));
+                    if aTruth __xal_or then __xal_or else
+                    let __xal_or := aNot (pem_checked_pem_flags_valid_p (AVal.int flags));
+                    if aTruth __xal_or then __xal_or else
+                    let __xal_or := aLt (AVal.int max_pem) (AVal.int 0);
+                    if aTruth __xal_or then __xal_or else aLt (AVal.int max_der) (AVal.int 0)) = false)
+    (hpost : aTruth (if aTruth (aNot (pem_checked_flag_set_p (AVal.int flags) (AVal.int 2)))
+                     then aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem) else AVal.nil) = false)
+    (hne : aTruth (aNumEq (AVal.int pos) (AVal.int end_)) = false)
+    (hcap_ne : let cap := if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem))
+                          then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_
+               aTruth (aNumEq (AVal.int pos) cap) = false)
+    (hbs : let cap := if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem))
+                      then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_
+           let bs := if aTruth (pem_checked_flag_set_p (AVal.int flags) (AVal.int 1))
+                     then pem_checked_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_) cap (AVal.int flags)
+                     else AVal.int pos
+           aTruth (aLt bs (AVal.int 0)) = false)
+    (hble : let cap := if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem))
+                       then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_
+            let bs := if aTruth (pem_checked_flag_set_p (AVal.int flags) (AVal.int 1))
+                      then pem_checked_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_) cap (AVal.int flags)
+                      else AVal.int pos
+            let ble := pem_checked_scan_line_end fuel (AVal.u8vec buf) bs (AVal.int end_) cap (AVal.int flags)
+            aTruth (aLt ble (AVal.int 0)) = false ∧
+            aTruth (aNot (pem_checked_has_begin_prefix_p (AVal.u8vec buf) bs ble)) = false ∧
+            aTruth (let __xal_or := aLt (aSub ble bs) (AVal.int 17);
+                    if aTruth __xal_or then __xal_or else aNot (pem_checked_has_5_hyphens_p (AVal.u8vec buf) (aSub ble (AVal.int 5)) ble)) = false ∧
+            let lid := pem_checked_pem_classify_label fuel (AVal.u8vec buf) (aAdd bs (AVal.int 11)) (aSub ble (AVal.int 5))
+            aTruth (aLt lid (AVal.int 0)) = false ∧
+            aTruth (aNot (pem_checked_pem_label_allowed_p (AVal.int mask) lid)) = true) :
+    pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+      (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) = AVal.int (-8) := by
+  unfold pem_checked_pem_validate pem_checked_pem_validate_into
+  rw [meta_new_av_eq]
+  rcases hble with ⟨hble0, hpre, hsuf, hlid0, hdis⟩
+  simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard,
+             aI64VecLen, show aTruth (aLt (AVal.int (List.replicate 10 (-1 : Int)).length) (AVal.int 10)) = false by decide,
+             Bool.false_eq_true, ↓reduceIte]
+  rw [hbad, hpost]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  have hfb : pem_checked_pem_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+      (AVal.int flags) (AVal.int max_pem) (AVal.int max_der) =
+      aRet61 (if aTruth (pem_checked_flag_set_p (AVal.int flags) (AVal.int 1)) = true
+              then pem_checked_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+                (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) = true
+                 then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_)
+                (AVal.int flags)
+              else AVal.int pos) := by
+    unfold pem_checked_pem_find_begin
+    simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmp, hmd, aGuardTy_true, aGuard, hbad, hpost, hne,
+               Bool.false_eq_true, ↓reduceIte]
+    dsimp only at hcap_ne ⊢
+    rw [hcap_ne]; simp only [Bool.false_eq_true, ↓reduceIte]
+  have hbs61 : aIn61 (if aTruth (pem_checked_flag_set_p (AVal.int flags) (AVal.int 1)) = true
+      then pem_checked_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) = true
+         then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_)
+        (AVal.int flags)
+      else AVal.int pos) = true := by
+    cases hb : aIn61 (if aTruth (pem_checked_flag_set_p (AVal.int flags) (AVal.int 1)) = true
+        then pem_checked_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+          (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) = true
+           then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_)
+          (AVal.int flags)
+        else AVal.int pos)
+    · cases fuel with
+      | zero => unfold pem_checked_scan_line_end at hble0; simp [aLt, aTruth] at hble0
+      | succ f' =>
+        unfold pem_checked_scan_line_end at hble0
+        rw [hb] at hble0
+        simp only [aIsU8Vec_u8vec, aGuardTy_true, aGuard, Bool.false_eq_true, ↓reduceIte, aLt, aTruth] at hble0
+        cases hble0
+    · rfl
+  have hcap61 : aIn61 (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) = true
+      then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_) = true := by
+    cases hc : aIn61 (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) = true
+        then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_)
+    · cases fuel with
+      | zero => unfold pem_checked_scan_line_end at hble0; simp [aLt, aTruth] at hble0
+      | succ f' =>
+        unfold pem_checked_scan_line_end at hble0
+        rw [hbs61, hc] at hble0
+        simp only [aIsU8Vec_u8vec, hend, aGuardTy_true, aGuard, Bool.false_eq_true, ↓reduceIte, aLt, aTruth] at hble0
+        cases hble0
+    · rfl
+  rw [hfb]
+  simp only [aRet61, hbs61, ↓reduceIte]
+  dsimp only at hbs hble0 hpre hsuf hlid0 hdis ⊢
+  rw [hbs]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  have hvbl : pem_checked_validate_begin_line fuel (AVal.u8vec buf)
+      (if aTruth (pem_checked_flag_set_p (AVal.int flags) (AVal.int 1)) = true
+       then pem_checked_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+         (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) = true
+          then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_)
+         (AVal.int flags)
+       else AVal.int pos)
+      (AVal.int end_)
+      (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) = true
+       then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_)
+      (AVal.int flags) (AVal.int mask) = AVal.int (-8) := by
+    unfold pem_checked_validate_begin_line
+    simp only [aIsU8Vec_u8vec, hbs61, hend, hcap61, hfl, hmk, aGuardTy_true, aGuard,
+               hble0, hpre, hsuf, hlid0, hdis, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  rw [hvbl]
+  simp only [aLt, show ((-8 : Int) < 0) by omega, decide_true, aTruth_aBool_true, ↓reduceIte]
+  rw [meta_fail_av_isI64Vec _ (by simp) (-8) (by decide), aGuardTy_true, meta_fail_av_rc _ (by simp) (-8) (by decide)]
+  simp only [aRet61, show aIn61 (AVal.int (-8)) = true by decide, ↓reduceIte]
 
 /-- Universal 61-bit fixnum range safety (`max-fixnum = 1152921504606846975`) on `add-bounded`,
     `b64-decoded-len`, and `pem-encode-size`:
@@ -952,62 +1188,106 @@ theorem pem_61bit_fixnum_range_safety_universal :
                     else Int.fdiv 1152921504606846975 3 + 1) > Int.fdiv 1152921504606846975 4 := by decide
         simp only [hgt, ↓reduceDIte]
 
-/-- Universal `max-pem` / `max-der` `-13` cap enforcement and `-13`-rejection monotonicity:
-    - Without `FLAG-ALLOW-POST-TEXT` (bit 2), any valid span `end_ - pos > max_pem` returns `-13`
-      in `pem-validate` (assuming valid `flags` in `0..15` and non-negative `max_pem`/`max_der`).
-    - With `max_pem = 0` and any non-empty valid span `pos < end_`, `pem-validate` returns `-13`
-      regardless of `FLAG-ALLOW-POST-TEXT` (assuming valid `flags` in `0..15` and non-negative `max_der`).
+/-- Universal resource-cap monotonicity (`-13`):
+    - Whenever `FLAG-ALLOW-POST-TEXT` (`bit 2`) is clear and `end_ - pos > max_pem`, `pem-validate`
+      universally returns `-13`.
+    - Whenever `max_pem = 0` and `pos < end_`, `pem-validate` universally returns `-13`.
     - In `validate-end-line`, tightening `max_der1 ≤ max_der2` preserves `-13` cap rejection
-      monotonically (does not claim a general success-preserving cap monotonicity lemma).
+      monotonically.
     - In `scan-body-into`, any `-----` boundary split across `cap < end_` (`has-5-hyphens?` false
       within `cap` and true within `end_`) returns `pem-meta-rc = -13`. -/
 theorem pem_cap_monotonicity_universal :
-    (∀ (buf : List Int) (pos end_ flags mask max_pem max_der : Int),
-      pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true →
-      pem_checked_pem_flags_valid_p_typed flags = true →
+    (∀ (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : Int),
+      aIn61 (AVal.int pos) = true → aIn61 (AVal.int end_) = true →
+      aIn61 (AVal.int flags) = true → aIn61 (AVal.int mask) = true →
+      aIn61 (AVal.int max_pem) = true → aIn61 (AVal.int max_der) = true →
+      aTruth (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_)) = true →
+      aTruth (pem_checked_pem_flags_valid_p (AVal.int flags)) = true →
       0 ≤ max_pem → 0 ≤ max_der →
-      pem_checked_flag_set_p_typed flags 2 = false →
+      pem_checked_flag_set_p (AVal.int flags) (AVal.int 2) = AVal.nil →
       end_ - pos > max_pem →
-      pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der = -13) ∧
-    (∀ (buf : List Int) (pos end_ flags mask max_der : Int),
-      pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true →
-      pem_checked_pem_flags_valid_p_typed flags = true →
+      pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) = AVal.int (-13)) ∧
+    (∀ (fuel : Nat) (buf : List Int) (pos end_ flags mask max_der : Int),
+      aIn61 (AVal.int pos) = true → aIn61 (AVal.int end_) = true →
+      aIn61 (AVal.int flags) = true → aIn61 (AVal.int mask) = true →
+      aIn61 (AVal.int max_der) = true →
+      aTruth (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_)) = true →
+      aTruth (pem_checked_pem_flags_valid_p (AVal.int flags)) = true →
       0 ≤ max_der → pos < end_ →
-      pem_checked_pem_validate_typed buf pos end_ flags mask 0 max_der = -13) ∧
+      pem_checked_pem_validate fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int 0) (AVal.int max_der) = AVal.int (-13)) ∧
     (∀ (buf : List Int) (cur le end_ ls label_end st b64_cnt flags max_der1 max_der2 : Int),
       max_der1 ≤ max_der2 →
       pem_checked_validate_end_line_typed buf cur le end_ ls label_end st b64_cnt flags max_der2 = -13 →
       pem_checked_validate_end_line_typed buf cur le end_ ls label_end st b64_cnt flags max_der1 = -13) ∧
-    (∀ (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev rem : Int)
-      (hrem : rem ≥ 0) (mt : List Int),
-      10 ≤ aI64VecLenTyped mt → cur < cap → cap < end_ → rem > 0 →
-      pem_checked_has_5_hyphens_p_typed buf cur cap = false →
-      pem_checked_has_5_hyphens_p_typed buf cur end_ = true →
-      pem_checked_pem_meta_rc_typed
-        (pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt rem hrem) = -13) := by
+    (∀ (fuel : Nat) (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev rem : Int)
+      (mt : List Int),
+      aIn61 (AVal.int cur) = true → aIn61 (AVal.int end_) = true → aIn61 (AVal.int cap) = true →
+      aIn61 (AVal.int flags) = true → aIn61 (AVal.int max_der) = true → aIn61 (AVal.int bs) = true →
+      aIn61 (AVal.int lid) = true → aIn61 (AVal.int ls) = true → aIn61 (AVal.int le_) = true →
+      aIn61 (AVal.int body_s) = true → aIn61 (AVal.int st) = true → aIn61 (AVal.int cnt) = true →
+      aIn61 (AVal.int lines) = true → aIn61 (AVal.int prev) = true → aIn61 (AVal.int rem) = true →
+      10 ≤ mt.length → cur < cap → cap < end_ → rem > 0 →
+      pem_checked_has_5_hyphens_p (AVal.u8vec buf) (AVal.int cur) (AVal.int cap) = AVal.nil →
+      aTruth (pem_checked_has_5_hyphens_p (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)) = true →
+      pem_checked_pem_meta_rc
+        (pem_checked_scan_body_into (fuel + 2) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
+          (AVal.int cap) (AVal.int flags) (AVal.int max_der) (AVal.int bs) (AVal.int lid)
+          (AVal.int ls) (AVal.int le_) (AVal.int body_s) (AVal.int st) (AVal.int cnt)
+          (AVal.int lines) (AVal.int prev) (AVal.i64vec mt) (AVal.int rem)) = AVal.int (-13)) := by
   refine ⟨?_, ?_, ?_, ?_⟩
-  · intro buf pos end_ flags mask max_pem max_der hcb hfl hmp hmd hnf2 hgt
-    unfold pem_checked_pem_validate_typed
-    simp only [hcb, hfl, hnf2, show ¬ (max_pem < 0) by omega, show ¬ (max_der < 0) by omega,
-               show decide (end_ - pos > max_pem) = true by simp only [decide_eq_true_eq]; omega,
-               Bool.not_true, Bool.not_false, Bool.false_eq_true, Bool.true_and, decide_false, ↓reduceDIte]
-  · intro buf pos end_ flags mask max_der hcb hfl hmd hlt
-    have hnew : 10 ≤ aI64VecLenTyped pem_checked_pem_meta_new_typed := by
-      rw [pem_meta_new_exact.1]; omega
-    unfold pem_checked_pem_validate_typed
-    simp only [hcb, hfl, show ¬ ((0 : Int) < 0) by omega, show ¬ (max_der < 0) by omega,
-               show decide (end_ - pos > 0) = true by simp only [decide_eq_true_eq]; omega,
-               Bool.not_true, Bool.false_eq_true, Bool.and_true, decide_false, ↓reduceDIte]
-    by_cases hf2 : pem_checked_flag_set_p_typed flags 2 = true
-    · simp only [hf2, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
-      unfold pem_checked_pem_validate_into_typed
-      simp only [show ¬ (aI64VecLenTyped pem_checked_pem_meta_new_typed < 10) by omega,
-                 hcb, hfl, hf2, show ¬ ((0 : Int) < 0) by omega, show ¬ (max_der < 0) by omega,
-                 show ¬ (pos = end_) by omega, show end_ - pos > 0 by omega,
-                 Int.add_zero,
-                 Bool.not_true, Bool.false_eq_true, Bool.false_and, decide_false, ↓reduceDIte]
-      rw [meta_fail_rc pem_checked_pem_meta_new_typed hnew]
-    · simp only [hf2, Bool.not_false, ↓reduceDIte]
+  · intro fuel buf pos end_ flags mask max_pem max_der hpos hend hfl hmk hmp hmd hcb hfv hmp0 hmd0 hnf2 hgt
+    have htr_t : aTruth (AVal.sym "t") = true := rfl
+    have hnot_cb : aTruth (aNot (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_))) = false := by
+      cases h : pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_)
+      all_goals (try rw [h] at hcb; try simp [aTruth, aNot] at hcb ⊢)
+    have hnot_fl : aTruth (aNot (pem_checked_pem_flags_valid_p (AVal.int flags))) = false := by
+      cases h : pem_checked_pem_flags_valid_p (AVal.int flags)
+      all_goals (try rw [h] at hfv; try simp [aTruth, aNot] at hfv ⊢)
+    unfold pem_checked_pem_validate
+    simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard, ↓reduceIte]
+    rw [hnot_cb, hnot_fl, hnf2]
+    simp only [aNot, aSub, aLt, aGt, show ¬ (max_pem < 0) by omega, show ¬ (max_der < 0) by omega,
+               show end_ - pos > max_pem by omega,
+               decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false, htr_t, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  · intro fuel buf pos end_ flags mask max_der hpos hend hfl hmk hmd hcb hfv hmd0 hlt
+    have hnot_cb : aTruth (aNot (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_))) = false := by
+      cases h : pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_)
+      all_goals (try rw [h] at hcb; try simp [aTruth, aNot] at hcb ⊢)
+    have hnot_fl : aTruth (aNot (pem_checked_pem_flags_valid_p (AVal.int flags))) = false := by
+      cases h : pem_checked_pem_flags_valid_p (AVal.int flags)
+      all_goals (try rw [h] at hfv; try simp [aTruth, aNot] at hfv ⊢)
+    have h0_61 : aIn61 (AVal.int 0) = true := by decide
+    unfold pem_checked_pem_validate
+    simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmk, h0_61, hmd, aGuardTy_true, aGuard, ↓reduceIte]
+    rw [hnot_cb, hnot_fl]
+    simp only [aSub, aLt, aGt, show ¬ ((0 : Int) < 0) by omega, show ¬ (max_der < 0) by omega,
+               show end_ - pos > 0 by omega,
+               decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+    by_cases hf2 : aTruth (aNot (pem_checked_flag_set_p (AVal.int flags) (AVal.int 2))) = true
+    · simp only [hf2, aTruth_aBool_true, ↓reduceIte]; rfl
+    · simp only [hf2, Bool.false_eq_true, show aTruth AVal.nil = false by rfl, ↓reduceIte]
+      unfold pem_checked_pem_validate_into
+      rw [meta_new_av_eq]
+      have hfb : pem_checked_pem_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+          (AVal.int flags) (AVal.int 0) (AVal.int max_der) = AVal.int (-13) := by
+        unfold pem_checked_pem_find_begin
+        simp only [aIsU8Vec_u8vec, hpos, hend, hfl, h0_61, hmd, aGuardTy_true, aGuard, ↓reduceIte]
+        rw [hnot_cb, hnot_fl]
+        simp only [hf2, aSub, aAdd, aLt, aGt, aNumEq, Int.add_zero,
+                   show ¬ ((0 : Int) < 0) by omega, show ¬ (max_der < 0) by omega,
+                   show ¬ (pos = end_) by omega, show end_ - pos > 0 by omega,
+                   decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false,
+                   show aTruth AVal.nil = false by rfl, Bool.false_eq_true, ↓reduceIte]; rfl
+      simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, hpos, hend, hfl, hmk, h0_61, hmd, aGuardTy_true, aGuard,
+                 aI64VecLen, show aTruth (aLt (AVal.int (List.replicate 10 (-1 : Int)).length) (AVal.int 10)) = false by decide,
+                 Bool.false_eq_true, ↓reduceIte]
+      rw [hfb]
+      simp only [aLt, show ((-13 : Int) < 0) by omega, decide_true, aTruth_aBool_true, ↓reduceIte]
+      rw [meta_fail_av_isI64Vec _ (by simp) (-13) (by decide), aGuardTy_true, meta_fail_av_rc _ (by simp) (-13) (by decide)]
+      rfl
   · intro buf cur le end_ ls label_end st b64_cnt flags max_der1 max_der2 hle h13
     unfold pem_checked_validate_end_line_typed at h13 ⊢
     by_cases c1 : (if _h : le - cur < 15 then true else if _h : (!pem_checked_has_end_prefix_p_typed buf cur le) = true then true else if _h : (!pem_checked_has_5_hyphens_p_typed buf (le - 5) le) = true then true else !pem_checked_pem_label_valid_p_typed buf (cur + 9) (le - 5)) = true
@@ -1032,1183 +1312,851 @@ theorem pem_cap_monotonicity_universal :
               by_cases c6 : ((!pem_checked_flag_set_p_typed flags 2) && decide (pem_checked_line_next_typed buf le end_ < end_)) = true
               · simp only [c6, ↓reduceDIte] at h13; omega
               · simp only [c6, Bool.false_eq_true, ↓reduceDIte] at h13; omega
-  · intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev rem hrem mt hmt hlt hcap hpos h5c h5e
-    unfold pem_checked_scan_body_into_typed
-    simp only [show ¬ (cur ≥ cap) by omega, show ¬ (rem ≤ 0) by omega, h5c, hcap, h5e,
-               Bool.false_eq_true, ↓reduceDIte]
-    rw [meta_fail_rc mt hmt]
+  · intro fuel buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev rem mt
+      hcur hend hcap hfl hmd hbs hlid hls hle hbod hst hcnt hlin hprv hrem hmt hlt hce hpos h5c h5e
+    have hstep : pem_checked_scan_body_step (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
+        (AVal.int cap) (AVal.int flags) (AVal.int st) (AVal.int prev) = AVal.int (-13) := by
+      unfold pem_checked_scan_body_step
+      simp only [aIsU8Vec_u8vec, hcur, hend, hcap, hfl, hst, hprv, aGuardTy_true, aGuard,
+                 aLt, hce, h5e, decide_true, aTruth_aBool_true, aRet61, show aIn61 (AVal.int (-13)) = true by decide, ↓reduceIte]
+    unfold pem_checked_scan_body_into
+    simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, hcur, hend, hcap, hfl, hmd, hbs, hlid, hls, hle, hbod, hst,
+               hcnt, hlin, hprv, hrem, aGuardTy_true, aGuard, aGe, aLe, aLt,
+               show ¬ (cur ≥ cap) by omega, show ¬ (rem ≤ 0) by omega, h5c, hstep,
+               show ((-13 : Int) < 0) by omega,
+               decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false, Bool.false_eq_true,
+               show aTruth AVal.nil = false by rfl, ↓reduceIte]
+    rw [meta_fail_av_isI64Vec mt hmt (-13) (by decide)]
+    simp only [aGuardTy_true, meta_fail_av_rc mt hmt (-13) (by decide)]
 
 /-- Universal error-unchanged destination safety on `pem-encode-into`: whenever `pem-encode-check`
     returns `< 0` (invalid label, bad span, empty DER, overflow, or insufficient `dst` space),
     `pem-encode-into` returns `dst` completely unchanged. -/
 theorem pem_encode_into_error_unchanged_universal
-    (label der : List Int) (der_pos der_len : Int) (dst : List Int) (dst_off : Int)
-    (herr : pem_checked_pem_encode_check_typed label der der_pos der_len (aU8VecLenTyped dst) dst_off < 0) :
-    pem_checked_pem_encode_into_typed label der der_pos der_len dst dst_off = dst := by
-  unfold pem_checked_pem_encode_into_typed
-  simp only [herr, ↓reduceDIte]
+    (fuel : Nat) (label der : List Int) (der_pos der_len : Int) (dst : List Int) (dst_off : Int)
+    (hdp : aIn61 (AVal.int der_pos) = true) (hdl : aIn61 (AVal.int der_len) = true)
+    (hdo : aIn61 (AVal.int dst_off) = true)
+    (herr : aTruth (aLt (pem_checked_pem_encode_check fuel (AVal.u8vec label) (AVal.u8vec der)
+                          (AVal.int der_pos) (AVal.int der_len) (aU8VecLen (AVal.u8vec dst))
+                          (AVal.int dst_off)) (AVal.int 0)) = true) :
+    pem_checked_pem_encode_into fuel (AVal.u8vec label) (AVal.u8vec der)
+      (AVal.int der_pos) (AVal.int der_len) (AVal.u8vec dst) (AVal.int dst_off) = AVal.u8vec dst := by
+  unfold pem_checked_pem_encode_into
+  simp only [aIsU8Vec, hdp, hdl, hdo, aGuardTy, aGuard, herr, ↓reduceIte]
 
-private theorem scan_body_decode_err_unchanged_nat (k : Nat) :
-    ∀ (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int)
-      (_hend_nn : 0 ≤ end_) (mt : List Int) (_hmt : 10 ≤ aI64VecLenTyped mt) (dst : List Int) (dst_off : Int),
-      (let m := pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt (↑k) (by omega)
-       pem_checked_pem_meta_rc_typed m < 0 ∨
-       pem_checked_get_i64_typed m 6 < 1 ∨
-       pem_checked_get_i64_typed m 6 > aU8VecLenTyped dst - dst_off) →
-      pem_checked_scan_body_decode_typed buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off (↑k) (by omega) = dst := by
+private theorem aGuard_eq_i64vec {b : Bool} {v : AVal} {xs : List Int}
+    (h : aGuard b v = AVal.i64vec xs) : b = true ∧ v = AVal.i64vec xs := by
+  cases b
+  · simp only [aGuard, Bool.false_eq_true, ↓reduceIte] at h; cases h
+  · simp only [aGuard, ↓reduceIte] at h; exact ⟨rfl, h⟩
+
+private theorem aGuardTy_i64vec_eq {v : AVal} {xs : List Int}
+    (hno_forge : ∀ w, aIsI64Vec (aUnmodelled "type" w) = false)
+    (h : aGuardTy (aIsI64Vec v) v v = AVal.i64vec xs) : v = AVal.i64vec xs := by
+  cases hb : aIsI64Vec v
+  · simp only [aGuardTy, hb, Bool.false_eq_true, ↓reduceIte] at h
+    have hf := hno_forge (AVal.pair v v)
+    rw [h] at hf; simp [aIsI64Vec] at hf
+  · simp only [aGuardTy, hb, ↓reduceIte] at h; exact h
+
+private theorem line_next_av_nonneg (buf : List Int) (le end_ : Int) (hle : 0 ≤ le) (hend : 0 ≤ end_)
+    (hle61 : aIn61 (AVal.int le) = true) (hend61 : aIn61 (AVal.int end_) = true) :
+    ∀ n : Int, pem_checked_line_next (AVal.u8vec buf) (AVal.int le) (AVal.int end_) = AVal.int n → 0 ≤ n := by
+  intro n heq
+  unfold pem_checked_line_next at heq
+  simp only [aIsU8Vec_u8vec, hle61, hend61, aGuardTy_true, aGuard, ↓reduceIte] at heq
+  have hveq : ∀ x : AVal, aRet61 x = AVal.int n → x = AVal.int n := by
+    intro x hx; unfold aRet61 at hx
+    by_cases h : aIn61 x = true
+    · simp only [h, ↓reduceIte] at hx; exact hx
+    · simp only [h, Bool.false_eq_true, ↓reduceIte] at hx; cases hx
+  have hv := hveq _ heq
+  by_cases c1 : aTruth (aGe (AVal.int le) (AVal.int end_)) = true
+  · simp only [c1, ↓reduceIte] at hv; cases hv; exact hend
+  · simp only [c1, Bool.false_eq_true, ↓reduceIte] at hv
+    by_cases c2 : aTruth (aNumEq (pem_checked_get_u8 (AVal.u8vec buf) (AVal.int le)) (AVal.int 10)) = true
+    · simp only [c2, ↓reduceIte, aAdd] at hv; cases hv; omega
+    · simp only [c2, Bool.false_eq_true, ↓reduceIte] at hv
+      by_cases c3 : aTruth (aNumEq (pem_checked_get_u8 (AVal.u8vec buf) (AVal.int le)) (AVal.int 13)) = true
+      · simp only [c3, ↓reduceIte, aAdd] at hv; cases hv; omega
+      · simp only [c3, Bool.false_eq_true, ↓reduceIte] at hv; cases hv; exact hle
+
+private theorem scan_body_decode_err_neg_av (fuel : Nat) :
+    ∀ (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : AVal)
+      (tail_l dst_avail rem : Int) (mt : List Int) (m_out : List Int),
+      10 ≤ mt.length →
+      aIn61 (AVal.int dst_avail) = true →
+      (∀ e : Int, end_ = AVal.int e → 0 ≤ e) →
+      0 ≤ tail_l → (0 ≤ rem → tail_l + rem < aFxHalf) → (rem < 0 → tail_l < aFxHalf) →
+      (∀ w, aIsI64Vec (aUnmodelled "type" w) = false) →
+      pem_checked_scan_body_into fuel (AVal.u8vec buf) cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev (AVal.i64vec mt) (AVal.int rem) = AVal.i64vec m_out →
+      (aTruth (aLt (pem_checked_pem_meta_rc (AVal.i64vec m_out)) (AVal.int 0)) = true ∨
+       aTruth (aLt (pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6)) (AVal.int 1)) = true ∨
+       aTruth (aGt (pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6)) (AVal.int dst_avail)) = true) →
+      pem_checked_scan_body_decode fuel (AVal.u8vec buf) cur end_ cap flags max_der ls le_ (AVal.int tail_l) st cnt prev (AVal.int dst_avail) (AVal.int rem) = AVal.int (-1) := by
+  induction fuel with
+  | zero =>
+    intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ heq _
+    unfold pem_checked_scan_body_into at heq; cases heq
+  | succ f ih =>
+    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev tail_l dst_avail rem mt m_out
+      hmt hda61 hend_nn htl0 htl_pos htl_neg hno_forge heq herr
+    have htl61 : aIn61 (AVal.int tail_l) = true := by
+      simp only [aIn61, decide_eq_true_eq]
+      by_cases hr : 0 ≤ rem
+      · have := htl_pos hr; simp only [aFxHalf] at this; omega
+      · have := htl_neg (by omega); simp only [aFxHalf] at this; omega
+    unfold pem_checked_scan_body_into at heq
+    simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true] at heq
+    obtain ⟨hcur61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hend61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hcap61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hfl61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hmd61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hbs61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hlid61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hls61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hle61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hbod61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hst61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hcnt61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hlin61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hprv61, heq⟩ := aGuard_eq_i64vec heq
+    obtain ⟨hrem61, heq⟩ := aGuard_eq_i64vec heq
+    have heq := aGuardTy_i64vec_eq hno_forge heq
+    unfold pem_checked_scan_body_decode
+    simp only [aIsU8Vec_u8vec, hcur61, hend61, hcap61, hfl61, hmd61, hls61, hle61,
+               htl61, hst61, hcnt61, hprv61, hda61, hrem61, aGuardTy_true, aGuard, ↓reduceIte]
+    by_cases c1 : aTruth (aGe cur cap) = true
+    · simp only [c1, ↓reduceIte]; rfl
+    · simp only [c1, Bool.false_eq_true, ↓reduceIte] at heq ⊢
+      by_cases c2 : aTruth (aLe (AVal.int rem) (AVal.int 0)) = true
+      · simp only [c2, ↓reduceIte]; rfl
+      · simp only [c2, Bool.false_eq_true, ↓reduceIte] at heq ⊢
+        have hrem_pos : 0 < rem := by
+          by_cases hr : rem ≤ 0
+          · simp only [aLe, hr, decide_true, aTruth_aBool_true] at c2; exact absurd trivial c2
+          · omega
+        by_cases c3 : aTruth (pem_checked_has_5_hyphens_p (AVal.u8vec buf) cur cap) = true
+        · simp only [c3, ↓reduceIte] at heq ⊢
+          generalize hle_eq : pem_checked_scan_line_end f (AVal.u8vec buf) cur end_ cap flags = le at heq ⊢
+          by_cases c4 : aTruth (aLt le (AVal.int 0)) = true
+          · simp only [c4, ↓reduceIte]; rfl
+          · simp only [c4, Bool.false_eq_true, ↓reduceIte] at heq ⊢
+            generalize hd_eq : pem_checked_validate_end_line f (AVal.u8vec buf) cur le end_ ls le_ st cnt flags max_der = dlen at heq ⊢
+            by_cases c5 : aTruth (aLt dlen (AVal.int 0)) = true
+            · cases dlen with
+              | int d =>
+                have hdlt0 : d < 0 := by
+                  by_cases h : d < 0
+                  · exact h
+                  · simp only [aLt, h, decide_false, aTruth_aBool_false] at c5; cases c5
+                simp only [aLt, show d < 1 by omega, decide_true, aTruth_aBool_true, ↓reduceIte]; rfl
+              | _ =>
+                simp only [aLt, show aTruth (AVal.err "type") = true by rfl, ↓reduceIte]; rfl
+            · simp only [c5, Bool.false_eq_true, ↓reduceIte] at heq
+              cases dlen with
+              | int d =>
+                by_cases hbad : aTruth (let __xal_or := aLt (AVal.int d) (AVal.int 1); if aTruth __xal_or then __xal_or else aGt (AVal.int d) (AVal.int dst_avail)) = true
+                · simp only [hbad, ↓reduceIte]; rfl
+                · exfalso
+                  have hd1 : 1 ≤ d ∧ d ≤ dst_avail := by
+                    by_cases hlt1 : d < 1
+                    · simp only [aLt, hlt1, decide_true, aTruth_aBool_true, ↓reduceIte] at hbad; exact absurd trivial hbad
+                    · simp only [aLt, hlt1, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte] at hbad
+                      by_cases hgt : d > dst_avail
+                      · simp only [aGt, hgt, decide_true, aTruth_aBool_true, ↓reduceIte] at hbad; exact absurd trivial hbad
+                      · omega
+                  have hle_nn : ∃ le_n : Int, le = AVal.int le_n ∧ 0 ≤ le_n := by
+                    cases le with
+                    | int le_n =>
+                      have : ¬ (le_n < 0) := by
+                        intro hlt; simp only [aLt, hlt, decide_true, aTruth_aBool_true] at c4; exact c4 trivial
+                      exact ⟨le_n, rfl, by omega⟩
+                    | _ => simp only [aLt, show aTruth (AVal.err "type") = true by rfl] at c4; exact absurd trivial c4
+                  obtain ⟨le_n, rfl, hle_n0⟩ := hle_nn
+                  cases end_ with
+                  | int end_n =>
+                    have hend_n0 : 0 ≤ end_n := hend_nn end_n rfl
+                    have heq_orig := heq
+                    unfold pem_checked_meta_write at heq
+                    simp only [aIsI64Vec_i64vec, aGuardTy_true] at heq
+                    obtain ⟨hele61, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨hd61, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, heq⟩ := aGuard_eq_i64vec heq
+                    obtain ⟨_, _⟩ := aGuard_eq_i64vec heq
+                    cases hele_v : pem_checked_line_next (AVal.u8vec buf) (AVal.int le_n) (AVal.int end_n) with
+                    | int ele_n =>
+                      rw [hele_v] at hele61
+                      have hle_n61 : aIn61 (AVal.int le_n) = true := by
+                        unfold pem_checked_line_next at hele_v
+                        simp only [aIsU8Vec_u8vec, aGuardTy_true] at hele_v
+                        cases hb : aIn61 (AVal.int le_n)
+                        · simp only [hb, aGuard, Bool.false_eq_true, ↓reduceIte] at hele_v; cases hele_v
+                        · rfl
+                      have hele_n0 : 0 ≤ ele_n := line_next_av_nonneg buf le_n end_n hle_n0 hend_n0 hle_n61 hend61 ele_n hele_v
+                      cases lid with | int lid_n => ?_ | _ => simp [aIn61] at hlid61
+                      cases ls with | int ls_n => ?_ | _ => simp [aIn61] at hls61
+                      cases le_ with | int le__n => ?_ | _ => simp [aIn61] at hle61
+                      cases body_s with | int bod_n => ?_ | _ => simp [aIn61] at hbod61
+                      cases cur with | int cur_n => ?_ | _ => simp [aIn61] at hcur61
+                      cases lines with | int lin_n => ?_ | _ => simp [aIn61] at hlin61
+                      cases bs with | int bs_n => ?_ | _ => simp [aIn61] at hbs61
+                      obtain ⟨mw, hmw_eq, hmw_len, hmw_ref⟩ := meta_write_av_eq mt hmt ele_n lid_n ls_n le__n bod_n cur_n d lin_n bs_n ele_n hele61 hlid61 hls61 hle61 hbod61 hcur61 hd61 hlin61 hbs61 hele61
+                      rw [hele_v] at heq_orig
+                      rw [hmw_eq] at heq_orig; cases heq_orig
+                      have hrc_eq : pem_checked_pem_meta_rc (AVal.i64vec m_out) = AVal.int ele_n := by
+                        unfold pem_checked_pem_meta_rc pem_checked_get_i64
+                        have href0 : aI64VecRef (AVal.i64vec m_out) (AVal.int 0) = AVal.int ele_n := by
+                          simpa using hmw_ref 0 (by omega) (by omega)
+                        simp only [aIsI64Vec_i64vec, aGuardTy_true, aGuard, aI64VecLen, aLt, aGe,
+                                   show ¬ ((m_out.length : Int) < 10) by omega,
+                                   show ((0 : Int) < (m_out.length : Int)) by omega,
+                                   show ((0 : Int) ≥ 0) by omega,
+                                   show aIn61 (AVal.int 0) = true by decide,
+                                   decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false,
+                                   href0, aRet61, hele61, Bool.false_eq_true, ↓reduceIte]
+                      have hs6_eq : pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6) = AVal.int d := by
+                        unfold pem_checked_get_i64
+                        have href6 : aI64VecRef (AVal.i64vec m_out) (AVal.int 6) = AVal.int d := by
+                          simpa using hmw_ref 6 (by omega) (by omega)
+                        simp only [aIsI64Vec_i64vec, aGuardTy_true, aGuard, aI64VecLen, aLt, aGe,
+                                   show ((6 : Int) < (m_out.length : Int)) by omega,
+                                   show ((6 : Int) ≥ 0) by omega,
+                                   show aIn61 (AVal.int 6) = true by decide,
+                                   decide_true, aTruth_aBool_true, href6, aRet61, hd61, ↓reduceIte]
+                      rw [hrc_eq, hs6_eq] at herr
+                      rcases herr with hneg | hlt1 | hbig
+                      · simp only [aLt, show ¬ (ele_n < 0) by omega, decide_false, aTruth_aBool_false] at hneg; cases hneg
+                      · simp only [aLt, show ¬ (d < 1) by omega, decide_false, aTruth_aBool_false] at hlt1; cases hlt1
+                      · simp only [aGt, show ¬ (d > dst_avail) by omega, decide_false, aTruth_aBool_false] at hbig; cases hbig
+                    | _ => rw [hele_v] at hele61; simp [aIn61] at hele61
+                  | _ => simp [aIn61] at hend61
+              | _ =>
+                simp only [aLt, show aTruth (AVal.err "type") = true by rfl, ↓reduceIte]; rfl
+        · simp only [c3, Bool.false_eq_true, ↓reduceIte] at heq ⊢
+          generalize hpk_eq : pem_checked_scan_body_step f (AVal.u8vec buf) cur end_ cap flags st prev = pk at heq ⊢
+          by_cases c4 : aTruth (aLt pk (AVal.int 0)) = true
+          · simp only [c4, ↓reduceIte]; rfl
+          · simp only [c4, Bool.false_eq_true, ↓reduceIte] at heq ⊢
+            by_cases c5 : aTruth (aGt (aSub (aMul (AVal.int 3) (aDiv (aAdd cnt (aSub (aDiv pk (AVal.int 1024)) cur)) (AVal.int 4))) (AVal.int 2)) max_der) = true
+            · simp only [c5, ↓reduceIte]; rfl
+            · simp only [c5, Bool.false_eq_true, ↓reduceIte] at heq ⊢
+              have hih := ih buf (pem_checked_line_next (AVal.u8vec buf) (aDiv pk (AVal.int 1024)) end_)
+                end_ cap flags max_der bs lid ls le_ body_s
+                (aMod pk (AVal.int 1024)) (aAdd cnt (aSub (aDiv pk (AVal.int 1024)) cur))
+                (aAdd lines (AVal.int 1)) (aSub (aDiv pk (AVal.int 1024)) cur)
+                (tail_l + 1) dst_avail (rem - 1) mt m_out
+                hmt hda61 hend_nn (by omega)
+                (fun _ => by have := htl_pos (by omega); omega)
+                (fun _ => by omega) hno_forge heq herr
+              have hadd_tl : aAdd (AVal.int tail_l) (AVal.int 1) = AVal.int (tail_l + 1) := rfl
+              have hsub_rm : aSub (AVal.int rem) (AVal.int 1) = AVal.int (rem - 1) := rfl
+              rw [hadd_tl, hsub_rm, hih]; rfl
+
+/-- Universal error-unchanged destination safety on `pem-decode-into` and exact capacity guard
+    on `pem-decode-check`:
+    - Whenever `pem-decode-check` returns `< 0` (covering ALL 13 error codes `-1..-13`, bad
+      bounds/flags/caps, non-zero trailing pad bits `-10` including after 64-col lines, and
+      insufficient `dst` capacity `-1`) on any terminating `pem-validate-into` execution,
+      `pem-decode-into` returns `dst` completely unchanged.
+    - Whenever validation succeeds (`rc ≥ 0`) and `dlen > dst_len - dst_off`, `pem-decode-check`
+      universally returns `-1`. -/
+theorem pem_decode_into_error_unchanged_universal :
+    (∀ (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der : Int)
+       (dst : List Int) (dst_off : Int) (m_out : List Int),
+      aIn61 (AVal.int pos) = true → aIn61 (AVal.int end_) = true →
+      aIn61 (AVal.int flags) = true → aIn61 (AVal.int mask) = true →
+      aIn61 (AVal.int max_pem) = true → aIn61 (AVal.int max_der) = true →
+      aIn61 (AVal.int dst_off) = true →
+      aIn61 (aU8VecLen (AVal.u8vec buf)) = true →
+      aIn61 (aU8VecLen (AVal.u8vec dst)) = true →
+      (∀ w, aIsI64Vec (aUnmodelled "type" w) = false) →
+      pem_checked_pem_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)
+        pem_checked_pem_meta_new = AVal.i64vec m_out →
+      aTruth (aLt (pem_checked_pem_decode_check fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+                    (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)
+                    (aU8VecLen (AVal.u8vec dst)) (AVal.int dst_off)) (AVal.int 0)) = true →
+      pem_checked_pem_decode_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)
+        (AVal.u8vec dst) (AVal.int dst_off) = AVal.u8vec dst) ∧
+    (∀ (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der dst_len dst_off : Int),
+      aIn61 (AVal.int pos) = true → aIn61 (AVal.int end_) = true →
+      aIn61 (AVal.int flags) = true → aIn61 (AVal.int mask) = true →
+      aIn61 (AVal.int max_pem) = true → aIn61 (AVal.int max_der) = true →
+      aIn61 (AVal.int dst_len) = true → aIn61 (AVal.int dst_off) = true →
+      0 ≤ dst_off → dst_off ≤ dst_len →
+      let m := pem_checked_pem_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+                 (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der) pem_checked_pem_meta_new
+      aTruth (aLt (pem_checked_pem_meta_rc m) (AVal.int 0)) = false →
+      aTruth (aGt (pem_checked_get_i64 m (AVal.int 6)) (AVal.int (dst_len - dst_off))) = true →
+      pem_checked_pem_decode_check fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int mask) (AVal.int max_pem) (AVal.int max_der)
+        (AVal.int dst_len) (AVal.int dst_off) = AVal.int (-1)) := by
+  refine ⟨?_, ?_⟩
+  · intro fuel buf pos end_ flags mask max_pem max_der dst dst_off m_out
+      hpos hend hfl hmk hmp hmd hdo hbl hdl hno_forge hm_eq herr
+    unfold pem_checked_pem_decode_into
+    simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmk, hmp, hmd, hdo, aGuardTy_true, aGuard, ↓reduceIte]
+    by_cases hd_bad : dst_off < 0 ∨ dst_off > (dst.length : Int)
+    · rcases hd_bad with hlt | hgt
+      · have hdo_lt : aTruth (aLt (AVal.int dst_off) (AVal.int 0)) = true := by
+          simp only [aLt, hlt, decide_true, aTruth_aBool_true]
+        simp only [hdo_lt, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+      · have hdo_gt : aTruth (aGt (AVal.int dst_off) (aU8VecLen (AVal.u8vec dst))) = true := by
+          simp only [aGt, aU8VecLen, hgt, decide_true, aTruth_aBool_true]
+        by_cases c1 : aTruth (aLt (AVal.int dst_off) (AVal.int 0)) = true
+        · simp only [c1, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+        · simp only [c1, hdo_gt, Bool.false_eq_true, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+    · have hdo_ok : 0 ≤ dst_off ∧ dst_off ≤ (dst.length : Int) := by omega
+      have hfail_or_big :
+          aTruth (aLt (pem_checked_pem_meta_rc (AVal.i64vec m_out)) (AVal.int 0)) = true ∨
+          aTruth (aLt (pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6)) (AVal.int 1)) = true ∨
+          aTruth (aGt (pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6)) (AVal.int ((dst.length : Int) - dst_off))) = true := by
+        unfold pem_checked_pem_decode_check at herr
+        have h1 : aTruth (aLt (aU8VecLen (AVal.u8vec dst)) (AVal.int 0)) = false := by
+          simp only [aU8VecLen, aLt, show ¬ ((dst.length : Int) < 0) by omega, decide_false, aTruth_aBool_false]
+        have h2 : aTruth (aLt (AVal.int dst_off) (AVal.int 0)) = false := by
+          simp only [aLt, show ¬ (dst_off < 0) by omega, decide_false, aTruth_aBool_false]
+        have h3 : aTruth (aGt (AVal.int dst_off) (aU8VecLen (AVal.u8vec dst))) = false := by
+          simp only [aU8VecLen, aGt, show ¬ (dst_off > (dst.length : Int)) by omega, decide_false, aTruth_aBool_false]
+        simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmk, hmp, hmd, hdl, hdo, aGuardTy_true, aGuard,
+                   h1, h2, h3, Bool.false_eq_true, ↓reduceIte, hm_eq] at herr
+        by_cases hrc : aTruth (aLt (pem_checked_pem_meta_rc (AVal.i64vec m_out)) (AVal.int 0)) = true
+        · exact Or.inl hrc
+        · simp only [hrc, Bool.false_eq_true, ↓reduceIte] at herr
+          have hsub_dst : aSub (aU8VecLen (AVal.u8vec dst)) (AVal.int dst_off) = AVal.int ((dst.length : Int) - dst_off) := rfl
+          rw [hsub_dst] at herr
+          by_cases hbig : aTruth (aGt (pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6)) (AVal.int ((dst.length : Int) - dst_off))) = true
+          · exact Or.inr (Or.inr hbig)
+          · simp only [hbig, Bool.false_eq_true, ↓reduceIte] at herr
+            refine Or.inr (Or.inl ?_)
+            cases hd6 : pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6)
+            all_goals (rw [hd6] at herr)
+            · simp only [aLt, show aTruth (AVal.err "type") = true by rfl]
+            · rename_i d6
+              have hret_d6 : aIn61 (AVal.int d6) = true := by
+                have hd6_in : aIn61 (pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6)) = true ∨
+                    pem_checked_get_i64 (AVal.i64vec m_out) (AVal.int 6) = AVal.err "i64-range" := by
+                  unfold pem_checked_get_i64
+                  simp only [aIsI64Vec_i64vec, show aIn61 (AVal.int 6) = true by decide, aGuardTy_true, aGuard, ↓reduceIte]
+                  unfold aRet61
+                  by_cases hi : aIn61 (if aTruth (if aTruth (aGe (AVal.int 6) (AVal.int 0)) then aLt (AVal.int 6) (aI64VecLen (AVal.i64vec m_out)) else AVal.nil) = true then aI64VecRef (AVal.i64vec m_out) (AVal.int 6) else AVal.int (-1)) = true
+                  · simp only [hi, ↓reduceIte]; exact Or.inl trivial
+                  · simp only [hi, Bool.false_eq_true, ↓reduceIte]; exact Or.inr trivial
+                rw [hd6] at hd6_in
+                rcases hd6_in with h1 | h2
+                · exact h1
+                · cases h2
+              simp only [aRet61, hret_d6, ↓reduceIte] at herr
+              by_cases hneg6 : d6 < 0
+              · simp only [aLt, show d6 < 1 by omega, decide_true, aTruth_aBool_true]
+              · simp only [aLt, hneg6, decide_false, aTruth_aBool_false] at herr; cases herr
+            all_goals simp only [aLt, show aTruth (AVal.err "type") = true by rfl]
+      have hd_lt : aTruth (aLt (AVal.int dst_off) (AVal.int 0)) = false := by
+        simp only [aLt, show ¬ (dst_off < 0) by omega, decide_false, aTruth_aBool_false]
+      have hd_gt : aTruth (aGt (AVal.int dst_off) (aU8VecLen (AVal.u8vec dst))) = false := by
+        simp only [aGt, aU8VecLen, show ¬ (dst_off > (dst.length : Int)) by omega, decide_false, aTruth_aBool_false]
+      simp only [hd_lt, hd_gt, Bool.false_eq_true, ↓reduceIte]
+      unfold pem_checked_pem_validate_into at hm_eq
+      rw [meta_new_av_eq] at hm_eq
+      simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, hpos, hend, hfl, hmk, hmp, hmd, aGuardTy_true, aGuard,
+                 aI64VecLen, show aTruth (aLt (AVal.int (List.replicate 10 (-1 : Int)).length) (AVal.int 10)) = false by decide,
+                 Bool.false_eq_true, ↓reduceIte] at hm_eq
+      have hm_eq := aGuardTy_i64vec_eq hno_forge hm_eq
+      generalize hbs_eq : pem_checked_pem_find_begin fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_) (AVal.int flags) (AVal.int max_pem) (AVal.int max_der) = bs at hm_eq ⊢
+      by_cases c1 : aTruth (aLt bs (AVal.int 0)) = true
+      · simp only [c1, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+      · simp only [c1, Bool.false_eq_true, ↓reduceIte] at hm_eq ⊢
+        have hend0 : 0 ≤ end_ := by
+          unfold pem_checked_pem_find_begin at hbs_eq
+          simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmp, hmd, aGuardTy_true, aGuard, ↓reduceIte] at hbs_eq
+          by_cases hcb : aTruth (aNot (pem_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_))) = true
+          · simp only [hcb, ↓reduceIte] at hbs_eq
+            rw [← hbs_eq] at c1; simp [aRet61, aIn61, aLt, aTruth_aBool_true] at c1
+          · unfold pem_checked_check_bounds at hcb
+            simp only [hbl, hpos, hend, aGuard, aGe, aLe, ↓reduceIte] at hcb
+            by_cases h1 : (buf.length : Int) ≥ 0
+            · by_cases h2 : pos ≥ 0
+              · by_cases h3 : pos ≤ end_
+                · omega
+                · simp only [h1, h2, h3, decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte, aNot, aTruth] at hcb; exact absurd rfl hcb
+              · simp only [h1, h2, decide_true, decide_false, aTruth_aBool_true, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte, aNot, aTruth] at hcb; exact absurd rfl hcb
+            · omega
+        generalize hcap_eq : (if aTruth (aGt (aSub (AVal.int end_) (AVal.int pos)) (AVal.int max_pem)) then aAdd (AVal.int pos) (AVal.int max_pem) else AVal.int end_) = cap at hm_eq ⊢
+        generalize hble_eq : pem_checked_validate_begin_line fuel (AVal.u8vec buf) bs (AVal.int end_) cap (AVal.int flags) (AVal.int mask) = ble at hm_eq ⊢
+        by_cases c2 : aTruth (aLt ble (AVal.int 0)) = true
+        · simp only [c2, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+        · simp only [c2, Bool.false_eq_true, ↓reduceIte] at hm_eq ⊢
+          unfold pem_checked_scan_body_meta at hm_eq
+          simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true] at hm_eq
+          obtain ⟨hbod61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hend61', hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hcap61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hfl61', hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hmd61', hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hbs61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hlid61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hls61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          obtain ⟨hle61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+          have hm_eq := aGuardTy_i64vec_eq hno_forge hm_eq
+          unfold pem_checked_scan_body_decode_start
+          simp only [aIsU8Vec_u8vec, hbod61, hend61', hcap61, hfl61', hmd61', hls61, hle61, hdo, aGuardTy_true, aGuard, ↓reduceIte]
+          by_cases c3 : aTruth (aGt (pem_checked_line_next (AVal.u8vec buf) ble (AVal.int end_)) cap) = true
+          · simp only [c3, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+          · simp only [c3, hd_lt, hd_gt, Bool.false_eq_true, ↓reduceIte] at hm_eq ⊢
+            generalize hfend_eq : pem_checked_skip_full64 fuel (AVal.u8vec buf) pem_checked_b64_lut_str (pem_checked_line_next (AVal.u8vec buf) ble (AVal.int end_)) cap (AVal.int max_der) = fend at hm_eq ⊢
+            unfold pem_checked_scan_body_into_run at hm_eq
+            simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true] at hm_eq
+            obtain ⟨hfend61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨hst61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨hcnt61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            obtain ⟨hprv61, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+            have hm_eq := aGuardTy_i64vec_eq hno_forge hm_eq
+            have hda61 : aIn61 (AVal.int ((dst.length : Int) - dst_off)) = true := by
+              simp only [aU8VecLen, aIn61, decide_eq_true_eq] at hdl hdo ⊢; omega
+            have hsub_da : aSub (aU8VecLen (AVal.u8vec dst)) (AVal.int dst_off) = AVal.int ((dst.length : Int) - dst_off) := rfl
+            unfold pem_checked_scan_body_decode_run
+            rw [hsub_da]
+            simp only [aIsU8Vec_u8vec, hfend61, hend61', hcap61, hfl61', hmd61', hls61, hle61, hst61, hcnt61, hprv61, hda61, aGuardTy_true, aGuard, ↓reduceIte]
+            by_cases c4 : aTruth (aGt fend cap) = true
+            · simp only [c4, aRet61, show aIn61 (AVal.int (-1)) = true by decide, aLt, show ((-1 : Int) < 0) by omega, decide_true, aTruth_aBool_true, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+            · simp only [c4, Bool.false_eq_true, ↓reduceIte] at hm_eq ⊢
+              have hrem_int : ∃ r0 : Int, aAdd (aSub cap fend) (AVal.int 1) = AVal.int r0 ∧ aIn61 (AVal.int r0) = true := by
+                cases fuel with
+                | zero => unfold pem_checked_scan_body_into at hm_eq; cases hm_eq
+                | succ f' =>
+                  unfold pem_checked_scan_body_into at hm_eq
+                  simp only [aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true] at hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨_, hm_eq⟩ := aGuard_eq_i64vec hm_eq
+                  obtain ⟨hr61, _⟩ := aGuard_eq_i64vec hm_eq
+                  cases hr : aAdd (aSub cap fend) (AVal.int 1) with
+                  | int r0 => rw [hr] at hr61; exact ⟨r0, rfl, hr61⟩
+                  | _ => rw [hr] at hr61; simp [aIn61] at hr61
+              obtain ⟨r0, hr0_eq, hr0_61⟩ := hrem_int
+              have hr0_lt : r0 < aFxHalf := by simp only [aIn61, decide_eq_true_eq] at hr0_61; simp only [aFxHalf]; omega
+              rw [hr0_eq] at hm_eq ⊢
+              have hdec := scan_body_decode_err_neg_av fuel buf fend (AVal.int end_) cap
+                (AVal.int flags) (AVal.int max_der) bs (pem_checked_pem_classify_label fuel (AVal.u8vec buf) (aAdd bs (AVal.int 11)) (aSub ble (AVal.int 5)))
+                (aAdd bs (AVal.int 11)) (aSub ble (AVal.int 5))
+                (pem_checked_line_next (AVal.u8vec buf) ble (AVal.int end_))
+                (if aTruth (aFxGt (aFxDiv (aFxSub fend (pem_checked_line_next (AVal.u8vec buf) ble (AVal.int end_))) (AVal.int 65)) (AVal.int 0)) then aFxShl (aCharCodeAt pem_checked_b64_lut_str (pem_checked_get_u8 (AVal.u8vec buf) (aFxSub fend (AVal.int 2)))) (AVal.int 4) else AVal.int 0)
+                (aFxShl (aFxDiv (aFxSub fend (pem_checked_line_next (AVal.u8vec buf) ble (AVal.int end_))) (AVal.int 65)) (AVal.int 6))
+                (aFxDiv (aFxSub fend (pem_checked_line_next (AVal.u8vec buf) ble (AVal.int end_))) (AVal.int 65))
+                (if aTruth (aFxGt (aFxDiv (aFxSub fend (pem_checked_line_next (AVal.u8vec buf) ble (AVal.int end_))) (AVal.int 65)) (AVal.int 0)) then AVal.int 64 else AVal.int (-1))
+                0 ((dst.length : Int) - dst_off) r0 (List.replicate 10 (-1)) m_out
+                (by simp) hda61
+                (fun e he => by cases he; exact hend0) (by omega)
+                (fun _ => by omega) (fun _ => by simp [aFxHalf]) hno_forge hm_eq hfail_or_big
+              rw [hdec]
+              simp only [aRet61, show aIn61 (AVal.int (-1)) = true by decide, aLt, show ((-1 : Int) < 0) by omega, decide_true, aTruth_aBool_true, ↓reduceIte, aIsU8Vec_u8vec, aGuardTy_true]
+  · intro fuel buf pos end_ flags mask max_pem max_der dst_len dst_off
+      hpos hend hfl hmk hmp hmd hdl hdo hdo0 hdle
+    dsimp only
+    intro hrc hbig
+    unfold pem_checked_pem_decode_check
+    have h1 : aTruth (aLt (AVal.int dst_len) (AVal.int 0)) = false := by
+      simp only [aLt, show ¬ (dst_len < 0) by omega, decide_false, aTruth_aBool_false]
+    have h2 : aTruth (aLt (AVal.int dst_off) (AVal.int 0)) = false := by
+      simp only [aLt, show ¬ (dst_off < 0) by omega, decide_false, aTruth_aBool_false]
+    have h3 : aTruth (aGt (AVal.int dst_off) (AVal.int dst_len)) = false := by
+      simp only [aGt, show ¬ (dst_off > dst_len) by omega, decide_false, aTruth_aBool_false]
+    simp only [aIsU8Vec_u8vec, hpos, hend, hfl, hmk, hmp, hmd, hdl, hdo, aGuardTy_true, aGuard,
+               aSub, h1, h2, h3, hrc, hbig, Bool.false_eq_true, ↓reduceIte]
+    rfl
+
+/-! ## Section 2B: Universal Termination & Fuel-Independence Proofs for All 6 Fast-Path Loops -/
+
+private theorem isFix_of_bounds (x : Int) (hlo : -1152921504606846976 ≤ x) (hhi : x ≤ 1152921504606846975) :
+    aIsFix x = true := by
+  simp only [aIsFix, aFxHalf, Bool.and_eq_true, decide_eq_true_eq]; omega
+
+private theorem in61_of_isFix (x : Int) (hx : aIsFix x = true) : aIn61 (AVal.int x) = true := by
+  simp only [aIsFix, aFxHalf, Bool.and_eq_true, decide_eq_true_eq] at hx
+  simp only [aIn61, decide_eq_true_eq]; omega
+
+private theorem fxAdd_in61 (a b : Int) (ha : aIsFix a = true) (hb : aIsFix b = true)
+    (hlo : -1152921504606846976 ≤ a + b) (hhi : a + b ≤ 1152921504606846975) :
+    aFxAdd (AVal.int a) (AVal.int b) = AVal.int (a + b) := by
+  have ha' : -aFxHalf ≤ a ∧ a < aFxHalf := by
+    simp only [aIsFix, aFxHalf, Bool.and_eq_true, decide_eq_true_eq] at ha; omega
+  have hb' : -aFxHalf ≤ b ∧ b < aFxHalf := by
+    simp only [aIsFix, aFxHalf, Bool.and_eq_true, decide_eq_true_eq] at hb; omega
+  simp only [aFxAdd, ha, hb, Bool.and_self, ↓reduceIte, aFxAddInt]
+  rw [aFxWrap_of_bounds ha'.1 ha'.2, aFxWrap_of_bounds hb'.1 hb'.2,
+      aFxWrap_of_bounds (by simp only [aFxHalf]; omega) (by simp only [aFxHalf]; omega)]
+
+private theorem isFix_fxWrap (n : Int) : aIsFix (aFxWrap n) = true := by
+  have h1 : 0 ≤ Int.emod n 2305843009213693952 :=
+    Int.emod_nonneg n (show (2305843009213693952 : Int) ≠ 0 by omega)
+  have h2 : Int.emod n 2305843009213693952 < 2305843009213693952 :=
+    Int.emod_lt_of_pos n (show (0 : Int) < 2305843009213693952 by omega)
+  simp only [aFxWrap, aIsFix, aFxHalf, aFxModVal, Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+private theorem fxAdd_isFix (a b : Int) (ha : aIsFix a = true) (hb : aIsFix b = true) :
+    ∃ c : Int, aFxAdd (AVal.int a) (AVal.int b) = AVal.int c ∧ aIsFix c = true := by
+  refine ⟨aFxAddInt a b, ?_, isFix_fxWrap (aFxWrap a + aFxWrap b)⟩
+  simp only [aFxAdd, ha, hb, Bool.and_self, ↓reduceIte]
+
+/-- Universal termination & fuel-independence for `match-str-loop`:
+    for every `0 ≤ i`, `0 ≤ rem` with `i + rem ≤ max_fixnum`, any fuel `≥ rem + 1` yields the
+    exact same result (never exhausts fuel). -/
+theorem pem_match_str_loop_terminates_universal (buf : List Int) (p : Int) (s : List UInt8)
+    (hp : aIsFix p = true) :
+    ∀ (k : Nat) (i rem : Int),
+      0 ≤ i → 0 ≤ rem → i + rem ≤ 1152921504606846975 → rem.toNat ≤ k →
+      ∀ (f1 f2 : Nat), rem.toNat + 1 ≤ f1 → rem.toNat + 1 ≤ f2 →
+      pem_checked_match_str_loop f1 (AVal.u8vec buf) (AVal.int p) (AVal.str s) (AVal.int i) (AVal.int rem) =
+      pem_checked_match_str_loop f2 (AVal.u8vec buf) (AVal.int p) (AVal.str s) (AVal.int i) (AVal.int rem) := by
+  intro k
   induction k with
   | zero =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev _hend_nn mt _hmt dst dst_off _
-    unfold pem_checked_scan_body_decode_typed
-    by_cases h1 : cur ≥ cap <;> simp only [h1, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev hend_nn mt hmt dst dst_off herr
-    unfold pem_checked_scan_body_decode_typed
-    unfold pem_checked_scan_body_into_typed at herr
-    by_cases h1 : cur ≥ cap
-    · simp only [h1, ↓reduceDIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega] at herr ⊢
-      by_cases h5 : pem_checked_has_5_hyphens_p_typed buf cur cap = true
-      · simp only [h5, ↓reduceDIte] at herr ⊢
-        generalize pem_checked_scan_line_end_typed buf cur end_ cap flags = le at herr ⊢
-        by_cases hle : le < 0
-        · simp only [hle, ↓reduceDIte]
-        · simp only [hle, ↓reduceDIte] at herr ⊢
-          generalize pem_checked_validate_end_line_typed buf cur le end_ ls le_ st cnt flags max_der = dlen at herr ⊢
-          by_cases hd : dlen < 0
-          · simp only [show (((decide (dlen < 1) || decide (dst_off < 0)) || decide (dst_off > aU8VecLenTyped dst)) || decide (dlen > aU8VecLenTyped dst - dst_off)) = true by
-                         simp only [Bool.or_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
-          · simp only [hd, ↓reduceDIte] at herr
-            by_cases hbad : (((decide (dlen < 1) || decide (dst_off < 0)) || decide (dst_off > aU8VecLenTyped dst)) || decide (dlen > aU8VecLenTyped dst - dst_off)) = true
-            · simp only [hbad, ↓reduceDIte]
-            · simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hbad
-              have hrc_val : pem_checked_pem_meta_rc_typed
-                  (pem_checked_meta_write_typed mt (pem_checked_line_next_typed buf le end_) lid ls le_ body_s cur dlen lines bs (pem_checked_line_next_typed buf le end_)) =
-                  pem_checked_line_next_typed buf le end_ :=
-                meta_write_rc mt hmt _ _ _ _ _ _ _ _ _ _
-              have hdlen_val : pem_checked_get_i64_typed
-                  (pem_checked_meta_write_typed mt (pem_checked_line_next_typed buf le end_) lid ls le_ body_s cur dlen lines bs (pem_checked_line_next_typed buf le end_)) 6 =
-                  dlen := by
-                unfold pem_checked_get_i64_typed
-                rw [meta_write_len]
-                simp only [show ((decide ((6 : Int) ≥ 0)) && (decide ((6 : Int) < aI64VecLenTyped mt))) = true by
-                             simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
-                simpa using meta_write_ref mt hmt _ _ _ _ _ _ _ _ _ _ 6 (by omega) (by omega)
-              rw [hrc_val, hdlen_val] at herr
-              rcases herr with hneg | hlt1 | hbig
-              · exfalso; revert hneg
-                unfold pem_checked_line_next_typed
-                by_cases c1 : le ≥ end_
-                · simp only [c1, ↓reduceDIte]; omega
-                · by_cases c2 : pem_checked_get_u8_typed buf le = 10
-                  · simp only [c1, c2, ↓reduceDIte]; omega
-                  · by_cases c3 : pem_checked_get_u8_typed buf le = 13
-                    · simp only [c1, c2, c3, show ¬ ((13 : Int) = 10) by omega, ↓reduceDIte]; omega
-                    · simp only [c1, c2, c3, ↓reduceDIte]; omega
-              · omega
-              · omega
-      · simp only [h5, Bool.false_eq_true, ↓reduceDIte] at herr ⊢
-        by_cases h5e : (if _h : cap < end_ then pem_checked_has_5_hyphens_p_typed buf cur end_ else false) = true
-        · simp only [h5e, ↓reduceDIte]
-        · simp only [h5e, Bool.false_eq_true, ↓reduceDIte] at herr ⊢
-          by_cases hps : (!decide (Int.fmod (Int.fdiv st 4) 4 = 0)) = true
-          · simp only [hps, ↓reduceDIte]
-          · simp only [hps, Bool.false_eq_true, ↓reduceDIte] at herr ⊢
-            by_cases hprev : ((pem_checked_flag_set_p_typed flags 8 && decide (prev ≥ 0)) && !decide (prev = 64)) = true
-            · simp only [hprev, ↓reduceDIte]
-            · simp only [hprev, Bool.false_eq_true, ↓reduceDIte] at herr ⊢
-              generalize pem_checked_scan_b64_line_typed buf cur end_ cap flags st = pk at herr ⊢
-              by_cases hpk : pk < 0
-              · simp only [hpk, ↓reduceDIte]
-              · simp only [hpk, ↓reduceDIte] at herr ⊢
-                by_cases hll : Int.fdiv pk 1024 - cur ≤ 0
-                · simp only [hll, ↓reduceDIte]
-                · simp only [hll, ↓reduceDIte] at herr ⊢
-                  by_cases h64 : (pem_checked_flag_set_p_typed flags 8 && decide (Int.fdiv pk 1024 - cur > 64)) = true
-                  · simp only [h64, ↓reduceDIte]
-                  · simp only [h64, Bool.false_eq_true, ↓reduceDIte] at herr ⊢
-                    by_cases hmd : 3 * Int.fdiv (cnt + (Int.fdiv pk 1024 - cur)) 4 - 2 > max_der
-                    · simp only [hmd, ↓reduceDIte]
-                    · simp only [hmd, ↓reduceDIte] at herr ⊢
-                      exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hend_nn mt hmt dst dst_off herr
+    intro i rem hi hrem hsum hle f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hrem0 : rem = 0 := by omega
+    subst hrem0
+    unfold pem_checked_match_str_loop
+    have hi_fix : aIn61 (AVal.int i) = true := in61_of_isFix i (isFix_of_bounds i (by omega) (by omega))
+    have h0_fix : aIn61 (AVal.int 0) = true := in61_of_isFix 0 (isFix_of_bounds 0 (by omega) (by omega))
+    simp only [aIsU8Vec, aIsStr, in61_of_isFix p hp, hi_fix, h0_fix, aGuardTy, aGuard, aLe,
+               show (0 : Int) ≤ 0 by omega, decide_true, aTruth_aBool_true, ↓reduceIte]
+  | succ k ih =>
+    intro i rem hi hrem hsum hle f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    unfold pem_checked_match_str_loop
+    have hi_fix : aIn61 (AVal.int i) = true := in61_of_isFix i (isFix_of_bounds i (by omega) (by omega))
+    have hr_fix : aIn61 (AVal.int rem) = true := in61_of_isFix rem (isFix_of_bounds rem (by omega) (by omega))
+    simp only [aIsU8Vec, aIsStr, in61_of_isFix p hp, hi_fix, hr_fix, aGuardTy, aGuard, aLe]
+    by_cases h0 : rem ≤ 0
+    · simp only [h0, decide_true, aTruth_aBool_true, ↓reduceIte]
+    · simp only [h0, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      split
+      · rfl
+      · simp only [aAdd, aSub]
+        exact ih (i + 1) (rem - 1) (by omega) (by omega) (by omega) (by omega) f1' f2' (by omega) (by omega)
 
-/-- Universal error-unchanged destination safety on `pem-decode-into`: whenever `pem-decode-check`
-    returns `< 0` (any validation error, bad bounds/flags/caps, or insufficient `dst` capacity),
-    `pem-decode-into` returns `dst` completely unchanged. -/
-theorem pem_decode_into_error_unchanged_universal
-    (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (dst : List Int) (dst_off : Int)
-    (herr : pem_checked_pem_decode_check_typed buf pos end_ flags mask max_pem max_der (aU8VecLenTyped dst) dst_off < 0) :
-    pem_checked_pem_decode_into_typed buf pos end_ flags mask max_pem max_der dst dst_off = dst := by
-  have hnew : 10 ≤ aI64VecLenTyped pem_checked_pem_meta_new_typed := by
-    rw [pem_meta_new_exact.1]; omega
-  unfold pem_checked_pem_decode_check_typed at herr
-  unfold pem_checked_pem_decode_into_typed
-  by_cases hd_bad : ((decide (aU8VecLenTyped dst < 0) || decide (dst_off < 0)) || decide (dst_off > aU8VecLenTyped dst)) = true
-  · have hdst_nonneg : 0 ≤ aU8VecLenTyped dst := by
-      unfold aU8VecLenTyped; exact Int.natCast_nonneg _
-    simp only [Bool.or_eq_true, decide_eq_true_eq] at hd_bad
-    have hdo : dst_off < 0 ∨ dst_off > aU8VecLenTyped dst := by omega
-    rcases hdo with hlt | hgt
-    · by_cases c1 : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true
-      · simp only [c1, ↓reduceDIte]
-      · by_cases c2 : (!pem_checked_pem_flags_valid_p_typed flags) = true
-        · simp only [c1, c2, Bool.false_eq_true, ↓reduceDIte]
-        · by_cases c3 : max_pem < 0
-          · simp only [c1, c2, c3, Bool.false_eq_true, ↓reduceDIte]
-          · by_cases c4 : max_der < 0
-            · simp only [c1, c2, c3, c4, Bool.false_eq_true, ↓reduceDIte]
-            · simp only [c1, c2, c3, c4, hlt, Bool.false_eq_true, ↓reduceDIte]
-    · by_cases c1 : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true
-      · simp only [c1, ↓reduceDIte]
-      · by_cases c2 : (!pem_checked_pem_flags_valid_p_typed flags) = true
-        · simp only [c1, c2, Bool.false_eq_true, ↓reduceDIte]
-        · by_cases c3 : max_pem < 0
-          · simp only [c1, c2, c3, Bool.false_eq_true, ↓reduceDIte]
-          · by_cases c4 : max_der < 0
-            · simp only [c1, c2, c3, c4, Bool.false_eq_true, ↓reduceDIte]
-            · by_cases c5 : dst_off < 0
-              · simp only [c1, c2, c3, c4, c5, Bool.false_eq_true, ↓reduceDIte]
-              · simp only [c1, c2, c3, c4, c5, show decide (dst_off > aU8VecLenTyped dst) = true by
-                             simp only [decide_eq_true_eq]; omega, Bool.false_eq_true, ↓reduceDIte]
-  · simp only [hd_bad, Bool.false_eq_true, ↓reduceDIte] at herr
-    have hfail_or_big :
-        let m := pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der pem_checked_pem_meta_new_typed
-        pem_checked_pem_meta_rc_typed m < 0 ∨
-        pem_checked_get_i64_typed m 6 < 1 ∨
-        pem_checked_get_i64_typed m 6 > aU8VecLenTyped dst - dst_off := by
-      dsimp only
-      by_cases hrc : pem_checked_pem_meta_rc_typed (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der pem_checked_pem_meta_new_typed) < 0
-      · exact Or.inl hrc
-      · simp only [hrc, ↓reduceDIte] at herr
-        by_cases hbig : pem_checked_get_i64_typed (pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der pem_checked_pem_meta_new_typed) 6 > aU8VecLenTyped dst - dst_off
-        · exact Or.inr (Or.inr hbig)
-        · simp only [hbig, ↓reduceDIte] at herr
-          exact Or.inr (Or.inl (by omega))
-    by_cases hcb : (!pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true
-    · simp only [hcb, ↓reduceDIte]
-    · have hend_nn : 0 ≤ end_ := by
-        have hcb' : pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true := by
-          cases h : pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_
-          · rw [h] at hcb; simp at hcb
-          · rfl
-        unfold pem_checked_check_bounds_typed at hcb'
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hcb'
-        omega
-      by_cases hfl : (!pem_checked_pem_flags_valid_p_typed flags) = true
-      · simp only [hcb, hfl, Bool.false_eq_true, ↓reduceDIte]
-      · by_cases hmp : max_pem < 0
-        · simp only [hcb, hfl, hmp, Bool.false_eq_true, ↓reduceDIte]
-        · by_cases hmd : max_der < 0
-          · simp only [hcb, hfl, hmp, hmd, Bool.false_eq_true, ↓reduceDIte]
-          · simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hd_bad
-            simp only [hcb, hfl, hmp, hmd, show ¬ (dst_off < 0) by omega,
-                       show decide (dst_off > aU8VecLenTyped dst) = false by
-                         simp only [decide_eq_false_iff_not]; omega,
-                       Bool.false_eq_true, ↓reduceDIte]
-            unfold pem_checked_pem_validate_into_typed at hfail_or_big
-            simp only [show ¬ (aI64VecLenTyped pem_checked_pem_meta_new_typed < 10) by omega,
-                       hcb, hfl, hmp, hmd, Bool.false_eq_true, decide_false, ↓reduceDIte] at hfail_or_big
-            by_cases hpost : ((!pem_checked_flag_set_p_typed flags 2) && decide (end_ - pos > max_pem)) = true
-            · simp only [hpost, ↓reduceDIte]
-            · simp only [hpost, Bool.false_eq_true, ↓reduceDIte] at hfail_or_big ⊢
-              by_cases hpe : pos = end_
-              · simp only [hpe, ↓reduceDIte]
-              · simp only [hpe, ↓reduceDIte] at hfail_or_big ⊢
-                generalize (if _h : end_ - pos > max_pem then pos + max_pem else end_) = cap at hfail_or_big ⊢
-                by_cases hpc : pos = cap
-                · simp only [hpc, ↓reduceDIte]
-                · simp only [hpc, ↓reduceDIte] at hfail_or_big ⊢
-                  generalize pem_checked_find_begin_typed buf pos end_ cap flags = bs at hfail_or_big ⊢
-                  by_cases hbs : bs < 0
-                  · simp only [hbs, ↓reduceDIte]
-                  · simp only [hbs, ↓reduceDIte] at hfail_or_big ⊢
-                    generalize pem_checked_scan_line_end_typed buf bs end_ cap flags = ble at hfail_or_big ⊢
-                    by_cases hble : ble < 0
-                    · simp only [hble, ↓reduceDIte]
-                    · simp only [hble, ↓reduceDIte] at hfail_or_big ⊢
-                      by_cases hbl : (if _h : ble - bs < 17 then true else !pem_checked_has_5_hyphens_p_typed buf (ble - 5) ble) = true
-                      · simp only [hbl, ↓reduceDIte]
-                      · simp only [hbl, Bool.false_eq_true, ↓reduceDIte] at hfail_or_big ⊢
-                        generalize pem_checked_pem_classify_label_typed buf (bs + 11) (ble - 5) = lid at hfail_or_big ⊢
-                        by_cases hlid : lid < 0
-                        · simp only [hlid, ↓reduceDIte]
-                        · simp only [hlid, ↓reduceDIte] at hfail_or_big ⊢
-                          by_cases hall : (!pem_checked_pem_label_allowed_p_typed mask lid) = true
-                          · simp only [hall, ↓reduceDIte]
-                          · simp only [hall, Bool.false_eq_true, ↓reduceDIte] at hfail_or_big ⊢
-                            unfold pem_checked_scan_body_decode_start_typed
-                            unfold pem_checked_scan_body_meta_typed at hfail_or_big
-                            by_cases hbo : pem_checked_line_next_typed buf ble end_ > cap
-                            · simp only [hbo, ↓reduceDIte]
-                            · simp only [hbo, ↓reduceDIte] at hfail_or_big ⊢
-                              have hrem_nn : cap - pem_checked_line_next_typed buf ble end_ + 1 ≥ 0 := by omega
-                              obtain ⟨k, hk⟩ := Int.eq_ofNat_of_zero_le hrem_nn
-                              have hcast : cap - pem_checked_line_next_typed buf ble end_ + 1 = (↑k : Int) := hk
-                              simpa only [hcast] using
-                                scan_body_decode_err_unchanged_nat k buf
-                                  (pem_checked_line_next_typed buf ble end_) end_ cap flags max_der
-                                  bs lid (bs + 11) (ble - 5) (pem_checked_line_next_typed buf ble end_)
-                                  0 0 0 (-1) hend_nn pem_checked_pem_meta_new_typed hnew dst dst_off
-                                  (by simpa only [hcast] using hfail_or_big)
-
-/-! ## Section 3: Structural-Recursion Kernel Evaluators & Concrete End-to-End Witnesses -/
-
-private def eval_label_valid_loop (buf : List Int) (i end_ : Int) (prev_sep : Bool) : Nat → Bool
-  | 0 => !prev_sep
-  | k + 1 =>
-    if i ≥ end_ then !prev_sep
-    else
-      let b := pem_checked_get_u8_typed buf i
-      if pem_checked_pem_byte_class_p_typed 5 b then
-        if prev_sep then false else eval_label_valid_loop buf (i + 1) end_ true k
-      else if pem_checked_pem_label_char_p_typed b then
-        eval_label_valid_loop buf (i + 1) end_ false k
-      else false
-
-private theorem eval_label_valid_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (i end_ : Int) (prev_sep : Bool),
-      pem_checked_pem_label_valid_loop_typed buf i end_ prev_sep (↑k) (by omega) =
-        eval_label_valid_loop buf i end_ prev_sep k := by
+/-- Universal termination & fuel-independence for `val-line64-ok?`:
+    for every `0 ≤ i ≤ end64 ≤ max_fixnum - 16`, any fuel `≥ (end64 - i) + 1` yields the
+    exact same result (never exhausts fuel). -/
+theorem pem_val_line64_ok_terminates_universal (buf : List Int) (tbl : List UInt8) (end64 : Int)
+    (hend0 : 0 ≤ end64) (hend : end64 ≤ 1152921504606846975 - 16) :
+    ∀ (k : Nat) (i : Int),
+      0 ≤ i → i ≤ end64 + 16 → (end64 - i).toNat ≤ k →
+      ∀ (f1 f2 : Nat), (end64 - i).toNat + 1 ≤ f1 → (end64 - i).toNat + 1 ≤ f2 →
+      pem_checked_val_line64_ok_p f1 (AVal.u8vec buf) (AVal.str tbl) (AVal.int i) (AVal.int end64) =
+      pem_checked_val_line64_ok_p f2 (AVal.u8vec buf) (AVal.str tbl) (AVal.int i) (AVal.int end64) := by
+  intro k
   induction k with
   | zero =>
-    intro buf i end_ prev_sep; unfold pem_checked_pem_label_valid_loop_typed eval_label_valid_loop
-    by_cases h : i ≥ end_ <;> simp only [h, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf i end_ prev_sep; conv => lhs; unfold pem_checked_pem_label_valid_loop_typed
-    unfold eval_label_valid_loop
-    by_cases h1 : i ≥ end_
-    · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      by_cases h2 : pem_checked_pem_byte_class_p_typed 5 (pem_checked_get_u8_typed buf i) = true
-      · simp only [h2, ↓reduceDIte, ↓reduceIte]
-        cases prev_sep <;> simp only [Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-        exact ih _ _ _ _
-      · simp only [h2, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-        by_cases h3 : pem_checked_pem_label_char_p_typed (pem_checked_get_u8_typed buf i) = true
-        · simp only [h3, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _ _
-        · simp only [h3, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
+    intro i hi hile hle f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hge : i ≥ end64 := by omega
+    have hi_f : aIsFix i = true := isFix_of_bounds i (by omega) (by omega)
+    have he_f : aIsFix end64 = true := isFix_of_bounds end64 (by omega) (by omega)
+    unfold pem_checked_val_line64_ok_p
+    simp only [aIsU8Vec, aIsStr, in61_of_isFix i hi_f, in61_of_isFix end64 he_f, aGuardTy, aGuard,
+               aFxGe, hi_f, he_f, Bool.and_self, ↓reduceIte, hge, decide_true, aTruth_aBool_true]
+  | succ k ih =>
+    intro i hi hile hle f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hi_f : aIsFix i = true := isFix_of_bounds i (by omega) (by omega)
+    have he_f : aIsFix end64 = true := isFix_of_bounds end64 (by omega) (by omega)
+    unfold pem_checked_val_line64_ok_p
+    simp only [aIsU8Vec, aIsStr, in61_of_isFix i hi_f, in61_of_isFix end64 he_f, aGuardTy, aGuard,
+               aFxGe, hi_f, he_f, Bool.and_self, ↓reduceIte]
+    by_cases hge : i ≥ end64
+    · simp only [hge, decide_true, aTruth_aBool_true, ↓reduceIte]
+    · simp only [hge, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      split
+      · have h16_f : aIsFix 16 = true := isFix_of_bounds 16 (by omega) (by omega)
+        rw [fxAdd_in61 i 16 hi_f h16_f (by omega) (by omega)]
+        exact ih (i + 16) (by omega) (by omega) (by omega) f1' f2' (by omega) (by omega)
+      · rfl
 
-private theorem eval_label_valid_loop_eq (buf : List Int) (i end_ : Int) (prev_sp : Bool) (rem : Int) (h : rem ≥ 0) :
-    pem_checked_pem_label_valid_loop_typed buf i end_ prev_sp rem h =
-      eval_label_valid_loop buf i end_ prev_sp rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_label_valid_loop_eq_nat k buf i end_ prev_sp
-
-private def eval_bytes_eq_loop (buf : List Int) (p1 p2 : Int) : Nat → Bool
-  | 0 => true
-  | k + 1 =>
-    if pem_checked_get_u8_typed buf p1 = pem_checked_get_u8_typed buf p2 then
-      eval_bytes_eq_loop buf (p1 + 1) (p2 + 1) k
-    else false
-
-private theorem eval_bytes_eq_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (p1 p2 : Int),
-      pem_checked_bytes_eq_loop_typed buf p1 p2 (↑k) (by omega) =
-        eval_bytes_eq_loop buf p1 p2 k := by
+/-- Universal termination & fuel-independence for `val-lines64-loop`:
+    for every `0 ≤ cur ≤ lim ≤ max_fixnum - 65`, any fuel `≥ (lim - cur) + 65` yields the
+    exact same result (never exhausts fuel, including the nested `val-line64-ok?` call). -/
+theorem pem_val_lines64_loop_terminates_universal (buf : List Int) (tbl : List UInt8) (lim : Int)
+    (hlim0 : 0 ≤ lim) (hlim : lim ≤ 1152921504606846975 - 65) :
+    ∀ (k : Nat) (cur : Int),
+      0 ≤ cur → cur ≤ lim → (lim - cur).toNat ≤ k →
+      ∀ (f1 f2 : Nat), (lim - cur).toNat + 65 ≤ f1 → (lim - cur).toNat + 65 ≤ f2 →
+      pem_checked_val_lines64_loop f1 (AVal.u8vec buf) (AVal.str tbl) (AVal.int cur) (AVal.int lim) =
+      pem_checked_val_lines64_loop f2 (AVal.u8vec buf) (AVal.str tbl) (AVal.int cur) (AVal.int lim) := by
+  intro k
   induction k with
   | zero =>
-    intro buf p1 p2; unfold pem_checked_bytes_eq_loop_typed eval_bytes_eq_loop
-    simp only [show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf p1 p2; conv => lhs; unfold pem_checked_bytes_eq_loop_typed
-    unfold eval_bytes_eq_loop
-    simp only [show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte,
-               show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-    by_cases h : pem_checked_get_u8_typed buf p1 = pem_checked_get_u8_typed buf p2
-    · simp only [h, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-      exact ih _ _ _
-    · simp only [h, decide_false, Bool.not_false, ↓reduceDIte, ↓reduceIte]
+    intro cur hc hcle hle f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hc_f : aIsFix cur = true := isFix_of_bounds cur (by omega) (by omega)
+    have hl_f : aIsFix lim = true := isFix_of_bounds lim (by omega) (by omega)
+    have h65_f : aIsFix 65 = true := isFix_of_bounds 65 (by omega) (by omega)
+    have hc65_f : aIsFix (cur + 65) = true := isFix_of_bounds (cur + 65) (by omega) (by omega)
+    unfold pem_checked_val_lines64_loop
+    simp only [aIsU8Vec, aIsStr, in61_of_isFix cur hc_f, in61_of_isFix lim hl_f, aGuardTy, aGuard]
+    rw [fxAdd_in61 cur 65 hc_f h65_f (by omega) (by omega)]
+    simp only [aFxGt, hc65_f, hl_f, Bool.and_self, ↓reduceIte,
+               show cur + 65 > lim by omega, decide_true, aTruth_aBool_true]
+  | succ k ih =>
+    intro cur hc hcle hle f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hc_f : aIsFix cur = true := isFix_of_bounds cur (by omega) (by omega)
+    have hl_f : aIsFix lim = true := isFix_of_bounds lim (by omega) (by omega)
+    have h65_f : aIsFix 65 = true := isFix_of_bounds 65 (by omega) (by omega)
+    have h64_f : aIsFix 64 = true := isFix_of_bounds 64 (by omega) (by omega)
+    have hc65_f : aIsFix (cur + 65) = true := isFix_of_bounds (cur + 65) (by omega) (by omega)
+    unfold pem_checked_val_lines64_loop
+    simp only [aIsU8Vec, aIsStr, in61_of_isFix cur hc_f, in61_of_isFix lim hl_f, aGuardTy, aGuard]
+    rw [fxAdd_in61 cur 65 hc_f h65_f (by omega) (by omega)]
+    simp only [aFxGt, hc65_f, hl_f, Bool.and_self, ↓reduceIte]
+    by_cases hgt : cur + 65 > lim
+    · simp only [hgt, decide_true, aTruth_aBool_true, ↓reduceIte]
+    · simp only [hgt, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      rw [fxAdd_in61 cur 64 hc_f h64_f (by omega) (by omega)]
+      have hline : pem_checked_val_line64_ok_p f1' (AVal.u8vec buf) (AVal.str tbl) (AVal.int cur) (AVal.int (cur + 64)) =
+          pem_checked_val_line64_ok_p f2' (AVal.u8vec buf) (AVal.str tbl) (AVal.int cur) (AVal.int (cur + 64)) :=
+        pem_val_line64_ok_terminates_universal buf tbl (cur + 64) (by omega) (by omega) 64 cur
+          hc (by omega) (by omega) f1' f2' (by omega) (by omega)
+      rw [hline]
+      congr 1
+      split
+      · split
+        · exact ih (cur + 65) (by omega) (by omega) (by omega) f1' f2' (by omega) (by omega)
+        · rfl
+      · rfl
 
-private theorem eval_bytes_eq_loop_eq (buf : List Int) (p1 p2 rem : Int) (h : rem ≥ 0) :
-    pem_checked_bytes_eq_loop_typed buf p1 p2 rem h = eval_bytes_eq_loop buf p1 p2 rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_bytes_eq_loop_eq_nat k buf p1 p2
-
-private def eval_scan_line_end_loop (buf : List Int) (i end_ cap flags : Int) : Nat → Int
-  | 0 => if cap < end_ then -13 else i
-  | k + 1 =>
-    if i ≥ cap then (if cap < end_ then -13 else i)
-    else
-      let st := pem_checked_line_end_step_typed buf i end_ cap flags
-      if st = 0 then i
-      else if st < 0 then st
-      else eval_scan_line_end_loop buf (i + 1) end_ cap flags k
-
-private theorem eval_scan_line_end_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (i end_ cap flags : Int),
-      pem_checked_scan_line_end_loop_typed buf i end_ cap flags (↑k) (by omega) =
-        eval_scan_line_end_loop buf i end_ cap flags k := by
+/-- Universal termination & fuel-independence for `dec4-flat`:
+    for every `0 ≤ i ≤ lim ≤ max_fixnum - 5`, any fuel `≥ (lim - i) + 1` yields the
+    exact same result (never exhausts fuel). -/
+theorem pem_dec4_flat_terminates_universal (buf : List Int) (tbl : List UInt8) (lim : Int)
+    (hlim0 : 0 ≤ lim) (hlim : lim ≤ 1152921504606846975 - 5) :
+    ∀ (k : Nat) (i : Int) (dst : AVal) (dp col : Int),
+      0 ≤ i → i ≤ lim + 1 → (lim - i).toNat ≤ k → aIsFix dp = true → aIsFix col = true →
+      ∀ (f1 f2 : Nat), (lim - i).toNat + 1 ≤ f1 → (lim - i).toNat + 1 ≤ f2 →
+      pem_checked_dec4_flat f1 (AVal.u8vec buf) (AVal.str tbl) (AVal.int i) (AVal.int lim) dst (AVal.int dp) (AVal.int col) =
+      pem_checked_dec4_flat f2 (AVal.u8vec buf) (AVal.str tbl) (AVal.int i) (AVal.int lim) dst (AVal.int dp) (AVal.int col) := by
+  intro k
   induction k with
   | zero =>
-    intro buf i end_ cap flags; unfold pem_checked_scan_line_end_loop_typed eval_scan_line_end_loop
-    by_cases h1 : i ≥ cap <;> by_cases h2 : cap < end_ <;>
-      simp only [h1, h2, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ m ih =>
-    intro buf i end_ cap flags; conv => lhs; unfold pem_checked_scan_line_end_loop_typed
-    unfold eval_scan_line_end_loop
-    by_cases h1 : i ≥ cap
-    · by_cases h2 : cap < end_ <;> simp only [h1, h2, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      generalize pem_checked_line_end_step_typed buf i end_ cap flags = st
-      by_cases h2 : st = 0
-      · simp only [h2, ↓reduceDIte, ↓reduceIte]
-      · by_cases h3 : st < 0
-        · simp only [h2, h3, ↓reduceDIte, ↓reduceIte]
-        · simp only [h2, h3, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _ _ _
+    intro i dst dp col hi hile hle hdp hcol f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hi_f : aIsFix i = true := isFix_of_bounds i (by omega) (by omega)
+    have hl_f : aIsFix lim = true := isFix_of_bounds lim (by omega) (by omega)
+    have h4_f : aIsFix 4 = true := isFix_of_bounds 4 (by omega) (by omega)
+    have hi4_f : aIsFix (i + 4) = true := isFix_of_bounds (i + 4) (by omega) (by omega)
+    unfold pem_checked_dec4_flat
+    rw [fxAdd_in61 i 4 hi_f h4_f (by omega) (by omega)]
+    simp only [aFxGt, hi4_f, hl_f, Bool.and_self, ↓reduceIte,
+               show i + 4 > lim by omega, decide_true, aTruth_aBool_true]
+  | succ k ih =>
+    intro i dst dp col hi hile hle hdp hcol f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hi_f : aIsFix i = true := isFix_of_bounds i (by omega) (by omega)
+    have hl_f : aIsFix lim = true := isFix_of_bounds lim (by omega) (by omega)
+    have h4_f : aIsFix 4 = true := isFix_of_bounds 4 (by omega) (by omega)
+    have h3_f : aIsFix 3 = true := isFix_of_bounds 3 (by omega) (by omega)
+    have h1_f : aIsFix 1 = true := isFix_of_bounds 1 (by omega) (by omega)
+    have h0_f : aIsFix 0 = true := isFix_of_bounds 0 (by omega) (by omega)
+    have hm1_f : aIsFix (-1) = true := isFix_of_bounds (-1) (by omega) (by omega)
+    have hi4_f : aIsFix (i + 4) = true := isFix_of_bounds (i + 4) (by omega) (by omega)
+    unfold pem_checked_dec4_flat
+    rw [fxAdd_in61 i 4 hi_f h4_f (by omega) (by omega)]
+    simp only [aFxGt, hi4_f, hl_f, Bool.and_self, ↓reduceIte]
+    by_cases hgt : i + 4 > lim
+    · simp only [hgt, decide_true, aTruth_aBool_true, ↓reduceIte]
+    · simp only [hgt, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨dp', hdp_eq, hdp'_f⟩ := fxAdd_isFix dp 3 hdp h3_f
+      rw [hdp_eq]
+      have hstep :
+          (if aTruth (aFxEq (AVal.int col) (AVal.int 60)) then
+             pem_checked_dec4_flat f1' (AVal.u8vec buf) (AVal.str tbl) (aFxAdd (AVal.int (i + 4)) (AVal.int 1)) (AVal.int lim)
+               (aU8VecSetU32 dst (AVal.int dp) (pem_checked_dec_u32_at (AVal.u8vec buf) (AVal.str tbl) (AVal.int i)))
+               (AVal.int dp') (AVal.int 0)
+           else
+             pem_checked_dec4_flat f1' (AVal.u8vec buf) (AVal.str tbl) (AVal.int (i + 4)) (AVal.int lim)
+               (aU8VecSetU32 dst (AVal.int dp) (pem_checked_dec_u32_at (AVal.u8vec buf) (AVal.str tbl) (AVal.int i)))
+               (AVal.int dp') (if aTruth (aFxGe (AVal.int col) (AVal.int 0)) then aFxAdd (AVal.int col) (AVal.int 4) else AVal.int (-1))) =
+          (if aTruth (aFxEq (AVal.int col) (AVal.int 60)) then
+             pem_checked_dec4_flat f2' (AVal.u8vec buf) (AVal.str tbl) (aFxAdd (AVal.int (i + 4)) (AVal.int 1)) (AVal.int lim)
+               (aU8VecSetU32 dst (AVal.int dp) (pem_checked_dec_u32_at (AVal.u8vec buf) (AVal.str tbl) (AVal.int i)))
+               (AVal.int dp') (AVal.int 0)
+           else
+             pem_checked_dec4_flat f2' (AVal.u8vec buf) (AVal.str tbl) (AVal.int (i + 4)) (AVal.int lim)
+               (aU8VecSetU32 dst (AVal.int dp) (pem_checked_dec_u32_at (AVal.u8vec buf) (AVal.str tbl) (AVal.int i)))
+               (AVal.int dp') (if aTruth (aFxGe (AVal.int col) (AVal.int 0)) then aFxAdd (AVal.int col) (AVal.int 4) else AVal.int (-1))) := by
+        split
+        · rw [fxAdd_in61 (i + 4) 1 hi4_f h1_f (by omega) (by omega)]
+          exact ih (i + 4 + 1) _ dp' 0 (by omega) (by omega) (by omega) hdp'_f h0_f f1' f2' (by omega) (by omega)
+        · split
+          · obtain ⟨col', hcol_eq, hcol'_f⟩ := fxAdd_isFix col 4 hcol h4_f
+            rw [hcol_eq]
+            exact ih (i + 4) _ dp' col' (by omega) (by omega) (by omega) hdp'_f hcol'_f f1' f2' (by omega) (by omega)
+          · exact ih (i + 4) _ dp' (-1) (by omega) (by omega) (by omega) hdp'_f hm1_f f1' f2' (by omega) (by omega)
+      rw [hstep]
 
-private theorem eval_scan_line_end_loop_eq (buf : List Int) (i end_ cap flags rem : Int) (h : rem ≥ 0) :
-    pem_checked_scan_line_end_loop_typed buf i end_ cap flags rem h =
-      eval_scan_line_end_loop buf i end_ cap flags rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_scan_line_end_loop_eq_nat k buf i end_ cap flags
-
-private def eval_pretext_ascii_loop (buf : List Int) (i end_ : Int) : Nat → Bool
-  | 0 => true
-  | k + 1 =>
-    if i ≥ end_ then true
-    else if pem_checked_pem_byte_class_p_typed 2 (pem_checked_get_u8_typed buf i) then
-      eval_pretext_ascii_loop buf (i + 1) end_ k
-    else false
-
-private theorem eval_pretext_ascii_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (i end_ : Int),
-      pem_checked_pretext_ascii_loop_typed buf i end_ (↑k) (by omega) =
-        eval_pretext_ascii_loop buf i end_ k := by
+/-- Universal termination & fuel-independence for `copy-str-loop`:
+    for every `0 ≤ i ≤ n ≤ max_fixnum - 1`, any fuel `≥ (n - i) + 1` yields the
+    exact same result (never exhausts fuel). -/
+theorem pem_copy_str_loop_terminates_universal (s : List UInt8) (n : Int)
+    (hn0 : 0 ≤ n) (hn : n ≤ 1152921504606846975 - 1) :
+    ∀ (k : Nat) (i : Int) (dst : AVal) (wp : Int),
+      0 ≤ i → i ≤ n → (n - i).toNat ≤ k → aIsFix wp = true →
+      ∀ (f1 f2 : Nat), (n - i).toNat + 1 ≤ f1 → (n - i).toNat + 1 ≤ f2 →
+      pem_checked_copy_str_loop f1 (AVal.str s) (AVal.int i) (AVal.int n) dst (AVal.int wp) =
+      pem_checked_copy_str_loop f2 (AVal.str s) (AVal.int i) (AVal.int n) dst (AVal.int wp) := by
+  intro k
   induction k with
   | zero =>
-    intro buf i end_; unfold pem_checked_pretext_ascii_loop_typed eval_pretext_ascii_loop
-    by_cases h : i ≥ end_ <;> simp only [h, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf i end_; conv => lhs; unfold pem_checked_pretext_ascii_loop_typed
-    unfold eval_pretext_ascii_loop
-    by_cases h1 : i ≥ end_
-    · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      by_cases h2 : pem_checked_pem_byte_class_p_typed 2 (pem_checked_get_u8_typed buf i) = true
-      · simp only [h2, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _
-      · simp only [h2, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
+    intro i dst wp hi hile hle hwp f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hi_f : aIsFix i = true := isFix_of_bounds i (by omega) (by omega)
+    have hn_f : aIsFix n = true := isFix_of_bounds n (by omega) (by omega)
+    unfold pem_checked_copy_str_loop
+    simp only [aFxGe, hi_f, hn_f, Bool.and_self, ↓reduceIte,
+               show i ≥ n by omega, decide_true, aTruth_aBool_true]
+  | succ k ih =>
+    intro i dst wp hi hile hle hwp f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hi_f : aIsFix i = true := isFix_of_bounds i (by omega) (by omega)
+    have hn_f : aIsFix n = true := isFix_of_bounds n (by omega) (by omega)
+    have h1_f : aIsFix 1 = true := isFix_of_bounds 1 (by omega) (by omega)
+    unfold pem_checked_copy_str_loop
+    simp only [aFxGe, hi_f, hn_f, Bool.and_self, ↓reduceIte]
+    by_cases hge : i ≥ n
+    · simp only [hge, decide_true, aTruth_aBool_true, ↓reduceIte]
+    · simp only [hge, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      rw [fxAdd_in61 i 1 hi_f h1_f (by omega) (by omega)]
+      obtain ⟨wp', hwp_eq, hwp'_f⟩ := fxAdd_isFix wp 1 hwp h1_f
+      rw [hwp_eq]
+      have hstep := ih (i + 1)
+        (pem_checked_put_u8 dst (AVal.int wp) (aCharCodeAt (AVal.str s) (AVal.int i)))
+        wp' (by omega) (by omega) (by omega) hwp'_f f1' f2' (by omega) (by omega)
+      rw [hstep]
 
-private theorem eval_pretext_ascii_loop_eq (buf : List Int) (i end_ rem : Int) (h : rem ≥ 0) :
-    pem_checked_pretext_ascii_loop_typed buf i end_ rem h =
-      eval_pretext_ascii_loop buf i end_ rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_pretext_ascii_loop_eq_nat k buf i end_
-
-private def eval_label_valid_p (buf : List Int) (pos end_ : Int) : Bool :=
-  if (if pos < 0 then true else if end_ < 0 then true else if pos ≥ end_ then true
-      else if end_ > aU8VecLenTyped buf then true else if end_ - pos > 64 then true
-      else if pem_checked_get_u8_typed buf pos = 32 then true
-      else decide (pem_checked_get_u8_typed buf pos = 45)) then false
-  else eval_label_valid_loop buf pos end_ false (end_ - pos).toNat
-
-private theorem eval_label_valid_p_eq (buf : List Int) (pos end_ : Int) :
-    pem_checked_pem_label_valid_p_typed buf pos end_ = eval_label_valid_p buf pos end_ := by
-  unfold pem_checked_pem_label_valid_p_typed eval_label_valid_p
-  simp only [eval_label_valid_loop_eq, dite_eq_ite]
-
-private def eval_bytes_eq_p (buf : List Int) (s1 e1 s2 e2 : Int) : Bool :=
-  if ((((((decide (s1 < 0) || decide (s2 < 0)) || decide (s1 > e1)) || decide (s2 > e2)) ||
-       decide (e1 > aU8VecLenTyped buf)) || decide (e2 > aU8VecLenTyped buf)) ||
-      !decide (e1 - s1 = e2 - s2)) then false
-  else eval_bytes_eq_loop buf s1 s2 (e1 - s1).toNat
-
-private theorem eval_bytes_eq_p_eq (buf : List Int) (s1 e1 s2 e2 : Int) :
-    pem_checked_pem_bytes_eq_p_typed buf s1 e1 s2 e2 = eval_bytes_eq_p buf s1 e1 s2 e2 := by
-  unfold pem_checked_pem_bytes_eq_p_typed eval_bytes_eq_p
-  simp only [eval_bytes_eq_loop_eq, dite_eq_ite]
-
-private def eval_scan_line_end (buf : List Int) (i end_ cap flags : Int) : Int :=
-  if (decide (i < 0) || decide (i > cap)) then -1
-  else eval_scan_line_end_loop buf i end_ cap flags (cap - i).toNat
-
-private theorem eval_scan_line_end_eq (buf : List Int) (i end_ cap flags : Int) :
-    pem_checked_scan_line_end_typed buf i end_ cap flags = eval_scan_line_end buf i end_ cap flags := by
-  unfold pem_checked_scan_line_end_typed eval_scan_line_end
-  simp only [eval_scan_line_end_loop_eq, dite_eq_ite]
-
-private def eval_pretext_ascii_p (buf : List Int) (pos end_ : Int) : Bool :=
-  if (decide (pos < 0) || decide (pos > end_)) then false
-  else eval_pretext_ascii_loop buf pos end_ (end_ - pos).toNat
-
-private theorem eval_pretext_ascii_p_eq (buf : List Int) (pos end_ : Int) :
-    pem_checked_pretext_ascii_p_typed buf pos end_ = eval_pretext_ascii_p buf pos end_ := by
-  unfold pem_checked_pretext_ascii_p_typed eval_pretext_ascii_p
-  simp only [eval_pretext_ascii_loop_eq, dite_eq_ite]
-
-private def eval_find_begin_step (buf : List Int) (cur end_ cap flags : Int) : Int :=
-  let le := eval_scan_line_end buf cur end_ cap flags
-  if le < 0 then le
-  else if pem_checked_has_begin_prefix_p_typed buf cur le then -1
-  else if !pem_checked_flag_set_p_typed flags 1 then
-    if pem_checked_has_5_hyphens_p_typed buf cur le then -5 else -3
-  else if !eval_pretext_ascii_p buf cur le then -3
-  else
-    let nxt := pem_checked_line_next_typed buf le end_
-    if nxt ≥ end_ then -2 else nxt
-
-private theorem eval_find_begin_step_eq (buf : List Int) (cur end_ cap flags : Int) :
-    pem_checked_find_begin_step_typed buf cur end_ cap flags = eval_find_begin_step buf cur end_ cap flags := by
-  unfold pem_checked_find_begin_step_typed eval_find_begin_step
-  simp only [eval_scan_line_end_eq, eval_pretext_ascii_p_eq, dite_eq_ite]
-
-private def eval_find_begin_loop (buf : List Int) (cur end_ cap flags : Int) : Nat → Int
-  | 0 => if cap < end_ then -13 else -2
-  | k + 1 =>
-    if cur ≥ cap then (if cap < end_ then -13 else -2)
-    else
-      let st := eval_find_begin_step buf cur end_ cap flags
-      if st = -1 then cur
-      else if st < 0 then st
-      else eval_find_begin_loop buf st end_ cap flags k
-
-private theorem eval_find_begin_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (cur end_ cap flags : Int),
-      pem_checked_find_begin_loop_typed buf cur end_ cap flags (↑k) (by omega) =
-        eval_find_begin_loop buf cur end_ cap flags k := by
+/-- Universal termination & fuel-independence for `enc3-flat`:
+    for every `0 ≤ sp ≤ fse ≤ max_fixnum - 3`, any fuel `≥ (fse - sp) + 1` yields the
+    exact same result (never exhausts fuel). -/
+theorem pem_enc3_flat_terminates_universal (der : List Int) (alpha : List UInt8) (fse : Int)
+    (hfse0 : 0 ≤ fse) (hfse : fse ≤ 1152921504606846975 - 3) :
+    ∀ (k : Nat) (sp : Int) (dst : AVal) (dp col : Int),
+      0 ≤ sp → sp ≤ fse → (fse - sp).toNat ≤ k → aIsFix dp = true → aIsFix col = true →
+      ∀ (f1 f2 : Nat), (fse - sp).toNat + 1 ≤ f1 → (fse - sp).toNat + 1 ≤ f2 →
+      pem_checked_enc3_flat f1 (AVal.u8vec der) (AVal.str alpha) (AVal.int sp) (AVal.int fse) dst (AVal.int dp) (AVal.int col) =
+      pem_checked_enc3_flat f2 (AVal.u8vec der) (AVal.str alpha) (AVal.int sp) (AVal.int fse) dst (AVal.int dp) (AVal.int col) := by
+  intro k
   induction k with
   | zero =>
-    intro buf cur end_ cap flags; unfold pem_checked_find_begin_loop_typed eval_find_begin_loop
-    by_cases h1 : cur ≥ cap <;> by_cases h2 : cap < end_ <;>
-      simp only [h1, h2, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ m ih =>
-    intro buf cur end_ cap flags; conv => lhs; unfold pem_checked_find_begin_loop_typed
-    unfold eval_find_begin_loop
-    by_cases h1 : cur ≥ cap
-    · by_cases h2 : cap < end_ <;> simp only [h1, h2, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega, eval_find_begin_step_eq]
-      generalize eval_find_begin_step buf cur end_ cap flags = st
-      by_cases h2 : st = -1
-      · simp only [h2, ↓reduceDIte, ↓reduceIte]
-      · by_cases h3 : st < 0
-        · simp only [h2, h3, ↓reduceDIte, ↓reduceIte]
-        · simp only [h2, h3, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _ _ _
+    intro sp dst dp col hsp hsple hle hdp hcol f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hsp_f : aIsFix sp = true := isFix_of_bounds sp (by omega) (by omega)
+    have hfse_f : aIsFix fse = true := isFix_of_bounds fse (by omega) (by omega)
+    have h3_f : aIsFix 3 = true := isFix_of_bounds 3 (by omega) (by omega)
+    have hsp3_f : aIsFix (sp + 3) = true := isFix_of_bounds (sp + 3) (by omega) (by omega)
+    unfold pem_checked_enc3_flat
+    rw [fxAdd_in61 sp 3 hsp_f h3_f (by omega) (by omega)]
+    simp only [aFxGt, hsp3_f, hfse_f, Bool.and_self, ↓reduceIte,
+               show sp + 3 > fse by omega, decide_true, aTruth_aBool_true]
+  | succ k ih =>
+    intro sp dst dp col hsp hsple hle hdp hcol f1 f2 hf1 hf2
+    obtain ⟨f1', rfl⟩ : ∃ m, f1 = m + 1 := ⟨f1 - 1, by omega⟩
+    obtain ⟨f2', rfl⟩ : ∃ m, f2 = m + 1 := ⟨f2 - 1, by omega⟩
+    have hsp_f : aIsFix sp = true := isFix_of_bounds sp (by omega) (by omega)
+    have hfse_f : aIsFix fse = true := isFix_of_bounds fse (by omega) (by omega)
+    have h3_f : aIsFix 3 = true := isFix_of_bounds 3 (by omega) (by omega)
+    have h4_f : aIsFix 4 = true := isFix_of_bounds 4 (by omega) (by omega)
+    have h5_f : aIsFix 5 = true := isFix_of_bounds 5 (by omega) (by omega)
+    have h0_f : aIsFix 0 = true := isFix_of_bounds 0 (by omega) (by omega)
+    have hsp3_f : aIsFix (sp + 3) = true := isFix_of_bounds (sp + 3) (by omega) (by omega)
+    unfold pem_checked_enc3_flat
+    rw [fxAdd_in61 sp 3 hsp_f h3_f (by omega) (by omega)]
+    simp only [aFxGt, hsp3_f, hfse_f, Bool.and_self, ↓reduceIte]
+    by_cases hgt : sp + 3 > fse
+    · simp only [hgt, decide_true, aTruth_aBool_true, ↓reduceIte]
+    · simp only [hgt, decide_false, aTruth_aBool_false, Bool.false_eq_true, ↓reduceIte]
+      have hstep :
+          (if aTruth (aFxEq (AVal.int col) (AVal.int 60)) then
+             pem_checked_enc3_flat f1' (AVal.u8vec der) (AVal.str alpha) (AVal.int (sp + 3)) (AVal.int fse)
+               (aU8VecSetU32 (aU8VecSetU32 dst (AVal.int dp) (pem_checked_enc_u32_at (AVal.u8vec der) (AVal.str alpha) (AVal.int sp))) (aFxAdd (AVal.int dp) (AVal.int 4)) (AVal.int 10))
+               (aFxAdd (AVal.int dp) (AVal.int 5)) (AVal.int 0)
+           else
+             pem_checked_enc3_flat f1' (AVal.u8vec der) (AVal.str alpha) (AVal.int (sp + 3)) (AVal.int fse)
+               (aU8VecSetU32 dst (AVal.int dp) (pem_checked_enc_u32_at (AVal.u8vec der) (AVal.str alpha) (AVal.int sp)))
+               (aFxAdd (AVal.int dp) (AVal.int 4)) (aFxAdd (AVal.int col) (AVal.int 4))) =
+          (if aTruth (aFxEq (AVal.int col) (AVal.int 60)) then
+             pem_checked_enc3_flat f2' (AVal.u8vec der) (AVal.str alpha) (AVal.int (sp + 3)) (AVal.int fse)
+               (aU8VecSetU32 (aU8VecSetU32 dst (AVal.int dp) (pem_checked_enc_u32_at (AVal.u8vec der) (AVal.str alpha) (AVal.int sp))) (aFxAdd (AVal.int dp) (AVal.int 4)) (AVal.int 10))
+               (aFxAdd (AVal.int dp) (AVal.int 5)) (AVal.int 0)
+           else
+             pem_checked_enc3_flat f2' (AVal.u8vec der) (AVal.str alpha) (AVal.int (sp + 3)) (AVal.int fse)
+               (aU8VecSetU32 dst (AVal.int dp) (pem_checked_enc_u32_at (AVal.u8vec der) (AVal.str alpha) (AVal.int sp)))
+               (aFxAdd (AVal.int dp) (AVal.int 4)) (aFxAdd (AVal.int col) (AVal.int 4))) := by
+        split
+        · obtain ⟨dp5, hdp5_eq, hdp5_f⟩ := fxAdd_isFix dp 5 hdp h5_f
+          rw [hdp5_eq]
+          exact ih (sp + 3) _ dp5 0 (by omega) (by omega) (by omega) hdp5_f h0_f f1' f2' (by omega) (by omega)
+        · obtain ⟨dp4, hdp4_eq, hdp4_f⟩ := fxAdd_isFix dp 4 hdp h4_f
+          obtain ⟨col4, hcol4_eq, hcol4_f⟩ := fxAdd_isFix col 4 hcol h4_f
+          rw [hdp4_eq, hcol4_eq]
+          exact ih (sp + 3) _ dp4 col4 (by omega) (by omega) (by omega) hdp4_f hcol4_f f1' f2' (by omega) (by omega)
+      rw [hstep]
 
-private theorem eval_find_begin_loop_eq (buf : List Int) (cur end_ cap flags rem : Int) (h : rem ≥ 0) :
-    pem_checked_find_begin_loop_typed buf cur end_ cap flags rem h =
-      eval_find_begin_loop buf cur end_ cap flags rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_find_begin_loop_eq_nat k buf cur end_ cap flags
+/-! ## Section 3: Concrete End-to-End Witnesses (Including 64-Col SWAR+LUT Fast Paths) -/
 
-private def eval_find_begin (buf : List Int) (pos end_ cap flags : Int) : Int :=
-  if (decide (pos < 0) || decide (pos > cap)) then -1
-  else eval_find_begin_loop buf pos end_ cap flags (cap - pos + 1).toNat
+end Universal
 
-private theorem eval_find_begin_eq (buf : List Int) (pos end_ cap flags : Int) :
-    pem_checked_find_begin_typed buf pos end_ cap flags = eval_find_begin buf pos end_ cap flags := by
-  unfold pem_checked_find_begin_typed eval_find_begin
-  simp only [eval_find_begin_loop_eq, dite_eq_ite]
+section Witnesses
 
-private def eval_scan_b64_line_loop (buf : List Int) (i end_ cap flags st : Int) : Nat → Int
-  | 0 => if cap < end_ then -13 else -2
-  | k + 1 =>
-    if i ≥ cap then (if cap < end_ then -13 else -2)
-    else
-      let ns := pem_checked_b64_line_step_typed buf i end_ cap flags st
-      if ns = -1 then i * 1024 + st
-      else if ns < 0 then ns
-      else eval_scan_b64_line_loop buf (i + 1) end_ cap flags ns k
-
-private theorem eval_scan_b64_line_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (i end_ cap flags st : Int),
-      pem_checked_scan_b64_line_loop_typed buf i end_ cap flags st (↑k) (by omega) =
-        eval_scan_b64_line_loop buf i end_ cap flags st k := by
-  induction k with
-  | zero =>
-    intro buf i end_ cap flags st; unfold pem_checked_scan_b64_line_loop_typed eval_scan_b64_line_loop
-    by_cases h1 : i ≥ cap <;> by_cases h2 : cap < end_ <;>
-      simp only [h1, h2, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ m ih =>
-    intro buf i end_ cap flags st; conv => lhs; unfold pem_checked_scan_b64_line_loop_typed
-    unfold eval_scan_b64_line_loop
-    by_cases h1 : i ≥ cap
-    · by_cases h2 : cap < end_ <;> simp only [h1, h2, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      generalize pem_checked_b64_line_step_typed buf i end_ cap flags st = ns
-      by_cases h2 : ns = -1
-      · simp only [h2, ↓reduceDIte, ↓reduceIte]
-      · by_cases h3 : ns < 0
-        · simp only [h2, h3, ↓reduceDIte, ↓reduceIte]
-        · simp only [h2, h3, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _ _ _ _
-
-private theorem eval_scan_b64_line_loop_eq (buf : List Int) (i end_ cap flags st rem : Int) (h : rem ≥ 0) :
-    pem_checked_scan_b64_line_loop_typed buf i end_ cap flags st rem h =
-      eval_scan_b64_line_loop buf i end_ cap flags st rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_scan_b64_line_loop_eq_nat k buf i end_ cap flags st
-
-private def eval_scan_b64_fast_loop (buf : List Int) (i cap : Int) : Nat → Int
-  | 0 => i
-  | k + 1 =>
-    if i ≥ cap then i
-    else if pem_checked_pem_byte_class_p_typed 0 (pem_checked_get_u8_typed buf i) then
-      eval_scan_b64_fast_loop buf (i + 1) cap k
-    else i
-
-private theorem eval_scan_b64_fast_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (i cap : Int),
-      pem_checked_scan_b64_fast_loop_typed buf i cap (↑k) (by omega) =
-        eval_scan_b64_fast_loop buf i cap k := by
-  induction k with
-  | zero =>
-    intro buf i cap; unfold pem_checked_scan_b64_fast_loop_typed eval_scan_b64_fast_loop
-    by_cases h : i ≥ cap <;> simp only [h, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf i cap; conv => lhs; unfold pem_checked_scan_b64_fast_loop_typed
-    unfold eval_scan_b64_fast_loop
-    by_cases h1 : i ≥ cap
-    · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      by_cases h2 : pem_checked_pem_byte_class_p_typed 0 (pem_checked_get_u8_typed buf i) = true
-      · simp only [h2, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _
-      · simp only [h2, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-
-private theorem eval_scan_b64_fast_loop_eq (buf : List Int) (i cap rem : Int) (h : rem ≥ 0) :
-    pem_checked_scan_b64_fast_loop_typed buf i cap rem h =
-      eval_scan_b64_fast_loop buf i cap rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_scan_b64_fast_loop_eq_nat k buf i cap
-
-private def eval_scan_b64_line (buf : List Int) (cur end_ cap flags st : Int) : Int :=
-  if (decide (cur < 0) || decide (cur > cap)) then -1
-  else if Int.fmod (Int.fdiv st 4) 4 = 0 then
-    let j := eval_scan_b64_fast_loop buf cur cap (cap - cur).toNat
-    let run := j - cur
-    let nq := Int.fmod (Int.fmod st 4 + run) 4
-    let nprev := if run > 0 then pem_checked_b64_std_val_typed (pem_checked_get_u8_typed buf (j - 1)) else Int.fdiv st 16
-    let nst := nq + nprev * 16
-    if (if j < cap then decide (pem_checked_get_u8_typed buf j = 10) else false) then
-      if j > 1125899906842623 then -13 else j * 1024 + nst
-    else if j ≤ cap then eval_scan_b64_line_loop buf j end_ cap flags nst (cap - j).toNat
-    else -1
-  else eval_scan_b64_line_loop buf cur end_ cap flags st (cap - cur).toNat
-
-private theorem eval_scan_b64_line_eq (buf : List Int) (cur end_ cap flags st : Int) :
-    pem_checked_scan_b64_line_typed buf cur end_ cap flags st = eval_scan_b64_line buf cur end_ cap flags st := by
-  unfold pem_checked_scan_b64_line_typed eval_scan_b64_line
-  by_cases h1 : (decide (cur < 0) || decide (cur > cap)) = true
-  · simp only [h1, ↓reduceDIte, ↓reduceIte]
-  · simp only [h1, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-    by_cases h2 : Int.fmod (Int.fdiv st 4) 4 = 0
-    · simp only [h2, ↓reduceDIte, ↓reduceIte, eval_scan_b64_fast_loop_eq, eval_scan_b64_line_loop_eq, dite_eq_ite]
-      rfl
-    · simp only [h2, ↓reduceDIte, ↓reduceIte, eval_scan_b64_line_loop_eq]
-
-private def eval_validate_end_line (buf : List Int) (cur le end_ ls label_end st b64_cnt flags max_der : Int) : Int :=
-  let llen := le - cur
-  if (if llen < 15 then true
-      else if !pem_checked_has_end_prefix_p_typed buf cur le then true
-      else if !pem_checked_has_5_hyphens_p_typed buf (le - 5) le then true
-      else !eval_label_valid_p buf (cur + 9) (le - 5)) then -6
-  else if !eval_bytes_eq_p buf ls label_end (cur + 9) (le - 5) then -7
-  else if (decide (b64_cnt ≤ 0) || !decide (Int.fmod st 4 = 0)) then -9
-  else
-    let ps := Int.fmod (Int.fdiv st 4) 4
-    let rpad := if ps = 0 then 0 else if ps = 3 then 1 else if ps = 2 then 2 else -1
-    let dlen := pem_checked_b64_decoded_len_typed b64_cnt rpad
-    if dlen < 1 then -9
-    else if dlen > max_der then -13
-    else
-      let ele := pem_checked_line_next_typed buf le end_
-      if (!pem_checked_flag_set_p_typed flags 2 && decide (ele < end_)) then -12 else dlen
-
-private theorem eval_validate_end_line_eq (buf : List Int) (cur le end_ ls label_end st b64_cnt flags max_der : Int) :
-    pem_checked_validate_end_line_typed buf cur le end_ ls label_end st b64_cnt flags max_der =
-      eval_validate_end_line buf cur le end_ ls label_end st b64_cnt flags max_der := by
-  unfold pem_checked_validate_end_line_typed eval_validate_end_line
-  simp only [eval_label_valid_p_eq, eval_bytes_eq_p_eq, dite_eq_ite]
-
-private def eval_scan_body_into (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int)
-    (mt : List Int) : Nat → List Int
-  | 0 => pem_checked_meta_fail_typed mt (if cap < end_ then -13 else -2)
-  | k + 1 =>
-    if cur ≥ cap then pem_checked_meta_fail_typed mt (if cap < end_ then -13 else -2)
-    else if pem_checked_has_5_hyphens_p_typed buf cur cap then
-      let le := eval_scan_line_end buf cur end_ cap flags
-      if le < 0 then pem_checked_meta_fail_typed mt le
-      else
-        let dlen := eval_validate_end_line buf cur le end_ ls le_ st cnt flags max_der
-        if dlen < 0 then pem_checked_meta_fail_typed mt dlen
-        else
-          let ele := pem_checked_line_next_typed buf le end_
-          pem_checked_meta_write_typed mt ele lid ls le_ body_s cur dlen lines bs ele
-    else if (if cap < end_ then pem_checked_has_5_hyphens_p_typed buf cur end_ else false) then
-      pem_checked_meta_fail_typed mt (-13)
-    else
-      let ps := Int.fmod (Int.fdiv st 4) 4
-      if !decide (ps = 0) then pem_checked_meta_fail_typed mt (-9)
-      else if (pem_checked_flag_set_p_typed flags 8 && decide (prev ≥ 0)) && !decide (prev = 64) then
-        pem_checked_meta_fail_typed mt (-11)
-      else
-        let pk := eval_scan_b64_line buf cur end_ cap flags st
-        if pk < 0 then pem_checked_meta_fail_typed mt pk
-        else
-          let le := Int.fdiv pk 1024
-          let nst := Int.fmod pk 1024
-          let llen := le - cur
-          if llen ≤ 0 then pem_checked_meta_fail_typed mt (-9)
-          else if pem_checked_flag_set_p_typed flags 8 && decide (llen > 64) then
-            pem_checked_meta_fail_typed mt (-11)
-          else
-            let nb64 := cnt + llen
-            if 3 * Int.fdiv nb64 4 - 2 > max_der then pem_checked_meta_fail_typed mt (-13)
-            else eval_scan_body_into buf (pem_checked_line_next_typed buf le end_) end_ cap flags max_der
-                   bs lid ls le_ body_s nst nb64 (lines + 1) llen mt k
-
-private theorem eval_scan_body_into_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int) (mt : List Int),
-      pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt (↑k) (by omega) =
-        eval_scan_body_into buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt k := by
-  induction k with
-  | zero =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt
-    unfold pem_checked_scan_body_into_typed eval_scan_body_into
-    by_cases h1 : cur ≥ cap <;> by_cases h2 : cap < end_ <;>
-      simp only [h1, h2, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ m ih =>
-    intro buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt
-    conv => lhs; unfold pem_checked_scan_body_into_typed
-    unfold eval_scan_body_into
-    by_cases h1 : cur ≥ cap
-    · by_cases h2 : cap < end_ <;> simp only [h1, h2, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega,
-                 eval_scan_line_end_eq, eval_validate_end_line_eq, eval_scan_b64_line_eq]
-      by_cases h5 : pem_checked_has_5_hyphens_p_typed buf cur cap = true
-      · simp only [h5, ↓reduceDIte, ↓reduceIte]
-        generalize eval_scan_line_end buf cur end_ cap flags = le
-        by_cases hle : le < 0
-        · simp only [hle, ↓reduceDIte, ↓reduceIte]
-        · simp only [hle, ↓reduceDIte, ↓reduceIte]
-          generalize eval_validate_end_line buf cur le end_ ls le_ st cnt flags max_der = dlen
-          by_cases hd : dlen < 0 <;> simp only [hd, ↓reduceDIte, ↓reduceIte]
-      · simp only [h5, Bool.false_eq_true, dite_eq_ite, ↓reduceDIte, ↓reduceIte]
-        by_cases h5e : (if cap < end_ then pem_checked_has_5_hyphens_p_typed buf cur end_ else false) = true
-        · simp only [h5e, ↓reduceIte]
-        · simp only [h5e, Bool.false_eq_true, ↓reduceIte]
-          by_cases hps : Int.fmod (Int.fdiv st 4) 4 = 0
-          · simp only [hps, decide_true, Bool.not_true, Bool.false_eq_true, not_true_eq_false, ↓reduceDIte, ↓reduceIte]
-            by_cases hprev : ((pem_checked_flag_set_p_typed flags 8 && decide (prev ≥ 0)) && !decide (prev = 64)) = true
-            · simp only [hprev, ↓reduceDIte, ↓reduceIte]
-            · simp only [hprev, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-              generalize eval_scan_b64_line buf cur end_ cap flags st = pk
-              by_cases hpk : pk < 0
-              · simp only [hpk, ↓reduceDIte, ↓reduceIte]
-              · simp only [hpk, ↓reduceDIte, ↓reduceIte]
-                by_cases hll : Int.fdiv pk 1024 - cur ≤ 0
-                · simp only [hll, ↓reduceDIte, ↓reduceIte]
-                · simp only [hll, ↓reduceDIte, ↓reduceIte]
-                  by_cases h64 : (pem_checked_flag_set_p_typed flags 8 && decide (Int.fdiv pk 1024 - cur > 64)) = true
-                  · simp only [h64, ↓reduceDIte, ↓reduceIte]
-                  · simp only [h64, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-                    by_cases hmd : 3 * Int.fdiv (cnt + (Int.fdiv pk 1024 - cur)) 4 - 2 > max_der
-                    · simp only [hmd, ↓reduceDIte, ↓reduceIte]
-                    · simp only [hmd, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-          · simp only [hps, decide_false, Bool.not_false, not_false_eq_true, ↓reduceDIte, ↓reduceIte]
-
-private theorem eval_scan_body_into_eq (buf : List Int) (cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev : Int)
-    (mt : List Int) (rem : Int) (h : rem ≥ 0) :
-    pem_checked_scan_body_into_typed buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt rem h =
-      eval_scan_body_into buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using
-    eval_scan_body_into_eq_nat k buf cur end_ cap flags max_der bs lid ls le_ body_s st cnt lines prev mt
-
-private def eval_decode_body_loop (buf : List Int) (i end_ : Int) (dst : List Int) (dp qpos v0 v1 v2 : Int) : Nat → List Int
-  | 0 => dst
-  | k + 1 =>
-    if i ≥ end_ then dst
-    else
-      let b := pem_checked_get_u8_typed buf i
-      if b = 61 then
-        if qpos = 2 then pem_checked_put_u8_typed dst dp (v0 * 4 + Int.fdiv v1 16)
-        else if qpos = 3 then
-          let d0 := pem_checked_put_u8_typed dst dp (v0 * 4 + Int.fdiv v1 16)
-          pem_checked_put_u8_typed d0 (dp + 1) (Int.fmod v1 16 * 16 + Int.fdiv v2 4)
-        else dst
-      else
-        let is_eol := pem_checked_pem_byte_class_p_typed 4 b
-        let v := if is_eol then 0 else pem_checked_b64_std_val_typed b
-        let emit := !is_eol && decide (qpos = 3)
-        let ndst := if emit then
-            let d0 := pem_checked_put_u8_typed dst dp (v0 * 4 + Int.fdiv v1 16)
-            let d1 := pem_checked_put_u8_typed d0 (dp + 1) (Int.fmod v1 16 * 16 + Int.fdiv v2 4)
-            pem_checked_put_u8_typed d1 (dp + 2) (Int.fmod v2 4 * 64 + v)
-          else dst
-        let ndp := if emit then dp + 3 else dp
-        let nq := if is_eol then qpos else if emit then 0 else qpos + 1
-        let nv0 := if is_eol then v0 else if qpos = 0 then v else if emit then 0 else v0
-        let nv1 := if is_eol then v1 else if qpos = 1 then v else if emit then 0 else v1
-        let nv2 := if is_eol then v2 else if qpos = 2 then v else if emit then 0 else v2
-        eval_decode_body_loop buf (i + 1) end_ ndst ndp nq nv0 nv1 nv2 k
-
-private theorem eval_decode_body_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (i end_ : Int) (dst : List Int) (dp qpos v0 v1 v2 : Int),
-      pem_checked_decode_body_loop_typed buf i end_ dst dp qpos v0 v1 v2 (↑k) (by omega) =
-        eval_decode_body_loop buf i end_ dst dp qpos v0 v1 v2 k := by
-  induction k with
-  | zero =>
-    intro buf i end_ dst dp qpos v0 v1 v2; unfold pem_checked_decode_body_loop_typed eval_decode_body_loop
-    by_cases h : i ≥ end_ <;> simp only [h, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf i end_ dst dp qpos v0 v1 v2; conv => lhs; unfold pem_checked_decode_body_loop_typed
-    unfold eval_decode_body_loop
-    by_cases h1 : i ≥ end_
-    · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      by_cases h2 : pem_checked_get_u8_typed buf i = 61
-      · simp only [h2, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
-      · simp only [h2, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
-        exact ih _ _ _ _ _ _ _ _ _
-
-private theorem eval_decode_body_loop_eq (buf : List Int) (i end_ : Int) (dst : List Int) (dp qpos v0 v1 v2 rem : Int) (h : rem ≥ 0) :
-    pem_checked_decode_body_loop_typed buf i end_ dst dp qpos v0 v1 v2 rem h =
-      eval_decode_body_loop buf i end_ dst dp qpos v0 v1 v2 rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_decode_body_loop_eq_nat k buf i end_ dst dp qpos v0 v1 v2
-
-private def eval_decode_body (buf : List Int) (pos end_ : Int) (dst : List Int) (dp : Int) : List Int :=
-  if (decide (pos < 0) || decide (pos > end_)) then dst
-  else eval_decode_body_loop buf pos end_ dst dp 0 0 0 0 (end_ - pos).toNat
-
-private theorem eval_decode_body_eq (buf : List Int) (pos end_ : Int) (dst : List Int) (dp : Int) :
-    pem_checked_decode_body_typed buf pos end_ dst dp = eval_decode_body buf pos end_ dst dp := by
-  unfold pem_checked_decode_body_typed eval_decode_body
-  simp only [eval_decode_body_loop_eq, dite_eq_ite]
-
-private def eval_scan_body_decode (buf : List Int) (cur end_ cap flags max_der ls le_ body_s st cnt prev : Int)
-    (dst : List Int) (dst_off : Int) : Nat → List Int
-  | 0 => dst
-  | k + 1 =>
-    if cur ≥ cap then dst
-    else if pem_checked_has_5_hyphens_p_typed buf cur cap then
-      let le := eval_scan_line_end buf cur end_ cap flags
-      if le < 0 then dst
-      else
-        let dlen := eval_validate_end_line buf cur le end_ ls le_ st cnt flags max_der
-        if (((decide (dlen < 1) || decide (dst_off < 0)) || decide (dst_off > aU8VecLenTyped dst)) ||
-            decide (dlen > aU8VecLenTyped dst - dst_off)) then dst
-        else eval_decode_body buf body_s cur dst dst_off
-    else if (if cap < end_ then pem_checked_has_5_hyphens_p_typed buf cur end_ else false) then dst
-    else
-      let ps := Int.fmod (Int.fdiv st 4) 4
-      if !decide (ps = 0) then dst
-      else if (pem_checked_flag_set_p_typed flags 8 && decide (prev ≥ 0)) && !decide (prev = 64) then dst
-      else
-        let pk := eval_scan_b64_line buf cur end_ cap flags st
-        if pk < 0 then dst
-        else
-          let le := Int.fdiv pk 1024
-          let nst := Int.fmod pk 1024
-          let llen := le - cur
-          if llen ≤ 0 then dst
-          else if pem_checked_flag_set_p_typed flags 8 && decide (llen > 64) then dst
-          else
-            let nb64 := cnt + llen
-            if 3 * Int.fdiv nb64 4 - 2 > max_der then dst
-            else eval_scan_body_decode buf (pem_checked_line_next_typed buf le end_) end_ cap flags max_der
-                   ls le_ body_s nst nb64 llen dst dst_off k
-
-private theorem eval_scan_body_decode_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (cur end_ cap flags max_der ls le_ body_s st cnt prev : Int) (dst : List Int) (dst_off : Int),
-      pem_checked_scan_body_decode_typed buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off (↑k) (by omega) =
-        eval_scan_body_decode buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off k := by
-  induction k with
-  | zero =>
-    intro buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off
-    unfold pem_checked_scan_body_decode_typed eval_scan_body_decode
-    by_cases h1 : cur ≥ cap <;> simp only [h1, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off
-    conv => lhs; unfold pem_checked_scan_body_decode_typed
-    unfold eval_scan_body_decode
-    by_cases h1 : cur ≥ cap
-    · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega,
-                 eval_scan_line_end_eq, eval_validate_end_line_eq, eval_scan_b64_line_eq, eval_decode_body_eq]
-      by_cases h5 : pem_checked_has_5_hyphens_p_typed buf cur cap = true
-      · simp only [h5, ↓reduceDIte, ↓reduceIte]
-        generalize eval_scan_line_end buf cur end_ cap flags = le
-        by_cases hle : le < 0
-        · simp only [hle, ↓reduceDIte, ↓reduceIte]
-        · simp only [hle, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
-      · simp only [h5, Bool.false_eq_true, dite_eq_ite, ↓reduceDIte, ↓reduceIte]
-        by_cases h5e : (if cap < end_ then pem_checked_has_5_hyphens_p_typed buf cur end_ else false) = true
-        · simp only [h5e, ↓reduceIte]
-        · simp only [h5e, Bool.false_eq_true, ↓reduceIte]
-          by_cases hps : Int.fmod (Int.fdiv st 4) 4 = 0
-          · simp only [hps, decide_true, Bool.not_true, Bool.false_eq_true, not_true_eq_false, ↓reduceDIte, ↓reduceIte]
-            by_cases hprev : ((pem_checked_flag_set_p_typed flags 8 && decide (prev ≥ 0)) && !decide (prev = 64)) = true
-            · simp only [hprev, ↓reduceDIte, ↓reduceIte]
-            · simp only [hprev, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-              generalize eval_scan_b64_line buf cur end_ cap flags st = pk
-              by_cases hpk : pk < 0
-              · simp only [hpk, ↓reduceDIte, ↓reduceIte]
-              · simp only [hpk, ↓reduceDIte, ↓reduceIte]
-                by_cases hll : Int.fdiv pk 1024 - cur ≤ 0
-                · simp only [hll, ↓reduceDIte, ↓reduceIte]
-                · simp only [hll, ↓reduceDIte, ↓reduceIte]
-                  by_cases h64 : (pem_checked_flag_set_p_typed flags 8 && decide (Int.fdiv pk 1024 - cur > 64)) = true
-                  · simp only [h64, ↓reduceDIte, ↓reduceIte]
-                  · simp only [h64, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-                    by_cases hmd : 3 * Int.fdiv (cnt + (Int.fdiv pk 1024 - cur)) 4 - 2 > max_der
-                    · simp only [hmd, ↓reduceDIte, ↓reduceIte]
-                    · simp only [hmd, ↓reduceDIte, ↓reduceIte]; exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _
-          · simp only [hps, decide_false, Bool.not_false, not_false_eq_true, ↓reduceDIte, ↓reduceIte]
-
-private theorem eval_scan_body_decode_eq (buf : List Int) (cur end_ cap flags max_der ls le_ body_s st cnt prev : Int)
-    (dst : List Int) (dst_off rem : Int) (h : rem ≥ 0) :
-    pem_checked_scan_body_decode_typed buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off rem h =
-      eval_scan_body_decode buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using
-    eval_scan_body_decode_eq_nat k buf cur end_ cap flags max_der ls le_ body_s st cnt prev dst dst_off
-
-private def eval_copy_u8_loop (src : List Int) (i n : Int) (dst : List Int) (wp : Int) : Nat → List Int
-  | 0 => dst
-  | k + 1 =>
-    if i ≥ n then dst
-    else eval_copy_u8_loop src (i + 1) n (pem_checked_put_u8_typed dst wp (pem_checked_get_u8_typed src i)) (wp + 1) k
-
-private theorem eval_copy_u8_loop_eq_nat (k : Nat) :
-    ∀ (src : List Int) (i n : Int) (dst : List Int) (wp : Int),
-      pem_checked_copy_u8_loop_typed src i n dst wp (↑k) (by omega) =
-        eval_copy_u8_loop src i n dst wp k := by
-  induction k with
-  | zero =>
-    intro src i n dst wp; unfold pem_checked_copy_u8_loop_typed eval_copy_u8_loop
-    by_cases h : i ≥ n <;> simp only [h, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro src i n dst wp; conv => lhs; unfold pem_checked_copy_u8_loop_typed
-    unfold eval_copy_u8_loop
-    by_cases h1 : i ≥ n
-    · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte, ↓reduceIte,
-                 show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-      exact ih _ _ _ _ _
-
-private theorem eval_copy_u8_loop_eq (src : List Int) (i n : Int) (dst : List Int) (wp rem : Int) (h : rem ≥ 0) :
-    pem_checked_copy_u8_loop_typed src i n dst wp rem h = eval_copy_u8_loop src i n dst wp rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_copy_u8_loop_eq_nat k src i n dst wp
-
-private def eval_encode_b64_64_loop (der : List Int) (sp se : Int) (dst : List Int) (dp col : Int) : Nat → List Int
-  | 0 => pem_checked_encode_b64_tail_typed der sp (se - sp) dst dp col
-  | k + 1 =>
-    if se - sp < 3 then pem_checked_encode_b64_tail_typed der sp (se - sp) dst dp col
-    else
-      let b0 := pem_checked_get_u8_typed der sp
-      let b1 := pem_checked_get_u8_typed der (sp + 1)
-      let b2 := pem_checked_get_u8_typed der (sp + 2)
-      let d0 := pem_checked_put_u8_typed dst dp (pem_checked_b64_std_char_typed (Int.fdiv b0 4))
-      let d1 := pem_checked_put_u8_typed d0 (dp + 1) (pem_checked_b64_std_char_typed (Int.fmod b0 4 * 16 + Int.fdiv b1 16))
-      let d2 := pem_checked_put_u8_typed d1 (dp + 2) (pem_checked_b64_std_char_typed (Int.fmod b1 16 * 4 + Int.fdiv b2 64))
-      let d3 := pem_checked_put_u8_typed d2 (dp + 3) (pem_checked_b64_std_char_typed (Int.fmod b2 64))
-      let ncol := col + 4
-      let ndp := dp + 4
-      let is64 := decide (ncol = 64)
-      let d4 := if is64 then pem_checked_put_u8_typed d3 ndp 10 else d3
-      eval_encode_b64_64_loop der (sp + 3) se d4 (if is64 then ndp + 1 else ndp) (if is64 then 0 else ncol) k
-
-private theorem eval_encode_b64_64_loop_eq_nat (k : Nat) :
-    ∀ (der : List Int) (sp se : Int) (dst : List Int) (dp col : Int),
-      pem_checked_encode_b64_64_loop_typed der sp se dst dp col (↑k) (by omega) =
-        eval_encode_b64_64_loop der sp se dst dp col k := by
-  induction k with
-  | zero =>
-    intro der sp se dst dp col; unfold pem_checked_encode_b64_64_loop_typed eval_encode_b64_64_loop
-    simp only [show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro der sp se dst dp col; conv => lhs; unfold pem_checked_encode_b64_64_loop_typed
-    unfold eval_encode_b64_64_loop
-    simp only [show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, ↓reduceDIte,
-               show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega]
-    by_cases h1 : se - sp < 3
-    · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    · simp only [h1, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
-      exact ih _ _ _ _ _ _
-
-private theorem eval_encode_b64_64_loop_eq (der : List Int) (sp se : Int) (dst : List Int) (dp col rem : Int) (h : rem ≥ 0) :
-    pem_checked_encode_b64_64_loop_typed der sp se dst dp col rem h =
-      eval_encode_b64_64_loop der sp se dst dp col rem.toNat := by
-  obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_encode_b64_64_loop_eq_nat k der sp se dst dp col
-
-private def eval_pem_classify_label (buf : List Int) (ls le : Int) : Int :=
-  if !eval_label_valid_p buf ls le then -5
-  else
-    let n := le - ls
-    if (if n = 11 then pem_checked_match_cert_p_typed buf ls else false) then 1
-    else if (if n = 11 then pem_checked_match_priv_key_p_typed buf ls else false) then 2
-    else if (if n = 10 then
-      if pem_checked_get_u8_typed buf ls = 80 then
-      if pem_checked_get_u8_typed buf (ls + 1) = 85 then
-      if pem_checked_get_u8_typed buf (ls + 2) = 66 then
-      if pem_checked_get_u8_typed buf (ls + 3) = 76 then
-      if pem_checked_get_u8_typed buf (ls + 4) = 73 then
-      if pem_checked_get_u8_typed buf (ls + 5) = 67 then
-      if pem_checked_get_u8_typed buf (ls + 6) = 32 then
-      if pem_checked_get_u8_typed buf (ls + 7) = 75 then
-      if pem_checked_get_u8_typed buf (ls + 8) = 69 then
-      decide (pem_checked_get_u8_typed buf (ls + 9) = 89)
-      else false else false else false else false else false else false else false else false else false else false) then 3
-    else if (if n = 19 then
-      if pem_checked_match_cert_p_typed buf ls then
-      if pem_checked_get_u8_typed buf (ls + 11) = 32 then
-      if pem_checked_get_u8_typed buf (ls + 12) = 82 then
-      if pem_checked_get_u8_typed buf (ls + 13) = 69 then
-      if pem_checked_get_u8_typed buf (ls + 14) = 81 then
-      if pem_checked_get_u8_typed buf (ls + 15) = 85 then
-      if pem_checked_get_u8_typed buf (ls + 16) = 69 then
-      if pem_checked_get_u8_typed buf (ls + 17) = 83 then
-      decide (pem_checked_get_u8_typed buf (ls + 18) = 84)
-      else false else false else false else false else false else false else false else false else false) then 4
-    else if (if n = 8 then
-      if pem_checked_get_u8_typed buf ls = 88 then
-      if pem_checked_get_u8_typed buf (ls + 1) = 53 then
-      if pem_checked_get_u8_typed buf (ls + 2) = 48 then
-      if pem_checked_get_u8_typed buf (ls + 3) = 57 then
-      if pem_checked_get_u8_typed buf (ls + 4) = 32 then
-      if pem_checked_get_u8_typed buf (ls + 5) = 67 then
-      if pem_checked_get_u8_typed buf (ls + 6) = 82 then
-      decide (pem_checked_get_u8_typed buf (ls + 7) = 76)
-      else false else false else false else false else false else false else false else false) then 5
-    else if (if n = 21 then
-      if pem_checked_get_u8_typed buf ls = 69 then
-      if pem_checked_get_u8_typed buf (ls + 1) = 78 then
-      if pem_checked_get_u8_typed buf (ls + 2) = 67 then
-      if pem_checked_get_u8_typed buf (ls + 3) = 82 then
-      if pem_checked_get_u8_typed buf (ls + 4) = 89 then
-      if pem_checked_get_u8_typed buf (ls + 5) = 80 then
-      if pem_checked_get_u8_typed buf (ls + 6) = 84 then
-      if pem_checked_get_u8_typed buf (ls + 7) = 69 then
-      if pem_checked_get_u8_typed buf (ls + 8) = 68 then
-      if pem_checked_get_u8_typed buf (ls + 9) = 32 then
-      pem_checked_match_priv_key_p_typed buf (ls + 10)
-      else false else false else false else false else false else false else false else false else false else false else false) then 6
-    else if (if n = 15 then
-      if pem_checked_get_u8_typed buf ls = 82 then
-      if pem_checked_get_u8_typed buf (ls + 1) = 83 then
-      if pem_checked_get_u8_typed buf (ls + 2) = 65 then
-      if pem_checked_get_u8_typed buf (ls + 3) = 32 then
-      pem_checked_match_priv_key_p_typed buf (ls + 4)
-      else false else false else false else false else false) then 7
-    else if (if n = 14 then
-      if pem_checked_get_u8_typed buf ls = 69 then
-      if pem_checked_get_u8_typed buf (ls + 1) = 67 then
-      if pem_checked_get_u8_typed buf (ls + 2) = 32 then
-      pem_checked_match_priv_key_p_typed buf (ls + 3)
-      else false else false else false else false) then 8
-    else 9
-
-private theorem eval_pem_classify_label_eq (buf : List Int) (ls le : Int) :
-    pem_checked_pem_classify_label_typed buf ls le = eval_pem_classify_label buf ls le := by
-  unfold pem_checked_pem_classify_label_typed eval_pem_classify_label
-  simp only [eval_label_valid_p_eq, dite_eq_ite]
-
-private def eval_scan_body_meta (buf : List Int) (body_s end_ cap flags max_der bs lid ls le_ : Int) (mt : List Int) : List Int :=
-  if body_s > cap then pem_checked_meta_fail_typed mt (if cap < end_ then -13 else -2)
-  else eval_scan_body_into buf body_s end_ cap flags max_der bs lid ls le_ body_s 0 0 0 (-1) mt (cap - body_s + 1).toNat
-
-private theorem eval_scan_body_meta_eq (buf : List Int) (body_s end_ cap flags max_der bs lid ls le_ : Int) (mt : List Int) :
-    pem_checked_scan_body_meta_typed buf body_s end_ cap flags max_der bs lid ls le_ mt =
-      eval_scan_body_meta buf body_s end_ cap flags max_der bs lid ls le_ mt := by
-  unfold pem_checked_scan_body_meta_typed eval_scan_body_meta
-  simp only [eval_scan_body_into_eq, dite_eq_ite]
-
-private def eval_pem_validate_into (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (mt : List Int) : List Int :=
-  if aI64VecLenTyped mt < 10 then mt
-  else if (if !pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ then true
-           else if !pem_checked_pem_flags_valid_p_typed flags then true
-           else if max_pem < 0 then true else decide (max_der < 0)) then
-    pem_checked_meta_fail_typed mt (-1)
-  else if (!pem_checked_flag_set_p_typed flags 2 && decide (end_ - pos > max_pem)) then
-    pem_checked_meta_fail_typed mt (-13)
-  else if pos = end_ then
-    pem_checked_meta_fail_typed mt (-2)
-  else
-    let cap := if end_ - pos > max_pem then pos + max_pem else end_
-    if pos = cap then pem_checked_meta_fail_typed mt (-13)
-    else
-      let bs := eval_find_begin buf pos end_ cap flags
-      if bs < 0 then pem_checked_meta_fail_typed mt bs
-      else
-        let ble := eval_scan_line_end buf bs end_ cap flags
-        if ble < 0 then pem_checked_meta_fail_typed mt ble
-        else if (if ble - bs < 17 then true else !pem_checked_has_5_hyphens_p_typed buf (ble - 5) ble) then
-          pem_checked_meta_fail_typed mt (-5)
-        else
-          let ls := bs + 11
-          let le_ := ble - 5
-          let lid := eval_pem_classify_label buf ls le_
-          if lid < 0 then pem_checked_meta_fail_typed mt lid
-          else if !pem_checked_pem_label_allowed_p_typed mask lid then
-            pem_checked_meta_fail_typed mt (-8)
-          else
-            eval_scan_body_meta buf (pem_checked_line_next_typed buf ble end_) end_ cap flags max_der bs lid ls le_ mt
-
-private theorem eval_pem_validate_into_eq (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (mt : List Int) :
-    pem_checked_pem_validate_into_typed buf pos end_ flags mask max_pem max_der mt =
-      eval_pem_validate_into buf pos end_ flags mask max_pem max_der mt := by
-  unfold pem_checked_pem_validate_into_typed eval_pem_validate_into
-  simp only [eval_find_begin_eq, eval_scan_line_end_eq, eval_pem_classify_label_eq, eval_scan_body_meta_eq, dite_eq_ite]
-
-private def eval_pem_validate (buf : List Int) (pos end_ flags mask max_pem max_der : Int) : Int :=
-  if (if !pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ then true
-      else if !pem_checked_pem_flags_valid_p_typed flags then true
-      else if max_pem < 0 then true else decide (max_der < 0)) then -1
-  else if (!pem_checked_flag_set_p_typed flags 2 && decide (end_ - pos > max_pem)) then -13
-  else pem_checked_pem_meta_rc_typed (eval_pem_validate_into buf pos end_ flags mask max_pem max_der pem_checked_pem_meta_new_typed)
-
-private theorem eval_pem_validate_eq (buf : List Int) (pos end_ flags mask max_pem max_der : Int) :
-    pem_checked_pem_validate_typed buf pos end_ flags mask max_pem max_der =
-      eval_pem_validate buf pos end_ flags mask max_pem max_der := by
-  unfold pem_checked_pem_validate_typed eval_pem_validate
-  simp only [eval_pem_validate_into_eq, dite_eq_ite]
-
-private def eval_scan_body_decode_start (buf : List Int) (body_s end_ cap flags max_der ls le_ : Int) (dst : List Int) (dst_off : Int) : List Int :=
-  if body_s > cap then dst
-  else eval_scan_body_decode buf body_s end_ cap flags max_der ls le_ body_s 0 0 (-1) dst dst_off (cap - body_s + 1).toNat
-
-private theorem eval_scan_body_decode_start_eq (buf : List Int) (body_s end_ cap flags max_der ls le_ : Int) (dst : List Int) (dst_off : Int) :
-    pem_checked_scan_body_decode_start_typed buf body_s end_ cap flags max_der ls le_ dst dst_off =
-      eval_scan_body_decode_start buf body_s end_ cap flags max_der ls le_ dst dst_off := by
-  unfold pem_checked_scan_body_decode_start_typed eval_scan_body_decode_start
-  simp only [eval_scan_body_decode_eq, dite_eq_ite]
-
-private def eval_pem_decode_check (buf : List Int) (pos end_ flags mask max_pem max_der dst_len dst_off : Int) : Int :=
-  if ((decide (dst_len < 0) || decide (dst_off < 0)) || decide (dst_off > dst_len)) then -1
-  else
-    let m := eval_pem_validate_into buf pos end_ flags mask max_pem max_der pem_checked_pem_meta_new_typed
-    let rc := pem_checked_pem_meta_rc_typed m
-    if rc < 0 then rc
-    else
-      let dlen := pem_checked_get_i64_typed m 6
-      if dlen > dst_len - dst_off then -1 else dlen
-
-private theorem eval_pem_decode_check_eq (buf : List Int) (pos end_ flags mask max_pem max_der dst_len dst_off : Int) :
-    pem_checked_pem_decode_check_typed buf pos end_ flags mask max_pem max_der dst_len dst_off =
-      eval_pem_decode_check buf pos end_ flags mask max_pem max_der dst_len dst_off := by
-  unfold pem_checked_pem_decode_check_typed eval_pem_decode_check
-  simp only [eval_pem_validate_into_eq, dite_eq_ite]
-
-private def eval_pem_decode_into (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (dst : List Int) (dst_off : Int) : List Int :=
-  if (if !pem_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ then true
-      else if !pem_checked_pem_flags_valid_p_typed flags then true
-      else if max_pem < 0 then true else if max_der < 0 then true
-      else if dst_off < 0 then true else decide (dst_off > aU8VecLenTyped dst)) then dst
-  else if (!pem_checked_flag_set_p_typed flags 2 && decide (end_ - pos > max_pem)) then dst
-  else if pos = end_ then dst
-  else
-    let cap := if end_ - pos > max_pem then pos + max_pem else end_
-    if pos = cap then dst
-    else
-      let bs := eval_find_begin buf pos end_ cap flags
-      if bs < 0 then dst
-      else
-        let ble := eval_scan_line_end buf bs end_ cap flags
-        if ble < 0 then dst
-        else if (if ble - bs < 17 then true else !pem_checked_has_5_hyphens_p_typed buf (ble - 5) ble) then dst
-        else
-          let ls := bs + 11
-          let le_ := ble - 5
-          let lid := eval_pem_classify_label buf ls le_
-          if (if lid < 0 then true else !pem_checked_pem_label_allowed_p_typed mask lid) then dst
-          else eval_scan_body_decode_start buf (pem_checked_line_next_typed buf ble end_) end_ cap flags max_der ls le_ dst dst_off
-
-private theorem eval_pem_decode_into_eq (buf : List Int) (pos end_ flags mask max_pem max_der : Int) (dst : List Int) (dst_off : Int) :
-    pem_checked_pem_decode_into_typed buf pos end_ flags mask max_pem max_der dst dst_off =
-      eval_pem_decode_into buf pos end_ flags mask max_pem max_der dst dst_off := by
-  unfold pem_checked_pem_decode_into_typed eval_pem_decode_into
-  simp only [eval_find_begin_eq, eval_scan_line_end_eq, eval_pem_classify_label_eq, eval_scan_body_decode_start_eq, dite_eq_ite]
-
-private def eval_pem_encode_check (label der : List Int) (der_pos der_len dst_len dst_off : Int) : Int :=
-  let ll := aU8VecLenTyped label
-  if !eval_label_valid_p label 0 ll then -5
-  else if (!pem_checked_check_span_typed (aU8VecLenTyped der) der_pos der_len || decide (der_len < 1)) then -1
-  else
-    let total := pem_checked_pem_encode_size_typed ll der_len
-    if (((((decide (total < 0) || decide (dst_len < 0)) || decide (dst_off < 0)) ||
-          decide (dst_off > dst_len)) || decide (total > dst_len - dst_off))) then -1
-    else total
-
-private theorem eval_pem_encode_check_eq (label der : List Int) (der_pos der_len dst_len dst_off : Int) :
-    pem_checked_pem_encode_check_typed label der der_pos der_len dst_len dst_off =
-      eval_pem_encode_check label der der_pos der_len dst_len dst_off := by
-  unfold pem_checked_pem_encode_check_typed eval_pem_encode_check
-  simp only [eval_label_valid_p_eq, dite_eq_ite]
-
-private def eval_copy_u8 (src : List Int) (n : Int) (dst : List Int) (wp : Int) : List Int :=
-  if n < 0 then dst else eval_copy_u8_loop src 0 n dst wp n.toNat
-
-private theorem eval_copy_u8_eq (src : List Int) (n : Int) (dst : List Int) (wp : Int) :
-    pem_checked_copy_u8_typed src n dst wp = eval_copy_u8 src n dst wp := by
-  unfold pem_checked_copy_u8_typed eval_copy_u8
-  simp only [eval_copy_u8_loop_eq, dite_eq_ite]
-
-private def eval_write_begin_line (label : List Int) (ll : Int) (dst : List Int) (wp : Int) : List Int :=
-  let d0 := pem_checked_write_5_hyphens_typed dst wp
-  let d1 := pem_checked_put_u8_typed (pem_checked_put_u8_typed (pem_checked_put_u8_typed (pem_checked_put_u8_typed (pem_checked_put_u8_typed (pem_checked_put_u8_typed d0 (wp + 5) 66) (wp + 6) 69) (wp + 7) 71) (wp + 8) 73) (wp + 9) 78) (wp + 10) 32
-  let d2 := eval_copy_u8 label ll d1 (wp + 11)
-  let p := wp + 11 + ll
-  let d3 := pem_checked_write_5_hyphens_typed d2 p
-  pem_checked_put_u8_typed d3 (p + 5) 10
-
-private theorem eval_write_begin_line_eq (label : List Int) (ll : Int) (dst : List Int) (wp : Int) :
-    pem_checked_write_begin_line_typed label ll dst wp = eval_write_begin_line label ll dst wp := by
-  unfold pem_checked_write_begin_line_typed eval_write_begin_line
-  simp only [eval_copy_u8_eq]
-
-private def eval_write_end_line (label : List Int) (ll : Int) (dst : List Int) (wp : Int) : List Int :=
-  let d0 := pem_checked_write_5_hyphens_typed dst wp
-  let d1 := pem_checked_put_u8_typed (pem_checked_put_u8_typed (pem_checked_put_u8_typed (pem_checked_put_u8_typed d0 (wp + 5) 69) (wp + 6) 78) (wp + 7) 68) (wp + 8) 32
-  let d2 := eval_copy_u8 label ll d1 (wp + 9)
-  let p := wp + 9 + ll
-  let d3 := pem_checked_write_5_hyphens_typed d2 p
-  pem_checked_put_u8_typed d3 (p + 5) 10
-
-private theorem eval_write_end_line_eq (label : List Int) (ll : Int) (dst : List Int) (wp : Int) :
-    pem_checked_write_end_line_typed label ll dst wp = eval_write_end_line label ll dst wp := by
-  unfold pem_checked_write_end_line_typed eval_write_end_line
-  simp only [eval_copy_u8_eq]
-
-private def eval_encode_b64_64 (der : List Int) (der_pos der_len : Int) (dst : List Int) (body_off : Int) : List Int :=
-  if der_len < 0 then dst
-  else eval_encode_b64_64_loop der der_pos (der_pos + der_len) dst body_off 0 (Int.fdiv der_len 3 + 1).toNat
-
-private theorem eval_encode_b64_64_eq (der : List Int) (der_pos der_len : Int) (dst : List Int) (body_off : Int) :
-    pem_checked_encode_b64_64_typed der der_pos der_len dst body_off =
-      eval_encode_b64_64 der der_pos der_len dst body_off := by
-  unfold pem_checked_encode_b64_64_typed eval_encode_b64_64
-  simp only [eval_encode_b64_64_loop_eq, dite_eq_ite]
-
-private def eval_pem_encode_into (label der : List Int) (der_pos der_len : Int) (dst : List Int) (dst_off : Int) : List Int :=
-  let total := eval_pem_encode_check label der der_pos der_len (aU8VecLenTyped dst) dst_off
-  if total < 0 then dst
-  else
-    let ll := aU8VecLenTyped label
-    let d0 := eval_write_begin_line label ll dst dst_off
-    let body_off := dst_off + 17 + ll
-    let d1 := eval_encode_b64_64 der der_pos der_len d0 body_off
-    let end_off := dst_off + total - (15 + ll)
-    eval_write_end_line label ll d1 end_off
-
-private theorem eval_pem_encode_into_eq (label der : List Int) (der_pos der_len : Int) (dst : List Int) (dst_off : Int) :
-    pem_checked_pem_encode_into_typed label der der_pos der_len dst dst_off =
-      eval_pem_encode_into label der der_pos der_len dst dst_off := by
-  unfold pem_checked_pem_encode_into_typed eval_pem_encode_into
-  simp only [eval_pem_encode_check_eq, eval_write_begin_line_eq, eval_encode_b64_64_eq, eval_write_end_line_eq, dite_eq_ite]
+private def withModel (f : [AValModel] → AVal) : AVal :=
+  @f ⟨fun _ _ => AVal.nil, fun _ => false, fun _ _ => false⟩
 
 private def strBytes (s : String) : List Int :=
   s.toList.map (fun c => Int.ofNat c.toNat)
+
+private def strU8 (s : String) : AVal := AVal.u8vec (strBytes s)
+
+private def vLen (s : String) : AVal := AVal.int (strBytes s).length
 
 /-- Concrete end-to-end witnesses pinning ALL 13 PEM error codes (`-1..-13`) on `pem-validate`:
     `-1` bad flags, `-2` empty EOF, `-3` disallowed pre-text, `-4` bare CR / NUL / CRLF under
@@ -2217,155 +2165,176 @@ private def strBytes (s : String) : List Int :=
     `-10` non-zero trailing pad bits (`1-pad` and `2-pad`), `-11` non-canonical line length under
     `FLAG-REQUIRE-CANONICAL-64`, `-12` disallowed post-text, `-13` `max-pem` and `max-der` caps. -/
 theorem pem_all_13_error_codes_pinned_witnesses :
-    let okPem := strBytes "-----BEGIN A-----\nAQID\n-----END A-----\n"
-    let certPem := strBytes "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"
-    let prePem := strBytes "x\n-----BEGIN A-----\nAQID\n-----END A-----\n"
-    let crPem := strBytes "-----BEGIN A-----\rAQID\n-----END A-----\n"
-    let crlfPem := strBytes "-----BEGIN A-----\r\nAQID\r\n-----END A-----\r\n"
-    let badBegin := strBytes "-----BEGIN a-----\nAQID\n-----END a-----\n"
-    let badLeadHyph := strBytes "-----BEGIN -A-----\nAQID\n-----END -A-----\n"
-    let badDblHyph := strBytes "-----BEGIN A--B-----\nAQID\n-----END A--B-----\n"
-    let badEnd := strBytes "-----BEGIN A-----\nAQID\n-----END A----\n"
-    let mismatch := strBytes "-----BEGIN A-----\nAQID\n-----END B-----\n"
-    let badB64 := strBytes "-----BEGIN A-----\nAQ!D\n-----END A-----\n"
-    let badPad2 := strBytes "-----BEGIN A-----\nAR==\n-----END A-----\n"
-    let badPad1 := strBytes "-----BEGIN A-----\nAAB=\n-----END A-----\n"
-    let nonCan64 := strBytes "-----BEGIN A-----\nAQID\nBA==\n-----END A-----\n"
-    let postPem := strBytes "-----BEGIN A-----\nAQID\n-----END A-----\nx\n"
-    pem_checked_pem_validate_typed okPem 0 (aU8VecLenTyped okPem) 16 511 4096 4096 = -1 ∧
-    pem_checked_pem_validate_typed okPem 0 0 0 511 4096 4096 = -2 ∧
-    pem_checked_pem_validate_typed prePem 0 (aU8VecLenTyped prePem) 0 511 4096 4096 = -3 ∧
-    pem_checked_pem_validate_typed crPem 0 (aU8VecLenTyped crPem) 0 511 4096 4096 = -4 ∧
-    pem_checked_pem_validate_typed crlfPem 0 (aU8VecLenTyped crlfPem) 4 511 4096 4096 = -4 ∧
-    pem_checked_pem_validate_typed badBegin 0 (aU8VecLenTyped badBegin) 0 511 4096 4096 = -5 ∧
-    pem_checked_pem_validate_typed badLeadHyph 0 (aU8VecLenTyped badLeadHyph) 0 511 4096 4096 = -5 ∧
-    pem_checked_pem_validate_typed badDblHyph 0 (aU8VecLenTyped badDblHyph) 0 511 4096 4096 = -5 ∧
-    pem_checked_pem_validate_typed badEnd 0 (aU8VecLenTyped badEnd) 0 511 4096 4096 = -6 ∧
-    pem_checked_pem_validate_typed mismatch 0 (aU8VecLenTyped mismatch) 0 511 4096 4096 = -7 ∧
-    pem_checked_pem_validate_typed certPem 0 (aU8VecLenTyped certPem) 0 2 4096 4096 = -8 ∧
-    pem_checked_pem_validate_typed badB64 0 (aU8VecLenTyped badB64) 0 511 4096 4096 = -9 ∧
-    pem_checked_pem_validate_typed badPad2 0 (aU8VecLenTyped badPad2) 0 511 4096 4096 = -10 ∧
-    pem_checked_pem_validate_typed badPad1 0 (aU8VecLenTyped badPad1) 0 511 4096 4096 = -10 ∧
-    pem_checked_pem_validate_typed nonCan64 0 (aU8VecLenTyped nonCan64) 8 511 4096 4096 = -11 ∧
-    pem_checked_pem_validate_typed postPem 0 (aU8VecLenTyped postPem) 0 511 4096 4096 = -12 ∧
-    pem_checked_pem_validate_typed okPem 0 (aU8VecLenTyped okPem) 0 511 10 4096 = -13 ∧
-    pem_checked_pem_validate_typed okPem 0 (aU8VecLenTyped okPem) 0 511 4096 2 = -13 ∧
-    pem_checked_pem_validate_typed certPem 0 (aU8VecLenTyped certPem) 2 511 35 1000 = -13 ∧
-    pem_checked_pem_validate_typed certPem 0 (aU8VecLenTyped certPem) 2 511 36 1000 = -13 ∧
-    pem_checked_pem_validate_typed certPem 0 (aU8VecLenTyped certPem) 2 511 38 1000 = -13 := by
-  dsimp only
-  simp only [eval_pem_validate_eq]
-  decide
+    let okPem := "-----BEGIN A-----\nAQID\n-----END A-----\n"
+    let certPem := "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"
+    let prePem := "x\n-----BEGIN A-----\nAQID\n-----END A-----\n"
+    let crPem := "-----BEGIN A-----\rAQID\n-----END A-----\n"
+    let crlfPem := "-----BEGIN A-----\r\nAQID\r\n-----END A-----\r\n"
+    let badBegin := "-----BEGIN a-----\nAQID\n-----END a-----\n"
+    let badLeadHyph := "-----BEGIN -A-----\nAQID\n-----END -A-----\n"
+    let badDblHyph := "-----BEGIN A--B-----\nAQID\n-----END A--B-----\n"
+    let badEnd := "-----BEGIN A-----\nAQID\n-----END A----\n"
+    let mismatch := "-----BEGIN A-----\nAQID\n-----END B-----\n"
+    let badB64 := "-----BEGIN A-----\nAQ!D\n-----END A-----\n"
+    let badPad2 := "-----BEGIN A-----\nAR==\n-----END A-----\n"
+    let badPad1 := "-----BEGIN A-----\nAAB=\n-----END A-----\n"
+    let nonCan64 := "-----BEGIN A-----\nAQID\nBA==\n-----END A-----\n"
+    let postPem := "-----BEGIN A-----\nAQID\n-----END A-----\nx\n"
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 okPem) (AVal.int 0) (vLen okPem) (AVal.int 16) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-1) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 okPem) (AVal.int 0) (AVal.int 0) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-2) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 prePem) (AVal.int 0) (vLen prePem) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-3) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 crPem) (AVal.int 0) (vLen crPem) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-4) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 crlfPem) (AVal.int 0) (vLen crlfPem) (AVal.int 4) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-4) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badBegin) (AVal.int 0) (vLen badBegin) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-5) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badLeadHyph) (AVal.int 0) (vLen badLeadHyph) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-5) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badDblHyph) (AVal.int 0) (vLen badDblHyph) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-5) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badEnd) (AVal.int 0) (vLen badEnd) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-6) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 mismatch) (AVal.int 0) (vLen mismatch) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-7) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 certPem) (AVal.int 0) (vLen certPem) (AVal.int 0) (AVal.int 2) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-8) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badB64) (AVal.int 0) (vLen badB64) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-9) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badPad2) (AVal.int 0) (vLen badPad2) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-10) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badPad1) (AVal.int 0) (vLen badPad1) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-10) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 nonCan64) (AVal.int 0) (vLen nonCan64) (AVal.int 8) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-11) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 postPem) (AVal.int 0) (vLen postPem) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-12) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 okPem) (AVal.int 0) (vLen okPem) (AVal.int 0) (AVal.int 511) (AVal.int 10) (AVal.int 4096)) = AVal.int (-13) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 okPem) (AVal.int 0) (vLen okPem) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 2)) = AVal.int (-13) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 certPem) (AVal.int 0) (vLen certPem) (AVal.int 2) (AVal.int 511) (AVal.int 35) (AVal.int 1000)) = AVal.int (-13) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 certPem) (AVal.int 0) (vLen certPem) (AVal.int 2) (AVal.int 511) (AVal.int 36) (AVal.int 1000)) = AVal.int (-13) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 certPem) (AVal.int 0) (vLen certPem) (AVal.int 2) (AVal.int 511) (AVal.int 38) (AVal.int 1000)) = AVal.int (-13) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 okPem) (AVal.int 0) (vLen okPem) (AVal.int 2) (AVal.int 511) (AVal.int 0) (AVal.int 4096)) = AVal.int (-13) := by
+  decide +kernel
 
 set_option maxRecDepth 2048 in
 /-- Concrete end-to-end witnesses pinning all 9 RFC 7468 label classifications (`1..9`),
-    canonical 64-col LF & CRLF acceptance, `FLAG-ALLOW-PRE-TEXT` (`1`), `FLAG-ALLOW-POST-TEXT`
-    (`2`) multi-PEM chain stepping, `FLAG-REQUIRE-LF-ONLY` (`4`), and `FLAG-REQUIRE-CANONICAL-64`
-    (`8`). -/
+    canonical 64-col LF & CRLF acceptance (exercising `val-lines64-loop`), `FLAG-ALLOW-PRE-TEXT` (`1`),
+    `FLAG-ALLOW-POST-TEXT` (`2`) multi-PEM chain stepping, `FLAG-REQUIRE-LF-ONLY` (`4`), and
+    `FLAG-REQUIRE-CANONICAL-64` (`8`). -/
 theorem pem_rfc7468_labels_and_flags_witnesses :
-    let l1 := strBytes "CERTIFICATE"
-    let l2 := strBytes "PRIVATE KEY"
-    let l3 := strBytes "PUBLIC KEY"
-    let l4 := strBytes "CERTIFICATE REQUEST"
-    let l5 := strBytes "X509 CRL"
-    let l6 := strBytes "ENCRYPTED PRIVATE KEY"
-    let l7 := strBytes "RSA PRIVATE KEY"
-    let l8 := strBytes "EC PRIVATE KEY"
-    let l9 := strBytes "CUSTOM LABEL"
-    let lHyph := strBytes "A-B"
-    let hyphPem := strBytes "-----BEGIN A-B-----\nAQID\n-----END A-B-----\n"
-    let crlfPem := strBytes "-----BEGIN A-----\r\nAQID\r\n-----END A-----\r\n"
-    let prePem := strBytes "x\n-----BEGIN A-----\nAQID\n-----END A-----\n"
-    let chain := strBytes "-----BEGIN A-----\nAQ==\n-----END A-----\n-----BEGIN B-----\nAg==\n-----END B-----\n"
+    let l1 := strU8 "CERTIFICATE"
+    let l2 := strU8 "PRIVATE KEY"
+    let l3 := strU8 "PUBLIC KEY"
+    let l4 := strU8 "CERTIFICATE REQUEST"
+    let l5 := strU8 "X509 CRL"
+    let l6 := strU8 "ENCRYPTED PRIVATE KEY"
+    let l7 := strU8 "RSA PRIVATE KEY"
+    let l8 := strU8 "EC PRIVATE KEY"
+    let l9 := strU8 "CUSTOM LABEL"
+    let lHyph := strU8 "A-B"
+    let hyphPem := "-----BEGIN A-B-----\nAQID\n-----END A-B-----\n"
+    let crlfPem := "-----BEGIN A-----\r\nAQID\r\n-----END A-----\r\n"
+    let prePem := "x\n-----BEGIN A-----\nAQID\n-----END A-----\n"
+    let chain := "-----BEGIN A-----\nAQ==\n-----END A-----\n-----BEGIN B-----\nAg==\n-----END B-----\n"
     let b64_64 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAQ==\n"
-    let can64 := strBytes ("-----BEGIN A-----\n" ++ b64_64 ++ "-----END A-----\n")
-    let nxt1 := pem_checked_pem_validate_typed chain 0 (aU8VecLenTyped chain) 2 511 4096 4096
-    pem_checked_pem_classify_label_typed l1 0 (aU8VecLenTyped l1) = 1 ∧
-    pem_checked_pem_classify_label_typed l2 0 (aU8VecLenTyped l2) = 2 ∧
-    pem_checked_pem_classify_label_typed l3 0 (aU8VecLenTyped l3) = 3 ∧
-    pem_checked_pem_classify_label_typed l4 0 (aU8VecLenTyped l4) = 4 ∧
-    pem_checked_pem_classify_label_typed l5 0 (aU8VecLenTyped l5) = 5 ∧
-    pem_checked_pem_classify_label_typed l6 0 (aU8VecLenTyped l6) = 6 ∧
-    pem_checked_pem_classify_label_typed l7 0 (aU8VecLenTyped l7) = 7 ∧
-    pem_checked_pem_classify_label_typed l8 0 (aU8VecLenTyped l8) = 8 ∧
-    pem_checked_pem_classify_label_typed l9 0 (aU8VecLenTyped l9) = 9 ∧
-    pem_checked_pem_classify_label_typed lHyph 0 (aU8VecLenTyped lHyph) = 9 ∧
-    pem_checked_pem_validate_typed hyphPem 0 (aU8VecLenTyped hyphPem) 0 511 4096 4096 = aU8VecLenTyped hyphPem ∧
-    pem_checked_pem_validate_typed crlfPem 0 (aU8VecLenTyped crlfPem) 0 511 4096 4096 = aU8VecLenTyped crlfPem ∧
-    pem_checked_pem_validate_typed prePem 0 (aU8VecLenTyped prePem) 1 511 4096 4096 = aU8VecLenTyped prePem ∧
-    nxt1 > 0 ∧
-    nxt1 < aU8VecLenTyped chain ∧
-    pem_checked_pem_validate_typed chain nxt1 (aU8VecLenTyped chain) 0 511 4096 4096 = aU8VecLenTyped chain ∧
-    pem_checked_pem_validate_typed can64 0 (aU8VecLenTyped can64) 12 511 4096 4096 = aU8VecLenTyped can64 := by
-  simp only [eval_pem_classify_label_eq, eval_pem_validate_eq]
-  decide
+    let can64 := "-----BEGIN A-----\n" ++ b64_64 ++ "-----END A-----\n"
+    let nxt1 := withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 chain) (AVal.int 0) (vLen chain) (AVal.int 2) (AVal.int 511) (AVal.int 4096) (AVal.int 4096))
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l1 (AVal.int 0) (vLen "CERTIFICATE")) = AVal.int 1 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l2 (AVal.int 0) (vLen "PRIVATE KEY")) = AVal.int 2 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l3 (AVal.int 0) (vLen "PUBLIC KEY")) = AVal.int 3 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l4 (AVal.int 0) (vLen "CERTIFICATE REQUEST")) = AVal.int 4 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l5 (AVal.int 0) (vLen "X509 CRL")) = AVal.int 5 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l6 (AVal.int 0) (vLen "ENCRYPTED PRIVATE KEY")) = AVal.int 6 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l7 (AVal.int 0) (vLen "RSA PRIVATE KEY")) = AVal.int 7 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l8 (AVal.int 0) (vLen "EC PRIVATE KEY")) = AVal.int 8 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 l9 (AVal.int 0) (vLen "CUSTOM LABEL")) = AVal.int 9 ∧
+    withModel (fun [AValModel] => pem_checked_pem_classify_label 200 lHyph (AVal.int 0) (vLen "A-B")) = AVal.int 9 ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 hyphPem) (AVal.int 0) (vLen hyphPem) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = vLen hyphPem ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 crlfPem) (AVal.int 0) (vLen crlfPem) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = vLen crlfPem ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 prePem) (AVal.int 0) (vLen prePem) (AVal.int 1) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = vLen prePem ∧
+    nxt1 = AVal.int 39 ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 chain) nxt1 (vLen chain) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = vLen chain ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 can64) (AVal.int 0) (vLen can64) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = vLen can64 := by
+  decide +kernel
 
 /-- Concrete end-to-end witnesses pinning exact `pem-decode-into` byte recovery for 1-byte (`==`),
-    2-byte (`=`), 3-byte (unpadded), and CRLF-delimited multi-line PEM payloads, plus untouched
-    destination on decode error. -/
+    2-byte (`=`), 3-byte (unpadded), single-line CRLF, and CRLF-delimited multi-line PEM payloads,
+    plus untouched destination on decode error. -/
 theorem pem_decode_into_byte_recovery_witnesses :
-    let p1 := strBytes "-----BEGIN A-----\nAQ==\n-----END A-----\n"
-    let p2 := strBytes "-----BEGIN A-----\nAQI=\n-----END A-----\n"
-    let p3 := strBytes "-----BEGIN A-----\nAQID\n-----END A-----\n"
-    let p5 := strBytes "-----BEGIN A-----\r\nAQID\r\nBAU=\r\n-----END A-----\r\n"
-    let bad := strBytes "-----BEGIN A-----\nAR==\n-----END A-----\n"
-    pem_checked_pem_decode_check_typed p1 0 (aU8VecLenTyped p1) 0 511 4096 4096 1 0 = 1 ∧
-    pem_checked_pem_decode_into_typed p1 0 (aU8VecLenTyped p1) 0 511 4096 4096 [0] 0 = [1] ∧
-    pem_checked_pem_decode_check_typed p2 0 (aU8VecLenTyped p2) 0 511 4096 4096 2 0 = 2 ∧
-    pem_checked_pem_decode_into_typed p2 0 (aU8VecLenTyped p2) 0 511 4096 4096 [0, 0] 0 = [1, 2] ∧
-    pem_checked_pem_decode_check_typed p3 0 (aU8VecLenTyped p3) 0 511 4096 4096 3 0 = 3 ∧
-    pem_checked_pem_decode_into_typed p3 0 (aU8VecLenTyped p3) 0 511 4096 4096 [0, 0, 0] 0 = [1, 2, 3] ∧
-    pem_checked_pem_decode_check_typed p5 0 (aU8VecLenTyped p5) 0 511 4096 4096 5 0 = 5 ∧
-    pem_checked_pem_decode_into_typed p5 0 (aU8VecLenTyped p5) 0 511 4096 4096 [0, 0, 0, 0, 0] 0 = [1, 2, 3, 4, 5] ∧
-    pem_checked_pem_decode_into_typed bad 0 (aU8VecLenTyped bad) 0 511 4096 4096 [9, 9, 9] 0 = [9, 9, 9] := by
-  dsimp only
-  simp only [eval_pem_decode_check_eq, eval_pem_decode_into_eq]
-  decide
+    let p1 := "-----BEGIN A-----\nAQ==\n-----END A-----\n"
+    let p2 := "-----BEGIN A-----\nAQI=\n-----END A-----\n"
+    let p3 := "-----BEGIN A-----\nAQID\n-----END A-----\n"
+    let p3crlf := "-----BEGIN A-----\r\nAQID\r\n-----END A-----\r\n"
+    let p5 := "-----BEGIN A-----\r\nAQID\r\nBAU=\r\n-----END A-----\r\n"
+    let bad := "-----BEGIN A-----\nAR==\n-----END A-----\n"
+    withModel (fun [AValModel] => pem_checked_pem_decode_check 200 (strU8 p1) (AVal.int 0) (vLen p1) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.int 1) (AVal.int 0)) = AVal.int 1 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 (strU8 p1) (AVal.int 0) (vLen p1) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec [0]) (AVal.int 0)) = AVal.u8vec [1] ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_check 200 (strU8 p2) (AVal.int 0) (vLen p2) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.int 2) (AVal.int 0)) = AVal.int 2 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 (strU8 p2) (AVal.int 0) (vLen p2) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec [0, 0]) (AVal.int 0)) = AVal.u8vec [1, 2] ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_check 200 (strU8 p3) (AVal.int 0) (vLen p3) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.int 3) (AVal.int 0)) = AVal.int 3 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 (strU8 p3) (AVal.int 0) (vLen p3) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec [0, 0, 0]) (AVal.int 0)) = AVal.u8vec [1, 2, 3] ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 (strU8 p3crlf) (AVal.int 0) (vLen p3crlf) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec [0, 0, 0]) (AVal.int 0)) = AVal.u8vec [1, 2, 3] ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_check 200 (strU8 p5) (AVal.int 0) (vLen p5) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.int 5) (AVal.int 0)) = AVal.int 5 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 (strU8 p5) (AVal.int 0) (vLen p5) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec [0, 0, 0, 0, 0]) (AVal.int 0)) = AVal.u8vec [1, 2, 3, 4, 5] ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 (strU8 bad) (AVal.int 0) (vLen bad) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec [9, 9, 9]) (AVal.int 0)) = AVal.u8vec [9, 9, 9] ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_check 200 (strU8 p1) (AVal.int 0) (vLen p1) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.int 1) (AVal.int (-1))) = AVal.int (-1) ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_check 200 (strU8 p1) (AVal.int 0) (vLen p1) (AVal.int 0) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.int 1) (AVal.int 2)) = AVal.int (-1) := by
+  decide +kernel
 
 set_option maxRecDepth 2048 in
 /-- Concrete end-to-end roundtrip witnesses pinning `pem-encode-into -> pem-validate-into ->
-    pem-decode-into` for 1-byte (`==`), 2-byte (`=`), and 3-byte (unpadded) DER payloads under
-    `flags = 12` (`FLAG-REQUIRE-LF-ONLY | FLAG-REQUIRE-CANONICAL-64`). -/
+    pem-decode-into` for 1-byte (`==`), 2-byte (`=`), 3-byte (unpadded), and 53-byte (48 + 5 B
+    = 64-col line 1 + 8-char line 2, genuinely exercising ALL packed fast-path helpers:
+    `enc3-flat`, `enc-u32-at`, `val-lines64-loop`, `val-u32-at`, `dec4-flat`, and `dec-u32-at`)
+    DER payloads under `flags = 12`. -/
 theorem pem_encode_validate_decode_roundtrip_witnesses :
-    let lbl := strBytes "A"
+    let lbl := strU8 "A"
     let d1 : List Int := [48]
     let d2 : List Int := [48, 0]
     let d3 : List Int := [48, 1, 255]
+    let d53 : List Int := List.replicate 48 65 ++ [1, 2, 3, 4, 5]
     let n1 := pem_checked_pem_encode_size_typed 1 1
     let n2 := pem_checked_pem_encode_size_typed 1 2
     let n3 := pem_checked_pem_encode_size_typed 1 3
-    let e1 := pem_checked_pem_encode_into_typed lbl d1 0 1 (aU8VecMakeTyped n1 0) 0
-    let e2 := pem_checked_pem_encode_into_typed lbl d2 0 2 (aU8VecMakeTyped n2 0) 0
-    let e3 := pem_checked_pem_encode_into_typed lbl d3 0 3 (aU8VecMakeTyped n3 0) 0
-    let m3 := pem_checked_pem_validate_into_typed e3 0 n3 12 511 4096 4096 pem_checked_pem_meta_new_typed
-    pem_checked_pem_validate_typed e1 0 n1 12 511 4096 4096 = n1 ∧
-    pem_checked_pem_decode_into_typed e1 0 n1 12 511 4096 4096 (aU8VecMakeTyped 1 0) 0 = d1 ∧
-    pem_checked_pem_validate_typed e2 0 n2 12 511 4096 4096 = n2 ∧
-    pem_checked_pem_decode_into_typed e2 0 n2 12 511 4096 4096 (aU8VecMakeTyped 2 0) 0 = d2 ∧
-    pem_checked_pem_meta_rc_typed m3 = n3 ∧
-    pem_checked_get_i64_typed m3 1 = 9 ∧
-    pem_checked_get_i64_typed m3 6 = 3 ∧
-    pem_checked_get_i64_typed m3 7 = 1 ∧
-    pem_checked_pem_decode_into_typed e3 0 n3 12 511 4096 4096 (aU8VecMakeTyped 3 0) 0 = d3 := by
-  have he1 :
-      pem_checked_pem_encode_into_typed (strBytes "A") [48] 0 1
-        (aU8VecMakeTyped (pem_checked_pem_encode_size_typed 1 1) 0) 0 =
-      strBytes "-----BEGIN A-----\nMA==\n-----END A-----\n" := by
-    simp only [eval_pem_encode_into_eq]; decide
-  have he2 :
-      pem_checked_pem_encode_into_typed (strBytes "A") [48, 0] 0 2
-        (aU8VecMakeTyped (pem_checked_pem_encode_size_typed 1 2) 0) 0 =
-      strBytes "-----BEGIN A-----\nMAA=\n-----END A-----\n" := by
-    simp only [eval_pem_encode_into_eq]; decide
-  have he3 :
-      pem_checked_pem_encode_into_typed (strBytes "A") [48, 1, 255] 0 3
-        (aU8VecMakeTyped (pem_checked_pem_encode_size_typed 1 3) 0) 0 =
-      strBytes "-----BEGIN A-----\nMAH/\n-----END A-----\n" := by
-    simp only [eval_pem_encode_into_eq]; decide
-  dsimp only
-  rw [he1, he2, he3]
-  simp only [eval_pem_validate_eq, eval_pem_validate_into_eq, eval_pem_decode_into_eq]
-  decide
+    let n53 := pem_checked_pem_encode_size_typed 1 53
+    let e1 := withModel (fun [AValModel] => pem_checked_pem_encode_into 200 lbl (AVal.u8vec d1) (AVal.int 0) (AVal.int 1) (AVal.u8vec (List.replicate n1.toNat 0)) (AVal.int 0))
+    let e2 := withModel (fun [AValModel] => pem_checked_pem_encode_into 200 lbl (AVal.u8vec d2) (AVal.int 0) (AVal.int 2) (AVal.u8vec (List.replicate n2.toNat 0)) (AVal.int 0))
+    let e3 := withModel (fun [AValModel] => pem_checked_pem_encode_into 200 lbl (AVal.u8vec d3) (AVal.int 0) (AVal.int 3) (AVal.u8vec (List.replicate n3.toNat 0)) (AVal.int 0))
+    let e53 := withModel (fun [AValModel] => pem_checked_pem_encode_into 200 lbl (AVal.u8vec d53) (AVal.int 0) (AVal.int 53) (AVal.u8vec (List.replicate n53.toNat 0)) (AVal.int 0))
+    let m3 := withModel (fun [AValModel] => pem_checked_pem_validate_into 200 e3 (AVal.int 0) (AVal.int n3) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) pem_checked_pem_meta_new)
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 e1 (AVal.int 0) (AVal.int n1) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int n1 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 e1 (AVal.int 0) (AVal.int n1) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec (List.replicate 1 0)) (AVal.int 0)) = AVal.u8vec d1 ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 e2 (AVal.int 0) (AVal.int n2) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int n2 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 e2 (AVal.int 0) (AVal.int n2) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec (List.replicate 2 0)) (AVal.int 0)) = AVal.u8vec d2 ∧
+    withModel (fun [AValModel] => pem_checked_pem_meta_rc m3) = AVal.int n3 ∧
+    withModel (fun [AValModel] => pem_checked_get_i64 m3 (AVal.int 1)) = AVal.int 9 ∧
+    withModel (fun [AValModel] => pem_checked_get_i64 m3 (AVal.int 6)) = AVal.int 3 ∧
+    withModel (fun [AValModel] => pem_checked_get_i64 m3 (AVal.int 7)) = AVal.int 1 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 e3 (AVal.int 0) (AVal.int n3) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec (List.replicate 3 0)) (AVal.int 0)) = AVal.u8vec d3 ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 e53 (AVal.int 0) (AVal.int n53) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int n53 ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 e53 (AVal.int 0) (AVal.int n53) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec (List.replicate 53 0)) (AVal.int 0)) = AVal.u8vec d53 := by
+  decide +kernel
+
+set_option maxRecDepth 2048 in
+/-- Concrete end-to-end fast-path edge-case witnesses pinning:
+    - `AAC=` (1-pad non-zero trailing bit after a 64-col line -> `-10`),
+    - `AI==` (2-pad non-zero trailing bit after a 64-col line -> `-10`),
+    - `skip-full64` respecting `max-der = 45` on full 64-col line followed by 68-col line (`-13`, not `-11`),
+    - `val-lines64-loop` rejecting 69 `'A'`s (missing LF at offset 64 -> `-11`),
+    - `val-line64-ok?` rejecting illegal `'!'` at offset 60 inside a 64-col line (`-9`),
+    - `val-line64-ok?` rejecting TWO invalid `'@'` bytes inside the same 4B word (pos `0,1`, `-9`, proving `fxor` bitwise OR never cancels),
+    - `pem-decode-into` leaving `dst` untouched on fast-path `-10` after a 64-col line. -/
+theorem pem_fast_path_edge_cases_witnesses :
+    let line64 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    let line68 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    let line69 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    let line64Bad := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!AAA\n"
+    let line64Bad2 := "@@AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    let pad1After64 := "-----BEGIN A-----\n" ++ line64 ++ "AAC=\n-----END A-----\n"
+    let pad2After64 := "-----BEGIN A-----\n" ++ line64 ++ "AI==\n-----END A-----\n"
+    let cap64Then68 := "-----BEGIN A-----\n" ++ line64 ++ line68 ++ "-----END A-----\n"
+    let forged69 := "-----BEGIN A-----\n" ++ line69 ++ "-----END A-----\n"
+    let badOff60 := "-----BEGIN A-----\n" ++ line64Bad ++ "-----END A-----\n"
+    let bad2 := "-----BEGIN A-----\n" ++ line64Bad2 ++ "-----END A-----\n"
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 pad1After64) (AVal.int 0) (vLen pad1After64) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-10) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 pad2After64) (AVal.int 0) (vLen pad2After64) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-10) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 cap64Then68) (AVal.int 0) (vLen cap64Then68) (AVal.int 8) (AVal.int 511) (AVal.int 4096) (AVal.int 45)) = AVal.int (-13) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 forged69) (AVal.int 0) (vLen forged69) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-11) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 badOff60) (AVal.int 0) (vLen badOff60) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-9) ∧
+    withModel (fun [AValModel] => pem_checked_pem_validate 200 (strU8 bad2) (AVal.int 0) (vLen bad2) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096)) = AVal.int (-9) ∧
+    withModel (fun [AValModel] => pem_checked_pem_decode_into 200 (strU8 pad1After64) (AVal.int 0) (vLen pad1After64) (AVal.int 12) (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.u8vec [7, 7, 7]) (AVal.int 0)) = AVal.u8vec [7, 7, 7] := by
+  decide +kernel
+
+
+end Witnesses
 
 /-! ## Complete Axiom Audit (100% of Public Theorems) -/
 
@@ -2383,9 +2352,16 @@ theorem pem_encode_validate_decode_roundtrip_witnesses :
 #print axioms pem_cap_monotonicity_universal
 #print axioms pem_encode_into_error_unchanged_universal
 #print axioms pem_decode_into_error_unchanged_universal
+#print axioms pem_match_str_loop_terminates_universal
+#print axioms pem_val_line64_ok_terminates_universal
+#print axioms pem_val_lines64_loop_terminates_universal
+#print axioms pem_dec4_flat_terminates_universal
+#print axioms pem_copy_str_loop_terminates_universal
+#print axioms pem_enc3_flat_terminates_universal
 #print axioms pem_all_13_error_codes_pinned_witnesses
 #print axioms pem_rfc7468_labels_and_flags_witnesses
 #print axioms pem_decode_into_byte_recovery_witnesses
 #print axioms pem_encode_validate_decode_roundtrip_witnesses
+#print axioms pem_fast_path_edge_cases_witnesses
 
 end PemCheckedProof
