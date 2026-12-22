@@ -5,7 +5,7 @@
 
 (module pg_data
   (export catalog-ops-json replica-seeds-json schema-json pg-recover-pk-lane-a pg-sync-next-budget
-          pg-sync-status-code median-f64-vec)
+          pg-sync-status-code median-f64-vec jbig)
   (import pg_fmt)
 
   ;; One catalog document entry (flagship or synthetic).
@@ -19,13 +19,18 @@
   (def- flagship-docs () -> (vec FlagshipDoc)
     (vec
       (make-flagshipdoc "AlienDB Mobile OPFS Storage Engine" "Storage"
-           "Local-first mobile database with OPFS SyncAccessHandle, dual manifest slots, and CRC32C crash recovery." 995)
+           "Local-first mobile database with OPFS SyncAccessHandle, dual manifest slots, and CRC32C crash recovery."
+           995)
       (make-flagshipdoc "Wasm32 Zero-Import Runtime Core" "Wasm"
            "Freestanding wasm32 library compiled without Emscripten or host imports for compact browser cold boot." 988)
       (make-flagshipdoc "ADMC v1 Merkle-Tree CRDT Sync" "Sync"
-           "Cell-level Last-Write-Wins CRDT reconciliation using compact Merkle prefix trees and bounded wire round trips." 984)
+           (cat "Cell-level Last-Write-Wins CRDT reconciliation using compact Merkle prefix trees "
+                "and bounded wire round trips.")
+           984)
       (make-flagshipdoc "ADME v1 Authenticated Encryption Seal" "Security"
-           "Pay-as-you-go XChaCha20-Poly1305 encryption for offline encrypted sync envelopes via lazy profile_seal.wasm." 980)
+           (cat "Pay-as-you-go XChaCha20-Poly1305 encryption for offline encrypted sync envelopes "
+                "via lazy profile_seal.wasm.")
+           980)
       (make-flagshipdoc "HNSW 32-Dim Cosine Vector Sidecar" "Vector"
            "Fast semantic vector index using Hierarchical Navigable Small World ANN graph and ADMV snapshots." 976)
       (make-flagshipdoc "Instant Keystroke BM25 Prefix Index" "Search"
@@ -37,7 +42,8 @@
       (make-flagshipdoc "AlienDB Local Profile Size Diet" "Wasm"
            "Compact wasm opfs storage profile ships dramatically smaller than sql.js while keeping WAL durability." 960)
       (make-flagshipdoc "Tamper-Evident Manifest Generation Fence" "Security"
-           "Monotonic manifestGeneration anti-rollback guard rejects stale or tampered encrypted manifests fail-closed." 956)
+           "Monotonic manifestGeneration anti-rollback guard rejects stale or tampered encrypted manifests fail-closed."
+           956)
       (make-flagshipdoc "AlienDB Web Worker Slot Admission" "Runtime"
            "Strict 4-slot per-worker admission controller with 256 MiB memory cap and trap drain isolation." 952)
       (make-flagshipdoc "Zero-Copy ADMQ/ADMR Exchange Buffers" "Wasm"
@@ -93,7 +99,7 @@
 
   ;; Serialize integer n as an exact {"$bi": "<n>"} object that the JS bridge revives into a BigInt (plain strings
   ;; such as "42n" stay strings).
-  (def- jbig ((n i64)) -> str
+  (def jbig ((n i64)) -> str
     (cat "{\"$bi\":\"" (str n) "\"}"))
 
   ;; Build catalog document idx: one of the 24 flagship entries, else a deterministic synthetic document.
@@ -107,7 +113,8 @@
              (b0 (at bl (fxmod (fx* idx 3) 6)))
              (id1 (str (fx+ idx 1))))
         (make-flagshipdoc (cat p " " t0 " #" id1 " (v" (str (fx+ (fxmod idx 97) 1)) ")") c0
-                          (cat b0 " Profile tag: " (bytes-ascii-downcase p) " " (bytes-ascii-downcase c0) " note-" id1 ".")
+                          (cat b0 " Profile tag: " (bytes-ascii-downcase p) " " (bytes-ascii-downcase c0)
+                               " note-" id1 ".")
                           (fx- 900 (fxmod idx 850))))))
 
   ;; Serialize one catalog insert op {kind, tableId, row: {pk, values: [pk, title, category, summary, popularity]}}.
@@ -147,7 +154,8 @@
     (let ((shared (seed-op 1 "Architecture Checklist" "OPFS + Wasm32 + Merkle CRDT" "Shared")))
       (cond
         ((fx= which 0)
-         (cat "[" shared "," (seed-op 2 "Flight Note (Offline A)" "Drafted on iPhone in airplane mode" "Replica A") "]"))
+         (cat "[" shared "," (seed-op 2 "Flight Note (Offline A)" "Drafted on iPhone in airplane mode" "Replica A")
+              "]"))
         ((fx= which 1)
          (cat "[" shared "," (seed-op 3 "Bench Targets (Offline B)" "Sub-ms BM25 + 32-dim HNSW RRF" "Replica B") "]"))
         (t ""))))
@@ -159,7 +167,8 @@
 
   ;; Serialize a one-table schema array (table id 1, version 1, pk column "id") with sync granularity gran.
   (def- table-json ((name str) (gran str) (cols (list str))) -> str
-    (cat "[{\"id\":{\"$bi\":\"1\"},\"name\":" (jq name) ",\"version\":{\"$bi\":\"1\"},\"pkColumn\":\"id\",\"syncGranularity\":" (jq gran)
+    (cat "[{\"id\":{\"$bi\":\"1\"},\"name\":" (jq name)
+         ",\"version\":{\"$bi\":\"1\"},\"pkColumn\":\"id\",\"syncGranularity\":" (jq gran)
          ",\"columns\":[" (join-c cols) "]}]"))
 
   ;; Serialize the table schema for catalog (0), notes sync (1), or sealed secrets (2), else "".
@@ -177,9 +186,8 @@
         (t ""))))
 
   ;; Compute next even parity-lane PK for Replica A >= 100, failing closed (-1) if i61 lanes would overflow.
-  (def pg-recover-pk-lane-a ((max-pk int)) -> int
+  (def pg-recover-pk-lane-a ((max-pk i64)) -> i64
     (cond
-      ((not (fixnump max-pk)) -1)
       ((fx>= max-pk 1152921504606846974) -1)
       (t (let ((m (if (fx> max-pk 98) max-pk 98)))
            (if (fx= (fxmod m 2) 0) (fx+ m 2) (fx+ m 1))))))

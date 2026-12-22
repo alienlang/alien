@@ -2,21 +2,16 @@
 import { AlienDBMobile, AlienDBError, checkPlatformSupport, initWebCodec } from './index.mjs';
 import { AlienDBWorkerHost } from './worker.mjs';
 
-export const VEC_DIM = 32, SYNC_GROUP_ID = 888n, SEAL_GROUP_ID = 42n, DEFAULT_OPFS_BOOT_TIMEOUT_MS = 8000;
-export const PLAYGROUND_CATALOG_DB = 'aliendb_playground_v1_catalog';
-export const PLAYGROUND_REP_A_DB = 'aliendb_playground_v1_rep_a';
-export const PLAYGROUND_REP_B_DB = 'aliendb_playground_v1_rep_b';
-export const PLAYGROUND_SEALED_DB = 'aliendb_playground_v1_sealed_ephemeral';
+export const VEC_DIM = 32, SEAL_GROUP_ID = 42n, DEFAULT_OPFS_BOOT_TIMEOUT_MS = 8000;
 const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const IN_MEMORY_ENV = Object.freeze({
   navigator: Object.freeze({ storage: Object.freeze({ persist: async () => false }) }),
 });
-const CORE_ABI_VERSION = 3, NOTES_CHUNK = 100, CORE_IN_CAP = 131072, CORE_OUT_CAP = 262144, MEDIAN_MAX_N = 4096;
-const SPAN_MAX = 16 * 1024 * 1024, SHA256_RE = /^[0-9a-f]{64}$/, BIGINT_RE = /^-?\d+$/, CATALOG_CHUNK = 250;
+const CORE_ABI_VERSION = 4, NOTES_CHUNK = 100, CORE_IN_CAP = 131072, CORE_OUT_CAP = 262144, STEP_MAX = 1 << 20;
+const SPAN_MAX = 16 * 1024 * 1024, SHA256_RE = /^[0-9a-f]{64}$/, BIGINT_RE = /^-?\d+$/;
 const CORE_FNS = (
-  'alien_lib_init alien_wasm_alloc alien_wasm_free pg_version pg_catalog_ops_json pg_embed_text32 '
-  + 'pg_make_admc_frame pg_format_hex_preview pg_validate_manifest pg_validate_text_input pg_recover_pk_lane_a '
-  + 'pg_sync_next_budget pg_median_f64 pg_replica_seeds_json pg_schema_json pg_sync_status_code pg_view_json'
+  'alien_lib_init alien_wasm_alloc alien_wasm_free pg_version pg_embed_text32 pg_make_admc_frame '
+  + 'pg_format_hex_preview pg_validate_manifest pg_validate_text_input pg_view_json pg_step_json'
 ).split(' ');
 const VIEW = Object.freeze(Object.assign(Object.create(null), {
   tel: 0, seal: 1, p1: 2, p2: 3, notes: 4, sync: 5, boot: 6, busy: 7, reset: 8, scale: 9, tamper: 10, wasm: 11,
@@ -67,7 +62,7 @@ export function initPlaygroundCore(wasmSource, verifiedMeta = null) {
   const mod = wasmSource instanceof WebAssembly.Module ? wasmSource : new WebAssembly.Module(wasmSource);
   _core = instantiateCoreMod(mod);
   _coreMeta = isValidMeta(verifiedMeta) ? { bytes: verifiedMeta.bytes, sha256: verifiedMeta.sha256 } : null;
-  freeCore(prev); loadSchemas(); return true;
+  freeCore(prev); return true;
 }
 export const hasPlaygroundCore = () => _core !== null;
 function getCore() { if (!_core) throw bad('invalid-state', 'playground_core not initialized'); return _core; }
@@ -119,8 +114,50 @@ function coreCall(input, outCap, fn) {
 /** Core data JSON wraps BigInt fields (ids, pks, popularity, byte limits) as exact {"$bi": "<digits>"} objects. */
 export const reviveBig = (_, v) => (v && typeof v === 'object' && Object.keys(v).length === 1
   && typeof v.$bi === 'string' && BIGINT_RE.test(v.$bi) ? BigInt(v.$bi) : v);
-const coreData = (fn, cap, ...args) => JSON.parse(coreCall(null, cap, (c, _i, _n, o) => (
-  readSpan(c, o, c.e[fn](...args, o, cap), cap))), reviveBig);
+const stepReplacer = (_, v) => (typeof v === 'bigint' ? `${v}` : typeof v === 'string' ? TD.decode(TE.encode(v)) : v);
+const isThenable = (v) => (typeof v === 'object' || typeof v === 'function') && typeof v?.then === 'function';
+
+/** One core step (lone surrogates sent as U+FFFD): exactly {s, op} or exactly {done}; anything else fails closed. */
+function coreStep(p, s, r) {
+  const b = TE.encode(JSON.stringify({ p, s, r }, stepReplacer)), cap = Math.max(CORE_OUT_CAP, b.byteLength * 2);
+  const raw = coreCall(b, cap, (c, i, n, o) => readSpan(c, o, c.e.pg_step_json(i, n, o, cap), cap));
+  const out = JSON.parse(raw, reviveBig);
+  const keys = out && typeof out === 'object' && !Array.isArray(out) ? Object.keys(out).sort().join() : '';
+  const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (keys === 'op,s' && isObj(out.s) && isObj(out.op) && typeof out.op.o === 'string') return out;
+  if (keys === 'done' && isObj(out.done)) return out;
+  throw bad('protocol-error', `core step ${p}: malformed step`);
+}
+
+/** Drive core step machine `plan` from `init`: run each op from `ops`, merge the state delta, and resume until
+ * {done}. A failed op is fed back as {$err: AlienDBError code} (diagnostic text stays on the host) when it is
+ * flagged `c` or `catchAll` is set (then the first failure is kept, even a thrown null or undefined), else it
+ * propagates; the built-in `rethrow` op rethrows the kept failure and `fail` raises AlienDBError(code, msg).
+ * Synchronous ops resume in the same turn (only thenables are awaited); a falsy `live()` after any op abandons the
+ * run with null. */
+export async function runPlan(plan, init, ops, reg, live = null, catchAll = false) {
+  let s = init, r = null;
+  for (let n = 0; n < STEP_MAX; n++) {
+    const out = coreStep(plan, s, r);
+    if (out.done) return out.done;
+    const { op } = out;
+    if (op.o === 'rethrow') throw reg.hasErr ? reg.err : bad('protocol-error', `core step ${plan}: nothing to rethrow`);
+    if (op.o === 'fail') throw bad(String(op.code), String(op.msg));
+    if (!Object.hasOwn(ops, op.o)) throw bad('protocol-error', `core step ${plan}: unknown op ${op.o}`);
+    try {
+      r = ops[op.o](op, reg);
+      if (isThenable(r)) r = await r;
+    } catch (err) {
+      if (!op.c && !catchAll) throw err;
+      if (!catchAll || !reg.hasErr) [reg.err, reg.hasErr] = [err, true];
+      r = { $err: err instanceof AlienDBError ? err.code : 'foreign-error' };
+    }
+    if (r === undefined) r = null;
+    if (live && !live()) return null;
+    s = { ...s, ...out.s };
+  }
+  throw bad('protocol-error', `core step ${plan}: step budget exhausted`);
+}
 
 async function sha256Hex(bytes) {
   const subtle = globalThis.crypto?.subtle;
@@ -176,18 +213,6 @@ export function validateManifest(manifest) {
   return coreCall(b, 0, (c, i, n) => c.e.pg_validate_manifest(i, n)) === 1 ? manifest : null;
 }
 
-/** Deterministic catalog insert ops for docs [start, start + count) (pk = index + 1), generated by the core. */
-export function catalogOps(start, count) {
-  if (![start, count].every((n) => Number.isSafeInteger(n) && n >= 0) || start + count > 0x7fffffff) {
-    throw bad('bad-argument', `catalog range ${start}+${count}`);
-  }
-  const ops = [];
-  for (let off = 0; off < count; off += CATALOG_CHUNK) {
-    ops.push(...coreData('pg_catalog_ops_json', CORE_OUT_CAP, start + off, Math.min(CATALOG_CHUNK, count - off)));
-  }
-  return ops;
-}
-
 export function embedText32(text) {
   return coreCall(TE.encode(String(text || '').toLowerCase()), 256, (c, i, n, o) => {
     const rc = c.e.pg_embed_text32(i, n, o, 256);
@@ -225,13 +250,17 @@ function validateTextInput(kind, text) {
   });
 }
 
-function coreMedian(arr) {
-  if (!Array.isArray(arr) || arr.length === 0) return undefined;
-  if (arr.length > MEDIAN_MAX_N) throw bad('bad-argument', `median sample count exceeds ${MEDIAN_MAX_N}`);
-  return coreCall(new Uint8Array(Float64Array.from(arr).buffer), 0, (c, i) => c.e.pg_median_f64(i, arr.length));
+/** Validate the seal demo payload on the host (<= 512 UTF-8 bytes, lone surrogates as U+FFFD, leading BOM kept) so
+ * seal plaintext never enters playground_core.wasm; the encoded copy is wiped before returning. */
+function validateSecret(text) {
+  const b = TE.encode(String(text ?? ''));
+  try {
+    if (b.byteLength > 512) throw bad('invalid-input', `Demo payload exceeds 512 UTF-8 bytes (got ${b.byteLength} B)`);
+    return TD.decode(b);
+  } finally { b.fill(0); }
 }
 
-const viewReplacer = (_, v) => (typeof v === 'bigint' ? v.toString() : v instanceof Uint8Array ? v.byteLength : v);
+const viewReplacer = (k, v) => (v instanceof Uint8Array ? v.byteLength : stepReplacer(k, v));
 
 /** Render a core UI patch (`VIEW` kind) from JSON state; spans are validated, wiped after use, and temporary
  * spans serve states above the scratch caps. */
@@ -240,15 +269,6 @@ export function playgroundView(name, state) {
   const b = TE.encode(JSON.stringify(state ?? {}, viewReplacer)), need = b.byteLength * 8 + 65536;
   return JSON.parse(coreCall(b, need, (c, i, n, o) => (
     readSpan(c, o, c.e.pg_view_json(VIEW[name], i, n, o, need), need))));
-}
-
-const coreReplicaSeeds = (which) => coreData('pg_replica_seeds_json', 4096, which);
-export const CATALOG_SCHEMA = [], NOTES_SYNC_SCHEMA = [], SEALED_SCHEMA = [];
-const SCHEMAS = [CATALOG_SCHEMA, NOTES_SYNC_SCHEMA, SEALED_SCHEMA];
-
-/** Refresh the exported table schemas from the freshly initialized core (static JSON owned by Alien). */
-function loadSchemas() {
-  SCHEMAS.forEach((arr, which) => arr.splice(0, arr.length, ...coreData('pg_schema_json', 4096, which)));
 }
 
 function makeRandomKey32() {
@@ -265,7 +285,6 @@ function withDeadline(promise, timeoutMs, label) {
   return Promise.race([promise, timeout]).finally(() => { if (timer !== null) clearTimeout(timer); });
 }
 const nowMs = () => (typeof performance?.now === 'function' ? performance.now() : Date.now());
-const isNotFound = (err) => err instanceof AlienDBError && err.code === 'not-found';
 const errorCodeOf = (err) => (typeof err?.code === 'string' && err.code ? err.code
   : typeof err?.name === 'string' && err.name && err.name !== 'Error' ? err.name : 'worker-error');
 export function createSearchCoordinator(ctrl) {
@@ -367,33 +386,43 @@ export function createInMemoryOpfsProvider() {
   return { storage: { getDirectory: async () => memDirHandle(root), estimate }, locks };
 }
 
-// Core Playground Controller
-async function paginateScanAll(db, limit, onRow) {
-  let hasAfter = false, afterPk = 0n;
-  while (true) {
-    const page = { kind: 'pk-cursor', hasAfter, afterPk, limit };
-    const res = await db.query({ tableId: 1n, access: { kind: 'scan' }, page });
-    if (!res.rows || res.rows.length === 0) break;
-    for (const r of res.rows) onRow(r);
-    if (!res.hasMore) break;
-    const lastPk = res.rows[res.rows.length - 1].pk;
-    const nextAfter = typeof res.nextPk === 'bigint' && res.nextPk >= lastPk ? res.nextPk : lastPk;
-    if (hasAfter && nextAfter <= afterPk) break;
-    hasAfter = true;
-    afterPk = nextAfter;
-  }
-}
-
+// Core Playground Controller: every multi-step orchestration (catalog seeding, replica bootstrap + PK-lane recovery,
+// cursor scans, corpus scaling, sync passes, search + hydration, the bench, and the sealed-store open) is a resumable
+// pg_step.aln step machine; the ops below only move SDK calls, rows, wires, embeddings, and samples for it.
 const noteOf = (r) => ({ pk: r.pk, title: r.values[1], body: r.values[2], author: r.values[3] });
 const sameNote = (a, b) => a.pk === b.pk && a.title === b.title && a.body === b.body && a.author === b.author;
 const HOST_BUFS = { reqBufBytes: 4 * 1024 * 1024, respBufBytes: 2 * 1024 * 1024 };
 const memHost = (mem, fullMod) => new AlienDBWorkerHost({
   storage: mem.storage, locks: mem.locks, wasmModules: { full: fullMod }, ...HOST_BUFS,
 });
-const vecSearch = (db, vector, k, extra = {}) => db.vectorSearch({
-  structId: 100n, vector, k, efSearch: 32n, exact: false, ...extra,
-});
-const bm25Search = (db, query, k) => db.search({ tableId: 1n, query, k, allPrefix: true });
+const DB_KEYS = Object.freeze({ cat: 'catalogDb', A: 'repA', B: 'repB', seal: 'sealedDb' });
+const wireLen = (w) => (w instanceof Uint8Array ? w.byteLength : -1);
+const keepRows = (reg, rows, keep) => {
+  for (const r of rows) if (keep < 0 || reg.rows.length < keep) reg.rows.push(r);
+  return reg.rows.length;
+};
+/** Run one search call on the register latency clock (op.t0 restarts it): its raw {pk, score} hits replace the
+ * register's, op.lap records the elapsed clock as a sample, and only {n, ms} reaches the core. */
+async function timedHits(reg, op, call) {
+  if (op.t0) reg.t0 = nowMs();
+  const res = await call(), ms = nowMs() - reg.t0;
+  reg.raw = (Array.isArray(res) ? res : res.hits).map(({ pk, score }) => ({ pk, score }));
+  if (op.lap !== undefined) reg.t[op.lap].push(ms);
+  return { n: reg.raw.length, ms };
+}
+const nil = async (p) => { await p; return null; };
+// Integer arguments cross to the core unchanged when they are BigInts or safe integers; anything else (booleans,
+// fractions, Infinity, strings) becomes an object the core rejects instead of a coerced or defaulted value.
+const BAD_INT = Object.freeze({ invalid: true });
+const intArg = (v) => (typeof v === 'bigint' || Number.isSafeInteger(v) ? v : BAD_INT);
+const pkArg = (v) => (v === undefined || v === null ? null : typeof v === 'bigint' ? v : BAD_INT);
+/** Validate a count argument (BigInt or safe integer in [0, 2^31 - 1]) before any fast path, coalescing, or store
+ * mutation can act on it; returns it as a Number or throws bad-argument. */
+function countArg(v, what) {
+  const n = typeof v === 'bigint' ? Number(v) : v;
+  if (!Number.isSafeInteger(n) || n < 0 || n > 0x7fffffff) throw bad('bad-argument', `${what} must be a count`);
+  return n;
+}
 
 export class PlaygroundController {
   constructor(o = {}) {
@@ -408,15 +437,101 @@ export class PlaygroundController {
       _inMemoryProvider: o.inMemoryProvider ?? null,
       storageMode: 'Initializing', isOpfs: false, fallbackReason: null, fallbackMessage: null,
       host: null, _workerEnv: null, _workerUrl: null, catalogDb: null, repA: null, repB: null,
-      docCount: 0, vecCount: 0, _catalogGen: 0, _scalePromise: null, _scaleTarget: 0,
+      docCount: 0, vecCount: 0, _unflushed: 0, _catalogGen: 0, _scalePromise: null, _scaleTarget: 0,
       nextNotePkA: 100n, nextNotePkB: 101n, syncPassSeq: 1n, syncClockMs: 5000n,
       _p3Queue: Promise.resolve(), _p3MutationGen: 0, _activeSyncPromise: null, _activeSyncGen: -1,
-      _syncActive: false, _syncDirty: false, _pausedPassId: null,
-      _sealQueue: Promise.resolve(), _sealLoadPromise: null, _sealWasmMod: null,
-      _sealHost: null, sealedDb: null, sealEnabled: false, sealLoadedBytes: 0, sealGzipBytes: 0,
+      _pausedPassId: null, _sealQueue: Promise.resolve(), _sealLoadPromise: null, _sealWasmMod: null,
+      _sealHost: null, _sealOpt: null, sealedDb: null, sealEnabled: false, sealLoadedBytes: 0, sealGzipBytes: 0,
       _sealCfg: null, _lastSealedEnv: null, _sealRev: 1n,
       timings: { bootMs: null, bm25Ms: null, vecMs: null, rrfMs: null, syncMs: null, sealMs: null },
     });
+    this._ops = this._makeOps();
+  }
+
+  /** The step-machine op table: thin SDK calls over the controller's handles and the per-run register. */
+  _makeOps() {
+    // A run that pinned its catalog (search, bench) never spans two catalog generations across a reset.
+    const db = (op, reg = null) => {
+      const pinned = op.db === 'cat' && reg && Object.hasOwn(reg, 'pin');
+      const d = pinned ? reg.pin : Object.hasOwn(DB_KEYS, op.db) ? this[DB_KEYS[op.db]] : null;
+      if (!d || d.closed) throw bad('invalid-state', `database ${op.db} is not open`);
+      return d;
+    };
+    const tx = (op) => (op.db === 'seal' ? this._sealOpt : this._transportOpts());
+    const stepOf = (reg, st) => ((reg.wire = st.wire), { kind: Number(st.kind), wire: wireLen(st.wire) });
+    return {
+      now: () => nowMs(),
+      open: async (op) => {
+        if (!Object.hasOwn(DB_KEYS, op.db)) throw bad('protocol-error', `unknown database ${op.db}`);
+        this[DB_KEYS[op.db]] = await AlienDBMobile.open({ name: op.name, profile: 'full', ...op.x, ...tx(op) });
+      },
+      create: (op) => nil(AlienDBMobile.create({ ...op.cfg, profile: 'full', ...tx(op) })),
+      destroy: (op) => nil(AlienDBMobile.destroy(op.name, this._transportOpts())),
+      join: (op) => nil(op.create ? db(op).syncCreateGroup(op.g) : db(op).syncJoin(op.g)),
+      // A flagged (`f`) scale flush clears the unflushed count only once it succeeds, so a failure stays retryable.
+      maint: async (op) => { await db(op).maintain(op.a); if (op.f) this._unflushed = 0; return null; },
+      write: async (op, reg) => {
+        await db(op).write(op.ops, op.opts);
+        return keepRows(reg, op.ops.map((w) => w.row), op.keep);
+      },
+      scan: async (op, reg) => {
+        const page = { kind: 'pk-cursor', hasAfter: op.after !== null, afterPk: op.after ?? 0n, limit: op.limit };
+        const res = await db(op).query({ tableId: 1n, access: { kind: 'scan' }, page }), rows = res.rows ?? [];
+        const next = pkArg(res.nextPk), kept = keepRows(reg, rows, op.keep);
+        return { n: rows.length, more: !!res.hasMore, last: pkArg(rows.at(-1)?.pk), next, kept };
+      },
+      vadd: (op, reg) => {
+        const { pk, values: v } = reg.rows[op.i];
+        return nil(db(op).maintain([21n, 100n, pk, embedText32(`${v[1]} ${v[2]} ${v[3]}`), op.seq, 0n]));
+      },
+      docs: (op) => { [this.docCount, this._unflushed] = [op.n, op.unflushed]; },
+      progress: (op, reg) => { reg.progress?.(op.n, op.to); },
+      pause: (op) => { this._pausedPassId = op.pass; },
+      pass: async (op, reg) => stepOf(reg, await this.repA.syncPass('repB', op.pass, op.budget)),
+      sa: async (_, reg) => stepOf(reg, await this._syncStep(this.repA, 1n, 'repB', reg.wire)),
+      sb: async (_, reg) => wireLen(reg.wire = (await this._syncStep(this.repB, 0n, 'repA', reg.wire)).responseWire),
+      notes: async (_, reg) => {
+        [reg.A, reg.B] = await Promise.all([this.listReplicaNotes('A'), this.listReplicaNotes('B')]);
+        return reg.A.length === reg.B.length && reg.A.every((a, i) => sameNote(a, reg.B[i]));
+      },
+      embed: (op, reg) => {
+        if (op.t0) reg.t0 = nowMs();
+        reg.v = embedText32(reg.q);
+      },
+      bm25: (op, reg) => timedHits(reg, op, () => db(op, reg).search({
+        tableId: 1n, query: reg.q, k: op.k, allPrefix: true,
+      })),
+      vec: (op, reg) => {
+        const rrf = op.rrf ? { bm25Pks: reg.raw.map((h) => h.pk), rrfK: 60.0 } : {};
+        return timedHits(reg, op, () => db(op, reg).vectorSearch({
+          structId: 100n, vector: reg.v, k: op.k, efSearch: 32n, exact: false, ...rrf,
+        }));
+      },
+      get: async (op, reg) => {
+        const { pk, score } = reg.raw[op.i], row = await db(op, reg).get(1n, pk);
+        if (row) reg.hits.push({ pk, score, title: row.values[1], category: row.values[2], summary: row.values[3] });
+        return !!row;
+      },
+      // Only the accept / reject outcome reaches the core: decrypted bytes from syncOpen are never forwarded.
+      topen: async (op) => {
+        const env = this._lastSealedEnv?.slice();
+        if (!env) throw bad('invalid-state', 'enable ADME v1 seal before testing tamper detection');
+        env[env.byteLength - 1] ^= 0x01;
+        (await db(op).syncOpen(1, env))?.fill?.(0);
+        return true;
+      },
+      laps: (_, reg) => reg.t,
+    };
+  }
+
+  /** Run core plan `plan` with a fresh register; applies the plan's telemetry and returns its result (or null). */
+  async _run(plan, init, reg = {}, live = null) {
+    Object.assign(reg, { rows: [], t: [[], [], []], raw: [], hits: [], ...reg });
+    const done = await runPlan(plan, init, this._ops, reg, live);
+    if (!done) return null;
+    const { tm, ...res } = done;
+    if (tm) Object.assign(this.timings, tm);
+    return res;
   }
 
   _enqueue(key, fn) {
@@ -428,7 +543,7 @@ export class PlaygroundController {
   _wipeSealKeys() {
     if (!this._sealCfg) return;
     for (const k of ['dbId', 'dekAtRest', 'dekSync']) this._sealCfg[k]?.fill?.(0);
-    this._sealCfg = null;
+    this._sealCfg = this._sealOpt = null;
   }
 
   _transportOpts(extra = {}) {
@@ -492,78 +607,11 @@ export class PlaygroundController {
     return true;
   }
 
-  async _openFull(name, extra = {}) {
-    return await AlienDBMobile.open({ name, profile: 'full', ...this._transportOpts(), ...extra });
-  }
-
-  async _createFull(name, tables, durabilityMode, heapMiB, extra = {}) {
-    const heapBudget = BigInt(heapMiB) * 1024n * 1024n;
-    const opts = { name, tables, durabilityMode, heapBudget, profile: 'full' };
-    await AlienDBMobile.create({ ...opts, ...this._transportOpts(), ...extra });
-  }
-
-  async _openOrSeedCatalog(initialDocs, initialVecDocs) {
-    let created = false;
-    try { this.catalogDb = await this._openFull(PLAYGROUND_CATALOG_DB); } catch (err) {
-      if (!isNotFound(err)) throw err;
-      await this._createFull(PLAYGROUND_CATALOG_DB, CATALOG_SCHEMA, 'normal', 16);
-      this.catalogDb = await this._openFull(PLAYGROUND_CATALOG_DB);
-      created = true;
-    }
-    const db = this.catalogDb;
-    await db.maintain([10n, 1n, 1n, [[1n, 3.0], [2n, 1.5], [3n, 1.0]], true, 4n, true]);
-    await db.maintain([20n, 100n, 2n, BigInt(VEC_DIM), 8388608n, 1n]);
-    const vecRows = [], keep = (row) => { if (vecRows.length < initialVecDocs) vecRows.push(row); };
-    if (created) {
-      const n = Math.max(0, Number(initialDocs) | 0);
-      for (let i = 0; i < n; i += 200) {
-        const ops = catalogOps(i, Math.min(200, n - i));
-        await db.write(ops);
-        ops.forEach((op) => keep(op.row));
-      }
-      this.docCount = n;
-    } else {
-      let total = 0;
-      await paginateScanAll(db, 512n, (r) => {
-        total++;
-        keep(r);
-      });
-      this.docCount = total;
-    }
-    await db.maintain([11n, 1n]);
-    for (let i = 0; i < vecRows.length; i++) {
-      const { pk, values: v } = vecRows[i], vec = embedText32(`${v[1]} ${v[2]} ${v[3]}`);
-      await db.maintain([21n, 100n, pk, vec, BigInt(i + 1), 0n]);
-    }
-    await db.maintain([23n, 100n]);
-    this.vecCount = vecRows.length;
-  }
-
-  async _openOrSeedReplica(name, replicaId, isCreator, seedRows, seedTimeMs) {
-    try { return await this._openFull(name); } catch (err) { if (!isNotFound(err)) throw err; }
-    await this._createFull(name, NOTES_SYNC_SCHEMA, 'normal', 8, { replicaId });
-    const db = await this._openFull(name);
-    if (isCreator) await db.syncCreateGroup(SYNC_GROUP_ID);
-    else await db.syncJoin(SYNC_GROUP_ID);
-    await db.write(seedRows, { physicalTimeMs: seedTimeMs });
-    return db;
-  }
-
-  async _recoverReplicaPkCounters() {
-    const [notesA, notesB] = await Promise.all([this.listReplicaNotes('A'), this.listReplicaNotes('B')]);
-    let maxPk = 98n;
-    for (const n of [...notesA, ...notesB]) if (n.pk > maxPk) maxPk = n.pk;
-    const nextA = coreRun((c) => c.e.pg_recover_pk_lane_a(maxPk));
-    if (nextA < 0n) throw bad('capacity-exceeded', 'replica note PK lane exhausted');
-    this.nextNotePkA = nextA;
-    this.nextNotePkB = nextA + 1n;
-  }
-
-  async _initSyncReplicas() {
-    this.repA = await this._openOrSeedReplica(PLAYGROUND_REP_A_DB, 101n, true, coreReplicaSeeds(0), 1000n);
-    this.repB = await this._openOrSeedReplica(PLAYGROUND_REP_B_DB, 202n, false, coreReplicaSeeds(1), 1005n);
-    this._pausedPassId = null;
-    await this._recoverReplicaPkCounters();
+  /** Seed (or reopen) the catalog and both replicas, recovering the disjoint parity-lane note PK counters. */
+  async _seedAll({ initialDocs, initialVecDocs }) {
+    const cat = await this._run('catalog', { docs: intArg(initialDocs), vec: intArg(initialVecDocs) });
+    [this.docCount, this.vecCount, this._unflushed, this._pausedPassId] = [cat.docs, cat.vecs, 0, null];
+    ({ a: this.nextNotePkA, b: this.nextNotePkB } = await this._run('replicas', {}));
   }
 
   async _bootWithBackend(useOpfs, opts) {
@@ -571,12 +619,12 @@ export class PlaygroundController {
     const mem = useOpfs ? null : this._inMemoryProvider ?? createInMemoryOpfsProvider();
     this.host = mem ? memHost(mem, await this._compileFullWasmAsync()) : null;
     this.storageMode = useOpfs ? 'OPFS SyncAccessHandle' : 'In-Memory Fallback';
-    await this._openOrSeedCatalog(opts.initialDocs, opts.initialVecDocs);
-    await this._initSyncReplicas();
+    await this._seedAll(opts);
   }
 
   async boot({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
-    const t0 = nowMs(), opts = { initialDocs, initialVecDocs };
+    const t0 = nowMs(), opts = { initialDocs: countArg(initialDocs, 'initialDocs') };
+    opts.initialVecDocs = countArg(initialVecDocs, 'initialVecDocs');
     this.fallbackReason = this.fallbackMessage = null;
     await this._ensureCoreWasm(); await this._ensureCodecWasm(); await this._ensureFullWasmBytes();
     if (this._canTryOpfsWorker()) {
@@ -603,140 +651,82 @@ export class PlaygroundController {
   }
 
   async resetPlayground({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
+    // Validate the seed counts before any handle is closed or store destroyed.
+    [initialDocs, initialVecDocs] = [countArg(initialDocs, 'initialDocs'), countArg(initialVecDocs, 'initialVecDocs')];
     return await this._enqueue('_p3Queue', async () => {
       this._catalogGen++;
       if (this._scalePromise) try { await this._scalePromise; } catch {}
       await this.toggleSeal(false);
       await this._closeMainHandles();
-      this._pausedPassId = null;
-      this._syncDirty = false;
       this._p3MutationGen++;
-      for (const name of [PLAYGROUND_CATALOG_DB, PLAYGROUND_REP_A_DB, PLAYGROUND_REP_B_DB]) {
-        await AlienDBMobile.destroy(name, this._transportOpts()).catch((err) => { if (!isNotFound(err)) throw err; });
-      }
+      await this._run('wipe', {});
       const t0 = nowMs();
-      await this._openOrSeedCatalog(initialDocs, initialVecDocs);
-      await this._initSyncReplicas();
+      await this._seedAll({ initialDocs, initialVecDocs });
       const { storageMode, isOpfs, docCount, vecCount } = this;
       return { storageMode, isOpfs, docCount, vecCount, resetMs: nowMs() - t0 };
     });
   }
 
-  async _scaleRun(db, myGen, targetCount, onProgress, t0) {
-    const done = (cancelled) => ({ docCount: this.docCount, elapsedMs: nowMs() - t0, cancelled });
-    const live = () => this._catalogGen === myGen && db && !db.closed;
-    let sinceFlush = 0;
-    for (let i = this.docCount; i < targetCount; i += 250) {
-      if (!live()) return done(true);
-      const batchLen = Math.min(250, targetCount - i);
-      await db.write(catalogOps(i, batchLen));
-      if (!live()) return done(true);
-      this.docCount = i + batchLen;
-      sinceFlush += batchLen;
-      if (sinceFlush >= 1000) {
-        await db.maintain([11n, 1n]);
-        sinceFlush = 0;
-      }
-      if (typeof onProgress === 'function' && this._catalogGen === myGen) onProgress(this.docCount, targetCount);
-    }
-    if (sinceFlush > 0 && live()) await db.maintain([11n, 1n]);
-    return done(this._catalogGen !== myGen);
-  }
-
   async scaleCorpusTo(targetCount = 10000, onProgress = null) {
+    targetCount = countArg(targetCount, 'targetCount');
     if (this._scalePromise) {
       if (this._scaleTarget >= targetCount) return await this._scalePromise;
       await this._scalePromise;
     }
-    if (this.docCount >= targetCount) return { docCount: this.docCount, elapsedMs: 0, cancelled: false };
-    const run = this._scaleRun(this.catalogDb, this._catalogGen, targetCount, onProgress, nowMs());
-    this._scalePromise = run;
-    this._scaleTarget = targetCount;
+    const done = { docCount: this.docCount, elapsedMs: 0, cancelled: false };
+    if (this.docCount >= targetCount && !this._unflushed) return done;
+    const t0 = nowMs(), gen = this._catalogGen, db = this.catalogDb;
+    const live = () => this._catalogGen === gen && !!db && !db.closed;
+    const reg = { progress: typeof onProgress === 'function' ? onProgress : null };
+    const init = { i: intArg(this.docCount), to: intArg(targetCount), since: intArg(this._unflushed) };
+    const run = this._run('scale', init, reg, live)
+      .then((res) => ({ docCount: this.docCount, elapsedMs: nowMs() - t0, cancelled: !res }));
+    [this._scalePromise, this._scaleTarget] = [run, targetCount];
     try { return await run; } finally {
-      if (this._scalePromise === run) {
-        this._scalePromise = null;
-        this._scaleTarget = 0;
-      }
+      if (this._scalePromise === run) [this._scalePromise, this._scaleTarget] = [null, 0];
     }
-  }
-
-  async _hydrateHits(rawHits, isStale) {
-    const hits = [];
-    for (const h of rawHits) {
-      const row = await this.catalogDb.get(1n, h.pk);
-      if (isStale && isStale()) return null;
-      if (!row) continue;
-      const hit = { pk: h.pk, score: h.score, title: row.values[1], category: row.values[2], summary: row.values[3] };
-      hits.push(hit);
-    }
-    return isStale && isStale() ? null : hits;
   }
 
   async searchBm25(query, k = 6n, isStale = null) {
-    const clean = String(query || '').trim();
-    if (!clean) return { query: '', hits: [], totalReturned: 0, latencyMs: 0 };
-    const t0 = nowMs(), res = await bm25Search(this.catalogDb, clean, BigInt(k));
-    if (isStale && isStale()) return null;
-    const latencyMs = nowMs() - t0, hits = await this._hydrateHits(res.hits, isStale);
-    if (hits === null) return null;
-    this.timings.bm25Ms = latencyMs;
-    return { query: clean, hits, totalReturned: res.hits.length, latencyMs };
+    return await this._search({ mode: 'p1', q: String(query || '').trim(), k }, isStale);
   }
 
   async searchVectorOrHybrid(query, mode = 'hybrid', k = 5n, isStale = null) {
-    const clean = String(query || '').trim(), kBig = BigInt(k), t0 = nowMs(), db = this.catalogDb;
-    let rawHits = [];
-    if (mode === 'bm25') {
-      if (clean) rawHits = (await bm25Search(db, clean, kBig)).hits;
-    } else if (mode === 'vector') {
-      rawHits = await vecSearch(db, embedText32(clean), kBig);
-    } else {
-      const qVec = embedText32(clean), bm25 = clean ? await bm25Search(db, clean, 20n) : { hits: [] };
-      if (isStale && isStale()) return null;
-      rawHits = await vecSearch(db, qVec, kBig, { bm25Pks: bm25.hits.map((h) => h.pk), rrfK: 60.0 });
-    }
-    if (isStale && isStale()) return null;
-    const latencyMs = nowMs() - t0, hits = await this._hydrateHits(rawHits, isStale);
-    if (hits === null) return null;
-    this.timings[mode === 'vector' ? 'vecMs' : mode === 'hybrid' ? 'rrfMs' : 'bm25Ms'] = latencyMs;
-    return { mode, query: clean, hits, latencyMs };
+    return await this._search({ mode, q: String(query || '').trim(), k }, isStale);
+  }
+
+  /** Run the search plan (null once stale); its hydrated hits come straight from the register. */
+  async _search({ q, ...init }, isStale) {
+    const reg = { pin: this.catalogDb, q }, live = () => !isStale?.();
+    const res = await this._run('search', { ...init, k: intArg(init.k), empty: q === '' }, reg, live);
+    return res && { ...res, query: q, hits: reg.hits };
   }
 
   async listReplicaNotes(which) {
-    const all = [];
-    await paginateScanAll(which === 'A' ? this.repA : this.repB, 64n, (r) => all.push(noteOf(r)));
-    return all;
-  }
-
-  _markP3Mutation() {
-    this._p3MutationGen++;
-    if (this._syncActive) this._syncDirty = true;
+    const reg = {};
+    await this._run('scan', { db: which, limit: 64, keep: -1 }, reg);
+    return reg.rows.map(noteOf);
   }
 
   async addReplicaNote(which, title, body) {
-    const cleanTitle = validateTextInput(0, title), cleanBody = validateTextInput(1, body);
-    return await this._enqueue('_p3Queue', async () => {
-      const db = which === 'A' ? this.repA : this.repB, pk = which === 'A' ? this.nextNotePkA : this.nextNotePkB;
-      this.syncClockMs += 10n;
-      const row = { pk, values: [pk, cleanTitle, cleanBody, `Replica ${which}`] };
-      await db.write([{ kind: 'insert', tableId: 1n, row }], { physicalTimeMs: this.syncClockMs });
-      if (which === 'A') this.nextNotePkA += 2n;
-      else this.nextNotePkB += 2n;
-      this._markP3Mutation();
-      return { pk, notes: await this.listReplicaNotes(which) };
-    });
+    const t = validateTextInput(0, title), b = validateTextInput(1, body);
+    return await this._enqueue('_p3Queue', () => this._note({ w: which, t, b }));
   }
 
   async editReplicaNote(which, pk, newBody) {
-    const cleanBody = validateTextInput(2, newBody);
-    return await this._enqueue('_p3Queue', async () => {
-      const db = which === 'A' ? this.repA : this.repB;
-      this.syncClockMs += 10n;
-      const patches = [[2n, cleanBody], [3n, `Replica ${which} (edited)`]];
-      await db.write([{ kind: 'update', tableId: 1n, pk: BigInt(pk), patches }], { physicalTimeMs: this.syncClockMs });
-      this._markP3Mutation();
-      return await this.listReplicaNotes(which);
-    });
+    const b = validateTextInput(2, newBody);
+    return await this._enqueue('_p3Queue', async () => (await this._note({ w: which, pk: intArg(pk), b })).notes);
+  }
+
+  /** Insert (or, given pk, edit) a replica note on its parity lane one sync-clock tick later, then list the replica. */
+  async _note(init) {
+    if (init.w !== 'A' && init.w !== 'B') throw bad('bad-argument', 'replica must be A or B');
+    const lane = init.w === 'A' ? 'nextNotePkA' : 'nextNotePkB';
+    const next = this[lane] === null ? null : intArg(this[lane]);
+    const res = await this._run('note', { ...init, next, clock: intArg(this.syncClockMs) });
+    [this[lane], this.syncClockMs] = [res.next ?? null, res.clock];
+    this._p3MutationGen++;
+    return { pk: res.pk, notes: await this.listReplicaNotes(init.w) };
   }
 
   async _syncStep(db, role, peerId, wire) {
@@ -744,57 +734,16 @@ export class PlaygroundController {
     return await db.syncStep({ role, peerId, wire, physicalTimeMs: this.syncClockMs, maxRespRows: 256n });
   }
 
-  async _runSingleSyncPass(maxRounds, roundBudget) {
-    const passId = this._pausedPassId ?? this.syncPassSeq++;
-    let wireBytes = 0, rounds = 0;
-    const nextBudget = () => BigInt(coreRun((c) => c.e.pg_sync_next_budget(Number(roundBudget), maxRounds, rounds)));
-    let stepA = await this.repA.syncPass('repB', passId, nextBudget());
-    while (rounds < maxRounds) {
-      if (stepA.kind === 1n && stepA.wire instanceof Uint8Array && stepA.wire.byteLength > 0) {
-        wireBytes += stepA.wire.byteLength;
-        const respB = await this._syncStep(this.repB, 0n, 'repA', stepA.wire);
-        if (!(respB.responseWire instanceof Uint8Array)) break;
-        wireBytes += respB.responseWire.byteLength;
-        stepA = await this._syncStep(this.repA, 1n, 'repB', respB.responseWire);
-        rounds++;
-      } else if (stepA.kind === 3n) {
-        stepA = await this.repA.syncPass('repB', passId, nextBudget());
-      } else break;
-    }
-    const paused = stepA.kind === 3n || (stepA.kind === 1n && rounds >= maxRounds);
-    this._pausedPassId = paused ? passId : null;
-    return { passId, stepA, paused, rounds, wireBytes };
-  }
-
-  async _syncLocked(maxRounds, roundBudget) {
-    const t0 = nowMs();
-    let totalWire = 0, totalRounds = 0, lastPass = null, passes = 0;
-    this._syncActive = true;
-    try {
-      do {
-        this._syncDirty = false;
-        lastPass = await this._runSingleSyncPass(maxRounds, roundBudget);
-        totalWire += lastPass.wireBytes;
-        totalRounds += lastPass.rounds;
-        passes++;
-      } while (!lastPass.paused && this._syncDirty && passes < 4);
-    } finally { this._syncActive = false; }
-    const latencyMs = nowMs() - t0;
-    this.timings.syncMs = latencyMs;
-    const [notesA, notesB] = await Promise.all([this.listReplicaNotes('A'), this.listReplicaNotes('B')]);
-    const rowsEq = notesA.length === notesB.length && notesA.every((a, i) => sameNote(a, notesB[i]));
-    const kind = Number(lastPass.stepA.kind);
-    const code = coreRun((c) => c.e.pg_sync_status_code(lastPass.paused ? 1 : 0, kind, rowsEq ? 1 : 0));
-    return {
-      status: ['diverged', 'converged', 'paused'][code], converged: code === 1, paused: code === 2,
-      passId: lastPass.passId, rounds: totalRounds, wireBytes: totalWire, latencyMs, notesA, notesB,
-    };
-  }
-
   async syncReplicas({ maxRounds = 128, roundBudget = 16n } = {}) {
+    [maxRounds, roundBudget] = [countArg(maxRounds, 'maxRounds'), countArg(roundBudget, 'roundBudget')];
     if (this._activeSyncPromise && this._activeSyncGen === this._p3MutationGen) return await this._activeSyncPromise;
     const startGen = this._p3MutationGen;
-    const p = this._enqueue('_p3Queue', () => this._syncLocked(maxRounds, roundBudget));
+    const p = this._enqueue('_p3Queue', async () => {
+      const passId = this._pausedPassId ?? this.syncPassSeq++, reg = {};
+      // The plan's `pause` op commits (or clears) the paused pass id before the fallible replica listing.
+      const res = await this._run('sync', { pass: passId, max: intArg(maxRounds), budget: intArg(roundBudget) }, reg);
+      return { ...res, notesA: reg.A, notesB: reg.B };
+    });
     this._activeSyncPromise = p;
     this._activeSyncGen = startGen;
     try { return await p; } finally {
@@ -840,7 +789,7 @@ export class PlaygroundController {
   async _writeSealedRecordLocked(secretText, startMs = null) {
     const db = this.sealedDb;
     if (!db || db.closed) throw bad('invalid-state', 'ephemeral sealed database is not active');
-    const text = validateTextInput(3, secretText), t0 = startMs ?? nowMs(), rev = this._sealRev++;
+    const text = validateSecret(secretText), t0 = startMs ?? nowMs(), rev = this._sealRev++;
     await db.write([{ kind: 'upsert', tableId: 1n, row: { pk: 1n, values: [1n, text, rev] } }], { flush: true });
     const ck = await db.maintainCheckpoint(), row = await db.get(1n, 1n);
     const rawAdmc = makeSampleAdmcFrame(SEAL_GROUP_ID, 1), sealedEnv = await db.syncSeal(1, rawAdmc);
@@ -859,25 +808,18 @@ export class PlaygroundController {
   }
 
   async _enableSealLocked(secretText, t0) {
-    let prov = null;
     try {
       const [{ mod: sealMod }, fullMod] = await Promise.all([this._loadSealWasmOnce(), this._compileFullWasmAsync()]);
       const [dbId, dekAtRest, dekSync] = [makeRandomKey32(), makeRandomKey32(), makeRandomKey32()];
       this._sealCfg = { dbId, dekAtRest, groupId: SEAL_GROUP_ID, dekSync };
       this._sealHost = memHost(createInMemoryOpfsProvider(), fullMod);
-      const opt = { host: this._sealHost, env: IN_MEMORY_ENV, seal: this._sealCfg, sealWasmBytes: sealMod };
-      const heapBudget = 8n * 1024n * 1024n;
-      await AlienDBMobile.create({
-        name: PLAYGROUND_SEALED_DB, tables: SEALED_SCHEMA, durabilityMode: 'full', heapBudget, profile: 'full', ...opt,
-      });
-      prov = await AlienDBMobile.open({ name: PLAYGROUND_SEALED_DB, profile: 'full', requireWritable: true, ...opt });
-      this.sealedDb = prov;
+      this._sealOpt = { host: this._sealHost, env: IN_MEMORY_ENV, seal: this._sealCfg, sealWasmBytes: sealMod };
+      await this._run('seal', {});
       this._sealRev = 1n;
       const res = await this._writeSealedRecordLocked(secretText, t0);
       this.sealEnabled = true;
       return { enabled: true, ...res };
     } catch (err) {
-      if (prov && !prov.closed) try { await prov.close(); } catch {}
       await this._teardownSealedDbLocked();
       throw err;
     }
@@ -898,42 +840,14 @@ export class PlaygroundController {
 
   async testSealTamper() {
     return await this._enqueue('_sealQueue', async () => {
-      if (!this.sealedDb || this.sealedDb.closed || !this._lastSealedEnv) {
-        throw bad('invalid-state', 'enable ADME v1 seal before testing tamper detection');
-      }
-      const tampered = this._lastSealedEnv.slice();
-      tampered[tampered.byteLength - 1] ^= 0x01;
-      try {
-        await this.sealedDb.syncOpen(1, tampered);
-        return { rejected: false, code: 'unexpected-accept', message: 'Tampered envelope was accepted' };
-      } catch (err) {
-        if (!(err instanceof AlienDBError && err.code === 'auth-failed')) throw err;
-        return { rejected: true, code: err.code, message: err.message };
-      }
+      const reg = {}, res = await this._run('tamper', {}, reg);
+      return { ...res, message: res.rejected ? errText(reg.err) : 'Tampered envelope was accepted' };
     });
   }
 
   async runMicroBenchmark(iters = 20, query = 'offline encrypted sync') {
-    if (!Number.isSafeInteger(iters) || iters < 1 || iters > MEDIAN_MAX_N) {
-      throw bad('bad-argument', `iters must be an integer in [1, ${MEDIAN_MAX_N}]`);
-    }
-    const qText = String(query || '').trim() || 'offline encrypted sync', qVec = embedText32(qText);
-    const db = this.catalogDb, bm25 = [], vec = [], rrf = [];
-    const timed = async (out, fn) => {
-      const t = nowMs();
-      await fn();
-      out.push(nowMs() - t);
-    };
-    for (let i = 0; i < iters; i++) {
-      await timed(bm25, () => bm25Search(db, qText, 6n));
-      await timed(vec, () => vecSearch(db, qVec, 5n));
-      await timed(rrf, async () => {
-        const bm = await bm25Search(db, qText, 20n);
-        await vecSearch(db, qVec, 5n, { bm25Pks: bm.hits.map((h) => h.pk), rrfK: 60.0 });
-      });
-    }
-    Object.assign(this.timings, { bm25Ms: coreMedian(bm25), vecMs: coreMedian(vec), rrfMs: coreMedian(rrf) });
-    return { query: qText, bm25Ms: this.timings.bm25Ms, vecMs: this.timings.vecMs, rrfMs: this.timings.rrfMs };
+    const q = String(query || '').trim() || 'offline encrypted sync';
+    return { query: q, ...(await this._run('bench', { iters: intArg(iters) }, { pin: this.catalogDb, q })) };
   }
 
   async dispose() {
@@ -1008,135 +922,82 @@ function applyView(patch, $, onAct = null) {
 }
 
 function makeUi(ctrl, manifest) {
-  const $ = (id) => document.getElementById(id), notes = { A: [], B: [] };
-  const ui = { $, notes, mode: 'hybrid', onAct: null, coord: createSearchCoordinator(ctrl) };
+  const $ = (id) => document.getElementById(id), notes = { A: [], B: [] }, coord = createSearchCoordinator(ctrl);
+  const ui = { mode: 'hybrid', onAct: null };
   const banner = (textContent, hidden) => Object.assign($('error-banner'), { textContent, hidden });
-  ui.guard = (fn) => async (...a) => {
-    banner('', true);
-    try { return await fn(...a); } catch (e) {
-      banner(errText(e), false);
-      return null;
-    }
-  };
-  ui.show = (name, state = {}, ms = undefined) => {
+  const show = (name, state = {}, ms = undefined) => {
     const tel = ms === undefined ? {} : { last: ms, tm: ctrl.timings };
     applyView(playgroundView(name, { ...state, ...tel }), $, ui.onAct);
   };
-  ui.busy = async (id, fn) => {
-    let out;
-    ui.show('busy', { id, on: true });
-    try { return (out = await fn()); } finally {
-      const st = { paused: ctrl._pausedPassId !== null, docs: ctrl.docCount, seal: ctrl.sealEnabled };
-      ui.show('busy', { id, on: false, keep: out === true, ...st });
-    }
-  };
-  ui.showSeal = (res = null, tamper = undefined) => {
-    const { readback, revision, ...meta } = res ?? {}, done = !!res?.sealedEnv && ctrl.sealEnabled;
-    const st = { on: ctrl.sealEnabled, loaded: ctrl.sealLoadedBytes, gz: ctrl.sealGzipBytes, m: manifest, tamper };
-    ui.show('seal', { ...meta, ...st }, res?.sealedEnv ? res.latencyMs : undefined);
-    if (done) $('p4-readback').textContent = `${readback} (rev ${revision})`;
-  };
-  ui.runPanel1 = async (q) => {
-    const out = await ui.coord.runBm25(q, 6n);
-    if (!out.stale) ui.show('p1', out.result, out.result.latencyMs);
-  };
-  ui.runPanel2 = async (q, mode = ui.mode) => {
-    ui.mode = mode;
-    const out = await ui.coord.runHybrid(q, mode, 5n);
-    if (!out.stale) ui.show('p2', out.result, out.result.latencyMs);
-  };
-  ui.runPanels = async () => {
-    await ui.runPanel1($('search-input').value);
-    await ui.runPanel2($('hybrid-input').value);
-  };
-  ui.refreshReplicas = async (state = null) => {
+  const snap = () => ({
+    paused: ctrl._pausedPassId !== null, docs: ctrl.docCount, seal: ctrl.sealEnabled, on: ctrl.sealEnabled,
+    loaded: ctrl.sealLoadedBytes, gz: ctrl.sealGzipBytes, m: manifest, unflushed: ctrl._unflushed,
+  });
+  const refresh = async (state = null) => {
     [notes.A, notes.B] = await Promise.all([ctrl.listReplicaNotes('A'), ctrl.listReplicaNotes('B')]);
     for (const w of ['A', 'B']) {
       for (let offset = 0; offset === 0 || offset < notes[w].length; offset += NOTES_CHUNK) {
         const chunk = notes[w].slice(offset, offset + NOTES_CHUNK);
-        ui.show('notes', { w, notes: chunk, offset, total: notes[w].length, state: w === 'B' ? state : null });
+        show('notes', { w, notes: chunk, offset, total: notes[w].length, state: w === 'B' ? state : null });
       }
     }
   };
-  ui.runSync = () => ui.busy('btn-sync-replicas', async () => {
-    const { paused, converged, wireBytes, rounds, latencyMs } = await ctrl.syncReplicas();
-    ui.show('sync', { paused, converged, wireBytes, rounds, latencyMs }, latencyMs);
-    await ui.refreshReplicas();
-  });
-  ui.syncIfOnline = async () => { if (!$('offline-toggle').checked) await ui.runSync(); };
-  const afterNoteWrite = async () => {
-    await ui.refreshReplicas('Diverged');
-    await ui.syncIfOnline();
+  const searched = (o) => (o.stale ? { stale: true } : o.result);
+  // Controller calls named by the core `act` scripts (pg_act.aln); the seal secret is read here, never by the core.
+  const calls = {
+    p1: async (op) => searched(await coord.runBm25(op.q, 6n)),
+    p2: async (op) => searched(await coord.runHybrid(op.q, (ui.mode = op.mode ?? ui.mode), 5n)),
+    scale: () => ctrl.scaleCorpusTo(10000, (done, total) => show('scale', { done, total })),
+    add: (op) => ctrl.addReplicaNote(op.w, op.t, op.b),
+    edit: (op) => ctrl.editReplicaNote(op.w, op.pk, op.body),
+    sync: () => ctrl.syncReplicas(),
+    reset: () => {
+      coord.invalidatePanel1();
+      coord.invalidatePanel2();
+      return ctrl.resetPlayground({ initialDocs: 1000, initialVecDocs: 256 });
+    },
+    seal: () => ctrl.toggleSeal($('seal-toggle').checked, $('seal-secret-input').value),
+    write: () => ctrl.writeSealedRecord($('seal-secret-input').value),
+    tamper: () => ctrl.testSealTamper(),
+    bench: () => ctrl.runMicroBenchmark(20),
+    boot: () => ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 }),
   };
-  // Control actions named by the core layout ("op" or "op:arg..."); presets, labels, and states stay in the core.
+  // Results stay in the register (decrypted readback and note lists never reach the core); the core sees only flags.
   const ops = {
-    // Preset chips commit their query into the box before awaiting, so a racing mode click reads the new query.
-    p1: (el, q) => ui.runPanel1(q === undefined ? el.value : ($('search-input').value = q)),
-    p2: (el, q) => ui.runPanel2(q === undefined ? el.value : ($('hybrid-input').value = q)),
-    mode: (_, m) => ui.runPanel2($('hybrid-input').value, m),
-    scale: async () => {
-      const done = await ui.busy('btn-scale-10k', async () => {
-        const res = await ctrl.scaleCorpusTo(10000, (d, total) => ui.show('scale', { done: d, total }));
-        if (!res.cancelled) ui.show('scale', { ...res, final: true });
-        return !res.cancelled;
-      });
-      if (done) await ui.runPanel1($('search-input').value);
+    show: (op, reg) => {
+      const res = typeof op.res === 'string' ? reg.by[op.res] : op.res ? reg.res : {};
+      const code = reg.err instanceof AlienDBError ? reg.err.code : 'foreign-error';
+      const err = op.err ? { rejected: false, code } : {};
+      show(op.v, { ...(op.snap ? snap() : {}), ...res, ...op.st, ...err }, op.ms ? res?.[op.ms] : undefined);
     },
-    add: async (_, w) => {
-      const pfx = w === 'A' ? 'rep-a' : w === 'B' ? 'rep-b' : null, title = pfx && $(`${pfx}-title`);
-      const body = pfx && $(`${pfx}-body`), t = title?.value ?? '', b = body?.value ?? '';
-      if (!t.trim()) return;
-      await ui.busy(`btn-${pfx}-submit`, async () => {
-        await ctrl.addReplicaNote(w, t, b);
-        title.value = body.value = '';
-        await afterNoteWrite();
-      });
+    enable: (op) => { if ($(op.id)) $(op.id).disabled = false; },
+    val: (op) => String($(op.id)?.value ?? ''),
+    chk: (op) => !!$(op.id)?.checked,
+    setv: (op) => { $(op.id).value = op.v; },
+    call: async (op, reg) => {
+      if (!Object.hasOwn(calls, op.m)) throw bad('protocol-error', `unknown playground call ${op.m}`);
+      // Diagnostic text (tamper messages) stays host-side: the renderer only ever sees verdicts and codes.
+      const { readback, revision, notesA, notesB, message, ...res } = (await calls[op.m](op)) ?? {};
+      [reg.res, reg.by[op.m], reg.rb] = [res, res, `${readback} (rev ${revision})`];
+      return { stale: !!res.stale, cancelled: !!res.cancelled, sealed: ctrl.sealEnabled, env: !!res.sealedEnv };
     },
-    edit: async (_, w, idx) => {
-      const note = Object.hasOwn(notes, w) ? notes[w][Number(idx)] : undefined;
-      if (!note) return;
-      const stamp = `[edited on ${w} @ ${new Date().toLocaleTimeString()}]`;
-      await ctrl.editReplicaNote(w, note.pk, `${note.body.split(' [edited')[0]} ${stamp}`);
-      await afterNoteWrite();
+    notes: (op) => refresh(op.st ?? null),
+    readback: (_, reg) => { $('p4-readback').textContent = reg.rb; },
+    note: (op) => {
+      const n = Object.hasOwn(notes, op.w) ? notes[op.w][Number(op.i)] : undefined;
+      return n ? { pk: n.pk, body: n.body } : null;
     },
-    sync: () => ui.runSync(),
-    reset: () => ui.busy('btn-reset-playground', async () => {
-      ui.coord.invalidatePanel1();
-      ui.coord.invalidatePanel2();
-      ui.show('reset', await ctrl.resetPlayground({ initialDocs: 1000, initialVecDocs: 256 }));
-      ui.showSeal();
-      await ui.runPanels();
-      await ui.refreshReplicas('Diverged (Reset)');
-    }),
-    seal: (el) => {
-      const on = el.checked, text = $('seal-secret-input').value;
-      return ui.busy('seal-toggle', async () => {
-        try {
-          const res = await ctrl.toggleSeal(on, text);
-          ui.showSeal(res, ctrl.sealEnabled ? 'Ready to verify' : undefined);
-        } catch (err) {
-          ui.showSeal();
-          throw err;
-        }
-      });
-    },
-    write: () => {
-      const text = $('seal-secret-input').value;
-      return ui.busy('btn-seal-write', async () => ui.showSeal(await ctrl.writeSealedRecord(text)));
-    },
-    tamper: () => ui.busy('btn-tamper-test', async () => {
-      try { ui.show('tamper', await ctrl.testSealTamper()); } catch (err) {
-        ui.show('tamper', { rejected: false, message: errText(err) });
-        throw err;
-      }
-    }),
-    bench: () => ui.busy('btn-run-bench', async () => ui.show('tel', {}, (await ctrl.runMicroBenchmark(20)).rrfMs)),
+    time: () => new Date().toLocaleTimeString(),
   };
-  ui.onAct = ui.guard(async (act, el, ev) => {
+  // Every op failure is fed back so the script restores the buttons it made busy before rethrowing the original.
+  ui.act = (a, x = null, y = null) => runPlan('act', { a, x, y }, ops, { by: {} }, null, true);
+  ui.onAct = async (act, _el, ev) => {
     if (ev?.type === 'submit') ev.preventDefault();
-    const [op, ...args] = String(act).split(':');
-    if (Object.hasOwn(ops, op)) await ops[op](el, ...args);
-  });
+    banner('', true);
+    const [a, x = null, y = null] = String(act).split(':');
+    try { await ui.act(a, x, y); } catch (e) { banner(errText(e), false); }
+  };
+  ui.show = show;
   return ui;
 }
 
@@ -1162,11 +1023,7 @@ export async function initBrowserPlayground() {
     const ui = makeUi(ctrl, manifest);
     applyView(playgroundView('layout'), $, ui.onAct);
     ui.show('wasm', manifest.modules.profile_full);
-    const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 });
-    ui.showSeal();
-    await ui.runPanels();
-    await ui.refreshReplicas('Ready to Sync');
-    ui.show('boot', boot);
+    await ui.act('boot');
     return ctrl;
   } catch (err) {
     await ctrl?.dispose().catch(() => {});
