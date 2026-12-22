@@ -1,0 +1,1221 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated differential/property
+;;; fuzzer for Checked Codec #26 (`lib/gzip_checked.aln`: RFC 1952 Gzip + RFC 1950 Zlib
+;;; Container Framing Anti-CVE Validator, IEEE CRC-32, RFC 1950 Adler-32 & Stored-DEFLATE
+;;; Canonical Encoders).
+;;;
+;;; 1. Runs 500,000 decorrelated xorshift32+splitmix differential & property fuzz iterations:
+;;;    - gzip-crc32 vs independent bit-level IEEE 802.3 CRC-32 oracle & zlib-adler32 vs
+;;;      independent RFC 1950 mod-65521 Adler-32 oracle (uniform 0..255 bytes + OOB spans)
+;;;    - gzip-encode-stored-into (0..24B payloads, FNAME, FHCRC, wp=0..15) into 0xAA-filled
+;;;      buffers -> gzip-validate-single-into round-trips + -1/-6 untouched-dst canaries
+;;;    - zlib-encode-stored-into (0..24B payloads, wp=0..15) into 0xAA-filled buffers ->
+;;;      zlib-validate-into round-trips + -1 untouched-dst canaries
+;;;    - malformed Gzip mutations (-1..-10) across flags (ALLOW-TRAILING, STRICT-XFL,
+;;;      CHECK-FEXTRA-SUBFIELDS, SAFE-FNAME) + dirty reused meta[1..9] clear hygiene
+;;;    - malformed Zlib mutations (-1..-4, -9, -11) + FDICT policy + meta[1..9] clear hygiene
+;;; 2. Reads bench/verify/gzip_checked/gzip_roots.txt, positive-control checks unmutated
+;;;    GzipCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem` spans
+;;;    in one single-pass O(lines) scan stopping at `#print axioms `, injects 104 strictly
+;;;    non-equivalent exported-API faults directly into temp copies of lib/gzip_checked.aln,
+;;;    re-extracts GzipCheckedExtracted via build/alien + build/alien-lean, enforces
+;;;    result-count == mutant-count across every phase, and asserts Lean rejects the
+;;;    SPECIFIC pinned PUBLIC `theorem` declaration across all 24/24 public theorems.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import gzip_checked :as gz)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/gzip_checked/gzip_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end s (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for all top-level public `theorem <name>` 1-indexed [start . end] spans.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. 500,000-Iteration Decorrelated Differential & Property Fuzzer
+;; ============================================================================
+
+;; Marsaglia xorshift32 (proven full period 2^32-1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17))))
+    (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (multipliers <= 2^25, zero 61-bit overflow).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((y0 (fxxor x (fxshr x 16)))
+         (y1 (fxand (fx* y0 11924339) 4294967295))
+         (y2 (fxxor y1 (fxshr y1 13)))
+         (y3 (fxand (fx* y2 16777619) 4294967295)))
+    (fxxor y3 (fxshr y3 16))))
+
+;; High-entropy uniform byte in [0..255] taken from upper bits of mixed state.
+(def- rng-byte ((s i64)) -> i64
+  (fxand (fxshr (rng-mix s) 16) 255))
+
+;; High-entropy uniform integer in [0..bound-1] taken from upper bits of mixed state.
+(def- rng-range ((s i64) (bound i64)) -> i64
+  (fxmod (fxshr (rng-mix s) 8) bound))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (rng-byte s1)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- fill-safe-fname ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let* ((s1 (rng-next s))
+           (c (fx+ 97 (rng-range s1 26))))
+      (fill-safe-fname (u8-vec-set b o c) (fx+ o 1) (fx- k 1) s1))))
+
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (copy-u8 (u8-vec-set dst dp (u8-vec-ref src sp)) (fx+ dp 1) src (fx+ sp 1) (fx- k 1))))
+
+(def- w-le16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+(def- w-le32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set b o (fxand v 255))
+        (fx+ o 1) (fxand (fxshr v 8) 255))
+      (fx+ o 2) (fxand (fxshr v 16) 255))
+    (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+(def- w-be32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set b o (fxand (fxshr v 24) 255))
+        (fx+ o 1) (fxand (fxshr v 16) 255))
+      (fx+ o 2) (fxand (fxshr v 8) 255))
+    (fx+ o 3) (fxand v 255)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Independent bit-by-bit IEEE 802.3 CRC-32 reference oracle.
+(def- ref-crc-bits ((c i64) (k i64)) -> i64
+  (if (fx<= k 0)
+    c
+    (let ((nc (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))))
+      (ref-crc-bits nc (fx- k 1)))))
+
+(def- ref-crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64)) -> i64
+  (if (fx>= i end)
+    (fxxor c 4294967295)
+    (ref-crc32-loop buf (fx+ i 1) end (ref-crc-bits (fxxor c (u8-vec-ref buf i)) 8))))
+
+(def- ref-crc32 ((buf &u8-vec) (pos i64) (n i64)) -> i64
+  (if (or (fx< pos 0) (fx< n 0) (fx> (fx+ pos n) (u8-vec-len buf)))
+    -1
+    (ref-crc32-loop buf pos (fx+ pos n) 4294967295)))
+
+;; Independent RFC 1950 Adler-32 reference oracle.
+(def- ref-adler32-loop ((buf &u8-vec) (i i64) (end i64) (s1 i64) (s2 i64)) -> i64
+  (if (fx>= i end)
+    (fx+ (fx* s2 65536) s1)
+    (let* ((ns1 (fxmod (fx+ s1 (u8-vec-ref buf i)) 65521))
+           (ns2 (fxmod (fx+ s2 ns1) 65521)))
+      (ref-adler32-loop buf (fx+ i 1) end ns1 ns2))))
+
+(def- ref-adler32 ((buf &u8-vec) (pos i64) (n i64)) -> i64
+  (if (or (fx< pos 0) (fx< n 0) (fx> (fx+ pos n) (u8-vec-len buf)))
+    -1
+    (ref-adler32-loop buf pos (fx+ pos n) 1 0)))
+
+;; Fuzz Suite 1: differential IEEE CRC-32 & RFC 1950 Adler-32 over uniform random slices + OOB spans.
+(def- fuzz-checksums-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (oob (fx= (rng-range s1 16) 0))
+           (pos (if oob (if (fx= (rng-range s2 2) 0) -1 24) (rng-range s2 8)))
+           (n (if oob (fx+ 9 (rng-range s3 16)) (rng-range s3 25)))
+           ((b1 !u8-vec) (if oob buf (fill-rand-u8 buf pos n s3)))
+           (got-c (gz/gzip-crc32 b1 pos n))
+           (exp-c (ref-crc32 b1 pos n))
+           (got-a (gz/zlib-adler32 b1 pos n))
+           (exp-a (ref-adler32 b1 pos n)))
+      (if (and (fx= got-c exp-c) (fx= got-a exp-a))
+        (fuzz-checksums-loop (fx- rem 1) (rng-next s3) b1)
+        (values 1 s3)))))
+
+;; Fuzz Suite 2: Gzip stored encoder -> validator round-trip (FNAME, FHCRC, wp=0..15) + 0xAA canaries.
+(def- fuzz-gzip-enc-rt-loop ((rem i64) (s i64) (src !u8-vec) (fn !u8-vec)
+                             (dst !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (mode (rng-range s1 10))
+           (slen (rng-range s2 25))
+           (flen (rng-range s3 9))
+           (hcrc (fx= (rng-range s4 2) 1))
+           (wp (rng-range (rng-next s4) 16))
+           ((src1 !u8-vec) (fill-rand-u8 src 0 slen s2))
+           ((fn1 !u8-vec) (fill-safe-fname fn 0 flen s3)))
+      (cond
+        ((fx= mode 0)
+         ;; Undersized dst leaves 0xAA untouched and check returns -1
+         (let* ((sz (gz/gzip-encode-stored-size slen flen hcrc))
+                ((d0 !u8-vec) (fill-u8 dst 0 80 170))
+                (bad-wp (fx- 80 (fx- sz 1)))
+                (chk (gz/gzip-encode-stored-check slen fn1 0 flen hcrc 80 bad-wp))
+                ((d1 !u8-vec) (gz/gzip-encode-stored-into src1 0 slen fn1 0 flen hcrc d0 bad-wp)))
+           (if (and (fx= chk -1) (all-u8-eq? d1 0 80 170))
+             (fuzz-gzip-enc-rt-loop (fx- rem 1) (rng-next s4) src1 fn1 d1 meta)
+             (values 2 s4))))
+        ((fx= mode 1)
+         ;; Control char in FNAME returns -6 from check and leaves 0xAA untouched
+         (let* ((fl1 (fx+ 1 (rng-range s3 8)))
+                (bad-c (if (fx= (rng-range s4 2) 0) (rng-range s2 32) 127))
+                ((fn2 !u8-vec) (u8-vec-set fn1 (rng-range s1 fl1) bad-c))
+                ((d0 !u8-vec) (fill-u8 dst 0 80 170))
+                (chk (gz/gzip-encode-stored-check slen fn2 0 fl1 hcrc 80 wp))
+                ((d1 !u8-vec) (gz/gzip-encode-stored-into src1 0 slen fn2 0 fl1 hcrc d0 wp)))
+           (if (and (fx= chk -6) (all-u8-eq? d1 0 80 170))
+             (fuzz-gzip-enc-rt-loop (fx- rem 1) (rng-next s4) src1 fn2 d1 meta)
+             (values 3 s4))))
+        (t
+         ;; Full encode -> validate round-trip with 0xAA prefix/suffix canary & exact 10-slot check
+         (let* ((sz (gz/gzip-encode-stored-size slen flen hcrc))
+                ((d0 !u8-vec) (fill-u8 dst 0 80 170))
+                ((d1 !u8-vec) (gz/gzip-encode-stored-into src1 0 slen fn1 0 flen hcrc d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into d1 wp (fx+ wp sz) 14 64 64 65535 100 m0))
+                (exp-flg (fx+ (if (fx> flen 0) 8 0) (if hcrc 2 0)))
+                (exp-crc (ref-crc32 src1 0 slen))
+                (ok (and (fx= (gz/gzip-meta-rc m1) (fx+ wp sz))
+                         (fx= (i64-vec-ref m1 1) exp-flg)
+                         (fx= (i64-vec-ref m1 6) (fx+ 5 slen))
+                         (fx= (i64-vec-ref m1 7) exp-crc)
+                         (fx= (i64-vec-ref m1 8) slen)
+                         (fx= (i64-vec-ref m1 9) flen)
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp sz) 80 170))))
+           (if ok
+             (fuzz-gzip-enc-rt-loop (fx- rem 1) (rng-next s4) src1 fn1 d1 m1)
+             (values 4 s4))))))))
+
+;; Fuzz Suite 3: Zlib stored encoder -> validator round-trip (wp=0..15) + 0xAA canaries.
+(def- fuzz-zlib-enc-rt-loop ((rem i64) (s i64) (src !u8-vec)
+                             (dst !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (mode (rng-range s1 8))
+           (slen (rng-range s2 25))
+           (wp (rng-range s3 16))
+           ((src1 !u8-vec) (fill-rand-u8 src 0 slen s2)))
+      (if (fx= mode 0)
+        (let* ((sz (gz/zlib-encode-stored-size slen))
+               ((d0 !u8-vec) (fill-u8 dst 0 64 170))
+               (bad-wp (fx- 64 (fx- sz 1)))
+               (chk (gz/zlib-encode-stored-check slen 64 bad-wp))
+               ((d1 !u8-vec) (gz/zlib-encode-stored-into src1 0 slen d0 bad-wp)))
+          (if (and (fx= chk -1) (all-u8-eq? d1 0 64 170))
+            (fuzz-zlib-enc-rt-loop (fx- rem 1) (rng-next s3) src1 d1 meta)
+            (values 5 s3)))
+        (let* ((sz (gz/zlib-encode-stored-size slen))
+               ((d0 !u8-vec) (fill-u8 dst 0 64 170))
+               ((d1 !u8-vec) (gz/zlib-encode-stored-into src1 0 slen d0 wp))
+               ((m0 !i64-vec) (dirty-i64 meta 0 10 888))
+               ((m1 !i64-vec) (gz/zlib-validate-into d1 wp (fx+ wp sz) 0 m0))
+               (exp-adl (ref-adler32 src1 0 slen))
+               (ok (and (fx= (gz/gzip-meta-rc m1) (fx+ wp sz))
+                        (fx= (i64-vec-ref m1 1) 8)
+                        (fx= (i64-vec-ref m1 2) 7)
+                        (fx= (i64-vec-ref m1 3) 0)
+                        (fx= (i64-vec-ref m1 4) 0)
+                        (fx= (i64-vec-ref m1 5) (fx+ wp 2))
+                        (fx= (i64-vec-ref m1 6) (fx+ 5 slen))
+                        (fx= (i64-vec-ref m1 7) exp-adl)
+                        (fx= (i64-vec-ref m1 8) 0)
+                        (fx= (i64-vec-ref m1 9) 0)
+                        (all-u8-eq? d1 0 wp 170)
+                        (all-u8-eq? d1 (fx+ wp sz) 64 170))))
+          (if ok
+            (fuzz-zlib-enc-rt-loop (fx- rem 1) (rng-next s3) src1 d1 m1)
+            (values 6 s3)))))))
+
+;; Helper: build the 44-byte full-optional Gzip witness template (FEXTRA+FNAME+FCOMMENT+FHCRC).
+(def- mk-gzip-template () -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 48 0))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 31) 1 139) 2 8) 3 30))
+         ((b !u8-vec) (u8-vec-set (w-le16 (u8-vec-set b 9 255) 10 6) 12 65))
+         ((b !u8-vec) (u8-vec-set (w-le16 (u8-vec-set b 13 66) 14 2) 16 11))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 17 22) 18 97) 19 46) 20 116))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 21 120) 22 116) 24 111) 25 107))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 27 100) 28 52) 29 1) 30 2))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 32 253) 33 255) 34 104) 35 105))
+         ((b !u8-vec) (w-le32 (w-le32 b 36 3633523372) 40 2)))
+    b))
+
+;; Fuzz Suite 4a: decorrelated Gzip error mutations (-1..-5) + dirty reused meta[1..9] clear hygiene.
+(def- fuzz-gzip-mut-lo-loop ((rem i64) (s i64) (base &u8-vec) (work !u8-vec)
+                             (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (kind (rng-range s1 5))
+           ((w0 !u8-vec) (copy-u8 work 0 base 0 44))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777)))
+      (cond
+        ((fx= kind 0)
+         (let* ((fl (if (fx= (rng-range s2 2) 0) (fx- -1 (rng-range s3 16)) (fx+ 32 (rng-range s3 32))))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w0 0 44 fl 64 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-lo-loop (fx- rem 1) (rng-next s3) base w0 m1)
+             (values 7 s3))))
+        ((fx= kind 1)
+         (let* ((tr (fx= (rng-range s2 2) 0))
+                (idx (rng-range s3 2))
+                ((w1 !u8-vec) (if tr w0 (u8-vec-set w0 idx (fxxor (u8-vec-ref w0 idx) (fx+ 1 (rng-range s2 255))))))
+                (en (if tr (rng-range s3 18) 44))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 en 14 64 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-lo-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 8 s3))))
+        ((fx= kind 2)
+         (let* ((cm (let ((c (rng-byte s2))) (if (fx= c 8) 9 c)))
+                ((w1 !u8-vec) (u8-vec-set w0 2 cm))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 44 14 64 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-lo-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 9 s3))))
+        ((fx= kind 3)
+         (let* ((use-xfl (fx= (rng-range s2 2) 0))
+                (bad-xfl (let ((x (rng-byte s3))) (if (or (fx= x 0) (fx= x 2) (fx= x 4)) 1 x)))
+                (bad-flg (fxor 30 (fxshl (fx+ 1 (rng-range s3 7)) 5)))
+                ((w1 !u8-vec) (if use-xfl (u8-vec-set w0 8 bad-xfl) (u8-vec-set w0 3 bad-flg)))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 44 14 64 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-lo-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 10 s3))))
+        (t
+         (let* ((bad-sub (fx= (rng-range s2 2) 0))
+                ((w1 !u8-vec) (if bad-sub (w-le16 w0 14 (fx+ 3 (rng-range s3 20))) w0))
+                (me (if bad-sub 64 (rng-range s3 6)))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 44 14 me 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-lo-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 11 s3))))))))
+
+;; Fuzz Suite 4b: decorrelated Gzip error mutations (-6..-10) + dirty reused meta[1..9] clear hygiene.
+(def- fuzz-gzip-mut-hi-loop ((rem i64) (s i64) (base &u8-vec) (work !u8-vec)
+                             (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (kind (rng-range s1 5))
+           ((w0 !u8-vec) (copy-u8 work 0 base 0 44))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777)))
+      (cond
+        ((fx= kind 0)
+         (let* ((subm (rng-range s2 5))
+                (b (cond ((fx= subm 0) (fx+ 1 (rng-range s3 31)))
+                         ((fx= subm 1) 47)
+                         ((fx= subm 2) 92)
+                         ((fx= subm 3) 58)
+                         (t (fx+ 128 (rng-range s3 32)))))
+                ((w1 !u8-vec) (u8-vec-set w0 (fx+ 18 (rng-range s3 5)) b))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 44 14 64 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-hi-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 12 s3))))
+        ((fx= kind 1)
+         (let* (((w1 !u8-vec) (u8-vec-set (u8-vec-set w0 3 16) 10 65))
+                ((w2 !u8-vec) (u8-vec-set (u8-vec-set w1 11 66) 12 0))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w2 0 44 0 64 (rng-range s2 2) 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-hi-loop (fx- rem 1) (rng-next s3) base w2 m1)
+             (values 13 s3))))
+        ((fx= kind 2)
+         (let* ((subm (rng-range s2 3))
+                (idx (cond ((fx= subm 0) (fx+ 27 (rng-range s3 2)))
+                           ((fx= subm 1) (fx+ 36 (rng-range s3 4)))
+                           (t (fx+ 40 (rng-range s3 4)))))
+                ((w1 !u8-vec) (u8-vec-set w0 idx (fxxor (u8-vec-ref w0 idx) (fxshl 1 (rng-range s3 8)))))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 44 14 64 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-hi-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 14 s3))))
+        ((fx= kind 3)
+         (let* ((subm (rng-range s2 3))
+                ((w1 !u8-vec)
+                 (cond
+                   ((fx= subm 0) (u8-vec-set w0 29 (fxor 6 (rng-range s3 2))))
+                   ((fx= subm 1) (u8-vec-set w0 32 (fxxor (u8-vec-ref w0 32) (fx+ 1 (rng-range s3 255)))))
+                   (t (u8-vec-set w0 44 (rng-byte s3)))))
+                (en (if (fx= subm 2) (fx+ 45 (rng-range s3 4)) 44))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 en 14 64 64 1024 100 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-hi-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 15 s3))))
+        (t
+         (let* ((isize (fx+ 701 (rng-range s2 10000)))
+                ((w1 !u8-vec) (w-le32 (u8-vec-set w0 29 3) 40 isize))
+                (mi (if (fx= (rng-range s3 2) 0) 700 100000))
+                (mr (if (fx= mi 700) 10000 100))
+                ((m1 !i64-vec) (gz/gzip-validate-single-into w1 0 44 14 64 64 mi mr m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-gzip-mut-hi-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 16 s3))))))))
+
+;; Fuzz Suite 4 wrapper: runs 50/50 split of Gzip -1..-5 and -6..-10 mutation loops.
+(def- fuzz-gzip-mut-loop ((rem i64) (s i64) (base &u8-vec)) -> (values i64 i64)
+  (let* ((half (fx/ rem 2))
+         (rest (fx- rem half)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-gzip-mut-lo-loop half s base (u8-vec-make 56 0) (gz/gzip-meta-new))
+      (if (not (fx= e1 0))
+        (values e1 s1)
+        (fuzz-gzip-mut-hi-loop rest s1 base (u8-vec-make 56 0) (gz/gzip-meta-new))))))
+
+;; Helper: build the 17-byte FDICT=1 Zlib witness template.
+(def- mk-zlib-fdict-template () -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 24 0))
+         ((b !u8-vec) (w-be32 (u8-vec-set (u8-vec-set b 0 120) 1 32) 2 305419896))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 6 1) 7 2) 9 253) 10 255))
+         ((b !u8-vec) (w-be32 (u8-vec-set (u8-vec-set b 11 104) 12 105) 13 20644050)))
+    b))
+
+;; Fuzz Suite 5: decorrelated Zlib error mutations (-1..-4, -9, -11) + FDICT policy + meta hygiene.
+(def- fuzz-zlib-mut-loop ((rem i64) (s i64) (base &u8-vec) (work !u8-vec)
+                          (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (kind (rng-range s1 7))
+           ((w0 !u8-vec) (copy-u8 work 0 base 0 17))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 666)))
+      (cond
+        ((fx= kind 0)
+         ;; -1 bad flags + gzip-flags-valid? differential
+         (let* ((fl (if (fx= (rng-range s2 2) 0) (fx- -1 (rng-range s3 16)) (fx+ 32 (rng-range s3 32))))
+                ((m1 !i64-vec) (gz/zlib-validate-into w0 0 17 fl m0)))
+           (if (and (not (gz/gzip-flags-valid? fl)) (fx= (gz/gzip-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-zlib-mut-loop (fx- rem 1) (rng-next s3) base w0 m1)
+             (values 17 s3))))
+        ((fx= kind 1)
+         ;; -2 truncated (< 8 or < 12 with FDICT=1 & flags=16)
+         (let* ((en (rng-range s2 12))
+                ((m1 !i64-vec) (gz/zlib-validate-into w0 0 en 16 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-zlib-mut-loop (fx- rem 1) (rng-next s3) base w0 m1)
+             (values 18 s3))))
+        ((fx= kind 2)
+         ;; -3 bad CM != 8 or CINFO > 7
+         (let* ((cmf (if (fx= (rng-range s2 2) 0)
+                       (fxor (fxshl (rng-range s3 8) 4) (let ((c (rng-range s2 16))) (if (fx= c 8) 9 c)))
+                       (fxor (fxshl (fx+ 8 (rng-range s3 8)) 4) 8)))
+                ((w1 !u8-vec) (u8-vec-set w0 0 cmf))
+                ((m1 !i64-vec) (gz/zlib-validate-into w1 0 17 16 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-zlib-mut-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 19 s3))))
+        ((fx= kind 3)
+         ;; -4 bad FCHECK mod 31
+         (let* ((flg (let ((f (rng-byte s2))) (if (fx= (fxmod (fx+ 30720 f) 31) 0) (fxand (fx+ f 1) 255) f)))
+                ((w1 !u8-vec) (u8-vec-set w0 1 flg))
+                ((m1 !i64-vec) (gz/zlib-validate-into w1 0 17 16 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-zlib-mut-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 20 s3))))
+        ((fx= kind 4)
+         ;; -11 FDICT rejected without FLAG-ALLOW-FDICT, accepted with FLAG-ALLOW-FDICT
+         (let* ((fl-no (fxand (rng-range s2 16) 15))
+                (fl-ok (fxor fl-no 16))
+                (dictid (rng-mix s3))
+                ((w1 !u8-vec) (w-be32 w0 2 dictid))
+                ((m1 !i64-vec) (gz/zlib-validate-into w1 0 17 fl-no m0))
+                (r-no (gz/gzip-meta-rc m1))
+                (c-no (all-i64-eq? m1 1 10 -1))
+                ((m2 !i64-vec) (gz/zlib-validate-into w1 0 17 fl-ok m1)))
+           (if (and (fx= r-no -11) c-no (fx= (gz/gzip-meta-rc m2) 17)
+                    (fx= (i64-vec-ref m2 8) dictid) (gz/zlib-valid? w1 0 17 fl-ok))
+             (fuzz-zlib-mut-loop (fx- rem 1) (rng-next s3) base w1 m2)
+             (values 21 s3))))
+        ((fx= kind 5)
+         ;; -9 bad BTYPE=3 or bad stored NLEN
+         (let* ((btype (fx= (rng-range s2 2) 0))
+                ((w1 !u8-vec)
+                 (if btype
+                   (u8-vec-set w0 6 (fxor 6 (rng-range s3 2)))
+                   (u8-vec-set w0 9 (fxxor (u8-vec-ref w0 9) (fx+ 1 (rng-range s3 255))))))
+                ((m1 !i64-vec) (gz/zlib-validate-into w1 0 17 16 m0)))
+           (if (and (fx= (gz/gzip-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+             (fuzz-zlib-mut-loop (fx- rem 1) (rng-next s3) base w1 m1)
+             (values 22 s3))))
+        (t
+         ;; Trailing bytes after stored Zlib: -9 without FLAG-ALLOW-TRAILING, 17 with FLAG-ALLOW-TRAILING
+         (let* ((en (fx+ 18 (rng-range s2 5)))
+                ((w1 !u8-vec) (u8-vec-set w0 17 (rng-byte s3)))
+                ((m1 !i64-vec) (gz/zlib-validate-into w1 0 en 16 m0))
+                (r0 (gz/gzip-meta-rc m1))
+                ((m2 !i64-vec) (gz/zlib-validate-into w1 0 en 17 m1)))
+           (if (and (fx= r0 -9) (fx= (gz/gzip-meta-rc m2) 17))
+             (fuzz-zlib-mut-loop (fx- rem 1) (rng-next s3) base w1 m2)
+             (values 23 s3))))))))
+
+;; Run all 5 decorrelated fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4)))
+         (gz-base (mk-gzip-template))
+         (zl-base (mk-zlib-fdict-template)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-checksums-loop per 2463534242 (u8-vec-make 40 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] gzip fuzz suite 1 (checksums) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64))
+          (fuzz-gzip-enc-rt-loop per s1 (u8-vec-make 32 0) (u8-vec-make 16 0) (u8-vec-make 80 170) (gz/gzip-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] gzip fuzz suite 2 (gzip-enc-rt) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64))
+              (fuzz-zlib-enc-rt-loop per s2 (u8-vec-make 32 0) (u8-vec-make 64 170) (gz/gzip-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] gzip fuzz suite 3 (zlib-enc-rt) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64))
+                  (fuzz-gzip-mut-loop per s3 gz-base)
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] gzip fuzz suite 4 (gzip-mut) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64))
+                      (fuzz-zlib-mut-loop rem-last s4 zl-base (u8-vec-make 24 0) (gz/gzip-meta-new))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] gzip fuzz suite 5 (zlib-mut) violation code=" (str e5))) 1)
+                        (progn
+                          (print (cat "[PASS] gzip/zlib decorrelated fuzzer: " (str total-iters)
+                                      " iterations, 0 violations (seed_out=" (str s5) ")"))
+                          0)))))))))))))
+
+;; ============================================================================
+;; 3. 104 Strictly Non-Equivalent Real-Production Mutants (All 24 Public Theorems)
+;; ============================================================================
+
+;; Catalog A: Flags, Bounds, Meta Hygiene & Header/Single Args+Magic (20 mutants: G01..G20).
+(def- gzip-mutants-a () -> (list (list str))
+  (list
+    (list "G01_flags_allow_neg1" "gzip_checked.aln" "gzip_flags_bounds_and_word_ranges_universal"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags -1) (<= flags 31))")
+    (list "G02_flags_allow_32" "gzip_checked.aln" "gzip_flags_bounds_and_word_ranges_universal"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags 0) (<= flags 32))")
+    (list "G03_check_bounds_pos_neg1" "gzip_checked.aln" "gzip_flags_bounds_and_word_ranges_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+          "(and (>= n 0) (>= pos -1) (<= pos end) (<= end n))")
+    (list "G04_check_bounds_end_over_n" "gzip_checked.aln" "gzip_flags_bounds_and_word_ranges_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end (+ n 1)))")
+    (list "G05_check_span_pos_neg1" "gzip_checked.aln" "gzip_flags_bounds_and_word_ranges_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
+          "(and (>= n 0) (>= pos -1) (<= pos n) (>= k 0) (<= k (- n pos)))")
+    (list "G06_check_span_k_over" "gzip_checked.aln" "gzip_flags_bounds_and_word_ranges_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
+          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (+ (- n pos) 1)))")
+    (list "G07_meta_new_len_9" "gzip_checked.aln" "gzip_meta_undersized_and_reuse_hygiene_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 9 -1)")
+    (list "G08_meta_new_init_0" "gzip_checked.aln" "gzip_meta_undersized_and_reuse_hygiene_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 10 0)")
+    (list "G09_meta_rc_short_ret_0" "gzip_checked.aln" "gzip_meta_undersized_and_reuse_hygiene_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (list "G10_meta_rc_short_thresh_9" "gzip_checked.aln" "gzip_meta_undersized_and_reuse_hygiene_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
+    (list "G11_meta_fail_stale_slot1" "gzip_checked.aln" "gzip_meta_undersized_and_reuse_hygiene_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (list "G12_meta_fail_stale_slot9" "gzip_checked.aln" "gzip_meta_undersized_and_reuse_hygiene_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")
+    (list "G13_hdr_max_extra_neg1" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "(< max-extra 0) (< max-str 0))\n       (meta-fail meta -1))"
+          "(< max-extra -1) (< max-str 0))\n       (meta-fail meta -1))")
+    (list "G14_hdr_max_str_neg1" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "(< max-extra 0) (< max-str 0))\n       (meta-fail meta -1))"
+          "(< max-extra 0) (< max-str -1))\n       (meta-fail meta -1))")
+    (list "G15_hdr_trunc_lt_9" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "((< (- end pos) 10) (meta-fail meta -2))"
+          "((< (- end pos) 9) (meta-fail meta -2))")
+    (list "G16_single_max_isize_neg1" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "(< max-extra 0) (< max-str 0) (< max-isize 0) (< max-ratio 0))"
+          "(< max-extra 0) (< max-str 0) (< max-isize -1) (< max-ratio 0))")
+    (list "G17_single_max_ratio_neg1" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "(< max-extra 0) (< max-str 0) (< max-isize 0) (< max-ratio 0))"
+          "(< max-extra 0) (< max-str 0) (< max-isize 0) (< max-ratio -1))")
+    (list "G18_single_trunc_lt_17" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "((< (- end pos) 18) (meta-fail meta -2))"
+          "((< (- end pos) 17) (meta-fail meta -2))")
+    (list "G19_magic_id1_corrupt" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "((or (not (= id1 31)) (not (= id2 139))) (meta-fail meta -2))"
+          "((or (not (= id1 30)) (not (= id2 139))) (meta-fail meta -2))")
+    (list "G20_magic_id2_corrupt" "gzip_checked.aln" "gzip_header_and_single_invalid_args_and_magic_universal"
+          "((or (not (= id1 31)) (not (= id2 139))) (meta-fail meta -2))"
+          "((or (not (= id1 31)) (not (= id2 138))) (meta-fail meta -2))")))
+
+;; Catalog B: CM/FLG/XFL, FEXTRA, FNAME, FCOMMENT & FHCRC/CRC32 (28 mutants: G21..G48).
+(def- gzip-mutants-b () -> (list (list str))
+  (list
+    (list "G21_cm_allow_9" "gzip_checked.aln" "gzip_cm_reserved_flg_and_strict_xfl_universal"
+          "((not (= cm 8)) (meta-fail meta -3))"
+          "((not (or (= cm 8) (= cm 9))) (meta-fail meta -3))")
+    (list "G22_cm_err_neg2" "gzip_checked.aln" "gzip_cm_reserved_flg_and_strict_xfl_universal"
+          "((not (= cm 8)) (meta-fail meta -3))"
+          "((not (= cm 8)) (meta-fail meta -2))")
+    (list "G23_flg_reserved_mask_192" "gzip_checked.aln" "gzip_cm_reserved_flg_and_strict_xfl_universal"
+          "((not (= (fxand flg 224) 0)) (meta-fail meta -4))"
+          "((not (= (fxand flg 192) 0)) (meta-fail meta -4))")
+    (list "G24_flg_reserved_err_neg3" "gzip_checked.aln" "gzip_cm_reserved_flg_and_strict_xfl_universal"
+          "((not (= (fxand flg 224) 0)) (meta-fail meta -4))"
+          "((not (= (fxand flg 224) 0)) (meta-fail meta -3))")
+    (list "G25_strict_xfl_allow_1" "gzip_checked.aln" "gzip_cm_reserved_flg_and_strict_xfl_universal"
+          "(not (or (= xfl 0) (= xfl 2) (= xfl 4)))"
+          "(not (or (= xfl 0) (= xfl 1) (= xfl 2) (= xfl 4)))")
+    (list "G26_strict_xfl_ignore_flag2" "gzip_checked.aln" "gzip_cm_reserved_flg_and_strict_xfl_universal"
+          "((and (flag-set? flags 2) (not (or (= xfl 0) (= xfl 2) (= xfl 4)))) (meta-fail meta -4))"
+          "((and nil (not (or (= xfl 0) (= xfl 2) (= xfl 4)))) (meta-fail meta -4))")
+    (list "G27_fextra_skip_shift" "gzip_checked.aln" "gzip_fextra_xlen_cap_and_subfield_tlv_universal"
+          "((= (fxand flg 4) 0) p)"
+          "((= (fxand flg 4) 0) (+ p 1))")
+    (list "G28_fextra_trunc_xlen_err_neg6" "gzip_checked.aln" "gzip_fextra_xlen_cap_and_subfield_tlv_universal"
+          "((< (- end p) 2) -5)"
+          "((< (- end p) 2) -6)")
+    (list "G29_fextra_xlen_cap_off_by_one" "gzip_checked.aln" "gzip_fextra_xlen_cap_and_subfield_tlv_universal"
+          "((> xlen max-extra) -5)"
+          "((> xlen (+ max-extra 1)) -5)")
+    (list "G30_fextra_xlen_over_body_err_neg4" "gzip_checked.aln" "gzip_fextra_xlen_cap_and_subfield_tlv_universal"
+          "((> xlen (- end body)) -5)"
+          "((> xlen (- end body)) -4)")
+    (list "G31_fextra_subfields_err_neg6" "gzip_checked.aln" "gzip_fextra_xlen_cap_and_subfield_tlv_universal"
+          "((< (- extra-end cur) 4) -5)"
+          "((< (- extra-end cur) 4) -6)")
+    (list "G32_fextra_subfields_slen_err_neg6" "gzip_checked.aln" "gzip_fextra_xlen_cap_and_subfield_tlv_universal"
+          "(if (> slen (- (- extra-end cur) 4))\n           -5"
+          "(if (> slen (- (- extra-end cur) 4))\n           -6")
+    (list "G33_fname_skip_shift" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "((= (fxand flg 8) 0) p)"
+          "((= (fxand flg 8) 0) (+ p 1))")
+    (list "G34_fname_empty_err_neg7" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "((>= p end) -6)"
+          "((>= p end) -7)")
+    (list "G35_fname_max_str_off_by_one" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "((>= flen max-str) -6)"
+          "((> flen max-str) -6)")
+    (list "G36_fname_allow_ctrl_31" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "((or (< b 32) (= b 127)) -6)"
+          "((or (< b 31) (= b 127)) -6)")
+    (list "G37_fname_allow_del_127" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "((or (< b 32) (= b 127)) -6)"
+          "((or (< b 32) (= b 128)) -6)")
+    (list "G38_fname_safe_allow_slash" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "(or (= b 47) (= b 92) (= b 58)"
+          "(or (= b 92) (= b 58)")
+    (list "G39_fname_safe_allow_dotdot" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "(and (= b 46) (= prev 46))"
+          "nil")
+    (list "G40_fcomment_skip_shift" "gzip_checked.aln" "gzip_fcomment_missing_nul_and_cap_universal"
+          "((= (fxand flg 16) 0) p)"
+          "((= (fxand flg 16) 0) (+ p 1))")
+    (list "G41_fcomment_empty_err_neg6" "gzip_checked.aln" "gzip_fcomment_missing_nul_and_cap_universal"
+          "((>= p end) -7)"
+          "((>= p end) -6)")
+    (list "G42_fcomment_missing_nul_err_neg6" "gzip_checked.aln" "gzip_fcomment_missing_nul_and_cap_universal"
+          "((>= cur end) -7)"
+          "((>= cur end) -6)")
+    (list "G43_fcomment_max_str_off_by_one" "gzip_checked.aln" "gzip_fcomment_missing_nul_and_cap_universal"
+          "((>= clen max-str) -7)"
+          "((> clen max-str) -7)")
+    (list "G44_fhcrc_skip_shift" "gzip_checked.aln" "gzip_fhcrc_trunc_mismatch_and_crc32_step_universal"
+          "((= (fxand flg 2) 0) p)"
+          "((= (fxand flg 2) 0) (+ p 1))")
+    (list "G45_fhcrc_trunc_err_neg7" "gzip_checked.aln" "gzip_fhcrc_trunc_mismatch_and_crc32_step_universal"
+          "((< (- end p) 2) -8)"
+          "((< (- end p) 2) -7)")
+    (list "G46_fhcrc_mismatch_err_neg7" "gzip_checked.aln" "gzip_fhcrc_trunc_mismatch_and_crc32_step_universal"
+          "(if (= want got) (+ p 2) -8)"
+          "(if (= want got) (+ p 2) -7)")
+    (list "G47_fhcrc_mask_32767" "gzip_checked.aln" "gzip_fhcrc_trunc_mismatch_and_crc32_step_universal"
+          "(want (fxand (gzip-crc32 buf pos (- p pos)) 65535))"
+          "(want (fxand (gzip-crc32 buf pos (- p pos)) 32767))")
+    (list "G48_crc32_oob_ret_0" "gzip_checked.aln" "gzip_fhcrc_trunc_mismatch_and_crc32_step_universal"
+          "(def gzip-crc32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64\n    (if (not (check-span (u8-vec-len buf) pos clen))\n      -1"
+          "(def gzip-crc32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64\n    (if (not (check-span (u8-vec-len buf) pos clen))\n      0")))
+
+;; Catalog C: DEFLATE Framing, Bomb Ratio, Zlib Validator & Adler-32 (26 mutants: G49..G74).
+(def- gzip-mutants-c () -> (list (list str))
+  (list
+    (list "G49_deflate_avail_lt3" "gzip_checked.aln" "gzip_deflate_framing_short_btype3_stored_and_trailing_universal"
+          "(if (< avail 2)\n      -9"
+          "(if (< avail 3)\n      -9")
+    (list "G50_deflate_allow_btype3" "gzip_checked.aln" "gzip_deflate_framing_short_btype3_stored_and_trailing_universal"
+          "((= btype 6) -9)"
+          "((= btype 6) -1)")
+    (list "G51_deflate_stored_avail_lt6" "gzip_checked.aln" "gzip_deflate_framing_short_btype3_stored_and_trailing_universal"
+          "((< (- limit cur) 5) -9)"
+          "((< (- limit cur) 6) -9)")
+    (list "G52_deflate_stored_nlen_65534" "gzip_checked.aln" "gzip_deflate_framing_short_btype3_stored_and_trailing_universal"
+          "(not (= (+ slen snlen) 65535))"
+          "(not (= (+ slen snlen) 65534))")
+    (list "G53_deflate_stored_over_allow" "gzip_checked.aln" "gzip_deflate_framing_short_btype3_stored_and_trailing_universal"
+          "(if (or (not (= (+ slen snlen) 65535)) (> next-cur limit))\n               -9"
+          "(if (or (not (= (+ slen snlen) 65535)) (> next-cur (+ limit 1)))\n               -9")
+    (list "G54_deflate_trailing_allow_default" "gzip_checked.aln" "gzip_deflate_framing_short_btype3_stored_and_trailing_universal"
+          "(if (and (< nxt limit) (not allow-trail)) -9 (- nxt hdr-end))"
+          "(if (and (< nxt limit) nil) -9 (- nxt hdr-end))")
+    (list "G55_ratio_drop_rem_check" "gzip_checked.aln" "gzip_decompression_bomb_ratio_overflow_safe_universal"
+          "(or (> q max-ratio) (and (= q max-ratio) (> r 0)))"
+          "(> q max-ratio)")
+    (list "G56_ratio_strict_eq_reject" "gzip_checked.aln" "gzip_decompression_bomb_ratio_overflow_safe_universal"
+          "(or (> q max-ratio) (and (= q max-ratio) (> r 0)))"
+          "(>= q max-ratio)")
+    (list "G57_stored_gzip_trailer_skip" "gzip_checked.aln" "gzip_validate_single_success_and_error_propagation_universal"
+          "((and (> res 0) (not (verify-stored-gzip-trailer buf hdr-end dlen crc isize)))\n                        (meta-fail m1 -8))"
+          "((and nil (not (verify-stored-gzip-trailer buf hdr-end dlen crc isize)))\n                        (meta-fail m1 -8))")
+    (list "G58_zlib_bad_args_err_neg2" "gzip_checked.aln" "zlib_invalid_args_trunc_cm_cinfo_universal"
+          "(not (gzip-flags-valid? flags)))\n       (meta-fail meta -1))"
+          "(not (gzip-flags-valid? flags)))\n       (meta-fail meta -2))")
+    (list "G59_zlib_trunc_lt_7" "gzip_checked.aln" "zlib_invalid_args_trunc_cm_cinfo_universal"
+          "((< (- end pos) 8) (meta-fail meta -2))"
+          "((< (- end pos) 7) (meta-fail meta -2))")
+    (list "G60_zlib_cm_allow_9" "gzip_checked.aln" "zlib_invalid_args_trunc_cm_cinfo_universal"
+          "((or (not (= cm 8)) (> cinfo 7)) (meta-fail meta -3))"
+          "((or (not (or (= cm 8) (= cm 9))) (> cinfo 7)) (meta-fail meta -3))")
+    (list "G61_zlib_cinfo_allow_8" "gzip_checked.aln" "zlib_invalid_args_trunc_cm_cinfo_universal"
+          "((or (not (= cm 8)) (> cinfo 7)) (meta-fail meta -3))"
+          "((or (not (= cm 8)) (> cinfo 8)) (meta-fail meta -3))")
+    (list "G62_zlib_cm_err_neg4" "gzip_checked.aln" "zlib_invalid_args_trunc_cm_cinfo_universal"
+          "((or (not (= cm 8)) (> cinfo 7)) (meta-fail meta -3))"
+          "((or (not (= cm 8)) (> cinfo 7)) (meta-fail meta -4))")
+    (list "G63_zlib_fcheck_mod30" "gzip_checked.aln" "zlib_fcheck_mod31_and_fdict_policy_universal"
+          "((not (= (mod (+ (* cmf 256) flg) 31) 0)) (meta-fail meta -4))"
+          "((not (= (mod (+ (* cmf 256) flg) 30) 0)) (meta-fail meta -4))")
+    (list "G64_zlib_fcheck_err_neg3" "gzip_checked.aln" "zlib_fcheck_mod31_and_fdict_policy_universal"
+          "((not (= (mod (+ (* cmf 256) flg) 31) 0)) (meta-fail meta -4))"
+          "((not (= (mod (+ (* cmf 256) flg) 31) 0)) (meta-fail meta -3))")
+    (list "G65_zlib_fdict_allow_default" "gzip_checked.aln" "zlib_fcheck_mod31_and_fdict_policy_universal"
+          "((and (= fdict 1) (not (flag-set? flags 16))) (meta-fail meta -11))"
+          "((and (= fdict 1) nil) (meta-fail meta -11))")
+    (list "G66_zlib_fdict_trunc_lt11" "gzip_checked.aln" "zlib_fcheck_mod31_and_fdict_policy_universal"
+          "((and (= fdict 1) (< (- end pos) 12)) (meta-fail meta -2))"
+          "((and (= fdict 1) (< (- end pos) 11)) (meta-fail meta -2))")
+    (list "G67_zlib_fdict_hdr_end_5" "gzip_checked.aln" "zlib_deflate_failure_and_success_slots_universal"
+          "(hdr-end (+ pos (if (= fdict 1) 6 2)))"
+          "(hdr-end (+ pos (if (= fdict 1) 5 2)))")
+    (list "G68_zlib_dlen_fail_err_neg1" "gzip_checked.aln" "zlib_deflate_failure_and_success_slots_universal"
+          "(if (< res 0)\n                (meta-fail meta res)"
+          "(if (< res 0)\n                (meta-fail meta -1)")
+    (list "G69_zlib_member_end_plus3" "gzip_checked.aln" "zlib_deflate_failure_and_success_slots_universal"
+          "(member-end (+ trailer-pos 4))"
+          "(member-end (+ trailer-pos 3))")
+    (list "G70_zlib_meta_slot9_nonzero" "gzip_checked.aln" "zlib_deflate_failure_and_success_slots_universal"
+          "(meta-write meta member-end cm cinfo flevel fdict\n                                hdr-end dlen adler dictid 0)"
+          "(meta-write meta member-end cm cinfo flevel fdict\n                                hdr-end dlen adler dictid 1)")
+    (list "G71_adler_oob_ret_0" "gzip_checked.aln" "zlib_adler32_step_and_empty_universal"
+          "(def zlib-adler32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64\n    (if (not (check-span (u8-vec-len buf) pos clen))\n      -1"
+          "(def zlib-adler32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64\n    (if (not (check-span (u8-vec-len buf) pos clen))\n      0")
+    (list "G72_adler_init_s1_0" "gzip_checked.aln" "zlib_adler32_step_and_empty_universal"
+          "(adler32-loop buf pos (+ pos clen) 1 0 clen)"
+          "(adler32-loop buf pos (+ pos clen) 0 0 clen)")
+    (list "G73_adler_mod_65520" "gzip_checked.aln" "zlib_adler32_step_and_empty_universal"
+          "(ns1 (if (>= a1 65521) (- a1 65521) a1))"
+          "(ns1 (if (>= a1 65520) (- a1 65520) a1))")
+    (list "G74_adler_mod_s2_65520" "gzip_checked.aln" "zlib_adler32_step_and_empty_universal"
+          "(ns2 (if (>= a2 65521) (- a2 65521) a2))"
+          "(ns2 (if (>= a2 65520) (- a2 65520) a2))")))
+
+;; Catalog D: Wrappers, Encoders, Propagation & End-to-End Witnesses (26 mutants: G75..G100).
+(def- gzip-mutants-d () -> (list (list str))
+  (list
+    (list "G75_gzip_valid_p_allow_neg1" "gzip_checked.aln" "gzip_and_zlib_valid_iff_positive_rc_universal"
+          "(> (gzip-validate-single buf pos end flags max-extra max-str max-isize max-ratio) 0)"
+          "(> (gzip-validate-single buf pos end flags max-extra max-str max-isize max-ratio) -2)")
+    (list "G76_zlib_valid_p_allow_neg1" "gzip_checked.aln" "gzip_and_zlib_valid_iff_positive_rc_universal"
+          "(> (zlib-validate buf pos end flags) 0)"
+          "(> (zlib-validate buf pos end flags) -2)")
+    (list "G77_gz_enc_size_allow_65536" "gzip_checked.aln" "gzip_encode_stored_size_and_check_bounds_universal"
+          "(< src-len 0) (> src-len 65535) (< fname-len 0) (> fname-len 65535)"
+          "(< src-len 0) (> src-len 65536) (< fname-len 0) (> fname-len 65535)")
+    (list "G78_gz_enc_size_base_22" "gzip_checked.aln" "gzip_encode_stored_size_and_check_bounds_universal"
+          "(+ (+ (+ 23 src-len) (if (> fname-len 0) (+ fname-len 1) 0))"
+          "(+ (+ (+ 22 src-len) (if (> fname-len 0) (+ fname-len 1) 0))")
+    (list "G79_gz_enc_size_hcrc_1" "gzip_checked.aln" "gzip_encode_stored_size_and_check_bounds_universal"
+          "(+ (+ (+ 23 src-len) (if (> fname-len 0) (+ fname-len 1) 0))\n         (if with-hcrc 2 0))"
+          "(+ (+ (+ 23 src-len) (if (> fname-len 0) (+ fname-len 1) 0))\n         (if with-hcrc 1 0))")
+    (list "G80_gz_enc_check_wp_neg1" "gzip_checked.aln" "gzip_encode_stored_size_and_check_bounds_universal"
+          "((or (< dst-len 0) (< wp 0) (> wp dst-len) (< (- dst-len wp) sz)) -1)"
+          "((or (< dst-len 0) (< wp -1) (> wp dst-len) (< (- dst-len wp) sz)) -1)")
+    (list "G81_gz_enc_check_bad_fname_err_neg1" "gzip_checked.aln" "gzip_encode_stored_size_and_check_bounds_universal"
+          "((and (> fname-len 0) (not (fname-bytes-ok? fname fname-off 0 fname-len fname-len))) -6)"
+          "((and (> fname-len 0) (not (fname-bytes-ok? fname fname-off 0 fname-len fname-len))) -1)")
+    (list "G82_gz_enc_into_touch_dst_on_err" "gzip_checked.aln" "gzip_encode_stored_into_error_leaves_dst_untouched_universal"
+          "(if (or (not (check-span (u8-vec-len src) src-off src-len))\n            (< (gzip-encode-stored-check src-len fname fname-off fname-len with-hcrc (u8-vec-len dst) wp) 0))\n      dst"
+          "(if (or (not (check-span (u8-vec-len src) src-off src-len))\n            (< (gzip-encode-stored-check src-len fname fname-off fname-len with-hcrc (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
+    (list "G83_zl_enc_size_allow_65536" "gzip_checked.aln" "zlib_encode_stored_size_check_and_error_untouched_universal"
+          "(if (or (< src-len 0) (> src-len 65535)) -1 (+ 11 src-len))"
+          "(if (or (< src-len 0) (> src-len 65536)) -1 (+ 11 src-len))")
+    (list "G84_zl_enc_size_base_10" "gzip_checked.aln" "zlib_encode_stored_size_check_and_error_untouched_universal"
+          "(if (or (< src-len 0) (> src-len 65535)) -1 (+ 11 src-len))"
+          "(if (or (< src-len 0) (> src-len 65535)) -1 (+ 10 src-len))")
+    (list "G85_zl_enc_check_wp_neg1" "gzip_checked.aln" "zlib_encode_stored_size_check_and_error_untouched_universal"
+          "(if (or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len) (< (- dst-len wp) sz)) -1 sz)"
+          "(if (or (< sz 0) (< dst-len 0) (< wp -1) (> wp dst-len) (< (- dst-len wp) sz)) -1 sz)")
+    (list "G86_zl_enc_into_touch_dst_on_err" "gzip_checked.aln" "zlib_encode_stored_size_check_and_error_untouched_universal"
+          "(if (or (not (check-span (u8-vec-len src) src-off src-len))\n            (< (zlib-encode-stored-check src-len (u8-vec-len dst) wp) 0))\n      dst"
+          "(if (or (not (check-span (u8-vec-len src) src-off src-len))\n            (< (zlib-encode-stored-check src-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
+    (list "G87_hdr_fname_len_drop_nul_sub" "gzip_checked.aln" "witness_gzip_all_optional_fields_valid"
+          "(fname-len (if (= (fxand flg 8) 0) 0 (- (- p2 p1) 1)))"
+          "(fname-len (if (= (fxand flg 8) 0) 0 (- p2 p1)))")
+    (list "G88_hdr_meta_write_os_zero" "gzip_checked.aln" "witness_gzip_all_optional_fields_valid"
+          "(meta-write meta p4 flg mtime xfl os p4 0 0 0 fname-len)"
+          "(meta-write meta p4 flg mtime xfl 0 p4 0 0 0 fname-len)")
+    (list "G89_hdr_p1_err_neg1" "gzip_checked.aln" "gzip_header_optional_propagation_and_slots_universal"
+          "(if (< p1 0)\n             (meta-fail meta p1)"
+          "(if (< p1 0)\n             (meta-fail meta -1)")
+    (list "G90_single_avail_err_neg8" "gzip_checked.aln" "gzip_validate_single_success_and_error_propagation_universal"
+          "(if (< avail 2)\n               (meta-fail m1 -9)"
+          "(if (< avail 2)\n               (meta-fail m1 -8)")
+    (list "G91_single_dlen_err_neg1" "gzip_checked.aln" "gzip_validate_single_success_and_error_propagation_universal"
+          "(if (< res 0)\n                   (meta-fail m1 res)"
+          "(if (< res 0)\n                   (meta-fail m1 -1)")
+    (list "G92_single_bomb_err_neg9" "gzip_checked.aln" "gzip_validate_single_success_and_error_propagation_universal"
+          "((or (> isize max-isize) (ratio-exceeded? isize dlen max-ratio))\n                        (meta-fail m1 -10))"
+          "((or (> isize max-isize) (ratio-exceeded? isize dlen max-ratio))\n                        (meta-fail m1 -9))")
+    (list "G93_single_member_end_plus7" "gzip_checked.aln" "gzip_validate_single_success_and_error_propagation_universal"
+          "(member-end (+ trailer-pos 8))"
+          "(member-end (+ trailer-pos 7))")
+    (list "G94_hdr_p2_err_neg1" "gzip_checked.aln" "gzip_header_optional_propagation_and_slots_universal"
+          "(if (< p2 0)\n                 (meta-fail meta p2)"
+          "(if (< p2 0)\n                 (meta-fail meta -1)")
+    (list "G95_hdr_p3_err_neg1" "gzip_checked.aln" "gzip_header_optional_propagation_and_slots_universal"
+          "(if (< p3 0)\n                     (meta-fail meta p3)"
+          "(if (< p3 0)\n                     (meta-fail meta -1)")
+    (list "G96_crc32_basis_m0_corrupt" "gzip_checked.aln" "witness_gzip_encode_stored_roundtrip"
+          "(m0 (fxand (fx- 0 (fxand x 1)) 1996959894))"
+          "(m0 (fxand (fx- 0 (fxand x 1)) 1996959895))")
+    (list "G97_gz_enc_fixed_hdr_os_0" "gzip_checked.aln" "witness_gzip_encode_stored_roundtrip"
+          "(+ wp 8) 0)\n      (+ wp 9) 255))"
+          "(+ wp 8) 0)\n      (+ wp 9) 0))")
+    (list "G98_gz_enc_stored_bfinal_0" "gzip_checked.aln" "witness_gzip_encode_stored_roundtrip"
+          "((d0 !u8-vec) (put-u8 dst p 1))"
+          "((d0 !u8-vec) (put-u8 dst p 0))")
+    (list "G99_zl_enc_cmf_121" "gzip_checked.aln" "witness_zlib_encode_stored_roundtrip"
+          "((d0 !u8-vec) (put-u8 (put-u8 dst wp 120) (+ wp 1) 1))"
+          "((d0 !u8-vec) (put-u8 (put-u8 dst wp 121) (+ wp 1) 1))")
+    (list "G100_zlib_dictid_zero" "gzip_checked.aln" "witness_zlib_fdict_allow_and_reject"
+          "(dictid (if (= fdict 1) (get-be32 buf (+ pos 2)) 0))"
+          "(dictid 0)")
+    (list "G101_fextra_allow_si2_zero" "gzip_checked.aln" "gzip_fextra_xlen_cap_and_subfield_tlv_universal"
+          "((= (get-u8 buf (+ cur 1)) 0) -5)"
+          "(nil -5)")
+    (list "G102_fname_safe_allow_colon" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "(or (= b 47) (= b 92) (= b 58)"
+          "(or (= b 47) (= b 92)")
+    (list "G103_fname_safe_allow_c1_ctrl" "gzip_checked.aln" "gzip_fname_control_nul_cap_and_traversal_universal"
+          "(and (>= b 128) (<= b 159))"
+          "nil")
+    (list "G104_stored_zlib_trailer_skip" "gzip_checked.aln" "zlib_deflate_failure_and_success_slots_universal"
+          "(if (and (> res 0) (not (verify-stored-zlib-trailer buf hdr-end dlen adler)))\n                    (meta-fail meta -8)"
+          "(if (and nil (not (verify-stored-zlib-trailer buf hdr-end dlen adler)))\n                    (meta-fail meta -8)")))
+
+;; Full mutant catalog: 104 strictly non-equivalent exported-API faults across lib/gzip_checked.aln.
+(def- gzip-mutants () -> (list (list str))
+  (append (gzip-mutants-a)
+          (append (gzip-mutants-b)
+                  (append (gzip-mutants-c) (gzip-mutants-d)))))
+
+(def- expected-mutant-count () -> i64 104)
+
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (dup (find-dup-id ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] gzip mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] gzip mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] gzip mutants: target theorem not public in proof file: " miss)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "GZIP_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean + unmutated GzipCheckedExtracted.olean and verify GzipCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "GzipCheckedExtracted.olean")
+                                  "bench/verify/gzip_checked/GzipCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated GzipCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/gzip_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "gzip_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "gzip_checked.aln"))
+           (expanded (sh/path-join mdir "GzipCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "GzipCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "GzipCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "GzipCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (gzip-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "gzip-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated GzipCheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/gzip_checked/gzip_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "GzipCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/gzip_checked/GzipCheckedProof.lean")
+              (ms (gzip-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] gzip mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] gzip mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] gzip mutants: missing GzipCheckedExtracted in gzip_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] gzip mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production gzip/zlib mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))

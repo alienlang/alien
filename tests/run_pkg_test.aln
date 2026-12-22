@@ -89,7 +89,9 @@
 ;;;         the round-54 frame/member join checks (tests/compression_r54_regress_test.aln, every mode and AArch64),
 ;;;         the 4 MiB tiny-member gzip gate (ALLOC_BYTES <= 3.2 GB, was 4.7 GB: no per-member table rebuild), and
 ;;;         the ALIEN_MAX_HEAP=50000000 OOM regression gates (zm_t6_r6, atk1, Z_SYNC_FLUSH, 15.9M bad-magic, 1B+17M FCOMMENT,
-;;;         zm_24_32, zm_48_64, j8_r3, n226, n748_corrupt, 300k+16.25M stored tail, gz_grow_16m, and O(n) sticky-bit rescan).
+;;;         zm_24_32, zm_48_64, j8_r3, n226, n748_corrupt, 300k+16.25M stored tail, gz_grow_16m, O(n) sticky-bit rescan,
+;;;         and gzip_checked RFC 1952 Gzip + RFC 1950 Zlib anti-CVE conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback,
+;;;         AArch64, Wasm32 compact).
 ;;;   zstd/lz4 strict pure frame and block suites (including CLI fixtures and AArch64 under QEMU), plus scale/bomb gates,
 ;;;         the 4 MiB tiny-frame heap gates (zstd PEAK_LIVE <= 24 MiB, was 34 MB; lz4 <= 16 MiB, was 23 MB) and the
 ;;;         LZ4 frame placed past a 128 MiB skippable frame (32-bit input cursor).
@@ -1356,8 +1358,21 @@
             t3)
           t3)))))
 
+;; Section gzip_checked: RFC 1952 Gzip + RFC 1950 Zlib anti-CVE checked codec across -O1/-O2/GC64K,
+;; --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+(def run-gzip-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-modes repo-dir alien "gzip_checked --strict-types --caps none" "tests/gzip_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "GZIP_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "gzip_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/gzip_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "gzip_checked" "tests/gzip_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "gzip_checked" "tests/gzip_checked_test.aln")))
+
 ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
-;; real source, JSON and prose files, and the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms.
+;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
 (def run-deflate (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "deflate compiles with --caps none --strict-types -O2"
@@ -1411,7 +1426,8 @@
     (run-a64-cases repo-dir alien tmp-dir "compression_r54_gzip" "tests/compression_r54_regress_test.aln"
       (list "gzip-many") "COMPRESSION_R54_OK")
     (run-deflate-oom repo-dir alien tmp-dir)
-    (run-deflate-wasm32-1024p repo-dir alien tmp-dir)))
+    (run-deflate-wasm32-1024p repo-dir alien tmp-dir)
+    (run-gzip-checked repo-dir alien tmp-dir)))
 
 ;; Build one strict pure suite for AArch64 and run it under qemu-aarch64 when available.
 (def run-pure-a64 (repo-dir alien tmp-dir name file tally) (!io !fs-ro !exec)
@@ -9069,7 +9085,8 @@
          (t7 (if (or all-p (equal section "prop")) (run-prop repo-dir alien tmp-dir t6) t6))
          (t8 (if (or all-p (equal section "regex")) (run-regex repo-dir alien tmp-dir t7) t7))
          (t9 (if (or all-p (equal section "deflate")) (run-deflate repo-dir alien tmp-dir t8) t8))
-         (t10 (if (or all-p (equal section "crypto")) (run-crypto repo-dir alien tmp-dir t9) t9))
+         (t9g (if (equal section "gzip_checked") (run-gzip-checked repo-dir alien tmp-dir t9) t9))
+         (t10 (if (or all-p (equal section "crypto")) (run-crypto repo-dir alien tmp-dir t9g) t9g))
          (t11 (if (or all-p (equal section "wasm")) (run-wasm repo-dir alien tmp-dir t10) t10))
          (t12 (if (or all-p (equal section "archive")) (run-archive repo-dir alien tmp-dir t11) t11))
          (t13 (if (or all-p (equal section "sat")) (run-sat repo-dir alien tmp-dir t12) t12))
@@ -9602,7 +9619,7 @@
 
 ;; Valid CLI section names accepted by run_pkg_test.aln.
 (def valid-sections ()
-  (list "pv_solar" "rheo_poly" "cryst_xrd" "pelec_motor" "gnss_nav" "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "epi_pop" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "pv_solar" "rheo_poly" "cryst_xrd" "pelec_motor" "gnss_nav" "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "epi_pop" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "gzip_checked" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "quic" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
