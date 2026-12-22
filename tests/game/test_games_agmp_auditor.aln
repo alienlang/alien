@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/game/test_games_agmp_auditor.aln -- Pure-Alien AGMP v1/v2 livec auditor, ULEB/Wasm builder,
-;;; and 2,000-case differential oracle verifier driving tests/web/games_wasm_shim.mjs.
+;;; and 2,000-case differential oracle verifier driving tests/web/desktop_e2e_shim.mjs via games_wasm_ops_a.aln.
 
+(import games_wasm_ops_a :as ops-a)
 (import crypto :as crypto)
 (import ml.math_pure :as mp)
 (import sjson :as j)
@@ -334,14 +335,11 @@
                     "{\"src\":\"(repeat 1000 (repeat 100 1.0))\",\"run\":true,\"gen\":12},"
                     "{\"nonStr\":true}"))
              (diff-pair (gen-diff-cases 0 2000 539365905 (strbuf-new 262144) nil))
-             (payload (cat "[{\"op\":\"livec_batch\",\"livec\":\"build/games-site/assets/alien_games_livec.wasm\",\"audits\":"
-                           (audits-json aud-cases t (strbuf-push-str! (strbuf-new 4096) "["))
-                           ",\"compiles\":[" base-compiles (car diff-pair) "]}]"))
-             (rr (sh/exec-cmd (list node-bin "tests/web/games_wasm_shim.mjs") payload))
-             (_ (chk (fx= (at rr 0) 0) (cat "games_wasm_shim failed: " (at rr 2))))
-             (dec (j/decode (at rr 1)))
-             (_ (chk (eq (car dec) 'ok) "bad shim JSON"))
-             (res0 (at (cdr dec) 0))
+             (aud-dec (j/decode (audits-json aud-cases t (strbuf-push-str! (strbuf-new 4096) "["))))
+             (cmp-dec (j/decode (cat "[" base-compiles (car diff-pair) "]")))
+             (_ (chk (and (eq (car aud-dec) 'ok) (eq (car cmp-dec) 'ok)) "bad local JSON"))
+             (res0 (ops-a/run-livec-batch node-bin "build/games-site/assets/alien_games_livec.wasm"
+                     (cdr aud-dec) (cdr cmp-dec)))
              (aud-rcs (j/jget-vec res0 "audits" (vec)))
              (comp-v (j/jget-vec res0 "compiles" (vec))))
         (verify-audits aud-cases aud-rcs 0)
