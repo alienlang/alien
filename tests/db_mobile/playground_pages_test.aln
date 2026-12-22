@@ -87,43 +87,129 @@
   (let ((i (string-find s old 0)))
     (if (fx< i 0) s (cat (sub s 0 i) rep (sub s (fx+ i (len old)) (len s))))))
 
-;; Verify publish_pages.aln --check-only rejects an index.html snippet after updating manifest digests.
-(def- test-one-csp-bypass ((root str) (wd str) (orig-html str) (orig-mf str) (orig-sha str)
-                           (inject str) (label str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((html-p (sh/path-join wd "index.html"))
+;; Verify publish_pages.aln --check-only result (pass or reject with expected reason) for a modified bundle asset.
+(def- test-one-asset-check ((root str) (wd str) (fname str) (orig str) (orig-mf str) (orig-sha str)
+                            (mut str) (expect-pass bool) (expect-msg str) (label str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ap (sh/path-join wd fname))
          (mf-p (sh/path-join wd "playground_manifest.json"))
-         (bad-html (replace-once orig-html "</body>" (cat inject "</body>")))
-         (bad-sha (sha256-hex bad-html))
-         (old-ent (cat "\"index.html\":{\"bytes\":" (str (len orig-html)) ",\"sha256\":\"" orig-sha "\"}"))
-         (new-ent (cat "\"index.html\":{\"bytes\":" (str (len bad-html)) ",\"sha256\":\"" bad-sha "\"}"))
-         (bad-mf (replace-once orig-mf old-ent new-ent))
-         (_w1 (write-file html-p bad-html))
-         (_w2 (write-file mf-p bad-mf))
+         (mut-sha (sha256-hex mut))
+         (old-ent (cat "\"" fname "\":{\"bytes\":" (str (len orig)) ",\"sha256\":\"" orig-sha "\"}"))
+         (new-ent (cat "\"" fname "\":{\"bytes\":" (str (len mut)) ",\"sha256\":\"" mut-sha "\"}"))
+         (mut-mf (replace-once orig-mf old-ent new-ent))
+         (_w1 (write-file ap mut))
+         (_w2 (write-file mf-p mut-mf))
          (alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
          (pub (sh/path-join root "examples/db_mobile/playground/publish_pages.aln"))
          (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir pub "--check-only" "--out-dir" wd) ""))
-         (_r1 (write-file html-p orig-html))
-         (_r2 (write-file mf-p orig-mf)))
-    (if (not (fx= (at r 0) 0))
+         (out (cat (at r 1) (at r 2)))
+         (_r1 (write-file ap orig))
+         (_r2 (write-file mf-p orig-mf))
+         (ok (if expect-pass
+               (fx= (at r 0) 0)
+               (and (not (fx= (at r 0) 0))
+                    (or (equal expect-msg "") (s/contains out expect-msg))))))
+    (if ok
       0
-      (progn (print-err (cat "[FAIL] playground_pages_test: publish_pages accepted CSP bypass: " label)) 1))))
+      (progn
+        (print-err (cat "[FAIL] playground_pages_test: unexpected publish_pages result for " label
+                        " (rc=" (str (at r 0)) ", out=" out ")"))
+        1))))
 
-;; Verify publish_pages.aln --check-only rejects slash-separated, quote-adjacent, and quoted-'>' HTML5 CSP bypasses.
+;; Verify publish_pages.aln --check-only rejects a modified bundle asset after updating its manifest digest.
+(def- test-one-asset-reject ((root str) (wd str) (fname str) (orig str) (orig-mf str) (orig-sha str)
+                             (bad str) (label str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (test-one-asset-check root wd fname orig orig-mf orig-sha bad nil "" label))
+
+;; Verify publish_pages.aln --check-only rejects an index.html snippet after updating manifest digests.
+(def- test-one-csp-bypass ((root str) (wd str) (orig-html str) (orig-mf str) (orig-sha str)
+                           (inject str) (label str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (test-one-asset-reject root wd "index.html" orig-html orig-mf orig-sha
+                         (replace-once orig-html "</body>" (cat inject "</body>")) label))
+
+;; Verify publish_pages.aln --check-only rejects CSP/CSS violations and preserves quoted comment tokens.
 (def- test-rejects-csp-bypasses ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((orig-html (read-file (sh/path-join wd "index.html")))
+         (orig-css (read-file (sh/path-join wd "playground.css")))
          (orig-mf (read-file (sh/path-join wd "playground_manifest.json")))
-         (orig-sha (sha256-hex orig-html))
-         (c1 (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<div/onclick=\"alert(1)\"></div>" "slash-onclick"))
+         (orig-hsha (sha256-hex orig-html))
+         (orig-csha (sha256-hex orig-css))
+         (c1 (test-one-csp-bypass root wd orig-html orig-mf orig-hsha "<div/onclick=\"alert(1)\"></div>" "slash-onclick"))
          (c2 (if (fx= c1 0)
-               (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<img src=\"./index.html\"onerror=\"alert(1)\">" "quote-adj-onerror")
+               (test-one-csp-bypass root wd orig-html orig-mf orig-hsha "<img src=\"./index.html\"onerror=\"alert(1)\">" "quote-adj-onerror")
                c1))
          (c3 (if (fx= c2 0)
-               (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<div title=\"a>b\" onclick=\"alert(1)\"></div>" "quoted-gt-onclick")
-               c2)))
-    (if (fx= c3 0)
-      (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<div/style=\"color:red\"></div>" "slash-style")
-      c3)))
+               (test-one-csp-bypass root wd orig-html orig-mf orig-hsha "<div title=\"a>b\" onclick=\"alert(1)\"></div>" "quoted-gt-onclick")
+               c2))
+         (c4 (if (fx= c3 0)
+               (test-one-csp-bypass root wd orig-html orig-mf orig-hsha "<div/style=\"color:red\"></div>" "slash-style")
+               c3))
+         (c5 (if (fx= c4 0)
+               (test-one-asset-check root wd "index.html" orig-html orig-mf orig-hsha
+                                     (replace-once orig-html "<script type=\"module\" src=\"./playground_app.mjs\"></script>" "")
+                                     nil "index.html must contain at least one local <script> tag"
+                                     "zero-script-tags")
+               c4))
+         (c6 (if (fx= c5 0)
+               (test-one-asset-reject root wd "playground.css" orig-css orig-mf orig-csha
+                                      (replace-once orig-css "html,\nbody {" "html,\nbody {\n  overflow-x: hidden;")
+                                      "multiline-html-body-overflow-x")
+               c5))
+         (c7 (if (fx= c6 0)
+               (test-one-asset-reject root wd "playground.css" orig-css orig-mf orig-csha
+                                      (replace-once orig-css "display: none !important;" "!important none display:;")
+                                      "reordered-hidden-css")
+               c6))
+         (c8 (if (fx= c7 0)
+               (test-one-asset-check root wd "index.html" orig-html orig-mf orig-hsha
+                                     (replace-once orig-html
+                                                   "<script type=\"module\" src=\"./playground_app.mjs\"></script>"
+                                                   "<!-- <script type=\"module\" src=\"./playground_app.mjs\"></script> -->")
+                                     nil "index.html must contain at least one local <script> tag"
+                                     "commented-out-script-tag")
+               c7))
+         (c9 (if (fx= c8 0)
+               (test-one-asset-check root wd "playground.css" orig-css orig-mf orig-csha
+                                     (replace-once orig-css "[hidden] {\n  display: none !important;\n}"
+                                                   "/* [hidden] {\n  display: none !important;\n} */")
+                                     nil "playground.css missing [hidden] rule block"
+                                     "commented-out-hidden-css")
+               c8))
+         (c10 (if (fx= c9 0)
+                (test-one-asset-check root wd "index.html" orig-html orig-mf orig-hsha
+                                      (replace-once orig-html "</body>" "<div data-note=\"<!-- ok\"></div></body>")
+                                      t "" "quoted-html-attr-comment-token")
+                c9))
+         (c11 (if (fx= c10 0)
+                (test-one-asset-check root wd "playground.css" orig-css orig-mf orig-csha
+                                      (cat orig-css "\n.quote-check::after { content: \"/* ok\"; }\n")
+                                      t "" "quoted-css-string-comment-token")
+                c10))
+         (c12 (if (fx= c11 0)
+                (test-one-asset-check root wd "index.html" orig-html orig-mf orig-hsha
+                                      (replace-once orig-html "</body>" "<!-- unclosed</body>")
+                                      nil "unclosed HTML comment" "unclosed-html-comment")
+                c11)))
+    (if (fx= c12 0)
+      (test-one-asset-check root wd "playground.css" orig-css orig-mf orig-csha
+                            (cat orig-css "\n.esc\\\"sel { color: red; } /* unclosed\n")
+                            nil "unclosed CSS comment" "escaped-quote-before-unclosed-css-comment")
+      c12)))
+
+;; Verify publish_pages.aln --check-only rejects a tampered playground_core.wasm binary.
+(def- test-rejects-tampered-core-wasm ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wp (sh/path-join wd "playground_core.wasm"))
+         (orig (read-file wp))
+         (bad (cat (sub orig 0 (fx- (len orig) 1)) (bytes-byte (fxxor (byte orig (fx- (len orig) 1)) 1))))
+         (_w (write-file wp bad))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (pub (sh/path-join root "examples/db_mobile/playground/publish_pages.aln"))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir pub "--check-only" "--out-dir" wd) ""))
+         (_r (write-file wp orig)))
+    (if (not (fx= (at r 0) 0))
+      0
+      (progn (print-err "[FAIL] playground_pages_test: publish_pages failed to reject tampered playground_core.wasm") 1))))
 
 ;; CLI entrypoint: run publish_pages.aln + Node E2E + security regression checks in temp dirs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -146,7 +232,8 @@
                   (t (run-node-e2e root node wd))))
               (rc3 (if (fx= rc2 0) (test-rejects-stray-file root wd) rc2))
               (rc4 (if (fx= rc3 0) (test-rejects-csp-bypasses root wd) rc3))
-              (rc5 (if (fx= rc4 0) (test-rejects-symlink-out root) rc4)))
+              (rc5 (if (fx= rc4 0) (test-rejects-tampered-core-wasm root wd) rc4))
+              (rc6 (if (fx= rc5 0) (test-rejects-symlink-out root) rc5)))
          (sh/rm-rf wd)
-         (print rc5)
-         rc5)))))
+         (print rc6)
+         rc6)))))
