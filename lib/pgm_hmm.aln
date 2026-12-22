@@ -515,8 +515,9 @@
                       ((st0 !f64-vec) (f64-vec-set (fill1 stats 0 flag-idx 0.0) flag-idx 1.0)))
                  (fit-discrete-fast h try0 (if (fx< i 0) prev total) xs-all xs-all l d next n pi1 pf1 pb1 bt1
                    k b-base flag-idx (fx< (fx+ next 1) n) 0.0 0.0 trace alpha-buf st0)))))))
-      (let* ((s (car xs-cur)) (obs (series-ids s)) (nf (series-frames s)) (sym0 (i64-vec-ref obs 0)))
-        (if (not (fixnump sym0))
+      (let* ((s (car xs-cur)) (obs (series-ids s)) (nf (series-frames s))
+             (r0 (i64-vec-ref obs 0)) (sym0 (if (fixnump r0) r0 -1)))
+        (if (fx< sym0 0)
           (fit-round try0 old prev xs-all 0.0 l i n history)
           (let* (((a0 !f64-vec) (bw-init-row pi bt (fx* sym0 k) 0 k alpha-buf))
                  (c0 (sum1 a0 0 k 0.0)))
@@ -536,8 +537,8 @@
                         (fit-discrete-fast try0 old prev xs-all (cdr xs-cur) l d i n pi pf pb bt
                           k b-base flag-idx need-m v nerr history a2 stats)
                         (fit-round try0 old prev xs-all 0.0 l i n history))
-                      (let ((last-sym (i64-vec-ref obs (fx- nf 1))))
-                        (if (not (fixnump last-sym))
+                      (let* ((rl (i64-vec-ref obs (fx- nf 1))) (last-sym (if (fixnump rl) rl -1)))
+                        (if (fx< last-sym 0)
                           (fit-round try0 old prev xs-all 0.0 l i n history)
                           (let* (((st1 !f64-vec) (bw-add-node stats a2 a2 last-off last-sym 1.0 t (fx= nf 1) b-base 0 k))
                                  ((st2 !f64-vec)
