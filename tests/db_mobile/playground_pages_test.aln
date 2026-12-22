@@ -27,7 +27,7 @@
       0
       (progn (print-err "[FAIL] playground_pages_test: publish_pages verification failed") 1))))
 
-;; Run the Node.js E2E test suite against the built bundle in wd.
+;; Run the Node.js E2E test suite standalone against the built bundle in wd (no DBM_WEB_CODEC_WASM override).
 (def- run-node-e2e ((root str) (node str) (wd str)) -> i64 (!io !exec !try)
   (let* ((e2e (sh/path-join root "examples/db_mobile/playground/e2e_test.mjs"))
          (r (sh/exec-cmd (list node e2e wd) "")))
@@ -196,9 +196,9 @@
                             nil "unclosed CSS comment" "escaped-quote-before-unclosed-css-comment")
       c12)))
 
-;; Verify publish_pages.aln --check-only rejects a tampered playground_core.wasm binary.
-(def- test-rejects-tampered-core-wasm ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((wp (sh/path-join wd "playground_core.wasm"))
+;; Verify publish_pages.aln --check-only rejects a tampered bundle Wasm binary.
+(def- test-rejects-tampered-wasm ((root str) (wd str) (fname str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wp (sh/path-join wd fname))
          (orig (read-file wp))
          (bad (cat (sub orig 0 (fx- (len orig) 1)) (bytes-byte (fxxor (byte orig (fx- (len orig) 1)) 1))))
          (_w (write-file wp bad))
@@ -209,7 +209,12 @@
          (_r (write-file wp orig)))
     (if (not (fx= (at r 0) 0))
       0
-      (progn (print-err "[FAIL] playground_pages_test: publish_pages failed to reject tampered playground_core.wasm") 1))))
+      (progn (print-err (cat "[FAIL] playground_pages_test: publish_pages failed to reject tampered " fname)) 1))))
+
+;; Verify publish_pages.aln --check-only rejects tampered playground_core.wasm and web_codec.wasm binaries.
+(def- test-rejects-tampered-core-wasm ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((c1 (test-rejects-tampered-wasm root wd "playground_core.wasm")))
+    (if (fx= c1 0) (test-rejects-tampered-wasm root wd "web_codec.wasm") c1)))
 
 ;; CLI entrypoint: run publish_pages.aln + Node E2E + security regression checks in temp dirs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
