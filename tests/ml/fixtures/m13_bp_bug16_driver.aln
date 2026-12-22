@@ -1,0 +1,465 @@
+;;; tests/ml/fixtures/m13_bp_bug16_driver.aln -- Pure-Alien BP-Bug16 CPU fused activation
+;;; FP-trap probes (CPU_GELU_TANH_FWD and CPU_SWIGLU_{FWD,BWD_GATE,BWD_UP}; retires m13_bp_bug16_driver.c).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-tanh "tanh" ((x f64)) -> f64)
+(extern-c c-nextafterf "nextafterf" ((x f32) (y f32)) -> f32)
+(extern-c c-nextafter "nextafter" ((x f64) (y f64)) -> f64)
+(extern-c bp16-arm-traps "bp16_shim_arm_traps" () -> i32)
+(extern-c bp16-state-new "bp16_shim_state_new" () -> c-ptr)
+(extern-c bp16-state-free "bp16_shim_state_free" ((st c-ptr)) -> void)
+(extern-c bp16-reset "bp16_shim_reset" ((st c-ptr)) -> void)
+(extern-c bp16-f32 "bp16_shim_f32" ((st c-ptr) (vals c-ptr) (n i64)) -> u64)
+(extern-c bp16-f64 "bp16_shim_f64" ((st c-ptr) (vals c-ptr) (n i64)) -> u64)
+(extern-c bp16-exec-cfo "bp16_shim_exec_cfo"
+  ((st c-ptr) (verb c-str) (h0 u64) (h1 u64) (h2 u64) (nh i32)) -> c-ptr)
+(extern-c bp16-silu-d "bp16_shim_silu_d" ((x f64)) -> f64)
+(extern-c bp16-dsilu-d "bp16_shim_dsilu_d" ((x f64)) -> f64)
+
+;; Allocates zeroed memory failing closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (progn (print "[FAIL] calloc failed") (c-fflush 0) (c-exit 2) 0) p)))
+
+;; Writes an unsigned 32-bit pattern little-endian at ptr+off.
+(def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
+  (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Writes a 64-bit IEEE double pattern given (lo32, hi32) at ptr+off.
+(def- wr-u64-lh! ((p int) (off i64) (lo i64) (hi i64)) -> nil !ffi
+  (wr-u32! p off lo)
+  (wr-u32! p (fx+ off 4) hi))
+
+;; Binary32 bit-pattern predicates (pure integer, trap-safe under armed FP traps).
+(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
+(def- inf32? ((u i64)) -> bool (fx= (fxand u 2147483647) 2139095040))
+(def- neg32? ((u i64)) -> bool (not (fx= (fxshr u 31) 0)))
+(def- zero32? ((u i64)) -> bool (fx= (fxand u 2147483647) 0))
+
+;; Binary64 bit-pattern predicates reading (lo32, hi32) at p+off (trap-safe).
+(def- nan64-at? ((p int) (off i64)) -> bool !ffi
+  (let ((lo (ffi-read-u32 p off)) (hi (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647)))
+    (or (fx> hi 2146435072) (and (fx= hi 2146435072) (not (fx= lo 0))))))
+
+(def- inf64-at? ((p int) (off i64)) -> bool !ffi
+  (let ((lo (ffi-read-u32 p off)) (hi (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647)))
+    (and (fx= hi 2146435072) (fx= lo 0))))
+
+(def- neg64-at? ((p int) (off i64)) -> bool !ffi
+  (not (fx= (fxshr (ffi-read-u32 p (fx+ off 4)) 31) 0)))
+
+(def- zero64-at? ((p int) (off i64)) -> bool !ffi
+  (and (fx= (ffi-read-u32 p off) 0) (fx= (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647) 0)))
+
+(def- eq64-at? ((a int) (oa i64) (b int) (ob i64)) -> bool !ffi
+  (and (fx= (ffi-read-u32 a oa) (ffi-read-u32 b ob))
+       (fx= (ffi-read-u32 a (fx+ oa 4)) (ffi-read-u32 b (fx+ ob 4)))))
+
+;; Absolute value of a finite f64.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Rounds finite f64 to binary32 bits via scratch.
+(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
+  (ffi-write-f32 scr 0 v)
+  (ffi-read-u32 scr 0))
+
+;; Reads binary32 bits u as f64 via scratch.
+(def- u32->f64 ((scr int) (u i64)) -> f64 !ffi
+  (wr-u32! scr 0 u)
+  (ffi-read-f32 scr 0))
+
+;; Records one failed expectation (capped at 20 printed lines).
+(def- fail! ((fp int) (cs str) (what str) (a i64) (b i64)) -> nil (!io !ffi)
+  (let ((cur (ffi-read-i32 fp 0)))
+    (if (fx< cur 20) (print (cat "[FAIL] " cs ": " what " (" (str a) ", " (str b) ")")) nil)
+    (ffi-write-i32 fp 0 (fx+ cur 1))
+    nil))
+
+;; Writes a list of binary32 bit patterns into p[0..).
+(def- wr-u32-list! ((p int) (xs (list i64)) (i i64)) -> nil !ffi
+  (if (null xs) nil (progn (wr-u32! p (fx* i 4) (car xs)) (wr-u32-list! p (cdr xs) (fx+ i 1)))))
+
+;; Checks all 26 gelu-tanh-f32 lanes against exact special-case and tanh reference contracts.
+(def- check-gelu-f32-lanes! ((fp int) (scr int) (cs str) (in int) (out int) (i i64)) -> nil (!io !ffi)
+  (if (fx>= i 26)
+    nil
+    (let ((xu (ffi-read-u32 in (fx* i 4))) (yu (ffi-read-u32 out (fx* i 4))))
+      (cond
+        ((or (nan32? xu) (and (inf32? xu) (neg32? xu)))
+         (if (nan32? yu) nil (fail! fp cs "expected NaN" i yu)))
+        ((and (inf32? xu) (not (neg32? xu)))
+         (if (and (inf32? yu) (not (neg32? yu))) nil (fail! fp cs "expected +Inf" i yu)))
+        ((zero32? xu)
+         (if (fx= yu xu) nil (fail! fp cs "signed zero mismatch" i yu)))
+        (t
+         (let ((xd (u32->f64 scr xu)))
+           (cond
+             ((f64> xd 10.0) (if (fx= yu xu) nil (fail! fp cs "large +x mismatch" i yu)))
+             ((f64< xd -10.0) (if (fx= yu 2147483648) nil (fail! fp cs "large -x expected -0.0" i yu)))
+             (t (let* ((z (f64* 0.7978845608028654 (f64+ xd (f64* 0.044715 (f64* xd (f64* xd xd))))))
+                       (ref-u (f64->u32 scr (f64* (f64* 0.5 xd) (f64+ 1.0 (c-tanh z)))))
+                       (ref (u32->f64 scr ref-u))
+                       (yf (u32->f64 scr yu)))
+                  (if (or (not (finite-f64? yu))
+                          (f64> (fabs (f64- yf ref)) (f64* 1.0e-6 (f64+ 1.0 (fabs ref)))))
+                    (fail! fp cs "normal value mismatch" i yu)
+                    nil)))))))
+      (check-gelu-f32-lanes! fp scr cs in out (fx+ i 1)))))
+
+;; True iff binary32 bit pattern u is finite.
+(def- finite-f64? ((u i64)) -> bool (fx< (fxand u 2147483647) 2139095040))
+
+;; Checks 15 clean neighbor lanes match ref_clean bit for bit after replacing lane k.
+(def- cmp-neighbors16! ((fp int) (cs str) (msg str) (got int) (ref int) (oi i64) (k i64) (j i64)) -> nil (!io !ffi)
+  (if (fx>= j 16)
+    nil
+    (progn
+      (if (and (not (fx= j k)) (not (fx= (ffi-read-u32 got (fx* j 4)) (ffi-read-u32 ref (fx* j 4)))))
+        (fail! fp cs msg (fx+ (fx* oi 16) j) (ffi-read-u32 got (fx* j 4)))
+        nil)
+      (cmp-neighbors16! fp cs msg got ref oi k (fx+ j 1)))))
+
+;; Neighbor-lane invariance loop for gelu-tanh-f32 across 9 outliers.
+(def- gelu-outliers! ((fp int) (st int) (cs str) (clean int) (ref int) (mixed int)
+                      (outliers (list i64)) (oi i64)) -> nil (!io !ffi)
+  (if (null outliers)
+    nil
+    (let ((k (fxmod (fx* oi 3) 16)))
+      (ffi-memcpy mixed clean 64)
+      (wr-u32! mixed (fx* k 4) (car outliers))
+      (let* ((hm (bp16-f32 st mixed 16))
+             (mo (bp16-exec-cfo st "CPU_GELU_TANH_FWD" hm 0 0 1)))
+        (if (= mo 0)
+          (fail! fp cs "CPU_GELU_TANH_FWD mixed failed" oi 0)
+          (cmp-neighbors16! fp cs "gelu mixed-vector clean lane neighbor drift" mo ref oi k 0)))
+      (bp16-reset st)
+      (gelu-outliers! fp st cs clean ref mixed (cdr outliers) (fx+ oi 1)))))
+
+;; Case 1: gelu-tanh-f32.
+(def- case-gelu-f32! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (let* ((scr (alloc! 16 1)) (all (alloc! 26 4)) (clean (alloc! 16 4))
+         (ref (alloc! 16 4)) (mixed (alloc! 16 4))
+         (pinf (u32->f64 scr 2139095040)) (ninf (u32->f64 scr 4286578688))
+         (p10n (f64->u32 scr (c-nextafterf 10.0 pinf)))
+         (m10n (f64->u32 scr (c-nextafterf -10.0 ninf)))
+         (vals (list (f64->u32 scr -10.0) (f64->u32 scr -9.0) (f64->u32 scr -5.5) (f64->u32 scr -3.0)
+                     (f64->u32 scr -1.0) (f64->u32 scr -0.5) 2147483648 0
+                     (f64->u32 scr 0.5) (f64->u32 scr 1.0) (f64->u32 scr 3.0) (f64->u32 scr 5.5)
+                     (f64->u32 scr 9.0) (f64->u32 scr 10.0) m10n p10n
+                     (f64->u32 scr -12.0) (f64->u32 scr 12.0) (f64->u32 scr -1.0e15) (f64->u32 scr 1.0e15)
+                     4286578687 2139095039 2139095040 4286578688 2143289344 4290772992)))
+    (wr-u32-list! all vals 0)
+    (let* ((hx (bp16-f32 st all 26))
+           (out (bp16-exec-cfo st "CPU_GELU_TANH_FWD" hx 0 0 1)))
+      (if (= out 0)
+        (fail! fp cs "CPU_GELU_TANH_FWD failed" 0 0)
+        (check-gelu-f32-lanes! fp scr cs all out 0)))
+    (bp16-reset st)
+    (wr-u32-list! clean
+                  (list (f64->u32 scr -10.0) (f64->u32 scr -9.0) (f64->u32 scr -5.5) (f64->u32 scr -3.0)
+                        (f64->u32 scr -1.0) (f64->u32 scr -0.5) 2147483648 0
+                        (f64->u32 scr 0.5) (f64->u32 scr 1.0) (f64->u32 scr 3.0) (f64->u32 scr 5.5)
+                        (f64->u32 scr 9.0) (f64->u32 scr 10.0) (f64->u32 scr -2.5) (f64->u32 scr 2.5)) 0)
+    (let* ((hc (bp16-f32 st clean 16))
+           (co (bp16-exec-cfo st "CPU_GELU_TANH_FWD" hc 0 0 1)))
+      (if (= co 0)
+        (fail! fp cs "CPU_GELU_TANH_FWD clean failed" 0 0)
+        (progn
+          (ffi-memcpy ref co 64)
+          (bp16-reset st)
+          (gelu-outliers! fp st cs clean ref mixed
+                          (list (f64->u32 scr 11.0) (f64->u32 scr -11.0) p10n m10n
+                                (f64->u32 scr 1.0e15) (f64->u32 scr -1.0e15)
+                                2139095040 4286578688 2143289344) 0))))
+    (c-free mixed) (c-free ref) (c-free clean) (c-free all) (c-free scr)))
+
+;; Checks all 26 gelu-tanh-f64 lanes bit for bit.
+(def- check-gelu-f64-lanes! ((fp int) (scr int) (cs str) (in int) (out int) (i i64)) -> nil (!io !ffi)
+  (if (fx>= i 26)
+    nil
+    (let ((off (fx* i 8)))
+      (cond
+        ((or (nan64-at? in off) (and (inf64-at? in off) (neg64-at? in off)))
+         (if (nan64-at? out off) nil (fail! fp cs "expected NaN" i 0)))
+        ((and (inf64-at? in off) (not (neg64-at? in off)))
+         (if (and (inf64-at? out off) (not (neg64-at? out off))) nil (fail! fp cs "expected +Inf" i 0)))
+        (t
+         (let ((x (ffi-read-f64 in off)))
+           (cond
+             ((f64> x 100.0) (if (eq64-at? out off in off) nil (fail! fp cs "large +x mismatch" i 0)))
+             ((f64< x -100.0)
+              (if (and (fx= (ffi-read-u32 out off) 0) (fx= (ffi-read-u32 out (fx+ off 4)) 2147483648))
+                nil (fail! fp cs "large -x expected -0.0" i 0)))
+             (t (let* ((z (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 (f64* x (f64* x x))))))
+                       (ref (f64* (f64* 0.5 x) (f64+ 1.0 (c-tanh z)))))
+                  (ffi-write-f64 scr 0 ref)
+                  (if (eq64-at? out off scr 0) nil (fail! fp cs "normal value mismatch" i 0))))))))
+      (check-gelu-f64-lanes! fp scr cs in out (fx+ i 1)))))
+
+;; Case 2: gelu-tanh-f64.
+(def- case-gelu-f64! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (let ((scr (alloc! 24 1)) (all (alloc! 26 8)))
+    (wr-u64-lh! scr 0 0 2146435072)
+    (wr-u64-lh! scr 8 0 4293918720)
+    (let ((pinf (ffi-read-f64 scr 0)) (ninf (ffi-read-f64 scr 8)))
+      (ffi-write-f64 all 0 -3.0) (ffi-write-f64 all 8 -1.0)
+      (wr-u64-lh! all 16 0 2147483648) (ffi-write-f64 all 24 0.0)
+      (ffi-write-f64 all 32 1.0) (ffi-write-f64 all 40 3.0)
+      (ffi-write-f64 all 48 -12.0) (ffi-write-f64 all 56 12.0)
+      (ffi-write-f64 all 64 -15.0) (ffi-write-f64 all 72 15.0)
+      (ffi-write-f64 all 80 -19.5) (ffi-write-f64 all 88 19.5)
+      (ffi-write-f64 all 96 -25.0) (ffi-write-f64 all 104 25.0)
+      (ffi-write-f64 all 112 -100.0) (ffi-write-f64 all 120 100.0)
+      (ffi-write-f64 all 128 (c-nextafter -100.0 ninf))
+      (ffi-write-f64 all 136 (c-nextafter 100.0 pinf))
+      (ffi-write-f64 all 144 -1.0e105) (ffi-write-f64 all 152 1.0e105)
+      (wr-u64-lh! all 160 4294967295 4293918719) (wr-u64-lh! all 168 4294967295 2146435071)
+      (wr-u64-lh! all 176 0 2146435072) (wr-u64-lh! all 184 0 4293918720)
+      (wr-u64-lh! all 192 0 2146959360) (wr-u64-lh! all 200 0 4294443008))
+    (let* ((hx (bp16-f64 st all 26))
+           (out (bp16-exec-cfo st "CPU_GELU_TANH_FWD" hx 0 0 1)))
+      (if (= out 0)
+        (fail! fp cs "CPU_GELU_TANH_FWD f64 failed" 0 0)
+        (check-gelu-f64-lanes! fp scr cs all out 0)))
+    (bp16-reset st)
+    (c-free all) (c-free scr)))
+
+;; Fills up[0..n) and dout[0..n) in f32 (is-f64?=nil) or f64 (is-f64?=t).
+(def- fill-up-dout! ((up int) (dout int) (i i64) (n i64) (is-f64? bool)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (let ((uv (if (fx= (fxand i 1) 0) 0.5 -0.5))
+          (dv (if (fx= (fxmod i 3) 0) -0.25 0.75)))
+      (if is-f64?
+        (progn (ffi-write-f64 up (fx* i 8) uv) (ffi-write-f64 dout (fx* i 8) dv))
+        (progn (ffi-write-f32 up (fx* i 4) uv) (ffi-write-f32 dout (fx* i 4) dv)))
+      (fill-up-dout! up dout (fx+ i 1) n is-f64?))))
+
+;; Checks all 26 swiglu-f32 lanes across FWD, BWD_GATE, and BWD_UP.
+(def- check-swiglu-f32-lanes! ((fp int) (scr int) (cs str) (gate int) (up int) (dout int)
+                               (pf int) (pg int) (pu int) (i i64)) -> nil (!io !ffi)
+  (if (fx>= i 26)
+    nil
+    (let ((gu (ffi-read-u32 gate (fx* i 4))) (uu (ffi-read-u32 up (fx* i 4))) (du (ffi-read-u32 dout (fx* i 4)))
+          (fu (ffi-read-u32 pf (fx* i 4))) (bgu (ffi-read-u32 pg (fx* i 4))) (buu (ffi-read-u32 pu (fx* i 4))))
+      (cond
+        ((nan32? gu)
+         (if (and (nan32? fu) (nan32? bgu) (nan32? buu)) nil (fail! fp cs "NaN gate must produce NaN" i 0)))
+        ((and (inf32? gu) (not (neg32? gu)))
+         (if (and (inf32? fu) (eq (neg32? fu) (neg32? uu))) nil (fail! fp cs "+Inf gate fwd mismatch" i fu))
+         (let ((wbg (f64->u32 scr (f64* (u32->f64 scr du) (u32->f64 scr uu)))))
+           (if (fx= bgu wbg) nil (fail! fp cs "+Inf gate bwd_gate mismatch" i bgu)))
+         (if (and (inf32? buu) (eq (neg32? buu) (neg32? du))) nil (fail! fp cs "+Inf gate bwd_up mismatch" i buu)))
+        ((and (inf32? gu) (neg32? gu))
+         (if (and (zero32? fu) (zero32? bgu) (zero32? buu)) nil (fail! fp cs "-Inf gate must produce 0" i 0)))
+        (t
+         (let* ((gf (u32->f64 scr gu)) (uf (u32->f64 scr uu)) (df (u32->f64 scr du))
+                (si-f (u32->f64 scr (f64->u32 scr (bp16-silu-d gf))))
+                (dsi-f (u32->f64 scr (f64->u32 scr (bp16-dsilu-d gf))))
+                (rf-u (f64->u32 scr (f64* si-f uf)))
+                (du-f (u32->f64 scr (f64->u32 scr (f64* df uf))))
+                (rg-u (f64->u32 scr (f64* du-f dsi-f)))
+                (ru-u (f64->u32 scr (f64* df si-f))))
+           (if (f64> (fabs gf) 87.0)
+             (progn
+               (if (fx= fu rf-u) nil (fail! fp cs "large |g| fwd bit mismatch" i fu))
+               (if (fx= bgu rg-u) nil (fail! fp cs "large |g| bwd_gate bit mismatch" i bgu))
+               (if (fx= buu ru-u) nil (fail! fp cs "large |g| bwd_up bit mismatch" i buu)))
+             (let ((rf (u32->f64 scr rf-u)) (rg (u32->f64 scr rg-u)) (ru (u32->f64 scr ru-u))
+                   (ff (u32->f64 scr fu)) (fg (u32->f64 scr bgu)) (fup (u32->f64 scr buu)))
+               (if (f64> (fabs (f64- ff rf)) (f64* 1.0e-5 (f64+ 1.0 (fabs rf))))
+                 (fail! fp cs "finite gate fwd value mismatch" i fu) nil)
+               (if (f64> (fabs (f64- fg rg)) (f64* 1.0e-5 (f64+ 1.0 (fabs rg))))
+                 (fail! fp cs "finite gate bwd_gate value mismatch" i bgu) nil)
+               (if (f64> (fabs (f64- fup ru)) (f64* 1.0e-5 (f64+ 1.0 (fabs ru))))
+                 (fail! fp cs "finite gate bwd_up value mismatch" i buu) nil))))))
+      (check-swiglu-f32-lanes! fp scr cs gate up dout pf pg pu (fx+ i 1)))))
+
+;; Neighbor-lane invariance loop for swiglu-f32 across 9 outliers.
+(def- swiglu-outliers! ((fp int) (st int) (cs str) (clean int) (up int) (dout int)
+                        (rf int) (rg int) (ru int) (mixed int) (outliers (list i64)) (oi i64)) -> nil (!io !ffi)
+  (if (null outliers)
+    nil
+    (let ((k (fxmod (fx* oi 5) 16)))
+      (ffi-memcpy mixed clean 64)
+      (wr-u32! mixed (fx* k 4) (car outliers))
+      (let* ((hg (bp16-f32 st mixed 16)) (hu (bp16-f32 st up 16)) (hd (bp16-f32 st dout 16))
+             (of (bp16-exec-cfo st "CPU_SWIGLU_FWD" hg hu 0 2))
+             (og (bp16-exec-cfo st "CPU_SWIGLU_BWD_GATE" hd hg hu 3))
+             (ou (bp16-exec-cfo st "CPU_SWIGLU_BWD_UP" hd hg 0 2)))
+        (if (or (= of 0) (= og 0) (= ou 0))
+          (fail! fp cs "CPU_SWIGLU mixed failed" oi 0)
+          (progn
+            (cmp-neighbors16! fp cs "swiglu fwd mixed-vector clean lane neighbor drift" of rf oi k 0)
+            (cmp-neighbors16! fp cs "swiglu bwd_gate mixed-vector clean lane neighbor drift" og rg oi k 0)
+            (cmp-neighbors16! fp cs "swiglu bwd_up mixed-vector clean lane neighbor drift" ou ru oi k 0))))
+      (bp16-reset st)
+      (swiglu-outliers! fp st cs clean up dout rf rg ru mixed (cdr outliers) (fx+ oi 1)))))
+
+;; Case 3: swiglu-f32.
+(def- case-swiglu-f32! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (let* ((scr (alloc! 16 1)) (gate (alloc! 26 4)) (up (alloc! 26 4)) (dout (alloc! 26 4))
+         (clean (alloc! 16 4)) (rf (alloc! 16 4)) (rg (alloc! 16 4)) (ru (alloc! 16 4)) (mixed (alloc! 16 4))
+         (pinf (u32->f64 scr 2139095040)) (ninf (u32->f64 scr 4286578688))
+         (p87n (f64->u32 scr (c-nextafterf 87.0 pinf)))
+         (m87n (f64->u32 scr (c-nextafterf -87.0 ninf))))
+    (wr-u32-list! gate
+                  (list (f64->u32 scr -87.0) (f64->u32 scr -50.0) (f64->u32 scr -3.0) (f64->u32 scr -1.278)
+                        (f64->u32 scr -1.0) (f64->u32 scr -0.5) 2147483648 0
+                        (f64->u32 scr 0.5) (f64->u32 scr 1.0) (f64->u32 scr 3.0) (f64->u32 scr 50.0)
+                        (f64->u32 scr 87.0) m87n p87n (f64->u32 scr -90.0)
+                        (f64->u32 scr 90.0) (f64->u32 scr -1.0e20) (f64->u32 scr 1.0e20) 4286578687
+                        2139095039 2139095040 4286578688 2143289344 4290772992 (f64->u32 scr 2.0)) 0)
+    (fill-up-dout! up dout 0 26 nil)
+    (let* ((hg (bp16-f32 st gate 26)) (hu (bp16-f32 st up 26)) (hd (bp16-f32 st dout 26))
+           (of (bp16-exec-cfo st "CPU_SWIGLU_FWD" hg hu 0 2))
+           (og (bp16-exec-cfo st "CPU_SWIGLU_BWD_GATE" hd hg hu 3))
+           (ou (bp16-exec-cfo st "CPU_SWIGLU_BWD_UP" hd hg 0 2)))
+      (if (or (= of 0) (= og 0) (= ou 0))
+        (fail! fp cs "CPU_SWIGLU f32 failed" 0 0)
+        (check-swiglu-f32-lanes! fp scr cs gate up dout of og ou 0)))
+    (bp16-reset st)
+    (wr-u32-list! clean
+                  (list (f64->u32 scr -87.0) (f64->u32 scr -50.0) (f64->u32 scr -10.0) (f64->u32 scr -3.0)
+                        (f64->u32 scr -1.278) (f64->u32 scr -0.5) 2147483648 0
+                        (f64->u32 scr 0.5) (f64->u32 scr 1.0) (f64->u32 scr 3.0) (f64->u32 scr 10.0)
+                        (f64->u32 scr 50.0) (f64->u32 scr 87.0) (f64->u32 scr -2.0) (f64->u32 scr 2.0)) 0)
+    (let* ((hg (bp16-f32 st clean 16)) (hu (bp16-f32 st up 16)) (hd (bp16-f32 st dout 16))
+           (of (bp16-exec-cfo st "CPU_SWIGLU_FWD" hg hu 0 2))
+           (og (bp16-exec-cfo st "CPU_SWIGLU_BWD_GATE" hd hg hu 3))
+           (ou (bp16-exec-cfo st "CPU_SWIGLU_BWD_UP" hd hg 0 2)))
+      (if (or (= of 0) (= og 0) (= ou 0))
+        (fail! fp cs "CPU_SWIGLU clean failed" 0 0)
+        (progn
+          (ffi-memcpy rf of 64) (ffi-memcpy rg og 64) (ffi-memcpy ru ou 64)
+          (bp16-reset st)
+          (swiglu-outliers! fp st cs clean up dout rf rg ru mixed
+                            (list (f64->u32 scr 88.0) (f64->u32 scr -88.0) p87n m87n
+                                  (f64->u32 scr 1.0e20) (f64->u32 scr -1.0e20)
+                                  2139095040 4286578688 2143289344) 0))))
+    (c-free mixed) (c-free ru) (c-free rg) (c-free rf) (c-free clean)
+    (c-free dout) (c-free up) (c-free gate) (c-free scr)))
+
+;; Checks all 14 swiglu-f64 lanes across FWD, BWD_GATE, and BWD_UP bit for bit.
+(def- check-swiglu-f64-lanes! ((fp int) (scr int) (cs str) (gate int) (up int) (dout int)
+                               (pf int) (pg int) (pu int) (i i64)) -> nil (!io !ffi)
+  (if (fx>= i 14)
+    nil
+    (let ((off (fx* i 8)))
+      (cond
+        ((nan64-at? gate off)
+         (if (and (nan64-at? pf off) (nan64-at? pg off) (nan64-at? pu off))
+           nil (fail! fp cs "NaN gate must produce NaN" i 0)))
+        ((and (inf64-at? gate off) (not (neg64-at? gate off)))
+         (if (and (inf64-at? pf off) (eq (neg64-at? pf off) (neg64-at? up off)))
+           nil (fail! fp cs "+Inf gate fwd mismatch" i 0))
+         (ffi-write-f64 scr 0 (f64* (ffi-read-f64 dout off) (ffi-read-f64 up off)))
+         (if (eq64-at? pg off scr 0) nil (fail! fp cs "+Inf gate bwd_gate mismatch" i 0))
+         (if (and (inf64-at? pu off) (eq (neg64-at? pu off) (neg64-at? dout off)))
+           nil (fail! fp cs "+Inf gate bwd_up mismatch" i 0)))
+        ((and (inf64-at? gate off) (neg64-at? gate off))
+         (if (and (zero64-at? pf off) (zero64-at? pg off) (zero64-at? pu off))
+           nil (fail! fp cs "-Inf gate must produce 0" i 0)))
+        (t
+         (let ((g (ffi-read-f64 gate off)) (u (ffi-read-f64 up off)) (d (ffi-read-f64 dout off)))
+           (ffi-write-f64 scr 0 (f64* (bp16-silu-d g) u))
+           (ffi-write-f64 scr 8 (f64* (f64* d u) (bp16-dsilu-d g)))
+           (ffi-write-f64 scr 16 (f64* d (bp16-silu-d g)))
+           (if (eq64-at? pf off scr 0) nil (fail! fp cs "finite gate f64 fwd mismatch" i 0))
+           (if (eq64-at? pg off scr 8) nil (fail! fp cs "finite gate f64 bwd_gate mismatch" i 0))
+           (if (eq64-at? pu off scr 16) nil (fail! fp cs "finite gate f64 bwd_up mismatch" i 0)))))
+      (check-swiglu-f64-lanes! fp scr cs gate up dout pf pg pu (fx+ i 1)))))
+
+;; Case 4: swiglu-f64.
+(def- case-swiglu-f64! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (let ((scr (alloc! 24 1)) (gate (alloc! 14 8)) (up (alloc! 14 8)) (dout (alloc! 14 8)))
+    (ffi-write-f64 gate 0 -3.0) (ffi-write-f64 gate 8 -1.0) (ffi-write-f64 gate 16 0.0)
+    (ffi-write-f64 gate 24 1.0) (ffi-write-f64 gate 32 3.0) (ffi-write-f64 gate 40 -1000.0)
+    (ffi-write-f64 gate 48 1000.0) (wr-u64-lh! gate 56 4294967295 4293918719)
+    (wr-u64-lh! gate 64 4294967295 2146435071) (wr-u64-lh! gate 72 0 2146435072)
+    (wr-u64-lh! gate 80 0 4293918720) (wr-u64-lh! gate 88 0 2146959360)
+    (wr-u64-lh! gate 96 0 4294443008) (ffi-write-f64 gate 104 0.25)
+    (fill-up-dout! up dout 0 14 t)
+    (let* ((hg (bp16-f64 st gate 14)) (hu (bp16-f64 st up 14)) (hd (bp16-f64 st dout 14))
+           (of (bp16-exec-cfo st "CPU_SWIGLU_FWD" hg hu 0 2))
+           (og (bp16-exec-cfo st "CPU_SWIGLU_BWD_GATE" hd hg hu 3))
+           (ou (bp16-exec-cfo st "CPU_SWIGLU_BWD_UP" hd hg 0 2)))
+      (if (or (= of 0) (= og 0) (= ou 0))
+        (fail! fp cs "CPU_SWIGLU f64 failed" 0 0)
+        (check-swiglu-f64-lanes! fp scr cs gate up dout of og ou 0)))
+    (bp16-reset st)
+    (c-free dout) (c-free up) (c-free gate) (c-free scr)))
+
+;; Dispatches one case by id inside a forked child.
+(def- run-case-body! ((id i64) (name str) (fp int) (st int)) -> nil (!io !ffi)
+  (cond
+    ((fx= id 0) (case-gelu-f32! fp st name))
+    ((fx= id 1) (case-gelu-f64! fp st name))
+    ((fx= id 2) (case-swiglu-f32! fp st name))
+    (t (case-swiglu-f64! fp st name))))
+
+;; Runs one case in a forked child with FP traps armed.
+(def- run-one-case! ((name str) (id i64)) -> i64 (!io !ffi)
+  (c-fflush 0)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (print (cat "[FAIL] " name ": fork failed")) 1)
+      ((fx= pid 0)
+       (let ((st (bp16-state-new)) (fp (alloc! 1 4)))
+         (if (= st 0) (c-exit 2) nil)
+         (if (fx< (bp16-arm-traps) 0)
+           (progn (print (cat "[FAIL] " name ": feenableexcept failed")) (c-exit 2))
+           nil)
+         (run-case-body! id name fp st)
+         (bp16-reset st)
+         (bp16-state-free st)
+         (c-fflush 0)
+         (c-exit (if (fx= (ffi-read-i32 fp 0) 0) 0 1))
+         0))
+      (t
+       (let* ((st-p (alloc! 1 4))
+              (wp (c-waitpid pid st-p 0))
+              (st (ffi-read-i32 st-p 0))
+              (_f (c-free st-p)))
+         (if (fx< wp 0)
+           (progn (print (cat "[FAIL] " name ": waitpid failed")) 1)
+           (let ((sig (fxand st 127))
+                 (code (fxand (fxshr st 8) 255)))
+             (cond
+               ((not (fx= sig 0)) (print (cat "[FAIL] " name ": killed by signal " (str sig))) 1)
+               ((not (fx= code 0)) 1)
+               (t (print (cat "[PASS] " name)) 0)))))))))
+
+;; Looks up case id by name, or -1 if unknown.
+(def- find-case ((name str) (cases (list (pair str i64)))) -> i64
+  (cond
+    ((null cases) -1)
+    ((equal name (car (car cases))) (cdr (car cases)))
+    (t (find-case name (cdr cases)))))
+
+;; Runs all cases in order.
+(def- run-all! ((cases (list (pair str i64))) (fails i64)) -> i64 (!io !ffi)
+  (if (null cases) fails (run-all! (cdr cases) (fx+ fails (run-one-case! (car (car cases)) (cdr (car cases)))))))
+
+;; Runs explicitly named CLI cases.
+(def- run-named! ((args (list str)) (cases (list (pair str i64))) (fails i64)) -> i64 (!io !ffi)
+  (if (null args)
+    fails
+    (let ((id (find-case (car args) cases)))
+      (if (fx< id 0)
+        (progn (print (cat "[FAIL] unknown case: " (car args))) (run-named! (cdr args) cases (fx+ fails 1)))
+        (run-named! (cdr args) cases (fx+ fails (run-one-case! (car args) id)))))))
+
+;; Entrypoint: runs selected BP-Bug16 cases and prints M13_BP_BUG16_DRIVER_OK on success.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (cases (list (cons "gelu-tanh-f32" 0) (cons "gelu-tanh-f64" 1)
+                      (cons "swiglu-f32" 2) (cons "swiglu-f64" 3)))
+         (fails (if (null args) (run-all! cases 0) (run-named! args cases 0))))
+    (if (fx= fails 0) (progn (print "M13_BP_BUG16_DRIVER_OK") 0) 1)))

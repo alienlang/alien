@@ -1,0 +1,315 @@
+;;; tests/ml/fixtures/m13_cr8_r89_defer_cuda_fs.aln -- Zero-UND Typed Alien-S (--lib --freestanding)
+;;; core for the deferred multi-stream mock CUDA driver (m13_cr8_r89_defer_cuda.c).
+;;; Implements CRC32C source integrity hashing, scatter-row execution, pin-range tracking,
+;;; FIFO stream queues, pending host DMA checks, event/zombie lifecycle, and copy execution.
+;;;
+;;; Pinned flat struct layouts (verified by _Static_assert in m13_cr8_r89_defer_cuda.c):
+;;;   DfPin (32B):    +0 lo(u64), +8 hi(u64), +16 owned(u64), +24 next(ptr)
+;;;   DfStream (56B): +0 base(24B), +24 head(ptr), +32 tail(ptr), +40 next_all(ptr), +48 busy(u64)
+;;;   DfEvent (64B):  +0 base(32B, +8 recorded i32), +32 want(u64), +40 done(u64), +48 last_stream(ptr), +56 zombie_next(ptr)
+;;;   DfOp hdr (88B): +0 kind(i64), +8 dst(ptr), +16 src(ptr), +24 n(u64), +32 snap(ptr),
+;;;                   +40 src_pinned(u64), +48 src_hash(u64), +56 ev(ptr), +64 seq(u64), +72 wstream(ptr), +80 next(ptr)
+
+;; Computes hardware-accelerated CRC32C checksum over p[0..n) in 64 MiB chunks (zero scratch).
+(def- crc-loop ((p int) (rem i64) (acc i64)) -> i64 !ffi
+  (if (fx<= rem 0)
+    acc
+    (let* ((chunk (if (fx> rem 67108864) 67108864 rem))
+           (c (ffi-crc32c p chunk))
+           (next (fxand (fxxor (fx* (fxand acc 16777215) 16777619) c) 4294967295)))
+      (crc-loop (ffi-ptr-add p chunk) (fx- rem chunk) next))))
+
+;; Public C-ABI export: 64-bit integrity checksum of p[0..n).
+(def df-fs-hash ((p int) (n i64)) -> i64 !ffi
+  (crc-loop p n 0))
+
+(export-c "df_fs_hash" df-fs-hash ((p c-ptr) (n i64)) -> i64)
+
+;; Copies bulk scatter rows (u64 dst, u32 off, u32 len) from base+off; returns violation count.
+(def- scatter-loop ((rows int) (base int) (r i64) (n i64) (lim i64) (viols i64)) -> i64 !ffi
+  (if (fx>= r n)
+    viols
+    (let* ((ro (fx* r 16))
+           (dst (ffi-read-ptr rows ro))
+           (off (ffi-read-u32 rows (fx+ ro 8)))
+           (ln (ffi-read-u32 rows (fx+ ro 12))))
+      (if (and (fx> lim 0) (fx> (fx+ off ln) lim))
+        (scatter-loop rows base (fx+ r 1) n lim (fx+ viols 1))
+        (progn
+          (if (fx> ln 0) (ffi-memcpy dst (ffi-ptr-add base off) ln) nil)
+          (scatter-loop rows base (fx+ r 1) n lim viols))))))
+
+;; Public C-ABI export: copies n scatter rows, returning number of out-of-bounds violations.
+(def df-fs-scatter-rows ((rows int) (base int) (n i64) (lim i64)) -> i64 !ffi
+  (scatter-loop rows base 0 n lim 0))
+
+(export-c "df_fs_scatter_rows" df-fs-scatter-rows ((rows c-ptr) (base c-ptr) (n u32) (lim i64)) -> i32)
+
+;; Returns 1 iff [lo, hi) is contained within any pinned range in list q.
+(def- is-pinned-loop ((q int) (lo int) (hi int)) -> i64 !ffi
+  (if (u64= q 0)
+    0
+    (let ((qlo (ffi-read-u64 q 0)) (qhi (ffi-read-u64 q 8)))
+      (if (and (u64>= lo qlo) (u64<= hi qhi))
+        1
+        (is-pinned-loop (ffi-read-ptr q 24) lo hi)))))
+
+;; Public C-ABI export: 1 iff [p, p+n) lies inside a pinned/registered host buffer.
+(def df-fs-is-pinned ((pins int) (p int) (n i64)) -> i64 !ffi
+  (is-pinned-loop pins p (ffi-ptr-add p n)))
+
+(export-c "df_fs_is_pinned" df-fs-is-pinned ((pins c-ptr) (p c-ptr) (n i64)) -> i32)
+
+;; Returns 1 iff [lo, hi) overlaps any pinned range in list q.
+(def- overlap-loop ((q int) (lo int) (hi int)) -> i64 !ffi
+  (if (u64= q 0)
+    0
+    (let ((qlo (ffi-read-u64 q 0)) (qhi (ffi-read-u64 q 8)))
+      (if (and (u64< lo qhi) (u64> hi qlo))
+        1
+        (overlap-loop (ffi-read-ptr q 24) lo hi)))))
+
+;; Public C-ABI export: 1 iff [p, p+n) overlaps any pinned/registered range.
+(def df-fs-pin-overlap ((pins int) (p int) (n i64)) -> i64 !ffi
+  (overlap-loop pins p (ffi-ptr-add p n)))
+
+(export-c "df_fs_pin_overlap" df-fs-pin-overlap ((pins c-ptr) (p c-ptr) (n i64)) -> i32)
+
+;; Unlinks the DfPin matching (lo == p, owned == owned) from *pp and returns its pointer (or 0).
+(def- pin-unlink-loop ((pp int) (p int) (owned i64)) -> int !ffi
+  (let ((q (ffi-read-ptr pp 0)))
+    (cond
+      ((u64= q 0) 0)
+      ((and (u64= (ffi-read-u64 q 0) p) (fx= (ffi-read-i64-fx q 16) owned))
+       (progn
+         (ffi-write-ptr pp 0 (ffi-read-ptr q 24))
+         q))
+      (t (pin-unlink-loop (ffi-ptr-add q 24) p owned)))))
+
+;; Public C-ABI export: unlinks matching pin from *pins_pp and returns it (0 if absent).
+(def df-fs-pin-unlink ((pp int) (p int) (owned i64)) -> int !ffi
+  (pin-unlink-loop pp p owned))
+
+(export-c "df_fs_pin_unlink" df-fs-pin-unlink ((pp c-ptr) (p c-ptr) (owned i32)) -> c-ptr)
+
+;; Scans queued ops on one stream for any DF_COPY (kind==1) touching [lo, hi).
+(def- pending-ops-loop ((op int) (lo int) (hi int)) -> i64 !ffi
+  (if (u64= op 0)
+    0
+    (let ((kind (ffi-read-i64-fx op 0)))
+      (if (fx= kind 1)
+        (let* ((d (ffi-read-ptr op 8))
+               (r (ffi-read-ptr op 16))
+               (n (ffi-read-i64-fx op 24))
+               (snap (ffi-read-ptr op 32))
+               (d-hit (and (u64< d hi) (u64> (ffi-ptr-add d n) lo)))
+               (r-hit (and (u64= snap 0) (u64< r hi) (u64> (ffi-ptr-add r n) lo))))
+          (if (or d-hit r-hit) 1 (pending-ops-loop (ffi-read-ptr op 80) lo hi)))
+        (pending-ops-loop (ffi-read-ptr op 80) lo hi)))))
+
+;; Scans all streams for pending host DMA overlapping [lo, hi).
+(def- pending-streams-loop ((s int) (lo int) (hi int)) -> i64 !ffi
+  (cond
+    ((u64= s 0) 0)
+    ((not (fx= (pending-ops-loop (ffi-read-ptr s 24) lo hi) 0)) 1)
+    (t (pending-streams-loop (ffi-read-ptr s 40) lo hi))))
+
+;; Public C-ABI export: 1 iff any queued copy still reads or writes host range [lo, hi).
+(def df-fs-pending-host ((streams int) (lo int) (hi int)) -> i64 !ffi
+  (pending-streams-loop streams lo hi))
+
+(export-c "df_fs_pending_host" df-fs-pending-host ((streams c-ptr) (lo u64) (hi u64)) -> i32)
+
+;; Scans queued ops on one stream for any reference to event e.
+(def- ev-ops-loop ((op int) (e int)) -> i64 !ffi
+  (cond
+    ((u64= op 0) 0)
+    ((u64= (ffi-read-ptr op 56) e) 1)
+    (t (ev-ops-loop (ffi-read-ptr op 80) e))))
+
+;; Scans all streams for any queued op referencing event e.
+(def- ev-streams-loop ((s int) (e int)) -> i64 !ffi
+  (cond
+    ((u64= s 0) 0)
+    ((not (fx= (ev-ops-loop (ffi-read-ptr s 24) e) 0)) 1)
+    (t (ev-streams-loop (ffi-read-ptr s 40) e))))
+
+;; Public C-ABI export: 1 iff any queued op across all streams references event e.
+(def df-fs-event-queued ((streams int) (e int)) -> i64 !ffi
+  (ev-streams-loop streams e))
+
+(export-c "df_fs_event_queued" df-fs-event-queued ((streams c-ptr) (e c-ptr)) -> i32)
+
+;; Single O(Z * Q) pass: unlinks every zombie event unreferenced by any stream queue and chains them via zombie_next.
+(def- reap-all-loop ((zpp int) (streams int) (dead int)) -> int !ffi
+  (let ((e (ffi-read-ptr zpp 0)))
+    (cond
+      ((u64= e 0) dead)
+      ((fx= (ev-streams-loop streams e) 0)
+       (progn
+         (ffi-write-ptr zpp 0 (ffi-read-ptr e 56))
+         (ffi-write-ptr e 56 dead)
+         (reap-all-loop zpp streams e)))
+      (t (reap-all-loop (ffi-ptr-add e 56) streams dead)))))
+
+;; Public C-ABI export: unlinks all reapable zombie events in one linear pass and returns the head of the dead chain.
+(def df-fs-reap-all ((zpp int) (streams int)) -> int !ffi
+  (reap-all-loop zpp streams 0))
+
+(export-c "df_fs_reap_all" df-fs-reap-all ((zpp c-ptr) (streams c-ptr)) -> c-ptr)
+
+;; Pushes op onto the FIFO tail of stream s.
+(def df-fs-stream-push ((s int) (op int)) -> i64 !ffi
+  (ffi-write-ptr op 80 0)
+  (let ((tail (ffi-read-ptr s 32)))
+    (if (u64= tail 0)
+      (ffi-write-ptr s 24 op)
+      (ffi-write-ptr tail 80 op))
+    (ffi-write-ptr s 32 op)
+    0))
+
+(export-c "df_fs_stream_push" df-fs-stream-push ((s c-ptr) (op c-ptr)) -> i32)
+
+;; Pops and returns the head op of stream s (clearing tail when queue becomes empty).
+(def df-fs-stream-pop ((s int)) -> int !ffi
+  (let ((op (ffi-read-ptr s 24)))
+    (if (u64= op 0)
+      0
+      (let ((nxt (ffi-read-ptr op 80)))
+        (ffi-write-ptr s 24 nxt)
+        (if (u64= nxt 0) (ffi-write-ptr s 32 0) nil)
+        op))))
+
+(export-c "df_fs_stream_pop" df-fs-stream-pop ((s c-ptr)) -> c-ptr)
+
+;; Unlinks stream target from *streams_pp.
+(def- stream-unlink-loop ((pp int) (target int)) -> i64 !ffi
+  (let ((s (ffi-read-ptr pp 0)))
+    (cond
+      ((u64= s 0) 0)
+      ((u64= s target) (progn (ffi-write-ptr pp 0 (ffi-read-ptr s 40)) 1))
+      (t (stream-unlink-loop (ffi-ptr-add s 40) target)))))
+
+;; Public C-ABI export: unlinks stream target from *streams_pp.
+(def df-fs-stream-unlink ((pp int) (target int)) -> i64 !ffi
+  (stream-unlink-loop pp target))
+
+(export-c "df_fs_stream_unlink" df-fs-stream-unlink ((pp c-ptr) (target c-ptr)) -> i32)
+
+;; Returns the first stream in list s with a non-empty op queue (or 0).
+(def- next-pending-loop ((s int)) -> int !ffi
+  (cond
+    ((u64= s 0) 0)
+    ((u64= (ffi-read-ptr s 24) 0) (next-pending-loop (ffi-read-ptr s 40)))
+    (t s)))
+
+;; Public C-ABI export: returns next stream with queued ops, or NULL.
+(def df-fs-next-pending ((streams int)) -> int !ffi
+  (next-pending-loop streams))
+
+(export-c "df_fs_next_pending" df-fs-next-pending ((streams c-ptr)) -> c-ptr)
+
+;; Executes a DF_COPY op: checks pinned CRC32C integrity, memmoves dst<-src, returns 1 on violation else 0.
+(def df-fs-exec-copy ((op int)) -> i64 !ffi
+  (let* ((snap (ffi-read-ptr op 32))
+         (src (if (u64= snap 0) (ffi-read-ptr op 16) snap))
+         (dst (ffi-read-ptr op 8))
+         (n (ffi-read-i64-fx op 24))
+         (pinned (ffi-read-i64-fx op 40))
+         (viol (if (and (not (fx= pinned 0))
+                        (not (fx= (crc-loop src n 0) (ffi-read-i64-fx op 48))))
+                 1 0)))
+    (if (fx> n 0) (ffi-memmove dst src n) nil)
+    viol))
+
+(export-c "df_fs_exec_copy" df-fs-exec-copy ((op c-ptr)) -> i32)
+
+;; Applies an event record completion: advances ev->done if seq > done and marks base.recorded = 1.
+(def df-fs-record-apply ((ev int) (seq int)) -> i64 !ffi
+  (if (u64> seq (ffi-read-u64 ev 40)) (ffi-write-u64 ev 40 seq) nil)
+  (ffi-write-i32 ev 8 1)
+  0)
+
+(export-c "df_fs_record_apply" df-fs-record-apply ((ev c-ptr) (seq u64)) -> i32)
+
+;; Returns 0 (CUDA_SUCCESS) if ev->done >= ev->want, else 600 (CUDA_ERROR_NOT_READY).
+(def df-fs-event-query ((ev int)) -> i64 !ffi
+  (if (u64>= (ffi-read-u64 ev 40) (ffi-read-u64 ev 32)) 0 600))
+
+(export-c "df_fs_event_query" df-fs-event-query ((ev c-ptr)) -> i32)
+
+;; Returns 1 iff cuStreamWaitEvent must enqueue a DF_WAIT (want != 0 && done < want).
+(def df-fs-wait-needed ((ev int)) -> i64 !ffi
+  (let ((want (ffi-read-u64 ev 32)) (done (ffi-read-u64 ev 40)))
+    (if (and (not (u64= want 0)) (u64< done want)) 1 0)))
+
+(export-c "df_fs_wait_needed" df-fs-wait-needed ((ev c-ptr)) -> i32)
+
+;; Initializes DfStream header and prepends it to *head_pp.
+(def df-fs-init-stream ((s int) (flags i64) (magic int) (enq int) (hpp int)) -> i64 !ffi
+  (ffi-write-i32 s 0 flags)
+  (ffi-write-u64 s 8 magic)
+  (ffi-write-ptr s 16 enq)
+  (ffi-write-ptr s 40 (ffi-read-ptr hpp 0))
+  (ffi-write-ptr hpp 0 s)
+  0)
+
+(export-c "df_fs_init_stream" df-fs-init-stream
+  ((s c-ptr) (flags u32) (magic u64) (enq c-ptr) (hpp c-ptr)) -> i32)
+
+;; Initializes DfPin node [p, p+n) and prepends it to *head_pp.
+(def df-fs-init-pin ((q int) (p int) (n i64) (owned i64) (hpp int)) -> i64 !ffi
+  (ffi-write-u64 q 0 p)
+  (ffi-write-u64 q 8 (ffi-ptr-add p n))
+  (ffi-write-i64 q 16 owned)
+  (ffi-write-ptr q 24 (ffi-read-ptr hpp 0))
+  (ffi-write-ptr hpp 0 q)
+  0)
+
+(export-c "df_fs_init_pin" df-fs-init-pin
+  ((q c-ptr) (p c-ptr) (n i64) (owned i32) (hpp c-ptr)) -> i32)
+
+;; Initializes a DF_COPY op (kind=1) and pushes it onto stream s.
+(def df-fs-push-copy ((s int) (op int) (dst int) (src int) (n i64) (pinned i64) (hash i64) (snap int)) -> i64 !ffi
+  (ffi-write-i64 op 0 1)
+  (ffi-write-ptr op 8 dst)
+  (ffi-write-ptr op 16 src)
+  (ffi-write-i64 op 24 n)
+  (ffi-write-ptr op 32 snap)
+  (ffi-write-i64 op 40 pinned)
+  (ffi-write-i64 op 48 hash)
+  (df-fs-stream-push s op))
+
+(export-c "df_fs_push_copy" df-fs-push-copy
+  ((s c-ptr) (op c-ptr) (dst c-ptr) (src c-ptr) (n i64) (pinned i32) (hash i64) (snap c-ptr)) -> i32)
+
+;; Initializes a DF_WAIT op (kind=8) for event ev and pushes it onto stream s.
+(def df-fs-push-wait ((s int) (op int) (ev int)) -> i64 !ffi
+  (ffi-write-i64 op 0 8)
+  (ffi-write-ptr op 56 ev)
+  (ffi-write-u64 op 64 (ffi-read-u64 ev 32))
+  (ffi-write-ptr op 72 (ffi-read-ptr ev 48))
+  (df-fs-stream-push s op))
+
+(export-c "df_fs_push_wait" df-fs-push-wait ((s c-ptr) (op c-ptr) (ev c-ptr)) -> i32)
+
+;; Initializes a DF_RECORD op (kind=7) for event ev at seq, updates ev->want/last_stream, and pushes onto s.
+(def df-fs-push-record ((s int) (op int) (ev int) (seq int)) -> i64 !ffi
+  (ffi-write-i64 op 0 7)
+  (ffi-write-ptr op 56 ev)
+  (ffi-write-u64 op 64 seq)
+  (ffi-write-u64 ev 32 seq)
+  (ffi-write-ptr ev 48 s)
+  (df-fs-stream-push s op))
+
+(export-c "df_fs_push_record" df-fs-push-record ((s c-ptr) (op c-ptr) (ev c-ptr) (seq u64)) -> i32)
+
+;; Returns 1 iff both events are recorded and completed (ready for cuEventElapsedTime).
+(def df-fs-elapsed-ready ((a int) (b int)) -> i64 !ffi
+  (if (and (not (fx= (ffi-read-i32 a 8) 0))
+           (not (fx= (ffi-read-i32 b 8) 0))
+           (u64>= (ffi-read-u64 a 40) (ffi-read-u64 a 32))
+           (u64>= (ffi-read-u64 b 40) (ffi-read-u64 b 32)))
+    1 0))
+
+(export-c "df_fs_elapsed_ready" df-fs-elapsed-ready ((a c-ptr) (b c-ptr)) -> i32)

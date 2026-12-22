@@ -13,7 +13,8 @@
 ;;;   and without those pragmas has identical per-function vfmadd* counts, and every remaining FMA comes from
 ;;;   explicit _mm*_fmadd_* intrinsics or fmaf calls.
 ;;;
-;;; Gate 1 builds tests/ml/fixtures/m13_bp_bug25_driver.c (gcc native, gcc scalar, ASan+UBSan portable and native);
+;;; Gate 1 builds tests/ml/fixtures/m13_bp_bug25_driver.aln linked against ext/ml/alien_ml_rt_lib.c
+;;; (gcc native, gcc scalar, ASan+UBSan portable and native);
 ;;; gate 2 runs against the daemon named by ALIEN_ML_RT_BIN (else a freshly built one). BP_BUG25_GATE=1|2 picks one.
 ;;;
 ;;; Run from the repo root:
@@ -126,19 +127,19 @@
 (struct Build (label str) (cc str) (opt (list str)) (exe str))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((b Build)) -> any
+(def- job ((b Build) (aln-o str)) -> any
   (vec (build-label b)
        (append (cons (build-cc b) (build-opt b))
                (append (strict-flags)
-                       (list "tests/ml/fixtures/m13_bp_bug25_driver.c" "-o" (build-exe b) "-pthread" "-ldl" "-lm")))
+                       (list "ext/ml/alien_ml_rt_lib.c" aln-o "-o" (build-exe b) "-pthread" "-ldl" "-lm")))
        nil nil 1800))
 
 ;; Collects the compile jobs of the builds that have a compiler.
-(def- build-jobs ((bs (list Build)) (acc (list any))) -> (list any)
+(def- build-jobs ((bs (list Build)) (aln-o str) (acc (list any))) -> (list any)
   (cond
     ((null bs) (reverse acc))
-    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) acc))
-    (t (build-jobs (cdr bs) (cons (job (car bs)) acc)))))
+    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) aln-o acc))
+    (t (build-jobs (cdr bs) aln-o (cons (job (car bs) aln-o) acc)))))
 
 ;; Prints each line of lines with the prefix.
 (def- relay-lines ((pfx str) (lines (list str))) -> bool !io
@@ -176,13 +177,20 @@
 (def- tool ((name str)) -> str (!fs-ro !exec)
   (let ((p (sh/which name))) (if (stringp p) (str p) "")))
 
-;; Gate 1: builds and runs the in-process driver (FFI write invalidation, scale ABA, DLPack alignment).
+;; Gate 1: builds and runs the Pure-Alien in-process driver (FFI write invalidation, scale ABA, DLPack alignment).
 (def- test-gate1-driver () -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_root (check (sh/file-p "tests/ml/fixtures/m13_bp_bug25_driver.c")
-                       "run from the repo root (tests/ml/fixtures/m13_bp_bug25_driver.c not found)"))
+  (let* ((_root (check (sh/file-p "tests/ml/fixtures/m13_bp_bug25_driver.aln")
+                       "run from the repo root (tests/ml/fixtures/m13_bp_bug25_driver.aln not found)"))
+         (al (if (sh/exec-p "build/alien") "build/alien" (tool "alien")))
+         (_al (check (fx> (len al) 0) "alien compiler not found"))
          (gcc (tool "gcc"))
          (_g (if (equal gcc "") (say "[SKIP] gcc driver builds: gcc not found") nil))
          (tmp (sh/mktemp-dir "alien-m13-bp25"))
+         (aln-o (sh/path-join tmp "m13_bp_bug25_driver.o"))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m13_bp_bug25_driver.aln"
+                                "--out-obj" aln-o) ""))
+         (_ab (check (fx= (at ab 0) 0) (cat "compile m13_bp_bug25_driver.aln: " (at ab 2))))
          (san (rb/san-cc-for (san-flags) tmp))
          (_s (if (equal san "") (say "[SKIP] ASan+UBSan driver: sanitizer-capable compiler not found") nil))
          (bs (list (make-build "gcc -O2 -march=native" gcc (list "-O2" "-march=native") (sh/path-join tmp "bp25_native"))
@@ -190,12 +198,25 @@
                    (make-build "ASan+UBSan" san (san-flags) (sh/path-join tmp "bp25_san"))
                    (make-build "ASan+UBSan -march=native" san (append (san-flags) (list "-march=native"))
                                (sh/path-join tmp "bp25_san_native"))))
-         (jobs (build-jobs bs nil))
+         (jobs (build-jobs bs aln-o nil))
          (_j (check (not (null jobs)) "a C11 compiler (gcc or a sanitizer-capable cc) is required"))
-         (build-bad (check-builds (sh/run-parallel 4 jobs) 0))
+         (build-bad (check-builds (sh/run-parallel 2 jobs) 0))
          (_b (check (fx= build-bad 0) (cat (str build-bad) " driver build(s) failed; artifacts kept in " tmp)))
-         (bad (run-builds bs 0)))
-    (check (fx= bad 0) (cat (str bad) " driver build(s) reported failures; artifacts kept in " tmp))
+         (bad (run-builds bs 0))
+         (_bad (check (fx= bad 0) (cat (str bad) " driver build(s) reported failures; artifacts kept in " tmp)))
+         (vg (tool "valgrind"))
+         (_vg (cond
+                ((equal vg "") (say "[SKIP] driver Valgrind Memcheck: valgrind not found"))
+                ((equal gcc "") (say "[SKIP] driver Valgrind Memcheck: scalar gcc build absent"))
+                (t
+                 (let ((vr (sh/exec-timeout 300 nil
+                                            (list vg "--leak-check=full"
+                                                  "--errors-for-leak-kinds=definite,indirect"
+                                                  "--error-exitcode=99" (sh/path-join tmp "bp25_scalar"))
+                                            "")))
+                   (check (and (fx= (at vr 0) 0) (s/contains (at vr 1) "M13_BP_BUG25_DRIVER_OK"))
+                          (cat "driver Valgrind Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 2)))
+                   (say "  [ok] driver Valgrind Memcheck: 0 errors, 0 leaks"))))))
     (sh/rm-rf tmp)
     (say "  [ok] gate 1: in-process FFI write CPU_WPACK invalidation, scale ABA and DLPack alignment")
     t))

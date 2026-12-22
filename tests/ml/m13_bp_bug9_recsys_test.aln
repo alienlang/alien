@@ -15,8 +15,8 @@
 ;;; It also pins finite rows (dequantize around +-FLT_MAX / 255, negative scales, SIMD tails, pack bytes)
 ;;; bit for bit against a pure reference.
 ;;;
-;;; The probes live in tests/ml/fixtures/m13_bp_bug9_driver.c, which compiles the daemon source in and arms
-;;; FE_INVALID | FE_OVERFLOW per case. It is built with gcc -march=native (AVX-512 when the host has it), gcc
+;;; The probes live in tests/ml/fixtures/m13_bp_bug9_driver.aln (linked against a thin C shim that
+;;; includes alien_ml_rt.c) and arm FE_INVALID | FE_OVERFLOW per case. It is built with gcc -march=native (AVX-512 when the host has it), gcc
 ;;; scalar (-mno-avx512f -mno-avx2), clang -march=native when present, and with ASan+UBSan (portable and
 ;;; -march=native) when a compiler can (ALIEN_ML_SAN_CC overrides the probe). Missing tools print "[SKIP] <check>: <tool> not found".
 
@@ -36,11 +36,33 @@
 (def- san-flags () -> (list str)
   (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
 
+;; Razor-thin C boundary shim exposing the static QComms INT8 helpers and feenableexcept.
+(def- bp9-shim-src () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#define main rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#include <fenv.h>\n"
+       "int feenableexcept(int);\n"
+       "int32_t bp9_shim_has_avx512(void) {\n"
+       "#if defined(__AVX512F__)\n"
+       "  return 1;\n"
+       "#else\n"
+       "  return 0;\n"
+       "#endif\n"
+       "}\n"
+       "int32_t bp9_shim_arm_traps(void) { return feenableexcept(FE_INVALID | FE_OVERFLOW); }\n"
+       "void bp9_shim_unpack(const uint8_t *w, int64_t n, int64_t rd, float *out) { rt_dist_quant_unpack_buf(w, n, RT_DIST_Q_INT8, rd, out); }\n"
+       "int32_t bp9_shim_check_finite(const float *b, int64_t n) { return rt_dist_check_finite_f32(b, n) ? 1 : 0; }\n"
+       "int32_t bp9_shim_pack(const float *r, int64_t n, int64_t rd, uint8_t *d) { return rt_dist_quant_pack_buf(r, n, RT_DIST_Q_INT8, rd, d) ? 1 : 0; }\n"
+       "float bp9_shim_stored_scale(double sd, double qm, float mn, float mx) { return rt_tbe_quant_stored_scale(sd, qm, mn, mx); }\n"
+       "uint32_t bp9_shim_q_scalar(float x, float mn, float inv) { return (uint32_t)rt_dist_quant_int8_f32_scalar(x, mn, inv); }\n"))
+
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((id str) (cc str) (opt (list str)) (out str)) -> any
+(def- job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str)) -> any
   (vec id (append (cons cc opt)
                   (append (strict-flags)
-                          (list "tests/ml/fixtures/m13_bp_bug9_driver.c" "-o" out "-pthread" "-ldl" "-lm")))
+                          (list shim aln-o "-o" out "-pthread" "-ldl" "-lm")))
        nil nil 1800))
 
 ;; Prints each line of lines with the prefix.
@@ -55,12 +77,13 @@
 (struct Build (label str) (cc str) (opt (list str)) (exe str))
 
 ;; Collects the compile jobs of the builds that have a compiler.
-(def- build-jobs ((bs (list Build)) (acc (list any))) -> (list any)
+(def- build-jobs ((bs (list Build)) (shim str) (aln-o str) (acc (list any))) -> (list any)
   (cond
     ((null bs) (reverse acc))
-    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) acc))
+    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) shim aln-o acc))
     (t (let ((b (car bs)))
-         (build-jobs (cdr bs) (cons (job (build-label b) (build-cc b) (build-opt b) (build-exe b)) acc))))))
+         (build-jobs (cdr bs) shim aln-o
+                     (cons (job (build-label b) (build-cc b) (build-opt b) shim aln-o (build-exe b)) acc))))))
 
 ;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
 (def- check-builds ((results (list any)) (bad i64)) -> i64 !io
@@ -106,17 +129,26 @@
 
 ;; Builds every driver variant in parallel, runs each one, and fails on any failed build or case.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_root (check "run from the repo root (tests/ml/fixtures/m13_bp_bug9_driver.c not found)"
-                       (sh/file-p "tests/ml/fixtures/m13_bp_bug9_driver.c")))
+  (let* ((_root (check "run from the repo root (tests/ml/fixtures/m13_bp_bug9_driver.aln not found)"
+                       (sh/file-p "tests/ml/fixtures/m13_bp_bug9_driver.aln")))
+         (al (if (sh/exec-p "build/alien") "build/alien" (tool "alien")))
+         (_al (check "alien compiler not found" (fx> (len al) 0)))
          (gcc (tool "gcc"))
          (_g (if (equal gcc "") (print "[SKIP] gcc driver builds: gcc not found") nil))
          (clang (tool "clang"))
          (_c (if (equal clang "") (print "[SKIP] clang driver build: clang not found") nil))
          (tmp (sh/mktemp-dir "alien-m13-bp9"))
+         (shim (sh/path-join tmp "bp9_shim.c"))
+         (aln-o (sh/path-join tmp "m13_bp_bug9_driver.o"))
+         (_ws (write-file shim (bp9-shim-src)))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m13_bp_bug9_driver.aln"
+                                "--out-obj" aln-o) ""))
+         (_ab (check (cat "compile m13_bp_bug9_driver.aln: " (at ab 2)) (fx= (at ab 0) 0)))
          (san (rb/san-cc-for (san-flags) tmp))
          (_s (if (equal san "") (print "[SKIP] ASan+UBSan driver: sanitizer-capable compiler not found") nil))
          (bs (builds gcc clang san tmp))
-         (jobs (build-jobs bs nil))
+         (jobs (build-jobs bs shim aln-o nil))
          (_j (check "a C11 compiler (gcc or clang) is required" (not (null jobs))))
          (build-bad (check-builds (sh/run-parallel 5 jobs) 0))
          (_b (check (cat (str build-bad) " driver build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))
