@@ -479,13 +479,64 @@
              (fail (cat "oddw-rpc bad val=" (str v)))))
         ((:after 5000) (fail (cat "oddw-rpc timeout at round=" (str i))))))))
 
-;; Child mode --rpc-oddw: 200 rounds of 1:1 immediate RPC to main under non-multiple-of-8 worker counts (W=9/12/20).
+;; Child mode --rpc-oddw: 200 rounds of 1:1 immediate RPC to main under non-multiple-of-8 worker counts (W=1/9/12/20).
 (def- run-rpc-oddw-mode () -> i64 (!io !actors)
   (let* ((me (self))
          (w (spawn oddw-echo (list me)))
          (got (oddw-rpc-loop w 0 200 0)))
     (send w -1)
     (print (cat "ODDW-OK=" (str got)))
+    0))
+
+;; Spawn-arg worker: receives one delta, adds inline spawn arg (stored at act+224 while act+112!=0), replies to me.
+(def- spawn-arg-echo ((arg i64) (me pid)) -> i64 !actors
+  (let ((v (recv)))
+    (send me (fx+ arg (int v)))
+    0))
+
+;; Run n rounds of spawning an actor with large inline arg (9000000 > MAX_MBOX=2) and immediately sending 1.
+(def- spawn-arg-mbox-loop ((me pid) (i i64) (n i64) (ok i64)) -> i64 !actors
+  (if (fx>= i n) ok
+    (let ((ch (spawn spawn-arg-echo (list 9000000 me))))
+      (send ch 1)
+      (recv-match
+        (v (if (and (fixnump v) (fx= (int v) 9000001))
+             (spawn-arg-mbox-loop me (fx+ i 1) n (fx+ ok 1))
+             (fail (cat "spawn-arg-mbox bad val=" (str v)))))
+        ((:after 5000) (fail (cat "spawn-arg-mbox timeout at i=" (str i))))))))
+
+;; Child mode --spawn-arg-mbox: guards act+112-before-act+224 acquire ordering under W=2 ALIEN_ACR_MAX_MBOX=2.
+(def- run-spawn-arg-mbox-mode () -> i64 (!io !actors)
+  (let ((got (spawn-arg-mbox-loop (self) 0 400 0)))
+    (print (cat "SPARG-OK=" (str got)))
+    0))
+
+;; Fan-in worker for W=65 bitmap alias coverage: sends immediate token to main so worker 64's SPSC ring is exercised.
+(def- w65-fanin-worker ((me pid) (id i64)) -> i64 !actors
+  (send me id)
+  0)
+
+;; Spawn n fan-in workers sequentially so round-robin placement distributes actors across all 65 workers incl. worker 64.
+(def- w65-fanin-spawn ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n) 0
+    (progn
+      (spawn w65-fanin-worker (list me i))
+      (w65-fanin-spawn me (fx+ i 1) n))))
+
+;; Collect n immediate tokens from the W=65 fan-in workers with a 5 s per-message timeout.
+(def- w65-fanin-collect ((i i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx>= i n) acc
+    (recv-match
+      (v (if (fixnump v) (w65-fanin-collect (fx+ i 1) n (fx+ acc (int v)))
+           (fail (cat "w65-fanin bad val=" (str v)))))
+      ((:after 5000) (fail (cat "w65-fanin timeout at i=" (str i)))))))
+
+;; Child mode --w65-fanin: 130 actors across W=65 workers (hitting worker 64 -> bitmap alias bit 0 = 64 & 63).
+(def- run-w65-fanin-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (_ (w65-fanin-spawn me 0 130))
+         (sum (w65-fanin-collect 0 130 0)))
+    (print (cat "W65-OK=" (str sum)))
     0))
 
 ;; Detached-DOWN cap=1 receiver: monitors ch, parks detached, then receives both cap-exempt 'down and ordinary 42.
@@ -843,6 +894,9 @@
          (rpw (reexec-self (list "ALIEN_ACR_WORKERS=16" "ALIEN_ACR_TC_CACHE=0") nil "--parkw-fifo"))
          (_okpw (if (and (fx= (nth 0 rpw) 0) (fx= (marker-int (nth 1 rpw) "PARKW-OK=") 1280)) 0
                   (fail (cat "parkw-fifo rc=" (str (nth 0 rpw)) " err=" (nth 2 rpw)))))
+         (rw1 (reexec-self (list "ALIEN_ACR_WORKERS=1") nil "--rpc-oddw"))
+         (_okw1 (if (and (fx= (nth 0 rw1) 0) (fx= (marker-int (nth 1 rw1) "ODDW-OK=") 200)) 0
+                  (fail (cat "rpc-oddw W=1 rc=" (str (nth 0 rw1)) " err=" (nth 2 rw1)))))
          (rw9 (reexec-self (list "ALIEN_ACR_WORKERS=9") nil "--rpc-oddw"))
          (_okw9 (if (and (fx= (nth 0 rw9) 0) (fx= (marker-int (nth 1 rw9) "ODDW-OK=") 200)) 0
                   (fail (cat "rpc-oddw W=9 rc=" (str (nth 0 rw9)) " err=" (nth 2 rw9)))))
@@ -852,6 +906,12 @@
          (rw20 (reexec-self (list "ALIEN_ACR_WORKERS=20") nil "--rpc-oddw"))
          (_okw20 (if (and (fx= (nth 0 rw20) 0) (fx= (marker-int (nth 1 rw20) "ODDW-OK=") 200)) 0
                    (fail (cat "rpc-oddw W=20 rc=" (str (nth 0 rw20)) " err=" (nth 2 rw20)))))
+         (rw65 (reexec-self (list "ALIEN_ACR_WORKERS=65") nil "--w65-fanin"))
+         (_okw65 (if (and (fx= (nth 0 rw65) 0) (fx= (marker-int (nth 1 rw65) "W65-OK=") 8385)) 0
+                   (fail (cat "w65-fanin W=65 rc=" (str (nth 0 rw65)) " err=" (nth 2 rw65)))))
+         (rsp (reexec-self (list "ALIEN_ACR_WORKERS=2" "ALIEN_ACR_MAX_MBOX=2") nil "--spawn-arg-mbox"))
+         (_oksp (if (and (fx= (nth 0 rsp) 0) (fx= (marker-int (nth 1 rsp) "SPARG-OK=") 400)) 0
+                  (fail (cat "spawn-arg-mbox W=2 rc=" (str (nth 0 rsp)) " err=" (nth 2 rsp)))))
          (rdd (reexec-self (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_MAX_MBOX=1") nil "--det-down-cap1"))
          (_okdd (if (and (fx= (nth 0 rdd) 0) (fx= (marker-int (nth 1 rdd) "DETDOWN-OK=") 40)) 0
                   (fail (cat "det-down-cap1 rc=" (str (nth 0 rdd)) " err=" (nth 2 rdd))))))
@@ -872,6 +932,8 @@
       ((and (pairp args) (equal (car args) "--m1-cap")) (run-m1-mode))
       ((and (pairp args) (equal (car args) "--parkw-fifo")) (run-parkw-mode))
       ((and (pairp args) (equal (car args) "--rpc-oddw")) (run-rpc-oddw-mode))
+      ((and (pairp args) (equal (car args) "--w65-fanin")) (run-w65-fanin-mode))
+      ((and (pairp args) (equal (car args) "--spawn-arg-mbox")) (run-spawn-arg-mbox-mode))
       ((and (pairp args) (equal (car args) "--det-down-cap1")) (run-det-down-mode))
       (t
        (let* ((p1 (phase1-n4))
