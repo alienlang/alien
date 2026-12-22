@@ -2359,18 +2359,16 @@
 
 (def xa-air-r2j-loop (fn (rem i64)) (xa-air-r2j-loop-ex fn rem -1))
 
-;; ============================================================================
-;; W2-2B: General-Purpose Recursive Leaf Base-Case Inlining at Self-Call Sites.
-;; ============================================================================
-
-;; Recognize a self-recursive call/alloc-free leaf base case at entry (stores allowed; cloned faithfully):
-;;   entry -> [optional cold-trap-guarded fallthrough b1] -> br (l.eq (l.val.bits p_k) (i C)) base_blk rec_blk
-;; where `base_blk` is call/alloc-free (<= 6 insts) ending in `(ret rv)`.
+;; Recursive leaf base-case inlining at self-call sites (entry -> [trap] -> base/rec).
+;; True when insts[i..n) avoid calls, allocations, frames, regions, and hidden branches.
 (def- xa-air-r2rl-pure-insts-p ((insts vec) (i i64) (n i64))
   (if (fx>= i n) t
     (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
-      (if (or (xa-air-v-any-call-op-p op) (equal op "h.refine") (equal op "l.alloc") (equal op "l.alloc.clo")
-              (equal op "h.arena.enter") (equal op "h.arena.exit") (equal op "h.catch.enter") (equal op "h.catch.exit"))
+      (if (or (xa-air-v-any-call-op-p op) (equal op "h.refine") (equal op "h.case")
+              (equal op "l.alloc") (equal op "l.alloc.fill") (equal op "l.alloc.clo")
+              (equal op "l.alloca") (equal op "l.fp.get") (equal op "l.clo.self")
+              (equal op "h.arena.enter") (equal op "h.arena.exit")
+              (equal op "h.catch.enter") (equal op "h.catch.exit"))
         nil (xa-air-r2rl-pure-insts-p insts (fx+ i 1) n)))))
 
 (def xa-air-r2rl-cold-trap-p (blk)
@@ -2415,7 +2413,8 @@
                  (tmc (xa-air-blk-term bchk)))
             (if (or (null tmc) (not (equal (str (xa-air-term-op tmc)) "br")) (not (null (xa-air-term-attrs tmc)))
                     (not (xa-air-r2rl-blk-plain-p bchk inst-tgts))
-                    (and (fx>= trap-bid 0) (has inst-tgts (str (xa-air-blk-name (vec-ref blocks trap-bid)))))
+                    (and (fx>= trap-bid 0) (not (xa-air-r2rl-trap-clonable-p
+                                                  (vec-ref blocks trap-bid) inst-tgts)))
                     (not (xa-air-r2rl-pure-insts-p ichk 0 (vec-len ichk))) (fx> (vec-len ichk) 8))
               nil
               (let* ((tasc (xa-air-term-args tmc))
@@ -2480,6 +2479,13 @@
         (let* ((iv (xa-air-blk-insts blk)) (hit (xa-air-r2rl-find-inst iv 0 (vec-len iv) fname np)))
           (if (null hit) (xa-air-r2rl-find-site blocks (fx+ b 1) lim fname np skip-m inst-tgts) (cons b hit)))))))
 
+;; A cold fragment may end with an audited nonreturning runtime trap call.
+(def- xa-air-r2rl-trap-clonable-p (blk inst-tgts)
+  (let* ((iv (xa-air-blk-insts blk)) (n (vec-len iv)))
+    (and (xa-air-r2rl-blk-plain-p blk inst-tgts) (fx<= n 8)
+         (xa-air-r2rl-pure-insts-p iv 0
+           (if (and (fx> n 0) (xa-air-r3mb-trap-rt-p (vec-ref iv (fx- n 1))))
+             (fx- n 1) n)))))
 ;; Inline the matched leaf base case at self-call site `(bid idx call-ins)` in `fn`.
 (def- xa-air-r2rl-apply (fn spec site (seq i64))
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn))
@@ -2505,8 +2511,7 @@
                            (xa-air-opt-ll-facts-cover-p c-fs (xa-air-opt-ll-arg-facts rv-sub vt blocks))))))
       fn
       (let* ((sfx (xa-air-r2-pick-sfx "_rl" (map-keys dset3) nil vt bi seq))
-         (vren (xa-air-r2u-build-vren (map-keys dset3) sfx (map)))
-         (lset-n (map))
+         (vren (xa-air-r2u-build-vren (map-keys dset3) sfx (map))) (no-b (map))
          (argk (nth pidx cargs))
          (vb-nm (xa-air-opt-loop-fresh-blk "_rlb_" "" seq vt (map)))
          (cmp-nm (xa-air-opt-loop-fresh-blk "_rlc_" "" seq vt (put (map) vb-nm t)))
@@ -2534,28 +2539,29 @@
                   (xa-air-inst-facts cins) (xa-air-inst-src cins) (xa-air-inst-attrs cins)))
          (nb-slow (xa-air-mk-blk -1 slow-nm nil (xa-air-list-to-vec (list cins2))
                     (xa-air-mkt1 "jump" (list 'blk-ref cont-nm (list (list 'var rsl-nm))) nil nil) nil))
-         (rv-r (car (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (list rv) vren lset-n "" "" sfx nil) pmap nil)))
-         (i0-r (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts b0) 0 (vec-len (xa-air-blk-insts b0)) vren lset-n "" "" sfx nil) pmap))
-         (ib-r (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts bbase) 0 (vec-len (xa-air-blk-insts bbase)) vren lset-n "" "" sfx nil) pmap))
+         (rv-r (car (xa-air-rgp-clone-ops (list rv) vren no-b "" pmap)))
+         (i0-r (xa-air-rgp-clone-insts b0 vren no-b "" pmap))
+         (ib-r (xa-air-rgp-clone-insts bbase vren no-b "" pmap))
          (extra (if (fx= chk-bid 0)
                   (let* ((fi (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix i0-r 0 (vec-len i0-r) nil))
                                                                  (reverse (xa-air-opt-gvn-prefix ib-r 0 (vec-len ib-r) nil)))))
                          (nb-fast (xa-air-mk-blk -1 fast-nm nil fi (xa-air-mkt1 "jump" (list 'blk-ref cont-nm (list rv-r)) nil nil) nil)))
                     (list nb-fast nb-slow nb-cont))
-                  (let* ((ic-r (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts bchk) 0 (vec-len (xa-air-blk-insts bchk)) vren lset-n "" "" sfx nil) pmap))
-                         (c0-op (car (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (list (nth 0 (xa-air-term-args (xa-air-blk-term b0)))) vren lset-n "" "" sfx nil) pmap nil)))
+                  (let* ((ic-r (xa-air-rgp-clone-insts bchk vren no-b "" pmap))
+                         (c0 (car (xa-air-term-args (xa-air-blk-term b0))))
+                         (c0-op (car (xa-air-rgp-clone-ops (list c0) vren no-b "" pmap)))
                          (nb-fast (xa-air-mk-blk -1 fast-nm nil i0-r
                                     (xa-air-mk-term "br" (if t-is-chk (list c0-op (list 'blk-ref fchk-nm nil) (list 'blk-ref ftrap-nm nil))
                                                            (list c0-op (list 'blk-ref ftrap-nm nil) (list 'blk-ref fchk-nm nil))) nil nil) nil))
                          (fc-is (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix ic-r 0 (vec-len ic-r) nil))
                                                                     (reverse (xa-air-opt-gvn-prefix ib-r 0 (vec-len ib-r) nil)))))
                          (nb-fchk (xa-air-mk-blk -1 fchk-nm nil fc-is (xa-air-mkt1 "jump" (list 'blk-ref cont-nm (list rv-r)) nil nil) nil))
-                         (btr (vec-ref blocks trap-bid)) (tr-tm (xa-air-blk-term btr))
-                         (tr-is (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts btr) 0 (vec-len (xa-air-blk-insts btr)) vren lset-n "" "" sfx nil) pmap))
-                         (tr-tm1 (xa-air-mk-term (xa-air-term-op tr-tm)
-                                   (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (xa-air-term-args tr-tm) vren lset-n "" "" sfx nil) pmap nil)
-                                   (xa-air-term-src tr-tm) (xa-air-term-attrs tr-tm)))
-                         (nb-ftrap (xa-air-mk-blk -1 ftrap-nm nil tr-is tr-tm1 (list "cold"))))
+                         (btr (vec-ref blocks trap-bid)) (tm (xa-air-blk-term btr))
+                         (tr-is (xa-air-rgp-clone-insts btr vren no-b "" pmap))
+                         (ta (xa-air-rgp-clone-ops (xa-air-term-args tm) vren no-b "" pmap))
+                         (tr-new (xa-air-mk-term (xa-air-term-op tm) ta
+                                   (xa-air-term-src tm) (xa-air-term-attrs tm)))
+                         (nb-ftrap (xa-air-mk-blk -1 ftrap-nm nil tr-is tr-new (list "cold"))))
                     (list nb-fast nb-fchk nb-ftrap nb-slow nb-cont))))
          (blks1 (xa-air-r2-apply-edits blocks 0 nb (put (map) bid nb-head) nil))
          (blks2 (xa-air-opt-l-append-blks blks1 0 nb extra nil)))
