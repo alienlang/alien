@@ -2,6 +2,9 @@
 ;;;
 ;;; First in `RENDER_MODULES`, so the common macros are available to all later shards.
 
+(import surface.sexpr :as sx)
+(import surface.alien_h :as ah)
+
 ;;; ============================================================================
 ;;; Section 1: Pure Macros, I/O, String, List, Path & Formatting Utilities
 ;;; ============================================================================
