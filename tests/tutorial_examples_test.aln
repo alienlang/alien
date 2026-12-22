@@ -1,0 +1,138 @@
+#!/usr/bin/env alien-run
+;;; tests/tutorial_examples_test.aln -- Executable CI gate for all 6 beginner tutorial lessons & 54 rendered views
+;;; Verifies every examples/tutorial/01..06*.aln lesson compiles & emits EXACT expected stdout lines in order under --strict-types,
+;;; Lesson 1 runs directly under alien-run, Lesson 4 passes --caps none while Lesson 1's !io fails --caps none on stderr,
+;;; Lesson 6 passes --verify-native --caps none, and all 54 checked-in rendered views under docs/rendered/<lang>/examples/tutorial/
+;;; are regular non-symlink files matching fresh live `build/alien-render` output byte-for-byte.
+
+(import sh)
+(import str :as s)
+
+(def- fail-msg ((msg str)) -> i64 !io
+  (print-err (cat "[FAIL] tutorial_examples_test: " msg))
+  1)
+
+(def- all-subs-p ((hay str) (subs (list str))) -> bool
+  (cond
+    ((null subs) t)
+    ((s/contains hay (car subs)) (all-subs-p hay (cdr subs)))
+    (t nil)))
+
+;; Drops non-program `Built ...` compiler status lines and blank lines from stdout.
+(def- normalize-stdout-loop ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (or (equal ln "") (s/starts-with ln "Built "))
+        (normalize-stdout-loop (cdr lines) acc)
+        (normalize-stdout-loop (cdr lines) (cons ln acc))))))
+
+;; Asserts rc=0 and that stdout (minus any `Built ...` line) matches `expect-lines` line-for-line in exact order.
+(def- check-stdout-lines ((label str) (argv (list str)) (expect-lines (list str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (str (at r 1)))
+         (err (str (at r 2)))
+         (got (normalize-stdout-loop (s/split-lines out) nil)))
+    (if (and (fx= rc 0) (equal got expect-lines))
+      (progn (print (cat "  [PASS] " label)) t)
+      (progn
+        (print-err (cat "  [FAIL] " label " (rc=" (str rc) ")\n  expected: " (str expect-lines)
+                        "\n  got:      " (str got) "\n  stderr:   " err))
+        nil))))
+
+;; Asserts rc=0 and all required substrings appear on stdout (used for variable-timing/hash --verify-native report).
+(def- check-stdout-subs ((label str) (argv (list str)) (expect-subs (list str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (str (at r 1)))
+         (err (str (at r 2))))
+    (if (and (fx= rc 0) (all-subs-p out expect-subs))
+      (progn (print (cat "  [PASS] " label)) t)
+      (progn
+        (print-err (cat "  [FAIL] " label " (rc=" (str rc) ")\n  stdout: " out "\n  stderr: " err))
+        nil))))
+
+;; Asserts non-zero exit code and required error tokens on stderr.
+(def- check-stderr-fail ((label str) (argv (list str)) (expect-subs (list str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (str (at r 1)))
+         (err (str (at r 2))))
+    (if (and (not (fx= rc 0)) (all-subs-p err expect-subs))
+      (progn (print (cat "  [PASS] " label)) t)
+      (progn
+        (print-err (cat "  [FAIL] " label " (expected non-zero rc, got rc=" (str rc) ")\n  stdout: " out "\n  stderr: " err))
+        nil))))
+
+;; True iff path exists as a regular non-symlink file via sys-lstat (S_IFMT=0170000=61440, S_IFREG=0100000=32768).
+(def- reg-nonsym-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat path)))))
+    (if (and (eq (at r 0) 'ok) (not (null (at r 1))))
+      (fx= (fxand (nth 2 (at r 1)) 61440) 32768)
+      nil)))
+
+(def- check-stems-loop ((render str) (lang str) (ext str) (stems (list str))) -> bool (!io !fs-ro !exec !try)
+  (if (null stems)
+    t
+    (let* ((stem (car stems))
+           (src (cat "examples/tutorial/" stem ".aln"))
+           (p (cat "docs/rendered/" lang "/examples/tutorial/" stem ext)))
+      (if (not (reg-nonsym-p p))
+        (progn (print-err (cat "  [FAIL] missing or non-regular/symlink rendered view: " p)) nil)
+        (let* ((live (sh/exec-cmd (list render "--lang" lang src) ""))
+               (disk (read-file p)))
+          (if (and (fx= (at live 0) 0) (equal disk (str (at live 1))) (fx> (len disk) 0))
+            (check-stems-loop render lang ext (cdr stems))
+            (progn
+              (print-err (cat "  [FAIL] rendered view drift vs live alien-render: " p " (rc=" (str (at live 0)) ")"))
+              nil)))))))
+
+(def- check-rendered-loop ((render str) (langs (list (pair str str))) (stems (list str))) -> bool (!io !fs-ro !exec !try)
+  (if (null langs)
+    t
+    (let* ((lang (car (car langs)))
+           (ext (cdr (car langs)))
+           (ok (check-stems-loop render lang ext stems)))
+      (and ok (check-rendered-loop render (cdr langs) stems)))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((alien "build/alien")
+         (arun "build/alien-run")
+         (render "build/alien-render")
+         (ok1a (check-stdout-lines "Lesson 1 via alien-run (01_hello_ledger.aln)"
+                 (list arun "--no-cache" "examples/tutorial/01_hello_ledger.aln")
+                 (list "Ledger total: $40.35")))
+         (ok1b (check-stdout-lines "Lesson 1 native --strict-types (01_hello_ledger.aln)"
+                 (list alien "--strict-types" "--file" "examples/tutorial/01_hello_ledger.aln" "--run" "xa-cli-main")
+                 (list "Ledger total: $40.35")))
+         (ok2 (check-stdout-lines "Lesson 2 (02_data_and_match.aln)"
+                (list alien "--strict-types" "--file" "examples/tutorial/02_data_and_match.aln" "--run" "main")
+                (list "Categories: food, travel, tools, other:swag" "Reimbursable cents: 21900" "0")))
+         (ok3 (check-stdout-lines "Lesson 3 (03_types_and_result.aln)"
+                (list alien "--strict-types" "--lib-dir" "lib" "--file" "examples/tutorial/03_types_and_result.aln" "--run" "main")
+                (list "OK: travel = 8900c" "ERR: empty category tag" "ERR: amount must be positive" "0")))
+         (ok4 (check-stdout-lines "Lesson 4 pure (--caps none PASS)"
+                (list alien "--strict-types" "--caps" "none" "--file" "examples/tutorial/04_effects_and_caps.aln" "--run" "main")
+                (list "37040")))
+         (ok4b (check-stderr-fail "Lesson 4 contrast (--caps none blocks Lesson 1 !io on stderr)"
+                 (list alien "--strict-types" "--caps" "none" "--file" "examples/tutorial/01_hello_ledger.aln" "--run" "xa-cli-main")
+                 (list "Capability error" "!io")))
+         (ok5 (check-stdout-lines "Lesson 5 (05_parallel_and_unique.aln)"
+                (list alien "--strict-types" "--file" "examples/tutorial/05_parallel_and_unique.aln" "--run" "main")
+                (list "Batch A=1000 Batch B=2100 After in-place update=1400" "0")))
+         (ok6 (check-stdout-lines "Lesson 6 run (06_prove_it.aln)"
+                (list alien "--strict-types" "--caps" "none" "--file" "examples/tutorial/06_prove_it.aln" "--run" "demo")
+                (list "#(2500 0 55)")))
+         (ok6v (check-stdout-subs "Lesson 6 verify (--verify-native --caps none)"
+                 (list alien "--verify-native" "--caps" "none" "--file" "examples/tutorial/06_prove_it.aln")
+                 (list "[VERIFIED-NATIVE]" "contracts=3, specs=3")))
+         (langs (list (cons "py" ".py") (cons "js" ".js") (cons "ts" ".ts")
+                      (cons "rust" ".rs") (cons "go" ".go") (cons "erlang" ".erl")
+                      (cons "cpp" ".cpp") (cons "swift" ".swift") (cons "kotlin" ".kt")))
+         (stems (list "01_hello_ledger" "02_data_and_match" "03_types_and_result"
+                      "04_effects_and_caps" "05_parallel_and_unique" "06_prove_it"))
+         (ok7 (check-rendered-loop render langs stems)))
+    (if (and ok1a ok1b ok2 ok3 ok4 ok4b ok5 ok6 ok6v ok7)
+      (progn (print "[PASS] tutorial_examples_test: all 6 lessons (exact lines), --caps none, --verify-native, and 54/54 byte-exact rendered views verified") 0)
+      (fail-msg "one or more tutorial checks failed"))))
