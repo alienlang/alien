@@ -3721,6 +3721,9 @@
     (vec "WavCheckedExtracted" 'extracted "bench/verify/wav_checked/WavCheckedExtracted.lean"
          "lib/wav_checked.aln"
          "@manifest:bench/verify/wav_checked/wav_roots.txt")
+    (vec "BmpCheckedExtracted" 'extracted "bench/verify/bmp_checked/BmpCheckedExtracted.lean"
+         "lib/bmp_checked.aln"
+         "@manifest:bench/verify/bmp_checked/bmp_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11340,6 +11343,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict wav_checked Init-only allowlist")))
          ((null (member "WavCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import WavCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "BmpCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "BmpCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict bmp_checked Init-only allowlist")))
+         ((null (member "BmpCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import BmpCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
