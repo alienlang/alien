@@ -19,7 +19,7 @@
           poly-equal poly-square-free poly-roots-rational poly-sturm poly-count-roots poly-count-real-roots
           poly-from-expr poly-to-expr poly-x poly-const
           Rat CasLimits cas-limits cas-default-limits cas-limits-view
-          rat-make rat-valid? rat-add rat-sub rat-mul rat-div rat-cmp rat-pow
+          rat-make rat-valid? rat-add rat-sub rat-mul rat-div rat-cmp rat-pow rat-sum-b rat-times-b rat-quot-b
           cas-poly-make cas-poly-from-ints cas-poly-coefficients cas-poly-add cas-poly-sub cas-poly-mul
           cas-poly-divmod cas-poly-eval cas-poly-deriv cas-poly-gcd cas-poly-xgcd cas-poly-sqfree
           cas-poly-resultant cas-poly-rational-roots cas-poly-sturm-chain cas-poly-sign-at)
@@ -750,26 +750,38 @@
       (if (and (fits? n (vec-ref policy 5)) (fits? d (vec-ref policy 5))) (q/rat-make n d)
         (r/Err "cas: coefficient bit limit"))))
 
-  ;; Adds with the shared denominator gcd removed before multiplying.
-  (def- rat-sum-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
-    (let* ((d1 (q/rat-den a)) (d2 (q/rat-den b)) (g (q/igcd d1 d2)) (u (/ d1 g)) (v (/ d2 g)))
-      (bit-let x (bounded-times (q/rat-num a) v caps)
-        (bit-let y (bounded-times (q/rat-num b) u caps)
-          (bit-let n (bounded-plus x y caps)
-            (let ((h (q/igcd n g)))
-              (bit-let d (bounded-times u (/ d2 h) caps) (q/rat-make (/ n h) d))))))))
+  ;; Adds two canonical in-range rationals under cached Bounds (fast integer path skips gcd when both denominators are 1).
+  (def rat-sum-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
+    (let ((d1 (q/rat-den a)) (d2 (q/rat-den b)))
+      (if (and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1))
+        (bit-let n (bounded-plus (q/rat-num a) (q/rat-num b) caps) (r/Ok (q/rat-from-int n)))
+        (let* ((g (q/igcd d1 d2)) (u (/ d1 g)) (v (/ d2 g)))
+          (bit-let x (bounded-times (q/rat-num a) v caps)
+            (bit-let y (bounded-times (q/rat-num b) u caps)
+              (bit-let n (bounded-plus x y caps)
+                (let ((h (q/igcd n g)))
+                  (bit-let d (bounded-times u (/ d2 h) caps) (q/rat-make (/ n h) d))))))))))
 
-  ;; Multiplies with cross-cancellation, checking each remaining product in advance.
-  (def- rat-times-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
+  ;; Multiplies two canonical in-range rationals under cached Bounds with cross-cancellation (integer fast path skips gcd).
+  (def rat-times-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
     (let ((n1 (q/rat-num a)) (n2 (q/rat-num b)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
-      (if (or (= n1 0) (= n2 0)) (r/Ok (q/rat-zero))
-        (let ((g (q/igcd n1 d2)) (h (q/igcd n2 d1)))
-          (bit-let n (bounded-times (/ n1 g) (/ n2 h) caps)
-            (bit-let d (bounded-times (/ d1 h) (/ d2 g) caps) (q/rat-make n d)))))))
+      (cond ((or (= n1 0) (= n2 0)) (r/Ok (q/rat-zero)))
+            ((and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1))
+             (bit-let n (bounded-times n1 n2 caps) (r/Ok (q/rat-from-int n))))
+            (t (let ((g (q/igcd n1 d2)) (h (q/igcd n2 d1)))
+                 (bit-let n (bounded-times (/ n1 g) (/ n2 h) caps)
+                   (bit-let d (bounded-times (/ d1 h) (/ d2 g) caps) (q/rat-make n d))))))))
 
-  ;; Divides only after establishing a nonzero divisor.
-  (def- rat-quot-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
-    (ok-let ((inv (q/rat-inv b))) (rat-times-b a inv caps)))
+  ;; Divides two canonical in-range rationals under cached Bounds (fast integer division avoids rat-inv/gcd).
+  (def rat-quot-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
+    (let ((d1 (q/rat-den a)) (d2 (q/rat-den b)))
+      (if (and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1))
+        (let ((n1 (q/rat-num a)) (n2 (q/rat-num b)))
+          (cond ((and (fixnump n2) (fx= n2 1)) (r/Ok a))
+                ((and (fixnump n2) (fx= n2 -1)) (bit-let v (bounded-times n1 -1 caps) (r/Ok (q/rat-from-int v))))
+                ((and (fixnump n1) (fixnump n2) (not (fx= n2 0)) (fx= (fxmod n1 n2) 0)) (r/Ok (q/rat-from-int (fx/ n1 n2))))
+                (t (ok-let ((inv (q/rat-inv b))) (rat-times-b a inv caps)))))
+        (ok-let ((inv (q/rat-inv b))) (rat-times-b a inv caps)))))
 
   ;; Checks both raw operands once before selecting a rational operation.
   (def- (rat-op a b c) ((lim a) (x b) (y c) (op i64)) -> (r/Result Rat str)
@@ -937,18 +949,25 @@
     (ok-let ((l (cas-limits-view lim)))
       (if (poly-valid-b? p l) (deriv-b (as-poly p) l (poly-deg (as-poly p)) nil) (r/Err "cas: invalid polynomial"))))
 
-  ;; Integralizes rational coefficients against their least common denominator.
+  ;; Integralizes rational coefficients against their least common denominator (fast O(1) skip for integer den == 1).
   (def- den-lcm-b ((xs (list Rat)) (cur int) (b Bounds)) -> (r/Result int str)
     (if (null xs) (r/Ok cur)
       (let ((d (q/rat-den (car xs))))
-        (bit-let next (bounded-times (/ cur (q/igcd cur d)) d b)
-          (den-lcm-b (cdr xs) next b)))))
+        (if (and (fixnump d) (fx= d 1))
+          (den-lcm-b (cdr xs) cur b)
+          (bit-let next (bounded-times (/ cur (q/igcd cur d)) d b)
+            (den-lcm-b (cdr xs) next b))))))
+
+  ;; Fast high-to-low numerator extraction when lcm == 1 (all coefficients already integral).
+  (def- clear-ints-1 ((xs (list Rat)) (acc (list int))) -> (list int)
+    (if (null xs) acc (clear-ints-1 (cdr xs) (cons (q/rat-num (car xs)) acc))))
 
   ;; Emits integer coefficients in reverse, which is high-to-low for a low-first input.
   (def- clear-b ((xs (list Rat)) (lcm int) (b Bounds) (acc (list int))) -> (r/Result (list int) str)
-    (if (null xs) (r/Ok acc)
-      (bit-let n (bounded-times (q/rat-num (car xs)) (/ lcm (q/rat-den (car xs))) b)
-        (clear-b (cdr xs) lcm b (cons n acc)))))
+    (cond ((null xs) (r/Ok acc))
+          ((and (fixnump lcm) (fx= lcm 1)) (r/Ok (clear-ints-1 xs acc)))
+          (t (bit-let n (bounded-times (q/rat-num (car xs)) (/ lcm (q/rat-den (car xs))) b)
+               (clear-b (cdr xs) lcm b (cons n acc))))))
 
   ;; Preserves the positive scale needed to recover the rational resultant.
   (def- integral-b ((p Poly) (b Bounds)) -> (r/Result (pair int (list int)) str)
@@ -1054,10 +1073,14 @@
   ;; 64 verified 28-bit Crandall primes p = 2^28 - d (d <= 1175) encoded as ASCII (p_{i-1}-p_i)/2 gaps from p0 = 268435399.
   (def- prime-gaps () -> str "0@3<39;9?N67572469<<237515918642X873A313E54323CB2C2735B6:9N518Z4")
 
-  ;; Reduces any arbitrary signed integer x into [0, p) as an unboxed i64.
+  ;; Reduces any arbitrary signed integer x into [0, p) as an unboxed i64 (zero-idiv fast path for |x| < p).
   (def- int-mod-p ((x int) (p i64)) -> i64
-    (let* ((r (mod x p)) (ri (if (fixnump r) (fx+ r 0) 0)))
-      (if (fx< ri 0) (fx+ ri p) ri)))
+    (if (fixnump x)
+      (if (and (fx> x (fx- 0 p)) (fx< x p))
+        (if (fx< x 0) (fx+ x p) x)
+        (let ((r (fxmod x p))) (if (fx< r 0) (fx+ r p) r)))
+      (let* ((r (mod x p)) (ri (if (fixnump r) (fx+ r 0) 0)))
+        (if (fx< ri 0) (fx+ ri p) ri))))
 
   ;; Zero-idiv, zero-f64 Crandall reduction (a * b) mod p for p = 2^28 - dm (dm <= 1175, a,b < p).
   (def- crandall-mul ((a i64) (b i64) (p i64) (dm i64)) -> i64
@@ -1079,37 +1102,36 @@
       ((fx= (fxand exp 1) 1) (fp-pow (crandall-mul base base p dm) (fxshr exp 1) p dm (crandall-mul acc base p dm)))
       (t (fp-pow (crandall-mul base base p dm) (fxshr exp 1) p dm acc))))
 
-  ;; Reduces descending integer list xs into low-to-high (!vec i64) mod p.
-  (def- list-mod-p ((xs (list int)) (i i64) (p i64) (out (!vec i64))) -> (!vec i64)
-    (if (null xs) out (list-mod-p (cdr xs) (fx- i 1) p (put out i (int-mod-p (car xs) p)))))
+  ;; Reduces descending integer list xs into unboxed low-to-high !i64-vec mod p (reuses i64-vec runtime for zero Wasm bloat!).
+  (def- list-mod-p ((xs (list int)) (i i64) (p i64) (out !i64-vec)) -> !i64-vec
+    (if (null xs) out (list-mod-p (cdr xs) (fx- i 1) p (i64-vec-set out i (int-mod-p (car xs) p)))))
 
-  ;; Subtracts q * b[0..db-1] from a[shift..shift+db-1] mod p in place with inline zero-idiv Crandall multiply.
-  (def- fp-sub-mul ((a (!vec i64)) (b (&vec i64)) (shift i64) (j i64) (db i64) (q i64) (p i64) (dm i64)) -> (!vec i64)
+  ;; Subtracts q * b[0..db-1] from unboxed !i64-vec a[shift..shift+db-1] mod p with inline zero-idiv Crandall mul.
+  (def- fp-sub-mul ((a !i64-vec) (b &i64-vec) (shift i64) (j i64) (db i64) (q i64) (p i64) (dm i64)) -> !i64-vec
     (if (fx>= j db) a
       (let* ((idx (fx+ shift j))
-             (x (fx* q (vec-ref b j)))
+             (x (fx* q (i64-vec-ref b j)))
              (x1 (fx+ (fxand x 268435455) (fx* dm (fxshr x 28))))
              (x2 (fx+ (fxand x1 268435455) (fx* dm (fxshr x1 28))))
              (pr (if (fx>= x2 p) (fx- x2 p) x2))
-             (d (fx- (vec-ref a idx) pr)))
-        (fp-sub-mul (put a idx (if (fx< d 0) (fx+ d p) d)) b shift (fx+ j 1) db q p dm))))
+             (d (fx- (i64-vec-ref a idx) pr)))
+        (fp-sub-mul (i64-vec-set a idx (if (fx< d 0) (fx+ d p) d)) b shift (fx+ j 1) db q p dm))))
 
-  ;; In-place F_p[x] Euclidean PRS computing (deg_gcd . res_mod_p) with zero inner idiv and zero BigInt allocs.
-  ;; Pass inv-lb = 0 on outer/swapped entry to compute lc(b)^-1 mod p once per outer reduction step.
-  (def- fp-rem-step ((a (!vec i64)) (da i64) (da0 i64) (b (!vec i64)) (db i64) (lb i64) (inv-lb i64)
+  ;; In-place unboxed !i64-vec F_p[x] Euclidean PRS computing (deg_gcd . res_mod_p) with zero inner idiv and zero C calls.
+  (def- fp-rem-step ((a !i64-vec) (da i64) (da0 i64) (b !i64-vec) (db i64) (lb i64) (inv-lb i64)
                      (p i64) (dm i64) (acc i64)) -> (pair i64 i64)
     (cond
-      ((fx= inv-lb 0) (let ((l (vec-ref b db))) (fp-rem-step a da da b db l (fp-inv-loop p l 0 1 p) p dm acc)))
-      ((and (fx>= da 0) (fx= (vec-ref a da) 0)) (fp-rem-step a (fx- da 1) da0 b db lb inv-lb p dm acc))
+      ((fx= inv-lb 0) (let ((l (i64-vec-ref b db))) (fp-rem-step a da da b db l (fp-inv-loop p l 0 1 p) p dm acc)))
+      ((and (fx>= da 0) (fx= (i64-vec-ref a da) 0)) (fp-rem-step a (fx- da 1) da0 b db lb inv-lb p dm acc))
       ((fx< da db)
        (if (fx< da 0) (cons db 0)
          (let* ((sacc (if (and (fx= (fxand (fxand da0 db) 1) 1) (not (fx= acc 0))) (fx- p acc) acc))
                 (nacc (crandall-mul sacc (fp-pow lb (fx- da0 da) p dm 1) p dm)))
            (if (fx= da 0)
-             (cons 0 (crandall-mul nacc (fp-pow (vec-ref a 0) db p dm 1) p dm))
+             (cons 0 (crandall-mul nacc (fp-pow (i64-vec-ref a 0) db p dm 1) p dm))
              (fp-rem-step b db db a da 0 0 p dm nacc)))))
-      (t (let* ((q (crandall-mul (vec-ref a da) inv-lb p dm))
-                ((a1 (!vec i64)) (put (fp-sub-mul a b (fx- da db) 0 db q p dm) da 0)))
+      (t (let* ((q (crandall-mul (i64-vec-ref a da) inv-lb p dm))
+                ((a1 !i64-vec) (i64-vec-set (fp-sub-mul a b (fx- da db) 0 db q p dm) da 0)))
            (fp-rem-step a1 (fx- da 1) da0 b db lb inv-lb p dm acc)))))
 
   ;; Unified Crandall 2^28-d modular loop: when need-bits == 0 tests coprimality (returns 1 if deg_gcd == 0, else nil);
@@ -1124,8 +1146,8 @@
            (if (or (fx= (int-mod-p (car la) p) 0) (fx= (int-mod-p (car lb) p) 0))
              (modular-prs-loop la lb m n s (fx+ i 1) np p need-bits val mod-m)
              (let* ((dm (fx- 268435456 p))
-                    ((av (!vec i64)) (list-mod-p la m p (vec-make (fx+ m 1) 0)))
-                    ((bv (!vec i64)) (list-mod-p lb n p (vec-make (fx+ n 1) 0)))
+                    ((av !i64-vec) (list-mod-p la m p (i64-vec-make (fx+ m 1) 0)))
+                    ((bv !i64-vec) (list-mod-p lb n p (i64-vec-make (fx+ n 1) 0)))
                     (gr (fp-rem-step av m m bv n 0 0 p dm 1)))
                (if (fx= need-bits 0)
                  (if (fx= (car gr) 0) 1 nil)

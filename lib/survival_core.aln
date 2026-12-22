@@ -8,7 +8,7 @@
   (import ml.num :as ieee)
   (export SurvivalLimits surv-limits surv-default-limits limits-cap limits-iterations fit-budget?
     valid-data? valid-design? time-order order-i32 int-time-range vec-min-f vec-max-f fast-finite?
-    dot8-off newton-step block-end block-start dot-row
+    dot8-off dot8-z newton-step block-end block-start dot-row
     log1p softplus inverse-info maximize standard-design initial-vector fixed-newton symmetric-info anchor-design
     anchor-design-ordered anchor-design-ordered32 center-design)
 
@@ -111,6 +111,39 @@
       (let ((k (fxand n -8)))
         (dot8-tail a ao b bo k n (dot8-loop a ao b bo 0 k 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
 
+  ;; Zero-offset 8-wide SIMD dot product body over [i, lim) with step 8 (4 GPRs, full %zmm!).
+  (def- dot8-z-loop ((a &f64-vec) (b &f64-vec) (i i64) (lim i64)
+                     (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= i lim)
+      (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+      (dot8-z-loop a b (fx+ i 8) lim
+        (f64+ s0 (f64* (f64-vec-ref a i) (f64-vec-ref b i)))
+        (f64+ s1 (f64* (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1))))
+        (f64+ s2 (f64* (f64-vec-ref a (fx+ i 2)) (f64-vec-ref b (fx+ i 2))))
+        (f64+ s3 (f64* (f64-vec-ref a (fx+ i 3)) (f64-vec-ref b (fx+ i 3))))
+        (f64+ s4 (f64* (f64-vec-ref a (fx+ i 4)) (f64-vec-ref b (fx+ i 4))))
+        (f64+ s5 (f64* (f64-vec-ref a (fx+ i 5)) (f64-vec-ref b (fx+ i 5))))
+        (f64+ s6 (f64* (f64-vec-ref a (fx+ i 6)) (f64-vec-ref b (fx+ i 6))))
+        (f64+ s7 (f64* (f64-vec-ref a (fx+ i 7)) (f64-vec-ref b (fx+ i 7)))))))
+
+  ;; Computes dot product of a[0..n) and b[0..n) via 8-wide SIMD reduction.
+  (def dot8-z ((a &f64-vec) (b &f64-vec) (n i64)) -> f64
+    (if (or (fx<= n 0) (fx> n (f64-vec-len a)) (fx> n (f64-vec-len b)))
+      0.0
+      (let ((k (fxand n -8)))
+        (dot8-tail a 0 b 0 k n (dot8-z-loop a b 0 k 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
+
+  ;; Fast 4x-unrolled binary 0/1 status validator with wide-int fixnump safety.
+  (def- scan-status-bin ((status i64-vec) (i i64) (lim i64) (n i64) (event bool)) -> bool
+    (if (fx< i lim)
+      (let ((d0 (i64-vec-ref status i)) (d1 (i64-vec-ref status (fx+ i 1)))
+            (d2 (i64-vec-ref status (fx+ i 2))) (d3 (i64-vec-ref status (fx+ i 3))))
+        (and (fixnump d0) (fixnump d1) (fixnump d2) (fixnump d3)
+             (let ((u (fxor (fxor d0 d1) (fxor d2 d3))))
+               (and (fx= (fxand u -2) 0)
+                    (scan-status-bin status (fx+ i 4) lim n (or event (not (fx= u 0))))))))
+      (scan-status status 1 i n event)))
+
   ;; Checks every status lane against [0, hi] safely across wide non-fixnum i64 entries.
   (def- scan-status ((status i64-vec) (hi i64) (i i64) (n i64) (event bool)) -> bool
     (if (fx>= i n) event
@@ -134,7 +167,10 @@
                              (f64> (vec-min-f times 0 n (f64-vec-ref times 0)) 0.0)
                              (scan-times times 0 n)))
                          (scan-times times 0 n))))
-             (and t-ok (scan-status status hi 0 n (not need-event)))))))
+             (and t-ok
+                  (if (fx= hi 1)
+                    (scan-status-bin status 0 (fxand n -4) n (not need-event))
+                    (scan-status status hi 0 n (not need-event))))))))
 
   ;; Checks the flat, row-major design without overflow or division by zero.
   (def (valid-design? a) ((x f64-vec) (n int) (p int) (limits a)) -> bool
@@ -218,12 +254,17 @@
       (let ((v (i32-vec-ref sc k)))
         (prefix-scan32-dup (i32-vec-set (i32-vec-set sc k acc) (fx+ nb k) acc) (fx+ k 1) nb (fx+ acc v)))))
 
-  ;; Refines each linear bucket [sc[b], sc[nb + b]) stably with insertion sort or merge sort.
+  ;; Refines each linear bucket [sc[b], sc[nb + b]) stably with fast cnt==2 swap, insertion sort, or merge sort.
   (def- refine-buckets32 ((keys f64-vec) (sc &i32-vec) (b i64) (nb i64) (ord !i32-vec)) -> i32-vec
     (if (fx>= b nb) ord
       (let* ((lo (i32-vec-ref sc b)) (hi (i32-vec-ref sc (fx+ nb b))) (cnt (fx- hi lo)))
         (cond
           ((fx<= cnt 1) (refine-buckets32 keys sc (fx+ b 1) nb ord))
+          ((fx= cnt 2)
+           (let ((a (i32-vec-ref ord lo)) (c (i32-vec-ref ord (fx+ lo 1))))
+             (refine-buckets32 keys sc (fx+ b 1) nb
+               (if (f64> (f64-vec-ref keys a) (f64-vec-ref keys c))
+                 (i32-vec-set (i32-vec-set ord lo c) (fx+ lo 1) a) ord))))
           ((fx<= cnt 64)
            (refine-buckets32 keys sc (fx+ b 1) nb (ins-sort32 keys ord lo (fx+ lo 1) hi)))
           ((same-key32? keys ord (fx+ lo 1) hi (f64-vec-ref keys (i32-vec-ref ord lo)))
