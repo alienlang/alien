@@ -1,6 +1,4 @@
-/* Thin host-side Ethernet/ARP/IPv4/UDP frame builder header for the standalone C leaf-regression
- * probe in tests/run_os_smp_net_test.aln. Frame construction and checksums run in dual-arch
- * --strict-unpriv Typed Alien-S (vmm_vnet_leaves.aln -> smp-host-vmm.bin). */
+/* Thin host-side frame builder shim calling vmm_vnet_leaves.aln via smp-host-vmm.bin. */
 #ifndef WIRE_FRAMES_H
 #define WIRE_FRAMES_H
 
@@ -23,14 +21,10 @@ extern ssize_t readlink(const char *, char *, size_t);
 static inline uintptr_t wf_vmm_fn(unsigned idx) {
   static const uint8_t *base;
   if (!base) {
-    char p[4096], *sl = NULL;
+    char p[4096], *sl;
     ssize_t n = readlink("/proc/self/exe", p, sizeof p - 24u);
-    if (n > 0 && (size_t)n < sizeof p - 24u) {
-      p[n] = '\0';
-      sl = strrchr(p, '/');
-    }
     int fd = -1;
-    if (sl) {
+    if (n > 0 && (size_t)n < sizeof p - 24u && (p[n] = '\0', (sl = strrchr(p, '/')) != NULL)) {
       memcpy(sl + 1, "smp-host-vmm.bin", 17u);
       fd = open(p, O_RDONLY);
     }
@@ -40,10 +34,7 @@ static inline uintptr_t wf_vmm_fn(unsigned idx) {
                   : MAP_FAILED;
     if (fd >= 0)
       close(fd);
-    uint64_t magic = 0;
-    if (m != MAP_FAILED)
-      memcpy(&magic, m, 8);
-    if (m == MAP_FAILED || magic != UINT64_C(0x000000014d4d5653))
+    if (m == MAP_FAILED || memcmp(m, "SVMM\x01\0\0\0", 8) != 0)
       _exit(127);
     base = (const uint8_t *)m;
   }

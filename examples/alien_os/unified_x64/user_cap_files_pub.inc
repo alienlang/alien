@@ -109,7 +109,7 @@ static void encode_aosb(u64 sb_seq, u64 dseq, u64 cseq, u64 head, u64 tail, u8 o
 }
 
 /* Writes raw into mirror m: append at the next slot while two or more slots remain, else roll over to a blank block. */
-static int write_mirror(u32 m, const u8 raw[100], u32 next, u32 *out_next) {
+int write_mirror(u32 m, const u8 raw[100], u32 next, u32 *out_next) {
     u32 slot = next;
     if (slot >= 7u) {
         u_memset(g_blk_buf, 0xff, 4096);
@@ -143,7 +143,7 @@ static int publish_sb(u64 dseq, u64 cseq, u64 head, u64 tail) {
 /* Latches the kernel-owned store fence (all three Spaces odd / needs-reconcile, Files readiness revoked) and the
  * redundant guest guard. If the kernel refuses the fence notification, this generation exits: its death latches the
  * same fence, so a failed notification can never leave the store open. */
-static void store_halt(void) {
+void store_halt(void) {
     g_store_halted = 1;
     if (sys3(SYS_CAP32_OP, CAP32_OP_STORE_FENCE, 0, 0) != 0) (void)sys1(SYS_EXIT, 9);
 }
@@ -183,7 +183,7 @@ static int emit_op(struct wr *w, const struct pubop *op, u64 *blob_off) {
 
 /* Returns CAP_ERR_OK, CAP_ERR_QUOTA (clean, nothing issued), CAP_ERR_STATE (the kernel refused the first submission:
  * clean) or CAP_ERR_DEV_FAULT (issued; store halted). */
-static u16 publish_op(const struct pubop *op, u64 *blob_off) {
+u16 publish_op(const struct pubop *op, u64 *blob_off) {
     static struct wr w;
     u_memset(&w, 0, sizeof w);
     w.dry = 1;
@@ -307,7 +307,7 @@ static u16 compact_store(void) {
 /* Compacts first when the append would not fit the ring with reserve, the blob index nears its T1 bound or the live
  * tail is not block aligned. Compaction reserves all three Spaces in one atomic kernel BEGIN and publishes committed
  * state only; the caller rebuilds and revalidates its parent afterwards. */
-static u16 maybe_compact(u32 add_blobs) {
+u16 maybe_compact(u32 add_blobs) {
     u64 reserve = 192ull * 4096ull; /* >= every reachable blob (<= 614 KB) plus the Checkpoint phase */
     int need = (g_ring_tail & 4095ull) != 0 || S->blob_n + add_blobs > AFS_BLOB_COMPACT ||
                ring_used() + reserve > g_ring_cap;

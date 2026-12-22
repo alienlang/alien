@@ -338,7 +338,15 @@
                 (u0 (if mmio-seen (com1/com1-reset-lsr-polls u) u)))
            (if (fx= port 1540)
              (cons (handle-acpi-shutdown vm u0 stop data) u0)
-             (let* ((cr (com1/com1-handle-io vm u0 port dir sz cnt data sample-buf poll-buf))
+             (let* ((tmo (com1/com1-poll-timeout u0 port dir))
+                    (pr (if (fx>= tmo 0)
+                          (let ((cap (com1/com1-rx-space u0)))
+                            (if (or (fx<= cap 0) (= poll-buf 0))
+                              (cons (if (= poll-buf 0) 3 0) u0)
+                              (com1/com1-feed-stdin u0 (ksys/poll-stdin tmo poll-buf cap) poll-buf)))
+                          (cons 0 u0)))
+                    (cr (if (not (fx= (car pr) 0)) pr
+                          (com1/com1-handle-io vm (cdr pr) port dir sz cnt data sample-buf poll-buf)))
                     (crc (car cr))
                     (u1 (cdr cr)))
                (cond

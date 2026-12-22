@@ -1,4 +1,5 @@
-/* AlienOS Capstone V2.1 Ring-0 TPM 2.0 CRB Driver & Stage-1 Lifecycle (ktpm.h). */
+/* AlienOS Capstone V2.1 Ring-0 TPM 2.0 CRB Driver ABI constants and public state layout (ktpm.h).
+ */
 #ifndef ALIENOS_KTPM_H
 #define ALIENOS_KTPM_H
 
@@ -21,25 +22,6 @@ struct tpm_pub {
 };
 extern u8 g_tpm_io[8160];
 #define g_tpm_pub (*(struct tpm_pub *)(g_tpm_io + 8032))
-#define g_tpm_kek_root (g_tpm_pub.kek_root)
 #define g_tpm_effective_svn (g_tpm_pub.effective_svn)
-#define g_tpm_nv_write_count (g_tpm_pub.nv_write_count)
-#define g_tpm_frozen (g_tpm_pub.frozen)
-
-/* Stage-1 V2.1 TPM lifecycle: Startup -> S0..S6 prefix lattice -> cleanup/provision ->
- * SVN anti-rollback -> PolicyPCR12+Unseal -> HKDF(CDI_auth, KEK_root) -> PCR 12/13 closure.
- * Returns 0 on success, or negative AOS_E* on failure (with *err_tag / *err_reason set). */
-i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active, const char **err_tag,
-                     const char **err_reason);
-
-/* Public helpers for kkeystore.c (op: 0=fresh_read, 1=fresh_write[_settled], 2=unseal, 3=svn_inc).
- */
-void ktpm_hkdf_sha256_pub(const u8 *ikm, u64 ikm_len, const char *domain, u8 out[32]);
-i64 ktpm_op(int op, u8 *buf, const u8 *pre, int *settled);
-
-#ifdef CAPSTONE_W1_TESTS
-/* Wave V2.1-W1 in-guest CRB transport spike & NEG-10a test runner (unified_test.elf ONLY). */
-void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn);
-#endif
 
 #endif

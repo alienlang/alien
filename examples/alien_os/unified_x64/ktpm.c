@@ -5,8 +5,6 @@
 #include "ktpm.h"
 #include "kcapstone.h"
 
-u8 g_tpm_io[8160] __attribute__((aligned(8)));
-
 _Static_assert(
     G_TPM_CRB_MMIO == 0xd0005000ull && G_TPM_CRB_SIZE == 4096u &&
         TPM_CRB_DATA_BUFFER_SIZE == 3968u && TPM_H_SRK == 2164367792u &&

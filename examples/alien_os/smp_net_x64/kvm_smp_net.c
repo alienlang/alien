@@ -1,13 +1,7 @@
 /* Minimal /dev/kvm VMM C boundary shim for AlienOS SMP + VirtIO-Net (x86-64).
- *
- * Host CLI, pre-KVM ELF64/PVH notes and non-anchored PT_LOAD checks, /dev/kvm VM/vCPU/CPUID/
- * BSP-regs setup, PVH start_info writer, COM1 I/O, vCPU KVM_RUN loop, VirtIO-Net RX/poll
- * device threads, watchdog thread, 405-check wire client, and verdict reporting live in
- * Pure Alien (kvm_smp_net_*.aln, compiled --lib with per-thread TC). Thread-safe COM1/CPUID/
- * regs/digest/control/VirtIO-MMIO leaves run in dual-arch --strict-unpriv Typed Alien-S
- * (kvm_vmm_leaves.aln + vmm_vnet_leaves.aln). This file retains only the formal-anchored
- * ELF/IO/VirtIO checks, pthread trampoline, thin variadic ioctl/open/atomic shims, and ABI locks.
- */
+ * CLI, ELF/PVH, VM/vCPU/CPUID/regs, COM1, KVM_RUN, VirtIO-Net/watchdog threads, and wire client
+ * live in Pure Alien (kvm_smp_net_*.aln + smp_host_emit.aln) + dual-arch Typed Alien-S leaves.
+ * Retains only formal-anchored ELF/IO/VirtIO checks and compile-time ABI locks. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -17,7 +11,6 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,7 +19,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #include "smp_net.h"
 #include "vmm_vnet.h"
@@ -171,7 +163,7 @@ _Static_assert(
         offsetof(struct kvm_run, immediate_exit) == 1u &&
         offsetof(struct kvm_run, exit_reason) == 8u &&
         offsetof(struct kvm_run, mmio.phys_addr) == 32u &&
-        offsetof(struct kvm_run, mmio.len) == 48u &&
+        offsetof(struct kvm_run, mmio.data) == 40u && offsetof(struct kvm_run, mmio.len) == 48u &&
         offsetof(struct kvm_run, mmio.is_write) == 52u && KVM_EXIT_IO == 2 && KVM_EXIT_MMIO == 6 &&
         KVM_EXIT_SHUTDOWN == 8 && KVM_EXIT_INTR == 10,
     "Vm/Opts/Com1/ElfSpan/Vnet/kvm_run ABI must match kvm_smp_net_*.aln and smp_host_emit.aln");
@@ -277,12 +269,7 @@ int handle_io(int i) {
   return -1;
 }
 
-/* ---- Formal-anchored VirtIO-Net locked operations and atomic/pthread boundary shims ---- */
-int ksn_vnet_mmio(int i) {
-  struct kvm_run *run = vm.run[i];
-  return vnet_mmio(&vnet, run->mmio.phys_addr - G_VNET_MMIO, run->mmio.is_write, run->mmio.data,
-                   run->mmio.len);
-}
+/* ---- Formal-anchored VirtIO-Net locked operations ---- */
 void ksn_vnet_tx_locked(void) {
   pthread_mutex_lock(&vnet.lock);
   vnet_tx_drain(&vnet);
@@ -296,19 +283,12 @@ int ksn_vnet_rx_locked(const uint8_t *f, size_t n) {
 }
 int ksn_vnet_poll_step(const uint8_t *f, size_t n, int have) {
   pthread_mutex_lock(&vnet.lock);
-  int did = 0, consumed = 0;
-  if (have) {
-    int rrc = vnet_rx_deliver(&vnet, f, (size_t)n);
-    if (rrc != 0) {
-      consumed = 1;
-      if (rrc > 0)
-        did = 1;
-    }
-  }
+  int rrc = have ? vnet_rx_deliver(&vnet, f, n) : 0;
+  int did = rrc > 0;
   if (vnet_tx_drain(&vnet) > 0)
     did = 1;
   pthread_mutex_unlock(&vnet.lock);
-  return did | (consumed << 1);
+  return did | ((rrc != 0) << 1);
 }
 void ksn_init_vnet(const int *sv) {
   _Static_assert(G_NET + NET_LEN <= G_RAM_SIZE, "net DMA aperture must fit guest RAM");

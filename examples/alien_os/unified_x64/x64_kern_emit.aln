@@ -519,11 +519,47 @@
       (a/lbl "a5_18sw")
       (a/x-mov-imm (a/RCX) 1515870810) (a/x-shl-ri (a/RCX) 32) (a/x-or-ri (a/RCX) 1515870810)
       (a/x-st64 (a/RAX) 0 (a/RCX)) (a/x-jmp "loop")
+
+      ;; Scalar helpers exported for C/test callers: spin_unlock, rdtsc, g64, g32, p64, p32.
+      (a/lbl "spin_unlock") (a/x-st32-imm (a/RDI) 0 0) (a/x-ret)
+      (a/lbl "rdtsc") (a/x-jmp-sym (fx+ eb 47))
+      (a/lbl "g64") (a/x-ld64-idx (a/RAX) (a/RDI) (a/RSI) 1 0) (a/x-ret)
+      (a/lbl "g32") (a/x-ld32-idx (a/RAX) (a/RDI) (a/RSI) 1 0) (a/x-ret)
+      (a/lbl "p64") (a/x-st64-idx (a/RDI) (a/RSI) 1 0 (a/RDX)) (a/x-ret)
+      (a/lbl "p32") (a/x-lea-idx (a/RAX) (a/RDI) (a/RSI) 1 0) (a/x-st32 (a/RAX) 0 (a/RDX)) (a/x-ret)
       (a/lbl "_end")))
 
-  ;; Emit x64_kern_fsm.o exporting emit_fmt and kern_exec (0 SIMD/x87, 0 red-zone).
+  ;; Owned Ring-0 kernel .bss symbol layout (330,256 B, 4096 B section align).
+  ;; Replaces kernel.c global arrays/locks with fail-closed build-time alignment verification.
+  (def- kern-bss-defs () -> (map str (vec i64))
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      "kernel_pt" (vec 3 0 12288))
+      "percpu" (vec 3 12288 1024))
+      "st" (vec 3 13312 8192))
+      "mbox" (vec 3 21504 512))
+      "fpu_area" (vec 3 22016 65536))
+      "gdt" (vec 3 87552 288))
+      "tss" (vec 3 87840 416))
+      "idt" (vec 3 88256 4096))
+      "rsp0_stacks" (vec 3 92352 65536))
+      "ist_stacks" (vec 3 157888 163840))
+      "sh_full" (vec 3 321728 4096))
+      "sh_ipi" (vec 3 325824 4096))
+      "kctl" (vec 3 329920 128))
+      "kglob" (vec 3 330048 128))
+      "g_ap_tsc_offset_cyc" (vec 3 330176 32))
+      "flag_leaks" (vec 3 330208 8))
+      "shared_frame" (vec 3 330216 8))
+      "g_s1_par_fn" (vec 3 330224 8))
+      "g_s1_par_ctx" (vec 3 330232 8))
+      "sched_lock" (vec 3 330240 4))
+      "print_lock" (vec 3 330244 4)))
+
+  ;; Emit k_kernel.o exporting emit_fmt, kern_exec, scalar helpers, and Ring-0 kernel .bss state
+  ;; (0 SIMD/x87, 0 red-zone).
   (def emit-kern-obj ((out-path str)) -> bool !fs
-    (let* ((eb 4)
+    (let* ((defs (kern-bss-defs))
+           (eb 10)
            (ro (bytes-concat (list "NMI" (bytes-byte 0)
                                    "domain control page unmapped" (bytes-byte 0)
                                    "shared frame" (bytes-byte 0))))
@@ -536,7 +572,8 @@
            (text (str (at lk 0)))
            (r-tx (str (at lk 1)))
            (lbls (at lk 2))
+           (fnames (list "emit_fmt" "kern_exec" "spin_unlock" "rdtsc" "g64" "g32" "p64" "p32" "_end"))
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0))
-                         (a/fn-syms-from-lbls (list "emit_fmt" "kern_exec" "_end") lbls nil)
-                         (a/build-ext-syms (kern-exts) nil))))
-      (a/write-elf-obj out-path text ro 0 r-tx syms 2))))
+                         (a/fn-syms-from-lbls fnames lbls nil)
+                         (a/build-ext-or-def-syms (kern-exts) defs nil))))
+      (a/write-elf-obj out-path text ro 330256 r-tx syms 2))))

@@ -491,36 +491,71 @@
     (xa-hal-kcore-lines (cdr lines)
       (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "  ") (car lines)) "\n"))))
 
+;; Emits raw assembly lines (without leading spaces) into !strbuf sb in O(n) time.
+(def- xa-hal-raw-lines (lines sb)
+  (if (null lines) sb
+    (xa-hal-raw-lines (cdr lines)
+      (strbuf-push-str! (strbuf-push-str! sb (car lines)) "\n"))))
+
 ;; Emits all kcore entries matching arch ("a64" or "x64") with exact .type/.size directives.
 (def- xa-hal-kcore-loop (entries arch sb)
   (if (null entries) (strbuf-to-str sb)
     (let* ((ent (car entries))
-           (ea (car ent))
-           (sym (nth 1 ent))
-           (lines (cdr (cdr ent))))
-      (if (not (equal ea arch))
-        (xa-hal-kcore-loop (cdr entries) arch sb)
-        (let* ((is-a64 (equal arch "a64"))
-               (hdr (cat (if is-a64 ".balign 4\n.globl " ".balign 16\n.globl ") sym
-                         (if is-a64 "\n.type " "\n.type ") sym
-                         (if is-a64 ", %function\n" ", @function\n") sym ":\n"))
-               (sb1 (xa-hal-kcore-lines lines (strbuf-push-str! sb hdr)))
-               (sb2 (strbuf-push-str! sb1 (cat ".size " sym ", .-" sym "\n"))))
-          (xa-hal-kcore-loop (cdr entries) arch sb2))))))
+           (ea (car ent)))
+      (cond
+        ((and (equal ea "raw") (equal (nth 1 ent) arch))
+         (xa-hal-kcore-loop (cdr entries) arch (xa-hal-raw-lines (cdr (cdr ent)) sb)))
+        ((equal ea arch)
+         (let* ((sym (nth 1 ent))
+                (lines (cdr (cdr ent)))
+                (is-a64 (equal arch "a64"))
+                (hdr (cat (if is-a64 ".balign 4\n.globl " ".balign 16\n.globl ") sym
+                          "\n.type " sym
+                          (if is-a64 ", %function\n" ", @function\n") sym ":\n"))
+                (sb1 (xa-hal-kcore-lines lines (strbuf-push-str! sb hdr)))
+                (sb2 (strbuf-push-str! sb1 (cat ".size " sym ", .-" sym "\n"))))
+           (xa-hal-kcore-loop (cdr entries) arch sb2)))
+        (t (xa-hal-kcore-loop (cdr entries) arch sb))))))
+
+;; Fail-closed Pure-Alien layout lock for internal AArch64 EL1 BSS/workspace structures
+;; (a64_s1_t, a64_snapshot_t, a64_kio_t, a64_mmu_io_t, a64_vio_io_t, g_dom_ram_pool, g_dom_pt).
+(def- xa-hal-verify-kcore-layouts ()
+  (let* ((flr-sz (+ 512 (* 5 8) (* 24 8) 512 24 8))
+         (bi-off flr-sz)
+         (ba-off (+ bi-off 56 32 32 16))
+         (fst-off (+ ba-off (* 22 8)))
+         (sig-off (+ fst-off (* 16 8) (* 32 8) (* 8 8) (* 6 8)))
+         (chunk-off (+ sig-off (* 528 8)))
+         (cids-off (+ chunk-off 4096))
+         (scr-off (+ cids-off (* 64 32)))
+         (aosc-off (+ scr-off 8192))
+         (aosu1-off (+ aosc-off 8192))
+         (sigb-off (+ aosu1-off 65544))
+         (vbuf-off (+ sigb-off 55296))
+         (s1-sz (+ vbuf-off 262144 4104))
+         (snap-sz (+ 16 262144))
+         (kio-sz (* (+ 10 8 5 256 41) 8)))
+    (if (and (= flr-sz 1288) (= bi-off 1288) (= ba-off 1424) (= fst-off 1600) (= sig-off 2096)
+             (= chunk-off 6320) (= cids-off 10416) (= scr-off 12464) (= aosc-off 20656)
+             (= aosu1-off 28848) (= sigb-off 94392) (= vbuf-off 149688) (= s1-sz 415936)
+             (= (* 4 snap-sz) 1048640) (= (* 4 67 4096) 1097728) (= kio-sz 2560)
+             (= (* 16 4 512 8) 262144) (= (* 32 512) 16384))
+      t
+      (error "a64_kcore2_spec internal workspace layout invariant mismatch"))))
 
 ;; Weak external declarations for x86-64 host-only kcore references so standalone x64_hal_runner links cleanly.
 (def- xa-hal-x64-kcore-weak-hdr ()
   (cat ".section .text,\"ax\",@progbits\n"
-       ".weak g_doms,g_host_tlbi_asid_cnt,g_mc,a64_pq_scratch,g_el1_fatal_fault,g_kstate,"
-       "g_percpu,a64_idle_el1_trampoline,g_snaps,g_dom_ram_pool,g_host_mmio_slots,g_vio,"
-       "g_s1,g_dom_pt,a64_vio_hal_act,a64_gicv3_bind_spi,a64_host_blk_xfer,a64_host_event,"
-       "a64_s1_cap_act,elf_hdr_check_a64,a64_mmu_pte_op,a64_enter_el0,a64_gicv3_init,"
-       "a64_gicv3_send_sgi0,a64_el1_wfe_halt,a64_el1_psci_system_off,a64_gicv3_ack,"
-       "a64_gicv3_eoi\n"))
+       ".weak a64_idle_el1_trampoline,a64_vio_hal_act,a64_gic_hal_act,a64_mmu_pte_act,"
+       "a64_host_blk_xfer,a64_host_event,a64_s1_cap_act,elf_hdr_check_a64,a64_enter_el0,"
+       "a64_el1_wfe_halt,a64_el1_psci_system_off\n"))
 
-;; Reads a64_kcore_spec.aln and returns (a64-kcore-asm . x64-kcore-asm) for Tier-2 and host linking.
+;; Reads a64_kcore_spec.aln + a64_kcore2_spec.aln and returns (a64-kcore-asm . x64-kcore-asm).
 (def xa-hal-emit-kcore () !fs-ro
-  (let* ((entries (car (parse-lisp (read-file "examples/alien_os/unified_a64/a64_kcore_spec.aln"))))
+  (let* ((_ (xa-hal-verify-kcore-layouts))
+         (e1 (car (parse-lisp (read-file "examples/alien_os/unified_a64/a64_kcore_spec.aln"))))
+         (e2 (car (parse-lisp (read-file "examples/alien_os/unified_a64/a64_kcore2_spec.aln"))))
+         (entries (append e1 e2))
          (a64-s (xa-hal-kcore-loop entries "a64"
                   (strbuf-push-str! (strbuf-new 8192) ".section .text,\"ax\",@progbits\n.arch armv8.1-a\n")))
          (x64-s (xa-hal-kcore-loop entries "x64"

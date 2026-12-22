@@ -25,11 +25,6 @@
 #define A64_U_HI 0x0000000000600000ULL
 #define A64_IPC_SRC_DOM_MASK 0xfffULL
 #define A64_IPC_SRC_GEN_SHIFT 12U
-#ifdef A64_HOST_TEST
-#define A64_PA_TO_KVA(pa) ((uint64_t)(pa))
-#else
-#define A64_PA_TO_KVA(pa) (A64_PHYS_MAP_BASE | ((uint64_t)(pa)))
-#endif
 #define A64_MAIR_VALUE 0x00000000004400FFULL
 #define A64_TCR_VALUE                                                                              \
   ((16ULL << 0) | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) | (16ULL << 16) | (1ULL << 24) |       \
@@ -64,7 +59,6 @@
 #define A64_MLDSA65_SCRATCH_BYTES 65536ULL
 #define A64_SIGBLK_STMT_BYTES 40ULL
 #define A64_SIGBLK_PQ_INPUT_BYTES 3353ULL
-#define CAP_A64_AOST1_KEYS_SLICE (a64_os_keys_rodata + A64_MLDSA65_PK_BYTES)
 
 typedef struct {
   uint64_t sched_lock, permit_lock, frame_lock, vio_blk_lock;
@@ -193,15 +187,9 @@ _Static_assert(
         A64_OWNER_KERNEL == -1 && A64_OWNER_NONE == -2,
     "Kernel struct layouts and DMA/owner constants must match Typed Alien-S leaves");
 
-extern a64_kstate_t g_kstate;
-extern a64_dom_t g_doms[ST_ND];
-extern a64_percpu_t g_percpu[A64_MAX_CPUS];
 extern uint8_t a64_pq_scratch[A64_MLDSA65_SCRATCH_BYTES];
-extern a64_el1_fault_info_t g_el1_fatal_fault;
-extern const uint64_t g_idle_ttbr0_pg[512];
-extern const uint8_t a64_os_keys_rodata[2048];
+extern uint8_t g_s1[];
 extern const uint8_t CAP_A64_AOST1_ML_PK[1952];
-extern const uint8_t CAP_A64_AOST1_PLAT_KEY_ID[32];
 
 extern int64_t cap_sha256(const uint8_t *m, uint64_t ml, uint8_t *o, uint64_t ol, uint8_t *s,
                           uint64_t sl);
@@ -237,70 +225,4 @@ extern int64_t hal_a64_virtio_role_classify(int64_t magic_le);
 extern int64_t hal_a64_virtio_reset_slot(uint8_t *p, uint64_t l);
 extern int64_t hal_a64_virtio_io_admit(int64_t cs, int64_t op, int64_t mb, int64_t os, int64_t q);
 
-enum { A64_MMU_OP_MAP = 0, A64_MMU_OP_TOMB = 1 };
-enum { A64_S1_OP_FLOOR_READ = 1, A64_S1_OP_FLOOR_ADV = 2, A64_S1_OP_STAGE1 = 4 };
-enum {
-  A64_KOP_SPAWN = 1,
-  A64_KOP_REAP = 2,
-  A64_KOP_DISPATCH = 3,
-  A64_KOP_EL0_SYNC = 4,
-  A64_KOP_BOOT = 8
-};
-
-static inline uint64_t a64_kva_to_pa(const void *p) {
-  uint64_t va = (uint64_t)(uintptr_t)p;
-  if (va >= A64_KERNEL_VA_BASE)
-    va -= (A64_KERNEL_VA_BASE - A64_RAM_PA_BASE);
-  return va & 0x0000fffffffff000ULL;
-}
-
-static inline uint32_t a64_cpu_id(int halt) {
-#ifdef A64_HOST_TEST
-  (void)halt;
-  return (g_kstate.host_cpu_id < A64_MAX_CPUS) ? (uint32_t)g_kstate.host_cpu_id : 0U;
-#else
-  uint64_t id = 0ULL;
-  __asm__ volatile("mrs %0, tpidr_el1" : "=r"(id));
-  if (id >= A64_MAX_CPUS && halt)
-    for (;;)
-      __asm__ volatile("wfe");
-  return (id < A64_MAX_CPUS) ? (uint32_t)id : (uint32_t)A64_MAX_CPUS;
-#endif
-}
-
-void a64_el1_init_cpu_id(void);
-void a64_el1_enable_irq_pan(void);
-void a64_el1_wfi(void);
-void a64_el1_yield(void);
-void a64_el1_sev(void);
-void a64_mmu_init_el1(void);
-void a64_mmu_switch_ttbr0_idle(void);
-void a64_ttbr0_activate(uint64_t pt_pa, uint16_t asid);
-void a64_tlbi_asid(uint32_t slot);
-int64_t a64_mmu_pte_op(uint64_t *l3_pt, uint64_t op, uint64_t va, uint32_t asid, uint64_t phys,
-                       int64_t flags);
-int a64_mmu_init_dom_tables(uint32_t slot, uint64_t *out_l0_pa, uint64_t **out_l3_pt);
-void a64_enter_el0(uint64_t entry_va, uint64_t sp_el0);
-void a64_idle_el1_trampoline(void);
-void a64_el1_psci_system_off(void);
-void a64_el1_wfe_halt(void);
-int a64_gicv3_init(void);
-int a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot);
-int a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid);
-void a64_gicv3_send_sgi0(uint64_t target_mask);
-void a64_gicv3_eoi(uint32_t intid);
-uint32_t a64_gicv3_ack(void);
-int64_t a64_vio_run(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-                    uint64_t a5, uint8_t *xbuf);
-int64_t a64_kern_run(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-                     uint64_t esr, uint64_t *out3);
-
-#ifdef A64_HOST_TEST
-extern uint32_t g_host_tlbi_asid_cnt[ST_ND];
-extern uint8_t g_host_mmio_slots[A64_VIRTIO_SCAN_MAX][A64_VIRTIO_STRIDE];
-extern a64_vio_state_t g_vio;
-int64_t a64_host_blk_xfer(uint32_t mode, uint32_t slot, uint32_t op, uint64_t sec, uint8_t *buf,
-                          uint32_t len);
-const a64_boot_info_t *a64_host_event(uint32_t ev);
-#endif
 #endif /* ALIEN_OS_UNIFIED_A64_H */
