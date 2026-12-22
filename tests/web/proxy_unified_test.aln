@@ -1646,6 +1646,47 @@
     (chk "ci-multiline-fwd-wire-order" (equal (proxy/clientinfo-client-ip ci-fl) "203.0.113.5"))
     9))
 
+;; Wave 8C http1_checked regressions: CL+TE smuggling, dup CL, obs-fold, HTTP/1.0 TE fail closed (502); HTTP/1.0 OK,
+;; RFC 9110 obs-text in final + 103 interim headers, and empty-reason SP ("200 ") pass while bare "200\r\n" fails (502).
+(def- test-http1-checked-cve-regress () -> i64 (!io !actors)
+  (let* ((cl-te (fwd-body (fwd-raw "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n" 4096 4096)))
+         (dup-cl (fwd-body (fwd-raw "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (obs-f (fwd-body (fwd-raw "HTTP/1.1 200 OK\r\nX-A: 1\r\n folded\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (h10-te (fwd-body (fwd-raw "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" 4096 4096)))
+         (h10-ok (fwd-body (fwd-raw "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (utf8-e (cat (bytes-byte 195) (bytes-byte 169)))
+         (lat1-e (bytes-byte 233))
+         (want-title (cat "caf" utf8-e))
+         (want-alt (cat "r" lat1-e "sum" lat1-e))
+         (want-103-title (cat "caf" lat1-e))
+         (obs-final-r (fwd-raw (cat "HTTP/1.1 200 OK\r\nX-Title: " want-title "\r\nX-Alt: " want-alt
+                                    "\r\nContent-Length: 2\r\n\r\nok") 4096 4096))
+         (obs-103-r (fwd-raw (cat "HTTP/1.1 103 Early Hints\r\nX-Hint: " want-title "\r\n\r\n"
+                                  "HTTP/1.1 200 OK\r\nX-Title: " want-103-title "\r\nContent-Length: 2\r\n\r\nok")
+                             4096 4096))
+         (empty-sp (fwd-body (fwd-raw "HTTP/1.1 200 \r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (bare-200 (fwd-body (fwd-raw "HTTP/1.0 200\r\nContent-Length: 2\r\n\r\nok" 4096 4096))))
+    (chk "w8c-h1-cl-te-smuggle-502" (equal cl-te "<err 502>"))
+    (chk "w8c-h1-dup-cl-502" (equal dup-cl "<err 502>"))
+    (chk "w8c-h1-obs-fold-502" (equal obs-f "<err 502>"))
+    (chk "w8c-h1-http10-te-502" (equal h10-te "<err 502>"))
+    (chk "w8c-h1-http10-valid-200" (equal h10-ok "ok"))
+    (chk "w8c-h1-obs-text-final-200"
+      (and (equal (fwd-body obs-final-r) "ok")
+           (match obs-final-r
+             ((res/Ok resp)
+              (and (equal (hdr-val (wt/webresp-headers resp) "x-title") want-title)
+                   (equal (hdr-val (wt/webresp-headers resp) "x-alt") want-alt)))
+             (_ nil))))
+    (chk "w8c-h1-obs-text-103-interim-200"
+      (and (equal (fwd-body obs-103-r) "ok")
+           (match obs-103-r
+             ((res/Ok resp) (equal (hdr-val (wt/webresp-headers resp) "x-title") want-103-title))
+             (_ nil))))
+    (chk "w8c-h1-empty-reason-sp-200" (equal empty-sp "ok"))
+    (chk "w8c-h1-bare-status-no-sp-502" (equal bare-200 "<err 502>"))
+    9))
+
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((n1 (test-ip-cidr-pure))
@@ -1670,8 +1711,9 @@
          (n20 (test-upstream-forwarded-and-head-len))
          (n21 (test-upstream-forwarded-relay-edges))
          (n22 (test-conn-nominated-forwarding-parity))
+         (n23 (test-http1-checked-cve-regress))
          (tot (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))
                    (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16)))
-                        (fx+ (fx+ (fx+ n17 n18) (fx+ n19 n20)) (fx+ n21 n22))))))
+                        (fx+ (fx+ (fx+ n17 n18) (fx+ n19 n20)) (fx+ (fx+ n21 n22) n23))))))
     (print (cat "PASS proxy_unified_test (" (str tot) " checks)"))
     0))

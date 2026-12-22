@@ -423,6 +423,34 @@
       (chk "m4-jwt-duplicate-exp" (funcall err-p (funcall mint hdr "{\"exp\":2000,\"exp\":9999999999}")))
       (chk "m4-jwt-string-exp" (funcall err-p (funcall mint hdr "{\"exp\":\"9999999999\"}")))
       (chk "m4-jwt-crit-header" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"crit\":[\"x\"]}") claims)))
+      ;; Wave 8C jwt_checked regressions: alg=none mixed-case, dup/non-string alg, non-canonical b64url, lone surrogate.
+      (chk "w8c-jwt-alg-none-mixed" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"NoNe\"}") claims)))
+      (chk "w8c-jwt-dup-alg" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"alg\":\"HS256\"}") claims)))
+      (chk "w8c-jwt-non-str-alg" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":256}") claims)))
+      (chk "w8c-jwt-noncanonical-hdr-b64"
+        (let* ((h0 (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"a\":12}"))
+               (hl (len h0))
+               (hbad (cat (sub h0 0 (fx- hl 1)) (bytes-byte (fx+ (byte h0 (fx- hl 1)) 1)))))
+          (funcall err-p (funcall mint hbad claims))))
+      (chk "w8c-jwt-lone-surrogate-payload"
+        (funcall err-p (funcall mint hdr "{\"exp\":2000,\"s\":\"\\uD800\"}")))
+      ;; Depth consistency: 32-nested-array claims (depth 33 <= 60) round-trip cleanly; >60 rejected by both sign & verify.
+      (chk "w8c-jwt-depth-32-roundtrip"
+        (let* ((open32 (rep-str-auth "[" 32 (strbuf-new 32)))
+               (close32 (rep-str-auth "]" 32 (strbuf-new 32)))
+               (c32 (cat "{\"exp\":2000,\"a\":" open32 "1" close32 "}")))
+          (match (auth/jwt-sign-hs256 secret c32)
+            ((res/Err _) nil)
+            ((res/Ok t32)
+             (match (auth/jwt-verify-hs256 secret t32 1500 nil nil)
+               ((res/Ok p) (equal p c32))
+               (_ nil))))))
+      (chk "w8c-jwt-depth-61-rejected"
+        (let* ((open61 (rep-str-auth "[" 61 (strbuf-new 61)))
+               (close61 (rep-str-auth "]" 61 (strbuf-new 61)))
+               (c61 (cat "{\"exp\":2000,\"a\":" open61 "1" close61 "}")))
+          (and (match (auth/jwt-sign-hs256 secret c61) ((res/Err _) t) (_ nil))
+               (funcall err-p (funcall mint hdr c61)))))
       (chk "m4-jwt-kid-ignored-same-key"
         (match (auth/jwt-verify-hs256 secret (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"kid\":\"../k\"}") claims)
                  1500 nil nil)
