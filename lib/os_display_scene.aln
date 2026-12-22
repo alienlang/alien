@@ -5,7 +5,7 @@
 
 (module os_display_scene
   (export
-    UI-TITLE-H UI-MIN-WINDOW-W UI-MIN-WINDOW-H UI-MAX-SURFACES UI-TCB-SURFACES UI-MAX-RESERVED-RECTS UI-MIN-PREVIEW-W UI-MIN-PREVIEW-H UI-COMPACT-MAX-BYTES UI-MAX-VIEWPORT-PX Surface make-surface surface-p surface-surface-id surface-surf-epoch surface-owner-dom surface-owner-gen surface-display-epoch surface-kind surface-layer surface-parent-id surface-x surface-y surface-w surface-h surface-geom-ep surface-content-ep surface-stack-index surface-configure-seq surface-acked-seq surface-last-frame-seq surface-reserved-rects surface-mapped surface-minimized surface-tile-stable-since-us surface-content-stamp UiDrawCmd make-uidrawcmd uidrawcmd-p uidrawcmd-kind uidrawcmd-x uidrawcmd-y uidrawcmd-w uidrawcmd-h uidrawcmd-arg uidrawcmd-rgba uidrawcmd-text UiFrame make-uiframe uiframe-p uiframe-fmt uiframe-frame-seq uiframe-w uiframe-h uiframe-configure-seq uiframe-bg uiframe-cmds uiframe-draw-cmds uiframe-pixels uiframe-damage UiDisplay make-uidisplay uidisplay-p uidisplay-screen-w uidisplay-screen-h uidisplay-strip-h uidisplay-display-epoch uidisplay-next-surface uidisplay-next-stack uidisplay-surfaces uidisplay-dead-epochs uidisplay-dom-counts uidisplay-charges uidisplay-frames uidisplay-pending-cfg uidisplay-acked uidisplay-rates UiSurfaceMade make-uisurfacemade uisurfacemade-p uisurfacemade-display uisurfacemade-surface-id err e-comp max-i min-i next-id rect-safe-p root-owner os-display-new os-display-surface os-display-target os-display-rect-in-p os-display-rects-overlap-p os-display-window-geometry-ok-p os-display-create-window os-display-create-sub os-display-set-geometry os-display-reserve-rects os-display-raise os-display-restack-below os-display-set-minimized os-display-destroy os-display-children os-display-stack-order os-display-dom-surfaces os-display-epoch-bump os-display-with-size)
+    UI-TITLE-H UI-MIN-WINDOW-W UI-MIN-WINDOW-H UI-MAX-SURFACES UI-TCB-SURFACES UI-MAX-RESERVED-RECTS UI-MIN-PREVIEW-W UI-MIN-PREVIEW-H UI-COMPACT-MAX-BYTES UI-MAX-VIEWPORT-PX Surface make-surface surface-p surface-surface-id surface-surf-epoch surface-owner-dom surface-owner-gen surface-display-epoch surface-kind surface-layer surface-parent-id surface-x surface-y surface-w surface-h surface-geom-ep surface-content-ep surface-stack-index surface-configure-seq surface-acked-seq surface-last-frame-seq surface-reserved-rects surface-mapped surface-minimized surface-tile-stable-since-us surface-content-stamp UiDrawCmd make-uidrawcmd uidrawcmd-p uidrawcmd-kind uidrawcmd-x uidrawcmd-y uidrawcmd-w uidrawcmd-h uidrawcmd-arg uidrawcmd-rgba uidrawcmd-text UiFrame make-uiframe uiframe-p uiframe-fmt uiframe-frame-seq uiframe-w uiframe-h uiframe-configure-seq uiframe-bg uiframe-cmds uiframe-draw-cmds uiframe-pixels uiframe-damage UiDisplay make-uidisplay uidisplay-p uidisplay-screen-w uidisplay-screen-h uidisplay-strip-h uidisplay-display-epoch uidisplay-next-surface uidisplay-next-stack uidisplay-surfaces uidisplay-dead-epochs uidisplay-dom-counts uidisplay-charges uidisplay-frames uidisplay-pending-cfg uidisplay-acked uidisplay-rates UiSurfaceMade make-uisurfacemade uisurfacemade-p uisurfacemade-display uisurfacemade-surface-id err e-comp max-i min-i next-id rect-safe-p root-owner os-display-new os-display-surface os-display-target os-display-rect-in-p os-display-rects-overlap-p os-display-window-geometry-ok-p os-display-create-window os-display-create-sub os-display-set-geometry os-display-reserve-rects os-display-raise os-display-restack-below os-display-set-minimized os-display-destroy os-display-children os-display-stack-surfaces os-display-stack-order os-display-dom-surfaces os-display-epoch-bump os-display-with-size)
 
   (import result :as res)
   (import os_ui_access :as ui)
@@ -88,9 +88,9 @@
   ;; Shared typed Result error helpers (shrinks repeated inline cat/Err call sites in Wasm32).
   (def (e-comp a) () -> (res/Result a str) (res/Err "ERR_COMPOSITOR: invalid"))
 
-  ;; Map lookup with a default.
+  ;; Map lookup with a default (single HAMT probe).
   (def- get-or ((m (map i64 i64)) (k i64) (d i64)) -> i64
-    (if (has m k) (get m k) d))
+    (map-get-or m k d))
 
   ;; Larger of two integers.
   (def max-i ((a i64) (b i64)) -> i64
@@ -180,17 +180,18 @@
 
   ;; The live surface sid, or ERR_REVOKED when unknown or destroyed.
   (def os-display-surface ((d UiDisplay) (sid i64)) -> (res/Result Surface str)
-    (if (has (uidisplay-surfaces d) sid)
-      (res/Ok (get (uidisplay-surfaces d) sid))
-      (res/Err (err "ERR_REVOKED" "surface destroyed or unknown"))))
+    (let ((s (map-get-or (uidisplay-surfaces d) sid nil)))
+      (if (not (null s))
+        (res/Ok s)
+        (res/Err (err "ERR_REVOKED" "surface destroyed or unknown")))))
 
   ;; The cap-target view of surface sid for os_ui_caps: bound to sid, alive with its surf_epoch and kind, or
   ;; dead with its final epoch.
   (def os-display-target ((d UiDisplay) (sid i64)) -> caps/UiCapTarget
-    (if (has (uidisplay-surfaces d) sid)
-      (let ((s (get (uidisplay-surfaces d) sid)))
-        (caps/make-uicaptarget sid t (surface-surf-epoch s) (surface-kind s)))
-      (caps/make-uicaptarget sid nil (get-or (uidisplay-dead-epochs d) sid 0) -1)))
+    (let ((s (map-get-or (uidisplay-surfaces d) sid nil)))
+      (if (not (null s))
+        (caps/make-uicaptarget sid t (surface-surf-epoch s) (surface-kind s))
+        (caps/make-uicaptarget sid nil (get-or (uidisplay-dead-epochs d) sid 0) -1))))
 
   ;; True when rectangle (x, y, w, h) has safe positive size and lies inside safe rectangle (ox, oy, ow, oh).
   (def os-display-rect-in-p ((x i64) (y i64) (w i64) (h i64) (ox i64) (oy i64) (ow i64) (oh i64)) -> bool
@@ -235,9 +236,10 @@
   ;; True when dom may hold one more surface: within its quota, total < UI-MAX-SURFACES (64), and for non-TCB
   ;; domains (dom != 14) non-TCB surfaces < 56 so TCB surfaces never eat into the apps' 56-surface pool.
   (def- quota-ok-p ((d UiDisplay) (dom i64) (quota i64)) -> bool
-    (and (fx< (os-display-dom-surfaces d dom) quota)
-         (fx< (total-surfaces d) (UI-MAX-SURFACES))
-         (or (fx= dom 14) (fx< (non-tcb-surfaces d) (fx- (UI-MAX-SURFACES) (UI-TCB-SURFACES))))))
+    (let ((tot (total-surfaces d)) (non-tcb-cap (fx- (UI-MAX-SURFACES) (UI-TCB-SURFACES))))
+      (and (fx< (os-display-dom-surfaces d dom) quota)
+           (fx< tot (UI-MAX-SURFACES))
+           (or (fx= dom 14) (fx< tot non-tcb-cap) (fx< (non-tcb-surfaces d) non-tcb-cap)))))
 
   ;; Depth of surface sid in the parent chain (0 for a top-level WINDOW, 1 for direct child, etc.).
   (def- surface-depth ((d UiDisplay) (sid i64) (steps i64)) -> i64
@@ -247,7 +249,7 @@
            (if (fx= p 0) steps (surface-depth d p (fx+ steps 1)))))))
 
   ;; Insert a new surface record of kind at layer for (dom, gen) with parent parent-id and content (x, y, w, h).
-  (def- insert ((d UiDisplay) (dom i64) (gen i64) (kind i64) (layer i64) (parent-id i64)
+  (def- insert ((d UiDisplay) (dom i64) (dom-cnt i64) (gen i64) (kind i64) (layer i64) (parent-id i64)
                 (x i64) (y i64) (w i64) (h i64)) -> (res/Result UiSurfaceMade str)
     (let ((sid (uidisplay-next-surface d)) (stk (uidisplay-next-stack d)))
       (if (or (not (ui/os-ui-valid-id-p sid)) (not (ui/os-ui-valid-id-p stk))
@@ -260,7 +262,7 @@
               (make-uidisplay (uidisplay-screen-w d) (uidisplay-screen-h d) (uidisplay-strip-h d)
                               (uidisplay-display-epoch d) (fx+ sid 1) (fx+ stk 1)
                               (put (uidisplay-surfaces d) sid s) (uidisplay-dead-epochs d)
-                              (put (uidisplay-dom-counts d) dom (fx+ (os-display-dom-surfaces d dom) 1))
+                              (put (uidisplay-dom-counts d) dom (fx+ dom-cnt 1))
                               (put (uidisplay-charges d) sid dom) (uidisplay-frames d) (uidisplay-pending-cfg d)
                               (uidisplay-acked d) (uidisplay-rates d))
               sid))))))
@@ -275,8 +277,13 @@
       ((or (fx= dom 17) (fx= dom 16) (fx>= dom 100))
        (res/Err (err "ERR_RIGHTS" "domain may not hold a WINDOW surface")))
       ((not (os-display-window-geometry-ok-p d x y w h)) (res/Err (err "ERR_ARG" "window geometry")))
-      ((not (quota-ok-p d dom quota)) (res/Err (err "ERR_QUOTA" "surface quota")))
-      (t (insert d dom gen (ui/KIND-WINDOW) (ui/LAYER-APP) 0 x y w h))))
+      (t (let ((dcnt (os-display-dom-surfaces d dom))
+               (tot (total-surfaces d))
+               (non-tcb-cap (fx- (UI-MAX-SURFACES) (UI-TCB-SURFACES))))
+           (if (and (fx< dcnt quota) (fx< tot (UI-MAX-SURFACES))
+                    (or (fx= dom 14) (fx< tot non-tcb-cap) (fx< (non-tcb-surfaces d) non-tcb-cap)))
+             (insert d dom dcnt gen (ui/KIND-WINDOW) (ui/LAYER-APP) 0 x y w h)
+             (res/Err (err "ERR_QUOTA" "surface quota")))))))
 
   ;; True when (x, y, w, h) overlaps none of the flattened rectangles rs from index i.
   (def- clear-of-rects-p ((x i64) (y i64) (w i64) (h i64) (rs (vec i64)) (i i64)) -> bool
@@ -349,7 +356,7 @@
                                     (clear-of-children-p d cs x y w h))))
              (res/Err (err "ERR_ARG" "preview size or overlap")))
             ((not (quota-ok-p d quota-dom quota)) (res/Err (err "ERR_QUOTA" "surface quota")))
-            (t (let ((rm (insert d dom gen kind (surface-layer p) pid x y w h)))
+            (t (let ((rm (insert d dom (os-display-dom-surfaces d dom) gen kind (surface-layer p) pid x y w h)))
                  (if (res/err-p rm)
                    rm
                    (let ((m (res/ok-val rm)))
@@ -539,61 +546,64 @@
               (res/Ok (bump-descendants d1 (os-display-children d1 sid) 0)))
             (res/Err (err "ERR_ARG" "only windows minimize")))))))
 
-  ;; Build 4-element precomputed sort keys [sid, (layer << 2) | rank, ridx, sidx] without closures.
-  (def- build-keys-loop ((m (map i64 Surface)) (ks (list i64)) (acc (list (vec i64)))) -> (list (vec i64))
-    (if (null ks)
-      acc
-      (let* ((sid (car ks)) (s (get m sid)) (pid (surface-parent-id s))
-             (ridx (if (fx= pid 0) (surface-stack-index s) (root-index m s 0)))
-             (rank (cond ((fx= pid 0) 0) ((fx= (surface-kind s) (ui/KIND-MEDIA-PROTECTED)) 2) (t 1))))
-        (build-keys-loop m (cdr ks) (cons (vec sid (fxor (fxshl (surface-layer s) 2) rank) ridx (surface-stack-index s)) acc)))))
+  ;; Top-level zero-closure map-fold collector gathering live Surface records without sorting map keys.
+  (def- collect-surf-fn ((acc (list Surface)) (_k i64) (v Surface)) -> (list Surface)
+    (cons v acc))
+
+  ;; Live Surface records from bottom to top: by layer, then stacking index (children above their parent).
+  ;; Uses map-fold to collect surfaces directly in O(N) without sorting keys or allocating a key vector.
+  (def os-display-stack-surfaces ((d UiDisplay)) -> (list Surface)
+    (let* ((m (uidisplay-surfaces d))
+           (ss (map-fold collect-surf-fn nil m)))
+      (msort-surfs m ss (map-len m))))
 
   ;; Live surface ids from bottom to top: by layer, then stacking index (children above their parent).
-  ;; Precomputes 4-element keys in one pass and sorts in O(N log N) with zero closures and zero HAMT lookups during sort.
   (def os-display-stack-order ((d UiDisplay)) -> (list i64)
-    (let* ((m (uidisplay-surfaces d)) (ks (build-keys-loop m (map-keys m) nil)))
-      (extract-sids (msort-keys ks (len ks)) nil)))
+    (extract-sids (os-display-stack-surfaces d) nil))
 
-  ;; True when precomputed surface key a draws strictly below b (matches below-p total order exactly).
-  (def- key-below-p ((a (vec i64)) (b (vec i64))) -> bool
-    (let* ((lra (vec-ref a 1)) (lrb (vec-ref b 1)) (la (fxshr lra 2)) (lb (fxshr lrb 2)))
+  ;; True when surface a draws strictly below b (matches layer, root stack-index, rank, and stack-index order).
+  (def- surf-below-p ((m (map i64 Surface)) (a Surface) (b Surface)) -> bool
+    (let ((la (surface-layer a)) (lb (surface-layer b)))
       (if (not (fx= la lb))
         (fx< la lb)
-        (let ((ra (vec-ref a 2)) (rb (vec-ref b 2)))
+        (let* ((pa (surface-parent-id a)) (pb (surface-parent-id b))
+               (ra (if (fx= pa 0) (surface-stack-index a) (root-index m a 0)))
+               (rb (if (fx= pb 0) (surface-stack-index b) (root-index m b 0))))
           (if (not (fx= ra rb))
             (fx< ra rb)
-            (let ((ka (fxand lra 3)) (kb (fxand lrb 3)))
+            (let ((ka (cond ((fx= pa 0) 0) ((fx= (surface-kind a) (ui/KIND-MEDIA-PROTECTED)) 2) (t 1)))
+                  (kb (cond ((fx= pb 0) 0) ((fx= (surface-kind b) (ui/KIND-MEDIA-PROTECTED)) 2) (t 1))))
               (cond ((fx= ka 0) t)
                     ((fx= kb 0) nil)
                     ((not (fx= ka kb)) (fx< ka kb))
-                    (t (fx< (vec-ref a 3) (vec-ref b 3))))))))))
+                    (t (fx< (surface-stack-index a) (surface-stack-index b))))))))))
 
-  ;; Reverse-prepend precomputed key list rev onto tail in O(1) stack.
-  (def- rev-prepend-keys ((rev (list (vec i64))) (tail (list (vec i64)))) -> (list (vec i64))
-    (if (null rev) tail (rev-prepend-keys (cdr rev) (cons (car rev) tail))))
+  ;; Reverse-prepend surface list rev onto tail in O(1) stack.
+  (def- rev-prepend-surfs ((rev (list Surface)) (tail (list Surface))) -> (list Surface)
+    (if (null rev) tail (rev-prepend-surfs (cdr rev) (cons (car rev) tail))))
 
-  ;; Merge two sorted key lists ascending in O(N) time and O(1) stack.
-  (def- merge-keys ((a (list (vec i64))) (b (list (vec i64))) (acc (list (vec i64)))) -> (list (vec i64))
+  ;; Merge two sorted surface lists ascending in O(N) time and O(1) stack.
+  (def- merge-surfs ((m (map i64 Surface)) (a (list Surface)) (b (list Surface)) (acc (list Surface))) -> (list Surface)
     (cond
-      ((null a) (rev-prepend-keys acc b))
-      ((null b) (rev-prepend-keys acc a))
-      ((key-below-p (car b) (car a)) (merge-keys a (cdr b) (cons (car b) acc)))
-      (t (merge-keys (cdr a) b (cons (car a) acc)))))
+      ((null a) (rev-prepend-surfs acc b))
+      ((null b) (rev-prepend-surfs acc a))
+      ((surf-below-p m (car b) (car a)) (merge-surfs m a (cdr b) (cons (car b) acc)))
+      (t (merge-surfs m (cdr a) b (cons (car a) acc)))))
 
-  ;; Split key list xs after k items returning (first-k-rev . rest) in O(k) time and O(1) stack.
-  (def- split-keys ((xs (list (vec i64))) (k i64) (acc (list (vec i64)))) -> (pair (list (vec i64)) (list (vec i64)))
-    (if (or (fx<= k 0) (null xs)) (cons acc xs) (split-keys (cdr xs) (fx- k 1) (cons (car xs) acc))))
+  ;; Split surface list xs after k items returning (first-k-rev . rest) in O(k) time and O(1) stack.
+  (def- split-surfs ((xs (list Surface)) (k i64) (acc (list Surface))) -> (pair (list Surface) (list Surface))
+    (if (or (fx<= k 0) (null xs)) (cons acc xs) (split-surfs (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-  ;; O(N log N) merge sort of precomputed surface keys (N <= 64, recursion depth <= 6).
-  (def- msort-keys ((xs (list (vec i64))) (n i64)) -> (list (vec i64))
+  ;; O(N log N) merge sort of Surface records (N <= 64, recursion depth <= 6).
+  (def- msort-surfs ((m (map i64 Surface)) (xs (list Surface)) (n i64)) -> (list Surface)
     (if (fx<= n 1)
       xs
-      (let* ((half (fxshr n 1)) (sp (split-keys xs half nil)))
-        (merge-keys (msort-keys (car sp) half) (msort-keys (cdr sp) (fx- n half)) nil))))
+      (let* ((half (fxshr n 1)) (sp (split-surfs xs half nil)))
+        (merge-surfs m (msort-surfs m (car sp) half) (msort-surfs m (cdr sp) (fx- n half)) nil))))
 
-  ;; Extract sorted surface-ids from key list ks into bottom-to-top order in O(N) time and O(1) stack.
-  (def- extract-sids ((ks (list (vec i64))) (acc (list i64))) -> (list i64)
-    (if (null ks) (reverse acc) (extract-sids (cdr ks) (cons (vec-ref (car ks) 0) acc))))
+  ;; Extract sorted surface-ids from Surface list ss into bottom-to-top order in O(N) time and O(1) stack.
+  (def- extract-sids ((ss (list Surface)) (acc (list i64))) -> (list i64)
+    (if (null ss) (reverse acc) (extract-sids (cdr ss) (cons (surface-surface-id (car ss)) acc))))
 
   ;; The stacking index of the root window above s (s's own when it has no parent).
   (def- root-index ((m (map i64 Surface)) (s Surface) (steps i64)) -> i64

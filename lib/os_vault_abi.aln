@@ -131,8 +131,7 @@
 
   ;; Push unsigned little-endian u16 into !strbuf.
   (def- push-u16 ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255))))
-      (strbuf-push-byte! s1 (fxand (fxshr v 8) 255))))
+    (strbuf-push-u16! sb (fxand v 65535)))
 
   ;; Push unsigned little-endian u32 into !strbuf.
   (def- push-u32 ((sb !strbuf) (v i64)) -> !strbuf
@@ -140,18 +139,12 @@
 
   ;; Push unsigned little-endian u64 (non-negative <= VLT-MAX-ID) into !strbuf.
   (def- push-u64 ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((s1 !strbuf) (push-u32 sb (fxand v 4294967295))))
-      (push-u32 s1 (fxand (fxshr v 32) 4294967295))))
+    (strbuf-push-u64! sb v))
 
   ;; Push u16_le-prefixed byte/text field into !strbuf.
   (def- push-len-bytes ((sb !strbuf) (s str)) -> !strbuf
     (let (((s1 !strbuf) (push-u16 sb (len s))))
       (strbuf-push-str! s1 s)))
-
-  ;; Read unsigned u8 at pos; returns (Ok (pair val next-pos)) or Err.
-  (def- read-u8 ((b str) (pos i64)) -> (res/Result (pair i64 i64) str)
-    (if (fx>= pos (len b)) (res/Err "ERR_CORRUPT: truncated u8")
-      (res/Ok (cons (byte b pos) (fx+ pos 1)))))
 
   ;; Direct bounds-checked u32_le & u64_le (<= 52-bit; returns -1 on top-12-bit overflow). Caller checks len upfront!
   (def- u32-at ((b str) (pos i64)) -> i64 (bytes-u32-at b pos))
@@ -161,39 +154,6 @@
       (if (or (not (fx= b7 0)) (fx> b6 15)) -1
         (let ((hi (fxor (byte b (fx+ pos 4)) (fxor (fxshl (byte b (fx+ pos 5)) 8) (fxshl b6 16)))))
           (fxor (u32-at b pos) (fxshl hi 32))))))
-
-  ;; Read unsigned u16_le at pos.
-  (def- read-u16 ((b str) (pos i64)) -> (res/Result (pair i64 i64) str)
-    (if (fx> (fx+ pos 2) (len b)) (res/Err "ERR_CORRUPT: truncated u16")
-      (res/Ok (cons (fxor (byte b pos) (fxshl (byte b (fx+ pos 1)) 8)) (fx+ pos 2)))))
-
-  ;; Read unsigned u32_le at pos.
-  (def- read-u32 ((b str) (pos i64)) -> (res/Result (pair i64 i64) str)
-    (if (fx> (fx+ pos 4) (len b)) (res/Err "ERR_CORRUPT: truncated u32")
-      (res/Ok (cons (u32-at b pos) (fx+ pos 4)))))
-
-  ;; Read unsigned u64_le at pos, failing closed if top 12 bits are non-zero (> VLT-MAX-ID = 2^52-1).
-  (def- read-u64-52 ((b str) (pos i64)) -> (res/Result (pair i64 i64) str)
-    (if (fx> (fx+ pos 8) (len b)) (res/Err "ERR_CORRUPT: truncated u64")
-      (let ((v (u64-52-at b pos)))
-        (if (fx< v 0) (res/Err "ERR_CORRUPT: u64 exceeds 52-bit ACC_MAX_ID")
-          (res/Ok (cons v (fx+ pos 8)))))))
-
-  ;; Read fixed n bytes at pos.
-  (def- read-fixed ((b str) (pos i64) (n i64)) -> (res/Result (pair str i64) str)
-    (if (or (fx< n 0) (fx> (fx+ pos n) (len b)))
-      (res/Err "ERR_CORRUPT: truncated fixed field")
-      (res/Ok (cons (sub b pos (fx+ pos n)) (fx+ pos n)))))
-
-  ;; Read u16_le-prefixed bytes bounded by max-len.
-  (def- read-len-bytes ((b str) (pos i64) (max-len i64)) -> (res/Result (pair str i64) str)
-    (match (read-u16 b pos)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-       (let ((n (car pr)) (p1 (cdr pr)))
-         (if (fx> n max-len)
-           (res/Err "ERR_CORRUPT: length-prefixed field exceeds cap")
-           (read-fixed b p1 n))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Text, Typed Origin, Zero-% Path, Query, App-ID & Base32 Normalizers
@@ -272,7 +232,7 @@
     (let ((n (len raw)))
       (cond
         ((or (fx< n 9) (fx> n 320)) (res/Err "ERR_ARG: origin length out of bounds"))
-        ((not (equal (sub raw 0 8) "https://")) (res/Err "ERR_ARG: vault origin must use https://"))
+        ((not (string-eq-at raw 0 "https://")) (res/Err "ERR_ARG: vault origin must use https://"))
         (t
          (let* ((auth (sub raw 8 n))
                 (col (bytes-find-byte auth 0 58))
@@ -462,9 +422,9 @@
   (def- target-scheme-valid-p ((cat i64) (tgt str)) -> bool
     (let ((n (len tgt)))
       (cond
-        ((fx= cat 1) (and (fx>= n 6) (equal (sub tgt 0 5) "os://")))
-        ((fx= cat 2) (and (fx>= n 7) (equal (sub tgt 0 6) "app://")))
-        ((fx= cat 3) (and (fx>= n 9) (equal (sub tgt 0 8) "https://")))
+        ((fx= cat 1) (and (fx>= n 6) (string-eq-at tgt 0 "os://")))
+        ((fx= cat 2) (and (fx>= n 7) (string-eq-at tgt 0 "app://")))
+        ((fx= cat 3) (and (fx>= n 9) (string-eq-at tgt 0 "https://")))
         (t nil))))
 
   ;; True iff kind stores a text secret requiring printable ASCII bytes.
@@ -556,42 +516,39 @@
              ((s25 !strbuf) (push-len-bytes s24 (vaultplainentry-secret e))))
         (res/Ok (strbuf-to-str s25)))))
 
-  ;; Decode trailing variable-length TLV fields and verify exact length + invariants.
+  ;; Compute end offset of u16_le-prefixed field at b[pos..bn) bounded by max-len, or -1 on truncation/overflow.
+  (def- len-field-end ((b str) (pos i64) (bn i64) (max-len i64)) -> i64
+    (if (or (fx< pos 0) (fx> (fx+ pos 2) bn))
+      -1
+      (let* ((fl (fxor (byte b pos) (fxshl (byte b (fx+ pos 1)) 8)))
+             (end (fx+ (fx+ pos 2) fl)))
+        (if (or (fx> fl max-len) (fx> end bn)) -1 end))))
+
+  ;; Decode trailing variable-length TLV fields with zero intermediate Result/pair allocations.
   (def- decode-entry-tail ((b str) (pos i64) (cat i64) (kind i64) (ccls i64) (del i64)
                            (gid i64) (rfl i64) (ums i64) (mm i64) (hk i64) (sa i64)
                            (pa i64) (ta i64) (tp i64) (td i64) (vid i64) (pid i64))
       -> (res/Result VaultPlainEntry str)
-    (match (read-len-bytes b pos 64)
-      ((res/Err e) (res/Err e))
-      ((res/Ok r0)
-       (match (read-len-bytes b (cdr r0) 128)
-         ((res/Err e) (res/Err e))
-         ((res/Ok r1)
-          (match (read-len-bytes b (cdr r1) 320)
-            ((res/Err e) (res/Err e))
-            ((res/Ok r2)
-             (match (read-len-bytes b (cdr r2) 256)
-               ((res/Err e) (res/Err e))
-               ((res/Ok r3)
-                (match (read-len-bytes b (cdr r3) 253)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok r4)
-                   (match (read-len-bytes b (cdr r4) 64)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok r5)
-                      (match (read-len-bytes b (cdr r5) 64)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok r6)
-                         (match (read-len-bytes b (cdr r6) 4096)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok r7)
-                            (if (not (fx= (cdr r7) (len b)))
-                              (res/Err "ERR_CORRUPT: trailing bytes in entry TLV")
-                              (let ((e (make-vaultplainentry cat kind ccls del gid rfl ums mm hk sa pa ta tp td vid pid
-                                                             (car r0) (car r1) (car r2) (car r3)
-                                                             (car r4) (car r5) (car r6) (car r7))))
-                                (if (plain-entry-valid-p e) (res/Ok e)
-                                  (res/Err "ERR_CORRUPT: decoded entry TLV violates invariants")))))))))))))))))))))
+    (let* ((bn (len b))
+           (e0 (len-field-end b pos bn 64))
+           (e1 (len-field-end b e0 bn 128))
+           (e2 (len-field-end b e1 bn 320))
+           (e3 (len-field-end b e2 bn 256))
+           (e4 (len-field-end b e3 bn 253))
+           (e5 (len-field-end b e4 bn 64))
+           (e6 (len-field-end b e5 bn 64))
+           (e7 (len-field-end b e6 bn 4096)))
+      (cond
+        ((fx< e7 0) (res/Err "ERR_CORRUPT: truncated or oversized entry TLV field"))
+        ((not (fx= e7 bn)) (res/Err "ERR_CORRUPT: trailing bytes in entry TLV"))
+        (t
+         (let ((e (make-vaultplainentry cat kind ccls del gid rfl ums mm hk sa pa ta tp td vid pid
+                                        (sub b (fx+ pos 2) e0) (sub b (fx+ e0 2) e1)
+                                        (sub b (fx+ e1 2) e2) (sub b (fx+ e2 2) e3)
+                                        (sub b (fx+ e3 2) e4) (sub b (fx+ e4 2) e5)
+                                        (sub b (fx+ e5 2) e6) (sub b (fx+ e6 2) e7))))
+           (if (plain-entry-valid-p e) (res/Ok e)
+             (res/Err "ERR_CORRUPT: decoded entry TLV violates invariants")))))))
 
   ;; Decode canonical entry TLV (rec_ver = 1), rejecting trailing bytes and invalid fields.
   (def vlt-decode-entry-tlv ((b str)) -> (res/Result VaultPlainEntry str)
@@ -648,22 +605,15 @@
           ((not (va/os-vlt-flag-p del))
            (res/Err "ERR_CORRUPT: non-canonical delegable flag in dir_pt"))
           (t
-           (match (read-len-bytes b (fx+ pos 39) 64)
-             ((res/Err e) (res/Err e))
-             ((res/Ok r-lbl)
-              (match (read-len-bytes b (cdr r-lbl) 128)
-                ((res/Err e) (res/Err e))
-                ((res/Ok r-usr)
-                 (match (read-len-bytes b (cdr r-usr) 320)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok r-tgt)
-                    (match (read-len-bytes b (cdr r-tgt) 256)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok r-pth)
-                       (res/Ok (cons (ui/make-vaultentrysummary
-                                       eid pv gid cat k (car r-lbl) (car r-usr) (car r-tgt) (car r-pth)
-                                       (fx= del 1) hf um 0)
-                                     (cdr r-pth))))))))))))))))
+           (let* ((bn (len b)) (p0 (fx+ pos 39))
+                  (e0 (len-field-end b p0 bn 64)) (e1 (len-field-end b e0 bn 128))
+                  (e2 (len-field-end b e1 bn 320)) (e3 (len-field-end b e2 bn 256)))
+             (if (fx< e3 0)
+               (res/Err "ERR_CORRUPT: truncated or oversized dir row field")
+               (res/Ok (cons (ui/make-vaultentrysummary
+                               eid pv gid cat k (sub b (fx+ p0 2) e0) (sub b (fx+ e0 2) e1)
+                               (sub b (fx+ e1 2) e2) (sub b (fx+ e2 2) e3) (fx= del 1) hf um 0)
+                             e3)))))))))
 
   ;; Decode n directory rows in strictly ascending entry_id order.
   (def- decode-dir-loop ((b str) (pos i64) (rem i64) (prev-id i64) (acc (list ui/VaultEntrySummary)))
@@ -680,12 +630,12 @@
 
   ;; Decode canonical dir_pt bytes into redacted VaultEntrySummary list.
   (def vlt-decode-dir-pt ((b str)) -> (res/Result (list ui/VaultEntrySummary) str)
-    (match (read-u32 b 0)
-      ((res/Err e) (res/Err e))
-      ((res/Ok rc)
-       (if (fx> (car rc) (ui/VLT-MAX-ENTRIES))
-         (res/Err "ERR_CORRUPT: dir_pt entry_count exceeds VLT-MAX-ENTRIES")
-         (decode-dir-loop b (cdr rc) (car rc) 0 nil)))))
+    (if (fx< (len b) 4)
+      (res/Err "ERR_CORRUPT: truncated u32")
+      (let ((cnt (u32-at b 0)))
+        (if (fx> cnt (ui/VLT-MAX-ENTRIES))
+          (res/Err "ERR_CORRUPT: dir_pt entry_count exceeds VLT-MAX-ENTRIES")
+          (decode-dir-loop b 4 cnt 0 nil)))))
 
   ;; Serialize canonical_hdr_bytes (exact header prefix magic[8]..dir_ct_len before dir_ct).
   (def vlt-canonical-hdr-bytes ((h VaultHeader)) -> (res/Result str str)
@@ -784,22 +734,24 @@
                    (res/Ok full)))))))))))
 
   ;; Decode n records verifying strictly ascending entry_id < next_entry_id (36 B fixed header per record).
-  (def- decode-recs-loop ((b str) (pos i64) (rem i64) (prev-id i64) (next-id i64) (acc (list VaultWireRecord)))
-      -> (res/Result (pair (list VaultWireRecord) i64) str)
-    (if (fx<= rem 0) (res/Ok (cons (reverse acc) pos))
-      (if (fx> (fx+ pos 36) (len b)) (res/Err "ERR_CORRUPT: truncated record header")
-        (let* ((eid (u64-52-at b pos)) (pv (u64-52-at b (fx+ pos 8)))
-               (sc (u32-at b (fx+ pos 16))) (nn (sub b (fx+ pos 20) (fx+ pos 32)))
-               (cl (u32-at b (fx+ pos 32))) (p1 (fx+ pos 36)))
-          (cond
-            ((or (not (va/os-vlt-valid-id-p eid)) (fx<= eid prev-id) (fx>= eid next-id)
-                 (not (va/os-vlt-valid-id-p pv)))
-             (res/Err "ERR_CORRUPT: invalid or unsorted entry_id/policy_ver"))
-            ((or (fx< cl 16) (fx> cl (AOSVLT1-MAX-CT-BYTES)) (fx> (fx+ p1 cl) (len b)))
-             (res/Err "ERR_CORRUPT: record ct_len out of range"))
-            (t
-             (decode-recs-loop b (fx+ p1 cl) (fx- rem 1) eid next-id
-                               (cons (make-vaultwirerecord eid pv sc nn (sub b p1 (fx+ p1 cl))) acc))))))))
+  (def- decode-recs-loop ((b str) (pos i64) (rem i64) (prev-id i64) (next-id i64) (acc (list VaultWireRecord))) -> (res/Result (pair (list VaultWireRecord) i64) str)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) pos)))
+      ((fx> (fx+ pos 36) (len b))
+       (res/Err "ERR_CORRUPT: truncated record header"))
+      (t
+       (let* ((eid (u64-52-at b pos)) (pv (u64-52-at b (fx+ pos 8)))
+              (sc (u32-at b (fx+ pos 16))) (nn (sub b (fx+ pos 20) (fx+ pos 32)))
+              (cl (u32-at b (fx+ pos 32))) (p1 (fx+ pos 36)))
+         (cond
+           ((or (not (va/os-vlt-valid-id-p eid)) (fx<= eid prev-id) (fx>= eid next-id)
+                (not (va/os-vlt-valid-id-p pv)))
+            (res/Err "ERR_CORRUPT: invalid or unsorted entry_id/policy_ver"))
+           ((or (fx< cl 16) (fx> cl (AOSVLT1-MAX-CT-BYTES)) (fx> (fx+ p1 cl) (len b)))
+            (res/Err "ERR_CORRUPT: record ct_len out of range"))
+           (t
+            (decode-recs-loop b (fx+ p1 cl) (fx- rem 1) eid next-id
+                              (cons (make-vaultwirerecord eid pv sc nn (sub b p1 (fx+ p1 cl))) acc))))))))
 
   ;; Decode AOSVLT1 body after 76-byte fixed header prefix (flat bounds checks, zero nested Result churn).
   (def- decode-image-tail ((b str) (pos i64) (fl i64) (uuid str) (vgen i64) (nid i64)
@@ -916,94 +868,52 @@
            (res/Err "ERR_SIZE: AOSVP1 policy exceeds 64 KiB")
            (res/Ok raw))))))
 
-  ;; Decode n u32 agent domain IDs.
+  ;; Decode n u32 agent domain IDs with zero per-item Result allocations.
   (def- dec-agents-loop ((b str) (pos i64) (rem i64) (acc (list i64))) -> (res/Result (pair (list i64) i64) str)
-    (if (fx<= rem 0) (res/Ok (cons (reverse acc) pos))
-      (match (read-u32 b pos)
-        ((res/Err e) (res/Err e))
-        ((res/Ok r) (dec-agents-loop b (cdr r) (fx- rem 1) (cons (car r) acc))))))
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) pos)))
+      ((fx> (fx+ pos 4) (len b)) (res/Err "ERR_CORRUPT: truncated agent id"))
+      (t (dec-agents-loop b (fx+ pos 4) (fx- rem 1) (cons (u32-at b pos) acc)))))
 
-  ;; Decode n VaultCertAppRow entries.
+  ;; Decode n VaultCertAppRow entries with zero intermediate Result/pair allocations.
   (def- dec-apps-loop ((b str) (pos i64) (rem i64) (acc (list VaultCertAppRow)))
       -> (res/Result (pair (list VaultCertAppRow) i64) str)
-    (if (fx<= rem 0) (res/Ok (cons (reverse acc) pos))
-      (match (read-u32 b pos)
-        ((res/Err e) (res/Err e))
-        ((res/Ok rd)
-         (let ((p0 (cdr rd)))
-           (if (fx> (fx+ p0 2) (len b)) (res/Err "ERR_CORRUPT: truncated app row flags")
-             (let ((u (byte b p0)) (sc (byte b (fx+ p0 1))))
-               (match (read-fixed b (fx+ p0 2) 32)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok rc)
-                  (match (read-len-bytes b (cdr rc) 64)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok ra)
-                     (dec-apps-loop b (cdr ra) (fx- rem 1)
-                                    (cons (make-vaultcertapprow (car rd) u sc (car rc) (car ra)) acc)))))))))))))
-
-  ;; Decode AOSVP1 policy tail starting at byte offset 44.
-  (def- dec-policy-tail ((b str) (pid i64) (fl i64) (m0 i64) (m1 i64) (p0 i64) (p1 i64) (lm i64) (mu i64))
-      -> (res/Result VaultPolicy str)
-    (match (read-u64-52 b 40)
-      ((res/Err e) (res/Err e))
-      ((res/Ok rms)
-       (match (read-u32 b 48)
-         ((res/Err e) (res/Err e))
-         ((res/Ok rng)
-          (match (read-u16 b 52)
-            ((res/Err e) (res/Err e))
-            ((res/Ok rac)
-             (if (fx> (car rac) 64) (res/Err "ERR_CORRUPT: too many allowed agents")
-               (match (dec-agents-loop b (cdr rac) (car rac) nil)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok ras)
-                  (match (read-u16 b (cdr ras))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok rpc)
-                     (if (fx> (car rpc) 64) (res/Err "ERR_CORRUPT: too many certified apps")
-                       (match (dec-apps-loop b (cdr rpc) (car rpc) nil)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok rps)
-                          (if (not (fx= (cdr rps) (len b)))
-                            (res/Err "ERR_CORRUPT: trailing bytes in AOSVP1")
-                            (res/Ok (make-vaultpolicy pid fl m0 m1 p0 p1 lm mu (car rms)
-                                                      (car ras) (car rps) (car rng)))))))))))))))))))
-
-  ;; Decode AOSVP1 canonical wire bytes (pre-validation framing parser).
-  (def vlt-decode-policy ((b str)) -> (res/Result VaultPolicy str)
     (cond
-      ((or (fx< (len b) 56) (fx> (len b) (AOSVP1-MAX-WIRE-BYTES)))
-       (res/Err "ERR_CORRUPT: AOSVP1 size out of bounds"))
-      ((not (equal (sub b 0 7) (AOSVP1-MAGIC)))
-       (res/Err "ERR_CORRUPT: bad AOSVP1 magic"))
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) pos)))
+      ((fx> (fx+ pos 38) (len b)) (res/Err "ERR_CORRUPT: truncated app row"))
       (t
-       (match (read-u32 b 7)
-         ((res/Err e) (res/Err e))
-         ((res/Ok rv)
-          (if (not (fx= (car rv) (AOSVP1-VERSION)))
-            (res/Err "ERR_CORRUPT: unsupported AOSVP1 version")
-            (let ((pid (byte b 11)))
-              (match (read-u32 b 12)
+       (let ((ae (len-field-end b (fx+ pos 38) (len b) 64)))
+         (if (fx< ae 0) (res/Err "ERR_CORRUPT: truncated or oversized app_id")
+           (dec-apps-loop b ae (fx- rem 1)
+                          (cons (make-vaultcertapprow (u32-at b pos) (byte b (fx+ pos 4)) (byte b (fx+ pos 5))
+                                                      (sub b (fx+ pos 6) (fx+ pos 38)) (sub b (fx+ pos 40) ae))
+                                acc)))))))
+
+  ;; Decode AOSVP1 canonical wire bytes directly from fixed 54-byte header (zero per-field Result allocations).
+  (def vlt-decode-policy ((b str)) -> (res/Result VaultPolicy str)
+    (let ((bn (len b)))
+      (cond
+        ((or (fx< bn 56) (fx> bn (AOSVP1-MAX-WIRE-BYTES))) (res/Err "ERR_CORRUPT: AOSVP1 size out of bounds"))
+        ((not (string-eq-at b 0 (AOSVP1-MAGIC))) (res/Err "ERR_CORRUPT: bad AOSVP1 magic"))
+        ((not (fx= (u32-at b 7) (AOSVP1-VERSION))) (res/Err "ERR_CORRUPT: unsupported AOSVP1 version"))
+        (t
+         (let ((ms (u64-52-at b 40)) (ac (fxor (byte b 52) (fxshl (byte b 53) 8))))
+           (cond
+             ((fx< ms 0) (res/Err "ERR_CORRUPT: u64 exceeds 52-bit ACC_MAX_ID"))
+             ((fx> ac 64) (res/Err "ERR_CORRUPT: too many allowed agents"))
+             (t
+              (match (dec-agents-loop b 54 ac nil)
                 ((res/Err e) (res/Err e))
-                ((res/Ok rfl)
-                 (match (read-u32 b 16)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok rm0)
-                    (match (read-u32 b 20)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok rm1)
-                       (match (read-u32 b 24)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok rp0)
-                          (match (read-u32 b 28)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok rp1)
-                             (match (read-u32 b 32)
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok rlm)
-                                (match (read-u32 b 36)
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok rmu)
-                                   (dec-policy-tail b pid (car rfl) (car rm0) (car rm1)
-                                                    (car rp0) (car rp1) (car rlm) (car rmu))))))))))))))))))))))))
+                ((res/Ok ras)
+                 (let ((ap (cdr ras)))
+                   (if (fx> (fx+ ap 2) bn) (res/Err "ERR_CORRUPT: truncated app count")
+                     (let ((pc (fxor (byte b ap) (fxshl (byte b (fx+ ap 1)) 8))))
+                       (if (fx> pc 64) (res/Err "ERR_CORRUPT: too many certified apps")
+                         (match (dec-apps-loop b (fx+ ap 2) pc nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok rps)
+                            (if (not (fx= (cdr rps) bn))
+                              (res/Err "ERR_CORRUPT: trailing bytes in AOSVP1")
+                              (res/Ok (make-vaultpolicy (byte b 11) (u32-at b 12) (u32-at b 16) (u32-at b 20)
+                                                        (u32-at b 24) (u32-at b 28) (u32-at b 32) (u32-at b 36)
+                                                        ms (car ras) (car rps) (u32-at b 48))))))))))))))))))))

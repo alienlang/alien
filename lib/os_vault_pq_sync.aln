@@ -313,10 +313,11 @@
            (match (cr/x25519 (vaultpqdevicekeys-x-sk32 my) eph-pk)
              ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
              ((res/Ok ss-x)
-              (let ((edk-c (vaultpqdevicekeys-mlkem-dk-exp my)) (raw-dk (vaultpqdevicekeys-mlkem-dk my)))
+              (let ((edk-c (vaultpqdevicekeys-mlkem-dk-exp my)) (raw-dk (vaultpqdevicekeys-mlkem-dk my))
+                    (mem-ek (vaultpqmember-mlkem-ek mem)))
                 (match (if (and (not (null edk-c)) (fx= (len raw-dk) 2400)
-                                (equal (kem/encapskey-ek (kem/decapskey-ekey edk-c)) (vaultpqmember-mlkem-ek mem))
-                                (equal (sub raw-dk 1152 2336) (vaultpqmember-mlkem-ek mem)))
+                                (equal (kem/encapskey-ek (kem/decapskey-ekey edk-c)) mem-ek)
+                                (equal (sub raw-dk 1152 2336) mem-ek))
                          (kem/mlkem-decaps-expanded edk-c kct)
                          (kem/mlkem768-decaps raw-dk kct))
                   ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
@@ -1055,12 +1056,8 @@
     (if (or (fx< off 0) (fx> (fx+ off 8) (len s))) -1
       (let ((b6 (byte s (fx+ off 6))) (b7 (byte s (fx+ off 7))))
         (if (or (not (fx= b7 0)) (fx> b6 15)) -1
-          (fxor (byte s off)
-            (fxor (fxshl (byte s (fx+ off 1)) 8)
-              (fxor (fxshl (byte s (fx+ off 2)) 16)
-                (fxor (fxshl (byte s (fx+ off 3)) 24)
-                  (fxor (fxshl (byte s (fx+ off 4)) 32)
-                    (fxor (fxshl (byte s (fx+ off 5)) 40) (fxshl b6 48)))))))))))
+          (fxor (bytes-u32-at s off)
+            (fxshl (fxor (byte s (fx+ off 4)) (fxor (fxshl (byte s (fx+ off 5)) 8) (fxshl b6 16))) 32))))))
 
   ;; Bounds-checked 16-bit little-endian reader (-1 on OOB).
   (def- read-u16-le ((s str) (off i64)) -> i64
