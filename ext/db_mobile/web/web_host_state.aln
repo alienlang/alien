@@ -1,0 +1,189 @@
+;;; Pure-Alien Wasm32 state machines and policy planners for the AlienDB Mobile Web SDK:
+;;; edition classification, destruction-gate resolution, open policy verification, sealed WAL replay
+;;; window planning, checkpoint chunk bounds validation, worker admission, free-space clamping, and sync policy.
+(module web_host_state
+  (export web-classify-edition web-resolve-destroy-gate web-plan-open-policy web-plan-seal-log-window
+          web-check-ckpt-chunk web-admission-check web-clamp-free-space web-check-sync-policy
+          web-plan-editions)
+  (import db.types :as dbt)
+  (import db_mobile.segment :as sg)
+  (import web_host_codec :as wc)
+
+  ;; True iff log-1.adml is a sealed empty 100-byte ADME v1 log header (magic ADME, ver 1, kind 2).
+  (def- log1-sealed-empty-p ((flags i64) (log1-sz int) (ptr int) (in-len i64)) -> bool !ffi
+    (cond
+      ((not (fx= (fxand flags 128) 0)) t)
+      ((and (not (fx= (fxand flags 512) 0)) (fx>= in-len 48) (fixnump log1-sz) (fx= log1-sz 100))
+       (and (fx= (ffi-read-u32 ptr 40) 1162691649) (fx= (ffi-read-u8 ptr 44) 1) (fx= (ffi-read-u8 ptr 45) 2)))
+      (t nil)))
+
+  ;; Classify one edition from packed 40-byte (or 48-byte with log1 header) struct at ptr[0..in-len); returns 0..5.
+  (def web-classify-edition ((ptr int) (in-len i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? ptr) (fx< in-len 40))
+      1
+      (let ((flags (ffi-read-u32 ptr 0)) (s0-gen (ffi-read-u64 ptr 8)) (log1-sz (ffi-read-u64 ptr 16)))
+        (cond
+          ((not (fx= (fxand flags 1) 0)) 0)
+          ((not (fx= (fxand flags 2) 0)) 1)
+          (t (let* ((cre-ok (not (fx= (fxand flags 4) 0))) (stb-ok (not (fx= (fxand flags 8) 0)))
+                    (sealed-empty (log1-sealed-empty-p flags log1-sz ptr in-len))
+                    (log1-used (and (not (fx= (fxand flags 64) 0)) (not sealed-empty)
+                                    (if (fixnump log1-sz) (fx> log1-sz 36) t)))
+                    (ev-use (or (not (fx= (fxand flags 32) 0))
+                                (and (not (fx= (fxand flags 16) 0)) (if (fixnump s0-gen) (fx>= s0-gen 2) t))
+                                log1-used (not (fx= (fxand flags 256) 0)))))
+               (cond
+                 ((and cre-ok stb-ok)
+                  (if (and (fx= (ffi-read-u8 ptr 4) (ffi-read-u8 ptr 6))
+                           (fx= (ffi-read-u8 ptr 5) (ffi-read-u8 ptr 7))
+                           (= (ffi-read-u64 ptr 24) (ffi-read-u64 ptr 32)))
+                    2 4))
+                 ((and cre-ok (not ev-use)) 3)
+                 ((or cre-ok stb-ok ev-use) 4)
+                 (t 5))))))))
+
+  ;; Join two packed optional gate specs (-1 = absent, else (cls << 8) | mode) under none < term < power.
+  (def- gate-join ((a i64) (b i64)) -> i64
+    (cond ((fx< a 0) b) ((fx< b 0) a) ((fx> b a) b) (t a)))
+
+  ;; Pack one optional (mode, cls) gate from ptr at off-m when (flags & bit) != 0.
+  (def- gate-pack ((flags i64) (bit i64) (ptr int) (off-m i64)) -> i64 !ffi
+    (if (fx= (fxand flags bit) 0) -1 (fxor (fxshl (ffi-read-u8 ptr (fx+ off-m 1)) 8) (ffi-read-u8 ptr off-m))))
+
+  ;; Resolve destruction gate from packed 16B input at ptr[0..in-len); writes (0:mode, 1:cls, 2:already) to out.
+  (def web-resolve-destroy-gate ((ptr int) (in-len i64) (out int) (out-cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? ptr) (ffi-ptr-null? out) (fx< in-len 16) (fx< out-cap 3))
+      -1
+      (let ((flags (ffi-read-u32 ptr 0)) (adp-cls (ffi-read-u8 ptr 4)) (str-cls (ffi-read-u8 ptr 5)))
+        (cond
+          ((not (fx= (fxand flags 1) 0)) -1)
+          ((not (fx= (fxand flags 2) 0))
+           (ffi-write-u8 out 0 (ffi-read-u8 ptr 6)) (ffi-write-u8 out 1 (ffi-read-u8 ptr 7)) (ffi-write-u8 out 2 1) 0)
+          (t
+           (let* ((both-known (and (fx= (fxand flags 16) 0) (fx= (fxand flags 32) 0)))
+                  (no-slots (and (fx= (fxand flags 64) 0) (fx= (fxand flags 128) 0)))
+                  (rec-g (gate-join (gate-pack flags 4 ptr 8) (gate-pack flags 8 ptr 10)))
+                  (all-g (gate-join (gate-join rec-g (gate-pack flags 64 ptr 12)) (gate-pack flags 128 ptr 14))))
+             (ffi-write-u8 out 0
+               (cond
+                 ((and both-known no-slots)
+                  (if (and (fx>= rec-g 0) (fx= (fxand rec-g 255) (sg/DUR-MODE-NONE))) (sg/DUR-MODE-NONE) (sg/DUR-MODE-FULL)))
+                 ((fx>= all-g 0) (fxand all-g 255))
+                 (t (sg/DUR-MODE-FULL))))
+             (ffi-write-u8 out 1
+               (cond
+                 ((and both-known no-slots)
+                  (if (and (fx>= rec-g 0) (fx= (fxand rec-g 255) (sg/DUR-MODE-NONE))) (sg/DUR-CLASS-NONE) adp-cls))
+                 (both-known (if (fx>= all-g 0) (fxshr all-g 8) adp-cls))
+                 ((fx>= all-g 0) (fxshr all-g 8))
+                 (t str-cls)))
+             (ffi-write-u8 out 2 0) 0))))))
+
+  ;; Verify open-time writability and optional manifest creation-parameter parity; returns 1/0 writable or -1/-2 err.
+  (def web-plan-open-policy ((flags i64) (dur-mode i64) (dur-cls i64) (adapter-cls i64)
+                             (sel-mode i64) (sel-cls i64) (rec-hb int) (sel-hb int)) -> i64
+    (let* ((quar (not (fx= (fxand flags 1) 0)))
+           (unstable (not (fx= (fxand flags 2) 0)))
+           (check-sel (not (fx= (fxand flags 4) 0)))
+           (writable (and (not quar) (or (fx= dur-mode (sg/DUR-MODE-NONE)) (fx>= adapter-cls dur-cls)))))
+      (cond
+        ((and unstable (not writable)) -2)
+        ((and check-sel (or (not (fx= sel-mode dur-mode)) (not (fx= sel-cls dur-cls))
+                            (not (fixnump rec-hb)) (not (fixnump sel-hb)) (not (fx= rec-hb sel-hb)))) -1)
+        (writable 1)
+        (t 0))))
+
+  ;; Compute sealed WAL replay window; writes (0:reqLsn u64, 8:endLsn i64, 16:endRec u32) to out[0..out-cap).
+  (def web-plan-seal-log-window ((has-next i64) (cur-end int) (next-first int) (dur-front int)
+                                 (out int) (out-cap i64)) -> i64 !ffi
+    (cond
+      ((or (ffi-ptr-null? out) (fx< out-cap 20)
+           (not (fixnump cur-end)) (not (fixnump next-first)) (not (fixnump dur-front)))
+       -1)
+      ((not (fx= has-next 0))
+       (let ((w (if (fx> next-first 0) (fx- next-first 1) 0)))
+         (ffi-write-u64 out 0 w) (ffi-write-i64 out 8 w)
+         (wc/write-u32-le! out 16 (if (and (fx= cur-end w) (fx> w 0)) 1 0)) 0))
+      ((fx> cur-end 0)
+       (ffi-write-u64 out 0 dur-front) (ffi-write-i64 out 8 cur-end) (wc/write-u32-le! out 16 1) 0)
+      (t
+       (ffi-write-u64 out 0 dur-front) (ffi-write-i64 out 8 -1) (wc/write-u32-le! out 16 0) 0)))
+
+  ;; Validate one streamed checkpoint chunk bounds and completion state; returns 0 on valid or negative error code.
+  (def web-check-ckpt-chunk ((off i64) (ch-len i64) (tot-len i64) (exp-tot i64) (max-bytes i64) (done i64)) -> i64
+    (cond
+      ((or (fx<= tot-len 0) (fx> tot-len max-bytes)) -1)
+      ((and (fx>= exp-tot 0) (not (fx= tot-len exp-tot))) -2)
+      ((or (fx< ch-len 0) (and (fx= ch-len 0) (fx= done 0))) -3)
+      ((and (fx> ch-len 0) (or (fx< off 0) (fx> (fx+ off ch-len) tot-len))) -4)
+      ((and (not (fx= done 0)) (not (fx= (fx+ off ch-len) tot-len))) -5)
+      (t 0)))
+
+  ;; Validate per-Worker slot and 60-bit byte-budget admission (is-stage2 == 0 checks slot cap); returns 0, -1, or -2.
+  (def web-admission-check ((used-slots i64) (max-slots i64) (reserved int) (total-budget int)
+                            (need int) (is-stage2 i64)) -> i64
+    (cond
+      ((and (fx= is-stage2 0) (or (fx< used-slots 0) (fx< max-slots 0) (fx>= used-slots max-slots))) -1)
+      ((or (not (fixnump reserved)) (not (fixnump total-budget)) (not (fixnump need))
+           (fx< reserved 0) (fx< total-budget 0) (fx< need 0)
+           (fx> reserved total-budget) (fx> need (fx- total-budget reserved))) -2)
+      (t 0)))
+
+  ;; Clamp (quota - usage) - written into unsigned 60-bit range [0, U60_MAX].
+  (def web-clamp-free-space ((quota int) (usage int) (written int)) -> i64
+    (if (or (not (fixnump quota)) (not (fixnump usage)) (not (fixnump written))
+            (fx< quota 0) (fx< usage 0) (fx< written 0))
+      0
+      (let* ((d (fx- quota usage))
+             (u60 (dbt/DB-U60-MAX))
+             (c1 (cond ((fx<= d 0) 0) ((fx> d u60) u60) (t d)))
+             (rem (fx- c1 written)))
+        (if (fx<= rem 0) 0 rem))))
+
+  ;; Enforce sealed/plaintext sync policy and resolve (inDir, outDir) into out[0..2); -2 means omitted direction.
+  (def web-check-sync-policy ((db-sealed i64) (req-sealed-tri i64) (role i64) (in-dir i64) (out-dir i64)
+                              (out int) (out-cap i64)) -> i64 !ffi
+    (cond
+      ((or (ffi-ptr-null? out) (fx< out-cap 2) (and (not (fx= role 0)) (not (fx= role 1)))) -1)
+      ((not (fx= db-sealed 0))
+       (if (fx= req-sealed-tri 1)
+         -2
+         (let ((ei (if (fx= in-dir -2) (if (fx= role 0) 1 2) in-dir))
+               (eo (if (fx= out-dir -2) (if (fx= role 0) 2 1) out-dir)))
+           (if (or (and (not (fx= ei 1)) (not (fx= ei 2))) (and (not (fx= eo 1)) (not (fx= eo 2))))
+             -3
+             (progn (ffi-write-u8 out 0 ei) (ffi-write-u8 out 1 eo) 0)))))
+      ((fx= req-sealed-tri 2) -4)
+      (t (ffi-write-u8 out 0 0) (ffi-write-u8 out 1 0) 0)))
+
+  ;; Scan edition state bytes ptr[i..n) for createEdition (0=ok, -1=persist-failed, -2=exists).
+  (def- plan-ed-create ((ptr int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((s (ffi-read-u8 ptr i)))
+        (cond
+          ((fx= s 1) -1)
+          ((or (fx= s 2) (fx= s 3) (fx= s 4)) -2)
+          (t (plan-ed-create ptr (fx+ i 1) n))))))
+
+  ;; Scan edition state bytes ptr[i..n) for openPrepare; returns idx>=0, -(100+idx) destroying, or -1..-4 err.
+  (def- plan-ed-open ((ptr int) (i i64) (n i64) (cnt i64) (idx i64) (st i64)) -> i64 !ffi
+    (if (fx>= i n)
+      (cond
+        ((fx> cnt 1) -4)
+        ((fx= cnt 0) -3)
+        ((fx= st 1) -1)
+        ((fx= st 4) -4)
+        ((fx= st 0) (fx- -100 idx))
+        (t idx))
+      (let ((s (ffi-read-u8 ptr i)))
+        (if (fx= s 5)
+          (plan-ed-open ptr (fx+ i 1) n cnt idx st)
+          (plan-ed-open ptr (fx+ i 1) n (fx+ cnt 1) (if (fx= cnt 0) i idx) (if (fx= cnt 0) s st))))))
+
+  ;; Plan edition transitions from packed u8 state array ptr[0..n) for create (is-open=0) or open (is-open=1).
+  (def web-plan-editions ((is-open i64) (ptr int) (n i64)) -> i64 !ffi
+    (cond
+      ((or (fx< n 0) (and (fx> n 0) (ffi-ptr-null? ptr))) -1)
+      ((fx= is-open 0) (plan-ed-create ptr 0 n))
+      (t (plan-ed-open ptr 0 n 0 -1 5)))))

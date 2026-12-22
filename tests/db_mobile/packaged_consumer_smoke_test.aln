@@ -875,6 +875,14 @@
          (f-web (if (null node)
                   (progn (print "[SKIP] packaged_consumer_smoke web golden encodeOpenDefs: node not found") 0)
                   (let* ((codec-path (sh/path-join root "ext/db_mobile/web/admp_codec.mjs"))
+                         (alien-bin (sh/path-join root "build/alien"))
+                         (lib-dir (sh/path-join root "lib"))
+                         (wc-src (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln"))
+                         (wc-dir (sh/mktemp-dir "dbm-smoke-wc"))
+                         (wc-out (sh/path-join wc-dir "web_codec.wasm"))
+                         (br (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
+                                                "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                                                "--lib-dir" lib-dir "--file" wc-src "--out-obj" wc-out) ""))
                          (js (cat "import { pathToFileURL } from 'node:url';\n"
                                   "const { OP, admqEncode } = await import(pathToFileURL(process.argv[1]).href);\n"
                                   "const raw = admqEncode(OP.OPEN_DEFS, [[1n, 2n, [[1n, 2.5], [3n, 1.0]], true, 4n, true]]);\n"
@@ -884,7 +892,11 @@
                                   "7,2,0,0,0,3,3,0,0,0,0,0,0,0,4,0,0,0,0,0,0,240,63,2,3,4,0,0,0,0,0,0,0,2];\n"
                                   "if (b.length !== exp.length || !exp.every((v, i) => b[i] === v)) process.exit(1);\n"
                                   "console.log('OK');\n"))
-                         (nr (sh/exec-cmd (list node "--input-type=module" "-e" js codec-path) "")))
+                         (nr (if (fx= (at br 0) 0)
+                               (sh/exec-env (list (cons "DBM_WEB_CODEC_WASM" wc-out))
+                                            (list node "--input-type=module" "-e" js codec-path) "")
+                               br))
+                         (_rm (sh/rm-rf wc-dir)))
                     (if (and (fx= (at nr 0) 0) (s/contains (at nr 1) "OK"))
                       (progn (print "[PASS] encodeOpenDefs 90-byte golden parity (Alien proto.aln == Web admp_codec.mjs == JNI/Swift/Kotlin)") 0)
                       (progn (print-err (cat "[FAIL] web golden encodeOpenDefs: " (at nr 2))) 1))))))
