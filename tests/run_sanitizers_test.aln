@@ -263,6 +263,13 @@
              "--alien" "build/alien" "--verifier" "build/alien-ir-verify")
        nil nil 300))
 
+;; Compile job for the pure-Alien ml/train host whitebox suite object (shared across sanitizer tiers).
+(def- at-whitebox-spec ((wd str)) -> any
+  (vec "ml/train test_at_host_whitebox.o build"
+       (list "build/alien" "-O2" "--lib-dir" "lib" "--file" "ext/ml/train/test_at_host_whitebox.aln"
+             "--out-obj" (sh/path-join wd "at_host_whitebox_test.o"))
+       nil nil 300))
+
 ;; Compile job for the pure-Alien db_mobile c_store_conformance_suite.o (shared across sanitizer tiers).
 (def- dbm-conf-spec ((wd str)) -> any !exec
   (vec "db_mobile c_store_conformance_suite.o build"
@@ -813,7 +820,7 @@
                   ((eq kind 'link)
                    (cons (vec (cat (tier-name t0) " ml/train host-whitebox build")
                               (append (tier-base t0)
-                                      (list "-pedantic" "-Iext/ml/train" "ext/ml/train/test_at_host_whitebox.c"
+                                      (list (sh/path-join wd "at_host_whitebox_test.o")
                                             (sh/path-join wd "at_arena_leaves.o") "-lm"
                                             "-o" (art wd t0 "at_host_whitebox")))
                               nil nil 120)
@@ -913,6 +920,7 @@
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((cbad (run-phase (cons (at-arena-leaves-spec wd)
+                               (cons (at-whitebox-spec wd)
                                (cons (dbm-host-codec-spec wd)
                                (cons (dbm-leaf-s-spec wd)
                                (cons (dbm-sleaf-s-spec wd)
@@ -939,7 +947,7 @@
                                (cons (touch-str-pool-emit-spec wd)
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
-                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

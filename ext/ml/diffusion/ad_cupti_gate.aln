@@ -1,0 +1,477 @@
+;;; ext/ml/diffusion/ad_cupti_gate.aln -- Pure-Alien Section 5.2 Zero-Allocation Replay Gate (CUPTI + LD_PRELOAD).
+;;;
+;;; Retires the 494-line ad_cupti_gate.cpp driver; the header-defined CUPTI callback classification stays in the thin
+;;; ad_cupti_gate.cpp shim (ad_cg_* exports). Audits ALL 11 device + host allocation families across BOTH graph_e2e and
+;;; graph_step replay windows:
+;;;   0 cudaMalloc* 1 cudaFree* 2 cudaHostAlloc/MallocHost 3 cudaFreeHost 4 cudaMallocAsync/FromPool 5 cudaFreeAsync
+;;;   6 cuMemAlloc* 7 cuMemFree* 8 cuMemAllocAsync/FromPool/FreeAsync 9 cuMemCreate/Map/AddressReserve/Release/Unmap/Free
+;;;   10 host allocator interposer (malloc/calloc/realloc/posix_memalign/aligned_alloc/mmap/sbrk; LD_PRELOAD)
+;;; Verifies BOTH (A) per-family positive controls (every family MUST trip when invoked inside an armed window) and
+;;; (B) zero hits during live ad_ffi_run_e2e()/ad_ffi_run_vae() CUDA Graph replays.
+;;; Usage (run under LD_PRELOAD=libad_malloc_interpose.so): ad_cupti_gate <model_dir> <flux|dit> [replays]
+;;; Struct layouts (alien_diffusion_cuda.h): AdModelConfig 224 B, AdRunConfig 56 B, AdScheduleTables 15384 B, AdSlabPlan 1168 B.
+
+(import ad_slab_c_bridge :as br)
+
+(extern-c cg-subscribe "ad_cg_subscribe" () -> i32)
+(extern-c cg-unsubscribe "ad_cg_unsubscribe" () -> void)
+(extern-c cg-arm "ad_cg_arm" () -> void)
+(extern-c cg-disarm "ad_cg_disarm" () -> void)
+(extern-c cg-hits "ad_cg_hits" ((fam i32)) -> u64)
+(extern-c cg-host-init "ad_cg_host_init" () -> i32)
+(extern-c cg-host-arm "ad_cg_host_arm" () -> void)
+(extern-c cg-host-disarm "ad_cg_host_disarm" () -> void)
+(extern-c cg-host-hits "ad_cg_host_hits" ((fam i32)) -> u64)
+
+(extern-c rt-malloc "cudaMalloc" ((pp c-ptr) (n u64)) -> i32)
+(extern-c rt-free "cudaFree" ((p c-ptr)) -> i32)
+(extern-c rt-malloc-host "cudaMallocHost" ((pp c-ptr) (n u64)) -> i32)
+(extern-c rt-free-host "cudaFreeHost" ((p c-ptr)) -> i32)
+(extern-c rt-malloc-async "cudaMallocAsync" ((pp c-ptr) (n u64) (st c-ptr)) -> i32)
+(extern-c rt-free-async "cudaFreeAsync" ((p c-ptr) (st c-ptr)) -> i32)
+(extern-c rt-stream-create "cudaStreamCreate" ((ps c-ptr)) -> i32)
+(extern-c rt-stream-destroy "cudaStreamDestroy" ((st c-ptr)) -> i32)
+(extern-c rt-stream-sync "cudaStreamSynchronize" ((st c-ptr)) -> i32)
+(extern-c drv-init "cuInit" ((flags u32)) -> i32)
+(extern-c drv-mem-alloc "cuMemAlloc_v2" ((pd c-ptr) (n u64)) -> i32)
+(extern-c drv-mem-free "cuMemFree_v2" ((d u64)) -> i32)
+(extern-c drv-mem-alloc-async "cuMemAllocAsync" ((pd c-ptr) (n u64) (st c-ptr)) -> i32)
+(extern-c drv-mem-free-async "cuMemFreeAsync" ((d u64) (st c-ptr)) -> i32)
+(extern-c drv-stream-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+(extern-c drv-addr-reserve "cuMemAddressReserve" ((pd c-ptr) (n u64) (al u64) (addr u64) (fl u64)) -> i32)
+(extern-c drv-addr-free "cuMemAddressFree" ((d u64) (n u64)) -> i32)
+
+(extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+(extern-c x-posix-memalign "posix_memalign" ((pp c-ptr) (al u64) (sz u64)) -> i32)
+(extern-c x-aligned-alloc "aligned_alloc" ((al u64) (sz u64)) -> c-ptr)
+(extern-c x-mmap "mmap" ((a c-ptr) (len u64) (prot i32) (fl i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-munmap "munmap" ((a c-ptr) (len u64)) -> i32)
+(extern-c x-sbrk "sbrk" ((inc i64)) -> c-ptr)
+(extern-c x-atoi "atoi" ((s c-str)) -> i32)
+
+(extern-c ad-create "ad_ffi_create"
+  ((dir c-str) (arch i32) (quant i32) (te i32) (vram i64) (out c-ptr)) -> i32)
+(extern-c ad-destroy "ad_ffi_destroy" ((h i64)) -> i32)
+(extern-c ad-get-mc "ad_ffi_get_model_config" ((h i64) (out c-ptr)) -> i32)
+(extern-c ad-prepare "ad_ffi_prepare_run" ((h i64) (rc c-ptr) (sched c-ptr) (plan c-ptr)) -> i32)
+(extern-c ad-encode "ad_ffi_encode_text"
+  ((h i64) (b i32) (clip c-ptr) (cl i32) (t5 c-ptr) (tl i32)) -> i32)
+(extern-c ad-set-latents "ad_ffi_set_latents_host" ((h i64) (z c-ptr) (n i64)) -> i32)
+(extern-c ad-set-class "ad_ffi_set_class_ids" ((h i64) (ids c-ptr) (b i32)) -> i32)
+(extern-c ad-run-e2e "ad_ffi_run_e2e" ((h i64)) -> i32)
+(extern-c ad-run-vae "ad_ffi_run_vae" ((h i64)) -> i32)
+(extern-c ad-stat-i64 "ad_ffi_get_stat_i64" ((h i64) (id i32) (out c-ptr)) -> i32)
+
+;; C-ABI success status.
+(def- AD_OK () -> i64 0)
+;; Number of CUDA allocation families (the host interposer is family 10).
+(def- FAM_CUDA_COUNT () -> i64 10)
+;; ULLONG_MAX (all-ones 64-bit value).
+(def- U64_MAX () -> int 18446744073709551615)
+
+;; Family names indexed by 0..10 (CUDA families then host_interpose).
+(def- fam-name ((f i64)) -> str
+  (case f
+    (0 "rt_malloc") (1 "rt_free") (2 "rt_host_alloc") (3 "rt_host_free") (4 "rt_async_alloc")
+    (5 "rt_async_free") (6 "drv_alloc") (7 "drv_free") (8 "drv_async") (9 "drv_vmm") (t "host_interpose")))
+
+;; Prints one diagnostic line to stderr and returns 1, so a failure branch can return it as the process status.
+(def- say-err ((msg str)) -> i64 (!io !ffi) (progn (print-err msg) 1))
+
+;; Zeroed heap block of n * sz bytes; aborts with a diagnostic (non-zero exit) on allocation failure instead of
+;; letting a NULL pointer reach an ffi-write.
+(def- xcalloc ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (x-calloc n sz)))
+    (if (u64= p 0) (error "[FAIL] ad_cupti_gate: out of memory (calloc)") p)))
+
+;; Rounds a finite f64 to the nearest binary32 value (f32 ops are exact via f64 op + one rounding).
+(def- rf32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; ---------------------------------------------------------------------------
+;; Arm / disarm across CUPTI and the LD_PRELOAD interposer
+;; ---------------------------------------------------------------------------
+
+;; Zeroes all hit counters and arms CUPTI + host interposer (host hits live in the interposer itself).
+(def- arm-all () -> i64 (!io !ffi) (progn (cg-arm) (cg-host-arm) 0))
+;; Disarms CUPTI then the host interposer.
+(def- disarm-all () -> i64 (!io !ffi) (progn (cg-disarm) (cg-host-disarm) 0))
+;; ---------------------------------------------------------------------------
+;; CUDA positive controls: each family independently inside its own armed window
+;; ---------------------------------------------------------------------------
+
+;; Scratch block layout: p@0 hp@8 ap@16 dp@24 adp@32 vmm@40 pre@48 (each a pointer-sized slot).
+(def- slot-ptr ((st int) (off i64)) -> int (!io !ffi) (ffi-read-u64 st off))
+
+;; True iff the call that filled slot off succeeded (rc == 0) and left a non-null pointer there.
+(def- got ((sc int) (off i64) (rc i64)) -> bool (!io !ffi)
+  (and (fx= rc 0) (not (u64= (slot-ptr sc off) 0))))
+
+;; Frees-and-clears helper result: true iff rc == 0, clearing slot off.
+(def- cleared ((sc int) (off i64) (rc i64)) -> bool (!io !ffi)
+  (progn (ffi-write-u64 sc off 0) (fx= rc 0)))
+
+;; One CUDA positive-control operation (runtime ops 0..5, driver ops 6..11); true iff the underlying call succeeded.
+(def- cuda-op ((id i64) (sc int) (stream int)) -> bool (!io !ffi)
+  (case id
+    (0 (got sc 0 (rt-malloc sc 256)))
+    (1 (cleared sc 0 (rt-free (slot-ptr sc 0))))
+    (2 (got sc 8 (rt-malloc-host (+ sc 8) 256)))
+    (3 (cleared sc 8 (rt-free-host (slot-ptr sc 8))))
+    (4 (let* ((e1 (rt-malloc-async (+ sc 16) 256 stream)) (e2 (rt-stream-sync stream)))
+         (got sc 16 (if (and (fx= e1 0) (fx= e2 0)) 0 1))))
+    (5 (let* ((e1 (rt-free-async (slot-ptr sc 16) stream)) (e2 (rt-stream-sync stream)))
+         (cleared sc 16 (if (and (fx= e1 0) (fx= e2 0)) 0 1))))
+    (6 (got sc 24 (drv-mem-alloc (+ sc 24) 256)))
+    (7 (cleared sc 24 (drv-mem-free (slot-ptr sc 24))))
+    (8 (let* ((r1 (drv-mem-alloc-async (+ sc 32) 256 stream)) (r2 (drv-stream-sync stream)))
+         (got sc 32 (if (and (fx= r1 0) (fx= r2 0)) 0 1))))
+    (9 (let* ((r1 (drv-mem-free-async (slot-ptr sc 32) stream)) (r2 (drv-stream-sync stream)))
+         (cleared sc 32 (if (and (fx= r1 0) (fx= r2 0)) 0 1))))
+    (10 (got sc 40 (drv-addr-reserve (+ sc 40) 2097152 0 0 0)))
+    (t (cleared sc 40 (drv-addr-free (slot-ptr sc 40) 2097152)))))
+
+;; Runs CUDA op id inside an armed window; requires both a successful alloc/free and a nonzero CUPTI hit for fam.
+(def- check-fam ((tag str) (fam i64) (sub str) (id i64) (sc int) (stream int)) -> i64 (!io !ffi)
+  (progn
+    (arm-all)
+    (let* ((ok (cuda-op id sc stream))
+           (d (disarm-all))
+           (h (cg-hits fam))
+           (f0 (if ok 0 (say-err (cat "[FAIL] [" tag "] positive control alloc/free failed for " (fam-name fam) " (" sub ")"))))
+           (f1 (if (u64= h 0) (say-err (cat "[FAIL] [" tag "] independent positive control missed " (fam-name fam) " (" sub ")")) 0)))
+      (if (and (fx= f0 0) (fx= f1 0)) 0 1))))
+
+;; Verifies all 10 CUDA families trip independently (12 APIs); returns 1 on any failure, else prints the OK line.
+(def- verify-cupti-controls ((stream int) (tag str)) -> i64 (!io !ffi)
+  (let* ((sc (xcalloc 8 8))
+         (fails (fx+ (fx+ (fx+ (check-fam tag 0 "cudaMalloc" 0 sc stream) (check-fam tag 1 "cudaFree" 1 sc stream))
+                          (fx+ (check-fam tag 2 "cudaMallocHost" 2 sc stream) (check-fam tag 3 "cudaFreeHost" 3 sc stream)))
+                     (fx+ (fx+ (check-fam tag 4 "cudaMallocAsync" 4 sc stream) (check-fam tag 5 "cudaFreeAsync" 5 sc stream))
+                          (fx+ (fx+ (check-fam tag 6 "cuMemAlloc" 6 sc stream) (check-fam tag 7 "cuMemFree" 7 sc stream))
+                               (fx+ (fx+ (check-fam tag 8 "cuMemAllocAsync" 8 sc stream)
+                                         (check-fam tag 8 "cuMemFreeAsync" 9 sc stream))
+                                    (fx+ (check-fam tag 9 "cuMemAddressReserve" 10 sc stream)
+                                         (check-fam tag 9 "cuMemAddressFree" 11 sc stream))))))))
+    (progn
+      (x-free sc)
+      (if (fx= fails 0)
+        (progn (print (cat "[OK] [" tag "] CUPTI independent positive controls: 12/12 APIs across 10/10 CUDA families succeeded & tripped!")) 0)
+        1))))
+
+;; ---------------------------------------------------------------------------
+;; Host allocator positive controls (7 targeted families)
+;; ---------------------------------------------------------------------------
+
+;; Touches the first byte of a fresh allocation so it cannot be elided; false when p is null.
+(def- touch ((p int) (v i64)) -> bool (!io !ffi)
+  (if (u64= p 0) nil (progn (ffi-write-u8 p 0 v) t)))
+
+;; Stores allocation result p at slot off and touches it.
+(def- keep ((sc int) (off i64) (p int) (v i64)) -> bool (!io !ffi)
+  (progn (ffi-write-u64 sc off p) (touch p v)))
+
+;; One host positive-control operation for family id 0..6 (malloc/calloc/realloc/posix_memalign/aligned_alloc/mmap/sbrk).
+(def- host-op ((id i64) (sc int)) -> bool (!io !ffi)
+  (case id
+    (0 (keep sc 0 (x-malloc 64) 90))
+    (1 (keep sc 0 (x-calloc 16 4) 60))
+    (2 (if (u64= (slot-ptr sc 48) 0) nil (keep sc 8 (x-realloc (slot-ptr sc 48) 128) 165)))
+    (3 (and (fx= (x-posix-memalign (+ sc 16) 64 128) 0) (touch (slot-ptr sc 16) 17)))
+    (4 (keep sc 24 (x-aligned-alloc 64 128) 34))
+    (5 (let ((p (x-mmap 0 4096 3 34 -1 0)))
+         (if (u64= p (U64_MAX)) nil (keep sc 32 p 126))))
+    (t (not (u64= (x-sbrk 0) (U64_MAX))))))
+
+;; Runs host op fam inside an armed interposer window; requires success plus a nonzero hit for that family.
+(def- check-host ((tag str) (fam i64) (sub str) (sc int)) -> i64 (!io !ffi)
+  (progn
+    (cg-host-arm)
+    (let* ((ok (host-op fam sc))
+           (d (cg-host-disarm))
+           (h (cg-host-hits fam)))
+      (if (and ok (not (u64= h 0)))
+        0
+        (say-err (cat "[FAIL] [" tag "] host positive control " sub " (fam=" (str fam) ") failed (ok="
+                      (if ok "1" "0") " hits=" (str h) ")"))))))
+
+;; Releases the allocation each host control left in its slot (outside the armed window).
+(def- host-cleanup ((sc int)) -> i64 (!io !ffi)
+  (progn
+    (x-free (slot-ptr sc 0))
+    (x-free (if (u64= (slot-ptr sc 8) 0) (slot-ptr sc 48) (slot-ptr sc 8)))
+    (x-free (slot-ptr sc 16))
+    (x-free (slot-ptr sc 24))
+    (if (u64= (slot-ptr sc 32) 0) 0 (x-munmap (slot-ptr sc 32) 4096))
+    0))
+
+;; Host positive controls for the 7 allocator families; the realloc source is allocated BEFORE arming so ONLY
+;; realloc() runs inside its window. Returns 1 on any failure.
+(def- verify-host-controls ((tag str)) -> i64 (!io !ffi)
+  (let* ((sc (xcalloc 8 8))
+         (m (check-host tag 0 "malloc" sc))
+         (m2 (progn (x-free (slot-ptr sc 0)) (ffi-write-u64 sc 0 0)))
+         (c (check-host tag 1 "calloc" sc))
+         (c2 (progn (x-free (slot-ptr sc 0)) (ffi-write-u64 sc 0 0)))
+         (pre (ffi-write-u64 sc 48 (x-malloc 32)))
+         (r (check-host tag 2 "realloc" sc))
+         (pm (check-host tag 3 "posix_memalign" sc))
+         (aa (check-host tag 4 "aligned_alloc" sc))
+         (mm (check-host tag 5 "mmap" sc))
+         (sb (check-host tag 6 "sbrk" sc))
+         (cl (host-cleanup sc))
+         (fails (fx+ (fx+ (fx+ m c) (fx+ r pm)) (fx+ aa (fx+ mm sb)))))
+    (progn
+      (x-free sc)
+      (if (fx= fails 0)
+        (progn (print (cat "[OK] [" tag "] LD_PRELOAD host positive controls: 7/7 targeted families (malloc/calloc/realloc/posix_memalign/aligned_alloc/mmap/sbrk) succeeded & tripped!")) 0)
+        1))))
+
+;; ---------------------------------------------------------------------------
+;; Engine configuration (AdRunConfig / AdScheduleTables / AdSlabPlan)
+;; ---------------------------------------------------------------------------
+
+;; Allocates and fills the 56-byte AdRunConfig for the CUDA-Graph audit run.
+(def- make-run-config ((flux bool) (nsteps i64)) -> int (!io !ffi)
+  (let ((rc (xcalloc 1 56)))
+    (progn
+      (ffi-write-i32 rc 0 1)
+      (ffi-write-i32 rc 4 (if flux 512 256))
+      (ffi-write-i32 rc 8 (if flux 512 256))
+      (ffi-write-i32 rc 12 1)
+      (ffi-write-i32 rc 16 (if flux 512 0))
+      (ffi-write-i32 rc 20 nsteps)
+      (ffi-write-i32 rc 24 (if flux 0 1))
+      (ffi-write-i32 rc 28 0)
+      (ffi-write-i32 rc 36 1)
+      (ffi-write-i32 rc 40 1)
+      (ffi-write-f32 rc 44 (if flux 1.0 4.0))
+      (ffi-write-f32 rc 48 (if flux 3.5 0.0))
+      rc)))
+
+;; Fills schedule entry i (sigma, timestep, step order, 6 constant tables).
+(def- fill-sched! ((s int) (flux bool) (nsteps i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i nsteps)
+    0
+    (let* ((sigma (rf32 (f64- 1.0 (rf32 (f64/ (f64 i) (f64 nsteps)))))))
+      (progn
+        (ffi-write-f32 s (fx+ 16 (fx* i 4)) sigma)
+        (ffi-write-f32 s (fx+ 1044 (fx* i 4))
+                       (if flux (rf32 (f64* sigma 1000.0)) (f64 (fx- 999 (fx/ (fx* i 999) nsteps)))))
+        (ffi-write-i32 s (fx+ 2068 (fx* i 4)) 1)
+        (ffi-write-f32 s (fx+ 3092 (fx* i 4)) 0.8)
+        (ffi-write-f32 s (fx+ 4116 (fx* i 4)) 0.6)
+        (ffi-write-f32 s (fx+ 5140 (fx* i 4)) 1.25)
+        (ffi-write-f32 s (fx+ 6164 (fx* i 4)) 0.75)
+        (ffi-write-f32 s (fx+ 7188 (fx* i 4)) 0.85)
+        (ffi-write-f32 s (fx+ 8212 (fx* i 4)) 0.52)
+        (fill-sched! s flux nsteps (fx+ i 1))))))
+
+;; Allocates and fills the 15384-byte AdScheduleTables for nsteps steps.
+(def- make-sched ((flux bool) (nsteps i64) (kind i64)) -> int (!io !ffi)
+  (let ((s (xcalloc 1 15384)))
+    (progn
+      (ffi-write-i32 s 0 1)
+      (ffi-write-i32 s 4 nsteps)
+      (ffi-write-i32 s 8 kind)
+      (fill-sched! s flux nsteps 0)
+      (ffi-write-f32 s (fx+ 16 (fx* nsteps 4)) 0.0)
+      (ffi-write-f32 s 15380 3504.0)
+      s)))
+
+;; Builds the canonical AdSlabPlan through the shared bounded serializer (ad_slab_c_bridge.aln); 0 when the plan would
+;; exceed the 48-region AdSlabPlan capacity (nothing is written past the 1168-byte block).
+(def- build-plan ((mc int) (rc int)) -> int (!io !ffi)
+  (let ((plan (xcalloc 1 1168)))
+    (if (fx= (br/ad-build-canonical-slab-plan-c mc rc plan) 1)
+      plan
+      (progn (x-free plan) 0))))
+
+;; Fills n f32 elements of z with v.
+(def- fill-f32! ((z int) (i i64) (n i64) (v f64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (progn (ffi-write-f32 z (fx* i 4) v) (fill-f32! z (fx+ i 1) n v))))
+
+;; Fills n int32 elements of a with v.
+(def- fill-i32! ((a int) (i i64) (n i64) (v i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (progn (ffi-write-i32 a (fx* i 4) v) (fill-i32! a (fx+ i 1) n v))))
+
+;; Stages conditioning: DiT class id 207, or FLUX CLIP/T5 token ids through ad_ffi_encode_text.
+(def- stage-cond ((h i64) (flux bool)) -> i64 (!io !ffi)
+  (if (not flux)
+    (let ((cls (xcalloc 1 4)))
+      (progn (ffi-write-i32 cls 0 207) (let ((r (ad-set-class h cls 1))) (progn (x-free cls) r))))
+    (let ((cids (xcalloc 77 4)) (tids (xcalloc 512 4)))
+      (progn
+        (fill-i32! cids 0 77 49407)
+        (ffi-write-i32 cids 0 49406)
+        (ffi-write-i32 cids 4 320)
+        (ffi-write-i32 tids 0 3)
+        (ffi-write-i32 tids 4 1)
+        (let ((r (ad-encode h 1 cids 77 tids 512)))
+          (progn (x-free cids) (x-free tids) r))))))
+
+;; Prepares the run (config, schedule, plan), uploads latents + conditioning, and runs the 2 e2e + 1 vae warmups.
+;; Returns the graph node count (> 0) on success or -1 after printing the failure.
+(def- prepare-mode ((h i64) (mc int) (flux bool) (nsteps i64)) -> i64 (!io !ffi)
+  (let* ((rcfg (make-run-config flux nsteps))
+         (sched (make-sched flux nsteps (if flux 0 1)))
+         (plan (build-plan mc rcfg))
+         (r (if (u64= plan 0) -1 (ad-prepare h rcfg sched plan)))
+         (f0 (progn (x-free rcfg) (x-free sched) (if (u64= plan 0) 0 (x-free plan)) 0)))
+    (if (not (fx= r (AD_OK)))
+      (progn
+        (say-err (if (u64= plan 0)
+                   (cat "[FAIL] slab plan exceeds the 48-region AdSlabPlan capacity (or null config) N=" (str nsteps))
+                   (cat "[FAIL] ad_ffi_prepare_run N=" (str nsteps) " rc=" (str r))))
+        -1)
+      (let* ((gn (xcalloc 1 8))
+             (rs (ad-stat-i64 h 3 gn))
+             (nodes (ffi-read-i64 gn 0))
+             (f1 (x-free gn)))
+        (if (or (not (fx= rs (AD_OK))) (fx<= nodes 0))
+          (progn (say-err (cat "[FAIL] AD_STAT_GRAPH_NODES=" (str nodes) " rc=" (str rs) " for N=" (str nsteps))) -1)
+          (stage-and-warm h flux nsteps nodes))))))
+
+;; Uploads constant latents and conditioning, then warms up the graph (2x run_e2e + 1x run_vae).
+(def- stage-and-warm ((h i64) (flux bool) (nsteps i64) (gn i64)) -> i64 (!io !ffi)
+  (let* ((lat-n (if flux (fx* 16 (fx* 64 64)) (fx* 4 (fx* 32 32))))
+         (z0 (xcalloc lat-n 4))
+         (fl (fill-f32! z0 0 lat-n 0.1))
+         (r (ad-set-latents h z0 lat-n))
+         (rc (if (fx= r (AD_OK)) (stage-cond h flux) r)))
+    (progn
+      (x-free z0)
+      (cond
+        ((not (fx= r (AD_OK))) (progn (say-err (cat "[FAIL] set_latents rc=" (str r))) -1))
+        ((not (fx= rc (AD_OK))) (progn (say-err (cat "[FAIL] cond setup rc=" (str rc))) -1))
+        ((not (and (fx= (ad-run-e2e h) (AD_OK)) (fx= (ad-run-e2e h) (AD_OK))))
+         (progn (say-err (cat "[FAIL] warmup run_e2e N=" (str nsteps) " failed")) -1))
+        ((not (fx= (ad-run-vae h) (AD_OK))) (progn (say-err (cat "[FAIL] warmup run_vae N=" (str nsteps) " failed")) -1))
+        (t gn)))))
+
+;; ---------------------------------------------------------------------------
+;; Replay audits
+;; ---------------------------------------------------------------------------
+
+;; Runs n e2e replays (stopping at the first non-OK rc) then one VAE decode; allocation-free tail recursion.
+(def- replay-loop ((h i64) (rep i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= rep n)
+    (ad-run-vae h)
+    (let ((r (ad-run-e2e h)))
+      (if (fx= r (AD_OK)) (replay-loop h (fx+ rep 1) n) r))))
+
+;; Returns the first CUDA family index in [f, 10) with a nonzero hit count, or -1.
+(def- first-cuda-hit ((f i64)) -> i64 (!io !ffi)
+  (cond ((fx>= f (FAM_CUDA_COUNT)) -1)
+        ((not (u64= (cg-hits f) 0)) f)
+        (t (first-cuda-hit (fx+ f 1)))))
+
+;; Short model label.
+(def- model-name ((flux bool)) -> str (if flux "FLUX" "DiT"))
+
+;; Pass A for one step mode: CUPTI positive controls then armed replays requiring 0/10 CUDA allocation hits.
+(def- audit-cupti ((h i64) (flux bool) (nsteps i64) (n-replays i64) (gn i64)) -> i64 (!io !ffi)
+  (let* ((ps (xcalloc 1 8))
+         (tag (cat (model-name flux) "-N" (str nsteps) "-cupti")))
+    (if (not (fx= (rt-stream-create ps) 0))
+      (progn (x-free ps) (say-err (cat "[FAIL] [" tag "] cudaStreamCreate failed")))
+      (let* ((stream (ffi-read-u64 ps 0))
+             (f0 (x-free ps))
+             (pfail (verify-cupti-controls stream tag))
+             (d (rt-stream-destroy stream)))
+        (if (not (fx= pfail 0))
+          1
+          (progn
+            (arm-all)
+            (let* ((r (replay-loop h 0 n-replays))
+                   (d2 (disarm-all))
+                   (bad (first-cuda-hit 0)))
+              (cond
+                ((not (fx= r (AD_OK)))
+                 (progn (say-err (cat "[FAIL] audited run_e2e/vae N=" (str nsteps) " rc=" (str r))) 1))
+                ((fx>= bad 0)
+                 (progn (say-err (cat "[FAIL] N=" (str nsteps) " replay hit CUDA family " (fam-name bad)
+                                      " (" (str (cg-hits bad)) " times)")) 1))
+                (t (progn
+                     (print (cat "[OK] " (model-name flux) " N=" (str nsteps) " (" (str n-replays)
+                                 " replays, graph_nodes=" (str gn) "): 0/10 CUPTI CUDA allocation hits!"))
+                     0))))))))))
+
+;; Pass B for one step mode: host positive controls then armed replays requiring 0/7 LD_PRELOAD host hits.
+(def- audit-host ((h i64) (flux bool) (nsteps i64) (n-replays i64)) -> i64 (!io !ffi)
+  (let ((tag (cat (model-name flux) "-N" (str nsteps) "-host")))
+    (if (not (fx= (verify-host-controls tag) 0))
+      1
+      (progn
+        (cg-host-arm)
+        (let* ((r (replay-loop h 0 n-replays))
+               (d (cg-host-disarm))
+               (hh (cg-host-hits -1)))
+          (if (or (not (fx= r (AD_OK))) (not (u64= hh 0)))
+            (progn (say-err (cat "[FAIL] " (model-name flux) " N=" (str nsteps) " host_interpose rc=" (str r)
+                                 " hits=" (str hh))) 1)
+            (progn
+              (print (cat "[OK] " (model-name flux) " N=" (str nsteps) " (" (str n-replays)
+                          " replays): 0/7 LD_PRELOAD host allocation hits!"))
+              0)))))))
+
+;; Prepares one step mode and runs the selected audit (CUPTI pass or host pass); 0 on success.
+(def- setup-and-audit ((h i64) (mc int) (flux bool) (nsteps i64) (n-replays i64) (cupti bool)) -> i64 (!io !ffi)
+  (let ((gn (prepare-mode h mc flux nsteps)))
+    (cond
+      ((fx< gn 0) 1)
+      (cupti (audit-cupti h flux nsteps n-replays gn))
+      (t (audit-host h flux nsteps n-replays)))))
+
+;; Runs mode m..n-1 of the step table (4 = unrolled graph_e2e, 65 = looped graph_step + graph_vae); 0 iff all pass.
+(def- run-modes ((h i64) (mc int) (flux bool) (m i64) (n i64) (n-replays i64) (cupti bool)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= m n) 0)
+    ((fx= (setup-and-audit h mc flux (if (fx= m 0) 4 65) n-replays cupti) 0)
+     (run-modes h mc flux (fx+ m 1) n n-replays cupti))
+    (t 1)))
+
+;; Creates the engine, then Pass A (CUPTI, all modes), unsubscribes, Pass B (host, all modes), and destroys it.
+;; This function is the single owner of cg-unsubscribe: it runs exactly once on every path after a successful
+;; cg-subscribe (create failure, model-config failure, or right after Pass A and before the host-only audit).
+(def- run-engine ((dir str) (flux bool) (n-replays i64)) -> i64 (!io !ffi)
+  (let* ((hp (xcalloc 1 8))
+         (rc (ad-create dir (if flux 0 1) 0 (if flux 1 0) (fxshl 70 30) hp)))
+    (if (not (fx= rc (AD_OK)))
+      (progn (x-free hp) (cg-unsubscribe) (say-err (cat "[FAIL] ad_ffi_create rc=" (str rc))))
+      (let* ((h (ffi-read-i64 hp 0))
+             (f0 (x-free hp))
+             (mc (xcalloc 1 224))
+             (g (ad-get-mc h mc)))
+        (if (not (fx= g (AD_OK)))
+          (progn (x-free mc) (ad-destroy h) (cg-unsubscribe)
+                 (say-err (cat "[FAIL] ad_ffi_get_model_config rc=" (str g))))
+          (let* ((n-modes (if flux 1 2))
+                 (a (run-modes h mc flux 0 n-modes n-replays t))
+                 (u (cg-unsubscribe))
+                 (b (if (fx= a 0) (run-modes h mc flux 0 n-modes n-replays nil) 1)))
+            (progn (x-free mc) (ad-destroy h) (if (and (fx= a 0) (fx= b 0)) 0 1))))))))
+
+;; Parses the optional replay count argument (default 100; values < 1 fall back to 100).
+(def- replay-count ((args any)) -> i64 (!io !ffi)
+  (if (fx>= (len args) 4)
+    (let ((n (x-atoi (at args 3)))) (if (fx< n 1) 100 n))
+    100))
+
+;; Entry point: <model_dir> <flux|dit> [replays]; exit 0 iff every positive control trips and every replay is allocation-free.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (sys-argv)))
+    (cond
+      ((fx< (len args) 3)
+       (progn (say-err (cat "Usage: " (at args 0) " <model_dir> <flux|dit> [replays]")) 2))
+      ((not (fx= (cg-host-init) 0))
+       (progn (say-err "[FAIL] run under LD_PRELOAD=libad_malloc_interpose.so") 1))
+      (t
+       (progn
+         (drv-init 0)
+         (rt-free 0)
+         (if (not (fx= (cg-subscribe) 0))
+           (progn (say-err "[FAIL] cuptiSubscribe failed") 1)
+           (run-engine (at args 1) (equal (at args 2) "flux") (replay-count args))))))))

@@ -1,0 +1,178 @@
+;;; ext/ml/diffusion/test_cupti_gate_mock.aln -- host-buildable mock CUDA / CUPTI / engine library for ad_cupti_gate.aln.
+;;;
+;;; Exports every symbol ad_cupti_gate.aln imports (ad_cg_* CUPTI shim, 17 CUDA runtime/driver calls, 10 ad_ffi_* engine
+;;; calls) so the real gate driver can be linked and run on a GPU-less host under LD_PRELOAD=libad_malloc_interpose.so
+;;; (the ad_cg_host_* shim delegates to the real interposer). CUDA calls record a hit for their family only while the
+;;; mock CUPTI window is armed. State lives in one page mapped at a fixed address by ad_cg_host_init (before any window
+;;; is armed, so the mock itself never allocates inside an audited window). Fault injection through the environment:
+;;;   AD_MOCK_CREATE_FAIL=1   ad_ffi_create fails (the gate must exit non-zero)
+;;;   AD_MOCK_MISS_FAM=<f>    CUDA family f never records a hit (its positive control must be reported as a miss)
+;;;   AD_MOCK_HOST_MISS=1     ad_cg_host_hits always reports 0 (host positive controls must be reported as misses)
+;;;   AD_MOCK_REPLAY_HIT=1    ad_ffi_run_e2e performs a cudaMalloc-family hit (the replay audit must fail)
+;;;   AD_MOCK_STREAM_FAIL=1   cudaStreamCreate fails (the gate must print a diagnostic, unsubscribe once and exit non-zero)
+;;;   AD_MOCK_MC_FAIL=1       ad_ffi_get_model_config fails (the gate must destroy the engine, unsubscribe once and exit non-zero)
+;;;   AD_MOCK_MALLOC_FAIL=1   cudaMalloc records its family-0 CUPTI hit, writes a NON-NULL sentinel pointer and returns
+;;;                           cudaErrorMemoryAllocation (2): only the return-status check can catch it, so the gate must
+;;;                           diagnose the failed control call and exit non-zero despite the hit and the non-null pointer
+;;; ad_cg_unsubscribe logs "[mock] ad_cg_unsubscribe" to stderr so the regression can assert it runs exactly once.
+
+(extern-c x-mmap "mmap" ((a u64) (len u64) (prot i32) (fl i32) (fd i32) (off i64)) -> u64)
+(extern-c x-getenv "getenv" ((n c-str)) -> c-ptr)
+(extern-c x-atoi-p "atoi" ((s c-ptr)) -> i32)
+(extern-c host-arm "ad_host_alloc_guard_reset_and_arm" () -> void)
+(extern-c host-disarm "ad_host_alloc_guard_disarm" () -> void)
+(extern-c host-hits "ad_host_alloc_guard_hits" ((fam i32)) -> u64)
+
+;; State page address (MAP_FIXED_NOREPLACE): armed@0 hits[10]@8 miss_fam@96 host_miss@104 create_fail@112 replay_hit@120
+;; malloc_fail@128 stream_fail@136 mc_fail@144.
+(def- ST () -> int 52776558133248)
+;; Fake non-null device pointer returned by the mock allocators.
+(def- FAKE_PTR () -> i64 4096)
+
+;; Reads the integer environment variable name, or dflt when unset.
+(def- env-int ((name str) (dflt i64)) -> i64 (!io !ffi)
+  (let ((v (x-getenv name))) (if (u64= v 0) dflt (x-atoi-p v))))
+
+;; Counts one hit for family fam iff the window is armed and fam is not the injected miss.
+(def- hit! ((fam i64)) -> i64 (!io !ffi)
+  (if (and (fx= (ffi-read-i64 (ST) 0) 1) (not (fx= (ffi-read-i64 (ST) 96) fam)))
+    (progn (ffi-write-i64 (ST) (fx+ 8 (fx* fam 8)) (fx+ (ffi-read-i64 (ST) (fx+ 8 (fx* fam 8))) 1)) 1)
+    0))
+
+;; Records a hit for fam and returns CUDA_SUCCESS.
+(def- ok-hit ((fam i64)) -> i64 (!io !ffi) (progn (hit! fam) 0))
+;; Records a hit for fam, stores a fake non-null device/host pointer into *pp, returns CUDA_SUCCESS.
+(def- alloc-hit ((fam i64) (pp int)) -> i64 (!io !ffi) (progn (hit! fam) (ffi-write-u64 pp 0 (FAKE_PTR)) 0))
+
+;; Maps the state page once and loads the fault-injection switches; 0 on success.
+(def mock-host-init () -> i64 (!io !ffi)
+  (progn
+    (x-mmap (ST) 4096 3 1048610 -1 0)
+    (ffi-write-i64 (ST) 96 (env-int "AD_MOCK_MISS_FAM" -1))
+    (ffi-write-i64 (ST) 104 (env-int "AD_MOCK_HOST_MISS" 0))
+    (ffi-write-i64 (ST) 112 (env-int "AD_MOCK_CREATE_FAIL" 0))
+    (ffi-write-i64 (ST) 120 (env-int "AD_MOCK_REPLAY_HIT" 0))
+    (ffi-write-i64 (ST) 128 (env-int "AD_MOCK_MALLOC_FAIL" 0))
+    (ffi-write-i64 (ST) 136 (env-int "AD_MOCK_STREAM_FAIL" 0))
+    (ffi-write-i64 (ST) 144 (env-int "AD_MOCK_MC_FAIL" 0))
+    0))
+(export-c "ad_cg_host_init" mock-host-init () -> i32)
+
+;; Mock CUPTI subscribe/unsubscribe/arm/disarm/hits.
+(def mock-subscribe () -> i64 0)
+(export-c "ad_cg_subscribe" mock-subscribe () -> i32)
+;; Mock cuptiUnsubscribe: logs one stderr line per call so tests can observe the cleanup path.
+(def mock-unsubscribe () -> i64 (!io !ffi) (progn (print-err "[mock] ad_cg_unsubscribe") 0))
+(export-c "ad_cg_unsubscribe" mock-unsubscribe () -> void)
+;; Zeroes the 10 hit counters and arms the mock CUPTI window.
+(def mock-arm () -> i64 (!io !ffi) (progn (ffi-memset (+ (ST) 8) 0 80) (ffi-write-i64 (ST) 0 1) 0))
+(export-c "ad_cg_arm" mock-arm () -> void)
+;; Disarms the mock CUPTI window.
+(def mock-disarm () -> i64 (!io !ffi) (progn (ffi-write-i64 (ST) 0 0) 0))
+(export-c "ad_cg_disarm" mock-disarm () -> void)
+;; Hit count of CUDA family fam (0 when out of range).
+(def mock-hits ((fam i64)) -> int (!io !ffi)
+  (if (and (fx>= fam 0) (fx< fam 10)) (ffi-read-i64 (ST) (fx+ 8 (fx* fam 8))) 0))
+(export-c "ad_cg_hits" mock-hits ((fam i32)) -> u64)
+
+;; Host interposer delegation (the real LD_PRELOAD library does the counting).
+(def mock-host-arm () -> i64 (!io !ffi) (progn (host-arm) 0))
+(export-c "ad_cg_host_arm" mock-host-arm () -> void)
+;; Disarms the real host interposer.
+(def mock-host-disarm () -> i64 (!io !ffi) (progn (host-disarm) 0))
+(export-c "ad_cg_host_disarm" mock-host-disarm () -> void)
+;; Real host interposer hit count (0 under AD_MOCK_HOST_MISS=1).
+(def mock-host-hits ((fam i64)) -> int (!io !ffi)
+  (if (fx= (ffi-read-i64 (ST) 104) 1) 0 (host-hits fam)))
+(export-c "ad_cg_host_hits" mock-host-hits ((fam i32)) -> u64)
+
+;; CUDA runtime mocks (families 0..5). cudaMalloc honors AD_MOCK_MALLOC_FAIL: family-0 hit recorded, NON-NULL sentinel
+;; pointer written (the mock cudaFree never dereferences it), error 2 returned, so only the status check can catch it.
+(def m-malloc ((pp int) (n int)) -> i64 (!io !ffi)
+  (if (fx= (ffi-read-i64 (ST) 128) 1) (progn (alloc-hit 0 pp) 2) (alloc-hit 0 pp)))
+(export-c "cudaMalloc" m-malloc ((pp c-ptr) (n u64)) -> i32)
+;; Mock cudaFree: records the family-1 hit and ignores the pointer (including the AD_MOCK_MALLOC_FAIL sentinel).
+(def m-free ((p int)) -> i64 (!io !ffi) (ok-hit 1))
+(export-c "cudaFree" m-free ((p c-ptr)) -> i32)
+;; Mock cudaMallocHost.
+(def m-malloc-host ((pp int) (n int)) -> i64 (!io !ffi) (alloc-hit 2 pp))
+(export-c "cudaMallocHost" m-malloc-host ((pp c-ptr) (n u64)) -> i32)
+;; Mock cudaFreeHost.
+(def m-free-host ((p int)) -> i64 (!io !ffi) (ok-hit 3))
+(export-c "cudaFreeHost" m-free-host ((p c-ptr)) -> i32)
+;; Mock cudaMallocAsync.
+(def m-malloc-async ((pp int) (n int) (st int)) -> i64 (!io !ffi) (alloc-hit 4 pp))
+(export-c "cudaMallocAsync" m-malloc-async ((pp c-ptr) (n u64) (st c-ptr)) -> i32)
+;; Mock cudaFreeAsync.
+(def m-free-async ((p int) (st int)) -> i64 (!io !ffi) (ok-hit 5))
+(export-c "cudaFreeAsync" m-free-async ((p c-ptr) (st c-ptr)) -> i32)
+;; Mock cudaStreamCreate: returns a fake stream, or cudaErrorMemoryAllocation under AD_MOCK_STREAM_FAIL=1.
+(def m-stream-create ((ps int)) -> i64 (!io !ffi)
+  (if (fx= (ffi-read-i64 (ST) 136) 1) 2 (progn (ffi-write-u64 ps 0 (FAKE_PTR)) 0)))
+(export-c "cudaStreamCreate" m-stream-create ((ps c-ptr)) -> i32)
+;; Mock cudaStreamDestroy.
+(def m-stream-destroy ((st int)) -> i64 0)
+(export-c "cudaStreamDestroy" m-stream-destroy ((st c-ptr)) -> i32)
+;; Mock cudaStreamSynchronize.
+(def m-stream-sync ((st int)) -> i64 0)
+(export-c "cudaStreamSynchronize" m-stream-sync ((st c-ptr)) -> i32)
+
+;; CUDA driver mocks (families 6..9).
+(def m-cu-init ((fl i64)) -> i64 0)
+(export-c "cuInit" m-cu-init ((fl u32)) -> i32)
+;; Mock cuMemAlloc_v2.
+(def m-cu-alloc ((pd int) (n int)) -> i64 (!io !ffi) (alloc-hit 6 pd))
+(export-c "cuMemAlloc_v2" m-cu-alloc ((pd c-ptr) (n u64)) -> i32)
+;; Mock cuMemFree_v2.
+(def m-cu-free ((d int)) -> i64 (!io !ffi) (ok-hit 7))
+(export-c "cuMemFree_v2" m-cu-free ((d u64)) -> i32)
+;; Mock cuMemAllocAsync.
+(def m-cu-alloc-async ((pd int) (n int) (st int)) -> i64 (!io !ffi) (alloc-hit 8 pd))
+(export-c "cuMemAllocAsync" m-cu-alloc-async ((pd c-ptr) (n u64) (st c-ptr)) -> i32)
+;; Mock cuMemFreeAsync.
+(def m-cu-free-async ((d int) (st int)) -> i64 (!io !ffi) (ok-hit 8))
+(export-c "cuMemFreeAsync" m-cu-free-async ((d u64) (st c-ptr)) -> i32)
+;; Mock cuStreamSynchronize.
+(def m-cu-stream-sync ((st int)) -> i64 0)
+(export-c "cuStreamSynchronize" m-cu-stream-sync ((st c-ptr)) -> i32)
+;; Mock cuMemAddressReserve.
+(def m-cu-addr-reserve ((pd int) (n int) (al int) (addr int) (fl int)) -> i64 (!io !ffi) (alloc-hit 9 pd))
+(export-c "cuMemAddressReserve" m-cu-addr-reserve ((pd c-ptr) (n u64) (al u64) (addr u64) (fl u64)) -> i32)
+;; Mock cuMemAddressFree.
+(def m-cu-addr-free ((d int) (n int)) -> i64 (!io !ffi) (ok-hit 9))
+(export-c "cuMemAddressFree" m-cu-addr-free ((d u64) (n u64)) -> i32)
+
+;; Engine mocks: create honors AD_MOCK_CREATE_FAIL; everything else succeeds; run_e2e can inject a replay-window hit.
+(def m-create ((dir int) (arch i64) (quant i64) (te i64) (vram int) (out int)) -> i64 (!io !ffi)
+  (if (fx= (ffi-read-i64 (ST) 112) 1)
+    -7
+    (progn (ffi-write-u64 out 0 1) 0)))
+(export-c "ad_ffi_create" m-create ((dir c-ptr) (arch i32) (quant i32) (te i32) (vram i64) (out c-ptr)) -> i32)
+;; Mock ad_ffi_destroy.
+(def m-destroy ((h int)) -> i64 0)
+(export-c "ad_ffi_destroy" m-destroy ((h i64)) -> i32)
+;; Mock ad_ffi_get_model_config (leaves the zeroed config); fails with -9 under AD_MOCK_MC_FAIL=1.
+(def m-get-mc ((h int) (out int)) -> i64 (!io !ffi) (if (fx= (ffi-read-i64 (ST) 144) 1) -9 0))
+(export-c "ad_ffi_get_model_config" m-get-mc ((h i64) (out c-ptr)) -> i32)
+;; Mock ad_ffi_prepare_run.
+(def m-prepare ((h int) (rc int) (sc int) (pl int)) -> i64 0)
+(export-c "ad_ffi_prepare_run" m-prepare ((h i64) (rc c-ptr) (sc c-ptr) (pl c-ptr)) -> i32)
+;; Mock ad_ffi_encode_text.
+(def m-encode ((h int) (b i64) (clip int) (cl i64) (t5 int) (tl i64)) -> i64 0)
+(export-c "ad_ffi_encode_text" m-encode ((h i64) (b i32) (clip c-ptr) (cl i32) (t5 c-ptr) (tl i32)) -> i32)
+;; Mock ad_ffi_set_latents_host.
+(def m-set-latents ((h int) (z int) (n int)) -> i64 0)
+(export-c "ad_ffi_set_latents_host" m-set-latents ((h i64) (z c-ptr) (n i64)) -> i32)
+;; Mock ad_ffi_set_class_ids.
+(def m-set-class ((h int) (ids int) (b i64)) -> i64 0)
+(export-c "ad_ffi_set_class_ids" m-set-class ((h i64) (ids c-ptr) (b i32)) -> i32)
+;; Mock ad_ffi_run_e2e; records a CUDA family 0 hit when AD_MOCK_REPLAY_HIT=1.
+(def m-run-e2e ((h int)) -> i64 (!io !ffi)
+  (progn (if (fx= (ffi-read-i64 (ST) 120) 1) (hit! 0) 0) 0))
+(export-c "ad_ffi_run_e2e" m-run-e2e ((h i64)) -> i32)
+;; Mock ad_ffi_run_vae.
+(def m-run-vae ((h int)) -> i64 0)
+(export-c "ad_ffi_run_vae" m-run-vae ((h i64)) -> i32)
+;; Mock ad_ffi_get_stat_i64: reports 7 graph nodes.
+(def m-stat ((h int) (id i64) (out int)) -> i64 (!io !ffi) (progn (ffi-write-u64 out 0 7) 0))
+(export-c "ad_ffi_get_stat_i64" m-stat ((h i64) (id i32) (out c-ptr)) -> i32)

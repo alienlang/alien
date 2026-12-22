@@ -1,0 +1,53 @@
+;;; ext/ml/embed/tests/cuda_stubs/test_stub_fs_edges.aln -- libc-parity edge tests for the freestanding embed stub.
+;;;
+;;; Links the zero-UND ae_cuda_host_stub_fs.o directly and checks ae_stub_fs_atoi (glibc atoi == (int)strtol: 64-bit
+;;; saturation, then 32-bit truncation) and the HBM tag parse of ae_stub_fs_init (glibc strtoull: ULLONG_MAX on ERANGE,
+;;; negation wrapping mod 2^64) against the glibc results, plus the NULL-engine guards. Fail-fast: first mismatch exits 1.
+
+(extern-c fs-atoi "ae_stub_fs_atoi" ((s c-str)) -> i32)
+(extern-c fs-init "ae_stub_fs_init"
+  ((eng c-ptr) (profile u32) (mt u32) (ms u32) (q c-ptr) (item c-ptr) (pat c-ptr) (delay c-ptr) (expect c-ptr)
+   (hbm c-str)) -> i32)
+(extern-c fs-buf-bytes "ae_stub_fs_buf_bytes" ((eng c-ptr) (k u32) (mi u32)) -> u64)
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+
+;; ULLONG_MAX.
+(def- U64_MAX () -> int 18446744073709551615)
+
+;; Fail-fast assertion: returns 1 (pass count increment) or aborts with a [FAIL] diagnostic.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 1 (error (cat "[FAIL] test_stub_fs_edges: " msg))))
+
+;; Asserts ae_stub_fs_atoi(s) == want (the glibc atoi result).
+(def- chk-atoi ((s str) (want i64)) -> i64 (!io !ffi)
+  (chk (fx= (fs-atoi s) want) (cat "atoi(\"" s "\") want " (str want) " got " (str (fs-atoi s)))))
+
+;; Parses hbm through ae_stub_fs_init on a fresh 416-byte engine and returns hbm_tag (u64 at +40).
+(def- hbm-of ((hbm str)) -> int (!io !ffi)
+  (let* ((eng (x-calloc 1 416))
+         (rc (fs-init eng 1 0 0 0 0 0 0 0 hbm))
+         (tag (ffi-read-u64 eng 40)))
+    (progn (x-free eng) tag)))
+
+;; Asserts the parsed HBM tag of s equals want (the glibc strtoull result).
+(def- chk-hbm ((s str) (want int)) -> i64 (!io !ffi)
+  (chk (u64= (hbm-of s) want) (cat "strtoull(\"" s "\") want " (str want) " got " (str (hbm-of s)))))
+
+;; Runs every case and returns the assertion count.
+(def- run-all () -> i64 (!io !ffi)
+  (+ (chk-atoi "0" 0) (chk-atoi "42" 42) (chk-atoi "-42" -42) (chk-atoi "  +7x" 7) (chk-atoi "" 0) (chk-atoi "abc" 0)
+     (chk-atoi "2147483648" -2147483648) (chk-atoi "4294967297" 1) (chk-atoi "-2147483649" 2147483647)
+     (chk-atoi "9223372036854775807" -1) (chk-atoi "9223372036854775808" -1)
+     (chk-atoi "-9223372036854775808" 0) (chk-atoi "-9223372036854775809" 0)
+     (chk-atoi "99999999999999999999" -1) (chk-atoi "-99999999999999999999" 0)
+     (chk-hbm "12" 12) (chk-hbm "-1" (U64_MAX)) (chk-hbm "18446744073709551615" (U64_MAX))
+     (chk-hbm "-18446744073709551615" 1) (chk-hbm "18446744073709551616" (U64_MAX))
+     (chk-hbm "-18446744073709551616" (U64_MAX)) (chk-hbm "99999999999999999999" (U64_MAX))
+     (chk-hbm "  +5" 5) (chk-hbm "1844674407370955161" 1844674407370955161)
+     (chk (fx= (fs-init 0 1 0 0 0 0 0 0 0 "1") -1) "init(NULL engine) rejected")
+     (chk (u64= (fs-buf-bytes 0 0 8) 0) "buf_bytes(NULL engine) == 0")))
+
+;; Entry point: exits 0 iff every assertion passed.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (progn (print (cat "[OK] test_stub_fs_edges: " (str (run-all)) " assertions PASSED!")) 0))

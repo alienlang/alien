@@ -1,0 +1,289 @@
+;;; ext/ml/diffusion/test_interpose.aln -- Pure-Alien host unit & LD_PRELOAD tests for ad_malloc_interpose.c.
+;;;
+;;; Retires test_interpose.c (152 C LOC). Links against libad_interpose_ut.so, a copy of the interposer compiled with
+;;; AD_INTERPOSE_UT and its libc symbols renamed (malloc -> ad_ut_malloc, ...), so bootstrap overflow, re-entrancy and
+;;; boot-pool realloc behavior are tested directly through the real wrappers while white-box accessors expose the
+;;; state words (armed@0, init@8, boot_off@16, hits@24..), the 64 KiB boot pool and the thread-local recursion guard.
+;;; Section 7 drives the PRODUCTION interposer (libad_malloc_interpose.so, LD_PRELOAD) through probe DSOs that call the real
+;;; malloc/free: one named libcuda.probe.so (excluded, 0 hits) and one ordinary caller (1 hit), errno preserved in both.
+;;; AD_EXPECT_PRELOAD=1 fails the run when the production interposer is NOT active, 0 when it unexpectedly is.
+;;; Fail-fast like the C CHECK macro: the first failed assertion aborts with a non-zero exit.
+
+(extern-c ut-malloc "ad_ut_malloc" ((n u64)) -> c-ptr)
+(extern-c ut-calloc "ad_ut_calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c ut-realloc "ad_ut_realloc" ((p c-ptr) (n u64)) -> c-ptr)
+(extern-c ut-free "ad_ut_free" ((p c-ptr)) -> void)
+(extern-c ut-posix-memalign "ad_ut_posix_memalign" ((pp c-ptr) (al u64) (sz u64)) -> i32)
+(extern-c ut-aligned-alloc "ad_ut_aligned_alloc" ((al u64) (sz u64)) -> c-ptr)
+(extern-c ut-mmap "ad_ut_mmap" ((a c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c ut-sbrk "ad_ut_sbrk" ((inc i64)) -> c-ptr)
+(extern-c ut-arm "ad_ut_reset_and_arm" () -> void)
+(extern-c ut-disarm "ad_ut_disarm" () -> void)
+(extern-c ut-hits "ad_ut_hits" ((fam i32)) -> u64)
+(extern-c ut-state "ad_ia_ut_state" () -> c-ptr)
+(extern-c ut-pool "ad_ia_ut_pool" () -> c-ptr)
+(extern-c ut-tls-hook "ad_ia_ut_tls_hook" () -> c-ptr)
+(extern-c ut-is-driver-lib "ad_ia_ut_is_driver_lib" ((path c-str) (len u64)) -> i64)
+(extern-c ut-malloc-here "ad_ia_ut_malloc_here" ((n u64)) -> c-ptr)
+(extern-c mk-malloc-here "ad_mk_malloc_here" ((n u64)) -> c-ptr)
+(extern-c mk-arm "ad_mk_reset_and_arm" () -> void)
+(extern-c mk-disarm "ad_mk_disarm" () -> void)
+(extern-c mk-hits "ad_mk_hits" ((fam i32)) -> u64)
+(extern-c pd-malloc "ad_pd_malloc_here" ((n u64)) -> c-ptr)
+(extern-c pd-free "ad_pd_free_here" ((p c-ptr)) -> void)
+(extern-c pu-malloc "ad_pu_malloc_here" ((n u64)) -> c-ptr)
+(extern-c pu-free "ad_pu_free_here" ((p c-ptr)) -> void)
+(extern-c pu-active "ad_pu_active" () -> i32)
+(extern-c pu-arm "ad_pu_arm" () -> void)
+(extern-c pu-disarm "ad_pu_disarm" () -> void)
+(extern-c pu-hits "ad_pu_hits" ((fam i32)) -> u64)
+(extern-c x-getenv "getenv" ((n c-str)) -> c-ptr)
+(extern-c x-atoi "atoi" ((s c-ptr)) -> i32)
+(extern-c x-errno-loc "__errno_location" () -> c-ptr)
+(extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+
+;; Size in bytes of the interposer bootstrap pool.
+(def- POOL () -> i64 65536)
+;; errno value ENOMEM.
+(def- ENOMEM () -> i64 12)
+;; mmap PROT_READ|PROT_WRITE.
+(def- PROT_RW () -> i64 3)
+;; mmap MAP_PRIVATE|MAP_ANONYMOUS.
+(def- MAP_PRIVATE_ANON () -> i64 34)
+;; ULLONG_MAX (all-ones 64-bit value).
+(def- U64_MAX () -> int 18446744073709551615)
+;; Interposer family index: malloc.
+(def- FAM_MALLOC () -> i64 0)
+;; Interposer family index: calloc.
+(def- FAM_CALLOC () -> i64 1)
+;; Interposer family index: realloc.
+(def- FAM_REALLOC () -> i64 2)
+
+;; Fail-fast assertion: aborts with a [FAIL] diagnostic, otherwise returns 1 (the pass count increment).
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 1 (error (cat "[FAIL] test_interpose: " msg))))
+
+;; Resets errno to 0.
+(def- errno-clear () -> i64 (!io !ffi) (progn (ffi-write-i32 (x-errno-loc) 0 0) 0))
+;; Reads errno.
+(def- errno-get () -> i64 (!io !ffi) (ffi-read-i32 (x-errno-loc) 0))
+;; True iff errno == ENOMEM.
+(def- enomem? () -> bool (!io !ffi) (fx= (errno-get) (ENOMEM)))
+
+;; Interposer state words: init state@8, boot_off@16.
+(def- set-init! ((v int)) -> i64 (!io !ffi) (progn (ffi-write-u64 (ut-state) 8 v) 0))
+;; Sets the interposer bootstrap cursor (state word boot_off@16).
+(def- set-boot-off! ((v int)) -> i64 (!io !ffi) (progn (ffi-write-u64 (ut-state) 16 v) 0))
+;; Reads the interposer bootstrap cursor (state word boot_off@16).
+(def- boot-off () -> int (!io !ffi) (ffi-read-u64 (ut-state) 16))
+;; Sets the thread-local re-entrancy guard t_in_hook.
+(def- set-hook! ((v i64)) -> i64 (!io !ffi) (progn (ffi-write-i32 (ut-tls-hook) 0 v) 0))
+
+;; True iff p lies inside the interposer's static 64 KiB bootstrap pool.
+(def- boot-ptr? ((p int)) -> bool (!io !ffi)
+  (and (u64>= p (ut-pool)) (u64< p (u64+ (ut-pool) (POOL)))))
+
+;; Writes the 14 bytes "ALIEN_BOOT_OK\0" at p.
+(def- write-boot-marker! ((p int)) -> i64 (!io !ffi)
+  (progn (ffi-write-bytes p 13 "ALIEN_BOOT_OK") (ffi-write-u8 p 13 0) 0))
+;; True iff the 14 bytes at p equal "ALIEN_BOOT_OK\0".
+(def- boot-marker? ((p int)) -> bool (!io !ffi)
+  (and (equal (ffi-read-str p 13) "ALIEN_BOOT_OK") (fx= (ffi-read-u8 p 13) 0)))
+
+;; Section 1: bootstrap calloc overflow and g_boot_off wraparound safety (init=1, t_in_hook=1).
+(def- sec-bootstrap-overflow () -> i64 (!io !ffi)
+  (progn
+    (set-init! 1) (set-hook! 1) (set-boot-off! 0)
+    (errno-clear)
+    (let* ((n0 (chk (and (u64= (ut-calloc 8589934592 8589934592) 0) (enomem?))
+                    "calloc(2^33, 2^33) overflow rejected during bootstrap"))
+           (n1 (chk (u64= (boot-off) 0) "g_boot_off unchanged after mul overflow"))
+           (e1 (errno-clear))
+           (n2 (chk (and (u64= (ut-calloc 1 (u64- (U64_MAX) 7)) 0) (enomem?))
+                    "calloc(1, SIZE_MAX-7) alignment wraparound rejected"))
+           (n3 (chk (u64= (boot-off) 0) "g_boot_off unchanged after align overflow"))
+           (e2 (errno-clear))
+           (n4 (chk (and (u64= (ut-calloc 1 (fx+ (POOL) 16)) 0) (enomem?)) "oversize bootstrap calloc rejected"))
+           (n5 (chk (u64= (boot-off) 0) "g_boot_off unchanged after oversize request"))
+           (s1 (set-boot-off! (u64- (U64_MAX) 32)))
+           (e3 (errno-clear))
+           (n6 (chk (and (u64= (ut-calloc 1 64) 0) (enomem?))
+                    "corrupted/wrapped g_boot_off rejected without OOB pointer")))
+      (fx+ (fx+ (fx+ n0 n1) (fx+ n2 n3)) (fx+ (fx+ n4 n5) n6)))))
+
+;; Section 1b: exact-fit boot_pool boundary and zero-size allocation checks.
+(def- sec-bootstrap-fit () -> i64 (!io !ffi)
+  (progn
+    (set-boot-off! 0)
+    (let* ((full (ut-malloc (POOL)))
+           (n0 (chk (and (u64= full (ut-pool)) (u64= (boot-off) (POOL))) "exact full boot_pool allocation accepted"))
+           (e0 (errno-clear))
+           (n1 (chk (and (u64= (ut-malloc 1) 0) (enomem?)) "full boot_pool rejects further allocation"))
+           (s0 (set-boot-off! (fx- (POOL) 32)))
+           (tail (ut-malloc 32))
+           (n2 (chk (and (u64= tail (u64+ (ut-pool) (fx- (POOL) 32))) (u64= (boot-off) (POOL)))
+                    "exact remaining boot_pool fit accepted"))
+           (s1 (set-boot-off! (fx- (POOL) 16)))
+           (e1 (errno-clear))
+           (n3 (chk (and (u64= (ut-malloc 17) 0) (enomem?)) "1-byte-over remaining boot_pool rejected"))
+           (s2 (set-boot-off! 0))
+           (z0 (ut-malloc 0))
+           (n4 (chk (and (not (u64= z0 0)) (boot-ptr? z0) (u64= (boot-off) 16))
+                    "re-entrant malloc(0) allocates aligned 16B slot")))
+      (fx+ (fx+ (fx+ n0 n1) (fx+ n2 n3)) n4))))
+
+;; Section 2a: re-entrant malloc/realloc of boot_pool pointers never deadlocks; returns #(b1 b2 r_null passes).
+(def- sec-reentrant-realloc () -> any (!io !ffi)
+  (progn
+    (set-boot-off! 0)
+    (let* ((b1 (ut-malloc 32))
+           (n0 (chk (and (not (u64= b1 0)) (boot-ptr? b1)) "re-entrant malloc serves from boot_pool without deadlock"))
+           (w0 (write-boot-marker! b1))
+           (b2 (ut-realloc b1 64))
+           (n1 (chk (and (not (u64= b2 0)) (boot-ptr? b2) (boot-marker? b2))
+                    "re-entrant realloc of boot_ptr migrates within boot_pool without deadlock"))
+           (rn (ut-realloc 0 32))
+           (n2 (chk (and (not (u64= rn 0)) (boot-ptr? rn)) "re-entrant realloc(NULL, 32) serves from boot_pool"))
+           (before (boot-off))
+           (n3 (chk (and (u64= (ut-realloc b1 0) 0) (u64= (boot-off) before))
+                    "re-entrant realloc(boot_ptr, 0) returns NULL without allocating"))
+           (hd (x-malloc 16))
+           (n4 (chk (not (u64= hd 0)) "real malloc for dummy"))
+           (e0 (errno-clear))
+           (n5 (chk (and (u64= (ut-realloc hd 32) 0) (enomem?))
+                    "re-entrant realloc(non-boot ptr) fails cleanly without deadlock")))
+      (progn
+        (ut-free b2)
+        (ut-free hd)
+        (x-free hd)
+        (vec b1 b2 rn (fx+ (fx+ (fx+ n0 n1) (fx+ n2 n3)) (fx+ n4 n5)))))))
+
+;; Section 2b: remaining re-entrant wrappers (posix_memalign, aligned_alloc, mmap, sbrk) fail without deadlock.
+(def- sec-reentrant-fail () -> i64 (!io !ffi)
+  (let* ((pp (x-malloc 8))
+         (n0 (chk (fx= (ut-posix-memalign pp 64 64) (ENOMEM)) "re-entrant posix_memalign fails without deadlock"))
+         (n1 (chk (u64= (ut-aligned-alloc 64 64) 0) "re-entrant aligned_alloc fails without deadlock"))
+         (n2 (chk (u64= (ut-mmap 0 4096 (PROT_RW) (MAP_PRIVATE_ANON) -1 0) (U64_MAX))
+                  "re-entrant mmap fails without deadlock"))
+         (n3 (chk (u64= (ut-sbrk 0) (U64_MAX)) "re-entrant sbrk fails without deadlock")))
+    (progn (x-free pp) (fx+ (fx+ n0 n1) (fx+ n2 n3)))))
+
+;; Section 3: post-init realloc/free of boot_pool pointers (zero glibc abort).
+(def- sec-post-init ((st any)) -> i64 (!io !ffi)
+  (let ((b1 (at st 0)) (b2 (at st 1)) (rn (at st 2)))
+    (progn
+      (set-init! 0)
+      (set-hook! 0)
+      (ut-arm)
+      (let* ((migrated (ut-realloc b2 128))
+             (n0 (chk (and (not (u64= migrated 0)) (not (boot-ptr? migrated)) (boot-marker? migrated))
+                      "post-init realloc(boot_ptr, 128) migrates data to real heap safely"))
+             (n1 (chk (u64>= (ut-hits (FAM_REALLOC)) 1) "realloc hit recorded"))
+             (f0 (ut-free migrated))
+             (n2 (chk (u64= (ut-realloc b2 0) 0) "post-init realloc(boot_ptr, 0) returns NULL cleanly"))
+             (f1 (ut-free b1))
+             (f2 (ut-free b2))
+             (f3 (ut-free rn))
+             (n3 (chk (and (boot-ptr? b1) (boot-ptr? b2)) "post-init free(boot_ptr) succeeded without abort")))
+        (fx+ (fx+ n0 n1) (fx+ n2 n3))))))
+
+;; Section 4: normal armed hit counting across malloc/calloc/free.
+(def- sec-armed-hits () -> i64 (!io !ffi)
+  (let* ((p (ut-malloc 64))
+         (n0 (chk (and (not (u64= p 0)) (u64>= (ut-hits (FAM_MALLOC)) 1)) "armed malloc hit"))
+         (f0 (ut-free p))
+         (c (ut-calloc 8 8))
+         (n1 (chk (and (not (u64= c 0)) (u64>= (ut-hits (FAM_CALLOC)) 1)) "armed calloc hit"))
+         (f1 (ut-free c)))
+    (fx+ n0 n1)))
+
+;; Asserts ad_ia_is_driver_lib(path, strlen(path)) == want through the real 2-argument C ABI (const char *, int64_t).
+(def- chk-lib ((path str) (want i64)) -> i64 (!io !ffi)
+  (chk (fx= (ut-is-driver-lib path (len path)) want) (cat "is_driver_lib(\"" path "\") == " (str want))))
+
+;; Section 5: libcuda/libcupti caller filter, called with exactly (path, len) like the C glue does.
+(def- sec-driver-filter () -> i64 (!io !ffi)
+  (+ (chk-lib "libcuda.so.1" 1) (chk-lib "/usr/lib64/libcuda.so.1" 1) (chk-lib "libcuda.mock.so" 1)
+     (chk-lib "libcuda." 1) (chk-lib "libcupti.so.12" 1) (chk-lib "/usr/lib64/libcupti.so.12" 1)
+     (chk-lib "libcupti." 1) (chk-lib "libcupti" 0) (chk-lib "libcudart.so" 0) (chk-lib "libcudart.so.12" 0)
+     (chk-lib "/path/libalien_diffusion_cuda.so" 0) (chk-lib "/dir.libcuda.so/libfoo.so" 0)
+     (chk-lib "/usr/lib/libcuda.so/x" 0) (chk-lib "libcuda" 0) (chk-lib "libcu" 0) (chk-lib "a" 0)
+     (chk-lib "/" 0) (chk-lib "" 0)
+     (chk (fx= (ut-is-driver-lib "libcuda.so.1" 7) 0) "len truncates the basename below 8 bytes")))
+
+;; Section 6: malloc(64) from a real libcuda.mock.so is excluded from the audit (0 hits); the same call from a
+;; non-driver library (libad_interpose_ut.so) is counted exactly once.
+(def- sec-driver-caller () -> i64 (!io !ffi)
+  (progn
+    (set-init! 2) (set-hook! 0)
+    (ut-arm)
+    (mk-arm)
+    (let* ((before (ut-hits (FAM_MALLOC)))
+           (p1 (ut-malloc-here 64))
+           (n0 (chk (and (not (u64= p1 0)) (u64= (ut-hits (FAM_MALLOC)) (u64+ before 1)))
+                    "malloc(64) from libad_interpose_ut.so counted once"))
+           (p2 (mk-malloc-here 64))
+           (n1 (chk (not (u64= p2 0)) "malloc(64) from libcuda.mock.so succeeded"))
+           (n2 (chk (u64= (mk-hits (FAM_MALLOC)) 0) "malloc(64) from libcuda.mock.so records 0 hits"))
+           (n3 (chk (u64= (mk-hits -1) 0) "libcuda.mock.so total hits == 0")))
+      (progn (mk-disarm) (x-free p1) (x-free p2) (fx+ (fx+ n0 n1) (fx+ n2 n3))))))
+
+;; Production-interposer expectation from AD_EXPECT_PRELOAD: 1 (must be active), 0 (must be inactive), -1 (unset).
+(def- expect-preload () -> i64 (!io !ffi)
+  (let ((v (x-getenv "AD_EXPECT_PRELOAD"))) (if (u64= v 0) -1 (x-atoi v))))
+
+;; Sets errno to v.
+(def- errno-set! ((v i64)) -> i64 (!io !ffi) (progn (ffi-write-i32 (x-errno-loc) 0 v) 0))
+
+;; Section 7 body: armed production counters see a malloc from an ordinary DSO once and from libcuda.probe.so never.
+(def- prod-checks () -> i64 (!io !ffi)
+  (progn
+    (pu-arm)
+    (errno-set! 1234)
+    (let* ((p1 (pu-malloc 64))
+           (e1 (errno-get))
+           (h1 (pu-hits (FAM_MALLOC)))
+           (n0 (chk (and (not (u64= p1 0)) (fx= e1 1234)) "production malloc from ordinary DSO preserves errno"))
+           (n1 (chk (u64= h1 1) "production guard counts ordinary-DSO malloc(64) exactly once"))
+           (e2s (errno-set! 4321))
+           (p2 (pd-malloc 64))
+           (e2 (errno-get))
+           (h2 (pu-hits (FAM_MALLOC)))
+           (n2 (chk (and (not (u64= p2 0)) (fx= e2 4321)) "production malloc from libcuda.probe.so preserves errno"))
+           (n3 (chk (u64= h2 1) "production guard records 0 hits for malloc(64) from libcuda.probe.so"))
+           (f0 (pu-free p1))
+           (f1 (pd-free p2))
+           (h3 (pu-hits -1))
+           (n4 (chk (u64= h3 1) "production guard total stays 1 after both probe free() calls")))
+      (progn (pu-disarm) (fx+ (fx+ n0 n1) (fx+ (fx+ n2 n3) n4))))))
+
+;; Section 7: production LD_PRELOAD interposer; fails closed when AD_EXPECT_PRELOAD disagrees with the observed state.
+(def- sec-production () -> i64 (!io !ffi)
+  (let ((want (expect-preload)) (on (fx= (pu-active) 1)))
+    (cond
+      ((and (fx= want 1) (not on)) (error "[FAIL] test_interpose: AD_EXPECT_PRELOAD=1 but libad_malloc_interpose.so is not active"))
+      ((and (fx= want 0) on) (error "[FAIL] test_interpose: AD_EXPECT_PRELOAD=0 but the production interposer is active"))
+      (on (+ (chk on "production interposer active under LD_PRELOAD") (prod-checks)))
+      ((fx= want 0)
+       (progn (print "[OK] test_interpose: production interposer inactive as expected (AD_EXPECT_PRELOAD=0)") 0))
+      (t (progn (print "[SKIP] test_interpose: production interposer not preloaded (set AD_EXPECT_PRELOAD=1 to require it)") 0)))))
+
+;; Runs every section in order (state-dependent, so strictly sequential) and returns the pass count.
+(def- run-all () -> i64 (!io !ffi)
+  (let* ((p1 (sec-bootstrap-overflow))
+         (p2 (sec-bootstrap-fit))
+         (st (sec-reentrant-realloc))
+         (p3 (at st 3))
+         (p4 (sec-reentrant-fail))
+         (p5 (sec-post-init st))
+         (p6 (sec-armed-hits))
+         (p7 (sec-driver-filter))
+         (p8 (sec-driver-caller))
+         (p9 (sec-production)))
+    (progn (ut-disarm) (fx+ (fx+ (fx+ p1 p2) (fx+ p3 p4)) (fx+ (fx+ p5 p6) (fx+ (fx+ p7 p8) p9))))))
+
+;; Entry point: prints the assertion count and exits 0 when every assertion passed.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((passes (run-all)))
+    (progn (print (cat "[OK] test_interpose: " (str passes) " assertions PASSED!")) 0)))
