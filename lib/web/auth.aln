@@ -1,5 +1,5 @@
 ;;; lib/web/auth.aln -- Pure AlienWeb auth, HS256 JWT, double-submit CSRF, OAuth2 PKCE S256, and rate limiting
-;;; 100% pure (--caps none --strict-types). Fail-closed cryptographic verification via crypto and webauth,
+;;; 100% pure (--caps none --strict-types). Fail-closed cryptographic verification via crypto and jwt_checked,
 ;;; constant-time comparison, bounded-memory token-bucket rate limiter, and effect-polymorphic middleware.
 
 (module web.auth
@@ -20,7 +20,6 @@
   (import crypto :as crypto)
   (import json :as json)
   (import jwt_checked :as jwtc)
-  (import webauth :as webauth)
   (import web.types :as wt)
   (import web.mw :as mw)
 
@@ -37,36 +36,140 @@
   ;; 2. HS256 Signed JWT & Session Tokens (Fail-Closed)
   ;; ---------------------------------------------------------------------------
 
-  ;; Sign a JSON claims object as a compact HS256 JWT, rejecting secrets shorter than 32 bytes or JSON depth > 60.
-  (def jwt-sign-hs256 ((secret str) (payload-json str)) -> (res/Result str str)
-    (let ((pn (len payload-json)))
-      (cond
-        ((fx< (len secret) 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
-        ((fx> pn 8192) (res/Err "auth-jwt: payload exceeds 8192 bytes"))
-        ((fx< (jwtc/jwt-validate-json-object (u8-vec-copy-str (u8-vec-make pn 0) 0 payload-json) 0 pn 60 nil nil 0) 0)
-         (res/Err "auth-jwt: invalid JWT claims JSON or depth exceeds 60"))
-        (t (webauth/jwt-sign-hs256 secret payload-json)))))
+  ;; Zero-cost type erasure helper after runtime predicate checks.
+  (def- (auth-narrow a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
-  ;; Strictly verify a compact HS256 JWT, enforcing Lean-verified jwt_checked pre-validation (flags=12, alg-mask=1,
-  ;; depth<=60), alg==HS256, canonical base64url, secret>=32B, required exp, nbf, and iss/aud.
+  ;; Canonical base64url header for HS256 JWTs signed by this module: {"alg":"HS256","typ":"JWT"}.
+  (def- jwt-hs256-hdr-b64 () -> str "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9")
+
+  ;; Bound NumericDate to the lossless binary64 integer seconds range [-2^53+1, 2^53-1].
+  (def- (jwt-date-p a) ((raw a)) -> bool
+    (cond
+      ((fixnump raw)
+       (let (((n i64) (auth-narrow raw)))
+         (and (fx>= n -9007199254740991) (fx<= n 9007199254740991))))
+      ((f64p raw)
+       (let (((v f64) (auth-narrow raw)))
+         (and (f64> v -9007199254740992.0) (f64< v 9007199254740992.0))))
+      (t nil)))
+
+  ;; True iff a validated NumericDate is strictly greater than threshold.
+  (def- (jwt-date-after-p a) ((raw a) (threshold i64)) -> bool
+    (if (fixnump raw)
+      (fx> (auth-narrow raw) threshold)
+      (f64> (auth-narrow raw) (f64 threshold))))
+
+  ;; Match an optional string claim without coercion (decoded JSON values are never nil).
+  (def- (jwt-str-claim-p v) ((claims (map str v)) (name str) (expected (? str))) -> bool
+    (let ((value (get claims name)))
+      (if (not (null value))
+        (and (stringp value) (or (null expected) (equal value expected)))
+        (null expected))))
+
+  ;; Check every audience entry is a string, even after the required audience has been found.
+  (def- (jwt-aud-arr-p v) ((items (vec v)) (expected (? str)) (i i64) (found bool)) -> bool
+    (if (fx= i (len items)) found
+      (let ((value (at items i)))
+        (and (stringp value) (jwt-aud-arr-p items expected (fx+ i 1) (or found (equal value expected)))))))
+
+  ;; Accept either string or string-array audience and enforce exact match when configured.
+  (def- (jwt-aud-claim-p v) ((claims (map str v)) (expected (? str))) -> bool
+    (let ((value (auth-narrow (get claims "aud"))))
+      (cond
+        ((null value) (null expected))
+        ((stringp value) (or (null expected) (equal value expected)))
+        ((vecp value) (jwt-aud-arr-p value expected 0 (null expected)))
+        (t nil))))
+
+  ;; Validate registered JWT claim shapes and optional issuer/audience policy.
+  (def- (jwt-registered-err v) ((claims (map str v)) (iss (? str)) (aud (? str))) -> (? str)
+    (cond
+      ((not (jwt-str-claim-p claims "iss" iss)) "auth-jwt: invalid issuer")
+      ((not (jwt-str-claim-p claims "sub" nil)) "auth-jwt: invalid subject")
+      ((not (jwt-aud-claim-p claims aud)) "auth-jwt: invalid audience")
+      ((let ((e (get claims "exp"))) (and (not (null e)) (not (jwt-date-p e)))) "auth-jwt: invalid exp")
+      ((let ((n (get claims "nbf"))) (and (not (null n)) (not (jwt-date-p n)))) "auth-jwt: invalid nbf")
+      ((let ((i (get claims "iat"))) (and (not (null i)) (not (jwt-date-p i)))) "auth-jwt: invalid iat")
+      (t nil)))
+
+  ;; Run Lean-verified jwt_checked RFC 8259 JSON object validator on raw bytes (depth <= 60).
+  (def- jwt-checked-json-p ((s str) (check-alg bool) (reject-crit bool) (alg-mask i64)) -> bool
+    (let ((n (len s)))
+      (fx>= (jwtc/jwt-validate-json-object (u8-vec-copy-str (u8-vec-make n 0) 0 s) 0 n 60 check-alg reject-crit alg-mask) 0)))
+
+  ;; Verify JOSE header via Lean-verified jwt_checked (alg==HS256, no alg:none/dup/non-str, no crit, depth<=60)
+  ;; plus unique keys and no b64 extension.
+  (def- jwt-hs256-header-ok-p ((token str) (d1 i64)) -> bool
+    (let ((expected (jwt-hs256-hdr-b64)))
+      (or (and (fx= d1 (len expected)) (string-eq-at token 0 expected))
+          (match (crypto/base64url-nopad-decode (sub token 0 d1))
+            ((res/Err _) nil)
+            ((res/Ok htxt)
+             (and (jwt-checked-json-p htxt t t 1)
+                  (let* ((hp (json/parse-unique htxt)) (hdr (cdr hp)))
+                    (and (car hp) (mapp hdr) (equal (get hdr "alg") "HS256")
+                         (not (has hdr "crit")) (not (has hdr "b64"))))))))))
+
+  ;; Sign a JSON claims object as a compact HS256 JWT, enforcing secret 32..65536 bytes and JSON depth <= 60.
+  (def jwt-sign-hs256 ((secret str) (payload-json str)) -> (res/Result str str)
+    (let ((pn (len payload-json)) (sn (len secret)))
+      (cond
+        ((fx< sn 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
+        ((fx> sn 65536) (res/Err "auth-jwt: HS256 secret exceeds 65536 bytes"))
+        ((fx> pn 8192) (res/Err "auth-jwt: payload exceeds 8192 bytes"))
+        ((not (jwt-checked-json-p payload-json nil nil 0))
+         (res/Err "auth-jwt: invalid JWT claims JSON or depth exceeds 60"))
+        (t
+         (let* ((parsed (json/parse-unique payload-json)) (claims (cdr parsed)))
+           (if (not (and (car parsed) (mapp claims) (null (jwt-registered-err claims nil nil))))
+             (res/Err "auth-jwt: invalid JWT claims object")
+             (let ((input (cat (jwt-hs256-hdr-b64) "." (crypto/base64url-nopad-encode payload-json))))
+               (res/Ok (cat input "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret input)))))))))))
+
+  ;; Strictly verify a compact HS256 JWT, enforcing 3 nonempty canonical base64url segments, Lean-verified
+  ;; jwt_checked JSON/alg/crit validation (alg-mask=1, depth<=60), constant-time HMAC-SHA256 before payload
+  ;; decoding, secret 32..65536B, required exp, nbf, and iss/aud.
   (def jwt-verify-hs256 ((secret str) (token str) (now-unix i64)
                          (expected-iss (? str)) (expected-aud (? str))) -> (res/Result str str)
-    (let ((n (len token)))
+    (let* ((n (len token))
+           (sn (len secret))
+           (d1 (if (and (fx>= sn 32) (fx<= sn 65536) (fx> now-unix 0) (fx<= n 8192)) (bytes-find-byte token 0 46) -1))
+           (d2 (if (fx> d1 0) (bytes-find-byte token (fx+ d1 1) 46) -1)))
       (cond
-        ((fx< (len secret) 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
+        ((fx< sn 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
+        ((fx> sn 65536) (res/Err "auth-jwt: HS256 secret exceeds 65536 bytes"))
         ((fx<= now-unix 0) (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
         ((fx> n 8192) (res/Err "auth-jwt: token exceeds 8192 bytes"))
+        ((or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) n)
+             (fx>= (bytes-find-byte token (fx+ d2 1) 46) 0))
+         (res/Err "auth-jwt: expected three nonempty JWT segments"))
+        ((not (jwt-hs256-header-ok-p token d1)) (res/Err "auth-jwt: invalid JOSE header"))
         (t
-         (let* ((tb (u8-vec-copy-str (u8-vec-make n 0) 0 token))
-                ((sc !u8-vec) (jwtc/jwt-validate-into tb 0 n 12 1 8192 8192 8192 60 (jwtc/jwt-scratch-new n))))
-           (if (fx<= (jwtc/jwt-scratch-rc sc) 0) (res/Err "auth-jwt: rejected by checked JWT validator")
-             (match (webauth/jwt-verify-hs256-opts secret token
-                      (webauth/make-jwtverifyopts now-unix 0 expected-iss nil expected-aud nil 8192))
-               ((res/Err e) (res/Err e))
-               ((res/Ok payload)
-                (let* ((parsed (json/parse-unique payload)) (claims (cdr parsed)))
-                  (if (and (car parsed) (mapp claims) (has claims "exp"))
-                    (res/Ok payload) (res/Err "auth-jwt: missing required exp claim")))))))))))
+         (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) n))
+           ((res/Err _) (res/Err "auth-jwt: invalid JWT signature encoding"))
+           ((res/Ok sig)
+            (if (not (and (fx= (len sig) 32)
+                          (auth-ct-eq (crypto/hmac-sha256 secret (sub token 0 d2)) sig)))
+              (res/Err "auth-jwt: JWT signature mismatch")
+              (match (crypto/base64url-nopad-decode (sub token (fx+ d1 1) d2))
+                ((res/Err _) (res/Err "auth-jwt: invalid JWT payload encoding"))
+                ((res/Ok payload)
+                 (if (not (jwt-checked-json-p payload nil nil 0))
+                   (res/Err "auth-jwt: invalid JWT claims JSON or depth exceeds 60")
+                   (let* ((parsed (json/parse-unique payload)) (claims (cdr parsed)))
+                     (if (not (and (car parsed) (mapp claims)))
+                       (res/Err "auth-jwt: invalid JWT claims object")
+                       (let ((reg-err (jwt-registered-err claims expected-iss expected-aud))
+                             (exp (get claims "exp"))
+                             (nbf (get claims "nbf")))
+                         (cond
+                           ((not (null reg-err)) (res/Err reg-err))
+                           ((null exp) (res/Err "auth-jwt: missing required exp claim"))
+                           ((not (jwt-date-after-p exp now-unix)) (res/Err "auth-jwt: expired token"))
+                           ((and (not (null nbf)) (jwt-date-after-p nbf now-unix))
+                            (res/Err "auth-jwt: token not yet valid"))
+                           (t (res/Ok payload))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Fail-Closed Double-Submit + Signed Synchronizer CSRF Protection
