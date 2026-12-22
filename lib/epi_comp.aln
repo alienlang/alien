@@ -136,9 +136,6 @@
   (def (epi-ode-rows a) ((f oc/OdeFn) (y f64-vec) (times f64-vec) (limits a)) -> (r/Result f64-vec str)
     (let-result ((budget (epi-budget limits))) (ode-rows f y times budget 2e-16)))
 
-  ;; Invariant 4D SEIRS integration problem tuple: #(cfg latent te te-len max-steps).
-  (type SeirsPb (tuple f64-vec bool f64-vec i64 i64))
-
   ;; Packs one small state without exposing an unchecked constructor.
   (def- state4 ((s f64) (e f64) (i f64) (r0 f64)) -> f64-vec
     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 s) 1 e) 2 i) 3 r0))
@@ -154,323 +151,10 @@
   (defmacro rk-fin4 (a b c d)
     `(f64= (f64+ (f64+ (f64+ (f64- ,a ,a) (f64- ,b ,b)) (f64- ,c ,c)) (f64- ,d ,d)) 0.0))
 
-  ;; Private expression macro for scaled squared error lane (ev / (atol + 4e-14 * max(|y|, |yn|)))^2.
-  ;; solve-flow guarantees atol >= 1e-308 > 0 so s > 0 strictly, eliminating the dead 0/0 branch for parallel divsd.
-  (defmacro rk-q2-pos (ev y yn atol)
-    `(let* ((y# ,y) (yn# ,yn)
-            (ay# (if (f64< y# 0.0) (f64- 0.0 y#) y#))
-            (ay1# (if (f64< yn# 0.0) (f64- 0.0 yn#) yn#))
-            (mx# (if (f64> ay# ay1#) ay# ay1#))
-            (q# (f64/ ,ev (f64+ ,atol (f64* mx# 4e-14)))))
-       (f64* q# q#)))
-
-  ;; Private expression macro writing 4D SEIRS RHS (latent = true) using rates stored at kv[32..35].
-  ;; Single kv buffer eliminates cfg type/bounds checks; off in {8, 12, 16, 20, 24}.
-  (defmacro kv-rhs-lat (kv off s e i r0)
-    `(let* ((s# ,s) (e# ,e) (i# ,i) (r# ,r0)
-            (inf# (f64* (f64-vec-ref ,kv 32) (f64* s# i#)))
-            (adv# (f64* (f64-vec-ref ,kv 33) e#))
-            (rec# (f64* (f64-vec-ref ,kv 34) i#))
-            (wan# (f64* (f64-vec-ref ,kv 35) r#)))
-       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,kv ,off (f64- wan# inf#))
-         ,(+ off 1) (f64- inf# adv#)) ,(+ off 2) (f64- adv# rec#)) ,(+ off 3) (f64- rec# wan#))))
-
-  ;; Private expression macro writing 4D SEIRS/SIR RHS (general latent bool) using rates at kv[32..35].
-  (defmacro kv-rhs-gen (kv off latent s e i r0)
-    `(let* ((s# ,s) (e# ,e) (i# ,i) (r# ,r0)
-            (inf# (f64* (f64-vec-ref ,kv 32) (f64* s# i#)))
-            (adv# (if ,latent (f64* (f64-vec-ref ,kv 33) e#) inf#))
-            (rec# (f64* (f64-vec-ref ,kv 34) i#))
-            (wan# (f64* (f64-vec-ref ,kv 35) r#)))
-       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,kv ,off (f64- wan# inf#))
-         ,(+ off 1) (f64- inf# adv#)) ,(+ off 2) (f64- adv# rec#)) ,(+ off 3) (f64- rec# wan#))))
-
-  ;; Fused stage 1 + RHS (latent=true): only 2 args (kv, h), zero cfg checks, zero branch, zero spills.
-  (def- step-k1-lat ((kv !f64-vec) (h f64)) -> !f64-vec
-    (let* ((h02 (f64* 0.2 h))
-           (s0 (f64+ (f64-vec-ref kv 0) (f64* h02 (f64-vec-ref kv 4))))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* h02 (f64-vec-ref kv 5))))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* h02 (f64-vec-ref kv 6))))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* h02 (f64-vec-ref kv 7)))))
-      (kv-rhs-lat kv 8 s0 s1 s2 s3)))
-
-  ;; Fused stage 2 + RHS (latent=true): only 2 args (kv, h), zero cfg checks, zero branch, zero spills.
-  (def- step-k2-lat ((kv !f64-vec) (h f64)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64* 0.075 (f64-vec-ref kv 4)) (f64* 0.225 (f64-vec-ref kv 8))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64* 0.075 (f64-vec-ref kv 5)) (f64* 0.225 (f64-vec-ref kv 9))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64* 0.075 (f64-vec-ref kv 6)) (f64* 0.225 (f64-vec-ref kv 10))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64* 0.075 (f64-vec-ref kv 7)) (f64* 0.225 (f64-vec-ref kv 11))) h))))
-      (kv-rhs-lat kv 12 s0 s1 s2 s3)))
-
-  ;; Fused stage 3 + RHS (latent=true): only 2 args (kv, h), zero cfg checks, zero branch.
-  (def- step-k3-lat ((kv !f64-vec) (h f64)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64* 0.9777777777777777 (f64-vec-ref kv 4))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 8))) (f64* 3.5555555555555554 (f64-vec-ref kv 12))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64* 0.9777777777777777 (f64-vec-ref kv 5))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 9))) (f64* 3.5555555555555554 (f64-vec-ref kv 13))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64* 0.9777777777777777 (f64-vec-ref kv 6))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 10))) (f64* 3.5555555555555554 (f64-vec-ref kv 14))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64* 0.9777777777777777 (f64-vec-ref kv 7))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 11))) (f64* 3.5555555555555554 (f64-vec-ref kv 15))) h))))
-      (kv-rhs-lat kv 16 s0 s1 s2 s3)))
-
-  ;; Fused stage 4 + RHS (latent=true): only 2 args (kv, h), zero cfg checks, zero branch.
-  (def- step-k4-lat ((kv !f64-vec) (h f64)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 (f64-vec-ref kv 4))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 8))) (f64* 9.822892851699436 (f64-vec-ref kv 12)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 16))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 (f64-vec-ref kv 5))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 9))) (f64* 9.822892851699436 (f64-vec-ref kv 13)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 17))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 (f64-vec-ref kv 6))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 10))) (f64* 9.822892851699436 (f64-vec-ref kv 14)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 18))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 (f64-vec-ref kv 7))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 11))) (f64* 9.822892851699436 (f64-vec-ref kv 15)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 19))) h))))
-      (kv-rhs-lat kv 20 s0 s1 s2 s3)))
-
-  ;; Fused stage 5 + RHS (latent=true): only 2 args (kv, h), zero cfg checks, zero branch.
-  (def- step-k5-lat ((kv !f64-vec) (h f64)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 (f64-vec-ref kv 4))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 8))) (f64* 8.906422717743473 (f64-vec-ref kv 12)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 16))) (f64* -0.2735313036020583 (f64-vec-ref kv 20))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 (f64-vec-ref kv 5))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 9))) (f64* 8.906422717743473 (f64-vec-ref kv 13)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 17))) (f64* -0.2735313036020583 (f64-vec-ref kv 21))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 (f64-vec-ref kv 6))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 10))) (f64* 8.906422717743473 (f64-vec-ref kv 14)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 18))) (f64* -0.2735313036020583 (f64-vec-ref kv 22))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 (f64-vec-ref kv 7))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 11))) (f64* 8.906422717743473 (f64-vec-ref kv 15)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 19))) (f64* -0.2735313036020583 (f64-vec-ref kv 23))) h))))
-      (kv-rhs-lat kv 24 s0 s1 s2 s3)))
-
-  ;; Fused stage 6 + RHS (latent=true): writes yn -> kv[37..40] and k6 -> kv[28..31] without latent branch.
-  (def- step-k6-lat ((kv !f64-vec) (h f64)) -> !f64-vec
-    (let* ((yn0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 (f64-vec-ref kv 4))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 12))) (f64* 0.6510416666666666 (f64-vec-ref kv 16)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 20))) (f64* 0.13095238095238096 (f64-vec-ref kv 24))) h)))
-           (yn1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 (f64-vec-ref kv 5))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 13))) (f64* 0.6510416666666666 (f64-vec-ref kv 17)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 21))) (f64* 0.13095238095238096 (f64-vec-ref kv 25))) h)))
-           (yn2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 (f64-vec-ref kv 6))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 14))) (f64* 0.6510416666666666 (f64-vec-ref kv 18)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 22))) (f64* 0.13095238095238096 (f64-vec-ref kv 26))) h)))
-           (yn3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 (f64-vec-ref kv 7))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 15))) (f64* 0.6510416666666666 (f64-vec-ref kv 19)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 23))) (f64* 0.13095238095238096 (f64-vec-ref kv 27))) h)))
-           (inf (f64* (f64-vec-ref kv 32) (f64* yn0 yn2)))
-           (adv (f64* (f64-vec-ref kv 33) yn1))
-           (rec (f64* (f64-vec-ref kv 34) yn2)) (wan (f64* (f64-vec-ref kv 35) yn3)))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set kv
-          28 (f64- wan inf)) 29 (f64- inf adv)) 30 (f64- adv rec)) 31 (f64- rec wan))
-        37 yn0) 38 yn1) 39 yn2) 40 yn3)))
-
-  ;; Fused stage 1 + RHS (general latent): writes k1 into kv[8..11] for SIR trajectories.
-  (def- step-k1-gen ((kv !f64-vec) (h f64) (latent bool)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref kv 4))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref kv 5))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref kv 6))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref kv 7))) h))))
-      (kv-rhs-gen kv 8 latent s0 s1 s2 s3)))
-
-  ;; Fused stage 2 + RHS (general latent): writes k2 into kv[12..15] for SIR trajectories.
-  (def- step-k2-gen ((kv !f64-vec) (h f64) (latent bool)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ 0.0 (f64* 0.075 (f64-vec-ref kv 4))) (f64* 0.225 (f64-vec-ref kv 8))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ 0.0 (f64* 0.075 (f64-vec-ref kv 5))) (f64* 0.225 (f64-vec-ref kv 9))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ 0.0 (f64* 0.075 (f64-vec-ref kv 6))) (f64* 0.225 (f64-vec-ref kv 10))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ 0.0 (f64* 0.075 (f64-vec-ref kv 7))) (f64* 0.225 (f64-vec-ref kv 11))) h))))
-      (kv-rhs-gen kv 12 latent s0 s1 s2 s3)))
-
-  ;; Fused stage 3 + RHS (general latent): writes k3 into kv[16..19] for SIR trajectories.
-  (def- step-k3-gen ((kv !f64-vec) (h f64) (latent bool)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 (f64-vec-ref kv 4)))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 8))) (f64* 3.5555555555555554 (f64-vec-ref kv 12))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 (f64-vec-ref kv 5)))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 9))) (f64* 3.5555555555555554 (f64-vec-ref kv 13))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 (f64-vec-ref kv 6)))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 10))) (f64* 3.5555555555555554 (f64-vec-ref kv 14))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 (f64-vec-ref kv 7)))
-                 (f64* -3.7333333333333334 (f64-vec-ref kv 11))) (f64* 3.5555555555555554 (f64-vec-ref kv 15))) h))))
-      (kv-rhs-gen kv 16 latent s0 s1 s2 s3)))
-
-  ;; Fused stage 4 + RHS (general latent): writes k4 into kv[20..23] for SIR trajectories.
-  (def- step-k4-gen ((kv !f64-vec) (h f64) (latent bool)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 (f64-vec-ref kv 4)))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 8))) (f64* 9.822892851699436 (f64-vec-ref kv 12)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 16))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 (f64-vec-ref kv 5)))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 9))) (f64* 9.822892851699436 (f64-vec-ref kv 13)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 17))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 (f64-vec-ref kv 6)))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 10))) (f64* 9.822892851699436 (f64-vec-ref kv 14)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 18))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 (f64-vec-ref kv 7)))
-                 (f64* -11.595793324188385 (f64-vec-ref kv 11))) (f64* 9.822892851699436 (f64-vec-ref kv 15)))
-                 (f64* -0.2908093278463649 (f64-vec-ref kv 19))) h))))
-      (kv-rhs-gen kv 20 latent s0 s1 s2 s3)))
-
-  ;; Fused stage 5 + RHS (general latent): writes k5 into kv[24..27] for SIR trajectories.
-  (def- step-k5-gen ((kv !f64-vec) (h f64) (latent bool)) -> !f64-vec
-    (let* ((s0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 (f64-vec-ref kv 4)))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 8))) (f64* 8.906422717743473 (f64-vec-ref kv 12)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 16))) (f64* -0.2735313036020583 (f64-vec-ref kv 20))) h)))
-           (s1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 (f64-vec-ref kv 5)))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 9))) (f64* 8.906422717743473 (f64-vec-ref kv 13)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 17))) (f64* -0.2735313036020583 (f64-vec-ref kv 21))) h)))
-           (s2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 (f64-vec-ref kv 6)))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 10))) (f64* 8.906422717743473 (f64-vec-ref kv 14)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 18))) (f64* -0.2735313036020583 (f64-vec-ref kv 22))) h)))
-           (s3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 (f64-vec-ref kv 7)))
-                 (f64* -10.757575757575758 (f64-vec-ref kv 11))) (f64* 8.906422717743473 (f64-vec-ref kv 15)))
-                 (f64* 0.2784090909090909 (f64-vec-ref kv 19))) (f64* -0.2735313036020583 (f64-vec-ref kv 23))) h))))
-      (kv-rhs-gen kv 24 latent s0 s1 s2 s3)))
-
-  ;; Fused stage 6 + RHS (general latent): writes yn -> kv[37..40] and k6 -> kv[28..31].
-  (def- step-k6 ((kv !f64-vec) (h f64) (latent bool)) -> !f64-vec
-    (let* ((yn0 (f64+ (f64-vec-ref kv 0) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 (f64-vec-ref kv 4)))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 12))) (f64* 0.6510416666666666 (f64-vec-ref kv 16)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 20))) (f64* 0.13095238095238096 (f64-vec-ref kv 24))) h)))
-           (yn1 (f64+ (f64-vec-ref kv 1) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 (f64-vec-ref kv 5)))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 13))) (f64* 0.6510416666666666 (f64-vec-ref kv 17)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 21))) (f64* 0.13095238095238096 (f64-vec-ref kv 25))) h)))
-           (yn2 (f64+ (f64-vec-ref kv 2) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 (f64-vec-ref kv 6)))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 14))) (f64* 0.6510416666666666 (f64-vec-ref kv 18)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 22))) (f64* 0.13095238095238096 (f64-vec-ref kv 26))) h)))
-           (yn3 (f64+ (f64-vec-ref kv 3) (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 (f64-vec-ref kv 7)))
-                  (f64* 0.44923629829290207 (f64-vec-ref kv 15))) (f64* 0.6510416666666666 (f64-vec-ref kv 19)))
-                  (f64* -0.322376179245283 (f64-vec-ref kv 23))) (f64* 0.13095238095238096 (f64-vec-ref kv 27))) h)))
-           (inf (f64* (f64-vec-ref kv 32) (f64* yn0 yn2)))
-           (adv (if latent (f64* (f64-vec-ref kv 33) yn1) inf))
-           (rec (f64* (f64-vec-ref kv 34) yn2)) (wan (f64* (f64-vec-ref kv 35) yn3)))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set kv
-          28 (f64- wan inf)) 29 (f64- inf adv)) 30 (f64- adv rec)) 31 (f64- rec wan))
-        37 yn0) 38 yn1) 39 yn2) 40 yn3)))
-
-  ;; Cold fallback error norm when sum-of-squares ss leaves (1e-280, +Inf), taking only (kv, h) so nothing escapes step-err.
-  (def- step-err-cold ((kv &f64-vec) (h f64)) -> f64
-    (let* ((e0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 4)))
-                 (f64* 0.0042527702905061394 (f64-vec-ref kv 12))) (f64* -0.03697916666666667 (f64-vec-ref kv 16)))
-                 (f64* 0.05086379716981132 (f64-vec-ref kv 20))) (f64* -0.0419047619047619 (f64-vec-ref kv 24)))
-                 (f64* 0.025 (f64-vec-ref kv 28))) h))
-           (e1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 5)))
-                 (f64* 0.0042527702905061394 (f64-vec-ref kv 13))) (f64* -0.03697916666666667 (f64-vec-ref kv 17)))
-                 (f64* 0.05086379716981132 (f64-vec-ref kv 21))) (f64* -0.0419047619047619 (f64-vec-ref kv 25)))
-                 (f64* 0.025 (f64-vec-ref kv 29))) h))
-           (e2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 6)))
-                 (f64* 0.0042527702905061394 (f64-vec-ref kv 14))) (f64* -0.03697916666666667 (f64-vec-ref kv 18)))
-                 (f64* 0.05086379716981132 (f64-vec-ref kv 22))) (f64* -0.0419047619047619 (f64-vec-ref kv 26)))
-                 (f64* 0.025 (f64-vec-ref kv 30))) h))
-           (e3 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 7)))
-                 (f64* 0.0042527702905061394 (f64-vec-ref kv 15))) (f64* -0.03697916666666667 (f64-vec-ref kv 19)))
-                 (f64* 0.05086379716981132 (f64-vec-ref kv 23))) (f64* -0.0419047619047619 (f64-vec-ref kv 27)))
-                 (f64* 0.025 (f64-vec-ref kv 31))) h)))
-      (oc/err-norm (state4 e0 e1 e2 e3) (kv-slice4 kv 0) (kv-slice4 kv 37) 4e-14 (f64-vec-ref kv 36))))
-
-  ;; Single-lane Dormand-Prince RK45 error term (ej / sj)^2 with 4 live XMMs (zero spills!).
-  (def- err-lane-sq ((kv &f64-vec) (j i64) (h f64) (atol f64)) -> f64
-    (let* ((y0 (f64-vec-ref kv j)) (yn (f64-vec-ref kv (fx+ 37 j)))
-           (ay0 (if (f64< y0 0.0) (f64- 0.0 y0) y0))
-           (ayn (if (f64< yn 0.0) (f64- 0.0 yn) yn))
-           (sc (f64+ atol (f64* 4e-14 (if (f64> ay0 ayn) ay0 ayn))))
-           (ej (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64* -0.0012326388888888888 (f64-vec-ref kv (fx+ 4 j)))
-                 (f64* 0.0042527702905061394 (f64-vec-ref kv (fx+ 12 j))))
-                 (f64* -0.03697916666666667 (f64-vec-ref kv (fx+ 16 j))))
-                 (f64* 0.05086379716981132 (f64-vec-ref kv (fx+ 20 j))))
-                 (f64* -0.0419047619047619 (f64-vec-ref kv (fx+ 24 j))))
-                 (f64* 0.025 (f64-vec-ref kv (fx+ 28 j)))) h))
-           (q (f64/ ej sc)))
-      (f64* q q)))
-
-  ;; Pure read-only zero-spill unboxed error norm (sequential lane eval -> 0 XMM spills, fast 4-add finiteness check).
-  (def- step-err ((kv &f64-vec) (h f64)) -> f64
-    (let ((ys (f64+ (f64+ (f64-vec-ref kv 37) (f64-vec-ref kv 38)) (f64+ (f64-vec-ref kv 39) (f64-vec-ref kv 40))))
-          (ks (f64+ (f64+ (f64-vec-ref kv 28) (f64-vec-ref kv 29)) (f64+ (f64-vec-ref kv 30) (f64-vec-ref kv 31)))))
-      (if (not (and (fin? ys) (fin? ks)))
-        (if (and (rk-fin4 (f64-vec-ref kv 37) (f64-vec-ref kv 38) (f64-vec-ref kv 39) (f64-vec-ref kv 40))
-                 (rk-fin4 (f64-vec-ref kv 28) (f64-vec-ref kv 29) (f64-vec-ref kv 30) (f64-vec-ref kv 31)))
-          (step-err-cold kv h)
-          (f64/ 0.0 0.0))
-        (let* ((atol (f64-vec-ref kv 36))
-               (ss (f64+ (f64+ (err-lane-sq kv 0 h atol) (err-lane-sq kv 1 h atol))
-                         (f64+ (err-lane-sq kv 2 h atol) (err-lane-sq kv 3 h atol)))))
-          (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
-            (f64* (f64sqrt ss) 0.5)
-            (step-err-cold kv h))))))
-
-  ;; Unrolled 4-lane advance copying yn=kv[37..40] -> y=kv[0..3] and k6=kv[28..31] -> k0=kv[4..7] in place.
-  (def- kv-advance ((kv !f64-vec)) -> !f64-vec
-    (let ((y0 (f64-vec-ref kv 37)) (y1 (f64-vec-ref kv 38)) (y2 (f64-vec-ref kv 39)) (y3 (f64-vec-ref kv 40))
-          (k0 (f64-vec-ref kv 28)) (k1 (f64-vec-ref kv 29)) (k2 (f64-vec-ref kv 30)) (k3 (f64-vec-ref kv 31)))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set kv 0 y0) 1 y1) 2 y2) 3 y3)
-        4 k0) 5 k1) 6 k2) 7 k3)))
-
-  ;; Extracts a 4-lane slice kv[off..off+3] into a fresh f64-vec (cold dense output only).
-  (def- kv-slice4 ((kv &f64-vec) (off i64)) -> f64-vec
-    (state4 (f64-vec-ref kv off) (f64-vec-ref kv (fx+ off 1))
-            (f64-vec-ref kv (fx+ off 2)) (f64-vec-ref kv (fx+ off 3))))
-
   ;; Local unboxed min-step (10 ulp of |t|, matching ode_rk/min-step bit for bit).
   (def- rk-min-step ((t f64)) -> f64
     (let ((u (f64* (if (f64< t 0.0) (f64- 0.0 t) t) 2.220446049250313e-16)))
       (f64* 10.0 (if (f64> u 4.9406564584124654e-324) u 4.9406564584124654e-324))))
-
-  ;; One Newton step g <- (4g + a / g^4) * 0.2 matching ode_core/fifth-step.
-  (def- fifth-step-rk ((a f64) (g f64)) -> f64
-    (let ((g2 (f64* g g)))
-      (f64* (f64+ (f64* 4.0 g) (f64/ a (f64* g2 g2))) 0.2)))
-
-  ;; Exact 8-step fallback for inv-fifth-mid outside the steady-state band.
-  (def- inv-fifth-exact ((a f64)) -> f64
-    (let* ((g1 (cond
-                 ((f64< a 1.0)
-                  (cond ((f64< a 0.03125)
-                         (if (f64< a 0.0009765625)
-                           (f64* (f64+ 1.0 (f64* a 256.0)) 0.2)
-                           (f64* (f64+ 2.0 (f64* a 16.0)) 0.2)))
-                    (t (f64* (f64+ 4.0 a) 0.2))))
-                 ((f64< a 32.0) (if (f64> a 1.0) (f64* (f64+ 8.0 (f64* a 0.0625)) 0.2) (f64* (f64+ 4.0 a) 0.2)))
-                 ((f64< a 1024.0) (f64* (f64+ 16.0 (f64* a 0.00390625)) 0.2))
-                 ((f64< a 32768.0) (f64* (f64+ 32.0 (f64* a 0.000244140625)) 0.2))
-                 (t (f64* (f64+ 64.0 (f64* a 0.0000152587890625)) 0.2))))
-           (g2 (fifth-step-rk a g1)) (g3 (fifth-step-rk a g2)) (g4 (fifth-step-rk a g3)))
-      (if (f64= g4 g3) g4
-        (let ((g5 (fifth-step-rk a g4)))
-          (if (f64= g5 g4) g5
-            (let ((g6 (fifth-step-rk a g5)))
-              (if (f64= g6 g5) g6
-                (let ((g7 (fifth-step-rk a g6)))
-                  (if (f64= g7 g6) g7 (fifth-step-rk a g7))))))))))
-
-  ;; Division-free degree-10 polynomial for err^(-0.2) on steady-state [0.5175, 0.6425] (rel err < 1.5e-14).
-  (def- inv-fifth-mid ((err f64)) -> f64
-    (if (and (not (f64< err 0.5175)) (not (f64> err 0.6425)))
-      (let* ((t0 (f64* (f64- err 0.58) 16.0)) (t2 (f64* t0 t0)) (t4 (f64* t2 t2))
-             (q0 (f64+ 1.1151015032663811 (f64* t0 -0.024032359984197678)))
-             (q1 (f64+ 0.001553816378288958 (f64* t0 -0.0001227872136287919)))
-             (q2 (f64+ 1.058510462099053e-05 (f64* t0 -9.581354538438902e-07)))
-             (q3 (f64+ 8.948104380750641e-08 (f64* t0 -8.538101205301349e-09)))
-             (q4 (f64+ 8.280514270596026e-10 (f64* t0 (f64+ -8.357531153483363e-11 (f64* t0 8.281008301415668e-12))))))
-        (f64+ (f64+ q0 (f64* t2 q1)) (f64* t4 (f64+ (f64+ q2 (f64* t2 q3)) (f64* t4 q4)))))
-      (inv-fifth-exact (f64/ 1.0 err))))
-
-  ;; Exact Dormand-Prince accept factor for beta=0, short-circuiting the clamped ceiling err <= 0.09^5.
-  (def- rk-accept-fac ((err f64) (rej bool)) -> f64
-    (cond
-      (rej (if (not (f64> err 0.5904899999999999)) 1.0
-             (let ((f (f64* 0.9 (inv-fifth-mid err)))) (if (f64< f 1.0) f 1.0))))
-      ((not (f64> err 5.904899999999999e-6)) 10.0)
-      (t (let ((f (f64* 0.9 (inv-fifth-mid err)))) (if (f64< f 10.0) f 10.0)))))
-
-  ;; Exact Dormand-Prince reject factor for beta=0, short-circuiting the clamped floor err >= 4.5^5.
-  (def- rk-reject-fac ((err f64)) -> f64
-    (cond
-      ((or (not (fin? err)) (not (f64< err 1845.28125))) 0.2)
-      (t (let ((f (f64* 0.9 (inv-fifth-mid err)))) (if (f64> f 0.2) f 0.2)))))
 
   ;; Writes four raw state lanes into out[4*ti .. 4*ti+3].
   (def- write-row4 ((out !f64-vec) (ti i64) (a f64) (b f64) (c f64) (d f64)) -> !f64-vec
@@ -483,134 +167,10 @@
     (if (or (fx>= ti te-len) (not (f64= (f64-vec-ref te ti) tn))) out
       (emit-end4 te te-len (fx+ ti 1) tn yn0 yn1 yn2 yn3 (write-row4 out ti yn0 yn1 yn2 yn3))))
 
-  ;; Counts consecutive t-eval entries equal to tn starting at ti.
-  (def- count-eq4 ((te f64-vec) (te-len i64) (ti i64) (tn f64)) -> i64
-    (if (or (fx>= ti te-len) (not (f64= (f64-vec-ref te ti) tn))) ti
-      (count-eq4 te te-len (fx+ ti 1) tn)))
-
   ;; Counts how many sorted t-eval entries from ti onward satisfy te[k] <= tn.
   (def- count-le4 ((te f64-vec) (te-len i64) (ti i64) (tn f64)) -> i64
     (if (or (fx>= ti te-len) (f64> (f64-vec-ref te ti) tn)) ti
       (count-le4 te te-len (fx+ ti 1) tn)))
-
-  ;; Emits all t-eval rows in (tc, tn] using shared f64-vec-axpy Shampine coefficients; marks out[4*ti-start]=NaN on reject.
-  (def- emit-dense4 ((pb SeirsPb) (ti-start i64) (ti i64) (tc f64) (tn f64) (h f64)
-                     (yold f64-vec) (q0 f64-vec) (q1 f64-vec) (q2 f64-vec) (q3 f64-vec)
-                     (kv &f64-vec) (out !f64-vec)) -> !f64-vec
-    (let ((te (at pb 2)) (te-len (at pb 3)))
-      (if (or (fx>= ti te-len) (f64> (f64-vec-ref te ti) tn))
-        out
-        (let ((tv (f64-vec-ref te ti)))
-          (if (f64= tv tn)
-            (let ((yn0 (f64-vec-ref kv 37)) (yn1 (f64-vec-ref kv 38))
-                  (yn2 (f64-vec-ref kv 39)) (yn3 (f64-vec-ref kv 40)))
-              (emit-dense4 pb ti-start (fx+ ti 1) tc tn h yold q0 q1 q2 q3 kv
-                (write-row4 out ti yn0 yn1 yn2 yn3)))
-            (let* ((x (f64/ (f64- tv tc) h)) (x2 (f64* x x)) (x3 (f64* x2 x)) (x4 (f64* x3 x))
-                   (acc (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x)))))
-                   (row (f64-vec-axpy h acc yold))
-                   (r0 (f64-vec-ref row 0)) (r1 (f64-vec-ref row 1))
-                   (r2 (f64-vec-ref row 2)) (r3 (f64-vec-ref row 3)))
-              (if (not (rk-fin4 r0 r1 r2 r3))
-                (f64-vec-set out (fx* 4 ti-start) (f64/ 0.0 0.0))
-                (emit-dense4 pb ti-start (fx+ ti 1) tc tn h yold q0 q1 q2 q3 kv
-                  (write-row4 out ti r0 r1 r2 r3)))))))))
-
-  ;; Cold dense-output helper reading y and k0..k6 directly out of kv[0..31], returning updated out.
-  (def- emit-step4-kv ((pb SeirsPb) (ti i64) (tc f64) (tn f64) (h f64)
-                       (kv &f64-vec) (out !f64-vec)) -> !f64-vec
-    (let* ((yold (kv-slice4 kv 0)) (k0 (kv-slice4 kv 4)) (k2 (kv-slice4 kv 12))
-           (k3 (kv-slice4 kv 16)) (k4 (kv-slice4 kv 20)) (k5 (kv-slice4 kv 24)) (k6 (kv-slice4 kv 28))
-           (q0 (f64-vec-axpy 1.0 k0 (f64-vec-make 4 0.0)))
-           (q1 (f64-vec-axpy (f64/ 40617522.0 29380423.0) k6
-                 (f64-vec-axpy (f64/ -282668133.0 205662961.0) k5
-                   (f64-vec-axpy (f64/ 127303824393.0 49829197408.0) k4
-                     (f64-vec-axpy (f64/ -1754552775.0 470086768.0) k3
-                       (f64-vec-axpy (f64/ 131558114200.0 32700410799.0) k2
-                         (f64-vec-axpy (f64/ -8048581381.0 2820520608.0) k0 (f64-vec-make 4 0.0))))))))
-           (q2 (f64-vec-axpy (f64/ -110615467.0 29380423.0) k6
-                 (f64-vec-axpy (f64/ 2019193451.0 616988883.0) k5
-                   (f64-vec-axpy (f64/ -318862633887.0 49829197408.0) k4
-                     (f64-vec-axpy (f64/ 14199869525.0 1410260304.0) k3
-                       (f64-vec-axpy (f64/ -68118460800.0 10900136933.0) k2
-                         (f64-vec-axpy (f64/ 8663915743.0 2820520608.0) k0 (f64-vec-make 4 0.0))))))))
-           (q3 (f64-vec-axpy (f64/ 69997945.0 29380423.0) k6
-                 (f64-vec-axpy (f64/ -1453857185.0 822651844.0) k5
-                   (f64-vec-axpy (f64/ 701980252875.0 199316789632.0) k4
-                     (f64-vec-axpy (f64/ -10690763975.0 1880347072.0) k3
-                       (f64-vec-axpy (f64/ 87487479700.0 32700410799.0) k2
-                         (f64-vec-axpy (f64/ -12715105075.0 11282082432.0) k0 (f64-vec-make 4 0.0)))))))))
-      (emit-dense4 pb ti ti tc tn h yold q0 q1 q2 q3 kv out)))
-
-  ;; Dedicated latent=true RK45 loop with kv at PARAM 0 (unlocks PWF twin -> zero rt_fbip_f64_vec_set / wr_slow on all 36 stores!).
-  (def- seirs-rk-lat ((kv !f64-vec) (pb SeirsPb) (tc f64) (h0 f64) (rej bool)
-                      (out !f64-vec) (ti i64) (nstep i64)) -> (r/Result f64-vec str)
-    (let* ((cfg (at pb 0)) (te-len (at pb 3)) (t1 (f64-vec-ref cfg 0))
-           (mins (rk-min-step tc)) (habs (if (and (not rej) (f64< h0 mins)) mins h0)))
-      (cond
-        ((not (f64< (f64- tc t1) 0.0))
-         (if (fx= ti te-len) (simplex-rows-in out 0 (fx* 4 te-len)) (r/Err "epi: integrator did not finish")))
-        ((fx>= nstep (at pb 4)) (r/Err "epi: integrator did not finish"))
-        ((not (and (f64= h0 h0) (f64= habs habs))) (r/Err "epi: integrator did not finish"))
-        ((f64< habs mins) (r/Err "epi: integrator did not finish"))
-        (t
-         (let* ((te (at pb 2))
-                (tn0 (f64+ tc habs)) (tn (if (f64> (f64- tn0 t1) 0.0) t1 tn0))
-                (h (f64- tn tc)) (ah (if (f64< h 0.0) (f64- 0.0 h) h))
-                ((kv6 !f64-vec) (step-k6-lat (step-k5-lat (step-k4-lat (step-k3-lat (step-k2-lat (step-k1-lat kv h) h) h) h) h) h))
-                (err (step-err kv6 h)))
-           (if (f64< err 1.0)
-             (let ((hnext (f64* ah (rk-accept-fac err rej))))
-               (cond
-                 ((or (fx>= ti te-len) (f64> (f64-vec-ref te ti) tn))
-                  (seirs-rk-lat (kv-advance kv6) pb tn hnext nil out ti (fx+ nstep 1)))
-                 ((f64= (f64-vec-ref te ti) tn)
-                  (let ((ti1 (count-eq4 te te-len ti tn))
-                        (yn0 (f64-vec-ref kv6 37)) (yn1 (f64-vec-ref kv6 38))
-                        (yn2 (f64-vec-ref kv6 39)) (yn3 (f64-vec-ref kv6 40)))
-                    (seirs-rk-lat (kv-advance kv6) pb tn hnext nil
-                      (emit-end4 te te-len ti tn yn0 yn1 yn2 yn3 out) ti1 (fx+ nstep 1))))
-                 (t
-                  (let (((out1 !f64-vec) (emit-step4-kv pb ti tc tn h kv6 out)))
-                    (if (not (epi-finite? (f64-vec-ref out1 (fx* 4 ti))))
-                      (seirs-rk-lat kv6 pb tc (f64* ah 0.2) t out1 ti (fx+ nstep 1))
-                      (seirs-rk-lat (kv-advance kv6) pb tn hnext nil out1 (count-le4 te te-len ti tn) (fx+ nstep 1)))))))
-             (seirs-rk-lat kv6 pb tc (f64* ah (rk-reject-fac err)) t out ti (fx+ nstep 1))))))))
-
-  ;; Dedicated latent=false (SIR) RK45 loop with kv at PARAM 0 (unlocks PWF twin!).
-  (def- seirs-rk-sir ((kv !f64-vec) (pb SeirsPb) (tc f64) (h0 f64) (rej bool)
-                      (out !f64-vec) (ti i64) (nstep i64)) -> (r/Result f64-vec str)
-    (let* ((cfg (at pb 0)) (te-len (at pb 3)) (t1 (f64-vec-ref cfg 0))
-           (mins (rk-min-step tc)) (habs (if (and (not rej) (f64< h0 mins)) mins h0)))
-      (cond
-        ((not (f64< (f64- tc t1) 0.0))
-         (if (fx= ti te-len) (simplex-rows-in out 0 (fx* 4 te-len)) (r/Err "epi: integrator did not finish")))
-        ((fx>= nstep (at pb 4)) (r/Err "epi: integrator did not finish"))
-        ((not (and (f64= h0 h0) (f64= habs habs))) (r/Err "epi: integrator did not finish"))
-        ((f64< habs mins) (r/Err "epi: integrator did not finish"))
-        (t
-         (let* ((te (at pb 2))
-                (tn0 (f64+ tc habs)) (tn (if (f64> (f64- tn0 t1) 0.0) t1 tn0))
-                (h (f64- tn tc)) (ah (if (f64< h 0.0) (f64- 0.0 h) h))
-                ((kv6 !f64-vec) (step-k6 (step-k5-gen (step-k4-gen (step-k3-gen (step-k2-gen (step-k1-gen kv h nil) h nil) h nil) h nil) h nil) h nil))
-                (err (step-err kv6 h)))
-           (if (f64< err 1.0)
-             (let ((hnext (f64* ah (rk-accept-fac err rej))))
-               (cond
-                 ((or (fx>= ti te-len) (f64> (f64-vec-ref te ti) tn))
-                  (seirs-rk-sir (kv-advance kv6) pb tn hnext nil out ti (fx+ nstep 1)))
-                 ((f64= (f64-vec-ref te ti) tn)
-                  (let ((ti1 (count-eq4 te te-len ti tn))
-                        (yn0 (f64-vec-ref kv6 37)) (yn1 (f64-vec-ref kv6 38))
-                        (yn2 (f64-vec-ref kv6 39)) (yn3 (f64-vec-ref kv6 40)))
-                    (seirs-rk-sir (kv-advance kv6) pb tn hnext nil
-                      (emit-end4 te te-len ti tn yn0 yn1 yn2 yn3 out) ti1 (fx+ nstep 1))))
-                 (t
-                  (let (((out1 !f64-vec) (emit-step4-kv pb ti tc tn h kv6 out)))
-                    (if (not (epi-finite? (f64-vec-ref out1 (fx* 4 ti))))
-                      (seirs-rk-sir kv6 pb tc (f64* ah 0.2) t out1 ti (fx+ nstep 1))
-                      (seirs-rk-sir (kv-advance kv6) pb tn hnext nil out1 (count-le4 te te-len ti tn) (fx+ nstep 1)))))))
-             (seirs-rk-sir kv6 pb tc (f64* ah (rk-reject-fac err)) t out ti (fx+ nstep 1))))))))
 
   ;; Counts leading t-eval lanes equal to 0.0.
   (def- count-zero4 ((te f64-vec) (te-len i64) (ti i64)) -> i64
@@ -640,51 +200,169 @@
                 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out p (f64/ a mass)) p1 (f64/ b mass))
                   p2 (f64/ c mass)) p3 (f64/ d mass)) (fx+ p 4) n)))))))
 
-  ;; Validates initial simplex coordinates and runs specialized zero-alloc 4D SEIRS RK45 integration.
+  ;; Cauchy product sum_{j=0..k} S[j] * I[k - j] from packed 68-lane Taylor buffer tb (S:0..16, E:17..33, I:34..50, R:51..67).
+  (def- tay-cauchy ((tb &f64-vec) (k i64) (j i64) (acc f64)) -> f64
+    (if (fx> j k) acc
+      (tay-cauchy tb k (fx+ j 1) (f64+ acc (f64* (f64-vec-ref tb j) (f64-vec-ref tb (fx+ 34 (fx- k j))))))))
+
+  ;; Fills exact order-16 Taylor coefficients for polynomial SEIRS/SIR dynamics in place in tb[0..67].
+  (def- tay-coeffs ((tb !f64-vec) (k i64) (beta f64) (sigma f64) (gamma f64) (omega f64) (latent bool)) -> !f64-vec
+    (if (fx>= k 16) tb
+      (let* ((q (tay-cauchy tb k 0 0.0))
+             (inf (f64* beta q))
+             (adv (if latent (f64* sigma (f64-vec-ref tb (fx+ 17 k))) inf))
+             (rec (f64* gamma (f64-vec-ref tb (fx+ 34 k))))
+             (wan (f64* omega (f64-vec-ref tb (fx+ 51 k))))
+             (inv (f64/ 1.0 (f64 (fx+ k 1))))
+             (k1 (fx+ k 1)))
+        (tay-coeffs
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set tb k1 (f64* (f64- wan inf) inv))
+            (fx+ 17 k1) (f64* (f64- inf adv) inv)) (fx+ 34 k1) (f64* (f64- adv rec) inv))
+            (fx+ 51 k1) (f64* (f64- rec wan) inv))
+          k1 beta sigma gamma omega latent))))
+
+  ;; Evaluates degree-16 Taylor polynomial at step dt for one compartment starting at offset off in tb.
+  (def- tay-eval1 ((tb &f64-vec) (off i64) (k i64) (dt f64) (acc f64)) -> f64
+    (if (fx< k 0) acc (tay-eval1 tb off (fx- k 1) dt (f64+ (f64* acc dt) (f64-vec-ref tb (fx+ off k))))))
+
+  ;; Shrinks trial step h until order-15 remainder n1 * h^15 <= 0.1 (usually 0 iterations).
+  (def- tay-fit-n1 ((n1 f64) (h f64) (it i64)) -> f64
+    (let* ((h2 (f64* h h)) (h4 (f64* h2 h2)) (h8 (f64* h4 h4)) (h15 (f64* (f64* h h2) (f64* h4 h8))))
+      (if (or (fx<= it 0) (not (f64> (f64* n1 h15) 0.1))) h (tay-fit-n1 n1 (f64* h 0.75) (fx- it 1)))))
+
+  ;; Pow-free Jorba-Zou step selector for order-16 Taylor capped by h * L <= 0.75 (safe even on tiny compartments).
+  (def- tay-step-h ((tb &f64-vec) (atol f64) (rem f64)
+                    (beta f64) (sigma f64) (gamma f64) (omega f64)) -> f64
+    (let* ((s0 (oc/absf (f64-vec-ref tb 0))) (e0 (oc/absf (f64-vec-ref tb 17)))
+           (i0 (oc/absf (f64-vec-ref tb 34))) (r0 (oc/absf (f64-vec-ref tb 51)))
+           (sc0 (f64+ atol (f64* 4e-14 s0))) (sc1 (f64+ atol (f64* 4e-14 e0)))
+           (sc2 (f64+ atol (f64* 4e-14 i0))) (sc3 (f64+ atol (f64* 4e-14 r0)))
+           (n1 (oc/maxf (oc/maxf (f64/ (oc/absf (f64-vec-ref tb 15)) sc0) (f64/ (oc/absf (f64-vec-ref tb 32)) sc1))
+                        (oc/maxf (f64/ (oc/absf (f64-vec-ref tb 49)) sc2) (f64/ (oc/absf (f64-vec-ref tb 66)) sc3))))
+           (n2 (oc/maxf (oc/maxf (f64/ (oc/absf (f64-vec-ref tb 16)) sc0) (f64/ (oc/absf (f64-vec-ref tb 33)) sc1))
+                        (oc/maxf (f64/ (oc/absf (f64-vec-ref tb 50)) sc2) (f64/ (oc/absf (f64-vec-ref tb 67)) sc3))))
+           (lip (f64+ (f64* beta (f64+ s0 i0)) (f64+ sigma (f64+ gamma omega))))
+           (hcap (if (f64> lip 0.0) (let ((hl (f64/ 0.75 lip))) (if (f64< hl rem) hl rem)) rem)))
+      (if (not (and (fin? n1) (fin? n2) (fin? hcap))) -1.0
+        (let* ((h2 (if (f64> n2 0.0) (f64sqrt (f64sqrt (f64sqrt (f64sqrt (f64/ 0.05 n2))))) hcap))
+               (h0 (if (f64< h2 hcap) h2 hcap)))
+          (if (f64> n1 0.0) (tay-fit-n1 n1 h0 8) h0)))))
+
+  ;; Embedded order-15/16 remainder check verifying per-compartment truncation error <= atol + 4e-14*max(|y0|, |y1|).
+  (def- tay-err-ok? ((tb &f64-vec) (hd f64) (atol f64) (vs f64) (ve f64) (vi f64) (vr f64)) -> bool
+    (let* ((h2 (f64* hd hd)) (h4 (f64* h2 h2)) (h8 (f64* h4 h4))
+           (h15 (f64* (f64* hd h2) (f64* h4 h8))) (h16 (f64* h15 hd))
+           (e0 (f64+ (f64* (oc/absf (f64-vec-ref tb 15)) h15) (f64* (oc/absf (f64-vec-ref tb 16)) h16)))
+           (e1 (f64+ (f64* (oc/absf (f64-vec-ref tb 32)) h15) (f64* (oc/absf (f64-vec-ref tb 33)) h16)))
+           (e2 (f64+ (f64* (oc/absf (f64-vec-ref tb 49)) h15) (f64* (oc/absf (f64-vec-ref tb 50)) h16)))
+           (e3 (f64+ (f64* (oc/absf (f64-vec-ref tb 66)) h15) (f64* (oc/absf (f64-vec-ref tb 67)) h16)))
+           (t0 (f64+ atol (f64* 4e-14 (oc/maxf (oc/absf (f64-vec-ref tb 0)) (oc/absf vs)))))
+           (t1 (f64+ atol (f64* 4e-14 (oc/maxf (oc/absf (f64-vec-ref tb 17)) (oc/absf ve)))))
+           (t2 (f64+ atol (f64* 4e-14 (oc/maxf (oc/absf (f64-vec-ref tb 34)) (oc/absf vi)))))
+           (t3 (f64+ atol (f64* 4e-14 (oc/maxf (oc/absf (f64-vec-ref tb 51)) (oc/absf vr))))))
+      (and (not (f64> e0 t0)) (not (f64> e1 t1)) (not (f64> e2 t2)) (not (f64> e3 t3)))))
+
+  ;; Emits all sorted t-eval entries in (tc, tn] using exact degree-16 Taylor dense output directly into out.
+  (def- tay-emit ((tb &f64-vec) (te &f64-vec) (te-len i64) (ti i64) (tc f64) (tn f64) (out !f64-vec)) -> !f64-vec
+    (if (or (fx>= ti te-len) (f64> (f64-vec-ref te ti) tn)) out
+      (let* ((dt (f64- (f64-vec-ref te ti) tc))
+             (s (tay-eval1 tb 0 15 dt (f64-vec-ref tb 16)))
+             (e (tay-eval1 tb 17 15 dt (f64-vec-ref tb 33)))
+             (i (tay-eval1 tb 34 15 dt (f64-vec-ref tb 50)))
+             (z (tay-eval1 tb 51 15 dt (f64-vec-ref tb 67))))
+        (tay-emit tb te te-len (fx+ ti 1) tc tn (write-row4 out ti s e i z)))))
+
+  ;; Strictly self-tail-recursive adaptive order-16 Taylor integrator for polynomial SEIRS/SIR (O(1) stack on Wasm32).
+  ;; h-try <= 0.0 computes fresh Taylor coefficients and step size; h-try > 0.0 retries rejected step with halved h.
+  (def- tay-seirs-loop ((tb !f64-vec) (te f64-vec) (te-len i64) (end f64)
+                        (beta f64) (sigma f64) (gamma f64) (omega f64) (latent bool) (atol f64)
+                        (tc f64) (h-try f64) (ti i64) (out !f64-vec) (nstep i64) (attempts i64)) -> (r/Result f64-vec str)
+    (cond
+      ((not (f64< tc end))
+       (if (fx= ti te-len) (simplex-rows-in out 0 (fx* 4 te-len)) (r/Err "epi: integrator did not finish")))
+      ((fx>= nstep attempts) (r/Err "epi: integrator did not finish"))
+      (t
+       (let* ((fresh (not (f64> h-try 0.0)))
+              ((tb1 !f64-vec) (if fresh (tay-coeffs tb 0 beta sigma gamma omega latent) tb))
+              (rem (f64- end tc))
+              (mins (rk-min-step tc))
+              (h
+                (cond
+                  (fresh
+                   (let ((h0 (tay-step-h tb1 atol rem beta sigma gamma omega)))
+                     (if (and (fin? h0) (f64> h0 0.0)) (if (f64< h0 mins) mins h0) -1.0)))
+                  ((and (fin? h-try) (f64> h-try mins)) h-try)
+                  (t -1.0))))
+         (if (not (and (fin? h) (f64> h 0.0)))
+           (r/Err "epi: integrator did not finish")
+           (let* ((tn0 (f64+ tc h)) (tn (if (not (f64< tn0 end)) end tn0)) (hd (f64- tn tc))
+                  (vs (tay-eval1 tb1 0 15 hd (f64-vec-ref tb1 16)))
+                  (ve (tay-eval1 tb1 17 15 hd (f64-vec-ref tb1 33)))
+                  (vi (tay-eval1 tb1 34 15 hd (f64-vec-ref tb1 50)))
+                  (vr (tay-eval1 tb1 51 15 hd (f64-vec-ref tb1 67)))
+                  (mass (f64+ (f64+ vs ve) (f64+ vi vr))))
+             (if (and (rk-fin4 vs ve vi vr) (unit-lane? vs) (unit-lane? ve) (unit-lane? vi) (unit-lane? vr)
+                      (f64< (oc/absf (f64- mass 1.0)) 2e-14)
+                      (tay-err-ok? tb1 hd atol vs ve vi vr))
+               (let* ((hit (and (fx< ti te-len) (not (f64> (f64-vec-ref te ti) tn))))
+                      ((o1 !f64-vec) (if hit
+                                       (if (f64= (f64-vec-ref te ti) tn)
+                                         (emit-end4 te te-len ti tn vs ve vi vr out)
+                                         (tay-emit tb1 te te-len ti tc tn out))
+                                       out))
+                      (ti1 (if hit (count-le4 te te-len ti tn) ti))
+                      ((tb2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set tb1 0 vs) 17 ve) 34 vi) 51 vr)))
+                 (tay-seirs-loop tb2 te te-len end beta sigma gamma omega latent atol tn 0.0 ti1 o1 (fx+ nstep 1) attempts))
+               (tay-seirs-loop tb1 te te-len end beta sigma gamma omega latent atol tc (f64* h 0.5) ti out (fx+ nstep 1) attempts))))))))
+
+  ;; Copies an immutable trajectory vector into a fresh unique buffer for simplex normalization on RK45 fallback.
+  (def- copy-rows ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-rows src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Validates initial simplex coordinates and runs adaptive order-16 Taylor SEIRS/SIR (falling back to RK45 for tiny < 1e-250 or stiff inputs).
   (def- solve-flow ((beta f64) (sigma f64) (gamma f64) (omega f64) (latent bool)
                     (initial f64-vec) (times f64-vec) (budget (vec i64))) -> (r/Result f64-vec str)
     (if (not (and (epi-nonnegative? beta) (epi-nonnegative? sigma) (epi-nonnegative? gamma)
                   (epi-nonnegative? omega) (fx= (f64-vec-len initial) 4) (epi-scan-nonnegative? initial)))
       (r/Err "epi: invalid rates or initial state")
-      (let* ((s (f64-vec-ref initial 0)) (e (f64-vec-ref initial 1)) (i (f64-vec-ref initial 2))
-             (z (f64-vec-ref initial 3)) (sum (f64+ (f64+ s e) (f64+ i z))))
+      (let* ((s (f64-vec-ref initial 0))
+             (e (f64-vec-ref initial 1))
+             (i (f64-vec-ref initial 2))
+             (z (f64-vec-ref initial 3))
+             (sum (f64+ (f64+ s e) (f64+ i z))))
         (if (or (and (not latent) (not (f64= e 0.0))) (not (f64< (oc/absf (f64- sum 1.0)) 2e-15)))
           (r/Err "epi: initial state must be a unit simplex row")
           (let ((n (f64-vec-len times)))
-            (if (or (fx< n 1) (fx> 4 (at budget 1))) (r/Err "epi: invalid trajectory shape")
-              (let* ((cap (at budget 2)) (per-step (fx/ (at budget 3) 4))
+            (if (or (fx< n 1) (fx> 4 (at budget 1)))
+              (r/Err "epi: invalid trajectory shape")
+              (let* ((cap (at budget 2))
+                     (per-step (fx/ (at budget 3) 4))
                      (attempts (if (fx< cap per-step) cap per-step))
                      (end (f64-vec-ref times (fx- n 1))))
                 (if (or (fx> n (fx/ (at budget 0) 4)) (fx> n per-step) (fx< attempts 1) (f64< end 0.0))
                   (r/Err "epi: trajectory exceeds limits")
-                  (let* ((scaled (f64* 4e-14 (min-pos-lane initial 0 4 1.0)))
+                  (let* ((min-pos (min-pos-lane initial 0 4 1.0))
+                         (scaled (f64* 4e-14 min-pos))
                          (atol (if (f64< scaled 2e-16) (oc/maxf scaled 1e-308) 2e-16))
-                         (opts (oc/ode-opts-full 4e-14 atol attempts (oc/inf-f64) 0.0 0.0)))
-                    (let-result ((_d (oc/check-opts opts 0.0 end initial (oc/ode-max-dim)))
-                                 (_t (oc/check-teval times 0.0 end 4)))
-                      (let* ((f0 (seirs-flow initial beta sigma gamma omega latent))
-                             (k00 (f64-vec-ref f0 0)) (k01 (f64-vec-ref f0 1))
-                             (k02 (f64-vec-ref f0 2)) (k03 (f64-vec-ref f0 3)))
-                        (if (not (rk-fin4 k00 k01 k02 k03)) (r/Err "epi: integrator did not finish")
-                          (let* ((rhs (lambda ((_t f64) (y f64-vec)) (seirs-flow y beta sigma gamma omega latent)))
-                                 (hs (if (f64= 0.0 end) (cons (r/Some 0.0) 0)
-                                       (oc/select-initial-step rhs 0.0 initial end (oc/inf-f64) f0 1.0 4.0 4e-14 atol))))
-                            (match (car hs)
-                              ((r/None) (r/Err "epi: integrator did not finish"))
-                              ((r/Some h0)
-                               (let* ((ti0 (count-zero4 times n 0))
-                                      ((out0 !f64-vec) (fill-zero4 0 ti0 s e i z (f64-vec-make (fx* 4 n) 0.0)))
-                                      (cfg (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                             (f64-vec-make 6 end) 1 atol) 2 beta) 3 sigma) 4 gamma) 5 omega))
-                                      (pb (vec cfg latent times n attempts))
-                                      ((kv !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 41 s) 1 e) 2 i) 3 z)
-                                          4 k00) 5 k01) 6 k02) 7 k03)
-                                        32 beta) 33 sigma) 34 gamma) 35 omega) 36 atol)))
-                                 (if latent
-                                   (seirs-rk-lat kv pb 0.0 (f64+ h0 0.0) nil out0 ti0 0)
-                                   (seirs-rk-sir kv pb 0.0 (f64+ h0 0.0) nil out0 ti0 0))))))))))))))))))
+                         (run-rk45 (lambda ()
+                                     (let-result ((rows (ode-rows (lambda ((_t f64) (y f64-vec)) -> f64-vec
+                                                                    (seirs-flow y beta sigma gamma omega latent))
+                                                          initial times budget atol)))
+                                       (let ((m (f64-vec-len rows)))
+                                         (simplex-rows-in (copy-rows rows (f64-vec-make m 0.0) 0 m) 0 m)))))
+                         (l0 (f64+ (f64+ (f64* beta (f64+ s i)) sigma) (f64+ gamma omega))))
+                    (if (or (f64< min-pos 1e-250) (f64> (f64* end l0) (f64* 0.75 (f64 attempts))))
+                      (run-rk45)
+                      (let ((opts (oc/ode-opts-full 4e-14 atol attempts (oc/inf-f64) 0.0 0.0)))
+                        (let-result ((_d (oc/check-opts opts 0.0 end initial (oc/ode-max-dim)))
+                                     (_t (oc/check-teval times 0.0 end 4)))
+                          (let* ((ti0 (count-zero4 times n 0))
+                                 ((tb0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 68 0.0)
+                                                   0 s) 17 e) 34 i) 51 z)))
+                            (match (tay-seirs-loop tb0 times n end beta sigma gamma omega latent atol 0.0 0.0 ti0
+                                     (fill-zero4 0 ti0 s e i z (f64-vec-make (fx* 4 n) 0.0)) 0 attempts)
+                              ((r/Ok out) (r/Ok out))
+                              ((r/Err _) (run-rk45))))))))))))))))
 
   ;; Output is row-major [S, 0, I, R], at sorted times measured from the initial state at zero.
   (def (epi-sir-solve a) ((beta f64) (gamma f64) (y f64-vec) (times f64-vec) (limits a)) -> (r/Result f64-vec str)
