@@ -10,7 +10,7 @@
   (export manifold-affinity manifold-laplacian-eigenmaps manifold-spectral-cluster
     manifold-lle manifold-ari manifold-trustworthiness)
 
-  ;; Applies the radial Gaussian kernel without squaring a potentially extreme bandwidth.
+  ;; Applies the exact radial Gaussian kernel with zero diagonal.
   (def- rbf ((sq f64-vec) (n i64) (sigma f64) (p i64) (out !f64-vec)) -> f64-vec
     (if (fx= p (len sq)) out
       (let* ((z (f64/ (f64sqrt (f64-vec-ref sq p)) sigma))
@@ -62,26 +62,33 @@
                       (and (not (f64< v 0.0)) (f64= v (f64-vec-ref w (fx+ (fx* j n) i)))))
                     (valid-affinity? w n i (fx+ j 1)))))))
 
-  ;; Sums the row using a shared scale so degree arithmetic cannot overflow.
-  (def- degree ((w f64-vec) (scale f64) (j i64) (end i64) (s f64)) -> f64
+  ;; Sums the row using a shared scale so degree arithmetic cannot overflow (multiplies by 1/scale when normal).
+  (def- degree ((w f64-vec) (scale f64) (inv-s f64) (j i64) (end i64) (s f64)) -> f64
     (if (fx= j end) s
-      (degree w scale (fx+ j 1) end (f64+ s (f64/ (f64-vec-ref w j) scale)))))
+      (let ((v (f64-vec-ref w j)))
+        (degree w scale inv-s (fx+ j 1) end (f64+ s (if (f64> inv-s 0.0) (f64* v inv-s) (f64/ v scale)))))))
 
   ;; Returns inverse square roots of scaled degrees, rejecting isolated samples.
   (def- inverse-degrees ((w f64-vec) (scale f64) (n i64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx= i n) (r/Ok out)
-      (let ((d (degree w scale (fx* i n) (fx* (fx+ i 1) n) 0.0)))
+      (let* ((inv-s (if (and (f64> scale 1.0e-150) (f64< scale 1.0e150)) (f64/ 1.0 scale) 0.0))
+             (d (degree w scale inv-s (fx* i n) (fx* (fx+ i 1) n) 0.0)))
         (if (f64> d 0.0) (inverse-degrees w scale n (fx+ i 1) (f64-vec-set out i (f64/ 1.0 (f64sqrt d))))
           (r/Err "manifold: isolated affinity vertex")))))
 
-  ;; Writes L_sym = I - D^(-1/2) W D^(-1/2), maintaining exact symmetry.
-  (def- laplacian ((w f64-vec) (inv f64-vec) (scale f64) (n i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+  ;; Writes L_sym = I - D^(-1/2) W D^(-1/2), maintaining exact symmetry (uses inv-scale when normal, zero divsd).
+  (def- laplacian ((w f64-vec) (inv f64-vec) (scale f64) (inv-s f64) (n i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
     (cond ((fx= i n) out)
-          ((fx= j n) (laplacian w inv scale n (fx+ i 1) (fx+ i 2) out))
+          ((fx= j n) (laplacian w inv scale inv-s n (fx+ i 1) (fx+ i 2) out))
           (t (let* ((p (fx+ (fx* i n) j)) (q (fx+ (fx* j n) i))
-                    (v (f64* (f64* (f64/ (f64-vec-ref w p) scale) (f64-vec-ref inv i))
-                              (f64-vec-ref inv j))))
-               (laplacian w inv scale n i (fx+ j 1) (f64-vec-set (f64-vec-set out p (f64- 0.0 v)) q (f64- 0.0 v)))))))
+                    (wp (f64-vec-ref w p))
+                    (ws (if (f64> inv-s 0.0) (f64* wp inv-s) (f64/ wp scale)))
+                    (v (f64* (f64* ws (f64-vec-ref inv i)) (f64-vec-ref inv j))))
+               (laplacian w inv scale inv-s n i (fx+ j 1) (f64-vec-set (f64-vec-set out p (f64- 0.0 v)) q (f64- 0.0 v)))))))
+
+  ;; Copies n2 lanes from src to dst in 8-wide %zmm (avoids rebuilding normalized Laplacian twice).
+  (def- copy-mat ((src &f64-vec) (p i64) (n2 i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= p n2) dst (copy-mat src (fx+ p 1) n2 (f64-vec-set dst p (f64-vec-ref src p)))))
 
   ;; Allocates a separate diagonal and leaves structural zero off-diagonals untouched.
   (def- identity ((n i64) (i i64) (out !f64-vec)) -> !f64-vec
@@ -473,10 +480,12 @@
           (match (inverse-degrees w s n 0 (f64-vec-make n 0.0))
             ((r/Err e) (r/Err e))
             ((r/Ok inv)
-             (let (((lap !f64-vec) (laplacian w inv s n 0 1 (identity n 0 (f64-vec-make (fx* n n) 0.0)))))
+             (let* ((inv-s (if (and (f64> s 1.0e-150) (f64< s 1.0e150)) (f64/ 1.0 s) 0.0))
+                    (n2 (fx* n n))
+                    ((lap !f64-vec) (laplacian w inv s inv-s n 0 1 (identity n 0 (f64-vec-make n2 0.0)))))
                (if (not (and partial (fx>= n 6))) (bottom lap n skip d)
-                 (let* (((a !f64-vec) (tridiag 0 n lap (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
-                        ((l2 !f64-vec) (laplacian w inv s n 0 1 (identity n 0 (f64-vec-make (fx* n n) 0.0)))))
+                 (let* (((l2 !f64-vec) (copy-mat lap 0 n2 (f64-vec-make n2 0.0)))
+                        ((a !f64-vec) (tridiag 0 n lap (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
                    (bind ((dd f64-vec) (ee2 f64-vec)) (extract-tri a n 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0))
                      (if (not (partial-ok? a dd ee2 n d)) (bottom l2 n skip d)
                        (match (lowest a dd ee2 n d)
@@ -658,5 +667,4 @@
          ((r/Ok ny)
           (let* ((rank (ranks nx n (fx- n 1) 0 (i32-vec-make (fx* n n) 0)))
                  (p (rank-penalty ny rank n k 0 0)) (base (fx* (fx* n k) (fx- (fx- (fx* 2 n) (fx* 3 k)) 1))))
-            (r/Ok (f64- 1.0 (f64/ (f64 (fx* p 2)) (f64 base))))))))))
-)
+            (r/Ok (f64- 1.0 (f64/ (f64 (fx* p 2)) (f64 base)))))))))))
