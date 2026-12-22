@@ -58,8 +58,8 @@
   (def- cabi-valid-op-map () -> any
     (let ((ops '("mov" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "abs" "neg"
                  "and" "or" "xor" "not" "shl" "shr" "setp" "selp" "cvt" "cvta" "prmt" "dp4a"
-                 "popc" "clz" "testp" "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
-                 "ld" "st" "ldmatrix" "mma" "cp" "shfl" "vote" "redux" "red" "atom"
+                 "popc" "clz" "brev" "testp" "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
+                 "ld" "st" "ldmatrix" "mma" "cp" "shfl" "vote" "redux" "match" "red" "atom"
                  "bar" "membar" "fence" "mbarrier" "elect" "tcgen05" "bra" "ret" "trap" "exit")))
       (build-op-map ops (map))))
 

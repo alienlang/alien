@@ -80,7 +80,7 @@
   (def- ptx-roots () -> (list str)
     '("ld" "ldu" "st" "mov" "cvt" "cvta" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl"
       "shr" "setp" "selp" "set" "bra" "ret" "exit" "bar" "barrier" "cp" "mma" "ldmatrix" "stmatrix" "wgmma" "tcgen05" "fence" "membar"
-      "mbarrier" "atom" "red" "shfl" "vote" "redux" "activemask" "elect" "mapa" "setmaxnreg" "nanosleep" "rcp" "sqrt" "rsqrt" "ex2"
+      "mbarrier" "atom" "red" "shfl" "vote" "redux" "match" "activemask" "elect" "mapa" "setmaxnreg" "nanosleep" "rcp" "sqrt" "rsqrt" "ex2"
       "lg2" "sin" "cos" "tanh" "prmt" "dp4a" "bfe" "bfi" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap"))
   ;; Exact allowlist of PTX opcode modifiers (TMA-only and tcgen05-only tokens are handled by dedicated validators).
   (def ptx-mod-list () -> (list str)
@@ -170,7 +170,7 @@
       ((equal root "set") '(2 2 0 0 0 0 0 0 1))
       ((str-in-p root '("mma" "wgmma")) '(0 4 0 0 0 0 0 0 0))
       ((str-in-p root '("ldmatrix" "stmatrix" "cvta")) '(1 1 1 0 0 0 0 0 0))
-      ((str-in-p root '("shfl" "vote" "redux")) '(1 1 0 0 0 0 0 0 0))
+      ((str-in-p root '("shfl" "vote" "redux" "match")) '(1 1 0 0 0 0 0 0 0))
       ((str-in-p root '("bar" "barrier" "mbarrier" "elect" "activemask" "nanosleep" "mapa" "setmaxnreg")) '(0 1 1 1 1 0 0 0 0))
       (t '(1 1 0 0 0 1 0 0 0))))
   ;; Returns t iff cache operator m is legal for memory root (ld vs st vs cp).
@@ -540,7 +540,7 @@
       ((str-in-p root '("ld" "ldu" "st" "mov" "cvt" "cvta" "ldmatrix" "stmatrix" "red"
                         "neg" "abs" "not" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "popc" "clz" "brev" "testp" "mapa")) 2)
       ((str-in-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
-                        "copysign" "setp" "set" "atom" "vote" "redux")) 3)
+                        "copysign" "setp" "set" "atom" "vote" "redux" "match")) 3)
       ((str-in-p root '("mad" "fma" "selp" "prmt" "dp4a" "bfe" "lop3" "mma")) 4)
       ((equal root "shfl") (if (str-in-p "sync" mods) 5 4))
       ((equal root "bfi") 5) (t 1)))

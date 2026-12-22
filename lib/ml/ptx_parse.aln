@@ -392,6 +392,7 @@
       ((equal s "%nctaid.y") 'nctaid-y)
       ((equal s "%nctaid.z") 'nctaid-z)
       ((equal s "%laneid") 'laneid) ((equal s "%dynamic_smem_size") 'dynamic-smem-size)
+      ((equal s "%lanemask_lt") 'lanemask-lt) ((equal s "%globaltimer") 'globaltimer)
       ((equal s "%cluster_ctarank") 'cluster-ctarank)
       ((equal s "%cluster_nctarank") 'cluster-nctarank)
       (t nil)))
@@ -897,7 +898,7 @@
                            "tanh" "popc" "clz" "brev" "testp" "mapa"))
          2)
         ((str-mem-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
-                           "copysign" "setp" "set" "atom" "vote" "redux"))
+                           "copysign" "setp" "set" "atom" "vote" "redux" "match"))
          3)
         ((str-mem-p root '("mad" "fma" "selp" "prmt" "bfe" "lop3" "mma")) 4)
         ((equal root "shfl") (if (starts-with-p op "shfl.sync.") 5 4))
