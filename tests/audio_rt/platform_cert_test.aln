@@ -3,13 +3,16 @@
 ;;; Emits audited direct AArch64 NEON Mach-O objects (macOS 14, iOS 17, iOS 17 Simulator) and Android
 ;;; API-29 ELF64 objects for W1 (`adsp_w1_gain_mix`, `adsp_w1_biquad8`), W2 (`adsp_w2_svf16`), W3
 ;;; (`adsp_w3_synth64`), and W6 (`adsp_w6_comp_lim`), checks ELF64 `.note.GNU-stack` & `.rodata` alignment
-;;; with `readelf`, and (when host Apple Xcode or Android API-29 NDK toolchains are installed) links and
-;;; verifies `a64_mac_smoke.c` (macOS run + FP backtrace, iOS link, iOS Simulator link) and
-;;; `a64_android_smoke.c` (`-Wl,-z,max-page-size=16384`, 0 TEXTREL, non-exec GNU_STACK, 16 KiB PT_LOAD).
+;;; with `readelf`, builds and runs the portable `a64_android_smoke.c` harness on Linux hosts against the C11
+;;; kernels, and (when host Apple Xcode or Android API-29 NDK toolchains are installed) links and verifies
+;;; `a64_mac_smoke.c` (macOS run + FP backtrace, iOS link, iOS Simulator link) and `a64_android_smoke.c`
+;;; (`-Wl,-z,max-page-size=16384`, 0 TEXTREL, non-exec GNU_STACK, 16 KiB PT_LOAD). Every run's dumped
+;;; `TAG_k` block lines are compared 0-ULP in Pure Alien against the `audio_rt.sched` golden refs.
 ;;; Missing optional SDKs report explicit `[SKIP]` lines; prints `0` on pass.
 ;;; Optional CLI mode (when invoked directly via `alien-run` or `ALIEN_ADSP_CERT_BUNDLE=<dir>`):
 ;;; exports the audited objects, C11 fallbacks, headers, golden 512-frame `audio_rt.sched` refs, and
-;;; exact `adsp_w3_synth64_process` symbol size into `<dir>` for remote `[MAC]`/`[SIM]`/`[EMU]` runs.
+;;; exact `adsp_w3_synth64_process` symbol size into `<dir>` for remote `[MAC]`/`[SIM]`/`[EMU]` runs
+;;; (verify with `./a64_mac_smoke --w3-size N > out.txt && grep '^W' out.txt | diff - refs_fused.txt`).
 
 (import result :as res)
 (import sh :as sh)
@@ -95,6 +98,41 @@
                    (fmt-blocks-2 "W3_L" "W3_R" o3 0 "")
                    (fmt-blocks-2 "W6_L" "W6_R" o6 0 ""))))
     (progn (write-file path txt) 0)))
+
+;; Keep only `W*` block lines (`TAG_k <128 x f32 hex>`) in emission order.
+(def- block-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((s/starts-with (car ls) "W") (block-lines (cdr ls) (cons (s/trim (car ls)) acc)))
+    (t (block-lines (cdr ls) acc))))
+
+;; Return "" when `got` equals `want` line-for-line, else a description of the first mismatch.
+(def- first-block-diff ((got (list str)) (want (list str))) -> str
+  (cond
+    ((and (null got) (null want)) "")
+    ((null got) (cat "missing block " (car (s/split-ws (car want)))))
+    ((null want) (cat "unexpected block " (car (s/split-ws (car got)))))
+    ((equal (car got) (car want)) (first-block-diff (cdr got) (cdr want)))
+    (t (cat "0-ULP mismatch in block " (car (s/split-ws (car want)))))))
+
+;; Compare a smoke harness stdout against golden `refs` (28 blocks of 128 frames); "" on exact parity.
+(def- refs-parity ((out str) (refs str)) -> str
+  (let ((want (block-lines (s/split-lines refs) nil)))
+    (if (not (fx= (len want) 28))
+      (cat "golden refs hold " (str (len want)) " blocks (want 28)")
+      (first-block-diff (block-lines (s/split-lines out) nil) want))))
+
+;; Self-test `refs-parity`: exact copy passes; flipped word, dropped block, and empty refs fail.
+(def- refs-parity-selftest ((refs str)) -> i64 !io
+  (let* ((ls (s/split-lines refs))
+         (flip (s/join-nonempty (cons (cat (s/trim (car ls)) "0") (cdr ls)) "\n"))
+         (drop (s/join-nonempty (cdr ls) "\n")))
+    (if (and (equal (refs-parity (cat "[INFO] x\n" refs "[OK] y\n") refs) "")
+             (not (equal (refs-parity flip refs) ""))
+             (not (equal (refs-parity drop refs) ""))
+             (not (equal (refs-parity refs "") "")))
+      0
+      (progn (print-err "[FAIL] platform_cert_test refs-parity self-test") 1))))
 
 ;; Find byte size of exported symbol `sym` inside `A64Parts`.
 (def- find-sym-size ((syms (list oe/ObjSym)) (sym str)) -> i64
@@ -320,6 +358,52 @@
           (progn (print "[SKIP] platform_cert_test (Android readelf): readelf not found") 0))))
     (progn (print "[SKIP] platform_cert_test (Android NDK API-29 link/16 KiB check): aarch64-linux-android29-clang not found") 0)))
 
+;; Canonical Linux host Alien target for the portable smoke run, or "" on other hosts.
+(def- host-linux-target () -> str !exec
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          (t ""))))
+
+;; Compile one Typed Alien-S leaf module `src` for host target `tgt` into `out`; returns the exit code.
+(def- compile-host-leaf ((ab str) (root str) (tgt str) (src str) (out str)) -> i64 !exec
+  (at (sh/exec-cmd (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt
+                         "--file" (sh/path-join root src) "--out-obj" out) "") 0))
+
+;; Build + run `a64_android_smoke.c` on a Linux host over the emitted C11 kernels and host Typed Alien-S
+;; leaves (portable direct calls; native ABI/FPCR checks stay Android-only), then compare blocks 0-ULP against refs.
+(def- check-host-android-smoke ((root str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let ((tgt (host-linux-target)) (cc (find-tool "clang")))
+    (cond
+      ((equal tgt "") (progn (print "[SKIP] platform_cert_test (host a64_android_smoke run): non-Linux host") 0))
+      ((null cc) (progn (print "[SKIP] platform_cert_test (host a64_android_smoke run): clang not found") 0))
+      (t
+       (let* ((ab (sh/path-join root "build/alien"))
+              (nl (sh/path-join dir "adsp_native_leaf_s_host.o"))
+              (sl (sh/path-join dir "adsp_shim_leaf_s_host.o"))
+              (bin (sh/path-join dir "a64_android_smoke_host"))
+              (rl (fx+ (compile-host-leaf ab root tgt "lib/audio_rt/adsp_native_leaf_s.aln" nl)
+                       (compile-host-leaf ab root tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" sl)))
+              (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
+                                     (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
+                                     (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") nl sl
+                                     (sh/path-join dir "adsp_w1_gain_mix.c") (sh/path-join dir "adsp_w1_biquad8.c")
+                                     (sh/path-join dir "adsp_w2_svf16.c") (sh/path-join dir "adsp_w3_synth64.c")
+                                     (sh/path-join dir "adsp_w6_comp_lim.c") "-lm" "-o" bin) "")))
+         (cond
+           ((not (fx= rl 0)) (progn (print-err "[FAIL] host Typed Alien-S leaf compile for a64_android_smoke") 1))
+           ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] host a64_android_smoke build:\n" (at rb 2))) 1))
+           (t
+            (let* ((rr (sh/exec-cmd (list bin) ""))
+                   (par (refs-parity (at rr 1) (read-file (sh/path-join dir "refs_fused.txt")))))
+              (cond
+                ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] host a64_android_smoke run:\n" (at rr 1) (at rr 2))) 1))
+                ((not (equal par "")) (progn (print-err (cat "[FAIL] host a64_android_smoke: " par)) 1))
+                (t (progn (print "[OK] platform_cert_test (host a64_android_smoke: 28-block 0-ULP parity vs audio_rt.sched + AAudio core callback)") 0)))))))))))
+
 ;; Link iOS arm64 (iphoneos) Mach-O dylib when Apple SDK is present (C3).
 (def- check-ios-link ((xc str) (root str) (dir str)) -> i64 (!io !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
@@ -343,7 +427,7 @@
       (progn (print-err (cat "[FAIL] iOS arm64 link failed:\n" (at r 2))) 1))))
 
 ;; Link iOS Simulator arm64 Mach-O smoke binary (and run if a booted Simulator exists; else [SKIP] run).
-(def- check-iossim-link-run ((xc str) (root str) (dir str)) -> i64 (!io !exec)
+(def- check-iossim-link-run ((xc str) (root str) (dir str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (sim-bin (sh/path-join dir "a64_sim_smoke"))
          (r (sh/exec-cmd (list xc "--sdk" "iphonesimulator" "clang" "-arch" "arm64"
@@ -363,13 +447,20 @@
                                "-framework" "AudioToolbox" "-lm" "-o" sim-bin) "")))
     (if (not (fx= (at r 0) 0))
       (progn (print-err (cat "[FAIL] iOS Simulator arm64 link failed:\n" (at r 2))) 1)
-      (let ((rl (sh/exec-cmd (list xc "simctl" "spawn" "booted" sim-bin "--ref" (sh/path-join dir "refs_fused.txt")) "")))
-        (if (fx= (at rl 0) 0)
-          (progn (print "[OK] platform_cert_test (iOS Simulator arm64 link + simctl spawn run)") 0)
-          (progn
+      (let ((booted (sh/exec-cmd (list xc "simctl" "list" "devices" "booted") "")))
+        (cond
+          ((not (fx= (at booted 0) 0)) (progn (print-err (cat "[FAIL] simctl list devices booted:\n" (at booted 2))) 1))
+          ((s/contains (at booted 1) "(Booted)")
+          (let* ((rl (sh/exec-cmd (list xc "simctl" "spawn" "booted" sim-bin) ""))
+                 (par (refs-parity (at rl 1) (read-file (sh/path-join dir "refs_fused.txt")))))
+            (cond
+              ((not (fx= (at rl 0) 0)) (progn (print-err (cat "[FAIL] iOS Simulator run:\n" (at rl 1) (at rl 2))) 1))
+              ((not (equal par "")) (progn (print-err (cat "[FAIL] iOS Simulator run: " par)) 1))
+              (t (progn (print "[OK] platform_cert_test (iOS Simulator arm64 link + simctl spawn run + 0-ULP parity)") 0)))))
+          (t (progn
             (print "[OK] platform_cert_test (iOS Simulator arm64 link)")
             (print "[SKIP] platform_cert_test (iOS Simulator run): no booted Simulator available")
-            0))))))
+            0)))))))
 
 ;; Optional Apple Xcode checks: macOS arm64 link+run, iOS arm64 link, and iOS Simulator link+run (prints `[SKIP]` on Linux).
 (def- check-apple-sdk ((root str) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -393,10 +484,12 @@
            (rc-mac (if (not (fx= (at r-m 0) 0))
                      (progn (print-err (cat "[FAIL] macOS arm64 link failed:\n" (at r-m 2))) 1)
                      (let* ((w3sz (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
-                            (rr (sh/exec-cmd (list mac-bin "--ref" (sh/path-join dir "refs_fused.txt") "--w3-size" w3sz) "")))
-                       (if (fx= (at rr 0) 0)
-                         (progn (print "[OK] platform_cert_test (macOS arm64 link + 0-ULP + FP backtrace + CoreAudio)") 0)
-                         (progn (print-err (cat "[FAIL] macOS arm64 run failed:\n" (at rr 1) (at rr 2))) 1)))))
+                            (rr (sh/exec-cmd (list mac-bin "--w3-size" w3sz) ""))
+                            (par (refs-parity (at rr 1) (read-file (sh/path-join dir "refs_fused.txt")))))
+                       (cond
+                         ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] macOS arm64 run failed:\n" (at rr 1) (at rr 2))) 1))
+                         ((not (equal par "")) (progn (print-err (cat "[FAIL] macOS arm64 run: " par)) 1))
+                         (t (progn (print "[OK] platform_cert_test (macOS arm64 link + 0-ULP + FP backtrace + CoreAudio)") 0))))))
            (rc-ios (check-ios-link xc root dir))
            (rc-sim (check-iossim-link-run xc root dir)))
       (fx+ rc-mac (fx+ rc-ios rc-sim)))
@@ -429,8 +522,10 @@
                                (audit-a64-leaf-elf re (sh/path-join work "adsp_shim_leaf_s_android.o") (shim-leaf-expected-syms)))
                           (audit-a64-leaf-elf re (sh/path-join work "adsp_interpose_s_android.o") (interpose-leaf-expected-syms))))
              (r-ndk (check-android-ndk-link root work re))
+             (r-par (refs-parity-selftest (read-file (sh/path-join work "refs_fused.txt"))))
+             (r-host (check-host-android-smoke root work))
              (r-apl (check-apple-sdk root work))
-             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk r-apl))))))
+             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk (fx+ r-par (fx+ r-host r-apl))))))))
         (progn
           (if (not is-export) (sh/rm-rf work) 0)
           (if (fx= fails 0)

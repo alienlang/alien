@@ -271,13 +271,6 @@ typedef struct clap_plugin_state {
  * (NULL in production; enables deterministic paused load-before-enter race testing). */
 typedef void (*adsp_clap_load_hook_fn)(void *user);
 
-/* Registration entry binding one audited `audio_rt` kernel to its CLAP metadata. */
-struct adsp_clap_reg {
-  struct adsp_kernel_vtable vt;
-  const struct adsp_plugin_desc *desc;
-  clap_plugin_descriptor_t clap_desc;
-};
-
 /* Create a CLAP plugin instance wrapping `(vt, desc, clap_desc)`. Caller owns via `plugin->destroy()`. */
 const clap_plugin_t *adsp_clap_plugin_create(const struct adsp_kernel_vtable *vt,
                                              const struct adsp_plugin_desc *desc,
