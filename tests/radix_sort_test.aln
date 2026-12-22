@@ -1,0 +1,832 @@
+;;; tests/radix_sort_test.aln -- Strict pure (--caps none --strict-types) correctness, boundary,
+;;; stability, and reference-oracle differential test suite for lib/radix_sort.aln.
+;;; Follows tests/run_pkg_test.aln convention: exports pure (main) -> str with no top-level call,
+;;; plus pure fail-closed error-trigger entrypoints for length/slice guard verification.
+
+(import radix_sort :as rs)
+
+;; Sign-bit mask 2^63 for unboxed signed 64-bit order checks across [-2^63, 2^63 - 1].
+(defmacro SIGN-BIT64 () 9223372036854775808)
+
+;; Assert boolean predicate ok, failing closed with msg when false.
+(def- assert-true ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "[FAIL] radix_sort_test: " msg))))
+
+;; Assert exact fixnum equality got == want.
+(def- assert-eq ((got i64) (want i64) (msg str)) -> i64
+  (if (fx= got want) 0 (error (cat "[FAIL] radix_sort_test: " msg " got=" (str got) " want=" (str want)))))
+
+;; Order-preserving signed 64-bit strict less-than over arbitrary i64-vec words (INT64_MIN..INT64_MAX).
+(def- lt64 ((a int) (b int)) -> bool
+  (u64< (u64-xor a (SIGN-BIT64)) (u64-xor b (SIGN-BIT64))))
+
+;; Deterministic SplitMix64 generator step returning unsigned 64-bit state.
+(def- sm64-step ((s int)) -> int
+  (u64+ s 11400714819323198485))
+
+;; Finalize SplitMix64 state into full-range 64-bit word.
+(def- sm64-mix ((ns int)) -> int
+  (let* ((z1 (u64* (u64-xor ns (u64-shr ns 30)) 13787848793156543929))
+         (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931)))
+    (u64-xor z2 (u64-shr z2 31))))
+
+;; Narrow small masked u64 value (< 2^60) to i64.
+(defmacro u64->fx (x) `(let ((u# ,x)) (if (fixnump u#) u# 0)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Independent Reference Heapsorts (64-bit i64-vec & 32-bit i32-vec)
+;; ---------------------------------------------------------------------------
+
+;; Sift down element root in max-heap v[0..end) using full 64-bit signed comparison.
+(def- ref-sift-i64 ((v !i64-vec) (root i64) (end i64)) -> !i64-vec
+  (let ((l (fx+ (fx* root 2) 1)))
+    (if (fx>= l end)
+      v
+      (let* ((r (fx+ l 1))
+             (rv (i64-vec-ref v root))
+             (lv (i64-vec-ref v l))
+             (big1 (if (lt64 rv lv) l root))
+             (bv1 (if (lt64 rv lv) lv rv))
+             (big (if (and (fx< r end) (lt64 bv1 (i64-vec-ref v r))) r big1)))
+        (if (fx= big root)
+          v
+          (let ((bv (i64-vec-ref v big)))
+            (ref-sift-i64 (i64-vec-set (i64-vec-set v root bv) big rv) big end)))))))
+
+;; Build max-heap bottom-up over i64-vec[0..n).
+(def- ref-build-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx< i 0) v (ref-build-i64 (ref-sift-i64 v i n) (fx- i 1) n)))
+
+;; Extract-max loop completing reference ascending i64 heapsort.
+(def- ref-extract-i64 ((v !i64-vec) (end i64)) -> i64-vec
+  (if (fx<= end 1)
+    v
+    (let* ((last (fx- end 1))
+           (top (i64-vec-ref v 0))
+           (bot (i64-vec-ref v last)))
+      (ref-extract-i64 (ref-sift-i64 (i64-vec-set (i64-vec-set v 0 bot) last top) 0 last) last))))
+
+;; Copy src[0..n) into a fresh unique !i64-vec.
+(def- clone-i64 ((src &i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (clone-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+;; Independent reference O(N log N) ascending sort of arbitrary signed 64-bit i64-vec.
+(def- ref-sort-i64 ((v i64-vec)) -> i64-vec
+  (let ((n (i64-vec-len v)))
+    (if (fx<= n 1) v (ref-extract-i64 (ref-build-i64 (clone-i64 v (i64-vec-make n 0) 0 n) (fx- (fx/ n 2) 1) n) n))))
+
+;; Sift down element root in max-heap v[0..end) for i32-vec.
+(def- ref-sift-i32 ((v !i32-vec) (root i64) (end i64)) -> !i32-vec
+  (let ((l (fx+ (fx* root 2) 1)))
+    (if (fx>= l end)
+      v
+      (let* ((r (fx+ l 1))
+             (rv (i32-vec-ref v root))
+             (lv (i32-vec-ref v l))
+             (big1 (if (fx< rv lv) l root))
+             (bv1 (if (fx< rv lv) lv rv))
+             (big (if (and (fx< r end) (fx< bv1 (i32-vec-ref v r))) r big1)))
+        (if (fx= big root)
+          v
+          (let ((bv (i32-vec-ref v big)))
+            (ref-sift-i32 (i32-vec-set (i32-vec-set v root bv) big rv) big end)))))))
+
+;; Build max-heap bottom-up over i32-vec[0..n).
+(def- ref-build-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i 0) v (ref-build-i32 (ref-sift-i32 v i n) (fx- i 1) n)))
+
+;; Extract-max loop completing reference ascending i32 heapsort.
+(def- ref-extract-i32 ((v !i32-vec) (end i64)) -> i32-vec
+  (if (fx<= end 1)
+    v
+    (let* ((last (fx- end 1))
+           (top (i32-vec-ref v 0))
+           (bot (i32-vec-ref v last)))
+      (ref-extract-i32 (ref-sift-i32 (i32-vec-set (i32-vec-set v 0 bot) last top) 0 last) last))))
+
+;; Copy src[0..n) into a fresh unique !i32-vec.
+(def- clone-i32 ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (clone-i32 src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+;; Independent reference O(N log N) ascending sort of i32-vec.
+(def- ref-sort-i32 ((v i32-vec)) -> i32-vec
+  (let ((n (i32-vec-len v)))
+    (if (fx<= n 1) v (ref-extract-i32 (ref-build-i32 (clone-i32 v (i32-vec-make n 0) 0 n) (fx- (fx/ n 2) 1) n) n))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Verification Helpers (Bit-Exact Equality, Permutation & Stability Checks)
+;; ---------------------------------------------------------------------------
+
+;; True iff i64-vec a and b have identical length and bit-exact 64-bit elements.
+(def- eq-i64-vec-lp ((a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((u64= (i64-vec-ref a i) (i64-vec-ref b i)) (eq-i64-vec-lp a b (fx+ i 1) n))
+    (t nil)))
+
+;; Compare two i64-vecs bit-for-bit across all 64 bits.
+(def- eq-i64-vec ((a &i64-vec) (b &i64-vec)) -> bool
+  (let ((n (i64-vec-len a)))
+    (and (fx= n (i64-vec-len b)) (eq-i64-vec-lp a b 0 n))))
+
+;; True iff i32-vec a and b have identical length and identical elements.
+(def- eq-i32-vec-lp ((a &i32-vec) (b &i32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (i32-vec-ref a i) (i32-vec-ref b i)) (eq-i32-vec-lp a b (fx+ i 1) n))
+    (t nil)))
+
+;; Compare two i32-vecs element-for-element.
+(def- eq-i32-vec ((a &i32-vec) (b &i32-vec)) -> bool
+  (let ((n (i32-vec-len a)))
+    (and (fx= n (i32-vec-len b)) (eq-i32-vec-lp a b 0 n))))
+
+;; True iff i64-vec v is sorted ascending in full signed 64-bit order.
+(def- sorted-i64-lp ((v &i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((lt64 (i64-vec-ref v i) (i64-vec-ref v (fx- i 1))) nil)
+    (t (sorted-i64-lp v (fx+ i 1) n))))
+
+;; Compute deterministic 64-bit mixing checksum of i64-vec (order-sensitive, used for -O1/-O2/GC64K parity).
+(def- hash-i64-vec ((v &i64-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n)
+    acc
+    (hash-i64-vec v (fx+ i 1) n (u64-xor (u64* (u64+ acc 1) 11400714819323198485) (i64-vec-ref v i)))))
+
+;; Compute deterministic order-sensitive checksum of i32-vec.
+(def- hash-i32-vec ((v &i32-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n)
+    acc
+    (hash-i32-vec v (fx+ i 1) n (u64-xor (u64* (u64+ acc 1) 11400714819323198485) (i32-vec-ref v i)))))
+
+;; Verify perm[0..n) is a bijection of 0..n-1 using a visited u8-vec.
+(def- valid-perm64-lp ((perm &i64-vec) (seen !u8-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((p (i64-vec-ref perm i)))
+      (if (or (fx< p 0) (fx>= p n) (not (fx= (u8-vec-ref seen p) 0)))
+        nil
+        (valid-perm64-lp perm (u8-vec-set seen p 1) (fx+ i 1) n)))))
+
+;; Verify perm[0..n) is a valid stable ordering of keys (ASC if not desc-p, DESC if desc-p, ties break by idx ASC).
+(def- stable-perm64-lp ((keys &i64-vec) (perm &i64-vec) (i i64) (n i64) (desc-p bool)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((pa (i64-vec-ref perm (fx- i 1)))
+           (pb (i64-vec-ref perm i))
+           (ka (i64-vec-ref keys pa))
+           (kb (i64-vec-ref keys pb))
+           (ok (cond
+                 ((u64= ka kb) (fx< pa pb))
+                 (desc-p (lt64 kb ka))
+                 (t (lt64 ka kb)))))
+      (if ok (stable-perm64-lp keys perm (fx+ i 1) n desc-p) nil))))
+
+;; Check both bijection and exact stability for i64 argsort permutation.
+(def- check-argsort64 ((keys &i64-vec) (perm &i64-vec) (desc-p bool) (label str)) -> i64
+  (let ((n (i64-vec-len keys)))
+    (assert-eq (i64-vec-len perm) n (cat label ": len"))
+    (assert-true (valid-perm64-lp perm (u8-vec-make n 0) 0 n) (cat label ": bijection"))
+    (assert-true (stable-perm64-lp keys perm 1 n desc-p) (cat label ": stability/order"))))
+
+;; Verify i32 perm[0..n) is a bijection of 0..n-1.
+(def- valid-perm32-lp ((perm &i32-vec) (seen !u8-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((p (i32-vec-ref perm i)))
+      (if (or (fx< p 0) (fx>= p n) (not (fx= (u8-vec-ref seen p) 0)))
+        nil
+        (valid-perm32-lp perm (u8-vec-set seen p 1) (fx+ i 1) n)))))
+
+;; Verify i32 perm[0..n) is stably ascending on keys[perm[i]].
+(def- stable-perm32-lp ((keys &i32-vec) (perm &i32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((pa (i32-vec-ref perm (fx- i 1)))
+           (pb (i32-vec-ref perm i))
+           (ka (i32-vec-ref keys pa))
+           (kb (i32-vec-ref keys pb))
+           (ok (if (fx= ka kb) (fx< pa pb) (fx< ka kb))))
+      (if ok (stable-perm32-lp keys perm (fx+ i 1) n) nil))))
+
+;; Check both bijection and exact stability for i32 argsort permutation.
+(def- check-argsort32 ((keys &i32-vec) (perm &i32-vec) (label str)) -> i64
+  (let ((n (i32-vec-len keys)))
+    (assert-eq (i32-vec-len perm) n (cat label ": len"))
+    (assert-true (valid-perm32-lp perm (u8-vec-make n 0) 0 n) (cat label ": bijection"))
+    (assert-true (stable-perm32-lp keys perm 1 n) (cat label ": stability/order"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Synthetic Distribution Generators (Full 64-Bit, Signed, Skewed, Spans)
+;; ---------------------------------------------------------------------------
+
+;; Fill n full-64-bit random signed integers using SplitMix64.
+(def- gen-rand64 ((v !i64-vec) (i i64) (n i64) (s int)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (let ((ns (sm64-step s)))
+      (gen-rand64 (i64-vec-set v i (u64->i64 (sm64-mix ns))) (fx+ i 1) n ns))))
+
+;; Fill n signed fixnums uniformly in [lo, lo + modv - 1].
+(def- gen-range64 ((v !i64-vec) (i i64) (n i64) (s int) (lo i64) (modv i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (sm64-step s))
+           (r (u64->fx (u64-and (sm64-mix ns) 1152921504606846975)))
+           (x (fx+ lo (fxmod r modv))))
+      (gen-range64 (i64-vec-set v i x) (fx+ i 1) n ns lo modv))))
+
+;; Fill n values with multiples of stride (leaves low bytes constant to test byte skipping).
+(def- gen-stride64 ((v !i64-vec) (i i64) (n i64) (s int) (stride i64) (modv i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (sm64-step s))
+           (r (u64->fx (u64-and (sm64-mix ns) 1152921504606846975)))
+           (x (fx* (fx- (fxmod r modv) (fx/ modv 2)) stride)))
+      (gen-stride64 (i64-vec-set v i x) (fx+ i 1) n ns stride modv))))
+
+;; Fill n reverse-sorted values starting from hi stepping down by step.
+(def- gen-rev64 ((v !i64-vec) (i i64) (n i64) (hi i64) (step i64)) -> i64-vec
+  (if (fx>= i n) v (gen-rev64 (i64-vec-set v i (fx- hi (fx* i step))) (fx+ i 1) n hi step)))
+
+;; Fill n already-sorted values starting from lo stepping up by step.
+(def- gen-asc64 ((v !i64-vec) (i i64) (n i64) (lo i64) (step i64)) -> i64-vec
+  (if (fx>= i n) v (gen-asc64 (i64-vec-set v i (fx+ lo (fx* i step))) (fx+ i 1) n lo step)))
+
+;; Fill n elements straddling a 64-bit base (works for INT64_MIN and 2^60 boundary clusters).
+(def- gen-cluster64 ((v !i64-vec) (i i64) (n i64) (s int) (base int) (modv i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (sm64-step s))
+           (r (u64->fx (u64-and (sm64-mix ns) 1152921504606846975)))
+           (off (fxmod r modv)))
+      (gen-cluster64 (i64-vec-set v i (u64->i64 (u64+ base off))) (fx+ i 1) n ns base modv))))
+
+;; Fill n skewed values: 98% equal to 7, 2% extreme signed 64-bit outliers.
+(def- gen-skew64 ((v !i64-vec) (i i64) (n i64) (s int)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (sm64-step s))
+           (m (sm64-mix ns))
+           (r (fxmod (u64->fx (u64-and m 1023)) 50))
+           (val (cond
+                  ((fx= r 0) (u64->i64 (SIGN-BIT64)))
+                  ((fx= r 1) 9223372036854775807)
+                  ((fx= r 2) -1152921504606846977)
+                  ((fx= r 3) 1152921504606846976)
+                  (t 7))))
+      (gen-skew64 (i64-vec-set v i val) (fx+ i 1) n ns))))
+
+;; Fill n signed i32 values uniformly in [lo, lo + modv - 1].
+(def- gen-range32 ((v !i32-vec) (i i64) (n i64) (s int) (lo i64) (modv i64)) -> i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (sm64-step s))
+           (r (u64->fx (u64-and (sm64-mix ns) 1152921504606846975)))
+           (x (fx+ lo (fxmod r modv))))
+      (gen-range32 (i32-vec-set v i x) (fx+ i 1) n ns lo modv))))
+
+;; Fill n signed fixnums in [lo, lo + span] with exact endpoints forced at indices 0 and 1.
+(def- gen-exact-span64 ((n i64) (s int) (lo i64) (span i64)) -> i64-vec
+  (let* (((v0 !i64-vec) (i64-vec-make n 0))
+         ((v1 !i64-vec) (i64-vec-set (i64-vec-set v0 0 (fx+ lo span)) 1 lo)))
+    (gen-range64 v1 2 n s lo (fx+ span 1))))
+
+;; Fill n signed i32 values in [lo, lo + span] with exact endpoints forced at indices 0 and 1.
+(def- gen-exact-span32 ((n i64) (s int) (lo i64) (span i64)) -> i32-vec
+  (let* (((v0 !i32-vec) (i32-vec-make n 0))
+         ((v1 !i32-vec) (i32-vec-set (i32-vec-set v0 0 (fx+ lo span)) 1 lo)))
+    (gen-range32 v1 2 n s lo (fx+ span 1))))
+
+;; Fill n i32 values with multiples of stride (leaves low bytes constant; exercises 1-active-byte i32 path).
+(def- gen-stride32 ((v !i32-vec) (i i64) (n i64) (s int) (stride i64) (modv i64)) -> i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (sm64-step s))
+           (r (u64->fx (u64-and (sm64-mix ns) 1152921504606846975)))
+           (x (fx* (fx- (fxmod r modv) (fx/ modv 2)) stride)))
+      (gen-stride32 (i32-vec-set v i x) (fx+ i 1) n ns stride modv))))
+
+;; Fill n full-range signed 32-bit values [-2147483648, 2147483647].
+(def- gen-full32 ((v !i32-vec) (i i64) (n i64) (s int)) -> i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (sm64-step s))
+           (w (u64->fx (u64-and (sm64-mix ns) 4294967295)))
+           (x (fx- w 2147483648)))
+      (gen-full32 (i32-vec-set v i x) (fx+ i 1) n ns))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Test Suites: i64 Value Sort, i32 Value Sort, Argsort, Pairs & Two-Key
+;; ---------------------------------------------------------------------------
+
+;; Verify both radix-sort-i64 and radix-sort-i64! match reference heapsort bit-for-bit.
+(def- check-sort64-vs-ref ((v i64-vec) (label str)) -> int
+  (let* ((n (i64-vec-len v))
+         (want (ref-sort-i64 v))
+         (got1 (rs/radix-sort-i64 v))
+         ((vc !i64-vec) (clone-i64 v (i64-vec-make n 0) 0 n))
+         ((got2 !i64-vec) (rs/radix-sort-i64! vc)))
+    (assert-true (eq-i64-vec got1 want) (cat label ": radix-sort-i64 mismatch"))
+    (assert-true (eq-i64-vec got2 want) (cat label ": radix-sort-i64! mismatch"))
+    (hash-i64-vec got1 0 n 0)))
+
+;; Verify both radix-sort-i32 and radix-sort-i32! match reference heapsort bit-for-bit.
+(def- check-sort32-vs-ref ((v i32-vec) (label str)) -> int
+  (let* ((n (i32-vec-len v))
+         (want (ref-sort-i32 v))
+         (got1 (rs/radix-sort-i32 v))
+         ((vc !i32-vec) (clone-i32 v (i32-vec-make n 0) 0 n))
+         ((got2 !i32-vec) (rs/radix-sort-i32! vc)))
+    (assert-true (eq-i32-vec got1 want) (cat label ": radix-sort-i32 mismatch"))
+    (assert-true (eq-i32-vec got2 want) (cat label ": radix-sort-i32! mismatch"))
+    (hash-i32-vec got1 0 n 0)))
+
+;; Test i64 sort across sizes 0, 1, 2, 16, 32, 33, 127, 128, 1000 and all distributions.
+(def- test-i64-sizes-and-bounds () -> int
+  (let* ((s-empty (check-sort64-vs-ref (i64-vec-make 0 0) "i64-empty"))
+         (s-one (check-sort64-vs-ref (i64-vec-make 1 -99) "i64-one"))
+         (s-two (check-sort64-vs-ref (i64-vec-from-list (list 5 -5)) "i64-two"))
+         (s-16 (check-sort64-vs-ref (gen-rand64 (i64-vec-make 16 0) 0 16 11) "i64-16"))
+         (s-32 (check-sort64-vs-ref (gen-rand64 (i64-vec-make 32 0) 0 32 22) "i64-32"))
+         (s-33 (check-sort64-vs-ref (gen-rand64 (i64-vec-make 33 0) 0 33 33) "i64-33"))
+         (s-127 (check-sort64-vs-ref (gen-range64 (i64-vec-make 127 0) 0 127 44 -500 1000) "i64-127"))
+         (s-128 (check-sort64-vs-ref (gen-range64 (i64-vec-make 128 0) 0 128 55 -500 1000) "i64-128"))
+         ;; Extreme signed 64-bit & 61-bit fixnum boundaries: n=40 (wide insertion cutoff) & n=72 (8-byte radix)
+         (ext-40 (i64-vec-from-list
+                   (list 9223372036854775807 -9223372036854775808 0 -1 1
+                         1152921504606846975 -1152921504606846976 1152921504606846976 -1152921504606846977
+                         2147483647 -2147483648 2147483648 -2147483649 9223372036854775806 -9223372036854775807
+                         -256 256 65535 65536 -65536 -65535 0 0 -1 1 42 -42 9223372036854775807 -9223372036854775808
+                         1152921504606846975 -1152921504606846976 1152921504606846976 -1152921504606846977
+                         17 -17 99 -99 1000000000000 -1000000000000 7)))
+         (s-ext40 (check-sort64-vs-ref ext-40 "i64-extreme-bounds-40"))
+         (ext-72 (let* (((v !i64-vec) (clone-i64 ext-40 (i64-vec-make 72 0) 0 40)))
+                   (gen-rand64 v 40 72 60)))
+         (s-ext (u64-xor s-ext40 (check-sort64-vs-ref ext-72 "i64-extreme-bounds-72")))
+         ;; Fixnum-straddling narrow cluster [2^60 - 50, 2^60 + 50] (base is fixnum, max is BigInt!)
+         (s-strad (check-sort64-vs-ref (gen-cluster64 (i64-vec-make 250 0) 0 250 66 1152921504606846926 101) "i64-straddle-fx"))
+         ;; Narrow cluster near INT64_MIN (both endpoints non-fixnum!)
+         (s-imin (check-sort64-vs-ref (gen-cluster64 (i64-vec-make 250 0) 0 250 77 (SIGN-BIT64) 500) "i64-cluster-imin"))
+         ;; All-equal, already-sorted, reverse-sorted, skewed, negative-only, positive-only, stride-256, stride-65536
+         (s-eq (check-sort64-vs-ref (i64-vec-make 300 -777) "i64-all-equal"))
+         (s-eq-bi (check-sort64-vs-ref (i64-vec-make 300 -9223372036854775808) "i64-all-equal-imin"))
+         (s-asc (check-sort64-vs-ref (gen-asc64 (i64-vec-make 1000 0) 0 1000 -500 3) "i64-already-sorted"))
+         (s-rev (check-sort64-vs-ref (gen-rev64 (i64-vec-make 1000 0) 0 1000 50000 17) "i64-reverse"))
+         (s-neg (check-sort64-vs-ref (gen-range64 (i64-vec-make 1000 0) 0 1000 88 -900000 800000) "i64-neg-only"))
+         (s-pos (check-sort64-vs-ref (gen-range64 (i64-vec-make 1000 0) 0 1000 99 1000 800000) "i64-pos-only"))
+         (s-skew (check-sort64-vs-ref (gen-skew64 (i64-vec-make 1000 0) 0 1000 101) "i64-skewed"))
+         (s-st256 (check-sort64-vs-ref (gen-stride64 (i64-vec-make 1000 0) 0 1000 102 256 200) "i64-stride-256"))
+         (s-st65k (check-sort64-vs-ref (gen-stride64 (i64-vec-make 1000 0) 0 1000 103 65536 200) "i64-stride-65536"))
+         ;; Exact boundary spans (forced endpoints): 255, 65535 sparse (M1 guard), 65535 dense, 65536, 16777215, 16777216, 4294967295, 4294967296
+         (s-p256 (check-sort64-vs-ref (gen-exact-span64 500 104 -128 255) "i64-span-255-exact"))
+         (s-p65k (u64-xor (check-sort64-vs-ref (gen-exact-span64 128 105 -32768 65535) "i64-span-65535-sparse128")
+                          (check-sort64-vs-ref (gen-exact-span64 20000 110 -32768 65535) "i64-span-65535-dense")))
+         (s-p65k1 (check-sort64-vs-ref (gen-exact-span64 500 106 -32768 65536) "i64-span-65536-exact"))
+         (s-p16m (u64-xor (check-sort64-vs-ref (gen-exact-span64 1000 107 -8388608 16777215) "i64-span-16M-1-exact")
+                          (check-sort64-vs-ref (gen-exact-span64 1000 111 -8388608 16777216) "i64-span-16M-exact")))
+         (s-p4g (u64-xor (check-sort64-vs-ref (gen-exact-span64 1000 108 -2147483648 4294967295) "i64-span-4G-1-exact")
+                         (check-sort64-vs-ref (gen-exact-span64 1000 112 -2147483648 4294967296) "i64-span-4G-exact")))
+         (s-r64 (check-sort64-vs-ref (gen-rand64 (i64-vec-make 1000 0) 0 1000 109) "i64-rand64-1k")))
+    (u64-xor (u64-xor (u64-xor s-empty s-one) (u64-xor s-two s-16))
+             (u64-xor (u64-xor (u64-xor s-32 s-33) (u64-xor s-127 s-128))
+                      (u64-xor (u64-xor (u64-xor s-ext s-strad) (u64-xor s-imin s-eq))
+                               (u64-xor (u64-xor (u64-xor s-eq-bi s-asc) (u64-xor s-rev s-neg))
+                                        (u64-xor (u64-xor (u64-xor s-pos s-skew) (u64-xor s-st256 s-st65k))
+                                                 (u64-xor (u64-xor (u64-xor s-p256 s-p65k) (u64-xor s-p65k1 s-p16m))
+                                                          (u64-xor s-p4g s-r64)))))))))
+
+;; Test i32 sort across sizes 0..100000, dense counting sort, full signed 32-bit bounds, and constant bytes.
+(def- test-i32-all () -> int
+  (let* ((e0 (check-sort32-vs-ref (i32-vec-make 0 0) "i32-empty"))
+         (e1 (check-sort32-vs-ref (i32-vec-make 1 -2147483648) "i32-one"))
+         (e2 (check-sort32-vs-ref (i32-vec-from-list (list 2147483647 -2147483648)) "i32-two"))
+         (e16 (check-sort32-vs-ref (gen-full32 (i32-vec-make 16 0) 0 16 201) "i32-16"))
+         (e32 (check-sort32-vs-ref (gen-full32 (i32-vec-make 32 0) 0 32 202) "i32-32"))
+         (e33 (check-sort32-vs-ref (gen-full32 (i32-vec-make 33 0) 0 33 203) "i32-33"))
+         (e-dense (check-sort32-vs-ref (gen-exact-span32 20000 204 -30000 60000) "i32-dense"))
+         (e-65536 (u64-xor (check-sort32-vs-ref (gen-exact-span32 20000 205 -32768 65536) "i32-span-65536-dense")
+                           (check-sort32-vs-ref (gen-exact-span32 128 211 -32768 65536) "i32-span-65536-sparse128")))
+         (e-65537 (check-sort32-vs-ref (gen-exact-span32 1000 206 -32768 65537) "i32-span-65537-exact"))
+         (e-24 (check-sort32-vs-ref (gen-exact-span32 1000 207 -5000000 10000000) "i32-24bit-exact"))
+         (e-full (check-sort32-vs-ref (gen-full32 (i32-vec-make 1000 0) 0 1000 208) "i32-full32-1k"))
+         (e-eq (check-sort32-vs-ref (i32-vec-make 300 -123456) "i32-all-equal"))
+         ;; Large 100,000-element i32 sort checked against reference heapsort
+         (v100k (gen-full32 (i32-vec-make 100000 0) 0 100000 209))
+         (e-100k (check-sort32-vs-ref v100k "i32-100k"))
+         (v100k-d (gen-range32 (i32-vec-make 100000 0) 0 100000 210 -20000 40000))
+         (e-100k-d (check-sort32-vs-ref v100k-d "i32-100k-dense")))
+    (u64-xor (u64-xor (u64-xor (u64-xor e0 e1) (u64-xor e2 e16))
+                      (u64-xor (u64-xor e32 e33) (u64-xor e-dense e-65536)))
+             (u64-xor (u64-xor (u64-xor e-65537 e-24) (u64-xor e-full e-eq))
+                      (u64-xor e-100k e-100k-d)))))
+
+;; Test large 100,000-element i64 sorts across full 64-bit, 32-bit, 24-bit, and dense 16-bit regimes.
+(def- test-i64-100k () -> int
+  (let* ((v64 (gen-rand64 (i64-vec-make 100000 0) 0 100000 301))
+         (h64 (check-sort64-vs-ref v64 "i64-100k-rand64"))
+         (v32 (gen-range64 (i64-vec-make 100000 0) 0 100000 302 -50000000 100000000))
+         (h32 (check-sort64-vs-ref v32 "i64-100k-32bit"))
+         (v16 (gen-range64 (i64-vec-make 100000 0) 0 100000 303 -30000 60000))
+         (h16 (check-sort64-vs-ref v16 "i64-100k-16bit-dense"))
+         ;; Re-sorting already-sorted 100k triggers O(N) early exit and stays bit-identical
+         (s64 (rs/radix-sort-i64 v64))
+         (s64-again (rs/radix-sort-i64 s64)))
+    (assert-true (eq-i64-vec s64 s64-again) "i64-100k-already-sorted-idempotent")
+    (u64-xor h64 (u64-xor h32 h16))))
+
+;; Test exact stability of radix-argsort-i64, radix-argsort-i64-desc, and radix-argsort-i32.
+(def- test-argsort-stability () -> int
+  (let* (;; Small n <= 32 with heavy duplicate keys
+         (k-sm (i64-vec-from-list (list 5 -3 5 0 -3 5 -9223372036854775808 9223372036854775807 -9223372036854775808 0 5 -3)))
+         (p-sm-a (rs/radix-argsort-i64 k-sm))
+         (p-sm-d (rs/radix-argsort-i64-desc k-sm))
+         ;; Dense span <= 65535 (heavy duplicates -> exercises dense counting argsort!)
+         (k-den (gen-range64 (i64-vec-make 1000 0) 0 1000 401 -20 40))
+         (p-den-a (rs/radix-argsort-i64 k-den))
+         (p-den-d (rs/radix-argsort-i64-desc k-den))
+         ;; Biased 24-bit and 32-bit with duplicates
+         (k-24 (gen-range64 (i64-vec-make 2000 0) 0 2000 402 -200000 400000))
+         (p-24-a (rs/radix-argsort-i64 k-24))
+         (p-24-d (rs/radix-argsort-i64-desc k-24))
+         ;; 1-active-byte stride-65536 keys (span > 65535 -> skips dense count, exercises scatter-iota-only-fx!)
+         (k-1b (gen-stride64 (i64-vec-make 500 0) 0 500 403 65536 20))
+         (p-1b-a (rs/radix-argsort-i64 k-1b))
+         (p-1b-d (rs/radix-argsort-i64-desc k-1b))
+         ;; Sparse high-span small-n argsort (n=128, exact span=65535 -> exercises M1 density guard!)
+         (k-sp128 (gen-exact-span64 128 407 -32768 65535))
+         (p-sp128-a (rs/radix-argsort-i64 k-sp128))
+         (p-sp128-d (rs/radix-argsort-i64-desc k-sp128))
+         ;; Full 64-bit skewed keys with many ties at INT64_MIN, INT64_MAX, 7
+         (k-sk (gen-skew64 (i64-vec-make 2000 0) 0 2000 404))
+         (p-sk-a (rs/radix-argsort-i64 k-sk))
+         (p-sk-d (rs/radix-argsort-i64-desc k-sk))
+         ;; Already-sorted & empty/single
+         (k-asc (gen-asc64 (i64-vec-make 300 0) 0 300 -100 1))
+         (p-asc-a (rs/radix-argsort-i64 k-asc))
+         (p-asc-d (rs/radix-argsort-i64-desc k-asc))
+         ;; i32 argsort across small, dense, genuine 1-active-byte (span > 65536), sparse-128, and full 32-bit
+         (k32-sm (i32-vec-from-list (list 3 1 3 -2147483648 2147483647 -2147483648 1 3)))
+         (p32-sm (rs/radix-argsort-i32 k32-sm))
+         (k32-den (gen-range32 (i32-vec-make 1000 0) 0 1000 405 -50 100))
+         (p32-den (rs/radix-argsort-i32 k32-den))
+         (k32-1b (gen-stride32 (i32-vec-make 500 0) 0 500 408 65536 20))
+         (p32-1b (rs/radix-argsort-i32 k32-1b))
+         (k32-sp128 (gen-exact-span32 128 409 -32768 65536))
+         (p32-sp128 (rs/radix-argsort-i32 k32-sp128))
+         (k32-full (gen-full32 (i32-vec-make 2000 0) 0 2000 406))
+         (p32-full (rs/radix-argsort-i32 k32-full)))
+    (assert-eq (i64-vec-len (rs/radix-argsort-i64 (i64-vec-make 0 0))) 0 "argsort64-empty")
+    (assert-eq (i64-vec-ref (rs/radix-argsort-i64 (i64-vec-make 1 42)) 0) 0 "argsort64-one")
+    (assert-eq (i32-vec-len (rs/radix-argsort-i32 (i32-vec-make 0 0))) 0 "argsort32-empty")
+    (assert-eq (i32-vec-ref (rs/radix-argsort-i32 (i32-vec-make 1 42)) 0) 0 "argsort32-one")
+    (check-argsort64 k-sm p-sm-a nil "argsort64-sm-asc")
+    (check-argsort64 k-sm p-sm-d t "argsort64-sm-desc")
+    (check-argsort64 k-den p-den-a nil "argsort64-den-asc")
+    (check-argsort64 k-den p-den-d t "argsort64-den-desc")
+    (check-argsort64 k-24 p-24-a nil "argsort64-24-asc")
+    (check-argsort64 k-24 p-24-d t "argsort64-24-desc")
+    (check-argsort64 k-1b p-1b-a nil "argsort64-1b-asc")
+    (check-argsort64 k-1b p-1b-d t "argsort64-1b-desc")
+    (check-argsort64 k-sp128 p-sp128-a nil "argsort64-sp128-asc")
+    (check-argsort64 k-sp128 p-sp128-d t "argsort64-sp128-desc")
+    (check-argsort64 k-sk p-sk-a nil "argsort64-sk-asc")
+    (check-argsort64 k-sk p-sk-d t "argsort64-sk-desc")
+    (check-argsort64 k-asc p-asc-a nil "argsort64-asc-asc")
+    (check-argsort64 k-asc p-asc-d t "argsort64-asc-desc")
+    (check-argsort32 k32-sm p32-sm "argsort32-sm")
+    (check-argsort32 k32-den p32-den "argsort32-den")
+    (check-argsort32 k32-1b p32-1b "argsort32-1byte")
+    (check-argsort32 k32-sp128 p32-sp128 "argsort32-sp128")
+    (check-argsort32 k32-full p32-full "argsort32-full")
+    (u64-xor (hash-i64-vec p-sk-a 0 2000 0)
+             (u64-xor (hash-i64-vec p-sk-d 0 2000 0) (hash-i32-vec p32-full 0 2000 0)))))
+
+;; Verify sorted i64 keys sk[i] == keys[perm[i]] bit-for-bit (tight 3-vector loop, 0 LICM pressure).
+(def- check-i64-gather-eq ((src &i64-vec) (perm &i64-vec) (got &i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((u64= (i64-vec-ref got i) (i64-vec-ref src (i64-vec-ref perm i)))
+     (check-i64-gather-eq src perm got (fx+ i 1) n))
+    (t nil)))
+
+;; Widen i32-vec to i64-vec (2-vector loop -> 0 LICM pressure).
+(def- widen-i32-lp ((src &i32-vec) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) dst (widen-i32-lp src (i64-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+;; Verify sorted (ks, vs) matches keys[perm[i]] and vals[perm[i]] bit-for-bit (exact stability!).
+(def- check-pairs64-match ((keys &i64-vec) (vals &i64-vec) (perm &i64-vec)
+                           (sk &i64-vec) (sv &i64-vec) (i i64) (n i64)) -> bool
+  (and (check-i64-gather-eq keys perm sk i n)
+       (check-i64-gather-eq vals perm sv i n)))
+
+;; Verify sorted (ks: i64-vec, vs: i32-vec) matches keys[perm[i]] and vals[perm[i]] exactly.
+(def- check-pairs32-match ((keys &i64-vec) (vals &i32-vec) (perm &i64-vec)
+                           (sk &i64-vec) (sv &i32-vec) (i i64) (n i64)) -> bool
+  (let ((wvals (widen-i32-lp vals (i64-vec-make n 0) 0 n))
+        (wsv (widen-i32-lp sv (i64-vec-make n 0) 0 n)))
+    (and (check-i64-gather-eq keys perm sk i n)
+         (check-i64-gather-eq wvals perm wsv i n))))
+
+;; Verify two-key (pk ASC, ord ASC/DESC, row-idx ASC) ordering over perm[0..n).
+(def- check-pair-order-lp ((pk &i64-vec) (ord &i64-vec) (perm &i64-vec) (i i64) (n i64) (desc-p bool)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((pa (i64-vec-ref perm (fx- i 1)))
+           (pb (i64-vec-ref perm i))
+           (pka (i64-vec-ref pk pa))
+           (pkb (i64-vec-ref pk pb))
+           (oa (i64-vec-ref ord pa))
+           (ob (i64-vec-ref ord pb))
+           (ok (cond
+                 ((lt64 pka pkb) t)
+                 ((not (u64= pka pkb)) nil)
+                 ((u64= oa ob) (fx< pa pb))
+                 (desc-p (lt64 ob oa))
+                 (t (lt64 oa ob)))))
+      (if ok (check-pair-order-lp pk ord perm (fx+ i 1) n desc-p) nil))))
+
+;; Fill identity 0..n-1 into mutable i64-vec.
+(def- fill-iota64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (fill-iota64 (i64-vec-set v i i) (fx+ i 1) n)))
+
+;; Fill identity 0..n-1 into mutable i32-vec.
+(def- fill-iota32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v (fill-iota32 (i32-vec-set v i i) (fx+ i 1) n)))
+
+;; Verify radix-sort-pairs-i64, radix-sort-pairs-i64-i32, radix-argsort-slice-i64!, and radix-argsort-pair-i64.
+(def- test-pairs-slice-and-twokey () -> int
+  (let* (;; Pair sort stability on small (<= 32), biased 24-bit, and full 64-bit skewed keys
+         (k-sm (gen-range64 (i64-vec-make 25 0) 0 25 501 -3 7))
+         (v-sm64 (fill-iota64 (i64-vec-make 25 0) 0 25))
+         (v-sm32 (fill-iota32 (i32-vec-make 25 0) 0 25))
+         (p-sm (rs/radix-argsort-i64 k-sm))
+         (pr-sm64 (rs/radix-sort-pairs-i64 k-sm v-sm64))
+         (pr-sm32 (rs/radix-sort-pairs-i64-i32 k-sm v-sm32))
+         (k-big (gen-skew64 (i64-vec-make 1500 0) 0 1500 502))
+         (v-big64 (fill-iota64 (i64-vec-make 1500 0) 0 1500))
+         (v-big32 (fill-iota32 (i32-vec-make 1500 0) 0 1500))
+         (p-big (rs/radix-argsort-i64 k-big))
+         (pr-big64 (rs/radix-sort-pairs-i64 k-big v-big64))
+         (pr-big32 (rs/radix-sort-pairs-i64-i32 k-big v-big32))
+         (k-mid (gen-range64 (i64-vec-make 1500 0) 0 1500 503 -200000 400000))
+         (p-mid (rs/radix-argsort-i64 k-mid))
+         (pr-mid64 (rs/radix-sort-pairs-i64 k-mid v-big64))
+         (pr-mid32 (rs/radix-sort-pairs-i64-i32 k-mid v-big32))
+         ;; Slice argsort: sort middle [100..600) leaving [0..100) and [600..700) untouched!
+         (k-sl (gen-skew64 (i64-vec-make 700 0) 0 700 504))
+         ((sl0 !i64-vec) (fill-iota64 (i64-vec-make 700 0) 0 700))
+         ((sl1 !i64-vec) (rs/radix-argsort-slice-i64! sl0 k-sl 100 600 t))
+         ;; Strictly reversed tie-free slices (Opus L1 O(cnt) in-place reversal) + reversed with ties (stability!)
+         (k-rev-a (gen-rev64 (i64-vec-make 500 0) 0 500 10000 3))
+         ((sl-ra !i64-vec) (rs/radix-argsort-slice-i64! (fill-iota64 (i64-vec-make 500 0) 0 500) k-rev-a 50 450 nil))
+         (k-asc-d (gen-asc64 (i64-vec-make 500 0) 0 500 -1000 5))
+         ((sl-ad !i64-vec) (rs/radix-argsort-slice-i64! (fill-iota64 (i64-vec-make 500 0) 0 500) k-asc-d 50 450 t))
+         (k-rev-tie (gen-rev64 (i64-vec-make 200 0) 0 200 500 2))
+         (k-rev-tie2 (i64-vec-set (clone-i64 k-rev-tie (i64-vec-make 200 0) 0 200) 80 (i64-vec-ref k-rev-tie 79)))
+         ((sl-rt !i64-vec) (rs/radix-argsort-slice-i64! (fill-iota64 (i64-vec-make 200 0) 0 200) k-rev-tie2 20 180 nil))
+         ;; Wide 64-bit n=60 slice exercising <= 64 wide insertion cutoff
+         (k-w60 (gen-rand64 (i64-vec-make 80 0) 0 80 509))
+         ((sl-w60 !i64-vec) (rs/radix-argsort-slice-i64! (fill-iota64 (i64-vec-make 80 0) 0 80) k-w60 10 70 nil))
+         ;; Two-key (pk, ord) argsort across dense partitions, sparse partitions, giant single partition, and BigInts
+         (pk-m (gen-range64 (i64-vec-make 2000 0) 0 2000 505 -10 20))
+         (ord-m (gen-skew64 (i64-vec-make 2000 0) 0 2000 506))
+         (pm-asc (rs/radix-argsort-pair-i64 pk-m ord-m nil))
+         (pm-desc (rs/radix-argsort-pair-i64 pk-m ord-m t))
+         (pk-bi (gen-skew64 (i64-vec-make 1000 0) 0 1000 507))
+         (ord-bi (gen-skew64 (i64-vec-make 1000 0) 0 1000 508))
+         (pbi-asc (rs/radix-argsort-pair-i64 pk-bi ord-bi nil))
+         (pbi-desc (rs/radix-argsort-pair-i64 pk-bi ord-bi t)))
+    (assert-true (check-pairs64-match k-sm v-sm64 p-sm (car pr-sm64) (cdr pr-sm64) 0 25) "pairs64-sm")
+    (assert-true (check-pairs32-match k-sm v-sm32 p-sm (car pr-sm32) (cdr pr-sm32) 0 25) "pairs32-sm")
+    (assert-true (check-pairs64-match k-big v-big64 p-big (car pr-big64) (cdr pr-big64) 0 1500) "pairs64-skew64")
+    (assert-true (check-pairs32-match k-big v-big32 p-big (car pr-big32) (cdr pr-big32) 0 1500) "pairs32-skew64")
+    (assert-true (check-pairs64-match k-mid v-big64 p-mid (car pr-mid64) (cdr pr-mid64) 0 1500) "pairs64-24bit")
+    (assert-true (check-pairs32-match k-mid v-big32 p-mid (car pr-mid32) (cdr pr-mid32) 0 1500) "pairs32-24bit")
+    ;; Verify slice prefix [0..100) and suffix [600..700) untouched and [100..600) stably descending!
+    (assert-eq (i64-vec-ref sl1 0) 0 "slice-prefix-0")
+    (assert-eq (i64-vec-ref sl1 99) 99 "slice-prefix-99")
+    (assert-eq (i64-vec-ref sl1 600) 600 "slice-suffix-600")
+    (assert-eq (i64-vec-ref sl1 699) 699 "slice-suffix-699")
+    (assert-true (stable-perm64-lp k-sl sl1 101 600 t) "slice-desc-stability")
+    ;; Verify strictly reversed slices (asc & desc), reversed-with-ties stability, and wide-60 cutoff
+    (assert-eq (i64-vec-ref sl-ra 49) 49 "rev-asc-prefix")
+    (assert-eq (i64-vec-ref sl-ra 450) 450 "rev-asc-suffix")
+    (assert-true (stable-perm64-lp k-rev-a sl-ra 51 450 nil) "rev-asc-order")
+    (assert-true (stable-perm64-lp k-asc-d sl-ad 51 450 t) "asc-desc-order")
+    (assert-true (stable-perm64-lp k-rev-tie2 sl-rt 21 180 nil) "rev-tie-stability")
+    (assert-true (stable-perm64-lp k-w60 sl-w60 11 70 nil) "wide-60-slice-order")
+    ;; Verify two-key (pk, ord) bijections and ordering
+    (assert-true (valid-perm64-lp pm-asc (u8-vec-make 2000 0) 0 2000) "twokey-asc-bij")
+    (assert-true (check-pair-order-lp pk-m ord-m pm-asc 1 2000 nil) "twokey-asc-order")
+    (assert-true (valid-perm64-lp pm-desc (u8-vec-make 2000 0) 0 2000) "twokey-desc-bij")
+    (assert-true (check-pair-order-lp pk-m ord-m pm-desc 1 2000 t) "twokey-desc-order")
+    (assert-true (valid-perm64-lp pbi-asc (u8-vec-make 1000 0) 0 1000) "twokey-bi-asc-bij")
+    (assert-true (check-pair-order-lp pk-bi ord-bi pbi-asc 1 1000 nil) "twokey-bi-asc-order")
+    (assert-true (valid-perm64-lp pbi-desc (u8-vec-make 1000 0) 0 1000) "twokey-bi-desc-bij")
+    (assert-true (check-pair-order-lp pk-bi ord-bi pbi-desc 1 1000 t) "twokey-bi-desc-order")
+    (u64-xor (hash-i64-vec pm-asc 0 2000 0)
+             (u64-xor (hash-i64-vec pbi-desc 0 1000 0) (hash-i64-vec sl1 0 700 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Fail-Closed Error Triggers & >16M / >33M Split-Buffer Stress Entrypoints
+;; ---------------------------------------------------------------------------
+
+;; Fill n multi-byte signed keys (> 65535 span) with deterministic ties + extreme bounds at ends.
+(def- gen-large64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    (i64-vec-set (i64-vec-set v 0 9223372036854775807) 1 -9223372036854775808)
+    (let ((x (fx- (fxmod (fx* (fx+ i 13) 2654435761) 10000000) 5000000)))
+      (gen-large64 (i64-vec-set v i x) (fx+ i 1) n))))
+
+;; Fill n multi-byte signed i32 keys (> 65536 span) with ties + INT32_MIN/MAX at ends.
+(def- gen-large32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    (i32-vec-set (i32-vec-set v 0 2147483647) 1 -2147483648)
+    (let ((x (fx- (fxmod (fx* (fx+ i 19) 2654435761) 10000000) 5000000)))
+      (gen-large32 (i32-vec-set v i x) (fx+ i 1) n))))
+
+;; Verify sorted (sk, sv) is ascending by sk with exact stability (tie breaks by ascending sv=orig_idx).
+(def- check-sorted-pair64-idx ((sk &i64-vec) (sv &i64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ka (i64-vec-ref sk (fx- i 1)))
+           (kb (i64-vec-ref sk i))
+           (va (i64-vec-ref sv (fx- i 1)))
+           (vb (i64-vec-ref sv i))
+           (ok (if (u64= ka kb) (fx< va vb) (lt64 ka kb))))
+      (if ok (check-sorted-pair64-idx sk sv (fx+ i 1) n) nil))))
+
+;; Verify sorted (sk: i64-vec, sv: i32-vec) is ascending by sk with exact stability on sv=orig_idx.
+(def- check-sorted-pair32-idx ((sk &i64-vec) (sv &i32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ka (i64-vec-ref sk (fx- i 1)))
+           (kb (i64-vec-ref sk i))
+           (va (i32-vec-ref sv (fx- i 1)))
+           (vb (i32-vec-ref sv i))
+           (ok (if (u64= ka kb) (fx< va vb) (lt64 ka kb))))
+      (if ok (check-sorted-pair32-idx sk sv (fx+ i 1) n) nil))))
+
+;; Verify sorted i64 output keys sk[i] == in-keys[sv[i]] for i32 payload indices sv[0..n) (0 LICM pressure).
+(def- check-i64-gather32-eq ((src &i64-vec) (perm32 &i32-vec) (got &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx< i 0) t)
+    ((u64= (i64-vec-ref got i) (i64-vec-ref src (i32-vec-ref perm32 i)))
+     (check-i64-gather32-eq src perm32 got (fx- i 1)))
+    (t nil)))
+
+;; Verify i32-vec v[0..n) is non-decreasing.
+(def- sorted-i32-lp ((v &i32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx< (i32-vec-ref v i) (i32-vec-ref v (fx- i 1))) nil)
+    (t (sorted-i32-lp v (fx+ i 1) n))))
+
+;; Compute XOR + sum fingerprint of i32-vec to prove exact multiset preservation across huge n.
+(def- multiset-i32-lp ((v &i32-vec) (i i64) (n i64) (xr int) (sm int)) -> (pair int int)
+  (if (fx>= i n)
+    (cons xr sm)
+    (let ((x (i32-vec-ref v i)))
+      (multiset-i32-lp v (fx+ i 1) n (u64-xor xr (u64+ (u64* (u64+ x 1) 11400714819323198485) 1)) (u64+ sm x)))))
+
+;; Verify i32-vec lane-by-lane equality keys[p[i]] == sk[i] (counts down to 0, 0 LICM pressure via pair-step).
+(def- check-i32-perm-eq-sorted ((keys &i32-vec) (p &i32-vec) (sk &i32-vec) (i i64)) -> bool
+  (if (fx< i 0)
+    t
+    (let ((idx (i32-vec-ref p i)))
+      (if (fx= (i32-vec-ref keys idx) (i32-vec-ref sk i))
+        (check-i32-perm-eq-sorted keys p sk (fx- i 1))
+        nil))))
+
+;; Dedicated >16,777,216 split-buffer verification (exercises n=16,777,217 across all i64 argsort/pair APIs).
+(def test-large-i64-16m () -> str
+  (let* ((n 16777217)
+         (keys (gen-large64 (i64-vec-make n 0) 0 n)))
+    (let ((pa (rs/radix-argsort-i64 keys)))
+      (assert-eq (i64-vec-len pa) n "large16m-asc-len")
+      (assert-eq (i64-vec-ref pa 0) 1 "large16m-asc-min-idx")
+      (assert-eq (i64-vec-ref pa (fx- n 1)) 0 "large16m-asc-max-idx")
+      (assert-true (valid-perm64-lp pa (u8-vec-make n 0) 0 n) "large16m-asc-bij")
+      (assert-true (stable-perm64-lp keys pa 1 n nil) "large16m-asc-stable"))
+    (let ((pd (rs/radix-argsort-i64-desc keys)))
+      (assert-eq (i64-vec-ref pd 0) 0 "large16m-desc-max-idx")
+      (assert-eq (i64-vec-ref pd (fx- n 1)) 1 "large16m-desc-min-idx")
+      (assert-true (valid-perm64-lp pd (u8-vec-make n 0) 0 n) "large16m-desc-bij")
+      (assert-true (stable-perm64-lp keys pd 1 n t) "large16m-desc-stable"))
+    (let ((sl (rs/radix-argsort-slice-i64! (fill-iota64 (i64-vec-make n 0) 0 n) keys 0 n nil)))
+      (assert-eq (i64-vec-ref sl 0) 1 "large16m-slice-min-idx")
+      (assert-eq (i64-vec-ref sl (fx- n 1)) 0 "large16m-slice-max-idx")
+      (assert-true (valid-perm64-lp sl (u8-vec-make n 0) 0 n) "large16m-slice-bij")
+      (assert-true (stable-perm64-lp keys sl 1 n nil) "large16m-slice-stable"))
+    (let* ((pr64 (rs/radix-sort-pairs-i64 keys (fill-iota64 (i64-vec-make n 0) 0 n)))
+           (sk (car pr64))
+           (sv (cdr pr64)))
+      (assert-eq (i64-vec-len sk) n "large16m-pairs64-klen")
+      (assert-eq (i64-vec-len sv) n "large16m-pairs64-vlen")
+      (assert-true (valid-perm64-lp sv (u8-vec-make n 0) 0 n) "large16m-pairs64-bij")
+      (assert-true (check-i64-gather-eq keys sv sk 0 n) "large16m-pairs64-key-fidelity")
+      (assert-true (check-sorted-pair64-idx sk sv 1 n) "large16m-pairs64-stable"))
+    (let* ((pr32 (rs/radix-sort-pairs-i64-i32 keys (fill-iota32 (i32-vec-make n 0) 0 n)))
+           (sk (car pr32))
+           (sv (cdr pr32)))
+      (assert-eq (i64-vec-len sk) n "large16m-pairs32-klen")
+      (assert-eq (i32-vec-len sv) n "large16m-pairs32-vlen")
+      (assert-true (valid-perm32-lp sv (u8-vec-make n 0) 0 n) "large16m-pairs32-bij")
+      (assert-true (check-i64-gather32-eq keys sv sk (fx- n 1)) "large16m-pairs32-key-fidelity")
+      (assert-true (check-sorted-pair32-idx sk sv 1 n) "large16m-pairs32-stable"))
+    (let* ((pk (gen-large64 (i64-vec-make n 0) 0 n))
+           (pp (rs/radix-argsort-pair-i64 pk keys nil)))
+      (assert-eq (i64-vec-len pp) n "large16m-pair-len")
+      (assert-true (valid-perm64-lp pp (u8-vec-make n 0) 0 n) "large16m-pair-bij")
+      (assert-true (check-pair-order-lp pk keys pp 1 n nil) "large16m-pair-order"))
+    "LARGE_16M_SPLIT_OK"))
+
+;; Dedicated >33,554,432 split-buffer verification for radix-argsort-i32 (n=33,554,433).
+(def test-large-i32-33m () -> str
+  (let* ((n 33554433)
+         (keys (gen-large32 (i32-vec-make n 0) 0 n))
+         (p (rs/radix-argsort-i32 keys))
+         (sk (rs/radix-sort-i32 keys)))
+    (assert-eq (i32-vec-len p) n "large33m-i32-len")
+    (assert-eq (i32-vec-len sk) n "large33m-i32-sk-len")
+    (assert-eq (i32-vec-ref p 0) 1 "large33m-i32-min-idx")
+    (assert-eq (i32-vec-ref p (fx- n 1)) 0 "large33m-i32-max-idx")
+    (assert-true (valid-perm32-lp p (u8-vec-make n 0) 0 n) "large33m-i32-bij")
+    (assert-true (stable-perm32-lp keys p 1 n) "large33m-i32-stable")
+    (assert-true (check-i32-perm-eq-sorted keys p sk (fx- n 1)) "large33m-i32-eq-sorted")
+    "LARGE_33M_I32_SPLIT_OK"))
+
+;; Verify i32-vec ceiling length n (134,217,723 or 134,217,724) avoids COW blowup across sort, sort!, & argsort.
+(def- check-i32-ceiling ((n i64) (in-arena-p bool) (label str)) -> str
+  (let* ((keys (gen-large32 (i32-vec-make n 0) 0 n))
+         (fp0 (multiset-i32-lp keys 0 n 0 0))
+         (mid (fxshr n 1)))
+    (let* ((s1 (if in-arena-p (with-arena (rs/radix-sort-i32 keys)) (rs/radix-sort-i32 keys)))
+           (fp1 (multiset-i32-lp s1 0 n 0 0)))
+      (assert-eq (i32-vec-len s1) n (cat label ": sort len"))
+      (assert-eq (i32-vec-ref s1 0) -2147483648 (cat label ": sort min"))
+      (assert-eq (i32-vec-ref s1 (fx- n 1)) 2147483647 (cat label ": sort max"))
+      (assert-true (sorted-i32-lp s1 1 n) (cat label ": sort order"))
+      (assert-true (and (u64= (car fp0) (car fp1)) (u64= (cdr fp0) (cdr fp1))) (cat label ": sort multiset"))
+      (let ((ps (if in-arena-p (with-arena (rs/radix-argsort-i32 s1)) (rs/radix-argsort-i32 s1))))
+        (assert-eq (i32-vec-len ps) n (cat label ": sorted-argsort len"))
+        (assert-eq (i32-vec-ref ps 0) 0 (cat label ": sorted-argsort first"))
+        (assert-eq (i32-vec-ref ps (fx- n 1)) (fx- n 1) (cat label ": sorted-argsort last"))))
+    (let* ((s2 (if in-arena-p
+                 (with-arena (rs/radix-sort-i32! (vec-append (vec-sub keys 0 mid) (vec-sub keys mid n))))
+                 (rs/radix-sort-i32! (vec-append (vec-sub keys 0 mid) (vec-sub keys mid n)))))
+           (fp2 (multiset-i32-lp s2 0 n 0 0)))
+      (assert-eq (i32-vec-len s2) n (cat label ": sort! len"))
+      (assert-true (sorted-i32-lp s2 1 n) (cat label ": sort! order"))
+      (assert-true (and (u64= (car fp0) (car fp2)) (u64= (cdr fp0) (cdr fp2))) (cat label ": sort! multiset")))
+    (let ((p (if in-arena-p (with-arena (rs/radix-argsort-i32 keys)) (rs/radix-argsort-i32 keys))))
+      (assert-eq (i32-vec-len p) n (cat label ": argsort len"))
+      (assert-eq (i32-vec-ref p 0) 1 (cat label ": argsort min"))
+      (assert-eq (i32-vec-ref p (fx- n 1)) 0 (cat label ": argsort max"))
+      (assert-true (valid-perm32-lp p (u8-vec-make n 0) 0 n) (cat label ": argsort bij"))
+      (assert-true (stable-perm32-lp keys p 1 n) (cat label ": argsort stable")))
+    (cat "CEILING_OK_" label)))
+
+;; Dedicated 512 MiB i32-vec ceiling test at n = 134,217,723 (top-level).
+(def test-i32-ceiling-723 () -> str
+  (check-i32-ceiling 134217723 nil "134217723"))
+
+;; Dedicated 512 MiB i32-vec ceiling test at n = 134,217,724 (top-level).
+(def test-i32-ceiling-724 () -> str
+  (check-i32-ceiling 134217724 nil "134217724"))
+
+;; Dedicated 512 MiB i32-vec ceiling test inside caller with-arena at n = 134,217,723.
+(def test-i32-ceiling-arena-723 () -> str
+  (check-i32-ceiling 134217723 t "134217723_ARENA"))
+
+;; Dedicated 512 MiB i32-vec ceiling test inside caller with-arena at n = 134,217,724.
+(def test-i32-ceiling-arena-724 () -> str
+  (check-i32-ceiling 134217724 t "134217724_ARENA"))
+
+;; Fail-closed error trigger: mismatched key/val lengths in radix-sort-pairs-i64.
+(def err-pair64-mismatch () -> i64
+  (i64-vec-len (car (rs/radix-sort-pairs-i64 (i64-vec-make 3 0) (i64-vec-make 2 0)))))
+
+;; Fail-closed error trigger: mismatched key/val lengths in radix-sort-pairs-i64-i32.
+(def err-pair32-mismatch () -> i64
+  (i64-vec-len (car (rs/radix-sort-pairs-i64-i32 (i64-vec-make 3 0) (i32-vec-make 4 0)))))
+
+;; Fail-closed error trigger: mismatched key lengths in radix-argsort-pair-i64.
+(def err-twokey-mismatch () -> i64
+  (i64-vec-len (rs/radix-argsort-pair-i64 (i64-vec-make 5 0) (i64-vec-make 6 0) nil)))
+
+;; Fail-closed error trigger: invalid slice bounds in radix-argsort-slice-i64!.
+(def err-slice-oob () -> i64
+  (i64-vec-len (rs/radix-argsort-slice-i64! (i64-vec-make 4 0) (i64-vec-make 4 0) 2 9 nil)))
+
+;; Pure test entry point following tests/run_pkg_test.aln convention (no top-level call).
+(def main () -> str
+  (let* ((h1 (test-i64-sizes-and-bounds))
+         (h2 (test-i32-all))
+         (h3 (test-i64-100k))
+         (h4 (test-argsort-stability))
+         (h5 (test-pairs-slice-and-twokey)))
+    (cat "ALL_TESTS_PASSED radix_sort h1=" (str h1) " h2=" (str h2)
+         " h3=" (str h3) " h4=" (str h4) " h5=" (str h5))))
