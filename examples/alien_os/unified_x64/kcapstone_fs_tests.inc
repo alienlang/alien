@@ -3189,7 +3189,7 @@ static _Noreturn void afs_test_cut1_smp(void) {
     poweroff(0);
 }
 
-static _Noreturn void capstone_run_afs_test(u64 mode) {
+_Noreturn void capstone_run_afs_test(u64 mode) {
     if (mode == 193) afs_test_ops();
     if (mode == 194) afs_test_cut();
     if (mode == 195) afs_test_compact();

@@ -3,8 +3,8 @@
 #define ALIEN_OS_BOOT_BENCH_PROTOCOL_H
 
 #include <stdint.h>
-#include "alienfs.h"
 
+#define ALIENFS_DEFER_CMDLINE "alienfs.defer"
 /* Do not request packed COM1 on a real UART. */
 #define ALIENOS_KVM_BENCH_CMDLINE ALIENFS_DEFER_CMDLINE " alienos.packed-com1"
 

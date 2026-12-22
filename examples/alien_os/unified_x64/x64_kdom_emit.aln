@@ -528,9 +528,22 @@
       (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)
       (a/lbl "_end")))
 
-  ;; Emit x64_kdom_fsm.o exporting kpool_op, kdom_run, dom_spawn, stage_spawn (0 SIMD/x87, 0 red-zone).
+  ;; Owned Ring-0 domain/pool .bss symbols appended after internal 44,800 B workspace.
+  ;; Replaces kdomain.c globals while preserving 64 B alignment on objs and caps_all.
+  (def- kdom-bss-defs () -> (map str (vec i64))
+    (put (put (put (put (put (put (map)
+      "objs" (vec 3 44800 1024))
+      "caps_all" (vec 3 45824 16384))
+      "doms" (vec 3 62208 20096))
+      "frame_owner" (vec 3 82304 4096))
+      "dma_owner" (vec 3 86400 768))
+      "frame_lock" (vec 3 87168 4)))
+
+  ;; Emit x64_kdom_fsm.o exporting kpool_op, kdom_run, dom_spawn, stage_spawn, and Ring-0 domain/pool
+  ;; .bss state (0 SIMD/x87, 0 red-zone).
   (def emit-kdom-obj ((out-path str)) -> bool !fs
     (let* ((eb 9)
+           (defs (kdom-bss-defs))
            (ro (bytes-concat (list "frame_free outside the pool" (bytes-byte 0)
                                    "phys_free_frame" (bytes-byte 0)
                                    "domain fsm ring overflow" (bytes-byte 0)
@@ -560,5 +573,5 @@
                          (a/fn-syms-from-lbls
                            (list "kpool_op" "kdom_run" "dom_spawn" "stage_spawn" "_end")
                            lbls nil)
-                         (a/build-ext-syms (kdom-exts) nil))))
-      (a/write-elf-obj out-path text ro 44800 r-tx syms 5))))
+                         (a/build-ext-or-def-syms (kdom-exts) defs nil))))
+      (a/write-elf-obj out-path text ro 87184 r-tx syms 5))))

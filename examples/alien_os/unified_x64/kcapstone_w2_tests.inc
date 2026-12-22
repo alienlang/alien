@@ -825,7 +825,7 @@ static _Noreturn void w2_test_neg5_nogesture(void) {
     poweroff(0);
 }
 
-static _Noreturn void capstone_run_w2_test(u64 mode) {
+_Noreturn void capstone_run_w2_test(u64 mode) {
     if (mode == 134) w2_test_neg3c_w2();
     if (mode == 141) w2_test_neg4_gpu();
     if (mode == 142) w2_test_neg4_gpu_stall();

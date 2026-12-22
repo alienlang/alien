@@ -5,6 +5,7 @@
 (import stage1_kvm_vmm_elf :as elf)
 (import stage1_kvm_vmm_tpm :as tpm)
 
+(export-c "s1_aln_nvram_init" aln-nvram-init () -> u32)
 (export-c "s1_aln_nvram_load" aln-nvram-load
   ((data c-ptr) (length c-ptr) (tpm-num u32) (name c-ptr)) -> u32)
 (export-c "s1_aln_nvram_store" aln-nvram-store
@@ -30,6 +31,9 @@
 
 ;; Narrow fixnum-safe int to i64.
 (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; C-ABI callback forwarder for libtpms nvram_init.
+(def aln-nvram-init () -> i64 0)
 
 ;; C-ABI callback forwarder for libtpms nvram_loaddata.
 (def aln-nvram-load ((data int) (length int) (tpm-num i64) (name int)) -> i64 !ffi

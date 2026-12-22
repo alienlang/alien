@@ -204,15 +204,9 @@ _Static_assert(CONSENT_TICKET_CAP == 16 && CAP_ERR_DEV_FAULT == 24u && CAP_ERR_D
                "Consent/error/floor constants ABI mismatch with capstone_boot_leaves.aln / "
                "capstone_kcap2_leaves.aln");
 _Static_assert(U_HEAP == 0x40100000ull && U_HEAP_END == 0x40180000ull &&
-                   G_BOOT_INFO_FLAG_CAPSTONE == 1u && G_BOOT_INFO_FLAG_TPM == 4u,
-               "Boot/heap constants ABI mismatch with capstone_boot_leaves.aln");
-
-/* Freestanding Typed Alien-S Capstone Kernel leaves (capstone_kcap{,2,3,4,5,6,7}_leaves.aln +
- * capstone_boot_leaves.aln). */
-extern i64 kcap_boot_s1_slot_all(const u8 *sec0, i64 slen, u8 *vbuf, i64 vlen, u8 *aosu1, i64 alen);
-extern i64 kcap5_misc_op(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
-extern i64 kcap8_s1_boot_fsm(u8 *kcs, i64 klen, u8 *aosu1, i64 alen, u8 *ctx, i64 clen);
-extern i64 kcap8_fsm_step(u8 *kcs, i64 klen, u8 *doms, i64 dlen, u8 *vm, i64 vmlen);
+                   G_BOOT_INFO + 12ull == 0x620Cull && G_BOOT_INFO_FLAG_CAPSTONE == 1u &&
+                   G_BOOT_INFO_FLAG_TPM == 4u,
+               "Boot/heap constants ABI mismatch with capstone_boot_leaves.aln & x64_kcap3_emit");
 
 struct kcap_state {
   volatile u64 health_state, health_dirty, svc_inval_epoch, next_dom_gen;
@@ -239,15 +233,16 @@ struct kcap_state {
   int neg_probe_mode;
   u32 res_pad;
 };
-_Static_assert(
-    sizeof(struct kcap_state) == 336 && offsetof(struct kcap_state, boot_id) == 264 &&
-        offsetof(struct kcap_state, next_reply_tok) == 272 &&
-        offsetof(struct kcap_state, live_egress_epoch) == 280 &&
-        offsetof(struct kcap_state, space_epoch) == 288 &&
-        offsetof(struct kcap_state, space_needs_reconcile) == 320 &&
-        offsetof(struct kcap_state, wave3_mode) == 324 &&
-        offsetof(struct kcap_state, neg_probe_mode) == 328,
-    "kcap_state ABI mismatch with capstone_kcap4/5_leaves.aln / capstone_nb4_leaves.aln");
+_Static_assert(sizeof(struct kcap_state) == 336 && offsetof(struct kcap_state, health_state) == 0 &&
+                   offsetof(struct kcap_state, init_slot) == 88 &&
+                   offsetof(struct kcap_state, boot_id) == 264 &&
+                   offsetof(struct kcap_state, next_reply_tok) == 272 &&
+                   offsetof(struct kcap_state, live_egress_epoch) == 280 &&
+                   offsetof(struct kcap_state, space_epoch) == 288 &&
+                   offsetof(struct kcap_state, space_needs_reconcile) == 320 &&
+                   offsetof(struct kcap_state, wave3_mode) == 324 &&
+                   offsetof(struct kcap_state, neg_probe_mode) == 328,
+               "kcap_state ABI mismatch with capstone_kcap4/5_leaves.aln / x64_kcap3_emit.aln");
 
 /* Shared Capstone state & helpers exported by kcapstone.c for knetbroker.c. */
 extern volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
@@ -273,59 +268,42 @@ int capstone_afs_halt_serialized(void);
 int capstone_afs_halted_schedlocked(void);
 int capstone_afs_writer_reserved_locked(unsigned slot);
 int cap_mem_eq(const u8 *a, const u8 *b, u64 n);
-i64 cap_tlb_shoot_sync(u32 mask, u64 va);
-int cap_tlb_shoot_dom(unsigned slot, u64 va);
-static inline u16 cap_rd_u16(const u8 *p, u64 off) {
-  return (u16)(p[off] | ((u16)p[off + 1] << 8));
-}
-int cap_health_begin_advance(void);
-void cap_health_finish_advance(int ok);
+u16 cap_rd_u16(const u8 *p, u64 off);
 
 #ifdef CAPSTONE_W1_TESTS
-extern i64 kcap_test_all_op(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
-extern i64 kcap_test_v21_drv(u8 *kcs_p, i64 klen, u8 *doms_p, i64 dlen, u8 *fc, i64 flen);
-extern i64 kcap_test_v21_loop2(u8 *kcs_p, i64 klen, u8 *doms_p, i64 dlen, u8 *fc, i64 flen);
-u32 cap_test_set_health_state(u32 state);
 extern volatile int g_lifecycle_lock_owner;
-/* Wave-3 NetBroker test-only inspection & fault-injection entrypoints (defined in knetbroker.c
- * strictly under #ifdef CAPSTONE_W1_TESTS so release unified.elf has ZERO test symbols). */
-i64 nb_test_ctrl(i64 op, i64 a0, i64 a1);
-int nb_test_script(u64 mode, unsigned s0, unsigned s1, u64 p0, u64 p1, u64 p2, const u8 *pl,
-                   const u8 *cid, u64 *ot);
+/* Wave-3 NetBroker & AlienFS test-only inspection and fault-injection entrypoints (emitted in
+ * x64_kcap_test3.o strictly under CAPSTONE_W1_TESTS so release unified.elf has 0 test symbols). */
 void nb_test_nic_state(int *live, int *term, u64 *closed_gen);
 void nb_test_tx_hold_state(u32 *draining_cnt, u32 *inflight_refs, u32 *grant_conns);
-#define nb_test_in_flight() ((u32)nb_test_ctrl(0, 0, 0))
-#define nb_test_free_pool_slots() ((u32)nb_test_ctrl(1, 0, 0))
-#define nb_test_net_idx_calls() ((u64)nb_test_ctrl(23, 0, 0))
-#define nb_test_grant_live_conns(gid) ((u32)nb_test_ctrl(2, (i64)(gid), 0))
-#define nb_test_set_wire_op_id(val) ((u64)nb_test_ctrl(3, (i64)(val), 0))
-#define nb_test_set_grant_conns(gid, val) ((u32)nb_test_ctrl(4, (i64)(gid), (i64)(val)))
-#define nb_test_saturate_pool(busy) ((void)nb_test_ctrl(5, (busy) ? 1 : 0, 0))
-#define nb_test_saturate_inflight(hold) ((void)nb_test_ctrl(6, (hold) ? 1 : 0, 0))
-#define nb_test_set_grant_concurrency(mc, ed) ((void)nb_test_ctrl(22, (mc), (ed)))
-#define nb_test_set_tx_owner_locked(i, d, g, a)                                                    \
-  ((void)nb_test_ctrl(100, ((i64)(d) << 16) | (((a) ? 1 : 0) << 8) | (i), (i64)(g)))
-#define nb_test_force_vnet_reset_drain() ((int)nb_test_ctrl(101, 0, 0))
-#define nb_test_stale_tx_release_check() nb_test_script(1, ST_ND, 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_teardown_vs_idx_race(ng) nb_test_script(2, ST_ND, 0, (ng), 0, 0, 0, 0, 0)
-#define nb_test_late_rx_reuse_check() nb_test_script(3, ST_ND, 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_kernel_ticket_handoff_check() nb_test_script(4, ST_ND, 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_deferred_reply_expired_check(ds) nb_test_script(5, (ds), 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_r14_fetch_expire_check(ds) nb_test_script(6, (ds), 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_slot_state_machine_check(ng) nb_test_script(7, ST_ND, 0, (ng), 0, 0, 0, 0, 0)
-#define nb_test_kernel_reserve_drain_check(s) nb_test_script(8, (s), 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_delayed_respawn_check(og, s) nb_test_script(9, (s), 0, (og), 0, 0, 0, 0, 0)
-#define nb_test_forged_files_inject(s, fs, hc, fva, m, ot)                                         \
-  nb_test_script(10, (s), (fs), (hc), (fva), (u64)(i64)(m), 0, 0, (ot))
-#define nb_test_rx_forged_dst_inject(s, bm, ot)                                                    \
-  nb_test_script(11, (s), 0, (bm) ? 1ull : 0ull, 0, 0, 0, 0, (ot))
-#define nb_test_rx_used_len_overflow_check() nb_test_script(12, ST_ND, 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_draining_timer_wake_check() nb_test_script(13, ST_ND, 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_gated_reset_closed_nic_check() nb_test_script(14, ST_ND, 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_consent_tx_cut1_check() nb_test_script(15, ST_ND, 0, 0, 0, 0, 0, 0, 0)
-#define nb_test_consent_stepc_cut1_race(s, hc, pl, cid)                                            \
-  nb_test_script(16, (s), 0, (hc), 0, 0, (pl), (cid), 0)
+void nb_test_saturate_pool(int busy);
+void nb_test_saturate_inflight(int hold);
+void nb_test_set_grant_concurrency(i64 mc, i64 ed);
+void nb_test_set_tx_owner_locked(i64 i, i64 d, u64 g, int a);
 void afs_test_cut1_pause_wait(void);
+u32 nb_test_in_flight(void);
+u32 nb_test_free_pool_slots(void);
+u32 nb_test_grant_live_conns(i64 gid);
+u32 nb_test_set_grant_conns(i64 gid, i64 val);
+u64 nb_test_net_idx_calls(void);
+u64 nb_test_set_wire_op_id(u64 val);
+int nb_test_force_vnet_reset_drain(void);
+int nb_test_stale_tx_release_check(void);
+int nb_test_teardown_vs_idx_race(u64 ng);
+int nb_test_late_rx_reuse_check(void);
+int nb_test_kernel_ticket_handoff_check(void);
+int nb_test_deferred_reply_expired_check(unsigned ds);
+int nb_test_r14_fetch_expire_check(unsigned ds);
+int nb_test_slot_state_machine_check(u64 ng);
+int nb_test_kernel_reserve_drain_check(unsigned s);
+int nb_test_delayed_respawn_check(u64 og, unsigned s);
+int nb_test_forged_files_inject(unsigned s, unsigned fs, u64 hc, u64 fva, int m, u64 *ot);
+int nb_test_rx_forged_dst_inject(unsigned s, int bm, u64 *ot);
+int nb_test_rx_used_len_overflow_check(void);
+int nb_test_draining_timer_wake_check(void);
+int nb_test_gated_reset_closed_nic_check(void);
+int nb_test_consent_tx_cut1_check(void);
+int nb_test_consent_stepc_cut1_race(unsigned s, u64 hc, const u8 *pl, const u8 *cid);
 #endif
 
 #endif

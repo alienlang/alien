@@ -3,19 +3,44 @@
 
 (import kvm_boot_com1 :as com1)
 
-(extern-c c-io-allowed "boot_policy_io_allowed"
-  ((port u32) (dir u32) (sz u32) (cnt u32) (packed-tx i32) (dlab i32)) -> i32)
-(extern-c c-kvm-run-size "boot_policy_kvm_run_size" () -> u64)
-(extern-c c-io-payload-valid "boot_policy_io_payload_valid"
-  ((sz u32) (cnt u32) (off u64) (map-size u64)) -> i32)
-(extern-c c-hybrid-span-valid "boot_policy_hybrid_span_valid"
-  ((start u64) (end u64)) -> i32)
-(extern-c c-dirty-bitmap-valid "boot_policy_dirty_bitmap_valid"
-  ((base-page u64) (pages u64) (bits c-ptr) (words u64)) -> i32)
-(extern-c c-snapshot-ram-valid "boot_policy_snapshot_ram_valid"
-  ((guest-addr u64) (clean-addr u64) (clean-bytes u64)) -> i32)
-(extern-c c-path-arg-valid "boot_policy_path_arg_valid"
-  ((path c-str)) -> i32)
+(extern-c c-policy-test "boot_policy_test"
+  ((op i32) (a u64) (b u64) (c u64) (d u64)) -> u64)
+
+;; Dispatch boot_policy_test(0..5) for I/O, payload, hybrid-span, bitmap, and snapshot-RAM checks.
+(def- c-io-allowed ((port i64) (dir i64) (sz i64) (cnt i64) (packed i64) (dlab i64)) -> i64 !ffi
+  (let ((a (fx+ port (fx+ (if (fx= packed 0) 0 65536) (if (fx= dlab 0) 0 16777216)))))
+    (if (= (c-policy-test 0 a dir sz cnt) 0) 0 1)))
+
+;; Return sizeof(struct kvm_run) from C UAPI.
+(def- c-kvm-run-size () -> int !ffi (c-policy-test 1 0 0 0 0))
+
+;; Check boot_io_payload_valid via boot_policy_test(2).
+(def- c-io-payload-valid ((sz i64) (cnt int) (off int) (map-size int)) -> i64 !ffi
+  (if (= (c-policy-test 2 sz cnt off map-size) 0) 0 1))
+
+;; Check boot_hybrid_span_valid via boot_policy_test(3).
+(def- c-hybrid-span-valid ((start int) (end int)) -> i64 !ffi
+  (if (= (c-policy-test 3 start end 0 0) 0) 0 1))
+
+;; Check boot_dirty_bitmap_valid via boot_policy_test(4).
+(def- c-dirty-bitmap-valid ((base int) (pages int) (bits int) (words i64)) -> i64 !ffi
+  (if (= (c-policy-test 4 base pages bits words) 0) 0 1))
+
+;; Check boot_snapshot_ram_valid via boot_policy_test(5).
+(def- c-snapshot-ram-valid ((g int) (c int) (n i64)) -> i64 !ffi
+  (if (= (c-policy-test 5 g c n 0) 0) 0 1))
+
+;; Check boot_path_arg_valid via boot_policy_test(6) using a NUL-terminated FFI buffer.
+(def- c-path-arg-valid ((path str)) -> i64 !ffi
+  (let* ((n (len path))
+         (buf (ffi-alloc-buf (fx+ n 1))))
+    (if (= buf 0)
+      0
+      (let* ((_ (if (fx> n 0) (ffi-write-bytes buf n path) nil))
+             (_ (ffi-write-u8 buf n 0))
+             (r (if (= (c-policy-test 6 buf 0 0 0) 0) 0 1)))
+        (ffi-free-buf buf (fx+ n 1))
+        r))))
 
 ;; Guest RAM size (8 MiB) matching kvm_boot.c.
 (def- guest-ram-size () -> i64 8388608)

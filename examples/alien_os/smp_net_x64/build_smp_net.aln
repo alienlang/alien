@@ -396,9 +396,9 @@
          (vmma-err (if (fx> (len vmm-err) 0) vmm-err
                      (verify-dump "build/alien-ir-verify" (cat work "/kvm-vmm-leaves.a64.airdump") t 22 "vmm AArch64")))
          (vnx-err (if (fx> (len vmma-err) 0) vmma-err
-                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.x64.airdump") t 19 "vnet x86-64")))
+                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.x64.airdump") t 22 "vnet x86-64")))
          (vna-err (if (fx> (len vnx-err) 0) vnx-err
-                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.a64.airdump") t 22 "vnet AArch64"))))
+                    (verify-dump "build/alien-ir-verify" (cat work "/vmm-vnet-leaves.a64.airdump") t 25 "vnet AArch64"))))
     (if (fx> (len vna-err) 0)
       (progn (print-err (cat "FAIL: vmm/vnet MIR gate: " vna-err)) nil)
       (and (run-ok (list as "--64" "-I" work "-o" vmm-o (cat work "/kvm-vmm-leaves.S")) 120)

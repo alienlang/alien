@@ -20,8 +20,9 @@
   (extern-c c-stat "stat" ((path c-str) (st c-ptr)) -> i32)
   (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
   (extern-c c-sigtimedwait "sigtimedwait" ((set c-ptr) (info c-ptr) (ts c-ptr)) -> i32)
-  (extern-c c-vm-prep-elf "kb_vm_prep_elf" ((kern c-str) (slot i32) (hybrid i32) (out-entry c-ptr)) -> i32)
-  (extern-c c-vm-elf-op "kb_vm_elf_op" ((slot i32) (op i32) (arg c-ptr)) -> i32)
+  (extern-c c-elf-slot "kb_elf_slot" ((slot i32)) -> c-ptr)
+  (extern-c c-vm-load-elf "kb_vm_load_elf" ((kern c-str) (img c-ptr) (hybrid i32)) -> i32)
+  (extern-c c-vm-reg-ram "kb_vm_register_ram" ((vm c-ptr) (img c-ptr) (hybrid i32)) -> i32)
   (extern-c c-fork-child "kb_fork_exec_child"
     ((base c-str) (use-ns i32) (wfd i32) (umap c-str) (ulen u64) (gmap c-str) (glen u64)) -> i32)
   (extern-c c-close "close" ((fd i32)) -> i32)
@@ -274,7 +275,7 @@
                  (print-err (cat "kvm_boot: mmap 8 MiB guest RAM: " (err-str (c-errno)))) 1)
                 ((and warm (not (fx= (c-madvise ram 8388608 10) 0)))
                  (print-err (cat "kvm_boot: MADV_DONTFORK guest RAM: " (err-str (c-errno)))) 1)
-                ((not (fx= (c-vm-elf-op slot hybrid vm) 0)) 1)
+                ((not (fx= (c-vm-reg-ram vm (c-elf-slot slot) hybrid) 0)) 1)
                 (t (vblk/vblk-init vm ro hybrid) (vm-finish-vcpu vm kvm-fd vm-fd)))))))))
 
   ;; Load ELF, open backing disk, open /dev/kvm, create VM/RAM/vCPU; slot=-1 for transient ELF.
@@ -282,32 +283,29 @@
     (let* ((ro (if (not (fx= (fxand flags 1) 0)) 1 0))
            (hybrid (if (not (fx= (fxand flags 2) 0)) 1 0))
            (warm (or (fx>= slot 0) (not (fx= (fxand flags 8) 0))))
-           (ebuf (ffi-alloc-buf 8)))
-      (if (= ebuf 0)
+           (img (c-elf-slot slot)))
+      (ffi-memset img 0 1576)
+      (if (not (fx= (c-vm-load-elf kern img hybrid) 0))
         1
-        (let ((erc (c-vm-prep-elf kern slot hybrid ebuf)))
-          (if (not (fx= erc 0))
-            (progn (ffi-free-buf ebuf 8) 1)
-            (let* ((entry (ffi-read-u64 ebuf 0))
-                   (_ (ffi-free-buf ebuf 8)))
-              (ffi-memset vm 0 496)
-              (ffi-write-i32 vm 0 -1)
-              (ffi-write-i32 vm 4 -1)
-              (ffi-write-i32 vm 8 -1)
-              (ffi-write-i32 vm 12 -1)
-              (ffi-write-u64 vm 64 entry)
-              (let ((rc
-                      (if (not (fx= (vblk/vblk-open-disk vm disk ro) 0))
-                        1
-                        (let ((kfd (kvm-open-checked kvm-dev)))
-                          (if (fx< kfd 0)
-                            (if (fx= kfd -77) 77 1)
-                            (progn
-                              (ffi-write-i32 vm 0 kfd)
-                              (vm-setup-mem-vcpu vm kfd slot hybrid ro warm)))))))
-                (if (not (fx= rc 0)) (vm-destroy vm) nil)
-                (if (or (fx< slot 0) (not (fx= rc 0))) (c-vm-elf-op slot 3 0) nil)
-                rc)))))))
+        (let ((entry (ffi-read-u64 img 0)))
+          (ffi-memset vm 0 496)
+          (ffi-write-i32 vm 0 -1)
+          (ffi-write-i32 vm 4 -1)
+          (ffi-write-i32 vm 8 -1)
+          (ffi-write-i32 vm 12 -1)
+          (ffi-write-u64 vm 64 entry)
+          (let ((rc
+                  (if (not (fx= (vblk/vblk-open-disk vm disk ro) 0))
+                    1
+                    (let ((kfd (kvm-open-checked kvm-dev)))
+                      (if (fx< kfd 0)
+                        (if (fx= kfd -77) 77 1)
+                        (progn
+                          (ffi-write-i32 vm 0 kfd)
+                          (vm-setup-mem-vcpu vm kfd slot hybrid ro warm)))))))
+            (if (not (fx= rc 0)) (vm-destroy vm) nil)
+            (if (or (fx< slot 0) (not (fx= rc 0))) (vm-free-elf slot) nil)
+            rc)))))
 
   ;; Dispatch pinned x86-64 KVM vCPU/VM ioctl opcodes (0..9) without a C switch shim.
   (def kvm-ioctl ((vm int) (op i64) (arg int)) -> i64 !ffi
@@ -664,8 +662,37 @@
                     ((and ns (fx= (cdr fr) 125)) 1)
                     (t -1))))))))))
 
+  ;; Copy staged ELF segments [i..nsegs) from ElfImage into guest RAM.
+  (def- copy-elf-segs ((img int) (ram int) (i i64) (nsegs i64)) -> bool !ffi
+    (if (fx>= i nsegs)
+      t
+      (let* ((off (fx+ 8 (fx* i 24)))
+             (addr (ffi-read-u64 img off))
+             (fsz (ffi-read-u64 img (fx+ off 8)))
+             (data (ffi-read-u64 img (fx+ off 16))))
+        (if (and (> fsz 0) (not (= data 0))) (ffi-memcpy (ffi-ptr-add ram addr) data fsz) nil)
+        (copy-elf-segs img ram (fx+ i 1) nsegs))))
+
+  ;; Unmap staged ELF segment buffers [i..nsegs) from ElfImage.
+  (def- free-elf-segs ((img int) (i i64) (nsegs i64)) -> bool !ffi
+    (if (fx>= i nsegs)
+      t
+      (let* ((off (fx+ 8 (fx* i 24)))
+             (fsz (ffi-read-u64 img (fx+ off 8)))
+             (data (ffi-read-u64 img (fx+ off 16))))
+        (if (not (= data 0)) (c-munmap data fsz) nil)
+        (free-elf-segs img (fx+ i 1) nsegs))))
+
   ;; Re-copy staged ELF segments for warm slot `slot` into guest RAM.
-  (def vm-copy-elf ((slot i64) (ram int)) -> bool !ffi (c-vm-elf-op slot 2 ram) t)
+  (def vm-copy-elf ((slot i64) (ram int)) -> bool !ffi
+    (let* ((img (c-elf-slot slot))
+           (nsegs (ffi-read-u32 img 1544)))
+      (copy-elf-segs img ram 0 (if (fx< nsegs 64) nsegs 64))))
 
   ;; Free staged ELF buffers for warm slot `slot`.
-  (def vm-free-elf ((slot i64)) -> bool !ffi (c-vm-elf-op slot 3 0) t))
+  (def vm-free-elf ((slot i64)) -> bool !ffi
+    (let* ((img (c-elf-slot slot))
+           (nsegs (ffi-read-u32 img 1544)))
+      (free-elf-segs img 0 (if (fx< nsegs 64) nsegs 64))
+      (ffi-memset img 0 1576)
+      t)))
