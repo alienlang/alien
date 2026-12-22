@@ -1954,14 +1954,10 @@
     (reverse acc)
     (let* ((blk (vec-ref blks b))
            (ps1 (if (and strip-lh (fx= b 0)) nil (xa-air-r4ml-ren-params (xa-air-blk-params blk) vren nil)))
-           (iv1
-             (xa-air-r2rl-sub-insts
-               (xa-air-r2u-ren-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) vren bset-n "" "" sfx
-                 nil)
-               pmap))
+           (iv1 (xa-air-rgp-clone-insts blk vren bset-n sfx pmap))
            (tm (xa-air-blk-term blk))
            (top (str (xa-air-term-op tm)))
-           (ta1 (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil) pmap nil))
+           (ta1 (xa-air-rgp-clone-ops (xa-air-term-args tm) vren bset-n sfx pmap))
            (tm1
              (if (and (not (null cont-nm)) (equal top "ret"))
                (xa-air-mk-jmp (xa-air-bref cont-nm ta1))
