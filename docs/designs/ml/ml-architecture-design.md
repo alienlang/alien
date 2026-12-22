@@ -46,8 +46,8 @@ M6 adds CUDA execution for supported tensor operations, device selection, a per-
 See **[`docs/designs/ml/alien-train-gpu-design.md`](alien-train-gpu-design.md)** (`77/77` Lean 4 proofs via `make verify-train`, `114/114` zero-spill PTX kernels) and [`docs/ml.md#alientrain-gpu-dual-arch-h100-sm_90a--a100-sm_80-training-lora--grpo`](../../ml.md#alientrain-gpu-dual-arch-h100-sm_90a--a100-sm_80-training-lora--grpo):
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../assets/bench/ml-train-h100-fp8-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../assets/bench/ml-train-h100-fp8-light.svg"><img src="../../assets/bench/ml-train-h100-fp8-light.svg" alt="AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs PyTorch + torchao Float8" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../assets/bench/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../assets/bench/ml-train-h100-light.svg"><img src="../../assets/bench/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 BF16 (sm_90a): 5/5 #1 vs PyTorch" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../assets/bench/ml/ml-train-h100-fp8-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../assets/bench/ml/ml-train-h100-fp8-light.svg"><img src="../../assets/bench/ml/ml-train-h100-fp8-light.svg" alt="AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs PyTorch + torchao Float8" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../assets/bench/ml/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../assets/bench/ml/ml-train-h100-light.svg"><img src="../../assets/bench/ml/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 BF16 (sm_90a): 5/5 #1 vs PyTorch" width="390"></picture>
 </p>
 
 - **H100 Native FP8 ([`results_h100_fp8.json`](../../../bench/ml/train/results_h100_fp8.json)):** `5/5 #1` vs `PyTorch 2.17 + torchao Float8 + torch.compile` (**1.085x-1.200x**, up to **+37.1%** over H100 BF16 on 8B GRPO, **5/5 lower VRAM**, **18.2x-187.5x** faster cold start).

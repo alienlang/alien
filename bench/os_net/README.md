@@ -4,14 +4,14 @@ Reproducible, apples-to-apples benchmark suite for AlienOS Networking v3 (`lib/o
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-net-1-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-net-1-light.svg">
-    <img alt="AlienNet v3 Suites 1-3 Throughput" src="../../docs/assets/bench/os-net-1-light.svg" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os/os-net-1-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os/os-net-1-light.svg">
+    <img alt="AlienNet v3 Suites 1-3 Throughput" src="../../docs/assets/bench/os/os-net-1-light.svg" width="390">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-net-2-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-net-2-light.svg">
-    <img alt="AlienNet v3 Suite 4 Memory and Wasm Bundles" src="../../docs/assets/bench/os-net-2-light.svg" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os/os-net-2-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os/os-net-2-light.svg">
+    <img alt="AlienNet v3 Suite 4 Memory and Wasm Bundles" src="../../docs/assets/bench/os/os-net-2-light.svg" width="390">
   </picture>
 </p>
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/otel/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator
 ;;; for Alien OpenTelemetry 7-workload benchmarks (bench/otel/results.json).
-;;; Generates 2 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;; Generates 2 width="390" publication-grade SVG cards under docs/assets/bench/otel/:
 ;;;   - otel-bench-{light,dark}.svg
 ;;; Usage: ./build/alien-run --lib-dir lib bench/otel/gen_charts.aln [--root <dir>] [--check]
 
@@ -182,7 +182,7 @@
      (if (and (sh/file-p path) (equal (read-file path) content))
        0
        (error (cat "stale Alien OTel SVG: " path " (run bench/otel/gen_charts.aln)"))))
-    ((sh/write-atomic path content 420) 0)
+    ((and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path content 420)) 0)
     (t (error (cat "failed to write " path)))))
 
 ;; Main entrypoint: load bench/otel/results.json and emit or verify both SVGs.
@@ -191,7 +191,7 @@
          (root (nth 0 pa)) (chk (nth 1 pa))
          (r (j/decode (read-file (sh/path-join root "bench/otel/results.json"))))
          (doc (if (car r) (cdr r) (error "parse otel failed")))
-         (out-dir (sh/path-join root "docs/assets/bench")))
+         (out-dir (sh/path-join root "docs/assets/bench/otel")))
     (emit-one (sh/path-join out-dir "otel-bench-light.svg") (build-otel-svg doc nil) chk)
     (emit-one (sh/path-join out-dir "otel-bench-dark.svg") (build-otel-svg doc t) chk)
     (print (if chk "[OK] both Alien OTel SVG charts are up to date" "[OK] wrote 2 Alien OTel SVG charts"))

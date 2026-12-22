@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml/train/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator
 ;;; for AlienTrain-GPU dual-arch results (bench/ml/train/results_h100.json & results.json).
-;;; Generates 6 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;; Generates 6 width="390" publication-grade SVG cards under docs/assets/bench/ml/:
 ;;;   - ml-train-h100-fp8-{light,dark}.svg
 ;;;   - ml-train-h100-{light,dark}.svg
 ;;;   - ml-train-a100-{light,dark}.svg
@@ -178,7 +178,7 @@
      (if (and (sh/file-p path) (equal (read-file path) content))
        0
        (error (cat "stale AlienTrain-GPU SVG: " path " (run bench/ml/train/gen_charts.aln)"))))
-    ((sh/write-atomic path content 420) 0)
+    ((and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path content 420)) 0)
     (t (error (cat "failed to write " path)))))
 
 ;; Main entrypoint: load both JSONs and generate or check all 4 SVGs.
@@ -191,7 +191,7 @@
          (d-fp8 (if (car r-fp8) (cdr r-fp8) (error "parse h100 fp8 failed")))
          (d-h100 (if (car r-h100) (cdr r-h100) (error "parse h100 failed")))
          (d-a100 (if (car r-a100) (cdr r-a100) (error "parse a100 failed")))
-         (out-dir (sh/path-join root "docs/assets/bench"))
+         (out-dir (sh/path-join root "docs/assets/bench/ml"))
          (f-title "AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs torchao")
          (f-sub "Native E4M3/E5M2, ABBA/BAAB vs PyTorch 2.17 + torchao Float8 (higher = better)")
          (f-foot "Source: bench/ml/train/results_h100_fp8.json | 77/77 Lean 4 proofs | 114/114 0-spill")

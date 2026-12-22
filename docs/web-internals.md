@@ -188,10 +188,10 @@ The core suite is the median of 5 runs; the 14-stack and extended suites are the
 ### Core suite (median of 5)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-1-light.svg"><img src="assets/bench/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-1-light.svg"><img src="assets/bench/web/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-2-light.svg"><img src="assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-3-light.svg"><img src="assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-4-light.svg"><img src="assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-4-light.svg"><img src="assets/bench/web/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
 **Headline results (`RUNS=5` core sweep, GCC 15.2.1 `-O3`):**
@@ -321,7 +321,7 @@ AlienWeb peaks at 3.69 to 6.30 MB across all three workloads. Python is CPython 
 ### Extended protocols & core sweep (`RUNS=5`)
 
 <p align="center">
-  <img src="assets/alienweb-protocols.svg" alt="AlienWeb Extended Protocol and Core HTTP/1.1 Benchmark Results (640px mobile-friendly)" width="640">
+  <img src="assets/charts/alienweb-protocols.svg" alt="AlienWeb Extended Protocol and Core HTTP/1.1 Benchmark Results (640px mobile-friendly)" width="640">
 </p>
 
 Matched `RUNS=5` alternating-order sweep (`W=4` workers) with exact per-round samples recorded in [`bench/web/results_protocols.json`](../bench/web/results_protocols.json) and rendered via [`bench/web/render_svg.aln`](../bench/web/render_svg.aln).
@@ -399,7 +399,7 @@ W2 uses pooled H2 handler workers, response HPACK caching, and batched writer ev
 
 ### TechEmpower-Style 5-Endpoint HTTP + AlienDB Benchmark & Starter API
 
-See the [TechEmpower-style benchmark](../bench/web/techempower/README.md) and the [AlienWeb benchmark overview chart](assets/alienweb-benchmarks.svg) for a 5-endpoint HTTP/1.1 + database suite (`/json`, `/db`, `/queries?queries=20`, `/fortunes`, `/updates?queries=20`).
+See the [TechEmpower-style benchmark](../bench/web/techempower/README.md) and the [AlienWeb benchmark overview chart](assets/charts/alienweb-benchmarks.svg) for a 5-endpoint HTTP/1.1 + database suite (`/json`, `/db`, `/queries?queries=20`, `/fortunes`, `/updates?queries=20`).
 
 It compares AlienWeb + AlienDB against Go, Bun, Node.js, and Python + SQLite on matched `W=4` workers.
 

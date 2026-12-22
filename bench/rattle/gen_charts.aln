@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/rattle/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator
 ;;; for Alien vs Rattle (anthropics/rattle) head-to-head results (bench/rattle/results.json).
-;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/lang/:
 ;;;   - rattle-awfy-{light,dark}.svg
 ;;;   - rattle-toolchain-{light,dark}.svg
 ;;; Usage: ./build/alien-run --lib-dir lib bench/rattle/gen_charts.aln [--root <dir>] [--check]
@@ -231,7 +231,7 @@
      (if (and (sh/file-p path) (equal (read-file path) content))
        0
        (error (cat "stale Rattle SVG: " path " (run bench/rattle/gen_charts.aln)"))))
-    ((sh/write-atomic path content 420) 0)
+    ((and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path content 420)) 0)
     (t (error (cat "failed to write " path)))))
 
 ;; Main entrypoint: load bench/rattle/results.json and emit or verify all 4 SVGs.
@@ -240,7 +240,7 @@
          (root (nth 0 pa)) (chk (nth 1 pa))
          (r (j/decode (read-file (sh/path-join root "bench/rattle/results.json"))))
          (doc (if (car r) (cdr r) (error "failed to parse bench/rattle/results.json")))
-         (out-dir (sh/path-join root "docs/assets/bench")))
+         (out-dir (sh/path-join root "docs/assets/bench/lang")))
     (emit-one (sh/path-join out-dir "rattle-awfy-light.svg") (build-awfy-card doc nil) chk)
     (emit-one (sh/path-join out-dir "rattle-awfy-dark.svg") (build-awfy-card doc t) chk)
     (emit-one (sh/path-join out-dir "rattle-toolchain-light.svg") (build-toolchain-card doc nil) chk)

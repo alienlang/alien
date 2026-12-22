@@ -148,14 +148,19 @@
 (def- build-renderer ((root str) (bin str)) -> bool (!io !fs-ro !exec)
   (build-alien-bin root "bench/touch/render_iteration_gif_core.aln" bin))
 
+;; Creates the parent directory of an output GIF (for example docs/assets/showcases/) before any writer runs.
+(def- ensure-out-dir ((path str)) -> bool !fs
+  (sh/mkdir-p (sh/dirname path)))
+
 ;; Render one platform GIF from real captured frames and verified JSON timings.
-(def- render-one ((bin str) (plat str) (timings str) (frames-dir str) (out-gif str)) -> bool (!io !fs-ro !exec)
+(def- render-one ((bin str) (plat str) (timings str) (frames-dir str) (out-gif str)) -> bool (!io !fs !fs-ro !exec)
   (if (not (sh/file-p timings))
     (progn
       (print (cat "[FAIL] missing timings JSON: " timings))
       nil)
     (let* ((argv (list bin "--platform" plat "--timings" timings
                        "--frames-dir" frames-dir "--out" out-gif))
+           (_mk (ensure-out-dir out-gif))
            (res (sh/exec-cmd argv "")))
       (if (= (at res 0) 0)
         (progn
@@ -246,8 +251,8 @@
 
 ;; Verify committed GIFs and timing JSON files under --check mode relative to repo root.
 (def- run-check ((root str)) -> i64 (!io !fs-ro !fs !try)
-  (let* ((ios-g (sh/path-join root "docs/assets/touch-iteration-ios.gif"))
-         (and-g (sh/path-join root "docs/assets/touch-iteration-android.gif"))
+  (let* ((ios-g (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif"))
+         (and-g (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif"))
          (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
          (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
          (and-j (sh/path-join root "bench/touch/iteration_timings_android.json"))
@@ -268,8 +273,8 @@
 ;; Construct default DriverOpts anchored at repo root.
 (def- default-driver-opts ((root str)) -> DriverOpts
   (make-driveropts nil nil nil nil "" "" ""
-    (sh/path-join root "docs/assets/touch-iteration-ios.gif")
-    (sh/path-join root "docs/assets/touch-iteration-android.gif")
+    (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif")
+    (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif")
     "" "stack" "800" "16" "2" "0" "" "" "" "" ""
     (sh/path-join root "bench/touch/iteration_timings_ios.json")
     (sh/path-join root "bench/touch/iteration_timings_android.json")))
@@ -513,6 +518,7 @@
                                       "--step" step "--diff-tol" diff-tol "--comment" sig)
                                 (append (if explicit-w (list "--width" width) nil)
                                         (if explicit-g (list "--gap" gap) nil)))))
+                      (_mk (ensure-out-dir out-gif))
                       (res (sh/exec-cmd base "")))
                  (if (= (at res 0) 0)
                    (progn
@@ -538,8 +544,8 @@
 ;; Render requested platform GIFs and automatically refresh the combined README GIF.
 (def- render-all ((root str) (frames-ios str) (t-ios str) (frames-and str) (t-and str))
     -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((ios-g (sh/path-join root "docs/assets/touch-iteration-ios.gif"))
-         (and-g (sh/path-join root "docs/assets/touch-iteration-android.gif"))
+  (let* ((ios-g (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif"))
+         (and-g (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif"))
          (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
          (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
          (and-j (sh/path-join root "bench/touch/iteration_timings_android.json"))
@@ -568,13 +574,14 @@
 
 ;; Transcode a 60 FPS studio MP4 side-by-side capture into a 50 FPS high-FPS
 ;; README GIF (840x630, 20 ms frame delay, deterministic bayer_scale=5 palette).
-(def- transcode-mp4-gif ((ffmpeg str) (in-mp4 str) (out-gif str)) -> bool (!io !fs-ro !exec)
+(def- transcode-mp4-gif ((ffmpeg str) (in-mp4 str) (out-gif str)) -> bool (!io !fs !fs-ro !exec)
   (if (not (sh/file-p in-mp4))
     (progn
       (print (cat "[FAIL] missing input mp4: " in-mp4))
       nil)
     (let* ((vf "fps=50,scale=840:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")
            (argv (list ffmpeg "-y" "-v" "error" "-i" in-mp4 "-vf" vf "-loop" "0" out-gif))
+           (_mk (ensure-out-dir out-gif))
            (res (sh/exec-cmd argv "")))
       (if (= (at res 0) 0)
         (progn
@@ -596,8 +603,8 @@
     -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((ff-opt (if (> (len ff-arg) 0) ff-arg (sh/which "ffmpeg")))
          (vid-ok (check-video-compositor root))
-         (ios-g (sh/path-join root "docs/assets/touch-iteration-ios.gif"))
-         (and-g (sh/path-join root "docs/assets/touch-iteration-android.gif"))
+         (ios-g (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif"))
+         (and-g (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif"))
          (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
          (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
          (and-j (sh/path-join root "bench/touch/iteration_timings_android.json")))

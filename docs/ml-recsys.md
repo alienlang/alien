@@ -22,10 +22,10 @@
 ## Measured Benchmarks (NVIDIA A100)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-1-light.svg"><img src="assets/bench/ml-recsys-1-light.svg" alt="Alien-ML A100 RecSys Core Benchmarks" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-2-light.svg"><img src="assets/bench/ml-recsys-2-light.svg" alt="Alien-ML A100 RecSys Interleaved & HSTU Benchmarks" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-3-light.svg"><img src="assets/bench/ml-tabular-3-light.svg" alt="Alien-ML A100 Low-Rank DCN-V2 Cross Benchmarks" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-4-light.svg"><img src="assets/bench/ml-tabular-4-light.svg" alt="Alien-ML A100 TensorCore Bilinear-FM Benchmarks" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-recsys-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-recsys-1-light.svg"><img src="assets/bench/ml/ml-recsys-1-light.svg" alt="Alien-ML A100 RecSys Core Benchmarks" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-recsys-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-recsys-2-light.svg"><img src="assets/bench/ml/ml-recsys-2-light.svg" alt="Alien-ML A100 RecSys Interleaved & HSTU Benchmarks" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-tabular-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-tabular-3-light.svg"><img src="assets/bench/ml/ml-tabular-3-light.svg" alt="Alien-ML A100 Low-Rank DCN-V2 Cross Benchmarks" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-tabular-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-tabular-4-light.svg"><img src="assets/bench/ml/ml-tabular-4-light.svg" alt="Alien-ML A100 TensorCore Bilinear-FM Benchmarks" width="390"></picture>
 </p>
 
 - **4-Stage Real-World E2E Validation (A100-40GB vs PyTorch `2.17.0a0` CUDA; [`results_a100_recsys_realworld_e2e.json`](../bench/ml/results_a100_recsys_realworld_e2e.json)):**

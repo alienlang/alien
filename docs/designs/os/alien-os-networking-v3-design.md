@@ -792,7 +792,7 @@ Every new v3 proof suite extracts strictly from a **dedicated zero-import scalar
 
 ## 8. (`anet-v3-5`) Apples-to-Apples Comparative Benchmark Methodology (`bench/os_net/`)
 
-Reproducible pure-Alien harness **`bench/os_net/run_bench.aln`** (`#!/usr/bin/env alien-run`, `--lib-dir lib`) writing **`bench/os_net/results.json`** and responsive Light/Dark SVG charts under `docs/assets/bench/` (`viewBox="0 0 386 H"`, `width="390"`, `effective_px >= 12.0px` on a `358px` phone viewport).
+Reproducible pure-Alien harness **`bench/os_net/run_bench.aln`** (`#!/usr/bin/env alien-run`, `--lib-dir lib`) writing **`bench/os_net/results.json`** and responsive Light/Dark SVG charts under `docs/assets/bench/os/` (`viewBox="0 0 386 H"`, `width="390"`, `effective_px >= 12.0px` on a `358px` phone viewport).
 
 ### 8.1 Measurement Discipline, Explicit Pairing Matrix & Anti-Gaming Rules
 

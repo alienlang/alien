@@ -62,7 +62,7 @@ All 6 Alien-compiled modules build with `build/alien --target wasm32-web -O1 --v
 ### Feasibility Scope
 - **Included in this build**:
   1. Dedicated GH Page at `https://alienlang.github.io/alien/playground/` on `gh-pages` (root `gh-pages/index.html` keeps redirecting to `./alienpic/` so existing bookmarks stay unbroken; root `README.md` links both).
-  2. Official Alien Cosmic Dark + Crisp Light themes and SVG brand assets (including new `docs/assets/alien-ml-icon{,-dark,-mono}.svg`).
+  2. Official Alien Cosmic Dark + Crisp Light themes and SVG brand assets (including new `docs/assets/alien-ml-icon{,-dark}.svg` and `docs/assets/icons/alien-ml-icon-mono.svg`).
   3. Top-level **4-Tab Workbench** (`Web`, `DB`, `Warehouse`, `ML`) beside the persistent live **AlienPic** preview (collapsible view switch below `960 px`).
   4. Prepopulated **AlienDB** OLTP tables + batched live event capture into **AlienDW** columnar `ALNDW1` tables (`users_dim`, `account_events`, `engagement_events`) with starter pack (2,200 total rows) + downloadable full pack (50,200 total rows).
   5. **Alien-ML** tab with 2 leak-free pretrained models (`engagement_ranker` and `virality_predictor`), live editable `model.aln`, non-blocking Web Worker mini-batch training with live SVG loss/AUC chart + Cancel, time-ordered embargoed offline evaluation vs. explicit heuristic baselines, and **live online feed re-ranking** in AlienPic.
@@ -75,7 +75,7 @@ All 6 Alien-compiled modules build with `build/alien --target wasm32-web -O1 --v
 
 ## 2. Alien Visual Design Theme & Brand Assets
 
-All colors, typography, and SVG icons match `docs/assets/alien-*.svg` and `docs/assets/bench-*.svg`:
+All colors, typography, and SVG icons match `docs/assets/alien-*.svg` and `docs/assets/charts/bench-*.svg`:
 
 - **`--bg`:**
   - **Cosmic Dark (`alien-lockup-dark.svg`):** `#0b1120`
@@ -115,7 +115,7 @@ Bundled under `./assets/brand/` (matching unsuffixed light icon filenames in `do
 - DB tab: `docs/assets/alien-db-icon-dark.svg`, `docs/assets/alien-db-icon.svg`
 - Warehouse tab: `docs/assets/alien-warehouse-icon-dark.svg`, `docs/assets/alien-warehouse-icon.svg`
 - Mobile preview: `docs/assets/alien-touch-icon-dark.svg`, `docs/assets/alien-touch-icon.svg`
-- **New ML tab icons (deliverable)**: `docs/assets/alien-ml-icon.svg`, `docs/assets/alien-ml-icon-dark.svg`, `docs/assets/alien-ml-icon-mono.svg` matching the `128x128` viewBox, stroke widths (`6.5` / `4.5` / `4.6`), and teal gradients of the existing icons.
+- **New ML tab icons (deliverable)**: `docs/assets/alien-ml-icon.svg`, `docs/assets/alien-ml-icon-dark.svg`, `docs/assets/icons/alien-ml-icon-mono.svg` matching the `128x128` viewBox, stroke widths (`6.5` / `4.5` / `4.6`), and teal gradients of the existing icons.
 - Typography: `ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace` for lockup/code/AlienQL/metrics; `system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif` for UI chrome.
 - Responsive & Accessible Layout: split-pane above `960 px`; below `960 px`, a top view toggle switches between **Editor Workbench** and **Live AlienPic Preview** so neither pane is squeezed. All tabs implement `role="tablist"`, `aria-selected`, and `ArrowLeft`/`ArrowRight` keyboard navigation.
 

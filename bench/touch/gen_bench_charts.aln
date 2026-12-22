@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/touch/gen_bench_charts.aln -- Pure Alien responsive Light/Dark SVG
 ;;; benchmark chart generator for AlienTouch (reads bench/touch/head_to_head_report.json).
-;;; Follows the repo-wide responsive 390px card standard (docs/assets/bench/touch-*.svg).
+;;; Follows the repo-wide responsive 390px card standard (docs/assets/bench/touch/touch-*.svg).
 ;;;
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib bench/touch/gen_bench_charts.aln
@@ -240,6 +240,7 @@
           (progn (print (cat "[OK] " (chartspec-slug sp) " light+dark SVGs in sync")) 0)
           (progn (print-err (cat "[DRIFT] " (chartspec-slug sp) " SVG out of sync")) 1)))
       (progn
+        (sh/mkdir-p (sh/dirname pl))
         (write-file pl sl)
         (write-file pd sd)
         (print (cat "[GEN] " pl " (" (str (len sl)) " B) + " pd " (" (str (len sd)) " B)"))
@@ -258,5 +259,5 @@
          (pr (json/parse raw)))
     (if (not (car pr))
       (progn (print-err (cat "json parse error: " (str (cdr pr)))) 2)
-      (let ((errs (process-all (build-specs (cdr pr)) "docs/assets/bench" check-only 0)))
+      (let ((errs (process-all (build-specs (cdr pr)) "docs/assets/bench/touch" check-only 0)))
         (if (= errs 0) 0 1)))))

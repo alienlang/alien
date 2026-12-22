@@ -32,11 +32,11 @@ AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic 
 - **Formal verification:** **510** public machine-checked Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **35** compiler-extracted from `.aln` + **475** hand-written core/host abstract models; `make verify-touch`).
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-1-light.svg"><img src="assets/bench/touch-1-light.svg" alt="AlienTouch Live Device Hot Reload (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-2-light.svg"><img src="assets/bench/touch-2-light.svg" alt="AlienTouch Live 10K Feed Latency (us p50)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-3-light.svg"><img src="assets/bench/touch-3-light.svg" alt="Direct ARM64 AOT on Apple Silicon (us)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-4-light.svg"><img src="assets/bench/touch-4-light.svg" alt="AlienTouch W1-W5 Engine Latency vs V8 JIT" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-clean-aot-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-clean-aot-light.svg"><img src="assets/bench/touch-clean-aot-light.svg" alt="AlienTouch Clean AOT Compile Time and Binary Size" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch/touch-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch/touch-1-light.svg"><img src="assets/bench/touch/touch-1-light.svg" alt="AlienTouch Live Device Hot Reload (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch/touch-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch/touch-2-light.svg"><img src="assets/bench/touch/touch-2-light.svg" alt="AlienTouch Live 10K Feed Latency (us p50)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch/touch-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch/touch-3-light.svg"><img src="assets/bench/touch/touch-3-light.svg" alt="Direct ARM64 AOT on Apple Silicon (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch/touch-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch/touch-4-light.svg"><img src="assets/bench/touch/touch-4-light.svg" alt="AlienTouch W1-W5 Engine Latency vs V8 JIT" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch/touch-clean-aot-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch/touch-clean-aot-light.svg"><img src="assets/bench/touch/touch-clean-aot-light.svg" alt="AlienTouch Clean AOT Compile Time and Binary Size" width="390"></picture>
 </p>
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](assets/touch-iteration-combined.gif)
@@ -51,15 +51,15 @@ One pure `.aln` source file ([`examples/touch/widget_gallery.aln`](../examples/t
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/touch-widgets-ios-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/touch-widgets-ios-light.png">
-    <img src="assets/touch-widgets-ios-light.png" alt="AlienTouch Core Widget Gallery running natively on iPhone 17 Pro (iOS 26.2 UIKit)" width="300">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/touch-widgets-ios-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/touch-widgets-ios-light.png">
+    <img src="assets/screenshots/touch-widgets-ios-light.png" alt="AlienTouch Core Widget Gallery running natively on iPhone 17 Pro (iOS 26.2 UIKit)" width="300">
   </picture>
   &nbsp;&nbsp;
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/touch-widgets-android-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/touch-widgets-android-light.png">
-    <img src="assets/touch-widgets-android-light.png" alt="AlienTouch Core Widget Gallery running natively on Android 15 (Material 3)" width="300">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/touch-widgets-android-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/touch-widgets-android-light.png">
+    <img src="assets/screenshots/touch-widgets-android-light.png" alt="AlienTouch Core Widget Gallery running natively on Android 15 (Material 3)" width="300">
   </picture>
   <br>
   <em><strong>Same single-source <code>examples/touch/widget_gallery.aln</code>:</strong> real iPhone 17 Pro (iOS 26.2 UIKit, left) and Android 15 (Material 3, right), adapting automatically to your GitHub Light or Dark theme.</em>
@@ -69,17 +69,17 @@ One pure `.aln` source file ([`examples/touch/widget_gallery.aln`](../examples/t
 <summary>View both Light and Dark captures side-by-side (iOS 26.2 &amp; Android 15)</summary>
 
 <p align="center">
-  <img src="assets/touch-widgets-ios-light.png" alt="AlienTouch Widget Gallery on iOS 26.2 (Light Mode)" width="260">
+  <img src="assets/screenshots/touch-widgets-ios-light.png" alt="AlienTouch Widget Gallery on iOS 26.2 (Light Mode)" width="260">
   &nbsp;
-  <img src="assets/touch-widgets-android-light.png" alt="AlienTouch Widget Gallery on Android 15 (Light Mode)" width="260">
+  <img src="assets/screenshots/touch-widgets-android-light.png" alt="AlienTouch Widget Gallery on Android 15 (Light Mode)" width="260">
   <br>
   <em><strong>Light Mode:</strong> iOS 26.2 UIKit (left) and Android 15 Material 3 (right).</em>
 </p>
 
 <p align="center">
-  <img src="assets/touch-widgets-ios-dark.png" alt="AlienTouch Widget Gallery on iOS 26.2 (Dark Mode)" width="260">
+  <img src="assets/screenshots/touch-widgets-ios-dark.png" alt="AlienTouch Widget Gallery on iOS 26.2 (Dark Mode)" width="260">
   &nbsp;
-  <img src="assets/touch-widgets-android-dark.png" alt="AlienTouch Widget Gallery on Android 15 (Dark Mode)" width="260">
+  <img src="assets/screenshots/touch-widgets-android-dark.png" alt="AlienTouch Widget Gallery on Android 15 (Dark Mode)" width="260">
   <br>
   <em><strong>Dark Mode:</strong> iOS 26.2 UIKit (left) and Android 15 Material 3 (right).</em>
 </p>
@@ -91,9 +91,9 @@ One pure `.aln` source file ([`examples/touch/widget_gallery.aln`](../examples/t
 The same engine scales from small widget galleries to multi-screen media apps. Below is [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) running identical bytecode across iOS 26.2 (`AMUIKitHost` + `AMSwiftUIBridge`) and Android 15 (`AndroidViewBackend` + Material 3) with real decoded photos, creator avatars, filter chips, `AlienDB Mobile` (`touch.bridge.db.v1`) hydration, and platform-native tab bars:
 
 <p align="center">
-  <img src="assets/touch-alienpic-ios.png" alt="AlienPic running natively on iPhone 17 Pro (iOS 26.2 UIKit + SwiftUI)" width="300">
+  <img src="assets/screenshots/touch-alienpic-ios.png" alt="AlienPic running natively on iPhone 17 Pro (iOS 26.2 UIKit + SwiftUI)" width="300">
   &nbsp;&nbsp;
-  <img src="assets/touch-alienpic-android.png" alt="AlienPic running natively on Android 15 (Material 3)" width="300">
+  <img src="assets/screenshots/touch-alienpic-android.png" alt="AlienPic running natively on Android 15 (Material 3)" width="300">
   <br>
   <em><strong>Single-source <code>AlienPic</code> feed:</strong> iPhone 17 Pro iOS 26.2 (left) and Android 15 Material 3 (right) rendering identical photo artwork, creator cards, and native bottom bars.</em>
 </p>
@@ -272,11 +272,11 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 2. GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, and double-tap heart burst animation.
 3. A 1-line live Native Light -> Native Dark hot reload mid-zoom preserving scroll, zoom, and like state.
 
-![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](assets/touch-iteration-ios.gif)
+![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](assets/showcases/touch-iteration-ios.gif)
 
 *Matched 50 FPS live capture (`AlienPic` vs `SwiftPic` on Apple Silicon M1 iOS 26.2: `9.1 ms` vs `3.02 s` SwiftUI); newer M4 Pro runs below measure `5.58 ms` reload (`0.21 ms` scroll, `0.024 ms` touch).*
 
-![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/touch-iteration-android.gif)
+![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/showcases/touch-iteration-android.gif)
 
 **Headline live-capture results (60 FPS continuous capture):**
 
