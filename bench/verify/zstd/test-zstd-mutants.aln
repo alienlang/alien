@@ -21,7 +21,7 @@
           (t n)))
       8)))
 
-;; FSE & Huffman mutants targeting ZstdFseExtracted / ZstdFseHuffProof.lean (8 mutants).
+;; FSE & Huffman mutants targeting ZstdFseExtracted / ZstdFseHuffProof.lean (15 mutants).
 (def- zstd-fse-mutants () -> (list vm/MutantSpec)
   (list
     (vm/make-file-mutant "M1_fse_ll_ceiling" "zstd_fse.aln" "valid_fse_kind_iff"
@@ -39,7 +39,22 @@
     (vm/make-file-mutant "M11_fse_1280_len_lut" "zstd_fse.aln" "extracted_len_code_1280_lut_exact"
       "70368744179713 79164837201921" "70368744179714 79164837201921")
     (vm/make-file-mutant "M12_fse_1280_default_lut" "zstd_fse.aln" "extracted_default_lut_1280_exact"
-      "#(516 1049092 4398048608901" "#(517 1049092 4398048608901")))
+      "#(516 1049092 4398048608901" "#(517 1049092 4398048608901")
+    (vm/make-mutant "M13_huff_x1_depth10_mult" "extracted_quad4_x1_nb_floor_safe"
+      "((fx= sh 54) 1310)" "((fx= sh 54) 1456)")
+    (vm/make-file-mutant "M14_fse_hi_sentinel_bit38" "zstd_fse.aln" "extracted_fse_hi_sentinel_and_mask_disjoint"
+      "(defmacro fse-hi-sentinel () 549755813888)" "(defmacro fse-hi-sentinel () 274877906944)")
+    (vm/make-file-mutant "M15_fse_hi_clear_mask_bit39" "zstd_fse.aln" "extracted_fse_hi_sentinel_and_mask_disjoint"
+      "(defmacro fse-hi-clear-mask () 576459652825350143)" "(defmacro fse-hi-clear-mask () 576460202581164031)")
+    (vm/make-file-mutant "M16_fse_wbt_base_shift" "zstd_fse.aln" "extracted_wbt_rodata_bijection_and_bounds"
+      "(defmacro fse-wbt-base (sz) `(fxshl ,sz 3))" "(defmacro fse-wbt-base (sz) `(fxshl ,sz 2))")
+    (vm/make-mutant "M17_huff_x2_no0_shift" "extracted_tab3_burst_lane_disjoint"
+      "(fxshr (fx- mo# 3) 4)" "(fxshr (fx- mo# 3) 3)")
+    (vm/make-mutant "M18_huff_u8_x2_lim16" "extracted_tab3_burst_lane_disjoint"
+      "(defmacro u8-x2-lim16 (limit) `(fx- ,limit 16))" "(defmacro u8-x2-lim16 (limit) `(fx- ,limit 15))")
+    (vm/make-file-mutant "M19_fse_prob_short_thresh" "zstd_fse.aln" "extracted_normalized_fast_sc_zero_run_bit_budget"
+      "(defmacro fse-prob-short (half left) `(fx- (fx- (fxshl ,half 1) 2) ,left))"
+      "(defmacro fse-prob-short (half left) `(fx- (fx- (fxshl ,half 1) 1) ,left))")))
 
 ;; Frame & sequence mutants targeting ZstdFrameExtracted / ZstdSeqFrameProof.lean (4 mutants).
 (def- zstd-frame-mutants () -> (list vm/MutantSpec)
@@ -53,11 +68,14 @@
     (vm/make-file-mutant "M10_u8_cap_ceiling" "zstd_seq.aln" "extracted_next_u8_cap_amortized"
       "(if (fx> dbl 67239936) 67239936 dbl)" "(if (fx> dbl 33554432) 33554432 dbl)")))
 
-;; Canonical M1..M12 ordering for unified reporting and --only filtering.
+;; Canonical M1..M19 ordering for unified reporting and --only filtering.
 (def- zstd-canonical-order () -> (list str)
   (list "M1_fse_ll_ceiling" "M2_fse_of_maxlog" "M3_fse_spread_even" "M4_fse_table6_entry"
         "M5_huff_tab3_word" "M6_huff_rank1_min" "M7_window_size_exp" "M8_block_reserved_type"
-        "M9_leaf_28bit_guard" "M10_u8_cap_ceiling" "M11_fse_1280_len_lut" "M12_fse_1280_default_lut"))
+        "M9_leaf_28bit_guard" "M10_u8_cap_ceiling" "M11_fse_1280_len_lut" "M12_fse_1280_default_lut"
+        "M13_huff_x1_depth10_mult" "M14_fse_hi_sentinel_bit38" "M15_fse_hi_clear_mask_bit39"
+        "M16_fse_wbt_base_shift" "M17_huff_x2_no0_shift" "M18_huff_u8_x2_lim16"
+        "M19_fse_prob_short_thresh"))
 
 ;; Index MutantSpec IDs into a membership map.
 (def- spec-id-set ((ms (list vm/MutantSpec)) (acc (map str bool))) -> (map str bool)
@@ -150,7 +168,7 @@
     "ZstdFrameExtracted" "bench/verify/zstd/ZstdSeqFrameProof.lean" ""
     (list "--no-macro-cache") (list "--import-prelude") (list "-DwarningAsError=true") ms))
 
-;; Main CLI entry point verifying positive control and killing all 12 Zstd mutants.
+;; Main CLI entry point verifying positive control and killing all 19 Zstd mutants.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) (default-jobs))
     (if (not ok)
@@ -158,14 +176,14 @@
       (let* ((fse-ms (zstd-fse-mutants))
              (frm-ms (zstd-frame-mutants))
              (all-ms (append fse-ms frm-ms)))
-        (if (not (fx= (len all-ms) 12))
-          (progn (print-err (cat "[FAIL] zstd mutants: expected 12 mutants, found " (str (len all-ms)))) 2)
+        (if (not (fx= (len all-ms) 19))
+          (progn (print-err (cat "[FAIL] zstd mutants: expected 19 mutants, found " (str (len all-ms)))) 2)
           (let* ((amap (short-alias-map (zstd-canonical-order) (make-map)))
                  (only-ids (resolve-zstd-only (vm/RunOpts-only-ids opts) amap nil)))
             (bind ((fok bool) (kept (list vm/MutantSpec)) (ferr str))
               (vm/filter-mutants all-ms only-ids)
               (if (not fok)
-                (vm/print-report (vm/make-SuiteReport "zstd" "" 12 0 0 1 0 nil nil ferr) opts)
+                (vm/print-report (vm/make-SuiteReport "zstd" "" 19 0 0 1 0 nil nil ferr) opts)
                 (let* ((has-only (pairp only-ids))
                      (fse-ids (pick-suite-ids kept (spec-id-set fse-ms (make-map)) nil))
                      (frm-ids (pick-suite-ids kept (spec-id-set frm-ms (make-map)) nil))

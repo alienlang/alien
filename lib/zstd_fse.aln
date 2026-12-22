@@ -3,7 +3,8 @@
   (export Fse make-fse fse-log fse-tab no-fse read-fse rle-fse default-fse default-coded-fse read-coded-fse
           read-fse-counts read-fse-counts-sc read-weight-fse-wksp
           build-into-1280 build-into-1280-sc build-into-1280-wksp
-          fse-sym-code-1280-tab fse-wb-len-tab fse-wb-off-tab
+          fse-sym-code-1280-tab fse-wb-len-tab fse-wb-off-tab transitions-len-1280-disj
+          fse-wbt-base fse-wbt-off fse-hi-sentinel fse-hi-clear-mask fse-hi-stamp-m fse-hi-clear-m fse-hi-test-m fse-prob-short
           copy-default-into-1280 decorate-entry decorate-entry-1280 bits-at reverse-end fse-symbol fse-width fse-base)
   (import compress_bytes :as b)
 
@@ -158,6 +159,18 @@
                   (normalized-tail-sc s end p lir1 mc
                                       (i32-vec-set fscr (fxand (fx+ coff i) 255) val))))))))))
 
+  ;; RFC 8878 Section 4.1.1 short-code threshold `2 * half - 2 - left` (zero-overhead macro for normalized-fast-sc).
+  (defmacro fse-prob-short (half left) `(fx- (fx- (fxshl ,half 1) 2) ,left))
+
+  ;; RFC 8878 Section 4.1.1 probability bit-width step `low < short ? k : k + 1` (single-source macro for normalized-fast-sc & proof).
+  (defmacro fse-prob-nb-step (k short low) `(if (fx< ,low ,short) ,k (fx+ ,k 1)))
+
+  ;; Pure extracted RFC 8878 probability bit-width `nb` helper expanding `fse-prob-short` + `fse-prob-nb-step` (0 B at runtime).
+  (def- fse-prob-nb-fn ((k i64) (left i64) (low i64)) -> i64
+    (let* ((half (fxshl 1 k))
+           (short (fse-prob-short half left)))
+      (fse-prob-nb-step k short low)))
+
   ;; 6-GPR-arg, 100% call-free PWF-hoisted FSE normalized count parser writing directly into fscr[coff..coff+clen)
   ;; with packed lir = i | rcnt<<8 | left<<16 and mc = max | coff<<8 (zero TLS args, zero spills).
   (def- normalized-fast-sc ((s str) (end i64) (bit i64) (lir i64) (mc i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
@@ -170,10 +183,10 @@
         (t
          (let* ((k (fx- 63 (i64-clz (fx+ left 1))))
                 (half (fxshl 1 k))
-                (short (fx- (fx- (fxshl half 1) 2) left))
+                (short (fse-prob-short half left))
                 (w (fxshr (bytes-u32-at s bpos) (fxand bit 7)))
                 (low (fxand w (fx- half 1)))
-                (nb (if (fx< low short) k (fx+ k 1)))
+                (nb (fse-prob-nb-step k short low))
                 (p (fx+ bit nb))
                 (v (fx- (if (or (fx< low short) (fx= (fxand w half) 0)) low (fx- (fx+ low half) short)) 1))
                 (coff (fxshr mc 8)))
@@ -593,6 +606,39 @@
   ;; Static 4096-byte .rodata u32 (w | w<<7 | b<<11) LUT for wksp OF FSE transition building (shaken out of non-wksp callers).
   (def fse-wb-off-tab () -> str (mk-fse-wb-rodata 1024 11))
 
+  ;; Pure `wbt` base (`8 * sz = 4 * 2 * sz`) macro shared by production & Lean proofs.
+  (defmacro fse-wbt-base (sz) `(fxshl ,sz 3))
+
+  ;; Pure `wbt` byte-offset (`4 * (2*sz + n)`) macro shared by production & Lean proofs.
+  (defmacro fse-wbt-off (sz n) `(fx+ (fse-wbt-base ,sz) (fxshl ,n 2)))
+
+  ;; CRITICAL-1 bit-39 bad-count sentinel (`2^39`) macro for 1280-slot FSE tables.
+  (defmacro fse-hi-sentinel () 549755813888)
+
+  ;; CRITICAL-1 bits `25..39` clear mask (`0x7ffff0001ffffff`) macro for 1280-slot FSE tables.
+  (defmacro fse-hi-clear-mask () 576459652825350143)
+
+  ;; Single-source macro stamping the CRITICAL-1 bit-39 bad-count sentinel (shared by production & Lean proofs).
+  (defmacro fse-hi-stamp-m (x) `(fxor ,x (fse-hi-sentinel)))
+
+  ;; Single-source macro clearing bits `25..39` with `fse-hi-clear-mask` (shared by production & Lean proofs).
+  (defmacro fse-hi-clear-m (x) `(fxand ,x (fse-hi-clear-mask)))
+
+  ;; Single-source macro testing the CRITICAL-1 bit-39 bad-count sentinel (shared by production & Lean proofs).
+  (defmacro fse-hi-test-m (x) `(not (fx= (fxand ,x (fse-hi-sentinel)) 0)))
+
+  ;; Pure extracted entry for `fse-wbt-off` byte-offset indexing verification (0 B at runtime).
+  (def- fse-wbt-off-fn ((sz i64) (n i64)) -> i64 (fse-wbt-off sz n))
+
+  ;; Pure extracted entry stamping the CRITICAL-1 bit-39 bad-count sentinel (0 B at runtime).
+  (def- fse-hi-stamp-sentinel ((x i64)) -> i64 (fse-hi-stamp-m x))
+
+  ;; Pure extracted entry clearing bits `25..39` with `fse-hi-clear-mask` (0 B at runtime).
+  (def- fse-hi-clear ((x i64)) -> i64 (fse-hi-clear-m x))
+
+  ;; Pure extracted entry testing the CRITICAL-1 bit-39 bad-count sentinel (0 B at runtime).
+  (def- fse-hi-test-sentinel ((x i64)) -> bool (fse-hi-test-m x))
+
   ;; Zero-cost typed conversion from bounded u64 (< 2^59) to fixnum i64.
   (defmacro u64-fx (x mask) `(let ((v# (u64-and ,x ,mask))) (if (fixnump v#) v# 0)))
 
@@ -677,7 +723,6 @@
         (let* ((coff (fxand cfg 255))
                (c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
                (size (fxand szr 262143))
-               (sz8 (fxshl size 3))
                (k (fx+ cbase (fxand i 63))))
           (cond
             ((or (fx< c -1) (fx> c size)) (i64-vec-set tab (fx+ cbase 63) -1))
@@ -685,13 +730,13 @@
              (let* ((loff (fxshl (fxand (fxshr cfg 48) 3) 6))
                     (v (u64-fx (bytes-u64-at (fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff i) 255) 3)) 576460752303423487))
                     ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 (fxand top 511)) v))
-                    ((t2 (!i64-vec 1280)) (i64-vec-set t1 k (fx+ sz8 4))))
+                    ((t2 (!i64-vec 1280)) (i64-vec-set t1 k (fse-wbt-off size 1))))
                (prep-1280-disj fscr cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr t2)))
             (t
-             (prep-1280-disj fscr cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (fx+ sz8 (fxshl c 2))))))))))
+             (prep-1280-disj fscr cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (fse-wbt-off size c)))))))))
 
   ;; 4-phase parallel pre-scaled 4x wbt PWF leaf LL/ML transition decorator over disjoint `tab[448..511]` or `tab[1216..1279]`.
-  (def- transitions-len-1280-disj ((tab (!i64-vec 1280)) (pos i64) (size i64) (o7 i64)) -> (!i64-vec 1280)
+  (def transitions-len-1280-disj ((tab (!i64-vec 1280)) (pos i64) (size i64) (o7 i64)) -> (!i64-vec 1280)
     (let ((wbt (fse-wb-len-tab)) (cbase (if (fx= (fxand o7 768) 0) 448 1216)))
       (cond
         ((fx>= pos size) tab)
@@ -836,13 +881,13 @@
                   (cond
                     ((fx= kind 0)
                      (clear-cursors-1280 (transitions-len-1280-ip (seed-cursors-1280 fscr cos clen 0 25 slots) 0 size lgsub 0)
-                                         0 0 clen 576459652825350143))
+                                         0 0 clen (fse-hi-clear-mask)))
                     ((fx= kind 1)
                      (clear-cursors-1280 (transitions-off-1280-ip (seed-cursors-1280 fscr cos clen 0 51 slots) 0 size lgsub)
                                          512 0 clen 2251799813685247))
                     (t
                      (clear-cursors-1280 (transitions-len-1280-ip (seed-cursors-1280 fscr cos clen 0 25 slots) 0 size lgsub 66304)
-                                         768 0 clen 576459652825350143)))))))))))
+                                         768 0 clen (fse-hi-clear-mask))))))))))))
 
   ;; Canonical FSE-1280 builder reading pre-validated counts from borrowed fscr[coff..coff+clen) with packed
   ;; meta = (clen | rcnt<<8), eliminating counts-valid-sum? and reserved-top-n and using 100% call-free leaf loops.
