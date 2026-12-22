@@ -176,7 +176,8 @@
                      "Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId"
                      "Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint"
                      "close_db_impl(NULL, handle, NULL)"
-                     "ADM_JNI_DUR_RECORD" "is_valid_utf8_no_nul" "adm_jni_leaf_s.h")
+                     "ADM_JNI_DUR_RECORD" "adm_jni_s_valid_utf8_no_nul" "adm_jni_leaf_s.h"
+                     "adm_jni_s_bytes_plan" "adm_jni_s_open_plan" "adm_jni_s_seal_cfg" "adm_jni_s_claim_owner")
                (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars")))
          (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
                (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
@@ -204,7 +205,7 @@
          (f3 (audit-file root "ext/db_mobile/android/build_android_so.aln"
                (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384" "-Wl,--version-script="
                      "libaliendb_mobile.so" "[SKIP]" "host_codec_native.aln"
-                     "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_jni_leaf_s.aln")
+                     "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_jni_leaf_s.aln" "adm_jni_shell_leaf_s.aln")
                (list "adm_crc32c_simd.c")))
          (alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
@@ -694,6 +695,17 @@
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 1) != ADM_OK || g_last_set_seg_fmt != 1) return 66;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 2) != ADM_OK || g_last_set_seg_fmt != 2) return 67;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, db_v2) != ADM_OK) return 68;\n"
+    "  /* Per-entrypoint out_flags parity: plain open ignores null/short flags; opts/opts2 leave short arrays untouched. */\n"
+    "  jint short_arr[1] = { -99 }; MockInts short_fl = { 1, short_arr };\n"
+    "  jlong db_nf = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, NULL);\n"
+    "  if (db_nf <= 0 || Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, db_nf) != ADM_OK) return 69;\n"
+    "  jlong db_sf = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, &short_fl);\n"
+    "  if (db_sf <= 0 || short_arr[0] != -99) return 70;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, db_sf) != ADM_OK) return 70;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 0,\n"
+    "      NULL, &short_fl) != 0 || short_arr[0] != -99) return 71;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 0, 0,\n"
+    "      0, NULL, &short_fl) != 0 || short_arr[0] != -99) return 72;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(&env, NULL, sh) != ADM_OK) return 14;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)\"notes.v1\") != ADM_ERR_BAD_ARG) return 15;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)\"notes_v1\") != ADM_OK) return 28;\n"
@@ -734,10 +746,15 @@
         (if (equal htgt "")
           (progn (print (cat "[SKIP] packaged_consumer_smoke adm_jni: unsupported host target " os-name "/" arch)) 0)
           (let* ((jleaf-o (sh/path-join wd "adm_jni_leaf_s.o"))
-                 (c0 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                                        "--file" (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln") "--out-obj" jleaf-o) "")))
+                 (shleaf-o (sh/path-join wd "adm_jni_shell_leaf_s.o"))
+                 (s-cmd (lambda ((src str) (obj str))
+                          (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
+                                             "-O2" "--verify-ir" "--file" (sh/path-join root src) "--out-obj" obj)
+                                       "")))
+                 (c0a (s-cmd "lib/db_mobile/adm_jni_leaf_s.aln" jleaf-o))
+                 (c0 (if (fx= (at c0a 0) 0) (s-cmd "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" shleaf-o) c0a)))
             (if (not (fx= (at c0 0) 0))
-              (progn (print-err (cat "[FAIL] adm_jni_leaf_s.aln compile: " (cat (at c0 1) (at c0 2)))) 1)
+              (progn (print-err (cat "[FAIL] adm_jni Typed Alien-S leaf compile: " (cat (at c0 1) (at c0 2)))) 1)
               (let* ((jni-c (sh/path-join root "ext/db_mobile/android/adm_jni.c"))
                      (jni-o (sh/path-join wd "adm_jni.o"))
                      (drv-c (sh/path-join wd "jni_driver.c"))
@@ -749,7 +766,8 @@
                   (progn
                     (sh/write-atomic drv-c (cat (jni-driver-stubs) (jni-driver-main)) nil)
                     (let ((c2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                                 (cat "-I" inc) (cat "-I" core-inc) drv-c jni-o jleaf-o "-pthread" "-o" drv-bin) "")))
+                                                 (cat "-I" inc) (cat "-I" core-inc) drv-c jni-o jleaf-o shleaf-o
+                                                 "-pthread" "-o" drv-bin) "")))
                       (if (not (fx= (at c2 0) 0))
                         (progn (print-err (cat "[FAIL] adm_jni driver link: " (at c2 2))) 1)
                         (let ((rr (sh/exec-cmd (list drv-bin) "")))

@@ -1,0 +1,84 @@
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Wave 10A).
+;;; Byte-op dispatch plans, open-variant selection with AdmOpenOpts/AdmOpenOptsV2 layout planning,
+;;; AdmSealKeyConfig planning, and per-thread owner-id claiming for `ext/db_mobile/android/adm_jni.c`.
+;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android.
+
+;; Byte-op flag table indexed by kind 0..7 (exec, write, ckpt, sync-durable, sync-seal, sync-open, sync-pass,
+;; sync-step); bits: 1=request bytes, 2=peer id, 4=int[3] meta out, 8=int[1] status precheck, 16=wipe, 32=step args.
+(const-table AdmJniBytesFlags (array u8 8) (1 1 0 1 25 9 6 39))
+
+;; Claim a per-thread owner id under the JNI mutex: a zero thread slot takes ++last until last saturates at u64 max.
+(def adm_jni_s_claim_owner ((tl (ptr u64 mut)) (last (ptr u64 mut))) -> i64
+  (if (or (ptr-null? tl) (ptr-null? last)) (return 0))
+  (let ((cur i64 (ptr-load-u64 tl 0)) (prev i64 (ptr-load-u64 last 0)))
+    (if (and (= cur 0) (!= prev -1))
+      (progn
+        (set! cur (+ prev 1))
+        (ptr-put-u64! last 0 cur)
+        (ptr-put-u64! tl 0 cur)))
+    (return cur)))
+
+;; Byte-op dispatch plan for kind 0..7: io[0]=flags, io[1]=allocation-failure rc (-14 unknown outcome for
+;; write/sync-durable, else -11), io[2]=oversize-response rc (-11 for sealed sync ops, else -2); -1 on bad kind.
+(def adm_jni_s_bytes_plan ((kind i64) (io (ptr i64 mut))) -> i64
+  (if (or (< kind 0) (> kind 7) (ptr-null? io)) (return -1))
+  (ptr-put-i64! io 0 (table-ref AdmJniBytesFlags kind))
+  (ptr-put-i64! io 1 (if (or (= kind 1) (= kind 3)) -14 -11))
+  (ptr-put-i64! io 2 (if (>= kind 4) -11 -2))
+  (return 0))
+
+;; Fill AdmOpenOptsV2 (40B: size@0, abi@4, rw@8, mmap@12, defs@16, defs_len@24, verify@32, fmt@36) into `u`;
+;; returns 0, or -1 fail-closed on a NULL or short `u`.
+(def adm_jni_s_put_opts2 ((u (slice u8 mut)) (req_w i64) (mmap i64) (verify i64) (fmt i64) (defs i64)
+                          (defs_len i64)) -> i64
+  (if (or (slice-null? u) (< (len u) 40)) (return -1))
+  (put-u32! u 0 40)
+  (put-u32! u 4 2)
+  (put-u32! u 8 req_w)
+  (put-u32! u 12 mmap)
+  (put-u64! u 16 defs)
+  (put-u64! u 24 defs_len)
+  (put-u32! u 32 verify)
+  (put-u32! u 36 fmt)
+  (return 0))
+
+;; Pick the core open entry for mode 1=plain, 2=opts, 3=opts2, 4=sealed given the weak-symbol mask `have`
+;; (1=opts, 2=opts2, 4=sealed), downgrading default-only opts2 to opts and filling AdmOpenOpts (24B: rw@0,
+;; mmap@4, defs@8, defs_len@16) or AdmOpenOptsV2 into the 40B union `u`; returns the mode to call or rc < 0
+;; (-1 fail-closed on a NULL or short `u` or out-of-range argument).
+(def adm_jni_s_open_plan ((u (slice u8 mut)) (mode i64) (have i64) (req_w i64) (mmap i64) (verify i64) (fmt i64)
+                          (defs i64) (defs_len i64)) -> i64
+  (if (or (slice-null? u) (< (len u) 40) (< mode 1) (> mode 4)) (return -1))
+  (if (or (< req_w 0) (> req_w 1) (< mmap 0) (> mmap 2) (< verify 0) (> verify 2) (< fmt 0) (> fmt 2)) (return -1))
+  (if (or (< defs_len 0) (and (= defs 0) (!= defs_len 0))) (return -1))
+  (if (= mode 1) (return 1))
+  (if (= mode 4) (return (if (!= (bit-and have 4) 0) 4 -17)))
+  (if (and (= mode 3) (!= (bit-and have 2) 0))
+    (progn
+      (call-leaf adm_jni_s_put_opts2 u req_w mmap verify fmt defs defs_len)
+      (return 3)))
+  (if (and (!= (bit-and have 1) 0) (or (= mode 2) (and (= verify 0) (= fmt 0))))
+    (progn
+      (put-u32! u 0 req_w)
+      (put-u32! u 4 mmap)
+      (put-u64! u 8 defs)
+      (put-u64! u 16 defs_len)
+      (return 2)))
+  (return -12))
+
+;; Point AdmSealKeyConfig (words 12..19 of AdmJniSealKeys: did@0, ar@32, sy@64, cfg@96; 160B) at its own 32B key
+;; buffers, with dek_sync only when sy_ok != 0; returns 0, or -1 on a short struct or out-of-range u60 id/floor.
+(def adm_jni_s_seal_cfg ((k (ptr u64 mut)) (k_len i64) (group_id i64) (min_gen i64) (sy_ok i64)) -> i64
+  (if (or (ptr-null? k) (< k_len 160)) (return -1))
+  (if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))
+    (return -1))
+  (let ((base i64 (ptr-addr k)))
+    (ptr-put-u64! k 12 base)
+    (ptr-put-u64! k 13 32)
+    (ptr-put-u64! k 14 (+ base 32))
+    (ptr-put-u64! k 15 32)
+    (ptr-put-u64! k 16 group_id)
+    (ptr-put-u64! k 17 (if (!= sy_ok 0) (+ base 64) 0))
+    (ptr-put-u64! k 18 (if (!= sy_ok 0) 32 0))
+    (ptr-put-u64! k 19 min_gen)
+    (return 0)))
