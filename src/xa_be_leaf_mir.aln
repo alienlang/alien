@@ -2744,7 +2744,10 @@
   (if (fx>= i n)
     (list ins-lbl drop-m repl-m)
     (let* ((ins (vec-ref iv i))
-           (tk (xa-be-x64-mt-term-kind iv i allow-e fl-p)))
+           (op (car ins))
+           (tk (if (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 75))
+                 (xa-be-x64-mt-term-kind iv i allow-e fl-p)
+                 nil)))
       (if (and (not (null tk)) (fx> i min-k))
         (let* ((epi-p (eq tk 'epi))
                (p1 (vec-ref iv (fx- i 1))) (op1 (car p1))
@@ -2769,7 +2772,7 @@
                   (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-c allow-e fl-p pfx anc-m il1 dm1 rm1 nk1))
                 (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-c allow-e fl-p pfx
                   (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))
-        (xa-be-x64-mt-scan iv (fx+ i 1) n (if (fx= (car ins) 0) (fx+ i 1) min-k) allow-c allow-e fl-p pfx anc-m ins-lbl drop-m repl-m nk)))))
+        (xa-be-x64-mt-scan iv (fx+ i 1) n (if (fx= op 0) (fx+ i 1) min-k) allow-c allow-e fl-p pfx anc-m ins-lbl drop-m repl-m nk)))))
 
 ;; Public O(N) `-O1`/`-Os` pass: share unlabeled identical `2..24`-inst suffixes ending in local `jmp`, epilogue, or trap.
 (def xa-be-x64-merge-tails (ir fn-lbl)
@@ -2786,15 +2789,18 @@
 
 
 ;; Post-emit x86-64 MIR code-size diet sharing one `r11` CFG state across `pack-nil`, `shrink-tag-test`, and `hoist-imm`.
-;; Heavy size-diet passes run on `--compiler-host`/`-Os`/`rt_*` (`deep-p`), while `-O2` keeps fast reload/dedup passes.
-;; Skips `.Lmt_` label synthesis in `rt_*` runtime/template routines (`[0-9A-Za-z_]+` template label grammar).
+;; Deep diet (`deep-p = t`) runs on `-Os`/per-fn `"opt-size"`/cold `-O2` `rt_*`/`-O1` `rt_*`; `--compiler-host` (`deep-p = 'host`)
+;; runs `hoist-imm-stores-st` + `merge-tails` + `dedup-cold-stubs`; `-O2`/hot `-O2` `rt_*` (`deep-p = nil`) keep fast reload/dedup.
+;; Skips `.Lmt_` label synthesis in `rt_*` routines (`[0-9A-Za-z_]+` template label grammar).
 (def xa-be-x64-diet-post (ir deep-p sr-p r11s)
-  (let* ((ir3 (if deep-p
-                (let* ((r1 (xa-be-x64-shrink-tag-test-st ir sr-p r11s))
-                       (ir2a (xa-be-x64-fwd-stack-reload (car r1)))
-                       (ir2 (xa-be-x64-cse-imm-regs ir2a)))
-                  (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1))))
-                (xa-be-x64-fwd-stack-reload ir)))
+  (let* ((ir3 (cond
+                ((eq deep-p 'host) (car (xa-be-x64-hoist-imm-stores-st ir r11s)))
+                (deep-p
+                 (let* ((r1 (xa-be-x64-shrink-tag-test-st ir sr-p r11s))
+                        (ir2a (xa-be-x64-fwd-stack-reload (car r1)))
+                        (ir2 (xa-be-x64-cse-imm-regs ir2a)))
+                   (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1)))))
+                (t (xa-be-x64-fwd-stack-reload ir))))
          (need-dt (and (pairp ir3) (fx= (car (car ir3)) 0) (xa-be-x64-dtl-len-ge-p ir3 40)
                        (or deep-p (xa-be-x64-csb-has2-p ir3 nil nil 0))))
          (safe-dt (and need-dt (not (xa-be-x64-dtl-unsafe-ir-p ir3))))
