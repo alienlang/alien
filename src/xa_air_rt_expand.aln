@@ -952,7 +952,7 @@
          ((and (eq op 'not) (xa-air-rt-s-form-p x 2))
           (cons 'bool (list 'not (xa-air-rt-s-expr (nth 1 x) 'bool env fs))))
          ((and (xa-air-rt-s-form-p x 3) (xa-air-rt-s-binop-p op))
-          (let* ((math (xa-air-rt-in-list-p op '(+ - * umulh mulh bit-and bit-or bit-xor)))
+          (let* ((math (xa-air-rt-in-list-p op '(+ - * / mod umulh mulh bit-and bit-or bit-xor)))
                  (a (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))
                  (b (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
             (cons (if math 'i64 'bool) (list (xa-air-rt-s-binop-target op) a b))))
@@ -966,10 +966,17 @@
 (def- xa-air-rt-s-unop-p (op) (xa-air-rt-in-list-p op '(ctz clz popcnt popcnt-swar bswap64 neg bit-not)))
 ;; Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
 (def- xa-air-rt-s-binop-p (op)
-  (xa-air-rt-in-list-p op '(+ - * umulh mulh bit-and bit-or bit-xor = != < <= > >= u< u<= u> u>=)))
+  (xa-air-rt-in-list-p op '(+ - * / mod umulh mulh bit-and bit-or bit-xor = != < <= > >= u< u<= u> u>=)))
 ;; Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
 (def- xa-air-rt-s-binop-target (op)
-  (cond ((eq op 'bit-and) 'and) ((eq op 'bit-or) 'or) ((eq op 'bit-xor) 'xor) ((eq op '=) '==) (t op)))
+  (cond
+    ((eq op '/) 'xa-s-sdiv)
+    ((eq op 'mod) 'xa-s-srem)
+    ((eq op 'bit-and) 'and)
+    ((eq op 'bit-or) 'or)
+    ((eq op 'bit-xor) 'xor)
+    ((eq op '=) '==)
+    (t op)))
 ;; Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
 (def- xa-air-rt-s-shift-p (op) (xa-air-rt-in-list-p op '(shl shr sar)))
 ;; Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics.
@@ -2925,3 +2932,17 @@
          (names (nth 3 b)))
     (list (cons 'let-mv (cons (nth 0 b) (cons (cons 'isa (cons kind eargs)) (nth 0 r))))
           (xa-air-rt-s-elim-all (nth 1 r) names) (nth 2 r) (xa-air-rt-s-brk-elim (nth 3 r) brk names nil))))
+
+;; Expand a checked `(table-ref T idx)` / `(slice-ref T idx)` / `(at T idx)` on a typed `const-table` (`u16|u32|u64|i64`).
+(def xa-air-rt-s-table-ref (tb idx-src env fs)
+  (let* ((psym (nth 1 tb)) (ew (nth 5 tb)) (ecnt (nth 6 tb))
+         (sh (cond ((fx= ew 2) 1) ((fx= ew 4) 2) (t 3)))
+         (idx (xa-air-rt-s-expr idx-src 'i64 env fs))
+         (el (xa-air-rt-s-lin idx-src env fs))
+         (lo (xa-air-rt-s-nonneg-p fs el))
+         (hi (and (not (null el)) (xa-air-rt-s-prove fs (car el) (xa-air-rt-s-zero) (- (- ecnt 1) (cdr el)))))
+         (boff (if (and (numberp idx) (not (f64p idx))) (* idx ew) (list 'shl idx sh))))
+    (if (and lo hi)
+      (let ((ld (list 'load (cond ((fx= ew 2) 'i16) ((fx= ew 4) 'i32) (t 'i64)) psym boff)))
+        (if (fx= ew 8) ld (list 'zext 'i64 ld)))
+      (list 'xa-s-tbl-load ew ecnt psym idx))))

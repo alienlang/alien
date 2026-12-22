@@ -66,26 +66,47 @@
 (def xal-as-blank-unused ((nm str) (body str)) -> str
   (if (xal-as-ident-used-p nm body) nm "_"))
 
+;; Tail-recursively formats a right-nested Lean type tuple into `sb` in O(M) time (UTF-8 `x` = bytes 195 151).
+(def- xal-as-tuple-type-sb ((tys (list str)) (opens i64) (sb !strbuf)) -> str
+  (if (null (cdr tys))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (car tys)))
+           ((sb2 !strbuf) (xal-as-push-rparens sb1 opens)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (car tys)))
+           ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1 32) 195) 151))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 " (")))
+      (xal-as-tuple-type-sb (cdr tys) (fx+ opens 1) sb3))))
+
 ;; Formats a right-nested Lean type tuple from a list of type strings (`Unit` when empty).
 (def xal-as-tuple-type ((tys (list str))) -> str
   (cond
     ((null tys) "Unit")
     ((null (cdr tys)) (car tys))
-    (t (cat (car tys) " × (" (xal-as-tuple-type (cdr tys)) ")"))))
+    (t (xal-as-tuple-type-sb tys 0 (strbuf-new 64)))))
+
+;; Tail-recursively formats a right-nested Lean value or pattern tuple into `sb` in O(M) time.
+(def- xal-as-tuple-val-sb ((vs (list str)) (opens i64) (sb !strbuf)) -> str
+  (if (null (cdr vs))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (car vs)))
+           ((sb2 !strbuf) (xal-as-push-rparens sb1 opens)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 40))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car vs)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 ", ")))
+      (xal-as-tuple-val-sb (cdr vs) (fx+ opens 1) sb3))))
 
 ;; Formats a right-nested Lean value or pattern tuple from a list of element strings (`()` when empty).
 (def xal-as-tuple-val ((vs (list str))) -> str
   (cond
     ((null vs) "()")
     ((null (cdr vs)) (car vs))
-    (t (cat "(" (car vs) ", " (xal-as-tuple-val (cdr vs)) ")"))))
+    (t (xal-as-tuple-val-sb vs 0 (strbuf-new 64)))))
 
 ;; Formats a right-nested Lean pattern tuple blanking any variable unused in `body`.
 (def xal-as-tuple-pat ((vs (list str)) (body str)) -> str
-  (cond
-    ((null vs) "_")
-    ((null (cdr vs)) (xal-as-blank-unused (car vs) body))
-    (t (cat "(" (xal-as-blank-unused (car vs) body) ", " (xal-as-tuple-pat (cdr vs) body) ")"))))
+  (if (null vs)
+    "_"
+    (xal-as-tuple-pat-set vs (xal-as-collect-idents-loop body (len body) 0 nil (map)))))
 
 ;; Maps `mslots` `(slot-key . 'slice|'io)` to their Lean type strings.
 (def xal-as-mslots-types ((mslots (list (pair str sym))) (acc (list str))) -> (list str)
@@ -271,7 +292,87 @@
                   "| SRes.ok " (xal-as-blank-from-set (at st 2) used) " "
                                (xal-as-tuple-pat-set (at st 7) used) " =>\n")
              t))
+      ((eq tag 'div-guard)
+       (cons (cat "if " (at st 1) " then SRes.trap " (at st 2) " else\n") nil))
       (t (cons "" nil)))))
+
+;; Pairs adjacent binary-tree nodes bottom-up so the final tree has height ceil(log2(K)) in O(K) total work.
+(def- xal-as-pair-nodes ((xs (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (cdr xs)) (reverse (cons (car xs) acc)))
+    (t (xal-as-pair-nodes (cdr (cdr xs)) (cons (cons (car xs) (car (cdr xs))) acc)))))
+
+;; Reduces a non-empty list of leaves into one balanced binary tree of `(left . right)` pairs in O(K) time.
+(def- xal-as-build-bal-tree ((xs (list any))) -> any
+  (if (null (cdr xs))
+    (car xs)
+    (xal-as-build-bal-tree (xal-as-pair-nodes xs nil))))
+
+;; Emits a balanced `||` tree of `(d == 0#64)` checks into `sb` in strictly O(K) time and O(log K) depth.
+(def- xal-as-bal-zero-or-sb ((node any) (sb !strbuf)) -> !strbuf
+  (if (stringp node)
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 40))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 node))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 " == 0#64)")))
+      sb3)
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 40))
+           ((sb2 !strbuf) (xal-as-bal-zero-or-sb (car node) sb1))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 " || "))
+           ((sb4 !strbuf) (xal-as-bal-zero-or-sb (cdr node) sb3)))
+      (strbuf-push-byte! sb4 41))))
+
+;; Formats a balanced disjunction of zero-divisor checks `(d == 0#64)` for non-empty list `ds`.
+(def- xal-as-bal-zero-or ((ds (list str))) -> str
+  (strbuf-to-str (xal-as-bal-zero-or-sb (xal-as-build-bal-tree ds) (strbuf-new 128))))
+
+;; Appends one batched `div-guard` step onto `acc` when `pend-ds` is non-empty, packing `MutState` once per batch.
+(def- xal-as-flush-div-batch ((pend-ds (list str)) (pend-mslots (list (pair str sym)))
+                              (pend-live (map str str)) (acc (list vec))) -> (list vec)
+  (if (null pend-ds)
+    acc
+    (cons (vec 'div-guard (xal-as-bal-zero-or (reverse pend-ds))
+               (xal-as-pack-ms pend-mslots pend-live))
+          acc)))
+
+;; Coalesces consecutive `'div-chk` steps (separated only by pure `Word` `let-val` bindings with unchanged `MutState`)
+;; into flat `let` bindings plus O(1) balanced `div-guard` checks, preserving exact trap ordering and state snapshots.
+(def- xal-as-expand-div-batches ((osteps (list vec)) (pend-ds (list str)) (pend-seen (map str bool))
+                                 (pend-mslots (list (pair str sym))) (pend-live (map str str))
+                                 (acc (list vec))) -> (list vec)
+  (if (null osteps)
+    (xal-as-flush-div-batch pend-ds pend-mslots pend-live acc)
+    (let* ((st (car osteps))
+           (rest (cdr osteps))
+           (tag (at st 0)))
+      (cond
+        ((eq tag 'div-chk)
+         (let* ((var (at st 1))
+                (bfn (at st 2))
+                (lhs (at st 3))
+                (dvar (at st 4))
+                (mslots (at st 5))
+                (live (at st 6))
+                (same-ms (or (null pend-ds) (eq pend-live live) (equal pend-live live)))
+                (acc0 (if same-ms acc (xal-as-flush-div-batch pend-ds pend-mslots pend-live acc)))
+                (ds0 (if same-ms pend-ds nil))
+                (seen0 (if same-ms pend-seen (map)))
+                (let-st (vec 'let-val var "Word" (cat "(" bfn " " lhs " " dvar ")")))
+                (ds1 (if (has seen0 dvar) ds0 (cons dvar ds0)))
+                (seen1 (if (has seen0 dvar) seen0 (put seen0 dvar t))))
+           (xal-as-expand-div-batches rest ds1 seen1 mslots live (cons let-st acc0))))
+        ((and (eq tag 'let-val) (equal (at st 2) "Word"))
+         (xal-as-expand-div-batches rest pend-ds pend-seen pend-mslots pend-live (cons st acc)))
+        (t
+         (let ((acc1 (xal-as-flush-div-batch pend-ds pend-mslots pend-live acc)))
+           (xal-as-expand-div-batches rest nil (map) nil (map) (cons st acc1))))))))
+
+;; Returns true when `steps` contains at least one `'div-chk` step requiring batch expansion.
+(def- xal-as-has-div-chk-p ((steps (list vec))) -> bool
+  (cond
+    ((null steps) nil)
+    ((eq (at (car steps) 0) 'div-chk) t)
+    (t (xal-as-has-div-chk-p (cdr steps)))))
 
 ;; Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers.
 (def- xal-as-resolve-steps ((steps (list vec)) (used (map str bool)) (acc (list (pair str bool)))) -> (list (pair str bool))
@@ -298,11 +399,29 @@
 (def xal-as-wrap-steps ((steps (list vec)) (body str)) -> str
   (if (null steps)
     body
-    (let* ((used (xal-as-collect-idents-loop body (len body) 0 nil (map)))
-           (items (xal-as-resolve-steps steps used nil)))
+    (let* ((eff-steps (if (xal-as-has-div-chk-p steps)
+                        (xal-as-expand-div-batches (reverse steps) nil (map) nil (map) nil)
+                        steps))
+           (used (xal-as-collect-idents-loop body (len body) 0 nil (map)))
+           (items (xal-as-resolve-steps eff-steps used nil)))
       (if (null items)
         body
         (xal-as-emit-steps-sb items 0 body (strbuf-new (fx+ (len body) 256)))))))
+
+;; Returns true when AST node `x` is a statically nonzero 64-bit integer literal.
+(def- xal-as-nz-int-lit-p ((x any)) -> bool
+  (and (numberp x) (not (f64p x)) (not (= x 0))))
+
+;; Tail-recursively checks that all bytes `s[i..n)` are valid Lean identifier bytes.
+(def- xal-as-simple-ident-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (xal-as-ident-byte-p (at s i)) (xal-as-simple-ident-loop s (fx+ i 1) n))))
+
+;; Returns true when `s` is a non-empty plain Lean identifier (safe to reference in both quotient and zero-check).
+(def- xal-as-simple-ident-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx> n 0) (xal-as-simple-ident-loop s 0 n))))
 
 ;; Returns true when an expression has zero traps, zero MutState reads/writes, and zero calls (pure Lean term).
 (def xal-as-expr-pure-p ((x any)) -> bool
@@ -313,6 +432,10 @@
      (let ((op (car x)))
        (cond
          ((or (eq op 'len) (eq op 'slice-null?) (eq op 'sizeof) (eq op 'offsetof)) t)
+         ((or (eq op '/) (eq op 'mod))
+          (and (fx= (xal-proper-list-len x) 3)
+               (xal-as-nz-int-lit-p (nth 2 x))
+               (xal-as-expr-pure-p (nth 1 x))))
          ((or (eq op '+) (eq op '-) (eq op '*) (eq op 'umulh) (eq op 'mulh)
               (eq op 'bit-and) (eq op 'bit-or) (eq op 'bit-xor) (eq op 'shl) (eq op 'shr) (eq op 'sar)
               (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
@@ -623,6 +746,23 @@
                    (e2 (xal-as-replace-live (at fs 2) (at fs 1)))
                    (step (vec 'sres-sub (car rv) (at fs 0) (cat "(" (car sr) ")"))))
               (vec (car rv) e2 (cons step steps)))))
+         ((or (eq op '/) (eq op 'mod))
+          (let* ((r1 (xal-as-emit-expr (nth 1 x) ectx est steps))
+                 (r2 (xal-as-emit-expr (nth 2 x) ectx (at r1 1) (at r1 2)))
+                 (bfn (if (eq op '/) "BitVec.sdiv" "BitVec.srem")))
+            (if (xal-as-nz-int-lit-p (nth 2 x))
+              (vec (cat "(" bfn " " (at r1 0) " " (at r2 0) ")") (at r2 1) (at r2 2))
+              (let* ((e1 (at r2 1))
+                     (st1 (at r2 2))
+                     (rhs-s (at r2 0))
+                     (simple-d (or (xal-as-simple-ident-p rhs-s) (numberp (nth 2 x))))
+                     (dr (if simple-d (cons rhs-s e1) (xal-as-fresh-var "d" e1)))
+                     (dvar (car dr))
+                     (e2 (cdr dr))
+                     (st2 (if simple-d st1 (cons (vec 'let-val dvar "Word" rhs-s) st1)))
+                     (rv (xal-as-fresh-var "dv" e2))
+                     (step (vec 'div-chk (car rv) bfn (at r1 0) dvar (at ectx 5) (at e2 4))))
+                (vec (car rv) (cdr rv) (cons step st2))))))
          ((or (eq op '+) (eq op '-) (eq op '*) (eq op 'umulh) (eq op 'mulh)
               (eq op 'bit-and) (eq op 'bit-or) (eq op 'bit-xor) (eq op 'shl) (eq op 'shr) (eq op 'sar)
               (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
