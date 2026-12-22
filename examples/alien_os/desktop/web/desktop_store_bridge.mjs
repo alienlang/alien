@@ -1,26 +1,11 @@
 // examples/alien_os/desktop/web/desktop_store_bridge.mjs -- Lazy SHA-256-pinned AlienStore AOSPKG2 verifier bridge.
-import { HEX64_RE, sha256HexBrowser, readLebU32, makeCodedError } from './desktop_core.mjs';
+import { HEX64_RE, isHex64, sha256HexBrowser, readLebU32, makeCodedError, viewSpec, isBinaryInput, copyPrivateBytes } from './desktop_core.mjs';
+export { copyPrivateBytes };
 
-const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true });
+const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true }), u8Set = Uint8Array.prototype.set;
 export const MAX_AOSPKG2_BYTES = 2097152;
-const MAX_WASM = 4194304, MAX_ANC = 65536, MAX_REP = 65536, gd = (p, k) => Object.getOwnPropertyDescriptor(p, k)?.get ?? null, taP = Object.getPrototypeOf(Uint8Array.prototype), u8Set = Uint8Array.prototype.set;
-const [taB, taO, taL] = [gd(taP, 'buffer'), gd(taP, 'byteOffset'), gd(taP, 'byteLength')], [dvB, dvO, dvL] = [gd(DataView.prototype, 'buffer'), gd(DataView.prototype, 'byteOffset'), gd(DataView.prototype, 'byteLength')], [abL,
-  abD] = [gd(ArrayBuffer.prototype, 'byteLength'), gd(ArrayBuffer.prototype, 'detached')];
-const REQ_EXPS = ['alien_lib_init', 'pv_init', 'pv_buf_ptr', 'pv_buf_cap', 'pv_out_ptr', 'pv_out_len', 'pv_verify_aospkg2'], isHex64 = (v) => typeof v === 'string' && HEX64_RE.test(v), fail = (code, err) => ({ ok: false, code, err });
-
-function viewSpec(inp) {
-  if (!inp || typeof inp !== 'object') throw makeCodedError('ERR_ARG', 'byte input must be a non-shared ArrayBuffer or ArrayBufferView');
-  const abStrict = (b) => { let l;
-    try { l = abL.call(b); } catch (_) { throw makeCodedError('ERR_ARG', 'SharedArrayBuffer or non-ArrayBuffer backing store is forbidden'); } if (abD?.call(b)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden');
-    return l; };
-  try { const len = abL.call(inp); if (abD?.call(inp)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden'); return { buf: inp, off: 0, len }; } catch (e) { if (e?.code === 'ERR_ARG') throw e; }
-  for (const [gB, gO, gL, nm] of [[dvB, dvO, dvL, 'DataView'], [taB, taO, taL, 'TypedArray']]) { try { const buf = gB.call(inp), bak = abStrict(buf), off = gO.call(inp), len = gL.call(inp);
-    if (off < 0 || len < 0 || off > bak || len > bak - off) throw makeCodedError('ERR_ARG', `${nm} bounds exceed backing ArrayBuffer`); return { buf, off, len }; } catch (e) { if (e?.code === 'ERR_ARG') throw e; } }
-  throw makeCodedError('ERR_ARG', 'byte input must be a non-shared ArrayBuffer or ArrayBufferView');
-}
-const isBin = (x) => Boolean(x && typeof x === 'object' && ([abL, dvB, taB].some((g) => { try { g.call(x); return true; } catch (_) { return false; } }) || (typeof SharedArrayBuffer === 'function' && x instanceof SharedArrayBuffer)));
-export function copyPrivateBytes(inp, maxB = undefined) { const { buf, off, len } = viewSpec(inp); if (maxB !== undefined && len > maxB) throw makeCodedError('ERR_LIMIT', `input exceeds ${maxB} B cap (${len} B)`);
-  const out = new Uint8Array(new ArrayBuffer(len)); if (len > 0) u8Set.call(out, new Uint8Array(buf, off, len), 0); return out; }
+const MAX_WASM = 4194304, MAX_ANC = 65536, MAX_REP = 65536;
+const REQ_EXPS = ['alien_lib_init', 'pv_init', 'pv_buf_ptr', 'pv_buf_cap', 'pv_out_ptr', 'pv_out_len', 'pv_verify_aospkg2'], fail = (code, err) => ({ ok: false, code, err });
 export const sha256Hex = async (b) => sha256HexBrowser(copyPrivateBytes(b));
 
 export function validateVerifierWasmZeroImports(raw) {
@@ -58,7 +43,7 @@ export function validateVerifierWasmZeroImports(raw) {
 
 export async function readBoundedStream(src, maxB = MAX_AOSPKG2_BYTES) {
   if (!Number.isInteger(maxB) || maxB < 1) throw makeCodedError('ERR_ARG', 'maxBytes must be a positive integer');
-  if (isBin(src)) return copyPrivateBytes(src, maxB); if (typeof src?.body?.getReader === 'function') return readBoundedStream(src.body, maxB);
+  if (isBinaryInput(src)) return copyPrivateBytes(src, maxB); if (typeof src?.body?.getReader === 'function') return readBoundedStream(src.body, maxB);
   let buf = new Uint8Array(new ArrayBuffer(Math.min(65536, maxB))), used = 0;
   const push = (ch) => { const { buf: b, off, len } = viewSpec(ch); if (!len) return; if (len > maxB - used) throw makeCodedError('ERR_LIMIT', `stream exceeds ${maxB} B cap before append`);
     if (used + len > buf.byteLength) { let nc = buf.byteLength || 1024; while (nc < used + len) nc = Math.min(maxB, nc * 2); const nx = new Uint8Array(new ArrayBuffer(nc)); if (used) u8Set.call(nx, buf.subarray(0, used), 0);
