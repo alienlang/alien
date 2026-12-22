@@ -284,7 +284,12 @@
       (list "bench/verify/xaoa_checked_proof.lean")
       (list "tools/xao_linker/xa_xao_checked.aln")
       (list "bench/verify/xaoa_checked_proof.lean")
-      "./bench/verify/check-xaoa-extraction.aln --update")))
+      "./bench/verify/check-xaoa-extraction.aln --update")
+    (script-entry "gif-checked" "bench/verify/gif_checked/check-gif-extraction.aln" (list "--check")
+      (list "bench/verify/gif_checked/GifCheckedExtracted.lean")
+      (list "lib/gif_checked.aln" "bench/verify/gif_checked/gif_roots.txt")
+      (list "bench/verify/gif_checked/GifCheckedProof.lean")
+      "./bench/verify/gif_checked/check-gif-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
