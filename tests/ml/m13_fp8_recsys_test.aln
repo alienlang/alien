@@ -3,6 +3,7 @@
 ;;; Set ALIEN_ML_FP8_GPU=1 inside your exclusive GPU allocation for live CUDA and graph replay.
 ;;; Also set ALIEN_ML_FP8_NATIVE=1 to exercise opt-in tensor cores on sm_89+.
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rtb)
 (import ml.fp8 :as fp)
 (import ml.plan_opt_rt :as po)
 (import ml.num :as num)
@@ -77,14 +78,16 @@
          (_ov (check (fx= (at ov 0) 0) (cat "emit plan-ops PTX overlay: " (at ov 2))))
          (shim-c (sh/path-join pdir "fp8_shim.c"))
          (drv-o (sh/path-join pdir "m13_fp8_codec.o"))
+         (w2-flags (rtb/w2-leaf-flags "." pdir))
          (bin (sh/path-join pdir "codec"))
          (_ws (sh/write-atomic shim-c (fp8-shim-src) 384))
          (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m13_fp8_codec.aln"
                                 "--out-obj" drv-o) ""))
          (_ab (check (fx= (at ab 0) 0) (cat "compile m13_fp8_codec.aln: " (at ab 2))))
-         (build (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                                   "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                                   shim-c drv-o "-o" bin "-lm") ""))
+         (build (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
+                                           shim-c drv-o)
+                                     (append w2-flags (list "-o" bin "-lm"))) ""))
          (_b (check (fx= (at build 0) 0) (at build 2)))
          (r (sh/exec-cmd (list bin) ""))
          (_r (check (fx= (at r 0) 0) (at r 2)))

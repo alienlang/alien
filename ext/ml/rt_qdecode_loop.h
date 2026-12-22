@@ -2,15 +2,12 @@
 #define ALIEN_ML_RT_QDECODE_LOOP_H
 /* In-daemon greedy decoding over a captured static decode plan (ml.static_plan).
  *
- *   V1 <id> PLAN_DECODE_GREEDY <plan_id> <n_steps> <block_size> <meta_h> <n_kv> <kv_h...> <n_stop> [<stop_id>...]
- *
- * meta_h is the plan's i32 metadata [token, pos, page, offset, block_table...]. Each step replays the plan
- * (either via the fused persistent-pool Llama Q4_0/Q8_0 fast path when the plan structurally matches
- * static_plan.aln's quantized Llama decode graph, or via handle_plan_run with full validation and paged-KV
- * undo for every other plan), reads the greedy token, and rewrites meta_h in place for the next position.
- * Replies "OK <id> <status> <count> <tok...>" with status 0 = all n_steps ran, 1 = stop id, 2 = non-finite
- * probe (metadata left on the failing step so the caller can replay with PLAN_RUN), 3 = context full before
- * n_steps; a failing step replies with that step's error. */
+ * All pure-CPU Llama static-plan structural validation (header, 35-op layers, tail, RMSNorm, QGEMM,
+ * RoPE, paged-attention f64->f32 scale check, neg-index table check, O(L) KV-handle hash dedup),
+ * single-slab workspace layout planning, step metadata/block-table validation, stop-token & cursor
+ * advancement, greedy RPC arg/response/probe parsing, reply formatting, and KV undo slot copy live
+ * in freestanding Typed Alien-S (ext/ml/kernels/rt_qdecode_loop_leaves.aln). This header keeps only
+ * the thin C11 RtState/RtSlot resolver, futex barrier, AVX-512/pool worker, and SHM/RPC dispatch. */
 
 #if defined(__clang__)
 #pragma float_control(push)
@@ -21,6 +18,93 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
+/* Pinned flat layouts matching struct-layout definitions in ext/ml/kernels/rt_qdecode_loop_leaves.aln. */
+typedef struct {
+    int64_t n_outputs, n_inputs, n_ops, out_reg0, out_reg1, bs, meta_numel, n_kv;
+    int64_t tier, op_stride, allow_q4g32, nl, d, ff, nh, nk, hd, kw, v, n_pos, width, vd, np_hd;
+    int64_t emb_is_q, emb_fmt, ew_n, es_n, scos_h, ssin_h, emb_w_h, emb_s_h;
+} RtQdlPlanHdr;
+
+typedef struct {
+    int64_t li, is_q4g32, fq, fo, fg, fd, attn_scale_u32, sc_dt;
+    int64_t n1_invd_h, n1_eps_h, n1_w_h, n2_invd_h, n2_eps_h, n2_w_h;
+    int64_t q_w_h, q_s_h, k_w_h, k_s_h, v_w_h, v_s_h, o_w_h, o_s_h;
+    int64_t g_w_h, g_s_h, u_w_h, u_s_h, d_w_h, d_s_h;
+    int64_t q_wn, q_sn, kv_wn, kv_sn, o_wn, o_sn, gu_wn, gu_sn, dn_wn, dn_sn;
+} RtQdlLayerOut;
+
+typedef struct {
+    int64_t fn_invd_h, fn_eps_h, fn_w_h, lm_mode, lm_fmt, lm_w_h, lm_s_h;
+    int64_t lm_wn, lm_sn, lm_w_dt, lm_s_dt, sneg_h, sfloor_h;
+} RtQdlTailOut;
+
+typedef struct {
+    int64_t n_layers, d, ff, kw, hd, v, n_steps, pool_nt, max_slot_bytes, nt, total, plen;
+    int64_t off_x, off_h, off_r, off_q, off_att, off_k, off_v, off_mlp, off_logits;
+    int64_t off_qa_d, off_da_d, off_corr_d, off_qa_ff, off_da_ff, off_corr_ff, off_kv_undo;
+    int64_t off_attn_scr, off_attn_f64, has_attn_scr, has_attn_f64;
+} RtQdlWsPlan;
+
+typedef struct {
+    int64_t v, n_pos, width, meta_width, bs, min_blocks, validated_blocks;
+    int64_t cur_tok, cur_pos, cur_page, cur_off, step, n_steps, n_stop, bi, use_meta_pos;
+} RtQdlStepCtx;
+
+typedef struct {
+    int64_t kind, keep_len, hp, hl;
+} RtQdlRespOut;
+
+_Static_assert(POP_FILL == 1 && POP_EW_UNARY == 3 && POP_EW_BINARY == 4 && POP_EW_TERNARY == 5 &&
+               POP_CAST == 6 && POP_COPY_STRIDED == 7 && POP_CONCAT2 == 8 && POP_GEMM == 9 &&
+               POP_REDUCE_AXIS == 12 && POP_GATHER == 13 && POP_QGEMM == 31 &&
+               POP_PAGED_ATTN_APPEND == 39 && POP_QGATHER == 42,
+               "RtPlanOpKind enum values must match rt_qdecode_loop_leaves.aln");
+_Static_assert(REF_REG == 1 && REF_INPUT == 2 && REF_HANDLE == 3 &&
+               DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_F16 == 7 && DT_U8 == 9,
+               "RtRefKind/RtDtype enum values must match rt_qdecode_loop_leaves.aln");
+_Static_assert(sizeof(RtPlanRef) == 16 && offsetof(RtPlanRef, kind) == 0 &&
+               offsetof(RtPlanRef, idx) == 4 && offsetof(RtPlanRef, handle) == 8,
+               "RtPlanRef layout must match rt_qdecode_loop_leaves.aln");
+_Static_assert(offsetof(RtPlanOp, kind) == 0 && offsetof(RtPlanOp, dtype) == 4 &&
+               offsetof(RtPlanOp, sub_op) == 8 && offsetof(RtPlanOp, refs) == 32 &&
+               offsetof(RtPlanOp, scalar) + offsetof(AlienArg, val) == 184 &&
+               offsetof(RtPlanOp, dims) == 192 && offsetof(RtPlanOp, shape) == 256 &&
+               offsetof(RtPlanOp, in_st) == 320 && offsetof(RtPlanOp, out_st) == 384 &&
+               offsetof(RtPlanOp, fparams) == 448,
+               "RtPlanOp field offsets must match rt_qdecode_loop_leaves.aln");
+_Static_assert(sizeof(RtQdlPlanHdr) == 248 && offsetof(RtQdlPlanHdr, nl) == 88 && offsetof(RtQdlPlanHdr, emb_s_h) == 240,
+               "RtQdlPlanHdr layout mismatch");
+_Static_assert(sizeof(RtQdlLayerOut) == 304 && offsetof(RtQdlLayerOut, n1_invd_h) == 64 &&
+               offsetof(RtQdlLayerOut, n2_invd_h) == 88 && offsetof(RtQdlLayerOut, dn_sn) == 296,
+               "RtQdlLayerOut layout mismatch");
+_Static_assert(sizeof(RtQdlTailOut) == 104 && offsetof(RtQdlTailOut, lm_mode) == 24 && offsetof(RtQdlTailOut, sfloor_h) == 96,
+               "RtQdlTailOut layout mismatch");
+_Static_assert(sizeof(RtQdlWsPlan) == 256 && offsetof(RtQdlWsPlan, off_x) == 96 && offsetof(RtQdlWsPlan, has_attn_f64) == 248,
+               "RtQdlWsPlan layout mismatch");
+_Static_assert(sizeof(RtQdlStepCtx) == 128 && offsetof(RtQdlStepCtx, cur_tok) == 56 && offsetof(RtQdlStepCtx, use_meta_pos) == 120,
+               "RtQdlStepCtx layout mismatch");
+_Static_assert(sizeof(RtQdlRespOut) == 32 && offsetof(RtQdlRespOut, hp) == 16 && offsetof(RtQdlRespOut, hl) == 24,
+               "RtQdlRespOut layout mismatch");
+
+#ifdef ALIEN_ML_HAVE_QDECODE_LEAVES
+extern int64_t qdl_as_match_plan_hdr(uint8_t *hdr, int64_t hdr_len, const uint8_t *ops, int64_t ops_len);
+extern int64_t qdl_as_check_kv_unique(const uint8_t *slot_ids, int64_t ids_len, uint8_t *seen, int64_t seen_len, int64_t n_kv);
+extern int64_t qdl_as_match_layer(const uint8_t *hdr, int64_t hdr_len, const uint8_t *ops, int64_t ops_len, uint8_t *out, int64_t out_len);
+extern int64_t qdl_as_match_tail(const uint8_t *hdr, int64_t hdr_len, const uint8_t *ops, int64_t ops_len, uint8_t *out, int64_t out_len);
+extern int64_t qdl_as_check_neg_table(const uint8_t *neg_f32, int64_t neg_len, int64_t v);
+extern int64_t qdl_as_plan_workspace(uint8_t *pl, int64_t pl_len);
+extern int64_t qdl_as_validate_step_meta(uint8_t *ctx, int64_t ctx_len, const uint8_t *meta, int64_t meta_len);
+extern int64_t qdl_as_build_stop_set(const uint8_t *stops, int64_t stops_len, uint8_t *sset, int64_t sset_len, int64_t n_stop);
+extern int64_t qdl_as_advance_step_meta(uint8_t *ctx, int64_t ctx_len, uint8_t *meta, int64_t meta_len, const uint8_t *sset, int64_t sset_len);
+extern int64_t qdl_as_validate_greedy_args(int64_t n_steps, int64_t bs, int64_t n_kv, int64_t n_stop, int64_t ntoks, int64_t max_io);
+extern int64_t qdl_as_decode_probe_f32(int64_t v0_u32, int64_t v1_u32);
+extern int64_t qdl_as_parse_plan_resp(const uint8_t *resp, int64_t resp_len, uint8_t *out, int64_t out_len);
+extern int64_t qdl_as_format_greedy_reply(uint8_t *out, int64_t out_len, const uint8_t *toks, int64_t toks_len, int64_t status, int64_t count);
+extern int64_t qdl_as_kv_plane_copy(uint32_t *pool, uint32_t *undo, int64_t nk, int64_t hd, int64_t stride_elems, int64_t restore);
+#else
+#error "ext/ml/rt_qdecode_loop.h requires -DALIEN_ML_HAVE_QDECODE_LEAVES + rt_qdecode_loop_leaves.o"
+#endif
+
 /* Fixed-size saved copy of the daemon's response-capture state (nested capture of PLAN_RUN replies). */
 typedef struct {
     void *base;
@@ -29,31 +113,17 @@ typedef struct {
     bool capture, overflow;
 } RtQdCaptureSave;
 
-/* Redirects send_all into buf, saving the outer capture state. */
 static void rt_qd_capture_push(RtState *st, RtQdCaptureSave *sv, char *buf, size_t cap) {
-    sv->base = st->shm_base;
-    sv->off = st->shm_resp_off;
-    sv->cap = st->shm_resp_cap;
-    sv->pos = st->shm_resp_pos;
-    sv->capture = st->shm_resp_capture;
-    sv->overflow = st->shm_resp_overflow;
-    st->shm_base = buf;
-    st->shm_resp_off = 0;
-    st->shm_resp_cap = (uint32_t)cap;
-    st->shm_resp_pos = 0;
-    st->shm_resp_capture = true;
-    st->shm_resp_overflow = false;
+    sv->base = st->shm_base; sv->off = st->shm_resp_off; sv->cap = st->shm_resp_cap;
+    sv->pos = st->shm_resp_pos; sv->capture = st->shm_resp_capture; sv->overflow = st->shm_resp_overflow;
+    st->shm_base = buf; st->shm_resp_off = 0; st->shm_resp_cap = (uint32_t)cap;
+    st->shm_resp_pos = 0; st->shm_resp_capture = true; st->shm_resp_overflow = false;
 }
 
-/* Restores the outer capture state; returns the captured byte count (0 on overflow). */
 static size_t rt_qd_capture_pop(RtState *st, const RtQdCaptureSave *sv) {
     size_t n = st->shm_resp_overflow ? 0 : st->shm_resp_pos;
-    st->shm_base = sv->base;
-    st->shm_resp_off = sv->off;
-    st->shm_resp_cap = sv->cap;
-    st->shm_resp_pos = sv->pos;
-    st->shm_resp_capture = sv->capture;
-    st->shm_resp_overflow = sv->overflow;
+    st->shm_base = sv->base; st->shm_resp_off = sv->off; st->shm_resp_cap = sv->cap;
+    st->shm_resp_pos = sv->pos; st->shm_resp_capture = sv->capture; st->shm_resp_overflow = sv->overflow;
     return n;
 }
 
@@ -93,7 +163,6 @@ typedef struct {
     RtQdLlamaLayer layers[RT_QD_FAST_MAX_LAYERS];
 } RtQdLlamaSpec;
 
-/* Dekker futex-backed monotonic-generation barrier (~50 ns uncontended, zero ABA, zero yield storms). */
 typedef struct {
     _Alignas(64) _Atomic int arrived;
     _Alignas(64) _Atomic uint32_t gen;
@@ -122,423 +191,193 @@ static inline void rt_qd_barrier_wait(RtQdBarrier *b, int nt, uint32_t *local_ge
     }
 }
 
-/* Helper: checks that ref is REF_REG with index idx. */
-static inline bool rt_qd_is_reg(const RtPlanRef *r, int idx) {
-    return r->kind == REF_REG && r->idx == idx;
-}
-
-/* Helper: checks that ref is REF_INPUT with index idx. */
-static inline bool rt_qd_is_in(const RtPlanRef *r, int idx) {
-    return r->kind == REF_INPUT && r->idx == idx;
-}
-
-/* Helper: resolves a resident REF_HANDLE slot of required host dtype and numel (non-mmap, non-kv). */
-static const RtSlot *rt_qd_res_slot(RtState *st, const RtPlanRef *r, RtDtype dt, int64_t numel) {
-    if (r->kind != REF_HANDLE) return NULL;
-    const RtSlot *s = rt_lookup_handle(st, r->handle);
+/* Resolves a live non-CUDA, non-mmap, non-KV host slot by handle, dtype, and numel. */
+static inline const RtSlot *rt_qd_res_h(RtState *st, int64_t h, RtDtype dt, int64_t numel) {
+    if (h < 0) return NULL;
+    const RtSlot *s = rt_lookup_handle(st, (uint64_t)h);
     if (!s || s->is_cuda || s->is_mmap || s->is_kv_pool || s->dtype != dt || s->numel != numel || !s->host_ptr)
         return NULL;
     return s;
 }
 
-/* Matches a 7-op static_plan.aln Llama RMSNorm block at ops[bo..bo+6] reading r:x_reg. */
-static bool rt_qd_match_rmsnorm(RtState *st, const RtPlanOp *ops, int bo, int x_reg, int64_t d,
-                                float *out_invd, float *out_eps, const float **out_w) {
-    if (ops[bo + 0].kind != POP_EW_BINARY || strcmp(ops[bo + 0].sub_op, "mul") != 0 ||
-        !rt_qd_is_reg(&ops[bo + 0].refs[0], x_reg) || !rt_qd_is_reg(&ops[bo + 0].refs[1], x_reg))
-        return false;
-    if (ops[bo + 1].kind != POP_REDUCE_AXIS || strcmp(ops[bo + 1].sub_op, "sum") != 0 ||
-        !rt_qd_is_reg(&ops[bo + 1].refs[0], bo + 0) ||
-        ops[bo + 1].dims[0] != 1 || ops[bo + 1].dims[1] != d || ops[bo + 1].dims[2] != 1)
-        return false;
-    const RtSlot *sinvd = rt_qd_res_slot(st, &ops[bo + 2].refs[1], DT_F32, 1);
-    const RtSlot *seps = rt_qd_res_slot(st, &ops[bo + 3].refs[1], DT_F32, 1);
-    const RtSlot *sw = rt_qd_res_slot(st, &ops[bo + 6].refs[1], DT_F32, d);
-    if (!sinvd || !seps || !sw) return false;
-    if (ops[bo + 2].kind != POP_EW_BINARY || strcmp(ops[bo + 2].sub_op, "mul") != 0 ||
-        !rt_qd_is_reg(&ops[bo + 2].refs[0], bo + 1))
-        return false;
-    if (ops[bo + 3].kind != POP_EW_BINARY || strcmp(ops[bo + 3].sub_op, "add") != 0 ||
-        !rt_qd_is_reg(&ops[bo + 3].refs[0], bo + 2))
-        return false;
-    if (ops[bo + 4].kind != POP_EW_UNARY || strcmp(ops[bo + 4].sub_op, "rsqrt") != 0 ||
-        !rt_qd_is_reg(&ops[bo + 4].refs[0], bo + 3))
-        return false;
-    if (ops[bo + 5].kind != POP_EW_BINARY || strcmp(ops[bo + 5].sub_op, "mul") != 0 ||
-        !rt_qd_is_reg(&ops[bo + 5].refs[0], x_reg) || !rt_qd_is_reg(&ops[bo + 5].refs[1], bo + 4))
-        return false;
-    if (ops[bo + 6].kind != POP_EW_BINARY || strcmp(ops[bo + 6].sub_op, "mul") != 0 ||
-        !rt_qd_is_reg(&ops[bo + 6].refs[0], bo + 5))
-        return false;
-    *out_invd = *(const float *)sinvd->host_ptr;
-    *out_eps = *(const float *)seps->host_ptr;
+/* Resolves RMSNorm scalar invd/eps + weight vector handles and verifies invd/eps match the reference pair. */
+static inline bool rt_qd_res_norm(RtState *st, int64_t h_invd, int64_t h_eps, int64_t h_w, int64_t d,
+                                  bool set_ref, float *invd0, float *eps0, const float **out_w) {
+    const RtSlot *si = rt_qd_res_h(st, h_invd, DT_F32, 1);
+    const RtSlot *se = rt_qd_res_h(st, h_eps, DT_F32, 1);
+    const RtSlot *sw = rt_qd_res_h(st, h_w, DT_F32, d);
+    if (!si || !se || !sw) return false;
+    float iv = *(const float *)si->host_ptr, ep = *(const float *)se->host_ptr;
+    if (set_ref) { *invd0 = iv; *eps0 = ep; }
+    else if (iv != *invd0 || ep != *eps0) return false;
     *out_w = (const float *)sw->host_ptr;
     return true;
 }
 
-/* Matches a 1-row ggml_q8_0, ggml_q4_0, or (on AVX-512) q4_g32 POP_QGEMM at op reading r:in_reg. */
-static bool rt_qd_match_qgemm(RtState *st, const RtPlanOp *op, int in_reg, int64_t n, int64_t k,
-                              RtQdFmt *out_f, bool *out_q4g32, const uint8_t **out_qw, const void **out_sc) {
-    if (op->kind != POP_QGEMM || !rt_qd_is_reg(&op->refs[0], in_reg) ||
-        op->dims[0] != 1 || op->dims[1] != n || op->dims[2] != k)
-        return false;
-    RtQdFmt f = rt_qd_parse_fmt(op->sub_op);
-    if (f != RT_QD_NONE) {
-        if (k < RT_QD_QK || (k % RT_QD_QK) != 0) return false;
-        int64_t np = rt_qd_alloc_panels(n), nb = k / RT_QD_QK, nbp = 0, wbytes = 0, scn = 0;
-        if (__builtin_mul_overflow(np, nb, &nbp) ||
-            __builtin_mul_overflow(nbp, rt_qd_panel_block_bytes(f), &wbytes) ||
-            __builtin_mul_overflow(nbp, (int64_t)RT_QD_NR, &scn))
-            return false;
-        const RtSlot *qw = rt_qd_res_slot(st, &op->refs[1], DT_U8, wbytes);
-        const RtSlot *sc = rt_qd_res_slot(st, &op->refs[2], DT_F16, scn);
-        if (!qw || !sc) return false;
-        *out_f = f;
-        *out_q4g32 = false;
-        *out_qw = (const uint8_t *)qw->host_ptr;
-        *out_sc = sc->host_ptr;
-        return true;
-    }
-#if defined(__AVX512F__)
-    if (strcmp(op->sub_op, "q4_g32") == 0 && k >= 32 && (k % 32) == 0 && rt_qd_tier() == RT_QD_TIER_VNNI512) {
-        int64_t wbytes = 0, scn = 0;
-        if (__builtin_mul_overflow(n, k / 2, &wbytes) || __builtin_mul_overflow(n, k / 32, &scn))
-            return false;
-        const RtSlot *qw = rt_qd_res_slot(st, &op->refs[1], DT_U8, wbytes);
-        const RtSlot *sc = rt_qd_res_slot(st, &op->refs[2], DT_F32, scn);
-        if (!qw || !sc) return false;
-        *out_f = RT_QD_NONE;
-        *out_q4g32 = true;
-        *out_qw = (const uint8_t *)qw->host_ptr;
-        *out_sc = sc->host_ptr;
-        return true;
-    }
-#endif
-    return false;
-}
-
-/* Strictly verifies whether plan is static_plan.aln's quantized Llama decode plan; returns false on any
- * deviation so rt_qd_plan_decode_greedy falls back cleanly to handle_plan_run. */
-static bool rt_qd_match_llama_plan(RtState *st, const RtCompiledPlan *plan, int64_t bs, int64_t meta_numel,
-                                   const uint64_t *kv_hs, int64_t n_kv, RtQdLlamaSpec *sp) {
-    if (!plan || plan->n_outputs != 2 || n_kv < 2 || (n_kv & 1) != 0) return false;
-    int nl = (int)(n_kv / 2);
-    if (nl < 1 || nl > RT_QD_FAST_MAX_LAYERS || plan->n_inputs != 1 + 2 * nl) return false;
-    int expect_ops = 11 + nl * 35 + 14;
-    if (plan->n_ops != expect_ops) return false;
-    const RtPlanOp *ops = plan->ops;
-    int to = 11 + nl * 35;
-    if (plan->out_regs[0] != to + 13 || plan->out_regs[1] != to + 7) return false;
-
-    /* Header ops 0..5: metadata slices and seq_len = pos + 1. */
-    if (ops[0].kind != POP_COPY_STRIDED || !rt_qd_is_in(&ops[0].refs[0], 0) ||
-        ops[0].dims[0] != 1 || ops[0].dims[1] != 0 || ops[0].dims[2] != 1 || ops[0].dims[3] != 0 ||
-        ops[0].shape[0] != 1 || ops[0].in_st[0] != 1 || ops[0].out_st[0] != 1)
-        return false;
-    if (ops[1].kind != POP_COPY_STRIDED || !rt_qd_is_in(&ops[1].refs[0], 0) ||
-        ops[1].dims[0] != 1 || ops[1].dims[1] != 1 || ops[1].dims[2] != 1 || ops[1].dims[3] != 0 ||
-        ops[1].shape[0] != 1 || ops[1].in_st[0] != 1 || ops[1].out_st[0] != 1)
-        return false;
-    if (ops[2].kind != POP_FILL || ops[2].dtype != DT_I32 || ops[2].dims[0] != 1 || ops[2].scalar.val.i32 != 1)
-        return false;
-    if (ops[3].kind != POP_EW_BINARY || strcmp(ops[3].sub_op, "add") != 0 ||
-        !rt_qd_is_reg(&ops[3].refs[0], 1) || !rt_qd_is_reg(&ops[3].refs[1], 2))
-        return false;
-    if (ops[4].kind != POP_COPY_STRIDED || !rt_qd_is_in(&ops[4].refs[0], 0) ||
-        ops[4].dims[0] != 1 || ops[4].dims[1] != 2 || ops[4].dims[2] != 2 || ops[4].dims[3] != 0 ||
-        ops[4].shape[0] != 2 || ops[4].in_st[0] != 1 || ops[4].out_st[0] != 1)
-        return false;
-    if (ops[5].kind != POP_COPY_STRIDED || !rt_qd_is_in(&ops[5].refs[0], 0) ||
-        ops[5].dims[0] != 1 || ops[5].dims[1] != 4 || ops[5].dims[3] != 0 ||
-        ops[5].shape[0] < 1 || ops[5].dims[2] != ops[5].shape[0] || ops[5].in_st[0] != 1 || ops[5].out_st[0] != 1)
-        return false;
-    int64_t width = ops[5].shape[0];
-    if (width > INT32_MAX || meta_numel < 4 + width) return false;
-
-    /* Header ops 6..9: RoPE cos/sin table gathers. */
-    if (ops[6].kind != POP_GATHER || !rt_qd_is_reg(&ops[6].refs[1], 1) ||
-        ops[8].kind != POP_GATHER || !rt_qd_is_reg(&ops[8].refs[1], 1))
-        return false;
-    int64_t n_pos = ops[6].dims[0], hd = ops[6].dims[1], np_hd = 0;
-    if (n_pos < 1 || n_pos > INT32_MAX || hd < 2 || hd > INT32_MAX || (hd & 1) != 0 ||
-        ops[8].dims[0] != n_pos || ops[8].dims[1] != hd || __builtin_mul_overflow(n_pos, hd, &np_hd))
-        return false;
-    const RtSlot *scos = rt_qd_res_slot(st, &ops[6].refs[0], DT_F64, np_hd);
-    const RtSlot *ssin = rt_qd_res_slot(st, &ops[8].refs[0], DT_F64, np_hd);
-    if (!scos || !ssin) return false;
-
-    /* Header op 10: embedding gather (QGATHER or GATHER). */
-    int64_t v = 0, d = 0, vd = 0;
-    if (ops[10].kind == POP_QGATHER && rt_qd_is_reg(&ops[10].refs[2], 0)) {
-        RtQdFmt ef = rt_qd_parse_fmt(ops[10].sub_op);
-        v = ops[10].dims[0];
-        d = ops[10].dims[1];
-        if (ef == RT_QD_NONE || v < 1 || v > 16777216 || d < RT_QD_QK || d > INT32_MAX || (d % RT_QD_QK) != 0)
-            return false;
-        int64_t np = rt_qd_alloc_panels(v), nb = d / RT_QD_QK, nbp = 0, ew_n = 0, es_n = 0;
-        if (__builtin_mul_overflow(np, nb, &nbp) ||
-            __builtin_mul_overflow(nbp, rt_qd_panel_block_bytes(ef), &ew_n) ||
-            __builtin_mul_overflow(nbp, (int64_t)RT_QD_NR, &es_n) ||
-            __builtin_mul_overflow(v, d, &vd))
-            return false;
-        const RtSlot *eqw = rt_qd_res_slot(st, &ops[10].refs[0], DT_U8, ew_n);
-        const RtSlot *esc = rt_qd_res_slot(st, &ops[10].refs[1], DT_F16, es_n);
-        if (!eqw || !esc) return false;
-        sp->emb_is_q = true;
-        sp->emb_fmt = ef;
-        sp->emb_qw = (const uint8_t *)eqw->host_ptr;
-        sp->emb_sc = (const uint16_t *)esc->host_ptr;
-        sp->emb_fp = NULL;
-    } else if (ops[10].kind == POP_GATHER && rt_qd_is_reg(&ops[10].refs[1], 0)) {
-        v = ops[10].dims[0];
-        d = ops[10].dims[1];
-        if (v < 1 || v > 16777216 || d < RT_QD_QK || d > INT32_MAX || (d % RT_QD_QK) != 0 ||
-            __builtin_mul_overflow(v, d, &vd))
-            return false;
-        const RtSlot *efp = rt_qd_res_slot(st, &ops[10].refs[0], DT_F32, vd);
-        if (!efp) return false;
-        sp->emb_is_q = false;
-        sp->emb_fmt = RT_QD_NONE;
-        sp->emb_qw = NULL;
-        sp->emb_sc = NULL;
-        sp->emb_fp = (const float *)efp->host_ptr;
-    } else {
-        return false;
-    }
-
-    /* Inspect layer 0 geometry to anchor nh, nk, kw, ff, then validate RoPE repeat strides (ops 7 & 9). */
-    const RtPlanOp *pa0 = &ops[11 + 19];
-    if (pa0->kind != POP_PAGED_ATTN_APPEND) return false;
-    int64_t nh = pa0->dims[0], nk = pa0->dims[1], nh_hd = 0, kw = 0, qk_h = 0, qk_d = 0;
-    if (nh < 1 || nk < 1 || (nh % nk) != 0 || pa0->dims[2] != width || pa0->dims[3] != bs || pa0->dims[4] != hd ||
-        __builtin_mul_overflow(nh, hd, &nh_hd) || d != nh_hd || __builtin_mul_overflow(nk, hd, &kw) ||
-        __builtin_add_overflow(nh, nk, &qk_h) || __builtin_mul_overflow(qk_h, hd, &qk_d))
-        return false;
-    if (ops[7].kind != POP_COPY_STRIDED || !rt_qd_is_reg(&ops[7].refs[0], 6) ||
-        ops[7].dims[0] != 2 || ops[7].dims[1] != 0 || ops[7].dims[2] != qk_d || ops[7].dims[3] != 0 ||
-        ops[7].shape[0] != qk_h || ops[7].shape[1] != hd ||
-        ops[7].in_st[0] != 0 || ops[7].in_st[1] != 1 || ops[7].out_st[0] != hd || ops[7].out_st[1] != 1)
-        return false;
-    if (ops[9].kind != POP_COPY_STRIDED || !rt_qd_is_reg(&ops[9].refs[0], 8) ||
-        ops[9].dims[0] != 2 || ops[9].dims[1] != 0 || ops[9].dims[2] != qk_d || ops[9].dims[3] != 0 ||
-        ops[9].shape[0] != qk_h || ops[9].shape[1] != hd ||
-        ops[9].in_st[0] != 0 || ops[9].in_st[1] != 1 || ops[9].out_st[0] != hd || ops[9].out_st[1] != 1)
-        return false;
-    if (ops[11 + 29].kind != POP_QGEMM) return false;
-    int64_t ff = ops[11 + 29].dims[1];
-    if (ff < RT_QD_QK || ff > INT32_MAX || (ff % RT_QD_QK) != 0) return false;
-
-    /* Verify all KV pools are live, distinct (O(L) hash set), non-CUDA, f32 KV_POOL_ALLOC with matching metadata. */
-    uint64_t kv_seen[2048];
-    memset(kv_seen, 0, sizeof(kv_seen));
-    int64_t min_blks = INT64_MAX;
-    for (int i = 0; i < 2 * nl; ++i) {
-        const RtSlot *ks = rt_lookup_handle(st, kv_hs[i]);
-        if (!ks || ks->is_cuda || ks->is_mmap || !ks->is_kv_pool || ks->dtype != DT_F32 || !ks->host_ptr ||
-            ks->kv_meta.n_kv_heads != nk || ks->kv_meta.block_size != bs || ks->kv_meta.head_dim != hd ||
-            ks->kv_meta.num_blocks < 1)
-            return false;
-        if (ks->kv_meta.num_blocks < min_blks) min_blks = ks->kv_meta.num_blocks;
-        uint64_t hk = kv_hs[i];
-        uint32_t slot = (uint32_t)((hk ^ (hk >> 33)) * 0xff51afd7ed558ccdULL >> 33) & 2047u;
-        for (uint32_t step = 0; step < 2048u; ++step) {
-            uint32_t p = (slot + step) & 2047u;
-            if (kv_seen[p] == 0u) { kv_seen[p] = hk; break; }
-            if (kv_seen[p] == hk) return false;
-        }
-    }
-
-    sp->n_layers = nl;
-    sp->d = d;
-    sp->ff = ff;
-    sp->nh = nh;
-    sp->nk = nk;
-    sp->hd = hd;
-    sp->kw = kw;
-    sp->v = v;
-    sp->n_pos = n_pos;
-    sp->width = width;
-    sp->bs = bs;
-    sp->min_num_blocks = min_blks;
-    sp->cos_tab = (const double *)scos->host_ptr;
-    sp->sin_tab = (const double *)ssin->host_ptr;
-
-    /* Verify every layer's 35 ops. */
-    float invd0 = 0.0f, eps0 = 0.0f;
-    for (int li = 0; li < nl; ++li) {
-        int bo = 11 + li * 35;
-        int x_reg = li == 0 ? 10 : bo - 1;
-        RtQdLlamaLayer *L = &sp->layers[li];
-        float iv1 = 0.0f, ep1 = 0.0f, iv2 = 0.0f, ep2 = 0.0f;
-        if (!rt_qd_match_rmsnorm(st, ops, bo, x_reg, d, &iv1, &ep1, &L->norm1_w)) return false;
-        if (li == 0) { invd0 = iv1; eps0 = ep1; }
-        else if (iv1 != invd0 || ep1 != eps0) return false;
-        bool q4q = false, q4k = false, q4v = false, q4o = false, q4g = false, q4u = false, q4d = false;
-        if (!rt_qd_match_qgemm(st, &ops[bo + 7], bo + 6, d, d, &L->fq, &q4q, &L->qw_q, &L->sc_q) ||
-            !rt_qd_match_qgemm(st, &ops[bo + 8], bo + 6, kw, d, &L->fk, &q4k, &L->qw_k, &L->sc_k) ||
-            !rt_qd_match_qgemm(st, &ops[bo + 9], bo + 6, kw, d, &L->fv, &q4v, &L->qw_v, &L->sc_v) ||
-            L->fk != L->fq || L->fv != L->fq || q4k != q4q || q4v != q4q)
-            return false;
-        L->is_q4g32 = q4q;
-        /* RoPE ops bo+10..bo+18 */
-        if (ops[bo + 10].kind != POP_CONCAT2 || !rt_qd_is_reg(&ops[bo + 10].refs[0], bo + 7) ||
-            !rt_qd_is_reg(&ops[bo + 10].refs[1], bo + 8) || ops[bo + 10].dims[0] != 1 ||
-            ops[bo + 10].dims[1] != d || ops[bo + 10].dims[2] != kw)
-            return false;
-        if (ops[bo + 11].kind != POP_CAST || ops[bo + 11].dtype != DT_F64 || !rt_qd_is_reg(&ops[bo + 11].refs[0], bo + 10))
-            return false;
-        if (ops[bo + 12].kind != POP_COPY_STRIDED || !rt_qd_is_reg(&ops[bo + 12].refs[0], bo + 11) ||
-            ops[bo + 12].dims[0] != 3 || ops[bo + 12].dims[1] != hd / 2 ||
-            ops[bo + 12].dims[2] != qk_d || ops[bo + 12].dims[3] != 0 ||
-            ops[bo + 12].shape[0] != qk_h || ops[bo + 12].shape[1] != 2 || ops[bo + 12].shape[2] != hd / 2 ||
-            ops[bo + 12].in_st[0] != hd || ops[bo + 12].in_st[1] != -(hd / 2) || ops[bo + 12].in_st[2] != 1 ||
-            ops[bo + 12].out_st[0] != hd || ops[bo + 12].out_st[1] != hd / 2 || ops[bo + 12].out_st[2] != 1)
-            return false;
-        if (ops[bo + 13].kind != POP_EW_BINARY || strcmp(ops[bo + 13].sub_op, "mul") != 0 ||
-            !rt_qd_is_reg(&ops[bo + 13].refs[0], bo + 12) || !rt_qd_is_reg(&ops[bo + 13].refs[1], 9))
-            return false;
-        if (ops[bo + 14].kind != POP_EW_BINARY || strcmp(ops[bo + 14].sub_op, "mul") != 0 ||
-            !rt_qd_is_reg(&ops[bo + 14].refs[0], bo + 11) || !rt_qd_is_reg(&ops[bo + 14].refs[1], 7))
-            return false;
-        if (ops[bo + 15].kind != POP_EW_BINARY || strcmp(ops[bo + 15].sub_op, "add") != 0 ||
-            !rt_qd_is_reg(&ops[bo + 15].refs[0], bo + 14) || !rt_qd_is_reg(&ops[bo + 15].refs[1], bo + 13))
-            return false;
-        if (ops[bo + 16].kind != POP_CAST || ops[bo + 16].dtype != DT_F32 || !rt_qd_is_reg(&ops[bo + 16].refs[0], bo + 15))
-            return false;
-        if (ops[bo + 17].kind != POP_COPY_STRIDED || !rt_qd_is_reg(&ops[bo + 17].refs[0], bo + 16) ||
-            ops[bo + 17].dims[0] != 1 || ops[bo + 17].dims[1] != 0 || ops[bo + 17].dims[2] != d ||
-            ops[bo + 17].dims[3] != 0 || ops[bo + 17].shape[0] != d ||
-            ops[bo + 17].in_st[0] != 1 || ops[bo + 17].out_st[0] != 1)
-            return false;
-        if (ops[bo + 18].kind != POP_COPY_STRIDED || !rt_qd_is_reg(&ops[bo + 18].refs[0], bo + 16) ||
-            ops[bo + 18].dims[0] != 1 || ops[bo + 18].dims[1] != d || ops[bo + 18].dims[2] != kw ||
-            ops[bo + 18].dims[3] != 0 || ops[bo + 18].shape[0] != kw ||
-            ops[bo + 18].in_st[0] != 1 || ops[bo + 18].out_st[0] != 1)
-            return false;
-        /* Paged attention op bo+19 */
-        const RtPlanOp *pa = &ops[bo + 19];
-        if (pa->kind != POP_PAGED_ATTN_APPEND ||
-            !rt_qd_is_reg(&pa->refs[0], bo + 17) || !rt_qd_is_reg(&pa->refs[1], bo + 18) ||
-            !rt_qd_is_reg(&pa->refs[2], bo + 9) ||
-            !rt_qd_is_in(&pa->refs[3], 1 + 2 * li) || !rt_qd_is_in(&pa->refs[4], 2 + 2 * li) ||
-            !rt_qd_is_reg(&pa->refs[5], 5) || !rt_qd_is_reg(&pa->refs[6], 3) || !rt_qd_is_reg(&pa->refs[7], 4) ||
-            pa->dims[0] != nh || pa->dims[1] != nk || pa->dims[2] != width || pa->dims[3] != bs || pa->dims[4] != hd ||
-            !isfinite((float)pa->fparams[0]) || !((float)pa->fparams[0] > 0.0f))
-            return false;
-        const RtSlot *kp = rt_lookup_handle(st, kv_hs[2 * li]);
-        const RtSlot *vp = rt_lookup_handle(st, kv_hs[2 * li + 1]);
-        if (!kp || !vp || kp->kv_meta.num_blocks != vp->kv_meta.num_blocks) return false;
-        L->k_pool = (float *)kp->host_ptr;
-        L->v_pool = (float *)vp->host_ptr;
-        L->num_blocks = kp->kv_meta.num_blocks;
-        L->attn_scale = (float)pa->fparams[0];
-        /* O_proj + residual */
-        if (!rt_qd_match_qgemm(st, &ops[bo + 20], bo + 19, d, d, &L->fo, &q4o, &L->qw_o, &L->sc_o) ||
-            q4o != L->is_q4g32)
-            return false;
-        if (ops[bo + 21].kind != POP_EW_BINARY || strcmp(ops[bo + 21].sub_op, "add") != 0 ||
-            !rt_qd_is_reg(&ops[bo + 21].refs[0], x_reg) || !rt_qd_is_reg(&ops[bo + 21].refs[1], bo + 20))
-            return false;
-        /* Post-attn RMSNorm + SwiGLU MLP + residual */
-        if (!rt_qd_match_rmsnorm(st, ops, bo + 22, bo + 21, d, &iv2, &ep2, &L->norm2_w) ||
-            iv2 != invd0 || ep2 != eps0)
-            return false;
-        if (!rt_qd_match_qgemm(st, &ops[bo + 29], bo + 28, ff, d, &L->fg, &q4g, &L->qw_g, &L->sc_g) ||
-            q4g != L->is_q4g32)
-            return false;
-        if (ops[bo + 30].kind != POP_EW_UNARY || strcmp(ops[bo + 30].sub_op, "silu") != 0 ||
-            !rt_qd_is_reg(&ops[bo + 30].refs[0], bo + 29))
-            return false;
-        if (!rt_qd_match_qgemm(st, &ops[bo + 31], bo + 28, ff, d, &L->fu, &q4u, &L->qw_u, &L->sc_u) ||
-            L->fu != L->fg || q4u != L->is_q4g32)
-            return false;
-        if (ops[bo + 32].kind != POP_EW_BINARY || strcmp(ops[bo + 32].sub_op, "mul") != 0 ||
-            !rt_qd_is_reg(&ops[bo + 32].refs[0], bo + 30) || !rt_qd_is_reg(&ops[bo + 32].refs[1], bo + 31))
-            return false;
-        if (!rt_qd_match_qgemm(st, &ops[bo + 33], bo + 32, d, ff, &L->fd, &q4d, &L->qw_d, &L->sc_d) ||
-            q4d != L->is_q4g32)
-            return false;
-        if (ops[bo + 34].kind != POP_EW_BINARY || strcmp(ops[bo + 34].sub_op, "add") != 0 ||
-            !rt_qd_is_reg(&ops[bo + 34].refs[0], bo + 21) || !rt_qd_is_reg(&ops[bo + 34].refs[1], bo + 33))
-            return false;
-    }
-
-    /* Verify tail ops to..to+13 (final RMSNorm, quantized or fp32 lm_head, greedy probe). */
-    float ivf = 0.0f, epf = 0.0f;
-    if (!rt_qd_match_rmsnorm(st, ops, to, to - 1, d, &ivf, &epf, &sp->final_norm_w) ||
-        ivf != invd0 || epf != eps0)
-        return false;
-    bool lm_q4g32 = false;
-    const void *lm_sc_v = NULL;
-    if (rt_qd_match_qgemm(st, &ops[to + 7], to + 6, v, d, &sp->lm_fmt, &lm_q4g32, &sp->lm_qw, &lm_sc_v) && !lm_q4g32) {
-        sp->lm_mode = 0;
-        sp->lm_sc = (const uint16_t *)lm_sc_v;
-        sp->lm_sc_f32 = NULL;
-        sp->lm_fp = NULL;
-    } else if (ops[to + 7].kind == POP_GEMM && rt_qd_is_reg(&ops[to + 7].refs[0], to + 6) &&
-               ops[to + 7].dims[0] == 1 && ops[to + 7].dims[1] == v && ops[to + 7].dims[2] == d &&
-               ops[to + 7].dims[3] == 0 && ops[to + 7].dims[4] == 1) {
-        const RtSlot *slm = rt_qd_res_slot(st, &ops[to + 7].refs[1], DT_F32, vd);
-        if (!slm) return false;
-        sp->lm_mode = 1;
-        sp->lm_fmt = RT_QD_NONE;
-        sp->lm_qw = NULL;
-        sp->lm_sc = NULL;
-        sp->lm_sc_f32 = NULL;
-        sp->lm_fp = (const float *)slm->host_ptr;
-#if defined(__AVX512F__)
-    } else if (ops[to + 7].kind == POP_QGEMM && strcmp(ops[to + 7].sub_op, "q8_0") == 0 &&
-               rt_qd_tier() == RT_QD_TIER_VNNI512 &&
-               rt_qd_is_reg(&ops[to + 7].refs[0], to + 6) &&
-               ops[to + 7].dims[0] == 1 && ops[to + 7].dims[1] == v && ops[to + 7].dims[2] == d) {
-        const RtSlot *qw = rt_qd_res_slot(st, &ops[to + 7].refs[1], DT_U8, vd);
-        const RtSlot *sc = rt_qd_res_slot(st, &ops[to + 7].refs[2], DT_F32, v);
-        if (!qw || !sc) return false;
-        sp->lm_mode = 2;
-        sp->lm_fmt = RT_QD_NONE;
-        sp->lm_qw = (const uint8_t *)qw->host_ptr;
-        sp->lm_sc = NULL;
-        sp->lm_sc_f32 = (const float *)sc->host_ptr;
-        sp->lm_fp = NULL;
-#endif
-    } else {
-        return false;
-    }
-    if (ops[to + 8].kind != POP_REDUCE_AXIS || strcmp(ops[to + 8].sub_op, "max") != 0 ||
-        !rt_qd_is_reg(&ops[to + 8].refs[0], to + 7) ||
-        ops[to + 8].dims[0] != 1 || ops[to + 8].dims[1] != v || ops[to + 8].dims[2] != 1)
-        return false;
-    if (ops[to + 9].kind != POP_EW_BINARY || strcmp(ops[to + 9].sub_op, "eq") != 0 ||
-        !rt_qd_is_reg(&ops[to + 9].refs[0], to + 7) || !rt_qd_is_reg(&ops[to + 9].refs[1], to + 8))
-        return false;
-    const RtSlot *sneg = rt_qd_res_slot(st, &ops[to + 10].refs[1], DT_F32, v);
-    const RtSlot *sfloor = rt_qd_res_slot(st, &ops[to + 10].refs[2], DT_F32, 1);
-    if (ops[to + 10].kind != POP_EW_TERNARY ||
-        !rt_qd_is_reg(&ops[to + 10].refs[0], to + 9) || !sneg || !sfloor)
-        return false;
-    if (*(const float *)sfloor->host_ptr != -1073741824.0f) return false;
-    const float *neg_p = (const float *)sneg->host_ptr;
-    for (int64_t i = 0; i < v; ++i)
-        if (neg_p[i] != -(float)i) return false;
-    if (ops[to + 11].kind != POP_REDUCE_AXIS || strcmp(ops[to + 11].sub_op, "max") != 0 ||
-        !rt_qd_is_reg(&ops[to + 11].refs[0], to + 10) ||
-        ops[to + 11].dims[0] != 1 || ops[to + 11].dims[1] != v || ops[to + 11].dims[2] != 1)
-        return false;
-    if (ops[to + 12].kind != POP_REDUCE_AXIS || strcmp(ops[to + 12].sub_op, "sum") != 0 ||
-        !rt_qd_is_reg(&ops[to + 12].refs[0], to + 7) ||
-        ops[to + 12].dims[0] != 1 || ops[to + 12].dims[1] != v || ops[to + 12].dims[2] != 1)
-        return false;
-    if (ops[to + 13].kind != POP_CONCAT2 || !rt_qd_is_reg(&ops[to + 13].refs[0], to + 11) ||
-        !rt_qd_is_reg(&ops[to + 13].refs[1], to + 12) ||
-        ops[to + 13].dims[0] != 1 || ops[to + 13].dims[1] != 1 || ops[to + 13].dims[2] != 1)
-        return false;
-    sp->invd = invd0;
-    sp->eps = eps0;
+/* Resolves one quantized weight+scale handle pair into host pointers. */
+static inline bool rt_qd_res_qw(RtState *st, int64_t hw, int64_t hs, RtDtype sdt, int64_t wn, int64_t sn,
+                                const uint8_t **ow, const void **os) {
+    const RtSlot *sw = rt_qd_res_h(st, hw, DT_U8, wn);
+    const RtSlot *ss = rt_qd_res_h(st, hs, sdt, sn);
+    if (!sw || !ss) return false;
+    *ow = (const uint8_t *)sw->host_ptr;
+    *os = ss->host_ptr;
     return true;
 }
 
-/* Single-row RMSNorm (bit-exact with static_plan.aln's norm-op + rt_op_reduce_axis) fused directly
- * with Q8_0 activation quantization into (qa, da, corr). Returns false on non-finite or fp16 overflow. */
+typedef struct {
+    const RtState *st;
+    uint64_t seed;
+    int64_t h;
+    uint32_t gen;
+    const void *ptr;
+    int64_t v;
+} RtQdNegCacheEnt;
+
+static pthread_mutex_t g_rt_qd_neg_mu = PTHREAD_MUTEX_INITIALIZER;
+static RtQdNegCacheEnt g_rt_qd_neg_cache[4];
+static unsigned g_rt_qd_neg_next = 0u;
+
+/* Validates immutable negative-index table once and caches by (st, seed, h, gen, ptr, v). */
+static bool rt_qd_check_neg_cached(const RtState *st, int64_t h, const RtSlot *sneg, int64_t v) {
+    if (!st || !sneg || !sneg->host_ptr || v <= 0) return false;
+    bool imm = rt_slot_is_readonly(sneg);
+    if (imm) {
+        pthread_mutex_lock(&g_rt_qd_neg_mu);
+        for (int i = 0; i < 4; ++i) {
+            const RtQdNegCacheEnt *e = &g_rt_qd_neg_cache[i];
+            if (e->st == st && e->seed == st->handle_seed && e->h == h &&
+                e->gen == sneg->gen && e->ptr == sneg->host_ptr && e->v == v) {
+                pthread_mutex_unlock(&g_rt_qd_neg_mu);
+                return true;
+            }
+        }
+        pthread_mutex_unlock(&g_rt_qd_neg_mu);
+    }
+    if (!qdl_as_check_neg_table((const uint8_t *)sneg->host_ptr, v * 4, v)) return false;
+    if (imm) {
+        pthread_mutex_lock(&g_rt_qd_neg_mu);
+        RtQdNegCacheEnt *dst = &g_rt_qd_neg_cache[g_rt_qd_neg_next++ & 3u];
+        dst->st = st; dst->seed = st->handle_seed; dst->h = h;
+        dst->gen = sneg->gen; dst->ptr = sneg->host_ptr; dst->v = v;
+        pthread_mutex_unlock(&g_rt_qd_neg_mu);
+    }
+    return true;
+}
+
+/* Thin C shell over qdl_as_match_* leaves: delegates all structural/geometry/overflow/hash checks to Alien-S
+ * and resolves live RtSlot host pointers into sp. */
+static bool rt_qd_match_llama_plan(RtState *st, const RtCompiledPlan *plan, int64_t bs, int64_t meta_numel,
+                                   const uint64_t *kv_hs, int64_t n_kv, RtQdLlamaSpec *sp) {
+    if (!plan || !plan->ops || !plan->out_regs || plan->n_outputs != 2) return false;
+    RtQdlPlanHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.n_outputs = plan->n_outputs; hdr.n_inputs = plan->n_inputs; hdr.n_ops = plan->n_ops;
+    hdr.out_reg0 = plan->out_regs[0]; hdr.out_reg1 = plan->out_regs[1];
+    hdr.bs = bs; hdr.meta_numel = meta_numel; hdr.n_kv = n_kv;
+    hdr.tier = (int64_t)rt_qd_tier(); hdr.op_stride = (int64_t)sizeof(RtPlanOp);
+#if defined(__AVX512F__)
+    hdr.allow_q4g32 = (rt_qd_tier() == RT_QD_TIER_VNNI512) ? 1 : 0;
+#endif
+    int64_t ops_len = (int64_t)plan->n_ops * (int64_t)sizeof(RtPlanOp);
+    const uint8_t *ops_b = (const uint8_t *)(const void *)plan->ops;
+    if (!qdl_as_match_plan_hdr((uint8_t *)&hdr, (int64_t)sizeof(hdr), ops_b, ops_len)) return false;
+    const RtSlot *scos = rt_qd_res_h(st, hdr.scos_h, DT_F64, hdr.np_hd);
+    const RtSlot *ssin = rt_qd_res_h(st, hdr.ssin_h, DT_F64, hdr.np_hd);
+    if (!scos || !ssin) return false;
+    if (hdr.emb_is_q) {
+        const RtSlot *eqw = rt_qd_res_h(st, hdr.emb_w_h, DT_U8, hdr.ew_n);
+        const RtSlot *esc = rt_qd_res_h(st, hdr.emb_s_h, DT_F16, hdr.es_n);
+        if (!eqw || !esc) return false;
+        sp->emb_is_q = true; sp->emb_fmt = (RtQdFmt)hdr.emb_fmt;
+        sp->emb_qw = (const uint8_t *)eqw->host_ptr; sp->emb_sc = (const uint16_t *)esc->host_ptr; sp->emb_fp = NULL;
+    } else {
+        const RtSlot *efp = rt_qd_res_h(st, hdr.emb_w_h, DT_F32, hdr.ew_n);
+        if (!efp) return false;
+        sp->emb_is_q = false; sp->emb_fmt = RT_QD_NONE;
+        sp->emb_qw = NULL; sp->emb_sc = NULL; sp->emb_fp = (const float *)efp->host_ptr;
+    }
+    int64_t min_blks = INT64_MAX;
+    int64_t kv_slots[1024];
+    if (n_kv < 0 || n_kv > 1024) return false;
+    for (int i = 0; i < (int)n_kv; ++i) {
+        const RtSlot *ks = rt_lookup_handle(st, kv_hs[i]);
+        if (!ks || ks->is_cuda || ks->is_mmap || !ks->is_kv_pool || ks->dtype != DT_F32 || !ks->host_ptr ||
+            ks->kv_meta.n_kv_heads != hdr.nk || ks->kv_meta.block_size != bs ||
+            ks->kv_meta.head_dim != hdr.hd || ks->kv_meta.num_blocks < 1)
+            return false;
+        kv_slots[i] = (int64_t)rt_handle_slot(kv_hs[i]);
+        if (ks->kv_meta.num_blocks < min_blks) min_blks = ks->kv_meta.num_blocks;
+    }
+    uint64_t kv_bits[(RT_MAX_SLOTS + 63) / 64] = {0};
+    if (!qdl_as_check_kv_unique((const uint8_t *)kv_slots, n_kv * 8,
+                                (uint8_t *)kv_bits, (int64_t)sizeof(kv_bits), n_kv))
+        return false;
+    sp->n_layers = (int)hdr.nl; sp->d = hdr.d; sp->ff = hdr.ff; sp->nh = hdr.nh; sp->nk = hdr.nk;
+    sp->hd = hdr.hd; sp->kw = hdr.kw; sp->v = hdr.v; sp->n_pos = hdr.n_pos; sp->width = hdr.width;
+    sp->bs = bs; sp->min_num_blocks = min_blks;
+    sp->cos_tab = (const double *)scos->host_ptr; sp->sin_tab = (const double *)ssin->host_ptr;
+    float invd0 = 0.0f, eps0 = 0.0f;
+    for (int li = 0; li < sp->n_layers; ++li) {
+        RtQdlLayerOut lo;
+        memset(&lo, 0, sizeof(lo));
+        lo.li = li;
+        if (!qdl_as_match_layer((const uint8_t *)&hdr, (int64_t)sizeof(hdr), ops_b, ops_len,
+                                (uint8_t *)&lo, (int64_t)sizeof(lo)))
+            return false;
+        RtQdLlamaLayer *L = &sp->layers[li];
+        RtDtype sdt = (RtDtype)lo.sc_dt;
+        const RtSlot *kp = rt_lookup_handle(st, kv_hs[2 * li]), *vp = rt_lookup_handle(st, kv_hs[2 * li + 1]);
+        if (!kp || !vp || kp->kv_meta.num_blocks != vp->kv_meta.num_blocks) return false;
+        if (!rt_qd_res_norm(st, lo.n1_invd_h, lo.n1_eps_h, lo.n1_w_h, hdr.d, li == 0, &invd0, &eps0, &L->norm1_w) ||
+            !rt_qd_res_norm(st, lo.n2_invd_h, lo.n2_eps_h, lo.n2_w_h, hdr.d, false, &invd0, &eps0, &L->norm2_w) ||
+            !rt_qd_res_qw(st, lo.q_w_h, lo.q_s_h, sdt, lo.q_wn, lo.q_sn, &L->qw_q, &L->sc_q) ||
+            !rt_qd_res_qw(st, lo.k_w_h, lo.k_s_h, sdt, lo.kv_wn, lo.kv_sn, &L->qw_k, &L->sc_k) ||
+            !rt_qd_res_qw(st, lo.v_w_h, lo.v_s_h, sdt, lo.kv_wn, lo.kv_sn, &L->qw_v, &L->sc_v) ||
+            !rt_qd_res_qw(st, lo.o_w_h, lo.o_s_h, sdt, lo.o_wn, lo.o_sn, &L->qw_o, &L->sc_o) ||
+            !rt_qd_res_qw(st, lo.g_w_h, lo.g_s_h, sdt, lo.gu_wn, lo.gu_sn, &L->qw_g, &L->sc_g) ||
+            !rt_qd_res_qw(st, lo.u_w_h, lo.u_s_h, sdt, lo.gu_wn, lo.gu_sn, &L->qw_u, &L->sc_u) ||
+            !rt_qd_res_qw(st, lo.d_w_h, lo.d_s_h, sdt, lo.dn_wn, lo.dn_sn, &L->qw_d, &L->sc_d))
+            return false;
+        L->is_q4g32 = lo.is_q4g32 != 0;
+        L->fq = L->fk = L->fv = (RtQdFmt)lo.fq; L->fo = (RtQdFmt)lo.fo;
+        L->fg = L->fu = (RtQdFmt)lo.fg; L->fd = (RtQdFmt)lo.fd;
+        L->k_pool = (float *)kp->host_ptr; L->v_pool = (float *)vp->host_ptr;
+        L->num_blocks = kp->kv_meta.num_blocks;
+        uint32_t asu = (uint32_t)lo.attn_scale_u32;
+        memcpy(&L->attn_scale, &asu, 4);
+    }
+    RtQdlTailOut to;
+    memset(&to, 0, sizeof(to));
+    if (!qdl_as_match_tail((const uint8_t *)&hdr, (int64_t)sizeof(hdr), ops_b, ops_len,
+                           (uint8_t *)&to, (int64_t)sizeof(to)))
+        return false;
+    if (!rt_qd_res_norm(st, to.fn_invd_h, to.fn_eps_h, to.fn_w_h, hdr.d, false, &invd0, &eps0, &sp->final_norm_w))
+        return false;
+    sp->lm_mode = (int)to.lm_mode; sp->lm_fmt = (RtQdFmt)to.lm_fmt;
+    sp->lm_qw = NULL; sp->lm_sc = NULL; sp->lm_sc_f32 = NULL; sp->lm_fp = NULL;
+    if (to.lm_mode == 1) {
+        const RtSlot *slm = rt_qd_res_h(st, to.lm_w_h, DT_F32, to.lm_wn);
+        if (!slm) return false;
+        sp->lm_fp = (const float *)slm->host_ptr;
+    } else {
+        const void *sc_v = NULL;
+        if (!rt_qd_res_qw(st, to.lm_w_h, to.lm_s_h, (RtDtype)to.lm_s_dt, to.lm_wn, to.lm_sn, &sp->lm_qw, &sc_v))
+            return false;
+        if (to.lm_mode == 0) sp->lm_sc = (const uint16_t *)sc_v;
+        else sp->lm_sc_f32 = (const float *)sc_v;
+    }
+    const RtSlot *sneg = rt_qd_res_h(st, to.sneg_h, DT_F32, hdr.v);
+    const RtSlot *sfloor = rt_qd_res_h(st, to.sfloor_h, DT_F32, 1);
+    if (!sneg || !sfloor || *(const float *)sfloor->host_ptr != -1073741824.0f)
+        return false;
+    if (!rt_qd_check_neg_cached(st, to.sneg_h, sneg, hdr.v))
+        return false;
+    sp->invd = invd0; sp->eps = eps0;
+    return true;
+}
+
+/* Single-row RMSNorm fused with Q8_0 activation quantization. */
 static bool rt_qd_rmsnorm_quant(const float *x, const float *w, int64_t d, float invd, float eps,
                                 int32_t bias, int8_t *qa, float *da, int32_t *corr, RtQdTier tier) {
     int64_t i = 0;
@@ -561,32 +400,25 @@ static bool rt_qd_rmsnorm_quant(const float *x, const float *w, int64_t d, float
     __m512 vsc = _mm512_set1_ps(scale);
 #endif
     for (int64_t b = 0; b < nb; ++b) {
-        const float *xb = x + b * RT_QD_QK;
-        const float *wb = w + b * RT_QD_QK;
+        const float *xb = x + b * RT_QD_QK, *wb = w + b * RT_QD_QK;
 #if defined(__AVX512F__)
-        __m512 y0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xb), vsc), _mm512_loadu_ps(wb));
-        __m512 y1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xb + 16), vsc), _mm512_loadu_ps(wb + 16));
-        _mm512_storeu_ps(tmp, y0);
-        _mm512_storeu_ps(tmp + 16, y1);
+        _mm512_storeu_ps(tmp, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xb), vsc), _mm512_loadu_ps(wb)));
+        _mm512_storeu_ps(tmp + 16, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xb + 16), vsc), _mm512_loadu_ps(wb + 16)));
 #else
         for (int j = 0; j < RT_QD_QK; ++j) tmp[j] = (xb[j] * scale) * wb[j];
 #endif
-        if (!rt_qd_quant_block(tmp, bias, qa + b * RT_QD_QK, &da[b], &corr[b], tier))
-            return false;
+        if (!rt_qd_quant_block(tmp, bias, qa + b * RT_QD_QK, &da[b], &corr[b], tier)) return false;
     }
     return true;
 }
 
-/* Computes 32 output rows (pair p) of one quantized matrix, dispatching to the active ISA tier. */
 static inline void rt_qd_fast_pair_ex(RtQdTier tier, RtQdFmt f, const int8_t *qa, const float *da,
                                       const int32_t *corr, const uint8_t *qw, const uint16_t *sc,
                                       int64_t nb, int64_t p, float *out32, bool pf_next) {
 #if RT_QD_HAVE_VNNI512
     if (tier == RT_QD_TIER_VNNI512) {
         const int64_t pb = rt_qd_panel_block_bytes(f);
-        const uint8_t *w0 = qw + p * nb * 2 * pb;
-        const uint16_t *s0 = sc + p * nb * 2 * RT_QD_NR;
-        rt_qd_gemv2_vnni_ex(f, qa, da, corr, w0, s0, nb, out32, pf_next);
+        rt_qd_gemv2_vnni_ex(f, qa, da, corr, qw + p * nb * 2 * pb, sc + p * nb * 2 * RT_QD_NR, nb, out32, pf_next);
         return;
     }
 #endif
@@ -600,7 +432,6 @@ static inline void rt_qd_fast_pair(RtQdTier tier, RtQdFmt f, const int8_t *qa, c
     rt_qd_fast_pair_ex(tier, f, qa, da, corr, qw, sc, nb, p, out32, false);
 }
 
-/* Computes 64 output rows (pairs p and p+1), streaming prefetch seamlessly from pair p into p+1. */
 static inline void rt_qd_fast_pair2(RtQdTier tier, RtQdFmt f, const int8_t *qa, const float *da,
                                     const int32_t *corr, const uint8_t *qw, const uint16_t *sc,
                                     int64_t nb, int64_t p, float *out64) {
@@ -608,15 +439,38 @@ static inline void rt_qd_fast_pair2(RtQdTier tier, RtQdFmt f, const int8_t *qa, 
     rt_qd_fast_pair_ex(tier, f, qa, da, corr, qw, sc, nb, p + 1, out64 + 32, false);
 }
 
-/* Rotates one head [hd] in exact f64 (bit-identical to static_plan.aln's rope-op) in place. */
+/* Streams pairs [p0, p1) of a quantized matrix (n valid rows) into dst, handling tail clipping cleanly. */
+static inline void rt_qd_fast_mat_pairs(RtQdTier tier, RtQdFmt f, const int8_t *qa, const float *da,
+                                        const int32_t *corr, const uint8_t *qw, const uint16_t *sc,
+                                        int64_t nb, int64_t n, int64_t p0, int64_t p1, float *dst) {
+    float tmp[64];
+    int64_t p = p0;
+    for (; p + 2 <= p1; p += 2) {
+        int64_t c0 = p * 32, nc = n - c0;
+        if (nc >= 64) {
+            rt_qd_fast_pair2(tier, f, qa, da, corr, qw, sc, nb, p, dst + c0);
+        } else {
+            rt_qd_fast_pair2(tier, f, qa, da, corr, qw, sc, nb, p, tmp);
+            memcpy(dst + c0, tmp, (size_t)nc * sizeof(float));
+        }
+    }
+    if (p < p1) {
+        int64_t c0 = p * 32, nc = n - c0 < 32 ? n - c0 : 32;
+        if (nc == 32) {
+            rt_qd_fast_pair(tier, f, qa, da, corr, qw, sc, nb, p, dst + c0);
+        } else {
+            rt_qd_fast_pair(tier, f, qa, da, corr, qw, sc, nb, p, tmp);
+            memcpy(dst + c0, tmp, (size_t)nc * sizeof(float));
+        }
+    }
+}
+
 static inline void rt_qd_rope_head_f64(float *h, const double *cos_row, const double *sin_row, int64_t hd) {
     int64_t half = hd / 2;
     for (int64_t i = 0; i < half; ++i) {
         double x0 = (double)h[i], x1 = (double)h[half + i];
-        double y0 = x0 * cos_row[i] + x1 * sin_row[i];
-        double y1 = x1 * cos_row[half + i] + x0 * sin_row[half + i];
-        h[i] = (float)y0;
-        h[half + i] = (float)y1;
+        h[i] = (float)(x0 * cos_row[i] + x1 * sin_row[i]);
+        h[half + i] = (float)(x1 * cos_row[half + i] + x0 * sin_row[half + i]);
     }
 }
 
@@ -626,7 +480,7 @@ typedef struct {
     int32_t *meta;
     int64_t meta_width;
     int64_t n_steps;
-    const int64_t *stops;
+    const uint8_t *stop_set;
     int64_t n_stop;
     int64_t *out_toks;
     int64_t out_count;
@@ -644,7 +498,6 @@ typedef struct {
     float *kv_undo;
     float *attn_scratch;
     double *attn_scratch_f64;
-    /* Dynamic tail-stealing counters and barrier */
     RtQdBarrier bar;
     _Alignas(64) _Atomic int64_t dyn_qkv;
     _Alignas(64) _Atomic int64_t dyn_o;
@@ -654,7 +507,6 @@ typedef struct {
     _Alignas(64) _Atomic bool mlp_bad;
 } RtQdFastCtx;
 
-/* Runs a q4_g32 M=1 slice [c0, c1) via rt_qgemm_q4_g32_m1_avx512 (bit-exact with POP_QGEMM q4_g32). */
 static inline void rt_qd_fast_q4g32_slice(const float *a, const uint8_t *qw, const void *sc,
                                           float *out, int64_t n, int64_t k, int64_t c0, int64_t c1) {
 #if defined(__AVX512F__)
@@ -669,7 +521,6 @@ static inline void rt_qd_fast_q4g32_slice(const float *a, const uint8_t *qw, con
 #endif
 }
 
-/* Executes a range [u0, u1) of fused Q+K+V panel pairs into q, k, v. */
 static void rt_qd_fast_qkv_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int64_t nb_d,
                                  int64_t pq, int64_t pk, int64_t u0, int64_t u1) {
     const RtQdLlamaSpec *sp = c->sp;
@@ -688,67 +539,29 @@ static void rt_qd_fast_qkv_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int64_
         }
         return;
     }
-    const uint16_t *scq = (const uint16_t *)L->sc_q;
-    const uint16_t *sck = (const uint16_t *)L->sc_k;
-    const uint16_t *scv = (const uint16_t *)L->sc_v;
-    float tmp[64];
-    int64_t u = u0;
-    while (u < u1) {
-        if (u < pq) {
-            int64_t end = u1 < pq ? u1 : pq;
-            for (; u + 2 <= end; u += 2)
-                rt_qd_fast_pair2(c->tier, L->fq, c->qa_d, c->da_d, c->corr_d, L->qw_q, scq, nb_d, u, c->q + u * 32);
-            if (u < end) {
-                rt_qd_fast_pair(c->tier, L->fq, c->qa_d, c->da_d, c->corr_d, L->qw_q, scq, nb_d, u, c->q + u * 32);
-                ++u;
-            }
-        } else if (u < pq + pk) {
-            int64_t end = u1 < pq + pk ? u1 : pq + pk;
-            for (; u + 2 <= end; u += 2) {
-                int64_t p = u - pq, c0 = p * 32, nc = sp->kw - c0;
-                if (nc >= 64) {
-                    rt_qd_fast_pair2(c->tier, L->fk, c->qa_d, c->da_d, c->corr_d, L->qw_k, sck, nb_d, p, c->k + c0);
-                } else {
-                    rt_qd_fast_pair2(c->tier, L->fk, c->qa_d, c->da_d, c->corr_d, L->qw_k, sck, nb_d, p, tmp);
-                    memcpy(c->k + c0, tmp, (size_t)nc * sizeof(float));
-                }
-            }
-            if (u < end) {
-                int64_t p = u - pq, c0 = p * 32, nc = sp->kw - c0 < 32 ? sp->kw - c0 : 32;
-                if (nc == 32) {
-                    rt_qd_fast_pair(c->tier, L->fk, c->qa_d, c->da_d, c->corr_d, L->qw_k, sck, nb_d, p, c->k + c0);
-                } else {
-                    rt_qd_fast_pair(c->tier, L->fk, c->qa_d, c->da_d, c->corr_d, L->qw_k, sck, nb_d, p, tmp);
-                    memcpy(c->k + c0, tmp, (size_t)nc * sizeof(float));
-                }
-                ++u;
-            }
-        } else {
-            int64_t end = u1;
-            for (; u + 2 <= end; u += 2) {
-                int64_t p = u - pq - pk, c0 = p * 32, nc = sp->kw - c0;
-                if (nc >= 64) {
-                    rt_qd_fast_pair2(c->tier, L->fv, c->qa_d, c->da_d, c->corr_d, L->qw_v, scv, nb_d, p, c->v + c0);
-                } else {
-                    rt_qd_fast_pair2(c->tier, L->fv, c->qa_d, c->da_d, c->corr_d, L->qw_v, scv, nb_d, p, tmp);
-                    memcpy(c->v + c0, tmp, (size_t)nc * sizeof(float));
-                }
-            }
-            if (u < end) {
-                int64_t p = u - pq - pk, c0 = p * 32, nc = sp->kw - c0 < 32 ? sp->kw - c0 : 32;
-                if (nc == 32) {
-                    rt_qd_fast_pair(c->tier, L->fv, c->qa_d, c->da_d, c->corr_d, L->qw_v, scv, nb_d, p, c->v + c0);
-                } else {
-                    rt_qd_fast_pair(c->tier, L->fv, c->qa_d, c->da_d, c->corr_d, L->qw_v, scv, nb_d, p, tmp);
-                    memcpy(c->v + c0, tmp, (size_t)nc * sizeof(float));
-                }
-                ++u;
-            }
-        }
+    if (u0 < pq) {
+        int64_t e = u1 < pq ? u1 : pq;
+        rt_qd_fast_mat_pairs(c->tier, L->fq, c->qa_d, c->da_d, c->corr_d, L->qw_q, (const uint16_t *)L->sc_q, nb_d, sp->d, u0, e, c->q);
+    }
+    if (u1 > pq && u0 < pq + pk) {
+        int64_t s = u0 > pq ? u0 - pq : 0, e = (u1 < pq + pk ? u1 : pq + pk) - pq;
+        rt_qd_fast_mat_pairs(c->tier, L->fk, c->qa_d, c->da_d, c->corr_d, L->qw_k, (const uint16_t *)L->sc_k, nb_d, sp->kw, s, e, c->k);
+    }
+    if (u1 > pq + pk) {
+        int64_t s = u0 > pq + pk ? u0 - pq - pk : 0, e = u1 - pq - pk;
+        rt_qd_fast_mat_pairs(c->tier, L->fv, c->qa_d, c->da_d, c->corr_d, L->qw_v, (const uint16_t *)L->sc_v, nb_d, sp->kw, s, e, c->v);
     }
 }
 
-/* Executes [u0, u1) pairs of O_proj or Down_proj fused with residual add: dst = res + proj(in). */
+static inline void rt_qd_add_vec(const float *res, const float *src, float *dst, int64_t nc) {
+    int64_t j = 0;
+#if defined(__AVX512F__)
+    for (; j + 16 <= nc; j += 16)
+        _mm512_storeu_ps(dst + j, _mm512_add_ps(_mm512_loadu_ps(res + j), _mm512_loadu_ps(src + j)));
+#endif
+    for (; j < nc; ++j) dst[j] = res[j] + src[j];
+}
+
 static void rt_qd_fast_proj_add_range(RtQdTier tier, bool is_q4g32, RtQdFmt f, const float *in_f32,
                                       const int8_t *qa, const float *da, const int32_t *corr,
                                       const uint8_t *qw, const void *sc_v,
@@ -757,12 +570,7 @@ static void rt_qd_fast_proj_add_range(RtQdTier tier, bool is_q4g32, RtQdFmt f, c
     if (is_q4g32) {
         int64_t c0 = u0 * 32, c1 = u1 * 32 < n ? u1 * 32 : n;
         rt_qd_fast_q4g32_slice(in_f32, qw, sc_v, dst, n, nb * RT_QD_QK, c0, c1);
-        int64_t j = c0;
-#if defined(__AVX512F__)
-        for (; j + 16 <= c1; j += 16)
-            _mm512_storeu_ps(dst + j, _mm512_add_ps(_mm512_loadu_ps(res + j), _mm512_loadu_ps(dst + j)));
-#endif
-        for (; j < c1; ++j) dst[j] = res[j] + dst[j];
+        rt_qd_add_vec(res + c0, dst + c0, dst + c0, c1 - c0);
         return;
     }
     const uint16_t *sc = (const uint16_t *)sc_v;
@@ -771,26 +579,24 @@ static void rt_qd_fast_proj_add_range(RtQdTier tier, bool is_q4g32, RtQdFmt f, c
     for (; u + 2 <= u1; u += 2) {
         int64_t c0 = u * 32, nc = n - c0 < 64 ? n - c0 : 64;
         rt_qd_fast_pair2(tier, f, qa, da, corr, qw, sc, nb, u, tmp);
-        int64_t j = 0;
-#if defined(__AVX512F__)
-        for (; j + 16 <= nc; j += 16)
-            _mm512_storeu_ps(dst + c0 + j, _mm512_add_ps(_mm512_loadu_ps(res + c0 + j), _mm512_loadu_ps(tmp + j)));
-#endif
-        for (; j < nc; ++j) dst[c0 + j] = res[c0 + j] + tmp[j];
+        rt_qd_add_vec(res + c0, tmp, dst + c0, nc);
     }
     if (u < u1) {
         int64_t c0 = u * 32, nc = n - c0 < 32 ? n - c0 : 32;
         rt_qd_fast_pair(tier, f, qa, da, corr, qw, sc, nb, u, tmp);
-        int64_t j = 0;
-#if defined(__AVX512F__)
-        for (; j + 16 <= nc; j += 16)
-            _mm512_storeu_ps(dst + c0 + j, _mm512_add_ps(_mm512_loadu_ps(res + c0 + j), _mm512_loadu_ps(tmp + j)));
-#endif
-        for (; j < nc; ++j) dst[c0 + j] = res[c0 + j] + tmp[j];
+        rt_qd_add_vec(res + c0, tmp, dst + c0, nc);
     }
 }
 
-/* Executes [u0, u1) pairs of fused Gate + Up + SwiGLU (+ inline Q8_0 block quantize for ggml). */
+static inline void rt_qd_swiglu_vec(const float *gbuf, const float *ubuf, float *dst, int nc) {
+    int j = 0;
+#if defined(__AVX512F__)
+    for (; j + 16 <= nc; j += 16)
+        _mm512_storeu_ps(dst + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j)), _mm512_loadu_ps(ubuf + j)));
+#endif
+    for (; j < nc; ++j) dst[j] = rt_silu_f32(gbuf[j]) * ubuf[j];
+}
+
 static void rt_qd_fast_swiglu_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int64_t nb_d,
                                     int32_t down_bias, int64_t u0, int64_t u1) {
     const RtQdLlamaSpec *sp = c->sp;
@@ -798,16 +604,10 @@ static void rt_qd_fast_swiglu_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int
         float gbuf[32], ubuf[32];
         for (int64_t u = u0; u < u1; ++u) {
             int64_t c0 = u * 32, c1 = c0 + 32 < sp->ff ? c0 + 32 : sp->ff, nc = c1 - c0;
-            rt_qd_fast_q4g32_slice(c->h, L->qw_g + c0 * (sp->d / 2), (const float *)L->sc_g + c0 * (sp->d / 32),
-                                   gbuf, nc, sp->d, 0, nc);
-            rt_qd_fast_q4g32_slice(c->h, L->qw_u + c0 * (sp->d / 2), (const float *)L->sc_u + c0 * (sp->d / 32),
-                                   ubuf, nc, sp->d, 0, nc);
-            int64_t j = 0;
-#if defined(__AVX512F__)
-            for (; j + 16 <= nc; j += 16)
-                _mm512_storeu_ps(c->mlp + c0 + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j)), _mm512_loadu_ps(ubuf + j)));
-#endif
-            for (; j < nc; ++j) c->mlp[c0 + j] = rt_silu_f32(gbuf[j]) * ubuf[j];
+            if (nc <= 0 || nc > 32) continue;
+            rt_qd_fast_q4g32_slice(c->h, L->qw_g + c0 * (sp->d / 2), (const float *)L->sc_g + c0 * (sp->d / 32), gbuf, nc, sp->d, 0, nc);
+            rt_qd_fast_q4g32_slice(c->h, L->qw_u + c0 * (sp->d / 2), (const float *)L->sc_u + c0 * (sp->d / 32), ubuf, nc, sp->d, 0, nc);
+            rt_qd_swiglu_vec(gbuf, ubuf, c->mlp + c0, (int)nc);
         }
         return;
     }
@@ -817,14 +617,7 @@ static void rt_qd_fast_swiglu_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int
     for (; u + 2 <= u1; u += 2) {
         rt_qd_fast_pair2(c->tier, L->fg, c->qa_d, c->da_d, c->corr_d, L->qw_g, scg, nb_d, u, gbuf);
         rt_qd_fast_pair2(c->tier, L->fu, c->qa_d, c->da_d, c->corr_d, L->qw_u, scu, nb_d, u, ubuf);
-#if defined(__AVX512F__)
-        for (int j = 0; j < 64; j += 16) {
-            __m512 vg = rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j));
-            _mm512_storeu_ps(mbuf + j, _mm512_mul_ps(vg, _mm512_loadu_ps(ubuf + j)));
-        }
-#else
-        for (int j = 0; j < 64; ++j) mbuf[j] = rt_silu_f32(gbuf[j]) * ubuf[j];
-#endif
+        rt_qd_swiglu_vec(gbuf, ubuf, mbuf, 64);
         if (!rt_qd_quant_block(mbuf, down_bias, c->qa_ff + u * 32, &c->da_ff[u], &c->corr_ff[u], c->tier) ||
             !rt_qd_quant_block(mbuf + 32, down_bias, c->qa_ff + (u + 1) * 32, &c->da_ff[u + 1], &c->corr_ff[u + 1], c->tier))
             atomic_store_explicit(&c->mlp_bad, true, memory_order_relaxed);
@@ -832,24 +625,16 @@ static void rt_qd_fast_swiglu_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int
     if (u < u1) {
         rt_qd_fast_pair(c->tier, L->fg, c->qa_d, c->da_d, c->corr_d, L->qw_g, scg, nb_d, u, gbuf);
         rt_qd_fast_pair(c->tier, L->fu, c->qa_d, c->da_d, c->corr_d, L->qw_u, scu, nb_d, u, ubuf);
-#if defined(__AVX512F__)
-        for (int j = 0; j < 32; j += 16) {
-            __m512 vg = rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j));
-            _mm512_storeu_ps(mbuf + j, _mm512_mul_ps(vg, _mm512_loadu_ps(ubuf + j)));
-        }
-#else
-        for (int j = 0; j < 32; ++j) mbuf[j] = rt_silu_f32(gbuf[j]) * ubuf[j];
-#endif
+        rt_qd_swiglu_vec(gbuf, ubuf, mbuf, 32);
         if (!rt_qd_quant_block(mbuf, down_bias, c->qa_ff + u * 32, &c->da_ff[u], &c->corr_ff[u], c->tier))
             atomic_store_explicit(&c->mlp_bad, true, memory_order_relaxed);
     }
 }
 
-/* Executes [u0, u1) pairs of lm_head (ggml, fp32, or q8_0) and writes exact logits into c->logits[c0..c0+nc). */
 static void rt_qd_fast_lm_range(RtQdFastCtx *c, int64_t nb_d, int64_t u0, int64_t u1) {
     const RtQdLlamaSpec *sp = c->sp;
-    float tmp[64];
     if (sp->lm_mode != 0) {
+        float tmp[32];
         for (int64_t u = u0; u < u1; ++u) {
             int64_t c0 = u * 32, nc = sp->v - c0 < 32 ? sp->v - c0 : 32;
             if (sp->lm_mode == 1) {
@@ -864,108 +649,200 @@ static void rt_qd_fast_lm_range(RtQdFastCtx *c, int64_t nb_d, int64_t u0, int64_
         }
         return;
     }
-    int64_t u = u0;
-    for (; u + 2 <= u1; u += 2) {
-        int64_t c0 = u * 32, nc = sp->v - c0 < 64 ? sp->v - c0 : 64;
-        rt_qd_fast_pair2(c->tier, sp->lm_fmt, c->qa_d, c->da_d, c->corr_d, sp->lm_qw, sp->lm_sc, nb_d, u, tmp);
-        memcpy(c->logits + c0, tmp, (size_t)nc * sizeof(float));
-    }
-    if (u < u1) {
-        int64_t c0 = u * 32, nc = sp->v - c0 < 32 ? sp->v - c0 : 32;
-        rt_qd_fast_pair(c->tier, sp->lm_fmt, c->qa_d, c->da_d, c->corr_d, sp->lm_qw, sp->lm_sc, nb_d, u, tmp);
-        memcpy(c->logits + c0, tmp, (size_t)nc * sizeof(float));
+    rt_qd_fast_mat_pairs(c->tier, sp->lm_fmt, c->qa_d, c->da_d, c->corr_d, sp->lm_qw, sp->lm_sc, nb_d, sp->v, u0, u1, c->logits);
+}
+
+static void rt_qd_fast_kv_undo(RtQdFastCtx *c, bool restore) {
+    const RtQdLlamaSpec *sp = c->sp;
+    int64_t stride = sp->bs * sp->hd;
+    size_t slot_off = (size_t)c->cur_page * (size_t)sp->nk * (size_t)stride + (size_t)c->cur_off * (size_t)sp->hd;
+    uint32_t *u = (uint32_t *)(void *)c->kv_undo;
+    for (int li = 0; li < sp->n_layers; ++li) {
+        const RtQdLlamaLayer *L = &sp->layers[li];
+        (void)qdl_as_kv_plane_copy((uint32_t *)(void *)(L->k_pool + slot_off), u, sp->nk, sp->hd, stride, restore ? 1 : 0);
+        (void)qdl_as_kv_plane_copy((uint32_t *)(void *)(L->v_pool + slot_off), u + sp->hd, sp->nk, sp->hd, stride, restore ? 1 : 0);
+        u += (size_t)sp->nk * 2u * (size_t)sp->hd;
     }
 }
 
-/* Saves or restores one (page, off) KV slot across all n_layers (exact undo on non-finite fallback). */
-static void rt_qd_fast_kv_undo(RtQdFastCtx *c, bool restore) {
+static inline bool rt_qd_norm_prep(RtQdFastCtx *c, const float *in, const float *w, bool f32_out, RtQdFmt qfmt) {
     const RtQdLlamaSpec *sp = c->sp;
-    size_t head_bytes = (size_t)sp->hd * sizeof(float);
-    size_t stride = (size_t)sp->bs * (size_t)sp->hd;
-    size_t slot_off = (size_t)c->cur_page * (size_t)sp->nk * stride + (size_t)c->cur_off * (size_t)sp->hd;
-    float *u = c->kv_undo;
-    for (int li = 0; li < sp->n_layers; ++li) {
-        const RtQdLlamaLayer *L = &sp->layers[li];
-        for (int64_t h = 0; h < sp->nk; ++h) {
-            float *kp = L->k_pool + slot_off + (size_t)h * stride;
-            float *vp = L->v_pool + slot_off + (size_t)h * stride;
-            if (!restore) {
-                memcpy(u, kp, head_bytes);
-                u += sp->hd;
-                memcpy(u, vp, head_bytes);
-                u += sp->hd;
-            } else {
-                memcpy(kp, u, head_bytes);
-                u += sp->hd;
-                memcpy(vp, u, head_bytes);
-                u += sp->hd;
+    if (f32_out) { rt_lv_rmsnorm_row(in, w, c->h, sp->d, sp->invd, sp->eps); return true; }
+    return rt_qd_rmsnorm_quant(in, w, sp->d, sp->invd, sp->eps, rt_qd_weight_bias(qfmt),
+                               c->qa_d, c->da_d, c->corr_d, c->tier);
+}
+
+static void rt_qd_fast_layer_kv_attn(RtQdFastCtx *c, const RtQdLlamaLayer *L, int tid, int nt,
+                                     const double *cos_row, const double *sin_row, const int32_t *bt,
+                                     int64_t k_limit, size_t kv_stride, size_t kv_slot_off,
+                                     float *att_acc, double *att_f64, bool inline_att_q, int32_t o_bias) {
+    const RtQdLlamaSpec *sp = c->sp;
+    const int64_t nk = sp->nk, hd = sp->hd, bs = sp->bs, gqa_ratio = sp->nh / nk;
+    for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
+        float *kh = c->k + kv_h * hd;
+        rt_qd_rope_head_f64(kh, cos_row, sin_row, hd);
+        memcpy(L->k_pool + kv_slot_off + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
+        memcpy(L->v_pool + kv_slot_off + (size_t)kv_h * kv_stride, c->v + kv_h * hd, (size_t)hd * sizeof(float));
+        int64_t qh0 = kv_h * gqa_ratio;
+        for (int64_t g = 0; g < gqa_ratio; ++g)
+            rt_qd_rope_head_f64(c->q + (qh0 + g) * hd, cos_row, sin_row, hd);
+        int64_t g = 0;
+#if defined(__AVX512F__)
+        if (hd == 32) {
+            for (; g + 2 <= gqa_ratio; g += 2)
+                rt_paged_attn_gqa2_d32_avx512(c->q + (qh0 + g) * 32, L->k_pool, L->v_pool, bt,
+                                              nk, kv_h, bs, k_limit, L->attn_scale, c->att + (qh0 + g) * 32);
+        } else if (hd == 64) {
+            for (; g + 4 <= gqa_ratio; g += 4)
+                rt_paged_attn_gqa4_d64_avx512(c->q + (qh0 + g) * 64, L->k_pool, L->v_pool, bt,
+                                              nk, kv_h, bs, k_limit, L->attn_scale, c->att + (qh0 + g) * 64);
+        } else if (hd == 128) {
+            for (; g + 4 <= gqa_ratio; g += 4)
+                rt_paged_attn_gqa4_d128_avx512(c->q + (qh0 + g) * 128, L->k_pool, L->v_pool, bt,
+                                               nk, kv_h, bs, k_limit, L->attn_scale, c->att + (qh0 + g) * 128);
+        }
+#endif
+        for (; g < gqa_ratio; ++g)
+            rt_paged_attn_head(c->q + (qh0 + g) * hd, L->k_pool, L->v_pool, bt, nk, kv_h, bs, hd,
+                               k_limit, L->attn_scale, att_acc, att_f64, c->att + (qh0 + g) * hd);
+        if (inline_att_q) {
+            int64_t b0 = (qh0 * hd) / RT_QD_QK, bn = (gqa_ratio * hd) / RT_QD_QK;
+            for (int64_t bi = 0; bi < bn; ++bi) {
+                int64_t b = b0 + bi;
+                if (!rt_qd_quant_block(c->att + b * RT_QD_QK, o_bias,
+                                       c->qa_d + b * RT_QD_QK, &c->da_d[b], &c->corr_d[b], c->tier))
+                    atomic_store_explicit(&c->mlp_bad, true, memory_order_relaxed);
             }
         }
     }
 }
 
-/* Persistent worker running all n_steps of the fused Llama greedy decode loop inside one rt_pool_run. */
+static bool rt_qd_fast_run_layer(RtQdFastCtx *c, int li, int tid, int nt, uint32_t *sense,
+                                 const double *cos_row, const double *sin_row, const int32_t *bt,
+                                 int64_t k_limit, size_t kv_stride, size_t kv_slot_off,
+                                 float *att_acc, double *att_f64,
+                                 int64_t nb_d, int64_t nb_ff, int64_t pq, int64_t pk, int64_t qkv_tot, int64_t ff_pairs) {
+    const RtQdLlamaSpec *sp = c->sp;
+    const RtQdLlamaLayer *L = &sp->layers[li];
+    const int64_t d = sp->d, gqa_ratio = sp->nh / sp->nk;
+    for (;;) {
+        int64_t u0 = atomic_fetch_add_explicit(&c->dyn_qkv, 1, memory_order_relaxed);
+        if (u0 >= qkv_tot) break;
+        rt_qd_fast_qkv_range(c, L, nb_d, pq, pk, u0, u0 + 1);
+    }
+    if (tid == 0) {
+        atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
+        atomic_store_explicit(&c->mlp_bad, false, memory_order_relaxed);
+    }
+    rt_qd_barrier_wait(&c->bar, nt, sense);
+
+    const bool inline_att_q = !L->is_q4g32 && (((gqa_ratio * sp->hd) % RT_QD_QK) == 0);
+    const int32_t o_bias = L->is_q4g32 ? 0 : rt_qd_weight_bias(L->fo);
+    rt_qd_fast_layer_kv_attn(c, L, tid, nt, cos_row, sin_row, bt, k_limit, kv_stride, kv_slot_off,
+                             att_acc, att_f64, inline_att_q, o_bias);
+    rt_qd_barrier_wait(&c->bar, nt, sense);
+
+    if (inline_att_q) {
+        if (atomic_load_explicit(&c->mlp_bad, memory_order_relaxed)) {
+            if (tid == 0) atomic_store_explicit(&c->step_bad, true, memory_order_release);
+            rt_qd_barrier_wait(&c->bar, nt, sense);
+            return false;
+        }
+    } else if (!L->is_q4g32) {
+        if (tid == 0 && !rt_qd_quant_row(c->att, nb_d, o_bias, c->qa_d, c->da_d, c->corr_d, c->tier))
+            atomic_store_explicit(&c->step_bad, true, memory_order_release);
+        rt_qd_barrier_wait(&c->bar, nt, sense);
+        if (atomic_load_explicit(&c->step_bad, memory_order_acquire)) return false;
+    }
+    for (;;) {
+        int64_t u0 = atomic_fetch_add_explicit(&c->dyn_o, 1, memory_order_relaxed);
+        if (u0 >= pq) break;
+        rt_qd_fast_proj_add_range(c->tier, L->is_q4g32, L->fo, c->att, c->qa_d, c->da_d, c->corr_d,
+                                  L->qw_o, L->sc_o, nb_d, d, c->x, c->r, u0, u0 + 1);
+    }
+    if (tid == 0) {
+        atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
+        atomic_store_explicit(&c->mlp_bad, false, memory_order_relaxed);
+    }
+    rt_qd_barrier_wait(&c->bar, nt, sense);
+    if (tid == 0 && !rt_qd_norm_prep(c, c->r, L->norm2_w, L->is_q4g32, L->fg))
+        atomic_store_explicit(&c->step_bad, true, memory_order_release);
+    rt_qd_barrier_wait(&c->bar, nt, sense);
+    if (atomic_load_explicit(&c->step_bad, memory_order_acquire)) return false;
+
+    int32_t down_bias = L->is_q4g32 ? 0 : rt_qd_weight_bias(L->fd);
+    int64_t mlp_ch = ff_pairs >= (int64_t)nt * 8 ? 2 : 1;
+    for (;;) {
+        int64_t u0 = atomic_fetch_add_explicit(&c->dyn_mlp, mlp_ch, memory_order_relaxed);
+        if (u0 >= ff_pairs) break;
+        rt_qd_fast_swiglu_range(c, L, nb_d, down_bias, u0, u0 + mlp_ch < ff_pairs ? u0 + mlp_ch : ff_pairs);
+    }
+    if (tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
+    rt_qd_barrier_wait(&c->bar, nt, sense);
+    if (atomic_load_explicit(&c->mlp_bad, memory_order_relaxed)) {
+        if (tid == 0) atomic_store_explicit(&c->step_bad, true, memory_order_release);
+        rt_qd_barrier_wait(&c->bar, nt, sense);
+        return false;
+    }
+    for (;;) {
+        int64_t u0 = atomic_fetch_add_explicit(&c->dyn_down, 1, memory_order_relaxed);
+        if (u0 >= pq) break;
+        rt_qd_fast_proj_add_range(c->tier, L->is_q4g32, L->fd, c->mlp, c->qa_ff, c->da_ff, c->corr_ff,
+                                  L->qw_d, L->sc_d, nb_ff, d, c->r, c->x, u0, u0 + 1);
+    }
+    if (tid == 0)
+        atomic_store_explicit(li + 1 < sp->n_layers ? &c->dyn_qkv : &c->dyn_lm, 0, memory_order_relaxed);
+    rt_qd_barrier_wait(&c->bar, nt, sense);
+    if (tid == 0) {
+        bool ok = (li + 1 < sp->n_layers)
+            ? rt_qd_norm_prep(c, c->x, sp->layers[li + 1].norm1_w, sp->layers[li + 1].is_q4g32, sp->layers[li + 1].fq)
+            : rt_qd_norm_prep(c, c->x, sp->final_norm_w, sp->lm_mode != 0, sp->lm_fmt);
+        if (!ok) atomic_store_explicit(&c->step_bad, true, memory_order_release);
+    }
+    rt_qd_barrier_wait(&c->bar, nt, sense);
+    return !atomic_load_explicit(&c->step_bad, memory_order_acquire);
+}
+
 static void rt_qd_llama_fast_worker(void *arg, int tid, int nt) {
     RtQdFastCtx *c = (RtQdFastCtx *)arg;
     const RtQdLlamaSpec *sp = c->sp;
-    const int64_t d = sp->d, ff = sp->ff, nh = sp->nh, nk = sp->nk, hd = sp->hd, bs = sp->bs;
+    const int64_t d = sp->d, ff = sp->ff, nk = sp->nk, hd = sp->hd, bs = sp->bs;
     const int64_t nb_d = d / RT_QD_QK, nb_ff = ff / RT_QD_QK;
     const int64_t pq = rt_qd_alloc_panels(d) / 2, pk = rt_qd_alloc_panels(sp->kw) / 2;
     const int64_t qkv_tot = pq + 2 * pk, ff_pairs = rt_qd_alloc_panels(ff) / 2;
     const int64_t lm_pairs = rt_qd_alloc_panels(sp->v) / 2;
-    const int64_t gqa_ratio = nh / nk;
     uint32_t sense = 0u;
     float stack_acc[256];
     float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
     double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
-
     int64_t min_blocks = sp->min_num_blocks;
     if (min_blocks <= 0) {
         min_blocks = sp->layers[0].num_blocks;
         for (int li = 1; li < sp->n_layers; ++li)
             if (sp->layers[li].num_blocks < min_blocks) min_blocks = sp->layers[li].num_blocks;
     }
-    int64_t validated_blocks = 0;
+    RtQdlStepCtx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.v = sp->v; sctx.n_pos = sp->n_pos; sctx.width = sp->width;
+    sctx.meta_width = c->meta_width; sctx.bs = bs; sctx.min_blocks = min_blocks;
+    const int64_t meta_bytes = (c->meta_width + 4) * 4;
+
     for (int64_t step = 0; step < c->n_steps; ++step) {
         const int sidx = (int)(step & 1);
-        /* Step prelude on tid 0: validate metadata (O(1) amortized block-table high-water mark), save KV undo, gather embedding, norm+quant layer 0. */
         if (tid == 0) {
             atomic_store_explicit(&c->step_stop[sidx], false, memory_order_release);
             atomic_store_explicit(&c->step_bad, false, memory_order_release);
-            int64_t tok = (int64_t)c->meta[0], pos = (int64_t)c->meta[1];
-            int64_t page = (int64_t)c->meta[2], off = (int64_t)c->meta[3];
-            const int32_t *bt = c->meta + 4;
-            bool ok = tok >= 0 && tok < sp->v && pos >= 0 && pos < sp->n_pos &&
-                      pos / bs < sp->width && pos / bs < c->meta_width &&
-                      bt[pos / bs] == (int32_t)page && (pos % bs) == off;
-            if (ok) {
-                int64_t need_blocks = pos / bs + 1;
-                if (need_blocks > validated_blocks) {
-                    for (int64_t bi = validated_blocks; bi < need_blocks; ++bi) {
-                        if (bt[bi] < 0 || bt[bi] >= min_blocks) { ok = false; break; }
-                    }
-                    if (ok) validated_blocks = need_blocks;
-                }
-            }
-            if (!ok) {
+            if (!qdl_as_validate_step_meta((uint8_t *)&sctx, (int64_t)sizeof(sctx),
+                                           (const uint8_t *)(const void *)c->meta, meta_bytes)) {
                 c->fallback_to_plan = true;
                 atomic_store_explicit(&c->step_stop[sidx], true, memory_order_release);
             } else {
-                c->cur_tok = tok;
-                c->cur_pos = pos;
-                c->cur_page = page;
-                c->cur_off = off;
+                c->cur_tok = sctx.cur_tok; c->cur_pos = sctx.cur_pos;
+                c->cur_page = sctx.cur_page; c->cur_off = sctx.cur_off;
                 rt_qd_fast_kv_undo(c, false);
-                if (sp->emb_is_q)
-                    rt_qd_dequant_row(sp->emb_fmt, sp->emb_qw, sp->emb_sc, nb_d, tok, c->x);
-                else
-                    memcpy(c->x, sp->emb_fp + tok * d, (size_t)d * sizeof(float));
-                if (sp->layers[0].is_q4g32) {
-                    rt_lv_rmsnorm_row(c->x, sp->layers[0].norm1_w, c->h, d, sp->invd, sp->eps);
-                } else if (!rt_qd_rmsnorm_quant(c->x, sp->layers[0].norm1_w, d, sp->invd, sp->eps,
-                                                rt_qd_weight_bias(sp->layers[0].fq),
-                                                c->qa_d, c->da_d, c->corr_d, c->tier)) {
-                    /* Hand non-finite / fp16-overflow quantize to handle_plan_run for exact NON_FINITE parity. */
+                if (sp->emb_is_q) rt_qd_dequant_row(sp->emb_fmt, sp->emb_qw, sp->emb_sc, nb_d, c->cur_tok, c->x);
+                else memcpy(c->x, sp->emb_fp + c->cur_tok * d, (size_t)d * sizeof(float));
+                if (!rt_qd_norm_prep(c, c->x, sp->layers[0].norm1_w, sp->layers[0].is_q4g32, sp->layers[0].fq)) {
                     c->fallback_to_plan = true;
                     atomic_store_explicit(&c->step_stop[sidx], true, memory_order_release);
                 }
@@ -975,171 +852,20 @@ static void rt_qd_llama_fast_worker(void *arg, int tid, int nt) {
         rt_qd_barrier_wait(&c->bar, nt, &sense);
         if (atomic_load_explicit(&c->step_stop[sidx], memory_order_acquire)) break;
 
-        const double *cos_row = sp->cos_tab + c->cur_pos * hd;
-        const double *sin_row = sp->sin_tab + c->cur_pos * hd;
+        const double *cos_row = sp->cos_tab + c->cur_pos * hd, *sin_row = sp->sin_tab + c->cur_pos * hd;
         const int32_t *bt = c->meta + 4;
         const int64_t k_limit = c->cur_pos + 1;
         const size_t kv_stride = (size_t)bs * (size_t)hd;
         const size_t kv_slot_off = (size_t)c->cur_page * (size_t)nk * kv_stride + (size_t)c->cur_off * (size_t)hd;
-
-        for (int li = 0; li < sp->n_layers; ++li) {
-            const RtQdLlamaLayer *L = &sp->layers[li];
-
-            /* 1. Fused Q + K + V projection (100% dynamic chunk=1 work-stealing: zero straggler barrier wait). */
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_qkv, 1, memory_order_relaxed);
-                if (u0 >= qkv_tot) break;
-                rt_qd_fast_qkv_range(c, L, nb_d, pq, pk, u0, u0 + 1);
-            }
-            if (tid == 0) {
-                atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
-                atomic_store_explicit(&c->mlp_bad, false, memory_order_relaxed);
-            }
-            rt_qd_barrier_wait(&c->bar, nt, &sense);
-
-            /* 2. Fused parallel RoPE (K & Q) + KV append + GQA Paged Attention + inline att quantize! */
-            const bool inline_att_q = !L->is_q4g32 && (((gqa_ratio * hd) % RT_QD_QK) == 0);
-            const int32_t o_bias = L->is_q4g32 ? 0 : rt_qd_weight_bias(L->fo);
-            for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
-                float *kh = c->k + kv_h * hd;
-                rt_qd_rope_head_f64(kh, cos_row, sin_row, hd);
-                memcpy(L->k_pool + kv_slot_off + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
-                memcpy(L->v_pool + kv_slot_off + (size_t)kv_h * kv_stride, c->v + kv_h * hd, (size_t)hd * sizeof(float));
-                int64_t qh0 = kv_h * gqa_ratio;
-                for (int64_t g = 0; g < gqa_ratio; ++g)
-                    rt_qd_rope_head_f64(c->q + (qh0 + g) * hd, cos_row, sin_row, hd);
-                int64_t g = 0;
-#if defined(__AVX512F__)
-                if (hd == 32) {
-                    for (; g + 2 <= gqa_ratio; g += 2)
-                        rt_paged_attn_gqa2_d32_avx512(c->q + (qh0 + g) * 32, L->k_pool, L->v_pool, bt,
-                                                      nk, kv_h, bs, k_limit, L->attn_scale, c->att + (qh0 + g) * 32);
-                } else if (hd == 64) {
-                    for (; g + 4 <= gqa_ratio; g += 4)
-                        rt_paged_attn_gqa4_d64_avx512(c->q + (qh0 + g) * 64, L->k_pool, L->v_pool, bt,
-                                                      nk, kv_h, bs, k_limit, L->attn_scale, c->att + (qh0 + g) * 64);
-                } else if (hd == 128) {
-                    for (; g + 4 <= gqa_ratio; g += 4)
-                        rt_paged_attn_gqa4_d128_avx512(c->q + (qh0 + g) * 128, L->k_pool, L->v_pool, bt,
-                                                       nk, kv_h, bs, k_limit, L->attn_scale, c->att + (qh0 + g) * 128);
-                }
-#endif
-                for (; g < gqa_ratio; ++g)
-                    rt_paged_attn_head(c->q + (qh0 + g) * hd, L->k_pool, L->v_pool, bt, nk, kv_h, bs, hd,
-                                       k_limit, L->attn_scale, att_acc, att_f64, c->att + (qh0 + g) * hd);
-                if (inline_att_q) {
-                    int64_t b0 = (qh0 * hd) / RT_QD_QK, bn = (gqa_ratio * hd) / RT_QD_QK;
-                    for (int64_t bi = 0; bi < bn; ++bi) {
-                        int64_t b = b0 + bi;
-                        if (!rt_qd_quant_block(c->att + b * RT_QD_QK, o_bias,
-                                               c->qa_d + b * RT_QD_QK, &c->da_d[b], &c->corr_d[b], c->tier))
-                            atomic_store_explicit(&c->mlp_bad, true, memory_order_relaxed);
-                    }
-                }
-            }
-            rt_qd_barrier_wait(&c->bar, nt, &sense);
-
-            /* 3. Finish att quant (if not inline and not q4_g32) -> Fused O_proj + residual add. */
-            if (inline_att_q) {
-                if (atomic_load_explicit(&c->mlp_bad, memory_order_relaxed)) {
-                    if (tid == 0) atomic_store_explicit(&c->step_bad, true, memory_order_release);
-                    rt_qd_barrier_wait(&c->bar, nt, &sense);
-                    break;
-                }
-            } else if (!L->is_q4g32) {
-                if (tid == 0) {
-                    if (!rt_qd_quant_row(c->att, nb_d, o_bias, c->qa_d, c->da_d, c->corr_d, c->tier))
-                        atomic_store_explicit(&c->step_bad, true, memory_order_release);
-                }
-                rt_qd_barrier_wait(&c->bar, nt, &sense);
-                if (atomic_load_explicit(&c->step_bad, memory_order_acquire)) break;
-            }
-
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_o, 1, memory_order_relaxed);
-                if (u0 >= pq) break;
-                rt_qd_fast_proj_add_range(c->tier, L->is_q4g32, L->fo, c->att, c->qa_d, c->da_d, c->corr_d,
-                                          L->qw_o, L->sc_o, nb_d, d, c->x, c->r, u0, u0 + 1);
-            }
-            if (tid == 0) {
-                atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
-                atomic_store_explicit(&c->mlp_bad, false, memory_order_relaxed);
-            }
-            rt_qd_barrier_wait(&c->bar, nt, &sense);
-
-            /* 4. Post-attn RMSNorm(+Quant) (tid 0) -> Fused Gate + Up + SwiGLU (+ inline Q8_0 Quant). */
-            if (tid == 0) {
-                if (L->is_q4g32) {
-                    rt_lv_rmsnorm_row(c->r, L->norm2_w, c->h, d, sp->invd, sp->eps);
-                } else if (!rt_qd_rmsnorm_quant(c->r, L->norm2_w, d, sp->invd, sp->eps,
-                                                rt_qd_weight_bias(L->fg), c->qa_d, c->da_d, c->corr_d, c->tier)) {
-                    atomic_store_explicit(&c->step_bad, true, memory_order_release);
-                }
-            }
-            rt_qd_barrier_wait(&c->bar, nt, &sense);
-            if (atomic_load_explicit(&c->step_bad, memory_order_acquire)) break;
-
-            int32_t down_bias = L->is_q4g32 ? 0 : rt_qd_weight_bias(L->fd);
-            int64_t mlp_ch = ff_pairs >= (int64_t)nt * 8 ? 2 : 1;
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_mlp, mlp_ch, memory_order_relaxed);
-                if (u0 >= ff_pairs) break;
-                rt_qd_fast_swiglu_range(c, L, nb_d, down_bias, u0, u0 + mlp_ch < ff_pairs ? u0 + mlp_ch : ff_pairs);
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
-            rt_qd_barrier_wait(&c->bar, nt, &sense);
-            if (atomic_load_explicit(&c->mlp_bad, memory_order_relaxed)) {
-                if (tid == 0) atomic_store_explicit(&c->step_bad, true, memory_order_release);
-                rt_qd_barrier_wait(&c->bar, nt, &sense);
+        for (int li = 0; li < sp->n_layers; ++li)
+            if (!rt_qd_fast_run_layer(c, li, tid, nt, &sense, cos_row, sin_row, bt, k_limit, kv_stride, kv_slot_off,
+                                      att_acc, att_f64, nb_d, nb_ff, pq, pk, qkv_tot, ff_pairs))
                 break;
-            }
-
-            /* 5. Fused Down_proj + residual add (x = r + Down(mlp)). */
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_down, 1, memory_order_relaxed);
-                if (u0 >= pq) break;
-                rt_qd_fast_proj_add_range(c->tier, L->is_q4g32, L->fd, c->mlp, c->qa_ff, c->da_ff, c->corr_ff,
-                                          L->qw_d, L->sc_d, nb_ff, d, c->r, c->x, u0, u0 + 1);
-            }
-            if (tid == 0) {
-                if (li + 1 < sp->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
-                else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
-            }
-            rt_qd_barrier_wait(&c->bar, nt, &sense);
-
-            /* 6. Next layer pre-attn RMSNorm(+Quant) (or final RMSNorm(+Quant) after last layer). */
-            if (tid == 0) {
-                if (li + 1 < sp->n_layers) {
-                    const RtQdLlamaLayer *NL = &sp->layers[li + 1];
-                    if (NL->is_q4g32) {
-                        rt_lv_rmsnorm_row(c->x, NL->norm1_w, c->h, d, sp->invd, sp->eps);
-                    } else if (!rt_qd_rmsnorm_quant(c->x, NL->norm1_w, d, sp->invd, sp->eps,
-                                                    rt_qd_weight_bias(NL->fq),
-                                                    c->qa_d, c->da_d, c->corr_d, c->tier)) {
-                        atomic_store_explicit(&c->step_bad, true, memory_order_release);
-                    }
-                } else if (sp->lm_mode != 0) {
-                    rt_lv_rmsnorm_row(c->x, sp->final_norm_w, c->h, d, sp->invd, sp->eps);
-                } else if (!rt_qd_rmsnorm_quant(c->x, sp->final_norm_w, d, sp->invd, sp->eps,
-                                                rt_qd_weight_bias(sp->lm_fmt),
-                                                c->qa_d, c->da_d, c->corr_d, c->tier)) {
-                    atomic_store_explicit(&c->step_bad, true, memory_order_release);
-                }
-            }
-            rt_qd_barrier_wait(&c->bar, nt, &sense);
-            if (atomic_load_explicit(&c->step_bad, memory_order_acquire)) break;
-        }
-
         if (atomic_load_explicit(&c->step_bad, memory_order_acquire)) {
-            if (tid == 0) {
-                rt_qd_fast_kv_undo(c, true);
-                c->fallback_to_plan = true;
-            }
+            if (tid == 0) { rt_qd_fast_kv_undo(c, true); c->fallback_to_plan = true; }
             rt_qd_barrier_wait(&c->bar, nt, &sense);
             break;
         }
-
-        /* 7. Final lm_head into c->logits[0..v) (100% dynamic chunk=4 work-stealing). */
         int64_t lm_chunk = lm_pairs >= (int64_t)nt * 32 ? 4 : 1;
         for (;;) {
             int64_t u0 = atomic_fetch_add_explicit(&c->dyn_lm, lm_chunk, memory_order_relaxed);
@@ -1147,41 +873,24 @@ static void rt_qd_llama_fast_worker(void *arg, int tid, int nt) {
             rt_qd_fast_lm_range(c, nb_d, u0, u0 + lm_chunk < lm_pairs ? u0 + lm_chunk : lm_pairs);
         }
         rt_qd_barrier_wait(&c->bar, nt, &sense);
-
-        /* 8. Deterministic rt_op_reduce_axis-identical FP32 probe reduction on tid 0, advance metadata. */
         if (tid == 0) {
             float bv = -FLT_MAX, lsum = 0.0f;
             int64_t bi = -1;
             bool bad = false;
             rt_qd_exact_f32_probe(c->logits, sp->v, &bv, &bi, &lsum, &bad);
             if (bad || bi < 0 || !isfinite(lsum) || !isfinite(bv)) {
-                /* Match generic PLAN_DECODE_GREEDY status=2: the step's KV writes stay committed. */
                 c->out_status = 2;
                 atomic_store_explicit(&c->step_stop[sidx], true, memory_order_release);
             } else {
                 c->out_toks[c->out_count++] = bi;
-                bool hit_stop = false;
-                for (int64_t si = 0; si < c->n_stop; ++si)
-                    if (c->stops[si] == bi) hit_stop = true;
-                if (hit_stop) {
-                    c->out_status = 1;
+                sctx.bi = bi; sctx.step = step; sctx.n_steps = c->n_steps;
+                sctx.n_stop = c->n_stop; sctx.use_meta_pos = 0;
+                int64_t st_rc = qdl_as_advance_step_meta((uint8_t *)&sctx, (int64_t)sizeof(sctx),
+                                                         (uint8_t *)(void *)c->meta, meta_bytes,
+                                                         c->stop_set, 1040);
+                if (st_rc >= 0) {
+                    c->out_status = (int)st_rc;
                     atomic_store_explicit(&c->step_stop[sidx], true, memory_order_release);
-                } else if (step + 1 == c->n_steps) {
-                    c->out_status = 0;
-                    atomic_store_explicit(&c->step_stop[sidx], true, memory_order_release);
-                } else {
-                    int64_t npos = c->cur_pos + 1;
-                    /* Match generic PLAN_DECODE_GREEDY: only meta_width overflow ends status=3;
-                     * npos >= sp->n_pos or npos / bs >= sp->width advances meta so next step falls back for OOB parity. */
-                    if (npos < 1 || npos > INT32_MAX || npos / bs >= c->meta_width) {
-                        c->out_status = 3;
-                        atomic_store_explicit(&c->step_stop[sidx], true, memory_order_release);
-                    } else {
-                        c->meta[0] = (int32_t)bi;
-                        c->meta[1] = (int32_t)npos;
-                        c->meta[2] = c->meta[4 + npos / bs];
-                        c->meta[3] = (int32_t)(npos % bs);
-                    }
                 }
             }
         }
@@ -1190,14 +899,11 @@ static void rt_qd_llama_fast_worker(void *arg, int tid, int nt) {
     }
 }
 
-/* Attempts the fused Llama QDecode fast path; returns true if it completed and sent the reply.
- * On mid-run fallback, transfers any already-emitted prefix tokens to (*pref_toks_out, *pref_count_out). */
 static bool rt_qd_try_llama_fast(RtState *st, int fd, uint64_t req_id, const RtCompiledPlan *plan,
                                  int64_t n_steps, int64_t bs, uint64_t meta_h, const uint64_t *kv_hs,
-                                 int64_t n_kv, const int64_t *stops, int64_t n_stop,
+                                 int64_t n_kv, const uint8_t *stop_set, int64_t n_stop,
                                  int64_t **pref_toks_out, int64_t *pref_count_out) {
-    *pref_toks_out = NULL;
-    *pref_count_out = 0;
+    *pref_toks_out = NULL; *pref_count_out = 0;
     const char *qd_dis = getenv("ALIEN_ML_QD_DISABLE_FAST");
     if (qd_dis && qd_dis[0] == '1') return false;
     RtSlot *meta = rt_lookup_handle(st, meta_h);
@@ -1206,127 +912,64 @@ static bool rt_qd_try_llama_fast(RtState *st, int fd, uint64_t req_id, const RtC
         return false;
     RtQdLlamaSpec *sp = (RtQdLlamaSpec *)malloc(sizeof(*sp));
     if (!sp) return false;
-    if (!rt_qd_match_llama_plan(st, plan, bs, meta->numel, kv_hs, n_kv, sp)) {
-        free(sp);
-        return false;
-    }
+    if (!rt_qd_match_llama_plan(st, plan, bs, meta->numel, kv_hs, n_kv, sp)) { free(sp); return false; }
     rt_pool_init(&st->pool);
-    double proj_work = (double)sp->d * (double)sp->ff;
-    int nt = proj_work < 524288.0 ? 1 : (st->pool.nthreads > 1 ? st->pool.nthreads : 1);
-    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
-    int64_t nb_d = sp->d / RT_QD_QK, nb_ff = sp->ff / RT_QD_QK;
-    size_t t1 = 0, t2 = 0, sz_x = 0, sz_k = 0, sz_ff = 0, sz_lg = 0, sz_qa_d = 0, sz_da_d = 0;
-    size_t sz_qa_ff = 0, sz_da_ff = 0, sz_undo = 0, sz_ascr = 0, sz_af64 = 0, total = 0, plen = 0;
-    bool sz_ok = rt_lv_mul_sz((size_t)sp->d, 4u, &t1) && rt_lv_align64_sz(t1, &sz_x) &&
-                 rt_lv_mul_sz((size_t)sp->kw, 4u, &t1) && rt_lv_align64_sz(t1, &sz_k) &&
-                 rt_lv_mul_sz((size_t)sp->ff, 4u, &t1) && rt_lv_align64_sz(t1, &sz_ff) &&
-                 rt_lv_mul_sz((size_t)sp->v, 4u, &t1) && rt_lv_align64_sz(t1, &sz_lg) &&
-                 rt_lv_align64_sz((size_t)sp->d, &sz_qa_d) &&
-                 rt_lv_mul_sz((size_t)nb_d, 4u, &t1) && rt_lv_align64_sz(t1, &sz_da_d) &&
-                 rt_lv_align64_sz((size_t)sp->ff, &sz_qa_ff) &&
-                 rt_lv_mul_sz((size_t)nb_ff, 4u, &t1) && rt_lv_align64_sz(t1, &sz_da_ff) &&
-                 rt_lv_mul_sz((size_t)sp->n_layers, 2u, &t1) && rt_lv_mul_sz(t1, (size_t)sp->kw, &t2) &&
-                 rt_lv_mul_sz(t2, 4u, &t1) && rt_lv_align64_sz(t1, &sz_undo) &&
-                 (sp->hd <= 256 || (rt_lv_mul_sz((size_t)nt, (size_t)sp->hd, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_ascr))) &&
-                 (sp->hd <= 128 || (rt_lv_mul_sz((size_t)nt, (size_t)sp->hd, &t1) && rt_lv_mul_sz(t1, 8u, &t2) && rt_lv_align64_sz(t2, &sz_af64))) &&
-                 rt_lv_mul_sz(5u, sz_x, &total) && rt_lv_mul_sz(2u, sz_k, &t1) && rt_lv_add_sz(total, t1, &total) &&
-                 rt_lv_add_sz(total, sz_ff, &total) && rt_lv_add_sz(total, sz_lg, &total) && rt_lv_add_sz(total, sz_qa_d, &total) &&
-                 rt_lv_mul_sz(2u, sz_da_d, &t1) && rt_lv_add_sz(total, t1, &total) &&
-                 rt_lv_add_sz(total, sz_qa_ff, &total) && rt_lv_mul_sz(2u, sz_da_ff, &t1) && rt_lv_add_sz(total, t1, &total) &&
-                 rt_lv_add_sz(total, sz_undo, &total) && rt_lv_add_sz(total, sz_ascr, &total) && rt_lv_add_sz(total, sz_af64, &total) &&
-                 total > 0 && total <= RT_MAX_SLOT_BYTES &&
-                 rt_lv_mul_sz((size_t)n_steps, 24u, &t1) && rt_lv_add_sz(t1, 64u, &plen);
-    if (!sz_ok) {
-        free(sp);
-        return false;
-    }
-    /* Preallocate reply buffer and token array before mutating KV or metadata. */
+    RtQdlWsPlan ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.n_layers = sp->n_layers; ws.d = sp->d; ws.ff = sp->ff; ws.kw = sp->kw;
+    ws.hd = sp->hd; ws.v = sp->v; ws.n_steps = n_steps;
+    ws.pool_nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1; ws.max_slot_bytes = (int64_t)RT_MAX_SLOT_BYTES;
+    if (!qdl_as_plan_workspace((uint8_t *)&ws, (int64_t)sizeof(ws))) { free(sp); return false; }
     void *ws_raw = NULL;
     int64_t *out_toks = (int64_t *)malloc((size_t)n_steps * sizeof(int64_t));
-    char *payload = (char *)malloc(plen);
-    if (!out_toks || !payload || posix_memalign(&ws_raw, 64, total) != 0 || !ws_raw) {
-        free(payload);
-        free(out_toks);
-        free(ws_raw);
-        free(sp);
-        return false;
+    char *payload = (char *)malloc((size_t)ws.plen);
+    if (!out_toks || !payload || posix_memalign(&ws_raw, 64, (size_t)ws.total) != 0 || !ws_raw) {
+        free(payload); free(out_toks); free(ws_raw); free(sp); return false;
     }
     uint8_t *p = (uint8_t *)ws_raw;
     RtQdFastCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.sp = sp;
-    ctx.tier = rt_qd_tier();
-    ctx.meta = (int32_t *)meta->host_ptr;
-    ctx.meta_width = meta->numel - 4;
-    ctx.n_steps = n_steps;
-    ctx.stops = stops;
-    ctx.n_stop = n_stop;
+    ctx.sp = sp; ctx.tier = rt_qd_tier(); ctx.meta = (int32_t *)meta->host_ptr;
+    ctx.meta_width = meta->numel - 4; ctx.n_steps = n_steps; ctx.stop_set = stop_set; ctx.n_stop = n_stop;
     ctx.out_toks = out_toks;
-    ctx.x = (float *)(void *)p; p += sz_x;
-    ctx.h = (float *)(void *)p; p += sz_x;
-    ctx.r = (float *)(void *)p; p += sz_x;
-    ctx.q = (float *)(void *)p; p += sz_x;
-    ctx.att = (float *)(void *)p; p += sz_x;
-    ctx.k = (float *)(void *)p; p += sz_k;
-    ctx.v = (float *)(void *)p; p += sz_k;
-    ctx.mlp = (float *)(void *)p; p += sz_ff;
-    ctx.logits = (float *)(void *)p; p += sz_lg;
-    ctx.qa_d = (int8_t *)p; p += sz_qa_d;
-    ctx.da_d = (float *)(void *)p; p += sz_da_d;
-    ctx.corr_d = (int32_t *)(void *)p; p += sz_da_d;
-    ctx.qa_ff = (int8_t *)p; p += sz_qa_ff;
-    ctx.da_ff = (float *)(void *)p; p += sz_da_ff;
-    ctx.corr_ff = (int32_t *)(void *)p; p += sz_da_ff;
-    ctx.kv_undo = (float *)(void *)p; p += sz_undo;
-    if (sz_ascr) { ctx.attn_scratch = (float *)(void *)p; p += sz_ascr; }
-    if (sz_af64) { ctx.attn_scratch_f64 = (double *)(void *)p; p += sz_af64; }
-    atomic_init(&ctx.bar.arrived, 0);
-    atomic_init(&ctx.bar.gen, 0u);
-    atomic_init(&ctx.bar.waiters, 0u);
-    atomic_init(&ctx.step_stop[0], false);
-    atomic_init(&ctx.step_stop[1], false);
-    atomic_init(&ctx.step_bad, false);
+    ctx.x = (float *)(void *)(p + ws.off_x); ctx.h = (float *)(void *)(p + ws.off_h);
+    ctx.r = (float *)(void *)(p + ws.off_r); ctx.q = (float *)(void *)(p + ws.off_q);
+    ctx.att = (float *)(void *)(p + ws.off_att); ctx.k = (float *)(void *)(p + ws.off_k);
+    ctx.v = (float *)(void *)(p + ws.off_v); ctx.mlp = (float *)(void *)(p + ws.off_mlp);
+    ctx.logits = (float *)(void *)(p + ws.off_logits); ctx.qa_d = (int8_t *)(p + ws.off_qa_d);
+    ctx.da_d = (float *)(void *)(p + ws.off_da_d); ctx.corr_d = (int32_t *)(void *)(p + ws.off_corr_d);
+    ctx.qa_ff = (int8_t *)(p + ws.off_qa_ff); ctx.da_ff = (float *)(void *)(p + ws.off_da_ff);
+    ctx.corr_ff = (int32_t *)(void *)(p + ws.off_corr_ff); ctx.kv_undo = (float *)(void *)(p + ws.off_kv_undo);
+    if (ws.has_attn_scr) ctx.attn_scratch = (float *)(void *)(p + ws.off_attn_scr);
+    if (ws.has_attn_f64) ctx.attn_scratch_f64 = (double *)(void *)(p + ws.off_attn_f64);
+    atomic_init(&ctx.bar.arrived, 0); atomic_init(&ctx.bar.gen, 0u); atomic_init(&ctx.bar.waiters, 0u);
+    atomic_init(&ctx.step_stop[0], false); atomic_init(&ctx.step_stop[1], false); atomic_init(&ctx.step_bad, false);
 
-    rt_pool_run(&st->pool, nt, rt_qd_llama_fast_worker, &ctx);
+    rt_pool_run(&st->pool, (int)ws.nt, rt_qd_llama_fast_worker, &ctx);
 
     if (ctx.fallback_to_plan) {
-        /* Metadata sits on the failing step with its KV untouched; hand any completed prefix tokens
-         * back to generic PLAN_DECODE_GREEDY so progress is preserved and remaining steps stay bounded. */
-        if (ctx.out_count > 0) {
-            *pref_toks_out = out_toks;
-            *pref_count_out = ctx.out_count;
-        } else {
-            free(out_toks);
-        }
-        free(payload);
-        free(ws_raw);
-        free(sp);
+        if (ctx.out_count > 0) { *pref_toks_out = out_toks; *pref_count_out = ctx.out_count; }
+        else free(out_toks);
+        free(payload); free(ws_raw); free(sp);
         return false;
     }
-
     st->qd_fast_hits++;
-
-    size_t olen = (size_t)snprintf(payload, plen, "%d %" PRId64, ctx.out_status, ctx.out_count);
-    for (int64_t i = 0; i < ctx.out_count; ++i) {
-        int w = snprintf(payload + olen, plen - olen, " %" PRId64, out_toks[i]);
-        if (w > 0 && olen + (size_t)w < plen) olen += (size_t)w;
-    }
-    send_ok(fd, req_id, payload);
-    free(payload);
-    free(out_toks);
-    free(ws_raw);
-    free(sp);
+    if (qdl_as_format_greedy_reply((uint8_t *)payload, ws.plen, (const uint8_t *)out_toks,
+                                   ctx.out_count * 8, ctx.out_status, ctx.out_count) >= 0)
+        send_ok(fd, req_id, payload);
+    else
+        send_err(fd, req_id, 0, "ERR_INTERNAL", "PLAN_DECODE_GREEDY reply format overflow");
+    free(payload); free(out_toks); free(ws_raw); free(sp);
     return true;
 }
 
-/* Runs the greedy loop described above and sends its single reply. */
 RT_NOINLINE static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
     int64_t n_steps = 0, bs = 0, n_kv = 0, n_stop = 0;
     uint64_t meta_h = 0;
     if (ntoks < 9 || !rt_parse_i64(toks[4], &n_steps) || !rt_parse_i64(toks[5], &bs) || !rt_parse_u64(toks[6], &meta_h) ||
-        !rt_parse_i64(toks[7], &n_kv) || n_steps < 1 || n_steps > 1000000 || bs < 1 || bs > INT32_MAX || n_kv < 0 ||
-        n_kv > RT_PLAN_MAX_IO - 1 || ntoks < 9 + (int)n_kv || !rt_parse_i64(toks[8 + n_kv], &n_stop) || n_stop < 0 ||
-        n_stop > 64 || ntoks != 9 + (int)n_kv + (int)n_stop) {
+        !rt_parse_i64(toks[7], &n_kv) || n_kv < 0 || n_kv > RT_PLAN_MAX_IO - 1 || ntoks < 9 + (int)n_kv ||
+        !rt_parse_i64(toks[8 + n_kv], &n_stop) ||
+        !qdl_as_validate_greedy_args(n_steps, bs, n_kv, n_stop, ntoks, RT_PLAN_MAX_IO)) {
         send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>");
         return;
     }
@@ -1346,60 +989,55 @@ RT_NOINLINE static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t r
             send_err(fd, req_id, 0, "ERR_PARSE", "bad PLAN_DECODE_GREEDY stop id");
             return;
         }
+    uint8_t stop_set[1040];
+    if (!qdl_as_build_stop_set((const uint8_t *)stops, n_stop * 8, stop_set, (int64_t)sizeof(stop_set), n_stop)) {
+        send_err(fd, req_id, 0, "ERR_INTERNAL", "PLAN_DECODE_GREEDY stop-set build failed");
+        return;
+    }
     uint64_t kv_hs[RT_PLAN_MAX_IO];
     bool kv_parsed = true;
     for (int64_t i = 0; i < n_kv; ++i)
         if (!rt_parse_u64(toks[8 + i], &kv_hs[i])) kv_parsed = false;
-    int64_t *pref_toks = NULL;
-    int64_t pref_count = 0;
-    if (kv_parsed && rt_qd_try_llama_fast(st, fd, req_id, plan, n_steps, bs, meta_h, kv_hs, n_kv, stops, n_stop,
+    int64_t *pref_toks = NULL, pref_count = 0;
+    if (kv_parsed && rt_qd_try_llama_fast(st, fd, req_id, plan, n_steps, bs, meta_h, kv_hs, n_kv, stop_set, n_stop,
                                           &pref_toks, &pref_count))
         return;
 
-    /* Generic fallback: PLAN_RUN tokens V1 id PLAN_RUN plan ni meta kv... 0 */
     RtDispatchScratch *ds = rt_disp_ensure_scratch(st);
     if (!ds) {
         free(pref_toks);
         send_err(fd, req_id, 0, "ERR_OOM", "PLAN_DECODE_GREEDY dispatch scratch allocation failed");
         return;
     }
-    char **ptoks = ds->qd_ptoks;
-    char ni_buf[24];
+    char **ptoks = ds->qd_ptoks, ni_buf[24];
     snprintf(ni_buf, sizeof(ni_buf), "%" PRId64, n_kv + 1);
-    ptoks[0] = toks[0];
-    ptoks[1] = toks[1];
-    ptoks[2] = (char *)"PLAN_RUN";
-    ptoks[3] = toks[3];
-    ptoks[4] = ni_buf;
-    ptoks[5] = toks[6];
+    ptoks[0] = toks[0]; ptoks[1] = toks[1]; ptoks[2] = (char *)"PLAN_RUN"; ptoks[3] = toks[3];
+    ptoks[4] = ni_buf; ptoks[5] = toks[6];
     for (int64_t i = 0; i < n_kv; ++i) ptoks[6 + i] = toks[8 + i];
     ptoks[6 + n_kv] = (char *)"0";
     int pn = 7 + (int)n_kv;
-    char *out = (char *)malloc((size_t)n_steps * 24u + 32u);
-    if (!out) {
-        free(pref_toks);
+    int64_t *out_toks = (int64_t *)malloc((size_t)n_steps * sizeof(int64_t));
+    size_t plen = (size_t)n_steps * 24u + 64u;
+    char *payload = (char *)malloc(plen);
+    if (!out_toks || !payload) {
+        free(payload); free(out_toks); free(pref_toks);
         send_err(fd, req_id, 0, "OOM", "PLAN_DECODE_GREEDY reply buffer");
         return;
     }
-    size_t olen = 0;
-    int64_t count = 0;
-    for (int64_t i = 0; i < pref_count && i < n_steps; ++i) {
-        int w = snprintf(out + olen, 24, " %" PRId64, pref_toks[i]);
-        if (w > 0 && w < 24) olen += (size_t)w;
-        count++;
-    }
+    int64_t count = pref_count < n_steps ? pref_count : n_steps;
+    if (count > 0 && pref_toks) memcpy(out_toks, pref_toks, (size_t)count * sizeof(int64_t));
     free(pref_toks);
     int status = 0;
     char resp[1024];
     for (int64_t step = count; step < n_steps; ++step) {
         RtSlot *meta = rt_lookup_handle(st, meta_h);
         if (!meta || meta->dtype != DT_I32 || meta->numel < 5 || meta->is_cuda || !meta->host_ptr) {
-            free(out);
+            free(payload); free(out_toks);
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "PLAN_DECODE_GREEDY metadata must be live i32 [>= 5]");
             return;
         }
         if (meta->is_mmap || meta->is_kv_pool) {
-            free(out);
+            free(payload); free(out_toks);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_DECODE_GREEDY metadata cannot be mmap or kv_pool");
             return;
         }
@@ -1408,71 +1046,55 @@ RT_NOINLINE static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t r
         handle_plan_run(st, fd, req_id, ptoks, pn);
         size_t rn = rt_qd_capture_pop(st, &sv);
         resp[rn] = '\0';
-        size_t keep = rn;
-        while (keep > 0 && (resp[keep - 1] == '\n' || resp[keep - 1] == '\r')) resp[--keep] = '\0';
-        uint64_t hp = 0, hl = 0;
-        char **rt = ds->qd_rt;
-        int nt = keep > 0 && strncmp(resp, "OK ", 3) == 0 ? split_ws(resp, rt, RT_PLAN_MAX_IO + 3) : 0;
-        if (nt != 4 || !rt_parse_u64(rt[2], &hp) || !rt_parse_u64(rt[3], &hl)) {
-            for (int i = 2; i < nt; ++i) { /* never leave a published output behind */
-                uint64_t h = 0;
-                if (rt_parse_u64(rt[i], &h) && rt_lookup_handle(st, h)) rt_free_slot_idx(st, rt_handle_slot(h));
+        RtQdlRespOut ro;
+        memset(&ro, 0, sizeof(ro));
+        int64_t rk = qdl_as_parse_plan_resp((const uint8_t *)resp, (int64_t)rn, (uint8_t *)&ro, (int64_t)sizeof(ro));
+        if (rk != 1) {
+            if (ro.keep_len > 0 && strncmp(resp, "OK ", 3) == 0) {
+                resp[ro.keep_len] = '\0';
+                int nt = split_ws(resp, ds->qd_rt, RT_PLAN_MAX_IO + 3);
+                for (int i = 2; i < nt; ++i) {
+                    uint64_t h = 0;
+                    if (rt_parse_u64(ds->qd_rt[i], &h) && rt_lookup_handle(st, h))
+                        rt_free_slot_idx(st, rt_handle_slot(h));
+                }
             }
-            free(out);
-            if (keep > 0 && strncmp(resp, "ERR", 3) == 0) {
-                resp[keep] = '\n';
-                (void)send_all(fd, resp, keep + 1); /* the failing step's own error line */
+            free(payload); free(out_toks);
+            if (rk == 2) {
+                resp[ro.keep_len] = '\n';
+                (void)send_all(fd, resp, (size_t)ro.keep_len + 1u);
             } else {
                 send_err(fd, req_id, 0, "ERR_INTERNAL", "PLAN_DECODE_GREEDY: plan must return [probe, logits]");
             }
             return;
         }
+        uint64_t hp = (uint64_t)ro.hp, hl = (uint64_t)ro.hl;
         RtSlot *ps = rt_lookup_handle(st, hp);
-        float v0 = NAN, v1 = NAN;
+        uint32_t u0 = 0x7FC00000u, u1 = 0x7FC00000u;
         if (ps && ps->dtype == DT_F32 && ps->numel == 2 && ps->host_ptr) {
-            v0 = ((const float *)ps->host_ptr)[0];
-            v1 = ((const float *)ps->host_ptr)[1];
+            memcpy(&u0, ps->host_ptr, 4);
+            memcpy(&u1, (const uint8_t *)ps->host_ptr + 4, 4);
         }
         if (rt_lookup_handle(st, hp)) rt_free_slot_idx(st, rt_handle_slot(hp));
         if (rt_lookup_handle(st, hl)) rt_free_slot_idx(st, rt_handle_slot(hl));
-        if (!isfinite(v0) || !isfinite(v1) || v0 > 0.0f || v0 < -16777216.0f) {
-            status = 2;
-            break;
-        }
-        int64_t tok = (int64_t)(-v0);
-        int w = snprintf(out + olen, 13, " %" PRId64, tok);
-        if (w > 0 && w < 13) olen += (size_t)w;
-        count++;
-        bool stop = false;
-        for (int64_t i = 0; i < n_stop; ++i) stop = stop || stops[i] == tok;
-        if (stop) {
-            status = 1;
-            break;
-        }
-        if (step + 1 == n_steps) break; /* all steps ran, even if the last one filled the context */
-        int32_t *m = (int32_t *)meta->host_ptr;
-        int64_t pos = (int64_t)m[1] + 1, width = meta->numel - 4;
-        if (pos < 1 || pos > INT32_MAX || pos / bs >= width) {
-            status = 3;
-            break;
-        }
-        m[0] = (int32_t)tok;
-        m[1] = (int32_t)pos;
-        m[2] = m[4 + pos / bs];
-        m[3] = (int32_t)(pos % bs);
+        int64_t tok = qdl_as_decode_probe_f32((int64_t)u0, (int64_t)u1);
+        if (tok < 0) { status = 2; break; }
+        out_toks[count++] = tok;
+        RtQdlStepCtx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        sctx.meta_width = meta->numel - 4; sctx.bs = bs; sctx.step = step;
+        sctx.n_steps = n_steps; sctx.n_stop = n_stop; sctx.bi = tok; sctx.use_meta_pos = 1;
+        int64_t st_rc = qdl_as_advance_step_meta((uint8_t *)&sctx, (int64_t)sizeof(sctx),
+                                                 (uint8_t *)meta->host_ptr, meta->numel * 4,
+                                                 stop_set, (int64_t)sizeof(stop_set));
+        if (st_rc >= 0) { status = (int)st_rc; break; }
     }
-    out[olen] = '\0';
-    size_t plen = olen + 48u;
-    char *payload = (char *)malloc(plen);
-    if (!payload) {
-        free(out);
-        send_err(fd, req_id, 0, "OOM", "PLAN_DECODE_GREEDY reply buffer");
-        return;
-    }
-    snprintf(payload, plen, "%d %" PRId64 "%s", status, count, out);
-    send_ok(fd, req_id, payload);
-    free(payload);
-    free(out);
+    if (qdl_as_format_greedy_reply((uint8_t *)payload, (int64_t)plen, (const uint8_t *)out_toks,
+                                   count * 8, status, count) >= 0)
+        send_ok(fd, req_id, payload);
+    else
+        send_err(fd, req_id, 0, "ERR_INTERNAL", "PLAN_DECODE_GREEDY reply format overflow");
+    free(payload); free(out_toks);
 }
 
 #if defined(__clang__)

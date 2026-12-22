@@ -347,9 +347,10 @@
              (w2b2 (rb/emit-ptx-overlays-into "." tmp "w2b2"))
              (w5a (rb/emit-ptx-overlays-into "." tmp "w5a"))
              (w3 (rb/emit-ptx-overlays-into "." tmp "w3"))
-             (_ok (wa/chk! "emit w2f/w2h/w2b2/w5a/w3"
-                           (and (eq (car w2f) 'ok) (eq (car w2h) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok))))
-             (extra (wa/dedup-strs (append w2e-objs (append (cdr w2f) (append (cdr w2h) (append (cdr w2b2) (append (cdr w5a) (cdr w3))))))))
+             (w1b (rb/emit-ptx-overlays-into "." tmp "w1b"))
+             (_ok (wa/chk! "emit w2f/w2h/w2b2/w5a/w3/w1b"
+                           (and (eq (car w2f) 'ok) (eq (car w2h) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok))))
+             (extra (wa/dedup-strs (append w2e-objs (append (cdr w2f) (append (cdr w2h) (append (cdr w2b2) (append (cdr w5a) (append (cdr w3) (cdr w1b)))))))))
              (csrc (sh/path-join tmp "w2e_ubsan.c"))
              (exe (sh/path-join tmp "w2e_ubsan"))
              (_w (write-file csrc (cat (ubsan-harness-part1) "\n" (ubsan-harness-part2) "\n")))
