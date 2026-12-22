@@ -7,19 +7,23 @@ import math
 import random
 import sys
 import warnings
-from decimal import Decimal, getcontext
-from fractions import Fraction
+from pathlib import Path
 
 checks = []
 rchecks = []
+exact_checks = []
 
 
 def scalar(value):
     return repr(float(value))
 
 
+def flist(values):
+    return "(list " + " ".join(map(scalar, values)) + ")"
+
+
 def fvec(values):
-    return "(f64-vec-from-list (list " + " ".join(map(scalar, values)) + "))"
+    return "(f64-vec-from-list " + flist(values) + ")"
 
 
 def add(name, args, expected, tol=1e-10):
@@ -38,54 +42,13 @@ def radd(label, expr, expected, tol):
     rchecks.append((label, expr, expected, tol))
 
 
-def dec(value):
-    return Decimal(value.numerator) / Decimal(value.denominator)
-
-
-def exact_t(kind, xs, ys):
-    """Exact rational t and df of the sampled doubles, with an 80-digit square root."""
-    getcontext().prec = 80
-    if kind == "paired-t-test":
-        d = [Fraction(a) - Fraction(b) for a, b in zip(xs, ys)]
-        n = len(d)
-        m = sum(d) / n
-        se2 = sum((v - m) ** 2 for v in d) / (n * (n - 1))
-        return (float(dec(m) / dec(se2).sqrt()), float(n - 1)) if se2 > 0 else None
-    x, y = [Fraction(v) for v in xs], [Fraction(v) for v in ys]
-    nx, ny = len(x), len(y)
-    mx, my = sum(x) / nx, sum(y) / ny
-    m2x, m2y = sum((v - mx) ** 2 for v in x), sum((v - my) ** 2 for v in y)
-    if kind == "student-t-test":
-        df = Fraction(nx + ny - 2)
-        se2 = (m2x + m2y) / df * (Fraction(1, nx) + Fraction(1, ny))
-    else:
-        u, w = m2x / (nx * (nx - 1)), m2y / (ny * (ny - 1))
-        se2 = u + w
-        df = se2 ** 2 / (u ** 2 / (nx - 1) + w ** 2 / (ny - 1)) if se2 > 0 else Fraction(0)
-    return (float(dec(mx - my) / dec(se2).sqrt()), float(df)) if se2 > 0 else None
-
-
 def exact_test(kind, xs, ys, tol=1e-13):
-    ref = exact_t(kind, xs, ys)
-    if ref is None or not abs(ref[0]) < 1e300:
-        return
-    t, df = ref
-    call = f"(unwrap (s/{kind} {fvec(xs)} {fvec(ys)}))"
-    radd(f"{kind}.statistic", f"(s/test-statistic {call})", t, tol)
-    radd(f"{kind}.df", f"(s/test-df {call})", df, 1e-13)
-
-
-def closed_beta_ppf(p, a, b):
-    """Beta(1, b) and Beta(a, 1) quantiles in closed form at 80 digits."""
-    getcontext().prec = 80
-    if a == 1.0:
-        return float(1 - (1 - Decimal(p)) ** (1 / Decimal(b)))
-    return float((Decimal(p).ln() / Decimal(a)).exp())
+    exact_checks.append(f'(check-exact-t st "{kind}" {flist(xs)} {flist(ys)} {scalar(tol)})')
 
 
 # R84: stats t-tests on samples of very different magnitude (per-sample rescaling), paired offsets shared within
-# a pair (differences formed before rescaling), and beta-ppf upper tails just above 1 - p. Exact references need
-# only the Python standard library.
+# a pair (differences formed before rescaling), and beta-ppf upper tails just above 1 - p. Keep the original
+# seeded case generation, and evaluate these exact references in stats_exact_reference.aln.
 for kind in ("welch-t-test", "student-t-test"):
     for xs, ys in (([1e101, 1e101, 1e101], [1e-65, 2e-65, 3e-65]), ([1e101, 1e101, 1e101], [1e-55, 2e-55, 3e-55]),
                    ([1e300, 1.5e300, 2e300], [1e-300, 3e-300, 2e-300]), ([1e-300, 1.5e-300, 2.5e-300], [1e-200, 3e-200]),
@@ -108,7 +71,7 @@ for p, a, b, tol in ((1 - 2.0 ** -53, 1.0, 52.5, 1e-13), (1 - 1e-15, 1.0, 49.8, 
                      (1 - 2.0 ** -52, 3.203426503814918e-16, 1.0, 1e-13), (1 - 1e-15, 1.4415419267167138e-15, 1.0, 1e-13),
                      (1 - 1e-12, 1e-13, 1.0, 1e-10), (2.0 ** -52, 1.0, 1.79326081105757e-17, 1e-13),
                      (2.0 ** -53, 1.0, 9.169749779738885e-17, 1e-13)):
-    radd("beta-ppf closed form", f"(unwrap (s/beta-ppf {scalar(p)} {scalar(a)} {scalar(b)}))", closed_beta_ppf(p, a, b), tol)
+    exact_checks.append(f"(check-closed-beta st {scalar(p)} {scalar(a)} {scalar(b)} {scalar(tol)})")
 
 
 for x in (-17.7, -4.99, -0.75, -0.1, 0.0, 0.01, 0.2, 0.75, 1.0, 2.5, 11.0, 50.125):
@@ -205,10 +168,15 @@ for i in range(0, len(rchecks), 20):
     for label, expr, expected, tolerance in rchecks[i:i + 20]:
         print(f'  (worst (rcheck "{label}" {expr} {scalar(expected)} {scalar(tolerance)} worst))')
     print(") worst))")
-print("(def main () -> str (let* ((worst 0.0) (rworst 0.0)")
+print(Path(__file__).with_name("stats_exact_reference.aln").read_text(encoding="ascii"))
+print("(def- exact-checks () -> RefChecks (let* ((st (make-refchecks 0.0 0))")
+for expr in exact_checks:
+    print(f"  (st {expr})")
+print(") st))")
+print("(def main () -> str (let* ((worst 0.0) (exact (exact-checks)) (rworst (refchecks-worst exact))")
 for i in range(0, len(checks), 20):
     print(f"  (worst (part-{i} worst))")
 for i in range(0, len(rchecks), 20):
     print(f"  (rworst (rpart-{i} rworst))")
 print(f') (cat "STATS_REFERENCE_OK checks={len(checks)} max_abs_error=" (str worst)')
-print(f'  " relative_checks={len(rchecks)} max_rel_error=" (str rworst))))')
+print(f'  " relative_checks=" (str (fx+ (refchecks-count exact) {len(rchecks)})) " max_rel_error=" (str rworst))))')
