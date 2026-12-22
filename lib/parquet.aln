@@ -699,9 +699,14 @@
             ((r/Err _e) nil)
             ((r/Ok seg) (inflate-bytes-segs s codec (cdr xs) (fx+ base pn) empty (cons seg acc))))))))
 
-  ;; Ensures reusable page-decompression scratch holds at least mx + 256 bytes (matching zstd_seq/ensure-u8-room).
-  (def- ensure-page-scratch ((sc !u8-vec) (mx i64)) -> !u8-vec
-    (if (fx>= (u8-vec-len sc) (fx+ mx 256)) sc (zstd/make-dctx mx)))
+  ;; Ensures reusable page-decompression scratch holds enough room for codec (ZSTD needs literal workspace + 640 B;
+  ;; Snappy needs +16 B and LZ4_RAW needs +48 B -> +64 B avoids wasting 128 KiB ZSTD workspace per Snappy/LZ4 chunk).
+  (def- ensure-page-scratch-for ((sc !u8-vec) (codec i64) (mx i64)) -> !u8-vec
+    (if (fx= codec 6)
+      (let ((need (fx+ (fx+ mx (if (fx< mx 131072) mx 131072)) 640)))
+        (if (fx>= (u8-vec-len sc) need) sc (zstd/make-dctx mx)))
+      (let ((need (fx+ mx 64)))
+        (if (fx>= (u8-vec-len sc) need) sc (u8-vec-make need 0)))))
 
   ;; Shared eligibility check and page planner for the required-PLAIN fast path across codecs 0/1/6/7 (rejects LZ4_RAW
   ;; pages over 16 MiB so scratch is never over-allocated before block-decompress-into-u8! declines).
@@ -724,12 +729,14 @@
                (mx (p/plainplan-max-raw pl)) (nbg (p/plainplan-budget pl)) (empty (i64-vec-make 0 0)))
           (cond
             ((or (fx= ty 1) (fx= ty 2))
-             (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0) (zstd/make-dctx mx)))
+             (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
+                                    (ensure-page-scratch-for (u8-vec-make 0 0) codec mx)))
                     (iv (stream-plain-ints s codec ty spans 0 sc (i64-vec-make n 0))))
                (if (fx= (len iv) 0) nil
                  (make-step (make-column leaf g n empty empty (v/Ints iv) (m/chunk-stats c) rows tab) nbg))))
             ((fx= ty 5)
-             (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0) (zstd/make-dctx mx)))
+             (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
+                                    (ensure-page-scratch-for (u8-vec-make 0 0) codec mx)))
                     (fv (stream-plain-doubles s codec spans 0 sc (f64-vec-make n 0.0))))
                (if (fx= (len fv) 0) nil
                  (let ((sum (f64-vec-sum fv)))
@@ -889,7 +896,7 @@
                                                 (m/chunk-stats c) (group-rows f g) (m/file-pow2 f))))
                           (read-all-sc f gs want (fx+ i 1) nbg (cons col cols) out sc 0 nil iout fout))))
                     (let* ((st0 (make-spanstate c n nbg spans 0))
-                           ((sc0 !u8-vec) (if (fx= codec 0) sc (ensure-page-scratch sc mx))))
+                           ((sc0 !u8-vec) (if (fx= codec 0) sc (ensure-page-scratch-for sc codec mx))))
                       (if (fx= ty 5)
                         (read-all-sc f gs want i bg cols out sc0 2 st0 iout (f64-vec-make n 0.0))
                         (read-all-sc f gs want i bg cols out sc0 1 st0 (i64-vec-make n 0) fout)))))))))))))

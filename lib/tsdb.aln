@@ -379,15 +379,22 @@
   ;; Selection and range reads
   ;; ---------------------------------------------------------------------------
 
-  ;; The series with ids from cands that satisfy every matcher, in id order.
-  (def- select-loop ((db Tsdb) (ms (list ix/Matcher)) (cands (list i64)) (acc (list Series))) -> (list Series)
+  ;; Collects series by exact id list without matcher re-checking (used when MEq intersection consumed all matchers).
+  (def- select-ids-only ((ss (pvec Series)) (cands (list i64)) (acc (list Series))) -> (list Series)
     (if (null cands) (reverse acc)
-      (let ((s (pvec-ref (tsdb-ss db) (car cands))))
-        (select-loop db ms (cdr cands) (if (ix/matchers-match-p ms (series-labels s)) (cons s acc) acc)))))
+      (select-ids-only ss (cdr cands) (cons (pvec-ref ss (car cands)) acc))))
+
+  ;; The series with ids from cands that satisfy every matcher, in id order.
+  (def- select-loop ((ss (pvec Series)) (ms (list ix/Matcher)) (cands (list i64)) (acc (list Series))) -> (list Series)
+    (if (null cands) (reverse acc)
+      (let ((s (pvec-ref ss (car cands))))
+        (select-loop ss ms (cdr cands) (if (ix/matchers-match-p ms (series-labels s)) (cons s acc) acc)))))
 
   ;; The series whose label sets satisfy every matcher of ms (an empty list selects every series), in id order.
   (def tsdb-select ((db Tsdb) (ms (list ix/Matcher))) -> (list Series)
-    (select-loop db ms (ix/index-candidates (tsdb-index db) ms) nil))
+    (bind ((cands (list i64)) (rem (list ix/Matcher))) (ix/index-candidates-rem (tsdb-index db) ms)
+      (let ((ss (tsdb-ss db)))
+        (if (null rem) (select-ids-only ss cands nil) (select-loop ss rem cands nil)))))
 
   ;; Every series of db in id order.
   (def tsdb-series ((db Tsdb)) -> (list Series)
@@ -519,24 +526,52 @@
                (t (i64-vec-from-list (parts-ts-list ps nil))))
              (concat-vals ps 0 (f64-vec-make n 0.0)))))))
 
+  ;; Fixnum binary search for first chunk index in [lo-i, hi-i) whose chunk-end is >= lo (zero BigInt compares).
+  (def- chunk-first-ge-fx ((cs (pvec Chunk)) (lo i64) (lo-i i64) (hi-i i64)) -> i64
+    (if (fx>= lo-i hi-i) lo-i
+      (let* ((mid (fxshr (fx+ lo-i hi-i) 1)) (en (chunk-end (pvec-ref cs mid))))
+        (if (if (fixnump en) (fx< en lo) (< en lo))
+          (chunk-first-ge-fx cs lo (fx+ mid 1) hi-i)
+          (chunk-first-ge-fx cs lo lo-i mid)))))
+
+  ;; Fixnum overlap-plan for cs[i..nc) overlapping [lo, hi] (zero BigInt compares on fixnum chunk bounds).
+  (def- overlap-plan-fx ((cs (pvec Chunk)) (i i64) (nc i64) (lo i64) (hi i64) (max-s i64) (max-b i64)
+                         (tot i64) (acc (list str)) (whole bool)) -> (values bool i64 (list str) bool)
+    (if (fx>= i nc) (values t tot (reverse acc) whole)
+      (let* ((c (pvec-ref cs i)) (st (chunk-start c)) (en (chunk-end c)))
+        (if (not (and (fixnump st) (fixnump en)))
+          (values nil 0 nil nil)
+          (let ((stf (fx+ st 0)) (enf (fx+ en 0)))
+            (if (fx> stf hi) (values t tot (reverse acc) whole)
+              (let* ((cnt (chunk-count c)) (d (chunk-data c)) (tot2 (fx+ tot cnt)))
+                (if (or (fx<= cnt 0) (fx> cnt max-s) (fx> tot2 67108863) (fx> (len d) max-b))
+                  (values nil 0 nil nil)
+                  (overlap-plan-fx cs (fx+ i 1) nc lo hi max-s max-b tot2 (cons d acc)
+                                   (and whole (fx>= stf lo) (fx<= enf hi)))))))))))
+
   ;; Plans zero-copy direct multi-chunk decode for cs[i..nc) overlapping [lo, hi]:
   ;; returns (values ok total chunks-in-order whole-fit?) where ok is nil if any chunk exceeds limits or fixnum range.
   (def- overlap-plan ((cs (pvec Chunk)) (i i64) (nc i64) (lo int) (hi int) (max-s i64) (max-b i64)
                       (tot i64) (acc (list str)) (whole bool)) -> (values bool i64 (list str) bool)
-    (if (fx>= i nc) (values t tot (reverse acc) whole)
-      (let ((c (pvec-ref cs i)))
-        (if (> (chunk-start c) hi) (values t tot (reverse acc) whole)
-          (let* ((cnt (chunk-count c)) (d (chunk-data c)) (st (chunk-start c)) (en (chunk-end c)) (tot2 (fx+ tot cnt)))
-            (if (or (fx<= cnt 0) (fx> cnt max-s) (fx> tot2 67108863) (fx> (len d) max-b)
-                    (not (fixnump st)) (not (fixnump en)))
-              (values nil 0 nil nil)
-              (overlap-plan cs (fx+ i 1) nc lo hi max-s max-b tot2 (cons d acc)
-                            (and whole (>= st lo) (<= en hi)))))))))
+    (cond
+      ((and (fixnump lo) (fixnump hi))
+       (overlap-plan-fx cs i nc (fx+ lo 0) (fx+ hi 0) max-s max-b tot acc whole))
+      ((fx>= i nc) (values t tot (reverse acc) whole))
+      (t
+       (let ((c (pvec-ref cs i)))
+         (if (> (chunk-start c) hi) (values t tot (reverse acc) whole)
+           (let* ((cnt (chunk-count c)) (d (chunk-data c)) (st (chunk-start c)) (en (chunk-end c)) (tot2 (fx+ tot cnt)))
+             (if (or (fx<= cnt 0) (fx> cnt max-s) (fx> tot2 67108863) (fx> (len d) max-b)
+                     (not (fixnump st)) (not (fixnump en)))
+               (values nil 0 nil nil)
+               (overlap-plan cs (fx+ i 1) nc lo hi max-s max-b tot2 (cons d acc)
+                             (and whole (>= st lo) (<= en hi))))))))))
 
   ;; The samples of series s within [lo, hi]: zero-copy multi-chunk direct decode when sealed fixnum chunks suffice,
   ;; falling back seamlessly to per-chunk chunks-range + concat-parts for open heads or BigInt timestamps.
   (def- series-range ((s Series) (lo int) (hi int) (lim g/TsdbLimits)) -> (r/Result SeriesData str)
-    (let* ((cs (series-chunks s)) (nc (pvec-len cs)) (i0 (chunk-first-ge cs lo 0 nc)))
+    (let* ((cs (series-chunks s)) (nc (pvec-len cs))
+           (i0 (if (fixnump lo) (chunk-first-ge-fx cs (fx+ lo 0) 0 nc) (chunk-first-ge cs lo 0 nc))))
       (if (and (fx= (series-head-n s) 0) (fx< i0 nc) (g/limits-raw-ok? lim))
         (let* ((ms0 (g/tsdblimits-max-samples lim)) (vc (g/vec-cap)) (ms (if (fx< ms0 vc) ms0 vc))
                (mb0 (g/tsdblimits-max-bytes lim)) (bc (g/byte-cap)) (mb (if (fx< mb0 bc) mb0 bc)))
@@ -765,11 +800,11 @@
   (def- upd-sum! ((acc !f64-vec) (svs f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) acc (upd-sum! (f64-vec-set acc i (f64+ (f64-vec-ref acc i) (f64-vec-ref svs i))) svs (fx+ i 1) n)))
 
-  ;; In-place count increment on aligned timestamps.
+  ;; In-place count increment on aligned timestamps (raw u64 read avoids rt_b_i64_vec_ref and keeps __pwf!).
   (def- upd-cnt! ((cnts !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) cnts
-      (let ((cur (i64-vec-ref cnts i)))
-        (upd-cnt! (i64-vec-set cnts i (fx+ (if (fixnump cur) cur 0) 1)) (fx+ i 1) n))))
+      (let ((u (u64-and (u64 (i64-vec-ref cnts i)) 1152921504606846975)))
+        (upd-cnt! (i64-vec-set cnts i (fx+ (if (fixnump u) u 0) 1)) (fx+ i 1) n))))
 
   ;; In-place NaN-ignoring min update on aligned timestamps.
   (def- upd-min! ((acc !f64-vec) (svs f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -1070,8 +1105,9 @@
        (let ((nbody (fx+ 24 (series-size (tsdb-ss db) 0 0))))
          (if (or (fx> (fx+ nbody 4) (g/tsdblimits-max-bytes (lim-of db))) (fx> (fx+ nbody 4) (g/byte-cap)))
            (r/Err "tsdb: snapshot exceeds byte limit")
-           (let* (((hd !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new nbody) "TSDB") 1)
-                                                                                  (tsdb-series-count db)) (tsdb-nchunks db)) (tsdb-total db)))
+           (let* ((nser (tsdb-series-count db))
+                  ((hd !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new nbody) "TSDB") 1)
+                                                                                 nser) (tsdb-nchunks db)) (tsdb-total db)))
                   (body (strbuf-to-str (push-series hd (tsdb-ss db) 0)))
                   (blen (len body)))
              (r/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ blen 4)) body)
