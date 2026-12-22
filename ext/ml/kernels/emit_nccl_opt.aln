@@ -1,0 +1,93 @@
+;;; ext/ml/kernels/emit_nccl_opt.aln -- Pure-Alien GIR kernel emitter for
+;;; ext/ml/rt_nccl_opt.h (RT_NCCL_MULTI_COPY_PTX[], 1 .visible .entry kernel, zero .local).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Compiles alien_multi_copy (single-launch
+;;; multi-tensor pack/unpack with 16B/4B/1B fast paths + zero-tail padding) targeting sm_80.
+
+(module emit_nccl_opt
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (export nccl-opt-kernels emit-nccl-opt-ptx-result emit-nccl-opt-ptx emit-nccl-opt-ptx-header)
+
+  ;; Builds the alien_multi_copy kernel reading 32-byte descriptors {dst, src, nbytes, zero_tail} per ctaid.y.
+  (def- k-alien-multi-copy () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_multi_copy"
+      (list (cg/cparam-ptr "desc"))
+      nil nil nil
+      (list
+        (cg/c-let "dptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "desc") (cg/c-idx-u64 (cg/c-coord 'bid-y) 32)))
+        (cg/c-let "dst" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-let "src" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-let "nbytes" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-let "ztail" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-ldv 'global-nc 'u64 2 (list "dst" "src") (cg/c-var 'u64 "dptr"))
+        (cg/c-ldv 'global-nc 'u64 2 (list "nbytes" "ztail") (cg/c-ptr-add (cg/c-var 'u64 "dptr") (cg/c-lit 'u64 16)))
+        (cg/c-let "ntid" 'u32 (cg/c-coord 'bdim-x))
+        (cg/c-let "gid" 'u64
+          (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-var 'u32 "ntid"))
+                                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+        (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-var 'u32 "ntid")))
+        (cg/c-let "al" 'u64 (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "dst") (cg/c-var 'u64 "src")))
+        (cg/c-let "tstart" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-if (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "al") (cg/c-lit 'u64 15)) (cg/c-lit 'u64 0))
+          (list
+            (cg/c-let "nvec" 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "nbytes") (cg/c-lit 'u32 4)))
+            (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-let "v2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v3" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-for "i" 'u64 (cg/c-var 'u64 "gid") (cg/c-var 'u64 "nvec") (cg/c-var 'u64 "stride")
+              (list
+                (cg/c-let "off" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "i") (cg/c-lit 'u32 4)))
+                (cg/c-ldv 'global-nc 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-var 'u64 "off")))
+                (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (cg/c-var 'u64 "dst") (cg/c-var 'u64 "off"))
+                          (list (cg/c-var 'u32 "v0") (cg/c-var 'u32 "v1") (cg/c-var 'u32 "v2") (cg/c-var 'u32 "v3")))))
+            (cg/c-set "tstart" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "nvec") (cg/c-lit 'u32 4))))
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "al") (cg/c-lit 'u64 3)) (cg/c-lit 'u64 0))
+              (list
+                (cg/c-let "nw" 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "nbytes") (cg/c-lit 'u32 2)))
+                (cg/c-for "i" 'u64 (cg/c-var 'u64 "gid") (cg/c-var 'u64 "nw") (cg/c-var 'u64 "stride")
+                  (list
+                    (cg/c-let "off" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "i") (cg/c-lit 'u32 2)))
+                    (cg/c-let "w" 'u32 (cg/c-ld 'u32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-var 'u64 "off"))))
+                    (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "dst") (cg/c-var 'u64 "off")) (cg/c-var 'u32 "w"))))
+                (cg/c-set "tstart" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "nw") (cg/c-lit 'u32 2))))
+              nil)))
+        (cg/c-let "tot" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "nbytes") (cg/c-var 'u64 "ztail")))
+        (cg/c-let "bv" 'u8 (cg/c-lit 'u8 0))
+        (cg/c-for "i" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "tstart") (cg/c-var 'u64 "gid"))
+                  (cg/c-var 'u64 "tot") (cg/c-var 'u64 "stride")
+          (list
+            (cg/c-pred-ld (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "i") (cg/c-var 'u64 "nbytes"))
+                          "bv" 'global-nc 'u8 (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-var 'u64 "i")) (cg/c-lit 'u8 0))
+            (cg/c-st 'global 'u8 (cg/c-ptr-add (cg/c-var 'u64 "dst") (cg/c-var 'u64 "i")) (cg/c-var 'u8 "bv")))))))
+
+  ;; Returns the ordered list of all 1 NCCL-opt CabiKernel definitions.
+  (def nccl-opt-kernels () -> (list any)
+    (list (k-alien-multi-copy)))
+
+  ;; Compiles all 1 NCCL-opt kernel into a verified (ok . ptx) or (err . msg) result.
+  (def emit-nccl-opt-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module 'sm_80 (nccl-opt-kernels))))
+      (if (eq (car r) 'err) r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond ((eq (car vr) 'err) vr)
+                ((not (fx= (cdr vr) 1)) (cons 'err (cat "expected 1 nccl_opt entry, got " (str (cdr vr)))))
+                (t r))))))
+
+  ;; Emits the complete PTX 7.0 sm_80 module string for RT_NCCL_MULTI_COPY_PTX.
+  (def emit-nccl-opt-ptx () -> str
+    (let ((r (emit-nccl-opt-ptx-result)))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "emit-nccl-opt-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char RT_NCCL_MULTI_COPY_PTX[].
+  (def emit-nccl-opt-ptx-header () -> str
+    (let* ((ptx (emit-nccl-opt-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 1024)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_nccl_opt.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_NCCL_OPT_PTX_H\n"
+                   "#define ALIEN_ML_RT_NCCL_OPT_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_NCCL_MULTI_COPY_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_NCCL_OPT_PTX_H */\n")))
+      (strbuf-to-str sb3))))

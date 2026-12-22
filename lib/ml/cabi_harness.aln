@@ -22,6 +22,8 @@
           write-all-fd1
           emit-child-io!
           run-step!
+          emit-ptx-overlays!
+          ptx-overlay-cppflags
           compile-and-link-cabi!)
 
   ;; Result of POSIX shell-word tokenization: valid word list or syntax error.
@@ -268,6 +270,31 @@
         ((or (equal arch "aarch64") (equal arch "arm64"))
          "aarch64-linux")
         (t "x86-64-linux"))))
+
+  ;; Emits each --only selector's overlay with one emit_ml_ptx.aln run (TMPDIR confined to tmp) into dir.
+  (def- emit-overlay-loop ((arun str) (tmp str) (dir str) (sels (list str))) -> bool (!io !fs !fs-ro !exec !try)
+    (if (null sels)
+      t
+      (let ((r (sh/exec-env (list (cons "TMPDIR" tmp))
+                            (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                  "--out-dir" dir "--only" (car sels)) "")))
+        (if (fx= (at r 0) 0)
+          (emit-overlay-loop arun tmp dir (cdr sels))
+          (progn (print-err (cat "[FAIL] emit " (car sels) " PTX overlay (rc=" (str (at r 0)) "): " (at r 2))) nil)))))
+
+  ;; Emits Pure-Alien PTX overlay headers for every selector into <tmp>/ptx and returns that directory, or nil on failure.
+  (def emit-ptx-overlays! ((raw-tmp str) (selectors (list str))) -> (? str) (!io !fs !fs-ro !exec !try)
+    (let ((arun (find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run"))
+          (tmp (canonical-temp-dir raw-tmp)))
+      (cond
+        ((null arun) (print-err "[FAIL] PTX overlay emission: alien-run not found") nil)
+        ((null tmp) (print-err (cat "[FAIL] PTX overlay emission: cannot canonicalize temp dir: " raw-tmp)) nil)
+        (t (let ((dir (sh/path-join tmp "ptx")))
+             (if (emit-overlay-loop arun tmp dir selectors) dir nil))))))
+
+  ;; C preprocessor flags selecting the generated PTX overlays emitted into dir.
+  (def ptx-overlay-cppflags ((dir str)) -> (list str)
+    (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" dir)))
 
   ;; Compile C ABI shim object, compile Alien C-ABI object, and link the native test binary.
   (def compile-and-link-cabi! ((cc-cmd (list str)) (alien str) (lib-dir str)

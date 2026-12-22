@@ -50,292 +50,13 @@ _Static_assert(sizeof(RtKvXferHdr) == 32, "RtKvXferHdr wire size");
 _Static_assert(sizeof(RtKvXferFtr) == 16, "RtKvXferFtr wire size");
 
 /* -------------------------------------------------------------------------
- * Hand-written PTX 7.1 kernels (0 spills sm_80/sm_90, 0 stack, 64-bit safe)
+ * Pure-Alien PTX 7.1 overlay (rt_cuda_kv_xfer_ptx.h) emitted at build time
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_kv_xfer.aln;
+ * 3 entry kernels, PTX 7.1 sm_80, 0 .local).
  * ------------------------------------------------------------------------- */
-
-/* Local self-contained OCP FP8-E4M3FN round-to-nearest-even PTX pack macro (standalone for ptx-check). */
-#define RT_KVX_PACK_FP8_ONE(DST, X)                                                                \
-    "  mov.f32 %vf, 0f00000000; @%pgt div.rn.f32 %vf, " X ", %sc;\n"                               \
-    "  testp.notanumber.f32 %p0, %vf; @%p0 mov.f32 %vf, 0f00000000;\n"                             \
-    "  max.f32 %vf, %vf, 0fC3E00000; min.f32 %vf, %vf, 0f43E00000;\n"                              \
-    "  mov.b32 %u0, %vf;\n"                                                                        \
-    "  shr.u32 %sg, %u0, 24; and.b32 %sg, %sg, 128;\n"                                             \
-    "  and.b32 %au, %u0, 0x7FFFFFFF;\n"                                                            \
-    "  mov.b32 %af, %au; mul.rn.f32 %sf, %af, 0f44000000; cvt.rni.u32.f32 %subm, %sf;\n"           \
-    "  bfe.u32 %lsb, %au, 20, 1; add.u32 %rb, %lsb, 0x0007FFFF; add.u32 %rn, %au, %rb;\n"          \
-    "  sub.u32 %rn, %rn, 0x3C000000; shr.u32 %nrm, %rn, 20;\n"                                     \
-    "  setp.lt.u32 %psub, %au, 0x3C800000;\n"                                                      \
-    "  selp.u32 %mag, %subm, %nrm, %psub;\n"                                                       \
-    "  or.b32 " DST ", %sg, %mag;\n"                                                               \
-    "  testp.notanumber.f32 %p0, " X "; @%p0 mov.u32 " DST ", 127;\n"
-
-static const char RT_KVX_PTX[] =
-    ".version 7.1\n"
-    ".target sm_80\n"
-    ".address_size 64\n\n"
-
-    /* 128-bit vectorized multi-segment pack (mode=0) or unpack (mode=1).
-     * Grid: (nsegs, tiles_per_seg, 1), Block: (256, 1, 1).
-     * Every pointer, offset, and length is 16-byte aligned; all offsets are 64-bit. */
-    ".visible .entry alien_kvx_copy_segs(\n"
-    "  .param .u64 p_ptrs,\n"
-    "  .param .u64 p_offs,\n"
-    "  .param .u64 p_lens,\n"
-    "  .param .u64 p_flat,\n"
-    "  .param .u32 p_nsegs,\n"
-    "  .param .u32 p_mode\n"
-    ")\n.maxntid 256, 1, 1\n{\n"
-    "  .reg .pred %p0, %pmode;\n"
-    "  .reg .u32 %seg, %nsegs, %mode, %tx, %by, %ny;\n"
-    "  .reg .u32 %v0, %v1, %v2, %v3;\n"
-    "  .reg .u64 %ptrs, %offs, %lens, %flat;\n"
-    "  .reg .u64 %s64, %a, %bdev, %foff, %bflat, %len, %nvec;\n"
-    "  .reg .u64 %src, %dst, %idx, %stride, %boff, %sa, %da, %t64;\n"
-    "  ld.param.u64 %ptrs, [p_ptrs];\n"
-    "  ld.param.u64 %offs, [p_offs];\n"
-    "  ld.param.u64 %lens, [p_lens];\n"
-    "  ld.param.u64 %flat, [p_flat];\n"
-    "  ld.param.u32 %nsegs, [p_nsegs];\n"
-    "  ld.param.u32 %mode, [p_mode];\n"
-    "  mov.u32 %seg, %ctaid.x;\n"
-    "  setp.ge.u32 %p0, %seg, %nsegs;\n"
-    "  @%p0 bra L_CS_EXIT;\n"
-    "  cvt.u64.u32 %s64, %seg;\n"
-    "  shl.b64 %s64, %s64, 3;\n"
-    "  add.u64 %a, %ptrs, %s64; ld.global.nc.u64 %bdev, [%a];\n"
-    "  add.u64 %a, %offs, %s64; ld.global.nc.u64 %foff, [%a];\n"
-    "  add.u64 %a, %lens, %s64; ld.global.nc.u64 %len, [%a];\n"
-    "  add.u64 %bflat, %flat, %foff;\n"
-    "  shr.u64 %nvec, %len, 4;\n"
-    "  setp.ne.u32 %pmode, %mode, 0;\n"
-    "  selp.u64 %src, %bflat, %bdev, %pmode;\n"
-    "  selp.u64 %dst, %bdev, %bflat, %pmode;\n"
-    "  mov.u32 %tx, %tid.x;\n"
-    "  mov.u32 %by, %ctaid.y;\n"
-    "  mov.u32 %ny, %nctaid.y;\n"
-    "  cvt.u64.u32 %idx, %by;\n"
-    "  shl.b64 %idx, %idx, 8;\n"
-    "  cvt.u64.u32 %t64, %tx;\n"
-    "  add.u64 %idx, %idx, %t64;\n"
-    "  cvt.u64.u32 %stride, %ny;\n"
-    "  shl.b64 %stride, %stride, 8;\n"
-    "L_CS_LOOP:\n"
-    "  setp.ge.u64 %p0, %idx, %nvec;\n"
-    "  @%p0 bra L_CS_EXIT;\n"
-    "  shl.b64 %boff, %idx, 4;\n"
-    "  add.u64 %sa, %src, %boff;\n"
-    "  add.u64 %da, %dst, %boff;\n"
-    "  ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%sa];\n"
-    "  st.global.v4.u32 [%da], {%v0, %v1, %v2, %v3};\n"
-    "  add.u64 %idx, %idx, %stride;\n"
-    "  bra L_CS_LOOP;\n"
-    "L_CS_EXIT:\n"
-    "  ret;\n"
-    "}\n\n"
-
-    /* On-the-fly BF16 -> OCP FP8-E4M3FN + f16 per-row scale compression for wire transfer.
-     * Each segment s in [0, nsegs) has nrows rows of D (64 or 128) bf16 elements.
-     * Grid: (nsegs, tiles_y, 1), Block: (128, 1, 1) -> 4 warps per CTA, 1 warp per row. */
-    ".visible .entry alien_kvx_bf16_to_fp8(\n"
-    "  .param .u64 p_src_ptrs,\n"
-    "  .param .u64 p_dst_kv_offs,\n"
-    "  .param .u64 p_dst_sc_offs,\n"
-    "  .param .u64 p_flat,\n"
-    "  .param .u32 p_nsegs,\n"
-    "  .param .u32 p_nrows,\n"
-    "  .param .u32 p_dh\n"
-    ")\n.maxntid 128, 1, 1\n{\n"
-    "  .reg .pred %p0, %pl0, %pgt, %psub, %pd128;\n"
-    "  .reg .b16 %hsc, %pk16;\n"
-    "  .reg .u32 %seg, %nsegs, %nrows, %dh, %tx, %w, %lane, %by, %ny;\n"
-    "  .reg .u32 %u0, %sg, %au, %lsb, %rb, %rn, %subm, %nrm, %mag;\n"
-    "  .reg .u32 %q0, %q1, %q2, %q3, %pk;\n"
-    "  .reg .b32 %b0, %b1;\n"
-    "  .reg .f32 %x0, %x1, %x2, %x3, %a0, %a1, %am, %sc, %vf, %af, %sf;\n"
-    "  .reg .u64 %sptrs, %koffs, %soffs, %flat, %s64, %a;\n"
-    "  .reg .u64 %sbase, %kbase, %scbase, %row, %rlim, %rstride, %t64, %sa, %ka, %sca;\n"
-    "  ld.param.u64 %sptrs, [p_src_ptrs];\n"
-    "  ld.param.u64 %koffs, [p_dst_kv_offs];\n"
-    "  ld.param.u64 %soffs, [p_dst_sc_offs];\n"
-    "  ld.param.u64 %flat, [p_flat];\n"
-    "  ld.param.u32 %nsegs, [p_nsegs];\n"
-    "  ld.param.u32 %nrows, [p_nrows];\n"
-    "  ld.param.u32 %dh, [p_dh];\n"
-    "  mov.u32 %seg, %ctaid.x;\n"
-    "  setp.ge.u32 %p0, %seg, %nsegs;\n"
-    "  @%p0 bra L_Q_EXIT;\n"
-    "  cvt.u64.u32 %s64, %seg;\n"
-    "  shl.b64 %s64, %s64, 3;\n"
-    "  add.u64 %a, %sptrs, %s64; ld.global.nc.u64 %sbase, [%a];\n"
-    "  add.u64 %a, %koffs, %s64; ld.global.nc.u64 %t64, [%a]; add.u64 %kbase, %flat, %t64;\n"
-    "  add.u64 %a, %soffs, %s64; ld.global.nc.u64 %t64, [%a]; add.u64 %scbase, %flat, %t64;\n"
-    "  setp.eq.u32 %pd128, %dh, 128;\n"
-    "  mov.u32 %tx, %tid.x; shr.u32 %w, %tx, 5; and.b32 %lane, %tx, 31;\n"
-    "  setp.eq.u32 %pl0, %lane, 0;\n"
-    "  mov.u32 %by, %ctaid.y; mov.u32 %ny, %nctaid.y;\n"
-    "  cvt.u64.u32 %row, %by; shl.b64 %row, %row, 2; cvt.u64.u32 %t64, %w; add.u64 %row, %row, %t64;\n"
-    "  cvt.u64.u32 %rstride, %ny; shl.b64 %rstride, %rstride, 2;\n"
-    "  cvt.u64.u32 %rlim, %nrows;\n"
-    "L_Q_LOOP:\n"
-    "  setp.ge.u64 %p0, %row, %rlim;\n"
-    "  @%p0 bra L_Q_EXIT;\n"
-    "  @!%pd128 bra L_Q_D64;\n"
-    "  shl.b64 %sa, %row, 8; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 3;\n"
-    "  add.u64 %sa, %sbase, %sa; add.u64 %sa, %sa, %t64;\n"
-    "  ld.global.nc.v2.b32 {%b0, %b1}, [%sa];\n"
-    "  shl.b32 %u0, %b0, 16; mov.b32 %x0, %u0; and.b32 %u0, %b0, 0xFFFF0000; mov.b32 %x1, %u0;\n"
-    "  shl.b32 %u0, %b1, 16; mov.b32 %x2, %u0; and.b32 %u0, %b1, 0xFFFF0000; mov.b32 %x3, %u0;\n"
-    "  abs.f32 %a0, %x0; abs.f32 %a1, %x1; max.NaN.f32 %am, %a0, %a1;\n"
-    "  abs.f32 %a0, %x2; abs.f32 %a1, %x3; max.NaN.f32 %a0, %a0, %a1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 16, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 8, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 4, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 2, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 1, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  div.rn.f32 %sc, %am, 0f43E00000;\n"
-    "  testp.finite.f32 %p0, %sc; @%p0 min.NaN.f32 %sc, %sc, 0f477FE000;\n"
-    "  cvt.rn.f16.f32 %hsc, %sc; cvt.f32.f16 %sc, %hsc;\n"
-    "  shl.b64 %sca, %row, 1; add.u64 %sca, %scbase, %sca;\n"
-    "  @%pl0 st.global.b16 [%sca], %hsc;\n"
-    "  setp.gt.f32 %pgt, %sc, 0f00000000;\n"
-    RT_KVX_PACK_FP8_ONE("%q0", "%x0")
-    RT_KVX_PACK_FP8_ONE("%q1", "%x1")
-    RT_KVX_PACK_FP8_ONE("%q2", "%x2")
-    RT_KVX_PACK_FP8_ONE("%q3", "%x3")
-    "  shl.b32 %q1, %q1, 8; shl.b32 %q2, %q2, 16; shl.b32 %q3, %q3, 24;\n"
-    "  lop3.b32 %pk, %q0, %q1, %q2, 0xFE; or.b32 %pk, %pk, %q3;\n"
-    "  shl.b64 %ka, %row, 7; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 2;\n"
-    "  add.u64 %ka, %kbase, %ka; add.u64 %ka, %ka, %t64;\n"
-    "  st.global.u32 [%ka], %pk;\n"
-    "  bra L_Q_NEXT;\n"
-    "L_Q_D64:\n"
-    "  shl.b64 %sa, %row, 7; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 2;\n"
-    "  add.u64 %sa, %sbase, %sa; add.u64 %sa, %sa, %t64;\n"
-    "  ld.global.nc.b32 %b0, [%sa];\n"
-    "  shl.b32 %u0, %b0, 16; mov.b32 %x0, %u0; and.b32 %u0, %b0, 0xFFFF0000; mov.b32 %x1, %u0;\n"
-    "  abs.f32 %a0, %x0; abs.f32 %a1, %x1; max.NaN.f32 %am, %a0, %a1;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 16, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 8, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 4, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 2, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  shfl.sync.bfly.b32 %a0, %am, 1, 31, -1; max.NaN.f32 %am, %am, %a0;\n"
-    "  div.rn.f32 %sc, %am, 0f43E00000;\n"
-    "  testp.finite.f32 %p0, %sc; @%p0 min.NaN.f32 %sc, %sc, 0f477FE000;\n"
-    "  cvt.rn.f16.f32 %hsc, %sc; cvt.f32.f16 %sc, %hsc;\n"
-    "  shl.b64 %sca, %row, 1; add.u64 %sca, %scbase, %sca;\n"
-    "  @%pl0 st.global.b16 [%sca], %hsc;\n"
-    "  setp.gt.f32 %pgt, %sc, 0f00000000;\n"
-    RT_KVX_PACK_FP8_ONE("%q0", "%x0")
-    RT_KVX_PACK_FP8_ONE("%q1", "%x1")
-    "  shl.b32 %q1, %q1, 8; or.b32 %pk, %q0, %q1; cvt.u16.u32 %pk16, %pk;\n"
-    "  shl.b64 %ka, %row, 6; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 1;\n"
-    "  add.u64 %ka, %kbase, %ka; add.u64 %ka, %ka, %t64;\n"
-    "  st.global.u16 [%ka], %pk16;\n"
-    "L_Q_NEXT:\n"
-    "  add.u64 %row, %row, %rstride;\n"
-    "  bra L_Q_LOOP;\n"
-    "L_Q_EXIT:\n"
-    "  ret;\n"
-    "}\n\n"
-
-    /* On-the-fly OCP FP8-E4M3FN + f16 scale -> BF16 paged KV decompression on receive.
-     * Grid: (nsegs, tiles_y, 1), Block: (128, 1, 1) -> 4 warps per CTA, 1 warp per row. */
-#define RT_KVX_UNPACK_FP8_ONE(FDST, QBYTE)                                                         \
-    "  and.b32 %sg, " QBYTE ", 128; shl.b32 %sg, %sg, 24;\n"                                       \
-    "  and.b32 %mag, " QBYTE ", 127;\n"                                                            \
-    "  shr.u32 %exp, %mag, 3; and.b32 %mnt, %mag, 7;\n"                                            \
-    "  add.u32 %u0, %exp, 120; shl.b32 %u0, %u0, 23; shl.b32 %u1, %mnt, 20; or.b32 %u0, %u0, %u1;\n" \
-    "  or.b32 %u0, %u0, %sg; mov.b32 " FDST ", %u0;\n"                                             \
-    "  setp.eq.u32 %p0, %exp, 0;\n"                                                                \
-    "  cvt.rn.f32.u32 %sf, %mnt; mul.rn.f32 %sf, %sf, 0f3B000000;\n"                               \
-    "  mov.b32 %u1, %sf; or.b32 %u1, %u1, %sg; mov.b32 %sf, %u1;\n"                                \
-    "  selp.f32 " FDST ", %sf, " FDST ", %p0;\n"                                                   \
-    "  setp.eq.u32 %p0, %mag, 127;\n"                                                              \
-    "  @%p0 mov.b32 " FDST ", 0x7FC00000;\n"                                                       \
-    "  mul.rn.f32 " FDST ", " FDST ", %sc;\n"
-
-    ".visible .entry alien_kvx_fp8_to_bf16(\n"
-    "  .param .u64 p_dst_ptrs,\n"
-    "  .param .u64 p_src_kv_offs,\n"
-    "  .param .u64 p_src_sc_offs,\n"
-    "  .param .u64 p_flat,\n"
-    "  .param .u32 p_nsegs,\n"
-    "  .param .u32 p_nrows,\n"
-    "  .param .u32 p_dh\n"
-    ")\n.maxntid 128, 1, 1\n{\n"
-    "  .reg .pred %p0, %pd128;\n"
-    "  .reg .b16 %hsc, %h0, %h1, %h2, %h3, %pk16;\n"
-    "  .reg .u32 %seg, %nsegs, %nrows, %dh, %tx, %w, %lane, %by, %ny;\n"
-    "  .reg .u32 %pk, %q0, %q1, %q2, %q3, %sg, %mag, %exp, %mnt, %u0, %u1;\n"
-    "  .reg .b32 %b0, %b1;\n"
-    "  .reg .f32 %sc, %f0, %f1, %f2, %f3, %sf;\n"
-    "  .reg .u64 %dptrs, %koffs, %soffs, %flat, %s64, %a;\n"
-    "  .reg .u64 %dbase, %kbase, %scbase, %row, %rlim, %rstride, %t64, %da, %ka, %sca;\n"
-    "  ld.param.u64 %dptrs, [p_dst_ptrs];\n"
-    "  ld.param.u64 %koffs, [p_src_kv_offs];\n"
-    "  ld.param.u64 %soffs, [p_src_sc_offs];\n"
-    "  ld.param.u64 %flat, [p_flat];\n"
-    "  ld.param.u32 %nsegs, [p_nsegs];\n"
-    "  ld.param.u32 %nrows, [p_nrows];\n"
-    "  ld.param.u32 %dh, [p_dh];\n"
-    "  mov.u32 %seg, %ctaid.x;\n"
-    "  setp.ge.u32 %p0, %seg, %nsegs;\n"
-    "  @%p0 bra L_D_EXIT;\n"
-    "  cvt.u64.u32 %s64, %seg;\n"
-    "  shl.b64 %s64, %s64, 3;\n"
-    "  add.u64 %a, %dptrs, %s64; ld.global.nc.u64 %dbase, [%a];\n"
-    "  add.u64 %a, %koffs, %s64; ld.global.nc.u64 %t64, [%a]; add.u64 %kbase, %flat, %t64;\n"
-    "  add.u64 %a, %soffs, %s64; ld.global.nc.u64 %t64, [%a]; add.u64 %scbase, %flat, %t64;\n"
-    "  setp.eq.u32 %pd128, %dh, 128;\n"
-    "  mov.u32 %tx, %tid.x; shr.u32 %w, %tx, 5; and.b32 %lane, %tx, 31;\n"
-    "  mov.u32 %by, %ctaid.y; mov.u32 %ny, %nctaid.y;\n"
-    "  cvt.u64.u32 %row, %by; shl.b64 %row, %row, 2; cvt.u64.u32 %t64, %w; add.u64 %row, %row, %t64;\n"
-    "  cvt.u64.u32 %rstride, %ny; shl.b64 %rstride, %rstride, 2;\n"
-    "  cvt.u64.u32 %rlim, %nrows;\n"
-    "L_D_LOOP:\n"
-    "  setp.ge.u64 %p0, %row, %rlim;\n"
-    "  @%p0 bra L_D_EXIT;\n"
-    "  shl.b64 %sca, %row, 1; add.u64 %sca, %scbase, %sca;\n"
-    "  ld.global.nc.b16 %hsc, [%sca];\n"
-    "  cvt.f32.f16 %sc, %hsc;\n"
-    "  @!%pd128 bra L_D_D64;\n"
-    "  shl.b64 %ka, %row, 7; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 2;\n"
-    "  add.u64 %ka, %kbase, %ka; add.u64 %ka, %ka, %t64;\n"
-    "  ld.global.nc.u32 %pk, [%ka];\n"
-    "  and.b32 %q0, %pk, 255; bfe.u32 %q1, %pk, 8, 8; bfe.u32 %q2, %pk, 16, 8; shr.u32 %q3, %pk, 24;\n"
-    RT_KVX_UNPACK_FP8_ONE("%f0", "%q0")
-    RT_KVX_UNPACK_FP8_ONE("%f1", "%q1")
-    RT_KVX_UNPACK_FP8_ONE("%f2", "%q2")
-    RT_KVX_UNPACK_FP8_ONE("%f3", "%q3")
-    "  cvt.rn.bf16.f32 %h0, %f0; cvt.rn.bf16.f32 %h1, %f1;\n"
-    "  cvt.rn.bf16.f32 %h2, %f2; cvt.rn.bf16.f32 %h3, %f3;\n"
-    "  mov.b32 %b0, {%h0, %h1}; mov.b32 %b1, {%h2, %h3};\n"
-    "  shl.b64 %da, %row, 8; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 3;\n"
-    "  add.u64 %da, %dbase, %da; add.u64 %da, %da, %t64;\n"
-    "  st.global.v2.b32 [%da], {%b0, %b1};\n"
-    "  bra L_D_NEXT;\n"
-    "L_D_D64:\n"
-    "  shl.b64 %ka, %row, 6; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 1;\n"
-    "  add.u64 %ka, %kbase, %ka; add.u64 %ka, %ka, %t64;\n"
-    "  ld.global.nc.u16 %pk16, [%ka];\n"
-    "  cvt.u32.u16 %pk, %pk16;\n"
-    "  and.b32 %q0, %pk, 255; shr.u32 %q1, %pk, 8;\n"
-    RT_KVX_UNPACK_FP8_ONE("%f0", "%q0")
-    RT_KVX_UNPACK_FP8_ONE("%f1", "%q1")
-    "  cvt.rn.bf16.f32 %h0, %f0; cvt.rn.bf16.f32 %h1, %f1;\n"
-    "  mov.b32 %b0, {%h0, %h1};\n"
-    "  shl.b64 %da, %row, 7; cvt.u64.u32 %t64, %lane; shl.b64 %t64, %t64, 2;\n"
-    "  add.u64 %da, %dbase, %da; add.u64 %da, %da, %t64;\n"
-    "  st.global.b32 [%da], %b0;\n"
-    "L_D_NEXT:\n"
-    "  add.u64 %row, %row, %rstride;\n"
-    "  bra L_D_LOOP;\n"
-    "L_D_EXIT:\n"
-    "  ret;\n"
-    "}\n";
-
-#undef RT_KVX_PACK_FP8_ONE
-#undef RT_KVX_UNPACK_FP8_ONE
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_cuda_kv_xfer_ptx.h"
+#endif
 
 /* -------------------------------------------------------------------------
  * Persistent KV Transfer Runtime State
@@ -467,12 +188,20 @@ static bool rt_kvx_ensure_init(RtState *st, char *errcode, char *errbuf, size_t 
     int prio_lo = 0, prio_hi = 0;
     if (g_kvx.cuCtxGetStreamPriorityRange)
         (void)g_kvx.cuCtxGetStreamPriorityRange(&prio_lo, &prio_hi);
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    (void)prio_lo;
+    (void)prio_hi;
+    strcpy(errcode, "ERR_NO_CUDA");
+    snprintf(errbuf, errsz, "KV transfer built without generated PTX overlay");
+    return false;
+#else
     CUresult cr = st->cu.cuModuleLoadDataEx(&g_kvx.mod, RT_KVX_PTX, 0, NULL, NULL);
     if (cr != CUDA_SUCCESS || !g_kvx.mod) {
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "KV transfer PTX module load failed: %d", (int)cr);
         return false;
     }
+#endif
     g_kvx.owner = st;
     if (st->cu.cuModuleGetFunction(&g_kvx.fn_copy_segs, g_kvx.mod, "alien_kvx_copy_segs") != CUDA_SUCCESS ||
         st->cu.cuModuleGetFunction(&g_kvx.fn_bf16_to_fp8, g_kvx.mod, "alien_kvx_bf16_to_fp8") != CUDA_SUCCESS ||

@@ -220,7 +220,10 @@
 ;; A libc-only program (RT_CUDA_COLRED_PTX_ONLY) printing RT_CUDA_COLRED_PTX, or with an argument the
 ;; RT_COLRED_TRUSTED table as "name nparams bx sha256" lines; returns its path.
 (def- colred-tool ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join dir "colred_tool.c")) (bin (sh/path-join dir "colred_tool"))
+  (let* ((gen (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                 "--out-dir" dir "--only" "colred") ""))
+         (_g (check (fx= 0 (at gen 0)) (cat "emit colred overlay: " (at gen 2))))
+         (src (sh/path-join dir "colred_tool.c")) (bin (sh/path-join dir "colred_tool"))
          (_w (sh/write-atomic src (cat "#define RT_CUDA_COLRED_PTX_ONLY 1\n#include <stdio.h>\n"
                                        "#include \"rt_cuda_colred.h\"\n"
                                        "int main(int argc, char **argv) {\n  (void)argv;\n"
@@ -229,7 +232,8 @@
                                        "    printf(\"%s %d %u %s\\n\", RT_COLRED_TRUSTED[i].name, RT_COLRED_TRUSTED[i].nparams,\n"
                                        "           RT_COLRED_TRUSTED[i].bx, RT_COLRED_TRUSTED[i].sha256);\n"
                                        "  return 0;\n}\n") 384))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin) "")))
+         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror"
+                               "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" dir) "-Iext/ml" src "-o" bin) "")))
     (check (fx= 0 (at b 0)) (cat "compile colred tool: " (at b 2)))
     bin))
 

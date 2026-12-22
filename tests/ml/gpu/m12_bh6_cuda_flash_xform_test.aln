@@ -281,20 +281,61 @@
     (ck a4 "RT_CUDA_XFORM_PTX: min.NaN.f32 only"
         (and (fx>= (string-find xf "min.NaN.f32 " 0) 0) (fx< (string-find xf "min.f32 " 0) 0)))))
 
+;; True when any literal of lits occurs in s[a, b).
+(def- lit-in-p ((s str) (lits (list str)) (a i64) (b i64)) -> bool
+  (cond ((null lits) nil)
+        ((fx>= (find-in s (car lits) a b) 0) t)
+        (t (lit-in-p s (cdr lits) a b))))
+
+;; Index just past the n-th newline at or after i (the end of s when fewer remain).
+(def- after-newlines ((s str) (i i64) (n i64)) -> i64
+  (if (fx<= n 0)
+    i
+    (let ((nl (string-find s "\n" i)))
+      (if (fx< nl 0) (len s) (after-newlines s (fx+ nl 1) (fx- n 1))))))
+
+;; Whether predicate pred guards an instruction (`@pred`, `@!pred`) or feeds a selp.f32 inside s[from, stop).
+(def- pred-consumed-p ((s str) (pred str) (from i64) (stop i64)) -> bool
+  (or (fx>= (find-in s (cat "@" pred " ") from stop) 0)
+      (fx>= (find-in s (cat "@!" pred " ") from stop) 0)
+      (and (fx>= (find-in s "selp.f32 " from stop) 0) (fx>= (find-in s (cat ", " pred ";") from stop) 0))))
+
+;; Structural merge guard, independent of register names: some `setp.eq.f32 <pred>, <reg>, <lit>;` (lit in lits)
+;; whose predicate selects (selp.f32) or predicates an instruction within the next 6 lines.
+(def- merge-guard-p ((s str) (lits (list str)) (p i64)) -> bool
+  (let ((h (string-find s "setp.eq.f32 " p)))
+    (if (fx< h 0)
+      nil
+      (let* ((semi (string-find s ";" h))
+             (cm (string-find s "," (fx+ h 12)))
+             (ok (and (fx> semi 0) (fx> cm 0) (fx< cm semi) (lit-in-p s lits h semi)
+                      (pred-consumed-p s (sub s (fx+ h 12) cm) (fx+ semi 1) (after-newlines s (fx+ semi 1) 6)))))
+        (if ok t (merge-guard-p s lits (fx+ h 12)))))))
+
+;; PagedAttention bf16 MMA decode merge oracle: NaN-propagating max plus M == -inf / L == 0 guards.
+(def- paged-merge-cases ((acc (pair i64 (list str))) (pa str)) -> (pair i64 (list str))
+  (let* ((name "alien_paged_attn_decode_bf16_mma_d64")
+         (a1 (ck acc "paged mma d64: max.NaN.f32 merge" (entry-has pa name "max.NaN.f32 " nil)))
+         (a2 (ck a1 "paged mma d64: no plain max.f32" (not (entry-has pa name "max.f32 " nil))))
+         (a3 (ck a2 "paged mma d64: M == -inf merge guard" (merge-guard-p pa (list "0fFF800000" "0fff800000") 0))))
+    (ck a3 "paged mma d64: L == 0 merge guard" (merge-guard-p pa (list "0f00000000") 0))))
+
 ;; Every generated-PTX oracle formerly in the C fixture, over the overlay headers in dir.
 (def- ptx-oracles ((dir str)) -> (pair i64 (list str)) (!fs-ro)
   (let* ((fl (read-ptx dir "rt_cuda_flash_attn_ptx.h" "RT_CUDA_FLASH_PTX"))
          (xf (read-ptx dir "rt_cuda_xform_ops_ptx.h" "RT_CUDA_XFORM_PTX"))
          (pt (read-ptx dir "rt_cuda_pretrain_ptx.h" "RT_CUDA_PRETRAIN_PTX"))
          (det (read-ptx dir "rt_cuda_flash_det_ptx.h" "RT_CUDA_FLASH_DET_PTX"))
+         (pa (read-ptx dir "rt_cuda_paged_attn_ptx.h" "RT_PA_DEC_11_PTX"))
          (a0 (xform-nan-case (xform-nan-case (cons 0 nil) xf "alien_xf_softmax_fwd") xf "alien_xf_xent_fwd_bwd"))
          (ds (list "32" "64" "128"))
          (a1 (grid-kinds a0 fl (list "fwd" "decode") (list "f32" "bf16") ds "d" nil flash-zero-case))
          (a2 (grid-kinds a1 fl (list "dq" "dkv") (list "f32" "bf16") ds "" t flash-grad-case))
          (a3 (f32-constant-cases a2))
          (a4 (flash-tf32-dims a3 fl (list 32 64 128)))
-         (a5 (pretrain-cases a4 pt xf)))
-    (ck a5 "flash_det_dq_f32_d64: st.global.v4.f32"
+         (a5 (pretrain-cases a4 pt xf))
+         (a6 (paged-merge-cases a5 pa)))
+    (ck a6 "flash_det_dq_f32_d64: st.global.v4.f32"
         (entry-has det "flash_det_dq_f32_d64" "st.global.v4.f32" nil))))
 
 ;; Fail closed with every failed oracle name, else return a summary line.

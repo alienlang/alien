@@ -35,6 +35,7 @@
 (import ml.bf16_lower :as bl)
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (pass bool)) -> bool
@@ -71,14 +72,17 @@
          (print (cat "[PASS] ptxas " arch ": 6 CAST entries, 0 stack frame, 0 spill stores / loads, 0 warnings"))))
     t))
 
-;; Extracts RT_CUDA_CAST_PTX with a libc-only C program and returns its text.
+;; Emits the Pure-Alien cuda-cast overlay, then extracts RT_CUDA_CAST_PTX with a libc-only C program and returns its text.
 (def- extract! ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join dir "cast.c"))
+  (let* ((ptx-dir (ch/emit-ptx-overlays! dir (list "cuda-cast")))
+         (_e (check "emit cuda-cast PTX overlay" (not (null ptx-dir))))
+         (src (sh/path-join dir "cast.c"))
          (bin (sh/path-join dir "cast"))
          (_w (sh/write-atomic src (cat "#define RT_CUDA_CAST_PTX_ONLY 1\n#include <stdio.h>\n#include \"rt_cuda_cast.h\"\n"
                                        "int main(void) { fputs(RT_CUDA_CAST_PTX, stdout); return 0; }\n")
                               384))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin) ""))
+         (b (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror")
+                                         (append (ch/ptx-overlay-cppflags (or ptx-dir "")) (list "-Iext/ml" src "-o" bin))) ""))
          (_b (check (cat "compile CAST PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) "")))
     (check "run CAST PTX extractor" (fx= 0 (at r 0)))
@@ -87,7 +91,7 @@
 ;; The CAST PTX: 6 entries, 128-bit loads and stores, integer bf16 rounding (no canonical-NaN cvt to bf16).
 (def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cc (sh/which "cc"))
-         (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (pp (sh/getenv-or "ALIEN_ML_PTXAS" (sh/getenv-or "PTXAS" "/usr/local/cuda-12.8/bin/ptxas")))
          (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
     (if (or (null cc) (null ptxas))
       (print "[SKIP] CR9 ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
@@ -95,7 +99,7 @@
              (path (sh/path-join dir "cast.ptx")))
         (check "CAST PTX has 6 entries" (fx= 6 (count-sub txt ".visible .entry" 0 0)))
         (check "CAST PTX uses 128-bit loads and stores"
-               (and (fx= (count-sub txt "ld.global.nc.v4.b32" 0 0) 8) (fx= (count-sub txt "st.global.v4.b32" 0 0) 8)))
+               (and (fx= (count-sub txt "ld.global.nc.v4." 0 0) 8) (fx= (count-sub txt "st.global.v4." 0 0) 8)))
         (check "f32 -> bf16 rounds with integer RNE (no canonical-NaN cvt.rn.bf16)" (not (s/contains txt "cvt.rn.bf16")))
         (check "write PTX" (sh/write-atomic path txt 384))
         (ptxas-arch! ptxas path dir "sm_80" nil)

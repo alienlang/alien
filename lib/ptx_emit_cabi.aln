@@ -22,10 +22,10 @@
           c-lit c-var c-coord c-unop c-binop c-fma c-bf16x2-fma c-mad c-mul-wide
           c-cast c-cvt-round c-bitcast c-select c-cmp c-cmp-u c-math
           c-pack-bf16x2 c-pack-f16x2 c-bf16-to-f32 c-f32-to-bf16 c-f16-to-f32 c-f32-to-f16
-          c-pack-e4m3x2 c-e4m3x2-to-f16x2 c-pack-e5m2x2 c-e5m2x2-to-f16x2 c-pack-b32-u16 c-tf32-rna c-prmt c-dp4a c-popc c-clz
+          c-pack-e4m3x2 c-e4m3x2-to-f16x2 c-pack-e5m2x2 c-e5m2x2-to-f16x2 c-pack-b32-u16 c-tf32-rna c-prmt c-dp4a c-popc c-clz c-brev
           c-math-f64 c-e2m1-lane c-testp-finite c-elect-one c-globaltimer c-mapa-cluster c-cvta-shared
           c-ld c-param-ld c-param-ld-dyn c-param-addr c-smem-base c-ra-get
-          c-shfl c-vote c-match-any c-redux
+          c-shfl c-vote c-match-any c-redux c-bar-red-and c-bar-red-popc
           c-let c-set c-st c-ldv c-stv c-pred-ld c-pred-st c-pred-ldv c-pred-stv
           c-cp-async c-cp-async-l2 c-cp-commit c-cp-wait c-cp-wait-all
           c-ldmatrix c-mma c-mma-sp c-mma-3x-tf32 c-red c-red-scoped c-red-v4 c-atom c-atom-cas c-sync c-bar-sync-n c-sync-bar c-sync-warp c-bar-red-or
@@ -126,7 +126,7 @@
   (def c-lit ((ty sym) (val any)) -> (list any) (list 'c-lit ty val))
   ;; Typed variable reference expression.
   (def c-var ((ty sym) (name str)) -> (list any) (list 'c-var ty name))
-  ;; SIMT thread/block/grid coordinate expression (returns u32 or i32).
+  ;; SIMT thread/block/grid coordinate expression (returns u32).
   (def c-coord ((which sym)) -> (list any) (list 'c-coord 'u32 which))
   ;; Typed unary op expression (neg, abs, not, bit-not).
   (def c-unop ((ty sym) (op sym) (a any)) -> (list any) (list 'c-unop ty op a))
@@ -187,11 +187,13 @@
   (def c-popc ((a any)) -> (list any) (list 'c-popc 'u32 a))
   ;; Count leading zeros clz.b32 a returning u32.
   (def c-clz ((a any)) -> (list any) (list 'c-clz 'u32 a))
+  ;; Bit-reverse brev.b32 a (32-bit int/bit operand) returning u32.
+  (def c-brev ((a any)) -> (list any) (list 'c-brev 'u32 a))
   ;; IEEE f64 single-instruction math op (sqrt-rn, rcp-rn).
   (def c-math-f64 ((op sym) (a any)) -> (list any) (list 'c-math-f64 'f64 op a))
   ;; Pure software FP4 E2M1 nibble decode (lane in 0..7) from packed u32 to f32.
   (def c-e2m1-lane ((packed-e any) (lane i64)) -> (list any) (list 'c-e2m1-lane 'f32 packed-e lane))
-  ;; Tests whether an f32 value is finite via testp.finite.f32 returning bool.
+  ;; Tests whether an f32 or f64 value is finite via testp.finite.f32 / testp.finite.f64 returning bool.
   (def c-testp-finite ((x-e any)) -> (list any) (list 'c-testp-finite 'bool x-e))
   ;; Elects one active thread in the warp via elect.sync returning bool (sm_90+).
   (def c-elect-one () -> (list any) (list 'c-elect-one 'bool))
@@ -222,6 +224,10 @@
   (def c-match-any ((val-e any) (mask-e any)) -> (list any) (list 'c-match-any 'u32 val-e mask-e))
   ;; Warp redux.sync expression (op in add, min, max, and, or, xor).
   (def c-redux ((ty sym) (op sym) (val-e any) (mask-e any)) -> (list any) (list 'c-redux ty op val-e mask-e))
+  ;; CTA barrier AND reduction bar.red.and.pred returning bool.
+  (def c-bar-red-and ((bar-id i64) (pred-e any)) -> (list any) (list 'c-bar-red 'bool 'and bar-id pred-e))
+  ;; CTA barrier population-count reduction bar.red.popc.u32 returning u32.
+  (def c-bar-red-popc ((bar-id i64) (pred-e any)) -> (list any) (list 'c-bar-red 'u32 'popc bar-id pred-e))
 
   ;; ---------------------------------------------------------------------------
   ;; Structured GIR statement constructors
@@ -547,15 +553,9 @@
       ((equal dst src) st)
       ((eq ty 'bool) (emit-ln st (cat "or.pred " dst ", " src ", " src ";")))
       (t (emit-ln st (cat "mov." (mov-ty ty) " " dst ", " src ";")))))
-  ;; Returns the PTX load space modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
-  (def- ld-space-str ((space sym)) -> str (s100/ld-space-str space))
-  ;; Returns the PTX store space modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
-  (def- st-space-str ((space sym)) -> str (s100/st-space-str space))
-  ;; Returns the PTX atomic space/scope modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
-  (def- atom-space-str ((space sym)) -> str (s100/atom-space-str space))
-  ;; ---------------------------------------------------------------------------
-  ;; Expression code generation
-  ;; ---------------------------------------------------------------------------
+
+  ;; --- Expression code generation ---------------------------------------------
+
   ;; Emits a list of expressions into registers, returning (ok (regs . st2)).
   (def- emit-exprs ((st CabiState) (es (list any)) (acc (list str))) -> (pair sym any)
     (if (null es)
@@ -697,14 +697,13 @@
          (let ((which (nth 2 e)))
            (cond
              ((eq which 'warp-id) (emit-warp-id st))
-             ((eq which 'dynamic-smem-size)
-              (let ((d (alloc-treg st 'ru)))
-                (ok (cons (car d) (emit-ln (cdr d) (cat "mov.u32 " (car d) ", %dynamic_smem_size;"))))))
-             ((eq which 'cluster-ctarank)
-              (if (not (s100/sm90-target-p (cabistate-target st)))
-                (err "%cluster_ctarank requires sm_90+ target")
-                (let ((d (alloc-treg st 'ru)))
-                  (ok (cons (car d) (emit-ln (cdr d) (cat "mov.u32 " (car d) ", %cluster_ctarank;")))))))
+             ((mem-sym-p which '(dynamic-smem-size lanemask-lt cluster-ctarank))
+              (let ((d (alloc-treg st 'ru))
+                    (sr (tbl-get which '((dynamic-smem-size . "%dynamic_smem_size") (lanemask-lt . "%lanemask_lt")
+                                         (cluster-ctarank . "%cluster_ctarank")) "")))
+                (if (and (eq which 'cluster-ctarank) (not (s100/sm90-target-p (cabistate-target st))))
+                  (err "%cluster_ctarank requires sm_90+ target")
+                  (ok (cons (car d) (emit-ln (cdr d) (cat "mov.u32 " (car d) ", " sr ";")))))))
              (t
               (let ((sr (sm80/coord-sreg which)) (d (alloc-treg st 'ru)))
                 (if (fx= (len sr) 0)
@@ -909,6 +908,16 @@
                   (op (if (eq tag 'c-popc) "popc.b32 " "clz.b32 ")))
              (ok (cons (car d) (emit-lns (cdr d) (list (cat "mov.b32 " (car rb) ", " (car ra) ";")
                                                        (cat op (car d) ", " (car rb) ";"))))))))
+        ((eq tag 'c-brev)
+         (if (not (ty-int32-p (resolved-expr-ty st (nth 2 e))))
+           (err (cat "c-brev requires 32-bit int/bit operand, got: " (str (resolved-expr-ty st (nth 2 e)))))
+           (with-ok ((ra (emit-expr st (nth 2 e))))
+             (let* ((rb (alloc-treg (cdr ra) 'rb)) (db (alloc-treg (cdr rb) 'rb)) (d (alloc-treg (cdr db) 'ru)))
+               (ok (cons (car d)
+                         (emit-lns (cdr d)
+                                   (list (cat "mov.b32 " (car rb) ", " (car ra) ";")
+                                         (cat "brev.b32 " (car db) ", " (car rb) ";")
+                                         (cat "mov.b32 " (car d) ", " (car db) ";")))))))))
         ((eq tag 'c-math-f64)
          (with-ok ((ra (emit-expr st (nth 3 e))))
            (let* ((op (nth 2 e))
@@ -920,9 +929,12 @@
         ((eq tag 'c-e2m1-lane)
          (with-ok ((rp (emit-expr st (nth 2 e)))) (emit-e2m1-lane (cdr rp) (car rp) (nth 3 e))))
         ((eq tag 'c-testp-finite)
-         (with-ok ((rx (emit-expr st (nth 2 e))))
-           (let ((d (alloc-treg (cdr rx) 'p)))
-             (ok (cons (car d) (emit-ln (cdr d) (cat "testp.finite.f32 " (car d) ", " (car rx) ";")))))))
+         (let* ((xe (nth 2 e)) (rty (resolved-expr-ty st xe)))
+           (if (not (mem-sym-p rty '(f32 f64)))
+             (err (cat "c-testp-finite requires f32 or f64 operand, got: " (str rty)))
+             (with-ok ((rx (emit-expr st xe)))
+               (let ((d (alloc-treg (cdr rx) 'p)))
+                 (ok (cons (car d) (emit-ln (cdr d) (cat "testp.finite." (str rty) " " (car d) ", " (car rx) ";")))))))))
         ((eq tag 'c-elect-one)
          (if (not (and (s100/sm90-target-p (cabistate-target st)) (s100/ptx-ver-ge-p (cabistate-ver st) 8 0)))
            (err "elect.sync requires sm_90+ target and PTX >= 8.0")
@@ -1055,6 +1067,14 @@
          (let ((d (alloc-treg (cdr rm) (ty-cls ty))))
            (with-ok ((lns (sm80/emit-redux-sync-line (nth 2 e) ty (car d) (car rv) (car rm))))
              (ok (cons (car d) (emit-lns (cdr d) lns)))))))
+      ((eq tag 'c-bar-red)
+       (let ((op (nth 2 e)) (bid (nth 3 e)) (pe (nth 4 e)))
+         (if (not (eq (resolved-expr-ty st pe) 'bool))
+           (err (cat "c-bar-red requires bool predicate operand, got: " (str (resolved-expr-ty st pe))))
+           (with-ok ((rp (emit-expr st pe)))
+             (let ((d (alloc-treg (cdr rp) (if (eq op 'popc) 'ru 'p))))
+               (with-ok ((ln (s100/fmt-bar-red-line op (car d) bid (car rp))))
+                 (ok (cons (car d) (emit-ln (cdr d) ln)))))))))
       (t (err (cat "unsupported expr tag: " (str tag))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1151,7 +1171,7 @@
                                               (cat "%ra_" (sm80/ptx-ident nm) "_" (str idx))
                                               (car rv)))))))))
         ((eq tag 'c-st)
-         (let ((sp (st-space-str (nth 1 s))) (sty (nth 2 s)) (ve (nth 4 s)))
+         (let ((sp (s100/st-space-str (nth 1 s))) (sty (nth 2 s)) (ve (nth 4 s)))
            (cond
              ((fx= (len sp) 0) (err (cat "illegal store space: " (str (nth 1 s)))))
              ((eq sty 'bool) (err "cannot store pred register directly; cast to u8"))
@@ -1170,7 +1190,7 @@
                  (ok (reset-temps (emit-ln (cdr ra) (cat "ld." sp ".v" (str w) "." (mem-ty ty)
                                                          " {" (string-join drs ", ") "}, [" (car ra) "];")))))))))
         ((eq tag 'c-stv)
-         (let ((sk (nth 1 s)) (sp (st-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)) (vs (nth 5 s)))
+         (let ((sk (nth 1 s)) (sp (s100/st-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)) (vs (nth 5 s)))
            (if (or (fx= (len sp) 0) (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) nil)) (not (fx= (length vs) w)))
              (err "illegal vector store space, type, or width")
              (with-ok ((ra (emit-expr st (nth 4 s))) (rvs (emit-exprs (cdr ra) vs nil)))
@@ -1188,7 +1208,7 @@
                       (s2 (emit-ln s1 (cat "@!" (car rp) " mov." (mov-ty ty) " " dst ", " (car rd) ";"))))
                  (ok (reset-temps s2)))))))
         ((eq tag 'c-pred-st)
-         (let ((sp (st-space-str (nth 2 s))) (ty (nth 3 s)))
+         (let ((sp (s100/st-space-str (nth 2 s))) (ty (nth 3 s)))
            (if (fx= (len sp) 0)
              (err (cat "illegal predicated store space: " (str (nth 2 s))))
              (with-ok ((rp (emit-expr st (nth 1 s))) (ra (emit-expr (cdr rp) (nth 4 s))) (rv (emit-expr (cdr ra) (nth 5 s))))
@@ -1204,7 +1224,7 @@
                         (s2 (emit-pred-zeros s1 (car rp) ty drs)))
                    (ok (reset-temps s2))))))))
         ((eq tag 'c-pred-stv)
-         (let ((sk (nth 2 s)) (sp (st-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)) (vs (nth 6 s)))
+         (let ((sk (nth 2 s)) (sp (s100/st-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)) (vs (nth 6 s)))
            (if (or (fx= (len sp) 0) (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) nil)) (not (fx= (length vs) w)))
              (err "illegal predicated vector store space, type, or width")
              (with-ok ((rp (emit-expr st (nth 1 s)))
@@ -1221,7 +1241,7 @@
 
   ;; Emits validated c-atom statement into optional destination var or fresh temp register.
   (def- emit-atom-stmt ((st CabiState) (s any)) -> (pair sym any)
-    (let ((dname (nth 1 s)) (sp (atom-space-str (nth 2 s))) (op (nth 3 s)) (ty (nth 4 s)))
+    (let ((dname (nth 1 s)) (sp (s100/atom-space-str (nth 2 s))) (op (nth 3 s)) (ty (nth 4 s)))
       (cond
         ((fx= (len sp) 0) (err (cat "illegal atomic space: " (str (nth 2 s)))))
         ((not (atom-op-ok-p op ty t))
@@ -1241,7 +1261,7 @@
 
   ;; Emits validated 32/64-bit atomic compare-and-swap into optional destination var or temp register.
   (def- emit-atom-cas-stmt ((st CabiState) (s any)) -> (pair sym any)
-    (let* ((dname (nth 1 s)) (sp (atom-space-str (nth 2 s))) (ty (nth 3 s))
+    (let* ((dname (nth 1 s)) (sp (s100/atom-space-str (nth 2 s))) (ty (nth 3 s))
            (dty (cond ((and (stringp dname) (fx= (len dname) 0)) ty)
                       ((pairp dname) (let ((ri (map-get-or (cabistate-reg-arrays st) (car dname) nil))) (if (null ri) nil (car ri))))
                       (t (let ((vi (map-get-or (cabistate-vars st) dname nil))) (if (null vi) nil (car vi)))))))
