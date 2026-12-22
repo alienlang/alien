@@ -260,7 +260,7 @@ static void v21_encode_manifest_entry(u8 *sb, u32 idx, const struct v21_blk_ref 
 /* 4-step non-circular CoW commit of candidate state S + any newly introduced blobs through KeystoreCap.
  * Unreachable old blobs and old checkpoint blocks are omitted from the new AOSKSB01 manifest and reclaimed on COMMIT.
  * Returns CAP_ERR_OK, CAP_ERR_QUOTA/CAP_ERR_STATE (clean, nothing issued), or CAP_ERR_DEV_FAULT (halted). */
-static u16 v21_publish_state(u32 n_new, const u8 *const new_cids[2], const u8 *const new_data[2],
+u16 v21_publish_state(u32 n_new, const u8 *const new_cids[2], const u8 *const new_data[2],
                              const u32 new_lens[2]) {
     u32 n_reach = 0;
     if (!cmp_collect(&n_reach)) return CAP_ERR_QUOTA;
@@ -584,7 +584,7 @@ static int v21_ensure_seed_objects(int recovering) {
 }
 
 /* Receives the reusable REGION3-scoped KeystoreCap minted by init (dom = 2) before mount and SYS_SVC_READY. */
-static void v21_wait_attach_keystore(void) {
+void v21_wait_attach_keystore(void) {
     for (;;) {
         u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
         i64 msg = cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
@@ -747,7 +747,7 @@ static int v21_replay_manifest_blocks(u32 n_live, const u32 dir_bseq[V21_MAX_LIV
 
 /* Mounts V2.1 encrypted Region 3: downgrade check, RECONCILE, GENESIS/gen-1 recovery or AOSKSB01+block replay,
  * idempotent seeding, signed AOSP1/AOSBS1 policy verification and Space-3 index rebuild. */
-static int v21_mount_region3(int recovering) {
+int v21_mount_region3(int recovering) {
     /* Use heap G_FRAME (16 KiB) for blocks 0..2 to keep cap_files.elf BSS compact. */
     u8 *blk0 = G_FRAME, *blk1 = G_FRAME + 4096, *blk2 = G_FRAME + 8192;
     if (!blk_read_4k(0u, blk0) || !blk_read_4k(1u, blk1) || !blk_read_4k(2u, blk2)) return 0;

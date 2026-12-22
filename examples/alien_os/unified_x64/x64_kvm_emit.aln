@@ -1,0 +1,139 @@
+;;; examples/alien_os/unified_x64/x64_kvm_emit.aln -- Pure-Alien EM_X86_64 host object emitter
+;;; for x64_kvm_shims.o (kvm_unified host sync/atomic/signal/thread/entry shims and BSS state;
+;;; PIE-safe RIP-relative + PLT32 calls; 0 SIMD/x87).
+
+(module x64_kvm_emit
+  (import x64_asm_lib :as a)
+  (export emit-kvm-shims-obj)
+
+  ;; External symbols for x64_kvm_shims.o (eb = 12: 0=null, 1=.text, 2=.rodata, 3=.bss,
+  ;; 4..11=8 global functions: ku_open, ku_ioctl, ku_init_sig, ku_set_imex, ku_u16_atomic,
+  ;; ku_sync_op, ku_sync_ptr, main).
+  ;; +0=open +1=ioctl +2=sigaction +3=pthread_mutex_lock +4=pthread_mutex_unlock
+  ;; +5=write +6=alien_lib_init +7=alien_lib_thread_detach +8=alien_lib_shutdown
+  ;; +9=ku_aln_main +10=ku_aln_thr_entry
+  (def- kvm-exts () -> (list (pair str bool))
+    (list (cons "open" nil) (cons "ioctl" nil) (cons "sigaction" nil)
+          (cons "pthread_mutex_lock" nil) (cons "pthread_mutex_unlock" nil)
+          (cons "write" nil) (cons "alien_lib_init" nil)
+          (cons "alien_lib_thread_detach" nil) (cons "alien_lib_shutdown" nil)
+          (cons "ku_aln_main" nil) (cons "ku_aln_thr_entry" nil)))
+
+  ;; Emit local on_kick (@ .text+0, 1 B) and ku_thr_entry (@ .text+1), plus global shims.
+  ;; .bss layout (1008 B, zero-initialized; matches _Static_asserts in kvm_unified.c):
+  ;;   +0:   g_att (160 B)        +160: g_mem (8 B)           +168: g_vth[4] (32 B)
+  ;;   +200: g_wth[3] (24 B)      +224: g_start (32 B)        +256: g_mtx[8] (320 B)
+  ;;   +576: g_blk_cond (48 B)    +624: g_drain_cond[4] (192) +816: g_atms[15] (60 B)
+  ;;   +880: g_kick_mask (128 B)
+  (def- kvm-fns ((eb i64)) -> (list any)
+    (list
+      ;; on_kick(int sig) at .text+0 (1 B)
+      (a/lbl "on_kick")
+      (a/x-ret)
+
+      ;; ku_thr_entry(void *arg) at .text+1
+      (a/lbl "ku_thr_entry")
+      (a/x-sub-ri (a/RSP) 8)
+      (a/x-call-sym (fx+ eb 10))
+      (a/x-call-sym (fx+ eb 7))
+      (a/x-mov32-rr (a/RAX) (a/RAX)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "kte_ok")
+      (a/x-mov-imm (a/RDI) 2) (a/x-lea-rip (a/RSI) 2 0) (a/x-mov-imm (a/RDX) 44)
+      (a/x-call-sym (fx+ eb 5))
+      (a/lbl "kte_ok")
+      (a/x-zero (a/RAX)) (a/x-add-ri (a/RSP) 8) (a/x-ret)
+
+      ;; ku_open(const char *p, int fl, unsigned mode) -> open(p, fl, mode)
+      (a/lbl "ku_open")
+      (a/x-zero (a/RAX)) (a/x-jmp-sym eb)
+
+      ;; ku_ioctl(int fd, unsigned long req, unsigned long arg) -> ioctl(fd, req, arg)
+      (a/lbl "ku_ioctl")
+      (a/x-zero (a/RAX)) (a/x-jmp-sym (fx+ eb 1))
+
+      ;; ku_init_sig() -> sigaction(SIGUSR1=10, &(struct sigaction){.sa_handler=on_kick}, NULL)
+      (a/lbl "ku_init_sig")
+      (a/x-sub-ri (a/RSP) 168)
+      (a/x-mov-rr (a/RDI) (a/RSP)) (a/x-zero (a/RAX)) (a/x-mov-imm (a/RCX) 19) (a/x-rep-stosq)
+      (a/x-lea-rip (a/RAX) 1 0) (a/x-st64 (a/RSP) 0 (a/RAX))
+      (a/x-mov-imm (a/RDI) 10) (a/x-mov-rr (a/RSI) (a/RSP)) (a/x-zero (a/RDX))
+      (a/x-call-sym (fx+ eb 2))
+      (a/x-add-ri (a/RSP) 168) (a/x-ret)
+
+      ;; ku_set_imex(void *run) -> atomic release store 1 to run->immediate_exit (+1)
+      (a/lbl "ku_set_imex")
+      (a/x-mov-imm (a/RAX) 1) (a/x-st8 (a/RDI) 1 (a/RAX)) (a/x-ret)
+
+      ;; ku_u16_atomic(void *p, int store, uint32_t v) -> uint32_t
+      (a/lbl "ku_u16_atomic")
+      (a/x-mov32-rr (a/RSI) (a/RSI)) (a/x-test-rr (a/RSI) (a/RSI)) (a/x-jne "ku16_st")
+      (a/x-ld16 (a/RAX) (a/RDI) 0) (a/x-ret)
+      (a/lbl "ku16_st")
+      (a/x-st16 (a/RDI) 0 (a/RDX)) (a/x-zero (a/RAX)) (a/x-ret)
+
+      ;; ku_sync_op(int op, int idx, uint32_t val) -> uint32_t
+      (a/lbl "ku_sync_op")
+      (a/x-movsx-32-64 (a/RSI) (a/RSI))
+      (a/x-mov32-rr (a/RDI) (a/RDI))
+      (a/x-test-rr (a/RDI) (a/RDI)) (a/x-jne "kso_1")
+      (a/x-imul-rri (a/RSI) (a/RSI) 40) (a/x-lea-rip (a/RDI) 3 256) (a/x-add-rr (a/RDI) (a/RSI))
+      (a/x-jmp-sym (fx+ eb 3))
+      (a/lbl "kso_1") (a/x-cmp-ri (a/RDI) 1) (a/x-jne "kso_2")
+      (a/x-imul-rri (a/RSI) (a/RSI) 40) (a/x-lea-rip (a/RDI) 3 256) (a/x-add-rr (a/RDI) (a/RSI))
+      (a/x-jmp-sym (fx+ eb 4))
+      (a/lbl "kso_2") (a/x-cmp-ri (a/RDI) 2) (a/x-jne "kso_3")
+      (a/x-lea-rip (a/RCX) 3 816) (a/x-ld32-idx (a/RAX) (a/RCX) (a/RSI) 4 0) (a/x-ret)
+      (a/lbl "kso_3") (a/x-cmp-ri (a/RDI) 3) (a/x-jne "kso_4")
+      (a/x-lea-rip (a/RCX) 3 816) (a/x-lea-idx (a/RCX) (a/RCX) (a/RSI) 4 0)
+      (a/x-st32 (a/RCX) 0 (a/RDX)) (a/x-zero (a/RAX)) (a/x-ret)
+      (a/lbl "kso_4") (a/x-cmp-ri (a/RDI) 4) (a/x-jne "kso_z")
+      (a/x-lea-rip (a/RCX) 3 816) (a/x-lea-idx (a/RCX) (a/RCX) (a/RSI) 4 0)
+      (a/x-mov32-rr (a/RAX) (a/RDX)) (a/x-lock-xchg32 (a/RCX) 0 (a/RAX)) (a/x-ret)
+      (a/lbl "kso_z") (a/x-zero (a/RAX)) (a/x-ret)
+
+      ;; ku_sync_ptr(int kind, int idx) -> void *
+      (a/lbl "ku_sync_ptr")
+      (a/x-movsx-32-64 (a/RSI) (a/RSI))
+      (a/x-mov32-rr (a/RDI) (a/RDI))
+      (a/x-test-rr (a/RDI) (a/RDI)) (a/x-jne "ksp_1")
+      (a/x-imul-rri (a/RAX) (a/RSI) 40) (a/x-lea-rip (a/RCX) 3 256) (a/x-add-rr (a/RAX) (a/RCX)) (a/x-ret)
+      (a/lbl "ksp_1") (a/x-cmp-ri (a/RDI) 1) (a/x-jne "ksp_2")
+      (a/x-imul-rri (a/RAX) (a/RSI) 48) (a/x-lea-rip (a/RCX) 3 624) (a/x-add-rr (a/RAX) (a/RCX)) (a/x-ret)
+      (a/lbl "ksp_2") (a/x-cmp-ri (a/RDI) 2) (a/x-jne "ksp_3") (a/x-lea-rip (a/RAX) 3 576) (a/x-ret)
+      (a/lbl "ksp_3") (a/x-cmp-ri (a/RDI) 3) (a/x-jne "ksp_4") (a/x-lea-rip (a/RAX) 3 224) (a/x-ret)
+      (a/lbl "ksp_4") (a/x-cmp-ri (a/RDI) 4) (a/x-jne "ksp_5")
+      (a/x-lea-rip (a/RCX) 3 168) (a/x-lea-idx (a/RAX) (a/RCX) (a/RSI) 8 0) (a/x-ret)
+      (a/lbl "ksp_5") (a/x-cmp-ri (a/RDI) 5) (a/x-jne "ksp_6")
+      (a/x-lea-rip (a/RCX) 3 200) (a/x-lea-idx (a/RAX) (a/RCX) (a/RSI) 8 0) (a/x-ret)
+      (a/lbl "ksp_6") (a/x-cmp-ri (a/RDI) 6) (a/x-jne "ksp_7") (a/x-lea-rip (a/RAX) 1 1) (a/x-ret)
+      (a/lbl "ksp_7") (a/x-cmp-ri (a/RDI) 7) (a/x-jne "ksp_8") (a/x-lea-rip (a/RAX) 3 0) (a/x-ret)
+      (a/lbl "ksp_8") (a/x-cmp-ri (a/RDI) 8) (a/x-jne "ksp_9") (a/x-lea-rip (a/RAX) 3 160) (a/x-ret)
+      (a/lbl "ksp_9") (a/x-lea-rip (a/RAX) 3 880) (a/x-ret)
+
+      ;; main(int argc, char **argv) -> int
+      (a/lbl "main")
+      (a/x-push (a/RBX)) (a/x-push (a/R12)) (a/x-sub-ri (a/RSP) 8)
+      (a/x-mov32-rr (a/RBX) (a/RDI)) (a/x-mov-rr (a/R12) (a/RSI))
+      (a/x-call-sym (fx+ eb 6))
+      (a/x-mov32-rr (a/RAX) (a/RAX)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "mn_ok")
+      (a/x-mov-imm (a/RAX) 1) (a/x-jmp "mn_ret")
+      (a/lbl "mn_ok")
+      (a/x-mov32-rr (a/RDI) (a/RBX)) (a/x-mov-rr (a/RSI) (a/R12))
+      (a/x-call-sym (fx+ eb 9)) (a/x-mov32-rr (a/RBX) (a/RAX))
+      (a/x-call-sym (fx+ eb 8)) (a/x-mov32-rr (a/RAX) (a/RBX))
+      (a/lbl "mn_ret")
+      (a/x-add-ri (a/RSP) 8) (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)
+      (a/lbl "_end")))
+
+  ;; Emit x64_kvm_shims.o exporting host KVM VMM sync/atomic/signal/entry shims and BSS state.
+  (def emit-kvm-shims-obj ((out-path str)) -> bool !fs
+    (let* ((eb 12)
+           (lk (a/asm-link (kvm-fns eb)))
+           (lbls (at lk 2))
+           (fnames (list "ku_open" "ku_ioctl" "ku_init_sig" "ku_set_imex" "ku_u16_atomic"
+                         "ku_sync_op" "ku_sync_ptr" "main" "_end"))
+           (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 1 0 0)
+                               (vec "" 0 3 2 0 0) (vec "" 0 3 3 0 0))
+                         (a/fn-syms-from-lbls fnames lbls nil)
+                         (a/build-ext-syms (kvm-exts) nil)))
+           (ro (cat "kvm_unified: alien_lib_thread_detach failed\n" (bytes-byte 0))))
+      (a/write-elf-obj out-path (str (at lk 0)) ro 1008 (str (at lk 1)) syms 4))))

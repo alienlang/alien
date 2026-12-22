@@ -1,7 +1,7 @@
-/* AlienOS unified x86-64 kernel: VirtIO-MMIO v2 block, network, GPU and input state and ABI locks.
+/* AlienOS unified x86-64 kernel: VirtIO-MMIO v2 block, network, GPU and input ABI locks.
  * MMIO sequences, IOAPIC pin gating, virtqueue dataplanes, reset, wait loops, GPU/Input and
- * lifecycle FSMs live in MIR-verified Typed Alien-S leaves (kernel_emit.aln +
- * capstone_kcore{,2,3,4,5,6,7}_leaves.aln) driven by Pure-Alien x64_kdev_emit.aln. */
+ * lifecycle FSMs, plus kdev_kd and locks live in MIR-verified Typed Alien-S leaves and
+ * Pure-Alien x64_kdev_emit.aln. */
 #include "capstone_ipc.h"
 #include "kernel.h"
 
@@ -29,20 +29,17 @@ struct kdev_priv {
   struct inp_mev inp_st;
   struct cap_inp_event inp_ring[32];
 };
-_Static_assert(sizeof(struct kdev_priv) == 1464 && offsetof(struct kdev_priv, lines) == 280 &&
+_Static_assert(sizeof(struct kdev_priv) == 1464 && offsetof(struct kdev_priv, ks) == 0 &&
+                   offsetof(struct kdev_state, inp_waiter_slot) == 160 &&
+                   offsetof(struct kdev_priv, lines) == 280 && sizeof(struct irqline) == 24 &&
+                   offsetof(struct irqline, owner) == 8 &&
                    offsetof(struct kdev_priv, inp_st) == 376 &&
                    offsetof(struct kdev_priv, inp_ring) == 440 &&
                    offsetof(struct kdev_state, dma_quarantined) == 96 &&
                    offsetof(struct kdev_state, blk_saw_needs_reset) == 100 &&
                    offsetof(struct kdev_state, blk_saw_cfg_irq) == 104 &&
-                   G_DMA_BLKQ == 33554432ull && G_DMA_NETRX == 36978688ull,
-               "kdev_priv/DMA ABI mismatch with capstone_kcore{4,5,7}_leaves.aln");
-
-_Alignas(8) struct kdev_priv kdev_kd = {
-    .ks = {.inp_waiter_slot = -1},
-    .lines = {{GSI_BLK, VEC_BLK, -1, 0, 0},
-              {GSI_NET, VEC_NET, -1, 1, 0},
-              {GSI_GPU, VEC_GPU, -1, 0, 0},
-              {GSI_INP, VEC_INP, -1, 0, 0}},
-};
-volatile u32 kdev_dev_lock, kdev_io_lock, kdev_inp_lock;
+                   G_DMA_BLKQ == 33554432ull && G_DMA_NETRX == 36978688ull && GSI_BLK == 16 &&
+                   GSI_NET == 17 && GSI_GPU == 18 && GSI_INP == 19 && VEC_BLK == 80 &&
+                   VEC_NET == 81 && VEC_GPU == 82 && VEC_INP == 83 &&
+                   sizeof(struct cap_inp_event) == 32,
+               "kdev_priv/DMA/IRQ/input ABI mismatch with x64_kdev_emit.aln & leaves");

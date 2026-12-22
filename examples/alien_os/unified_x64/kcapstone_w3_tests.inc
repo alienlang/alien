@@ -1554,7 +1554,7 @@ static _Noreturn void w3_bench_b4_ring3(void) {
     poweroff(0);
 }
 
-static _Noreturn void capstone_run_w3_test(u64 mode) {
+_Noreturn void capstone_run_w3_test(u64 mode) {
     if (mode == 154) w3_test_neg5c_net();
     if (mode == 161) w3_test_neg6_ssrf();
     if (mode == 162) w3_test_neg6_cls2();
