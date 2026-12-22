@@ -1,0 +1,1799 @@
+;;; lib/stack_depth_x64.aln -- Pure fail-closed ELF64 ET_REL EM_X86_64 loader and allowlist x86-64 decoder.
+;;; Zero external dependencies; designed for `--caps none --strict-types`.
+;;; Inverted conservative defaults: every instruction defaults to `wmask = 0xffff`, `writes-mem = true`
+;;; (when touching memory or implicit stack/mem), `writes-flags = true`, and `exact-store = false`,
+;;; narrowing ONLY on explicitly verified allowlist instructions with proven semantics.
+
+(module stack_depth_x64
+  (export
+    ObjReloc make-objreloc objreloc-off objreloc-width objreloc-rtype objreloc-sym-name
+    objreloc-sym-shndx objreloc-sym-val objreloc-sym-bind objreloc-sym-type objreloc-addend
+    ObjFunc make-objfunc objfunc-id objfunc-sec-idx objfunc-name objfunc-aliases
+    objfunc-start objfunc-end objfunc-is-global objfunc-is-weak
+    ExecSec make-execsec execsec-sec-idx execsec-name execsec-bytes execsec-relocs execsec-reloc-list
+    ObjImage make-objimage objimage-exec-secs objimage-sec-map objimage-funcs
+    objimage-start-to-fn objimage-name-to-fn objimage-dup-names
+    X64Insn make-x64insn x64insn-off x64insn-len x64insn-cf x64insn-cc x64insn-rel-disp
+    x64insn-sk x64insn-imm x64insn-reg x64insn-reg2 x64insn-base x64insn-disp x64insn-mem-ix
+    x64insn-mem-sz x64insn-seg-pfx x64insn-slim-src x64insn-wmask x64insn-writes-mem
+    x64insn-exact-store x64insn-writes-flags x64insn-reads-sp-bp x64insn-rel-off x64insn-rel-len
+    x64insn-rel-forbid x64insn-rmask x64insn-non-gpr-wr x64insn-mem-xfer
+    CF-FALL CF-JMP CF-JCC CF-CALL CF-RET CF-TRAP CF-ICALL CF-IJMP CF-SYSCALL
+    SK-NONE SK-RSP-DELTA SK-RSP-ALIGN SK-PUSH-REG SK-POP-REG SK-MOV-RBP-RSP SK-MOV-RSP-RBP
+    SK-LEAVE SK-ENTER SK-SAVE-RSP SK-SPILL-REG SK-RELOAD-REG SK-RESTORE-RSP-REG SK-RSP-DYN
+    SK-LOAD-SLIM SK-CMP-SLIM-RSP SK-CMP-RSP-REG SK-CMP-REG-RSP SK-CMP-REG-REG SK-TEST-SELF
+    SK-ADD-IMM-REG SK-SUB-IMM-REG SK-LEA-RSP-OFF SK-MOV-EAX-IMM SK-RET-IMM SK-WRGSBASE SK-STORE-SLIM SK-LOAD SK-LEA64
+    parse-elf64-obj decode-x64-one decode-x64-span is-padding-span? is-unreach-pad?
+    safe-syscall? safe-syscall-nomem? build-pc-map reloc-lb adv-insn-for-rel
+    validate-fn-relocs promote-exit-syscalls
+    json-escape-safe sanitize-text join-sanitized sb-jstrs)
+
+  (import result :as res)
+  (import elf :as elf)
+  (import binfmt_wire :as w)
+
+  ;; --- Public control-flow & stack/guard semantic tag constants ---
+
+  ;; Normal fallthrough instruction.
+  (def CF-FALL () -> i64 0)
+  ;; Direct unconditional PC-relative jump.
+  (def CF-JMP () -> i64 1)
+  ;; Direct conditional PC-relative branch (cc holds Jcc condition 0..15).
+  (def CF-JCC () -> i64 2)
+  ;; Direct PC-relative call.
+  (def CF-CALL () -> i64 3)
+  ;; Near return (`c3`).
+  (def CF-RET () -> i64 4)
+  ;; Unconditional trap (`ud2` / `ud0`).
+  (def CF-TRAP () -> i64 5)
+  ;; Indirect call (`ff /2`).
+  (def CF-ICALL () -> i64 6)
+  ;; Indirect jump (`ff /4`).
+  (def CF-IJMP () -> i64 7)
+  ;; Linux x86-64 `syscall` (`0f 05`).
+  (def CF-SYSCALL () -> i64 8)
+
+  ;; No special stack/guard semantic beyond `wmask`, `writes-mem`, and `writes-flags`.
+  (def SK-NONE () -> i64 0)
+  ;; Constant `%rsp` delta in `imm` (positive = allocate/push, negative = deallocate/pop).
+  (def SK-RSP-DELTA () -> i64 1)
+  ;; `and rsp, -align` with power-of-2 `align` in `imm`.
+  (def SK-RSP-ALIGN () -> i64 2)
+  ;; `push reg` (`reg` = 0..15, delta +8).
+  (def SK-PUSH-REG () -> i64 3)
+  ;; `pop reg` (`reg` = 0..15, delta -8, `reg != 4`).
+  (def SK-POP-REG () -> i64 4)
+  ;; `mov rbp, rsp` / `lea rbp, [rsp]`.
+  (def SK-MOV-RBP-RSP () -> i64 5)
+  ;; `mov rsp, rbp` / `lea rsp, [rbp+disp]` (`disp` = signed offset).
+  (def SK-MOV-RSP-RBP () -> i64 6)
+  ;; `leave` (`mov rsp, rbp; pop rbp`).
+  (def SK-LEAVE () -> i64 7)
+  ;; `enter imm16, 0` (`imm` = frame bytes + 8).
+  (def SK-ENTER () -> i64 8)
+  ;; `mov reg, rsp` saving live `%rsp` into `reg`.
+  (def SK-SAVE-RSP () -> i64 9)
+  ;; `mov [base+disp], reg` (64-bit stack spill, `base` in {4,5}, `mem-ix == -1`, `seg-pfx == 0`).
+  (def SK-SPILL-REG () -> i64 10)
+  ;; `mov reg, [base+disp]` (64-bit stack reload, `base` in {4,5}, `mem-ix == -1`, `seg-pfx == 0`).
+  (def SK-RELOAD-REG () -> i64 11)
+  ;; `mov rsp, reg` restoring `%rsp` from tracked register `reg`.
+  (def SK-RESTORE-RSP-REG () -> i64 12)
+  ;; Unmodeled or dynamic `%rsp` modification (fail closed).
+  (def SK-RSP-DYN () -> i64 13)
+  ;; `mov %gs:0x1f8, reg` or `mov 0x1f8(%r15/%r14), reg` loading TC stack_limit (`slim-src` = 1/14/15).
+  (def SK-LOAD-SLIM () -> i64 14)
+  ;; `cmp %gs:0x1f8, %rsp` or `cmp 0x1f8(%r15/%r14), %rsp` (`rsp - slim`, `slim-src` = 1/14/15).
+  (def SK-CMP-SLIM-RSP () -> i64 15)
+  ;; `cmp reg, %rsp` (`rsp - reg`).
+  (def SK-CMP-RSP-REG () -> i64 16)
+  ;; `cmp %rsp, reg` (`reg - rsp`).
+  (def SK-CMP-REG-RSP () -> i64 17)
+  ;; `cmp reg2, reg` (64-bit general reg-reg compare computing `reg - reg2`, both != 4).
+  (def SK-CMP-REG-REG () -> i64 18)
+  ;; `test reg, reg` (64-bit self-test on `reg`, ZF iff `reg == 0`).
+  (def SK-TEST-SELF () -> i64 19)
+  ;; `add $imm, reg` (64-bit positive immediate add to non-`%rsp` `reg`, CF on unsigned wrap).
+  (def SK-ADD-IMM-REG () -> i64 20)
+  ;; `sub $imm, reg` (64-bit positive immediate subtract from non-`%rsp` `reg`).
+  (def SK-SUB-IMM-REG () -> i64 21)
+  ;; `lea -K(%rsp), reg` (`imm = K >= 0`, `reg != 4`).
+  (def SK-LEA-RSP-OFF () -> i64 22)
+  ;; `mov $imm, %eax` (`imm` = constant syscall number candidate).
+  (def SK-MOV-EAX-IMM () -> i64 23)
+  ;; `ret imm16` (non-zero stack pop on return, fail closed).
+  (def SK-RET-IMM () -> i64 24)
+  ;; `wrgsbase` (`f3 [4x] 0f ae /3`) -- modifies `%gs` base (fail closed & invalidates `%gs:0x1f8`).
+  (def SK-WRGSBASE () -> i64 25)
+  ;; Store targeting `%gs:0x1f8` or `0x1f8(%r15/%r14)` (`slim-src` = 1/14/15; invalidates guard source).
+  (def SK-STORE-SLIM () -> i64 26)
+  ;; Exact unconditional 64-bit `0x8B` `mov reg, [mem]` load (NEVER `cmovcc`/`movbe`/ALU!).
+  (def SK-LOAD () -> i64 27)
+  ;; Exact 64-bit `0x8D` `lea r64, [mem]` (`REX.W = 1`, no `0x66`, no `0x67`, excluding `%rsp` delta/rbp-setup/lea-rsp-off).
+  (def SK-LEA64 () -> i64 28)
+
+  ;; --- Public data structures ---
+
+  ;; Validated relocation record inside an executable section (preserves `sym-bind` & `sym-type`!).
+  (struct ObjReloc
+    (off i64) (width i64) (rtype i64) (sym-name str) (sym-shndx i64) (sym-val i64)
+    (sym-bind i64) (sym-type i64) (addend i64))
+
+  ;; Validated function symbol range in an executable section (exact aliases coalesced).
+  (struct ObjFunc
+    (id i64) (sec-idx i64) (name str) (aliases (list str)) (start i64) (end i64) (is-global bool) (is-weak bool))
+
+  ;; One `SHF_EXECINSTR` section together with its validated `SHT_RELA` table.
+  (struct ExecSec
+    (sec-idx i64) (name str) (bytes str) (relocs (map i64 ObjReloc)) (reloc-list (vec ObjReloc)))
+
+  ;; Validated ELF64 `ET_REL` `EM_X86_64` object image ready for CFG and stack analysis.
+  (struct ObjImage
+    (exec-secs (vec ExecSec)) (sec-map (map i64 i64)) (funcs (vec ObjFunc))
+    (start-to-fn (map str i64)) (name-to-fn (map str i64)) (dup-names (map str bool)))
+
+  ;; Decoded x86-64 instruction with conservative sound write/read/memory/flag/escape/relocation metadata.
+  (struct X64Insn
+    (off i64) (len i64) (cf i64) (cc i64) (rel-disp i64)
+    (sk i64) (imm i64) (reg i64) (reg2 i64) (base i64) (disp i64) (mem-ix i64) (mem-sz i64)
+    (seg-pfx i64) (slim-src i64) (wmask i64) (writes-mem bool) (exact-store bool) (writes-flags bool)
+    (reads-sp-bp bool) (rel-off i64) (rel-len i64) (rel-forbid bool) (rmask i64) (non-gpr-wr bool)
+    (mem-xfer bool))
+
+  ;; --- Internal helper structures ---
+
+  ;; File byte span for section/relocation overlap checking.
+  (struct Span (lo i64) (hi i64))
+
+  ;; Raw parsed ELF64 symbol entry.
+  (struct RawSym (name str) (shndx i64) (val i64) (sz i64) (bind i64) (stype i64))
+
+  ;; Parsed executable section + symtab + rela section indices.
+  (struct SecScan (exec-idxs (list i64)) (sym-idx i64) (rela-map (map i64 i64)))
+
+  ;; Parsed instruction prefix state.
+  (struct Pfx (pos i64) (has-66 bool) (has-67 bool) (has-f2 bool) (has-f3 bool) (has-lock bool)
+    (seg-pfx i64) (has-rex bool) (rx-w i64) (rx-r i64) (rx-x i64) (rx-b i64))
+
+  ;; Decoded ModRM + optional SIB + optional displacement.
+  (struct ModRm (end i64) (md i64) (rg i64) (rm i64) (base i64) (idx i64) (disp i64) (disp-off i64) (disp-len i64))
+
+  ;; --- Bit, integer & merge-sort utilities ---
+
+  ;; Bit mask with single bit `r` (0..15) set.
+  (def- gbit ((r i64)) -> i64 (if (and (fx>= r 0) (fx< r 16)) (fxshl 1 r) 0))
+
+  ;; Exact GPR bit for 8-bit register operand (`ah/ch/dh/bh` = 4..7 without REX map to `rax..rbx`, NEVER `rsp..rdi`!).
+  (def- gbit8 ((r i64) (has-rex bool)) -> i64
+    (gbit (if (and (not has-rex) (fx>= r 4) (fx<= r 7)) (fxand r 3) r)))
+
+  ;; Exact GPR bit choosing 8-bit high-byte mapping when `is-b == t`.
+  (def- gbit-op ((r i64) (is-b bool) (pfx Pfx)) -> i64
+    (if is-b (gbit8 r (pfx-has-rex pfx)) (gbit r)))
+
+  ;; Read signed 8-bit integer at byte offset `p`.
+  (def- rd-i8 ((s str) (p i64)) -> i64 (let ((b (byte s p))) (if (fx>= b 128) (fx- b 256) b)))
+
+  ;; Read unsigned 16-bit LE integer at byte offset `p`.
+  (def- rd-u16 ((s str) (p i64)) -> i64 (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+
+  ;; Read unsigned 32-bit LE integer at byte offset `p`.
+  (def- u32le ((s str) (p i64)) -> i64 (w/u32-at s p nil))
+
+  ;; Read signed 32-bit LE integer at byte offset `p`.
+  (def- rd-i32 ((s str) (p i64)) -> i64
+    (let ((u (u32le s p))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Convert raw signed ELF64 64-bit integer to exact fixnum (rejecting overflow).
+  (def- rd-i64-exact ((s str) (p i64)) -> (res/Result i64 str)
+    (let ((lo (u32le s p)) (hi (u32le s (fx+ p 4))))
+      (cond
+        ((fx< hi 268435456) (res/Ok (fxor lo (fxshl hi 32))))
+        ((fx>= hi 4026531840) (res/Ok (fx+ (fxshl (fx- hi 4294967296) 32) lo)))
+        (t (res/Err "64-bit signed field outside 61-bit fixnum range")))))
+
+  ;; Read unsigned 64-bit LE integer, failing closed if outside non-negative fixnum range.
+  (def- rd-u64-exact ((s str) (p i64)) -> (res/Result i64 str)
+    (let ((lo (u32le s p)) (hi (u32le s (fx+ p 4))))
+      (if (fx< hi 268435456) (res/Ok (fxor lo (fxshl hi 32)))
+        (res/Err "64-bit unsigned field exceeds safe range"))))
+
+  ;; Lexicographic `a <= b` on strings.
+  (def- str-le? ((a str) (b str)) -> bool (str-le-at a b 0 (len a) (len b)))
+
+  ;; Byte-wise lexicographic comparison helper.
+  (def- str-le-at ((a str) (b str) (i i64) (la i64) (lb i64)) -> bool
+    (cond ((fx>= i la) t) ((fx>= i lb) nil) ((fx< (byte a i) (byte b i)) t)
+          ((fx> (byte a i) (byte b i)) nil) (t (str-le-at a b (fx+ i 1) la lb))))
+
+  ;; Read NUL-terminated string inside `[sec-off, sec-off + sec-sz)`, failing closed if missing NUL.
+  (def- rd-cstr-strict ((bs str) (sec-off i64) (sec-sz i64) (noff i64)) -> (res/Result str str)
+    (if (or (fx< noff 0) (fx>= noff sec-sz)) (res/Err "string table offset out of bounds")
+      (rd-cstr-scan bs (fx+ sec-off noff) (fx+ sec-off sec-sz) (fx+ sec-off noff))))
+
+  ;; Scan for NUL terminator within `[p, lim)`.
+  (def- rd-cstr-scan ((bs str) (st i64) (lim i64) (p i64)) -> (res/Result str str)
+    (cond ((fx>= p lim) (res/Err "unterminated string table entry"))
+          ((fx= (byte bs p) 0) (res/Ok (sub bs st p)))
+          (t (rd-cstr-scan bs st lim (fx+ p 1)))))
+
+  ;; Compare two Span entries by `(lo, hi)`.
+  (def- span-le? ((a Span) (b Span)) -> bool
+    (or (fx< (span-lo a) (span-lo b)) (and (fx= (span-lo a) (span-lo b)) (fx<= (span-hi a) (span-hi b)))))
+
+  ;; Sort Span list in O(N log N) via binfmt_wire natural merge sort.
+  (def- sort-spans ((xs (list Span))) -> (list Span) (w/sort-list xs span-le?))
+
+  ;; Verify sorted non-empty spans are strictly pairwise disjoint.
+  (def- check-spans-disjoint ((xs (list Span)) (prev-hi i64) (lbl str)) -> (res/Result bool str)
+    (if (null xs) (res/Ok t)
+      (let ((sp (car xs)))
+        (if (fx< (span-lo sp) prev-hi) (res/Err lbl) (check-spans-disjoint (cdr xs) (span-hi sp) lbl)))))
+
+  ;; --- Strict alignment-padding verifier for uncovered executable section gaps (Opus H3 / Sol H4) ---
+
+  ;; True iff every byte in `bs[lo..hi)` is strictly pure x86-64 alignment padding (`90`, `cc`, `66+ 90`,
+  ;; or `[66|2e]* 0f 1f <modrm>` multi-byte NOPs; rejects `00` and all non-padding code!).
+  (def is-padding-span? ((bs str) (lo i64) (hi i64)) -> bool (pad-loop bs lo hi))
+
+  ;; Tail-recursive alignment-padding scan loop over `[p, hi)`.
+  (def- pad-loop ((bs str) (p i64) (hi i64)) -> bool
+    (if (fx>= p hi) t
+      (let ((b (byte bs p)))
+        (cond
+          ((or (fx= b 144) (fx= b 204)) (pad-loop bs (fx+ p 1) hi))
+          ((or (fx= b 102) (fx= b 46) (fx= b 15))
+           (let ((nx (pad-nop-len bs p hi 0)))
+             (if (fx> nx p) (pad-loop bs nx hi) nil)))
+          (t nil)))))
+
+  ;; Consume one prefixed NOP (`66+ 90`) or multi-byte NOP (`[66|2e]* 0f 1f <modrm>`), returning end offset or `-1`.
+  (def- pad-nop-len ((bs str) (p i64) (hi i64) (np i64)) -> i64
+    (if (or (fx>= p hi) (fx> np 12)) -1
+      (let ((b (byte bs p)))
+        (cond
+          ((or (fx= b 102) (fx= b 46)) (pad-nop-len bs (fx+ p 1) hi (fx+ np 1)))
+          ((and (fx= b 144) (fx> np 0)) (fx+ p 1))
+          ((and (fx= b 15) (fx< (fx+ p 1) hi) (fx= (byte bs (fx+ p 1)) 31))
+           (match (dec-modrm bs (fx+ p 2) hi 0 0 0)
+             ((res/Err _) -1)
+             ((res/Ok mr) (let ((en (modrm-end mr))) (if (fx<= (fx- en (fx- p np)) 15) en -1)))))
+          (t -1)))))
+
+  ;; True iff every byte in `bs[lo..hi)` is allowed unreachable intra-fn padding (`nop`, `int3`, `pause`,
+  ;; `66+ 90`, `[66|2e]* 0f 1f <modrm>` multi-byte NOPs, or `0x00` zero-pad; rejects every real instruction!).
+  (def is-unreach-pad? ((bs str) (lo i64) (hi i64)) -> bool (upad-loop bs lo hi))
+
+  ;; Tail-recursive unreachable-padding scan loop over `[p, hi)`.
+  (def- upad-loop ((bs str) (p i64) (hi i64)) -> bool
+    (if (fx>= p hi) t
+      (let ((b (byte bs p)))
+        (cond
+          ((or (fx= b 144) (fx= b 204) (fx= b 0)) (upad-loop bs (fx+ p 1) hi))
+          ((and (fx= b 243) (fx< (fx+ p 1) hi) (fx= (byte bs (fx+ p 1)) 144)) (upad-loop bs (fx+ p 2) hi))
+          ((or (fx= b 102) (fx= b 46) (fx= b 15))
+           (let ((nx (pad-nop-len bs p hi 0)))
+             (if (fx> nx p) (upad-loop bs nx hi) nil)))
+          (t nil)))))
+
+  ;; --- Strict fail-closed ELF64 ET_REL EM_X86_64 loader ---
+
+  ;; Validate ELF64 header fields strictly before delegating section parsing.
+  (def- check-elf64-hdr ((bs str)) -> (res/Result bool str)
+    (let ((n (len bs)))
+      (cond
+        ((fx< n 64) (res/Err "truncated ELF64 header (< 64 bytes)"))
+        ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70)))
+         (res/Err "invalid ELF magic"))
+        ((not (fx= (byte bs 4) 2)) (res/Err "unsupported ELF class (expected ELFCLASS64)"))
+        ((not (fx= (byte bs 5) 1)) (res/Err "unsupported ELF endianness (expected little-endian)"))
+        ((not (fx= (byte bs 6) 1)) (res/Err "invalid ELF ident version"))
+        ((not (fx= (rd-u16 bs 16) 1)) (res/Err "expected relocatable ELF ET_REL object"))
+        ((not (fx= (rd-u16 bs 18) 62)) (res/Err "expected EM_X86_64 architecture"))
+        ((not (fx= (u32le bs 20) 1)) (res/Err "invalid ELF e_version (expected 1)"))
+        ((not (fx= (rd-u16 bs 52) 64)) (res/Err "invalid ELF64 e_ehsize (expected 64)"))
+        ((not (fx= (rd-u16 bs 58) 64)) (res/Err "invalid ELF64 e_shentsize (expected 64)"))
+        (t (res/Ok t)))))
+
+  ;; Convert an arbitrary-precision `int` to non-negative `i64` fixnum, failing closed on overflow.
+  (def- fit-u60 ((v int)) -> (res/Result i64 str)
+    (if (and (fixnump v) (>= v 0))
+      (res/Ok (let (((x i64) (if (eq 0 1) 0 v))) x))
+      (res/Err "ELF64 64-bit field outside safe fixnum range")))
+
+  ;; True iff integer flag `fl` has single bit `bit` (power of 2) set (safe for BigInt flags).
+  (def- int-has-bit? ((fl int) (bit i64)) -> bool (not (= (mod (/ fl bit) 2) 0)))
+
+  ;; Collect file-backed section spans + section-header table span for overlap validation.
+  (def- collect-sec-spans ((secs (vec elf/ElfShdr)) (i i64) (flen i64) (acc (list Span)))
+    -> (res/Result (list Span) str)
+    (if (fx>= i (len secs)) (res/Ok acc)
+      (let* ((sc (at secs i)) (tp (elf/elfshdr-type sc)))
+        (if (or (fx= tp 0) (fx= tp 8) (= (elf/elfshdr-size sc) 0))
+          (collect-sec-spans secs (fx+ i 1) flen acc)
+          (match (fit-u60 (elf/elfshdr-offset sc))
+            ((res/Err e) (res/Err e))
+            ((res/Ok off)
+             (match (fit-u60 (elf/elfshdr-size sc))
+               ((res/Err e) (res/Err e))
+               ((res/Ok sz)
+                (if (or (fx< off 64) (fx> off (fx- flen sz)))
+                  (res/Err (cat "ELF section out of bounds: " (elf/elfshdr-name sc)))
+                  (collect-sec-spans secs (fx+ i 1) flen (cons (make-span off (fx+ off sz)) acc)))))))))))
+
+  ;; Allowlist of known non-executable, non-relocation ELF64 section types (Opus L1: rejects SHT_REL, SHT_RELR, SHT_CREL, etc.!).
+  (def- allowed-aux-sh-type? ((tp i64)) -> bool
+    (or (fx= tp 0) (fx= tp 1) (fx= tp 3) (fx= tp 7) (fx= tp 8) (fx= tp 11)
+        (fx= tp 14) (fx= tp 15) (fx= tp 16) (fx= tp 17) (fx= tp 18)
+        (fx= tp 1879048193) (fx= tp 1879002115) (fx= tp 1879002116)))
+
+  ;; Scan all section headers: locate ALL SHF_EXECINSTR sections, unique SHT_SYMTAB, and SHT_RELA by sh_info.
+  ;; Rejects SHT_REL (9), SHT_RELR (19), SHT_CREL (0x40000014), non-RELA SHF_INFO_LINK, and unknown section types!
+  (def- scan-sections ((secs (vec elf/ElfShdr)) (i i64) (execs (list i64)) (sym-i i64) (rmap (map i64 i64)))
+    -> (res/Result SecScan str)
+    (if (fx>= i (len secs))
+      (cond
+        ((null execs) (res/Err "ELF64 object contains no SHF_EXECINSTR executable section"))
+        ((fx< sym-i 0) (res/Err "ELF64 object missing SHT_SYMTAB section"))
+        (t (res/Ok (make-secscan (reverse execs) sym-i rmap))))
+      (let* ((sc (at secs i)) (tp (elf/elfshdr-type sc)) (fl (elf/elfshdr-flags sc))
+             (inf (elf/elfshdr-info sc)) (is-exec (int-has-bit? fl 4))
+             (is-comp (int-has-bit? fl 2048)) (has-il (int-has-bit? fl 64)))
+        (cond
+          ((fx= tp 9) (res/Err "unsupported SHT_REL relocation section (expected SHT_RELA)"))
+          ((or (fx= tp 19) (fx= tp 20) (fx= tp 1073741844))
+           (res/Err (cat "unsupported relocation section type " (str tp) ": " (elf/elfshdr-name sc))))
+          ((and is-exec (> (elf/elfshdr-size sc) 0))
+           (cond
+             (is-comp (res/Err (cat "compressed executable section unsupported: " (elf/elfshdr-name sc))))
+             ((not (fx= tp 1)) (res/Err (cat "non-PROGBITS executable section unsupported: " (elf/elfshdr-name sc))))
+             (t (scan-sections secs (fx+ i 1) (cons i execs) sym-i rmap))))
+          ((fx= tp 2)
+           (cond
+             ((fx>= sym-i 0) (res/Err "duplicate SHT_SYMTAB section"))
+             (is-comp (res/Err "compressed SHT_SYMTAB unsupported"))
+             (t (scan-sections secs (fx+ i 1) execs i rmap))))
+          ((fx= tp 4)
+           (cond
+             (is-comp (res/Err "compressed SHT_RELA unsupported"))
+             ((has rmap inf) (res/Err "duplicate SHT_RELA section for same target section"))
+             (t (scan-sections secs (fx+ i 1) execs sym-i (put rmap inf i)))))
+          ((or has-il (not (allowed-aux-sh-type? tp)))
+           (res/Err (cat "unsupported ELF section type " (str tp) " (potential relocation/metadata section): "
+                      (elf/elfshdr-name sc))))
+          (t (scan-sections secs (fx+ i 1) execs sym-i rmap))))))
+
+  ;; Parse all 24-byte ELF64 symbol table entries strictly with NUL-terminated `.strtab` lookup.
+  (def- parse-symtab ((bs str) (soff i64) (nsyms i64) (st-off i64) (st-sz i64) (i i64) (acc (list RawSym)))
+    -> (res/Result (vec RawSym) str)
+    (if (fx>= i nsyms) (res/Ok (w/list-to-vec (reverse acc)))
+      (let* ((ep (fx+ soff (fx* i 24))) (noff (u32le bs ep))
+             (info (byte bs (fx+ ep 4))) (shndx (rd-u16 bs (fx+ ep 6))))
+        (match (rd-cstr-strict bs st-off st-sz noff)
+          ((res/Err e) (res/Err (cat "symtab[" (str i) "]: " e)))
+          ((res/Ok nm)
+           (match (rd-u64-exact bs (fx+ ep 8))
+             ((res/Err e) (res/Err (cat "symtab[" (str i) "] st_value: " e)))
+             ((res/Ok sval)
+              (match (rd-u64-exact bs (fx+ ep 16))
+                ((res/Err e) (res/Err (cat "symtab[" (str i) "] st_size: " e)))
+                ((res/Ok ssz)
+                 (parse-symtab bs soff nsyms st-off st-sz (fx+ i 1)
+                   (cons (make-rawsym nm shndx sval ssz (fxshr info 4) (fxand info 15)) acc)))))))))))
+
+  ;; Allowed x86-64 relocation types and their patched byte width (0 = rejected).
+  (def- reloc-type-width ((rt i64)) -> i64
+    (cond
+      ((fx= rt 1) 8)
+      ((or (fx= rt 2) (fx= rt 4) (fx= rt 9) (fx= rt 10) (fx= rt 11) (fx= rt 41) (fx= rt 42)) 4)
+      (t 0)))
+
+  ;; Compare two ObjReloc records by `off` for O(R log R) sorting.
+  (def- reloc-le? ((a ObjReloc) (b ObjReloc)) -> bool (fx<= (objreloc-off a) (objreloc-off b)))
+
+  ;; Parse and validate all SHT_RELA entries for one executable section of length `tlen`.
+  (def- parse-exec-relas ((bs str) (roff i64) (nrel i64) (tlen i64) (syms (vec RawSym)) (i i64)
+                          (rm (map i64 ObjReloc)) (rlist (list ObjReloc)) (spans (list Span)))
+    -> (res/Result (pair (map i64 ObjReloc) (vec ObjReloc)) str)
+    (if (fx>= i nrel)
+      (match (check-spans-disjoint (sort-spans spans) 0 "overlapping relocations in executable section")
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (res/Ok (cons rm (w/list-to-vec (w/sort-list rlist reloc-le?))))))
+      (let* ((ep (fx+ roff (fx* i 24))) (rtype (u32le bs (fx+ ep 8)))
+             (rsym (u32le bs (fx+ ep 12))) (rw (reloc-type-width rtype)))
+        (cond
+          ((fx= rw 0) (res/Err (cat "unsupported x86-64 relocation type " (str rtype))))
+          ((or (fx<= rsym 0) (fx>= rsym (len syms))) (res/Err "relocation references invalid symbol index"))
+          (t
+           (match (rd-u64-exact bs ep)
+             ((res/Err e) (res/Err (cat "reloc r_offset: " e)))
+             ((res/Ok r-off)
+              (if (or (fx< r-off 0) (fx> r-off (fx- tlen rw)))
+                (res/Err "relocation offset+width out of executable section bounds")
+                (match (rd-i64-exact bs (fx+ ep 16))
+                  ((res/Err e) (res/Err (cat "reloc r_addend: " e)))
+                  ((res/Ok add)
+                   (let* ((sym (at syms rsym))
+                          (rec (make-objreloc r-off rw rtype (rawsym-name sym) (rawsym-shndx sym)
+                                 (rawsym-val sym) (rawsym-bind sym) (rawsym-stype sym) add)))
+                     (parse-exec-relas bs roff nrel tlen syms (fx+ i 1)
+                       (put rm r-off rec) (cons rec rlist) (cons (make-span r-off (fx+ r-off rw)) spans)))))))))))))
+
+  ;; Build ExecSec list in O(N) using explicit `es-idx` counter (Sol M2!).
+  (def- build-exec-secs ((bs str) (secs (vec elf/ElfShdr)) (eidxs (list i64)) (rmap (map i64 i64))
+                         (sym-i i64) (syms (vec RawSym)) (es-idx i64) (acc (list ExecSec)) (smap (map i64 i64)))
+    -> (res/Result (pair (vec ExecSec) (map i64 i64)) str)
+    (if (null eidxs)
+      (res/Ok (cons (w/list-to-vec (reverse acc)) smap))
+      (let* ((si (car eidxs)) (sc (at secs si)))
+        (match (fit-u60 (elf/elfshdr-offset sc))
+          ((res/Err e) (res/Err e))
+          ((res/Ok off)
+           (match (fit-u60 (elf/elfshdr-size sc))
+             ((res/Err e) (res/Err e))
+             ((res/Ok sz)
+              (let ((tbytes (sub bs off (fx+ off sz))))
+                (if (not (has rmap si))
+                  (build-exec-secs bs secs (cdr eidxs) rmap sym-i syms (fx+ es-idx 1)
+                    (cons (make-execsec si (elf/elfshdr-name sc) tbytes (map) (vec)) acc) (put smap si es-idx))
+                  (let ((rsc (at secs (get rmap si))))
+                    (match (fit-u60 (elf/elfshdr-offset rsc))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok roff)
+                       (match (fit-u60 (elf/elfshdr-size rsc))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok rsz)
+                          (cond
+                            ((not (fx= (elf/elfshdr-link rsc) sym-i))
+                             (res/Err "SHT_RELA sh_link does not point to SHT_SYMTAB"))
+                            ((or (not (= (elf/elfshdr-entsize rsc) 24)) (not (fx= (fx* (fx/ rsz 24) 24) rsz)))
+                             (res/Err "invalid SHT_RELA entsize or size"))
+                            (t
+                             (match (parse-exec-relas bs roff (fx/ rsz 24) sz syms 0 (map) nil nil)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok pr)
+                                (build-exec-secs bs secs (cdr eidxs) rmap sym-i syms (fx+ es-idx 1)
+                                  (cons (make-execsec si (elf/elfshdr-name sc) tbytes (car pr) (cdr pr)) acc)
+                                  (put smap si es-idx))))))))))))))))))))
+
+  ;; Compare two RawSym STT_FUNC entries by `(shndx, val, sz, name)`.
+  (def- fn-sym-le? ((a RawSym) (b RawSym)) -> bool
+    (cond
+      ((not (fx= (rawsym-shndx a) (rawsym-shndx b))) (fx< (rawsym-shndx a) (rawsym-shndx b)))
+      ((not (fx= (rawsym-val a) (rawsym-val b))) (fx< (rawsym-val a) (rawsym-val b)))
+      ((not (fx= (rawsym-sz a) (rawsym-sz b))) (fx< (rawsym-sz a) (rawsym-sz b)))
+      (t (str-le? (rawsym-name a) (rawsym-name b)))))
+
+  ;; Sort RawSym list in O(N log N) via binfmt_wire natural merge sort.
+  (def- sort-fn-syms ((xs (list RawSym))) -> (list RawSym) (w/sort-list xs fn-sym-le?))
+
+  ;; Collect validated STT_FUNC symbols in executable sections; fail closed on STT_FUNC/IFUNC in non-exec sections (Opus M2!).
+  (def- collect-func-syms ((syms (vec RawSym)) (esecs (vec ExecSec)) (smap (map i64 i64)) (i i64) (acc (list RawSym)))
+    -> (res/Result (list RawSym) str)
+    (if (fx>= i (len syms)) (res/Ok acc)
+      (let* ((sy (at syms i)) (sh (rawsym-shndx sy)) (tp (rawsym-stype sy)))
+        (cond
+          ((and (or (fx= tp 2) (fx= tp 10)) (fx> sh 0) (or (fx>= sh 65280) (not (has smap sh))))
+           (res/Err (cat "STT_FUNC/IFUNC symbol in non-executable or special section: " (rawsym-name sy))))
+          ((and (fx= tp 2) (has smap sh))
+           (let* ((es (at esecs (get smap sh))) (tlen (len (execsec-bytes es)))
+                  (val (rawsym-val sy)) (sz (rawsym-sz sy)))
+             (cond
+               ((fx= (len (rawsym-name sy)) 0) (res/Err "unnamed STT_FUNC symbol in executable section"))
+               ((fx<= sz 0) (res/Err (cat "zero-sized STT_FUNC symbol: " (rawsym-name sy))))
+               ((or (fx< val 0) (fx> val (fx- tlen sz)))
+                (res/Err (cat "STT_FUNC out of section bounds: " (rawsym-name sy))))
+               (t (collect-func-syms syms esecs smap (fx+ i 1) (cons sy acc))))))
+          (t (collect-func-syms syms esecs smap (fx+ i 1) acc))))))
+
+  ;; Key string encoding `(sec-idx, offset)` for O(1) cross-section function entry lookup.
+  (def- sec-off-key ((sec-idx i64) (off i64)) -> str (cat (str sec-idx) ":" (str off)))
+
+  ;; Single-pass O(N) alias coalescing + partial-overlap rejection on sorted STT_FUNC list.
+  (def- coalesce-funcs ((xs (list RawSym)) (cur (? ObjFunc)) (fid i64) (acc (list ObjFunc))
+                        (smap (map str i64)) (nmap (map str i64)))
+    -> (res/Result (pair (vec ObjFunc) (list (map str i64))) str)
+    (if (null xs)
+      (let ((fl (if (null cur) (reverse acc) (reverse (cons cur acc)))))
+        (res/Ok (cons (w/list-to-vec fl) (list smap nmap))))
+      (let* ((sy (car xs)) (sh (rawsym-shndx sy)) (st (rawsym-val sy)) (en (fx+ st (rawsym-sz sy)))
+             (nm (rawsym-name sy)) (is-g (or (fx= (rawsym-bind sy) 1) (fx= (rawsym-bind sy) 2)))
+             (is-w (fx= (rawsym-bind sy) 2)))
+        (cond
+          ((and (not (null cur)) (fx= (objfunc-sec-idx cur) sh)
+                (fx= (objfunc-start cur) st) (fx= (objfunc-end cur) en))
+           (let* ((cid (objfunc-id cur))
+                  (nc (make-objfunc cid sh (objfunc-name cur) (cons nm (objfunc-aliases cur)) st en
+                        (or (objfunc-is-global cur) is-g) (or (objfunc-is-weak cur) is-w))))
+             (coalesce-funcs (cdr xs) nc fid acc smap (put nmap nm cid))))
+          ((and (not (null cur)) (fx= (objfunc-sec-idx cur) sh) (fx< st (objfunc-end cur)))
+           (res/Err (cat "overlapping STT_FUNC symbols: " (objfunc-name cur) " and " nm)))
+          (t
+           (let* ((acc2 (if (null cur) acc (cons cur acc)))
+                  (nf (make-objfunc fid sh nm (list nm) st en is-g is-w)))
+             (coalesce-funcs (cdr xs) nf (fx+ fid 1) acc2
+               (put smap (sec-off-key sh st) fid) (put nmap nm fid))))))))
+
+  ;; Binary search first relocation index in sorted `rv` with `r.off + r.width > lo`.
+  (def- rel-lb ((rv (vec ObjReloc)) (lo i64) (a i64) (b i64)) -> i64
+    (if (fx>= a b) a
+      (let* ((m (fx+ a (fx/ (fx- b a) 2))) (r (at rv m)))
+        (if (fx<= (fx+ (objreloc-off r) (objreloc-width r)) lo)
+          (rel-lb rv lo (fx+ m 1) b) (rel-lb rv lo a m)))))
+
+  ;; True iff ANY SHT_RELA relocation in `rv` overlaps `[lo, hi)` (Sol H2: rejects relocs in padding gaps!).
+  (def- has-reloc-in-span? ((rv (vec ObjReloc)) (lo i64) (hi i64)) -> bool
+    (let ((i (rel-lb rv lo 0 (len rv))))
+      (and (fx< i (len rv)) (fx< (objreloc-off (at rv i)) hi))))
+
+  ;; Verify EVERY non-empty SHF_EXECINSTR section has >= 1 STT_FUNC and EVERY uncovered gap is pure reloc-free padding!
+  (def- check-exec-coverage ((esecs (vec ExecSec)) (fvec (vec ObjFunc)) (ei i64) (fi i64)) -> (res/Result bool str)
+    (if (fx>= ei (len esecs)) (res/Ok t)
+      (let* ((es (at esecs ei)) (si (execsec-sec-idx es)) (bs (execsec-bytes es)) (tlen (len bs)))
+        (check-one-sec-cov si (execsec-name es) bs (execsec-reloc-list es) tlen fvec fi 0 0 esecs ei))))
+
+  ;; Walk sorted functions belonging to section `si`, checking gaps against `is-padding-span?` & reloc-free (Sol H2!).
+  (def- check-one-sec-cov ((si i64) (snm str) (bs str) (rv (vec ObjReloc)) (tlen i64) (fvec (vec ObjFunc))
+                           (fi i64) (cur i64) (cnt i64) (esecs (vec ExecSec)) (ei i64)) -> (res/Result bool str)
+    (cond
+      ((and (fx< fi (len fvec)) (fx= (objfunc-sec-idx (at fvec fi)) si))
+       (let* ((f (at fvec fi)) (st (objfunc-start f)) (en (objfunc-end f)))
+         (cond
+           ((and (fx> st cur) (has-reloc-in-span? rv cur st))
+            (res/Err (cat "relocation inside uncovered executable gap in " snm " at [" (str cur) "," (str st) ")")))
+           ((and (fx> st cur) (not (is-padding-span? bs cur st)))
+            (res/Err (cat "uncovered non-padding executable bytes in " snm " at [" (str cur) "," (str st) ")")))
+           (t (check-one-sec-cov si snm bs rv tlen fvec (fx+ fi 1) en (fx+ cnt 1) esecs ei)))))
+      ((fx= cnt 0)
+       (res/Err (cat "non-empty SHF_EXECINSTR section has zero STT_FUNC symbols: " snm)))
+      ((and (fx< cur tlen) (has-reloc-in-span? rv cur tlen))
+       (res/Err (cat "relocation inside trailing uncovered gap in " snm " at [" (str cur) "," (str tlen) ")")))
+      ((and (fx< cur tlen) (not (is-padding-span? bs cur tlen)))
+       (res/Err (cat "uncovered trailing non-padding executable bytes in " snm " at [" (str cur) "," (str tlen) ")")))
+      (t (check-exec-coverage esecs fvec (fx+ ei 1) fi))))
+
+  ;; Reject ANY non-local symbol (GLOBAL, WEAK, GNU_UNIQUE=10, etc.) landing inside an executable section at a
+  ;; non-STT_FUNC-start offset (Opus H6), AND propagate BOTH global visibility AND weakness from aliases at f.start (Sol H2!).
+  (def- check-nonlocal-syms ((syms (vec RawSym)) (esecs (vec ExecSec)) (smap (map i64 i64))
+                             (st2f (map str i64)) (nmap (map str i64)) (dups (map str bool)) (i i64)
+                             (gl-ids (map i64 bool)) (wk-ids (map i64 bool)))
+    -> (res/Result (pair (pair (map i64 bool) (map i64 bool)) (pair (map str i64) (map str bool))) str)
+    (if (fx>= i (len syms)) (res/Ok (cons (cons gl-ids wk-ids) (cons nmap dups)))
+      (let* ((sy (at syms i)) (sh (rawsym-shndx sy)) (bd (rawsym-bind sy)) (nm (rawsym-name sy)))
+        (if (and (has smap sh) (not (fx= bd 0)) (fx> (len nm) 0))
+          (let* ((es (at esecs (get smap sh))) (tlen (len (execsec-bytes es)))
+                 (val (rawsym-val sy)) (k (sec-off-key sh val)))
+            (cond
+              ((and (fx= val tlen) (not (fx= (rawsym-stype sy) 2)))
+               (check-nonlocal-syms syms esecs smap st2f nmap dups (fx+ i 1) gl-ids wk-ids))
+              ((has st2f k)
+               (let* ((fid (get st2f k))
+                      (gl2 (put gl-ids fid t))
+                      (wk2 (if (or (fx= bd 2) (fx>= bd 10)) (put wk-ids fid t) wk-ids))
+                      (dup2 (if (and (has nmap nm) (not (fx= (get nmap nm) fid))) (put dups nm t) dups))
+                      (nm2 (if (has nmap nm) nmap (put nmap nm fid))))
+                 (check-nonlocal-syms syms esecs smap st2f nm2 dup2 (fx+ i 1) gl2 wk2)))
+              (t (res/Err (cat "non-local symbol inside function interior or uncovered gap: " nm)))))
+          (check-nonlocal-syms syms esecs smap st2f nmap dups (fx+ i 1) gl-ids wk-ids)))))
+
+  ;; Apply propagated global visibility & weak alias flags onto `ObjFunc` vector (Sol H2!).
+  (def- apply-alias-flags ((fvec (vec ObjFunc)) (gl (map i64 bool)) (wk (map i64 bool))
+                            (i i64) (acc (list ObjFunc))) -> (vec ObjFunc)
+    (if (fx>= i (len fvec)) (w/list-to-vec (reverse acc))
+      (let* ((f (at fvec i)) (id (objfunc-id f))
+             (ng (or (objfunc-is-global f) (has gl id)))
+             (nw (or (objfunc-is-weak f) (has wk id)))
+             (f2 (if (and (eq ng (objfunc-is-global f)) (eq nw (objfunc-is-weak f))) f
+                   (make-objfunc id (objfunc-sec-idx f) (objfunc-name f) (objfunc-aliases f)
+                     (objfunc-start f) (objfunc-end f) ng nw))))
+        (apply-alias-flags fvec gl wk (fx+ i 1) (cons f2 acc)))))
+
+  ;; Detect duplicate symbol names across all STT_FUNC symbols in O(N).
+  (def- collect-dup-fn-names ((xs (list RawSym)) (seen (map str bool)) (dups (map str bool))) -> (map str bool)
+    (if (null xs) dups
+      (let ((nm (rawsym-name (car xs))))
+        (if (has seen nm)
+          (collect-dup-fn-names (cdr xs) seen (put dups nm t))
+          (collect-dup-fn-names (cdr xs) (put seen nm t) dups)))))
+
+  ;; Parse and strictly validate an ELF64 little-endian `ET_REL` `EM_X86_64` object byte buffer.
+  (def parse-elf64-obj ((bs str)) -> (res/Result ObjImage str)
+    (match (check-elf64-hdr bs)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (rd-u64-exact bs 40)
+         ((res/Err e) (res/Err (cat "e_shoff: " e)))
+         ((res/Ok shoff)
+          (let* ((shnum (rd-u16 bs 60)) (shstrndx (rd-u16 bs 62))
+                 (sht-sz (fx* shnum 64)) (flen (len bs)))
+            (cond
+              ((or (fx<= shnum 0) (fx>= shstrndx shnum)) (res/Err "invalid e_shnum or e_shstrndx"))
+              ((or (fx< shoff 64) (fx> shoff (fx- flen sht-sz))) (res/Err "section header table out of bounds"))
+              (t
+               (match (elf/elf-parse bs)
+                 ((res/Err e) (res/Err (cat "ELF section parse failed: " e)))
+                 ((res/Ok ef)
+                  (let ((secs (elf/elffile-shdrs ef)))
+                    (if (not (fx= (elf/elfshdr-type (at secs shstrndx)) 3))
+                      (res/Err "e_shstrndx section is not SHT_STRTAB")
+                      (match (collect-sec-spans secs 0 flen (list (make-span shoff (fx+ shoff sht-sz))))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok spans)
+                         (match (check-spans-disjoint (sort-spans spans) 64 "overlapping ELF64 file-backed sections")
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok _) (parse-elf64-after-secs bs secs)))))))))))))))))
+
+  ;; Continue ELF64 loading after header and section disjointness validation.
+  (def- parse-elf64-after-secs ((bs str) (secs (vec elf/ElfShdr))) -> (res/Result ObjImage str)
+    (match (scan-sections secs 0 nil -1 (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok sc)
+       (let* ((sym-i (secscan-sym-idx sc)) (sym-sc (at secs sym-i)) (st-i (elf/elfshdr-link sym-sc)))
+         (if (or (fx<= st-i 0) (fx>= st-i (len secs)) (not (fx= (elf/elfshdr-type (at secs st-i)) 3)))
+           (res/Err "SHT_SYMTAB sh_link does not point to a valid SHT_STRTAB section")
+           (let ((str-sc (at secs st-i)))
+             (match (fit-u60 (elf/elfshdr-offset sym-sc))
+               ((res/Err e) (res/Err e))
+               ((res/Ok soff)
+                (match (fit-u60 (elf/elfshdr-size sym-sc))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ssz)
+                   (match (fit-u60 (elf/elfshdr-offset str-sc))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok st-off)
+                      (match (fit-u60 (elf/elfshdr-size str-sc))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok st-sz)
+                         (if (or (not (= (elf/elfshdr-entsize sym-sc) 24)) (not (fx= (fx* (fx/ ssz 24) 24) ssz)))
+                           (res/Err "invalid SHT_SYMTAB entsize or size")
+                           (parse-elf64-finish bs secs sc sym-i soff (fx/ ssz 24) st-off st-sz))))))))))))))))
+
+  ;; Finalize symbol table, executable sections, relocations, coalesced functions, coverage & hidden-label checks.
+  (def- parse-elf64-finish ((bs str) (secs (vec elf/ElfShdr)) (sc SecScan) (sym-i i64)
+                             (soff i64) (nsyms i64) (st-off i64) (st-sz i64)) -> (res/Result ObjImage str)
+    (match (parse-symtab bs soff nsyms st-off st-sz 0 nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok syms)
+       (match (build-exec-secs bs secs (secscan-exec-idxs sc) (secscan-rela-map sc) sym-i syms 0 nil (map))
+         ((res/Err e) (res/Err e))
+         ((res/Ok es-pr)
+          (let ((esecs (car es-pr)) (smap (cdr es-pr)))
+            (match (collect-func-syms syms esecs smap 0 nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok fsyms)
+               (let ((sorted (sort-fn-syms fsyms)) (dups (collect-dup-fn-names fsyms (map) (map))))
+                 (match (coalesce-funcs sorted nil 0 nil (map) (map))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok cpr)
+                    (let ((fvec (car cpr)) (maps (cdr cpr)))
+                      (match (check-exec-coverage esecs fvec 0 0)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok _)
+                         (match (check-nonlocal-syms syms esecs smap (at maps 0) (at maps 1) dups 0 (map) (map))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok al)
+                            (res/Ok (make-objimage esecs smap
+                                      (apply-alias-flags fvec (car (car al)) (cdr (car al)) 0 nil)
+                                      (at maps 0) (car (cdr al)) (cdr (cdr al))))))))))))))))))))
+
+  ;; --- Fail-closed allowlist x86-64 instruction decoder (inverted conservative defaults) ---
+
+  ;; Construct X64Insn enforcing the core soundness invariant: ANY unmodeled write to `%rsp` (bit 4)
+  ;; automatically escalates `sk` to `SK-RSP-DYN`!
+  (def- mk-ins-x ((off i64) (end i64) (cf i64) (cc i64) (rdisp i64) (sk i64) (imm i64) (reg i64) (reg2 i64)
+                  (bs i64) (dp i64) (ix i64) (msz i64) (spfx i64) (ssrc i64) (wm i64) (wmem bool)
+                  (exst bool) (wfl bool) (rsp-esc bool) (roff i64) (rlen i64) (rforb bool)
+                  (rmk i64) (ngw bool) (mxfer bool)) -> (res/Result X64Insn str)
+    (let* ((ilen (fx- end off))
+           (rsp-modeled (or (fx= sk (SK-RSP-DELTA)) (fx= sk (SK-RSP-ALIGN)) (fx= sk (SK-PUSH-REG))
+                            (fx= sk (SK-POP-REG)) (fx= sk (SK-MOV-RSP-RBP)) (fx= sk (SK-LEAVE))
+                            (fx= sk (SK-ENTER)) (fx= sk (SK-RESTORE-RSP-REG)) (fx= sk (SK-RET-IMM))))
+           (sk2 (if (and (not (fx= (fxand wm 16) 0)) (not rsp-modeled)) (SK-RSP-DYN) sk))
+           (esc2 (or rsp-esc (fx= sk2 (SK-SAVE-RSP)) (fx= sk2 (SK-LEA-RSP-OFF)) (fx= sk2 (SK-RSP-DYN)))))
+      (if (or (fx<= ilen 0) (fx> ilen 15))
+        (res/Err (cat "invalid x86-64 instruction length " (str ilen) " at " (str off)))
+        (res/Ok (make-x64insn off ilen cf cc rdisp sk2 imm reg reg2 bs dp ix msz spfx ssrc wm wmem
+                  (and wmem exst (fx= spfx 0) (fx= ix -1) (fx>= bs 0) (fx> msz 0))
+                  wfl esc2 roff rlen (or rforb (not (fx= (fxand wm 16) 0))) rmk ngw mxfer)))))
+
+  ;; Shorthand `mk-ins` for non-mem-xfer instructions (`mem-xfer = nil`).
+  (def- mk-ins ((off i64) (end i64) (cf i64) (cc i64) (rdisp i64) (sk i64) (imm i64) (reg i64) (reg2 i64)
+                (bs i64) (dp i64) (ix i64) (msz i64) (spfx i64) (ssrc i64) (wm i64) (wmem bool)
+                (exst bool) (wfl bool) (rsp-esc bool) (roff i64) (rlen i64) (rforb bool)
+                (rmk i64) (ngw bool)) -> (res/Result X64Insn str)
+    (mk-ins-x off end cf cc rdisp sk imm reg reg2 bs dp ix msz spfx ssrc wm wmem exst wfl rsp-esc roff rlen rforb rmk ngw nil))
+
+  ;; Shorthand constructor for simple non-memory / implicit-stack instructions (`exact-store = nil`).
+  (def- ins-s ((off i64) (end i64) (cf i64) (sk i64) (imm i64) (reg i64) (wm i64) (wmem bool)
+               (wfl bool) (rmk i64)) -> (res/Result X64Insn str)
+    (let ((esc (or (and (fx= sk (SK-PUSH-REG)) (fx= reg 4))
+                   (and (fx= sk (SK-NONE)) (or (fx= reg 4) (fx= reg 5)) (not (fx= (fxand wm 1) 0))))))
+      (mk-ins off end cf 0 0 sk imm reg -1 -1 0 -1 0 0 0 wm wmem nil wfl esc -1 0
+        (not (fx= (fxand wm 16) 0)) rmk nil)))
+
+  ;; Shorthand constructor for direct control-flow branch/call.
+  ;; Caller-saved System V GPRs: rax(0),rcx(1),rdx(2),rsi(6),rdi(7),r8..r11 = 4039 (NOT bit 4 rsp!).
+  (def- ins-cf ((off i64) (end i64) (cf i64) (cc i64) (rdisp i64) (roff i64) (rlen i64)) -> (res/Result X64Insn str)
+    (let ((is-c (fx= cf (CF-CALL))))
+      (mk-ins off end cf cc rdisp (SK-NONE) 0 -1 -1 -1 0 -1 0 0 0 (if is-c 4039 0) is-c nil is-c nil roff rlen nil 0 nil)))
+
+  ;; Scan legacy prefixes (66/67/F0/F2/F3/segment overrides) and optional final REX byte (40..4F).
+  (def- scan-pfx ((s str) (p i64) (lim i64) (h66 bool) (h67 bool) (hf2 bool) (hf3 bool) (hlk bool) (spfx i64)) -> Pfx
+    (if (fx>= p lim) (make-pfx p h66 h67 hf2 hf3 hlk spfx nil 0 0 0 0)
+      (let ((b (byte s p)))
+        (cond
+          ((fx= b 102) (scan-pfx s (fx+ p 1) lim t h67 hf2 hf3 hlk spfx))
+          ((fx= b 103) (scan-pfx s (fx+ p 1) lim h66 t hf2 hf3 hlk spfx))
+          ((fx= b 240) (scan-pfx s (fx+ p 1) lim h66 h67 hf2 hf3 t spfx))
+          ((fx= b 242) (scan-pfx s (fx+ p 1) lim h66 h67 t hf3 hlk spfx))
+          ((fx= b 243) (scan-pfx s (fx+ p 1) lim h66 h67 hf2 t hlk spfx))
+          ((fx= b 100) (scan-pfx s (fx+ p 1) lim h66 h67 hf2 hf3 hlk 1))
+          ((fx= b 101) (scan-pfx s (fx+ p 1) lim h66 h67 hf2 hf3 hlk 2))
+          ((or (fx= b 38) (fx= b 46) (fx= b 54) (fx= b 62))
+           (scan-pfx s (fx+ p 1) lim h66 h67 hf2 hf3 hlk (if (fx= spfx 0) 3 spfx)))
+          ((and (fx>= b 64) (fx<= b 79)) (scan-rex s p lim h66 h67 hf2 hf3 hlk spfx))
+          (t (make-pfx p h66 h67 hf2 hf3 hlk spfx nil 0 0 0 0))))))
+
+  ;; Consume one or more REX bytes (architecturally the last REX before opcode wins).
+  (def- scan-rex ((s str) (p i64) (lim i64) (h66 bool) (h67 bool) (hf2 bool) (hf3 bool) (hlk bool) (spfx i64)) -> Pfx
+    (let ((b (byte s p)) (nx (fx+ p 1)))
+      (if (and (fx< nx lim) (fx>= (byte s nx) 64) (fx<= (byte s nx) 79))
+        (scan-rex s nx lim h66 h67 hf2 hf3 hlk spfx)
+        (make-pfx nx h66 h67 hf2 hf3 hlk spfx t
+          (fxand (fxshr b 3) 1) (fxand (fxshr b 2) 1) (fxand (fxshr b 1) 1) (fxand b 1)))))
+
+  ;; Decode ModRM + optional SIB + displacement (returning exact `disp-off` and `disp-len` for reloc checks).
+  (def- dec-modrm ((s str) (p i64) (lim i64) (rx-r i64) (rx-x i64) (rx-b i64)) -> (res/Result ModRm str)
+    (if (fx>= p lim) (res/Err "truncated ModRM byte")
+      (let* ((m (byte s p)) (md (fxshr m 6))
+             (rg (fxor (fxand (fxshr m 3) 7) (fxshl rx-r 3)))
+             (rm3 (fxand m 7)) (rm (fxor rm3 (fxshl rx-b 3))) (q (fx+ p 1)))
+        (cond
+          ((fx= md 3) (res/Ok (make-modrm q 3 rg rm -1 -1 0 -1 0)))
+          ((fx= rm3 4) (dec-sib s q lim md rg rx-x rx-b))
+          ((and (fx= md 0) (fx= rm3 5))
+           (if (fx> (fx+ q 4) lim) (res/Err "truncated RIP-relative disp32")
+             (res/Ok (make-modrm (fx+ q 4) 0 rg rm -2 -1 (rd-i32 s q) q 4))))
+          ((fx= md 0) (res/Ok (make-modrm q 0 rg rm rm -1 0 -1 0)))
+          ((fx= md 1)
+           (if (fx> (fx+ q 1) lim) (res/Err "truncated disp8")
+             (res/Ok (make-modrm (fx+ q 1) 1 rg rm rm -1 (rd-i8 s q) q 1))))
+          (t
+           (if (fx> (fx+ q 4) lim) (res/Err "truncated disp32")
+             (res/Ok (make-modrm (fx+ q 4) 2 rg rm rm -1 (rd-i32 s q) q 4))))))))
+
+  ;; Decode SIB byte + following disp8/disp32.
+  (def- dec-sib ((s str) (q i64) (lim i64) (md i64) (rg i64) (rx-x i64) (rx-b i64)) -> (res/Result ModRm str)
+    (if (fx>= q lim) (res/Err "truncated SIB byte")
+      (let* ((sib (byte s q)) (i3 (fxand (fxshr sib 3) 7)) (b3 (fxand sib 7))
+             (ix (if (and (fx= i3 4) (fx= rx-x 0)) -1 (fxor i3 (fxshl rx-x 3))))
+             (bs (fxor b3 (fxshl rx-b 3))) (r (fx+ q 1)))
+        (cond
+          ((and (fx= md 0) (fx= b3 5))
+           (if (fx> (fx+ r 4) lim) (res/Err "truncated SIB disp32")
+             (res/Ok (make-modrm (fx+ r 4) 0 rg 4 -1 ix (rd-i32 s r) r 4))))
+          ((fx= md 0) (res/Ok (make-modrm r 0 rg 4 bs ix 0 -1 0)))
+          ((fx= md 1)
+           (if (fx> (fx+ r 1) lim) (res/Err "truncated SIB disp8")
+             (res/Ok (make-modrm (fx+ r 1) 1 rg 4 bs ix (rd-i8 s r) r 1))))
+          (t
+           (if (fx> (fx+ r 4) lim) (res/Err "truncated SIB disp32")
+             (res/Ok (make-modrm (fx+ r 4) 2 rg 4 bs ix (rd-i32 s r) r 4))))))))
+
+  ;; Identify TC `stack_limit` guard LOAD/CMP operand source: `1`=%gs:0x1f8, `14`=0x1f8(%r14), `15`=0x1f8(%r15), `0`=none.
+  ;; Strictly rejects `67` address-size override (`cmp 0x1f8(%r15d), %rsp` -- Opus L1 / Sol H5)!
+  (def- tc-slim-src ((mr ModRm) (pfx Pfx)) -> i64
+    (let ((md (modrm-md mr)) (bs (modrm-base mr)) (ix (modrm-idx mr)) (dp (modrm-disp mr)) (spfx (pfx-seg-pfx pfx)))
+      (cond
+        ((or (pfx-has-67 pfx) (not (fx= dp 504)) (not (fx= ix -1)) (fx= md 3)) 0)
+        ((and (fx= spfx 2) (fx= md 0) (fx= bs -1)) 1)
+        ((and (fx= spfx 0) (fx= bs 15)) 15)
+        ((and (fx= spfx 0) (fx= bs 14)) 14)
+        (t 0))))
+
+  ;; Identify whether a memory store (`wmem == t`) may overlap `%gs:0x1f8`, `0x1f8(%r14/%r15)`,
+  ;; or TC's saved original stack limit `0x12050` (`[73808, 73816)`) (Opus H4 / Sol H5!).
+  ;; Exact fixed-offset non-67 non-indexed scalar stores strictly disjoint from `[504, 512)` AND `[73808, 73816)` pass;
+  ;; ALL overlapping, indexed, register-based (`%gs:(%rax)`), vector, or `67`-prefixed stores return 1/14/15!
+  (def- store-slim-hazard ((mr ModRm) (pfx Pfx) (msz i64) (exst bool)) -> i64
+    (let* ((spfx (pfx-seg-pfx pfx)) (h67 (pfx-has-67 pfx)) (md (modrm-md mr))
+           (bs (modrm-base mr)) (ix (modrm-idx mr)) (dp (modrm-disp mr))
+           (disj (and exst (not h67) (fx= ix -1) (fx> msz 0)
+                      (or (fx<= (fx+ dp msz) 504) (fx>= dp 512))
+                      (or (fx<= (fx+ dp msz) 73808) (fx>= dp 73816)))))
+      (cond
+        ((fx= spfx 2) (if (and disj (fx= md 0) (fx= bs -1)) 0 1))
+        ((and (fx= spfx 0) (or (fx= bs 14) (fx= bs 15))) (if disj 0 bs))
+        ((and (fx= spfx 0) (or (fx= ix 14) (fx= ix 15))) ix)
+        (t 0))))
+
+  ;; Immediate width for primary ALU/mov ops (`8` -> 1, `16` -> 2, `32/64` -> 4).
+  (def- imm-sz ((pfx Pfx)) -> i64 (if (and (pfx-has-66 pfx) (fx= (pfx-rx-w pfx) 0)) 2 4))
+
+  ;; Operand memory width in bytes for general GPR load/store.
+  (def- gpr-mem-sz ((pfx Pfx) (is-byte bool)) -> i64
+    (cond (is-byte 1) ((fx= (pfx-rx-w pfx) 1) 8) ((pfx-has-66 pfx) 2) (t 4)))
+
+  ;; Build a ModRM instruction with guard-tamper tagging (`SK-STORE-SLIM`), conservative `%rsp`/`%rbp` escape & `mxfer`.
+  (def- ins-modrm-x ((off i64) (end i64) (pfx Pfx) (mr ModRm) (cf i64) (sk i64) (imm i64) (reg i64) (reg2 i64)
+                     (msz i64) (ssrc i64) (wm i64) (wmem bool) (exst bool) (wfl bool) (rsp-esc bool)
+                     (roff i64) (rlen i64) (rforb bool) (rmk i64) (ngw bool) (mxfer bool)) -> (res/Result X64Insn str)
+    (let* ((h67 (pfx-has-67 pfx)) (md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+           (bad67 (and h67 (or (not (fx= (fxand wm 16) 0)) (fx= (modrm-base mr) 4) (fx= (modrm-base mr) 5))))
+           (st-sl (if wmem (store-slim-hazard mr pfx msz exst) 0))
+           (sk2 (cond (bad67 (SK-RSP-DYN)) ((and (fx> st-sl 0) (fx= sk (SK-NONE))) (SK-STORE-SLIM)) (t sk)))
+           (ss2 (if (fx> ssrc 0) ssrc st-sl))
+           (d4 (fx= (modrm-disp-len mr) 4))
+           (ro2 (cond ((fx>= roff 0) roff) (d4 (modrm-disp-off mr)) (t -1)))
+           (rl2 (cond ((fx>= roff 0) rlen) (d4 4) (t 0)))
+           (safe-sk (or (fx= sk2 (SK-MOV-RBP-RSP)) (fx= sk2 (SK-MOV-RSP-RBP)) (fx= sk2 (SK-RSP-DELTA))
+                        (fx= sk2 (SK-RSP-ALIGN)) (fx= sk2 (SK-CMP-SLIM-RSP)) (fx= sk2 (SK-CMP-RSP-REG))
+                        (fx= sk2 (SK-CMP-REG-RSP)) (fx= sk2 (SK-CMP-REG-REG)) (fx= sk2 (SK-TEST-SELF))
+                        (fx= sk2 (SK-LOAD-SLIM)) (fx= sk2 (SK-SPILL-REG)) (fx= sk2 (SK-RELOAD-REG))
+                        (fx= sk2 (SK-LOAD)) (fx= sk2 (SK-RESTORE-RSP-REG))))
+           (reg-esc (and (not safe-sk) (fx= md 3) (or (not (fx= wm 0)) wmem)
+                         (or (fx= rm 4) (fx= rm 5)))))
+      (mk-ins-x off end cf 0 0 sk2 imm reg reg2 (modrm-base mr) (modrm-disp mr) (modrm-idx mr) msz
+        (pfx-seg-pfx pfx) ss2 wm wmem (and exst (not h67)) wfl (or rsp-esc reg-esc) ro2 rl2
+        (or rforb (not (fx= (fxand wm 16) 0))) rmk ngw mxfer)))
+
+  ;; Build a ModRM instruction with `mem-xfer = nil`.
+  (def- ins-modrm ((off i64) (end i64) (pfx Pfx) (mr ModRm) (cf i64) (sk i64) (imm i64) (reg i64) (reg2 i64)
+                   (msz i64) (ssrc i64) (wm i64) (wmem bool) (exst bool) (wfl bool) (rsp-esc bool)
+                   (roff i64) (rlen i64) (rforb bool) (rmk i64) (ngw bool)) -> (res/Result X64Insn str)
+    (ins-modrm-x off end pfx mr cf sk imm reg reg2 msz ssrc wm wmem exst wfl rsp-esc roff rlen rforb rmk ngw nil))
+
+  ;; Conservative ModRM shorthand (`exact-store = nil`, `sk = SK-NONE`).
+  (def- ins-mr ((off i64) (end i64) (pfx Pfx) (mr ModRm) (reg i64) (msz i64) (wm i64) (wmem bool)
+                (wfl bool) (rmk i64) (ngw bool)) -> (res/Result X64Insn str)
+    (ins-modrm off end pfx mr (CF-FALL) (SK-NONE) 0 reg -1 msz 0 wm wmem nil wfl nil -1 0 nil rmk ngw))
+
+  ;; Decode ALU reg/mem ops `00..3D` (strictly separating byte ops from 64-bit `cmp`/`%rsp` ops!).
+  (def- dec-alu ((s str) (off i64) (p i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (let ((subop (fxand op 7)) (kind (fxshr op 3)))
+      (cond
+        ((fx= subop 4)
+         (if (fx> (fx+ p 1) lim) (res/Err "truncated ALU al, imm8")
+           (ins-s off (fx+ p 1) (CF-FALL) (SK-NONE) 0 0 (if (fx= kind 7) 0 1) nil t 1)))
+        ((fx= subop 5)
+         (let ((iz (imm-sz pfx)))
+           (if (fx> (fx+ p iz) lim) (res/Err "truncated ALU rax, imm")
+             (let* ((w64 (and (fx= (pfx-rx-w pfx) 1) (fx= iz 4)))
+                    (iv (if w64 (rd-i32 s p) 0))
+                    (sk (cond ((and w64 (fx= kind 0) (fx> iv 0)) (SK-ADD-IMM-REG))
+                              ((and w64 (fx= kind 0) (fx< iv 0) (fx> iv -2147483648)) (SK-SUB-IMM-REG))
+                              ((and w64 (fx= kind 5) (fx> iv 0)) (SK-SUB-IMM-REG))
+                              (t (SK-NONE))))
+                    (simm (cond ((fx= sk (SK-NONE)) 0) ((and (fx= kind 0) (fx< iv 0)) (fx- 0 iv)) (t iv))))
+               (mk-ins off (fx+ p iz) (CF-FALL) 0 0 sk simm 0 -1 -1 0 -1 0 (pfx-seg-pfx pfx) 0
+                 (if (fx= kind 7) 0 1) nil nil t nil (if (fx= iz 4) p -1) (if (fx= iz 4) 4 0) nil 1 nil)))))
+        (t
+         (match (dec-modrm s p lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+           ((res/Err e) (res/Err e))
+           ((res/Ok mr)
+            (let* ((is-b (or (fx= subop 0) (fx= subop 2)))
+                   (to-rm (or (fx= subop 0) (fx= subop 1)))
+                   (is-cmp (fx= kind 7))
+                   (md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+                   (w64 (and (not is-b) (fx= (pfx-rx-w pfx) 1)))
+                   (ssrc (if (and is-cmp w64 (not to-rm) (fx= rg 4) (not (fx= md 3)))
+                           (tc-slim-src mr pfx) 0))
+                   (wm (cond (is-cmp 0) (to-rm (if (fx= md 3) (gbit-op rm is-b pfx) 0)) (t (gbit-op rg is-b pfx))))
+                   (wmem (and (not is-cmp) to-rm (not (fx= md 3))))
+                   (sk (cond
+                         ((fx> ssrc 0) (SK-CMP-SLIM-RSP))
+                         ((and is-cmp w64 to-rm (fx= md 3) (fx= rm 4) (not (fx= rg 4))) (SK-CMP-RSP-REG))
+                         ((and is-cmp w64 (not to-rm) (fx= md 3) (fx= rg 4) (not (fx= rm 4))) (SK-CMP-RSP-REG))
+                         ((and is-cmp w64 to-rm (fx= md 3) (fx= rg 4) (not (fx= rm 4))) (SK-CMP-REG-RSP))
+                         ((and is-cmp w64 (not to-rm) (fx= md 3) (fx= rm 4) (not (fx= rg 4))) (SK-CMP-REG-RSP))
+                         ((and is-cmp w64 (fx= md 3) (not (fx= rg 4)) (not (fx= rm 4))) (SK-CMP-REG-REG))
+                         (t (SK-NONE))))
+                   (is-zero (and (or (fx= kind 5) (fx= kind 6)) (not is-b)
+                                 (or w64 (not (pfx-has-66 pfx))) (fx= md 3) (fx= rg rm)))
+                   (rmk (cond
+                          (is-zero 0)
+                          ((fx= md 3) (fxor (gbit-op rg is-b pfx) (gbit-op rm is-b pfx)))
+                          (t (gbit-op rg is-b pfx))))
+                   (g-reg (cond
+                            ((fx= sk (SK-CMP-RSP-REG)) (if to-rm rg rm))
+                            ((fx= sk (SK-CMP-REG-RSP)) (if to-rm rm rg))
+                            ((fx= sk (SK-CMP-REG-REG)) (if to-rm rm rg))
+                            ((and (not is-cmp) (not is-zero) (fx= md 3)) (if to-rm rm rg))
+                            ((and (not is-cmp) (not to-rm) (not (fx= md 3))) rg)
+                            (t -1)))
+                   (g-reg2 (cond
+                             ((fx= sk (SK-CMP-REG-REG)) (if to-rm rg rm))
+                             ((and (not is-cmp) (not is-zero) (fx= md 3)) (if to-rm rg rm))
+                             (t -1)))
+                   (alu-esc (and (not is-cmp) (or (fx= rg 4) (fx= rg 5)))))
+              (ins-modrm off (modrm-end mr) pfx mr (CF-FALL) sk 0 g-reg g-reg2 (gpr-mem-sz pfx is-b)
+                ssrc wm wmem nil t alu-esc -1 0 nil rmk nil))))))))
+
+  ;; Decode Group 1 `80`/`81`/`83` ALU with imm8/imm32 (`80` is byte-only and NEVER widens to 64-bit!).
+  (def- dec-grp1 ((s str) (off i64) (p i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s p lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let* ((is-b (fx= op 128)) (iz (if (fx= op 129) (imm-sz pfx) 1))
+              (q (modrm-end mr)) (end (fx+ q iz)))
+         (if (fx> end lim) (res/Err "truncated Group 1 immediate")
+           (let* ((imm (cond ((fx= iz 1) (rd-i8 s q)) ((fx= iz 4) (rd-i32 s q)) (t (rd-u16 s q))))
+                  (g (fxand (modrm-rg mr) 7)) (md (modrm-md mr)) (rm (modrm-rm mr))
+                  (w64 (and (not is-b) (fx= (pfx-rx-w pfx) 1))) (is-cmp (fx= g 7))
+                  (wm (if (and (not is-cmp) (fx= md 3)) (gbit-op rm is-b pfx) 0))
+                  (rmk (if (fx= md 3) (gbit-op rm is-b pfx) 0))
+                  (wmem (and (not is-cmp) (not (fx= md 3))))
+                  (sk (cond
+                        ((and (not is-b) (fx= md 3) (fx= rm 4) (not is-cmp))
+                         (cond
+                           ((and w64 (or (fx= g 5) (fx= g 0))) (SK-RSP-DELTA))
+                           ((and w64 (fx= g 4) (fx< imm 0)
+                                 (let ((a (fx- 0 imm))) (and (fx>= a 16) (fx<= a 4096) (fx= (fxand a (fx- a 1)) 0))))
+                            (SK-RSP-ALIGN))
+                           (t (SK-RSP-DYN))))
+                        ((and w64 (fx= md 3) (fx= g 0) (fx> imm 0)) (SK-ADD-IMM-REG))
+                        ((and w64 (fx= md 3) (fx= g 0) (fx< imm 0) (fx> imm -2147483648)) (SK-SUB-IMM-REG))
+                        ((and w64 (fx= md 3) (fx= g 5) (fx> imm 0)) (SK-SUB-IMM-REG))
+                        (t (SK-NONE))))
+                  (simm (cond ((and (fx= sk (SK-RSP-DELTA)) (fx= g 0)) (fx- 0 imm))
+                              ((fx= sk (SK-RSP-ALIGN)) (fx- 0 imm))
+                              ((and (fx= sk (SK-SUB-IMM-REG)) (fx= g 0)) (fx- 0 imm)) (t imm)))
+                  (roff (cond ((fx= (modrm-disp-len mr) 4) (modrm-disp-off mr))
+                              ((and (fx= iz 4) (not (fx= (fxand wm 16) 0))) -1)
+                              ((fx= iz 4) q) (t -1)))
+                  (rlen (if (fx>= roff 0) 4 0)))
+             (ins-modrm off end pfx mr (CF-FALL) sk simm (if wmem -1 rm) -1 (gpr-mem-sz pfx is-b) 0
+               wm wmem nil t nil roff rlen (not (fx= (fxand wm 16) 0)) rmk nil)))))))
+
+  ;; Decode `88..8E` (`mov`/`lea`) with exact byte-op safety, exact-store, escape detection & TC-limit tracking.
+  (def- dec-mov-lea ((s str) (off i64) (p i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s p lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let* ((end (modrm-end mr)) (md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+              (bs (modrm-base mr)) (ix (modrm-idx mr)) (dp (modrm-disp mr))
+              (w1 (fx= (pfx-rx-w pfx) 1)) (spfx (pfx-seg-pfx pfx))
+              (part16 (and (pfx-has-66 pfx) (not w1))))
+         (cond
+           ((fx= op 141) ;; LEA reg, [mem] (enforces exact 64-bit width via `SK-LEA64`: REX.W=1, no 0x66, no 0x67!)
+            (if (fx= md 3) (res/Err "invalid LEA with register operand")
+              (let* ((is-lea64 (and w1 (not (pfx-has-66 pfx)) (not (pfx-has-67 pfx))))
+                     (sk (cond
+                           ((fx= rg 4)
+                            (cond ((and is-lea64 (fx= bs 4) (fx= ix -1)) (SK-RSP-DELTA))
+                                  ((and is-lea64 (fx= bs 5) (fx= ix -1)) (SK-MOV-RSP-RBP))
+                                  (t (SK-RSP-DYN))))
+                           ((and is-lea64 (fx= rg 5) (fx= bs 4) (fx= ix -1) (fx= dp 0)) (SK-MOV-RBP-RSP))
+                           ((and is-lea64 (fx= bs 4) (fx= ix -1) (fx<= dp 0)) (SK-LEA-RSP-OFF))
+                           (is-lea64 (SK-LEA64))
+                           (t (SK-NONE))))
+                     (simm (cond ((fx= sk (SK-RSP-DELTA)) (fx- 0 dp)) ((fx= sk (SK-LEA-RSP-OFF)) (fx- 0 dp)) (t dp)))
+                     (is-local-rbp (and is-lea64 (fx= bs 5) (fx= ix -1) (fx< dp 0) (not (fx= rg 4)) (not (fx= rg 5))))
+                     (esc (and (or (fx= bs 4) (fx= bs 5) (fx= ix 4) (fx= ix 5))
+                               (not is-local-rbp)
+                               (not (fx= sk (SK-MOV-RBP-RSP))) (not (fx= sk (SK-MOV-RSP-RBP)))
+                               (not (fx= sk (SK-RSP-DELTA)))))
+                     (rmk (fxor (fxor (gbit bs) (gbit ix)) (if part16 (gbit rg) 0))))
+                (ins-modrm off end pfx mr (CF-FALL) sk simm rg -1 0 0 (gbit rg) nil nil nil esc -1 0 (fx= rg 4) rmk nil))))
+           ((or (fx= op 136) (fx= op 137)) ;; MOV r/m, reg (exact fixed-offset store; flags `%rsp`/`%rbp` escape!)
+            (let* ((is-b (fx= op 136)) (w64 (and (not is-b) w1)) (part (or is-b part16))
+                   (wmem (not (fx= md 3))) (wm (if (fx= md 3) (gbit-op rm is-b pfx) 0))
+                   (rmk (if (and (fx= md 3) part) (fxor (gbit-op rg is-b pfx) (gbit-op rm is-b pfx)) (gbit-op rg is-b pfx)))
+                   (sk (cond
+                         ((and w64 (fx= md 3) (fx= rm 5) (fx= rg 4)) (SK-MOV-RBP-RSP))
+                         ((and w64 (fx= md 3) (fx= rm 4) (fx= rg 5)) (SK-MOV-RSP-RBP))
+                         ((and w64 (fx= md 3) (fx= rm 4) (not (fx= rg 4))) (SK-RESTORE-RSP-REG))
+                         ((and w64 (fx= md 3) (fx= rg 4) (not (fx= rm 4))) (SK-SAVE-RSP))
+                         ((and w64 wmem (fx= spfx 0) (fx= ix -1) (or (fx= bs 4) (fx= bs 5))
+                               (not (fx= rg 4)) (not (fx= rg 5))) (SK-SPILL-REG))
+                         (t (SK-NONE))))
+                   (sreg (cond ((fx= sk (SK-RESTORE-RSP-REG)) rg) ((fx= sk (SK-SAVE-RSP)) rm)
+                               ((and w64 (fx= md 3) (fx= sk (SK-NONE))) rm) (t rg)))
+                   (sreg2 (if (and w64 (fx= md 3) (fx= sk (SK-NONE))) rg -1))
+                   (esc (and (or (fx= rg 4) (fx= rg 5)) (not (fx= sk (SK-MOV-RBP-RSP))) (not (fx= sk (SK-MOV-RSP-RBP))))))
+              (ins-modrm off end pfx mr (CF-FALL) sk 0 sreg sreg2 (gpr-mem-sz pfx is-b) 0 wm wmem t nil esc -1 0
+                (not (fx= (fxand wm 16) 0)) rmk nil)))
+           ((or (fx= op 138) (fx= op 139)) ;; MOV reg, r/m
+            (let* ((is-b (fx= op 138)) (w64 (and (not is-b) w1)) (part (or is-b part16))
+                   (wm (gbit-op rg is-b pfx))
+                   (rmk (fxor (if (fx= md 3) (gbit-op rm is-b pfx) 0) (if part (gbit-op rg is-b pfx) 0)))
+                   (ssrc (if (and w64 (not (fx= md 3)) (not (fx= rg 4))) (tc-slim-src mr pfx) 0))
+                   (sk (cond
+                         ((and w64 (fx= md 3) (fx= rg 5) (fx= rm 4)) (SK-MOV-RBP-RSP))
+                         ((and w64 (fx= md 3) (fx= rg 4) (fx= rm 5)) (SK-MOV-RSP-RBP))
+                         ((and w64 (fx= md 3) (fx= rg 4) (not (fx= rm 4))) (SK-RESTORE-RSP-REG))
+                         ((and w64 (fx= md 3) (fx= rm 4) (not (fx= rg 4))) (SK-SAVE-RSP))
+                         ((fx> ssrc 0) (SK-LOAD-SLIM))
+                         ((and w64 (not (fx= md 3)) (fx= spfx 0) (fx= ix -1) (or (fx= bs 4) (fx= bs 5))
+                               (not (fx= rg 4)) (not (fx= rg 5))) (SK-RELOAD-REG))
+                         ((and w64 (not (fx= md 3)) (not (fx= rg 4))) (SK-LOAD))
+                         (t (SK-NONE))))
+                   (sreg (if (fx= sk (SK-RESTORE-RSP-REG)) rm rg))
+                   (sreg2 (if (and w64 (fx= md 3) (fx= sk (SK-NONE))) rm -1))
+                   (esc (and (fx= md 3) (or (fx= rm 4) (fx= rm 5))
+                             (not (fx= sk (SK-MOV-RBP-RSP))) (not (fx= sk (SK-MOV-RSP-RBP))))))
+              (ins-modrm off end pfx mr (CF-FALL) sk 0 sreg sreg2 (gpr-mem-sz pfx is-b) ssrc wm nil nil nil esc -1 0
+                (not (fx= (fxand wm 16) 0)) rmk nil)))
+           (t (res/Err (cat "unsupported mov/seg op " (str op)))))))))
+
+  ;; Decode `C6`/`C7` (`mov r/m, imm`, strictly rejecting `c7 /1../7` including `c7 f8` `xbegin`!).
+  (def- dec-mov-imm-rm ((s str) (off i64) (p i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s p lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((g (fxand (modrm-rg mr) 7)) (is-b (fx= op 198)))
+         (if (not (fx= g 0)) (res/Err (cat "unsupported C6/C7 /" (str g) " (xbegin/xabort rejected)"))
+           (let* ((iz (if is-b 1 (imm-sz pfx))) (q (modrm-end mr)) (end (fx+ q iz)))
+             (if (fx> end lim) (res/Err "truncated C6/C7 immediate")
+               (let* ((md (modrm-md mr)) (rm (modrm-rm mr))
+                      (part (or is-b (and (pfx-has-66 pfx) (fx= (pfx-rx-w pfx) 0))))
+                      (wm (if (fx= md 3) (gbit-op rm is-b pfx) 0))
+                      (rmk (if (and (fx= md 3) part) (gbit-op rm is-b pfx) 0))
+                      (wmem (not (fx= md 3)))
+                      (roff (cond ((fx= (modrm-disp-len mr) 4) (modrm-disp-off mr)) ((fx= iz 4) q) (t -1)))
+                      (rlen (if (fx>= roff 0) 4 0)))
+                 (ins-modrm off end pfx mr (CF-FALL) (SK-NONE) 0 (if wmem -1 rm) -1 (gpr-mem-sz pfx is-b) 0
+                   wm wmem t nil nil roff rlen (not (fx= (fxand wm 16) 0)) rmk nil)))))))))
+
+  ;; Decode `F6`/`F7` (Group 3: `test`/`not`/`neg`/`mul`/`imul`/`div`/`idiv`).
+  (def- dec-grp3 ((s str) (off i64) (p i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s p lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let* ((g (fxand (modrm-rg mr) 7)) (is-b (fx= op 246))
+              (iz (if (or (fx= g 0) (fx= g 1)) (if is-b 1 (imm-sz pfx)) 0))
+              (end (fx+ (modrm-end mr) iz)))
+         (cond
+           ((fx> end lim) (res/Err "truncated Group 3 immediate"))
+           ((fx= g 1) (res/Err "unsupported undocumented F6/F7 /1"))
+           (t
+            (let* ((md (modrm-md mr)) (rm (modrm-rm mr))
+                   (rm-b (if (fx= md 3) (gbit-op rm is-b pfx) 0))
+                   (wm (cond ((fx= g 0) 0) ((or (fx= g 2) (fx= g 3)) rm-b)
+                             (t (if is-b 1 5))))
+                   (rmk (cond ((or (fx= g 0) (fx= g 2) (fx= g 3)) rm-b)
+                              ((or (fx= g 4) (fx= g 5)) (fxor 1 rm-b))
+                              (t (fxor (if is-b 1 5) rm-b))))
+                   (wmem (and (or (fx= g 2) (fx= g 3)) (not (fx= md 3)))))
+              (ins-mr off end pfx mr (if wmem -1 rm) (gpr-mem-sz pfx is-b) wm
+                wmem (not (fx= g 2)) rmk nil))))))))
+
+  ;; Decode `FE`/`FF` (Group 4/5: `inc`/`dec`/`call*`/`jmp*`/`push r/m`; reject far call/jmp and 66-pfx!).
+  (def- dec-grp45 ((s str) (off i64) (p i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s p lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let* ((g (fxand (modrm-rg mr) 7)) (md (modrm-md mr)) (rm (modrm-rm mr))
+              (end (modrm-end mr)) (is-b (fx= op 254)))
+         (cond
+           ((and is-b (fx> g 1)) (res/Err "invalid FE /2../7"))
+           ((or (fx= g 0) (fx= g 1))
+            (let ((b (if (fx= md 3) (gbit-op rm is-b pfx) 0)))
+              (ins-mr off end pfx mr (if (fx= md 3) rm -1) (gpr-mem-sz pfx is-b) b (not (fx= md 3)) t b nil)))
+           ((or (fx= g 2) (fx= g 4))
+            (if (pfx-has-66 pfx) (res/Err "16-bit 66-prefixed indirect call/jmp unsupported")
+              (ins-modrm off end pfx mr (if (fx= g 2) (CF-ICALL) (CF-IJMP)) (SK-NONE) 0 rm -1 8 0
+                (if (fx= g 2) 4039 0) (fx= g 2) nil (fx= g 2) nil -1 0 nil 0 nil)))
+           ((fx= g 6)
+            (if (pfx-has-66 pfx) (res/Err "16-bit 66-prefixed push r/m unsupported")
+              (ins-modrm-x off end pfx mr (CF-FALL) (if (fx= md 3) (SK-PUSH-REG) (SK-RSP-DELTA)) 8
+                (if (fx= md 3) rm -1) -1 8 0 16 t nil nil
+                (and (fx= md 3) (or (fx= rm 4) (fx= rm 5))) -1 0 t 16 nil (not (fx= md 3)))))
+           (t (res/Err (cat "unsupported FF /" (str g) " (far call/jmp)"))))))))
+
+  ;; Decode 2-byte `0F` opcode map using a strict allowlist (UD0 `0F FF` rejected as unsupported!).
+  (def- dec-0f ((s str) (off i64) (p i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (if (fx>= p lim) (res/Err "truncated 0F opcode")
+      (let* ((op (byte s p)) (q (fx+ p 1)) (hf3 (pfx-has-f3 pfx)))
+        (cond
+          ((fx= op 56) (dec-0f38 s off q lim pfx))
+          ((fx= op 58) (dec-0f3a s off q lim pfx))
+          ((and (fx>= op 128) (fx<= op 143)) ;; Jcc rel32
+           (cond ((pfx-has-66 pfx) (res/Err "16-bit 66-prefixed Jcc unsupported"))
+                 ((fx> (fx+ q 4) lim) (res/Err "truncated Jcc rel32"))
+                 (t (ins-cf off (fx+ q 4) (CF-JCC) (fx- op 128) (rd-i32 s q) q 4))))
+          ((fx= op 5) (ins-s off q (CF-SYSCALL) (SK-NONE) 0 -1 2051 t t 0)) ;; syscall
+          ((fx= op 11) (ins-s off q (CF-TRAP) (SK-NONE) 0 -1 0 nil nil 0)) ;; ud2 (`0F FF` ud0 rejected!)
+          ((fx= op 162) (ins-s off q (CF-FALL) (SK-NONE) 0 -1 15 nil nil 0)) ;; cpuid
+          ((fx= op 49) (ins-s off q (CF-FALL) (SK-NONE) 0 -1 5 nil nil 0)) ;; rdtsc
+          ((and (fx>= op 200) (fx<= op 207)) ;; bswap reg
+           (let ((r (fxor (fx- op 200) (fxshl (pfx-rx-b pfx) 3))))
+             (ins-s off q (CF-FALL) (SK-NONE) 0 r (gbit r) nil nil (gbit r))))
+          ((fx= op 30) ;; endbr64 (`f3 0f 1e fa`) accepted as pure nop; reject all other 0f 1e!
+           (if (and hf3 (fx< q lim) (fx= (byte s q) 250))
+             (ins-s off (fx+ q 1) (CF-FALL) (SK-NONE) 0 -1 0 nil nil 0)
+             (res/Err "unsupported 0F 1E opcode")))
+          ((fx= op 1) (dec-0f01 s off q lim pfx))
+          ((or (fx= op 31) (fx= op 24)) (dec-0f-nop s off q lim pfx)) ;; multi-byte NOP / prefetch
+          ((fx= op 174) (dec-0fae s off q lim pfx)) ;; rd/wrfsgsbase, fences, mxcsr
+          ((and (fx>= op 64) (fx<= op 79)) (dec-0f-gpr-dest s off q lim pfx nil nil t t)) ;; cmovcc
+          ((and (fx>= op 144) (fx<= op 159)) (dec-0f-setcc s off q lim pfx)) ;; setcc
+          ((fx= op 184) ;; popcnt requires F3 prefix!
+           (if hf3 (dec-0f-gpr-dest s off q lim pfx t nil t nil) (res/Err "unsupported 0F B8 without F3 prefix")))
+          ((or (fx= op 175) (fx= op 182) (fx= op 183) (fx= op 188) (fx= op 189) (fx= op 190) (fx= op 191))
+           (let ((rd-d (or (fx= op 175) (fx= op 188) (fx= op 189))))
+             (dec-0f-gpr-dest s off q lim pfx rd-d nil t rd-d)))
+          ((or (fx= op 163) (fx= op 171) (fx= op 179) (fx= op 187)) (dec-0f-bt s off q lim op pfx))
+          ((fx= op 186) (dec-0f-bt-imm s off q lim pfx))
+          ((or (fx= op 164) (fx= op 165) (fx= op 172) (fx= op 173))
+           (dec-0f-shd s off q lim (or (fx= op 164) (fx= op 172)) pfx))
+          ((or (fx= op 176) (fx= op 177) (fx= op 192) (fx= op 193)) (dec-0f-atomic s off q lim op pfx))
+          ((fx= op 199) (dec-0fc7 s off q lim pfx))
+          ((or (fx= op 44) (fx= op 45) (fx= op 215)) (dec-0f-gpr-dest s off q lim pfx nil nil nil nil)) ;; cvt*2si/pmovmskb
+          ((fx= op 195) (dec-0f-rm-write s off q lim pfx nil t)) ;; movnti mem, reg
+          ((fx= op 126) (if hf3 (dec-0f-xmm s off q lim pfx 0 8 nil nil nil nil) (dec-0f-rm-write s off q lim pfx nil nil)))
+          ((fx= op 127) (dec-0f-xmm s off q lim pfx 0 16 t nil nil nil)) ;; movdqa/dqu mem, xmm (16B, non-exact!)
+          ((fx= op 247) ;; maskmovdqu writes (%rdi) EVEN WHEN mod==3!
+           (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+             ((res/Err e) (res/Err e))
+             ((res/Ok mr) (ins-mr off (modrm-end mr) pfx mr -1 16 0 t nil 128 nil))))
+          ((or (fx= op 16) (fx= op 17) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 21) (fx= op 22) (fx= op 23)
+               (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 46) (fx= op 47)
+               (and (fx>= op 80) (fx<= op 111)) (fx= op 116) (fx= op 117) (fx= op 118)
+               (and (fx>= op 208) (fx<= op 254)))
+           (dec-0f-sse-core s off q lim op pfx))
+          ((or (fx= op 112) (fx= op 113) (fx= op 114) (fx= op 115) (fx= op 194) (fx= op 196) (fx= op 197) (fx= op 198))
+           (dec-0f-sse-imm8 s off q lim op pfx))
+          (t (res/Err (cat "unsupported 2-byte opcode 0F " (str op))))))))
+
+  ;; Decode `0F 01` allowlist (`xgetbv` = `d0`, `rdtscp` = `f9`; reject `xend`/`xtest`/system ops).
+  (def- dec-0f01 ((s str) (off i64) (q i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (if (fx>= q lim) (res/Err "truncated 0F 01")
+      (let ((m (byte s q)))
+        (cond ((fx= m 208) (ins-s off (fx+ q 1) (CF-FALL) (SK-NONE) 0 -1 5 nil nil 0))
+              ((fx= m 249) (ins-s off (fx+ q 1) (CF-FALL) (SK-NONE) 0 -1 7 nil nil 0))
+              (t (res/Err (cat "unsupported 0F 01 " (str m))))))))
+
+  ;; Decode `0F 1F` / `0F 18` pure NOP / prefetch (no GPR write, no memory write, no flag write).
+  (def- dec-0f-nop ((s str) (off i64) (q i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr) (ins-mr off (modrm-end mr) pfx mr -1 0 0 nil nil 0 nil))))
+
+  ;; Decode `0F AE` allowlist (`rdfsbase`/`rdgsbase`/`wrfsbase`/`wrgsbase` tagged `SK-WRGSBASE`/fences/`mxcsr`).
+  (def- dec-0fae ((s str) (off i64) (q i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((g (fxand (modrm-rg mr) 7)) (md (modrm-md mr)) (rm (modrm-rm mr)))
+         (cond
+           ((and (pfx-has-f3 pfx) (fx= md 3) (or (fx= g 0) (fx= g 1))) ;; rdfsbase/rdgsbase writes rm (rdgsbase tags ssrc=1!)
+            (ins-modrm off (modrm-end mr) pfx mr (CF-FALL) (SK-NONE) 0 rm -1 0 (if (fx= g 1) 1 0) (gbit rm) nil nil nil nil -1 0 nil 0 nil))
+           ((and (pfx-has-f3 pfx) (fx= md 3) (or (fx= g 2) (fx= g 3))) ;; wrfsbase / wrgsbase!
+            (ins-modrm off (modrm-end mr) pfx mr (CF-FALL) (if (fx= g 3) (SK-WRGSBASE) (SK-NONE))
+              0 rm -1 0 0 0 nil nil nil nil -1 0 nil (gbit rm) t))
+           ((and (not (pfx-has-66 pfx)) (not (pfx-has-f2 pfx)) (not (pfx-has-f3 pfx))
+                 (fx= md 3) (or (fx= g 5) (fx= g 6) (fx= g 7))) ;; lfence/mfence/sfence ONLY (rejects 66 tpause / f2 umwait!)
+            (ins-modrm off (modrm-end mr) pfx mr (CF-FALL) (SK-NONE) 0 -1 -1 0 0 0 nil nil nil nil -1 0 nil 0 nil))
+           ((and (not (fx= md 3)) (or (fx= g 2) (fx= g 3) (fx= g 7))) ;; ldmxcsr / stmxcsr / clflush
+            (ins-mr off (modrm-end mr) pfx mr -1 4 0 (fx= g 3) nil 0 nil))
+           (t (res/Err (cat "unsupported 0F AE /" (str g)))))))))
+
+  ;; Decode `0F` instruction whose destination is GPR `modrm.rg`.
+  (def- dec-0f-gpr-dest ((s str) (off i64) (q i64) (lim i64) (pfx Pfx) (wfl bool) (wmem bool)
+                         (src-gpr bool) (rd-dst bool)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let* ((md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+              (part16 (and (pfx-has-66 pfx) (fx= (pfx-rx-w pfx) 0)))
+              (rmk (fxor (if (and src-gpr (fx= md 3)) (gbit rm) 0)
+                     (if (or rd-dst part16) (gbit rg) 0))))
+         (ins-mr off (modrm-end mr) pfx mr rg 8 (gbit rg) wmem wfl rmk nil)))))
+
+  ;; Decode `0F` instruction writing `r/m` (`movd/q r/m, xmm`, `movnti`, `movbe`).
+  (def- dec-0f-rm-write ((s str) (off i64) (q i64) (lim i64) (pfx Pfx) (wfl bool) (src-gpr bool)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((md (modrm-md mr)) (rm (modrm-rm mr))
+             (rmk (if src-gpr (gbit (modrm-rg mr)) 0)))
+         (ins-mr off (modrm-end mr) pfx mr rm 8 (if (fx= md 3) (gbit rm) 0) (not (fx= md 3)) wfl rmk nil)))))
+
+  ;; Decode `0F 90..9F` `setcc r/m8` (exact high-byte 8-bit register mapping; partial 8-bit preserves upper bits!).
+  (def- dec-0f-setcc ((s str) (off i64) (q i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let* ((md (modrm-md mr)) (rm (modrm-rm mr))
+              (b (if (fx= md 3) (gbit8 rm (pfx-has-rex pfx)) 0)))
+         (ins-mr off (modrm-end mr) pfx mr (if (fx= md 3) rm -1) 1 b (not (fx= md 3)) nil b nil)))))
+
+  ;; Decode `0F A3/AB/B3/BB` (`bt`/`bts`/`btr`/`btc`; memory bit-ops have `exact-store = nil`!).
+  (def- dec-0f-bt ((s str) (off i64) (q i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((mod-p (not (fx= op 163))) (md (modrm-md mr)) (rm (modrm-rm mr)))
+         (ins-mr off (modrm-end mr) pfx mr (if (fx= md 3) rm -1) 8 (if (and mod-p (fx= md 3)) (gbit rm) 0)
+           (and mod-p (not (fx= md 3))) t (fxor (gbit (modrm-rg mr)) (if (fx= md 3) (gbit rm) 0)) nil)))))
+
+  ;; Decode `0F BA /4../7` (`bt`/`bts`/`btr`/`btc r/m, imm8`).
+  (def- dec-0f-bt-imm ((s str) (off i64) (q i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((g (fxand (modrm-rg mr) 7)) (end (fx+ (modrm-end mr) 1)))
+         (cond ((fx< g 4) (res/Err "invalid 0F BA /0../3"))
+               ((fx> end lim) (res/Err "truncated 0F BA imm8"))
+               (t (let ((mod-p (not (fx= g 4))) (md (modrm-md mr)) (rm (modrm-rm mr)))
+                    (ins-mr off end pfx mr (if (fx= md 3) rm -1) 8 (if (and mod-p (fx= md 3)) (gbit rm) 0)
+                      (and mod-p (not (fx= md 3))) t (if (fx= md 3) (gbit rm) 0) nil))))))))
+
+  ;; Decode `shld`/`shrd` (`0F A4/A5/AC/AD`).
+  (def- dec-0f-shd ((s str) (off i64) (q i64) (lim i64) (has-i8 bool) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((end (fx+ (modrm-end mr) (if has-i8 1 0))))
+         (if (fx> end lim) (res/Err "truncated shld/shrd imm8")
+           (let ((md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr)))
+             (ins-modrm off end pfx mr (CF-FALL) (SK-NONE) 0 (if (fx= md 3) rm -1) -1 8 0
+               (if (fx= md 3) (gbit rm) 0) (not (fx= md 3)) nil t (or (fx= rg 4) (fx= rg 5)) -1 0 nil
+               (fxor (gbit rg) (fxor (if (fx= md 3) (gbit rm) 0) (if has-i8 0 2))) nil)))))))
+
+  ;; Decode `cmpxchg` (`0F B0/B1`, writes `rax` + `rm`) and `xadd` (`0F C0/C1`, writes `rg` + `rm`)!
+  (def- dec-0f-atomic ((s str) (off i64) (q i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let* ((is-b (or (fx= op 176) (fx= op 192)))
+              (is-xadd (or (fx= op 192) (fx= op 193)))
+              (md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+              (wm0 (if is-xadd (gbit-op rg is-b pfx) 1))
+              (wm (if (fx= md 3) (fxor wm0 (gbit-op rm is-b pfx)) wm0))
+              (rmk (fxor (if is-xadd (gbit-op rg is-b pfx) (fxor 1 (gbit-op rg is-b pfx)))
+                     (if (fx= md 3) (gbit-op rm is-b pfx) 0))))
+         (ins-modrm off (modrm-end mr) pfx mr (CF-FALL) (SK-NONE) 0 (if (fx= md 3) rm rg) -1 (if is-b 1 8) 0
+           wm (not (fx= md 3)) nil t (or (fx= rg 4) (fx= rg 5)) -1 0 nil rmk nil)))))
+
+  ;; Decode `0F C7` (`cmpxchg8b/16b` /1, `rdrand` /6, `rdseed` /7 -- writes `rm` so `%rsp` fails closed!).
+  (def- dec-0fc7 ((s str) (off i64) (q i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((g (fxand (modrm-rg mr) 7)) (md (modrm-md mr)) (rm (modrm-rm mr)))
+         (cond
+           ((and (fx= g 1) (not (fx= md 3))) (ins-mr off (modrm-end mr) pfx mr -1 16 5 t t 15 nil))
+           ((and (fx= md 3) (or (fx= g 6) (fx= g 7)))
+            (ins-mr off (modrm-end mr) pfx mr rm 0 (gbit rm) nil t
+              (if (and (pfx-has-66 pfx) (fx= (pfx-rx-w pfx) 0)) (gbit rm) 0) nil))
+           (t (res/Err (cat "unsupported 0F C7 /" (str g)))))))))
+
+  ;; Decode standard SSE/SSE2 0F opcodes (non-imm8); ONLY scalar `movss`/`movsd` (`f3/f2 0f 11`) are `exact-store`!
+  (def- dec-0f-sse-core ((s str) (off i64) (q i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (let* ((is-st (or (fx= op 17) (fx= op 19) (fx= op 23) (fx= op 41) (fx= op 43) (fx= op 214) (fx= op 231)))
+           (is-sc11 (and (fx= op 17) (or (pfx-has-f2 pfx) (pfx-has-f3 pfx))
+                         (not (and (pfx-has-f2 pfx) (pfx-has-f3 pfx)))))
+           (msz (cond ((and is-sc11 (pfx-has-f2 pfx)) 8) ((and is-sc11 (pfx-has-f3 pfx)) 4) (t 16)))
+           (is-fl (or (fx= op 46) (fx= op 47)))
+           (is-msk (fx= op 80))
+           (gpr-src (or (fx= op 110) (and (fx= op 42) (or (pfx-has-f2 pfx) (pfx-has-f3 pfx))))))
+      (if is-msk (dec-0f-gpr-dest s off q lim pfx nil nil nil nil)
+        (dec-0f-xmm s off q lim pfx 0 msz is-st is-sc11 is-fl gpr-src))))
+
+  ;; Decode SSE/SSE2 0F opcodes with trailing imm8.
+  (def- dec-0f-sse-imm8 ((s str) (off i64) (q i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (if (fx= op 197) ;; pextrw reg, xmm, imm8 -> writes GPR `rg`!
+      (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+        ((res/Err e) (res/Err e))
+        ((res/Ok mr)
+         (if (fx> (fx+ (modrm-end mr) 1) lim) (res/Err "truncated pextrw imm8")
+           (ins-modrm off (fx+ (modrm-end mr) 1) pfx mr (CF-FALL) (SK-NONE) 0 (modrm-rg mr) -1 0 0
+             (gbit (modrm-rg mr)) nil nil nil nil -1 0 nil 0 nil))))
+      (dec-0f-xmm s off q lim pfx 1 16 nil nil nil (fx= op 196))))
+
+  ;; Decode pure XMM instruction with `imm-n` trailing bytes & explicit `msz` (never guesses 4B on `movdqu`!).
+  ;; When `gpr-src == t` (e.g. `movd/q xmm, r/m`, `cvtsi2sd`, `pinsrw/b/d/q`), sets `rmask = bit(rm)` & `non-gpr-wr = t`.
+  (def- dec-0f-xmm ((s str) (off i64) (q i64) (lim i64) (pfx Pfx) (imm-n i64) (msz i64)
+                    (is-st bool) (is-ex bool) (wfl bool) (gpr-src bool)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((end (fx+ (modrm-end mr) imm-n)))
+         (if (fx> end lim) (res/Err "truncated SSE immediate")
+           (let ((rmk (if (and gpr-src (fx= (modrm-md mr) 3)) (gbit (modrm-rm mr)) 0)))
+             (ins-modrm off end pfx mr (CF-FALL) (SK-NONE) 0 -1 -1 msz 0 0
+               (and is-st (not (fx= (modrm-md mr) 3))) is-ex wfl nil -1 0 nil rmk gpr-src)))))))
+
+  ;; Decode 3-byte `0F 38` allowlist (`adcx`/`adox`/`movbe`/`crc32`/SSSE3/SSE4.1/AES-NI/KeyLocker/SHA).
+  ;; Strictly separates `66` AES-NI from `F3` Key Locker (`aesenc128kl` etc., which sets EFLAGS!).
+  (def- dec-0f38 ((s str) (off i64) (p i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (if (fx>= p lim) (res/Err "truncated 0F 38 opcode")
+      (let* ((op (byte s p)) (q (fx+ p 1))
+             (h66 (pfx-has-66 pfx)) (hf2 (pfx-has-f2 pfx)) (hf3 (pfx-has-f3 pfx)))
+        (cond
+          ((fx= op 246)
+           (if (or h66 hf3) (dec-0f-gpr-dest s off q lim pfx t nil t t)
+             (res/Err "0F 38 F6 without 66/F3 prefix unsupported")))
+          ((or (fx= op 240) (fx= op 241))
+           (if (and (fx= op 241) (not hf2)) (dec-0f-rm-write s off q lim pfx nil t)
+             (dec-0f-gpr-dest s off q lim pfx nil nil t hf2)))
+          ((and (fx>= op 219) (fx<= op 223)) ;; 66 = AES-NI (no flags); F3 = Key Locker (sets flags!)
+           (cond
+             ((and h66 (not hf2) (not hf3)) (dec-0f-xmm s off q lim pfx 0 16 nil nil nil nil))
+             (hf3 (dec-0f-xmm s off q lim pfx 0 16 t nil t nil))
+             (t (res/Err (cat "unsupported 0F 38 prefix for op " (str op))))))
+          ((or (and (fx>= op 0) (fx<= op 11)) (fx= op 20) (fx= op 21) (fx= op 23)
+               (and (fx>= op 28) (fx<= op 43)) (and (fx>= op 56) (fx<= op 65))
+               (and (fx>= op 200) (fx<= op 205)))
+           (if (or hf2 hf3) (res/Err (cat "unsupported F2/F3 prefix on 0F 38 " (str op)))
+             (dec-0f-xmm s off q lim pfx 0 16 nil nil (fx= op 23) nil)))
+          (t (res/Err (cat "unsupported 0F 38 opcode " (str op))))))))
+
+  ;; Decode 3-byte `0F 3A` allowlist (all take imm8; `pextr*`/`extractps` write `rm`; `pcmp*str*` writes `%rcx` + flags!).
+  (def- dec-0f3a ((s str) (off i64) (p i64) (lim i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (if (fx>= p lim) (res/Err "truncated 0F 3A opcode")
+      (let ((op (byte s p)) (q (fx+ p 1)))
+        (cond
+          ((or (fx= op 20) (fx= op 21) (fx= op 22) (fx= op 23)) ;; pextrb/w/d/q + extractps -> writes `rm`!
+           (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+             ((res/Err e) (res/Err e))
+             ((res/Ok mr)
+              (let ((end (fx+ (modrm-end mr) 1)) (md (modrm-md mr)) (rm (modrm-rm mr)))
+                (if (fx> end lim) (res/Err "truncated 0F 3A imm8")
+                  (ins-mr off end pfx mr rm 8 (if (fx= md 3) (gbit rm) 0) (not (fx= md 3)) nil 0 nil))))))
+          ((and (fx>= op 96) (fx<= op 99)) ;; pcmpestrm/i / pcmpistrm/i -> writes %rcx (bit 1) + flags!
+           (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+             ((res/Err e) (res/Err e))
+             ((res/Ok mr)
+              (if (fx> (fx+ (modrm-end mr) 1) lim) (res/Err "truncated pcmpstr imm8")
+                (ins-mr off (fx+ (modrm-end mr) 1) pfx mr -1 16 2 nil t 0 nil)))))
+          ((or (and (fx>= op 8) (fx<= op 15)) (fx= op 32) (fx= op 33) (fx= op 34)
+               (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 68) (fx= op 204) (fx= op 223))
+           (dec-0f-xmm s off q lim pfx 1 16 nil nil nil (or (fx= op 32) (fx= op 34))))
+          (t (res/Err (cat "unsupported 0F 3A opcode " (str op))))))))
+
+  ;; Decode VEX2 (`0xC5`), VEX3 (`0xC4`), and EVEX (`0x62`) using INVERTED conservative defaults!
+  ;; Default: `wmask = 0xffff`, `writes-mem = (mod != 3)`, `writes-flags = t`, `exact-store = nil`;
+  ;; narrowed ONLY on explicitly verified allowlist `(is-evex, map, pp, op)` entries (Opus H2 / Sol H1)!
+  (def- dec-vex-evex ((s str) (off i64) (p i64) (lim i64) (b0 i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (cond
+      ((fx= b0 197) ;; VEX2: C5 [R vvvv L pp] op
+       (if (fx> (fx+ p 2) lim) (res/Err "truncated VEX2")
+         (let* ((v1 (byte s p)) (rx-r (fxand (fxshr (fxxor v1 255) 7) 1))
+                (vvvv (fxand (fxshr (fxxor v1 255) 3) 15)) (pp (fxand v1 3))
+                (vsz (if (fx= (fxand (fxshr v1 2) 1) 0) 16 32)))
+           (dec-vx-body s off (fx+ p 1) lim 1 pp 0 rx-r 0 0 vvvv vsz nil pfx))))
+      ((fx= b0 196) ;; VEX3: C4 [R X B mmmmm] [W vvvv L pp] op
+       (if (fx> (fx+ p 3) lim) (res/Err "truncated VEX3")
+         (let* ((v1 (byte s p)) (v2 (byte s (fx+ p 1)))
+                (rx-r (fxand (fxshr (fxxor v1 255) 7) 1)) (rx-x (fxand (fxshr (fxxor v1 255) 6) 1))
+                (rx-b (fxand (fxshr (fxxor v1 255) 5) 1)) (mm (fxand v1 31))
+                (w (fxand (fxshr v2 7) 1)) (vvvv (fxand (fxshr (fxxor v2 255) 3) 15)) (pp (fxand v2 3))
+                (vsz (if (fx= (fxand (fxshr v2 2) 1) 0) 16 32)))
+           (dec-vx-body s off (fx+ p 2) lim mm pp w rx-r rx-x rx-b vvvv vsz nil pfx))))
+      (t ;; EVEX: 62 [P0] [P1] [P2] op (all EVEX stores have `exact-store = nil` due to disp8*N!)
+       (if (fx> (fx+ p 4) lim) (res/Err "truncated EVEX")
+         (let* ((p0 (byte s p)) (p1 (byte s (fx+ p 1))) (p2 (byte s (fx+ p 2))) (mm (fxand p0 7)))
+           (if (or (not (fx= (fxand p1 4) 4)) (fx= mm 0) (fx> mm 3))
+             (res/Err "invalid EVEX prefix bits")
+             (let* ((rx-r (fxand (fxshr (fxxor p0 255) 7) 1)) (rx-x (fxand (fxshr (fxxor p0 255) 6) 1))
+                    (rx-b (fxand (fxshr (fxxor p0 255) 5) 1)) (w (fxand (fxshr p1 7) 1))
+                    (vvvv (fxand (fxshr (fxxor p1 255) 3) 15)) (pp (fxand p1 3))
+                    (ll (fxand (fxshr p2 5) 3)) (vsz (cond ((fx= ll 0) 16) ((fx= ll 1) 32) (t 64))))
+               (dec-vx-body s off (fx+ p 3) lim mm pp w rx-r rx-x rx-b vvvv vsz t pfx))))))))
+
+  ;; Allowlist VEX/EVEX opcode body decoder.
+  (def- dec-vx-body ((s str) (off i64) (p i64) (lim i64) (mm i64) (pp i64) (w i64)
+                     (rx-r i64) (rx-x i64) (rx-b i64) (vvvv i64) (vsz i64) (is-evex bool) (pfx Pfx))
+    -> (res/Result X64Insn str)
+    (if (fx>= p lim) (res/Err "truncated VEX/EVEX opcode")
+      (let ((op (byte s p)) (q (fx+ p 1)))
+        (cond
+          ((and (not is-evex) (fx= mm 1) (fx= op 119) (fx= pp 0))
+           (ins-s off q (CF-FALL) (SK-NONE) 0 -1 0 nil nil 0))
+          ((and (not is-evex) (fx= mm 1) (fx= op 146)) ;; kmov* k, r -> reads GPR rm, writes mask k!
+           (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 1 0 nil nil 0 t t))
+          ((and (not is-evex) (fx= mm 1) (fx= op 147)) ;; kmov* r, k -> writes GPR rg!
+           (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 1 0 nil nil 0 nil nil))
+          ((and (not is-evex) (fx= mm 1) (or (fx= op 144) (fx= op 145))) ;; kmov* k, k/m | m, k
+           (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 0 0 (fx= op 145) nil 0 nil nil))
+          ((and (not is-evex) (fx= mm 1) (or (fx= op 152) (fx= op 153))) ;; kortest/ktest -> sets flags!
+           (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 0 0 nil t 0 nil nil))
+          ((fx= mm 1) (dec-vx-map1 s off q lim op pp rx-r rx-x rx-b vsz is-evex pfx))
+          ((fx= mm 2) (dec-vx-map2 s off q lim op pp rx-r rx-x rx-b vvvv vsz is-evex pfx))
+          ((fx= mm 3) (dec-vx-map3 s off q lim op pp rx-r rx-x rx-b vsz is-evex pfx))
+          (t (res/Err (cat "unsupported VEX/EVEX map " (str mm))))))))
+
+  ;; Decode VEX/EVEX map 1 (`0F`): defaults `writes-mem = (mod != 3)` except explicit read-only allowlist!
+  (def- dec-vx-map1 ((s str) (off i64) (q i64) (lim i64) (op i64) (pp i64)
+                     (rx-r i64) (rx-x i64) (rx-b i64) (vsz i64) (is-evex bool) (pfx Pfx)) -> (res/Result X64Insn str)
+    (cond
+      ((or (fx= op 44) (fx= op 45) (fx= op 80) (fx= op 215)) ;; vcvt*2si / vmovmsk / vpmovmskb -> GPR rg
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 1 0 nil nil 0 nil nil))
+      ((and is-evex (or (fx= op 120) (fx= op 121))) ;; EVEX vcvt(t)s*2usi -> GPR rg!
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 1 0 nil nil 0 nil nil))
+      ((fx= op 126) ;; vmovd/q r/m, xmm (pp=1 -> writes GPR/mem!) vs vmovq xmm, xmm/m (pp=2)
+       (if (fx= pp 1)
+         (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 2 0 t nil 0 nil nil)
+         (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 0 0 (not (fx= pp 2)) nil 0 nil nil)))
+      ((fx= op 197) (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 1 1 0 nil nil 0 nil nil)) ;; vpextrw r, xmm, i8
+      ((fx= op 247) ;; vmaskmovdqu writes (%rdi) EVEN WHEN mod==3!
+       (match (dec-modrm s q lim rx-r rx-x rx-b)
+         ((res/Err e) (res/Err e))
+         ((res/Ok mr) (ins-mr off (modrm-end mr) pfx mr -1 16 0 t nil 128 nil))))
+      ((or (fx= op 112) (fx= op 113) (fx= op 114) (fx= op 115) (fx= op 194) (fx= op 196) (fx= op 198))
+       (let ((gs (and (fx= op 196) (fx= pp 1))))
+         (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 1 0 0 nil nil 0 gs gs)))
+      ((or (fx= op 16) (fx= op 18) (fx= op 20) (fx= op 21) (fx= op 22) (fx= op 40) (fx= op 42)
+           (fx= op 46) (fx= op 47) (and (fx>= op 81) (fx<= op 111)) (fx= op 116) (fx= op 117) (fx= op 118)
+           (and (fx>= op 208) (fx<= op 213)) (and (fx>= op 216) (fx<= op 230))
+           (and (fx>= op 232) (fx<= op 246)) (and (fx>= op 248) (fx<= op 254)))
+       (let ((gs (or (and (fx= op 110) (fx= pp 1))
+                     (and (fx= op 42) (or (fx= pp 2) (fx= pp 3))))))
+         (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 0 0 nil (or (fx= op 46) (fx= op 47)) 0 gs gs)))
+      ((or (fx= op 17) (fx= op 19) (fx= op 23) (fx= op 41) (fx= op 43) (fx= op 127) (fx= op 214) (fx= op 231))
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 0 0 t nil 0 nil nil))
+      (t (res/Err (cat "unsupported VEX/EVEX map1 opcode " (str op))))))
+
+  ;; Decode VEX/EVEX map 2 (`0F 38`): CONSERVATIVE DEFAULT `writes-mem = (mod != 3)` on all vector ops
+  ;; (automatically catches ALL `vpmov*`, `vpcompress*`, `vmaskmov*`, `vpscatter*`, `sttilecfg`/`tilestored`!).
+  (def- dec-vx-map2 ((s str) (off i64) (q i64) (lim i64) (op i64) (pp i64)
+                     (rx-r i64) (rx-x i64) (rx-b i64) (vvvv i64) (vsz i64) (is-evex bool) (pfx Pfx)) -> (res/Result X64Insn str)
+    (cond
+      ((and (fx>= op 224) (fx<= op 239)) (res/Err "unsupported VEX map2 E0..EF (cmpccxadd rejected)"))
+      ((and (not is-evex) (fx= op 246) (fx= pp 3)) ;; mulx r, vvvv, r/m -> writes BOTH rg AND vvvv (reads rdx + r/m)
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 1 (gbit vvvv) nil nil 4 t nil))
+      ((and (not is-evex) (fx= op 243) (fx= pp 0)) ;; blsr/blsmsk/blsi -> writes vvvv + flags (reads r/m)
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 0 (gbit vvvv) nil t 0 t nil))
+      ((and (not is-evex) (fx= op 242) (fx= pp 0)) ;; andn -> writes rg + flags (reads vvvv + r/m)
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 1 0 nil t (gbit vvvv) t nil))
+      ((and (not is-evex) (fx= op 245) (or (fx= pp 0) (fx= pp 2) (fx= pp 3))) ;; bzhi/pext/pdep
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 1 0 nil (fx= pp 0) (gbit vvvv) t nil))
+      ((and (not is-evex) (fx= op 247)) ;; bextr (pp=0, sets ZF!) / shlx / sarx / shrx
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 0 1 0 nil (fx= pp 0) (gbit vvvv) t nil))
+      ((and (not is-evex) (fx= pp 1) (or (fx= op 14) (fx= op 15) (fx= op 23))) ;; vtestps/pd, vptest -> flags!
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 0 0 nil t 0 nil nil))
+      ;; Pure vector map2 ops: conservatively `writes-mem = (mod != 3)` (`is-st = t`) so ZERO store holes!
+      ((or (and (fx>= op 0) (fx<= op 127)) (and (fx>= op 138) (fx<= op 191)) (and (fx>= op 200) (fx<= op 223)))
+       (let ((gs (and is-evex (fx= pp 1) (or (fx= op 122) (fx= op 123) (fx= op 124)))))
+         (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 0 0 0 t (or (fx= op 14) (fx= op 15) (fx= op 23)) 0 gs gs)))
+      (t (res/Err (cat "unsupported VEX/EVEX map2 opcode " (str op))))))
+
+  ;; Decode VEX/EVEX map 3 (`0F 3A`, imm8): `vextractps` (`23`) writes GPR `rm` when `mod==3`,
+  ;; and ALL vector map3 ops default `writes-mem = (mod != 3)` (covers `vcvtps2ph` `29` & all `vextract*`!).
+  (def- dec-vx-map3 ((s str) (off i64) (q i64) (lim i64) (op i64) (pp i64)
+                     (rx-r i64) (rx-x i64) (rx-b i64) (vsz i64) (is-evex bool) (pfx Pfx)) -> (res/Result X64Insn str)
+    (cond
+      ((and (not is-evex) (fx= op 240) (fx= pp 3)) ;; rorx r, r/m, imm8 -> reads r/m, writes rg
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 1 1 0 nil nil 0 t nil))
+      ((or (fx= op 20) (fx= op 21) (fx= op 22) (fx= op 23)) ;; vpextrb/w/d/q + vextractps -> writes GPR rm / mem!
+       (dec-vx-modrm s off q lim rx-r rx-x rx-b 8 pfx 1 2 0 t nil 0 nil nil))
+      ((and (fx>= op 96) (fx<= op 99)) (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 1 0 2 nil t 0 nil nil))
+      ((or (and (fx>= op 0) (fx<= op 95)) (and (fx>= op 100) (fx<= op 127)) (fx= op 204) (fx= op 223))
+       (let ((gs (or (fx= op 32) (fx= op 34))))
+         (dec-vx-modrm s off q lim rx-r rx-x rx-b vsz pfx 1 0 0 t nil 0 gs gs)))
+      (t (res/Err (cat "unsupported VEX/EVEX map3 opcode " (str op))))))
+
+  ;; Shared VEX/EVEX ModRM decoder (`exact-store = nil` conservatively for all VEX/EVEX; `msz = vsz`!).
+  (def- dec-vx-modrm ((s str) (off i64) (q i64) (lim i64) (rx-r i64) (rx-x i64) (rx-b i64) (vsz i64) (pfx Pfx)
+                      (imm-n i64) (gpr-dest i64) (extra-wm i64) (is-st bool) (wfl bool)
+                      (extra-rmk i64) (rm-gpr bool) (ngw bool)) -> (res/Result X64Insn str)
+    (match (dec-modrm s q lim rx-r rx-x rx-b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mr)
+       (let ((end (fx+ (modrm-end mr) imm-n)))
+         (if (fx> end lim) (res/Err "truncated VEX/EVEX immediate")
+           (let* ((md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+                  (wm0 (cond ((fx= gpr-dest 1) (gbit rg)) ((and (fx= gpr-dest 2) (fx= md 3)) (gbit rm)) (t 0)))
+                  (wm (fxor wm0 extra-wm))
+                  (rmk (fxor extra-rmk (if (and rm-gpr (fx= md 3)) (gbit rm) 0)))
+                  (wmem (and is-st (not (fx= md 3)))))
+             (ins-mr off end pfx mr (if (fx= gpr-dest 1) rg rm) vsz wm wmem wfl rmk ngw)))))))
+
+  ;; Decode primary 1-byte opcodes `0x50..0x8F` using strict allowlist & 66-prefix rejection.
+  (def- dec-primary-hi ((s str) (off i64) (q i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (let ((w1 (fx= (pfx-rx-w pfx) 1)) (h66 (pfx-has-66 pfx)))
+      (cond
+        ((and (fx>= op 80) (fx<= op 87)) ;; push r64
+         (if h66 (res/Err "16-bit 66-prefixed push reg unsupported")
+           (ins-s off q (CF-FALL) (SK-PUSH-REG) 8 (fxor (fx- op 80) (fxshl (pfx-rx-b pfx) 3)) 16 t nil 16)))
+        ((and (fx>= op 88) (fx<= op 95)) ;; pop r64
+         (if h66 (res/Err "16-bit 66-prefixed pop reg unsupported")
+           (let ((r (fxor (fx- op 88) (fxshl (pfx-rx-b pfx) 3))))
+             (ins-s off q (CF-FALL) (if (fx= r 4) (SK-RSP-DYN) (SK-POP-REG)) -8 r (fxor 16 (gbit r)) nil nil 16))))
+        ((fx= op 99) (dec-0f-gpr-dest s off q lim pfx nil nil t nil)) ;; movsxd
+        ((or (fx= op 104) (fx= op 106)) ;; push imm32 / imm8
+         (if h66 (res/Err "16-bit 66-prefixed push imm unsupported")
+           (let ((iz (if (fx= op 104) 4 1)))
+             (if (fx> (fx+ q iz) lim) (res/Err "truncated push imm")
+               (mk-ins off (fx+ q iz) (CF-FALL) 0 0 (SK-RSP-DELTA) 8 -1 -1 -1 0 -1 8 0 0 16 t nil nil nil -1 0 t 16 nil)))))
+        ((or (fx= op 105) (fx= op 107)) ;; imul reg, r/m, imm
+         (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+           ((res/Err e) (res/Err e))
+           ((res/Ok mr)
+            (let* ((end (fx+ (modrm-end mr) (if (fx= op 105) (imm-sz pfx) 1)))
+                   (md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+                   (rmk (fxor (if (fx= md 3) (gbit rm) 0) (if (and h66 (not w1)) (gbit rg) 0))))
+              (if (fx> end lim) (res/Err "truncated imul imm")
+                (ins-mr off end pfx mr rg 8 (gbit rg) nil t rmk nil))))))
+        ((and (fx>= op 112) (fx<= op 127)) ;; Jcc rel8 (reject 66-prefixed!)
+         (cond (h66 (res/Err "16-bit 66-prefixed Jcc rel8 unsupported"))
+               ((fx> (fx+ q 1) lim) (res/Err "truncated Jcc rel8"))
+               (t (ins-cf off (fx+ q 1) (CF-JCC) (fx- op 112) (rd-i8 s q) -1 0))))
+        ((or (fx= op 128) (fx= op 129) (fx= op 131)) (dec-grp1 s off q lim op pfx))
+        ((or (fx= op 132) (fx= op 133)) ;; test r/m, reg (detect `test R, R` self-test on 64-bit!)
+         (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+           ((res/Err e) (res/Err e))
+           ((res/Ok mr)
+            (let* ((is-b (fx= op 132)) (md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+                   (is-self (and (not is-b) w1 (fx= md 3) (fx= rg rm)))
+                   (rmk (fxor (gbit-op rg is-b pfx) (if (fx= md 3) (gbit-op rm is-b pfx) 0))))
+              (ins-modrm off (modrm-end mr) pfx mr (CF-FALL) (if is-self (SK-TEST-SELF) (SK-NONE)) 0
+                rg -1 (gpr-mem-sz pfx is-b) 0 0 nil nil t nil -1 0 nil rmk nil)))))
+        ((or (fx= op 134) (fx= op 135)) ;; xchg r/m, reg -> reads & writes BOTH (high-byte safe for 86!)
+         (match (dec-modrm s q lim (pfx-rx-r pfx) (pfx-rx-x pfx) (pfx-rx-b pfx))
+           ((res/Err e) (res/Err e))
+           ((res/Ok mr)
+            (let* ((is-b (fx= op 134)) (md (modrm-md mr)) (rg (modrm-rg mr)) (rm (modrm-rm mr))
+                   (bm (fxor (gbit-op rg is-b pfx) (if (fx= md 3) (gbit-op rm is-b pfx) 0))))
+              (ins-modrm off (modrm-end mr) pfx mr (CF-FALL) (SK-NONE) 0 rg -1 (gpr-mem-sz pfx is-b) 0
+                bm (not (fx= md 3)) nil nil (or (fx= rg 4) (fx= rg 5)) -1 0 nil bm nil)))))
+        ((or (fx= op 136) (fx= op 137) (fx= op 138) (fx= op 139) (fx= op 141)) (dec-mov-lea s off q lim op pfx))
+        ((fx= op 143) ;; pop r/m64 (`8F /0`: mod==3 -> SK-POP-REG/SK-RSP-DYN (Opus H2!); mod!=3 -> wmem=t + slim-src (Opus H3!))
+         (if h66 (res/Err "16-bit 66-prefixed pop r/m unsupported")
+           (match (dec-modrm s q lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+             ((res/Err e) (res/Err e))
+             ((res/Ok mr)
+              (if (not (fx= (fxand (modrm-rg mr) 7) 0)) (res/Err "invalid 8F /1../7")
+                (let* ((md (modrm-md mr)) (rm (modrm-rm mr))
+                       (sk (cond ((and (fx= md 3) (fx= rm 4)) (SK-RSP-DYN))
+                                 ((fx= md 3) (SK-POP-REG))
+                                 (t (SK-RSP-DELTA)))))
+                  (ins-modrm-x off (modrm-end mr) pfx mr (CF-FALL) sk -8 rm -1 8 0
+                    (fxor 16 (if (fx= md 3) (gbit rm) 0)) (not (fx= md 3)) nil nil nil -1 0 t 16 nil (not (fx= md 3)))))))))
+        (t (dec-primary-top s off q lim op pfx)))))
+
+  ;; Decode primary 1-byte opcodes `0x90..0xFF` using strict allowlist & 66-prefix rejection.
+  (def- dec-primary-top ((s str) (off i64) (q i64) (lim i64) (op i64) (pfx Pfx)) -> (res/Result X64Insn str)
+    (let ((w1 (fx= (pfx-rx-w pfx) 1)) (h66 (pfx-has-66 pfx)))
+      (cond
+        ((and (fx>= op 144) (fx<= op 151)) ;; nop / pause / xchg rax, r (both read & written!)
+         (let* ((r (fxor (fx- op 144) (fxshl (pfx-rx-b pfx) 3)))
+                (bm (if (fx= r 0) 0 (fxor 1 (gbit r)))))
+           (ins-s off q (CF-FALL) (SK-NONE) 0 r bm nil nil bm)))
+        ((fx= op 152) (ins-s off q (CF-FALL) (SK-NONE) 0 0 1 nil nil 1)) ;; cbw/cwde/cdqe
+        ((fx= op 153) (ins-s off q (CF-FALL) (SK-NONE) 0 2 4 nil nil 1)) ;; cwd/cdq/cqo
+        ((or (fx= op 164) (fx= op 165) (fx= op 170) (fx= op 171) (fx= op 166) (fx= op 167) (fx= op 174) (fx= op 175))
+         (let* ((wm (fxor (if (or (pfx-has-f2 pfx) (pfx-has-f3 pfx)) 2 0)
+                      (if (or (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167)) 192 128)))
+                (wmem (or (fx= op 164) (fx= op 165) (fx= op 170) (fx= op 171)))
+                (wfl (or (fx= op 166) (fx= op 167) (fx= op 174) (fx= op 175)))
+                (rmk (fxor wm (if (or (fx= op 170) (fx= op 171)) 1 0)))
+                (mxfer (or (fx= op 164) (fx= op 165))))
+           (mk-ins-x off q (CF-FALL) 0 0 (SK-NONE) 0 -1 -1 -1 0 -1 0 0 0 wm wmem nil wfl nil -1 0 nil rmk nil mxfer)))
+        ((or (fx= op 168) (fx= op 169)) ;; test al/rax, imm
+         (let ((iz (if (fx= op 168) 1 (imm-sz pfx))))
+           (if (fx> (fx+ q iz) lim) (res/Err "truncated test imm")
+             (ins-s off (fx+ q iz) (CF-FALL) (SK-NONE) 0 0 0 nil t 1))))
+        ((and (fx>= op 176) (fx<= op 183)) ;; mov r8, imm8 (high-byte safe; partial 8-bit preserves upper bits!)
+         (if (fx> (fx+ q 1) lim) (res/Err "truncated mov r8, imm8")
+           (let* ((r (fxor (fx- op 176) (fxshl (pfx-rx-b pfx) 3)))
+                  (b (gbit8 r (pfx-has-rex pfx))))
+             (ins-s off (fx+ q 1) (CF-FALL) (SK-NONE) 0 r b nil nil b))))
+        ((and (fx>= op 184) (fx<= op 191)) ;; mov r16/32/64, imm
+         (let* ((iz (cond (w1 8) (h66 2) (t 4))) (r (fxor (fx- op 184) (fxshl (pfx-rx-b pfx) 3))))
+           (if (fx> (fx+ q iz) lim) (res/Err "truncated mov r, imm")
+             (let ((is-eax (and (fx= r 0) (fx= iz 4) (not h66)))
+                   (iv (if (and (fx= r 0) (fx= iz 4)) (rd-i32 s q) 0))
+                   (rmk (if (and h66 (not w1)) (gbit r) 0)))
+               (mk-ins off (fx+ q iz) (CF-FALL) 0 0 (if is-eax (SK-MOV-EAX-IMM) (SK-NONE)) iv r -1
+                 -1 0 -1 0 0 0 (gbit r) nil nil nil nil (if (or (fx= iz 4) (fx= iz 8)) q -1)
+                 (if (or (fx= iz 4) (fx= iz 8)) iz 0) (fx= r 4) rmk nil)))))
+        ((or (fx= op 192) (fx= op 193) (fx= op 208) (fx= op 209) (fx= op 210) (fx= op 211)) ;; shift/rotate
+         (match (dec-modrm s q lim 0 (pfx-rx-x pfx) (pfx-rx-b pfx))
+           ((res/Err e) (res/Err e))
+           ((res/Ok mr)
+            (let* ((is-b (or (fx= op 192) (fx= op 208) (fx= op 210)))
+                   (iz (if (or (fx= op 192) (fx= op 193)) 1 0)) (end (fx+ (modrm-end mr) iz))
+                   (md (modrm-md mr)) (rm (modrm-rm mr))
+                   (b (if (fx= md 3) (gbit-op rm is-b pfx) 0))
+                   (rmk (fxor b (if (or (fx= op 210) (fx= op 211)) 2 0))))
+              (cond ((fx= (fxand (modrm-rg mr) 7) 6) (res/Err "invalid shift /6"))
+                    ((fx> end lim) (res/Err "truncated shift imm8"))
+                    (t (ins-mr off end pfx mr (if (fx= md 3) rm -1) (gpr-mem-sz pfx is-b)
+                         b (not (fx= md 3)) t rmk nil)))))))
+        ((fx= op 194) ;; ret imm16 -> fail closed!
+         (if (fx> (fx+ q 2) lim) (res/Err "truncated ret imm16")
+           (ins-s off (fx+ q 2) (CF-RET) (SK-RET-IMM) (rd-u16 s q) -1 16 nil nil 16)))
+        ((fx= op 195) ;; ret (reject 66-prefixed 16-bit ret!)
+         (if h66 (res/Err "16-bit 66-prefixed ret unsupported")
+           (ins-s off q (CF-RET) (SK-NONE) 0 -1 0 nil nil 16)))
+        ((or (fx= op 198) (fx= op 199)) (dec-mov-imm-rm s off q lim op pfx))
+        ((fx= op 200) ;; enter imm16, imm8
+         (cond (h66 (res/Err "16-bit 66-prefixed enter unsupported"))
+               ((fx> (fx+ q 3) lim) (res/Err "truncated enter"))
+               ((not (fx= (byte s (fx+ q 2)) 0)) (ins-s off (fx+ q 3) (CF-FALL) (SK-RSP-DYN) 0 -1 48 t nil 16))
+               (t (ins-s off (fx+ q 3) (CF-FALL) (SK-ENTER) (fx+ (rd-u16 s q) 8) -1 48 t nil 16))))
+        ((fx= op 201) ;; leave
+         (if h66 (res/Err "16-bit 66-prefixed leave unsupported")
+           (ins-s off q (CF-FALL) (SK-LEAVE) 0 -1 48 nil nil 32)))
+        ((fx= op 204) (ins-s off q (CF-TRAP) (SK-NONE) 0 -1 0 nil nil 0)) ;; int3
+        ((or (fx= op 232) (fx= op 233)) ;; call rel32 / jmp rel32
+         (cond (h66 (res/Err "16-bit 66-prefixed call/jmp rel16 unsupported"))
+               ((fx> (fx+ q 4) lim) (res/Err "truncated call/jmp rel32"))
+               (t (ins-cf off (fx+ q 4) (if (fx= op 232) (CF-CALL) (CF-JMP)) 0 (rd-i32 s q) q 4))))
+        ((fx= op 235) ;; jmp rel8 (reject 66-prefixed!)
+         (cond (h66 (res/Err "16-bit 66-prefixed jmp rel8 unsupported"))
+               ((fx> (fx+ q 1) lim) (res/Err "truncated jmp rel8"))
+               (t (ins-cf off (fx+ q 1) (CF-JMP) 0 (rd-i8 s q) -1 0))))
+        ((or (fx= op 245) (fx= op 248) (fx= op 249) (fx= op 252))
+         (ins-s off q (CF-FALL) (SK-NONE) 0 -1 0 nil t 0))
+        ((fx= op 253) (res/Err "std (DF=1) unsupported: downward string ops have unbounded stack depth"))
+        ((or (fx= op 246) (fx= op 247)) (dec-grp3 s off q lim op pfx))
+        ((or (fx= op 254) (fx= op 255)) (dec-grp45 s off q lim op pfx))
+        (t (res/Err (cat "unsupported x86-64 primary opcode " (str op)))))))
+
+  ;; Decode one x86-64 instruction at `off` in `s[off..lim)` using a strict fail-closed allowlist.
+  (def decode-x64-one ((s str) (off i64) (lim i64)) -> (res/Result X64Insn str)
+    (if (fx>= off lim) (res/Err "decode past end of span")
+      (let* ((pfx (scan-pfx s off lim nil nil nil nil nil 0)) (p (pfx-pos pfx)))
+        (if (fx>= p lim) (res/Err (cat "truncated instruction after prefix at " (str off)))
+          (let ((op (byte s p)) (q (fx+ p 1)))
+            (cond
+              ((or (fx= op 196) (fx= op 197) (fx= op 98))
+               (if (or (pfx-has-rex pfx) (pfx-has-66 pfx) (pfx-has-f2 pfx) (pfx-has-f3 pfx) (pfx-has-lock pfx))
+                 (res/Err "invalid legacy/REX prefix before VEX/EVEX")
+                 (dec-vex-evex s off q lim op pfx)))
+              ((fx= op 15) (dec-0f s off q lim pfx))
+              ((and (fx< op 64) (fx<= (fxand op 7) 5)) (dec-alu s off q lim op pfx))
+              ((fx>= op 80) (dec-primary-hi s off q lim op pfx))
+              (t (res/Err (cat "invalid/unsupported 64-bit opcode " (str op) " at " (str off))))))))))
+
+  ;; Decode every x86-64 instruction in `[start, end)` fail-closed on any decode error.
+  (def decode-x64-span ((s str) (start i64) (end i64)) -> (res/Result (vec X64Insn) str)
+    (decode-span-loop s start end nil))
+
+  ;; Tail-recursive decode loop over `[p, end)`.
+  (def- decode-span-loop ((s str) (p i64) (end i64) (acc (list X64Insn))) -> (res/Result (vec X64Insn) str)
+    (if (fx>= p end) (res/Ok (w/list-to-vec (reverse acc)))
+      (match (decode-x64-one s p end)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ins) (decode-span-loop s (fx+ p (x64insn-len ins)) end (cons ins acc))))))
+
+  ;; --- Instruction-stream syscall allowlist & relocation validation helpers ---
+
+  ;; Explicit Linux x86-64 syscall allowlist guaranteed not to alter `%rsp`, `%rip`, or `%gs` (Opus M1!).
+  (def safe-syscall? ((nr i64)) -> bool
+    (or (fx= nr 0) (fx= nr 1) (fx= nr 2) (fx= nr 3) (fx= nr 4) (fx= nr 5) (fx= nr 8) (fx= nr 9)
+        (fx= nr 10) (fx= nr 11) (fx= nr 12) (fx= nr 20) (fx= nr 24) (fx= nr 28) (fx= nr 39)
+        (fx= nr 60) (fx= nr 186) (fx= nr 202) (fx= nr 228) (fx= nr 231) (fx= nr 257) (fx= nr 302)))
+
+  ;; Subset of safe syscalls that NEVER write to caller stack memory (`write`, `close`, `mmap`/`munmap`/`madvise`, `getpid`/`gettid`).
+  (def safe-syscall-nomem? ((nr i64)) -> bool
+    (or (fx= nr 1) (fx= nr 3) (fx= nr 9) (fx= nr 10) (fx= nr 11) (fx= nr 20) (fx= nr 24)
+        (fx= nr 28) (fx= nr 39) (fx= nr 186)))
+
+  ;; Build `pc -> insn_idx` map for `[0, len(insns))`.
+  (def build-pc-map ((v (vec X64Insn)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i (len v)) m (build-pc-map v (fx+ i 1) (put m (x64insn-off (at v i)) i))))
+
+  ;; Binary search first index in sorted relocation vector with `r.off + r.width > lo`.
+  (def reloc-lb ((rv (vec ObjReloc)) (lo i64) (a i64) (b i64)) -> i64
+    (if (fx>= a b) a
+      (let* ((m (fx+ a (fx/ (fx- b a) 2))) (r (at rv m)))
+        (if (fx<= (fx+ (objreloc-off r) (objreloc-width r)) lo)
+          (reloc-lb rv lo (fx+ m 1) b)
+          (reloc-lb rv lo a m)))))
+
+  ;; Advance instruction index `ii` until `ins.off + ins.len > ro`.
+  (def adv-insn-for-rel ((insns (vec X64Insn)) (ii i64) (ro i64)) -> i64
+    (if (or (fx>= ii (len insns))
+            (fx> (fx+ (x64insn-off (at insns ii)) (x64insn-len (at insns ii))) ro))
+      ii (adv-insn-for-rel insns (fx+ ii 1) ro)))
+
+  ;; Build `insn_idx -> ObjReloc` map and validate every relocation overlapping `[f.start, f.end)`.
+  (def validate-fn-relocs ((f ObjFunc) (insns (vec X64Insn)) (rv (vec ObjReloc))
+                           (ri i64) (ii i64) (rm (map i64 ObjReloc)) (errs (list str)))
+    -> (pair (map i64 ObjReloc) (list str))
+    (if (fx>= ri (len rv)) (cons rm errs)
+      (let* ((r (at rv ri)) (ro (objreloc-off r)) (rw (objreloc-width r)))
+        (if (fx>= ro (objfunc-end f)) (cons rm errs)
+          (let ((ii2 (adv-insn-for-rel insns ii ro)))
+            (if (fx>= ii2 (len insns))
+              (cons rm (cons (cat "relocation at " (str ro) " outside decoded instructions") errs))
+              (let* ((ins (at insns ii2)) (cf (x64insn-cf ins))
+                     (is-br (or (fx= cf (CF-CALL)) (fx= cf (CF-JMP)) (fx= cf (CF-JCC))))
+                     (rt (objreloc-rtype r))
+                     (err (cond
+                            ((x64insn-rel-forbid ins)
+                             (cat "forbidden relocation on %rsp-modifying instruction at " (str ro)))
+                            ((or (not (fx= ro (x64insn-rel-off ins)))
+                                 (not (fx= rw (x64insn-rel-len ins))))
+                             (cat "relocation at " (str ro) " overlaps opcode/non-relocatable operand"))
+                            ((and is-br (not (or (fx= rt 2) (fx= rt 4))))
+                             (cat "unsupported branch relocation type " (str rt) " at " (str ro)))
+                            ((and is-br (fx= (objreloc-sym-shndx r) 0) (not (fx= (objreloc-addend r) -4)))
+                             (cat "non--4 addend on external branch relocation at " (str ro)))
+                            (t ""))))
+                (validate-fn-relocs f insns rv (fx+ ri 1) ii2
+                  (put rm ii2 r) (if (fx= (len err) 0) errs (cons err errs))))))))))
+
+  ;; Promote `mov $231/$60, %eax` (unrelocated!) + `syscall` to `CF-TRAP` (with `imm = eax0` != 0 to distinguish
+  ;; from hardware traps `ud2`/`int3`!) ONLY within the same basic block, rejecting non-allowlisted syscalls.
+  (def promote-exit-syscalls ((v (vec X64Insn)) (ldrs (map i64 bool)) (rm (map i64 ObjReloc))
+                              (i i64) (eax i64) (acc (list X64Insn)) (ld-out (map i64 bool)) (errs (list str)))
+    -> (pair (vec X64Insn) (pair (map i64 bool) (list str)))
+    (if (fx>= i (len v))
+      (cons (w/list-to-vec (reverse acc)) (cons ld-out errs))
+      (let* ((eax0 (if (has ldrs i) -1 eax))
+             (ins (at v i)) (cf (x64insn-cf ins)) (sk (x64insn-sk ins))
+             (has-r (has rm i)) (is-sys (fx= cf (CF-SYSCALL)))
+             (is-exit (and is-sys (or (fx= eax0 231) (fx= eax0 60))))
+             (bad-sys (and is-sys (not is-exit) (not (safe-syscall? eax0)) (not (fx= eax0 158))))
+             (ins2 (cond
+                     (is-exit
+                      (make-x64insn (x64insn-off ins) (x64insn-len ins) (CF-TRAP) 0 0
+                        (SK-NONE) eax0 -1 -1 -1 0 -1 0 0 0 2051 t nil t nil -1 0 nil 0 nil nil))
+                     (is-sys
+                      (make-x64insn (x64insn-off ins) (x64insn-len ins) (CF-SYSCALL) 0 0
+                        (SK-NONE) eax0 -1 -1 -1 0 -1 0 0 0 2051 t nil t nil -1 0 nil 0 nil nil))
+                     (t ins)))
+             (ld2 (if (and is-exit (fx< (fx+ i 1) (len v))) (put ld-out (fx+ i 1) t) ld-out))
+             (errs2 (if bad-sys
+                      (cons (cat "unsafe/unknown syscall (nr=" (str eax0) ") may alter %rsp or control flow at offset "
+                              (str (x64insn-off ins))) errs)
+                      errs))
+             (eax2 (cond
+                     ((or (fx= cf (CF-JMP)) (fx= cf (CF-JCC)) (fx= cf (CF-CALL))
+                          (fx= cf (CF-ICALL)) (fx= cf (CF-IJMP)) (fx= cf (CF-RET))
+                          is-sys (fx= cf (CF-TRAP))) -1)
+                     ((and (fx= sk (SK-MOV-EAX-IMM)) (not has-r)) (x64insn-imm ins))
+                     ((not (fx= (fxand (x64insn-wmask ins) 1) 0)) -1)
+                     (t eax0))))
+        (promote-exit-syscalls v ldrs rm (fx+ i 1) eax2 (cons ins2 acc) ld2 errs2))))
+
+  ;; --- Byte-safe RFC 8259 JSON escaping & text sanitization ---
+
+  ;; Lowercase hex digit character code for nibble `0..15`.
+  (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Escape arbitrary untrusted bytes into a quoted RFC 8259 JSON string (never throws on non-UTF-8!).
+  (def json-escape-safe ((s str)) -> str
+    (strbuf-to-str (strbuf-push-byte! (je-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 34)) 34)))
+
+  ;; Byte-by-byte RFC 8259 safe JSON string escape loop.
+  (def- je-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (je-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (je-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 10) (je-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (je-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (je-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((or (fx< b 32) (fx>= b 127))
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nib (fxshr b 4))))
+                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-nib (fxand b 15)))))
+             (je-loop s (fx+ i 1) n sb3)))
+          (t (je-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Escape control/newline/non-ASCII bytes for terminal-safe human text (prevents log injection!).
+  (def sanitize-text ((s str)) -> str (strbuf-to-str (san-loop s 0 (len s) (strbuf-new (len s)))))
+
+  ;; Byte-by-byte text sanitization loop.
+  (def- san-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx>= b 127))
+          (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\x"))
+                 ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nib (fxshr b 4))))
+                 ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-nib (fxand b 15)))))
+            (san-loop s (fx+ i 1) n sb3))
+          (san-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+  ;; Join sanitized strings with separator `sep`.
+  (def join-sanitized ((xs (list str)) (sep str) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let* (((sb1 !strbuf) (strbuf-push-str! sb (sanitize-text (car xs))))
+             ((sb2 !strbuf) (if (pairp (cdr xs)) (strbuf-push-str! sb1 sep) sb1)))
+        (join-sanitized (cdr xs) sep sb2))))
+
+  ;; Append a JSON array of safely escaped strings onto `sb`.
+  (def sb-jstrs ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs) (strbuf-push-byte! sb 93)
+      (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (json-escape-safe (car xs)))))
+        (sb-jstrs (cdr xs) nil sb2)))))
