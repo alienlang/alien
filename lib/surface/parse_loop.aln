@@ -1,0 +1,1398 @@
+;;; lib/surface/parse_loop.aln -- PNode IR, lexical Env, O(N) scope pre-pass, case-folding check, and hygienic v1 loop lifter
+;;; Internal pure helper module for surface.parse (--caps none).
+
+(module surface.parse_loop
+  (export
+    p-atom p-sym p-list p-vec p-quote p-raw p-emit p-lcall p-form p-cmt pnode-depth pnode->emit pnodes->emits
+    acc-empty acc-empty-cached acc-helpers acc-recs acc-used acc-fvs acc-binders acc-lcall-count acc-pidx
+    acc-cache4 acc-with-cache4 acc-ty-anns acc-add-ty-ann
+    acc-with-helpers acc-add-fv acc-add-binder acc-inc-lcall acc-new-for-loop
+    env-new env-consts env-alias-mods env-val-decls env-all-decls env-type-defs env-enum-ctors env-wild-maps
+    env-lex env-shadows env-scope-kind env-fn-meta env-loop-depth
+    env-with-scope env-with-effs env-set-fn-meta env-enter-fn env-enter-loop env-bind env-bind-pat-vars
+    env-check-case-collision env-lookup-loop env-lookup-local env-is-const-p env-note-use
+    prescan-scope finalize-loop)
+
+  (import surface.sexpr :as sx)
+  (import surface.smap :as sm)
+  (import surface.emit :as em)
+  (import surface.parse_types :as pt)
+
+  ;; ---- Error propagation macro ----
+
+  ;; Sequentially binds fallible parser results, short-circuiting on the first #(err msg).
+  (defmacro p-let* (bindings body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  (let ((var (car (car bs)))
+                        (expr (cadr (car bs))))
+                    (list 'let (list (list var expr))
+                      (list 'if (list 'pt/p-err-p var) var (self self (cdr bs)))))))))
+      (go go bindings)))
+
+  ;; ---- PNode constructors & EmitNode conversion (opaque to surface.emit internals) ----
+  ;; PNode (13 slots): #(tag payload l0 c0 l1 c1 mk ms lead trail depth ftag fmeta)
+  ;; 'lcall (13 slots): #('lcall loop-folded args l0 c0 l1 c1 lead trail nil depth nil nil)
+
+  ;; Returns the maximum of two i64 values.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Returns the cached O(1) S-expression nesting depth of a PNode.
+  (def pnode-depth ((pn any)) -> i64
+    (if (fx> (len pn) 10) (at pn 10) 1))
+
+  ;; Tail-recursively computes the maximum pnode-depth across a list of child PNodes.
+  (def- max-pnode-depth ((items (list any)) (acc i64)) -> i64
+    (if (null items)
+      acc
+      (max-pnode-depth (cdr items) (max-i64 acc (pnode-depth (car items))))))
+
+  ;; Builds an atom PNode from pre-encoded .aln text.
+  (def p-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'atom s l0 c0 l1 c1 mk ms lead trail 1 nil nil))
+
+  ;; Builds an atom PNode encoding raw-name as a bar-safe folded .aln symbol.
+  (def p-sym ((raw-name str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'atom (sx/encode-sym raw-name) l0 c0 l1 c1 mk ms lead trail 1 nil nil))
+
+  ;; Builds a list PNode with O(direct children) cached depth and nil form tag.
+  (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'list items l0 c0 l1 c1 mk ms lead trail (fx+ 1 (max-pnode-depth items 0)) nil nil))
+
+  ;; Builds a tagged special-form list PNode carrying ftag and parser-supplied fmeta.
+  (def p-form ((ftag sym) (fmeta any) (items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64)
+               (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'list items l0 c0 l1 c1 mk ms lead trail (fx+ 1 (max-pnode-depth items 0)) ftag fmeta))
+
+  ;; Builds a comment-only PNode emitted without atoms or parentheses.
+  (def p-cmt ((cmts any) (l0 i64) (c0 i64)) -> any
+    (vec 'cmt cmts l0 c0 l0 c0 "" "" nil nil 1 nil nil))
+
+  ;; Builds a datum vector PNode.
+  (def p-vec ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'vec items l0 c0 l1 c1 mk ms lead trail (fx+ 1 (max-pnode-depth items 0)) nil nil))
+
+  ;; Builds a quoted PNode tagged 'quote-lit automatically.
+  (def p-quote ((inner any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'quote inner l0 c0 l1 c1 mk ms lead trail (fx+ 1 (pnode-depth inner)) 'quote-lit nil))
+
+  ;; Builds a raw sexp("...") PNode.
+  (def p-raw ((raw-str str) (ends-cmt bool) (starts-hb bool) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail 1 nil nil))
+
+  ;; Wraps an already-constructed EmitNode (from parse_types) as a 13-slot pass-through PNode.
+  (def p-emit ((en any)) -> any
+    (vec 'emit en (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7) (at en 8) (at en 9)
+         (em/emit-node-depth en) (if (eq (at en 0) 'quote) 'quote-lit nil) nil))
+
+  ;; Builds a placeholder tail-call PNode for an enclosing loop binder.
+  (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
+    (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil (fx+ 1 (max-pnode-depth args 0)) nil nil))
+
+  ;; Converts a PNode tree into an EmitNode tree via em/mk-emit-node, enforcing depth <= 512.
+  (def pnode->emit ((pn any)) -> any
+    (if (fx> (pnode-depth pn) 512)
+      (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)")
+      (let ((tag (at pn 0)))
+        (cond
+          ((eq tag 'emit) (at pn 1))
+          ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt))
+           (em/mk-emit-node tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9)))
+          ((eq tag 'quote)
+           (p-let* ((inner (pnode->emit (at pn 1))))
+             (em/mk-emit-node 'quote inner (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+          ((or (eq tag 'list) (eq tag 'vec))
+           (p-let* ((items (pnodes->emits (at pn 1))))
+             (em/mk-emit-node tag items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+          (t (pt/p-fail-at (at pn 3) (at pn 4) "internal error: unresolved loop call placeholder"))))))
+
+  ;; Tail-recursively converts PNodes in xs to EmitNodes in reverse accumulator acc.
+  (def- pnodes->emits-loop ((xs (list any)) (acc (list any))) -> any
+    (if (null xs)
+      (reverse acc)
+      (p-let* ((h (pnode->emit (car xs))))
+        (pnodes->emits-loop (cdr xs) (cons h acc)))))
+
+  ;; Converts a list of PNodes to EmitNodes preserving order in O(1) stack, propagating any error.
+  (def pnodes->emits ((xs (list any))) -> any
+    (pnodes->emits-loop xs nil))
+
+  ;; ---- LiftAcc (lifted helpers, loop-recs, used names, loop captures, lcall-count, prefix-idx) ----
+
+  ;; Creates an empty LiftAcc carrying used helper names, per-prefix next-index map, and fresh 4-map type cache.
+  (def acc-empty ((used any) (pidx any)) -> any
+    (vec nil nil used nil (map) (map) 0 pidx (vec (map) (map) (map) (map)) nil))
+
+  ;; Creates an empty LiftAcc reusing an existing persistent 4-map type cache across declarations.
+  (def acc-empty-cached ((used any) (pidx any) (cache4 any)) -> any
+    (vec nil nil used nil (map) (map) 0 pidx cache4 nil))
+
+  ;; Returns the reversed list of lifted helper PNodes in acc.
+  (def acc-helpers ((acc any)) -> any (at acc 0))
+
+  ;; Returns the reversed list of ALMAP1 loop records in acc.
+  (def acc-recs ((acc any)) -> any (at acc 1))
+
+  ;; Returns the map of allocated helper names in acc.
+  (def acc-used ((acc any)) -> any (at acc 2))
+
+  ;; Returns the reversed list of captured variable folded names in acc.
+  (def acc-fvs ((acc any)) -> any (at acc 3))
+
+  ;; Returns the map of inner binder names seen inside the current loop body.
+  (def acc-binders ((acc any)) -> any (at acc 5))
+
+  ;; Returns the monotonic count of 'lcall placeholders emitted into acc.
+  (def acc-lcall-count ((acc any)) -> i64 (at acc 6))
+
+  ;; Returns the per-prefix next-index HAMT map in acc.
+  (def acc-pidx ((acc any)) -> any (at acc 7))
+
+  ;; Returns the persistent 4-map type property cache in acc.
+  (def acc-cache4 ((acc any)) -> any (at acc 8))
+
+  ;; Returns a copy of acc with updated 4-map type property cache c4.
+  (def acc-with-cache4 ((acc any) (c4 any)) -> any
+    (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6) (at acc 7) c4 (at acc 9)))
+
+  ;; Returns the list of loop-body TyAst annotations collected in acc (for effect-variable extraction).
+  (def acc-ty-anns ((acc any)) -> any (at acc 9))
+
+  ;; Records a validated loop-body TyAst and updated cache4 in acc.
+  (def acc-add-ty-ann ((acc any) (tast any) (c4 any)) -> any
+    (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6) (at acc 7) c4 (cons tast (at acc 9))))
+
+  ;; Replaces helpers, recs, used map, prefix-idx map, and type cache4 in acc while preserving fvs, binders, and lcall-count.
+  (def acc-with-helpers ((acc any) (hs any) (rs any) (used any) (pidx any) (c4 any)) -> any
+    (vec hs rs used (at acc 3) (at acc 4) (at acc 5) (at acc 6) pidx c4 (at acc 9)))
+
+  ;; Records a captured outer variable folded name in acc in deterministic first-use order.
+  (def acc-add-fv ((acc any) (fnm str)) -> any
+    (let ((fm (at acc 4)))
+      (if (has fm fnm)
+        acc
+        (vec (at acc 0) (at acc 1) (at acc 2) (cons fnm (at acc 3)) (put fm fnm t)
+             (at acc 5) (at acc 6) (at acc 7) (at acc 8) (at acc 9)))))
+
+  ;; Records a local binder folded name seen inside a loop body for helper hygiene.
+  (def acc-add-binder ((acc any) (fnm str)) -> any
+    (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (put (at acc 5) fnm t)
+         (at acc 6) (at acc 7) (at acc 8) (at acc 9)))
+
+  ;; Increments the O(1) 'lcall counter in acc when a loop recursive call is parsed.
+  (def acc-inc-lcall ((acc any)) -> any
+    (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5)
+         (fx+ (at acc 6) 1) (at acc 7) (at acc 8) (at acc 9)))
+
+  ;; Creates a fresh child LiftAcc for parsing a nested loop body, sharing helpers/recs/used/pidx/cache4 in O(1).
+  (def acc-new-for-loop ((parent-acc any)) -> any
+    (vec (at parent-acc 0) (at parent-acc 1) (at parent-acc 2) nil (map) (map) 0 (at parent-acc 7) (at parent-acc 8) nil))
+
+  ;; ---- Lexical & Scope Environment ----
+
+  ;; Constructs a fresh scope Env from prescan metadata (slot 1: alias-mods, slot 11: enum-ctors, slot 12: wild-maps).
+  (def env-new ((consts any) (alias-mods any) (val-decls any) (all-decls any) (type-defs any)
+                (forbid-loop bool) (enum-ctors any) (wild-maps any)) -> any
+    (vec consts alias-mods val-decls all-decls type-defs (map) (map) 'other
+         (vec "" nil nil (map) nil nil forbid-loop) (map) 0 enum-ctors wild-maps))
+
+  ;; Accessors for Env fields.
+  (def env-consts ((e any)) -> any (at e 0))
+  ;; Returns the lazy aliased-module map (alias-fold -> mod-export-consts-map) in e.
+  (def env-alias-mods ((e any)) -> any (at e 1))
+  ;; Returns the value-namespace declaration map (folded -> orig) in e.
+  (def env-val-decls ((e any)) -> any (at e 2))
+  ;; Returns the all-declaration name map (folded -> t) in e.
+  (def env-all-decls ((e any)) -> any (at e 3))
+  ;; Returns the same-file type definition map for loop capture validation.
+  (def env-type-defs ((e any)) -> any (at e 4))
+  ;; Returns the lexical binding map (folded -> #(orig ty-en ty-ast annot-p depth)) in e.
+  (def env-lex ((e any)) -> any (at e 5))
+  ;; Returns the shadowed-value map (folded -> #(binder-orig outer-val-orig)) in e.
+  (def env-shadows ((e any)) -> any (at e 6))
+  ;; Returns the enclosing scope kind ('top-fn, 'mod-fn, 'impl-fn, 'other) in e.
+  (def env-scope-kind ((e any)) -> sym (at e 7))
+  ;; Returns enclosing function metadata #(fn-name eff-en eff-nms tparams eparams has-where forbid-loop).
+  (def env-fn-meta ((e any)) -> any (at e 8))
+  ;; Returns the current lexical loop nesting depth (0 outside loops).
+  (def env-loop-depth ((e any)) -> i64 (at e 10))
+  ;; Returns the same-scope declared enum variant constructor folded-name HAMT map in e.
+  (def env-enum-ctors ((e any)) -> any (at e 11))
+  ;; Returns the list of O(1)-shared immutable wildcard-imported module export maps in e.
+  (def env-wild-maps ((e any)) -> any (at e 12))
+
+  ;; Returns a copy of e with updated scope-kind.
+  (def env-with-scope ((e any) (sk sym)) -> any
+    (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) sk (at e 8) (at e 9) (at e 10) (at e 11) (at e 12)))
+
+  ;; Returns a copy of e with updated scope-kind and function metadata vector fm.
+  (def env-set-fn-meta ((e any) (sk sym) (fm any)) -> any
+    (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) sk fm (map) 0 (at e 11) (at e 12)))
+
+  ;; Returns a copy of e with enclosing function default effects replaced by effs (#(eff-en eff-nms) or nil for pure).
+  (def env-with-effs ((e any) (effs any)) -> any
+    (let* ((fm (at e 8))
+           (een (if (null effs) nil (at effs 0)))
+           (enms (if (null effs) nil (at effs 1)))
+           (fm1 (vec (at fm 0) een enms (at fm 3) (at fm 4) (at fm 5) (at fm 6))))
+      (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) (at e 7) fm1 (at e 9) (at e 10) (at e 11) (at e 12))))
+
+  ;; Enters a function scope, recording fn metadata and resetting lexical bindings and loop depth.
+  (def env-enter-fn ((e any) (sk sym) (fn-name str) (eff-en any) (eff-nms any) (tparams any) (eparams any) (has-where bool)) -> any
+    (let ((forbid (at (at e 8) 6)))
+      (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (map) (map) sk
+           (vec fn-name eff-en eff-nms tparams eparams has-where forbid) (map) 0 (at e 11) (at e 12))))
+
+  ;; Scans wild-maps for folded name fnm counting actual probes against budget rem, returning #(hit rem1) or #('over 0).
+  (def- scan-wild-maps ((wmaps list) (fnm str) (rem i64)) -> any
+    (cond
+      ((null wmaps) (vec nil rem))
+      ((fx<= rem 0) (vec 'over 0))
+      ((has (car wmaps) fnm) (vec (get (car wmaps) fnm) (fx- rem 1)))
+      (t (scan-wild-maps (cdr wmaps) fnm (fx- rem 1)))))
+
+  ;; Scans inverted owner list checking O(1) membership in wild-set counting actual probes against budget rem.
+  (def- scan-export-owners ((owners list) (wset any) (rem i64)) -> any
+    (cond
+      ((null owners) (vec nil rem))
+      ((fx<= rem 0) (vec 'over 0))
+      ((has wset (at (car owners) 0)) (vec (at (car owners) 1) (fx- rem 1)))
+      (t (scan-export-owners (cdr owners) wset (fx- rem 1)))))
+
+  ;; Resolves one module's exported const list against scope ref-set rseen in O(|ecs|).
+  (def- pre-resolve-one-export-list ((ecs (list any)) (rseen any) (consts any) (vdecls any)) -> any
+    (if (null ecs)
+      (vec consts vdecls)
+      (let* ((c (car ecs))
+             (fnm (at c 0))
+             (orig (at c 1)))
+        (if (and (has rseen fnm) (not (has consts fnm)))
+          (pre-resolve-one-export-list (cdr ecs) rseen (put consts fnm orig)
+                                       (if (has vdecls fnm) vdecls (put vdecls fnm orig)))
+          (pre-resolve-one-export-list (cdr ecs) rseen consts vdecls)))))
+
+  ;; Walks all wildcard-imported export lists in order, pre-resolving referenced consts in strict O(wexp) time.
+  (def- pre-resolve-wild-exports ((wlists (list any)) (rseen any) (consts any) (vdecls any)) -> any
+    (if (null wlists)
+      (vec consts vdecls)
+      (let ((r (pre-resolve-one-export-list (car wlists) rseen consts vdecls)))
+        (pre-resolve-wild-exports (cdr wlists) rseen (at r 0) (at r 1)))))
+
+  ;; Pre-resolves wildcard consts with exact probe budget = wexp: switches to O(wexp) export scan iff actual probes exhaust wexp.
+  (def- pre-resolve-wild-refs ((refs (list str)) (rseen any) (wctx any) (consts any) (vdecls any) (rem i64)) -> any
+    (if (null refs)
+      (vec consts vdecls)
+      (let ((fnm (car refs))
+            (owners-map (at wctx 3)))
+        (if (or (has consts fnm) (not (has owners-map fnm)))
+          (pre-resolve-wild-refs (cdr refs) rseen wctx consts vdecls rem)
+          (let* ((oe (get owners-map fnm))
+                 (sr (if (fx<= (at wctx 0) (at oe 0))
+                       (scan-wild-maps (at wctx 2) fnm rem)
+                       (scan-export-owners (at oe 1) (at wctx 1) rem)))
+                 (hit (at sr 0)))
+            (cond
+              ((eq hit 'over) (pre-resolve-wild-exports (at wctx 5) rseen consts vdecls))
+              ((null hit) (pre-resolve-wild-refs (cdr refs) rseen wctx consts vdecls (at sr 1)))
+              (t (pre-resolve-wild-refs (cdr refs) rseen wctx (put consts fnm hit)
+                                        (if (has vdecls fnm) vdecls (put vdecls fnm hit))
+                                        (at sr 1)))))))))
+
+  ;; Binds a local variable in e (recording type info, shadowing outer value decls in O(1), and active loops).
+  (def env-bind ((e any) (orig str) (ty-en any) (ty-ast any) (annot-p bool)) -> any
+    (let* ((fnm (sx/sym-ascii-fold orig))
+           (depth (at e 10))
+           (lex1 (put (at e 5) fnm (vec orig ty-en ty-ast annot-p depth)))
+           (vdecls (at e 2))
+           (sh0 (at e 6))
+           (sh1 (cond
+                  ((has vdecls fnm) (put sh0 fnm (vec orig (get vdecls fnm))))
+                  ((has sh0 fnm) (put sh0 fnm (vec orig (at (get sh0 fnm) 1))))
+                  (t sh0)))
+           (lm0 (at e 9))
+           (lm1 (if (has lm0 fnm) (put lm0 fnm nil) lm0)))
+      (vec (at e 0) (at e 1) vdecls (at e 3) (at e 4) lex1 sh1 (at e 7) (at e 8) lm1 depth (at e 11) (at e 12))))
+
+  ;; Binds a list of unannotated pattern variables #(orig l0 c0) into e and records them in acc.
+  (def env-bind-pat-vars ((e any) (bvs (list any)) (acc any)) -> any
+    (if (null bvs)
+      (vec e acc)
+      (let* ((orig (at (car bvs) 0))
+             (e1 (env-bind e orig nil nil nil))
+             (acc1 (if (fx> (at e 10) 0) (acc-add-binder acc (sx/sym-ascii-fold orig)) acc)))
+        (env-bind-pat-vars e1 (cdr bvs) acc1))))
+
+  ;; Enters a loop body, incrementing loop-depth and recording the loop binder in loop-map.
+  (def env-enter-loop ((e any) (loop-orig str) (arity i64)) -> any
+    (let* ((fnm (sx/sym-ascii-fold loop-orig))
+           (ndepth (fx+ (at e 10) 1))
+           (lm1 (put (at e 9) fnm (vec ndepth arity))))
+      (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) (at e 7) (at e 8) lm1 ndepth (at e 11) (at e 12))))
+
+  ;; Checks value-namespace ASCII case-folding collisions when referencing raw-name at (l0, c0).
+  (def env-check-case-collision ((e any) (raw-name str) (l0 i64) (c0 i64)) -> any
+    (let* ((fnm (sx/sym-ascii-fold raw-name))
+           (sh (at e 6)))
+      (if (has sh fnm)
+        (let* ((rec (get sh fnm))
+               (binder-orig (at rec 0))
+               (outer-orig (at rec 1)))
+          (if (and (not (equal raw-name binder-orig)) (equal raw-name outer-orig))
+            (pt/p-fail-at l0 c0
+              (cat "case-folding collision: '" raw-name "' resolves to local '" binder-orig
+                   "', shadowing value declaration '" outer-orig "'"))
+            t))
+        t)))
+
+  ;; Looks up folded name fnm in the active loop map in O(1), returning #(is-innermost arity) or nil.
+  (def env-lookup-loop ((e any) (fnm str)) -> any
+    (let ((lm (at e 9)))
+      (if (has lm fnm)
+        (let ((entry (get lm fnm)))
+          (if (null entry)
+            nil
+            (vec (fx= (at entry 0) (at e 10)) (at entry 1))))
+        nil)))
+
+  ;; Looks up folded name fnm in the lexical binding map in O(1), returning its entry or nil.
+  (def env-lookup-local ((e any) (fnm str)) -> any
+    (let ((lex (at e 5)))
+      (if (has lex fnm) (get lex fnm) nil)))
+
+  ;; Resolves in strict O(1) whether a bare or module-qualified name refers to an unshadowed visible constant.
+  (def env-is-const-p ((e any) (is-qual bool) (alias-fold str) (mem-fold str) (full-fold str)) -> bool
+    (if is-qual
+      (let ((am (at e 1)))
+        (if (has am alias-fold)
+          (has (get am alias-fold) mem-fold)
+          nil))
+      (has (at e 0) full-fold)))
+
+  ;; Records a free variable use in acc if fnm refers to a lexical variable bound outside the current loop.
+  (def env-note-use ((e any) (fnm str) (acc any)) -> any
+    (let ((ld (at e 10)))
+      (if (fx<= ld 0)
+        acc
+        (let ((lex (at e 5)))
+          (if (has lex fnm)
+            (let ((entry (get lex fnm)))
+              (if (fx< (at entry 4) ld)
+                (acc-add-fv acc fnm)
+                acc))
+            acc)))))
+
+  ;; ---- O(N) Scope Pre-Pass (const, val-decls, type-defs, same-file module exports, loop guard) ----
+
+  ;; True when token kind k opens a group matching open-k (treating #{ as { and #[ as [).
+  (def- open-matches-p ((k sym) (open-k sym)) -> bool
+    (or (eq k open-k)
+        (and (eq open-k 'lbrace) (eq k 'hash-lbrace))
+        (and (eq open-k 'lbrack) (eq k 'hash-lbrack))))
+
+  ;; Skips one balanced {...}/#{...}, (...), or [...]/#[...] group starting at the opening delimiter.
+  (def- skip-balanced ((ps any) (open-k sym) (close-k sym) (depth i64)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((eq k 'eof) ps)
+        ((open-matches-p k open-k) (skip-balanced (pt/ps-next ps) open-k close-k (fx+ depth 1)))
+        ((eq k close-k)
+         (if (fx<= depth 1)
+           (pt/ps-next ps)
+           (skip-balanced (pt/ps-next ps) open-k close-k (fx- depth 1))))
+        (t (skip-balanced (pt/ps-next ps) open-k close-k depth)))))
+
+  ;; Clamps decremented angle-bracket depth >= 0.
+  (def- dec-lt ((d i64) (n i64)) -> i64
+    (if (fx> d n) (fx- d n) 0))
+
+  ;; Inner worker skipping until top-level ';' (lt-depth == 0) or '}', tracking angle brackets in type position.
+  (def- skip-to-semi-loop ((ps any) (in-type bool) (lt-depth i64) (clear-on-eq bool)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((or (eq k 'eof) (eq k 'rbrace)) ps)
+        ((and (eq k 'semi) (fx= lt-depth 0)) (pt/ps-next ps))
+        ((and clear-on-eq (eq k 'eq)) (skip-to-semi-loop (pt/ps-next ps) nil 0 clear-on-eq))
+        ((and in-type (eq k 'lt)) (skip-to-semi-loop (pt/ps-next ps) in-type (fx+ lt-depth 1) clear-on-eq))
+        ((and in-type (eq k 'gt))
+         (skip-to-semi-loop (pt/ps-next ps) in-type (dec-lt lt-depth 1) clear-on-eq))
+        ((and in-type (eq k 'ge))
+         (let ((nd (dec-lt lt-depth 1)))
+           (skip-to-semi-loop (pt/ps-next ps) (if (and clear-on-eq (fx= nd 0)) nil in-type) nd clear-on-eq)))
+        ((and in-type (eq k 'shr))
+         (skip-to-semi-loop (pt/ps-next ps) in-type (dec-lt lt-depth 2) clear-on-eq))
+        ((or (eq k 'lbrace) (eq k 'hash-lbrace))
+         (skip-to-semi-loop (skip-balanced ps 'lbrace 'rbrace 0) in-type lt-depth clear-on-eq))
+        ((eq k 'lparen)
+         (skip-to-semi-loop (skip-balanced ps 'lparen 'rparen 0) in-type lt-depth clear-on-eq))
+        ((or (eq k 'lbrack) (eq k 'hash-lbrack))
+         (skip-to-semi-loop (skip-balanced ps 'lbrack 'rbrack 0) in-type lt-depth clear-on-eq))
+        (t (skip-to-semi-loop (pt/ps-next ps) in-type lt-depth clear-on-eq)))))
+
+  ;; Skips tokens until ';' (at lt-depth 0) or top-level '}', resetting type angle tracking on '='.
+  (def- skip-to-semi ((ps any)) -> any
+    (skip-to-semi-loop ps t 0 t))
+
+  ;; Skips type/newtype declaration tokens until ';' (at lt-depth 0), keeping angle tracking active across '='.
+  (def- skip-to-semi-type ((ps any)) -> any
+    (skip-to-semi-loop ps t 0 nil))
+
+  ;; Inner worker skipping a declaration header (tracking <...> depth) and its '{ ... }' body plus optional ';'.
+  (def- skip-decl-body-loop ((ps any) (lt-depth i64)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((or (eq k 'eof) (eq k 'rbrace)) ps)
+        ((and (pt/ps-is-kw ps "record") (eq (pt/ps-peek-kind ps 1) 'lbrace))
+         (skip-decl-body-loop (skip-balanced (pt/ps-next ps) 'lbrace 'rbrace 0) lt-depth))
+        ((eq k 'lt) (skip-decl-body-loop (pt/ps-next ps) (fx+ lt-depth 1)))
+        ((or (eq k 'gt) (eq k 'ge)) (skip-decl-body-loop (pt/ps-next ps) (dec-lt lt-depth 1)))
+        ((eq k 'shr) (skip-decl-body-loop (pt/ps-next ps) (dec-lt lt-depth 2)))
+        ((and (eq k 'lbrace) (fx= lt-depth 0))
+         (let ((ps1 (skip-balanced ps 'lbrace 'rbrace 0)))
+           (if (eq (pt/ps-kind ps1) 'semi) (pt/ps-next ps1) ps1)))
+        ((or (eq k 'lbrace) (eq k 'hash-lbrace))
+         (skip-decl-body-loop (skip-balanced ps 'lbrace 'rbrace 0) lt-depth))
+        ((and (eq k 'semi) (fx= lt-depth 0)) (pt/ps-next ps))
+        ((eq k 'lparen) (skip-decl-body-loop (skip-balanced ps 'lparen 'rparen 0) lt-depth))
+        ((or (eq k 'lbrack) (eq k 'hash-lbrack))
+         (skip-decl-body-loop (skip-balanced ps 'lbrack 'rbrack 0) lt-depth))
+        (t (skip-decl-body-loop (pt/ps-next ps) lt-depth)))))
+
+  ;; Skips a declaration header (skipping record { ... } and <...; ...> types) and its '{ ... }' body plus optional ';'.
+  (def- skip-decl-body ((ps any)) -> any
+    (skip-decl-body-loop ps 0))
+
+  ;; Parses dotted module path ident(.ident)* starting at the first ident returning #(path ps1).
+  (def- scan-mod-path ((ps any)) -> any
+    (scan-mod-path-tail (pt/ps-next ps) (list (pt/ps-text ps))))
+
+  ;; Consumes trailing '.ident' segments of a module path in O(N) via a single string-join.
+  (def- scan-mod-path-tail ((ps any) (segs (list str))) -> any
+    (if (and (eq (pt/ps-kind ps) 'dot)
+             (or (eq (pt/ps-peek-kind ps 1) 'ident) (eq (pt/ps-peek-kind ps 1) 'raw-ident)))
+      (let ((ps1 (pt/ps-next ps)))
+        (scan-mod-path-tail (pt/ps-next ps1) (cons (pt/ps-text ps1) segs)))
+      (vec (string-join (reverse segs) ".") ps)))
+
+  ;; Collects generic parameter names <a, b, !e> for struct/enum/type prescan returning #(folded-pns ps1).
+  (def- scan-gen-pnames ((ps any) (acc (list str))) -> any
+    (if (not (eq (pt/ps-kind ps) 'lt))
+      (vec nil ps)
+      (scan-gen-pnames-loop (pt/ps-next ps) acc)))
+
+  ;; Inner loop scanning comma-separated generic param names until '>'.
+  (def- scan-gen-pnames-loop ((ps any) (acc (list str))) -> any
+    (cond
+      ((or (eq (pt/ps-kind ps) 'gt) (eq (pt/ps-kind ps) 'shr) (eq (pt/ps-kind ps) 'ge))
+       (p-let* ((ps1 (pt/ps-expect-gt ps)))
+         (vec (reverse acc) ps1)))
+      ((eq (pt/ps-kind ps) 'bang)
+       (p-let* ((ef (pt/parse-effect-atom ps t)))
+         (let* ((ps1 (at ef 2))
+                (ps2 (if (eq (pt/ps-kind ps1) 'comma) (pt/ps-next ps1) ps1)))
+           (scan-gen-pnames-loop ps2 acc))))
+      ((or (eq (pt/ps-kind ps) 'ident) (eq (pt/ps-kind ps) 'raw-ident))
+       (let* ((nm (sx/sym-ascii-fold (pt/ps-text ps)))
+              (ps1 (pt/ps-next ps))
+              (ps2 (if (eq (pt/ps-kind ps1) 'comma) (pt/ps-next ps1) ps1)))
+         (scan-gen-pnames-loop ps2 (cons nm acc))))
+      (t (vec (reverse acc) (pt/ps-next ps)))))
+
+  ;; Dummy expression skipper used during prescan when a refinement predicate appears inside a type.
+  (def- prescan-skip-pred ((ps any) (depth i64)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((eq k 'eof) (vec (pt/mk-atom "t" 1 1 1 2 "" "" nil nil) ps))
+        ((and (fx= depth 0) (or (eq k 'rparen) (eq k 'comma) (eq k 'rbrace) (eq k 'semi)))
+         (vec (pt/mk-atom "t" 1 1 1 2 "" "" nil nil) ps))
+        ((or (eq k 'lparen) (eq k 'lbrace) (eq k 'hash-lbrace) (eq k 'lbrack) (eq k 'hash-lbrack))
+         (prescan-skip-pred (pt/ps-next ps) (fx+ depth 1)))
+        ((and (fx> depth 0) (or (eq k 'rparen) (eq k 'rbrace) (eq k 'rbrack)))
+         (prescan-skip-pred (pt/ps-next ps) (fx- depth 1)))
+        (t (prescan-skip-pred (pt/ps-next ps) depth)))))
+
+  ;; Prescan callback satisfying parse_types expr-fn signature.
+  (def- prescan-expr-cb ((ps any)) -> any
+    (prescan-skip-pred ps 0))
+
+  ;; Skips sexp(...) and an optional trailing ';' without consuming the following declaration.
+  (def- skip-sexp-form ((ps any)) -> any
+    (let* ((ps1 (pt/ps-next ps))
+           (ps2 (if (eq (pt/ps-kind ps1) 'lparen) (skip-balanced ps1 'lparen 'rparen 0) ps1)))
+      (if (eq (pt/ps-kind ps2) 'semi) (pt/ps-next ps2) ps2)))
+
+  ;; Scans struct field types inside { f1: T1 [where pred], ... }, registering <name>-<field> accessors in vdecls/adecls.
+  (def- scan-struct-ftys ((ps any) (sorig str) (sfold str) (vdecls any) (adecls any) (acc (list any))) -> any
+    (cond
+      ((or (eq (pt/ps-kind ps) 'eof) (eq (pt/ps-kind ps) 'rbrace))
+       (vec (reverse acc) vdecls adecls (if (eq (pt/ps-kind ps) 'rbrace) (pt/ps-next ps) ps)))
+      ((or (eq (pt/ps-kind ps) 'ident) (eq (pt/ps-kind ps) 'raw-ident))
+       (let* ((forig (pt/ps-text ps))
+              (ffold (sx/sym-ascii-fold forig))
+              (acc-fold (cat sfold "-" ffold))
+              (upd-fold (cat sfold "-with-" ffold))
+              (vd1 (put (put vdecls acc-fold (cat sorig "-" forig)) upd-fold (cat sorig "-with-" forig)))
+              (ad1 (put (put adecls acc-fold t) upd-fold t))
+              (ps1 (pt/ps-next ps)))
+         (if (pt/ps-is-colon-p ps1)
+           (p-let* ((ps1b (pt/ps-split-colon ps1 "expected ':' after struct field name"))
+                    (rt (pt/parse-type ps1b prescan-expr-cb nil)))
+             (let* ((ps2 (at rt 2))
+                    (has-w (pt/ps-is-kw ps2 "where"))
+                    (fty (if has-w (vec 'refine (at rt 1)) (at rt 1)))
+                    (ps3 (if has-w (at (prescan-skip-pred (pt/ps-next ps2) 0) 1) ps2))
+                    (ps4 (if (eq (pt/ps-kind ps3) 'comma) (pt/ps-next ps3) ps3)))
+               (scan-struct-ftys ps4 sorig sfold vd1 ad1 (cons fty acc))))
+           (scan-struct-ftys (skip-to-semi ps1) sorig sfold vd1 ad1 acc))))
+      (t (scan-struct-ftys (pt/ps-next ps) sorig sfold vdecls adecls acc))))
+
+  ;; Scans enum variant payload types inside (f1: T1, ...), registering <variant>-<field> accessors in vdecls/adecls.
+  (def- scan-enum-payload ((ps any) (vorig str) (vfold str) (vdecls any) (adecls any) (acc (list any))) -> any
+    (cond
+      ((or (eq (pt/ps-kind ps) 'eof) (eq (pt/ps-kind ps) 'rparen))
+       (vec acc vdecls adecls (if (eq (pt/ps-kind ps) 'rparen) (pt/ps-next ps) ps)))
+      ((and (or (eq (pt/ps-kind ps) 'ident) (eq (pt/ps-kind ps) 'raw-ident))
+            (pt/ps-is-colon-p (pt/ps-next ps)))
+       (let* ((forig (pt/ps-text ps))
+              (ffold (sx/sym-ascii-fold forig))
+              (acc-fold (cat vfold "-" ffold))
+              (vd1 (put vdecls acc-fold (cat vorig "-" forig)))
+              (ad1 (put adecls acc-fold t)))
+         (p-let* ((ps-col (pt/ps-split-colon (pt/ps-next ps) "expected ':' in enum field"))
+                  (rt (pt/parse-type ps-col prescan-expr-cb nil)))
+           (let* ((ps1 (at rt 2))
+                  (ps2 (if (eq (pt/ps-kind ps1) 'comma) (pt/ps-next ps1) ps1)))
+             (scan-enum-payload ps2 vorig vfold vd1 ad1 (cons (at rt 1) acc))))))
+      (t
+       (p-let* ((rt (pt/parse-type ps prescan-expr-cb nil)))
+         (let* ((ps1 (at rt 2))
+                (ps2 (if (eq (pt/ps-kind ps1) 'comma) (pt/ps-next ps1) ps1)))
+           (scan-enum-payload ps2 vorig vfold vdecls adecls (cons (at rt 1) acc)))))))
+
+  ;; Scans enum body collecting variant ctors, predicates, field accessors, enum-ctors map, and payload field types.
+  (def- scan-enum-body ((ps any) (vdecls any) (adecls any) (ectors any) (ftys (list any))) -> any
+    (cond
+      ((or (eq (pt/ps-kind ps) 'eof) (eq (pt/ps-kind ps) 'rbrace))
+       (vec vdecls adecls ectors (reverse ftys) (if (eq (pt/ps-kind ps) 'rbrace) (pt/ps-next ps) ps)))
+      ((or (eq (pt/ps-kind ps) 'ident) (eq (pt/ps-kind ps) 'raw-ident))
+       (let* ((vorig (pt/ps-text ps))
+              (vfold (sx/sym-ascii-fold vorig))
+              (vd1 (put (put vdecls vfold vorig) (cat vfold "-p") (cat vorig "-p")))
+              (ad1 (put (put adecls vfold t) (cat vfold "-p") t))
+              (ec1 (put ectors vfold t))
+              (ps1 (pt/ps-next ps)))
+         (if (eq (pt/ps-kind ps1) 'lparen)
+           (p-let* ((rp (scan-enum-payload (pt/ps-next ps1) vorig vfold vd1 ad1 ftys)))
+             (let* ((ps2 (at rp 3))
+                    (ps3 (if (eq (pt/ps-kind ps2) 'comma) (pt/ps-next ps2) ps2)))
+               (scan-enum-body ps3 (at rp 1) (at rp 2) ec1 (at rp 0))))
+           (let ((ps2 (if (eq (pt/ps-kind ps1) 'comma) (pt/ps-next ps1) ps1)))
+             (scan-enum-body ps2 vd1 ad1 ec1 ftys)))))
+      (t (scan-enum-body (pt/ps-next ps) vdecls adecls ectors ftys))))
+
+  ;; Scans trait { ... } body registering each declared method name in both vdecls and adecls.
+  (def- scan-trait-body ((ps any) (vdecls any) (adecls any)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((or (eq k 'eof) (eq k 'rbrace))
+         (vec vdecls adecls (if (eq k 'rbrace) (pt/ps-next ps) ps)))
+        ((pt/ps-is-kw ps "fn")
+         (let* ((ps1 (pt/ps-next ps))
+                (orig (pt/ps-text ps1))
+                (fnm (sx/sym-ascii-fold orig)))
+           (scan-trait-body (skip-decl-body (pt/ps-next ps1)) (put vdecls fnm orig) (put adecls fnm t))))
+        ((pt/ps-is-kw ps "type")
+         (scan-trait-body (skip-to-semi-type (pt/ps-next ps)) vdecls adecls))
+        ((or (eq k 'lbrace) (eq k 'hash-lbrace))
+         (scan-trait-body (skip-balanced ps 'lbrace 'rbrace 0) vdecls adecls))
+        ((eq k 'lparen)
+         (scan-trait-body (skip-balanced ps 'lparen 'rparen 0) vdecls adecls))
+        ((or (eq k 'lbrack) (eq k 'hash-lbrack))
+         (scan-trait-body (skip-balanced ps 'lbrack 'rbrack 0) vdecls adecls))
+        (t (scan-trait-body (pt/ps-next ps) vdecls adecls)))))
+
+  ;; Advances past trait header tokens until '{' (at lt-depth 0) or terminator, skipping record { ... } types.
+  (def- skip-to-lbrace-loop ((ps any) (lt-depth i64)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((or (eq k 'eof) (eq k 'rbrace) (and (eq k 'semi) (fx= lt-depth 0))) ps)
+        ((and (pt/ps-is-kw ps "record") (eq (pt/ps-peek-kind ps 1) 'lbrace))
+         (skip-to-lbrace-loop (skip-balanced (pt/ps-next ps) 'lbrace 'rbrace 0) lt-depth))
+        ((and (eq k 'lbrace) (fx= lt-depth 0)) ps)
+        ((or (eq k 'lbrace) (eq k 'hash-lbrace))
+         (skip-to-lbrace-loop (skip-balanced ps 'lbrace 'rbrace 0) lt-depth))
+        ((eq k 'lt) (skip-to-lbrace-loop (pt/ps-next ps) (fx+ lt-depth 1)))
+        ((or (eq k 'gt) (eq k 'ge)) (skip-to-lbrace-loop (pt/ps-next ps) (dec-lt lt-depth 1)))
+        ((eq k 'shr) (skip-to-lbrace-loop (pt/ps-next ps) (dec-lt lt-depth 2)))
+        ((eq k 'lparen) (skip-to-lbrace-loop (skip-balanced ps 'lparen 'rparen 0) lt-depth))
+        ((or (eq k 'lbrack) (eq k 'hash-lbrack)) (skip-to-lbrace-loop (skip-balanced ps 'lbrack 'rbrack 0) lt-depth))
+        (t (skip-to-lbrace-loop (pt/ps-next ps) lt-depth)))))
+
+  ;; Prescans a trait declaration, registering trait name in adecls and all method names in vdecls/adecls.
+  (def- prescan-trait-decl ((ps any) (vdecls any) (adecls any)) -> any
+    (let* ((ps1 (pt/ps-next ps))
+           (fnm (sx/sym-ascii-fold (pt/ps-text ps1)))
+           (ad0 (put adecls fnm t))
+           (ps2 (skip-to-lbrace-loop (pt/ps-next ps1) 0)))
+      (if (eq (pt/ps-kind ps2) 'lbrace)
+        (let ((rt (scan-trait-body (pt/ps-next ps2) vdecls ad0)))
+          (vec (at rt 2) (at rt 0) (at rt 1)))
+        (vec (skip-decl-body ps2) vdecls ad0))))
+
+  ;; Scans export { a, b } list collecting folded exported names as #(map list ps1).
+  (def- scan-export-list ((ps any) (exps any) (lst (list str))) -> any
+    (cond
+      ((or (eq (pt/ps-kind ps) 'eof) (eq (pt/ps-kind ps) 'rbrace))
+       (let ((ps1 (if (eq (pt/ps-kind ps) 'rbrace) (pt/ps-next ps) ps)))
+         (vec exps lst (if (eq (pt/ps-kind ps1) 'semi) (pt/ps-next ps1) ps1))))
+      ((or (eq (pt/ps-kind ps) 'ident) (eq (pt/ps-kind ps) 'raw-ident))
+       (let* ((fnm (sx/sym-ascii-fold (pt/ps-text ps)))
+              (ps1 (pt/ps-next ps))
+              (ps2 (if (eq (pt/ps-kind ps1) 'comma) (pt/ps-next ps1) ps1)))
+         (scan-export-list ps2 (put exps fnm t) (cons fnm lst))))
+      (t (scan-export-list (pt/ps-next ps) exps lst))))
+
+  ;; Scans a module { ... } body at top-level to collect its consts (as #(fold orig)) and check for import/sexp.
+  (def- scan-mod-summary ((ps any) (exps any) (pconsts (list any)) (forbid bool)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((or (eq k 'eof) (eq k 'rbrace))
+         (vec exps pconsts forbid (if (eq k 'rbrace) (pt/ps-next ps) ps)))
+        ((eq k 'semi)
+         (scan-mod-summary (pt/ps-next ps) exps pconsts forbid))
+        ((pt/ps-is-kw ps "import")
+         (scan-mod-summary (skip-to-semi (pt/ps-next ps)) exps pconsts t))
+        ((pt/ps-is-kw ps "sexp")
+         (scan-mod-summary (skip-sexp-form ps) exps pconsts t))
+        ((pt/ps-is-kw ps "export")
+         (if (eq (pt/ps-peek-kind ps 1) 'lbrace)
+           (let ((re (scan-export-list (pt/ps-next (pt/ps-next ps)) exps nil)))
+             (scan-mod-summary (at re 2) (at re 0) pconsts forbid))
+           (scan-mod-summary (skip-to-semi (pt/ps-next ps)) exps pconsts forbid)))
+        ((or (pt/ps-is-kw ps "const") (and (pt/ps-is-kw ps "pub") (pt/ps-is-kw (pt/ps-next ps) "const")))
+         (let* ((ps1 (if (pt/ps-is-kw ps "pub") (pt/ps-next (pt/ps-next ps)) (pt/ps-next ps)))
+                (orig (pt/ps-text ps1))
+                (cnm (sx/sym-ascii-fold orig)))
+           (scan-mod-summary (skip-to-semi (pt/ps-next ps1)) exps (cons (vec cnm orig) pconsts) forbid)))
+        ((or (pt/ps-is-kw ps "type") (pt/ps-is-kw ps "newtype"))
+         (scan-mod-summary (skip-to-semi-type (pt/ps-next ps)) exps pconsts forbid))
+        ((pt/ps-is-kw ps "extern")
+         (scan-mod-summary (skip-to-semi (pt/ps-next ps)) exps pconsts forbid))
+        (t (scan-mod-summary (skip-decl-body (pt/ps-next ps)) exps pconsts forbid)))))
+
+  ;; Filters a module's const list #(fold orig) to those listed in export { ... }, returning #(count list hamt-map).
+  (def- filter-exported-consts ((pconsts (list any)) (exps any) (cnt i64) (acc (list any)) (emap any)) -> any
+    (cond
+      ((null pconsts) (vec cnt acc emap))
+      ((has exps (at (car pconsts) 0))
+       (let ((c (car pconsts)))
+         (filter-exported-consts (cdr pconsts) exps (fx+ cnt 1) (cons c acc) (put emap (at c 0) (at c 1)))))
+      (t (filter-exported-consts (cdr pconsts) exps cnt acc emap))))
+
+  ;; Records one module's exported consts into the global inverted index owners (folded -> #(cnt list-of-#(mpath orig))) in O(|exports|).
+  (def- index-mod-exports ((mpath str) (ec-list (list any)) (owners any)) -> any
+    (if (null ec-list)
+      owners
+      (let* ((c (car ec-list))
+             (fnm (at c 0))
+             (orig (at c 1))
+             (cur (if (has owners fnm) (get owners fnm) (vec 0 nil)))
+             (nxt (vec (fx+ (at cur 0) 1) (cons (vec mpath orig) (at cur 1)))))
+        (index-mod-exports mpath (cdr ec-list) (put owners fnm nxt)))))
+
+  ;; Applies recorded import clauses in strict O(|imports| + |only|), tracking total wildcard export count wexp and export lists wlists.
+  (def- resolve-import-consts ((imps (list any)) (mod-map any) (owners any) (consts any) (vdecls any)
+                               (alias-mods any) (wcnt i64) (wset any) (wmaps (list any)) (wexp i64) (wlists (list any))) -> any
+    (if (null imps)
+      (vec consts vdecls alias-mods (vec wcnt wset wmaps owners wexp wlists))
+      (let* ((imp (car imps))
+             (mpath (at imp 0))
+             (kind (at imp 1))
+             (extra (at imp 2)))
+        (if (not (has mod-map mpath))
+          (resolve-import-consts (cdr imps) mod-map owners consts vdecls alias-mods wcnt wset wmaps wexp wlists)
+          (let* ((erec (get mod-map mpath))
+                 (ec-cnt (at erec 0))
+                 (ec-list (at erec 1))
+                 (ec-map (at erec 2)))
+            (cond
+              ((eq kind 'as)
+               (resolve-import-consts (cdr imps) mod-map owners consts vdecls
+                                      (put alias-mods extra ec-map) wcnt wset wmaps wexp wlists))
+              ((eq kind 'only)
+               (let ((ao (add-only-consts extra ec-map consts vdecls)))
+                 (resolve-import-consts (cdr imps) mod-map owners (at ao 0) (at ao 1) alias-mods wcnt wset wmaps wexp wlists)))
+              ((or (fx= ec-cnt 0) (has wset mpath))
+               (resolve-import-consts (cdr imps) mod-map owners consts vdecls alias-mods wcnt wset wmaps wexp wlists))
+              (t
+               (resolve-import-consts (cdr imps) mod-map owners consts vdecls alias-mods
+                                      (fx+ wcnt 1) (put wset mpath t) (cons ec-map wmaps)
+                                      (fx+ wexp ec-cnt) (cons ec-list wlists)))))))))
+
+  ;; Inserts selectively imported consts present in module export HAMT ec-map into consts and vdecls in O(|only|).
+  (def- add-only-consts ((only-list (list str)) (ec-map any) (cm any) (vd any)) -> any
+    (cond
+      ((null only-list) (vec cm vd))
+      ((has ec-map (car only-list))
+       (let* ((fnm (car only-list))
+              (orig (get ec-map fnm)))
+         (add-only-consts (cdr only-list) ec-map (put cm fnm orig) (put vd fnm orig))))
+      (t (add-only-consts (cdr only-list) ec-map cm vd))))
+
+  ;; Prescans one import clause returning #(ps-next imp-rec).
+  (def- prescan-import-clause ((ps any)) -> any
+    (let* ((rm (scan-mod-path (pt/ps-next ps)))
+           (mp (sx/sym-ascii-fold (at rm 0)))
+           (ps1 (at rm 1)))
+      (cond
+        ((pt/ps-is-kw ps1 "as")
+         (let* ((ps2 (pt/ps-next ps1))
+                (al (sx/sym-ascii-fold (pt/ps-text ps2))))
+           (vec (skip-to-semi (pt/ps-next ps2)) (vec mp 'as al))))
+        ((eq (pt/ps-kind ps1) 'lbrace)
+         (let ((re (scan-export-list (pt/ps-next ps1) (map) nil)))
+           (vec (at re 2) (vec mp 'only (at re 1)))))
+        (t
+         (vec (skip-to-semi ps1) (vec mp 'all nil))))))
+
+  ;; Prescans a struct declaration, registering name, make-<name>, <name>-p, and field accessors into vdecls/adecls.
+  (def- prescan-struct-decl ((ps any) (vdecls any) (adecls any) (tdefs any)) -> any
+    (let* ((ps1 (pt/ps-next ps))
+           (orig (pt/ps-text ps1))
+           (fnm (sx/sym-ascii-fold orig))
+           (vd0 (put (put vdecls (cat "make-" fnm) (cat "make-" orig)) (cat fnm "-p") (cat orig "-p")))
+           (ad0 (put (put (put adecls fnm t) (cat "make-" fnm) t) (cat fnm "-p") t)))
+      (p-let* ((rg (scan-gen-pnames (pt/ps-next ps1) nil)))
+        (let ((ps2 (at rg 1)))
+          (if (eq (pt/ps-kind ps2) 'lbrace)
+            (p-let* ((rf (scan-struct-ftys (pt/ps-next ps2) orig fnm vd0 ad0 nil)))
+              (vec (at rf 3) (at rf 1) (at rf 2) (put tdefs fnm (vec 'struct (at rg 0) (at rf 0)))))
+            (vec (skip-decl-body ps2) vd0 ad0 tdefs))))))
+
+  ;; Prescans an enum declaration, registering <enum>-p, variants, field accessors, and enum-ctors.
+  (def- prescan-enum-decl ((ps any) (vdecls any) (adecls any) (ectors any) (tdefs any)) -> any
+    (let* ((ps1 (pt/ps-next ps))
+           (orig (pt/ps-text ps1))
+           (fnm (sx/sym-ascii-fold orig))
+           (vd0 (put vdecls (cat fnm "-p") (cat orig "-p")))
+           (ad0 (put (put adecls fnm t) (cat fnm "-p") t)))
+      (p-let* ((rg (scan-gen-pnames (pt/ps-next ps1) nil)))
+        (let ((ps2 (at rg 1)))
+          (if (eq (pt/ps-kind ps2) 'lbrace)
+            (p-let* ((re (scan-enum-body (pt/ps-next ps2) vd0 ad0 ectors nil)))
+              (vec (at re 4) (at re 0) (at re 1) (at re 2)
+                   (put tdefs fnm (vec 'enum (at rg 0) (at re 3)))))
+            (vec (skip-decl-body ps2) vd0 ad0 ectors tdefs))))))
+
+  ;; Prescans a type or newtype declaration, registering make-<t>, <t>-p, <t>-val, and <t>-with-val for newtype.
+  (def- prescan-type-decl ((ps any) (vdecls any) (adecls any) (tdefs any)) -> any
+    (let* ((is-nt (pt/ps-is-kw ps "newtype"))
+           (ps1 (pt/ps-next ps))
+           (orig (pt/ps-text ps1))
+           (fnm (sx/sym-ascii-fold orig))
+           (vd0 (if is-nt
+                  (put (put (put (put vdecls (cat "make-" fnm) (cat "make-" orig))
+                                 (cat fnm "-p") (cat orig "-p"))
+                            (cat fnm "-val") (cat orig "-val"))
+                       (cat fnm "-with-val") (cat orig "-with-val"))
+                  vdecls))
+           (ad0 (if is-nt
+                  (put (put (put (put (put adecls fnm t) (cat "make-" fnm) t)
+                                 (cat fnm "-p") t)
+                            (cat fnm "-val") t)
+                       (cat fnm "-with-val") t)
+                  (put adecls fnm t))))
+      (p-let* ((rg (scan-gen-pnames (pt/ps-next ps1) nil)))
+        (let ((ps2 (at rg 1)))
+          (if (eq (pt/ps-kind ps2) 'eq)
+            (p-let* ((rt (pt/parse-type (pt/ps-next ps2) prescan-expr-cb nil)))
+              (let ((ps3 (skip-to-semi-type (at rt 2)))
+                    (rec (if is-nt (vec 'newtype (at rg 0) (at rt 1)) (vec 'alias (at rg 0) (at rt 1)))))
+                (vec ps3 vd0 ad0 (put tdefs fnm rec))))
+            (vec (skip-to-semi-type ps2) vd0 ad0 tdefs))))))
+
+  ;; Single-pass prescan loop over top-level or module-body declarations (maintaining mod-map + O(|File|) export-owners index).
+  (def- prescan-loop ((ps any) (stop-rbrace bool) (consts any) (vdecls any) (adecls any)
+                      (ectors any) (tdefs any) (mod-map any) (owners any) (imps (list any)) (forbid bool)) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((or (eq k 'eof) (and stop-rbrace (eq k 'rbrace)))
+         (let ((rc (resolve-import-consts (reverse imps) mod-map owners consts vdecls (map) 0 (map) nil 0 nil)))
+           (vec (at rc 0) (at rc 2) (at rc 1) adecls tdefs forbid ectors (vec mod-map owners) (at rc 3))))
+        ((eq k 'semi)
+         (prescan-loop (pt/ps-next ps) stop-rbrace consts vdecls adecls ectors tdefs mod-map owners imps forbid))
+        ((pt/ps-is-kw ps "sexp")
+         (prescan-loop (skip-sexp-form ps) stop-rbrace consts vdecls adecls ectors tdefs mod-map owners imps t))
+        ((pt/ps-is-kw ps "import")
+         (let ((ri (prescan-import-clause ps)))
+           (prescan-loop (at ri 0) stop-rbrace consts vdecls adecls ectors tdefs mod-map owners (cons (at ri 1) imps) t)))
+        ((pt/ps-is-kw ps "export")
+         (let ((ps-next
+                 (if (eq (pt/ps-peek-kind ps 1) 'lbrace)
+                   (let ((ps1 (skip-balanced (pt/ps-next ps) 'lbrace 'rbrace 0)))
+                     (if (eq (pt/ps-kind ps1) 'semi) (pt/ps-next ps1) ps1))
+                   (skip-to-semi (pt/ps-next ps)))))
+           (prescan-loop ps-next stop-rbrace consts vdecls adecls ectors tdefs mod-map owners imps forbid)))
+        ((pt/ps-is-kw ps "module")
+         (let* ((rm (scan-mod-path (pt/ps-next ps)))
+                (mp (sx/sym-ascii-fold (at rm 0)))
+                (ps1 (at rm 1)))
+           (if (eq (pt/ps-kind ps1) 'lbrace)
+             (let* ((ms (scan-mod-summary (pt/ps-next ps1) (map) nil forbid))
+                    (ec (filter-exported-consts (at ms 1) (at ms 0) 0 nil (map)))
+                    (owners1 (index-mod-exports mp (at ec 1) owners)))
+               (prescan-loop (at ms 3) stop-rbrace consts vdecls (put adecls mp t) ectors tdefs
+                             (put mod-map mp ec) owners1 imps (at ms 2)))
+             (prescan-loop (skip-decl-body ps1) stop-rbrace consts vdecls (put adecls mp t) ectors tdefs mod-map owners imps forbid))))
+        ((or (pt/ps-is-kw ps "const") (and (pt/ps-is-kw ps "pub") (pt/ps-is-kw (pt/ps-next ps) "const")))
+         (let* ((ps1 (if (pt/ps-is-kw ps "pub") (pt/ps-next (pt/ps-next ps)) (pt/ps-next ps)))
+                (orig (pt/ps-text ps1))
+                (fnm (sx/sym-ascii-fold orig)))
+           (prescan-loop (skip-to-semi (pt/ps-next ps1)) stop-rbrace (put consts fnm orig)
+                         (put vdecls fnm orig) (put adecls fnm t) ectors tdefs mod-map owners imps forbid)))
+        ((or (pt/ps-is-kw ps "fn") (and (pt/ps-is-kw ps "pub") (pt/ps-is-kw (pt/ps-next ps) "fn")))
+         (let* ((ps1 (if (pt/ps-is-kw ps "pub") (pt/ps-next (pt/ps-next ps)) (pt/ps-next ps)))
+                (orig (pt/ps-text ps1))
+                (fnm (sx/sym-ascii-fold orig)))
+           (prescan-loop (skip-decl-body (pt/ps-next ps1)) stop-rbrace consts
+                         (put vdecls fnm orig) (put adecls fnm t) ectors tdefs mod-map owners imps forbid)))
+        ((pt/ps-is-kw ps "test")
+         (let* ((ps1 (pt/ps-next ps))
+                (orig (cat "test_" (pt/ps-text ps1)))
+                (fnm (sx/sym-ascii-fold orig)))
+           (prescan-loop (skip-decl-body (pt/ps-next ps1)) stop-rbrace consts
+                         (put vdecls fnm orig) (put adecls fnm t) ectors tdefs mod-map owners imps forbid)))
+        ((pt/ps-is-kw ps "extern")
+         (let* ((ps1 (skip-to-fn-kw (pt/ps-next ps)))
+                (orig (pt/ps-text ps1))
+                (fnm (sx/sym-ascii-fold orig)))
+           (prescan-loop (skip-to-semi (pt/ps-next ps1)) stop-rbrace consts
+                         (put vdecls fnm orig) (put adecls fnm t) ectors tdefs mod-map owners imps forbid)))
+        ((pt/ps-is-kw ps "struct")
+         (p-let* ((rs (prescan-struct-decl ps vdecls adecls tdefs)))
+           (prescan-loop (at rs 0) stop-rbrace consts (at rs 1) (at rs 2) ectors (at rs 3) mod-map owners imps forbid)))
+        ((pt/ps-is-kw ps "enum")
+         (p-let* ((re (prescan-enum-decl ps vdecls adecls ectors tdefs)))
+           (prescan-loop (at re 0) stop-rbrace consts (at re 1) (at re 2) (at re 3) (at re 4) mod-map owners imps forbid)))
+        ((pt/ps-is-kw ps "trait")
+         (let ((rt (prescan-trait-decl ps vdecls adecls)))
+           (prescan-loop (at rt 0) stop-rbrace consts (at rt 1) (at rt 2) ectors tdefs mod-map owners imps forbid)))
+        ((or (pt/ps-is-kw ps "type") (pt/ps-is-kw ps "newtype"))
+         (p-let* ((rt (prescan-type-decl ps vdecls adecls tdefs)))
+           (prescan-loop (at rt 0) stop-rbrace consts (at rt 1) (at rt 2) ectors (at rt 3) mod-map owners imps forbid)))
+        (t (prescan-loop (skip-decl-body (pt/ps-next ps)) stop-rbrace consts vdecls adecls ectors tdefs mod-map owners imps forbid)))))
+
+  ;; Advances past 'extern "C" "sym" fn' to the function identifier token.
+  (def- skip-to-fn-kw ((ps any)) -> any
+    (cond
+      ((or (pt/ps-eof-p ps) (eq (pt/ps-kind ps) 'semi)) ps)
+      ((pt/ps-is-kw ps "fn") (pt/ps-next ps))
+      (t (skip-to-fn-kw (pt/ps-next ps)))))
+
+  ;; Reserves every symbol referenced inside a sexp("...") payload using the exact One Reader (sx/parse-fragment).
+  (def- reserve-sexp-syms ((raw str) (adecls any)) -> any
+    (let ((pr (sx/parse-fragment raw)))
+      (if (eq (at pr 0) 'ok)
+        (sx/collect-snode-syms (at pr 1) adecls)
+        adecls)))
+
+  ;; Linearly scans all tokens in scope, reserving every authored ident/raw-ident and sexp("...") symbol and returning #(adecls distinct-refs rseen).
+  (def- collect-authored-refs ((ps any) (stop-rbrace bool) (bdepth i64) (adecls any) (rseen any) (refs (list str))) -> any
+    (let ((k (pt/ps-kind ps)))
+      (cond
+        ((eq k 'eof) (vec adecls refs rseen))
+        ((and stop-rbrace (fx= bdepth 0) (eq k 'rbrace)) (vec adecls refs rseen))
+        ((or (eq k 'lbrace) (eq k 'hash-lbrace))
+         (collect-authored-refs (pt/ps-next ps) stop-rbrace (fx+ bdepth 1) adecls rseen refs))
+        ((eq k 'rbrace)
+         (collect-authored-refs (pt/ps-next ps) stop-rbrace (if (fx> bdepth 0) (fx- bdepth 1) 0) adecls rseen refs))
+        ((or (eq k 'ident) (eq k 'raw-ident))
+         (let* ((fnm (sx/sym-ascii-fold (pt/ps-text ps)))
+                (ad1 (put adecls fnm t))
+                (ad2 (if (and (pt/ps-is-kw ps "sexp")
+                              (eq (pt/ps-peek-kind ps 1) 'lparen)
+                              (eq (pt/ps-peek-kind ps 2) 'str))
+                       (reserve-sexp-syms (pt/ps-peek-text ps 2) ad1)
+                       ad1))
+                (is-new (not (has rseen fnm))))
+           (collect-authored-refs (pt/ps-next ps) stop-rbrace bdepth ad2
+                                  (if is-new (put rseen fnm t) rseen)
+                                  (if is-new (cons fnm refs) refs))))
+        (t (collect-authored-refs (pt/ps-next ps) stop-rbrace bdepth adecls rseen refs)))))
+
+  ;; Runs the O(N) scope pre-pass, pre-resolving wildcard imports in <= 2*min(actual-ref-probes, wexp) for strict O(1) lookups.
+  (def prescan-scope ((ps any) (stop-rbrace bool) (inherit-forbid bool) (ext-mod-info any)) -> any
+    (let ((mm0 (if (null ext-mod-info) (map) (at ext-mod-info 0)))
+          (ow0 (if (null ext-mod-info) (map) (at ext-mod-info 1))))
+      (p-let* ((r (prescan-loop ps stop-rbrace (map) (map) (map) (map) (map) mm0 ow0 nil inherit-forbid)))
+        (let* ((cr (collect-authored-refs ps stop-rbrace 0 (at r 3) (map) nil))
+               (wctx (at r 8))
+               (pr (if (fx> (at wctx 0) 0)
+                     (pre-resolve-wild-refs (at cr 1) (at cr 2) wctx (at r 0) (at r 2) (at wctx 4))
+                     (vec (at r 0) (at r 2)))))
+          (vec (at pr 0) (at r 1) (at pr 1) (at cr 0) (at r 4) (at r 5) (at r 6) (at r 7) nil)))))
+
+  ;; ---- Hygienic v1 Loop Lambda-Lifter (Design Section 5.2) ----
+
+  ;; Picks a fresh name base<idx> in O(1) amortized via pidx, avoiding all decls, lexicals, binders, and used names.
+  (def- fresh-name-loop ((base str) (idx i64) (all-decls any) (lex any) (binders any) (used any)) -> any
+    (let* ((cand (cat base (str idx)))
+           (fc (sx/sym-ascii-fold cand)))
+      (if (or (has all-decls fc) (has lex fc) (has binders fc) (has used fc))
+        (fresh-name-loop base (fx+ idx 1) all-decls lex binders used)
+        (vec cand (fx+ idx 1)))))
+
+  ;; Allocates a fresh name with prefix base using per-prefix counter pidx, returning #(name used1 pidx1).
+  (def- alloc-fresh-name ((base str) (all-decls any) (lex any) (binders any) (used any) (pidx any)) -> any
+    (let* ((start (if (has pidx base) (get pidx base) 0))
+           (r (fresh-name-loop base start all-decls lex binders used))
+           (nm (at r 0))
+           (next-i (at r 1)))
+      (vec nm (put used (sx/sym-ascii-fold nm) t) (put pidx base next-i))))
+
+  ;; Recursively strips lead/trail comments from a cloned EmitNode list (avoiding comment duplication in lifted loop helpers).
+  (def- strip-en-list-comments ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (strip-en-list-comments (cdr xs) (cons (strip-en-comments (car xs)) acc))))
+
+  ;; Recursively strips lead (slot 8) and trail (slot 9) comments from a cloned capture-type EmitNode.
+  (def- strip-en-comments ((en any)) -> any
+    (if (null en)
+      nil
+      (let* ((k (at en 0))
+             (p (at en 1))
+             (p1 (cond
+                   ((or (eq k 'list) (eq k 'vec)) (strip-en-list-comments p nil))
+                   ((eq k 'quote) (strip-en-comments p))
+                   ((eq k 'dotted) (cons (strip-en-list-comments (car p) nil) (strip-en-comments (cdr p))))
+                   (t p))))
+        (vec k p1 (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7) nil nil (at en 10)))))
+
+  ;; Validates captured outer variables with memoized safety check and allocates shadow-proof __al_cap_k formals.
+  (def- validate-captures ((fvs (list str)) (lex any) (all-decls any) (binders any) (tdefs any) (tparams any)
+                           (l0 i64) (c0 i64) (cache any) (used any) (pidx any)
+                           (p-acc (list any)) (o-acc (list any)) (s-acc (list any)) (rmap any)) -> any
+    (if (null fvs)
+      (vec (reverse p-acc) (reverse o-acc) (reverse s-acc) rmap used pidx cache)
+      (let* ((fnm (car fvs))
+             (entry (get lex fnm))
+             (orig (at entry 0))
+             (ty-en (at entry 1))
+             (ty-ast (at entry 2))
+             (annot-p (at entry 3)))
+        (if (not annot-p)
+          (pt/p-fail-at l0 c0 (cat "loop capture '" orig "' requires an explicit binding type annotation in v1"))
+          (let ((sr (pt/ty-is-loop-safe-p ty-ast tdefs tparams (map) cache)))
+            (if (not (at sr 0))
+              (pt/p-fail-at l0 c0 (cat "loop capture '" orig "' has type outside v1 concrete non-affine capture subset"))
+              (let* ((fr (alloc-fresh-name "__al_cap_" all-decls lex binders used pidx))
+                     (cnm (at fr 0))
+                     (cfold (sx/sym-ascii-fold cnm))
+                     (param-pn (p-list (list (p-sym cnm l0 c0 l0 (fx+ c0 1) "" "" nil nil) (p-emit (strip-en-comments ty-en)))
+                                       l0 c0 l0 (fx+ c0 1) "" "" nil nil))
+                     (outer-arg (p-sym orig l0 c0 l0 (fx+ c0 1) "U" fnm nil nil))
+                     (self-arg (p-sym cnm l0 c0 l0 (fx+ c0 1) "U" cfold nil nil)))
+                (validate-captures (cdr fvs) lex all-decls binders tdefs tparams l0 c0 (at sr 1)
+                                   (at fr 1) (at fr 2)
+                                   (cons param-pn p-acc) (cons outer-arg o-acc) (cons self-arg s-acc)
+                                   (put rmap fnm cnm)))))))))
+
+  ;; Unescapes \| -> | and \\ -> \ inside a bar-quoted .aln symbol slice s[i..end).
+  (def- unbar-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (and (fx= b 92) (fx< (fx+ i 1) end))
+          (unbar-loop s (fx+ i 2) end (strbuf-push-byte! sb (byte s (fx+ i 1))))
+          (unbar-loop s (fx+ i 1) end (strbuf-push-byte! sb b))))))
+
+  ;; Strips surrounding |...| bars and unescapes \| and \\ if s is bar-quoted.
+  (def- unbar-raw ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx>= n 2) (fx= (byte s 0) 124) (fx= (byte s (fx- n 1)) 124))
+        (unbar-loop s 1 (fx- n 1) (strbuf-new (fx- n 2)))
+        s)))
+
+  ;; Unbars a possibly bar-quoted .aln symbol string and applies ASCII case folding.
+  (def- unbar-fold ((s str)) -> str
+    (sx/sym-ascii-fold (unbar-raw s)))
+
+  ;; Pushes all elements of list xs onto worklist stk in O(len xs) and O(1) stack.
+  (def- push-all ((xs (list any)) (stk (list any))) -> (list any)
+    (if (null xs) stk (push-all (cdr xs) (cons (car xs) stk))))
+
+  ;; Tail-recursively collects all folded symbol names referenced in a PNode/EmitNode worklist into seen.
+  (def- collect-syms-loop ((stk (list any)) (seen any)) -> any
+    (if (null stk)
+      seen
+      (let* ((pn (car stk))
+             (rem (cdr stk))
+             (tag (at pn 0)))
+        (cond
+          ((eq tag 'atom)
+           (let* ((s1 (unbar-fold (at pn 1)))
+                  (ms (at pn 7))
+                  (seen1 (if (fx> (len s1) 0) (put seen s1 t) seen))
+                  (seen2 (if (and (stringp ms) (fx> (len ms) 0)) (put seen1 ms t) seen1)))
+             (collect-syms-loop rem seen2)))
+          ((or (eq tag 'list) (eq tag 'vec))
+           (collect-syms-loop (push-all (at pn 1) rem) seen))
+          ((or (eq tag 'quote) (eq tag 'emit))
+           (collect-syms-loop (cons (at pn 1) rem) seen))
+          ((eq tag 'lcall)
+           (collect-syms-loop (push-all (at pn 2) rem) (put seen (at pn 1) t)))
+          (t (collect-syms-loop rem seen))))))
+
+  ;; Extracts the unbarred folded variable name from a binding LHS PNode (either sym atom or (sym T)).
+  (def- binder-lhs-fold ((lhs any)) -> str
+    (let ((tag (at lhs 0)))
+      (cond
+        ((eq tag 'atom) (unbar-fold (at lhs 1)))
+        ((and (eq tag 'list) (not (null (at lhs 1))) (eq (at (car (at lhs 1)) 0) 'atom))
+         (unbar-fold (at (car (at lhs 1)) 1)))
+        (t ""))))
+
+  ;; Adds parser-supplied folded binder names from xs into shadowed map sh.
+  (def- add-str-list-shadow ((xs (list str)) (sh any)) -> any
+    (if (null xs) sh (add-str-list-shadow (cdr xs) (put sh (car xs) t))))
+
+  ;; Adds all parameter names from a PNode parameter list (p1 (p2 T2) ...) into shadowed map sh.
+  (def- shadow-param-list ((ps (list any)) (sh any)) -> any
+    (if (null ps)
+      sh
+      (let ((fnm (binder-lhs-fold (car ps))))
+        (shadow-param-list (cdr ps) (if (fx> (len fnm) 0) (put sh fnm t) sh)))))
+
+  ;; Rewrites sequential let* bindings, extending shadowed map after each binding RHS.
+  (def- rewrite-let-star-binds ((bs (list any)) (target str) (hsym str) (cap-args (list any))
+                                (rmap any) (sh any) (acc (list any))) -> any
+    (if (null bs)
+      (vec (reverse acc) sh)
+      (let* ((b (car bs))
+             (bitems (at b 1))
+             (lhs (car bitems))
+             (rhs (rewrite-body (car (cdr bitems)) target hsym cap-args rmap sh))
+             (fnm (binder-lhs-fold lhs))
+             (sh1 (if (fx> (len fnm) 0) (put sh fnm t) sh))
+             (b1 (p-list (list lhs rhs) (at b 2) (at b 3) (at b 4) (at b 5) (at b 6) (at b 7) (at b 8) (at b 9))))
+        (rewrite-let-star-binds (cdr bs) target hsym cap-args rmap sh1 (cons b1 acc)))))
+
+  ;; Rewrites parallel let/par-let bindings against outer sh and returns #(new-binds inner-sh).
+  (def- rewrite-par-binds ((bs (list any)) (target str) (hsym str) (cap-args (list any))
+                           (rmap any) (outer-sh any) (inner-sh any) (acc (list any))) -> any
+    (if (null bs)
+      (vec (reverse acc) inner-sh)
+      (let* ((b (car bs))
+             (bitems (at b 1))
+             (lhs (car bitems))
+             (rhs (rewrite-body (car (cdr bitems)) target hsym cap-args rmap outer-sh))
+             (fnm (binder-lhs-fold lhs))
+             (ish1 (if (fx> (len fnm) 0) (put inner-sh fnm t) inner-sh))
+             (b1 (p-list (list lhs rhs) (at b 2) (at b 3) (at b 4) (at b 5) (at b 6) (at b 7) (at b 8) (at b 9))))
+        (rewrite-par-binds (cdr bs) target hsym cap-args rmap outer-sh ish1 (cons b1 acc)))))
+
+  ;; Tail-recursively rewrites match arms using parser-supplied fmeta binders, passing 'cmt nodes through untouched.
+  (def- rewrite-match-arms-loop ((arms (list any)) (target str) (hsym str) (cap-args (list any))
+                                 (rmap any) (sh any) (acc (list any))) -> (list any)
+    (if (null arms)
+      (reverse acc)
+      (let ((a (car arms)))
+        (if (eq (at a 0) 'cmt)
+          (rewrite-match-arms-loop (cdr arms) target hsym cap-args rmap sh (cons a acc))
+          (let* ((aitems (at a 1))
+                 (pat (car aitems))
+                 (fmeta (at a 12))
+                 (sh1 (add-str-list-shadow fmeta sh))
+                 (rest1 (rewrite-body-list (cdr aitems) target hsym cap-args rmap sh1))
+                 (a1 (p-form 'match-arm fmeta (cons pat rest1)
+                             (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9))))
+            (rewrite-match-arms-loop (cdr arms) target hsym cap-args rmap sh (cons a1 acc)))))))
+
+  ;; Rewrites a list PNode dispatching exclusively on parser-supplied ftag (slot 11) and fmeta (slot 12).
+  (def- rewrite-list-form ((pn any) (target str) (hsym str) (cap-args (list any)) (rmap any) (sh any)) -> any
+    (let ((items (at pn 1))
+          (ftag (at pn 11))
+          (fmeta (at pn 12)))
+      (cond
+        ((or (eq ftag 'quote-lit) (eq ftag 'const-ref)) pn)
+        ((eq ftag 'cond-form)
+         (let ((new-items (cons (car items) (rewrite-body-list (cdr items) target hsym cap-args rmap sh))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((eq ftag 'cond-clause)
+         (let ((new-items (rewrite-body-list items target hsym cap-args rmap sh)))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((eq ftag 'let-star)
+         (let* ((bl (car (cdr items)))
+                (rb (rewrite-let-star-binds (at bl 1) target hsym cap-args rmap sh nil))
+                (bl1 (p-list (at rb 0) (at bl 2) (at bl 3) (at bl 4) (at bl 5) (at bl 6) (at bl 7) (at bl 8) (at bl 9)))
+                (new-items (cons (car items) (cons bl1 (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap (at rb 1))))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((or (eq ftag 'let-par) (eq ftag 'par-let))
+         (let* ((bl (car (cdr items)))
+                (rb (rewrite-par-binds (at bl 1) target hsym cap-args rmap sh sh nil))
+                (bl1 (p-list (at rb 0) (at bl 2) (at bl 3) (at bl 4) (at bl 5) (at bl 6) (at bl 7) (at bl 8) (at bl 9)))
+                (new-items (cons (car items) (cons bl1 (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap (at rb 1))))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((eq ftag 'bind-form)
+         (let* ((tl (car (cdr items)))
+                (expr1 (rewrite-body (car (cdr (cdr items))) target hsym cap-args rmap sh))
+                (sh1 (shadow-param-list (at tl 1) sh))
+                (new-items (cons (car items) (cons tl (cons expr1 (rewrite-body-list (cdr (cdr (cdr items))) target hsym cap-args rmap sh1))))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((eq ftag 'lambda-form)
+         (let* ((pl (car (cdr items)))
+                (sh1 (shadow-param-list (at pl 1) sh))
+                (new-items (cons (car items) (cons pl (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap sh1)))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((or (eq ftag 'if-some) (eq ftag 'when-some))
+         (let* ((bp (car (cdr items)))
+                (bvar (car (at bp 1)))
+                (bexp (rewrite-body (car (cdr (at bp 1))) target hsym cap-args rmap sh))
+                (bp1 (p-list (list bvar bexp) (at bp 2) (at bp 3) (at bp 4) (at bp 5) (at bp 6) (at bp 7) (at bp 8) (at bp 9)))
+                (bfn (binder-lhs-fold bvar))
+                (sh1 (if (fx> (len bfn) 0) (put sh bfn t) sh))
+                (rest (cdr (cdr items)))
+                (new-items
+                  (if (and (eq ftag 'if-some) (not (null rest)) (not (null (cdr rest))))
+                    (list (car items) bp1
+                          (rewrite-body (car rest) target hsym cap-args rmap sh1)
+                          (rewrite-body (car (cdr rest)) target hsym cap-args rmap sh))
+                    (cons (car items) (cons bp1 (rewrite-body-list rest target hsym cap-args rmap sh1))))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((or (eq ftag 'if-match) (eq ftag 'when-match))
+         (let* ((pat (car (cdr items)))
+                (expr1 (rewrite-body (car (cdr (cdr items))) target hsym cap-args rmap sh))
+                (sh1 (add-str-list-shadow fmeta sh))
+                (rest (cdr (cdr (cdr items))))
+                (new-items
+                  (if (and (eq ftag 'if-match) (not (null rest)) (not (null (cdr rest))))
+                    (list (car items) pat expr1
+                          (rewrite-body (car rest) target hsym cap-args rmap sh1)
+                          (rewrite-body (car (cdr rest)) target hsym cap-args rmap sh))
+                    (cons (car items) (cons pat (cons expr1 (rewrite-body-list rest target hsym cap-args rmap sh1)))))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((eq ftag 'match-form)
+         (let* ((scrut (rewrite-body (car (cdr items)) target hsym cap-args rmap sh))
+                (arms (rewrite-match-arms-loop (cdr (cdr items)) target hsym cap-args rmap sh nil))
+                (new-items (cons (car items) (cons scrut arms))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        ((eq ftag 'match-arm)
+         (let* ((sh1 (add-str-list-shadow fmeta sh))
+                (new-items (cons (car items) (rewrite-body-list (cdr items) target hsym cap-args rmap sh1))))
+           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+        (t
+         (p-list (rewrite-body-list items target hsym cap-args rmap sh)
+                 (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))))
+
+  ;; Hygienically rewrites free capture references and 'lcall placeholders inside a loop body PNode tree.
+  (def- rewrite-body ((pn any) (target str) (hsym str) (cap-args (list any)) (rmap any) (sh any)) -> any
+    (let ((tag (at pn 0)))
+      (cond
+        ((eq tag 'atom)
+         (let ((mk (at pn 6))
+               (ms (at pn 7)))
+           (if (and (or (equal mk "U") (equal mk "C"))
+                    (has rmap ms)
+                    (not (has sh ms)))
+             (let ((cnm (get rmap ms)))
+               (vec 'atom (sx/encode-sym cnm) (at pn 2) (at pn 3) (at pn 4) (at pn 5) mk (sx/sym-ascii-fold cnm)
+                    (at pn 8) (at pn 9) 1 nil nil))
+             pn)))
+        ((eq tag 'lcall)
+         (if (equal (at pn 1) target)
+           (let* ((l0 (at pn 3))
+                  (c0 (at pn 4))
+                  (l1 (at pn 5))
+                  (c1 (at pn 6))
+                  (h-atom (p-sym hsym l0 c0 l0 (fx+ c0 1) "C" (sx/sym-ascii-fold hsym) nil nil))
+                  (args1 (rewrite-body-list (at pn 2) target hsym cap-args rmap sh)))
+             (p-list (cons h-atom (append-pnodes cap-args args1)) l0 c0 l1 c1 "" "" (at pn 7) (at pn 8)))
+           pn))
+        ((eq tag 'list) (rewrite-list-form pn target hsym cap-args rmap sh))
+        ((eq tag 'vec)
+         (p-vec (rewrite-body-list (at pn 1) target hsym cap-args rmap sh)
+                (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9)))
+        (t pn))))
+
+  ;; Tail-recursively maps rewrite-body over xs into reverse accumulator acc.
+  (def- rewrite-body-list-loop ((xs (list any)) (target str) (hsym str) (cap-args (list any))
+                                (rmap any) (sh any) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (rewrite-body-list-loop (cdr xs) target hsym cap-args rmap sh
+                              (cons (rewrite-body (car xs) target hsym cap-args rmap sh) acc))))
+
+  ;; Maps rewrite-body over a list of PNodes in strictly O(1) stack.
+  (def- rewrite-body-list ((xs (list any)) (target str) (hsym str) (cap-args (list any)) (rmap any) (sh any)) -> (list any)
+    (rewrite-body-list-loop xs target hsym cap-args rmap sh nil))
+
+  ;; Tail-recursively prepends reversed list rxs onto ys in O(len rxs) and O(1) stack.
+  (def- rev-append ((rxs (list any)) (ys (list any))) -> (list any)
+    (if (null rxs) ys (rev-append (cdr rxs) (cons (car rxs) ys))))
+
+  ;; Appends two lists of PNodes in strictly O(len xs) time and O(1) stack.
+  (def- append-pnodes ((xs (list any)) (ys (list any))) -> (list any)
+    (cond
+      ((null xs) ys)
+      ((null ys) xs)
+      (t (rev-append (reverse xs) ys))))
+
+  ;; Collects effect atom names referenced anywhere inside a TyAst (including generic '!e' type args) into list acc.
+  (def- collect-ty-effs ((ty any) (acc (list str))) -> (list str)
+    (if (null ty)
+      acc
+      (let ((tag (at ty 0)))
+        (cond
+          ((eq tag 'atom)
+           (let ((nm (at ty 1)))
+             (if (and (fx> (len nm) 1) (fx= (byte nm 0) 33)) (cons nm acc) acc)))
+          ((eq tag 'fn)
+           (let* ((a1 (if (fx> (len ty) 3) (append-pnodes (at ty 3) acc) acc))
+                  (a2 (collect-ty-list-effs (at ty 1) a1)))
+             (collect-ty-effs (at ty 2) a2)))
+          ((or (eq tag 'nullable) (eq tag 'refine) (eq tag 'dyn)) (collect-ty-effs (at ty 1) acc))
+          ((or (eq tag 'union) (eq tag 'tuple) (eq tag 'record) (eq tag 'values))
+           (collect-ty-list-effs (at ty 1) acc))
+          ((or (eq tag 'app) (eq tag 'len-app) (eq tag 'unique) (eq tag 'borrow))
+           (collect-ty-list-effs (at ty 2) acc))
+          (t acc)))))
+
+  ;; Collects effect atom names across a list of TyAsts.
+  (def- collect-ty-list-effs ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs) acc (collect-ty-list-effs (cdr xs) (collect-ty-effs (car xs) acc))))
+
+  ;; Collects effect atom names referenced in all captured variable types from parent-lex.
+  (def- collect-cap-effs ((fvs (list str)) (lex any) (acc (list str))) -> (list str)
+    (if (null fvs)
+      acc
+      (let* ((fnm (car fvs))
+             (acc1 (if (has lex fnm) (collect-ty-effs (at (get lex fnm) 2) acc) acc)))
+        (collect-cap-effs (cdr fvs) lex acc1))))
+
+  ;; Builds an O(U) folded-name HAMT set from effect string list xs.
+  (def- build-eff-set ((xs (list str)) (m any)) -> any
+    (if (null xs) m (build-eff-set (cdr xs) (put m (sx/sym-ascii-fold (car xs)) t))))
+
+  ;; Filters fn-eparams against folded effect HAMT eset in O(D) time.
+  (def- filter-eff-vars-set ((fn-eparams (list str)) (eset any) (acc (list str))) -> (list str)
+    (if (null fn-eparams)
+      (reverse acc)
+      (let ((ep (car fn-eparams)))
+        (if (has eset (sx/sym-ascii-fold ep))
+          (filter-eff-vars-set (cdr fn-eparams) eset (cons ep acc))
+          (filter-eff-vars-set (cdr fn-eparams) eset acc)))))
+
+  ;; Collects enclosing effect variables referenced by the loop's emitted effects or copied types in O(D + U).
+  (def- used-eff-vars ((fn-eparams (list str)) (all-eff-nms (list str)) (acc (list str))) -> (list str)
+    (if (or (null fn-eparams) (null all-eff-nms))
+      acc
+      (filter-eff-vars-set fn-eparams (build-eff-set all-eff-nms (map)) acc)))
+
+  ;; Propagates captured variables that are still outer to parent-env into parent-acc.
+  (def- propagate-fvs ((fvs (list str)) (parent-env any) (parent-acc any)) -> any
+    (if (null fvs)
+      parent-acc
+      (propagate-fvs (cdr fvs) parent-env (env-note-use parent-env (car fvs) parent-acc))))
+
+  ;; Replaces ASCII control bytes (< 32 or == 127) with '_' in loop helper identifier fragments.
+  (def- sanitize-loop-ident-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (c (if (or (fx< b 32) (fx= b 127)) 95 b)))
+        (sanitize-loop-ident-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
+
+  ;; Sanitizes control bytes from a function or loop name before synthesizing the helper prefix.
+  (def- sanitize-loop-ident ((s str)) -> str
+    (sanitize-loop-ident-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Finalizes a parsed v1 loop: validates captures/return, lifts def- helper with fresh capture formals, and returns #(call-pnode parent-acc1).
+  (def finalize-loop ((parent-env any) (parent-acc any) (body-acc any) (loop-orig str)
+                      (loop-params (list any)) (init-binds (list any)) (init-refs (list any))
+                      (ret-en any) (ret-ty any) (eff-en any) (eff-nms (list str))
+                      (body-pnodes (list any)) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
+    (let* ((fmeta (env-fn-meta parent-env))
+           (fn-name (at fmeta 0))
+           (fn-tparams (at fmeta 3))
+           (fn-eparams (at fmeta 4))
+           (tdefs (env-type-defs parent-env))
+           (fvs (reverse (acc-fvs body-acc)))
+           (ncaps (length fvs))
+           (c4-0 (acc-cache4 body-acc))
+           (ret-r (pt/ty-has-refine-p ret-ty tdefs (at c4-0 1)))
+           (ret-n (if (at ret-r 0) (vec nil (at c4-0 2)) (pt/ty-has-nonconst-len-p ret-ty tdefs (at c4-0 2))))
+           (ret-s (if (or (at ret-r 0) (at ret-n 0)) (vec nil (at c4-0 3)) (pt/ty-has-sexp-p ret-ty tdefs (at c4-0 3))))
+           (c4-1 (vec (at c4-0 0) (at ret-r 1) (at ret-n 1) (at ret-s 1))))
+      (cond
+        ((fx> ncaps 64)
+         (pt/p-fail-at l0 c0 "loop exceeds maximum of 64 captured variables in v1"))
+        ((at ret-r 0)
+         (pt/p-fail-at l0 c0 "refinement types are not allowed in loop return type in v1"))
+        ((pt/ty-has-tvar-p ret-ty fn-tparams)
+         (pt/p-fail-at l0 c0 "generic type variables are not allowed in loop return type in v1"))
+        ((at ret-n 0)
+         (pt/p-fail-at l0 c0 "non-const vector length parameters are not allowed in loop return type in v1"))
+        ((at ret-s 0)
+         (pt/p-fail-at l0 c0 "sexp(...) types are not allowed in loop return type in v1"))
+        (t
+         (let ((avoid (collect-syms-loop body-pnodes (acc-binders body-acc))))
+           (p-let* ((vc (validate-captures fvs (env-lex parent-env) (env-all-decls parent-env) avoid
+                                           tdefs fn-tparams l0 c0 c4-1 (acc-used body-acc) (acc-pidx body-acc)
+                                           nil nil nil (map))))
+             (let* ((cap-params (at vc 0))
+                    (cap-outer-args (at vc 1))
+                    (cap-self-args (at vc 2))
+                    (cap-rmap (at vc 3))
+                    (used0 (at vc 4))
+                    (pidx0 (at vc 5))
+                    (c4-2 (at vc 6))
+                    (base (cat "__al_loop_" (sanitize-loop-ident fn-name) "_" (sanitize-loop-ident loop-orig) "_"))
+                    (fh (alloc-fresh-name base (env-all-decls parent-env) (env-lex parent-env)
+                                          avoid used0 pidx0))
+                    (hname (at fh 0))
+                    (hfold (sx/sym-ascii-fold hname))
+                    (used1 (at fh 1))
+                    (pidx1 (at fh 2))
+                    (all-eff-nms (if (null fn-eparams)
+                                   eff-nms
+                                   (collect-ty-list-effs (acc-ty-anns body-acc)
+                                     (collect-ty-effs ret-ty
+                                       (collect-cap-effs fvs (env-lex parent-env) eff-nms)))))
+                    (used-eps (used-eff-vars fn-eparams all-eff-nms nil))
+                    (hdr-pn (if (null used-eps)
+                              (p-sym hname l0 c0 l0 (fx+ c0 1) "" "" nil nil)
+                              (p-list (cons (p-sym hname l0 c0 l0 (fx+ c0 1) "" "" nil nil)
+                                            (map-sym-pnodes used-eps l0 c0 nil))
+                                      l0 c0 l0 (fx+ c0 1) "" "" nil nil)))
+                    (all-params (p-list (append-pnodes cap-params loop-params) l0 c0 l0 (fx+ c0 1) "" "" nil nil))
+                    (lp-shadow (shadow-param-list loop-params (map)))
+                    (body1 (rewrite-body-list body-pnodes (sx/sym-ascii-fold loop-orig) hname cap-self-args cap-rmap lp-shadow))
+                    (after-ret (if eff-en (cons (p-emit eff-en) body1) body1))
+                    (helper-items (cons (p-atom "def-" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
+                                        (cons hdr-pn
+                                              (cons all-params
+                                                    (cons (p-atom "->" l0 c0 l0 (fx+ c0 2) "" "" nil nil)
+                                                          (cons (p-emit ret-en) after-ret))))))
+                    (helper-pn (p-list helper-items l0 c0 l1 c1 "L" hfold nil nil))
+                    (lrec (sm/mk-loop-rec hfold fn-name loop-orig ncaps l0 c0 l1 c1))
+                    (pacc1 (acc-with-helpers parent-acc (cons helper-pn (acc-helpers body-acc))
+                                             (cons lrec (acc-recs body-acc)) used1 pidx1 c4-2))
+                    (pacc2 (propagate-fvs fvs parent-env pacc1))
+                    (call-pn (p-list (cons (p-sym hname l0 c0 l0 (fx+ c0 1) "C" hfold nil nil)
+                                           (append-pnodes cap-outer-args init-refs))
+                                     l0 c0 l1 c1 "" "" nil nil))
+                    (site-pn (if (null init-binds)
+                               (p-list (cons (p-sym hname l0 c0 l0 (fx+ c0 1) "C" hfold nil nil) cap-outer-args)
+                                       l0 c0 l1 c1 "" "" lead trail)
+                               (p-form 'let-star nil
+                                       (list (p-atom "let*" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
+                                             (p-list init-binds l0 c0 l1 c1 "" "" nil nil)
+                                             call-pn)
+                                       l0 c0 l1 c1 "" "" lead trail))))
+               (vec site-pn pacc2))))))))
+
+  ;; Tail-recursively converts a list of symbol strings to PNode symbols in O(1) stack.
+  (def- map-sym-pnodes ((xs (list str)) (l0 i64) (c0 i64) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (map-sym-pnodes (cdr xs) l0 c0 (cons (p-sym (car xs) l0 c0 l0 (fx+ c0 1) "" "" nil nil) acc)))))

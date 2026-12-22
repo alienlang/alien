@@ -1,0 +1,821 @@
+;;; lib/surface/emit.aln -- Pure .aln formatter/emitter with ALMAP1 source-map span tracking
+;;; Usage:
+;;;   (import surface.emit :as emit)
+;;;   Compile with: build/alien --lib-dir lib --caps none --file app.aln ...
+
+(module surface.emit
+  (export mk-emit-doc mk-emit-node mk-emit-node-depth emit-node-depth hoist-missing-comments
+          emit-program emit-doc-str emit-node-str emit-comment-line)
+
+  (import surface.smap :as smap)
+
+  ;; ---- Record constructors ----
+
+  ;; Constructs an EmitDoc vector: (vec shebang top-items eof-comments loop-recs).
+  (def mk-emit-doc ((shebang str) (top-items any) (eof-comments any) (loop-recs any)) -> any
+    (vec shebang top-items eof-comments loop-recs))
+
+  ;; Returns the maximum of two i64 values.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Returns the cached O(1) S-expression nesting depth of an EmitNode.
+  (def emit-node-depth ((node any)) -> i64
+    (if (fx> (len node) 10) (at node 10) 1))
+
+  ;; Tail-recursively computes the maximum emit-node-depth across a list of child EmitNodes.
+  (def- max-emit-depth ((items (list any)) (acc i64)) -> i64
+    (if (null items)
+      acc
+      (max-emit-depth (cdr items) (max-i64 acc (emit-node-depth (car items))))))
+
+  ;; Computes exact S-expr nesting depth for a new EmitNode in O(direct children).
+  (def- compute-emit-depth ((kind any) (payload any)) -> i64
+    (cond
+      ((or (eq kind 'atom) (eq kind 'raw) (eq kind 'cmt)) 1)
+      ((eq kind 'quote) (fx+ 1 (emit-node-depth payload)))
+      ((or (eq kind 'list) (eq kind 'vec)) (fx+ 1 (max-emit-depth payload 0)))
+      ((eq kind 'dotted) (fx+ 1 (max-i64 (max-emit-depth (car payload) 0) (emit-node-depth (cdr payload)))))
+      (t 1)))
+
+  ;; Constructs an EmitNode vector: (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail depth).
+  (def mk-emit-node ((kind any) (payload any) (al-l0 i64) (al-c0 i64) (al-l1 i64) (al-c1 i64)
+                     (map-kind str) (map-sym str) (lead any) (trail any)) -> any
+    (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail (compute-emit-depth kind payload)))
+
+  ;; Constructs an EmitNode with an explicit precomputed S-expr nesting depth (for raw sexp(...) fragments).
+  (def mk-emit-node-depth ((kind any) (payload any) (al-l0 i64) (al-c0 i64) (al-l1 i64) (al-c1 i64)
+                           (map-kind str) (map-sym str) (lead any) (trail any) (depth i64)) -> any
+    (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail depth))
+
+  ;; ---- Comment rendering & pragma-safe inline neutralization ----
+
+  ;; Maps a surface.lex comment kind symbol to its canonical .aln semicolon prefix.
+  (def- comment-prefix ((kind any)) -> str
+    (cond
+      ((eq kind 'c4) ";;;;")
+      ((eq kind 'c3) ";;;")
+      ((eq kind 'doc) ";;")
+      ((eq kind 'c2) ";;")
+      ((eq kind 'c1) ";")
+      ((eq kind 'c1-inline) ";")
+      ((eq kind 'blank) "")
+      (t ";")))
+
+  ;; Advances past leading spaces, tabs, and ';' bytes in s[i..n).
+  (def- skip-cmt-lead-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 59)) (skip-cmt-lead-ws s (fx+ i 1) n) i))))
+
+  ;; Case-insensitive ASCII prefix test s[i..i+m) == pfx (pfx must be lowercase ASCII).
+  (def- ci-prefix-at-p ((s str) (i i64) (n i64) (pfx str) (j i64) (m i64)) -> bool
+    (cond
+      ((fx>= j m) t)
+      ((fx>= (fx+ i j) n) nil)
+      (t
+       (let* ((b (byte s (fx+ i j)))
+              (lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+         (if (fx= lo (byte pfx j)) (ci-prefix-at-p s i n pfx (fx+ j 1) m) nil)))))
+
+  ;; True iff comment text at offset start starts (after spaces/tabs/semicolons) with an active @opt-hot or lint: pragma.
+  (def- cmt-starts-pragma-at-p ((text str) (start i64) (n i64)) -> bool
+    (let ((i (skip-cmt-lead-ws text start n)))
+      (or (ci-prefix-at-p text i n "@opt-hot" 0 8)
+          (ci-prefix-at-p text i n "lint:" 0 5))))
+
+  ;; Pushes prefix + optional " [inline]" neutralization when text at offset pos starts with an active pragma.
+  (def- push-cmt-line-prefix ((pref str) (text str) (pos i64) (n i64) (neut-p bool) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-str! out pref)))
+      (if (and neut-p (cmt-starts-pragma-at-p text pos n))
+        (let* (((o2 !strbuf) (strbuf-push-str! o1 " [inline]")))
+          (if (and (fx< pos n) (fx= (byte text pos) 32)) o2 (strbuf-push-byte! o2 32)))
+        o1)))
+
+  ;; Appends multi-line comment text into out, prefixing each line with pref, stripping stray CR, and neutralizing continuation pragmas.
+  (def- comment-lines-loop ((text str) (i i64) (n i64) (pref str) (neut-cont bool) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      out
+      (let ((b (byte text i)))
+        (cond
+          ((fx= b 13) (comment-lines-loop text (fx+ i 1) n pref neut-cont out))
+          ((fx= b 10)
+           (let* ((nxt (fx+ i 1))
+                  ((o1 !strbuf) (push-cmt-line-prefix pref text nxt n neut-cont (strbuf-push-byte! out 10))))
+             (comment-lines-loop text nxt n pref neut-cont o1)))
+          (t (comment-lines-loop text (fx+ i 1) n pref neut-cont (strbuf-push-byte! out b)))))))
+
+  ;; Removes all CR (0x0D) bytes from s into out before pragma scanning so CR-split pragmas cannot bypass checks.
+  (def- strip-cr-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (strip-cr-loop s (fx+ i 1) n (if (fx= b 13) out (strbuf-push-byte! out b))))))
+
+  ;; Formats a Comment record with explicit line-1 and continuation-line pragma neutralization flags (stripping CR upfront).
+  (def- emit-comment-line-opts ((c any) (neut-first bool) (neut-cont bool)) -> str
+    (let ((kind (at c 2))
+          (raw-text (at c 3)))
+      (if (eq kind 'blank)
+        ""
+        (let* ((has-cr (fx>= (string-find raw-text "\r" 0) 0))
+               (text (if has-cr (strip-cr-loop raw-text 0 (len raw-text) (strbuf-new (len raw-text))) raw-text))
+               (pref (comment-prefix kind))
+               (n (len text))
+               (has-nl (fx>= (string-find text "\n" 0) 0))
+               (need-first (and neut-first (cmt-starts-pragma-at-p text 0 n))))
+          (if (and (not has-nl) (not need-first))
+            (cat pref text)
+            (let* (((o0 !strbuf) (push-cmt-line-prefix pref text 0 n neut-first (strbuf-new (fx+ n 32))))
+                   ((o1 !strbuf) (comment-lines-loop text 0 n pref neut-cont o0)))
+              (strbuf-to-str o1)))))))
+
+  ;; Converts a Comment record for whole-line lead emission, neutralizing hoisted/inline pragmas across all physical lines.
+  (def- emit-lead-comment-line ((c any)) -> str
+    (let ((is-inl (eq (at c 2) 'c1-inline)))
+      (emit-comment-line-opts c is-inl is-inl)))
+
+  ;; Converts a wrapped-to-BOL trailing Comment record, unconditionally neutralizing pragmas across all physical lines.
+  (def- emit-trail-bol-comment-line ((c any)) -> str
+    (emit-comment-line-opts c t t))
+
+  ;; Converts a Comment record (vec line col kind text) into its canonical .aln comment line string (neutralizing inline continuations).
+  (def emit-comment-line ((c any)) -> str
+    (emit-comment-line-opts c nil (eq (at c 2) 'c1-inline)))
+
+  ;; ---- Emitter state & position-tracked O(N) chunked !strbuf helpers ----
+  ;; State: (vec cur-line cur-col prev-l prev-c last-cr at-byte0 cur-parent next-idx row-map src-idx chunks nbytes)
+
+  ;; Creates an initial emitter state at 1:1 (byte 0) with optional source line index for ALMAP1 tracking.
+  (def- mk-state ((src-idx any)) -> any
+    (vec 1 1 1 1 nil t -1 0 (make-map) src-idx nil 0))
+
+  ;; Reverses a chunk list in O(k) time.
+  (def- rev-chunks ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-chunks (cdr xs) (cons (car xs) acc))))
+
+  ;; Appends all chunks in forward order into a single pre-sized !strbuf in O(output).
+  (def- flush-chunks-loop ((cs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null cs)
+      sb
+      (flush-chunks-loop (cdr cs) (strbuf-push-str! sb (car cs)))))
+
+  ;; Materializes accumulated chunks in st into the final output string via one exact-sized !strbuf pass.
+  (def- state-to-str ((st any)) -> str
+    (let* ((nbytes (at st 11))
+           (cap
+             (cond
+               ((fx< nbytes 0) 0)
+               ((fx> nbytes 67108864) 67108864)
+               (t nbytes)))
+           (fwd (rev-chunks (at st 10) nil))
+           ((sb !strbuf) (flush-chunks-loop fwd (strbuf-new cap))))
+      (strbuf-to-str sb)))
+
+  ;; Scans bytes of s[i..n) updating line/col/prev-line-end/cr tracking with zero heap allocations.
+  (def- advance-pos-loop ((s str) (i i64) (n i64) (l i64) (c i64) (pl i64) (pc i64) (cr bool))
+    -> (values i64 i64 i64 i64 bool)
+    (if (fx>= i n)
+      (values l c pl pc cr)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10)
+           (advance-pos-loop s (fx+ i 1) n (fx+ l 1) 1 l (if cr (fx- c 1) c) nil))
+          ((fx= b 13)
+           (advance-pos-loop s (fx+ i 1) n l (fx+ c 1) pl pc t))
+          (t
+           (advance-pos-loop s (fx+ i 1) n l (fx+ c 1) pl pc nil))))))
+
+  ;; Appends arbitrary string s to st and updates exact 1-based (line, col) coordinates.
+  (def- push-str ((s str) (st any)) -> any
+    (let ((n (len s)))
+      (if (fx= n 0)
+        st
+        (bind ((nl i64) (nc i64) (pl i64) (pc i64) (cr bool))
+          (advance-pos-loop s 0 n (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))
+          (vec nl nc pl pc cr nil (at st 6) (at st 7) (at st 8) (at st 9)
+               (cons s (at st 10)) (fx+ (at st 11) n))))))
+
+  ;; Appends a single-line non-CR/LF string s to st in O(1) position arithmetic.
+  (def- push-flat ((s str) (st any)) -> any
+    (let ((n (len s)))
+      (if (fx= n 0)
+        st
+        (vec (at st 0) (fx+ (at st 1) n) (at st 2) (at st 3) nil nil
+             (at st 6) (at st 7) (at st 8) (at st 9)
+             (cons s (at st 10)) (fx+ (at st 11) n)))))
+
+  ;; Appends a single LF newline byte to st and updates line/col tracking.
+  (def- push-nl ((st any)) -> any
+    (let* ((l (at st 0))
+           (c (at st 1))
+           (pc (if (at st 4) (fx- c 1) c)))
+      (vec (fx+ l 1) 1 l pc nil nil (at st 6) (at st 7) (at st 8) (at st 9)
+           (cons "\n" (at st 10)) (fx+ (at st 11) 1))))
+
+  ;; Builds a string of k ASCII spaces using a single !strbuf.
+  (def- make-spaces-loop ((k i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= k 0) sb (make-spaces-loop (fx- k 1) (strbuf-push-byte! sb 32))))
+
+  ;; Returns a string of k ASCII spaces (fast path for common small indents).
+  (def- make-spaces ((k i64)) -> str
+    (case k
+      (0 "")
+      (2 "  ")
+      (4 "    ")
+      (6 "      ")
+      (8 "        ")
+      (else (strbuf-to-str (make-spaces-loop k (strbuf-new k))))))
+
+  ;; Appends k ASCII spaces into st and advances cur-col by k.
+  (def- push-spaces ((k i64) (st any)) -> any
+    (if (fx<= k 0) st (push-flat (make-spaces k) st)))
+
+  ;; Ensures the emitter cursor is at column 1 by emitting LF if currently mid-line.
+  (def- ensure-bol ((st any)) -> any
+    (if (fx> (at st 1) 1) (push-nl st) st))
+
+  ;; ---- Span validity & bounded flat-width estimation ----
+
+  ;; True iff (l0, c0) < (l1, c1) in lexicographic order.
+  (def- span-lt ((l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> bool
+    (or (fx< l0 l1) (and (fx= l0 l1) (fx< c0 c1))))
+
+  ;; True iff k is one of the five valid ALMAP1 row kinds D/L/C/U/N.
+  (def- valid-kind-p ((k str)) -> bool
+    (and (fx= (len k) 1)
+         (let ((b (byte k 0)))
+           (or (fx= b 68) (fx= b 76) (fx= b 67) (fx= b 85) (fx= b 78)))))
+
+  ;; True iff 1-based position (l, c) is valid in line index idx.
+  (def- valid-pos-p ((idx any) (l i64) (c i64)) -> bool
+    (let ((cnt (at idx 2)))
+      (and (fx>= l 1) (fx<= l cnt) (fx<= l 1073741824)
+           (fx>= c 1) (fx<= c 1073741824)
+           (fx<= c (fx+ (at (at idx 1) (fx- l 1)) 1)))))
+
+  ;; True iff s contains at least one byte other than CR/LF.
+  (def- has-non-nl-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (and (not (fx= b 10)) (not (fx= b 13)))
+          t
+          (has-non-nl-p s (fx+ i 1) n)))))
+
+  ;; True iff emitting node will produce strictly positive generated width.
+  (def- node-nonempty-p ((node any)) -> bool
+    (let ((k (at node 0))
+          (p (at node 1)))
+      (cond
+        ((eq k 'cmt) nil)
+        ((eq k 'atom) (has-non-nl-p p 0 (len p)))
+        ((eq k 'raw) (let ((rs (at p 0))) (has-non-nl-p rs 0 (len rs))))
+        (t t))))
+
+  ;; True iff node has a valid map-kind, valid positive .al span in src-idx, and positive emitted width.
+  (def- want-row-p ((node any) (src-idx any)) -> bool
+    (and (not (null src-idx))
+         (valid-kind-p (at node 6))
+         (let ((l0 (at node 2))
+               (c0 (at node 3))
+               (l1 (at node 4))
+               (c1 (at node 5)))
+           (and (span-lt l0 c0 l1 c1)
+                (valid-pos-p src-idx l0 c0)
+                (valid-pos-p src-idx l1 c1)))
+         (node-nonempty-p node)))
+
+  ;; True iff any EmitNode in items is a comment-only node or carries leading or trailing comments.
+  (def- any-comments-p ((items (list any))) -> bool
+    (if (null items)
+      nil
+      (let ((nd (car items)))
+        (if (or (eq (at nd 0) 'cmt) (not (null (at nd 8))) (not (null (at nd 9))))
+          t
+          (any-comments-p (cdr items))))))
+
+  ;; Bounded O(budget) flat width estimate for a list of nodes; returns > budget if too wide or commented.
+  (def- list-flat-len ((items (list any)) (acc i64) (budget i64)) -> i64
+    (cond
+      ((fx> acc budget) acc)
+      ((null items) acc)
+      (t
+       (let ((w (node-flat-len (car items) (fx- budget acc))))
+         (if (fx> (fx+ acc w) budget)
+           (fx+ budget 1)
+           (let ((sep (if (null (cdr items)) 0 1)))
+             (list-flat-len (cdr items) (fx+ acc (fx+ w sep)) budget)))))))
+
+  ;; Bounded O(budget) flat width estimate for a single EmitNode; returns > budget on comments/newlines.
+  (def- node-flat-len ((node any) (budget i64)) -> i64
+    (cond
+      ((fx< budget 0) (fx+ budget 1))
+      ((or (not (null (at node 8))) (not (null (at node 9)))) (fx+ budget 1))
+      (t
+       (let ((k (at node 0))
+             (p (at node 1)))
+         (cond
+           ((eq k 'atom) (len p))
+           ((eq k 'quote) (fx+ 1 (node-flat-len p (fx- budget 1))))
+           ((eq k 'list) (list-flat-len p 2 budget))
+           ((eq k 'vec) (list-flat-len p 3 budget))
+           ((eq k 'dotted)
+            (let ((w1 (list-flat-len (car p) 5 budget)))
+              (if (fx> w1 budget) w1 (fx+ w1 (node-flat-len (cdr p) (fx- budget w1))))))
+           ((eq k 'raw)
+            (let ((rs (at p 0)))
+              (if (or (at p 1) (at p 2) (fx>= (string-find rs "\n" 0) 0))
+                (fx+ budget 1)
+                (len rs))))
+           (t (fx+ budget 1)))))))
+
+  ;; ---- Comment list emission ----
+
+  ;; Emits a list of leading Comment records at indent, each terminated by LF.
+  (def- emit-lead-loop ((cs (list any)) (indent i64) (st any)) -> any
+    (if (null cs)
+      st
+      (let ((c (car cs)))
+        (if (eq (at c 2) 'blank)
+          (emit-lead-loop (cdr cs) indent (push-nl st))
+          (let* ((st1 (push-spaces indent st))
+                 (st2 (push-str (emit-lead-comment-line c) st1))
+                 (st3 (push-nl st2)))
+            (emit-lead-loop (cdr cs) indent st3))))))
+
+  ;; ---- List layout & special-form formatting ----
+
+  ;; Returns the atom payload string of the first element of items, or "" if empty/non-atom.
+  (def- head-atom ((items (list any))) -> str
+    (if (and (not (null items)) (eq (at (car items) 0) 'atom))
+      (at (car items) 1)
+      ""))
+
+  ;; True iff node represents a single effect atom (!io) or grouped effect list ((!io !fs)).
+  (def- effect-node-p ((nd any)) -> bool
+    (let ((k (at nd 0))
+          (p (at nd 1)))
+      (cond
+        ((eq k 'atom) (and (fx> (len p) 1) (fx= (byte p 0) 33)))
+        ((eq k 'list)
+         (and (not (null p))
+              (eq (at (car p) 0) 'atom)
+              (let ((s (at (car p) 1)))
+                (and (fx> (len s) 1) (fx= (byte s 0) 33)))))
+        (t nil))))
+
+  ;; Emits elements of items separated by single spaces on the current line.
+  (def- emit-inline-items ((items (list any)) (first bool) (indent i64) (st any)) -> any
+    (if (null items)
+      st
+      (let* ((st1 (if first st (push-flat " " st)))
+             (st2 (emit-node (car items) indent st1)))
+        (emit-inline-items (cdr items) nil indent st2))))
+
+  ;; Emits each element of items on its own line indented by child-indent.
+  (def- emit-block-items ((items (list any)) (child-indent i64) (st any)) -> any
+    (if (null items)
+      st
+      (let* ((st1 (ensure-bol st))
+             (st2 (emit-node (car items) child-indent st1)))
+        (emit-block-items (cdr items) child-indent st2))))
+
+  ;; Emits the first k elements inline (separated by spaces), then remaining elements as block lines.
+  (def- emit-head-then-block ((items (list any)) (k i64) (first bool) (indent i64)
+                              (child-indent i64) (st any)) -> any
+    (cond
+      ((null items) st)
+      ((fx<= k 0) (emit-block-items items child-indent st))
+      (t
+       (let ((nd (car items)))
+         (if (or (eq (at nd 0) 'cmt) (and (not first) (not (null (at nd 8)))))
+           (emit-block-items items child-indent st)
+           (let* ((st1 (if first st (push-flat " " st)))
+                  (st2 (emit-node nd indent st1)))
+             (emit-head-then-block (cdr items) (fx- k 1) nil indent child-indent st2)))))))
+
+  ;; Computes how many header items stay on line 1 of a def/def-/defun/defun-local form.
+  (def- def-header-count ((items (list any))) -> i64
+    (if (or (null items) (null (cdr items)) (null (cdr (cdr items))))
+      3
+      (let ((rest3 (cdr (cdr (cdr items)))))
+        (if (and (not (null rest3))
+                 (not (null (cdr rest3)))
+                 (equal (head-atom rest3) "->"))
+          (let ((after-ret (cdr (cdr rest3))))
+            (if (and (not (null after-ret))
+                     (not (null (cdr after-ret)))
+                     (effect-node-p (car after-ret)))
+              6
+              5))
+          3))))
+
+  ;; Computes how many header items stay on line 1 of a lambda form.
+  (def- lambda-header-count ((items (list any))) -> i64
+    (if (or (null items) (null (cdr items)))
+      2
+      (let ((rest2 (cdr (cdr items))))
+        (if (and (not (null rest2))
+                 (not (null (cdr rest2)))
+                 (equal (head-atom rest2) "->"))
+          4
+          2))))
+
+  ;; Opens a MapRow reservation on st if want is true, returning updated st.
+  (def- open-row ((want bool) (st any)) -> any
+    (if (not want)
+      st
+      (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)
+           (at st 7) (fx+ (at st 7) 1) (at st 8) (at st 9) (at st 10) (at st 11))))
+
+  ;; Closes a MapRow reservation on st, backing off trailing LF to previous line end if needed.
+  (def- close-row ((want bool) (node any) (saved-par i64) (my-idx i64) (sl i64) (sc i64) (st any)) -> any
+    (if (not want)
+      st
+      (let* ((el (if (and (fx= (at st 1) 1) (fx> (at st 0) sl)) (at st 2) (at st 0)))
+             (ec (if (and (fx= (at st 1) 1) (fx> (at st 0) sl)) (at st 3) (at st 1)))
+             (row (smap/mk-map-row saved-par sl sc el ec
+                                   (at node 2) (at node 3) (at node 4) (at node 5)
+                                   (at node 6) (at node 7))))
+        (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)
+             saved-par (at st 7) (put (at st 8) my-idx row) (at st 9) (at st 10) (at st 11)))))
+
+  ;; Emits closing ')' safely on current line or indented on a fresh line when cur-col == 1.
+  (def- emit-close-paren ((indent i64) (st any)) -> any
+    (if (fx= (at st 1) 1)
+      (push-flat ")" (push-spaces indent st))
+      (push-flat ")" st)))
+
+  ;; Advances indentation by +2 spaces while clamping at MAX_INDENT (40) for strictly O(N) output size.
+  (def- next-indent ((ind i64)) -> i64
+    (if (fx>= ind 40) 40 (fx+ ind 2)))
+
+  ;; Strips trailing CR (13) bytes from s so appending LF never creates CRLF out-of-bounds ALMAP1 spans.
+  (def- strip-trailing-cr-loop ((s str) (end i64)) -> i64
+    (if (and (fx> end 0) (fx= (byte s (fx- end 1)) 13))
+      (strip-trailing-cr-loop s (fx- end 1))
+      end))
+
+  ;; Returns s with any trailing CR bytes removed.
+  (def- strip-trailing-cr ((s str)) -> str
+    (let* ((n (len s))
+           (e (strip-trailing-cr-loop s n)))
+      (if (fx= e n) s (sub s 0 e))))
+
+  ;; Emits a let/let*/par-let bindings list with aligned multi-line formatting when > 1 binding.
+  (def- emit-let-bindings ((bnd-node any) (indent i64) (st any)) -> any
+    (if (or (not (eq (at bnd-node 0) 'list))
+            (null (at bnd-node 1))
+            (null (cdr (at bnd-node 1)))
+            (not (null (at bnd-node 8)))
+            (not (null (at bnd-node 9)))
+            (and (not (any-comments-p (at bnd-node 1)))
+                 (fx<= (node-flat-len bnd-node 56) 56)))
+      (emit-node bnd-node indent st)
+      (let* ((want (want-row-p bnd-node (at st 9)))
+             (saved-par (at st 6))
+             (my-idx (at st 7))
+             (sl (at st 0))
+             (sc (at st 1))
+             (b-indent (if (fx> sc 40) 40 sc))
+             (bs (at bnd-node 1))
+             (st1 (push-flat "(" (open-row want st)))
+             (st2 (emit-node (car bs) b-indent st1))
+             (st3 (emit-block-items (cdr bs) b-indent st2))
+             (st4 (emit-close-paren indent st3)))
+        (close-row want bnd-node saved-par my-idx sl sc st4))))
+
+  ;; Emits a let/let*/par-let list form cleanly with aligned bindings and +2 indented body.
+  (def- emit-let-form ((items (list any)) (indent i64) (st any)) -> any
+    (let* ((child-indent (next-indent indent))
+           (st1 (emit-node (car items) indent st)))
+      (if (null (cdr items))
+        st1
+        (let* ((bnds (car (cdr items)))
+               (body (cdr (cdr items)))
+               (st2 (if (null (at bnds 8)) (push-flat " " st1) (ensure-bol st1)))
+               (st3 (emit-let-bindings bnds child-indent st2)))
+          (emit-block-items body child-indent st3)))))
+
+  ;; Emits the inner contents of a 'list node (between '(' and ')') using readable indentation rules.
+  (def- emit-list-contents ((items (list any)) (indent i64) (st any)) -> any
+    (if (null items)
+      st
+      (let* ((hd (head-atom items))
+             (c-ind (next-indent indent))
+             (has-c (any-comments-p items)))
+        (cond
+          ((or (equal hd "def") (equal hd "def-") (equal hd "defun") (equal hd "defun-local"))
+           (emit-head-then-block items (def-header-count items) t indent c-ind st))
+          ((or (equal hd "module") (equal hd "trait") (equal hd "impl"))
+           (emit-head-then-block items 2 t indent c-ind st))
+          ((or (equal hd "let*") (equal hd "let") (equal hd "par-let"))
+           (if (and (not has-c) (fx<= (list-flat-len items 2 64) 64))
+             (emit-inline-items items t indent st)
+             (emit-let-form items indent st)))
+          ((equal hd "bind")
+           (emit-head-then-block items 3 t indent c-ind st))
+          ((equal hd "cond")
+           (emit-head-then-block items 1 t indent c-ind st))
+          ((or (equal hd "case") (equal hd "match"))
+           (emit-head-then-block items 2 t indent c-ind st))
+          ((equal hd "lambda")
+           (if (and (not has-c) (fx<= (list-flat-len items 2 72) 72))
+             (emit-inline-items items t indent st)
+             (emit-head-then-block items (lambda-header-count items) t indent c-ind st)))
+          ((or (equal hd "if") (equal hd "if-some") (equal hd "if-match")
+               (equal hd "when-some") (equal hd "when-match"))
+           (if (and (not has-c) (fx<= (list-flat-len items 2 72) 72))
+             (emit-inline-items items t indent st)
+             (emit-head-then-block items 2 t indent c-ind st)))
+          ((or (equal hd "progn") (equal hd "with-arena") (equal hd "catch-return"))
+           (if (and (not has-c) (fx<= (list-flat-len items 2 72) 72))
+             (emit-inline-items items t indent st)
+             (emit-head-then-block items 1 t indent c-ind st)))
+          ((and (not has-c) (fx<= (list-flat-len items 2 80) 80))
+           (emit-inline-items items t indent st))
+          (t
+           (emit-head-then-block items 1 t indent c-ind st))))))
+
+  ;; Emits the syntactic payload of an EmitNode (without leading/trailing comments or row bookkeeping).
+  (def- emit-node-body ((node any) (indent i64) (st any)) -> any
+    (let ((k (at node 0))
+          (p (at node 1)))
+      (cond
+        ((eq k 'atom) (push-str p st))
+        ((eq k 'list)
+         (emit-close-paren indent (emit-list-contents p indent (push-flat "(" st))))
+        ((eq k 'dotted)
+         (let* ((st1 (push-flat "(" st))
+                (st2 (emit-inline-items (car p) t indent st1))
+                (st3 (push-flat " . " st2))
+                (st4 (emit-node (cdr p) indent st3)))
+           (emit-close-paren indent st4)))
+        ((eq k 'vec)
+         (let* ((has-c (any-comments-p p))
+                (st1 (push-flat "#(" st))
+                (st2 (if (and (not has-c) (fx<= (list-flat-len p 3 80) 80))
+                       (emit-inline-items p t indent st1)
+                       (emit-block-items p (next-indent indent) st1))))
+           (emit-close-paren indent st2)))
+        ((eq k 'quote)
+         (emit-node p indent (push-flat "'" st)))
+        ((eq k 'raw)
+         (let* ((raw-str (strip-trailing-cr (at p 0)))
+                (safe-str (if (equal raw-str ".") "|.|" raw-str)))
+           (push-str safe-str st)))
+        (t st))))
+
+  ;; Emits a list of trailing comments cleanly (unconditionally neutralizing wrapped-to-BOL pragmas).
+  (def- emit-trail-list ((cs list) (indent i64) (st any)) -> any
+    (if (null cs)
+      st
+      (let ((c (car cs)))
+        (if (eq (at c 2) 'blank)
+          (emit-trail-list (cdr cs) indent (push-nl st))
+          (let* ((at-bol (fx= (at st 1) 1))
+                 (st1 (if at-bol (push-spaces indent st) (push-flat " " st)))
+                 (line (if at-bol (emit-trail-bol-comment-line c) (emit-comment-line c)))
+                 (st2 (push-str line st1)))
+            (emit-trail-list (cdr cs) indent (push-nl st2)))))))
+
+  ;; Emits a node's optional trailing comment (list or single record) and LF (neutralizing BOL pragmas).
+  (def- emit-trail ((trail any) (indent i64) (st any)) -> any
+    (cond
+      ((null trail) st)
+      ((pairp trail) (emit-trail-list trail indent st))
+      (t
+       (if (eq (at trail 2) 'blank)
+         (push-nl st)
+         (let* ((at-bol (fx= (at st 1) 1))
+                (st1 (if at-bol (push-spaces indent st) (push-flat " " st)))
+                (line (if at-bol (emit-trail-bol-comment-line trail) (emit-comment-line trail)))
+                (st2 (push-str line st1)))
+           (push-nl st2))))))
+
+  ;; Emits one EmitNode with leading/trailing comments, raw boundary safety, and ALMAP1 row recording.
+  (def- emit-node ((node any) (indent i64) (st any)) -> any
+    (let* ((lead (at node 8))
+           (trail (at node 9))
+           (k (at node 0))
+           (p (at node 1)))
+      (if (eq k 'cmt)
+        (let* ((st0 (ensure-bol st))
+               (st1 (if (null lead) st0 (emit-lead-loop lead indent st0)))
+               (st2 (emit-lead-loop p indent st1)))
+          (emit-trail trail indent st2))
+        (let* ((st0
+                 (cond
+                   ((not (null lead))
+                    (push-spaces indent (emit-lead-loop lead indent (ensure-bol st))))
+                   ((and (fx= (at st 1) 1) (fx> indent 0))
+                    (push-spaces indent st))
+                   (t st)))
+               (st1 (if (and (eq k 'raw) (at p 2) (at st0 5))
+                      (push-nl st0)
+                      st0))
+               (want (want-row-p node (at st1 9)))
+               (saved-par (at st1 6))
+               (my-idx (at st1 7))
+               (sl (at st1 0))
+               (sc (at st1 1))
+               (st2 (emit-node-body node indent (open-row want st1)))
+               (st3 (close-row want node saved-par my-idx sl sc st2))
+               (st4 (if (and (eq k 'raw) (at p 1) (fx> (at st3 1) 1))
+                      (push-nl st3)
+                      st3)))
+          (emit-trail trail indent st4)))))
+
+  ;; ---- Top-level program emission ----
+
+  ;; True iff node begins with an explicit leading blank-line comment.
+  (def- starts-blank-p ((node any)) -> bool
+    (let ((lead (at node 8)))
+      (and (not (null lead)) (eq (at (car lead) 2) 'blank))))
+
+  ;; Emits all top-level EmitNodes separated by blank lines, ending each with LF.
+  (def- emit-top-loop ((items (list any)) (first bool) (st any)) -> any
+    (if (null items)
+      st
+      (let* ((nd (car items))
+             (st1 (if (and (not first) (not (starts-blank-p nd))) (push-nl st) st))
+             (st2 (emit-node nd 0 st1))
+             (st3 (ensure-bol st2)))
+        (emit-top-loop (cdr items) nil st3))))
+
+  ;; Materializes HAMT row-map[0..n-1] into a flat indexed vector in O(n) time.
+  (def- fill-row-vec ((rmap any) (i i64) (n i64) (dst (!vec any))) -> (vec any)
+    (if (fx>= i n)
+      (let ((done dst)) done)
+      (fill-row-vec rmap (fx+ i 1) n (put dst i (get rmap i)))))
+
+  ;; Converts row-map and count into a flat vector of MapRow records.
+  (def- finalize-rows ((rmap any) (n i64)) -> (vec any)
+    (if (fx<= n 0)
+      (vec)
+      (fill-row-vec rmap 1 n (vec-make n (get rmap 0)))))
+
+  ;; ---- O(N) zero-drop interior comment hoisting pass ----
+
+  ;; Encodes unique comment start position (line, col) into an i64 key (24-bit col supports > 16 MiB lines).
+  (def- cmt-pos-key ((c any)) -> i64
+    (fxor (fxshl (at c 0) 24) (at c 1)))
+
+  ;; Inserts non-blank comment keys from cs (list or single record) into HAMT seen.
+  (def- record-cmt-keys ((cs any) (seen any)) -> any
+    (cond
+      ((null cs) seen)
+      ((pairp cs)
+       (let ((c (car cs)))
+         (record-cmt-keys (cdr cs) (if (eq (at c 2) 'blank) seen (put seen (cmt-pos-key c) t)))))
+      ((eq (at cs 2) 'blank) seen)
+      (t (put seen (cmt-pos-key cs) t))))
+
+  ;; Appends non-blank comments from cs onto reversed accumulator acc in O(len cs).
+  (def- push-nonblank-cmts ((cs list) (acc list)) -> list
+    (if (null cs)
+      acc
+      (let ((c (car cs)))
+        (push-nonblank-cmts (cdr cs) (if (eq (at c 2) 'blank) acc (cons c acc))))))
+
+  ;; Linearly collects every non-blank comment across token vector toks[i..n) and eof-cmts in exact source order.
+  (def- collect-tok-cmts ((toks any) (i i64) (n i64) (acc list)) -> list
+    (if (fx>= i n)
+      acc
+      (let* ((tok (at toks i))
+             (acc1 (push-nonblank-cmts (at tok 6) acc))
+             (acc2 (push-nonblank-cmts (at tok 7) acc1)))
+        (collect-tok-cmts toks (fx+ i 1) n acc2))))
+
+  ;; Iteratively records all emitted comment keys across an EmitNode list without host stack recursion.
+  (def- collect-emitted-keys-loop ((stk list) (seen any)) -> any
+    (if (null stk)
+      seen
+      (let* ((nd (car stk))
+             (rem (cdr stk))
+             (k (at nd 0))
+             (p (at nd 1))
+             (s1 (record-cmt-keys (at nd 8) seen))
+             (s2 (record-cmt-keys (at nd 9) s1)))
+        (cond
+          ((eq k 'cmt) (collect-emitted-keys-loop rem (record-cmt-keys p s2)))
+          ((eq k 'quote) (collect-emitted-keys-loop (cons p rem) s2))
+          ((or (eq k 'list) (eq k 'vec))
+           (collect-emitted-keys-loop (rev-prepend-nodes p rem) s2))
+          ((eq k 'dotted)
+           (collect-emitted-keys-loop (cons (cdr p) (rev-prepend-nodes (car p) rem)) s2))
+          (t (collect-emitted-keys-loop rem s2))))))
+
+  ;; Pushes node list xs onto stack stk in O(len xs).
+  (def- rev-prepend-nodes ((xs list) (stk list)) -> list
+    (if (null xs) stk (rev-prepend-nodes (cdr xs) (cons (car xs) stk))))
+
+  ;; Filters source-ordered comments to those absent from seen, tagging each 'c1-inline for pragma safety.
+  (def- filter-missing-cmts ((cs list) (seen any) (acc list)) -> list
+    (if (null cs)
+      (reverse acc)
+      (let ((c (car cs)))
+        (if (has seen (cmt-pos-key c))
+          (filter-missing-cmts (cdr cs) seen acc)
+          (filter-missing-cmts (cdr cs) seen (cons (vec (at c 0) (at c 1) 'c1-inline (at c 3)) acc))))))
+
+  ;; True iff position (l, c) is at or before (el, ec).
+  (def- pos-le-p ((l i64) (c i64) (el i64) (ec i64)) -> bool
+    (or (fx< l el) (and (fx= l el) (fx<= c ec))))
+
+  ;; Takes leading elements of sorted comment list cs at or before (el, ec), returning #(taken-fwd rest).
+  (def- take-cmts-le ((cs list) (el i64) (ec i64) (acc list)) -> any
+    (if (and (not (null cs)) (pos-le-p (at (car cs) 0) (at (car cs) 1) el ec))
+      (take-cmts-le (cdr cs) el ec (cons (car cs) acc))
+      (vec (reverse acc) cs)))
+
+  ;; Prepends extra hoisted comments before existing lead comments so attached docblock/@opt-hot stays adjacent.
+  (def- node-prepend-lead ((nd any) (extra list)) -> any
+    (if (null extra)
+      nd
+      (let ((nl (rev-prepend-nodes (reverse extra) (at nd 8))))
+        (vec (at nd 0) (at nd 1) (at nd 2) (at nd 3) (at nd 4) (at nd 5)
+             (at nd 6) (at nd 7) nl (at nd 9) (at nd 10)))))
+
+  ;; Two-pointer O(N + M) sweep hoisting missing interior comments onto their enclosing top-level/module decls.
+  (def- hoist-node-list ((nodes list) (miss list) (acc list)) -> any
+    (cond
+      ((null nodes) (vec (reverse acc) miss))
+      ((null miss) (vec (rev-prepend-nodes acc nodes) nil))
+      (t
+       (let* ((nd (car nodes))
+              (is-mod (and (eq (at nd 0) 'list) (equal (head-atom (at nd 1)) "module")
+                           (not (null (cdr (at nd 1))))))
+              (l1 (at nd 4))
+              (c1 (at nd 5)))
+         (if is-mod
+           (let* ((el (at nd 1))
+                  (hdr-end-l (at (cadr el) 4))
+                  (hdr-end-c (at (cadr el) 5))
+                  (pre (take-cmts-le miss hdr-end-l hdr-end-c nil))
+                  (inner (hoist-node-list (cddr el) (at pre 1) nil))
+                  (tail (take-cmts-le (at inner 1) l1 c1 nil))
+                  (m-children (if (null (at tail 0))
+                                (at inner 0)
+                                (rev-prepend-nodes (reverse (at inner 0))
+                                                   (list (mk-emit-node 'cmt (at tail 0) l1 c1 l1 c1 "" "" nil nil)))))
+                  (nd1 (vec (at nd 0) (cons (car el) (cons (cadr el) m-children))
+                            (at nd 2) (at nd 3) l1 c1 (at nd 6) (at nd 7)
+                            (at (node-prepend-lead nd (at pre 0)) 8) (at nd 9) (at nd 10))))
+             (hoist-node-list (cdr nodes) (at tail 1) (cons nd1 acc)))
+           (let* ((tk (take-cmts-le miss l1 c1 nil))
+                  (nd1 (node-prepend-lead nd (at tk 0))))
+             (hoist-node-list (cdr nodes) (at tk 1) (cons nd1 acc))))))))
+
+  ;; Guarantees 100% zero-drop pragma-safe comment hoisting across all tokens into emits / eof-cmts in O(N).
+  (def hoist-missing-comments ((toks any) (emits list) (eof-cmts list)) -> any
+    (let* ((all0 (collect-tok-cmts toks 0 (len toks) nil))
+           (all (reverse (push-nonblank-cmts eof-cmts all0))))
+      (if (null all)
+        (vec emits eof-cmts)
+        (let* ((seen0 (collect-emitted-keys-loop emits (map)))
+               (seen (record-cmt-keys eof-cmts seen0))
+               (miss (filter-missing-cmts all seen nil)))
+          (if (null miss)
+            (vec emits eof-cmts)
+            (let* ((hr (hoist-node-list emits miss nil))
+                   (rem (at hr 1))
+                   (eof1 (if (null rem) eof-cmts (rev-prepend-nodes (reverse eof-cmts) rem))))
+              (vec (at hr 0) eof1)))))))
+
+  ;; Emits a single EmitNode cleanly to an .aln string without constructing a source map.
+  (def emit-node-str ((node any)) -> str
+    (state-to-str (emit-node node 0 (mk-state nil))))
+
+  ;; Emits an EmitDoc to formatted .aln text directly, skipping ALMAP1 row recording and SHA-256 hashing.
+  (def emit-doc-str ((doc any)) -> str
+    (let* ((shebang (at doc 0))
+           (top-items (at doc 1))
+           (eof-comments (at doc 2))
+           (st0 (mk-state nil))
+           (st1 (if (fx> (len shebang) 0) (ensure-bol (push-str shebang st0)) st0))
+           (st2 (emit-top-loop top-items t st1))
+           (st3 (if (null eof-comments) st2 (emit-lead-loop eof-comments 0 st2)))
+           (st4 (if (and (fx> (at st3 11) 0) (fx> (at st3 1) 1)) (push-nl st3) st3)))
+      (state-to-str st4)))
+
+  ;; Emits an EmitDoc to formatted .aln text and a validated ALMAP1 SourceMap: (vec aln-text smap).
+  (def emit-program ((doc any) (src-path str) (gen-path str) (src-bytes str)) -> any
+    (let* ((shebang (at doc 0))
+           (top-items (at doc 1))
+           (eof-comments (at doc 2))
+           (loop-recs (at doc 3))
+           (src-idx (smap/build-line-index src-bytes))
+           (st0 (mk-state src-idx))
+           (st1 (if (fx> (len shebang) 0) (ensure-bol (push-str shebang st0)) st0))
+           (st2 (emit-top-loop top-items t st1))
+           (st3 (if (null eof-comments) st2 (emit-lead-loop eof-comments 0 st2)))
+           (st4 (if (and (fx> (at st3 11) 0) (fx> (at st3 1) 1)) (push-nl st3) st3))
+           (aln-text (state-to-str st4))
+           (rows (finalize-rows (at st4 8) (at st4 7)))
+           (gsha (smap/sha256-hex aln-text))
+           (ssha (smap/sha256-hex src-bytes))
+           (sm (smap/mk-source-map src-path gen-path gsha ssha loop-recs rows)))
+      (vec aln-text sm))))

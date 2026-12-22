@@ -1,0 +1,865 @@
+;;; lib/surface/sexpr.aln -- One-Reader-compliant span/comment/raw-lexeme S-expression reader
+;;; Pure (--caps none) parser matching src/xa_stdlib.aln xa-std-parse-loop, plus heap-stack
+;;; bit-exact ast-exact-eq (f64->bits), ASCII-folded bar-escaper, and !strbuf .aln emitter.
+
+(module surface.sexpr
+  (export parse-file parse-fragment ast-exact-eq
+          sym-ascii-fold sym-needs-bar-p is-num-lit-p encode-sym encode-str encode-aln-str
+          node-to-raw-aln snode-has-pragma-comment-p snode-has-interior-comment-p
+          snode-depth collect-snode-syms
+          snode-tag snode-val snode-raw snode-start snode-end
+          snode-line snode-col snode-lead snode-trail)
+
+  ;; ---- SNode accessors ----
+
+  ;; Returns the tag of an SNode ('sym, 'nil, 'int, 'f64, 'str, 'list, 'dotted, 'vec, quote tags).
+  (def snode-tag ((n any)) -> (? sym) (at n 0))
+
+  ;; Returns the parsed payload value of an SNode.
+  (def snode-val ((n any)) -> any (at n 1))
+
+  ;; Returns the verbatim source slice of an SNode.
+  (def snode-raw ((n any)) -> str (at n 2))
+
+  ;; Returns the 0-based start byte offset of an SNode.
+  (def snode-start ((n any)) -> i64 (at n 3))
+
+  ;; Returns the 0-based exclusive end byte offset of an SNode.
+  (def snode-end ((n any)) -> i64 (at n 4))
+
+  ;; Returns the 1-based start line number of an SNode.
+  (def snode-line ((n any)) -> i64 (at n 5))
+
+  ;; Returns the 1-based start byte column of an SNode.
+  (def snode-col ((n any)) -> i64 (at n 6))
+
+  ;; Returns the list of leading comment records attached before an SNode.
+  (def snode-lead ((n any)) -> list (at n 7))
+
+  ;; Returns the list of trailing comment records attached after an SNode.
+  (def snode-trail ((n any)) -> list (at n 8))
+
+  ;; Constructs a 9-field SNode vector.
+  (def- make-snode ((tag (? sym)) (val any) (raw str) (start i64) (end i64) (line i64) (col i64) (lead list) (trail list)) -> any
+    (vec tag val raw start end line col lead trail))
+
+  ;; Returns a copy of an SNode with an updated trailing comment list.
+  (def- snode-with-trail ((n any) (trail list)) -> any
+    (vec (at n 0) (at n 1) (at n 2) (at n 3) (at n 4) (at n 5) (at n 6) (at n 7) trail))
+
+  ;; Appends two lists in order without mutating inputs.
+  (def- list-cat-rev ((rhead list) (tail list)) -> list
+    (if (null rhead) tail (list-cat-rev (cdr rhead) (cons (car rhead) tail))))
+
+  ;; Concatenates two lists preserving order.
+  (def- list-cat ((a list) (b list)) -> list
+    (cond
+      ((null a) b)
+      ((null b) a)
+      (t (list-cat-rev (reverse a) b))))
+
+  ;; ---- ASCII folding, hex helpers, and string/symbol encoding ----
+
+  ;; Finds the first uppercase ASCII byte (A-Z) in s[i..n), or returns n when already folded.
+  (def- find-upper ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((cc (char-code-at s i)))
+        (if (and (fx>= cc 65) (fx<= cc 90)) i (find-upper s (fx+ i 1) n)))))
+
+  ;; Tail-recursively folds ASCII A-Z bytes into a strbuf.
+  (def- fold-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((cc (char-code-at s i))
+             (lo (if (and (fx>= cc 65) (fx<= cc 90)) (fx+ cc 32) cc)))
+        (fold-loop s (fx+ i 1) n (strbuf-push-byte! sb lo)))))
+
+  ;; Folds ASCII uppercase A-Z to lowercase a-z with a zero-alloc fast path.
+  (def sym-ascii-fold ((s str)) -> str
+    (let* ((n (len s))
+           (hit (find-upper s 0 n)))
+      (if (fx= hit n)
+        s
+        (let (((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
+          (fold-loop s hit n sb)))))
+
+  ;; Maps a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
+  (def- hex-nibble ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Recognizes exact One-Reader delimiter bytes: 9, 10, 13, 32, 34, 39, 40, 41, 44, 59, 96.
+  (def- is-delim ((cc i64)) -> bool
+    (or (and (fx< cc 60) (not (fx= (fxand (fxshr 576482214255011328 cc) 1) 0)))
+        (fx= cc 96)))
+
+  ;; Checks whether all bytes in s[i..n) are ASCII decimal digits 0..9.
+  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((cc (char-code-at s i)))
+        (if (or (fx< cc 48) (fx> cc 57)) nil (all-digits-p s (fx+ i 1) n)))))
+
+  ;; Recognizes Alien base-10 integer literals (optional leading '-' followed by 1+ digits).
+  (def- is-int-str ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (all-digits-p s (if (and (fx> n 1) (fx= (char-code-at s 0) 45)) 1 0) n))))
+
+  ;; Scans contiguous ASCII decimal digits starting at i and returns the first non-digit index.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((cc (char-code-at s i)))
+        (if (and (fx>= cc 48) (fx<= cc 57)) (scan-digits s (fx+ i 1) n) i))))
+
+  ;; Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i if absent.
+  (def- fl-exp-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((cc (char-code-at s i))) (or (fx= cc 101) (fx= cc 69))))
+      (let* ((j (if (and (fx< (fx+ i 1) n)
+                         (let ((c1 (char-code-at s (fx+ i 1)))) (or (fx= c1 45) (fx= c1 43))))
+                  (fx+ i 2)
+                  (fx+ i 1)))
+             (k (scan-digits s j n)))
+        (if (fx= k j) -1 k))
+      i))
+
+  ;; Recognizes Alien f64 literals matching src/xa_stdlib.aln xa-std-fl-lit-p exactly.
+  (def- is-fl-lit ((s str)) -> bool
+    (let* ((n (len s))
+           (c0 (if (fx> n 0) (char-code-at s 0) 0))
+           (i1 (if (or (fx= c0 45) (fx= c0 43)) 1 0))
+           (e1 (scan-digits s i1 n)))
+      (if (fx= e1 i1)
+        nil
+        (let* ((dot (and (fx< e1 n) (fx= (char-code-at s e1) 46)))
+               (e2 (if dot (scan-digits s (fx+ e1 1) n) e1)))
+          (if (and dot (fx= e2 (fx+ e1 1)))
+            nil
+            (let ((e3 (fl-exp-end s e2 n)))
+              (and (fx= e3 n) (or dot (fx> e3 e2)))))))))
+
+  ;; Returns t iff s is a valid Alien integer or f64 numeric literal.
+  (def is-num-lit-p ((s str)) -> bool
+    (or (is-int-str s) (is-fl-lit s)))
+
+  ;; Checks whether byte cc forces bar-escaping (One-Reader delimiters, |, \, or ASCII controls < 32 / 127).
+  (def- sym-bad-byte-p ((cc i64)) -> bool
+    (or (fx< cc 32) (fx= cc 127) (is-delim cc) (fx= cc 124) (fx= cc 92)))
+
+  ;; Scans s[i..n) for any byte requiring |...| bar-escaping.
+  (def- sym-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((sym-bad-byte-p (char-code-at s i)) t)
+      (t (sym-has-bad-byte-p s (fx+ i 1) n))))
+
+  ;; Decides whether a symbol must be bar-quoted to round-trip safely through Alien's reader.
+  (def sym-needs-bar-p ((s str)) -> bool
+    (let* ((f (sym-ascii-fold s))
+           (n (len f))
+           (cc (if (fx= n 0) 0 (char-code-at f 0))))
+      (or (fx= n 0)
+          (fx= cc 35)
+          (and (fx= cc 46) (fx= n 1))
+          (equal f "nil")
+          (and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57)))
+               (or (is-int-str f) (is-fl-lit f)))
+          (sym-has-bad-byte-p f 0 n))))
+
+  ;; Finds the next '|' or '\' inside a bar-quoted symbol name.
+  (def- bar-esc-run ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((cc (char-code-at s i)))
+        (if (or (fx= cc 124) (fx= cc 92)) i (bar-esc-run s (fx+ i 1) n)))))
+
+  ;; Pushes a bar-quoted symbol into a strbuf, escaping '|' and '\' while slicing plain runs.
+  (def- push-bar-sym! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let* ((e (bar-esc-run s i n))
+           ((sb1 !strbuf) (if (fx> e i) (strbuf-push-slice! sb s i e) sb)))
+      (if (fx>= e n)
+        (strbuf-push-byte! sb1 124)
+        (let ((esc (if (fx= (char-code-at s e) 124) "\\|" "\\\\")))
+          (push-bar-sym! (strbuf-push-str! sb1 esc) s (fx+ e 1) n)))))
+
+  ;; Encodes a symbol name as plain or |...| after ASCII-folding (so "NIL" -> "|nil|").
+  (def encode-sym ((s str)) -> str
+    (let ((f (sym-ascii-fold s)))
+      (if (sym-needs-bar-p f)
+        (strbuf-to-str (push-bar-sym! (strbuf-push-byte! (strbuf-new (fx+ (len f) 4)) 124) f 0 (len f)))
+        f)))
+
+  ;; Pushes one .al-encoded byte into sb, using \xHH for control bytes < 32 or 127.
+  (def- push-al-str-byte! ((sb !strbuf) (cc i64)) -> !strbuf
+    (cond
+      ((fx= cc 92) (strbuf-push-str! sb "\\\\"))
+      ((fx= cc 34) (strbuf-push-str! sb "\\\""))
+      ((fx= cc 10) (strbuf-push-str! sb "\\n"))
+      ((fx= cc 13) (strbuf-push-str! sb "\\r"))
+      ((fx= cc 9) (strbuf-push-str! sb "\\t"))
+      ((or (fx< cc 32) (fx= cc 127))
+       (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\x"))
+              ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble (fxand (fxshr cc 4) 15)))))
+         (strbuf-push-byte! sb2 (hex-nibble (fxand cc 15)))))
+      (t (strbuf-push-byte! sb cc))))
+
+  ;; Finds the next byte requiring escaping in encode-str.
+  (def- al-str-run ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((cc (char-code-at s i)))
+        (if (or (fx< cc 32) (fx= cc 127) (fx= cc 34) (fx= cc 92))
+          i
+          (al-str-run s (fx+ i 1) n)))))
+
+  ;; Tail-recursively pushes .al-escaped string bytes into sb.
+  (def- push-al-str! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let* ((e (al-str-run s i n))
+           ((sb1 !strbuf) (if (fx> e i) (strbuf-push-slice! sb s i e) sb)))
+      (if (fx>= e n)
+        (strbuf-push-byte! sb1 34)
+        (push-al-str! (push-al-str-byte! sb1 (char-code-at s e)) s (fx+ e 1) n))))
+
+  ;; Encodes s as a double-quoted string with \\, \", \n, \r, \t, and \xHH for control bytes < 32 / 127.
+  (def encode-str ((s str)) -> str
+    (let ((n (len s)))
+      (strbuf-to-str (push-al-str! (strbuf-push-byte! (strbuf-new (fx+ n 2)) 34) s 0 n))))
+
+  ;; Finds the next byte needing .aln string escaping (matching xa-std-escape-str).
+  (def- aln-str-run ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((cc (char-code-at s i)))
+        (if (or (fx= cc 92) (fx= cc 34) (fx= cc 10) (fx= cc 9) (fx= cc 13))
+          i
+          (aln-str-run s (fx+ i 1) n)))))
+
+  ;; Pushes one .aln string escape into sb (matching parse-lisp's xa-std-unesc exactly).
+  (def- push-aln-str-esc! ((sb !strbuf) (cc i64)) -> !strbuf
+    (cond
+      ((fx= cc 92) (strbuf-push-str! sb "\\\\"))
+      ((fx= cc 34) (strbuf-push-str! sb "\\\""))
+      ((fx= cc 10) (strbuf-push-str! sb "\\n"))
+      ((fx= cc 9) (strbuf-push-str! sb "\\t"))
+      (t (strbuf-push-str! sb "\\r"))))
+
+  ;; Tail-recursively pushes a parse-lisp-safe .aln string literal into sb.
+  (def- push-aln-str! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let* ((e (aln-str-run s i n))
+           ((sb1 !strbuf) (if (fx> e i) (strbuf-push-slice! sb s i e) sb)))
+      (if (fx>= e n)
+        (strbuf-push-byte! sb1 34)
+        (push-aln-str! (push-aln-str-esc! sb1 (char-code-at s e)) s (fx+ e 1) n))))
+
+  ;; Encodes s as a stock parse-lisp-compatible .aln double-quoted string literal.
+  (def encode-aln-str ((s str)) -> str
+    (let ((n (len s)))
+      (strbuf-to-str (push-aln-str! (strbuf-push-byte! (strbuf-new (fx+ n 2)) 34) s 0 n))))
+
+  ;; ---- One-Reader-compliant span and comment-preserving S-expression parser ----
+
+  ;; Updates (line, col) across a slice s[i..end) that may contain newlines.
+  (def- advance-pos ((s str) (i i64) (end i64) (line i64) (col i64)) -> (values i64 i64)
+    (cond
+      ((fx>= i end) (values line col))
+      ((fx= (char-code-at s i) 10)
+       (advance-pos s (fx+ i 1) end (fx+ line 1) 1))
+      (t (advance-pos s (fx+ i 1) end line (fx+ col 1)))))
+
+  ;; Scans from after a bare atom's first byte to the next One-Reader delimiter or EOF.
+  (def- scan-atom ((s str) (idx i64) (n i64)) -> i64
+    (if (fx>= idx n)
+      idx
+      (let ((cc (char-code-at s idx)))
+        (cond
+          ((fx> cc 96) (scan-atom s (fx+ idx 1) n))
+          ((fx>= cc 60) (if (fx= cc 96) idx (scan-atom s (fx+ idx 1) n)))
+          ((fx= (fxand (fxshr 576482214255011328 cc) 1) 0) (scan-atom s (fx+ idx 1) n))
+          (t idx)))))
+
+  ;; Scans a string or |symbol| body up to its closing delimiter or backslash.
+  (def- scan-delim-run ((s str) (idx i64) (n i64) (term i64)) -> i64
+    (if (fx>= idx n)
+      idx
+      (let ((cc (char-code-at s idx)))
+        (if (or (fx= cc term) (fx= cc 92)) idx (scan-delim-run s (fx+ idx 1) n term)))))
+
+  ;; Decodes one backslash escape byte using One-Reader xa-std-unesc rules.
+  (def- unesc-byte ((cc i64)) -> i64
+    (cond
+      ((fx= cc 110) 10)
+      ((fx= cc 116) 9)
+      ((fx= cc 114) 13)
+      ((fx= cc 34) 34)
+      ((fx= cc 92) 92)
+      (t cc)))
+
+  ;; Tail-recursively decodes an escaped string or |symbol| body into a strbuf.
+  (def- read-delim-sb ((s str) (idx i64) (n i64) (term i64) (sb !strbuf)) -> (values (? i64) str)
+    (let* ((e (scan-delim-run s idx n term))
+           ((sb1 !strbuf) (if (fx> e idx) (strbuf-push-slice! sb s idx e) sb)))
+      (cond
+        ((fx>= e n)
+         (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
+        ((fx= (char-code-at s e) term) (values (fx+ e 1) (strbuf-to-str sb1)))
+        ((fx>= (fx+ e 1) n)
+         (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
+        (t
+         (read-delim-sb s (fx+ e 2) n term (strbuf-push-byte! sb1 (unesc-byte (char-code-at s (fx+ e 1)))))))))
+
+  ;; Reads a delimited "..." string or |...| symbol with a zero-copy unescaped fast path.
+  (def- read-delimited ((s str) (idx i64) (n i64) (term i64)) -> (values (? i64) str)
+    (let ((e (scan-delim-run s idx n term)))
+      (cond
+        ((fx>= e n)
+         (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
+        ((fx= (char-code-at s e) term) (values (fx+ e 1) (sub s idx e)))
+        ((fx>= (fx+ e 1) n)
+         (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
+        (t
+         (let* (((sb !strbuf) (strbuf-new (fx+ (fx- e idx) 16)))
+                ((sb1 !strbuf) (if (fx> e idx) (strbuf-push-slice! sb s idx e) sb))
+                ((sb2 !strbuf) (strbuf-push-byte! sb1 (unesc-byte (char-code-at s (fx+ e 1))))))
+           (read-delim-sb s (fx+ e 2) n term sb2))))))
+
+  ;; Counts 1..4 leading semicolons of a Lisp line comment.
+  (def- count-semis ((s str) (idx i64) (n i64) (k i64)) -> i64
+    (if (or (fx>= k 4) (fx>= idx n) (not (fx= (char-code-at s idx) 59)))
+      k
+      (count-semis s (fx+ idx 1) n (fx+ k 1))))
+
+  ;; Maps leading semicolon count 1..4 to its comment kind symbol.
+  (def- semi-kind ((k i64)) -> sym
+    (cond
+      ((fx= k 1) 'c1)
+      ((fx= k 2) 'c2)
+      ((fx= k 3) 'c3)
+      (t 'c4)))
+
+  ;; Reads one ';' line comment up to (not including) LF or EOF, returning (values eol comment-rec).
+  (def- read-line-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 any)
+    (let* ((k (count-semis s idx n 0))
+           (body (fx+ idx k))
+           (nl (string-find s "\n" body))
+           (eol (if (fx< nl 0) n nl))
+           (tend (if (and (fx> eol body) (fx= (char-code-at s (fx- eol 1)) 13)) (fx- eol 1) eol)))
+      (values eol (vec line col (semi-kind k) (sub s body tend)))))
+
+  ;; Skips whitespace, blank lines, and ';' comments before the next token or EOF.
+  (def- skip-trivia ((s str) (idx i64) (n i64) (line i64) (col i64) (saw-nl bool) (acc list))
+    -> (values i64 i64 i64 list)
+    (if (fx>= idx n)
+      (values idx line col (reverse acc))
+      (let ((cc (char-code-at s idx)))
+        (cond
+          ((or (fx= cc 32) (fx= cc 9) (fx= cc 13))
+           (skip-trivia s (fx+ idx 1) n line (fx+ col 1) saw-nl acc))
+          ((fx= cc 10)
+           (let ((acc2 (if (and saw-nl (not (and (pairp acc) (eq (at (car acc) 2) 'blank))))
+                         (cons (vec line 1 'blank "") acc)
+                         acc)))
+             (skip-trivia s (fx+ idx 1) n (fx+ line 1) 1 t acc2)))
+          ((fx= cc 59)
+           (bind ((eol i64) c) (read-line-comment s idx n line col)
+             (if (fx< eol n)
+               (skip-trivia s (fx+ eol 1) n (fx+ line 1) 1 t (cons c acc))
+               (values n line (fx+ col (fx- n idx)) (reverse (cons c acc))))))
+          (t (values idx line col (reverse acc)))))))
+
+  ;; Scans horizontal spaces/tabs after a completed datum to attach a same-line ';' comment if present.
+  (def- scan-horiz-ws ((s str) (idx i64) (n i64) (col i64)) -> (values i64 i64)
+    (if (fx>= idx n)
+      (values idx col)
+      (let ((cc (char-code-at s idx)))
+        (if (or (fx= cc 32) (fx= cc 9))
+          (scan-horiz-ws s (fx+ idx 1) n (fx+ col 1))
+          (values idx col)))))
+
+  ;; Reads an optional same-line trailing ';' comment without consuming the terminating LF.
+  (def- read-trail-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 i64 i64 list)
+    (bind ((j i64) (jcol i64)) (scan-horiz-ws s idx n col)
+      (if (and (fx< j n) (fx= (char-code-at s j) 59))
+        (bind ((eol i64) c) (read-line-comment s j n line jcol)
+          (values eol line (fx+ jcol (fx- eol j)) (list c)))
+        (values idx line col nil))))
+
+  ;; Scans suffix for lexical errors taking precedence over an earlier structural error (matching xa-std-tok-loop).
+  (def- suffix-lex-check ((s str) (idx i64) (n i64) (msg str)) -> (tuple sym any)
+    (if (fx>= idx n)
+      (vec 'err msg)
+      (let ((cc (char-code-at s idx))
+            (next (fx+ idx 1)))
+        (cond
+          ((fx= cc 59)
+           (let ((nl (string-find s "\n" next)))
+             (if (fx< nl 0) (vec 'err msg) (suffix-lex-check s (fx+ nl 1) n msg))))
+          ((or (fx= cc 34) (fx= cc 124))
+           (bind ((nidx (? i64)) (sv str)) (read-delimited s next n cc)
+             (if (null nidx) (vec 'err sv) (suffix-lex-check s nidx n msg))))
+          ((and (fx= cc 44) (fx< next n) (fx= (char-code-at s next) 64))
+           (suffix-lex-check s (fx+ next 1) n msg))
+          ((is-delim cc) (suffix-lex-check s next n msg))
+          (t (suffix-lex-check s (scan-atom s next n) n msg))))))
+
+  ;; Tests whether an item in a parser frame is the unquoted bare '.' dotted-pair marker.
+  (def- dot-marker-p ((item any)) -> bool
+    (eq (at item 0) 'dot-marker))
+
+  ;; Converts a stray bare '.' marker into a regular 'sym SNode preserving its span and comments.
+  (def- undot-item ((item any)) -> any
+    (if (dot-marker-p item)
+      (make-snode 'sym "." (at item 1) (at item 2) (at item 3) (at item 4) (at item 5) (at item 6) (at item 7))
+      item))
+
+  ;; Reverses frame items into source order while converting any stray '.' markers to 'sym nodes.
+  (def- undot-rev ((ritems list) (acc list)) -> list
+    (if (null ritems) acc (undot-rev (cdr ritems) (cons (undot-item (car ritems)) acc))))
+
+  ;; Checks whether a reversed frame has >= 3 items with a bare '.' marker in penultimate position.
+  (def- frame-dot-penult-p ((ritems list)) -> bool
+    (and (pairp ritems)
+         (pairp (cdr ritems))
+         (pairp (cdr (cdr ritems)))
+         (dot-marker-p (car (cdr ritems)))))
+
+  ;; Attaches interior comments appearing right before ')' to the last item's trail.
+  (def- attach-pre-close-comments ((ritems list) (extra list)) -> list
+    (if (or (null extra) (null ritems))
+      ritems
+      (let ((hd (car ritems)))
+        (if (dot-marker-p hd)
+          (cons (vec 'dot-marker (at hd 1) (at hd 2) (at hd 3) (at hd 4) (at hd 5) (at hd 6)
+                     (list-cat (at hd 7) extra))
+                (cdr ritems))
+          (cons (snode-with-trail hd (list-cat (snode-trail hd) extra)) (cdr ritems))))))
+
+  ;; Wraps an SNode in accumulated reader quote prefixes from innermost out (no compound raw slice copy).
+  (def- wrap-prefixes ((node any) (pfx list)) -> any
+    (if (null pfx)
+      node
+      (let* ((p (car pfx))
+             (qtag (at p 0))
+             (qstart (at p 1))
+             (qline (at p 2))
+             (qcol (at p 3))
+             (qlead (at p 4))
+             (end (snode-end node))
+             (wrapped (make-snode qtag node "" qstart end qline qcol qlead nil)))
+        (wrap-prefixes wrapped (cdr pfx)))))
+
+  ;; Classifies a bare atom slice into 'nil, 'int, 'f64, or ASCII-folded 'sym.
+  (def- make-atom-node ((s str) (idx i64) (end i64) (line i64) (col i64) (lead list)) -> any
+    (let* ((raw (sub s idx end))
+           (n (fx- end idx))
+           (cc (char-code-at s idx)))
+      (cond
+        ((and (fx= n 3)
+              (or (fx= cc 110) (fx= cc 78))
+              (let ((c1 (char-code-at s (fx+ idx 1)))
+                    (c2 (char-code-at s (fx+ idx 2))))
+                (and (or (fx= c1 105) (fx= c1 73))
+                     (or (fx= c2 108) (fx= c2 76)))))
+         (make-snode 'nil nil raw idx end line col lead nil))
+        ((and (or (fx= cc 45) (and (fx>= cc 48) (fx<= cc 57))) (is-int-str raw))
+         (make-snode 'int raw raw idx end line col lead nil))
+        ((and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57))) (is-fl-lit raw))
+         (make-snode 'f64 raw raw idx end line col lead nil))
+        (t (make-snode 'sym (sym-ascii-fold raw) raw idx end line col lead nil)))))
+
+  ;; Builds the SNode for a closed (...) or #(...) frame without copying compound raw slices.
+  (def- close-frame-node ((kind i64) (ritems list) (fstart i64) (end i64)
+                          (fline i64) (fcol i64) (flead list) (pre-close list)) -> any
+    (let ((is-vec (or (fx= kind 2) (fx= kind 6))))
+      (cond
+        ((null ritems)
+         (let ((raw (cond
+                      ((comments-have-pragma-p pre-close) "inner-pragma")
+                      ((comments-have-nonblank-p pre-close) "inner-comment")
+                      (is-vec "")
+                      (t "()"))))
+           (make-snode (if is-vec 'vec 'nil) nil raw fstart end fline fcol flead nil)))
+        ((and (fx= kind 5) (frame-dot-penult-p ritems))
+         (let* ((r2 (attach-pre-close-comments ritems pre-close))
+                (tail (undot-item (car r2)))
+                (pfx-elems (undot-rev (cdr (cdr r2)) nil)))
+           (make-snode 'dotted (cons pfx-elems tail) "" fstart end fline fcol flead nil)))
+        (t
+         (let* ((r2 (attach-pre-close-comments ritems pre-close))
+                (elems (undot-rev r2 nil)))
+           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline fcol flead nil))))))
+
+  ;; Attaches a trailing comment onto a finished wrapped node and continues the parse loop.
+  (def- attach-and-continue ((s str) (idx i64) (n i64) (line i64) (col i64) (node any)
+                             (items list) (kind i64) (parents list) (shebang any) (fdepth i64))
+    -> (tuple sym any)
+    (bind ((idx2 i64) (line2 i64) (col2 i64) (trail list)) (read-trail-comment s idx n line col)
+      (let ((node2 (if (null trail) node (snode-with-trail node (list-cat (snode-trail node) trail)))))
+        (parse-loop s idx2 n line2 col2 nil (cons node2 items) nil kind parents shebang fdepth 0))))
+
+  ;; Handles ')' closure inside parse-loop, validating balance, quotes, and vector dotted pairs.
+  (def- handle-rparen ((s str) (next i64) (n i64) (line i64) (ncol i64) (lead list)
+                       (items list) (pfx list) (kind i64) (parents list) (shebang any)) -> (tuple sym any)
+    (cond
+      ((null parents) (suffix-lex-check s next n "Unexpected ')'"))
+      ((not (null pfx)) (suffix-lex-check s next n "Dangling quote before ')'"))
+      ((and (fx= kind 6) (frame-dot-penult-p items))
+       (suffix-lex-check s next n "Dotted pair syntax not allowed inside vector literal"))
+      (t
+       (let* ((fr (car parents))
+              (pkind (at fr 0))
+              (pitems (at fr 1))
+              (ppfx (at fr 2))
+              (fstart (at fr 3))
+              (fline (at fr 4))
+              (fcol (at fr 5))
+              (flead (at fr 6))
+              (pfdepth (at fr 7))
+              (raw-node (close-frame-node kind items fstart next fline fcol flead lead))
+              (node (if (null ppfx) raw-node (wrap-prefixes raw-node ppfx))))
+         (attach-and-continue s next n line ncol node pitems pkind (cdr parents) shebang pfdepth)))))
+
+  ;; Handles delimited "..." strings and |...| bar symbols inside parse-loop.
+  (def- handle-delimited ((s str) (idx i64) (next i64) (n i64) (line i64) (col i64) (cc i64)
+                          (lead list) (items list) (pfx list) (kind i64) (parents list)
+                          (shebang any) (fdepth i64)) -> (tuple sym any)
+    (bind ((nidx (? i64)) (sv str)) (read-delimited s next n cc)
+      (if (null nidx)
+        (vec 'err sv)
+        (bind ((eline i64) (ecol i64)) (advance-pos s idx nidx line col)
+          (let* ((raw (sub s idx nidx))
+                 (atom (if (fx= cc 124)
+                         (make-snode 'sym (sym-ascii-fold sv) raw idx nidx line col lead nil)
+                         (make-snode 'str sv raw idx nidx line col lead nil)))
+                 (node (if (null pfx) atom (wrap-prefixes atom pfx))))
+            (attach-and-continue s nidx n eline ecol node items kind parents shebang fdepth))))))
+
+  ;; Handles bare atoms and bare '.' dotted-pair markers inside parse-loop.
+  (def- handle-atom ((s str) (idx i64) (next i64) (n i64) (line i64) (col i64) (cc i64)
+                     (lead list) (items list) (pfx list) (kind i64) (parents list)
+                     (shebang any) (fdepth i64)) -> (tuple sym any)
+    (let* ((end (scan-atom s next n))
+           (ecol (fx+ col (fx- end idx))))
+      (if (and (fx= end next) (fx= cc 46) (null pfx))
+        (bind ((idx2 i64) (line2 i64) (col2 i64) (trail list)) (read-trail-comment s end n line ecol)
+          (let ((dm (vec 'dot-marker "." idx end line col lead trail)))
+            (parse-loop s idx2 n line2 col2 nil (cons dm items) nil (fxor kind 4) parents shebang fdepth 0)))
+        (let* ((atom (make-atom-node s idx end line col lead))
+               (node (if (null pfx) atom (wrap-prefixes atom pfx))))
+          (attach-and-continue s end n line ecol node items kind parents shebang fdepth)))))
+
+  ;; Pushes a reader quote prefix onto pfx after enforcing the 512 nesting-depth cap.
+  (def- push-prefix ((s str) (next i64) (n i64) (line i64) (ncol i64) (qtag sym)
+                     (qstart i64) (qline i64) (qcol i64) (lead list)
+                     (items list) (pfx list) (kind i64) (parents list)
+                     (shebang any) (fdepth i64) (pdepth i64)) -> (tuple sym any)
+    (let ((np (fx+ pdepth 1)))
+      (if (fx> (fx+ fdepth np) 512)
+        (vec 'err "nesting depth exceeds maximum (512)")
+        (parse-loop s next n line ncol nil items
+                    (cons (vec qtag qstart qline qcol lead) pfx)
+                    kind parents shebang fdepth np))))
+
+  ;; Main iterative tail-recursive S-expression parser matching src/xa_stdlib.aln xa-std-parse-loop.
+  (def- parse-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (saw-nl bool)
+                    (items list) (pfx list) (kind i64) (parents list)
+                    (shebang any) (fdepth i64) (pdepth i64)) -> (tuple sym any)
+    (bind ((idx1 i64) (line1 i64) (col1 i64) (lead list)) (skip-trivia s idx n line col saw-nl nil)
+      (if (fx>= idx1 n)
+        (if (or (not (null parents)) (not (null pfx)))
+          (vec 'err "Unclosed '(' or '#(' or dangling quote")
+          (vec 'ok (vec shebang (undot-rev items nil) lead)))
+        (let ((cc (char-code-at s idx1))
+              (next (fx+ idx1 1))
+              (ncol (fx+ col1 1)))
+          (cond
+            ((fx= cc 40)
+             (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
+               (if (fx> nd 512)
+                 (vec 'err "nesting depth exceeds maximum (512)")
+                 (let ((fr (vec kind items pfx idx1 line1 col1 lead fdepth)))
+                   (parse-loop s next n line1 ncol nil nil nil 1 (cons fr parents) shebang nd 0)))))
+            ((fx= cc 41)
+             (handle-rparen s next n line1 ncol lead items pfx kind parents shebang))
+            ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
+             (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
+               (if (fx> nd 512)
+                 (vec 'err "nesting depth exceeds maximum (512)")
+                 (let ((fr (vec kind items pfx idx1 line1 col1 lead fdepth)))
+                   (parse-loop s (fx+ next 1) n line1 (fx+ ncol 1) nil nil nil 2 (cons fr parents) shebang nd 0)))))
+            ((fx= cc 39)
+             (push-prefix s next n line1 ncol 'quote idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth))
+            ((fx= cc 96)
+             (push-prefix s next n line1 ncol 'quasiquote idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth))
+            ((fx= cc 44)
+             (if (and (fx< next n) (fx= (char-code-at s next) 64))
+               (push-prefix s (fx+ next 1) n line1 (fx+ ncol 1) 'unquote-splicing
+                            idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth)
+               (push-prefix s next n line1 ncol 'unquote
+                            idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth)))
+            ((or (fx= cc 34) (fx= cc 124))
+             (handle-delimited s idx1 next n line1 col1 cc lead items pfx kind parents shebang fdepth))
+            (t
+             (handle-atom s idx1 next n line1 col1 cc lead items pfx kind parents shebang fdepth)))))))
+
+  ;; Parses a complete .aln file (honoring a byte-0 #! shebang) into #(ok #(shebang nodes eof-comments)).
+  (def parse-file ((src str)) -> (tuple sym any)
+    (let ((n (len src)))
+      (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
+        (let* ((nl (string-find src "\n" 2))
+               (eol (if (fx< nl 0) n nl))
+               (sheb-end (if (and (fx> eol 2) (fx= (char-code-at src (fx- eol 1)) 13)) (fx- eol 1) eol))
+               (sheb (sub src 0 sheb-end)))
+          (if (fx< eol n)
+            (parse-loop src (fx+ eol 1) n 2 1 t nil nil 0 nil sheb 0 0)
+            (vec 'ok (vec sheb nil nil))))
+        (parse-loop src 0 n 1 1 nil nil nil 0 nil nil 0 0))))
+
+  ;; Parses a single S-expression datum in fragment mode (byte-0 #! is NOT a shebang; requires exactly 1 datum).
+  (def parse-fragment ((src str)) -> (tuple sym any)
+    (let ((res (parse-loop src 0 (len src) 1 1 nil nil nil 0 nil nil 0 0)))
+      (if (not (eq (at res 0) 'ok))
+        res
+        (let ((nodes (at (at res 1) 1)))
+          (cond
+            ((null nodes) (vec 'err "Empty S-expression fragment"))
+            ((not (null (cdr nodes))) (vec 'err "Expected exactly one S-expression datum in fragment"))
+            (t (vec 'ok (car nodes))))))))
+
+  ;; ---- Iterative heap-stack bit-exact structural comparator ----
+
+  ;; Pushes corresponding vector element pairs from indices i..n onto worklist stk.
+  (def- push-vec-pairs ((a any) (b any) (i i64) (n i64) (stk list)) -> list
+    (if (fx>= i n)
+      stk
+      (push-vec-pairs a b (fx+ i 1) n (cons (cons (at a i) (at b i)) stk))))
+
+  ;; Tail-recursive heap-stack comparator checking f64->bits equality and symbolp vs null distinction.
+  (def- ast-eq-loop ((stk list)) -> bool
+    (if (null stk)
+      t
+      (let* ((top (car stk))
+             (rem (cdr stk))
+             (a (car top))
+             (b (cdr top)))
+        (cond
+          ((null a) (if (null b) (ast-eq-loop rem) nil))
+          ((null b) nil)
+          ((f64p a) (if (and (f64p b) (= (f64->bits a) (f64->bits b))) (ast-eq-loop rem) nil))
+          ((f64p b) nil)
+          ((numberp a) (if (and (numberp b) (equal a b)) (ast-eq-loop rem) nil))
+          ((numberp b) nil)
+          ((symbolp a) (if (and (symbolp b) (eq a b)) (ast-eq-loop rem) nil))
+          ((symbolp b) nil)
+          ((stringp a) (if (and (stringp b) (equal a b)) (ast-eq-loop rem) nil))
+          ((stringp b) nil)
+          ((pairp a)
+           (if (pairp b)
+             (ast-eq-loop (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem)))
+             nil))
+          ((pairp b) nil)
+          ((vecp a)
+           (if (and (vecp b) (fx= (len a) (len b)))
+             (ast-eq-loop (push-vec-pairs a b 0 (len a) rem))
+             nil))
+          ((vecp b) nil)
+          (t (if (equal a b) (ast-eq-loop rem) nil))))))
+
+  ;; Compares two parse-lisp values for bit-exact structural equality without recursion-depth limits.
+  (def ast-exact-eq ((a any) (b any)) -> bool
+    (ast-eq-loop (list (cons a b))))
+
+  ;; ---- Iterative !strbuf .aln emitter ----
+
+  ;; Pushes reversed list elements onto the emission worklist (tag 1 = first, tag 2 = space + node).
+  (def- push-emit-elems ((relems list) (stk list)) -> list
+    (if (null relems)
+      stk
+      (let ((itm (car relems))
+            (nxt (cdr relems)))
+        (if (null nxt)
+          (cons (cons 1 itm) stk)
+          (push-emit-elems nxt (cons (cons 2 itm) stk))))))
+
+  ;; Emits a single SNode or schedules its children on the iterative worklist.
+  (def- emit-node-step ((node any) (stk list) (sb !strbuf)) -> str
+    (let ((tag (snode-tag node))
+          (val (snode-val node)))
+      (cond
+        ((eq tag 'sym) (emit-loop stk (strbuf-push-str! sb (encode-sym val))))
+        ((eq tag 'nil)
+         (let ((raw (snode-raw node)))
+           (emit-loop stk
+                      (strbuf-push-str! sb
+                                        (if (or (equal raw "()")
+                                                (equal raw "inner-comment")
+                                                (equal raw "inner-pragma"))
+                                          "()"
+                                          "nil")))))
+        ((or (eq tag 'int) (eq tag 'f64)) (emit-loop stk (strbuf-push-str! sb val)))
+        ((eq tag 'str)
+         (emit-loop stk (push-aln-str! (strbuf-push-byte! sb 34) val 0 (len val))))
+        ((eq tag 'list)
+         (emit-loop (push-emit-elems (reverse val) (cons (cons 0 ")") stk))
+                    (strbuf-push-byte! sb 40)))
+        ((eq tag 'dotted)
+         (let* ((s1 (cons (cons 0 ")") stk))
+                (s2 (cons (cons 1 (cdr val)) s1))
+                (s3 (cons (cons 0 " . ") s2)))
+           (emit-loop (push-emit-elems (reverse (car val)) s3) (strbuf-push-byte! sb 40))))
+        ((eq tag 'vec)
+         (emit-loop (push-emit-elems (reverse val) (cons (cons 0 ")") stk))
+                    (strbuf-push-str! sb "#(")))
+        ((eq tag 'quote) (emit-loop (cons (cons 1 val) stk) (strbuf-push-byte! sb 39)))
+        ((eq tag 'quasiquote) (emit-loop (cons (cons 1 val) stk) (strbuf-push-byte! sb 96)))
+        ((eq tag 'unquote) (emit-loop (cons (cons 1 val) stk) (strbuf-push-byte! sb 44)))
+        ((eq tag 'unquote-splicing) (emit-loop (cons (cons 1 val) stk) (strbuf-push-str! sb ",@")))
+        (t (emit-loop stk (strbuf-push-str! sb (snode-raw node)))))))
+
+  ;; Tail-recursive worklist loop driving O(N) !strbuf emission of an SNode tree.
+  (def- emit-loop ((stk list) (sb !strbuf)) -> str
+    (if (null stk)
+      (strbuf-to-str sb)
+      (let* ((top (car stk))
+             (rem (cdr stk))
+             (kind (car top))
+             (pay (cdr top)))
+        (cond
+          ((fx= kind 0) (emit-loop rem (strbuf-push-str! sb pay)))
+          ((fx= kind 2) (emit-node-step pay rem (strbuf-push-byte! sb 32)))
+          (t (emit-node-step pay rem sb))))))
+
+  ;; Emits valid .aln source text for an SNode preserving verbatim float lexemes and escaping lone '.'.
+  (def node-to-raw-aln ((node any)) -> str
+    (emit-loop (list (cons 1 node)) (strbuf-new 64)))
+
+  ;; ---- Pragma comment inspection ----
+
+  ;; Checks whether any comment record in cs contains "@opt-hot" or "lint:".
+  (def- comments-have-pragma-p ((cs list)) -> bool
+    (if (null cs)
+      nil
+      (let* ((c (car cs))
+             (txt (at c 3)))
+        (if (or (fx>= (string-find txt "@opt-hot" 0) 0)
+                (fx>= (string-find txt "lint:" 0) 0))
+          t
+          (comments-have-pragma-p (cdr cs))))))
+
+  ;; Pushes child SNodes of a list/vec onto the pragma inspection worklist.
+  (def- push-children ((xs list) (stk list)) -> list
+    (if (null xs) stk (push-children (cdr xs) (cons (car xs) stk))))
+
+  ;; Schedules immediate children of node onto the pragma inspection worklist.
+  (def- push-node-children ((node any) (stk list)) -> list
+    (let ((tag (snode-tag node))
+          (val (snode-val node)))
+      (cond
+        ((or (eq tag 'list) (eq tag 'vec)) (push-children val stk))
+        ((eq tag 'dotted) (push-children (car val) (cons (cdr val) stk)))
+        ((or (eq tag 'quote) (eq tag 'quasiquote) (eq tag 'unquote) (eq tag 'unquote-splicing))
+         (cons val stk))
+        (t stk))))
+
+  ;; Checks whether an empty () or #() SNode recorded an interior pre-close comment or pragma.
+  (def- empty-has-inner-comment-p ((node any)) -> bool
+    (let ((tag (snode-tag node))
+          (raw (snode-raw node)))
+      (and (or (eq tag 'nil) (eq tag 'list) (eq tag 'vec))
+           (null (snode-val node))
+           (or (equal raw "inner-comment") (equal raw "inner-pragma")))))
+
+  ;; Checks whether an empty () or #() SNode recorded an interior pre-close pragma comment.
+  (def- empty-has-inner-pragma-p ((node any)) -> bool
+    (let ((tag (snode-tag node))
+          (raw (snode-raw node)))
+      (and (or (eq tag 'nil) (eq tag 'list) (eq tag 'vec))
+           (null (snode-val node))
+           (equal raw "inner-pragma"))))
+
+  ;; Iteratively checks descendant SNodes for any leading or trailing pragma comments.
+  (def- pragma-walk-loop ((stk list)) -> bool
+    (if (null stk)
+      nil
+      (let ((cur (car stk))
+            (rem (cdr stk)))
+        (if (or (empty-has-inner-pragma-p cur)
+                (comments-have-pragma-p (snode-lead cur))
+                (comments-have-pragma-p (snode-trail cur)))
+          t
+          (pragma-walk-loop (push-node-children cur rem))))))
+
+  ;; Checks whether any interior or trailing comment attached inside node contains "@opt-hot" or "lint:".
+  (def snode-has-pragma-comment-p ((node any)) -> bool
+    (if (or (empty-has-inner-pragma-p node)
+            (comments-have-pragma-p (snode-trail node)))
+      t
+      (pragma-walk-loop (push-node-children node nil))))
+
+  ;; Checks whether any comment record in cs is an actual ';' comment (ignoring 'blank line markers).
+  (def- comments-have-nonblank-p ((cs list)) -> bool
+    (cond
+      ((null cs) nil)
+      ((not (eq (at (car cs) 2) 'blank)) t)
+      (t (comments-have-nonblank-p (cdr cs)))))
+
+  ;; Iteratively checks descendant SNodes for any non-blank leading or trailing ';' comments.
+  (def- interior-comment-walk-loop ((stk list)) -> bool
+    (if (null stk)
+      nil
+      (let ((cur (car stk))
+            (rem (cdr stk)))
+        (if (or (empty-has-inner-comment-p cur)
+                (comments-have-nonblank-p (snode-lead cur))
+                (comments-have-nonblank-p (snode-trail cur)))
+          t
+          (interior-comment-walk-loop (push-node-children cur rem))))))
+
+  ;; Returns t iff node or any descendant SNode has a non-blank interior ';' comment.
+  (def snode-has-interior-comment-p ((node any)) -> bool
+    (if (empty-has-inner-comment-p node)
+      t
+      (interior-comment-walk-loop (push-node-children node nil))))
+
+  ;; Iterative O(N) worker computing the maximum S-expression nesting depth across an explicit stack of #(node depth).
+  (def- snode-depth-loop ((stk list) (best i64)) -> i64
+    (if (null stk)
+      best
+      (let* ((item (car stk))
+             (cur (at item 0))
+             (d (at item 1))
+             (rem (cdr stk))
+             (nbest (if (fx> d best) d best))
+             (tag (snode-tag cur))
+             (val (snode-val cur))
+             (nd (fx+ d 1)))
+        (cond
+          ((or (eq tag 'quote) (eq tag 'quasiquote) (eq tag 'unquote) (eq tag 'unquote-splicing))
+           (snode-depth-loop (cons (vec val nd) rem) nbest))
+          ((or (eq tag 'list) (eq tag 'vec))
+           (snode-depth-loop (push-depth-children val nd rem) nbest))
+          ((eq tag 'dotted)
+           (snode-depth-loop (cons (vec (cdr val) nd) (push-depth-children (car val) nd rem)) nbest))
+          (t (snode-depth-loop rem nbest))))))
+
+  ;; Pushes child SNodes at depth d onto stk in O(len xs).
+  (def- push-depth-children ((xs list) (d i64) (stk list)) -> list
+    (if (null xs) stk (push-depth-children (cdr xs) d (cons (vec (car xs) d) stk))))
+
+  ;; Computes exact S-expression nesting depth of an SNode without host stack recursion.
+  (def snode-depth ((node any)) -> i64
+    (snode-depth-loop (list (vec node 1)) 1))
+
+  ;; Iteratively walks all descendant SNodes, adding every folded symbol name into HAMT acc.
+  (def- collect-snode-syms-loop ((stk list) (acc any)) -> any
+    (if (null stk)
+      acc
+      (let* ((cur (car stk))
+             (rem (cdr stk))
+             (tag (snode-tag cur))
+             (acc1 (if (eq tag 'sym) (put acc (snode-val cur) t) acc)))
+        (collect-snode-syms-loop (push-node-children cur rem) acc1))))
+
+  ;; Collects all ASCII-folded symbol names referenced anywhere inside a parsed SNode into HAMT acc.
+  (def collect-snode-syms ((node any) (acc any)) -> any
+    (collect-snode-syms-loop (list node) acc)))

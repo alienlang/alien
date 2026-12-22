@@ -1,0 +1,321 @@
+;;; tools/xa_surface.aln -- Standalone bidirectional CLI for Alien Surface Syntax (.al <-> .aln)
+
+(import str :as s)
+(import sh :as sh)
+(import fs_safe :as fs)
+(import surface.sexpr :as sx)
+(import surface.smap :as sm)
+(import surface.emit :as em)
+(import surface.parse :as sp)
+(import surface.print :as spr)
+
+;; Print CLI usage summary and return exit code 0.
+(def- surf-help () -> i64 !io
+  (progn
+    (print "Alien-H (for humans) bidirectional surface syntax CLI (.al <-> .aln)\nUsage: alien-surface <to-aln|from-aln|check|map-errors> [options]\n  to-aln <in.al> [--out <out.aln>] [--sourcemap <out.al.map>] [--check]\n  from-aln <in.aln> [--out <out.al>] [--verify]\n  check <in.al>\n  map-errors --map <file.al.map> [--plain] [--json-diag] [--json-warnings]")
+    0))
+
+;; Print an error message to stderr and return exit code 1.
+(def- surf-fail ((msg str)) -> i64 !io (progn (print-err (cat "alien-surface: error: " msg)) 1))
+
+;; True when path p is empty or contains NUL/ASCII control bytes (< 32 or 127).
+(def- surf-bad-path-p ((p str) (i i64) (n i64)) -> bool
+  (cond ((fx= n 0) t) ((fx>= i n) nil)
+        (t (let ((b (byte p i))) (if (or (fx< b 32) (fx= b 127)) t (surf-bad-path-p p (fx+ i 1) n))))))
+
+;; Run sys-stat (link=nil) or sys-lstat (link=t) under xa-try, returning the stat list or nil.
+(def- surf-st ((p str) (link bool)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (if link (sys-lstat p) (sys-stat p)))))) (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Detect macOS/Darwin host without subprocess forks (no /proc/self + regular SystemVersion.plist).
+(def- surf-darwin-p () -> bool (!fs-ro !try)
+  (and (null (surf-st "/proc/self" t))
+       (let ((st (surf-st "/System/Library/CoreServices/SystemVersion.plist" t)))
+         (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))))
+
+;; Read chunks from fd into !strbuf up to cap bytes, failing closed immediately on I/O error or cap overrun.
+(def- surf-read-fd-cap ((fd i64) (cap i64) (tot i64) (sb !strbuf) (lim str)) -> (vec any) (!io !fs-ro !try)
+  (let* ((rem (fx- (fx+ cap 1) tot))
+         (want (if (fx< rem 65536) rem 65536))
+         (r (xa-try (lambda () (sys-fd-read-bytes fd want)))))
+    (if (not (eq (at r 0) 'ok))
+      (vec 'err (cat "read failed: " (str (at r 1))))
+      (let* ((bv (at r 1)) (n (if (u8-vecp bv) (u8-vec-len bv) -1)))
+        (cond
+          ((fx< n 0) (vec 'err "read failed"))
+          ((fx= n 0) (vec 'ok (strbuf-to-str sb)))
+          ((fx> (fx+ tot n) cap) (vec 'err lim))
+          (t (surf-read-fd-cap fd cap (fx+ tot n) (strbuf-push-str! sb (bytes-from-tvec bv 0 n)) lim)))))))
+
+;; Maximum `.al` / `.aln` source and snapshot byte size (8 MiB).
+(def- surf-max-src-bytes () -> i64 8388608)
+
+;; Maximum ALMAP1 sidecar and stdin diagnostic byte size (16 MiB).
+(def- surf-max-map-bytes () -> i64 16777216)
+
+;; Read an existing regular file up to `cap` bytes via one O_NONBLOCK|REGONLY descriptor (following input symlinks).
+(def- surf-read-reg ((p str) (cap i64) (cap-lbl str)) -> (vec any) (!io !fs !try)
+  (if (surf-bad-path-p p 0 (len p))
+    (vec 'err (cat "invalid path: " p))
+    (let* ((op (xa-try (lambda () (fd-open p 384 0))))
+           (fd (if (and (eq (at op 0) 'ok) (fixnump (at op 1))) (at op 1) -1)))
+      (cond
+        ((or (fx= fd -22) (fx= fd -6) (fx= fd -21)) (vec 'err (cat "not a regular file: " p)))
+        ((fx< fd 0) (vec 'err (cat "cannot open file: " p)))
+        (t (let* ((lim (cat "file exceeds " cap-lbl " limit: " p))
+                  (res (xa-try (lambda ()
+                         (let ((sz (fd-size fd)))
+                           (cond
+                             ((or (not (fixnump sz)) (fx< sz 0)) (vec 'err (cat "cannot stat file: " p)))
+                             ((fx> sz cap) (vec 'err lim))
+                             (t (let ((ic (cond ((fx<= sz 16) 64) ((fx< sz 65536) sz) (t 65536))))
+                                  (surf-read-fd-cap fd cap 0 (strbuf-new ic) lim))))))))
+                  (_cl (xa-try (lambda () (fd-close fd)))))
+             (if (eq (at res 0) 'ok) (at res 1) (vec 'err (cat "cannot read: " p)))))))))
+
+;; True when two paths alias via lexical/canonical parent identity, stat fast path, or hard link (`-ef`).
+(def- surf-alias-p ((a str) (b str)) -> bool (!fs-ro !exec !try)
+  (if (equal a b) t
+    (let* ((ra (fs/realpath-m (sh/dirname a))) (rb (fs/realpath-m (sh/dirname b)))
+           (ba (sh/basename a)) (bb (sh/basename b)))
+      (if (and (car ra) (car rb) (fx> (len ba) 0) (equal (sh/path-join (cdr ra) ba) (sh/path-join (cdr rb) bb)))
+        t
+        (let ((sa (surf-st a nil)) (sb (surf-st b nil)))
+          (and (not (null sa)) (not (null sb)) (= (nth 0 sa) (nth 0 sb)) (= (nth 2 sa) (nth 2 sb))
+               (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" a b) "") 0) 0)))))))
+
+;; Verify output parent has no symlinked ancestors and target is not a symlink or non-regular file.
+(def- surf-check-out ((p str) (dar bool)) -> (? str) (!fs-ro !try)
+  (if (or (surf-bad-path-p p 0 (len p)) (s/ends-with p "/") (equal p ".") (equal p "..")
+          (s/starts-with p "../") (s/ends-with p "/..") (s/contains p "/../"))
+    (cat "invalid output path: " p)
+    (let* ((par (sh/dirname p)) (pst (surf-st par t)) (lst (surf-st p t)))
+      (cond
+        ((fs/symlink-ancestor-p par dar) (cat "refusing symlinked output ancestor: " par))
+        ((or (null pst) (not (fx= (fxand (nth 2 pst) 61440) 16384))) (cat "missing output parent dir: " par))
+        ((and (not (null lst)) (not (fx= (fxand (nth 2 lst) 61440) 32768))) (cat "refusing symlink/non-regular output: " p))
+        (t nil)))))
+
+;; Check pairwise aliasing across (in-p, op, mp) and symlink/parent safety for all active outputs.
+(def- surf-check-io ((in-p str) (op (? str)) (mp (? str))) -> (? str) (!fs-ro !exec !try)
+  (let ((dar (surf-darwin-p)))
+    (cond
+      ((and (not (null op)) (surf-alias-p in-p op)) "input and --out alias the same file")
+      ((and (not (null mp)) (surf-alias-p in-p mp)) "input and --sourcemap alias the same file")
+      ((and (not (null op)) (not (null mp)) (surf-alias-p op mp)) "--out and --sourcemap alias the same file")
+      (t
+       (let ((eo (if (null op) nil (surf-check-out op dar))))
+         (cond
+           ((not (null eo)) eo)
+           ((null mp) nil)
+           (t (surf-check-out mp dar))))))))
+
+;; Atomically publish two outputs by writing both sibling temp files, re-checking non-symlink, then renaming.
+(def- surf-write-dual ((op str) (ot str) (mp str) (mt str)) -> (? str) (!fs !try)
+  (let* ((t1 (sh/path-join (sh/dirname op) (cat ".surf.aln." (sh/rand-hex 8))))
+         (t2 (sh/path-join (sh/dirname mp) (cat ".surf.map." (sh/rand-hex 8))))
+         (w1 (xa-try (lambda () (bytes-write-file ot t1 420))))
+         (w2 (if (eq (at w1 0) 'ok) (xa-try (lambda () (bytes-write-file mt t2 420))) (vec 'err ""))))
+    (if (or (not (and (eq (at w1 0) 'ok) (eq (at w2 0) 'ok))) (fs/symlink-p op) (fs/symlink-p mp))
+      (progn (xa-try (lambda () (sys-unlink t1))) (xa-try (lambda () (sys-unlink t2))) "failed staging dual outputs")
+      (let ((r1 (xa-try (lambda () (sys-rename t1 op)))))
+        (if (not (and (eq (at r1 0) 'ok) (at r1 1)))
+          (progn (xa-try (lambda () (sys-unlink t1))) (xa-try (lambda () (sys-unlink t2))) (cat "rename failed: " op))
+          (let ((r2 (xa-try (lambda () (sys-rename t2 mp)))))
+            (if (and (eq (at r2 0) 'ok) (at r2 1)) nil (progn (xa-try (lambda () (sys-unlink t2))) (cat "rename failed: " mp)))))))))
+
+;; Parse CLI flags for `to-aln`, `from-aln`, or `map-errors` into a HAMT option map (supports `--` end-of-options).
+(def- parse-opts ((cmd str) (args (list str)) (opts (map str any)) (end-opts bool)) -> (vec any)
+  (if (null args) (vec 'ok opts)
+    (let ((a (car args)) (r (cdr args)))
+      (cond
+        ((and (not end-opts) (equal a "--")) (parse-opts cmd r opts t))
+        ((and (not end-opts)
+              (or (and (equal a "--out") (or (equal cmd "to-aln") (equal cmd "from-aln")))
+                  (and (equal a "--sourcemap") (equal cmd "to-aln"))
+                  (and (equal a "--map") (equal cmd "map-errors"))))
+         (if (null r) (vec 'err (cat "missing value for " a)) (parse-opts cmd (cdr r) (put opts a (car r)) nil)))
+        ((and (not end-opts)
+              (or (and (equal a "--check") (equal cmd "to-aln"))
+                  (and (equal a "--verify") (equal cmd "from-aln"))
+                  (and (equal cmd "map-errors") (or (equal a "--plain") (equal a "--json-diag") (equal a "--json-warnings")))))
+         (parse-opts cmd r (put opts a t) nil))
+        ((and (not end-opts) (s/starts-with a "-")) (vec 'err (cat "unknown option for " cmd ": " a)))
+        ((and (not (equal cmd "map-errors")) (null (get opts "_in"))) (parse-opts cmd r (put opts "_in" a) end-opts))
+        (t (vec 'err (cat "unexpected argument: " a)))))))
+
+;; Execute `to-aln` with pairwise alias checks, skipping ALMAP1/SHA-256 unless `--sourcemap` is requested.
+(def- cmd-to-aln ((args (list str))) -> i64 (!io !fs !exec !try)
+  (let ((pa (parse-opts "to-aln" args (map) nil)))
+    (if (not (eq (at pa 0) 'ok))
+      (surf-fail (at pa 1))
+      (let* ((o (at pa 1))
+             (in-p (get o "_in"))
+             (op (get o "--out"))
+             (mp (get o "--sourcemap"))
+             (chk (get o "--check"))
+             (err (cond
+                    ((null in-p) "to-aln requires <in.al>")
+                    ((and (not (null mp)) (null op)) "--sourcemap requires --out <out.aln>")
+                    ((and chk (or (not (null op)) (not (null mp)))) "--check cannot be combined with --out or --sourcemap")
+                    ((and (null op) (null mp)) nil)
+                    (t (surf-check-io in-p op mp)))))
+        (if (not (null err))
+          (surf-fail err)
+          (let ((rd (surf-read-reg in-p (surf-max-src-bytes) "8 MiB")))
+            (cond
+              ((not (eq (at rd 0) 'ok)) (surf-fail (at rd 1)))
+              (chk
+               (let ((pr (sp/parse-al (at rd 1))))
+                 (if (eq (at pr 0) 'ok) 0 (surf-fail (at pr 1)))))
+              ((null mp)
+               (let ((pr (sp/parse-al (at rd 1))))
+                 (if (not (eq (at pr 0) 'ok)) (surf-fail (at pr 1))
+                   (let ((aln (em/emit-doc-str (at pr 1))))
+                     (cond
+                       ((fx> (len aln) (surf-max-src-bytes)) (surf-fail "generated .aln exceeds 8 MiB limit"))
+                       ((not (null op))
+                        (if (sh/write-atomic op aln 420) 0 (surf-fail (cat "failed writing: " op))))
+                       (t (progn (write-stdout aln) 0)))))))
+              (t
+               (let ((tr (sp/transpile-al (at rd 1) in-p op)))
+                 (if (not (eq (at tr 0) 'ok)) (surf-fail (at tr 1))
+                   (let* ((aln (at (at tr 1) 0))
+                          (mstr (sm/serialize-map (at (at tr 1) 1))))
+                     (cond
+                       ((fx> (len aln) (surf-max-src-bytes)) (surf-fail "generated .aln exceeds 8 MiB limit"))
+                       ((fx> (len mstr) (surf-max-map-bytes)) (surf-fail "generated ALMAP1 sourcemap exceeds 16 MiB limit"))
+                       (t (let ((we (surf-write-dual op aln mp mstr)))
+                            (if (null we) 0 (surf-fail we))))))))))))))))
+
+;; Verify bit-exact round-trip equality (`ast-exact-eq` AND `format-program`) before emitting.
+(def- verify-rt ((orig str) (al str)) -> (? str) !try
+  (let ((pr (sp/parse-al al)))
+    (if (not (eq (at pr 0) 'ok)) (cat "round-trip transpile failed: " (at pr 1))
+      (let ((p1 (xa-try (lambda () (parse-lisp orig))))
+            (p2 (xa-try (lambda () (parse-lisp (em/emit-doc-str (at pr 1)))))))
+        (cond
+          ((not (and (eq (at p1 0) 'ok) (eq (at p2 0) 'ok))) "round-trip parse-lisp failed")
+          ((not (sx/ast-exact-eq (at p1 1) (at p2 1))) "round-trip ast-exact-eq mismatch")
+          ((not (equal (format-program (at p1 1)) (format-program (at p2 1)))) "round-trip format-program mismatch")
+          (t nil))))))
+
+;; Execute `from-aln` with optional `--verify` oracle check.
+(def- cmd-from-aln ((args (list str))) -> i64 (!io !fs !exec !try)
+  (let ((pa (parse-opts "from-aln" args (map) nil)))
+    (if (not (eq (at pa 0) 'ok)) (surf-fail (at pa 1))
+      (let* ((o (at pa 1)) (in-p (get o "_in")) (op (get o "--out")) (ver (get o "--verify"))
+             (err (if (null in-p) "from-aln requires <in.aln>" (surf-check-io in-p op nil))))
+        (if (not (null err)) (surf-fail err)
+          (let ((rd (surf-read-reg in-p (surf-max-src-bytes) "8 MiB")))
+            (if (not (eq (at rd 0) 'ok)) (surf-fail (at rd 1))
+              (let ((pr (spr/from-aln (at rd 1))))
+                (if (not (eq (at pr 0) 'ok)) (surf-fail (at pr 1))
+                  (let ((al (at pr 1)))
+                    (if (fx> (len al) (surf-max-src-bytes))
+                      (surf-fail "generated .al exceeds 8 MiB limit")
+                      (let ((ve (if ver (verify-rt (at rd 1) al) nil)))
+                        (cond
+                          ((not (null ve)) (surf-fail ve))
+                          ((not (null op)) (if (sh/write-atomic op al 420) 0 (surf-fail (cat "failed writing: " op))))
+                          (t (progn (write-stdout al) 0)))))))))))))))
+
+;; Read stdin (fd 0) in <= 64 KiB chunks capped at 16 MiB, failing closed immediately on I/O error or overrun.
+(def- surf-read-stdin () -> (vec any) (!io !fs-ro !try)
+  (surf-read-fd-cap 0 (surf-max-map-bytes) 0 (strbuf-new 4096) "stdin exceeds 16 MiB limit"))
+
+;; Lowercase hex ASCII byte for nibble 0..15.
+(def- surf-hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Return valid RFC 3629 UTF-8 sequence length (2..4) at x[i..n) for lead byte >= 128, or 0 if invalid.
+(def- surf-utf8-len ((x str) (i i64) (n i64)) -> i64
+  (let ((b0 (byte x i)))
+    (cond
+      ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n) (fx= (fxand (byte x (fx+ i 1)) 192) 128)) 2)
+      ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n) (fx= (fxand (byte x (fx+ i 2)) 192) 128))
+       (let ((b1 (byte x (fx+ i 1))))
+         (if (cond ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191))) ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159))) (t (fx= (fxand b1 192) 128))) 3 0)))
+      ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n) (fx= (fxand (byte x (fx+ i 2)) 192) 128) (fx= (fxand (byte x (fx+ i 3)) 192) 128))
+       (let ((b1 (byte x (fx+ i 1))))
+         (if (cond ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191))) ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143))) (t (fx= (fxand b1 192) 128))) 4 0)))
+      (t 0))))
+
+;; Append strict RFC 8259 UTF-8 JSON-escaped bytes of x[i..n) into sb.
+(def- surf-jstr-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 34))
+    (let ((b (byte x i)))
+      (cond
+        ((fx= b 34) (surf-jstr-loop x (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+        ((fx= b 92) (surf-jstr-loop x (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+        ((fx= b 10) (surf-jstr-loop x (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+        ((fx= b 13) (surf-jstr-loop x (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+        ((fx= b 9) (surf-jstr-loop x (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+        ((fx< b 32)
+         (surf-jstr-loop x (fx+ i 1) n
+           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (surf-hex-nib (fxand (fxshr b 4) 15)))
+                              (surf-hex-nib (fxand b 15)))))
+        ((fx>= b 128)
+         (let ((k (surf-utf8-len x i n)))
+           (if (fx> k 0) (surf-jstr-loop x (fx+ i k) n (strbuf-push-str! sb (sub x i (fx+ i k))))
+             (surf-jstr-loop x (fx+ i 1) n (strbuf-push-str! sb "\\ufffd")))))
+        (t (surf-jstr-loop x (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Encode string x as a strict RFC 8259 JSON double-quoted string literal for fallback envelopes.
+(def- surf-jstr ((x str)) -> str
+  (surf-jstr-loop x 0 (len x) (strbuf-push-byte! (strbuf-new (fx+ (len x) 8)) 34)))
+
+;; Emit a stderr warning and forward raw stdin untouched (or as a valid JSON error envelope for --json-diag).
+(def- surf-fallback ((raw str) (jd bool) (warn str)) -> i64 !io
+  (progn
+    (print-err (cat "alien-surface map-errors: warning: " warn))
+    (if jd
+      (let* ((nl (string-find raw "\n" 0)) (f1 (s/trim (if (fx< nl 0) raw (sub raw 0 nl)))))
+        (write-stdout (cat "{\"error\":" (surf-jstr f1) ",\"location\":null,\"notes\":[],\"mapped_stderr\":" (surf-jstr raw) "}\n")))
+      (write-stdout raw))
+    0))
+
+;; Execute `map-errors`: pre-validate ALMAP1 header + dual snapshots on disk and remap stdin diagnostics fail-safely.
+(def- cmd-map-errors ((args (list str))) -> i64 (!io !fs !try)
+  (let ((pa (parse-opts "map-errors" args (map) nil)))
+    (if (not (eq (at pa 0) 'ok)) (surf-fail (at pa 1))
+      (let* ((o (at pa 1)) (mp (get o "--map")) (pl (not (null (get o "--plain"))))
+             (jd (not (null (get o "--json-diag")))) (jw (not (null (get o "--json-warnings")))))
+        (cond
+          ((null mp) (surf-fail "map-errors requires --map <file.al.map>"))
+          ((and jd jw) (surf-fail "--json-diag and --json-warnings are mutually exclusive"))
+          (t (let ((rraw (surf-read-stdin)))
+               (if (not (eq (at rraw 0) 'ok)) (surf-fail (at rraw 1))
+                 (let ((raw (at rraw 1)) (mrd (surf-read-reg mp (surf-max-map-bytes) "16 MiB")))
+                   (if (not (eq (at mrd 0) 'ok)) (surf-fallback raw jd (at mrd 1))
+                     (let* ((mtxt (at mrd 1)) (hs (sm/validate-map-headers mtxt)))
+                       (if (not (eq (at hs 0) 'ok)) (surf-fallback raw jd (at hs 1))
+                         (let* ((sp (at hs 1)) (gp (at hs 2))
+                                (srd (surf-read-reg sp (surf-max-src-bytes) "8 MiB"))
+                                (grd (surf-read-reg gp (surf-max-src-bytes) "8 MiB")))
+                           (cond
+                             ((not (eq (at srd 0) 'ok)) (surf-fallback raw jd (cat "src snapshot: " (at srd 1))))
+                             ((not (eq (at grd 0) 'ok)) (surf-fallback raw jd (cat "gen snapshot: " (at grd 1))))
+                             (t (let ((vr (sm/parse-and-validate-map mtxt (at grd 1) (at srd 1))))
+                                  (if (not (eq (at vr 0) 'ok)) (surf-fallback raw jd (at vr 1))
+                                    (progn
+                                      (write-stdout (cond (jd (sm/remap-json-diag (at vr 1) (at srd 1) raw))
+                                                          (jw (sm/remap-json-warnings (at vr 1) raw))
+                                                          (t (sm/remap-diagnostics (at vr 1) (at srd 1) raw pl))))
+                                      0))))))))))))))))))
+
+;; Standalone CLI entrypoint for `build/alien-surface`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((av0 (sys-argv)) (args (if (pairp av0) (cdr av0) nil)))
+    (if (null args) (surf-fail "missing subcommand (try --help)")
+      (let ((cmd (car args)) (rest (cdr args)))
+        (cond
+          ((or (equal cmd "--help") (equal cmd "-h")) (surf-help))
+          ((equal cmd "to-aln") (cmd-to-aln rest))
+          ((equal cmd "from-aln") (cmd-from-aln rest))
+          ((equal cmd "check")
+           (cond
+             ((and (pairp rest) (null (cdr rest)) (not (s/starts-with (car rest) "-"))) (cmd-to-aln (list "--check" "--" (car rest))))
+             ((and (pairp rest) (equal (car rest) "--") (pairp (cdr rest)) (null (cdr (cdr rest)))) (cmd-to-aln (list "--check" "--" (cadr rest))))
+             (t (surf-fail "check expects exactly one <in.al> argument"))))
+          ((equal cmd "map-errors") (cmd-map-errors rest))
+          (t (surf-fail (cat "unknown subcommand: " cmd " (try --help)"))))))))
