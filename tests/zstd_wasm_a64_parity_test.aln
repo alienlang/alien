@@ -1,0 +1,763 @@
+#!/usr/bin/env alien-run
+;;; tests/zstd_wasm_a64_parity_test.aln -- Cross-target Zstd differential, throughput, codegen & regression parity gate:
+;;;   1. Real Zstd frames (source_l3, source_l3_chk, source_l9, json_l3, huff_heavy_l1, match_heavy_l3,
+;;;      int64_col_l3, dict_4k) verified byte-exact against `zstd -d` on Wasm32 SIMD128 (-O2),
+;;;      Wasm32 --wasm-no-simd (-O2), Wasm32 -Os, AArch64 (qemu-aarch64 -O2), and native x86-64 (-O2),
+;;;      checking both one-shot output and timed reusable `ZCtx` output length + SHA-256 + memory <= 32 MiB.
+;;;   2. Pure-Alien Wasm32 bytecode inspector (via `lib/wasm_bin.aln`): `quad4-batch__pwf` 0-`__wasm_chk4` inlining +
+;;;      dead `__pwf` pruning (fail-closed across full MVP/tail-call/bulk-mem/0xfc/0xfd SIMD128 opcodes).
+;;;   3. AArch64 codegen gates (with capability-probed disassembler) + `alien-ir-verify` on BOTH AArch64 and x86-64.
+;;;   4. Wave 17B compiler regression gates: `ptw_sb` hoisted-SSA preservation (`m_ptw5`), AArch64 `stp-pre` x16
+;;;      liveness in `xa-be-a64-pp-re-pair`, and `--wasm-compact -O2` zero-bloat gating.
+
+(import sh :as sh)
+(import str :as st)
+(import crypto :as crypto)
+(import wasm_bin :as wb)
+
+;; Locate executable `name` on PATH, returning its path or nil when absent.
+(def- find-cmd ((name str)) -> (? str) !exec
+  (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
+         (out (st/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx> (len out) 0)) out nil)))
+
+;; Probe for an AArch64-capable objdump, returning its resolved absolute executable path or nil when absent.
+(def- find-a64-objdump () -> (? str) !exec
+  (let* ((cmd "for b in aarch64-linux-gnu-objdump llvm-objdump /usr/local/bin/objdump /usr/bin/objdump; do p=$(command -v \"$b\" 2>/dev/null || true); if [ -n \"$p\" ] && [ -x \"$p\" ]; then if \"$p\" --info 2>&1 | grep -qi aarch64 || \"$p\" --version 2>&1 | grep -qi llvm; then printf '%s\\n' \"$p\"; exit 0; fi; fi; done")
+         (r (sh/exec-cmd (list "/bin/sh" "-c" cmd) ""))
+         (out (st/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx> (len out) 0)) out nil)))
+
+;; Report one gate check and return 0 on pass or 1 on fail.
+(def- report ((ok bool) (name str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " name (if (fx> (len detail) 0) (cat " (" detail ")") ""))) 0)
+    (progn (print (cat "[FAIL] " name (if (fx> (len detail) 0) (cat " -- " detail) ""))) 1)))
+
+;; Count non-overlapping occurrences of `needle` in `hay`.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Build a deterministic structured JSON corpus (`n` lines) in O(n) via one `!strbuf`.
+(def- mk-json-lp ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((line (cat "{\"id\":" (str i) ",\"user\":\"user_" (str (fxmod i 97))
+                     "\",\"region\":\"us-west-" (str (fxmod i 4))
+                     "\",\"score\":" (str (fxmod (fx* i 37) 1000))
+                     ",\"active\":" (if (fx= (fxand i 1) 0) "true" "false")
+                     ",\"tags\":[\"zstd\",\"alien\",\"simd\",\"neon\",\"wasm\",\"lane" (str (fxmod i 7)) "\"]}\n")))
+      (mk-json-lp (fx+ i 1) n (strbuf-push-str! sb line)))))
+
+;; Build a high-entropy skewed-alphabet Huffman-heavy corpus (`n` bytes) via LCG in O(n).
+(def- mk-huff-lp ((i i64) (n i64) (rng i64) (alpha str) (alen i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((r1 (fxand (fx+ (fx* rng 1103515245) 12345) 2147483647))
+           (idx (fxmod (fxshr r1 11) alen)))
+      (mk-huff-lp (fx+ i 1) n r1 alpha alen (strbuf-push-byte! sb (byte alpha idx))))))
+
+;; Build a match-heavy corpus with repeated patterns and overlapping dist-1 runs in O(n).
+(def- mk-match-lp ((i i64) (n i64) (pat str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((ch (fx+ 65 (fxmod i 26)))
+           (run-n (fx+ 16 (fxmod i 48)))
+           (run (bytes-from-tvec (u8-vec-make run-n ch) 0 run-n)))
+      (mk-match-lp (fx+ i 1) n pat
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb pat) run) (cat "REC_" (str i) "\n"))))))
+
+;; Build a structured little-endian 64-bit integer column corpus (`n` values) in O(n).
+(def- mk-i64-lp ((i i64) (n i64) (v i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((step (fx+ (fx* (fxmod i 17) 8) (if (fx= (fxmod i 5) 0) 1 0)))
+           (v1 (fx+ v step))
+           (lo (fxand v1 4294967295))
+           (hi (fxand (fxshr v1 32) 4294967295)))
+      (mk-i64-lp (fx+ i 1) n v1 (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))))
+
+;; Write 32 dictionary training samples from `json-raw` into `sdir` and return their paths.
+(def- write-dict-samples ((sdir str) (json-raw str) (k i64) (n i64) (acc (list str))) -> (list str) !fs
+  (if (fx>= k n)
+    (reverse acc)
+    (let* ((sp (cat sdir "/s" (str k) ".json"))
+           (off (fx* k 2048))
+           (_ (write-file sp (sub json-raw off (fx+ off 2048)))))
+      (write-dict-samples sdir json-raw (fx+ k 1) n (cons sp acc)))))
+
+;; Portable Pure-Alien Zstd worker (`!io` only: compiles identically to x86-64, AArch64, and Wasm32 WASI).
+(def- worker-source () -> str
+  (cat
+    "(import zstd :as z)\n"
+    "(import crypto :as crypto)\n"
+    "(import result :as r)\n"
+    "(def- read-all-fd0 ((acc !strbuf)) -> str !io\n"
+    "  (let* ((chunk (sys-fd-read-bytes 0 65536)) (n (u8-vec-len chunk)))\n"
+    "    (if (fx<= n 0) (strbuf-to-str acc)\n"
+    "      (read-all-fd0 (strbuf-push-str! acc (bytes-from-tvec chunk 0 n))))))\n"
+    "(def- warmup-zctx ((i i64) (n i64) (zc z/ZCtx) (zst str) (use-dict bool) (pd z/Dictionary)) -> z/ZCtx\n"
+    "  (if (fx>= i n) zc\n"
+    "    (let (((z1 z/ZCtx) (if use-dict\n"
+    "                         (z/decompress-prepared-range-into-zctx! zc zst 0 (len zst) pd 67108864 8388608)\n"
+    "                         (z/decompress-into-zctx! zc zst))))\n"
+    "      (warmup-zctx (fx+ i 1) n z1 zst use-dict pd))))\n"
+    "(def- bench-zctx ((i i64) (n i64) (zc z/ZCtx) (zst str) (use-dict bool) (pd z/Dictionary) (best i64) (tot i64)) -> i64 !io\n"
+    "  (if (fx>= i n)\n"
+    "    (let* ((out-str (bytes-from-tvec (z/zctx-output zc) 0 (z/zctx-decoded-len zc)))\n"
+    "           (sha (crypto/sha256-hex out-str)))\n"
+    "      (print (cat \"OK out=\" (str (len out-str)) \" min_ns=\" (str best) \" avg_ns=\" (str (fx/ tot n)) \" sha256=\" sha)) 0)\n"
+    "    (let* ((t0 (sys-time-ns))\n"
+    "           ((z1 z/ZCtx) (if use-dict\n"
+    "                          (z/decompress-prepared-range-into-zctx! zc zst 0 (len zst) pd 67108864 8388608)\n"
+    "                          (z/decompress-into-zctx! zc zst)))\n"
+    "           (dt (fx- (sys-time-ns) t0))\n"
+    "           (b1 (if (or (fx< best 0) (fx< dt best)) dt best)))\n"
+    "      (bench-zctx (fx+ i 1) n z1 zst use-dict pd b1 (fx+ tot dt)))))\n"
+    "(def- apply-i64 ((f (fn (i64) i64)) (x i64)) -> i64 (funcall f x))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((pkt (read-all-fd0 (strbuf-new 65536))))\n"
+    "    (if (fx< (len pkt) 16) (progn (print \"ERR short\") 1)\n"
+    "      (let* ((mode (apply-i64 (lambda ((v i64)) -> i64 v) (bytes-u32-at pkt 0))) (iters (bytes-u32-at pkt 4))\n"
+    "             (dlen (bytes-u32-at pkt 8)) (zlen (bytes-u32-at pkt 12))\n"
+    "             (dict (if (fx> dlen 0) (sub pkt 16 (fx+ 16 dlen)) \"\"))\n"
+    "             (zst (sub pkt (fx+ 16 dlen) (fx+ (fx+ 16 dlen) zlen)))\n"
+    "             (use-dict (fx> dlen 0))\n"
+    "             (pd-res (if use-dict (z/prepare-dict dict) (z/prepare-dict \"\"))))\n"
+    "        (match pd-res\n"
+    "          ((r/Err e) (print (cat \"ERR dict: \" e)) 1)\n"
+    "          ((r/Ok pd)\n"
+    "           (if (fx= mode 0)\n"
+    "             (match (if use-dict (z/decompress-prepared-dict zst pd 67108864 8388608) (z/decompress zst))\n"
+    "               ((r/Ok out) (progn (write-stdout out) 0))\n"
+    "               ((r/Err e) (print (cat \"ERR dec: \" e)) 2))\n"
+    "             (let* (((z0 z/ZCtx) (warmup-zctx 0 3 (z/make-zctx 0) zst use-dict pd))\n"
+    "                    (dlen0 (z/zctx-decoded-len z0)))\n"
+    "               (if (fx< dlen0 0) (progn (print (cat \"ERR zctx: \" (z/zctx-err z0))) 3)\n"
+    "                 (bench-zctx 0 iters z0 zst use-dict pd -1 0))))))))))\n"))
+
+;; Minimal ephemeral Node WASI runner written to `work/run_wasi.js` to invoke Wasm32 WASI binaries and report memory.
+(def- node-wasi-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const { WASI } = require('wasi');\n"
+    "const [,, wasmPath, inPath, outPath] = process.argv;\n"
+    "const inFd = fs.openSync(inPath, 'r');\n"
+    "const outFd = fs.openSync(outPath, 'w');\n"
+    "const wasi = new WASI({ version: 'preview1', args: ['zstd_worker.wasm'], env: {}, stdin: inFd, stdout: outFd });\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n"
+    "const inst = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: wasi.wasiImport });\n"
+    "wasi.start(inst);\n"
+    "fs.closeSync(inFd); fs.closeSync(outFd);\n"
+    "const bytes = inst.exports.memory.buffer.byteLength;\n"
+    "process.stderr.write('MEM_BYTES=' + bytes + '\\n');\n"))
+
+;;; ---------------------------------------------------------------------------
+;;; Pure-Alien Wasm32 Binary Inspector (reusing `lib/wasm_bin.aln`, zero JS)
+;;; ---------------------------------------------------------------------------
+
+;; Skip one LEB128 immediate (signed or unsigned) in `s[p..end)`, returning next offset or -1 on truncation.
+(def- wasm-skip-leb ((s str) (p i64) (end i64) (k i64)) -> i64
+  (cond
+    ((or (fx>= p end) (fx>= k 10)) -1)
+    ((fx= (fxand (byte s p) 128) 0) (fx+ p 1))
+    (t (wasm-skip-leb s (fx+ p 1) end (fx+ k 1)))))
+
+;; Skip `n` consecutive LEB128 immediates in `s[p..end)`, returning next offset or -1 on error.
+(def- wasm-skip-lebs ((s str) (p i64) (end i64) (n i64)) -> i64
+  (cond
+    ((fx< p 0) -1)
+    ((fx<= n 0) p)
+    (t (wasm-skip-lebs s (wasm-skip-leb s p end 0) end (fx- n 1)))))
+
+;; Count imported functions in Wasm import section `s[p..end)`.
+(def- wasm-count-fn-imps ((s str) (p i64) (end i64) (rem i64) (acc i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= p end))
+    acc
+    (bind ((_m str) (p1 i64)) (wb/rd-name s p end)
+      (if (fx< p1 0) -1
+        (bind ((_n str) (p2 i64)) (wb/rd-name s p1 end)
+          (if (or (fx< p2 0) (fx>= p2 end)) -1
+            (let ((kind (byte s p2)) (p3 (fx+ p2 1)))
+              (cond
+                ((fx= kind 0)
+                 (bind ((_ti i64) (p4 i64)) (wb/rd-u32 s p3 end)
+                   (wasm-count-fn-imps s p4 end (fx- rem 1) (fx+ acc 1))))
+                ((fx= kind 1)
+                 (bind ((_lo i64) (_hi i64) (p4 i64)) (wb/rd-tabletype-raw s p3 end)
+                   (wasm-count-fn-imps s p4 end (fx- rem 1) acc)))
+                ((fx= kind 2)
+                 (bind ((_lo i64) (_hi i64) (p4 i64)) (wb/rd-limits-raw s p3 end)
+                   (wasm-count-fn-imps s p4 end (fx- rem 1) acc)))
+                ((fx= kind 3)
+                 (bind ((_vt i64) (_mt bool) (p4 i64)) (wb/rd-globaltype s p3 end)
+                   (wasm-count-fn-imps s p4 end (fx- rem 1) acc)))
+                ((fx= kind 4)
+                 (bind ((_ti i64) (p4 i64)) (wb/rd-u32 s (fx+ p3 1) end)
+                   (wasm-count-fn-imps s p4 end (fx- rem 1) acc)))
+                (t -1)))))))))
+
+;; Parse Wasm custom `name` subsection 1 (function names) into `idx -> name` map.
+(def- wasm-parse-fn-names ((s str) (p i64) (end i64) (rem i64) (acc any)) -> any
+  (if (or (fx<= rem 0) (fx>= p end))
+    acc
+    (bind ((fi i64) (p1 i64)) (wb/rd-u32 s p end)
+      (if (fx< p1 0) acc
+        (bind ((nm str) (p2 i64)) (wb/rd-name s p1 end)
+          (if (fx< p2 0) acc (wasm-parse-fn-names s p2 end (fx- rem 1) (put acc fi nm))))))))
+
+;; Walk custom `name` subsections in `s[p..end)` and return `idx -> name` map.
+(def- wasm-parse-name-sec ((s str) (p i64) (end i64) (acc any)) -> any
+  (if (fx>= p end)
+    acc
+    (let ((sub (byte s p)))
+      (bind ((slen i64) (p1 i64)) (wb/rd-u32 s (fx+ p 1) end)
+        (if (or (fx< p1 0) (fx> (fx+ p1 slen) end))
+          acc
+          (let* ((se (fx+ p1 slen))
+                 (acc1 (if (fx= sub 1)
+                         (bind ((cnt i64) (p2 i64)) (wb/rd-u32 s p1 se)
+                           (if (fx< p2 0) acc (wasm-parse-fn-names s p2 se cnt acc)))
+                         acc)))
+            (wasm-parse-name-sec s se end acc1)))))))
+
+;; Collect code-section function body `(start . end)` pairs in reverse order.
+(def- wasm-parse-code-sec ((s str) (p i64) (end i64) (rem i64) (acc (list any))) -> (list any)
+  (if (or (fx<= rem 0) (fx>= p end))
+    (reverse acc)
+    (bind ((blen i64) (p1 i64)) (wb/rd-u32 s p end)
+      (if (or (fx< p1 0) (fx> (fx+ p1 blen) end))
+        (reverse acc)
+        (wasm-parse-code-sec s (fx+ p1 blen) end (fx- rem 1) (cons (cons p1 (fx+ p1 blen)) acc))))))
+
+;; Parse active funcref element segment indices in Wasm section 9 (`elem`) into `fn_idx -> t` map.
+(def- wasm-parse-elem-idxs ((s str) (p i64) (end i64) (rem i64) (acc any)) -> (vec any)
+  (if (or (fx<= rem 0) (fx>= p end))
+    (vec p acc)
+    (bind ((fi i64) (p1 i64)) (wb/rd-u32 s p end)
+      (if (fx< p1 0) (vec -1 acc) (wasm-parse-elem-idxs s p1 end (fx- rem 1) (put acc fi t))))))
+
+;; Walk active table-0 element segments (flags == 0) in Wasm section 9 (`elem`), returning `fn_idx -> t` map.
+(def- wasm-parse-elem-sec ((s str) (p i64) (end i64) (rem i64) (acc any)) -> any
+  (if (or (fx<= rem 0) (fx>= p end))
+    acc
+    (bind ((flags i64) (p1 i64)) (wb/rd-u32 s p end)
+      (if (or (fx< p1 0) (not (fx= flags 0)) (fx>= p1 end) (not (fx= (byte s p1) 65)))
+        acc
+        (let ((p2 (wasm-skip-leb s (fx+ p1 1) end 0)))
+          (if (or (fx< p2 0) (fx>= p2 end) (not (fx= (byte s p2) 11)))
+            acc
+            (bind ((cnt i64) (p3 i64)) (wb/rd-u32 s (fx+ p2 1) end)
+              (if (fx< p3 0)
+                acc
+                (let ((r (wasm-parse-elem-idxs s p3 end cnt acc)))
+                  (if (fx< (at r 0) 0) acc (wasm-parse-elem-sec s (at r 0) end (fx- rem 1) (at r 1))))))))))))
+
+;; Parse Wasm32 sections returning `(vec nimp bodies names-map elem-map)` or `nimp = -1` on error.
+(def- wasm-parse-secs ((s str) (p i64) (end i64) (nimp i64) (bodies (list any)) (names any) (elems any)) -> (vec any)
+  (if (fx>= p end)
+    (vec nimp bodies names elems)
+    (let ((sid (byte s p)))
+      (bind ((slen i64) (p1 i64)) (wb/rd-u32 s (fx+ p 1) end)
+        (if (or (fx< p1 0) (fx> (fx+ p1 slen) end))
+          (vec -1 bodies names elems)
+          (let ((se (fx+ p1 slen)))
+            (cond
+              ((fx= sid 2)
+               (bind ((cnt i64) (p2 i64)) (wb/rd-u32 s p1 se)
+                 (wasm-parse-secs s se end (wasm-count-fn-imps s p2 se cnt 0) bodies names elems)))
+              ((fx= sid 9)
+               (bind ((cnt i64) (p2 i64)) (wb/rd-u32 s p1 se)
+                 (wasm-parse-secs s se end nimp bodies names (if (fx< p2 0) elems (wasm-parse-elem-sec s p2 se cnt elems)))))
+              ((fx= sid 10)
+               (bind ((cnt i64) (p2 i64)) (wb/rd-u32 s p1 se)
+                 (wasm-parse-secs s se end nimp (wasm-parse-code-sec s p2 se cnt nil) names elems)))
+              ((fx= sid 0)
+               (bind ((cn str) (p2 i64)) (wb/rd-name s p1 se)
+                 (wasm-parse-secs s se end nimp bodies
+                   (if (and (fx>= p2 0) (equal cn "name")) (wasm-parse-name-sec s p2 se names) names) elems)))
+              (t (wasm-parse-secs s se end nimp bodies names elems)))))))))
+
+;; Skip local declarations at the start of a Wasm function body, returning first instruction offset or -1.
+(def- wasm-skip-locals ((s str) (p i64) (end i64) (rem i64)) -> i64
+  (cond
+    ((fx< p 0) -1)
+    ((fx<= rem 0) p)
+    (t (bind ((_cnt i64) (p1 i64)) (wb/rd-u32 s p end)
+         (if (or (fx< p1 0) (fx>= p1 end)) -1 (wasm-skip-locals s (fx+ p1 1) end (fx- rem 1)))))))
+
+;; Advance past a 0xFC prefixed instruction (saturating trunc 0..7 = 0 imms; bulk mem 8..11; table 12..17), fail-closed.
+(def- wasm-skip-fc ((s str) (p i64) (end i64)) -> i64
+  (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
+    (cond
+      ((fx< p1 0) -1)
+      ((fx<= sub 7) p1)
+      ((or (fx= sub 8) (fx= sub 10) (fx= sub 12) (fx= sub 14)) (wasm-skip-lebs s p1 end 2))
+      ((or (fx= sub 9) (fx= sub 11) (fx= sub 13) (fx= sub 15) (fx= sub 16) (fx= sub 17)) (wasm-skip-lebs s p1 end 1))
+      (t -1))))
+
+;; Advance past a 0xFD SIMD128 instruction matching `src/xa_obj_wasm.aln:xa-obj-wasm-pp-copy-simd`, fail-closed.
+(def- wasm-skip-fd ((s str) (p i64) (end i64)) -> i64
+  (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
+    (cond
+      ((fx< p1 0) -1)
+      ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) (wasm-skip-lebs s p1 end 2))
+      ((or (fx= sub 12) (fx= sub 13)) (if (fx<= (fx+ p1 16) end) (fx+ p1 16) -1))
+      ((and (fx>= sub 21) (fx<= sub 34)) (if (fx< p1 end) (fx+ p1 1) -1))
+      ((and (fx>= sub 84) (fx<= sub 91))
+       (let ((p2 (wasm-skip-lebs s p1 end 2))) (if (and (fx>= p2 0) (fx< p2 end)) (fx+ p2 1) -1)))
+      ((fx<= sub 255) p1)
+      (t -1))))
+
+;; Fail-closed Wasm32 instruction stream scanner counting direct/tail calls to `__wasm_chk4` and `quad4-x*`.
+(def- wasm-scan-body ((s str) (p i64) (end i64) (names any) (chk4 i64) (qx i64)) -> (vec any)
+  (if (fx>= p end)
+    (vec t chk4 qx "")
+    (let ((op (byte s p)) (p1 (fx+ p 1)))
+      (cond
+        ((or (fx= op 16) (fx= op 18))
+         (bind ((fi i64) (p2 i64)) (wb/rd-u32 s p1 end)
+           (if (fx< p2 0)
+             (vec nil chk4 qx "truncated call immediate")
+             (let ((nm0 (get names fi)))
+               (if (or (not (stringp nm0)) (fx= (len nm0) 0))
+                 (vec nil chk4 qx (cat "unnamed call target fn_idx=" (str fi)))
+                 (wasm-scan-body s p2 end names
+                   (if (equal nm0 "__wasm_chk4") (fx+ chk4 1) chk4)
+                   (if (fx>= (string-find nm0 "quad4-x" 0) 0) (fx+ qx 1) qx)))))))
+        ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 25) (fx= op 26) (fx= op 27)
+             (and (fx>= op 69) (fx<= op 196)) (fx= op 209))
+         (wasm-scan-body s p1 end names chk4 qx))
+        ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6) (and (fx>= op 7) (fx<= op 9))
+             (fx= op 12) (fx= op 13) (and (fx>= op 32) (fx<= op 38))
+             (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 210))
+         (let ((p2 (wasm-skip-leb s p1 end 0)))
+           (if (fx< p2 0) (vec nil chk4 qx "truncated 1-leb op") (wasm-scan-body s p2 end names chk4 qx))))
+        ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62)))
+         (let ((p2 (wasm-skip-lebs s p1 end 2)))
+           (if (fx< p2 0) (vec nil chk4 qx "truncated 2-leb op") (wasm-scan-body s p2 end names chk4 qx))))
+        ((fx= op 14)
+         (bind ((cnt i64) (p2 i64)) (wb/rd-u32 s p1 end)
+           (let ((p3 (if (fx< p2 0) -1 (wasm-skip-lebs s p2 end (fx+ cnt 1)))))
+             (if (fx< p3 0) (vec nil chk4 qx "truncated br_table") (wasm-scan-body s p3 end names chk4 qx)))))
+        ((fx= op 28)
+         (bind ((cnt i64) (p2 i64)) (wb/rd-u32 s p1 end)
+           (let ((p3 (if (and (fx>= p2 0) (fx<= (fx+ p2 cnt) end)) (fx+ p2 cnt) -1)))
+             (if (fx< p3 0) (vec nil chk4 qx "truncated typed select") (wasm-scan-body s p3 end names chk4 qx)))))
+        ((fx= op 67)
+         (if (fx<= (fx+ p1 4) end) (wasm-scan-body s (fx+ p1 4) end names chk4 qx) (vec nil chk4 qx "truncated f32.const")))
+        ((fx= op 68)
+         (if (fx<= (fx+ p1 8) end) (wasm-scan-body s (fx+ p1 8) end names chk4 qx) (vec nil chk4 qx "truncated f64.const")))
+        ((fx= op 208)
+         (if (fx< p1 end) (wasm-scan-body s (fx+ p1 1) end names chk4 qx) (vec nil chk4 qx "truncated ref.null")))
+        ((fx= op 252)
+         (let ((p2 (wasm-skip-fc s p1 end)))
+           (if (fx< p2 0) (vec nil chk4 qx "invalid 0xfc op") (wasm-scan-body s p2 end names chk4 qx))))
+        ((fx= op 253)
+         (let ((p2 (wasm-skip-fd s p1 end)))
+           (if (fx< p2 0) (vec nil chk4 qx "invalid 0xfd op") (wasm-scan-body s p2 end names chk4 qx))))
+        (t (vec nil chk4 qx (cat "unknown wasm opcode " (str op))))))))
+
+;; Map function names to `(start . end)` code body spans, counting unnamed non-thunk defined functions
+;; (only synthetic `<= 64 B` indirect-call closure arity thunks in `elem` table 0 may omit a name entry).
+(def- wasm-index-bodies ((bodies (list any)) (idx i64) (names any) (elems any) (acc any) (unnamed i64)) -> (vec any)
+  (if (null bodies)
+    (vec acc unnamed)
+    (let* ((b (car bodies))
+           (nm (get names idx))
+           (blen (fx- (cdr b) (car b)))
+           (is-thunk (and (not (null (get elems idx))) (fx<= blen 64))))
+      (cond
+        ((and (stringp nm) (fx> (len nm) 0))
+         (wasm-index-bodies (cdr bodies) (fx+ idx 1) names elems (put acc nm b) unnamed))
+        (is-thunk
+         (wasm-index-bodies (cdr bodies) (fx+ idx 1) names elems acc unnamed))
+        (t
+         (wasm-index-bodies (cdr bodies) (fx+ idx 1) names elems acc (fx+ unnamed 1)))))))
+
+;; Pure-Alien inspector verifying `quad4-batch__pwf` has 0 `__wasm_chk4` calls, 0 `quad4-x*` calls, and dead twins pruned
+;; (fail-closed: requires complete function-name coverage across every non-thunk defined function and every called target).
+(def- inspect-wasm-zstd ((wasm-bytes str)) -> (vec any)
+  (if (not (wb/wasm-envelope-valid? wasm-bytes nil))
+    (vec nil "invalid wasm envelope")
+    (let* ((ps (wasm-parse-secs wasm-bytes 8 (len wasm-bytes) 0 nil (map) (map)))
+           (nimp (at ps 0)) (bodies (at ps 1)) (names (at ps 2)) (elems (at ps 3))
+           (idx-r (wasm-index-bodies bodies nimp names elems (map) 0))
+           (by-nm (at idx-r 0)) (unnamed (at idx-r 1))
+           (qb (get by-nm "zstd_huff/quad4-batch__pwf"))
+           (dead-x2 (not (null (get by-nm "zstd_huff/quad4-x2-cnt-lp__pwf"))))
+           (dead-x1 (not (null (get by-nm "zstd_huff/quad4-x1-cnt__pwf")))))
+      (cond
+        ((or (fx< nimp 0) (null qb)) (vec nil "MISSING zstd_huff/quad4-batch__pwf"))
+        ((fx> unnamed 0) (vec nil (cat "incomplete wasm name section: unnamed_defined=" (str unnamed))))
+        (t
+         (let* ((bs (car qb)) (be (cdr qb)) (qb-len (fx- be bs)))
+           (bind ((nloc i64) (p0 i64)) (wb/rd-u32 wasm-bytes bs be)
+             (let* ((code-p (if (fx< p0 0) -1 (wasm-skip-locals wasm-bytes p0 be nloc)))
+                    (sc (if (fx< code-p 0) (vec nil -1 -1 "bad locals") (wasm-scan-body wasm-bytes code-p be names 0 0)))
+                    (ok-sc (at sc 0)) (chk4 (at sc 1)) (qx (at sc 2)) (err (at sc 3))
+                    (ok (and ok-sc (fx= chk4 0) (fx= qx 0) (fx>= qb-len 1500) (not dead-x2) (not dead-x1)))
+                    (det (cat "qb_bytes=" (str qb-len) " chk4=" (str chk4) " qx=" (str qx)
+                              " dead_x2=" (if dead-x2 "1" "0") " dead_x1=" (if dead-x1 "1" "0")
+                              (if (fx> (len err) 0) (cat " err=" err) ""))))
+               (vec ok det)))))))))
+
+;; Unit self-check proving `wasm-scan-body` handles `0xfc 0x00` (0-imm trunc_sat) before `call` AND fails closed on unnamed calls.
+(def- check-wasm-scanner-fc-sat () -> bool
+  ;; Body: f32.const 0.0 (0x43 0 0 0 0), i32.trunc_sat_f32_s (0xfc 0x00), call 0 (0x10 0x00), end (0x0b)
+  (let* ((body (strbuf-to-str
+                 (strbuf-push-byte!
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte!
+                               (strbuf-push-byte!
+                                 (strbuf-push-byte!
+                                   (strbuf-push-byte! (strbuf-new 10) 67) 0) 0) 0) 0) 252) 0) 16) 0) 11)))
+         (sc-ok (wasm-scan-body body 0 (len body) (put (map) 0 "__wasm_chk4") 0 0))
+         (sc-un (wasm-scan-body body 0 (len body) (map) 0 0)))
+    (and (at sc-ok 0) (fx= (at sc-ok 1) 1) (fx= (at sc-ok 2) 0) (not (at sc-un 0)))))
+
+;; Pack `[u32 mode][u32 iters][u32 dlen][u32 zlen][dict][zst]` into one binary string.
+(def- make-packet ((mode i64) (iters i64) (dict str) (zst str)) -> str
+  (strbuf-to-str
+    (strbuf-push-str!
+      (strbuf-push-str!
+        (strbuf-push-u32!
+          (strbuf-push-u32!
+            (strbuf-push-u32!
+              (strbuf-push-u32! (strbuf-new (fx+ 16 (fx+ (len dict) (len zst)))) mode)
+              iters)
+            (len dict))
+          (len zst))
+        dict)
+      zst)))
+
+;; Parse string value following `key=` inside `line`, or "" when missing.
+(def- parse-kv-str ((line str) (key str)) -> str
+  (let* ((pat (cat key "="))
+         (i (string-find line pat 0)))
+    (if (fx< i 0) ""
+      (let* ((s (fx+ i (len pat)))
+             (e0 (string-find line " " s))
+             (e1 (string-find line "\n" s))
+             (e (cond ((and (fx>= e0 0) (fx>= e1 0)) (if (fx< e0 e1) e0 e1))
+                      ((fx>= e0 0) e0) ((fx>= e1 0) e1) (t (len line)))))
+        (sub line s e)))))
+
+;; Parse integer value following `key=` inside `line`, or -1 when missing.
+(def- parse-kv-i64 ((line str) (key str)) -> i64
+  (let ((s (parse-kv-str line key)))
+    (if (fx= (len s) 0) -1 (let ((v (int s))) (if (numberp v) v -1)))))
+
+;; Compress one workload with `zstd` and verify `zstd -d` roundtrip; return `(vec name raw-path zst-path dict-path iters sha256)`.
+(def- build-workload ((zstd str) (work str) (name str) (raw str) (flags (list str)) (dict-path str) (iters i64)) -> (vec any) (!fs !fs-ro !exec)
+  (let* ((rp (cat work "/" name ".raw"))
+         (zp (cat work "/" name ".zst"))
+         (_ (write-file rp raw))
+         (c1 (append (list zstd "-q" "-f") (append flags (if (fx> (len dict-path) 0) (list "-D" dict-path rp "-o" zp) (list rp "-o" zp)))))
+         (r1 (sh/exec-cmd c1 ""))
+         (_ (if (fx= (at r1 0) 0) t (error (cat "zstd compress failed for " name ": " (at r1 2)))))
+         (c2 (if (fx> (len dict-path) 0) (list zstd "-d" "-c" "-D" dict-path zp) (list zstd "-d" "-c" zp)))
+         (r2 (sh/exec-cmd c2 ""))
+         (_ (if (and (fx= (at r2 0) 0) (equal (at r2 1) raw)) t (error (cat "zstd -d oracle failed for " name)))))
+    (vec name rp zp dict-path iters (crypto/sha256-hex raw))))
+
+;; Run one target across all workloads in an isolated subdir: byte-exact `mode=0` vs `zstd -d` AND timed `mode=1` ZCtx length + SHA-256.
+(def- verify-target-workloads ((label str) (kind str) (bin str) (node-bin str) (qemu-bin str) (wasi-js str) (work str)
+                               (wls (list (vec any))) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null wls)
+    fails
+    (let* ((w (car wls))
+           (name (at w 0)) (rp (at w 1)) (zp (at w 2)) (dp (at w 3)) (iters (at w 4)) (exp-sha (at w 5))
+           (raw (read-file rp)) (zst (read-file zp))
+           (dct (if (fx> (len dp) 0) (read-file dp) ""))
+           (sdir (cat work "/run_" label "_" name))
+           (_ (sh/mkdir-p sdir))
+           (p0 (make-packet 0 1 dct zst))
+           (eff-iters (if (equal kind "a64") (if (fx> iters 10) 10 iters) iters))
+           (p1 (make-packet 1 eff-iters dct zst))
+           (in0 (cat sdir "/in0.bin")) (out0 (cat sdir "/out0.bin"))
+           (in1 (cat sdir "/in1.bin")) (out1 (cat sdir "/out1.bin"))
+           (_ (write-file in0 p0)) (_ (write-file in1 p1))
+           (r0 (cond
+                 ((equal kind "wasm") (sh/exec-cmd (list node-bin "--no-warnings" wasi-js bin in0 out0) ""))
+                 ((equal kind "a64") (sh/exec-cmd (list qemu-bin bin) p0))
+                 (t (sh/exec-cmd (list bin) p0))))
+           (got0 (if (equal kind "wasm") (read-file out0) (at r0 1)))
+           (ok0 (and (fx= (at r0 0) 0) (equal got0 raw)))
+           (r1 (cond
+                 ((equal kind "wasm") (sh/exec-cmd (list node-bin "--no-warnings" wasi-js bin in1 out1) ""))
+                 ((equal kind "a64") (sh/exec-cmd (list qemu-bin bin) p1))
+                 (t (sh/exec-cmd (list bin) p1))))
+           (out1s (if (equal kind "wasm") (read-file out1) (at r1 1)))
+           (out-len (parse-kv-i64 out1s "out"))
+           (got-sha (parse-kv-str out1s "sha256"))
+           (min-ns (parse-kv-i64 out1s "min_ns"))
+           (mem-b (if (equal kind "wasm") (parse-kv-i64 (at r1 2) "MEM_BYTES") 0))
+           (mbs (if (fx> min-ns 0) (fx/ (fx* (len raw) 953) min-ns) 0))
+           (mem-ok (or (not (equal kind "wasm")) (and (fx> mem-b 0) (fx<= mem-b 33554432))))
+           (zctx-ok (and (fx= out-len (len raw)) (equal got-sha exp-sha)))
+           (ok (and ok0 (fx= (at r1 0) 0) zctx-ok (fx> min-ns 0) mem-ok))
+           (det (cat (str mbs) " MB/s" (if (equal kind "wasm") (cat ", mem=" (str (fx/ mem-b 1048576)) " MiB") "")))
+           (f1 (fx+ fails (report ok (cat label " " name)
+                            (if ok det (cat "rc0=" (str (at r0 0)) " rc1=" (str (at r1 0)) " len=" (str out-len) "/" (str (len raw)) " sha=" got-sha))))))
+      (verify-target-workloads label kind bin node-bin qemu-bin wasi-js work (cdr wls) f1))))
+
+;; True when `s` contains `tok` followed by end-of-line, whitespace, or a comment delimiter (not another hex/dec digit).
+(def- has-exact-tok? ((s str) (tok str) (pos i64)) -> bool
+  (let ((i (string-find s tok pos)))
+    (if (fx< i 0)
+      nil
+      (let ((e (fx+ i (len tok))))
+        (if (fx>= e (len s))
+          t
+          (let ((c (byte s e)))
+            (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 47) (fx= c 59))
+              t
+              (has-exact-tok? s tok (fx+ i 1)))))))))
+
+;; True when one AArch64 disassembly line represents `mov xRd, #-1` (`movn xRd, #0`) in either GNU or LLVM objdump format.
+(def- a64-line-is-mov-m1? ((ln str)) -> bool
+  (let ((has-mov (or (fx>= (string-find ln "mov\t" 0) 0) (fx>= (string-find ln "mov " 0) 0)))
+        (has-movn (or (fx>= (string-find ln "movn\t" 0) 0) (fx>= (string-find ln "movn " 0) 0))))
+    (or (and has-mov
+             (or (has-exact-tok? ln "#0xffffffffffffffff" 0)
+                 (has-exact-tok? ln "#-0x1" 0)
+                 (has-exact-tok? ln ", #-1" 0)))
+        (and has-movn
+             (fx< (string-find ln "lsl" 0) 0)
+             (or (has-exact-tok? ln ", #0x0" 0) (has-exact-tok? ln ", #0" 0))))))
+
+;; Count `mov xRd, #-1` (`movn xRd, #0`) instructions line-by-line across GNU and LLVM AArch64 objdump formats.
+(def- count-a64-mov-m1-lp ((asm str) (pos i64) (acc i64)) -> i64
+  (if (fx>= pos (len asm))
+    acc
+    (let* ((nl (string-find asm "\n" pos))
+           (end (if (fx< nl 0) (len asm) nl))
+           (ln (sub asm pos end))
+           (hit (if (a64-line-is-mov-m1? ln) 1 0)))
+      (count-a64-mov-m1-lp asm (fx+ end 1) (fx+ acc hit)))))
+
+;; Count `mov xRd, #-1` materializations in AArch64 disassembly (normalizes GNU `#0xffffffffffffffff` and LLVM `#-0x1`).
+(def- count-a64-mov-m1 ((asm str)) -> i64 (count-a64-mov-m1-lp asm 0 0))
+
+;; Unit self-check proving `count-a64-mov-m1` catches repeated `-1` materializations under both GNU and LLVM objdump output.
+(def- check-a64-mov-m1-parser () -> bool
+  (let* ((gnu1 "  1c4:\t92800011 \tmov\tx17, #0xffffffffffffffff    // #-1\n")
+         (llvm1 "  1c4: 92800011  \tmov\tx17, #-0x1\n")
+         (neg "  1c8:\t928001f1 \tmov\tx17, #-0x10\n  1cc:\t928001f1 \tmov\tx17, #-16\n")
+         (gnu5 (cat gnu1 (cat gnu1 (cat gnu1 (cat gnu1 gnu1)))))
+         (llvm5 (cat llvm1 (cat llvm1 (cat llvm1 (cat llvm1 llvm1))))))
+    (and (fx= (count-a64-mov-m1 gnu1) 1)
+         (fx= (count-a64-mov-m1 llvm1) 1)
+         (fx= (count-a64-mov-m1 gnu5) 5)
+         (fx= (count-a64-mov-m1 llvm5) 5)
+         (fx= (count-a64-mov-m1 neg) 0))))
+
+;; Verify AArch64 + x86-64 `alien-ir-verify` and AArch64 codegen parity on `quad4-batch__pwf` and `seq-u8-lit__pwf`.
+(def- check-a64-codegen ((root str) (work str) (worker-aln str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (cat work "/worker_a64_g.o"))
+         (br (sh/exec-cmd (list (cat root "/build/alien") "--lib-dir" (cat root "/lib")
+                                "--target" "aarch64-linux" "-O2" "-g" "--lib" "--out-obj" obj "--file" worker-aln) ""))
+         (f0 (report (fx= (at br 0) 0) "AArch64 -O2 -g worker object compile" (at br 2)))
+         (irv-a64 (sh/exec-cmd (list (cat root "/build/alien-ir-verify") "--arch" "aarch64"
+                                     "--lib-dir" (cat root "/lib") "--file" worker-aln) ""))
+         (f1a (fx+ f0 (report (fx= (at irv-a64 0) 0) "alien-ir-verify aarch64 (-O1/-O2 AIR+MIR) on Zstd worker" (at irv-a64 2))))
+         (irv-x64 (sh/exec-cmd (list (cat root "/build/alien-ir-verify") "--arch" "x86-64"
+                                     "--lib-dir" (cat root "/lib") "--file" worker-aln) ""))
+         (f1 (fx+ f1a (report (fx= (at irv-x64 0) 0) "alien-ir-verify x86-64 (-O1/-O2 AIR+MIR) on Zstd worker" (at irv-x64 2))))
+         (objdump-bin (find-a64-objdump)))
+    (cond
+      ((not (fx= f0 0)) f1)
+      ((null objdump-bin)
+       (progn (print "[SKIP] AArch64 codegen disassembly gates: no AArch64-capable objdump found") f1))
+      (t
+       (let* ((qr0 (sh/exec-cmd (list objdump-bin "-d" "--disassemble=zstd_huff/quad4-batch" obj) ""))
+              (qdis (if (fx= (at qr0 0) 0) (at qr0 1) ""))
+              (qtgt-i (string-find qdis "<toplevel.lambda" 0))
+              (qtgt-e (if (fx>= qtgt-i 0) (string-find qdis ">" qtgt-i) -1))
+              (qtgt (if (and (fx>= qtgt-i 0) (fx> qtgt-e qtgt-i)) (sub qdis (fx+ qtgt-i 1) qtgt-e) ""))
+              (qr1 (if (fx> (len qtgt) 0) (sh/exec-cmd (list objdump-bin "-d" (cat "--disassemble=" qtgt) obj) "") (vec 1 "" "")))
+              (qb-asm (if (fx= (at qr1 0) 0) (at qr1 1) ""))
+              (qb-add16 (count-sub qb-asm "add\tx16," 0 0))
+              (qb-hoist-ok (and (fx= (at qr0 0) 0) (fx= (at qr1 0) 0) (fx> (len qb-asm) 0) (fx<= qb-add16 14) (fx>= (string-find qb-asm "[x19," 0) 0)))
+              (f2 (fx+ f1 (report qb-hoist-ok "AArch64 quad4-batch__pwf callee-saved base hoisting"
+                                  (if qb-hoist-ok (cat "add_x16=" (str qb-add16))
+                                    (cat "add_x16=" (str qb-add16) " rc0=" (str (at qr0 0)) " rc1=" (str (at qr1 0)) " err=" (st/trim (at qr0 2)) " " (st/trim (at qr1 2)))))))
+              (sr0 (sh/exec-cmd (list objdump-bin "-d" "--disassemble=zstd_seq/seq-u8-lit" obj) ""))
+              (sdis (if (fx= (at sr0 0) 0) (at sr0 1) ""))
+              (stgt-i (string-find sdis "<toplevel.lambda" 0))
+              (stgt-e (if (fx>= stgt-i 0) (string-find sdis ">" stgt-i) -1))
+              (stgt (if (and (fx>= stgt-i 0) (fx> stgt-e stgt-i)) (sub sdis (fx+ stgt-i 1) stgt-e) ""))
+              (sr1 (if (fx> (len stgt) 0) (sh/exec-cmd (list objdump-bin "-d" (cat "--disassemble=" stgt) obj) "") (vec 1 "" "")))
+              (sl-asm (if (fx= (at sr1 0) 0) (at sr1 1) ""))
+              (sl-ldpq (count-sub sl-asm "ldp\tq" 0 0))
+              (sl-stpq (count-sub sl-asm "stp\tq" 0 0))
+              (sl-m1 (count-a64-mov-m1 sl-asm))
+              (sl-sxtw (count-sub sl-asm "sxtw\t" 0 0))
+              (sl-ok (and (fx= (at sr0 0) 0) (fx= (at sr1 0) 0) (fx>= sl-ldpq 4) (fx>= sl-stpq 2) (fx<= sl-m1 1) (fx= sl-sxtw 0))))
+         (fx+ f2 (report sl-ok "AArch64 seq-u8-lit__pwf NEON 32B ldp/stp q + bzhi CSE + 0 dead sxtw"
+                         (if sl-ok (cat "ldp_q=" (str sl-ldpq) " stp_q=" (str sl-stpq) " mov_-1=" (str sl-m1) " sxtw=" (str sl-sxtw))
+                           (cat "ldp_q=" (str sl-ldpq) " stp_q=" (str sl-stpq) " mov_-1=" (str sl-m1) " rc0=" (str (at sr0 0)) " rc1=" (str (at sr1 0)) " err=" (st/trim (at sr0 2)) " " (st/trim (at sr1 2)))))))))))
+
+;; Targeted compiler regressions: (1) dead `ptw-wrap` hoisting preservation, (2) AArch64 `stp-pre` & `xjtb_*` x16 liveness, (3) Wasm scanner.
+(def- check-w17b-regressions ((root str) (work str) (node-bin (? str)) (wasi-js str) (qemu-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rdir (cat work "/w17b_reg"))
+         (_ (sh/mkdir-p rdir))
+         (m-path (cat rdir "/m_ptw5.aln"))
+         (main-path (cat rdir "/m_ptw5_main.aln"))
+         (_ (write-file m-path
+              (cat "(module m_ptw5\n"
+                   "  (export run-ptw)\n"
+                   "  (def- inner ((v !i64-vec) (n i64) (i i64) (k i64)) -> !i64-vec\n"
+                   "    (if (fx>= i n) v\n"
+                   "      (let* ((a (i64-vec-ref v i)) (step (fx+ 1 (fxand a 1)))\n"
+                   "             (val1 (fx+ (fx* n n) a)) ((v1 !i64-vec) (i64-vec-set v i val1)))\n"
+                   "        (inner v1 n (fx+ i step) k))))\n"
+                   "  (def- outer ((v !i64-vec) (n i64) (k i64)) -> !i64-vec\n"
+                   "    (if (fx> k 0) (inner v n 0 k) v))\n"
+                   "  (def run-ptw ((v !i64-vec) (n i64) (k i64)) -> !i64-vec (outer v n k)))\n")))
+         (_ (write-file main-path
+              (cat "(import m_ptw5 :as m)\n"
+                   "(def- p1 ((x i64)) -> i64 (fx+ x 1))\n"
+                   "(def- p2 ((x i64)) -> i64 (fx+ x 2))\n"
+                   "(def- p3 ((x i64)) -> i64 (fx+ x 3))\n"
+                   "(def- p4 ((x i64)) -> i64 (fx+ x 4))\n"
+                   "(def- p5 ((x i64)) -> i64 (fx+ x 5))\n"
+                   "(def- p6 ((x i64)) -> i64 (fx+ x 6))\n"
+                   "(def main () -> i64\n"
+                   "  (let* ((n (p1 (p2 (p3 10)))) (k (p4 (p5 (p6 7))))\n"
+                   "         ((v !i64-vec) (i64-vec-make n 1)) ((v2 !i64-vec) (m/run-ptw v n k)))\n"
+                   "    (i64-vec-ref v2 0)))\n"
+                   "(def xa-cli-main () -> i64 !io (progn (print (str (main))) 0))\n")))
+         (alien (cat root "/build/alien"))
+         (x64-elf (cat rdir "/m_ptw5_x64"))
+         (a64-elf (cat rdir "/m_ptw5_a64"))
+         (w32-obj (cat rdir "/m_ptw5.wasm"))
+         (win (cat rdir "/empty.bin"))
+         (wout (cat rdir "/w32_out.txt"))
+         (_ (write-file win ""))
+         (cx (sh/exec-cmd (list alien "--lib-dir" rdir "-O2" "--file" main-path "--out-elf" x64-elf) ""))
+         (ca (sh/exec-cmd (list alien "--lib-dir" rdir "-O2" "--target" "aarch64-linux" "--file" main-path "--out-elf" a64-elf) ""))
+         (cw (sh/exec-cmd (list alien "--lib-dir" rdir "-O2" "--target" "wasm32-wasi" "--file" main-path "--out-obj" w32-obj) ""))
+         (c-ok (and (fx= (at cx 0) 0) (fx= (at ca 0) 0) (fx= (at cw 0) 0)))
+         (f0a (report c-ok "Wave 17B regression: ptw_sb hoisted-SSA compile (m_ptw5 x64/a64/wasm32 -O2)"
+                      (if c-ok "compiled" (cat "cx=" (str (at cx 0)) " ca=" (str (at ca 0)) " cw=" (str (at cw 0))))))
+         (rx (if (fx= (at cx 0) 0) (sh/exec-cmd (list x64-elf "--call" "main") "") (vec 1 "" (at cx 2))))
+         (rx-out (st/trim (at rx 1)))
+         (f0b (fx+ f0a (report (and (fx= (at rx 0) 0) (equal rx-out "257"))
+                               "Wave 17B regression: m_ptw5 x86-64 runtime" (cat "out=" rx-out))))
+         (f0c (cond
+                ((not (fx= (at ca 0) 0)) (fx+ f0b (report nil "Wave 17B regression: m_ptw5 aarch64 runtime" "compile failed")))
+                ((null qemu-bin) (progn (print "[SKIP] Wave 17B regression: m_ptw5 aarch64 runtime (qemu-aarch64 not found)") f0b))
+                (t (let* ((ra (sh/exec-cmd (list qemu-bin a64-elf "--call" "main") "")) (ra-out (st/trim (at ra 1))))
+                     (fx+ f0b (report (and (fx= (at ra 0) 0) (equal ra-out "257"))
+                                      "Wave 17B regression: m_ptw5 aarch64 runtime" (cat "out=" ra-out)))))))
+         (f0 (cond
+               ((not (fx= (at cw 0) 0)) (fx+ f0c (report nil "Wave 17B regression: m_ptw5 wasm32 runtime" "compile failed")))
+               ((null node-bin) (progn (print "[SKIP] Wave 17B regression: m_ptw5 wasm32 runtime (node not found)") f0c))
+               (t (let* ((rw (sh/exec-cmd (list node-bin "--no-warnings" wasi-js w32-obj win wout) ""))
+                         (rw-out (if (fx= (at rw 0) 0) (st/trim (read-file wout)) "")))
+                    (fx+ f0c (report (and (fx= (at rw 0) 0) (equal rw-out "257"))
+                                     "Wave 17B regression: m_ptw5 wasm32 runtime" (cat "out=" rw-out)))))))
+         (mir-stp "(((lbl \"f\") (mov-rr 16 0) (ldur-q 0 16 1) (ldur-q 1 16 17) (ldur-q 2 16 33) (ldur-q 3 16 49) (stp-pre 16 19 31 -2) (ldp-post 0 19 31 2) (ret)) nil -128)")
+         (rp-stp (sh/exec-cmd (list (cat root "/build/alien-compiler") "--call" "xa-be-a64-pp-re-pair" "--args" mir-stp) ""))
+         (stp-ok (and (fx= (at rp-stp 0) 0) (fx< (string-find (at rp-stp 1) "add-i 16 16 1" 0) 0) (fx>= (string-find (at rp-stp 1) "ldur-q 0 16 1" 0) 0)))
+         (f1 (fx+ f0 (report stp-ok "Wave 17B regression: AArch64 stp-pre x16 live preserves base in xa-be-a64-pp-re-pair"
+                             (if stp-ok "no-clobber" (at rp-stp 1)))))
+         (mir-br "(((lbl \"f\") (mov-rr 16 0) (ldur-q 0 16 1) (ldur-q 1 16 17) (ldur-q 2 16 33) (ldur-q 3 16 49) (b \"xjtb_demo\") (lbl \"xjtb_demo\") (mov-rr 0 16) (ret)) nil -128)")
+         (rp-br (sh/exec-cmd (list (cat root "/build/alien-compiler") "--call" "xa-be-a64-pp-re-pair" "--args" mir-br) ""))
+         (br-ok (and (fx= (at rp-br 0) 0) (fx< (string-find (at rp-br 1) "add-i 16 16 1" 0) 0) (fx>= (string-find (at rp-br 1) "ldur-q 0 16 1" 0) 0)))
+         (f2 (fx+ f1 (report br-ok "Wave 17B regression: AArch64 xjtb_* branch x16 live preserves base in xa-be-a64-pp-re-pair"
+                             (if br-ok "no-clobber" (at rp-br 1)))))
+         (f3 (fx+ f2 (report (check-a64-mov-m1-parser) "Wave 17B regression: AArch64 mov_-1 parser catches repeated GNU and LLVM materializations" ""))))
+    (fx+ f3 (report (check-wasm-scanner-fc-sat) "Wave 17B regression: Pure-Alien Wasm scanner 0xfc trunc_sat 0-imm & fail-closed unnamed call" ""))))
+
+;; Run full parity suite inside `work`, returning failure count (caller always removes `work`).
+(def- run-suite ((root str) (work str) (zstd-bin str) (node-bin (? str)) (qemu-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((worker-aln (cat work "/zstd_worker.aln"))
+         (wasi-js (cat work "/run_wasi.js"))
+         (_ (write-file worker-aln (worker-source)))
+         (_ (write-file wasi-js (node-wasi-js)))
+         (src-raw (cat (read-file (cat root "/lib/zstd.aln"))
+                       (cat (read-file (cat root "/lib/zstd_huff.aln"))
+                            (read-file (cat root "/lib/zstd_fse.aln")))))
+         (json-raw (mk-json-lp 0 1200 (strbuf-new 163840)))
+         (huff-raw (mk-huff-lp 0 131072 19088743 "eeeeeeeettttttaaaaaaooooooiiiiiinnnnnnssssssrrrrrrhhhhhhddddllccuumwfgypbvkjxqz0123456789\n " 91 (strbuf-new 131072)))
+         (match-raw (mk-match-lp 0 1024 "ALPHA_BETA_GAMMA_DELTA_EPSILON_ZETA_ETA_THETA_0123456789abcdef_" (strbuf-new 131072)))
+         (i64-raw (mk-i64-lp 0 16384 1700000000000 (strbuf-new 131072)))
+         (sdir (cat work "/dict_samples"))
+         (_ (sh/mkdir-p sdir))
+         (samps (write-dict-samples sdir json-raw 0 32 nil))
+         (dict-path (cat work "/dict.bin"))
+         (dr (sh/exec-cmd (append (list zstd-bin "-q" "-f" "--train" "--maxdict=8192" "-o" dict-path) samps) "")))
+    (if (not (fx= (at dr 0) 0))
+      (report nil "zstd --train dict" (at dr 2))
+      (let* ((wls (list
+                    (build-workload zstd-bin work "source_l3" src-raw (list "-3" "--no-check") "" 10)
+                    (build-workload zstd-bin work "source_l3_chk" src-raw (list "-3" "--check") "" 10)
+                    (build-workload zstd-bin work "source_l9" src-raw (list "-9" "--no-check") "" 10)
+                    (build-workload zstd-bin work "json_l3" json-raw (list "-3" "--no-check") "" 10)
+                    (build-workload zstd-bin work "huff_heavy_l1" huff-raw (list "-1" "--no-check") "" 10)
+                    (build-workload zstd-bin work "match_heavy_l3" match-raw (list "-3" "--no-check") "" 10)
+                    (build-workload zstd-bin work "int64_col_l3" i64-raw (list "-3" "--no-check") "" 10)
+                    (build-workload zstd-bin work "dict_4k" (sub json-raw 65536 69632) (list "-3" "--no-check") dict-path 80)))
+             (alien (cat root "/build/alien"))
+             (ldir (cat root "/lib"))
+             (w-simd (cat work "/w_simd.wasm"))
+             (w-simd-g (cat work "/w_simd_g.wasm"))
+             (w-nosimd (cat work "/w_nosimd.wasm"))
+             (w-os (cat work "/w_os.wasm"))
+             (w-compact (cat work "/w_compact.wasm"))
+             (b-a64 (cat work "/w_a64"))
+             (b-x64 (cat work "/w_x64"))
+             (c1 (sh/exec-cmd (list alien "--lib-dir" ldir "--target" "wasm32-wasi" "-O2" "--file" worker-aln "--out-obj" w-simd) ""))
+             (c1g (sh/exec-cmd (list alien "--lib-dir" ldir "--target" "wasm32-wasi" "-O2" "-g" "--file" worker-aln "--out-obj" w-simd-g) ""))
+             (c2 (sh/exec-cmd (list alien "--lib-dir" ldir "--target" "wasm32-wasi" "--wasm-no-simd" "-O2" "--file" worker-aln "--out-obj" w-nosimd) ""))
+             (c3 (sh/exec-cmd (list alien "--lib-dir" ldir "--target" "wasm32-wasi" "-Os" "--file" worker-aln "--out-obj" w-os) ""))
+             (c3c (sh/exec-cmd (list alien "--lib-dir" ldir "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--file" worker-aln "--out-obj" w-compact) ""))
+             (c4 (sh/exec-cmd (list alien "--lib-dir" ldir "--target" "aarch64-linux" "-O2" "--file" worker-aln "--bin" b-a64) ""))
+             (c5 (sh/exec-cmd (list alien "--lib-dir" ldir "--target" "x86-64-linux" "-O2" "--file" worker-aln "--bin" b-x64) ""))
+             (wc-sz (if (fx= (at c3c 0) 0) (len (read-file w-compact)) 0))
+             (f0 (fx+ (report (fx= (at c1 0) 0) "compile wasm32-wasi -O2 SIMD128" (if (fx= (at c1 0) 0) (cat (str (len (read-file w-simd))) " B") (at c1 2)))
+                      (fx+ (report (fx= (at c1g 0) 0) "compile wasm32-wasi -O2 -g SIMD128" (at c1g 2))
+                           (fx+ (report (fx= (at c2 0) 0) "compile wasm32-wasi -O2 --wasm-no-simd" (if (fx= (at c2 0) 0) (cat (str (len (read-file w-nosimd))) " B") (at c2 2)))
+                                (fx+ (report (fx= (at c3 0) 0) "compile wasm32-wasi -Os" (if (fx= (at c3 0) 0) (cat (str (len (read-file w-os))) " B") (at c3 2)))
+                                     (fx+ (report (and (fx= (at c3c 0) 0) (fx> wc-sz 0) (fx<= wc-sz 200000)) "compile wasm32-wasi -O2 --wasm-compact (<= 200 KB)" (if (fx= (at c3c 0) 0) (cat (str wc-sz) " B") (at c3c 2)))
+                                          (fx+ (report (fx= (at c4 0) 0) "compile aarch64-linux -O2" (if (fx= (at c4 0) 0) (cat (str (len (read-file b-a64))) " B") (at c4 2)))
+                                               (report (fx= (at c5 0) 0) "compile x86-64-linux -O2" (if (fx= (at c5 0) 0) (cat (str (len (read-file b-x64))) " B") (at c5 2))))))))))
+             (insp (if (fx= (at c1g 0) 0) (inspect-wasm-zstd (read-file w-simd-g)) (vec nil "w_simd_g compile failed")))
+             (f0b (fx+ f0 (report (at insp 0) "Wasm32 -O2 quad4-batch__pwf 0-chk4 inline + dead twin pruning (Pure-Alien)" (at insp 1))))
+             (f1 (if (null node-bin)
+                   (progn (print "[SKIP] node not found: skipping Wasm32 WASI execution") f0b)
+                   (->> f0b
+                     (verify-target-workloads "wasm32-simd-O2" "wasm" w-simd node-bin "" wasi-js work wls)
+                     (verify-target-workloads "wasm32-nosimd-O2" "wasm" w-nosimd node-bin "" wasi-js work wls)
+                     (verify-target-workloads "wasm32-Os" "wasm" w-os node-bin "" wasi-js work wls)
+                     (verify-target-workloads "wasm32-compact-O2" "wasm" w-compact node-bin "" wasi-js work (list (car wls))))))
+             (f2 (if (null qemu-bin)
+                   (progn (print "[SKIP] qemu-aarch64 not found: skipping AArch64 execution") f1)
+                   (verify-target-workloads "aarch64-qemu-O2" "a64" b-a64 "" qemu-bin "" work wls f1)))
+             (f3 (verify-target-workloads "x86-64-O2" "x64" b-x64 "" "" "" work wls f2))
+             (f4 (fx+ f3 (check-a64-codegen root work worker-aln))))
+        (fx+ f4 (check-w17b-regressions root work node-bin wasi-js qemu-bin))))))
+
+;; Main entry point running the cross-target Zstd differential, throughput, memory, and codegen parity suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/abs-path script)))))
+         (zstd-bin (find-cmd "zstd"))
+         (node-bin (find-cmd "node"))
+         (qemu-bin (find-cmd "qemu-aarch64")))
+    (if (null zstd-bin)
+      (progn (print "[SKIP] zstd_wasm_a64_parity_test: zstd CLI not found") 0)
+      (let ((fails (sh/with-temp-dir "alien-zstd-parity"
+                     (lambda ((work str)) -> i64
+                       (run-suite root work zstd-bin node-bin qemu-bin)))))
+        (if (fx= fails 0)
+          (progn (print "ALL_TESTS_PASSED zstd_wasm_a64_parity") 0)
+          (progn (print (cat "FAIL zstd_wasm_a64_parity (" (str fails) " failed)")) 1))))))

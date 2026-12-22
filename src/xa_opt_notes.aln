@@ -435,9 +435,10 @@
          (lr (xa-obj-lower-cmod-par cmod0 top-fn)) (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (hmod2 (if (xa-obj-wasm-compact-p td)
-                  (let ((hm (if (eq o2-real t)
-                              (xa-obj-wasm-compact-o2-mod-cap hmod1 (if (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))) 64000 2500))
-                              (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))))
+                  (let* ((hm0 (if (eq o2-real t)
+                                (xa-obj-wasm-compact-o2-mod-cap hmod1 (if (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))) 64000 2500))
+                                (xa-obj-add-fn-attr-mod hmod1 "wasm-compact")))
+                         (hm (xa-obj-add-fn-attr-mod hm0 "wasm-compact-mod")))
                     (xa-air-mk-mod (xa-air-mod-name hm) (xa-air-mod-data hm) (xa-air-mod-funcs hm) (cons "wasm-compact" (xa-air-mod-attrs hm))))
                   hmod1))
          (hmod2b (cond ((xa-tgt-wasm-p td) (xa-obj-add-fn-attr-mod (if (xa-wr-td-reloc-p td) (xa-wr-hmod-unbox-ext-f64 hmod2) hmod2) "tgt-wasm")) ((xa-tgt-a64-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-a64")) (t hmod2)))
@@ -785,13 +786,14 @@
          (f2 (nth 0 r2)) (gw3 (nth 2 r2))
          (u2 (if (eq f2 f1u) (cons f2 gw3) (xa-air-twin-r3-unroll-list f2 f2 f1u ptw-m gw3 nil nil)))
          (f2u (car u2)) (gw4 (cdr u2))
-         (out (if (eq f2u fns) f2u (xa-air-ptw-prune-dead-callees f2u mod-data cw-ctx))))
+         (f2s (if (eq f2u fns) f2u (xa-air-ptw-strip-dead-wraps f2u mod-data cw-ctx)))
+         (out (if (or (eq f2s fns) (eq cw-ctx 'subset)) f2s (xa-air-ptw-prune-dead-callees f2s mod-data cw-ctx))))
     (list out (nth 1 r2) gw4)))
 ;; Monotone-budgeted `xa-air-opt-r3-inl-pwf-fns` with optional `cw-ctx` (discards output `gw-m`).
 (def xa-air-opt-r3-inl-pwf-fns-cw-on (fns cw-ctx mod-data on-p)
   (let ((r (xa-air-opt-r3-inl-pwf-fns-gw-on fns cw-ctx mod-data (map) on-p))) (xa-on-ret (nth 0 r) (nth 1 r) on-p)))
-;; Single implementation of `xa-air-opt-r3-inl-pwf-fns` without closed-world context.
-(def xa-air-opt-r3-inl-pwf-fns-on (fns on-p) (xa-air-opt-r3-inl-pwf-fns-cw-on fns nil nil on-p))
+;; Single implementation of `xa-air-opt-r3-inl-pwf-fns` on a function subset (`cw-ctx = 'subset`, skips whole-module strip/prune).
+(def xa-air-opt-r3-inl-pwf-fns-on (fns on-p) (xa-air-opt-r3-inl-pwf-fns-cw-on fns 'subset nil on-p))
 ;; Single implementation of `xa-air-opt-r2-post-mod-data` threading optional `cw-ctx` and shared R3->R16 `gw-m`.
 (def xa-air-opt-r2-post-mod-data-cw-on (fns mod-data cw-ctx on-p) (cond ((not (xa-air-opt-par-any-loop-opt-p fns)) (xa-on-ret fns nil on-p))
     ((not (xa-air-any-o2-non-size-p fns)) (cond ((not (xa-air-r2-any-os-elig-p fns)) (xa-on-ret fns nil on-p))
