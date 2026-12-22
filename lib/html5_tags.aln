@@ -1,7 +1,7 @@
 ;;; HTML element name table: interned tag ids, ASCII case-insensitive slice lookup, names, parser categories and the
 ;;; SVG/MathML case adjustments the HTML serializer applies to foreign elements and attributes.
 (module html5_tags
-  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-id-i64 html-tag-name html-tag-props html-tag-props-i64 html-svg-tag-case html-foreign-attr-case html-fast-cat-table html-close-len-table html-close-words-table html-close-u64-table html-close-u64-slash html-close-mask-tid html-close-mask-tid7 html-tag-fast-ht html-fp-start-plan html-fp-end-plan)
+  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-id-i64 html-tag-name html-tag-name-eq-at? html-tag-props html-tag-props-i64 html-svg-tag-case html-foreign-attr-case html-fast-cat-table html-close-len-table html-close-words-table html-close-u64-table html-close-u64-slash html-close-mask-tid html-close-mask-tid7 html-tag-fast-ht html-fp-start-plan html-fp-end-plan)
 
   ;; Lists every element name the tree builder, serializer, sanitizer or selector engine names directly; ids are the
   ;; 1-based positions in this list and 0 means an unknown (interned) name.
@@ -145,6 +145,18 @@
       (if (or (fx<= i 0) (fx>= i (tag-count))) ""
         (let* ((tb (tag-pack-table)) (o (bytes-u16-at tb (fxshl i 1))))
           (sub tb (fx+ o 2) (fx+ (fx+ o 2) (byte tb o)))))))
+
+  ;; Exact zero-alloc lowercase byte compare of s[off..off+ln) against tb[t0..t0+ln).
+  (def- tag-eq-exact? ((s str) (off i64) (tb str) (t0 i64) (k i64) (ln i64)) -> bool
+    (or (fx>= k ln)
+        (and (fx= (byte s (fx+ off k)) (byte tb (fx+ t0 k)))
+             (tag-eq-exact? s off tb t0 (fx+ k 1) ln))))
+
+  ;; True when s[off..off+len(name)] matches known tag id's lowercase name without allocating a substring.
+  (def html-tag-name-eq-at? ((s str) (off i64) (id i64)) -> bool
+    (if (or (fx<= id 0) (fx>= id (tag-count))) nil
+      (let* ((tb (tag-pack-table)) (o (bytes-u16-at tb (fxshl id 1))) (ln (byte tb o)))
+        (and (fx>= off 0) (fx<= (fx+ off ln) (len s)) (tag-eq-exact? s off tb (fx+ o 2) 0 ln)))))
 
   ;; Lowercases one ASCII byte.
   (def- lc ((b i64)) -> i64
