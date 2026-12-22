@@ -77,21 +77,21 @@
   (def- hb-coded ((c i64-vec) (l i64) (acc i64)) -> i64
     (if (fx> l 15) acc (hb-coded c (fx+ l 1) (fx+ acc (i64-vec-ref c l)))))
 
-  ;; Stores per-length counts into tab[base+1..base+15].
+  ;; @opt-hot Stores per-length counts into tab[base+1..base+15].
   (def- hb-put-counts ((tab !i64-vec) (c i64-vec) (base i64) (l i64)) -> !i64-vec
-    (if (fx> l 15) tab (hb-put-counts (i64-vec-set tab (fx+ base l) (i64-vec-ref c l)) c base (fx+ l 1))))
+    (if (fx> l 15) tab (hb-put-counts (i64-vec-set tab (fx+ base l) (fx+ (i64-vec-ref c l) 0)) c base (fx+ l 1))))
 
   ;; Computes per-length starting offsets in O(15) for single-pass O(N) canonical symbol bucket sort.
   (def- hb-sort-offs ((c i64-vec) (l i64) (acc i64) (offs !i64-vec)) -> !i64-vec
     (if (fx> l 15) offs (hb-sort-offs c (fx+ l 1) (fx+ acc (i64-vec-ref c l)) (i64-vec-set offs l acc))))
 
-  ;; Single-pass O(N) scatter of coded symbols into tab[sbase + offs[len]++] preserving ascending symbol order.
+  ;; @opt-hot Single-pass O(N) scatter of coded symbols into tab[sbase + offs[len]++] preserving ascending symbol order.
   (def- hb-sort-scan ((lens i64-vec) (off i64) (s i64) (n i64) (offs !i64-vec) (tab !i64-vec) (sbase i64)) -> !i64-vec
     (if (fx>= s n) tab
       (let ((l (i64-vec-ref lens (fx+ off s))))
         (if (fx= l 0) (hb-sort-scan lens off (fx+ s 1) n offs tab sbase)
-          (let ((j (i64-vec-ref offs l)))
-            (hb-sort-scan lens off (fx+ s 1) n (i64-vec-set offs l (fx+ j 1)) (i64-vec-set tab (fx+ sbase j) s) sbase))))))
+          (let* ((j (i64-vec-ref offs l)) (j1 (fx+ j 1)))
+            (hb-sort-scan lens off (fx+ s 1) n (i64-vec-set offs l j1) (i64-vec-set tab (fx+ sbase j) s) sbase))))))
 
   ;; Fills fast lookup slots k, k+step, ... < f with packed entry e.
   (def- hb-fill ((tab !i64-vec) (k i64) (step i64) (f i64) (e i64)) -> !i64-vec
@@ -112,15 +112,16 @@
            (r (HErr m)))
       (if (fx< (len m) 0) (hb-err kind) r)))
 
-  ;; Builds a canonical DEFLATE Huffman decode table with 2^fb fast entries.
+  ;; @opt-hot Builds a canonical DEFLATE Huffman decode table with 2^fb fast entries.
   (def- hb-build ((lens i64-vec) (off i64) (n i64) (fb i64) (kind i64)) -> HTab
     (let* ((c (hb-count lens off 0 n (i64-vec-make 16 0))) (left (hb-left c 1 1)) (mx (hb-maxlen c 15)))
       (if (or (fx< left 0) (and (fx> left 0) (or (fx= kind 2) (fx> mx 1))))
         (hb-err kind)
         (let* ((f (fxshl 1 fb))
-               ((t0 !i64-vec) (hb-put-counts (i64-vec-make (fx+ (fx+ f 16) n) 0) c f 1))
-               ((t1 !i64-vec) (hb-sort-scan lens off 0 n (hb-sort-offs c 1 0 (i64-vec-make 16 0)) t0 (fx+ f 16))))
-          (HOk (hb-fast lens off f t1 (fx+ f 16) 0 (hb-coded c 1 0) 0 0))))))
+               (sbase (fx+ f 16))
+               ((t0 !i64-vec) (hb-put-counts (i64-vec-make (fx+ sbase n) 0) c f 1))
+               ((t1 !i64-vec) (hb-sort-scan lens off 0 n (hb-sort-offs c 1 0 (i64-vec-make 16 0)) t0 sbase)))
+          (HOk (hb-fast lens off f t1 sbase 0 (hb-coded c 1 0) 0 0))))))
 
   ;; Bit-serial canonical Huffman fallback for codes longer than the fast table width.
   (def- hd-slow ((tab i64-vec) (cbase i64) (bb i64) (l i64) (code i64) (first i64) (index i64)) -> i64
@@ -165,13 +166,13 @@
     (let ((ns (cctx-ns cx)))
       (if (or (fx> bc 28) (fx>= si ns)) (values si pos bb bc)
         (let* ((e (i64-vec-ref (cctx-ends cx) si)) (avail (fx- e pos)))
-          (cond
-            ((fx>= avail 4) (values si (fx+ pos 4) (fxor bb (fxshl (bytes-u32-at src pos) bc)) (fx+ bc 32)))
-            ((fx> avail 0)
-             (let* ((nsi (fx+ si 1)) (npos (if (fx< nsi ns) (i64-vec-ref (cctx-starts cx) nsi) e)))
-               (refill-s src cx nsi npos (fxor bb (fxshl (load-le src pos avail) bc)) (fx+ bc (fxshl avail 3)))))
-            (t (let* ((nsi (fx+ si 1)) (npos (if (fx< nsi ns) (i64-vec-ref (cctx-starts cx) nsi) e)))
-                 (refill-s src cx nsi npos bb bc))))))))
+          (if (fx>= avail 4)
+            (values si (fx+ pos 4) (fxor bb (fxshl (bytes-u32-at src pos) bc)) (fx+ bc 32))
+            (let* ((nsi (fx+ si 1))
+                   (npos (if (fx< nsi ns) (fx+ (i64-vec-ref (cctx-starts cx) nsi) 0) e))
+                   (bb1 (if (fx> avail 0) (fxor bb (fxshl (load-le src pos avail) bc)) bb))
+                   (bc1 (if (fx> avail 0) (fx+ bc (fxshl avail 3)) bc)))
+              (refill-s src cx nsi npos bb1 bc1)))))))
 
   ;; Copies the first k bytes of src into a fresh k-byte affine u8-vec using native u8-vec-copy.
   (def- copy-u8-prefix ((dst !u8-vec) (src u8-vec) (i i64) (k i64)) -> !u8-vec
@@ -272,7 +273,7 @@
           (if (or (fx> nlen 286) (fx> ndist 30)) (infc-dyn-err "deflate: too many length or distance codes")
             (infc-cl src cx s1 p1 (fxshr b1 14) (fx- c1 14) nlen ndist ncl 0 (i64-vec-make 19 0)))))))
 
-  ;; Reads 3-bit code-length code lengths for chunked multi-slice inflate.
+  ;; @opt-hot Reads 3-bit code-length code lengths for chunked multi-slice inflate.
   (def- infc-cl ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64)
                  (nlen i64) (ndist i64) (ncl i64) (i i64) (cl !i64-vec)) -> InfCDyn
     (if (fx>= i ncl)
@@ -284,7 +285,7 @@
           (infc-cl src cx s1 p1 (fxshr b1 3) (fx- c1 3) nlen ndist ncl (fx+ i 1)
                    (i64-vec-set cl (vec-ref (cl-order) i) (fxand b1 7)))))))
 
-  ;; Decodes run-length coded literal/length and distance code lengths for chunked multi-slice inflate.
+  ;; @opt-hot Decodes run-length coded literal/length and distance code lengths for chunked multi-slice inflate.
   (def- infc-lens ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64)
                    (nlen i64) (ndist i64) (ct i64-vec) (lens !i64-vec) (i i64)) -> InfCDyn
     (if (fx>= i (fx+ nlen ndist)) (infc-tables si pos bb bc nlen ndist lens)
@@ -401,10 +402,11 @@
       (cond
         ((fx= mode 3)
          (if (fx> po (i64-vec-ref st 6)) (zstr-ret z st si pos bb bc pg olen po 3)
-           (let* ((ad0 (i64-vec-ref st 12)) (ad (if (fx> po 0) (adler32-update-u8 ad0 (freeze-u8 pg) po) ad0)))
+           (let* ((ad0 (i64-vec-ref st 12)) (ad (if (fx> po 0) (adler32-update-u8 ad0 (freeze-u8 pg) po) ad0))
+                  ((st1 !i64-vec) (i64-vec-set st 12 ad)))
              (bind ((rc i64) (s3 i64) (p3 i64) (b3 i64) (c3 i64) (em str)) (zlib-check-trailer src cx si pos bb bc ad)
                (if (fx< rc 0) (zstr-fail rc em)
-                 (zstr-ret z (i64-vec-set st 12 ad) s3 p3 b3 c3 (u8-vec-make 0 0) olen po 5))))))
+                 (zstr-ret z st1 s3 p3 b3 c3 (u8-vec-make 0 0) olen po 5))))))
         ((fx= mode 0)
          (if (fx>= (zstr-in-dist cx (i64-vec-ref st 1) (i64-vec-ref st 2) si pos) (i64-vec-ref st 14))
            (zstr-ret z st si pos bb bc pg olen po 0)
@@ -871,9 +873,9 @@
                (if (fx< sym 16)
                  (if (fx= sym 0)
                    (r5-lens src end pos b2 c2 nlen ndist ct lens cl cd (fx+ i 1))
-                   (r5-lens src end pos b2 c2 nlen ndist ct (i64-vec-set lens i sym)
-                            (r5-add-cnt! cl sym (if (fx< i nlen) 1 0))
-                            (r5-add-cnt! cd sym (if (fx>= i nlen) 1 0)) (fx+ i 1)))
+                   (let (((cl1 !i64-vec) (if (fx< i nlen) (r5-add-cnt! cl sym 1) cl))
+                         ((cd1 !i64-vec) (if (fx< i nlen) cd (r5-add-cnt! cd sym 1))))
+                     (r5-lens src end pos b2 c2 nlen ndist ct (i64-vec-set lens i sym) cl1 cd1 (fx+ i 1))))
                  (let* ((xb (cond ((fx= sym 16) 2) ((fx= sym 17) 3) (t 7)))
                         (rep (fx+ (if (fx= sym 18) 11 3) (fxand b2 (fx- (fxshl 1 xb) 1))))
                         (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (i64-vec-ref lens (fx- i 1)))))
@@ -884,9 +886,10 @@
                      ((fx= v 0)
                       (r5-lens src end pos (fxshr b2 xb) (fx- c2 xb) nlen ndist ct lens cl cd i1))
                      (t
-                      (let ((n1 (if (fx< i nlen) (imin rep (fx- nlen i)) 0)))
-                        (r5-lens src end pos (fxshr b2 xb) (fx- c2 xb) nlen ndist ct (fill-lens lens i rep v)
-                                 (r5-add-cnt! cl v n1) (r5-add-cnt! cd v (fx- rep n1)) i1)))))))))))))
+                      (let* ((n1 (if (fx< i nlen) (imin rep (fx- nlen i)) 0))
+                             ((cl1 !i64-vec) (r5-add-cnt! cl v n1))
+                             ((cd1 !i64-vec) (r5-add-cnt! cd v (fx- rep n1))))
+                        (r5-lens src end pos (fxshr b2 xb) (fx- c2 xb) nlen ndist ct (fill-lens lens i rep v) cl1 cd1 i1)))))))))))))
 
   ;; Decodes one rare >10-bit distance code directly from canonical lengths lv[nlen..nlen+ndist) without hb-build!
   ;; Returns packed (sym << 4) | len, or -1 if invalid / incomplete.
