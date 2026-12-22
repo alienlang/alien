@@ -348,11 +348,11 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 - **[`/`](../src/xa_air_rt_core.aln#L493):**
   - **Signature:** `(/ a b)`
   - **Cap:** `pure`
-  - **Description:** Floored integer division (traps on zero); also binary `f64` division.
+  - **Description:** Floored integer division (traps on zero); also binary `f64` division. In [Typed Alien-S](alien-s.md#arithmetic-bit-manipulation-hardware-crc32c-and-comparisons) (`--alien-s`), binary `(/ a b)` performs signed 64-bit `i64` division truncating toward zero, trapping fail-closed on zero via `rt_prim_oob` and wrapping `INT64_MIN / -1` to `INT64_MIN`.
 - **[`mod`](../src/xa_air_rt_core.aln#L499):**
   - **Signature:** `(mod a b)`
   - **Cap:** `pure`
-  - **Description:** Floored integer remainder (sign matches divisor `b`; traps on zero).
+  - **Description:** Floored integer remainder (sign matches divisor `b`; traps on zero). In [Typed Alien-S](alien-s.md#arithmetic-bit-manipulation-hardware-crc32c-and-comparisons) (`--alien-s`), binary `(mod a b)` performs signed 64-bit `i64` truncating remainder paired with `/` (sign matches dividend `a`, `a = (+ (* (/ a b) b) (mod a b))`), trapping fail-closed on zero via `rt_prim_oob` and returning `0` for `(mod INT64_MIN -1)`.
 - **[`<`](../src/xa_air_rt_core.aln#L486):**
   - **Signature:** `(< a b)`
   - **Cap:** `pure`

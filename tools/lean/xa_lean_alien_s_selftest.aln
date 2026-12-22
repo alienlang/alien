@@ -56,6 +56,16 @@
       (list "(def norm () -> i64 (return 1)) (def irq () -> i64 (attrs isr) (return (call-leaf norm)))" d "ISR leaf cannot call non-ISR")
       (list "(def fall ((x i64)) -> i64 (if (= x 0) (return 1)))" d "missing return")
       (list "(def wfall ((x i64)) -> i64 (while (< x 10) (return 1)))" d "missing return")
+      (list "(def div0a () -> i64 (return (/)))" d "requires 2 operands")
+      (list "(def div1 ((x i64)) -> i64 (return (/ x)))" d "requires 2 operands")
+      (list "(def div3 ((x i64) (y i64) (z i64)) -> i64 (return (/ x y z)))" d "requires 2 operands")
+      (list "(def divsl ((s (slice u8))) -> i64 (return (/ s 2)))" d "slice is not a scalar")
+      (list "(def divb ((x i64) (y i64)) -> i64 (if (/ x y) (return 1) (return 0)))" d "expected bool")
+      (list "(def mod0a () -> i64 (return (mod)))" d "requires 2 operands")
+      (list "(def mod1 ((x i64)) -> i64 (return (mod x)))" d "requires 2 operands")
+      (list "(def mod3 ((x i64) (y i64) (z i64)) -> i64 (return (mod x y z)))" d "requires 2 operands")
+      (list "(def modsl ((s (slice u8))) -> i64 (return (mod s 2)))" d "slice is not a scalar")
+      (list "(def modb ((x i64) (y i64)) -> i64 (if (mod x y) (return 1) (return 0)))" d "expected bool")
       (list "(def keep () -> i64 (return 1)) (def dead_bad ((x i64)) -> i64 (if (= x 0) (return 1)))" rk "missing return")
       (list "(def f () -> i64 (break) (return 0))" d "break outside while")
       (list "(def f ((s (slice u8))) -> i64 (return (at-unchecked s 0)))" d "at-unchecked fails closed")
@@ -325,6 +335,39 @@
     "(def le_struct ((buf (slice u8 mut))) -> i64\n"
     "  (field-put! MyRec b buf 0 513)\n"
     "  (return (+ (field-get MyRec b buf 0) (+ (sizeof MyRec) (sizeof MyPRec)))))\n"
+    "(def sdiv_leaf ((a i64) (b i64)) -> i64 (return (/ a b)))\n"
+    "(def sdiv_sc ((a i64) (b i64)) -> i64\n"
+    "  (if (and (!= b 0) (= (/ a b) 3)) (return 1) (return 0)))\n"
+    "(def sdiv_trap_wb ((s (slice u8 mut)) (a i64) (b i64)) -> i64\n"
+    "  (put! s 0 55)\n"
+    "  (return (/ a b)))\n"
+    "(def srem_leaf ((a i64) (b i64)) -> i64 (return (mod a b)))\n"
+    "(def srem_sc ((a i64) (b i64)) -> i64\n"
+    "  (if (and (!= b 0) (= (mod a b) 1)) (return 1) (return 0)))\n"
+    "(def srem_trap_wb ((s (slice u8 mut)) (a i64) (b i64)) -> i64\n"
+    "  (put! s 0 66)\n"
+    "  (return (mod a b)))\n"
+    "(def sdiv_snap_two ((s (slice u8 mut)) (a i64) (b i64) (c i64)) -> i64\n"
+    "  (put! s 0 11)\n"
+    "  (let* ((q i64 (/ a b)))\n"
+    "    (put! s 0 22)\n"
+    "    (return (+ q (mod q c)))))\n"
+    "(def sdiv_eff_rhs ((s (slice u8 mut)) (a i64) (b i64)) -> i64\n"
+    "  (return (/ (/ a b) (atomic-xadd-u64! s 0 1))))\n"
+    "(def sdiv_unused_zero ((a i64) (b i64)) -> i64\n"
+    "  (let* ((u i64 (/ a b))) (return 42)))\n"
+    "(def sdiv_lit_nz ((a i64)) -> i64 (return (+ (/ a 3) (mod a 3))))\n"
+    "(def sdiv_batch2 ((a i64) (b i64) (c i64)) -> i64\n"
+    "  (let* ((q i64 (/ a b)) (r i64 (mod a c))) (return (+ q r))))\n"
+    "(def sdiv_batch3 ((a i64) (b i64) (c i64) (d i64)) -> i64\n"
+    "  (let* ((x i64 (/ a b)) (y i64 (/ a c)) (z i64 (mod a d))) (return (+ (+ x y) z))))\n"
+    "(def sdiv_lit0 ((a i64)) -> i64 (return (/ a 0)))\n"
+    "(def srem_lit0 ((a i64)) -> i64 (return (mod a 0)))\n"
+    "(def sdiv_batch_flush ((s (slice u8 mut)) (a i64) (b i64)) -> i64\n"
+    "  (let* ((q i64 (/ a b)))\n"
+    "    (put! s 0 99)\n"
+    "    (put! s 9 1)\n"
+    "    (return q)))\n"
     "(def mixed_mmio_isa ((regs (slice u8 mut)) (ram (slice u8))) -> i64\n"
     "  (let* ((n1 i64 (call-leaf slen regs))\n"
     "         (n2 i64 (call-leaf slen ram))\n"
@@ -333,6 +376,58 @@
     "    (a64-isb)\n"
     "    (mmio-put-u32! regs 4 (bit-or m0 (bit-and sr 255)))\n"
     "    (return (+ n1 n2))))\n"))
+
+;; Lean 4 kernel theorems verifying signed `/` and `mod` semantics, trap ordering, and balanced batching guards.
+(def- xal-as-live-kernel-div-checks () -> str
+  (cat
+    "theorem st_sdiv_semantics :\n"
+    "    (match AlienSSelfTest.sdiv_leaf (sWord 7) (sWord 2) with | SRes.ok v () => v == sWord 3 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_leaf (sWord (-7)) (sWord 2) with | SRes.ok v () => v == sWord (-3) | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_leaf (sWord 7) (sWord (-2)) with | SRes.ok v () => v == sWord (-3) | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_leaf (sWord (-7)) (sWord (-2)) with | SRes.ok v () => v == sWord 3 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_leaf (sWord (-9223372036854775808)) (sWord (-1)) with\n"
+    "     | SRes.ok v () => v == sWord (-9223372036854775808) | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_leaf (sWord 7) (sWord 0) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_sc (sWord 9) (sWord 0) with | SRes.ok v () => v == 0#64 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_sc (sWord 9) (sWord 3) with | SRes.ok v () => v == 1#64 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_trap_wb (zSlice 0#64 4#64) (sWord 7) (sWord 0) with\n"
+    "     | SRes.trap s' => s'.data 0 == 55 | _ => false) = true := rfl\n"
+    "theorem st_srem_semantics :\n"
+    "    (match AlienSSelfTest.srem_leaf (sWord 7) (sWord 2) with | SRes.ok v () => v == sWord 1 | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_leaf (sWord (-7)) (sWord 2) with | SRes.ok v () => v == sWord (-1) | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_leaf (sWord 7) (sWord (-2)) with | SRes.ok v () => v == sWord 1 | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_leaf (sWord (-7)) (sWord (-2)) with | SRes.ok v () => v == sWord (-1) | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_leaf (sWord (-9223372036854775808)) (sWord (-1)) with\n"
+    "     | SRes.ok v () => v == sWord 0 | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_leaf (sWord 7) (sWord 0) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_sc (sWord 7) (sWord 0) with | SRes.ok v () => v == 0#64 | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_sc (sWord 7) (sWord 2) with | SRes.ok v () => v == 1#64 | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_trap_wb (zSlice 0#64 4#64) (sWord 7) (sWord 0) with\n"
+    "     | SRes.trap s' => s'.data 0 == 66 | _ => false) = true := rfl\n"
+    "theorem st_sdiv_trap_order :\n"
+    "    (match AlienSSelfTest.sdiv_snap_two (zSlice 0#64 8#64) (sWord 20) (sWord 0) (sWord 3) with\n"
+    "     | SRes.trap s' => s'.data 0 == 11 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_snap_two (zSlice 0#64 8#64) (sWord 20) (sWord 4) (sWord 0) with\n"
+    "     | SRes.trap s' => s'.data 0 == 22 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_snap_two (zSlice 0#64 8#64) (sWord 20) (sWord 4) (sWord 3) with\n"
+    "     | SRes.ok v s' => v == sWord 7 && s'.data 0 == 22 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_eff_rhs (zSlice 0#64 8#64) (sWord 20) (sWord 0) with\n"
+    "     | SRes.trap s' => s'.data 0 == 0 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_eff_rhs (zSlice 0#64 8#64) (sWord 20) (sWord 2) with\n"
+    "     | SRes.trap s' => s'.data 0 == 1 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_unused_zero (sWord 7) (sWord 0) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_unused_zero (sWord 7) (sWord 2) with | SRes.ok v () => v == sWord 42 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_lit_nz (sWord (-7)) with | SRes.ok v () => v == sWord (-3) | _ => false) = true := rfl\n"
+    "theorem st_sdiv_batch_guard :\n"
+    "    (match AlienSSelfTest.sdiv_batch2 (sWord 7) (sWord 0) (sWord 4) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_batch2 (sWord 7) (sWord 2) (sWord 0) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_batch2 (sWord 7) (sWord 2) (sWord 4) with | SRes.ok v () => v == sWord 6 | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_batch3 (sWord 7) (sWord 1) (sWord 2) (sWord 0) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_batch3 (sWord 7) (sWord 1) (sWord 0) (sWord 2) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_lit0 (sWord 7) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.srem_lit0 (sWord 7) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_batch_flush (zSlice 0#64 4#64) (sWord 7) (sWord 0) with\n"
+    "     | SRes.trap s' => s'.data 0 == 0 | _ => false) = true := rfl\n"))
 
 ;; Lean 4 kernel theorems verifying operational semantics and variable-capture immunity of the extracted suite.
 (def- xal-as-live-kernel-checks () -> str
@@ -418,10 +513,15 @@
     "    | SRes.ok v1 _, SRes.ok v2 _, SRes.ok v3 _ =>\n"
     "      v1 == sWord (-10) && v2 == sWord (-20) && v3 == 0#64\n"
     "    | _, _, _ => false) = true := rfl\n"
+    (xal-as-live-kernel-div-checks)
     "#print axioms AlienSModel.sPopcntSwar_eq_sPopcnt\n"
     "#print axioms st_slice_null_ro\n"
     "#print axioms st_slice_null_mut\n"
     "#print axioms st_slice_null_both\n"
+    "#print axioms st_sdiv_semantics\n"
+    "#print axioms st_srem_semantics\n"
+    "#print axioms st_sdiv_trap_order\n"
+    "#print axioms st_sdiv_batch_guard\n"
     "#print axioms st_mut_to_ro\n"
     "#print axioms st_callee_trap_wb\n"
     "#print axioms st_spin_lock_cas\n"
@@ -545,14 +645,78 @@
               (rc (nth 0 ex-t))
               (out (nth 1 ex-t))
               (err (nth 2 ex-t))
-              (ax-ok (xal-as-axioms-strict-p out err 13))
+              (ax-ok (xal-as-axioms-strict-p out err 17))
               (ok (and (car vcli) (fx= (nth 0 ex-pre) 0) (fx= rc 0) ax-ok)))
          (cons (and dk (xal-st-report "alien-s-live-lean4" ok
                          (if ok
-                           (cat "exit=0 warnings=0 axioms=strict(13) verify-lean=ok import-prelude=AlienSModel lines="
+                           (cat "exit=0 warnings=0 axioms=strict(17) verify-lean=ok import-prelude=AlienSModel lines="
                                 (str (at (at (cdr tr) 1) 4)))
                            (cat "vcli=" (if (car vcli) "ok" (cdr vcli))
                                 " rc=" (str rc) " ax=" (if ax-ok "ok" "bad") " out=" out " err=" err))))
+               0))))))
+
+;; Builds a `let*` chain of `n` sequential `/` / `mod` bindings (`kind` = 'lit1 | 'dyn | 'dist).
+(def- xal-as-st-div-chain-binds ((i i64) (n i64) (kind sym) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((prev (if (fx= i 0) "a" (cat "x" (str (fx- i 1)))))
+           (op (if (and (eq kind 'dist) (fx= (fxand i 1) 1)) "mod" "/"))
+           (rhs (cond ((eq kind 'lit1) "1")
+                      ((eq kind 'dyn) "b")
+                      (t (cat "(+ b " (str (fx+ i 1)) ")"))))
+           (line (cat "    (x" (str i) " i64 (" op " " prev " " rhs "))\n")))
+      (xal-as-st-div-chain-binds (fx+ i 1) n kind (cons line acc)))))
+
+;; Builds a standalone scalar leaf containing an `n`-step division chain of `kind`.
+(def- xal-as-st-div-chain-src ((fnm str) (n i64) (kind sym)) -> str
+  (cat "(def " fnm (if (eq kind 'lit1) " ((a i64))" " ((a i64) (b i64))") " -> i64\n"
+       "  (let* (\n" (xal-as-st-div-chain-binds 0 n kind nil) "  )\n"
+       "    (return x" (str (fx- n 1)) ")))\n"))
+
+;; Extracts one division chain with `--import-prelude` and returns `(cons ok byte-len-or-err)`.
+(def- xal-as-st-div-chain-len ((n i64) (kind sym)) -> (pair bool any)
+  (let* ((cfg (put (put (map) "module" "DivScale") "import-prelude" t))
+         (tr (xal-as-translate-str (xal-as-st-div-chain-src "f" n kind) cfg)))
+    (if (car tr) (cons t (len (at (cdr tr) 0))) tr)))
+
+;; Verifies O(N) emitted Lean size scaling (N=32/64/128) and live Lean 4.36.0 `--verify-lean` on 128-step lit-1 & dynamic chains.
+(def- xal-as-st-div-scaling ((lean-bin (? str))) -> (pair bool i64) (!io !fs !exec !try)
+  (let* ((l32 (xal-as-st-div-chain-len 32 'lit1))
+         (l64 (xal-as-st-div-chain-len 64 'lit1))
+         (l128 (xal-as-st-div-chain-len 128 'lit1))
+         (d32 (xal-as-st-div-chain-len 32 'dyn))
+         (d64 (xal-as-st-div-chain-len 64 'dyn))
+         (d128 (xal-as-st-div-chain-len 128 'dyn))
+         (x32 (xal-as-st-div-chain-len 32 'dist))
+         (x64 (xal-as-st-div-chain-len 64 'dist))
+         (x128 (xal-as-st-div-chain-len 128 'dist))
+         (all-tr (and (car l32) (car l64) (car l128) (car d32) (car d64) (car d128) (car x32) (car x64) (car x128)))
+         (lin-ok (and all-tr
+                      (fx< (fx* (cdr l64) 10) (fx* (cdr l32) 23))
+                      (fx< (fx* (cdr l128) 10) (fx* (cdr l64) 23))
+                      (fx< (fx* (cdr d64) 10) (fx* (cdr d32) 23))
+                      (fx< (fx* (cdr d128) 10) (fx* (cdr d64) 23))
+                      (fx< (fx* (cdr x64) 10) (fx* (cdr x32) 23))
+                      (fx< (fx* (cdr x128) 10) (fx* (cdr x64) 23)))))
+    (cond
+      ((not lin-ok) (cons (xal-st-report "alien-s-div-linear-scaling" nil "non-linear or failed extraction") 0))
+      ((null lean-bin) (cons (xal-st-skip "alien-s-div-linear-scaling") 1))
+      (t
+       (let* ((cfg (put (put (map) "module" "DivChain128") "import-prelude" t))
+              (src (cat (xal-as-st-div-chain-src "lit128" 128 'lit1)
+                        (xal-as-st-div-chain-src "dyn128" 128 'dyn)
+                        (xal-as-st-div-chain-src "dist128" 128 'dist)))
+              (tr (xal-as-translate-str src cfg))
+              (vopts (put (map) "lean" lean-bin))
+              (vl (if (car tr) (xal-as-verify-lean vopts "DivChain128" (at (cdr tr) 0) t "AlienSModel") tr))
+              (ok (and (car tr) (car vl))))
+         (cons (xal-st-report "alien-s-div-linear-scaling" ok
+                 (if ok
+                   (cat "lit1=" (str (cdr l32)) "/" (str (cdr l64)) "/" (str (cdr l128))
+                        " dyn=" (str (cdr d32)) "/" (str (cdr d64)) "/" (str (cdr d128))
+                        " dist=" (str (cdr x32)) "/" (str (cdr x64)) "/" (str (cdr x128))
+                        " B; 128-step verify-lean=ok")
+                   (cdr vl)))
                0))))))
 
 ;; Runs all Typed Alien-S extractor self-tests (negative validation, quoted-def, modes, real CLI --check, live Lean 4).
@@ -572,5 +736,6 @@
          (k-qd (xal-st-report "alien-s-quoted-defs" (car qd) (cdr qd)))
          (md (xal-as-st-modes-and-neutral))
          (k-md (xal-st-report "alien-s-modes-and-neutral" (car md) (cdr md)))
-         (lv (xal-as-st-live-lean lean-bin tmp-dir)))
-    (cons (and k-neg k-qd k-md (car lv)) (cdr lv))))
+         (lv (xal-as-st-live-lean lean-bin tmp-dir))
+         (ds (xal-as-st-div-scaling lean-bin)))
+    (cons (and k-neg k-qd k-md (car lv) (car ds)) (fx+ (cdr lv) (cdr ds)))))
