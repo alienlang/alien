@@ -9,7 +9,7 @@
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien (-O2)</text>
   <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.00x</text>
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="96.0" width="38.1" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="96.0" width="38.0" height="11.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#94a3b8">C Codecs (jpeg/png/webp)</text>
   <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.43x</text>
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
@@ -31,7 +31,7 @@
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="286.0" width="168.7" height="11.0" rx="4" fill="#38bdf8"/>
   <text x="16.0" y="317.0" font-size="14.5" font-weight="600" fill="#94a3b8">Node.js (V8) · 139 suites</text>
-  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">9.30x</text>
+  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">9.31x</text>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#4ade80"/>
   <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
