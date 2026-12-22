@@ -18,11 +18,11 @@
 (def- check-eq ((got i64) (want i64) (msg str)) -> i64
   (if (fx= got want) 0 (fail (cat msg " got=" (str got) " want=" (str want)))))
 
-;; Assert two f64 values match within tight absolute tolerance eps.
+;; Assert two f64 values match within tight absolute tolerance eps (NaN-safe: rejects NaN).
 (def- check-f64 ((got f64) (want f64) (eps f64) (msg str)) -> i64
   (let* ((d (f64- got want))
          (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-    (if (not (f64> ad eps))
+    (if (and (f64= ad ad) (not (f64> ad eps)))
       0
       (fail (cat msg " got=" (str got) " want=" (str want))))))
 
@@ -157,24 +157,43 @@
            (_ (check-eq r (fx- x (fx* (fx/ x 60) 60)) "mod60 exact")))
       (check-div60-sweep (fx+ x step) step (fx- rem 1)))))
 
-;; Test boundary IDs (0, 59, 60, 61, 119, 120, 1000000, 2^31-1), ranges, unsorted dedup, and tier transitions.
+;; Test boundary IDs (0, 59, 60, 61, 119, 120, 1000000, WP60-MAX-DOC), ranges, unsorted dedup, and tier transitions.
 (def- test-boundaries () -> i64
   (let* ((_ (check-div60-sweep 0 1 500))
          (_ (check-div60-sweep 1000000 1 200))
-         (_ (check-div60-sweep 2147483000 1 648))
-         ;; Exact boundary doc IDs including 0, 59, 60, 61, 119, 120, 1000000, 2147483647.
-         (bdocs (list 0 1 59 60 61 119 120 121 999999 1000000 2147483647))
+         (_ (check-div60-sweep 2013265300 1 620))
+         ;; Exact boundary doc IDs including 0, 59, 60, 61, 119, 120, 1000000, WP60-MAX-DOC=2013265919.
+         (bdocs (list 0 1 59 60 61 119 120 121 999999 1000000 2013265919))
          (sb (ps/posting-set-from-sorted-i32 (i32-vec-from-list bdocs)))
          (_ (check (eq (ps/posting-set-tier sb) 'tiny) "11 boundary docs -> tiny"))
          (_ (verify-ps-vs-list sb bdocs "boundary-tiny"))
          (_ (check (ps/posting-set-contains? sb 59) "contains 59"))
          (_ (check (not (ps/posting-set-contains? sb 58)) "not contains 58"))
          (_ (check (ps/posting-set-contains? sb 1000000) "contains 1000000"))
-         (_ (check (ps/posting-set-contains? sb 2147483647) "contains MAX-DOC"))
+         (_ (check (ps/posting-set-contains? sb 2013265919) "contains WP60-MAX-DOC"))
+         (_ (check (not (ps/posting-set-contains? sb 2013265920)) "not contains > WP60-MAX-DOC"))
          (_ (check-eq (ps/posting-set-first-ge sb 59) 59 "first-ge 59"))
          (_ (check-eq (ps/posting-set-first-ge sb 60) 60 "first-ge 60"))
          (_ (check-eq (ps/posting-set-first-ge sb 62) 119 "first-ge 62 -> 119"))
-         (_ (check-eq (ps/posting-set-first-ge sb 1000001) 2147483647 "first-ge 1000001 -> MAX-DOC"))
+         (_ (check-eq (ps/posting-set-first-ge sb 1000001) 2013265919 "first-ge 1000001 -> WP60-MAX-DOC"))
+         (_ (check-eq (ps/posting-set-first-ge sb 2013265920) -1 "first-ge > WP60-MAX-DOC -> -1"))
+         ;; Out-of-range singleton & range clamping/overflow checks (H4, M7).
+         (_ (check (ps/posting-set-empty? (ps/posting-set-singleton 2013265920)) "singleton > MAX-DOC -> empty"))
+         (_ (check (ps/posting-set-empty? (ps/posting-set-singleton -1)) "singleton < 0 -> empty"))
+         (_ (check (ps/posting-set-empty? (ps/posting-set-range 500000000000000000 -500000000000000000)) "inverted extreme range -> empty"))
+         (_ (check (ps/posting-set-empty? (ps/posting-set-range 2147483647 0)) "inverted range -> empty"))
+         (r-top (ps/posting-set-range 2013265800 2147483647))
+         (_ (check-eq (ps/posting-set-count r-top) 120 "top range clamped cleanly to WP60-MAX-UNIV"))
+         (_ (check (ps/posting-set-contains? r-top 2013265919) "top range includes WP60-MAX-DOC"))
+         ;; Unsorted input passed to posting-set-from-sorted-i32 falls back cleanly (M7).
+         (uns-s (ps/posting-set-from-sorted-i32 (i32-vec-from-list (list 50 10 40 10 -5 2013265920 2013265919 0))))
+         (_ (verify-ps-vs-list uns-s (list 0 10 40 50 2013265919) "from-sorted-unsorted-fallback"))
+         ;; Cross-tier non-canonical equality check (M7).
+         (nc-d (ps/PsDense (i64-vec-from-list (list 3 0 0)) 2))
+         (nc-t (ps/PsTiny (i32-vec-from-list (list 0 1))))
+         (_ (check (ps/posting-set-equal? nc-d nc-t) "non-canonical PsDense == PsTiny"))
+         (_ (check (ps/posting-set-equal? nc-t nc-d) "PsTiny == non-canonical PsDense"))
+         (_ (check (ps/posting-set-equal? (ps/PsDense (i64-vec-from-list (list 0 0)) 0) (ps/PsEmpty)) "zero PsDense == PsEmpty"))
          ;; Unsorted with negatives & duplicates (triggers LSD radix sort > 256).
          (r0 (ps/posting-set-range 0 500))
          (_ (check (eq (ps/posting-set-tier r0) 'dense) "range [0,500) -> dense"))
@@ -550,14 +569,125 @@
 (def- feed-sparse-1m ((acc pq/ScoreAccum) (i i64) (n i64)) -> pq/ScoreAccum
   (if (fx>= i n) acc (feed-sparse-1m (pq/score-accum-add! acc (fx* i 19997) 5.0) (fx+ i 1) n)))
 
+;; Touch n distinct 64-doc chunks (doc = i * 64) in ScoreAccum to verify > 262,145-chunk scalability (M1).
+(def- feed-many-chunks ((acc pq/ScoreAccum) (i i64) (n i64)) -> pq/ScoreAccum
+  (if (fx>= i n)
+    acc
+    (feed-many-chunks (pq/score-accum-add! acc (fxshl i 6) (if (fx= i 264000) 999.0 1.0)) (fx+ i 1) n)))
+
+;; Build vector of n sparse singleton QLeaf queries spaced by step for O(N log N) sparse QOr test (M2).
+(def- make-sparse-or-leaves ((dst (!vec pq/Query)) (i i64) (n i64) (step i64)) -> (vec pq/Query)
+  (if (fx>= i n)
+    dst
+    (make-sparse-or-leaves (vec-set dst i (pq/q-leaf (ps/posting-set-singleton (fx* i step)))) (fx+ i 1) n step)))
+
+;; Build ascending list [lo, hi) independently for oracle verification.
+(def- range-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) (reverse acc) (range-list (fx+ lo 1) hi (cons lo acc))))
+
+;; Build a complemented balanced binary tree of width W (leaves are QNot(QLeaf ...)) for SU bound test (M5).
+(def- build-comp-balanced-su ((w i64) (depth i64) (idx i64) (univ i64)) -> (values pq/Query (list i64))
+  (if (fx<= w 1)
+    (let* ((lo (fx* (fxand idx 31) 300))
+           (hi (if (fx< (fx+ lo 150) univ) (fx+ lo 150) univ))
+           (ps0 (ps/posting-set-range lo hi))
+           (ls0 (range-list lo hi nil)))
+      (values (pq/q-not (pq/q-leaf ps0)) (list-not-acc ls0 0 univ nil)))
+    (let ((half (fxshr w 1)))
+      (bind ((ql pq/Query) (ll (list i64))) (build-comp-balanced-su half (fx+ depth 1) (fxshl idx 1) univ)
+        (bind ((qr pq/Query) (lr (list i64))) (build-comp-balanced-su (fx- w half) (fx+ depth 1) (fx+ (fxshl idx 1) 1) univ)
+          (if (fx= (fxand depth 1) 0)
+            (values (pq/q-and2 ql qr) (list-and-acc ll lr nil))
+            (values (pq/q-or2 ql qr) (list-or-acc ll lr nil))))))))
+
+;; Verify complemented balanced binary tree of width w satisfies exact oracle parity and peak <= floor(log2(w + 1)).
+(def- test-comp-su-tree ((w i64)) -> i64
+  (let ((univ 10000)
+        (bound (floor-log2 (fx+ w 1))))
+    (bind ((q pq/Query) (want (list i64))) (build-comp-balanced-su w 0 0 univ)
+      (bind ((got ps/PostingSet) (peak i64)) (pq/eval-query-with-stats q univ)
+        (let* ((_ (verify-ps-vs-list got want (cat "comp-su-tree-W=" (str w))))
+               (_ (check (fx<= peak bound)
+                         (cat "comp-su-tree W=" (str w) " peak=" (str peak) " > bound=" (str bound)))))
+          (mix-digest peak (ps/posting-set-count got)))))))
+
+;; Dedicated regression tests sealing every 3-LLM adversarial audit finding (H1..H5, M1..M7).
+(def- test-review-regressions () -> i64
+  (let* (;; H1: score-accum-with-chunk-cap must never loop forever or trap on extreme capacities.
+         ((c0 pq/ScoreAccum) (pq/score-accum-with-chunk-cap 1 576460752303423489))
+         (_ (check-eq (pq/score-accum-num-docs c0) 1 "H1 extreme cap num-docs == 1"))
+         ((c1 pq/ScoreAccum) (pq/score-accum-with-chunk-cap 5000000000 576460752303423489))
+         (_ (check-eq (pq/score-accum-num-docs c1) (ps/WP60-MAX-UNIV) "H1 num-docs clamped to WP60-MAX-UNIV"))
+         ;; H2 + Astra M4: chunk-id = 2^55 must not wrap << 6 to 0; invalid deltas must not materialize chunks.
+         ((h0 pq/ScoreAccum) (pq/score-accum-new 1000))
+         ((h1 pq/ScoreAccum) (pq/score-accum-add-chunk! h0 (fxshl 1 55) 1 0 9.0))
+         ((h2 pq/ScoreAccum) (pq/score-accum-add-chunk! h1 -1 1 0 9.0))
+         ((h3 pq/ScoreAccum) (pq/score-accum-add-chunk-deltas! h2 (fxshl 1 55) (i32-vec-from-list (list 0)) (f64-vec-from-list (list 9.0)) 0 1))
+         ((h4 pq/ScoreAccum) (pq/score-accum-add-chunk-deltas! h3 5 (i32-vec-from-list (list -1 64 99)) (f64-vec-from-list (list 1.0 2.0 3.0)) 0 3))
+         (_ (check-eq (pq/score-accum-touched-chunks h4) 0 "H2/M4 invalid chunks/deltas materialize 0 chunks"))
+         (_ (check-eq (pq/score-accum-touched-docs h4) 0 "H2/M4 invalid chunks/deltas touch 0 docs"))
+         (_ (check-eq (vec-len (pq/score-accum-topk h4 5 1)) 0 "H2/M4 no phantom doc 0 in topk"))
+         ;; H3: univ-docs >= 2^32 must clamp cleanly instead of overflowing div60 and returning PsEmpty.
+         (u32-res (pq/eval-query (pq/q-leaf (ps/posting-set-singleton 42)) 4294967296))
+         (_ (check-eq (ps/posting-set-count u32-res) 1 "H3 univ=2^32 keeps doc 42"))
+         (_ (check (ps/posting-set-contains? u32-res 42) "H3 univ=2^32 contains 42"))
+         ;; H5: (q-and2 leaf{2000000000} (q-not leaf{5})) normalizes to QAndNot and avoids 261 MB dense slab!
+         (q-comp-big (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 2000000000))
+                                (pq/q-not (pq/q-leaf (ps/posting-set-singleton 5)))))
+         (d-h5
+           (bind ((res ps/PostingSet) (pk i64)) (pq/eval-query-with-stats q-comp-big (ps/WP60-MAX-UNIV))
+             (let* ((_ (check-eq (ps/posting-set-count res) 1 "H5 giant QAnd+QNot count == 1"))
+                    (_ (check (ps/posting-set-contains? res 2000000000) "H5 giant QAnd+QNot has 2e9"))
+                    (_ (check-eq pk 0 "H5 giant QAnd+QNot uses 0 dense slabs")))
+               (ps/posting-set-count res))))
+         ;; M2: Sparse N-ary QOr of 4,000 distant singletons (O(N log N) balanced pairwise reduction).
+         (or4k (pq/q-or (make-sparse-or-leaves (vec-make 4000 (pq/q-empty)) 0 4000 100000)))
+         (r-or4k (pq/eval-query or4k 500000000))
+         (_ (check-eq (ps/posting-set-count r-or4k) 4000 "M2 4000-leaf sparse QOr count == 4000"))
+         (_ (check (ps/posting-set-contains? r-or4k 0) "M2 sparse QOr has doc 0"))
+         (_ (check (ps/posting-set-contains? r-or4k 399900000) "M2 sparse QOr has doc 399900000"))
+         ;; M3: Skewed WP60 ANDNOT (40 docs \ 4M docs & disjoint [120M..120M+60) \ [60M..90M)).
+         (s-40 (ps/posting-set-range 10000000 10000040))
+         (s-4m (ps/posting-set-range 10000020 14000020))
+         (d-sk (ps/posting-set-andnot s-40 s-4m))
+         (_ (check-eq (ps/posting-set-count d-sk) 20 "M3 skewed WP60 ANDNOT count == 20"))
+         (s-disj-a (ps/posting-set-range 120000000 120000060))
+         (s-disj-b (ps/posting-set-range 60000000 90000000))
+         (d-disj (ps/posting-set-andnot s-disj-a s-disj-b))
+         (_ (check-eq (ps/posting-set-count d-disj) 60 "M3 disjoint WP60 ANDNOT O(1) count == 60"))
+         ;; M4: Disjoint Sparse-Dense AND short-circuits in O(1) without over-allocating.
+         (d-lo (ps/posting-set-range 0 6000))
+         (s-hi (ps/posting-set-range 60000000 60006000))
+         (_ (check (ps/posting-set-empty? (ps/posting-set-and s-hi d-lo)) "M4 disjoint sparse&dense empty"))
+         (_ (check (ps/posting-set-empty? (ps/posting-set-and d-lo s-hi)) "M4 disjoint dense&sparse empty"))
+         ;; M5: Complemented balanced binary Sethi-Ullman trees W=4, 8, 16 keep peak <= floor(log2(W + 1)).
+         (dc4 (test-comp-su-tree 4))
+         (dc8 (test-comp-su-tree 8))
+         (dc16 (test-comp-su-tree 16))
+         ;; M6: score-accum-add-posting! stops early once doc >= num-docs.
+         ((p0 pq/ScoreAccum) (pq/score-accum-new 100))
+         ((p1 pq/ScoreAccum) (pq/score-accum-add-posting! p0 (ps/posting-set-range 90 1000000) 2.0))
+         (_ (check-eq (pq/score-accum-touched-docs p1) 10 "M6 add-posting! early-exit touched only 10 docs"))
+         (_ (check-f64 (pq/score-accum-doc-score p1 99) 2.0 1e-12 "M6 doc 99 scored"))
+         (_ (check-f64 (pq/score-accum-doc-score p1 100) 0.0 1e-12 "M6 doc 100 untouched"))
+         ;; M1: ScoreAccum touching 265,000 distinct chunks (> 262,145!) without 33.5M-lane vector trap.
+         ((m0 pq/ScoreAccum) (pq/score-accum-new 20000000))
+         ((m1 pq/ScoreAccum) (feed-many-chunks m0 0 265000))
+         (_ (check-eq (pq/score-accum-touched-chunks m1) 265000 "M1 265,000 touched chunks succeeded"))
+         (_ (check-eq (pq/score-accum-touched-docs m1) 265000 "M1 265,000 touched docs succeeded"))
+         (mtk (pq/score-accum-topk m1 1 1))
+         (_ (check-eq (pq/scorehit-doc (vec-ref mtk 0)) (fxshl 264000 6) "M1 265K-chunk top-1 exact doc")))
+    (mix-digest (mix-digest d-h5 (fx+ dc4 (fx+ dc8 dc16))) (pq/score-accum-touched-chunks m1))))
+
 ;; Pure test entrypoint verified for exact -O1 == -O2 == GC64K parity.
 (def main () -> str
   (let* ((d1 (test-boundaries))
          (d2 (test-rand-diff-loop 0 2048 123456789 1))
          (d3 (test-query-engine))
          (d4 (test-score-accum))
-         (dig (mix-digest (mix-digest d1 d2) (mix-digest d3 d4))))
-    (cat "PASS posting_set_test: 2048 diff + 10000 depth + SU(4..64) + ScoreAccum(1M) digest=" (str dig))))
+         (d5 (test-review-regressions))
+         (dig (mix-digest (mix-digest d1 d2) (mix-digest d3 (mix-digest d4 d5)))))
+    (cat "PASS posting_set_test: 2048 diff + 10000 depth + SU(4..64) + ScoreAccum(265K chunks) + 12 audit fixes digest=" (str dig))))
 
 ;; ============================================================================
 ;; 6. Real Before-vs-After Benchmarks (500K Universe, Wall Time + VmHWM RSS)
@@ -648,12 +778,73 @@
            (r (ps/posting-set-andnot t1 d)))
       (bench-ps-set-loop a b c d (fx+ i 1) iters (fx+ acc (ps/posting-set-count r))))))
 
-;; Naive Before baseline: O(num_docs) dense score+hit arrays for 500K universe, sparse 200 touches, full 500K scan.
+;; Apples-to-apples top-k min-heap sift-up on dense BEFORE baseline (identical k=10 work to AFTER).
+(def- naive-hp-sift-up! ((hp !f64-vec) (pos i64) (doc i64) (sc f64)) -> !f64-vec
+  (if (fx<= pos 0)
+    (f64-vec-set (f64-vec-set hp 0 sc) 1 (f64 doc))
+    (let* ((par (fxshr (fx- pos 1) 1))
+           (p2 (fxshl par 1))
+           (psc (f64-vec-ref hp p2))
+           (pdoc (f64->int (f64-vec-ref hp (fx+ p2 1))))
+           (c2 (fxshl pos 1)))
+      (if (or (f64> psc sc) (and (f64= psc sc) (fx< pdoc doc)))
+        (naive-hp-sift-up! (f64-vec-set (f64-vec-set hp c2 psc) (fx+ c2 1) (f64 pdoc)) par doc sc)
+        (f64-vec-set (f64-vec-set hp c2 sc) (fx+ c2 1) (f64 doc))))))
+
+;; Apples-to-apples top-k min-heap sift-down on dense BEFORE baseline (identical k=10 work to AFTER).
+(def- naive-hp-sift-down! ((hp !f64-vec) (hsz i64) (pos i64) (doc i64) (sc f64)) -> !f64-vec
+  (let ((l (fx+ (fxshl pos 1) 1)))
+    (if (fx>= l hsz)
+      (let ((c2 (fxshl pos 1)))
+        (f64-vec-set (f64-vec-set hp c2 sc) (fx+ c2 1) (f64 doc)))
+      (let* ((r (fx+ l 1))
+             (l2 (fxshl l 1))
+             (lsc (f64-vec-ref hp l2))
+             (ldoc (f64->int (f64-vec-ref hp (fx+ l2 1))))
+             (use-r (and (fx< r hsz)
+                         (let ((rsc (f64-vec-ref hp (fx+ l2 2)))
+                               (rdoc (f64->int (f64-vec-ref hp (fx+ l2 3)))))
+                           (or (f64> lsc rsc) (and (f64= lsc rsc) (fx< ldoc rdoc))))))
+             (w (if use-r r l))
+             (w2 (if use-r (fx+ l2 2) l2))
+             (wsc (f64-vec-ref hp w2))
+             (wdoc (f64->int (f64-vec-ref hp (fx+ w2 1))))
+             (c2 (fxshl pos 1)))
+        (if (or (f64> sc wsc) (and (f64= sc wsc) (fx< doc wdoc)))
+          (naive-hp-sift-down! (f64-vec-set (f64-vec-set hp c2 wsc) (fx+ c2 1) (f64 wdoc)) hsz w doc sc)
+          (f64-vec-set (f64-vec-set hp c2 sc) (fx+ c2 1) (f64 doc)))))))
+
+;; Extract best doc ID from completed k-element min-heap (drains to rank #0 for exact apples-to-apples checksum).
+(def- naive-hp-best-doc ((hp &f64-vec) (i i64) (hsz i64) (best-id i64) (best-sc f64)) -> i64
+  (if (fx>= i hsz)
+    best-id
+    (let ((sc (f64-vec-ref hp (fxshl i 1)))
+          (doc (f64->int (f64-vec-ref hp (fx+ (fxshl i 1) 1)))))
+      (if (or (fx< best-id 0) (f64> sc best-sc) (and (f64= sc best-sc) (fx< doc best-id)))
+        (naive-hp-best-doc hp (fx+ i 1) hsz doc sc)
+        (naive-hp-best-doc hp (fx+ i 1) hsz best-id best-sc)))))
+
+;; Scan all nd docs in dense BEFORE arrays feeding exact same k=10 min-heap as AFTER ScoreAccum.
+(def- naive-dense-topk10 ((sc f64-vec) (ht i32-vec) (i i64) (nd i64) (hp !f64-vec) (hsz i64)) -> i64
+  (cond
+    ((fx>= i nd) (naive-hp-best-doc hp 0 hsz -1 -1.0e300))
+    ((fx> (i32-vec-ref ht i) 0)
+     (let ((v (f64-vec-ref sc i)))
+       (cond
+         ((fx< hsz 10)
+          (naive-dense-topk10 sc ht (fx+ i 1) nd (naive-hp-sift-up! hp hsz i v) (fx+ hsz 1)))
+         ((let ((rsc (f64-vec-ref hp 0)) (rdoc (f64->int (f64-vec-ref hp 1))))
+            (or (f64> v rsc) (and (f64= v rsc) (fx< i rdoc))))
+          (naive-dense-topk10 sc ht (fx+ i 1) nd (naive-hp-sift-down! hp hsz 0 i v) hsz))
+         (t (naive-dense-topk10 sc ht (fx+ i 1) nd hp hsz)))))
+    (t (naive-dense-topk10 sc ht (fx+ i 1) nd hp hsz))))
+
+;; Naive Before baseline: O(num_docs) dense score+hit arrays for 500K universe, 200 touches, exact k=10 min-heap scan.
 (def- naive-dense-score-once ((nd i64) (seed i64)) -> i64
   (let* (((sc !f64-vec) (f64-vec-make nd 0.0))
          ((ht !i32-vec) (i32-vec-make nd 0)))
     (bind ((sc1 f64-vec) (ht1 i32-vec)) (naive-dense-touch! sc ht 0 200 nd seed)
-      (naive-dense-best sc1 ht1 0 nd -1 -1.0e300))))
+      (naive-dense-topk10 sc1 ht1 0 nd (f64-vec-make 20 0.0) 0))))
 
 ;; Apply 200 sparse score updates to dense O(num_docs) arrays.
 (def- naive-dense-touch! ((sc !f64-vec) (ht !i32-vec) (i i64) (n i64) (nd i64) (seed i64)) -> (values f64-vec i32-vec)
@@ -664,17 +855,6 @@
            (os (f64-vec-ref sc doc))
            (oh (i32-vec-ref ht doc)))
       (naive-dense-touch! (f64-vec-set sc doc (f64+ os 1.5)) (i32-vec-set ht doc (fx+ oh 1)) (fx+ i 1) n nd s1))))
-
-;; Linear scan across all nd docs to find top doc (O(nd) per sparse query!).
-(def- naive-dense-best ((sc f64-vec) (ht i32-vec) (i i64) (nd i64) (best-id i64) (best-s f64)) -> i64
-  (cond
-    ((fx>= i nd) best-id)
-    ((fx> (i32-vec-ref ht i) 0)
-     (let ((v (f64-vec-ref sc i)))
-       (if (f64> v best-s)
-         (naive-dense-best sc ht (fx+ i 1) nd i v)
-         (naive-dense-best sc ht (fx+ i 1) nd best-id best-s))))
-    (t (naive-dense-best sc ht (fx+ i 1) nd best-id best-s))))
 
 ;; Repeat naive dense O(nd) scoring iters times.
 (def- bench-naive-score-loop ((nd i64) (i i64) (iters i64) (acc i64)) -> i64
