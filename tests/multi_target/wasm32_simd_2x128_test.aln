@@ -5,6 +5,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import json :as j)
 (import result :as r)
 (import wasm :as w)
 (import wasm_bin :as wb)
@@ -1231,19 +1232,48 @@
                  (let ((r (w4e-check-call-bodies s codes ftypes (nth 1 ex) imp tot names caller-nm (if (fx= (cdr cf) 1) (car cf) -1) 0 nil nil 0)))
                    (list (nth 0 r) (nth 1 r) (nth 2 r) (cdr cf))))))))))))
 
+;; True when JSON string vector `v` contains `want` in `[i, n)`.
+(def- w4e-jvec-has-p (v (want str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((equal (vec-ref v i) want) t) (t (w4e-jvec-has-p v want (fx+ i 1) n))))
+
+;; True when `target_status` vector `ts` contains a row for `fn-nm` with matching optional `want-st` and `want-into` in `into`.
+(def- w4e-tstatus-row-ok-p (ts (fn-nm str) (want-st str) (want-into str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((row (vec-ref ts i)))
+      (if (and (mapp row) (equal (get row "function") fn-nm))
+        (let ((into (get row "into")))
+          (and (or (fx= (len want-st) 0) (equal (get row "status") want-st))
+               (vecp into) (w4e-jvec-has-p into want-into 0 (vec-len into))))
+        (w4e-tstatus-row-ok-p ts fn-nm want-st want-into (fx+ i 1) n)))))
+
+;; Parse `--opt-notes --json` output `txt` and verify `bailout_count == 0`, `bvh8-aabb8-mask` inlined into `walk64`,
+;; and `w4e-aabb8-st!` inlined into `walk-st!` via each function's own `target_status` record.
+(def- w4e-small-opt-notes-ok-p ((txt str)) -> bool
+  (let ((pr (j/parse txt)))
+    (if (or (not (pairp pr)) (not (car pr)) (not (mapp (cdr pr))))
+      nil
+      (let ((on (get (cdr pr) "opt_notes")))
+        (if (not (mapp on))
+          nil
+          (let ((ts (get on "target_status")) (bc (get on "bailout_count")))
+            (and (numberp bc) (fx= bc 0) (vecp ts)
+                 (w4e-tstatus-row-ok-p ts "bvh8-aabb8-mask" "inlined" "walk64" 0 (vec-len ts))
+                 (w4e-tstatus-row-ok-p ts "w4e-aabb8-st!" "" "walk-st!" 0 (vec-len ts)))))))))
+
 ;; Verify Wave-4E `< 64`-fn single-pass `-O2` inlining (`'h-done` preserves `lv-avx2-sl` with nonempty AIR-H inline plan),
 ;; `--profile --profile-json` call-count preservation, fail-closed `--profile`/`--trace` on `--out-obj`/Wasm32, and AArch64/Wasm32 `--check-contracts`.
 (def- check-w4e-small-and-contracts ((alien str) (objdump str) a64-od (p64 str) (w64 str) (work str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((p8 (jpath work "w4e_par8.aln")) (_ (write-file p8 (w4e-par-src 4)))
          (x8o1 (jpath work "w4e_par8_o1")) (x8o2 (jpath work "w4e_par8_o2"))
          (cx81 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O1" "--bin" x8o1) ""))
-         (cx82 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O2" "-g" "--opt-notes" "--json" "--bin" x8o2) ""))
+         (cx82 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O2" "-g" "--opt-notes"
+                                  "--opt-notes-fn" "bvh8-aabb8-mask" "--opt-notes-fn" "w4e-aabb8-st!" "--json" "--bin" x8o2) ""))
          (rx81 (if (fx= (vec-ref cx81 0) 0) (sh/exec-cmd (list x8o1) "") (vec 1 "" "cx81 failed")))
          (rx82 (if (fx= (vec-ref cx82 0) 0) (sh/exec-cmd (list x8o2) "") (vec 1 "" "cx82 failed")))
          (f-sm (fx+ (ck (and (fx= (vec-ref cx81 0) 0) (fx= (vec-ref cx82 0) 0) (fx= (vec-ref rx81 0) 0) (fx= (vec-ref rx82 0) 0)
                              (equal (s/trim (vec-ref rx81 1)) (s/trim (vec-ref rx82 1)))
-                             (s/contains (vec-ref cx82 1) "\"into\":[\"walk64\"]")
-                             (s/contains (vec-ref cx82 1) "\"walk-st!\"]"))
+                             (w4e-small-opt-notes-ok-p (vec-ref cx82 1)))
                       "w4e <64-fn single-pass -O2 with nonempty H-inline plan still inlines bvh8-aabb8-mask & w4e-aabb8-st!"
                       (cat (vec-ref rx82 1) (cat (vec-ref cx82 2) (vec-ref rx82 2))))
                     (if (fx= (len objdump) 0)
