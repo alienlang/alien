@@ -71,7 +71,7 @@
          (bin (sh/path-join pdir "ptx_extract"))
          (_ws (sh/write-atomic src (ptx-extractor-src) 384))
          (build (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                   (cat "-I" pdir) "-Iext/ml" src "-o" bin) ""))
+                                   (cat "-I" pdir) "-Iext/ml" src "-o" bin "-lm") ""))
          (_bb (check (cat "compile PTX extractor: " (at build 2)) (fx= 0 (at build 0))))
          (run (sh/exec-cmd (list bin) ""))
          (_rb (check (cat "run PTX extractor: rc=" (str (at run 0))) (fx= 0 (at run 0))))
@@ -110,14 +110,14 @@
   (let ((r (run-ptxas ptxas ptx tmpdir gpu-name)))
     (cond
       ((eq 'ok (car r))
-       (let ((_z (assert-zero-spills gpu-name (cdr r) 9)))
-         (print (cat "[M10] ptxas 0-spill PASS: 9 kernels compile clean on " gpu-name))
+       (let ((_z (assert-zero-spills gpu-name (cdr r) 12)))
+         (print (cat "[M10] ptxas 0-spill PASS: 12 kernels compile clean on " gpu-name))
          t))
       ((s/contains (cdr r) "is not defined for option 'gpu-name'")
        (let ((_m (print (cat "[SKIP] ptxas " gpu-name ": this ptxas does not support it")))) t))
       (t (check (cat "ptxas " gpu-name ": " (cdr r)) nil)))))
 
-;; Certifies ptxas 0-spill compile of all 9 kernels for sm_80, sm_86 and sm_90 (sm_100 when supported).
+;; Certifies ptxas 0-spill compile of all 12 kernels for sm_80, sm_86 and sm_90 (sm_100 when supported).
 (def- ptxas-cert! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas-opt (ptxas-path)))
     (if (null ptxas-opt)
@@ -130,15 +130,15 @@
              (_ex (extract-ptx! cc tmpdir ptx))
              (r80 (run-ptxas ptxas ptx tmpdir "sm_80"))
              (_80 (check (cat "ptxas sm_80: " (cdr r80)) (eq 'ok (car r80))))
-             (_s80 (assert-zero-spills "sm_80" (cdr r80) 9))
+             (_s80 (assert-zero-spills "sm_80" (cdr r80) 12))
              (r86 (run-ptxas ptxas ptx tmpdir "sm_86"))
              (_86 (check (cat "ptxas sm_86: " (cdr r86)) (eq 'ok (car r86))))
-             (_s86 (assert-zero-spills "sm_86" (cdr r86) 9))
+             (_s86 (assert-zero-spills "sm_86" (cdr r86) 12))
              (r90 (run-ptxas ptxas ptx tmpdir "sm_90"))
              (_90 (check (cat "ptxas sm_90: " (cdr r90)) (eq 'ok (car r90))))
-             (_s90 (assert-zero-spills "sm_90" (cdr r90) 9))
+             (_s90 (assert-zero-spills "sm_90" (cdr r90) 12))
              (_100 (ptxas-cert-optional! ptxas ptx tmpdir "sm_100")))
-        (print "[M10] ptxas 0-spill PASS: 9 kernels compile clean on sm_80, sm_86 AND sm_90")
+        (print "[M10] ptxas 0-spill PASS: 12 kernels compile clean on sm_80, sm_86 AND sm_90")
         t))))
 
 ;; Builds a 2-op plan (FILL f32[4] 1.5, ARANGE f32 4) with 2 declared outputs.
@@ -1421,7 +1421,7 @@
          (ptx-path (sh/path-join tmpdir "plan_ops_g4.ptx"))
          (_ex (extract-ptx! cc tmpdir ptx-path))
          (km (split-ptx-module (read-file ptx-path)))
-         (_k (check "split 9 plan kernels" (fx= 9 (length (map-keys km)))))
+         (_k (check "split 12 plan kernels" (fx= 12 (length (map-keys km)))))
          (lcg (build-mock-launcher! tmpdir rt-bin mock-so "0" "m10_mock_cuda_g4"))
          (cpu (expect-ok "g4 cpu session" (rt/rt-start rt-bin "cpu")))
          (cuda (expect-ok "g4 cuda session" (rt/rt-start lcg "cuda")))

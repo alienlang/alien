@@ -776,6 +776,7 @@ static bool rt_cgraph_abort_capture(RtState *st) {
 
 static void rt_dma_rmsnorm_prepare_capture(RtState *st);
 
+static bool rt_optim_sync_inexact_steps(RtState *st, char *ec, char *eb, size_t esz);
 static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
     if (pg_id >= 0 && !rt_dist_graph_decl_ok(pg_id, errcode, errbuf, errsz)) {
         rt_dist_graph_note_decl_fail();
@@ -833,6 +834,13 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
         if (st->cu.cuEventCreate(&st->cu.cap_rejoin_ev, 2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
             st->cu.cap_rejoin_ev = NULL;
         }
+    }
+    if (!rt_optim_sync_inexact_steps(st, errcode, errbuf, errsz)) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
+        if (!errcode || !errcode[0])
+            return rt_cgraph_fail(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
+                                  "CUDA synchronization failed while refreshing optimizer step before graph capture");
+        return false;
     }
     CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
     if (r != CUDA_SUCCESS) {
@@ -1037,7 +1045,7 @@ static bool rt_cgraph_handles_live(RtState *st, RtCudaGraph *cg) {
     uint64_t allocations = st->cuda_allocs + st->cuda_reuses;
     if (cg->ref_allocations == allocations && cg->ref_active_handles == st->active_handles) return true;
     for (int i = 0; i < cg->n_ref_handles; ++i) {
-        if (!rt_lookup_handle(st, cg->ref_handles[i])) return false;
+        if (!rt_lookup_any(st, cg->ref_handles[i])) return false;
     }
     cg->ref_allocations = allocations;
     cg->ref_active_handles = st->active_handles;
@@ -1075,6 +1083,9 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
     }
     if (local_ok) {
         local_ok = rt_dma_cap_graph_validate(st, slot, local_ec, local_eb, sizeof(local_eb));
+    }
+    if (local_ok) {
+        local_ok = rt_optim_cgraph_check_and_note(st, cg, repeat, false, local_ec, local_eb, sizeof(local_eb));
     }
     if (is_dist) {
         if (local_ok) {
@@ -1118,6 +1129,7 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         CUresult r = launch(exec, stream);
         if (r != CUDA_SUCCESS) {
             st->cuda_launches += (uint64_t)it;
+            if (it > 0) (void)rt_optim_cgraph_check_and_note(st, cg, it, true, NULL, NULL, 0);
             if (eh_slot) eh_slot->rel_steps += cg->emb_hist_pushes * it;
             st->poisoned = true;
             if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
@@ -1126,6 +1138,7 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         }
     }
     st->cuda_launches += (uint64_t)repeat;
+    (void)rt_optim_cgraph_check_and_note(st, cg, repeat, true, NULL, NULL, 0);
     if (eh_slot) eh_slot->rel_steps += cg->emb_hist_pushes * repeat;
     st->comp_any_slot_epoch = st->comp_epoch ? st->comp_epoch : 1u;
     if (!rt_dma_cap_graph_post_launch(st, slot, stream, errcode, errbuf, errsz)) return false;
@@ -1177,8 +1190,8 @@ static bool rt_cgraph_free(RtState *st, int id, char *errcode, char *errbuf, siz
 static bool rt_cuda_copy_into(RtState *st, RtSlot *src, RtSlot *dst,
                               char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !st->cu.loaded || !src || !dst || !src->is_cuda || !dst->is_cuda ||
-        src->dtype != dst->dtype || src->numel != dst->numel || src->nbytes != dst->nbytes) {
-        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "COPY_INTO requires matching CUDA slots");
+        rt_slot_is_readonly(dst) || src->dtype != dst->dtype || src->numel != dst->numel || src->nbytes != dst->nbytes) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "COPY_INTO requires matching writable CUDA slots");
     }
     if (src->nbytes == 0 || src->dev_ptr == dst->dev_ptr) return true;
     CUresult r;
