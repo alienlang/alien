@@ -547,7 +547,7 @@
          (probe-bin (sh/path-join tdir "periodic_probe"))
          (tgt (host-alien-target))
          (_ (compile-aln-driver root (sh/path-join root "tests/audio_rt/periodic_probe_driver.aln") probe-obj))
-         (rcb (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+         (rcb (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                                  "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
                                  "--out-obj" cb-obj) ""))
          (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))

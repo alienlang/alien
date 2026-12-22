@@ -1,5 +1,5 @@
 /* tests/audio_rt/native_shim_test.c -- minimal C ABI/vtable/pthread bridge for Pure-Alien
- * tests/audio_rt/native_shim_driver.aln (trivial/mock callbacks live in audio_test_cb_s.aln). */
+ * tests/audio_rt/native_shim_driver.aln (trivial/mock/float callbacks live in audio_test_cb_s.aln). */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <pthread.h>
@@ -18,26 +18,26 @@
 #include "native/adsp_fifo.h"
 #include "native/adsp_gate.h"
 #include "native/adsp_swap_rack.h"
+#include "audio_test_cb_s.h" /* `--emit-header` of audio_test_cb_s.aln, generated next to the build objects. */
 
 ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);
-/* Exact `--emit-header` prototypes of audio_test_cb_s.aln (int64_t/pointer args only) behind 1-line exact-signature wrappers
- * (IP widens each integer/pointer arg): no C callback ever reads undefined upper-32-bit or mismatched integer/FP registers. */
+/* audio_test_cb_s.aln `--emit-header` prototypes (any drift is a hard compile error) sit behind 1-line exact-signature
+ * wrappers (IP widens each integer/pointer arg; W_P/SWAP_K unpack channel arrays only when f > 0): no callback reads
+ * undefined upper-32-bit or FP registers. */
 #define IP(p) ((int64_t)(uintptr_t)(p))
-#define W_K(T, n) extern int64_t atcb_##n(void); static T w_##n(void) { return (T)atcb_##n(); }
-#define W_US(n, P) extern int64_t atcb_##n(P *, int64_t); static int32_t w_##n(void *u, void *s) { return (int32_t)atcb_##n((P *)u, IP(s)); }
-#define W_4(n, B, C, D) extern int64_t atcb_##n(int64_t, int64_t, int64_t, int64_t); static int32_t w_##n(void *s, B b, C c, D d) { return (int32_t)atcb_##n(IP(s), IP(b), IP(c), IP(d)); }
+#define W_K(T, n) static T w_##n(void) { return (T)atcb_##n(); }
+#define W_US(n, P) static int32_t w_##n(void *u, void *s) { return (int32_t)atcb_##n((P *)u, IP(s)); }
+#define W_4(n, B, C, D) static int32_t w_##n(void *s, B b, C c, D d) { return (int32_t)atcb_##n(IP(s), IP(b), IP(c), IP(d)); }
+#define W_P(n, ...) static int32_t n(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; return f ? (int32_t)atcb_##__VA_ARGS__ : ADSP_OK; }
 W_K(uint32_t, u32_0) W_K(uint32_t, u32_1) W_K(uint32_t, u32_2) W_K(uint32_t, u32_3) W_K(uint32_t, u32_8) W_K(uint32_t, u32_16) W_K(uint32_t, u32_17)
 W_K(uint32_t, u32_32) W_K(uint32_t, u32_64) W_K(uint32_t, u32_128) W_K(uint32_t, u32_huge) W_K(uint64_t, hash_dup) W_US(dmi_xrun, const uint32_t)
 W_US(aa_gstate, const uint32_t) W_US(aa_start, uint32_t) W_US(aa_rstop, uint32_t) W_US(aa_close, uint32_t) W_4(ok4, uint32_t, const float *, uint32_t)
 W_4(bs, uint32_t, const double *, uint32_t) W_4(err_pos4, const float *const *, float *const *, uint32_t) W_4(err_unst4, const float *const *, float *const *, uint32_t)
-extern int64_t atcb_ok1(int64_t), atcb_ok3(int64_t, int64_t, int64_t), atcb_err_unst2(int64_t, int64_t), atcb_rp(int64_t, int64_t, int64_t), atcb_pos_zero(int64_t, uint32_t *);
-extern int64_t atcb_zero_8(uint64_t *, int64_t), atcb_zero_ilv2(int64_t, int64_t, uint32_t *, int64_t), atcb_dmi_read(uint32_t *, int64_t, uint32_t *, int64_t);
-extern int64_t atcb_aa_wait(uint64_t *, int64_t, int64_t, uint32_t *, int64_t);
-static int32_t w_ok1(const void *s) { return (int32_t)atcb_ok1(IP(s)); } static int32_t w_ok3(void *s, uint32_t id, double v) { (void)v; return (int32_t)atcb_ok3(IP(s), id, 0); }
+static int32_t w_ok1(const void *s) { return (int32_t)atcb_ok1(IP(s)); } static int32_t w_ok3(void *s, uint32_t id, double v) { return (int32_t)atcb_ok3(IP(s), id, v); }
 static int32_t w_rp(void *s, const struct adsp_event *e, uint32_t n) { return (int32_t)atcb_rp(IP(s), IP(e), n); } static int32_t w_err_unst2(void *s, uint32_t r) { return (int32_t)atcb_err_unst2(IP(s), r); }
 static int32_t w_pos_zero(const void *s, uint32_t *p) { return (int32_t)atcb_pos_zero(IP(s), p); } static int32_t w_zero_8(void *s, uint32_t r) { return (int32_t)atcb_zero_8((uint64_t *)s, r); }
-static int32_t w_zero_ilv2(void *s, const float *i, float *o, uint32_t n) { return (int32_t)atcb_zero_ilv2(IP(s), IP(i), (uint32_t *)(void *)o, n); }
-static int32_t w_dmi_read(void *u, void *s, float *d, int32_t n) { return (int32_t)atcb_dmi_read((uint32_t *)u, IP(s), (uint32_t *)(void *)d, n); }
+static int32_t w_zero_ilv2(void *s, const float *i, float *o, uint32_t n) { return (int32_t)atcb_zero_ilv2(IP(s), IP(i), o, n); }
+static int32_t w_dmi_read(void *u, void *s, float *d, int32_t n) { return (int32_t)atcb_dmi_read((uint32_t *)u, IP(s), d, n); }
 static int32_t w_aa_wait(void *u, void *s, int32_t c, int32_t *n, int64_t t) { return (int32_t)atcb_aa_wait((uint64_t *)u, IP(s), c, (uint32_t *)(void *)n, t); }
 
 struct dup_spy_slab { float last_val0; uint32_t total_frames; };
@@ -64,6 +64,9 @@ _Static_assert(sizeof(struct adsp_shim_stats) == 96 && sizeof(struct adsp_spsc_f
                    OF(adsp_ca_ctx, extra_out_chans, 224) && OF(adsp_ca_duplex_ctx, last_frame0_valid, 296) && OF(adsp_shim_stats, callbacks_rejected_unready, 8) &&
                    OF(adsp_shim_stats, chunk_errors, 48) && OF(adsp_shim_stats, ts_discontinuities, 56) && OF(adsp_shim_stats, frames_rendered, 72) &&
                    OF(adsp_shim_stats, restarts, 80) && OF(adsp_shim_stats, min_callback_frames, 88) && OF(adsp_shim_stats, max_callback_frames, 92) &&
+                   OF(adsp_swap_rack, swap_errors, 464) && OF(adsp_swap_rack, xfade_samples_rendered, 472) && OF(adsp_swap_rack, process_errors, 488) &&
+                   sizeof(struct adsp_aa_input_ops) == 32 && OF(adsp_aa_input_ops, get_xrun_count, 16) && OF(adsp_aa_duplex_ctx, gate, 0) &&
+                   OF(adsp_ca_duplex_ctx, gate, 0) && OF(dup_spy_slab, total_frames, 4) &&
                    OF(adsp_spsc_fifo, cap_frames, 8) && OF(adsp_spsc_fifo, chans, 12) && OF(adsp_spsc_fifo, mask, 16) && OF(adsp_spsc_fifo, wr_idx, 128) &&
                    OF(adsp_spsc_fifo, rd_idx, 256) && ADSP_AA_STATE_CLOSED == 12 && ADSP_AA_STATE_DISCONNECTED == 13,
                "native_shim_test ABI layout mismatch (AAUDIO_STREAM_STATE_CLOSED == 12, DISCONNECTED == 13)");
@@ -101,14 +104,12 @@ static int32_t wrap_proc_val_spy(void *s, const float *const *i, float *const *o
 static int32_t wrap_proc_extra_idx(void *s, const float *const *i, float *const *o, uint32_t n) { int32_t rc = adsp_w1_gain_mix_process(s, i, o, n);
   if (rc == ADSP_OK && o && o[1]) { float m = (float)(__atomic_fetch_add(&g_ns.c[1], 1, __ATOMIC_RELAXED) + 1) * 10.0f; for (uint32_t f = 0u; f < n; f++) o[1][f] = m; } return rc;
 }
-static int32_t swap_kA(void *s, const float *const *i, float *const *o, uint32_t n) { int32_t rc = adsp_w1_gain_mix_process(s, i, o, n); if (rc == ADSP_OK && o) for (uint32_t f = 0u; f < n; f++) { o[0][f] = 1.0f; o[1][f] = -1.0f; } return rc; }
-static int32_t swap_kB(void *s, const float *const *i, float *const *o, uint32_t n) { int32_t rc = adsp_w1_gain_mix_process(s, i, o, n); if (rc == ADSP_OK && o) for (uint32_t f = 0u; f < n; f++) { o[0][f] = 3.0f; o[1][f] = 5.0f; } return rc; }
-static int32_t swap_ip1(void *s, const float *const *i, float *const *o, uint32_t n) { (void)s; for (uint32_t f = 0u; f < n; f++) { float x0 = i[0][f], x1 = i[1][f]; o[0][f] = x0; o[1][f] = x1; } return ADSP_OK; }
-static int32_t swap_ip3(void *s, const float *const *i, float *const *o, uint32_t n) { (void)s; for (uint32_t f = 0u; f < n; f++) { float x0 = i[0][f], x1 = i[1][f]; o[0][f] = 3.0f * x0; o[1][f] = 3.0f * x1; } return ADSP_OK; }
+#define SWAP_K(n, a, b) static int32_t n(void *s, const float *const *i, float *const *o, uint32_t f) { int32_t rc = adsp_w1_gain_mix_process(s, i, o, f); \
+  return (rc == ADSP_OK && o && f) ? (int32_t)atcb_fill2(o[0], o[1], f, a, b) : rc; }
+SWAP_K(swap_kA, 1.0f, -1.0f) SWAP_K(swap_kB, 3.0f, 5.0f) W_P(swap_ip1, swap_ip(i[0], i[1], o[0], o[1], f, 1)) W_P(swap_ip3, swap_ip(i[0], i[1], o[0], o[1], f, 3))
 static int32_t swap_pa(void *s, const struct adsp_event *e, uint32_t n) { g_ns.c[4] += (int32_t)n; return adsp_w1_gain_mix_ring_push_n(s, e, n); }
 static int32_t swap_pb(void *s, const struct adsp_event *e, uint32_t n) { g_ns.c[5] += (int32_t)n; return adsp_w1_gain_mix_ring_push_n(s, e, n); }
-static int32_t ds_proc(void *s, const float *const *i, float *const *o, uint32_t n) { struct dup_spy_slab *st = (struct dup_spy_slab *)s; if (n > 0u) st->last_val0 = i[2][0];
-  st->total_frames += n; for (uint32_t c = 0u; c < 2u; c++) memset(o[c], 0, (size_t)n * sizeof(float)); return 0; }
+W_P(ds_proc, ds_proc(s, i[2], o[0], o[1], f))
 
 const struct adsp_kernel_vtable *ns_vt(int32_t kind) {
   static struct adsp_kernel_vtable vts[19]; static int inited = 0;
@@ -131,14 +132,8 @@ const struct adsp_kernel_vtable *ns_vt(int32_t kind) {
 int32_t ns_gate_op(struct adsp_gate *g, int32_t op) {
   return !g ? -1 : op == 0 ? (adsp_gate_publish_ready(g), 0) : (op == 1 ? adsp_gate_open(g) : (op == 2 ? (adsp_gate_mark_gap(g), 0) : adsp_gate_close_and_wait(g, 10000000ull)));
 }
-int32_t ns_prod_try(struct adsp_producer_gate *pg) { int32_t ok = adsp_producer_try_enter(pg); if (ok) adsp_producer_leave(pg); return ok; }
-#define SR_LD(p, f) __atomic_load_n(&(p)->f, __ATOMIC_RELAXED)
 uint32_t ns_sr_act_lat(const struct adsp_swap_rack *r) { return adsp_swap_rack_active_latency(r); }
 uint32_t ns_sr_act_idx(const struct adsp_swap_rack *r) { return adsp_swap_rack_active_idx(r); } uint32_t ns_sr_state(const struct adsp_swap_rack *r) { return adsp_swap_rack_state(r); }
-void ns_sr_tele(struct adsp_swap_rack *r, uint64_t *o) { o[0] = SR_LD(r, swaps_completed); o[1] = SR_LD(r, xfade_samples_rendered); o[2] = SR_LD(r, swap_errors); o[3] = SR_LD(r, process_errors); }
-void ns_read_stats(const struct adsp_shim_stats *s, uint64_t *o) { o[0] = SR_LD(s, callbacks_rejected_unready); o[1] = SR_LD(s, ts_discontinuities); o[2] = SR_LD(s, chunk_errors); o[3] = SR_LD(s, restarts); }
-void ns_dup_ca_info(const struct adsp_ca_duplex_ctx *c, const struct adsp_ca_duplex_stats *d, uint64_t *o) { o[0] = c->ts_baseline_valid; o[1] = c->last_frame0_valid; o[2] = SR_LD(d, ts_discontinuities); }
-uint64_t ns_dup_acct_disc(const struct adsp_aa_duplex_account *a) { return SR_LD(a, discarded_resync_frames); }
 
 /* ---- Pause-hook, stale, live producer, race, and swap-rack TSan pthread workers ---- */
 struct pause_handle { uint32_t entered, release, exited; int32_t is_aa, frames, result; void *ctx; float *b0, *b1; pthread_t th; };
@@ -246,13 +241,8 @@ void *ns_aa_mgr_new(int32_t m, uint32_t er, uint64_t gt, uint64_t st) {
 int32_t ns_aa_mgr_start(void *ve, uint32_t sr, int32_t sk) { return adsp_aa_manager_start_or_restart(&((struct aa_mgr_env *)ve)->mgr, ns_vt(0), sr, sk==1?select_alt_cb:(sk==2?fail_sel_cb:NULL), NULL, NULL, NULL); }
 int32_t ns_aa_mgr_poll(void *ve, uint32_t sr, int32_t sk) { return adsp_aa_manager_poll_teardown(&((struct aa_mgr_env *)ve)->mgr, ns_vt(0), sr, sk==1?select_alt_cb:NULL, NULL, NULL, NULL); }
 static int32_t dca_pull(void *u, uint32_t nf, const struct adsp_ca_timestamp *t, float *const *c, uint32_t nc) { (void)u; (void)t; for (uint32_t i = 0u; i < nc; i++) memset(c[i], 0, (size_t)nf * sizeof(float)); return ADSP_CA_OK; }
-void *ns_dca_pull_fn(void) { return (void *)(uintptr_t)dca_pull; }
-int32_t ns_dup_aa_init(struct adsp_aa_duplex_ctx *c, void *sl, uint32_t sr, void *mi, uint32_t lw, uint32_t hw,
-                       struct adsp_spsc_fifo *cf, struct adsp_spsc_fifo *ff, struct adsp_spsc_fifo *sf, struct adsp_aa_duplex_account *ac, int32_t og) {
-  struct adsp_aa_input_ops ops = { mi, w_dmi_read, w_dmi_xrun, NULL };
-  int32_t rc = adsp_aa_duplex_ctx_init(c, ns_vt(7), sl, sr, 64u, 1u, 1u, 1u, 1u, NULL, &ops, 128u, lw, hw, cf, ff, sf, NULL, ac);
-  if (rc == 0 && og) adsp_gate_open(&c->gate); return rc;
-}
+/* Mock fn pointers for the driver's direct duplex ctx inits: 0 = CoreAudio capture pull, 1 = AAudio read, 2 = xrun count. */
+void *ns_fn(int32_t k) { return k == 0 ? (void *)(uintptr_t)dca_pull : (k == 1 ? (void *)(uintptr_t)w_dmi_read : (void *)(uintptr_t)w_dmi_xrun); }
 struct swap_stress_h { struct adsp_swap_rack *rack; int stop, rt_err; pthread_t rt_t, pr_t; };
 static void *ss_rt(void *u) {
   struct swap_stress_h *c = (struct swap_stress_h *)u; float i0[64], i1[64], o0[64], o1[64];
