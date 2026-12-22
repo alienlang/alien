@@ -911,9 +911,11 @@
                               (call-void "rt_w1s_gc_scan_range_2gen" sa (+ sa 8) ns ne os oe to_slot is_maj)))
                           (set! rp (+ rp 8))))))))
               (xa-append-fast try-roots hnd-roots))))
-        '(routine "rt_w1s_gc_scan_all_roots_minor" ((tc i64) (ns i64) (nsz i64) (to_slot i64)) -> () (attrs noguard)
-           (tailcall "rt_w1s_gc_scan_all_roots" tc ns (+ ns nsz) 0 0 to_slot 0 1))
-        '(routine "rt_w1s_gc_scan_minor_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64)) -> (i64) (attrs noguard)
+        '(routine "rt_w1s_gc_scan_all_roots_minor" ((tc i64) (ns i64) (nsz i64) (to_slot i64)) -> (i64) (attrs noguard)
+           (let ((s i64 (load i64 (i64->ptr to_slot) 0)))
+             (call-void "rt_w1s_gc_scan_all_roots" tc ns (+ ns nsz) 0 0 to_slot 0 1)
+             (ret s)))
+        '(routine "rt_w1s_gc_scan_minor_loop" ((scan_s i64) (to_p_in i64) (lpe_in i64) (ns i64) (nsz i64)) -> (i64) (attrs noguard)
            (tailcall "rt_w1s_gc_scan_major_loop" scan_s to_p_in ns nsz 0 0))
         (xa-be-wasm-diet-scan-major-rt emb-p fast-gc-p))))))
 
@@ -1722,7 +1724,7 @@
 ;; Shared routine names stripped of ext-bytes/mut-bytes arms when those types are absent.
 (def- xa-be-wasm-eb-names ()
   '("rt_w1d_hash_d" "rt_wasm_retguard" "rt_gc_scan_obj" "rt_w1s_gc_scan_major_loop"
-    "rt_w1s_gc_scan_minor_loop" "rt_w1s_arena_evac_val" "rt_w1s_arena_evac_nur" "rt_w1s_evac_slots"
+    "rt_w1s_gc_scan_minor_loop" "rt_w1s_gc_scan_minor_fast_loop" "rt_w1s_gc_scan_remset_minor" "rt_w1s_arena_evac_val" "rt_w1s_arena_evac_nur" "rt_w1s_evac_slots"
     "rt_w1s_remset_ptr_obj_p" "rt_w1s_gc_scan_obj_2gen" "rt_w1s_gc_scan_obj_minor"))
 
 ;; Shared routine names referencing static 6 KiB `rt_d_byte_strs`, rewritten to lazy BSS `rt_wasm_byte_tab` when compact.
