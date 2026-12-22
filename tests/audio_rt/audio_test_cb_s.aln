@@ -1,5 +1,6 @@
 ;;; Shared freestanding zero-GC Typed Alien-S test kernel callbacks for audio_rt C-ABI bridges
-;;; (`tests/audio_rt/audio_test_cb_s.aln`; zero GC, zero libc, zero UND, STV_HIDDEN).
+;;; (`tests/audio_rt/audio_test_cb_s.aln`; zero GC, zero libc, zero UND, zero `.rodata`, STV_HIDDEN).
+;;; Compiled with `--alien-s --hidden --allow-fp-simd`; C bridges `-include` its `--emit-header` prototypes.
 
 ;; Return constant 0u.
 (def atcb_u32_0 () -> i64 (return 0))
@@ -32,10 +33,10 @@
 ;; Return full-duplex spy layout hash 0x55AA.
 (def atcb_hash_spy () -> i64 (return 21930))
 
-;; 1-arg / 2-arg / 3-arg / 4-arg no-op ADSP_OK (0) callbacks.
+;; 1-arg / 2-arg / 3-arg (`param_set(slab, id, double)`) / 4-arg no-op ADSP_OK (0) callbacks.
 (def atcb_ok1 ((a i64)) -> i64 (return 0))
 (def atcb_ok2 ((a i64) (b i64)) -> i64 (return 0))
-(def atcb_ok3 ((a i64) (b i64) (c i64)) -> i64 (return 0))
+(def atcb_ok3 ((a i64) (b i64) (v f64)) -> i64 (return 0))
 (def atcb_ok4 ((a i64) (b i64) (c i64) (d i64)) -> i64 (return 0))
 
 ;; Positive error (1) and ADSP_ERR_UNSTABLE (-5) test callbacks.
@@ -62,12 +63,12 @@
         (set! i (+ i 1)))))
   (return 0))
 
-;; Zero `2 * frames` interleaved stereo float32 words in `out` (u32 `frames` masked defensively) and return 0.
-(def atcb_zero_ilv2 ((slab i64) (in_p i64) (out (ptr u32 mut)) (frames i64)) -> i64
+;; Zero `2 * frames` interleaved stereo floats in `out` (u32 `frames` masked defensively) and return 0.
+(def atcb_zero_ilv2 ((slab i64) (in_p i64) (out (ptr f32 mut)) (frames i64)) -> i64
   (if (and (not (ptr-null? out)) (> (bit-and frames 4294967295) 0))
     (let ((i i64 0) (n i64 (shl (bit-and frames 4294967295) 1)))
       (while (< i n)
-        (ptr-put-u32! out i 0)
+        (ptr-put-f32! out i 0.0)
         (set! i (+ i 1)))))
   (return 0))
 
@@ -94,12 +95,12 @@
   (return (if (ptr-null? u) 0 (ptr-load-u32 u 1))))
 
 ;; Mock AAudio duplex read: increment `u->reads` (u32[2]), zero `d[0..nf)` (i32 `nf` sign-extended), return i32[0].
-(def atcb_dmi_read ((u (ptr u32 mut)) (s i64) (d (ptr u32 mut)) (nf_raw i64)) -> i64
+(def atcb_dmi_read ((u (ptr u32 mut)) (s i64) (d (ptr f32 mut)) (nf_raw i64)) -> i64
   (if (ptr-null? u) (return -1))
   (ptr-put-u32! u 2 (+ (ptr-load-u32 u 2) 1))
   (let* ((n32 i64 (bit-and nf_raw 4294967295)) (nf i64 (if (>= n32 2147483648) (- n32 4294967296) n32)))
     (if (and (not (ptr-null? d)) (> nf 0))
-      (let ((i i64 0)) (while (< i nf) (ptr-put-u32! d i 0) (set! i (+ i 1))))))
+      (let ((i i64 0)) (while (< i nf) (ptr-put-f32! d i 0.0) (set! i (+ i 1))))))
   (let ((rv i64 (ptr-load-u32 u 0)))
     (return (if (>= rv 2147483648) (- rv 4294967296) rv))))
 
@@ -151,3 +152,87 @@
   (if (= (ptr-load-u32 u 7) 2) (ptr-put-u32! u 2 12))
   (let ((rv i64 (ptr-load-u32 u 5)))
     (return (if (>= rv 2147483648) (- rv 4294967296) rv))))
+
+;; ---- `--allow-fp-simd` float mock kernels (C wrappers unpack each `float *const *` channel array) ----
+
+;; Zero `n` floats at `p` (+0.0f bit patterns, matching `memset(p, 0, n * sizeof(float))`).
+(def- zero_f32 ((p (ptr f32 mut)) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (ptr-put-f32! p i 0.0)
+      (set! i (+ i 1))))
+  (return 0))
+
+;; Native `ds_proc` spy over `dup_spy_slab {float last_val0; u32 total_frames}`: last_val0 = in2[0] (n > 0),
+;; total_frames += n (mod 2^32), zero out0/out1[0..n), return ADSP_OK (0).
+(def atcb_ds_proc ((slab (ptr u32 mut)) (in2 (ptr f32)) (o0 (ptr f32 mut)) (o1 (ptr f32 mut)) (n i64)) -> i64
+  (if (> n 0) (ptr-put-u32! slab 0 (bit-and (f32->bits (ptr-load-f32 in2 0)) 4294967295)))
+  (ptr-put-u32! slab 1 (bit-and (+ (ptr-load-u32 slab 1) n) 4294967295))
+  (call-leaf zero_f32 o0 n)
+  (call-leaf zero_f32 o1 n)
+  (return 0))
+
+;; Swap-rack in-place kernels: per frame load in0/in1, then store copies (k == 1) or `3.0f * x` (k == 3).
+(def atcb_swap_ip ((i0 (ptr f32)) (i1 (ptr f32)) (o0 (ptr f32 mut)) (o1 (ptr f32 mut)) (n i64) (k i64)) -> i64
+  (let ((f i64 0))
+    (while (< f n)
+      (let ((x0 f32 (ptr-load-f32 i0 f)) (x1 f32 (ptr-load-f32 i1 f)))
+        (if (= k 3)
+          (progn (ptr-put-f32! o0 f (f32* 3.0 x0)) (ptr-put-f32! o1 f (f32* 3.0 x1)))
+          (progn (ptr-put-f32! o0 f x0) (ptr-put-f32! o1 f x1))))
+      (set! f (+ f 1))))
+  (return 0))
+
+;; Swap-rack marker kernels: after `process`, store out0[f] = a, out1[f] = b for f < n; return ADSP_OK (0).
+(def atcb_fill2 ((o0 (ptr f32 mut)) (o1 (ptr f32 mut)) (n i64) (a f32) (b f32)) -> i64
+  (let ((f i64 0))
+    (while (< f n)
+      (ptr-put-f32! o0 f a)
+      (ptr-put-f32! o1 f b)
+      (set! f (+ f 1))))
+  (return 0))
+
+;; Duplex `spy_proc` over `spy_slab {float last_val[4096]; u32 val_len, total_frames; float last_cap0, last_far0}`
+;; (u32 word view): per frame record in2[i] (first 4096), out0[i] = in1[i], out1[i] = 0.5f * in0[i] (in that order),
+;; then last_cap0/last_far0 = in0[0]/in1[0] (n > 0) and total_frames += n (mod 2^32); return 0.
+(def atcb_spy_proc ((s (ptr u32 mut)) (in0 (ptr f32)) (in1 (ptr f32)) (in2 (ptr f32)) (o0 (ptr f32 mut)) (o1 (ptr f32 mut)) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((vl i64 (ptr-load-u32 s 4096)))
+        (if (< vl 4096)
+          (progn (ptr-put-u32! s vl (bit-and (f32->bits (ptr-load-f32 in2 i)) 4294967295)) (ptr-put-u32! s 4096 (+ vl 1)))))
+      (ptr-put-f32! o0 i (ptr-load-f32 in1 i))
+      (ptr-put-f32! o1 i (f32* (ptr-load-f32 in0 i) 0.5))
+      (set! i (+ i 1))))
+  (if (> n 0)
+    (progn (ptr-put-u32! s 4098 (bit-and (f32->bits (ptr-load-f32 in0 0)) 4294967295)) (ptr-put-u32! s 4099 (bit-and (f32->bits (ptr-load-f32 in1 0)) 4294967295))))
+  (ptr-put-u32! s 4097 (bit-and (+ (ptr-load-u32 s 4097) n) 4294967295))
+  (return 0))
+
+;; Duplex `mock_aa_read` over `mock_aa_in` (u32 view `m`, u64 view `m64`; src floats at u32 index 10):
+;; mode 1 zero-fills n and returns ret_val; mode 2 zero-fills/returns clamp(ret_val); disconn_on_read returns -899;
+;; else copies min(avail, (u32)n) ring frames, advancing pos/avail/frames_read_R and the xrun_rise_on_drain countdown.
+;; (Signed i32 fields are read as `x - 2^32` when `x >= 2^31`; no `call-leaf` keeps every pointer in a live register.)
+(def atcb_mock_aa_read ((m (ptr u32 mut)) (m64 (ptr u64 mut)) (s i64) (dst (ptr f32 mut)) (n i64)) -> i64
+  (ptr-put-u32! m 3 (bit-and (+ (ptr-load-u32 m 3) 1) 4294967295))
+  (let* ((mode i64 (ptr-load-u32 m 0)) (rw i64 (ptr-load-u32 m 7))
+         (rv i64 (if (>= rw 2147483648) (- rw 4294967296) rw))
+         (zn i64 (if (= mode 1) n (if (< rv 0) n (if (> rv n) n rv)))) (i i64 0))
+    (if (or (= mode 1) (= mode 2))
+      (progn
+        (while (< i zn) (ptr-put-f32! dst i 0.0) (set! i (+ i 1)))
+        (return (if (= mode 1) rv zn))))
+    (if (not (= (ptr-load-u32 m 6) 0)) (return -899))
+    (let* ((pos i64 (ptr-load-u32 m 1)) (avail i64 (ptr-load-u32 m 2)) (nu i64 (bit-and n 4294967295))
+           (take i64 (if (> nu avail) avail nu)) (rise i64 (ptr-load-u32 m 5)))
+      (while (< i take)
+        (ptr-put-f32! dst i (bits->f32 (ptr-load-u32 m (+ 10 (bit-and (+ pos i) 4095)))))
+        (set! i (+ i 1)))
+      (ptr-put-u32! m 1 (bit-and (+ pos take) 4294967295))
+      (ptr-put-u32! m 2 (- avail take))
+      (ptr-put-u64! m64 4 (+ (ptr-load-u64 m64 4) take))
+      (if (and (> rise 0) (< rise 2147483648))
+        (progn
+          (ptr-put-u32! m 5 (- rise 1))
+          (if (= rise 1) (ptr-put-u32! m 4 (bit-and (+ (ptr-load-u32 m 4) 1) 4294967295)))))
+      (return take))))
