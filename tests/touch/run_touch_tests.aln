@@ -252,6 +252,18 @@
 (def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
   (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c" (ios-leaf-obj dir)))
 
+;; Emit ios_smoke_abi.c and compile Pure-Alien tests/touch/test_ios_smoke.aln into dir; returns (rc . srcs).
+(def- ios-smoke-prepare ((dir str)) -> (pair i64 (list str)) (!io !exec !fs-ro)
+  (let* ((shim-c (cat dir "/ios_smoke_abi.c"))
+         (obj (cat dir "/test_ios_smoke.o"))
+         (e1 (run "Emit iOS smoke C-ABI boundary forwarder"
+               (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                     "tests/touch/ios_smoke_abi_emit.aln" shim-c)))
+         (e2 (if (= e1 0)
+               (build-aln-obj "iOS smoke" "tests/touch/test_ios_smoke.aln" "ffi,io,fs,fs-ro" obj)
+               1)))
+    (cons (+ e1 e2) (list obj shim-c))))
+
 ;; Core iOS suite body (dev + release mocks + ASan + cross) using resolved clang.
 (def- ios-suite-with-clang ((dir str) (assets str) (clang str))
   -> i64 (!io !exec !fs !fs-ro)
@@ -261,10 +273,15 @@
          (common (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                        "-Iext/touch/core" "-Iext/touch/ios"))
          (adapter (ios-adapter dir))
-         (f1 (run "iOS full mock-host compile"
-               (append common
-                 (append (list "ext/touch/ios/test_ios_smoke.c")
-                   (append (core-srcs) (append adapter (list "-o" ios-bin)))))))
+         (smoke (ios-smoke-prepare dir))
+         (smoke-rc (car smoke))
+         (smoke-srcs (cdr smoke))
+         (f1 (if (= smoke-rc 0)
+               (run "iOS full mock-host compile"
+                 (append common
+                   (append (cons "-Wframe-larger-than=262144" smoke-srcs)
+                     (append (core-srcs) (append adapter (list "-pthread" "-o" ios-bin))))))
+               1))
          (f2 (if (= f1 0)
                (run "iOS full mock-host suite"
                  (list ios-bin (cat assets "/counter.ambc")
@@ -289,12 +306,13 @@
                (valgrind "iOS checked-counter Valgrind"
                  (list counter-bin (cat assets "/counter.ambc")))
                1))
-         (f7 (run "iOS release host compile"
-               (append common
-                 (append (list "-DALIEN_TOUCH_RELEASE"
-                               "ext/touch/ios/test_ios_smoke.c")
-                   (append (core-srcs)
-                     (append adapter (list "-o" release-bin)))))))
+         (f7 (if (= smoke-rc 0)
+               (run "iOS release host compile"
+                 (append common
+                   (append (cons "-DALIEN_TOUCH_RELEASE" (cons "-Wframe-larger-than=262144" smoke-srcs))
+                     (append (core-srcs)
+                       (append adapter (list "-pthread" "-o" release-bin))))))
+               1))
          (f8 (if (= f7 0)
                (audit-no-reload "iOS release zero-reload-symbol audit" release-bin nil)
                1))
@@ -307,9 +325,11 @@
                   (list release-bin (cat assets "/counter.ambc")
                         (cat assets "/pulse_feed.ambc")))
                 1))
-         (f8c (ios-asan "iOS smoke" (cat dir "/ios-asan")
-                (cons "ext/touch/ios/test_ios_smoke.c" (append (core-srcs) adapter))
-                (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+         (f8c (if (= smoke-rc 0)
+                (ios-asan "iOS smoke" (cat dir "/ios-asan")
+                  (append smoke-srcs (append (core-srcs) adapter))
+                  (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
+                1))
          (f8d (ios-asan "R15 iOS regressions" (cat dir "/r15-asan")
                 (cons "tests/touch/test_r15_regress.c" (append (core-srcs) adapter))
                 (list (cat assets "/r15_textfield.ambc"))))
@@ -641,6 +661,8 @@
       "lib/touch/am_jni_leaf_s.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/test_ios_leaf_s.aln"
+      "tests/touch/ios_smoke_abi_emit.aln"
+      "tests/touch/test_ios_smoke.aln"
       "tests/touch/test_jni_leaf_s.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
@@ -710,7 +732,6 @@
         (list "ext/touch/ios/am_ios_reconciler.c")
         (list "ext/touch/ios/AMUIKitMockRuntime.c")
         ;; Catch stack-resident mock view tables even without sanitizer runtimes.
-        (list "ext/touch/ios/test_ios_smoke.c" "-Wframe-larger-than=262144")
         (list "tests/touch/test_r15_regress.c" "-Wframe-larger-than=262144")
         (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM")
         (list "tests/touch/test_r72_mcache_thrash.c")
@@ -782,9 +803,12 @@
                      (cons w1b-o (cons "tests/touch/touch_test_abi.c" (core-srcs)))
                      (list "-DAM_TEST_WITH_PTHREAD" "-pthread") nil)
                    1))
-             (f2 (ubsan-valgrind clang-opt "iOS smoke" (cat dir "/ios-ubsan")
-                   (cons "ext/touch/ios/test_ios_smoke.c" (append (core-srcs) adapter)) nil
-                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+             (f2s (ios-smoke-prepare dir))
+             (f2 (if (= (car f2s) 0)
+                   (ubsan-valgrind clang-opt "iOS smoke" (cat dir "/ios-ubsan")
+                     (append (cdr f2s) (append (core-srcs) adapter)) (list "-pthread")
+                     (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
+                   1))
              (f3 (ubsan-valgrind clang-opt "R15 iOS regressions" (cat dir "/r15-ubsan")
                    (cons "tests/touch/test_r15_regress.c" (append (core-srcs) adapter)) nil
                    (list tf)))
