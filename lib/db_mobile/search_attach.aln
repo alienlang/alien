@@ -167,13 +167,7 @@
   ;; Trailing zero padding bytes to align n up to a 4-byte boundary (0..3).
   (def pad4-len ((n i64)) -> i64 (fxand (fx- 4 (fxand n 3)) 3))
   ;; Byte length (1..5) of canonical unsigned LEB128 encoding for u32 value v.
-  (def uvarint-hdr-len ((v i64)) -> i64
-    (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
-
-  ;; Decode unsigned 60-bit LE integer at off in ext-bytes, returning -1 if top 4 bits are nonzero.
-  (def- read-u60-ext ((raw ext-bytes) (off i64)) -> i64
-    (let ((lo (ext-bytes-u32-at raw off)) (hi (ext-bytes-u32-at raw (fx+ off 4))))
-      (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))
+  (def uvarint-hdr-len ((v i64)) -> i64 (su/uvarint-hdr-len v))
 
   ;; Decode canonical signed 61-bit two's-complement integer at off in ext-bytes; returns (values val ok?).
   (def- read-i61-ext ((raw ext-bytes) (off i64)) -> (values i64 bool)
@@ -638,7 +632,7 @@
                 (o-bi (ext-bytes-u32-at raw 40)) (o-po (ext-bytes-u32-at raw 44))
                 (o-pi (ext-bytes-u32-at raw 48)) (o-pd (ext-bytes-u32-at raw 52))
                 (res0 (ext-bytes-u32-at raw 56)) (tot (ext-bytes-u32-at raw 60))
-                (tid (read-u60-ext raw 64)) (dver (read-u60-ext raw 72)) (sid (read-u60-ext raw 80))
+                (tid (seg/read-u60-ext raw 64)) (dver (seg/read-u60-ext raw 72)) (sid (seg/read-u60-ext raw 80))
                 (rk-has (not (fx= (fxand flags 1) 0))) (rk-desc (not (fx= (fxand flags 2) 0)))
                 (exp-nb (if (fx= nt 0) 0 (fx/ (fx+ nt (fx- (ADMF-BLOCK-SIZE) 1)) (ADMF-BLOCK-SIZE))))
                 (stride (doc-stride nf)) (body-end (fx- n 4)))
@@ -1241,7 +1235,7 @@
         ((not (fx= (ext-bytes-u32-at raw 4) (ADMD-VERSION))) (res/Err (SsegBadVersion)))
         ((not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4)))) (res/Err (SsegBadCrc)))
         (t
-         (let* ((tid (read-u60-ext raw 8)) (dver (read-u60-ext raw 16)) (sid (read-u60-ext raw 24))
+         (let* ((tid (seg/read-u60-ext raw 8)) (dver (seg/read-u60-ext raw 16)) (sid (seg/read-u60-ext raw 24))
                 (nd (ext-bytes-u32-at raw 32)) (dcnt (ext-bytes-u32-at raw 36))
                 (acnt (ext-bytes-u32-at raw 40)) (tot (ext-bytes-u32-at raw 44))
                 (bbytes (fx/ (fx+ nd 7) 8)) (body-end (fx- n 4)))
