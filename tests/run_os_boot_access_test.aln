@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_boot_access_test.aln -- AlienOS boot, package and keystore decision roots: runtime and Lean 4 gate
 ;;;
-;;; Verifies track bpk-1-proven-boot-lean (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 3, 12 and 13):
+;;; Verifies track bpk-1-proven-boot-lean (docs/designs/os/alien-os-boot-pkg-keystore-design.md Sections 3, 12 and 13):
 ;;;   1. Appendix D: all 24 root lines and 161 witness tuples, parsed from the design document and evaluated against
 ;;;      lib/os_boot_access.aln, each restated byte-exactly as a closed `decide` theorem in OsBootAccessSafety.lean;
 ;;;      the root 6 branch witness set and the supplementary witnesses, at runtime and in Lean.
@@ -37,7 +37,7 @@
 
 ;; The design document, relative to the repository root.
 (def- design-doc () -> str
-  "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md")
+  "docs/designs/os/alien-os-boot-pkg-keystore-design.md")
 
 ;; One witness: root number, 1-based index within its Appendix D line (0 for supplementary witnesses), expected
 ;; result (1 or 0 for Boolean roots), arguments, bracket label and the Lean theorem name.

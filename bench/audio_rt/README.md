@@ -1,6 +1,6 @@
 # `audio_rt` Matched-Algorithm Benchmarks
 
-Reproducible parity-gated benchmarks for `lib/audio_rt` (Wave 2 Slice 5), providing `[LINUX]` development indicators and V8/JSC WebAssembly SIMD128 engine runs alongside the benchmark specification in [`docs/ALIEN-AUDIO-DSP-DESIGN.md`](../../docs/ALIEN-AUDIO-DSP-DESIGN.md) sections 10.1 through 10.6.
+Reproducible parity-gated benchmarks for `lib/audio_rt` (Wave 2 Slice 5), providing `[LINUX]` development indicators and V8/JSC WebAssembly SIMD128 engine runs alongside the benchmark specification in [`docs/designs/audio/alien-audio-dsp-design.md`](../../docs/designs/audio/alien-audio-dsp-design.md) sections 10.1 through 10.6.
 
 ## Scope, Parity Gate, and Methodology Disclosures
 

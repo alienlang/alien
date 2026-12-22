@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_dev_access_test.aln -- HW-HAL Proven Device Access adversarial runtime & Lean 4 formal gate
 ;;;
-;;; Verifies track ahal-1-proven-dev-lean (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 4 and 11):
+;;; Verifies track ahal-1-proven-dev-lean (docs/designs/os/alien-os-hw-hal-design.md Sections 4 and 11):
 ;;;   1. Runtime parity of all 28 roots of lib/os_dev_access.aln with their H1..H27 statements: the 117
 ;;;      Appendix C.7 witness tuples, 112,000 boundary-biased mutation checks (28 x 4,000) and 136,432
 ;;;      exhaustive small-domain checks (Roots 9, 8, 26, 25 and 24).
@@ -1063,7 +1063,7 @@
          (pin (car (lean-witness-pins)))
          (weak (s/replace-all txt pin (cat "/- " pin " -/\ntheorem Obl_W_chain_pos :\n    True := trivial")))
          (sdecoy (s/replace-all txt pin (cat "private def decoy : String := \"" pin "\"\ntheorem Obl_W_chain_pos :\n    True := trivial")))
-         (doc (read-file (sh/path-join root "docs/ALIEN-OS-HW-HAL-DESIGN.md")))
+         (doc (read-file (sh/path-join root "docs/designs/os/alien-os-hw-hal-design.md")))
          (lib-src (read-file (sh/path-join root "lib/os_dev_access.aln")))
          (ok t)
          (ok (chk (fx= (len (lean-witness-pins)) 117) "117 pinned witness theorems" ok))

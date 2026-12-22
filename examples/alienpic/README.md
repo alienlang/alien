@@ -29,7 +29,7 @@ Verify end-to-end with Alien + Node:
 
 ## 2. Build & Install Native iOS App on Your iPhone (UIKit + SwiftUI)
 
-See [`ios/README.md`](./ios/README.md) for the complete personal Apple Developer Team signing workflow:
+See [`ios/README.md`](ios/README.md) for the complete personal Apple Developer Team signing workflow:
 
 ```sh
 cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/LocalSigning.xcconfig
@@ -43,7 +43,7 @@ Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `A
 
 ## 4. Zero-Server Full-Stack Web Playground (Web · DB · Warehouse · ML)
 
-Launch the live GitHub Pages deployment at **[https://alienlang.github.io/alien/playground/](https://alienlang.github.io/alien/playground/)** or see [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **Alien-UI + AlienWeb + AlienDB + AlienDW + Alien-ML + AlienAI Mini-GPT** in WebAssembly with zero backend server:
+Launch the live GitHub Pages deployment at **[https://alienlang.github.io/alien/playground/](https://alienlang.github.io/alien/playground/)** or see [`playground/README.md`](playground/README.md) to build the static in-browser IDE hosting **Alien-UI + AlienWeb + AlienDB + AlienDW + Alien-ML + AlienAI Mini-GPT** in WebAssembly with zero backend server:
 
 ```sh
 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground
@@ -52,7 +52,7 @@ Launch the live GitHub Pages deployment at **[https://alienlang.github.io/alien/
 
 ## 5. Multi-Platform Universal AlienMVC + AlienDB Reference (`examples/alienpic/mvc/`)
 
-To see AlienPic sharing **one pure AlienMVC schema** ([`mvc/alienpic_schema.aln`](./mvc/alienpic_schema.aln)) and **one checked AlienDB store** ([`mvc/alienpic_store.aln`](./mvc/alienpic_store.aln)) across **Web SSR/REST/SyncBroker**, **AlienTouch (`AM_PROFILE_UI_V1`)**, **Native Desktop (`DiskDb` + `DisplayList` PNG)**, and **AlienOS (2-domain capability isolation + compositor IPC)**, see [`examples/alienpic/mvc/README.md`](./mvc/README.md), the **[Alien App Builder Guide](../../docs/ALIEN-APP-BUILDER-GUIDE.md)**, and the **[AlienMVC User Guide](../../docs/ALIEN-MVC-GUIDE.md)**.
+To see AlienPic sharing **one pure AlienMVC schema** ([`mvc/alienpic_schema.aln`](mvc/alienpic_schema.aln)) and **one checked AlienDB store** ([`mvc/alienpic_store.aln`](mvc/alienpic_store.aln)) across **Web SSR/REST/SyncBroker**, **AlienTouch (`AM_PROFILE_UI_V1`)**, **Native Desktop (`DiskDb` + `DisplayList` PNG)**, and **AlienOS (2-domain capability isolation + compositor IPC)**, see [`examples/alienpic/mvc/README.md`](mvc/README.md), the **[Alien App Builder Guide](../../docs/app-builder.md)**, and the **[AlienMVC User Guide](../../docs/mvc.md)**.
 
 ```sh
 ./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
@@ -60,4 +60,4 @@ To see AlienPic sharing **one pure AlienMVC schema** ([`mvc/alienpic_schema.aln`
 
 ## 4. AlienPic Studio (Opt-In Companion Mobile Pillar Bridges)
 
-See [`studio/README.md`](./studio/README.md) for the opt-in **AlienPic Studio** showcase connecting `touch.bridges` (`touch.bridge.{ml,audio,media,db}.v1`) to live `ext/ml_mobile/` bit-exact quantization and dot-product kernels with zero core `lib/touch` bloat.
+See [`studio/README.md`](studio/README.md) for the opt-in **AlienPic Studio** showcase connecting `touch.bridges` (`touch.bridge.{ml,audio,media,db}.v1`) to live `ext/ml_mobile/` bit-exact quantization and dot-product kernels with zero core `lib/touch` bloat.

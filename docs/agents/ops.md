@@ -17,7 +17,7 @@ Each recurring job below lists its target cadence, reproducible repository comma
    - **Cadence & SLA:** Every `6h` (stale if `> 12h` since last completed audit when `origin/main` has advanced with code/bench/doc changes).
    - **Commands & Scope:** Check live `Makefile` tool/target counts, `build/alien --help` flags, Lean 4 proof totals, and GitHub GFM `#heading` anchors; refresh stale local CPU benchmark suites during quiet windows (`uptime` well below core count), sync SVGs and Markdown via `make update-bench-docs`, and delegate fixable trailing benchmark gaps to owning workstreams without duplicating active work.
    - **Verification Gates:** `./tools/scripts/sync-doc-links.aln --check` (`0` errors, `0` drift), `./tools/scripts/update-bench-docs.aln --check`, `make check-test-hygiene`, and `make check-pre-push`.
-   - **Reference:** [`docs/agents/docs.md`](docs.md), [`docs/agents/perf.md`](perf.md), [`docs/WRITING-STYLE-GUIDE.md`](../WRITING-STYLE-GUIDE.md).
+   - **Reference:** [`docs/agents/docs.md`](docs.md), [`docs/agents/perf.md`](perf.md), [`docs/writing-style-guide.md`](../writing-style-guide.md).
 
 2. **Daily Engineering Changelog**
    - **Cadence & SLA:** Daily at `00:05 America/Los_Angeles` (`08:05 UTC` in PST / `07:05 UTC` in PDT) (stale if previous calendar day's `docs/changelog/YYYY-MM-DD.md` is missing more than `2h` past midnight PT on any day with landed commits).
@@ -26,7 +26,7 @@ Each recurring job below lists its target cadence, reproducible repository comma
 
 3. **Perf-Guard Continuous Ratchet & Longitudinal Benchmark History**
    - **Cadence & SLA:** Every `4h` and post-wave (stale if `> 8h` with new `src/`, `lib/`, or `tools/` commits on `origin/main`).
-   - **Commands & Scope:** Run `make check-perf-guard` (and `make check-perf-guard RATCHET=1` when metrics tighten), append commit-indexed snapshots via `make record-bench-history` into [`bench/history/`](../../bench/history/README.md) (`core_compile.jsonl`, `perf_guard.jsonl`, `suites_summary.jsonl`), and check historical regressions via `make check-bench-regressions` while enforcing [`docs/TRADEOFF-FRAMEWORK.md`](../TRADEOFF-FRAMEWORK.md).
+   - **Commands & Scope:** Run `make check-perf-guard` (and `make check-perf-guard RATCHET=1` when metrics tighten), append commit-indexed snapshots via `make record-bench-history` into [`bench/history/`](../../bench/history/README.md) (`core_compile.jsonl`, `perf_guard.jsonl`, `suites_summary.jsonl`), and check historical regressions via `make check-bench-regressions` while enforcing [`docs/tradeoff-framework.md`](../tradeoff-framework.md).
    - **Verification Gates:** `make check-perf-guard`, `make check-perf-guard-diff`, `make check-bench-regressions`, and `make check-pre-push`.
 
 4. **CI, Self-Hosting Fixed-Point & Multi-Target Health Watch**

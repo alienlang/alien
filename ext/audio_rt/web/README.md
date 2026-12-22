@@ -1,6 +1,6 @@
 # Alien `audio_rt` Web AudioWorklet Runtime (`ext/audio_rt/web/`)
 
-Zero-dependency ES modules implementing the Web AudioWorklet host glue and capture-generation controller specified in [docs/ALIEN-AUDIO-DSP-DESIGN.md](../../../docs/ALIEN-AUDIO-DSP-DESIGN.md) (sections 5.6, 8.3, and 8.5).
+Zero-dependency ES modules implementing the Web AudioWorklet host glue and capture-generation controller specified in [docs/designs/audio/alien-audio-dsp-design.md](../../../docs/designs/audio/alien-audio-dsp-design.md) (sections 5.6, 8.3, and 8.5).
 
 ## Modules
 
