@@ -128,149 +128,29 @@
       (cons 'ok (probe-ptxas-list cands)))))
 
 ;; ===========================================================================
-;; Decode Variant Generator & Module Discovery
+;; Module Discovery & Decode-Variant Inventory Check
 ;; ===========================================================================
 
-;; Returns the C11 source of dump_pa.c used to emit paged-attention and quantized KV decode PTX variants.
-(def- decode-gen-c-source () -> str
-  (string-join
-    (list
-      "#define RT_PA_GEN_ONLY 1"
-      "#define RT_KVQ_GEN_ONLY 1"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <stdint.h>"
-      "#include <stdbool.h>"
-      "#include <string.h>"
-      "#ifdef HAVE_RT_PA"
-      "#include \"rt_cuda_paged_attn.h\""
-      "#endif"
-      "#ifdef HAVE_RT_KVQ"
-      "#include \"rt_cuda_kv_quant.h\""
-      "#endif"
-      "int main(int argc, char **argv) {"
-      "    if (argc < 2) return 1;"
-      "    const char *outdir = argv[1];"
-      "    int Ds[2] = {64, 128};"
-      "    int GCs[4] = {1, 2, 4, 8};"
-      "#ifdef HAVE_RT_PA"
-      "    for (int bf16 = 0; bf16 <= 1; ++bf16) {"
-      "        for (int di = 0; di < 2; ++di) {"
-      "            for (int gi = 0; gi < 4; ++gi) {"
-      "                int D = Ds[di], GC = GCs[gi];"
-      "                if (!bf16 && D == 128 && GC == 8) continue;"
-      "                RtPaBuf buf = { NULL, 0, 0, false };"
-      "                bool ok = (bf16 && GC == 8) ? rt_pa_gen_decode_mma_ptx(&buf, D, true)"
-      "                                            : rt_pa_gen_decode_ptx(&buf, bf16, D, GC, true);"
-      "                if (!ok) {"
-      "                    fprintf(stderr, \"gen failed bf16=%d D=%d GC=%d\\n\", bf16, D, GC);"
-      "                    return 2;"
-      "                }"
-      "                char kname[96];"
-      "                rt_pa_kernel_name(kname, sizeof(kname), bf16, D, GC);"
-      "                char fpath[512];"
-      "                snprintf(fpath, sizeof(fpath), \"%s/%s.ptx\", outdir, kname);"
-      "                FILE *f = fopen(fpath, \"wb\");"
-      "                if (!f) return 3;"
-      "                fwrite(buf.p, 1, buf.n, f);"
-      "                fclose(f);"
-      "                printf(\"rt_cuda_paged_attn.h %s\\n\", kname);"
-      "                free(buf.p);"
-      "            }"
-      "        }"
-      "    }"
-      "#endif"
-      "#ifdef HAVE_RT_KVQ"
-      "    int seen[RT_KVQ_NVAR] = {0};"
-      "    for (int fp8 = 0; fp8 < 2; ++fp8)"
-      "        for (int bf16 = 0; bf16 < 2; ++bf16)"
-      "            for (int sc_f16 = 0; sc_f16 < 2; ++sc_f16)"
-      "                for (int di = 0; di < 2; ++di)"
-      "                    for (int gi = 0; gi < 4; ++gi) {"
-      "                        int D = Ds[di], GC = GCs[gi];"
-      "                        if (!bf16 && D == 128 && GC == 8) continue;"
-      "                        int variant = rt_kvq_variant_idx(fp8, bf16, sc_f16, D, GC);"
-      "                        if (variant < 0) continue;"
-      "                        if (variant >= RT_KVQ_NVAR) return 4;"
-      "                        if (seen[variant]++) continue;"
-      "                        RtKvqBuf buf = {0};"
-      "                        bool ok = bf16 ? rt_kvq_gen_decode_mma_ptx(&buf, fp8, sc_f16, D, true)"
-      "                                       : rt_kvq_gen_decode_f32_ptx(&buf, fp8, sc_f16, D, GC, true);"
-      "                        if (!ok) return 2;"
-      "                        char kname[96], fpath[512];"
-      "                        rt_kvq_kernel_name(kname, sizeof(kname), fp8, bf16, sc_f16, D, GC);"
-      "                        snprintf(fpath, sizeof(fpath), \"%s/%s.ptx\", outdir, kname);"
-      "                        FILE *f = fopen(fpath, \"wb\");"
-      "                        if (!f) return 3;"
-      "                        fwrite(buf.p, 1, buf.n, f);"
-      "                        fclose(f);"
-      "                        printf(\"rt_cuda_kv_quant.h %s\\n\", kname);"
-      "                        free(buf.p);"
-      "                    }"
-      "#endif"
-      "    return 0;"
-      "}")
-    "\n"))
+;; Counts discovered modules whose header equals hdr and whose id starts with prefix pfx.
+(def- count-mod-prefix ((mods (list (tuple str str str))) (hdr str) (pfx str) (acc i64)) -> i64
+  (if (null mods)
+    acc
+    (let ((m (car mods)))
+      (count-mod-prefix (cdr mods) hdr pfx
+                        (if (and (equal (at m 1) hdr) (s/starts-with (at m 0) pfx)) (fx+ acc 1) acc)))))
 
-;; Returns t iff every byte in s[i..n) is in [A-Za-z0-9_.-].
-(def- safe-variant-chars-p ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    t
-    (let ((b (byte s i)))
-      (if (or (word-p b) (fx= b 46) (fx= b 45))
-        (safe-variant-chars-p s (fx+ i 1) n)
-        nil))))
-
-;; Returns t iff kname is a safe single basename (no '/', '\\', '..', NUL, or leading '.'/'-').
-(def- safe-variant-name-p ((kname str)) -> bool
-  (let ((n (len kname)))
-    (and (fx> n 0)
-         (fx<= n 128)
-         (not (fx= (byte kname 0) 46))
-         (not (fx= (byte kname 0) 45))
-         (not (s/contains kname ".."))
-         (safe-variant-chars-p kname 0 n))))
-
-;; Reads each emitted `<header> <kname>` PTX file from td into a module tuple #(id header ptx).
-(def- read-emitted-variants ((lines (list str)) (td str) (acc (list (tuple str str str))))
-    -> (list (tuple str str str)) !fs-ro
-  (if (null lines)
-    (reverse acc)
-    (let ((parts (s/split-ws (car lines))))
-      (if (fx< (length parts) 2)
-        (read-emitted-variants (cdr lines) td acc)
-        (let* ((hdr (car parts))
-               (kname (cadr parts)))
-          (if (not (safe-variant-name-p kname))
-            (error (cat "Unsafe emitted variant kernel name: " kname))
-            (let ((ptx-path (sh/path-join td (cat kname ".ptx"))))
-              (if (sh/symlink-p ptx-path)
-                (error (cat "Refusing symlinked emitted variant PTX: " ptx-path))
-                (let ((ptx (read-file ptx-path)))
-                  (read-emitted-variants (cdr lines) td (cons (vec (cat hdr "::" kname) hdr ptx) acc)))))))))))
-
-;; Compiles and runs the C11 decode variant generator in a temp dir to emit paged-attention / KV-quant PTX modules.
-(def- extract-decode-variants ((ext-ml-dir str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
-  (let ((have-pa (sh/file-p (sh/path-join ext-ml-dir "rt_cuda_paged_attn.h")))
-        (have-kvq (sh/file-p (sh/path-join ext-ml-dir "rt_cuda_kv_quant.h"))))
-    (if (and (not have-pa) (not have-kvq))
-      nil
-      (sh/with-temp-dir "decode-audit"
-        (lambda (td)
-          (let* ((src (sh/path-join td "dump_pa.c"))
-                 (exe (sh/path-join td "dump_pa"))
-                 (_w (write-file src (decode-gen-c-source)))
-                 (base (list cc-bin "-std=c11" "-O2" "-I" ext-ml-dir))
-                 (f1 (if have-pa (append base (list "-DHAVE_RT_PA=1")) base))
-                 (f2 (if have-kvq (append f1 (list "-DHAVE_RT_KVQ=1")) f1))
-                 (cc-cmd (append f2 (list src "-o" exe)))
-                 (r1 (sh/exec-cmd cc-cmd "")))
-            (if (not (fx= (at r1 0) 0))
-              (error (cat "Decode generator exited " (str (at r1 0)) ": " (s/trim (at r1 2))))
-              (let ((r2 (sh/exec-cmd (list exe td) "")))
-                (if (not (fx= (at r2 0) 0))
-                  (error (cat "Decode generator exited " (str (at r2 0)) ": " (s/trim (at r2 2))))
-                  (read-emitted-variants (s/split-lines (at r2 1)) td nil))))))))))
+;; Verifies that generated overlays provide the exact 51 paged-attention (15) + KV-quant (36) decode variants.
+(def- assert-decode-variant-inventory ((mods (list (tuple str str str)))) -> bool
+  (let ((n-pa (count-mod-prefix mods "rt_cuda_paged_attn_ptx.h" "rt_cuda_paged_attn_ptx.h::RT_PA_DEC_" 0))
+        (n-kvq (count-mod-prefix mods "rt_cuda_kv_quant_ptx.h" "rt_cuda_kv_quant_ptx.h::RT_KVQ_DEC_" 0)))
+    (cond
+      ((not (fx= n-pa 15))
+       (error (cat "audit-all-ptx-sass: expected 15 RT_PA_DEC_*_PTX decode variants, got " (str n-pa))))
+      ((not (fx= n-kvq 36))
+       (error (cat "audit-all-ptx-sass: expected 36 RT_KVQ_DEC_*_PTX decode variants, got " (str n-kvq))))
+      ((not (fx= (fx+ n-pa n-kvq) 51))
+       (error (cat "audit-all-ptx-sass: expected 51 total decode variants, got " (str (fx+ n-pa n-kvq)))))
+      (t t))))
 
 ;; Returns t iff path ends with .h, .c, or .inc.
 (def- c-source-path-p ((p str)) -> bool
@@ -306,6 +186,11 @@
         t
         (has-version-directive-loop (cdr lines))))))
 
+;; Returns t iff ptx is a non-placeholder module: non-blank and declaring at least one .entry
+;; (zero-byte placeholder arrays left in retired headers are never counted or staged for ptxas).
+(def- real-ptx-module-p ((ptx str)) -> bool
+  (and (fx> (len (s/trim ptx)) 0) (s/contains ptx ".entry")))
+
 ;; Filters extracted C arrays from one file to those holding PTX modules.
 (def- filter-ptx-arrays ((fname str) (arrs (list (pair str str))) (acc (list (tuple str str str))))
     -> (list (tuple str str str))
@@ -313,8 +198,9 @@
     acc
     (let* ((name (car (car arrs)))
            (ptx (cdr (car arrs))))
-      (if (or (s/contains (pc/ascii-lower name) "ptx")
-              (has-version-directive-loop (s/split-lines ptx)))
+      (if (and (real-ptx-module-p ptx)
+               (or (s/contains (pc/ascii-lower name) "ptx")
+                   (has-version-directive-loop (s/split-lines ptx))))
         (filter-ptx-arrays fname (cdr arrs) (cons (vec (cat fname "::" name) fname ptx) acc))
         (filter-ptx-arrays fname (cdr arrs) acc)))))
 
@@ -358,7 +244,7 @@
     (let* ((p (car arrs))
            (nm (car p))
            (ptx (cdr p)))
-      (if (and (equal nm want) (has-version-directive-loop (s/split-lines ptx)))
+      (if (and (equal nm want) (real-ptx-module-p ptx) (has-version-directive-loop (s/split-lines ptx)))
         (keep-named-ptx-array fname want (cdr arrs) (cons (vec (cat fname "::" nm) fname ptx) acc))
         (keep-named-ptx-array fname want (cdr arrs) acc)))))
 
@@ -392,6 +278,7 @@
                                (let* ((ents (sys-readdir td))
                                       (files (if (pairp ents) (walk-c-files-entries td ents nil) nil))
                                       (ov-mods (discover-static-loop (s/sort-strings files) nil))
+                                      (_inv (assert-decode-variant-inventory ov-mods))
                                       (pr-mods (extract-plan-recsys-overlay ext-ml-dir td cc-bin)))
                                  (append ov-mods pr-mods))))))))
                   (_rm (sh/rm-rf raw-td)))
@@ -399,15 +286,14 @@
                (at r 1)
                (error (cat "audit-all-ptx-sass: PTX overlay discovery failed: " (str (at r 1))))))))))))
 
-;; Collects #(id header ptx) for every static, build-time generated, and dynamic PTX module under ext/ml.
+;; Collects #(id header ptx) for every static and build-time generated PTX module (including all 51 decode variants).
 (def- discover-all-ptx-modules ((ext-ml-dir str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
   (let* ((ents (sys-readdir ext-ml-dir))
          (raw-files (if (pairp ents) (walk-c-files-entries ext-ml-dir ents nil) nil))
          (sorted-files (s/sort-strings raw-files))
          (static-mods (discover-static-loop sorted-files nil))
-         (gen-mods (discover-generated-ptx-overlays ext-ml-dir cc-bin))
-         (dyn-mods (extract-decode-variants ext-ml-dir cc-bin)))
-    (append static-mods gen-mods dyn-mods)))
+         (gen-mods (discover-generated-ptx-overlays ext-ml-dir cc-bin)))
+    (append static-mods gen-mods)))
 
 ;; ===========================================================================
 ;; PTX Entry Splitting & Target Detection

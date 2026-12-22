@@ -3,7 +3,7 @@
 ;;; Emits C11 *_ptx.h overlay headers into --out-dir directly from Pure-Alien (--caps none)
 ;;; PTX emitters with zero checked-in PTX dumps, zero Python, and zero nvcc.
 ;;; Usage:
-;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir DIR [--only NAME]
+;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir DIR [--only NAME] [--lib-dir LIB]
 ;;;   NAME in: all (default), sym, fp8, swish-ln, jagged-bmm-attn, sm90a,
 ;;;            nccl-p2p, dist-shm-dma, cublaslt-silu, dist-oneshot, 8gpu-scale,
 ;;;            cuda-kernels, recsys-v2, recsys, lora, paged-attn, plan-ops,
@@ -15,8 +15,15 @@
 ;;;            quant-suite, sparse24, cublaslt-fp4, flash-bwd-v2, moe-w4-tc,
 ;;;            whisper, omni, deepseek-mla, recsys-quant, vlm, ep8-train,
 ;;;            mamba2, train-fused, mxfp4, safetensors, sampling, llama4,
-;;;            flash-fa4-cg2-sm100, bulk-io, streams, dist-twoshot, elastic-tbe,
-;;;            cuda-optim
+;;;            flash-fa4-cg2-sm100, bulk-io, streams, dist-twoshot, elastic-tbe, cuda-optim,
+;;;            qwen3-tp8, qwen3-vl-tp8, llama3-argmax, llama3-pp, nccl-opt,
+;;;            q3-bf16-moe, grammar, llama3-tp4, colred, dist-fast,
+;;;            dist-oneshot-p2p, topk-fast,
+;;;            recsys-e2e-fp8, dw-stream, cuda-cast, recsys-e2e, shampoo,
+;;;            optim-guard, hybrid-tbe, interact-bmm, tbe-fast, hstu-fast,
+;;;            fp8-qgemm, quant-matmul, kv-xfer,
+;;;            quant, quant-w4-turbo, kimi-fp8, kv-quant,
+;;;            vulkan-spirv, metal-msl
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -87,103 +94,12 @@
 (import emit_cuda_optim :as copt)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
+(import emit_ml_ptx_path :as pth)
 (import sh :as sh)
 
-;; True when sys-lstat tuple st describes a regular file (S_IFREG).
-(def- reg-stat-p ((st any)) -> bool
-  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
-
-;; True when sys-lstat tuple st describes a real directory (S_IFDIR, never symlink)
-;; that is not world-writable without the sticky bit (allows 0700/0755/0775 and sticky 01777 /tmp).
-(def- dir-stat-p ((st any)) -> bool
-  (and (not (null st))
-       (fx= (fxand (nth 2 st) 61440) 16384)
-       (or (fx= (fxand (nth 2 st) 2) 0)
-           (not (fx= (fxand (nth 2 st) 512) 0)))))
-
-;; Runs sys-lstat under xa-try, returning (cons 'ok st) or (cons 'err nil) on ELOOP/EACCES/ENOTDIR.
-(def- safe-lstat ((path str)) -> (pair sym any) (!fs-ro !try)
-  (let ((r (xa-try (lambda () (sys-lstat path)))))
-    (if (and (vecp r) (eq (at r 0) 'ok))
-      (cons 'ok (at r 1))
-      (cons 'err nil))))
-
-;; Strips trailing slashes from p while preserving "/".
-(def- strip-slashes ((p str) (n i64)) -> str
-  (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
-    (strip-slashes p (fx- n 1))
-    (sub p 0 n)))
-
-;; Walks every prefix of p via safe-lstat; returns true iff every existing prefix is a real
-;; non-symlink directory (failing closed on symlinks, non-directories, or stat errors).
-(def- safe-dir-prefixes-p ((p str) (i i64) (n i64)) -> bool (!fs-ro !try)
-  (cond
-    ((fx> i n) t)
-    ((and (fx< i n) (not (fx= (byte p i) 47)))
-     (safe-dir-prefixes-p p (fx+ i 1) n))
-    (t
-     (let ((pfx (sub p 0 i)))
-       (if (or (fx= (len pfx) 0) (equal pfx "."))
-         (safe-dir-prefixes-p p (fx+ i 1) n)
-         (let ((lr (safe-lstat pfx)))
-           (cond
-             ((not (eq (car lr) 'ok)) nil)
-             ((null (cdr lr)) (safe-dir-prefixes-p p (fx+ i 1) n))
-             ((not (dir-stat-p (cdr lr))) nil)
-             (t (safe-dir-prefixes-p p (fx+ i 1) n)))))))))
-
-;; Validates --out-dir syntactically and against symlinked/non-directory prefixes, returning
-;; the normalized path or nil on any unsafe path (empty, NUL, "..", symlink, or non-dir).
-(def- validate-out-dir ((raw str)) -> (? str) (!fs-ro !try)
-  (let ((n (len raw)))
-    (if (or (fx= n 0) (fx>= (bytes-find-byte raw 0 0) 0))
-      nil
-      (let ((q (strip-slashes raw n)))
-        (if (or (equal q "..")
-                (fx>= (string-find (cat "/" q "/") "/../" 0) 0)
-                (not (safe-dir-prefixes-p q (if (fx= (byte q 0) 47) 1 0) (len q))))
-          nil
-          q)))))
-
-;; Ensures dir exists as a real non-symlink directory, catching ELOOP/EACCES/ENOTDIR fail-closed.
-(def- ensure-safe-dir ((dir str)) -> bool (!io !fs !fs-ro !try)
-  (let ((mr (xa-try (lambda () (sh/mkdir-p dir)))))
-    (if (not (and (vecp mr) (eq (at mr 0) 'ok) (at mr 1)))
-      (progn (print-err (cat "emit_ml_ptx: failed creating output directory: " dir)) nil)
-      (let ((lr (safe-lstat dir)))
-        (if (and (eq (car lr) 'ok) (dir-stat-p (cdr lr)))
-          t
-          (progn (print-err (cat "emit_ml_ptx: refusing non-directory or symlink output dir: " dir)) nil))))))
-
-;; Writes content atomically only when changed, re-verifying the full ancestor prefix chain,
-;; directory trust, and target regularity immediately before publication (strongest fail-closed
-;; confinement available in Alien stdlib, which has no openat/O_NOFOLLOW primitive).
-(def- write-if-changed ((dir str) (fname str) (content str)) -> bool (!io !fs !fs-ro !try)
-  (let* ((pfx-ok (safe-dir-prefixes-p dir (if (and (fx> (len dir) 0) (fx= (byte dir 0) 47)) 1 0) (len dir)))
-         (dlr (safe-lstat dir))
-         (path (sh/path-join dir fname)))
-    (if (not (and pfx-ok (eq (car dlr) 'ok) (dir-stat-p (cdr dlr))))
-      (progn (print-err (cat "emit_ml_ptx: refusing non-directory, untrusted, or symlink output dir: " dir)) nil)
-      (let ((lr (safe-lstat path)))
-        (cond
-          ((not (eq (car lr) 'ok))
-           (progn (print-err (cat "emit_ml_ptx: cannot lstat target: " path)) nil))
-          ((and (not (null (cdr lr))) (not (reg-stat-p (cdr lr))))
-           (progn (print-err (cat "emit_ml_ptx: refusing non-regular target: " path)) nil))
-          (t
-           (let ((cur (if (null (cdr lr)) nil (sh/read-file-or path nil))))
-             (if (and (stringp cur) (equal cur content))
-               t
-               (let ((pfx2 (safe-dir-prefixes-p dir (if (and (fx> (len dir) 0) (fx= (byte dir 0) 47)) 1 0) (len dir)))
-                     (dlr2 (safe-lstat dir))
-                     (lr2 (safe-lstat path)))
-                 (if (and pfx2
-                          (eq (car dlr2) 'ok) (dir-stat-p (cdr dlr2))
-                          (eq (car lr2) 'ok) (or (null (cdr lr2)) (reg-stat-p (cdr lr2))))
-                   (sh/write-atomic path content 420)
-                   (progn
-                     (print-err (cat "emit_ml_ptx: refusing unsafe dir or non-regular target before publish: " path))
-                     nil)))))))))))
+;; True when sys-lstat tuple st describes an executable regular file (S_IFREG and mode & 0111 != 0).
+(def- exec-reg-stat-p ((st any)) -> bool
+  (and (pth/reg-stat-p st) (not (fx= (fxand (nth 2 st) 73) 0))))
 
 ;; Formats the rt_cuda_gemm_sym_ptx.h overlay header wrapping ml.cuda_gemm_sym/sym-gemm-c-block.
 (def- format-sym-header () -> str
@@ -212,7 +128,7 @@
           (and (equal target "ptx-spirv") (not (equal name "metal-msl")))
           (and (equal target "ptx-msl") (not (equal name "vulkan-spirv")))
           (and (equal target "shaders") (or (equal name "vulkan-spirv") (equal name "metal-msl"))))
-    (if (write-if-changed dir fname (funcall content-fn))
+    (if (pth/write-if-changed "emit_ml_ptx" dir fname (funcall content-fn))
       t
       (progn (print-err (cat "emit_ml_ptx: failed writing " fname)) nil))
     t))
@@ -221,23 +137,29 @@
 (def- flag-like-p ((val str)) -> bool
   (and (fx> (len val) 0) (fx= (byte val 0) 45)))
 
-;; Parses --out-dir DIR and optional --only NAME from argv, rejecting missing, flag-like, or duplicate flags.
-(def- parse-args ((args (list str)) (out-dir (? str)) (only (? str))) -> (? (pair str str))
+;; Parses --out-dir DIR, optional --only NAME, and optional --lib-dir DIR from argv, rejecting missing,
+;; flag-like, or duplicate flags. Returns (list out-dir only lib-dir-or-nil) or nil on a usage error.
+(def- parse-args ((args (list str)) (out-dir (? str)) (only (? str)) (lib (? str))) -> (? (list any))
   (cond
     ((null args)
      (if (and (stringp out-dir) (fx> (len out-dir) 0))
-       (cons out-dir (if (stringp only) only "all"))
+       (list out-dir (if (stringp only) only "all") lib)
        nil))
     ((and (equal (car args) "--out-dir") (null out-dir) (not (null (cdr args))))
      (let ((val (car (cdr args))))
        (if (or (fx= (len val) 0) (flag-like-p val))
          nil
-         (parse-args (cdr (cdr args)) val only))))
+         (parse-args (cdr (cdr args)) val only lib))))
     ((and (equal (car args) "--only") (null only) (not (null (cdr args))))
      (let ((val (car (cdr args))))
        (if (or (fx= (len val) 0) (flag-like-p val))
          nil
-         (parse-args (cdr (cdr args)) out-dir val))))
+         (parse-args (cdr (cdr args)) out-dir val lib))))
+    ((and (equal (car args) "--lib-dir") (null lib) (not (null (cdr args))))
+     (let ((val (car (cdr args))))
+       (if (or (fx= (len val) 0) (flag-like-p val))
+         nil
+         (parse-args (cdr (cdr args)) out-dir only val))))
     (t nil)))
 
 ;; Canonical table of all Pure-Alien PTX overlay selectors: (list name filename emitter-fn).
@@ -312,6 +234,153 @@
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 
+;; Canonical selector names delegated to ext/ml/kernels/emit_ml_ptx_w3e.aln (keeps loader < 256 modules).
+(def- w3e-selector-names () -> (list str)
+  (list "qwen3-tp8" "qwen3-vl-tp8" "llama3-argmax" "llama3-pp" "nccl-opt" "q3-bf16-moe"
+        "grammar" "llama3-tp4" "colred" "dist-fast" "dist-oneshot-p2p" "topk-fast"
+        "recsys-e2e-fp8" "dw-stream" "cuda-cast" "recsys-e2e" "shampoo" "optim-guard"
+        "hybrid-tbe" "interact-bmm" "tbe-fast" "hstu-fast"
+        "fp8-qgemm" "quant-matmul" "kv-xfer" "quant" "quant-w4-turbo" "kimi-fp8" "kv-quant"))
+
+;; True when s appears in names.
+(def- str-in-list-p ((s str) (names (list str))) -> bool
+  (cond
+    ((null names) nil)
+    ((equal s (car names)) t)
+    (t (str-in-list-p s (cdr names)))))
+
+;; True when only includes P2-W3E overlays (bulk PTX mode, plan-ops dependency closure, or a W3E selector).
+(def- needs-w3e-p ((only str)) -> bool
+  (or (equal only "all") (equal only "ptx") (equal only "ptx-spirv") (equal only "ptx-msl")
+      (equal only "plan-ops") (str-in-list-p only (w3e-selector-names))))
+
+;; Returns t iff p resolves via sys-stat (or lstat) to an executable regular file.
+(def- exec-file-ok-p ((p str)) -> bool (!fs-ro !try)
+  (if (fx= (len p) 0)
+    nil
+    (let ((r (xa-try (lambda () (sys-stat p)))))
+      (and (vecp r) (eq (at r 0) 'ok) (exec-reg-stat-p (at r 1))))))
+
+;; Returns the parent process id string parsed from /proc/self/stat, or "" when unavailable.
+(def- parent-pid-str () -> str (!fs-ro !try)
+  (let* ((st (sh/read-file-or "/proc/self/stat" ""))
+         (rp (string-find st ") " 0))
+         (rest (if (fx>= rp 0) (sub st (fx+ rp 2) (len st)) ""))
+         (p1 (string-find rest " " 0))
+         (r2 (if (fx>= p1 0) (sub rest (fx+ p1 1) (len rest)) ""))
+         (p2 (string-find r2 " " 0)))
+    (if (fx>= p2 0) (sub r2 0 p2) "")))
+
+;; Reads parent process executable path via /proc/self/stat + /proc/<ppid>/exe when it is alien-run.
+(def- parent-alien-run () -> (? str) (!fs-ro !try)
+  (let ((ppid (parent-pid-str)))
+    (if (fx= (len ppid) 0)
+      nil
+      (let ((rl (xa-try (lambda () (sys-readlink (cat "/proc/" ppid "/exe"))))))
+        (if (and (vecp rl) (eq (at rl 0) 'ok) (stringp (at rl 1))
+                 (equal (sh/basename (at rl 1)) "alien-run")
+                 (exec-file-ok-p (at rl 1)))
+          (at rl 1)
+          nil)))))
+
+;; Splits NUL-separated bytes s[i..n) (a /proc/<pid>/cmdline image) into argv strings.
+(def- split-nul-args ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((z (bytes-find-byte s i 0))
+           (end (if (fx< z 0) n z)))
+      (split-nul-args s (fx+ end 1) n (cons (sub s i end) acc)))))
+
+;; Returns the --lib-dir value among alien-run's own options (those before the first .aln script argument), or nil.
+(def- cmdline-lib-dir ((argv (list str))) -> (? str)
+  (cond
+    ((null argv) nil)
+    ((s-ends-aln-p (car argv)) nil)
+    ((and (equal (car argv) "--lib-dir") (not (null (cdr argv)))) (car (cdr argv)))
+    (t (cmdline-lib-dir (cdr argv)))))
+
+;; True when p ends with ".aln".
+(def- s-ends-aln-p ((p str)) -> bool
+  (let ((n (len p)))
+    (and (fx>= n 4) (equal (sub p (fx- n 4) n) ".aln"))))
+
+;; Reads the explicit --lib-dir handed to the parent alien-run process (nil when the parent is not alien-run or has none).
+(def- parent-lib-dir () -> (? str) (!fs-ro !try)
+  (let ((ppid (parent-pid-str)))
+    (if (or (fx= (len ppid) 0) (null (parent-alien-run)))
+      nil
+      (let ((raw (sh/read-file-or (cat "/proc/" ppid "/cmdline") "")))
+        (cmdline-lib-dir (split-nul-args raw 0 (len raw) nil))))))
+
+;; True unless an explicit script --lib-dir names something other than an existing directory; reports that on stderr
+;; so an explicit but wrong library root fails closed instead of silently falling back to another candidate.
+(def- explicit-lib-ok-p ((explicit (? str))) -> bool (!io !fs-ro)
+  (if (and (stringp explicit) (not (sh/dir-p explicit)))
+    (progn (print-err (cat "emit_ml_ptx: --lib-dir is not an existing directory: " explicit)) nil)
+    t))
+
+;; Chooses the lib dir for the sub-runner: explicit script --lib-dir (an invalid one is an error, never skipped),
+;; parent alien-run --lib-dir, $ALIEN_LIB_DIR, script-relative <root>/lib, then "lib"; fallback candidates must be
+;; existing directories. Returns nil after reporting an invalid explicit --lib-dir.
+(def- resolve-lib-dir ((explicit (? str)) (root-lib str)) -> (? str) (!io !fs-ro !exec !try)
+  (if (explicit-lib-ok-p explicit)
+    (first-dir-or (list explicit (parent-lib-dir) (sh/getenv "ALIEN_LIB_DIR") root-lib) "lib")
+    nil))
+
+;; Returns the first non-empty string in cands that names an existing directory, else dflt.
+(def- first-dir-or ((cands (list (? str))) (dflt str)) -> str (!fs-ro)
+  (if (null cands)
+    dflt
+    (let ((c (car cands)))
+      (if (and (stringp c) (fx> (len c) 0) (sh/dir-p c))
+        c
+        (first-dir-or (cdr cands) dflt)))))
+
+;; Resolves an executable alien-run binary: ALIEN_RUN env -> <root>/build/alien-run -> parent exe -> PATH.
+(def- resolve-alien-run ((root str)) -> (? str) (!fs-ro !exec !try)
+  (let* ((env-ar (sh/getenv "ALIEN_RUN"))
+         (local-ar (sh/path-join root "build/alien-run")))
+    (cond
+      ((and (stringp env-ar) (exec-file-ok-p env-ar)) env-ar)
+      ((exec-file-ok-p local-ar) local-ar)
+      (t
+       (let ((par (parent-alien-run)))
+         (if (stringp par)
+           par
+           (let ((wh (sh/which "alien-run")))
+             (if (and (stringp wh) (exec-file-ok-p wh)) wh nil))))))))
+
+;; Delegates P2-W3E overlay emission to sibling emit_ml_ptx_w3e.aln fail-closed.
+(def- run-w3e-subrunner ((dir str) (only str) (explicit-lib (? str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((raw-script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (script (if (and (stringp raw-script) (fx> (len raw-script) 0))
+                   raw-script
+                   "ext/ml/kernels/emit_ml_ptx.aln"))
+         (kdir (sh/dirname script))
+         (root (sh/dirname (sh/dirname (sh/dirname kdir))))
+         (w3e-script (sh/path-join kdir "emit_ml_ptx_w3e.aln"))
+         (lib-dir (resolve-lib-dir explicit-lib (sh/path-join root "lib")))
+         (ar (resolve-alien-run root))
+         (w3e-lr (pth/safe-lstat w3e-script))
+         (w3e-only (cond
+                     ((equal only "plan-ops") "plan-ops-deps")
+                     ((str-in-list-p only (w3e-selector-names)) only)
+                     (t "ptx"))))
+    (cond
+      ((not (stringp lib-dir)) nil)
+      ((not (stringp ar))
+       (progn (print-err "emit_ml_ptx: executable alien-run not found (set ALIEN_RUN or PATH)") nil))
+      ((not (and (eq (car w3e-lr) 'ok) (pth/reg-stat-p (cdr w3e-lr))))
+       (progn (print-err (cat "emit_ml_ptx: missing or non-regular sub-runner: " w3e-script)) nil))
+      (t
+       (let ((res (sh/exec-env (list (cons "ALIEN_RUN" ar) (cons "ALIEN_LIB_DIR" lib-dir))
+                               (list ar "--lib-dir" lib-dir w3e-script "--out-dir" dir "--only" w3e-only) "")))
+         (if (fx= (at res 0) 0)
+           t
+           (progn
+             (print-err (cat "emit_ml_ptx: emit_ml_ptx_w3e failed (rc=" (str (at res 0)) "): " (at res 2)))
+             nil)))))))
+
 ;; Collects overlay selector names from specs in order.
 (def- spec-names-loop ((specs (list (list any))) (acc (list str))) -> (list str)
   (if (null specs) (reverse acc) (spec-names-loop (cdr specs) (cons (car (car specs)) acc))))
@@ -326,7 +395,7 @@
 ;; True when only names "all", "ptx", "ptx-spirv", "ptx-msl", "shaders", or a supported overlay selector.
 (def- valid-only-p ((only str) (specs (list (list any)))) -> bool
   (or (equal only "all") (equal only "ptx") (equal only "ptx-spirv") (equal only "ptx-msl")
-      (equal only "shaders") (valid-only-loop only specs)))
+      (equal only "shaders") (valid-only-loop only specs) (str-in-list-p only (w3e-selector-names))))
 
 ;; Emits all matching overlays from specs into dir.
 (def- emit-specs-loop ((dir str) (only str) (specs (list (list any)))) -> bool (!io !fs !fs-ro !try)
@@ -337,22 +406,25 @@
       (if ok (emit-specs-loop dir only (cdr specs)) nil))))
 
 ;; CLI entrypoint emitting Pure-Alien PTX overlay headers into --out-dir.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((specs (overlay-specs))
-         (parsed (parse-args (cdr (sys-argv)) nil nil)))
-    (if (or (null parsed) (not (valid-only-p (cdr parsed) specs)))
+         (parsed (parse-args (cdr (sys-argv)) nil nil nil)))
+    (if (or (null parsed) (not (valid-only-p (nth 1 parsed) specs)))
       (progn
-        (print-err (cat "usage: emit_ml_ptx.aln --out-dir DIR [--only all|"
-                        (string-join (spec-names-loop specs nil) "|") "]"))
+        (print-err (cat "usage: emit_ml_ptx.aln --out-dir DIR [--lib-dir LIB] [--only all|"
+                        (string-join (append (spec-names-loop specs nil) (w3e-selector-names)) "|") "]"))
         1)
-      (let* ((raw-dir (car parsed))
-             (only (cdr parsed))
-             (dir (validate-out-dir raw-dir)))
+      (let* ((raw-dir (nth 0 parsed))
+             (only (nth 1 parsed))
+             (lib-arg (nth 2 parsed))
+             (dir (pth/validate-out-dir raw-dir)))
         (cond
+          ((not (explicit-lib-ok-p lib-arg)) 1)
           ((null dir)
            (progn
              (print-err (cat "emit_ml_ptx: refusing unsafe or symlinked output directory: " raw-dir))
              1))
-          ((not (ensure-safe-dir dir)) 1)
+          ((not (pth/ensure-safe-dir "emit_ml_ptx" dir)) 1)
           (t
-           (if (emit-specs-loop dir only specs) 0 1)))))))
+           (let ((ok-base (if (str-in-list-p only (w3e-selector-names)) t (emit-specs-loop dir only specs))))
+             (if (and ok-base (if (needs-w3e-p only) (run-w3e-subrunner dir only lib-arg) t)) 0 1))))))))

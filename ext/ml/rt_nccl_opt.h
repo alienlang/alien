@@ -99,83 +99,11 @@ static bool rt_nccl_multi_copy(RtState *st, bool is_cuda, void *dst, const void 
 #define RT_NCCL_PACK_DESC_WORDS 4u /* u64 words per descriptor */
 #define RT_NCCL_PACK_TABLE_BYTES ((size_t)2 * RT_NCCL_MULTI_MAX * RT_NCCL_PACK_DESC_WORDS * sizeof(uint64_t))
 
-static const char RT_NCCL_MULTI_COPY_PTX[] =
-    ".version 7.0\n"
-    ".target sm_80\n"
-    ".address_size 64\n\n"
-    ".visible .entry alien_multi_copy(\n"
-    "  .param .u64 p_desc\n"
-    ") {\n"
-    "  .reg .pred %p<3>;\n"
-    "  .reg .u32 %r<9>;\n"
-    "  .reg .u64 %rd<17>;\n"
-    "  .reg .u16 %h0;\n"
-    "  ld.param.u64 %rd0, [p_desc];\n"
-    "  mov.u32 %r0, %ctaid.y;\n"
-    "  mul.wide.u32 %rd1, %r0, 32;\n"
-    "  add.u64 %rd1, %rd0, %rd1;\n"
-    "  ld.global.nc.v2.u64 {%rd2, %rd3}, [%rd1];\n"      /* dst, src */
-    "  ld.global.nc.v2.u64 {%rd4, %rd5}, [%rd1+16];\n"   /* nbytes, zero_tail */
-    "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mov.u32 %r4, %nctaid.x;\n"
-    "  mul.wide.u32 %rd6, %r1, %r2;\n"
-    "  cvt.u64.u32 %rd7, %r3;\n"
-    "  add.u64 %rd6, %rd6, %rd7;\n"                      /* gid within the descriptor row */
-    "  mul.wide.u32 %rd7, %r4, %r2;\n"                   /* row stride in threads */
-    "  or.b64 %rd8, %rd2, %rd3;\n"
-    "  and.b64 %rd9, %rd8, 15;\n"
-    "  setp.ne.u64 %p0, %rd9, 0;\n"
-    "  @%p0 bra L_WORD;\n"
-    "  shr.u64 %rd10, %rd4, 4;\n"
-    "  mov.u64 %rd11, %rd6;\n"
-    "L_VEC:\n"
-    "  setp.ge.u64 %p1, %rd11, %rd10;\n"
-    "  @%p1 bra L_VEC_END;\n"
-    "  shl.b64 %rd12, %rd11, 4;\n"
-    "  add.u64 %rd13, %rd3, %rd12;\n"
-    "  add.u64 %rd14, %rd2, %rd12;\n"
-    "  ld.global.nc.v4.u32 {%r5, %r6, %r7, %r8}, [%rd13];\n"
-    "  st.global.v4.u32 [%rd14], {%r5, %r6, %r7, %r8};\n"
-    "  add.u64 %rd11, %rd11, %rd7;\n"
-    "  bra.uni L_VEC;\n"
-    "L_VEC_END:\n"
-    "  shl.b64 %rd15, %rd10, 4;\n"
-    "  bra.uni L_TAIL;\n"
-    "L_WORD:\n"
-    "  mov.u64 %rd15, 0;\n"
-    "  and.b64 %rd9, %rd8, 3;\n"
-    "  setp.ne.u64 %p0, %rd9, 0;\n"
-    "  @%p0 bra L_TAIL;\n"
-    "  shr.u64 %rd10, %rd4, 2;\n"
-    "  mov.u64 %rd11, %rd6;\n"
-    "L_W:\n"
-    "  setp.ge.u64 %p1, %rd11, %rd10;\n"
-    "  @%p1 bra L_W_END;\n"
-    "  shl.b64 %rd12, %rd11, 2;\n"
-    "  add.u64 %rd13, %rd3, %rd12;\n"
-    "  add.u64 %rd14, %rd2, %rd12;\n"
-    "  ld.global.nc.u32 %r5, [%rd13];\n"
-    "  st.global.u32 [%rd14], %r5;\n"
-    "  add.u64 %rd11, %rd11, %rd7;\n"
-    "  bra.uni L_W;\n"
-    "L_W_END:\n"
-    "  shl.b64 %rd15, %rd10, 2;\n"
-    "L_TAIL:\n"                                          /* bytes [rd15, nbytes): copy; [nbytes, +zero_tail): 0 */
-    "  add.u64 %rd16, %rd4, %rd5;\n"
-    "  add.u64 %rd11, %rd15, %rd6;\n"
-    "L_T:\n"
-    "  setp.ge.u64 %p1, %rd11, %rd16;\n"
-    "  @%p1 bra L_END;\n"
-    "  setp.lt.u64 %p2, %rd11, %rd4;\n"
-    "  mov.u16 %h0, 0;\n"
-    "  add.u64 %rd13, %rd3, %rd11;\n"
-    "  @%p2 ld.global.nc.u8 %h0, [%rd13];\n"
-    "  add.u64 %rd14, %rd2, %rd11;\n"
-    "  st.global.u8 [%rd14], %h0;\n"
-    "  add.u64 %rd11, %rd11, %rd7;\n"
-    "  bra.uni L_T;\n"
-    "L_END:\n"
-    "  ret;\n"
-    "}\n";
+/* Pure-Alien PTX emitted into build-time overlay rt_nccl_opt_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_nccl_opt.aln). */
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_nccl_opt_ptx.h"
+#endif
 
 /* Lazily created per-process pack state (one daemon process = one session). The descriptor table
  * lives in one fixed device buffer (2 x RT_NCCL_MULTI_MAX descriptors = 32 KiB) staged from one
@@ -255,6 +183,9 @@ static void rt_nccl_pack_init(RtState *st) {
         sym = dlsym(st->cu.dl_handle, "cuMemFreeHost");
         if (sym) memcpy(&pk->cuMemFreeHost, &sym, sizeof(sym));
         if (!pk->cuEventQuery) return;
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+        return;
+#else
         bool ok = st->cu.cuModuleLoadDataEx(&pk->mod, RT_NCCL_MULTI_COPY_PTX, 0, NULL, NULL) == CUDA_SUCCESS && pk->mod;
         ok = ok && st->cu.cuModuleGetFunction(&pk->fn, pk->mod, "alien_multi_copy") == CUDA_SUCCESS && pk->fn;
         if (ok) {
@@ -279,6 +210,7 @@ static void rt_nccl_pack_init(RtState *st) {
             return;
         }
         pk->usable = true;
+#endif
     }
 }
 

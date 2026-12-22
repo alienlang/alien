@@ -350,9 +350,9 @@
       ((equal s "%nctaid.y") 'nctaid-y)
       ((equal s "%nctaid.z") 'nctaid-z)
       ((equal s "%laneid") 'laneid) ((equal s "%dynamic_smem_size") 'dynamic-smem-size)
+      ((equal s "%lanemask_lt") 'lanemask-lt) ((equal s "%globaltimer") 'globaltimer)
       ((equal s "%cluster_ctarank") 'cluster-ctarank)
       ((equal s "%cluster_nctarank") 'cluster-nctarank)
-      ((equal s "%globaltimer") 'globaltimer)
       ((equal s "%clock") 'clock) ((equal s "%clock64") 'clock64)
       (t nil)))
   ;; Parses one ".param .<ty> <name>" or ".param .align <N> .b8 <name>[<bytes>]" declaration line into a PtxParam.
@@ -858,14 +858,18 @@
          (cond ((or (starts-with-p op "wgmma.fence.") (starts-with-p op "wgmma.commit_group.")) 0)
                ((starts-with-p op "wgmma.wait_group.") 1)
                (t 3)))
-        ((equal root "barrier") (if (starts-with-p op "barrier.cluster.") 0 1))
-        ((str-mem-p root '("bra" "bar" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
+        ((equal root "barrier")
+         (cond ((starts-with-p op "barrier.cluster.") 0)
+               ((or (starts-with-p op "barrier.red.") (starts-with-p op "barrier.cta.red.")) 3)
+               (t 1)))
+        ((equal root "bar") (if (or (starts-with-p op "bar.red.") (starts-with-p op "bar.cta.red.")) 3 1))
+        ((str-mem-p root '("bra" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
         ((str-mem-p root '("ld" "ldu" "st" "mov" "cvt" "cvta" "ldmatrix" "stmatrix" "red"
                            "neg" "abs" "not" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos"
                            "tanh" "popc" "clz" "brev" "testp" "mapa"))
          2)
         ((str-mem-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
-                           "copysign" "setp" "set" "atom" "vote" "redux"))
+                           "copysign" "setp" "set" "atom" "vote" "redux" "match"))
          3)
         ((str-mem-p root '("mad" "fma" "selp" "prmt" "bfe" "lop3" "mma")) 4)
         ((equal root "shfl") (if (starts-with-p op "shfl.sync.") 5 4))
