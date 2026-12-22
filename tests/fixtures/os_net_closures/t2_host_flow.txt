@@ -12,8 +12,10 @@ acr_tls_msg
 acr_tls_pqc
 acr_tls_psk
 asn1
+asn1_checked
 base64
 cidr
+codec_emit
 crypto
 crypto_aes_ct
 crypto_ecc_vm
@@ -29,6 +31,7 @@ crypto_secret
 crypto_sha3
 datetime
 dns
+dns_checked
 dns_fast
 http1
 http1_lex
@@ -81,11 +84,14 @@ os_net_ws
 os_net_ws_codec
 os_sys
 pem
+quic_checked
 result
 result_io
 str
+tls13_checked
 uri
 x509
+x509_checked
 x509_crypto
 x509_ext
 x509_pqc

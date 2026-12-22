@@ -1,6 +1,6 @@
 ;;; lib/os_net_dns.aln -- Pure AlienNet DNS resolver query builder, response validator and classifier.
 ;;;
-;;; Pure (--caps none --strict-types), importing only dns, os_net_abi, os_net_access,
+;;; Pure (--caps none --strict-types), importing only dns, dns_checked, os_net_abi, os_net_access,
 ;;; os_net_core_state, os_net_core_route, and result.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md sections 2.3, 5.3, 5.4, 11 and Appendix A.3.
 
@@ -50,6 +50,7 @@
     os-net-dns-validate-doh-with-ev)
 
   (import dns :as dns)
+  (import dns_checked :as dnsc)
   (import os_net_abi :as abi)
   (import os_net_access :as n)
   (import os_net_core_state :as cs)
@@ -285,26 +286,42 @@
                                            (os-net-dns-cache-ttl eff-ttl) hops)))))))
         (t (res/Err "ERR_ENOENT")))))
 
+  ;; Fail-closed Lean-verified DNS wire pre-check + decode under Section 5.3 K11 budgets.
+  ;; Rejects compression-pointer loops/forward/non-boundary pointers, hop/label bombs, RDLENGTH overread,
+  ;; strict-Z violations, trailing bytes, and OPT pseudo-RRs before allocating DnsMessage/DnsRR structures.
+  ;; Intentionally enforces strict RFC 1035/3597 non-compressed auxiliary RDATA (rejecting legacy compressed
+  ;; RP/SRV in Additional/Authority while resolving A/AAAA/CNAME/NS/PTR/SOA/MX).
+  (def- checked-dns-decode ((wire str) (max-bytes i64)) -> (res/Result dns/DnsMessage str)
+    (let ((n (len wire)))
+      (if (or (fx<= max-bytes 0) (fx< n 12) (fx> n max-bytes))
+        (res/Err (abi/net-err-proto))
+        (let* ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 wire))
+               (scan (dnsc/dns-validate-message ub max-bytes 1 64 16 8192 nil nil t)))
+          (if (or (not (fx= (dnsc/dnsmsgscanres-err scan) 0))
+                  (fx> (dnsc/dnsmsgscanres-opt-count scan) 0))
+            (res/Err (abi/net-err-proto))
+            (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
+              ((res/Err _e) (res/Err (abi/net-err-proto)))
+              ((res/Ok msg) (res/Ok msg))))))))
+
   ;; Validates a raw DNS wire response against Section 5.3 K11 limits, header, OPT, question, and chain rules.
   (def os-net-dns-validate-response ((wire str) (qname str) (check-id bool) (expected-id i64)
                                      (max-bytes i64)) -> (res/Result DnsValidated str)
     (match (parse-nonroot-qname qname)
       ((res/Err e) (res/Err e))
       ((res/Ok qname-dn)
-       (if (or (fx<= max-bytes 0) (fx> (len wire) max-bytes))
-         (res/Err (abi/net-err-proto))
-         (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
-           ((res/Err _e) (res/Err (abi/net-err-proto)))
-           ((res/Ok msg)
-            (let ((hdr (dns/dnsmessage-header msg)))
-              (cond
-                ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
-                ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
-                ((not (question-ok-p (dns/dnsmessage-questions msg) qname-dn))
-                 (res/Err (abi/net-err-proto)))
-                (t (walk-answer-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn) 0 -1
-                                      (fx= (dns/dnsheader-rcode hdr)
-                                           (dns/dns-rcode-nxdomain))))))))))))
+       (match (checked-dns-decode wire max-bytes)
+         ((res/Err e) (res/Err e))
+         ((res/Ok msg)
+          (let ((hdr (dns/dnsmessage-header msg)))
+            (cond
+              ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+              ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+              ((not (question-ok-p (dns/dnsmessage-questions msg) qname-dn))
+               (res/Err (abi/net-err-proto)))
+              (t (walk-answer-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn) 0 -1
+                                    (fx= (dns/dnsheader-rcode hdr)
+                                         (dns/dns-rcode-nxdomain)))))))))))
 
   ;; Validates a DNS-over-UDP response enforcing the MTU cap min(1232, MTU - 28) and exact ID match (Section 5.3).
   (def os-net-dns-validate-udp ((wire str) (qname str) (expected-id i64) (mtu i64))
@@ -583,21 +600,19 @@
       (match (parse-nonroot-qname qname)
         ((res/Err e) (res/Err e))
         ((res/Ok qname-dn)
-         (if (or (fx<= max-bytes 0) (fx> (len wire) max-bytes))
-           (res/Err (abi/net-err-proto))
-           (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
-             ((res/Err _e) (res/Err (abi/net-err-proto)))
-             ((res/Ok msg)
-              (let ((hdr (dns/dnsmessage-header msg)))
-                (cond
-                  ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
-                  ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
-                  ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
-                   (res/Err (abi/net-err-proto)))
-                  (t (walk-outcome-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
-                                         want-qtype 0 -1
-                                         (fx= (dns/dnsheader-rcode hdr)
-                                              (dns/dns-rcode-nxdomain)))))))))))))
+         (match (checked-dns-decode wire max-bytes)
+           ((res/Err e) (res/Err e))
+           ((res/Ok msg)
+            (let ((hdr (dns/dnsmessage-header msg)))
+              (cond
+                ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                 (res/Err (abi/net-err-proto)))
+                (t (walk-outcome-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                       want-qtype 0 -1
+                                       (fx= (dns/dnsheader-rcode hdr)
+                                            (dns/dns-rcode-nxdomain))))))))))))
 
   ;; Validate a UDP A response as DnsQueryOutcome (distinguishing NOERROR/NODATA vs NXDOMAIN).
   (def os-net-dns-validate-udp-a-outcome ((wire str) (qname str) (expected-id i64) (mtu i64))
@@ -697,22 +712,20 @@
        (match (parse-nonroot-qname qname)
          ((res/Err e) (res/Err e))
          ((res/Ok qname-dn)
-          (if (or (fx<= max-bytes 0) (fx> (len wire) max-bytes))
-            (res/Err (abi/net-err-proto))
-            (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
-              ((res/Err _e) (res/Err (abi/net-err-proto)))
-              ((res/Ok msg)
-               (let ((hdr (dns/dnsmessage-header msg)))
-                 (cond
-                   ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
-                   ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
-                   ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
-                    (res/Err (abi/net-err-proto)))
-                   (t (walk-outcome-chain-v3 (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
-                                             want-qtype 0 -1
-                                             (fx= (dns/dnsheader-rcode hdr)
-                                                  (dns/dns-rcode-nxdomain))
-                                             v6-norm-fn))))))))))))
+          (match (checked-dns-decode wire max-bytes)
+            ((res/Err e) (res/Err e))
+            ((res/Ok msg)
+             (let ((hdr (dns/dnsmessage-header msg)))
+               (cond
+                 ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                 ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                 ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                  (res/Err (abi/net-err-proto)))
+                 (t (walk-outcome-chain-v3 (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                           want-qtype 0 -1
+                                           (fx= (dns/dnsheader-rcode hdr)
+                                                (dns/dns-rcode-nxdomain))
+                                           v6-norm-fn)))))))))))
 
   ;; Validate a UDP AAAA response with optional pure v6-norm-fn callback (nil -> ERR_NOSYS).
   (def os-net-dns-validate-udp-aaaa-v3 ((wire str) (qname str) (expected-id i64) (mtu i64)
@@ -1117,22 +1130,20 @@
        (match (parse-nonroot-qname qname)
          ((res/Err e) (res/Err e))
          ((res/Ok qname-dn)
-          (if (or (fx<= max-bytes 0) (fx> (len wire) max-bytes))
-            (res/Err (abi/net-err-proto))
-            (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
-              ((res/Err _e) (res/Err (abi/net-err-proto)))
-              ((res/Ok msg)
-               (let ((hdr (dns/dnsmessage-header msg)))
-                 (cond
-                   ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
-                   ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
-                   ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
-                    (res/Err (abi/net-err-proto)))
-                   (t (walk-outcome-chain-ev-v3 (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
-                                                want-qtype 0 -1 (os-net-dns-ttl-evidence-empty)
-                                                (fx= (dns/dnsheader-rcode hdr)
-                                                     (dns/dns-rcode-nxdomain))
-                                                v6-norm-fn))))))))))))
+          (match (checked-dns-decode wire max-bytes)
+            ((res/Err e) (res/Err e))
+            ((res/Ok msg)
+             (let ((hdr (dns/dnsmessage-header msg)))
+               (cond
+                 ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                 ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                 ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                  (res/Err (abi/net-err-proto)))
+                 (t (walk-outcome-chain-ev-v3 (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                              want-qtype 0 -1 (os-net-dns-ttl-evidence-empty)
+                                              (fx= (dns/dnsheader-rcode hdr)
+                                                   (dns/dns-rcode-nxdomain))
+                                              v6-norm-fn)))))))))))
 
   ;; Validate a DoH response (4,096 B cap, ID unchecked) retaining per-RR DnsChainTtlEvidence.
   (def os-net-dns-validate-doh-with-ev ((wire str) (qname str) (want-qtype i64)

@@ -1,5 +1,7 @@
+codec_emit
 crypto_hash
 dns
+dns_checked
 dns_fast
 os_access
 os_access_profiles
