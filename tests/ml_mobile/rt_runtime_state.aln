@@ -62,7 +62,6 @@
 (extern-c c-pool-run-dyn "ampk_pool_run_dyn" ((pool c-ptr) (total u32) (fn c-ptr) (ctx c-ptr)) -> i32)
 (extern-c c-pool-destroy "ampk_pool_destroy" ((pool c-ptr)) -> void)
 (extern-c c-pool-audit-cb "mlm_pool_audit_cb" ((kind u32)) -> c-ptr)
-(extern-c c-e3-f32-f64 "ampk_ffi_e3_f32_to_f64_bits" ((u i64)) -> u64)
 (extern-c c-e3-hex-op "ampk_ffi_e3_hex_op"
   ((hex c-ptr) (hlen i64) (dst c-ptr) (dlen i64) (arg i64) (mode i64)) -> i64)
 (extern-c c-e3-slot-op "ampk_ffi_e3_slot_op"
@@ -77,6 +76,15 @@
   ((bits c-ptr) (blen i64) (out c-ptr) (olen i64) (lim i64) (maxc i64)) -> i64)
 (extern-c c-e3-select-tiers "ampk_pool_e3_select_big_tiers"
   ((cpus c-ptr) (clen i64) (freqs c-ptr) (flen i64) (mask c-ptr) (mlen i64)) -> i64)
+(extern-c c-e4-ledger-op "ampk_open_e4_ledger_op"
+  ((tab c-ptr) (tlen i64) (io c-ptr) (ilen i64) (slot i64) (mode i64)) -> i64)
+(extern-c c-e4-val-opts "ampk_open_e4_validate_opts"
+  ((opts c-ptr) (olen i64) (flags i64) (ios i64)) -> i64)
+(extern-c c-e4-mem-zero "ampk_open_e4_mem_is_zero" ((buf c-ptr) (blen i64)) -> i64)
+(extern-c c-e4-slab-align "ampk_open_e4_slab_align" ((raw i64) (sz i64) (out c-ptr) (olen i64)) -> i64)
+(extern-c c-e4-pool-cfg "ampk_pool_e4_init_cfg"
+  ((mem i64) (et i64) (sb i64) (ac i64) (out c-ptr) (olen i64)) -> i64)
+(extern-c c-e4-samp-bits "ampk_ffi_e4_sampling_bits" ((in c-ptr) (ilen i64) (out c-ptr) (olen i64)) -> i64)
 
 ;; AMPK status codes (ext/ml_mobile/ampk.h) and header-pinned constants (verified by test_runtime.aln).
 (def- err-ok () -> i64 0)
@@ -1034,6 +1042,88 @@
                                           "O(1) ffi_last_err cache"))))
           (fc/xfree out16) (fc/xfree slots) k4)))))
 
+;; Direct Wave E4 leaf tests for host_e3_native.o (ledger_op, validate_opts, mem_is_zero, slab_align,
+;; pool_init_cfg, and sampling_bits f32->f64 packing).
+(def- fill-64-ledger ((tab int) (io int) (i i64)) -> bool (!ffi)
+  (if (fx>= i 64) t
+    (progn
+      (ffi-write-u64 io 16 100) (ffi-write-u64 io 24 200)
+      (if (fx= (c-e4-ledger-op tab 1536 io 32 0 0) i)
+        (fill-64-ledger tab io (fx+ i 1))
+        nil))))
+
+(def- check-e4-open-pool-ffi () -> bool (!io !ffi)
+  (let* ((tab (fc/xalloc 1536)) (io (fc/xalloc 64)) (opts (fc/xalloc 64)) (out (fc/xalloc 64)))
+    (if (or (= tab 0) (= io 0) (= opts 0) (= out 0))
+      (progn (fc/xfree out) (fc/xfree opts) (fc/xfree io) (fc/xfree tab) (e3-check-step nil "e4 alloc failed"))
+      (progn
+        (ffi-memset tab 0 1536) (ffi-memset io 0 64) (ffi-memset opts 0 64) (ffi-memset out 0 64)
+        ;; 1) ledger_op: alloc 64 slots, full -> -1, update delta, release, double-release -> 0.
+        (let* ((k1 (e3-check-step (and (fill-64-ledger tab io 0)
+                                       (= (ffi-read-u64 io 0) 6400) (= (ffi-read-u64 io 8) 12800)
+                                       (fx= (c-e4-ledger-op tab 1536 io 32 0 0) -1))
+                                  "e4 ledger alloc+full"))
+               (_ (ffi-write-u64 io 16 350)) (_ (ffi-write-u64 io 24 500))
+               (k2 (and k1 (e3-check-step (and (fx= (c-e4-ledger-op tab 1536 io 32 5 1) 1)
+                                               (= (ffi-read-u64 io 0) 6650) (= (ffi-read-u64 io 8) 13100)
+                                               (fx= (c-e4-ledger-op tab 1536 io 32 5 2) 1)
+                                               (= (ffi-read-u64 io 0) 6300) (= (ffi-read-u64 io 8) 12600)
+                                               (fx= (c-e4-ledger-op tab 1536 io 32 5 2) 0)
+                                               (fx= (c-e4-ledger-op tab 1536 io 32 64 2) 0))
+                                          "e4 ledger update+release")))
+               ;; 2) validate_opts: short-slice fail-closed (-1), backend, policy, iOS disable, zero-ceiling, valid.
+               (_ (ffi-write-i32 opts 12 4))
+               (vo1 (and (fx= (c-e4-val-opts opts 63 7 0) -1) (fx= (c-e4-val-opts opts 64 2 0) 1)))
+               (_ (ffi-write-i32 opts 12 3)) (_ (ffi-write-i32 opts 56 2))
+               (vo2 (and vo1 (fx= (c-e4-val-opts opts 64 3 0) 2)))
+               (_ (ffi-write-i32 opts 56 1)) (_ (ffi-write-i32 opts 32 1))
+               (vo3 (and vo2 (fx= (c-e4-val-opts opts 64 7 1) 3)
+                         (fx= (c-e4-val-opts opts 64 7 0) 4)))
+               (_ (ffi-write-u64 opts 16 1024))
+               (k3 (and k2 (e3-check-step (and vo3 (fx= (c-e4-val-opts opts 64 7 0) 0)) "e4 validate_opts")))
+               ;; 3) mem_is_zero + slab_align + pool_init_cfg (incl. huge stack_b >= 2^63 passthrough).
+               (_ (ffi-memset opts 0 64))
+               (mz1 (and (fx= (c-e4-mem-zero opts 0) 1) (fx= (c-e4-mem-zero opts 64) 1)))
+               (_ (ffi-write-u8 opts 63 1))
+               (mz2 (and mz1 (fx= (c-e4-mem-zero opts 64) 0)))
+               (sa1 (and mz2 (fx= (c-e4-slab-align 65537 131072 out 24) 1)
+                         (= (ffi-read-u64 out 0) 131072) (= (ffi-read-u64 out 8) 65535)
+                         (= (ffi-read-u64 out 16) 1)
+                         (fx= (c-e4-slab-align 131072 131072 out 24) 1)
+                         (= (ffi-read-u64 out 0) 131072) (= (ffi-read-u64 out 8) 0)
+                         (= (ffi-read-u64 out 16) 65536)))
+               (pc1 (and sa1 (fx= (c-e4-pool-cfg 64 4 65536 8 out 16) 1)
+                         (fx= (ffi-read-u32 out 0) 2048) (= (ffi-read-u64 out 8) 250000)
+                         (fx= (c-e4-pool-cfg 64 8 65536 4 out 16) 1)
+                         (fx= (ffi-read-u32 out 0) 32) (= (ffi-read-u64 out 8) 0)
+                         (fx= (c-e4-pool-cfg 64 4 -1 8 out 16) 1)
+                         (fx= (c-e4-pool-cfg 0 4 65536 8 out 16) 0)
+                         (fx= (c-e4-pool-cfg 72 4 65536 8 out 16) 0)
+                         (fx= (c-e4-pool-cfg 64 65 65536 8 out 16) 0)
+                         (fx= (c-e4-pool-cfg 64 4 65535 8 out 16) 0)))
+               (k4 (and k3 (e3-check-step pc1 "e4 mem_zero/slab_align/pool_cfg")))
+               ;; 4) sampling_bits: IEEE-754 f32->f64 edge cases (-0.0, 1.0, 2^-149, +Inf, +0.0, max-sub, sNaN, -Inf).
+               (_ (ffi-write-i32 io 0 2147483648)) (_ (ffi-write-i32 io 4 40))
+               (_ (ffi-write-i32 io 8 1065353216)) (_ (ffi-write-i32 io 12 1))
+               (_ (ffi-write-i32 io 16 2139095040)) (_ (ffi-write-i32 io 20 2596069104))
+               (_ (ffi-write-i32 io 24 305419896))
+               (s1 (and (fx= (c-e4-samp-bits io 27 out 48) 0) (fx= (c-e4-samp-bits io 28 out 47) 0)
+                        (fx= (c-e4-samp-bits io 28 out 48) 1)
+                        (= (ffi-read-u64 out 0) (u64-shl 1 63)) (fx= (ffi-read-u32 out 8) 40)
+                        (= (ffi-read-u64 out 16) 4607182418800017408)
+                        (= (ffi-read-u64 out 24) 3936146074321813504)
+                        (= (ffi-read-u64 out 32) 9218868437227405312)
+                        (= (ffi-read-u64 out 40) 1311768467463790320)))
+               (_ (ffi-write-i32 io 0 0)) (_ (ffi-write-i32 io 8 8388607))
+               (_ (ffi-write-i32 io 12 2139095041)) (_ (ffi-write-i32 io 16 4286578688))
+               (k5 (and k4 (e3-check-step (and s1 (fx= (c-e4-samp-bits io 28 out 48) 1)
+                                               (= (ffi-read-u64 out 0) 0)
+                                               (= (ffi-read-u64 out 16) 4039728864677593088)
+                                               (= (ffi-read-u64 out 24) 9221120237577961472)
+                                               (= (ffi-read-u64 out 32) (u64-or (u64-shl 1 63) 9218868437227405312)))
+                                          "e4 sampling_bits"))))
+          (fc/xfree out) (fc/xfree opts) (fc/xfree io) (fc/xfree tab) k5)))))
+
 (def- check-e3-host-leaves () -> bool (!io !ffi)
   (let* ((buf (fc/xalloc 128)) (dst (fc/xalloc 64)) (cpus (fc/xalloc 512))
          (freqs (fc/xalloc 1024)) (mask (fc/xalloc 128))
@@ -1044,15 +1134,8 @@
              (fc/xfree freqs) (fc/xfree cpus) (fc/xfree dst) (fc/xfree buf)
              (e3-check-step nil "buffer alloc failed"))
       (progn
-        ;; 1) Pure integer f32->f64 bits: 1.0f, -0.0f, smallest subnormal 2^-149, +Inf.
-        (let* ((ok-f (e3-check-step (and (= (c-e3-f32-f64 1065353216) 4607182418800017408)
-                                         (= (c-e3-f32-f64 2147483648) (u64-shl 1 63))
-                                         (= (c-e3-f32-f64 1) 3936146074321813504)
-                                         (= (c-e3-f32-f64 2139095040) 9218868437227405312))
-                                    "f32_to_f64_bits"))
-               ;; 2) Unified hex_op modes 0..3.
-               (ok-h (and ok-f
-                          (e3-check-step (and (fx= (c-e3-hex-op hx1 17 dst 8 2 1) 0)
+        ;; 1) Unified hex_op modes 0..3.
+        (let* ((ok-h (e3-check-step (and (fx= (c-e3-hex-op hx1 17 dst 8 2 1) 0)
                                               (fx= (ffi-read-u32 dst 0) 1065353216)
                                               (fx= (ffi-read-u32 dst 4) 3204448256)
                                               (fx= (c-e3-hex-op hx1 17 (ffi-null-ptr) 0 1 1) 2)
@@ -1060,7 +1143,7 @@
                                               (fx= (c-e3-hex-op hx1 17 (ffi-null-ptr) 0 0 2) 1065353216)
                                               (fx= (c-e3-hex-op hx1 16 dst 64 4 3) 1)
                                               (fx= (ffi-read-u8 dst 0) 63) (fx= (ffi-read-u8 dst 1) 128))
-                                         "hex_op modes 0..3")))
+                                         "hex_op modes 0..3"))
                ;; 3) fmt_sysfs for cpu 127 (exact suffix length 13).
                (_ (c-e3-fmt-sysfs buf 80 sfx 13 127))
                (ok-s
@@ -1094,7 +1177,7 @@
                (ok-t2 (and ok-tu (e3-check-step (and (fx= (c-e3-select-tiers cpus 512 freqs 1024 mask 128) 1)
                                                      (= (ffi-read-u64 mask 0) 65535))
                                                 "select_big_tiers n=128")))
-               (ok-all (and ok-t2 (check-e3-slot-and-err))))
+               (ok-all (and ok-t2 (check-e3-slot-and-err) (check-e4-open-pool-ffi))))
           (fc/xfree sfx) (fc/xfree hx2) (fc/xfree hx1) (fc/xfree mask)
           (fc/xfree freqs) (fc/xfree cpus) (fc/xfree dst) (fc/xfree buf)
           ok-all)))))
