@@ -982,9 +982,9 @@
         (fill-lut-zmm! (f64-vec-set lut (fx+ lb i) (f64+ s0 s1)) lb
           c0 c1 c2 c3 c4 c5 c6 c7 q0 q1 q2 q3 q4 q5 q6 q7 (fx+ i 1) end))))
 
-  ;; Populates all 16 x 256 LUT entries for a dsub=8 query via transposed-column fill-lut-zmm!.
-  (def- fill-lut-all-zmm! ((qs &f32-vec) (qoff i64) (ct (vec f64-vec)) (s i64) (lut !f64-vec)) -> !f64-vec
-    (if (fx>= s 16) lut
+  ;; Populates s..send (6 for ball clustering, 16 for full scan) x 256 LUT entries for dsub=8 via fill-lut-zmm!.
+  (def- fill-lut-all-zmm! ((qs &f32-vec) (qoff i64) (ct (vec f64-vec)) (s i64) (send i64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= s send) lut
       (let* ((qo (fx+ qoff (fxshl s 3))) (b (fxshl s 3))
              ((l1 !f64-vec) (fill-lut-zmm! lut (fxshl s 8)
                               (vec-ref ct b) (vec-ref ct (fx+ b 1)) (vec-ref ct (fx+ b 2)) (vec-ref ct (fx+ b 3))
@@ -993,7 +993,7 @@
                               (f32-vec-ref qs (fx+ qo 2)) (f32-vec-ref qs (fx+ qo 3))
                               (f32-vec-ref qs (fx+ qo 4)) (f32-vec-ref qs (fx+ qo 5))
                               (f32-vec-ref qs (fx+ qo 6)) (f32-vec-ref qs (fx+ qo 7)) 0 256)))
-        (fill-lut-all-zmm! qs qoff ct (fx+ s 1) l1))))
+        (fill-lut-all-zmm! qs qoff ct (fx+ s 1) send l1))))
 
   ;; Accumulates w-weighted reconstructed row into dst[doff..doff+d) (reused for sample-mean ball centers).
   (def- add-recon-row! ((wrest &i32-vec) (cents &f64-vec) (row i64) (dsub i64) (w f64)
@@ -1038,7 +1038,7 @@
                       (b i64) (nb i64) (pick i64) (mind !f64-vec) (mlut !f64-vec) (clut !f64-vec)) -> f64-vec
     (let* ((po (fx* pick d))
            ((l1 !f64-vec) (if (fx= (vec-len ct) 128)
-                            (fill-lut-all-zmm! samps po ct 0 mlut)
+                            (fill-lut-all-zmm! samps po ct 0 6 mlut)
                             (fill-lut-f32! samps po cents 6 dsub 256 0 0 mlut)))
            ((c1 !f64-vec) (scatter-clut-b! l1 b nb 0 clut)))
       (if (fx>= (fx+ b 1) nb) c1
@@ -1046,7 +1046,7 @@
                (np (f64->int (f64-vec-ref m1 ns))))
           (select-clut! samps cents ct ns d dsub (fx+ b 1) nb np m1 l1 c1)))))
 
-  ;; Compact unit-stride leaf finding best ball b in [0..nb) minimizing sum_{s=0..5} clut[os + b] (compact Wasm32).
+  ;; Compact unit-stride leaf finding best ball b in [0..nb) minimizing sum_{s=0..5} clut[os + b] (pre-checked bounds elide all 6 checks!).
   (def- best-ball-6 ((clut &f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64) (o5 i64)
                      (b i64) (nb i64) (bb i64) (bd f64)) -> i64
     (if (fx>= b nb) bb
@@ -1105,19 +1105,21 @@
   (def- zero-f64-span! ((v !f64-vec) (j i64) (d i64)) -> !f64-vec
     (if (fx>= j d) v (zero-f64-span! (f64-vec-set v j 0.0) (fx+ j 1) d)))
 
-  ;; Computes exact per-row radius rr[r] = sqrt(||x_hat(r) - mu_b||^2) for r in [lo..hi) and stores max_rad at rr[mx-idx].
+  ;; Computes exact per-row radius rr[r] = sqrt(||x_hat(r) - mu_b||^2) for r in [lo..hi) and stores max_rad at rr[mx-idx] (fail-closed BCE).
   (def- fill-ball-rads! ((wrest &i32-vec) (mlut &f64-vec) (r i64) (hi i64) (mx-idx i64) (mx f64) (rr !f64-vec)) -> !f64-vec
-    (if (fx>= r hi)
-      (f64-vec-set rr mx-idx mx)
-      (let* ((o (fxshl r 2))
-             (d2 (f64+ (f64+ (sum-word4 mlut 0 (i32-vec-ref wrest o)) (sum-word4 mlut 1024 (i32-vec-ref wrest (fx+ o 1))))
-                       (f64+ (sum-word4 mlut 2048 (i32-vec-ref wrest (fx+ o 2))) (sum-word4 mlut 3072 (i32-vec-ref wrest (fx+ o 3))))))
-             (rv
-               (cond
-                 ((and (f64> d2 0.0) (f64< d2 1.0e280)) (f64sqrt d2))
-                 ((f64= d2 0.0) 0.0)
-                 (t (adc16-inf)))))
-        (fill-ball-rads! wrest mlut (fx+ r 1) hi mx-idx (if (f64> rv mx) rv mx) (f64-vec-set rr r rv)))))
+    (cond
+      ((fx>= r hi) (f64-vec-set rr mx-idx mx))
+      ((fx< (f64-vec-len mlut) 4096) (error "ann_pq: mlut length < 4096"))
+      (t
+       (let* ((o (fxshl r 2))
+              (d2 (f64+ (f64+ (sum-word4 mlut 0 (i32-vec-ref wrest o)) (sum-word4 mlut 1024 (i32-vec-ref wrest (fx+ o 1))))
+                        (f64+ (sum-word4 mlut 2048 (i32-vec-ref wrest (fx+ o 2))) (sum-word4 mlut 3072 (i32-vec-ref wrest (fx+ o 3))))))
+              (rv
+                (cond
+                  ((and (f64> d2 0.0) (f64< d2 1.0e280)) (f64sqrt d2))
+                  ((f64= d2 0.0) 0.0)
+                  (t (adc16-inf)))))
+         (fill-ball-rads! wrest mlut (fx+ r 1) hi mx-idx (if (f64> rv mx) rv mx) (f64-vec-set rr r rv))))))
 
   ;; @opt-hot Computes f32 ball centers mus[0..nb*d), per-row radii rr[0..n), and max radii rr[n..n+nb) reusing one scratch buf.
   (def- finish-balls! ((boff &i32-vec) (wrest &i32-vec) (cents f64-vec) (ct (vec f64-vec)) (n i64) (d i64) (dsub i64)
@@ -1132,14 +1134,14 @@
                  ((m0a !f64-vec) (avg-ball-samps! wrest cents lo cnt dsub ns 0 (f64/ 1.0 (f64 ns)) 0 m0z))
                  ((m1 !f32-vec) (copy-f64-to-f32! m0a 0 mus mo 0 d))
                  ((l1 !f64-vec) (if (fx= (vec-len ct) 128)
-                                  (fill-lut-all-zmm! m1 mo ct 0 mlut)
+                                  (fill-lut-all-zmm! m1 mo ct 0 16 mlut)
                                   (fill-lut-f32! m1 mo cents 16 dsub 256 0 0 mlut)))
                  ((r1 !f64-vec) (fill-ball-rads! wrest l1 lo hi (fx+ n b) 0.0 rr)))
             (finish-balls! boff wrest cents ct n d dsub (fx+ b 1) nb m1 m0a r1 l1))))))
 
-  ;; Builds a 24-ball partitioned PqBucket once per pq-search-batch call (reuses %zmm LUT & local unboxed f32-l2-at).
+  ;; Builds a 16-ball partitioned PqBucket once per pq-search-batch call (6-subspace select-clut!, %zmm LUT, local unboxed f32-l2-at).
   (def- build-pq-bucket ((idx PqIndex) (n i64) (dsub i64)) -> PqBucket
-    (let* ((d (fxshl dsub 4)) (nb (if (fx>= n 2048) 24 8)) (ns (imin 128 n))
+    (let* ((d (fxshl dsub 4)) (nb (if (fx>= n 2048) 16 8)) (ns (imin 128 n))
            (codes (pqindex-codes idx)) (cents (pqindex-centroids idx))
            (cw (bytes-to-i32-vec (bytes-from-tvec codes 0 (fx* n 16)) 0 (fx* n 4)))
            (ct (if (fx= dsub 8) (pq-trans-cents! cents 0 (vec-make 128 (f64-vec-make 0 0.0))) (vec)))
@@ -1170,37 +1172,40 @@
     (if (fx>= j cnt) (i32-vec-set surv 0 cnt)
       (fill-surv-seq! (i32-vec-set surv (fx+ j 1) (fx+ lo j)) lo (fx+ j 1) cnt)))
 
-  ;; Pure-leaf Stage-2 PQ16 evaluator (4->12->16 with exact tie admission d <= t1; writes hits into out[0..2*nh)).
+  ;; Pure-leaf Stage-2 PQ16 evaluator (4->12->16): fail-closed len(lut)>=4096 guard lets range-BCE elide all 16 LUT bounds checks!
   (def- eval-cw-leaf! ((cw &i32-vec) (lut &f64-vec) (surv &i32-vec) (out !f64-vec)
                        (j i64) (ns i64) (t1 f64) (t4 f64) (t12 f64)) -> !f64-vec
-    (if (fx> j ns) out
-      (let* ((r (i32-vec-ref surv j)) (o (fxshl r 2))
-             (w0 (i32-vec-ref cw o))
-             (p0 (adc16-lu lut 0 (fxand w0 255)))
-             (p1 (adc16-lu lut 1 (fxand (fxshr w0 8) 255)))
-             (p2 (adc16-lu lut 2 (fxand (fxshr w0 16) 255)))
-             (p3 (adc16-lu lut 3 (fxand (fxshr w0 24) 255))))
-        (if (f64< t4 (f64+ (f64+ p0 p1) (f64+ p2 p3)))
-          (eval-cw-leaf! cw lut surv out (fx+ j 1) ns t1 t4 t12)
-          (let* ((w1 (i32-vec-ref cw (fx+ o 1))) (w2 (i32-vec-ref cw (fx+ o 2)))
-                 (r0 (f64+ (f64+ p0 (adc16-lu lut 4 (fxand w1 255))) (adc16-lu lut 8 (fxand w2 255))))
-                 (r1 (f64+ (f64+ p1 (adc16-lu lut 5 (fxand (fxshr w1 8) 255))) (adc16-lu lut 9 (fxand (fxshr w2 8) 255))))
-                 (r2 (f64+ (f64+ p2 (adc16-lu lut 6 (fxand (fxshr w1 16) 255))) (adc16-lu lut 10 (fxand (fxshr w2 16) 255))))
-                 (r3 (f64+ (f64+ p3 (adc16-lu lut 7 (fxand (fxshr w1 24) 255))) (adc16-lu lut 11 (fxand (fxshr w2 24) 255)))))
-            (if (f64< t12 (f64+ (f64+ r0 r1) (f64+ r2 r3)))
-              (eval-cw-leaf! cw lut surv out (fx+ j 1) ns t1 t4 t12)
-              (let* ((w3 (i32-vec-ref cw (fx+ o 3)))
-                     (s0 (f64+ r0 (adc16-lu lut 12 (fxand w3 255))))
-                     (s1 (f64+ r1 (adc16-lu lut 13 (fxand (fxshr w3 8) 255))))
-                     (s2 (f64+ r2 (adc16-lu lut 14 (fxand (fxshr w3 16) 255))))
-                     (s3 (f64+ r3 (adc16-lu lut 15 (fxand (fxshr w3 24) 255))))
-                     (d (f64+ (f64+ s0 s1) (f64+ s2 s3))))
-                (if (not (f64< t1 d))
-                  (let* ((nh (f64->int (f64-vec-ref out 1030)))
-                         ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out (fxshl nh 1) d)
-                                          (fx+ (fxshl nh 1) 1) (f64 r)) 1030 (f64 (fx+ nh 1)))))
-                    (eval-cw-leaf! cw lut surv o1 (fx+ j 1) ns t1 t4 t12))
-                  (eval-cw-leaf! cw lut surv out (fx+ j 1) ns t1 t4 t12)))))))))
+    (cond
+      ((fx> j ns) out)
+      ((fx< (f64-vec-len lut) 4096) (error "ann_pq: lut length < 4096"))
+      (t
+       (let* ((r (i32-vec-ref surv j)) (o (fxshl r 2))
+              (w0 (i32-vec-ref cw o))
+              (p0 (adc16-lu lut 0 (fxand w0 255)))
+              (p1 (adc16-lu lut 1 (fxand (fxshr w0 8) 255)))
+              (p2 (adc16-lu lut 2 (fxand (fxshr w0 16) 255)))
+              (p3 (adc16-lu lut 3 (fxand (fxshr w0 24) 255))))
+         (if (f64< t4 (f64+ (f64+ p0 p1) (f64+ p2 p3)))
+           (eval-cw-leaf! cw lut surv out (fx+ j 1) ns t1 t4 t12)
+           (let* ((w1 (i32-vec-ref cw (fx+ o 1))) (w2 (i32-vec-ref cw (fx+ o 2)))
+                  (r0 (f64+ (f64+ p0 (adc16-lu lut 4 (fxand w1 255))) (adc16-lu lut 8 (fxand w2 255))))
+                  (r1 (f64+ (f64+ p1 (adc16-lu lut 5 (fxand (fxshr w1 8) 255))) (adc16-lu lut 9 (fxand (fxshr w2 8) 255))))
+                  (r2 (f64+ (f64+ p2 (adc16-lu lut 6 (fxand (fxshr w1 16) 255))) (adc16-lu lut 10 (fxand (fxshr w2 16) 255))))
+                  (r3 (f64+ (f64+ p3 (adc16-lu lut 7 (fxand (fxshr w1 24) 255))) (adc16-lu lut 11 (fxand (fxshr w2 24) 255)))))
+             (if (f64< t12 (f64+ (f64+ r0 r1) (f64+ r2 r3)))
+               (eval-cw-leaf! cw lut surv out (fx+ j 1) ns t1 t4 t12)
+               (let* ((w3 (i32-vec-ref cw (fx+ o 3)))
+                      (s0 (f64+ r0 (adc16-lu lut 12 (fxand w3 255))))
+                      (s1 (f64+ r1 (adc16-lu lut 13 (fxand (fxshr w3 8) 255))))
+                      (s2 (f64+ r2 (adc16-lu lut 14 (fxand (fxshr w3 16) 255))))
+                      (s3 (f64+ r3 (adc16-lu lut 15 (fxand (fxshr w3 24) 255))))
+                      (d (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+                 (if (not (f64< t1 d))
+                   (let* ((nh (f64->int (f64-vec-ref out 1030)))
+                          ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out (fxshl nh 1) d)
+                                           (fx+ (fxshl nh 1) 1) (f64 r)) 1030 (f64 (fx+ nh 1)))))
+                     (eval-cw-leaf! cw lut surv o1 (fx+ j 1) ns t1 t4 t12))
+                   (eval-cw-leaf! cw lut surv out (fx+ j 1) ns t1 t4 t12))))))))))
 
   ;; Sifts (d, pf) up in the canonical (dist, id) max-heap at s[rb..].
   (def- heap-up! ((s !f64-vec) (rb i64) (j i64) (d f64) (pf f64)) -> !f64-vec
@@ -1424,7 +1429,7 @@
       (reverse acc)
       (let* ((ct (pqbucket-ct pb)) (qo (fx* i d))
              ((lut1 !f64-vec) (if (fx= (vec-len ct) 128)
-                                (fill-lut-all-zmm! queries qo ct 0 lut)
+                                (fill-lut-all-zmm! queries qo ct 0 16 lut)
                                 (fill-lut-f32! queries qo (pqindex-centroids idx) 16 dsub 256 0 0 lut)))
              ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0))
              ((s1 !f64-vec) (pq-c0-scan-one! s0 (i32-vec-make 516 0) (f64-vec-make (fxshl (pqbucket-nb pb) 1) 0.0)
