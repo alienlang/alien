@@ -1,0 +1,202 @@
+;;; lib/surface/alien_h_wasm.aln -- Browser wasm32-web Alien-H (.al <-> .aln) transpiler & ALMAP1 remapper
+;;; Matches the stateless playground wasm32-web C-ABI buffer protocol used by touch_compiler_wasm.aln:
+;;;   returns >= 0 output byte len, <= -2 & > -1000000 required capacity (-1 - len), <= -1000000 JSON error (-1000000 - len).
+;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file lib/surface/alien_h_wasm.aln --out-obj alien_h_surface.wasm
+
+(import surface.alien_h :as ah)
+
+;; Lowercase hex ASCII byte for nibble 0..15.
+(def- ahw-hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Return valid RFC 3629 UTF-8 sequence length (2..4) at s[i..n) for lead byte >= 128, or 0 if invalid.
+(def- ahw-utf8-seq-len ((s str) (i i64) (n i64)) -> i64
+  (let ((b0 (byte s i)))
+    (cond
+      ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
+       (if (fx= (fxand (byte s (fx+ i 1)) 192) 128) 2 0))
+      ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
+       (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+         (if (and (fx= (fxand b2 192) 128)
+                  (cond ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                        ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                        (t (fx= (fxand b1 192) 128))))
+           3 0)))
+      ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
+       (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+         (if (and (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                  (cond ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                        ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                        (t (fx= (fxand b1 192) 128))))
+           4 0)))
+      (t 0))))
+
+;; Tail-recursively verify that every byte of s[i..n) is valid RFC 3629 UTF-8.
+(def- ahw-valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (fx< b 128)
+        (ahw-valid-utf8-loop s (fx+ i 1) n)
+        (let ((k (ahw-utf8-seq-len s i n)))
+          (if (fx> k 0) (ahw-valid-utf8-loop s (fx+ i k) n) nil))))))
+
+;; Return t iff s contains solely valid RFC 3629 UTF-8 byte sequences.
+(def- ahw-valid-utf8-p ((s str)) -> bool
+  (ahw-valid-utf8-loop s 0 (len s)))
+
+;; Push k bytes from s[i..i+k) into sb.
+(def- ahw-push-n ((s str) (i i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb (ahw-push-n s (fx+ i 1) (fx- k 1) (strbuf-push-byte! sb (byte s i)))))
+
+;; Append strict RFC 8259 UTF-8 JSON-escaped bytes of s[i..n) into sb.
+(def- ahw-json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 34))
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (ahw-json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+        ((fx= b 92) (ahw-json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+        ((fx= b 10) (ahw-json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+        ((fx= b 13) (ahw-json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+        ((fx= b 9) (ahw-json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+        ((fx< b 32)
+         (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (ahw-hex-nib (fxand (fxshr b 4) 15))))
+                ((s3 !strbuf) (strbuf-push-byte! s2 (ahw-hex-nib (fxand b 15)))))
+           (ahw-json-esc-loop s (fx+ i 1) n s3)))
+        ((fx>= b 128)
+         (let ((k (ahw-utf8-seq-len s i n)))
+           (if (fx> k 0)
+             (ahw-json-esc-loop s (fx+ i k) n (ahw-push-n s i k sb))
+             (ahw-json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\ufffd")))))
+        (t (ahw-json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Quote s as a strict RFC 8259 JSON string literal.
+(def- ahw-json-str ((s str)) -> str
+  (let ((n (len s)))
+    (ahw-json-esc-loop s 0 n (strbuf-push-byte! (strbuf-new (fx+ n 8)) 34))))
+
+;; Maximum source payload accepted from browser playgrounds (1 MiB).
+(def- ahw-max-bytes () -> i64 1048576)
+
+;; Strict output cap keeping resize band (-2..-999999) disjoint from error sentinel band (<= -1000000).
+(def- ahw-max-out-bytes () -> i64 999998)
+
+;; Write byte string s into caller output buffer with strictly disjoint resize (-2..-999999) & error (<= -1000000) bands.
+(def- ahw-write-out ((s str) (out-buf any) (out-cap i64) (err-base i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (cond
+      ((or (ffi-ptr-null? out-buf) (fx< out-cap 0)) -1)
+      ((fx> n (ahw-max-out-bytes))
+       (if (fx= err-base 0)
+         (ahw-write-err "output exceeds 999998-byte wasm32 buffer limit" out-buf out-cap)
+         -1))
+      ((fx< out-cap n) (fx- -1 n))
+      (t
+       (progn
+         (ffi-write-bytes out-buf out-cap s)
+         (if (fx= err-base 0) n (fx- err-base n)))))))
+
+;; Decode little-endian u32 at byte offset off inside string s.
+(def- ahw-read-u32-le ((s str) (off i64)) -> i64
+  (fx+ (byte s off)
+       (fx+ (fxshl (byte s (fx+ off 1)) 8)
+            (fx+ (fxshl (byte s (fx+ off 2)) 16)
+                 (fxshl (byte s (fx+ off 3)) 24)))))
+
+;; Write JSON error object `{"ok":false,"error":"..."}` (capped <= 4096 bytes) using error base -1000000.
+(def- ahw-write-err ((msg str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((m (if (fx> (len msg) 4096) (sub msg 0 4096) msg)))
+    (ahw-write-out (cat "{\"ok\":false,\"error\":" (ahw-json-str m) "}") out-buf out-cap -1000000)))
+
+;; Write an `#(ok str)` or `#(err msg)` result into caller buffer with disjoint resize and error bands.
+(def- ahw-emit-result ((r (vec any)) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (eq (at r 0) 'ok)
+    (ahw-write-out (at r 1) out-buf out-cap 0)
+    (ahw-write-err (str (at r 1)) out-buf out-cap)))
+
+;; Handle `(xa-try ...)` result returning either an inner `#(ok|err ...)` vector or a runtime trap error.
+(def- ahw-finish-try ((tr (vec any)) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (eq (at tr 0) 'ok)
+    (ahw-emit-result (at tr 1) out-buf out-cap)
+    (ahw-write-err (str (at tr 1)) out-buf out-cap)))
+
+;; Transpile Alien-H (.al) UTF-8 buffer to canonical .aln bytes.
+(def alien-h-to-aln ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 (!ffi !try)
+  (if (or (fx< in-len 0) (fx> in-len (ahw-max-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((src (ffi-read-str in-ptr in-len))
+           (tr (xa-try (lambda () (ah/to-aln src)))))
+      (ahw-finish-try tr out-buf out-cap))))
+
+;; Transpile Alien-H (.al) UTF-8 buffer to JSON `{"ok":true,"aln":"...","map":"..."}` with ALMAP1 source map.
+(def alien-h-to-aln-with-map ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 (!ffi !try)
+  (if (or (fx< in-len 0) (fx> in-len (ahw-max-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((src (ffi-read-str in-ptr in-len))
+           (tr (xa-try (lambda ()
+                 (if (not (ahw-valid-utf8-p src))
+                   (vec 'err "source or generated .aln contains non-UTF-8 bytes incompatible with JSON ALMAP1 envelope")
+                   (let ((r (ah/to-aln-with-map src "<playground.al>" "<playground.aln>")))
+                     (if (eq (at r 0) 'ok)
+                       (let* ((pair (at r 1))
+                              (aln (at pair 0))
+                              (mstr (at pair 1)))
+                         (if (and (ahw-valid-utf8-p aln) (ahw-valid-utf8-p mstr))
+                           (vec 'ok (cat "{\"ok\":true,\"aln\":" (ahw-json-str aln)
+                                         ",\"map\":" (ahw-json-str mstr) "}"))
+                           (vec 'err "source or generated .aln contains non-UTF-8 bytes incompatible with JSON ALMAP1 envelope")))
+                       r)))))))
+      (ahw-finish-try tr out-buf out-cap))))
+
+;; Pretty-print canonical Alien (.aln) UTF-8 buffer into Alien-H (.al) bytes.
+(def alien-h-from-aln ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 (!ffi !try)
+  (if (or (fx< in-len 0) (fx> in-len (ahw-max-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((src (ffi-read-str in-ptr in-len))
+           (tr (xa-try (lambda () (ah/from-aln src)))))
+      (ahw-finish-try tr out-buf out-cap))))
+
+;; Remap compiler diagnostics using packed header `[map_len:u32][gen_len:u32][src_len:u32][mode:u32] + map + gen + src + diag`.
+;; mode: 0=rich text, 1=plain text, 2=json-diag, 3=json-warnings.
+(def alien-h-map-errors ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 (!ffi !try)
+  (if (or (fx< in-len 16) (fx> in-len (fx* 4 (ahw-max-bytes))) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((raw (ffi-read-str in-ptr in-len))
+           (mlen (ahw-read-u32-le raw 0))
+           (glen (ahw-read-u32-le raw 4))
+           (slen (ahw-read-u32-le raw 8))
+           (mode (ahw-read-u32-le raw 12))
+           (rem0 (fx- in-len 16)))
+      (if (or (fx< mlen 0) (fx> mlen rem0)
+              (fx< glen 0) (fx> glen (fx- rem0 mlen))
+              (fx< slen 0) (fx> slen (fx- (fx- rem0 mlen) glen)))
+        -1
+        (let ((tr (xa-try (lambda ()
+                    (let* ((o1 (fx+ 16 mlen))
+                           (o2 (fx+ o1 glen))
+                           (o3 (fx+ o2 slen))
+                           (mtxt (sub raw 16 o1))
+                           (gtxt (sub raw o1 o2))
+                           (stxt (sub raw o2 o3))
+                           (dtxt (sub raw o3 in-len)))
+                      (cond
+                        ((fx= mode 0) (ah/map-errors mtxt gtxt stxt dtxt nil))
+                        ((fx= mode 1) (ah/map-errors mtxt gtxt stxt dtxt t))
+                        ((fx= mode 2) (ah/map-json-diag mtxt gtxt stxt dtxt))
+                        ((fx= mode 3) (ah/map-json-warnings mtxt gtxt stxt dtxt))
+                        (t (vec 'err "invalid map-errors mode (expected 0..3)"))))))))
+          (ahw-finish-try tr out-buf out-cap))))))
+
+(export-c "alien_h_to_aln" alien-h-to-aln
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "alien_h_to_aln_with_map" alien-h-to-aln-with-map
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "alien_h_from_aln" alien-h-from-aln
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "alien_h_map_errors" alien-h-map-errors
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

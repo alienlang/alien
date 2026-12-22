@@ -1,0 +1,176 @@
+;;; tests/surface/test_wasm32.aln -- Pure --caps none Alien-H API + --target wasm32 / wasm32-web smoke tests
+
+(import sh :as sh)
+(import str :as s)
+(import surface.alien_h :as ah)
+(import surface.sexpr :as sx)
+
+;; Assert boolean condition `ok`, printing `[FAIL]` and incrementing failure count when false.
+(def- chk ((ok bool) (label str) (fails i64)) -> i64 !io
+  (if ok fails (progn (print-err (cat "[FAIL] test_wasm32: " label)) (fx+ fails 1))))
+
+;; True when raw bytes begin with the 8-byte WebAssembly 1.0 magic/version header `\0asm\x01\0\0\0`.
+(def- wasm-header-ok-p ((bs str)) -> bool
+  (and (fx>= (len bs) 8)
+       (fx= (byte bs 0) 0) (fx= (byte bs 1) 97) (fx= (byte bs 2) 115) (fx= (byte bs 3) 109)
+       (fx= (byte bs 4) 1) (fx= (byte bs 5) 0) (fx= (byte bs 6) 0) (fx= (byte bs 7) 0)))
+
+;; Verify pure `--caps none` string-in/string-out `surface.alien_h` API directly in memory.
+(def- test-pure-api ((fails i64)) -> i64 (!io !try)
+  (let* ((al-src "fn add(x: i64, y: i64) -> i64 { x + y }\npub fn main() -> i64 { add(20, 22) }\n")
+         (r1 (ah/to-aln al-src))
+         (f1 (chk (and (eq (at r1 0) 'ok) (s/contains (at r1 1) "(def main")) "ah/to-aln returns canonical .aln" fails))
+         (r2 (ah/to-aln-with-map al-src "demo.al" "demo.aln"))
+         (f2 (chk (and (eq (at r2 0) 'ok) (s/starts-with (at (at r2 1) 1) "ALMAP1\n")) "ah/to-aln-with-map returns .aln + ALMAP1" f1))
+         (gen-s (if (eq (at r2 0) 'ok) (at (at r2 1) 0) ""))
+         (map-s (if (eq (at r2 0) 'ok) (at (at r2 1) 1) ""))
+         (r3 (ah/from-aln gen-s))
+         (f3 (chk (eq (at r3 0) 'ok) "ah/from-aln succeeds on transpiled output" f2))
+         (r4 (if (eq (at r3 0) 'ok) (ah/to-aln (at r3 1)) (vec 'err "skip")))
+         (f4 (chk (and (eq (at r4 0) 'ok)
+                       (sx/ast-exact-eq (parse-lisp gen-s) (parse-lisp (at r4 1))))
+                  "ah/from-aln -> ah/to-aln preserves bit-exact AST" f3))
+         (diag "LispError: Type error in add: argument to + expected numeric, got str\n")
+         (r5 (ah/map-errors map-s gen-s al-src diag t))
+         (f5 (chk (and (eq (at r5 0) 'ok) (s/contains (at r5 1) "declared at demo.al:1:1"))
+                  "ah/map-errors annotates Type error with Alien-H declaration note" f4))
+         (r6 (ah/map-json-diag map-s gen-s al-src diag))
+         (f6 (chk (and (eq (at r6 0) 'ok) (s/contains (at r6 1) "\"location\":null") (s/contains (at r6 1) "demo.al:1:1"))
+                  "ah/map-json-diag produces structured JSON provenance" f5))
+         (wjson "[{\"kind\":\"unused\",\"message\":\"unused\",\"file\":\"demo.aln\",\"line\":1,\"col\":7,\"symbol\":\"add\"}]")
+         (r7 (ah/map-json-warnings map-s gen-s al-src wjson)))
+    (chk (and (eq (at r7 0) 'ok) (s/contains (at r7 1) "\"file\":\"demo.al\""))
+         "ah/map-json-warnings remaps warning file & span to Alien-H source" f6)))
+
+;; Live Node.js C-ABI execution test against `playground_wasm_rt.mjs`'s `createStatelessWasmCaller` for all 4 exports.
+(def- test-wasm32-live-node ((td str) (web-wasm str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let ((node-p (sh/which "node")))
+    (if (null node-p)
+      (progn (print "[SKIP] wasm32-web live C-ABI execution: node not found") fails)
+      (let* ((js-p (sh/path-join td "run_wasm_abi.mjs"))
+             (rt-p (sh/path-join (sh/cwd) "examples/alienpic/playground/web/playground_wasm_rt.mjs"))
+             (js-src
+               (cat "import fs from 'node:fs';\n"
+                    "import assert from 'node:assert/strict';\n"
+                    "import { pathToFileURL } from 'node:url';\n"
+                    "const [wasmPath, rtPath] = process.argv.slice(2);\n"
+                    "const { compileWasmModule, createStatelessWasmCaller } = await import(pathToFileURL(rtPath).href);\n"
+                    "const mod = await compileWasmModule(fs.readFileSync(wasmPath));\n"
+                    "const caller = createStatelessWasmCaller({ module: mod, label: 'alien_h' });\n"
+                    "const TE = new TextEncoder(), TD = new TextDecoder();\n"
+                    "const alSrc = 'fn add(x: i64, y: i64) -> i64 { x + y }\\npub fn main() -> i64 { add(20, 22) }\\n';\n"
+                    "// 1. alien_h_to_aln with small initCap: 16 forcing -1 - len resize!\n"
+                    "const r1 = caller.callBytes('alien_h_to_aln', TE.encode(alSrc), { initCap: 16, hasErrSentinel: true });\n"
+                    "assert.equal(r1.ok, true); assert.ok(TD.decode(r1.bytes).includes('(def main'));\n"
+                    "// 2. Exact capacity (no resize needed)!\n"
+                    "const r1b = caller.callBytes('alien_h_to_aln', TE.encode(alSrc), { initCap: r1.bytes.length, hasErrSentinel: true });\n"
+                    "assert.equal(r1b.ok, true); assert.equal(r1b.bytes.length, r1.bytes.length);\n"
+                    "// 3. alien_h_to_aln_with_map with small initCap: 16!\n"
+                    "const r2 = caller.callBytes('alien_h_to_aln_with_map', TE.encode(alSrc), { initCap: 16, hasErrSentinel: true });\n"
+                    "assert.equal(r2.ok, true); const j2 = JSON.parse(TD.decode(r2.bytes));\n"
+                    "assert.equal(j2.ok, true); assert.ok(j2.map.startsWith('ALMAP1\\n'));\n"
+                    "// 4. alien_h_from_aln with small initCap: 16!\n"
+                    "const r3 = caller.callBytes('alien_h_from_aln', TE.encode(j2.aln), { initCap: 16, hasErrSentinel: true });\n"
+                    "assert.equal(r3.ok, true); assert.ok(TD.decode(r3.bytes).includes('fn main'));\n"
+                    "// 5. alien_h_map_errors packed binary payload (mode 2 = json-diag)!\n"
+                    "const mB = TE.encode(j2.map), gB = TE.encode(j2.aln), sB = TE.encode(alSrc);\n"
+                    "const dB = TE.encode('LispError: Type error in add: expected numeric\\n');\n"
+                    "const pkt = new Uint8Array(16 + mB.length + gB.length + sB.length + dB.length);\n"
+                    "const dv = new DataView(pkt.buffer);\n"
+                    "dv.setUint32(0, mB.length, true); dv.setUint32(4, gB.length, true);\n"
+                    "dv.setUint32(8, sB.length, true); dv.setUint32(12, 2, true);\n"
+                    "pkt.set(mB, 16); pkt.set(gB, 16 + mB.length);\n"
+                    "pkt.set(sB, 16 + mB.length + gB.length); pkt.set(dB, 16 + mB.length + gB.length + sB.length);\n"
+                    "const r4 = caller.callBytes('alien_h_map_errors', pkt, { initCap: 16, hasErrSentinel: true });\n"
+                    "assert.equal(r4.ok, true); const j4 = JSON.parse(TD.decode(r4.bytes));\n"
+                    "assert.equal(j4.location, null); assert.ok(JSON.stringify(j4).includes('declared at'));\n"
+                    "// 6. Negative syntax error JSON via errSentinel (rc <= -1000000)!\n"
+                    "const r5 = caller.callBytes('alien_h_to_aln', TE.encode('fn broken( {'), { initCap: 16, hasErrSentinel: true });\n"
+                    "assert.equal(r5.ok, false); assert.ok(r5.rc <= -1000000);\n"
+                    "const j5 = JSON.parse(TD.decode(r5.bytes)); assert.equal(j5.ok, false); assert.ok(j5.error.length > 0);\n"
+                    "// 7. Packed-length overflow returns -1!\n"
+                    "const ov = new Uint8Array(16); new DataView(ov.buffer).setUint32(0, 0xffffffff, true);\n"
+                    "const r6 = caller.callBytes('alien_h_map_errors', ov, { initCap: 64, hasErrSentinel: true });\n"
+                    "assert.equal(r6.ok, false); assert.equal(r6.rc, -1);\n"
+                    "// 8. Non-UTF-8 byte (literal 0xff or escaped \\xff) rejected by to_aln_with_map (never mismatched gen_sha256)!\n"
+                    "const badUtf8 = new Uint8Array([...TE.encode('pub fn main() -> str { \"'), 0xff, ...TE.encode('\" }\\n')]);\n"
+                    "const r7 = caller.callBytes('alien_h_to_aln_with_map', badUtf8, { initCap: 64, hasErrSentinel: true });\n"
+                    "assert.equal(r7.ok, false); assert.ok(r7.rc <= -1000000);\n"
+                    "const j7 = JSON.parse(TD.decode(r7.bytes)); assert.equal(j7.ok, false); assert.ok(j7.error.includes('non-UTF-8'));\n"
+                    "const escBad = TE.encode('pub fn main() -> str { \"a\\\\xffb\" }\\n');\n"
+                    "const r8 = caller.callBytes('alien_h_to_aln_with_map', escBad, { initCap: 64, hasErrSentinel: true });\n"
+                    "assert.equal(r8.ok, false); assert.ok(r8.rc <= -1000000);\n"
+                    "const j8 = JSON.parse(TD.decode(r8.bytes)); assert.equal(j8.ok, false); assert.ok(j8.error.includes('non-UTF-8'));\n"
+                    "// 9. Valid multi-byte UTF-8 returns exact SHA-256 verified aln + ALMAP1 accepted by map_errors!\n"
+                    "const u8Src = TE.encode('pub fn main() -> str { \"caf\\u00e9\" }\\n');\n"
+                    "const r9 = caller.callBytes('alien_h_to_aln_with_map', u8Src, { initCap: 64, hasErrSentinel: true });\n"
+                    "assert.equal(r9.ok, true); const j9 = JSON.parse(TD.decode(r9.bytes));\n"
+                    "const m9 = TE.encode(j9.map), g9 = TE.encode(j9.aln), d9 = TE.encode('LispError: Type error in main: x\\n');\n"
+                    "const p9 = new Uint8Array(16 + m9.length + g9.length + u8Src.length + d9.length);\n"
+                    "const dv9 = new DataView(p9.buffer);\n"
+                    "dv9.setUint32(0, m9.length, true); dv9.setUint32(4, g9.length, true); dv9.setUint32(8, u8Src.length, true); dv9.setUint32(12, 2, true);\n"
+                    "p9.set(m9, 16); p9.set(g9, 16 + m9.length); p9.set(u8Src, 16 + m9.length + g9.length); p9.set(d9, 16 + m9.length + g9.length + u8Src.length);\n"
+                    "const r9m = caller.callBytes('alien_h_map_errors', p9, { initCap: 64, hasErrSentinel: true });\n"
+                    "assert.equal(r9m.ok, true); const j9m = JSON.parse(TD.decode(r9m.bytes));\n"
+                    "assert.ok(JSON.stringify(j9m).includes('declared at'));\n"
+                    "// 10. Deep nesting traps on wasm32-web 1 MiB shadow stack MUST fail closed with rc <= -1000000 (NEVER rc === 0)!\n"
+                    "for (const [fn, src] of [\n"
+                    "  ['alien_h_to_aln', 'pub fn main() -> i64 { ' + '('.repeat(150) + '1' + ')'.repeat(150) + ' }\\n'],\n"
+                    "  ['alien_h_to_aln', 'pub fn main() -> i64 { ' + '('.repeat(300) + '1' + ')'.repeat(300) + ' }\\n'],\n"
+                    "  ['alien_h_from_aln', '(def f () ' + '(let* ((a 1)) '.repeat(100) + '1' + ')'.repeat(100) + ')\\n'],\n"
+                    "  ['alien_h_from_aln', '(def f () ' + '(let* ((a 1)) '.repeat(200) + '1' + ')'.repeat(200) + ')\\n'],\n"
+                    "]) {\n"
+                    "  for (const initCap of [16, 4096]) {\n"
+                    "    const rd = caller.callBytes(fn, TE.encode(src), { initCap, hasErrSentinel: true });\n"
+                    "    assert.equal(rd.ok, false); assert.notEqual(rd.rc, 0); assert.ok(rd.rc <= -1000000);\n"
+                    "    const jd = JSON.parse(TD.decode(rd.bytes));\n"
+                    "    assert.equal(jd.ok, false); assert.equal(typeof jd.error, 'string'); assert.ok(jd.error.length > 0);\n"
+                    "  }\n"
+                    "}\n"
+                    "// 11. Instance remains healthy after caught traps.\n"
+                    "const r10 = caller.callBytes('alien_h_to_aln', TE.encode(alSrc), { initCap: 64, hasErrSentinel: true });\n"
+                    "assert.equal(r10.ok, true); assert.ok(TD.decode(r10.bytes).includes('(def main'));\n"
+                    "console.log('NODE_WASM32_OK');\n"))
+             (_wj (write-file js-p js-src))
+             (nr (sh/exec-cmd (list node-p js-p web-wasm rt-p) "")))
+        (chk (and (fx= (at nr 0) 0) (s/contains (at nr 1) "NODE_WASM32_OK"))
+             (cat "live Node.js wasm32-web C-ABI test failed: rc=" (str (at nr 0)) " out=" (at nr 1) " err=" (at nr 2))
+             fails)))))
+
+;; Compile both pure `--target wasm32 --caps none` and browser `--target wasm32-web` Alien-H modules.
+(def- test-wasm32-compile ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((pure-p (sh/path-join td "pure_wasm_entry.aln"))
+         (pure-wasm (sh/path-join td "pure_alien_h.wasm"))
+         (web-wasm (sh/path-join td "alien_h_surface.wasm"))
+         (_wp (write-file pure-p
+                (cat "(import surface.alien_h :as ah)\n"
+                     "(def main () -> i64\n"
+                     "  (let ((r (ah/to-aln \"pub fn main() -> i64 { 42 }\\n\")))\n"
+                     "    (if (eq (at r 0) 'ok) (len (at r 1)) 0)))\n")))
+         (c1 (sh/exec-cmd (list "build/alien" "--target" "wasm32" "--caps" "none" "--lib-dir" "lib"
+                                "-O1" "--file" pure-p "--out-obj" pure-wasm) ""))
+         (f1 (chk (and (fx= (at c1 0) 0) (sh/file-p pure-wasm))
+                  (cat "--target wasm32 --caps none pure Alien-H build failed: " (at c1 2)) fails))
+         (bs1 (if (sh/file-p pure-wasm) (read-file pure-wasm) ""))
+         (f2 (chk (wasm-header-ok-p bs1) "pure wasm32 output has valid Wasm 1.0 header" f1))
+         (c2 (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib-dir" "lib"
+                                "-O2" "--file" "lib/surface/alien_h_wasm.aln" "--out-obj" web-wasm) ""))
+         (f3 (chk (and (fx= (at c2 0) 0) (sh/file-p web-wasm))
+                  (cat "--target wasm32-web Alien-H playground build failed: " (at c2 2)) f2))
+         (bs2 (if (sh/file-p web-wasm) (read-file web-wasm) ""))
+         (f4 (chk (and (wasm-header-ok-p bs2)
+                       (s/contains bs2 "alien_h_to_aln")
+                       (s/contains bs2 "alien_h_to_aln_with_map")
+                       (s/contains bs2 "alien_h_from_aln")
+                       (s/contains bs2 "alien_h_map_errors"))
+                  "wasm32-web output contains valid header and all 4 playground C-ABI exports" f3)))
+    (if (sh/file-p web-wasm) (test-wasm32-live-node td web-wasm f4) f4)))
+
+;; Entrypoint running Pure Alien-H string API and Wasm32 compilation smoke tests.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((f1 (test-pure-api 0))
+         (f2 (sh/with-temp-dir "surf_wasm"
+               (lambda ((td str)) -> i64 (test-wasm32-compile td f1)))))
+    (if (fx= f2 0)
+      (progn (print "[PASS] test_wasm32") 0)
+      (progn (print-err (cat "[FAIL] test_wasm32: " (str f2) " failure(s)")) 1))))

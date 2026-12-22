@@ -1,0 +1,313 @@
+;;; tests/surface/test_corpus_roundtrip.aln -- Full-corpus bit-exact AST round-trip, differential execution, trivia/pragma & property tests
+
+(import sh :as sh)
+(import str :as s)
+(import surface.sexpr :as sx)
+(import surface.parse :as sp)
+(import surface.print :as spr)
+
+;; Assert boolean condition `ok`, printing `[FAIL]` and incrementing failure count when false.
+(def- chk ((ok bool) (label str) (fails i64)) -> i64 !io
+  (if ok fails (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " label)) (fx+ fails 1))))
+
+;; Verify `S -> from-aln -> to-aln -> S'` satisfies BOTH `sx/ast-exact-eq` AND canonical `format-program` equality.
+(def- verify-src-roundtrip ((label str) (src str) (fails i64)) -> i64 (!io !try)
+  (let ((pr (spr/from-aln src)))
+    (if (not (eq (at pr 0) 'ok))
+      (chk nil (cat label " from-aln failed: " (str (at pr 1))) fails)
+      (let* ((al (at pr 1))
+             (tr (sp/transpile-al al (cat label ".al") (cat label ".aln"))))
+        (if (not (eq (at tr 0) 'ok))
+          (chk nil (cat label " to-aln failed: " (str (at tr 1))) fails)
+          (let* ((aln2 (at (at tr 1) 0))
+                 (p1 (xa-try (lambda () (parse-lisp src))))
+                 (p2 (xa-try (lambda () (parse-lisp aln2)))))
+            (cond
+              ((not (and (eq (at p1 0) 'ok) (eq (at p2 0) 'ok)))
+               (chk nil (cat label " parse-lisp failed on round-trip") fails))
+              ((not (sx/ast-exact-eq (at p1 1) (at p2 1)))
+               (chk nil (cat label " ast-exact-eq mismatch") fails))
+              ((not (equal (format-program (at p1 1)) (format-program (at p2 1))))
+               (chk nil (cat label " format-program mismatch") fails))
+              (t fails))))))))
+
+;; Round-trip every file path in `paths`, reporting any failures.
+(def- verify-files-loop ((paths (list str)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null paths)
+    fails
+    (let* ((p (car paths))
+           (f1 (if (sh/file-p p)
+                 (verify-src-roundtrip p (read-file p) fails)
+                 (chk nil (cat "missing corpus file: " p) fails))))
+      (verify-files-loop (cdr paths) f1))))
+
+;; Collect sorted `.aln` files directly inside directory `dir`.
+(def- list-aln-files ((dir str) (entries (list str)) (acc (list str))) -> (list str)
+  (if (null entries)
+    (s/sort-strings acc)
+    (let ((e (car entries)))
+      (list-aln-files dir (cdr entries)
+        (if (s/ends-with e ".aln") (cons (sh/path-join dir e) acc) acc)))))
+
+;; Sweep `tests/reader_corpus.aln`, `examples/*.aln`, `lib/surface/*.aln` (self-host), plus representative `lib/`, `tools/`, `src/`, `tests/` files.
+(def- test-corpus-sweep ((fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((ex-fs (if (sh/dir-p "examples") (list-aln-files "examples" (sys-readdir "examples") nil) nil))
+         (surf-fs (if (sh/dir-p "lib/surface") (list-aln-files "lib/surface" (sys-readdir "lib/surface") nil) nil))
+         (extra-fs (list "tests/reader_corpus.aln"
+                         "lib/str.aln" "lib/result.aln" "lib/path.aln" "lib/fs_safe.aln" "lib/cli.aln"
+                         "tools/xa_surface.aln" "tools/xa_run.aln"
+                         "src/xa_comp_caps.aln" "src/xa_comp_newtype.aln"
+                         "tests/surface/test_sexpr_oracle.aln"))
+         (f1 (verify-files-loop (append extra-fs (append ex-fs surf-fs)) fails))
+         ;; Verify wildcard-import files with `(cond (c 1) (t 2))` print cleanly as `t => 2` without falling back to sexp("...").
+         (wc-src "(import str)\n(def f ((c bool)) -> i64 (cond (c 1) (t 2)))\n")
+         (pr (spr/from-aln wc-src))
+         (f2 (chk (and (eq (at pr 0) 'ok)
+                       (s/contains (at pr 1) "t =>")
+                       (not (s/contains (at pr 1) "sexp(")))
+                  "wildcard-import (cond ... (t ...)) prints as t => without sexp fallback" f1)))
+    (verify-src-roundtrip "wildcard_cond_t" wc-src f2)))
+
+;; Strip the leading `Built <tmp> (...) in <ms> ms\n` banner emitted by `build/alien --run`.
+(def- strip-built-banner ((out str)) -> str
+  (if (s/starts-with out "Built ")
+    (let ((nl (string-find out "\n" 0)))
+      (if (fx>= nl 0) (sub out (fx+ nl 1) (len out)) out))
+    out))
+
+;; Differential execution check on real `examples/` programs comparing original S vs to-aln(from-aln(S)).
+(def- test-diff-exec-one ((td str) (path str) (entry str) (extra (list str)) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((src (read-file path))
+         (pr (spr/from-aln src))
+         (tr (if (eq (at pr 0) 'ok) (sp/transpile-al (at pr 1) (cat path ".al") (cat path ".rt.aln")) (vec 'err "from-aln failed"))))
+    (if (not (eq (at tr 0) 'ok))
+      (chk nil (cat "diff-exec roundtrip failed for " path) fails)
+      (let* ((rt-p (sh/path-join td (cat (sh/basename path) ".rt.aln")))
+             (_w (write-file rt-p (at (at tr 1) 0)))
+             (c1 (append (list "build/alien" "--lib-dir" "lib") extra (list "--file" path "--run" entry)))
+             (c2 (append (list "build/alien" "--lib-dir" "lib") extra (list "--file" rt-p "--run" entry)))
+             (r1 (sh/exec-cmd c1 ""))
+             (r2 (sh/exec-cmd c2 ""))
+             (o1 (strip-built-banner (at r1 1)))
+             (o2 (strip-built-banner (at r2 1))))
+        (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal o1 o2))
+             (cat "diff-exec mismatch on " path " orig='" o1 "' rt='" o2 "'")
+             fails)))))
+
+;; Verify byte-0 shebang, active `;; @opt-hot` / `;; lint:` attachments, and inert interior `; @opt-hot` non-activation survive round-trip.
+(def- test-trivia-and-pragmas ((fails i64)) -> i64 (!io !try)
+  (let* ((src (cat "#!/usr/bin/env alien-run\n"
+                   ";;;; Banner\n"
+                   ";;; File comment\n"
+                   ";; @opt-hot\n"
+                   ";; lint:allow-long-fn\n"
+                   "(def- hot-add ((x i64) (y i64)) -> i64 (+ x y)) ; trailing\n"
+                   "(def- inert-fn ((x i64)) -> i64\n"
+                   "  (+ x\n"
+                   "     ; @opt-hot\n"
+                   "     1))\n"
+                   "; EOF comment\n"))
+         (pr (spr/from-aln src))
+         (f1 (chk (eq (at pr 0) 'ok) "trivia/pragma from-aln succeeds" fails))
+         (al (if (eq (at pr 0) 'ok) (at pr 1) ""))
+         (tr (if (eq (at pr 0) 'ok) (sp/transpile-al al "trivia.al" "trivia.aln") (vec 'err "")))
+         (f2 (chk (eq (at tr 0) 'ok) "trivia/pragma to-aln succeeds" f1))
+         (aln2 (if (eq (at tr 0) 'ok) (at (at tr 1) 0) ""))
+         (f3 (chk (s/starts-with aln2 "#!/usr/bin/env alien-run\n") "byte-0 shebang preserved" f2))
+         (f4 (chk (and (s/contains aln2 ";; @opt-hot\n") (s/contains aln2 ";; lint:allow-long-fn\n"))
+                  "active @opt-hot and lint:allow-long-fn pragmas preserved" f3))
+         (f5 (chk (not (s/contains aln2 ";; @opt-hot\n(def- inert-fn"))
+                  "inert interior ; @opt-hot NOT hoisted onto inert-fn" f4))
+         (f6 (chk (s/contains aln2 "; EOF comment") "EOF comment preserved" f5)))
+    (verify-src-roundtrip "trivia_pragmas" src f6)))
+
+;; Linear congruential PRNG step for deterministic generative S-expression property tests.
+(def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Generate one random valid S-expression string at depth `d`, returning `(cons next-st sexp-str)`.
+(def- gen-sexp ((st i64) (d i64)) -> (pair i64 str)
+  (let* ((s1 (lcg st))
+         (tag (mod s1 (if (fx<= d 0) 7 12))))
+    (cond
+      ((fx= tag 0) (cons s1 (str (fx- (mod (lcg s1) 200) 100))))
+      ((fx= tag 1) (cons s1 "-0.0"))
+      ((fx= tag 2) (cons s1 "\"hi\\n\\\"q\\\"\""))
+      ((fx= tag 3) (cons s1 "nil"))
+      ((fx= tag 4) (cons s1 "t"))
+      ((fx= tag 5) (cons s1 (cat ":k" (str (mod s1 5)))))
+      ((fx= tag 6) (cons s1 (cat "v" (str (mod s1 5)))))
+      ((fx= tag 7)
+       (let* ((a (gen-sexp s1 (fx- d 1))) (b (gen-sexp (car a) (fx- d 1))))
+         (cons (car b) (cat "(+ " (cdr a) " " (cdr b) ")"))))
+      ((fx= tag 8)
+       (let* ((a (gen-sexp s1 (fx- d 1))) (b (gen-sexp (car a) (fx- d 1))) (c (gen-sexp (car b) (fx- d 1))))
+         (cons (car c) (cat "(if " (cdr a) " " (cdr b) " " (cdr c) ")"))))
+      ((fx= tag 9)
+       (let* ((a (gen-sexp s1 (fx- d 1))) (b (gen-sexp (car a) (fx- d 1))))
+         (cons (car b) (cat "(let* ((x " (cdr a) ")) " (cdr b) ")"))))
+      ((fx= tag 10)
+       (let* ((a (gen-sexp s1 (fx- d 1))) (b (gen-sexp (car a) (fx- d 1))))
+         (cons (car b) (cat "'(" (cdr a) " " (cdr b) ")"))))
+      (t
+       (let* ((a (gen-sexp s1 (fx- d 1))) (b (gen-sexp (car a) (fx- d 1))))
+         (cons (car b) (cat "#(" (cdr a) " " (cdr b) ")")))))))
+
+;; Run `n` deterministic generative property round-trip cases.
+(def- test-gen-prop ((i i64) (n i64) (st i64) (fails i64)) -> i64 (!io !try)
+  (if (fx>= i n)
+    fails
+    (let* ((g (gen-sexp st 3))
+           (src (cat "(def- p" (str i) " () " (cdr g) ")\n"))
+           (f1 (verify-src-roundtrip (cat "gen_" (str i)) src fails)))
+      (test-gen-prop (fx+ i 1) n (car g) f1))))
+
+;; Run `build/alien-surface` in a child process capped at 15s wall time and 512 MiB virtual memory.
+(def- run-surface-capped ((args (list str))) -> (vec any) !exec
+  (sh/exec-cmd (append (list "timeout" "15s" "bash" "-c" "ulimit -v 524288; exec \"$@\"" "_" "build/alien-surface") args) ""))
+
+;; Verify interior comments, module-member @opt-hot pragmas, bare ': keyword, and capped 512 nesting-depth probes.
+(def- test-comments-and-depth ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((ic-src "(def- f () -> i64 (+ 1 ; keep-interior\n 2))\n")
+         (pr1 (spr/from-aln ic-src))
+         (f1 (chk (and (eq (at pr1 0) 'ok) (s/contains (at pr1 1) "keep-interior"))
+                  "from-aln preserves interior comments verbatim (never dropped)" fails))
+         (mod-src "(module dm (export h)\n  ;; @opt-hot\n  (def h () -> i64 1))\n")
+         (pr2 (spr/from-aln mod-src))
+         (f2 (chk (and (eq (at pr2 0) 'ok) (s/contains (at pr2 1) "/// @opt-hot"))
+                  "module-member ;; @opt-hot preserved as /// @opt-hot" f1))
+         (f3 (verify-src-roundtrip "mod_pragma_rt" mod-src f2))
+         (col-src "(def- bare-colon () ':)\n")
+         (pr3 (spr/from-aln col-src))
+         (f4 (chk (and (eq (at pr3 0) 'ok) (not (s/contains (at pr3 1) "sexp(")))
+                  "bare ': prints cleanly without sexp fallback" f3))
+         (f5 (verify-src-roundtrip "bare_colon_rt" col-src f4))
+         (p600 (sh/path-join td "deep600.aln"))
+         (_w6 (write-file p600 (cat "(def- d () " (s/repeat "(g " 600) "1" (s/repeat ")" 600) ")\n")))
+         (r600 (run-surface-capped (list "from-aln" p600)))
+         (f6 (chk (and (fx= (at r600 0) 1) (s/contains (cat (at r600 1) (at r600 2)) "nesting depth"))
+                  "depth-600 .aln fails closed cleanly under timeout 15s + ulimit -v 512M" f5))
+         ;; Empty-list pre-close + post-close trail comment: zero duplication, zero loss!
+         (ep-src "(\n ; pre-close-1\n ; pre-close-2\n) ; trail-3\n(def main () -> i64 0)\n")
+         (pr-ep (spr/from-aln ep-src))
+         (f7 (chk (and (eq (at pr-ep 0) 'ok)
+                       (s/contains (at pr-ep 1) "trail-3")
+                       (not (s/contains (at pr-ep 1) "// pre-close-1")))
+                  "empty-list pre-close comment is never duplicated outside sexp and trail-3 is preserved" f6))
+         ;; Non-generic impl with associated type prints cleanly (never as generic impl<...>)!
+         (imp-src "(impl (Iter i64) (:type Item i64) (def next ((self i64)) -> any nil))\n")
+         (pr-imp (spr/from-aln imp-src))
+         (f8 (chk (and (eq (at pr-imp 0) 'ok) (not (s/contains (at pr-imp 1) "impl<")) (s/contains (at pr-imp 1) "type item = i64;"))
+                  "non-generic impl with associated type prints cleanly" f7))
+         (f9 (verify-src-roundtrip "impl_assoc_type_rt" imp-src f8))
+         ;; 400-deep let* prints compactly with bounded MAX_INDENT <= 40 under timeout 15s + ulimit -v 512M!
+         (pdl (sh/path-join td "dlet400.aln"))
+         (_wdl (write-file pdl (cat "(def f ((c bool)) " (s/repeat "(let* ((x 1)) " 400) "1" (s/repeat ")" 400) ")\n")))
+         (r-dl (run-surface-capped (list "from-aln" pdl)))
+         (f10 (chk (and (fx= (at r-dl 0) 0) (fx< (len (at r-dl 1)) 100000))
+                   "400-deep let* from-aln caps indentation (<100 KB) under timeout 15s + ulimit -v 512M" f9))
+         ;; Depth-300 round-trip (`from-aln --verify`) under timeout 15s + ulimit -v 512M!
+         (p300 (sh/path-join td "deep300.aln"))
+         (_w3 (write-file p300 (cat "(def- d () " (s/repeat "(g " 300) "1" (s/repeat ")" 300) ")\n")))
+         (r300 (run-surface-capped (list "from-aln" p300 "--verify"))))
+    (chk (fx= (at r300 0) 0)
+         (cat "depth-300 .aln round-trip --verify passes under timeout 15s + ulimit -v 512M (err=" (at r300 2) ")")
+         f10)))
+
+;; Verify Round 4 pragma-safe comment hoisting: inert trailing/inline @opt-hot never activates and zero interior comments drop/dup.
+(def- test-r4-pragma-and-comment-hoist ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((hot-al (sh/path-join td "r4_opt_hot.al"))
+         (hot-aln (sh/path-join td "r4_opt_hot.aln"))
+         (_wh (write-file hot-al
+                (cat "/// @opt-hot\npub fn a(n: i64) -> i64 { n + 2 }\n"
+                     "const K: i64 = 0; // @opt-hot (inert: trailing remark)\n"
+                     "pub fn b(n: i64) -> i64 { n + 1 }\n"
+                     "type MyT = i64; /* @opt-hot */ pub fn c(n: i64) -> i64 { n + 3 }\n"
+                     "pub fn main() -> i64 { a(1) + b(1) + c(1) + K }\n")))
+         (rt (sh/exec-cmd (list "build/alien-surface" "to-aln" hot-al "--out" hot-aln) ""))
+         (ro (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" hot-aln "-O2" "--check-only" "--opt-notes") ""))
+         (oo (cat (at ro 1) (at ro 2)))
+         (f1 (chk (and (fx= (at rt 0) 0) (fx= (at ro 0) 0)
+                       (s/contains oo "a [hot]")
+                       (not (s/contains oo "b [hot]"))
+                       (not (s/contains oo "c [hot]")))
+                  "R4 M1: inert trailing // @opt-hot after ';' & inline /* @opt-hot */ never activate" fails))
+         (m2-src
+           (cat "pub /* mc1 */ fn /* mc2 */ main(/* mc3 */) /* mc4 */ -> i64 // mc5\n"
+                "{\n"
+                "  let /* mc6 */ x // mc7\n    = 1; // mc8\n"
+                "  let (a: i64, // mc9\n       b: i64) = values(10, 20); // mc10\n"
+                "  let r1 = if x > 0 { 1 } else // mc11\n    { 3 };\n"
+                "  let r2 = match x { 1 => // mc12\n    { 5 }, _ => 0 };\n"
+                "  let r3 = cond { true => /* mc13 */ { 6 }, _ => 0 };\n"
+                "  a + b + r1 + r2 + r3\n}\n"
+                "module m { export { fa, // mc14\n fb /* mc15 */ }; pub fn fa() -> i64 { 1 } pub fn fb() -> i64 { 2 } }\n"
+                "trait Tr<a, /* mc16 */ b> { fn tm(x: a, y: b) -> i64; }\n"))
+         (tr (sp/transpile-al m2-src "m2.al" "m2.aln"))
+         (out (if (eq (at tr 0) 'ok) (at (at tr 1) 0) ""))
+         (all-once
+           (and (eq (at tr 0) 'ok)
+                (s/contains out "mc1") (s/contains out "mc2") (s/contains out "mc3") (s/contains out "mc4")
+                (s/contains out "mc5") (s/contains out "mc6") (s/contains out "mc7") (s/contains out "mc8")
+                (s/contains out "mc9") (s/contains out "mc10") (s/contains out "mc11") (s/contains out "mc12")
+                (s/contains out "mc13") (s/contains out "mc14") (s/contains out "mc15") (s/contains out "mc16")
+                (fx= (string-find out "mc13" (fx+ (string-find out "mc13" 0) 1)) -1))))
+    (chk all-once "R4 M2: all 16 interior/Allman/arm/export/generic comments preserved with zero dups" f1)))
+
+;; Verify Round 5 regressions: hoist decl-order, multiline/trailing pragma safety, zero union/or-pat dups, and vector/trait round-trip.
+(def- test-r5-hoist-pragma-and-nodup ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((ord-al (sh/path-join td "r5_order.al"))
+         (_wo (write-file ord-al
+                (cat "sexp(\"(print \\\"FIRST\\\")\");\nsexp(\"(print \\\"SECOND\\\")\");\n"
+                     "fn f() -> i64 { let x = 1 /* interior */; x }\npub fn main() -> i64 { f() }\n")))
+         (ro (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" ord-al "--run" "main") ""))
+         (f1 (chk (and (fx= (at ro 0) 0) (s/contains (at ro 1) "FIRST\nSECOND\n1"))
+                  "R5 H1: hoist-node-list preserves exact top-level declaration order" fails))
+         (pr-al (sh/path-join td "r5_pragma.al"))
+         (pr-aln (sh/path-join td "r5_pragma.aln"))
+         (_wp (write-file pr-al
+                (cat "/// @opt-hot\nfn sentinel() -> i64 { 99 }\n"
+                     "const X: i64 = 1; /* a */ // @opt-hot\n"
+                     "const Y: i64 = 2; /*\n@opt-hot */\n"
+                     "/* note */ // @opt-hot\n"
+                     "fn f(/* first\n @opt-hot\n*/ x: i64) -> i64 {\n"
+                     "  if x <= 0 { (x /* note\n@opt-hot */) } else {\n"
+                     "    let_par { idx = x - 1 } { idx } // @opt-hot\n"
+                     "  } // @opt-hot\n}\n"
+                     "pub fn main() -> i64 { f(X + Y) + sentinel() }\n"
+                     "/*; @opt-\rhot */\n/* a\n lint:\rallow-long-fn */\n")))
+         (rt (sh/exec-cmd (list "build/alien-surface" "to-aln" pr-al "--out" pr-aln) ""))
+         (rn (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" pr-aln "-O2" "--check-only" "--opt-notes" "--json" "--no-shake") ""))
+         (f2 (chk (and (fx= (at rt 0) 0) (fx= (at rn 0) 0)
+                       (s/contains (at rn 1) "\"targets\":[\"sentinel\"]"))
+                  "R5 H2/M1/M4/L1: multiline/trailing/nested/post-block @opt-hot comments stay 100% inert" f1))
+         (nd-tr (sp/transpile-al
+                  (cat "type T = /* uh1 */ i64 | str;\n"
+                       "pub fn g(x: any) -> i64 { match x { /* op1 */ 1 | 2 => 10, /* tp1 */ y: i64 => y, _ => 0 } }\n")
+                  "r5_nodup.al" "r5_nodup.aln"))
+         (nd-out (if (eq (at nd-tr 0) 'ok) (at (at nd-tr 1) 0) "")))
+    (->>
+      (chk (and (eq (at nd-tr 0) 'ok)
+                (s/contains nd-out "uh1") (fx= (string-find nd-out "uh1" (fx+ (string-find nd-out "uh1" 0) 1)) -1)
+                (s/contains nd-out "op1") (fx= (string-find nd-out "op1" (fx+ (string-find nd-out "op1" 0) 1)) -1)
+                (s/contains nd-out "tp1") (fx= (string-find nd-out "tp1" (fx+ (string-find nd-out "tp1" 0) 1)) -1))
+           "R5 M2: union type, or-pattern, and type-pattern comments emit exactly once" f2)
+      (verify-src-roundtrip "r5_vec_kw_pat_rt"
+        "(def main () -> i64 (match #(:foo) (#(:foo) 42) (_ 0)))\n")
+      (verify-src-roundtrip "r5_trait_super_type_rt"
+        "(trait (C a) :super ((A a) (B a)) (:type Elem) (fc ((x a)) -> a))\n"))))
+
+;; Entrypoint running corpus sweep, differential execution, trivia/pragma, capped depth/comment, and property tests.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((f1 (test-corpus-sweep 0))
+         (f2 (sh/with-temp-dir "surf_diff"
+               (lambda ((td str)) -> i64
+                 (let* ((fa (test-diff-exec-one td "examples/hello_pure.aln" "demo" (list "--strict-types") f1))
+                        (fb (test-diff-exec-one td "examples/traits_demo.aln" "main" (list "--strict-types" "--caps" "none") fa))
+                        (fc (test-comments-and-depth td fb))
+                        (fd (test-r4-pragma-and-comment-hoist td fc)))
+                   (test-r5-hoist-pragma-and-nodup td fd)))))
+         (f3 (test-trivia-and-pragmas f2))
+         (f4 (test-gen-prop 0 60 1337 f3)))
+    (if (fx= f4 0)
+      (progn (print "[PASS] test_corpus_roundtrip") 0)
+      (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " (str f4) " failure(s)")) 1))))
