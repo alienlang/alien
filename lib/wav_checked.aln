@@ -1,0 +1,473 @@
+;;; Pure, zero-alloc, single-pass O(n) RIFF/WAVE Audio Header & Chunk
+;;; Anti-CVE Validator (PCM, IEEE-Float & WAVE_FORMAT_EXTENSIBLE)
+;;; and Checked Canonical PCM16 LE Encoder
+;;; (`--caps none --strict-types`, ZERO imports, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes:
+;;;   -1 bad bounds/flags/caps/meta/args,
+;;;   -2 missing or invalid 12-byte RIFF/WAVE header or truncated RIFF size,
+;;;   -3 malformed chunk framing (truncated 1..7B header tail, payload > riff_end,
+;;;      or odd-size final chunk missing 1-byte pad without FLAG-ALLOW-UNPADDED-EOF=2,
+;;;      which opts in to Python wave-style unpadded odd-length EOF chunks),
+;;;   -4 chunk structure/ordering error (duplicate fmt/data, fmt after data,
+;;;      data before fmt, or missing fmt/data at riff_end),
+;;;   -5 invalid fmt chunk (bad wFormatTag, bad fmt size/cbSize, invalid wBitsPerSample,
+;;;      bad wValidBitsPerSample, bad SubFormat GUID, or forbidden WAVE_FORMAT_EXTENSIBLE),
+;;;   -6 channel/rate/blockAlign/avgBytesPerSec arithmetic consistency error
+;;;      (nBlockAlign != ch * (bits / 8), nAvgBytesPerSec != rate * nBlockAlign,
+;;;      or out-of-range channels/sample rate),
+;;;   -7 data chunk alignment/empty error (data_size % nBlockAlign != 0,
+;;;      or data_size == 0 without FLAG-ALLOW-EMPTY-DATA),
+;;;   -8 data bomb cap exceeded (num_frames > max-frames or data_size > max-data-bytes),
+;;;   -9 unknown auxiliary chunk rejected under FLAG-STRICT-CHUNKS,
+;;;   -10 destination buffer dst too small in wav-encode-pcm16-check/into (dst untouched),
+;;;   -11 chunk-storm DoS cap exceeded (chunk_count > max-chunks),
+;;;   -12 trailing bytes after off + 8 + riff_size without FLAG-ALLOW-TRAILING.
+;;; Flags (0..31):
+;;;   1=FLAG-ALLOW-TRAILING, 2=FLAG-ALLOW-UNPADDED-EOF, 4=FLAG-ALLOW-EMPTY-DATA,
+;;;   8=FLAG-STRICT-CHUNKS, 16=FLAG-FORBID-EXTENSIBLE.
+;;; Meta !i64-vec layout (length 10; all 10 slots overwritten on both success and error):
+;;;   [0]=rc/consumed_end, [1]=fmt_tag, [2]=channels, [3]=sample_rate,
+;;;   [4]=bits_per_sample, [5]=block_align, [6]=data_off, [7]=data_size,
+;;;   [8]=num_frames, [9]=consumed_end.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module wav_checked
+  (export wav-flags-valid? wav-has-riff-wave? wav-bits-valid?
+          wav-extensible-subtype wav-meta-new wav-meta-rc
+          wav-parse-fmt-into wav-validate-into wav-validate wav-valid?
+          wav-err-msg
+          wav-encode-pcm16-size wav-encode-pcm16-check wav-encode-pcm16-into)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff 0 <= pos <= end <= n for non-negative buffer length n.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span [pos, pos + k) fits within [0, n) without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning 0 if i is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving out unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked i64-vec load returning -1 if i is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked i64-vec store leaving m unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Safe integer division by a positive divisor (0 when den <= 0, for typed Lean extraction).
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Safe integer remainder by a positive divisor (0 when den <= 0, for typed Lean extraction).
+  (def- mod-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (mod num den)))
+
+  ;; Read little-endian unsigned 16-bit integer at buf[p..p+2) (total via get-u8).
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read little-endian unsigned 32-bit integer at buf[p..p+4) (total via get-u8).
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Write little-endian unsigned 16-bit integer v into dst[p..p+2).
+  (def- put-le16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255)))
+
+  ;; Write little-endian unsigned 32-bit integer v into dst[p..p+4).
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand v 255))
+          (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; True when flags only sets known bits 0..4 (0 <= flags <= 31).
+  (def wav-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True iff single flag bit in {1, 2, 4, 8, 16} is set in flags.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot !i64-vec metadata buffer for wav-validate-into.
+  (def wav-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / consumed_end from meta[0] without consuming meta (-1 if < 10 slots).
+  (def wav-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Clear slots [0..rem) of an undersized (< 10) meta buffer to -1 (tail-recursive, zero-alloc).
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  ;; Clear all slots 0..len(meta)-1 of an undersized (< 10) meta buffer to -1.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  ;; Record negative error code err in meta[0] and clear stale slots meta[1..9] to -1.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. RIFF/WAVE Header, Format Tag & KSDATAFORMAT_SUBTYPE GUID Validators
+  ;; True iff buf[pos..end) starts with a valid 12-byte RIFF/WAVE header whose
+  ;; riff_size >= 4 and 8 + riff_size <= end - pos.
+  (def wav-has-riff-wave? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 12)
+         (= (get-le32 buf pos) 1179011410)
+         (= (get-le32 buf (+ pos 8)) 1163280727)
+         (let ((rsize (get-le32 buf (+ pos 4))))
+           (and (>= rsize 4) (<= rsize (- (- end pos) 8))))))
+
+  ;; True iff wBitsPerSample is valid for base audio format tag (1=PCM, 3=IEEE_FLOAT).
+  (def wav-bits-valid? ((base-tag i64) (bits i64)) -> bool
+    (case base-tag
+      (1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32)))
+      (3 (or (= bits 32) (= bits 64)))
+      (else nil)))
+
+  ;; Inspect 16-byte KSDATAFORMAT_SUBTYPE GUID at buf[guid-off..guid-off+16).
+  ;; Returns 1 for PCM GUID (00000001-0000-0010-8000-00AA00389B71),
+  ;; 3 for IEEE_FLOAT GUID (00000003-0000-0010-8000-00AA00389B71), or 0 otherwise.
+  (def wav-extensible-subtype ((buf &u8-vec) (guid-off i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) guid-off 16))
+      0
+      (let ((w0 (get-le32 buf guid-off))
+            (w1 (get-le32 buf (+ guid-off 4)))
+            (w2 (get-le32 buf (+ guid-off 8)))
+            (w3 (get-le32 buf (+ guid-off 12))))
+        (if (and (= w1 1048576) (= w2 2852126848) (= w3 1905997824))
+          (cond
+            ((= w0 1) 1)
+            ((= w0 3) 3)
+            (t 0))
+          0))))
+
+  ;; Validate fmt chunk format tag, chunk size, cbSize, bit depth, and optional
+  ;; WAVE_FORMAT_EXTENSIBLE (0xFFFE) wValidBitsPerSample and SubFormat GUID.
+  (def- check-fmt-format ((buf &u8-vec) (off i64) (clen i64) (flags i64)
+                          (tag i64) (bits i64)) -> bool
+    (cond
+      ((or (= tag 1) (= tag 3))
+       (and (or (= clen 16) (and (= clen 18) (= (get-le16 buf (+ off 16)) 0)))
+            (wav-bits-valid? tag bits)))
+      ((= tag 65534)
+       (and (not (flag-set? flags 16))
+            (= clen 40)
+            (= (get-le16 buf (+ off 16)) 22)
+            (let ((vbits (get-le16 buf (+ off 18)))
+                  (sub (wav-extensible-subtype buf (+ off 24))))
+              (and (wav-bits-valid? sub bits)
+                   (>= vbits 1)
+                   (<= vbits bits)))))
+      (t nil)))
+
+  ;; Validate fmt chunk payload at buf[off..off+clen), returning 0 on ok or -5/-6 on error.
+  (def- check-fmt-core ((buf &u8-vec) (off i64) (clen i64) (flags i64)
+                        (max-channels i64) (max-rate i64)) -> i64
+    (if (< clen 16)
+      -5
+      (let ((tag (get-le16 buf off))
+            (ch (get-le16 buf (+ off 2)))
+            (rate (get-le32 buf (+ off 4)))
+            (avg (get-le32 buf (+ off 8)))
+            (align (get-le16 buf (+ off 12)))
+            (bits (get-le16 buf (+ off 14))))
+        (if (not (check-fmt-format buf off clen flags tag bits))
+          -5
+          (let* ((bps (div-pos bits 8))
+                 (exp-align (* ch bps))
+                 (exp-avg (* rate exp-align)))
+            (if (or (< ch 1) (> ch max-channels)
+                    (< rate 1) (> rate max-rate)
+                    (not (= align exp-align))
+                    (not (= avg exp-avg)))
+              -6
+              0))))))
+
+  ;; Validate parsed fmt chunk payload at buf[off..off+clen) and populate meta[0..5].
+  (def- parse-fmt-core ((buf &u8-vec) (off i64) (clen i64) (flags i64)
+                        (max-channels i64) (max-rate i64) (meta !i64-vec)) -> !i64-vec
+    (let ((rc (check-fmt-core buf off clen flags max-channels max-rate)))
+      (if (< rc 0)
+        (meta-fail meta rc)
+        (meta-write meta (+ off clen)
+                    (get-le16 buf off)
+                    (get-le16 buf (+ off 2))
+                    (get-le32 buf (+ off 4))
+                    (get-le16 buf (+ off 14))
+                    (get-le16 buf (+ off 12))
+                    0 0 0 0))))
+
+  ;; Zero-alloc standalone fmt chunk payload validator populating caller's 10-slot meta.
+  ;; Returns meta with meta[0] = off + clen on success, or -1/-5/-6 with meta[1..9] = -1.
+  (def wav-parse-fmt-into ((buf &u8-vec) (off i64) (clen i64) (flags i64)
+                           (max-channels i64) (max-rate i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-span (u8-vec-len buf) off clen))
+           (not (wav-flags-valid? flags))
+           (< max-channels 0) (> max-channels 64)
+           (< max-rate 0) (> max-rate 768000))
+       (meta-fail meta -1))
+      (t (parse-fmt-core buf off clen flags max-channels max-rate meta))))
+
+  ;; 3. Strict Single-Pass Chunk-Stream Anti-CVE State Machine
+  ;; Validate one data chunk against alignment, emptiness, and bomb caps.
+  ;; Returns num_frames >= 0 on success, or -7/-8 on error.
+  (def- check-data-chunk ((ck-size i64) (flags i64)
+                          (block-align i64) (max-frames i64) (max-data-bytes i64)) -> i64
+    (cond
+      ((and (= ck-size 0) (not (flag-set? flags 4))) -7)
+      ((or (<= block-align 0) (not (= (mod-pos ck-size block-align) 0))) -7)
+      (t
+       (let ((nframes (div-pos ck-size block-align)))
+         (if (or (> ck-size max-data-bytes) (> nframes max-frames)) -8 nframes)))))
+
+  ;; Finalize scan at cur == riff-end, enforcing presence of fmt+data (-4) and trailing policy (-12).
+  (def- finish-scan ((riff-end i64) (end i64) (flags i64)
+                     (fmt-tag i64) (ch i64) (rate i64) (bits i64) (align i64)
+                     (data-off i64) (data-size i64) (nframes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (<= fmt-tag 0) (< data-off 0)) (meta-fail meta -4))
+      ((and (< riff-end end) (not (flag-set? flags 1))) (meta-fail meta -12))
+      (t (meta-write meta riff-end fmt-tag ch rate bits align data-off data-size nframes riff-end))))
+
+  ;; Validate one chunk frame at buf[cur..riff-end), returning next-pos >= 0 or -3 on error.
+  (def- check-chunk-next ((buf &u8-vec) (cur i64) (riff-end i64) (flags i64)) -> i64
+    (if (< (- riff-end cur) 8)
+      -3
+      (let* ((ck-size (get-le32 buf (+ cur 4)))
+             (payload-off (+ cur 8))
+             (avail (- riff-end payload-off)))
+        (if (> ck-size avail)
+          -3
+          (let* ((payload-end (+ payload-off ck-size))
+                 (pad (fxand ck-size 1)))
+            (cond
+              ((= pad 0) payload-end)
+              ((< payload-end riff-end) (+ payload-end 1))
+              ((flag-set? flags 2) payload-end)
+              (t -3)))))))
+
+  ;; Tail-recursive RIFF/WAVE chunk scanner over buf[cur..riff-end).
+  (def- scan-chunks-loop ((buf &u8-vec) (cur i64) (riff-end i64) (end i64) (flags i64)
+                          (max-channels i64) (max-rate i64) (max-frames i64)
+                          (max-data-bytes i64) (max-chunks i64)
+                          (chunks i64) (fmt-tag i64) (ch i64) (rate i64) (bits i64) (align i64)
+                          (data-off i64) (data-size i64) (nframes i64)
+                          (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur riff-end)
+       (finish-scan riff-end end flags fmt-tag ch rate bits align data-off data-size nframes meta))
+      ((> cur riff-end) (meta-fail meta -3))
+      ((<= rem 0) (meta-fail meta -3))
+      ((>= chunks max-chunks) (meta-fail meta -11))
+      (t
+       (let ((next-pos (check-chunk-next buf cur riff-end flags)))
+         (if (< next-pos 0)
+           (meta-fail meta next-pos)
+           (let ((ck-id (get-le32 buf cur))
+                 (ck-size (get-le32 buf (+ cur 4)))
+                 (poff (+ cur 8))
+                 (nchunks (+ chunks 1)))
+             (cond
+               ((= ck-id 544501094)
+                (if (or (> fmt-tag 0) (>= data-off 0))
+                  (meta-fail meta -4)
+                  (let ((rc (check-fmt-core buf poff ck-size flags max-channels max-rate)))
+                    (if (< rc 0)
+                      (meta-fail meta rc)
+                      (scan-chunks-loop buf next-pos riff-end end flags
+                                        max-channels max-rate max-frames max-data-bytes max-chunks
+                                        nchunks (get-le16 buf poff) (get-le16 buf (+ poff 2))
+                                        (get-le32 buf (+ poff 4)) (get-le16 buf (+ poff 14))
+                                        (get-le16 buf (+ poff 12)) data-off data-size nframes
+                                        meta (- rem 1))))))
+               ((= ck-id 1635017060)
+                (if (or (<= fmt-tag 0) (>= data-off 0))
+                  (meta-fail meta -4)
+                  (let ((nf (check-data-chunk ck-size flags align max-frames max-data-bytes)))
+                    (if (< nf 0)
+                      (meta-fail meta nf)
+                      (scan-chunks-loop buf next-pos riff-end end flags
+                                        max-channels max-rate max-frames max-data-bytes max-chunks
+                                        nchunks fmt-tag ch rate bits align poff ck-size nf
+                                        meta (- rem 1))))))
+               ((flag-set? flags 8) (meta-fail meta -9))
+               (t
+                (scan-chunks-loop buf next-pos riff-end end flags
+                                  max-channels max-rate max-frames max-data-bytes max-chunks
+                                  nchunks fmt-tag ch rate bits align data-off data-size nframes
+                                  meta (- rem 1))))))))))
+
+  ;; Start chunk scanning from p0 = pos + 12 with guaranteed non-negative fuel rem.
+  (def- scan-chunks-start ((buf &u8-vec) (p0 i64) (riff-end i64) (end i64) (flags i64)
+                           (max-channels i64) (max-rate i64) (max-frames i64)
+                           (max-data-bytes i64) (max-chunks i64) (meta !i64-vec)) -> !i64-vec
+    (if (or (< p0 0) (> p0 riff-end))
+      (meta-fail meta -2)
+      (scan-chunks-loop buf p0 riff-end end flags
+                        max-channels max-rate max-frames max-data-bytes max-chunks
+                        0 0 0 0 0 0 -1 0 0 meta (+ (- riff-end p0) 1))))
+
+  ;; Zero-alloc RIFF/WAVE anti-CVE validator writing all 10 metadata/status slots into meta.
+  ;; Steady-state reuse performs 0 GC allocations and overwrites all 10 slots on success or error.
+  (def wav-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (max-channels i64) (max-rate i64) (max-frames i64)
+                          (max-data-bytes i64) (max-chunks i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (wav-flags-valid? flags))
+           (< max-channels 0) (> max-channels 64)
+           (< max-rate 0) (> max-rate 768000)
+           (< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))
+       (meta-fail meta -1))
+      ((not (wav-has-riff-wave? buf pos end)) (meta-fail meta -2))
+      (t
+       (let ((riff-end (+ (+ pos 8) (get-le32 buf (+ pos 4)))))
+         (scan-chunks-start buf (+ pos 12) riff-end end flags
+                            max-channels max-rate max-frames max-data-bytes max-chunks meta)))))
+
+  ;; Convenience RIFF/WAVE validator returning consumed_end > 0 or exact error -1..-12.
+  (def wav-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-channels i64) (max-rate i64) (max-frames i64)
+                     (max-data-bytes i64) (max-chunks i64)) -> i64
+    (wav-meta-rc
+      (wav-validate-into buf pos end flags max-channels max-rate max-frames
+                         max-data-bytes max-chunks (wav-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff buf[pos..end) is a valid WAV under limits.
+  (def wav-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (max-channels i64) (max-rate i64) (max-frames i64)
+                   (max-data-bytes i64) (max-chunks i64)) -> bool
+    (> (wav-validate buf pos end flags max-channels max-rate max-frames
+                     max-data-bytes max-chunks)
+       0))
+
+  ;; Human-readable diagnostic message for error codes -1..-12.
+  (def wav-err-msg ((r i64)) -> str
+    (case r
+      (-1 "wav: bad bounds/flags/caps/args")
+      (-2 "wav: invalid 12-byte RIFF/WAVE header or truncated RIFF size")
+      (-3 "wav: malformed chunk framing or missing odd-size pad")
+      (-4 "wav: missing, duplicate, or out-of-order fmt/data chunk")
+      (-5 "wav: invalid fmt format tag, size, bit depth, or extensible GUID")
+      (-6 "wav: inconsistent channels, sample rate, blockAlign, or avgBytesPerSec")
+      (-7 "wav: empty or misaligned data chunk")
+      (-8 "wav: max-frames or max-data-bytes bomb cap exceeded")
+      (-9 "wav: unknown auxiliary chunk rejected under strict-chunks")
+      (-10 "wav: destination buffer too small")
+      (-11 "wav: max-chunks DoS cap exceeded")
+      (-12 "wav: trailing bytes after RIFF container")
+      (else "wav: malformed")))
+
+  ;; 4. Zero-Alloc Checked Canonical 44-Byte Header + PCM16 LE WAV Encoder
+  ;; Exact encoded byte length of a canonical PCM16 LE WAV (44 + num-frames * channels * 2),
+  ;; or -1 on invalid channels/num-frames or u32 riff_size overflow (> 4294967259 data bytes).
+  (def wav-encode-pcm16-size ((channels i64) (num-frames i64)) -> i64
+    (if (or (< channels 1) (> channels 64) (< num-frames 0))
+      -1
+      (let ((block-align (* channels 2)))
+        (if (> num-frames (div-pos 4294967259 block-align))
+          -1
+          (+ 44 (* num-frames block-align))))))
+
+  ;; Validate encoder parameters, source span, and destination capacity BEFORE writing.
+  ;; Returns total encoded byte length (>= 44) on success, -1 on bad args/src, or -10 if dst too small.
+  (def wav-encode-pcm16-check ((channels i64) (sample-rate i64) (num-frames i64)
+                               (src-len i64) (src-off i64)
+                               (dst-len i64) (dst-off i64)) -> i64
+    (let ((total (wav-encode-pcm16-size channels num-frames)))
+      (cond
+        ((or (< total 0) (< sample-rate 1) (> sample-rate 768000)
+             (< src-len 0) (< src-off 0) (> src-off src-len)
+             (< dst-len 0) (< dst-off 0) (> dst-off dst-len))
+         -1)
+        ((> (- total 44) (- src-len src-off)) -1)
+        ((> total (- dst-len dst-off)) -10)
+        (t total))))
+
+  ;; Write the exact 44-byte canonical RIFF/WAVE PCM16 LE header into dst[p..p+44).
+  (def- write-pcm16-header ((dst !u8-vec) (p i64) (channels i64)
+                            (sample-rate i64) (data-bytes i64)) -> !u8-vec
+    (let* ((block-align (* channels 2))
+           (avg-bytes (* sample-rate block-align))
+           ((d0 !u8-vec) (put-le32 (put-le32 (put-le32 dst p 1179011410) (+ p 4) (+ 36 data-bytes))
+                                   (+ p 8) 1163280727))
+           ((d1 !u8-vec) (put-le32 (put-le32 d0 (+ p 12) 544501094) (+ p 16) 16))
+           ((d2 !u8-vec) (put-le16 (put-le16 d1 (+ p 20) 1) (+ p 22) channels))
+           ((d3 !u8-vec) (put-le32 (put-le32 d2 (+ p 24) sample-rate) (+ p 28) avg-bytes))
+           ((d4 !u8-vec) (put-le16 (put-le16 d3 (+ p 32) block-align) (+ p 34) 16)))
+      (put-le32 (put-le32 d4 (+ p 36) 1635017060) (+ p 40) data-bytes)))
+
+  ;; Tail-recursive zero-alloc PCM byte copy from src[sp..sp+rem) into dst[dp..dp+rem).
+  (def- copy-pcm-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-pcm-loop (put-u8 dst dp (get-u8 src sp)) (+ dp 1) src (+ sp 1) (- rem 1))))
+
+  ;; Zero-alloc canonical 44-byte header + PCM16 LE WAV encoder into caller-owned dst[dst-off..).
+  ;; Leaves dst completely untouched on invalid args/src (-1) or undersized dst (-10).
+  (def wav-encode-pcm16-into ((channels i64) (sample-rate i64) (num-frames i64)
+                              (src &u8-vec) (src-off i64)
+                              (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (wav-encode-pcm16-check channels sample-rate num-frames
+                                         (u8-vec-len src) src-off
+                                         (u8-vec-len dst) dst-off)))
+      (if (< total 44)
+        dst
+        (let* ((data-bytes (- total 44))
+               ((d0 !u8-vec) (write-pcm16-header dst dst-off channels sample-rate data-bytes)))
+          (copy-pcm-loop d0 (+ dst-off 44) src src-off data-bytes))))))
