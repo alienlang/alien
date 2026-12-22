@@ -36,7 +36,7 @@ Every non-generated, non-negative-fixture `.lean` proof file under `bench/verify
 
 ## Snapshot Inventory Summary
 
-- **Current repo-wide `--provenance-audit` snapshot** (`build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`): `363` total `.lean` files (`114` generated/preludes, `2` support libs/tactics, `14` negative fixtures, `233` proof files audited: `83` tagged `extracted`, `7` tagged `pinned-model`, `15` tagged `design-spec`, `128` untagged-legacy, `0` invalid tags).
+- **Current repo-wide `--provenance-audit` snapshot** (`build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`): `364` total `.lean` files (`114` generated/preludes, `2` support libs/tactics, `14` negative fixtures, `234` proof files audited: `83` tagged `extracted`, `7` tagged `pinned-model`, `16` tagged `design-spec`, `128` untagged-legacy, `0` invalid tags).
 - **AlienOS `--typed` Extracted Proof Migration (Wave 1)**: added 3 new `--typed` generated modules (`OsRefKernelTypedExtracted.lean`, `OsSpecTypedExtracted.lean`, `OsFsFlashJournalTypedExtracted.lean`, 14 auto `*_aval_bridge` + 22 auto `*_spec` = 36 generated public theorems) and 3 new `-- @alien-proof: extracted` proof suites under [`bench/verify/os/typed_extract/`](../../../bench/verify/os/typed_extract/) (`OsRefKernelTypedProofs.lean` [13 public theorems over live runtime `lib/os_sys.aln` + `lib/os_vfs.aln`], `OsSpecTypedProofs.lean` [15 public theorems over the Layer-0 executable spec-mirror fixture `bench/verify/os/os_spec_extract.aln`], `OsFsFlashJournalTypedProofs.lean` [15 public theorems over live runtime `lib/os_hal_flash_ej.aln`], 43 handwritten + 36 generated = 79 new public theorems total, 0 `sorry`, 100% `#print axioms` audited), fixed `OsAccessSafety.lean`'s `[AValModel]` synthesis for `aCar_pair`/`aCdr_pair`/`filter_row_pred_eq`, and audited the 9 targeted Layer-0, SMP, Flash-Journal, and Vault `pinned-model`/`design-spec` modules honestly (`AlienOSModel.lean` stays `pinned-model`; `CapProofs`/`FrameProofs`/`IpcProofs`/`MovePageProofs`/`KernelInvariants`/`OsFsFlashJournalSafety`/`ConcurrentSmpProofs`/`OsVaultLockDag` stay `design-spec` as abstract state-machine/weak-memory/DAG specs, with `ConcurrentSmpProofs.lean` blocked on `alien-lean --alien-s` `fence-rw` lowering).
 - **Original 318-file baseline breakdown** (preserved below for per-domain burn-down tracking):
   - **Total `.lean` files scanned in baseline**: `318` (`94` exempt generated outputs/preludes, `14` negative fixtures, `210` audited proof files)
@@ -174,7 +174,7 @@ These proof files already pair hand-written models with a live `.pins` file, ela
   - [`bench/verify/web/AlienWebWave7Safety.lean`](../../../bench/verify/web/AlienWebWave7Safety.lean): [`bench/verify/web/AlienWebWave7Safety.pins`](../../../bench/verify/web/AlienWebWave7Safety.pins) + generated differential vectors
   - [`bench/verify/web/AlienWebWave8Safety.lean`](../../../bench/verify/web/AlienWebWave8Safety.lean): [`bench/verify/web/AlienWebWave8Safety.pins`](../../../bench/verify/web/AlienWebWave8Safety.pins) + generated differential vectors
 
-## Tagged Design-Spec Proof Files (15)
+## Tagged Design-Spec Proof Files (16)
 
 These proof files are explicitly tagged `-- @alien-proof: design-spec` because they formalize abstract protocol, architecture, or model-level security specifications rather than extracted `.aln` implementations or runtime-pinned hardware models:
 
@@ -195,6 +195,8 @@ These proof files are explicitly tagged `-- @alien-proof: design-spec` because t
   - [`bench/verify/audio_rt/AdspWave345.lean`](../../../bench/verify/audio_rt/AdspWave345.lean): standalone parametric RT audio Wave 3-5 scheduler and lock-free contract proofs
 - **Mobile/Web/DB** (1 file)
   - [`lib/browser/verify_sec_theorems.lean`](../../../lib/browser/verify_sec_theorems.lean): companion model-level security proofs for AlienBrowser capability lattice, pixel budget, BIPC stream bounds, and V12 admission invariants
+- **Core/ACR** (1 file)
+  - [`bench/verify/acr/LifecycleWave2Safety.lean`](../../../bench/verify/acr/LifecycleWave2Safety.lean): Issue #7 Wave 2 ACR lifecycle design models (atomic spawn-link no-orphan and exit-reason propagation, amortized dead-watcher monitor sweep bound with descriptor-keyed registration identity, node creation epoch non-aliasing, packed (epoch, id) allocation with check-and-insert publication, per-actor node overflow isolation without byte-budget reservation) with negative controls
 
 ## Currently Unpinned Legacy Hand-Written Models & Design-Specs (83)
 

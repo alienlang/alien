@@ -126,15 +126,17 @@
         (if (has refs key) (demonitor (get refs key)) nil)
         (demonitor-map-refs (cdr keys) refs))))
 
-  ;; Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID.
-  (def- local-watch-key ((p ServicePid) (nid i64)) -> str
+  ;; Watch key of a local pid. A pre-listen pid (node field 0) is a local alias, but exit notices carry this node's
+  ;; current full node field (creation << 16 | node id), so the alias is rewritten to that field (read from the
+  ;; registry's own pid). A nonzero node field, including its creation, is kept unchanged. nid is unused.
+  (def- local-watch-key ((p ServicePid) (nid i64)) -> str !actors
     (let ((key (format-sexp p)))
-      (if (string-eq-at key 0 "#<pid:0.")
-        (cat "#<pid:" (str nid) (sub key 7 (len key)))
+      (if (fx= (sup/pid-node-field p) 0)
+        (cat "#<pid:" (str (sup/pid-node-field (self))) "." (str (sup/pid-local-id p)) ">")
         key)))
 
   ;; Collect bindings for the exited local actor, including its pre-listen aliases.
-  (def- find-names-for-pid ((ks (list str)) (names (map str ServicePid)) (nid i64) (target-key str) (acc (list str))) -> (list str)
+  (def- find-names-for-pid ((ks (list str)) (names (map str ServicePid)) (nid i64) (target-key str) (acc (list str))) -> (list str) !actors
     (if (null ks)
       acc
       (let ((k (car ks)))
@@ -216,9 +218,24 @@
     (let ((n (if (fx= 0 1) 'wire field)))
       (and (numberp n) (>= n min-val) (<= n max-val))))
 
-  ;; Alien exposes no PID node accessor; the canonical #<pid:N.A> prefix gives the exact node.
+  ;; Alien exposes no PID node accessor; the canonical #<pid:N.A> prefix carries the node field N, whose low 16 bits
+  ;; are the ACR node id (its upper 16 bits hold the node incarnation once the node listens).
   (def- (pid-on-node m) ((p (pid m)) (nid i64)) -> bool
-    (string-eq-at (format-sexp p) 0 (cat "#<pid:" (str nid) ".")))
+    (let ((nf (sup/pid-node-field p)))
+      (and (fx> nf 0) (fx= (fxand nf 65535) nid))))
+
+  ;; Node field and local id of a printed pid #<pid:N.L> as (N . L), or (-1 . -1) when malformed.
+  (def- (pid-parts m) ((p (pid m))) -> (pair i64 i64)
+    (cons (sup/pid-node-field p) (sup/pid-local-id p)))
+
+  ;; True when a and b name the same actor: equal pids, or the same node id and local id where one side carries
+  ;; creation 0 (a make-pid address or a pre-incarnation peer), which matches any incarnation of that node.
+  (def- (pid-same-actor-p m n) ((a (pid m)) (b (pid n))) -> bool
+    (or (equal a b)
+        (let ((pa (pid-parts a)) (pb (pid-parts b)))
+          (and (fx> (car pa) 0) (fx> (car pb) 0) (fx= (cdr pa) (cdr pb))
+               (fx= (fxand (car pa) 65535) (fxand (car pb) 65535))
+               (or (fx= (fxshr (car pa) 16) 0) (fx= (fxshr (car pb) 16) 0))))))
 
   ;; Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
   (def- reg-loop ((my-nid i64)
@@ -259,8 +276,8 @@
             ;; A dedicated local waiter identifies each attempt, even across retries to the same PID.
             ((list 'cmd-add-peer waiter peer-nid peer-host peer-reg)
              :when (and (pidp waiter) (pid-on-node waiter my-nid))
-             (if (and (wire-id-ok peer-nid 1 4294967294) (not (equal peer-nid my-nid))
-                      (stringp peer-host) (pidp peer-reg) (not (equal peer-reg (self))) (pid-on-node peer-reg peer-nid)
+             (if (and (wire-id-ok peer-nid 1 65534) (not (equal peer-nid my-nid))
+                      (stringp peer-host) (pidp peer-reg) (not (pid-same-actor-p peer-reg (self))) (pid-on-node peer-reg peer-nid)
                       (reg-send peer-reg (list 'peer-hello my-nid peer-host my-port (self) (names-to-alist names) waiter)))
                (reg-loop my-nid my-port state peers peer-rmons node-rmons
                  (put pending (format-sexp waiter) (pending-peer peer-nid peer-reg)))
@@ -283,7 +300,7 @@
 
             ;; Remote peer handshake: (peer-hello from-nid from-host from-port from-reg from-alist waiter-pid)
             ((list 'peer-hello from-nid from-host from-port from-reg from-alist waiter)
-             :when (and (wire-id-ok from-nid 1 4294967294) (not (equal from-nid my-nid))
+             :when (and (wire-id-ok from-nid 1 65534) (not (equal from-nid my-nid))
                         (stringp from-host) (wire-id-ok from-port 0 65535)
                         (pidp from-reg) (pid-on-node from-reg from-nid)
                         (or (pairp from-alist) (null from-alist)) (pidp waiter) (pid-on-node waiter from-nid))
@@ -300,12 +317,12 @@
 
             ;; Remote peer handshake ack: (peer-hello-ack from-nid from-reg from-alist waiter-pid)
             ((list 'peer-hello-ack from-nid from-reg from-alist waiter)
-             :when (and (wire-id-ok from-nid 1 4294967294) (pidp from-reg)
+             :when (and (wire-id-ok from-nid 1 65534) (pidp from-reg)
                         (or (pairp from-alist) (null from-alist)) (pidp waiter))
              (let* ((key (format-sexp waiter))
                     (attempt (get-or pending key nil)))
                (if (and (vecp attempt) (not (at attempt 2))
-                        (equal from-nid (at attempt 0)) (equal from-reg (at attempt 1))
+                        (equal from-nid (at attempt 0)) (pid-same-actor-p from-reg (at attempt 1))
                         (reg-send waiter (list 'peer-connected t)))
                  (reg-loop my-nid my-port state peers peer-rmons node-rmons
                    (put pending key (vec from-nid from-reg t from-alist)))
@@ -400,8 +417,8 @@
   ;; Connect a remote registry, publishing it only after its matching handshake ack.
   (def cluster-connect ((cluster ClusterNode) (peer-node-id i64) (host str) (peer-port i64) (peer-reg-pid RegistryPid)) -> bool (!net !actors)
     (let ((reg (clusternode-reg-pid cluster)))
-      (if (or (fx< peer-node-id 1) (fx> peer-node-id 4294967294)
-              (fx= peer-node-id (clusternode-node-id cluster)) (equal peer-reg-pid reg)
+      (if (or (fx< peer-node-id 1) (fx> peer-node-id 65534)
+              (fx= peer-node-id (clusternode-node-id cluster)) (pid-same-actor-p peer-reg-pid reg)
               (not (pid-on-node peer-reg-pid peer-node-id)))
         nil
         (let* ((_dial (node-connect peer-node-id host peer-port))

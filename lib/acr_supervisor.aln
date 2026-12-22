@@ -8,7 +8,7 @@
 ;;;     statically effect-checked; (list id fn args) specs keep the legacy dynamic API.
 
 (module acr_supervisor
-  (export link unlink trap-exit exit-actor
+  (export link unlink spawn-link trap-exit exit-actor pid-node-field pid-local-id
           start-supervisor start-supervisor-opts
           acr-child-spec start-supervisor-typed start-supervisor-typed-opts
           ChildSpec SupPid SupNotice SupCtl SupStrategy)
@@ -23,8 +23,8 @@
   ;; Validated intensity window length in seconds (or nanoseconds once scaled): always at least 1.
   (type SupWindow (i64 n (>= n 1)))
 
-  ;; Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
-  ;; (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
+  ;; Supervised child handle: the supervisor never sends its children a mailbox message (spawn-link, links,
+  ;; and exit signals carry none), so children are (pid sym) handles.
   (type SupPid (pid sym))
 
   ;; Child id as carried in specs, notices, and summaries: the symbol of the documented
@@ -77,6 +77,36 @@
     (let ((_s (self)))
       (if (eq p _s) (not (null reason)) t)))
 
+  ;; Decimal value of the digits of s in [i, end), or -1 when any byte is not a digit.
+  (def- pid-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i end) acc)
+      ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) -1)
+      (t (pid-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48))))))
+
+  ;; 32-bit node field N of a pid printed as #<pid:N.L> (-1 when malformed). Its low 16 bits are the ACR node id and,
+  ;; once the owning node has called node-listen, its upper 16 bits are that node's incarnation creation (0 for pids
+  ;; minted before node-listen and for make-pid addresses, which match any incarnation).
+  (def (pid-node-field m) ((p (pid m))) -> i64
+    (let* ((s (format-sexp p)) (dot (string-find s "." 0)))
+      (if (fx< dot 7) -1 (pid-digits s 6 dot 0))))
+
+  ;; Local id L of a pid printed as #<pid:N.L> (-1 when malformed).
+  (def (pid-local-id m) ((p (pid m))) -> i64
+    (let* ((s (format-sexp p)) (dot (string-find s "." 0)))
+      (if (fx< dot 7) -1 (pid-digits s (fx+ dot 1) (fx- (len s) 1) 0))))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_spawn_link) f): the runtime links
+  ;; the new child to the caller before the child is published or runnable. Calls (self) to keep the call site.
+  (def- (__acr_rt_spawn_link m r !e) ((f (fn () r !e))) -> (pid m) (!actors !e)
+    (let ((_s (self)))
+      (spawn f nil)))
+
+  ;; Atomically spawn an actor running nullary thunk f and link it to the current actor: no window exists in
+  ;; which either side can exit before the link is in place, so a crashing parent can never orphan the child.
+  (def (spawn-link m r !e) ((f (fn () r !e))) -> (pid m) (!actors !e)
+    (__acr_rt_spawn_link f))
+
   ;; Establish a bidirectional supervision link between the current actor and target pid p,
   ;; whose message protocol m stays opaque to the link.
   (def (link m) ((p (pid m))) -> bool !actors
@@ -98,13 +128,10 @@
   (def (exit-actor m a) ((p (pid m)) (reason a)) -> bool !actors
     (__acr_rt_exit_signal p reason))
 
-  ;; Gate the child until its link is installed, even if its body exits immediately.
-  ;; The spec's !e instantiation keeps the entry call statically checked instead of dynamic.
+  ;; Start a child already linked to the supervisor (atomic spawn-link): the child never runs unlinked, and a
+  ;; supervisor crash at any point reaches it. The spec's !e instantiation keeps the entry call statically checked.
   (def- (sup-spawn-child i r !e) ((spec (ChildSpec i r !e))) -> SupPid (!actors !e)
-    (let ((p (spawn (lambda () (recv) (funcall (ChildSpec-start spec))) nil)))
-      (link p)
-      (send p 'start)
-      p))
+    (__acr_rt_spawn_link (ChildSpec-start spec)))
 
   ;; Check that apply can consume the argument list before starting any actors.
   (def- (sup-proper-list-p a) ((xs0 a)) -> bool
