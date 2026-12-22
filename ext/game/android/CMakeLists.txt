@@ -29,7 +29,7 @@ else()
     set(AG_AGDL_OBJ "${CMAKE_CURRENT_BINARY_DIR}/ag_agdl_s.o")
     add_custom_command(
         OUTPUT "${AG_AGDL_OBJ}"
-        COMMAND "${ALIEN_COMPILER}" --target "${_AG_ALIEN_TGT}" -O2 --verify-ir --file "${AG_AGDL_SRC}" --out-obj "${AG_AGDL_OBJ}"
+        COMMAND "${ALIEN_COMPILER}" --target "${_AG_ALIEN_TGT}" -O2 --verify-ir --hidden --file "${AG_AGDL_SRC}" --out-obj "${AG_AGDL_OBJ}"
         DEPENDS "${AG_AGDL_SRC}" "${ALIEN_COMPILER}"
         COMMENT "Compiling freestanding Typed Alien-S ${AG_AGDL_SRC} (${_AG_ALIEN_TGT})"
         VERBATIM
@@ -43,7 +43,14 @@ if(ALIEN_GAME_OBJ)
     target_sources(alien_game_jni PRIVATE "${ALIEN_GAME_OBJ}")
 endif()
 target_include_directories(alien_game_jni PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../native)
+target_compile_options(alien_game_jni PRIVATE -fvisibility=hidden)
+
+# Export ONLY JNI entrypoints (Java_* / JNI_OnLoad / JNI_OnUnload), hiding all internal ag_* symbols.
+set(_AG_JNI_MAP "${CMAKE_CURRENT_BINARY_DIR}/jni_exports.map")
+file(WRITE "${_AG_JNI_MAP}" "{\n  global:\n    Java_*;\n    JNI_OnLoad;\n    JNI_OnUnload;\n  local:\n    *;\n};\n")
 
 # Required by Android 15+ 16 KiB page-size devices (verified via readelf -l)
-target_link_options(alien_game_jni PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_options(alien_game_jni PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,--version-script=${_AG_JNI_MAP}")
 target_link_libraries(alien_game_jni GLESv3 log m)

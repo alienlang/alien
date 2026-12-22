@@ -1,10 +1,11 @@
-;;; tests/game/test_android_jni_lifecycle_driver.aln -- Pure-Alien full-lifecycle test driver
+;;; tests/game/test_android_jni_lifecycle_driver.aln -- Pure-Alien full-lifecycle & value-level test driver
 ;;; exercising Android JNI (alien_game_jni.c), GLES3 host (alien_game_gles3.c), and freestanding
-;;; Typed Alien-S AGDL v1 validator/scanner (ext/game/native/ag_agdl_s.aln).
+;;; Typed Alien-S AGDL v1 validator/scanner/tessellator/FM-SFX (ext/game/native/ag_agdl_s.aln).
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-sin "sin" ((x f64)) -> f64)
 (extern-c c-jni-env "jni_mock_env" () -> c-ptr)
 (extern-c c-jni-free-all "jni_mock_free_all" () -> void)
 (extern-c c-arr-len "jni_arr_len" ((a c-ptr)) -> i32)
@@ -41,16 +42,219 @@
     (let ((a (c-calloc 1 16)))
       (if (= a 0) 0 (progn (ffi-write-i32 a 0 n) (ffi-write-ptr a 8 buf) a)))))
 
+;; Write an AGDL v1 40-byte header into zeroed buffer b.
+(def- wr-hdr ((b int) (cc i64) (tot i64) (vw i64) (vh i64)) -> i64 !ffi
+  (ffi-write-i32 b 0 1279543105)
+  (ffi-write-i32 b 4 1)
+  (ffi-write-i32 b 8 cc)
+  (ffi-write-i32 b 12 tot)
+  (ffi-write-i32 b 16 vw)
+  (ffi-write-i32 b 20 vh)
+  0)
+
+;; True iff two IEEE-754 binary32 bit patterns are within max-ulp ULPs (same sign).
+(def- f32-bits-near? ((a i64) (b i64) (max-ulp i64)) -> bool
+  (let ((d (fx- a b)))
+    (and (fx>= d (fx- 0 max-ulp)) (fx<= d max-ulp))))
+
+;; Decode signed 16-bit PCM sample at buf[idx*2].
+(def- rd-i16 ((buf int) (idx i64)) -> i64 !ffi
+  (let ((u (ffi-read-u16 buf (fx* idx 2))))
+    (if (fx>= u 32768) (fx- u 65536) u)))
+
 ;; Scan n signed 16-bit PCM samples at buf and return peak absolute amplitude.
 (def- pcm-peak-loop ((buf int) (i i64) (n i64) (best i64)) -> i64 !ffi
   (if (fx>= i n)
     best
-    (let* ((u (ffi-read-u16 buf (fx* i 2)))
-           (s (if (fx>= u 32768) (fx- u 65536) u))
+    (let* ((s (rd-i16 buf i))
            (a (if (fx< s 0) (fx- 0 s) s)))
       (pcm-peak-loop buf (fx+ i 1) n (if (fx> a best) a best)))))
 
-;; Entry point verifying all 7 JNI symbols, Typed Alien-S AGDL leaves, >8KiB retry, corrupt reject, and FM SFX.
+;; Return last nonzero sample index in n-sample 16-bit PCM buffer.
+(def- pcm-last-nz ((buf int) (i i64) (n i64) (last i64)) -> i64 !ffi
+  (if (fx>= i n) last
+    (pcm-last-nz buf (fx+ i 1) n (if (not (fx= (rd-i16 buf i) 0)) i last))))
+
+;; Verify [C1/H1] RGBA f32 bits, depth 251 vs 252, light, and [H2] 1x1/1x100/100x1 viewports.
+(def- verify-rgba-and-viewports ((glh int)) -> i64 (!io !ffi)
+  (let* ((buf (c-calloc 256 1))
+         (vp (ffi-read-ptr glh 56))
+         (av-off (fx* 49152 28)))
+    (wr-hdr buf 4 144 360 640)
+    ;; op=1 clear #804020FF (128/255=0x3f008081, 64/255=0x3e808081, 32/255=0x3e008081)
+    (ffi-write-i32 buf 40 1) (ffi-write-i32 buf 44 -2143280897)
+    ;; op=8 light+halo at (180,320), r_out=40, #FF8040FF
+    (ffi-write-i32 buf 48 8) (ffi-write-i32 buf 52 1127481344) (ffi-write-i32 buf 56 1134559232)
+    (ffi-write-i32 buf 60 1092616192) (ffi-write-i32 buf 64 1109393408) (ffi-write-i32 buf 68 -8371969)
+    ;; op=5 tri z16=32768 alpha=251 (#FFFFFFFB -> alpha stream!)
+    (ffi-write-i32 buf 76 -2147483643)
+    (ffi-write-i32 buf 80 0) (ffi-write-i32 buf 84 0) (ffi-write-i32 buf 88 1127481344)
+    (ffi-write-i32 buf 92 0) (ffi-write-i32 buf 96 1127481344) (ffi-write-i32 buf 100 1134559232)
+    (ffi-write-i32 buf 104 -5)
+    ;; op=5 tri z16=32768 alpha=252 (#804020FC -> depth stream!)
+    (ffi-write-i32 buf 108 -2147483643)
+    (ffi-write-i32 buf 112 0) (ffi-write-i32 buf 116 0) (ffi-write-i32 buf 120 1135869952)
+    (ffi-write-i32 buf 124 0) (ffi-write-i32 buf 128 1135869952) (ffi-write-i32 buf 132 1142947840)
+    (ffi-write-i32 buf 136 -2143280900)
+    (let* ((rc1 (c-parse-agdl glh buf 144))
+           (ok1 (and (fx= rc1 48) (fx= (ffi-read-u32 glh 36) 3)
+                     (fx= (ffi-read-u32 glh 40) 3) (fx= (ffi-read-u32 glh 44) 42)
+                     ;; clear_r/g/b & light lr/lg/lb/enabled exact f32 bits (1.0f=1065353216)
+                     (f32-bits-near? (ffi-read-u32 glh 24) 1056997505 2)
+                     (f32-bits-near? (ffi-read-u32 glh 28) 1048608897 2)
+                     (f32-bits-near? (ffi-read-u32 glh 32) 1040220289 2)
+                     (fx= (ffi-read-u32 glh 8) 1065353216)
+                     (f32-bits-near? (ffi-read-u32 glh 12) 1056997505 2)
+                     (fx= (ffi-read-u32 glh 20) 1065353216)
+                     ;; depth v0: x=-1.0f(3212836864), y=+1.0f(1065353216), r=128/255; alpha v0: white 1.0f
+                     (fx= (ffi-read-u32 vp 0) 3212836864) (fx= (ffi-read-u32 vp 4) 1065353216)
+                     (f32-bits-near? (ffi-read-u32 vp 12) 1056997505 2)
+                     (fx= (ffi-read-u32 vp (fx+ av-off 12)) 1065353216)
+                     (fx= (ffi-read-u32 vp (fx+ av-off 16)) 1065353216)
+                     (fx= (ffi-read-u32 vp (fx+ av-off 20)) 1065353216)))
+           ;; [H2] 1x1, 1x100, and 100x1 viewports (no SIGILL trap, exact NDC corners)
+           (_ (wr-hdr buf 1 68 1 1))
+           (_ (ffi-write-i32 buf 40 2)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 0))
+           (_ (ffi-write-i32 buf 52 1065353216)) (_ (ffi-write-i32 buf 56 1065353216)) (_ (ffi-write-i32 buf 60 -1))
+           (r11 (c-parse-agdl glh buf 68))
+           (ok11 (and (fx= r11 6) (fx= (ffi-read-u32 vp av-off) 3212836864)
+                      (fx= (ffi-read-u32 vp (fx+ av-off 56)) 1065353216)))
+           (_ (wr-hdr buf 1 68 1 100)) (_ (ffi-write-i32 buf 56 1120403456))
+           (r1h (c-parse-agdl glh buf 68))
+           (_ (wr-hdr buf 1 68 100 1)) (_ (ffi-write-i32 buf 52 1120403456)) (_ (ffi-write-i32 buf 56 1065353216))
+           (rh1 (c-parse-agdl glh buf 68)))
+      (c-free buf)
+      (chk (and ok1 ok11 (fx= r1h 6) (fx= rh1 6)) "C1/H1 golden RGBA + H2 1x1/1x100/100x1 viewports"))))
+
+;; Verify [L1] bit-exact 0-ULP ag_u8_to_f32 for ALL 256 bytes u = 0..255 via op=1 CLEAR RGBA.
+(def- verify-u8-f32-all256 ((glh int) (buf int) (u i64)) -> bool !ffi
+  (if (fx>= u 256)
+    t
+    (let* ((_ (wr-hdr buf 1 48 360 640))
+           (_ (ffi-write-i32 buf 40 1))
+           ;; signed i32 for (u << 24) | 255
+           (rgba-u (fxor (fxshl u 24) 255))
+           (rgba-s (if (fx>= rgba-u 2147483648) (fx- rgba-u 4294967296) rgba-u))
+           (_ (ffi-write-i32 buf 44 rgba-s))
+           (rc (c-parse-agdl glh buf 48))
+           (got (ffi-read-u32 glh 24))
+           (ref (f64->f32-bits (f64/ (f64 u) 255.0))))
+      (if (and (fx= rc 0) (fx= got ref))
+        (verify-u8-f32-all256 glh buf (fx+ u 1))
+        nil))))
+
+;; Verify [M8] EVERY sample i=0..16383 against exact IEEE-754 float reference (abs(got - ref) <= 2).
+(def- verify-pcm-loop ((buf int) (i i64) (n i64) (fph f64) (fstep f64) (fenv f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((ph (f64+ fph fstep))
+           (ref-f (f64* (f64* (c-sin (f64+ ph (f64* 0.45 (c-sin (f64* ph 2.0))))) fenv) (f64* 0.28 32767.0)))
+           (ref (int ref-f))
+           (got (rd-i16 buf i))
+           (diff (fx- got ref)))
+      (if (and (fx>= diff -2) (fx<= diff 2))
+        (verify-pcm-loop buf (fx+ i 1) n ph fstep (f64* fenv 0.9992))
+        nil))))
+
+;; Run full 16,384-sample FM SFX parity check at a given sfx-id and sample rate.
+(def- verify-pcm-sr ((env int) (sfx-id i64) (sr i64)) -> bool !ffi
+  (let* ((raw (c-calloc 16384 2))
+         (arr (mk-mock-arr 16384 raw))
+         (_ (jni-sfx env (ffi-null-ptr) sfx-id sr arr))
+         (freq (f64+ 220.0 (f64* (f64 sfx-id) 95.0)))
+         (fstep (f64/ (f64* 6.283185307179586 freq) (f64 sr)))
+         (ok (verify-pcm-loop raw 0 16384 0.0 fstep 0.7)))
+    (c-free arr) (c-free raw) ok))
+
+;; Verify [M1]+[M5]+[L1]+[M2/M8]: all-256 bit-exact u8->f32, huge coords, halo cull, disc closure,
+;; line <0.001 cutoff, unclipped >16384 line width, unsaturated f32 light ranking, and full 16k PCM.
+(def- verify-m1-and-m2 ((env int) (glh int)) -> i64 (!io !ffi)
+  (let* ((buf (c-calloc 256 1))
+         (vp (ffi-read-ptr glh 56))
+         (av-off (fx* 49152 28))
+         ;; [L1] Bit-exact 0-ULP u8_to_f32 across ALL 256 bytes 0..255
+         (ok-256 (verify-u8-f32-all256 glh buf 0))
+         ;; [M1a] Huge coords (65536, +23593060, -23593060 at vw=2): positive exp>=142, negative sign=1 exp>=148
+         (_ (wr-hdr buf 1 72 2 2))
+         (_ (ffi-write-i32 buf 40 5))
+         (_ (ffi-write-i32 buf 44 1199570944)) (_ (ffi-write-i32 buf 48 0))
+         (_ (ffi-write-i32 buf 52 1270087730)) (_ (ffi-write-i32 buf 56 0))
+         (_ (ffi-write-i32 buf 60 -877395918)) (_ (ffi-write-i32 buf 64 0))
+         (_ (ffi-write-i32 buf 68 -1))
+         (rhuge (c-parse-agdl glh buf 72))
+         (vx0 (ffi-read-u32 vp av-off))
+         (vx1 (ffi-read-u32 vp (fx+ av-off 28)))
+         (vx2 (ffi-read-u32 vp (fx+ av-off 56)))
+         (ok-huge (and (fx= rhuge 3)
+                       (fx= (fxshr vx0 31) 0) (fx>= (fxand (fxshr vx0 23) 255) 142)
+                       (fx= (fxshr vx1 31) 0) (fx>= (fxand (fxshr vx1 23) 255) 148)
+                       (fx= (fxshr vx2 31) 1) (fx>= (fxand (fxshr vx2 23) 255) 148)))
+         ;; [M1b] Halo cull a0=3 (culled) vs a0=4 (emitted 42 verts)
+         (_ (wr-hdr buf 2 96 360 640))
+         (_ (ffi-write-i32 buf 40 8)) (_ (ffi-write-i32 buf 44 1127481344)) (_ (ffi-write-i32 buf 48 1134559232))
+         (_ (ffi-write-i32 buf 52 1082130432)) (_ (ffi-write-i32 buf 56 1101004800)) (_ (ffi-write-i32 buf 60 -253))
+         (_ (ffi-write-i32 buf 68 8)) (_ (ffi-write-i32 buf 72 1127481344)) (_ (ffi-write-i32 buf 76 1134559232))
+         (_ (ffi-write-i32 buf 80 1082130432)) (_ (ffi-write-i32 buf 84 1101004800)) (_ (ffi-write-i32 buf 88 -252))
+         (rhalo (c-parse-agdl glh buf 96))
+         ;; [M1c] Disc 12-seg exact angle-0 closure (seg0 v1 == seg11 v2)
+         (_ (wr-hdr buf 1 64 360 640))
+         (_ (ffi-write-i32 buf 40 3)) (_ (ffi-write-i32 buf 44 1127481344)) (_ (ffi-write-i32 buf 48 1134559232))
+         (_ (ffi-write-i32 buf 52 1112014848)) (_ (ffi-write-i32 buf 56 -1))
+         (rdisc (c-parse-agdl glh buf 64))
+         (ok-disc (and (fx= rdisc 36)
+                       (fx= (ffi-read-u32 vp (fx+ av-off 28)) (ffi-read-u32 vp (fx+ av-off (fx* 35 28))))
+                       (fx= (ffi-read-u32 vp (fx+ av-off 32)) (ffi-read-u32 vp (fx+ (fx* 35 28) (fx+ av-off 4))))))
+         ;; [M1d] Long horizontal line 100000 px at y=320 with lw=10 => v0.y ~ +0.015625, v2.y ~ -0.015625
+         (_ (wr-hdr buf 1 68 360 640))
+         (_ (ffi-write-i32 buf 40 4)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 1134559232))
+         (_ (ffi-write-i32 buf 52 1203982336)) (_ (ffi-write-i32 buf 56 1134559232))
+         (_ (ffi-write-i32 buf 60 1092616192)) (_ (ffi-write-i32 buf 64 -1))
+         (rline (c-parse-agdl glh buf 68))
+         (ok-line (and (fx= rline 6)
+                       (f32-bits-near? (ffi-read-u32 vp (fx+ av-off 4)) 1015021568 16384)
+                       (f32-bits-near? (ffi-read-u32 vp (fx+ av-off 60)) 3162505216 16384)))
+         ;; [M5a + R5 M3] 0.001 px cutoff: 0.0005/0.0009999877/10->10.00099945 -> 0 verts; 0.001000009943 -> 6 verts
+         (_ (wr-hdr buf 1 68 360 640))
+         (_ (ffi-write-i32 buf 40 4)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 0))
+         (_ (ffi-write-i32 buf 52 973279855)) (_ (ffi-write-i32 buf 56 0))
+         (_ (ffi-write-i32 buf 60 1092616192)) (_ (ffi-write-i32 buf 64 -1))
+         (rshort (c-parse-agdl glh buf 68))
+         (_ (ffi-write-i32 buf 52 981668357))
+         (rbelow (c-parse-agdl glh buf 68))
+         (_ (ffi-write-i32 buf 52 981668548))
+         (rjust (c-parse-agdl glh buf 68))
+         (_ (ffi-write-i32 buf 44 1092616192)) (_ (ffi-write-i32 buf 52 1092617240))
+         (rtrbelow (c-parse-agdl glh buf 68))
+         ;; [R6] C binary32 fl(dx*dx + dy*dy) < 1e-6f edges: 0x2e800000->0x3a83126f (0.000999999989) culls,
+         ;; 0xaec00000->0x3a83126e (0.001000000018) emits the 6-vert quad.
+         (_ (ffi-write-i32 buf 44 780140544)) (_ (ffi-write-i32 buf 52 981668463))
+         (rc32lo (c-parse-agdl glh buf 68))
+         (_ (ffi-write-i32 buf 44 -1363148800)) (_ (ffi-write-i32 buf 52 981668462))
+         (rc32hi (c-parse-agdl glh buf 68))
+         ;; [M5b] Wide line lw=20000 px (0x469c4000 = 1184645120) must NOT clip to 16384 (v0.y = +31.25f = 0x41fa0000 = 1106903040)
+         (_ (wr-hdr buf 1 68 360 640))
+         (_ (ffi-write-i32 buf 40 4)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 1134559232))
+         (_ (ffi-write-i32 buf 52 1120403456)) (_ (ffi-write-i32 buf 56 1134559232))
+         (_ (ffi-write-i32 buf 60 1184645120)) (_ (ffi-write-i32 buf 64 -1))
+         (rwide (c-parse-agdl glh buf 68))
+         (ok-wide (and (fx= rwide 6) (f32-bits-near? (ffi-read-u32 vp (fx+ av-off 4)) 1106903040 4096)))
+         ;; [M5c] Two point lights: r=65536 (red #FF0000FF = -16776961) vs r=100000 (blue #0000FFFF = 65535) -> picks blue!
+         (_ (wr-hdr buf 2 96 360 640))
+         (_ (ffi-write-i32 buf 40 8)) (_ (ffi-write-i32 buf 44 1127481344)) (_ (ffi-write-i32 buf 48 1134559232))
+         (_ (ffi-write-i32 buf 52 1082130432)) (_ (ffi-write-i32 buf 56 1199570944)) (_ (ffi-write-i32 buf 60 -16776961))
+         (_ (ffi-write-i32 buf 68 8)) (_ (ffi-write-i32 buf 72 1127481344)) (_ (ffi-write-i32 buf 76 1134559232))
+         (_ (ffi-write-i32 buf 80 1082130432)) (_ (ffi-write-i32 buf 84 1203982336)) (_ (ffi-write-i32 buf 88 65535))
+         (rlt (c-parse-agdl glh buf 96))
+         (ok-lt (and (fx>= rlt 0) (fx= (ffi-read-u32 glh 8) 0) (fx= (ffi-read-u32 glh 16) 1065353216)))
+         ;; [M8] Full 16,384-sample FM SFX parity vs exact float reference at 8000, 44100, and 48000 Hz
+         (ok-pcm (and (verify-pcm-sr env 7 8000) (verify-pcm-sr env 7 44100) (verify-pcm-sr env 3 48000))))
+    (c-free buf)
+    (chk (and ok-256 ok-huge (fx= rhalo 42) ok-disc ok-line
+              (fx= rshort 0) (fx= rbelow 0) (fx= rtrbelow 0) (fx= rjust 6)
+              (fx= rc32lo 0) (fx= rc32hi 6) ok-wide ok-lt ok-pcm)
+         "L1 all-256 u8->f32 + M1/M5/R6 C-binary32 0.001 cutoff + wide-line/light-rank + M8 3x16k PCM parity")))
+
+;; Entry point verifying all 7 JNI symbols, Typed Alien-S AGDL leaves, >8KiB retry, corrupt reject, and R2 value checks.
 (def main () -> i64 (!io !ffi)
   (let* ((nilp (ffi-null-ptr))
          (env (c-jni-env))
@@ -68,13 +272,11 @@
         (c-free badv) (c-free badv-raw) (c-free bad) (c-free bad-raw)
         (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw)
         (chk (fx= 1 0) "fixture alloc"))
-      (let* (;; 1. Boot + GL init
-             (e1 (chk (and (fx= (jni-boot nilp nilp 1337 360 560) -1)
+      (let* ((e1 (chk (and (fx= (jni-boot nilp nilp 1337 360 560) -1)
                            (fx= (jni-boot env nilp 1337 360 560) 0)
                            (fx= (c-stub-get 0) 1)) "nativeBoot"))
              (glh (jni-gl-init env nilp))
              (e2 (chk (not (= glh 0)) "nativeGlInit"))
-             ;; 2. Normal AGIN step + render + GLES3 parse + Typed Alien-S SFX scan & cmd_bytes checks
              (f1 (jni-step env nilp agin 16667))
              (f1-len (if (= f1 0) 0 (c-arr-len f1)))
              (f1-dat (if (= f1 0) 0 (c-arr-data f1)))
@@ -87,7 +289,6 @@
                            (fx= (c-agdl-cmd-bytes (fx+ 6 (fxshl 5 16))) 32)
                            (fx= (c-agdl-cmd-bytes (fx+ 6 (fxshl 129 16))) 0)
                            (fx= (c-agdl-cmd-bytes 99) 0)) "frame1 51 verts + Typed Alien-S AGDL"))
-             ;; 3. Hot-reload override (AGOV) + >8KiB heap-resize retry
              (_ (c-stub-large 1))
              (f2 (jni-step-ovr env nilp agin agov 16667))
              (f2-len (if (= f2 0) 0 (c-arr-len f2)))
@@ -95,8 +296,6 @@
              (f2-ok (and (not (= glh 0)) (not (= f2 0)) (not (= f2-dat 0)) (fx> f2-len 8192)))
              (v2 (if f2-ok (c-parse-agdl glh f2-dat f2-len) -99))
              (sfx2 (if f2-ok (c-agdl-scan-sfx f2-dat f2-len) -99))
-             ;; Pin representative extra-triangle X0/X1/X2 IEEE-754 float bits on both sides of the 64-triangle wrap:
-             ;; i=0 (off=192: 10.0/40.0/25.0), i=63 (off=2208: 73.0/103.0/88.0), i=64 (off=2240: 10.0/40.0/25.0), i=65 (off=2272: 11.0/41.0/26.0)
              (wrap-ok (and f2-ok
                            (= (ffi-read-u32 f2-dat 196) 1092616192) (= (ffi-read-u32 f2-dat 204) 1109393408) (= (ffi-read-u32 f2-dat 212) 1103626240)
                            (= (ffi-read-u32 f2-dat 2212) 1116864512) (= (ffi-read-u32 f2-dat 2220) 1120796672) (= (ffi-read-u32 f2-dat 2228) 1118830592)
@@ -105,41 +304,37 @@
              (_ (if f2-ok (jni-gl-draw env nilp glh f2 360 560) nil))
              (e4 (chk (and f2-ok wrap-ok (fx= (c-stub-get 1) 1)
                            (fx= v2 (fx+ 51 (fx* 260 3))) (fx= sfx2 7)) "frame2 >8KiB resize + AGOV + 64-tri wrap"))
-             ;; 4. Corrupt AGDL magic, bad version, and truncated (<40B) buffers rejected cleanly
-             (_ (ffi-write-i32 badv-raw 0 1279543105))
-             (_ (ffi-write-i32 badv-raw 4 2))
-             (_ (ffi-write-i32 badv-raw 12 40))
-             (_ (ffi-write-i32 trunc-raw 0 1279543105))
-             (_ (ffi-write-i32 trunc-raw 4 1))
-             (vmag (if (= glh 0) 0 (c-parse-agdl glh bad-raw 40)))
-             (smag (c-agdl-scan-sfx bad-raw 40))
-             (vver (if (= glh 0) 0 (c-parse-agdl glh badv-raw 40)))
-             (sver (c-agdl-scan-sfx badv-raw 40))
-             (vtrn (if (= glh 0) 0 (c-parse-agdl glh trunc-raw 16)))
-             (strn (c-agdl-scan-sfx trunc-raw 16))
+             (_ (ffi-write-i32 badv-raw 0 1279543105)) (_ (ffi-write-i32 badv-raw 4 2)) (_ (ffi-write-i32 badv-raw 12 40))
+             (_ (ffi-write-i32 trunc-raw 0 1279543105)) (_ (ffi-write-i32 trunc-raw 4 1))
+             (vmag (if (= glh 0) 0 (c-parse-agdl glh bad-raw 40))) (smag (c-agdl-scan-sfx bad-raw 40))
+             (vver (if (= glh 0) 0 (c-parse-agdl glh badv-raw 40))) (sver (c-agdl-scan-sfx badv-raw 40))
+             (vtrn (if (= glh 0) 0 (c-parse-agdl glh trunc-raw 16))) (strn (c-agdl-scan-sfx trunc-raw 16))
              (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh bad 360 560) nil))
              (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh badv 360 560) nil))
              (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh trunc 360 560) nil))
              (_ (if f1-ok (jni-gl-draw env nilp 0 f1 360 560) nil))
-             (e5 (chk (and (fx< vmag 0) (fx= smag -2)
-                           (fx< vver 0) (fx= sver -2)
+             (e5 (chk (and (fx< vmag 0) (fx= smag -2) (fx< vver 0) (fx= sver -2)
                            (fx< vtrn 0) (fx= strn -1)) "corrupt magic + bad version + truncated AGDL reject"))
-             ;; 5. Deterministic FM SFX PCM synthesis & clamp checks
+             (_ (c-stub-large 2))
+             (f-badtot (jni-step env nilp agin 16667))
+             (_ (c-stub-large 0))
+             (e6 (chk (= f-badtot 0) "M4 JNI total!=n reject"))
+             (e7 (if (= glh 0) 1 (verify-rgba-and-viewports glh)))
+             (e8 (if (= glh 0) 1 (verify-m1-and-m2 env glh)))
              (_ (jni-sfx env nilp 7 44100 pcm))
              (peak (pcm-peak-loop pcm-raw 0 512 0))
              (_ (jni-sfx env nilp 999 44100 pcm))
-             (e6 (chk (and (fx> peak 100) (fx<= peak 32767)) "FM SFX PCM peak"))
-             ;; 6. Clean GLES3 teardown + zero-handle idempotency
+             (e9 (chk (and (fx> peak 100) (fx<= peak 32767)) "FM SFX PCM peak"))
              (_ (if (not (= glh 0)) (jni-gl-destroy env nilp glh) nil))
              (_ (jni-gl-destroy env nilp 0))
              (_ (c-jni-free-all))
-             (fails (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ e5 e6))))
+             (fails (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ (fx+ e5 e6) (fx+ (fx+ e7 e8) e9)))))
         (c-free pcm) (c-free pcm-raw) (c-free trunc) (c-free trunc-raw)
         (c-free badv) (c-free badv-raw) (c-free bad) (c-free bad-raw)
         (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw)
         (if (fx= fails 0)
           (progn
-            (print (cat "[PASS] test_android_jni_lifecycle: 7 JNI symbols, Typed Alien-S AGDL, Z32+PointLight+Alpha+Add+SFX, >8KiB resize retry, corrupt magic/ver/trunc reject, FM PCM peak="
+            (print (cat "[PASS] test_android_jni_lifecycle: 7 JNI symbols, Typed Alien-S AGDL, golden RGBA/NDC/1x1/huge/halo/disc/line/16k-PCM/total!=n, peak="
                         (str peak) " (-Wall -Wextra -Werror)"))
             0)
           1)))))
