@@ -514,7 +514,7 @@
                (xa-cl2 'lbl (cat pfx "alien_ext_bytes_bind_registry") '((cbz 0 ".Lpl_a64_eb_fail") (adr-ldr-x 10 "rt_pl_eb_magic") (ldr-x 11 0 0)
                    (cmp-r 11 10) (bcond "ne" ".Lpl_a64_eb_fail") (movz 0 0 0) (ret))))))
          (ok-ir (xa-lrt-a64-eb-stubs-loop (xa-lrt-eb-ok-names) pfx '((movz 0 0 0) (ret)) nil))
-         (fail-ir (xa-lrt-a64-eb-stubs-loop (xa-lrt-eb-fail-names) pfx '((lbl ".Lpl_a64_eb_fail") (movn 0 0 0) (ret)) nil)))
+         (fail-ir (xa-lrt-a64-eb-stubs-loop (xa-lrt-eb-fail-names) pfx '((lbl ".Lpl_a64_eb_fail") (movz 0 0 0) (sub-i 0 0 1) (ret)) nil)))
     (xa-append-fast reg-init (xa-append-fast ok-ir fail-ir))))
 
 ;; Emit AArch64 unbounded POSIX TLS per-thread overflow error helpers (`pthread_key_create(&k, rt_pl_tls_dtor)`),
@@ -1654,7 +1654,7 @@
       xa-dwarf-obj-add-eh-only)))
 
 ;; Emit AArch64 shared runtime object `alien_rt.o` for `--emit-lib-rt` (ELF64 Android/Linux or Apple Mach-O64).
-(def- xa-lrt-emit-lib-rt-a64 (td minos sdk rt-from-paths) (!io !fs-ro !try)
+(def- xa-lrt-emit-lib-rt-a64 (td minos sdk rt-from-paths o2-mode) (!io !fs-ro !try)
   (let* ((apple-p (xa-tgt-apple-p td)) (ra-tgt (xa-air-ra-target-a64)) (bclo-tbl (xa-air-rt-bclo-table))
          (otel-p (xa-cli-otel-p)) (otel-sym (xa-lrt-otel-abi-sym otel-p)) (drop-otel (xa-lrt-otel-abi-sym (not otel-p)))
          (has-from (pairp rt-from-paths)) (req-syms (if has-from (xa-lrt-scan-undef-rt-syms rt-from-paths td (map) nil) nil))
@@ -1689,8 +1689,9 @@
          (pthr-ir (if (or apple-p (and has-from (not (xa-sb-has-p "rt_thr_pthread_start" pre-refs))))
                     nil (xa-be-a64-emit-pthread-start-tramp)))
          (stub-refs (xa-obj-a64-collect-ref-lbls pthr-ir (xa-obj-a64-collect-ref-lbls tramp-base pre-refs)))
-         (cstubs (xa-obj-a64-compact-stubs-live-m obj-alts rt-names-m stub-refs (map) nil)) (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir (xa-append-fast tramp-base cstubs) pthr-ir (xa-obj-flatten-irs-rev rt-irs nil)) nil))
+         (cstubs (xa-obj-a64-compact-stubs-live-m obj-alts rt-names-m stub-refs (map) nil))
+         (epi-res (xa-obj-a64-epi-dispatch nil (xa-cmod-upd cmod0 :o2 (if (or (eq o2-mode t) (eq o2-mode 'size)) o2-mode nil)) t nil rt-irs nil nil)) (code-all (xa-obj-flatten-irs-rev
+                     (list entry-ir (xa-append-fast tramp-base cstubs) pthr-ir (xa-obj-flatten-irs-rev (nth 0 epi-res) nil) (nth 2 epi-res)) nil))
          (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil td1 minos) (xa-be-a64-rt-data-pal apple-p)))
          (rt-raw (if has-from (xa-obj-a64-shake-rt-data-loop rt-raw0 stub-refs nil nil nil nil) rt-raw0))
          (rt-split (xa-rt-bss-split rt-raw 'lbl 'zeros)) (udata (xa-be-a64-x86data-to-a64-loop
@@ -1788,7 +1789,7 @@
 ;; Dispatch `--emit-lib-rt` by target ISA and write `out-obj-path` safely.
 ;; Requires a trusted, stable output directory: Stage-0 lacks directory-FD `openat`/`O_DIRECTORY`/`renameat` syscalls, so
 ;; the pre- and post-scan alias and symlink checks guard against accidental aliasing but not concurrent directory swaps.
-(def xa-lrt-emit-lib-rt-cli (td out-obj-path minos sdk rt-from-paths) (!io !fs !exec !try)
+(def xa-lrt-emit-lib-rt-cli (td out-obj-path minos sdk rt-from-paths o2-mode) (!io !fs !exec !try)
   (let* ((isa (xa-tgt-isa td)) (_chk (if (or (xa-tgt-wasm-p td) (xa-tgt-coff-p td)
                        (and (xa-tgt-apple-p td) (not (equal isa "aarch64"))))
                  (error (cat "Target error: --emit-lib-rt is not supported on target " (xa-tgt-name td))) t))
@@ -1797,7 +1798,7 @@
          (_al (xa-lrt-check-out-not-rt-from out-obj-path out-st rt-from-paths))
          (_safe (xa-obj-check-out-path-safe out-obj-path "--out-obj")) (td (xa-tgt-with-shared-rt td)) (bytes (cond
                   ((equal isa "x86-64") (xa-lrt-emit-lib-rt-x64 td rt-from-paths))
-                  ((equal isa "aarch64") (xa-lrt-emit-lib-rt-a64 td minos sdk rt-from-paths))
+                  ((equal isa "aarch64") (xa-lrt-emit-lib-rt-a64 td minos sdk rt-from-paths o2-mode))
                   (t (error (cat "Target error: --emit-lib-rt unsupported ISA: " (str isa))))))
          (out-r2 (xa-try (lambda () (sys-stat out-obj-path))))
          (out-st2 (if (and (eq (at out-r2 0) 'ok) (pairp (at out-r2 1))) (at out-r2 1) nil))

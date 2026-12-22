@@ -810,6 +810,22 @@
                   (ret n)))
               (if (== (trunc i32 (call-ext-raw "madvise" 0 a n 5)) 0) (ret n) (ret 0)))))
         (portable (tailcall "rt_pal_madvise_dontneed_inward" lo hi))))
+    ;; Rewound-nursery helper for `rt_arena_exit`: advises `[max(saved_hp, ns + 4 MiB), cur_hp)` only when at least
+    ;; 12 MiB of transient pages above the 4 MiB warm floor can be reclaimed (zero syscall on small/tight arena loops).
+    (routine "rt_pal_trim_nursery_rewound" ((tc i64) (saved_hp i64) (cur_hp i64)) -> (i64) (attrs noguard no-tc)
+      (impl (windows (ret 0)) (wasm32 (ret 0))
+        (portable
+          (if (or (== tc 0) (u<= cur_hp saved_hp) (u< (- cur_hp saved_hp) 12582912)) (ret 0))
+          (if (or (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
+                  (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+                  (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0))
+            (ret 0))
+          (let* ((ns i64 (load i64 (i64->ptr (+ tc 16)) 0))
+                 (ne i64 (load i64 (i64->ptr (+ tc 24)) 0))
+                 (fl i64 (+ ns 4194304))
+                 (lo i64 (if (and (u>= fl ns) (u> fl saved_hp)) fl saved_hp)))
+            (if (or (== ns 0) (u< saved_hp ns) (u> cur_hp ne) (u>= lo cur_hp) (u< (- cur_hp lo) 12582912)) (ret 0))
+            (tailcall "rt_pal_madvise_dontneed_inward" lo cur_hp)))))
     ;; Apple XNU fail-closed paired `MADV_FREE_REUSE (8)` for `TC+slot_off`: clears slot ONLY after `madvise` returns 0.
     (routine "rt_pal_darwin_reuse_slot" ((tc i64) (slot_off i64) (base i64) (end i64)) -> (i64)
       (attrs noguard no-tc)
@@ -859,23 +875,86 @@
 ;; Core page-trim, major-GC, and pre-GC planner routines for `--lib` attached-thread trimming.
 (def- xa-air-rt-pal-lib-trim-core-routines ()
   '(
-    ;; Trim unallocated `--lib` TC pages past `old_floor` in old-gen & `nur_floor` in active nursery plus all of
-    ;; inactive `old-alt`, and drain idle cached large leaf slabs from `rt_slab_pool` on Linux/Android.
+    ;; Trim unallocated TC pages past `old_floor` in old-gen & `nur_floor` in active nursery plus inactive
+    ;; `old-alt` (bounded by `TC+73952` dirty high-water on ring regions, using unpaired advice on Darwin prefix trims),
+    ;; also trimming any dirty ring tail `(oe, ohi]` when `TC+73944 > oe`, and drain `rt_slab_pool` on Linux/Android.
     (parse-s "rt_lib_trim_tc_unused" ((tc i64) (hp i64) (old_floor i64) (nur_floor i64)) (i64) (attrs noguard no-tc)
       "(routine \"rt_lib_trim_tc_unused\" ((tc i64) (hp i64) (old_floor i64) (nur_floor i64)) -> (i64)
-      (attrs noguard no-tc) (if (== tc 0) (ret 0)) (let ((tot i64 0) (as0 i64 (load i64 (i64->ptr (+ tc 64)) 0))
+      (attrs noguard no-tc) (impl (windows (ret 0)) (wasm32 (ret 0)) (portable (if (== tc 0) (ret 0))
+      (let ((tot i64 0) (as0 i64 (load i64 (i64->ptr (+ tc 64)) 0))
       (ae i64 (load i64 (i64->ptr (+ tc 72)) 0)) (os i64 (load i64 (i64->ptr (+ tc 40)) 0))
       (oe i64 (load i64 (i64->ptr (+ tc 48)) 0)) (ob i64 (load i64 (i64->ptr (+ tc 56)) 0))
       (ns i64 (load i64 (i64->ptr (+ tc 16)) 0)) (ne i64 (load i64 (i64->ptr (+ tc 24)) 0))
       (adep i64 (load i64 (i64->ptr (+ tc 65496)) 0))) (let ((as i64 (and as0 -2)))
-      (if (and (!= as 0) (u> ae as)) (set! tot (+ tot (call \"rt_pal_trim_region\" tc 73792 as ae))))) (if
+      (if (and (!= as 0) (u> ae as))
+        (if (!= (and as0 1) 0)
+          (let ((ahi i64 (load i64 (i64->ptr (+ tc 73952)) 0)))
+            (if (and (u> ahi as) (u<= ahi ae))
+              (let ((adv i64 (call \"rt_pal_trim_region\" tc 0 as ahi)))
+                (if (> adv 0)
+                  (progn (set! tot (+ tot adv))
+                    (if (== (and ahi 65535) 0)
+                      (let ((al i64 (and (+ as 65535) -65536)))
+                        (store i64 (i64->ptr (+ tc 73952)) 0 (if (== al as) 0 al)))))))))
+          (set! tot (+ tot (call \"rt_pal_trim_region\" tc 73792 as ae)))))) (if
       (and (!= os 0) (u>= ob os) (u<= ob oe)) (let*
-      ((ofl i64 (+ os old_floor)) (olo i64 (if (and (u>= ofl os) (u> ofl ob)) ofl ob)))
-      (if (u> oe olo) (set! tot (+ tot (call \"rt_pal_trim_region\" tc 73784 olo oe)))))) (if
+      ((ofl i64 (+ os old_floor)) (olo i64 (if (and (u>= ofl os) (u> ofl ob)) ofl ob))
+       (ohi i64 (load i64 (i64->ptr (+ tc 73944)) 0))
+       (oh i64 (if (and (!= (and as0 1) 0) (u> ohi oe) (u<= ohi (+ os (- ae (and as0 -2))))) ohi oe))
+       (olo_a i64 (and (+ olo 65535) -65536))
+       (oh_al b1 (== (and oh 65535) 0)))
+      (impl
+        (apple
+          (let ((a1 i64 0) (a2 i64 0))
+            (if (u> oe olo) (set! a1 (call \"rt_pal_trim_region\" tc 73784 olo oe)))
+            (if (u> oh oe) (let ((t0 i64 (if (u> olo oe) olo oe)))
+              (if (u> oh t0) (set! a2 (call \"rt_pal_trim_region\" tc 0 t0 oh)))))
+            (set! tot (+ tot (+ a1 a2)))
+            (if (and (u> ohi olo_a) (u<= ohi oh) oh_al)
+              (if (u> oh oe)
+                (if (> a2 0)
+                  (let ((nhi i64 (if (or (u>= olo oe) (and (> a1 0) (== (and oe 65535) 0))) olo_a (and (+ oe 65535) -65536))))
+                    (if (u< nhi ohi) (store i64 (i64->ptr (+ tc 73944)) 0 nhi))))
+                (if (> a1 0) (store i64 (i64->ptr (+ tc 73944)) 0 olo_a))))))
+        (portable
+          (if (u> oh olo)
+            (let ((adv i64 (call \"rt_pal_trim_region\" tc 73784 olo oh)))
+              (set! tot (+ tot adv))
+              (if (and (> adv 0) oh_al (u> ohi olo_a) (u<= ohi oh))
+                (store i64 (i64->ptr (+ tc 73944)) 0 olo_a)))))))) (if
       (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (let* ((nfl i64 (+ ns nur_floor))
       (nlo i64 (if (and (u>= nfl ns) (u> nfl hp)) nfl hp)) (nslot i64 (if (== adep 0) 73776 0)))
       (if (u> ne nlo) (set! tot (+ tot (call \"rt_pal_trim_region\" tc nslot nlo ne))))))
-      (let ((_dr i64 (call \"rt_w1s_slab_pool_op\" 2 0 0))) (ret tot))))")
+      (let ((_dr i64 (call \"rt_w1s_slab_pool_op\" 2 0 0))) (ret tot))))))")
+
+    ;; 0-arg side-effecting `(gc-trim!)` builtin (`--caps none`): outside sandbox mode 2 and ACR actors, triggers a
+    ;; major GC when `arena-depth == 0`, trims unused nursery/old-gen/old-alt pages past a 256 KiB warm floor, drains
+    ;; `rt_slab_pool`, and always returns deterministic fixnum 0 for `--gc-size` and cross-target/eval value parity.
+    (routine "rt_b_gc_trim" () -> (val) (attrs noguard)
+      (impl (windows (ret (fix-word 0))) (wasm32 (ret (fix-word 0)))
+        (portable
+          (let ((tc i64 (tc-load base)))
+            (if (or (== (tc-load sandbox) 2)
+                    (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+                    (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0)
+                    (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
+              (ret (fix-word 0)))
+            (let ((adep i64 (tc-load arena-depth)))
+              (if (== adep 0)
+                (if (or (!= (tc-load nursery-start) 0) (!= (tc-load old-start) 0)
+                        (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0))
+                  (progn
+                    (tc-store is-major 1)
+                    (call-void "rt_gc_entry")
+                    (let* ((l1 i64 (tc-load gc-bytes-live))
+                           (l2 i64 (load i64 (i64->ptr (+ tc 69992)) 0))
+                           (m48 i64 281474976710655))
+                      (store i64 (i64->ptr (+ tc 73800)) 0 (if (u> l1 (- m48 l2)) m48 (+ l1 l2)))))))
+              (let ((_tot i64 (call "rt_lib_trim_tc_unused" tc (hp-get) 262144 262144)))
+                (impl (apple (if (== adep 0)
+                               (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0)))
+                                 (if (and (!= rlo 0) (u>= rlo (hp-get)) (u< rlo (hl-get))) (hl-set rlo))))))
+                (ret (fix-word 0))))))))
 
     ;; Major-GC helper invoked on an idle `--lib` TC from `rt_lib_run_trim_gc_on_tc`: runs one major GC and
     ;; refreshes the 48-bit idle-live baseline in `TC[73800]` (clearing backoff and root-dirty bits 48..63).

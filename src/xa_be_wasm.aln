@@ -488,6 +488,8 @@
         (let ((sec i64 (sdiv ns 1000000000)))
           (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec)) (ret (fix-word (shl sec 3))))
           (ret (fix-word -8)))))
+    ;; 0-arg side-effecting `(gc-trim!)` builtin is a deterministic no-op returning 0 on Wasm32.
+    (routine "rt_b_gc_trim" () -> (val) (attrs noguard) (ret (fix-word 0)))
     ;; Native backtraces walk return addresses; wasm frames carry none, so print nothing.
     (routine "rt_print_backtrace" () -> (i64) (attrs noguard) (ret 0))
     ;; Write decorative trailing newline for fatal errors via virtual fd -3 (never recorded in lasterr, hidden inside xa-try).
