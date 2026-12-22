@@ -16,6 +16,9 @@ option(ALIEN_TOUCH_WAVE3_SHELL "Exclude mutable AOT vtable registry in Wave 3 sh
 option(ALIEN_TOUCH_AOT_ONLY "Exclude bytecode loading and mutable AOT registry" OFF)
 set(ALIEN_TOUCH_AOT_SRC "" CACHE FILEPATH "Optional generated AOT C11 source file")
 set(ALIEN_TOUCH_JNI_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_jni_leaf_s.o")
+set(ALIEN_TOUCH_SDK_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_sdk_leaf_s.o")
+set(ALIEN_TOUCH_SDK_LEAF_HDR "" CACHE FILEPATH "Optional prebuilt am_sdk_leaf_s.h (auto-resolved beside SDK .o)")
+set(ALIEN_TOUCH_SDK_JNI_C "" CACHE FILEPATH "Optional pre-generated am_sdk_jni.c")
 set(ALIEN_TOUCH_CORE_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_leaf_s.o")
 set(ALIEN_TOUCH_CORE_AOT_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_aot_leaf_s.o")
 set(ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_reload_leaf_s.o (dev only)")
@@ -23,6 +26,7 @@ set(ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_cor
 set(AM_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 set(ALIEN_REPO_ROOT "${AM_ROOT}/../..")
 set(ALIEN_COMPILER "${ALIEN_REPO_ROOT}/build/alien" CACHE FILEPATH "Path to Alien compiler binary")
+set(ALIEN_RUNNER "${ALIEN_REPO_ROOT}/build/alien-run" CACHE FILEPATH "Path to Alien script runner binary")
 
 set(AM_NEED_RELOAD OFF)
 if(NOT ALIEN_TOUCH_RELEASE AND NOT ALIEN_TOUCH_AOT_ONLY)
@@ -32,7 +36,8 @@ endif()
 set(AM_LEAF_OBJS "")
 set(AM_LEAF_TGTS "")
 set(AM_NEED_BUILD OFF)
-if("${ALIEN_TOUCH_JNI_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_CORE_LEAF_OBJ}" STREQUAL "" OR
+if("${ALIEN_TOUCH_JNI_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_SDK_LEAF_OBJ}" STREQUAL "" OR
+   "${ALIEN_TOUCH_CORE_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" STREQUAL "" OR (AM_NEED_RELOAD AND "${ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ}" STREQUAL ""))
     set(AM_NEED_BUILD ON)
 endif()
@@ -69,22 +74,84 @@ function(am_configure_leaf prebuilt stem)
     if(NOT "${prebuilt}" STREQUAL "")
         set(AM_LEAF_OBJS ${AM_LEAF_OBJS} "${prebuilt}" PARENT_SCOPE)
     else()
-        set(_src "${ALIEN_REPO_ROOT}/lib/touch/${stem}.aln")
-        set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
-        add_custom_command(
-            OUTPUT "${_obj}"
-            COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
-                    ${AM_JNI_LEAF_EXTRA_FLAGS} --file "${_src}" --out-obj "${_obj}"
-            DEPENDS "${_src}" "${ALIEN_COMPILER}"
-            COMMENT "Compiling Typed Alien-S ${stem} (${AM_JNI_LEAF_TARGET})"
-            VERBATIM
-        )
-        add_custom_target(${stem}_obj DEPENDS "${_obj}")
+        if("${stem}" STREQUAL "am_sdk_leaf_s")
+            set(_src "${CMAKE_CURRENT_LIST_DIR}/${stem}.aln")
+            set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
+            set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/${stem}.h")
+            add_custom_command(
+                OUTPUT "${_obj}" "${_hdr}"
+                COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
+                        ${AM_JNI_LEAF_EXTRA_FLAGS} --emit-header "${_hdr}" --file "${_src}" --out-obj "${_obj}"
+                DEPENDS "${_src}" "${ALIEN_COMPILER}"
+                COMMENT "Compiling Typed Alien-S ${stem} (${AM_JNI_LEAF_TARGET})"
+                VERBATIM
+            )
+            add_custom_target(${stem}_obj DEPENDS "${_obj}" "${_hdr}")
+        else()
+            set(_src "${ALIEN_REPO_ROOT}/lib/touch/${stem}.aln")
+            set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
+            add_custom_command(
+                OUTPUT "${_obj}"
+                COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
+                        ${AM_JNI_LEAF_EXTRA_FLAGS} --file "${_src}" --out-obj "${_obj}"
+                DEPENDS "${_src}" "${ALIEN_COMPILER}"
+                COMMENT "Compiling Typed Alien-S ${stem} (${AM_JNI_LEAF_TARGET})"
+                VERBATIM
+            )
+            add_custom_target(${stem}_obj DEPENDS "${_obj}")
+        endif()
         set(AM_LEAF_OBJS ${AM_LEAF_OBJS} "${_obj}" PARENT_SCOPE)
         set(AM_LEAF_TGTS ${AM_LEAF_TGTS} ${stem}_obj PARENT_SCOPE)
     endif()
 endfunction()
+if(NOT "${ALIEN_TOUCH_SDK_LEAF_OBJ}" STREQUAL "")
+    set(_sdk_hdr "${ALIEN_TOUCH_SDK_LEAF_HDR}")
+    if("${_sdk_hdr}" STREQUAL "")
+        get_filename_component(_sdk_obj_dir "${ALIEN_TOUCH_SDK_LEAF_OBJ}" DIRECTORY)
+        set(_sdk_hdr "${_sdk_obj_dir}/am_sdk_leaf_s.h")
+    endif()
+    if(NOT EXISTS "${_sdk_hdr}")
+        message(FATAL_ERROR
+            "Prebuilt ALIEN_TOUCH_SDK_LEAF_OBJ requires matching am_sdk_leaf_s.h; "
+            "place it beside '${ALIEN_TOUCH_SDK_LEAF_OBJ}' or pass -DALIEN_TOUCH_SDK_LEAF_HDR=<path>.")
+    endif()
+    set(_sdk_staged_hdr "${CMAKE_CURRENT_BINARY_DIR}/am_sdk_leaf_s.h")
+    get_filename_component(_sdk_hdr_real "${_sdk_hdr}" REALPATH)
+    get_filename_component(_sdk_dst_real "${_sdk_staged_hdr}" REALPATH)
+    if(NOT "${_sdk_hdr_real}" STREQUAL "${_sdk_dst_real}")
+        add_custom_command(
+            OUTPUT "${_sdk_staged_hdr}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_sdk_hdr}" "${_sdk_staged_hdr}"
+            DEPENDS "${_sdk_hdr}"
+            COMMENT "Staging prebuilt am_sdk_leaf_s.h"
+            VERBATIM
+        )
+        add_custom_target(am_sdk_leaf_s_hdr DEPENDS "${_sdk_staged_hdr}")
+        list(APPEND AM_LEAF_TGTS am_sdk_leaf_s_hdr)
+    endif()
+endif()
+if(NOT "${ALIEN_TOUCH_SDK_JNI_C}" STREQUAL "")
+    if(NOT EXISTS "${ALIEN_TOUCH_SDK_JNI_C}")
+        message(FATAL_ERROR "ALIEN_TOUCH_SDK_JNI_C not found at '${ALIEN_TOUCH_SDK_JNI_C}'.")
+    endif()
+    set(AM_SDK_JNI_C "${ALIEN_TOUCH_SDK_JNI_C}")
+else()
+    if(NOT EXISTS "${ALIEN_RUNNER}")
+        message(FATAL_ERROR
+            "ALIEN_RUNNER not found at '${ALIEN_RUNNER}'; build Alien ('make') or pass -DALIEN_TOUCH_SDK_JNI_C=<path>.")
+    endif()
+    set(AM_SDK_JNI_C "${CMAKE_CURRENT_BINARY_DIR}/am_sdk_jni.c")
+    add_custom_command(
+        OUTPUT "${AM_SDK_JNI_C}"
+        COMMAND "${ALIEN_RUNNER}" --lib-dir "${ALIEN_REPO_ROOT}/lib"
+                "${CMAKE_CURRENT_LIST_DIR}/gen_sdk_jni.aln" "${AM_SDK_JNI_C}"
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/gen_sdk_jni.aln" "${ALIEN_RUNNER}"
+        COMMENT "Generating C11 JNI shim am_sdk_jni.c"
+        VERBATIM
+    )
+endif()
 am_configure_leaf("${ALIEN_TOUCH_JNI_LEAF_OBJ}" am_jni_leaf_s)
+am_configure_leaf("${ALIEN_TOUCH_SDK_LEAF_OBJ}" am_sdk_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_CORE_LEAF_OBJ}" am_core_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" am_core_aot_leaf_s)
 if(AM_NEED_RELOAD)
@@ -93,6 +160,7 @@ endif()
 
 set(AM_SOURCES
     "${AM_ROOT}/android/am_jni_bridge.c"
+    "${AM_SDK_JNI_C}"
     "${AM_ROOT}/core/am_ambp_stream.c"
     "${AM_ROOT}/core/am_layout_v2.c"
     "${AM_ROOT}/core/am_anim.c"
@@ -119,6 +187,7 @@ endforeach()
 
 target_include_directories(alien_touch_jni PRIVATE
     "${AM_ROOT}/core"
+    "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
 if(ALIEN_TOUCH_RELEASE)

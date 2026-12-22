@@ -31,9 +31,17 @@ import com.alien.touch.sdk.AndroidViewTypes.PooledTextView;
 import com.alien.touch.sdk.AndroidViewTypes.RoundRectOutlineProvider;
 import com.alien.touch.sdk.AndroidViewTypes.TextFieldState;
 
+import java.util.IdentityHashMap;
+
 /**
  * Package-private Material 3 chrome styling, background/clip, compositor transform
  * animation, accessibility, and Wave 3 gesture wiring for AndroidViewBackend.
+ *
+ * Pure Material 3 token tables, ownership rules, background/clip state planning,
+ * transform coalescing, and spring/ease curves run in Typed Alien-S (`am_sdk_leaf_s.aln`)
+ * for all 11 supported roles: chrome:root, chrome:nav, chrome:tabbar, chrome:tab_active,
+ * chrome:card, chrome:chip, chrome:chip_active, chrome:action_btn, chrome:fab,
+ * chrome:glass_pill, and chrome:heart_burst.
  */
 final class AndroidViewChromeStyle {
 
@@ -52,21 +60,15 @@ final class AndroidViewChromeStyle {
         AlienViewBackend.RefreshListener refreshListener();
     }
 
-    private static NodeRecord findRecordByView(AmProtocol.LongObjMap<NodeRecord> nodes, View target) {
-        if (nodes == null || target == null) return null;
-        int cap = nodes.capacity();
-        for (int i = 0; i < cap; i++) {
-            if (!nodes.isSlotOccupied(i)) continue;
-            NodeRecord cand = nodes.valueAt(i);
-            if (cand != null && cand.view == target) {
-                return cand;
-            }
+    private static NodeRecord findRecordByView(IdentityHashMap<View, NodeRecord> viewIndex, View target) {
+        if (viewIndex == null || target == null) {
+            return null;
         }
-        return null;
+        return viewIndex.get(target);
     }
 
     private static void tintM3View(View c, int color, ColorStateList tintList,
-                                   AmProtocol.LongObjMap<NodeRecord> nodes) {
+                                   IdentityHashMap<View, NodeRecord> viewIndex) {
         if (c instanceof PooledTextView) {
             ((PooledTextView) c).applyColor(color);
         } else if (c instanceof PooledButton) {
@@ -74,11 +76,12 @@ final class AndroidViewChromeStyle {
         } else if (c instanceof TextView) {
             TextView tv = (TextView) c;
             ColorStateList cur = tv.getTextColors();
+            /* Replace stateful ColorStateLists too so enabled/pressed states cannot override the M3 tint. */
             if (cur == null || cur.isStateful() || cur.getDefaultColor() != color) {
                 tv.setTextColor(color);
             }
         } else if (c instanceof ImageView) {
-            NodeRecord childRec = findRecordByView(nodes, c);
+            NodeRecord childRec = findRecordByView(viewIndex, c);
             if (childRec == null || childRec.isIcon) {
                 ImageView iv = (ImageView) c;
                 if (iv.getColorFilter() != null) {
@@ -95,20 +98,48 @@ final class AndroidViewChromeStyle {
         }
     }
 
+    private static IdentityHashMap<View, NodeRecord> indexNodesByView(AmProtocol.LongObjMap<NodeRecord> nodes) {
+        IdentityHashMap<View, NodeRecord> index = new IdentityHashMap<View, NodeRecord>();
+        if (nodes == null) {
+            return index;
+        }
+        int cap = nodes.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) {
+                continue;
+            }
+            NodeRecord rec = nodes.valueAt(i);
+            if (rec != null && rec.view != null) {
+                index.put(rec.view, rec);
+            }
+        }
+        return index;
+    }
+
     static void tintM3Children(View v, int color, ColorStateList tintList,
                                AmProtocol.LongObjMap<NodeRecord> nodes) {
+        tintM3Children(v, color, tintList, indexNodesByView(nodes), null);
+    }
+
+    static void tintM3Children(View v, int color, ColorStateList tintList,
+                               IdentityHashMap<View, NodeRecord> viewIndex) {
+        tintM3Children(v, color, tintList, viewIndex, null);
+    }
+
+    static void tintM3Children(View v, int color, ColorStateList tintList,
+                               IdentityHashMap<View, NodeRecord> viewIndex,
+                               IdentityHashMap<View, Boolean> visited) {
+        if (v == null || (visited != null && visited.put(v, Boolean.TRUE) != null)) {
+            return;
+        }
         if (v instanceof TextView || v instanceof ImageView) {
-            tintM3View(v, color, tintList, nodes);
+            tintM3View(v, color, tintList, viewIndex);
             return;
         }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                View c = vg.getChildAt(i);
-                tintM3View(c, color, tintList, nodes);
-                if (c instanceof ViewGroup) {
-                    tintM3Children(c, color, tintList, nodes);
-                }
+            for (int i = 0, n = vg.getChildCount(); i < n; i++) {
+                tintM3Children(vg.getChildAt(i), color, tintList, viewIndex, visited);
             }
         }
     }
@@ -144,8 +175,12 @@ final class AndroidViewChromeStyle {
     }
 
     static void clearM3ChildTints(View v, AmProtocol.LongObjMap<NodeRecord> nodes) {
+        clearM3ChildTints(v, indexNodesByView(nodes));
+    }
+
+    static void clearM3ChildTints(View v, IdentityHashMap<View, NodeRecord> viewIndex) {
         if (v instanceof TextView || v instanceof ImageView) {
-            restoreM3ViewColor(v, findRecordByView(nodes, v));
+            restoreM3ViewColor(v, findRecordByView(viewIndex, v));
             return;
         }
         if (!(v instanceof ViewGroup)) {
@@ -156,161 +191,70 @@ final class AndroidViewChromeStyle {
         ViewGroup vg = (ViewGroup) v;
         for (int i = 0; i < vg.getChildCount(); i++) {
             View c = vg.getChildAt(i);
-            NodeRecord childRec = findRecordByView(nodes, c);
+            NodeRecord childRec = findRecordByView(viewIndex, c);
             if (childRec != null && AndroidViewTypes.isTintedChromeRole(childRec.chromeRole)) {
                 continue;
             }
             restoreM3ViewColor(c, childRec);
             if (c instanceof ViewGroup) {
-                clearM3ChildTints(c, nodes);
+                clearM3ChildTints(c, viewIndex);
             }
         }
     }
 
     static boolean chromeOwnsElevation(String role) {
-        return "chrome:nav".equals(role)
-            || "chrome:tabbar".equals(role)
-            || "chrome:fab".equals(role)
-            || "chrome:card".equals(role)
-            || "chrome:glass_pill".equals(role)
-            || "chrome:heart_burst".equals(role);
-    }
-
-    static void restoreAppChromeProps(NodeRecord rec, String oldRole) {
-        rec.hasBgColor = rec.appHasBgColor;
-        rec.bgColor = rec.appBgColor;
-        rec.hasRadius = rec.appHasRadius;
-        rec.radiusPx = rec.appRadiusPx;
-        rec.hasBorderWidth = rec.appHasBorderWidth;
-        rec.borderWidthPx = rec.appBorderWidthPx;
-        rec.hasBorderColor = rec.appHasBorderColor;
-        rec.borderColor = rec.appBorderColor;
-        if (chromeOwnsElevation(oldRole)) {
-            View v = rec.view;
-            if (rec.hasAppZIndex) {
-                v.setElevation(v instanceof PooledButton ? ((PooledButton) v).defaultElevation : 0f);
-                v.setZ((float) rec.appZIndex);
-                updateZDirty(rec);
-            } else {
-                setChromeElevation(rec, v instanceof PooledButton ? ((PooledButton) v).defaultElevation : 0f);
-            }
-        }
+        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 8) != 0;
     }
 
     static boolean chromeOwnsRadius(String role) {
-        return "chrome:tab_active".equals(role)
-            || "chrome:chip".equals(role)
-            || "chrome:chip_active".equals(role)
-            || "chrome:fab".equals(role)
-            || "chrome:card".equals(role);
+        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 2) != 0;
     }
 
     static boolean chromeOwnsBorder(String role) {
-        return "chrome:chip".equals(role)
-            || "chrome:chip_active".equals(role)
-            || "chrome:card".equals(role)
-            || "chrome:glass_pill".equals(role);
+        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 4) != 0;
     }
 
-    /** Apply M3 chrome role styling; returns true when background/clip props changed and need flushing. */
+    static void restoreAppChromeProps(NodeRecord rec, String oldRole) {
+        int oldId = TextMeasureCache.chromeRoleId(oldRole);
+        long[] out = new long[3];
+        int act = TextMeasureCache.chromeApply(rec.state, -1, oldId, 0, 0, 0, 0, out);
+        if ((act & 16) != 0) {
+            View v = rec.view;
+            float defElev = (v instanceof PooledButton) ? ((PooledButton) v).defaultElevation : 0f;
+            if (rec.hasFlag(TextMeasureCache.NF_HAS_APP_Z)) {
+                v.setElevation(defElev);
+                v.setZ((float) rec.state[TextMeasureCache.NS_APP_Z]);
+                updateZDirty(rec);
+            } else {
+                setChromeElevation(rec, defElev);
+            }
+        }
+    }
+
+    /** Apply M3 chrome role styling via Typed Alien-S; returns true when background/clip needs flushing. */
     static boolean applyChromeRole(NodeRecord rec, String role, boolean isDarkSurface,
                                    float density, ThemeSyncCallback themeSync,
-                                   AmProtocol.LongObjMap<NodeRecord> nodes) {
+                                   IdentityHashMap<View, NodeRecord> viewIndex) {
         rec.chromeRole = role;
-        View v = rec.view;
-        if ("chrome:root".equals(role)) {
-            if (rec.hasBgColor) {
-                boolean dark = AndroidViewTypes.argbIsDark(rec.bgColor);
-                themeSync.onRootTheme(dark);
-                /* Native Material 3 Surface canvas (#FEF7FF light / #141218 dark). */
-                rec.bgColor = dark ? 0xFF141218 : 0xFFFEF7FF;
-                return true;
-            }
-            return false;
-        } else if ("chrome:nav".equals(role)) {
-            /* Material 3 TopAppBar tonal surface */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF141218 : 0xFFFEF7FF;
-            setChromeElevation(rec, 0f);
-            return true;
-        } else if ("chrome:tabbar".equals(role)) {
-            /* Material 3 NavigationBar SurfaceContainer */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF211F26 : 0xFFF3EDF7;
-            setChromeElevation(rec, 3f * density);
-            return true;
-        } else if ("chrome:tab_active".equals(role)) {
-            /* Material 3 Active Indicator Stadium Pill (64x32dp lavender container) */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF4A4458 : 0xFFE8DEF8;
-            rec.hasRadius = true;
-            rec.radiusPx = 16f * density;
-            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
-                isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT, nodes);
-            return true;
-        } else if ("chrome:chip".equals(role)) {
-            /* Material 3 Outlined FilterChip (8dp M3 corners, 1dp outline) */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF141218 : 0xFFFEF7FF;
-            rec.hasRadius = true;
-            rec.radiusPx = 8f * density;
-            rec.hasBorderWidth = true;
-            rec.borderWidthPx = Math.max(1, (int) Math.round(1.0 * density));
-            rec.hasBorderColor = true;
-            rec.borderColor = isDarkSurface ? 0xFF938F99 : 0xFF79747E;
-            return true;
-        } else if ("chrome:chip_active".equals(role)) {
-            /* Material 3 Selected FilterChip (Secondary Container tonal fill, 8dp corners) */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF4A4458 : 0xFFE8DEF8;
-            rec.hasRadius = true;
-            rec.radiusPx = 8f * density;
-            rec.hasBorderWidth = false;
-            rec.borderWidthPx = 0;
-            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
-                isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT, nodes);
-            return true;
-        } else if ("chrome:action_btn".equals(role)) {
-            /* Material 3 Tonal IconButton */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF332D41 : 0xFFE8DEF8;
-            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
-                isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT, nodes);
-            return true;
-        } else if ("chrome:fab".equals(role)) {
-            /* Material 3 Primary Container Floating Action Button (16dp squircle) */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF4F378B : 0xFFEADDFF;
-            rec.hasRadius = true;
-            rec.radiusPx = 16f * density;
-            setChromeElevation(rec, 6f * density);
-            return true;
-        } else if ("chrome:card".equals(role)) {
-            /* Material 3 Elevated / Outlined Card (SurfaceContainerLow + 16dp corners) */
-            rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF211F26 : 0xFFF7F2FA;
-            rec.hasRadius = true;
-            rec.radiusPx = 16f * density;
-            rec.hasBorderWidth = true;
-            rec.borderWidthPx = Math.max(1, (int) Math.round(0.75 * density));
-            rec.hasBorderColor = true;
-            rec.borderColor = isDarkSurface ? 0xFF49454F : 0xFFCAC4D0;
-            setChromeElevation(rec, 1.5f * density);
-            return true;
-        } else if ("chrome:glass_pill".equals(role)) {
-            rec.hasBgColor = true;
-            rec.bgColor = 0xD91D1B20;
-            rec.hasBorderWidth = true;
-            rec.borderWidthPx = Math.max(1, (int) Math.round(0.75 * density));
-            rec.hasBorderColor = true;
-            rec.borderColor = 0x40FFFFFF;
-            setChromeElevation(rec, 4f * density);
-            return true;
-        } else if ("chrome:heart_burst".equals(role)) {
-            setChromeElevation(rec, 8f * density);
-            return false;
+        int roleId = TextMeasureCache.chromeRoleId(role);
+        int rad8 = Float.floatToRawIntBits(8f * density);
+        int rad16 = Float.floatToRawIntBits(16f * density);
+        int bw1 = Math.max(1, (int) Math.round(1.0 * density));
+        int bw075 = Math.max(1, (int) Math.round(0.75 * density));
+        long[] out = new long[3];
+        int act = TextMeasureCache.chromeApply(
+            rec.state, roleId, isDarkSurface ? 1 : 0, rad8, rad16, bw1, bw075, out);
+        if ((act & 2) != 0) {
+            themeSync.onRootTheme(out[2] != 0L);
         }
-        return false;
+        if ((act & 4) != 0) {
+            tintM3Children(rec.view, (int) out[1],
+                out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT, viewIndex);
+        }
+        if ((act & 8) != 0) {
+            setChromeElevation(rec, (out[0] * 0.25f) * density);
+        }
+        return (act & 1) != 0;
     }
 
     static void setChromeElevation(NodeRecord rec, float elevation) {
@@ -328,77 +272,65 @@ final class AndroidViewChromeStyle {
 
     static boolean usesRoundedClip(NodeRecord rec) {
         return rec.view instanceof ImageView
-            || "chrome:glass_pill".equals(rec.chromeRole)
-            || "chrome:card".equals(rec.chromeRole);
+            || (TextMeasureCache.chromeFlags(rec.chromeRoleId()) & 32) != 0;
     }
 
     static void applyRoundedClip(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
-        final float rad = (rec.hasRadius && rec.radiusPx > 0f && usesRoundedClip(rec)) ? rec.radiusPx : 0f;
-        if (rad == rec.appliedClipRadius) {
+        ViewOutlineProvider existing = rec.view.getOutlineProvider();
+        int inFlags = 1
+            | (rec.view instanceof ImageView ? 4 : 0)
+            | (existing instanceof RoundRectOutlineProvider ? 16 : 0);
+        long[] out = rec.bgClipOut;
+        int act = TextMeasureCache.bgClipPlan(rec.state, rec.dirtyFlags, inFlags, out);
+        if (act == 0) {
             return;
         }
-        if (rad > 0f) {
-            ViewOutlineProvider existing = rec.view.getOutlineProvider();
+        rec.dirtyFlags = (int) out[0];
+        float rad = Float.intBitsToFloat((int) out[1]);
+        if (act == 1) {
             if (existing instanceof RoundRectOutlineProvider) {
                 ((RoundRectOutlineProvider) existing).radius = rad;
                 rec.view.invalidateOutline();
             } else {
                 RoundRectOutlineProvider provider = (pool != null)
-                    ? pool.obtainOutlineProvider(rad)
-                    : new RoundRectOutlineProvider(rad);
+                    ? pool.obtainOutlineProvider(rad) : new RoundRectOutlineProvider(rad);
                 rec.view.setOutlineProvider(provider);
             }
             rec.view.setClipToOutline(true);
-            rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
-            rec.appliedClipRadius = rad;
         } else {
-            ViewOutlineProvider existing = rec.view.getOutlineProvider();
-            if ((rec.dirtyFlags & AndroidViewTypes.DIRTY_GROUP_CLIP) != 0) {
+            if (act == 2) {
                 rec.view.setOutlineProvider(ViewOutlineProvider.BOUNDS);
                 rec.view.setClipToOutline(true);
-                rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
-            } else if (existing instanceof RoundRectOutlineProvider || rec.appliedClipRadius > 0f) {
+            } else if (act == 3) {
                 rec.view.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
                 rec.view.setClipToOutline(false);
-                rec.dirtyFlags &= ~AndroidViewTypes.DIRTY_OUTLINE;
             }
             if (pool != null && existing instanceof RoundRectOutlineProvider) {
                 pool.recycleOutlineProvider((RoundRectOutlineProvider) existing);
             }
-            rec.appliedClipRadius = 0f;
         }
     }
 
     static void applyBackground(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
-        rec.bgDirty = false;
-        final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
-        final int bw = (rec.hasBorderWidth && rec.borderWidthPx > 0) ? rec.borderWidthPx : 0;
-        if (!rec.hasBgColor && rad == 0f && bw == 0) {
-            if (rec.bgDrawable != null || rec.appliedBgMode != AndroidViewTypes.BG_MODE_NONE) {
-                GradientDrawable old = rec.bgDrawable;
-                rec.bgDrawable = null;
-                rec.appliedBgMode = AndroidViewTypes.BG_MODE_NONE;
-                rec.appliedBgColor = 0;
-                rec.appliedBgRadius = -1f;
-                rec.appliedBorderW = -1;
-                rec.appliedBorderColor = 0;
-                rec.view.setBackground(null);
-                if (old != null && pool != null) {
-                    pool.recycleBgDrawable(old);
-                }
-                rec.setDirty(AndroidViewTypes.DIRTY_BACKGROUND, rec.view instanceof PooledButton
-                    && ((PooledButton) rec.view).defaultBackground != null);
+        int inFlags = (rec.bgDrawable != null ? 2 : 0)
+            | (rec.view instanceof ImageView ? 4 : 0)
+            | ((rec.view instanceof PooledButton && ((PooledButton) rec.view).defaultBackground != null) ? 8 : 0);
+        long[] out = rec.bgClipOut;
+        int act = TextMeasureCache.bgClipPlan(rec.state, rec.dirtyFlags, inFlags, out);
+        rec.dirtyFlags = (int) out[0];
+        int bgColor = (int) out[1];
+        float rad = Float.intBitsToFloat((int) out[2]);
+        int bw = (int) out[3];
+        int bc = (int) out[4];
+        if (act == 1) {
+            GradientDrawable old = rec.bgDrawable;
+            rec.bgDrawable = null;
+            rec.view.setBackground(null);
+            if (old != null && pool != null) {
+                pool.recycleBgDrawable(old);
             }
-            applyRoundedClip(rec, pool);
-            return;
-        }
-        final int bg = rec.hasBgColor ? rec.bgColor : Color.TRANSPARENT;
-        /* Solid-rect fast path: use View.setBackgroundColor(bg) instead of allocating/binding a GradientDrawable. */
-        if (rad == 0f && bw == 0) {
-            if (rec.appliedBgMode == AndroidViewTypes.BG_MODE_SOLID && rec.appliedBgColor == bg) {
-                applyRoundedClip(rec, pool);
-                return;
-            }
+        } else if (act == 2) {
+            /* Solid background fast path (no radius or border): use setBackgroundColor instead of GradientDrawable. */
             GradientDrawable old = rec.bgDrawable;
             rec.bgDrawable = null;
             /* Never mutate a PooledButton's themed ColorDrawable defaultBackground in place. */
@@ -408,48 +340,25 @@ final class AndroidViewChromeStyle {
                     rec.view.setBackground(null);
                 }
             }
-            rec.view.setBackgroundColor(bg);
+            rec.view.setBackgroundColor(bgColor);
             if (old != null && pool != null) {
                 pool.recycleBgDrawable(old);
             }
-            rec.appliedBgMode = AndroidViewTypes.BG_MODE_SOLID;
-            rec.appliedBgColor = bg;
-            rec.appliedBgRadius = 0f;
-            rec.appliedBorderW = 0;
-            rec.appliedBorderColor = 0;
-            rec.dirtyFlags |= AndroidViewTypes.DIRTY_BACKGROUND;
-            applyRoundedClip(rec, pool);
-            return;
-        }
-        final int bc = (bw > 0) ? (rec.hasBorderColor ? rec.borderColor : Color.BLACK) : Color.TRANSPARENT;
-        GradientDrawable d = rec.bgDrawable;
-        boolean newlyBound = (d == null);
-        if (!newlyBound
-                && rec.appliedBgMode == AndroidViewTypes.BG_MODE_GRADIENT
-                && bg == rec.appliedBgColor
-                && rad == rec.appliedBgRadius
-                && bw == rec.appliedBorderW
-                && bc == rec.appliedBorderColor) {
-            applyRoundedClip(rec, pool);
-            return;
-        }
-        if (newlyBound) {
-            d = (pool != null) ? pool.obtainBgDrawable() : new GradientDrawable();
-            rec.bgDrawable = d;
-        }
-        d.setColor(bg);
-        d.setCornerRadius(rad);
-        d.setStroke(bw, bc);
-        rec.appliedBgMode = AndroidViewTypes.BG_MODE_GRADIENT;
-        rec.appliedBgColor = bg;
-        rec.appliedBgRadius = rad;
-        rec.appliedBorderW = bw;
-        rec.appliedBorderColor = bc;
-        if (newlyBound) {
-            rec.view.setBackground(d);
-            rec.dirtyFlags |= AndroidViewTypes.DIRTY_BACKGROUND;
-        } else {
-            rec.view.invalidate();
+        } else if (act == 3) {
+            GradientDrawable d = rec.bgDrawable;
+            boolean newlyBound = (d == null);
+            if (newlyBound) {
+                d = (pool != null) ? pool.obtainBgDrawable() : new GradientDrawable();
+                rec.bgDrawable = d;
+            }
+            d.setColor(bgColor);
+            d.setCornerRadius(rad);
+            d.setStroke(bw, bc);
+            if (newlyBound) {
+                rec.view.setBackground(d);
+            } else {
+                rec.view.invalidate();
+            }
         }
         applyRoundedClip(rec, pool);
     }
@@ -459,41 +368,36 @@ final class AndroidViewChromeStyle {
         if (target.equals(current)) {
             return;
         }
-        int prevLen = current.length();
-        int selStart = et.getSelectionStart();
-        int selEnd = et.getSelectionEnd();
-        boolean wasAtEnd = (selStart < 0 || selEnd < 0 || (selStart == prevLen && selEnd == prevLen));
-
+        long[] scratch = new long[TextMeasureCache.NODE_WORDS];
+        long[] out = new long[2];
+        int atEnd = TextMeasureCache.xformOp(
+            scratch, 1, current.length(), et.getSelectionStart(), et.getSelectionEnd(),
+            target.length(), 0, out);
+        final int ns = (int) out[0];
+        final int ne = (int) out[1];
+        final boolean prevSuppress = st.suppressCallback;
         st.suppressCallback = true;
         try {
             et.clearComposingText();
             et.setText(target);
-            int newLen = target.length();
-            if (wasAtEnd) {
-                et.setSelection(newLen);
+            if (atEnd != 0) {
+                et.setSelection(ns);
             } else {
-                int ns = Math.max(0, Math.min(selStart, newLen));
-                int ne = Math.max(ns, Math.min(selEnd, newLen));
                 et.setSelection(ns, ne);
             }
         } finally {
-            st.suppressCallback = false;
+            st.suppressCallback = prevSuppress;
         }
     }
 
     static void flushPendingTextPair(EditText et, TextFieldState st) {
-        if (!st.hasPendingText || !st.hasPendingRev) {
-            return;
-        }
+        if (!st.hasPendingText || !st.hasPendingRev) return;
         long incomingRev = st.pendingRev;
         String incomingText = st.pendingText;
         st.hasPendingText = false;
         st.pendingText = null;
         st.hasPendingRev = false;
-
-        if (incomingRev <= st.maxSeenRev) {
-            return; /* Reject stale (<) or echo (==) programmatic write. */
-        }
+        if (incomingRev <= st.maxSeenRev) return; /* Reject stale (<) or echo (==) programmatic write. */
         st.maxSeenRev = incomingRev;
         st.committedText = incomingText;
         applyEditTextValueSuppressed(et, st, incomingText);
@@ -511,7 +415,7 @@ final class AndroidViewChromeStyle {
             rec.transformAnimator.cancel();
             rec.transformAnimator = null;
         }
-        rec.hasAnimTarget = false;
+        rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, false);
     }
 
     /**
@@ -520,9 +424,7 @@ final class AndroidViewChromeStyle {
      * recycling always stops it cleanly without touching View.animate() (shared with opacity).
      */
     static void startFeedbackScale(final NodeRecord rec, final float fromScale, long durationMs) {
-        if (rec == null || rec.view == null || !ValueAnimator.areAnimatorsEnabled()) {
-            return;
-        }
+        if (rec == null || rec.view == null || !ValueAnimator.areAnimatorsEnabled()) return;
         cancelTransformAnimation(rec);
         final View targetView = rec.view;
         final long expectedInc = rec.incarnation;
@@ -550,15 +452,14 @@ final class AndroidViewChromeStyle {
                 if (rec.transformAnimator == va) {
                     rec.transformAnimator = null;
                     if (rec.incarnation == expectedInc && rec.view == targetView) {
-                        rec.setDirty(AndroidViewTypes.DIRTY_SCALE, rec.scaleQ8 != 256);
+                        rec.setDirty(AndroidViewTypes.DIRTY_SCALE,
+                            rec.state[TextMeasureCache.NS_SCALE_Q8] != 256L);
                     }
                 }
             }
             @Override
             public void onAnimationCancel(Animator animation) {
-                if (rec.transformAnimator == va) {
-                    rec.transformAnimator = null;
-                }
+                if (rec.transformAnimator == va) rec.transformAnimator = null;
             }
         });
         rec.transformAnimator = va;
@@ -590,75 +491,56 @@ final class AndroidViewChromeStyle {
 
     static void applyCompositorTransform(final NodeRecord rec, float density) {
         final View v = rec.view;
-        final float targetTx = (rec.translateXQ4 / 16.0f) * density;
-        final float targetTy = (rec.translateYQ4 / 16.0f) * density;
-        final float targetRot = rec.rotateQ4 / 16.0f;
-        final float targetScale = rec.scaleQ8 / 256.0f;
-        /* Lazy-pivot materialization: when a non-identity rotate or scale activates
-         * after setFrame already ran, center the explicit RenderNode pivot on demand. */
-        if ((targetRot != 0f || targetScale != 1f)
-                && (rec.dirtyFlags & AndroidViewTypes.DIRTY_PIVOT) == 0
-                && rec.hasInitialFrame) {
-            int wPx = Math.max(0, Math.round((rec.frameWQ4 / 16.0f) * density));
-            int hPx = Math.max(0, Math.round((rec.frameHQ4 / 16.0f) * density));
+        final float targetTx = (rec.state[TextMeasureCache.NS_TX_Q4] / 16.0f) * density;
+        final float targetTy = (rec.state[TextMeasureCache.NS_TY_Q4] / 16.0f) * density;
+        final float targetRot = rec.state[TextMeasureCache.NS_ROT_Q4] / 16.0f;
+        final float targetScale = rec.state[TextMeasureCache.NS_SCALE_Q8] / 256.0f;
+        boolean matches = v.getTranslationX() == targetTx && v.getTranslationY() == targetTy
+            && v.getRotation() == targetRot && v.getScaleX() == targetScale && v.getScaleY() == targetScale;
+        int inFlags = (rec.transformAnimator != null ? 1 : 0)
+            | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0)
+            | (matches ? 4 : 0)
+            | ((rec.dirtyFlags & AndroidViewTypes.DIRTY_PIVOT) != 0 ? 8 : 0);
+        /* Live 120 Hz pinch/pan/scroll zero-alloc fast path (animDurationMs <= 0),
+         * lazy centered pivot on first non-identity scale/rotate, and same-endpoint
+         * animation coalescing are planned in am_sdk_s_xform_op. */
+        int act = TextMeasureCache.xformOp(rec.state, 0,
+            Float.floatToRawIntBits(targetTx), Float.floatToRawIntBits(targetTy),
+            Float.floatToRawIntBits(targetRot), Float.floatToRawIntBits(targetScale),
+            inFlags, null);
+        if ((act & 1) != 0) {
+            int wPx = Math.max(0, Math.round((rec.state[TextMeasureCache.NS_FRAME_W] / 16.0f) * density));
+            int hPx = Math.max(0, Math.round((rec.state[TextMeasureCache.NS_FRAME_H] / 16.0f) * density));
             v.setPivotX(wPx * 0.5f);
             v.setPivotY(hPx * 0.5f);
             rec.dirtyFlags |= AndroidViewTypes.DIRTY_PIVOT;
         }
-        /* Live 120 Hz pinch/pan/scroll zero-alloc fast path (animDurationMs <= 0). */
-        if (!rec.hasInitialFrame || rec.animDurationMs <= 0) {
-            if (rec.transformAnimator != null) {
-                cancelTransformAnimation(rec);
-            }
+        if ((act & 2) != 0) {
+            cancelTransformAnimation(rec);
+        }
+        if ((act & 4) != 0) {
             applyTransformValues(rec, targetTx, targetTy, targetRot, targetScale);
             return;
         }
-        /* Coalesce redundant prop updates targeting the same active animation endpoint, duration, and curve. */
-        if (rec.transformAnimator != null && rec.hasAnimTarget
-                && rec.animTargetTx == targetTx && rec.animTargetTy == targetTy
-                && rec.animTargetRot == targetRot && rec.animTargetScale == targetScale
-                && rec.animTargetDurationMs == rec.animDurationMs
-                && rec.animTargetCurve == rec.animCurve) {
+        if ((act & 8) == 0) {
             return;
         }
-        if (rec.transformAnimator == null
-                && v.getTranslationX() == targetTx && v.getTranslationY() == targetTy
-                && v.getRotation() == targetRot
-                && v.getScaleX() == targetScale && v.getScaleY() == targetScale) {
-            return;
-        }
-        cancelTransformAnimation(rec);
-        if (!ValueAnimator.areAnimatorsEnabled()) {
-            applyTransformValues(rec, targetTx, targetTy, targetRot, targetScale);
-            return;
-        }
-        final float sTx = v.getTranslationX(), sTy = v.getTranslationY();
-        final float sRot = v.getRotation(), sSc = v.getScaleX();
-        final int curve = rec.animCurve;
-        rec.hasAnimTarget = true;
-        rec.animTargetTx = targetTx;
-        rec.animTargetTy = targetTy;
-        rec.animTargetRot = targetRot;
-        rec.animTargetScale = targetScale;
-        rec.animTargetDurationMs = rec.animDurationMs;
-        rec.animTargetCurve = curve;
+        rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, true);
+        final float sTx = v.getTranslationX();
+        final float sTy = v.getTranslationY();
+        final float sRot = v.getRotation();
+        final float sSc = v.getScaleX();
+        final int curve = (int) rec.state[TextMeasureCache.NS_ANIM_CURVE];
         ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
-        va.setDuration(rec.animDurationMs);
+        va.setDuration((int) rec.state[TextMeasureCache.NS_ANIM_DUR]);
         va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator anim) {
-                if (rec.transformAnimator != anim) return;
-                float u = ((Float) anim.getAnimatedValue()).floatValue();
-                float e = u;
-                if (curve == AmProtocol.ANIM_CURVE_SPRING_SNAPPY || curve == AmProtocol.ANIM_CURVE_SPRING_BOUNCY) {
-                    double zeta = (curve == AmProtocol.ANIM_CURVE_SPRING_BOUNCY) ? 0.62 : 0.86;
-                    double wn = 2.0 * Math.PI;
-                    double wd = wn * Math.sqrt(Math.max(0.01, 1.0 - zeta * zeta));
-                    e = (float) (1.0 - Math.exp(-zeta * wn * u) *
-                        (Math.cos(wd * u) + (zeta / Math.sqrt(Math.max(0.01, 1.0 - zeta * zeta))) * Math.sin(wd * u)));
-                } else if (curve == AmProtocol.ANIM_CURVE_EASE_IN_OUT) {
-                    e = u * u * (3f - 2f * u);
+                if (rec.transformAnimator != anim) {
+                    return;
                 }
+                float u = ((Float) anim.getAnimatedValue()).floatValue();
+                float e = TextMeasureCache.animEaseF32(curve, u);
                 applyTransformValues(rec, sTx + (targetTx - sTx) * e,
                     sTy + (targetTy - sTy) * e, sRot + (targetRot - sRot) * e,
                     sSc + (targetScale - sSc) * e);
@@ -669,7 +551,7 @@ final class AndroidViewChromeStyle {
             public void onAnimationEnd(Animator animation) {
                 if (rec.transformAnimator == animation) {
                     rec.transformAnimator = null;
-                    rec.hasAnimTarget = false;
+                    rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, false);
                 }
             }
         });
@@ -680,7 +562,9 @@ final class AndroidViewChromeStyle {
     static void applyWave3Accessibility(int profile, NodeRecord rec) {
         if (profile != AmProtocol.PROFILE_WAVE3_V1 || rec == null) return;
         final AlienAccessibility.Semantics sem = AlienAccessibility.resolve(
-            rec.kind, rec.a11yLabel, rec.a11yRole, rec.a11yTraits, rec.enabled);
+            rec.kind, rec.a11yLabel, rec.a11yRole,
+            (int) rec.state[TextMeasureCache.NS_A11Y_TRAITS],
+            rec.hasFlag(TextMeasureCache.NF_ENABLED));
         View target = AndroidViewTypes.semanticView(rec);
         if (sem.hidden) {
             rec.view.setContentDescription(null);
@@ -703,7 +587,9 @@ final class AndroidViewChromeStyle {
             rec.view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
         boolean stop = AlienAccessibility.isAccessibilityStop(
-            rec.kind, sem, rec.hasBoundTap, rec.hasBoundToggle);
+            rec.kind, sem,
+            rec.hasFlag(TextMeasureCache.NF_HAS_BOUND_TAP),
+            rec.hasFlag(TextMeasureCache.NF_HAS_BOUND_TOGGLE));
         target.setImportantForAccessibility(stop
             ? View.IMPORTANT_FOR_ACCESSIBILITY_YES
             : View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -715,12 +601,8 @@ final class AndroidViewChromeStyle {
             @Override
             public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(host, info);
-                if (sem.name != null) {
-                    info.setContentDescription(sem.name);
-                }
-                if (className != null) {
-                    info.setClassName(className);
-                }
+                if (sem.name != null) info.setContentDescription(sem.name);
+                if (className != null) info.setClassName(className);
                 info.setHeading(sem.heading);
                 info.setSelected(sem.selected);
                 info.setEnabled(sem.enabled);
@@ -749,13 +631,8 @@ final class AndroidViewChromeStyle {
             }
             return;
         }
-        final int[] activePointer = new int[]{-1};
-        final long[] downTime = new long[]{0L};
-        final long[] downXQ4 = new long[]{0L};
-        final long[] downYQ4 = new long[]{0L};
-        final boolean[] movedBeyondLp = new boolean[]{false};
-        final boolean[] lpFired = new boolean[]{false};
-        final boolean[] multiPointer = new boolean[]{false};
+        final long[] ts = new long[]{-1L, 0L, 0L, 0L, 0L};
+        final long[] fsmOut = new long[1];
 
         rec.gestureListener = new View.OnTouchListener() {
             @Override
@@ -764,32 +641,20 @@ final class AndroidViewChromeStyle {
                 if (rec.gestureListener != this) return false;
                 int action = ev.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
-                    activePointer[0] = ev.getPointerId(0);
-                    downTime[0] = ev.getEventTime();
-                    downXQ4[0] = host.pxToQ4(Math.round(ev.getRawX()));
-                    downYQ4[0] = host.pxToQ4(Math.round(ev.getRawY()));
-                    movedBeyondLp[0] = false;
-                    lpFired[0] = false;
-                    multiPointer[0] = false;
-                    if (rec.pendingLongPressRunnable != null) {
-                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
-                        rec.pendingLongPressRunnable = null;
-                    }
-                    if (rec.longPressHandlerId != 0L && rec.enabled) {
+                    int act = TextMeasureCache.touchFsmOp(ts, 0, ev.getPointerId(0), ev.getEventTime(),
+                        host.pxToQ4(Math.round(ev.getRawX())), host.pxToQ4(Math.round(ev.getRawY())),
+                        (rec.longPressHandlerId != 0L && rec.hasFlag(TextMeasureCache.NF_ENABLED)) ? 1 : 0, fsmOut);
+                    if ((act & 1) != 0) cancelLongPress(uiHandler, rec);
+                    if ((act & 2) != 0) {
                         final Runnable lpTask = new Runnable() {
                             @Override
                             public void run() {
                                 if (rec.pendingLongPressRunnable != this) return;
                                 rec.pendingLongPressRunnable = null;
-                                AlienViewBackend.LongPressListener longPressListener = host.longPressListener();
-                                if (!movedBeyondLp[0] && !multiPointer[0] && !lpFired[0]
-                                        && activePointer[0] != -1
-                                        && host.nodes().get(id) == rec
-                                        && rec.longPressHandlerId != 0L
-                                        && longPressListener != null) {
-                                    lpFired[0] = true;
-                                    longPressListener.onLongPress(id, rec.longPressHandlerId,
-                                        rec.longPressViewEpoch);
+                                AlienViewBackend.LongPressListener lp = host.longPressListener();
+                                if (host.nodes().get(id) == rec && rec.longPressHandlerId != 0L && lp != null
+                                        && TextMeasureCache.touchFsmOp(ts, 3, 0, 0L, 0L, 0L, 0, fsmOut) != 0) {
+                                    lp.onLongPress(id, rec.longPressHandlerId, rec.longPressViewEpoch);
                                 }
                             }
                         };
@@ -799,72 +664,50 @@ final class AndroidViewChromeStyle {
                     return false;
                 }
                 if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
-                    multiPointer[0] = true;
-                    activePointer[0] = -1;
-                    if (rec.pendingLongPressRunnable != null) {
-                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
-                        rec.pendingLongPressRunnable = null;
-                    }
+                    TextMeasureCache.touchFsmOp(ts, 1, 0, 0L, 0L, 0L, 0, fsmOut);
+                    cancelLongPress(uiHandler, rec);
                     return false;
                 }
-                int pidx = ev.findPointerIndex(activePointer[0]);
-                if (pidx < 0) return false;
+                if (ev.findPointerIndex((int) ts[0]) < 0) return false;
                 long curXQ4 = host.pxToQ4(Math.round(ev.getRawX()));
                 long curYQ4 = host.pxToQ4(Math.round(ev.getRawY()));
-                if (Math.max(Math.abs(curXQ4 - downXQ4[0]), Math.abs(curYQ4 - downYQ4[0]))
-                        > AlienGestureClassifier.LONG_PRESS_MAX_MOVE_Q4) {
-                    movedBeyondLp[0] = true;
-                    if (rec.pendingLongPressRunnable != null) {
-                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
-                        rec.pendingLongPressRunnable = null;
-                    }
+                int act = TextMeasureCache.touchFsmOp(ts, 2, 0, ev.getEventTime(), curXQ4, curYQ4,
+                    action == MotionEvent.ACTION_UP ? 1 : 0, fsmOut);
+                if ((act & 1) != 0) cancelLongPress(uiHandler, rec);
+                if ((act & 4) != 0) return true;
+                if ((act & 8) == 0) return false;
+                boolean enabled = rec.hasFlag(TextMeasureCache.NF_ENABLED);
+                AlienGestureClassifier.Sample s0 = new AlienGestureClassifier.Sample(
+                    0, ts[2], ts[3], ts[1], false, false);
+                AlienGestureClassifier.Sample s1 = new AlienGestureClassifier.Sample(
+                    0, curXQ4, curYQ4, ev.getEventTime(), true, false);
+                AlienGestureClassifier.Binding lpB = (rec.longPressHandlerId != 0L && fsmOut[0] == 0L)
+                    ? new AlienGestureClassifier.Binding(
+                        id, rec.longPressHandlerId, rec.longPressViewEpoch, 0L, enabled, true) : null;
+                AlienGestureClassifier.Binding swB = (rec.swipeHandlerId != 0L)
+                    ? new AlienGestureClassifier.Binding(
+                        id, rec.swipeHandlerId, rec.swipeViewEpoch, 0L, enabled, true) : null;
+                AlienGestureClassifier.Binding rfB = (rec.refreshHandlerId != 0L)
+                    ? new AlienGestureClassifier.Binding(
+                        id, rec.refreshHandlerId, rec.refreshViewEpoch, 0L, enabled, true) : null;
+                long logicalY = (rec.scrollView != null) ? rec.scrollView.committedLogicalScrollYQ4 : 0L;
+                AlienGestureClassifier.NativeScrollAxis axis = (rec.scrollView != null)
+                    ? AlienGestureClassifier.NativeScrollAxis.VERTICAL : AlienGestureClassifier.NativeScrollAxis.NONE;
+                AlienGestureClassifier.Result res = AlienGestureClassifier.classify(
+                    new AlienGestureClassifier.Sample[]{s0, s1}, lpB, swB, rfB,
+                    axis, logicalY, rec.hasFlag(TextMeasureCache.NF_REFRESHING));
+                if (res.kind == AlienGestureClassifier.Kind.LONG_PRESS && host.longPressListener() != null) {
+                    host.longPressListener().onLongPress(id, rec.longPressHandlerId, rec.longPressViewEpoch);
+                    return true;
                 }
-                if (action == MotionEvent.ACTION_UP) {
-                    if (rec.pendingLongPressRunnable != null) {
-                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
-                        rec.pendingLongPressRunnable = null;
-                    }
-                    activePointer[0] = -1;
-                    if (lpFired[0] || multiPointer[0]) {
-                        return lpFired[0];
-                    }
-                    AlienGestureClassifier.Sample s0 = new AlienGestureClassifier.Sample(
-                        0, downXQ4[0], downYQ4[0], downTime[0], false, false);
-                    AlienGestureClassifier.Sample s1 = new AlienGestureClassifier.Sample(
-                        0, curXQ4, curYQ4, ev.getEventTime(), true, false);
-                    AlienGestureClassifier.Binding lpB = (rec.longPressHandlerId != 0L && !movedBeyondLp[0])
-                        ? new AlienGestureClassifier.Binding(id, rec.longPressHandlerId,
-                            rec.longPressViewEpoch, 0L, rec.enabled, true) : null;
-                    AlienGestureClassifier.Binding swB = (rec.swipeHandlerId != 0L)
-                        ? new AlienGestureClassifier.Binding(id, rec.swipeHandlerId,
-                            rec.swipeViewEpoch, 0L, rec.enabled, true) : null;
-                    AlienGestureClassifier.Binding rfB = (rec.refreshHandlerId != 0L)
-                        ? new AlienGestureClassifier.Binding(id, rec.refreshHandlerId,
-                            rec.refreshViewEpoch, 0L, rec.enabled, true) : null;
-                    long logicalY = (rec.scrollView != null) ? rec.scrollView.committedLogicalScrollYQ4 : 0L;
-                    AlienGestureClassifier.NativeScrollAxis axis = (rec.scrollView != null)
-                        ? AlienGestureClassifier.NativeScrollAxis.VERTICAL
-                        : AlienGestureClassifier.NativeScrollAxis.NONE;
-                    AlienGestureClassifier.Result res = AlienGestureClassifier.classify(
-                        new AlienGestureClassifier.Sample[]{s0, s1}, lpB, swB, rfB,
-                        axis, logicalY, rec.refreshing);
-                    AlienViewBackend.LongPressListener longPressListener = host.longPressListener();
-                    if (res.kind == AlienGestureClassifier.Kind.LONG_PRESS && longPressListener != null) {
-                        longPressListener.onLongPress(id, rec.longPressHandlerId, rec.longPressViewEpoch);
-                        return true;
-                    }
-                    AlienViewBackend.RefreshListener refreshListener = host.refreshListener();
-                    if (res.kind == AlienGestureClassifier.Kind.REFRESH && refreshListener != null) {
-                        refreshListener.onRefresh(id, rec.refreshHandlerId, (int) res.arg0,
-                            rec.refreshViewEpoch);
-                        return true;
-                    }
-                    AlienViewBackend.SwipeListener swipeListener = host.swipeListener();
-                    if (res.kind == AlienGestureClassifier.Kind.SWIPE && swipeListener != null) {
-                        swipeListener.onSwipe(id, rec.swipeHandlerId, res.direction,
-                            (int) res.arg0, (int) res.arg2, (int) res.elapsedMs, rec.swipeViewEpoch);
-                        return true;
-                    }
+                if (res.kind == AlienGestureClassifier.Kind.REFRESH && host.refreshListener() != null) {
+                    host.refreshListener().onRefresh(id, rec.refreshHandlerId, (int) res.arg0, rec.refreshViewEpoch);
+                    return true;
+                }
+                if (res.kind == AlienGestureClassifier.Kind.SWIPE && host.swipeListener() != null) {
+                    host.swipeListener().onSwipe(id, rec.swipeHandlerId, res.direction,
+                        (int) res.arg0, (int) res.arg2, (int) res.elapsedMs, rec.swipeViewEpoch);
+                    return true;
                 }
                 return false;
             }
@@ -875,7 +718,7 @@ final class AndroidViewChromeStyle {
     static void updateRefreshSpinner(Context context, NodeRecord rec, int spinnerSizePx) {
         if (rec == null || rec.scrollView == null || !(rec.view instanceof FrameLayout)) return;
         FrameLayout host = (FrameLayout) rec.view;
-        if (rec.refreshing) {
+        if (rec.hasFlag(TextMeasureCache.NF_REFRESHING)) {
             if (rec.refreshSpinner == null) {
                 ProgressBar pb = new ProgressBar(context);
                 pb.setIndeterminate(true);
