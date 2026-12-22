@@ -672,7 +672,7 @@
     ((xa-air-m4b-full-runtime-ref-p (car cur)) t)
     (t (xa-air-m4b-any-full-rt-until-p (cdr cur) stop))))
 
-;; Single implementation of `xa-air-m4b-opt-l-fn-fused` with optional opt-notes (`on-p`) and cross-chunk `lvsl` inlining.
+;; Single implementation of `xa-air-m4b-opt-l-fn-fused` with optional opt-notes (`on-p`), cross-chunk `lvsl` inlining, and outer AVX2 hoisting.
 (def xa-air-m4b-opt-l-fn-fused-on (ptw-p afn2 kd-ctx on-p)
   (let* ((loop-p (xa-air-opt-loop-enabled-p afn2))
          (lp (if (or (null kd-ctx) (not loop-p)) nil (get (car kd-ctx) '__lpres__)))
@@ -681,10 +681,13 @@
                 (xa-air-m4b-opt-l-fn-post-ro-lp-on afn2 ro lp on-p)
                 (xa-air-m4b-opt-l-fn-lp-on afn2 ro lp on-p)))
          (afn3a (xa-on-v r3a on-p))
-         (ev0 (xa-on-e r3a on-p)))
-    (if (or (null kd-ctx) (not loop-p) (not (has (car kd-ctx) '__lvsl_cands__)))
-      (xa-on-ret (if loop-p (xa-air-m4b-fused-r2-f64-fn afn3a nil) afn3a) ev0 on-p)
-      (xa-lvf-par-apply-caller-on afn3a kd-ctx loop-p on-p ev0))))
+         (ev0 (xa-on-e r3a on-p))
+         (res (if (or (null kd-ctx) (not loop-p) (not (has (car kd-ctx) '__lvsl_cands__)))
+                (xa-on-ret (if loop-p (xa-air-m4b-fused-r2-f64-fn afn3a nil) afn3a) ev0 on-p)
+                (xa-lvf-par-apply-caller-on afn3a kd-ctx loop-p on-p ev0)))
+         (out0 (xa-on-v res on-p))
+         (out (if loop-p (xa-air-opt-outer-avx2-hoist-fn out0) out0)))
+    (xa-on-ret out (xa-on-e res on-p) on-p)))
 
 ;; Prescanned M4b fused AIR-L pipeline (wrapper over `xa-air-m4b-opt-l-fn-fused-on`).
 (def xa-air-m4b-opt-l-fn-fused (ptw-p afn2 kd-ctx) (xa-air-m4b-opt-l-fn-fused-on ptw-p afn2 kd-ctx nil))
