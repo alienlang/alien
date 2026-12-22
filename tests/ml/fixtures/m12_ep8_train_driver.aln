@@ -1,0 +1,312 @@
+;;; tests/ml/fixtures/m12_ep8_train_driver.aln -- Pure-Alien host-only mock-CUDA regression driver
+;;; for ext/ml/rt_cuda_ep8_train.h (retires tests/ml/fixtures/m12_ep8_train_driver.c).
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-unsetenv "unsetenv" ((k c-str)) -> i32)
+(extern-c ep8-new-state "ep8_shim_new_state" ((mask i32)) -> c-ptr)
+(extern-c ep8-end-state "ep8_shim_end_state" ((st c-ptr) (hs c-ptr) (nh i32)) -> void)
+(extern-c ep8-mk-slot "ep8_shim_mk_slot" ((st c-ptr) (dt i32) (n i64)) -> u64)
+(extern-c ep8-slot-dev "ep8_shim_slot_dev" ((st c-ptr) (h u64)) -> u64)
+(extern-c ep8-do-fwd "ep8_shim_do_fwd"
+  ((st c-ptr) (hs c-ptr) (cbwd i32) (payload c-ptr) (ec c-ptr)) -> i32)
+(extern-c ep8-do-bwd "ep8_shim_do_bwd" ((st c-ptr) (hs c-ptr) (ec c-ptr)) -> i32)
+(extern-c ep8-release-caches "ep8_shim_release_caches" ((st c-ptr)) -> void)
+(extern-c ep8-get "ep8_shim_get" ((k i32)) -> i64)
+(extern-c ep8-set "ep8_shim_set" ((k i32) (v i64)) -> void)
+(extern-c ep8-plan-get "ep8_shim_plan_get" ((k i32)) -> u64)
+(extern-c ep8-plan-set-rank "ep8_shim_plan_set_rank" ((r i32)) -> void)
+(extern-c ep8-plan-gcnt-ptr "ep8_shim_plan_gcnt_ptr" () -> c-ptr)
+(extern-c ep8-scr-gcnt-ptr "ep8_shim_scr_gcnt_ptr" () -> c-ptr)
+(extern-c ep8-reset-cnts "ep8_shim_reset_cnts" () -> void)
+
+;; Allocates zeroed memory failing closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (error "ep8 calloc failed") p)))
+
+;; Records a failure when ok is false.
+(def- ck! ((fp int) (ok bool) (msg str)) -> nil (!io !ffi)
+  (if ok
+    nil
+    (progn
+      (print-err (cat "EP8T FAIL: " msg))
+      (ffi-write-i32 fp 0 (fx+ (ffi-read-i32 fp 0) 1))
+      nil)))
+
+;; Reads NUL-terminated C string at ptr.
+(def- cstr ((p int)) -> str !ffi
+  (or (ffi-read-cstr p 63) ""))
+
+;; Expected byte pattern matching pat(i) = ((i * 131 + 7 + g_salt * 29) & 0xff).
+(def- pat-ok-loop ((p int) (salt i64) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((want (fxand (fx+ (fx+ (fx* i 131) 7) (fx* salt 29)) 255)))
+      (if (fx= (ffi-read-u8 p i) want) (pat-ok-loop p salt (fx+ i 1) n) nil))))
+
+;; Verifies n bytes at device/host pointer p match the current salt pattern.
+(def- pat-ok? ((p int) (n i64)) -> bool !ffi
+  (if (= p 0) nil (pat-ok-loop p (ep8-get 13) 0 n)))
+
+;; Compares n bytes between a and b.
+(def- bytes-eq? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq? a b (fx+ i 1) n))
+    (t nil)))
+
+;; Allocates the 20 EP8T tensor slots (T=8, D=128, I=128, E=4, K=2, TK=16) into hs[0..19].
+;; Dtype codes: 0=F32, 2=I32, 3=U32, 8=BF16.
+(def- mk-slots! ((st int) (hs int)) -> nil !ffi
+  (ffi-write-u64 hs 0 (ep8-mk-slot st 8 1024))
+  (ffi-write-u64 hs 8 (ep8-mk-slot st 8 512))
+  (ffi-write-u64 hs 16 (ep8-mk-slot st 3 8192))
+  (ffi-write-u64 hs 24 (ep8-mk-slot st 0 512))
+  (ffi-write-u64 hs 32 (ep8-mk-slot st 3 8192))
+  (ffi-write-u64 hs 40 (ep8-mk-slot st 0 512))
+  (ffi-write-u64 hs 48 (ep8-mk-slot st 3 8192))
+  (ffi-write-u64 hs 56 (ep8-mk-slot st 0 512))
+  (ffi-write-u64 hs 64 (ep8-mk-slot st 0 32))
+  (ffi-write-u64 hs 72 (ep8-mk-slot st 2 16))
+  (ffi-write-u64 hs 80 (ep8-mk-slot st 0 16))
+  (ffi-write-u64 hs 88 (ep8-mk-slot st 2 16))
+  (ffi-write-u64 hs 96 (ep8-mk-slot st 2 16))
+  (ffi-write-u64 hs 104 (ep8-mk-slot st 8 2048))
+  (ffi-write-u64 hs 112 (ep8-mk-slot st 8 1024))
+  (ffi-write-u64 hs 120 (ep8-mk-slot st 0 1))
+  (ffi-write-u64 hs 128 (ep8-mk-slot st 2 4))
+  (ffi-write-u64 hs 136 (ep8-mk-slot st 8 1024))
+  (ffi-write-u64 hs 144 (ep8-mk-slot st 8 1024))
+  (ffi-write-u64 hs 152 (ep8-mk-slot st 0 512)))
+
+;; Sums the 4 int32 expert counts at gcnt_ptr.
+(def- gcnt-sum ((p int)) -> i64 !ffi
+  (fx+ (fx+ (ffi-read-i32 p 0) (ffi-read-i32 p 4))
+       (fx+ (ffi-read-i32 p 8) (ffi-read-i32 p 12))))
+
+;; Checks all 6 comm-cache buffer pointers are zero (want-all?=nil) or nonzero (want-all?=t).
+(def- comm-bufs-state ((want-all? bool)) -> bool !ffi
+  (let ((p0 (not (= (ep8-plan-get 4) 0))) (p1 (not (= (ep8-plan-get 5) 0)))
+        (p2 (not (= (ep8-plan-get 6) 0))) (p3 (not (= (ep8-plan-get 7) 0)))
+        (p4 (not (= (ep8-plan-get 8) 0))) (p5 (not (= (ep8-plan-get 9) 0))))
+    (if want-all?
+      (and p0 p1 p2 p3 p4 p5)
+      (not (or p0 p1 p2 p3 p4 p5)))))
+
+;; Exercises fwd(cache_bwd=2)+bwd+fwd(cache_bwd=1)+bwd under one optional memcpy symbol mask.
+(def- run-mask! ((fp int) (mask i64)) -> i64 (!io !ffi)
+  (let ((f0 (ffi-read-i32 fp 0))
+        (live0 (ep8-get 0)))
+    (ep8-reset-cnts)
+    (let ((st (ep8-new-state mask)) (hs (alloc! 20 8)) (pl (alloc! 64 1)) (ec (alloc! 64 1)))
+      (mk-slots! st hs)
+      (let ((frc (ep8-do-fwd st hs 2 pl ec))
+            (any-d2d? (not (fx= (fxand mask 12) 0))))
+        (if (not any-d2d?)
+          (progn
+            (ck! fp (and (fx< frc 0) (equal (cstr ec) "ERR_CUDA")) (cat "mask " (str mask) " no D2D fail closed"))
+            (ck! fp (and (= (ep8-plan-get 0) 0) (= (ep8-plan-get 4) 0) (= (ep8-plan-get 5) 0))
+                 (cat "mask " (str mask) " failed fwd left state")))
+          (progn
+            (ck! fp (fx= frc 1) (cat "mask " (str mask) " fwd rc=" (str frc) " ec=" (cstr ec)))
+            (ck! fp (equal (cstr pl) "1") (cat "mask " (str mask) " comm ckpt payload"))
+            (ck! fp (and (= (ep8-plan-get 0) 1) (= (ep8-plan-get 2) 1) (= (ep8-plan-get 3) 16))
+                 (cat "mask " (str mask) " plan state"))
+            (let ((ret-p (ep8-slot-dev st (ffi-read-u64 hs 104)))
+                  (gcnt-dev (ep8-slot-dev st (ffi-read-u64 hs 128)))
+                  (gcnt-pl (ep8-plan-gcnt-ptr)))
+              (ck! fp (pat-ok? ret-p 4096) (cat "mask " (str mask) " ws_ret != send pattern"))
+              (ck! fp (pat-ok? (ep8-plan-get 4) 4096) (cat "mask " (str mask) " c_recv != send pattern"))
+              (ck! fp (pat-ok? (ep8-plan-get 5) 4096) (cat "mask " (str mask) " c_ret != send pattern"))
+              (ck! fp (fx= (gcnt-sum gcnt-pl) 16) (cat "mask " (str mask) " counts readback sum"))
+              (ck! fp (bytes-eq? gcnt-dev gcnt-pl 0 16) (cat "mask " (str mask) " gcnt_out"))
+              (ck! fp (fx= (ep8-do-bwd st hs ec) 1) (cat "mask " (str mask) " bwd"))
+              (ck! fp (bytes-eq? (ep8-scr-gcnt-ptr) gcnt-pl 0 16) (cat "mask " (str mask) " bwd gcnt upload")))
+            (let ((frc2 (ep8-do-fwd st hs 1 pl ec)))
+              (ck! fp (and (fx= frc2 1) (= (ep8-plan-get 1) 1) (= (ep8-plan-get 2) 0))
+                   (cat "mask " (str mask) " cache_bwd=1 fwd"))
+              (ck! fp (fx= (ep8-do-bwd st hs ec) 1) (cat "mask " (str mask) " cache_bwd=1 bwd")))
+            (ck! fp (if (not (fx= (fxand mask 4) 0))
+                      (and (fx> (ep8-get 8) 0) (fx= (ep8-get 5) 0))
+                      (and (fx= (ep8-get 8) 0) (fx> (ep8-get 5) 0)))
+                 (cat "mask " (str mask) " d2d path"))
+            (ck! fp (if (not (fx= (fxand mask 2) 0))
+                      (and (fx> (ep8-get 7) 0) (fx= (ep8-get 4) 0))
+                      (and (fx= (ep8-get 7) 0) (fx> (ep8-get 4) 0)))
+                 (cat "mask " (str mask) " d2h path"))
+            (ck! fp (if (not (fx= (fxand mask 1) 0))
+                      (fx> (ep8-get 6) 0)
+                      (and (fx= (ep8-get 6) 0) (fx> (ep8-get 3) 0)))
+                 (cat "mask " (str mask) " h2d path"))
+            (ck! fp (and (fx> (ep8-get 9) 0) (fx> (ep8-get 10) 0)) (cat "mask " (str mask) " launch/gemm")))))
+      (ep8-end-state st hs 20)
+      (c-free ec) (c-free pl) (c-free hs)
+      (ck! fp (fx= (ep8-get 0) live0) (cat "mask " (str mask) " device leak"))
+      (if (fx= (ffi-read-i32 fp 0) f0) 0 1))))
+
+;; Verifies failure after step 5 frees all 6 comm-cache buffers and rejects bwd until recovery.
+(def- run-fail-after5! ((fp int) (mask i64) (which i64)) -> i64 (!io !ffi)
+  (let ((f0 (ffi-read-i32 fp 0)) (live0 (ep8-get 0))
+        (st (ep8-new-state mask)) (hs (alloc! 20 8)) (pl (alloc! 64 1)) (ec (alloc! 64 1)))
+    (mk-slots! st hs)
+    (ck! fp (fx= (ep8-do-fwd st hs 2 pl ec) 1) "warm fwd")
+    (if (fx= which 0)
+      (ep8-set 11 8)
+      (progn (ep8-set 10 0) (ep8-set 12 2)))
+    (let ((frc (ep8-do-fwd st hs 2 pl ec)))
+      (ep8-set 11 0) (ep8-set 12 0)
+      (ck! fp (fx< frc 0) "injected fwd failure not reported")
+      (ck! fp (comm-bufs-state nil) "comm cache still held after failed fwd"))
+    (let ((brc (ep8-do-bwd st hs ec)))
+      (ck! fp (and (fx< brc 0) (equal (cstr ec) "ERR_INVALID_ARG")) "bwd after failed fwd must refuse"))
+    (ck! fp (and (fx= (ep8-do-fwd st hs 2 pl ec) 1) (= (ep8-plan-get 2) 1)) "recovery fwd")
+    (ck! fp (fx= (ep8-do-bwd st hs ec) 1) "recovery bwd")
+    (ep8-end-state st hs 20)
+    (c-free ec) (c-free pl) (c-free hs)
+    (ck! fp (fx= (ep8-get 0) live0) "fail_after5 leak")
+    (if (fx= (ffi-read-i32 fp 0) f0) 0 1)))
+
+;; Verifies backward refuses a plan cached for a different rank.
+(def- run-rank! ((fp int) (mask i64)) -> i64 (!io !ffi)
+  (let ((f0 (ffi-read-i32 fp 0)) (live0 (ep8-get 0))
+        (st (ep8-new-state mask)) (hs (alloc! 20 8)) (pl (alloc! 64 1)) (ec (alloc! 64 1)))
+    (mk-slots! st hs)
+    (ck! fp (fx= (ep8-do-fwd st hs 2 pl ec) 1) "rank fwd")
+    (ep8-plan-set-rank 1)
+    (let ((brc (ep8-do-bwd st hs ec)))
+      (ck! fp (and (fx< brc 0) (equal (cstr ec) "ERR_INVALID_ARG")) "rank-mismatched plan accepted"))
+    (ep8-plan-set-rank 0)
+    (ck! fp (fx= (ep8-do-bwd st hs ec) 1) "rank-matched bwd")
+    (ep8-end-state st hs 20)
+    (c-free ec) (c-free pl) (c-free hs)
+    (ck! fp (fx= (ep8-get 0) live0) "rank leak")
+    (if (fx= (ffi-read-i32 fp 0) f0) 0 1)))
+
+;; Persistent cuMemAlloc OOM sweep k = 1..kmax across warm or cold comm-ckpt forwards.
+(def- run-oom-loop! ((fp int) (mask i64) (cold? bool) (k i64) (kmax i64)) -> nil (!io !ffi)
+  (if (fx> k kmax)
+    nil
+    (let ((live0 (ep8-get 0))
+          (st (ep8-new-state mask)) (hs (alloc! 20 8)) (pl (alloc! 64 1)) (ec (alloc! 64 1)))
+      (mk-slots! st hs)
+      (if cold?
+        nil
+        (progn
+          (ck! fp (fx= (ep8-do-fwd st hs 0 pl ec) 1) "warm fwd")
+          (ep8-release-caches st)))
+      (ep8-set 14 (fx+ (ep8-get 15) k))
+      (let ((rc (ep8-do-fwd st hs 2 pl ec)))
+        (ep8-set 14 0)
+        (cond
+          ((and (fx= rc 1) (equal (cstr pl) "1"))
+           (ck! fp (and (= (ep8-plan-get 0) 1) (= (ep8-plan-get 2) 1) (comm-bufs-state t))
+                (cat "k=" (str k) " cc ok but cache incomplete")))
+          ((fx= rc 1)
+           (ck! fp (and (= (ep8-plan-get 0) 1) (= (ep8-plan-get 2) 0) (comm-bufs-state nil))
+                (cat "k=" (str k) " cc fallback left buffers")))
+          (t
+           (ck! fp (and (= (ep8-plan-get 0) 0) (= (ep8-plan-get 2) 0) (comm-bufs-state nil))
+                (cat "k=" (str k) " failed fwd left comm buffers")))))
+      (let ((r2 (ep8-do-fwd st hs 2 pl ec)))
+        (ck! fp (and (fx= r2 1) (equal (cstr pl) "1")) (cat "k=" (str k) " recovery fwd"))
+        (ck! fp (fx= (ep8-do-bwd st hs ec) 1) (cat "k=" (str k) " recovery bwd")))
+      (ep8-end-state st hs 20)
+      (c-free ec) (c-free pl) (c-free hs)
+      (ck! fp (fx= (ep8-get 0) live0) (cat "k=" (str k) " oom leak"))
+      (run-oom-loop! fp mask cold? (fx+ k 1) kmax))))
+
+;; Runs OOM sweep and returns 0 on pass or 1 on fail.
+(def- run-oom! ((fp int) (mask i64) (cold? bool) (kmax i64)) -> i64 (!io !ffi)
+  (let ((f0 (ffi-read-i32 fp 0)))
+    (run-oom-loop! fp mask cold? 1 kmax)
+    (if (fx= (ffi-read-i32 fp 0) f0) 0 1)))
+
+;; Runs all 16 masks in-process.
+(def- run-all-masks! ((fp int) (m i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= m 16) bad (run-all-masks! fp (fx+ m 1) (fx+ bad (run-mask! fp m)))))
+
+;; Runs one subcase in a forked child and returns (sig-inc . fail-inc).
+(def- fork-case! ((c i64) (m i64)) -> (pair i64 i64) (!io !ffi)
+  (c-fflush 0)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (cons 0 1))
+      ((fx= pid 0)
+       (let* ((fp (alloc! 1 4))
+              (rc (cond ((fx= c 0) (run-mask! fp m))
+                        ((fx= c 1) (run-fail-after5! fp m 0))
+                        ((fx= c 2) (run-fail-after5! fp m 1))
+                        (t (run-rank! fp m)))))
+         (c-fflush 0)
+         (c-exit rc)
+         (cons 0 0)))
+      (t
+       (let* ((ws-p (alloc! 1 4))
+              (_wp (c-waitpid pid ws-p 0))
+              (ws (ffi-read-i32 ws-p 0))
+              (_f (c-free ws-p))
+              (sig (fxand ws 127))
+              (code (fxand (fxshr ws 8) 255)))
+         (cond
+           ((not (fx= sig 0))
+            (print (cat "EP8T_CASE " (str c) " " (str m) " SIGNAL " (str sig)))
+            (cons 1 0))
+           ((not (fx= code 0))
+            (print (cat "EP8T_CASE " (str c) " " (str m) " EXIT " (str code)))
+            (cons 0 1))
+           (t (cons 0 0))))))))
+
+;; Loops over all 22 forked --all cases (16 masks + 2x3 fault cases).
+(def- run-forked-all! ((c i64) (m i64) (sigs i64) (fails i64)) -> (pair i64 i64) (!io !ffi)
+  (cond
+    ((fx>= c 4) (cons sigs fails))
+    ((fx>= m 16) (run-forked-all! (fx+ c 1) 0 sigs fails))
+    ((and (fx> c 0) (not (fx= m 15)) (not (fx= m 8)))
+     (run-forked-all! c (fx+ m 1) sigs fails))
+    (t (let ((r (fork-case! c m)))
+         (run-forked-all! c (fx+ m 1) (fx+ sigs (car r)) (fx+ fails (cdr r)))))))
+
+;; Parses decimal arg string or 0.
+(def- parse-arg ((s str)) -> i64
+  (let ((n (s/parse-int-strict s))) (if (null n) 0 n)))
+
+;; Entrypoint supporting --inproc, --all, --mask, --fail-combine, --fail-gemm, --rank-mismatch, --oom.
+(def main () -> i64 (!io !ffi)
+  (c-unsetenv "ALIEN_ML_EP8_FORCE_REMAT")
+  (let* ((av (sys-argv))
+         (a1 (if (and (not (null av)) (not (null (cdr av)))) (car (cdr av)) ""))
+         (a2 (if (and (not (null av)) (not (null (cdr av))) (not (null (cdr (cdr av)))))
+               (car (cdr (cdr av))) ""))
+         (fp (alloc! 1 4)))
+    (cond
+      ((equal a1 "--oom") (let ((r (run-oom! fp (parse-arg a2) nil 40))) (c-free fp) r))
+      ((equal a1 "--mask") (let ((r (run-mask! fp (parse-arg a2)))) (c-free fp) r))
+      ((equal a1 "--fail-combine") (let ((r (run-fail-after5! fp (parse-arg a2) 0))) (c-free fp) r))
+      ((equal a1 "--fail-gemm") (let ((r (run-fail-after5! fp (parse-arg a2) 1))) (c-free fp) r))
+      ((equal a1 "--rank-mismatch") (let ((r (run-rank! fp (parse-arg a2)))) (c-free fp) r))
+      ((equal a1 "--inproc")
+       (let* ((b0 (run-all-masks! fp 0 0))
+              (b1 (fx+ (run-fail-after5! fp 15 0) (fx+ (run-fail-after5! fp 15 1)
+                       (fx+ (run-fail-after5! fp 8 0) (run-fail-after5! fp 8 1)))))
+              (b2 (fx+ (run-rank! fp 15) (run-rank! fp 8)))
+              (b3 (fx+ (run-oom! fp 15 nil 40) (run-oom! fp 8 nil 40)))
+              (b4 (fx+ (run-oom! fp 15 t 40) (run-oom! fp 8 t 40)))
+              (bad (fx+ b0 (fx+ b1 (fx+ b2 (fx+ b3 b4))))))
+         (print (cat "EP8T_SAFETY_" (if (fx= bad 0) "PASS" "FAIL")
+                     " masks=16 fail_after5=4 rank=2 oom=4x40 allocs=" (str (ep8-get 1))
+                     " frees=" (str (ep8-get 2)) " live=" (str (ep8-get 0))
+                     " checks_failed=" (str (ffi-read-i32 fp 0))))
+         (c-free fp)
+         (if (fx= bad 0) 0 1)))
+      (t
+       (let ((r (run-forked-all! 0 0 0 0)))
+         (print (cat "EP8T_ALL signals=" (str (car r)) " failures=" (str (cdr r))))
+         (c-free fp)
+         (if (and (fx= (car r) 0) (fx= (cdr r) 0)) 0 1))))))

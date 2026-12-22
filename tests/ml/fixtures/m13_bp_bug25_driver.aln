@@ -1,0 +1,338 @@
+;;; tests/ml/fixtures/m13_bp_bug25_driver.aln -- Pure-Alien BP-Bug25 in-process runtime probes
+;;; (ffi-write-wpack, wpack-scale-aba, dlpack-align; retires m13_bp_bug25_driver.c with ZERO C shim).
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-posix-memalign "posix_memalign" ((memptr c-ptr) (align u64) (sz u64)) -> i32)
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((s c-ptr)) -> i32)
+(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c ffi-rpc "alien_ml_ffi_rpc"
+  ((s c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c ffi-upload "alien_ml_ffi_upload"
+  ((s c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-upload-f32 "alien_ml_ffi_upload_f32"
+  ((s c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-write "alien_ml_ffi_write"
+  ((s c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
+(extern-c ffi-upload-direct "alien_ml_ffi_upload_direct"
+  ((s c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
+(extern-c ffi-upload-multi-into "alien_ml_ffi_upload_multi_into"
+  ((s c-ptr) (cnt i32) (hs c-ptr) (ps c-ptr) (nb c-ptr)) -> i32)
+(extern-c ffi-download "alien_ml_ffi_download"
+  ((s c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
+(extern-c ffi-download-f32 "alien_ml_ffi_download_f32"
+  ((s c-ptr) (h u64) (dst c-ptr) (n i64) (og c-ptr)) -> i32)
+(extern-c ffi-tensor-ptr "alien_ml_ffi_tensor_ptr"
+  ((s c-ptr) (h u64) (odt c-ptr) (on c-ptr)) -> c-ptr)
+(extern-c ffi-free "alien_ml_ffi_free" ((s c-ptr) (h u64)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats"
+  ((s c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+(extern-c dlp-plan-run-ptrs "alien_ml_dlpack_plan_run_ptrs"
+  ((s c-ptr) (pid i64) (cs u64) (nin i32) (ins c-ptr) (nout i32) (outs c-ptr) (fl u32)) -> i32)
+(extern-c dlp-from-dlpack "alien_ml_dlpack_from_dlpack"
+  ((s c-ptr) (mt c-ptr) (own i32) (oh c-ptr)) -> i32)
+
+;; Allocates zeroed memory failing closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (error "bp25 calloc failed") p)))
+
+;; Returns alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (ffi-last-err)))
+    (if (= p 0) "" (or (ffi-read-cstr p 512) ""))))
+
+;; Records one failed expectation into fp.
+(def- fail! ((fp int) (cs str) (what str)) -> nil (!io !ffi)
+  (print (cat "[FAIL] " cs ": " what " (" (last-err) ")"))
+  (ffi-write-i32 fp 0 (fx+ (ffi-read-i32 fp 0) 1))
+  nil)
+
+;; Executes one V1 RPC command and returns (handle . reply-string).
+(def- rpc! ((st int) (body str)) -> (pair int str) (!io !ffi)
+  (let* ((cmd (cat "V1 25 " body))
+         (clen (len cmd))
+         (cb (alloc! (fx+ clen 1) 1))
+         (out (alloc! 512 1))
+         (olen (alloc! 1 8)))
+    (ffi-write-bytes cb clen cmd)
+    (let* ((rc (ffi-rpc st cb clen out 512 olen))
+           (n (if (fx= rc 0) (ffi-read-i64-fx olen 0) 0))
+           (cap (if (fx< n 512) n 511))
+           (reply (if (fx> cap 0) (ffi-read-str out cap) "")))
+      (c-free olen) (c-free out) (c-free cb)
+      (if (s/starts-with reply "OK 25 ")
+        (let* ((rest (s/trim (sub reply 6 (len reply))))
+               (sp (string-find rest " " 0))
+               (tok (if (fx>= sp 0) (sub rest 0 sp) rest))
+               (h (s/parse-int-strict tok)))
+          (cons (if (null h) 0 h) reply))
+        (cons 0 reply)))))
+
+;; Fills n f32 slots with uniform value v.
+(def- fill-f32! ((p int) (i i64) (n i64) (v f64)) -> nil !ffi
+  (if (fx>= i n) nil (progn (ffi-write-f32 p (fx* i 4) v) (fill-f32! p (fx+ i 1) n v))))
+
+;; Runs GEMM x[16, 32] by w^T and returns y[0], or -1.0 on failure.
+(def- gemm0! ((st int) (hx int) (hw int)) -> f64 (!io !ffi)
+  (let* ((r (rpc! st (cat "GEMM " (str hx) " " (str hw) " 16 32 32 0 1")))
+         (g (car r)))
+    (if (= g 0)
+      -1.0
+      (let* ((y (alloc! 512 4))
+             (rc (ffi-download-f32 st g y 512 0))
+             (v (if (fx= rc 0) (ffi-read-f32 y 0) -1.0)))
+        (c-free y)
+        (ffi-free st g)
+        v))))
+
+;; Case 1: alien_ml_ffi_write, upload_direct, and upload_multi_into invalidate CPU_WPACK.
+(def- case-ffi-write-wpack! ((fp int)) -> nil (!io !ffi)
+  (let ((cs "ffi-write-wpack")
+        (st (ffi-create "cpu" 2)))
+    (if (= st 0)
+      (fail! fp cs "create")
+      (let* ((w (alloc! 1024 4)) (x (alloc! 512 4)) (hbuf (alloc! 2 8))
+             (pbuf (alloc! 1 8)) (nbuf (alloc! 1 8)) (lbuf (alloc! 1 8)))
+        (fill-f32! w 0 1024 1.0)
+        (fill-f32! x 0 512 1.0)
+        (if (or (not (fx= (ffi-upload-f32 st w 1024 hbuf) 0))
+                (not (fx= (ffi-upload-f32 st x 512 (+ hbuf 8)) 0)))
+          (progn (fail! fp cs "upload") (ffi-destroy st))
+          (let* ((hw (ffi-read-u64 hbuf 0))
+                 (hx (ffi-read-u64 hbuf 8))
+                 (r1 (rpc! st (cat "CPU_WPACK f32 " (str hw) " 0 32 32")))
+                 (hp (car r1)))
+            (if (= hp 0)
+              (progn
+                (print (cat "[SKIP] " cs ": CPU_WPACK f32 unavailable in this build (" (cdr r1) ")"))
+                (ffi-destroy st))
+              (let ((f0 (ffi-read-i32 fp 0)))
+                (if (not (f64= (gemm0! st hx hw) 32.0)) (fail! fp cs "packed GEMM before any write") nil)
+                ;; 1: alien_ml_ffi_write
+                (fill-f32! w 0 1024 2.0)
+                (if (not (fx= (ffi-write st hw w 4096) 0)) (fail! fp cs "write") nil)
+                (let ((y1 (gemm0! st hx hw)))
+                  (if (not (f64= y1 64.0))
+                    (progn (print (cat "  write: y[0]=" (str y1) ", expected 64"))
+                           (fail! fp cs "stale pack after ffi_write"))
+                    nil))
+                ;; 2: alien_ml_ffi_upload_direct after re-packing
+                (let ((hp2 (car (rpc! st (cat "CPU_WPACK f32 " (str hw) " 0 32 32")))))
+                  (fill-f32! w 0 1024 3.0)
+                  (if (not (fx= (ffi-upload-direct st hw w 4096) 0)) (fail! fp cs "upload_direct") nil)
+                  (let ((y2 (gemm0! st hx hw)))
+                    (if (not (f64= y2 96.0))
+                      (progn (print (cat "  upload_direct: y[0]=" (str y2) ", expected 96"))
+                             (fail! fp cs "stale pack after upload_direct"))
+                      nil))
+                  ;; 3: alien_ml_ffi_upload_multi_into
+                  (let ((hp3 (car (rpc! st (cat "CPU_WPACK f32 " (str hw) " 0 32 32")))))
+                    (fill-f32! w 0 1024 4.0)
+                    (ffi-write-u64 hbuf 0 hw)
+                    (ffi-write-ptr pbuf 0 w)
+                    (ffi-write-u64 nbuf 0 4096)
+                    (if (not (fx= (ffi-upload-multi-into st 1 hbuf pbuf nbuf) 0))
+                      (fail! fp cs "upload_multi_into") nil)
+                    (let ((y3 (gemm0! st hx hw)))
+                      (if (not (f64= y3 128.0))
+                        (progn (print (cat "  upload_multi_into: y[0]=" (str y3) ", expected 128"))
+                               (fail! fp cs "stale pack after upload_multi_into"))
+                        nil))
+                    (if (not (= hp 0)) (ffi-free st hp) nil)
+                    (if (not (= hp2 0)) (ffi-free st hp2) nil)
+                    (if (not (= hp3 0)) (ffi-free st hp3) nil)
+                    (ffi-free st hw)
+                    (ffi-free st hx)
+                    (ffi-write-i64 lbuf 0 -1)
+                    (ffi-stats st lbuf 0 0)
+                    (if (not (fx= (ffi-read-i64-fx lbuf 0) 0)) (fail! fp cs "leaked handles") nil)
+                    (ffi-destroy st)
+                    (if (fx= (ffi-read-i32 fp 0) f0) (print (cat "[PASS] " cs)) nil)))))))
+        (c-free lbuf) (c-free nbuf) (c-free pbuf) (c-free hbuf) (c-free x) (c-free w)))))
+
+;; Runs QGEMM q4_g32 x[4, 64] by (qw, sc) into y[128]; returns true on success.
+(def- qgemm! ((st int) (hx int) (qw int) (sc int) (y int)) -> bool (!io !ffi)
+  (let* ((g (car (rpc! st (cat "QGEMM q4_g32 " (str hx) " " (str qw) " " (str sc) " 4 32 64"))))
+         (ok (and (not (= g 0)) (fx= (ffi-download-f32 st g y 128 0) 0))))
+    (if (not (= g 0)) (ffi-free st g) nil)
+    ok))
+
+;; Fills deterministic pattern ((i * mul) % mod - bias) * scale into f32 buffer p[0..n).
+(def- fill-pat! ((p int) (i i64) (n i64) (mul i64) (m i64) (bias i64) (sc f64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f32 p (fx* i 4) (f64* (f64 (fx- (fxmod (fx* i mul) m) bias)) sc))
+      (fill-pat! p (fx+ i 1) n mul m bias sc))))
+
+;; Doubles n floats in buffer p in place.
+(def- double-buf! ((p int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f32 p (fx* i 4) (f64* 2.0 (ffi-read-f32 p (fx* i 4))))
+      (double-buf! p (fx+ i 1) n))))
+
+;; Counts differing binary32 bit patterns between buffers a and b over n lanes.
+(def- count-diff32 ((a int) (b int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (let ((d (if (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4))) 0 1)))
+      (count-diff32 a b (fx+ i 1) n (fx+ acc d)))))
+
+;; Case 2: q4_g32 CPU_WPACK scale-slot ABA check.
+(def- case-wpack-scale-aba! ((fp int)) -> nil (!io !ffi)
+  (let ((cs "wpack-scale-aba")
+        (st (ffi-create "cpu" 2)))
+    (if (= st 0)
+      (fail! fp cs "create")
+      (let* ((w (alloc! 2048 4)) (x (alloc! 256 4)) (sc (alloc! 64 4))
+             (y1 (alloc! 128 4)) (y2 (alloc! 128 4)) (yref (alloc! 128 4))
+             (codes (alloc! 1024 1)) (hbuf (alloc! 4 8)) (got (alloc! 1 8)))
+        (fill-pat! w 0 2048 37 17 8 0.25)
+        (fill-pat! x 0 256 11 7 3 0.5)
+        (ffi-upload-f32 st w 2048 hbuf)
+        (ffi-upload-f32 st x 256 (+ hbuf 8))
+        (let* ((hw (ffi-read-u64 hbuf 0))
+               (hx (ffi-read-u64 hbuf 8))
+               (qw (car (rpc! st (cat "QUANT_PACK_W q4_g32 " (str hw) " 32 64 32"))))
+               (s1 (car (rpc! st (cat "QUANT_PACK_S q4_g32 " (str hw) " 32 64 32"))))
+               (rp (rpc! st (cat "CPU_WPACK q4_g32 " (str qw) " " (str s1) " 32 64")))
+               (hp (car rp)))
+          (if (or (= qw 0) (= s1 0) (= hp 0))
+            (progn
+              (if (and (not (= qw 0)) (not (= s1 0)))
+                (print (cat "[SKIP] " cs ": CPU_WPACK q4_g32 unavailable in this build or CPU (" (cdr rp) ")"))
+                (fail! fp cs "quantize"))
+              (ffi-destroy st))
+            (let ((f0 (ffi-read-i32 fp 0)))
+              (if (not (qgemm! st hx qw s1 y1)) (fail! fp cs "packed QGEMM") nil)
+              (ffi-download-f32 st s1 sc 64 0)
+              (let ((p1 (ffi-tensor-ptr st s1 0 0)))
+                (ffi-free st s1)
+                (double-buf! sc 0 64)
+                (ffi-upload-f32 st sc 64 (+ hbuf 16))
+                (let* ((s2 (ffi-read-u64 hbuf 16))
+                       (p2 (ffi-tensor-ptr st s2 0 0)))
+                  (print (cat "  scale host block reused: " (if (= p1 p2) "yes" "no")))
+                  (ffi-download st qw codes 1024 got)
+                  (ffi-upload st 9 codes 1024 (+ hbuf 24))
+                  (let ((qw2 (ffi-read-u64 hbuf 24)))
+                    (if (or (not (qgemm! st hx qw s2 y2)) (not (qgemm! st hx qw2 s2 yref)))
+                      (fail! fp cs "QGEMM after rescale") nil)
+                    (let ((diff (count-diff32 y2 yref 0 128 0))
+                          (same-old (fx- 128 (count-diff32 y2 y1 0 128 0))))
+                      (if (fx> diff 0)
+                        (progn
+                          (print (cat "  y2[0]=" (str (ffi-read-f32 y2 0)) " reference=" (str (ffi-read-f32 yref 0))
+                                      " old=" (str (ffi-read-f32 y1 0)) " (" (str same-old) "/128 outputs equal the old-scale product)"))
+                          (fail! fp cs "QGEMM reused a pack whose baked-in scales were freed"))
+                        nil))
+                    (ffi-free st hp) (ffi-free st qw) (ffi-free st qw2)
+                    (ffi-free st s2) (ffi-free st hw) (ffi-free st hx)
+                    (ffi-destroy st)
+                    (if (fx= (ffi-read-i32 fp 0) f0) (print (cat "[PASS] " cs)) nil)))))))
+        (c-free got) (c-free hbuf) (c-free codes) (c-free yref) (c-free y2) (c-free y1)
+        (c-free sc) (c-free x) (c-free w)))))
+
+;; Writes a 24-byte RtDlPtrArg struct (dev_ptr, numel, dtype, flags=0).
+(def- wr-ptr-arg! ((p int) (addr int) (numel i64) (dt i64)) -> nil !ffi
+  (ffi-write-u64 p 0 addr)
+  (ffi-write-i64 p 8 numel)
+  (ffi-write-i32 p 16 dt)
+  (ffi-write-i32 p 20 0))
+
+;; Fills in_buf[0..16) with 1.0f..16.0f.
+(def- fill-1-16! ((p int) (i i64)) -> nil !ffi
+  (if (fx>= i 16) nil (progn (ffi-write-f32 p (fx* i 4) (f64 (fx+ i 1))) (fill-1-16! p (fx+ i 1)))))
+
+;; Case 3: DLPack plan_run_ptrs and from_dlpack alignment enforcement.
+(def- case-dlpack-align! ((fp int)) -> nil (!io !ffi)
+  (let ((cs "dlpack-align")
+        (st (ffi-create "cpu" 1)))
+    (if (= st 0)
+      (fail! fp cs "create")
+      (let* ((f0 (ffi-read-i32 fp 0))
+             (pid (car (rpc! st "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY neg p:0")))
+             (mp (alloc! 2 8))
+             (_a1 (c-posix-memalign mp 64 128))
+             (_a2 (c-posix-memalign (+ mp 8) 64 128))
+             (in-buf (ffi-read-ptr mp 0))
+             (out-buf (ffi-read-ptr mp 8))
+             (a-in (alloc! 24 1))
+             (a-out (alloc! 24 1))
+             (mt (alloc! 64 1))
+             (shp (alloc! 1 8))
+             (hd (alloc! 1 8)))
+        (fill-1-16! in-buf 0)
+        (wr-ptr-arg! a-in in-buf 16 0)
+        (wr-ptr-arg! a-out out-buf 16 0)
+        (cond
+          ((not (fx= (dlp-plan-run-ptrs st pid 0 1 a-in 1 a-out 0) 0))
+           (fail! fp cs "aligned run"))
+          ((not (f64= (ffi-read-f32 out-buf 12) -4.0))
+           (fail! fp cs "aligned run value"))
+          (t nil))
+        ;; Misaligned input (+1) must return RT_FFI_E_INVAL (-1).
+        (wr-ptr-arg! a-in (+ in-buf 1) 16 0)
+        (if (not (fx= (dlp-plan-run-ptrs st pid 0 1 a-in 1 a-out 0) -1))
+          (fail! fp cs "misaligned input was not refused") nil)
+        ;; Misaligned output (+2) must return RT_FFI_E_INVAL (-1).
+        (wr-ptr-arg! a-in in-buf 16 0)
+        (wr-ptr-arg! a-out (+ out-buf 2) 16 0)
+        (if (not (fx= (dlp-plan-run-ptrs st pid 0 1 a-in 1 a-out 0) -1))
+          (fail! fp cs "misaligned output was not refused") nil)
+        ;; Byte tensors (u8 = 9) have no alignment requirement.
+        (let ((pid8 (car (rpc! st "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;CAST p:0 f32"))))
+          (wr-ptr-arg! a-in (+ in-buf 3) 4 9)
+          (wr-ptr-arg! a-out out-buf 16 0)
+          (if (and (not (= pid8 0))
+                   (fx= (dlp-plan-run-ptrs st pid8 0 1 a-in 1 a-out 0) -1)
+                   (s/contains (last-err) "misaligned"))
+            (fail! fp cs "u8 input refused as misaligned") nil)
+          ;; Misaligned from_dlpack (in_buf + 1, f32 shape [4]).
+          (ffi-write-i64 shp 0 4)
+          (ffi-write-ptr mt 0 (+ in-buf 1))
+          (ffi-write-i32 mt 8 1)
+          (ffi-write-i32 mt 16 1)
+          (ffi-write-u8 mt 20 2)
+          (ffi-write-u8 mt 21 32)
+          (ffi-write-u16 mt 22 1)
+          (ffi-write-ptr mt 24 shp)
+          (if (not (fx= (dlp-from-dlpack st mt 0 hd) -1))
+            (fail! fp cs "misaligned from_dlpack") nil)
+          (rpc! st (cat "PLAN_FREE " (str pid)))
+          (if (not (= pid8 0)) (rpc! st (cat "PLAN_FREE " (str pid8))) nil))
+        (ffi-destroy st)
+        (c-free hd)
+        (c-free shp)
+        (c-free mt)
+        (c-free a-out)
+        (c-free a-in)
+        (c-free out-buf)
+        (c-free in-buf)
+        (c-free mp)
+        (if (fx= (ffi-read-i32 fp 0) f0) (print (cat "[PASS] " cs)) nil)))))
+
+;; True iff name appears in args.
+(def- selected? ((name str) (args (list str))) -> bool
+  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
+
+;; Entrypoint: runs selected BP-Bug25 cases and prints M13_BP_BUG25_DRIVER_OK on success.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (all? (null args))
+         (fp (alloc! 1 4)))
+    (if (or all? (selected? "ffi-write-wpack" args)) (case-ffi-write-wpack! fp) nil)
+    (if (or all? (selected? "wpack-scale-aba" args)) (case-wpack-scale-aba! fp) nil)
+    (if (or all? (selected? "dlpack-align" args)) (case-dlpack-align! fp) nil)
+    (let ((fails (ffi-read-i32 fp 0)))
+      (c-free fp)
+      (if (fx> fails 0)
+        (progn (print (cat "M13_BP_BUG25_DRIVER_FAILED " (str fails))) 1)
+        (progn (print "M13_BP_BUG25_DRIVER_OK") 0)))))

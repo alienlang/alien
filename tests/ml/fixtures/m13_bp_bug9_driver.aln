@@ -1,0 +1,362 @@
+;;; tests/ml/fixtures/m13_bp_bug9_driver.aln -- Pure-Alien BP-Bug9 quantized AllToAllv (QComms INT8)
+;;; FP-trap probes (retires tests/ml/fixtures/m13_bp_bug9_driver.c).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-nextafterf "nextafterf" ((x f32) (y f32)) -> f32)
+(extern-c bp9-has-avx512 "bp9_shim_has_avx512" () -> i32)
+(extern-c bp9-arm-traps "bp9_shim_arm_traps" () -> i32)
+(extern-c bp9-unpack "bp9_shim_unpack" ((wire c-ptr) (n i64) (rdim i64) (out c-ptr)) -> void)
+(extern-c bp9-finite "bp9_shim_check_finite" ((buf c-ptr) (n i64)) -> i32)
+(extern-c bp9-pack "bp9_shim_pack" ((row c-ptr) (n i64) (rdim i64) (dst c-ptr)) -> i32)
+(extern-c bp9-stored-scale "bp9_shim_stored_scale" ((sd f64) (qmax f64) (mn f32) (mx f32)) -> f32)
+(extern-c bp9-q-scalar "bp9_shim_q_scalar" ((x f32) (mn f32) (inv f32)) -> u32)
+
+;; Allocates zeroed memory and fails closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (progn (print "[FAIL] calloc failed") (c-fflush 0) (c-exit 2) 0) p)))
+
+;; Writes an unsigned 32-bit pattern little-endian at ptr+off.
+(def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
+  (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; True iff a 32-bit IEEE binary32 bit pattern is NaN.
+(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
+
+;; Rounds an f64 to binary32 via scratch memory and returns its unsigned 32-bit pattern.
+(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
+  (ffi-write-f32 scr 0 v)
+  (ffi-read-u32 scr 0))
+
+;; Reads an unsigned 32-bit pattern as f64 via scratch memory.
+(def- u32->f64 ((scr int) (u i64)) -> f64 !ffi
+  (wr-u32! scr 0 u)
+  (ffi-read-f32 scr 0))
+
+;; Records one failed expectation into the failure counter pointer.
+(def- fail! ((fp int) (cs str) (what str) (a i64) (b i64)) -> nil (!io !ffi)
+  (print (cat "[FAIL] " cs ": " what " (" (str a) ", " (str b) ")"))
+  (ffi-write-i32 fp 0 (fx+ (ffi-read-i32 fp 0) 1))
+  nil)
+
+;; Bitwise f32 equality with every NaN equal to every NaN (pure integer, trap-safe).
+(def- same32? ((a i64) (b i64)) -> bool
+  (if (or (nan32? a) (nan32? b)) (and (nan32? a) (nan32? b)) (fx= a b)))
+
+;; Independent dequantization oracle returning binary32 bits (trap-safe on NaN scales).
+(def- ref-deq-bits ((scr int) (q i64) (sb i64) (bb i64)) -> i64 !ffi
+  (if (or (nan32? sb) (nan32? bb))
+    2143289344
+    (let* ((sd (u32->f64 scr sb))
+           (bd (u32->f64 scr bb))
+           (mp (f64* 255.0 (if (f64< sd 0.0) (f64- 0.0 sd) sd))))
+      (if (f64> mp 3.4028234663852886e38)
+        (f64->u32 scr (f64+ (f64* (f64 q) sd) bd))
+        (let* ((prod-u (f64->u32 scr (f64* (f64 q) sd)))
+               (prod-f (u32->f64 scr prod-u)))
+          (f64->u32 scr (f64+ prod-f bd)))))))
+
+;; Writes deterministic INT8 codes into dst+8..dst+8+row_dim-1.
+(def- wire-codes! ((dst int) (d i64) (rdim i64) (seed i64)) -> nil !ffi
+  (if (fx>= d rdim)
+    nil
+    (let* ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 4294967295))
+           (code (cond ((fx= d 0) 0) ((fx= d 1) 255) (t (fxand (fxshr ns 16) 255)))))
+      (ffi-write-u8 dst (fx+ 8 d) code)
+      (wire-codes! dst (fx+ d 1) rdim ns))))
+
+;; Writes one INT8 wire row: f32 scale bits, f32 bias bits, then row_dim codes.
+(def- wire-row! ((dst int) (rdim i64) (sb i64) (bb i64) (seed i64)) -> nil !ffi
+  (wr-u32! dst 0 sb)
+  (wr-u32! dst 4 bb)
+  (wire-codes! dst 0 rdim seed))
+
+;; Compares one unpacked row against ref-deq-bits lane by lane.
+(def- check-row! ((fp int) (scr int) (cs str) (wire int) (out int) (rdim i64) (r i64) (sb i64) (bb i64) (d i64))
+  -> nil (!io !ffi)
+  (if (fx>= d rdim)
+    nil
+    (let* ((rb (fx+ rdim 8))
+           (q (ffi-read-u8 wire (fx+ (fx* r rb) (fx+ 8 d))))
+           (want (ref-deq-bits scr q sb bb))
+           (got (ffi-read-u32 out (fx* (fx+ (fx* r rdim) d) 4))))
+      (if (same32? got want)
+        nil
+        (fail! fp cs "dequantized value differs at (row_dim, d)" rdim d))
+      (check-row! fp scr cs wire out rdim r sb bb (fx+ d 1)))))
+
+;; Unpacks two wire rows of row_dim and compares every lane to the reference.
+(def- unpack-check! ((fp int) (scr int) (cs str) (wire int) (out int) (rdim i64)
+                     (s0 i64) (b0 i64) (s1 i64) (b1 i64)) -> nil (!io !ffi)
+  (let ((rb (fx+ rdim 8)))
+    (wire-row! wire rdim s0 b0 (fxand rdim 4294967295))
+    (wire-row! (+ wire rb) rdim s1 b1 (fxand (fx+ (fx* rdim 7) 1) 4294967295))
+    (bp9-unpack wire (fx* 2 rdim) rdim out)
+    (check-row! fp scr cs wire out rdim 0 s0 b0 0)
+    (check-row! fp scr cs wire out rdim 1 s1 b1 0)))
+
+;; Sweep D=1..40 with quiet NaN scales (both signs and mixed with finite row).
+(def- qnan-loop! ((fp int) (scr int) (wire int) (out int) (d i64)) -> nil (!io !ffi)
+  (if (fx> d 40)
+    nil
+    (let ((qn 2143289344) (nqn 4290772992) (one (f64->u32 scr 1.0)) (m2 (f64->u32 scr -2.0))
+          (half (f64->u32 scr 0.5)))
+      (unpack-check! fp scr "unpack-qnan" wire out d qn one nqn m2)
+      (unpack-check! fp scr "unpack-qnan" wire out d half 0 qn 0)
+      (qnan-loop! fp scr wire out (fx+ d 1)))))
+
+;; Case 1: unpack-qnan.
+(def- case-unpack-qnan! ((fp int)) -> nil (!io !ffi)
+  (bp9-arm-traps)
+  (let ((scr (alloc! 16 1)) (wire (alloc! 176 1)) (out (alloc! 160 4)))
+    (qnan-loop! fp scr wire out 1)
+    (c-free out)
+    (c-free wire)
+    (c-free scr)))
+
+;; Runs unpack-check across all dims for one scale value s.
+(def- sweep-dims! ((fp int) (scr int) (wire int) (out int) (s f64) (dims (list i64))) -> nil (!io !ffi)
+  (if (null dims)
+    nil
+    (let* ((d (car dims))
+           (sb (f64->u32 scr s))
+           (nsb (f64->u32 scr (f64- 0.0 s)))
+           (b0 (f64->u32 scr (f64* -127.5 s)))
+           (b1 (f64->u32 scr (f64+ (f64* 127.5 s) 1.5))))
+      (unpack-check! fp scr "unpack-sweep" wire out d sb b0 nsb b1)
+      (sweep-dims! fp scr wire out s (cdr dims)))))
+
+;; Iterates all scales in the unpack-sweep case.
+(def- sweep-scales! ((fp int) (scr int) (wire int) (out int) (scales (list f64)) (dims (list i64))) -> nil (!io !ffi)
+  (if (null scales)
+    nil
+    (progn
+      (sweep-dims! fp scr wire out (car scales) dims)
+      (sweep-scales! fp scr wire out (cdr scales) dims))))
+
+;; Case 2: unpack-sweep around +-FLT_MAX/255 across SIMD tail lengths.
+(def- case-unpack-sweep! ((fp int)) -> nil (!io !ffi)
+  (bp9-arm-traps)
+  (let* ((scr (alloc! 16 1)) (wire (alloc! 176 1)) (out (alloc! 160 4))
+         (flt-max (u32->f64 scr 2139095039))
+         (inf (u32->f64 scr 2139095040))
+         (edge (u32->f64 scr (f64->u32 scr (f64/ flt-max 255.0))))
+         (scales (list edge (c-nextafterf edge 0.0) (c-nextafterf edge inf) 1.0e36 0.25 0.0 -0.0))
+         (dims (list 1 15 16 17 32 33 64 80)))
+    (sweep-scales! fp scr wire out scales dims)
+    (c-free out)
+    (c-free wire)
+    (c-free scr)))
+
+;; Fills buf[0..n) with finite values (i % 9) - 4.0f.
+(def- fill-finite! ((buf int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f32 buf (fx* i 4) (f64- (f64 (fxmod i 9)) 4.0))
+      (fill-finite! buf (fx+ i 1) n))))
+
+;; Tests every non-finite bit pattern at position p of buf[0..n).
+(def- finite-bad-at! ((fp int) (buf int) (n i64) (p i64) (bads (list i64))) -> nil (!io !ffi)
+  (if (null bads)
+    nil
+    (let ((keep (ffi-read-u32 buf (fx* p 4))))
+      (wr-u32! buf (fx* p 4) (car bads))
+      (if (not (fx= (bp9-finite buf n) 0))
+        (fail! fp "finite-scan" "non-finite lane accepted (n, p)" n p)
+        nil)
+      (wr-u32! buf (fx* p 4) keep)
+      (finite-bad-at! fp buf n p (cdr bads)))))
+
+;; Sweeps positions p=0..n-1 for finite-scan.
+(def- finite-pos-loop! ((fp int) (buf int) (n i64) (p i64) (bads (list i64))) -> nil (!io !ffi)
+  (if (fx>= p n)
+    nil
+    (progn
+      (finite-bad-at! fp buf n p bads)
+      (finite-pos-loop! fp buf n (fx+ p 1) bads))))
+
+;; Sweeps n = 1, 4, ..., 70 for finite-scan.
+(def- finite-n-loop! ((fp int) (buf int) (n i64) (bads (list i64))) -> nil (!io !ffi)
+  (if (fx> n 70)
+    nil
+    (progn
+      (fill-finite! buf 0 n)
+      (if (fx= (bp9-finite buf n) 0) (fail! fp "finite-scan" "finite buffer rejected (n, -)" n 0) nil)
+      (finite-pos-loop! fp buf n 0 bads)
+      (finite-n-loop! fp buf (fx+ n 3) bads))))
+
+;; Case 3: finite-scan.
+(def- case-finite-scan! ((fp int)) -> nil (!io !ffi)
+  (bp9-arm-traps)
+  (let ((buf (alloc! 80 4))
+        (bads (list 2143289344 4290772992 2139095040 4286578688)))
+    (finite-n-loop! fp buf 1 bads)
+    (c-free buf)))
+
+;; Finds (mn . mx) over finite f32 row[0..d).
+(def- row-minmax ((row int) (i i64) (d i64) (mn f64) (mx f64)) -> (pair f64 f64) !ffi
+  (if (fx>= i d)
+    (cons mn mx)
+    (let ((v (ffi-read-f32 row (fx* i 4))))
+      (row-minmax row (fx+ i 1) d (if (f64< v mn) v mn) (if (f64> v mx) v mx)))))
+
+;; Writes reference INT8 codes into want+8..want+8+d-1.
+(def- ref-pack-codes! ((row int) (want int) (i i64) (d i64) (mn f64) (inv f64)) -> nil !ffi
+  (if (fx>= i d)
+    nil
+    (progn
+      (ffi-write-u8 want (fx+ 8 i) (bp9-q-scalar (ffi-read-f32 row (fx* i 4)) mn inv))
+      (ref-pack-codes! row want (fx+ i 1) d mn inv))))
+
+;; Reference INT8 row quantizer for finite rows.
+(def- ref-pack-row! ((row int) (d i64) (want int)) -> nil !ffi
+  (let* ((v0 (ffi-read-f32 row 0))
+         (mm (row-minmax row 1 d v0 v0))
+         (mn (if (f64= (car mm) 0.0) 0.0 (car mm)))
+         (mx (cdr mm))
+         (range (f64- mx mn))
+         (scale-d (if (f64> range 0.0) (f64/ range 255.0) 0.0))
+         (scale-f (bp9-stored-scale scale-d 255.0 mn mx))
+         (inv (f64/ 1.0 scale-d)))
+    (ffi-write-f32 want 0 scale-f)
+    (ffi-write-f32 want 4 mn)
+    (ref-pack-codes! row want 0 d mn inv)))
+
+;; Checks that got[0..n) == want[0..n) byte for byte.
+(def- bytes-eq? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq? a b (fx+ i 1) n))
+    (t nil)))
+
+;; Fills row[0..d) with ((i * 37) % 23) * 0.125 - 1.0.
+(def- fill-pack-row! ((row int) (i i64) (d i64)) -> nil !ffi
+  (if (fx>= i d)
+    nil
+    (progn
+      (ffi-write-f32 row (fx* i 4) (f64- (f64* (f64 (fxmod (fx* i 37) 23)) 0.125) 1.0))
+      (fill-pack-row! row (fx+ i 1) d))))
+
+;; Checks non-finite rejection at position p across all 4 bad patterns.
+(def- pack-bad-at! ((fp int) (row int) (got int) (d i64) (p i64) (bads (list i64))) -> nil (!io !ffi)
+  (if (null bads)
+    nil
+    (let ((keep (ffi-read-u32 row (fx* p 4))))
+      (wr-u32! row (fx* p 4) (car bads))
+      (if (not (fx= (bp9-pack row d d got) 0))
+        (fail! fp "pack-nonfinite" "non-finite row packed (D, p)" d p)
+        nil)
+      (wr-u32! row (fx* p 4) keep)
+      (pack-bad-at! fp row got d p (cdr bads)))))
+
+;; Sweeps positions p=0..d-1 for pack-nonfinite.
+(def- pack-pos-loop! ((fp int) (row int) (got int) (d i64) (p i64) (bads (list i64))) -> nil (!io !ffi)
+  (if (fx>= p d)
+    nil
+    (progn
+      (pack-bad-at! fp row got d p bads)
+      (pack-pos-loop! fp row got d (fx+ p 1) bads))))
+
+;; Runs pack-nonfinite across all dims.
+(def- pack-dims-loop! ((fp int) (row int) (got int) (want int) (dims (list i64)) (bads (list i64))) -> nil (!io !ffi)
+  (if (null dims)
+    nil
+    (let ((d (car dims)))
+      (fill-pack-row! row 0 d)
+      (if (fx> d 1)
+        (if (fx= (bp9-pack row d d got) 0)
+          (fail! fp "pack-nonfinite" "finite row rejected (D, -)" d 0)
+          (progn
+            (ref-pack-row! row d want)
+            (if (bytes-eq? got want 0 (fx+ d 8))
+              nil
+              (fail! fp "pack-nonfinite" "packed bytes differ (D, -)" d 0))))
+        nil)
+      (pack-pos-loop! fp row got d 0 bads)
+      (pack-dims-loop! fp row got want (cdr dims) bads))))
+
+;; Case 4: pack-nonfinite.
+(def- case-pack-nonfinite! ((fp int)) -> nil (!io !ffi)
+  (bp9-arm-traps)
+  (let ((row (alloc! 80 4)) (got (alloc! 88 1)) (want (alloc! 88 1))
+        (dims (list 1 15 16 17 31 32 48 63 80))
+        (bads (list 2143289344 4290772992 2139095040 4286578688)))
+    (pack-dims-loop! fp row got want dims bads)
+    (c-free want)
+    (c-free got)
+    (c-free row)))
+
+;; Dispatches one case by id inside a forked child.
+(def- run-case-body! ((id i64) (fp int)) -> nil (!io !ffi)
+  (cond
+    ((fx= id 0) (case-unpack-qnan! fp))
+    ((fx= id 1) (case-unpack-sweep! fp))
+    ((fx= id 2) (case-finite-scan! fp))
+    (t (case-pack-nonfinite! fp))))
+
+;; Runs one case in a forked child so SIGFPE or sanitizer abort isolates to that case.
+(def- run-one-case! ((name str) (id i64)) -> bool (!io !ffi)
+  (c-fflush 0)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (print (cat "[FAIL] " name ": fork failed")) nil)
+      ((fx= pid 0)
+       (let ((fp (alloc! 1 4)))
+         (run-case-body! id fp)
+         (c-fflush 0)
+         (c-exit (if (fx= (ffi-read-i32 fp 0) 0) 0 1))
+         nil))
+      (t
+       (let* ((st-p (alloc! 1 4))
+              (wp (c-waitpid pid st-p 0))
+              (st (ffi-read-i32 st-p 0))
+              (_f (c-free st-p)))
+         (if (not (fx= wp pid))
+           (progn (print (cat "[FAIL] " name ": waitpid failed")) nil)
+           (let ((sig (fxand st 127))
+                 (code (fxand (fxshr st 8) 255)))
+             (cond
+               ((not (fx= sig 0))
+                (print (cat "[FAIL] " name ": killed by signal " (str sig)
+                            (if (fx= sig 8) " (SIGFPE: an armed FP trap fired)" "")))
+                nil)
+               ((not (fx= code 0))
+                (print (cat "[FAIL] " name ": exit status " (str code)))
+                nil)
+               (t (print (cat "[PASS] " name)) t)))))))))
+
+;; True iff name appears in args (or args is empty).
+(def- selected? ((name str) (args (list str))) -> bool
+  (cond
+    ((null args) nil)
+    ((equal name (car args)) t)
+    (t (selected? name (cdr args)))))
+
+;; Runs all selected cases and returns failure count.
+(def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (bad i64)) -> i64 (!io !ffi)
+  (if (null cases)
+    bad
+    (let* ((c (car cases))
+           (run? (or all? (selected? (car c) args)))
+           (ok (if run? (run-one-case! (car c) (cdr c)) t)))
+      (run-cases! (cdr cases) args all? (if ok bad (fx+ bad 1))))))
+
+;; Entrypoint: runs all selected BP-Bug9 cases and prints M13_BP_BUG9_DRIVER_OK on success.
+(def main () -> i64 (!io !ffi)
+  (print (if (not (fx= (bp9-has-avx512) 0))
+           "[INFO] AVX-512F kernels compiled in"
+           "[INFO] no AVX-512F kernels in this build (scalar paths only)"))
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (cases (list (cons "unpack-qnan" 0) (cons "unpack-sweep" 1)
+                      (cons "finite-scan" 2) (cons "pack-nonfinite" 3)))
+         (bad (run-cases! cases args (null args) 0)))
+    (if (fx> bad 0)
+      (progn (print (cat (str bad) " case(s) failed")) 1)
+      (progn (print "M13_BP_BUG9_DRIVER_OK") 0))))

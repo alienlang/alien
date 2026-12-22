@@ -121,10 +121,13 @@
                    (at res 1) (at res 2))))
       (t (error (cat "MSL CPU emulator failed (rc=" (str rc) "): " (at res 1) (at res 2)))))))
 
-;; Dumps rt_metal_msl_source(), compiles it as C++ against the emulator shim (with trapping UBSan when the
-;; compiler supports it), and runs both FP modes.
+;; Dumps rt_metal_msl_source(), compiles it as C++ against the thin MSL shim linked with the Pure-Alien
+;; numerical oracle driver (with trapping UBSan when the compiler supports it), and runs both FP modes.
 (def- run-emulator! ((dir str) (cxx str) (timer str) (msl-flags (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let ((src "tests/ml/fixtures/m13_msl_cpu_emu.cpp")
+  (let ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+        (src "tests/ml/fixtures/m13_msl_cpu_emu.cpp")
+        (drv-aln "tests/ml/fixtures/m13_msl_cpu_emu_driver.aln")
+        (drv-o (sh/path-join dir "m13-msl-drv.o"))
         (dump (sh/path-join dir "m13-msl-dump"))
         (emu (sh/path-join dir "m13-msl-emu"))
         (msl (sh/path-join dir "alien_kernels.metal"))
@@ -132,6 +135,7 @@
     (write-file (sh/path-join dir "metal_stdlib") "/* empty stand-in for <metal_stdlib> */\n")
     (write-file (sh/path-join dir "metal_simdgroup_matrix") "")
     (write-file probe "int main() { return 0; }\n")
+    (checked! timer "120" (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o))
     (checked! timer "120"
       (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DM13_EMU_DUMP" "-I.")
               msl-flags (list src "-o" dump)))
@@ -144,8 +148,8 @@
         (append (list cxx "-std=c++17" "-O1" "-fsigned-char" "-fno-strict-aliasing" "-ffp-contract=off" "-fno-fast-math"
                       "-pthread")
                 ub msl-flags
-                (list "-Wall" "-Wextra" "-Werror" "-Wno-attributes" (cat "-I" dir) (cat "-DMSL_FILE=\"" msl "\"") src
-                      "-o" emu)))
+                (list "-Wall" "-Wextra" "-Werror" "-Wno-attributes" (cat "-I" dir) (cat "-DMSL_FILE=\"" msl "\"")
+                      src drv-o "-lm" "-o" emu)))
       (let ((out (run-emu! timer emu ub)))
         (print out)
         (if (fx>= (string-find out "M13_MSL_CPU_EMU_PASSED" 0) 0)

@@ -54,13 +54,130 @@
       t
       (error (cat (format-sexp args) " failed: " (at result 1) (at result 2))))))
 
-;; Compiles and executes the host-only EP8T C11 driver under -O1 and -O2 -DNDEBUG.
-(def- run-fixture! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
-  (let ((exe (sh/path-join dir "ep8-train-driver"))
-        (exe-nd (sh/path-join dir "ep8-train-driver-ndebug"))
-        (src "tests/ml/fixtures/m12_ep8_train_driver.c"))
-    (checked! timer "180" (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" exe "-pthread" "-ldl" "-lm"))
-    (checked! timer "180" (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" exe-nd
+;; Razor-thin C boundary shim wiring mock CUDA/cuBLAS vtable stubs onto RtState for EP8T.
+(def- ep8-shim-src () -> str
+  (cat "#define main alien_ml_rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "static long g_live, g_nalloc, g_nfree, g_afail, g_acalls;\n"
+       "static int g_c[8], g_ffn, g_fgemm;\n"
+       "static unsigned g_salt = 1;\n"
+       "static uintptr_t g_ev = 0x100;\n"
+       "static char g_sb[80][32];\n"
+       "static char *snum(int i, uint64_t v) { snprintf(g_sb[i], 32, \"%llu\", (unsigned long long)v); return g_sb[i]; }\n"
+       "static char *sstr(int i, const char *v) { snprintf(g_sb[i], 32, \"%s\", v); return g_sb[i]; }\n"
+       "static CUresult s_alloc(CUdeviceptr *p, size_t n) {\n"
+       "  g_acalls++; if (g_afail && g_acalls >= g_afail) return (CUresult)2;\n"
+       "  size_t r = (n + 255u) & ~(size_t)255u; void *q = aligned_alloc(256, r ? r : 256);\n"
+       "  if (!q) return (CUresult)2;\n"
+       "  memset(q, 0xA5, r ? r : 256); *p = (CUdeviceptr)(uintptr_t)q; g_live++; g_nalloc++; return CUDA_SUCCESS;\n"
+       "}\n"
+       "static CUresult s_free(CUdeviceptr p) { if (p) { free((void *)(uintptr_t)p); g_live--; g_nfree++; } return CUDA_SUCCESS; }\n"
+       "static CUresult s_ms8(CUdeviceptr p, unsigned char v, size_t n, CUstream s) { (void)s; memset((void *)(uintptr_t)p, v, n); return CUDA_SUCCESS; }\n"
+       "static CUresult s_ms32(CUdeviceptr p, unsigned int v, size_t n, CUstream s) { (void)s; uint32_t *w = (uint32_t *)(uintptr_t)p; for (size_t i = 0; i < n; ++i) w[i] = v; return CUDA_SUCCESS; }\n"
+       "static CUresult s_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }\n"
+       "static CUresult s_h2d(CUdeviceptr d, const void *s, size_t n) { memcpy((void *)(uintptr_t)d, s, n); g_c[0]++; return CUDA_SUCCESS; }\n"
+       "static CUresult s_d2h(void *d, CUdeviceptr s, size_t n) { memcpy(d, (const void *)(uintptr_t)s, n); g_c[1]++; return CUDA_SUCCESS; }\n"
+       "static CUresult s_d2d(CUdeviceptr d, CUdeviceptr s, size_t n) { memmove((void *)(uintptr_t)d, (const void *)(uintptr_t)s, n); g_c[2]++; return CUDA_SUCCESS; }\n"
+       "static CUresult s_h2da(CUdeviceptr d, const void *s, size_t n, CUstream st) { (void)st; memcpy((void *)(uintptr_t)d, s, n); g_c[3]++; return CUDA_SUCCESS; }\n"
+       "static CUresult s_d2ha(void *d, CUdeviceptr s, size_t n, CUstream st) { (void)st; memcpy(d, (const void *)(uintptr_t)s, n); g_c[4]++; return CUDA_SUCCESS; }\n"
+       "static CUresult s_d2da(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { (void)st; memmove((void *)(uintptr_t)d, (const void *)(uintptr_t)s, n); g_c[5]++; return CUDA_SUCCESS; }\n"
+       "static CUresult s_evc(CUevent *e, unsigned f) { (void)f; *e = (CUevent)(g_ev += 0x10); return CUDA_SUCCESS; }\n"
+       "static CUresult s_evr(CUevent e, CUstream s) { (void)e; (void)s; return CUDA_SUCCESS; }\n"
+       "static CUresult s_evs(CUevent e) { (void)e; return CUDA_SUCCESS; }\n"
+       "static CUresult s_ml(CUmodule *m, const void *i, unsigned n, CUjit_option *o, void **v) { (void)i; (void)n; (void)o; (void)v; *m = (CUmodule)(uintptr_t)0xC0DE; return CUDA_SUCCESS; }\n"
+       "static CUresult s_mu(CUmodule m) { (void)m; return CUDA_SUCCESS; }\n"
+       "static CUresult s_gf(CUfunction *f, CUmodule m, const char *name) {\n"
+       "  static const char *const ks[14] = {\"ep8t_route_fwd\",\"ep8t_route_bwd\",\"ep8t_aux_loss_calc\",\"ep8t_auxfree_bias_upd\",\"ep8t_build_perm\",\"ep8t_gather_rows_bf16\",\"ep8t_copy_spans_bf16\",\"ep8t_combine_fwd_bf16\",\"ep8t_combine_bwd_bf16\",\"ep8t_scatter_dx_bf16\",\"ep8t_w4_dequant_bf16\",\"ep8t_w4_quant_g128\",\"ep8t_swiglu_fwd_bf16\",\"ep8t_swiglu_bwd_bf16\"};\n"
+       "  (void)m; for (int i = 0; i < 14; ++i) if (strcmp(name, ks[i]) == 0) { *f = (CUfunction)(uintptr_t)(i + 1); return CUDA_SUCCESS; }\n"
+       "  return (CUresult)500;\n"
+       "}\n"
+       "static CUresult s_lk(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sh, CUstream s, void **p, void **ex) {\n"
+       "  (void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sh;(void)s;(void)ex; int id = (int)(uintptr_t)f; g_c[6]++;\n"
+       "  if (g_ffn && id == g_ffn) return (CUresult)700;\n"
+       "  if (id == 1) { int32_t *cnt = (int32_t *)(uintptr_t)(*(CUdeviceptr *)p[5]), *ids = (int32_t *)(uintptr_t)(*(CUdeviceptr *)p[3]); uint32_t T = *(uint32_t *)p[7], E = *(uint32_t *)p[8], K = *(uint32_t *)p[9]; for (uint32_t t = 0; t < T; ++t) for (uint32_t k = 0; k < K; ++k) { uint32_t e = (t * 3u + k) % E; cnt[e]++; ids[t * K + k] = (int32_t)e; } }\n"
+       "  else if (id == 6) { unsigned char *d = (unsigned char *)(uintptr_t)(*(CUdeviceptr *)p[2]); size_t n = (size_t)(*(uint32_t *)p[3]) * (size_t)(*(uint32_t *)p[4]) * 2u; for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)((i * 131u + 7u + g_salt * 29u) & 0xFFu); }\n"
+       "  return CUDA_SUCCESS;\n"
+       "}\n"
+       "static cublasStatus_t b_m(cublasHandle_t h, cublasMath_t m) { (void)h; (void)m; return CUBLAS_STATUS_SUCCESS; }\n"
+       "static cublasStatus_t b_g(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const void *al, const void *A, cudaDataType_t at, int la, const void *B, cudaDataType_t bt, int lb, const void *be, void *C, cudaDataType_t ct, int lc, cublasComputeType_t cp, cublasGemmAlgo_t g) {\n"
+       "  (void)h;(void)a;(void)b;(void)m;(void)n;(void)k;(void)al;(void)A;(void)at;(void)la;(void)B;(void)bt;(void)lb;(void)be;(void)C;(void)ct;(void)lc;(void)cp;(void)g;\n"
+       "  g_c[7]++; return (g_fgemm && g_c[7] == g_fgemm) ? (cublasStatus_t)13 : CUBLAS_STATUS_SUCCESS;\n"
+       "}\n"
+       "static cublasStatus_t b_gb(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const void *al, const void *A, cudaDataType_t at, int la, long long sa, const void *B, cudaDataType_t bt, int lb, long long sb, const void *be, void *C, cudaDataType_t ct, int lc, long long sc, int bc, cublasComputeType_t cp, cublasGemmAlgo_t g) {\n"
+       "  (void)sa;(void)sb;(void)sc;(void)bc; return b_g(h,a,b,m,n,k,al,A,at,la,B,bt,lb,be,C,ct,lc,cp,g);\n"
+       "}\n"
+       "RtState *ep8_shim_new_state(int32_t mask) {\n"
+       "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); if (!st) exit(4);\n"
+       "  st->is_cuda = true; st->cu.loaded = true; snprintf(st->sm_arch, sizeof(st->sm_arch), \"sm_80\"); st->cu.stream = (CUstream)(uintptr_t)0x7700;\n"
+       "  st->cu.cuMemAlloc_v2 = s_alloc; st->cu.cuMemFree_v2 = s_free; st->cu.cuMemsetD8Async = s_ms8; st->cu.cuMemsetD32Async = s_ms32;\n"
+       "  st->cu.cuStreamSynchronize = s_sync; st->cu.cuMemcpyHtoD_v2 = s_h2d; st->cu.cuMemcpyDtoH_v2 = s_d2h;\n"
+       "  st->cu.cuMemcpyHtoDAsync_v2 = (mask & 1) ? s_h2da : NULL; st->cu.cuMemcpyDtoHAsync_v2 = (mask & 2) ? s_d2ha : NULL;\n"
+       "  st->cu.cuMemcpyDtoDAsync_v2 = (mask & 4) ? s_d2da : NULL; st->cu.cuMemcpyDtoD_v2 = (mask & 8) ? s_d2d : NULL;\n"
+       "  st->cu.cuEventCreate = s_evc; st->cu.cuEventRecord = s_evr; st->cu.cuEventSynchronize = s_evs; st->cu.cuEventDestroy_v2 = s_evs;\n"
+       "  st->cu.cuModuleLoadDataEx = s_ml; st->cu.cuModuleGetFunction = s_gf; st->cu.cuModuleUnload = s_mu; st->cu.cuLaunchKernel = s_lk;\n"
+       "  st->cublas.loaded = true; st->cublas.handle = (cublasHandle_t)(uintptr_t)0xB1A5; st->cublas.cublasSetMathMode = b_m; st->cublas.cublasGemmEx = b_g; st->cublas.cublasGemmStridedBatchedEx = b_gb;\n"
+       "  return st;\n"
+       "}\n"
+       "void ep8_shim_end_state(RtState *st, const uint64_t *hs, int32_t nh) {\n"
+       "  for (int i = 0; i < nh; ++i) rt_free_slot_idx(st, rt_handle_slot(hs[i]));\n"
+       "  rt_ep8t_shutdown(st); for (int i = 0; i < st->cu_pool_len; ++i) s_free(st->cu_pool[i].dev_ptr);\n"
+       "  st->cu_pool_len = 0; free(st);\n"
+       "}\n"
+       "uint64_t ep8_shim_mk_slot(RtState *st, int32_t dt, int64_t n) { uint64_t h = 0; char eb[256]; if (rt_alloc_slot(st, (RtDtype)dt, n, &h, eb, sizeof(eb)) < 0) exit(3); return h; }\n"
+       "uint64_t ep8_shim_slot_dev(RtState *st, uint64_t h) { RtSlot *s = rt_lookup_handle(st, h); return s ? (uint64_t)s->dev_ptr : 0; }\n"
+       "int32_t ep8_shim_do_fwd(RtState *st, const uint64_t *h, int32_t cb, char *pl, char *ec) {\n"
+       "  char *a[37], eb[512] = {0}; a[0]=sstr(0,\"-1\"); a[1]=sstr(1,\"1\"); a[2]=snum(2,3); a[3]=snum(3,(uint64_t)cb);\n"
+       "  a[4]=snum(4,h[0]); a[5]=snum(5,h[1]); a[6]=sstr(6,\"0\");\n"
+       "  for (int i=0;i<6;++i) { a[7+i]=snum(7+i,h[2+i]); }\n"
+       "  for (int i=13;i<=18;++i) { a[i]=sstr(i,\"0\"); }\n"
+       "  for (int i=0;i<9;++i) { a[19+i]=snum(19+i,h[8+i]); }\n"
+       "  a[28]=snum(28,8); a[29]=snum(29,128); a[30]=snum(30,128); a[31]=snum(31,4); a[32]=snum(32,2);\n"
+       "  a[33]=sstr(33,\"0\"); a[34]=sstr(34,\"0\"); a[35]=sstr(35,\"1\"); a[36]=sstr(36,\"0.01\"); pl[0]=ec[0]=0; g_salt++;\n"
+       "  return rt_ep8t_moe_ep_fwd(st, a, pl, 64, ec, eb, sizeof(eb));\n"
+       "}\n"
+       "int32_t ep8_shim_do_bwd(RtState *st, const uint64_t *h, char *ec) {\n"
+       "  char *a[40], eb[512] = {0}; a[0]=sstr(40,\"-1\"); a[1]=sstr(41,\"2\"); a[2]=snum(42,3);\n"
+       "  a[3]=snum(43,h[0]); a[4]=snum(44,h[1]); a[5]=snum(45,h[17]);\n"
+       "  for (int i=0;i<6;++i) { a[6+i]=snum(46+i,h[2+i]); }\n"
+       "  for (int i=12;i<=17;++i) { a[i]=sstr(40+i,\"0\"); }\n"
+       "  a[18]=snum(58,h[8]); a[19]=snum(59,h[9]); a[20]=snum(60,h[10]);\n"
+       "  a[21]=snum(61,h[11]); a[22]=snum(62,h[13]); a[23]=snum(63,h[18]); a[24]=snum(64,h[19]);\n"
+       "  for (int i=25;i<=30;++i) { a[i]=sstr(40+i,\"0\"); }\n"
+       "  a[31]=snum(71,8); a[32]=snum(72,128); a[33]=snum(73,128);\n"
+       "  a[34]=snum(74,4); a[35]=snum(75,2); a[36]=sstr(76,\"0\"); a[37]=sstr(77,\"0\"); a[38]=sstr(78,\"1\"); a[39]=sstr(79,\"0.01\");\n"
+       "  ec[0]=0; return rt_ep8t_moe_ep_bwd(st, a, ec, eb, sizeof(eb));\n"
+       "}\n"
+       "void ep8_shim_release_caches(RtState *st) { rt_ep8t_release_all_caches(st); }\n"
+       "void ep8_shim_reset_cnts(void) { memset(g_c, 0, sizeof(g_c)); }\n"
+       "int64_t ep8_shim_get(int32_t k) {\n"
+       "  if (k>=3 && k<=10) return g_c[k-3];\n"
+       "  switch (k) { case 0: return g_live; case 1: return g_nalloc; case 2: return g_nfree; case 13: return (int64_t)g_salt; case 15: return g_acalls; default: return 0; }\n"
+       "}\n"
+       "void ep8_shim_set(int32_t k, int64_t v) { if (k==10) g_c[7]=(int)v; else if (k==11) g_ffn=(int)v; else if (k==12) g_fgemm=(int)v; else if (k==14) g_afail=(long)v; }\n"
+       "uint64_t ep8_shim_plan_get(int32_t k) {\n"
+       "  RtEp8tPlan *p = &g_ep8t.plans[3];\n"
+       "  switch (k) { case 0: return p->valid; case 1: return p->has_cache; case 2: return p->has_comm_cache; case 3: return (uint64_t)p->total_recv;\n"
+       "    case 4: return p->c_recv.ptr; case 5: return p->c_ret.ptr; case 6: return p->c_probs.ptr; case 7: return p->c_ids.ptr;\n"
+       "    case 8: return p->c_wts.ptr; default: return p->c_perm.ptr; }\n"
+       "}\n"
+       "void ep8_shim_plan_set_rank(int32_t r) { g_ep8t.plans[3].rank = r; }\n"
+       "void *ep8_shim_plan_gcnt_ptr(void) { return g_ep8t.plans[3].global_counts; }\n"
+       "void *ep8_shim_scr_gcnt_ptr(void) { return (void *)(uintptr_t)g_ep8t.scr[RT_EP8T_SCR_GCNT].ptr; }\n"))
+
+;; Compiles and executes the Pure-Alien host-only EP8T driver under -O1 and -O2 -DNDEBUG.
+(def- run-fixture! ((dir str) (cc str) (timer str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (shim (sh/path-join dir "ep8_shim.c"))
+         (aln-o (sh/path-join dir "m12_ep8_train_driver.o"))
+         (exe (sh/path-join dir "ep8-train-driver"))
+         (exe-nd (sh/path-join dir "ep8-train-driver-ndebug")))
+    (write-file shim (ep8-shim-src))
+    (checked! timer "120" (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m12_ep8_train_driver.aln"
+                                "--out-obj" aln-o))
+    (checked! timer "180" (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe "-pthread" "-ldl" "-lm"))
+    (checked! timer "180" (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe-nd
                                 "-pthread" "-ldl" "-lm"))
     (checked! timer "60" (list exe "--inproc"))
     (checked! timer "60" (list exe "--all"))
@@ -68,8 +185,8 @@
     (print "[PASS] rt_cuda_ep8_train mock-CUDA driver (-O1, -O2 -DNDEBUG, 16 masks + fail-after5 + rank + 4x40 OOM)")
     t))
 
-;; Runs pure Alien guards and (when cc and timeout exist) the C11 mock-CUDA driver.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+;; Runs pure Alien guards and (when cc and timeout exist) the Pure-Alien mock-CUDA driver.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (test-ep8-comm-ckpt-guards!)
   (let ((cc (sh/which "cc"))
         (timer (sh/which "timeout")))
