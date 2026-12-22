@@ -22,69 +22,48 @@
 
 #ifndef ALIEN_TOUCH_RELEASE
 
-static const uint8_t AM_RELOAD_C2H_LABEL[16] = {
-    'A', 'M', '-', 'R', 'E', 'L', 'O', 'A', 'D', '-', 'C', '2', 'H', '-', 'V', '1'
-};
-static const uint8_t AM_RELOAD_H2C_LABEL[16] = {
-    'A', 'M', '-', 'R', 'E', 'L', 'O', 'A', 'D', '-', 'H', '2', 'C', '-', 'V', '1'
-};
-
+#ifndef __wasm__
+_Static_assert(sizeof(AmReloadAuth) == 64U && sizeof(bool) == 1U &&
+               offsetof(AmReloadAuth, key) == 0U && offsetof(AmReloadAuth, nonce_h) == 32U &&
+               offsetof(AmReloadAuth, last_reload_seq) == 48U &&
+               offsetof(AmReloadAuth, challenge_open) == 56U &&
+               _Generic(((AmReloadAuth *)0)->last_reload_seq, uint64_t: 1, default: 0) &&
+               _Generic(((AmReloadAuth *)0)->challenge_open, bool: 1, default: 0) &&
+               AM_RELOAD_KEY_BYTES == 32U && AM_RELOAD_NONCE_BYTES == 16U &&
+               AM_RELOAD_REQ_HDR == 60U && AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES == 80U &&
+               AM_BC_MAX_BYTES == 4194304U && AM_ERR_INVALID == -1 &&
+               AM_ERR_AUTH == -28 && AM_ERR_RELOAD_SEQ == -29, "AmReloadAuth ABI drift");
 #define AM_RELOAD_C2H_MSG (16U + 16U + 16U + 8U + 4U + 32U)
 #define AM_RELOAD_H2C_MSG (16U + 16U + 16U + 8U + 4U)
 
-/* ========================================================================= */
-/* Handshake                                                                 */
-/* ========================================================================= */
-
 void am_reload_auth_init(AmReloadAuth *auth, const uint8_t key[AM_RELOAD_KEY_BYTES]) {
-    am_memset(auth, 0, sizeof(*auth));
-    am_memcpy(auth->key, key, AM_RELOAD_KEY_BYTES);
-    auth->last_reload_seq = 0;
-    auth->challenge_open = false;
+    (void)am_core_s_reload_auth_op((uint8_t *)(void *)auth, NULL, 0, key, NULL, 0);
 }
-
 void am_reload_challenge(AmReloadAuth *auth, const uint8_t nonce_h[AM_RELOAD_NONCE_BYTES]) {
-    am_memcpy(auth->nonce_h, nonce_h, AM_RELOAD_NONCE_BYTES);
-    auth->challenge_open = true;
+    (void)am_core_s_reload_auth_op((uint8_t *)(void *)auth, NULL, 0, nonce_h, NULL, 1);
 }
-
-static void reload_mac_prefix(uint8_t *msg, const uint8_t label[16],
-                              const uint8_t nonce_h[16], const uint8_t nonce_c[16],
-                              uint64_t reload_seq) {
-    am_memcpy(msg, label, 16);
-    am_memcpy(msg + 16, nonce_h, 16);
-    am_memcpy(msg + 32, nonce_c, 16);
-    am_wr_u64(msg + 48, reload_seq);
-}
-
-void am_reload_client_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
-                          const uint8_t nonce_h[16], const uint8_t nonce_c[16],
-                          uint64_t reload_seq, const uint8_t *ambc, uint32_t ambc_len,
-                          uint8_t out_mac[32]) {
+void am_reload_client_mac(const uint8_t key[AM_RELOAD_KEY_BYTES], const uint8_t nonce_h[16],
+                          const uint8_t nonce_c[16], uint64_t reload_seq,
+                          const uint8_t *ambc, uint32_t ambc_len, uint8_t out_mac[32]) {
     uint8_t msg[AM_RELOAD_C2H_MSG];
-    reload_mac_prefix(msg, AM_RELOAD_C2H_LABEL, nonce_h, nonce_c, reload_seq);
-    am_wr_u32(msg + 56, ambc_len);
+    int64_t m[2] = {(int64_t)reload_seq, (int64_t)ambc_len};
+    (void)am_core_s_reload_auth_op((uint8_t *)(uintptr_t)nonce_h, msg, 0, nonce_c, m, 3);
     am_sha256(ambc, ambc_len, msg + 60);
     am_hmac_sha256(key, AM_RELOAD_KEY_BYTES, msg, sizeof(msg), out_mac);
 }
-
-void am_reload_host_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
-                        const uint8_t nonce_h[16], const uint8_t nonce_c[16],
-                        uint64_t reload_seq, int32_t status, uint8_t out_mac[32]) {
+void am_reload_host_mac(const uint8_t key[AM_RELOAD_KEY_BYTES], const uint8_t nonce_h[16],
+                        const uint8_t nonce_c[16], uint64_t reload_seq, int32_t status, uint8_t out_mac[32]) {
     uint8_t msg[AM_RELOAD_H2C_MSG];
-    reload_mac_prefix(msg, AM_RELOAD_H2C_LABEL, nonce_h, nonce_c, reload_seq);
-    am_wr_i32(msg + 56, status);
+    int64_t m[2] = {(int64_t)reload_seq, (int64_t)(uint32_t)status};
+    (void)am_core_s_reload_auth_op((uint8_t *)(uintptr_t)nonce_h, msg, 1, nonce_c, m, 3);
     am_hmac_sha256(key, AM_RELOAD_KEY_BYTES, msg, sizeof(msg), out_mac);
 }
-
 int am_reload_check_prebody(const uint8_t *hdr, size_t hdr_len, uint32_t *out_ambc_len) {
-    if (hdr == NULL || hdr_len < AM_RELOAD_REQ_HDR) return AM_ERR_INVALID;
-    uint32_t n = am_rd_u32(hdr + 24);
-    if (n < AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES || n > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
-    if (out_ambc_len != NULL) *out_ambc_len = n;
-    return AM_OK;
+    int64_t n = 0;
+    int rc = (int)am_core_s_reload_auth_op(NULL, NULL, hdr_len > (size_t)INT64_MAX ? -1 : (int64_t)hdr_len, hdr, &n, 2);
+    if (rc == AM_OK && out_ambc_len != NULL) *out_ambc_len = (uint32_t)n;
+    return rc;
 }
-
 int am_reload_verify_request(AmReloadAuth *auth, const uint8_t *req, size_t req_len,
                              const uint8_t **out_ambc, uint32_t *out_len,
                              uint64_t *out_seq, uint8_t out_nonce_c[16]) {
@@ -98,15 +77,16 @@ int am_reload_verify_request(AmReloadAuth *auth, const uint8_t *req, size_t req_
     uint64_t seq = am_rd_u64(req + 16);
     uint8_t mac[32];
     am_reload_client_mac(auth->key, auth->nonce_h, req, seq, req + AM_RELOAD_REQ_HDR, n, mac);
-    if (!am_ct_memeq(mac, req + 28, 32)) return AM_ERR_AUTH;
-    if (seq <= auth->last_reload_seq) return AM_ERR_RELOAD_SEQ;
-    auth->last_reload_seq = seq;
+    int64_t s64 = 0;
+    rc = (int)am_core_s_reload_auth_op((uint8_t *)(void *)auth, mac, (int64_t)req_len, req, &s64, 4);
+    if (rc != AM_OK) return rc;
     if (out_ambc != NULL) *out_ambc = req + AM_RELOAD_REQ_HDR;
     if (out_len != NULL) *out_len = n;
-    if (out_seq != NULL) *out_seq = seq;
+    if (out_seq != NULL) *out_seq = (uint64_t)s64;
     if (out_nonce_c != NULL) am_memcpy(out_nonce_c, req, 16);
     return AM_OK;
 }
+#endif
 
 /* ========================================================================= */
 /* Transactional reload + State migration                                    */
@@ -212,6 +192,7 @@ int am_app_hot_reload_diff(AmApp *app, const uint8_t *ambc, size_t len,
                                 true, true, out_patch, out_measure, NULL);
 }
 
+#ifndef __wasm__
 int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
                                     const uint8_t *req, size_t req_len,
                                     const uint8_t *opt_viewport_amev, size_t opt_vp_len,
@@ -230,6 +211,7 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
     if (out_host_mac != NULL) am_reload_host_mac(auth->key, auth->nonce_h, nonce_c, seq, (int32_t)rc, out_host_mac);
     return rc;
 }
+#endif
 
 
 /* ========================================================================= */

@@ -134,12 +134,25 @@
 ;; Compile the Pure-Alien probe object once, then link with cc plus extra flags and run it.
 (def- build-run ((label str) (cc str) (flags (list str)) (wrap (list str)) (dir str) (bin str)) -> i64 (!io !exec)
   (let* ((obj (cat dir "/r79_probe.o"))
-         (rc0 (run (cat label " Alien .o")
-                (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
-                      "--file" "tests/touch/test_r79_aot_branch_work_c.aln" "--out-obj" obj)))
+         (core-o (cat dir "/am_core_leaf_s.o"))
+         (aot-o (cat dir "/am_core_aot_leaf_s.o"))
+         (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (tgt (host-alien-target))
+         (rc0 (+ (run (cat label " Alien .o")
+                   (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
+                         "--file" "tests/touch/test_r79_aot_branch_work_c.aln" "--out-obj" obj))
+                 (+ (run "am_core_leaf_s build"
+                      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                            "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
+                    (+ (run "am_core_aot_leaf_s build"
+                         (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                               "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
+                       (run "am_core_reload_leaf_s build"
+                         (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                               "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))))))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                              "-DAM_TEST_VTABLES_R79_BRANCH")
-                       (append flags (append (list obj "tests/touch/touch_test_abi.c")
+                       (append flags (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o)
                                              (append (aot-paths dir (fixtures))
                                                      (append (core-srcs) (list "-o" bin)))))))
          (rc (if (= rc0 0) (run (cat label " build") argv) 1)))

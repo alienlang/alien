@@ -659,6 +659,22 @@
          ;; Compile and run C verifier + VM execution driver.
          (c-path (cat dir "/verify_bc.c"))
          (bin-path (cat dir "/verify_bc"))
+         (core-o (cat dir "/am_core_leaf_s.o"))
+         (aot-o (cat dir "/am_core_aot_leaf_s.o"))
+         (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (os (car (cdr (sys-exec (list "uname" "-s") ""))))
+         (m (car (cdr (sys-exec (list "uname" "-m") ""))))
+         (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
+                    ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
+                    (t "x86-64-linux")))
+         (lf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                 "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
+         (af-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                 "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
+         (rf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                 "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+         (fails (+ fails (check "c-driver-core-leaf-compile"
+                                (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)))))
          (_ (write-file c-path (c-driver-src)))
          (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                  "-Iext/touch/core"
@@ -669,6 +685,9 @@
                                  "ext/touch/core/am_reload.c"
                                  "ext/touch/core/am_runtime.c"
                                  "ext/touch/core/am_vm.c"
+                                 core-o
+                                 aot-o
+                                 rl-o
                                  "-o" bin-path)
                            ""))
          (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))

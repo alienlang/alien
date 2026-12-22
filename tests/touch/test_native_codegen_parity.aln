@@ -194,6 +194,34 @@
                   eng-a " (" (str (len pa)) " B) vs " eng-b " (" (str (len pb)) " B)"
                   " first diff at byte " (str pos))))))
 
+;; Compile core leaves once per scratch dir for target `tgt` (includes dev reload leaf for dev oracle).
+(def- core-leaf-objs ((dir str) (tgt str)) -> (list str) (!io !exec !fs-ro)
+  (let ((o (cat dir "/am_core_leaf_s_" tgt ".o"))
+        (ao (cat dir "/am_core_aot_leaf_s_" tgt ".o"))
+        (ro (cat dir "/am_core_reload_leaf_s_" tgt ".o")))
+    (if (sh/file-p o) nil
+      (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                    "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" o)
+              (cat "compile am_core_leaf_s (" tgt ")")))
+    (if (sh/file-p ao) nil
+      (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                    "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" ao)
+              (cat "compile am_core_aot_leaf_s (" tgt ")")))
+    (if (sh/file-p ro) nil
+      (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                    "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" ro)
+              (cat "compile am_core_reload_leaf_s (" tgt ")")))
+    (list o ao ro)))
+
+;; Resolve host --target triple for am_core_leaf_s.aln.
+(def- core-host-target () -> str !exec
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal os "Darwin") "aarch64-apple-darwin")
+      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
+
 ;; Core C11 runtime source files for compiling test_native_codegen_oracle.c.
 (def- oracle-core-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
@@ -668,9 +696,10 @@
          (c11-path (cat d "/app.c"))
          (_ (write-file c11-path c11-src))
          (oracle-c11 (cat d "/oracle_c11"))
+         (core-os (core-leaf-objs d (core-host-target)))
          (_ (run-ok (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
                                   "tests/touch/test_native_codegen_oracle.c" c11-path)
-                            (append (oracle-core-srcs) (list "-o" oracle-c11)))
+                            (append (oracle-core-srcs) (append core-os (list "-o" oracle-c11))))
                     (cat label " compile C11 oracle")))
          (atob-c11 (cat d "/c11.atob"))
          (_ (run-ok (list oracle-c11 "--profile" (str profile) "--policy-mask" (str policy)
@@ -726,9 +755,10 @@
                     (cc-flags (if (equal qbin "")
                                 (list acc "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT")
                                 (list acc "-static" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT")))
+                    (core-a64 (core-leaf-objs d "aarch64-linux"))
                     (_ (run-ok (append cc-flags
                                        (append (list "tests/touch/test_native_codegen_oracle.c" a-path)
-                                               (append (oracle-core-srcs) (list "-o" oracle-a64))))
+                                               (append (oracle-core-srcs) (append core-a64 (list "-o" oracle-a64)))))
                                (cat label " link ARM64 oracle")))
                     (atob-a64 (cat d "/arm64.atob"))
                     (run-argv (if (equal qbin "")
@@ -6104,10 +6134,11 @@
              (_ (if (sh/exists-p work-dir) (sh/rm-rf work-dir) t))
              (_ (sh/mkdir-p work-dir))
              (oracle-ambc (cat work-dir "/oracle_ambc"))
+             (core-os (core-leaf-objs work-dir (core-host-target)))
              (_ (run-ok (append (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                       "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
                                       "tests/touch/test_native_codegen_oracle.c")
-                                (append (oracle-core-srcs) (list "-o" oracle-ambc)))
+                                (append (oracle-core-srcs) (append core-os (list "-o" oracle-ambc))))
                         "compile AMBC oracle"))
              (_ (check-constants oracle-ambc))
              (_ (check-admission-gates))

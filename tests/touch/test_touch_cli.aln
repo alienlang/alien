@@ -235,15 +235,31 @@
 ;; Build tests/touch/test_touch_dev_push.aln, which speaks AMDV v2 on its own and verifies every frame tag.
 (def- build-push-harness ((cc str) (out str)) -> (tuple i64 str str) !exec
   (let* ((obj (cat out ".o"))
-         (r0 (sh/exec-cmd (list "./build/alien" "--target" (host-alien-target) "--strict-types" "--lib-dir" "lib"
+         (core-o (cat out "_core_leaf_s.o"))
+         (aot-o (cat out "_core_aot_leaf_s.o"))
+         (tgt (host-alien-target))
+         (r0 (sh/exec-cmd (list "./build/alien" "--target" tgt "--strict-types" "--lib-dir" "lib"
                                 "--caps" "ffi,io,fs-ro,fs-rw" "-O2"
-                                "--file" "tests/touch/test_touch_dev_push.aln" "--out-obj" obj) "")))
-    (if (not (= (at r0 0) 0))
-      r0
+                                "--file" "tests/touch/test_touch_dev_push.aln" "--out-obj" obj) ""))
+         (lf (if (= (at r0 0) 0)
+               (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) "")
+               r0))
+         (af (if (= (at lf 0) 0)
+               (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) "")
+               lf))
+         (rl-o (cat out ".core_reload_leaf.o"))
+         (rf (if (= (at af 0) 0)
+               (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) "")
+               af)))
+    (if (not (= (at rf 0) 0))
+      rf
       (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                  "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")
                            (cons obj (cons "tests/touch/touch_test_abi.c"
-                                           (append (core-sources) (list "-o" out))))) ""))))
+                                           (cons core-o (cons aot-o (cons rl-o (append (core-sources) (list "-o" out)))))))) ""))))
 
 ;; Release guard, -O1 parity build, hardening suite (malformed AMBC -22, FIFO key, 16-RST eviction,
 ;; slow-client 100 ms concurrent broadcast, HTTP 400/403), and the hub harness.
