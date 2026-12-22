@@ -2040,6 +2040,18 @@ theorem exploit_tier2_lock_mod3_and_pmovmskb_mem_neg :
     let badMmapLeaf : GroundedRuntimeStub :=
       { sym := "rt_w1s_mmap_or_drain", codeVA := 0x400180#64
       , expectedBytes := badPunpckF2 ++ [0xC3] }
+    let okOldPfStep : GroundedRuntimeStub :=
+      { sym := "rt_w1s_old_pf_step", codeVA := 0x400180#64
+      , expectedBytes := [0x48, 0x3B, 0x75, 0xE8, 0xC3] } -- cmp rsi, [rbp-0x18]; ret
+    let badOldPfStep : GroundedRuntimeStub :=
+      { sym := "rt_w1s_old_pf_step", codeVA := 0x400180#64
+      , expectedBytes := [0x50, 0xC3] } -- unbalanced push rax; ret
+    let okMinorFastLoop : GroundedRuntimeStub :=
+      { sym := "rt_w1s_gc_scan_minor_fast_loop", codeVA := 0x400180#64
+      , expectedBytes := [0xF3, 0x0F, 0x6F, 0x06, 0xC3] } -- movdqu xmm0, [rsi]; ret
+    let badMinorFastLoop : GroundedRuntimeStub :=
+      { sym := "rt_w1s_gc_scan_minor_fast_loop", codeVA := 0x400180#64
+      , expectedBytes := [0xF0, 0x48, 0x0F, 0xB1, 0xCF, 0xC3] } -- #UD lock cmpxchg rdi, rcx (mod=3); ret
     decodeTier2Step badLockCmpxchg = none ∧
     decodeTier2Step badLockXchg = none ∧
     decodeTier2Step badPmovmskbMem = none ∧
@@ -2049,11 +2061,20 @@ theorem exploit_tier2_lock_mod3_and_pmovmskb_mem_neg :
     decodeTier2Step badPunpckF3 = none ∧
     (lookupRuntimeTemplate "rt_w1s_mmap_or_drain").tier = .tier2Contracted ∧
     (lookupRuntimeTemplate "rt_w1s_old_map_to").tier = .tier2Contracted ∧
+    (lookupRuntimeTemplate "rt_w1s_old_pf_step").tier = .tier2Contracted ∧
+    (lookupRuntimeTemplate "rt_w1s_gc_scan_minor_fast_loop").tier = .tier2Contracted ∧
     (lookupRuntimeTemplate "rt_w1s_bogus_unknown").tier = .tier1Decoded ∧
     checkStubTemplate badStub = false ∧
     checkStubTemplate okMmapLeaf = true ∧
-    checkStubTemplate badMmapLeaf = false :=
-  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    checkStubTemplate badMmapLeaf = false ∧
+    checkStubTemplate okOldPfStep = true ∧
+    checkStubTemplate badOldPfStep = false ∧
+    checkStubTemplate okMinorFastLoop = true ∧
+    checkStubTemplate badMinorFastLoop = false ∧
+    encodeInstRaw (.shiftRI64_1 .shl Reg64.rax) = [0x48, 0xD1, 0xE0] ∧
+    encodeInstRaw (.shiftRI64_1 .shr Reg64.rax) = [0x48, 0xD1, 0xE8] ∧
+    encodeInstRaw (.shiftRI64_1 .sar Reg64.rax) = [0x48, 0xD1, 0xF8] :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- R7-11 (Claude M-1): Stack-imbalance and return-address-overwrite gadgets (`push rax; ret`,
 -- `push r11; ret`, `add rsp, 8; ret`, and `mov [rsp], rax; ret`) MUST ALL be rejected on both
