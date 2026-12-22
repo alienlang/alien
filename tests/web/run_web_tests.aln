@@ -98,7 +98,10 @@
 
 ;; Keep live and timing-sensitive suites out of the parallel wave.
 (def- acr-jobs ((root str)) -> (list web-job)
-  (list (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 180)
+  (list (vec (vec "deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed")
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/deploy_oss_playground_test.aln")
+             nil root 180)
+        (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 180)
         (aln-job-opt root "w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 180)
         (aln-job root "w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
         (aln-job-opt root "w8_verify_neg_test" "-O1" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
