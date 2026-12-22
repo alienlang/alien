@@ -1,9 +1,9 @@
 ;;; Exact 0-ULP Gaussian mixture, subnormal SPD Cholesky/LLT, flat URTS/SR-UKF, and mutant-killing regressions.
 (import result :as r)
-(import nfilt_ukf :as g)
-(import nfilt_imm :as m)
-(import nfilt_mix :as mx)
-(import nfilt_batch :as nb)
+(import series.nfilt_ukf :as g)
+(import series.nfilt_imm :as m)
+(import series.nfilt_mix :as mx)
+(import series.nfilt_batch :as nb)
 (import ml.math_pure :as math)
 
 ;; Unwraps an expected Ok result or raises with its error message.
@@ -108,15 +108,15 @@
          (bad-inf3 (lambda ((cnt i64) (_xs f64-vec)) -> f64-vec (f64-vec-make (fx* cnt 3) inf)))
          (tr6 (ok (g/nfilt-srukf-run-batch s6 y3 3 id6 id3 id-b h63-b g/nfilt-subtract-batch g/nfilt-subtract-batch u l)))
          (td (ok (g/nfilt-flat-trace-data tr6 l)))
-         (fg-up (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (f64-vec-set (at td 3) 1 0.5) (at td 4) (at td 5) (at td 6) (at td 7) (at td 8) (at td 9))))
-         (fg-d0 (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (f64-vec-set (at td 5) 0 0.0) (at td 6) (at td 7) (at td 8) (at td 9))))
-         (fg-nis (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) (at td 7) (f64-vec-set (at td 8) 0 -1.0) (at td 9))))
-         (fg-nan (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) (at td 7) (at td 8) nan)))
-         (fg-zll (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 0 6 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 21.0)))
-         (fg-bll (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) (at td 7) (at td 8) (f64+ (at td 9) 1.0e-14))))
+         (fg-up (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (f64-vec-set (at td 3) 1 0.5) (at td 4) (at td 5) (at td 6) (at td 7) (at td 8) (at td 9))))
+         (fg-d0 (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (f64-vec-set (at td 5) 0 0.0) (at td 6) (at td 7) (at td 8) (at td 9))))
+         (fg-nis (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) (at td 7) (f64-vec-set (at td 8) 0 -1.0) (at td 9))))
+         (fg-nan (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) (at td 7) (at td 8) nan)))
+         (fg-zll (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 0 6 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 21.0)))
+         (fg-bll (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) (at td 7) (at td 8) (f64+ (at td 9) 1.0e-14))))
          (lls-ovf (f64-vec-from-list (list 1.0e308 -1.0e308)))
-         (fg-o21 (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) lls-ovf (at td 8) 21.0)))
-         (fg-o0 (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) lls-ovf (at td 8) 0.0)))
+         (fg-o21 (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) lls-ovf (at td 8) 21.0)))
+         (fg-o0 (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (at td 2) (at td 3) (at td 4) (at td 5) (at td 6) lls-ovf (at td 8) 0.0)))
          (id8 (eye-n 8 1.0 0 (f64-vec-make 64 0.0))) (id4 (eye-n 4 1.0 0 (f64-vec-make 16 0.0)))
          (s8 (ok (g/nfilt-state (f64-vec-make 8 0.0) id8 l)))
          (h84-b (lambda ((cnt i64) (xs f64-vec)) -> f64-vec (h84-b-loop 0 cnt xs (f64-vec-make (fx* cnt 4) 0.0))))
@@ -493,13 +493,13 @@
          ;; Site 2: u*(I_3 + 11^T) in flat URTS (nb-llt-into!) AND u*(I_6 + 11^T) in 6D flat URTS (llt-6-p! & chol-6-k!)
          (l3u (cdr (ok (g/nfilt-state-data s3u l))))
          (ll3u2 (dup-mat2! l3u 0 9 (f64-vec-make 18 0.0)))
-         (tr3u (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 3 (f64-vec-make 6 0.0) ll3u2 (f64-vec-make 6 0.0) ll3u2
+         (tr3u (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 3 (f64-vec-make 6 0.0) ll3u2 (f64-vec-make 6 0.0) ll3u2
                            (f64-vec-make 18 0.0) (f64-vec-from-list (list -1.0 -1.0)) (f64-vec-from-list (list 0.0 0.0)) -2.0)))
          (sm3u (g/nfilt-urts-smooth-flat tr3u g/nfilt-subtract-batch l))
          (pu6 (mk-u-corr! 6 u u2 0 0 (f64-vec-make 36 0.0)))
          (l6u (cdr (ok (g/nfilt-state-data (ok (g/nfilt-state (f64-vec-make 6 0.0) pu6 l)) l))))
          (ll6u2 (dup-mat2! l6u 0 36 (f64-vec-make 72 0.0)))
-         (tr6u (cast-any (vec (quote __struct_nfilt_ukf/nfiltflattrace) 2 6 (f64-vec-make 12 0.0) ll6u2 (f64-vec-make 12 0.0) ll6u2
+         (tr6u (cast-any (vec (quote __struct_series.nfilt_ukf/nfiltflattrace) 2 6 (f64-vec-make 12 0.0) ll6u2 (f64-vec-make 12 0.0) ll6u2
                            (f64-vec-make 72 0.0) (f64-vec-from-list (list -1.0 -1.0)) (f64-vec-from-list (list 0.0 0.0)) -2.0)))
          (sm6u (g/nfilt-urts-smooth-flat tr6u g/nfilt-subtract-batch l))
          ;; Site 3: diag([[10u,4u],[4u,2u]],u,u,u) in nfilt-state5-comb-from-p25, nfilt-state5-p-unpack, nfilt-frame5-p-unpack
@@ -1005,10 +1005,10 @@
                        (r/ok-p (g/nfilt-state (f64-vec-make 2 0.0) p-spd2 l))))
          ;; 0-ULP L*L^T Repro A (no subnormal double rounding -> u) and Repro B (huge cancellation -> 2^-500) via nfilt-covariance
          (la (f64-vec-from-list (list (f64* q537 (f64+ 1.5 (f64* 3.0 e52))) 0.0 (f64* q537 (f64- 1.0 (f64* 2.0 e52))) q537)))
-         (sta (vec '__struct_nfilt_ukf/nfiltstate (f64-vec-make 2 0.0) la nil))
+         (sta (vec '__struct_series.nfilt_ukf/nfiltstate (f64-vec-make 2 0.0) la nil))
          (ca (ok (g/nfilt-covariance sta l)))
          (lb (f64-vec-from-list (list a509 0.0 0.0 0.0 0.0 a509 0.0 0.0 a509 a509 a509 0.0 a509 (f64- 0.0 a509) c1009 a509)))
-         (stb (vec '__struct_nfilt_ukf/nfiltstate (f64-vec-make 4 0.0) lb nil))
+         (stb (vec '__struct_series.nfilt_ukf/nfiltstate (f64-vec-make 4 0.0) lb nil))
          (cb (ok (g/nfilt-covariance stb l)))
          (llt-ok (and (bits= (f64-vec-ref ca 1) u) (bits= (f64-vec-ref ca 2) u)
                       (bits= (f64-vec-ref cb 14) p2m500) (bits= (f64-vec-ref cb 11) p2m500)))

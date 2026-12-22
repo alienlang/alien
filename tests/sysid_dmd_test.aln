@@ -3,9 +3,9 @@
 (import macros :as mac)
 (import control_num :as c)
 (import ml.math_pure :as mp)
-(import sysid_dmd :as d)
-(import sysid_sindy :as s)
-(import sysid_subspace :as l)
+(import series.sysid_dmd :as d)
+(import series.sysid_sindy :as s)
+(import series.sysid_subspace :as l)
 (import linalg_decomp :as ld)
 
 ;; Builds a packed literal without exposing a generic vector to numeric kernels.

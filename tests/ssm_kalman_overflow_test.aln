@@ -4,8 +4,8 @@
 ;;; power-of-two scaled inputs, which leaves every settle comparison unchanged. Pure (`--caps none --strict-types`).
 ;;; Each case reported an "update overflow" or "prediction overflow" error before; references are exact (50 digits).
 (import result :as r)
-(import ssm_kalman :as k)
-(import ssm_smoother :as s)
+(import series.ssm_kalman :as k)
+(import series.ssm_smoother :as s)
 
 ;; Encodes each subcase independently so a failing run reports every broken check.
 (def- bit ((ok bool)) -> str (if ok "1" "0"))

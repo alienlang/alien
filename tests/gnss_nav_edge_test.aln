@@ -3,7 +3,7 @@
 (import gnss_ephem :as ep)
 (import gnss_pos :as p)
 (import gnss_ins :as ins)
-(import kalman_num :as n)
+(import series.kalman_num :as n)
 
 ;; Packs fixed numerical fixtures without widening any public argument.
 (defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))

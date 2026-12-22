@@ -4,7 +4,7 @@
 (import cheb_ops :as o)
 (import ml.math_pure :as m)
 (import ml.num :as num)
-(import quant_math :as q)
+(import series.quant_math :as q)
 
 ;; Unwraps only in the test; an unexpected Err exposes the algorithm's diagnostic.
 (def- (ok a) ((x (r/Result a str))) -> a

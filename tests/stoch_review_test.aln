@@ -1,9 +1,9 @@
 ;;; Regression tests for adversarial review findings H1, M1, M2, M4, L1, and L2 plus the R68/R69 numeric-range findings
 ;;; (cancellation- and underflow-free moments, overflow-free kinetics, absorption, tau-leap event totals, ensemble and
 ;;; hitting-time sums) under --caps none.
-(import stoch :as st)
-(import stoch_sde :as sde)
-(import stoch_ssa :as ssa)
+(import series.stoch :as st)
+(import series.stoch_sde :as sde)
+(import series.stoch_ssa :as ssa)
 (import result :as r)
 
 ;; Aborts native test execution on any failed regression check.
