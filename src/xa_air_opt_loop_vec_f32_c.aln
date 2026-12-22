@@ -2880,6 +2880,86 @@
              (and (pairp ps) (null (cdr ps)) (equal (str (xa-air-v-param-type (car ps))) "i64")))
            (xa-air-ni-has-1i64-p blocks (fx+ b 1) nb))))
 
+;; Build O(1) index set of tagged (`tag-p`) bitmask accumulators in `bms`.
+(def xa-lvf-tag-bm-set (bms m)
+  (if (null bms) m (xa-lvf-tag-bm-set (cdr bms) (if (nth 2 (car bms)) (put m (nth 0 (car bms)) t) m))))
+
+;; Rewrite vector header params `vps` so indices in `uset` (`iv_idx` / tagged bitmasks) have raw `"i64"` type.
+(def- xa-lvf-unbox-vps (vps uset (k i64) acc)
+  (if (null vps) (reverse acc)
+    (let ((p (car vps)))
+      (xa-lvf-unbox-vps (cdr vps) uset (fx+ k 1)
+        (cons (if (has uset k) (list (nth 0 p) "i64") p) acc)))))
+
+;; Unbox preheader args `dps` for tagged bitmasks `bms` (via `l.val.bits`) and optional `sc8` IV (via `l.sar 3`);
+;; returns `(list dps' lim' ms')`.
+(def xa-lvf-unbox-pre (bms iv sc8 lim dps ms fx)
+  (let* ((r0 (xa-lvf-unbox-bms-pre bms dps ms fx))
+         (dps1 (car r0)) (ms1 (cdr r0)))
+    (if (not sc8) (list dps1 lim ms1)
+      (let* ((k (vec-ref iv 0)) (d0 (nth k dps1))
+             (b0 (if (vec-ref iv 2) (xa-air-opt-le1 ms1 "lvf_ib" "i64" "l.val.bits" d0 fx) (cons d0 ms1)))
+             (u0 (xa-air-opt-le2 (cdr b0) "lvf_i0u" "i64" "l.sar" (car b0) (xa-air-iop 3) fx))
+             (lu (xa-air-opt-le2 (cdr u0) "lvf_lmu" "i64" "l.sar" lim (xa-air-iop 3) fx)))
+        (list (xa-air-opt-l-fmm-put dps1 k (car u0) 0 nil) (car lu) (cdr lu))))))
+
+;; Helper for `xa-lvf-unbox-pre`: unbox tagged bitmask args in `dps`.
+(def- xa-lvf-unbox-bms-pre (bms dps ms fx)
+  (if (null bms) (cons dps ms)
+    (let ((bm (car bms)))
+      (if (not (nth 2 bm))
+        (xa-lvf-unbox-bms-pre (cdr bms) dps ms fx)
+        (let* ((k (nth 0 bm)) (r (xa-air-opt-le1 ms "lvf_ub" "i64" "l.val.bits" (nth k dps) fx)))
+          (xa-lvf-unbox-bms-pre (cdr bms) (xa-air-opt-l-fmm-put dps k (car r) 0 nil) (cdr r) fx))))))
+
+;; Build vector loop header with unboxed `"i64"` params for `uset` (`iv_idx` if `sc8`, plus tagged bitmasks);
+;; returns `(list vhdr-blk vn hvars iv-op taken)` (redirecting exit to `exit-nm` when non-nil).
+(def xa-lvf-mk-vhdr-u ((lp vec) (iv vec) fx lim-u uset vbody-name exit-nm taken)
+  (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
+         (vn (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_vec" 0 (vec-ref fx 1) taken))
+         (r (xa-air-opt-loop-name-vals hps fx (map) (put taken vn t)))
+         (vps (xa-lvf-unbox-vps (xa-air-opt-loop-ren-params hps (car r) nil) uset 0 nil))
+         (hvars (xa-air-sroa-param-vars vps nil)) (ms0 (xa-air-opt-loop-ms (cdr r)))
+         (ivop (nth (vec-ref iv 0) hvars))
+         (xv (if (and (vec-ref iv 2) (not (has uset (vec-ref iv 0))))
+               (xa-air-opt-le1 ms0 "lv_vx" "i64" "l.val.bits" ivop fx) (cons ivop ms0)))
+         (cv (xa-air-opt-le2 (cdr xv) "lv_vc" "b1" "l.le" (car xv) lim-u fx))
+         (eref (if (stringp exit-nm) (xa-air-bref0 exit-nm) (xa-air-bref (vec-ref lp 5) hvars)))
+         (blk (xa-air-mk-blk -1 vn vps (xa-air-list-to-vec (reverse (vec-ref (cdr cv) 0)))
+                (xa-air-mk-term "br" (list (car cv) (xa-air-bref0 vbody-name) eref) nil nil) (list "loop-header"))))
+    (list blk vn hvars (car xv) (vec-ref (cdr cv) 1))))
+
+;; Helper for `xa-lvf-mk-exit-blk`: re-box tagged bitmask accumulators once on vector-loop exit (plain `l.fix.word`).
+(def- xa-lvf-rebox-bms-exit (bms hvars ms fx)
+  (if (null bms) (cons hvars ms)
+    (let ((bm (car bms)))
+      (if (not (nth 2 bm))
+        (xa-lvf-rebox-bms-exit (cdr bms) hvars ms fx)
+        (let* ((k (nth 0 bm)) (r (xa-air-opt-le1 ms "lvf_bx" "val" "l.fix.word" (nth k hvars) fx)))
+          (xa-lvf-rebox-bms-exit (cdr bms) (xa-air-opt-l-fmm-put hvars k (car r) 0 nil) (cdr r) fx))))))
+
+;; Build vector-loop exit block `ex-nm` (with optional `v.zeroupper` when `vz-p`), re-boxing `bms` and `sc8` IV once
+;; before jumping to `href-nm`; returns `(cons blk taken)`.
+(def xa-lvf-mk-exit-blk (ex-nm vz-p bms (iv vec) sc8 href-nm hvars taken fx)
+  (let* ((ms0 (xa-air-opt-loop-ms taken))
+         (r1 (xa-lvf-rebox-bms-exit bms hvars ms0 fx))
+         (hv1 (car r1)) (ms1 (cdr r1))
+         (r2 (if (not sc8) (cons hv1 ms1)
+               (let* ((k (vec-ref iv 0))
+                      (sh (xa-air-opt-le2 ms1 "lvf_is" "i64" "l.shl" (nth k hv1) (xa-air-iop 3) fx))
+                      (fin (if (vec-ref iv 2)
+                             (let* ((fw (xa-air-opt-le1 (cdr sh) "lvf_if" "val" "l.fix.word" (car sh) fx))
+                                    (ins0 (car (vec-ref (cdr fw) 0)))
+                                    (ins1 (xa-air-mk-inst (xa-air-inst-dsts ins0) "l.fix.word" (xa-air-inst-args ins0)
+                                            nil nil (list (list "tag0" t)))))
+                               (cons (car fw) (vec (cons ins1 (cdr (vec-ref (cdr fw) 0))) (vec-ref (cdr fw) 1) (vec-ref (cdr fw) 2))))
+                             sh)))
+                 (cons (xa-air-opt-l-fmm-put hv1 k (car fin) 0 nil) (cdr fin)))))
+         (is0 (reverse (vec-ref (cdr r2) 0)))
+         (is1 (if vz-p (cons (xa-air-mk-inst nil "v.zeroupper" nil nil nil nil) is0) is0)))
+    (cons (xa-air-mk-blk -1 ex-nm nil (xa-air-list-to-vec is1) (xa-air-opt-loop-jump (xa-air-bref href-nm (car r2))) nil)
+          (vec-ref (cdr r2) 1))))
+
 ;; Exact edge-aware contracted-forest work ceiling `8*|V| + 8*|E| + acc` (`>=` worst-case `6*|E| + 2*|V|` pushes+pops on any CFG).
 (def xa-air-r3mb-edge-budget (rpo preds-m (acc i64)) -> i64
   (if (null rpo) acc
