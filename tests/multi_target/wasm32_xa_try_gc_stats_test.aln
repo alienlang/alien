@@ -999,6 +999,312 @@
                 0)))
     0))
 
+;; Probe 7 sources: unallocated-remset OOM, post-major recovery, and arena/mut remset drops.
+(def- remset-oom-write-srcs ((sa str) (sb str) (sc1 str) (sc2 str)) -> i64 !fs
+  (let* ((_a (write-file sa
+               (cat "(export-c \"step1_setup\" step1-setup () -> i64)\n"
+                    "(export-c \"step2_pre\" step2-pre () -> i64)\n"
+                    "(export-c \"step3_oom\" step3-oom () -> i64)\n"
+                    "(export-c \"step4_post\" step4-post () -> i64)\n"
+                    "(def- fill-u8 ((n i64) (acc any)) -> any\n"
+                    "  (if (fx<= n 0) acc\n"
+                    "    (fill-u8 (fx- n 1) (cons (u8-vec-make 1000 0) acc))))\n"
+                    "(def- churn ((k i64) (prev any)) -> i64\n"
+                    "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+                    "    (churn (fx- k 1)\n"
+                    "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+                    "(def step1-setup () -> i64 !ffi\n"
+                    "  (let ((a0 (with-arena (fx+ 1 2))) (kp (fill-u8 10 nil)))\n"
+                    "    (ffi-state-set kp) (fx+ a0 (length kp))))\n"
+                    "(def step2-pre () -> i64 (churn 5000 nil))\n"
+                    "(def step3-oom () -> i64 !try\n"
+                    "  (let ((r (xa-try (lambda () -> i64\n"
+                    "                     (u8-vec-len (u8-vec-make 500000 0))))))\n"
+                    "    (if (eq (at r 0) 'err) 1 0)))\n"
+                    "(def step4-post () -> i64 !try\n"
+                    "  (let ((r (xa-try (lambda () -> i64 (churn 5000 nil)))))\n"
+                    "    (if (eq (at r 0) 'ok) (int (at r 1)) -77)))\n")))
+         (_b (write-file sb
+               (cat "(export-c \"drop_rem\" drop-rem () -> i64)\n"
+                    "(export-c \"rec_maj\" rec-maj () -> i64)\n"
+                    "(export-c \"big_oom\" big-oom () -> i64)\n"
+                    "(export-c \"post_ch\" post-ch () -> i64)\n"
+                    "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+                    "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+                    "(def- churn ((k i64) (prev any)) -> i64\n"
+                    "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+                    "    (churn (fx- k 1)\n"
+                    "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+                    "(def- fill-u8 ((n i64) (acc any)) -> any\n"
+                    "  (if (fx<= n 0) acc\n"
+                    "    (fill-u8 (fx- n 1) (cons (u8-vec-make 1000 0) acc))))\n"
+                    "(def drop-rem () -> i64 !ffi\n"
+                    "  (let* (((v0 !vec) (vec-make 70000 nil))\n"
+                    "         (p (cons 424242 737373))\n"
+                    "         (v1 (fill-p v0 p 0 70000)))\n"
+                    "    (ffi-state-set v1) 70000))\n"
+                    "(def rec-maj () -> i64 !ffi\n"
+                    "  (let ((_c (ffi-state-set (fill-u8 10 nil))))\n"
+                    "    (churn 35000 nil)))\n"
+                    "(def big-oom () -> i64 !try\n"
+                    "  (let ((r (xa-try (lambda () -> i64\n"
+                    "                     (u8-vec-len (u8-vec-make 3000000 0))))))\n"
+                    "    (if (eq (at r 0) 'err) 1 0)))\n"
+                    "(def post-ch () -> i64 !try\n"
+                    "  (let ((r (xa-try (lambda () -> i64 (churn 5000 nil)))))\n"
+                    "    (if (eq (at r 0) 'ok) (int (at r 1)) -77)))\n")))
+         (_c1 (write-file sc1
+                (cat "(export-c \"setup\" setup () -> i64)\n"
+                     "(export-c \"oom\" oom () -> i64)\n"
+                     "(export-c \"verify\" verify () -> i64)\n"
+                     "(def- mk-l ((n i64) (x any) (acc list)) -> list\n"
+                     "  (if (fx<= n 0) acc (mk-l (fx- n 1) x (cons x acc))))\n"
+                     "(def- churn ((k i64) (acc any)) -> i64\n"
+                     "  (if (fx<= k 0) (if (pairp acc) (int (car acc)) 0)\n"
+                     "    (churn (fx- k 1) (cons 999999 888888))))\n"
+                     "(def- cnt-ok ((v vec) (i i64) (n i64) (ok i64)) -> i64\n"
+                     "  (if (fx>= i n) ok\n"
+                     "    (let ((el (vec-ref v i)))\n"
+                     "      (cnt-ok v (fx+ i 1) n\n"
+                     "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+                     "                 (fx= (int (cdr el)) 737373))\n"
+                     "          (fx+ ok 1) ok)))))\n"
+                     "(def setup () -> i64 !ffi\n"
+                     "  (let* ((a0 (with-arena (fx+ 1 2)))\n"
+                     "         (_g (vec-len (vec-make 160000 nil)))\n"
+                     "         (tl (mk-l 17000 nil nil)) (_f (churn 5000 nil))\n"
+                     "         (p (cons 424242 737373)) (xs (mk-l 17000 p tl))\n"
+                     "         (v1 (apply vec xs)) (v2 (apply vec xs))\n"
+                     "         (v3 (apply vec xs)) (v4 (apply vec xs)))\n"
+                     "    (ffi-state-set v1)\n"
+                     "    (fx+ a0 (fx+ (if (fx> (vec-len v2) 0) 1 0)\n"
+                     "      (fx+ (if (fx> (vec-len v3) 0) 1 0)\n"
+                     "           (if (fx> (vec-len v4) 0) 16995 0))))))\n"
+                     "(def oom () -> i64 (len (vec-make 2000000 nil)))\n"
+                     "(def verify () -> i64 !ffi\n"
+                     "  (cnt-ok (ffi-state-get) 0 17000 0))\n")))
+         (_c2 (write-file sc2
+                (cat "(export-c \"setup\" setup () -> i64)\n"
+                     "(export-c \"oom\" oom () -> i64)\n"
+                     "(export-c \"verify\" verify () -> i64)\n"
+                     "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+                     "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+                     "(def- churn ((k i64) (acc any)) -> i64\n"
+                     "  (if (fx<= k 0) (if (pairp acc) (int (car acc)) 0)\n"
+                     "    (churn (fx- k 1) (cons 999999 888888))))\n"
+                     "(def- cnt-ok ((v vec) (i i64) (n i64) (ok i64)) -> i64\n"
+                     "  (if (fx>= i n) ok\n"
+                     "    (let ((el (vec-ref v i)))\n"
+                     "      (cnt-ok v (fx+ i 1) n\n"
+                     "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+                     "                 (fx= (int (cdr el)) 737373))\n"
+                     "          (fx+ ok 1) ok)))))\n"
+                     "(def setup () -> i64 !ffi\n"
+                     "  (let* ((a0 (with-arena (fx+ 1 2)))\n"
+                     "         ((v0 !vec) (vec-make 70000 nil))\n"
+                     "         (p (cons 424242 737373))\n"
+                     "         (v1 (fill-p v0 p 0 70000)))\n"
+                     "    (ffi-state-set v1) (fx+ a0 69997)))\n"
+                     "(def oom () -> i64 (len (vec-make 1000000 nil)))\n"
+                     "(def verify () -> i64 !ffi\n"
+                     "  (let ((_c (churn 5000 nil)) (v (ffi-state-get)))\n"
+                     "    (cnt-ok v 0 70000 0)))\n"))))
+    0))
+
+;; Probe 7d source: --lib --wasm-compact live-remset preservation across major GC (rc-clr).
+(def- remset-oom-write-src-d ((sd str)) -> i64 !fs
+  (write-file sd
+    (cat "(export-c \"setup\" setup () -> i64)\n"
+         "(export-c \"major\" major () -> i64)\n"
+         "(export-c \"push\" push () -> i64)\n"
+         "(export-c \"verify\" verify () -> i64)\n"
+         "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+         "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+         "(def- fill-u8 ((n i64) (acc any)) -> any\n"
+         "  (if (fx<= n 0) acc\n"
+         "    (fill-u8 (fx- n 1) (cons (u8-vec-make 1000 0) acc))))\n"
+         "(def- churn ((k i64) (prev any)) -> i64\n"
+         "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+         "    (churn (fx- k 1)\n"
+         "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+         "(def- cnt-ok ((v vec) (i i64) (n i64) (ok i64)) -> i64\n"
+         "  (if (fx>= i n) ok\n"
+         "    (let ((el (vec-ref v i)))\n"
+         "      (cnt-ok v (fx+ i 1) n\n"
+         "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+         "                 (fx= (int (cdr el)) 737373))\n"
+         "          (fx+ ok 1) ok)))))\n"
+         "(def setup () -> i64 !ffi\n"
+         "  (let* (((v0 !vec) (vec-make 10000 nil))\n"
+         "         (p (cons 424242 737373))\n"
+         "         (v1 (fill-p v0 p 0 1000)))\n"
+         "    (ffi-state-set v1) 1000))\n"
+         "(def major () -> i64 !try\n"
+         "  (let* ((_t (xa-try (lambda () -> i64 1)))\n"
+         "         (kp (fill-u8 200 nil))\n"
+         "         (c (churn 20000 nil)))\n"
+         "    (fx+ c (length kp))))\n"
+         "(def push () -> i64 !ffi\n"
+         "  (let* (((v0 !vec) (vec-make 10000 nil))\n"
+         "         (p (cons 424242 737373))\n"
+         "         (v1 (fill-p v0 p 0 6000)))\n"
+         "    (ffi-state-set v1) 6000))\n"
+         "(def verify () -> i64 !ffi\n"
+         "  (let ((_c (churn 5000 nil)) (v (ffi-state-get)))\n"
+         "    (cnt-ok v 0 6000 0)))\n")) 0)
+
+;; JS harness for Probe 7 verifying remset-cap == -1 sentinel and clean OOM recovery.
+(def- remset-oom-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const [,, aEh, aNo, aDef, bEh, bDef, c1Eh, c2Eh, dEh] = process.argv;\n"
+       "const tc = (e) => {\n"
+       "  const dv = new DataView(e.memory.buffer);\n"
+       "  return { rb: dv.getBigInt64(4096+120, true),\n"
+       "           rc: dv.getBigInt64(4096+136, true),\n"
+       "           im: dv.getBigInt64(4096+96, true),\n"
+       "           mn: dv.getBigInt64(4096+144, true),\n"
+       "           mj: dv.getBigInt64(4096+152, true) };\n"
+       "};\n"
+       "const fmt = (o) => JSON.stringify(o, (_,v) => typeof v==='bigint'?String(v):v);\n"
+       "for (const [p, lbl] of [[aEh, 'A-EH'], [aNo, 'A-noeh'], [aDef, 'A-def']]) {\n"
+       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+       "  const e = instance.exports;\n"
+       "  if (e.step1_setup() !== 13n) throw new Error(lbl + ': step1');\n"
+       "  if (e.step2_pre() !== 1n) throw new Error(lbl + ': step2');\n"
+       "  if (e.step3_oom() !== 1n) throw new Error(lbl + ': step3');\n"
+       "  const s3 = tc(e);\n"
+       "  if (s3.rb !== 0n || s3.rc !== 0n || s3.im !== 0n)\n"
+       "    throw new Error(lbl + ': s3 ' + fmt(s3));\n"
+       "  if (e.step4_post() !== 1n) throw new Error(lbl + ': step4');\n"
+       "  const s4 = tc(e);\n"
+       "  if (s4.mn <= s3.mn || s4.im !== 0n)\n"
+       "    throw new Error(lbl + ': s4 ' + fmt(s4));\n"
+       "}\n"
+       "for (const [p, lbl] of [[bEh, 'B-cmp'], [bDef, 'B-def']]) {\n"
+       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+       "  const e = instance.exports;\n"
+       "  if (e.drop_rem() !== 70000n) throw new Error(lbl + ': drop_rem');\n"
+       "  const s1 = tc(e);\n"
+       "  if (s1.rb !== 0n || s1.rc !== -1n || s1.im !== 1n)\n"
+       "    throw new Error(lbl + ' s1: ' + fmt(s1));\n"
+       "  if (e.big_oom() !== 1n) throw new Error(lbl + ': oom1');\n"
+       "  const s1b = tc(e);\n"
+       "  if (s1b.rb !== 0n || s1b.rc !== -1n || s1b.im !== 1n)\n"
+       "    throw new Error(lbl + ' s1b: ' + fmt(s1b));\n"
+       "  if (e.rec_maj() !== 1n) throw new Error(lbl + ': rec_maj');\n"
+       "  const s2 = tc(e);\n"
+       "  if (s2.rc !== 0n || s2.im !== 0n || s2.mj < 1n)\n"
+       "    throw new Error(lbl + ' s2: ' + fmt(s2));\n"
+       "  if (e.big_oom() !== 1n) throw new Error(lbl + ': big_oom');\n"
+       "  const s3 = tc(e);\n"
+       "  if (s3.rb !== 0n || s3.rc !== 0n || s3.im !== 0n)\n"
+       "    throw new Error(lbl + ' s3: ' + fmt(s3));\n"
+       "  if (e.post_ch() !== 1n) throw new Error(lbl + ': post_ch');\n"
+       "  const s4 = tc(e);\n"
+       "  if (s4.mn <= s3.mn || s4.im !== 0n)\n"
+       "    throw new Error(lbl + ' s4: ' + fmt(s4));\n"
+       "}\n"
+       "for (const [p, want, chk3, lbl] of [[c1Eh, 17000n, false, 'C1'],\n"
+       "                                    [c2Eh, 70000n, true, 'C2']]) {\n"
+       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+       "  const e = instance.exports;\n"
+       "  if (e.setup() !== want) throw new Error(lbl + ': setup');\n"
+       "  const s1 = tc(e);\n"
+       "  if (s1.rb !== 0n || s1.rc !== -1n || s1.im !== 1n)\n"
+       "    throw new Error(lbl + ' s1: ' + fmt(s1));\n"
+       "  e.oom();\n"
+       "  const ptr = Number(e.alien_last_error());\n"
+       "  const bytes = new Uint8Array(e.memory.buffer);\n"
+       "  const end = ptr === 0 ? 0 : bytes.indexOf(0, ptr);\n"
+       "  const msg = end > ptr ? new TextDecoder().decode(bytes.subarray(ptr, end)) : '';\n"
+       "  if (!msg.includes('Out of memory'))\n"
+       "    throw new Error(lbl + ': expected OOM in alien_last_error, got ' + fmt(msg));\n"
+       "  const s2 = tc(e);\n"
+       "  if (s2.rb !== 0n || s2.rc !== -1n || s2.im !== 1n)\n"
+       "    throw new Error(lbl + ' s2: ' + fmt(s2));\n"
+       "  if (e.verify() !== want) throw new Error(lbl + ': verify');\n"
+       "  if (chk3) {\n"
+       "    const s3 = tc(e);\n"
+       "    if (s3.rc !== 0n || s3.im !== 0n)\n"
+       "      throw new Error(lbl + ' s3: ' + fmt(s3));\n"
+       "  }\n"
+       "}\n"
+       "{\n"
+       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(dEh), {});\n"
+       "  const e = instance.exports;\n"
+       "  if (e.setup() !== 1000n) throw new Error('D: setup');\n"
+       "  const s1 = tc(e);\n"
+       "  if (s1.rb === 0n || s1.rc <= 0n) throw new Error('D s1: ' + fmt(s1));\n"
+       "  if (e.major() <= 0n) throw new Error('D: major');\n"
+       "  const s2 = tc(e);\n"
+       "  if (s2.mj < 1n || s2.rb === 0n || s2.rc <= 0n)\n"
+       "    throw new Error('D s2: ' + fmt(s2));\n"
+       "  if (e.push() !== 6000n) throw new Error('D: push');\n"
+       "  if (e.verify() !== 6000n) throw new Error('D: verify');\n"
+       "}\n"
+       "console.log('REMSET_CAP_OOM_OK');\n"))
+
+;; Probe 7: verify unallocated remset OOM does not spuriously set is-major=1 and
+;; remset-cap=-1 tracks dropped remset accurately across arena/mut/major-recovery.
+(def- test-remset-cap-oom-is-major
+  ((alien str) (node str) (bun str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((sa (cat dir "/rc_a.aln")) (sb (cat dir "/rc_b.aln"))
+         (sc1 (cat dir "/rc_c1.aln")) (sc2 (cat dir "/rc_c2.aln"))
+         (sd (cat dir "/rc_d.aln"))
+         (a-eh (cat dir "/rc_a_eh.wasm")) (a-no (cat dir "/rc_a_no.wasm"))
+         (a-def (cat dir "/rc_a_def.wasm")) (b-eh (cat dir "/rc_b_eh.wasm"))
+         (b-def (cat dir "/rc_b_def.wasm")) (c1-eh (cat dir "/rc_c1.wasm"))
+         (c2-eh (cat dir "/rc_c2.wasm")) (d-eh (cat dir "/rc_d.wasm"))
+         (js (cat dir "/run_rc_oom.mjs"))
+         (_ws (remset-oom-write-srcs sa sb sc1 sc2))
+         (_wd (remset-oom-write-src-d sd))
+         (_wj (write-file js (remset-oom-js)))
+         (_c1 (run-ok "rc A eh"
+                (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--gc-size" "65536" "--wasm-min-pages" "1" "--wasm-max-pages" "13"
+                      "--caps" "try,ffi" "--verify-ir" "--file" sa "--out-obj" a-eh)))
+         (_c2 (run-ok "rc A noeh"
+                (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--wasm-no-eh" "--gc-size" "65536" "--wasm-min-pages" "1"
+                      "--wasm-max-pages" "13" "--caps" "try,ffi" "--verify-ir"
+                      "--file" sa "--out-obj" a-no)))
+         (_c2b (run-ok "rc A def"
+                 (list alien "--target" "wasm32-web" "--lib" "-O2" "--gc-size" "65536"
+                       "--wasm-max-pages" "110" "--caps" "try,ffi" "--verify-ir"
+                       "--file" sa "--out-obj" a-def)))
+         (_c3 (run-ok "rc B eh"
+                (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--gc-size" "65536" "--wasm-max-pages" "40" "--caps" "try,ffi"
+                      "--verify-ir" "--file" sb "--out-obj" b-eh)))
+         (_c3b (run-ok "rc B def"
+                 (list alien "--target" "wasm32-web" "--lib" "-O2" "--gc-size" "65536"
+                       "--wasm-max-pages" "136" "--caps" "try,ffi" "--verify-ir"
+                       "--file" sb "--out-obj" b-def)))
+         (_c4 (run-ok "rc C1 eh"
+                (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--gc-size" "524288" "--wasm-max-pages" "68" "--caps" "ffi"
+                      "--verify-ir" "--file" sc1 "--out-obj" c1-eh)))
+         (_c5 (run-ok "rc C2 eh"
+                (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--gc-size" "65536" "--wasm-max-pages" "40" "--caps" "ffi"
+                      "--verify-ir" "--file" sc2 "--out-obj" c2-eh)))
+         (_c6 (run-ok "rc D eh"
+                (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--gc-size" "65536" "--wasm-max-pages" "200" "--caps" "try,ffi"
+                      "--verify-ir" "--file" sd "--out-obj" d-eh)))
+         (args (list js a-eh a-no a-def b-eh b-def c1-eh c2-eh d-eh))
+         (rn (run-ok "node rc_oom" (cons node args)))
+         (_cn (if (s/contains rn "REMSET_CAP_OOM_OK") 0
+                (error (cat "node rc_oom bad out: " rn))))
+         (_pn (print (cat "[PASS] node " (s/trim rn))))
+         (_cb (if (fx> (len bun) 0)
+                (let ((rb (run-ok "bun rc_oom" (cons bun args))))
+                  (if (s/contains rb "REMSET_CAP_OOM_OK")
+                    (progn (print (cat "[PASS] bun " (s/trim rb))) 0)
+                    (error (cat "bun rc_oom bad out: " rb))))
+                0)))
+    0))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" (error "build/alien not found")))
          (node (or (sh/which "node") (if (sh/file-p "/usr/local/bin/node") "/usr/local/bin/node" (error "node not found"))))
@@ -1011,6 +1317,7 @@
                         (test-at-depth-repro alien node bun dir)
                         (test-simd-noeh-and-shaking alien node bun dir)
                         (test-edge-case-regressions alien node bun dir)
+                        (test-remset-cap-oom-is-major alien node bun dir)
                         0))))
     (sys-exec (list "rm" "-rf" dir) "")
     (if (eq (at res 0) 'err)

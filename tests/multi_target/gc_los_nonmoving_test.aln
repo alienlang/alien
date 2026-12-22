@@ -441,6 +441,42 @@
     (print "PASS x86-64 core (-O1==-O2==GC64K, --verify-ir, remset, arena, const-freeze) + sandbox mem-limit")
     want))
 
+;; Seed the exact post-drop state at the shared reset's entry, not a timing-sensitive OOM.
+(def- run-pool-remset-reset-check ((td str)) -> bool (!io !fs !exec)
+  (let ((gdb (sh/which "gdb")))
+    (if (null gdb)
+      (print "[SKIP] native pool remset reset: gdb not found")
+      (let ((src (sh/path-join td "pool_reset.aln"))
+            (exe (sh/path-join td "pool_reset"))
+            (cmd (sh/path-join td "pool_reset.gdb")))
+        (write-file src
+          (cat "(def xa-cli-main () -> i64 (!actors !try)\n"
+               "  (spawn (lambda () (error \"discard scratch heap\")) nil)\n"
+               "  (recv-timeout 1000)\n"
+               "  0)\n"))
+        (run-ok (list "./build/alien" "--acr" "-g" "--file" src "--bin" exe)
+                "compile pool remset reset probe")
+        (write-file cmd
+          (cat "set confirm off\n"
+               "break *rt_w2p_pool_reset_scratch\n"
+               "run\n"
+               "disable 1\n"
+               "set $tc = $gs_base\n"
+               "set *(long*)($tc+96) = 1\n"
+               "set *(long*)($tc+120) = 0\n"
+               "set *(long*)($tc+128) = 0\n"
+               "set *(long*)($tc+136) = -1\n"
+               "tbreak *(*(void**)$rsp) if $gs_base == $tc\n"
+               "continue\n"
+               "printf \"RESET_CAP=%ld MAJOR_MODE=%ld\\n\", "
+               "*(long*)($tc+136), *(long*)($tc+96)\n"))
+        (let ((out (run-ok (list gdb "-nx" "-batch" "-iex" "set auto-load off" "-x" cmd exe)
+                           "inspect pool remset reset")))
+          (if (not (s/contains out "RESET_CAP=0 MAJOR_MODE=0\n"))
+            (error (cat "pool reset left stale remset state: " out)) t)
+          (print "PASS native pool/ACR heap reset clears the dropped remset marker"))))
+    t))
+
 ;; Runs ACR actor LOS exit cleanup, linear-send-after-GC, 1,200-actor 24 KiB storm, and 4-actor GC64K.
 (def- run-acr-suite ((td str)) -> bool (!io !fs !exec)
   (let* ((acr-aln (sh/path-join td "acr_los.aln"))
@@ -945,6 +981,294 @@
           (print (cat "PASS remset xa-try + Path-C OOM is-major preservation aarch64: " oa)))))
     t))
 
+;; Verifies unallocated-remset and post-major-recovery large-alloc OOMs do not spuriously set
+;; is-major=1 (no extra major GC) on native x86-64 and AArch64 under tight memory limits.
+(def- run-remset-clean-oom-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_clean_oom.aln"))
+         (b-x64 (sh/path-join td "remset_clean_oom_x64"))
+         (b-a64 (sh/path-join td "remset_clean_oom_a64"))
+         (prlim (sh/which "prlimit"))
+         (qemu (sh/which "qemu-aarch64")))
+    (write-file src
+      (cat "(def- fill-u8 ((n i64) (acc any)) -> any\n"
+           "  (if (fx<= n 0) acc\n"
+           "    (fill-u8 (fx- n 1) (cons (u8-vec-make 1000 0) acc))))\n"
+           "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (prev any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+           "    (churn (fx- k 1)\n"
+           "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((args (cli-args))\n"
+           "         (m (if (pairp args) (car args) \"oom\"))\n"
+           "         (is-rec (or (equal m \"rb\") (equal m \"ro\")))\n"
+           "         (do-oom (or (equal m \"oom\") (equal m \"ro\")))\n"
+           "         (_dr (if is-rec\n"
+           "                (let* (((v0 !vec) (vec-make 120001 nil))\n"
+           "                       (v1 (fill-p v0 (cons 42 73) 0 70000)))\n"
+           "                  (vec-len v1))\n"
+           "                0))\n"
+           "         (kp (fill-u8 200 nil))\n"
+           "         (pre (churn (if is-rec 30000 10000) nil))\n"
+           "         (r1 (if do-oom\n"
+           "               (xa-try (lambda () -> i64\n"
+           "                         (len (vec-make 10000000 nil))))\n"
+           "               (vec 'err \"skip\")))\n"
+           "         (r2 (xa-try (lambda () -> i64\n"
+           "                       (churn (if is-rec 100000 10000) nil)))))\n"
+           "    (print (cat \"OK \" (str pre) \" \" (str (length kp)) \" \"\n"
+           "                (if (and (eq (at r1 0) 'err)\n"
+           "                         (eq (at r2 0) 'ok)) \"1\" \"0\"))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_clean_oom x64")
+    (if (null prlim)
+      (print "[SKIP] remset_clean_oom x64: prlimit not found")
+      (let* ((run1 (lambda ((as str) (md str))
+                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                                    as b-x64 "--gc-size" "65536" "--" md))))
+             (rb (run1 "--as=8388608" "base")) (ro (run1 "--as=8388608" "oom"))
+             (rrb (run1 "--as=5242880" "rb")) (rro (run1 "--as=5242880" "ro"))
+             (mb (parse-kv (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
+             (mo (parse-kv (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
+             (mrb (parse-kv (cat (nth 1 rrb) "\n" (nth 2 rrb)) "MAJOR="))
+             (mro (parse-kv (cat (nth 1 rro) "\n" (nth 2 rro)) "MAJOR=")))
+        (if (not (and (fx= (nth 0 rb) 0) (fx= (nth 0 ro) 0)
+                      (fx= (nth 0 rrb) 0) (fx= (nth 0 rro) 0)
+                      (equal (first-line (nth 1 rb)) "OK 1 200 1")
+                      (equal (first-line (nth 1 ro)) "OK 1 200 1")
+                      (equal (first-line (nth 1 rrb)) "OK 1 200 1")
+                      (equal (first-line (nth 1 rro)) "OK 1 200 1")
+                      (fx= mo mb) (fx= mro mrb) (fx<= mrb 4)))
+          (error (cat "remset_clean_oom x64 spurious major GC: base=" (str mb)
+                      " oom=" (str mo) " rec_base=" (str mrb) " rec_oom=" (str mro))) t)
+        (print (cat "PASS native clean/recovered remset OOM (0 spurious major GC): "
+                    "base=" (str mb) " oom=" (str mo)
+                    " rec_base=" (str mrb) " rec_oom=" (str mro)))))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2"
+                  "--verify-ir" "--bin" b-a64) "compile remset_clean_oom a64")
+    (if (null qemu)
+      (print "[SKIP] remset_clean_oom a64: qemu-aarch64 not found")
+      (let* ((runa (lambda ((md str))
+                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1"
+                                    "QEMU_RESERVED_VA=0x2000000"
+                                    "QEMU_STACK_SIZE=1048576"
+                                    qemu b-a64 "--gc-size" "65536" "--" md))))
+             (rab (runa "base")) (rao (runa "oom"))
+             (mab (parse-kv (cat (nth 1 rab) "\n" (nth 2 rab)) "MAJOR="))
+             (mao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR=")))
+        (if (not (and (fx= (nth 0 rab) 0) (fx= (nth 0 rao) 0)
+                      (equal (first-line (nth 1 rab)) "OK 1 200 1")
+                      (equal (first-line (nth 1 rao)) "OK 1 200 1")
+                      (fx= mao mab)))
+          (error (cat "remset_clean_oom a64 spurious major GC: base=" (str mab)
+                      " oom=" (str mao))) t)
+        (print (cat "PASS native clean remset OOM aarch64 (QEMU_RESERVED_VA): "
+                    "base=" (str mab) " oom=" (str mao)))))
+    t))
+
+;; Verifies dropped remset + >=12 MiB LOS emergency sweep (is-major=-1) preserves is-major=1
+;; in rt_gc_run preamble so subsequent minor churn does not corrupt old-space slots.
+(def- run-remset-los-sweep-corrupt-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_los2.aln"))
+         (b-x64 (sh/path-join td "remset_los2_x64"))
+         (prlim (sh/which "prlimit")))
+    (write-file src
+      (cat "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (prev any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+           "    (churn (fx- k 1)\n"
+           "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+           "(def- cnt-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+           "  (if (fx>= i n) bad\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (cnt-bad v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+           "                 (fx= (int (cdr el)) 737373))\n"
+           "          bad (fx+ bad 1))))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((_d0 (u8-vec-len (u8-vec-make 13631488 0)))\n"
+           "         ((v0 !vec) (vec-make 120001 nil))\n"
+           "         (_p0 (churn 40000 nil))\n"
+           "         ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 70000))\n"
+           "         (_r1 (xa-try (lambda () -> i64\n"
+           "                        (u8-vec-len (u8-vec-make 13631488 0)))))\n"
+           "         (_c1 (churn 50000 nil))\n"
+           "         (bad (cnt-bad v1 0 70000 0)))\n"
+           "    (print (cat \"BAD=\" (str bad))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_los2 x64")
+    (if (null prlim)
+      (print "[SKIP] remset_los2 x64: prlimit not found")
+      (let* ((rx (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                                "--as=20971520" b-x64 "--gc-size" "1048576")))
+             (ox (first-line (nth 1 rx))))
+        (if (not (and (fx= (nth 0 rx) 0) (equal ox "BAD=0")))
+          (error (cat "remset_los2 x64 failed: rc=" (str (nth 0 rx))
+                      " out=" ox " err=" (nth 2 rx))) t)
+        (print (cat "PASS remset drop + LOS emergency sweep corruption pin x64: " ox))))
+    t))
+
+;; Verifies an allocated live remset (remset-cap > 0) triggers 0 spurious major GCs across
+;; plain minor churn (al) and caught OOM unwind via rt_sb_unlock_locks_nopar (ao).
+(def- run-remset-alloc-churn-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_alloc_churn.aln"))
+         (b-x64 (sh/path-join td "remset_alloc_churn_x64"))
+         (prlim (sh/which "prlimit")))
+    (write-file src
+      (cat "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (prev any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+           "    (churn (fx- k 1)\n"
+           "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+           "(def- cnt-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+           "  (if (fx>= i n) bad\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (cnt-bad v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+           "                 (fx= (int (cdr el)) 737373))\n"
+           "          bad (fx+ bad 1))))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((args (cli-args))\n"
+           "         (m (if (pairp args) (car args) \"ao\"))\n"
+           "         ((v0 !vec) (vec-make 20000 nil))\n"
+           "         ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 2000))\n"
+           "         (r1 (if (equal m \"ao\")\n"
+           "               (xa-try (lambda () -> i64\n"
+           "                         (len (vec-make 10000000 nil))))\n"
+           "               (vec 'err \"skip\")))\n"
+           "         (ch (churn 60000 nil))\n"
+           "         (bad (cnt-bad v1 0 2000 0)))\n"
+           "    (print (cat \"OK \" (str ch) \" \" (str bad) \" \"\n"
+           "                (if (eq (at r1 0) 'err) \"1\" \"0\"))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_alloc_churn x64")
+    (if (null prlim)
+      (print "[SKIP] remset_alloc_churn x64: prlimit not found")
+      (let* ((run1 (lambda ((md str))
+                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                                    "--as=8388608" b-x64 "--gc-size" "65536" "--" md))))
+             (ral (run1 "al")) (rao (run1 "ao"))
+             (mal (parse-kv (cat (nth 1 ral) "\n" (nth 2 ral)) "MAJOR="))
+             (mao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
+             (nal (parse-kv (cat (nth 1 ral) "\n" (nth 2 ral)) "MINOR="))
+             (nao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
+        (if (not (and (fx= (nth 0 ral) 0) (fx= (nth 0 rao) 0)
+                      (equal (first-line (nth 1 ral)) "OK 1 0 1")
+                      (equal (first-line (nth 1 rao)) "OK 1 0 1")
+                      (fx= mal 0) (fx= mao 0) (fx> nal 0) (fx> nao 0)))
+          (error (cat "remset_alloc_churn x64 failed: al_maj=" (str mal)
+                      " ao_maj=" (str mao) " al_min=" (str nal)
+                      " ao_min=" (str nao))) t)
+        (print (cat "PASS live-remset churn x64 (0 spurious major GC): "
+                    "al=" (str mal) "/" (str nal) " ao=" (str mao) "/" (str nao)))))
+    t))
+
+;; Writes the par-let source linking parallel rt_sb_unlock_locks for unwind/clean-OOM/churn.
+(def- write-remset-par-src ((src str)) -> i64 !fs
+  (write-file src
+    (cat "(def- fill-u8 ((n i64) (acc any)) -> any\n"
+         "  (if (fx<= n 0) acc\n"
+         "    (fill-u8 (fx- n 1) (cons (u8-vec-make 1000 0) acc))))\n"
+         "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+         "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+         "(def- churn ((k i64) (prev any)) -> i64\n"
+         "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+         "    (churn (fx- k 1)\n"
+         "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+         "(def- cnt-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+         "  (if (fx>= i n) bad\n"
+         "    (let ((el (vec-ref v i)))\n"
+         "      (cnt-bad v (fx+ i 1) n\n"
+         "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+         "                 (fx= (int (cdr el)) 737373))\n"
+         "          bad (fx+ bad 1))))))\n"
+         "(def xa-cli-main () -> i64 (!io !try)\n"
+         "  (let* ((args (cli-args))\n"
+         "         (m (if (pairp args) (car args) \"oom\"))\n"
+         "         (ps (par-let ((a (fx+ 1 2)) (b (fx+ 3 4))) (fx+ a b))))\n"
+         "    (cond\n"
+         "      ((equal m \"unwind\")\n"
+         "       (let* (((v0 !vec) (vec-make 120001 nil))\n"
+         "              ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 70000))\n"
+         "              (e1 (xa-try (lambda () -> i64 (error \"boom\"))))\n"
+         "              (e2 (xa-try (lambda () -> i64\n"
+         "                            (len (vec-make 20000000 nil)))))\n"
+         "              (_c (churn 4000 nil))\n"
+         "              (bad (cnt-bad v1 0 70000 0)))\n"
+         "         (print (cat \"P=\" (str ps)\n"
+         "                     \" E1=\" (str (if (eq (at e1 0) 'err) 1 0))\n"
+         "                     \" E2=\" (str (if (eq (at e2 0) 'err) 1 0))\n"
+         "                     \" BAD=\" (str bad))) 0))\n"
+         "      ((equal m \"ao\")\n"
+         "       (let* (((v0 !vec) (vec-make 20000 nil))\n"
+         "              ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 2000))\n"
+         "              (r1 (xa-try (lambda () -> i64\n"
+         "                            (len (vec-make 10000000 nil)))))\n"
+         "              (ch (churn 60000 nil))\n"
+         "              (bad (cnt-bad v1 0 2000 0)))\n"
+         "         (print (cat \"OK \" (str ps) \" \" (str ch) \" \" (str bad)\n"
+         "                     \" \" (if (eq (at r1 0) 'err) \"1\" \"0\"))) 0))\n"
+         "      (t\n"
+         "       (let* ((kp (fill-u8 200 nil))\n"
+         "              (pre (churn 10000 nil))\n"
+         "              (r1 (if (equal m \"oom\")\n"
+         "                    (xa-try (lambda () -> i64\n"
+         "                              (len (vec-make 10000000 nil))))\n"
+         "                    (vec 'err \"skip\")))\n"
+         "              (r2 (xa-try (lambda () -> i64 (churn 10000 nil)))))\n"
+         "         (print (cat \"OK \" (str ps) \" \" (str pre) \" \"\n"
+         "                     (str (length kp)) \" \"\n"
+         "                     (if (and (eq (at r1 0) 'err)\n"
+         "                              (eq (at r2 0) 'ok)) \"1\" \"0\"))) 0)))))\n")) 0)
+
+;; Verifies parallel rt_sb_unlock_locks via par-let unwind, clean-OOM, and live-remset churn.
+(def- run-remset-par-checks ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_par.aln"))
+         (b-x64 (sh/path-join td "remset_par_x64"))
+         (prlim (sh/which "prlimit")))
+    (write-remset-par-src src)
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_par x64")
+    (if (null prlim)
+      (print "[SKIP] remset_par x64: prlimit not found")
+      (let* ((run1 (lambda ((as str) (md str))
+                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1"
+                                    "ALIEN_POOL_MAX_WORKERS=1"
+                                    "ALIEN_PAR_WORKERS=1" prlim as
+                                    b-x64 "--gc-size" "65536" "--" md))))
+             (ru (run1 "--as=5242880" "unwind"))
+             (rb (run1 "--as=8388608" "base"))
+             (ro (run1 "--as=8388608" "oom"))
+             (rao (run1 "--as=8388608" "ao"))
+             (mu (parse-kv (cat (nth 1 ru) "\n" (nth 2 ru)) "MAJOR="))
+             (mb (parse-kv (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
+             (mo (parse-kv (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
+             (mao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
+             (nao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
+        (if (not (and (fx= (nth 0 ru) 0) (fx>= mu 1)
+                      (equal (first-line (nth 1 ru)) "P=10 E1=1 E2=1 BAD=0")))
+          (error (cat "remset_par unwind failed: rc=" (str (nth 0 ru))
+                      " maj=" (str mu) " out=" (first-line (nth 1 ru))
+                      " err=" (nth 2 ru))) t)
+        (if (not (and (fx= (nth 0 rb) 0) (fx= (nth 0 ro) 0)
+                      (equal (first-line (nth 1 rb)) "OK 10 1 200 1")
+                      (equal (first-line (nth 1 ro)) "OK 10 1 200 1")
+                      (fx= mo mb)))
+          (error (cat "remset_par clean_oom failed: base=" (str mb)
+                      " oom=" (str mo))) t)
+        (if (not (and (fx= (nth 0 rao) 0)
+                      (equal (first-line (nth 1 rao)) "OK 10 1 0 1")
+                      (fx= mao 0) (fx> nao 0)))
+          (error (cat "remset_par ao failed: maj=" (str mao)
+                      " min=" (str nao) " out=" (first-line (nth 1 rao)))) t)
+        (print (cat "PASS par-let rt_sb_unlock_locks x64 (unwind BAD=0, "
+                    "clean_oom=" (str mb) "/" (str mo)
+                    ", ao=" (str mao) "/" (str nao) ")"))))
+    t))
+
 ;; Verifies O(cap) half-buffer linear-HT remset dedup stays fast on queue-style churn (`v[i%K]=nil` then fresh cons).
 (def- run-remset-queue-check ((td str)) -> bool (!io !fs !exec)
   (let* ((src (sh/path-join td "remset_queue.aln"))
@@ -1071,6 +1395,10 @@
     (run-image-and-patho-checks td)
     (run-remset-drop-survival-check td)
     (run-remset-unwind-is-major-check td)
+    (run-remset-clean-oom-check td)
+    (run-remset-los-sweep-corrupt-check td)
+    (run-remset-alloc-churn-check td)
+    (run-remset-par-checks td)
     (run-remset-queue-check td)
     ;; Non-arena, non-JIT --verify-ir grounding regression: affine vec update + xa-try (sets bit 256 sblj + bit 524288 noar).
     (let ((noar-src (sh/path-join td "noar_try.aln"))
@@ -1200,6 +1528,7 @@
         (write-file core-aln (cat (src-core-part1) (src-core-part2)))
         (let ((want (run-x64-and-rss td core-aln)))
           (run-acr-suite td)
+          (run-pool-remset-reset-check td)
           (run-cross-targets td core-aln want)
           (run-lib-slab-teardown td)
           (run-arena-los-writable-budget td)
