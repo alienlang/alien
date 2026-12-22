@@ -53,8 +53,8 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
 - **Explicit 3-Layer Error Handling (Zero Unchecked Exceptions)**:
   - Replaces hidden exception paths with pure default lookups, typed [`Option`](../lib/result.aln#L19)/[`Result`](../lib/result.aln#L22) propagation, and isolated [`!try`](language-guide.md#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision) / actor supervision.
   - Keeps expected errors statically checked and unexpected faults contained ([Error Handling Model](language-guide.md#error-handling-model-rusterlang-3-layer-split)).
-- **Human Code Review Views (9 Languages, Zero Dual-Source Drift)**:
-  - Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, **Erlang**, **C++20**, **Swift**, or **Kotlin** (plus `compact` Alien) on demand (`alien-render --lang`).
+- **Human Code Review Views (10 Syntaxes, Zero Dual-Source Drift)**:
+  - Keep the repo 100% pure S-expressions for agents while rendering readable **Alien-H**, **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, **Erlang**, **C++20**, **Swift**, or **Kotlin** (plus `compact` Alien) on demand (`alien-render --lang`).
   - Works in `git diff` or under [`docs/rendered/`](rendered/), with zero duplicate source files to maintain.
 - **Hardened Sandboxing (2 Isolation Tiers, Bounded Fuel & Memory)**:
   - Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`).
@@ -416,7 +416,7 @@ def unwrap_positive(opt: Option[int], fallback: int) -> int:
 Configure Git ([`--setup-git-diff`](cli-and-tooling.md#git-human-readable-diffs---setup-git-diff)) so `git diff` automatically renders `.aln` files in your preferred language:
 
 ```bash
-build/alien --setup-git-diff py   # or js | ts | rust | go | erl
+build/alien --setup-git-diff alien-h   # or py | js | ts | rust | go | erl
 ```
 
 ### 4. Pure by Default & Static Capability Checking
@@ -599,7 +599,7 @@ See **[How Alien Is Built](how-alien-is-built.md)** for the full multi-agent wor
 - **Authorship & workflow:** Alien is architected and directed by Yariv Sadan using a swarm of AI coding agents paired with independent cross-model adversarial code reviews (Claude, Gemini, and GPT) and automated compiler, differential-fuzz, and Lean 4 gates, which explains the high daily commit pace.
 - **Experimental / rapid-development status:** The stack is under active daily development with rapid API and compiler evolution. Evaluate it inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](designs/crypto/crypto-audit-scope.md)).
 - **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on an x86-64 host; `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether; see [Quickstart](#quickstart) below).
-- **Rendered views ([`docs/rendered/`](rendered/README.md)):** Auto-generated read-only views for a curated set of 17 examples (`1.34 MiB` across 153 files: 10 showcase + 7 [Beginner Tutorial](tutorial.md) lessons); render any `.aln` file in the repo on demand via `build/alien-render`.
+- **Rendered views ([`docs/rendered/`](rendered/README.md)):** Auto-generated read-only views for a curated set of 17 examples (`1.43 MiB` across 170 files in 10 syntaxes starting with `alien-h`: 10 showcase + 7 [Beginner Tutorial](tutorial.md) lessons); render any `.aln` file in the repo on demand via `build/alien-render`.
 ---
 
 ## Quickstart
@@ -644,8 +644,9 @@ build/alien --file bench/mini_alien.aln -O2 --out-elf build/mini_alien_o2
 
 # Format, render for code review, verify, or run Alien-native dev tools
 build/alien --file app.aln --fmt-in-place
-build/alien --file examples/hello_pure.aln --render py --annotate   # py|js|ts|rust|go|erl|cpp|compact
-build/alien-render --lang swift examples/touch/counter.aln         # standalone also supports swift & kotlin/kt
+build/alien --file examples/hello_pure.aln --render alien-h        # alien-h|py|js|ts|rust|go|erl|cpp|swift|kotlin|compact
+build/alien --file examples/hello_pure.aln --render py --annotate
+build/alien-render --lang swift examples/touch/counter.aln
 build/alien --file app.aln --verify-native --json
 build/alien --file app.aln --verify --opt --json
 build/alien-run --lib-dir lib tools/scripts/alien-lsp.aln --help
