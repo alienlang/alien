@@ -1,0 +1,1185 @@
+;;; examples/media/studio/studio_core_wasm.aln -- Pure-Alien Wasm32 Core for Mobile Media Studio.
+;;; Zero-import wasm32-web library providing EXIF/XMP JPEG segment injection, pixel-format conversions
+;;; (GRAY8/RGB8/RGBA8 <-> RGBA8, RGBA8 -> RGB8, RGBA8 -> BT.601 NV21, alpha preservation), procedural
+;;; sample/fixture synthesis, thumbnail/crop geometry, probe/EXIF/XMP/byte/encode formatting, magic-byte
+;;; verification, E2E assertion validation, and built-in negative-bounds self-tests.
+
+(import json :as json)
+(import raster_math :as m)
+
+;; Return studio_core ABI version (1).
+(def sc-abi-version () -> i64 1)
+
+;; Return true iff ptr is a non-null Wasm32 span [ptr, ptr+n) inside the 4 GiB address space and max-n.
+;; Wasm32 contract: the compiler does not expose live memory.size to user code, so every exported entrypoint
+;; requires host spans inside memory.buffer.byteLength; studio.mjs only passes alien_wasm_alloc spans and
+;; re-checks ptr + n <= byteLength. A raw caller passing an out-of-bounds span gets a memory-safe Wasm trap.
+(def- span-ok? ((ptr int) (n i64) (max-n i64)) -> bool !ffi
+  (cond
+    ((or (not (fixnump ptr)) (fx<= ptr 0) (fx< n 0) (fx> n max-n)) nil)
+    ((or (fx> ptr 4294967295) (fx> n (fx- 4294967295 ptr))) nil)
+    (t (progn (ffi-ptr-add ptr n) t))))
+
+;; Return true iff two non-null spans [p1, p1+n1) and [p2, p2+n2) do not overlap.
+(def- spans-disjoint? ((p1 int) (n1 i64) (p2 int) (n2 i64)) -> bool
+  (cond
+    ((or (not (fixnump p1)) (not (fixnump p2))) nil)
+    ((fx= p1 p2) nil)
+    ((and (fx> (fx+ p1 n1) p2) (fx> (fx+ p2 n2) p1)) nil)
+    (t t)))
+
+;; Clamp integer v into [0, 255].
+(def- clamp-u8 ((v i64)) -> i64
+  (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+;; Round finite f64 x using JS Math.round semantics: floor(x + 0.5).
+(def- round-i64 ((x f64)) -> i64
+  (f64->int (f64-floor (f64+ x 0.5))))
+
+;; Write a 16-bit unsigned little-endian integer v to ptr+off.
+(def- write-u16-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 ptr off (fxand v 255))
+  (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
+  0)
+
+;; Write a 32-bit unsigned little-endian integer v to ptr+off.
+(def- write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 ptr off (fxand v 255))
+  (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
+  (ffi-write-u8 ptr (fx+ off 2) (fxand (fxshr v 16) 255))
+  (ffi-write-u8 ptr (fx+ off 3) (fxand (fxshr v 24) 255))
+  0)
+
+;; Copy n bytes from src+src-off to dst+dst-off directly in Wasm linear memory.
+(def- copy-mem-loop ((src int) (soff i64) (dst int) (doff i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    n
+    (progn
+      (ffi-write-u8 dst (fx+ doff i) (ffi-read-u8 src (fx+ soff i)))
+      (copy-mem-loop src soff dst doff (fx+ i 1) n))))
+
+;; Copy Alien string s into dst[0..cap) and return byte length, or -1 on invalid span/overflow.
+(def- write-str-fit ((dst int) (cap i64) (s str)) -> i64 !ffi
+  (let ((n (len s)))
+    (cond
+      ((or (fx< cap n) (fx< cap 0)) -1)
+      ((fx= n 0) 0)
+      ((not (span-ok? dst cap 16777216)) -1)
+      (t (progn (ffi-write-bytes dst n s) n)))))
+
+;; Write 26-byte little-endian TIFF IFD0 orientation payload into ptr+off.
+(def- write-exif-tiff-at! ((ptr int) (off i64) (ori i64)) -> i64 !ffi
+  (ffi-write-u8 ptr off 73)
+  (ffi-write-u8 ptr (fx+ off 1) 73)
+  (write-u16-le! ptr (fx+ off 2) 42)
+  (write-u32-le! ptr (fx+ off 4) 8)
+  (write-u16-le! ptr (fx+ off 8) 1)
+  (write-u16-le! ptr (fx+ off 10) 274)
+  (write-u16-le! ptr (fx+ off 12) 3)
+  (write-u32-le! ptr (fx+ off 14) 1)
+  (write-u16-le! ptr (fx+ off 18) ori)
+  (write-u16-le! ptr (fx+ off 20) 0)
+  (write-u32-le! ptr (fx+ off 22) 0)
+  26)
+
+;; Build minimal 26-byte little-endian TIFF IFD0 orientation payload for ori in 1..8.
+(def sc-make-exif-tiff ((ori i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< ori 1) (fx> ori 8)) -1)
+    ((or (fx< out-cap 26) (not (span-ok? out-ptr out-cap 67108864))) -2)
+    (t (write-exif-tiff-at! out-ptr 0 ori))))
+
+;; Inject APP1 Exif segment right after JPEG SOI (FF D8); returns output byte length or <0.
+(def sc-inject-jpeg-exif ((in-ptr int) (in-len i64) (ori i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< ori 1) (fx> ori 8)) -2)
+    ((or (fx< in-len 2) (not (span-ok? in-ptr in-len 67108864))) -1)
+    ((or (not (fx= (ffi-read-u8 in-ptr 0) 255)) (not (fx= (ffi-read-u8 in-ptr 1) 216))) -1)
+    (t
+     (let ((need (fx+ in-len 36)))
+       (if (or (fx< out-cap need) (not (span-ok? out-ptr out-cap 67108864))
+               (not (spans-disjoint? in-ptr in-len out-ptr out-cap)))
+         -3
+         (progn
+           (ffi-write-u8 out-ptr 0 255)
+           (ffi-write-u8 out-ptr 1 216)
+           (ffi-write-u8 out-ptr 2 255)
+           (ffi-write-u8 out-ptr 3 225)
+           (ffi-write-u8 out-ptr 4 0)
+           (ffi-write-u8 out-ptr 5 34)
+           (ffi-write-bytes (ffi-ptr-add out-ptr 6) 6 (cat "Exif" (bytes-byte 0) (bytes-byte 0)))
+           (write-exif-tiff-at! out-ptr 12 ori)
+           (copy-mem-loop in-ptr 2 out-ptr 38 0 (fx- in-len 2))
+           need))))))
+
+;; Inject APP1 XMP segment right after JPEG SOI (FF D8); returns output byte length or <0.
+(def sc-inject-jpeg-xmp ((in-ptr int) (in-len i64) (xmp-ptr int) (xmp-len i64)
+                         (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 2) (not (span-ok? in-ptr in-len 67108864))) -1)
+    ((or (fx< xmp-len 0) (fx> xmp-len 65504)) -2)
+    ((and (fx> xmp-len 0) (not (span-ok? xmp-ptr xmp-len 65536))) -2)
+    ((or (not (fx= (ffi-read-u8 in-ptr 0) 255)) (not (fx= (ffi-read-u8 in-ptr 1) 216))) -1)
+    (t
+     (let* ((seg-len (fx+ 31 xmp-len))
+            (need (fx+ in-len (fx+ 2 seg-len))))
+       (if (or (fx> seg-len 65535) (fx< out-cap need) (not (span-ok? out-ptr out-cap 67108864))
+               (not (spans-disjoint? in-ptr in-len out-ptr out-cap))
+               (and (fx> xmp-len 0) (not (spans-disjoint? xmp-ptr xmp-len out-ptr out-cap))))
+         -3
+         (progn
+           (ffi-write-u8 out-ptr 0 255)
+           (ffi-write-u8 out-ptr 1 216)
+           (ffi-write-u8 out-ptr 2 255)
+           (ffi-write-u8 out-ptr 3 225)
+           (ffi-write-u8 out-ptr 4 (fxand (fxshr seg-len 8) 255))
+           (ffi-write-u8 out-ptr 5 (fxand seg-len 255))
+           (ffi-write-bytes (ffi-ptr-add out-ptr 6) 29 (cat "http://ns.adobe.com/xap/1.0/" (bytes-byte 0)))
+           (copy-mem-loop xmp-ptr 0 out-ptr 35 0 xmp-len)
+           (copy-mem-loop in-ptr 2 out-ptr (fx+ 35 xmp-len) 0 (fx- in-len 2))
+           need))))))
+
+;; Validate positive image dimensions (<= 16384 each, <= 67108864 pixels) and return w*h or -1.
+(def- valid-pixel-count ((w i64) (h i64)) -> i64
+  (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384))
+    -1
+    (let ((px (fx* w h)))
+      (if (fx> px 67108864) -1 px))))
+
+;; Convert RGB8 pixels in src to RGBA8 in dst directly in linear memory.
+(def- rgb8-to-rgba8-loop ((src int) (dst int) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    (fx* count 4)
+    (let ((si (fx* i 3)) (di (fx* i 4)))
+      (ffi-write-u8 dst di (ffi-read-u8 src si))
+      (ffi-write-u8 dst (fx+ di 1) (ffi-read-u8 src (fx+ si 1)))
+      (ffi-write-u8 dst (fx+ di 2) (ffi-read-u8 src (fx+ si 2)))
+      (ffi-write-u8 dst (fx+ di 3) 255)
+      (rgb8-to-rgba8-loop src dst (fx+ i 1) count))))
+
+;; Convert GRAY8 pixels in src to RGBA8 in dst directly in linear memory.
+(def- gray8-to-rgba8-loop ((src int) (dst int) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    (fx* count 4)
+    (let ((g (ffi-read-u8 src i)) (di (fx* i 4)))
+      (ffi-write-u8 dst di g)
+      (ffi-write-u8 dst (fx+ di 1) g)
+      (ffi-write-u8 dst (fx+ di 2) g)
+      (ffi-write-u8 dst (fx+ di 3) 255)
+      (gray8-to-rgba8-loop src dst (fx+ i 1) count))))
+
+;; Normalize GRAY8 (1), RGB8 (2), or RGBA8 (3) pixels into contiguous RGBA8; returns out bytes or <0.
+(def sc-to-rgba8 ((in-ptr int) (in-len i64) (w i64) (h i64) (pix-fmt i64)
+                  (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let* ((count (valid-pixel-count w h))
+         (bpp (cond ((fx= pix-fmt 1) 1) ((fx= pix-fmt 2) 3) ((fx= pix-fmt 3) 4) (t 0))))
+    (cond
+      ((or (fx<= count 0) (fx= bpp 0)) -1)
+      (t
+       (let ((need-in (fx* count bpp))
+             (need-out (fx* count 4)))
+         (cond
+           ((or (fx< in-len need-in) (fx< out-cap need-out)
+                (not (span-ok? in-ptr in-len 268435456))
+                (not (span-ok? out-ptr out-cap 268435456))
+                (not (spans-disjoint? in-ptr in-len out-ptr out-cap)))
+            -2)
+           ((fx= pix-fmt 3) (copy-mem-loop in-ptr 0 out-ptr 0 0 need-out))
+           ((fx= pix-fmt 2) (rgb8-to-rgba8-loop in-ptr out-ptr 0 count))
+           (t (gray8-to-rgba8-loop in-ptr out-ptr 0 count))))))))
+
+;; Strip alpha from RGBA8 pixels into contiguous RGB8 directly in linear memory.
+(def- rgba-to-rgb8-loop ((src int) (dst int) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    (fx* count 3)
+    (let ((si (fx* i 4)) (di (fx* i 3)))
+      (ffi-write-u8 dst di (ffi-read-u8 src si))
+      (ffi-write-u8 dst (fx+ di 1) (ffi-read-u8 src (fx+ si 1)))
+      (ffi-write-u8 dst (fx+ di 2) (ffi-read-u8 src (fx+ si 2)))
+      (rgba-to-rgb8-loop src dst (fx+ i 1) count))))
+
+;; Strip alpha from RGBA8 to RGB8; returns w*h*3 or <0 on invalid bounds.
+(def sc-rgba-to-rgb8 ((in-ptr int) (in-len i64) (w i64) (h i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((count (valid-pixel-count w h)))
+    (if (fx<= count 0)
+      -1
+      (let ((need-in (fx* count 4)) (need-out (fx* count 3)))
+        (if (or (fx< in-len need-in) (fx< out-cap need-out)
+                (not (span-ok? in-ptr in-len 268435456))
+                (not (span-ok? out-ptr out-cap 268435456))
+                (not (spans-disjoint? in-ptr in-len out-ptr out-cap)))
+          -2
+          (rgba-to-rgb8-loop in-ptr out-ptr 0 count))))))
+
+;; Write BT.601 Y luma plane from RGBA8 src into dst[0..w*h).
+(def- nv21-y-loop ((src int) (dst int) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    count
+    (let* ((p (fx* i 4))
+           (r (ffi-read-u8 src p))
+           (g (ffi-read-u8 src (fx+ p 1)))
+           (b (ffi-read-u8 src (fx+ p 2)))
+           (yv (fx+ (fxshr (fx+ (fx+ (fx* 66 r) (fx* 129 g)) (fx+ (fx* 25 b) 128)) 8) 16)))
+      (ffi-write-u8 dst i (clamp-u8 yv))
+      (nv21-y-loop src dst (fx+ i 1) count))))
+
+;; Write one chroma row cy of BT.601 interleaved VU plane for NV21.
+(def- nv21-uv-row ((src int) (dst int) (w i64) (y0-row i64) (y1-row i64)
+                   (uv-row-off i64) (cx i64) (uv-w i64)) -> i64 !ffi
+  (if (fx>= cx uv-w)
+    0
+    (let* ((x0 (fx* cx 2))
+           (x1 (if (fx< (fx+ x0 1) w) (fx+ x0 1) (fx- w 1)))
+           (p00 (fx* (fx+ y0-row x0) 4))
+           (p01 (fx* (fx+ y0-row x1) 4))
+           (p10 (fx* (fx+ y1-row x0) 4))
+           (p11 (fx* (fx+ y1-row x1) 4))
+           (r (fxshr (fx+ (fx+ (ffi-read-u8 src p00) (ffi-read-u8 src p01))
+                          (fx+ (ffi-read-u8 src p10) (fx+ (ffi-read-u8 src p11) 2))) 2))
+           (g (fxshr (fx+ (fx+ (ffi-read-u8 src (fx+ p00 1)) (ffi-read-u8 src (fx+ p01 1)))
+                          (fx+ (ffi-read-u8 src (fx+ p10 1)) (fx+ (ffi-read-u8 src (fx+ p11 1)) 2))) 2))
+           (b (fxshr (fx+ (fx+ (ffi-read-u8 src (fx+ p00 2)) (ffi-read-u8 src (fx+ p01 2)))
+                          (fx+ (ffi-read-u8 src (fx+ p10 2)) (fx+ (ffi-read-u8 src (fx+ p11 2)) 2))) 2))
+           (u (fx+ (fxshr (fx+ (fx- (fx- (fx* 112 b) (fx* 38 r)) (fx* 74 g)) 128) 8) 128))
+           (v (fx+ (fxshr (fx+ (fx- (fx- (fx* 112 r) (fx* 94 g)) (fx* 18 b)) 128) 8) 128))
+           (di (fx+ uv-row-off (fx* cx 2))))
+      (ffi-write-u8 dst di (clamp-u8 v))
+      (ffi-write-u8 dst (fx+ di 1) (clamp-u8 u))
+      (nv21-uv-row src dst w y0-row y1-row uv-row-off (fx+ cx 1) uv-w))))
+
+;; Write all chroma rows cy in 0..uv-h for BT.601 NV21.
+(def- nv21-uv-loop ((src int) (dst int) (w i64) (h i64) (y-bytes i64)
+                    (uv-w i64) (uv-h i64) (uv-stride i64) (cy i64)) -> i64 !ffi
+  (if (fx>= cy uv-h)
+    (fx+ y-bytes (fx* uv-h uv-stride))
+    (let* ((y0 (fx* cy 2))
+           (y1 (if (fx< (fx+ y0 1) h) (fx+ y0 1) (fx- h 1))))
+      (nv21-uv-row src dst w (fx* y0 w) (fx* y1 w) (fx+ y-bytes (fx* cy uv-stride)) 0 uv-w)
+      (nv21-uv-loop src dst w h y-bytes uv-w uv-h uv-stride (fx+ cy 1)))))
+
+;; Convert RGBA8 to BT.601 NV21 (even & odd dims); returns total NV21 bytes or <0.
+(def sc-rgba-to-nv21 ((in-ptr int) (in-len i64) (w i64) (h i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((count (valid-pixel-count w h)))
+    (if (fx<= count 0)
+      -1
+      (let* ((need-in (fx* count 4))
+             (uv-w (fxshr (fx+ w 1) 1))
+             (uv-h (fxshr (fx+ h 1) 1))
+             (uv-stride (fx* uv-w 2))
+             (need-out (fx+ count (fx* uv-h uv-stride))))
+        (if (or (fx< in-len need-in) (fx< out-cap need-out)
+                (not (span-ok? in-ptr in-len 268435456))
+                (not (span-ok? out-ptr out-cap 268435456))
+                (not (spans-disjoint? in-ptr in-len out-ptr out-cap)))
+          -2
+          (progn
+            (nv21-y-loop in-ptr out-ptr 0 count)
+            (nv21-uv-loop in-ptr out-ptr w h count uv-w uv-h uv-stride 0)))))))
+
+;; Copy alpha channel bytes (index 3, 7, ...) from src into dst in place.
+(def- preserve-alpha-loop ((dst int) (src int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    n
+    (progn
+      (ffi-write-u8 dst i (ffi-read-u8 src i))
+      (preserve-alpha-loop dst src (fx+ i 4) n))))
+
+;; Preserve source alpha channel in graded RGBA8 buffer; returns dst-len, -1 on bad spans, or -3 on partial overlap.
+(def sc-preserve-alpha ((dst-ptr int) (dst-len i64) (src-ptr int) (src-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< dst-len 0) (not (fx= (fxand dst-len 3) 0)) (fx< src-len dst-len)
+         (not (span-ok? dst-ptr dst-len 268435456))
+         (not (span-ok? src-ptr src-len 268435456)))
+     -1)
+    ((or (fx= dst-len 0) (eq dst-ptr src-ptr)) dst-len)
+    ((not (spans-disjoint? dst-ptr dst-len src-ptr src-len)) -3)
+    (t (preserve-alpha-loop dst-ptr src-ptr 3 dst-len))))
+
+;; Fill RGBA8 buffer with solid (r, g, b, a) pixels directly in linear memory.
+(def- fill-rgba-loop ((dst int) (i i64) (end i64) (r i64) (g i64) (b i64) (a i64)) -> i64 !ffi
+  (if (fx>= i end)
+    end
+    (progn
+      (ffi-write-u8 dst i r)
+      (ffi-write-u8 dst (fx+ i 1) g)
+      (ffi-write-u8 dst (fx+ i 2) b)
+      (ffi-write-u8 dst (fx+ i 3) a)
+      (fill-rgba-loop dst (fx+ i 4) end r g b a))))
+
+;; Fill w*h RGBA8 pixels in out-ptr with (r, g, b, a); returns w*h*4 or <0.
+(def sc-fill-rgba ((out-ptr int) (out-cap i64) (w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> i64 !ffi
+  (let ((count (valid-pixel-count w h)))
+    (if (fx<= count 0)
+      -1
+      (let ((need (fx* count 4)))
+        (if (or (fx< out-cap need) (not (span-ok? out-ptr out-cap 268435456)))
+          -2
+          (fill-rgba-loop out-ptr 0 need (clamp-u8 r) (clamp-u8 g) (clamp-u8 b) (clamp-u8 a)))))))
+
+;; Write one upright pixel (ux, uy) of the 192x128 sideways portrait scene.
+(def- portrait-pixel! ((dst int) (ux i64) (uy i64)) -> i64 !ffi
+  (let* ((sky (fx< uy 118))
+         (t (if sky (f64/ (f64 uy) 118.0) (f64/ (f64 (fx- uy 118)) 74.0)))
+         (r0 (if sky (round-i64 (f64+ 24.0 (f64* (f64* 218.0 t) t))) (round-i64 (f64+ 38.0 (f64* 30.0 (f64- 1.0 t))))))
+         (g0 (if sky (round-i64 (f64+ 48.0 (f64* 110.0 t))) (round-i64 (f64+ 62.0 (f64* 24.0 (f64- 1.0 t))))))
+         (b0 (if sky (round-i64 (f64+ 112.0 (f64* 40.0 (f64- 1.0 t)))) (round-i64 (f64- 98.0 (f64* 25.0 t)))))
+         (dx (fx- ux 86))
+         (dy (fx- uy 54))
+         (in-sun (fx<= (fx+ (fx* dx dx) (fx* dy dy)) 324))
+         (r1 (if in-sun 255 r0))
+         (g1 (if in-sun 228 g0))
+         (b1 (if in-sun 124 b0))
+         (p1 (fx- 48 (if (fx< (fx- ux 44) 0) (fx- 44 ux) (fx- ux 44))))
+         (p2 (fx- 34 (if (fx< (fx- ux 96) 0) (fx- 96 ux) (fx- ux 96))))
+         (ridge (fx- 118 (fx+ (if (fx> p1 0) p1 0) (if (fx> p2 0) p2 0))))
+         (in-mtn (and (fx>= uy ridge) sky))
+         (r2 (if in-mtn 28 r1))
+         (g2 (if in-mtn 42 g1))
+         (b2 (if in-mtn 68 b1))
+         (adx (if (fx< (fx- ux 64) 0) (fx- 64 ux) (fx- ux 64)))
+         (in-chev (and (fx>= uy 14) (fx<= uy 28) (fx<= adx (fx- uy 14)) (fx>= adx (fx- uy 19))))
+         (r3 (if in-chev 56 r2))
+         (g3 (if in-chev 216 g2))
+         (b3 (if in-chev 252 b2))
+         (idx (fx* (fx+ (fx* (fx- 127 ux) 192) uy) 4)))
+    (ffi-write-u8 dst idx r3)
+    (ffi-write-u8 dst (fx+ idx 1) g3)
+    (ffi-write-u8 dst (fx+ idx 2) b3)
+    (ffi-write-u8 dst (fx+ idx 3) 255)
+    0))
+
+;; Generate 192x128 sideways portrait RGBA8 scene into dst.
+(def- gen-portrait-loop ((dst int) (ux i64) (uy i64)) -> i64 !ffi
+  (cond
+    ((fx>= uy 192) 98304)
+    ((fx>= ux 128) (gen-portrait-loop dst 0 (fx+ uy 1)))
+    (t (progn (portrait-pixel! dst ux uy) (gen-portrait-loop dst (fx+ ux 1) uy)))))
+
+;; Write one pixel (x, y) of the 160x160 transparent alpha sticker.
+(def- sticker-pixel! ((dst int) (x i64) (y i64)) -> i64 !ffi
+  (let* ((dx (fx- x 80))
+         (dy (fx- y 80))
+         (dist (f64sqrt (f64 (fx+ (fx* dx dx) (fx* dy dy)))))
+         (idx (fx* (fx+ (fx* y 160) x) 4)))
+    (if (f64> dist 70.0)
+      (progn
+        (ffi-write-u8 dst idx 0)
+        (ffi-write-u8 dst (fx+ idx 1) 0)
+        (ffi-write-u8 dst (fx+ idx 2) 0)
+        (ffi-write-u8 dst (fx+ idx 3) 0)
+        0)
+      (let ((alpha (if (f64> dist 66.0) (round-i64 (f64* (f64/ (f64- 70.0 dist) 4.0) 255.0)) 255)))
+        (if (f64> dist 56.0)
+          (progn
+            (ffi-write-u8 dst idx 52)
+            (ffi-write-u8 dst (fx+ idx 1) 211)
+            (ffi-write-u8 dst (fx+ idx 2) 153)
+            (ffi-write-u8 dst (fx+ idx 3) alpha)
+            0)
+          (let* ((t (f64/ (f64 (fx+ x y)) 320.0))
+                 (adx (if (fx< dx 0) (fx- 0 dx) dx))
+                 (ady (if (fx< dy 0) (fx- 0 dy) dy))
+                 (diam (fx< (fx+ adx ady) 30)))
+            (ffi-write-u8 dst idx (if diam 250 (round-i64 (f64+ 30.0 (f64* 140.0 t)))))
+            (ffi-write-u8 dst (fx+ idx 1) (if diam 245 (round-i64 (f64- 180.0 (f64* 70.0 t)))))
+            (ffi-write-u8 dst (fx+ idx 2) (if diam 170 (round-i64 (f64- 248.0 (f64* 30.0 t)))))
+            (ffi-write-u8 dst (fx+ idx 3) alpha)
+            0))))))
+
+;; Generate 160x160 transparent RGBA8 sticker into dst.
+(def- gen-sticker-loop ((dst int) (x i64) (y i64)) -> i64 !ffi
+  (cond
+    ((fx>= y 160) 102400)
+    ((fx>= x 160) (gen-sticker-loop dst 0 (fx+ y 1)))
+    (t (progn (sticker-pixel! dst x y) (gen-sticker-loop dst (fx+ x 1) y)))))
+
+;; Write one pixel (x, y) of the 192x144 gradient landscape photo.
+(def- gradient-pixel! ((dst int) (x i64) (y i64)) -> i64 !ffi
+  (let* ((tx (f64/ (f64 x) 191.0))
+         (ty (f64/ (f64 y) 143.0))
+         (atx (let ((d (f64- tx 0.5))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (xf (f64 x))
+         (hill (fx+ 94 (round-i64 (f64+ (f64* 14.0 (m/f64-sin (f64* xf 0.055)))
+                                        (f64* 8.0 (m/f64-cos (f64* xf 0.11)))))))
+         (in-hill (fx>= y hill))
+         (r (if in-hill
+              (round-i64 (f64+ 18.0 (f64* 38.0 (f64- 1.0 ty))))
+              (round-i64 (f64+ 28.0 (f64* (f64* 210.0 tx) (f64- 1.0 (f64* ty 0.45)))))))
+         (g (if in-hill
+              (round-i64 (f64+ 92.0 (f64* 65.0 (f64- 1.0 ty))))
+              (round-i64 (f64+ 68.0 (f64* (f64* 145.0 (f64- 1.0 (f64* atx 1.4))) (f64- 1.0 (f64* ty 0.3)))))))
+         (b (if in-hill
+              (round-i64 (f64+ 78.0 (f64* 40.0 tx)))
+              (round-i64 (f64+ (f64- 190.0 (f64* 110.0 tx)) (f64* 55.0 ty)))))
+         (idx (fx* (fx+ (fx* y 192) x) 4)))
+    (ffi-write-u8 dst idx r)
+    (ffi-write-u8 dst (fx+ idx 1) g)
+    (ffi-write-u8 dst (fx+ idx 2) b)
+    (ffi-write-u8 dst (fx+ idx 3) 255)
+    0))
+
+;; Generate 192x144 landscape gradient RGBA8 photo into dst.
+(def- gen-gradient-loop ((dst int) (x i64) (y i64)) -> i64 !ffi
+  (cond
+    ((fx>= y 144) 110592)
+    ((fx>= x 192) (gen-gradient-loop dst 0 (fx+ y 1)))
+    (t (progn (gradient-pixel! dst x y) (gen-gradient-loop dst (fx+ x 1) y)))))
+
+;; Generate procedural built-in sample RGBA8 (0=portrait 192x128, 1=sticker 160x160, 2=gradient 192x144).
+(def sc-gen-sample-rgba ((sample-id i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((need (cond ((fx= sample-id 0) 98304) ((fx= sample-id 1) 102400) ((fx= sample-id 2) 110592) (t -1))))
+    (cond
+      ((fx< need 0) -1)
+      ((or (fx< out-cap need) (not (span-ok? out-ptr out-cap 67108864))) -2)
+      ((fx= sample-id 0) (gen-portrait-loop out-ptr 0 0))
+      ((fx= sample-id 1) (gen-sticker-loop out-ptr 0 0))
+      (t (gen-gradient-loop out-ptr 0 0)))))
+
+;; Write 16 BGR pixels of the 4x4 24-bit Windows BMP fixture into dst+54.
+(def- write-bmp-pixels! ((dst int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16)
+    102
+    (let ((off (fx+ 54 (fx* i 3))))
+      (ffi-write-u8 dst off 200)
+      (ffi-write-u8 dst (fx+ off 1) 120)
+      (ffi-write-u8 dst (fx+ off 2) 40)
+      (write-bmp-pixels! dst (fx+ i 1)))))
+
+;; Write a list of byte values into dst starting at off; returns end offset.
+(def- write-bytes-list! ((dst int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs)
+    off
+    (progn
+      (ffi-write-u8 dst off (car xs))
+      (write-bytes-list! dst (fx+ off 1) (cdr xs)))))
+
+;; Generate minimal E2E binary fixture (0 = 36-byte 2x2 GIF89a, 1 = 102-byte 4x4 24-bit BMP).
+(def sc-gen-fixture-bytes ((fixture-id i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((fx= fixture-id 0)
+     (if (or (fx< out-cap 36) (not (span-ok? out-ptr out-cap 65536)))
+       -2
+       (write-bytes-list! out-ptr 0
+         (list 71 73 70 56 57 97 2 0 2 0 128 0 0 16 128 240 240 96 32
+               44 0 0 0 0 2 0 2 0 0 3 3 8 17 144 0 59))))
+    ((fx= fixture-id 1)
+     (if (or (fx< out-cap 102) (not (span-ok? out-ptr out-cap 65536)))
+       -2
+       (progn
+         (ffi-write-bytes out-ptr 54 (u8-vec-make 54 0))
+         (ffi-write-u8 out-ptr 0 66)
+         (ffi-write-u8 out-ptr 1 77)
+         (write-u32-le! out-ptr 2 102)
+         (write-u32-le! out-ptr 10 54)
+         (write-u32-le! out-ptr 14 40)
+         (write-u32-le! out-ptr 18 4)
+         (write-u32-le! out-ptr 22 4)
+         (write-u16-le! out-ptr 26 1)
+         (write-u16-le! out-ptr 28 24)
+         (write-u32-le! out-ptr 34 48)
+         (write-bmp-pixels! out-ptr 0))))
+    (t -1)))
+
+;; Compute stride-17 u32 digest over buffer in-ptr[0..in-len) for preset distinctness checks.
+(def- digest-loop ((ptr int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (let* ((v (ffi-read-u8 ptr i))
+           (nxt (fxand (fx+ acc (fx* v (fx+ (fxmod i 251) 1))) 4294967295)))
+      (digest-loop ptr (fx+ i 17) n nxt))))
+
+;; Compute stride-17 u32 digest for graded pixel buffer; returns >=0 digest or <0 on invalid span.
+(def sc-preset-digest ((in-ptr int) (in-len i64)) -> i64 !ffi
+  (if (or (fx<= in-len 0) (not (span-ok? in-ptr in-len 268435456)))
+    -1
+    (digest-loop in-ptr 0 in-len 0)))
+
+;; Validate encoded magic header for fmt-id (1=PNG, 2=WebP-LL, 3=WebP-VP8, 4=JPEG); returns 1/0 or <0.
+(def sc-check-magic ((in-ptr int) (in-len i64) (fmt-id i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 2) (not (span-ok? in-ptr in-len 67108864))) -1)
+    ((fx= fmt-id 4)
+     (if (and (fx= (ffi-read-u8 in-ptr 0) 255) (fx= (ffi-read-u8 in-ptr 1) 216)) 1 0))
+    ((or (fx= fmt-id 2) (fx= fmt-id 3))
+     (if (and (fx>= in-len 12) (fx= (ffi-read-u8 in-ptr 0) 82) (fx= (ffi-read-u8 in-ptr 1) 73)
+              (fx= (ffi-read-u8 in-ptr 2) 70) (fx= (ffi-read-u8 in-ptr 3) 70)
+              (fx= (ffi-read-u8 in-ptr 8) 87) (fx= (ffi-read-u8 in-ptr 9) 69)
+              (fx= (ffi-read-u8 in-ptr 10) 66) (fx= (ffi-read-u8 in-ptr 11) 80)) 1 0))
+    ((fx= fmt-id 1)
+     (if (and (fx>= in-len 4) (fx= (ffi-read-u8 in-ptr 0) 137) (fx= (ffi-read-u8 in-ptr 1) 80)
+              (fx= (ffi-read-u8 in-ptr 2) 78) (fx= (ffi-read-u8 in-ptr 3) 71)) 1 0))
+    (t -1)))
+
+;; Compute thumbnail bounds (maxW, maxH as 2 x u32 LE); returns 8 or <0 on invalid arguments.
+(def sc-compute-thumb-bounds ((w i64) (h i64) (ori i64) (scale i64) (auto-orient i64)
+                              (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= w 0) (fx<= h 0) (fx> w 1000000) (fx> h 1000000)) -1)
+    ((not (or (fx= scale 1) (fx= scale 2) (fx= scale 4) (fx= scale 8))) -2)
+    ((or (fx< out-cap 8) (not (span-ok? out-ptr out-cap 65536))) -3)
+    (t
+     (let* ((swaps (and (not (fx= auto-orient 0)) (fx>= ori 5) (fx<= ori 8)))
+            (disp-w (if swaps h w))
+            (disp-h (if swaps w h))
+            (mw (fx/ disp-w scale))
+            (mh (fx/ disp-h scale)))
+       (write-u32-le! out-ptr 0 (if (fx> mw 1) mw 1))
+       (write-u32-le! out-ptr 4 (if (fx> mh 1) mh 1))
+       8))))
+
+;; Compute stored-orientation crop rectangle (x, y, rw, rh as 4 x u32 LE); returns 16 or <0.
+(def sc-compute-crop-rect ((w i64) (h i64) (crop-ptr int) (crop-len i64)
+                           (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= w 0) (fx<= h 0) (fx> w 1000000) (fx> h 1000000)) -1)
+    ((or (fx<= crop-len 0) (fx> crop-len 32) (not (span-ok? crop-ptr crop-len 64))) -2)
+    ((or (fx< out-cap 16) (not (span-ok? out-ptr out-cap 65536))) -3)
+    (t
+     (let* ((cid (ffi-read-str crop-ptr crop-len))
+            (hw (let ((q (fx/ w 2))) (if (fx> q 1) q 1)))
+            (hh (let ((q (fx/ h 2))) (if (fx> q 1) q 1))))
+       (cond
+         ((equal cid "full")
+          (write-u32-le! out-ptr 0 0) (write-u32-le! out-ptr 4 0)
+          (write-u32-le! out-ptr 8 w) (write-u32-le! out-ptr 12 h) 16)
+         ((equal cid "center50")
+          (write-u32-le! out-ptr 0 (fx/ (fx- w hw) 2)) (write-u32-le! out-ptr 4 (fx/ (fx- h hh) 2))
+          (write-u32-le! out-ptr 8 hw) (write-u32-le! out-ptr 12 hh) 16)
+         ((equal cid "tl50")
+          (write-u32-le! out-ptr 0 0) (write-u32-le! out-ptr 4 0)
+          (write-u32-le! out-ptr 8 hw) (write-u32-le! out-ptr 12 hh) 16)
+         ((equal cid "br50")
+          (write-u32-le! out-ptr 0 (fx- w hw)) (write-u32-le! out-ptr 4 (fx- h hh))
+          (write-u32-le! out-ptr 8 hw) (write-u32-le! out-ptr 12 hh) 16)
+         (t -4))))))
+
+;; Check whether f64 value x is finite.
+(def- f64-finite-p ((x f64)) -> bool
+  (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+;; Format signed scaled integer q with 1 decimal place.
+(def- fmt-dec1 ((q i64)) -> str
+  (if (fx< q 0)
+    (cat "-" (fmt-dec1 (fx- 0 q)))
+    (cat (str (fx/ q 10)) "." (str (fxmod q 10)))))
+
+;; Format signed scaled integer q with 2 decimal places (zero-padded).
+(def- fmt-dec2 ((q i64)) -> str
+  (if (fx< q 0)
+    (cat "-" (fmt-dec2 (fx- 0 q)))
+    (let ((frac (fxmod q 100)))
+      (cat (str (fx/ q 100)) "." (if (fx< frac 10) "0" "") (str frac)))))
+
+;; True iff finite x * scale has magnitude < 2^52, so f64-round-scaled never traps in f64->int.
+(def- round-ok? ((x f64) (scale f64)) -> bool
+  (let ((p (f64* x scale)))
+    (and (f64-finite-p p) (f64< p 4503599627370496.0) (f64> p -4503599627370496.0))))
+
+;; Exact Dekker TwoProd rounded integer for x * scale matching JS toFixed(1|2); callers check round-ok? first.
+(def- f64-round-scaled ((x f64) (scale f64)) -> i64
+  (if (f64< x 0.0)
+    (fx- 0 (f64-round-scaled (f64- 0.0 x) scale))
+    (let* ((p (f64* x scale))
+           (c (f64* 134217729.0 x))
+           (xh (f64- c (f64- c x)))
+           (xl (f64- x xh))
+           (err (f64+ (f64- (f64* xh scale) p) (f64* xl scale)))
+           (fl (f64-floor p))
+           (frac (f64- p fl))
+           (q (f64->int fl)))
+      (cond
+        ((f64> frac 0.5) (fx+ q 1))
+        ((f64< frac 0.5) q)
+        ((f64< err 0.0) q)
+        (t (fx+ q 1))))))
+
+;; Index of the first byte equal to c in s[i..n), or n when absent.
+(def- index-of-byte ((s str) (c i64) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (byte s i) c) i) (t (index-of-byte s c (fx+ i 1) n))))
+
+;; Count consecutive ASCII '0' bytes in s starting at i and stepping by d (+1 or -1) while inside [lo, hi).
+(def- count-zeros ((s str) (i i64) (d i64) (lo i64) (hi i64) (acc i64)) -> i64
+  (if (and (fx>= i lo) (fx< i hi) (fx= (byte s i) 48)) (count-zeros s (fx+ i d) d lo hi (fx+ acc 1)) acc))
+
+;; Parse an optionally signed ASCII decimal integer from s[i..n).
+(def- parse-dec ((s str) (i i64) (n i64) (acc i64) (neg bool)) -> i64
+  (cond
+    ((fx>= i n) (if neg (fx- 0 acc) acc))
+    ((fx= (byte s i) 45) (parse-dec s (fx+ i 1) n acc t))
+    ((fx= (byte s i) 43) (parse-dec s (fx+ i 1) n acc neg))
+    (t (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) neg))))
+
+;; Build a string of k ASCII '0' bytes in O(k).
+(def- zeros-loop ((out !strbuf) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (zeros-loop (strbuf-push-byte! out 48) (fx- k 1))))
+
+;; Render shortest digits d (no leading/trailing zeros) with decimal point position n per ECMAScript Number::toString.
+(def- js-digits-str ((d str) (n i64)) -> str
+  (let ((k (len d)))
+    (cond
+      ((and (fx<= k n) (fx<= n 21)) (cat d (zeros-loop (strbuf-new n) (fx- n k))))
+      ((and (fx> n 0) (fx<= n 21)) (cat (sub d 0 n) "." (sub d n k)))
+      ((and (fx> n -6) (fx<= n 0)) (cat "0." (zeros-loop (strbuf-new 8) (fx- 0 n)) d))
+      (t (let ((e (fx- n 1)))
+           (cat (sub d 0 1) (if (fx> k 1) (cat "." (sub d 1 k)) "") "e" (if (fx< e 0) "-" "+")
+                (str (if (fx< e 0) (fx- 0 e) e))))))))
+
+;; Format finite x exactly like JS String(x) (shortest round-trip digits, JS exponent thresholds).
+(def- js-num-str ((x f64)) -> str
+  (cond
+    ((f64< x 0.0) (cat "-" (js-num-str (f64- 0.0 x))))
+    ((and (f64= x (f64-floor x)) (f64< x 4503599627370496.0)) (str (f64->int x)))
+    (t
+     (let* ((s (str x)) (sn (len s)) (ei (index-of-byte s 101 0 sn))
+            (ex (if (fx< ei sn) (parse-dec s (fx+ ei 1) sn 0 nil) 0))
+            (dot (index-of-byte s 46 0 ei))
+            (raw (cat (sub s 0 dot) (if (fx< dot ei) (sub s (fx+ dot 1) ei) "")))
+            (rn (len raw)) (lz (count-zeros raw 0 1 0 rn 0))
+            (tz (if (fx>= lz rn) 0 (count-zeros raw (fx- rn 1) -1 lz rn 0))))
+       (if (fx>= lz rn) "0" (js-digits-str (sub raw lz (fx- rn tz)) (fx- (fx+ dot ex) lz)))))))
+
+;; Format byte count like base JS fmtBytes (B via String(n), KiB 1dp, MiB 2dp); "" when out of safe range.
+(def- format-bytes-str ((raw f64)) -> str
+  (cond
+    ((not (f64-finite-p raw)) "0 B")
+    ((f64< raw 1024.0) (cat (js-num-str raw) " B"))
+    ((f64< raw 1048576.0) (cat (fmt-dec1 (f64-round-scaled (f64/ raw 1024.0) 10.0)) " KiB"))
+    ((not (round-ok? (f64/ raw 1048576.0) 100.0)) "")
+    (t (cat (fmt-dec2 (f64-round-scaled (f64/ raw 1048576.0) 100.0)) " MiB"))))
+
+;; Format byte count n into out-ptr[0..out-cap); returns byte length, or -1 when out of range or on bad spans.
+(def sc-format-bytes ((n f64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((s (format-bytes-str n)))
+    (if (fx= (len s) 0) -1 (write-str-fit out-ptr out-cap s))))
+
+;; Format encode statistics JSON (size, ratio, time) into out-ptr[0..out-cap); returns length or <0.
+(def sc-format-encode-stats ((raw-bytes f64) (enc-bytes f64) (enc-ms f64)
+                             (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (if (or (not (f64-finite-p raw-bytes)) (not (f64-finite-p enc-bytes)) (not (f64-finite-p enc-ms))
+          (f64< raw-bytes 0.0) (f64< enc-bytes 0.0) (f64< enc-ms 0.0)
+          (not (round-ok? (f64/ raw-bytes (if (f64> enc-bytes 1.0) enc-bytes 1.0)) 10.0))
+          (not (round-ok? enc-ms 10.0)) (fx= (len (format-bytes-str enc-bytes)) 0))
+    -1
+    (let* ((denom (if (f64> enc-bytes 1.0) enc-bytes 1.0))
+           (ratio (fmt-dec1 (f64-round-scaled (f64/ raw-bytes denom) 10.0)))
+           (ms (fmt-dec1 (f64-round-scaled enc-ms 10.0)))
+           (js (cat "{\"size\":" (json/quote-str (format-bytes-str enc-bytes))
+                    ",\"ratio\":" (json/quote-str (cat ratio "x smaller"))
+                    ",\"time\":" (json/quote-str (cat ms " ms")) "}")))
+      (write-str-fit out-ptr out-cap js))))
+
+;; Return display name for AMM container format id.
+(def- probe-format-name ((fmt i64)) -> str
+  (case fmt
+    (1 "PNG")
+    (2 "WebP (VP8L)")
+    (3 "WebP (VP8)")
+    (4 "JPEG")
+    (5 "GIF")
+    (6 "BMP")
+    (7 "WebP (Anim)")
+    (else (cat "Fmt " (str fmt)))))
+
+;; Return human-readable EXIF orientation label for ori.
+(def- exif-label ((ori i64)) -> str
+  (case ori
+    (1 "1 (Normal)")
+    (2 "2 (Flip H)")
+    (3 "3 (Rotate 180)")
+    (4 "4 (Flip V)")
+    (5 "5 (Transpose)")
+    (6 "6 (Rotate 90 CW)")
+    (7 "7 (Transverse)")
+    (8 "8 (Rotate 270 CW)")
+    (else (str ori))))
+
+;; Append a slash-separated flag label when cond-p is true.
+(def- push-flag ((acc str) (cond-p bool) (lbl str)) -> str
+  (if cond-p (if (fx= (len acc) 0) lbl (cat acc "/" lbl)) acc))
+
+;; Format probe summary JSON into out-ptr[0..out-cap); flags bit0=progressive, bit1=interlaced.
+(def sc-format-probe-summary ((fmt i64) (w i64) (h i64) (ch i64) (flags i64) (ori i64)
+                              (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let* ((fname (probe-format-name fmt))
+         (has-alpha (or (fx= ch 4) (fx= ch 2)))
+         (is-anim (or (fx= fmt 7) (fx= fmt 5)))
+         (prog (not (fx= (fxand flags 1) 0)))
+         (interl (not (fx= (fxand flags 2) 0)))
+         (f0 (push-flag "" has-alpha "Alpha"))
+         (f1 (push-flag f0 is-anim "Anim"))
+         (f2 (push-flag f1 prog "Prog"))
+         (f3 (push-flag f2 interl "Interlaced"))
+         (fstr (if (fx> (len f3) 0) (cat " " f3) ""))
+         (dims (cat (str w) "x" (str h)))
+         (pill (cat "Probe: " fname " " dims " " (str ch) "ch" fstr " EXIF-" (str ori)))
+         (detail (cat fname " " dims " (" (str ch) "ch" fstr ")"))
+         (js (cat "{\"formatName\":" (json/quote-str fname)
+                  ",\"hasAlpha\":" (if has-alpha "true" "false")
+                  ",\"isAnimated\":" (if is-anim "true" "false")
+                  ",\"pill\":" (json/quote-str pill)
+                  ",\"detail\":" (json/quote-str detail) "}")))
+    (write-str-fit out-ptr out-cap js)))
+
+;; Format EXIF readout JSON preserving probe.orientation in stored-orientation region-crop mode.
+(def sc-format-exif-readout ((probe-ori i64) (dec-ori i64) (ori-applied i64) (is-region-crop i64)
+                             (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let* ((use-probe (and (not (fx= is-region-crop 0)) (fx> probe-ori 1)))
+         (disp-ori (if use-probe probe-ori dec-ori))
+         (lbl (exif-label disp-ori))
+         (meta-exif (if use-probe
+                      (cat lbl " (Stored orientation)")
+                      (cat lbl (if (not (fx= ori-applied 0)) " [Applied]" " [Raw]"))))
+         (exif-detail (if use-probe
+                        (cat "Detected orientation: " lbl " | Applied: No (Stored orientation)")
+                        (cat "Detected orientation: " lbl " | Applied: "
+                             (if (not (fx= ori-applied 0)) "Yes" "No"))))
+         (js (cat "{\"displayOrientation\":" (str disp-ori)
+                  ",\"metaExif\":" (json/quote-str meta-exif)
+                  ",\"exifDetail\":" (json/quote-str exif-detail) "}")))
+    (write-str-fit out-ptr out-cap js)))
+
+;; Return true iff byte b is a stripped ASCII control character (matching JS regex).
+(def- ctrl-byte-p ((b i64)) -> bool
+  (or (fx<= b 8) (fx= b 11) (fx= b 12) (and (fx>= b 14) (fx<= b 31)) (fx= b 127)))
+
+;; Strip control bytes from linear memory ptr[i..n) into !strbuf out.
+(def- strip-ctrl-loop ((ptr int) (i i64) (n i64) (out !strbuf)) -> str !ffi
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let ((b (ffi-read-u8 ptr i)))
+      (strip-ctrl-loop ptr (fx+ i 1) n (if (ctrl-byte-p b) out (strbuf-push-byte! out b))))))
+
+;; Return true iff byte b is ASCII whitespace (space, tab, LF, VT, FF, CR).
+(def- ascii-ws-p ((b i64)) -> bool
+  (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+;; True iff UTF-8 bytes b0 b1 b2 encode U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, or U+FEFF.
+(def- ws3-p ((b0 i64) (b1 i64) (b2 i64)) -> bool
+  (cond
+    ((fx= b0 225) (and (fx= b1 154) (fx= b2 128)))
+    ((fx= b0 226) (or (and (fx= b1 128) (or (fx<= b2 138) (fx= b2 168) (fx= b2 169) (fx= b2 175)))
+                      (and (fx= b1 129) (fx= b2 159))))
+    ((fx= b0 227) (and (fx= b1 128) (fx= b2 128)))
+    ((fx= b0 239) (and (fx= b1 187) (fx= b2 191)))
+    (t nil)))
+
+;; Byte length (1..3) of the JS String.prototype.trim whitespace scalar starting at s[i], or 0.
+(def- ws-len-fwd ((s str) (i i64) (n i64)) -> i64
+  (let ((b (byte s i)))
+    (cond
+      ((ascii-ws-p b) 1)
+      ((and (fx= b 194) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 160)) 2)
+      ((and (fx< (fx+ i 2) n) (ws3-p b (byte s (fx+ i 1)) (byte s (fx+ i 2)))) 3)
+      (t 0))))
+
+;; Byte length (1..3) of the JS trim whitespace scalar ending at s[hi-1] inside [lo, hi), or 0.
+(def- ws-len-back ((s str) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx<= hi lo) 0)
+    ((ascii-ws-p (byte s (fx- hi 1))) 1)
+    ((and (fx>= (fx- hi 2) lo) (fx= (byte s (fx- hi 2)) 194) (fx= (byte s (fx- hi 1)) 160)) 2)
+    ((and (fx>= (fx- hi 3) lo) (ws3-p (byte s (fx- hi 3)) (byte s (fx- hi 2)) (byte s (fx- hi 1)))) 3)
+    (t 0)))
+
+;; Find first non-whitespace (Unicode JS trim set) byte index in s[i..n).
+(def- trim-start-idx ((s str) (i i64) (n i64)) -> i64
+  (let ((k (if (fx< i n) (ws-len-fwd s i n) 0)))
+    (if (fx= k 0) i (trim-start-idx s (fx+ i k) n))))
+
+;; Find exclusive end index after the last non-whitespace (Unicode JS trim set) scalar in s[lo..hi).
+(def- trim-end-idx ((s str) (lo i64) (hi i64)) -> i64
+  (let ((k (ws-len-back s lo hi)))
+    (if (fx= k 0) hi (trim-end-idx s lo (fx- hi k)))))
+
+;; Advance UTF-8 byte index up to max-cp codepoints (never splitting a multi-byte scalar).
+(def- utf8-prefix-end ((s str) (i i64) (n i64) (rem i64)) -> i64
+  (cond
+    ((or (fx>= i n) (fx<= rem 0)) i)
+    (t
+     (let* ((b (byte s i))
+            (step (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
+            (nxt (if (fx<= (fx+ i step) n) (fx+ i step) n)))
+       (utf8-prefix-end s nxt n (fx- rem 1))))))
+
+;; Sanitize UTF-8 XMP preview (<= 1 MiB, the lib/media_meta.aln XMP cap): strip control chars, trim the JS
+;; String.prototype.trim Unicode whitespace set, and bound to max-chars Unicode scalars + "...". Truncation counts
+;; scalars (never UTF-16 units), so an emoji is never split: "\u{1F600}AB" with max-chars 2 gives "\u{1F600}A...".
+(def sc-sanitize-xmp ((in-ptr int) (in-len i64) (max-chars i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< max-chars 1) (fx> max-chars 65536)) -1)
+    ((or (fx< in-len 0) (fx> in-len 1048576)) -2)
+    ((fx= in-len 0) (write-str-fit out-ptr out-cap "None"))
+    ((not (span-ok? in-ptr in-len 1048576)) -2)
+    (t
+     (let* ((cleaned (strip-ctrl-loop in-ptr 0 in-len (strbuf-new in-len)))
+            (cn (len cleaned))
+            (lo (trim-start-idx cleaned 0 cn))
+            (hi (trim-end-idx cleaned lo cn)))
+       (if (fx<= hi lo)
+         (write-str-fit out-ptr out-cap "None")
+         (let* ((trimmed (sub cleaned lo hi))
+                (tn (len trimmed))
+                (cut (utf8-prefix-end trimmed 0 tn max-chars))
+                (res (if (fx< cut tn) (cat (sub trimmed 0 cut) "...") trimmed)))
+           (write-str-fit out-ptr out-cap res)))))))
+
+;; Return display name for crop preset id.
+(def- crop-preset-name ((cid str)) -> str
+  (cond
+    ((equal cid "full") "Full Frame")
+    ((equal cid "center50") "Center 50%")
+    ((equal cid "tl50") "Top-Left 50%")
+    ((equal cid "br50") "Bottom-Right 50%")
+    (t cid)))
+
+;; Format decode mode/status/detail labels JSON into out-ptr[0..out-cap);
+;; mode: 0=full, 1=thumb-ok, 2=thumb-fb, 3=crop-ok, 4=crop-fb.
+(def sc-format-decode-mode ((mode i64) (scale i64) (rx i64) (ry i64) (dw i64) (dh i64)
+                            (crop-ptr int) (crop-len i64) (ms f64)
+                            (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (if (or (not (f64-finite-p ms)) (f64< ms 0.0) (not (round-ok? ms 10.0)) (fx< crop-len 0) (fx> crop-len 32)
+          (and (fx> crop-len 0) (not (span-ok? crop-ptr crop-len 64))))
+    -1
+    (let* ((cid (if (fx> crop-len 0) (ffi-read-str crop-ptr crop-len) "full"))
+           (ms-s (fmt-dec1 (f64-round-scaled ms 10.0)))
+           (dims (cat (str dw) "x" (str dh)))
+           (mode-lbl (case mode
+                       (1 (cat "Thumb 1/" (str scale)))
+                       (2 "Full (Thumb N/A)")
+                       (3 (cat (crop-preset-name cid) " (Stored orientation)"))
+                       (4 "Full (ROI N/A)")
+                       (else "Full")))
+           (st-pfx (case mode
+                     (1 (cat "Thumb 1/" (str scale) " (" dims ")"))
+                     (2 "Decode (Thumb N/A)")
+                     (3 (cat "Crop (" (str rx) "," (str ry) " " dims ")"))
+                     (else "Decode")))
+           (th-det (case mode
+                     (1 (cat "Scale 1/" (str scale) ": " dims " in " ms-s " ms"))
+                     (2 "Thumbnail decode unsupported for this format; showing full frame")
+                     (else "Scale: Full (1:1 native decode)")))
+           (cr-det (case mode
+                     (3 (cat "ROI (" (str rx) ", " (str ry) ") " dims " (Stored orientation) in " ms-s " ms"))
+                     (4 "Region decode supports JPEG/PNG/WebP; showing full frame")
+                     (else "Crop: Full Frame")))
+           (js (cat "{\"modeLabel\":" (json/quote-str mode-lbl)
+                    ",\"statusPrefix\":" (json/quote-str st-pfx)
+                    ",\"thumbDetail\":" (json/quote-str th-det)
+                    ",\"cropDetail\":" (json/quote-str cr-det) "}")))
+      (write-str-fit out-ptr out-cap js))))
+
+;; Return preset display name for preset-id in 0..5.
+(def- preset-name ((pid i64)) -> str
+  (case pid
+    (0 "Original")
+    (1 "Warm Film")
+    (2 "Crisp Mono")
+    (3 "Vivid")
+    (4 "Vignette")
+    (5 "3D LUT Cinema")
+    (else "Original")))
+
+;; Format optional metadata byte count as "None" when <= 0, else formatted bytes.
+(def- opt-bytes-str ((n i64)) -> str
+  (if (fx> n 0) (format-bytes-str (f64 n)) "None"))
+
+;; Format active frame DOM view-model strings JSON into out-ptr[0..out-cap); returns length or <0.
+(def sc-format-frame-vm ((src-bytes i64) (dw i64) (dh i64) (preset-id i64)
+                         (meta-tot i64) (meta-exif i64) (meta-icc i64) (meta-xmp i64)
+                         (dec-ms f64) (grade-ms f64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (if (or (not (f64-finite-p dec-ms)) (not (f64-finite-p grade-ms))
+          (f64< dec-ms 0.0) (f64< grade-ms 0.0) (not (round-ok? dec-ms 10.0)) (not (round-ok? grade-ms 10.0)))
+    -1
+    (let* ((d-ms (fmt-dec1 (f64-round-scaled dec-ms 10.0)))
+           (g-ms (fmt-dec1 (f64-round-scaled grade-ms 10.0)))
+           (js (cat "{\"srcSize\":" (json/quote-str (format-bytes-str (f64 src-bytes)))
+                    ",\"dims\":" (json/quote-str (cat (str dw) " x " (str dh)))
+                    ",\"grade\":" (json/quote-str (cat (preset-name preset-id) " (" g-ms " ms)"))
+                    ",\"decMs\":" (json/quote-str d-ms)
+                    ",\"gradeMs\":" (json/quote-str g-ms)
+                    ",\"metaSummary\":" (json/quote-str (opt-bytes-str meta-tot))
+                    ",\"metaExifBytes\":" (json/quote-str (opt-bytes-str meta-exif))
+                    ",\"metaIccBytes\":" (json/quote-str (opt-bytes-str meta-icc))
+                    ",\"metaXmpBytes\":" (json/quote-str (opt-bytes-str meta-xmp)) "}")))
+      (write-str-fit out-ptr out-cap js))))
+
+;; Write failure message to out-ptr and return negative byte length (or -1 on overflow).
+(def- fail-msg ((out-ptr int) (out-cap i64) (msg str)) -> i64 !ffi
+  (let ((n (write-str-fit out-ptr out-cap msg)))
+    (if (fx> n 0) (fx- 0 n) -1)))
+
+;; Helper returning nil when cond-p holds, or err-msg when violated.
+(def- chk ((cond-p bool) (err-msg str)) -> (? str)
+  (if cond-p nil err-msg))
+
+;; Return first non-nil error string in a list of optional error strings.
+(def- first-err ((xs (list (? str)))) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((not (null (car xs))) (car xs))
+    (t (first-err (cdr xs)))))
+
+;; True iff key k holds a JSON boolean equal to want (a missing or non-boolean value never defaults to false).
+(def- (json-bool-is a) ((m a) (k str) (want bool)) -> bool
+  (and (eq (json/get-bool m k nil) want) (eq (json/get-bool m k t) want)))
+
+;; True iff s contains needle.
+(def- has-sub ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; Validate Part 1 of E2E observations: samples, EXIF-6 swap, sticker, WebP, probes, thumbs, crops.
+(def- (e2e-check-part1 a) ((m a)) -> (? str)
+  (let ((gi (lambda ((k str)) (json/get-int m k -999999)))
+        (gb (lambda ((k str)) (json-bool-is m k t)))
+        (gf (lambda ((k str)) (json-bool-is m k nil)))
+        (gs (lambda ((k str)) (json/get-str m k ""))))
+    (first-err
+      (list
+        (chk (fx> (gi "exif6Bytes") 200) "EXIF-6 JPEG sample too small")
+        (chk (fx> (gi "stickerBytes") 200) "Alpha Sticker PNG sample too small")
+        (chk (fx> (gi "webpBytes") 200) "Gradient Photo WebP sample too small")
+        (chk (fx= (gi "detectedOri") 6) "EXIF-6 JPEG must report orientation 6")
+        (chk (and (fx= (gi "rawW") 192) (fx= (gi "rawH") 128) (fx= (gi "rawOri") 6) (gf "rawApplied"))
+             "raw EXIF-6 decode mismatch")
+        (chk (and (fx= (gi "oriW") 128) (fx= (gi "oriH") 192) (fx= (gi "oriOri") 6) (gb "oriApplied"))
+             "auto-oriented EXIF-6 swap mismatch")
+        (chk (and (fx= (gi "stickerW") 160) (fx= (gi "stickerH") 160)
+                  (fx= (gi "stickerCornerA") 0) (fx= (gi "stickerCenterA") 255))
+             "alpha sticker dimensions or alpha mismatch")
+        (chk (and (fx= (gi "webpW") 192) (fx= (gi "webpH") 144)) "gradient WebP dimensions mismatch")
+        (chk (and (fx= (gi "probeExifFmt") 4) (fx= (gi "probeExifW") 192)
+                  (fx= (gi "probeExifH") 128) (fx= (gi "probeExifOri") 6)
+                  (fx>= (string-find (gs "probeExifPill") "JPEG" 0) 0)
+                  (fx>= (string-find (gs "probeExifPill") "EXIF-6" 0) 0))
+             "EXIF-6 probe summary mismatch")
+        (chk (and (fx= (gi "probeStickerFmt") 1) (fx= (gi "probeStickerCh") 4) (gb "probeStickerAlpha"))
+             "sticker probe summary mismatch")
+        (chk (and (fx= (gi "probeWebpFmt") 3) (fx= (gi "probeWebpW") 192) (fx= (gi "probeWebpH") 144))
+             "WebP probe summary mismatch")
+        (chk (fx= (gi "thumbsOk") 3) "thumbnail 1/2, 1/4, 1/8 verification failed")
+        (chk (fx= (gi "cropsOk") 4) "region crop verification failed")))))
+
+;; Validate Part 2 of E2E observations: metadata, GIF/BMP fallbacks, EXIF crop readout, presets, encoders, 5MP, guards.
+(def- (e2e-check-part2 a) ((m a)) -> (? str)
+  (let ((gi (lambda ((k str)) (json/get-int m k -999999)))
+        (gb (lambda ((k str)) (json-bool-is m k t)))
+        (gf (lambda ((k str)) (json-bool-is m k nil)))
+        (gs (lambda ((k str)) (json/get-str m k ""))))
+    (first-err
+      (list
+        (chk (and (gb "metaHasExif") (gb "metaHasXmp") (gf "metaHasIcc")
+                  (fx= (gi "metaTotal") (fx+ (gi "metaExifLen") (gi "metaXmpLen")))
+                  (fx>= (string-find (gs "metaXmpText") "Alien Mobile Media Studio v2" 0) 0)
+                  (equal (gs "sanitizedCtrl") "<x:xmpmeta/>")
+                  (equal (gs "sanitizedNull") "None") (equal (gs "sanitizedNbsp") "None")
+                  (equal (gs "sanitizedEmoji") (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "A..."))
+                  (gb "bigXmpHas") (fx> (gi "bigXmpLen") 307200) (fx= (gi "bigXmpW") 8) (fx= (gi "bigXmpH") 8)
+                  (fx= (gi "bigXmpPreviewLen") 515) (has-sub (gs "bigXmpPreview") "...")
+                  (equal (gs "hugeXmpPreview") "Preview unavailable")
+                  (gf "stickerMetaAny"))
+             "metadata inspector / XMP sanitization mismatch")
+        (chk (and (fx= (gi "gifFmt") 5) (gb "gifMetaNull") (fx= (gi "gifW") 2) (fx= (gi "gifH") 2)
+                  (fx= (gi "gifR") 16) (fx= (gi "gifG") 128) (fx= (gi "gifB") 240)
+                  (gb "gifThumbFb") (equal (gs "gifThumbMode") "Full (Thumb N/A)")
+                  (has-sub (gs "gifThumbDetail") "showing full frame") (fx= (gi "gifThumbW") 2) (fx= (gi "gifThumbH") 2)
+                  (gb "gifCropFb") (fx>= (string-find (gs "gifCropDetail") "JPEG/PNG/WebP" 0) 0))
+             "GIF decode / fallback mismatch")
+        (chk (and (fx= (gi "bmpFmt") 6) (gb "bmpMetaNull") (fx= (gi "bmpW") 4) (fx= (gi "bmpH") 4)
+                  (fx= (gi "bmpR") 40) (fx= (gi "bmpG") 120) (fx= (gi "bmpB") 200)
+                  (gb "bmpThumbFb") (equal (gs "bmpThumbMode") "Full (Thumb N/A)")
+                  (has-sub (gs "bmpThumbDetail") "showing full frame") (fx= (gi "bmpThumbW") 4) (fx= (gi "bmpThumbH") 4)
+                  (gb "bmpCropFb") (fx= (gi "bmpCropW") 4) (fx= (gi "bmpCropH") 4))
+             "BMP decode / fallback mismatch")
+        (chk (and (gb "webpCropOk") (gf "webpCropFb") (fx= (gi "webpCropW") 96) (fx= (gi "webpCropH") 72))
+             "WebP region crop mismatch")
+        (chk (and (gb "cropExif6IsRoi") (fx= (gi "cropExif6DecOri") 1) (fx= (gi "cropExif6DispOri") 6)
+                  (fx>= (string-find (gs "cropExif6Meta") "6 (Rotate 90 CW)" 0) 0)
+                  (fx>= (string-find (gs "cropExif6Meta") "(Stored orientation)" 0) 0)
+                  (fx>= (string-find (gs "cropExif6Mode") "(Stored orientation)" 0) 0)
+                  (has-sub (gs "cropExif6Detail") "6 (Rotate 90 CW)")
+                  (fx= (gi "directReadoutDispOri") 6)
+                  (equal (gs "directReadoutMeta") "6 (Rotate 90 CW) (Stored orientation)"))
+             "EXIF-6 region-crop stored-orientation readout mismatch")
+        (chk (fx>= (gi "presetDistinct") 5) "expected >=5 distinct camera preset digests")
+        (chk (fx= (gi "presetLenOk") 6) "every camera preset must return w*h*4 graded bytes")
+        (chk (fx= (gi "preserveAlphaOverlap") -3) "sc_preserve_alpha partial overlap must fail closed with -3")
+        (chk (fx= (gi "preserveAlphaOverlapUneq") -3) "sc_preserve_alpha unequal-span overlap must fail closed with -3")
+        (chk (gb "preserveAlphaUntouched") "sc_preserve_alpha partial overlap must not corrupt memory")
+        (chk (fx= (gi "encodersOk") 4) "multi-format encoder round-trip or magic check failed")
+        (chk (and (fx= (gi "bigJpgW") 2560) (fx= (gi "bigJpgH") 1920)
+                  (fx= (gi "bigPngW") 2560) (fx= (gi "bigPngH") 1920)
+                  (fx= (gi "bigGradeLen") 19660800))
+             "5 MP phone-scale JPEG/PNG/grade verification failed")
+        (chk (fx= (gi "negGuardsPassed") 16) "negative validation guard count mismatch")
+        (chk (fx= (gi "coreSelfTestOk") 1) "studio_core.wasm built-in self-test failed")
+        (chk (fx= (gi "leakedAllocs") 0) "non-zero leaked Wasm allocations detected")))))
+
+;; Validate full E2E JSON report in Pure-Alien; returns >0 (PASS summary bytes) or <0 (error msg bytes).
+(def sc-e2e-validate-json ((in-ptr int) (in-len i64) (out-ptr int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= in-len 0) (fx> in-len 65536) (not (span-ok? in-ptr in-len 65536))) -1)
+    ((or (fx< out-cap 64) (not (span-ok? out-ptr out-cap 65536))) -1)
+    (t
+     (let ((pr (json/parse (ffi-read-str in-ptr in-len))))
+       (if (or (not (car pr)) (not (mapp (cdr pr))))
+         (fail-msg out-ptr out-cap "invalid E2E observation JSON")
+         (let* ((m (cdr pr))
+                (e1 (e2e-check-part1 m))
+                (err (if (null e1) (e2e-check-part2 m) e1)))
+           (if (not (null err))
+             (fail-msg out-ptr out-cap err)
+             (let ((rt (json/get-str m "runtime" "unknown"))
+                   (rep (json/get-str m "encReport" "")))
+               (write-str-fit out-ptr out-cap
+                 (cat "[PASS] Mobile Media Studio v2 E2E (" rt "): 0-import Wasm32 (media+studio_core), "
+                      "probe, thumbnails (1/2,1/4,1/8), region crop (stored-orient EXIF), extractMeta "
+                      "(EXIF+XMP), GIF+BMP decode & thumb fallback, EXIF-6 swap 192x128->128x192, "
+                      "2560x1920 5MP JPEG+PNG+Grade, zero-leak & negative guards, 6 presets, "
+                      "4 encoders (" rep ")"))))))))))
+
+;; Run linear-memory differential parity and negative/overlap-bounds tests using caller scratch[0..cap) (cap >= 4096).
+(def sc-self-test-mem ((sp int) (cap i64)) -> i64 !ffi
+  (if (or (fx< cap 4096) (not (span-ok? sp cap 67108864)))
+    -100
+    (let* ((p0 sp)
+           (p1 (ffi-ptr-add sp 256))
+           (p2 (ffi-ptr-add sp 512))
+           (p3 (ffi-ptr-add sp 1024))
+           ;; 1. EXIF TIFF golden header + orientation=6
+           (t-rc (sc-make-exif-tiff 6 p0 26))
+           (ok1 (and (fx= t-rc 26) (fx= (ffi-read-u8 p0 0) 73) (fx= (ffi-read-u8 p0 2) 42)
+                     (fx= (ffi-read-u8 p0 18) 6) (fx= (ffi-read-u8 p0 20) 0)))
+           ;; 2. JPEG EXIF + XMP injection + overlap rejection
+           (_ (write-bytes-list! p0 0 (list 255 216 255 217)))
+           (je-rc (sc-inject-jpeg-exif p0 4 6 p1 64))
+           (je-ov (sc-inject-jpeg-exif p0 4 6 p0 64))
+           (_ (ffi-write-bytes p2 4 "<x/>"))
+           (jx-rc (sc-inject-jpeg-xmp p0 4 p2 4 p3 128))
+           (ok2 (and (fx= je-rc 40) (fx< je-ov 0) (fx= (ffi-read-u8 p1 3) 225) (fx= (ffi-read-u8 p1 39) 217)
+                     (fx= jx-rc 41) (fx= (ffi-read-u8 p3 35) 60) (fx= (ffi-read-u8 p3 40) 217)))
+           ;; 3. GRAY8 / RGB8 -> RGBA8 -> RGB8 + odd 3x3 NV21 + alpha preserve parity
+           (_ (write-bytes-list! p0 0 (list 10 20 30 40)))
+           (g-rc (sc-to-rgba8 p0 4 2 2 1 p1 16))
+           (g0 (ffi-read-u8 p1 0))
+           (ga (ffi-read-u8 p1 3))
+           (_ (write-bytes-list! p0 0 (list 255 0 0 0 255 0 0 0 255 128 64 32)))
+           (r-rc (sc-to-rgba8 p0 12 2 2 2 p2 16))
+           (s-rc (sc-rgba-to-rgb8 p2 16 2 2 p3 12))
+           (s0 (ffi-read-u8 p3 0))
+           (s11 (ffi-read-u8 p3 11))
+           (_ (sc-fill-rgba p2 36 3 3 255 0 0 200))
+           (nv-rc (sc-rgba-to-nv21 p2 36 3 3 p3 64))
+           (nv-ov (sc-rgba-to-nv21 p2 36 3 3 p2 64))
+           (nvy (ffi-read-u8 p3 0))
+           (nvv (ffi-read-u8 p3 9))
+           (nvu (ffi-read-u8 p3 10))
+           (_ (sc-fill-rgba p1 16 2 2 10 20 30 255))
+           (_ (sc-fill-rgba p0 16 2 2 99 88 77 42))
+           (pa-rc (sc-preserve-alpha p1 16 p0 16))
+           (pa-ov (sc-preserve-alpha (ffi-ptr-add p0 4) 8 p0 8))
+           (pa-ov2 (sc-preserve-alpha (ffi-ptr-add p0 8) 8 p0 16))
+           (ok3 (and (fx= pa-ov -3) (fx= pa-ov2 -3) (fx= (ffi-read-u8 p0 7) 42) (fx= (ffi-read-u8 p0 11) 42) (fx= (ffi-read-u8 p0 15) 42) (fx= g-rc 16) (fx= g0 10) (fx= ga 255)
+                     (fx= r-rc 16) (fx= s-rc 12) (fx= s0 255) (fx= s11 32)
+                     (fx= nv-rc 17) (fx< nv-ov 0) (fx= nvy 82) (fx= nvv 240) (fx= nvu 90)
+                     (fx= pa-rc 16) (fx= (ffi-read-u8 p1 0) 10) (fx= (ffi-read-u8 p1 3) 42)))
+           ;; 4. XMP sanitize + UTF-8 truncation + GIF/BMP fixture magic checks
+           (_ (write-bytes-list! p0 0 (list 0 32 60 120 47 62 7 32)))
+           (xm-rc (sc-sanitize-xmp p0 8 512 p1 64))
+           (xm-str (if (fx= xm-rc 4) (ffi-read-str p1 4) ""))
+           (_ (ffi-write-bytes p0 10 "abcdefghij"))
+           (xt-rc (sc-sanitize-xmp p0 10 4 p2 64))
+           (xt-str (if (fx= xt-rc 7) (ffi-read-str p2 7) ""))
+           (_ (write-bytes-list! p0 0 (list 194 160 239 187 191 32 226 128 168)))
+           (ws-rc (sc-sanitize-xmp p0 9 512 p2 64))
+           (ws-str (if (fx= ws-rc 4) (ffi-read-str p2 4) ""))
+           (_ (write-bytes-list! p0 0 (list 240 159 152 128 65 66)))
+           (em-rc (sc-sanitize-xmp p0 6 2 p2 64))
+           (em-ok (and (fx= em-rc 8) (fx= (ffi-read-u8 p2 0) 240) (fx= (ffi-read-u8 p2 3) 128)
+                       (fx= (ffi-read-u8 p2 4) 65) (equal (ffi-read-str (ffi-ptr-add p2 5) 3) "...")))
+           (gf-rc (sc-gen-fixture-bytes 0 p3 64))
+           (bm-rc (sc-gen-fixture-bytes 1 p1 128))
+           (ok4 (and (fx= xm-rc 4) (equal xm-str "<x/>")
+                     (fx= xt-rc 7) (equal xt-str "abcd...") (equal ws-str "None") em-ok
+                     (fx= gf-rc 36) (fx= (ffi-read-u8 p3 0) 71)
+                     (fx= bm-rc 102) (fx= (ffi-read-u8 p1 0) 66))))
+      (cond
+        ((not ok1) -101)
+        ((not ok2) -102)
+        ((not ok3) -103)
+        ((not ok4) -104)
+        (t 4)))))
+
+;; Run Pure-Alien internal parity and negative-bounds self-test; returns check count (>0) or <0.
+(def sc-self-test () -> i64 !ffi
+  (let* ((ok1 (and (equal (format-bytes-str 0.0) "0 B")
+                   (equal (format-bytes-str 512.0) "512 B")
+                   (equal (format-bytes-str 1536.0) "1.5 KiB")
+                   (equal (format-bytes-str 1048576.0) "1.00 MiB")
+                   (equal (format-bytes-str 2621440.0) "2.50 MiB")
+                   (equal (format-bytes-str 0.5) "0.5 B")
+                   (equal (format-bytes-str 1023.6) "1023.6 B")
+                   (equal (js-num-str 0.000001) "0.000001")
+                   (equal (js-num-str 1e-7) "1e-7")
+                   (equal (js-num-str 1e21) "1e+21")
+                   (equal (js-num-str 123456789012.5) "123456789012.5")))
+         (ok2 (and (equal (probe-format-name 4) "JPEG")
+                   (equal (probe-format-name 1) "PNG")
+                   (equal (probe-format-name 3) "WebP (VP8)")
+                   (equal (probe-format-name 99) "Fmt 99")))
+         (ok3 (and (equal (exif-label 1) "1 (Normal)")
+                   (equal (exif-label 6) "6 (Rotate 90 CW)")
+                   (equal (exif-label 8) "8 (Rotate 270 CW)")
+                   (equal (exif-label 9) "9")))
+         (ok4 (and (fx< (sc-make-exif-tiff 0 0 26) 0)
+                   (fx< (sc-make-exif-tiff 9 0 26) 0)
+                   (fx< (sc-inject-jpeg-exif 0 2 6 0 64) 0)
+                   (fx< (sc-inject-jpeg-xmp 0 2 0 1 0 64) 0)
+                   (fx< (sc-compute-thumb-bounds 100 100 1 3 1 0 8) 0)
+                   (fx< (sc-compute-thumb-bounds 0 100 1 2 1 0 8) 0)
+                   (fx< (sc-compute-crop-rect 0 100 0 4 0 16) 0)
+                   (fx< (sc-to-rgba8 0 16 2 2 99 0 16) 0)
+                   (fx< (sc-rgba-to-rgb8 0 4 2 2 0 12) 0)
+                   (fx< (sc-rgba-to-nv21 0 4 2 2 0 12) 0)
+                   (fx< (sc-preserve-alpha 0 3 0 4) 0)
+                   (fx< (sc-gen-sample-rgba 9 0 1024) 0)
+                   (fx< (sc-gen-fixture-bytes 9 0 1024) 0)
+                   (fx< (sc-check-magic 0 4 99) 0)
+                   (fx< (sc-preset-digest 0 16) 0)))
+         (ok5 (and (fx= (sc-format-bytes 1e30 0 64) -1)
+                   (fx= (sc-format-encode-stats 1e300 1.0 1.0 0 256) -1)
+                   (fx= (sc-format-encode-stats 1.0 1.0 1e30 0 256) -1)
+                   (fx= (sc-format-frame-vm 1 1 1 0 0 0 0 0 1e30 0.0 0 512) -1)
+                   (fx= (sc-format-decode-mode 0 1 0 0 1 1 0 0 1e300 0 512) -1))))
+    (cond
+      ((not ok1) -1)
+      ((not ok2) -2)
+      ((not ok3) -3)
+      ((not ok4) -4)
+      ((not ok5) -5)
+      (t 5))))
+
+(export-c "sc_abi_version" sc-abi-version () -> i32)
+(export-c "sc_make_exif_tiff" sc-make-exif-tiff ((ori i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_inject_jpeg_exif" sc-inject-jpeg-exif ((in-ptr c-ptr) (in-len i32) (ori i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_inject_jpeg_xmp" sc-inject-jpeg-xmp ((in-ptr c-ptr) (in-len i32) (xmp-ptr c-ptr) (xmp-len i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_to_rgba8" sc-to-rgba8 ((in-ptr c-ptr) (in-len i32) (w i32) (h i32) (pix-fmt i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_rgba_to_rgb8" sc-rgba-to-rgb8 ((in-ptr c-ptr) (in-len i32) (w i32) (h i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_rgba_to_nv21" sc-rgba-to-nv21 ((in-ptr c-ptr) (in-len i32) (w i32) (h i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_preserve_alpha" sc-preserve-alpha ((dst-ptr c-ptr) (dst-len i32) (src-ptr c-ptr) (src-len i32)) -> i32)
+(export-c "sc_fill_rgba" sc-fill-rgba ((out-ptr c-ptr) (out-cap i32) (w i32) (h i32) (r i32) (g i32) (b i32) (a i32)) -> i32)
+(export-c "sc_gen_sample_rgba" sc-gen-sample-rgba ((sample-id i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_gen_fixture_bytes" sc-gen-fixture-bytes ((fixture-id i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_preset_digest" sc-preset-digest ((in-ptr c-ptr) (in-len i32)) -> i64)
+(export-c "sc_check_magic" sc-check-magic ((in-ptr c-ptr) (in-len i32) (fmt-id i32)) -> i32)
+(export-c "sc_compute_thumb_bounds" sc-compute-thumb-bounds ((w i32) (h i32) (ori i32) (scale i32) (auto-orient i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_compute_crop_rect" sc-compute-crop-rect ((w i32) (h i32) (crop-ptr c-ptr) (crop-len i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_format_bytes" sc-format-bytes ((n f64) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_format_encode_stats" sc-format-encode-stats ((raw-bytes f64) (enc-bytes f64) (enc-ms f64) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_format_probe_summary" sc-format-probe-summary ((fmt i32) (w i32) (h i32) (ch i32) (flags i32) (ori i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_format_exif_readout" sc-format-exif-readout ((probe-ori i32) (dec-ori i32) (ori-applied i32) (is-region-crop i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_format_decode_mode" sc-format-decode-mode ((mode i32) (scale i32) (rx i32) (ry i32) (dw i32) (dh i32) (crop-ptr c-ptr) (crop-len i32) (ms f64) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_format_frame_vm" sc-format-frame-vm ((src-bytes i32) (dw i32) (dh i32) (preset-id i32) (meta-tot i32) (meta-exif i32) (meta-icc i32) (meta-xmp i32) (dec-ms f64) (grade-ms f64) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_sanitize_xmp" sc-sanitize-xmp ((in-ptr c-ptr) (in-len i32) (max-chars i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_e2e_validate_json" sc-e2e-validate-json ((in-ptr c-ptr) (in-len i32) (out-ptr c-ptr) (out-cap i32)) -> i32)
+(export-c "sc_self_test" sc-self-test () -> i32)
+(export-c "sc_self_test_mem" sc-self-test-mem ((sp c-ptr) (cap i32)) -> i32)
