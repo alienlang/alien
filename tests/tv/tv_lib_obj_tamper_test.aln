@@ -1,0 +1,1050 @@
+#!/usr/bin/env alien-run
+;;; tests/tv/tv_lib_obj_tamper_test.aln -- Adversarial `.o` Tamper-Mutant, Fresh Re-Cert Exploit & CLI Negative Suite
+;;; Certifies `oss_pure_leaf_lib.aln` (x86-64 & AArch64) and `oss_bitset_codec_lib.aln` (x86-64 hybrid `.o`),
+;;; parses their ELF64 section headers, `.symtab`, `.strtab`, `.rela.text`, and `.rela.data` directly
+;;; in pure Alien, injects 30 binary tamper mutants (incl. STT_GNU_IFUNC, STB_WEAK, STV_HIDDEN, missing
+;;; .note.GNU-stack, SHF_MERGE .rodata, .bss shrink, rogue .jcr, AArch64 .o) + 2 forged cert-bundle mutants
+;;; (M24a refreshed-manifest ByteTree mismatch & M24b comment-smuggled/forged proof rejected by Lean replay),
+;;; and proves BOTH `--check-obj-cert` (exact exit 1) AND Lean 4.36.0 `Tactic \`decide\` failed` rejection!
+;;; Also exercises 42 live fresh re-certification exploits (`E1`..`E17`) with reason-specific assertions and
+;;; 8 CLI fail-closed allowlist negative tests (exact exit 2, zero leaked artifacts).
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+
+;; Resolve repository root from CWD.
+(def- detect-root () -> str (!fs-ro !exec !try)
+  (let ((c (sh/cwd))) (if (null c) "." c)))
+
+;; Search PATH directories for an executable matching `cmd`.
+(def- find-on-path-loop ((dirs (list str)) (cmd str)) -> (? str) (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let* ((d (car dirs))
+           (cand (if (equal d "") cmd (sh/path-join d cmd)))
+           (st (sys-stat cand)))
+      (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))
+        cand
+        (find-on-path-loop (cdr dirs) cmd)))))
+
+;; Locate an executable on PATH without spawning a subshell.
+(def- find-on-path ((cmd str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH")))
+    (if (or (null p) (equal p "")) nil (find-on-path-loop (s/split-str p ":") cmd))))
+
+;; Fail-closed Lean 4.36.0 binary discovery (`TV_LEAN` -> `PATH` -> elan toolchain).
+(def- must-find-lean () -> str (!fs-ro !exec !try)
+  (let* ((ev (sh/getenv "TV_LEAN"))
+         (l (cond
+              ((and (not (null ev)) (not (equal ev ""))) ev)
+              ((not (null (find-on-path "lean"))) (find-on-path "lean"))
+              (t (sh/find-lean)))))
+    (if (not (null l)) l (error "Lean 4.36.0 is required for tv_lib_obj_tamper_test (fail-closed)"))))
+
+;; Execute command `argv` and raise an error on non-zero exit status.
+(def- must-exec ((label str) (argv (list str))) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 2) (at r 1)))
+        (error (cat "command failed: " label))))))
+
+;; Discover the colon-separated `LEAN_PATH` covering `build/.tv_olean_cache/*/` directories.
+(def- find-tv-olean-path ((root str)) -> str (!exec !try)
+  (let* ((cdir (sh/path-join root "build/.tv_olean_cache"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c"
+               "ls -td \"$1\"/*/ 2>/dev/null | sed 's:/$::' | paste -sd: -" "_" cdir) ""))
+         (got (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+    (if (equal got "")
+      (cat (sh/path-join root "bench/verify/tv") ":" (sh/path-join root "bench/verify/tv/x86"))
+      got)))
+
+;; ============================================================================
+;; Pure-Alien ELF64 Little-Endian Readers & Byte Mutation Helpers
+;; ============================================================================
+
+;; Read unsigned 16-bit little-endian integer at byte offset `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Read unsigned 32-bit little-endian integer at byte offset `off`.
+(def- rd-u32 ((bs str) (off i64)) -> i64
+  (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+;; Read unsigned 64-bit little-endian integer at byte offset `off` (fits in fixnum for ELF offsets/sizes).
+(def- rd-u64 ((bs str) (off i64)) -> i64
+  (let ((lo (rd-u32 bs off))
+        (hi (rd-u32 bs (fx+ off 4))))
+    (fxor lo (fxshl (fxand hi 268435455) 32))))
+
+;; Read a NUL-terminated C string from `bs` starting at `off`.
+(def- rd-cstr-loop ((bs str) (pos i64) (lim i64) (start i64)) -> str
+  (if (or (fx>= pos lim) (fx= (byte bs pos) 0))
+    (sub bs start pos)
+    (rd-cstr-loop bs (fx+ pos 1) lim start)))
+
+;; Extract a NUL-terminated string from section buffer `[sec-off, sec-off + sec-sz)` at `str-off`.
+(def- rd-cstr ((bs str) (sec-off i64) (sec-sz i64) (str-off i64)) -> str
+  (if (or (fx< str-off 0) (fx>= str-off sec-sz))
+    ""
+    (rd-cstr-loop bs (fx+ sec-off str-off) (fx+ sec-off sec-sz) (fx+ sec-off str-off))))
+
+;; Convert one byte value `b` (`0..255`) into a 1-byte string.
+(def- one-byte ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand b 255))))
+
+;; Replace byte at `off` in `bs` with `(fxxor old mask)`.
+(def- xor-byte-at ((bs str) (off i64) (mask i64)) -> str
+  (let ((nb (fxxor (byte bs off) mask)))
+    (cat (sub bs 0 off) (one-byte nb) (sub bs (fx+ off 1) (len bs)))))
+
+;; Replace byte at `off` in `bs` with `(fxor old bits)`.
+(def- or-byte-at ((bs str) (off i64) (bits i64)) -> str
+  (let ((nb (fxor (byte bs off) bits)))
+    (cat (sub bs 0 off) (one-byte nb) (sub bs (fx+ off 1) (len bs)))))
+
+;; Overwrite `[off, off + (len repl))` in `bs` with `repl`.
+(def- patch-slice ((bs str) (off i64) (repl str)) -> str
+  (cat (sub bs 0 off) repl (sub bs (fx+ off (len repl)) (len bs))))
+
+;; Swap two non-overlapping `n`-byte slices at `off1` and `off2` in `bs`.
+(def- swap-slices ((bs str) (off1 i64) (off2 i64) (n i64)) -> str
+  (let* ((a (if (fx< off1 off2) off1 off2))
+         (b (if (fx< off1 off2) off2 off1))
+         (s1 (sub bs a (fx+ a n)))
+         (s2 (sub bs b (fx+ b n))))
+    (cat (sub bs 0 a) s2 (sub bs (fx+ a n) b) s1 (sub bs (fx+ b n) (len bs)))))
+
+;; Encode a 16-bit little-endian unsigned integer into a 2-byte string.
+(def- enc-u16 ((v i64)) -> str
+  (cat (one-byte v) (one-byte (fxshr v 8))))
+
+;; Encode a 32-bit little-endian unsigned integer into a 4-byte string.
+(def- enc-u32 ((v i64)) -> str
+  (cat (enc-u16 v) (enc-u16 (fxshr v 16))))
+
+;; Encode a 64-bit little-endian unsigned integer into an 8-byte string.
+(def- enc-u64 ((v i64)) -> str
+  (cat (enc-u32 v) (enc-u32 (fxshr v 32))))
+
+;; ============================================================================
+;; Pure-Alien ELF64 Section & Symbol Table Parser
+;; ============================================================================
+
+;; Parse ELF64 section headers into a list of `(name type flags off size link info hdr-off)` records.
+(def- parse-shdrs-loop ((bs str) (shoff i64) (shent i64) (i i64) (shnum i64)
+                        (shstr-off i64) (shstr-sz i64) (acc (list any))) -> (list any)
+  (if (fx>= i shnum)
+    (reverse acc)
+    (let* ((ho (fx+ shoff (fx* i shent)))
+           (nm (rd-cstr bs shstr-off shstr-sz (rd-u32 bs ho)))
+           (ty (rd-u32 bs (fx+ ho 4)))
+           (fl (rd-u64 bs (fx+ ho 8)))
+           (off (rd-u64 bs (fx+ ho 24)))
+           (sz (rd-u64 bs (fx+ ho 32)))
+           (lnk (rd-u32 bs (fx+ ho 40)))
+           (inf (rd-u32 bs (fx+ ho 44))))
+      (parse-shdrs-loop bs shoff shent (fx+ i 1) shnum shstr-off shstr-sz
+        (cons (list nm ty fl off sz lnk inf ho) acc)))))
+
+;; Parse all ELF64 section headers of relocatable object bytes `bs`.
+(def- parse-elf64-sections ((bs str)) -> (list any) (!try)
+  (let* ((shoff (rd-u64 bs 40))
+         (shent (rd-u16 bs 58))
+         (shnum (rd-u16 bs 60))
+         (shstrndx (rd-u16 bs 62))
+         (str-ho (fx+ shoff (fx* shstrndx shent)))
+         (shstr-off (rd-u64 bs (fx+ str-ho 24)))
+         (shstr-sz (rd-u64 bs (fx+ str-ho 32))))
+    (if (not (fx= shent 64))
+      (error (cat "unexpected ELF64 e_shentsize: " (str shent)))
+      (parse-shdrs-loop bs shoff shent 0 shnum shstr-off shstr-sz nil))))
+
+;; Look up section record by exact name `want` in `secs`.
+(def- find-sec ((secs (list any)) (want str)) -> any
+  (cond
+    ((null secs) nil)
+    ((equal (nth 0 (car secs)) want) (car secs))
+    (t (find-sec (cdr secs) want))))
+
+;; Look up required section record by name `want`, raising an error if absent.
+(def- must-find-sec ((secs (list any)) (want str) (label str)) -> any (!try)
+  (let ((sec (find-sec secs want)))
+    (if (null sec) (error (cat label ": missing ELF64 section " want)) sec)))
+
+;; Parse `.symtab` entries into `(name st-name st-info st-shndx st-value st-size entry-file-off)` records.
+(def- parse-syms-loop ((bs str) (sym-off i64) (i i64) (n i64) (str-off i64) (str-sz i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((eo (fx+ sym-off (fx* i 24)))
+           (st-nm (rd-u32 bs eo))
+           (nm (rd-cstr bs str-off str-sz st-nm))
+           (info (byte bs (fx+ eo 4)))
+           (shndx (rd-u16 bs (fx+ eo 6)))
+           (val (rd-u64 bs (fx+ eo 8)))
+           (sz (rd-u64 bs (fx+ eo 16))))
+      (parse-syms-loop bs sym-off (fx+ i 1) n str-off str-sz
+        (cons (list nm st-nm info shndx val sz eo) acc)))))
+
+;; Parse all `.symtab` entries using `.strtab` from parsed section list `secs`.
+(def- parse-elf64-syms ((bs str) (secs (list any)) (label str)) -> (list any) (!try)
+  (let* ((sym-s (must-find-sec secs ".symtab" label))
+         (str-s (must-find-sec secs ".strtab" label))
+         (sym-off (nth 3 sym-s))
+         (sym-sz (nth 4 sym-s))
+         (str-off (nth 3 str-s))
+         (str-sz (nth 4 str-s)))
+    (parse-syms-loop bs sym-off 0 (fx/ sym-sz 24) str-off str-sz nil)))
+
+;; Find symbol record by exact name `want`.
+(def- find-sym-exact ((syms (list any)) (want str)) -> any
+  (cond
+    ((null syms) nil)
+    ((equal (nth 0 (car syms)) want) (car syms))
+    (t (find-sym-exact (cdr syms) want))))
+
+;; Find first FUNC (`type == 2`) symbol with non-zero size whose name starts with `pfx`.
+(def- find-sym-prefix-func ((syms (list any)) (pfx str)) -> any
+  (if (null syms)
+    nil
+    (let* ((e (car syms))
+           (nm (nth 0 e))
+           (ty (fxand (nth 2 e) 15))
+           (sz (nth 5 e)))
+      (if (and (fx= ty 2) (fx> sz 0) (fx>= (len nm) (len pfx)) (equal (sub nm 0 (len pfx)) pfx))
+        e
+        (find-sym-prefix-func (cdr syms) pfx)))))
+
+;; Find required symbol by exact name, failing closed if absent.
+(def- must-sym-exact ((syms (list any)) (want str) (label str)) -> any (!try)
+  (let ((s (find-sym-exact syms want)))
+    (if (null s) (error (cat label ": missing symbol " want)) s)))
+
+;; Find required FUNC symbol by prefix, failing closed if absent.
+(def- must-sym-prefix ((syms (list any)) (pfx str) (label str)) -> any (!try)
+  (let ((s (find-sym-prefix-func syms pfx)))
+    (if (null s) (error (cat label ": missing FUNC symbol with prefix " pfx)) s)))
+
+;; ============================================================================
+;; 256-Byte-Leaf `Alien.Tv.X64.ByteTree` Serializer & `TvCert.lean` Substituter
+;; ============================================================================
+
+;; Pack 7 contiguous bytes starting at `p` into a 56-bit unsigned fixnum little-endian.
+(def- pack7-le ((bs str) (p i64)) -> i64
+  (fxor (byte bs p)
+    (fxor (fxshl (byte bs (fx+ p 1)) 8)
+      (fxor (fxshl (byte bs (fx+ p 2)) 16)
+        (fxor (fxshl (byte bs (fx+ p 3)) 24)
+          (fxor (fxshl (byte bs (fx+ p 4)) 32)
+            (fxor (fxshl (byte bs (fx+ p 5)) 40)
+              (fxshl (byte bs (fx+ p 6)) 48))))))))
+
+;; Pack `bs[lo .. hi)` little-endian into a decimal GMP `Nat` string using 7-byte fast chunks.
+(def- pack-chunk-256 ((bs str) (lo i64) (hi i64) (acc any)) -> str
+  (cond
+    ((fx<= hi lo) (str acc))
+    ((fx>= (fx- hi lo) 7)
+     (let ((p (fx- hi 7)))
+       (pack-chunk-256 bs lo p (+ (* acc 72057594037927936) (pack7-le bs p)))))
+    (t (pack-chunk-256 bs lo (fx- hi 1) (+ (* acc 256) (byte bs (fx- hi 1)))))))
+
+;; Split `bs` into 256-byte `ByteTree.leaf packed len` descriptors.
+(def- split-bt256-leaves ((bs str) (pos i64) (n i64) (ctor-pfx str) (acc (list any))) -> (list any)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((hi (if (fx< (fx+ pos 256) n) (fx+ pos 256) n))
+           (clen (fx- hi pos))
+           (leaf-s (cat "(" ctor-pfx "leaf " (pack-chunk-256 bs pos hi 0) " " (str clen) ")")))
+      (split-bt256-leaves bs hi n ctor-pfx (cons (list 'leaf clen leaf-s) acc)))))
+
+;; Merge adjacent balanced `ByteTree` pairs tracking total len and left subtree byte len.
+(def- merge-bt256-pass ((xs (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (cdr xs)) (reverse (cons (car xs) acc)))
+    (t (let ((a (car xs)) (b (car (cdr xs))))
+         (merge-bt256-pass (cdr (cdr xs))
+           (cons (list 'node (fx+ (nth 1 a) (nth 1 b)) (nth 1 a) a b) acc))))))
+
+;; Repeatedly merge balanced `ByteTree` levels down to a single root.
+(def- merge-bt256-tree ((xs (list any)) (ctor-pfx str)) -> any
+  (cond
+    ((null xs) (list 'leaf 0 (cat "(" ctor-pfx "leaf 0 0)")))
+    ((null (cdr xs)) (car xs))
+    (t (merge-bt256-tree (merge-bt256-pass xs nil) ctor-pfx))))
+
+;; Tail-recursive explicit-stack flattener emitting balanced `ByteTree.node leftLen l r`.
+(def- flatten-bt256-loop ((stk (list any)) (ctor-pfx str) (acc (list str))) -> str
+  (if (null stk)
+    (string-join (reverse acc) "")
+    (let ((cur (car stk)) (rest (cdr stk)))
+      (cond
+        ((stringp cur) (flatten-bt256-loop rest ctor-pfx (cons cur acc)))
+        ((eq (car cur) 'leaf) (flatten-bt256-loop rest ctor-pfx (cons (nth 2 cur) acc)))
+        (t (flatten-bt256-loop
+             (cons (cat "(" ctor-pfx "node " (str (nth 2 cur)) " ")
+               (cons (nth 3 cur) (cons " " (cons (nth 4 cur) (cons ")" rest)))))
+             ctor-pfx acc))))))
+
+;; Serialize arbitrary bytes `bs` into a canonical balanced 256-byte-leaf `ByteTree` Lean expression.
+(def- bytes-to-bt256-lean ((bs str) (ctor-pfx str)) -> str
+  (if (fx= (len bs) 0)
+    (cat "(" ctor-pfx "leaf 0 0)")
+    (flatten-bt256-loop (list (merge-bt256-tree (split-bt256-leaves bs 0 (len bs) ctor-pfx nil) ctor-pfx))
+      ctor-pfx nil)))
+
+;; True when a Lean line begins a new top-level declaration after a `ByteTree` definition body.
+(def- lean-top-decl-p ((ln str)) -> bool
+  (or (and (fx>= (len ln) 4) (equal (sub ln 0 4) "def "))
+      (and (fx>= (len ln) 8) (equal (sub ln 0 8) "theorem "))
+      (and (fx>= (len ln) 7) (equal (sub ln 0 7) "#print "))
+      (and (fx>= (len ln) 11) (equal (sub ln 0 11) "set_option "))
+      (and (fx>= (len ln) 8) (equal (sub ln 0 8) "private "))
+      (and (fx>= (len ln) 4) (equal (sub ln 0 4) "end "))))
+
+;; Walk lines of `TvCert.lean`, replacing the `ByteTree` `def` body (and optional `certObjLen`) cleanly.
+(def- replace-bt-lines ((lns (list str)) (skipping bool) (replaced bool) (bt-expr str)
+                        (new-len i64) (acc (list str))) -> any
+  (if (null lns)
+    (cons replaced (string-join (reverse acc) "\n"))
+    (let ((ln (car lns)))
+      (cond
+        (skipping
+         (if (lean-top-decl-p ln)
+           (replace-bt-lines lns nil replaced bt-expr new-len acc)
+           (replace-bt-lines (cdr lns) t replaced bt-expr new-len acc)))
+        ((and (not replaced) (fx>= (len ln) 4) (equal (sub ln 0 4) "def ")
+              (fx>= (s/index-of ln "ByteTree :=") 0))
+         (let* ((eq-pos (s/index-of ln ":="))
+                (hdr (sub ln 0 (fx+ eq-pos 2))))
+           (replace-bt-lines (cdr lns) t t bt-expr new-len (cons (cat "  " bt-expr) (cons hdr acc)))))
+        ((and (fx>= (len ln) 15) (equal (sub ln 0 15) "def certObjLen "))
+         (replace-bt-lines (cdr lns) nil replaced bt-expr new-len
+           (cons (cat "def certObjLen : Nat := " (str new-len)) acc)))
+        (t (replace-bt-lines (cdr lns) nil replaced bt-expr new-len (cons ln acc)))))))
+
+;; Substitute mutated `.o` bytes into `TvCert.lean` as a 256-byte-leaf `ByteTree`.
+(def- substitute-obj-bytetree ((cert-txt str) (obj-bytes str)) -> str (!try)
+  (let* ((ctor-pfx (if (fx>= (s/index-of cert-txt "Alien.Tv.X64.ByteTree.") 0)
+                     "Alien.Tv.X64.ByteTree."
+                     "ByteTree."))
+         (bt-expr (bytes-to-bt256-lean obj-bytes ctor-pfx))
+         (res (replace-bt-lines (s/split-lines cert-txt) nil nil bt-expr (len obj-bytes) nil)))
+    (if (car res)
+      (cat (cdr res) "\n")
+      (error "failed to locate ByteTree definition in TvCert.lean for tamper substitution"))))
+
+;; ============================================================================
+;; Mutant Runner & Assertions
+;; ============================================================================
+
+;; Run Lean 4.36.0 directly on `cert-txt` via `--stdin`, returning `(rc . combined-out)`.
+(def- run-lean-stdin-res ((lean str) (lean-path str) (cert-txt str)) -> any (!exec !try)
+  (let ((r (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" lean-path) lean "-DwarningAsError=true" "--stdin") cert-txt)))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+(def- run-lean-stdin ((lean str) (lean-path str) (cert-txt str)) -> i64 (!exec !try)
+  (car (run-lean-stdin-res lean lean-path cert-txt)))
+
+;; Verify a tamper mutant fails closed with EXACT exit code 1 under `--check-obj-cert --integrity-only`
+;; AND Lean 4.36.0 `Tactic \`decide\` failed` on `checkElf64ObjBind` (never accepting an unrelated syntax error!).
+(def- check-tamper-mutant ((root str) (td str) (lean str) (lp str) (cert-dir str) (cert-txt str)
+                           (name str) (mut-bytes str) (also-lean bool)) -> i64 (!io !fs !exec !try)
+  (let* ((alien-tv (sh/path-join root "build/alien-tv"))
+         (mp (sh/path-join td (cat "mut_" name ".o")))
+         (_wm (write-file mp mut-bytes))
+         (r-chk (sh/exec-cmd (list alien-tv "--check-obj-cert" mp cert-dir "--integrity-only") "")))
+    (cond
+      ((not (fx= (at r-chk 0) 1))
+       (error (cat "MUTANT NOT REJECTED WITH EXIT 1 BY --check-obj-cert [" name "]: rc=" (str (at r-chk 0)))))
+      ((not also-lean)
+       (progn (print (cat "  [KILL] " name " (--check-obj-cert rc=1)")) 0))
+      (t
+       (let* ((mut-cert (substitute-obj-bytetree cert-txt mut-bytes))
+              (lr (run-lean-stdin-res lean lp mut-cert))
+              (lrc (car lr)) (lout (cdr lr)))
+         (if (or (fx= lrc 0) (fx< (s/index-of lout "Tactic `decide` proved that the proposition") 0)
+                 (fx< (s/index-of lout "checkElf64ObjBind") 0) (fx< (s/index-of lout "is false") 0))
+           (error (cat "MUTANT DID NOT TRIGGER checkElf64ObjBind DECIDE-FALSE [" name "]: rc=" (str lrc) "\n" lout))
+           (progn
+             (print (cat "  [KILL] " name " (--check-obj-cert rc=1, Lean 4.36.0 decide-false rc=" (str lrc) ")"))
+             0)))))))
+
+;; Patch a single byte at `off` with exact new value `val`.
+(def- set-byte-at ((bs str) (off i64) (val i64)) -> str
+  (patch-slice bs off (bytes-byte val)))
+
+;; Construct a rogue-section `.o` mutant by appending a 64-byte executable `SHT_PROGBITS` section header.
+(def- make-rogue-section-mutant ((bs str)) -> str
+  (let* ((shoff (rd-u64 bs 40))
+         (shnum (rd-u16 bs 60))
+         (tail-off (fx+ shoff (fx* shnum 64)))
+         ;; SHT_PROGBITS (1), SHF_ALLOC|SHF_EXECINSTR (6), sh_offset=64, sh_size=16, align=16
+         (rogue-shdr (cat (enc-u32 1) (enc-u32 1) (enc-u64 6) (enc-u64 0)
+                          (enc-u64 64) (enc-u64 16) (enc-u32 0) (enc-u32 0)
+                          (enc-u64 16) (enc-u64 0)))
+         (bs1 (patch-slice bs 60 (enc-u16 (fx+ shnum 1)))))
+    (if (fx= tail-off (len bs))
+      (cat bs1 rogue-shdr)
+      (cat (sub bs1 0 tail-off) rogue-shdr (sub bs1 tail-off (len bs1))))))
+
+;; Run all 20 pure-leaf `.o` tamper mutants -- EVERY SINGLE ONE verified by BOTH `--check-obj-cert` (rc=1) AND Lean 4.36.0!
+(def- run-leaf-mutants ((root str) (td str) (lean str) (lp str) (leaf-o str) (cert-leaf str)) -> i64 (!io !fs !exec !try)
+  (let* ((bs (read-file leaf-o))
+         (cert-txt (read-file (sh/path-join cert-leaf "TvCert.lean")))
+         (secs (parse-elf64-sections bs))
+         (syms (parse-elf64-syms bs secs "leaf.o"))
+         (s-text (must-find-sec secs ".text" "leaf.o"))
+         (s-data (must-find-sec secs ".data" "leaf.o"))
+         (s-rela (must-find-sec secs ".rela.text" "leaf.o"))
+         (s-strt (must-find-sec secs ".strtab" "leaf.o"))
+         (s-shst (must-find-sec secs ".shstrtab" "leaf.o"))
+         (s-gnus (must-find-sec secs ".note.GNU-stack" "leaf.o"))
+         (s-leaf (must-find-sec secs ".note.alien.leaf" "leaf.o"))
+         (text-off (nth 3 s-text))
+         (text-sz (nth 4 s-text))
+         (data-off (nth 3 s-data))
+         (rela-off (nth 3 s-rela))
+         (strt-off (nth 3 s-strt))
+         (shst-off (nth 3 s-shst))
+         (gnus-ho (nth 7 s-gnus))
+         (leaf-ho (nth 7 s-leaf))
+         (sym-enc (must-sym-exact syms "oss_zigzag_encode" "leaf.o"))
+         (sym-dec (must-sym-exact syms "oss_zigzag_decode" "leaf.o"))
+         (sym-fast (must-sym-exact syms "xa_lf_fast_oss_zigzag_encode" "leaf.o"))
+         ;; Positive control: unmodified rebuilt 256-byte ByteTree MUST pass Lean 4.36.0!
+         (pos-lrc (run-lean-stdin lean lp (substitute-obj-bytetree cert-txt bs))))
+    (if (not (fx= pos-lrc 0))
+      (error (cat "leaf.o ByteTree positive control failed Lean 4.36.0 (rc=" (str pos-lrc) ")"))
+      (progn
+        (print "  [OK] leaf.o unmodified 256-byte-leaf ByteTree positive control accepted by Lean 4.36.0")
+        ;; 1. Single-byte flip at .text offset 0 (lifecycle entry)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M01_leaf_text_byte0"
+          (xor-byte-at bs text-off 255) t)
+        ;; 2. Single-byte flip inside export-c global function (`oss_zigzag_encode`)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M02_leaf_export_oss_zigzag_encode"
+          (xor-byte-at bs (fx+ text-off (nth 4 sym-enc)) 255) t)
+        ;; 3. Single-byte flip inside `xa_lf_fast_*` leaf fast-path
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M03_leaf_xa_lf_fast"
+          (xor-byte-at bs (fx+ text-off (nth 4 sym-fast)) 255) t)
+        ;; 5b. Single-byte flip at .text final byte (`text_size - 1`)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M05b_leaf_text_last_byte"
+          (xor-byte-at bs (fx+ text-off (fx- text-sz 1)) 255) t)
+        ;; 6. .rela.text r_offset single-byte tamper
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M06_leaf_rela_r_offset"
+          (xor-byte-at bs rela-off 1) t)
+        ;; 7. .rela.text r_info (r_type) single-byte tamper
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M07_leaf_rela_r_type"
+          (xor-byte-at bs (fx+ rela-off 8) 1) t)
+        ;; 8. .rela.text r_info (r_sym) single-byte tamper (Lean-verified!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M08_leaf_rela_r_sym"
+          (xor-byte-at bs (fx+ rela-off 12) 1) t)
+        ;; 9a. .rela.text r_addend single-byte tamper (Lean-verified!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M09a_leaf_rela_r_addend"
+          (xor-byte-at bs (fx+ rela-off 16) 1) t)
+        ;; 10. .symtab st_value swap between two export-c globals (`oss_zigzag_encode` <-> `oss_zigzag_decode`)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M10_leaf_symtab_st_value_swap"
+          (swap-slices bs (fx+ (nth 6 sym-enc) 8) (fx+ (nth 6 sym-dec) 8) 8) t)
+        ;; 11. .symtab st_size single-byte tamper (Lean-verified!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M11_leaf_symtab_st_size"
+          (xor-byte-at bs (fx+ (nth 6 sym-enc) 16) 1) t)
+        ;; 12. .symtab st_info tamper (flip STB_GLOBAL <-> STB_LOCAL, Lean-verified!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M12_leaf_symtab_st_info_bind"
+          (xor-byte-at bs (fx+ (nth 6 sym-enc) 4) 16) t)
+        ;; 13. .strtab symbol name single-byte tamper (Lean-verified!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M13_leaf_strtab_sym_name"
+          (xor-byte-at bs (fx+ strt-off (nth 1 sym-enc)) 1) t)
+        ;; 14a. .data single-byte tamper in leaf.o
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M14a_leaf_data_byte"
+          (xor-byte-at bs data-off 255) t)
+        ;; 15. .note.GNU-stack sh_flags tampered to add SHF_EXECINSTR (0x4)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M15_leaf_gnu_stack_exec"
+          (or-byte-at bs (fx+ gnus-ho 8) 4) t)
+        ;; 15b. Rogue executable section header appended with incremented e_shnum
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M15b_leaf_rogue_exec_section"
+          (make-rogue-section-mutant bs) t)
+        ;; 16. STT_GNU_IFUNC (type 10) on global export symbol (kills Panel A C3 / Panel C H-1!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M16_leaf_stt_gnu_ifunc"
+          (set-byte-at bs (fx+ (nth 6 sym-enc) 4) 26) t)
+        ;; 17. STB_WEAK (bind 2) on global export symbol (kills Panel C H-1!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M17_leaf_stb_weak"
+          (set-byte-at bs (fx+ (nth 6 sym-enc) 4) 34) t)
+        ;; 18. STV_HIDDEN (st_other = 2) on global export symbol (kills Panel A L2 / Panel B M1 / Panel C H-1!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M18_leaf_st_other_hidden"
+          (set-byte-at bs (fx+ (nth 6 sym-enc) 5) 2) t)
+        ;; 19. Corrupt `.note.GNU-stack` name (effectively deleting mandatory NX note; kills Panel A H3!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M19_leaf_missing_gnu_stack"
+          (xor-byte-at bs (fx+ shst-off (rd-u32 bs gnus-ho)) 1) t)
+        ;; 22. Rename `.note.alien.leaf` to rogue `.jcr` section with SHT_PROGBITS (kills Panel C H-1!)
+        (check-tamper-mutant root td lean lp cert-leaf cert-txt "M22_leaf_rogue_jcr_sec"
+          (patch-slice (patch-slice bs (fx+ shst-off (rd-u32 bs leaf-ho)) ".jcr\0") (fx+ leaf-ho 4) (enc-u32 1)) t)
+        0))))
+
+;; Run all 8 hybrid `.o` tamper mutants -- EVERY SINGLE ONE verified by BOTH `--check-obj-cert` (rc=1) AND Lean 4.36.0!
+(def- run-hybrid-mutants ((root str) (td str) (lean str) (lp str) (bc-o str) (cert-bc str)) -> i64 (!io !fs !exec !try)
+  (let* ((bs (read-file bc-o))
+         (cert-txt (read-file (sh/path-join cert-bc "TvCert.lean")))
+         (secs (parse-elf64-sections bs))
+         (syms (parse-elf64-syms bs secs "bc.o"))
+         (s-text (must-find-sec secs ".text" "bc.o"))
+         (s-data (must-find-sec secs ".data" "bc.o"))
+         (s-ro (must-find-sec secs ".rodata" "bc.o"))
+         (s-bss (must-find-sec secs ".bss" "bc.o"))
+         (s-rdata (must-find-sec secs ".rela.data" "bc.o"))
+         (text-off (nth 3 s-text))
+         (text-sz (nth 4 s-text))
+         (data-off (nth 3 s-data))
+         (ro-ho (nth 7 s-ro))
+         (bss-ho (nth 7 s-bss))
+         (rdata-off (nth 3 s-rdata))
+         (sym-pop (must-sym-exact syms "oss_bitset_popsum" "bc.o"))
+         (sym-xfn (must-sym-prefix syms "xfn_" "bc.o"))
+         (sym-rt (let ((g (find-sym-exact syms "rt_gc_run")))
+                   (if (not (null g)) g (must-sym-prefix syms "rt_" "bc.o"))))
+         ;; Positive control: unmodified rebuilt 256-byte ByteTree MUST pass Lean 4.36.0!
+         (pos-lrc (run-lean-stdin lean lp (substitute-obj-bytetree cert-txt bs))))
+    (if (not (fx= pos-lrc 0))
+      (error (cat "bc.o ByteTree positive control failed Lean 4.36.0 (rc=" (str pos-lrc) ")"))
+      (progn
+        (print "  [OK] bc.o unmodified 256-byte-leaf ByteTree positive control accepted by Lean 4.36.0")
+        ;; 2b. Single-byte flip inside export-c global trampoline (`oss_bitset_popsum`, Lean-verified!)
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M02b_bc_export_oss_bitset_popsum"
+          (xor-byte-at bs (fx+ text-off (nth 4 sym-pop)) 255) t)
+        ;; 4. Single-byte flip inside user `xfn_*` function body
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M04_bc_user_xfn"
+          (xor-byte-at bs (fx+ text-off (nth 4 sym-xfn)) 255) t)
+        ;; 5a. Single-byte flip inside runtime routine (`rt_gc_run` / `rt_*`)
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M05a_bc_runtime_rt"
+          (xor-byte-at bs (fx+ text-off (nth 4 sym-rt)) 255) t)
+        ;; 5c. Single-byte flip at `.text` final byte of hybrid `.o` (Lean-verified!)
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M05c_bc_text_last_byte"
+          (xor-byte-at bs (fx+ text-off (fx- text-sz 1)) 255) t)
+        ;; 9b. `.rela.data` single-byte tamper in hybrid `.o`
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M09b_bc_rela_data"
+          (xor-byte-at bs rdata-off 1) t)
+        ;; 14b. `.data` single-byte tamper in hybrid `.o`
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M14b_bc_data_byte"
+          (xor-byte-at bs data-off 255) t)
+        ;; 20. Set SHF_MERGE|SHF_STRINGS (0x30) on `.rodata` (kills Panel A H1!)
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M20_bc_rodata_shf_merge"
+          (or-byte-at bs (fx+ ro-ho 8) 48) t)
+        ;; 21. Shrink `.bss` sh_size to 0 on hybrid `.o` (kills Panel A H2!)
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M21_bc_bss_shrink_zero"
+          (patch-slice bs (fx+ bss-ho 32) (enc-u64 0)) t)
+        0))))
+
+;; Run AArch64 tamper mutants (M23a `.text`, M23b `.rela.text`) + forged-manifest bundle exploit (M24)!
+(def- run-a64-and-bundle-mutants ((root str) (td str) (lean str) (lp str)
+                                  (a64-o str) (cert-a64 str) (leaf-o str) (cert-leaf str)) -> i64 (!io !fs !exec !try)
+  (let* ((bs (read-file a64-o))
+         (cert-txt (read-file (sh/path-join cert-a64 "TvCert.lean")))
+         (secs (parse-elf64-sections bs))
+         (s-text (must-find-sec secs ".text" "leaf_a64.o"))
+         (s-rela (must-find-sec secs ".rela.text" "leaf_a64.o"))
+         (pos-lrc (run-lean-stdin lean lp (substitute-obj-bytetree cert-txt bs))))
+    (if (not (fx= pos-lrc 0))
+      (error (cat "leaf_a64.o ByteTree positive control failed Lean 4.36.0 (rc=" (str pos-lrc) ")"))
+      (progn
+        (print "  [OK] leaf_a64.o unmodified 256-byte-leaf ByteTree positive control accepted by Lean 4.36.0")
+        (check-tamper-mutant root td lean lp cert-a64 cert-txt "M23a_a64_text_byte0"
+          (xor-byte-at bs (nth 3 s-text) 255) t)
+        (check-tamper-mutant root td lean lp cert-a64 cert-txt "M23b_a64_rela_text"
+          (xor-byte-at bs (fx+ (nth 3 s-rela) 16) 1) t)
+        ;; M24a: Forged cert directory refreshing BOTH file-sha256 AND text-sha256 in manifest+report (so every
+        ;; manifest digest passes!) while leaving TvCert.lean stale -> MUST reject specifically on TvCert.lean binding!
+        (let* ((alien-tv (sh/path-join root "build/alien-tv"))
+               (fdir (sh/path-join td "forged_cert_a"))
+               (_cp (must-exec "copy forged cert dir A" (list "cp" "-r" cert-leaf fdir)))
+               (lbs (read-file leaf-o))
+               (lsecs (parse-elf64-sections lbs))
+               (ls-tx (must-find-sec lsecs ".text" "leaf.o"))
+               (tx-off (nth 3 ls-tx)) (tx-sz (nth 4 ls-tx))
+               (mut-o (sh/path-join td "forged_leaf.o"))
+               (mut-bs (xor-byte-at lbs tx-off 255))
+               (_wm (write-file mut-o mut-bs))
+               (orig-fsha (cr/sha256-hex lbs)) (new-fsha (cr/sha256-hex mut-bs))
+               (orig-tsha (cr/sha256-hex (sub lbs tx-off (fx+ tx-off tx-sz))))
+               (new-tsha (cr/sha256-hex (sub mut-bs tx-off (fx+ tx-off tx-sz))))
+               (m-p (sh/path-join fdir "tv_obj_manifest.sexp"))
+               (r-p (sh/path-join fdir "tv_report.sexp"))
+               (c-p (sh/path-join fdir "TvCert.lean"))
+               (m1 (s/replace-all (s/replace-all (read-file m-p) orig-fsha new-fsha) orig-tsha new-tsha))
+               (_pm (write-file m-p m1))
+               (_pr (write-file r-p (s/replace-all (read-file r-p) orig-fsha new-fsha)))
+               ;; Also update certArtifactSha256 so M24a specifically reaches & triggers `certObjBT` check!
+               (_pc (write-file c-p (s/replace-all (read-file c-p) orig-fsha new-fsha)))
+               (rc1 (sh/exec-cmd (list alien-tv "--check-obj-cert" mut-o fdir "--integrity-only") ""))
+               (err1 (cat (at rc1 1) (at rc1 2)))
+               ;; M24b: Forged cert directory where ALL manifest hashes AND TvCert.lean certObjBT match mutated `.o`,
+               ;; so `--integrity-only` passes, while DEFAULT `--check-obj-cert` (Lean 4.36.0 proof replay!) MUST REJECT!
+               (fdir2 (sh/path-join td "forged_cert_b"))
+               (_cp2 (must-exec "copy forged cert dir B" (list "cp" "-r" fdir fdir2)))
+               (c-p2 (sh/path-join fdir2 "TvCert.lean"))
+               (_pc2 (write-file c-p2 (substitute-obj-bytetree (read-file c-p2) mut-bs)))
+               (rc2 (sh/exec-cmd (list alien-tv "--check-obj-cert" mut-o fdir2) ""))
+               (err2 (cat (at rc2 1) (at rc2 2))))
+          (cond
+            ((or (not (fx= (at rc1 0) 1)) (fx< (s/index-of err1 "certObjBT") 0))
+             (error (cat "M24a failed to trigger certObjBT rejection: rc=" (str (at rc1 0)) " out=" err1)))
+            ((or (not (fx= (at rc2 0) 1)) (fx< (s/index-of err2 "decide") 0))
+             (error (cat "M24b forged proof SURVIVED default --check-obj-cert Lean replay: rc=" (str (at rc2 0)) " out=" err2)))
+            (t (progn
+                 (print "  [KILL] M24a_forged_manifest_text_sha (--check-obj-cert --integrity-only rc=1, certObjBT mismatch)")
+                 (print "  [KILL] M24b_forged_cert_lean_replay (default --check-obj-cert rc=1, Lean 4.36.0 decide failure)")
+                 0))))))))
+
+;; Helper emitting shared exploit harness header (keeps every function <= 120 LOC for Phase 0!).
+(def- recert-exploit-prelude () -> str
+  (cat "(import tv_elf_obj_bind :as eob)\n"
+       "(import tv_elf_obj_arch :as arch)\n"
+       "(import sh :as sh)\n"
+       "(import str :as s)\n"
+       "(def- xor-at ((bs str) (off i64) (m i64)) -> str\n"
+       "  (cat (sub bs 0 off) (bytes-byte (fxxor (byte bs off) m)) (sub bs (fx+ off 1) (len bs))))\n"
+       "(def- patch-at ((bs str) (off i64) (rep str)) -> str\n"
+       "  (cat (sub bs 0 off) rep (sub bs (fx+ off (len rep)) (len bs))))\n"
+       "(def- enc-u64-le ((v i64)) -> str\n"
+       "  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))\n"
+       "                      (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))\n"
+       "                      (bytes-byte (fxand (fxshr v 32) 255)) (bytes-byte (fxand (fxshr v 40) 255))\n"
+       "                      (bytes-byte (fxand (fxshr v 48) 255)) (bytes-byte (fxand (fxshr v 56) 255)))))\n"
+       "(def- find-rodata-rel-in-span ((rels (list any)) (lo i64) (hi i64) (idx i64)) -> i64\n"
+       "  (cond ((null rels) -1)\n"
+       "        ((and (fx>= (at (car rels) 0) lo) (fx< (at (car rels) 0) hi) (equal (at (car rels) 2) \".rodata\")) idx)\n"
+       "        (t (find-rodata-rel-in-span (cdr rels) lo hi (fx+ idx 1)))))\n"
+       "(def- find-first-rt ((rels (list any)) (want-rt i64) (idx i64)) -> i64\n"
+       "  (cond ((null rels) -1) ((fx= (at (car rels) 3) want-rt) idx) (t (find-first-rt (cdr rels) want-rt (fx+ idx 1)))))\n"
+       "(def- find-bytes ((hay str) (needle str) (i i64)) -> i64\n"
+       "  (let ((nl (len needle)) (hl (len hay)))\n"
+       "    (cond ((fx> (fx+ i nl) hl) -1) ((equal (sub hay i (fx+ i nl)) needle) i) (t (find-bytes hay needle (fx+ i 1))))))\n"
+       "(def- enc-u32-le ((v i64)) -> str\n"
+       "  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))\n"
+       "                      (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))\n"
+       "(def- flm-to-m ((ps any) (m (map str str))) -> (map str str)\n"
+       "  (if (not (pairp ps)) m (flm-to-m (cdr ps) (put m (nth 0 (car ps)) (nth 1 (car ps))))))\n"
+       "(def- must-rej ((tag str) (res any) (want-sub str)) -> bool (!io)\n"
+       "  (let ((ok (and (not (eq (car res) 'ok)) (not (eq (car res) t)) (fx>= (s/index-of (cdr res) want-sub) 0))))\n"
+       "    (if ok (progn (print (cat \"  [KILL] \" tag \": \" (cdr res))) t)\n"
+       "      (progn (print-err (cat tag \" FAILED (want '\" want-sub \"'): \" (format-sexp res))) nil))))\n"))
+
+;; Body for exploits E1..E9 + Round-4 E10..E13 (split from `run-fresh-recert-exploits` to keep every fn <= 120 LOC!).
+(def- recert-exploit-body ((root str) (sx str) (sa str) (ed str)) -> str
+  (cat "(def xa-cli-main () -> i64 (!io !fs !exec !try)\n"
+       "  (let* ((root \"" root "\") (sx \"" sx "\") (sa \"" sa "\") (sd \"" ed "\")\n"
+       "         (bc-bs (read-file (cat sx \"/out.o\")))\n"
+       "         (bc-obj-s (read-file (cat sx \"/tv_x64_obj.sexp\")))\n"
+       "         (bc-obj (car (parse-lisp bc-obj-s)))\n"
+       "         (bc-mir (car (parse-lisp (read-file (cat sx \"/tv_x64_obj_mir.sexp\")))))\n"
+       "         (bc-meta (car (parse-lisp (read-file (cat sx \"/tv_meta.sexp\")))))\n"
+       "         (bc-nc-p (cat sx \"/tv_x64_ncode.s\")) (bc-us-p (cat sx \"/tv_x64_user.s\"))\n"
+       "         (bc-nc (read-file bc-nc-p)) (bc-us (read-file bc-us-p))\n"
+       "         (bc-elf (cdr (eob/parse-elf64-rel bc-bs 62)))\n"
+       "         (s-xfn12 (get (at bc-elf 10) \"xfn_12\"))\n"
+       "         (tx-off (at (get (at bc-elf 2) \".text\") 4))\n"
+       "         (e1-bs (xor-at bc-bs (fx+ tx-off (at s-xfn12 6)) 1))\n"
+       "         (e1-o (cat sd \"/e1.o\")) (_w1 (write-file e1-o e1-bs))\n"
+       "         (e1-us (s/replace-all bc-us \"xfn_12:\n  test rdi, 7\" \"xfn_12:\n  test r15, 7\"))\n"
+       "         (e1-us-p (cat sd \"/e1_user.s\")) (_w1u (write-file e1-us-p e1-us))\n"
+       "         (r1 (eob/verify-x64-elf-obj-binding root sd e1-o e1-bs bc-nc-p bc-nc e1-us-p e1-us bc-mir bc-obj bc-meta '(\"xfn_12\") \"\" nil 60))\n"
+       "         (s-rt (get (at bc-elf 10) \"rt_alloc_slow\"))\n"
+       "         (e2-bs (xor-at bc-bs (fx+ tx-off (at s-rt 6)) 255))\n"
+       "         (e2-o (cat sd \"/e2.o\")) (_w2 (write-file e2-o e2-bs))\n"
+       "         (r2 (eob/verify-x64-elf-obj-binding root sd e2-o e2-bs bc-nc-p bc-nc bc-us-p bc-us bc-mir bc-obj bc-meta '(\"xfn_12\") \"\" nil 60))\n"
+       "         (a64-bs (read-file (cat sa \"/out.o\")))\n"
+       "         (a64-obj-s (read-file (cat sa \"/tv_a64_obj.sexp\")))\n"
+       "         (a64-obj (car (parse-lisp a64-obj-s)))\n"
+       "         (a64-mir (car (parse-lisp (read-file (cat sa \"/tv_a64_mir.sexp\")))))\n"
+       "         (a64-meta (car (parse-lisp (read-file (cat sa \"/tv_meta.sexp\")))))\n"
+       "         (a64-elf (cdr (eob/parse-elf64-rel a64-bs 183)))\n"
+       "         (a64-tx-off (at (get (at a64-elf 2) \".text\") 4))\n"
+       "         (s-a1 (get (at a64-elf 10) \"xfn_1\"))\n"
+       "         (e3-bs (xor-at a64-bs (fx+ a64-tx-off (at s-a1 6)) 255))\n"
+       "         (r3 (eob/verify-a64-elf-obj-binding root e3-bs (cat sa \"/tv_a64_mir.sexp\") a64-mir a64-obj '(\"xfn_1\") \"\" 60))\n"
+       "         (sd-r (arch/parse-src-export-c-decls (cat root \"/tests/tv/oss_pure_leaf_lib.aln\")))\n"
+       "         (flm-a64 (flm-to-m (cdr (nth 3 a64-meta)) (map)))\n"
+       "         (e4a (arch/verify-exports-vs-source '((\"oss_zigzag_encode\" \"oss-zigzag-decode\" \"xfn_2\" (\"i64\") \"i64\" 0)) (cdr sd-r) flm-a64))\n"
+       "         (e4b (arch/verify-exports-vs-source '((\"oss_zigzag_encode\" \"oss-zigzag-encode\" \"xfn_1\" (\"u64\") \"i64\" 0)) (cdr sd-r) flm-a64))\n"
+       "         (a64-rt-off (at (get (at a64-elf 2) \".rela.text\") 4))\n"
+       "         (a64-rels (at a64-elf 11))\n"
+       "         (i-adr (find-first-rt a64-rels 275 0))\n"
+       "         (e5a-bs (patch-at (patch-at a64-bs (fx+ a64-rt-off (fx+ (fx* i-adr 24) 16)) (enc-u64-le 0))\n"
+       "                           (fx+ a64-rt-off (fx+ (fx* (fx+ i-adr 1) 24) 16)) (enc-u64-le 0)))\n"
+       "         (r5a (eob/verify-a64-elf-obj-binding root e5a-bs (cat sa \"/tv_a64_mir.sexp\") a64-mir a64-obj '(\"xfn_1\") \"\" 60))\n"
+       "         (i-bl (find-first-rt a64-rels 283 0))\n"
+       "         (e5b-bs (patch-at a64-bs (fx+ a64-rt-off (fx+ (fx* i-bl 24) 16)) (enc-u64-le 16)))\n"
+       "         (r5b (eob/verify-a64-elf-obj-binding root e5b-bs (cat sa \"/tv_a64_mir.sexp\") a64-mir a64-obj '(\"xfn_1\") \"\" 60))\n"
+       "         (strt-off (at (get (at bc-elf 2) \".strtab\") 4))\n"
+       "         (x12-pos (find-bytes bc-bs \"xfn_12\" strt-off))\n"
+       "         (e6-bs (patch-at bc-bs x12-pos \"xzn_12\"))\n"
+       "         (e6-o (cat sd \"/e6.o\")) (_w6 (write-file e6-o e6-bs))\n"
+       "         (e6-us (s/replace-all bc-us \"xfn_12\" \"xzn_12\"))\n"
+       "         (e6-nc (s/replace-all bc-nc \"xfn_12\" \"xzn_12\"))\n"
+       "         (e6-us-p (cat sd \"/e6_us.s\")) (_w6u (write-file e6-us-p e6-us))\n"
+       "         (e6-nc-p (cat sd \"/e6_nc.s\")) (_w6n (write-file e6-nc-p e6-nc))\n"
+       "         (r6 (eob/verify-x64-elf-obj-binding root sd e6-o e6-bs e6-nc-p e6-nc e6-us-p e6-us bc-mir bc-obj bc-meta '(\"xfn_12\") \"\" nil 60))\n"
+       "         (s-ct (get (at bc-elf 10) \"oss_codec_tier\"))\n"
+       "         (ct-off (fx+ tx-off (at s-ct 6)))\n"
+       "         (mov-pos (find-bytes bc-bs (bytes-concat (list (bytes-byte 72) (bytes-byte 137) (bytes-byte 248))) ct-off))\n"
+       "         (e7a-bs (patch-at bc-bs mov-pos (bytes-concat (list (bytes-byte 72) (bytes-byte 49) (bytes-byte 255)))))\n"
+       "         (e7a-o (cat sd \"/e7a.o\")) (_w7ao (write-file e7a-o e7a-bs))\n"
+       "         (e7a-nc (s/replace-all bc-nc \"oss_codec_tier:\n  mov r11, qword ptr [rip + rt_lib_leaf_gate]\n  mov rax, rdi\"\n"
+       "                                      \"oss_codec_tier:\n  mov r11, qword ptr [rip + rt_lib_leaf_gate]\n  xor rdi, rdi\"))\n"
+       "         (e7a-nc-p (cat sd \"/e7a_nc.s\")) (_w7a (write-file e7a-nc-p e7a-nc))\n"
+       "         (r7a (eob/verify-x64-elf-obj-binding root sd e7a-o e7a-bs e7a-nc-p e7a-nc bc-us-p bc-us bc-mir bc-obj bc-meta '(\"xfn_12\") \"\" nil 60))\n"
+       "         (e7b-obj (car (parse-lisp (s/replace-all a64-obj-s \"(ldr-x 0 31 456) (b \\\".Ltramp_epi_oss_bitset_popmix\\\")\"\n"
+       "                                                            \"(movz 0 999 0) (b \\\".Ltramp_epi_oss_bitset_popmix\\\")\")))) \n"
+       "         (s-pm (get (at a64-elf 10) \"oss_bitset_popmix\"))\n"
+       "         (ldr456 (enc-u32-le (fxor 4181721088 (fxor (fxshl (fxshr 456 3) 10) (fxshl 31 5)))))\n"
+       "         (movz999 (enc-u32-le (fxor 3531603968 (fxshl 999 5))))\n"
+       "         (pm-pos (find-bytes a64-bs ldr456 (fx+ a64-tx-off (at s-pm 6))))\n"
+       "         (e7b-bs (patch-at a64-bs pm-pos movz999))\n"
+       "         (r7b (eob/verify-a64-elf-obj-binding root e7b-bs (cat sa \"/tv_a64_mir.sexp\") a64-mir e7b-obj '(\"xfn_3\") \"\" 60))\n"
+       "         (e8-mir (car (parse-lisp (s/replace-all (read-file (cat sa \"/tv_a64_mir.sexp\")) \"(cmp-i 0 2048)\" \"(cmp-i 1 256)\"))))\n"
+       "         (e8-obj-s1 (s/replace-all a64-obj-s \"(cmp-i 0 256) (movz 16 2 0)\" \"(cmp-i 1 32) (movz 16 2 0)\"))\n"
+       "         (e8-obj (car (parse-lisp (s/replace-all e8-obj-s1 \"(cmp-i 0 2048) (movz 16 2 0)\" \"(cmp-i 1 256) (movz 16 2 0)\"))))\n"
+       "         (w-c0-256 (enc-u32-le (fxor 4043309056 (fxor (fxshl 256 10) 31))))\n"
+       "         (w-c1-32  (enc-u32-le (fxor 4043309056 (fxor (fxshl 32 10) (fxor (fxshl 1 5) 31)))))\n"
+       "         (w-c0-2048 (enc-u32-le (fxor 4043309056 (fxor (fxshl 2048 10) 31))))\n"
+       "         (w-c1-256  (enc-u32-le (fxor 4043309056 (fxor (fxshl 256 10) (fxor (fxshl 1 5) 31)))))\n"
+       "         (s-f5 (get (at a64-elf 10) \"xa_lf_fast_oss_classify_tier\"))\n"
+       "         (s-u5 (get (at a64-elf 10) \"xfn_5\"))\n"
+       "         (p-f5 (find-bytes a64-bs w-c0-256 (fx+ a64-tx-off (at s-f5 6))))\n"
+       "         (p-u5 (find-bytes a64-bs w-c0-2048 (fx+ a64-tx-off (at s-u5 6))))\n"
+       "         (e8-bs (patch-at (patch-at a64-bs p-f5 w-c1-32) p-u5 w-c1-256))\n"
+       "         (r8 (eob/verify-a64-elf-obj-binding root e8-bs (cat sa \"/tv_a64_mir.sexp\") e8-mir e8-obj '(\"xfn_5\") \"\" 60))\n"
+       "         (bc-rt-off (at (get (at bc-elf 2) \".rela.text\") 4))\n"
+       "         (s-tn (get (at bc-elf 10) \"rt_type_name\"))\n"
+       "         (tn-lo (at s-tn 6)) (tn-hi (fx+ tn-lo (at s-tn 7)))\n"
+       "         (e9-idx (find-rodata-rel-in-span (at bc-elf 11) tn-lo tn-hi 0))\n"
+       "         (e9-bs (patch-at bc-bs (fx+ bc-rt-off (fx+ (fx* e9-idx 24) 16)) (enc-u64-le 76)))\n"
+       "         (e9-o (cat sd \"/e9.o\")) (_w9 (write-file e9-o e9-bs))\n"
+       "         (r9 (eob/verify-x64-elf-obj-binding root sd e9-o e9-bs bc-nc-p bc-nc bc-us-p bc-us bc-mir bc-obj bc-meta '(\"xfn_12\") \"\" nil 60))\n"
+       "         (s-bp (get (at bc-elf 10) \"oss_bitset_popsum\"))\n"
+       "         (bp-off (fx+ tx-off (at s-bp 6)))\n"
+       "         (p15-pos (find-bytes bc-bs (bytes-concat (list (bytes-byte 65) (bytes-byte 95))) bp-off))\n"
+       "         (e10-bs (patch-at bc-bs p15-pos (bytes-concat (list (bytes-byte 49) (bytes-byte 192)))))\n"
+       "         (e10-o (cat sd \"/e10.o\")) (_w10o (write-file e10-o e10-bs))\n"
+       "         (e10-nc (s/replace-all bc-nc \".Ltramp_ep_oss_bitset_popsum:\n  add rsp, 152\n  pop r15\"\n"
+       "                                      \".Ltramp_ep_oss_bitset_popsum:\n  add rsp, 152\n  xor eax, eax\"))\n"
+       "         (e10-nc-p (cat sd \"/e10_nc.s\")) (_w10n (write-file e10-nc-p e10-nc))\n"
+       "         (r10 (eob/verify-x64-elf-obj-binding root sd e10-o e10-bs e10-nc-p e10-nc bc-us-p bc-us bc-mir bc-obj bc-meta '(\"xfn_12\") \"\" nil 60))\n"
+       "         (e11-obj (car (parse-lisp (s/replace-all a64-obj-s \"(ldp-off 29 30 31 6) (ldp-off 19 20 31 8)\"\n"
+       "                                                            \"(ldp-off 29 30 31 6) (ldp-off 19 0 31 8)\"))))\n"
+       "         (w-ldp1920 (enc-u32-le (fxor 2839543808 (fxor (fxshl 8 15) (fxor (fxshl 20 10) (fxor (fxshl 31 5) 19))))))\n"
+       "         (w-ldp190  (enc-u32-le (fxor 2839543808 (fxor (fxshl 8 15) (fxor (fxshl 0 10) (fxor (fxshl 31 5) 19))))))\n"
+       "         (p1920 (find-bytes a64-bs w-ldp1920 (fx+ a64-tx-off (at s-pm 6))))\n"
+       "         (e11-bs (patch-at a64-bs p1920 w-ldp190))\n"
+       "         (r11 (eob/verify-a64-elf-obj-binding root e11-bs (cat sa \"/tv_a64_mir.sexp\") a64-mir e11-obj '(\"xfn_3\") \"\" 60))\n"
+       "         (r12 (arch/verify-x64-tmpl-rt-tail root (at bc-elf 3) (at bc-elf 5) (at bc-elf 4)\n"
+       "                0 (len (at bc-elf 3)) (len (at bc-elf 3))\n"
+       "                (list (list \"rt_alloc_slow\" \".text\" 0 2 (at s-rt 6) (at s-rt 7))) nil nil))\n"
+       "         (e13-nc-p (cat sd \"/e13_nc.s\")) (_w13 (write-file e13-nc-p (cat \".incbin \\\"/etc/passwd\\\"\n\" bc-nc)))\n"
+       "         (r13 (eob/verify-x64-elf-obj-binding root sd (cat sx \"/out.o\") bc-bs e13-nc-p bc-nc bc-us-p bc-us bc-mir bc-obj bc-meta '(\"xfn_12\") \"\" nil 60))\n"
+       "         (r5-ok (run-r5-exploits root sx sa sd bc-elf a64-elf a64-tx-off a64-bs a64-mir a64-obj-s)))\n"
+       "    (if (and (must-rej \"E1_x64_mir_vs_trojan_user_and_obj\" r1 \"mir_xfn_12:\")\n"
+       "             (must-rej \"E2_x64_tmpl_rt_backdoor\" r2 \"template literal byte mismatch\")\n"
+       "             (must-rej \"E3_a64_mir_vs_text_trojan\" r3 \"AArch64 word mismatch\")\n"
+       "             (must-rej \"E4a_source_export_c_fn_swap\" e4a \"bound to wrong AIR fn\")\n"
+       "             (must-rej \"E4b_source_export_c_param_ty\" e4b \"parameter types disagree\")\n"
+       "             (must-rej \"E5a_a64_adrp_retarget\" r5a \"word/reloc target mismatch\")\n"
+       "             (must-rej \"E5b_a64_bl_nonzero_addend\" r5b \"reloc target/section/addend mismatch\")\n"
+       "             (must-rej \"E6_x64_missing_hybrid_mir_sym\" r6 \"required verified MIR function missing from .symtab: xfn_12\")\n"
+       "             (must-rej \"E7a_x64_wrapper_arg_clobber\" r7a \"clobbers argument register rdi\")\n"
+       "             (must-rej \"E7b_a64_wrapper_ret_clobber\" r7b \"clobbers return register x0\")\n"
+       "             (must-rej \"E8_a64_raw61_const_scale\" r8 \"AArch64 leaf fast clone mismatch\")\n"
+       "             (must-rej \"E9_x64_tmpl_xstr_retarget\" r9 \"template reloc mismatch\")\n"
+       "             (must-rej \"E10_x64_epilogue_rax_clobber\" r10 \"clobbers return register rax\")\n"
+       "             (must-rej \"E11_a64_epilogue_ldp_x0_clobber\" r11 \"clobbers return register x0\")\n"
+       "             (must-rej \"E12_x64_rt_base_layout_bypass\" r12 \"placed below rt-base\")\n"
+       "             (must-rej \"E13_gas_incbin_injection\" r13 \"unsafe GAS input\")\n"
+       "             r5-ok)\n"
+       "      0 1)))\n"))
+
+;; Round-5 targeted exploit suite (`E13a..E13c`, `E14a..E14g`, `E15a..E15d`, `E16`):
+;; verifies GAS comment/label smuggling, x86-64/AArch64 trampoline CFG dataflow invalidation,
+;; AArch64 `ldp-post` base writeback `rn=x0`, and `[0, ncode-sz)` override boundary!
+(def- recert-exploit-r5-fn () -> str
+  (cat "(def- run-r5-exploits ((root str) (sx str) (sa str) (sd str) (bc-elf any) (a64-elf any)\n"
+       "                       (a64-tx-off i64) (a64-bs str) (a64-mir any) (a64-obj-s str)) -> bool (!io !fs !exec !try)\n"
+       "  (let* (;; E13a..c: GAS comment-smuggling & label-uppercase directive exploits\n"
+       "         (r13a (arch/validate-gas-safe-text \"/* # */ .incbin \\\"/etc/hostname\\\"\\n\"))\n"
+       "         (r13b (arch/validate-gas-safe-text \"foo: .INCBIN \\\"/etc/hostname\\\"\\n\"))\n"
+       "         (r13c (arch/validate-gas-safe-text \"  .text /* # */ ; xor eax, eax\\n\"))\n"
+       "         ;; E14a..g: x86-64 trampoline CFG dataflow bypasses (each includes valid `test rax,rax; je .Lf`)\n"
+       "         (am1 (put (map) \"rdi\" t))\n"
+       "         (mk-c (lambda (ins) (put (put (map) \"w\" (cons ins \"\")) \".Lf\" (cons '(\"xor eax,eax\" \"add rsp,16\" \"ret\") \"\"))))\n"
+       "         (r14a (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,16\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"lea r10,[rsp+8]\" \"mov rdi,QWORD PTR [r10]\" \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,16\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i64\") \"i64\" 0 nil nil \"e14a\"))\n"
+       "         (r14b (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,16\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov QWORD PTR [rsp],0\" \"mov rdi,QWORD PTR [r10]\" \"call xfn_1\" \"sar rax,3\" \"add rsp,16\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i64\") \"i64\" 0 nil nil \"e14b\"))\n"
+       "         (r14c (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,16\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"shl rdi,3\" \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,16\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"i64\" 0 nil nil \"e14c\"))\n"
+       "         (r14d (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,16\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,16\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"cstr\") \"i64\" 0 nil nil \"e14d\"))\n"
+       "         (r14e (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,16\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"shl rdi,3\" \"jmp xfn_1\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"i64\" 0 nil nil \"e14e\"))\n"
+       "         (r14f (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,16\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\"\n"
+       "                 \"mov QWORD PTR [rsp],rax\" \"call __xa_x64_tramp_sysv_exit\" \"add rsp,8\" \"mov rax,QWORD PTR [rsp]\" \"add rsp,8\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"i64\" 0 nil nil \"e14f\"))\n"
+       "         (r14g (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,16\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"mov rax,rdi\" \"call rt_ffi_i64_to_val\"\n"
+       "                 \"mov rax,0\" \"mov rdi,rax\" \"call xfn_1\" \"sar rax,3\" \"add rsp,16\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i64\") \"i64\" 0 nil nil \"e14g\"))\n"
+       "         ;; E15a..d: AArch64 trampoline CFG dataflow & `ldp-post` base writeback `rn = x0` exploits\n"
+       "         (s-pm (get (at a64-elf 10) \"oss_bitset_popmix\"))\n"
+       "         (e15c-obj (car (parse-lisp (s/replace-all a64-obj-s \"(ldp-off 29 30 31 6) (ldp-off 19 20 31 8)\"\n"
+       "                                                             \"(ldp-off 29 30 31 6) (ldp-post 19 20 0 2)\"))))\n"
+       "         (w-old (enc-u32-le (fxor 2839543808 (fxor (fxshl 8 15) (fxor (fxshl 20 10) (fxor (fxshl 31 5) 19))))))\n"
+       "         (w-new (enc-u32-le (fxor 2831155200 (fxor (fxshl 2 15) (fxor (fxshl 20 10) (fxor (fxshl 0 5) 19))))))\n"
+       "         (p-old (find-bytes a64-bs w-old (fx+ a64-tx-off (at s-pm 6))))\n"
+       "         (e15c-bs (patch-at a64-bs p-old w-new))\n"
+       "         (r15c (eob/verify-a64-elf-obj-binding root e15c-bs (cat sa \"/tv_a64_mir.sexp\") a64-mir e15c-obj '(\"xfn_3\") \"\" 60))\n"
+       "         ;; E15a: raw reload over ready x0; E15b: bl clobbering ready x1; E15d: sp shift before rslot reload\n"
+       "         (e15a-obj (car (parse-lisp (s/replace-all a64-obj-s \"(ldur-x 0 29 -16) (ldur-x 1 29 -24) (bl \\\"xfn_3\\\")\"\n"
+       "                                                             \"(ldur-x 0 29 -16) (ldur-x 0 31 208) (bl \\\"xfn_3\\\")\")))) \n"
+       "         (w-ld1 (enc-u32-le (fxor 4164943872 (fxor (fxshl (fxand -24 511) 12) (fxor (fxshl 29 5) 1)))))\n"
+       "         (w-ld0 (enc-u32-le (fxor 4164943872 (fxor (fxshl 208 12) (fxor (fxshl 31 5) 0)))))\n"
+       "         (p-ld1 (find-bytes a64-bs w-ld1 (fx+ a64-tx-off (at s-pm 6))))\n"
+       "         (r15a (eob/verify-a64-elf-obj-binding root (patch-at a64-bs p-ld1 w-ld0) (cat sa \"/tv_a64_mir.sexp\") a64-mir e15a-obj '(\"xfn_3\") \"\" 60))\n"
+       "         (e15b-obj (car (parse-lisp (s/replace-all a64-obj-s \"(ldur-x 0 31 208) (bl \\\"rt_ffi_i64_to_val\\\") (stur-x 0 29 -16) (ldur-x 0 31 216) (bl \\\"rt_ffi_i64_to_val\\\") (stur-x 0 29 -24) (ldur-x 0 29 -16) (ldur-x 1 29 -24) (bl \\\"xfn_3\\\")\"\n"
+       "                                                             \"(ldur-x 0 31 216) (bl \\\"rt_ffi_i64_to_val\\\") (stur-x 0 29 -24) (ldur-x 1 29 -24) (ldur-x 0 31 208) (bl \\\"rt_ffi_i64_to_val\\\") (stur-x 0 29 -16) (ldur-x 0 29 -16) (bl \\\"xfn_3\\\")\")))) \n"
+       "         (w-s1 (enc-u32-le (fxor 4164943872 (fxor (fxshl 208 12) (fxor (fxshl 31 5) 0)))))\n"
+       "         (w-s2 (enc-u32-le (fxor 4164943872 (fxor (fxshl 216 12) (fxor (fxshl 31 5) 0)))))\n"
+       "         (w-st16 (enc-u32-le (fxor 4160749568 (fxor (fxshl (fxand -16 511) 12) (fxor (fxshl 29 5) 0)))))\n"
+       "         (w-st24 (enc-u32-le (fxor 4160749568 (fxor (fxshl (fxand -24 511) 12) (fxor (fxshl 29 5) 0)))))\n"
+       "         (w-ld0f (enc-u32-le (fxor 4164943872 (fxor (fxshl (fxand -16 511) 12) (fxor (fxshl 29 5) 0)))))\n"
+       "         (p-seq (find-bytes a64-bs w-s1 (fx+ a64-tx-off (at s-pm 6))))\n"
+       "         (rt-i64-va (at (get (at a64-elf 10) \"rt_ffi_i64_to_val\") 6))\n"
+       "         (w-bl1 (sub a64-bs (fx+ p-seq 4) (fx+ p-seq 8)))\n"
+       "         (w-bl2 (enc-u32-le (fxor 2483027968 (fxand (fxshr (fx- rt-i64-va (fx+ (fx- p-seq a64-tx-off) 20)) 2) 67108863))))\n"
+       "         (e15b-bs (patch-at a64-bs p-seq (bytes-concat (list w-s2 w-bl1 w-st24 w-ld1 w-s1 w-bl2 w-st16 w-ld0f))))\n"
+       "         (r15b (eob/verify-a64-elf-obj-binding root e15b-bs (cat sa \"/tv_a64_mir.sexp\") a64-mir e15b-obj '(\"xfn_3\") \"\" 60))\n"
+       "         (e15d-obj (car (parse-lisp (s/replace-all a64-obj-s \"(str-x 0 31 456) (add-i 9 31 336) (bl \\\"__xa_a64_tramp_exit\\\") (ldr-x 0 31 456)\"\n"
+       "                                                             \"(str-x 0 31 456) (add-i 9 31 336) (bl \\\"__xa_a64_tramp_exit\\\") (add-i 31 31 16)\"))))\n"
+       "         (w-r456 (enc-u32-le (fxor 4181721088 (fxor (fxshl (fxshr 456 3) 10) (fxshl 31 5)))))\n"
+       "         (w-a16  (enc-u32-le (fxor 2432696320 (fxor (fxshl 16 10) (fxor (fxshl 31 5) 31)))))\n"
+       "         (p-r456 (find-bytes a64-bs w-r456 (fx+ a64-tx-off (at s-pm 6))))\n"
+       "         (r15d (eob/verify-a64-elf-obj-binding root (patch-at a64-bs p-r456 w-a16) (cat sa \"/tv_a64_mir.sexp\") a64-mir e15d-obj '(\"xfn_3\") \"\" 60))\n"
+       "         ;; E16: `--lib` ncode override symbol `rt_str_cache_ensure` illegally placed inside user slice `[ncode-sz, rt-base)`!\n"
+       "         (r16 (arch/verify-x64-tmpl-rt-tail root (at bc-elf 3) (at bc-elf 5) (at bc-elf 4)\n"
+       "                100 2000 (len (at bc-elf 3))\n"
+       "                (list (list \"rt_str_cache_ensure\" \".text\" 0 2 500 415)) nil nil)))\n"
+       "    (and (must-rej \"E13a_gas_block_comment_incbin\" r13a \"disallowed/unsafe GAS\")\n"
+       "         (must-rej \"E13b_gas_label_upper_incbin\" r13b \"disallowed/unsafe GAS\")\n"
+       "         (must-rej \"E13c_gas_text_comment_smuggle\" r13c \"disallowed/unsafe GAS\")\n"
+       "         (must-rej \"E14a_x64_r10_rebase\" r14a \"forbidden or arg/slot-clobbering\")\n"
+       "         (must-rej \"E14b_x64_spill_slot_overwrite\" r14b \"forbidden memory store\")\n"
+       "         (must-rej \"E14c_x64_double_shl\" r14c \"forbidden or arg/slot-clobbering\")\n"
+       "         (must-rej \"E14d_x64_cstr_via_shl\" r14d \"forbidden or arg/slot-clobbering\")\n"
+       "         (must-rej \"E14e_x64_nonleaf_tail_jmp\" r14e \"invalid tail-jmp\")\n"
+       "         (must-rej \"E14f_x64_rsp_shift_before_reload\" r14f \"clobbers return register rax or slot/sp\")\n"
+       "         (must-rej \"E14g_x64_rax_s_clobber\" r14g \"without marshaling all args\")\n"
+       "         (must-rej \"E15a_a64_raw_reload_over_ready\" r15a \"without marshaling all\")\n"
+       "         (must-rej \"E15b_a64_bl_clobbers_ready_x1\" r15b \"without marshaling all\")\n"
+       "         (must-rej \"E15c_a64_ldp_post_base_x0_writeback\" r15c \"clobbers return register x0\")\n"
+       "         (must-rej \"E15d_a64_sp_shift_before_reload\" r15d \"clobbers return register x0 or shifts sp\")\n"
+       "         (must-rej \"E16_x64_override_in_user_slice\" r16 \"placed below rt-base\")\n"
+       "         (run-r6-exploits root bc-elf))))\n\n"))
+
+;; Round-6 closing exploit suite (`E13d..E13f`, `E14h..E14n`, `E17`):
+;; proves `.text` `.byte`/section-switch/`.p2align` fill rejection, Panel A P1-P4 (`rdi` FFI decoupling,
+;; inverted `jne` / unchecked `rt_lib_enter`, signed `u64` range check), Panel C H-1 (`[rax]` alias store,
+;; Phase-4 stale `r10`), Panel B C3 (bool `cmp` flag clobber + `ret 16`), and Panel B H1 / Panel C M-1
+;; (leaf-entry `gate-r`/`bias-r` overwrite)!
+(def- recert-exploit-r6-fn () -> str
+  (cat "(def- run-r6-exploits ((root str) (bc-elf any)) -> bool (!io !fs !try)\n"
+       "  (let* (;; E13d..f: GAS `.byte` in `.text`, section-switch back to `.text`, and `.p2align 4, 0xc3` fill injection\n"
+       "         (r13d (arch/validate-gas-safe-text \".text\\nfoo:\\n  .byte 0x0f, 0x05\\n  ret\\n\"))\n"
+       "         (r13e (arch/validate-gas-safe-text \".text\\nfoo:\\n  .data\\n  .quad 0\\n  .text\\n  ret\\n\"))\n"
+       "         (r13f (arch/validate-gas-safe-text \".text\\nfoo:\\n  .p2align 4, 0xc3\\n  ret\\n\"))\n"
+       "         (am1 (put (map) \"rdi\" t))\n"
+       "         (am2 (put (put (map) \"rdi\" t) \"rsi\" t))\n"
+       "         (mk-c (lambda (ins) (put (put (map) \"w\" (cons ins \"\")) \".Lf\" (cons '(\"xor eax,eax\" \"add rsp,24\" \"ret\") \"\"))))\n"
+       "         ;; E14h (Panel A P1 + Panel C H-1.1): `mov rdi,0x1337; call rt_ffi_cstr_to_val` (rdi decoupled from arg!)\n"
+       "         (r14h (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"mov QWORD PTR [rsp+8],rsi\"\n"
+       "                 \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\" \"mov r10,rsp\" \"mov rsi,QWORD PTR [r10+8]\" \"mov rax,rsi\"\n"
+       "                 \"mov rdi,0x1337\" \"call rt_ffi_cstr_to_val\" \"mov rsi,rax\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\"\n"
+       "                 \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\" \"rsi\") am2 '(\"i32\" \"cstr\") \"i64\" 0 nil nil \"e14h\"))\n"
+       "         ;; E14i (Panel C H-1.2): `lea rax,[rsp]; mov QWORD PTR [rax],42` aliasing `[rsp]` spill slot!\n"
+       "         (r14i (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"lea rax,[rsp]\" \"mov QWORD PTR [rax],42\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\"\n"
+       "                 \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"i64\" 0 nil nil \"e14i\"))\n"
+       "         ;; E14j (Panel C H-1.3): Phase-4 `mov rsp,r10` after `call` clobbered `r10`!\n"
+       "         (c14j (put (put (map) \"w\" (cons '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"lea rsi,[rip+.Lc]\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"shl rdi,3\"\n"
+       "                 \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\") \"\"))\n"
+       "                 \".Lf\" (cons '(\"xor eax,eax\" \"add rsp,24\" \"ret\") \"\")))\n"
+       "         (r14j (arch/verify-x64-tramp-cfg \"w\" (put c14j \".Lc\" (cons '(\"call __xa_x64_tramp_sysv_catch_f\" \"xor eax,eax\" \"mov rsp,r10\" \"add rsp,24\" \"ret\") \"\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"i64\" 0 nil nil \"e14j\"))\n"
+       "         ;; E14k (Panel A P2): inverted `jne .Lf` after `rt_lib_enter`!\n"
+       "         (r14k (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"jne .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"i64\" 0 nil nil \"e14k\"))\n"
+       "         ;; E14l (Panel A P3): completely missing `test rax,rax; je` check after `rt_lib_enter`!\n"
+       "         (r14l (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"i64\" 0 nil nil \"e14l\"))\n"
+       "         ;; E14m (Panel A P4): `u64` arg passing signed 61-bit range check instead of unsigned 60-bit check!\n"
+       "         (c14m (put (put (put (map) \"w\" (cons '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"mov r11,rdi\" \"shl r11,3\" \"sar r11,3\" \"cmp rdi,r11\" \"jne .Lo\"\n"
+       "                 \"shl rdi,3\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\") \"\"))\n"
+       "                 \".Lf\" (cons '(\"xor eax,eax\" \"add rsp,24\" \"ret\") \"\"))\n"
+       "                 \".Lo\" (cons '(\"call rt_ffi_u64_to_val\" \"mov rdi,rax\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\") \"\")))\n"
+       "         (r14m (arch/verify-x64-tramp-cfg \"w\" c14m \"xfn_1\" '(\"rdi\") am1 '(\"u64\") \"i64\" 0 nil nil \"e14m\"))\n"
+       "         ;; E14n (Panel B C3): Phase-2 bool `cmp` flag clobber between `cmp rax,7` and `setne al`!\n"
+       "         (r14n (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"shl rdi,3\" \"call xfn_1\"\n"
+       "                 \"cmp rax,7\" \"test r11,r11\" \"setne al\" \"movzx eax,al\" \"add rsp,24\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i32\") \"bool\" 0 nil nil \"e14n\"))\n"
+       "         ;; E14o & E14p (Panel A final H-1): 32-bit `mov edi,edi` / `movsxd rdi,edi` truncating 64-bit arg before FFI!\n"
+       "         (r14o (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"mov edi,edi\" \"call rt_ffi_u64_to_val\"\n"
+       "                 \"mov rdi,rax\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"u64\") \"i64\" 0 nil nil \"e14o\"))\n"
+       "         (r14p (arch/verify-x64-tramp-cfg \"w\" (mk-c '(\"sub rsp,24\" \"mov QWORD PTR [rsp],rdi\" \"call rt_lib_enter\" \"test rax,rax\" \"je .Lf\"\n"
+       "                 \"mov r10,rsp\" \"mov rdi,QWORD PTR [r10]\" \"movsxd rdi,edi\" \"call rt_ffi_i64_to_val\"\n"
+       "                 \"mov rdi,rax\" \"call xfn_1\" \"sar rax,3\" \"add rsp,24\" \"ret\"))\n"
+       "                 \"xfn_1\" '(\"rdi\") am1 '(\"i64\") \"i64\" 0 nil nil \"e14p\"))\n"
+       "         ;; E17 (Panel B H2): zero-sized override symbol sitting at `ncode-sz`!\n"
+       "         (r17 (arch/verify-x64-tmpl-rt-tail root (at bc-elf 3) (at bc-elf 5) (at bc-elf 4)\n"
+       "                500 2000 (len (at bc-elf 3))\n"
+       "                (list (list \"rt_str_cache_ensure\" \".text\" 0 2 500 0)) nil nil)))\n"
+       "    (and (must-rej \"E13d_gas_dot_byte_in_text\" r13d \"disallowed/unsafe GAS\")\n"
+       "         (must-rej \"E13e_gas_section_switch_smuggle\" r13e \"disallowed/unsafe GAS\")\n"
+       "         (must-rej \"E13f_gas_p2align_fill_ret\" r13f \"disallowed/unsafe GAS\")\n"
+       "         (must-rej \"E14h_x64_ffi_rdi_mismatch\" r14h \"unauthorized x86-64 phase-1 call\")\n"
+       "         (must-rej \"E14i_x64_rax_alias_spill_store\" r14i \"forbidden memory store\")\n"
+       "         (must-rej \"E14j_x64_p4_stale_r10\" r14j \"clobbers :on-error return register\")\n"
+       "         (must-rej \"E14k_x64_enter_inverted_jne\" r14k \"wrong enter-check branch polarity\")\n"
+       "         (must-rej \"E14l_x64_enter_unchecked\" r14l \"omits mandatory enter check\")\n"
+       "         (must-rej \"E14m_x64_u64_signed_range_check\" r14m \"forbidden or arg/slot-clobbering\")\n"
+       "         (must-rej \"E14n_x64_bool_flag_clobber\" r14n \"clobbers return register rax or slot/sp\")\n"
+       "         (must-rej \"E14o_x64_ffi_rdi_trunc32\" r14o \"unauthorized x86-64 phase-1 call\")\n"
+       "         (must-rej \"E14p_x64_ffi_rdi_sext32\" r14p \"unauthorized x86-64 phase-1 call\")\n"
+       "         (must-rej \"E17_x64_zero_sz_override_at_ncode_end\" r17 \"placed below rt-base\"))))\n\n"))
+
+;; Run 42 LIVE fresh re-certification exploits (`E1`..`E17`) with reason-specific rejection assertions!
+(def- run-fresh-recert-exploits ((root str) (td str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-d (sh/path-join root "lib"))
+         (ed (sh/path-join td "recert_exploits"))
+         (sx (sh/path-join ed "snap_bc"))
+         (sa (sh/path-join ed "snap_a64"))
+         (_mk (must-exec "mkdir exploit dirs" (list "mkdir" "-p" sx sa)))
+         (_c1 (must-exec "dump bc snapshots"
+                (list alien "--verify-ir" "--verify-ir-tv-dir" sx "--lib" "-O2" "--caps" "none"
+                      "--file" (sh/path-join root "tests/tv/oss_bitset_codec_lib.aln")
+                      "--out-obj" (sh/path-join sx "out.o"))))
+         (_c2 (must-exec "dump a64 snapshots"
+                (list alien "--verify-ir" "--verify-ir-tv-dir" sa "--lib" "-O2" "--caps" "none"
+                      "--target" "aarch64-linux"
+                      "--file" (sh/path-join root "tests/tv/oss_pure_leaf_lib.aln")
+                      "--out-obj" (sh/path-join sa "out.o"))))
+         (_cp1 (must-exec "cp tv modules"
+                 (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln")
+                       (sh/path-join root "tools/tv/tv_elf_obj_arch.aln")
+                       (sh/path-join root "tools/tv/tv_native_bind.aln") ed)))
+         (drv (sh/path-join ed "run_exploits.aln"))
+         (_wd (write-file drv (cat (recert-exploit-prelude) (recert-exploit-r6-fn) (recert-exploit-r5-fn) (recert-exploit-body root sx sa ed))))
+         (rr (sh/exec-cmd (list alien-run "--lib-dir" lib-d drv) "")))
+    (if (not (fx= (at rr 0) 0))
+      (error (cat "fresh re-certification exploits failed:\n" (at rr 2) (at rr 1)))
+      (progn (print (s/trim (at rr 1))) 0))))
+
+;; Assert a CLI negative test exits with code 2 and creates zero artifact at `no-out`.
+(def- expect-cli-reject ((label str) (argv (list str)) (no-out str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (cond
+      ((not (fx= rc 2))
+       (error (cat "CLI negative failed [" label "]: expected exit 2, got " (str rc) "\n" (at r 2) (at r 1))))
+      ((and (not (equal no-out "")) (sh/file-p no-out))
+       (error (cat "CLI negative leaked output artifact [" label "]: " no-out)))
+      (t (progn (print (cat "  [OK] CLI reject (exit 2, no output): " label)) 0)))))
+
+;; Run all 8 fail-closed CLI allowlist negative tests (incl. leading-digit `--lib-prefix` and trailing `--check-obj-cert` args!).
+(def- run-cli-negatives ((root str) (td str) (lean str) (leaf-o str) (cert-leaf str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (alien-tv (sh/path-join root "build/alien-tv"))
+         (leaf-src (sh/path-join root "tests/tv/oss_pure_leaf_lib.aln"))
+         (no-out (sh/path-join td "cli_must_not_exist.o"))
+         (sym-tgt (sh/path-join td "symlink_target.o"))
+         (sym-out (sh/path-join td "symlink_out.o"))
+         (_ln (must-exec "create symlink fixture" (list "ln" "-s" sym-tgt sym-out))))
+    (expect-cli-reject "--verify-compile --lib --out-elf"
+      (list alien "--verify-compile" "--tv-lean" lean "--lib" "--out-elf" no-out "--file" leaf-src) no-out)
+    (expect-cli-reject "--verify-compile --out-obj on x86-64-linux without --lib"
+      (list alien "--verify-compile" "--tv-lean" lean "--target" "x86-64-linux" "--out-obj" no-out "--file" leaf-src) no-out)
+    (expect-cli-reject "--verify-compile --lib --out-obj --lib-shared-rt"
+      (list alien "--verify-compile" "--tv-lean" lean "--lib" "--out-obj" no-out "--lib-shared-rt" "--file" leaf-src) no-out)
+    (expect-cli-reject "--verify-compile --lib --out-obj --caps fs"
+      (list alien "--verify-compile" "--tv-lean" lean "--lib" "--out-obj" no-out "--caps" "fs" "--file" leaf-src) no-out)
+    (expect-cli-reject "--verify-compile --lib --out-obj --lib-prefix bad-pfx!"
+      (list alien "--verify-compile" "--tv-lean" lean "--lib" "--out-obj" no-out "--lib-prefix" "bad-pfx!" "--file" leaf-src) no-out)
+    (expect-cli-reject "--verify-compile --lib --out-obj --lib-prefix 9leading_digit"
+      (list alien "--verify-compile" "--tv-lean" lean "--lib" "--out-obj" no-out "--lib-prefix" "9leading_digit" "--file" leaf-src) no-out)
+    (expect-cli-reject "--verify-compile --lib --out-obj <symlink>"
+      (list alien "--verify-compile" "--tv-lean" lean "--lib" "--out-obj" sym-out "--file" leaf-src) sym-tgt)
+    (expect-cli-reject "--check-obj-cert trailing extra argument"
+      (list alien-tv "--check-obj-cert" leaf-o cert-leaf "--extra-junk") "")
+    0))
+
+;; Run baseline certifications (x64 leaf, x64 hybrid, a64 leaf), 3 positive controls (incl. default Lean replay!),
+;; 30 binary tamper mutants + 2 forged-cert bundle mutants (M24a/M24b), 31 live fresh re-cert exploits, and 8 CLI negatives.
+(def- run-all-tamper-tests ((root str) (td str) (lean str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (alien-tv (sh/path-join root "build/alien-tv"))
+         (leaf-src (sh/path-join root "tests/tv/oss_pure_leaf_lib.aln"))
+         (bc-src (sh/path-join root "tests/tv/oss_bitset_codec_lib.aln"))
+         (leaf-o (sh/path-join td "leaf.o"))
+         (bc-o (sh/path-join td "bc.o"))
+         (a64-o (sh/path-join td "leaf_a64.o"))
+         (cert-leaf (sh/path-join td "cert_leaf"))
+         (cert-bc (sh/path-join td "cert_bc"))
+         (cert-a64 (sh/path-join td "cert_a64"))
+         (_c1 (must-exec "certify leaf.o"
+                (list alien "--verify-compile" "--tv-lean" lean "--lib" "-O2" "--caps" "none"
+                      "--file" leaf-src "--out-obj" leaf-o "--tv-emit-cert" cert-leaf)))
+         (_c2 (must-exec "certify bc.o"
+                (list alien "--verify-compile" "--tv-lean" lean "--lib" "-O2" "--caps" "none"
+                      "--verify-compile-fn" "oss_codec_tier"
+                      "--file" bc-src "--out-obj" bc-o "--tv-emit-cert" cert-bc)))
+         (_c3 (must-exec "certify leaf_a64.o"
+                (list alien "--verify-compile" "--tv-lean" lean "--target" "aarch64-linux" "--lib" "-O2" "--caps" "none"
+                      "--file" leaf-src "--out-obj" a64-o "--tv-emit-cert" cert-a64)))
+         (_p1 (must-exec "positive --check-obj-cert leaf.o (Lean replay)" (list alien-tv "--check-obj-cert" leaf-o cert-leaf)))
+         (_p2 (must-exec "positive --check-obj-cert bc.o (Lean replay)" (list alien-tv "--check-obj-cert" bc-o cert-bc)))
+         (_p3 (must-exec "positive --check-obj-cert leaf_a64.o (Lean replay)" (list alien-tv "--check-obj-cert" a64-o cert-a64)))
+         (lp (find-tv-olean-path root)))
+    (run-leaf-mutants root td lean lp leaf-o cert-leaf)
+    (run-hybrid-mutants root td lean lp bc-o cert-bc)
+    (run-a64-and-bundle-mutants root td lean lp a64-o cert-a64 leaf-o cert-leaf)
+    (run-fresh-recert-exploits root td)
+    (run-cli-negatives root td lean leaf-o cert-leaf)
+    (print "[PASS] tv_lib_obj_tamper_test: 30/30 Lean decide-false binary mutants + 2/2 forged cert mutants (M24a/M24b) + 44/44 fresh re-cert exploits + 8/8 CLI rejections verified!")
+    0))
+
+;; CLI entrypoint creating a unique temp dir and cleaning up unconditionally.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (detect-root))
+         (lean (must-find-lean))
+         (rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_tv_lib_tamper_XXXXXX") ""))
+         (td (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (equal td ""))
+      (progn (print-err "ERROR: failed to create temp directory") 1)
+      (let ((res (xa-try (lambda () (run-all-tamper-tests root td lean)))))
+        (sh/rm-rf td)
+        (if (eq (at res 0) 'ok)
+          (at res 1)
+          (progn (print-err (cat "ERROR: " (str (at res 1)))) 1))))))

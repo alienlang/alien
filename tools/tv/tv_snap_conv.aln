@@ -6,11 +6,13 @@
 (module tv_snap_conv
   (import str :as s)
   (import crypto :as cr)
+  (import tv_elf_obj_bind :as eob)
   (export bytes-to-bytetree-lean
           check-direct-only-air
           check-wasm-scope-meta
           parse-air-mod
           emit-native-lean-cert
+          emit-elf-obj-lean-cert
           emit-wasm-lean-cert
           validate-witness-sexp)
 
@@ -424,7 +426,7 @@
                  (op (if (pairp rhs) (sym-name (car rhs)) ""))
                  (did nid)
                  (vm1 (put vm dnm did))
-                 (vty1 (put vty-m dnm dty)))
+                 (vty1 (if (and (has vty-m dnm) (equal (get vty-m dnm) "fix")) vty-m (put vty-m dnm dty))))
             (cond
               ((or (equal op "h.const") (equal op "l.const") (equal op "const"))
                (let* ((arg (if (pairp (cdr rhs)) (nth 1 rhs) nil)) (lit (parse-int-lit arg)))
@@ -495,9 +497,10 @@
                    (list (cons nil t-str) vm nid slen-m (cat "unsupported l.zext source type: " sty " on " snm) vty-m)
                    (conv-air-insts (cdr items) vm1 bm saddr slen-m cval-m vty1 (fx+ nid 1)
                      (cons (cat "{ dst := " (str did) ", op := .un " uop " " (str av) " }") acc) t-str))))
-              ((or (equal op "l.neg") (equal op "l.not"))
+              ((or (equal op "l.neg") (equal op "l.not") (equal op "l.clz") (equal op "l.ctz") (equal op "l.popcnt"))
                (let ((av (var-id-of vm (sym-name (nth 1 rhs))))
-                     (uop (if (equal op "l.neg") ".neg" ".bitNot")))
+                     (uop (cond ((equal op "l.neg") ".neg") ((equal op "l.not") ".bitNot")
+                                ((equal op "l.clz") ".clz") ((equal op "l.ctz") ".ctz") (t ".popcnt"))))
                  (conv-air-insts (cdr items) vm1 bm saddr slen-m cval-m vty1 (fx+ nid 1)
                    (cons (cat "{ dst := " (str did) ", op := .un " uop " " (str av) " }") acc) t-str)))
               ((equal op "l.load")
@@ -525,9 +528,27 @@
                      (cons (cat "{ dst := " (str did) ", op := .store " (str bv) " " (fmt-i64-lean (cdr ol)) " " (str vv) " " (str w) " }") acc) t-str))))
               ((or (equal op "call") (equal op "call.rt"))
                (let* ((tgt (nth 1 rhs)) (cname (if (and (pairp tgt) (eq (car tgt) 'sym)) (sym-name (nth 1 tgt)) (sym-name tgt)))
-                      (vs (collect-var-ids (cdr (cdr rhs)) vm nil)) (ctor (if (equal op "call") ".call " ".callRt ")))
-                 (conv-air-insts (cdr items) vm1 bm saddr slen-m cval-m vty1 (fx+ nid 1)
-                   (cons (cat "{ dst := " (str did) ", op := " ctor (lean-str cname) " " (fmt-nat-list vs nil) " }") acc) t-str)))
+                      (raw-args (cdr (cdr rhs)))
+                      (vs (collect-var-ids raw-args vm nil)) (ctor (if (equal op "call") ".call " ".callRt ")))
+                 (if (and (equal op "call.rt") (fx= (length vs) 1)
+                          (or (equal cname "rt_b_i64_popcnt") (equal cname "rt_b_i64_clz") (equal cname "rt_b_i64_ctz")))
+                   (let* ((a0-nm (if (and (pairp raw-args) (symbolp (car raw-args))) (sym-name (car raw-args)) ""))
+                          (is-fix (and (has vty-m a0-nm) (equal (get vty-m a0-nm) "fix"))))
+                     (if (not is-fix)
+                       (list (cons nil t-str) vm nid slen-m
+                         (cat "unsupported untyped " cname " call (argument not proven fixnum; potential BigInt): " a0-nm) vty-m)
+                       (let* ((a0 (car vs))
+                              (uop (cond ((equal cname "rt_b_i64_popcnt") ".popcnt")
+                                         ((equal cname "rt_b_i64_clz") ".clz") (t ".ctz")))
+                              (ck nid) (c3 (fx+ nid 1)) (uv (fx+ nid 2)) (rv (fx+ nid 3)) (res (fx+ nid 4))
+                              (acc1 (cons (cat "{ dst := " (str res) ", op := .bin .shl " (str rv) " " (str c3) " }")
+                                      (cons (cat "{ dst := " (str rv) ", op := .un " uop " " (str uv) " }")
+                                        (cons (cat "{ dst := " (str uv) ", op := .bin .shrS " (str ck) " " (str c3) " }")
+                                          (cons (cat "{ dst := " (str c3) ", op := .const64 3 }")
+                                            (cons (cat "{ dst := " (str ck) ", op := .checkTag " (str a0) " 0 }") acc)))))))
+                         (conv-air-insts (cdr items) (put vm dnm res) bm saddr slen-m cval-m (put vty1 dnm "fix") (fx+ nid 5) acc1 t-str))))
+                   (conv-air-insts (cdr items) vm1 bm saddr slen-m cval-m vty1 (fx+ nid 1)
+                     (cons (cat "{ dst := " (str did) ", op := " ctor (lean-str cname) " " (fmt-nat-list vs nil) " }") acc) t-str))))
               ((not (equal (air-pure-bin-ctor op) ""))
                (let* ((bop (air-pure-bin-ctor op))
                       (o0 (ensure-air-opnd (nth 1 rhs) vm nid acc)) (v0 (car o0)) (nid1 (car (cdr o0))) (acc1 (cdr (cdr o0)))
@@ -544,7 +565,106 @@
     (if (not (pairp ps)) tm
       (let ((p (car ps)))
         (bind-param-types (cdr ps)
-          (if (and (pairp p) (pairp (cdr p))) (put tm (sym-name (car p)) (sym-name (nth 1 p))) tm)))))
+          (if (and (pairp p) (pairp (cdr p)))
+            (let ((nm (sym-name (car p))))
+              (if (and (has tm nm) (equal (get tm nm) "fix")) tm (put tm nm (sym-name (nth 1 p)))))
+            tm)))))
+
+  ;; Syntactic fixnum provenance collector: marks SSA vars proven to be tag-0 61-bit fixnums
+  ;; (`h.check (kind fix)`, 61-bit `h.const (i ...)`, non-comparison `h.fx.*`, `l.fix.word`, plus block params
+  ;; where EVERY incoming `(jump ...)` AND `(br ...)` edge passes a proven fixnum). Never assumes untyped `val` is fixnum.
+  (def- air-fx-cmp-op-p ((op str)) -> bool
+    (or (equal op "h.fx.eq") (equal op "h.fx.ne") (equal op "h.fx.lt")
+        (equal op "h.fx.le") (equal op "h.fx.gt") (equal op "h.fx.ge")))
+
+  (def- air-fixnum-rhs-p ((rhs any) (fix-m (map str bool))) -> bool
+    (if (not (pairp rhs)) nil
+      (let ((op (sym-name (car rhs))))
+        (cond
+          ((equal op "h.check")
+           (let ((k (nth 1 rhs)))
+             (and (pairp k) (equal (sym-name (car k)) "kind") (equal (sym-name (nth 1 k)) "fix"))))
+          ((equal op "h.const")
+           (let ((v (nth 1 rhs)))
+             (and (pairp v) (equal (sym-name (car v)) "i") (pairp (cdr v)) (numberp (nth 1 v))
+                  (>= (nth 1 v) -1152921504606846976) (<= (nth 1 v) 1152921504606846975))))
+          ((equal op "l.fix.word") t)
+          ((and (s/starts-with op "h.fx.") (not (air-fx-cmp-op-p op))) t)
+          ((and (equal op "call.rt") (pairp (cdr rhs)) (pairp (cdr (cdr rhs))))
+           (let* ((tgt (nth 1 rhs)) (cn (if (and (pairp tgt) (eq (car tgt) 'sym)) (sym-name (nth 1 tgt)) (sym-name tgt)))
+                  (a0 (nth 2 rhs)))
+             (and (or (equal cn "rt_b_i64_popcnt") (equal cn "rt_b_i64_clz") (equal cn "rt_b_i64_ctz"))
+                  (symbolp a0) (has fix-m (sym-name a0)))))
+          (t nil)))))
+
+  (def- scan-blk-fix-defs ((items any) (fix-m (map str bool))) -> (map str bool)
+    (if (not (pairp items)) fix-m
+      (let ((it (car items)))
+        (scan-blk-fix-defs (cdr items)
+          (if (and (pairp it) (eq (car it) '=) (pairp (cdr it)) (pairp (cdr (cdr it))) (pairp (nth 1 it)))
+            (let ((dnm (sym-name (car (nth 1 it)))) (rhs (nth 2 it)))
+              (if (air-fixnum-rhs-p rhs fix-m) (put fix-m dnm t) fix-m))
+            fix-m)))))
+
+  (def- scan-blks-fix-defs ((blks (list any)) (fix-m (map str bool))) -> (map str bool)
+    (if (null blks) fix-m
+      (scan-blks-fix-defs (cdr blks) (scan-blk-fix-defs (cdr (cdr (cdr (cdr (car blks))))) fix-m))))
+
+  (def- record-jump-fix-args ((bnm str) (args any) (idx i64) (fix-m (map str bool))
+                              (seen-m (map str bool)) (bad-m (map str bool))) -> any
+    (if (not (pairp args)) (cons seen-m bad-m)
+      (let* ((k (cat bnm "#" (str idx)))
+             (a (car args))
+             (ok (and (symbolp a) (has fix-m (sym-name a)))))
+        (record-jump-fix-args bnm (cdr args) (fx+ idx 1) fix-m
+          (put seen-m k t) (if ok bad-m (put bad-m k t))))))
+
+  (def- record-br-tgt-fix ((tgt any) (fix-m (map str bool)) (seen-m (map str bool)) (bad-m (map str bool))) -> any
+    (if (pairp tgt)
+      (record-jump-fix-args (sym-name (car tgt)) (cdr tgt) 0 fix-m seen-m bad-m)
+      (cons seen-m bad-m)))
+
+  (def- scan-blk-jump-fix ((items any) (fix-m (map str bool)) (seen-m (map str bool)) (bad-m (map str bool))) -> any
+    (if (not (pairp items)) (cons seen-m bad-m)
+      (let* ((it (car items)) (op (if (pairp it) (sym-name (car it)) "")))
+        (cond
+          ((and (equal op "jump") (pairp (cdr it)))
+           (let ((r (record-jump-fix-args (sym-name (nth 1 it)) (cdr (cdr it)) 0 fix-m seen-m bad-m)))
+             (scan-blk-jump-fix (cdr items) fix-m (car r) (cdr r))))
+          ((and (equal op "br") (pairp (cdr it)) (pairp (cdr (cdr it))) (pairp (cdr (cdr (cdr it)))))
+           (let* ((r1 (record-br-tgt-fix (nth 2 it) fix-m seen-m bad-m))
+                  (r2 (record-br-tgt-fix (nth 3 it) fix-m (car r1) (cdr r1))))
+             (scan-blk-jump-fix (cdr items) fix-m (car r2) (cdr r2))))
+          (t (scan-blk-jump-fix (cdr items) fix-m seen-m bad-m))))))
+
+  (def- scan-blks-jump-fix ((blks (list any)) (fix-m (map str bool)) (seen-m (map str bool)) (bad-m (map str bool))) -> any
+    (if (null blks) (cons seen-m bad-m)
+      (let ((r (scan-blk-jump-fix (cdr (cdr (cdr (cdr (car blks))))) fix-m seen-m bad-m)))
+        (scan-blks-jump-fix (cdr blks) fix-m (car r) (cdr r)))))
+
+  (def- apply-blk-param-fix ((bnm str) (ps any) (idx i64) (seen-m (map str bool)) (bad-m (map str bool)) (fix-m (map str bool))) -> (map str bool)
+    (if (not (pairp ps)) fix-m
+      (let* ((p (car ps)) (k (cat bnm "#" (str idx)))
+             (ok (and (has seen-m k) (not (has bad-m k)) (pairp p))))
+        (apply-blk-param-fix bnm (cdr ps) (fx+ idx 1) seen-m bad-m
+          (if ok (put fix-m (sym-name (car p)) t) fix-m)))))
+
+  (def- apply-all-blk-param-fix ((blks (list any)) (seen-m (map str bool)) (bad-m (map str bool)) (fix-m (map str bool))) -> (map str bool)
+    (if (null blks) fix-m
+      (let ((blk (cdr (car blks))))
+        (apply-all-blk-param-fix (cdr blks) seen-m bad-m
+          (apply-blk-param-fix (sym-name (nth 1 blk)) (nth 2 blk) 0 seen-m bad-m fix-m)))))
+
+  (def- propagate-fix-vars ((blks (list any)) (fix-m (map str bool)) (iters i64)) -> (map str bool)
+    (if (fx<= iters 0) fix-m
+      (let* ((f1 (scan-blks-fix-defs blks fix-m))
+             (jr (scan-blks-jump-fix blks f1 (map) (map)))
+             (f2 (apply-all-blk-param-fix blks (car jr) (cdr jr) f1)))
+        (if (fx= (map-len f2) (map-len fix-m)) f2
+          (propagate-fix-vars blks f2 (fx- iters 1))))))
+
+  (def- fix-map-to-vty ((ks (list str)) (vty (map str str))) -> (map str str)
+    (if (null ks) vty (fix-map-to-vty (cdr ks) (put vty (car ks) "fix"))))
 
   (def- collect-blk-ids ((forms any) (idx i64) (bm (map str i64)) (blks (list any))) -> any
     (if (not (pairp forms))
@@ -581,9 +701,10 @@
            (pnames (extract-param-names p-raw nil))
            (bp (bind-params-map pnames 0 (map) nil))
            (vm0 (car bp)) (pids (cdr bp))
-           (vty0 (bind-param-types p-raw (map)))
            (cb (collect-blk-ids (cdr (cdr (cdr fn-sx))) 0 (map) nil))
            (bm (car cb)) (blks (cdr cb))
+           (fix-m (propagate-fix-vars blks (map) 6))
+           (vty0 (fix-map-to-vty (map-keys fix-m) (bind-param-types p-raw (map))))
            (br (conv-air-blks-loop blks vm0 bm saddr (map) vty0 (length pids) nil)))
       (if (not (car br))
         br
@@ -804,12 +925,25 @@
           ((equal cc "b") ".ltU") ((equal cc "be") ".leU")
           ((equal cc "a") ".gtU") ((equal cc "ae") ".geU") (t "")))
 
+  ;; Context-aware x86-64 condition code mapper: `s`/`ns` (SF) equals `<s 0` / `>=s 0` ONLY when `OF == 0` (`cmp/test` vs 0).
+  (def- x64-cc-to-op-ctx ((cc str) (lcmp any)) -> str
+    (cond
+      ((and (equal cc "s") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (= (nth 1 lcmp) 0)) ".ltS")
+      ((and (equal cc "ns") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (= (nth 1 lcmp) 0)) ".geS")
+      (t (x64-cc-to-op cc))))
+
   (def- a64-cc-to-op ((cc str)) -> str
     (cond ((equal cc "eq") ".eq") ((equal cc "ne") ".ne")
           ((equal cc "lt") ".ltS") ((equal cc "le") ".leS")
           ((equal cc "gt") ".gtS") ((equal cc "ge") ".geS")
           ((or (equal cc "lo") (equal cc "cc")) ".ltU") ((equal cc "ls") ".leU")
           ((equal cc "hi") ".gtU") ((or (equal cc "hs") (equal cc "cs")) ".geU") (t "")))
+
+  (def- a64-cc-to-op-ctx ((cc str) (lcmp any)) -> str
+    (cond
+      ((and (equal cc "mi") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (= (nth 1 lcmp) 0)) ".ltS")
+      ((and (equal cc "pl") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (= (nth 1 lcmp) 0)) ".geS")
+      (t (a64-cc-to-op cc))))
 
   ;; Decode AArch64 64-bit bitmask immediate (`N=1, immr, imms`) to exact 64-bit signed integer!
   ;; Exact ARMv8 `DecodeBitMasks` for 64-bit (`N=1`): `imms + 1` consecutive 1-bits rotated right by `immr`!
@@ -924,6 +1058,16 @@
   (def- a64-sp-aligned-p ((sp-off i64)) -> bool (fx= (fxand sp-off 15) 0))
   (def- x64-call-aligned-p ((sp-off i64)) -> bool (fx= (fxand (fx- sp-off 8) 15) 0))
 
+  ;; Translate x86-64 `popcnt` (op 69; x86-64-v2 CPU baseline requiring CPUID.01H:ECX.POPCNT[bit 23],
+  ;; recorded as `(cpu-isa-profile "x86-64-v2")` in `tv_obj_manifest.sexp`). Bare `tzcnt` (op 189) is NOT
+  ;; accepted without a verified BMI1 premise (zero-safe `l.ctz` uses baseline `mov tmp,64; bsf; cmove`).
+  (def- conv-x64-bitop-step ((op i64) (it any) (iacc (list str)) (sp-off i64) (fp-off any)) -> any
+    (let ((d (nth 1 it)) (s0 (nth 2 it)))
+      (if (or (not (fx= op 69)) (not (x64-gpr-p d)) (not (x64-gpr-p s0)))
+        (cons nil "invalid x64 popcnt register operand")
+        (list t (cons (cat ".aluUn .popcnt " (str d) " " (str s0) " true") iacc)
+          nil sp-off (x64-fp-after d fp-off)))))
+
   ;; Translate one non-terminator x86-64 MIR instruction; tracks `(lcmp sp-off fp-off)` where `fp-off` is `(? i64)`
   ;; Helper for x86-64 ALU, lea, memory, and tcStore opcodes (keeps `conv-x64-step` <= 150 LOC for Phase 0).
   (def- conv-x64-step-alu-mem ((op i64) (it any) (iacc (list str)) (lcmp any) (sp-off i64) (fp-off any)) -> any
@@ -976,6 +1120,7 @@
          (if (not (x64-gpr-p d)) (cons nil "invalid x64 unary reg")
            (list t (cons (cat ".aluUn " (if (fx= op 61) ".neg" ".bitNot") " " (str d) " " (str d) " true") iacc)
              nil sp-off (x64-fp-after d fp-off)))))
+      ((fx= op 69) (conv-x64-bitop-step op it iacc sp-off fp-off))
       ((fx= op 14)
        (if (or (not (x64-gpr-p (nth 1 it))) (not (x64-gpr-p (nth 2 it))) (not (numberp (nth 3 it))))
          (cons nil "invalid x64 lea operand (rsp forbidden)")
@@ -986,9 +1131,13 @@
                (not (numberp (nth 4 it))) (fx< (nth 4 it) 0) (fx> (nth 4 it) 3) (not (numberp (nth 5 it))))
          (cons nil "invalid x64 lea-idx operand (rsp forbidden or shift out of 0..3)")
          (let* ((d (nth 1 it)) (b (nth 2 it)) (ix (nth 3 it)) (sh (nth 4 it)) (off (nth 5 it))
-                (a1 (if (fx= sh 0) (cons (cat ".aluBin .add " (str d) " " (str b) " " (str ix) " false") iacc)
-                      (cons (cat ".aluBin .add " (str d) " " (str b) " 99 false")
-                        (cons (cat ".aluImm .shl 99 " (str ix) " " (fmt-i64-lean sh) " false") iacc)))))
+                (a1 (cond
+                      ((and (fx= sh 0) (fx= b ix))
+                       (cons (cat ".aluImm .shl " (str d) " " (str b) " 1 false") iacc))
+                      ((fx= sh 0)
+                       (cons (cat ".aluBin .add " (str d) " " (str b) " " (str ix) " false") iacc))
+                      (t (cons (cat ".aluBin .add " (str d) " " (str b) " 99 false")
+                           (cons (cat ".aluImm .shl 99 " (str ix) " " (fmt-i64-lean sh) " false") iacc))))))
            (list t (if (fx= off 0) a1 (cons (cat ".lea " (str d) " " (str d) " " (fmt-i64-lean off)) a1))
              lcmp sp-off (x64-fp-after d fp-off)))))
       ((fx= op 3) ;; ONLY map `[rbp+off]` to `.spill` when `fp-off` is valid; forbid return-addr/caller-frame writes & `src=rsp`!
@@ -1037,6 +1186,13 @@
       ((fx= op 71)
        (if (or (not (numberp (nth 1 it))) (not (x64-gpr-p (nth 2 it)))) (cons nil "invalid x64 tcStore operand")
          (list t (cons (cat ".tcStore " (str (nth 1 it)) " 8 " (str (nth 2 it))) iacc) lcmp sp-off fp-off)))
+      ((fx= op 150) ;; Real x86-64 MIR: (150 off imm) = `mov qword ptr gs:[off], imm`.
+       ;; Reserved `gs:[224] := 0` multi-value clear is ONLY permitted at verified entry/epilogue in `conv-x64-seg`;
+       ;; anywhere else it emits `.tcStore 224` and is rejected fail-closed by Lean's reserved TC bounds!
+       (if (or (not (numberp (nth 1 it))) (not (numberp (nth 2 it))))
+         (cons nil "invalid x64 tcStore-imm operand")
+         (list t (cons (cat ".tcStore " (str (nth 1 it)) " 8 99")
+                   (cons (cat ".movImm 99 " (fmt-i64-lean (nth 2 it)) " false") iacc)) lcmp sp-off fp-off)))
       (t (cons nil (cat "unsupported x64 MIR opcode in faithful TV converter: " (str op))))))
 
   ;; initialized to `nil` and invalidated on ANY write to `rbp` (`reg 5`) other than `mov rbp, rsp`
@@ -1110,17 +1266,17 @@
                         (cons (cat ".movReg 97 " (str a)) iacc)))
               (list 'test-rr) sp-off fp-off)))))
       ((fx= op 76) ;; cmovcc cc dst src -> canonical `.select` (forbids dst/src == rsp or OOB!)
-       (let* ((cop0 (x64-cc-to-op (sym-name (nth 1 it)))) (d (nth 2 it)) (s0 (nth 3 it)))
+       (let* ((cop0 (x64-cc-to-op-ctx (sym-name (nth 1 it)) lcmp)) (d (nth 2 it)) (s0 (nth 3 it)))
          (if (or (equal cop0 "") (not (x64-gpr-p d)) (not (x64-gpr-p s0)))
            (cons nil (cat "unsupported x64 cmovcc: " (format-sexp it)))
-           (let* ((flip-p (and (equal cop0 ".ne") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (fx= (nth 1 lcmp) 0)))
+           (let* ((flip-p (and (equal cop0 ".ne") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (= (nth 1 lcmp) 0)))
                   (cop (if flip-p ".eq" cop0)) (rt (if flip-p d s0)) (rf (if flip-p s0 d))
                   (cr (emit-cond-to-reg lcmp cop 99 iacc)))
              (if (not (car cr)) cr
                (list t (cons (cat ".select " (str d) " 99 " (str rt) " " (str rf)) (cdr cr))
                  lcmp sp-off (x64-fp-after d fp-off)))))))
       ((fx= op 140) ;; standalone setcc cc dst -> writes ONLY low 8 bits of dst, preserving bits 8..63!
-       (let ((cop (x64-cc-to-op (sym-name (nth 1 it)))) (d (nth 2 it)))
+       (let ((cop (x64-cc-to-op-ctx (sym-name (nth 1 it)) lcmp)) (d (nth 2 it)))
          (if (or (equal cop "") (not (x64-gpr-p d))) (cons nil (cat "unsupported x64 setcc: " (format-sexp it)))
            (let ((cr (emit-cond-to-reg lcmp cop 99 iacc)))
              (if (not (car cr)) cr
@@ -1147,6 +1303,45 @@
                 (list t (cons (cat ".spill " (str (stack-slot-key fp-off off)) " 99") a1) lcmp sp-off fp-off)))
              (t (list t (cons (cat ".storeMem " (str b) " " (fmt-i64-lean off) " 99 8") a1) lcmp sp-off fp-off))))))
       (t (conv-x64-step-alu-mem op it iacc lcmp sp-off fp-off))))
+
+  ;; Look ahead past x86-64 flag-preserving instructions (`mov`/`lea`/`load`/`store`/`push`/`pop`/`gs:[224]=0`)
+  ;; to see whether an upcoming flag consumer (`jcc` op 5 or 6, `cmovcc`, `setcc`) reads preserved RFLAGS!
+  (def- x64-ft-consumes-flags-p ((rest any)) -> bool
+    (if (or (not (pairp rest)) (not (pairp (car rest))) (not (numberp (car (car rest))))) nil
+      (let ((nop (car (car rest))))
+        (cond
+          ((or (fx= nop 5) (fx= nop 6) (fx= nop 76) (fx= nop 140)) t)
+          ((or (fx= nop 1) (fx= nop 2) (fx= nop 3) (fx= nop 4) (fx= nop 14) (fx= nop 18) (fx= nop 19)
+               (fx= nop 20) (fx= nop 142) (fx= nop 148) (fx= nop 150))
+           (x64-ft-consumes-flags-p (cdr rest)))
+          (t nil)))))
+
+  ;; True when `rest` is strictly a compiler function epilogue immediately following `(150 224 0)` (`gs:[224] := 0`):
+  ;; zero or more callee-saved restores (`mov cs, [rbp+off]` / `pop cs`), optional frame teardown (`mov rsp, rbp`,
+  ;; `add rsp, imm`, `pop rbp`), terminating in `ret` (op 21) or tailcall `jmp xfn_*` (op 7/8 in `lbl2fn`).
+  (def- x64-mv-clear-epilogue-p ((rest any) (lbl2fn (map str str)) (steps i64)) -> bool
+    (if (or (fx<= steps 0) (not (pairp rest)) (not (pairp (car rest))) (not (numberp (car (car rest))))) nil
+      (let* ((it (car rest)) (op (car it)) (tl (cdr rest)))
+        (cond
+          ((fx= op 21) t)
+          ((and (or (fx= op 7) (fx= op 8)) (has lbl2fn (sym-name (nth 1 it)))) t)
+          ((or (fx= op 19) (and (fx= op 1) (numberp (nth 1 it)) (fx= (nth 1 it) 4) (numberp (nth 2 it)) (fx= (nth 2 it) 5))
+               (and (fx= op 11) (numberp (nth 1 it)) (fx= (nth 1 it) 4))
+               (and (fx= op 2) (numberp (nth 2 it)) (or (fx= (nth 2 it) 4) (fx= (nth 2 it) 5))))
+           (x64-mv-clear-epilogue-p tl lbl2fn (fx- steps 1)))
+          (t nil)))))
+
+  ;; Re-materialize preserved RFLAGS from shadow regs `97/98` when a `jcc` fallthrough path consumes flags.
+  (def- remat-lcmp-for-x64-ft ((lcmp any) (rest any)) -> (list str)
+    (if (or (not (pairp lcmp)) (not (x64-ft-consumes-flags-p rest)))
+      nil
+      (let ((k (nth 0 lcmp)))
+        (cond
+          ((eq k 'cmp-rr) (list ".cmpReg 97 98"))
+          ((eq k 'cmp-ri) (list (cat ".cmpImm 97 " (fmt-i64-lean (nth 1 lcmp)))))
+          ((eq k 'test-rr) (list ".testReg 97 98"))
+          ((eq k 'test-ri) (list (cat ".testImm 97 " (fmt-i64-lean (nth 1 lcmp)))))
+          (t nil)))))
 
   ;; Exact `(sp-off, fp-off)` join check + O(1) worklist enqueue for CFG edge to target segment `tgt-bid`!
   (def- fp-eq-p ((a any) (b any)) -> bool
@@ -1178,6 +1373,14 @@
       (let* ((it (car insts)) (rest (cdr insts))
              (op (if (and (pairp it) (numberp (car it))) (car it) -1)))
         (cond
+          ;; Verified x86-64 multi-value marker clear `(150 224 0)` (`gs:[224] := 0`): ONLY permitted at
+          ;; true function entry (`cur-bid == 0 && iacc == nil`; synthetic fallthrough split blocks have `cur-bid >= n-segs > 0`)
+          ;; or immediately before epilogue `ret`/tailcall!
+          ((and (fx= op 150) (numberp (nth 1 it)) (= (nth 1 it) 224) (numberp (nth 2 it)) (= (nth 2 it) 0)
+                (or (and (fx= cur-bid 0) (null iacc))
+                    (x64-mv-clear-epilogue-p rest lbl2fn 16)))
+           (conv-x64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
+             iacc bacc lcmp sp-off fp-off st-m work))
           ;; Exact x86-64 stack check: `(70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")` -> clobbers r11 AND RFLAGS!
           ((and (fx= op 70) (numberp (nth 1 it)) (fx= (nth 1 it) 11) (numberp (nth 2 it)) (fx= (nth 2 it) 504)
                 (pairp rest) (pairp (cdr rest))
@@ -1189,23 +1392,56 @@
                 (equal (sym-name (nth 2 (car (cdr rest)))) "rt_sb_stack_err"))
            (conv-x64-seg (cdr (cdr rest)) lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
              (cons ".clobberReg 11 true" iacc) bacc nil sp-off fp-off st-m work))
+          ;; Exact x86-64 `l.clz` lowering: `(4 tmp 127) (139 d s) (76 "e" d tmp) (33 d 63)` (bit-exact incl. s=0 -> 64!).
+          ((and (fx= op 4) (x64-gpr-p (nth 1 it)) (numberp (nth 2 it)) (= (nth 2 it) 127)
+                (pairp rest) (pairp (cdr rest)) (pairp (cdr (cdr rest)))
+                (pairp (car rest)) (numberp (car (car rest))) (fx= (car (car rest)) 139)
+                (x64-gpr-p (nth 1 (car rest))) (x64-gpr-p (nth 2 (car rest)))
+                (not (fx= (nth 1 it) (nth 1 (car rest)))) (not (fx= (nth 1 it) (nth 2 (car rest))))
+                (pairp (car (cdr rest))) (numberp (car (car (cdr rest)))) (fx= (car (car (cdr rest))) 76)
+                (equal (sym-name (nth 1 (car (cdr rest)))) "e")
+                (numberp (nth 2 (car (cdr rest)))) (fx= (nth 2 (car (cdr rest))) (nth 1 (car rest)))
+                (numberp (nth 3 (car (cdr rest)))) (fx= (nth 3 (car (cdr rest))) (nth 1 it))
+                (pairp (car (cdr (cdr rest)))) (numberp (car (car (cdr (cdr rest))))) (fx= (car (car (cdr (cdr rest)))) 33)
+                (numberp (nth 1 (car (cdr (cdr rest))))) (fx= (nth 1 (car (cdr (cdr rest)))) (nth 1 (car rest)))
+                (numberp (nth 2 (car (cdr (cdr rest))))) (fx= (nth 2 (car (cdr (cdr rest)))) 63))
+           (let ((tmp (nth 1 it)) (d (nth 1 (car rest))) (s0 (nth 2 (car rest))))
+             (conv-x64-seg (cdr (cdr (cdr rest))) lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
+               (cons (cat ".aluUn .clz " (str d) " " (str s0) " true")
+                 (cons (cat ".movImm " (str tmp) " 127 false") iacc))
+               bacc nil sp-off (x64-fp-after d (x64-fp-after tmp fp-off)) st-m work)))
+          ;; Exact x86-64 `l.ctz` lowering: `(4 tmp 64) (78 d s) (76 "e" d tmp)` (bit-exact incl. s=0 -> 64!).
+          ((and (fx= op 4) (x64-gpr-p (nth 1 it)) (numberp (nth 2 it)) (= (nth 2 it) 64)
+                (pairp rest) (pairp (cdr rest))
+                (pairp (car rest)) (numberp (car (car rest))) (fx= (car (car rest)) 78)
+                (x64-gpr-p (nth 1 (car rest))) (x64-gpr-p (nth 2 (car rest)))
+                (not (fx= (nth 1 it) (nth 1 (car rest)))) (not (fx= (nth 1 it) (nth 2 (car rest))))
+                (pairp (car (cdr rest))) (numberp (car (car (cdr rest)))) (fx= (car (car (cdr rest))) 76)
+                (equal (sym-name (nth 1 (car (cdr rest)))) "e")
+                (numberp (nth 2 (car (cdr rest)))) (fx= (nth 2 (car (cdr rest))) (nth 1 (car rest)))
+                (numberp (nth 3 (car (cdr rest)))) (fx= (nth 3 (car (cdr rest))) (nth 1 it)))
+           (let ((tmp (nth 1 it)) (d (nth 1 (car rest))) (s0 (nth 2 (car rest))))
+             (conv-x64-seg (cdr (cdr rest)) lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
+               (cons (cat ".aluUn .ctz " (str d) " " (str s0) " true")
+                 (cons (cat ".movImm " (str tmp) " 64 false") iacc))
+               bacc nil sp-off (x64-fp-after d (x64-fp-after tmp fp-off)) st-m work)))
           ((and (fx= op 140) (pairp rest) (pairp (car rest)) (numberp (car (car rest))) (fx= (car (car rest)) 141)
                 (numberp (nth 1 (car rest))) (numberp (nth 2 it)) (fx= (nth 1 (car rest)) (nth 2 it)))
-           (let ((cop (x64-cc-to-op (sym-name (nth 1 it)))) (d (nth 2 it)))
+           (let ((cop (x64-cc-to-op-ctx (sym-name (nth 1 it)) lcmp)) (d (nth 2 it)))
              (if (or (equal cop "") (not (x64-gpr-p d))) (cons nil (cat "unsupported x64 setcc: " (format-sexp it)))
                (let ((cr (emit-cond-to-reg lcmp cop d iacc)))
                  (if (not (car cr)) cr
                    (conv-x64-seg (cdr rest) lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
                      (cdr cr) bacc lcmp sp-off (x64-fp-after d fp-off) st-m work))))))
           ((or (fx= op 5) (fx= op 6))
-           (let* ((cop (x64-cc-to-op (sym-name (nth 1 it)))) (tk (lbl-key (nth 2 it))))
+           (let* ((cop (x64-cc-to-op-ctx (sym-name (nth 1 it)) lcmp)) (tk (lbl-key (nth 2 it))))
              (if (or (equal cop "") (not (has lm tk))) (cons nil (cat "unsupported x64 jcc: " (format-sexp it)))
                (let* ((tbid (get lm tk)) (er (record-cfg-edge st-m work tbid sp-off fp-off)))
                  (if (not (car er)) er
                    (let* ((fbid nxt-bid)
                           (bacc1 (flush-mir-blk cur-bid pregs iacc (cat ".jcc " cop " " (str tbid) " " (str fbid)) bacc)))
                      (conv-x64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs fbid (fx+ nxt-bid 1)
-                       nil bacc1 nil sp-off fp-off (nth 1 er) (nth 2 er))))))))
+                       (remat-lcmp-for-x64-ft lcmp rest) bacc1 lcmp sp-off fp-off (nth 1 er) (nth 2 er))))))))
           ((or (fx= op 7) (fx= op 8))
            (let* ((tk (lbl-key (nth 1 it))) (ts (sym-name (nth 1 it))))
              (cond
@@ -1324,6 +1560,23 @@
          (t (list t (cons (cat ".cmpImm " (str (nth 1 it)) " " (fmt-i64-lean (nth 2 it)))
                       (cons (cat ".movReg 97 " (str (nth 1 it))) iacc))
               (list 'cmp-ri (nth 2 it)) sp-off fp-off))))
+      ((equal op "cmp-i12") ;; SUBS XZR, Xn|SP, #(imm12 << 12) (`rn=31` is SP, NOT XZR!)
+       (cond
+         ((or (not (a64-reg-p (nth 1 it))) (not (numberp (nth 2 it))) (fx< (nth 2 it) 0) (fx> (nth 2 it) 4095))
+          (cons nil "invalid a64 cmp-i12 operand"))
+         ((fx= (nth 1 it) 31) (cons nil (cat "unsupported a64 cmp-i12 involving sp (reg 31): " (format-sexp it))))
+         (t (let ((imm (fx* (nth 2 it) 4096)))
+              (list t (cons (cat ".cmpImm " (str (nth 1 it)) " " (fmt-i64-lean imm))
+                        (cons (cat ".movReg 97 " (str (nth 1 it))) iacc))
+                (list 'cmp-ri imm) sp-off fp-off)))))
+      ((equal op "neg-r") ;; SUB Xd, XZR, Xs
+       (if (or (not (a64-dst-p (nth 1 it))) (not (a64-reg-p (nth 2 it))))
+         (cons nil "invalid a64 neg-r reg")
+         (let ((d (nth 1 it)))
+           (if (fx= d 31) (list t iacc lcmp sp-off fp-off)
+             (let ((p1 (a64-xzr-src (nth 2 it) 94 iacc)))
+               (list t (cons (cat ".aluUn .neg " (str d) " " (str (car p1)) " false") (cdr p1))
+                 lcmp sp-off (a64-fp-after d fp-off)))))))
       ((equal op "cmp-r")
        (if (or (not (a64-reg-p (nth 1 it))) (not (a64-reg-p (nth 2 it)))) (cons nil "invalid a64 cmp-r reg")
          (let* ((p1 (a64-xzr-src (nth 1 it) 94 iacc)) (p2 (a64-xzr-src (nth 2 it) 95 (cdr p1))))
@@ -1353,14 +1606,10 @@
                         (list t (cons (cat ".aluImm .shrU " (str d) " " (str (car p1)) " " (fmt-i64-lean immr) " false") (cdr p1)) lcmp sp-off fp1)
                         (list t (cons (cat ".aluImm .shl " (str d) " " (str (car p1)) " " (fmt-i64-lean (fx- 64 immr)) " false") (cdr p1)) lcmp sp-off fp1))))))))
       ((or (equal op "stur-x") (equal op "str-x")) ;; unified physical stack slots + real `xzr` (`src=31`) zero writes!
-       (cond
-         ((or (not (a64-reg-p (nth 1 it))) (not (a64-reg-p (nth 2 it))) (not (numberp (nth 3 it))))
-          (cons nil "invalid a64 store operand"))
-         ((and (equal op "str-x") (fx= (nth 1 it) 31) (fx= (nth 2 it) 28) (fx= (nth 3 it) 224))
-          (list t iacc lcmp sp-off fp-off))
-         (t
-          (let ((sr (emit-a64-spill-or-store (nth 1 it) (nth 2 it) (nth 3 it) sp-off fp-off iacc)))
-            (if (car sr) (list t (cdr sr) lcmp sp-off fp-off) sr)))))
+       (if (or (not (a64-reg-p (nth 1 it))) (not (a64-reg-p (nth 2 it))) (not (numberp (nth 3 it))))
+         (cons nil "invalid a64 store operand")
+         (let ((sr (emit-a64-spill-or-store (nth 1 it) (nth 2 it) (nth 3 it) sp-off fp-off iacc)))
+           (if (car sr) (list t (cdr sr) lcmp sp-off fp-off) sr))))
       ((or (equal op "ldur-x") (equal op "ldr-x"))
        (if (or (not (a64-dst-p (nth 1 it))) (not (a64-reg-p (nth 2 it))) (not (numberp (nth 3 it))))
          (cons nil "invalid a64 load operand")
@@ -1444,18 +1693,28 @@
            ((or (fx= d 31) (fx= s0 31))
             (cons nil (cat "unsupported a64 mov-rr involving sp (reg 31): " (format-sexp it))))
            (t (list t (cons (cat ".movReg " (str d) " " (str s0)) iacc) lcmp sp-off (a64-fp-after d fp-off))))))
-      ((equal op "csel") ;; csel rd rn rm cc -> canonical `.select` (`rd=31` XZR discard; `rn/rm=31` XZR=0; Panel A R6 C-1!).
-       (let* ((d (nth 1 it)) (rt0 (nth 2 it)) (rf0 (nth 3 it)) (cop0 (a64-cc-to-op (sym-name (nth 4 it)))))
+      ((or (equal op "csel") (equal op "csinc") (equal op "csinv") (equal op "csneg"))
+       ;; csel/csinc/csinv/csneg rd rn rm cc -> canonical `.select` (`rd=31` XZR discard; `rn/rm=31` XZR=0; Panel A R6 C-1!).
+       (let* ((d (nth 1 it)) (rt0 (nth 2 it)) (rf0 (nth 3 it)) (cop0 (a64-cc-to-op-ctx (sym-name (nth 4 it)) lcmp)))
          (cond
            ((or (equal cop0 "") (not (a64-dst-p d)) (not (a64-reg-p rt0)) (not (a64-reg-p rf0)))
-            (cons nil (cat "unsupported a64 csel: " (format-sexp it))))
+            (cons nil (cat "unsupported a64 " op ": " (format-sexp it))))
            ((fx= d 31) (list t iacc lcmp sp-off fp-off))
-           (t (let* ((flip-p (and (equal cop0 ".ne") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (fx= (nth 1 lcmp) 0)))
-                     (cop (if flip-p ".eq" cop0)) (rt (if flip-p rf0 rt0)) (rf (if flip-p rt0 rf0))
+           (t (let* ((flip-p (and (equal cop0 ".ne") (pairp lcmp) (eq (nth 0 lcmp) 'cmp-ri) (= (nth 1 lcmp) 0)))
+                     (cop (if flip-p ".eq" cop0))
                      (cr (emit-cond-to-reg lcmp cop 99 iacc)))
                 (if (not (car cr)) cr
-                  (let* ((p1 (a64-xzr-src rt 94 (cdr cr))) (p2 (a64-xzr-src rf 95 (cdr p1))))
-                    (list t (cons (cat ".select " (str d) " 99 " (str (car p1)) " " (str (car p2))) (cdr p2))
+                  (let* ((p1 (a64-xzr-src rt0 94 (cdr cr)))
+                         (p2 (a64-xzr-src rf0 95 (cdr p1)))
+                         (rf-r (if (equal op "csel") (car p2) 96))
+                         (a2 (cond
+                               ((equal op "csinc") (cons (cat ".aluImm .add 96 " (str (car p2)) " 1 false") (cdr p2)))
+                               ((equal op "csinv") (cons (cat ".aluImm .bitXor 96 " (str (car p2)) " (Int64.ofInt (-1)) false") (cdr p2)))
+                               ((equal op "csneg") (cons (cat ".aluUn .neg 96 " (str (car p2)) " false") (cdr p2)))
+                               (t (cdr p2))))
+                         (sel-t (if flip-p rf-r (car p1)))
+                         (sel-f (if flip-p (car p1) rf-r)))
+                    (list t (cons (cat ".select " (str d) " 99 " (str sel-t) " " (str sel-f)) a2)
                       lcmp sp-off (a64-fp-after d fp-off)))))))))
       ((or (equal op "movz") (equal op "movn") (equal op "movk"))
        (let ((hw (if (numberp (nth 3 it)) (nth 3 it) 0)))
@@ -1501,11 +1760,83 @@
              (let* ((p1 (a64-xzr-src (nth 2 it) 94 iacc)) (p2 (a64-xzr-src (nth 3 it) 95 (cdr p1))))
                (list t (cons (cat ".aluBin " bop " " (str d) " " (str (car p1)) " " (str (car p2)) " false") (cdr p2))
                  lcmp sp-off (a64-fp-after d fp-off)))))))
+      ((equal op "clz")
+       (if (or (not (a64-dst-p (nth 1 it))) (not (a64-reg-p (nth 2 it))))
+         (cons nil "invalid a64 clz operand")
+         (let ((d (nth 1 it)))
+           (if (fx= d 31) (list t iacc lcmp sp-off fp-off)
+             (let ((p1 (a64-xzr-src (nth 2 it) 94 iacc)))
+               (list t (cons (cat ".aluUn .clz " (str d) " " (str (car p1)) " false") (cdr p1))
+                 lcmp sp-off (a64-fp-after d fp-off)))))))
       (t (conv-a64-step-alu-mem op it iacc lcmp sp-off fp-off))))
+
+  ;; True when `(it, nxt)` is the AArch64 `l.ctz` lowering pair `(rbit d s)` + `(clz d d)`.
+  (def- a64-rbit-clz-p ((it any) (rest any)) -> bool
+    (and (pairp rest) (pairp (car rest)) (equal (sym-name (car (car rest))) "clz")
+         (a64-dst-p (nth 1 it)) (a64-reg-p (nth 2 it))
+         (numberp (nth 1 (car rest))) (numberp (nth 2 (car rest)))
+         (fx= (nth 1 (car rest)) (nth 1 it)) (fx= (nth 2 (car rest)) (nth 1 it))))
+
+  ;; True when 4-instruction AArch64 sequence is `(fmov-dx 31 s) (cnt-8b 31 31) (addv-8b 31 31) (fmov-xd d 31)` (`l.popcnt`).
+  ;; Strictly requires caller-saved AAPCS64 scratch vector `v31` (matching `xa_be_a64_isel_b.aln`; forbids callee-saved `v8..v15`!).
+  (def- a64-popcnt-seq-p ((it any) (rest any)) -> bool
+    (and (equal (sym-name (car it)) "fmov-dx") (numberp (nth 1 it)) (fx= (nth 1 it) 31) (a64-reg-p (nth 2 it))
+         (pairp rest) (pairp (cdr rest)) (pairp (cdr (cdr rest)))
+         (pairp (car rest)) (equal (sym-name (car (car rest))) "cnt-8b")
+         (numberp (nth 1 (car rest))) (numberp (nth 2 (car rest)))
+         (fx= (nth 1 (car rest)) 31) (fx= (nth 2 (car rest)) 31)
+         (pairp (car (cdr rest))) (equal (sym-name (car (car (cdr rest)))) "addv-8b")
+         (numberp (nth 1 (car (cdr rest)))) (numberp (nth 2 (car (cdr rest))))
+         (fx= (nth 1 (car (cdr rest))) 31) (fx= (nth 2 (car (cdr rest))) 31)
+         (pairp (car (cdr (cdr rest)))) (equal (sym-name (car (car (cdr (cdr rest))))) "fmov-xd")
+         (a64-dst-p (nth 1 (car (cdr (cdr rest))))) (numberp (nth 2 (car (cdr (cdr rest)))))
+         (fx= (nth 2 (car (cdr (cdr rest)))) 31)))
 
   ;; Convert ONE AArch64 labeled segment (`seg-bid`) in a single linear pass!
   ;; Enforces exact stack-check clobber (`.clobberReg 16 true`), 16B `bl` alignment, `sp-off == 0` at `ret`/tailcall,
   ;; and fail-closed unterminated stream rejection (kills Panel A C-1/L-1 & Panel B C-2/H-3 & Panel C M-2!).
+  ;; Look ahead past ARMv8-A non-flag-setting instructions to see whether an upcoming flag consumer reads NZCV!
+  (def- a64-ft-consumes-flags-p ((rest any)) -> bool
+    (if (or (not (pairp rest)) (not (pairp (car rest)))) nil
+      (let ((nop (sym-name (car (car rest)))))
+        (cond
+          ((or (equal nop "bcond") (equal nop "csel") (equal nop "csinc")
+               (equal nop "csinv") (equal nop "csneg") (equal nop "cset")) t)
+          ((or (equal nop "mov-rr") (equal nop "movz") (equal nop "movn") (equal nop "movk")
+               (equal nop "ldr-x") (equal nop "str-x") (equal nop "ldur-x") (equal nop "stur-x")
+               (equal nop "add-i") (equal nop "sub-i") (equal nop "add-r") (equal nop "sub-r")
+               (equal nop "and-r") (equal nop "orr-r") (equal nop "eor-r") (equal nop "sbfm") (equal nop "ubfm")
+               (equal nop "neg-r") (equal nop "mvn-r") (equal nop "clz") (equal nop "rbit")
+               (equal nop "cbz") (equal nop "cbnz") (equal nop "tbz") (equal nop "tbnz"))
+           (a64-ft-consumes-flags-p (cdr rest)))
+          (t nil)))))
+
+  ;; Re-materialize preserved ARMv8-A NZCV from shadow regs `97/98` when a branch fallthrough path consumes flags.
+  (def- remat-lcmp-for-a64-ft ((lcmp any) (rest any)) -> (list str)
+    (if (or (not (pairp lcmp)) (not (a64-ft-consumes-flags-p rest)))
+      nil
+      (let ((k (nth 0 lcmp)))
+        (cond
+          ((eq k 'cmp-rr) (list ".cmpReg 97 98"))
+          ((eq k 'cmp-ri) (list (cat ".cmpImm 97 " (fmt-i64-lean (nth 1 lcmp)))))
+          ((eq k 'test-rr) (list ".testReg 97 98"))
+          ((eq k 'test-ri) (list (cat ".testImm 97 " (fmt-i64-lean (nth 1 lcmp)))))
+          (t nil)))))
+
+  ;; Check whether remaining AArch64 instructions after `(str-x 31 28 224)` (`x28+224 := xzr` multi-value
+  ;; return clear) are strictly epilogue frame/callee-saved restores terminating at `ret` or tailcall `b`.
+  (def- a64-mv-clear-epilogue-p ((rest any) (lbl2fn (map str str)) (fuel i64)) -> bool
+    (if (or (fx<= fuel 0) (not (pairp rest))) nil
+      (let* ((it (car rest)) (op (if (pairp it) (sym-name (car it)) "")))
+        (cond
+          ((equal op "ret") t)
+          ((equal op "b") (has lbl2fn (sym-name (nth 1 it))))
+          ((or (equal op "ldp-off") (equal op "ldp-post") (equal op "ldr-x") (equal op "ldur-x")
+               (and (or (equal op "add-i") (equal op "add-i12")) (numberp (nth 1 it)) (fx= (nth 1 it) 31))
+               (and (equal op "mov-rr") (numberp (nth 1 it)) (fx= (nth 1 it) 31)))
+           (a64-mv-clear-epilogue-p (cdr rest) lbl2fn (fx- fuel 1)))
+          (t nil)))))
+
   (def- conv-a64-seg ((insts any) (lm (map str i64)) (lbl2fn (map str str)) (ar-m (map str i64))
                       (pregs (list i64)) (seg-bid i64) (n-segs i64) (cur-bid i64) (nxt-bid i64)
                       (iacc (list str)) (bacc (list str)) (lcmp any) (sp-off i64) (fp-off any)
@@ -1521,6 +1852,14 @@
       (let* ((it (car insts)) (rest (cdr insts))
              (op (if (pairp it) (sym-name (car it)) "")))
         (cond
+          ;; Verified AArch64 multi-value marker clear `(str-x 31 28 224)` (`x28+224 := xzr`): ONLY permitted at
+          ;; true function entry (`cur-bid == 0 && iacc == nil`) or immediately before epilogue `ret`/tailcall!
+          ((and (equal op "str-x") (numberp (nth 1 it)) (fx= (nth 1 it) 31)
+                (numberp (nth 2 it)) (fx= (nth 2 it) 28) (numberp (nth 3 it)) (fx= (nth 3 it) 224)
+                (or (and (fx= cur-bid 0) (null iacc))
+                    (a64-mv-clear-epilogue-p rest lbl2fn 16)))
+           (conv-a64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
+             iacc bacc lcmp sp-off fp-off st-m work))
           ((equal op "brk") ;; NEVER drop brk: model as `.trap .userTrap`!
            (list t (flush-mir-blk cur-bid pregs iacc ".trap .userTrap" bacc) nxt-bid st-m work))
           ;; Exact AArch64 stack check: `(ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")` -> clobbers x16 AND NZCV!
@@ -1535,15 +1874,25 @@
                 (equal (sym-name (nth 2 (car (cdr rest)))) "rt_sb_stack_err"))
            (conv-a64-seg (cdr (cdr rest)) lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
              (cons ".clobberReg 16 true" iacc) bacc nil sp-off fp-off st-m work))
+          ((and (equal op "rbit") (a64-rbit-clz-p it rest))
+           (let* ((d (nth 1 it)) (s0 (nth 2 it)) (p1 (a64-xzr-src s0 94 iacc)))
+             (conv-a64-seg (cdr rest) lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
+               (if (fx= d 31) iacc (cons (cat ".aluUn .ctz " (str d) " " (str (car p1)) " false") (cdr p1)))
+               bacc lcmp sp-off (a64-fp-after d fp-off) st-m work)))
+          ((a64-popcnt-seq-p it rest)
+           (let* ((s0 (nth 2 it)) (d (nth 1 (car (cdr (cdr rest))))) (p1 (a64-xzr-src s0 94 iacc)))
+             (conv-a64-seg (cdr (cdr (cdr rest))) lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
+               (if (fx= d 31) iacc (cons (cat ".aluUn .popcnt " (str d) " " (str (car p1)) " false") (cdr p1)))
+               bacc lcmp sp-off (a64-fp-after d fp-off) st-m work)))
           ((equal op "bcond")
-           (let* ((cop (a64-cc-to-op (sym-name (nth 1 it)))) (tk (lbl-key (nth 2 it))))
+           (let* ((cop (a64-cc-to-op-ctx (sym-name (nth 1 it)) lcmp)) (tk (lbl-key (nth 2 it))))
              (if (or (equal cop "") (not (has lm tk))) (cons nil (cat "unsupported a64 bcond: " (format-sexp it)))
                (let* ((tbid (get lm tk)) (er (record-cfg-edge st-m work tbid sp-off fp-off)))
                  (if (not (car er)) er
                    (let* ((fbid nxt-bid)
                           (bacc1 (flush-mir-blk cur-bid pregs iacc (cat ".jcc " cop " " (str tbid) " " (str fbid)) bacc)))
                      (conv-a64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs fbid (fx+ nxt-bid 1)
-                       nil bacc1 nil sp-off fp-off (nth 1 er) (nth 2 er))))))))
+                       (remat-lcmp-for-a64-ft lcmp rest) bacc1 lcmp sp-off fp-off (nth 1 er) (nth 2 er))))))))
           ((or (equal op "cbz") (equal op "cbnz"))
            (let ((tk (lbl-key (nth 2 it))))
              (if (or (not (a64-reg-p (nth 1 it))) (not (has lm tk))) (cons nil (cat "invalid a64 cbz/cbnz: " tk))
@@ -1554,7 +1903,7 @@
                           (i2 (cons (cat ".cmpImm " (str (car p1)) " 0") (cdr p1)))
                           (bacc1 (flush-mir-blk cur-bid pregs i2 (cat ".jcc " cop " " (str tbid) " " (str fbid)) bacc)))
                      (conv-a64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs fbid (fx+ nxt-bid 1)
-                       nil bacc1 nil sp-off fp-off (nth 1 er) (nth 2 er))))))))
+                       (remat-lcmp-for-a64-ft lcmp rest) bacc1 lcmp sp-off fp-off (nth 1 er) (nth 2 er))))))))
           ((or (equal op "tbnz") (equal op "tbz"))
            (let ((tk (lbl-key (nth 3 it))))
              (if (or (not (a64-reg-p (nth 1 it))) (not (numberp (nth 2 it)))
@@ -1567,7 +1916,7 @@
                           (i2 (cons (cat ".testImm " (str (car p1)) " " (fmt-i64-lean msk)) (cdr p1)))
                           (bacc1 (flush-mir-blk cur-bid pregs i2 (cat ".jcc " cop " " (str tbid) " " (str fbid)) bacc)))
                      (conv-a64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs fbid (fx+ nxt-bid 1)
-                       nil bacc1 nil sp-off fp-off (nth 1 er) (nth 2 er))))))))
+                       (remat-lcmp-for-a64-ft lcmp rest) bacc1 lcmp sp-off fp-off (nth 1 er) (nth 2 er))))))))
           ((equal op "b")
            (let* ((tk (lbl-key (nth 1 it))) (ts (sym-name (nth 1 it))))
              (cond
@@ -1800,6 +2149,57 @@
                  "#print axioms tv_stage2_ok\n"
                  "#print axioms tv_cert_main\n"))))))))
 
+  ;; Emit UNCONDITIONAL ELF64 `ET_REL` `.o` `TvCert.lean` (`--lib --out-obj` on x86-64 & AArch64).
+  (def emit-elf-obj-lean-cert ((arch str) (hmod-sx any) (lmod-sx any) (meta-sx any) (mir-sx any)
+                               (elf any) (exps any) (req-lbls (list str)) (hmod-sha str) (lmod-sha str) (art-sha str)) -> any
+    (let ((al-r (align-lmod-order hmod-sx lmod-sx)))
+      (if (not (car al-r))
+        al-r
+        (let* ((lmod-al (cdr al-r))
+               (abi-nm (if (equal arch "aarch64") "AlienTV.a64Abi" "AlienTV.x64Abi"))
+               (flm-cl (if (pairp meta-sx) (assoc-cl 'fn-lbl-map (cdr meta-sx)) nil))
+               (flm (if (pairp flm-cl) (flm-to-map (cdr flm-cl) (map)) (map)))
+               (lbl2fn (if (pairp flm-cl) (invert-str-map (cdr flm-cl) (map)) (map)))
+               (mir-fns (cond
+                          ((and (pairp mir-sx) (eq (car mir-sx) 'xa-air-a64-mir-dump) (pairp (cdr (cdr (cdr (cdr mir-sx)))))) (nth 4 mir-sx))
+                          ((and (pairp mir-sx) (pairp (cdr (cdr (cdr (cdr mir-sx)))))) (nth 4 mir-sx))
+                          (t nil)))
+               (mir-m (index-mir-by-lbl mir-fns (map)))
+               (lfns (mod-funcs-loop (cdr (cdr lmod-al)) nil))
+               (ar-m (build-arity-map lfns (map)))
+               (src-r (conv-air-mod-fns-lean hmod-sx (map)))
+               (opt-r (conv-air-mod-fns-lean lmod-al (map)))
+               (mir-r (conv-mir-fns-loop lfns flm lbl2fn ar-m mir-m arch nil))
+               (s1-wit (emit-s1-wit-lean hmod-sx lmod-al)))
+          (cond
+            ((not (car src-r)) src-r)
+            ((not (car opt-r)) opt-r)
+            ((not (car mir-r)) mir-r)
+            (t
+             (cons t
+               (cat
+                 "import TvSemantics\nimport TvStage1\nimport TvStage2\nimport TvWasmDecode\nimport TvElfObj\nimport TvCompose\n\n"
+                 "set_option maxRecDepth 131072\nset_option maxHeartbeats 1600000\n\n"
+                 "open AlienTV\n\n"
+                 "def certHmodSha256 : String := " (lean-str hmod-sha) "\n"
+                 "def certLmodSha256 : String := " (lean-str lmod-sha) "\n"
+                 "def certArtifactSha256 : String := " (lean-str art-sha) "\n\n"
+                 (emit-split-mod-lean "tv_src_fn_" "AirFn" "certSrcMod" "AirMod" (cdr src-r))
+                 (emit-split-mod-lean "tv_opt_fn_" "AirFn" "certOptMod" "AirMod" (cdr opt-r))
+                 (emit-split-mod-lean "tv_mir_fn_" "MirFn" "certMirMod" "MirMod" (cdr mir-r))
+                 "def certS1Wit : Stage1Witness :=\n  " s1-wit "\n\n"
+                 "def certS2Wit : Stage2Witness :=\n  " (emit-s2-wit-lean lfns) "\n\n"
+                 (eob/build-elf-obj-spec-lean elf exps req-lbls)
+                 "theorem tv_stage1_ok : checkStage1ModSubset certSrcMod certOptMod certS1Wit = true := by decide\n"
+                 "theorem tv_stage2_ok : checkStage2Mod certOptMod certMirMod " abi-nm " certS2Wit = true := by decide\n"
+                 "theorem tv_obj_ok : checkElf64ObjBind certSrcMod certMirMod " abi-nm " certObjBT certObjLen certObjSpec = true := by decide\n\n"
+                 "theorem tv_cert_main : AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod " abi-nm " certObjBT certObjLen certObjSpec :=\n"
+                 "  source_to_mir_elf_committed_sound certSrcMod certOptMod certMirMod " abi-nm " certObjBT certObjLen certObjSpec certS1Wit certS2Wit tv_stage1_ok tv_stage2_ok tv_obj_ok\n\n"
+                 "#print axioms tv_stage1_ok\n"
+                 "#print axioms tv_stage2_ok\n"
+                 "#print axioms tv_obj_ok\n"
+                 "#print axioms tv_cert_main\n"))))))))
+
   ;; ============================================================================
   ;; UNCONDITIONAL Wasm32 `TvCert.lean` Emitter (Exact `checkWasmMod = true`!)
   ;; ============================================================================
@@ -1902,7 +2302,7 @@
             (if (fx< i hi-start) (fxor acc (fxshl bv (fx* i 8))) acc))))))
 
   ;; Read `cnt` bytes starting at `addr` in strict O(cnt) using an affine `!strbuf` builder + contiguous `sub` chunks!
-  ;; (Kills Panel C R11-M2 quadratic COW strbuf copy — 17,000 ms -> 4 ms on 1 MiB payloads!)
+  ;; (Kills Panel C R11-M2 quadratic COW strbuf copy -- 17,000 ms -> 4 ms on 1 MiB payloads!)
   (def- w-seg-slice-loop ((bs str) (sv any) (n i64) (si i64) (addr i64) (rem i64) (sb !strbuf)) -> str
     (if (fx<= rem 0) (strbuf-to-str sb)
       (let ((s1 (w-seg-adv sv n si addr)))

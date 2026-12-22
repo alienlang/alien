@@ -468,6 +468,16 @@
              (ps-ev (if (null fo) nil (list (vec 'PS fo)))))
         (list cmod0p lmod top-fn fn-lbl-map data-map exps exts (xa-on-cat ps-ev (xa-on-e or-res on-p))))
       (list cmod0p lmod top-fn fn-lbl-map data-map exps exts))))
+;; Emit canonical `-O1` AIR-H source snapshot (`tv_hmod_src.sexp`) for Wasm32 or ELF64 `--lib` object TV builds.
+(def- xa-tv-dump-obj-hmod (tv-wasm-p tv-elf-p forms td lib-p pfx minos sdk caps-str shk contracts tc-mode allow-stash fp-contract) (!io !fs !try !jit)
+  (if (not (or tv-wasm-p tv-elf-p)) nil
+    (let* ((mt0 (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
+           (cm0 (xa-xao-cmod-fp-contract-mode (xa-air-prep-cmod-mt-otel forms caps-str shk nil contracts tc-mode mt0 allow-stash (xa-cli-otel-p)) fp-contract))
+           (lr0 (xa-obj-lower-cmod-par cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0))) (hm0 (if (xa-air-err-p lr0) nil (cdr lr0)))
+           (ffi (xa-cmod-ffi cm0)) (exps (if (pairp ffi) (cdr ffi) nil))
+           (hm1 (cond ((null hm0) nil) ((and tv-wasm-p (xa-obj-wasm-compact-p td)) (xa-obj-add-fn-attr-mod hm0 "wasm-compact")) ((and tv-elf-p (xa-tgt-a64-p td)) (xa-obj-add-fn-attr-mod hm0 "tgt-a64")) (t hm0)))
+           (hm2 (cond ((null hm1) nil) (tv-wasm-p (xa-obj-add-fn-attr-mod hm1 "tgt-wasm")) ((and tv-elf-p (pairp exps)) (xa-obj-add-fn-attr-mod hm1 "ffi-lib")) (t hm1))))
+      (if (null hm2) nil (xa-tv-write "tv_hmod_src.sexp" (xa-air-print-mod hm2))))))
 ;; Single-implementation object compiler with optional inline opt-notes (relocated from `src/xa_comp_mod_obj.aln`).
 (def xa-compile-air-obj-opts-ir-fpc-on (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-raw on-orig) (!io !fs !exec !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
@@ -479,21 +489,12 @@
          (has-hdr (and (stringp hdr-log) (fx> (len hdr-log) 0))) (has-mm (and (stringp mm-log) (fx> (len mm-log) 0)))
          (_mchk (if (and has-mm (not has-hdr)) (error "Target error: --emit-modulemap requires --emit-header <path>") t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (fr (xa-be-a64-obj-try-fused-on forms td lib-p (or has-hdr has-mm) pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-p))
-         (fused-p (and (pairp fr) (eq (car fr) 'ok)))
          (tv-wasm-p (and check-p (xa-tgt-wasm-p td) (not (null (xa-tv-dump-dir)))))
-         (_tvh (if tv-wasm-p
-                 (let* ((mt0 (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
-                        (cm0 (xa-xao-cmod-fp-contract-mode
-                               (xa-air-prep-cmod-mt-otel forms caps-str shk nil contracts tc-mode mt0 allow-stash (xa-cli-otel-p))
-                               fp-contract))
-                        (lr0 (xa-obj-lower-cmod-par cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0)))
-                        (hm0 (if (xa-air-err-p lr0) nil (cdr lr0)))
-                        (hm1 (if (and (not (null hm0)) (xa-obj-wasm-compact-p td))
-                               (xa-obj-add-fn-attr-mod hm0 "wasm-compact") hm0))
-                        (hm2 (if (null hm1) nil (xa-obj-add-fn-attr-mod hm1 "tgt-wasm"))))
-                   (if (null hm2) nil (xa-tv-write "tv_hmod_src.sexp" (xa-air-print-mod hm2))))
-                 nil))
+         (tv-elf-lib-p (xa-tv-elf-lib-p check-p lib-p td))
+         (fr (if (or tv-wasm-p tv-elf-lib-p) nil
+               (xa-be-a64-obj-try-fused-on forms td lib-p (or has-hdr has-mm) pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-p)))
+         (fused-p (and (pairp fr) (eq (car fr) 'ok)))
+         (_tvh (xa-tv-dump-obj-hmod tv-wasm-p tv-elf-lib-p forms td lib-p pfx minos sdk caps-str shk contracts tc-mode allow-stash fp-contract))
          (prep (if fused-p nil
                  (xa-obj-prep-lmod-fpc-pre-on forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract
                    (if (and (pairp fr) (eq (car fr) 'cmod)) (cdr fr) nil) on-p)))

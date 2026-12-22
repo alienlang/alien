@@ -730,7 +730,7 @@ build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 
 # Native compiled Translation Validation (`--verify-compile`) driver tool.
 TV_CLI_SRCS := tools/tv/alien_tv_driver.aln tools/tv/tv_snap_conv.aln tools/tv/tv_native_bind.aln \
-	tools/tv/tv_wasm_validate.aln \
+	tools/tv/tv_elf_obj_bind.aln tools/tv/tv_elf_obj_arch.aln tools/tv/tv_wasm_validate.aln \
 	tools/tv/tv_witness_s1.aln tools/tv/tv_witness_s2.aln tools/tv/tv_witness_s3.aln \
 	lib/str.aln lib/sh.aln lib/result.aln lib/crypto.aln lib/crypto_hash.aln \
 	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_ecc_vm.aln
@@ -2058,6 +2058,7 @@ verify-tv: build/alien-compiler build/alien build/alien-run
 		bench/verify/tv/TvStage2.lean \
 		bench/verify/tv/TvWasmDecode.lean \
 		bench/verify/tv/TvStage3Wasm.lean \
+		bench/verify/tv/TvElfObj.lean \
 		bench/verify/tv/TvCompose.lean \
 		bench/verify/tv/TvMutantsNeg.lean; do \
 		[ -f "$$f" ] || { echo "ERROR: missing $$f" >&2; exit 1; }; \
@@ -2065,14 +2066,23 @@ verify-tv: build/alien-compiler build/alien build/alien-run
 		./bench/verify/run_verify.aln --lean "$$LEAN_EXE" --verify-acr-file "$$f" || { echo "ERROR: proof gate rejected $$f" >&2; exit 1; }; \
 	done
 
-# Run Alien Translation Validation suites (CLI/security matrix, 58-vector differential fidelity, Gate A+B negatives, Pilot Groups 1-4).
-# Standalone `make test-tv` is strictly fail-closed on Lean 4.36.0, GNU binutils, qemu-aarch64, and Node.js.
+# Run Alien Translation Validation suites (CLI/security matrix, 58-vector differential fidelity, Gate A+B negatives, Pilot Groups 1-4, --lib --out-obj certification & tamper suite).
+# Standalone `make test-tv` is strictly fail-closed on Lean 4.36.0, GNU binutils, qemu-aarch64, and Node.js;
+# independent suites run with bounded parallelism (`TEST_TV_JOBS ?= 4`), per-suite logs, skip reporting, and fail-closed exit aggregation.
+TEST_TV_JOBS ?= 4
 test-tv: build/alien-compiler build/alien build/alien-tv build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); $(TV_LEAN_RESOLVE_SH); \
-	build/alien-run --lib-dir lib tests/tv/tv_suite_test.aln; \
-	build/alien-run --lib-dir lib tests/tv/tv_diff_fidelity_test.aln; \
-	build/alien-run --lib-dir lib tests/tv/run_tv_negatives.aln; \
-	build/alien-run --lib-dir lib tests/tv/run_tv_pilots.aln
+	TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
+	RC=0; SKIPS=0; NAMES="tv_suite_test tv_diff_fidelity_test run_tv_negatives run_tv_pilots tv_lib_obj_test tv_lib_obj_tamper_test"; \
+	printf '%s\n' $$NAMES | xargs -P "$(TEST_TV_JOBS)" -I {} sh -c 'build/alien-run --lib-dir lib "tests/tv/{}.aln" > "'"$$TD"'/{}.log" 2>&1; printf "%s\n" "$$?" > "'"$$TD"'/{}.rc"'; \
+	for nm in $$NAMES; do \
+		sr=$$(cat "$$TD/$${nm}.rc"); \
+		echo "=== [test-tv] $$nm (rc=$$sr) ==="; cat "$$TD/$${nm}.log"; \
+		if grep -q "PASSED-WITH-SKIPS" "$$TD/$${nm}.log"; then SKIPS=$$((SKIPS + 1)); fi; \
+		if [ "$$sr" != 0 ]; then RC=$$sr; fi; \
+	done; \
+	if [ "$$RC" = 0 ] && [ "$$SKIPS" -gt 0 ]; then echo "=== [test-tv] SUMMARY: PASSED-WITH-SKIPS ($$SKIPS suite(s) had optional skips) ==="; fi; \
+	exit "$$RC"
 
 # Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml, and the
 # extracted privacy chain: AlienPicPrivacyCert.lean is re-emitted from alienpic_privacy.aln by a driver built from a
