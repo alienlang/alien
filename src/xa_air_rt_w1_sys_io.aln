@@ -758,6 +758,19 @@
       "(routine\"rt_b_sys_rename\"((src val)(dst val))->(val)(call-void\"rt_w1s_chk_cap\"4)(call-void
   \"rt_w1s_str_check_no_nul\"src)(call-void\"rt_w1s_str_check_no_nul\"dst)($x9(rc(sys renameat -100(+(-(
   val->i64 src)2)16)-100(+(-(val->i64 dst)2)16)))(ret(if(== rc 0)(true)(nil)))))")
+    (routine "rt_w1s_rename_flags" ((src val) (dst val) (flags i64)) -> (val)
+      (call-void "rt_w1s_chk_cap" 4) (call-void "rt_w1s_str_check_no_nul" src)
+      (call-void "rt_w1s_str_check_no_nul" dst)
+      (impl
+        (wasm32 (ret (fix-word (shl -38 3))))
+        (portable
+          (let ((csrc i64 (+ (- (val->i64 src) 2) 16)) (cdst i64 (+ (- (val->i64 dst) 2) 16)) (rc i64 -4))
+            (while (== rc -4) (set! rc (sys renameat2 -100 csrc -100 cdst flags)))
+            (ret (fix-word (shl rc 3)))))))
+    (routine "rt_b_sys_rename_noreplace" ((src val) (dst val)) -> (val)
+      (tailcall "rt_w1s_rename_flags" src dst 1))
+    (routine "rt_b_sys_rename_exchange" ((src val) (dst val)) -> (val)
+      (tailcall "rt_w1s_rename_flags" src dst 2))
     (routine "rt_b_sys_unlink" ((path val))
       ->
       (val)
