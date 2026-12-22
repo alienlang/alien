@@ -1,0 +1,219 @@
+;;; tests/ml/fixtures/m13_bp_bug10_driver.aln -- Pure-Alien BP-Bug10 jagged Flash-HSTU FP-trap probes
+;;; (retires tests/ml/fixtures/m13_bp_bug10_driver.c).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c bp10-has-avx512 "bp10_shim_has_avx512" () -> i32)
+(extern-c bp10-arm-traps "bp10_shim_arm_traps" () -> i32)
+(extern-c bp10-state-new "bp10_shim_state_new" () -> c-ptr)
+(extern-c bp10-state-free "bp10_shim_state_free" ((st c-ptr)) -> void)
+(extern-c bp10-reset "bp10_shim_reset" ((st c-ptr)) -> void)
+(extern-c bp10-slot "bp10_shim_slot" ((st c-ptr) (dt i32) (n i64)) -> c-ptr)
+(extern-c bp10-slot-ptr "bp10_shim_slot_ptr" ((s c-ptr)) -> c-ptr)
+(extern-c bp10-f32-to-bf16 "bp10_shim_f32_to_bf16" ((u u32)) -> u32)
+(extern-c bp10-bf16-to-f32 "bp10_shim_bf16_to_f32" ((b u32)) -> u32)
+(extern-c bp10-hstu "bp10_shim_hstu"
+  ((st c-ptr) (bwd i32) (dout c-ptr) (q c-ptr) (k c-ptr) (v c-ptr) (off c-ptr) (bias c-ptr)
+   (l i64) (d i64) (bias-h i64) (causal i32)) -> c-ptr)
+
+;; Allocates zeroed memory and fails closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (progn (print "[FAIL] calloc failed") (c-fflush 0) (c-exit 2) 0) p)))
+
+;; Writes an unsigned 32-bit pattern little-endian at ptr+off.
+(def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
+  (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; True iff a binary32 bit pattern is NaN.
+(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
+
+;; Records one failed expectation (capped at 20 printed lines like the original driver).
+(def- fail! ((fp int) (cs str) (what str) (a i64) (b i64)) -> nil (!io !ffi)
+  (let ((cur (ffi-read-i32 fp 0)))
+    (if (fx< cur 20) (print (cat "[FAIL] " cs ": " what " (" (str a) ", " (str b) ")")) nil)
+    (ffi-write-i32 fp 0 (fx+ cur 1))
+    nil))
+
+;; Stores f32 bits u into element i of an f32 (bf16=0) or bf16 (bf16=1) slot.
+(def- put-bits! ((ptr int) (bf16? bool) (i i64) (u i64)) -> nil !ffi
+  (if bf16?
+    (ffi-write-u16 ptr (fx* i 2) (bp10-f32-to-bf16 u))
+    (wr-u32! ptr (fx* i 4) u)))
+
+;; Reads element i of an f32 or bf16 slot widened to f32 bits.
+(def- get-bits ((ptr int) (bf16? bool) (i i64)) -> i64 !ffi
+  (if bf16?
+    (bp10-bf16-to-f32 (ffi-read-u16 ptr (fx* i 2)))
+    (ffi-read-u32 ptr (fx* i 4))))
+
+;; Converts a finite f64 value to f32 bits via scratch memory.
+(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
+  (ffi-write-f32 scr 0 v)
+  (ffi-read-u32 scr 0))
+
+;; Fills Q, K, V, dOut buffers with deterministic values and qpos-bits at pos.
+(def- fill-qkvd! ((scr int) (qp int) (kp int) (vp int) (dp int) (bf16? bool)
+                  (i i64) (n i64) (pos i64) (qpos-u i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (let ((qu (if (fx= i pos) qpos-u (f64->u32 scr (f64- (f64* 0.0625 (f64 (fxmod i 7))) 0.125))))
+          (ku (f64->u32 scr (f64+ (f64* 0.03125 (f64 (fxmod i 5))) 0.015625)))
+          (vu (f64->u32 scr (f64+ 0.5 (f64* 0.0625 (f64 (fxmod i 3))))))
+          (du (f64->u32 scr (f64- 0.25 (f64* 0.03125 (f64 (fxmod i 4)))))))
+      (put-bits! qp bf16? i qu)
+      (put-bits! kp bf16? i ku)
+      (put-bits! vp bf16? i vu)
+      (put-bits! dp bf16? i du)
+      (fill-qkvd! scr qp kp vp dp bf16? (fx+ i 1) n pos qpos-u))))
+
+;; Fills f32 bias buffer of length bn.
+(def- fill-bias! ((bp int) (i i64) (bn i64)) -> nil !ffi
+  (if (fx>= i bn)
+    nil
+    (progn
+      (ffi-write-f32 bp (fx* i 4) (f64* 0.015625 (f64 (fxmod i 5))))
+      (fill-bias! bp (fx+ i 1) bn))))
+
+;; Runs HSTU_ATTN_FWD or HSTU_ATTN_BWD on one config with Q[pos] = qpos-u and returns output slot ptr.
+(def- run-hstu! ((st int) (scr int) (bf16? bool) (l i64) (d i64) (causal i64) (bias-kind i64)
+                 (bwd? bool) (pos i64) (qpos-u i64)) -> int (!io !ffi)
+  (let* ((n (fx* l (fx* 2 d)))
+         (dt (if bf16? 2 0))
+         (q (bp10-slot st dt n)) (k (bp10-slot st dt n))
+         (v (bp10-slot st dt n)) (dout (bp10-slot st dt n))
+         (off (bp10-slot st 1 2))
+         (off-p (bp10-slot-ptr off)))
+    (ffi-write-i64 off-p 8 l)
+    (fill-qkvd! scr (bp10-slot-ptr q) (bp10-slot-ptr k) (bp10-slot-ptr v) (bp10-slot-ptr dout)
+                bf16? 0 n pos qpos-u)
+    (let* ((bn (if (fx= bias-kind 1) (fx- (fx* 2 l) 1) (fx* l l)))
+           (bias (if (fx= bias-kind 0) 0 (bp10-slot st 0 bn)))
+           (bias-h (cond ((fx= bias-kind 1) 1) ((fx= bias-kind 2) -1) (t 0))))
+      (if (fx= bias-kind 0) nil (fill-bias! (bp10-slot-ptr bias) 0 bn))
+      (let ((out (bp10-hstu st (if bwd? 1 0) dout q k v off bias l d bias-h causal)))
+        (if (= out 0) (progn (c-fflush 0) (c-exit 3) 0) out)))))
+
+;; Compares clean vs NaN-poisoned outputs element by element.
+(def- cmp-out! ((fp int) (cs str) (cp int) (bp int) (bf16? bool) (bwd? bool)
+                (l i64) (d i64) (row i64) (i i64) (n i64)) -> nil (!io !ffi)
+  (if (fx>= i n)
+    nil
+    (let* ((hd (fx* 2 d))
+           (poisoned? (and (fx= (fx/ i hd) row) (fx= (fx/ (fxmod i hd) d) 1)))
+           (want (get-bits cp bf16? i))
+           (got (get-bits bp bf16? i)))
+      (if (and poisoned? (not bwd?) (not (nan32? got)))
+        (fail! fp cs "poisoned query row is not NaN (L, i)" l i)
+        nil)
+      (if (and (not poisoned?) (not (fx= want got)))
+        (fail! fp cs "unpoisoned element differs (L, i)" l i)
+        nil)
+      (cmp-out! fp cs cp bp bf16? bwd? l d row (fx+ i 1) n))))
+
+;; Checks one configuration's NaN-poisoned call against its clean twin.
+(def- check-cfg! ((fp int) (cs str) (st int) (scr int) (bf16? bool) (l i64) (d i64)
+                  (causal i64) (bias i64) (bwd? bool)) -> nil (!io !ffi)
+  (let* ((row (fx/ l 2))
+         (hd (fx* 2 d))
+         (pos (fx+ (fx* row hd) (fx+ d (fx/ d 3))))
+         (clean (run-hstu! st scr bf16? l d causal bias bwd? pos 0))
+         (bad (run-hstu! st scr bf16? l d causal bias bwd? pos 2143289344)))
+    (cmp-out! fp cs (bp10-slot-ptr clean) (bp10-slot-ptr bad) bf16? bwd? l d row 0 (fx* l hd))
+    (bp10-reset st)))
+
+;; Inner bias/causal sweep for one (bf16, L, D).
+(def- sweep-cb! ((fp int) (cs str) (st int) (scr int) (bf16? bool) (l i64) (d i64)
+                 (causal i64) (bias i64) (bwd? bool)) -> nil (!io !ffi)
+  (cond
+    ((fx>= causal 2) nil)
+    ((fx>= bias 3) (sweep-cb! fp cs st scr bf16? l d (fx+ causal 1) 0 bwd?))
+    ((and bf16? (fx= bias 2)) (sweep-cb! fp cs st scr bf16? l d causal (fx+ bias 1) bwd?))
+    (t (check-cfg! fp cs st scr bf16? l d causal bias bwd?)
+       (sweep-cb! fp cs st scr bf16? l d causal (fx+ bias 1) bwd?))))
+
+;; Sweeps D values for one (bf16, L).
+(def- sweep-ds! ((fp int) (cs str) (st int) (scr int) (bf16? bool) (l i64) (ds (list i64)) (bwd? bool))
+  -> nil (!io !ffi)
+  (if (null ds)
+    nil
+    (progn
+      (sweep-cb! fp cs st scr bf16? l (car ds) 0 0 bwd?)
+      (sweep-ds! fp cs st scr bf16? l (cdr ds) bwd?))))
+
+;; Sweeps L values for one dtype.
+(def- sweep-ls! ((fp int) (cs str) (st int) (scr int) (bf16? bool) (ls (list i64)) (ds (list i64)) (bwd? bool))
+  -> nil (!io !ffi)
+  (if (null ls)
+    nil
+    (progn
+      (sweep-ds! fp cs st scr bf16? (car ls) ds bwd?)
+      (sweep-ls! fp cs st scr bf16? (cdr ls) ds bwd?))))
+
+;; Full dtype x L x D x causal x bias sweep for fwd or bwd under armed FP traps.
+(def- bp10-sweep! ((fp int) (cs str) (bwd? bool)) -> nil (!io !ffi)
+  (bp10-arm-traps)
+  (let ((st (bp10-state-new))
+        (scr (alloc! 16 1))
+        (ls (list 5 33 40))
+        (ds (list 16 20 64)))
+    (if (= st 0) (c-exit 2) nil)
+    (sweep-ls! fp cs st scr nil ls ds bwd?)
+    (sweep-ls! fp cs st scr t ls ds bwd?)
+    (bp10-reset st)
+    (bp10-state-free st)
+    (c-free scr)))
+
+;; Runs one case in a forked child so SIGFPE isolates to that case.
+(def- run-one-case! ((name str) (bwd? bool)) -> bool (!io !ffi)
+  (c-fflush 0)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (print (cat "[FAIL] " name ": fork failed")) nil)
+      ((fx= pid 0)
+       (let ((fp (alloc! 1 4)))
+         (bp10-sweep! fp name bwd?)
+         (c-fflush 0)
+         (c-exit (if (fx= (ffi-read-i32 fp 0) 0) 0 1))
+         nil))
+      (t
+       (let* ((st-p (alloc! 1 4))
+              (wp (c-waitpid pid st-p 0))
+              (st (ffi-read-i32 st-p 0))
+              (_f (c-free st-p)))
+         (if (not (fx= wp pid))
+           (progn (print (cat "[FAIL] " name ": waitpid failed")) nil)
+           (let ((sig (fxand st 127))
+                 (code (fxand (fxshr st 8) 255)))
+             (cond
+               ((not (fx= sig 0))
+                (print (cat "[FAIL] " name ": killed by signal " (str sig)
+                            (if (fx= sig 8) " (SIGFPE: an armed FP trap fired)" "")))
+                nil)
+               ((not (fx= code 0))
+                (print (cat "[FAIL] " name ": exit status " (str code)))
+                nil)
+               (t (print (cat "[PASS] " name)) t)))))))))
+
+;; True iff name appears in args.
+(def- selected? ((name str) (args (list str))) -> bool
+  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
+
+;; Entrypoint: runs selected BP-Bug10 cases and prints M13_BP_BUG10_DRIVER_OK on success.
+(def main () -> i64 (!io !ffi)
+  (print (if (not (fx= (bp10-has-avx512) 0))
+           "[INFO] AVX-512F kernels compiled in"
+           "[INFO] no AVX-512F kernels in this build (scalar paths only)"))
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (all? (null args))
+         (b0 (if (or all? (selected? "fwd-nan" args)) (if (run-one-case! "fwd-nan" nil) 0 1) 0))
+         (b1 (if (or all? (selected? "bwd-nan" args)) (if (run-one-case! "bwd-nan" t) 0 1) 0))
+         (bad (fx+ b0 b1)))
+    (if (fx> bad 0)
+      (progn (print (cat (str bad) " case(s) failed")) 1)
+      (progn (print "M13_BP_BUG10_DRIVER_OK") 0))))

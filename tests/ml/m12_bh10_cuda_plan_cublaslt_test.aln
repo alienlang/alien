@@ -13,7 +13,7 @@
 ;;;      before allocating (ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC keeps the old path from mallocing 8 GiB).
 ;;;   4. PADDED_TO_JAGGED with L = 2^62, D = 1: (size_t)L * 4 wrapped to 0, so the host batch_id
 ;;;      prefill smashed the heap (daemon crash); it now fails closed. EMBEDDING_BAG(_BWD) refuse B > 2^31-1.
-;;;   5. tests/ml/fixtures/m12_bh10_lt_bufs_unit.c (ASan when available): per-stream cuBLASLt buffers are
+;;;   5. tests/ml/fixtures/m12_bh10_lt_bufs_unit.aln (ASan when available): per-stream cuBLASLt buffers are
 ;;;      freed on STREAM_FREE over 25+ cycles, retired while a CUDA Graph is live (a recycled CUstream
 ;;;      gets fresh buffers), refused for a cold stream during capture, and reaped by the last graph.
 ;;;   6. Every session ends with active_handles=0 and still answers INFO (no crash, no leaked slot).
@@ -178,24 +178,84 @@
     (print "[BH10] PADDED_TO_JAGGED L=2^62 and EMBEDDING_BAG B=2^31 fail closed PASS")
     t))
 
-;; Builds the cuBLASLt buffer unit test (ASan+UBSan via ALIEN_ML_SAN_CC or clang when its sanitizer runtime works,
-;; else a plain build) and requires its pass marker.
+;; Razor-thin C boundary shim exposing RtState/RtCublasLt struct fields and counting CUDA stubs.
+(def- bh10-lt-shim-src () -> str
+  (cat "#define main alien_ml_rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "static long g_live_allocs;\n"
+       "static CUresult bh10_alloc(CUdeviceptr *p, size_t n) { void *q = malloc(n ? n : 1); if (!q) return 2; *p = (CUdeviceptr)(uintptr_t)q; g_live_allocs++; return CUDA_SUCCESS; }\n"
+       "static CUresult bh10_free(CUdeviceptr p) { if (p) { free((void *)(uintptr_t)p); g_live_allocs--; } return CUDA_SUCCESS; }\n"
+       "static CUresult bh10_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }\n"
+       "static cublasStatus_t bh10_tr_destroy(RtLtTransform t) { (void)t; return CUBLAS_STATUS_SUCCESS; }\n"
+       "RtState *bh10_shim_init(void) {\n"
+       "  RtState *st = (RtState *)calloc(1, sizeof(RtState));\n"
+       "  struct RtCublasLt *lt = (struct RtCublasLt *)calloc(1, sizeof(struct RtCublasLt));\n"
+       "  if (!st || !lt) { free(st); free(lt); return NULL; }\n"
+       "  st->is_cuda = true; st->cu.loaded = true; st->cu.cuMemAlloc_v2 = bh10_alloc;\n"
+       "  st->cu.cuMemFree_v2 = bh10_free; st->cu.cuStreamSynchronize = bh10_sync;\n"
+       "  st->cublaslt = lt; lt->transpose = (RtLtTransform)(uintptr_t)0x10; lt->transform_destroy = bh10_tr_destroy;\n"
+       "  return st;\n"
+       "}\n"
+       "void bh10_shim_free_state(RtState *st) { free(st); }\n"
+       "void bh10_shim_set_stream(RtState *st, uint64_t s) { st->cu.stream = (CUstream)(uintptr_t)s; }\n"
+       "void bh10_shim_set_capturing(RtState *st, int32_t v) { st->cu.is_capturing = v != 0; }\n"
+       "void bh10_shim_set_cgraph1(RtState *st, int32_t u, int32_t id) { st->cgraphs[1].in_use = u != 0; st->cgraphs[1].id = id; st->live_cgraph_count = u ? 1 : 0; }\n"
+       "RtLtStreamBufs *bh10_shim_stream_bufs(RtState *st) { char e[256]; return rt_lt_stream_bufs(st, e, sizeof(e)); }\n"
+       "uint64_t bh10_shim_bufs_ws(RtLtStreamBufs *b) { return (uint64_t)b->workspace; }\n"
+       "int32_t bh10_shim_prep_transpose(RtState *st, RtLtStreamBufs *b, uint64_t n) { char e[256]; return rt_lt_prepare_transpose(st, b, (size_t)n, e, sizeof(e)) ? 1 : 0; }\n"
+       "void bh10_shim_on_stream_free(RtState *st, uint64_t s) { rt_cublaslt_on_stream_free(st, (CUstream)(uintptr_t)s); }\n"
+       "int32_t bh10_shim_cgraph_discard(RtState *st, int32_t id) { return rt_cgraph_discard(st, id) ? 1 : 0; }\n"
+       "void bh10_shim_shutdown(RtState *st) { rt_cublaslt_shutdown(st); }\n"
+       "int64_t bh10_shim_stat(RtState *st, int32_t w) {\n"
+       "  struct RtCublasLt *lt = st->cublaslt;\n"
+       "  if (w == 0) return (int64_t)g_live_allocs;\n"
+       "  if (w == 1) return lt ? (int64_t)lt->n_bufs : -1;\n"
+       "  if (w == 2) return lt ? (int64_t)lt->n_retired : -1;\n"
+       "  return lt ? 1 : 0;\n"
+       "}\n"))
+
+;; Builds the Pure-Alien cuBLASLt buffer unit test (ASan+UBSan via ALIEN_ML_SAN_CC or clang when its sanitizer
+;; runtime works, else a plain build) and requires its pass marker.
 (def- lt-bufs-unit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((san-cc (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") dir))
+  (let* ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (san-cc (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") dir))
          (asan (fx> (len san-cc) 0))
          (_skip (if asan nil (print "[SKIP] BH10 cuBLASLt buffer unit ASan+UBSan: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)")))
+         (shim-c (sh/path-join dir "bh10_lt_shim.c"))
+         (aln-o (sh/path-join dir "m12_bh10_lt_bufs_unit.o"))
          (bin (sh/path-join dir "m12_bh10_lt_bufs_unit"))
+         (_ws (write-file shim-c (bh10-lt-shim-src)))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m12_bh10_lt_bufs_unit.aln"
+                                "--out-obj" aln-o) ""))
+         (_ab (check (cat "compile m12_bh10_lt_bufs_unit.aln: " (at ab 2)) (fx= 0 (at ab 0))))
          (flags (if asan
                   (list san-cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
                   (list (cc-bin) "-std=c11" "-O1")))
          (b (sh/exec-cmd (append flags
-                                 (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" "tests/ml/fixtures/m12_bh10_lt_bufs_unit.c"
+                                 (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim-c aln-o
                                        "-o" bin "-pthread" "-ldl" "-lm"))
                          ""))
          (_b (check (cat "build lt bufs unit: " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) ""))
          (_r (check (cat "lt bufs unit: " (at r 1) (at r 2))
-                    (and (fx= 0 (at r 0)) (s/contains (at r 1) "BH10_LT_UNIT_PASSED")))))
+                    (and (fx= 0 (at r 0)) (s/contains (at r 1) "BH10_LT_UNIT_PASSED"))))
+         (vg (sh/which "valgrind"))
+         (_vg (if (null vg)
+                (print "[SKIP] BH10 cuBLASLt buffer unit Valgrind Memcheck: valgrind not found")
+                (let* ((vbin (if asan (sh/path-join dir "m12_bh10_lt_bufs_unit_vg") bin))
+                       (_vb (if asan
+                              (let ((vb (sh/exec-cmd (list (cc-bin) "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                                           "-Iext/ml" shim-c aln-o "-o" vbin "-pthread" "-ldl" "-lm") "")))
+                                (check (cat "build lt bufs unit (valgrind): " (at vb 2)) (fx= 0 (at vb 0))))
+                              t))
+                       (vr (sh/exec-cmd (list (str vg) "--leak-check=full"
+                                              "--errors-for-leak-kinds=definite,indirect"
+                                              "--error-exitcode=99" vbin) "")))
+                  (check (cat "lt bufs unit Valgrind Memcheck: " (at vr 1) (at vr 2))
+                         (and (fx= 0 (at vr 0)) (s/contains (at vr 1) "BH10_LT_UNIT_PASSED")))
+                  (print "[BH10] cuBLASLt per-stream buffer unit (Valgrind Memcheck: 0 errors, 0 leaks) PASS")))))
     (print (cat "[BH10] cuBLASLt per-stream buffer unit (" (if asan "ASan+UBSan" "no sanitizer") ") PASS"))
     t))
 
