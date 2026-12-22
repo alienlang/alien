@@ -102,7 +102,7 @@
   ;; plus unique keys and no b64 extension.
   (def- jwt-hs256-header-ok-p ((token str) (d1 i64)) -> bool
     (let ((expected (jwt-hs256-hdr-b64)))
-      (or (and (fx= d1 (len expected)) (string-eq-at token 0 expected))
+      (or (and (fx= d1 (len expected)) (auth-ct-eq (sub token 0 d1) expected))
           (match (crypto/base64url-nopad-decode (sub token 0 d1))
             ((res/Err _) nil)
             ((res/Ok htxt)
