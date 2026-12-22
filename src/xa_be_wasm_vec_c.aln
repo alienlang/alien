@@ -139,6 +139,7 @@
                     (b14-nm (if (fx= (xa-list-len t12) 3) (nth 1 (nth 1 t12)) nil)))
                (if (and j0d (equal (get uc j0d) 1) (equal (str (xa-air-inst-op j0)) "l.eq") (fx= (xa-list-len ja) 2)
                         (eq (xa-air-v-op-tag (nth 0 ja)) 'var) (equal (xa-air-v-op-arg1 (nth 0 ja)) ta_v)
+                        (equal (get uc ta_v) 2)
                         (eq (xa-air-v-op-tag (nth 1 ja)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 ja)) 6)
                         (fx= (xa-list-len jta) 3) (eq (xa-air-v-op-tag (nth 0 jta)) 'var)
                         (equal (xa-air-v-op-arg1 (nth 0 jta)) j0d) (null (nth 2 (nth 1 jta)))
