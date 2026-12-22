@@ -2195,11 +2195,6 @@
               (and (equal top "tailcall") (equal (xa-air-v-callee-name targs) nm)))
         nil
         (xa-air-pwf-ptw-no-self-call-p blks (fx+ b 1) nb nm)))))
-;; True when any block in `blks` jumps to `b0n` (i.e., block 0 is a loop header needing a pre-entry block).
-(def- xa-air-pwf-ptw-b0-reentered-p (blks b nb b0n)
-  (if (fx>= b nb) nil
-    (let* ((term (xa-air-blk-term (vec-ref blks b))) (targs (if (null term) nil (xa-air-term-args term))))
-      (if (xa-air-pwf-ptw-ops-hit-blk-p targs b0n) t (xa-air-pwf-ptw-b0-reentered-p blks (fx+ b 1) nb b0n)))))
 ;; Build pre-entry params `ptwc_0..`, materialized `(h.const (i k))` insts for constant-fixnum entry args, and jump args.
 ;; Returns `(list params insts vars changed)` so `ptwc_pre0` is non-empty and passes literal `h.const` into block 0.
 (def- xa-air-pwf-ptw-cpre-build (ps idx orig cam pacc iacc vacc chg)
@@ -2233,14 +2228,6 @@
     ((let ((ins (xa-air-v-inst-at insts i)))
        (and (equal (xa-air-pwf-op ins) "call") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) nm))) t)
     (t (xa-air-pwf-ptw-insts-call-p insts (fx+ i 1) n nm))))
-;; True when any `blk-ref` in `ops` targets `b0n`.
-(def- xa-air-pwf-ptw-ops-hit-blk-p (ops b0n)
-  (cond
-    ((null ops) nil)
-    ((and (pairp (car ops)) (eq (car (car ops)) 'blk-ref) (equal (nth 1 (car ops)) b0n)) t)
-    ((and (pairp (car ops)) (eq (car (car ops)) 'sw-arm))
-     (xa-air-pwf-ptw-ops-hit-blk-p (cons (nth 2 (car ops)) (cdr ops)) b0n))
-    (t (xa-air-pwf-ptw-ops-hit-blk-p (cdr ops) b0n))))
 ;; Push vector elements `i..n-1` of a static `mod-data` payload onto worklist `wl`.
 (def xa-air-pwf-ptw-esc-push-vec (v (i i64) (n i64) wl)
   (if (fx>= i n) wl (xa-air-pwf-ptw-esc-push-vec v (fx+ i 1) n (cons (vec-ref v i) wl))))
@@ -2298,7 +2285,7 @@
       (if (not ok)
         (xa-air-pwf-ptw-apply-cargs (cdr fns) esc cam wtbl (cons fn acc))
         (let* ((b0 (vec-ref blks 0)) (b0n (xa-air-blk-name b0)))
-          (if (not (xa-air-pwf-ptw-b0-reentered-p blks 0 nb b0n))
+          (if (not (xa-air-r17sp-has-b0-back-p blks 0 nb b0n))
             (let ((pr (xa-air-pwf-ptw-tag-cparams (xa-air-blk-params b0) 0 nm cam nil nil)))
               (if (not (cdr pr))
                 (xa-air-pwf-ptw-apply-cargs (cdr fns) esc cam wtbl (cons fn acc))
@@ -2415,7 +2402,7 @@
                          (ev1 (if on-p (xa-on-record-ptw-twins pre (cdr mk) ev0) nil))
                          (mk0 (if (eq esc0 'overflow) (car mk)
                                 (let ((ext-esc (xa-air-pwf-ext-refs-hfns (cdr pt) esc0)))
-                                  (xa-air-ipa-len-range-l-ptw-par (car mk) mod-data ext-esc))))
+                                  (xa-air-pwf-ipa-ptw-sub (car mk) keep mod-data ext-esc))))
                          (lfns1 (xa-air-ipa-svnm-promote-x64 mk0)))
                     (list (cdr pt) lfns1 (cdr mk) ev1)))))))))))
 ;; Selective module-wide PTW pre-pass with optional opt-notes `on-p` (wrapper over `xa-air-pwf-ptw-par-prep-kd`).
