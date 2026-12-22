@@ -1169,24 +1169,68 @@
 (def- pt-acc! ((st int) (c str) (n i64)) -> bool (!io !ffi)
   (ck! (acc-p st 9 128 c n t) (cat "pt/opt accept: " c)))
 
-;; The optimizer function body of RT_CUDA_OPTIM_PTX between its .entry and the next .entry.
+;; The optimizer function body between its .entry and the next .entry (or EOF for the last entry).
 (def- entry-body ((ptx str) (name str)) -> str
   (let* ((gs (string-find ptx (cat ".visible .entry " name "(") 0))
          (ge (if (fx< gs 0) -1 (string-find ptx ".visible .entry " (fx+ gs 1)))))
-    (if (or (fx< gs 0) (fx< ge 0)) "" (sub ptx gs ge))))
+    (if (fx< gs 0) "" (sub ptx gs (if (fx< ge 0) (len ptx) ge)))))
 
-;; Checked-in optimizer PTX: NaN-propagating min clips (train module and the two-stage multi-tensor grad norm).
+;; True when cur is `min.NaN.f32 <dst>, <a_op>, <b_op>;` whose bound operand is literally 0f3F800000
+;; (inline immediate or loaded by `mov.f32 <bound_reg>, 0f3F800000;` on the immediately preceding line).
+(def- min-nan-bound-one-p ((prev str) (cur str)) -> bool
+  (let* ((tr (s/trim cur))
+         (ok-hd (and (s/starts-with tr "min.NaN.f32 ") (s/ends-with tr ";"))))
+    (if (not ok-hd)
+      nil
+      (let* ((ops (s/trim (sub tr 12 (fx- (len tr) 1))))
+             (c1 (string-find ops "," 0))
+             (c2 (if (fx< c1 0) -1 (string-find ops "," (fx+ c1 1))))
+             (c3 (if (fx< c2 0) -1 (string-find ops "," (fx+ c2 1)))))
+        (if (or (fx< c1 0) (fx< c2 0) (fx>= c3 0))
+          nil
+          (let* ((a-op (s/trim (sub ops (fx+ c1 1) c2)))
+                 (b-op (s/trim (sub ops (fx+ c2 1) (len ops))))
+                 (p-tr (s/trim prev)))
+            (or (equal b-op "0f3F800000")
+                (equal a-op "0f3F800000")
+                (equal p-tr (cat "mov.f32 " b-op ", 0f3F800000;"))
+                (equal p-tr (cat "mov.f32 " a-op ", 0f3F800000;")))))))))
+
+;; Scans fn-body lines verifying >=1 min.NaN.f32 bound to 1.0f (0f3F800000), every min.NaN.f32 bound to 1.0f,
+;; and zero non-NaN min.f32 instructions.
+(def- optim-gnorm-scan ((ls (list str)) (prev str) (hits i64)) -> bool
+  (if (null ls)
+    (fx> hits 0)
+    (let ((tr (s/trim (car ls))))
+      (cond
+        ((fx= (len tr) 0) (optim-gnorm-scan (cdr ls) prev hits))
+        ((has tr "min.f32") nil)
+        ((s/starts-with tr "min.NaN.f32 ")
+         (if (min-nan-bound-one-p prev tr)
+           (optim-gnorm-scan (cdr ls) tr (fx+ hits 1))
+           nil))
+        (t (optim-gnorm-scan (cdr ls) tr hits))))))
+
+;; Generated optimizer PTX: NaN-propagating 1.0f min clips (train module and two-stage multi-tensor grad norm),
+;; plus mutant checks proving 2.0f clamp / wrong-register / non-NaN min.f32 mutants fail closed.
 (def- optim-ptx! ((st int)) -> bool (!io !ffi)
   (let ((tm (cstr (b-get st 46))) (op (cstr (b-get st 47))))
-    (ck! (and (has tm "min.NaN.f32  %f132, %f47, 0f3F800000;") (not (has tm "min.f32  %f132, %f47, 0f3F800000;")))
-         "RT_TRAIN_OPT_MODULE NaN clip")
+    (ck! (optim-gnorm-ok (entry-body tm "alien_train_span_adamw")) "RT_TRAIN_OPT_MODULE NaN clip")
     (ck! (optim-gnorm-ok (entry-body op "alien_optim_gnorm_f32")) "alien_optim_gnorm_f32 NaN clip")
     (ck! (optim-gnorm-ok (entry-body op "alien_optim_gnorm_bf16")) "alien_optim_gnorm_bf16 NaN clip")
+    (ck! (fx> (len (entry-body op "alien_optim_zero")) 0) "entry-body slices last entry to EOF")
+    (ck! (not (optim-gnorm-ok "mov.f32 %f0, 0f3F800000;\nmov.f32 %tf0, 0f40000000;\nmin.NaN.f32 %tf1, %vf9, %tf0;\n"))
+         "optim-gnorm-ok rejects 2.0f clamp mutant")
+    (ck! (not (optim-gnorm-ok "mov.f32 %f0, 0f3F800000;\nmin.NaN.f32 %tf1, %vf9, 0f40000000;\n"))
+         "optim-gnorm-ok rejects inline 2.0f clamp mutant")
+    (ck! (not (optim-gnorm-ok "mov.f32 %tf9, 0f3F800000;\nmin.NaN.f32 %tf1, %vf9, %tf0;\n"))
+         "optim-gnorm-ok rejects mismatched-register clamp mutant")
+    (ck! (not (has tm "min.f32")) "RT_TRAIN_OPT_MODULE has no non-NaN min")
     (ck! (not (has op "min.f32")) "RT_CUDA_OPTIM_PTX has no non-NaN min")))
 
-;; A grad-norm entry body propagates NaN in clip_coef.
+;; An optimizer clip entry body propagates NaN in clip_coef via min.NaN.f32 strictly bound to 1.0f (0f3F800000).
 (def- optim-gnorm-ok ((fn-body str)) -> bool
-  (and (fx> (len fn-body) 0) (has fn-body "min.NaN.f32 %f13, %f15, 0f3F800000;") (not (has fn-body "min.f32 "))))
+  (and (fx> (len fn-body) 0) (optim-gnorm-scan (s/split-lines fn-body) "" 0)))
 
 ;; rt_st_slots_overlap: same slot, distinct overlapping DLPack views, and adjacency.
 (def- st-overlap! ((st int)) -> bool (!io !ffi)

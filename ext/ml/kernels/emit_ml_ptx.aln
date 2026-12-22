@@ -15,7 +15,8 @@
 ;;;            quant-suite, sparse24, cublaslt-fp4, flash-bwd-v2, moe-w4-tc,
 ;;;            whisper, omni, deepseek-mla, recsys-quant, vlm, ep8-train,
 ;;;            mamba2, train-fused, mxfp4, safetensors, sampling, llama4,
-;;;            flash-fa4-cg2-sm100, bulk-io, streams, dist-twoshot, elastic-tbe
+;;;            flash-fa4-cg2-sm100, bulk-io, streams, dist-twoshot, elastic-tbe,
+;;;            cuda-optim
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -83,6 +84,7 @@
 (import emit_streams :as strm)
 (import emit_dist_twoshot :as ts2)
 (import emit_elastic_tbe :as etbe)
+(import emit_cuda_optim :as copt)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
 (import sh :as sh)
@@ -306,6 +308,7 @@
         (list "streams" "rt_cuda_streams_ptx.h" (lambda () -> str (strm/emit-streams-ptx-header)))
         (list "dist-twoshot" "rt_dist_twoshot_gen_ptx.h" (lambda () -> str (ts2/emit-dist-twoshot-ptx-header)))
         (list "elastic-tbe" "rt_cuda_elastic_tbe_ptx.h" (lambda () -> str (etbe/emit-elastic-tbe-ptx-header)))
+        (list "cuda-optim" "rt_cuda_optim_ptx.h" (lambda () -> str (copt/emit-cuda-optim-ptx-header)))
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 
