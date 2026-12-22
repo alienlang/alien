@@ -1,0 +1,869 @@
+;;; Pure, zero-alloc, single-pass O(n) ITU-T T.81 / JFIF 1.02 Strict Anti-CVE JPEG
+;;; Validator & Minimal 1x1 Baseline Grayscale Encoder
+;;; (`--caps none --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
+;;; Scope & Profile Constraints:
+;;;   - Header/marker/scan framing validator (MCU-level RST spacing and Huffman
+;;;     bitstream decoding are entropy-decoder-only invariants, not header framing).
+;;;   - Progressive scan history tracks per-component DC successive-approximation
+;;;     bitplanes (`Ah == prev_Al`, `Al == Ah - 1`) and per-component AC initial-
+;;;     before-refinement (not per-coefficient `1..63` spectral-band history,
+;;;     preserving zero-alloc O(1) framing state).
+;;;   - Strict profile: exact SOI (0xFF 0xD8) at `pos`, <= 16 consecutive 0xFF fill
+;;;     bytes, frame-wide MCU budget sum(H_i*V_i) <= 10, and all frame DQTs present
+;;;     before the first SOS.
+;;; Error codes:
+;;;   -1 bad bounds/flags/caps/undersized meta (< 12 slots),
+;;;   -2 missing SOI (0xFF 0xD8), truncated marker/segment, or EOF before EOI (0xFF 0xD9),
+;;;   -3 stray non-marker garbage, excessive 0xFF fill bytes (> 16), or trailing bytes after EOI,
+;;;   -4 invalid dimensions (0 or > max-dim), pixel count > max-pixels, or decoded bytes > max-decoded-bytes
+;;;      (using 2 bytes/sample for 12-bit frames and 1 byte/sample for 8-bit frames),
+;;;   -5 invalid SOF precision (SOF0 strictly 8-bit; 12-bit only on SOF2+flag), comps/length/sampling (1..4)/MCU (> 10)/dup CID/bad Tq,
+;;;   -6 duplicate or unsupported SOF mode (arithmetic/hierarchical/differential/lossless, or SOF2 without flag),
+;;;   -7 invalid DQT table framing/Pq/Tq, Pq=1 in 8-bit frame, zero quantization entry (div-by-zero CVE), or missing DQT at SOS,
+;;;   -8 invalid DHT table framing/Tc/Th (Th in 0..1 for SOF0), 0 symbols or sum > 256, Kraft >= 65536, or invalid DC/AC symbol values,
+;;;   -9 invalid SOS header (before SOF, bad length/Ns/Cs/order/Td/Ta, missing DHT, bad Ss/Se/Ah/Al,
+;;;      progressive AC-before-DC or refine-before-initial, or baseline SOF0 missing component at EOI),
+;;;  -10 entropy scan framing error (empty ECS, invalid unstuffed 0xFF <xx>, bad/out-of-seq RSTm, excessive fill, EOF),
+;;;  -11 scan/frame policy error (scans > max-scans, EOI with 0 scans, or invalid DRI length != 4),
+;;;  -12 APP/COM metadata segment length < 2 or cumulative metadata bytes > max-meta-bytes,
+;;;  -13 illegal/reserved marker (nested SOI, out-of-scan RSTm, TEM, reserved 0x02..0xBF/0xF0..0xFD),
+;;;  -14 encoder error (gray not in 0..255, bad wp, or undersized dst; dst left untouched).
+;;; Flags (strictly 0..63):
+;;;   1=ALLOW-PROGRESSIVE (SOF2), 2=ALLOW-TRAILING, 4=ALLOW-CMYK (4 comps),
+;;;   8=ALLOW-DEFAULT-DHT (MJPEG default tables 0..1), 16=ALLOW-RST-NO-DRI, 32=ALLOW-12BIT (12-bit SOF2 & Pq=1 DQT).
+;;; Meta `!i64-vec` layout (length >= 12):
+;;;   [0]=rc (0 ok, <0 err), [1]=width, [2]=height, [3]=comps, [4]=sof-marker, [5]=scans,
+;;;   [6]=dqt-mask, [7]=dht-dc-mask, [8]=dht-ac-mask, [9]=dri, [10]=meta-bytes, [11]=end-pos.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module jpeg_checked
+  (import result :as res)
+  (export jpeg-flags-valid? jpeg-meta-new jpeg-meta-rc jpeg-err-msg
+          jpeg-validate-into jpeg-validate jpeg-valid? jpeg-validate-checked
+          jpeg-encode-1x1-gray-size jpeg-encode-1x1-gray-check jpeg-encode-1x1-gray-into)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Bitmasks & Metadata Helpers
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  (def- be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+  (def- max-fixnum () -> i64 1152921504606846975)
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  ;; True when `flags` only sets known bits `0..5` (`0 <= flags <= 63`).
+  (def jpeg-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 63)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (if (or (< flags 0) (<= bit 0)) nil (= (mod (/ flags bit) 2) 1)))
+
+  (def- bit4 ((k i64)) -> i64
+    (case k (0 1) (1 2) (2 4) (3 8) (else 0)))
+
+  (def- mask-has? ((m i64) (k i64)) -> bool
+    (let ((b (bit4 k)))
+      (if (or (< m 0) (= b 0)) nil (= (mod (/ m b) 2) 1))))
+
+  (def- mask-set ((m i64) (k i64)) -> i64
+    (if (mask-has? m k) m (+ m (bit4 k))))
+
+  (def- mask-subset? ((req i64) (have i64)) -> bool
+    (and (or (not (mask-has? req 0)) (mask-has? have 0))
+         (or (not (mask-has? req 1)) (mask-has? have 1))
+         (or (not (mask-has? req 2)) (mask-has? have 2))
+         (or (not (mask-has? req 3)) (mask-has? have 3))))
+
+  (def- mask-or ((a i64) (b i64)) -> i64
+    (let* ((m0 (if (mask-has? b 0) (mask-set a 0) a))
+           (m1 (if (mask-has? b 1) (mask-set m0 1) m0))
+           (m2 (if (mask-has? b 2) (mask-set m1 2) m1)))
+      (if (mask-has? b 3) (mask-set m2 3) m2)))
+
+  (def- masks-overlap? ((a i64) (b i64)) -> bool
+    (or (and (mask-has? a 0) (mask-has? b 0))
+        (and (mask-has? a 1) (mask-has? b 1))
+        (and (mask-has? a 2) (mask-has? b 2))
+        (and (mask-has? a 3) (mask-has? b 3))))
+
+  (def- all-comps-mask ((comps i64)) -> i64
+    (case comps (1 1) (2 3) (3 7) (4 15) (else 0)))
+
+  (def- pow16 ((k i64)) -> i64
+    (case k (0 1) (1 16) (2 256) (3 4096) (else 0)))
+
+  (def- dc-al-get ((dc-al i64) (k i64)) -> i64
+    (let ((p (pow16 k)))
+      (if (= p 0) -1 (mod (/ dc-al p) 16))))
+
+  (def- dc-al-set ((dc-al i64) (k i64) (al i64)) -> i64
+    (let ((p (pow16 k)))
+      (if (= p 0) dc-al (+ dc-al (* (- al (dc-al-get dc-al k)) p)))))
+
+  (def- dc-al-update-mask ((dc-al i64) (cmask i64) (al i64)) -> i64
+    (let* ((a0 (if (mask-has? cmask 0) (dc-al-set dc-al 0 al) dc-al))
+           (a1 (if (mask-has? cmask 1) (dc-al-set a0 1 al) a0))
+           (a2 (if (mask-has? cmask 2) (dc-al-set a1 2 al) a1)))
+      (if (mask-has? cmask 3) (dc-al-set a2 3 al) a2)))
+
+  (def- dc-al-match-mask? ((dc-al i64) (cmask i64) (ah i64)) -> bool
+    (and (or (not (mask-has? cmask 0)) (= (dc-al-get dc-al 0) ah))
+         (or (not (mask-has? cmask 1)) (= (dc-al-get dc-al 1) ah))
+         (or (not (mask-has? cmask 2)) (= (dc-al-get dc-al 2) ah))
+         (or (not (mask-has? cmask 3)) (= (dc-al-get dc-al 3) ah))))
+
+  (def- pow256 ((idx i64)) -> i64
+    (case idx (0 1) (1 256) (2 65536) (3 16777216) (else 0)))
+
+  (def- cid-at ((cids i64) (idx i64)) -> i64
+    (let ((p (pow256 idx)))
+      (if (= p 0) -1 (mod (/ cids p) 256))))
+
+  ;; Allocate a fresh reusable 12-slot `!i64-vec` metadata buffer for `jpeg-validate-into`.
+  (def jpeg-meta-new () -> !i64-vec
+    (i64-vec-make 12 -1))
+
+  ;; Read status code from `meta[0]` (`0` on success, `< 0` on error, `-1` if `< 12` slots).
+  (def jpeg-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 12) -1 (get-i64 meta 0)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)
+                    (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 12)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64
+                    (put-i64
+                      (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                      4 s4)
+                    5 s5)
+                  6 s6)
+                7 s7)
+              8 s8)
+            9 s9)
+          10 s10)
+        11 s11)))
+
+  ;; Clear slots [0..rem) of an undersized (< 12) meta buffer to -1 (tail-recursive, zero-alloc).
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  ;; Clear all slots 0..len(meta)-1 of an undersized (< 12) meta buffer to -1.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Map a negative error code (`-1 .. -14`) to a static diagnostic string.
+  (def jpeg-err-msg ((rc i64)) -> str
+    (case rc
+      (-1 "jpeg: bad bounds, flags, caps, or metadata buffer")
+      (-2 "jpeg: missing SOI, truncated segment, or EOF before EOI")
+      (-3 "jpeg: stray garbage, excessive 0xFF fill, or trailing bytes")
+      (-4 "jpeg: invalid dimensions, pixel cap, or decoded-bytes cap")
+      (-5 "jpeg: invalid SOF precision, components, sampling, or MCU budget")
+      (-6 "jpeg: duplicate or unsupported SOF/coding mode")
+      (-7 "jpeg: invalid DQT table, zero quantization entry, or missing DQT")
+      (-8 "jpeg: invalid DHT table, symbol count > 256, or Kraft overflow")
+      (-9 "jpeg: invalid SOS header, component selector, DHT ref, or spectral range")
+      (-10 "jpeg: invalid entropy scan marker, RST sequence, or scan EOF")
+      (-11 "jpeg: scan limit exceeded, EOI with zero scans, or bad DRI")
+      (-12 "jpeg: invalid APP/COM length or metadata budget exceeded")
+      (-13 "jpeg: illegal or reserved JPEG marker")
+      (-14 "jpeg: encoder invalid pixel or undersized destination buffer")
+      (else "jpeg: invalid JPEG stream")))
+
+  ;; 2. Marker Classification & Bounded 0xFF Fill-Byte Scanner
+  (def- unsupported-sof-marker? ((m i64)) -> bool
+    (or (= m 193) (= m 195)
+        (and (>= m 197) (<= m 199))
+        (and (>= m 201) (<= m 207))
+        (= m 220) (= m 222) (= m 223)))
+
+  (def- app-or-com-marker? ((m i64)) -> bool
+    (or (and (>= m 224) (<= m 239)) (= m 254)))
+
+  (def- valid-post-scan-marker? ((m i64)) -> bool
+    (or (= m 217) (= m 218) (= m 219) (= m 196) (= m 221) (app-or-com-marker? m)))
+
+  ;; Skip up to 16 consecutive 0xFF fill bytes starting at `i` (first byte after initial 0xFF).
+  ;; Returns index of first non-0xFF byte (`>= 0`), `-2` on EOF, or `-3` on >16 fill bytes.
+  (def- skip-ff-loop ((buf &u8-vec) (i i64) (end i64) (fills i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -2)
+      ((>= i end) -2)
+      ((= (get-u8 buf i) 255)
+       (if (>= fills 16) -3 (skip-ff-loop buf (+ i 1) end (+ fills 1) (- rem 1))))
+      (t i)))
+
+  ;; 3. DQT (0xFFDB) & DHT (0xFFC4) Table Integrity Validators
+  ;; Verify all 64 quantization entries are strictly non-zero (blocks divide-by-zero CVEs).
+  (def- dqt-nonzero-loop ((buf &u8-vec) (i i64) (step i64) (cnt i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((<= cnt 0) t)
+      ((= (if (= step 1) (get-u8 buf i) (be16 buf i)) 0) nil)
+      (t (dqt-nonzero-loop buf (+ i step) step (- cnt 1) (- rem 1)))))
+
+  ;; Parse one or more quantization tables in [cur .. seg-end); returns dqt-mask + seen-pq1*16 or -7.
+  (def- parse-dqt-loop ((buf &u8-vec) (cur i64) (seg-end i64) (allow-pq1 bool)
+                        (mask i64) (seen-pq1 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur seg-end) (+ mask (* seen-pq1 16)))
+      ((<= rem 0) -7)
+      ((> cur seg-end) -7)
+      (t
+       (let* ((pt (get-u8 buf cur))
+              (pq (/ pt 16))
+              (tq (mod pt 16)))
+         (cond
+           ((> tq 3) -7)
+           ((= pq 0)
+            (if (or (> (+ cur 65) seg-end) (not (dqt-nonzero-loop buf (+ cur 1) 1 64 64)))
+              -7
+              (parse-dqt-loop buf (+ cur 65) seg-end allow-pq1 (mask-set mask tq) seen-pq1 (- rem 1))))
+           ((and (= pq 1) allow-pq1)
+            (if (or (> (+ cur 129) seg-end) (not (dqt-nonzero-loop buf (+ cur 1) 2 64 64)))
+              -7
+              (parse-dqt-loop buf (+ cur 129) seg-end allow-pq1 (mask-set mask tq) 1 (- rem 1))))
+           (t -7))))))
+
+  ;; Sum L_1..L_16 symbol counts and enforce sum <= 256 and strict Kraft sum < 65536 (T.81 C.2).
+  (def- dht-counts-loop ((buf &u8-vec) (i i64) (k i64) (sum i64) (kraft i64)
+                         (weight i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) sum)
+      ((>= k 16) sum)
+      (t
+       (let* ((lk (get-u8 buf (+ i k)))
+              (nsum (+ sum lk))
+              (nkraft (+ kraft (* lk weight))))
+         (if (or (> nsum 256) (>= nkraft 65536))
+           -8
+           (dht-counts-loop buf i (+ k 1) nsum nkraft (/ weight 2) (- rem 1)))))))
+
+  ;; Classify one DHT symbol byte: returns 0 (baseline-valid), 1 (12-bit-only), 2 (progressive EOBRUN), or -8 (illegal).
+  (def- dht-sym-check ((sym i64) (tc i64) (allow-12 bool) (allow-eob bool)) -> i64
+    (if (= tc 0)
+      (cond
+        ((<= sym 11) 0)
+        ((and allow-12 (<= sym 15)) 1)
+        (t -8))
+      (let ((ssss (mod sym 16)))
+        (cond
+          ((or (= sym 0) (= sym 240)) 0)
+          ((= ssss 0) (if allow-eob 2 -8))
+          ((<= ssss 10) 0)
+          ((and allow-12 (<= ssss 14)) 1)
+          (t -8)))))
+
+  ;; Validate DHT symbol values in [i .. i+cnt): returns 2-bit seen-bits (bit0=12bit, bit1=prog-eobrun) or -8.
+  (def- dht-syms-loop ((buf &u8-vec) (i i64) (cnt i64) (tc i64) (allow-12 bool) (allow-eob bool)
+                       (seen-bits i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) seen-bits)
+      ((<= cnt 0) seen-bits)
+      (t
+       (let ((r (dht-sym-check (get-u8 buf i) tc allow-12 allow-eob)))
+         (if (< r 0)
+           -8
+           (let ((nb (cond
+                       ((= r 1) (if (= (mod seen-bits 2) 0) (+ seen-bits 1) seen-bits))
+                       ((= r 2) (if (= (mod (/ seen-bits 2) 2) 0) (+ seen-bits 2) seen-bits))
+                       (t seen-bits))))
+             (dht-syms-loop buf (+ i 1) (- cnt 1) tc allow-12 allow-eob nb (- rem 1))))))))
+
+  ;; Parse one or more Huffman tables in [cur .. seg-end); returns dc + ac*16 + seen_bits*256 or -8.
+  (def- parse-dht-loop ((buf &u8-vec) (cur i64) (seg-end i64) (is-sof0 bool) (allow-12 bool)
+                        (dc-m i64) (ac-m i64) (seen-bits i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur seg-end) (+ dc-m (+ (* ac-m 16) (* seen-bits 256))))
+      ((<= rem 0) -8)
+      ((> (+ cur 17) seg-end) -8)
+      (t
+       (let* ((tt (get-u8 buf cur))
+              (tc (/ tt 16))
+              (th (mod tt 16)))
+         (if (or (> tc 1) (> th 3) (and is-sof0 (> th 1)))
+           -8
+           (let ((nsym (dht-counts-loop buf (+ cur 1) 0 0 0 32768 16)))
+             (if (or (<= nsym 0) (> (+ cur (+ 17 nsym)) seg-end))
+               -8
+               (let ((sb (dht-syms-loop buf (+ cur 17) nsym tc allow-12 (not is-sof0) seen-bits nsym)))
+                 (if (< sb 0)
+                   -8
+                   (let ((ndc (if (= tc 0) (mask-set dc-m th) dc-m))
+                         (nac (if (= tc 1) (mask-set ac-m th) ac-m)))
+                     (parse-dht-loop buf (+ cur (+ 17 nsym)) seg-end is-sof0 allow-12
+                                     ndc nac sb (- rem 1))))))))))))
+
+  ;; 4. SOF0 / SOF2 Component Validator
+  (def- cid-seen? ((cids i64) (cnt i64) (cid i64)) -> bool
+    (or (and (> cnt 0) (= (cid-at cids 0) cid))
+        (and (> cnt 1) (= (cid-at cids 1) cid))
+        (and (> cnt 2) (= (cid-at cids 2) cid))
+        (and (> cnt 3) (= (cid-at cids 3) cid))))
+
+  (def- find-cid-slot ((cids i64) (comps i64) (cid i64)) -> i64
+    (cond
+      ((and (> comps 0) (= (cid-at cids 0) cid)) 0)
+      ((and (> comps 1) (= (cid-at cids 1) cid)) 1)
+      ((and (> comps 2) (= (cid-at cids 2) cid)) 2)
+      ((and (> comps 3) (= (cid-at cids 3) cid)) 3)
+      (t -1)))
+
+  ;; Validate SOF components: 1<=H,V<=4, sum(H*V)<=10, unique CID, Tq in 0..3.
+  ;; Returns packed `cids + tq_mask * 4294967296` (>= 0), or -5 on error.
+  (def- parse-sof-comps ((buf &u8-vec) (base i64) (idx i64) (comps i64) (mcu i64)
+                         (cids i64) (tq-m i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= idx comps) (+ cids (* tq-m 4294967296)))
+      ((<= rem 0) -5)
+      (t
+       (let* ((off (+ base (* idx 3)))
+              (cid (get-u8 buf off))
+              (hv (get-u8 buf (+ off 1)))
+              (hs (/ hv 16))
+              (vs (mod hv 16))
+              (tq (get-u8 buf (+ off 2)))
+              (nmcu (+ mcu (* hs vs))))
+         (if (or (< hs 1) (> hs 4) (< vs 1) (> vs 4) (> nmcu 10) (> tq 3)
+                 (cid-seen? cids idx cid))
+           -5
+           (parse-sof-comps buf base (+ idx 1) comps nmcu
+                            (+ cids (* cid (pow256 idx))) (mask-set tq-m tq) (- rem 1)))))))
+
+  ;; 5. SOS (0xFFDA) Header & O(N) Entropy-Coded Scan Framing Validator
+  (def- sos-spectral-ok? ((sof-m i64) (ns i64) (ss i64) (se i64) (ah i64) (al i64)) -> bool
+    (if (= sof-m 192)
+      (and (= ss 0) (= se 63) (= ah 0) (= al 0))
+      (and (>= ss 0) (<= ss se) (<= se 63)
+           (>= ah 0) (<= ah 13) (>= al 0) (<= al 13)
+           (or (> ss 0) (= se 0))
+           (or (= ss 0) (= ns 1))
+           (or (= ah 0) (= ah (+ al 1))))))
+
+  (def- prog-scan-order-ok? ((sof-m i64) (ss i64) (ah i64) (cmask i64)
+                             (dc-init i64) (ac-init i64) (dc-al i64)) -> bool
+    (cond
+      ((not (= sof-m 194)) t)
+      ((= ss 0)
+       (if (= ah 0)
+         (not (masks-overlap? cmask dc-init))
+         (and (mask-subset? cmask dc-init) (dc-al-match-mask? dc-al cmask ah))))
+      (t
+       (and (mask-subset? cmask dc-init)
+            (or (= ah 0) (mask-subset? cmask ac-init))))))
+
+  ;; Validate one SOS component selector (strictly increasing SOF slot, baseline Td/Ta in 0..1);
+  ;; returns matched SOF slot (0..3) or -9.
+  (def- sos-comp-step ((buf &u8-vec) (base i64) (j i64) (sof-m i64) (comps i64) (cids i64)
+                       (dc-m i64) (ac-m i64) (need-dc bool) (need-ac bool) (prev-slot i64)) -> i64
+    (let* ((off (+ base (* j 2)))
+           (cs (get-u8 buf off))
+           (tt (get-u8 buf (+ off 1)))
+           (td (/ tt 16))
+           (ta (mod tt 16))
+           (slot (find-cid-slot cids comps cs)))
+      (cond
+        ((or (<= slot prev-slot) (> td 3) (> ta 3)) -9)
+        ((and (= sof-m 192) (or (> td 1) (> ta 1))) -9)
+        ((and need-dc (not (mask-has? dc-m td))) -9)
+        ((and need-ac (not (mask-has? ac-m ta))) -9)
+        (t slot))))
+
+  ;; Validate SOS component selectors in frame-declaration order; returns component bitmask (0..15) or -9.
+  (def- parse-sos-comps ((buf &u8-vec) (base i64) (j i64) (ns i64) (sof-m i64) (comps i64)
+                         (cids i64) (dc-m i64) (ac-m i64) (need-dc bool) (need-ac bool)
+                         (prev-slot i64) (seen i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= j ns) seen)
+      ((<= rem 0) -9)
+      (t
+       (let ((slot (sos-comp-step buf base j sof-m comps cids dc-m ac-m need-dc need-ac prev-slot)))
+         (if (< slot 0)
+           slot
+           (parse-sos-comps buf base (+ j 1) ns sof-m comps cids dc-m ac-m need-dc need-ac
+                            slot (mask-set seen slot) (- rem 1)))))))
+
+  ;; Walk entropy-coded scan bytes in O(N); returns index of next marker's 0xFF (>= 0) or -10.
+  ;; Tracks `seg-has-data` (`0` or `1`) per restart interval so empty ECS segments between
+  ;; consecutive RSTm markers or after a final RSTm marker are rejected with `-10`.
+  (def- scan-entropy-loop ((buf &u8-vec) (i i64) (end i64) (dri i64)
+                           (allow-rst-no-dri bool) (exp-rst i64)
+                           (seg-has-data i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -10)
+      ((>= i end) -10)
+      ((not (= (get-u8 buf i) 255))
+       (scan-entropy-loop buf (+ i 1) end dri allow-rst-no-dri exp-rst 1 (- rem 1)))
+      ((>= (+ i 1) end) -10)
+      (t
+       (let ((b2 (get-u8 buf (+ i 1))))
+         (cond
+           ((= b2 0)
+            (scan-entropy-loop buf (+ i 2) end dri allow-rst-no-dri exp-rst 1 (- rem 1)))
+           ((= seg-has-data 0) -10)
+           ((= b2 255)
+            (let ((mp (skip-ff-loop buf (+ i 1) end 0 18)))
+              (if (< mp 0)
+                -10
+                (let ((m (get-u8 buf mp)))
+                  (cond
+                    ((and (>= m 208) (<= m 215))
+                     (if (or (and (= dri 0) (not allow-rst-no-dri))
+                             (not (= (- m 208) exp-rst)))
+                       -10
+                       (scan-entropy-loop buf (+ mp 1) end dri allow-rst-no-dri
+                                          (mod (+ exp-rst 1) 8) 0 (- rem 1))))
+                    ((valid-post-scan-marker? m) (- mp 1))
+                    (t -10))))))
+           ((and (>= b2 208) (<= b2 215))
+            (if (or (and (= dri 0) (not allow-rst-no-dri)) (not (= (- b2 208) exp-rst)))
+              -10
+              (scan-entropy-loop buf (+ i 2) end dri allow-rst-no-dri
+                                 (mod (+ exp-rst 1) 8) 0 (- rem 1))))
+           ((valid-post-scan-marker? b2) i)
+           (t -10))))))
+
+  ;; 6. Segment Dispatch Helpers & Main Marker Loop
+  (def- validate-sof-header ((buf &u8-vec) (p i64) (end i64) (m i64) (flags i64) (sof-m i64)
+                             (seen-pq1 i64) (seen-12-dht i64) (seen-eob-dht i64)
+                             (dc-m i64) (ac-m i64)
+                             (max-dim i64) (max-pixels i64) (max-dec i64)) -> i64
+    (cond
+      ((not (= sof-m 0)) -6)
+      ((and (= m 194) (not (flag-set? flags 1))) -6)
+      ((not (check-span end p 2)) -2)
+      (t
+       (let ((sl (be16 buf p)))
+         (cond
+           ((not (check-span end p sl)) -2)
+           ((< sl 8) -5)
+           (t
+            (let* ((prec (get-u8 buf (+ p 2)))
+                   (h (be16 buf (+ p 3)))
+                   (w (be16 buf (+ p 5)))
+                   (comps (get-u8 buf (+ p 7)))
+                   (prec-ok (or (= prec 8) (and (= m 194) (flag-set? flags 32) (= prec 12))))
+                   (comps-ok (or (= comps 1) (= comps 3)
+                                 (and (flag-set? flags 4) (= comps 4)))))
+              (cond
+                ((not prec-ok) -5)
+                ((<= h 0) -4)
+                ((or (< w 1) (> w max-dim) (> h max-dim)) -4)
+                ((> w (/ max-pixels h)) -4)
+                ((<= comps 0) -5)
+                ((not comps-ok) -5)
+                ((not (= sl (+ 8 (* 3 comps)))) -5)
+                ((> (* w h) (if (= prec 12) (/ (/ max-dec comps) 2) (/ max-dec comps))) -4)
+                ((and (= prec 8) (= seen-pq1 1)) -7)
+                ((and (= prec 8) (= seen-12-dht 1)) -8)
+                ((and (= m 192) (= seen-eob-dht 1)) -8)
+                ((and (= m 192)
+                      (or (mask-has? dc-m 2) (mask-has? dc-m 3)
+                          (mask-has? ac-m 2) (mask-has? ac-m 3))) -8)
+                (t 0)))))))))
+
+  ;; Validate SOS header; returns scan component bitmask (0..15) or negative error code.
+  (def- validate-sos-header ((buf &u8-vec) (p i64) (end i64) (flags i64) (sof-m i64)
+                             (comps i64) (cids i64) (sof-tq i64) (dqt-m i64)
+                             (dc-m i64) (ac-m i64) (scanned-m i64)
+                             (dc-init i64) (ac-init i64) (dc-al i64)
+                             (scans i64) (max-scans i64)) -> i64
+    (cond
+      ((= sof-m 0) -9)
+      ((>= scans max-scans) -11)
+      ((not (mask-subset? sof-tq dqt-m)) -7)
+      ((not (check-span end p 2)) -2)
+      (t
+       (let ((sl (be16 buf p)))
+         (cond
+           ((not (check-span end p sl)) -2)
+           ((< sl 8) -9)
+           (t
+            (let ((ns (get-u8 buf (+ p 2))))
+              (if (or (< ns 1) (> ns comps) (> ns 4) (not (= sl (+ 6 (* 2 ns)))))
+                -9
+                (let* ((ss (get-u8 buf (+ p (+ 3 (* 2 ns)))))
+                       (se (get-u8 buf (+ p (+ 4 (* 2 ns)))))
+                       (ahal (get-u8 buf (+ p (+ 5 (* 2 ns)))))
+                       (ah (/ ahal 16))
+                       (al (mod ahal 16))
+                       (need-dc (and (= ss 0) (= ah 0)))
+                       (need-ac (> se 0))
+                       (eff-dc (if (flag-set? flags 8) (mask-set (mask-set dc-m 0) 1) dc-m))
+                       (eff-ac (if (flag-set? flags 8) (mask-set (mask-set ac-m 0) 1) ac-m)))
+                  (if (not (sos-spectral-ok? sof-m ns ss se ah al))
+                    -9
+                    (let ((cmask (parse-sos-comps buf (+ p 3) 0 ns sof-m comps cids eff-dc eff-ac
+                                                  need-dc need-ac -1 0 4)))
+                      (cond
+                        ((< cmask 0) cmask)
+                        ((and (= sof-m 192) (masks-overlap? scanned-m cmask)) -9)
+                        ((not (prog-scan-order-ok? sof-m ss ah cmask dc-init ac-init dc-al)) -9)
+                        (t cmask)))))))))))))
+
+  (def- validate-dqt-seg ((buf &u8-vec) (p i64) (end i64) (flags i64) (sof-m i64) (sof-12 i64)
+                          (dqt-m i64) (seen-pq1 i64)) -> i64
+    (if (not (check-span end p 2))
+      -2
+      (let ((sl (be16 buf p)))
+        (cond
+          ((< sl 3) -7)
+          ((not (check-span end p sl)) -2)
+          (t
+           (let ((allow-pq1 (and (flag-set? flags 32) (or (= sof-m 0) (= sof-12 1)))))
+             (parse-dqt-loop buf (+ p 2) (+ p sl) allow-pq1 dqt-m seen-pq1 sl)))))))
+
+  (def- validate-dht-seg ((buf &u8-vec) (p i64) (end i64) (flags i64) (sof-m i64) (sof-12 i64)
+                          (dc-m i64) (ac-m i64) (seen-bits i64)) -> i64
+    (if (not (check-span end p 2))
+      -2
+      (let ((sl (be16 buf p)))
+        (cond
+          ((< sl 3) -8)
+          ((not (check-span end p sl)) -2)
+          (t
+           (let ((allow-12 (and (flag-set? flags 32) (or (= sof-m 0) (= sof-12 1)))))
+             (parse-dht-loop buf (+ p 2) (+ p sl) (= sof-m 192) allow-12
+                             dc-m ac-m seen-bits sl)))))))
+
+  (def- validate-dri-seg ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (not (check-span end p 2))
+      -2
+      (let ((sl (be16 buf p)))
+        (cond
+          ((not (= sl 4)) -11)
+          ((not (check-span end p 4)) -2)
+          (t (be16 buf (+ p 2)))))))
+
+  (def- validate-app-seg ((buf &u8-vec) (p i64) (end i64) (meta-b i64) (max-meta i64)) -> i64
+    (if (not (check-span end p 2))
+      -2
+      (let ((sl (be16 buf p)))
+        (cond
+          ((< sl 2) -12)
+          ((not (check-span end p sl)) -2)
+          (t
+           (let ((nmb (add-bounded meta-b (- sl 2))))
+             (if (or (< nmb 0) (> nmb max-meta)) -12 nmb)))))))
+
+  ;; Require at least one entropy-coded data byte (non-0xFF or 0xFF 0x00) before any marker;
+  ;; rejects empty ECS scans (including leading 0xFF fill or RST with zero entropy bytes) with -10.
+  (def- scan-sos-entropy ((buf &u8-vec) (scan-start i64) (end i64) (dri i64) (flags i64)) -> i64
+    (cond
+      ((>= scan-start end) -10)
+      ((= (get-u8 buf scan-start) 255)
+       (if (and (< (+ scan-start 1) end) (= (get-u8 buf (+ scan-start 1)) 0))
+         (scan-entropy-loop buf (+ scan-start 2) end dri (flag-set? flags 16) 0 1
+                            (- end (+ scan-start 2)))
+         -10))
+      (t (scan-entropy-loop buf (+ scan-start 1) end dri (flag-set? flags 16) 0 1
+                            (- end (+ scan-start 1))))))
+
+  ;; Execute one ITU-T T.81 marker step using `meta` as in-place state.
+  ;; Sets `meta[0]` to `> 0` (next byte offset), `0` (EOI success), or `< 0` (error, all slots cleared).
+  (def- step-one-marker ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                         (max-dim i64) (max-pixels i64) (max-dec i64)
+                         (max-scans i64) (max-meta i64) (meta !i64-vec)) -> !i64-vec
+    (if (not (= (get-u8 buf pos) 255))
+      (meta-fail meta -3)
+      (let ((mp (skip-ff-loop buf (+ pos 1) end 0 18)))
+        (if (< mp 0)
+          (meta-fail meta mp)
+          (let* ((m (get-u8 buf mp))
+                 (p (+ mp 1))
+                 (w (get-i64 meta 1))
+                 (h (get-i64 meta 2))
+                 (comps (get-i64 meta 3))
+                 (sof-m (get-i64 meta 4))
+                 (scans (get-i64 meta 5))
+                 (dq-pk (get-i64 meta 6))
+                 (dqt-m (mod dq-pk 16))
+                 (seen-pq1 (mod (/ dq-pk 16) 2))
+                 (sof-tq (mod (/ dq-pk 32) 16))
+                 (sof-12 (mod (/ dq-pk 512) 2))
+                 (seen-12-dht (mod (/ dq-pk 1024) 2))
+                 (seen-eob-dht (mod (/ dq-pk 2048) 2))
+                 (dc-pk (get-i64 meta 7))
+                 (dc-m (mod dc-pk 16))
+                 (scanned-m (mod (/ dc-pk 16) 16))
+                 (ac-pk (get-i64 meta 8))
+                 (ac-m (mod ac-pk 16))
+                 (dc-init (mod (/ ac-pk 16) 16))
+                 (ac-init (mod (/ ac-pk 256) 16))
+                 (dc-al (mod (/ ac-pk 4096) 65536))
+                 (dri (get-i64 meta 9))
+                 (meta-b (get-i64 meta 10))
+                 (cids (get-i64 meta 11)))
+            (cond
+              ((= m 0) (meta-fail meta -3))
+              ((= m 217)
+               (cond
+                 ((or (= sof-m 0) (= scans 0)) (meta-fail meta -11))
+                 ((and (= sof-m 192) (not (= scanned-m (all-comps-mask comps)))) (meta-fail meta -9))
+                 ((and (not (flag-set? flags 2)) (< p end)) (meta-fail meta -3))
+                 (t (meta-write meta 0 w h comps sof-m scans dqt-m dc-m ac-m dri meta-b p))))
+              ((= m 219)
+               (let ((nm (validate-dqt-seg buf p end flags sof-m sof-12 dqt-m seen-pq1)))
+                 (if (< nm 0)
+                   (meta-fail meta nm)
+                   (let ((ndq (+ nm (+ (* sof-tq 32)
+                                       (+ (* sof-12 512) (+ (* seen-12-dht 1024) (* seen-eob-dht 2048)))))))
+                     (put-i64 (put-i64 meta 6 ndq) 0 (+ p (be16 buf p)))))))
+              ((= m 196)
+               (let ((pk (validate-dht-seg buf p end flags sof-m sof-12 dc-m ac-m
+                                           (+ seen-12-dht (* seen-eob-dht 2)))))
+                 (if (< pk 0)
+                   (meta-fail meta pk)
+                   (let* ((ndc (mod pk 16))
+                          (nac (mod (/ pk 16) 16))
+                          (ns12 (mod (/ pk 256) 2))
+                          (nseob (mod (/ pk 512) 2))
+                          (ndq (+ dqt-m (+ (* seen-pq1 16)
+                                           (+ (* sof-tq 32)
+                                              (+ (* sof-12 512) (+ (* ns12 1024) (* nseob 2048))))))))
+                     (put-i64
+                       (put-i64
+                         (put-i64
+                           (put-i64 meta 6 ndq)
+                           7 (+ ndc (* scanned-m 16)))
+                         8 (+ nac (+ (* dc-init 16) (+ (* ac-init 256) (* dc-al 4096)))))
+                       0 (+ p (be16 buf p)))))))
+              ((or (= m 192) (= m 194))
+               (let ((hrc (validate-sof-header buf p end m flags sof-m seen-pq1 seen-12-dht seen-eob-dht
+                                               dc-m ac-m max-dim max-pixels max-dec)))
+                 (if (< hrc 0)
+                   (meta-fail meta hrc)
+                   (let* ((sl (be16 buf p))
+                          (nprec (get-u8 buf (+ p 2)))
+                          (nh (be16 buf (+ p 3)))
+                          (nw (be16 buf (+ p 5)))
+                          (nc (get-u8 buf (+ p 7)))
+                          (nsof12 (if (= nprec 12) 1 0))
+                          (pk (parse-sof-comps buf (+ p 8) 0 nc 0 0 0 4)))
+                     (if (< pk 0)
+                       (meta-fail meta pk)
+                       (let* ((ntq (/ pk 4294967296))
+                              (ndq (+ dqt-m (+ (* seen-pq1 16)
+                                               (+ (* ntq 32)
+                                                  (+ (* nsof12 512) (+ (* seen-12-dht 1024) (* seen-eob-dht 2048))))))))
+                         (meta-write meta (+ p sl) nw nh nc m scans ndq
+                                     dc-pk ac-pk dri meta-b (mod pk 4294967296))))))))
+              ((= m 218)
+               (let ((cmask (validate-sos-header buf p end flags sof-m comps cids sof-tq dqt-m
+                                                 dc-m ac-m scanned-m dc-init ac-init dc-al scans max-scans)))
+                 (if (< cmask 0)
+                   (meta-fail meta cmask)
+                   (let* ((sl (be16 buf p))
+                          (ns (get-u8 buf (+ p 2)))
+                          (ss (get-u8 buf (+ p (+ 3 (* 2 ns)))))
+                          (ahal (get-u8 buf (+ p (+ 5 (* 2 ns)))))
+                          (ah (/ ahal 16))
+                          (al (mod ahal 16))
+                          (npos (scan-sos-entropy buf (+ p sl) end dri flags)))
+                     (if (< npos 0)
+                       (meta-fail meta npos)
+                       (let* ((nsc (mask-or scanned-m cmask))
+                              (ndci (if (and (= ss 0) (= ah 0)) (mask-or dc-init cmask) dc-init))
+                              (naci (if (and (> ss 0) (= ah 0)) (mask-or ac-init cmask) ac-init))
+                              (ndcal (if (and (= sof-m 194) (= ss 0)) (dc-al-update-mask dc-al cmask al) dc-al)))
+                         (put-i64
+                           (put-i64
+                             (put-i64
+                               (put-i64 meta 5 (+ scans 1))
+                               7 (+ dc-m (* nsc 16)))
+                             8 (+ ac-m (+ (* ndci 16) (+ (* naci 256) (* ndcal 4096)))))
+                           0 npos)))))))
+              ((= m 221)
+               (let ((ndri (validate-dri-seg buf p end)))
+                 (if (< ndri 0)
+                   (meta-fail meta ndri)
+                   (put-i64 (put-i64 meta 9 ndri) 0 (+ p 4)))))
+              ((app-or-com-marker? m)
+               (let ((nmb (validate-app-seg buf p end meta-b max-meta)))
+                 (if (< nmb 0)
+                   (meta-fail meta nmb)
+                   (put-i64 (put-i64 meta 10 nmb) 0 (+ p (be16 buf p))))))
+              ((unsupported-sof-marker? m) (meta-fail meta -6))
+              (t (meta-fail meta -13))))))))
+
+  ;; Main tail-recursive ITU-T T.81 marker loop writing 12 metadata slots on EOI or error.
+  (def- parse-markers-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                            (max-dim i64) (max-pixels i64) (max-dec i64)
+                            (max-scans i64) (max-meta i64)
+                            (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (meta-fail meta -2))
+      ((>= pos end) (meta-fail meta -2))
+      (t
+       (let* (((m1 !i64-vec) (step-one-marker buf pos end flags max-dim max-pixels
+                                              max-dec max-scans max-meta meta))
+              (st (get-i64 m1 0)))
+         (if (<= st 0)
+           m1
+           (parse-markers-loop buf st end flags max-dim max-pixels max-dec
+                               max-scans max-meta m1 (- rem 1)))))))
+
+  ;; 7. Public Zero-Alloc & Convenience Validation API
+  ;; Validate JPEG bytes in `buf[pos .. end)` into reusable `meta` (`>= 12` slots, 0 B alloc).
+  (def jpeg-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                           (max-scans i64) (max-meta-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 12) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (jpeg-flags-valid? flags))
+           (< max-dim 1) (< max-pixels 1) (< max-decoded-bytes 1)
+           (< max-scans 1) (< max-meta-bytes 0))
+       (meta-fail meta -1))
+      ((or (<= (- end pos) 2)
+           (not (= (get-u8 buf pos) 255))
+           (not (= (get-u8 buf (+ pos 1)) 216)))
+       (meta-fail meta -2))
+      (t
+       (parse-markers-loop buf (+ pos 2) end flags max-dim max-pixels max-decoded-bytes
+                           max-scans max-meta-bytes
+                           (meta-write meta (+ pos 2) 0 0 0 0 0 0 0 0 0 0 0)
+                           (- end (+ pos 2))))))
+
+  ;; Validate JPEG bytes in `buf[pos .. end)`; returns `0` on success or `-1 .. -13` on error.
+  (def jpeg-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                      (max-scans i64) (max-meta-bytes i64)) -> i64
+    (jpeg-meta-rc
+      (jpeg-validate-into buf pos end flags max-dim max-pixels max-decoded-bytes
+                          max-scans max-meta-bytes (jpeg-meta-new))))
+
+  ;; Boolean predicate wrapper over `jpeg-validate`.
+  (def jpeg-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                    (max-scans i64) (max-meta-bytes i64)) -> bool
+    (= (jpeg-validate buf pos end flags max-dim max-pixels max-decoded-bytes
+                      max-scans max-meta-bytes) 0))
+
+  ;; Checked Result wrapper returning `(res/Ok end-pos)` or `(res/Err diagnostic)`.
+  (def jpeg-validate-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                              (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                              (max-scans i64) (max-meta-bytes i64)) -> (res/Result i64 str)
+    (let* ((m (jpeg-validate-into buf pos end flags max-dim max-pixels max-decoded-bytes
+                                  max-scans max-meta-bytes (jpeg-meta-new)))
+           (rc (jpeg-meta-rc m)))
+      (if (= rc 0) (res/Ok (get-i64 m 11)) (res/Err (jpeg-err-msg rc)))))
+
+  ;; 8. Checked Minimal 1x1 8-bit Grayscale Baseline JPEG Encoder (146 bytes)
+  ;; Fixed exact byte size of the emitted 1x1 8-bit grayscale baseline JPEG.
+  (def jpeg-encode-1x1-gray-size () -> i64 146)
+
+  ;; Pre-flight check for `jpeg-encode-1x1-gray-into`; returns `146` or `-14`.
+  (def jpeg-encode-1x1-gray-check ((gray i64) (dst-len i64) (wp i64)) -> i64
+    (if (and (>= gray 0) (<= gray 255) (check-span dst-len wp 146)) 146 -14))
+
+  (def- fill-u8-loop ((dst !u8-vec) (wp i64) (cnt i64) (val i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) dst)
+      ((<= cnt 0) dst)
+      (t (fill-u8-loop (put-u8 dst wp val) (+ wp 1) (- cnt 1) val (- rem 1)))))
+
+  (def- dc-cat ((abs-dc i64)) -> i64
+    (cond
+      ((<= abs-dc 0) 0) ((<= abs-dc 1) 1) ((<= abs-dc 3) 2) ((<= abs-dc 7) 3)
+      ((<= abs-dc 15) 4) ((<= abs-dc 31) 5) ((<= abs-dc 63) 6) ((<= abs-dc 127) 7)
+      (t 8)))
+
+  (def- pow2 ((k i64)) -> i64
+    (case k
+      (0 1) (1 2) (2 4) (3 8) (4 16) (5 32) (6 64) (7 128)
+      (8 256) (9 512) (10 1024) (11 2048) (12 4096) (else 0)))
+
+  ;; Pack 1x1 grayscale DC + AC EOB entropy stream into 16 bits (never emits 0xFF).
+  (def- encode-1x1-entropy-word ((gray i64)) -> i64
+    (let ((dc (- gray 128)))
+      (if (= dc 0)
+        32895
+        (let* ((abs-dc (if (< dc 0) (- 0 dc) dc))
+               (s (dc-cat abs-dc))
+               (eb (if (> dc 0) dc (+ dc (- (pow2 s) 1)))))
+          (+ (* (- s 1) 4096) (+ (* eb (pow2 (- 12 s))) (- (pow2 (- 8 s)) 1)))))))
+
+  (def- write-1x1-soi-dqt-sof ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 dst wp 255) (+ wp 1) 216))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ wp 2) 255) (+ wp 3) 219)
+                                                         (+ wp 4) 0) (+ wp 5) 67) (+ wp 6) 0) (+ wp 7) 8))
+           ((d2 !u8-vec) (fill-u8-loop d1 (+ wp 8) 63 1 63)))
+      (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+        (put-u8 (put-u8 d2 (+ wp 71) 255) (+ wp 72) 192) (+ wp 73) 0) (+ wp 74) 11)
+        (+ wp 75) 8) (+ wp 76) 0) (+ wp 77) 1) (+ wp 78) 0) (+ wp 79) 1)
+        (+ wp 80) 1) (+ wp 81) 1) (+ wp 82) 17) (+ wp 83) 0)))
+
+  (def- write-1x1-dht ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst (+ wp 84) 255) (+ wp 85) 196)
+                                         (+ wp 86) 0) (+ wp 87) 46))
+           ((d1 !u8-vec) (fill-u8-loop d0 (+ wp 88) 44 0 44))
+           ((d2 !u8-vec) (put-u8 (put-u8 d1 (+ wp 92) 8) (+ wp 93) 1))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d2
+                           (+ wp 105) 1) (+ wp 106) 2) (+ wp 107) 3) (+ wp 108) 4)
+                           (+ wp 109) 5) (+ wp 110) 6) (+ wp 111) 7) (+ wp 112) 8)))
+      (put-u8 (put-u8 d3 (+ wp 114) 16) (+ wp 118) 1)))
+
+  (def- write-1x1-sos-eoi ((dst !u8-vec) (wp i64) (gray i64)) -> !u8-vec
+    (let* ((w (encode-1x1-entropy-word gray))
+           ((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst
+                           (+ wp 132) 255) (+ wp 133) 218) (+ wp 134) 0) (+ wp 135) 8)
+                           (+ wp 136) 1) (+ wp 137) 1) (+ wp 138) 0) (+ wp 139) 0)
+                           (+ wp 140) 63) (+ wp 141) 0)))
+      (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ wp 142) (/ w 256)) (+ wp 143) (mod w 256))
+                      (+ wp 144) 255) (+ wp 145) 217)))
+
+  ;; Emit a valid 146-byte 1x1 8-bit grayscale baseline JPEG into `dst[wp .. wp+146)`.
+  ;; Leaves `dst` untouched if `gray` is outside `0..255` or `dst` is undersized.
+  (def jpeg-encode-1x1-gray-into ((gray i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< (jpeg-encode-1x1-gray-check gray (u8-vec-len dst) wp) 0)
+      dst
+      (write-1x1-sos-eoi (write-1x1-dht (write-1x1-soi-dqt-sof dst wp) wp) wp gray))))
