@@ -7,6 +7,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 
 ;; Finds a repo-local tool binary under build/ or on PATH.
 (def- find-tool ((name str)) -> str (!fs-ro !exec)
@@ -155,6 +156,153 @@
       "  (print \"[PASS] Vulkan freestanding Typed Alien-S boundary checks (rank, embed_ids, plan_op all 15 kernels)\") t)")
     "\n"))
 
+;; Direct Pure-Alien boundary & edge-case tests for Wave 6 Vulkan runtime host/slot/device leaves.
+(def- vk-w6-leaves-src () -> str
+  (string-join
+    (list
+      "(extern-c c-vk-score \"spv_as_vk_dev_score\" ((av i64) (dt i64) (qf i64) (mt i64)) -> i64)"
+      "(extern-c c-vk-ext \"spv_as_vk_has_ext\" ((e c-ptr) (el i64) (n i64) (s c-ptr) (sl i64)) -> i64)"
+      "(extern-c c-vk-qfam \"spv_as_vk_compute_family\" ((q c-ptr) (ql i64) (nq i64)) -> i64)"
+      "(extern-c c-vk-mem \"spv_as_vk_pick_memory\" ((m c-ptr) (ml i64)) -> i64)"
+      "(extern-c c-vk-lim \"spv_as_vk_check_limits\" ((l c-ptr) (ll i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c c-vk-bsz \"spv_as_vk_buf_size\" ((nb i64) (mr i64)) -> i64)"
+      "(extern-c c-vk-res \"spv_as_vk_resolve\" ((s c-ptr) (sl i64) (h i64)) -> i64)"
+      "(extern-c c-vk-afind \"spv_as_vk_alloc_slot_find\" ((b c-ptr) (bl i64) (ac i64) (ma i64)) -> i64)"
+      "(extern-c c-vk-acmt \"spv_as_vk_alloc_commit\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (ix i64)) -> i64)"
+      "(extern-c c-vk-free \"spv_as_vk_free_slot\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (h i64) (wf i64)) -> i64)"
+      "(extern-c c-vk-pop \"spv_as_vk_pop_occupied\" ((b c-ptr) (bl i64)) -> i64)"
+      "(extern-c c-vk-xfer \"spv_as_vk_validate_xfer\" ((s c-ptr) (sl i64) (h i64) (nb i64) (hp i64)) -> i64)"
+      "(extern-c c-vk-rbuf \"spv_as_vk_resolve_bufs\" ((s c-ptr) (sl i64) (r c-ptr) (rl i64) (no i64)) -> i64)"
+      "(extern-c c-vk-info \"spv_as_vk_pack_info\" ((o c-ptr) (ol i64) (p c-ptr) (pl i64) (m c-ptr) (ml i64)) -> i64)"
+      "(def- put-str! ((p i64) (off i64) (s str) (i i64)) -> bool !ffi"
+      "  (if (fx>= i (len s)) t (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str! p off s (fx+ i 1)))))"
+      "(def- fill-u8! ((p i64) (off i64) (i i64) (n i64) (v i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (ffi-write-u8 p (fx+ off i) v) (fill-u8! p off (fx+ i 1) n v))))"
+      "(def- fill-4096-slots! ((slots i64) (bmp i64) (hs i64) (i i64)) -> bool (!io !ffi)"
+      "  (if (fx>= i 4096) t"
+      "    (let ((idx (c-vk-afind bmp 528 i 0)))"
+      "      (chk! \"o1_bmp monotonic fill idx==i\" (fx= idx i))"
+      "      (ffi-write-i64 slots (fx* idx 64) (fx+ 100 idx))"
+      "      (ffi-write-i64 hs (fx* idx 8) (c-vk-acmt slots 262144 bmp 528 idx))"
+      "      (fill-4096-slots! slots bmp hs (fx+ i 1)))))"
+      "(def- test-vk-w6-dev! () -> bool (!io !ffi)"
+      "  (chk! \"score api<1.1 -> 0\" (fx= (c-vk-score 4194304 2 0 0) 0))"
+      "  (chk! \"score qf=UINT32_MAX -> 0\" (fx= (c-vk-score 4198400 2 4294967295 0) 0))"
+      "  (chk! \"score mt=UINT32_MAX -> 0\" (fx= (c-vk-score 4198400 2 0 4294967295) 0))"
+      "  (chk! \"score all 5 ranks\" (and (fx= (c-vk-score 4198400 2 0 0) 5) (fx= (c-vk-score 4198400 1 0 0) 4)"
+      "    (fx= (c-vk-score 4198400 3 0 0) 3) (fx= (c-vk-score 4198400 4 0 0) 2) (fx= (c-vk-score 4198400 0 0 0) 1)))"
+      "  (let ((exts (c-calloc 3 260)) (nm (c-calloc 260 1)))"
+      "    (put-str! exts 0 \"VK_KHR_foo\" 0) (put-str! exts 260 \"VK_KHR_portability_subset_x\" 0)"
+      "    (put-str! exts 520 \"VK_KHR_portability_subset\" 0) (put-str! nm 0 \"VK_KHR_portability_subset\" 0)"
+      "    (chk! \"has_ext prefix-only not matched at n=2\" (fx= (c-vk-ext exts 780 2 nm 25) 0))"
+      "    (chk! \"has_ext exact match at idx 2\" (fx= (c-vk-ext exts 780 3 nm 25) 1))"
+      "    (chk! \"has_ext n=5000 clamped safely\" (fx= (c-vk-ext exts 520 5000 nm 25) 0))"
+      "    (fill-u8! exts 0 0 256 65) (fill-u8! nm 0 0 256 65)"
+      "    (chk! \"has_ext 256B non-NUL match\" (fx= (c-vk-ext exts 260 1 nm 256) 1))"
+      "    (ffi-write-u8 nm 255 66)"
+      "    (chk! \"has_ext 256B last-byte mismatch\" (fx= (c-vk-ext exts 260 1 nm 256) 0))"
+      "    (c-free exts) (c-free nm))"
+      "  (let ((qf (c-calloc 3 24)))"
+      "    (pu32! qf 0 1) (pu32! qf 4 4) (pu32! qf 24 2) (pu32! qf 28 0) (pu32! qf 48 6) (pu32! qf 52 2)"
+      "    (chk! \"compute_family skips graphics & zero-count\" (fx= (c-vk-qfam qf 72 3) 2))"
+      "    (chk! \"compute_family nq=2 none -> UINT32_MAX\" (fx= (c-vk-qfam qf 72 2) 4294967295))"
+      "    (chk! \"compute_family bounded by slice len\" (fx= (c-vk-qfam qf 48 100) 4294967295))"
+      "    (c-free qf))"
+      "  (let ((mp (c-calloc 520 1)))"
+      "    (pu32! mp 0 3) (pu32! mp 4 1) (pu32! mp 12 6) (pu32! mp 20 14)"
+      "    (chk! \"pick_memory prefers cached idx 2\" (fx= (c-vk-mem mp 520) 2))"
+      "    (pu32! mp 0 2) (chk! \"pick_memory fallback uncached idx 1\" (fx= (c-vk-mem mp 520) 1))"
+      "    (pu32! mp 0 1) (chk! \"pick_memory none -> UINT32_MAX\" (fx= (c-vk-mem mp 520) 4294967295))"
+      "    (chk! \"pick_memory short slice -> UINT32_MAX\" (fx= (c-vk-mem mp 256) 4294967295))"
+      "    (c-free mp))"
+      "  (let ((lim (c-calloc 504 1)) (caps (c-calloc 3 4)))"
+      "    (pu32! lim 32 40) (pu32! lim 36 4096) (pu32! lim 216 2048)"
+      "    (pu32! lim 220 0) (pu32! lim 224 100000) (pu32! lim 232 256) (pu32! lim 236 64) (pu32! lim 240 16)"
+      "    (chk! \"check_limits ok + clamps caps\" (and (fx= (c-vk-lim lim 504 caps 12) 1)"
+      "      (fx= (ffi-read-u32 caps 0) 4096) (fx= (ffi-read-u32 caps 4) 65535) (fx= (ffi-read-u32 caps 8) 65535)))"
+      "    (pu32! lim 32 39) (chk! \"check_limits pc<40 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 32 40)"
+      "    (pu32! lim 216 2047) (chk! \"check_limits shmem<2048 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 216 2048)"
+      "    (pu32! lim 232 255) (chk! \"check_limits wg_inv<256 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 232 256)"
+      "    (pu32! lim 236 63) (chk! \"check_limits wg_sz0<64 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 236 64)"
+      "    (pu32! lim 240 15) (chk! \"check_limits wg_sz1<16 fails\" (fx= (c-vk-lim lim 504 caps 12) 0))"
+      "    (c-free lim) (c-free caps))"
+      "  (chk! \"buf_size 0/1/16/17\" (and (fx= (c-vk-bsz 0 1024) 16) (fx= (c-vk-bsz 1 1024) 16) (fx= (c-vk-bsz 16 1024) 16) (fx= (c-vk-bsz 17 1024) 32)))"
+      "  (chk! \"buf_size max_range & overflow & INT64_MAX\" (and (fx= (c-vk-bsz 100 100) -3) (fx= (c-vk-bsz 96 100) 96)"
+      "    (fx= (c-vk-bsz -1 1024) -7) (fx= (c-vk-bsz -15 1024) -7) (fx= (c-vk-bsz -16 1024) -3) (fx= (c-vk-bsz 0 15) -3)"
+      "    (fx= (c-vk-bsz 9223372036854775807 9223372036854775807) -3)))"
+      "  t)"
+      "(def- test-vk-w6-slots! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 4096 64)) (bmp (c-calloc 66 8)) (hs (c-calloc 4096 8))"
+      "        (req (c-calloc 24 8)) (props (c-calloc 824 1)) (meta (c-calloc 160 1)) (info (c-calloc 440 1)))"
+      "    (chk! \"alloc_slot_find empty->0 & max_allocs cap\" (and (fx= (c-vk-afind bmp 528 0 0) 0)"
+      "      (fx= (c-vk-afind bmp 528 0 2) 0) (fx= (c-vk-afind bmp 528 1 2) -1) (fx= (c-vk-afind bmp 520 0 0) -2)))"
+      "    (chk! \"pop_occupied empty & short -> -1\" (and (fx= (c-vk-pop bmp 528) -1) (fx= (c-vk-pop bmp 520) -1)))"
+      "    (let ((h0 (c-vk-acmt slots 262144 bmp 528 0)))"
+      "      (chk! \"alloc_commit slot0 gen1\" (fx= h0 4096))"
+      "      (chk! \"resolve rejects buf==0\" (fx= (c-vk-res slots 262144 h0) -1))"
+      "      (ffi-write-i64 slots 0 999) (ffi-write-i64 slots 16 64) (ffi-write-i64 slots 24 64)"
+      "      (chk! \"resolve valid->0\" (fx= (c-vk-res slots 262144 h0) 0))"
+      "      (chk! \"resolve forged top bits rejected\" (and (fx= (c-vk-res slots 262144 0) -1)"
+      "        (fx= (c-vk-res slots 262144 -1) -1) (fx= (c-vk-res slots 262144 (+ h0 1152921504606846976)) -1)))"
+      "      (chk! \"xfer n=0 null ok, n>0 null reject, oob reject, ok->0\""
+      "        (and (fx= (c-vk-xfer slots 262144 h0 0 0) 4096) (fx= (c-vk-xfer slots 262144 h0 16 0) -2)"
+      "             (fx= (c-vk-xfer slots 262144 h0 65 1) -2) (fx= (c-vk-xfer slots 262144 h0 -1 1) -2)"
+      "             (fx= (c-vk-xfer slots 262144 h0 64 1) 0)))"
+      "      (ffi-write-i64 slots 16 -2)"
+      "      (chk! \"xfer logical_bytes>=2^63 unsigned compare\" (and (fx= (c-vk-xfer slots 262144 h0 -3 1) 0)"
+      "        (fx= (c-vk-xfer slots 262144 h0 -1 1) -2) (fx= (c-vk-xfer slots 262144 h0 64 1) 0)))"
+      "      (ffi-write-i64 slots 16 64)"
+      "      (ffi-write-i64 slots 128 888) (ffi-write-i64 slots 144 128) (ffi-write-i64 slots 152 128)"
+      "      (let ((h2 (c-vk-acmt slots 262144 bmp 528 2)))"
+      "        (zero-buf! req 0 24) (ffi-write-i64 req 8 h0) (ffi-write-i64 req 16 0) (ffi-write-i64 req 24 h2)"
+      "        (let ((pk (c-vk-rbuf slots 262144 req 192 (fxor 3 (fxshl 2 8)))))"
+      "          (chk! \"resolve_bufs packs [0, 4096(dummy), 2] & populates lb/ab\""
+      "            (and (fx= (fxand pk 8191) 0) (fx= (fxand (fxshr pk 13) 8191) 4096)"
+      "                 (fx= (fxand (fxshr pk 26) 8191) 2) (fx= (ffi-read-i64 req 40) 64) (fx= (ffi-read-i64 req 56) 128))))"
+      "        (chk! \"resolve_bufs nbufs>4 & short req -> -2\""
+      "          (and (fx= (c-vk-rbuf slots 262144 req 192 5) -2) (fx= (c-vk-rbuf slots 262144 req 184 3) -2)))"
+      "        (ffi-write-i64 req 16 12345)"
+      "        (chk! \"resolve_bufs bad handle -> -6\" (fx= (c-vk-rbuf slots 262144 req 192 3) -6)))"
+      "      (chk! \"free_slot normal -> 0 & frees bmp bit 0\" (and (fx= (c-vk-free slots 262144 bmp 528 h0 0) 0) (fx= (c-vk-afind bmp 528 0 0) 0)))"
+      "      (let ((h0b (c-vk-acmt slots 262144 bmp 528 0)))"
+      "        (chk! \"free_slot wait_failed -> 4096, retires slot, re-free -> -6\""
+      "          (and (fx= (c-vk-free slots 262144 bmp 528 h0b 1) 4096) (fx= (c-vk-res slots 262144 h0b) -1)"
+      "               (fx= (c-vk-free slots 262144 bmp 528 h0b 0) -6) (fx= (c-vk-afind bmp 528 0 0) 1)))))"
+      "    (ffi-write-i64 slots 96 281474976710655)"
+      "    (chk! \"alloc_commit gen wraparound skips 0 -> gen 1\" (fx= (c-vk-acmt slots 262144 bmp 528 1) 4097))"
+      "    ;; O(1) pop_occupied over sparse live + retired slots across word boundaries (0, 1, 2, 63, 64, 4095)"
+      "    (c-vk-acmt slots 262144 bmp 528 63) (c-vk-acmt slots 262144 bmp 528 64) (c-vk-acmt slots 262144 bmp 528 4095)"
+      "    (chk! \"pop_occupied visits retired+live in order & clears nonempty summary\""
+      "      (and (fx= (c-vk-pop bmp 528) 0) (fx= (c-vk-pop bmp 528) 1) (fx= (c-vk-pop bmp 528) 2)"
+      "           (fx= (c-vk-pop bmp 528) 63) (fx= (c-vk-pop bmp 528) 64) (fx= (c-vk-pop bmp 528) 4095)"
+      "           (fx= (c-vk-pop bmp 528) -1) (fx= (ffi-read-i64 bmp 512) 0) (fx= (ffi-read-i64 bmp 520) 0)"
+      "           (fx= (c-vk-afind bmp 528 0 0) 0)))"
+      "    ;; O(1) two-level bitmap exhaustive 4096-slot fill, full->-2, lowest-index reuse across word boundaries"
+      "    (zero-buf! slots 0 32768) (zero-buf! bmp 0 66)"
+      "    (fill-4096-slots! slots bmp hs 0)"
+      "    (chk! \"o1_bmp full 4096 -> -2\" (fx= (c-vk-afind bmp 528 4096 0) -2))"
+      "    (chk! \"o1_bmp free 137 & 63 -> returns lowest (63) then 137\""
+      "      (and (fx= (c-vk-free slots 262144 bmp 528 (ffi-read-i64 hs (fx* 137 8)) 0) 137)"
+      "           (fx= (c-vk-free slots 262144 bmp 528 (ffi-read-i64 hs (fx* 63 8)) 0) 63)"
+      "           (fx= (c-vk-afind bmp 528 4094 0) 63)))"
+      "    (c-vk-acmt slots 262144 bmp 528 63)"
+      "    (chk! \"o1_bmp next free is 137\" (fx= (c-vk-afind bmp 528 4095 0) 137))"
+      "    (pu32! props 0 4198400) (pu32! props 8 4318) (pu32! props 12 99) (pu32! props 16 2) (pu32! props 324 1048576)"
+      "    (put-str! props 20 \"AlienTestGPU\" 0) (put-str! meta 0 \"libvulkan.so.1\" 0)"
+      "    (ffi-write-i64 meta 128 3) (ffi-write-i64 meta 136 4096) (ffi-write-i64 meta 144 77) (pu32! meta 152 0)"
+      "    (chk! \"pack_info short slices -> -2\" (and (fx= (c-vk-info info 432 props 824 meta 160) -2)"
+      "      (fx= (c-vk-info info 440 props 320 meta 160) -2) (fx= (c-vk-info info 440 props 824 meta 152) -2)))"
+      "    (chk! \"pack_info ok & fields match\""
+      "      (and (fx= (c-vk-info info 440 props 824 meta 160) 0) (fx= (ffi-read-u8 info 0) 65)"
+      "           (fx= (ffi-read-u8 info 256) 108) (fx= (ffi-read-u32 info 384) 4198400)"
+      "           (fx= (ffi-read-i64 info 400) 1048576) (fx= (ffi-read-u8 info 408) 1)"
+      "           (fx= (ffi-read-i64 info 416) 3) (fx= (ffi-read-i64 info 424) 4096) (fx= (ffi-read-i64 info 432) 77)))"
+      "    (pu32! meta 152 1) (c-vk-info info 440 props 824 meta 160)"
+      "    (chk! \"pack_info lost->available=0\" (fx= (ffi-read-u8 info 408) 0))"
+      "    (c-free slots) (c-free bmp) (c-free hs) (c-free req) (c-free props) (c-free meta) (c-free info))"
+      "  (print \"[PASS] Wave 6 Vulkan freestanding leaves (dev_score, has_ext, qfam, mem, limits, buf_size, O(1) slots, xfer, resolve_bufs, pack_info)\") t)")
+    "\n"))
+
 ;; AlienServe FSM freestanding leaf boundary checks + entrypoint.
 (def- fsm-driver-src () -> str
   (string-join
@@ -253,7 +401,7 @@
       "      (chk! \"dense remap[2]==DEAD\" (fx= (ffi-read-u16 mr 16) 65535)))"
       "    (c-free hn) (c-free wk) (c-free mr))"
       "  (print \"[PASS] AlienServe FSM freestanding Typed Alien-S boundary checks (hash, eps, step, tok_live)\") t)"
-      "(def main () -> i64 (!io !ffi) (test-vk-leaves!) (test-fsm-leaves!) 0)"
+      "(def main () -> i64 (!io !ffi) (test-vk-leaves!) (test-vk-w6-dev!) (test-vk-w6-slots!) (test-fsm-leaves!) 0)"
       "")
     "\n"))
 
@@ -353,6 +501,59 @@
               (progn (print "[PASS] PTX-only (no-SPIR-V) rt_vulkan_embed_ids_ok unaligned +1B trapping alignment UBSan check") t)
               (progn (print-err (cat "[FAIL] PTX-only rt_vulkan_embed_ids_ok alignment probe: " (at rr 2))) nil))))))))
 
+;; Minimal C11 probe verifying RT_VK_CHK evaluates failing Vulkan create calls exactly once (no double-call leak).
+(def- vk-chk-single-eval-src () -> str
+  (string-join
+    (list
+      "#include \"ext/ml/rt_vulkan_ops.c\""
+      "static int g_cb_calls = 0;"
+      "static VkResult fake_create_buf(VkDevice d, const VkBufferCreateInfo *ci, const void *al, VkBuffer *out) {"
+      "  (void)d; (void)ci; (void)al; g_cb_calls++;"
+      "  if (g_cb_calls == 1) { *out = (VkBuffer)0xCAFEu; return (VkResult)-2; }"
+      "  *out = (VkBuffer)0xBEEFu; return VK_SUCCESS;"
+      "}"
+      "int main(void) {"
+      "  RtVulkanCtx *ctx = (RtVulkanCtx *)calloc(1, sizeof(*ctx));"
+      "  if (!ctx) return 1;"
+      "  ctx->device = (VkDevice)(uintptr_t)0x1u;"
+      "  ctx->props.limits.maxStorageBufferRange = 1048576u;"
+      "  ctx->fn.vkCreateBuffer = fake_create_buf;"
+      "  uint64_t h = 99;"
+      "  RtVulkanStatus st = rt_vulkan_alloc(ctx, 64, &h);"
+      "  int bad = (st != RT_VULKAN_ERR_OOM || g_cb_calls != 1 || h != 0 ||"
+      "             ctx->slots[0].buf != VK_NULL_HANDLE || ctx->meta.active_handles != 0 ||"
+      "             strstr(ctx->last_err, \"-2\") == NULL);"
+      "  free(ctx); return bad ? 2 : 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Runs the RT_VK_CHK single-evaluation host probe against ext/ml/rt_vulkan_ops.c + vulkan_spirv_leaves.o.
+(def- run-vk-chk-probe! ((cc str) (tmp str) (vk-o str)) -> bool (!io !fs !exec)
+  (let* ((sdir (sh/path-join tmp "vk_stub_inc"))
+         (_m (sh/mkdir-p sdir))
+         (_h (write-file (sh/path-join sdir "rt_vulkan_spirv_gen.h")
+                         (string-join
+                           (list
+                             "static const uint32_t rt_spv_stub_w[1] = {0};"
+                             "static const uint32_t *const rt_spv_gen_words[15] = { rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w };"
+                             "static const size_t rt_spv_gen_nwords[15] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };"
+                             "static const uint8_t rt_spv_gen_op_meta[256] = {0};"
+                             "static const uint8_t rt_spv_gen_op_idmode[256] = {0};")
+                           "\n")))
+         (src (sh/path-join tmp "vk_chk_probe.c"))
+         (exe (sh/path-join tmp "vk_chk_probe"))
+         (_w (write-file src (vk-chk-single-eval-src)))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-DALIEN_ML_HAVE_GENERATED_SPIRV=1" (cat "-I" sdir) "-I."
+                                src vk-o "-o" exe "-ldl" "-lm") "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] RT_VK_CHK single-eval probe build failed: " (at rc 2))) nil)
+      (let ((rr (sh/exec-cmd (list exe) "")))
+        (if (fx= (at rr 0) 0)
+          (progn (print "[PASS] Host rt_vulkan_ops.c RT_VK_CHK single-evaluation failure probe") t)
+          (progn (print-err (cat "[FAIL] RT_VK_CHK single-eval probe: " (at rr 2))) nil))))))
+
 ;; Runs the host-level as_fsm.h 472-accept / 473-reject anyOf DFA work-cap regression when a C++ compiler exists.
 (def- run-fsm-host-probe! ((tmp str) (fsm-o str)) -> bool (!io !fs !fs-ro !exec)
   (let ((cxx (or (sh/which "c++") (sh/which "g++") (sh/which "clang++"))))
@@ -370,6 +571,33 @@
         (if (fx= (at rr 0) 0)
           (progn (print "[PASS] Host as_fsm.h anyOf 472-accept / 473-reject DFA work-cap parity") t)
           (progn (print-err (cat "[FAIL] Host as_fsm.h 472/473 probe: " (at rr 2))) nil))))))
+
+;; Counts lines matching run_ml_tests.aln's parent [SKIP] tally rule: (s/starts-with (s/trim line) "[SKIP]").
+(def- count-parent-skips ((lines (list str)) (n i64)) -> i64
+  (cond
+    ((null lines) n)
+    ((s/starts-with (s/trim (car lines)) "[SKIP]") (count-parent-skips (cdr lines) (fx+ n 1)))
+    (t (count-parent-skips (cdr lines) n))))
+
+;; Regression for m13_ffi_inproc_rt_test.aln relay formatting against run_ml_tests.aln's parent [SKIP] tally:
+;; verifies stdout partial skips, stderr partial skips, and full skips all remain [SKIP]-leading with the
+;; job label placed after [SKIP] (neither dropped nor double-counted).
+(def- run-m13-skip-tally-probe! ((ar str)) -> bool (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list ar "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln" "--self-check-relay") ""))
+         (out (cat (at r 1) "\n" (at r 2)))
+         (lines (s/split-lines out))
+         (nskips (count-parent-skips lines 0))
+         (ok (and (fx= (at r 0) 0)
+                  (s/contains (at r 1) "[PASS] m13_relay_self_check")
+                  (fx= nskips 3)
+                  (s/contains out "[SKIP] [partial-job] q4-vnni: CPU lacks AVX-512 VNNI")
+                  (s/contains out "[SKIP] [partial-job stderr] bf16-prepack: CPU lacks AVX-512 BF16")
+                  (s/contains out "[SKIP] [full-skip-job] m19_w32b_bigo_ffi_test: timeout not found"))))
+    (if ok
+      (progn (print "[PASS] m13 relay & run_ml_tests parent [SKIP] tally regression (stdout+stderr partial & full skips)") t)
+      (progn (print-err (cat "[FAIL] m13 relay parent [SKIP] tally regression (rc=" (str (at r 0))
+                             " nskips=" (str nskips) "): " out))
+             nil))))
 
 ;; Entrypoint: builds freestanding leaf objects, runs Pure-Alien boundary checks & host probes.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -397,9 +625,9 @@
                                           "--quoted-def" "xa-as-fsm-leaves-src"
                                           "--out" fsm-o "--alien" al "--verifier" vf) "")
                        r1))
-                 (_w (if (fx= (at r2 0) 0) (write-file drv-aln (cat (vk-driver-src) "\n" (fsm-driver-src))) nil))
+                 (_w (if (fx= (at r2 0) 0) (write-file drv-aln (cat (vk-driver-src) "\n" (vk-w6-leaves-src) "\n" (fsm-driver-src))) nil))
                  (r3 (if (fx= (at r2 0) 0)
-                       (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) "")
+                       (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) "")
                        r2))
                  (r4 (if (fx= (at r3 0) 0)
                        (sh/exec-cmd (list (str cc) drv-o vk-o fsm-o "-o" drv-exe "-lm" "-lpthread") "")
@@ -408,6 +636,9 @@
             (if (fx> (len (at r5 1)) 0) (print (s/trim-right (at r5 1))) nil)
             (if (not (fx= (at r5 0) 0))
               (progn (print-err (cat "[FAIL] m15_wave3_fs_leaves_test: " (at r5 2))) 1)
-              (if (and (run-vk-nospv-probe! (str cc) tmp) (run-fsm-host-probe! tmp fsm-o))
+              (if (and (run-vk-nospv-probe! (str cc) tmp)
+                       (run-vk-chk-probe! (str cc) tmp vk-o)
+                       (run-fsm-host-probe! tmp fsm-o)
+                       (run-m13-skip-tally-probe! ar))
                 (progn (print "M15_WAVE3_FS_LEAVES_PASSED") 0)
                 1))))))))
