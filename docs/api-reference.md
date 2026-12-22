@@ -1232,11 +1232,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L463):**
+- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L531):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L471):**
+- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L539):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -2392,7 +2392,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L766):**
+- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L779):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`.
@@ -2404,7 +2404,15 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L761):**
+- **[`sys-rename-noreplace`](../src/xa_air_rt_w1_sys_io.aln#L770):**
+  - **Signature:** `(sys-rename-noreplace old new)`
+  - **Cap:** `!fs` (`!fs-rw`)
+  - **Description:** Atomically rename `old` to `new` without replacing an existing destination (`EINTR`-retrying `renameat2(..., RENAME_NOREPLACE)` on Linux; `renameatx_np(..., RENAME_EXCL)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-17` `-EEXIST` if `new` exists, `-2` `-ENOENT` if `old` is absent); traps on non-string arguments or embedded NUL bytes.
+- **[`sys-rename-exchange`](../src/xa_air_rt_w1_sys_io.aln#L772):**
+  - **Signature:** `(sys-rename-exchange old new)`
+  - **Cap:** `!fs` (`!fs-rw`)
+  - **Description:** Atomically swap `old` and `new` (`EINTR`-retrying `renameat2(..., RENAME_EXCHANGE)` on Linux; `renameatx_np(..., RENAME_SWAP)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-2` `-ENOENT` if either path is absent); traps on non-string arguments or embedded NUL bytes.
+- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L774):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
@@ -2438,14 +2446,26 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Cap:** `!fs`
   - **Description:** Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`).
 
-### File-Descriptor & Read-Only `mmap` I/O (`24`)
+### File-Descriptor & Read-Only `mmap` I/O (`27`)
 
 Low-level positional file-descriptor operations and generation-pinned read-only `mmap` handles for zero-copy storage engines (`db.*`, `dw.*`):
 
 - **`fd-open`:**
   - **Signature:** `(fd-open path flags mode)`
   - **Cap:** `!fs`
-  - **Description:** Open file at `path` with portable flags (`0=RDONLY`, `1=WRONLY`, `2=RDWR`, `4=CREAT`, `8=EXCL`, `16=TRUNC`, `32=APPEND`, `64=NOFOLLOW`, `128=NONBLOCK`, `256=REGONLY` [verifies `S_IFREG` via `fstat`/`AT_EMPTY_PATH` and sets `O_NOCTTY`]; `O_CLOEXEC` always set) and mode; returns fd `>= 0` or `-errno`.
+  - **Description:** Open file at `path` with portable flags (`0=RDONLY`, `1=WRONLY`, `2=RDWR`, `4=CREAT`, `8=EXCL`, `16=TRUNC`, `32=APPEND`, `64=NOFOLLOW`, `128=NONBLOCK`, `256=REGONLY` [verifies `S_IFREG` via `fstat`/`AT_EMPTY_PATH` and sets `O_NOCTTY`], `512=DIRECTORY`; `O_CLOEXEC` always set) and mode; returns fd `>= 0` or `-errno`. On Win64, unsupported flags (`EXCL`, `NONBLOCK`, `NOFOLLOW`, `REGONLY`, `DIRECTORY`, or unknown flag bits outside `0..1023`) fail closed with `-38` (`-ENOSYS`).
+- **`fd-openat`:**
+  - **Signature:** `(fd-openat dirfd path flags mode)`
+  - **Cap:** `!fs` (`!fs-rw`)
+  - **Description:** Open `path` relative to directory fd `dirfd` (`0 <= dirfd < 2^31`, or `-100` for `AT_FDCWD`) with `EINTR` retry, portable flags (`0=RDONLY`, `1=WRONLY`, `2=RDWR`, `4=CREAT`, `8=EXCL`, `16=TRUNC`, `32=APPEND`, `64=NOFOLLOW`, `128=NONBLOCK`, `256=REGONLY` [verifies `S_IFREG` after open and sets `O_NOCTTY`], `512=DIRECTORY`; `O_CLOEXEC` always unconditionally enforced), and `mode` (`0..4095`). Following POSIX/Linux semantics, an accepted in-range `dirfd` (`0 <= dirfd < 2^31` or `-100`) is ignored by the OS on Linux and Apple Darwin when `path` is absolute, while out-of-range `dirfd` (`< 0` other than `-100`, or `>= 2^31`) returns `-9` (`-EBADF`) even for absolute paths, and relative paths require a valid open directory `dirfd` or `-100` (`AT_FDCWD`). Returns fd `>= 0` or `-errno` (`-9` `-EBADF` for invalid `dirfd`, `-22` `-EINVAL` for `flags & 3 == 3`, unknown flag bits `>= 1024`, combining `REGONLY` and `DIRECTORY`, or out-of-range `mode`); traps on non-string `path`, non-fixnum integer arguments, or embedded NUL bytes. Supported on Linux and Apple Darwin; on Win64, out-of-range `dirfd` (`-9` `-EBADF`) and malformed flags/mode (`-22` `-EINVAL`) are validated first, then only `AT_FDCWD` (`-100`) with `O_ACCMODE`/`O_CREAT`/`O_TRUNC`/`O_APPEND`/`O_CLOEXEC` is bridged and all other valid `dirfd` or unsupported flag bits (`EXCL`, `NONBLOCK`, `NOFOLLOW`, `REGONLY`, `DIRECTORY`) return `-38` (`-ENOSYS`); rejected at compile time on `wasm32`/`wasm32-wasi`.
+- **`fd-unlinkat`:**
+  - **Signature:** `(fd-unlinkat dirfd path flags)`
+  - **Cap:** `!fs` (`!fs-rw`)
+  - **Description:** Remove file or empty directory `path` relative to `dirfd` (`0 <= dirfd < 2^31`, or `-100` for `AT_FDCWD`) with `EINTR` retry; `flags` must be `0` (unlink entry) or `512` (`AT_REMOVEDIR`). Following POSIX/Linux semantics, an accepted in-range `dirfd` (`0 <= dirfd < 2^31` or `-100`) is ignored by the OS on Linux and Apple Darwin when `path` is absolute, while out-of-range `dirfd` (`< 0` other than `-100`, or `>= 2^31`) returns `-9` (`-EBADF`) even for absolute paths, and relative paths require a valid open directory `dirfd` or `-100` (`AT_FDCWD`). Returns `0` or `-errno` (`-9` `-EBADF` for invalid `dirfd`, `-22` `-EINVAL` for unsupported `flags`); traps on non-string `path`, non-fixnum integer arguments, or embedded NUL bytes. Supported on Linux and Apple Darwin; on Win64, out-of-range `dirfd` (`-9` `-EBADF`) and malformed `flags` (`-22` `-EINVAL`) are validated first, then only `AT_FDCWD` (`-100`) with `flags == 0` is bridged and any other valid `dirfd` or `flags == 512` (`AT_REMOVEDIR`) returns `-38` (`-ENOSYS`); rejected at compile time on `wasm32`/`wasm32-wasi`.
+- **`fd-fstat`:**
+  - **Signature:** `(fd-fstat fd)`
+  - **Cap:** `!fs-ro`
+  - **Description:** Query metadata of open `fd` via `EINTR`-retrying `fstat(2)` and return a 6-element vector `#[dev ino uid mode size mtime_ns]` with lossless signed 128-bit `mtime_ns` (`st_mtime * 10^9 + st_mtime_nsec`, promoting to exact BigInt outside fixnum/i64 range), or `-errno` (`-9` `-EBADF` for invalid/closed `fd`); traps on non-fixnum `fd`. Supported on Linux and Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`.
 - **`fd-close`:**
   - **Signature:** `(fd-close fd)`
   - **Cap:** `!fs`
@@ -2608,35 +2628,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L909):**
+- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L922):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L939):**
+- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L952):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L930):**
+- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L943):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L1040):**
+- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L1053):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1041):**
+- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1054):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L1047):**
+- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L1060):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1054):**
+- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1067):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1068):**
+- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1081):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.
