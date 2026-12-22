@@ -1,0 +1,54 @@
+;;; examples/tutorial/02_data_and_match.aln -- Lesson 2: Structs, ADTs & exhaustive match
+;;; Run: build/alien --strict-types --file examples/tutorial/02_data_and_match.aln --run main
+
+;; Closed algebraic data type for expense categories (omitting a variant in match fails to compile).
+(data Category
+  (Food)
+  (Travel)
+  (Tools)
+  (Other (label str)))
+
+;; Immutable expense record carrying a category, amount in cents, and short note.
+(struct Expense
+  (cat Category)
+  (cents i64)
+  (note str))
+
+;; Maps a Category variant to a display label via exhaustive pattern matching.
+(def category-name ((c Category)) -> str
+  (match c
+    ((Food) "food")
+    ((Travel) "travel")
+    ((Tools) "tools")
+    ((Other lbl) (cat "other:" lbl))))
+
+;; Computes reimbursable cents: Travel and Tools at 100%, Food capped at $25, Other at 0.
+(def reimbursable-cents ((e Expense)) -> i64
+  (let ((amt (expense-cents e)))
+    (match (expense-cat e)
+      ((Travel) amt)
+      ((Tools) amt)
+      ((Food) :when (> amt 2500) 2500)
+      ((Food) amt)
+      ((Other _) 0))))
+
+;; Pure tail-recursive sum of reimbursable cents across a list of expenses.
+(def sum-reimbursable ((items (list Expense)) (acc i64)) -> i64
+  (if (null items)
+    acc
+    (sum-reimbursable (cdr items) (+ acc (reimbursable-cents (car items))))))
+
+;; Builds a sample expense list and prints each category and total reimbursable cents.
+(def main () -> i64 !io
+  (let* ((e1 (make-expense (Food) 3200 "team lunch"))
+         (e2 (make-expense (Travel) 14500 "train ticket"))
+         (e3 (make-expense (Tools) 4900 "profiler license"))
+         (e4 (make-expense (Other "swag") 1800 "stickers"))
+         (items (list e1 e2 e3 e4))
+         (reimb (sum-reimbursable items 0)))
+    (print (cat "Categories: " (category-name (expense-cat e1)) ", "
+                (category-name (expense-cat e2)) ", "
+                (category-name (expense-cat e3)) ", "
+                (category-name (expense-cat e4))))
+    (print (cat "Reimbursable cents: " (str reimb)))
+    0))

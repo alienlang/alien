@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/render-src.aln -- Incremental native source renderer for Alien
-;;; By default (--examples-only), renders the curated showcase examples/*.aln into docs/rendered/.
+;;; By default (--examples-only), renders the curated examples/*.aln and examples/tutorial/*.aln into docs/rendered/.
 ;;; Pass --all --out-dir <dir> (outside docs/rendered/) to render the legacy modular source selection
 ;;; (src/xa_*.aln except xa_compiler_all.aln, tools/xa_*.aln, registered tool shards, lib/{acr_*,macros*,result*}, examples/*.aln) into
 ;;; <out-dir>/<lang>/<rel>.<ext> using pure Alien SHA-256 and a bounded LPT worker pool.
@@ -43,7 +43,7 @@
           "                         $ALIEN_SCRIPT_NO_CACHE=1 control it from the environment;"
           "                         the default root is <git-common-dir>/alien-derived-cache,"
           "                         falling back to .build_cache/derived outside a git checkout)"
-          "  --examples-only        Render only curated examples/*.aln into docs/rendered/ (default)"
+          "  --examples-only        Render curated examples/*.aln and examples/tutorial/*.aln (default)"
           "  --all                  Render legacy modular src/, tools/, lib/, and examples/ selection (requires --out-dir outside docs/rendered)"
           "  --prune                Remove stale rendered files for deleted .aln sources (default)"
           "  --no-prune             Do not remove stale rendered files"
@@ -778,8 +778,8 @@
 (def- rs-output-subdirs (all-p)
   (if all-p
     (append (list "src" "tools")
-            (append (rs-tool-shard-dirs) (list "lib" "examples")))
-    (list "examples")))
+            (append (rs-tool-shard-dirs) (list "lib" "examples" "examples/tutorial")))
+    (list "examples" "examples/tutorial")))
 
 ;; Builds source-discovery specs for each registered tool shard subdirectory.
 (def- rs-tool-shard-specs (dirs)
@@ -817,6 +817,27 @@
             (rs-discover-dir-loop dir prefix exclude (cdr entries) acc)))
         (rs-discover-dir-loop dir prefix exclude (cdr entries) acc)))))
 
+;; Finds next '/' (47) byte at or after i in s[0..n), or n if none.
+(def rs-find-slash (s i n)
+  (cond ((fx>= i n) n)
+    ((fx= (at s i) 47) i)
+    (t (rs-find-slash s (fx+ i 1) n))))
+
+;; Verifies every path prefix component of rel (joined onto optional base) is a real non-symlink directory.
+(def rs-dir-chain-scan (base rel pos n) (!fs-ro !try)
+  (if (fx>= pos n)
+    t
+    (let* ((sl (rs-find-slash rel pos n))
+           (prefix (sub rel 0 sl))
+           (full (if (equal base "") prefix (sh/path-join base prefix))))
+      (if (rs-lstat-dir-p full)
+        (rs-dir-chain-scan base rel (fx+ sl 1) n)
+        nil))))
+
+;; Returns t iff rel is non-empty and every ancestor component joined onto base is a real non-symlink directory.
+(def rs-lstat-dir-chain-p (base rel) (!fs-ro !try)
+  (and (fx> (len rel) 0) (rs-dir-chain-scan base rel 0 (len rel))))
+
 ;; Walks all configured source directory specs to gather modular Alien source paths.
 (def rs-discover-specs-loop (specs acc) (!fs-ro !try)
   (if (null specs)
@@ -825,7 +846,7 @@
            (dir (at sp 0))
            (prefix (at sp 1))
            (exclude (at sp 2))
-           (entries (if (rs-lstat-dir-p dir) (sys-readdir dir) nil)))
+           (entries (if (rs-lstat-dir-chain-p "" dir) (sys-readdir dir) nil)))
       (rs-discover-specs-loop (cdr specs)
         (rs-discover-dir-loop dir prefix exclude entries acc)))))
 
@@ -838,8 +859,10 @@
                                   (list (vec "lib" "acr_" nil)
                                         (vec "lib" "macros" nil)
                                         (vec "lib" "result" nil)
-                                        (vec "examples" "" nil))))
-                  (list (vec "examples" "" nil))))
+                                        (vec "examples" "" nil)
+                                        (vec "examples/tutorial" "" nil))))
+                  (list (vec "examples" "" nil)
+                        (vec "examples/tutorial" "" nil))))
          (raw (rs-discover-specs-loop specs nil)))
     (s/uniq-sorted (s/sort-strings raw))))
 
@@ -1431,7 +1454,7 @@
     (let* ((sub-dir (car subs))
            (sdir (sh/path-join ldir sub-dir)))
       (progn
-        (if (rs-lstat-dir-p sdir)
+        (if (and (rs-lstat-dir-chain-p ldir sub-dir) (rs-lstat-dir-p sdir))
           (rs-prune-subdir-loop sdir sub-dir suffix nsuf (sys-readdir sdir) sources-set)
           nil)
         (rs-prune-lang-subdirs-loop ldir suffix nsuf (cdr subs) sources-set)))))
