@@ -1,0 +1,119 @@
+;;; Freestanding Typed Alien-S leaves for the Linux LD_PRELOAD RT-safety interposer
+;;; (`ext/audio_rt/native/adsp_interpose_s.aln`; zero GC, zero libc, zero UND, zero __atomic_*).
+
+;; Return 1 iff unsigned address `ptr_addr` lies in `[lo, lo + cap)` without wraparound.
+(def adsp_s_ip_boot_in_range ((ptr_addr i64) (lo i64) (cap i64)) -> i64
+  (if (or (<= cap 0) (u< ptr_addr lo)) (return 0))
+  (return (if (u< (- ptr_addr lo) cap) 1 0)))
+
+;; Lock-free CAS bump allocator over 16-byte-aligned bootstrap arena `arena` with atomic 8-byte offset `off_sl`.
+;; Writes 8-byte size tag, optionally zeroes payload, and returns payload byte offset or -1 on exhaustion.
+(def adsp_s_ip_boot_alloc ((arena (slice u8 mut)) (off_sl (slice u8 mut)) (sz i64) (zero i64)) -> i64
+  (let ((cap i64 (len arena)))
+    (if (or (< cap 32) (< (len off_sl) 8) (u> sz (- cap 32))) (return -1))
+    (let* ((req i64 (if (= sz 0) 16 sz))
+           (total i64 (+ 16 (bit-and (+ req 15) -16))))
+      (if (u> total cap) (return -1))
+      (while (= 1 1)
+        (let ((cur i64 (atomic-load-acq-u64 off_sl 0)))
+          (if (u> cur (- cap total)) (return -1))
+          (if (= (atomic-cas-u64! off_sl 0 cur (+ cur total)) cur)
+            (progn
+              (put-u64! arena cur sz)
+              (let ((pay i64 (+ cur 16)))
+                (if (!= zero 0)
+                  (let ((i i64 0))
+                    (while (< i req)
+                      (put! arena (+ pay i) 0)
+                      (set! i (+ i 1)))))
+                (return pay)))))))
+    (return -1)))
+
+;; Return the recorded allocation size for bootstrap pointer `ptr_addr` in `[lo + 16, lo + len(arena))`, or 0.
+(def adsp_s_ip_boot_size ((arena (slice u8)) (ptr_addr i64) (lo i64)) -> i64
+  (let ((cap i64 (len arena)))
+    (if (or (< cap 16) (u< ptr_addr lo)) (return 0))
+    (let ((rel i64 (- ptr_addr lo)))
+      (if (or (u< rel 16) (u>= rel cap)) (return 0))
+      (return (load-u64 arena (- rel 16))))))
+
+;; Copy `n` bytes from `src` to disjoint `dst` without libc `memcpy@PLT`.
+(def adsp_s_ip_copy_u8 ((dst (ptr u8 mut)) (src (ptr u8)) (n i64)) -> i64
+  (if (or (ptr-null? dst) (ptr-null? src) (<= n 0)) (return 0))
+  (let ((i i64 0))
+    (while (< i n)
+      (ptr-put-u8! dst i (ptr-load-u8 src i))
+      (set! i (+ i 1))))
+  (return n))
+
+;; Return 1 iff unsigned 64-bit multiplication `a * b` overflows UINT64_MAX.
+(def adsp_s_ip_mul_ovf ((a i64) (b i64)) -> i64
+  (return (if (!= (umulh a b) 0) 1 0)))
+
+;; FORTIFY bounds check: return 1 iff `count * elem_sz <= buf_len` without unsigned overflow.
+(def adsp_s_ip_chk_bounds ((count i64) (elem_sz i64) (buf_len i64)) -> i64
+  (if (!= (umulh count elem_sz) 0) (return 0))
+  (return (if (u<= (* count elem_sz) buf_len) 1 0)))
+
+;; Single-writer 3-state atomic init gate (0=uninit, 1=resolving, 2=ready):
+;; returns 2 if ready, 0 if caller acquired writer token (0->1), or 1 if another thread is resolving.
+(def adsp_s_ip_init_try ((st (slice u8 mut))) -> i64
+  (if (< (len st) 8) (return 1))
+  (let ((cur i64 (atomic-load-acq-u64 st 0)))
+    (if (= cur 2) (return 2))
+    (if (= cur 0)
+      (if (= (atomic-cas-u64! st 0 0 1) 0) (return 0)))
+    (return 1)))
+
+;; Publish init gate ready state (2) with release semantics.
+(def adsp_s_ip_init_finish ((st (slice u8 mut))) -> i64
+  (if (< (len st) 8) (return -1))
+  (atomic-store-rel-u64! st 0 2)
+  (return 0))
+
+;; Return 1 iff atomic init gate has reached ready state (2) with acquire semantics.
+(def adsp_s_ip_init_is_ready ((st (slice u8))) -> i64
+  (if (< (len st) 8) (return 0))
+  (return (if (= (atomic-load-acq-u64 st 0) 2) 1 0)))
+
+;; Step callback depth (`delta > 0` enter, `delta < 0` leave saturating at 0, `delta == 0` in-callback query).
+(def adsp_s_ip_depth_step ((depth i64) (delta i64)) -> i64
+  (if (> delta 0) (return (if (< depth 2147483647) (+ depth 1) 2147483647)))
+  (if (< delta 0) (return (if (> depth 0) (- depth 1) 0)))
+  (return (if (> depth 0) 1 0)))
+
+;; Return 1 iff RT callback trap should fire (`depth > 0` and not currently resolving symbols).
+(def adsp_s_ip_should_trap ((depth i64) (resolving i64)) -> i64
+  (return (if (and (> depth 0) (= resolving 0)) 1 0)))
+
+;; Return 1 iff `open`/`openat` `flags` requires a third `mode_t` varargs argument.
+(def adsp_s_ip_open_needs_mode ((flags i64) (o_creat i64) (o_tmpfile i64)) -> i64
+  (if (!= (bit-and flags o_creat) 0) (return 1))
+  (if (and (!= o_tmpfile 0) (= (bit-and flags o_tmpfile) o_tmpfile)) (return 1))
+  (return 0))
+
+;; Async-signal-safe, zero-libc formatter for `"[ADSP_RT_VIOLATION] <fn_name> called inside audio callback\n"`.
+;; Returns exact byte count written into `out` (or 0 if `len(out) < 64`).
+(def adsp_s_ip_fmt_violation ((out (slice u8 mut)) (fn_name (ptr u8))) -> i64
+  (let ((cap i64 (len out)))
+    (if (< cap 64) (return 0))
+    ;; Prefix: "[ADSP_RT_VIOLATION] " (20 bytes)
+    (put-u64! out 0 6076023645875224923)
+    (put-u64! out 8 5283920058815960671)
+    (put-u32! out 16 542985807)
+    (let ((pos i64 20) (lim i64 (- cap 30)))
+      (if (not (ptr-null? fn_name))
+        (let ((i i64 0))
+          (while (< pos lim)
+            (let ((ch i64 (ptr-load-u8 fn_name i)))
+              (if (= ch 0) (break))
+              (put! out pos ch)
+              (set! pos (+ pos 1))
+              (set! i (+ i 1))))))
+      ;; Suffix: " called inside audio callback\n" (30 bytes)
+      (put-u64! out pos 2334102023233954592)
+      (put-u64! out (+ pos 8) 6998705302874058345)
+      (put-u64! out (+ pos 16) 7809632219796431989)
+      (put-u32! out (+ pos 24) 1667326572)
+      (put-u16! out (+ pos 28) 2667)
+      (return (+ pos 30)))))

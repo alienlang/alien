@@ -1,8 +1,22 @@
 /* ext/audio_rt/native/adsp_swap_rack.c -- Thin C11 vtable/32-bit-atomic/f32-smoothstep boundary delegating
- * lock-free dual-slot hot-swap validation, state transitions, and 64-bit atomic telemetry to Typed Alien-S
- * (`lib/audio_rt/adsp_native_leaf_s.aln`; zero heap alloc / syscalls / locks on RT thread). */
+ * lock-free dual-slot hot-swap validation, state transitions, slot reuse, zero-PLT buffer ops, and 64-bit
+ * atomic telemetry to Typed Alien-S (`adsp_native_leaf_s.aln` + `adsp_shim_leaf_s.aln`; zero RT heap/locks). */
 #include "adsp_swap_rack.h"
 #include "adsp_native_leaf_s.h"
+#if defined(ADSP_SWAP_USE_SHIM_S) && ADSP_SWAP_USE_SHIM_S
+#include "adsp_shim_leaf_s.h"
+#define SWAP_ZERO_F32(d, n) (void)adsp_s_sh_zero_u32((uint32_t *)(void *)(d), 0, (int64_t)(n))
+#define SWAP_COPY_F32(d, df, s, sf, n) (void)adsp_s_sh_copy_u32((uint32_t *)(void *)(d), (int64_t)(df), (const uint32_t *)(const void *)(s), (int64_t)(sf), (int64_t)(n))
+#define SWAP_REUSABLE(s, nb, na) ((int)adsp_s_sh_swap_slot_reusable((int64_t)(uintptr_t)(s)->slab, (int64_t)(s)->slab_cap_bytes, (int64_t)(s)->slab_align, (int64_t)(nb), (int64_t)(na)))
+#define SWAP_ABORT_FIN(r) (void)adsp_s_sh_swap_abort_finish((uint8_t *)(r), (int64_t)sizeof(*(r)))
+#define SWAP_FANOUT(r, st, a) adsp_s_sh_swap_push_fanout((const uint8_t *)(r), (int64_t)sizeof(*(r)), (int64_t)(st), (int64_t)(a))
+#else /* Zero-PLT RT fallback loops: the empty asm barrier blocks memset/memcpy idiom recognition. */
+#define SWAP_ZERO_F32(d, n) do { float *zd_ = (d); for (uint32_t zi_ = 0u; zi_ < (uint32_t)(n); zi_++) { zd_[zi_] = 0.0f; __asm__ __volatile__("" ::: "memory"); } } while (0)
+#define SWAP_COPY_F32(d, df, s, sf, n) do { float *cd_ = (d) + (df); const float *cs_ = (s) + (sf); for (uint32_t ci_ = 0u; ci_ < (uint32_t)(n); ci_++) { cd_[ci_] = cs_[ci_]; __asm__ __volatile__("" ::: "memory"); } } while (0)
+#define SWAP_REUSABLE(s, nb, na) ((s)->slab && (s)->slab_cap_bytes >= (nb) && (s)->slab_align >= (na))
+#define SWAP_ABORT_FIN(r) ((r)->standby_ready = (r)->slots[1u - (r)->ctrl_active_idx].initialized ? 1 : 0)
+#define SWAP_FANOUT(r, st, a) ((((st) == ADSP_SWAP_PENDING || (st) == ADSP_SWAP_CROSSFADING) && (r)->slots[1u - (a)].initialized) ? (int64_t)(1u - (a)) : -1)
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,7 +42,7 @@ _Static_assert(sizeof(struct adsp_swap_slot) == 192 && sizeof(struct adsp_swap_r
 
 static void adsp_swap_zero_outs(float *const *outs, uint32_t ch_out, uint32_t frames) {
   if (!outs || frames == 0u) return;
-  for (uint32_t c = 0u; c < ch_out; c++) if (outs[c]) memset(outs[c], 0, (size_t)frames * sizeof(float));
+  for (uint32_t c = 0u; c < ch_out; c++) if (outs[c]) SWAP_ZERO_F32(outs[c], frames);
 }
 static void adsp_swap_slot_free(struct adsp_swap_slot *s) {
   if (!s) return;
@@ -36,54 +50,47 @@ static void adsp_swap_slot_free(struct adsp_swap_slot *s) {
   memset(s, 0, sizeof(*s));
 }
 static int adsp_swap_slot_setup(struct adsp_swap_slot *s, const struct adsp_kernel_vtable *vt, uint32_t sample_rate) {
-  uint32_t need_bytes = vt->slab_bytes(), need_align = vt->slab_align();
+  uint32_t nb = vt->slab_bytes(), na = vt->slab_align();
   s->initialized = 0;
-  if (s->slab && s->slab_cap_bytes >= need_bytes && s->slab_align >= need_align) {
-    memset(s->slab, 0, (size_t)need_bytes);
+  if (SWAP_REUSABLE(s, nb, na)) {
+    memset(s->slab, 0, (size_t)nb);
   } else {
     if (s->slab) adsp_slab_free(s->slab, s->slab_cap_bytes, s->mlocked);
     s->slab = NULL; s->slab_cap_bytes = s->slab_align = 0u; s->mlocked = 0;
-    int mlocked = 0;
-    void *mem = adsp_slab_alloc(need_bytes, need_align, &mlocked);
+    int ml = 0; void *mem = adsp_slab_alloc(nb, na, &ml);
     if (!mem) return ADSP_ERR_SLAB;
-    s->slab = mem; s->slab_cap_bytes = need_bytes; s->slab_align = need_align; s->mlocked = mlocked;
+    s->slab = mem; s->slab_cap_bytes = nb; s->slab_align = na; s->mlocked = ml;
   }
   int32_t rc = vt->init(s->slab, sample_rate);
   if (rc != ADSP_OK || (rc = vt->prefault(s->slab)) != ADSP_OK) return (int)rc;
-  s->vt = *vt; s->slab_bytes = need_bytes; s->sample_rate = sample_rate;
+  s->vt = *vt; s->slab_bytes = nb; s->sample_rate = sample_rate;
   s->max_frames = vt->max_frames(); s->ch_in = vt->channels_in(); s->ch_out = vt->channels_out();
   s->initialized = 1;
   return ADSP_OK;
 }
 static int adsp_swap_pause_sb(struct adsp_swap_rack *r, int64_t sb) {
   if (sb < 0) return (int)sb;
-  return adsp_producer_pause_and_wait(&r->prod_gate, ADSP_SWAP_PROD_PAUSE_TIMEOUT_NS)
-             ? (int)sb : ADSP_SWAP_ERR_TIMEOUT;
+  return adsp_producer_pause_and_wait(&r->prod_gate, ADSP_SWAP_PROD_PAUSE_TIMEOUT_NS) ? (int)sb : ADSP_SWAP_ERR_TIMEOUT;
 }
 
-int adsp_swap_rack_init(struct adsp_swap_rack *r, const struct adsp_kernel_vtable *vt,
-                        uint32_t sample_rate, uint32_t max_frames) {
+int adsp_swap_rack_init(struct adsp_swap_rack *r, const struct adsp_kernel_vtable *vt, uint32_t sample_rate, uint32_t max_frames) {
   if (!r || !vt || !adsp_validate_kernel_vtable(vt, ADSP_DEFAULT_H_MAX)) return ADSP_ERR_ARG;
-  uint32_t ch_in = vt->channels_in(), ch_out = vt->channels_out();
-  if (!adsp_s_swap_init_check((int64_t)sample_rate, (int64_t)max_frames, (int64_t)vt->max_frames(),
-                              (int64_t)ch_in, (int64_t)ch_out)) return ADSP_ERR_ARG;
+  uint32_t ci = vt->channels_in(), co = vt->channels_out();
+  if (!adsp_s_swap_init_check((int64_t)sample_rate, (int64_t)max_frames, (int64_t)vt->max_frames(), (int64_t)ci, (int64_t)co)) return ADSP_ERR_ARG;
   memset(r, 0, sizeof(*r));
-  size_t total_floats = (size_t)ch_out * (size_t)max_frames;
-  float *xbuf = (float *)calloc(total_floats, sizeof(float));
-  float **xptrs = (float **)calloc((size_t)ch_out, sizeof(float *));
+  size_t nf = (size_t)co * (size_t)max_frames;
+  float *xbuf = (float *)calloc(nf, sizeof(float)), **xptrs = (float **)calloc((size_t)co, sizeof(float *));
   if (!xbuf || !xptrs) { free(xbuf); free(xptrs); return ADSP_ERR_SLAB; }
-  (void)adsp_s_prefault((uint8_t *)xbuf, (int64_t)(total_floats * sizeof(float)), 0);
+  (void)adsp_s_prefault((uint8_t *)xbuf, (int64_t)(nf * sizeof(float)), 0);
   int rc = adsp_swap_slot_setup(&r->slots[0], vt, sample_rate);
   if (rc != ADSP_OK) { adsp_swap_slot_free(&r->slots[0]); free(xbuf); free(xptrs); memset(r, 0, sizeof(*r)); return rc; }
-  int64_t dims = (int64_t)((uint64_t)max_frames | ((uint64_t)ch_in << 16) | ((uint64_t)ch_out << 32));
-  (void)adsp_s_swap_finish_init((uint8_t *)r, (int64_t)sizeof(*r), (uint64_t *)xptrs, dims,
-                                (int64_t)(uintptr_t)xbuf, (int64_t)(uintptr_t)xptrs);
+  int64_t dims = (int64_t)((uint64_t)max_frames | ((uint64_t)ci << 16) | ((uint64_t)co << 32));
+  (void)adsp_s_swap_finish_init((uint8_t *)r, (int64_t)sizeof(*r), (uint64_t *)xptrs, dims, (int64_t)(uintptr_t)xbuf, (int64_t)(uintptr_t)xptrs);
   return ADSP_OK;
 }
 int adsp_swap_rack_poll_reclaim(struct adsp_swap_rack *r) {
   if (!r || __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE) != ADSP_SWAP_DONE) return 0;
-  uint32_t act = __atomic_load_n(&r->active_idx, __ATOMIC_ACQUIRE);
-  if (!adsp_s_swap_reclaim_apply((uint8_t *)r, (int64_t)sizeof(*r), (int64_t)act)) return 0;
+  if (!adsp_s_swap_reclaim_apply((uint8_t *)r, (int64_t)sizeof(*r), (int64_t)__atomic_load_n(&r->active_idx, __ATOMIC_ACQUIRE))) return 0;
   __atomic_store_n(&r->swap_state, ADSP_SWAP_IDLE, __ATOMIC_RELEASE);
   return 1;
 }
@@ -92,12 +99,10 @@ int adsp_swap_rack_prepare(struct adsp_swap_rack *r, const struct adsp_kernel_vt
   if (r->failed) return ADSP_SWAP_ERR_TIMEOUT;
   if (!new_vt || !adsp_validate_kernel_vtable(new_vt, ADSP_DEFAULT_H_MAX)) return ADSP_ERR_ARG;
   (void)adsp_swap_rack_poll_reclaim(r);
-  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE);
-  uint32_t nci = new_vt->channels_in(), nco = new_vt->channels_out();
-  uint64_t ci = nci > ADSP_SWAP_MAX_CHANNELS ? 65535ull : (uint64_t)nci;
-  uint64_t co = nco > ADSP_SWAP_MAX_CHANNELS ? 65535ull : (uint64_t)nco;
-  int64_t flags = (int64_t)(2ull | ((uint64_t)st << 8) | (ci << 16) | (co << 32));
-  int sb = adsp_swap_pause_sb(r, adsp_s_swap_ctrl_standby((const uint8_t *)r, (int64_t)sizeof(*r), flags,
+  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE), nci = new_vt->channels_in(), nco = new_vt->channels_out();
+  uint64_t ci = nci > ADSP_SWAP_MAX_CHANNELS ? 65535ull : (uint64_t)nci, co = nco > ADSP_SWAP_MAX_CHANNELS ? 65535ull : (uint64_t)nco;
+  int sb = adsp_swap_pause_sb(r, adsp_s_swap_ctrl_standby((const uint8_t *)r, (int64_t)sizeof(*r),
+                                                          (int64_t)(2ull | ((uint64_t)st << 8) | (ci << 16) | (co << 32)),
                                                           (int64_t)sample_rate, (int64_t)new_vt->max_frames()));
   if (sb < 0) return sb;
   r->standby_ready = 0;
@@ -108,8 +113,7 @@ int adsp_swap_rack_prepare(struct adsp_swap_rack *r, const struct adsp_kernel_vt
 }
 int adsp_swap_rack_prepare_param(struct adsp_swap_rack *r, uint32_t param_id, double value) {
   if (!r) return ADSP_ERR_ARG;
-  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE);
-  int sb = adsp_swap_pause_sb(r, adsp_s_swap_ctrl_standby((const uint8_t *)r, (int64_t)sizeof(*r), (int64_t)st << 8, 0, 0));
+  int sb = adsp_swap_pause_sb(r, adsp_s_swap_ctrl_standby((const uint8_t *)r, (int64_t)sizeof(*r), (int64_t)__atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE) << 8, 0, 0));
   if (sb < 0) return sb;
   int32_t rc = r->slots[(uint32_t)sb].vt.param_set(r->slots[(uint32_t)sb].slab, param_id, value);
   adsp_producer_resume(&r->prod_gate);
@@ -125,49 +129,36 @@ static int adsp_swap_commit_impl(struct adsp_swap_rack *r, uint32_t xfade_frames
   __atomic_store_n(&r->swap_state, ADSP_SWAP_PENDING, __ATOMIC_RELEASE);
   return ADSP_OK;
 }
-int adsp_swap_rack_commit(struct adsp_swap_rack *r, uint32_t xfade_frames) { return adsp_swap_commit_impl(r, xfade_frames, 0); }
-int adsp_swap_rack_commit_warm(struct adsp_swap_rack *r, uint32_t xfade_frames) { return adsp_swap_commit_impl(r, xfade_frames, 1); }
+int adsp_swap_rack_commit(struct adsp_swap_rack *r, uint32_t xf) { return adsp_swap_commit_impl(r, xf, 0); }
+int adsp_swap_rack_commit_warm(struct adsp_swap_rack *r, uint32_t xf) { return adsp_swap_commit_impl(r, xf, 1); }
 int adsp_swap_rack_abort(struct adsp_swap_rack *r) {
   if (!r || r->max_frames == 0u) return ADSP_ERR_ARG;
   if (r->failed) return ADSP_SWAP_ERR_TIMEOUT;
-  uint32_t expected = ADSP_SWAP_PENDING;
-  if (!__atomic_compare_exchange_n(&r->swap_state, &expected, ADSP_SWAP_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-    return ADSP_ERR_FULL;
-  r->standby_ready = r->slots[1u - r->ctrl_active_idx].initialized ? 1 : 0;
+  uint32_t exp = ADSP_SWAP_PENDING;
+  if (!__atomic_compare_exchange_n(&r->swap_state, &exp, ADSP_SWAP_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return ADSP_ERR_FULL;
+  SWAP_ABORT_FIN(r);
   return ADSP_OK;
 }
 int adsp_swap_rack_free_standby(struct adsp_swap_rack *r) {
   if (!r) return ADSP_ERR_ARG;
   (void)adsp_swap_rack_poll_reclaim(r);
-  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE);
-  int sb = adsp_swap_pause_sb(r, adsp_s_swap_ctrl_standby((const uint8_t *)r, (int64_t)sizeof(*r), 1ll | ((int64_t)st << 8), 0, 0));
+  int sb = adsp_swap_pause_sb(r, adsp_s_swap_ctrl_standby((const uint8_t *)r, (int64_t)sizeof(*r), 1ll | ((int64_t)__atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE) << 8), 0, 0));
   if (sb < 0) return sb;
-  r->standby_ready = 0;
-  adsp_swap_slot_free(&r->slots[(uint32_t)sb]);
-  adsp_producer_resume(&r->prod_gate);
+  r->standby_ready = 0; adsp_swap_slot_free(&r->slots[(uint32_t)sb]); adsp_producer_resume(&r->prod_gate);
   return ADSP_OK;
 }
-
 int32_t adsp_swap_rack_process(struct adsp_swap_rack *r, const float *const *ins, float *const *outs, uint32_t frames) {
   ADSP_RT_SCOPE_ENTER();
   if (!r) { ADSP_RT_SCOPE_LEAVE(); return ADSP_ERR_ARG; }
   int64_t v = adsp_s_swap_proc_validate((uint8_t *)r, (int64_t)sizeof(*r), (const uint64_t *)ins, (const uint64_t *)outs, (int64_t)frames);
-  if (v < 0) {
-    if (v == -1) adsp_swap_zero_outs(outs, r->ch_out, frames);
-    ADSP_RT_SCOPE_LEAVE();
-    return (v == -2) ? ADSP_OK : ADSP_ERR_ARG;
-  }
-  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE);
-  uint32_t act = __atomic_load_n(&r->active_idx, __ATOMIC_RELAXED);
+  if (v < 0) { if (v == -1) adsp_swap_zero_outs(outs, r->ch_out, frames); ADSP_RT_SCOPE_LEAVE(); return (v == -2) ? ADSP_OK : ADSP_ERR_ARG; }
+  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE), act = __atomic_load_n(&r->active_idx, __ATOMIC_RELAXED);
   if (st == ADSP_SWAP_PENDING) {
     uint32_t exp = ADSP_SWAP_PENDING;
     if (__atomic_compare_exchange_n(&r->swap_state, &exp, ADSP_SWAP_CROSSFADING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
       if (r->req_xfade_frames == 0u) {
-        act = 1u - act;
-        __atomic_store_n(&r->active_idx, act, __ATOMIC_RELEASE);
-        __atomic_store_n(&r->swap_state, ADSP_SWAP_DONE, __ATOMIC_RELEASE);
-        (void)adsp_s_swap_telemetry_inc((uint8_t *)r, (int64_t)sizeof(*r), 456);
-        st = ADSP_SWAP_DONE;
+        act = 1u - act; __atomic_store_n(&r->active_idx, act, __ATOMIC_RELEASE); __atomic_store_n(&r->swap_state, ADSP_SWAP_DONE, __ATOMIC_RELEASE);
+        (void)adsp_s_swap_telemetry_inc((uint8_t *)r, (int64_t)sizeof(*r), 456); st = ADSP_SWAP_DONE;
       } else { r->xfade_total = r->req_xfade_frames; r->xfade_pos = 0u; st = ADSP_SWAP_CROSSFADING; }
     } else st = exp;
   }
@@ -180,59 +171,43 @@ int32_t adsp_swap_rack_process(struct adsp_swap_rack *r, const float *const *ins
     if (step == 1 || step == 2 || step == 3) {
       __atomic_store_n(&r->active_idx, (step == 2) ? (1u - act) : act, __ATOMIC_RELEASE);
       __atomic_store_n(&r->swap_state, ADSP_SWAP_DONE, __ATOMIC_RELEASE);
-      if (step == 2) for (uint32_t c = 0u; c < r->ch_out; c++) memcpy(outs[c], r->xfade_ptrs[c], (size_t)frames * sizeof(float));
+      if (step == 2) for (uint32_t c = 0u; c < r->ch_out; c++) SWAP_COPY_F32(outs[c], 0u, r->xfade_ptrs[c], 0u, frames);
       else if (step == 3) adsp_swap_zero_outs(outs, r->ch_out, frames);
-      ADSP_RT_SCOPE_LEAVE();
-      return (step == 3) ? rc_old : ADSP_OK;
+      ADSP_RT_SCOPE_LEAVE(); return (step == 3) ? rc_old : ADSP_OK;
     }
     uint32_t fade_n = (uint32_t)((uint64_t)step >> 32), old_pos = (uint32_t)((uint64_t)step & 0xFFFFFFFFu) - 16u;
     float inv_denom = 1.0f / (float)((uint64_t)r->xfade_total + 1ull);
     for (uint32_t f = 0u; f < fade_n; f++) {
-      float t = (float)((uint64_t)old_pos + (uint64_t)f + 1ull) * inv_denom;
-      float w_new = t * t * (3.0f - 2.0f * t), w_old = 1.0f - w_new;
+      float t = (float)((uint64_t)old_pos + (uint64_t)f + 1ull) * inv_denom, w_new = t * t * (3.0f - 2.0f * t), w_old = 1.0f - w_new;
       for (uint32_t c = 0u; c < r->ch_out; c++) outs[c][f] = w_old * outs[c][f] + w_new * r->xfade_ptrs[c][f];
     }
-    if (fade_n < frames)
-      for (uint32_t c = 0u; c < r->ch_out; c++)
-        memcpy(outs[c] + fade_n, r->xfade_ptrs[c] + fade_n, (size_t)(frames - fade_n) * sizeof(float));
+    if (fade_n < frames) for (uint32_t c = 0u; c < r->ch_out; c++) SWAP_COPY_F32(outs[c], fade_n, r->xfade_ptrs[c], fade_n, frames - fade_n);
     if (adsp_s_swap_proc_xfade_done((uint8_t *)r, (int64_t)sizeof(*r), (int64_t)fade_n)) {
-      __atomic_store_n(&r->active_idx, 1u - act, __ATOMIC_RELEASE);
-      __atomic_store_n(&r->swap_state, ADSP_SWAP_DONE, __ATOMIC_RELEASE);
+      __atomic_store_n(&r->active_idx, 1u - act, __ATOMIC_RELEASE); __atomic_store_n(&r->swap_state, ADSP_SWAP_DONE, __ATOMIC_RELEASE);
     }
-    ADSP_RT_SCOPE_LEAVE();
-    return ADSP_OK;
+    ADSP_RT_SCOPE_LEAVE(); return ADSP_OK;
   }
   int32_t rc = r->slots[act].vt.process(r->slots[act].slab, ins, outs, frames);
-  if (rc != ADSP_OK) {
-    adsp_swap_zero_outs(outs, r->ch_out, frames);
-    (void)adsp_s_swap_telemetry_inc((uint8_t *)r, (int64_t)sizeof(*r), 488);
-  }
-  ADSP_RT_SCOPE_LEAVE();
-  return rc;
+  if (rc != ADSP_OK) { adsp_swap_zero_outs(outs, r->ch_out, frames); (void)adsp_s_swap_telemetry_inc((uint8_t *)r, (int64_t)sizeof(*r), 488); }
+  ADSP_RT_SCOPE_LEAVE(); return rc;
 }
-
 int32_t adsp_swap_rack_push_events(struct adsp_swap_rack *r, const struct adsp_event *evs, uint32_t n) {
   if (!r || r->max_frames == 0u || (!evs && n > 0u)) return ADSP_ERR_ARG;
   if (n == 0u) return ADSP_OK;
   if (!adsp_producer_try_enter(&r->prod_gate)) return ADSP_ERR_FULL;
-  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE);
-  uint32_t act = __atomic_load_n(&r->active_idx, __ATOMIC_ACQUIRE);
+  uint32_t st = __atomic_load_n(&r->swap_state, __ATOMIC_ACQUIRE), act = __atomic_load_n(&r->active_idx, __ATOMIC_ACQUIRE);
   int32_t rc = r->slots[act].vt.ring_push_n(r->slots[act].slab, evs, n);
-  if ((st == ADSP_SWAP_PENDING || st == ADSP_SWAP_CROSSFADING) && r->slots[1u - act].initialized) {
-    int32_t rc2 = r->slots[1u - act].vt.ring_push_n(r->slots[1u - act].slab, evs, n);
+  int64_t sb = SWAP_FANOUT(r, st, act);
+  if (sb >= 0) {
+    int32_t rc2 = r->slots[(uint32_t)sb].vt.ring_push_n(r->slots[(uint32_t)sb].slab, evs, n);
     if (rc == ADSP_OK && rc2 != ADSP_OK) rc = rc2;
   }
   adsp_producer_leave(&r->prod_gate);
   return rc;
 }
-
 int adsp_swap_rack_destroy(struct adsp_swap_rack *r) {
   if (!r) return ADSP_ERR_ARG;
-  if (r->failed || !adsp_producer_pause_and_wait(&r->prod_gate, ADSP_SWAP_PROD_PAUSE_TIMEOUT_NS)) {
-    r->failed = 1; return ADSP_SWAP_ERR_TIMEOUT;
-  }
-  adsp_swap_slot_free(&r->slots[0]); adsp_swap_slot_free(&r->slots[1]);
-  free(r->xfade_buf); free(r->xfade_ptrs);
-  memset(r, 0, sizeof(*r));
+  if (r->failed || !adsp_producer_pause_and_wait(&r->prod_gate, ADSP_SWAP_PROD_PAUSE_TIMEOUT_NS)) { r->failed = 1; return ADSP_SWAP_ERR_TIMEOUT; }
+  adsp_swap_slot_free(&r->slots[0]); adsp_swap_slot_free(&r->slots[1]); free(r->xfade_buf); free(r->xfade_ptrs); memset(r, 0, sizeof(*r));
   return ADSP_OK;
 }
