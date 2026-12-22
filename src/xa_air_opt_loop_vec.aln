@@ -77,14 +77,9 @@
       (t nil))))
 
 ;; Checks that every header parameter of `lp` other than `pidx` and the allowed varying indices `ok-idxs` is loop
-;; invariant (passed back unchanged by the latch).
+;; invariant (passed back unchanged by the latch) in O(P) time.
 (def xa-air-opt-lv-other-inv-p (hps (k i64) pidx ok-idxs lp fx)
-  (cond
-    ((null hps) t)
-    ((or (fx= k pidx) (xa-air-opt-lv-mem-i64-p k ok-idxs)
-         (equal (nth k (vec-ref lp 6)) (xa-air-vop (nth 0 (car hps)))))
-     (xa-air-opt-lv-other-inv-p (cdr hps) (fx+ k 1) pidx ok-idxs lp fx))
-    (t nil)))
+  (xa-air-opt-lv-other-inv-step hps (xa-air-opt-lv-drop-n (vec-ref lp 6) k) k pidx ok-idxs))
 
 ;; True when integer `x` appears in list `xs`.
 (def xa-air-opt-lv-mem-i64-p ((x i64) xs) (cond ((null xs) nil) ((fx= x (car xs)) t) (t (xa-air-opt-lv-mem-i64-p x (cdr xs)))))
@@ -210,13 +205,17 @@
 ;; when `tag-p = t`. Returns the base vector operand or nil.
 (def xa-air-opt-lv-i32-load (a tag-p lp iv fx)
   (let* ((s (if tag-p
-              (if (and (equal (xa-air-opt-loop-def-op a fx) "l.shl")
+              (if (and (xa-air-opt-licm-var-p a) (equal (str (xa-air-v-val-type (nth 1 a) (vec-ref fx 2))) "i64")
+                       (equal (xa-air-opt-loop-def-op a fx) "l.shl")
                        (equal (nth 1 (xa-air-opt-loop-def-args a fx)) (xa-air-iop 3)))
                 (nth 0 (xa-air-opt-loop-def-args a fx))
                 nil)
               a)))
-    (if (and (not (null s)) (equal (xa-air-opt-loop-def-op s fx) "l.sext")
-             (fx= (xa-list-len (xa-air-opt-loop-def-args s fx)) 2))
+    (if (and (not (null s)) (xa-air-opt-licm-var-p s)
+             (equal (str (xa-air-v-val-type (nth 1 s) (vec-ref fx 2))) "i64")
+             (equal (xa-air-opt-loop-def-op s fx) "l.sext")
+             (fx= (xa-list-len (xa-air-opt-loop-def-args s fx)) 2)
+             (equal (nth 0 (xa-air-opt-loop-def-args s fx)) (xa-air-top "i64")))
       (xa-air-opt-lv-loadx-op (nth 1 (xa-air-opt-loop-def-args s fx)) "i32" 4 11 "i32-vec" lp iv fx)
       nil)))
 
