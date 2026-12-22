@@ -1,20 +1,24 @@
-;;; Pure, zero-alloc, single-pass O(n) RFC 4251 / 4253 / 4252 / 5656 / 8332 / 8709
+;;; Pure, zero-alloc, single-pass O(n) RFC 4251 / 4253 / 4252 / 5647 / 5656 / 8332 / 8709
 ;;; SSHv2 Transport, Terrapin (CVE-2023-48795) Strict-KEX, KEXINIT, Wire Public-Key /
 ;;; Signature, Canonical MPINT Anti-CVE Validator & Checked Encoders
 ;;; (`--caps none --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
 ;;; Error codes (-1..-14):
-;;;   -1  invalid args / OOB span / undersized meta (<12) / bad flags (not 0..15) /
+;;;   -1  invalid args / OOB span / undersized meta (<12) / bad flags (not 0..31) /
 ;;;       bad block-size (not 8/16) / bad mac-len (not in {0,16,20,32,48,64}) /
 ;;;       bad max-pkt (<0 or >2^30) / bad mpint mode / 61-bit overflow
 ;;;   -2  truncated input (empty or shorter than required header/packet/banner/string)
-;;;   -3  size cap exceeded (packet_length > max-pkt or banner > 255 B)
+;;;   -3  size cap exceeded (packet_length > max-pkt or banner >= 255 B without CRLF)
 ;;;   -4  unexpected trailing bytes when FLAG-ALLOW-TRAIL (4) not set
-;;;   -5  malformed SSHv2 version banner (RFC 4253 s4.2: missing SSH-2.0-, missing CR LF,
-;;;       bare CR/LF, NUL 0x00, CTL/non-ASCII, empty softwareversion, comment non-printable)
-;;;   -6  invalid binary packet framing (packet_length < 12, (4 + packet_length) % block-size != 0,
+;;;   -5  malformed SSHv2 version banner (RFC 4253 s4.2: missing SSH-2.0-, bare CR/LF,
+;;;       NUL 0x00, CTL/non-ASCII, empty softwareversion, '-' in softwareversion,
+;;;       empty comments after SP, comment non-printable)
+;;;   -6  invalid binary packet framing (packet_length < 12,
+;;;       (4 + packet_length) % block-size != 0 when FLAG-ETM-AEAD clear or
+;;;       packet_length % block-size != 0 when FLAG-ETM-AEAD set,
 ;;;       padding_length < 4, padding_length >= packet_length, payload_len < 1)
 ;;;   -7  Terrapin (CVE-2023-48795) strict-KEX violation (IGNORE=2/UNIMPLEMENTED=3/DEBUG=4
-;;;       or non-KEX message outside {1,20,21,30..49} under FLAG-STRICT-KEX)
+;;;       or non-KEX message outside {1,20,21,30..49} under FLAG-STRICT-KEX; stateful
+;;;       ordering -- KEXINIT first, no duplicates, seq reset on NEWKEYS -- is caller's)
 ;;;   -8  malformed SSH_MSG_KEXINIT framing (msg_type != 20, <17B, bad name-list length/truncation,
 ;;;       first_kex_packet_follows not 0/1, reserved != 0, trailing bytes inside KEXINIT)
 ;;;   -9  invalid RFC 4251 name-list syntax (empty name, leading/trailing/double comma, name >64B,
@@ -23,15 +27,18 @@
 ;;;       (when FLAG-ALLOW-NONE-ALG not set)
 ;;;  -11  invalid SSH wire string or mpint (non-minimal mpint: leading 0x00 not followed by >=0x80,
 ;;;       leading 0xFF followed by >=0x80, negative/zero key modulus, or length OOB)
-;;;  -12  unknown, unsupported, or weak SSH public-key / signature algorithm
-;;;       (ssh-dss, ssh-rsa without FLAG-ALLOW-SHA1-RSA, RSA modulus <2048 bits, e < 3 or even e)
+;;;  -12  unknown, unsupported, or weak SSH public-key / signature algorithm (RFC 8332 s3 split:
+;;;       pubkey accepts "ssh-rsa" unconditionally and rejects "rsa-sha2-256"/"rsa-sha2-512";
+;;;       sig accepts "rsa-sha2-256"/"rsa-sha2-512" and requires FLAG-ALLOW-SHA1-RSA for "ssh-rsa";
+;;;       rejects ssh-dss, RSA modulus <2048 bits, e < 3 or even e)
 ;;;  -13  malformed key or signature payload (ssh-ed25519 pk != 32B or sig != 64B;
 ;;;       ecdsa-sha2-nistp256 curve != "nistp256" or point != 65B or prefix != 0x04 or
-;;;       non-canonical (r, s) mpints; RSA sig < 256B)
+;;;       non-canonical (r, s) mpints; RSA sig < 256B wire floor)
 ;;;  -14  invalid encoder arguments or insufficient destination buffer capacity
 ;;;       (leaves dst completely byte-for-byte untouched on any error)
-;;; Flags (strictly 0..15):
-;;;   1=FLAG-STRICT-KEX, 2=FLAG-ALLOW-NONE-ALG, 4=FLAG-ALLOW-TRAIL, 8=FLAG-ALLOW-SHA1-RSA.
+;;; Flags (strictly 0..31):
+;;;   1=FLAG-STRICT-KEX, 2=FLAG-ALLOW-NONE-ALG, 4=FLAG-ALLOW-TRAIL,
+;;;   8=FLAG-ALLOW-SHA1-RSA, 16=FLAG-ETM-AEAD.
 ;;; Meta `!i64-vec` layout (length 12):
 ;;;   [0]=rc (total bytes consumed >= 0 or error -1..-14), [1]=msg-type, [2]=pkt-len,
 ;;;   [3]=pad-len, [4]=payload-off, [5]=payload-len, [6]=mac-len,
@@ -43,7 +50,9 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module ssh_checked
   (import result :as res)
-  (export ssh-flags-valid? ssh-meta-new ssh-meta-rc
+  (export FLAG-STRICT-KEX FLAG-ALLOW-NONE-ALG FLAG-ALLOW-TRAIL
+          FLAG-ALLOW-SHA1-RSA FLAG-ETM-AEAD
+          ssh-flags-valid? ssh-meta-new ssh-meta-rc
           ssh-validate-banner-into ssh-validate-banner ssh-banner-valid?
           ssh-validate-packet-into ssh-validate-packet ssh-packet-valid?
           ssh-validate-packet-checked
@@ -88,9 +97,25 @@
   (def- add-bounded ((a i64) (b i64)) -> i64
     (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
 
-  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  ;; Policy flag bit 0: enforce stateless Terrapin (CVE-2023-48795) strict-KEX message allowlist.
+  (def FLAG-STRICT-KEX () -> i64 1)
+
+  ;; Policy flag bit 1: permit "none" cipher/MAC entries in KEXINIT lists 2..5.
+  (def FLAG-ALLOW-NONE-ALG () -> i64 2)
+
+  ;; Policy flag bit 2: permit trailing bytes after the validated object for stream stepping.
+  (def FLAG-ALLOW-TRAIL () -> i64 4)
+
+  ;; Policy flag bit 3: permit legacy SHA-1 "ssh-rsa" signature algorithm (RFC 8332 opt-in).
+  (def FLAG-ALLOW-SHA1-RSA () -> i64 8)
+
+  ;; Policy flag bit 4: RFC 5647 AES-GCM / ChaCha20-Poly1305 / OpenSSH EtM packet framing
+  ;; (4-byte packet_length is unencrypted AAD, so packet_length itself is block-size aligned).
+  (def FLAG-ETM-AEAD () -> i64 16)
+
+  ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
   (def ssh-flags-valid? ((flags i64)) -> bool
-    (and (>= flags 0) (<= flags 15)))
+    (and (>= flags 0) (<= flags 31)))
 
   (def- bit-set? ((mask i64) (bit i64)) -> bool
     (case bit
@@ -294,8 +319,19 @@
              (and (= (get-u8 buf (+ p 9)) 53) (= (get-u8 buf (+ p 10)) 49)
                   (= (get-u8 buf (+ p 11)) 50)))))
 
-  ;; Classify key/signature algorithm into 1=ed25519, 2=ecdsa-p256, 3=rsa, or -12.
-  (def- classify-key-alg ((buf &u8-vec) (p i64) (n i64) (flags i64)) -> i64
+  ;; RFC 8332 s3 public-key format classifier: 1=ssh-ed25519, 2=ecdsa-sha2-nistp256,
+  ;; 3=ssh-rsa (accepted unconditionally per RFC 8332 s3; "rsa-sha2-256"/"rsa-sha2-512"
+  ;; are signature algorithms only and are rejected with -12 as pubkey blob headers).
+  (def- classify-pubkey-alg ((buf &u8-vec) (p i64) (n i64)) -> i64
+    (cond
+      ((match-ed25519? buf p n) 1)
+      ((match-ecdsa-p256? buf p n) 2)
+      ((match-ssh-rsa? buf p n) 3)
+      (t -12)))
+
+  ;; RFC 8332 s3 signature algorithm classifier: 1=ssh-ed25519, 2=ecdsa-sha2-nistp256,
+  ;; 3=rsa-sha2-256 / rsa-sha2-512 (always) or legacy SHA-1 ssh-rsa (ONLY with FLAG-ALLOW-SHA1-RSA).
+  (def- classify-sig-alg ((buf &u8-vec) (p i64) (n i64) (flags i64)) -> i64
     (cond
       ((match-ed25519? buf p n) 1)
       ((match-ecdsa-p256? buf p n) 2)
@@ -307,15 +343,19 @@
   ;; 3. RFC 4253 s4.2 SSHv2 Version Banner Validator
   ;; ==========================================================================
 
-  (def- ascii-vchar? ((b i64)) -> bool
-    (and (>= b 33) (<= b 126)))
+  ;; RFC 4253 s4.2 softwareversion char: printable US-ASCII 0x21..0x7E excluding '-' (45).
+  (def- sw-char? ((b i64)) -> bool
+    (and (>= b 33) (<= b 126) (not (= b 45))))
 
+  ;; RFC 4253 s4.2 comments char: printable US-ASCII 0x20..0x7E ('-' is allowed in comments).
   (def- ascii-print? ((b i64)) -> bool
     (and (>= b 32) (<= b 126)))
 
-  ;; Single-byte banner step: `0` sw char, `1` comment char, `>= 11` valid `next-off`, `< 0` error.
+  ;; Single-byte banner step (`c-state`: 0=softwareversion, 1=SP seen with empty comment,
+  ;; 2=non-empty comment). Returns `0` (sw char), `1` (SP), `2` (comment char),
+  ;; `>= 11` (valid `next-off`), or `< 0` (`-3` or `-5`).
   (def- banner-step ((buf &u8-vec) (i i64) (pos i64) (end i64)
-                     (in-comment bool) (sw-len i64)) -> i64
+                     (c-state i64) (sw-len i64)) -> i64
     (let ((b (get-u8 buf i)))
       (cond
         ((= b 13)
@@ -324,31 +364,36 @@
            ((not (= (get-u8 buf (+ i 1)) 10)) -5)
            ((> (- (+ i 2) pos) 255) -3)
            ((<= sw-len 0) -5)
+           ((= c-state 1) -5)
            (t (+ i 2))))
         ((= b 10) -5)
-        (in-comment (if (ascii-print? b) 1 -5))
+        ((> c-state 0) (if (ascii-print? b) 2 -5))
         ((= b 32) (if (<= sw-len 0) -5 1))
-        ((ascii-vchar? b) 0)
+        ((sw-char? b) 0)
         (t -5))))
 
-  ;; Scan banner body starting at `pos + 8` up to `cap = min(end, pos + 255)`.
-  ;; Returns `next_off` (`cr_pos + 2`) on success, `-2` truncated header, `-3` >255B, or `-5` malformed.
-  (def- scan-banner-loop ((buf &u8-vec) (i i64) (pos i64) (end i64) (in-comment bool)
+  ;; Scan banner body starting at `pos + 8` up to 255 bytes total.
+  ;; Returns `next_off` (`cr_pos + 2`) on success, `-2` truncated (<255 B, no illegal byte),
+  ;; `-3` >=255 B without CRLF, or `-5` malformed (illegal byte, bare CR/LF, '-' in sw, empty comment).
+  (def- scan-banner-loop ((buf &u8-vec) (i i64) (pos i64) (end i64) (c-state i64)
                           (sw-len i64) (rem i64)) -> i64
     (requires (>= rem 0))
     (decreases rem)
     (cond
-      ((>= i end) (if (= sw-len 0) -2 -5))
       ((>= (- i pos) 255) -3)
+      ((>= i end) -2)
       ((<= rem 0) -3)
       (t
-       (let ((st (banner-step buf i pos end in-comment sw-len)))
+       (let ((st (banner-step buf i pos end c-state sw-len)))
          (cond
-           ((= st 0) (scan-banner-loop buf (+ i 1) pos end nil (+ sw-len 1) (- rem 1)))
-           ((= st 1) (scan-banner-loop buf (+ i 1) pos end t sw-len (- rem 1)))
+           ((= st 0) (scan-banner-loop buf (+ i 1) pos end 0 (+ sw-len 1) (- rem 1)))
+           ((= st 1) (scan-banner-loop buf (+ i 1) pos end 1 sw-len (- rem 1)))
+           ((= st 2) (scan-banner-loop buf (+ i 1) pos end 2 sw-len (- rem 1)))
            (t st))))))
 
   ;; Zero-alloc RFC 4253 s4.2 SSHv2 version banner validator writing all 12 slots into `meta`.
+  ;; Scope: expects `pos` to point at the `SSH-2.0-` identification line AFTER any legal
+  ;; RFC 4253 s4.2 server preamble lines have been skipped by the transport caller.
   (def ssh-validate-banner-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
                                  (meta !i64-vec)) -> !i64-vec
     (cond
@@ -362,7 +407,7 @@
          (if (< pr 0)
            (meta-fail meta pr)
            (let* ((lim (if (> (- end pos) 256) 256 (- end pos)))
-                  (nxt (scan-banner-loop buf (+ pos 8) pos end nil 0 lim)))
+                  (nxt (scan-banner-loop buf (+ pos 8) pos end 0 0 lim)))
              (cond
                ((< nxt 0) (meta-fail meta nxt))
                ((and (not (bit-set? flags 4)) (< nxt end)) (meta-fail meta -4))
@@ -389,15 +434,28 @@
   ;; True iff `msg-type` is allowed during initial KEX under Terrapin strict-KEX:
   ;; DISCONNECT (1), KEXINIT (20), NEWKEYS (21), and KEXDH/KEXGEX/ECDH (30..49).
   ;; Explicitly forbids IGNORE (2), UNIMPLEMENTED (3), DEBUG (4), and all non-KEX types.
+  ;; Honest scope: `FLAG-STRICT-KEX` enforces this stateless per-packet message-type allowlist
+  ;; (and `ssh-validate-kexinit-into` detects `kex-strict-{c,s}-v00@openssh.com`), while
+  ;; stateful message ordering (KEXINIT first, no duplicate KEXINIT/NEWKEYS, sequence-number
+  ;; reset on NEWKEYS) is the caller's transport state-machine obligation.
   (def- strict-kex-msg-allowed? ((mt i64)) -> bool
     (or (= mt 1) (= mt 20) (= mt 21) (and (>= mt 30) (<= mt 49))))
 
-  (def- pkt-aligned? ((pkt-len i64) (block-size i64)) -> bool
-    (if (= block-size 16)
-      (= (mod (+ 4 pkt-len) 16) 0)
-      (= (mod (+ 4 pkt-len) 8) 0)))
+  ;; RFC 4253 s6 vs RFC 5647 / OpenSSH EtM-AEAD alignment check:
+  ;; when `etm-aead` (`FLAG-ETM-AEAD` = 16) is set, the 4-byte packet_length is AAD and
+  ;; `pkt-len % block-size == 0`; when clear (cleartext / Encrypt-and-MAC), `(4 + pkt-len) % block-size == 0`.
+  (def- pkt-aligned? ((pkt-len i64) (block-size i64) (etm-aead bool)) -> bool
+    (cond
+      (etm-aead
+       (if (= block-size 16)
+         (= (mod pkt-len 16) 0)
+         (= (mod pkt-len 8) 0)))
+      ((= block-size 16) (= (mod (+ 4 pkt-len) 16) 0))
+      (t (= (mod (+ 4 pkt-len) 8) 0))))
 
-  ;; Zero-alloc RFC 4253 s6 binary packet validator writing all 12 slots into `meta`.
+  ;; Zero-alloc RFC 4253 s6 / RFC 5647 EtM-AEAD binary packet validator writing all 12 slots into `meta`.
+  ;; Under `FLAG-STRICT-KEX` (1), enforces the stateless per-packet message-type allowlist
+  ;; `{1, 20, 21, 30..49}` (stateful KEX ordering & seq reset on NEWKEYS remain the caller's obligation).
   (def ssh-validate-packet-into ((buf &u8-vec) (pos i64) (end i64)
                                  (block-size i64) (mac-len i64) (max-pkt i64)
                                  (flags i64) (meta !i64-vec)) -> !i64-vec
@@ -415,7 +473,7 @@
               (pkt-len (read-u32-be buf pos)))
          (cond
            ((> pkt-len max-pkt) (meta-fail meta -3))
-           ((or (< pkt-len 12) (not (pkt-aligned? pkt-len block-size)))
+           ((or (< pkt-len 12) (not (pkt-aligned? pkt-len block-size (bit-set? flags 16))))
             (meta-fail meta -6))
            (t
             (let ((total (add-bounded (add-bounded 4 pkt-len) mac-len)))
@@ -710,6 +768,9 @@
           ((< (- (- end p) 4) 32) (meta-fail meta -2))
           (t (finish-key-meta pos end (+ p 36) flags 1 (+ p 4) meta))))))
 
+  ;; Validate RFC 5656 `ecdsa-sha2-nistp256` wire public key shape: curve identifier
+  ;; `"nistp256"` and 65-byte uncompressed `0x04 || X || Y` SEC1 point encoding.
+  ;; Scope: validates wire format only; point-on-curve validation belongs to the crypto layer.
   (def- validate-ecdsa-pubkey-into ((buf &u8-vec) (pos i64) (p i64) (end i64)
                                     (flags i64) (meta !i64-vec)) -> !i64-vec
     (let ((clen (read-wire-str-len buf p end)))
@@ -755,6 +816,9 @@
                      (t (finish-key-meta pos end n-end flags 3 n-off meta))))))))))))
 
   ;; Zero-alloc SSH wire public-key validator writing all 12 slots into `meta`.
+  ;; Per RFC 8332 s3, accepts `"ssh-ed25519"`, `"ecdsa-sha2-nistp256"` (wire shape only;
+  ;; point-on-curve validation belongs to the crypto layer), and `"ssh-rsa"` unconditionally
+  ;; (with >=2048-bit modulus & odd e>=3), rejecting `"rsa-sha2-256"`/`"rsa-sha2-512"` as pubkey headers.
   (def ssh-validate-pubkey-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
                                  (meta !i64-vec)) -> !i64-vec
     (cond
@@ -767,7 +831,7 @@
        (let ((alen (read-wire-str-len buf pos end)))
          (if (< alen 0)
            (meta-fail meta alen)
-           (let ((kk (classify-key-alg buf (+ pos 4) alen flags))
+           (let ((kk (classify-pubkey-alg buf (+ pos 4) alen))
                  (after (+ (+ pos 4) alen)))
              (case kk
                (1 (validate-ed25519-pubkey-into buf pos after end flags meta))
@@ -825,6 +889,10 @@
           (t (finish-key-meta pos end (+ (+ p 4) slen) flags 3 (+ p 4) meta))))))
 
   ;; Zero-alloc SSH wire signature validator writing all 12 slots into `meta`.
+  ;; Per RFC 8332 s3, accepts `"ssh-ed25519"`, `"ecdsa-sha2-nistp256"`, `"rsa-sha2-256"`,
+  ;; `"rsa-sha2-512"`, and legacy SHA-1 `"ssh-rsa"` ONLY when `FLAG-ALLOW-SHA1-RSA` (8) is set.
+  ;; Note: the 256-byte RSA signature floor is a wire-format bound; callers validating against
+  ;; a known peer RSA key MUST also check signature length equals the peer key's modulus byte length.
   (def ssh-validate-sig-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
                               (meta !i64-vec)) -> !i64-vec
     (cond
@@ -837,7 +905,7 @@
        (let ((alen (read-wire-str-len buf pos end)))
          (if (< alen 0)
            (meta-fail meta alen)
-           (let ((kk (classify-key-alg buf (+ pos 4) alen flags))
+           (let ((kk (classify-sig-alg buf (+ pos 4) alen flags))
                  (after (+ (+ pos 4) alen)))
              (case kk
                (1 (validate-ed25519-sig-into buf pos after end flags meta))
@@ -857,7 +925,8 @@
   ;; 8. Canonical Checked Encoders (Error Leaves `dst` Completely Untouched)
   ;; ==========================================================================
 
-  (def- all-ascii-loop ((buf &u8-vec) (i i64) (end i64) (min-b i64) (rem i64)) -> bool
+  (def- all-ascii-loop ((buf &u8-vec) (i i64) (end i64) (min-b i64)
+                        (forbid-dash bool) (rem i64)) -> bool
     (requires (>= rem 0))
     (decreases rem)
     (cond
@@ -865,15 +934,15 @@
       ((<= rem 0) nil)
       (t
        (let ((b (get-u8 buf i)))
-         (if (and (>= b min-b) (<= b 126))
-           (all-ascii-loop buf (+ i 1) end min-b (- rem 1))
+         (if (and (>= b min-b) (<= b 126) (or (not forbid-dash) (not (= b 45))))
+           (all-ascii-loop buf (+ i 1) end min-b forbid-dash (- rem 1))
            nil)))))
 
-  (def- all-vchar? ((buf &u8-vec) (pos i64) (n i64)) -> bool
-    (if (< n 0) nil (all-ascii-loop buf pos (+ pos n) 33 n)))
+  (def- all-sw-char? ((buf &u8-vec) (pos i64) (n i64)) -> bool
+    (if (< n 0) nil (all-ascii-loop buf pos (+ pos n) 33 t n)))
 
   (def- all-print? ((buf &u8-vec) (pos i64) (n i64)) -> bool
-    (if (< n 0) nil (all-ascii-loop buf pos (+ pos n) 32 n)))
+    (if (< n 0) nil (all-ascii-loop buf pos (+ pos n) 32 nil n)))
 
   ;; 61-bit overflow-safe byte size for canonical RFC 4253 s4.2 banner (`11..255` or `-14`).
   (def ssh-encode-banner-size ((sw-len i64) (comment-len i64)) -> i64
@@ -884,7 +953,8 @@
              (total (if (or (< base 0) (< extra 0)) -1 (add-bounded base extra))))
         (if (or (< total 11) (> total 255)) -14 total))))
 
-  ;; Validate softwareversion, comment, and `dst` capacity BEFORE writing (`11..255` or `-14`).
+  ;; Validate softwareversion (printable 0x21..0x7E excluding '-'), optional non-empty comment
+  ;; (when `c-len > 0`; SP is emitted iff `c-len > 0`), and `dst` capacity BEFORE writing (`11..255` or `-14`).
   (def ssh-encode-banner-check ((sw &u8-vec) (sw-pos i64) (sw-len i64)
                                 (comment &u8-vec) (c-pos i64) (c-len i64)
                                 (dst-len i64) (dst-off i64)) -> i64
@@ -895,7 +965,7 @@
              (not (check-span (u8-vec-len comment) c-pos c-len))
              (not (check-span dst-len dst-off sz)))
          -14)
-        ((not (all-vchar? sw sw-pos sw-len)) -14)
+        ((not (all-sw-char? sw sw-pos sw-len)) -14)
         ((and (> c-len 0) (not (all-print? comment c-pos c-len))) -14)
         (t sz))))
 
@@ -930,14 +1000,15 @@
         (if (< pad0 4) (+ pad0 8) pad0))))
 
   ;; 61-bit overflow-safe byte size for canonical RFC 4253 s6 binary packet
-  ;; with minimal padding `>= 4` aligned to `block-size in {8, 16}`, or `-14`.
+  ;; with minimal padding `>= 4` aligned to `block-size in {8, 16}` and `packet_length <= max-cap`,
+  ;; or `-14`.
   (def ssh-encode-packet-size ((payload-len i64) (block-size i64)) -> i64
     (if (or (< payload-len 1) (> payload-len (max-cap))
             (not (block-size-valid? block-size)))
       -14
       (let* ((pad (packet-pad-len payload-len block-size))
              (total (add-bounded (add-bounded 5 payload-len) pad)))
-        (if (< total 16) -14 total))))
+        (if (or (< total 16) (> (- total 4) (max-cap))) -14 total))))
 
   ;; Validate payload span, block-size, pad-byte, and `dst` capacity BEFORE writing (`>= 16` or `-14`).
   (def ssh-encode-packet-check ((payload &u8-vec) (pos i64) (plen i64)

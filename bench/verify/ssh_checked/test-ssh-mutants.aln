@@ -4,10 +4,10 @@
 ;;; Wire Public-Key / Signature, Canonical MPINT Anti-CVE Validator & Checked
 ;;; Encoders Lean 4.36.0 proof suite.
 ;;; Reads bench/verify/ssh_checked/ssh_roots.txt, positive-control checks unmutated
-;;; SshCheckedProof.lean first, then injects 80 strictly non-equivalent planted faults
+;;; SshCheckedProof.lean first, then injects 94 strictly non-equivalent planted faults
 ;;; directly into temp copies of lib/ssh_checked.aln, re-extracts SshCheckedExtracted
 ;;; via build/alien + build/alien-lean, verifies every mutated extraction compiles cleanly,
-;;; and asserts Lean rejects the SPECIFIC pinned target theorem in
+;;; and asserts Lean rejects the SPECIFIC pinned public target theorem in
 ;;; bench/verify/ssh_checked/SshCheckedProof.lean with a genuine proof error.
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -124,14 +124,14 @@
 (def- ssh-mutants-core-meta () -> (list (list str))
   (list
     (list "S01_flags_allow_neg1" "ssh_checked.aln" "ssh_flags_valid_iff"
-          "(and (>= flags 0) (<= flags 15))"
-          "(and (>= flags -1) (<= flags 15))")
-    (list "S02_flags_allow_16" "ssh_checked.aln" "ssh_flags_valid_iff"
-          "(and (>= flags 0) (<= flags 15))"
-          "(and (>= flags 0) (<= flags 16))")
-    (list "S03_flags_forbid_15" "ssh_checked.aln" "ssh_flags_valid_iff"
-          "(and (>= flags 0) (<= flags 15))"
-          "(and (>= flags 0) (< flags 15))")
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags -1) (<= flags 31))")
+    (list "S02_flags_allow_32" "ssh_checked.aln" "ssh_flags_valid_iff"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags 0) (<= flags 32))")
+    (list "S03_flags_forbid_31" "ssh_checked.aln" "ssh_flags_valid_iff"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags 0) (< flags 31))")
     (list "S04_block_size_allow_32" "ssh_checked.aln" "ssh_block_size_valid_iff"
           "(or (= bs 8) (= bs 16))"
           "(or (= bs 8) (= bs 32))")
@@ -190,9 +190,9 @@
     (list "S21_banner_allow_bare_lf" "ssh_checked.aln" "witness_banner_valid_and_smuggling_rejected"
           "((= b 10) -5)"
           "((= b 10) (+ i 1))")
-    (list "S22_banner_allow_nul_vchar" "ssh_checked.aln" "witness_banner_valid_and_smuggling_rejected"
-          "(and (>= b 33) (<= b 126))"
-          "(and (>= b 0) (<= b 126))")
+    (list "S22_banner_allow_nul_swchar" "ssh_checked.aln" "witness_banner_valid_and_smuggling_rejected"
+          "(and (>= b 33) (<= b 126) (not (= b 45)))"
+          "(and (>= b 0) (<= b 126) (not (= b 45)))")
     (list "S23_banner_over255_allow_256" "ssh_checked.aln" "witness_banner_valid_and_smuggling_rejected"
           "((> (- (+ i 2) pos) 255) -3)"
           "((> (- (+ i 2) pos) 256) -3)")
@@ -206,8 +206,8 @@
           "((= b 32) (if (<= sw-len 0) -5 1))"
           "((= b 32) -5)")
     (list "S27_banner_comment_reject_print" "ssh_checked.aln" "witness_encode_banner_and_packet_roundtrip"
-          "(in-comment (if (ascii-print? b) 1 -5))"
-          "(in-comment -5)")
+          "((> c-state 0) (if (ascii-print? b) 2 -5))"
+          "((> c-state 0) -5)")
     (list "S28_banner_consumed_off_by_1" "ssh_checked.aln" "witness_banner_valid_and_smuggling_rejected"
           "(let ((consumed (- nxt pos)))\n                  (meta-write meta consumed 0 0 0 (+ pos 8)"
           "(let ((consumed (- nxt (+ pos 1))))\n                  (meta-write meta consumed 0 0 0 (+ pos 8)")
@@ -249,14 +249,14 @@
           "(= (mod (+ 4 pkt-len) 16) 0)"
           "(= (mod (+ 2 pkt-len) 16) 0)")
     (list "S40_pkt_min_len_13" "ssh_checked.aln" "witness_packet_valid_and_terrapin_strict_kex"
-          "((or (< pkt-len 12) (not (pkt-aligned? pkt-len block-size)))\n            (meta-fail meta -6))"
-          "((or (< pkt-len 13) (not (pkt-aligned? pkt-len block-size)))\n            (meta-fail meta -6))")
+          "((or (< pkt-len 12) (not (pkt-aligned? pkt-len block-size (bit-set? flags 16))))\n            (meta-fail meta -6))"
+          "((or (< pkt-len 13) (not (pkt-aligned? pkt-len block-size (bit-set? flags 16))))\n            (meta-fail meta -6))")
     (list "S41_pkt_pad_min_3" "ssh_checked.aln" "ssh_packet_framing_rejects_bad_padding"
           "((or (< pad-len 4) (>= pad-len pkt-len)) (meta-fail meta -6))"
           "((or (< pad-len 3) (>= pad-len pkt-len)) (meta-fail meta -6))")
-    (list "S42_pkt_pad_allow_eq_pktlen" "ssh_checked.aln" "ssh_packet_framing_rejects_bad_padding"
-          "((or (< pad-len 4) (>= pad-len pkt-len)) (meta-fail meta -6))"
-          "((or (< pad-len 4) (> pad-len pkt-len)) (meta-fail meta -6))")
+    (list "S42_pkt_allow_zero_payload" "ssh_checked.aln" "ssh_packet_framing_rejects_bad_padding"
+          "(if (< payload-len 1)\n                          (meta-fail meta -6)"
+          "(if (< payload-len 0)\n                          (meta-fail meta -6)")
     (list "S43_pkt_payload_min_6" "ssh_checked.aln" "witness_packet_valid_and_terrapin_strict_kex"
           "(if (< payload-len 1)\n                          (meta-fail meta -6)"
           "(if (< payload-len 6)\n                          (meta-fail meta -6)")
@@ -384,13 +384,61 @@
           "((d0 !u8-vec) (write-u32-be dst dst-off n))"
           "((d0 !u8-vec) (write-u32-be dst dst-off (+ n 1)))")))
 
-;; Full mutant catalog: 80 strictly non-equivalent planted faults across lib/ssh_checked.aln.
+;; Mutant catalog G: RFC 8332 pubkey/sig split, FLAG-ETM-AEAD, banner '-' & empty comment,
+;; max-cap packet-size overflow, and name-list comma propagation (14 mutants).
+(def- ssh-mutants-r2-hardening () -> (list (list str))
+  (list
+    (list "S81_pubkey_accept_rsa_sha2" "ssh_checked.aln" "ssh_pubkey_accepts_ssh_rsa_rejects_rsa_sha2"
+          "((match-ssh-rsa? buf p n) 3)"
+          "((or (match-ssh-rsa? buf p n) (match-rsa-sha2? buf p n)) 3)")
+    (list "S82_pubkey_reject_ssh_rsa" "ssh_checked.aln" "ssh_pubkey_accepts_ssh_rsa_rejects_rsa_sha2"
+          "((match-ssh-rsa? buf p n) 3)"
+          "((match-ssh-rsa? buf p n) -12)")
+    (list "S83_sig_allow_legacy_ssh_rsa_no_flag" "ssh_checked.aln" "ssh_sig_rejects_legacy_ssh_rsa_without_flag"
+          "((match-ssh-rsa? buf p n) (if (bit-set? flags 8) 3 -12))"
+          "((match-ssh-rsa? buf p n) 3)")
+    (list "S84_sig_reject_rsa_sha2" "ssh_checked.aln" "ssh_sig_rejects_legacy_ssh_rsa_without_flag"
+          "((match-rsa-sha2? buf p n) 3)"
+          "((match-rsa-sha2? buf p n) -12)")
+    (list "S85_etm_aead_const_wrong" "ssh_checked.aln" "ssh_packet_etm_aead_alignment"
+          "(def FLAG-ETM-AEAD () -> i64 16)"
+          "(def FLAG-ETM-AEAD () -> i64 32)")
+    (list "S86_etm_aead_align16_adds_4" "ssh_checked.aln" "ssh_packet_etm_aead_alignment"
+          "(= (mod pkt-len 16) 0)"
+          "(= (mod (+ 4 pkt-len) 16) 0)")
+    (list "S87_etm_aead_align8_adds_4" "ssh_checked.aln" "ssh_packet_etm_aead_alignment"
+          "(= (mod pkt-len 8) 0)"
+          "(= (mod (+ 4 pkt-len) 8) 0)")
+    (list "S88_etm_aead_wrong_flag_bit" "ssh_checked.aln" "witness_packet_valid_and_terrapin_strict_kex"
+          "(pkt-aligned? pkt-len block-size (bit-set? flags 16))"
+          "(pkt-aligned? pkt-len block-size (bit-set? flags 8))")
+    (list "S89_banner_sw_allow_hyphen" "ssh_checked.aln" "ssh_banner_softwareversion_forbids_hyphen"
+          "(and (>= b 33) (<= b 126) (not (= b 45)))"
+          "(and (>= b 33) (<= b 126))")
+    (list "S90_banner_empty_comment_allowed" "ssh_checked.aln" "ssh_banner_softwareversion_forbids_hyphen"
+          "((= c-state 1) -5)"
+          "((= c-state 1) (+ i 2))")
+    (list "S91_banner_enc_allow_hyphen_sw" "ssh_checked.aln" "ssh_banner_softwareversion_forbids_hyphen"
+          "(all-ascii-loop buf pos (+ pos n) 33 t n)"
+          "(all-ascii-loop buf pos (+ pos n) 33 nil n)")
+    (list "S92_enc_pkt_size_no_maxcap_check" "ssh_checked.aln" "ssh_encode_packet_size_aligned"
+          "(if (or (< total 16) (> (- total 4) (max-cap))) -14 total)"
+          "(if (< total 16) -14 total)")
+    (list "S93_scan_nl_drop_comma_none_mask" "ssh_checked.aln" "ssh_scan_nl_detects_none"
+          "(scan-namelist-loop buf (+ i 1) end (+ i 1) 0 idx\n                                    (mod st 64) (/ st 64) (- rem 1))"
+          "(scan-namelist-loop buf (+ i 1) end (+ i 1) 0 idx\n                                    (mod st 64) 0 (- rem 1))")
+    (list "S94_banner_trunc_sw_returns_m5" "ssh_checked.aln" "ssh_banner_truncated_returns_m2"
+          "((>= i end) -2)"
+          "((>= i end) -5)")))
+
+;; Full mutant catalog: 94 strictly non-equivalent planted faults across lib/ssh_checked.aln.
 (def- ssh-mutants () -> (list (list str))
   (append (ssh-mutants-core-meta)
           (append (ssh-mutants-banner)
                   (append (ssh-mutants-packet-terrapin)
                           (append (ssh-mutants-kexinit)
-                                  (append (ssh-mutants-mpint-keys) (ssh-mutants-encoders)))))))
+                                  (append (ssh-mutants-mpint-keys)
+                                          (append (ssh-mutants-encoders) (ssh-mutants-r2-hardening))))))))
 
 ;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
 (def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
