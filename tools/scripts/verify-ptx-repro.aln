@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
 ;;;
-;;; Run without arguments to verify all 20 generator-backed headers under ext/ml/.
+;;; Run without arguments to verify all 7 generator-backed headers under ext/ml/.
 ;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
-;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify the 1
-;;; PTX_ONLY pinned SHA-256 digest without requiring nvcc/libnvrtc.
+;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify any
+;;; PTX_ONLY pinned SHA-256 digests without requiring nvcc/libnvrtc (0 remaining).
 
 (import str :as s)
 (import cli :as cli)
@@ -21,34 +21,20 @@
        "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
        "#include \"crt/host_defines.h\"\n"))
 
-;; Returns the ordered list of all 20 generator header stems paired with their compiler ("nvrtc" or "nvcc").
+;; Returns the ordered list of all 7 generator header stems paired with their compiler ("nvrtc" or "nvcc").
 (def- generators-list () -> (list (pair str str))
   (list
-    (cons "rt_cuda_flash_bwd_v2" "nvcc")
-    (cons "rt_safetensors" "nvcc")
-    (cons "rt_cuda_mxfp4" "nvcc")
-    (cons "rt_cuda_recsys_quant" "nvcc")
     (cons "rt_cuda_grammar" "nvcc")
-    (cons "rt_dist_twoshot_ptx" "nvcc")
-    (cons "rt_cuda_mamba2" "nvcc")
     (cons "rt_cuda_qwen3_tp8" "nvcc")
     (cons "rt_cuda_llama3_argmax" "nvcc")
     (cons "rt_cuda_llama3_pp" "nvcc")
-    (cons "rt_cuda_deepseek_mla" "nvcc")
-    (cons "rt_cuda_llama4" "nvcc")
     (cons "rt_cuda_kimi_fp8" "nvcc")
-    (cons "rt_cuda_moe_w4_tc" "nvcc")
-    (cons "rt_cuda_vlm" "nvcc")
     (cons "rt_cuda_qwen3_vl_tp8" "nvcc")
-    (cons "rt_cuda_whisper" "nvcc")
-    (cons "rt_cuda_omni" "nvcc")
-    (cons "rt_cuda_ep8_train" "nvcc")
     (cons "rt_cuda_elastic_tbe" "nvcc")))
 
-;; Returns the ordered list of all 1 PTX_ONLY pinned #(stem symbol sha256) entries.
+;; Returns the ordered list of all 0 PTX_ONLY pinned #(stem symbol sha256) entries (all retired to Pure-Alien).
 (def- ptx-only-list () -> (list (tuple str str str))
-  (list
-    (vec "rt_safetensors" "RT_ST_PTX" "44681ad4f8d2da318f5c4bd10344479ce61d10d8c3c1cef8d6decc10c01f02d4")))
+  (list))
 
 ;; Looks up the pinned SHA-256 for (stem, symbol), returning the hex string or nil if not PTX_ONLY.
 (def- lookup-ptx-only ((stem str) (sym-name str) (pins (list (tuple str str str)))) -> (? str)
