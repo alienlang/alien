@@ -26,8 +26,8 @@
                        "  mov.u32 " u-adr ", smem; st.shared.f32 [" u-adr "], " out-f ";\n"
                        lbl "_2:\n  bar.sync 0; mov.u32 " u-adr ", smem; ld.shared.f32 " out-f ", [" u-adr "]; bar.sync 0;")))))
 
-  ;; Unpacks 4 BF16x2 u32 registers and accumulates sum-of-squares (mode=0), sum (mode=1), or var (mode=2).
-  (def- emit-v4-stat ((mode i64)) -> (list str)
+  ;; Unpacks 4 BF16x2 u32 registers named by prefix pfx (e.g. "%ux" or "%uy") and accumulates sum-of-squares (mode=0), sum (mode=1), or var (mode=2).
+  (def- emit-v4-stat-pfx ((pfx str) (mode i64)) -> (list str)
     (let ((one (lambda ((u str))
                  (cond
                    ((fx= mode 0)
@@ -39,10 +39,12 @@
                    (t
                     (cat "  and.b32 %u_t, " u ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t; sub.f32 %f0, %f0, %f_mean; fma.rn.f32 %f_vs, %f0, %f0, %f_vs;\n"
                          "  and.b32 %u_t, " u ", -65536; mov.b32 %f0, %u_t; sub.f32 %f0, %f0, %f_mean; fma.rn.f32 %f_vs, %f0, %f0, %f_vs;"))))))
-      (list (funcall one "%ux0") (funcall one "%ux1") (funcall one "%ux2") (funcall one "%ux3"))))
+      (list (funcall one (cat pfx "0")) (funcall one (cat pfx "1")) (funcall one (cat pfx "2")) (funcall one (cat pfx "3")))))
 
-  ;; Emits 4-pair BF16 scale for RMSNorm (with-ln=nil) or LayerNorm (with-ln=t), writing packed results back to %ux0..%ux3.
-  (def- emit-v4-norm-scale ((with-ln bool)) -> (list str)
+  (def- emit-v4-stat ((mode i64)) -> (list str) (emit-v4-stat-pfx "%ux" mode))
+
+  ;; Emits 4-pair BF16 scale for RMSNorm (with-ln=nil) or LayerNorm (with-ln=t), writing packed results back to pfx0..pfx3.
+  (def- emit-v4-norm-scale-pfx ((pfx str) (with-ln bool)) -> (list str)
     (let ((one (lambda ((ux str) (uw str) (ub str))
                  (if with-ln
                    (cat "  and.b32 %u_t, " ux ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t;\n"
@@ -56,17 +58,19 @@
                         "  mul.f32 %f0, %f0, %f_inv; mul.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %h0, %f0;\n"
                         "  and.b32 %u_t, " ux ", -65536; mov.b32 %f0, %u_t; and.b32 %u_t, " uw ", -65536; mov.b32 %f1, %u_t;\n"
                         "  mul.f32 %f0, %f0, %f_inv; mul.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %h1, %f0; mov.b32 " ux ", {%h0, %h1};")))))
-      (list (funcall one "%ux0" "%uw0" "%ub0") (funcall one "%ux1" "%uw1" "%ub1")
-            (funcall one "%ux2" "%uw2" "%ub2") (funcall one "%ux3" "%uw3" "%ub3"))))
+      (list (funcall one (cat pfx "0") "%uw0" "%ub0") (funcall one (cat pfx "1") "%uw1" "%ub1")
+            (funcall one (cat pfx "2") "%uw2" "%ub2") (funcall one (cat pfx "3") "%uw3" "%ub3"))))
 
-  ;; Emits k_vlm_rmsnorm (128-bit ld.global.v4.u32 / st.global.v4.u32 + scalar fallback).
+  (def- emit-v4-norm-scale ((with-ln bool)) -> (list str) (emit-v4-norm-scale-pfx "%ux" with-ln))
+
+  ;; Emits k_vlm_rmsnorm (single-pass register-cached v4.u32 when H/8 <= 2*ntid, 2-pass v4.u32 fallback, scalar fallback).
   (def- emit-rmsnorm () -> (list str)
     (pu/cat-lines
       (list (list (cat ".visible .entry k_vlm_rmsnorm(.param .u64 x, .param .u64 w, .param .u64 out,\n"
                        "  .param .u32 N, .param .u32 H, .param .f32 eps) {\n"
-                       "  .shared .align 4 .f32 smem[32]; .reg .pred %p0; .reg .b16 %h0, %h1;\n"
-                       "  .reg .u32 %u_row, %u_N, %u_H, %u_h8, %u_tid, %u_nt, %u_d, %u_t, %u_adr;\n"
-                       "  .reg .u32 %ux0, %ux1, %ux2, %ux3, %uw0, %uw1, %uw2, %uw3;\n"
+                       "  .shared .align 4 .f32 smem[32]; .reg .pred %p0, %p_c0, %p_c1; .reg .b16 %h0, %h1;\n"
+                       "  .reg .u32 %u_row, %u_N, %u_H, %u_h8, %u_tid, %u_nt, %u_d, %u_d1, %u_t, %u_adr;\n"
+                       "  .reg .u32 %ux0, %ux1, %ux2, %ux3, %uy0, %uy1, %uy2, %uy3, %uw0, %uw1, %uw2, %uw3;\n"
                        "  .reg .f32 %f_eps, %f_s, %f_tot, %f_inv, %f0, %f1, %f_t;\n"
                        "  .reg .u64 %rd_x, %rd_w, %rd_out, %rd_xr, %rd_or, %rd_o, %rd_p;\n"
                        "  mov.u32 %u_row, %ctaid.x; ld.param.u32 %u_N, [N]; setp.ge.u32 %p0, %u_row, %u_N; @%p0 bra RN_DN;\n"
@@ -75,7 +79,26 @@
                        "  mul.wide.u32 %rd_o, %u_row, %u_H; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_xr, %rd_x, %rd_o; add.u64 %rd_or, %rd_out, %rd_o;\n"
                        "  mov.f32 %f_s, 0f00000000; and.b32 %u_t, %u_H, 7; setp.ne.u32 %p0, %u_t, 0; @%p0 bra RN_SC;\n"
                        "  or.b64 %rd_o, %rd_xr, %rd_w; or.b64 %rd_o, %rd_o, %rd_or; and.b64 %rd_o, %rd_o, 15; setp.ne.u64 %p0, %rd_o, 0; @%p0 bra RN_SC;\n"
-                       "  shr.u32 %u_h8, %u_H, 3; mov.u32 %u_d, %u_tid;\nRN_V1:\n"
+                       "  shr.u32 %u_h8, %u_H, 3; shl.b32 %u_t, %u_nt, 1; setp.gt.u32 %p0, %u_h8, %u_t; @%p0 bra RN_V1_S;\n"
+                       "  setp.lt.u32 %p_c0, %u_tid, %u_h8; add.u32 %u_d1, %u_tid, %u_nt; setp.lt.u32 %p_c1, %u_d1, %u_h8;\n"
+                       "  @!%p_c0 bra RN_C1;\n"
+                       "  cvt.u64.u32 %rd_o, %u_tid; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_p];"))
+            (emit-v4-stat-pfx "%ux" 0)
+            (list (cat "RN_C1:\n  @!%p_c1 bra RN_CR;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d1; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%uy0, %uy1, %uy2, %uy3}, [%rd_p];"))
+            (emit-v4-stat-pfx "%uy" 0)
+            (list "RN_CR:")
+            (emit-block-sum "%f_s" "%f_tot" "%u_tid" "%u_nt" "%u_t" "%u_adr" "%p0" "%f_t" "RNC")
+            (list (cat "  cvt.rn.f32.u32 %f0, %u_H; div.rn.f32 %f0, %f_tot, %f0; add.f32 %f0, %f0, %f_eps; rsqrt.approx.f32 %f_inv, %f0;\n"
+                       "  @!%p_c0 bra RN_CS1;\n"
+                       "  cvt.u64.u32 %rd_o, %u_tid; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_w, %rd_o; ld.global.v4.u32 {%uw0, %uw1, %uw2, %uw3}, [%rd_p];"))
+            (emit-v4-norm-scale-pfx "%ux" nil)
+            (list (cat "  add.u64 %rd_p, %rd_or, %rd_o; st.global.v4.u32 [%rd_p], {%ux0, %ux1, %ux2, %ux3};\n"
+                       "RN_CS1:\n  @!%p_c1 bra RN_DN;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d1; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_w, %rd_o; ld.global.v4.u32 {%uw0, %uw1, %uw2, %uw3}, [%rd_p];"))
+            (emit-v4-norm-scale-pfx "%uy" nil)
+            (list (cat "  add.u64 %rd_p, %rd_or, %rd_o; st.global.v4.u32 [%rd_p], {%uy0, %uy1, %uy2, %uy3}; bra RN_DN;\n"
+                       "RN_V1_S:\n  mov.u32 %u_d, %u_tid;\nRN_V1:\n"
                        "  setp.ge.u32 %p0, %u_d, %u_h8; @%p0 bra RN_VR;\n"
                        "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_p];"))
             (emit-v4-stat 0)
