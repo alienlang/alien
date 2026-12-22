@@ -38,4 +38,4 @@ make test-mvc
 make verify-mvc
 ```
 
-See the **[Alien App Builder Guide](../../../docs/ALIEN-APP-BUILDER-GUIDE.md)** and **[Verified Privacy Guide](../../../docs/ALIEN-PRIVACY-GUIDE.md)**.
+See the **[Alien App Builder Guide](../../../docs/app-builder.md)** and **[Verified Privacy Guide](../../../docs/privacy.md)**.

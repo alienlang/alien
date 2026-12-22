@@ -1,6 +1,6 @@
 # Alien OS Stage 1 Verified & Measured Boot (`examples/alien_os/boot_stage1`)
 
-Freestanding (`--caps none`) Stage 1 verified and measured boot implementation for Alien OS, implementing Section 6.2 Steps 0 through 10, Section 6.3 (`AOSV1` measurement chain), Section 6.5 (static `ET_EXEC` ELF64 admission for kernel and user-domain `os_init`, live-memory budget check, and Appendix B.13 `BootHandoff` / secret-page generation), Section 4.5 Step 5 (`C3` rotation commit), Section 8.7 (replay-idempotent factory-reset phase 1 and completion fence), and Section 8.8 (`AOSCR1` operator-confirmed ceremonies) of `docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`.
+Freestanding (`--caps none`) Stage 1 verified and measured boot implementation for Alien OS, implementing Section 6.2 Steps 0 through 10, Section 6.3 (`AOSV1` measurement chain), Section 6.5 (static `ET_EXEC` ELF64 admission for kernel and user-domain `os_init`, live-memory budget check, and Appendix B.13 `BootHandoff` / secret-page generation), Section 4.5 Step 5 (`C3` rotation commit), Section 8.7 (replay-idempotent factory-reset phase 1 and completion fence), and Section 8.8 (`AOSCR1` operator-confirmed ceremonies) of `docs/designs/os/alien-os-boot-pkg-keystore-design.md`.
 
 ## Module Closure
 

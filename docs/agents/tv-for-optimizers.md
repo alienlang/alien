@@ -198,5 +198,5 @@ Whenever an optimization touches x86-64 instruction encoding (`src/xa_ir_asm_enc
 
 ## Related Docs
 
-- [Translation Validation User Guide](../TRANSLATION-VALIDATION.md) | [x86-64 Model & H2 Validators Design](../ALIEN-TV-X86-VALIDATORS-DESIGN.md)
+- [Translation Validation User Guide](../translation-validation.md) | [x86-64 Model & H2 Validators Design](../designs/compiler/alien-tv-x86-validators-design.md)
 - [Performance & Optimization Playbook](perf.md) | [Compiler & Backends Playbook](compiler.md) | [Formal Verification Playbook](verification.md)

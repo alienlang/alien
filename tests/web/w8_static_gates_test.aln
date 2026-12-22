@@ -1,4 +1,4 @@
-;;; tests/web/w8_static_gates_test.aln -- Wave 8 architectural source gates (docs/ALIEN-WEB-WAVE8-DESIGN.md §2.1, §3.2, §3.3)
+;;; tests/web/w8_static_gates_test.aln -- Wave 8 architectural source gates (docs/designs/web/alien-web-wave8-design.md §2.1, §3.2, §3.3)
 ;;; Source-only scans with the builtin reader (no compiler run): web.compress never names brotli, zstd or
 ;;; compress_req; the AlienLive and passkey browser assets fit their byte caps and contain none of the forbidden
 ;;; sinks (alien_live.js keeps exactly its one inert-template innerHTML site); every lib/web and lib/mvc source is
@@ -127,6 +127,6 @@
     (check-asset "lib/web/alien_passkey.js" 2048 0)
     (check-inert-site)
     (check-dashes (append (wave8-modules)
-                    (list "lib/web/alien_live.js" "lib/web/alien_live_ev.js" "lib/web/alien_passkey.js" "docs/ALIEN-WEB-WAVE8-DESIGN.md"
+                    (list "lib/web/alien_live.js" "lib/web/alien_live_ev.js" "lib/web/alien_passkey.js" "docs/designs/web/alien-web-wave8-design.md"
                           "tests/web/fuzz_w8_hostile_test.aln" "tests/web/w8_static_gates_test.aln" "tests/mvc/mvc_w8_integrated_test.aln")))
     42))

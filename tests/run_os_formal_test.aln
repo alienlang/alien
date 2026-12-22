@@ -55,7 +55,7 @@
         "OsUiV2SmExtracted" "OsUiV2SmSafety" "AlienOsDesktopEndToEnd"))
 
 ;; AlienNet decision-kernel Lean 4 modules audited separately by `make verify-aliennet`
-;; (tests/run_os_net_access_test.aln, docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.5).
+;; (tests/run_os_net_access_test.aln, docs/designs/os/alien-os-networking-design.md Section 3.5).
 (def- aliennet-lean-modules () -> (list str)
   (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"
         "OsNetTcpExtracted" "OsNetTcpSafety" "OsNetIpv6Extracted" "OsNetIpv6Safety"
@@ -70,12 +70,12 @@
         "OsNetFreestandingBridge"))
 
 ;; The Whole-OS composed access Lean modules audited by `make verify-os-whole-access`
-;; (tests/run_os_whole_access_test.aln, docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 2.3).
+;; (tests/run_os_whole_access_test.aln, docs/designs/os/alien-os-proven-access-composed-design.md Section 2.3).
 (def- whole-os-lean-modules () -> (list str)
   (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
 
 ;; AlienOS Capstone compositional bridge Lean 4 module audited separately by `make verify-os-capstone`
-;; (tests/run_os_capstone_verify_test.aln, docs/ALIEN-OS-CAPSTONE-DESIGN.md Section 5.2).
+;; (tests/run_os_capstone_verify_test.aln, docs/designs/os/alien-os-capstone-design.md Section 5.2).
 (def- capstone-lean-modules () -> (list str)
   (list "OsCapstoneBridge"))
 
@@ -768,19 +768,19 @@
          (head (str nhead))
          (headline (cat head "/" head " headline invariants"))
          (inventory (cat p " public / " tot " total theorems")))
-    (list (vec "docs/ALIEN-OS-FORMAL.md" (cat "**" p " public theorems** (**" tot " total**"))
-          (vec "docs/ALIEN-OS-FORMAL.md" (cat "**" p " (" tot ")**"))
-          (vec "docs/ALIEN-OS-FORMAL.md" headline)
-          (vec "docs/ALIEN-OS-DESIGN.md" headline)
-          (vec "docs/ALIEN-OS-DESIGN.md" inventory)
-          (vec "docs/ALIEN-OS-API.md" headline)
-          (vec "docs/ALIEN-OS-API.md" inventory)
+    (list (vec "docs/os-formal.md" (cat "**" p " public theorems** (**" tot " total**"))
+          (vec "docs/os-formal.md" (cat "**" p " (" tot ")**"))
+          (vec "docs/os-formal.md" headline)
+          (vec "docs/designs/os/alien-os-design.md" headline)
+          (vec "docs/designs/os/alien-os-design.md" inventory)
+          (vec "docs/os.md" headline)
+          (vec "docs/os.md" inventory)
           (vec "examples/alien_os/README.md" headline)
           (vec "examples/alien_os/README.md" inventory)
           (vec "docs/cli-and-tooling.md" (cat m " modules, **" p " public / " tot " total** theorems"))
           (vec "docs/verification-and-security.md"
             (cat "  - **Files:** " m "\n  - **Public Theorems:** " p "\n  - **Total Theorems:** " tot "\n  - **Make Target / Notes:** `make verify-os`"))
-          (vec "README.md" (cat "**" p "** public (**" tot "** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md))"))
+          (vec "README.md" (cat "**" p "** public (**" tot "** total) Layer-0 microkernel proofs ([Formal Proofs](docs/os-formal.md))"))
           (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
           (vec "docs/benchmarks.md" (cat "**" p "** public (`" tot "` total) Init-only Lean 4.36.0 microkernel proofs")))))
 

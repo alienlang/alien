@@ -1037,7 +1037,7 @@
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
                    (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/crypto\"; "
-                        "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ML-GUIDE.md \"$d/docs/\"; "
+                        "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ml.md \"$d/docs/\"; "
                         "cp docs/assets/bench-*.svg \"$d/docs/assets/\"; "
                         "if [ -d docs/assets/bench ]; then cp docs/assets/bench/*.svg \"$d/docs/assets/bench/\"; fi; "
                         "cp bench/results.json \"$d/bench/\"; "

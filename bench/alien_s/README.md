@@ -2,7 +2,7 @@
 
 Reproducible freestanding `.text` footprint and live execution latency benchmarks comparing **Typed Alien-S** (`--target x86-64-none -O2 --verify-ir` and `--target aarch64-none -O2 --verify-ir`) against matched **GCC `-O3`**, **Clang `-O3`**, and **Rust `#![no_std]` `-O3`** baselines across five canonical checked byte-slice leaves.
 
-See [Typed Alien-S Reference](../../docs/ALIEN-S.md) for the surface dialect, bounds-check elimination, and freestanding target contracts.
+See [Typed Alien-S Reference](../../docs/alien-s.md) for the surface dialect, bounds-check elimination, and freestanding target contracts.
 
 ## Suite Layout
 

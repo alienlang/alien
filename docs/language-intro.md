@@ -39,7 +39,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
   - See the [plain-English overview](#formal-verification-in-plain-english) and [real bugs caught by verification](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification).
 - **One Portable Compiler, 10 Targets, Zero External Assembler**:
   - Lowers user code and the runtime through **AIR** to **10 targets** across **x86-64**, **AArch64**, and **WebAssembly (`wasm32`)** (`0 libc` static Linux ELF64 executables, plus relocatable ELF64 / Mach-O 64 / COFF64 objects for Linux, macOS, iOS, Android, Windows, and `.wasm`/WASI modules).
-  - Includes C-ABI FFI (`export-c`/`extern-c`), C99 headers, and mobile XCFramework/AAR builders ([Supported Targets](MULTI-TARGET.md#1-supported-targets--default-static-invariant), [AIR spec](AIR.md)).
+  - Includes C-ABI FFI (`export-c`/`extern-c`), C99 headers, and mobile XCFramework/AAR builders ([Supported Targets](multi-target.md#1-supported-targets--default-static-invariant), [AIR spec](air.md)).
 - **Pure & Immutable by Default (Zero Data Races, Static Containment)**:
   - Strictly immutable values and [transitive capability tags](verification-and-security.md#5-static-effect--capability-system-caps--dyn) (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!ffi`) eliminate hidden-state and data-race bugs.
   - Enforces `--caps none` compile-time containment and unlocks GVN/BCE/FBIP optimizations ([why purity matters](#4-pure-by-default--static-capability-checking)).
@@ -63,7 +63,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
   - The entire 247-module compiler (`227` core + `20` opt-in ACR), all 17 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
   - Every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
 - **Full Stack on One Language (`*`, `0` Core Bytes Added)**:
-  - Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([AlienTouch](TOUCH.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)).
+  - Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](db.md)), web servers and RPC ([AlienWeb](web.md)), native iOS/Android UI ([AlienTouch](touch.md)), full-stack ML ([Alien-ML](ml.md)), and columnar analytics ([AlienDW](dw.md)).
   - Adds zero bytes to core Alien binaries that do not import them.
 
 ---
@@ -96,10 +96,10 @@ See the **[Language Guide](language-guide.md#execution--checking-tradeoff-contin
 
 One compiler (247 Stage-0 Alien modules under [`src/`](../src/): 227 core + 20 opt-in ACR) lowers user code and the runtime through a single pipeline with no external assembler, linker, or libc for default Linux ELF64 executables or `.o`/`.obj`/`.wasm` emission:
 
-- **[10 supported targets](MULTI-TARGET.md#1-supported-targets--default-static-invariant) across 3 architectures**:
+- **[10 supported targets](multi-target.md#1-supported-targets--default-static-invariant) across 3 architectures**:
   - `x86-64-linux`, `aarch64-linux`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-linux-android`, `x86-64-linux-android`, `x86-64-pc-windows-msvc`, `wasm32-unknown-unknown`, and `wasm32-wasi`.
-- **Portable runtime & ACR**: the runtime is written in Alien-S and lowers through the same pipeline; `--acr` swaps in the opt-in [ACR](ACR.md) green-actor runtime (epoll on Linux/Android, kqueue on Apple Silicon).
-- **Further reading**: [Supported Targets table](MULTI-TARGET.md#1-supported-targets--default-static-invariant), [AIR spec](AIR.md), [Compiler Internals](internals.md), and [Benchmarks](benchmarks.md).
+- **Portable runtime & ACR**: the runtime is written in Alien-S and lowers through the same pipeline; `--acr` swaps in the opt-in [ACR](acr.md) green-actor runtime (epoll on Linux/Android, kqueue on Apple Silicon).
+- **Further reading**: [Supported Targets table](multi-target.md#1-supported-targets--default-static-invariant), [AIR spec](air.md), [Compiler Internals](internals.md), and [Benchmarks](benchmarks.md).
 
 ---
 
@@ -542,7 +542,7 @@ build/alien --acr --file actors.aln --run main
 For massive concurrency (hundreds to 100k+ live actors), pass `--acr` (zero overhead on default stock builds):
 
 - **Supervision & networking**: supervision trees ([`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln)) and non-blocking TCP/UDP/Unix/DNS networking ([`lib/acr_net.aln`](../lib/acr_net.aln)).
-  - Pure-Alien protocol & distributed libraries: HTTP/1.1/2/3, TLS 1.3, QUIC, WebSocket, gRPC, Raft, CRDTs, SWIM, OTP/ETS (see [ACR Reference](ACR.md)).
+  - Pure-Alien protocol & distributed libraries: HTTP/1.1/2/3, TLS 1.3, QUIC, WebSocket, gRPC, Raft, CRDTs, SWIM, OTP/ETS (see [ACR Reference](acr.md)).
 - **Guides & benchmarks**: see the **[Concurrency Guide](concurrency-guide.md)** for guidance on picking pure fork-join, stock OS threads, or ACR, and the [6-language concurrency benchmarks](benchmarks.md#4-concurrency-comparison---acr-6-languages).
 
 > **Shorter with hygienic macros (token efficiency):** Alien compiles pure S-expressions with staged hygienic [`defmacro`](language-guide.md#staged-hygienic-macros-defmacro) (`var#` auto-gensyms prevent variable capture), collapsing recurring concurrency patterns into reusable one-liners with zero runtime overhead.
@@ -594,10 +594,10 @@ build/alien --daemon-stop
 
 ## How This Was Built & Status
 
-See **[How Alien Is Built](HOW-ALIEN-IS-BUILT.md)** for the full multi-agent workflow, 3-model design/code review gates, automated recurring audits, and engineering standards.
+See **[How Alien Is Built](how-alien-is-built.md)** for the full multi-agent workflow, 3-model design/code review gates, automated recurring audits, and engineering standards.
 
 - **Authorship & workflow:** Alien is architected and directed by Yariv Sadan using a swarm of AI coding agents paired with independent cross-model adversarial code reviews (Claude, Gemini, and GPT) and automated compiler, differential-fuzz, and Lean 4 gates, which explains the high daily commit pace.
-- **Experimental / rapid-development status:** The stack is under active daily development with rapid API and compiler evolution. Evaluate it inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](CRYPTO-AUDIT-SCOPE.md)).
+- **Experimental / rapid-development status:** The stack is under active daily development with rapid API and compiler evolution. Evaluate it inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](designs/crypto/crypto-audit-scope.md)).
 - **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on an x86-64 host; `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether; see [Quickstart](#quickstart) below).
 - **Rendered views ([`docs/rendered/`](rendered/README.md)):** Auto-generated read-only views for a small curated set of 10 flagship examples (`1.13 MiB` across 90 files); render any `.aln` file in the repo on demand via `build/alien-render`.
 ---
@@ -672,7 +672,7 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 > - **Zero external toolchain**: Default static Linux ELF64 binaries, relocatable `.o`/`.obj`/`.wasm` emission, and the compiler itself need only the OS kernel (zero `gcc`/`as`/`ld`/`libc`/Python); the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils.
 > - **Optional external tools**: Needed only for the one-time cold `make bootstrap` (C11 compiler + `libm`), `make verify` (`lean` only, zero `python3`), and optional host linking (`--link-*`, macOS `clang`, Android NDK, or Win64 `lld-link`/`link.exe`).
 > - **Preflight**: Run [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) `--check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`, `qemu-aarch64`).
-> - **Full matrix**: See [CLI & Tooling: Dependencies](cli-and-tooling.md#2-dependencies--optional-tools) and [Multi-Target Guide](MULTI-TARGET.md).
+> - **Full matrix**: See [CLI & Tooling: Dependencies](cli-and-tooling.md#2-dependencies--optional-tools) and [Multi-Target Guide](multi-target.md).
 
 ---
 
@@ -681,8 +681,8 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 - **[Language Guide](language-guide.md)**: Full syntax, type system, ADTs, traits, macros, affine `!T`, arenas, 3-layer error handling, and [Coding Best Practices](language-guide.md#coding-best-practices).
 - **[API & Builtins Reference](api-reference.md)**: Complete reference for builtins, collections, SIMD vectors, syscalls, `lib/macros.aln`, `lib/result.aln`, and [`lib/`](../lib/).
 - **[CLI & Tooling](cli-and-tooling.md)**: Every `alien` flag, warm compile daemon, incremental `.xao` builds, `--render`, LSP, flamegraph profiler, and property tester.
-- **[Concurrency Guide](concurrency-guide.md)** & **[ACR Runtime Reference](ACR.md)**: Fork-join parallelism, stock OS-thread actors, and `--acr` M:N green actors.
-- **[Multi-Target & C-ABI Guide](MULTI-TARGET.md)**: All 10 targets, C-ABI FFI, Apple XCFramework and Android AAR embedding.
+- **[Concurrency Guide](concurrency-guide.md)** & **[ACR Runtime Reference](acr.md)**: Fork-join parallelism, stock OS-thread actors, and `--acr` M:N green actors.
+- **[Multi-Target & C-ABI Guide](multi-target.md)**: All 10 targets, C-ABI FFI, Apple XCFramework and Android AAR embedding.
 - **[Verification & Security](verification-and-security.md)**: Plain-English guide to verification, Lean 4 extraction, `--verify-native`, `--opt`, capabilities, and W^X + `seccomp-bpf` sandboxes.
 - **[Benchmarks & Charts](benchmarks.md)**: Auto-updated 7-language, 6-language concurrency, Alien-ML, and Lean 4 tables.
 - **[Documentation Index](README.md)**: Full map of the Alien Stack (Language, AlienDB, AlienWeb, AlienTouch, Alien-ML, AlienDW).

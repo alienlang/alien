@@ -2,7 +2,7 @@
 ;;;
 ;;; Verifies that docs/verification-and-security.md (Complete Lean 4 Verification
 ;;; Inventory rows, Total row, prose summary, and library-local bullets) and
-;;; cross-doc Lean theorem counts in README.md, docs/ALIEN-OS-FORMAL-EXTRACT.md,
+;;; cross-doc Lean theorem counts in README.md, docs/designs/os/alien-os-formal-extract.md,
 ;;; and docs/cli-and-tooling.md match the live .lean files under bench/verify/**
 ;;; and lib/{browser,touch}/, failing closed on symlinks.
 
@@ -1012,7 +1012,7 @@
           is-blank (or ind-now (and in-indent is-blank)) bmap fmap ex-pub ex-tot tc-pub
           next-icon next-key e5))))
 
-  ;; Walks docs/ALIEN-OS-FORMAL-EXTRACT.md checking UnifiedRefinementProofs.lean and extract total counts.
+  ;; Walks docs/designs/os/alien-os-formal-extract.md checking UnifiedRefinementProofs.lean and extract total counts.
   (def- sdl-check-os-extract-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
                                    (prev-blank bool) (in-indent bool)
                                    (fmap (map str (vec i64))) (ex-pub i64)
@@ -1040,7 +1040,7 @@
                           (pp (sdl-int-before clean 0 mp))
                           (ea (if (or (null pp) (fx= pp (at uv 0)))
                                 errs
-                                (cons (cat "[LEAN-INVENTORY] docs/ALIEN-OS-FORMAL-EXTRACT.md:" (str ln)
+                                (cons (cat "[LEAN-INVENTORY] docs/designs/os/alien-os-formal-extract.md:" (str ln)
                                            ": stale UnifiedRefinementProofs.lean public theorem count '"
                                            (str pp) "' (live has " (str (at uv 0)) ")")
                                       errs)))
@@ -1050,7 +1050,7 @@
                        (let ((sp (sdl-int-before clean after pt)))
                          (if (or (null sp) (fx= sp ex-pub))
                            ea
-                           (cons (cat "[LEAN-INVENTORY] docs/ALIEN-OS-FORMAL-EXTRACT.md:" (str ln)
+                           (cons (cat "[LEAN-INVENTORY] docs/designs/os/alien-os-formal-extract.md:" (str ln)
                                       ": stale bench/verify/os/extract/ public total '"
                                       (str sp) "' (live has " (str ex-pub) ")")
                                  ea)))
@@ -1210,6 +1210,8 @@
         ((eq (car rd) 'ok)
          (reverse (sdl-check-pillar-lean-loop doc-rel mode (s/split-lines (str (cdr rd))) 1 nil nil t nil
                     label live-pub live-tot nil)))
+        ((and (fx> live-pub 0) (sh/file-p (sh/path-join root "docs/README.md")))
+         (list (cat "[LEAN-INVENTORY] missing required doc: " doc-rel)))
         (t nil))))
 
   ;; Checks every "N public theorems" occurrence on an aggregate ACR summary line against live acr-pub.
@@ -1270,12 +1272,14 @@
                     (reverse (sdl-check-readme-loop (s/split-lines (str (cdr rm-rd))) 1 nil nil t nil
                                bmap fmap ex-pub ex-tot (at tc-cnt 0) nil "" nil)))
                    (t nil)))
-           (ox-rd (sdl-read-safe-file root "docs/ALIEN-OS-FORMAL-EXTRACT.md"))
+           (ox-rd (sdl-read-safe-file root "docs/designs/os/alien-os-formal-extract.md"))
            (e-ox (cond
                    ((eq (car ox-rd) 'err) (list (str (cdr ox-rd))))
                    ((eq (car ox-rd) 'ok)
                     (reverse (sdl-check-os-extract-loop (s/split-lines (str (cdr ox-rd))) 1 nil nil t nil
                                fmap ex-pub nil)))
+                   ((and (fx> ex-pub 0) (sh/file-p (sh/path-join root "docs/README.md")))
+                    (list "[LEAN-INVENTORY] missing required doc: docs/designs/os/alien-os-formal-extract.md"))
                    (t nil)))
            (bm-rd (sdl-read-safe-file root "docs/benchmarks.md"))
            (e-bm (cond
@@ -1299,11 +1303,11 @@
                     (reverse (sdl-check-acr-readme-loop (s/split-lines (str (cdr ar-rd))) 1 nil nil t nil
                                acr-pub nil)))
                    (t nil)))
-           (e-mg (sdl-check-pillar-doc root "docs/MEDIA-GUIDE.md" "media" "bench/verify/media/"
+           (e-mg (sdl-check-pillar-doc root "docs/media.md" "media" "bench/verify/media/"
                    (at med-v 1) (at med-v 2)))
-           (e-wf (sdl-check-pillar-doc root "docs/WHY-ALIEN-IS-FAST.md" "why_media" "bench/verify/media/"
+           (e-wf (sdl-check-pillar-doc root "docs/why-alien-is-fast.md" "why_media" "bench/verify/media/"
                    (at med-v 1) (at med-v 2)))
-           (e-dg (sdl-check-pillar-doc root "docs/ALIEN-OS-DESKTOP-GUIDE.md" "os_ui"
+           (e-dg (sdl-check-pillar-doc root "docs/os-desktop.md" "os_ui"
                    "AlienOS Desktop (verify-os-ui)" (at ui-cnt 0) (at ui-cnt 1))))
       (append e-cli
         (append e-rm
