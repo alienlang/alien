@@ -99,3 +99,37 @@
              (o i64 (call-leaf ag_put_extra_tris out extra)))
         (if (!= o need) (return -1))
         (return o)))))
+
+;; Mirror the game ABI input check without requiring an Android device or a real game.
+(def ag_fixture_init_s ((seed i64) (vw i64) (vh i64)) -> i64
+  (if (and (> seed 0) (>= vw 120) (>= vh 120)) (return 0))
+  (return -2))
+
+;; State words are booted, step count, override count, render mode, and last needed bytes.
+;; The C ABI adapter passes length zero for a null input or override pointer.
+(def ag_fixture_step_s ((state (slice u8 mut)) (il i64) (ol i64) (dt i64)) -> i64
+  (if (or (< il 64) (<= dt 0)) (return -2))
+  (if (>= ol 16)
+    (put-u64! state 16 (+ (load-u64 state 16) 1)))
+  (put-u64! state 8 (+ (load-u64 state 8) 1))
+  (return 0))
+
+;; Emit a deliberately mismatched total/count fixture through the same checked slice boundary.
+(def- fixture-bad-total ((out (slice u8 mut))) -> i64
+  (let ((_zero i64 (call-leaf ag_zero_u32 out 44)))
+    (put-u32! out 0 1279543105)
+    (put-u32! out 4 1)
+    (put-u32! out 12 40)
+    (put-u32! out 16 360)
+    (put-u32! out 20 640)
+    (return 44)))
+
+;; Mode 1 forces resize; mode 2 emits the malformed frame. Null output arrives with length zero.
+(def ag_fixture_render_s ((state (slice u8 mut)) (out (slice u8 mut))) -> i64
+  (let ((mode i64 (load-u64 state 24)) (extra i64 0) (need i64 192))
+    (if (= mode 1) (progn (set! extra 260) (set! need (+ need (* extra 32)))))
+    (if (= mode 2) (set! need 44))
+    (put-u64! state 32 need)
+    (if (< (len out) need) (return -6))
+    (if (= mode 2) (return (call-leaf fixture-bad-total out)))
+    (return (call-leaf ag_render_fixture_s out (load-u64 state 8) (load-u64 state 16) extra))))

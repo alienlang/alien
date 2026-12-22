@@ -1,0 +1,1228 @@
+;;; Drive the dev WebSocket client, reload refusals and replay.
+
+(module slice_w_host_ops_c
+  (export dev-init worker-init)
+  (import web_bridge :as b)
+
+  ;; Build dev keyed for the browser boundary.
+  (def- dev-keyed () -> any
+    (list
+      (b/s-mut "host"
+        (b/jobj
+          (list
+            (vec "x"
+              (b/jobj
+                (list
+                  (vec "am_wasm_hot_reload" (b/r "fn"))
+                  (vec "am_wasm_hot_reload_live" (b/r "fn"))
+                  (vec "am_wasm_apply_delta" (b/r "fn"))
+                  (vec "am_wasm_tape_count" (b/r "fn")))))
+            (vec "state" "READY")
+            (vec "busy" (b/jf))
+            (vec "guard" (b/jlambda (list "f") nil (b/jinvoke (b/r "f") (b/jundef) (b/jvec))))
+            (vec "drain" (b/jfn nil nil (b/jundef)))
+            (vec "pump" (b/jlambda (list "rc") nil (b/r "rc")))
+            (vec "transact" (b/jfn nil nil (b/jundef)))
+            (vec "out" (b/jlambda nil nil (b/jmap nil)))
+            (vec "onDevError"
+              (b/jlambda
+                (list "e")
+                nil
+                (b/jinvoke (b/r "errs") "push" (b/jlist (list (b/jinvoke (b/r "Number") (b/jundef) (b/jlist (list (b/rp (list "e" "seq"))))))))))
+            (vec "write"
+              (b/jlambda
+                (list "k" "b")
+                (list
+                  (b/s-if
+                    (b/jeq (b/r "k") 1)
+                    (list
+                      (b/s-set
+                        (list "host")
+                        "base"
+                        (b/jinvoke
+                          (b/r "Array")
+                          "from"
+                          (b/jlist
+                            (list (b/jinvoke (b/r "b") "subarray" (b/jlist (list 0 (b/jsub (b/rp (list "b" "length")) (b/rp (list "host" "dlen")))))))))))))
+                (b/jt)))
+            (vec "span"
+              (b/jlambda
+                nil
+                nil
+                (b/jinvoke
+                  (b/r "Uint8Array")
+                  "from"
+                  (b/jlist (list (b/jarray-cat (list (b/rp (list "host" "base")) (b/jlist (list (b/rp (list "host" "dlen")))))))))))
+            (vec "call"
+              (b/jlambda
+                (list "n" "a")
+                (list
+                  (b/s-if
+                    (b/jeq (b/r "n") "am_wasm_apply_delta")
+                    (list
+                      (b/s-ignore
+                        (b/jinvoke
+                          (b/r "calls")
+                          "push"
+                          (b/jlist (list (b/jcat (list "delta:" (b/sstr (b/jinvoke (b/rp (list "host" "base")) "join" (b/jlist (list ".")))) ""))))))
+                      (b/s-return 0)))
+                  (b/s-if
+                    (b/jne (b/r "n") "am_wasm_tape_count")
+                    (list
+                      (b/s-ignore
+                        (b/jinvoke
+                          (b/r "calls")
+                          "push"
+                          (b/jlist
+                            (list (b/jcat (list "" (b/sstr (b/jinvoke (b/r "n") "replace" (b/jlist (list "am_wasm_" "")))) ":" (b/sstr (b/r "a")) "")))))))))
+                0)))))))
+
+  ;; Build dev replay for the browser boundary.
+  (def- dev-replay () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "c" "mode")) "replay")
+      (list
+        (b/s-mut "host"
+          (b/jobj
+            (list
+              (vec "x"
+                (b/jobj
+                  (list
+                    (vec "am_wasm_hot_reload" (b/r "fn"))
+                    (vec "am_wasm_hot_reload_live" (b/r "fn"))
+                    (vec "am_wasm_apply_delta" (b/r "fn"))
+                    (vec "am_wasm_tape_start" (b/r "fn"))
+                    (vec "am_wasm_tape_stop" (b/r "fn"))
+                    (vec "am_wasm_tape_count" (b/r "fn"))
+                    (vec "am_wasm_tape_replay_reload" (b/r "fn")))))
+              (vec "state" "READY")
+              (vec "busy" (b/jf))
+              (vec "guard" (b/jlambda (list "f") nil (b/jinvoke (b/r "f") (b/jundef) (b/jvec))))
+              (vec "drain" (b/jfn nil nil (b/jundef)))
+              (vec "pump" (b/jlambda (list "rc") nil (b/r "rc")))
+              (vec "transact" (b/jfn nil (list (b/s-ignore (b/jinvoke (b/r "calls") "push" (b/jlist (list "transact"))))) (b/jundef)))
+              (vec "write"
+                (b/jlambda
+                  (list "k" "b")
+                  (list
+                    (b/s-ignore
+                      (b/jinvoke
+                        (b/r "calls")
+                        "push"
+                        (b/jlist (list (b/jcat (list "write" (b/sstr (b/r "k")) ":" (b/sstr (b/rp (list "b" "length"))) "")))))))
+                  (b/jt)))
+              (vec "out" (b/jlambda nil nil (b/jobj (list (vec "status" 0)))))
+              (vec "span" (b/jlambda nil nil (b/jconstruct (b/r "Uint8Array") (b/jlist (list (b/jlist (list 7 7 7)))))))
+              (vec "call"
+                (b/jlambda
+                  (list "n")
+                  (list
+                    (b/s-let "a" (b/jslice (b/r "$args") 1 (b/jundef)))
+                    (b/s-ignore
+                      (b/jinvoke
+                        (b/r "calls")
+                        "push"
+                        (b/jlist
+                          (list
+                            (b/jinvoke
+                              (b/jarray-cat (list (b/jlist (list (b/jinvoke (b/r "n") "replace" (b/jlist (list "am_wasm_" ""))))) (b/r "a")))
+                              "join"
+                              (b/jlist (list ":")))))))
+                    (b/s-if (b/jeq (b/r "n") "am_wasm_tape_count") (list (b/s-return (b/rp (list "st" "tape")))))
+                    (b/s-if (b/jeq (b/r "n") "am_wasm_tape_start") (list (b/s-set (list "st") "tape" 0) (b/s-return 0)))
+                    (b/s-if (b/jor (list (b/jeq (b/r "n") "am_wasm_tape_stop") (b/jeq (b/r "n") "am_wasm_apply_delta"))) (list (b/s-return 0)))
+                    (b/s-if
+                      (b/jand (list (b/jeq (b/r "n") "am_wasm_tape_replay_reload") (b/rp (list "host" "mem"))))
+                      (list
+                        (b/s-ignore
+                          (b/jinvoke
+                            (b/jconstruct (b/r "DataView") (b/jlist (list (b/rp (list "host" "mem" "buffer")))))
+                            "setUint32"
+                            (b/jlist (list 28 (b/rp (list "st" "meta1")) (b/jt))))))))
+                  (b/rp (list "st" "rc"))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "c" "mode")) "refusal")
+          (list
+            (b/s-mut "host"
+              (b/jobj
+                (list
+                  (vec "x"
+                    (b/jobj
+                      (list
+                        (vec "am_wasm_tape_replay_reload" (b/r "fn"))
+                        (vec "am_wasm_tape_count" (b/r "fn"))
+                        (vec "am_wasm_hot_reload_live" (b/r "fn")))))
+                  (vec "state" "READY")
+                  (vec "busy" (b/jf))
+                  (vec "mem" (b/jobj (list (vec "buffer" (b/rp (list "outBuf" "buffer"))))))
+                  (vec "outPtr" 0)
+                  (vec "guard" (b/jlambda (list "f") nil (b/jinvoke (b/r "f") (b/jundef) (b/jvec))))
+                  (vec "pump"
+                    (b/jlambda (list "rc") nil (b/jcond (b/jand (list (b/rp (list "c" "pumpRefuse")) (b/jeq (b/r "rc") 1))) -1 (b/r "rc"))))
+                  (vec "drain"
+                    (b/jfn
+                      nil
+                      (list
+                        (b/s-if
+                          (b/jne (b/rp (list "st" "queued")) (b/jn))
+                          (list (b/s-ignore (b/jinvoke (b/r "outBuf") "setUint32" (b/jlist (list 28 (b/rp (list "st" "queued")) (b/jt))))))))
+                      (b/jundef)))
+                  (vec "transact" (b/jfn nil nil (b/jundef)))
+                  (vec "write" (b/jlambda nil nil (b/rp (list "st" "write"))))
+                  (vec "call"
+                    (b/jlambda
+                      (list "n")
+                      (list
+                        (b/s-ignore (b/jinvoke (b/r "calls") "push" (b/jlist (list (b/r "n")))))
+                        (b/s-if (b/jeq (b/r "n") "am_wasm_tape_count") (list (b/s-return (b/rp (list "st" "tape")))))
+                        (b/s-if
+                          (b/jand
+                            (list
+                              (b/jand (list (b/jeq (b/r "n") "am_wasm_tape_replay_reload") (b/jne (b/rp (list "st" "meta1")) (b/jn))))
+                              (b/jne (b/rp (list "st" "meta1")) 0)))
+                          (list (b/s-ignore (b/jinvoke (b/r "outBuf") "setUint32" (b/jlist (list 28 (b/rp (list "st" "meta1")) (b/jt))))))))
+                      (b/rp (list "st" "rc")))))))
+            (b/s-mut "devRig"
+              (b/jobj
+                (list
+                  (vec "c" (b/jn))
+                  (vec "socks" (b/r "socks"))
+                  (vec "timers" (b/r "timers"))
+                  (vec "applied" (b/r "applied"))
+                  (vec "calls" (b/r "calls"))
+                  (vec "errs" (b/r "errs"))
+                  (vec "host" (b/r "host"))
+                  (vec "st" (b/r "st"))
+                  (vec "outBuf" (b/r "outBuf")))))
+            (b/s-return (b/jobj (list (vec "ok" (b/jt))))))
+          (list
+            (b/s-mut "host"
+              (b/jcond
+                (b/rp (list "c" "noHr"))
+                (b/jobj (list (vec "x" (b/jmap nil)) (vec "state" "READY")))
+                (b/jobj
+                  (list
+                    (vec "x" (b/jobj (list (vec "am_wasm_hot_reload" (b/r "fn")))))
+                    (vec "state" "READY")
+                    (vec "busy" (b/jf))
+                    (vec "guard" (b/jlambda (list "f") nil (b/jinvoke (b/r "f") (b/jundef) (b/jvec))))
+                    (vec "write" (b/jlambda nil nil (b/jt)))
+                    (vec "drain" (b/jfn nil nil (b/jundef)))
+                    (vec "pump" (b/jlambda (list "rc") nil (b/r "rc")))
+                    (vec "call" (b/jlambda (list "_n" "len") (list (b/s-ignore (b/jinvoke (b/r "applied") "push" (b/jlist (list (b/r "len")))))) 0))
+                    (vec "transact" (b/jfn nil nil (b/jundef))))))))))))
+
+  ;; Build dev dev new for the browser boundary.
+  (def- dev-dev-new () -> any
+    (list
+      (b/s-let "socks" (b/jvec))
+      (b/s-let "timers" (b/jinvoke (b/r "mkTimers") (b/jundef) (b/jvec)))
+      (b/s-let "applied" (b/jvec))
+      (b/s-let "calls" (b/jvec))
+      (b/s-let "errs" (b/jvec))
+      (b/s-let "outBuf" (b/jconstruct (b/r "DataView") (b/jlist (list (b/jconstruct (b/r "ArrayBuffer") (b/jlist (list 32)))))))
+      (b/s-let "WS"
+        (b/jclass
+          (b/jfn
+            (list "url" "proto")
+            (list
+              (b/s-ignore
+                (b/jinvoke
+                  (b/r "Object")
+                  "assign"
+                  (b/jlist
+                    (list (b/r "$this") (b/jobj (list (vec "url" (b/r "url")) (vec "proto" (b/r "proto")) (vec "sent" (b/jvec)) (vec "closed" (b/jf))))))))
+              (b/s-ignore (b/jinvoke (b/r "socks") "push" (b/jlist (list (b/r "$this"))))))
+            (b/jundef))
+          (b/jmap
+            (list
+              (cons "send"
+                (b/jfn
+                  (list "b")
+                  (list
+                    (b/s-ignore
+                      (b/jinvoke (b/rp (list "$this" "sent")) "push" (b/jlist (list (b/jinvoke (b/r "toHex") (b/jundef) (b/jlist (list (b/r "b")))))))))
+                  (b/jundef)))
+              (cons "close" (b/jfn nil (list (b/s-set (list "$this") "closed" (b/jt))) (b/jundef)))))))
+      (b/s-let "fn" (b/jlambda nil nil (b/jundef)))
+      (b/s-let "st" (b/jobj (list (vec "tape" 0) (vec "rc" 2) (vec "meta1" 0) (vec "write" (b/jt)) (vec "queued" (b/jn)))))
+      (b/s-let "host" (b/jundef))
+      (b/s-if2 (b/jeq (b/rp (list "c" "mode")) "keyed") (dev-keyed) (list (dev-replay)))
+      (b/s-let "doc"
+        (b/jobj
+          (list
+            (vec "body" (b/jobj (list (vec "appendChild" (b/jfn nil nil (b/jundef))))))
+            (vec "createElement"
+              (b/jlambda nil nil (b/jobj (list (vec "style" (b/jmap nil)) (vec "setAttribute" (b/jfn nil nil (b/jundef)))))))
+            (vec "getElementById"
+              (b/jlambda
+                (list "id")
+                nil
+                (b/jcond
+                  (b/jand (list (b/jeq (b/r "id") "aw-dev-cfg") (b/jne (b/rp (list "c" "cfg")) (b/jn))))
+                  (b/jobj
+                    (list
+                      (vec "textContent"
+                        (b/jinvoke
+                          (b/r "JSON")
+                          "stringify"
+                          (b/jlist (list (b/jnullish (b/rp (list "c" "cfg")) (b/jobj (list (vec "path" "/__alien_dev/ws"))))))))))
+                  (b/jn)))))))))
+
+  ;; Build dev dev new 2 for the browser boundary.
+  (def- dev-dev-new-2 () -> any
+    (list
+      (b/s-let "win"
+        (b/jspread
+          (list
+            (b/jobj
+              (list
+                (vec "location"
+                  (b/jobj
+                    (list
+                      (vec "hostname" (b/jnullish (b/rp (list "c" "hostname")) "127.0.0.1"))
+                      (vec "search" (b/jnullish (b/rp (list "c" "search")) "?dev=1"))
+                      (vec "protocol" "http:")
+                      (vec "host" "127.0.0.1:8080"))))
+                (vec "document" (b/r "doc"))
+                (vec "setTimeout" (b/rp (list "timers" "setTimeout")))))
+            (b/jcond
+              (b/rp (list "c" "ncHex"))
+              (b/jobj
+                (list
+                  (vec "crypto"
+                    (b/jobj
+                      (list
+                        (vec "getRandomValues"
+                          (b/jlambda
+                            (list "b")
+                            (list
+                              (b/s-ignore
+                                (b/jinvoke
+                                  (b/r "b")
+                                  "set"
+                                  (b/jlist (list (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "ncHex"))))))))))
+                            (b/r "b"))))))))
+              (b/jmap nil)))))
+      (b/s-let "client"
+        (b/jinvoke
+          (b/r "D")
+          "connectDevClient"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "host" (b/r "host"))
+                  (vec "win" (b/r "win"))
+                  (vec "WS" (b/r "WS"))
+                  (vec "bc"
+                    (b/jcond (b/rp (list "c" "bcHex")) (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "bcHex"))))) (b/jundef)))
+                  (vec "amdvKey" (b/rp (list "c" "amdvKey")))))))))
+      (b/s-mut "devRig"
+        (b/jobj
+          (list
+            (vec "c" (b/r "client"))
+            (vec "socks" (b/r "socks"))
+            (vec "timers" (b/r "timers"))
+            (vec "applied" (b/r "applied"))
+            (vec "calls" (b/r "calls"))
+            (vec "errs" (b/r "errs"))
+            (vec "host" (b/r "host"))
+            (vec "st" (b/r "st"))
+            (vec "outBuf" (b/r "outBuf")))))
+      (b/s-return
+        (b/jobj
+          (list
+            (vec "connected" (b/jne (b/r "client") (b/jn)))
+            (vec "socks"
+              (b/jinvoke
+                (b/r "socks")
+                "map"
+                (b/jlist
+                  (list
+                    (b/jlambda
+                      (list "s")
+                      nil
+                      (b/jobj
+                        (list (vec "url" (b/rp (list "s" "url"))) (vec "proto" (b/rp (list "s" "proto"))) (vec "bt" (b/rp (list "s" "binaryType")))))))))))))))
+
+  ;; Build dev set st for the browser boundary.
+  (def- dev-set-st () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "set_st")
+      (list (b/s-ignore (b/jinvoke (b/r "Object") "assign" (b/jlist (list (b/r "st") (b/rp (list "a" "v")))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "set_mem")
+          (list
+            (b/s-set (list "host") "mem" (b/jobj (list (vec "buffer" (b/rp (list (b/jconstruct (b/r "Uint8Array") (b/jlist (list 32))) "buffer"))))))
+            (b/s-set (list "host") "outPtr" 0))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "a" "k")) "close_cl")
+              (list (b/s-ignore (b/jinvoke (b/r "cl") "close" (b/jvec))))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "replay")
+                  (list
+                    (b/s-ignore
+                      (b/jinvoke
+                        (b/r "rets")
+                        "push"
+                        (b/jlist
+                          (list
+                            (b/jobj
+                              (list
+                                (vec "rc"
+                                  (b/jinvoke
+                                    (b/r "D")
+                                    "hotReloadReplayTape"
+                                    (b/jlist (list (b/r "host") (b/jconstruct (b/r "Uint8Array") (b/jlist (list 1)))))))
+                                (vec "ft" (b/rp (list "host" "devReplayFailedTurn")))
+                                (vec "m1" (b/jinvoke (b/r "outBuf") "getUint32" (b/jlist (list 28 (b/jt))))))))))))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "disp_replay")
+                      (list
+                        (b/s-ignore
+                          (b/jinvoke
+                            (b/r "rets")
+                            "push"
+                            (b/jlist
+                              (list
+                                (b/jobj
+                                  (list
+                                    (vec "rc"
+                                      (b/jinvoke
+                                        (b/r "D")
+                                        "dispatchReplay"
+                                        (b/jlist (list (b/r "host") (b/jconstruct (b/r "Uint8Array") (b/jlist (list 1)))))))
+                                    (vec "ft" (b/rp (list "host" "devReplayFailedTurn"))))))))))
+                      (list
+                        (b/s-if2
+                          (b/jeq (b/rp (list "a" "k")) "h_fn")
+                          (list
+                            (b/s-ignore
+                              (b/jinvoke
+                                (b/r "rets")
+                                "push"
+                                (b/jlist
+                                  (list
+                                    (b/jcond
+                                      (b/jeq (b/rp (list "a" "fn")) "delta")
+                                      (b/jinvoke
+                                        (b/r "host")
+                                        "applyDeltaAmdp"
+                                        (b/jlist
+                                          (list (b/jconstruct (b/r "Uint8Array") (b/jlist (list 1))) (b/jconstruct (b/r "Uint8Array") (b/jlist (list 1))))))
+                                      (b/jinvoke (b/r "host") (b/rp (list "a" "fn")) (b/jvec))))))))
+                          (list
+                            (b/s-if
+                              (b/jeq (b/rp (list "a" "k")) "drain_calls")
+                              (list (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/jinvoke (b/r "calls") "splice" (b/jlist (list 0))))))))))))))))))))))
+
+  ;; Build dev json for the browser boundary.
+  (def- dev-json () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "json")
+      (list
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "s")
+            "onmessage"
+            (b/jlist (list (b/jobj (list (vec "data" (b/jinvoke (b/r "JSON") "stringify" (b/jlist (list (b/rp (list "a" "v")))))))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "bin")
+          (list
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "s")
+                "onmessage"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "data"
+                          (b/rp
+                            (list (b/jinvoke (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "a" "hex"))))) "slice" (b/jvec)) "buffer"))))))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "a" "k")) "open")
+              (list (b/s-ignore (b/jinvoke (b/r "s") "onopen" (b/jvec))))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "close_sock")
+                  (list (b/s-ignore (b/jinvoke (b/r "s") "onclose" (b/jvec))))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "adv")
+                      (list (b/s-ignore (b/jinvoke (b/r "timers") "advance" (b/jlist (list (b/rp (list "a" "ms")))))))
+                      (list
+                        (b/s-if2
+                          (b/jeq (b/rp (list "a" "k")) "reconn")
+                          (list
+                            (b/s-let "ts"
+                              (b/jinvoke
+                                (b/rp (list "timers" "list"))
+                                "filter"
+                                (b/jlist (list (b/jlambda (list "x") nil (b/jeq (b/rp (list "x" "f" "name")) "open"))))))
+                            (b/s-if
+                              (b/jne (b/rp (list "ts" "length")) 1)
+                              (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list (b/jadd "reconn count " (b/rp (list "ts" "length")))))))))
+                            (b/s-ignore (b/jinvoke (b/r "timers") "clearTimeout" (b/jlist (list (b/rp (list "ts" 0 "id"))))))
+                            (b/s-ignore (b/jinvoke (b/rp (list "ts" 0)) "f" (b/jvec)))
+                            (b/s-ignore
+                              (b/jinvoke
+                                (b/r "rets")
+                                "push"
+                                (b/jlist (list (b/jsub (b/rp (list "ts" 0 "at")) (b/jinvoke (b/r "timers") "now" (b/jvec))))))))
+                          (list
+                            (b/s-if2
+                              (b/jeq (b/rp (list "a" "k")) "busy")
+                              (list (b/s-set (list "host") "busy" (b/rp (list "a" "v"))))
+                              (list
+                                (b/s-if2
+                                  (b/jeq (b/rp (list "a" "k")) "dlen")
+                                  (list (b/s-set (list "host") "dlen" (b/rp (list "a" "v"))))
+                                  (list
+                                    (b/s-if2
+                                      (b/jeq (b/rp (list "a" "k")) "state")
+                                      (list (b/s-set (list "host") "state" (b/rp (list "a" "v"))))
+                                      (list
+                                        (b/s-if2
+                                          (b/jeq (b/rp (list "a" "k")) "no_x")
+                                          (list (b/s-set (list "host") "x" (b/jmap nil)))
+                                          (list
+                                            (b/s-if2
+                                              (b/jeq (b/rp (list "a" "k")) "restore_x")
+                                              (list
+                                                (b/s-set
+                                                  (list "host")
+                                                  "x"
+                                                  (b/jobj (list (vec "am_wasm_tape_replay_reload" (b/jlambda nil nil (b/jundef)))))))
+                                              (list (dev-set-st))))))))))))))))))))))))
+
+  ;; Build dev run dev op for the browser boundary.
+  (def- dev-run-dev-op () -> any
+    (b/jfn
+      (list "c")
+      (list
+        (b/s-if (b/jeq (b/rp (list "c" "op")) "dev_new") (append (dev-dev-new) (dev-dev-new-2)))
+        (b/s-let "destructure4827" (b/r "devRig"))
+        (b/s-let "cl" (b/rp (list "destructure4827" "c")))
+        (b/s-let "socks" (b/rp (list "destructure4827" "socks")))
+        (b/s-let "timers" (b/rp (list "destructure4827" "timers")))
+        (b/s-let "applied" (b/rp (list "destructure4827" "applied")))
+        (b/s-let "calls" (b/rp (list "destructure4827" "calls")))
+        (b/s-let "errs" (b/rp (list "destructure4827" "errs")))
+        (b/s-let "host" (b/rp (list "destructure4827" "host")))
+        (b/s-let "st" (b/rp (list "destructure4827" "st")))
+        (b/s-let "outBuf" (b/rp (list "destructure4827" "outBuf")))
+        (b/s-let "rets" (b/jvec))
+        (b/s-each "a"
+          (b/jor (list (b/rp (list "c" "acts")) (b/jvec)))
+          (list (b/s-let "s" (b/rp (list "socks" (b/jnullish (b/rp (list "a" "si")) (b/jsub (b/rp (list "socks" "length")) 1))))) (dev-json)))
+        (b/s-let "stO"
+          (b/jcond
+            (b/r "cl")
+            (b/jobj
+              (list
+                (vec "rev" (b/rp (list "cl" "state" "lastAppliedRev")))
+                (vec "diag" (b/rp (list "cl" "state" "diagError")))
+                (vec "qLen" (b/jnullish (b/ropt (list "cl" "state" "queue" "length")) 0))
+                (vec "lastSeq"
+                  (b/jcond
+                    (b/jne (b/rp (list "cl" "state" "lastAppliedAmdvSeq")) (b/jundef))
+                    (b/jcat (list "" (b/sstr (b/rp (list "cl" "state" "lastAppliedAmdvSeq"))) "n"))
+                    (b/jn)))
+                (vec "hiSeq"
+                  (b/jcond
+                    (b/jne (b/rp (list "cl" "state" "highestSeenAmdvSeq")) (b/jundef))
+                    (b/jcat (list "" (b/sstr (b/rp (list "cl" "state" "highestSeenAmdvSeq"))) "n"))
+                    (b/jn)))
+                (vec "sid"
+                  (b/jcond
+                    (b/rp (list "cl" "state" "amdvSid"))
+                    (b/jinvoke (b/r "toHex") (b/jundef) (b/jlist (list (b/rp (list "cl" "state" "amdvSid")))))
+                    (b/jn)))
+                (vec "session" (b/rp (list "cl" "state" "sessionId")))
+                (vec "lastBc"
+                  (b/jcond
+                    (b/rp (list "cl" "state" "lastBc"))
+                    (b/jinvoke (b/r "Array") "from" (b/jlist (list (b/rp (list "cl" "state" "lastBc")))))
+                    (b/jn)))))
+            (b/jn))))
+      (b/jinvoke
+        (b/r "structuredClone")
+        (b/jundef)
+        (b/jlist
+          (list
+            (b/jobj
+              (list
+                (vec "rets" (b/r "rets"))
+                (vec "applied" (b/r "applied"))
+                (vec "calls" (b/r "calls"))
+                (vec "errs" (b/r "errs"))
+                (vec "timersLen" (b/rp (list "timers" "list" "length")))
+                (vec "devReplayFailedTurn" (b/rp (list "host" "devReplayFailedTurn")))
+                (vec "hostFns"
+                  (b/jinvoke
+                    (b/jinvoke (b/r "Object") "keys" (b/jlist (list (b/r "host"))))
+                    "filter"
+                    (b/jlist (list (b/jlambda (list "k") nil (b/jeq (b/jtypeof (b/rp (list "host" (b/r "k")))) "function"))))))
+                (vec "socks"
+                  (b/jinvoke
+                    (b/r "socks")
+                    "map"
+                    (b/jlist
+                      (list
+                        (b/jlambda (list "s") nil (b/jobj (list (vec "sent" (b/rp (list "s" "sent"))) (vec "closed" (b/rp (list "s" "closed"))))))))))
+                (vec "st" (b/r "stO")))))))))
+
+  ;; Drive the dev WebSocket client, reload refusals and replay.
+  (def dev-init () -> (list any)
+    (list (b/s-let "runDevOp" (dev-run-dev-op))))
+
+  ;; Build worker sw world for the browser boundary.
+  (def- worker-sw-world () -> any
+    (list
+      (b/s-let "w"
+        (b/jobj
+          (list
+            (vec "now" 1000000000000)
+            (vec "stores" (b/jconstruct (b/r "Map") (b/jvec)))
+            (vec "matchCalls" (b/jvec))
+            (vec "deletes" (b/jvec))
+            (vec "puts" (b/jvec))
+            (vec "net" (b/jconstruct (b/r "Map") (b/jvec)))
+            (vec "offline" (b/jf))
+            (vec "clients" (b/jvec))
+            (vec "updates" 0)
+            (vec "tail" (b/jinvoke (b/r "Promise") "resolve" (b/jvec)))
+            (vec "netHook" (b/jn)))))
+      (b/s-let "Cache"
+        (b/jclass
+          (b/jfn nil (list (b/s-set (list "$this") "m" (b/jconstruct (b/r "Map") (b/jvec)))) (b/jundef))
+          (b/jmap
+            (list
+              (cons "match"
+                (b/jmixed
+                  (list "k")
+                  (list
+                    (b/s-sync
+                      (list
+                        (b/s-let "r"
+                          (b/jinvoke
+                            (b/rp (list "$this" "m"))
+                            "get"
+                            (b/jlist (list (b/jcond (b/jeq (b/jtypeof (b/r "k")) "string") (b/r "k") (b/rp (list "k" "url"))))))))))
+                  (b/jcond (b/r "r") (b/jinvoke (b/r "r") "clone" (b/jvec)) (b/jundef))))
+              (cons "put"
+                (b/jmixed
+                  (list "k" "res")
+                  (list
+                    (b/s-sync
+                      (list
+                        (b/s-let "key" (b/jcond (b/jeq (b/jtypeof (b/r "k")) "string") (b/r "k") (b/rp (list "k" "url"))))
+                        (b/s-ignore (b/jinvoke (b/rp (list "w" "puts")) "push" (b/jlist (list (b/r "key")))))))
+                    (b/s-await "awaited5277" (b/jinvoke (b/r "res") "arrayBuffer" (b/jvec)))
+                    (b/s-sync
+                      (list
+                        (b/s-ignore
+                          (b/jinvoke
+                            (b/rp (list "$this" "m"))
+                            "set"
+                            (b/jlist
+                              (list
+                                (b/r "key")
+                                (b/jconstruct
+                                  (b/r "Response")
+                                  (b/jlist (list (b/r "awaited5277") (b/jobj (list (vec "headers" (b/rp (list "res" "headers")))))))))))))))
+                  (b/jundef)))))))))
+
+  ;; Build worker sw world 2 for the browser boundary.
+  (def- worker-sw-world-2 () -> any
+    (list
+      (b/s-set
+        (list "w")
+        "caches"
+        (b/jobj
+          (list
+            (vec "open"
+              (b/jmixed
+                (list "n")
+                (list
+                  (b/s-sync
+                    (list
+                      (b/s-if
+                        (b/jnot (b/jinvoke (b/rp (list "w" "stores")) "has" (b/jlist (list (b/r "n")))))
+                        (list (b/s-ignore (b/jinvoke (b/rp (list "w" "stores")) "set" (b/jlist (list (b/r "n") (b/jconstruct (b/r "Cache") (b/jvec)))))))))))
+                (b/jinvoke (b/rp (list "w" "stores")) "get" (b/jlist (list (b/r "n"))))))
+            (vec "has" (b/jmixed (list "n") nil (b/jinvoke (b/rp (list "w" "stores")) "has" (b/jlist (list (b/r "n"))))))
+            (vec "delete"
+              (b/jmixed
+                (list "n")
+                (list (b/s-sync (list (b/s-ignore (b/jinvoke (b/rp (list "w" "deletes")) "push" (b/jlist (list (b/r "n"))))))))
+                (b/jinvoke (b/rp (list "w" "stores")) "delete" (b/jlist (list (b/r "n"))))))
+            (vec "keys" (b/jmixed nil nil (b/jarray-cat (list (b/jinvoke (b/rp (list "w" "stores")) "keys" (b/jvec))))))
+            (vec "match"
+              (b/jmixed
+                (list "k" "o")
+                (list
+                  (b/s-sync
+                    (list
+                      (b/s-ignore (b/jinvoke (b/rp (list "w" "matchCalls")) "push" (b/jlist (list (b/ropt (list "o" "cacheName"))))))
+                      (b/s-if
+                        (b/jnot (b/ropt (list "o" "cacheName")))
+                        (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "global match"))))))
+                      (b/s-let "ca" (b/jinvoke (b/rp (list "w" "stores")) "get" (b/jlist (list (b/rp (list "o" "cacheName")))))))))
+                (b/jcond (b/r "ca") (b/jinvoke (b/r "ca") "match" (b/jlist (list (b/r "k")))) (b/jundef)))))))
+      (b/s-set
+        (list "w")
+        "locks"
+        (b/jobj
+          (list
+            (vec "request"
+              (b/jfn
+                (list "_name" "fn")
+                (list
+                  (b/s-let "p"
+                    (b/jinvoke
+                      (b/rp (list "w" "tail"))
+                      "then"
+                      (b/jlist (list (b/jlambda nil nil (b/jinvoke (b/r "fn") (b/jundef) (b/jvec)))))))
+                  (b/s-set (list "w") "tail" (b/jinvoke (b/r "p") "catch" (b/jlist (list (b/jlambda nil nil (b/jundef)))))))
+                (b/r "p"))))))
+      (b/s-set
+        (list "w")
+        "fetch"
+        (b/jalambda
+          (list "req")
+          (list
+            (b/s-sync
+              (list
+                (b/s-let "url" (b/jcond (b/jeq (b/jtypeof (b/r "req")) "string") (b/r "req") (b/rp (list "req" "url"))))
+                (b/s-if (b/rp (list "w" "offline")) (list (b/s-throw-val (b/jconstruct (b/r "TypeError") (b/jlist (list "offline"))))))
+                (b/s-let "body" (b/jinvoke (b/rp (list "w" "net")) "get" (b/jlist (list (b/r "url")))))))
+            (b/s-if
+              (b/rp (list "w" "netHook"))
+              (list (b/s-await "awaited5446" (b/jinvoke (b/r "w") "netHook" (b/jlist (list (b/r "url"))))) (b/s-ignore (b/r "awaited5446")))))
+          (b/jcond
+            (b/jeq (b/r "body") (b/jundef))
+            (b/jconstruct (b/r "Response") (b/jlist (list "" (b/jobj (list (vec "status" 404))))))
+            (b/jconstruct
+              (b/r "Response")
+              (b/jlist (list (b/r "body") (b/jobj (list (vec "headers" (b/jobj (list (vec "content-type" "text/plain"))))))))))))))
+
+  ;; Build worker sw world 3 for the browser boundary.
+  (def- worker-sw-world-3 () -> any
+    (list
+      (b/s-set
+        (list "w")
+        "state"
+        (b/jalambda
+          nil
+          (list
+            (b/s-sync
+              (list (b/s-let "ca" (b/jinvoke (b/rp (list "w" "stores")) "get" (b/jlist (list "alienpic-pins")))) (b/s-let "awaited5470" (b/r "ca"))))
+            (b/s-if
+              (b/r "awaited5470")
+              (list
+                (b/s-await "awaited5472" (b/jinvoke (b/r "ca") "match" (b/jlist (list (b/jadd (b/r "SCOPE") "__sw_state.json")))))
+                (b/s-mut "awaited5470" (b/r "awaited5472"))))
+            (b/s-sync (list (b/s-let "r" (b/r "awaited5470")))))
+          (b/jcond (b/r "r") (b/jinvoke (b/r "r") "json" (b/jvec)) (b/jn))))
+      (b/s-mut "swWorld" (b/r "w"))
+      (b/s-mut "swMap" (b/jmap nil))
+      (b/s-mut "swInstP" (b/jn))
+      (b/s-mut "swRel" (b/jn))
+      (b/s-mut "swDelOrder" (b/jvec))
+      (b/s-return (b/jobj (list (vec "ok" (b/jt)))))))
+
+  ;; Build worker mk w for the browser boundary.
+  (def- worker-mk-w () -> any
+    (list
+      (b/s-let "ls" (b/jmap nil))
+      (b/s-let "reg"
+        (b/jobj
+          (list
+            (vec "scope" (b/r "SCOPE"))
+            (vec "installing" (b/jn))
+            (vec "waiting" (b/jn))
+            (vec "update"
+              (b/jalambda nil (list (b/s-sync (list (b/s-set (list "w") "updates" (b/jadd (b/rp (list "w" "updates")) 1))))) (b/jundef))))))
+      (b/s-let "FakeDate" (b/jmap (list (cons "now" (b/jfn nil nil (b/rp (list "w" "now")))))))
+      (b/s-let "ctx"
+        (b/jinvoke
+          (b/r "vm")
+          "createContext"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "caches" (b/rp (list "w" "caches")))
+                  (vec "navigator" (b/jobj (list (vec "locks" (b/rp (list "w" "locks"))))))
+                  (vec "crypto" (b/rp (list "global" "crypto")))
+                  (vec "Response" (b/r "Response"))
+                  (vec "Request" (b/r "Request"))
+                  (vec "URL" (b/r "URL"))
+                  (vec "TextDecoder" (b/r "TextDecoder"))
+                  (vec "console" (b/r "console"))
+                  (vec "fetch" (b/rp (list "w" "fetch")))
+                  (vec "Date" (b/r "FakeDate"))
+                  (vec "__ALIEN_RELEASE__" (b/r "manifest"))
+                  (vec "registration" (b/r "reg"))
+                  (vec "clients"
+                    (b/jobj
+                      (list
+                        (vec "matchAll"
+                          (b/jalambda
+                            nil
+                            nil
+                            (b/jinvoke
+                              (b/rp (list "w" "clients"))
+                              "map"
+                              (b/jlist (list (b/jlambda (list "cid") nil (b/jobj (list (vec "id" (b/r "cid")))))))))))))
+                  (vec "addEventListener" (b/jlambda (list "t" "f") nil (b/jset (b/r "ls") (b/r "t") (b/r "f"))))
+                  (vec "skipWaiting" (b/jlambda nil (list (b/s-set (list "ctx") "skipped" (b/jt))) (b/jundef)))))))))
+      (b/s-set (list "ctx") "self" (b/r "ctx"))
+      (b/s-ignore (b/jinvoke (b/r "vm") "runInContext" (b/jlist (list (b/r "SW_SRC") (b/r "ctx") (b/jobj (list (vec "filename" "sw.js")))))))
+      (b/s-let "run"
+        (b/jalambda
+          (list "t" "ev")
+          (list
+            (b/s-sync
+              (list
+                (b/s-let "p" (b/jundef))
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "ls")
+                    (b/r "t")
+                    (b/jlist
+                      (list
+                        (b/jspread
+                          (list
+                            (b/r "ev")
+                            (b/jobj
+                              (list
+                                (vec "waitUntil" (b/jlambda (list "x") nil (b/jassign "p" (b/r "x"))))
+                                (vec "respondWith" (b/jlambda (list "x") nil (b/jassign "p" (b/r "x"))))))))))))
+                (b/s-let "awaited5617" (b/jundef))))
+            (b/s-if2
+              (b/r "p")
+              (list (b/s-await "awaited5619" (b/r "p")) (b/s-mut "awaited5617" (b/r "awaited5619")))
+              (list (b/s-mut "awaited5617" (b/jundef)))))
+          (b/r "awaited5617")))))
+
+  ;; Build worker mk w 2 for the browser boundary.
+  (def- worker-mk-w-2 () -> any
+    (list
+      (b/s-let "sw"
+        (b/jobj
+          (list
+            (vec "ctx" (b/r "ctx"))
+            (vec "reg" (b/r "reg"))
+            (vec "gen" (b/r "gen"))
+            (vec "install" (b/jlambda nil nil (b/jinvoke (b/r "run") (b/jundef) (b/jlist (list "install" (b/jmap nil))))))
+            (vec "activate" (b/jlambda nil nil (b/jinvoke (b/r "run") (b/jundef) (b/jlist (list "activate" (b/jmap nil))))))
+            (vec "nav"
+              (b/jlambda
+                (list "cid" "q")
+                (list (b/s-if (b/jeq (b/r "q") (b/jundef)) (list (b/s-mut "q" ""))))
+                (b/jinvoke
+                  (b/r "run")
+                  (b/jundef)
+                  (b/jlist
+                    (list
+                      "fetch"
+                      (b/jobj
+                        (list
+                          (vec "request" (b/jobj (list (vec "url" (b/jadd (b/r "SCOPE") (b/r "q"))) (vec "method" "GET") (vec "mode" "navigate"))))
+                          (vec "resultingClientId" (b/r "cid"))
+                          (vec "clientId" ""))))))))
+            (vec "get"
+              (b/jlambda
+                (list "rel" "cid")
+                nil
+                (b/jinvoke
+                  (b/r "run")
+                  (b/jundef)
+                  (b/jlist
+                    (list
+                      "fetch"
+                      (b/jobj
+                        (list
+                          (vec "request"
+                            (b/jobj
+                              (list
+                                (vec "url" (b/jadd (b/r "SCOPE") (b/jinvoke (b/r "rel") "slice" (b/jlist (list 2)))))
+                                (vec "method" "GET")
+                                (vec "mode" "cors"))))
+                          (vec "clientId" (b/r "cid")))))))))
+            (vec "msg"
+              (b/jlambda
+                (list "data" "sid")
+                nil
+                (b/jinvoke
+                  (b/r "run")
+                  (b/jundef)
+                  (b/jlist (list "message" (b/jobj (list (vec "data" (b/r "data")) (vec "source" (b/jobj (list (vec "id" (b/r "sid")))))))))))))))
+      (b/s-set (list "swMap") (b/r "id") (b/r "sw"))))
+
+  ;; Build worker rel net for the browser boundary.
+  (def- worker-rel-net () -> any
+    (list
+      (b/s-if2
+        (b/jeq (b/rp (list "a" "k")) "clr_match")
+        (list (b/s-set (list "w" "matchCalls") "length" 0))
+        (list
+          (b/s-if2
+            (b/jeq (b/rp (list "a" "k")) "clr_del")
+            (list (b/s-set (list "w" "deletes") "length" 0))
+            (list
+              (b/s-if2
+                (b/jeq (b/rp (list "a" "k")) "watch_del")
+                (list
+                  (b/s-let "del" (b/rp (list "w" "caches" "delete")))
+                  (b/s-set
+                    (list "w" "caches")
+                    "delete"
+                    (b/jalambda
+                      (list "n")
+                      (list
+                        (b/s-await "awaited6283" (b/jinvoke (b/r "w") "state" (b/jvec)))
+                        (b/s-sync
+                          (list
+                            (b/s-ignore
+                              (b/jinvoke
+                                (b/r "swDelOrder")
+                                "push"
+                                (b/jlist (list (b/jnullish (b/rp (list "awaited6283" "gen_cache" (b/rp (list "a" "gen")))) (b/jn)))))))))
+                      (b/jinvoke (b/r "del") (b/jundef) (b/jlist (list (b/r "n")))))))
+                (list
+                  (b/s-if
+                    (b/jeq (b/rp (list "a" "k")) "snap")
+                    (list
+                      (b/s-await "awaited6293" (b/jinvoke (b/r "w") "state" (b/jvec)))
+                      (b/s-let "st" (b/r "awaited6293"))
+                      (b/s-let "cacheEntries" (b/jmap nil))
+                      (b/s-each "item6299"
+                        (b/jinvoke (b/rp (list "w" "stores")) "entries" (b/jvec))
+                        (list
+                          (b/s-let "destructure6300" (b/r "item6299"))
+                          (b/s-let "k" (b/rp (list "destructure6300" 0)))
+                          (b/s-let "ca" (b/rp (list "destructure6300" 1)))
+                          (b/s-if (b/jeq (b/r "k") "alienpic-pins") (list (b/s-continue)))
+                          (b/s-let "m" (b/jmap nil))
+                          (b/s-each "item6302"
+                            (b/jinvoke (b/rp (list "ca" "m")) "entries" (b/jvec))
+                            (list
+                              (b/s-let "destructure6303" (b/r "item6302"))
+                              (b/s-let "u" (b/rp (list "destructure6303" 0)))
+                              (b/s-let "resp" (b/rp (list "destructure6303" 1)))
+                              (b/s-await "awaited6314" (b/jinvoke (b/jinvoke (b/r "resp") "clone" (b/jvec)) "text" (b/jvec)))
+                              (b/s-set (list "m") (b/jinvoke (b/r "u") "slice" (b/jlist (list (b/rp (list "SCOPE" "length"))))) (b/r "awaited6314"))))
+                          (b/s-set (list "cacheEntries") (b/r "k") (b/r "m"))))
+                      (b/s-ignore
+                        (b/jinvoke
+                          (b/r "rets")
+                          "push"
+                          (b/jlist
+                            (list
+                              (b/jobj
+                                (list
+                                  (vec "st" (b/r "st"))
+                                  (vec "stores" (b/jarray-cat (list (b/jinvoke (b/rp (list "w" "stores")) "keys" (b/jvec)))))
+                                  (vec "cacheEntries" (b/r "cacheEntries"))
+                                  (vec "updates" (b/rp (list "w" "updates")))
+                                  (vec "deletes" (b/jarray-cat (list (b/rp (list "w" "deletes")))))
+                                  (vec "puts" (b/jarray-cat (list (b/rp (list "w" "puts")))))
+                                  (vec "matchCalls" (b/jarray-cat (list (b/rp (list "w" "matchCalls")))))
+                                  (vec "skipped"
+                                    (b/jcond (b/rp (list "a" "id")) (b/jnot (b/jnot (b/rp (list "swMap" (b/rp (list "a" "id")) "ctx" "skipped")))) (b/jf)))
+                                  (vec "delOrder" (b/jarray-cat (list (b/r "swDelOrder"))))))))))))))))))))
+
+  ;; Build worker del key for the browser boundary.
+  (def- worker-del-key () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "del_key")
+      (list
+        (b/s-await "awaited6102" (b/jinvoke (b/r "w") "state" (b/jvec)))
+        (b/s-let "s" (b/r "awaited6102"))
+        (b/s-await "awaited6110" (b/jinvoke (b/rp (list "w" "caches")) "open" (b/jlist (list (b/rp (list "s" "gen_cache" (b/rp (list "a" "gen"))))))))
+        (b/s-ignore (b/jinvoke (b/rp (list "awaited6110" "m")) "delete" (b/jlist (list (b/jadd (b/r "SCOPE") (b/rp (list "a" "rel"))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "put_stage")
+          (list
+            (b/s-await "awaited6131" (b/jinvoke (b/rp (list "w" "caches")) "open" (b/jlist (list (b/rp (list "a" "name"))))))
+            (b/s-let "ca" (b/r "awaited6131"))
+            (b/s-await "awaited6141"
+              (b/jinvoke
+                (b/r "ca")
+                "put"
+                (b/jlist (list (b/jadd (b/r "SCOPE") (b/rp (list "a" "rel"))) (b/jconstruct (b/r "Response") (b/jlist (list (b/rp (list "a" "body")))))))))
+            (b/s-ignore (b/r "awaited6141")))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "a" "k")) "pin_pt")
+              (list
+                (b/s-await "awaited6156" (b/jinvoke (b/r "w") "state" (b/jvec)))
+                (b/s-let "s" (b/r "awaited6156"))
+                (b/s-set
+                  (list "s" "client_pin")
+                  (b/rp (list "a" "cid"))
+                  (b/jobj (list (vec "gen" (b/rp (list "a" "gen"))) (vec "ts" (b/rp (list "w" "now"))) (vec "mode" "passthrough"))))
+                (b/s-await "awaited6186" (b/jinvoke (b/rp (list "w" "caches")) "open" (b/jlist (list "alienpic-pins"))))
+                (b/s-await "awaited6183"
+                  (b/jinvoke
+                    (b/r "awaited6186")
+                    "put"
+                    (b/jlist
+                      (list
+                        (b/jadd (b/r "SCOPE") "__sw_state.json")
+                        (b/jconstruct (b/r "Response") (b/jlist (list (b/jinvoke (b/r "JSON") "stringify" (b/jlist (list (b/r "s")))))))))))
+                (b/s-ignore (b/r "awaited6183")))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "put_state")
+                  (list
+                    (b/s-await "awaited6208" (b/jinvoke (b/rp (list "w" "caches")) "open" (b/jlist (list "alienpic-pins"))))
+                    (b/s-await "awaited6205"
+                      (b/jinvoke
+                        (b/r "awaited6208")
+                        "put"
+                        (b/jlist
+                          (list
+                            (b/jadd (b/r "SCOPE") "__sw_state.json")
+                            (b/jconstruct (b/r "Response") (b/jlist (list (b/jinvoke (b/r "JSON") "stringify" (b/jlist (list (b/rp (list "a" "st"))))))))))))
+                    (b/s-ignore (b/r "awaited6205")))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "pause_net")
+                      (list
+                        (b/s-let "g" (b/jconstruct (b/r "Promise") (b/jlist (list (b/jlambda (list "r") nil (b/jassign "swRel" (b/r "r")))))))
+                        (b/s-let "n" 0)
+                        (b/s-set
+                          (list "w")
+                          "netHook"
+                          (b/jalambda
+                            nil
+                            (list
+                              (b/s-if
+                                (b/jeq (b/jupdate "n" 1 (b/jt)) (b/rp (list "a" "at")))
+                                (list (b/s-await "awaited6239" (b/r "g")) (b/s-ignore (b/r "awaited6239")))))
+                            (b/jundef))))
+                      (list
+                        (b/s-if2
+                          (b/jeq (b/rp (list "a" "k")) "rel_net")
+                          (list (b/s-set (list "w") "netHook" (b/jn)) (b/s-ignore (b/jinvoke (b/r "swRel") (b/jundef) (b/jvec))))
+                          (worker-rel-net)))))))))))))
+
+  ;; Build worker nav for the browser boundary.
+  (def- worker-nav () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "nav")
+      (list
+        (b/s-await "awaited5944"
+          (b/jinvoke (b/rp (list "swMap" (b/rp (list "a" "id")))) "nav" (b/jlist (list (b/rp (list "a" "cid")) (b/jor (list (b/rp (list "a" "q")) ""))))))
+        (b/s-await "awaited5941" (b/jinvoke (b/r "rtxt") (b/jundef) (b/jlist (list (b/r "awaited5944")))))
+        (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/r "awaited5941"))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "get")
+          (list
+            (b/s-await "awaited5968"
+              (b/jinvoke (b/rp (list "swMap" (b/rp (list "a" "id")))) "get" (b/jlist (list (b/rp (list "a" "rel")) (b/rp (list "a" "cid"))))))
+            (b/s-await "awaited5965" (b/jinvoke (b/r "rtxt") (b/jundef) (b/jlist (list (b/r "awaited5968")))))
+            (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/r "awaited5965"))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "a" "k")) "get2")
+              (list
+                (b/s-await "awaited5983"
+                  (b/jinvoke
+                    (b/r "Promise")
+                    "all"
+                    (b/jlist
+                      (list
+                        (b/jlist
+                          (list
+                            (b/jinvoke
+                              (b/rp (list "swMap" (b/rp (list "a" "id"))))
+                              "get"
+                              (b/jlist (list (b/rp (list "a" "rel1")) (b/rp (list "a" "cid")))))
+                            (b/jinvoke
+                              (b/rp (list "swMap" (b/rp (list "a" "id"))))
+                              "get"
+                              (b/jlist (list (b/rp (list "a" "rel2")) (b/rp (list "a" "cid")))))))))))
+                (b/s-let "destructure6017" (b/r "awaited5983"))
+                (b/s-let "r1" (b/rp (list "destructure6017" 0)))
+                (b/s-let "r2" (b/rp (list "destructure6017" 1)))
+                (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/jlist (list (b/rp (list "r1" "status")) (b/rp (list "r2" "status")))))))))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "msg")
+                  (list
+                    (b/s-await "awaited6029"
+                      (b/jinvoke (b/rp (list "swMap" (b/rp (list "a" "id")))) "msg" (b/jlist (list (b/rp (list "a" "data")) (b/rp (list "a" "cid"))))))
+                    (b/s-ignore (b/r "awaited6029")))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "offline")
+                      (list (b/s-set (list "w") "offline" (b/rp (list "a" "v"))))
+                      (list
+                        (b/s-if2
+                          (b/jeq (b/rp (list "a" "k")) "clients")
+                          (list (b/s-set (list "w") "clients" (b/rp (list "a" "v"))))
+                          (list
+                            (b/s-if2
+                              (b/jeq (b/rp (list "a" "k")) "adv")
+                              (list (b/s-set (list "w") "now" (b/jadd (b/rp (list "w" "now")) (b/rp (list "a" "ms")))))
+                              (list
+                                (b/s-if2
+                                  (b/jeq (b/rp (list "a" "k")) "net")
+                                  (list
+                                    (b/s-ignore
+                                      (b/jinvoke
+                                        (b/rp (list "w" "net"))
+                                        "set"
+                                        (b/jlist (list (b/jadd (b/r "SCOPE") (b/rp (list "a" "rel"))) (b/rp (list "a" "body")))))))
+                                  (list
+                                    (b/s-if2
+                                      (b/jeq (b/rp (list "a" "k")) "del_cache")
+                                      (list
+                                        (b/s-await "awaited6079" (b/jinvoke (b/r "w") "state" (b/jvec)))
+                                        (b/s-let "s" (b/r "awaited6079"))
+                                        (b/s-await "awaited6084"
+                                          (b/jinvoke
+                                            (b/rp (list "w" "caches"))
+                                            "delete"
+                                            (b/jlist (list (b/jor (list (b/rp (list "a" "name")) (b/rp (list "s" "gen_cache" (b/rp (list "a" "gen"))))))))))
+                                        (b/s-ignore (b/r "awaited6084")))
+                                      (list (worker-del-key))))))))))))))))))))
+
+  ;; Build worker mk for the browser boundary.
+  (def- worker-mk () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "mk")
+      (list (b/s-ignore (b/jinvoke (b/r "mkW") (b/jundef) (b/jlist (list (b/rp (list "a" "id")) (b/rp (list "a" "gen")) (b/rp (list "a" "manifest")))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "deploy")
+          (list
+            (b/s-each "item5776"
+              (b/jinvoke (b/r "Object") "entries" (b/jlist (list (b/rp (list "a" "files")))))
+              (list
+                (b/s-let "destructure5777" (b/r "item5776"))
+                (b/s-let "rel" (b/rp (list "destructure5777" 0)))
+                (b/s-let "b" (b/rp (list "destructure5777" 1)))
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/rp (list "w" "net"))
+                    "set"
+                    (b/jlist (list (b/jadd (b/r "SCOPE") (b/jinvoke (b/r "rel") "slice" (b/jlist (list 2)))) (b/r "b")))))))
+            (b/s-let "sw" (b/jinvoke (b/r "mkW") (b/jundef) (b/jlist (list (b/rp (list "a" "id")) (b/rp (list "a" "gen")) (b/rp (list "a" "manifest"))))))
+            (b/s-if (b/rp (list "a" "prev")) (list (b/s-set (list "swMap" (b/rp (list "a" "prev")) "reg") "waiting" (b/jmap nil))))
+            (b/s-set (list "sw" "reg") "installing" (b/jmap nil))
+            (b/s-await "awaited5821" (b/jinvoke (b/r "sw") "install" (b/jvec)))
+            (b/s-ignore (b/r "awaited5821"))
+            (b/s-set (list "sw" "reg") "installing" (b/jn))
+            (b/s-if (b/rp (list "a" "prev")) (list (b/s-set (list "swMap" (b/rp (list "a" "prev")) "reg") "waiting" (b/jn))))
+            (b/s-await "awaited5844" (b/jinvoke (b/r "sw") "activate" (b/jvec)))
+            (b/s-ignore (b/r "awaited5844")))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "a" "k")) "reg")
+              (list
+                (b/s-let "r" (b/rp (list "swMap" (b/rp (list "a" "id")) "reg")))
+                (b/s-if (b/jin "inst" (b/r "a")) (list (b/s-set (list "r") "installing" (b/jcond (b/rp (list "a" "inst")) (b/jmap nil) (b/jn)))))
+                (b/s-if (b/jin "wait" (b/r "a")) (list (b/s-set (list "r") "waiting" (b/jcond (b/rp (list "a" "wait")) (b/jmap nil) (b/jn))))))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "inst")
+                  (list
+                    (b/s-try-blk
+                      (list
+                        (b/s-await "awaited5876" (b/jinvoke (b/rp (list "swMap" (b/rp (list "a" "id")))) "install" (b/jvec)))
+                        (b/s-ignore (b/r "awaited5876"))
+                        (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list "ok")))))
+                      "caughtError"
+                      (list
+                        (b/s-let "e" (b/rp (list "caughtError" "raw")))
+                        (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/jadd "err:" (b/rp (list "e" "message"))))))))
+                      nil))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "inst_bg")
+                      (list
+                        (b/s-mut "swInstP"
+                          (b/jinvoke
+                            (b/jinvoke (b/rp (list "swMap" (b/rp (list "a" "id")))) "install" (b/jvec))
+                            "then"
+                            (b/jlist (list (b/jlambda nil nil "ok") (b/jlambda (list "e") nil (b/rp (list "e" "message")))))))
+                        (b/s-await "awaited5916" (b/jinvoke (b/r "tick") (b/jundef) (b/jvec)))
+                        (b/s-ignore (b/r "awaited5916"))
+                        (b/s-await "awaited5919" (b/jinvoke (b/r "tick") (b/jundef) (b/jvec)))
+                        (b/s-ignore (b/r "awaited5919")))
+                      (list
+                        (b/s-if2
+                          (b/jeq (b/rp (list "a" "k")) "inst_await")
+                          (list
+                            (b/s-await "awaited5926" (b/r "swInstP"))
+                            (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/r "awaited5926"))))))
+                          (list
+                            (b/s-if2
+                              (b/jeq (b/rp (list "a" "k")) "act")
+                              (list
+                                (b/s-await "awaited5928" (b/jinvoke (b/rp (list "swMap" (b/rp (list "a" "id")))) "activate" (b/jvec)))
+                                (b/s-ignore (b/r "awaited5928")))
+                              (list (worker-nav))))))))))))))))
+
+  ;; Drive service worker cache, lock, network and lifecycle fixtures.
+  (def worker-init () -> (list any)
+    (list
+      (b/s-let "runSwOp"
+        (b/jmixed
+          (list "c")
+          (list
+            (b/s-sync
+              (list
+                (b/s-let "SCOPE" "https://ex.test/alienpic/")
+                (b/s-if (b/jeq (b/rp (list "c" "op")) "sw_world") (append (worker-sw-world) (worker-sw-world-2) (worker-sw-world-3)))
+                (b/s-let "w" (b/r "swWorld"))
+                (b/s-let "mkW" (b/jlambda (list "id" "gen" "manifest") (append (worker-mk-w) (worker-mk-w-2)) (b/r "sw")))
+                (b/s-let "rtxt"
+                  (b/jalambda
+                    (list "r")
+                    (list
+                      (b/s-let "awaited5734" (b/jundef))
+                      (b/s-if2
+                        (b/r "r")
+                        (list
+                          (b/s-await "awaited5740" (b/jinvoke (b/r "r") "text" (b/jvec)))
+                          (b/s-mut "awaited5734" (b/jlist (list (b/rp (list "r" "status")) (b/r "awaited5740")))))
+                        (list (b/s-mut "awaited5734" (b/jlist (list 0 ""))))))
+                    (b/r "awaited5734")))
+                (b/s-let "rets" (b/jvec))))
+            (b/s-each "a"
+              (b/jor (list (b/rp (list "c" "acts")) (b/jvec)))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "pub")
+                  (list
+                    (b/s-each "item5749"
+                      (b/jinvoke (b/r "Object") "entries" (b/jlist (list (b/rp (list "a" "files")))))
+                      (list
+                        (b/s-let "destructure5750" (b/r "item5749"))
+                        (b/s-let "rel" (b/rp (list "destructure5750" 0)))
+                        (b/s-let "b" (b/rp (list "destructure5750" 1)))
+                        (b/s-ignore
+                          (b/jinvoke
+                            (b/rp (list "w" "net"))
+                            "set"
+                            (b/jlist (list (b/jadd (b/r "SCOPE") (b/jinvoke (b/r "rel") "slice" (b/jlist (list 2)))) (b/r "b"))))))))
+                  (list (worker-mk))))))
+          (b/jobj (list (vec "rets" (b/r "rets")))))))))

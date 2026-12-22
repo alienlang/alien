@@ -5,13 +5,15 @@
           r rp ropt b64 hex u8 i16 ab utf8 hexof b64of utf8of jstr jcanon jfill jparse
           bi num sstr sbool jnan jinf jundef jsym jnow sha256-of gz9-of gz6-of
           rep jcat jadd jsub jmul jdiv jpow jeq jne jlt jle jgt jge jand jor jnot jcond
-          jtypeof jin jinstof jisnull jisfrz jlen jkeys jentries jpf jpi jrep1 jrepAll jsplit juniq jmod jbitor jbitand jbitxor jshl jushr jfloor jisfin jtohex jbufeq jfindidx jfroment jspread jslice jinc jsw
+          jtypeof jin jinstof jisnull jisfrz jlen jkeys jentries jpf jpi jrep1 jrepAll jsplit juniq jmod jbitor jbitand jbitxor jshl jshr jushr jfloor jisfin jtohex jbufeq jfindidx jfroment jspread jslice jinc jsw
           jmap-arr jfilter jfind jsome jobj jbind jpush-fn jinc-fn jthrow-fn jfn jafn jraw
+          jlambda jalambda jmixed jclass jinvoke jconstruct jnullish jarray-cat jupdate jprop-inc jassign jset
           s-imp s-impq s-read s-write s-let s-mut s-set s-def-prop s-del s-push s-inc
-          s-new s-try-new s-call s-call0 s-start s-try s-await s-try-await s-all
+          s-new s-try-new s-call s-call0 s-apply s-start s-try s-try-apply s-await s-try-await s-all
           s-defer s-resolve s-reject s-sleep s-flush s-xor
           s-wasm-val s-wasm-mod s-wasm-inst s-wasm-mem s-mk s-throw s-throw-val
           s-if s-if2 s-each s-for s-while s-try-blk s-out s-out-merge s-outs
+          s-ignore s-return s-sync s-break s-continue s-wait-predicate browser-predicate-helper
           steps-concat run-ops run-seq run-steps
           uleb-bytes wasm-str-bytes wasm-sec-bytes make-hostile-wasm-hex)
 
@@ -106,6 +108,7 @@
   (def jbitand ((a any) (b any)) -> (map str any) (j1 "$bitand" (vec a b)))
   (def jbitxor ((a any) (b any)) -> (map str any) (j1 "$bitxor" (vec a b)))
   (def jshl ((a any) (b any)) -> (map str any) (j1 "$shl" (vec a b)))
+  (def jshr ((a any) (b any)) -> (map str any) (j1 "$shr" (vec a b)))
   (def jushr ((a any) (b any)) -> (map str any) (j1 "$ushr" (vec a b)))
   (def jfloor ((a any)) -> (map str any) (j1 "$floor" a))
   (def jisfin ((a any)) -> (map str any) (j1 "$isFin" a))
@@ -132,6 +135,27 @@
     (j1 "$afn" (vec (h/slist-to-vec args (vec)) (jlist body) ret)))
   (def jraw ((v any)) -> (map str any) (j1 "$raw" v))
 
+  ;; Browser callbacks with lexical this, including async event listeners.
+  (def jlambda ((args (list str)) (body (list any)) (ret any)) -> (map str any)
+    (j1 "$fn" (vec (jlist args) (jlist body) ret (jt))))
+  (def jalambda ((args (list str)) (body (list any)) (ret any)) -> (map str any)
+    (j1 "$afn" (vec (jlist args) (jlist body) ret (jt) (jt))))
+  (def jmixed ((args (list str)) (body (list any)) (ret any)) -> (map str any)
+    (j1 "$afn" (vec (jlist args) (jlist body) ret (jf) (jt))))
+
+  ;; Bind mock prototype methods and invoke browser APIs without extra microtask turns.
+  (def jclass ((ctor any) (methods any)) -> (map str any) (j1 "$class" (vec ctor methods)))
+  (def jinvoke ((target any) (key any) (args any)) -> (map str any) (j1 "$invoke" (vec target key args)))
+  (def jconstruct ((ctor any) (args any)) -> (map str any) (j1 "$new" (vec ctor args)))
+
+  ;; Preserve nullish fallbacks, argument spreads and JS mutation result values.
+  (def jnullish ((a any) (b any)) -> (map str any) (j1 "$nullish" (vec a b)))
+  (def jarray-cat ((xs (list any))) -> (map str any) (j1 "$arrayCat" (jlist xs)))
+  (def jupdate ((name str) (delta i64) (prefix any)) -> (map str any) (j1 "$update" (vec name delta prefix)))
+  (def jprop-inc ((o any) (key any) (delta i64)) -> (map str any) (j1 "$propInc" (vec o key delta)))
+  (def jassign ((name str) (v any)) -> (map str any) (j1 "$assign" (vec name v)))
+  (def jset ((o any) (key any) (v any)) -> (map str any) (j1 "$set" (vec o key v)))
+
   ;; Step constructors.
   (def s-imp ((as str) (path-expr any)) -> (vec any) (vec "imp" as path-expr))
   (def s-impq ((as str) (path-expr any) (q any)) -> (vec any) (vec "imp" as path-expr q))
@@ -148,8 +172,14 @@
   (def s-try-new ((as str) (ctor any) (args (list any))) -> (vec any) (vec "try_new" as (ref-v ctor) (jlist args)))
   (def s-call ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "call" as (ref-v fn-ref) (jlist args)))
   (def s-call0 ((fn-ref any) (args (list any))) -> (vec any) (vec "call" "" (ref-v fn-ref) (jlist args)))
+  (def s-apply ((as str) (fn-ref any) (args-expr any)) -> (vec any) (vec "call" as (ref-v fn-ref) args-expr))
+  ;; Pass a source expression with a JSON argument; it runs only in the browser page.
+  (def s-wait-predicate ((page str) (predicate str) (arg any) (timeout i64)) -> (vec any)
+    (s-call0 "waitBrowserPredicate"
+      (list (r page) (jcat (list "(" predicate ")(" (jstr arg) ")")) timeout)))
   (def s-start ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "start" as (ref-v fn-ref) (jlist args)))
   (def s-try ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "try" as (ref-v fn-ref) (jlist args)))
+  (def s-try-apply ((as str) (fn-ref any) (args-expr any)) -> (vec any) (vec "try" as (ref-v fn-ref) args-expr))
   (def s-await ((as str) (expr any)) -> (vec any) (vec "await" as expr))
   (def s-try-await ((as str) (expr any)) -> (vec any) (vec "try_await" as expr))
   (def s-all ((as str) (exprs (list any))) -> (vec any) (vec "all" as (jlist exprs)))
@@ -172,9 +202,26 @@
   (def s-each ((vn str) (list-expr any) (body (list any))) -> (vec any) (vec "each" vn list-expr (jlist body)))
   (def s-for ((vn str) (a any) (b any) (body (list any))) -> (vec any) (vec "for" vn a b (jlist body)))
   (def s-while ((cond-expr any) (body (list any))) -> (vec any) (vec "while" cond-expr (jlist body)))
+  ;; Keep synchronous fixture steps synchronous even inside async browser callbacks.
+  (def s-ignore ((expr any)) -> (vec any) (vec "ignore" expr))
+  (def s-return ((expr any)) -> (vec any) (vec "return" expr))
+  (def s-sync ((body (list any))) -> (vec any) (vec "sync" (jlist body)))
+  (def s-break () -> (vec any) (vec "break"))
+  (def s-continue () -> (vec any) (vec "continue"))
   (def s-try-blk ((body (list any)) (cvar str) (catch-s (list any)) (fin-s (list any))) -> (vec any)
     (vec "try_block" (jlist body) cvar (jlist catch-s) (jlist fin-s)))
   (def s-out ((key any) (val-expr any)) -> (vec any) (vec "out" key val-expr))
+
+  ;; Poll through Playwright's evaluate method: waitForFunction uses a nested page eval that strict CSP can block.
+  (def browser-predicate-helper () -> (vec any)
+    (s-let "waitBrowserPredicate" (jafn (list "page" "predicate" "timeout")
+      (list (s-let "deadline" (jadd (jinvoke (r "performance") "now" (jvec)) (r "timeout")))
+            (s-while (jlt (jinvoke (r "performance") "now" (jvec)) (r "deadline"))
+              (list (s-call "ready" (list "page" "evaluate") (list (r "predicate")))
+                    (s-if (r "ready") (list (s-return (jt))))
+                    (s-sleep 16)))
+            (s-throw (jcat (list "Browser predicate timed out: " (r "predicate"))) ""))
+      (jundef))))
   (def s-out-merge ((obj-expr any)) -> (vec any) (vec "out_merge" obj-expr))
   (def s-outs ((ps (list any))) -> (vec any) (vec "out_merge" (jmap ps)))
 

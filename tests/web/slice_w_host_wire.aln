@@ -14,6 +14,11 @@
   (import sh :as sh)
   (import str :as s)
   (import web_test_helpers :as h)
+  (import web_bridge :as b)
+  (import slice_w_host_ops_a :as oa)
+  (import slice_w_host_ops_b :as ob)
+  (import slice_w_host_ops_c :as oc)
+  (import slice_w_host_ops_d :as od)
 
   ;; Raise descriptive failure when cond-ok is false.
   (def chk ((cond-ok bool) (msg str)) -> bool (h/chk cond-ok msg))
@@ -44,9 +49,19 @@
   (def hex-to-bytes ((h str)) -> str (hex-to-bytes-loop h 0 (len h) (strbuf-new (fx/ (len h) 2))))
   ;; Single-quote a string safely for POSIX /bin/sh.
   (def sh-quote ((s str)) -> str (cat "'" (s/replace-all s "'" "'\\''") "'"))
-  ;; Invoke tests/web/slice_w_host_shim.mjs with JSON command list and return decoded result vector.
+  ;; Run a command batch on the shared browser boundary and require one result per command.
   (def run-shim ((node-bin str) (cmds (list str))) -> (vec any) !exec
-    (h/run-json-shim (list node-bin "tests/web/slice_w_host_shim.mjs") (cat "[" (string-join cmds ",") "]") "slice_w_host_shim"))
+    (let* ((decoded (j/decode (cat "[" (string-join cmds ",") "]")))
+           (_ (chk (eq (car decoded) 'ok) "Slice W host commands are valid JSON"))
+           (steps (append (oa/protocol-init) (oa/fixture-init) (ob/host-init) (ob/modal-init)
+                          (oc/dev-init) (oc/worker-init) (od/command-init)
+                          (list (b/s-each "cmd" (b/jraw (cdr decoded))
+                                  (list (b/s-call0 "runCommand" (list (b/r "cmd")))))
+                                (b/s-out "results" (b/r "result")))))
+           (out (b/run-steps (list node-bin) "." steps "Slice W host"))
+           (results (j/jget-vec out "results" (vec))))
+      (chk-eq-i (len results) (len cmds) "Slice W host command results")
+      results))
 
   ;; Encode OP_CREATE(id, kind).
   (def op-create ((id i64) (kind i64)) -> str (cat (bytes-byte 1) (le32 id) (bytes-byte kind)))
@@ -245,7 +260,9 @@
            (all (append js-all (list "index.html" "manifest.webmanifest")))
            (hyg-paths (append (prefix-dir web all nil)
                               (prefix-dir (sh/path-join root "tests/web")
-                                (list "am_web_ref.mjs" "slice_w_host_shim.mjs" "web_test_helpers.aln"
+                                (list "slice_w_host_shim.mjs" "web_test_helpers.aln"
+                                      "slice_w_host_ops_a.aln" "slice_w_host_ops_b.aln"
+                                      "slice_w_host_ops_c.aln" "slice_w_host_ops_d.aln"
                                       "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_test.aln") nil)))
            (sz-paths (append (prefix-dir web core nil) (prefix-dir web shell-fs nil)))
            (sz-r (at (run-shim node-bin (list (cat "{\"op\":\"gz_sizes\",\"paths\":" (j/encode (h/slist-to-vec sz-paths (vec))) "}"))) 0))
