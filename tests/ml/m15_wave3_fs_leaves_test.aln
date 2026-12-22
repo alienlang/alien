@@ -599,6 +599,199 @@
                              " nskips=" (str nskips) "): " out))
              nil))))
 
+;; Minimal C11 probe exercising mock_libcublas.so + mock_libcublas_fs.o across immediate aliasing,
+;; CUDA Graph capture snapshots, INT64_MAX/MIN unused strides, non-contracted IEEE-754 rounding,
+;; NaN short-circuits, negative strides, F16/BF16 GemmEx, and 4-row blocking tails (run natively and under Memcheck).
+(def- mock-cublas-probe-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <dlfcn.h>"
+      "#include <limits.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#if defined(__linux__)"
+      "#include <sys/mman.h>"
+      "#endif"
+      "typedef void *H; typedef void *S; typedef void *G; typedef int CUr;"
+      "typedef int (*cr_t)(H *); typedef int (*ds_t)(H); typedef int (*ss_t)(H, S);"
+      "typedef int (*sg_t)(H, int, int, int, int, int, const float *, const float *, int, const float *, int, const float *, float *, int);"
+      "typedef int (*dg_t)(H, int, int, int, int, int, const double *, const double *, int, const double *, int, const double *, double *, int);"
+      "typedef int (*sgsb_t)(H, int, int, int, int, int, const float *, const float *, int, long long, const float *, int, long long, const float *, float *, int, long long, int);"
+      "typedef int (*dgsb_t)(H, int, int, int, int, int, const double *, const double *, int, long long, const double *, int, long long, const double *, double *, int, long long, int);"
+      "typedef int (*gex_t)(H, int, int, int, int, int, const void *, const void *, int, int, const void *, int, int, const void *, void *, int, int, int, int);"
+      "typedef int (*gexsb_t)(H, int, int, int, int, int, const void *, const void *, int, int, long long, const void *, int, int, long long, const void *, void *, int, int, long long, int, int, int);"
+      "int main(int argc, char **argv) {"
+      "  if (argc < 3) return 1;"
+      "  void *cu = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);"
+      "  void *bl = dlopen(argv[2], RTLD_NOW);"
+      "  if (!cu || !bl) return 2;"
+      "  H h = NULL; cr_t cr = dlsym(bl, \"cublasCreate_v2\"); ds_t ds = dlsym(bl, \"cublasDestroy_v2\");"
+      "  ss_t set_s = dlsym(bl, \"cublasSetStream_v2\"); sg_t sg = dlsym(bl, \"cublasSgemm_v2\");"
+      "  dg_t dg = dlsym(bl, \"cublasDgemm_v2\"); sgsb_t sgsb = dlsym(bl, \"cublasSgemmStridedBatched\");"
+      "  dgsb_t dgsb = dlsym(bl, \"cublasDgemmStridedBatched\"); gex_t gex = dlsym(bl, \"cublasGemmEx\");"
+      "  gexsb_t gexsb = dlsym(bl, \"cublasGemmStridedBatchedEx\");"
+      "  if (!cr || !ds || !set_s || !sg || !dg || !sgsb || !dgsb || !gex || !gexsb || cr(&h) != 0) return 3;"
+      "  /* 1. Default-stream immediate batched aliasing: alpha points to C[0] -> [12, 144] */"
+      "  { float *A = malloc(8), *B = malloc(8), *C = malloc(8); float be = 0.0f;"
+      "    A[0]=2.f; A[1]=3.f; B[0]=3.f; B[1]=4.f; C[0]=2.f; C[1]=5.f;"
+      "    if (sgsb(h,0,0,1,1,1,&C[0],A,1,1,B,1,1,&be,C,1,1,2)!=0 || C[0]!=12.f || C[1]!=144.f) return 10;"
+      "    free(A); free(B); free(C); }"
+      "  /* 2. INT64_MAX/MIN unused strides + wide >= 2^52 mapped stride on LA57 hosts */"
+      "  { float *A = calloc(4,4), *B = calloc(4,4), *C = calloc(8,4); float a1=1.f, a0=0.f, be=2.f;"
+      "    for (int i=0;i<8;i++) C[i]=(float)(i+1);"
+      "    if (sgsb(h,0,0,2,2,0,&a1,A,2,LLONG_MAX,B,2,LLONG_MIN,&be,C,2,4,2)!=0) return 11;"
+      "    for (int i=0;i<8;i++) if (C[i]!=2.f*(float)(i+1)) return 12;"
+      "    if (sgsb(h,0,0,2,2,2,&a0,A,2,LLONG_MAX,B,2,LLONG_MIN,&be,C,2,4,2)!=0) return 13;"
+      "    for (int i=0;i<8;i++) if (C[i]!=4.f*(float)(i+1)) return 14;"
+      "    free(A); free(B); free(C);"
+      "#if defined(__linux__) && defined(MAP_FIXED_NOREPLACE)"
+      "    uintptr_t a0p = (uintptr_t)1 << 50, sp = (uintptr_t)1 << 54;"
+      "    float *p0 = mmap((void *)a0p, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0);"
+      "    float *p1 = (p0 == (float *)a0p) ? mmap((void *)(a0p + sp), 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0) : MAP_FAILED;"
+      "    if (p0 == (float *)a0p && p1 == (float *)(a0p + sp)) {"
+      "      p0[0]=3.f; p1[0]=5.f;"
+      "      if (sgsb(h,0,0,1,1,0,&a1,NULL,1,0,NULL,1,0,&be,p0,1,(long long)(sp/4),2)!=0 || p0[0]!=6.f || p1[0]!=10.f) return 23;"
+      "    } else { printf(\"[SKIP] la57_wide_stride: host VA layout refused 2^50+2^54 mmap\\n\"); }"
+      "    if (p1 != MAP_FAILED) { munmap(p1, 4096); }"
+      "    if (p0 != MAP_FAILED) { munmap(p0, 4096); }"
+      "#else"
+      "    printf(\"[SKIP] la57_wide_stride: MAP_FIXED_NOREPLACE unavailable\\n\");"
+      "#endif"
+      "  }"
+      "  /* 3. FMA-detecting non-contracted IEEE-754 rounding pin (k=0:-1, k=1:(1+eps)*(1-eps)) + NaN short-circuit */"
+      "  { double *A = malloc(16), *B = malloc(16), *C = malloc(8); double al=1.0, be=0.0;"
+      "    A[0]=-1.0; A[1]=1.0+ldexp(1.0,-27); B[0]=1.0; B[1]=1.0-ldexp(1.0,-27); *C=NAN;"
+      "    if (dg(h,1,0,1,1,2,&al,A,2,B,2,&be,C,1)!=0 || *C!=0.0) return 15;"
+      "    A[0]=NAN; al=0.0; *C=7.0;"
+      "    if (dg(h,0,0,1,1,1,&al,A,1,B,1,&be,C,1)!=0 || *C!=0.0) return 16;"
+      "    free(A); free(B); free(C); }"
+      "  { float *A = malloc(8), *B = malloc(8), *C = malloc(4); float al=1.f, be=0.f;"
+      "    A[0]=-1.f; A[1]=1.f+ldexpf(1.f,-13); B[0]=1.f; B[1]=1.f-ldexpf(1.f,-13); *C=NAN;"
+      "    if (sg(h,1,0,1,1,2,&al,A,2,B,2,&be,C,1)!=0 || *C!=0.f) return 24;"
+      "    free(A); free(B); free(C); }"
+      "  /* 4. 4-row blocking + tails (m=1..9) F32 & F64 + negative strides + F16/BF16 GemmEx */"
+      "  for (int m=1; m<=9; m++) {"
+      "    int n=5, k=7; float *Af=malloc((size_t)m*k*4), *Bf=malloc((size_t)k*n*4), *Cf=calloc((size_t)m*n,4);"
+      "    double *Ad=malloc((size_t)m*k*8), *Bd=malloc((size_t)k*n*8), *Cd=calloc((size_t)m*n,8);"
+      "    float alf=1.5f, bef=0.5f; double ald=1.5, bed=0.5;"
+      "    for (int i=0;i<m*k;i++) { Af[i]=(float)((i%7)-3)*0.5f; Ad[i]=(double)Af[i]; }"
+      "    for (int i=0;i<k*n;i++) { Bf[i]=(float)((i%5)-2)*0.25f; Bd[i]=(double)Bf[i]; }"
+      "    for (int i=0;i<m*n;i++) { Cf[i]=1.0f; Cd[i]=1.0; }"
+      "    if (sg(h,0,0,m,n,k,&alf,Af,m,Bf,k,&bef,Cf,m)!=0 || dg(h,0,0,m,n,k,&ald,Ad,m,Bd,k,&bed,Cd,m)!=0) return 17;"
+      "    for (int j=0;j<n;j++) for (int i=0;i<m;i++) {"
+      "      float sf=0.f; double sd=0.0; for (int p=0;p<k;p++) { sf += Af[i+p*m]*Bf[p+j*k]; sd += Ad[i+p*m]*Bd[p+j*k]; }"
+      "      if (Cf[i+j*m] != alf*sf + bef*1.0f || Cd[i+j*m] != ald*sd + bed*1.0) return 18;"
+      "    }"
+      "    free(Af); free(Bf); free(Cf); free(Ad); free(Bd); free(Cd);"
+      "  }"
+      "  { double *A=malloc(16), *B=malloc(16), *C=malloc(16); double al=1.0, be=0.0;"
+      "    A[0]=3.0; A[1]=2.0; B[0]=5.0; B[1]=4.0; C[0]=0.0; C[1]=0.0;"
+      "    if (dgsb(h,0,0,1,1,1,&al,A+1,1,-1,B+1,1,-1,&be,C+1,1,-1,2)!=0 || C[1]!=8.0 || C[0]!=15.0) return 25;"
+      "    free(A); free(B); free(C); }"
+      "  /* 4b. Overlapping B == C parity (must preserve 1-row scalar order: [10, 19, 36, 69]) */"
+      "  { float *Af=malloc(64), *Cf=malloc(16); double *Ad=malloc(128), *Cd=malloc(32); float af=1.f, bf=0.f; double ad=1.0, bd=0.0;"
+      "    for (int i=0;i<16;i++) { Af[i]=1.f; Ad[i]=1.0; }"
+      "    for (int i=0;i<4;i++) { Cf[i]=(float)(i+1); Cd[i]=(double)(i+1); }"
+      "    if (sg(h,0,0,4,1,4,&af,Af,4,Cf,4,&bf,Cf,4)!=0 || Cf[0]!=10.f || Cf[1]!=19.f || Cf[2]!=36.f || Cf[3]!=69.f) return 27;"
+      "    if (dg(h,0,0,4,1,4,&ad,Ad,4,Cd,4,&bd,Cd,4)!=0 || Cd[0]!=10.0 || Cd[1]!=19.0 || Cd[2]!=36.0 || Cd[3]!=69.0) return 28;"
+      "    free(Af); free(Cf); free(Ad); free(Cd); }"
+      "  { uint16_t *A=malloc(8), *B=malloc(8); float *C=calloc(4,4); float al=1.f, be=0.f;"
+      "    for (int i=0;i<4;i++) { A[i]=0x3c00u; B[i]=0x3c00u; }"
+      "    if (gex(h,0,0,2,2,2,&al,A,2,2,B,2,2,&be,C,0,2,68,0)!=0 || C[0]!=2.f || C[3]!=2.f) return 19;"
+      "    for (int i=0;i<4;i++) { A[i]=0x3f80u; B[i]=0x4000u; }"
+      "    if (gex(h,0,0,2,2,2,&al,A,14,2,B,14,2,&be,C,0,2,68,0)!=0 || C[0]!=4.f || C[3]!=4.f) return 20;"
+      "    free(A); free(B); free(C); }"
+      "  /* 5. Hooked mock stream (explicit non-capturing + CUDA Graph capture) snapshots alpha/beta */"
+      "  { CUr (*init)(unsigned)=dlsym(cu,\"cuInit\"); CUr (*sc)(S*,unsigned)=dlsym(cu,\"cuStreamCreate\");"
+      "    CUr (*bc)(S,int)=dlsym(cu,\"cuStreamBeginCapture_v2\"); CUr (*ec)(S,G*)=dlsym(cu,\"cuStreamEndCapture\");"
+      "    CUr (*gi)(G*,G,unsigned long long)=dlsym(cu,\"cuGraphInstantiateWithFlags\");"
+      "    CUr (*ged)(G)=dlsym(cu,\"cuGraphExecDestroy\"); CUr (*gd)(G)=dlsym(cu,\"cuGraphDestroy\");"
+      "    CUr (*gl)(G,S)=dlsym(cu,\"cuGraphLaunch\"); CUr (*ss)(S)=dlsym(cu,\"cuStreamSynchronize\");"
+      "    CUr (*sd)(S)=dlsym(cu,\"cuStreamDestroy_v2\");"
+      "    S st=NULL; G g=NULL, ge=NULL; init(0); sc(&st,0); set_s(h,st);"
+      "    float *A=malloc(8), *B=malloc(8), *C=malloc(8); float al=2.f, be=0.f;"
+      "    A[0]=2.f; A[1]=3.f; B[0]=3.f; B[1]=4.f; C[0]=2.f; C[1]=5.f;"
+      "    if (gexsb(h,0,0,1,1,1,&C[0],A,0,1,1,B,0,1,1,&be,C,0,1,1,2,68,0)!=0 || C[0]!=12.f || C[1]!=24.f) return 26;"
+      "    C[0]=0.f; if (bc(st,0)!=0 || sg(h,0,0,1,1,1,&al,A,1,B,1,&be,C,1)!=0 || ec(st,&g)!=0 || gi(&ge,g,0)!=0) return 21;"
+      "    al=99.f; if (gl(ge,st)!=0 || ss(st)!=0 || C[0]!=12.f) return 22;"
+      "    set_s(h,NULL); if (ged) ged(ge); if (gd) gd(g); if (sd) sd(st); free(A); free(B); free(C); }"
+      "  ds(h); dlclose(bl); dlclose(cu); return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Prints any [SKIP] diagnostic lines from a list of child stdout lines.
+(def- relay-probe-skips-loop! ((lines (list str))) -> i64 !io
+  (if (null lines)
+    0
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "[SKIP]") (print ln) nil)
+      (relay-probe-skips-loop! (cdr lines)))))
+
+;; Relays any [SKIP] diagnostic lines emitted by a child C probe so parent logs never hide skips.
+(def- relay-probe-skips! ((out str)) -> i64 !io
+  (relay-probe-skips-loop! (s/split-lines out)))
+
+;; Builds mock_libcublas.so + mock_libcublas_fs.o, checks build_rt_lib_leaves.aln CLI fail-closed
+;; flags, and runs the mock cuBLAS parity/edge-case probe natively and under Valgrind Memcheck.
+(def- run-mock-cublas-fs-probe! ((ar str) (al str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cb-dir (sh/path-join tmp "mock_cublas_probe"))
+         (_m (sh/mkdir-p cb-dir))
+         (e1 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" cb-dir "--with-hsoc" "--leaf" "mock_libcublas_fs") ""))
+         (e2 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" cb-dir "--leaf" "mock_libcublas_fs" "--leaf" "mock_libnccl_fs") ""))
+         (e3 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" cb-dir "--leaf" "mock_libcuda_fs") "")))
+    (if (not (and (fx= (at e1 0) 2) (fx= (at e2 0) 2) (fx= (at e3 0) 2)))
+      (progn (print-err "[FAIL] build_rt_lib_leaves.aln CLI mutual-exclusion/duplicate/allowlist fail-closed check") nil)
+      (let* ((bl (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--alien" al "--out-dir" cb-dir "--leaf" "mock_libcublas_fs") ""))
+             (cu-so (sh/path-join cb-dir "libmock_cuda.so"))
+             (cb-so (sh/path-join cb-dir "libmock_cublas.so"))
+             (cb-o (sh/path-join cb-dir "mock_libcublas_fs.o"))
+             (src (sh/path-join cb-dir "mock_cublas_probe.c"))
+             (exe (sh/path-join cb-dir "mock_cublas_probe"))
+             (_w (write-file src (mock-cublas-probe-src)))
+             (rc1 (if (fx= (at bl 0) 0)
+                    (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                       "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" cu-so "-ldl" "-lm") "")
+                    bl))
+             (rc2 (if (fx= (at rc1 0) 0)
+                    (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                       "ext/ml/mock_libcublas.c" cb-o "-o" cb-so "-lm") "")
+                    rc1))
+             (rc3 (if (fx= (at rc2 0) 0)
+                    (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                       src "-o" exe "-ldl" "-lm") "")
+                    rc2))
+             (rn (if (fx= (at rc3 0) 0) (sh/exec-cmd (list exe cu-so cb-so) "") rc3)))
+        (if (not (fx= (at rn 0) 0))
+          (progn (print-err (cat "[FAIL] mock_libcublas_fs native probe (rc=" (str (at rn 0)) "): " (at rn 2))) nil)
+          (progn
+            (relay-probe-skips! (at rn 1))
+            (let ((vg (sh/which "valgrind")))
+              (if (null vg)
+                (progn
+                  (print "[PASS] mock_libcublas_fs parity/aliasing/INT64_MAX/rounding/graph probe")
+                  (print "[SKIP] mock_libcublas_fs Valgrind Memcheck: valgrind not found")
+                  t)
+                (let ((rv (sh/exec-cmd (list (str vg) "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
+                                             exe cu-so cb-so) "")))
+                  (if (fx= (at rv 0) 0)
+                    (progn
+                      (relay-probe-skips! (at rv 1))
+                      (print "[PASS] mock_libcublas_fs parity/aliasing/INT64_MAX/rounding/graph probe + Valgrind Memcheck (0 errors)")
+                      t)
+                    (progn
+                      (print-err (cat "[FAIL] mock_libcublas_fs Valgrind Memcheck (rc=" (str (at rv 0)) "): " (at rv 2)))
+                      nil)))))))))))
+
 ;; Entrypoint: builds freestanding leaf objects, runs Pure-Alien boundary checks & host probes.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((al (find-tool "alien"))
@@ -639,6 +832,7 @@
               (if (and (run-vk-nospv-probe! (str cc) tmp)
                        (run-vk-chk-probe! (str cc) tmp vk-o)
                        (run-fsm-host-probe! tmp fsm-o)
-                       (run-m13-skip-tally-probe! ar))
+                       (run-m13-skip-tally-probe! ar)
+                       (run-mock-cublas-fs-probe! ar al (str cc) tmp))
                 (progn (print "M15_WAVE3_FS_LEAVES_PASSED") 0)
                 1))))))))

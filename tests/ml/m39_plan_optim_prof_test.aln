@@ -178,17 +178,21 @@
     (ok! (cat tag " ping-alive") (rt/rt-ping sess))
     t))
 
-;; Compiles ext/ml/mock_libcuda.c and ext/ml/mock_libcublas.c plus a C launcher under tmpdir.
+;; Compiles ext/ml/mock_libcuda.c and ext/ml/mock_libcublas.c (+ mock_libcublas_fs.o) plus a C launcher under tmpdir.
 (def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc-opt (sh/which "cc"))
          (cc (if (stringp cc-opt) cc-opt "cc"))
          (cu-so (sh/path-join tmpdir "mock_libcuda.so"))
          (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
+         (bl-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
          (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
                                 "-o" cu-so "ext/ml/mock_libcuda.c") ""))
          (_c1 (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
+         (r2a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
+         (_c2a (assert-true (cat "build mock_libcublas_fs.o: " (at r2a 2)) (fx= (at r2a 0) 0)))
          (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                "-o" bl-so "ext/ml/mock_libcublas.c") ""))
+                                "-o" bl-so "ext/ml/mock_libcublas.c" bl-o "-lm") ""))
          (_c2 (assert-true (cat "build mock_libcublas.so: " (at r2 2)) (fx= (at r2 0) 0)))
          (c-path (sh/path-join tmpdir "m39_mock_launcher.c"))
          (bin-path (sh/path-join tmpdir "m39_mock_launcher"))
@@ -1932,28 +1936,26 @@
       (gate7-mock-ckpt-many-poison! tmpdir bin cu-log sy-flag lk-flag)
       (error (str (at r3 1))))))
 
-;; Runs optional Mock-CUDA gates; skips gracefully if cc/assembler/linker cannot build the mock shim.
+;; Runs optional Mock-CUDA gates; skips only when cc is absent, failing closed on mock build errors.
 (def- run-optional-mock-cuda! ((tmpdir str) (rt-bin str) (cpu-sess rt/RtSession)) -> bool (!io !fs !fs-ro !exec !net !try)
   (if (not (stringp (sh/which "cc")))
     (progn (print "[SKIP] Mock-CUDA gates: cc not found\n") t)
-    (let ((built (xa-try (lambda () -> str (build-mock-cuda-launcher! tmpdir rt-bin)))))
-      (if (not (and (vecp built) (eq (at built 0) 'ok)))
-        (progn (print (cat "[SKIP] Mock-CUDA gates: cc toolchain unavailable (" (str (at built 1)) ")\n")) t)
-        (let* ((cu-sess (ok! "start mock-cuda" (rt/rt-start (at built 1) "cuda")))
-               (r (xa-try
-                    (lambda () -> bool
-                      (gate1-state-failclosed! cu-sess "mock-cuda")
-                      (gate3-view-raw! cu-sess "mock-cuda" nil)
-                      (gate3-flat-buffer-view! cpu-sess cu-sess)
-                      (gate4-plan-profile! cu-sess "mock-cuda")
-                      (gate5-cse-outputs! cpu-sess cu-sess)
-                      (gate6-mock-cuda-lower! cu-sess)
-                      (gate7-mock-cuda-regressions! cu-sess tmpdir)
-                      (gate7-mock-nccl-bcast-fail! tmpdir rt-bin)
-                      (print "[PASS] Mock-CUDA gates 1/3/4/5/6/7 (incl. Graph replay norm contract, 2^24 ceiling, >16-kind _other, NCCL bcast abort_drain)\n")
-                      t))))
-          (rt/rt-stop cu-sess)
-          (if (and (vecp r) (eq (at r 0) 'ok)) t (error (str (at r 1)))))))))
+    (let* ((launcher (build-mock-cuda-launcher! tmpdir rt-bin))
+           (cu-sess (ok! "start mock-cuda" (rt/rt-start launcher "cuda")))
+           (r (xa-try
+                (lambda () -> bool
+                  (gate1-state-failclosed! cu-sess "mock-cuda")
+                  (gate3-view-raw! cu-sess "mock-cuda" nil)
+                  (gate3-flat-buffer-view! cpu-sess cu-sess)
+                  (gate4-plan-profile! cu-sess "mock-cuda")
+                  (gate5-cse-outputs! cpu-sess cu-sess)
+                  (gate6-mock-cuda-lower! cu-sess)
+                  (gate7-mock-cuda-regressions! cu-sess tmpdir)
+                  (gate7-mock-nccl-bcast-fail! tmpdir rt-bin)
+                  (print "[PASS] Mock-CUDA gates 1/3/4/5/6/7 (incl. Graph replay norm contract, 2^24 ceiling, >16-kind _other, NCCL bcast abort_drain)\n")
+                  t))))
+      (rt/rt-stop cu-sess)
+      (if (and (vecp r) (eq (at r 0) 'ok)) t (error (str (at r 1)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point

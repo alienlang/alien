@@ -478,8 +478,14 @@
 ;; Builds a mock shared object from ext/ml with extra -D flags.
 (def- build-mock! ((dir str) (src str) (name str) (defs (list str))) -> str (!io !fs !fs-ro !exec !try)
   (let* ((so (sh/path-join dir name))
+         (extra (if (equal src "ext/ml/mock_libcublas.c")
+                  (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                               "--out-dir" dir "--leaf" "mock_libcublas_fs") "")))
+                    (check (cat "build mock_libcublas_fs.o: " (at rf 2)) (fx= 0 (at rf 0)))
+                    (list (sh/path-join dir "mock_libcublas_fs.o")))
+                  nil))
          (r (sh/exec-cmd (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
-                                 (append defs (list "-o" so src "-lm"))) "")))
+                                 (append defs (append (list "-o" so src) (append extra (list "-lm"))))) "")))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))
 
