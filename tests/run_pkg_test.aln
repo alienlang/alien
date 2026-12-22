@@ -51,7 +51,7 @@
 ;;;   hydro_pipe Pressurized hydraulics, aquifer wells and porous flow with cross-target and hostile-input checks.
 ;;;   geotech Pure slope, bearing and consolidation oracles, AIR-L, four-way SHA-256 parity and 51,200 hostile trials.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
-;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
+;;;   cp  Pure finite-domain constraint oracles, SHA-256 target parity, Node WASI MOrd pins; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   smt Pure EUF/LRA/UFLRA exact oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
 ;;;   pkg   json/path/jsonl and sse/jsonrpc suites (--caps none), the round-16 JSON writer size
@@ -6567,7 +6567,14 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "cp_core" "cp_prop" "cp_match" "cp_table" "cp_global" "cp_verify" "cp"))
+    (run-marker-check repo-dir "cp hot kernels -O2 --opt-notes --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+            "--file" "tests/cp_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+            "cp/cp-add-linear-le,cp/cp-add-cumulative,cp_prop/disj-reg-solve,cp_prop/disj-reg-finish,cp_prop/disj-eval2-from,cp_prop/disj-branch2-rest,cp_prop/relax-p0-loop,cp_verify/cp-verify-model-pk8,cp_verify/verify-mbin2-pk8,cp_verify/pk8-p0-ok?,cp_verify/pk8-dj-ok?")
+      nil "Checked")
     (cp-oracle-parity repo-dir alien tmp-dir)
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "cp_test_mord_pins" "tests/cp_test.aln"
+      (list "--strict-types" "--caps" "none" "--verify-ir") nil)
     (run-modes-call repo-dir alien "cp order-four magic square count" "tests/cp_test.aln"
       (list "--strict-types" "--caps" "none") "magic-four" nil "CP_MAGIC4_OK solutions=7040" (list 'o2))
     (run-modes-call repo-dir alien "cp qc-solve dynamic queue growth" "tests/cp_edge_test.aln"
