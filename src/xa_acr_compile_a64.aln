@@ -989,7 +989,8 @@
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   (dd-p (xa-acr-a64-dd-p rt-mod bclo-refs-f))
                   (jit-stubs (xa-be-a64-unused-jit-cli-stubs rt-mod))
-                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir-acr cli-main-p dd-p otel-p) t nil nil nil) jit-stubs))
+                  (up-p (xa-air-rt-in-list-p "rt_b_unwind_protect" u-refs))
+                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir-acr cli-main-p dd-p up-p otel-p) t nil nil nil) jit-stubs))
                   (pfx-chunk (xa-be-a64-stream-finish-chunk
                                (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
                   (init-chunk (xa-be-a64-stream-finish-chunk
@@ -1260,7 +1261,8 @@
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
                   ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
-                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) otel-p) nil nil nil nil) (cdr pswap)))
+                  (up-p (xa-air-rt-in-list-p "rt_b_unwind_protect" u-refs))
+                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) up-p otel-p) nil nil nil nil) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-use-err-h htake-p (xa-obj-a64-emit-tramps-indexed exps pfx td1 fn-lbl-map lib-p1 nil (xa-be-a64-use-lse-p cmod0b) nil)))
                   (cb-ir (xa-obj-a64-use-err-h htake-p (xa-be-a64-emit-callback-tramps-lse cbs lib-p1 td1 fn-lbl-map (xa-be-a64-use-lse-p cmod0b))))

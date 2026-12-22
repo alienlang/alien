@@ -2353,7 +2353,7 @@
                    (let ((tr (xae-mfl-push-thread-rv (cdr tl) caught lex hmap ctors macs (cons (list caught lex (car tl)) rem))))
                      (if (car tr) t (xae-mfl-has-rv-p (cdr tr) hmap ctors macs)))
                    (xae-mfl-has-rv-p rem hmap ctors macs)))
-                ((xae-mfl-word-in-p hn " if and or progn values with-arena future ")
+                ((xae-mfl-word-in-p hn " if and or progn values with-arena future unwind-protect defer ")
                  (xae-mfl-has-rv-p (xae-mfl-push-ind tl caught lex rem) hmap ctors macs))
                 ((and (null caught) (not (has lex hn)) (xae-mfl-opaque-p hn hmap ctors macs)) t)
                 (t (xae-mfl-has-rv-p (xae-mfl-push-ind tl caught lex rem) hmap ctors macs))))))))))

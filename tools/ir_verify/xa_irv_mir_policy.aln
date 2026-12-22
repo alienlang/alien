@@ -782,6 +782,11 @@
           ((or (equal nm "rt_b_crc32c_str") (equal nm "rt_b_crc32c_u8_vec")
                (equal nm "rt_b_crc32_ieee_str") (equal nm "rt_b_crc32_ieee_u8_vec")) 4)
           (t -1)))
+    (100 (cond
+           ((equal nm "rt_b_defer_new") 0)
+           ((equal nm "rt_b_defer_pop") 1)
+           ((equal nm "rt_b_defer_push") 2)
+           (t -1)))
     (101 (cond
            ((equal nm "rt_b_error_str") 1)
            ((or (equal nm "rt_b_eq") (equal nm "rt_b_equal") (equal nm "rt_b_elt")) 2)
@@ -955,7 +960,7 @@
                 (equal nm "rt_b_u8_vec_set_u56") (equal nm "rt_b_u8_vec_set_u64") (equal nm "rt_b_u8_vec_find")
                 (equal nm "rt_b_u8_vec_eq16_mask") (equal nm "rt_b_u8_vec_copy_str")
                 (equal nm "rt_b_uring_batch_pread_u8")) 3)
-           ((or (equal nm "rt_b_unix_write") (equal nm "rt_b_u8_vec_make") (equal nm "rt_b_u8_vec_ref")
+           ((or (equal nm "rt_b_unix_write") (equal nm "rt_b_u8_vec_make") (equal nm "rt_b_u8_vec_ref") (equal nm "rt_b_unwind_protect")
                 (equal nm "rt_b_u8_vec_u16_at") (equal nm "rt_b_u8_vec_u32_at") (equal nm "rt_b_u8_vec_u56_at") (equal nm "rt_b_u8_vec_msb16_mask")) 2)
            ((or (equal nm "rt_b_unix_listen") (equal nm "rt_b_unix_accept") (equal nm "rt_b_unix_connect")
                 (equal nm "rt_b_unix_read_line") (equal nm "rt_b_unix_close") (equal nm "rt_b_u8_vecp")
@@ -2428,8 +2433,9 @@
                 ((equal tgt "rt_acr_future") 5) (t 0)))
       (14 (if (equal tgt "rt_f16_widen_v") 7 0))
       (15 (cond ((equal tgt "rt_call_clo_vec") 2) ((equal tgt "rt_acr_pmap_vec") 5)
-                ((equal tgt "rt_f16_narrow_v") 8) (t 0)))
+                ((equal tgt "rt_b_defer_push") 6) ((equal tgt "rt_f16_narrow_v") 8) (t 0)))
       (17 (if (or (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")) 8 0))
+      (19 (if (equal tgt "rt_b_unwind_protect") 6 0))
       (else 0))))
 
 ;; CFI and fuel sink check of `ins` in state `st` (before it; `jtbl-last` marks a verified jump-table dispatch): every

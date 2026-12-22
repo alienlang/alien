@@ -2316,7 +2316,7 @@
   (if (not (xa-be-wasm-try-noeh-p mc))
     acc
     (let ((fnm (get fx "name")))
-      (if (or (equal fnm "rt_b_xa_try") (equal fnm "rt_wasm_try_msg"))
+      (if (or (equal fnm "rt_b_xa_try") (equal fnm "rt_b_unwind_protect") (equal fnm "rt_wasm_try_msg") (equal fnm "rt_wasm_flush_try_err"))
         acc
         (xa-be-wasm-asm acc
           (i32 (+ (xa-be-wasm-scratch mc) 60)) (mem 40 2 0)
@@ -2682,7 +2682,7 @@
       (if arena-p
         "(if (!= (tc-load arena-depth) 0) (let* ((sz i64 (and (+ tot 24) -8)) (p i64 (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 tot) (store i64 pp (- sz 8) 0) (set! out (i64->val (or p 2)))) (set! out (call \"rt_str_alloc\" tot))) "
         "(set! out (call \"rt_str_alloc\" tot)) ")
-      "(set! dst (+ (- (val->i64 out) 2) 16)) (set! i 0) (while (< i argc) (if (> i 0) (progn (store i8 (i64->ptr dst) pos (trunc i8 32)) (set! pos (+ pos 1)))) (let* ((s val (loadx val (i64->ptr (- (val->i64 vv) 5)) i 8 16)) (so i64 (- (val->i64 s) 2)) (sl i64 (load i64 (i64->ptr so) 8))) (memcpy (i64->ptr (+ dst pos)) (i64->ptr (+ so 16)) sl) (set! pos (+ pos sl))) (set! i (+ i 1))) (store i64 (i64->ptr (+ sc 72)) 0 (val->i64 out))))))")))
+      "(set! dst (+ (- (val->i64 out) 2) 16)) (set! i 0) (while (< i argc) (if (> i 0) (progn (store i8 (i64->ptr dst) pos (trunc i8 32)) (set! pos (+ pos 1)))) (let* ((s val (loadx val (i64->ptr (- (val->i64 vv) 5)) i 8 16)) (so i64 (- (val->i64 s) 2)) (sl i64 (load i64 (i64->ptr so) 8))) (memcpy (i64->ptr (+ dst pos)) (i64->ptr (+ so 16)) sl) (set! pos (+ pos sl))) (set! i (+ i 1))) (store i64 (i64->ptr (+ sc 72)) 0 (val->i64 out)))))) (routine \"rt_wasm_flush_try_err\" () -> () (attrs noguard) (let* ((sc i64 (sym-addr \"rt_wasm_scratch_cells\")) (sw i64 (load i64 (i64->ptr (+ sc 72)) 0))) (if (== sw 0) (ret)) (store i64 (i64->ptr (+ sc 72)) 0 0) (store i32 (i64->ptr (+ sc 24)) 0 (trunc i32 0)) (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 (i64->val sw)) (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (ret)))")))
 
 ;;; ============================================================================
 ;;; 6. Fast export-c wrappers (zero-frame, inline scalar marshaling, leaf bypass)
@@ -2807,10 +2807,12 @@
          (direct-call (if (not no-frame-p) nil
                         (funcall out-res
                           (funcall call-res (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-exp-push-direct ps avts 0 ta mc nil))))))
-         (init-cl (let ((c0 (xa-be-wasm-asm nil
-                              (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
-                              (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0) (i32 2) (gset (xa-be-wasm-g-inited)))))
-                    (if use-le (xa-be-wasm-asm c0 (i64 0) (gset (xa-be-wasm-g-leaf-err))) c0)))
+         (init-cl (xa-be-wasm-exp-guard-init-cl
+                    (let ((c0 (xa-be-wasm-asm nil
+                                (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
+                                (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0) (i32 2) (gset (xa-be-wasm-g-inited)))))
+                      (if use-le (xa-be-wasm-asm c0 (i64 0) (gset (xa-be-wasm-g-leaf-err))) c0))
+                    mc))
          (init-cond (if use-le
                       (xa-be-wasm-asm nil (gget (xa-be-wasm-g-inited)) (i32 2) (op 71) (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114))
                       (xa-be-wasm-asm nil (gget (xa-be-wasm-g-inited)) (i32 2) (op 71))))
@@ -2820,14 +2822,15 @@
                             (gget (xa-be-wasm-g-inited)) (i32 2) (op 72) (if 64) (call-fn "__wasm_rt_init" mc) (end)
                             (xa-be-wasm-acc-append init-cl) (end)))
                     (t (xa-be-wasm-asm nil (call-fn "__wasm_rt_init" mc) (xa-be-wasm-acc-append init-cl)))))
-         (body (if no-frame-p
-                 (xa-be-wasm-asm nil (xa-be-wasm-acc-append init-fr) (xa-be-wasm-acc-append direct-call))
-                 (let ((call (funcall call-res (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-exp-args ps avts 0 0 fx nil)))))
-                   (funcall out-res
-                     (xa-be-wasm-asm nil (xa-be-wasm-acc-append init-fr) (xa-be-wasm-pro fx mc)
-                       (xa-be-wasm-exp-params ps avts 0 fx mc) (xa-be-wasm-acc-append call))))))
+         (body0 (if no-frame-p
+                  direct-call
+                  (let ((call (funcall call-res (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-exp-args ps avts 0 0 fx nil)))))
+                    (funcall out-res
+                      (xa-be-wasm-asm nil (xa-be-wasm-pro fx mc)
+                        (xa-be-wasm-exp-params ps avts 0 fx mc) (xa-be-wasm-acc-append call))))))
+         (body (xa-be-wasm-exp-seq-init-body init-fr body0 bt dflt mc))
          (guard0 (xa-be-wasm-helper-guard sv bt body dflt mc))
-         (a0 (if (not fast-p) guard0
+         (a0 (if (or (not fast-p) (xa-be-wasm-up-noeh-p mc)) guard0
                (let ((fbody (if (xa-be-wasm-o mc "no-eh")
                               (xa-be-wasm-asm nil (i32 1) (gset (xa-be-wasm-g-act))
                                 (xa-be-wasm-acc-append direct-call) (i32 0) (gset (xa-be-wasm-g-act)) (ret))
