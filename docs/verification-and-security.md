@@ -335,8 +335,9 @@ Both declared contracts are proved: `__xat_impl_ord_i64_cmp_spec` for the `impl`
 `build/alien-lean` ([`tools/xa_lean.aln`](../tools/xa_lean.aln)) translates unmodified pure-by-default Alien programs directly into **self-contained, zero-`partial`, zero-Mathlib Lean 4** in **`~4-6 ms`** (`6.34 ms` recorded in [`bench/verify/verif_results.json`](../bench/verify/verif_results.json)).
 
 ```bash
-# Extract pure Alien to Lean 4
+# Extract pure Alien to Lean 4 (optional `--typed` emits additive `M.AlienNative` native definitions + `*_aval_bridge` theorems)
 build/alien --file bench/verify/verif_targets.aln --lean --out /tmp/out.lean --stats
+build/alien-lean --file bench/verify/verif_targets.aln --import-prelude --typed --module Target --out /tmp/out_typed.lean
 
 # One-command pure compilation + Lean 4 extraction + Lean 4 kernel check
 build/alien --verify --file app.aln --opt --json
@@ -344,6 +345,15 @@ build/alien --verify --file app.aln --opt --json
 # Standalone extractor self-test (proves kernel checks & rejects wrong values)
 build/alien-lean --self-test
 ```
+
+### Opt-In Native Typed Extraction (`alien-lean --typed`), Shared Library & Tactic Pack
+
+Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additive `namespace AlienNative` (`M.AlienNative`) inside module `M` while keeping all top-level `AVal` and legacy `_typed` declarations 100% unchanged:
+
+- **Native Lean 4 carriers & compositional bridges:** Lowers pure `--strict-types` definitions to native Lean 4 types (`Int64`, `Int`, `Bool`, `UInt64`, `Array UInt8`, `Array Int32`/`Int64`, boxed `Array` with exact-`Int` `#(...)` literals, `List`, flat 1..4-tuples, dotted pairs, injective `Option`, Lean `structure`, and module-qualified two-sided refinement narrowing with named alias resolution), with signed-index normalization and automatic fail-closed `*_aval_bridge` theorems on the total scalar/fx/u64/tuple fragment (`inductive` ADT lowering is deferred).
+- **Structural & well-founded loop lowering:** Recognizes bounded/monotone pure self-recursive tail loops and lowers them inside `M.AlienNative` to `Nat.fold`, structural `List` recursion, or kernel-checked well-founded recursion (`termination_by ... decreasing_by ...`), emitting explicit fail-closed `-- [unbridged: manual conditional fuel bridge required; ...]` comments where manual conditional fuel bridges apply (`Array.foldl` and automatic loop fuel bridges are deferred).
+- **Two-module shared proof library (`make verify-typed-support`):** [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`228` public axiom-verified theorems, macro-free, leaving [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) 100% untouched) supplies native helpers, embeddings, and 6 reusable lemma families; proof-only [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean) provides exact 4 static tactic macros (`alien_simp`, `alien_simp_all`, `alien_omega`, `alien_bounds`) never imported by extracted modules.
+- **Empirical proof-LOC reduction (`make verify-typed-pilot`):** Across 3 production OSS verified suites under [`bench/verify/typed_pilot/`](../bench/verify/typed_pilot/) (`F32MathTypedPilot.lean` `337` vs `1,037` LOC [`3.08x`], `ZstdFseTypedPilot.lean` `590` vs `1,779` LOC [`3.02x`], `AlienDbTypedPilot.lean` `541` vs `1,643` LOC [`3.04x`]), handwritten proof-file LOC drops from `4,459` to `1,468` LOC (**`3.04x`**, `2.12x` by bytes; `1.54x` amortizing the `1,436`-LOC one-time shared library across just 3 suites) with `129/129` baseline public theorems kernel-verified for exact statement parity via [`check-typed-pilot-parity.aln`](../bench/verify/typed_pilot/check-typed-pilot-parity.aln) plus top-level `M` byte-equality against the baseline extractions (see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md) and [`docs/designs/compiler/alien-lean-typed-design.md`](designs/compiler/alien-lean-typed-design.md)).
 
 ### What Gets Extracted
 
@@ -375,9 +385,9 @@ build/alien-lean --self-test
   - Static monomorphization resolves trait dispatch into direct calls to concrete `impl` functions, so Lean 4 verifies each concrete instance with zero runtime dictionaries or vtables.
   - Explicit `(dyn Trait)` extracts as a closed-world variant `inductive` with total dispatchers.
 - Safe stdlib helpers:
-  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1788) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1829) with key-safety and NaN guards.
-  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1895) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1457) ADT-tag guard.
-  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1731).
+  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1835) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1876) with key-safety and NaN guards.
+  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1942) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1504) ADT-tag guard.
+  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1778).
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **5.09x less handwritten proof LOC** (`103` vs `524` LOC) and **53x fewer hypotheses** (`1` vs `53`, `0` vs `968` hazards) than C11 across 7 universal theorems.
@@ -396,7 +406,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
    - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`).
-     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2427) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2411) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
+     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2474) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2458) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
    - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
    - **Byte strings**:
@@ -408,9 +418,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
      - `<struct>-p` and struct `match` arms are subtag-exact: raw all-`f64` or all-`i64` predicates match only `AVal.rawStruct` values of that kind, and boxed structs match only `AVal.vec`, preventing forged `(vec '__struct_<name> ...)` values.
      - ADT runtime guards (`aIsDataTag`) match the compiled tag-range check (independent of payload length), leaving forged integer-tagged vectors to `aIsUnmodelledTag`.
 3. **Explicit interpretations for unmodelled operations (`AValModel`)**:
-   - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1457)** from an arbitrary `AValModel` instance.
-   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1945) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L1957) are fields of the same instance.
-   - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/xa_lean_prelude.aln#L1459)** (built on [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1457)) so no unsound integer identity can be proved.
+   - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1504)** from an arbitrary `AValModel` instance.
+   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1992) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L2004) are fields of the same instance.
+   - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/xa_lean_prelude.aln#L1506)** (built on [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1504)) so no unsound integer identity can be proved.
    - **Zero `opaque` / `axiom` / bypass tokens**:
      - The extractor emits no `opaque`, `axiom`, or default instance; definitions reaching unmodelled ops take `[AValModel]` so every theorem holds across all interpretations.
      - `make verify` and `alien --verify` reject every `opaque` token unconditionally. `alien-lean --self-test` checks the prelude without Lean (`prelude-zero-opaque`) and compiles live bypass witnesses (`prelude-scanner-live-bypasses`).
@@ -424,9 +434,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **Packed float ops**: [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32), [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10), and [`f32-vec-sum`](api-reference.md#packed-8-wide-avx2-f32-vec-10) fail closed as `"forbidden impure form"`.
-     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1747) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1377).
+     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1794) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1424).
    - **Unmodelled safe stdlib helpers**: [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) and [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) fail closed as `"disallowed or unmodeled op"`.
-     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1788), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1895), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1731).
+     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1835), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1942), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1778).
    - **Concurrency & impure callbacks**: `future` / `(future T)` / `force`, typed actor handles `(pid M)`, and concrete impure `(fn (...) R !cap)` function types are syntax-validated then rejected fail-closed.
      - A pure instantiation of an effect-polymorphic annotation does not make an indirect `(f x)` call through a function parameter extractable.
    - **Asymmetric `or`-patterns** and trailing/nested catch-all `match` arms over unvalidated ADT/struct payloads (fail closed in both `alien-lean` and `alien-verify`).
@@ -495,14 +505,14 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **325** Lean 4 proof files prove **13,106 public / 18,073 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **333** Lean 4 proof files prove **13,522 public / 18,550 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
-`make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 99 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
+`make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 102 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire/DNS/WebSocket/ASN.1/QUIC/TLS 1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PNG Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`, `make verify-ws-checked`, `make verify-asn1-checked`, `make verify-quic-checked`, `make verify-tls13-checked`, `make verify-http2-checked`, `make verify-cbor-checked`, `make verify-proto-checked`, `make verify-msgpack-checked`, `make verify-jwt-checked`, `make verify-http1-checked`, `make verify-uri-checked`, `make verify-pem-checked`, `make verify-x509-checked`, `make verify-cose-checked`, `make verify-multipart-checked`, `make verify-ssh-checked`, `make verify-elf-checked`, `make verify-png-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU, AlienVLM & AlienDW-GPU:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`, `make verify-dw-gpu`, `make verify-provenance`
+- **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU, AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`, `make verify-dw-gpu`, `make verify-typed-support`, `make verify-typed-pilot`, `make verify-provenance`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
@@ -522,6 +532,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 107
   - **Total Theorems:** 110
   - **Make Target / Notes:** Shared `alien-lean` prelude imported by extracted crypto, DB, AlienFS, and privacy proof modules
+- **Shared Typed Support Library & Proof-Only Tactic Pack:**
+  - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`AlienTypedPrelude.lean`, `AlienSimp.lean`)
+  - **Files:** 2
+  - **Public Theorems:** 228
+  - **Total Theorems:** 235
+  - **Make Target / Notes:** `make verify-typed-support` (also run by `make verify`; macro-free shared `alien-lean --typed` library + proof-only exact-4-macro tactic pack with negative containment tests)
 - **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
   - **Files:** 6
@@ -933,11 +949,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 12
   - **Total Theorems:** 26
   - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; Tier-1 mechanically extracted constant and behavioral refinement proofs `NHE1..NHE4`, `WSME1..WSME4`, `WSM4E1..WSM4E4` connecting live extracted `.aln` helpers from `lib/os_net_{quic_reasm,h2,tcp_srv,tcp_srv_access,wl_abi,wpan,wl_abi_v4,ble_v4,wl_failover}.aln` directly to `OsNet{Hardening,WlSm,WlV4Sm}Safety.lean` model definitions; `0 sorry`, `0` custom axioms)
+- **Typed `alien-lean --typed` Pilot Suites (`bench/verify/typed_pilot/`):**
+  - **Directory / Files:** [`bench/verify/typed_pilot/`](../bench/verify/typed_pilot/) (`F32MathTypedExtracted`, `F32MathTypedPilot`, `ZstdFseTypedExtracted`, `ZstdFseTypedPilot`, `AlienDbTypedExtracted`, `AlienDbTypedPilot`)
+  - **Files:** 6
+  - **Public Theorems:** 188
+  - **Total Theorems:** 242
+  - **Make Target / Notes:** `make verify-typed-pilot` (also run by `make verify`; closed `0700` open-fd regular-file snapshots via `pilot_snap.aln` rejecting symlinks, 0-drift `alien-lean --typed` extraction freshness + full-envelope raw byte-offset top-level `M` equality, single resolved real Lean `4.36.0` compiler binary past Elan shims passed via `--lean` to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots, and Lean 4.36.0 kernel `Environment` elaborated-type + transitive helper + namespace-ownership parity verifying `129/129` baseline public theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **325**
-  - **Public Theorems:** **13,106**
-  - **Total Theorems:** **18,073**
+  - **Files:** **333**
+  - **Public Theorems:** **13,522**
+  - **Total Theorems:** **18,550**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

@@ -1,0 +1,302 @@
+;;; bench/verify/typed_pilot/pilot_snap.aln
+;;; Shared trusted-root resolution, fail-closed real Lean 4.36.0 compiler resolution
+;;; (past Elan shims), open-fd O_NOFOLLOW|O_NONBLOCK|REGONLY/O_DIRECTORY snapshot
+;;; copying (`fd-open` + `fd-openat` + `/proc/self/fd/<fd>` exact confinement +
+;;; `fd-pread`), and full-envelope raw byte-offset top-level `M` slice validation.
+(module pilot_snap
+  (import sh :as sh)
+  (import str :as s)
+  (export
+    mktemp-dir-canon
+    resolve-trusted-root
+    resolve-trusted-bin
+    resolve-candidate-root
+    resolve-real-lean-bin
+    verify-lean-436
+    read-reg-fd
+    copy-reg-file
+    copy-reg-files
+    copy-reg-tree
+    expected-base-header
+    expected-typed-header
+    valid-typed-tail-p
+    raw-base-m-slice
+    raw-typed-m-slice
+    top-m-slices-equal-p)
+
+  ;; Create a private 0700 temporary directory and return its canonical `sh/realpath`, or nil on failure.
+  (def mktemp-dir-canon ((prefix str)) -> (? str) (!fs !fs-ro !exec !try)
+    (let ((d (sh/mktemp-dir prefix)))
+      (if (null d) nil
+        (let ((rc (sh/realpath d)))
+          (if (or (null rc) (fx= (len rc) 0)) (progn (sh/rm-rf d) nil) rc)))))
+
+  ;; Resolve trusted scripts root strictly from ALIEN_TRUSTED_SCRIPTS_DIR (fail-closed when set, including empty
+  ;; or relative) or canonical ALIEN_SCRIPT_PATH (zero CWD fallback), requiring `bench/verify/run_verify.aln`.
+  (def resolve-trusted-root () -> str (!io !fs-ro !exec !try)
+    (let ((tdir (sh/getenv "ALIEN_TRUSTED_SCRIPTS_DIR")))
+      (if (not (null tdir))
+        (if (and (fx> (len tdir) 0) (s/starts-with tdir "/")
+                 (sh/file-p (sh/path-join tdir "bench/verify/run_verify.aln")))
+          (let ((rc (sh/realpath tdir))) (if (stringp rc) rc tdir))
+          "")
+        (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+               (self (if (and (stringp sp) (fx> (len sp) 0)) (sh/realpath sp) nil))
+               (sroot (if (stringp self) (sh/dirname (sh/dirname (sh/dirname (sh/dirname self)))) "")))
+          (if (and (fx> (len sroot) 0) (s/starts-with sroot "/")
+                   (sh/file-p (sh/path-join sroot "bench/verify/run_verify.aln")))
+            sroot "")))))
+
+  ;; Resolve trusted binary directory strictly from ALIEN_TRUSTED_BIN_DIR (fail-closed when set, including empty
+  ;; or relative), else `<troot>/build`, validating `alien-run`, `alien`, and `alien-lean` as non-symlink executables.
+  (def resolve-trusted-bin ((troot str)) -> str (!io !fs-ro !exec !try)
+    (let* ((tbin-raw (sh/getenv "ALIEN_TRUSTED_BIN_DIR"))
+           (cand (cond ((not (null tbin-raw)) (if (and (fx> (len tbin-raw) 0) (s/starts-with tbin-raw "/")) tbin-raw ""))
+                       ((fx> (len troot) 0) (sh/path-join troot "build"))
+                       (t "")))
+           (rc (if (fx= (len cand) 0) nil (sh/realpath cand))))
+      (if (or (null rc) (not (s/starts-with rc "/")) (not (sh/dir-p rc))) ""
+        (let ((p-run (sh/path-join rc "alien-run"))
+              (p-aln (sh/path-join rc "alien"))
+              (p-ln (sh/path-join rc "alien-lean")))
+          (if (and (sh/safe-exe-p p-run) (not (sh/symlink-p p-run))
+                   (sh/safe-exe-p p-aln) (not (sh/symlink-p p-aln))
+                   (sh/safe-exe-p p-ln) (not (sh/symlink-p p-ln)))
+            rc "")))))
+
+  ;; Resolve canonical candidate repo data root (preferring CWD only if it contains `bench/verify/verif_targets.aln`, else `troot`).
+  (def resolve-candidate-root ((troot str)) -> str (!io !fs-ro !exec !try)
+    (let* ((cwd (sh/cwd))
+           (c1 (if (and (stringp cwd) (sh/file-p (sh/path-join cwd "bench/verify/verif_targets.aln"))) (sh/realpath cwd) nil)))
+      (if (and (stringp c1) (s/starts-with c1 "/")) c1 troot)))
+
+  ;; Scan the version token starting at `i` up to `,`, whitespace, or end of string.
+  (def- scan-ver-tok ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte txt i))) (not (or (fx= c 44) (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))))
+      (scan-ver-tok txt (fx+ i 1) n) i))
+
+  ;; Enforce exact Lean release token `4.36.0` (rejecting prereleases like `4.36.0-rc1` or nightlies).
+  (def verify-lean-436 ((lean-bin str)) -> (pair symbol str) (!fs-ro !exec !try)
+    (let ((r (sh/exec-timeout 15 nil (list lean-bin "--version") "")))
+      (if (not (fx= (at r 0) 0))
+        (cons 'infra-err (cat "lean --version failed (rc=" (str (at r 0)) "): " (s/trim (cat (at r 1) (at r 2)))))
+        (let* ((out (at r 1)) (pos (string-find out "version " 0))
+               (st (if (fx>= pos 0) (fx+ pos 8) -1))
+               (tok (if (fx>= st 0) (sub out st (scan-ver-tok out st (len out))) "")))
+          (if (equal tok "4.36.0")
+            (cons 'ok (s/trim out))
+            (cons 'infra-err (cat "expected exact Lean release 4.36.0, got '" tok "' (" (s/trim out) ")")))))))
+
+  ;; Fail-closed resolution of the ACTUAL Lean 4.36.0 compiler executable past any Elan launcher shim:
+  ;; probes the discovered path as-is (preserving argv[0] for symlinked launchers), requires an absolute
+  ;; single-line `--print-prefix`, canonicalizes `<prefix>/bin/lean`, and verifies non-symlink `sh/safe-exe-p` + `4.36.0`.
+  (def resolve-real-lean-bin () -> (pair symbol str) (!fs-ro !exec !try)
+    (let ((raw (sh/find-lean)))
+      (if (null raw)
+        (cons 'infra-err "lean 4.36.0 not found")
+        (let ((pr (sh/exec-timeout 15 nil (list raw "--print-prefix") "")))
+          (if (not (fx= (at pr 0) 0))
+            (cons 'infra-err (cat "lean --print-prefix failed (rc=" (str (at pr 0)) "): " (s/trim (cat (at pr 1) (at pr 2)))))
+            (let ((pfx (s/trim (at pr 1))))
+              (if (or (fx= (len pfx) 0) (not (s/starts-with pfx "/")) (s/contains pfx "\n"))
+                (cons 'infra-err (cat "lean --print-prefix returned invalid non-absolute prefix: " pfx))
+                (let ((cand (sh/realpath (sh/path-join pfx "bin/lean"))))
+                  (if (or (null cand) (not (s/starts-with cand "/")) (sh/symlink-p cand) (not (sh/safe-exe-p cand)))
+                    (cons 'infra-err (cat "resolved lean compiler missing or unsafe under prefix: " pfx))
+                    (let ((vr (verify-lean-436 cand)))
+                      (if (eq (car vr) 'ok) (cons 'ok cand) vr)))))))))))
+
+  ;; Verify every intermediate path prefix from canonical `base` through `rel` via `sys-lstat`:
+  ;; intermediates must be S_IFDIR, leaf must be S_IFDIR (`want-last-dir=t`) or S_IFREG (`nil`).
+  (def- check-rel-prefixes ((base str) (rel str) (i i64) (want-last-dir bool)) -> bool (!fs-ro !try)
+    (let* ((n (len rel))
+           (sl (bytes-find-byte rel i 47))
+           (end (if (fx< sl 0) n sl))
+           (comp (if (fx> end i) (sub rel i end) ""))
+           (pfx (sub rel 0 end))
+           (full (sh/path-join base pfx))
+           (tr (xa-try (lambda () (sys-lstat full))))
+           (st (if (eq (at tr 0) 'ok) (at tr 1) nil))
+           (ft (if (null st) 0 (fxand (nth 2 st) 61440))))
+      (cond
+        ((or (fx<= end i) (equal comp ".") (equal comp "..")) nil)
+        ((fx< sl 0) (fx= ft (if want-last-dir 16384 32768)))
+        ((fx= ft 16384) (check-rel-prefixes base rel (fx+ sl 1) want-last-dir))
+        (t nil))))
+
+  ;; Read all remaining bytes from open descriptor `fd` starting at `off` up to `sz` via `fd-pread`.
+  (def- pread-all-fd ((fd i64) (off i64) (sz i64) (acc (list str))) -> (pair symbol str) (!fs-ro !try)
+    (if (fx>= off sz)
+      (cons 'ok (bytes-concat (reverse acc)))
+      (let* ((want (let ((rem (fx- sz off))) (if (fx> rem 1048576) 1048576 rem)))
+             (tr (xa-try (lambda () -> str (fd-pread fd want off)))))
+        (if (or (not (eq (at tr 0) 'ok)) (not (stringp (at tr 1))) (fx= (len (at tr 1)) 0))
+          (cons 'infra-err "short or failed fd-pread on snapshot source")
+          (pread-all-fd fd (fx+ off (len (at tr 1))) sz (cons (at tr 1) acc))))))
+
+  ;; Verify already-open regular-file descriptor `fd` via `/proc/self/fd/<fd>` (S_IFREG + exact kernel path match
+  ;; against `expected`), read all bytes strictly from `fd` via `pread-all-fd`, and always close `fd`.
+  (def- read-open-reg-fd ((fd i64) (expected str) (rel str)) -> (pair symbol str) (!fs !fs-ro !try)
+    (let* ((fdp (cat "/proc/self/fd/" (str fd)))
+           (sr (xa-try (lambda () (sys-stat fdp))))
+           (lr (xa-try (lambda () (sys-readlink fdp))))
+           (res
+             (cond
+               ((or (not (eq (at sr 0) 'ok)) (null (at sr 1))
+                    (not (fx= (fxand (nth 2 (at sr 1)) 61440) 32768)))
+                (cons 'infra-err (cat "snapshot open fd fstat not regular file: " rel)))
+               ((or (not (eq (at lr 0) 'ok)) (not (stringp (at lr 1))) (not (equal (at lr 1) expected)))
+                (cons 'infra-err (cat "snapshot open fd escaped expected path (symlink swap): " rel)))
+               (t
+                (let ((szr (xa-try (lambda () -> i64 (fd-size fd)))))
+                  (if (or (not (eq (at szr 0) 'ok)) (fx< (at szr 1) 0) (fx> (at szr 1) 67108864))
+                    (cons 'infra-err (cat "snapshot fd-size invalid or oversized: " rel))
+                    (pread-all-fd fd 0 (at szr 1) nil))))))
+           (_cl (xa-try (lambda () (fd-close fd)))))
+      res))
+
+  ;; Open `root-canon/rel` with O_RDONLY|O_NOFOLLOW|O_NONBLOCK|REGONLY (flags=448), confirm via `/proc/self/fd/<fd>`
+  ;; exact path containment against `root-canon/rel`, and read all bytes strictly from that open fd.
+  (def read-reg-fd ((root-canon str) (rel str)) -> (pair symbol str) (!fs !fs-ro !try)
+    (if (or (not (s/starts-with root-canon "/")) (not (check-rel-prefixes root-canon rel 0 nil)))
+      (cons 'infra-err (cat "snapshot rejected symlink or non-regular path: " rel))
+      (let* ((expected (sh/path-join root-canon rel))
+             (otr (xa-try (lambda () -> i64 (fd-open expected 448 0)))))
+        (if (or (not (eq (at otr 0) 'ok)) (fx< (at otr 1) 0))
+          (cons 'infra-err (cat "snapshot O_NOFOLLOW|REGONLY open failed: " rel))
+          (read-open-reg-fd (at otr 1) expected rel)))))
+
+  ;; Copy one kernel-verified regular file from canonical `root-canon/rel` into private `sroot/rel` via open fd.
+  (def copy-reg-file ((root-canon str) (sroot str) (rel str)) -> (pair symbol str) (!fs !fs-ro !try)
+    (let ((rd (read-reg-fd root-canon rel)))
+      (if (not (eq (car rd) 'ok)) rd
+        (let ((dst (sh/path-join sroot rel)))
+          (if (not (sh/mkdir-p (sh/dirname dst)))
+            (cons 'infra-err (cat "failed to create snapshot dir for: " rel))
+            (let ((wr (xa-try (lambda () (write-file dst (cdr rd))))))
+              (if (eq (at wr 0) 'ok) (cons 'ok "") (cons 'infra-err (cat "failed to write snapshot file: " rel)))))))))
+
+  ;; Copy a list of verified regular files from `root-canon` into `sroot`.
+  (def copy-reg-files ((root-canon str) (sroot str) (rels (list str))) -> (pair symbol str) (!fs !fs-ro !try)
+    (if (null rels) (cons 'ok "")
+      (let ((r (copy-reg-file root-canon sroot (car rels))))
+        (if (not (eq (car r) 'ok)) r (copy-reg-files root-canon sroot (cdr rels))))))
+
+  ;; Copy directory entries anchored strictly to open checked directory fd `dfd` via `fd-openat` (448=reg, 704=dir).
+  (def- copy-reg-tree-entries ((dfd i64) (dir-expected str) (dst-dir str) (rel-dir str) (ents (list str))) -> (pair symbol str) (!fs !fs-ro !try)
+    (if (null ents) (cons 'ok "")
+      (let ((nm (car ents)))
+        (if (or (equal nm ".") (equal nm ".."))
+          (copy-reg-tree-entries dfd dir-expected dst-dir rel-dir (cdr ents))
+          (let* ((crel (sh/path-join rel-dir nm))
+                 (cexp (sh/path-join dir-expected nm))
+                 (cdst (sh/path-join dst-dir nm))
+                 (ftr (xa-try (lambda () -> i64 (fd-openat dfd nm 448 0)))))
+            (if (and (eq (at ftr 0) 'ok) (fx>= (at ftr 1) 0))
+              (let ((rd (read-open-reg-fd (at ftr 1) cexp crel)))
+                (if (not (eq (car rd) 'ok)) rd
+                  (let ((wr (xa-try (lambda () (write-file cdst (cdr rd))))))
+                    (if (eq (at wr 0) 'ok)
+                      (copy-reg-tree-entries dfd dir-expected dst-dir rel-dir (cdr ents))
+                      (cons 'infra-err (cat "failed to write snapshot file: " crel))))))
+              (let ((dtr (xa-try (lambda () -> i64 (fd-openat dfd nm 704 0)))))
+                (if (or (not (eq (at dtr 0) 'ok)) (fx< (at dtr 1) 0))
+                  (cons 'infra-err (cat "snapshot rejected symlink or non-regular entry: " crel))
+                  (let ((rr (copy-reg-tree-fd (at dtr 1) cexp cdst crel)))
+                    (if (eq (car rr) 'ok)
+                      (copy-reg-tree-entries dfd dir-expected dst-dir rel-dir (cdr ents))
+                      rr))))))))))
+
+  ;; Verify already-open directory fd `dfd` via `/proc/self/fd/<dfd>` (S_IFDIR + exact path match), enumerate entries
+  ;; directly through `/proc/self/fd/<dfd>`, copy all children via `fd-openat`, and close `dfd` on every path.
+  (def- copy-reg-tree-fd ((dfd i64) (expected str) (dst-dir str) (rel-dir str)) -> (pair symbol str) (!fs !fs-ro !try)
+    (let* ((fdp (cat "/proc/self/fd/" (str dfd)))
+           (sr (xa-try (lambda () (sys-stat fdp))))
+           (lr (xa-try (lambda () (sys-readlink fdp))))
+           (res
+             (cond
+               ((or (not (eq (at sr 0) 'ok)) (null (at sr 1))
+                    (not (fx= (fxand (nth 2 (at sr 1)) 61440) 16384)))
+                (cons 'infra-err (cat "snapshot open dir fd fstat not directory: " rel-dir)))
+               ((or (not (eq (at lr 0) 'ok)) (not (stringp (at lr 1))) (not (equal (at lr 1) expected)))
+                (cons 'infra-err (cat "snapshot open dir fd escaped expected path (symlink swap): " rel-dir)))
+               ((not (sh/mkdir-p dst-dir))
+                (cons 'infra-err (cat "failed to create snapshot dir: " rel-dir)))
+               (t
+                (let ((er (xa-try (lambda () (sys-readdir fdp)))))
+                  (if (not (eq (at er 0) 'ok))
+                    (cons 'infra-err (cat "failed to read snapshot dir via fd: " rel-dir))
+                    (copy-reg-tree-entries dfd expected dst-dir rel-dir (at er 1)))))))
+           (_cl (xa-try (lambda () (fd-close dfd)))))
+      res))
+
+  ;; Recursively copy regular-file directory tree `root-canon/rel` into private `sroot/rel` anchored to open dir fds
+  ;; (`fd-open` 704 = O_NOFOLLOW|O_NONBLOCK|O_DIRECTORY + `fd-openat` 448/704), rejecting symlinks/FIFOs/specials.
+  (def copy-reg-tree ((root-canon str) (sroot str) (rel str)) -> (pair symbol str) (!fs !fs-ro !try)
+    (if (or (not (s/starts-with root-canon "/")) (not (check-rel-prefixes root-canon rel 0 t)))
+      (cons 'infra-err (cat "snapshot rejected symlink or non-directory tree root: " rel))
+      (let* ((expected (sh/path-join root-canon rel))
+             (otr (xa-try (lambda () -> i64 (fd-open expected 704 0)))))
+        (if (or (not (eq (at otr 0) 'ok)) (fx< (at otr 1) 0))
+          (cons 'infra-err (cat "snapshot O_NOFOLLOW|O_DIRECTORY open failed: " rel))
+          (copy-reg-tree-fd (at otr 1) expected (sh/path-join sroot rel) rel)))))
+
+  ;; Return exact expected header bytes from byte 0 through `variable [AValModel]\n` for a baseline extract.
+  (def expected-base-header ((base-mod str)) -> str
+    (cat "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
+         "import AlienPrelude\n\nnamespace " base-mod "\n\n"
+         "set_option linter.unusedVariables false\n"
+         "set_option linter.unusedSectionVars false\n\n"
+         "open AlienPrelude\nvariable [AValModel]\n"))
+
+  ;; Return exact expected header bytes from byte 0 through `variable [AValModel]\n` for a `--typed` extract.
+  (def expected-typed-header ((typed-mod str)) -> str
+    (cat "-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)\n"
+         "import AlienPrelude\nimport AlienTypedPrelude\n\nnamespace " typed-mod "\n\n"
+         "set_option linter.unusedVariables false\n"
+         "set_option linter.unusedSectionVars false\n"
+         "set_option linter.unusedSimpArgs false\n\n"
+         "open AlienPrelude\nvariable [AValModel]\n"))
+
+  ;; Validate that the post-`end AlienNative` tail holds only LF blank lines, native axiom-audit lines,
+  ;; and the exact closing `end <typed-mod>\n`.
+  (def valid-typed-tail-p ((tail str) (typed-mod str) (i i64) (n i64)) -> bool
+    (let ((end-ln (cat "end " typed-mod)))
+      (if (fx>= i n) nil
+        (let ((nl (bytes-find-byte tail i 10)))
+          (if (fx< nl 0) nil
+            (let ((ln (sub tail i nl)) (nxt (fx+ nl 1)))
+              (cond
+                ((and (equal ln end-ln) (fx= nxt n)) t)
+                ((and (not (s/ends-with ln "\r"))
+                      (or (fx= (len ln) 0)
+                          (s/starts-with ln "-- Axiom audits of emitted AlienNative")
+                          (s/starts-with ln "#print axioms AlienNative.")))
+                 (valid-typed-tail-p tail typed-mod nxt n))
+                (t nil))))))))
+
+  ;; Validate complete baseline header from byte 0 and extract exact raw body slice before `\nend <base-mod>\n`.
+  (def raw-base-m-slice ((raw str) (base-mod str)) -> (? str)
+    (let* ((hdr (expected-base-header base-mod)) (hlen (len hdr))
+           (end-mk (cat "\nend " base-mod "\n")) (elen (len end-mk)) (rlen (len raw)))
+      (if (or (fx< rlen (fx+ hlen elen))
+              (not (s/starts-with raw hdr))
+              (not (equal (sub raw (fx- rlen elen) rlen) end-mk)))
+        nil (sub raw hlen (fx- rlen elen)))))
+
+  ;; Validate complete `--typed` header from byte 0 and post-`end AlienNative` tail, returning exact raw body slice.
+  (def raw-typed-m-slice ((raw str) (typed-mod str)) -> (? str)
+    (let* ((hdr (expected-typed-header typed-mod)) (hlen (len hdr))
+           (ns-mk "\nnamespace AlienNative\n")
+           (t1 (if (not (s/starts-with raw hdr)) -1 (string-find raw ns-mk hlen)))
+           (end-ns "\nend AlienNative\n")
+           (e1 (if (fx< t1 0) -1 (string-find raw end-ns t1))))
+      (if (or (fx< t1 0) (fx< e1 0)) nil
+        (let ((tail (sub raw (fx+ e1 (len end-ns)) (len raw))))
+          (if (valid-typed-tail-p tail typed-mod 0 (len tail)) (sub raw hlen t1) nil)))))
+
+  ;; Compare complete validated headers + raw top-level `M` body slices byte-for-byte directly on in-memory bytes.
+  (def top-m-slices-equal-p ((braw str) (base-mod str) (traw str) (typed-mod str)) -> bool
+    (let ((bs (raw-base-m-slice braw base-mod))
+          (ts (raw-typed-m-slice traw typed-mod)))
+      (and (stringp bs) (stringp ts) (fx> (len bs) 0) (equal bs ts)))))
