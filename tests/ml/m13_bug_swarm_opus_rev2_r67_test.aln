@@ -35,6 +35,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -248,15 +249,14 @@
          (gcc (sh/which "gcc"))
          (ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath tmp))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-         (_ov (check (cat "emit PTX overlays: " (at ov 2)) (fx= 0 (at ov 0))))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (ov-flags (cdr ov))
          (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
          (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= 0 (at lr 0))))
-         (leaves (list (sh/path-join pdir "rt_dlpack_leaves.o") (sh/path-join pdir "rt_dw_stream_leaves.o")))
+         (leaves (append (list (sh/path-join pdir "rt_dlpack_leaves.o") (sh/path-join pdir "rt_dw_stream_leaves.o")) ov-flags))
          (jobs (append (list (job "libalien_ml_rt.so -O2" cc1
-                                  (append (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir)) leaves)
+                                  (append (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden") leaves)
                                   "ext/ml/alien_ml_rt_lib.c" lib (list "-pthread" "-ldl" "-lm"))
                              (job "harness (dlopen)" cc1 (list "-O2" "-Iext/ml") harness h-dl (list h-obj "-pthread" "-ldl")))
                        (append (boundary-jobs (present (list gcc clang) nil) harness tmp)
@@ -264,7 +264,7 @@
                                  nil
                                  (list (job "harness (runtime compiled in, ASan+UBSan)" san-cc
                                             (append (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                                          "-DR67_INPROC" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml")
+                                                          "-DR67_INPROC" "-Iext/ml")
                                                     leaves)
                                             harness h-san (list h-obj "-pthread" "-ldl" "-lm")))))))
          (build-bad (check-builds (sh/run-parallel 3 jobs) 0))

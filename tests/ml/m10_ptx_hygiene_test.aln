@@ -18,6 +18,7 @@
 (import sh :as sh)
 (import fs_safe :as fs-safe)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Assert cond-val is truthy, raising a formatted error otherwise.
 (def- assert-true ((name str) (cond-val any)) -> bool
@@ -154,8 +155,9 @@
                (let ((incs (local-includes-lines (s/split-lines (build-dumper-c-src nil)) nil)))
                  (and (fx= (length incs) 1) (equal (car incs) "alien_ml_rt.c"))))
   (assert-true "PTX extractors link libm, libdl and pthread and enable generated PTX overlays"
-               (let ((cmd (extractor-cc-cmd "cc" "x.c" "x" "ptxdir")))
+               (let ((cmd (extractor-cc-cmd "cc" "x.c" "x" "ptxdir" (list "-DALIEN_ML_HAVE_W2D_LEAVES"))))
                  (and (not (null (member "-DALIEN_ML_HAVE_GENERATED_PTX" cmd)))
+                      (not (null (member "-DALIEN_ML_HAVE_W2D_LEAVES" cmd)))
                       (not (null (member "-Iptxdir" cmd)))
                       (not (null (member "-lm" cmd)))
                       (not (null (member "-ldl" cmd)))
@@ -341,9 +343,9 @@
 
 ;; Return the C11 compile-and-link command shared by every PTX extractor, so the runtime and
 ;; standalone extractors always link the same libm, libdl and pthread set and see generated PTX overlays.
-(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str) (ptx-dir str)) -> (list str)
-  (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
-        c-path "-o" bin-path "-lm" "-ldl" "-lpthread"))
+(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str) (ptx-dir str) (w2f (list str))) -> (list str)
+  (append (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml" c-path)
+          (append w2f (list "-o" bin-path "-lm" "-ldl" "-lpthread"))))
 
 ;; Build the C11 extractor source that includes only ext/ml/alien_ml_rt.c and writes every embedded
 ;; and generated PTX module of its include closure; standalone headers get their own extractors.
@@ -397,7 +399,7 @@
        "}\n"))
 
 ;; Compile and run one extractor per standalone header group in td, returning all dumped module names.
-(def- dump-standalone-groups ((cc str) (td str) (ptx-dir str) (groups (list (pair str (list str))))
+(def- dump-standalone-groups ((cc str) (td str) (ptx-dir str) (w2f (list str)) (groups (list (pair str (list str))))
                               (acc (list str))) -> (list str) (!fs !exec !try)
   (if (null groups)
     acc
@@ -406,14 +408,14 @@
            (c-path (sh/path-join td (cat "dump_" stem ".c")))
            (bin-path (sh/path-join td (cat "dump_" stem)))
            (_w (sh/write-atomic c-path (build-standalone-dumper-c-src header (cdr (car groups))) 384))
-           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir) "")))
+           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir w2f) "")))
       (if (not (fx= (at comp 0) 0))
         (error (cat "C11 standalone dumper compile failed for " header " (headers outside the "
                     "alien_ml_rt.c include closure must be self-contained): " (at comp 2)))
         (let ((run (sh/exec-cmd (list bin-path td) "")))
           (if (not (fx= (at run 0) 0))
             (error (cat "standalone dumper execution failed for " header ": " (at run 2)))
-            (dump-standalone-groups cc td ptx-dir (cdr groups)
+            (dump-standalone-groups cc td ptx-dir w2f (cdr groups)
                                     (append acc (parse-dumped-names (s/split-lines (at run 1)) nil)))))))))
 
 ;; Count `.visible .entry` (or bare `.entry`) kernel declarations in PTX text.
@@ -843,13 +845,14 @@
                   (lambda ()
                     (let* ((ptx-dir (sh/path-join td "gen_ptx"))
                            (_emit (emit-generated-ptx-overlays td ptx-dir))
+                           (w2f (rb/w2-leaf-flags "." td))
                            (gen-entries (s/sort-strings (sys-readdir ptx-dir)))
                            (gen-groups (standalone-array-groups ptx-dir gen-entries nil nil))
                            (_ug (check-unique-groups (append standalone gen-groups) cands))
                            (c-path (sh/path-join td "dump_ptx.c"))
                            (bin-path (sh/path-join td "dump_ptx"))
                            (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))
-                           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir) "")))
+                           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir w2f) "")))
                       (if (not (fx= (at comp 0) 0))
                         (error (cat "C11 dump_ptx compile failed: " (at comp 2)))
                         nil)
@@ -858,8 +861,8 @@
                           (error (cat "dump_ptx execution failed: " (at run 2)))
                           nil)
                         (let* ((dumped (append (parse-dumped-names (s/split-lines (at run 1)) nil)
-                                               (dump-standalone-groups cc td ptx-dir standalone nil)
-                                               (dump-standalone-groups cc td ptx-dir gen-groups nil)))
+                                               (dump-standalone-groups cc td ptx-dir w2f standalone nil)
+                                               (dump-standalone-groups cc td ptx-dir w2f gen-groups nil)))
                                (n-mods (length dumped))
                                (ptxas (find-ptxas-exe))
                                (info (collect-ptx-jobs td dumped 0 nil))

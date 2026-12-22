@@ -586,17 +586,18 @@
          (has-clang (fx> (len fbclang) 0))
          (_skip (if has-clang nil (print "  [SKIP] ASan+UBSan and TSan runtime suites: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)"))))
     (if has-clang
-      (let* ((c-asan (sh/exec-cmd (list fbclang "-std=c11" "-O1" "-g"
-                                        "-fsanitize=address,undefined"
-                                        "-Wall" "-Wextra" "-Werror"
-                                        "ext/ml/alien_ml_rt.c" "-o" asan-bin
-                                        "-pthread" "-ldl" "-lm")
+      (let* ((w2f (rb/w2-leaf-flags "." tmpdir))
+             (c-asan (sh/exec-cmd (append (list fbclang "-std=c11" "-O1" "-g"
+                                                "-fsanitize=address,undefined"
+                                                "-Wall" "-Wextra" "-Werror"
+                                                "ext/ml/alien_ml_rt.c")
+                                          w2f (list "-o" asan-bin "-pthread" "-ldl" "-lm"))
                                   ""))
-             (c-tsan (sh/exec-cmd (list fbclang "-std=c11" "-O1" "-g"
-                                        "-fsanitize=thread"
-                                        "-Wall" "-Wextra" "-Werror"
-                                        "ext/ml/alien_ml_rt.c" "-o" tsan-bin
-                                        "-pthread" "-ldl" "-lm")
+             (c-tsan (sh/exec-cmd (append (list fbclang "-std=c11" "-O1" "-g"
+                                                "-fsanitize=thread"
+                                                "-Wall" "-Wextra" "-Werror"
+                                                "ext/ml/alien_ml_rt.c")
+                                          w2f (list "-o" tsan-bin "-pthread" "-ldl" "-lm"))
                                   "")))
         (assert-eq (cat "compile ASan+UBSan: " (at c-asan 2)) 0 (at c-asan 0))
         (assert-eq (cat "compile TSan: " (at c-tsan 2)) 0 (at c-tsan 0))

@@ -1791,6 +1791,165 @@
           (run-marker-check repo-dir "m19_lt_acc_and_ffi_safetensors_test (LT_GEMM_ACC + FFI safetensors + >=20 live graphs)"
             (list exe) (list (cons "LD_LIBRARY_PATH" ld-val)) "M19_ALL_TESTS_PASSED" tally))))))
 
+;; Runs a table of (name path marker) -O1 main entries in order, threading tally.
+(def- run-o1-entries ((repo-dir str) (alien str) (rows (list (list str))) (tally (list i64)))
+  -> (list i64) (!io !fs-ro !exec)
+  (if (null rows)
+    tally
+    (let ((r (car rows)))
+      (run-o1-entries repo-dir alien (cdr rows)
+        (run-modes-entry repo-dir alien (nth 0 r) (nth 1 r) nil "main" (nth 2 r) (list 'o1) tally)))))
+
+;; Runs a table of (label script marker) alien-run marker checks in order, threading tally.
+(def- run-alien-checks ((repo-dir str) (rows (list (list str))) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)
+  (if (null rows)
+    tally
+    (let ((r (car rows)))
+      (run-alien-checks repo-dir (cdr rows)
+        (run-marker-check repo-dir (nth 0 r) (list "build/alien-run" "--lib-dir" "lib" (nth 1 r)) nil (nth 2 r) tally)))))
+
+;; Runs a table of (label file entry marker) -O1 tests via run-modes-entry.
+(def- run-o1-mixed ((repo-dir str) (alien str) (items (list (list str))) (tally (list i64)))
+  -> (list i64) (!io !exec)
+  (if (null items)
+    tally
+    (let ((it (car items)))
+      (run-o1-mixed repo-dir alien (cdr items)
+        (run-modes-entry repo-dir alien (nth 0 it) (nth 1 it) nil (nth 2 it) (nth 3 it) (list 'o1) tally)))))
+
+;; Runs the M13 CR10..CR19 + M22..M42 recsys/CUDA suites.
+(def- run-m13-recsys-cr ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
+  (run-o1-mixed repo-dir alien
+    (list
+      (list "m13_cr10_plan_lt_gemm_test" "tests/ml/m13_cr10_plan_lt_gemm_test.aln" "xa-cli-main" "M13_CR10_PLAN_LT_GEMM_PASSED")
+      (list "m13_cr10_dlbuf_pcie_peak_test" "tests/ml/m13_cr10_dlbuf_pcie_peak_test.aln" "main" "PASS m13_cr10_dlbuf_pcie_peak_test (cpu)")
+      (list "m13_bp_bug23_recsys_test" "tests/ml/m13_bp_bug23_recsys_test.aln" "main" "[PASS] m13_bp_bug23_recsys_test")
+      (list "m13_cr10_ln_hbm_peak_test" "tests/ml/m13_cr10_ln_hbm_peak_test.aln" "xa-cli-main" "M13_CR10_LN_HBM_PEAK_PASSED")
+      (list "m13_bp_bug24_recsys_test" "tests/ml/m13_bp_bug24_recsys_test.aln" "main" "[PASS] m13_bp_bug24_recsys_test")
+      (list "m13_cr11_sym_gemm_test" "tests/ml/m13_cr11_sym_gemm_test.aln" "main" "M13_CR11_SYM_GEMM_PASS")
+      (list "m13_cr11_optim_guard_test" "tests/ml/m13_cr11_optim_guard_test.aln" "xa-cli-main" "M13_CR11_OPTIM_GUARD_PASS")
+      (list "m13_cr11_bwd_fused_test" "tests/ml/m13_cr11_bwd_fused_test.aln" "main" "M13_CR11_BWD_FUSED_PASS")
+      (list "m13_cr11_dcn_vec8_test" "tests/ml/m13_cr11_dcn_vec8_test.aln" "main" "M13_CR11_DCN_VEC8_PASS")
+      (list "m13_bp_bug25_recsys_test" "tests/ml/m13_bp_bug25_recsys_test.aln" "main" "[PASS] m13_bp_bug25_recsys_test")
+      (list "m13_cr11_jagged_splitcat_test" "tests/ml/m13_cr11_jagged_splitcat_test.aln" "main" "M13_CR11_JAGGED_SPLITCAT_PASS")
+      (list "m13_cr16_jagged_plan_test" "tests/ml/m13_cr16_jagged_plan_test.aln" "main" "M13_CR16_JAGGED_PLAN_PASS")
+      (list "m13_cr11_rope_lnv2_test" "tests/ml/m13_cr11_rope_lnv2_test.aln" "main" "M13_CR11_ROPE_LNV2_PASS")
+      (list "m13_cr11_cg_zerocopy_test" "tests/ml/m13_cr11_cg_zerocopy_test.aln" "xa-cli-main" "M13_CR11_CG_ZEROCOPY_PASS")
+      (list "m13_cr12_session_flash_test" "tests/ml/m13_cr12_session_flash_test.aln" "main" "M13_CR12_SESSION_FLASH_PASS")
+      (list "m13_cr12_plan_wire_test" "tests/ml/m13_cr12_plan_wire_test.aln" "main" "M13_CR12_PLAN_WIRE_PASS")
+      (list "m13_cr12_inproc_plan_test" "tests/ml/m13_cr12_inproc_plan_test.aln" "xa-cli-main" "M13_CR12_INPROC_PLAN_PASS")
+      (list "m13_cr12_lt_autotune_test" "tests/ml/m13_cr12_lt_autotune_test.aln" "xa-cli-main" "M13_CR12_LT_AUTOTUNE_PASS")
+      (list "m13_cr13_mmoe_fused_test" "tests/ml/m13_cr13_mmoe_fused_test.aln" "main" "M13_CR13_MMOE_FUSED_PASS")
+      (list "m13_cr13_dcn_bgrad_wire_test" "tests/ml/m13_cr13_dcn_bgrad_wire_test.aln" "main" "M13_CR13_DCN_BGRAD_WIRE_PASS")
+      (list "m13_cr16_dcn_f32_train_test" "tests/ml/m13_cr16_dcn_f32_train_test.aln" "main" "M13_CR16_DCN_F32_TRAIN_PASS")
+      (list "m13_cr13_seq_peak_test" "tests/ml/m13_cr13_seq_peak_test.aln" "main" "M13_CR13_SEQ_PEAK_PASS")
+      (list "m13_cr14_smem_syncio_test" "tests/ml/m13_cr14_smem_syncio_test.aln" "xa-cli-main" "M13_CR14_SMEM_SYNCIO_PASS")
+      (list "m13_cr14_optim_guard_fused_test" "tests/ml/m13_cr14_optim_guard_fused_test.aln" "main" "M13_CR14_OPTIM_GUARD_FUSED_PASS")
+      (list "m13_cr14_dlrm_fused_test" "tests/ml/m13_cr14_dlrm_fused_test.aln" "main" "M13_CR14_DLRM_FUSED_PASS")
+      (list "cuda_small_batch_recsys_test" "tests/ml/cuda_small_batch_recsys_test.aln" "main" "CUDA_SMALL_BATCH_RECSYS_TEST_PASS")
+      (list "m13_cr14_dcn_tc_gemm_test" "tests/ml/m13_cr14_dcn_tc_gemm_test.aln" "main" "M13_CR14_DCN_TC_GEMM_PASS")
+      (list "m13_cr15_dcn_tc_dyn_test" "tests/ml/m13_cr15_dcn_tc_dyn_test.aln" "xa-cli-main" "M13_CR15_DCN_TC_DYN_PASS")
+      (list "m13_cr16_dcn_tc_16sweep_test" "tests/ml/m13_cr16_dcn_tc_16sweep_test.aln" "xa-cli-main" "M13_CR16_DCN_TC_16SWEEP_PASS")
+      (list "m13_cr15_seq_vec8_wire_test" "tests/ml/m13_cr15_seq_vec8_wire_test.aln" "main" "M13_CR15_SEQ_VEC8_WIRE_PASS")
+      (list "m13_cr16_seq_vec8_sweep_test" "tests/ml/m13_cr16_seq_vec8_sweep_test.aln" "main" "M13_CR16_SEQ_VEC8_SWEEP_PASS")
+      (list "m13_cr17_moe_route_fused_test" "tests/ml/m13_cr17_moe_route_fused_test.aln" "main" "M13_CR17_MOE_ROUTE_FUSED_PASS")
+      (list "m13_cr17_moe_gateup_test" "tests/ml/m13_cr17_moe_gateup_test.aln" "main" "M13_CR17_MOE_GATEUP_PASS")
+      (list "m13_cr17_wukong_fm_fused_test" "tests/ml/m13_cr17_wukong_fm_fused_test.aln" "main" "M13_CR17_WUKONG_FM_FUSED_PASS")
+      (list "m22_cuda_node_tree_test" "tests/ml/m22_cuda_node_tree_test.aln" "main" "M22_CUDA_NODE_TREE_PASS")
+      (list "m25_cuda_listwise_attn_test" "tests/ml/m25_cuda_listwise_attn_test.aln" "main" "M25_CUDA_LISTWISE_ATTN_PASS")
+      (list "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln" "main" "M13_CR17_MMOE_PLE_FUSED_PASS")
+      (list "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln" "main" "M13_CR17_MMOE_PACKED_PASS")
+      (list "m23_cuda_ple_test" "tests/ml/m23_cuda_ple_test.aln" "main" "M23_CUDA_PLE_PASS")
+      (list "m24_cuda_recsys_cross_test" "tests/ml/m24_cuda_recsys_cross_test.aln" "main" "M24_CUDA_RECSYS_CROSS_PASS")
+      (list "m30_cuda_bfm_tc_test" "tests/ml/m30_cuda_bfm_tc_test.aln" "xa-cli-main" "M30_CUDA_BFM_TC_CPU_PASS")
+      (list "m31_cuda_fp8_quant_fused_test" "tests/ml/m31_cuda_fp8_quant_fused_test.aln" "xa-cli-main" "M31_CUDA_FP8_QUANT_FUSED_CPU_PASS")
+      (list "m32_cuda_recsys_fused_ln_test" "tests/ml/m32_cuda_recsys_fused_ln_test.aln" "xa-cli-main" "M32_CUDA_RECSYS_FUSED_LN_CPU_PASS")
+      (list "m35_cuda_recsys_adamw_fused_test" "tests/ml/m35_cuda_recsys_adamw_fused_test.aln" "xa-cli-main" "M35_CUDA_RECSYS_ADAMW_FUSED_CPU_PASS")
+      (list "m33_cuda_recsys_hstu_test" "tests/ml/m33_cuda_recsys_hstu_test.aln" "main" "M33_CUDA_RECSYS_HSTU_CPU_PASS")
+      (list "m36_cuda_fused_swiglu_test" "tests/ml/m36_cuda_fused_swiglu_test.aln" "xa-cli-main" "M36_CUDA_FUSED_SWIGLU_CPU_PASS")
+      (list "m37_cuda_fused_qkv_rope_test" "tests/ml/m37_cuda_fused_qkv_rope_test.aln" "xa-cli-main" "M37_CUDA_FUSED_QKV_ROPE_CPU_PASS")
+      (list "m39_cuda_fused_ce_retrieval_test" "tests/ml/m39_cuda_fused_ce_retrieval_test.aln" "xa-cli-main" "M39_CUDA_FUSED_CE_RETRIEVAL_CPU_PASS")
+      (list "m39_plan_optim_prof_test" "tests/ml/m39_plan_optim_prof_test.aln" "xa-cli-main" "M39_PLAN_OPTIM_PROF_PASS")
+      (list "m39_plan_sparse_multi_test" "tests/ml/m39_plan_sparse_multi_test.aln" "main" "ALL GATES PASSED")
+      (list "m39_plan_swish_ln_test" "tests/ml/m39_plan_swish_ln_test.aln" "main" "ALL m39_plan_swish_ln_test CHECKS PASSED!")
+      (list "m40_cuda_moe_gate_dispatch_test" "tests/ml/m40_cuda_moe_gate_dispatch_test.aln" "xa-cli-main" "M40_CUDA_MOE_GATE_DISPATCH_CPU_PASS")
+      (list "m41_cuda_fused_flash_decode_test" "tests/ml/m41_cuda_fused_flash_decode_test.aln" "xa-cli-main" "M41_CUDA_FUSED_FLASH_DECODE_CPU_PASS")
+      (list "m42_pr1_cuda_ops_test" "tests/ml/m42_pr1_cuda_ops_test.aln" "xa-cli-main" "M42_PR1_CUDA_OPS_CPU_PASS")
+      (list "m38_cuda_gbdt_multitask_test" "tests/ml/m38_cuda_gbdt_multitask_test.aln" "main" "M38_CUDA_GBDT_MULTITASK_CPU_PASS")
+      (list "m34_cuda_gbdt_hist_leafwise_test" "tests/ml/m34_cuda_gbdt_hist_leafwise_test.aln" "main" "M34_CUDA_GBDT_HIST_LEAFWISE_CPU_PASS")
+      (list "m27_cuda_recsys_loss_test" "tests/ml/m27_cuda_recsys_loss_test.aln" "main" "M27_CUDA_RECSYS_LOSS_PASS")
+      (list "m28_cuda_recsys_sparse_emb_test" "tests/ml/m28_cuda_recsys_sparse_emb_test.aln" "main" "M28_CUDA_RECSYS_SPARSE_EMB_PASS")
+      (list "m29_cuda_recsys_mmoe_test" "tests/ml/m29_cuda_recsys_mmoe_test.aln" "main" "M29_CUDA_RECSYS_MMOE_PASS")
+      (list "m26_cuda_gbdt_oblivious_test" "tests/ml/m26_cuda_gbdt_oblivious_test.aln" "main" "M26_CUDA_GBDT_OBLIVIOUS_PASS")
+      (list "m13_cr17_jagged_hstu_perf_test" "tests/ml/m13_cr17_jagged_hstu_perf_test.aln" "main" "M13_CR17_JAGGED_HSTU_PERF_PASS")
+      (list "m13_cr17_seq_sweep2_test" "tests/ml/m13_cr17_seq_sweep2_test.aln" "main" "M13_CR17_SEQ_SWEEP2_PASS")
+      (list "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln" "main" "M13_CR16_SHARDED_UPGRADE_PASS")
+      (list "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln" "main" "M13_CR15_TBE_I32_LT_NOSTALL_PASS")
+      (list "m13_cr15_dlrm_train_fused_test" "tests/ml/m13_cr15_dlrm_train_fused_test.aln" "main" "M13_CR15_DLRM_TRAIN_FUSED_PASS")
+      (list "m13_cr17_dlrm_train_sweep_test" "tests/ml/m13_cr17_dlrm_train_sweep_test.aln" "main" "M13_CR17_DLRM_TRAIN_SWEEP_PASS")
+      (list "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln" "xa-cli-main" "M13_CR9_SERVE_C64_PASSED")
+      (list "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln" "xa-cli-main" "M13_CR9_BF16_KERNELS_PASSED")
+      (list "m13_cr9_async_plan_tbeio_test" "tests/ml/m13_cr9_async_plan_tbeio_test.aln" "main" "CR9-W3 async plan & fused TBE I/O passed")
+      (list "m13_bp_bug21_recsys_test" "tests/ml/m13_bp_bug21_recsys_test.aln" "main" "[PASS] m13_bp_bug21_recsys_test")
+      (list "m13_bp_bug22_recsys_test" "tests/ml/m13_bp_bug22_recsys_test.aln" "main" "[PASS] m13_bp_bug22_recsys_test")
+      (list "m13_cr8_r89_overlap_order_test" "tests/ml/m13_cr8_r89_overlap_order_test.aln" "main" "M13_CR8_R89_OVERLAP_ORDER_PASSED")
+      (list "m13_cr17_moe_v2_test" "tests/ml/m13_cr17_moe_v2_test.aln" "main" "M13_CR17_MOE_V2_PASS")
+      (list "m13_cr18_autolower_test" "tests/ml/m13_cr18_autolower_test.aln" "main" "M13_CR18_AUTOLOWER_PASS")
+      (list "m13_cr18_graph_pool_test" "tests/ml/m13_cr18_graph_pool_test.aln" "main" "M13_CR18_GRAPH_POOL_PASS")
+      (list "m13_cr18_hopper_recsys_test" "tests/ml/m13_cr18_hopper_recsys_test.aln" "main" "M13_CR18_HOPPER_RECSYS_PASS")
+      (list "m13_cr19_dcn_wide_test" "tests/ml/m13_cr19_dcn_wide_test.aln" "xa-cli-main" "M13_CR19_DCN_WIDE_PASS")
+      (list "m13_cr18_nccl_overlap_test" "tests/ml/m13_cr18_nccl_overlap_test.aln" "main" "M13_CR18_NCCL_OVERLAP_PASS")
+      (list "m13_cr19_e2e_trainer_test" "tests/ml/m13_cr19_e2e_trainer_test.aln" "main" "M13_CR19_E2E_TRAINER_PASS")
+      (list "m13_cr19_hopper_pipe_test" "tests/ml/m13_cr19_hopper_pipe_test.aln" "main" "M13_CR19_HOPPER_PIPE_PASS")
+      (list "m13_cr19_hstu_sm90a_test" "tests/ml/m13_cr19_hstu_sm90a_test.aln" "main" "M13_CR19_HSTU_SM90A_PASS")
+      (list "m13_cr19_tbe_quant_test" "tests/ml/m13_cr19_tbe_quant_test.aln" "xa-cli-main" "M13_CR19_TBE_QUANT_PASS")
+      (list "m13_cr19_hstu_prefix_test" "tests/ml/m13_cr19_hstu_prefix_test.aln" "xa-cli-main" "M13_CR19_HSTU_PREFIX_PASS")
+      (list "m13_cr19_emb_cache_test" "tests/ml/m13_cr19_emb_cache_test.aln" "xa-cli-main" "M13_CR19_EMB_CACHE_PASS")
+      (list "m13_cr19_quant_mlp_test" "tests/ml/m13_cr19_quant_mlp_test.aln" "xa-cli-main" "M13_CR19_QUANT_MLP_PASS")
+      (list "m13_cr19_quant_serve_test" "tests/ml/m13_cr19_quant_serve_test.aln" "xa-cli-main" "M13_CR19_QUANT_SERVE_PASS")
+      (list "m13_cr19_serve_pool_test" "tests/ml/m13_cr19_serve_pool_test.aln" "xa-cli-main" "M13_CR19_SERVE_POOL_PASS")
+      (list "m13_cr19_listwise_loss_test" "tests/ml/m13_cr19_listwise_loss_test.aln" "xa-cli-main" "M13_CR19_LISTWISE_LOSS_PASS")
+      (list "m13_cr19_dcn_quant_test" "tests/ml/m13_cr19_dcn_quant_test.aln" "xa-cli-main" "M13_CR19_DCN_QUANT_PASS")
+      (list "m13_cr19_ple_multilevel_test" "tests/ml/m13_cr19_ple_multilevel_test.aln" "xa-cli-main" "M13_CR19_PLE_MULTILEVEL_PASS")
+      (list "m13_cr19_infonce_test" "tests/ml/m13_cr19_infonce_test.aln" "xa-cli-main" "M13_CR19_INFONCE_PASS"))
+    tally))
+
+;; Runs the M13 CR4..CR10 recsys suites.
+(def- run-m13-recsys-base ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
+  (run-o1-entries repo-dir alien
+    (list
+      (list "m13_cr5_tbe_warp_test" "tests/ml/m13_cr5_tbe_warp_test.aln" "M13_CR5_TBE_WARP_PASSED")
+      (list "m13_cr5_tbe_fast_cache_test" "tests/ml/m13_cr5_tbe_fast_cache_test.aln" "M13_CR5_TBE_FAST_CACHE_PASSED")
+      (list "m13_bp_bug8_recsys_test" "tests/ml/m13_bp_bug8_recsys_test.aln" "[PASS] m13_bp_bug8_recsys_test")
+      (list "m13_bp_bug9_recsys_test" "tests/ml/m13_bp_bug9_recsys_test.aln" "[PASS] m13_bp_bug9_recsys_test")
+      (list "m13_bp_bug10_recsys_test" "tests/ml/m13_bp_bug10_recsys_test.aln" "[PASS] m13_bp_bug10_recsys_test")
+      (list "m13_cr4_soak_e2e_test" "tests/ml/m13_cr4_soak_e2e_test.aln" "M13_CR4_SOAK_E2E_PASSED")
+      (list "m13_cr6_graph_topk_multitbe_test" "tests/ml/m13_cr6_graph_topk_multitbe_test.aln" "M13_CR6_GRAPH_TOPK_MULTITBE_CPU_PASSED")
+      (list "m13_cr6_warp_layernorm_test" "tests/ml/m13_cr6_warp_layernorm_test.aln" "M13_CR6_WARP_LAYERNORM_PASSED")
+      (list "m13_cr6_bulk_dma_test" "tests/ml/m13_cr6_bulk_dma_test.aln" "CR6 bulk DMA passed:")
+      (list "m13_bp_bug11_recsys_test" "tests/ml/m13_bp_bug11_recsys_test.aln" "[PASS] m13_bp_bug11_recsys_test")
+      (list "m13_cr6_hstu_fast_test" "tests/ml/m13_cr6_hstu_fast_test.aln" "M13_CR6_HSTU_FAST_PASSED")
+      (list "m13_bp_bug12_recsys_test" "tests/ml/m13_bp_bug12_recsys_test.aln" "[PASS] m13_bp_bug12_recsys_test")
+      (list "m13_bp_bug13_recsys_test" "tests/ml/m13_bp_bug13_recsys_test.aln" "[PASS] m13_bp_bug13_recsys_test")
+      (list "m13_bp_bug14_recsys_test" "tests/ml/m13_bp_bug14_recsys_test.aln" "[PASS] m13_bp_bug14_recsys_test")
+      (list "m13_cr7_bwd_fusion_test" "tests/ml/m13_cr7_bwd_fusion_test.aln" "M13_CR7_BWD_FUSION_PASSED")
+      (list "m13_cr7_fast_topk_test" "tests/ml/m13_cr7_fast_topk_test.aln" "[PASS] m13_cr7_fast_topk_test")
+      (list "m13_bp_bug15_recsys_test" "tests/ml/m13_bp_bug15_recsys_test.aln" "m13_bp_bug15_recsys_test: PASS (11 kernels)")
+      (list "m13_cr7_skinny_gemm_test" "tests/ml/m13_cr7_skinny_gemm_test.aln" "[PASS] m13_cr7_skinny_gemm_test ALL GATES PASSED")
+      (list "m13_cr7_zerocopy_dl_test" "tests/ml/m13_cr7_zerocopy_dl_test.aln" "[PASS] HSTU auto dispatch rule matches the measured A100 decisions")
+      (list "m13_bp_bug16_recsys_test" "tests/ml/m13_bp_bug16_recsys_test.aln" "[PASS] m13_bp_bug16_recsys_test")
+      (list "m13_bp_bug17_recsys_test" "tests/ml/m13_bp_bug17_recsys_test.aln" "M13_BP_BUG17_RECSYS_TEST_OK")
+      (list "m13_cr8_bf16_tensorcore_test" "tests/ml/m13_cr8_bf16_tensorcore_test.aln" "M13_CR8_BF16_TENSORCORE_PASSED")
+      (list "m13_bp_bug18_recsys_test" "tests/ml/m13_bp_bug18_recsys_test.aln" "M13_BP_BUG18_RECSYS_TEST_OK")
+      (list "m13_cr8_topk_fusion_test" "tests/ml/m13_cr8_topk_fusion_test.aln" "M13_CR8_TOPK_FUSION_PASSED")
+      (list "m13_cr8_serving_qps_test" "tests/ml/m13_cr8_serving_qps_test.aln" "M13_CR8_SERVING_QPS_PASSED")
+      (list "m13_cr8_ulbuf_overlap_test" "tests/ml/m13_cr8_ulbuf_overlap_test.aln" "CR8-W2 UlBuf & async overlap passed")
+      (list "m13_bp_bug19_recsys_test" "tests/ml/m13_bp_bug19_recsys_test.aln" "M13_BP_BUG19_RECSYS_ALL_PASSED")
+      (list "m13_bp_bug20_recsys_test" "tests/ml/m13_bp_bug20_recsys_test.aln" "[PASS] m13_bp_bug20_recsys_test")
+      (list "m13_cr9_bf16_fullmodel_test" "tests/ml/m13_cr9_bf16_fullmodel_test.aln" "M13_CR9_BF16_FULLMODEL_PASSED")
+      (list "m13_cr10_bf16_pure_fusion_test" "tests/ml/m13_cr10_bf16_pure_fusion_test.aln" "M13_CR10_BF16_PURE_FUSION_TEST_PASS"))
+    tally))
+
 ;; Runs the M13 suite: static-plan, scale smoke, PyTorch/FX import, in-process FFI drivers, GPU plan perf,
 ;; A100 parity, Lean 4 ML proof checks, T12 gradual-typing regressions, and cross-backend / hybrid TBE suites.
 (def- run-m13 ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
@@ -1814,122 +1973,70 @@
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m14_shampoo_ffi_test.aln") nil
         "M14_SHAMPOO_FFI_ALL_TESTS_PASSED")
       (run-marker-check repo-dir "recsys_layers pure --caps none unit + autograd tests"
-        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m14_recsys_layers_test.aln"
-              "--run" "main")
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m14_recsys_layers_test.aln" "--run" "main")
         nil "M14_RECSYS_LAYERS_OK")
       (run-marker-check repo-dir "quant_ptq pure --caps none unit tests"
-        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_quant_ptq_test.aln"
-              "--run" "main")
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_quant_ptq_test.aln" "--run" "main")
         nil "M15_QUANT_PTQ_OK")
       (run-marker-check repo-dir "dmp_shard pure --caps none unit tests"
-        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_dmp_shard_test.aln"
-              "--run" "main")
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_dmp_shard_test.aln" "--run" "main")
         nil "M15_DMP_SHARD_OK")
-      (run-marker-check repo-dir "quant_matmul + nccl_alltoall FFI (CPU and mock CUDA/NCCL)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_quant_dist_ffi_test.aln") nil
-        "M15_QUANT_DIST_FFI_OK")
-      (run-marker-check repo-dir "swish_ln + fp8 quant FFI (CPU and mock CUDA/capture)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m16_swish_ln_ffi_test.aln") nil
-        "M16_SWISH_LN_FFI_OK")
-      (run-marker-check repo-dir "sm90a wgmma jagged attn + grouped gemm FFI (CPU and mock CUDA/capture)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") nil
-        "M17_SM90A_WGMMA_FFI_OK")
-      (run-marker-check repo-dir "Hopper sm_90a Pure-Alien PTX emitters, ISA primitives & host suite (test-hopper-soc)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m30_hopper_sm90a_pure_aln_test.aln") nil
-        "M30_HOPPER_SM90A_PURE_ALN_OK")
-      (run-marker-check repo-dir "Hopper sm_90a Batch 2 Pure-Alien PTX emitters (30 entries) & host C-ABI guards"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m31_hopper_batch2_pure_aln_test.aln") nil
-        "M31_HOPPER_BATCH2_PURE_ALN_OK")
-      (run-marker-check repo-dir "Hopper sm_90a Batch 1 Pure-Alien PTX emitters (43 entries) & host C-ABI guards"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m32_hopper_batch1_pure_aln_test.aln") nil
-        "M32_HOPPER_BATCH1_PURE_ALN_OK")
-      (run-marker-check repo-dir "AlienFSM sm_80 Pure-Alien PTX 7.0 emitters (4 entries) & host C-ABI guards"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m33_fsm_cuda_pure_aln_test.aln") nil
-        "M33_FSM_CUDA_PURE_ALN_OK")
-      (run-marker-check repo-dir "AlienAudio-GPU sm_80/sm_90a Pure-Alien PTX 8.5 emitters (60/61 entries, --caps none)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m34_audio_gpu_ptx_test.aln") nil
-        "M34_AUDIO_GPU_PTX_OK")
-      (run-marker-check repo-dir "AlienEmbed sm_80 Pure-Alien PTX 7.0 emitters (32 entries), safetensors & 3-slot C-ABI"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m34_embed_cuda_pure_aln_test.aln") nil
-        "M34_EMBED_CUDA_PURE_ALN_OK")
-      (run-marker-check repo-dir "AlienVLM sm_80/sm_90a Pure-Alien PTX 7.0/8.5 emitters (41 entries), safetensors & C11 ABI"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m35_vlm_cuda_pure_aln_test.aln") nil
-        "M35_VLM_CUDA_PURE_ALN_OK")
-      (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
-        "M18_FP8_LT_FFI_OK")
+      (run-alien-checks repo-dir
+        (list
+          (list "quant_matmul + nccl_alltoall FFI (CPU and mock CUDA/NCCL)" "tests/ml/m15_quant_dist_ffi_test.aln" "M15_QUANT_DIST_FFI_OK")
+          (list "swish_ln + fp8 quant FFI (CPU and mock CUDA/capture)" "tests/ml/m16_swish_ln_ffi_test.aln" "M16_SWISH_LN_FFI_OK")
+          (list "sm90a wgmma jagged attn + grouped gemm FFI (CPU and mock CUDA/capture)" "tests/ml/m17_sm90a_wgmma_ffi_test.aln" "M17_SM90A_WGMMA_FFI_OK")
+          (list "Hopper sm_90a Pure-Alien PTX emitters & host suite (test-hopper-soc)" "tests/ml/m30_hopper_sm90a_pure_aln_test.aln" "M30_HOPPER_SM90A_PURE_ALN_OK")
+          (list "Hopper sm_90a Batch 2 Pure-Alien PTX emitters (30 entries) & C-ABI guards" "tests/ml/m31_hopper_batch2_pure_aln_test.aln" "M31_HOPPER_BATCH2_PURE_ALN_OK")
+          (list "Hopper sm_90a Batch 1 Pure-Alien PTX emitters (43 entries) & C-ABI guards" "tests/ml/m32_hopper_batch1_pure_aln_test.aln" "M32_HOPPER_BATCH1_PURE_ALN_OK")
+          (list "AlienFSM sm_80 Pure-Alien PTX 7.0 emitters (4 entries) & C-ABI guards" "tests/ml/m33_fsm_cuda_pure_aln_test.aln" "M33_FSM_CUDA_PURE_ALN_OK")
+          (list "AlienAudio-GPU sm_80/sm_90a Pure-Alien PTX 8.5 emitters (60/61 entries)" "tests/ml/m34_audio_gpu_ptx_test.aln" "M34_AUDIO_GPU_PTX_OK")
+          (list "AlienEmbed sm_80 Pure-Alien PTX 7.0 emitters (32 entries) & 3-slot C-ABI" "tests/ml/m34_embed_cuda_pure_aln_test.aln" "M34_EMBED_CUDA_PURE_ALN_OK")
+          (list "AlienVLM sm_80/sm_90a Pure-Alien PTX 7.0/8.5 emitters (41 entries)" "tests/ml/m35_vlm_cuda_pure_aln_test.aln" "M35_VLM_CUDA_PURE_ALN_OK")
+          (list "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)" "tests/ml/m18_fp8_lt_ffi_test.aln" "M18_FP8_LT_FFI_OK")))
       (run-m19-lt-acc-ffi repo-dir alien tmp-dir)
       (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps try)"
-        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
-        "M19_EVAL_RECSYS_OK")
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil "M19_EVAL_RECSYS_OK")
       (run-marker-check repo-dir "recsys convex logit blending, shrunk group Platt, residual correlation & OOF CV (--caps try)"
-        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil
-        "M20_ENSEMBLE_RECSYS_OK")
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil "M20_ENSEMBLE_RECSYS_OK")
       (run-marker-check repo-dir "tabular & recsys layers: PLE quantile embeddings, NODE oblivious trees & dense bilinear FM (--caps try)"
-        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m21_tabular_layers_test.aln" "--run" "main") nil
-        "M21_TABULAR_LAYERS_OK")
-      (run-marker-check repo-dir "SET_TF32 + plan-level CUDAGraph + fused multi-tensor ADAMW_MULTI_STEP (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tf32_plan_adamw_test.aln") nil
-        "m15_tf32_plan_adamw_test")
-      (run-marker-check repo-dir "FFI + DLPack TF32 & ADAMW_MULTI_STEP C regression suite (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tf32_adamw_dlpack_test.aln") nil
-        "m15_tf32_adamw_dlpack_test")
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m21_tabular_layers_test.aln" "--run" "main") nil "M21_TABULAR_LAYERS_OK")
+      (run-alien-checks repo-dir
+        (list
+          (list "SET_TF32 + plan-level CUDAGraph + fused multi-tensor ADAMW_MULTI_STEP" "tests/ml/m15_tf32_plan_adamw_test.aln" "m15_tf32_plan_adamw_test")
+          (list "FFI + DLPack TF32 & ADAMW_MULTI_STEP C regression suite (GPU / CPU-SKIP)" "tests/ml/m15_tf32_adamw_dlpack_test.aln" "m15_tf32_adamw_dlpack_test")))
       (run-marker-check repo-dir "oblivious & leaf-wise histogram GBDT, NaN routing, bounds & extreme-scale hardening (--caps try)"
-        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m22_gbdt_test.aln" "--run" "main") nil
-        "M22_GBDT_OK")
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m22_gbdt_test.aln" "--run" "main") nil "M22_GBDT_OK")
       (run-marker-check repo-dir "MSL-13 4-GPU live HTTP/SSE serving parity, radix prefix cache & schema check (GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_live_serving_oss_parity_test.aln")
-        (list (cons "ALIEN_ML_SHM" "0"))
-        "m15_msl_4gpu_live_serving_oss")
-      (run-marker-check repo-dir "MSL-14 2x H100 NV18 (sm_90a) artifact & live parity (JSON audit + GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_2xh100_sm90a_oss_parity_test.aln") nil
-        "m15_msl_2xh100_sm90a_oss_parity_test")
-      (run-marker-check repo-dir "Sparse replay marks for graph-captured NCCL collectives: exact replays, hang bound, refusal (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_dist_graph_sparse_marks_test.aln") nil
-        "m15_dist_graph_sparse_marks_test")
-      (run-marker-check repo-dir "SET_DETERMINISTIC bitwise BF16 backward: embedding + FlashAttention dQ, 50-step training & resume (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_det_bwd_test.aln") nil
-        "[PASS] m15_det_bwd_test")
-      (run-marker-check repo-dir "Packed-PTX size diet: make ml-runtime sizes, size ratchet, codec round trip & fail-closed, mock-CUDA, live GPU (CPU / GPU)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_ptx_diet_test.aln") nil
-        "[PASS] m15_ptx_diet_test")
-      (run-marker-check repo-dir "A100 2,000-step BF16 training soak, checkpoint replay & 4-GPU lockstep (JSON audit; --live-full on GPUs)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_a100_long_horizon_train_test.aln") nil
-        "[PASS] m15_a100_long_horizon_train_test (CPU JSON audit)")
+        (list (cons "ALIEN_ML_SHM" "0")) "m15_msl_4gpu_live_serving_oss")
+      (run-alien-checks repo-dir
+        (list
+          (list "MSL-14 2x H100 NV18 (sm_90a) artifact & live parity (JSON audit + GPU / CPU-SKIP)" "tests/ml/m15_msl_2xh100_sm90a_oss_parity_test.aln" "m15_msl_2xh100_sm90a_oss_parity_test")
+          (list "Sparse replay marks for graph-captured NCCL collectives (GPU / CPU-SKIP)" "tests/ml/m15_dist_graph_sparse_marks_test.aln" "m15_dist_graph_sparse_marks_test")
+          (list "SET_DETERMINISTIC bitwise BF16 backward: embedding + FlashAttn dQ (GPU / CPU-SKIP)" "tests/ml/m15_det_bwd_test.aln" "[PASS] m15_det_bwd_test")
+          (list "Packed-PTX size diet: make ml-runtime sizes, codec round trip & fail-closed" "tests/ml/m15_ptx_diet_test.aln" "[PASS] m15_ptx_diet_test")
+          (list "W2D CUDA kernels + XFORM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/m18_w2d_kernels_xform_fs_test.aln" "M18_W2D_KERNELS_XFORM_FS_OK")
+          (list "W2G FFI/MoE/Pretrain/AWQ freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/m18_w2g_ffi_moe_awq_fs_test.aln" "M18_W2G_FFI_MOE_AWQ_FS_OK")
+          (list "A100 2,000-step BF16 training soak & 4-GPU lockstep (JSON audit; --live-full)" "tests/ml/m15_a100_long_horizon_train_test.aln" "[PASS] m15_a100_long_horizon_train_test (CPU JSON audit)")
+          (list "MSL-15 4x B300 Blackwell Ultra sm_103 + Grace aarch64 parity & schema gate" "tests/ml/m15_msl_4xgb300_blackwell_oss_parity_test.aln" "PASS m15_msl_4xgb300_blackwell_oss_parity_test")
+          (list "MSL-15 CP/Ring atomic LIFO rollback & 2-rank commit-vote regression" "tests/ml/m15_cp_rollback_test.aln" "PASS m15_cp_rollback_test")))
       (run-marker-check repo-dir "MSL-13 TP4 OpenAI server & engine soundness hardening"
-        (list "build/alien" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m15_tp4_oai_hardening_test.aln" "--run" "main") nil
-        "M15_TP4_OAI_HARDENING_PASS")
+        (list "build/alien" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m15_tp4_oai_hardening_test.aln" "--run" "main") nil "M15_TP4_OAI_HARDENING_PASS")
       (run-marker-check repo-dir "MSL-13 TP4 OpenAI fuzz, staggered-arrival abort-storm soak & live multi-row dec-DMA parity (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tp4_oai_fuzz_soak_test.aln")
-        (list (cons "ALIEN_ML_SHM" "0"))
-        "M15_TP4_OAI_FUZZ_SOAK_PASS")
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tp4_oai_fuzz_soak_test.aln") (list (cons "ALIEN_ML_SHM" "0")) "M15_TP4_OAI_FUZZ_SOAK_PASS")
       (run-marker-check repo-dir "MSL-13 alien-serve CLI, OpenAI stop / max_completion_tokens / multi-part chat & tight-KV LIFO preemption (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tp4_serve_ux_preempt_test.aln")
-        (list (cons "ALIEN_ML_SHM" "0"))
-        "M15_TP4_SERVE_UX_PREEMPT_PASS")
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tp4_serve_ux_preempt_test.aln") (list (cons "ALIEN_ML_SHM" "0")) "M15_TP4_SERVE_UX_PREEMPT_PASS")
       (run-marker-check repo-dir "MSL-13b 4-GPU 235B MoE live HTTP/SSE serving parity, 16:1 GQA & KV churn check (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln")
-        (list (cons "ALIEN_ML_SHM" "0"))
-        "m15_msl_4gpu_235b_live_serving_oss")
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln") (list (cons "ALIEN_ML_SHM" "0")) "m15_msl_4gpu_235b_live_serving_oss")
       (run-marker-check repo-dir "MSL-16 4-GPU single-process 70B GRPO/DPO RL parity & schema check (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln")
-        (list (cons "ALIEN_ML_SHM" "0"))
-        "m15_msl_4gpu_70b_grpo_oss")
-      (run-marker-check repo-dir "MSL-15 4x B300 Blackwell Ultra sm_103 + Grace aarch64 parity & schema gate (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4xgb300_blackwell_oss_parity_test.aln") nil
-        "PASS m15_msl_4xgb300_blackwell_oss_parity_test")
-      (run-marker-check repo-dir "MSL-15 CP/Ring atomic LIFO rollback & 2-rank last-slot commit-vote regression (CPU mock-CUDA / GPU)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_cp_rollback_test.aln") nil
-        "PASS m15_cp_rollback_test")
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln") (list (cons "ALIEN_ML_SHM" "0")) "m15_msl_4gpu_70b_grpo_oss")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
-        "[PASS] m13_ffi_inproc_rt_test")
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil "[PASS] m13_ffi_inproc_rt_test")
       (run-marker-check repo-dir "m13_bug_swarm_opus_rev2_r67_test (in-process lifecycle, runtime_ffi --link-exe driver)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln") nil
-        "[PASS] m13_bug_swarm_opus_rev2_r67_test")
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln") nil "[PASS] m13_bug_swarm_opus_rev2_r67_test")
       (run-gpu-plan-perf repo-dir alien
-        (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0"))
-        (ml-modes))
+        (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))
       (run-gpu-plan-perf-spoof repo-dir alien tmp-dir)
       (run-fp8 repo-dir alien)
       (run-modes-entry repo-dir alien "m13_cr5_bulk_io_test" "tests/ml/m13_cr5_bulk_io_test.aln"
@@ -1937,267 +2044,22 @@
       (run-modes-entry repo-dir alien "m13_cr5_compile_fast_recsys_test" "tests/ml/m13_cr5_compile_fast_recsys_test.aln"
         nil "main" "M13_CR5_COMPILE_FAST_RECSYS_CPU_PASSED" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_cr5_cgraph_colred_test"
-        "tests/ml/m13_cr5_cgraph_colred_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
-        "M13_CR5_CGRAPH_COLRED_PASSED")
-      (run-modes-entry repo-dir alien "m13_cr5_tbe_warp_test" "tests/ml/m13_cr5_tbe_warp_test.aln"
-        nil "main" "M13_CR5_TBE_WARP_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr5_tbe_fast_cache_test" "tests/ml/m13_cr5_tbe_fast_cache_test.aln"
-        nil "main" "M13_CR5_TBE_FAST_CACHE_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug8_recsys_test" "tests/ml/m13_bp_bug8_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug8_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug9_recsys_test" "tests/ml/m13_bp_bug9_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug9_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug10_recsys_test" "tests/ml/m13_bp_bug10_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug10_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr4_soak_e2e_test" "tests/ml/m13_cr4_soak_e2e_test.aln"
-        nil "main" "M13_CR4_SOAK_E2E_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr6_graph_topk_multitbe_test" "tests/ml/m13_cr6_graph_topk_multitbe_test.aln"
-        nil "main" "M13_CR6_GRAPH_TOPK_MULTITBE_CPU_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr6_warp_layernorm_test" "tests/ml/m13_cr6_warp_layernorm_test.aln"
-        nil "main" "M13_CR6_WARP_LAYERNORM_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr6_bulk_dma_test" "tests/ml/m13_cr6_bulk_dma_test.aln"
-        nil "main" "CR6 bulk DMA passed:" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug11_recsys_test" "tests/ml/m13_bp_bug11_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug11_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr6_hstu_fast_test" "tests/ml/m13_cr6_hstu_fast_test.aln"
-        nil "main" "M13_CR6_HSTU_FAST_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug12_recsys_test" "tests/ml/m13_bp_bug12_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug12_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug13_recsys_test" "tests/ml/m13_bp_bug13_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug13_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug14_recsys_test" "tests/ml/m13_bp_bug14_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug14_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr7_bwd_fusion_test" "tests/ml/m13_cr7_bwd_fusion_test.aln"
-        nil "main" "M13_CR7_BWD_FUSION_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr7_fast_topk_test" "tests/ml/m13_cr7_fast_topk_test.aln"
-        nil "main" "[PASS] m13_cr7_fast_topk_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug15_recsys_test" "tests/ml/m13_bp_bug15_recsys_test.aln"
-        nil "main" "m13_bp_bug15_recsys_test: PASS (11 kernels)" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr7_skinny_gemm_test" "tests/ml/m13_cr7_skinny_gemm_test.aln"
-        nil "main" "[PASS] m13_cr7_skinny_gemm_test ALL GATES PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr7_zerocopy_dl_test" "tests/ml/m13_cr7_zerocopy_dl_test.aln"
-        nil "main" "[PASS] HSTU auto dispatch rule matches the measured A100 decisions" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug16_recsys_test" "tests/ml/m13_bp_bug16_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug16_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug17_recsys_test" "tests/ml/m13_bp_bug17_recsys_test.aln"
-        nil "main" "M13_BP_BUG17_RECSYS_TEST_OK" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr8_bf16_tensorcore_test" "tests/ml/m13_cr8_bf16_tensorcore_test.aln"
-        nil "main" "M13_CR8_BF16_TENSORCORE_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug18_recsys_test" "tests/ml/m13_bp_bug18_recsys_test.aln"
-        nil "main" "M13_BP_BUG18_RECSYS_TEST_OK" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr8_topk_fusion_test" "tests/ml/m13_cr8_topk_fusion_test.aln"
-        nil "main" "M13_CR8_TOPK_FUSION_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr8_serving_qps_test" "tests/ml/m13_cr8_serving_qps_test.aln"
-        nil "main" "M13_CR8_SERVING_QPS_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr8_ulbuf_overlap_test" "tests/ml/m13_cr8_ulbuf_overlap_test.aln"
-        nil "main" "CR8-W2 UlBuf & async overlap passed" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug19_recsys_test" "tests/ml/m13_bp_bug19_recsys_test.aln"
-        nil "main" "M13_BP_BUG19_RECSYS_ALL_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug20_recsys_test" "tests/ml/m13_bp_bug20_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug20_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr9_bf16_fullmodel_test" "tests/ml/m13_cr9_bf16_fullmodel_test.aln"
-        nil "main" "M13_CR9_BF16_FULLMODEL_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr10_bf16_pure_fusion_test" "tests/ml/m13_cr10_bf16_pure_fusion_test.aln"
-        nil "main" "M13_CR10_BF16_PURE_FUSION_TEST_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr10_plan_lt_gemm_test" "tests/ml/m13_cr10_plan_lt_gemm_test.aln"
-        nil "xa-cli-main" "M13_CR10_PLAN_LT_GEMM_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr10_dlbuf_pcie_peak_test" "tests/ml/m13_cr10_dlbuf_pcie_peak_test.aln"
-        nil "main" "PASS m13_cr10_dlbuf_pcie_peak_test (cpu)" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug23_recsys_test" "tests/ml/m13_bp_bug23_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug23_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr10_ln_hbm_peak_test" "tests/ml/m13_cr10_ln_hbm_peak_test.aln"
-        nil "xa-cli-main" "M13_CR10_LN_HBM_PEAK_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug24_recsys_test" "tests/ml/m13_bp_bug24_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug24_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr11_sym_gemm_test" "tests/ml/m13_cr11_sym_gemm_test.aln"
-        nil "main" "M13_CR11_SYM_GEMM_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr11_optim_guard_test" "tests/ml/m13_cr11_optim_guard_test.aln"
-        nil "xa-cli-main" "M13_CR11_OPTIM_GUARD_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr11_bwd_fused_test" "tests/ml/m13_cr11_bwd_fused_test.aln"
-        nil "main" "M13_CR11_BWD_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr11_dcn_vec8_test" "tests/ml/m13_cr11_dcn_vec8_test.aln"
-        nil "main" "M13_CR11_DCN_VEC8_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug25_recsys_test" "tests/ml/m13_bp_bug25_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug25_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr11_jagged_splitcat_test" "tests/ml/m13_cr11_jagged_splitcat_test.aln"
-        nil "main" "M13_CR11_JAGGED_SPLITCAT_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr16_jagged_plan_test" "tests/ml/m13_cr16_jagged_plan_test.aln"
-        nil "main" "M13_CR16_JAGGED_PLAN_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr11_rope_lnv2_test" "tests/ml/m13_cr11_rope_lnv2_test.aln"
-        nil "main" "M13_CR11_ROPE_LNV2_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr11_cg_zerocopy_test" "tests/ml/m13_cr11_cg_zerocopy_test.aln"
-        nil "xa-cli-main" "M13_CR11_CG_ZEROCOPY_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr12_session_flash_test" "tests/ml/m13_cr12_session_flash_test.aln"
-        nil "main" "M13_CR12_SESSION_FLASH_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr12_plan_wire_test" "tests/ml/m13_cr12_plan_wire_test.aln"
-        nil "main" "M13_CR12_PLAN_WIRE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr12_inproc_plan_test" "tests/ml/m13_cr12_inproc_plan_test.aln"
-        nil "xa-cli-main" "M13_CR12_INPROC_PLAN_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr12_lt_autotune_test" "tests/ml/m13_cr12_lt_autotune_test.aln"
-        nil "xa-cli-main" "M13_CR12_LT_AUTOTUNE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr13_mmoe_fused_test" "tests/ml/m13_cr13_mmoe_fused_test.aln"
-        nil "main" "M13_CR13_MMOE_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr13_dcn_bgrad_wire_test" "tests/ml/m13_cr13_dcn_bgrad_wire_test.aln"
-        nil "main" "M13_CR13_DCN_BGRAD_WIRE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr16_dcn_f32_train_test" "tests/ml/m13_cr16_dcn_f32_train_test.aln"
-        nil "main" "M13_CR16_DCN_F32_TRAIN_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr13_seq_peak_test" "tests/ml/m13_cr13_seq_peak_test.aln"
-        nil "main" "M13_CR13_SEQ_PEAK_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr14_smem_syncio_test" "tests/ml/m13_cr14_smem_syncio_test.aln"
-        nil "xa-cli-main" "M13_CR14_SMEM_SYNCIO_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr14_optim_guard_fused_test" "tests/ml/m13_cr14_optim_guard_fused_test.aln"
-        nil "main" "M13_CR14_OPTIM_GUARD_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr14_dlrm_fused_test" "tests/ml/m13_cr14_dlrm_fused_test.aln"
-        nil "main" "M13_CR14_DLRM_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "cuda_small_batch_recsys_test" "tests/ml/cuda_small_batch_recsys_test.aln"
-        nil "main" "CUDA_SMALL_BATCH_RECSYS_TEST_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr14_dcn_tc_gemm_test" "tests/ml/m13_cr14_dcn_tc_gemm_test.aln"
-        nil "main" "M13_CR14_DCN_TC_GEMM_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr15_dcn_tc_dyn_test" "tests/ml/m13_cr15_dcn_tc_dyn_test.aln"
-        nil "xa-cli-main" "M13_CR15_DCN_TC_DYN_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr16_dcn_tc_16sweep_test" "tests/ml/m13_cr16_dcn_tc_16sweep_test.aln"
-        nil "xa-cli-main" "M13_CR16_DCN_TC_16SWEEP_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr15_seq_vec8_wire_test" "tests/ml/m13_cr15_seq_vec8_wire_test.aln"
-        nil "main" "M13_CR15_SEQ_VEC8_WIRE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr16_seq_vec8_sweep_test" "tests/ml/m13_cr16_seq_vec8_sweep_test.aln"
-        nil "main" "M13_CR16_SEQ_VEC8_SWEEP_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_moe_route_fused_test" "tests/ml/m13_cr17_moe_route_fused_test.aln"
-        nil "main" "M13_CR17_MOE_ROUTE_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_moe_gateup_test" "tests/ml/m13_cr17_moe_gateup_test.aln"
-        nil "main" "M13_CR17_MOE_GATEUP_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_wukong_fm_fused_test" "tests/ml/m13_cr17_wukong_fm_fused_test.aln"
-        nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m22_cuda_node_tree_test" "tests/ml/m22_cuda_node_tree_test.aln"
-        nil "main" "M22_CUDA_NODE_TREE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m25_cuda_listwise_attn_test" "tests/ml/m25_cuda_listwise_attn_test.aln"
-        nil "main" "M25_CUDA_LISTWISE_ATTN_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
-        nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"
-        nil "main" "M13_CR17_MMOE_PACKED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m23_cuda_ple_test" "tests/ml/m23_cuda_ple_test.aln"
-        nil "main" "M23_CUDA_PLE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m24_cuda_recsys_cross_test" "tests/ml/m24_cuda_recsys_cross_test.aln"
-        nil "main" "M24_CUDA_RECSYS_CROSS_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m30_cuda_bfm_tc_test" "tests/ml/m30_cuda_bfm_tc_test.aln"
-        nil "xa-cli-main" "M30_CUDA_BFM_TC_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m31_cuda_fp8_quant_fused_test" "tests/ml/m31_cuda_fp8_quant_fused_test.aln"
-        nil "xa-cli-main" "M31_CUDA_FP8_QUANT_FUSED_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m32_cuda_recsys_fused_ln_test" "tests/ml/m32_cuda_recsys_fused_ln_test.aln"
-        nil "xa-cli-main" "M32_CUDA_RECSYS_FUSED_LN_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m35_cuda_recsys_adamw_fused_test" "tests/ml/m35_cuda_recsys_adamw_fused_test.aln"
-        nil "xa-cli-main" "M35_CUDA_RECSYS_ADAMW_FUSED_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m33_cuda_recsys_hstu_test" "tests/ml/m33_cuda_recsys_hstu_test.aln"
-        nil "main" "M33_CUDA_RECSYS_HSTU_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m36_cuda_fused_swiglu_test" "tests/ml/m36_cuda_fused_swiglu_test.aln"
-        nil "xa-cli-main" "M36_CUDA_FUSED_SWIGLU_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m37_cuda_fused_qkv_rope_test" "tests/ml/m37_cuda_fused_qkv_rope_test.aln"
-        nil "xa-cli-main" "M37_CUDA_FUSED_QKV_ROPE_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m39_cuda_fused_ce_retrieval_test" "tests/ml/m39_cuda_fused_ce_retrieval_test.aln"
-        nil "xa-cli-main" "M39_CUDA_FUSED_CE_RETRIEVAL_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m39_plan_optim_prof_test" "tests/ml/m39_plan_optim_prof_test.aln"
-        nil "xa-cli-main" "M39_PLAN_OPTIM_PROF_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m39_plan_sparse_multi_test" "tests/ml/m39_plan_sparse_multi_test.aln"
-        nil "main" "ALL GATES PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m39_plan_swish_ln_test" "tests/ml/m39_plan_swish_ln_test.aln"
-        nil "main" "ALL m39_plan_swish_ln_test CHECKS PASSED!" (list 'o1))
-      (run-modes-entry repo-dir alien "m40_cuda_moe_gate_dispatch_test" "tests/ml/m40_cuda_moe_gate_dispatch_test.aln"
-        nil "xa-cli-main" "M40_CUDA_MOE_GATE_DISPATCH_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m41_cuda_fused_flash_decode_test" "tests/ml/m41_cuda_fused_flash_decode_test.aln"
-        nil "xa-cli-main" "M41_CUDA_FUSED_FLASH_DECODE_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m42_pr1_cuda_ops_test" "tests/ml/m42_pr1_cuda_ops_test.aln"
-        nil "xa-cli-main" "M42_PR1_CUDA_OPS_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m38_cuda_gbdt_multitask_test" "tests/ml/m38_cuda_gbdt_multitask_test.aln"
-        nil "main" "M38_CUDA_GBDT_MULTITASK_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m34_cuda_gbdt_hist_leafwise_test" "tests/ml/m34_cuda_gbdt_hist_leafwise_test.aln"
-        nil "main" "M34_CUDA_GBDT_HIST_LEAFWISE_CPU_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m27_cuda_recsys_loss_test" "tests/ml/m27_cuda_recsys_loss_test.aln"
-        nil "main" "M27_CUDA_RECSYS_LOSS_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m28_cuda_recsys_sparse_emb_test" "tests/ml/m28_cuda_recsys_sparse_emb_test.aln"
-        nil "main" "M28_CUDA_RECSYS_SPARSE_EMB_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m29_cuda_recsys_mmoe_test" "tests/ml/m29_cuda_recsys_mmoe_test.aln"
-        nil "main" "M29_CUDA_RECSYS_MMOE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m26_cuda_gbdt_oblivious_test" "tests/ml/m26_cuda_gbdt_oblivious_test.aln"
-        nil "main" "M26_CUDA_GBDT_OBLIVIOUS_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_jagged_hstu_perf_test" "tests/ml/m13_cr17_jagged_hstu_perf_test.aln"
-        nil "main" "M13_CR17_JAGGED_HSTU_PERF_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_seq_sweep2_test" "tests/ml/m13_cr17_seq_sweep2_test.aln"
-        nil "main" "M13_CR17_SEQ_SWEEP2_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
-        nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"
-        nil "main" "M13_CR15_TBE_I32_LT_NOSTALL_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr15_dlrm_train_fused_test" "tests/ml/m13_cr15_dlrm_train_fused_test.aln"
-        nil "main" "M13_CR15_DLRM_TRAIN_FUSED_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_dlrm_train_sweep_test" "tests/ml/m13_cr17_dlrm_train_sweep_test.aln"
-        nil "main" "M13_CR17_DLRM_TRAIN_SWEEP_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
-        nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"
-        nil "xa-cli-main" "M13_CR9_BF16_KERNELS_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr9_async_plan_tbeio_test" "tests/ml/m13_cr9_async_plan_tbeio_test.aln"
-        nil "main" "CR9-W3 async plan & fused TBE I/O passed" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug21_recsys_test" "tests/ml/m13_bp_bug21_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug21_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_bp_bug22_recsys_test" "tests/ml/m13_bp_bug22_recsys_test.aln"
-        nil "main" "[PASS] m13_bp_bug22_recsys_test" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr8_r89_overlap_order_test" "tests/ml/m13_cr8_r89_overlap_order_test.aln"
-        nil "main" "M13_CR8_R89_OVERLAP_ORDER_PASSED" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr17_moe_v2_test" "tests/ml/m13_cr17_moe_v2_test.aln"
-        nil "main" "M13_CR17_MOE_V2_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr18_autolower_test" "tests/ml/m13_cr18_autolower_test.aln"
-        nil "main" "M13_CR18_AUTOLOWER_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr18_graph_pool_test" "tests/ml/m13_cr18_graph_pool_test.aln"
-        nil "main" "M13_CR18_GRAPH_POOL_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr18_hopper_recsys_test" "tests/ml/m13_cr18_hopper_recsys_test.aln"
-        nil "main" "M13_CR18_HOPPER_RECSYS_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_dcn_wide_test" "tests/ml/m13_cr19_dcn_wide_test.aln"
-        nil "xa-cli-main" "M13_CR19_DCN_WIDE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr18_nccl_overlap_test" "tests/ml/m13_cr18_nccl_overlap_test.aln"
-        nil "main" "M13_CR18_NCCL_OVERLAP_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_e2e_trainer_test" "tests/ml/m13_cr19_e2e_trainer_test.aln"
-        nil "main" "M13_CR19_E2E_TRAINER_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_hopper_pipe_test" "tests/ml/m13_cr19_hopper_pipe_test.aln"
-        nil "main" "M13_CR19_HOPPER_PIPE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_hstu_sm90a_test" "tests/ml/m13_cr19_hstu_sm90a_test.aln"
-        nil "main" "M13_CR19_HSTU_SM90A_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_tbe_quant_test" "tests/ml/m13_cr19_tbe_quant_test.aln"
-        nil "xa-cli-main" "M13_CR19_TBE_QUANT_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_hstu_prefix_test" "tests/ml/m13_cr19_hstu_prefix_test.aln"
-        nil "xa-cli-main" "M13_CR19_HSTU_PREFIX_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_emb_cache_test" "tests/ml/m13_cr19_emb_cache_test.aln"
-        nil "xa-cli-main" "M13_CR19_EMB_CACHE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_quant_mlp_test" "tests/ml/m13_cr19_quant_mlp_test.aln"
-        nil "xa-cli-main" "M13_CR19_QUANT_MLP_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_quant_serve_test" "tests/ml/m13_cr19_quant_serve_test.aln"
-        nil "xa-cli-main" "M13_CR19_QUANT_SERVE_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_serve_pool_test" "tests/ml/m13_cr19_serve_pool_test.aln"
-        nil "xa-cli-main" "M13_CR19_SERVE_POOL_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_listwise_loss_test" "tests/ml/m13_cr19_listwise_loss_test.aln"
-        nil "xa-cli-main" "M13_CR19_LISTWISE_LOSS_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_dcn_quant_test" "tests/ml/m13_cr19_dcn_quant_test.aln"
-        nil "xa-cli-main" "M13_CR19_DCN_QUANT_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_ple_multilevel_test" "tests/ml/m13_cr19_ple_multilevel_test.aln"
-        nil "xa-cli-main" "M13_CR19_PLE_MULTILEVEL_PASS" (list 'o1))
-      (run-modes-entry repo-dir alien "m13_cr19_infonce_test" "tests/ml/m13_cr19_infonce_test.aln"
-        nil "xa-cli-main" "M13_CR19_INFONCE_PASS" (list 'o1))
+        "tests/ml/m13_cr5_cgraph_colred_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN") "M13_CR5_CGRAPH_COLRED_PASSED")
+      (run-m13-recsys-base repo-dir alien)
+      (run-m13-recsys-cr repo-dir alien)
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
-        "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
-        "M13_A100_INFER_PARITY_PASSED")
+        "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN") "M13_A100_INFER_PARITY_PASSED")
       (run-main-cli-test-env repo-dir alien tmp-dir "m13_a100_infer_dist_preflight"
         "tests/ml/m13_a100_infer_parity_test.aln"
         (let ((rb (env-nonempty-nil "ALIEN_ML_RT_BIN")))
-          (if (and (stringp rb) (fx> (len rb) 0))
-            (list "--rt" rb "--dist-preflight-only")
-            (list "--dist-preflight-only")))
+          (if (and (stringp rb) (fx> (len rb) 0)) (list "--rt" rb "--dist-preflight-only") (list "--dist-preflight-only")))
         nil "M13_DIST_PREFLIGHT_PASSED")
       (run-modes-entry-env repo-dir alien "m13_lean_ml_proofs_test" "tests/ml/m13_lean_ml_proofs_test.aln"
         nil "xa-cli-main" "passed, 0 failed," (list 'o1) venv)
       (run-modes-entry-env repo-dir alien "t12_ml_types_test" "tests/ml/t12_ml_types_test.aln"
         nil "main" "T12_ML_TYPES_ALL_PASSED" (list 'o1) venv)
       (run-marker-check repo-dir "m13_metal_rt_r53_regress_test (metal_rt load validation and failure cleanup)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_metal_rt_r53_regress_test.aln") nil
-        "M13_METAL_RT_R53_REGRESS_PASSED")
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_metal_rt_r53_regress_test.aln") nil "M13_METAL_RT_R53_REGRESS_PASSED")
       (run-m13-extra repo-dir alien))))
 
 ;; Runs the M14 parity, safety, and vec4 TBE suites sharing rt-bin (GPU-only subchecks skip cleanly on CPU hosts).

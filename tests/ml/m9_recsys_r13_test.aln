@@ -6,6 +6,7 @@
 (import ml.quant :as quant)
 (import ml.recsys :as rec)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.sampling :as sample)
 (import ml.spec_decode :as spec)
 (import ml.tensor :as ten)
@@ -280,17 +281,15 @@
 
 ;; Build the host harness in a private directory and reuse its unmodified daemon entrypoint.
 (def- host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (pdir (sh/realpath dir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-         (_ov (check (cat "emit PTX overlays: " (at ov 2)) (fx= 0 (at ov 0))))
+  (let* ((pdir (sh/realpath dir))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (ov-flags (cdr ov))
          (src (sh/path-join pdir "recsys-host.c"))
          (bin (sh/path-join pdir "recsys-host"))
          (_ (check "write C fixture" (sh/write-atomic src (harness) 384)))
-         (cc-out (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                    "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                                    src "-pthread" "-ldl" "-lm" "-o" bin) "")))
+         (cc-out (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src)
+                                      (append ov-flags (list "-pthread" "-ldl" "-lm" "-o" bin))) "")))
     (check (cat "C fixture build: " (at cc-out 2)) (fx= 0 (at cc-out 0)))
     (let ((r (sh/exec-cmd (list bin) "")))
       (check (cat "CUDA launch fixture: " (at r 2)) (fx= 0 (at r 0))))

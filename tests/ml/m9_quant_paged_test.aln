@@ -494,43 +494,47 @@
          (b-asan (if (equal asan-cc "") "" (sh/path-join tmpdir "rt_asan")))
          (b-tsan (if (equal tsan-cc "") "" (sh/path-join tmpdir "rt_tsan")))
          (b-vnni (sh/path-join tmpdir "rt_vnni_no_dq"))
-         (b-avx512f (sh/path-join tmpdir "rt_avx512f_only")))
+         (b-avx512f (sh/path-join tmpdir "rt_avx512f_only"))
+         (w2f (rb/w2-leaf-flags "." tmpdir)))
     (build-rt-variant! "gcc -O3 -march=native"
-      (list gcc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-            "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" b-native "-pthread" "-ldl" "-lm")
+      (append (list gcc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                    "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+              (append w2f (list "-o" b-native "-pthread" "-ldl" "-lm")))
       b-native)
     (build-rt-variant! "gcc -O2"
-      (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-            "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" b-o2 "-pthread" "-ldl" "-lm")
+      (append (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                    "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+              (append w2f (list "-o" b-o2 "-pthread" "-ldl" "-lm")))
       b-o2)
     (build-rt-variant! "gcc -O2 -mavx2"
-      (list gcc "-std=c11" "-O2" "-mavx2" "-ffp-contract=off" "-fno-fast-math"
-            "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" b-avx2 "-pthread" "-ldl" "-lm")
+      (append (list gcc "-std=c11" "-O2" "-mavx2" "-ffp-contract=off" "-fno-fast-math"
+                    "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+              (append w2f (list "-o" b-avx2 "-pthread" "-ldl" "-lm")))
       b-avx2)
     (if (equal asan-cc "")
       (print "  [SKIP] clang ASan+UBSan build: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)")
       (build-rt-variant! "clang ASan+UBSan -march=native"
-        (list asan-cc "-std=c11" "-O1" "-march=native" "-g" "-fsanitize=address,undefined"
-              "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"
-              "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-              "ext/ml/alien_ml_rt.c" "-o" b-asan "-pthread" "-ldl" "-lm")
+        (append (list asan-cc "-std=c11" "-O1" "-march=native" "-g" "-fsanitize=address,undefined"
+                      "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"
+                      "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                (append w2f (list "-o" b-asan "-pthread" "-ldl" "-lm")))
         b-asan))
     (if (equal tsan-cc "")
       (print "  [SKIP] clang TSan build: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)")
       (build-rt-variant! "clang TSan"
-        (list tsan-cc "-std=c11" "-O1" "-g" "-fsanitize=thread"
-              "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-              "ext/ml/alien_ml_rt.c" "-o" b-tsan "-pthread" "-ldl" "-lm")
+        (append (list tsan-cc "-std=c11" "-O1" "-g" "-fsanitize=thread"
+                      "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                (append w2f (list "-o" b-tsan "-pthread" "-ldl" "-lm")))
         b-tsan))
     (build-rt-variant! "gcc -O2 AVX-512 VNNI without AVX-512DQ"
-      (list gcc "-std=c11" "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq"
-            "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-            "ext/ml/alien_ml_rt.c" "-o" b-vnni "-pthread" "-ldl" "-lm")
+      (append (list gcc "-std=c11" "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq"
+                    "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+              (append w2f (list "-o" b-vnni "-pthread" "-ldl" "-lm")))
       b-vnni)
     (build-rt-variant! "gcc -O2 AVX-512F-only"
-      (list gcc "-std=c11" "-O2" "-mavx512f" "-mno-avx512dq" "-mno-avx512bw" "-mno-avx512vl" "-mno-avx512vnni"
-            "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-            "ext/ml/alien_ml_rt.c" "-o" b-avx512f "-pthread" "-ldl" "-lm")
+      (append (list gcc "-std=c11" "-O2" "-mavx512f" "-mno-avx512dq" "-mno-avx512bw" "-mno-avx512vl" "-mno-avx512vnni"
+                    "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+              (append w2f (list "-o" b-avx512f "-pthread" "-ldl" "-lm")))
       b-avx512f)
     (print (cat "  [OK] M9-1: All " (str (+ 5 (+ (if (equal asan-cc "") 0 1) (if (equal tsan-cc "") 0 1))))
                 " C11 builds compiled with 0 warnings (-Wall -Wextra -Werror)"))

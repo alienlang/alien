@@ -19,6 +19,7 @@
 ;;;       a scalar-built CPU daemon matches the native one (4b), and a captured CUDA Graph
 ;;;       plan replays bit-identically to the CPU plan (4c).
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.ptx_interp :as pi)
 (import ml.simt_sim :as sim)
 (import ml.bin_codec :as bc)
@@ -1327,9 +1328,10 @@
   (let* ((cc-opt (sh/which "cc"))
          (cc (if (stringp cc-opt) cc-opt "cc"))
          (bin (sh/path-join tmpdir "alien_ml_rt_scalar"))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                               "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" bin
-                               "-pthread" "-ldl" "-lm") ""))
+         (w2f (rb/w2-leaf-flags "." tmpdir))
+         (b (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                                 (append w2f (list "-o" bin "-pthread" "-ldl" "-lm"))) ""))
          (_b (check (cat "build scalar CPU daemon: " (at b 2)) (fx= 0 (at b 0))))
          (nat (expect-ok "native cpu session" (rt/rt-start rt-bin "cpu")))
          (sca (expect-ok "scalar cpu session" (rt/rt-start bin "cpu")))

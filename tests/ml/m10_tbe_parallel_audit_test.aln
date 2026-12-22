@@ -23,6 +23,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import san_probe :as sp)
+(import ml.runtime_build :as rb)
 
 ;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
 (def- check ((label str) (ok bool)) -> bool
@@ -657,13 +658,14 @@
          (tsan-p (sp/probe-sanitizer-cc 'tsan nil))
          (msan-p (sp/probe-sanitizer-cc 'msan nil))
          (p (lambda ((n str)) -> str (sh/path-join dir n)))
-         (native (spawn-build! cc (append (base-flags "-O2") (list "-march=native")) src (funcall p "ta_native") (funcall p "native.log")))
-         (scalar (spawn-build! cc (append (base-flags "-O2") (list "-march=native" "-mno-avx512f")) src (funcall p "ta_scalar") (funcall p "scalar.log")))
-         (asan (spawn-san-build! asan-p (append (base-flags "-O1") (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (w2f (rb/w2-leaf-flags "." dir))
+         (native (spawn-build! cc (append (base-flags "-O2") (cons "-march=native" w2f)) src (funcall p "ta_native") (funcall p "native.log")))
+         (scalar (spawn-build! cc (append (base-flags "-O2") (append (list "-march=native" "-mno-avx512f") w2f)) src (funcall p "ta_scalar") (funcall p "scalar.log")))
+         (asan (spawn-san-build! asan-p (append (base-flags "-O1") (append (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all") w2f))
                                  src (funcall p "ta_asan") (funcall p "asan.log")))
-         (tsan (spawn-san-build! tsan-p (append (base-flags "-O1") (list "-g" "-fsanitize=thread")) src (funcall p "ta_tsan")
+         (tsan (spawn-san-build! tsan-p (append (base-flags "-O1") (append (list "-g" "-fsanitize=thread") w2f)) src (funcall p "ta_tsan")
                                  (funcall p "tsan.log")))
-         (msan (spawn-san-build! msan-p (append (base-flags "-O1") (list "-g" "-fsanitize=memory" "-fno-omit-frame-pointer"))
+         (msan (spawn-san-build! msan-p (append (base-flags "-O1") (append (list "-g" "-fsanitize=memory" "-fno-omit-frame-pointer") w2f))
                                  src (funcall p "ta_msan") (funcall p "msan.log")))
          (native-ok (fx= 0 (proc-wait native)))
          (scalar-ok (fx= 0 (proc-wait scalar)))
