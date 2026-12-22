@@ -34,13 +34,17 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"
+#include <stddef.h>
+
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4D_LEAVES)
+#error "rt_cuda_vlm.h requires -DALIEN_ML_HAVE_W4D_LEAVES + W4D leaf .o on PTX builds"
+#endif
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_vlm_ptx.h"
 #endif
 
-/* Tensor-Core D=80 FlashAttention-2 dynamic SMEM sizes (BM=64 45,056 B; BM=128 67,584 B). */
-#define RT_VLM_D80_SMEM_BM64  45056u
+#define RT_VLM_D80_SMEM_BM64 45056u
 #define RT_VLM_D80_SMEM_BM128 67584u
 
 enum {
@@ -56,13 +60,48 @@ enum {
     RT_VLM_FN_COUNT = 9
 };
 
-#define RT_VLM_ERR(code, fmt, ...) do { \
-    snprintf(errcode, 64, "%s", (code)); \
-    snprintf(errbuf, errsz, fmt, ##__VA_ARGS__); \
-} while (0)
+typedef struct {
+    uint64_t present, dtype, numel, ptr, nbytes;
+} W4dVlmSlot;
+typedef struct {
+    uint64_t op, flags;
+    int64_t p[9];
+    uint64_t f0, nslots;
+} W4dVlmReq;
+typedef struct {
+    uint64_t gx, gy, bx, smem, aux0, aux1;
+} W4dVlmPlan;
 
+_Static_assert(sizeof(W4dVlmSlot) == 40 && offsetof(W4dVlmSlot, present) == 0 && offsetof(W4dVlmSlot, dtype) == 8 &&
+                   offsetof(W4dVlmSlot, numel) == 16 && offsetof(W4dVlmSlot, ptr) == 24 &&
+                   offsetof(W4dVlmSlot, nbytes) == 32,
+               "W4dVlmSlot layout");
+_Static_assert(sizeof(W4dVlmReq) == 104 && offsetof(W4dVlmReq, op) == 0 && offsetof(W4dVlmReq, flags) == 8 &&
+                   offsetof(W4dVlmReq, p) == 16 && offsetof(W4dVlmReq, f0) == 88 && offsetof(W4dVlmReq, nslots) == 96,
+               "W4dVlmReq layout");
+_Static_assert(sizeof(W4dVlmPlan) == 48 && offsetof(W4dVlmPlan, gx) == 0 && offsetof(W4dVlmPlan, gy) == 8 &&
+                   offsetof(W4dVlmPlan, bx) == 16 && offsetof(W4dVlmPlan, smem) == 24 &&
+                   offsetof(W4dVlmPlan, aux0) == 32 && offsetof(W4dVlmPlan, aux1) == 40,
+               "W4dVlmPlan layout");
+_Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_BF16 == 8 && DT_U8 == 9, "VLM RtDtype pin");
+
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
+extern int64_t w4d_vlm_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
+                               int64_t olen);
+extern int64_t w4d_vlm_vit_rope_fill(const uint8_t *tbl, int64_t tlen, uint8_t *hc, int64_t clen, uint8_t *hs,
+                                     int64_t slen);
+#endif
+
+#define RT_VLM_ERR(code, fmt, ...)                                                                                     \
+    do {                                                                                                               \
+        snprintf(errcode, 64, "%s", (code));                                                                           \
+        snprintf(errbuf, errsz, fmt, ##__VA_ARGS__);                                                                   \
+    } while (0)
+
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
 static bool rt_vlm_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.vlm_mod) return true;
+    if (st->cu.vlm_mod)
+        return true;
     if (!rt_l3_supported(st)) {
         RT_VLM_ERR("ERR_UNSUPPORTED", "VLM kernels require an sm_80+ NVIDIA CUDA device");
         return false;
@@ -76,16 +115,9 @@ static bool rt_vlm_ensure_module(RtState *st, char *errcode, char *errbuf, size_
     return false;
 #else
     static const char *const names[RT_VLM_FN_COUNT] = {
-        "vlm_patchify_rgb_bf16",
-        "vlm_add_pos_embed_bf16",
-        "vlm_vit_qkv_rope_pad_bf16",
-        "vlm_vit_attn_unpad_bf16",
-        "vlm_mrope_gather",
-        "vlm_scatter_bf16",
-        "vlm_rope_gather_delta",
-        "vlm_add_bf16",
-        "vlm_prefill_qknorm_mrope_kv_bf16"
-    };
+        "vlm_patchify_rgb_bf16",   "vlm_add_pos_embed_bf16", "vlm_vit_qkv_rope_pad_bf16",
+        "vlm_vit_attn_unpad_bf16", "vlm_mrope_gather",       "vlm_scatter_bf16",
+        "vlm_rope_gather_delta",   "vlm_add_bf16",           "vlm_prefill_qknorm_mrope_kv_bf16"};
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_VLM_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS) {
@@ -94,25 +126,21 @@ static bool rt_vlm_ensure_module(RtState *st, char *errcode, char *errbuf, size_
     }
     CUfunction fn[RT_VLM_FN_COUNT];
     for (int i = 0; i < RT_VLM_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&fn[i], mod, names[i]);
-        if (r != CUDA_SUCCESS) {
+        if ((r = st->cu.cuModuleGetFunction(&fn[i], mod, names[i])) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
             RT_VLM_ERR("ERR_CUDA", "missing VLM kernel %s: %d", names[i], r);
             return false;
         }
     }
-    /* Preload D=80 flash module BEFORE committing vlm_mod (atomic init). */
     if (!st->cu.vlm_flash_d80_mod) {
         CUmodule d80m = NULL;
-        r = st->cu.cuModuleLoadDataEx(&d80m, RT_VLM_FLASH_D80_PTX, 0, NULL, NULL);
-        if (r != CUDA_SUCCESS) {
+        CUfunction d80f = NULL, d80f128 = NULL;
+        if ((r = st->cu.cuModuleLoadDataEx(&d80m, RT_VLM_FLASH_D80_PTX, 0, NULL, NULL)) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
             RT_VLM_ERR("ERR_CUDA", "loading D80 flash PTX failed: %d", (int)r);
             return false;
         }
-        CUfunction d80f = NULL;
-        r = st->cu.cuModuleGetFunction(&d80f, d80m, "vlm_flash_fwd_bf16_d80");
-        if (r != CUDA_SUCCESS) {
+        if ((r = st->cu.cuModuleGetFunction(&d80f, d80m, "vlm_flash_fwd_bf16_d80")) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(d80m);
             st->cu.cuModuleUnload(mod);
             RT_VLM_ERR("ERR_CUDA", "missing vlm_flash_fwd_bf16_d80: %d", (int)r);
@@ -122,11 +150,8 @@ static bool rt_vlm_ensure_module(RtState *st, char *errcode, char *errbuf, size_
             (void)st->cu.cuFuncSetAttribute(d80f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                             (int)RT_VLM_D80_SMEM_BM64);
             (void)st->cu.cuFuncSetAttribute(d80f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
-        }
-        CUfunction d80f128 = NULL;
-        if (st->cu.cuFuncSetAttribute &&
-            st->cu.cuModuleGetFunction(&d80f128, d80m, "vlm_flash_fwd_bf16_d80_bm128") == CUDA_SUCCESS) {
-            if (st->cu.cuFuncSetAttribute(d80f128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            if (st->cu.cuModuleGetFunction(&d80f128, d80m, "vlm_flash_fwd_bf16_d80_bm128") == CUDA_SUCCESS &&
+                st->cu.cuFuncSetAttribute(d80f128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                           (int)RT_VLM_D80_SMEM_BM128) == CUDA_SUCCESS) {
                 (void)st->cu.cuFuncSetAttribute(d80f128, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
             } else {
@@ -143,8 +168,8 @@ static bool rt_vlm_ensure_module(RtState *st, char *errcode, char *errbuf, size_
 #endif
 }
 
-static int rt_vlm_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx, void **params,
-                         char *errcode, char *errbuf, size_t errsz) {
+static int rt_vlm_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx, void **params, char *errcode,
+                         char *errbuf, size_t errsz) {
     CUresult r = st->cu.cuLaunchKernel(st->cu.vlm_fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         RT_VLM_ERR("ERR_CUDA", "VLM kernel %d launch failed: %d", fn, r);
@@ -154,129 +179,138 @@ static int rt_vlm_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned
     return 1;
 }
 
-/* VLM_PATCHIFY_RGB_BF16 rgb_u8 patches H W patch_size temporal_patch merge */
-static int rt_vlm_patchify_rgb_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *rgb, *out;
-    int H = 0, W = 0, P = 0, Tp = 0, ms = 0;
-    if (!rt_parse_int(a[2], &H) || !rt_parse_int(a[3], &W) || !rt_parse_int(a[4], &P) ||
-        !rt_parse_int(a[5], &Tp) || !rt_parse_int(a[6], &ms) ||
-        H < 1 || W < 1 || P < 1 || Tp < 1 || ms < 1 ||
-        H > 16384 || W > 16384 || P > 64 || Tp > 8 || ms > 8 ||
-        (H % (P * ms)) != 0 || (W % (P * ms)) != 0 ||
-        !rt_l3_slot(st, a[0], false, &rgb) || !rt_l3_slot(st, a[1], false, &out)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_PATCHIFY_RGB_BF16 expects rgb_u8 patches H W P Tp merge");
-        return -1;
+static inline void rt_vlm_fill_slot(const RtSlot *s, W4dVlmSlot *m) {
+    if (!s) {
+        memset(m, 0, sizeof(*m));
+        return;
     }
-    uint64_t N = (uint64_t)(H / P) * (uint64_t)(W / P);
-    uint64_t pdim = 3u * (uint64_t)Tp * (uint64_t)P * (uint64_t)P;
-    if (!rt_l3_fits(rgb, DT_U8, (uint64_t)H * (uint64_t)W * 3u) ||
-        !rt_l3_fits(out, DT_BF16, N * pdim) || rt_l3_overlap(rgb, out)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_PATCHIFY_RGB_BF16: dtype/shape/aliasing mismatch");
-        return -1;
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pr = rgb->dev_ptr, po = out->dev_ptr;
-    uint32_t uH = (uint32_t)H, uW = (uint32_t)W, uP = (uint32_t)P, uTp = (uint32_t)Tp, uMs = (uint32_t)ms;
-    void *params[] = {&pr, &po, &uH, &uW, &uP, &uTp, &uMs};
-    return rt_vlm_launch(st, RT_VLM_FN_PATCHIFY, (unsigned)N, 1u, 256u, params, errcode, errbuf, errsz);
+    m->present = 1u;
+    m->dtype = (uint64_t)s->dtype;
+    m->numel = s->numel >= 0 ? (uint64_t)s->numel : 0u;
+    m->ptr = (uint64_t)s->dev_ptr;
+    m->nbytes = (uint64_t)s->nbytes;
 }
 
-/* VLM_ADD_POS_EMBED_BF16 x pos_embed grid_t grid_h grid_w merge num_grid_side D */
-static int rt_vlm_add_pos_embed_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *x, *pe;
-    int gt = 0, gh = 0, gw = 0, ms = 0, ngs = 0, D = 0;
-    if (!rt_parse_int(a[2], &gt) || !rt_parse_int(a[3], &gh) || !rt_parse_int(a[4], &gw) ||
-        !rt_parse_int(a[5], &ms) || !rt_parse_int(a[6], &ngs) || !rt_parse_int(a[7], &D) ||
-        gt < 1 || gh < 1 || gw < 1 || ms < 1 || ngs < 1 || D < 1 ||
-        gt > 64 || gh > 1024 || gw > 1024 || ms > 8 || ngs > 256 || D > 8192 ||
-        (gh % ms) != 0 || (gw % ms) != 0 ||
-        !rt_l3_slot(st, a[0], false, &x) || !rt_l3_slot(st, a[1], false, &pe)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_ADD_POS_EMBED_BF16 expects x pos_embed gt gh gw merge num_grid_side D");
-        return -1;
+static bool rt_vlm_resolve_and_plan(RtState *st, char **a, uint64_t op, int ns, uint32_t opt_mask, int nints, int f_idx,
+                                    bool f_is_f32, uint64_t flags, RtSlot **slots, int *iv, W4dVlmPlan *plan,
+                                    char *errcode, char *errbuf, size_t errsz) {
+    W4dVlmReq req;
+    W4dVlmSlot sm[11];
+    memset(&req, 0, sizeof(req));
+    memset(sm, 0, sizeof(sm));
+    req.op = op;
+    req.flags = flags;
+    req.nslots = (uint64_t)ns;
+    for (int i = 0; i < nints; ++i) {
+        if (!rt_parse_int(a[ns + i], &iv[i])) {
+            RT_VLM_ERR("ERR_INVALID_ARG", "VLM op %u: bad integer arg", (unsigned)op);
+            return false;
+        }
+        req.p[i] = (int64_t)iv[i];
     }
-    uint64_t N = (uint64_t)gt * (uint64_t)gh * (uint64_t)gw;
-    if (!rt_l3_fits(x, DT_BF16, N * (uint64_t)D) ||
-        !rt_l3_fits(pe, DT_BF16, (uint64_t)ngs * (uint64_t)ngs * (uint64_t)D) ||
-        rt_l3_overlap(x, pe)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_ADD_POS_EMBED_BF16: dtype/shape/aliasing mismatch");
-        return -1;
+    if (f_idx >= 0) {
+        char *end = NULL;
+        if (f_is_f32) {
+            if (a[f_idx][0] == '\0' || isspace((unsigned char)a[f_idx][0])) {
+                RT_VLM_ERR("ERR_INVALID_ARG", "VLM op %u: bad float arg", (unsigned)op);
+                return false;
+            }
+            float fv = strtof(a[f_idx], &end);
+            if (end == a[f_idx] || *end != '\0') {
+                RT_VLM_ERR("ERR_INVALID_ARG", "VLM op %u: bad float arg", (unsigned)op);
+                return false;
+            }
+            uint32_t fb = 0;
+            memcpy(&fb, &fv, 4u);
+            req.f0 = (uint64_t)fb;
+        } else {
+            double dv = strtod(a[f_idx], &end);
+            if (!end || *end != '\0') {
+                RT_VLM_ERR("ERR_INVALID_ARG", "VLM op %u: bad double arg", (unsigned)op);
+                return false;
+            }
+            uint64_t db = 0;
+            memcpy(&db, &dv, 8u);
+            req.f0 = db;
+        }
     }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = x->dev_ptr, ppe = pe->dev_ptr;
-    uint32_t ugt = (uint32_t)gt, ugh = (uint32_t)gh, ugw = (uint32_t)gw;
-    uint32_t ums = (uint32_t)ms, ungs = (uint32_t)ngs, uD = (uint32_t)D;
-    void *params[] = {&px, &ppe, &ugt, &ugh, &ugw, &ums, &ungs, &uD};
-    return rt_vlm_launch(st, RT_VLM_FN_ADD_POS, (unsigned)N, 1u, 256u, params, errcode, errbuf, errsz);
+    for (int i = 0; i < ns; ++i) {
+        if (!rt_l3_slot(st, a[i], (opt_mask & (1u << i)) != 0u, &slots[i])) {
+            RT_VLM_ERR("ERR_INVALID_ARG", "VLM op %u: invalid or stale slot handle", (unsigned)op);
+            return false;
+        }
+        rt_vlm_fill_slot(slots[i], &sm[i]);
+    }
+    memset(plan, 0, sizeof(*plan));
+    int64_t rc = w4d_vlm_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)sm,
+                                 (int64_t)(sizeof(W4dVlmSlot) * (size_t)ns), (uint8_t *)plan, (int64_t)sizeof(*plan));
+    if (rc != 0) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM op %u: dtype/shape/aliasing/range mismatch", (unsigned)op);
+        return false;
+    }
+    return true;
 }
 
 /* VLM_VIT_ROPE_TABLE cos sin grid_t grid_h grid_w merge head_dim theta */
 static int rt_vlm_vit_rope_table(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *c, *s;
-    int gt = 0, gh = 0, gw = 0, ms = 0, hd = 0;
-    char *end = NULL;
-    double theta = strtod(a[7], &end);
-    if (!rt_parse_int(a[2], &gt) || !rt_parse_int(a[3], &gh) || !rt_parse_int(a[4], &gw) ||
-        !rt_parse_int(a[5], &ms) || !rt_parse_int(a[6], &hd) ||
-        gt < 1 || gh < 1 || gw < 1 || ms < 1 || hd < 4 || (hd % 4) != 0 ||
-        gt > 64 || gh > 1024 || gw > 1024 || ms > 8 || hd > 512 ||
-        (gh % ms) != 0 || (gw % ms) != 0 ||
-        !end || *end || !isfinite(theta) || !(theta > 1.0) ||
-        !rt_l3_slot(st, a[0], false, &c) || !rt_l3_slot(st, a[1], false, &s)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_ROPE_TABLE expects cos sin gt gh gw merge head_dim(%%4) theta>1");
+    RtSlot *s[2] = {0};
+    int iv[5] = {0};
+    W4dVlmPlan pl;
+    if (!rt_vlm_resolve_and_plan(st, a, 2u, 2, 0u, 5, 7, false, 0u, s, iv, &pl, errcode, errbuf, errsz))
         return -1;
-    }
-    uint64_t N = (uint64_t)gt * (uint64_t)gh * (uint64_t)gw;
-    uint64_t half = (uint64_t)(hd / 2);
-    if (!rt_l3_fits(c, DT_F32, N * half) || !rt_l3_fits(s, DT_F32, N * half) || rt_l3_overlap(c, s)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_ROPE_TABLE: dtype/shape/aliasing mismatch");
-        return -1;
-    }
     if (st->cu.is_capturing) {
         RT_VLM_ERR("ERR_CAPTURE", "VLM_VIT_ROPE_TABLE uploads synchronously; call before capture");
         return -1;
     }
-    size_t n = (size_t)(N * half);
-    float *hc = (float *)malloc(n * sizeof(float));
-    float *hs = (float *)malloc(n * sizeof(float));
-    int qtr = hd / 4;
+    double theta = strtod(a[7], NULL);
+    int gt = iv[0], gh = iv[1], gw = iv[2], ms = iv[3], qtr = (int)pl.bx;
+    size_t n = (size_t)(pl.gx * pl.gy);
+    size_t tbl_b = 40u + 2u * ((size_t)gh + (size_t)gw) * (size_t)qtr * sizeof(float);
+    float *hc = (float *)malloc(n * sizeof(float)), *hs = (float *)malloc(n * sizeof(float));
+    uint8_t *tbl = (uint8_t *)malloc(tbl_b);
     double *inv = (double *)malloc((size_t)qtr * sizeof(double));
-    if (!hc || !hs || !inv) {
-        free(hc); free(hs); free(inv);
+    if (!hc || !hs || !tbl || !inv) {
+        free(hc);
+        free(hs);
+        free(tbl);
+        free(inv);
         RT_VLM_ERR("ERR_OOM", "VLM_VIT_ROPE_TABLE host buffers");
         return -1;
     }
-    for (int k = 0; k < qtr; ++k) {
+    for (int k = 0; k < qtr; ++k)
         inv[k] = 1.0 / pow(theta, (double)(2 * k) / (double)(2 * qtr));
-    }
-    int mh = gh / ms, mw = gw / ms;
-    size_t tok = 0;
-    for (int t = 0; t < gt; ++t) {
-        for (int br = 0; br < mh; ++br) {
-            for (int bc = 0; bc < mw; ++bc) {
-                for (int ir = 0; ir < ms; ++ir) {
-                    for (int ic = 0; ic < ms; ++ic) {
-                        int r = br * ms + ir;
-                        int col = bc * ms + ic;
-                        for (int k = 0; k < qtr; ++k) {
-                            double ar = (double)r * inv[k];
-                            double ac = (double)col * inv[k];
-                            hc[tok * (size_t)half + (size_t)k] = (float)cos(ar);
-                            hs[tok * (size_t)half + (size_t)k] = (float)sin(ar);
-                            hc[tok * (size_t)half + (size_t)(qtr + k)] = (float)cos(ac);
-                            hs[tok * (size_t)half + (size_t)(qtr + k)] = (float)sin(ac);
-                        }
-                        tok++;
-                    }
-                }
-            }
+    uint64_t hdr[5] = {(uint64_t)gt, (uint64_t)gh, (uint64_t)gw, (uint64_t)ms, (uint64_t)qtr};
+    memcpy(tbl, hdr, 40u);
+    float *rc = (float *)(tbl + 40u), *rs = rc + (size_t)gh * (size_t)qtr;
+    float *cc = rs + (size_t)gh * (size_t)qtr, *cs = cc + (size_t)gw * (size_t)qtr;
+    for (int r = 0; r < gh; ++r)
+        for (int k = 0; k < qtr; ++k) {
+            double ar = (double)r * inv[k];
+            rc[r * qtr + k] = (float)cos(ar);
+            rs[r * qtr + k] = (float)sin(ar);
         }
+    for (int col = 0; col < gw; ++col)
+        for (int k = 0; k < qtr; ++k) {
+            double ac = (double)col * inv[k];
+            cc[col * qtr + k] = (float)cos(ac);
+            cs[col * qtr + k] = (float)sin(ac);
+        }
+    int64_t frc =
+        w4d_vlm_vit_rope_fill(tbl, (int64_t)tbl_b, (uint8_t *)hc, (int64_t)(n * 4u), (uint8_t *)hs, (int64_t)(n * 4u));
+    free(tbl);
+    free(inv);
+    if (frc != 0) {
+        free(hc);
+        free(hs);
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_ROPE_TABLE fill failed");
+        return -1;
     }
     bool cp1 = st->cu.cuMemcpyHtoDAsync_v2 &&
-               st->cu.cuMemcpyHtoDAsync_v2(c->dev_ptr, hc, n * sizeof(float), st->cu.stream) == CUDA_SUCCESS;
-    bool cp2 = cp1 &&
-               st->cu.cuMemcpyHtoDAsync_v2(s->dev_ptr, hs, n * sizeof(float), st->cu.stream) == CUDA_SUCCESS;
+               st->cu.cuMemcpyHtoDAsync_v2(s[0]->dev_ptr, hc, n * 4u, st->cu.stream) == CUDA_SUCCESS;
+    bool cp2 = cp1 && st->cu.cuMemcpyHtoDAsync_v2(s[1]->dev_ptr, hs, n * 4u, st->cu.stream) == CUDA_SUCCESS;
     CUresult sr = cp1 ? rt_cuda_sync(st) : CUDA_SUCCESS;
-    free(hc); free(hs); free(inv);
+    free(hc);
+    free(hs);
     if (!cp2 || sr != CUDA_SUCCESS) {
         st->poisoned = true;
         RT_VLM_ERR("ERR_SESSION_POISONED", "VLM_VIT_ROPE_TABLE upload failed");
@@ -285,366 +319,84 @@ static int rt_vlm_vit_rope_table(RtState *st, char **a, char *errcode, char *err
     return 1;
 }
 
-/* VLM_VIT_QKV_ROPE_PAD_BF16 qkv cos sin q_pad k_pad v_pad N H D D_pad */
-static int rt_vlm_vit_qkv_rope_pad_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *qkv, *ct, *stb, *qp, *kp, *vp;
-    int N = 0, H = 0, D = 0, Dp = 0;
-    if (!rt_parse_int(a[6], &N) || !rt_parse_int(a[7], &H) ||
-        !rt_parse_int(a[8], &D) || !rt_parse_int(a[9], &Dp) ||
-        N < 1 || H < 1 || D < 4 || (D & 1) || Dp < D || Dp > 128 ||
-        N > 65535 || H > 256 ||
-        !rt_l3_slot(st, a[0], false, &qkv) || !rt_l3_slot(st, a[1], false, &ct) ||
-        !rt_l3_slot(st, a[2], false, &stb) || !rt_l3_slot(st, a[3], false, &qp) ||
-        !rt_l3_slot(st, a[4], false, &kp) || !rt_l3_slot(st, a[5], false, &vp)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_QKV_ROPE_PAD_BF16 expects qkv cos sin qp kp vp N H D D_pad(<=128)");
-        return -1;
-    }
-    uint64_t qkv_n = (uint64_t)N * 3u * (uint64_t)H * (uint64_t)D;
-    uint64_t tab_n = (uint64_t)N * (uint64_t)(D / 2);
-    uint64_t pad_n = (uint64_t)H * (uint64_t)N * (uint64_t)Dp;
-    if (!rt_l3_fits(qkv, DT_BF16, qkv_n) || !rt_l3_fits(ct, DT_F32, tab_n) ||
-        !rt_l3_fits(stb, DT_F32, tab_n) || !rt_l3_fits(qp, DT_BF16, pad_n) ||
-        !rt_l3_fits(kp, DT_BF16, pad_n) || !rt_l3_fits(vp, DT_BF16, pad_n)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_QKV_ROPE_PAD_BF16: dtype/shape mismatch");
-        return -1;
-    }
-    const RtSlot *outs[] = {qp, kp, vp};
-    const RtSlot *ins[] = {qkv, ct, stb};
-    for (int i = 0; i < 3; ++i) {
-        for (int j = i + 1; j < 3; ++j)
-            if (rt_l3_overlap(outs[i], outs[j])) {
-                RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_QKV_ROPE_PAD_BF16: outputs must be distinct");
-                return -1;
-            }
-        for (int j = 0; j < 3; ++j)
-            if (rt_l3_overlap(outs[i], ins[j])) {
-                RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_QKV_ROPE_PAD_BF16: outputs must not overlap inputs");
-                return -1;
-            }
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pqkv = qkv->dev_ptr, pc = ct->dev_ptr, ps = stb->dev_ptr;
-    CUdeviceptr pqp = qp->dev_ptr, pkp = kp->dev_ptr, pvp = vp->dev_ptr;
-    uint32_t uN = (uint32_t)N, uH = (uint32_t)H, uD = (uint32_t)D, uDp = (uint32_t)Dp;
-    void *params[] = {&pqkv, &pc, &ps, &pqp, &pkp, &pvp, &uN, &uH, &uD, &uDp};
-    return rt_vlm_launch(st, RT_VLM_FN_VIT_QKV_ROPE_PAD, (unsigned)uN, (unsigned)uH, 128u, params,
-                         errcode, errbuf, errsz);
-}
-
-/* VLM_VIT_ATTN_UNPAD_BF16 o_pad out N H D D_pad */
-static int rt_vlm_vit_attn_unpad_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *op, *out;
-    int N = 0, H = 0, D = 0, Dp = 0;
-    if (!rt_parse_int(a[2], &N) || !rt_parse_int(a[3], &H) ||
-        !rt_parse_int(a[4], &D) || !rt_parse_int(a[5], &Dp) ||
-        N < 1 || H < 1 || D < 1 || Dp < D || Dp > 128 || N > 65535 || H > 256 ||
-        !rt_l3_slot(st, a[0], false, &op) || !rt_l3_slot(st, a[1], false, &out)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_ATTN_UNPAD_BF16 expects o_pad out N H D D_pad(<=128)");
-        return -1;
-    }
-    if (!rt_l3_fits(op, DT_BF16, (uint64_t)H * (uint64_t)N * (uint64_t)Dp) ||
-        !rt_l3_fits(out, DT_BF16, (uint64_t)N * (uint64_t)H * (uint64_t)D) ||
-        rt_l3_overlap(op, out)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_VIT_ATTN_UNPAD_BF16: dtype/shape/aliasing mismatch");
-        return -1;
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pop = op->dev_ptr, pout = out->dev_ptr;
-    uint32_t uN = (uint32_t)N, uH = (uint32_t)H, uD = (uint32_t)D, uDp = (uint32_t)Dp;
-    void *params[] = {&pop, &pout, &uN, &uH, &uD, &uDp};
-    return rt_vlm_launch(st, RT_VLM_FN_VIT_ATTN_UNPAD, (unsigned)uN, (unsigned)uH, 128u, params,
-                         errcode, errbuf, errsz);
-}
-
-/* VLM_MROPE_GATHER pos_3d cos_tab sin_tab cos_out sin_out S half max_ctx sec_h sec_w */
-static int rt_vlm_mrope_gather(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *pos, *ct, *stb, *co, *so;
-    int S = 0, half = 0, mctx = 0, sh = 0, sw = 0;
-    if (!rt_parse_int(a[5], &S) || !rt_parse_int(a[6], &half) || !rt_parse_int(a[7], &mctx) ||
-        !rt_parse_int(a[8], &sh) || !rt_parse_int(a[9], &sw) ||
-        S < 1 || half < 1 || mctx < 1 || sh < 0 || sw < 0 || sh > half || sw > half || S > 65535 || half > 2048 ||
-        !rt_l3_slot(st, a[0], false, &pos) || !rt_l3_slot(st, a[1], false, &ct) ||
-        !rt_l3_slot(st, a[2], false, &stb) || !rt_l3_slot(st, a[3], false, &co) ||
-        !rt_l3_slot(st, a[4], false, &so)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_MROPE_GATHER expects pos_3d cos_tab sin_tab cos_out sin_out S half max_ctx sec_h sec_w");
-        return -1;
-    }
-    if (!rt_l3_fits(pos, DT_I32, 3u * (uint64_t)S) ||
-        !rt_l3_fits(ct, DT_F32, (uint64_t)mctx * (uint64_t)half) ||
-        !rt_l3_fits(stb, DT_F32, (uint64_t)mctx * (uint64_t)half) ||
-        !rt_l3_fits(co, DT_F32, (uint64_t)S * (uint64_t)half) ||
-        !rt_l3_fits(so, DT_F32, (uint64_t)S * (uint64_t)half) ||
-        rt_l3_overlap(co, so) || rt_l3_overlap(co, ct) || rt_l3_overlap(co, stb) || rt_l3_overlap(co, pos) ||
-        rt_l3_overlap(so, ct) || rt_l3_overlap(so, stb) || rt_l3_overlap(so, pos)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_MROPE_GATHER: dtype/shape/aliasing mismatch");
-        return -1;
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pp = pos->dev_ptr, pct = ct->dev_ptr, pst = stb->dev_ptr, pco = co->dev_ptr, pso = so->dev_ptr;
-    uint32_t uS = (uint32_t)S, uh = (uint32_t)half, um = (uint32_t)mctx, ush = (uint32_t)sh, usw = (uint32_t)sw;
-    void *params[] = {&pp, &pct, &pst, &pco, &pso, &uS, &uh, &um, &ush, &usw};
-    return rt_vlm_launch(st, RT_VLM_FN_MROPE_GATHER, (unsigned)uS, 1u, 128u, params, errcode, errbuf, errsz);
-}
-
-/* VLM_SCATTER_BF16 dst src indices K S D mode */
-static int rt_vlm_scatter_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *dst, *src, *idx;
-    int K = 0, S = 0, D = 0, mode = 0;
-    if (!rt_parse_int(a[3], &K) || !rt_parse_int(a[4], &S) ||
-        !rt_parse_int(a[5], &D) || !rt_parse_int(a[6], &mode) ||
-        K < 1 || S < 1 || D < 1 || (mode != 0 && mode != 1) || K > 65535 || D > 16384 ||
-        !rt_l3_slot(st, a[0], false, &dst) || !rt_l3_slot(st, a[1], false, &src) ||
-        !rt_l3_slot(st, a[2], false, &idx)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_SCATTER_BF16 expects dst src indices K S D mode(0|1)");
-        return -1;
-    }
-    if (!rt_l3_fits(dst, DT_BF16, (uint64_t)S * (uint64_t)D) ||
-        !rt_l3_fits(src, DT_BF16, (uint64_t)K * (uint64_t)D) ||
-        !rt_l3_fits(idx, DT_I32, (uint64_t)K) ||
-        rt_l3_overlap(dst, src) || rt_l3_overlap(dst, idx)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_SCATTER_BF16: dtype/shape/aliasing mismatch");
-        return -1;
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pd = dst->dev_ptr, ps = src->dev_ptr, pi = idx->dev_ptr;
-    uint32_t uK = (uint32_t)K, uS = (uint32_t)S, uD = (uint32_t)D, um = (uint32_t)mode;
-    void *params[] = {&pd, &ps, &pi, &uK, &uS, &uD, &um};
-    return rt_vlm_launch(st, RT_VLM_FN_SCATTER, (unsigned)uK, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VLM_ROPE_GATHER_DELTA pos deltas cos_tab sin_tab cos_rows sin_rows B half max_ctx */
-static int rt_vlm_rope_gather_delta(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *pos, *del, *ct, *stb, *cr, *sr;
-    int B = 0, half = 0, mctx = 0;
-    if (!rt_parse_int(a[6], &B) || !rt_parse_int(a[7], &half) || !rt_parse_int(a[8], &mctx) ||
-        B < 1 || B > 65535 || half < 1 || half > 2048 || mctx < 1 ||
-        !rt_l3_slot(st, a[0], false, &pos) || !rt_l3_slot(st, a[1], false, &del) ||
-        !rt_l3_slot(st, a[2], false, &ct) || !rt_l3_slot(st, a[3], false, &stb) ||
-        !rt_l3_slot(st, a[4], false, &cr) || !rt_l3_slot(st, a[5], false, &sr)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_ROPE_GATHER_DELTA expects pos deltas cos_tab sin_tab cos_rows sin_rows B half max_ctx");
-        return -1;
-    }
-    if (!rt_l3_fits(pos, DT_I32, (uint64_t)B) || !rt_l3_fits(del, DT_I32, (uint64_t)B) ||
-        !rt_l3_fits(ct, DT_F32, (uint64_t)mctx * (uint64_t)half) ||
-        !rt_l3_fits(stb, DT_F32, (uint64_t)mctx * (uint64_t)half) ||
-        !rt_l3_fits(cr, DT_F32, (uint64_t)B * (uint64_t)half) ||
-        !rt_l3_fits(sr, DT_F32, (uint64_t)B * (uint64_t)half) ||
-        rt_l3_overlap(cr, sr) || rt_l3_overlap(cr, ct) || rt_l3_overlap(cr, stb) || rt_l3_overlap(cr, pos) ||
-        rt_l3_overlap(cr, del) || rt_l3_overlap(sr, ct) || rt_l3_overlap(sr, stb) || rt_l3_overlap(sr, pos) ||
-        rt_l3_overlap(sr, del)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_ROPE_GATHER_DELTA: dtype/shape/aliasing mismatch");
-        return -1;
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pp = pos->dev_ptr, pd = del->dev_ptr, pct = ct->dev_ptr, pst = stb->dev_ptr;
-    CUdeviceptr pcr = cr->dev_ptr, psr = sr->dev_ptr;
-    uint32_t uB = (uint32_t)B, uh = (uint32_t)half, um = (uint32_t)mctx;
-    void *params[] = {&pp, &pd, &pct, &pst, &pcr, &psr, &uB, &uh, &um};
-    return rt_vlm_launch(st, RT_VLM_FN_ROPE_GATHER_DELTA, (unsigned)uB, 1u, 128u, params, errcode, errbuf, errsz);
-}
-
-/* VLM_ADD_BF16 a b dst N */
-static int rt_vlm_add_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sa, *sb, *sd;
-    int N = 0;
-    if (!rt_parse_int(a[3], &N) || N < 1 ||
-        !rt_l3_slot(st, a[0], false, &sa) || !rt_l3_slot(st, a[1], false, &sb) ||
-        !rt_l3_slot(st, a[2], false, &sd)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_ADD_BF16 expects a b dst N");
-        return -1;
-    }
-    if (!rt_l3_fits(sa, DT_BF16, (uint64_t)N) || !rt_l3_fits(sb, DT_BF16, (uint64_t)N) ||
-        !rt_l3_fits(sd, DT_BF16, (uint64_t)N)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_ADD_BF16: dtype/shape mismatch");
-        return -1;
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pa = sa->dev_ptr, pb = sb->dev_ptr, pd = sd->dev_ptr;
-    uint32_t uN = (uint32_t)N;
-    unsigned gx = (unsigned)(((uint64_t)uN + 255u) / 256u);
-    void *params[] = {&pa, &pb, &pd, &uN};
-    return rt_vlm_launch(st, RT_VLM_FN_ADD_BF16, gx, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VLM_PREFILL_QKNORM_MROPE_KV_BF16 qkv qnw knw cos sin slots qo ko vo kc vc S Hq Hkv D bs eps */
-static int rt_vlm_prefill_qknorm_mrope_kv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *qkv, *qnw, *knw, *cm, *sm, *slots, *qo, *ko, *vo, *kc, *vc;
-    int S = 0, Hq = 0, Hkv = 0, D = 0, bs = 0;
-    char *end = NULL;
-    double eps = strtod(a[16], &end);
-    if (!rt_parse_int(a[11], &S) || !rt_parse_int(a[12], &Hq) || !rt_parse_int(a[13], &Hkv) ||
-        !rt_parse_int(a[14], &D) || !rt_parse_int(a[15], &bs) ||
-        S < 1 || Hq < 1 || Hkv < 1 || D < 2 || (D & 1) || bs < 1 ||
-        S > 65535 || Hq > 1024 || Hkv > 1024 || D > 4096 || bs > 1024 ||
-        !end || *end || !isfinite(eps) || eps < 0.0 ||
-        !rt_l3_slot(st, a[0], false, &qkv) || !rt_l3_slot(st, a[1], true, &qnw) ||
-        !rt_l3_slot(st, a[2], true, &knw) || !rt_l3_slot(st, a[3], false, &cm) ||
-        !rt_l3_slot(st, a[4], false, &sm) || !rt_l3_slot(st, a[5], false, &slots) ||
-        !rt_l3_slot(st, a[6], false, &qo) || !rt_l3_slot(st, a[7], false, &ko) ||
-        !rt_l3_slot(st, a[8], false, &vo) || !rt_l3_slot(st, a[9], false, &kc) ||
-        !rt_l3_slot(st, a[10], false, &vc)) {
-        RT_VLM_ERR("ERR_INVALID_ARG",
-                   "VLM_PREFILL_QKNORM_MROPE_KV_BF16 expects qkv qnw knw cos sin slots qo ko vo kc vc S Hq Hkv D bs eps");
-        return -1;
-    }
-    uint64_t nheads = (uint64_t)Hq + 2u * (uint64_t)Hkv;
-    uint64_t blk_elems = (uint64_t)Hkv * (uint64_t)bs * (uint64_t)D;
-    if (!rt_l3_fits(qkv, DT_BF16, (uint64_t)S * nheads * (uint64_t)D) ||
-        (qnw && !rt_l3_fits(qnw, DT_BF16, (uint64_t)D)) ||
-        (knw && !rt_l3_fits(knw, DT_BF16, (uint64_t)D)) ||
-        !rt_l3_fits(cm, DT_F32, (uint64_t)S * (uint64_t)(D / 2)) ||
-        !rt_l3_fits(sm, DT_F32, (uint64_t)S * (uint64_t)(D / 2)) ||
-        !rt_l3_fits(slots, DT_I32, (uint64_t)S) ||
-        !rt_l3_fits(qo, DT_BF16, (uint64_t)Hq * (uint64_t)S * (uint64_t)D) ||
-        !rt_l3_fits(ko, DT_BF16, (uint64_t)Hkv * (uint64_t)S * (uint64_t)D) ||
-        !rt_l3_fits(vo, DT_BF16, (uint64_t)Hkv * (uint64_t)S * (uint64_t)D) ||
-        kc->dtype != DT_BF16 || vc->dtype != DT_BF16 || kc->numel != vc->numel ||
-        kc->numel == 0 || ((uint64_t)kc->numel % blk_elems) != 0) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_PREFILL_QKNORM_MROPE_KV_BF16: dtype or shape mismatch");
-        return -1;
-    }
-    uint64_t nblocks = (uint64_t)kc->numel / blk_elems;
-    uint64_t nslots64 = nblocks * (uint64_t)bs;
-    if (nslots64 > 0x7fffffffULL) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_PREFILL_QKNORM_MROPE_KV_BF16: slot overflow");
-        return -1;
-    }
-    const RtSlot *outs[] = {qo, ko, vo, kc, vc};
-    const RtSlot *ins[] = {qkv, qnw, knw, cm, sm, slots};
-    for (int i = 0; i < 5; ++i) {
-        for (int j = i + 1; j < 5; ++j)
-            if (rt_l3_overlap(outs[i], outs[j])) {
-                RT_VLM_ERR("ERR_INVALID_ARG", "VLM_PREFILL_QKNORM_MROPE_KV_BF16: outputs must be distinct");
-                return -1;
-            }
-        for (int j = 0; j < 6; ++j)
-            if (rt_l3_overlap(outs[i], ins[j])) {
-                RT_VLM_ERR("ERR_INVALID_ARG", "VLM_PREFILL_QKNORM_MROPE_KV_BF16: outputs must not overlap inputs");
-                return -1;
-            }
-    }
-    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pqkv = qkv->dev_ptr, pqnw = qnw ? qnw->dev_ptr : 0, pknw = knw ? knw->dev_ptr : 0;
-    CUdeviceptr pcm = cm->dev_ptr, psm = sm->dev_ptr, psl = slots->dev_ptr;
-    CUdeviceptr pqo = qo->dev_ptr, pko = ko->dev_ptr, pvo = vo->dev_ptr, pkc = kc->dev_ptr, pvc = vc->dev_ptr;
-    uint32_t uS = (uint32_t)S, uHq = (uint32_t)Hq, uHkv = (uint32_t)Hkv, uD = (uint32_t)D;
-    uint32_t ubs = (uint32_t)bs, unslots = (uint32_t)nslots64;
-    float feps = (float)eps;
-    uint64_t warps = (uint64_t)uS * nheads;
-    unsigned gx = (unsigned)((warps + 3u) / 4u);
-    void *params[] = {&pqkv, &pqnw, &pknw, &pcm, &psm, &psl, &pqo, &pko, &pvo, &pkc, &pvc,
-                      &uS, &uHq, &uHkv, &uD, &ubs, &unslots, &feps};
-    return rt_vlm_launch(st, RT_VLM_FN_PREFILL_QKNORM_MROPE_KV, gx, 1u, 128u, params, errcode, errbuf, errsz);
-}
-
-/* VLM_FLASH_FWD_D80 q k v o lse norm B Hq Hkv Sq Sk scale causal [tok72|bshd]
- * D=80 BF16 Tensor-Core FlashAttention-2 forward for ViT (D_h=72, padded to 80).
- * bshd=0: BHSD [B*H, S, 80]; bshd=1: BSHD [B, S, H, 80]; bshd=2 (tok72): BHSD in -> [B*Sq, Hq*72] out. */
+/* VLM_FLASH_FWD_D80 q k v o lse norm B Hq Hkv Sq Sk scale causal [tok72|bshd] */
 static int rt_vlm_flash_fwd_d80(RtState *st, char **a, int bshd, char *errcode, char *errbuf, size_t errsz) {
     if (!st->cu.vlm_flash_d80_fn) {
         RT_VLM_ERR("ERR_UNSUPPORTED", "VLM_FLASH_FWD_D80: call VLM_PREPARE first");
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        return -1;
-    }
-    RtSlot *sq = NULL, *sk = NULL, *sv = NULL, *so = NULL, *slse = NULL, *snorm = NULL;
-    int B = 0, Hq = 0, Hkv = 0, Sq = 0, Sk = 0, causal = 0;
-    float scale = 0.0f;
-    char *scale_end = NULL;
-    uint64_t h_q = 0, h_k = 0, h_v = 0, h_o = 0, h_lse = 0, h_norm = 0;
-    /* Parse scalar args first (before any overflow-prone arithmetic). */
-    if (!rt_parse_int(a[6], &B) || !rt_parse_int(a[7], &Hq) || !rt_parse_int(a[8], &Hkv) ||
-        !rt_parse_int(a[9], &Sq) || !rt_parse_int(a[10], &Sk) ||
-        a[11][0] == '\0' || isspace((unsigned char)a[11][0]) ||
-        (scale = strtof(a[11], &scale_end), scale_end == a[11] || *scale_end != '\0' ||
-         !isfinite(scale) || !(scale > 0.0f) || !isfinite(scale * 1.4426950408889634f)) ||
-        !rt_parse_int(a[12], &causal) ||
-        B < 1 || Hq < 1 || Hkv < 1 || Sq < 1 || Sk < 1 ||
-        Sq > 16777215 || Sk > 16777215 || (causal != 0 && causal != 1) ||
-        Hq < Hkv || (Hq % Hkv) != 0 || (int64_t)B * Hq > 65535) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80 expects q k v o lse norm B Hq Hkv Sq Sk scale(>0) causal [tok72|bshd]");
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        return -1;
-    }
-    /* Parse and resolve slot handles (all must be CUDA device slots). */
-    if (!rt_parse_u64(a[0], &h_q) || !rt_parse_u64(a[1], &h_k) ||
-        !rt_parse_u64(a[2], &h_v) || !rt_parse_u64(a[3], &h_o) ||
-        !rt_parse_u64(a[4], &h_lse) || !rt_parse_u64(a[5], &h_norm) ||
-        !rt_l3_slot(st, a[0], false, &sq) || !rt_l3_slot(st, a[1], false, &sk) ||
-        !rt_l3_slot(st, a[2], false, &sv) || !rt_l3_slot(st, a[3], false, &so) ||
-        !rt_l3_slot(st, a[4], false, &slse)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: invalid or stale slot handle");
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        return -1;
-    }
-    /* [C1] Resolve norm handle (0 = no normalizer, else must be valid CUDA f32 slot). */
-    if (h_norm != 0) {
-        if (!rt_l3_slot(st, a[5], false, &snorm) || !snorm) {
-            RT_VLM_ERR("ERR_STALE_HANDLE", "VLM_FLASH_FWD_D80: stale norm handle");
-            if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-            return -1;
-        }
-        if (snorm->dtype != DT_F32 || snorm->numel < (int64_t)2 * B * Hq * Sq) {
-            RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: norm must be f32 with >= 2*B*Hq*Sq elements");
-            if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-            return -1;
-        }
-    }
-    /* [C2] Overflow-safe bounds, then validate dtypes, shapes, alignment, and non-overlap. */
-    int64_t qn = (int64_t)B * Hq * Sq * 80, kn = (int64_t)B * Hkv * Sk * 80;
-    int64_t on = (bshd == 2) ? ((int64_t)B * Hq * Sq * 72) : qn;
-    int64_t lsen = (int64_t)B * Hq * Sq;
-    if (sq->dtype != DT_BF16 || sk->dtype != DT_BF16 || sv->dtype != DT_BF16 || so->dtype != DT_BF16 ||
-        slse->dtype != DT_F32 || sq->numel < qn || sk->numel < kn || sv->numel < kn ||
-        so->numel < on || slse->numel < lsen ||
-        ((sq->dev_ptr | sk->dev_ptr | sv->dev_ptr) & 15u) ||
-        ((so->dev_ptr | slse->dev_ptr | (snorm ? snorm->dev_ptr : 0u)) & 3u)) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: dtype/shape/alignment mismatch (need bf16 q/k/v/o, f32 lse)");
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        return -1;
-    }
-    if (rt_l3_overlap(so, sq) || rt_l3_overlap(so, sk) || rt_l3_overlap(so, sv) || rt_l3_overlap(so, slse) ||
-        rt_l3_overlap(slse, sq) || rt_l3_overlap(slse, sk) || rt_l3_overlap(slse, sv) ||
-        (snorm && (rt_l3_overlap(snorm, sq) || rt_l3_overlap(snorm, sk) || rt_l3_overlap(snorm, sv) ||
-                   rt_l3_overlap(snorm, so) || rt_l3_overlap(snorm, slse)))) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: outputs must not alias inputs or each other");
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        return -1;
-    }
-    int64_t grid_y = (int64_t)B * Hq;
-    /* [C4] Pin handles for CUDA Graph capture. */
-    if (st->cu.is_capturing) {
-        uint64_t hs[6];
-        int nh = 0;
-        hs[nh++] = h_q; hs[nh++] = h_k; hs[nh++] = h_v;
-        hs[nh++] = h_o; hs[nh++] = h_lse;
-        if (snorm) hs[nh++] = h_norm;
-        if (!rt_cuda_flash_capture_slots(st, hs, nh, errcode, errbuf, errsz)) {
+        if (st->cu.is_capturing)
             rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    int iv[6] = {0};
+    float scale = 0.0f;
+    char *se = NULL;
+    uint64_t hs[6] = {0};
+    RtSlot *s[6] = {0};
+    W4dVlmSlot sm[6];
+    W4dVlmReq req;
+    W4dVlmPlan pl;
+    memset(&req, 0, sizeof(req));
+    memset(sm, 0, sizeof(sm));
+    memset(&pl, 0, sizeof(pl));
+    if (!rt_parse_int(a[6], &iv[0]) || !rt_parse_int(a[7], &iv[1]) || !rt_parse_int(a[8], &iv[2]) ||
+        !rt_parse_int(a[9], &iv[3]) || !rt_parse_int(a[10], &iv[4]) || a[11][0] == '\0' ||
+        isspace((unsigned char)a[11][0]) || (scale = strtof(a[11], &se), se == a[11] || *se != '\0') ||
+        !rt_parse_int(a[12], &iv[5])) {
+        RT_VLM_ERR("ERR_INVALID_ARG",
+                   "VLM_FLASH_FWD_D80 expects q k v o lse norm B Hq Hkv Sq Sk scale(>0) causal [tok72|bshd]");
+        if (st->cu.is_capturing)
+            rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (!rt_parse_u64(a[i], &hs[i]) || (i < 5 && !rt_l3_slot(st, a[i], false, &s[i]))) {
+            RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: invalid or stale slot handle");
+            if (st->cu.is_capturing)
+                rt_cgraph_mark_failed(st);
             return -1;
         }
     }
-    int groups = Hq / Hkv;
-    CUdeviceptr pq = sq->dev_ptr, pk = sk->dev_ptr, pv = sv->dev_ptr, po = so->dev_ptr;
-    CUdeviceptr plse = slse->dev_ptr;
-    CUdeviceptr pnorm = snorm ? snorm->dev_ptr : (CUdeviceptr)0;
-    unsigned gy = (unsigned)grid_y;
-    bool use_bm128 = st->cu.vlm_flash_d80_bm128_fn != NULL && causal == 0 && groups == 1 &&
-                     (bshd == 0 || bshd == 2) && Sq >= 1024;
-    CUresult r;
-    if (use_bm128) {
-        int out_tok72 = (bshd == 2) ? 1 : 0;
-        void *params[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &scale, &pnorm, &out_tok72};
-        unsigned gx = (unsigned)((Sq + 127) / 128);
-        r = st->cu.cuLaunchKernel(st->cu.vlm_flash_d80_bm128_fn, gx, gy, 1u, 256u, 1u, 1u,
-                                  RT_VLM_D80_SMEM_BM128, st->cu.stream, params, NULL);
-    } else {
-        void *params[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &groups, &scale, &causal, &pnorm, &bshd};
-        unsigned gx = (unsigned)((Sq + 63) / 64);
-        r = st->cu.cuLaunchKernel(st->cu.vlm_flash_d80_fn, gx, gy, 1u, 128u, 1u, 1u,
-                                  RT_VLM_D80_SMEM_BM64, st->cu.stream, params, NULL);
+    if (hs[5] != 0u && (!rt_l3_slot(st, a[5], false, &s[5]) || !s[5])) {
+        RT_VLM_ERR("ERR_STALE_HANDLE", "VLM_FLASH_FWD_D80: stale norm handle");
+        if (st->cu.is_capturing)
+            rt_cgraph_mark_failed(st);
+        return -1;
     }
+    for (int i = 0; i < 6; ++i)
+        rt_vlm_fill_slot(s[i], &sm[i]);
+    req.op = 10u;
+    req.flags = st->cu.vlm_flash_d80_bm128_fn != NULL ? 1u : 0u;
+    req.nslots = 6u;
+    for (int i = 0; i < 6; ++i)
+        req.p[i] = (int64_t)iv[i];
+    req.p[6] = (int64_t)bshd;
+    uint32_t sb = 0;
+    memcpy(&sb, &scale, 4u);
+    req.f0 = (uint64_t)sb;
+    int64_t rc = w4d_vlm_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)sm, (int64_t)sizeof(sm),
+                                 (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (rc != 0) {
+        RT_VLM_ERR("ERR_INVALID_ARG", rc == -4 ? "VLM_FLASH_FWD_D80: norm must be f32 with >= 2*B*Hq*Sq elements"
+                                               : "VLM_FLASH_FWD_D80: invalid args/dtype/shape/alignment/aliasing");
+        if (st->cu.is_capturing)
+            rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    if (st->cu.is_capturing && !rt_cuda_flash_capture_slots(st, hs, s[5] ? 6 : 5, errcode, errbuf, errsz)) {
+        rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    CUdeviceptr pq = s[0]->dev_ptr, pk = s[1]->dev_ptr, pv = s[2]->dev_ptr, po = s[3]->dev_ptr;
+    CUdeviceptr plse = s[4]->dev_ptr, pnorm = s[5] ? s[5]->dev_ptr : (CUdeviceptr)0;
+    int Hq = iv[1], Sq = iv[3], Sk = iv[4], causal = iv[5], groups = (int)pl.aux0, out_tok72 = (bshd == 2) ? 1 : 0;
+    void *p128[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &scale, &pnorm, &out_tok72};
+    void *p64[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &groups, &scale, &causal, &pnorm, &bshd};
+    CUfunction fn = pl.aux1 ? st->cu.vlm_flash_d80_bm128_fn : st->cu.vlm_flash_d80_fn;
+    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned)pl.gx, (unsigned)pl.gy, 1u, (unsigned)pl.bx, 1u, 1u,
+                                       (unsigned)pl.smem, st->cu.stream, pl.aux1 ? p128 : p64, NULL);
     if (r != CUDA_SUCCESS) {
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        if (st->cu.is_capturing)
+            rt_cgraph_mark_failed(st);
         RT_VLM_ERR("ERR_CUDA", "VLM_FLASH_FWD_D80 launch failed: %d", (int)r);
         return -1;
     }
@@ -652,13 +404,82 @@ static int rt_vlm_flash_fwd_d80(RtState *st, char **a, int bshd, char *errcode, 
     return 1;
 }
 
+/* Dispatches VLM launch verbs 1,2,4..10 through the unified Alien-S validator + planner. */
+/* VLM verb wire grammar (validated & planned by w4d_vlm_plan_op):
+ *   VLM_PATCHIFY_RGB_BF16 rgb_u8 patches H W patch_size temporal_patch merge
+ *   VLM_ADD_POS_EMBED_BF16 x pos_embed grid_t grid_h grid_w merge num_grid_side D
+ *   VLM_VIT_ROPE_TABLE cos sin grid_t grid_h grid_w merge head_dim theta
+ *   VLM_VIT_QKV_ROPE_PAD_BF16 qkv cos sin q_pad k_pad v_pad N H D D_pad
+ *   VLM_VIT_ATTN_UNPAD_BF16 o_pad out N H D D_pad
+ *   VLM_MROPE_GATHER pos_3d cos_tab sin_tab cos_out sin_out S half max_ctx sec_h sec_w
+ *   VLM_SCATTER_BF16 dst src indices K S D mode
+ *   VLM_ROPE_GATHER_DELTA pos deltas cos_tab sin_tab cos_rows sin_rows B half max_ctx
+ *   VLM_ADD_BF16 a b dst N
+ *   VLM_PREFILL_QKNORM_MROPE_KV_BF16 qkv qnw knw cos sin slots qo ko vo kc vc S Hq Hkv D bs eps
+ * Tensor-Core D=80 FlashAttention-2 dynamic SMEM sizes (BM=64 45,056 B; BM=128 67,584 B).
+ * Preload D=80 flash module BEFORE committing vlm_mod (atomic init).
+ * [C1] Resolve optional norm handle (0 = no normalizer, else valid CUDA f32 slot).
+ * [C2] Overflow-safe bounds, dtypes, shapes, alignment, and non-overlap checked in w4d_vlm_plan_op.
+ * [C4] Pin handles for CUDA Graph capture before launch. */
+static int rt_vlm_dispatch_kernel(RtState *st, int vi, char **a, char *errcode, char *errbuf, size_t errsz) {
+    static const struct {
+        uint8_t op, fn, ns, nints;
+        int8_t fidx;
+        uint16_t opt;
+    } cfg[] = {
+        {0, 0, 2, 5, -1, 0}, {1, 1, 2, 6, -1, 0}, {2, 0, 2, 5, 7, 0},  {3, 2, 6, 4, -1, 0}, {4, 3, 2, 4, -1, 0},
+        {5, 4, 5, 5, -1, 0}, {6, 5, 3, 4, -1, 0}, {7, 6, 6, 3, -1, 0}, {8, 7, 3, 1, -1, 0}, {9, 8, 11, 5, 16, 6},
+    };
+    const int idx = vi - 1;
+    RtSlot *s[11] = {0};
+    int iv[6] = {0};
+    W4dVlmPlan pl;
+    if (!rt_vlm_resolve_and_plan(st, a, cfg[idx].op, cfg[idx].ns, cfg[idx].opt, cfg[idx].nints, cfg[idx].fidx, false,
+                                 0u, s, iv, &pl, errcode, errbuf, errsz))
+        return -1;
+    if (!rt_vlm_ensure_module(st, errcode, errbuf, errsz))
+        return -1;
+    CUdeviceptr dp[11];
+    uint32_t u[6];
+    for (int i = 0; i < cfg[idx].ns; ++i)
+        dp[i] = s[i] ? s[i]->dev_ptr : (CUdeviceptr)0;
+    for (int i = 0; i < cfg[idx].nints; ++i)
+        u[i] = (uint32_t)iv[i];
+    uint32_t unslots = (uint32_t)pl.aux0;
+    float feps = cfg[idx].fidx >= 0 ? (float)strtod(a[cfg[idx].fidx], NULL) : 0.0f;
+    void *params[18];
+    int np = 0;
+    for (int i = 0; i < cfg[idx].ns; ++i)
+        params[np++] = &dp[i];
+    for (int i = 0; i < cfg[idx].nints; ++i)
+        params[np++] = &u[i];
+    if (cfg[idx].op == 9u) {
+        params[np++] = &unslots;
+        params[np++] = &feps;
+    }
+    return rt_vlm_launch(st, cfg[idx].fn, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.bx, params, errcode, errbuf,
+                         errsz);
+}
+#endif
+
 /* Returns 1 handled OK, -1 handled error, 0 not a VLM_ verb. */
-static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                    char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
+                                    char *errcode, char *errbuf, size_t errsz) {
     (void)psz;
-    if (strncmp(verb, "VLM_", 4) != 0) return 0;
+    if (strncmp(verb, "VLM_", 4) != 0)
+        return 0;
     payload[0] = '\0';
-    static const struct { const char *name; int nargs; } verbs[] = {
+#ifndef ALIEN_ML_HAVE_W4D_LEAVES
+    (void)st;
+    (void)toks;
+    (void)ntoks;
+    RT_VLM_ERR("ERR_NO_CUDA", "VLM kernels require -DALIEN_ML_HAVE_W4D_LEAVES");
+    return -1;
+#else
+    static const struct {
+        const char *name;
+        int nargs;
+    } verbs[] = {
         {"VLM_PREPARE", 0},
         {"VLM_PATCHIFY_RGB_BF16", 7},
         {"VLM_ADD_POS_EMBED_BF16", 8},
@@ -673,9 +494,9 @@ static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, 
         {"VLM_FLASH_FWD_D80", 13},
     };
     int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) {
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    }
+    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
+        if (strcmp(verb, verbs[i].name) == 0)
+            vi = i;
     if (vi < 0) {
         RT_VLM_ERR("ERR_PARSE", "unknown VLM verb");
         return -1;
@@ -683,8 +504,13 @@ static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, 
     int d80_bshd = 0;
     bool d80_opt = false;
     if (vi == 11 && ntoks == 3 + 14) {
-        if (strcmp(toks[3 + 13], "tok72") == 0) { d80_bshd = 2; d80_opt = true; }
-        else if (strcmp(toks[3 + 13], "bshd") == 0) { d80_bshd = 1; d80_opt = true; }
+        if (strcmp(toks[3 + 13], "tok72") == 0) {
+            d80_bshd = 2;
+            d80_opt = true;
+        } else if (strcmp(toks[3 + 13], "bshd") == 0) {
+            d80_bshd = 1;
+            d80_opt = true;
+        }
     }
     if (ntoks != 3 + verbs[vi].nargs && !d80_opt) {
         RT_VLM_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs);
@@ -694,26 +520,19 @@ static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, 
         RT_VLM_ERR("ERR_UNSUPPORTED", "VLM kernels require an sm_80+ NVIDIA CUDA device");
         return -1;
     }
-    char **a = toks + 3;
-    switch (vi) {
-        case 0:
-            return rt_vlm_ensure_module(st, errcode, errbuf, errsz) &&
-                   rt_q3_ensure_module(st, errcode, errbuf, errsz) &&
-                   rt_l3_ensure_module(st, errcode, errbuf, errsz) &&
-                   rt_w4t_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-        case 1: return rt_vlm_patchify_rgb_bf16(st, a, errcode, errbuf, errsz);
-        case 2: return rt_vlm_add_pos_embed_bf16(st, a, errcode, errbuf, errsz);
-        case 3: return rt_vlm_vit_rope_table(st, a, errcode, errbuf, errsz);
-        case 4: return rt_vlm_vit_qkv_rope_pad_bf16(st, a, errcode, errbuf, errsz);
-        case 5: return rt_vlm_vit_attn_unpad_bf16(st, a, errcode, errbuf, errsz);
-        case 6: return rt_vlm_mrope_gather(st, a, errcode, errbuf, errsz);
-        case 7: return rt_vlm_scatter_bf16(st, a, errcode, errbuf, errsz);
-        case 8: return rt_vlm_rope_gather_delta(st, a, errcode, errbuf, errsz);
-        case 9: return rt_vlm_add_bf16(st, a, errcode, errbuf, errsz);
-        case 10: return rt_vlm_prefill_qknorm_mrope_kv(st, a, errcode, errbuf, errsz);
-        case 11: return rt_vlm_flash_fwd_d80(st, a, d80_bshd, errcode, errbuf, errsz);
-        default: return -1;
+    if (vi == 0) {
+        return rt_vlm_ensure_module(st, errcode, errbuf, errsz) && rt_q3_ensure_module(st, errcode, errbuf, errsz) &&
+                       rt_l3_ensure_module(st, errcode, errbuf, errsz) &&
+                       rt_w4t_ensure_module(st, errcode, errbuf, errsz)
+                   ? 1
+                   : -1;
     }
+    if (vi == 3)
+        return rt_vlm_vit_rope_table(st, toks + 3, errcode, errbuf, errsz);
+    if (vi == 11)
+        return rt_vlm_flash_fwd_d80(st, toks + 3, d80_bshd, errcode, errbuf, errsz);
+    return rt_vlm_dispatch_kernel(st, vi, toks + 3, errcode, errbuf, errsz);
+#endif
 }
 
 #endif /* ALIEN_ML_RT_CUDA_VLM_H */

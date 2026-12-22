@@ -28,6 +28,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4E_LEAVES)
+#error "rt_cuda_flash_b128.h: ALIEN_ML_HAVE_GENERATED_PTX requires -DALIEN_ML_HAVE_W4E_LEAVES and W4E freestanding leaf objects"
+#endif
+
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_flash_b128_ptx.h"
 #endif
@@ -102,6 +106,66 @@ static inline void rt_flash_b128_shutdown(void *vst) {
 
 #include "rt_cuda_flash_fa4_sm100.h"
 
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
+typedef struct {
+    uint64_t dev_ptr;
+    int64_t numel;
+    uint64_t nbytes;
+    uint64_t alloc_bytes;
+    uint32_t dtype;
+    uint32_t flags;
+} RtFb128W4eSlot;
+
+typedef struct {
+    int64_t mode;
+    int64_t b;
+    int64_t hq;
+    int64_t hkv;
+    int64_t sq;
+    int64_t sk;
+    int64_t d;
+    int64_t causal;
+    int64_t flags;
+    int64_t cc_maj;
+    uint64_t ptr_or;
+    uint64_t ptr_or2;
+    int64_t has_lse;
+    int64_t has_vt;
+} RtFb128W4eReq;
+
+typedef struct {
+    uint64_t gx;
+    uint64_t gy;
+    uint64_t tgx;
+    uint64_t tgz;
+    uint64_t groups;
+    uint64_t qn;
+    uint64_t kn;
+} RtFb128W4ePlan;
+
+_Static_assert(sizeof(RtFb128W4eSlot) == 40u && offsetof(RtFb128W4eSlot, dtype) == 32u &&
+               offsetof(RtFb128W4eSlot, flags) == 36u, "Fb128 W4eSlot ABI pin");
+_Static_assert(sizeof(RtFb128W4eReq) == 112u && offsetof(RtFb128W4eReq, ptr_or) == 80u &&
+               offsetof(RtFb128W4eReq, has_vt) == 104u, "Fb128Req ABI pin");
+_Static_assert(sizeof(RtFb128W4ePlan) == 56u && offsetof(RtFb128W4ePlan, kn) == 48u, "Fb128Plan ABI pin");
+
+extern int64_t w4e_as_fb128_plan_bf16(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
+extern int64_t w4e_as_fb128_plan_fp8(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
+                                     uint8_t *out, int64_t olen);
+extern int64_t w4e_as_fb128_retire_cap(int64_t cur_cap);
+
+static inline void rt_fb128_pack_slot(RtFb128W4eSlot *o, const RtSlot *s) {
+    memset(o, 0, sizeof(*o));
+    if (!s) return;
+    o->dev_ptr = (uint64_t)s->dev_ptr;
+    o->numel = s->numel;
+    o->nbytes = (uint64_t)s->nbytes;
+    o->alloc_bytes = (uint64_t)s->alloc_bytes;
+    o->dtype = (uint32_t)s->dtype;
+    o->flags = 1u | (s->is_cuda ? 2u : 0u) | (rt_slot_is_readonly(s) ? 4u : 0u);
+}
+#endif
+
 static inline bool rt_flash_b128_ensure_bf16(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return false;
     RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
@@ -161,29 +225,60 @@ static inline int rt_flash_b128_try_bf16_fwd(RtState *st, CUdeviceptr q, CUdevic
                                              int b, int hq, int hkv, int sq, int sk, int d,
                                              float scale, int causal, int bshd,
                                              char *errcode, char *errbuf, size_t errsz) {
+#ifndef ALIEN_ML_HAVE_W4E_LEAVES
+    (void)st;
+    (void)q;
+    (void)k;
+    (void)v;
+    (void)o;
+    (void)lse;
+    (void)norm;
+    (void)b;
+    (void)hq;
+    (void)hkv;
+    (void)sq;
+    (void)sk;
+    (void)d;
+    (void)scale;
+    (void)causal;
+    (void)bshd;
+    (void)errcode;
+    (void)errbuf;
+    (void)errsz;
+    return 0;
+#else
     const char *env = getenv("ALIEN_ML_FA_B128");
-    if (env && strcmp(env, "0") == 0) return 0;
-    if (b < 1 || hq < 1 || hkv < 1 || (hq % hkv) != 0 || d != 128 || sq < 128 || sk < 1 ||
-        !(scale > 0.0f) || !isfinite(scale) || !isfinite(scale * 1.4426950408889634f) ||
-        ((((uint64_t)q | (uint64_t)k | (uint64_t)v | (uint64_t)o) & 15ULL) != 0ULL)) return 0;
+    if ((env && strcmp(env, "0") == 0) ||
+        !(scale > 0.0f) || !isfinite(scale) || !isfinite(scale * 1.4426950408889634f)) {
+        return 0;
+    }
+    RtFb128W4eReq req = {
+        0, b, hq, hkv, sq, sk, d, causal, bshd ? 1 : 0, 0,
+        (uint64_t)q | (uint64_t)k | (uint64_t)v | (uint64_t)o, 0, 0, 0
+    };
+    RtFb128W4ePlan po = { 0 };
+    if (!w4e_as_fb128_plan_bf16((const uint8_t *)&req, (int64_t)sizeof(req),
+                                (uint8_t *)&po, (int64_t)sizeof(po))) {
+        return 0;
+    }
     {
         int fa4_rc = rt_fa4_sm100_try_bf16_fwd(st, q, k, v, o, lse, norm,
                                                b, hq, hkv, sq, sk, d, scale, causal, bshd,
                                                errcode, errbuf, errsz);
         if (fa4_rc != 0) return fa4_rc;
     }
-    uint64_t bhq = (uint64_t)b * (uint64_t)hq;
-    uint64_t gx64 = ((uint64_t)sq + 127ULL) / 128ULL;
-    if (bhq > 65535ULL || gx64 > 0x7fffffffULL) return 0;
     if (!rt_flash_b128_ensure_bf16(st)) return 0;
     RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
-    if (bs->cc_major < 10) return 0;
+    req.cc_maj = bs->cc_major;
+    if (!w4e_as_fb128_plan_bf16((const uint8_t *)&req, (int64_t)sizeof(req),
+                                (uint8_t *)&po, (int64_t)sizeof(po))) {
+        return 0;
+    }
     CUfunction fn = bshd ? bs->fn_bf16_bshd : bs->fn_bf16_bhsd;
-    int groups = hq / hkv;
-    unsigned gx = (unsigned)gx64;
-    unsigned gy = (unsigned)bhq;
+    int groups = (int)po.groups;
     void *params[] = {&q, &k, &v, &o, &lse, &norm, &sq, &sk, &hq, &groups, &scale, &causal};
-    CUresult cr = st->cu.cuLaunchKernel(fn, gx, gy, 1u, 256u, 1u, 1u, 65536u, st->cu.stream, params, NULL);
+    CUresult cr = st->cu.cuLaunchKernel(fn, (unsigned)po.gx, (unsigned)po.gy, 1u, 256u, 1u, 1u, 65536u,
+                                        st->cu.stream, params, NULL);
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CUDA");
@@ -192,6 +287,7 @@ static inline int rt_flash_b128_try_bf16_fwd(RtState *st, CUdeviceptr q, CUdevic
     }
     st->cuda_launches++;
     return 1;
+#endif
 }
 
 /* Wave 18: Single-pass GQA-8/16 BF16 FlashDecode (Sq=1, D=128, non-causal, BHSD) on Blackwell (cc >= 10).
@@ -201,31 +297,57 @@ static inline int rt_flash_b128_try_gqa_decode(RtState *st, CUdeviceptr q, CUdev
                                                int b, int hq, int hkv, int sk, int d,
                                                float scale, int causal, int bshd,
                                                char *errcode, char *errbuf, size_t errsz) {
+#ifndef ALIEN_ML_HAVE_W4E_LEAVES
+    (void)st;
+    (void)q;
+    (void)k;
+    (void)v;
+    (void)o;
+    (void)lse;
+    (void)b;
+    (void)hq;
+    (void)hkv;
+    (void)sk;
+    (void)d;
+    (void)scale;
+    (void)causal;
+    (void)bshd;
+    (void)errcode;
+    (void)errbuf;
+    (void)errsz;
+    return 0;
+#else
     const char *env = getenv("ALIEN_ML_FA_GQA_DECODE");
     bool force_on = (env && strcmp(env, "1") == 0);
-    if (env && strcmp(env, "0") == 0) return 0;
-    if (b < 1 || hq < 1 || hkv < 1 || (hq % hkv) != 0 || d != 128 || causal || bshd || sk < 64 ||
-        !isfinite(scale)) return 0;
-    int groups = hq / hkv;
-    uint64_t bhq = (uint64_t)b * (uint64_t)hq;
-    uint64_t bhkv = (uint64_t)b * (uint64_t)hkv;
-    if ((groups != 8 && groups != 16) || bhq > (uint64_t)INT_MAX || bhkv > 0x7fffffffULL ||
-        ((((uint64_t)k | (uint64_t)v | (uint64_t)o) & 7ULL) != 0ULL)) return 0;
-    if (!rt_flash_b128_ensure_bf16(st)) return 0;
+    if ((env && strcmp(env, "0") == 0) || !isfinite(scale)) return 0;
+    RtFb128W4eReq req = {
+        1, b, hq, hkv, 1, sk, d, causal, (bshd ? 1 : 0) | (force_on ? 2 : 0), 0,
+        (uint64_t)k | (uint64_t)v | (uint64_t)o, 0, 0, 0
+    };
+    RtFb128W4ePlan po = { 0 };
+    if (!w4e_as_fb128_plan_bf16((const uint8_t *)&req, (int64_t)sizeof(req),
+                                (uint8_t *)&po, (int64_t)sizeof(po)) ||
+        !rt_flash_b128_ensure_bf16(st)) {
+        return 0;
+    }
     RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
-    if (bs->cc_major < 10 || (!force_on && bhkv < 32ULL)) return 0;
-    CUfunction fn = (groups == 8) ? bs->fn_decode_gqa8 : bs->fn_decode_gqa16;
-    unsigned gx = (unsigned)bhkv;
+    req.cc_maj = bs->cc_major;
+    if (!w4e_as_fb128_plan_bf16((const uint8_t *)&req, (int64_t)sizeof(req),
+                                (uint8_t *)&po, (int64_t)sizeof(po))) {
+        return 0;
+    }
+    CUfunction fn = (po.groups == 8u) ? bs->fn_decode_gqa8 : bs->fn_decode_gqa16;
     void *params[] = {&q, &k, &v, &o, &lse, &sk, &hq, &hkv, &scale};
-    CUresult cr = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    CUresult cr = st->cu.cuLaunchKernel(fn, (unsigned)po.gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FlashDecode GQA-%d launch failed: %d", groups, (int)cr);
+        snprintf(errbuf, errsz, "FlashDecode GQA-%d launch failed: %d", (int)po.groups, (int)cr);
         return -1;
     }
     st->cuda_launches++;
     return 1;
+#endif
 }
 
 static inline bool rt_flash_b128_ensure_fp8(RtState *st, char *errcode, char *errbuf, size_t errsz) {
@@ -286,81 +408,75 @@ static inline bool rt_flash_b128_ensure_fp8(RtState *st, char *errcode, char *er
 #endif
 }
 
-static inline bool rt_flash_b128_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b) return false;
-    if (a == b) return true;
-    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
-    size_t as = a->nbytes ? a->nbytes : a->alloc_bytes;
-    size_t bs = b->nbytes ? b->nbytes : b->alloc_bytes;
-    uint64_t a1 = a0 + (uint64_t)as, b1 = b0 + (uint64_t)bs;
-    if (a1 < a0) a1 = UINT64_MAX;
-    if (b1 < b0) b1 = UINT64_MAX;
-    return a0 < b1 && b0 < a1;
-}
-
 static void rt_flash_sm90a_prepare(RtState *st);
 
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
 static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, char *errcode, char *errbuf, size_t errsz) {
     /* q k v o lse B Hq Hkv Sq Sk D qk_scale v_scale causal [vt_pretransposed|0] */
-    uint64_t hq_s = 0, hk_s = 0, hv_s = 0, ho_s = 0, hl_s = 0, hvt = 0;
-    int B = 0, Hq = 0, Hkv = 0, Sq = 0, Sk = 0, D = 0, causal = 0;
-    double qks = 0.0, vs = 1.0;
-    if (!rt_parse_u64(a[0], &hq_s) || !rt_parse_u64(a[1], &hk_s) || !rt_parse_u64(a[2], &hv_s) ||
-        !rt_parse_u64(a[3], &ho_s) || !rt_parse_u64(a[4], &hl_s) ||
+    uint64_t hs[6] = { 0, 0, 0, 0, 0, 0 };
+    int B = 0;
+    int Hq = 0;
+    int Hkv = 0;
+    int Sq = 0;
+    int Sk = 0;
+    int D = 0;
+    int causal = 0;
+    double qks = 0.0;
+    double vs = 1.0;
+    bool is_bshd = (narg == 15 && strcmp(a[14], "bshd") == 0);
+    if (!rt_parse_u64(a[0], &hs[0]) || !rt_parse_u64(a[1], &hs[1]) || !rt_parse_u64(a[2], &hs[2]) ||
+        !rt_parse_u64(a[3], &hs[3]) || !rt_parse_u64(a[4], &hs[4]) ||
         !rt_parse_int(a[5], &B) || !rt_parse_int(a[6], &Hq) || !rt_parse_int(a[7], &Hkv) ||
         !rt_parse_int(a[8], &Sq) || !rt_parse_int(a[9], &Sk) || !rt_parse_int(a[10], &D) ||
         !rt_parse_f64_str(a[11], &qks) || !rt_parse_f64_str(a[12], &vs) || !rt_parse_int(a[13], &causal) ||
-        (narg == 15 && strcmp(a[14], "bshd") != 0 && !rt_parse_u64(a[14], &hvt)) ||
-        B < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 || Sq < 1 || Sk < 16 || (Sk & 15) != 0 || D != 128 ||
-        (causal & ~1) || !isfinite(qks) || !isfinite(vs) ||
+        (narg == 15 && !is_bshd && !rt_parse_u64(a[14], &hs[5])) ||
+        !isfinite(qks) || !isfinite(vs) ||
         !isfinite((float)qks) || !((float)qks > 0.0f) ||
         !isfinite((float)qks * 1.4426950408889634f) || !isfinite((float)vs)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD: bad args/shape (requires D=128, Sk%%16==0, positive finite f32 qk_scale, finite f32 v_scale)");
         return -1;
     }
-    uint64_t b_u = (uint64_t)B, bhq = 0, bhkv = 0, qn = 0, kn = 0, ln = 0;
-    uint64_t tgx64 = ((uint64_t)Sk + 31ULL) / 32ULL;
-    uint64_t gx64 = ((uint64_t)Sq + 127ULL) / 128ULL;
-    if (__builtin_mul_overflow(b_u, (uint64_t)Hq, &bhq) ||
-        __builtin_mul_overflow(b_u, (uint64_t)Hkv, &bhkv) ||
-        bhq > 65535ULL || bhkv > 65535ULL || tgx64 > 0x7fffffffULL || gx64 > 0x7fffffffULL ||
-        __builtin_mul_overflow(bhq, (uint64_t)Sq, &ln) ||
-        __builtin_mul_overflow(ln, 128ULL, &qn) ||
-        __builtin_mul_overflow(bhkv, (uint64_t)Sk, &kn) ||
-        __builtin_mul_overflow(kn, 128ULL, &kn)) {
+    RtSlot *sl[6] = {
+        rt_lookup_handle(st, hs[0]),
+        rt_lookup_handle(st, hs[1]),
+        rt_lookup_handle(st, hs[2]),
+        rt_lookup_handle(st, hs[3]),
+        hs[4] ? rt_lookup_handle(st, hs[4]) : NULL,
+        hs[5] ? rt_lookup_handle(st, hs[5]) : NULL
+    };
+    RtFb128W4eSlot ds[6];
+    for (int i = 0; i < 6; ++i) {
+        rt_fb128_pack_slot(&ds[i], sl[i]);
+    }
+    RtFb128W4eReq req = {
+        is_bshd ? 1 : 0, B, Hq, Hkv, Sq, Sk, D, causal, 0, 0, 0, 0, hs[4] ? 1 : 0, hs[5] ? 1 : 0
+    };
+    RtFb128W4ePlan po = { 0 };
+    int64_t prc = w4e_as_fb128_plan_fp8((const uint8_t *)&req, (int64_t)sizeof(req),
+                                        (const uint8_t *)ds, (int64_t)sizeof(ds),
+                                        (uint8_t *)&po, (int64_t)sizeof(po));
+    if (prc == -1 || prc == -2) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD: shape overflow");
+        snprintf(errbuf, errsz, prc == -2 ? "FLASH_ATTN_FP8_FWD: shape overflow"
+                                          : "FLASH_ATTN_FP8_FWD: bad args/shape");
         return -1;
     }
-    bool is_bshd = (narg == 15 && strcmp(a[14], "bshd") == 0);
     if (is_bshd) {
         if (!st->is_cuda || !st->cu.loaded) {
             strcpy(errcode, "ERR_NO_CUDA");
             snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): requires CUDA session");
             return -1;
         }
-        RtSlot *sq_s = rt_lookup_handle(st, hq_s), *sk_s = rt_lookup_handle(st, hk_s), *sv_s = rt_lookup_handle(st, hv_s);
-        RtSlot *so_s = rt_lookup_handle(st, ho_s), *sl_s = hl_s ? rt_lookup_handle(st, hl_s) : NULL;
-        if (!sq_s || !sk_s || !sv_s || !so_s || (hl_s && !sl_s) ||
-            !sq_s->is_cuda || !sk_s->is_cuda || !sv_s->is_cuda || !so_s->is_cuda || (sl_s && !sl_s->is_cuda) ||
-            !sq_s->dev_ptr || !sk_s->dev_ptr || !sv_s->dev_ptr || !so_s->dev_ptr || (sl_s && !sl_s->dev_ptr) ||
-            rt_slot_is_readonly(so_s) || (sl_s && rt_slot_is_readonly(sl_s)) ||
-            sq_s->dtype != DT_U8 || sk_s->dtype != DT_U8 || sv_s->dtype != DT_U8 ||
-            so_s->dtype != DT_BF16 || (sl_s && sl_s->dtype != DT_F32) ||
-            (uint64_t)sq_s->numel < qn || (uint64_t)sk_s->numel < kn || (uint64_t)sv_s->numel < kn ||
-            (uint64_t)so_s->numel < qn || (sl_s && (uint64_t)sl_s->numel < ln) ||
-            ((uint64_t)sq_s->dev_ptr & 15ULL) || ((uint64_t)sk_s->dev_ptr & 15ULL) ||
-            ((uint64_t)sv_s->dev_ptr & 15ULL) || ((uint64_t)so_s->dev_ptr & 1ULL) ||
-            (sl_s && ((uint64_t)sl_s->dev_ptr & 3ULL)) ||
-            rt_flash_b128_overlap(so_s, sq_s) || rt_flash_b128_overlap(so_s, sk_s) ||
-            rt_flash_b128_overlap(so_s, sv_s) || (sl_s && rt_flash_b128_overlap(so_s, sl_s)) ||
-            (sl_s && (rt_flash_b128_overlap(sl_s, sq_s) || rt_flash_b128_overlap(sl_s, sk_s) ||
-                      rt_flash_b128_overlap(sl_s, sv_s)))) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): bad slot dtype, size, alignment or alias");
-            return -1;
-        }
+    } else if (!rt_flash_b128_ensure_fp8(st, errcode, errbuf, errsz)) {
+        return -1;
+    }
+    if (prc != 0) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD: bad slot dtype, size, alignment or alias");
+        return -1;
+    }
+    if (is_bshd) {
         if (st->cu.is_mock || strcmp(st->sm_arch, "sm_90") != 0 || Sq < 128 || Sk < 128 || (causal && Sq != Sk)) {
             strcpy(errcode, "ERR_UNSUPPORTED");
             snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): requires Hopper sm_90a with Sq,Sk>=128");
@@ -389,11 +505,11 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
             return -1;
         }
         CUresult r8 = rt_cuda_sm90a_dense_bshd_attn_fp8_fwd(
-            st, ws8, sq_s->dev_ptr, sk_s->dev_ptr, sv_s->dev_ptr, so_s->dev_ptr, sl_s ? sl_s->dev_ptr : 0,
+            st, ws8, sl[0]->dev_ptr, sl[1]->dev_ptr, sl[2]->dev_ptr, sl[3]->dev_ptr, sl[4] ? sl[4]->dev_ptr : 0,
             B, Sq, Sk, Hq, Hkv, (float)qks, (float)vs, causal != 0);
         if (r8 == CUDA_SUCCESS) {
-            so_s->flash_delta_ready = 0;
-            if (sl_s) sl_s->flash_delta_ready = 0;
+            sl[3]->flash_delta_ready = 0;
+            if (sl[4]) sl[4]->flash_delta_ready = 0;
             st->cuda_launches++;
             return 1;
         }
@@ -407,44 +523,21 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
         snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): Hopper sm_90a FA3 launch failed (%d)", (int)r8);
         return -1;
     }
-    if (!rt_flash_b128_ensure_fp8(st, errcode, errbuf, errsz)) return -1;
     RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
-    RtSlot *sq_s = rt_lookup_handle(st, hq_s), *sk_s = rt_lookup_handle(st, hk_s), *sv_s = rt_lookup_handle(st, hv_s);
-    RtSlot *so_s = rt_lookup_handle(st, ho_s), *sl_s = rt_lookup_handle(st, hl_s);
-    RtSlot *svt_s = hvt ? rt_lookup_handle(st, hvt) : NULL;
-    if (!sq_s || !sk_s || !sv_s || !so_s || !sl_s || (hvt && !svt_s) ||
-        !sq_s->is_cuda || !sk_s->is_cuda || !sv_s->is_cuda || !so_s->is_cuda || !sl_s->is_cuda || (svt_s && !svt_s->is_cuda) ||
-        sq_s->dtype != DT_U8 || sk_s->dtype != DT_U8 || sv_s->dtype != DT_U8 ||
-        so_s->dtype != DT_BF16 || sl_s->dtype != DT_F32 || (svt_s && svt_s->dtype != DT_U8) ||
-        (uint64_t)sq_s->numel < qn || (uint64_t)sk_s->numel < kn || (uint64_t)sv_s->numel < kn ||
-        (uint64_t)so_s->numel < qn || (uint64_t)sl_s->numel < ln || (svt_s && (uint64_t)svt_s->numel < kn) ||
-        ((uint64_t)sq_s->dev_ptr & 15ULL) || ((uint64_t)sk_s->dev_ptr & 15ULL) ||
-        ((uint64_t)sv_s->dev_ptr & 15ULL) || ((uint64_t)so_s->dev_ptr & 15ULL) ||
-        ((uint64_t)sl_s->dev_ptr & 3ULL) ||
-        (svt_s && ((uint64_t)svt_s->dev_ptr & 15ULL)) ||
-        rt_flash_b128_overlap(so_s, sq_s) || rt_flash_b128_overlap(so_s, sk_s) ||
-        rt_flash_b128_overlap(so_s, sv_s) || rt_flash_b128_overlap(so_s, sl_s) ||
-        (svt_s && rt_flash_b128_overlap(so_s, svt_s)) ||
-        rt_flash_b128_overlap(sl_s, sq_s) || rt_flash_b128_overlap(sl_s, sk_s) ||
-        rt_flash_b128_overlap(sl_s, sv_s) || (svt_s && rt_flash_b128_overlap(sl_s, svt_s))) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD: bad slot dtype, size, 16B alignment or alias");
-        return -1;
-    }
     /* Native Blackwell (sm_100+) tcgen05 FP8 FA4 fast path: reads untransposed V directly (0 vt_scratch!). */
-    if (!svt_s) {
-        int fa4_rc = rt_fa4_sm100_try_fp8_fwd(st, sq_s->dev_ptr, sk_s->dev_ptr, sv_s->dev_ptr,
-                                              so_s->dev_ptr, sl_s->dev_ptr,
+    if (!sl[5]) {
+        int fa4_rc = rt_fa4_sm100_try_fp8_fwd(st, sl[0]->dev_ptr, sl[1]->dev_ptr, sl[2]->dev_ptr,
+                                              sl[3]->dev_ptr, sl[4]->dev_ptr,
                                               B, Hq, Hkv, Sq, Sk, D, (float)qks, (float)vs, causal,
                                               errcode, errbuf, errsz);
         if (fa4_rc != 0) return fa4_rc;
     }
     CUdeviceptr vt_ptr = 0;
-    if (svt_s) {
-        vt_ptr = svt_s->dev_ptr;
+    if (sl[5]) {
+        vt_ptr = sl[5]->dev_ptr;
     } else {
         rt_flash_b128_drain_retired(st, bs);
-        if (kn > bs->vt_scratch_bytes) {
+        if (po.kn > bs->vt_scratch_bytes) {
             if (st->cu.is_capturing) {
                 rt_cgraph_mark_failed(st);
                 strcpy(errcode, "ERR_CAPTURE");
@@ -454,7 +547,7 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
             /* H1: Allocate new vt_scratch BEFORE touching the old buffer, and NEVER free the old
              * buffer while any live CUDA Graph exists (retire it until all graphs are freed or shutdown). */
             CUdeviceptr new_vt = 0;
-            if (st->cu.cuMemAlloc_v2(&new_vt, (size_t)kn) != CUDA_SUCCESS || !new_vt) {
+            if (st->cu.cuMemAlloc_v2(&new_vt, (size_t)po.kn) != CUDA_SUCCESS || !new_vt) {
                 strcpy(errcode, "ERR_OOM");
                 snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD: vt scratch OOM");
                 return -1;
@@ -462,15 +555,10 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
             if (bs->vt_scratch) {
                 if (rt_flash_b128_has_live_cgraphs(st)) {
                     if (bs->vt_retired_len == bs->vt_retired_cap) {
-                        CUdeviceptr *np = NULL;
-                        int ncap = 0;
-                        if (bs->vt_retired_cap >= 0 && bs->vt_retired_cap <= INT_MAX / 2) {
-                            ncap = bs->vt_retired_cap ? bs->vt_retired_cap * 2 : 8;
-                            size_t vbytes = 0;
-                            if (!__builtin_mul_overflow((size_t)ncap, sizeof(CUdeviceptr), &vbytes)) {
-                                np = (CUdeviceptr *)realloc(bs->vt_retired, vbytes);
-                            }
-                        }
+                        int64_t ncap = w4e_as_fb128_retire_cap(bs->vt_retired_cap);
+                        CUdeviceptr *np = ncap > 0
+                            ? (CUdeviceptr *)realloc(bs->vt_retired, (size_t)ncap * sizeof(CUdeviceptr))
+                            : NULL;
                         if (!np) {
                             (void)st->cu.cuMemFree_v2(new_vt);
                             strcpy(errcode, "ERR_OOM");
@@ -478,7 +566,7 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
                             return -1;
                         }
                         bs->vt_retired = np;
-                        bs->vt_retired_cap = ncap;
+                        bs->vt_retired_cap = (int)ncap;
                     }
                     bs->vt_retired[bs->vt_retired_len++] = bs->vt_scratch;
                 } else {
@@ -488,14 +576,13 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
                 }
             }
             bs->vt_scratch = new_vt;
-            bs->vt_scratch_bytes = (size_t)kn;
+            bs->vt_scratch_bytes = (size_t)po.kn;
         }
         vt_ptr = bs->vt_scratch;
-        CUdeviceptr pv = sv_s->dev_ptr;
-        unsigned tgx = (unsigned)tgx64;
-        unsigned tgz = (unsigned)bhkv;
+        CUdeviceptr pv = sl[2]->dev_ptr;
         void *tparams[] = {&pv, &vt_ptr, &Sk};
-        CUresult cr = st->cu.cuLaunchKernel(bs->fn_fp8_vt, tgx, 4u, tgz, 32u, 8u, 1u, 0u, st->cu.stream, tparams, NULL);
+        CUresult cr = st->cu.cuLaunchKernel(bs->fn_fp8_vt, (unsigned)po.tgx, 4u, (unsigned)po.tgz,
+                                            32u, 8u, 1u, 0u, st->cu.stream, tparams, NULL);
         if (cr != CUDA_SUCCESS) {
             rt_cgraph_mark_failed(st);
             strcpy(errcode, "ERR_CUDA");
@@ -504,12 +591,16 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
         }
         st->cuda_launches++;
     }
-    int groups = Hq / Hkv;
-    float qkf = (float)qks, vf = (float)vs;
-    CUdeviceptr pq = sq_s->dev_ptr, pk = sk_s->dev_ptr, po = so_s->dev_ptr, pl = sl_s->dev_ptr;
-    unsigned gx = (unsigned)gx64, gy = (unsigned)bhq;
-    void *params[] = {&pq, &pk, &vt_ptr, &po, &pl, &Sq, &Sk, &Hq, &groups, &qkf, &vf, &causal};
-    CUresult cr = st->cu.cuLaunchKernel(bs->fn_fp8_fwd, gx, gy, 1u, 256u, 1u, 1u, 32768u, st->cu.stream, params, NULL);
+    int groups = (int)po.groups;
+    float qkf = (float)qks;
+    float vf = (float)vs;
+    CUdeviceptr pq = sl[0]->dev_ptr;
+    CUdeviceptr pk = sl[1]->dev_ptr;
+    CUdeviceptr p_o = sl[3]->dev_ptr;
+    CUdeviceptr pl = sl[4]->dev_ptr;
+    void *params[] = {&pq, &pk, &vt_ptr, &p_o, &pl, &Sq, &Sk, &Hq, &groups, &qkf, &vf, &causal};
+    CUresult cr = st->cu.cuLaunchKernel(bs->fn_fp8_fwd, (unsigned)po.gx, (unsigned)po.gy, 1u,
+                                        256u, 1u, 1u, 32768u, st->cu.stream, params, NULL);
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CUDA");
@@ -519,16 +610,33 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
     st->cuda_launches++;
     return 1;
 }
+#endif
 
 static inline int rt_flash_b128_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                              char *errcode, char *errbuf, size_t errsz) {
     if (strcmp(verb, "FLASH_ATTN_FP8_PREPARE") == 0) {
-        if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "FLASH_ATTN_FP8_PREPARE takes 0 args"); return -1; }
+        if (ntoks != 3) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_PREPARE takes 0 args");
+            return -1;
+        }
         return rt_flash_b128_ensure_fp8(st, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "FLASH_ATTN_FP8_FWD") == 0) {
-        if (ntoks != 17 && ntoks != 18) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD takes 14 or 15 args"); return -1; }
+        if (ntoks != 17 && ntoks != 18) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD takes 14 or 15 args");
+            return -1;
+        }
+#ifndef ALIEN_ML_HAVE_W4E_LEAVES
+        (void)st;
+        (void)toks;
+        strcpy(errcode, "ERR_UNSUPPORTED");
+        snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD requires ALIEN_ML_HAVE_W4E_LEAVES");
+        return -1;
+#else
         return rt_flash_b128_fp8_fwd_verb(st, toks + 3, ntoks - 3, errcode, errbuf, errsz);
+#endif
     }
     return 0;
 }

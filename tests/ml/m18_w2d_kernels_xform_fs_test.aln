@@ -549,7 +549,7 @@
          (w2b1 (rtbuild/emit-ptx-overlays-into "." tmp "w2b1"))
          (w5a (rtbuild/emit-ptx-overlays-into "." tmp "w5a"))
          (w3 (rtbuild/emit-ptx-overlays-into "." tmp "w3")))
-    (chk! "space-dir returned 35 leaf .o paths (18 W2 + 3 W5A + 14 W3)" (fx= (len objs) 35))
+    (chk! "space-dir returned 40 leaf .o paths (18 W2 + 3 W5A + 14 W3 + 5 W4)" (fx= (len objs) 40))
     (chk! "space-dir paths preserved intact on disk" (all-objs-exist-with objs "space dir"))
     (chk! "w2b1+w5a+w3 leaves for standalone cpu daemon"
           (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok)))
