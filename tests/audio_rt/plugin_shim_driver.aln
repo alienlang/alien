@@ -2,54 +2,513 @@
 ;;; CLAP v1.2 loadable `.so` (W1/W3/W5), 64-slot params + fault-injected ring_push_n + hostile streams,
 ;;; AUv3 pure-C render helper (mData==NULL, INT64_MIN/MAX clamping, locked & suffix_overflow paths),
 ;;; and WASAPI mock COM vtable harness (shared, exclusive, discontinuity flags, validity gate gap).
+;;; CLAP events, process blocks, audio buffers, descriptors, memory/hostile streams, AUv3 event chains, and
+;;; WASAPI COM mocks (`ffi-callback` vtables) are built here in foreign memory; `plugin_shim_test.c` keeps only
+;;; the irreducible indirect-call, static-inline, RT event-list, and pthread race thunks.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-clap-plugin-create "adsp_clap_plugin_create" ((vt c-ptr) (d c-ptr) (cd c-ptr) (h c-ptr) (q u64)) -> c-ptr)
 (extern-c c-clap-set-off "adsp_clap_set_param_offthread" ((p c-ptr) (pid u32) (val f64)) -> i32)
 (extern-c c-clap-act-mask "adsp_clap_get_active_voice_mask" ((p c-ptr)) -> u64)
 (extern-c c-clap-pend-mask "adsp_clap_get_pending_note_off_mask" ((p c-ptr)) -> u64)
 (extern-c c-auv3-clamp "adsp_auv3_clamp_event_time" ((base i64) (off u32) (nf u32) (ev-ts i64)) -> u32)
+(extern-c c-auv3-render "adsp_auv3_render_c" ((ad c-ptr) (ts i64) (nf u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
+(extern-c c-wasapi-init "adsp_wasapi_init"
+          ((sh c-ptr) (vt c-ptr) (rc c-ptr) (rr c-ptr) (cc c-ptr) (cp c-ptr) (share u32) (hv u32) (q u64)) -> i32)
+(extern-c c-wasapi-start "adsp_wasapi_start" ((sh c-ptr) (sr u32)) -> i32)
+(extern-c c-wasapi-pump "adsp_wasapi_pump_once" ((sh c-ptr)) -> i32)
+(extern-c c-wasapi-stop "adsp_wasapi_stop" ((sh c-ptr)) -> i32)
+(extern-c c-wasapi-destroy "adsp_wasapi_destroy" ((sh c-ptr)) -> void)
 
 (extern-c b-clap-open "ps_clap_open" ((so c-str) (out-cnt c-ptr)) -> c-ptr)
 (extern-c b-clap-close "ps_clap_close" ((h c-ptr)) -> void)
 (extern-c b-clap-desc-id "ps_clap_desc_id" ((h c-ptr) (idx u32)) -> c-ptr)
-(extern-c b-clap-create "ps_clap_create" ((h c-ptr) (id c-str)) -> c-ptr)
+(extern-c s-clap-create "ps_clap_create" ((h c-ptr) (id c-str)) -> c-ptr)
+(extern-c s-clap-init "ps_clap_init" ((p c-ptr)) -> i32)
 (extern-c b-clap-act "ps_clap_activate" ((p c-ptr) (sr f64) (mn u32) (mx u32)) -> i32)
 (extern-c b-clap-deact "ps_clap_deactivate" ((p c-ptr)) -> void)
 (extern-c b-clap-reset "ps_clap_reset" ((p c-ptr)) -> void)
 (extern-c b-clap-destroy "ps_clap_destroy" ((p c-ptr)) -> void)
-(extern-c b-clap-proc-audio "ps_clap_proc_audio"
-          ((p c-ptr) (nf u32) (il c-ptr) (ir c-ptr) (ol c-ptr) (or-b c-ptr) (cm c-ptr) (f64p i32)) -> i32)
-(extern-c b-clap-pinfo "ps_clap_params_info" ((p c-ptr) (slot u32) (oc c-ptr) (oid c-ptr)) -> i32)
+(extern-c s-clap-process "ps_clap_process" ((p c-ptr) (pr c-ptr)) -> i32)
+(extern-c s-clap-pcount "ps_clap_param_count" ((p c-ptr)) -> u32)
+(extern-c s-clap-pid "ps_clap_param_id" ((p c-ptr) (slot u32)) -> i64)
 (extern-c b-clap-pget "ps_clap_param_get" ((p c-ptr) (pid u32) (ov c-ptr)) -> i32)
 (extern-c b-clap-pt2v "ps_clap_param_t2v" ((p c-ptr) (pid u32) (txt c-str) (ov c-ptr)) -> i32)
-(extern-c b-clap-flush1 "ps_clap_flush_one" ((p c-ptr) (pid u32) (val f64)) -> void)
-(extern-c b-clap-ms-new "ps_clap_ms_new" () -> c-ptr)
-(extern-c b-clap-save "ps_clap_state_save" ((p c-ptr) (ms c-ptr)) -> i32)
-(extern-c b-clap-load "ps_clap_state_load" ((p c-ptr) (ms c-ptr) (trunc u32)) -> i32)
-(extern-c b-clap-hostile "ps_clap_hostile_io" ((p c-ptr) (mode i32) (is-ld i32)) -> i32)
-(extern-c b-clap-proc-evs "ps_clap_proc_evs"
-          ((p c-ptr) (ol c-ptr) (or-b c-ptr) (kind i32) (cnt u32) (nty u32) (nid i32) (key i32) (vel f64) (pid u32)) -> i32)
-(extern-c b-clap-pause-race "ps_clap_pause_race" ((p c-ptr)) -> i32)
+(extern-c s-clap-flush "ps_clap_flush" ((p c-ptr) (in c-ptr)) -> void)
+(extern-c s-clap-state-io "ps_clap_state_io" ((p c-ptr) (st c-ptr) (is-ld i32)) -> i32)
+(extern-c s-ev-bind "ps_ev_bind" ((in c-ptr)) -> void)
+(extern-c s-clap-pause-race "ps_clap_pause_race" ((p c-ptr) (pr c-ptr)) -> i32)
 (extern-c b-set-fail-rp "ps_set_fail_rp" ((on i32)) -> void)
-(extern-c b-create-s64 "ps_create_slots64" () -> c-ptr)
+(extern-c s-vt "ps_vt" ((k i32)) -> c-ptr)
+(extern-c s-off "ps_off" ((k i32)) -> u64)
+(extern-c s-auv3-init "ps_auv3_init" ((ad c-ptr) (d c-ptr)) -> i32)
+(extern-c s-auv3-alloc "ps_auv3_alloc" ((ad c-ptr) (sr u32) (hm u32)) -> i32)
+(extern-c s-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
+(extern-c s-auv3-destroy "ps_auv3_destroy" ((ad c-ptr)) -> void)
+(extern-c s-auv3-locked "ps_auv3_locked" ((ad c-ptr) (mode i32) (ts i64) (nf u32) (ol c-ptr)) -> i32)
 
-(extern-c b-auv3-new "ps_auv3_new" () -> c-ptr)
-(extern-c b-auv3-free "ps_auv3_free" ((ad c-ptr)) -> void)
-(extern-c b-auv3-alloc "ps_auv3_alloc" ((ad c-ptr) (sr u32) (hm u32)) -> i32)
-(extern-c b-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
-(extern-c b-auv3-masks "ps_auv3_masks" ((ad c-ptr) (act c-ptr) (pend c-ptr)) -> void)
-(extern-c b-auv3-render "ps_auv3_render" ((ad c-ptr) (mode i32) (ts i64) (nf u32) (info c-ptr)) -> i32)
+;; ---- CLAP events, event lists, and process blocks in foreign memory (LP64 CLAP v1.2 ABI) ----
 
-(extern-c b-wasapi-new "ps_wasapi_new" () -> c-ptr)
-(extern-c b-wasapi-init "ps_wasapi_init" ((e c-ptr) (bad i32) (wcap i32) (sh u32) (hval u32)) -> i32)
-(extern-c b-wasapi-start "ps_wasapi_start" ((e c-ptr) (sr u32)) -> i32)
-(extern-c b-wasapi-pump "ps_wasapi_pump" ((e c-ptr)) -> i32)
-(extern-c b-wasapi-stop "ps_wasapi_stop" ((e c-ptr)) -> i32)
-(extern-c b-wasapi-destroy "ps_wasapi_destroy" ((e c-ptr)) -> void)
-(extern-c b-wasapi-set "ps_wasapi_set" ((e c-ptr) (fld i32) (val i32)) -> void)
-(extern-c b-wasapi-get "ps_wasapi_get" ((e c-ptr) (o9 c-ptr) (of3 c-ptr)) -> void)
+;; Fill a 40-byte `clap_event_note_t` at `e` (core space, port 0).
+(def- mk-note ((e int) (ty i64) (t i64) (nid i64) (ch i64) (key i64) (vel f64)) -> i64 !ffi
+  (ffi-write-i32 e 0 40) (ffi-write-i32 e 4 t) (ffi-write-u16 e 8 0) (ffi-write-u16 e 10 ty)
+  (ffi-write-i32 e 16 nid) (ffi-write-u16 e 20 0) (ffi-write-u16 e 22 (fxand ch 65535))
+  (ffi-write-u16 e 24 (fxand key 65535)) (ffi-write-f64 e 32 vel)
+  0)
+
+;; Fill a 56-byte `clap_event_param_value_t` at `e` (cookie NULL, note_id/port/channel/key = -1).
+(def- mk-param ((e int) (t i64) (pid i64) (val f64)) -> i64 !ffi
+  (ffi-write-i32 e 0 56) (ffi-write-i32 e 4 t) (ffi-write-u16 e 8 0) (ffi-write-u16 e 10 5)
+  (ffi-write-i32 e 16 pid) (ffi-write-ptr e 24 (ffi-null-ptr)) (ffi-write-i32 e 32 -1)
+  (ffi-write-u16 e 36 65535) (ffi-write-u16 e 38 65535) (ffi-write-u16 e 40 65535) (ffi-write-f64 e 48 val)
+  0)
+
+;; Allocate a zeroed process block: clap_process_t @0, in buffer @64, out buffer @96, in/out/f64 channel
+;; pointer pairs @128/@144/@160, clap_input_events_t @176, `{items, count}` list @200, two 64-double planes @224.
+(def- proc-new () -> int !ffi (c-calloc 1 1248))
+
+;; Wire 2-channel f32 outputs `ol`/`or-b` and `nf` frames into process block `pb`.
+(def- proc-outs ((pb int) (nf i64) (ol int) (or-b int)) -> i64 !ffi
+  (ffi-write-i32 pb 8 nf)
+  (ffi-write-ptr pb 144 ol) (ffi-write-ptr pb 152 or-b)
+  (ffi-write-ptr pb 96 (ffi-ptr-add pb 144)) (ffi-write-i32 pb 112 2)
+  (ffi-write-ptr pb 32 (ffi-ptr-add pb 96)) (ffi-write-i32 pb 44 1)
+  0)
+
+;; Attach `n` event header pointers `items` to process block `pb` through the C RT event-list thunks.
+(def- proc-events ((pb int) (items int) (n i64)) -> i64 !ffi
+  (ffi-write-ptr pb 200 items) (ffi-write-i32 pb 208 n)
+  (ffi-write-ptr pb 176 (ffi-ptr-add pb 200)) (s-ev-bind (ffi-ptr-add pb 176))
+  (ffi-write-ptr pb 48 (ffi-ptr-add pb 176))
+  0)
+
+;; Process `nf` frames with optional stereo input, in-place aliasing, constant-mask I/O, and data64-only buffers.
+(def- b-clap-proc-audio ((p int) (nf i64) (il int) (ir int) (ol int) (or-b int) (cm int) (f64p i64)) -> i64 !ffi
+  (let ((pb (proc-new)))
+    (if (= pb 0) -98 (proc-audio-on p pb nf il ir ol or-b cm f64p))))
+
+;; Fill process block `pb` for `b-clap-proc-audio`, run it, write back the constant mask, and free `pb`.
+(def- proc-audio-on ((p int) (pb int) (nf i64) (il int) (ir int) (ol int) (or-b int) (cm int) (f64p i64)) -> i64 !ffi
+  (progn
+    (proc-outs pb nf ol or-b)
+    (ffi-write-ptr pb 128 il) (ffi-write-ptr pb 136 ir)
+    (ffi-write-ptr pb 160 (ffi-ptr-add pb 224)) (ffi-write-ptr pb 168 (ffi-ptr-add pb 736))
+    (if (fx= f64p 1)
+      (progn (ffi-write-ptr pb 96 (ffi-null-ptr)) (ffi-write-ptr pb 104 (ffi-ptr-add pb 160)) (ffi-write-ptr pb 72 (ffi-ptr-add pb 160)))
+      (ffi-write-ptr pb 64 (ffi-ptr-add pb 128)))
+    (ffi-write-i32 pb 80 2)
+    (if (not (= cm 0)) (ffi-write-u64 pb 120 (ffi-read-u64 cm 0)))
+    (if (and (not (= il 0)) (not (= ir 0)))
+      (progn (ffi-write-ptr pb 24 (if (and (= il ol) (= ir or-b)) (ffi-ptr-add pb 96) (ffi-ptr-add pb 64)))
+             (ffi-write-i32 pb 40 1)))
+    (let ((st (s-clap-process p pb)))
+      (if (not (= cm 0)) (ffi-write-u64 cm 0 (ffi-read-u64 pb 120)))
+      (c-free pb)
+      st)))
+
+;; Number of event headers for `b-clap-proc-evs` kind (1 note, 2 auto, 3 note batch, 4 auto + tail, 5 note pair).
+(def- evs-count ((kind i64) (cnt i64)) -> i64
+  (cond
+    ((fx= kind 1) 1)
+    ((fx= kind 2) cnt)
+    ((fx= kind 3) (if (fx> cnt 16) 16 cnt))
+    ((fx= kind 4) (fx+ cnt 1))
+    ((fx= kind 5) 2)
+    (t 0)))
+
+;; Fill `cnt` PARAM_VALUE headers: distinct ramped events (time i % 128) up to 300, else one shared 0.8 event.
+(def- fill-params ((e int) (items int) (i i64) (cnt i64) (pid i64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    0
+    (let ((ev (if (fx<= cnt 300) (ffi-ptr-add e (fx* 56 i)) e)))
+      (cond
+        ((fx<= cnt 300) (mk-param ev (mod i 128) pid (f64+ 0.25 (f64* 0.001 (f64 (mod i 50))))))
+        ((fx= i 0) (mk-param ev 0 pid 0.8))
+        (t 0))
+      (ffi-write-ptr items (fx* 8 i) ev)
+      (fill-params e items (fx+ i 1) cnt pid))))
+
+;; Fill `n` NOTE_ON headers with ids `nid + i` and keys `36 + ((key + i) % 48)` (or `key`, `key + 4` when `pair`).
+(def- fill-note-ons ((e int) (items int) (i i64) (n i64) (nid i64) (key i64) (vel f64) (pair bool)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((ev (ffi-ptr-add e (fx* 40 i))))
+      (mk-note ev 0 0 (fx+ nid i) 0 (if pair (fx+ key (fx* 4 i)) (fx+ 36 (mod (fx+ key i) 48))) vel)
+      (ffi-write-ptr items (fx* 8 i) ev)
+      (fill-note-ons e items (fx+ i 1) n nid key vel pair))))
+
+;; Process one 128-frame stereo synth block with an event batch of `kind` (0 = no events).
+(def- b-clap-proc-evs ((p int) (ol int) (or-b int) (kind i64) (cnt i64) (nty i64) (nid i64) (key i64) (vel f64) (pid i64))
+  -> i64 !ffi
+  (let* ((pb (proc-new))
+         (n (evs-count kind cnt))
+         (np (if (fx<= cnt 300) cnt 1))
+         (e (c-calloc 1 (fx+ (fx* 56 np) (fx* 40 (fx+ n 1)))))
+         (items (c-calloc (fx+ n 1) 8))
+         (tail (if (= e 0) 0 (ffi-ptr-add e (fx* 56 np)))))
+    (if (or (= pb 0) (= e 0) (= items 0))
+      (progn (c-free items) (c-free e) (c-free pb) -98)
+      (proc-evs-on p pb e items tail ol or-b kind cnt n nty nid key vel pid))))
+
+;; Fill events of `kind` into `e`/`items`, attach them to `pb`, run one process call, and free all three blocks.
+(def- proc-evs-on ((p int) (pb int) (e int) (items int) (tail int) (ol int) (or-b int) (kind i64) (cnt i64) (n i64)
+                   (nty i64) (nid i64) (key i64) (vel f64) (pid i64)) -> i64 !ffi
+  (progn
+    (proc-outs pb 128 ol or-b)
+    (cond
+      ((fx= kind 1) (progn (mk-note e nty 0 nid 0 key vel) (ffi-write-ptr items 0 e)))
+      ((fx= kind 3) (fill-note-ons e items 0 n nid key vel nil))
+      ((fx= kind 5) (fill-note-ons e items 0 2 nid key vel t))
+      ((or (fx= kind 2) (fx= kind 4))
+       (progn
+         (fill-params e items 0 cnt pid)
+         (mk-note tail nty (if (fx<= cnt 300) 64 0) nid 0 key 0.0)
+         (if (fx= kind 4) (ffi-write-ptr items (fx* 8 cnt) tail))))
+      (t 0))
+    (if (fx> n 0) (proc-events pb items n))
+    (let ((st (s-clap-process p pb)))
+      (c-free items) (c-free e) (c-free pb)
+      st)))
+
+;; Run the paused load-before-enter race over a 128-frame output-only process block.
+(def- b-clap-pause-race ((p int)) -> i64 !ffi
+  (let* ((pb (proc-new))
+         (ol (c-calloc 128 4))
+         (or-b (c-calloc 128 4))
+         (st (if (or (= pb 0) (= ol 0) (= or-b 0)) -1 (progn (proc-outs pb 128 ol or-b) (s-clap-pause-race p pb)))))
+    (c-free or-b)
+    (c-free ol)
+    (c-free pb)
+    st))
+
+;; Flush one PARAM_VALUE event through `clap_plugin_params::flush`.
+(def- b-clap-flush1 ((p int) (pid i64) (val f64)) -> i64 !ffi
+  (let ((pb (proc-new)))
+    (if (= pb 0)
+      -98
+      (progn
+        (mk-param (ffi-ptr-add pb 224) 0 pid val)
+        (ffi-write-ptr pb 0 (ffi-ptr-add pb 224))
+        (proc-events pb pb 1)
+        (s-clap-flush p (ffi-ptr-add pb 176))
+        (c-free pb)
+        0))))
+
+;; Create + init a CLAP plugin by descriptor id from an opened `.so` (destroying it if init fails).
+(def- b-clap-create ((h int) (id (? str))) -> int !ffi
+  (let ((p (if (null id) 0 (s-clap-create h id))))
+    (cond
+      ((= p 0) 0)
+      ((fx= (s-clap-init p) 1) p)
+      (t (progn (b-clap-destroy p) 0)))))
+
+;; Write parameter count to `cp` and the descriptor id of `slot` to `idp`; returns 1 on success.
+(def- b-clap-pinfo ((p int) (slot i64) (cp int) (idp int)) -> i64 !ffi
+  (let ((id (s-clap-pid p slot)))
+    (ffi-write-i32 cp 0 (s-clap-pcount p))
+    (if (fx< id 0) 0 (progn (ffi-write-i32 idp 0 id) 1))))
+
+;; ---- CLAP state streams (memory + hostile) as `ffi-callback` clap_ostream/clap_istream ----
+
+;; Memory-stream write callback over ctx `{data, len, pos, cap}`; rejects overflow with -1.
+(def- cb-ms-write ((s int) (b int) (sz int)) -> int !ffi
+  (let* ((c (ffi-read-ptr s 0)) (n (ffi-read-u64 c 8)))
+    (if (> (+ n sz) (ffi-read-u64 c 24))
+      -1
+      (progn (ffi-memcpy (ffi-ptr-add (ffi-read-ptr c 0) n) b sz) (ffi-write-u64 c 8 (+ n sz)) sz))))
+
+;; Memory-stream read callback over ctx `{data, len, pos}`; rejects short reads with -1.
+(def- cb-ms-read ((s int) (b int) (sz int)) -> int !ffi
+  (let* ((c (ffi-read-ptr s 0)) (pos (ffi-read-u64 c 16)))
+    (if (> (+ pos sz) (ffi-read-u64 c 8))
+      -1
+      (progn (ffi-memcpy b (ffi-ptr-add (ffi-read-ptr c 0) pos) sz) (ffi-write-u64 c 16 (+ pos sz)) sz))))
+
+;; Hostile read: mode 0 overshoots (`sz + 1`); mode 1 returns 1 byte then INT64_MAX.
+(def- cb-hostile-read ((s int) (b int) (sz int)) -> int !ffi
+  (let* ((c (ffi-read-ptr s 0)) (n (ffi-read-u64 c 0)))
+    (ffi-write-u64 c 0 (+ n 1))
+    (cond
+      ((= (ffi-read-u64 c 8) 0) (progn (if (> sz 0) (ffi-write-u8 b 0 0)) (+ sz 1)))
+      ((= n 0) (progn (if (> sz 0) (ffi-write-u8 b 0 65)) 1))
+      (t 9223372036854775807))))
+
+;; Hostile write: mode 0 overshoots (`sz + 1`); mode 1 returns 1 then INT64_MAX.
+(def- cb-hostile-write ((s int) (b int) (sz int)) -> int !ffi
+  (let* ((c (ffi-read-ptr s 0)) (n (ffi-read-u64 c 0)))
+    (ffi-write-u64 c 0 (+ n 1))
+    (cond
+      ((= (ffi-read-u64 c 8) 0) (+ sz 1))
+      ((= n 0) 1)
+      (t 9223372036854775807))))
+
+;; Save (`is-ld` 0) or load (1) plugin state through a 16-byte stream `{ctx, fn}`.
+(def- state-io ((p int) (ctx int) (fnp int) (is-ld i64)) -> i64 !ffi
+  (let ((st (c-calloc 1 16)))
+    (if (or (= st 0) (= ctx 0))
+      (progn (c-free st) -1)
+      (progn (ffi-write-ptr st 0 ctx) (ffi-write-ptr st 8 fnp)
+             (let ((r (s-clap-state-io p st is-ld))) (c-free st) r)))))
+
+;; Allocate a 4 KiB memory stream ctx `{data, len, pos, cap}` + payload.
+(def- b-clap-ms-new () -> int !ffi
+  (let ((c (c-calloc 1 4128)))
+    (if (= c 0) 0 (progn (ffi-write-ptr c 0 (ffi-ptr-add c 32)) (ffi-write-u64 c 24 4096) c))))
+
+(def- b-clap-save ((p int) (ms int)) -> i64 !ffi
+  (state-io p ms (ffi-callback cb-ms-write ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 0))
+
+;; Load state from a fresh reader over `ms` truncated to `trunc` bytes when `0 < trunc < len`.
+(def- b-clap-load ((p int) (ms int) (trunc i64)) -> i64 !ffi
+  (let* ((rd (c-calloc 1 24)) (n (ffi-read-u64 ms 8)))
+    (if (not (= rd 0)) (progn (ffi-write-ptr rd 0 (ffi-read-ptr ms 0))
+                              (ffi-write-u64 rd 8 (if (and (fx> trunc 0) (< trunc n)) trunc n))))
+    (let ((r (state-io p rd (ffi-callback cb-ms-read ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 1))) (c-free rd) r)))
+
+;; Run a hostile save/load (`mode` 0 overshoot, 1 INT64_MAX wrap).
+(def- b-clap-hostile ((p int) (mode i64) (is-ld i64)) -> i64 !ffi
+  (let ((hc (c-calloc 1 16)))
+    (if (not (= hc 0)) (ffi-write-u64 hc 8 mode))
+    (let ((r (if (fx= is-ld 1)
+               (state-io p hc (ffi-callback cb-hostile-read ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 1)
+               (state-io p hc (ffi-callback cb-hostile-write ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 0))))
+      (c-free hc)
+      r)))
+
+;; ---- Plugin descriptors (adsp_param_desc / adsp_note_map / adsp_plugin_desc / clap_plugin_descriptor_t) ----
+
+;; Write one 40-byte `adsp_param_desc` (name copied into the 16-byte slot at `nm`).
+(def- put-param ((d int) (i i64) (id i64) (nm int) (name str) (mn f64) (mx f64) (df f64)) -> i64 !ffi
+  (let ((o (fx* 40 i)))
+    (ffi-write-bytes nm 15 name)
+    (ffi-write-i32 d o id) (ffi-write-ptr d (fx+ o 8) nm)
+    (ffi-write-f64 d (fx+ o 16) mn) (ffi-write-f64 d (fx+ o 24) mx) (ffi-write-f64 d (fx+ o 32) df)
+    0))
+
+;; Write the 64-voice gate-only note map `{64, 0, 1, 64, 0, NONE, DT_NORM}` and plugin desc at `pd`.
+(def- put-plugin-desc ((nmap int) (pd int) (id int) (name int) (np i64) (params int)) -> i64 !ffi
+  (ffi-write-i32 nmap 0 64) (ffi-write-i32 nmap 8 1) (ffi-write-i32 nmap 12 64)
+  (ffi-write-i32 nmap 20 -1) (ffi-write-i32 nmap 24 1)
+  (ffi-write-i32 pd 0 1) (ffi-write-ptr pd 8 id) (ffi-write-ptr pd 16 name) (ffi-write-i32 pd 24 np)
+  (ffi-write-ptr pd 32 params) (ffi-write-ptr pd 40 nmap) (ffi-write-i32 pd 48 1)
+  0)
+
+;; Fill 64 `p_<i>` params (id i, [0.00001, 0.45], default 0.01) into slots64 block `dm`.
+(def- put-s64-params ((dm int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    0
+    (progn
+      (put-param dm i i (ffi-ptr-add dm (fx+ 2560 (fx* 16 i))) (cat "p_" (str i)) 0.00001 0.45 0.01)
+      (put-s64-params dm (fx+ i 1)))))
+
+;; Create + init the 64-slot synth plugin over fault-injecting W3 (descriptor memory in caller-owned 4 KiB `dm`).
+(def- b-create-s64 ((dm int)) -> int !ffi
+  (let ((id (ffi-ptr-add dm 3776)) (name (ffi-ptr-add dm 3808)) (cd (ffi-ptr-add dm 3680)))
+    (put-s64-params dm 0)
+    (ffi-write-bytes id 31 "org.alien.test.slots64") (ffi-write-bytes name 15 "Slots64")
+    (put-plugin-desc (ffi-ptr-add dm 3584) (ffi-ptr-add dm 3616) id name 64 dm)
+    (ffi-write-i32 cd 0 1) (ffi-write-i32 cd 4 2) (ffi-write-ptr cd 16 id) (ffi-write-ptr cd 24 name)
+    (let ((p (c-clap-plugin-create (s-vt 2) (ffi-ptr-add dm 3616) cd (ffi-null-ptr) 500000000)))
+      (cond
+        ((= p 0) 0)
+        ((fx= (s-clap-init p) 1) p)
+        (t (progn (b-clap-destroy p) 0))))))
+
+;; ---- AUv3 adapter env `{ad, desc, reused_ptr[2], reused_bytes[2]}` over the C render helper ----
+
+;; Allocate + init a W3 AUv3 adapter (6 params 128..133, 64-voice note map) in a 48-byte env.
+(def- b-auv3-new () -> int !ffi
+  (let* ((env (c-calloc 1 48)) (d (c-calloc 1 512)) (ad (c-calloc 1 (s-off 0))))
+    (if (or (= env 0) (= d 0) (= ad 0))
+      (progn (c-free ad) (c-free d) (c-free env) 0)
+      (auv3-new-on env d ad))))
+
+;; Fill the W3 descriptor block `d`, bind `ad`/`d` into `env`, and init the adapter (freeing all on failure).
+(def- auv3-new-on ((env int) (d int) (ad int)) -> int !ffi
+  (progn
+    (put-param d 0 128 (ffi-ptr-add d 240) "svf_g" 0.01 1.5 0.25)
+    (put-param d 1 129 (ffi-ptr-add d 256) "svf_k" 0.1 2.0 0.8)
+    (put-param d 2 130 (ffi-ptr-add d 272) "atk" 0.0001 1.0 0.01)
+    (put-param d 3 131 (ffi-ptr-add d 288) "dec" 0.0001 1.0 0.002)
+    (put-param d 4 132 (ffi-ptr-add d 304) "sus" 0.0 1.0 0.7)
+    (put-param d 5 133 (ffi-ptr-add d 320) "rel" 0.0001 1.0 0.005)
+    (ffi-write-bytes (ffi-ptr-add d 424) 31 "org.alien.auv3.w3") (ffi-write-bytes (ffi-ptr-add d 456) 15 "W3 AUv3")
+    (put-plugin-desc (ffi-ptr-add d 336) (ffi-ptr-add d 368) (ffi-ptr-add d 424) (ffi-ptr-add d 456) 6 d)
+    (ffi-write-ptr env 0 ad) (ffi-write-ptr env 8 d)
+    (if (fx= (s-auv3-init ad (ffi-ptr-add d 368)) 1)
+      env
+      (progn (c-free ad) (c-free d) (c-free env) 0))))
+
+(def- b-auv3-free ((env int)) -> i64 !ffi
+  (s-auv3-destroy (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 8)) (c-free env) 0)
+
+;; Forget renderer-assigned reused output buffers (they belong to the active context).
+(def- auv3-forget ((env int)) -> i64 !ffi
+  (ffi-memset (ffi-ptr-add env 16) 0 32) 0)
+
+(def- b-auv3-alloc ((env int) (sr i64) (hm i64)) -> i64 !ffi
+  (auv3-forget env) (s-auv3-alloc (ffi-read-ptr env 0) sr hm))
+
+(def- b-auv3-dealloc ((env int)) -> i64 !ffi
+  (auv3-forget env) (s-auv3-dealloc (ffi-read-ptr env 0)) 0)
+
+;; Read the active context's voice block {active_voice_mask, pending_note_off_mask} into `act`/`pend`.
+(def- b-auv3-masks ((env int) (act int) (pend int)) -> i64 !ffi
+  (let ((ctx (ffi-read-ptr (ffi-read-ptr env 0) (s-off 1))))
+    (ffi-write-u64 act 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (s-off 2))))
+    (ffi-write-u64 pend 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (fx+ (s-off 2) 8))))
+    0))
+
+;; Fill a 40-byte AURenderEvent node (`ty` 1 param / 8 MIDI) linked to `nxt`.
+(def- au-ev ((e int) (nxt int) (ts int) (ty i64) (addr i64) (pv f64) (m0 i64) (m1 i64) (m2 i64)) -> i64 !ffi
+  (ffi-write-ptr e 0 nxt) (ffi-write-i64 e 8 ts) (ffi-write-u8 e 16 ty) (ffi-write-u16 e 18 (if (fx= ty 8) 3 0))
+  (ffi-write-i64 e 24 addr) (ffi-write-f32 e 32 pv) (ffi-write-u8 e 36 m0) (ffi-write-u8 e 37 m1) (ffi-write-u8 e 38 m2)
+  0)
+
+;; Build the 300-param (addr 128 = 0.3) + MIDI Note-Off chain of 301 nodes in `ch`.
+(def- au-chain ((ch int) (i i64) (ts int)) -> i64 !ffi
+  (cond
+    ((fx= i 300) (au-ev (ffi-ptr-add ch 12000) (ffi-null-ptr) ts 8 0 0.0 128 60 0))
+    (t (progn (au-ev (ffi-ptr-add ch (fx* 40 i)) (ffi-ptr-add ch (fx* 40 (fx+ i 1))) ts 1 128 0.3 0 0 0)
+              (au-chain ch (fx+ i 1) ts)))))
+
+;; Render modes: 0 host bufs, 1 MIDI Note-On (NULL mData; saves reused), 2 301-ev chain (reuses), 3 bad ch1,
+;; 4 locked (host bufs), 5 render_ctx suffix_overflow (reuses), 6 empty (reuses 1024 B); writes info[3].
+(def- b-auv3-render ((env int) (mode i64) (ts int) (nf i64) (info int)) -> i64 !ffi
+  (let* ((ad (ffi-read-ptr env 0))
+         (m (c-calloc 1 (fx+ 2144 12040)))
+         (ob (if (= m 0) 0 (ffi-ptr-add m 16))) (ev (if (= m 0) 0 (ffi-ptr-add m 48)))
+         (hb (if (= m 0) 0 (ffi-ptr-add m 96))) (ch (if (= m 0) 0 (ffi-ptr-add m 2144)))
+         (bytes (fx* 4 (if (fx<= nf 256) nf 256))))
+    (if (or (= m 0) (= (ffi-read-ptr ad (s-off 1)) 0))
+      (progn (c-free m) -99)
+      (progn
+        (ffi-write-i32 m 0 2) (ffi-write-ptr m 8 ob) (ffi-write-i32 ob 0 1) (ffi-write-i32 ob 16 1)
+        (cond
+          ((or (fx= mode 0) (fx= mode 4))
+           (progn (ffi-write-i32 ob 4 bytes) (ffi-write-ptr ob 8 hb)
+                  (ffi-write-i32 ob 20 bytes) (ffi-write-ptr ob 24 (ffi-ptr-add hb 1024))))
+          ((or (fx= mode 2) (fx= mode 5) (fx= mode 6))
+           (progn (ffi-write-ptr ob 8 (ffi-read-ptr env 16)) (ffi-write-i32 ob 4 (ffi-read-u64 env 32))
+                  (ffi-write-ptr ob 24 (ffi-read-ptr env 24)) (ffi-write-i32 ob 20 (ffi-read-u64 env 40))))
+          ((fx= mode 3) (progn (ffi-write-ptr ob 24 hb) (ffi-write-i32 ob 20 16)))
+          (t 0))
+        (let ((rc (cond
+                    ((fx= mode 1) (progn (au-ev ev (ffi-null-ptr) ts 8 0 0.0 144 60 100) (c-auv3-render ad ts nf ev (ffi-null-ptr) m)))
+                    ((fx= mode 2) (progn (au-chain ch 0 ts) (c-auv3-render ad ts nf ch (ffi-null-ptr) m)))
+                    ((or (fx= mode 4) (fx= mode 5)) (s-auv3-locked ad mode ts nf m))
+                    (t (c-auv3-render ad ts nf (ffi-null-ptr) (ffi-null-ptr) m)))))
+          (if (and (fx= mode 1) (fx= rc 0))
+            (progn (ffi-write-ptr env 16 (ffi-read-ptr ob 8)) (ffi-write-u64 env 32 (ffi-read-u32 ob 4))
+                   (ffi-write-ptr env 24 (ffi-read-ptr ob 24)) (ffi-write-u64 env 40 (ffi-read-u32 ob 20))))
+          (ffi-write-i32 info 0 (if (= (ffi-read-ptr ob 8) 0) 0 1))
+          (ffi-write-i32 info 4 (if (= (ffi-read-ptr ob 24) 0) 0 1))
+          (ffi-write-i32 info 8 (ffi-read-u32 ob 4))
+          (c-free m)
+          rc)))))
+
+;; ---- WASAPI mock COM objects (`ffi-callback` vtables) over the real C shim ----
+;; env: render ctl @0 {vtbl, buf_fr, pad, started, fail_start}, capture ctl @32, bad render ctl @64,
+;; render client @96 {vtbl, last_wr, fail_rel, buf[2048] @+16}, capture client @8320
+;; {vtbl, pkt_fr, pkt_fl, has_pkt, null_raw, pkt[1024] @+24}, vtables @12448, shim @12576.
+
+(def- cb-gbs ((s int) (o int)) -> i64 !ffi (ffi-write-i32 o 0 (ffi-read-u32 s 8)) 0)
+(def- cb-gpd ((s int) (o int)) -> i64 !ffi (ffi-write-i32 o 0 (ffi-read-u32 s 12)) 0)
+(def- cb-st ((s int)) -> i64 !ffi (if (= (ffi-read-u32 s 20) 0) (progn (ffi-write-i32 s 16 1) 0) -2147467259))
+(def- cb-sp ((s int)) -> i64 !ffi (ffi-write-i32 s 16 0) 0)
+(def- cb-rs ((s int)) -> i64 !ffi 0)
+(def- cb-rg ((s int) (n i64) (o int)) -> i64 !ffi
+  (if (fx> n 1024) -2147467259 (progn (ffi-write-ptr o 0 (ffi-ptr-add s 16)) 0)))
+(def- cb-rr ((s int) (n i64) (fl i64)) -> i64 !ffi
+  (if (= (ffi-read-u32 s 12) 0) (progn (ffi-write-i32 s 8 n) 0) -2147467259))
+(def- cb-cn ((s int) (o int)) -> i64 !ffi
+  (ffi-write-i32 o 0 (if (fx> (ffi-read-i32 s 16) 0) (ffi-read-u32 s 8) 0)) 0)
+(def- cb-cg ((s int) (o int) (nf int) (fl int) (d int) (q int)) -> i64 !ffi
+  (if (fx<= (ffi-read-i32 s 16) 0)
+    -2147467259
+    (progn
+      (ffi-write-ptr o 0 (if (= (ffi-read-u32 s 20) 0) (ffi-ptr-add s 24) (ffi-null-ptr)))
+      (ffi-write-i32 nf 0 (ffi-read-u32 s 8)) (ffi-write-i32 fl 0 (ffi-read-u32 s 12))
+      (if (not (= d 0)) (ffi-write-u64 d 0 0)) (if (not (= q 0)) (ffi-write-u64 q 0 0))
+      0)))
+(def- cb-cr ((s int) (n i64)) -> i64 !ffi
+  (let ((h (ffi-read-i32 s 16))) (if (fx> h 0) (ffi-write-i32 s 16 (fx- h 1))) 0))
+
+;; Write the audio-client vtable at `v` (bad = NULL get_current_padding).
+(def- put-ac-vtbl ((v int) (bad bool)) -> i64 !ffi
+  (ffi-write-ptr v 0 (ffi-callback cb-gbs ((s c-ptr) (o c-ptr)) -> i32))
+  (ffi-write-ptr v 8 (if bad (ffi-null-ptr) (ffi-callback cb-gpd ((s c-ptr) (o c-ptr)) -> i32)))
+  (ffi-write-ptr v 16 (ffi-callback cb-st ((s c-ptr)) -> i32))
+  (ffi-write-ptr v 24 (ffi-callback cb-sp ((s c-ptr)) -> i32))
+  (ffi-write-ptr v 32 (ffi-callback cb-rs ((s c-ptr)) -> i32))
+  0)
+
+;; Allocate the mock env + shim: render/capture ctl 300 frames (render pad 44), render & capture clients.
+(def- b-wasapi-new () -> int !ffi
+  (let ((e (c-calloc 1 (fx+ 12576 (s-off 3)))))
+    (if (= e 0) 0 (wasapi-new-on e))))
+
+;; Install the mock COM vtables and objects into the zeroed env `e`.
+(def- wasapi-new-on ((e int)) -> int !ffi
+  (let ((v (ffi-ptr-add e 12448)))
+    (put-ac-vtbl v nil) (put-ac-vtbl (ffi-ptr-add v 40) t)
+    (ffi-write-ptr v 80 (ffi-callback cb-rg ((s c-ptr) (n u32) (o c-ptr)) -> i32))
+    (ffi-write-ptr v 88 (ffi-callback cb-rr ((s c-ptr) (n u32) (fl u32)) -> i32))
+    (ffi-write-ptr v 96 (ffi-callback cb-cn ((s c-ptr) (o c-ptr)) -> i32))
+    (ffi-write-ptr v 104 (ffi-callback cb-cg ((s c-ptr) (o c-ptr) (nf c-ptr) (fl c-ptr) (d c-ptr) (q c-ptr)) -> i32))
+    (ffi-write-ptr v 112 (ffi-callback cb-cr ((s c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr e 0 v) (ffi-write-i32 e 8 300) (ffi-write-i32 e 12 44)
+    (ffi-write-ptr e 32 v) (ffi-write-i32 e 40 300)
+    (ffi-write-ptr e 64 (ffi-ptr-add v 40)) (ffi-write-i32 e 72 300)
+    (ffi-write-ptr e 96 (ffi-ptr-add v 80)) (ffi-write-ptr e 8320 (ffi-ptr-add v 96))
+    e))
+
+(def- b-wasapi-init ((e int) (bad i64) (wcap i64) (share i64) (hv i64)) -> i64 !ffi
+  (c-wasapi-init (ffi-ptr-add e 12576) (s-vt 0) (ffi-ptr-add e (if (fx= bad 1) 64 0)) (ffi-ptr-add e 96)
+                 (if (fx= wcap 1) (ffi-ptr-add e 32) (ffi-null-ptr)) (if (fx= wcap 1) (ffi-ptr-add e 8320) (ffi-null-ptr))
+                 share hv 500000000))
+
+(def- b-wasapi-start ((e int) (sr i64)) -> i64 !ffi (c-wasapi-start (ffi-ptr-add e 12576) sr))
+(def- b-wasapi-pump ((e int)) -> i64 !ffi (c-wasapi-pump (ffi-ptr-add e 12576)))
+(def- b-wasapi-stop ((e int)) -> i64 !ffi (c-wasapi-stop (ffi-ptr-add e 12576)))
+(def- b-wasapi-destroy ((e int)) -> i64 !ffi (c-wasapi-destroy (ffi-ptr-add e 12576)) 0)
+
+;; Fill the first 512 capture samples with 1.0 for samples 0..1 and 0.0 otherwise.
+(def- fill-pkt ((e int) (i i64)) -> i64 !ffi
+  (if (fx>= i 512) 0 (progn (ffi-write-f32 e (fx+ 8344 (fx* 4 i)) (if (fx< i 2) 1.0 0.0)) (fill-pkt e (fx+ i 1)))))
+
+;; Set mock field `fld`: 0 render fail_start, 1 render pad, 2 release fail, 3 pkt frames, 4 pkt flags,
+;; 5 pending packets, 6 NULL raw, 7 fill packet samples.
+(def- b-wasapi-set ((e int) (fld i64) (val i64)) -> i64 !ffi
+  (cond
+    ((fx= fld 0) (ffi-write-i32 e 20 val))
+    ((fx= fld 1) (ffi-write-i32 e 12 val))
+    ((fx= fld 2) (ffi-write-i32 e 108 val))
+    ((fx= fld 3) (ffi-write-i32 e 8328 val))
+    ((fx= fld 4) (ffi-write-i32 e 8332 val))
+    ((fx= fld 5) (ffi-write-i32 e 8336 val))
+    ((fx= fld 6) (ffi-write-i32 e 8340 val))
+    ((fx= fld 7) (fill-pkt e 0))
+    (t 0))
+  0)
+
+;; Snapshot 9 u64 diagnostics + 3 f32 samples (render buf[0], frame-0/frame-1 validity channel).
+(def- b-wasapi-get ((e int) (o9 int) (of3 int)) -> i64 !ffi
+  (let* ((sh (ffi-ptr-add e 12576)) (ctx (ffi-read-ptr sh (s-off 4)))
+         (ci (if (= ctx 0) 0 (ffi-read-u32 ctx (s-off 10))))
+         (cb (if (= ctx 0) 0 (ffi-read-ptr ctx (s-off 11)))))
+    (ffi-write-u64 o9 0 (ffi-read-u32 e 48)) (ffi-write-u64 o9 8 (if (= ctx 0) 0 1))
+    (ffi-write-u64 o9 16 (ffi-read-u32 e 104))
+    (ffi-write-u64 o9 24 (if (= ctx 0) 0 (ffi-read-u32 ctx (s-off 8))))
+    (ffi-write-u64 o9 32 (if (= ctx 0) 0 (ffi-read-u32 ctx (s-off 9))))
+    (ffi-write-u64 o9 40 (ffi-read-u64 sh (s-off 5))) (ffi-write-u64 o9 48 (ffi-read-u64 sh (s-off 6)))
+    (ffi-write-u64 o9 56 (ffi-read-u64 sh (s-off 7))) (ffi-write-u64 o9 64 ci)
+    (ffi-write-f32 of3 0 (ffi-read-f32 e 112))
+    (ffi-write-f32 of3 4 (if (fx> ci 0) (ffi-read-f32 cb (fx* 4 (fx- ci 1))) -1.0))
+    (ffi-write-f32 of3 8 (if (fx> ci 0) (ffi-read-f32 cb (fx* 4 (fx- (fx* 2 ci) 1))) -1.0))
+    0))
 
 ;; Fail-fast assertion returning 0 on pass or printing failure and returning 1.
 (def- chk ((ok bool) (msg str)) -> i64 !io
@@ -130,11 +589,12 @@
 (def- test-clap-so ((so-path str)) -> i64 (!io !ffi)
   (let* ((cnt-p (c-calloc 1 4)) (id-p (c-calloc 1 4)) (cm-p (c-calloc 1 8)) (dv-p (c-calloc 1 8))
          (bl (c-calloc 256 4)) (br (c-calloc 256 4)) (il (c-calloc 128 4)) (ir (c-calloc 128 4))
-         (h (b-clap-open so-path cnt-p))
+         (all-ok (not (or (= cnt-p 0) (= id-p 0) (= cm-p 0) (= dv-p 0) (= bl 0) (= br 0) (= il 0) (= ir 0))))
+         (h (if all-ok (b-clap-open so-path cnt-p) 0))
          (nan-v (f64/ 0.0 0.0))
          (u64-max 18446744069414584320) ;; computed below as 2^64 - 1
          (all64 (+ u64-max 4294967295))
-         (e0 (chk (and (not (= h 0)) (fx= (ffi-read-u32 cnt-p 0) 3)) "dlopen CLAP .so + 3 plugins")))
+         (e0 (chk (and all-ok (not (= h 0)) (fx= (ffi-read-u32 cnt-p 0) 3)) "fixture alloc + dlopen CLAP .so + 3 plugins")))
     (if (not (fx= e0 0))
       (progn (b-clap-close h) (c-free ir) (c-free il) (c-free br) (c-free bl) (c-free dv-p) (c-free cm-p) (c-free id-p) (c-free cnt-p) 1)
       (let* (;; W1 biquad8
@@ -163,7 +623,8 @@
                         (ld5 (b-clap-load p5 ms 0))
                         (g5c (b-clap-pget p5 0 dv-p)) (v5c (ffi-read-f64 dv-p 0))
                         (act5 (b-clap-act p5 48000.0 1 256))
-                        (_ (b-clap-flush1 p5 0 0.85))
+                        (fl5 (b-clap-flush1 p5 0 0.6))
+                        (g5d (b-clap-pget p5 0 dv-p)) (v5d (ffi-read-f64 dv-p 0))
                         (_ (ffi-memset il 0 512)) (_ (ffi-memset ir 0 512))
                         (_ (ffi-write-f32 il 0 1.0)) (_ (ffi-write-f32 ir 0 1.0))
                         (pr5 (if (fx= act5 1) (b-clap-proc-audio p5 128 il ir bl br (ffi-null-ptr) 0) -1)))
@@ -172,7 +633,7 @@
                    (chk (and (equal id2 "org.alien.audio_rt.w5_freeverb") (fx= pi5 1) (fx>= (ffi-read-u32 cnt-p 0) 4)
                              (fx= g5a 1) (f64-near v5a 0.85) (fx= sv5 1) (fx= off5 1) (fx= tr5 0)
                              (fx= g5b 1) (f64-near v5b 0.1) (fx= tnan 0) (fx= tinf 0)
-                             (fx= ld5 1) (fx= g5c 1) (f64-near v5c 0.85) (fx= act5 1) (fx= pr5 1))
+                             (fx= ld5 1) (fx= g5c 1) (f64-near v5c 0.85) (fx= act5 1) (fx= fl5 0) (fx= g5d 1) (f64-near v5d 0.6) (fx= pr5 1))
                         "W5 flush + state save/trunc/restore + process"))))
              ;; W3 synth64
              (id1 (ffi-read-cstr (b-clap-desc-id h 1) 128))
@@ -224,8 +685,8 @@
         fails))))
 
 ;; Test B: Param slots 32..63 + forced ring_push_n error preserving mask + hostile streams.
-(def- test-clap-slots64 () -> i64 (!io !ffi)
-  (let* ((p (b-create-s64))
+(def- test-clap-slots64-on ((dm int)) -> i64 (!io !ffi)
+  (let* ((p (b-create-s64 dm))
          (dv-p (c-calloc 1 8)) (ol (c-calloc 128 4)) (or-b (c-calloc 128 4)))
     (if (or (= p 0) (= dv-p 0) (= ol 0) (= or-b 0))
       (progn (if (not (= p 0)) (b-clap-destroy p) 0) (c-free or-b) (c-free ol) (c-free dv-p)
@@ -263,6 +724,13 @@
                  (fails (fx+ (fx+ e1 e2) (fx+ e3 e4))))
             (c-free or-b) (c-free ol) (c-free dv-p)
             fails))))))
+
+;; Run Test B over a caller-owned 4 KiB descriptor block freed after the plugin is destroyed.
+(def- test-clap-slots64 () -> i64 (!io !ffi)
+  (let ((dm (c-calloc 1 4096)))
+    (if (= dm 0)
+      (chk (fx= 1 0) "slots64 descriptor alloc")
+      (let ((r (test-clap-slots64-on dm))) (c-free dm) r))))
 
 ;; 4x AUv3 deallocate/re-allocate cycle check.
 (def- auv3-realloc-loop ((ad int) (i i64)) -> bool !ffi

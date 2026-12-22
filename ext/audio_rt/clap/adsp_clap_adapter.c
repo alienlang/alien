@@ -1,8 +1,10 @@
 /* ext/audio_rt/clap/adsp_clap_adapter.c -- zero-dependency MIT CLAP v1.2 real-time audio plugin adapter
  * delegating pure parameter, voice, MIDI-Hz, event-batch, buffer/state, and descriptor-packing leaves
- * to freestanding Typed Alien-S (`lib/audio_rt/adsp_native_leaf_s.aln`; Phase 3 Design section 4.2). */
+ * (`lib/audio_rt/adsp_native_leaf_s.aln`) and host event decoding (`ext/audio_rt/native/adsp_plugin_leaf_s.aln`)
+ * to freestanding Typed Alien-S (Phase 3 Design section 4.2). */
 #include "adsp_clap_adapter.h"
 #include "../native/adsp_native_leaf_s.h"
+#include "../native/adsp_plugin_leaf_s.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -19,14 +21,6 @@ struct adsp_clap_voices {
   int32_t note_id[ADSP_MAX_VOICES];  /* @536 */
   int16_t key[ADSP_MAX_VOICES];      /* @792 */
   int16_t ch[ADSP_MAX_VOICES];       /* @920 */
-};
-
-/* Binary-compatible CLAP v1.2 `clap_event_note_expression_t` layout (MIT License). */
-struct adsp_clap_event_note_expr {
-  clap_event_header_t header;
-  int32_t expression_id, note_id;
-  int16_t port_index, channel, key;
-  double value;
 };
 
 /* Per-activation context holding single-use gate + slab + scratch + voice state; freed ONLY in destroy(). */
@@ -116,6 +110,12 @@ _Static_assert(sizeof(clap_audio_port_info_t) == 288 && offsetof(clap_audio_port
                    offsetof(clap_param_info_t, max_value) == 1304 && offsetof(clap_param_info_t, default_value) == 1312 &&
                    _Generic(((clap_param_info_t *)0)->flags, uint32_t: 1, default: 0) &&
                    _Generic(((clap_param_info_t *)0)->min_value, double: 1, default: 0) &&
+                   sizeof(clap_event_header_t) == 16 && offsetof(clap_event_header_t, space_id) == 8 &&
+                   offsetof(clap_event_header_t, type) == 10 && sizeof(clap_event_note_t) == 40 &&
+                   offsetof(clap_event_note_t, note_id) == 16 && offsetof(clap_event_note_t, channel) == 22 &&
+                   offsetof(clap_event_note_t, key) == 24 && offsetof(clap_event_note_t, velocity) == 32 &&
+                   sizeof(clap_event_param_value_t) == 56 && offsetof(clap_event_param_value_t, param_id) == 16 &&
+                   offsetof(clap_event_param_value_t, value) == 48 &&
                    ADSP_MAX_PARAMS == 64u && ADSP_MAX_VOICES == 64u && ADSP_PARAM_NONE == 0xFFFFFFFFu &&
                    ADSP_EV_PARAM == 1u && ADSP_EV_FLAG_SINGLE == 0u && ADSP_ABI_VERSION_V1 == 1u &&
                    CLAP_AUDIO_PORT_IS_MAIN == 1u && CLAP_NOTE_DIALECT_CLAP == 1u &&
@@ -125,7 +125,6 @@ _Static_assert(sizeof(clap_audio_port_info_t) == 288 && offsetof(clap_audio_port
 static inline struct adsp_clap_adapter *adsp_ad(const clap_plugin_t *p) { return p ? (struct adsp_clap_adapter *)p->plugin_data : NULL; }
 static inline uint64_t adsp_f64_to_bits(double v) { uint64_t b = 0u; memcpy(&b, &v, 8u); return b; }
 static inline double adsp_bits_to_f64(uint64_t b) { double v = 0.0; memcpy(&v, &b, 8u); return v; }
-static inline int64_t adsp_pack_kch(int16_t k, int16_t c) { return (int64_t)((uint64_t)(uint16_t)k | ((uint64_t)(uint16_t)c << 16)); }
 static inline int64_t adsp_params_bytes(const struct adsp_plugin_desc *d) {
   uint32_t n = (d && d->params) ? d->param_count : 0u;
   return (int64_t)(n > ADSP_MAX_PARAMS ? ADSP_MAX_PARAMS : n) * 40ll;
@@ -204,52 +203,37 @@ static void adsp_dispatch_voice_mask(struct adsp_clap_adapter *ad, struct adsp_a
   }
 }
 
-/* Apply a single host CLAP event inside the current chunk at target timestamp `when`. */
+/* Apply a single host CLAP event (decoded by `adsp_s_plg_clap_ev_decode`) inside the current chunk at `when`. */
 static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_active_ctx *ctx,
                                   const clap_event_header_t *hdr, uint32_t when) {
-  if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) return;
+  int64_t f[4];
+  int64_t kind = hdr ? adsp_s_plg_clap_ev_decode((const uint8_t *)hdr, (int64_t)hdr->size, (uint8_t *)f, (int64_t)sizeof(f)) : 0;
   const struct adsp_plugin_desc *desc = ad->desc;
   const struct adsp_note_map *nm = desc->note_map;
-  if (hdr->type == CLAP_EVENT_PARAM_VALUE && hdr->size >= sizeof(clap_event_param_value_t)) {
-    clap_event_param_value_t pe;
-    memcpy(&pe, hdr, sizeof(pe));
-    int64_t slot = adsp_s_clap_find_param_slot((const uint8_t *)&ad->pt, (int64_t)sizeof(ad->pt), (int64_t)pe.param_id);
+  if (kind == 1) {
+    int64_t slot = adsp_s_clap_find_param_slot((const uint8_t *)&ad->pt, (int64_t)sizeof(ad->pt), f[0]);
     if ((uint64_t)slot < (uint64_t)desc->param_count) {
       int64_t cb = adsp_s_clap_param_store_slot((const uint8_t *)desc->params, adsp_params_bytes(desc),
-                                                (uint8_t *)&ad->pt, (int64_t)sizeof(ad->pt),
-                                                slot, (int64_t)adsp_f64_to_bits(pe.value));
+                                                (uint8_t *)&ad->pt, (int64_t)sizeof(ad->pt), slot, f[2]);
       (void)adsp_push_one_param(&ad->vt, ctx->slab, desc->params[(uint32_t)slot].id, (uint64_t)cb, when);
     }
     return;
   }
-  if (!nm || nm->voice_count == 0u) return;
-  if (hdr->type == CLAP_EVENT_NOTE_ON && hdr->size >= sizeof(clap_event_note_t)) {
-    clap_event_note_t ne;
-    memcpy(&ne, hdr, sizeof(ne));
+  if (kind == 0 || !nm || nm->voice_count == 0u) return;
+  if (kind == 2) {
     uint32_t v = (uint32_t)adsp_s_clap_alloc_voice((const uint8_t *)&ctx->voices, (int64_t)sizeof(ctx->voices), (int64_t)nm->voice_count);
-    double hz = adsp_bits_to_f64((uint64_t)adsp_s_clap_midi_hz_bits((int64_t)ne.key));
+    double hz = adsp_bits_to_f64((uint64_t)adsp_s_clap_midi_hz_bits(f[3]));
     double pitch = (nm->pitch_unit == ADSP_PITCH_DT_NORM && ctx->sample_rate > 0u) ? (hz / (double)ctx->sample_rate) : hz;
-    uint64_t vals[2] = { adsp_f64_to_bits(pitch), adsp_f64_to_bits(ne.velocity) };
+    uint64_t vals[2] = { adsp_f64_to_bits(pitch), (uint64_t)f[2] };
     struct adsp_event batch[4];
     int64_t cnt = adsp_s_clap_note_on_evs((const uint8_t *)nm, (int64_t)sizeof(*nm), (uint8_t *)batch,
                                           (int64_t)sizeof(batch), vals, (int64_t)((uint64_t)v | ((uint64_t)when << 32)));
     if (cnt > 0 && ad->vt.ring_push_n(ctx->slab, batch, (uint32_t)cnt) == ADSP_OK)
-      (void)adsp_s_clap_voice_commit_on((uint8_t *)&ctx->voices, (int64_t)sizeof(ctx->voices),
-                                        (int64_t)v, adsp_pack_kch(ne.key, ne.channel), (int64_t)ne.note_id);
-  } else if ((hdr->type == CLAP_EVENT_NOTE_OFF || hdr->type == CLAP_EVENT_NOTE_CHOKE) && hdr->size >= sizeof(clap_event_note_t)) {
-    clap_event_note_t ne;
-    memcpy(&ne, hdr, sizeof(ne));
+      (void)adsp_s_clap_voice_commit_on((uint8_t *)&ctx->voices, (int64_t)sizeof(ctx->voices), (int64_t)v, f[0], f[1]);
+  } else if (kind == 3 || (kind == 4 && nm->vel_off != ADSP_PARAM_NONE)) {
     uint64_t matched = (uint64_t)adsp_s_clap_match_note((const uint8_t *)&ctx->voices, (int64_t)sizeof(ctx->voices),
-                                                        (int64_t)nm->voice_count, adsp_pack_kch(ne.key, ne.channel), (int64_t)ne.note_id);
-    adsp_dispatch_voice_mask(ad, ctx, nm, matched, 0ull, 0ull, when);
-  } else if (hdr->type == CLAP_EVENT_NOTE_EXPRESSION && hdr->size >= sizeof(struct adsp_clap_event_note_expr) &&
-             nm->vel_off != ADSP_PARAM_NONE) {
-    struct adsp_clap_event_note_expr ex;
-    memcpy(&ex, hdr, sizeof(ex));
-    if (ex.expression_id != 0) return;
-    uint64_t matched = (uint64_t)adsp_s_clap_match_note((const uint8_t *)&ctx->voices, (int64_t)sizeof(ctx->voices),
-                                                        (int64_t)nm->voice_count, adsp_pack_kch(ex.key, ex.channel), (int64_t)ex.note_id);
-    adsp_dispatch_voice_mask(ad, ctx, nm, matched, 1ull, adsp_f64_to_bits(ex.value), when);
+                                                        (int64_t)nm->voice_count, f[0], f[1]);
+    adsp_dispatch_voice_mask(ad, ctx, nm, matched, kind == 4 ? 1ull : 0ull, kind == 4 ? (uint64_t)f[2] : 0ull, when);
   }
 }
 
@@ -401,13 +385,11 @@ static clap_process_status adsp_clap_process(const clap_plugin_t *plugin, const 
     uint32_t lim = in_count < ADSP_SHIM_MAX_SUFFIX_SCAN ? in_count : ADSP_SHIM_MAX_SUFFIX_SCAN;
     for (uint32_t ei = ADSP_SHIM_MAX_EVENTS_PER_CALL; ei < lim; ++ei) {
       const clap_event_header_t *hdr = in_evs->get(in_evs, ei);
-      if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID || hdr->size < sizeof(clap_event_note_t)) continue;
-      if (hdr->type == CLAP_EVENT_NOTE_OFF || hdr->type == CLAP_EVENT_NOTE_CHOKE) {
-        clap_event_note_t ne;
-        memcpy(&ne, hdr, sizeof(ne));
+      int64_t f[4];
+      if (hdr && (hdr->type == CLAP_EVENT_NOTE_OFF || hdr->type == CLAP_EVENT_NOTE_CHOKE) &&
+          adsp_s_plg_clap_ev_decode((const uint8_t *)hdr, (int64_t)hdr->size, (uint8_t *)f, (int64_t)sizeof(f)) == 3)
         (void)adsp_s_clap_suffix_note_off((uint8_t *)&ctx->voices, (int64_t)sizeof(ctx->voices),
-                                          (int64_t)desc->note_map->voice_count, adsp_pack_kch(ne.key, ne.channel), (int64_t)ne.note_id);
-      }
+                                          (int64_t)desc->note_map->voice_count, f[0], f[1]);
     }
     if (in_count > ADSP_SHIM_MAX_SUFFIX_SCAN) {
       uint64_t act = atomic_load_explicit(&ctx->voices.active_mask, memory_order_acquire);
@@ -483,13 +465,13 @@ static void adsp_pm_flush(const clap_plugin_t *plugin, const clap_input_events_t
     uint64_t dirty_add = 0ull;
     for (uint32_t i = 0u; i < cnt; ++i) {
       const clap_event_header_t *hdr = in->get(in, i);
-      if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID || hdr->type != CLAP_EVENT_PARAM_VALUE || hdr->size < sizeof(clap_event_param_value_t)) continue;
-      clap_event_param_value_t pe;
-      memcpy(&pe, hdr, sizeof(pe));
-      int64_t slot = adsp_s_clap_find_param_slot((const uint8_t *)&ad->pt, (int64_t)sizeof(ad->pt), (int64_t)pe.param_id);
+      int64_t f[4];
+      if (!hdr || hdr->type != CLAP_EVENT_PARAM_VALUE ||
+          adsp_s_plg_clap_ev_decode((const uint8_t *)hdr, (int64_t)hdr->size, (uint8_t *)f, (int64_t)sizeof(f)) != 1) continue;
+      int64_t slot = adsp_s_clap_find_param_slot((const uint8_t *)&ad->pt, (int64_t)sizeof(ad->pt), f[0]);
       if ((uint64_t)slot < (uint64_t)np) {
         (void)adsp_s_clap_param_store_slot((const uint8_t *)desc->params, adsp_params_bytes(desc), (uint8_t *)&ad->pt,
-                                           (int64_t)sizeof(ad->pt), slot, (int64_t)adsp_f64_to_bits(pe.value));
+                                           (int64_t)sizeof(ad->pt), slot, f[2]);
         dirty_add |= (1ull << (uint32_t)slot);
       }
     }
