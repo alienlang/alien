@@ -109,8 +109,12 @@
   ;; Policy flag bit 3: permit legacy SHA-1 "ssh-rsa" signature algorithm (RFC 8332 opt-in).
   (def FLAG-ALLOW-SHA1-RSA () -> i64 8)
 
-  ;; Policy flag bit 4: RFC 5647 AES-GCM / ChaCha20-Poly1305 / OpenSSH EtM packet framing
-  ;; (4-byte packet_length is unencrypted AAD, so packet_length itself is block-size aligned).
+  ;; Policy flag bit 4: EtM/AEAD packet framing alignment selector (RFC 5647 AES-GCM,
+  ;; OpenSSH EtM, and post-decryption ChaCha20-Poly1305). Strictly selects the EtM/AEAD
+  ;; alignment rule (`packet_length` itself is a multiple of `block-size` -- 8 or 16 bytes --
+  ;; vs `4 + packet_length`). Scope: `ssh-validate-packet-into` inspects decoded plaintext
+  ;; `packet_length + padding_length + payload` bytes; it does NOT decrypt OpenSSH
+  ;; ChaCha20-Poly1305 encrypted length fields or verify MAC/AEAD authentication tags.
   (def FLAG-ETM-AEAD () -> i64 16)
 
   ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
@@ -353,14 +357,17 @@
 
   ;; Single-byte banner step (`c-state`: 0=softwareversion, 1=SP seen with empty comment,
   ;; 2=non-empty comment). Returns `0` (sw char), `1` (SP), `2` (comment char),
-  ;; `>= 11` (valid `next-off`), or `< 0` (`-3` or `-5`).
+  ;; `>= 11` (valid `next-off`), or `< 0` (`-2`, `-3`, or `-5`).
+  ;; A trailing CR at EOF (`i + 1 >= end`) with total scanned banner bytes `< 255` returns
+  ;; `-2` (truncated: peer packet split between `\r` and `\n`); CR followed by any non-LF
+  ;; byte or a 255-byte non-terminated CR returns `-5`.
   (def- banner-step ((buf &u8-vec) (i i64) (pos i64) (end i64)
                      (c-state i64) (sw-len i64)) -> i64
     (let ((b (get-u8 buf i)))
       (cond
         ((= b 13)
          (cond
-           ((>= (+ i 1) end) -5)
+           ((>= (+ i 1) end) (if (< (- (+ i 1) pos) 255) -2 -5))
            ((not (= (get-u8 buf (+ i 1)) 10)) -5)
            ((> (- (+ i 2) pos) 255) -3)
            ((<= sw-len 0) -5)
@@ -454,6 +461,10 @@
       (t (= (mod (+ 4 pkt-len) 8) 0))))
 
   ;; Zero-alloc RFC 4253 s6 / RFC 5647 EtM-AEAD binary packet validator writing all 12 slots into `meta`.
+  ;; Scope: inspects decoded plaintext `packet_length + padding_length + payload` bytes (it does
+  ;; NOT decrypt OpenSSH ChaCha20-Poly1305 encrypted length fields or verify MAC/AEAD
+  ;; authentication tags). `FLAG-ETM-AEAD` (16) strictly selects the EtM/AEAD alignment rule
+  ;; (`packet_length` itself is a multiple of `block-size` -- 8 or 16 bytes -- vs `4 + packet_length`).
   ;; Under `FLAG-STRICT-KEX` (1), enforces the stateless per-packet message-type allowlist
   ;; `{1, 20, 21, 30..49}` (stateful KEX ordering & seq reset on NEWKEYS remain the caller's obligation).
   (def ssh-validate-packet-into ((buf &u8-vec) (pos i64) (end i64)
@@ -1068,9 +1079,10 @@
         (let (((d0 !u8-vec) (write-ed25519-hdr dst dst-off)))
           (copy-u8 pk pos 32 d0 (+ dst-off 19))))))
 
-  ;; 61-bit overflow-safe byte size for RFC 4251 s5 wire `string` (`4 + data-len` or `-14`).
+  ;; 61-bit overflow-safe byte size for RFC 4251 s5 wire `string`
+  ;; (`4 + data-len` for `0 <= data-len <= max-cap` (2^30), matching validator, or `-14`).
   (def ssh-encode-string-size ((data-len i64)) -> i64
-    (if (or (< data-len 0) (> data-len 4294967295))
+    (if (or (< data-len 0) (> data-len (max-cap)))
       -14
       (let ((total (add-bounded 4 data-len)))
         (if (< total 4) -14 total))))

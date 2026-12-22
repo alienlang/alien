@@ -6,6 +6,11 @@
   Signature, Canonical MPINT Anti-CVE Validator & Checked Encoders), extracted
   mechanically into `SshCheckedExtracted.lean`.
   Honest scope:
+  - `FLAG-ETM-AEAD` (16) strictly selects the EtM/AEAD alignment rule (`packet_length`
+    is a multiple of `block-size` -- 8 or 16 bytes -- vs `4 + packet_length`). The packet
+    validator inspects decoded plaintext `packet_length + padding_length + payload` bytes;
+    it does NOT decrypt OpenSSH ChaCha20-Poly1305 encrypted length fields or verify MAC/AEAD
+    authentication tags.
   - `FLAG-STRICT-KEX` enforces the stateless per-packet strict-KEX message-type allowlist
     (`{1, 20, 21, 30..49}`, blocking `IGNORE=2`/`UNIMPLEMENTED=3`/`DEBUG=4`/post-KEX)
     and KEXINIT detects `kex-strict-{c,s}-v00@openssh.com`, while stateful message ordering
@@ -462,15 +467,48 @@ theorem ssh_packet_framing_rejects_bad_padding
     rw [dite_eq_left hpay]
     exact meta_fail_rc_new (-6) (by omega)
 
-/-- Universal RFC 4253 s4.2 truncated banner consistency:
-    reaching `i >= end_v` before 255 bytes (`i - pos < 255`) with no illegal byte universally
-    returns `-2` regardless of whether `softwareversion` is empty (`sw_len = 0`) or non-empty. -/
+/-- Universal RFC 4253 s4.2 truncated banner consistency (including CR/LF split at EOF):
+    1. Reaching `i >= end_v` before 255 bytes (`i - pos < 255`) with no illegal byte universally
+       returns `-2` regardless of whether `softwareversion` is empty (`sw_len = 0`) or non-empty.
+    2. A trailing CR (`0x0D`) at EOF (`i + 1 >= end_v`) with total scanned banner bytes
+       `(i + 1) - pos < 255` universally returns `-2` (peer packet split between `\r` and `\n`)
+       in both `banner-step` and `scan-banner-loop`.
+    3. A 255-byte non-terminated CR (`i + 1 >= end_v` and `(i + 1) - pos >= 255`) or a CR
+       followed by any non-LF byte (`buf[i+1] != 10`) universally returns `-5` (malformed). -/
 theorem ssh_banner_truncated_returns_m2
-    (buf : List Int) (i pos end_v c_state sw_len rem : Int) (hrem : rem ≥ 0)
-    (h_end : i ≥ end_v) (h_lt255 : i - pos < 255) :
-    ssh_checked_scan_banner_loop_typed buf i pos end_v c_state sw_len rem hrem = -2 := by
-  rw [ssh_checked_scan_banner_loop_typed]
-  simp only [show ¬ (i - pos ≥ 255) by omega, h_end, ↓reduceDIte]
+    (buf : List Int) (i pos end_v c_state sw_len rem : Int) (hrem : rem ≥ 0) :
+    (i ≥ end_v → i - pos < 255 →
+      ssh_checked_scan_banner_loop_typed buf i pos end_v c_state sw_len rem hrem = -2) ∧
+    (ssh_checked_get_u8_typed buf i = 13 → i + 1 ≥ end_v → i + 1 - pos < 255 →
+      ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = -2 ∧
+      (i < end_v → rem > 0 →
+        ssh_checked_scan_banner_loop_typed buf i pos end_v c_state sw_len rem hrem = -2)) ∧
+    (ssh_checked_get_u8_typed buf i = 13 → i + 1 ≥ end_v → i + 1 - pos ≥ 255 →
+      ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = -5) ∧
+    (ssh_checked_get_u8_typed buf i = 13 → i + 1 < end_v →
+      ssh_checked_get_u8_typed buf (i + 1) ≠ 10 →
+      ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = -5) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h_end h_lt255
+    rw [ssh_checked_scan_banner_loop_typed]
+    simp only [show ¬ (i - pos ≥ 255) by omega, h_end, ↓reduceDIte]
+  · intro h13 heof hlt
+    have hstep : ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = -2 := by
+      unfold ssh_checked_banner_step_typed
+      simp only [h13, heof, hlt, ↓reduceDIte]
+    refine ⟨hstep, ?_⟩
+    intro hi hr
+    rw [ssh_checked_scan_banner_loop_typed]
+    simp only [show ¬ (i - pos ≥ 255) by omega, show ¬ (i ≥ end_v) by omega,
+               show ¬ (rem ≤ 0) by omega, hstep,
+               show ¬ ((-2 : Int) = 0) by omega, show ¬ ((-2 : Int) = 1) by omega,
+               show ¬ ((-2 : Int) = 2) by omega, ↓reduceDIte]
+  · intro h13 heof hge
+    unfold ssh_checked_banner_step_typed
+    simp only [h13, heof, show ¬ (i + 1 - pos < 255) by omega, ↓reduceDIte]
+  · intro h13 hlt hne
+    unfold ssh_checked_banner_step_typed
+    simp only [h13, show ¬ (i + 1 ≥ end_v) by omega, hne, decide_false, Bool.not_false, ↓reduceDIte]
 
 /-- Universal RFC 4253 s4.2 banner `softwareversion` hyphen prohibition & empty-comment rejection:
     - Byte `45` (`'-'`) is universally forbidden in `softwareversion` (`banner-step` returns `-5`)
@@ -711,25 +749,15 @@ private theorem set_bit_sets_bit (nm b : Int) (hnm : 0 ≤ nm ∧ nm < 16)
     0 ≤ ssh_checked_set_bit_typed nm b ∧
     ssh_checked_set_bit_typed nm b < 16 ∧
     ssh_checked_bit_set_p_typed (ssh_checked_set_bit_typed nm b) b = true := by
-  have hnm' : nm = 0 ∨ nm = 1 ∨ nm = 2 ∨ nm = 3 ∨ nm = 4 ∨ nm = 5 ∨ nm = 6 ∨ nm = 7 ∨
-              nm = 8 ∨ nm = 9 ∨ nm = 10 ∨ nm = 11 ∨ nm = 12 ∨ nm = 13 ∨ nm = 14 ∨ nm = 15 := by omega
+  unfold ssh_checked_set_bit_typed ssh_checked_bit_set_p_typed
   rcases hb with rfl | rfl | rfl | rfl <;>
-  rcases hnm' with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-                   rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-  exact ⟨by decide, by decide, by decide⟩
-
-private theorem set_bit_preserves_bit (nm b1 b2 : Int) (hnm : 0 ≤ nm ∧ nm < 16)
-    (hb1 : b1 = 1 ∨ b1 = 2 ∨ b1 = 4 ∨ b1 = 8)
-    (hb2 : b2 = 1 ∨ b2 = 2 ∨ b2 = 4 ∨ b2 = 8)
-    (hset : ssh_checked_bit_set_p_typed nm b1 = true) :
-    ssh_checked_bit_set_p_typed (ssh_checked_set_bit_typed nm b2) b1 = true := by
-  have hnm' : nm = 0 ∨ nm = 1 ∨ nm = 2 ∨ nm = 3 ∨ nm = 4 ∨ nm = 5 ∨ nm = 6 ∨ nm = 7 ∨
-              nm = 8 ∨ nm = 9 ∨ nm = 10 ∨ nm = 11 ∨ nm = 12 ∨ nm = 13 ∨ nm = 14 ∨ nm = 15 := by omega
-  rcases hb1 with rfl | rfl | rfl | rfl <;>
-  rcases hb2 with rfl | rfl | rfl | rfl <;>
-  rcases hnm' with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-                   rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-  simp_all [ssh_checked_bit_set_p_typed, ssh_checked_set_bit_typed]
+  · simp only [show ¬ ((2 : Int) = 1) by omega, show ¬ ((4 : Int) = 1) by omega,
+               show ¬ ((4 : Int) = 2) by omega, show ¬ ((8 : Int) = 1) by omega,
+               show ¬ ((8 : Int) = 2) by omega, show ¬ ((8 : Int) = 4) by omega,
+               ↓reduceDIte, Int.fdiv_eq_ediv, Int.fmod_eq_emod, decide_eq_true_eq]
+    simp only [show (0 : Int) ≤ 2 by omega, show (0 : Int) ≤ 4 by omega, show (0 : Int) ≤ 8 by omega,
+               true_or, ↓reduceIte, Int.sub_zero, Int.add_zero]
+    refine ⟨?_, ?_, ?_⟩ <;> (split <;> omega)
 
 private theorem none_bit_mem (idx : Int) (h_idx : 2 ≤ idx ∧ idx ≤ 5) :
     ssh_checked_none_bit_for_list_typed idx = 1 ∨
@@ -1173,287 +1201,219 @@ theorem ssh_encode_packet_size_aligned (payload_len bs : Int)
                        simp only [decide_eq_true_eq]; exact hpad.2.2,
                      ↓reduceDIte]
 
-/-! ## Section 3: Concrete End-to-End Extracted Witnesses -/
+/-- Universal ECDSA-P256 empty curve name (`clen = 0`) rejection:
+    whenever `read-wire-str-len` returns `0` (`clen = 0`), `validate-ecdsa-pubkey-into`
+    universally returns explicit `-13` (and NEVER `0`!). -/
+theorem ssh_ecdsa_pubkey_empty_curve_rejects_m13
+    (buf : List Int) (pos p end_v flags : Int) (m : List Int)
+    (hm : 12 ≤ aI64VecLenTyped m)
+    (hclen : ssh_checked_read_wire_str_len_typed buf p end_v = 0) :
+    ssh_checked_ssh_meta_rc_typed
+      (ssh_checked_validate_ecdsa_pubkey_into_typed buf pos p end_v flags m) = -13 := by
+  unfold ssh_checked_validate_ecdsa_pubkey_into_typed
+  have hnm : ssh_checked_match_nistp256_p_typed buf (p + 4) 0 = false := by
+    unfold ssh_checked_match_nistp256_p_typed
+    simp only [show ¬ ((0 : Int) = 8) by omega, ↓reduceDIte]
+  simp only [hclen, show ¬ ((0 : Int) < 0) by omega, hnm, Bool.not_false, ↓reduceDIte]
+  rw [(ssh_meta_fail_clears_stale_slots m (-13) hm (by omega)).2.1]
 
-private def evalCopyU8 (src : List Int) (i end_v : Int) (dst : List Int) (wp : Int) : Nat → List Int
-  | 0 => dst
-  | n + 1 =>
-    if i ≥ end_v then dst
-    else evalCopyU8 src (i + 1) end_v
-      (ssh_checked_put_u8_typed dst wp (ssh_checked_get_u8_typed src i)) (wp + 1) n
+/-- Universal RFC 4251 s5 wire `string` encoder size bound matching the validator's `max-cap` (`2^30`):
+    - for `0 <= data_len <= max_cap`, `ssh-encode-string-size` returns `4 + data_len`;
+    - for `data_len < 0` or `data_len > max_cap`, `ssh-encode-string-size` universally returns `-14`. -/
+theorem ssh_encode_string_size_bounded (data_len : Int) :
+    (0 ≤ data_len ∧ data_len ≤ ssh_checked_max_cap_typed →
+      ssh_checked_ssh_encode_string_size_typed data_len = 4 + data_len) ∧
+    (data_len < 0 ∨ data_len > ssh_checked_max_cap_typed →
+      ssh_checked_ssh_encode_string_size_typed data_len = -14) := by
+  have hcap : ssh_checked_max_cap_typed = 1073741824 := rfl
+  have hfix : ssh_checked_max_fixnum_typed = 1152921504606846975 := rfl
+  constructor
+  · intro ⟨h0, h1⟩
+    unfold ssh_checked_ssh_encode_string_size_typed
+    simp only [show ¬ (data_len < 0) by omega,
+               show (decide (data_len > ssh_checked_max_cap_typed)) = false by
+                 simp only [decide_eq_false_iff_not]; omega,
+               Bool.false_eq_true, ↓reduceDIte]
+    rw [(ssh_add_bounded_no_overflow 4 data_len).1 (by omega)]
+    simp only [show ¬ (4 + data_len < 4) by omega, ↓reduceDIte]
+  · intro hbad
+    unfold ssh_checked_ssh_encode_string_size_typed
+    by_cases hneg : data_len < 0
+    · simp only [hneg, ↓reduceDIte]
+    · have hgt : data_len > ssh_checked_max_cap_typed := by omega
+      simp only [hneg, hgt, decide_true, ↓reduceDIte]
 
-private theorem evalCopyU8_eq (src : List Int) (i end_v : Int) (dst : List Int) (wp rem : Int)
-    (h : rem ≥ 0) :
-    ssh_checked_copy_u8_loop_typed src i end_v dst wp rem h =
-      evalCopyU8 src i end_v dst wp rem.toNat := by
-  induction hn : rem.toNat generalizing i dst wp rem with
-  | zero =>
+/-! ## Section 3: Concrete End-to-End Extracted Witnesses (Direct Extracted Reduction) -/
+
+private theorem forall_lt_of_range_all {k : Nat} {p : Nat → Bool}
+    (h : (List.range k).all p = true) : ∀ j : Nat, j < k → p j = true := by
+  intro j hj
+  rw [List.all_eq_true] at h
+  exact h j (List.mem_range.mpr hj)
+
+private theorem copy_u8_loop_foldl :
+    ∀ (k : Nat) (src : List Int) (i end_v : Int) (dst : List Int) (wp rem : Int) (hrem : rem ≥ 0)
+      (h : i + (k : Int) = end_v) (hr : (k : Int) = rem),
+      ssh_checked_copy_u8_loop_typed src i end_v dst wp rem hrem =
+        (List.range k).foldl
+          (fun (d : List Int) (j : Nat) =>
+            ssh_checked_put_u8_typed d (wp + (j : Int)) (ssh_checked_get_u8_typed src (i + (j : Int))))
+          dst
+  | 0, src, i, end_v, dst, wp, rem, hrem, h, hr => by
     rw [ssh_checked_copy_u8_loop_typed]
-    have hrem : rem = 0 := by omega
-    subst hrem; by_cases hge : i ≥ end_v <;> simp only [hge, ↓reduceDIte, evalCopyU8]
-    simp only [show (0 : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ k ih =>
-    rw [ssh_checked_copy_u8_loop_typed, evalCopyU8]
-    by_cases hge : i ≥ end_v
-    · simp only [hge, ↓reduceDIte, ↓reduceIte]
-    · simp only [hge, show ¬ (rem ≤ 0) by omega, ↓reduceDIte, ↓reduceIte]
-      exact ih (i + 1) _ (wp + 1) (rem - 1) (by omega) (by omega)
+    simp only [show i ≥ end_v by omega, ↓reduceDIte, List.range_zero, List.foldl_nil]
+  | k + 1, src, i, end_v, dst, wp, rem, hrem, h, hr => by
+    rw [ssh_checked_copy_u8_loop_typed]
+    have hlt : ¬ (i ≥ end_v) := by omega
+    have hpos : ¬ (rem ≤ 0) := by omega
+    simp only [hlt, hpos, ↓reduceDIte]
+    rw [copy_u8_loop_foldl k src (i + 1) end_v _ (wp + 1) (rem - 1) (by omega) (by omega) (by omega)]
+    rw [List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
+    simp only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero]
+    congr 1; funext d j; congr 1
+    · omega
+    · congr 1; omega
 
-private def evalFillU8 (dst : List Int) (wp b : Int) : Nat → List Int
-  | 0 => dst
-  | n + 1 => evalFillU8 (ssh_checked_put_u8_typed dst wp b) (wp + 1) b n
-
-private theorem evalFillU8_eq (dst : List Int) (wp b rem : Int) (h : rem ≥ 0) :
-    ssh_checked_fill_u8_loop_typed dst wp b rem h = evalFillU8 dst wp b rem.toNat := by
-  induction hn : rem.toNat generalizing dst wp rem with
-  | zero =>
+private theorem fill_u8_loop_foldl :
+    ∀ (k : Nat) (dst : List Int) (wp b rem : Int) (hrem : rem ≥ 0) (hr : (k : Int) = rem),
+      ssh_checked_fill_u8_loop_typed dst wp b rem hrem =
+        (List.range k).foldl
+          (fun (d : List Int) (j : Nat) => ssh_checked_put_u8_typed d (wp + (j : Int)) b)
+          dst
+  | 0, dst, wp, b, rem, hrem, hr => by
     rw [ssh_checked_fill_u8_loop_typed]
-    have hrem : rem = 0 := by omega
-    subst hrem; simp only [show (0 : Int) ≤ 0 by omega, ↓reduceDIte, evalFillU8]
-  | succ k ih =>
-    rw [ssh_checked_fill_u8_loop_typed, evalFillU8]
+    simp only [show rem ≤ 0 by omega, ↓reduceDIte, List.range_zero, List.foldl_nil]
+  | k + 1, dst, wp, b, rem, hrem, hr => by
+    rw [ssh_checked_fill_u8_loop_typed]
     simp only [show ¬ (rem ≤ 0) by omega, ↓reduceDIte]
-    exact ih _ (wp + 1) (rem - 1) (by omega) (by omega)
+    rw [fill_u8_loop_foldl k _ (wp + 1) b (rem - 1) (by omega) (by omega)]
+    rw [List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
+    simp only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero]
+    congr 1; funext d j; congr 1; omega
 
-private def evalAllAscii (buf : List Int) (i end_v min_b : Int) (forbid_dash : Bool) : Nat → Bool
-  | 0 => if i ≥ end_v then true else false
-  | n + 1 =>
-    if i ≥ end_v then true
-    else
-      let b := ssh_checked_get_u8_typed buf i
-      if (((decide (b ≥ min_b)) && (decide (b ≤ 126))) && ((!forbid_dash) || (!(decide (b = 45))))) = true then
-        evalAllAscii buf (i + 1) end_v min_b forbid_dash n
-      else false
+private theorem scan_banner_loop_skip_sw :
+    ∀ (k : Nat) (buf : List Int) (i pos end_v sw_len rem : Int) (hrem : rem ≥ 0)
+      (hkr : (k : Int) ≤ rem) (h255 : i + (k : Int) - pos ≤ 255) (hend : i + (k : Int) ≤ end_v)
+      (hst : ∀ j : Nat, j < k →
+        ssh_checked_banner_step_typed buf (i + (j : Int)) pos end_v 0 (sw_len + (j : Int)) = 0),
+      ssh_checked_scan_banner_loop_typed buf i pos end_v 0 sw_len rem hrem =
+        ssh_checked_scan_banner_loop_typed buf (i + (k : Int)) pos end_v 0 (sw_len + (k : Int))
+          (rem - (k : Int)) (by omega)
+  | 0, buf, i, pos, end_v, sw_len, rem, hrem, _, _, _, _ => by
+    simp only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero, Int.sub_zero]
+  | k + 1, buf, i, pos, end_v, sw_len, rem, hrem, hkr, h255, hend, hst => by
+    rw [ssh_checked_scan_banner_loop_typed]
+    have hs0 : ssh_checked_banner_step_typed buf i pos end_v 0 sw_len = 0 := by
+      have h0 := hst 0 (by omega)
+      simpa only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero] using h0
+    simp only [show ¬ (i - pos ≥ 255) by omega, show ¬ (i ≥ end_v) by omega,
+               show ¬ (rem ≤ 0) by omega, hs0, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw k buf (i + 1) pos end_v (sw_len + 1) (rem - 1) (by omega)
+        (by omega) (by omega) (by omega) (fun j hj => by
+          have := hst (j + 1) (by omega)
+          rwa [show i + ((j + 1 : Nat) : Int) = i + 1 + (j : Int) by omega,
+               show sw_len + ((j + 1 : Nat) : Int) = sw_len + 1 + (j : Int) by omega] at this)]
+    congr 1 <;> omega
 
-private theorem evalAllAscii_eq (buf : List Int) (i end_v min_b : Int) (forbid_dash : Bool)
-    (rem : Int) (h : rem ≥ 0) :
-    ssh_checked_all_ascii_loop_typed buf i end_v min_b forbid_dash rem h =
-      evalAllAscii buf i end_v min_b forbid_dash rem.toNat := by
-  induction hn : rem.toNat generalizing i rem with
-  | zero =>
-    rw [ssh_checked_all_ascii_loop_typed, evalAllAscii]
-    have hrem : rem = 0 := by omega
-    subst hrem; by_cases hge : i ≥ end_v
-    · simp only [hge, ↓reduceDIte, ↓reduceIte]
-    · simp only [hge, show (0 : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ k ih =>
-    rw [ssh_checked_all_ascii_loop_typed, evalAllAscii]
-    by_cases hge : i ≥ end_v
-    · simp only [hge, ↓reduceDIte, ↓reduceIte]
-    · simp only [hge, show ¬ (rem ≤ 0) by omega, ↓reduceDIte, ↓reduceIte]
-      by_cases hb : (((decide (ssh_checked_get_u8_typed buf i ≥ min_b)) &&
-                      (decide (ssh_checked_get_u8_typed buf i ≤ 126))) &&
-                     ((!forbid_dash) || (!(decide (ssh_checked_get_u8_typed buf i = 45))))) = true
-      · simp only [hb, ↓reduceDIte, ↓reduceIte]
-        exact ih (i + 1) (rem - 1) (by omega) (by omega)
-      · simp only [hb, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
+private theorem scan_banner_loop_skip_comment :
+    ∀ (k : Nat) (buf : List Int) (i pos end_v c_state sw_len rem : Int) (hrem : rem ≥ 0)
+      (hkr : (k : Int) ≤ rem) (h255 : i + (k : Int) - pos ≤ 255) (hend : i + (k : Int) ≤ end_v)
+      (hc : c_state = 1 ∨ c_state = 2)
+      (hst : ∀ j : Nat, j < k →
+        ssh_checked_banner_step_typed buf (i + (j : Int)) pos end_v (if j = 0 then c_state else 2) sw_len = 2),
+      ssh_checked_scan_banner_loop_typed buf i pos end_v c_state sw_len rem hrem =
+        ssh_checked_scan_banner_loop_typed buf (i + (k : Int)) pos end_v (if k = 0 then c_state else 2)
+          sw_len (rem - (k : Int)) (by omega)
+  | 0, buf, i, pos, end_v, c_state, sw_len, rem, hrem, _, _, _, _, _ => by
+    simp only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero, Int.sub_zero, ↓reduceIte]
+  | k + 1, buf, i, pos, end_v, c_state, sw_len, rem, hrem, hkr, h255, hend, hc, hst => by
+    rw [ssh_checked_scan_banner_loop_typed]
+    have hs0 : ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = 2 := by
+      have h0 := hst 0 (by omega)
+      simpa only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero, ↓reduceIte] using h0
+    simp only [show ¬ (i - pos ≥ 255) by omega, show ¬ (i ≥ end_v) by omega,
+               show ¬ (rem ≤ 0) by omega, hs0, show ¬ ((2 : Int) = 0) by omega,
+               show ¬ ((2 : Int) = 1) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_comment k buf (i + 1) pos end_v 2 sw_len (rem - 1) (by omega)
+        (by omega) (by omega) (by omega) (Or.inr rfl) (fun j hj => by
+          have := hst (j + 1) (by omega)
+          have hne : j + 1 ≠ 0 := by omega
+          simp only [hne, ↓reduceIte] at this
+          have hif : (if j = 0 then (2 : Int) else 2) = 2 := by split <;> rfl
+          rw [hif]
+          rwa [show i + ((j + 1 : Nat) : Int) = i + 1 + (j : Int) by omega] at this)]
+    have hif1 : (if k = 0 then (2 : Int) else 2) = 2 := by split <;> rfl
+    have hif2 : (if k + 1 = 0 then c_state else (2 : Int)) = 2 := by simp
+    rw [hif1, hif2]
+    congr 1 <;> omega
 
-private def evalScanBanner (buf : List Int) (i pos end_v c_state sw_len : Int) : Nat → Int
-  | 0 => if i - pos ≥ 255 then -3 else if i ≥ end_v then -2 else -3
-  | n + 1 =>
-    if i - pos ≥ 255 then -3
-    else if i ≥ end_v then -2
-    else
-      let st := ssh_checked_banner_step_typed buf i pos end_v c_state sw_len
-      if st = 0 then evalScanBanner buf (i + 1) pos end_v 0 (sw_len + 1) n
-      else if st = 1 then evalScanBanner buf (i + 1) pos end_v 1 sw_len n
-      else if st = 2 then evalScanBanner buf (i + 1) pos end_v 2 sw_len n
-      else st
+private theorem scan_namelist_loop_skip_chars :
+    ∀ (k : Nat) (buf : List Int) (i end_v ts tl idx kf nm rem : Int) (hrem : rem ≥ 0)
+      (hkr : (k : Int) ≤ rem) (hend : i + (k : Int) ≤ end_v) (htl : tl + (k : Int) ≤ 64)
+      (hch : ∀ j : Nat, j < k →
+        ssh_checked_get_u8_typed buf (i + (j : Int)) ≠ 44 ∧
+        ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed buf (i + (j : Int))) = true),
+      ssh_checked_scan_namelist_loop_typed buf i end_v ts tl idx kf nm rem hrem =
+        ssh_checked_scan_namelist_loop_typed buf (i + (k : Int)) end_v ts (tl + (k : Int))
+          idx kf nm (rem - (k : Int)) (by omega)
+  | 0, buf, i, end_v, ts, tl, idx, kf, nm, rem, hrem, _, _, _, _ => by
+    simp only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero, Int.sub_zero]
+  | k + 1, buf, i, end_v, ts, tl, idx, kf, nm, rem, hrem, hkr, hend, htl, hch => by
+    rw [ssh_checked_scan_namelist_loop_typed]
+    have ⟨hne, hok⟩ := hch 0 (by omega)
+    simp only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero] at hne hok
+    simp only [show ¬ (i ≥ end_v) by omega, show ¬ (rem ≤ 0) by omega, hne,
+               hok, show tl < 64 by omega, decide_true, Bool.and_self, ↓reduceDIte]
+    rw [scan_namelist_loop_skip_chars k buf (i + 1) end_v ts (tl + 1) idx kf nm (rem - 1) (by omega)
+        (by omega) (by omega) (by omega) (fun j hj => by
+          have := hch (j + 1) (by omega)
+          rwa [show i + ((j + 1 : Nat) : Int) = i + 1 + (j : Int) by omega] at this)]
+    congr 1 <;> omega
 
-private theorem evalScanBanner_eq (buf : List Int) (i pos end_v c_state sw_len rem : Int)
-    (h : rem ≥ 0) :
-    ssh_checked_scan_banner_loop_typed buf i pos end_v c_state sw_len rem h =
-      evalScanBanner buf i pos end_v c_state sw_len rem.toNat := by
-  induction hn : rem.toNat generalizing i c_state sw_len rem with
-  | zero =>
-    rw [ssh_checked_scan_banner_loop_typed, evalScanBanner]
-    have hrem : rem = 0 := by omega
-    subst hrem
-    by_cases h255 : i - pos ≥ 255
-    · simp only [h255, ↓reduceDIte, ↓reduceIte]
-    · by_cases hge : i ≥ end_v
-      · simp only [h255, hge, ↓reduceDIte, ↓reduceIte]
-      · simp only [h255, hge, show (0 : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ k ih =>
-    rw [ssh_checked_scan_banner_loop_typed, evalScanBanner]
-    by_cases h255 : i - pos ≥ 255
-    · simp only [h255, ↓reduceDIte, ↓reduceIte]
-    · by_cases hge : i ≥ end_v
-      · simp only [h255, hge, ↓reduceDIte, ↓reduceIte]
-      · simp only [h255, hge, show ¬ (rem ≤ 0) by omega, ↓reduceDIte, ↓reduceIte]
-        by_cases h0 : ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = 0
-        · simp only [h0, ↓reduceDIte, ↓reduceIte]
-          exact ih (i + 1) 0 (sw_len + 1) (rem - 1) (by omega) (by omega)
-        · by_cases h1 : ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = 1
-          · simp only [h0, h1, ↓reduceDIte, ↓reduceIte]
-            exact ih (i + 1) 1 sw_len (rem - 1) (by omega) (by omega)
-          · by_cases h2 : ssh_checked_banner_step_typed buf i pos end_v c_state sw_len = 2
-            · simp only [h0, h1, h2, ↓reduceDIte, ↓reduceIte]
-              exact ih (i + 1) 2 sw_len (rem - 1) (by omega) (by omega)
-            · simp only [h0, h1, h2, ↓reduceDIte, ↓reduceIte]
+private theorem scan_namelist_loop_single_tok (buf : List Int) (start n idx kf nm : Int)
+    (hn0 : 0 ≤ n) (hn64 : n ≤ 64)
+    (hch : ∀ j : Nat, j < n.toNat →
+      ssh_checked_get_u8_typed buf (start + (j : Int)) ≠ 44 ∧
+      ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed buf (start + (j : Int))) = true) :
+    ssh_checked_scan_namelist_loop_typed buf start (start + n) start 0 idx kf nm n hn0 =
+      ssh_checked_finish_namelist_tok_typed buf start n idx kf nm := by
+  have hk : (n.toNat : Int) = n := by omega
+  rw [scan_namelist_loop_skip_chars n.toNat buf start (start + n) start 0 idx kf nm n hn0
+      (by omega) (by omega) (by omega) hch]
+  rw [ssh_checked_scan_namelist_loop_typed]
+  simp only [hk, show start + n ≥ start + n by omega, Int.zero_add, ↓reduceDIte]
 
-private def evalScanNamelist (buf : List Int) (i end_v ts tl idx kf nm : Int) : Nat → Int
-  | 0 => if i ≥ end_v then ssh_checked_finish_namelist_tok_typed buf ts tl idx kf nm else -9
-  | n + 1 =>
-    if i ≥ end_v then ssh_checked_finish_namelist_tok_typed buf ts tl idx kf nm
-    else
-      let b := ssh_checked_get_u8_typed buf i
-      if b = 44 then
-        let st := ssh_checked_finish_namelist_tok_typed buf ts tl idx kf nm
-        if st < 0 then st
-        else evalScanNamelist buf (i + 1) end_v (i + 1) 0 idx (Int.fmod st 64) (Int.fdiv st 64) n
-      else if ssh_checked_namelist_char_p_typed b = true ∧ tl < 64 then
-        evalScanNamelist buf (i + 1) end_v ts (tl + 1) idx kf nm n
-      else -9
-
-private theorem evalScanNamelist_eq (buf : List Int) (i end_v ts tl idx kf nm rem : Int) (h : rem ≥ 0) :
-    ssh_checked_scan_namelist_loop_typed buf i end_v ts tl idx kf nm rem h =
-      evalScanNamelist buf i end_v ts tl idx kf nm rem.toNat := by
-  induction hn : rem.toNat generalizing i ts tl kf nm rem with
-  | zero =>
-    rw [ssh_checked_scan_namelist_loop_typed, evalScanNamelist]
-    have hrem : rem = 0 := by omega
-    subst hrem; by_cases hge : i ≥ end_v
-    · simp only [hge, ↓reduceDIte, ↓reduceIte]
-    · simp only [hge, show (0 : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ k ih =>
-    rw [ssh_checked_scan_namelist_loop_typed, evalScanNamelist]
-    by_cases hge : i ≥ end_v
-    · simp only [hge, ↓reduceDIte, ↓reduceIte]
-    · simp only [hge, show ¬ (rem ≤ 0) by omega, ↓reduceDIte, ↓reduceIte]
-      by_cases hc : ssh_checked_get_u8_typed buf i = 44
-      · simp only [hc, ↓reduceDIte, ↓reduceIte]
-        by_cases hneg : ssh_checked_finish_namelist_tok_typed buf ts tl idx kf nm < 0
-        · simp only [hneg, ↓reduceDIte, ↓reduceIte]
-        · simp only [hneg, ↓reduceDIte, ↓reduceIte]
-          exact ih (i + 1) (i + 1) 0 _ _ (rem - 1) (by omega) (by omega)
-      · simp only [hc, ↓reduceDIte, ↓reduceIte]
-        by_cases hok : ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed buf i) = true ∧ tl < 64
-        · simp only [hok, show (ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed buf i) &&
-                                decide (tl < 64)) = true by
-                       simp only [Bool.and_eq_true, decide_eq_true_eq]; exact hok,
-                     ↓reduceDIte, ↓reduceIte]
-          exact ih (i + 1) ts (tl + 1) kf nm (rem - 1) (by omega) (by omega)
-        · simp only [hok, show (ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed buf i) &&
-                                decide (tl < 64)) = false by
-                       simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
-                       by_cases hch : ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed buf i) = true
-                       · exact Or.inr (fun hlt => hok ⟨hch, hlt⟩)
-                       · exact Or.inl (Bool.eq_false_iff.mpr hch),
-                     Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-
-private def evalValidateNamelistAt (buf : List Int) (cur end_v idx flags kf nm : Int) : Int :=
-  if end_v - cur < 4 then -8
-  else
-    let n := ssh_checked_read_u32_be_typed buf cur
-    if n < 0 ∨ n > end_v - cur - 4 then -8
-    else if n = 0 then
-      if idx < 8 then -9
-      else
-        let nxt := cur + 4
-        if nxt > 1125899906842623 then -1
-        else nxt * 1024 + ssh_checked_pack_kex_state_typed kf nm
-    else
-      let start := cur + 4
-      let nxt := start + n
-      let st := evalScanNamelist buf start nxt start 0 idx kf nm n.toNat
-      if st < 0 then st
-      else
-        let nnm := Int.fdiv st 64
-        let nb := ssh_checked_none_bit_for_list_typed idx
-        if nb > 0 ∧ ssh_checked_bit_set_p_typed nnm nb = true ∧
-           ssh_checked_bit_set_p_typed flags 2 = false then -10
-        else if nxt > 1125899906842623 then -1
-        else nxt * 1024 + st
-
-private theorem evalValidateNamelistAt_eq (buf : List Int) (cur end_v idx flags kf nm : Int) :
-    ssh_checked_validate_namelist_at_typed buf cur end_v idx flags kf nm =
-      evalValidateNamelistAt buf cur end_v idx flags kf nm := by
-  unfold ssh_checked_validate_namelist_at_typed evalValidateNamelistAt
-  by_cases h1 : end_v - cur < 4
-  · simp only [h1, ↓reduceDIte, ↓reduceIte]
-  · simp only [h1, ↓reduceDIte, ↓reduceIte]
-    by_cases h2 : ssh_checked_read_u32_be_typed buf cur < 0 ∨
-                  ssh_checked_read_u32_be_typed buf cur > end_v - cur - 4
-    · simp only [h2, show ((decide (ssh_checked_read_u32_be_typed buf cur < 0)) ||
-                           (decide (ssh_checked_read_u32_be_typed buf cur > end_v - cur - 4))) = true by
-                   simp only [Bool.or_eq_true, decide_eq_true_eq]; exact h2, ↓reduceDIte, ↓reduceIte]
-    · simp only [h2, show ((decide (ssh_checked_read_u32_be_typed buf cur < 0)) ||
-                           (decide (ssh_checked_read_u32_be_typed buf cur > end_v - cur - 4))) = false by
-                   simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
-                 Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
-      by_cases h3 : ssh_checked_read_u32_be_typed buf cur = 0
-      · simp only [h3, ↓reduceDIte, ↓reduceIte]
-        by_cases hidx : idx < 8
-        · simp only [hidx, ↓reduceDIte, ↓reduceIte]
-        · simp only [hidx, ↓reduceDIte, ↓reduceIte]
-          by_cases hlim : cur + 4 > 1125899906842623 <;> simp only [hlim, ↓reduceDIte, ↓reduceIte]
-      · simp only [h3, ↓reduceDIte, ↓reduceIte, evalScanNamelist_eq]
-        by_cases h4 : evalScanNamelist buf (cur + 4) (cur + 4 + ssh_checked_read_u32_be_typed buf cur)
-            (cur + 4) 0 idx kf nm (ssh_checked_read_u32_be_typed buf cur).toNat < 0
-        · simp only [h4, ↓reduceDIte, ↓reduceIte]
-        · simp only [h4, ↓reduceDIte, ↓reduceIte]
-          by_cases hnb : ssh_checked_none_bit_for_list_typed idx > 0
-          · by_cases hset : ssh_checked_bit_set_p_typed
-                (Int.fdiv (evalScanNamelist buf (cur + 4) (cur + 4 + ssh_checked_read_u32_be_typed buf cur)
-                  (cur + 4) 0 idx kf nm (ssh_checked_read_u32_be_typed buf cur).toNat) 64)
-                (ssh_checked_none_bit_for_list_typed idx) = true
-            · by_cases hf2 : ssh_checked_bit_set_p_typed flags 2 = false
-              · simp only [hnb, hset, hf2, Bool.not_false, ↓reduceDIte, ↓reduceIte, and_self]
-              · have hf2t : ssh_checked_bit_set_p_typed flags 2 = true := by
-                  cases h : ssh_checked_bit_set_p_typed flags 2 <;> simp_all
-                simp only [hnb, hset, hf2, hf2t, Bool.not_true, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte,
-                           Bool.true_eq_false, and_false]
-                by_cases hlim : cur + 4 + ssh_checked_read_u32_be_typed buf cur > 1125899906842623 <;>
-                  simp only [hlim, ↓reduceDIte, ↓reduceIte]
-            · have hsetf : ssh_checked_bit_set_p_typed
-                (Int.fdiv (evalScanNamelist buf (cur + 4) (cur + 4 + ssh_checked_read_u32_be_typed buf cur)
-                  (cur + 4) 0 idx kf nm (ssh_checked_read_u32_be_typed buf cur).toNat) 64)
-                (ssh_checked_none_bit_for_list_typed idx) = false := Bool.eq_false_iff.mpr hset
-              simp only [hnb, hset, hsetf, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte, false_and, and_false]
-              by_cases hlim : cur + 4 + ssh_checked_read_u32_be_typed buf cur > 1125899906842623 <;>
-                simp only [hlim, ↓reduceDIte, ↓reduceIte]
-          · simp only [hnb, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte, false_and]
-            by_cases hlim : cur + 4 + ssh_checked_read_u32_be_typed buf cur > 1125899906842623 <;>
-              simp only [hlim, ↓reduceDIte, ↓reduceIte]
-
-private def evalScanKexinitLists (buf : List Int) (cur end_v idx flags kf nm : Int) : Nat → Int
-  | 0 => if idx ≥ 10 then
-           if cur > 1125899906842623 then -1 else cur * 1024 + ssh_checked_pack_kex_state_typed kf nm
-         else -8
-  | n + 1 =>
-    if idx ≥ 10 then
-      if cur > 1125899906842623 then -1 else cur * 1024 + ssh_checked_pack_kex_state_typed kf nm
-    else
-      let pk := evalValidateNamelistAt buf cur end_v idx flags kf nm
-      if pk < 0 then pk
-      else
-        let nxt := Int.fdiv pk 1024
-        let st := Int.fmod pk 1024
-        evalScanKexinitLists buf nxt end_v (idx + 1) flags (Int.fmod st 64) (Int.fdiv st 64) n
-
-private theorem evalScanKexinitLists_eq (buf : List Int) (cur end_v idx flags kf nm rem : Int)
-    (h : rem ≥ 0) :
-    ssh_checked_scan_kexinit_lists_typed buf cur end_v idx flags kf nm rem h =
-      evalScanKexinitLists buf cur end_v idx flags kf nm rem.toNat := by
-  induction hn : rem.toNat generalizing cur idx kf nm rem with
-  | zero =>
-    rw [ssh_checked_scan_kexinit_lists_typed, evalScanKexinitLists]
-    have hrem : rem = 0 := by omega
-    subst hrem; by_cases h10 : idx ≥ 10
-    · simp only [h10, ↓reduceDIte, ↓reduceIte]
-      by_cases hlim : cur > 1125899906842623 <;> simp only [hlim, ↓reduceDIte, ↓reduceIte]
-    · simp only [h10, show (0 : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
-  | succ k ih =>
-    rw [ssh_checked_scan_kexinit_lists_typed, evalScanKexinitLists]
-    by_cases h10 : idx ≥ 10
-    · simp only [h10, ↓reduceDIte, ↓reduceIte]
-      by_cases hlim : cur > 1125899906842623 <;> simp only [hlim, ↓reduceDIte, ↓reduceIte]
-    · simp only [h10, show ¬ (rem ≤ 0) by omega, evalValidateNamelistAt_eq, ↓reduceDIte, ↓reduceIte]
-      by_cases hneg : evalValidateNamelistAt buf cur end_v idx flags kf nm < 0
-      · simp only [hneg, ↓reduceDIte, ↓reduceIte]
-      · simp only [hneg, ↓reduceDIte, ↓reduceIte]
-        exact ih _ (idx + 1) _ _ (rem - 1) (by omega) (by omega)
+private theorem all_ascii_loop_true :
+    ∀ (k : Nat) (buf : List Int) (i end_v min_b : Int) (forbid_dash : Bool)
+      (h : i + (k : Int) = end_v)
+      (hch : ∀ j : Nat, j < k →
+        let b := ssh_checked_get_u8_typed buf (i + (j : Int))
+        min_b ≤ b ∧ b ≤ 126 ∧ (forbid_dash = false ∨ b ≠ 45)),
+      ssh_checked_all_ascii_loop_typed buf i end_v min_b forbid_dash (k : Int) (by omega) = true
+  | 0, buf, i, end_v, min_b, fd, h, _ => by
+    rw [ssh_checked_all_ascii_loop_typed]
+    simp only [show i ≥ end_v by omega, ↓reduceDIte]
+  | k + 1, buf, i, end_v, min_b, fd, h, hch => by
+    rw [ssh_checked_all_ascii_loop_typed]
+    have ⟨hlo, hhi, hfd⟩ := hch 0 (by omega)
+    simp only [show ((0 : Nat) : Int) = 0 from rfl, Int.add_zero] at hlo hhi hfd
+    have hcond : (((decide (ssh_checked_get_u8_typed buf i ≥ min_b)) &&
+                   (decide (ssh_checked_get_u8_typed buf i ≤ 126))) &&
+                  ((!fd) || (!(decide (ssh_checked_get_u8_typed buf i = 45))))) = true := by
+      simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+                 decide_eq_false_iff_not]
+      refine ⟨⟨by omega, by omega⟩, ?_⟩
+      rcases hfd with rfl | hne
+      · exact Or.inl rfl
+      · exact Or.inr hne
+    simp only [show ¬ (i ≥ end_v) by omega, show ¬ (((k + 1 : Nat) : Int) ≤ 0) by omega,
+               hcond, ↓reduceDIte]
+    have hstep : ((k + 1 : Nat) : Int) - 1 = (k : Int) := by omega
+    rw [show ssh_checked_all_ascii_loop_typed buf (i + 1) end_v min_b fd (((k + 1 : Nat) : Int) - 1) (by omega) =
+        ssh_checked_all_ascii_loop_typed buf (i + 1) end_v min_b fd (k : Int) (by omega) by congr 1]
+    exact all_ascii_loop_true k buf (i + 1) end_v min_b fd (by omega) (fun j hj => by
+      have := hch (j + 1) (by omega)
+      rwa [show i + ((j + 1 : Nat) : Int) = i + 1 + (j : Int) by omega] at this)
 
 private def bytesOf (s : String) : List Int :=
   s.toList.map (fun c => (c.toNat : Int))
@@ -1478,25 +1438,31 @@ private def nistP256GeneratorG : List Int :=
 private def kexinitPacket (encC2S : String) : List Int :=
   let cookie : List Int := List.replicate 16 1
   let lists : List Int :=
-    wireStrAscii "kex-strict-c-v00@openssh.com,curve25519-sha256" ++
-    wireStrAscii "ssh-ed25519" ++
+    wireStrAscii "kex-strict-c-v00@openssh.com,a" ++
+    wireStrAscii "b" ++
     wireStrAscii encC2S ++
-    wireStrAscii "chacha20-poly1305@openssh.com" ++
-    wireStrAscii "hmac-sha2-256" ++
-    wireStrAscii "hmac-sha2-256" ++
+    wireStrAscii "c" ++
+    wireStrAscii "d" ++
+    wireStrAscii "e" ++
     wireStrAscii "none" ++
     wireStrAscii "none" ++
     wireStrAscii "" ++
     wireStrAscii ""
   [20] ++ cookie ++ lists ++ [0, 0, 0, 0, 0]
 
-set_option maxRecDepth 4096 in
-/-- Concrete witness: valid RFC 4253 s4.2 banner (including `'-'` in comments) accepted;
-    NUL smuggling (`-5`), bare LF (`-5`), `'-'` in `softwareversion` (`-5`), empty comments
-    after SP (`-5`), truncated non-empty sw without CRLF (`-2`), and over-255-byte banner
-    (`-3`) rejected with exact error codes. -/
+set_option maxRecDepth 8192 in
+/-- Concrete witness: valid RFC 4253 s4.2 banners (including `'-'` in comments, 1-char
+    `softwareversion`, and `'!'` / `'~'` boundary chars) accepted; trailing CR split at EOF
+    `< 255` returns `-2`; CR+non-LF, 255-byte non-terminated CR, NUL smuggling, bare LF,
+    `'-'` in `softwareversion`, and empty comments after SP rejected with `-5`; truncated sw
+    without CRLF returns `-2`; over-255-byte banner rejected with `-3`. -/
 theorem witness_banner_valid_and_smuggling_rejected :
     let valid := bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n"
+    let min1 := bytesOf "SSH-2.0-!\r\n"
+    let edgeSw := bytesOf "SSH-2.0-!~\r\n"
+    let splitCr := bytesOf "SSH-2.0-a\r"
+    let crNonLf := bytesOf "SSH-2.0-a\rX"
+    let cr255 := bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13]
     let nulSmuggle := bytesOf "SSH-2.0-X" ++ [0, 13, 10]
     let bareLf := bytesOf "SSH-2.0-X\n"
     let dashSw := bytesOf "SSH-2.0-OpenSSH-9.9\r\n"
@@ -1505,6 +1471,11 @@ theorem witness_banner_valid_and_smuggling_rejected :
     let over255 := bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10]
     ssh_checked_ssh_validate_banner_typed valid 0 30 0 = 30 ∧
     ssh_checked_ssh_banner_valid_p_typed valid 0 30 0 = true ∧
+    ssh_checked_ssh_validate_banner_typed min1 0 11 0 = 11 ∧
+    ssh_checked_ssh_validate_banner_typed edgeSw 0 12 0 = 12 ∧
+    ssh_checked_ssh_validate_banner_typed splitCr 0 10 0 = -2 ∧
+    ssh_checked_ssh_validate_banner_typed crNonLf 0 11 0 = -5 ∧
+    ssh_checked_ssh_validate_banner_typed cr255 0 255 0 = -5 ∧
     ssh_checked_ssh_validate_banner_typed nulSmuggle 0 12 0 = -5 ∧
     ssh_checked_ssh_validate_banner_typed bareLf 0 10 0 = -5 ∧
     ssh_checked_ssh_validate_banner_typed dashSw 0 21 0 = -5 ∧
@@ -1512,40 +1483,378 @@ theorem witness_banner_valid_and_smuggling_rejected :
     ssh_checked_ssh_validate_banner_typed truncSw 0 19 0 = -2 ∧
     ssh_checked_ssh_validate_banner_typed over255 0 256 0 = -3 := by
   dsimp only
-  simp only [ssh_checked_ssh_banner_valid_p_typed, ssh_checked_ssh_validate_banner_typed,
-             ssh_checked_ssh_validate_banner_into_typed, evalScanBanner_eq]
-  decide
+  have hvalid : ssh_checked_ssh_validate_banner_typed (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n") 0 30 0 = 30 := by
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    simp only [show ssh_checked_check_bounds_typed (aU8VecLenTyped (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n")) 0 30 = true by decide,
+               show ssh_checked_ssh_flags_valid_p_typed 0 = true by decide,
+               show ssh_checked_check_banner_prefix_typed (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n") 0 30 = 0 by decide,
+               show aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 by decide,
+               Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = 30) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((30 - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw 11 (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n") (0 + 8) 0 30 0 (30 - 0) (by omega)
+        (by omega) (by omega) (by omega)
+        (fun j hj => of_decide_eq_true (forall_lt_of_range_all (p := fun j => decide (ssh_checked_banner_step_typed (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n") (0 + 8 + (j : Int)) 0 30 0 (0 + (j : Int)) = 0)) (by decide) j hj))]
+    rw [ssh_checked_scan_banner_loop_typed]
+    simp only [show ¬ ((0 + 8 + (11 : Nat) - 0 : Int) ≥ 255) by omega,
+               show ¬ ((0 + 8 + (11 : Nat) : Int) ≥ 30) by omega,
+               show ¬ ((30 - 0 - (11 : Nat) : Int) ≤ 0) by omega,
+               show ssh_checked_banner_step_typed (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n") (0 + 8 + (11 : Nat)) 0 30 0 (0 + (11 : Nat)) = 1 by decide,
+               show ¬ ((1 : Int) = 0) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_comment 8 (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n") (0 + 8 + (11 : Nat) + 1) 0 30 1 (0 + (11 : Nat))
+        (30 - 0 - (11 : Nat) - 1) (by omega) (by omega) (by omega) (by omega) (Or.inl rfl)
+        (fun j hj => of_decide_eq_true (forall_lt_of_range_all (p := fun j => decide (ssh_checked_banner_step_typed (bytesOf "SSH-2.0-OpenSSH_9.9 Ubuntu-3\r\n") (0 + 8 + (11 : Nat) + 1 + (j : Int)) 0 30 (if j = 0 then 1 else 2) (0 + (11 : Nat)) = 2)) (by decide) j hj))]
+    rw [ssh_checked_scan_banner_loop_typed]
+    decide
+  have hcr255 : ssh_checked_ssh_validate_banner_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13]) 0 255 0 = -5 := by
+    have hstep246 : ∀ j : Nat, j < 246 →
+        ssh_checked_banner_step_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13]) (0 + 8 + (j : Int)) 0 255 0 (0 + (j : Int)) = 0 := by
+      intro j hj
+      have hg : ssh_checked_get_u8_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13]) (0 + 8 + (j : Int)) = 97 := by
+        unfold ssh_checked_get_u8_typed aU8VecLenTyped aU8VecRefTyped aU8Wrap
+        have hblen : (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13]).length = 255 := by decide
+        have h8 : (bytesOf "SSH-2.0-").length = 8 := by decide
+        have hidx : (0 + 8 + (j : Int)).toNat = 8 + j := by omega
+        have hcond : ((decide (0 + 8 + (j : Int) ≥ 0)) && (decide (0 + 8 + (j : Int) < Int.ofNat 255))) = true := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq, Int.ofNat_eq_natCast]; omega
+        simp only [hblen, hcond, show ¬ (0 + 8 + (j : Int) < 0) by omega, hidx, ↓reduceDIte, ↓reduceIte]
+        have hget : (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13])[8 + j]? = some 97 := by
+          rw [List.append_assoc, List.getElem?_append_right (by omega), h8,
+              show 8 + j - 8 = j by omega, List.getElem?_append_left (by simp; omega),
+              List.getElem?_replicate, ite_eq_left hj]
+        rw [hget]; decide
+      unfold ssh_checked_banner_step_typed
+      rw [hg]
+      simp only [show ¬ ((97 : Int) = 13) by omega, show ¬ ((97 : Int) = 10) by omega,
+                 show ¬ ((0 : Int) > 0) by omega, show ¬ ((97 : Int) = 32) by omega,
+                 show ssh_checked_sw_char_p_typed 97 = true by decide, ↓reduceDIte]
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13])) 0 255 = true := by decide
+    have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+    have hp : ssh_checked_check_banner_prefix_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13]) 0 255 = 0 := by decide
+    have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := ssh_meta_new_hygiene.1
+    simp only [hb, hf, hp, hm, Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = 255) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((255 - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw 246 (bytesOf "SSH-2.0-" ++ List.replicate 246 97 ++ [13]) (0 + 8) 0 255 0 (255 - 0) (by omega)
+        (by omega) (by omega) (by omega) hstep246]
+    rw [ssh_checked_scan_banner_loop_typed]
+    decide
+  have hover255 : ssh_checked_ssh_validate_banner_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10]) 0 256 0 = -3 := by
+    have hstep246 : ∀ j : Nat, j < 246 →
+        ssh_checked_banner_step_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10]) (0 + 8 + (j : Int)) 0 256 0 (0 + (j : Int)) = 0 := by
+      intro j hj
+      have hg : ssh_checked_get_u8_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10]) (0 + 8 + (j : Int)) = 65 := by
+        unfold ssh_checked_get_u8_typed aU8VecLenTyped aU8VecRefTyped aU8Wrap
+        have hblen : (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10]).length = 256 := by decide
+        have h8 : (bytesOf "SSH-2.0-").length = 8 := by decide
+        have hidx : (0 + 8 + (j : Int)).toNat = 8 + j := by omega
+        have hcond : ((decide (0 + 8 + (j : Int) ≥ 0)) && (decide (0 + 8 + (j : Int) < Int.ofNat 256))) = true := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq, Int.ofNat_eq_natCast]; omega
+        simp only [hblen, hcond, show ¬ (0 + 8 + (j : Int) < 0) by omega, hidx, ↓reduceDIte, ↓reduceIte]
+        have hget : (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10])[8 + j]? = some 65 := by
+          rw [List.append_assoc, List.getElem?_append_right (by omega), h8,
+              show 8 + j - 8 = j by omega, List.getElem?_append_left (by simp; omega),
+              List.getElem?_replicate, ite_eq_left hj]
+        rw [hget]; decide
+      unfold ssh_checked_banner_step_typed
+      rw [hg]
+      simp only [show ¬ ((65 : Int) = 13) by omega, show ¬ ((65 : Int) = 10) by omega,
+                 show ¬ ((0 : Int) > 0) by omega, show ¬ ((65 : Int) = 32) by omega,
+                 show ssh_checked_sw_char_p_typed 65 = true by decide, ↓reduceDIte]
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10])) 0 256 = true := by decide
+    have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+    have hp : ssh_checked_check_banner_prefix_typed (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10]) 0 256 = 0 := by decide
+    have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := ssh_meta_new_hygiene.1
+    simp only [hb, hf, hp, hm, Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = 256) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((256 - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw 246 (bytesOf "SSH-2.0-" ++ List.replicate 246 65 ++ [13, 10]) (0 + 8) 0 256 0 (256 - 0) (by omega)
+        (by omega) (by omega) (by omega) hstep246]
+    rw [ssh_checked_scan_banner_loop_typed]
+    decide
+  have hdash : ssh_checked_ssh_validate_banner_typed (bytesOf "SSH-2.0-OpenSSH-9.9\r\n") 0 21 0 = -5 := by
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (bytesOf "SSH-2.0-OpenSSH-9.9\r\n")) 0 21 = true := by decide
+    have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+    have hp : ssh_checked_check_banner_prefix_typed (bytesOf "SSH-2.0-OpenSSH-9.9\r\n") 0 21 = 0 := by decide
+    have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := by decide
+    simp only [hb, hf, hp, hm, Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = 21) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((21 - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw 7 (bytesOf "SSH-2.0-OpenSSH-9.9\r\n") (0 + 8) 0 21 0 (21 - 0) (by omega)
+        (by omega) (by omega) (by omega) (by decide)]
+    rw [ssh_checked_scan_banner_loop_typed]
+    decide
+  have hempty : ssh_checked_ssh_validate_banner_typed (bytesOf "SSH-2.0-OpenSSH_9.9 \r\n") 0 22 0 = -5 := by
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (bytesOf "SSH-2.0-OpenSSH_9.9 \r\n")) 0 22 = true := by decide
+    have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+    have hp : ssh_checked_check_banner_prefix_typed (bytesOf "SSH-2.0-OpenSSH_9.9 \r\n") 0 22 = 0 := by decide
+    have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := by decide
+    simp only [hb, hf, hp, hm, Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = 22) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((22 - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw 11 (bytesOf "SSH-2.0-OpenSSH_9.9 \r\n") (0 + 8) 0 22 0 (22 - 0) (by omega)
+        (by omega) (by omega) (by omega) (by decide)]
+    rw [ssh_checked_scan_banner_loop_typed]
+    simp only [show ¬ ((0 + 8 + (11 : Nat) - 0 : Int) ≥ 255) by omega,
+               show ¬ ((0 + 8 + (11 : Nat) : Int) ≥ 22) by omega,
+               show ¬ ((22 - 0 - (11 : Nat) : Int) ≤ 0) by omega,
+               show ssh_checked_banner_step_typed (bytesOf "SSH-2.0-OpenSSH_9.9 \r\n") (0 + 8 + (11 : Nat)) 0 22 0 (0 + (11 : Nat)) = 1 by decide,
+               show ¬ ((1 : Int) = 0) by omega, ↓reduceDIte]
+    rw [ssh_checked_scan_banner_loop_typed]
+    decide
+  have htrunc : ssh_checked_ssh_validate_banner_typed (bytesOf "SSH-2.0-OpenSSH_9.9") 0 19 0 = -2 := by
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (bytesOf "SSH-2.0-OpenSSH_9.9")) 0 19 = true := by decide
+    have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+    have hp : ssh_checked_check_banner_prefix_typed (bytesOf "SSH-2.0-OpenSSH_9.9") 0 19 = 0 := by decide
+    have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := by decide
+    simp only [hb, hf, hp, hm, Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = 19) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((19 - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw 11 (bytesOf "SSH-2.0-OpenSSH_9.9") (0 + 8) 0 19 0 (19 - 0) (by omega)
+        (by omega) (by omega) (by omega) (by decide)]
+    rw [ssh_checked_scan_banner_loop_typed]
+    decide
+  have hshort : ∀ (b : List Int) (n : Int) (k : Nat) (nxt exp : Int),
+      ssh_checked_check_bounds_typed (aU8VecLenTyped b) 0 n = true →
+      n ≠ 0 → n ≤ 256 →
+      ssh_checked_check_banner_prefix_typed b 0 n = 0 →
+      (k : Int) < n → 8 + (k : Int) < 255 → 8 + (k : Int) < n →
+      (List.range k).all (fun j => decide (ssh_checked_banner_step_typed b (0 + 8 + (j : Int)) 0 n 0 (0 + (j : Int)) = 0)) = true →
+      ssh_checked_banner_step_typed b (0 + 8 + (k : Int)) 0 n 0 (0 + (k : Int)) = nxt →
+      nxt ≠ 0 → nxt ≠ 1 → nxt ≠ 2 →
+      (nxt < 0 ∧ exp = nxt ∨ (nxt = n ∧ exp = n)) →
+      ssh_checked_ssh_validate_banner_typed b 0 n 0 = exp := by
+    intro b n k nxt exp hb hne h256 hp hkn hk255 hke hsw hnxt hs0 hs1 hs2 hexp
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+    have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := by decide
+    simp only [hb, hf, hp, hm, Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = n) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((n - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw k b (0 + 8) 0 n 0 (n - 0) (by omega)
+        (by omega) (by omega) (by omega) (fun j hj => of_decide_eq_true (forall_lt_of_range_all hsw j hj))]
+    rw [ssh_checked_scan_banner_loop_typed]
+    simp only [show ¬ ((0 + 8 + (k : Int) - 0 : Int) ≥ 255) by omega,
+               show ¬ ((0 + 8 + (k : Int) : Int) ≥ n) by omega,
+               show ¬ ((n - 0 - (k : Int) : Int) ≤ 0) by omega,
+               hnxt, hs0, hs1, hs2, ↓reduceDIte]
+    rcases hexp with ⟨hneg, hexp⟩ | ⟨hnxtn, hexp⟩
+    · rw [hexp]
+      simp only [hneg, ↓reduceDIte]
+      exact meta_fail_rc_new nxt hneg
+    · rw [hnxtn, hexp]
+      simp only [show ¬ (n < 0) by omega, show ¬ (n < n) by omega, decide_false,
+                 Bool.and_false, Bool.false_eq_true, ↓reduceDIte]
+      unfold ssh_checked_ssh_meta_rc_typed
+      have hwlen : aI64VecLenTyped (ssh_checked_meta_write_typed ssh_checked_ssh_meta_new_typed
+          (n - 0) 0 0 0 (0 + 8) (n - 0 - 10) 0 0 0 0 0 n) = 12 := by
+        rw [meta_write_len, ssh_meta_new_hygiene.1]
+      simp only [hwlen, show ¬ ((12 : Int) < 12) by omega, ↓reduceDIte]
+      rw [get_i64_eq _ 0 (by omega) (by omega)]
+      unfold ssh_checked_meta_write_typed ssh_checked_meta_write_hi_typed ssh_checked_meta_write_lo_typed
+      have hlo : aI64VecLenTyped (ssh_checked_put_i64_typed (ssh_checked_put_i64_typed
+          (ssh_checked_put_i64_typed (ssh_checked_put_i64_typed (ssh_checked_put_i64_typed
+          (ssh_checked_put_i64_typed ssh_checked_ssh_meta_new_typed 0 (n - 0)) 1 0) 2 0) 3 0)
+          4 (0 + 8)) 5 (n - 0 - 10)) = 12 := by
+        repeat rw [put_i64_len]; exact ssh_meta_new_hygiene.1
+      simp only [hm, show ¬ ((12 : Int) < 12) by omega, hlo, ↓reduceDIte]
+      repeat first
+        | (rw [put_i64_ref_same _ _ _ (by omega) (by (repeat rw [put_i64_len]); rw [ssh_meta_new_hygiene.1]; omega)]; omega)
+        | rw [put_i64_ref_ne _ _ _ _ (by omega) (by omega)]
+  refine ⟨hvalid, ?_, ?_, ?_, ?_, ?_, hcr255, ?_, ?_, hdash, hempty, htrunc, hover255⟩
+  · unfold ssh_checked_ssh_banner_valid_p_typed; rw [hvalid]; decide
+  · exact hshort _ 11 1 11 11 (by decide) (by omega) (by omega) (by decide) (by omega) (by omega) (by omega)
+      (by decide) (by decide) (by omega) (by omega) (by omega) (Or.inr ⟨rfl, rfl⟩)
+  · exact hshort _ 12 2 12 12 (by decide) (by omega) (by omega) (by decide) (by omega) (by omega) (by omega)
+      (by decide) (by decide) (by omega) (by omega) (by omega) (Or.inr ⟨rfl, rfl⟩)
+  · exact hshort _ 10 1 (-2) (-2) (by decide) (by omega) (by omega) (by decide) (by omega) (by omega) (by omega)
+      (by decide) (by decide) (by omega) (by omega) (by omega) (Or.inl ⟨by omega, rfl⟩)
+  · exact hshort _ 11 1 (-5) (-5) (by decide) (by omega) (by omega) (by decide) (by omega) (by omega) (by omega)
+      (by decide) (by decide) (by omega) (by omega) (by omega) (Or.inl ⟨by omega, rfl⟩)
+  · exact hshort _ 12 1 (-5) (-5) (by decide) (by omega) (by omega) (by decide) (by omega) (by omega) (by omega)
+      (by decide) (by decide) (by omega) (by omega) (by omega) (Or.inl ⟨by omega, rfl⟩)
+  · exact hshort _ 10 1 (-5) (-5) (by decide) (by omega) (by omega) (by decide) (by omega) (by omega) (by omega)
+      (by decide) (by decide) (by omega) (by omega) (by omega) (Or.inl ⟨by omega, rfl⟩)
 
-/-- Concrete witness: valid RFC 4253 s6 binary packet (`NEWKEYS=21`) accepted under
-    `FLAG-STRICT-KEX`, Terrapin `SSH_MSG_IGNORE(2)` and `SSH_MSG_DEBUG(4)` rejected (`-7`),
-    and RFC 5647 `FLAG-ETM-AEAD` (`pkt_len=32, pad=10, mt=94, mac=16`) rejected (`-6`)
-    with `flags=0` and accepted (`52`) with `flags=16`. -/
+set_option maxRecDepth 4096 in
+/-- Concrete witness: valid RFC 4253 s6 binary packet (`NEWKEYS=21`) and boundary
+    `padding_length = 255` accepted under `FLAG-STRICT-KEX`, Terrapin `SSH_MSG_IGNORE(2)`
+    and `SSH_MSG_DEBUG(4)` rejected (`-7`), and RFC 5647 `FLAG-ETM-AEAD`
+    (`pkt_len=32, pad=10, mt=94, mac=16`) rejected (`-6`) with `flags=0` and accepted (`52`)
+    with `flags=16`. -/
 theorem witness_packet_valid_and_terrapin_strict_kex :
     let mkPkt (mt : Int) : List Int := [0, 0, 0, 12, 6, mt, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0]
     let etmPkt : List Int := [0, 0, 0, 32, 10, 94] ++ List.replicate 46 0
+    let pad255Pkt : List Int := [0, 0, 1, 4, 255, 21, 1, 2, 3] ++ List.replicate 255 0
     ssh_checked_ssh_validate_packet_typed (mkPkt 21) 0 16 8 0 32768 1 = 16 ∧
     ssh_checked_ssh_packet_valid_p_typed (mkPkt 21) 0 16 8 0 32768 1 = true ∧
+    ssh_checked_ssh_validate_packet_typed pad255Pkt 0 264 8 0 32768 1 = 264 ∧
     ssh_checked_ssh_validate_packet_typed (mkPkt 2) 0 16 8 0 32768 1 = -7 ∧
     ssh_checked_ssh_validate_packet_typed (mkPkt 4) 0 16 8 0 32768 1 = -7 ∧
     ssh_checked_ssh_validate_packet_typed etmPkt 0 52 16 16 32768 0 = -6 ∧
     ssh_checked_ssh_validate_packet_typed etmPkt 0 52 16 16 32768 16 = 52 := by
   decide
 
-set_option maxRecDepth 4096 in
+private theorem kexinit_step_list (buf : List Int) (cur end_v idx flags kf nm rem : Int)
+    (hrem : rem ≥ 0) (h10 : idx < 10) (hpos : rem > 0) (pk nxt idx' kf' nm' rem' : Int)
+    (hval : ssh_checked_validate_namelist_at_typed buf cur end_v idx flags kf nm = pk)
+    (hpk_eq : pk = nxt * 1024 + (kf' + nm' * 64))
+    (hnxt0 : 0 ≤ nxt) (hkf0 : 0 ≤ kf' ∧ kf' < 64) (hnm0 : 0 ≤ nm' ∧ nm' < 16)
+    (hidx' : idx + 1 = idx') (hrem' : rem - 1 = rem') :
+    ssh_checked_scan_kexinit_lists_typed buf cur end_v idx flags kf nm rem hrem =
+      ssh_checked_scan_kexinit_lists_typed buf nxt end_v idx' flags kf' nm' rem' (by omega) := by
+  rw [ssh_checked_scan_kexinit_lists_typed]
+  subst hpk_eq
+  have hd : Int.fdiv (nxt * 1024 + (kf' + nm' * 64)) 1024 = nxt := by rw [Int.fdiv_eq_ediv]; omega
+  have hm : Int.fmod (nxt * 1024 + (kf' + nm' * 64)) 1024 = kf' + nm' * 64 := by rw [Int.fmod_eq_emod]; omega
+  have hkf : Int.fmod (kf' + nm' * 64) 64 = kf' := by rw [Int.fmod_eq_emod]; omega
+  have hnm : Int.fdiv (kf' + nm' * 64) 64 = nm' := by rw [Int.fdiv_eq_ediv]; omega
+  simp only [show ¬ (idx ≥ 10) by omega, show ¬ (rem ≤ 0) by omega, hval,
+             show ¬ (nxt * 1024 + (kf' + nm' * 64) < 0) by omega, hd, hm, hkf, hnm, ↓reduceDIte]
+  subst hidx'; subst hrem'; rfl
+
+private theorem validate_nl_single_tok (buf : List Int) (cur end_v idx flags kf nm n : Int)
+    (hav : 4 ≤ end_v - cur)
+    (hrd : ssh_checked_read_u32_be_typed buf cur = n)
+    (hn1 : 1 ≤ n) (hn64 : n ≤ 64) (hle : n ≤ end_v - cur - 4)
+    (hch : (List.range n.toNat).all (fun j =>
+      !decide (ssh_checked_get_u8_typed buf (cur + 4 + (j : Int)) = 44) &&
+      ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed buf (cur + 4 + (j : Int)))) = true) :
+    ssh_checked_validate_namelist_at_typed buf cur end_v idx flags kf nm =
+      let st := ssh_checked_finish_namelist_tok_typed buf (cur + 4) n idx kf nm
+      let nxt := cur + 4 + n
+      if st < 0 then st
+      else
+        let nnm := Int.fdiv st 64
+        let nb := ssh_checked_none_bit_for_list_typed idx
+        if nb > 0 ∧ ssh_checked_bit_set_p_typed nnm nb = true ∧
+           ssh_checked_bit_set_p_typed flags 2 = false then -10
+        else if nxt > 1125899906842623 then -1
+        else nxt * 1024 + st := by
+  unfold ssh_checked_validate_namelist_at_typed
+  simp only [show ¬ (end_v - cur < 4) by omega, hrd,
+             show ((decide (n < 0)) || (decide (n > end_v - cur - 4))) = false by
+               simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
+             show ¬ (n = 0) by omega, Bool.false_eq_true, ↓reduceDIte]
+  rw [scan_namelist_loop_single_tok buf (cur + 4) n idx kf nm (by omega) hn64 (fun j hj => by
+    have h := forall_lt_of_range_all hch j hj
+    simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h
+    exact h)]
+  split <;> try rfl
+  by_cases hnb : ssh_checked_none_bit_for_list_typed idx > 0
+  · by_cases hset : ssh_checked_bit_set_p_typed
+        (Int.fdiv (ssh_checked_finish_namelist_tok_typed buf (cur + 4) n idx kf nm) 64)
+        (ssh_checked_none_bit_for_list_typed idx) = true
+    · by_cases hf2 : ssh_checked_bit_set_p_typed flags 2 = false
+      · simp only [hnb, hset, hf2, Bool.not_false, ↓reduceDIte, ↓reduceIte, and_self]
+      · have hf2t : ssh_checked_bit_set_p_typed flags 2 = true := by
+          cases h : ssh_checked_bit_set_p_typed flags 2 <;> simp_all
+        simp only [hnb, hset, hf2, hf2t, Bool.not_true, Bool.false_eq_true, Bool.true_eq_false,
+                   and_false, ↓reduceDIte, ↓reduceIte]
+        by_cases hlim : cur + 4 + n > 1125899906842623 <;> simp only [hlim, ↓reduceDIte, ↓reduceIte]
+    · have hsetf : ssh_checked_bit_set_p_typed
+        (Int.fdiv (ssh_checked_finish_namelist_tok_typed buf (cur + 4) n idx kf nm) 64)
+        (ssh_checked_none_bit_for_list_typed idx) = false := Bool.eq_false_iff.mpr hset
+      simp only [hnb, hset, hsetf, Bool.false_eq_true, false_and, and_false, ↓reduceDIte, ↓reduceIte]
+      by_cases hlim : cur + 4 + n > 1125899906842623 <;> simp only [hlim, ↓reduceDIte, ↓reduceIte]
+  · simp only [hnb, Bool.false_eq_true, false_and, ↓reduceDIte, ↓reduceIte]
+    by_cases hlim : cur + 4 + n > 1125899906842623 <;> simp only [hlim, ↓reduceDIte, ↓reduceIte]
+
+set_option maxRecDepth 8192 in
 /-- Concrete witness: valid 10-list OpenSSH `SSH_MSG_KEXINIT` with
     `kex-strict-c-v00@openssh.com` is accepted and sets `kex-flags` bit 1 in `meta[7]`. -/
 theorem witness_kexinit_valid_openssh_strict_kex :
-    let pkt := kexinitPacket "chacha20-poly1305@openssh.com"
+    let pkt := kexinitPacket "aes256-gcm@openssh.com"
     let n : Int := (pkt.length : Int)
     let m := ssh_checked_ssh_validate_kexinit_into_typed pkt 0 n 0 ssh_checked_ssh_meta_new_typed
     ssh_checked_ssh_meta_rc_typed m = n ∧
     ssh_checked_get_i64_typed m 1 = 20 ∧
     ssh_checked_get_i64_typed m 7 = 1 := by
   dsimp only
-  simp only [ssh_checked_ssh_validate_kexinit_into_typed, evalScanKexinitLists_eq]
+  let pkt := kexinitPacket "aes256-gcm@openssh.com"
+  have hlen : (pkt.length : Int) = 126 := by decide
+  have h0 : ssh_checked_validate_namelist_at_typed pkt 17 126 0 0 0 0 = 51 * 1024 + 1 := by
+    unfold ssh_checked_validate_namelist_at_typed
+    simp only [show ¬ ((126 - 17 : Int) < 4) by omega,
+               show ssh_checked_read_u32_be_typed pkt 17 = 30 by decide,
+               show ((decide ((30 : Int) < 0)) || (decide ((30 : Int) > 126 - 17 - 4))) = false by decide,
+               show ¬ ((30 : Int) = 0) by omega, Bool.false_eq_true, ↓reduceDIte]
+    have hscan : ssh_checked_scan_namelist_loop_typed pkt (17 + 4) (17 + 4 + 30) (17 + 4) 0 0 0 0 30 (by omega) = 1 := by
+      rw [scan_namelist_loop_skip_chars 28 pkt (17 + 4) (17 + 4 + 30) (17 + 4) 0 0 0 0 30 (by omega)
+          (by omega) (by omega) (by omega) (fun j hj => by
+            have h := forall_lt_of_range_all (p := fun j =>
+              !decide (ssh_checked_get_u8_typed pkt (17 + 4 + (j : Int)) = 44) &&
+              ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed pkt (17 + 4 + (j : Int)))) (by decide) j hj
+            simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h; exact h)]
+      rw [ssh_checked_scan_namelist_loop_typed]
+      simp only [show ¬ ((17 + 4 + (28 : Nat) : Int) ≥ 17 + 4 + 30) by omega,
+                 show ¬ ((30 - (28 : Nat) : Int) ≤ 0) by omega,
+                 show ssh_checked_get_u8_typed pkt (17 + 4 + (28 : Nat)) = 44 by decide,
+                 show ssh_checked_finish_namelist_tok_typed pkt (17 + 4) (0 + (28 : Nat)) 0 0 0 = 1 by decide,
+                 show ¬ ((1 : Int) < 0) by omega, ↓reduceDIte]
+      rw [scan_namelist_loop_skip_chars 1 pkt (17 + 4 + (28 : Nat) + 1) (17 + 4 + 30)
+          (17 + 4 + (28 : Nat) + 1) 0 0 (Int.fmod 1 64) (Int.fdiv 1 64) (30 - (28 : Nat) - 1) (by omega)
+          (by omega) (by omega) (by omega) (fun j hj => by
+            have h := forall_lt_of_range_all (p := fun j =>
+              !decide (ssh_checked_get_u8_typed pkt (17 + 4 + (28 : Nat) + 1 + (j : Int)) = 44) &&
+              ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed pkt (17 + 4 + (28 : Nat) + 1 + (j : Int)))) (by decide) j hj
+            simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h; exact h)]
+      rw [ssh_checked_scan_namelist_loop_typed]
+      decide
+    rw [hscan]; decide
+  have h1 : ssh_checked_validate_namelist_at_typed pkt 51 126 1 0 1 0 = 56 * 1024 + 1 := by
+    rw [validate_nl_single_tok pkt 51 126 1 0 1 0 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h2 : ssh_checked_validate_namelist_at_typed pkt 56 126 2 0 1 0 = 82 * 1024 + 1 := by
+    rw [validate_nl_single_tok pkt 56 126 2 0 1 0 22 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h3 : ssh_checked_validate_namelist_at_typed pkt 82 126 3 0 1 0 = 87 * 1024 + 1 := by
+    rw [validate_nl_single_tok pkt 82 126 3 0 1 0 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h4 : ssh_checked_validate_namelist_at_typed pkt 87 126 4 0 1 0 = 92 * 1024 + 1 := by
+    rw [validate_nl_single_tok pkt 87 126 4 0 1 0 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h5 : ssh_checked_validate_namelist_at_typed pkt 92 126 5 0 1 0 = 97 * 1024 + 1 := by
+    rw [validate_nl_single_tok pkt 92 126 5 0 1 0 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h6 : ssh_checked_validate_namelist_at_typed pkt 97 126 6 0 1 0 = 105 * 1024 + 1 := by
+    rw [validate_nl_single_tok pkt 97 126 6 0 1 0 4 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h7 : ssh_checked_validate_namelist_at_typed pkt 105 126 7 0 1 0 = 113 * 1024 + 1 := by
+    rw [validate_nl_single_tok pkt 105 126 7 0 1 0 4 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h8 : ssh_checked_validate_namelist_at_typed pkt 113 126 8 0 1 0 = 117 * 1024 + 1 := by
+    unfold ssh_checked_validate_namelist_at_typed; decide
+  have h9 : ssh_checked_validate_namelist_at_typed pkt 117 126 9 0 1 0 = 121 * 1024 + 1 := by
+    unfold ssh_checked_validate_namelist_at_typed; decide
+  have hlists : ssh_checked_scan_kexinit_lists_typed pkt (0 + 17) 126 0 0 0 0 10 (by omega) = 121 * 1024 + 1 := by
+    rw [show (0 + 17 : Int) = 17 by omega]
+    rw [kexinit_step_list pkt 17 126 0 0 0 0 10 (by omega) (by omega) (by omega) _ 51 1 1 0 9 h0 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 51 126 1 0 1 0 9 (by omega) (by omega) (by omega) _ 56 2 1 0 8 h1 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 56 126 2 0 1 0 8 (by omega) (by omega) (by omega) _ 82 3 1 0 7 h2 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 82 126 3 0 1 0 7 (by omega) (by omega) (by omega) _ 87 4 1 0 6 h3 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 87 126 4 0 1 0 6 (by omega) (by omega) (by omega) _ 92 5 1 0 5 h4 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 92 126 5 0 1 0 5 (by omega) (by omega) (by omega) _ 97 6 1 0 4 h5 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 97 126 6 0 1 0 4 (by omega) (by omega) (by omega) _ 105 7 1 0 3 h6 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 105 126 7 0 1 0 3 (by omega) (by omega) (by omega) _ 113 8 1 0 2 h7 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 113 126 8 0 1 0 2 (by omega) (by omega) (by omega) _ 117 9 1 0 1 h8 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 117 126 9 0 1 0 1 (by omega) (by omega) (by omega) _ 121 10 1 0 0 h9 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [ssh_checked_scan_kexinit_lists_typed]
+    decide
+  have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (kexinitPacket "aes256-gcm@openssh.com")) 0 126 = true := by decide
+  have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+  have hg0 : ssh_checked_get_u8_typed (kexinitPacket "aes256-gcm@openssh.com") 0 = 20 := by decide
+  have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := by decide
+  have hlists' : ssh_checked_scan_kexinit_lists_typed (kexinitPacket "aes256-gcm@openssh.com") (0 + 17) 126 0 0 0 0 10 (by omega) = 121 * 1024 + 1 := hlists
+  change (let n := ((kexinitPacket "aes256-gcm@openssh.com").length : Int);
+          let m := ssh_checked_ssh_validate_kexinit_into_typed (kexinitPacket "aes256-gcm@openssh.com") 0 n 0 ssh_checked_ssh_meta_new_typed;
+          ssh_checked_ssh_meta_rc_typed m = n ∧ ssh_checked_get_i64_typed m 1 = 20 ∧ ssh_checked_get_i64_typed m 7 = 1)
+  rw [show ((kexinitPacket "aes256-gcm@openssh.com").length : Int) = 126 from hlen]
+  unfold ssh_checked_ssh_validate_kexinit_into_typed
+  simp only [hm, show ¬ ((12 : Int) < 12) by omega, hb, hf, Bool.not_true, Bool.false_eq_true,
+             show ¬ ((0 : Int) = 126) by omega, hg0, show ¬ ((126 - 0 : Int) < 17) by omega,
+             ↓reduceDIte, hlists']
   decide
 
-set_option maxRecDepth 4096 in
+set_option maxRecDepth 8192 in
 /-- Concrete witness: `"none"` cipher downgrade in KEXINIT list 2 is rejected with `-10`
     when `FLAG-ALLOW-NONE-ALG` is clear (`flags = 0`) and permitted only when explicitly
     opted in (`flags = 2`). -/
@@ -1555,9 +1864,100 @@ theorem witness_kexinit_none_cipher_downgrade_rejected :
     ssh_checked_ssh_validate_kexinit_typed pkt 0 n 0 = -10 ∧
     ssh_checked_ssh_validate_kexinit_typed pkt 0 n 2 = n := by
   dsimp only
-  simp only [ssh_checked_ssh_validate_kexinit_typed, ssh_checked_ssh_validate_kexinit_into_typed,
-             evalScanKexinitLists_eq]
-  decide
+  let pkt := kexinitPacket "none"
+  have hlen : (pkt.length : Int) = 108 := by decide
+  have h0 : ∀ fl, ssh_checked_validate_namelist_at_typed pkt 17 108 0 fl 0 0 = 51 * 1024 + 1 := by
+    intro fl; unfold ssh_checked_validate_namelist_at_typed
+    simp only [show ¬ ((108 - 17 : Int) < 4) by omega,
+               show ssh_checked_read_u32_be_typed pkt 17 = 30 by decide,
+               show ((decide ((30 : Int) < 0)) || (decide ((30 : Int) > 108 - 17 - 4))) = false by decide,
+               show ¬ ((30 : Int) = 0) by omega, Bool.false_eq_true, ↓reduceDIte]
+    have hscan : ssh_checked_scan_namelist_loop_typed pkt (17 + 4) (17 + 4 + 30) (17 + 4) 0 0 0 0 30 (by omega) = 1 := by
+      rw [scan_namelist_loop_skip_chars 28 pkt (17 + 4) (17 + 4 + 30) (17 + 4) 0 0 0 0 30 (by omega)
+          (by omega) (by omega) (by omega) (fun j hj => by
+            have h := forall_lt_of_range_all (p := fun j =>
+              !decide (ssh_checked_get_u8_typed pkt (17 + 4 + (j : Int)) = 44) &&
+              ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed pkt (17 + 4 + (j : Int)))) (by decide) j hj
+            simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h; exact h)]
+      rw [ssh_checked_scan_namelist_loop_typed]
+      simp only [show ¬ ((17 + 4 + (28 : Nat) : Int) ≥ 17 + 4 + 30) by omega,
+                 show ¬ ((30 - (28 : Nat) : Int) ≤ 0) by omega,
+                 show ssh_checked_get_u8_typed pkt (17 + 4 + (28 : Nat)) = 44 by decide,
+                 show ssh_checked_finish_namelist_tok_typed pkt (17 + 4) (0 + (28 : Nat)) 0 0 0 = 1 by decide,
+                 show ¬ ((1 : Int) < 0) by omega, ↓reduceDIte]
+      rw [scan_namelist_loop_skip_chars 1 pkt (17 + 4 + (28 : Nat) + 1) (17 + 4 + 30)
+          (17 + 4 + (28 : Nat) + 1) 0 0 (Int.fmod 1 64) (Int.fdiv 1 64) (30 - (28 : Nat) - 1) (by omega)
+          (by omega) (by omega) (by omega) (fun j hj => by
+            have h := forall_lt_of_range_all (p := fun j =>
+              !decide (ssh_checked_get_u8_typed pkt (17 + 4 + (28 : Nat) + 1 + (j : Int)) = 44) &&
+              ssh_checked_namelist_char_p_typed (ssh_checked_get_u8_typed pkt (17 + 4 + (28 : Nat) + 1 + (j : Int)))) (by decide) j hj
+            simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h; exact h)]
+      rw [ssh_checked_scan_namelist_loop_typed]
+      decide
+    rw [hscan]; simp [ssh_checked_none_bit_for_list_typed]
+  have h1 : ∀ fl, ssh_checked_validate_namelist_at_typed pkt 51 108 1 fl 1 0 = 56 * 1024 + 1 := by
+    intro fl
+    rw [validate_nl_single_tok pkt 51 108 1 fl 1 0 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]
+    simp [ssh_checked_finish_namelist_tok_typed, ssh_checked_pack_kex_state_typed,
+          ssh_checked_none_bit_for_list_typed]
+  have h2_0 : ssh_checked_validate_namelist_at_typed pkt 56 108 2 0 1 0 = -10 := by
+    rw [validate_nl_single_tok pkt 56 108 2 0 1 0 4 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h2_2 : ssh_checked_validate_namelist_at_typed pkt 56 108 2 2 1 0 = 64 * 1024 + 65 := by
+    rw [validate_nl_single_tok pkt 56 108 2 2 1 0 4 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h3 : ssh_checked_validate_namelist_at_typed pkt 64 108 3 2 1 1 = 69 * 1024 + 65 := by
+    rw [validate_nl_single_tok pkt 64 108 3 2 1 1 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h4 : ssh_checked_validate_namelist_at_typed pkt 69 108 4 2 1 1 = 74 * 1024 + 65 := by
+    rw [validate_nl_single_tok pkt 69 108 4 2 1 1 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h5 : ssh_checked_validate_namelist_at_typed pkt 74 108 5 2 1 1 = 79 * 1024 + 65 := by
+    rw [validate_nl_single_tok pkt 74 108 5 2 1 1 1 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h6 : ssh_checked_validate_namelist_at_typed pkt 79 108 6 2 1 1 = 87 * 1024 + 65 := by
+    rw [validate_nl_single_tok pkt 79 108 6 2 1 1 4 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h7 : ssh_checked_validate_namelist_at_typed pkt 87 108 7 2 1 1 = 95 * 1024 + 65 := by
+    rw [validate_nl_single_tok pkt 87 108 7 2 1 1 4 (by omega) (by decide) (by omega) (by omega) (by omega) (by decide)]; decide
+  have h8 : ssh_checked_validate_namelist_at_typed pkt 95 108 8 2 1 1 = 99 * 1024 + 65 := by
+    unfold ssh_checked_validate_namelist_at_typed; decide
+  have h9 : ssh_checked_validate_namelist_at_typed pkt 99 108 9 2 1 1 = 103 * 1024 + 65 := by
+    unfold ssh_checked_validate_namelist_at_typed; decide
+  have hfail : ssh_checked_scan_kexinit_lists_typed pkt (0 + 17) 108 0 0 0 0 10 (by omega) = -10 := by
+    rw [show (0 + 17 : Int) = 17 by omega]
+    rw [kexinit_step_list pkt 17 108 0 0 0 0 10 (by omega) (by omega) (by omega) _ 51 1 1 0 9 (h0 0) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 51 108 1 0 1 0 9 (by omega) (by omega) (by omega) _ 56 2 1 0 8 (h1 0) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [ssh_checked_scan_kexinit_lists_typed]
+    simp only [show ¬ ((2 : Int) ≥ 10) by omega, show ¬ ((8 : Int) ≤ 0) by omega, h2_0,
+               show (-10 : Int) < 0 by omega, ↓reduceDIte]
+  have hpass : ssh_checked_scan_kexinit_lists_typed pkt (0 + 17) 108 0 2 0 0 10 (by omega) = 103 * 1024 + 65 := by
+    rw [show (0 + 17 : Int) = 17 by omega]
+    rw [kexinit_step_list pkt 17 108 0 2 0 0 10 (by omega) (by omega) (by omega) _ 51 1 1 0 9 (h0 2) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 51 108 1 2 1 0 9 (by omega) (by omega) (by omega) _ 56 2 1 0 8 (h1 2) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 56 108 2 2 1 0 8 (by omega) (by omega) (by omega) _ 64 3 1 1 7 h2_2 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 64 108 3 2 1 1 7 (by omega) (by omega) (by omega) _ 69 4 1 1 6 h3 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 69 108 4 2 1 1 6 (by omega) (by omega) (by omega) _ 74 5 1 1 5 h4 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 74 108 5 2 1 1 5 (by omega) (by omega) (by omega) _ 79 6 1 1 4 h5 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 79 108 6 2 1 1 4 (by omega) (by omega) (by omega) _ 87 7 1 1 3 h6 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 87 108 7 2 1 1 3 (by omega) (by omega) (by omega) _ 95 8 1 1 2 h7 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 95 108 8 2 1 1 2 (by omega) (by omega) (by omega) _ 99 9 1 1 1 h8 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [kexinit_step_list pkt 99 108 9 2 1 1 1 (by omega) (by omega) (by omega) _ 103 10 1 1 0 h9 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [ssh_checked_scan_kexinit_lists_typed]
+    decide
+  have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (kexinitPacket "none")) 0 108 = true := by decide
+  have hf0 : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+  have hf2 : ssh_checked_ssh_flags_valid_p_typed 2 = true := by decide
+  have hg0 : ssh_checked_get_u8_typed (kexinitPacket "none") 0 = 20 := by decide
+  have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := by decide
+  have hfail' : ssh_checked_scan_kexinit_lists_typed (kexinitPacket "none") (0 + 17) 108 0 0 0 0 10 (by omega) = -10 := hfail
+  have hpass' : ssh_checked_scan_kexinit_lists_typed (kexinitPacket "none") (0 + 17) 108 0 2 0 0 10 (by omega) = 103 * 1024 + 65 := hpass
+  rw [show ((kexinitPacket "none").length : Int) = 108 from hlen]
+  constructor
+  · unfold ssh_checked_ssh_validate_kexinit_typed ssh_checked_ssh_validate_kexinit_into_typed
+    simp only [hm, show ¬ ((12 : Int) < 12) by omega, hb, hf0, Bool.not_true, Bool.false_eq_true,
+               show ¬ ((0 : Int) = 108) by omega, hg0, show ¬ ((108 - 0 : Int) < 17) by omega,
+               ↓reduceDIte, hfail']
+    decide
+  · unfold ssh_checked_ssh_validate_kexinit_typed ssh_checked_ssh_validate_kexinit_into_typed
+    simp only [hm, show ¬ ((12 : Int) < 12) by omega, hb, hf2, Bool.not_true, Bool.false_eq_true,
+               show ¬ ((0 : Int) = 108) by omega, hg0, show ¬ ((108 - 0 : Int) < 17) by omega,
+               ↓reduceDIte, hpass']
+    decide
 
 /-- Concrete witness: valid RFC 8709 `ssh-ed25519` 51-byte wire public key and
     83-byte wire signature are accepted. -/
@@ -1570,34 +1970,42 @@ theorem witness_ed25519_pubkey_and_sig_valid :
 
 /-- Concrete witness: valid RFC 5656 `ecdsa-sha2-nistp256` wire public key using the
     real NIST P-256 base generator point `G` (`0x04 || Gx || Gy`, 65 bytes) and wire
-    signature (canonical `(r, s)` mpints) are accepted. -/
+    signature (canonical `(r, s)` mpints) are accepted, and `clen = 0` (empty curve string)
+    returns explicit `-13` (not `0`). -/
 theorem witness_ecdsa_p256_pubkey_and_sig_valid :
     let pk := wireStrAscii "ecdsa-sha2-nistp256" ++
               wireStrAscii "nistp256" ++
               wireStr nistP256GeneratorG
+    let pkEmptyCurve := wireStrAscii "ecdsa-sha2-nistp256" ++
+                        wireStr [] ++
+                        wireStr nistP256GeneratorG
     let rsBlob := wireStr ([1, 2, 3, 4]) ++ wireStr ([5, 6, 7, 8])
     let sig := wireStrAscii "ecdsa-sha2-nistp256" ++ wireStr rsBlob
     nistP256GeneratorG.length = 65 ∧
     ssh_checked_ssh_validate_pubkey_typed pk 0 (pk.length : Int) 0 = (pk.length : Int) ∧
+    ssh_checked_ssh_validate_pubkey_typed pkEmptyCurve 0 (pkEmptyCurve.length : Int) 0 = -13 ∧
     ssh_checked_ssh_validate_sig_typed sig 0 (sig.length : Int) 0 = (sig.length : Int) := by
   decide
 
 set_option maxRecDepth 4096 in
 /-- Concrete witness: RFC 8332 s3 pubkey vs signature split and RSA-2048 floor:
-    standard `"ssh-rsa"` 2048-bit pubkey is ACCEPTED at `flags=0`; weak RSA-1024 `"ssh-rsa"`
-    pubkey and `"rsa-sha2-256"` pubkey header are REJECTED (`-12`); `"rsa-sha2-256"` signature
-    is ACCEPTED at `flags=0`; legacy `"ssh-rsa"` signature is REJECTED (`-12`) at `flags=0`
-    and ACCEPTED at `flags=8` (`FLAG-ALLOW-SHA1-RSA`). -/
+    standard `"ssh-rsa"` 2048-bit pubkey (both `e = 65537` and boundary `e = 3`) is ACCEPTED
+    at `flags=0`; weak RSA-1024 `"ssh-rsa"` pubkey and `"rsa-sha2-256"` pubkey header are
+    REJECTED (`-12`); `"rsa-sha2-256"` signature is ACCEPTED at `flags=0`; legacy `"ssh-rsa"`
+    signature is REJECTED (`-12`) at `flags=0` and ACCEPTED at `flags=8` (`FLAG-ALLOW-SHA1-RSA`). -/
 theorem witness_weak_rsa1024_and_legacy_ssh_rsa_rejected :
     let eMpint := wireStr [1, 0, 1]
+    let e3Mpint := wireStr [3]
     let n2048 := wireStr ([0, 128] ++ List.replicate 255 1)
     let n1024 := wireStr ([0, 128] ++ List.replicate 127 1)
     let validRsaPk := wireStrAscii "ssh-rsa" ++ eMpint ++ n2048
+    let validRsaE3Pk := wireStrAscii "ssh-rsa" ++ e3Mpint ++ n2048
     let badSha2Pk := wireStrAscii "rsa-sha2-256" ++ eMpint ++ n2048
     let weakRsaPk := wireStrAscii "ssh-rsa" ++ eMpint ++ n1024
     let sha2Sig := wireStrAscii "rsa-sha2-256" ++ wireStr (List.replicate 256 7)
     let legacySig := wireStrAscii "ssh-rsa" ++ wireStr (List.replicate 256 7)
     ssh_checked_ssh_validate_pubkey_typed validRsaPk 0 (validRsaPk.length : Int) 0 = (validRsaPk.length : Int) ∧
+    ssh_checked_ssh_validate_pubkey_typed validRsaE3Pk 0 (validRsaE3Pk.length : Int) 0 = (validRsaE3Pk.length : Int) ∧
     ssh_checked_ssh_validate_pubkey_typed badSha2Pk 0 (badSha2Pk.length : Int) 0 = -12 ∧
     ssh_checked_ssh_validate_pubkey_typed weakRsaPk 0 (weakRsaPk.length : Int) 0 = -12 ∧
     ssh_checked_ssh_validate_sig_typed sha2Sig 0 (sha2Sig.length : Int) 0 = (sha2Sig.length : Int) ∧
@@ -1605,48 +2013,146 @@ theorem witness_weak_rsa1024_and_legacy_ssh_rsa_rejected :
     ssh_checked_ssh_validate_sig_typed legacySig 0 (legacySig.length : Int) 8 = (legacySig.length : Int) := by
   decide
 
-set_option maxRecDepth 4096 in
+set_option maxRecDepth 8192 in
 /-- Concrete witness: `ssh-encode-banner-into` and `ssh-encode-packet-into` round-trip
-    cleanly through `ssh-validate-banner` and `ssh-validate-packet` (and `ssh-encode-banner-check`
-    rejects `'-'` in `softwareversion` while allowing `'-'` in `comments`). -/
+    cleanly into `0xAA` (`170`)-filled output buffers (verifying every `0x00` and `0xFF`
+    byte is explicitly written, with zero stale `0xAA` leaks) through `ssh-validate-banner`
+    and `ssh-validate-packet`, and `ssh-encode-banner-check` rejects `'-'` in `softwareversion`
+    while allowing `'-'` in `comments`. -/
 theorem witness_encode_banner_and_packet_roundtrip :
     let sw := bytesOf "OpenSSH_9.9"
     let swDash := bytesOf "OpenSSH-9.9"
     let cm := bytesOf "test-r2"
     let bsz := ssh_checked_ssh_encode_banner_size_typed 11 7
-    let bdst := ssh_checked_ssh_encode_banner_into_typed sw 0 11 cm 0 7 (List.replicate 29 0) 0
-    let pay : List Int := [21, 1, 2, 3]
+    let bdst := ssh_checked_ssh_encode_banner_into_typed sw 0 11 cm 0 7 (List.replicate 29 170) 0
+    let pay : List Int := [21, 0, 255, 0]
     let psz := ssh_checked_ssh_encode_packet_size_typed 4 8
-    let pdst := ssh_checked_ssh_encode_packet_into_typed pay 0 4 8 0 (List.replicate 16 0) 0
+    let pdst := ssh_checked_ssh_encode_packet_into_typed pay 0 4 8 0 (List.replicate 16 170) 0
     bsz = 29 ∧
+    bdst = bytesOf "SSH-2.0-OpenSSH_9.9 test-r2\r\n" ∧
     ssh_checked_ssh_validate_banner_typed bdst 0 29 0 = 29 ∧
     ssh_checked_ssh_encode_banner_check_typed swDash 0 11 cm 0 7 64 0 = -14 ∧
     psz = 16 ∧
+    pdst = [0, 0, 0, 12, 7, 21, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0] ∧
     ssh_checked_ssh_validate_packet_typed pdst 0 16 8 0 32768 1 = 16 := by
   dsimp only
-  simp only [ssh_checked_ssh_validate_banner_typed, ssh_checked_ssh_validate_banner_into_typed,
-             ssh_checked_ssh_encode_banner_into_typed, ssh_checked_ssh_encode_banner_check_typed,
-             ssh_checked_ssh_encode_packet_into_typed,
-             ssh_checked_copy_u8_typed, ssh_checked_fill_u8_typed,
-             ssh_checked_all_sw_char_p_typed, ssh_checked_all_print_p_typed,
-             evalCopyU8_eq, evalFillU8_eq, evalAllAscii_eq, evalScanBanner_eq]
-  decide
+  have hchk : ssh_checked_ssh_encode_banner_check_typed (bytesOf "OpenSSH_9.9") 0 11
+      (bytesOf "test-r2") 0 7 29 0 = 29 := by
+    unfold ssh_checked_ssh_encode_banner_check_typed ssh_checked_all_sw_char_p_typed ssh_checked_all_print_p_typed
+    have hsw : ssh_checked_all_ascii_loop_typed (bytesOf "OpenSSH_9.9") 0 (0 + 11) 33 true 11 (by omega) = true :=
+      all_ascii_loop_true 11 _ 0 11 33 true (by omega) (by decide)
+    have hcm : ssh_checked_all_ascii_loop_typed (bytesOf "test-r2") 0 (0 + 7) 32 false 7 (by omega) = true :=
+      all_ascii_loop_true 7 _ 0 7 32 false (by omega) (by decide)
+    simp only [show ssh_checked_ssh_encode_banner_size_typed 11 7 = 29 by decide,
+               show ¬ ((29 : Int) < 0) by omega,
+               show ssh_checked_check_span_typed (aU8VecLenTyped (bytesOf "OpenSSH_9.9")) 0 11 = true by decide,
+               show ssh_checked_check_span_typed (aU8VecLenTyped (bytesOf "test-r2")) 0 7 = true by decide,
+               show ssh_checked_check_span_typed 29 0 29 = true by decide,
+               show ¬ ((11 : Int) < 0) by omega, show ¬ ((7 : Int) < 0) by omega,
+               hsw, hcm, Bool.not_true, Bool.false_eq_true, show (7 : Int) > 0 by omega, ↓reduceDIte]
+  have hbdst : ssh_checked_ssh_encode_banner_into_typed (bytesOf "OpenSSH_9.9") 0 11
+      (bytesOf "test-r2") 0 7 (List.replicate 29 170) 0 =
+      bytesOf "SSH-2.0-OpenSSH_9.9 test-r2\r\n" := by
+    unfold ssh_checked_ssh_encode_banner_into_typed ssh_checked_copy_u8_typed
+    simp only [show aU8VecLenTyped (List.replicate 29 (170 : Int)) = 29 by decide, hchk,
+               show ¬ ((29 : Int) < 0) by omega, show ¬ ((11 : Int) < 0) by omega,
+               show (7 : Int) > 0 by omega, show ¬ ((7 : Int) < 0) by omega, ↓reduceDIte]
+    rw [copy_u8_loop_foldl 11 _ 0 (0 + 11) _ (0 + 8) 11 (by omega) (by omega) (by omega),
+        copy_u8_loop_foldl 7 _ 0 (0 + 7) _ _ 7 (by omega) (by omega) (by omega)]
+    decide
+  have hpdst : ssh_checked_ssh_encode_packet_into_typed [21, 0, 255, 0] 0 4 8 0
+      (List.replicate 16 170) 0 =
+      [0, 0, 0, 12, 7, 21, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0] := by
+    unfold ssh_checked_ssh_encode_packet_into_typed ssh_checked_copy_u8_typed ssh_checked_fill_u8_typed
+    simp only [show ssh_checked_ssh_encode_packet_check_typed [21, 0, 255, 0] 0 4 8 0
+                 (aU8VecLenTyped (List.replicate 16 (170 : Int))) 0 = 16 by decide,
+               show ssh_checked_packet_pad_len_typed 4 8 = 7 by decide,
+               show ¬ ((16 : Int) < 0) by omega, show ¬ ((4 : Int) < 0) by omega,
+               show ¬ ((7 : Int) < 0) by omega, ↓reduceDIte]
+    rw [copy_u8_loop_foldl 4 _ 0 (0 + 4) _ (0 + 5) 4 (by omega) (by omega) (by omega),
+        fill_u8_loop_foldl 7 _ _ 0 7 (by omega) (by omega)]
+    decide
+  refine ⟨by decide, hbdst, ?_, ?_, by decide, hpdst, ?_⟩
+  · rw [hbdst]
+    unfold ssh_checked_ssh_validate_banner_typed ssh_checked_ssh_validate_banner_into_typed
+    have hb : ssh_checked_check_bounds_typed (aU8VecLenTyped (bytesOf "SSH-2.0-OpenSSH_9.9 test-r2\r\n")) 0 29 = true := by decide
+    have hf : ssh_checked_ssh_flags_valid_p_typed 0 = true := by decide
+    have hp : ssh_checked_check_banner_prefix_typed (bytesOf "SSH-2.0-OpenSSH_9.9 test-r2\r\n") 0 29 = 0 := by decide
+    have hm : aI64VecLenTyped ssh_checked_ssh_meta_new_typed = 12 := by decide
+    simp only [hb, hf, hp, hm, Bool.not_true, Bool.false_eq_true, show ¬ ((12 : Int) < 12) by omega,
+               show ¬ ((0 : Int) = 29) by omega, show ¬ ((0 : Int) < 0) by omega,
+               show ¬ ((29 - 0 : Int) > 256) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_sw 11 (bytesOf "SSH-2.0-OpenSSH_9.9 test-r2\r\n") (0 + 8) 0 29 0 (29 - 0) (by omega)
+        (by omega) (by omega) (by omega) (by decide)]
+    rw [ssh_checked_scan_banner_loop_typed]
+    simp only [show ¬ ((0 + 8 + (11 : Nat) - 0 : Int) ≥ 255) by omega,
+               show ¬ ((0 + 8 + (11 : Nat) : Int) ≥ 29) by omega,
+               show ¬ ((29 - 0 - (11 : Nat) : Int) ≤ 0) by omega,
+               show ssh_checked_banner_step_typed (bytesOf "SSH-2.0-OpenSSH_9.9 test-r2\r\n") (0 + 8 + (11 : Nat)) 0 29 0 (0 + (11 : Nat)) = 1 by decide,
+               show ¬ ((1 : Int) = 0) by omega, ↓reduceDIte]
+    rw [scan_banner_loop_skip_comment 7 (bytesOf "SSH-2.0-OpenSSH_9.9 test-r2\r\n") (0 + 8 + (11 : Nat) + 1) 0 29 1 (0 + (11 : Nat))
+        (29 - 0 - (11 : Nat) - 1) (by omega) (by omega) (by omega) (by omega) (Or.inl rfl) (by decide)]
+    rw [ssh_checked_scan_banner_loop_typed]
+    decide
+  · unfold ssh_checked_ssh_encode_banner_check_typed
+    have h45 : ssh_checked_all_sw_char_p_typed (bytesOf "OpenSSH-9.9") 0 11 = false :=
+      (ssh_banner_softwareversion_forbids_hyphen [] 0 0 0 0 0).2.2.2.2.2
+        (bytesOf "OpenSSH-9.9") 0 11 7 (by omega) (by omega) (by decide)
+    simp only [show ssh_checked_ssh_encode_banner_size_typed 11 7 = 29 by decide,
+               show ¬ ((29 : Int) < 0) by omega,
+               show ssh_checked_check_span_typed (aU8VecLenTyped (bytesOf "OpenSSH-9.9")) 0 11 = true by decide,
+               show ssh_checked_check_span_typed (aU8VecLenTyped (bytesOf "test-r2")) 0 7 = true by decide,
+               show ssh_checked_check_span_typed 64 0 29 = true by decide,
+               h45, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceDIte]
+  · rw [hpdst]; decide
 
-set_option maxRecDepth 4096 in
+set_option maxRecDepth 8192 in
 /-- Concrete witness: `ssh-encode-ed25519-pubkey-into` and `ssh-encode-string-into`
-    round-trip cleanly through `ssh-validate-pubkey` and `read-wire-str-len`. -/
+    (including both `0x00`/`0xFF` bytes and empty `len = 0` wire string) round-trip cleanly
+    into `0xAA` (`170`)-filled output buffers through `ssh-validate-pubkey` and `read-wire-str-len`. -/
 theorem witness_encode_ed25519_pubkey_and_string_roundtrip :
-    let rawPk : List Int := List.replicate 32 11
-    let pkDst := ssh_checked_ssh_encode_ed25519_pubkey_into_typed rawPk 0 32 (List.replicate 51 0) 0
-    let rawStr := bytesOf "ssh"
-    let sDst := ssh_checked_ssh_encode_string_into_typed rawStr 0 3 (List.replicate 7 0) 0
+    let rawPk : List Int := [255, 0] ++ List.replicate 29 11 ++ [255]
+    let pkDst := ssh_checked_ssh_encode_ed25519_pubkey_into_typed rawPk 0 32 (List.replicate 51 170) 0
+    let rawStr : List Int := [0, 255, 0]
+    let sDst := ssh_checked_ssh_encode_string_into_typed rawStr 0 3 (List.replicate 7 170) 0
+    let empDst := ssh_checked_ssh_encode_string_into_typed [] 0 0 (List.replicate 4 170) 0
+    pkDst = wireStrAscii "ssh-ed25519" ++ wireStr rawPk ∧
     ssh_checked_ssh_validate_pubkey_typed pkDst 0 51 0 = 51 ∧
-    ssh_checked_read_wire_str_len_typed sDst 0 7 = 3 := by
+    sDst = [0, 0, 0, 3, 0, 255, 0] ∧
+    ssh_checked_read_wire_str_len_typed sDst 0 7 = 3 ∧
+    empDst = [0, 0, 0, 0] ∧
+    ssh_checked_read_wire_str_len_typed empDst 0 4 = 0 := by
   dsimp only
-  simp only [ssh_checked_ssh_encode_ed25519_pubkey_into_typed,
-             ssh_checked_ssh_encode_string_into_typed,
-             ssh_checked_copy_u8_typed, evalCopyU8_eq]
-  decide
+  have hpk : ssh_checked_ssh_encode_ed25519_pubkey_into_typed
+      ([255, 0] ++ List.replicate 29 11 ++ [255]) 0 32 (List.replicate 51 170) 0 =
+      wireStrAscii "ssh-ed25519" ++ wireStr ([255, 0] ++ List.replicate 29 11 ++ [255]) := by
+    unfold ssh_checked_ssh_encode_ed25519_pubkey_into_typed ssh_checked_copy_u8_typed
+    simp only [show ssh_checked_ssh_encode_ed25519_pubkey_check_typed
+                 ([255, 0] ++ List.replicate 29 11 ++ [255]) 0 32
+                 (aU8VecLenTyped (List.replicate 51 (170 : Int))) 0 = 51 by decide,
+               show ¬ ((51 : Int) < 0) by omega, show ¬ ((32 : Int) < 0) by omega, ↓reduceDIte]
+    rw [copy_u8_loop_foldl 32 _ 0 (0 + 32) _ (0 + 19) 32 (by omega) (by omega) (by omega)]
+    decide
+  have hs : ssh_checked_ssh_encode_string_into_typed [0, 255, 0] 0 3 (List.replicate 7 170) 0 =
+      [0, 0, 0, 3, 0, 255, 0] := by
+    unfold ssh_checked_ssh_encode_string_into_typed ssh_checked_copy_u8_typed
+    simp only [show ssh_checked_ssh_encode_string_check_typed [0, 255, 0] 0 3
+                 (aU8VecLenTyped (List.replicate 7 (170 : Int))) 0 = 7 by decide,
+               show ¬ ((7 : Int) < 0) by omega, show ¬ ((3 : Int) < 0) by omega, ↓reduceDIte]
+    rw [copy_u8_loop_foldl 3 _ 0 (0 + 3) _ (0 + 4) 3 (by omega) (by omega) (by omega)]
+    decide
+  have hemp : ssh_checked_ssh_encode_string_into_typed [] 0 0 (List.replicate 4 170) 0 =
+      [0, 0, 0, 0] := by
+    unfold ssh_checked_ssh_encode_string_into_typed ssh_checked_copy_u8_typed
+    simp only [show ssh_checked_ssh_encode_string_check_typed [] 0 0
+                 (aU8VecLenTyped (List.replicate 4 (170 : Int))) 0 = 4 by decide,
+               show ¬ ((4 : Int) < 0) by omega, show ¬ ((0 : Int) < 0) by omega, ↓reduceDIte]
+    rw [copy_u8_loop_foldl 0 _ 0 (0 + 0) _ (0 + 4) 0 (by omega) (by omega) (by omega)]
+    decide
+  refine ⟨hpk, ?_, hs, ?_, hemp, ?_⟩
+  · rw [hpk]; decide
+  · rw [hs]; decide
+  · rw [hemp]; decide
 
 /-! ## Section 4: Axiom Audit (100% of Public Theorems) -/
 
@@ -1672,6 +2178,8 @@ theorem witness_encode_ed25519_pubkey_and_string_roundtrip :
 #print axioms ssh_mpint_canonical_rejects_non_minimal
 #print axioms ssh_encoders_error_leaves_dst_untouched
 #print axioms ssh_encode_packet_size_aligned
+#print axioms ssh_ecdsa_pubkey_empty_curve_rejects_m13
+#print axioms ssh_encode_string_size_bounded
 #print axioms witness_banner_valid_and_smuggling_rejected
 #print axioms witness_packet_valid_and_terrapin_strict_kex
 #print axioms witness_kexinit_valid_openssh_strict_kex
