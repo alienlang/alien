@@ -236,8 +236,10 @@
       "(routine\"rt_err_expects\"((pfx val)(w i64))->()(attrs noreturn)(call-void\"rt_restore_heap_regs\")(
   $x9(pw(val->i64 pfx))($x16(or(!=(and pw 7)2)(u< pw 4096))\"rt_err_type\")($x8(hdr($x6(- pw 2)0)totb(shr
   hdr 8)slen($x6(+ pw 6)0))($x16(or(!=(and hdr 255)16)(!=(and totb 7)0)(u> slen 256)(u< totb(+ slen 16)))
-  \"rt_err_type\")(let*((ty val(call\"rt_type_name\"(i64->val w)))(m1 val(call\"rt_str_append2\"pfx ty))(m2
-  val(call\"rt_str_append2\"m1(data\"rt_d_nl\"))))(tailcall\"rt_fatal_str\"m2)))))")
+  \"rt_err_type\")(let*((ty val(call\"rt_type_name\"(i64->val w)))(tw i64(val->i64 ty)))($x16(or(!=(and tw 7)2)(u< tw 4096))\"rt_err_type\")(let*((tlen i64($x6(+ tw 6)0))(tot i64(
+  +(+ slen tlen)1))(out val(call\"rt_str_alloc\"tot))(dp i64(+(val->i64 out)14)))(memcpy(i64->ptr dp)(
+  i64->ptr(+(val->i64 pfx)14))slen)(memcpy(i64->ptr(+ dp slen))(i64->ptr(+ tw 14))tlen)(store i8(
+  i64->ptr dp)(+ slen tlen)10)(tailcall\"rt_fatal_str\"out))))))")
     (parse-s "rt_clo_name_in_table" (($x7 w tbl)) (i64) (attrs noguard)
       "(routine\"rt_clo_name_in_table\"(($x7 w tbl))i64($x9(cur tbl)($x14(== cur 0)0)(while(!=($x6 cur 0)0)(
   $x14(==(+($x6 cur 8)4)w)($x6 cur 0))($x23 cur 24))(ret 0)))")
@@ -1044,6 +1046,17 @@
   ))1)32)0)(progn(vzeroupper)(ret(nil))))(set! a(ptr+ a 32))(set! b(ptr+ b 32))($x24 rem 32))(if(> rem 0)(if
   (!=(shl(+(vmask(veq(vload(vec i8 32)ae 0)(vload(vec i8 32)be 0)))1)32)0)(progn(vzeroupper)(ret(nil))))))(
   vzeroupper)(ret(true))))(portable(tailcall\"rt_w1d_eq_bytes_val\"(ptr->i64 a)n(ptr->i64 b)n))))")
+
+    ;; Compact `-Os` byte-equality routine matching `rt_w1x_eq_bytes_avx_val` ABI without AVX2/AVX-512 codegen.
+    (routine "rt_w1x_eq_bytes_diet" ((a ptr) (b ptr) (n i64)) -> (val) (attrs noguard)
+      (let ((i i64 0))
+        (while (<= (+ i 8) n)
+          (if (!= (load i64 a i) (load i64 b i)) (ret (nil)))
+          (set! i (+ i 8)))
+        (while (< i n)
+          (if (!= (zext i64 (load i8 a i)) (zext i64 (load i8 b i))) (ret (nil)))
+          (set! i (+ i 1)))
+        (ret (true))))
 
     ;; Tail-callable i64 (1/0) wrapper around `rt_w1x_eq_bytes_avx_val` so `rt_w1x_eq_bytes` stays a 0-prologue leaf.
     (routine "rt_w1x_eq_bytes_avx" ((pa i64) (pb i64) (n i64)) -> (i64)

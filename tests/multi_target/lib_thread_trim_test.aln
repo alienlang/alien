@@ -167,6 +167,7 @@
 
 ;; Extract target hex address (without `0x`) from a branch line with `, 0x` (`cbz`/`cbnz`) or `\t0x` (`b`/`b.cc`).
 (def- br-target-hex ((line str)) -> str
+  (if (or (s/contains line "\tadrp\t") (s/contains line "\tadr\t")) ""
   (let* ((i0 (s/index-of line ", 0x"))
          (i (if (fx>= i0 0) (fx+ i0 4)
               (let ((i1 (s/index-of line "\t0x")))
@@ -175,7 +176,7 @@
       ""
       (let* ((rest (substring line i (len line)))
              (sp (s/index-of rest " ")))
-        (if (fx>= sp 0) (substring rest 0 sp) rest)))))
+        (if (fx>= sp 0) (substring rest 0 sp) rest))))))
 
 ;; True when `r` is an AAPCS64 callee-saved general-purpose register (`x19`..`x27`, excluding TC `x28`, FP `x29`, LR `x30`).
 (def- a64-callee-saved-p ((r str)) -> bool

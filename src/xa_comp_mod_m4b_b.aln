@@ -70,7 +70,7 @@
            (alts (cond
                    (full-cmp-p
                     (xa-air-rt-compact-elf-alts-ext u-refs u-all roots daemon-p cmod0b cli-main-p all-zero-p has-repl-p))
-                   (nonjit-p (xa-air-rt-standalone-jit-alts))
+                   (nonjit-p (xa-air-rt-standalone-jit-alts-for u-refs u-all roots))
                    (t nil)))
            (par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p roots)))
            (link-mode (if cmp-any-p (cons 'compact alts) t))

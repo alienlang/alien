@@ -195,7 +195,11 @@
                    (a0_hp i64 (load i64 (i64->ptr (+ tc 63424)) 0)))
               (if (and (u>= nobj a0_hp) (u< nobj (hp-get)))
                 (let ((top_ent ptr (i64->ptr (+ (+ tc 63424) (shl (- (tc-load arena-depth) 1) 5)))))
-                  (store i64 top_ent 16 (or (load i64 top_ent 16) 1)))))))
+                  (store i64 top_ent 16 (or (load i64 top_ent 16) 1)))
+                (impl (wasm32 (progn))
+                  (portable
+                    (if (and (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0) (== (and nobj 4095) 48))
+                      (call-void "rt_w1s_rem_arena_slab" obj nv (tc-load arena-depth)))))))))
         (tailcall "rt_w1s_fbip_vec_set_old" v idx val_v)))
     ;; Old-space arm of rt_fbip_vec_set (no arena, sandbox mode 0 or 3): a bounds-checked element store through the
     ;; generational barrier rt_rem_slot. A slot already holding a nursery pointer was remembered by the barrier store
