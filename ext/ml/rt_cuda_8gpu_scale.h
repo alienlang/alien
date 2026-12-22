@@ -18,27 +18,79 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"
+#include <stddef.h>
 
 #define RT_SCALE8_EP_MAX_WORLD 16
 #define RT_SCALE8_RING_MAX_PAIRS 4
 
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_8gpu_scale_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_8gpu_scale.aln). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_8gpu_scale_ptx.h"
 #endif
 
 typedef struct {
+    int64_t dev_ptr, numel, nbytes, alloc_bytes, dtype, is_cuda, present, slot_id;
+} RtS8SlotDesc;
+_Static_assert(sizeof(RtS8SlotDesc) == 64 && offsetof(RtS8SlotDesc, slot_id) == 56, "RtS8SlotDesc layout");
+
+typedef struct {
+    int64_t op, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10;
+} RtS8ArgsDesc;
+_Static_assert(sizeof(RtS8ArgsDesc) == 96 && offsetof(RtS8ArgsDesc, d10) == 88, "RtS8ArgsDesc layout");
+
+typedef struct {
+    int64_t fn_idx, gx, bx, ucnt, udw, aux0, aux1, aux2, aux3, aux4, err_code;
+} RtS8PlanDesc;
+_Static_assert(sizeof(RtS8PlanDesc) == 88 && offsetof(RtS8PlanDesc, err_code) == 80, "RtS8PlanDesc layout");
+
+typedef struct {
+    int64_t w, tokens, experts, topk, dim, hidden, overlap, has_dy, out_weights, out_nchunks, out_t0;
+} RtS8MoeSpecDesc;
+_Static_assert(sizeof(RtS8MoeSpecDesc) == 88 && offsetof(RtS8MoeSpecDesc, out_t0) == 80, "RtS8MoeSpecDesc layout");
+
+typedef struct {
+    uint32_t h0, h1, h2, h3, h4, w, rank, experts;
+} RtS8MoePlanMeta;
+_Static_assert(sizeof(RtS8MoePlanMeta) == 32 && offsetof(RtS8MoePlanMeta, experts) == 28, "RtS8MoePlanMeta layout");
+_Static_assert(sizeof(RtMoeSpan) == 24 && offsetof(RtMoeSpan, src) == 0 && offsetof(RtMoeSpan, dst) == 8 &&
+                   offsetof(RtMoeSpan, bytes) == 16,
+               "RtMoeSpan layout");
+
+typedef struct {
+    int64_t w, peer_buf, exp_buf, first, experts, capacity, row_bytes, reverse;
+} RtS8MoeSpanArgs;
+_Static_assert(sizeof(RtS8MoeSpanArgs) == 64 && offsetof(RtS8MoeSpanArgs, reverse) == 56, "RtS8MoeSpanArgs layout");
+
+typedef struct {
+    RtS8MoeSpanArgs a;
+    int32_t local_offsets[RT_MOE_MAX_EXPERTS];
+} RtS8MoeReorderIn;
+_Static_assert(offsetof(RtS8MoeReorderIn, local_offsets) == 64, "RtS8MoeReorderIn layout");
+
+typedef struct {
+    RtMoeSpan spans[144];
+    int64_t peer_row_scratch[16];
+} RtS8MoeReorderBuf;
+_Static_assert(sizeof(RtS8MoeReorderBuf) == 3584 && offsetof(RtS8MoeReorderBuf, peer_row_scratch) == 3456,
+               "RtS8MoeReorderBuf layout");
+
+#ifndef ALIEN_ML_HAVE_W3C_LEAVES
+#error "rt_cuda_8gpu_scale.h requires -DALIEN_ML_HAVE_W3C_LEAVES + rt_dist_hostred_8gpu_leaves.o"
+#endif
+extern int64_t s8_as_plan_op(const uint8_t *args, int64_t an, const uint8_t *slots, int64_t sn, uint8_t *plan,
+                             int64_t pn);
+extern int64_t s8_as_moe_validate(uint8_t *spec, int64_t spn, const uint8_t *slots, int64_t sln);
+extern int64_t s8_as_moe_padded_numel(int64_t w, int64_t cap, int64_t dim, uint8_t *out, int64_t on);
+extern int64_t s8_as_moe_plan_counts(const uint8_t *counts, int64_t cn, const uint8_t *meta, int64_t mn, uint8_t *offs,
+                                     int64_t on);
+extern int64_t s8_as_moe_reorder_spans(const uint8_t *ao, int64_t aon, const uint8_t *counts, int64_t cn, uint8_t *sp,
+                                       int64_t spn);
+extern int64_t s8_as_moe_pack_spans(const uint8_t *args, int64_t an, const uint8_t *offs, int64_t on, uint8_t *sp,
+                                    int64_t spn);
+
+typedef struct {
     CUmodule mod;
     CUcontext ctx;
-    CUfunction fn_merge_f32;
-    CUfunction fn_merge_bf16;
-    CUfunction fn_merge_bf16_v4;
-    CUfunction fn_lse_to_norm;
-    CUfunction fn_add_f32;
-    CUfunction fn_add_f32_v4;
-    CUfunction fn_add_bf16;
-    CUfunction fn_slice_seq;
+    CUfunction fns[8];
 } RtScale8Mod;
 
 static void rt_scale8_shutdown(RtState *st) {
@@ -72,11 +124,9 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
     CUmodule m = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&m, RT_CUDA_8GPU_SCALE_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !m) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleLoadDataEx(scale8) failed: %d", (int)r);
-    const char *names[8] = {
-        "scale8_ring_merge_f32", "scale8_ring_merge_bf16", "scale8_ring_lse_to_norm",
-        "scale8_add_f32", "scale8_add_bf16", "scale8_slice_seq",
-        "scale8_add_f32_v4", "scale8_ring_merge_bf16_v4"
-    };
+    static const char *const names[8] = {"scale8_ring_merge_f32", "scale8_ring_merge_bf16",   "scale8_ring_lse_to_norm",
+                                         "scale8_add_f32",        "scale8_add_bf16",          "scale8_slice_seq",
+                                         "scale8_add_f32_v4",     "scale8_ring_merge_bf16_v4"};
     CUfunction fns[8] = {0};
     for (int i = 0; i < 8; ++i) {
         if (st->cu.cuModuleGetFunction(&fns[i], m, names[i]) != CUDA_SUCCESS || !fns[i]) {
@@ -86,68 +136,57 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
     }
     s8->mod = m;
     s8->ctx = st->cu.ctx;
-    s8->fn_merge_f32 = fns[0];
-    s8->fn_merge_bf16 = fns[1];
-    s8->fn_lse_to_norm = fns[2];
-    s8->fn_add_f32 = fns[3];
-    s8->fn_add_bf16 = fns[4];
-    s8->fn_slice_seq = fns[5];
-    s8->fn_add_f32_v4 = fns[6];
-    s8->fn_merge_bf16_v4 = fns[7];
+    memcpy(s8->fns, fns, sizeof(fns));
     return true;
 #endif
 }
 
-static bool rt_scale8_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b) return false;
-    if (a == b) return true;
-    if (a->numel < 0 || b->numel < 0) return true;
-    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
-    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
-    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
-    uint64_t an = 0, bn = 0;
-    if (__builtin_mul_overflow((uint64_t)a->numel, (uint64_t)rt_dtype_size(a->dtype), &an)) return true;
-    if (__builtin_mul_overflow((uint64_t)b->numel, (uint64_t)rt_dtype_size(b->dtype), &bn)) return true;
-    if (an > alen) alen = an;
-    if (bn > blen) blen = bn;
-    if (alen == 0u || blen == 0u) return false;
-    uint64_t a1 = (a0 <= UINT64_MAX - alen) ? (a0 + alen) : UINT64_MAX;
-    uint64_t b1 = (b0 <= UINT64_MAX - blen) ? (b0 + blen) : UINT64_MAX;
-    return a0 < b1 && b0 < a1;
+static inline void rt_scale8_fill_slot(RtS8SlotDesc *d, const RtSlot *s) {
+    memset(d, 0, sizeof(*d));
+    if (!s) return;
+    d->dev_ptr = (int64_t)(uint64_t)s->dev_ptr;
+    d->numel = s->numel;
+    d->nbytes = (int64_t)(uint64_t)s->nbytes;
+    d->alloc_bytes = (int64_t)(uint64_t)s->alloc_bytes;
+    d->dtype = (int64_t)s->dtype;
+    d->is_cuda = s->is_cuda ? 1 : 0;
+    d->present = 1;
+    d->slot_id = (int64_t)(uintptr_t)s;
 }
 
-static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, int64_t n,
-                                  char *errcode, char *errbuf, size_t errsz) {
-    if (n < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SCALE8_ADD_INPLACE: negative count");
-    RtSlot *dst = rt_lookup_handle(st, dst_h);
-    RtSlot *src = rt_lookup_handle(st, src_h);
-    if (!dst || !src) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "SCALE8_ADD_INPLACE: stale handle");
-    size_t es = rt_dtype_size(dst->dtype);
-    if (!dst->is_cuda || !src->is_cuda || dst->dtype != src->dtype ||
-        (dst->dtype != DT_F32 && dst->dtype != DT_BF16) || dst->numel < n || src->numel < n ||
-        (es > 1u && ((((uint64_t)dst->dev_ptr & (uint64_t)(es - 1u)) != 0ULL) ||
-                     (((uint64_t)src->dev_ptr & (uint64_t)(es - 1u)) != 0ULL))))
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SCALE8_ADD_INPLACE: incompatible slots, alignment or dtype");
-    if (rt_scale8_overlap(dst, src)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SCALE8_ADD_INPLACE: dst and src must not alias");
-    if (n == 0) return true;
+static bool rt_scale8_launch(RtState *st, int fn_idx, unsigned int gx, unsigned int bx, void **params, const char *what,
+                             char *errcode, char *errbuf, size_t errsz) {
     if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return false;
-    uint64_t un = (uint64_t)n;
-    bool use_v4 = (dst->dtype == DT_F32) && ((un & 3ULL) == 0ULL) &&
-                  (((uint64_t)dst->dev_ptr & 15ULL) == 0ULL) && (((uint64_t)src->dev_ptr & 15ULL) == 0ULL);
-    uint64_t ucnt = use_v4 ? (un >> 2) : un;
-    uint64_t gx64 = (ucnt + 255ULL) / 256ULL;
-    unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
-    void *params[3] = { &dst->dev_ptr, &src->dev_ptr, &ucnt };
     RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
-    CUfunction fn = (dst->dtype == DT_BF16) ? s8->fn_add_bf16
-                                            : (use_v4 ? s8->fn_add_f32_v4 : s8->fn_add_f32);
-    CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    CUresult r = st->cu.cuLaunchKernel(s8->fns[fn_idx], gx, 1u, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "SCALE8_ADD_INPLACE launch failed: %d", (int)r);
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s launch failed: %d", what, (int)r);
     }
     st->cuda_launches++;
     return true;
+}
+
+static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, int64_t n, char *errcode, char *errbuf,
+                                  size_t errsz) {
+    RtSlot *dst = rt_lookup_handle(st, dst_h), *src = rt_lookup_handle(st, src_h);
+    RtS8SlotDesc ds[2];
+    rt_scale8_fill_slot(&ds[0], dst);
+    rt_scale8_fill_slot(&ds[1], src);
+    RtS8ArgsDesc ar = {1, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    RtS8PlanDesc pl;
+    memset(&pl, 0, sizeof(pl));
+    int64_t rc = s8_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds, (int64_t)sizeof(ds),
+                               (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (rc == -1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "SCALE8_ADD_INPLACE: stale handle");
+    if (rc < 0)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                            "SCALE8_ADD_INPLACE: invalid count, slots, alignment, or aliasing");
+    if (pl.aux0 != 0) return true;
+    uint64_t ucnt = (uint64_t)pl.ucnt;
+    void *params[3] = {&dst->dev_ptr, &src->dev_ptr, &ucnt};
+    return rt_scale8_launch(st, (int)pl.fn_idx, (unsigned int)pl.gx, (unsigned int)pl.bx, params, "SCALE8_ADD_INPLACE",
+                            errcode, errbuf, errsz);
 }
 
 /* -------------------------------------------------------------------------
@@ -166,32 +205,35 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
     if (!pg) return false;
     if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC requires an active nccl process group");
     rt_nccl_p2p_resolve(st);
-    if (!g_nccl_p2p.ncclGroupStart || !g_nccl_p2p.ncclGroupEnd ||
-        !g_nccl_p2p.ncclSend || !g_nccl_p2p.ncclRecv)
+    if (!g_nccl_p2p.ncclGroupStart || !g_nccl_p2p.ncclGroupEnd || !g_nccl_p2p.ncclSend || !g_nccl_p2p.ncclRecv)
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "NCCL P2P symbols unavailable for NCCL_RING_EXCHANGE_ASYNC");
-    int W = pg->world_size;
-    if (send_peer < 0 || send_peer >= W || recv_peer < 0 || recv_peer >= W) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC peer out of range");
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
-        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
+        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz))
         return false;
-    }
-    RtSlot *s_slots[RT_SCALE8_RING_MAX_PAIRS];
-    RtSlot *r_slots[RT_SCALE8_RING_MAX_PAIRS];
-    ncclDataType_t ndts[RT_SCALE8_RING_MAX_PAIRS];
-    int64_t total_numel = 0;
+
+    RtSlot *s_slots[RT_SCALE8_RING_MAX_PAIRS], *r_slots[RT_SCALE8_RING_MAX_PAIRS];
+    RtS8SlotDesc ds[2 * RT_SCALE8_RING_MAX_PAIRS];
     for (int i = 0; i < n_pairs; ++i) {
         s_slots[i] = rt_lookup_handle(st, send_hs[i]);
         r_slots[i] = rt_lookup_handle(st, recv_hs[i]);
-        if (!s_slots[i] || !r_slots[i]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in NCCL_RING_EXCHANGE_ASYNC");
-        if (!s_slots[i]->is_cuda || !r_slots[i]->is_cuda || s_slots[i] == r_slots[i] ||
-            s_slots[i]->dtype != r_slots[i]->dtype || s_slots[i]->numel != r_slots[i]->numel)
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC requires distinct matching CUDA slots");
-        if (!rt_dtype_to_nccl(s_slots[i]->dtype, &ndts[i])) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype in NCCL_RING_EXCHANGE_ASYNC");
-        for (int j = 0; j < i; ++j) {
-            if (r_slots[i] == r_slots[j] || s_slots[i] == r_slots[j] || r_slots[i] == s_slots[j]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC requires non-aliasing recv buffers across pairs");
-        }
-        if (__builtin_add_overflow(total_numel, s_slots[i]->numel, &total_numel)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC total numel overflow");
+        rt_scale8_fill_slot(&ds[2 * i], s_slots[i]);
+        rt_scale8_fill_slot(&ds[2 * i + 1], r_slots[i]);
     }
+    RtS8ArgsDesc ar = {5, n_pairs, pg->world_size, pg->rank, send_peer, recv_peer, 0, 0, 0, 0, 0, 0};
+    RtS8PlanDesc pl;
+    memset(&pl, 0, sizeof(pl));
+    int64_t rc =
+        s8_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds,
+                      (int64_t)((size_t)(2 * n_pairs) * sizeof(RtS8SlotDesc)), (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (rc == -1)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in NCCL_RING_EXCHANGE_ASYNC");
+    if (rc < 0)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                            "NCCL_RING_EXCHANGE_ASYNC invalid peer, dtype, aliasing, or overflow");
+
+    ncclDataType_t ndts[RT_SCALE8_RING_MAX_PAIRS] = {(ncclDataType_t)pl.aux1, (ncclDataType_t)pl.aux2,
+                                                     (ncclDataType_t)pl.aux3, (ncclDataType_t)pl.aux4};
+    int64_t total_numel = pl.ucnt;
     if (!rt_fx_audit_prepare(st, pg, errcode, errbuf, errsz)) return false;
     if (!rt_streams_ensure_lane(st, ss, pg_id, errcode, errbuf, errsz)) return false;
     RtCommLane *L = &ss->lanes[pg_id];
@@ -199,11 +241,11 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
     ss->comm_seq++;
     L->seq++;
     rt_streams_lane_mark(st, ss, pg_id);
-    RtFxAuditRec ar = { pg_id, RT_FX_AUDIT_ASYNC + 6, total_numel, (int32_t)s_slots[0]->dtype, n_pairs, 0 };
-    if (!rt_fx_audit_async(st, pg, L->stream, &ar, errcode, errbuf, errsz)) return false;
+    RtFxAuditRec arec = {pg_id, RT_FX_AUDIT_ASYNC + 6, total_numel, (int32_t)s_slots[0]->dtype, n_pairs, 0};
+    if (!rt_fx_audit_async(st, pg, L->stream, &arec, errcode, errbuf, errsz)) return false;
 
     CUstream cstream = L->stream;
-    if (W == 1 || (send_peer == pg->rank && recv_peer == pg->rank)) {
+    if (pl.aux0 != 0) {
         for (int i = 0; i < n_pairs; ++i) {
             if (s_slots[i]->nbytes > 0) {
                 CUresult cr = st->cu.cuMemcpyDtoDAsync_v2
@@ -235,18 +277,17 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
 
 /* -------------------------------------------------------------------------
  * General N-Rank MoE Expert Parallelism (1 <= W <= 16), Forward + Backward
- * with Optional 2-Chunk Async Pipelined NCCL_ALLTOALL_ASYNC Overlap
  * ------------------------------------------------------------------------- */
 
-static bool rt_moe_epn_add_flush(RtState *st, RtMoeSpanList *plan, unsigned *nr,
-                                 CUdeviceptr dst, CUdeviceptr src, size_t bytes,
-                                 char *errcode, char *errbuf, size_t errsz) {
-    if (!bytes) return true;
-    if (*nr >= RT_MOE_MAX_SPANS) {
-        if (!rt_moe_copy_spans(st, plan, *nr, errcode, errbuf, errsz)) return false;
-        *nr = 0;
+static bool rt_moe_epn_flush_spans(RtState *st, const RtMoeSpan *spans, int64_t nr, char *errcode, char *errbuf,
+                                   size_t errsz) {
+    if (nr < 0) return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N span plan failed");
+    for (int64_t pos = 0; pos < nr; pos += RT_MOE_MAX_SPANS) {
+        unsigned batch = (unsigned)((nr - pos > RT_MOE_MAX_SPANS) ? RT_MOE_MAX_SPANS : (nr - pos));
+        RtMoeSpanList plan;
+        memcpy(plan.spans, spans + pos, (size_t)batch * sizeof(RtMoeSpan));
+        if (!rt_moe_copy_spans(st, &plan, batch, errcode, errbuf, errsz)) return false;
     }
-    plan->spans[(*nr)++] = (RtMoeSpan){ src, dst, bytes };
     return true;
 }
 
@@ -254,49 +295,32 @@ static bool rt_moe_epn_reorder(RtState *st, int W, CUdeviceptr peer_buffer, CUde
                                const int32_t counts[RT_SCALE8_EP_MAX_WORLD][RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS],
                                const int32_t *local_offsets, int first, int experts, int capacity,
                                size_t row_bytes, bool reverse, char *errcode, char *errbuf, size_t errsz) {
-    RtMoeSpanList plan = {0};
-    unsigned nr = 0;
-    int64_t peer_row[RT_SCALE8_EP_MAX_WORLD];
-    for (int peer = 0; peer < W; ++peer) peer_row[peer] = (int64_t)peer * capacity;
-    for (int expert = 0; expert < experts; ++expert) {
-        int64_t expert_row = local_offsets[expert];
-        for (int peer = 0; peer < W; ++peer) {
-            int n = counts[peer][RT_MOE_EP_FIELDS + first + expert];
-            CUdeviceptr p = peer_buffer + (size_t)peer_row[peer] * row_bytes;
-            CUdeviceptr x = expert_buffer + (size_t)expert_row * row_bytes;
-            if (!rt_moe_epn_add_flush(st, &plan, &nr, reverse ? p : x, reverse ? x : p,
-                                      (size_t)n * row_bytes, errcode, errbuf, errsz)) return false;
-            peer_row[peer] += n;
-            expert_row += n;
-        }
-    }
-    if (reverse) {
-        for (int peer = 0; peer < W; ++peer) {
-            int64_t pad = (int64_t)(peer + 1) * capacity - peer_row[peer];
-            if (!rt_moe_epn_add_flush(st, &plan, &nr, peer_buffer + (size_t)peer_row[peer] * row_bytes,
-                                      UINT64_MAX, (size_t)pad * row_bytes, errcode, errbuf, errsz)) return false;
-        }
-    }
-    return nr ? rt_moe_copy_spans(st, &plan, nr, errcode, errbuf, errsz) : true;
+    RtS8MoeReorderIn in;
+    memset(&in, 0, sizeof(in));
+    in.a = (RtS8MoeSpanArgs){W,        (int64_t)peer_buffer, (int64_t)expert_buffer, first, experts,
+                             capacity, (int64_t)row_bytes,   reverse ? 1 : 0};
+    if (experts > 0 && experts <= RT_MOE_MAX_EXPERTS)
+        memcpy(in.local_offsets, local_offsets, (size_t)experts * sizeof(int32_t));
+    RtS8MoeReorderBuf buf;
+    memset(&buf, 0, sizeof(buf));
+    int64_t nr =
+        s8_as_moe_reorder_spans((const uint8_t *)&in, (int64_t)sizeof(in), (const uint8_t *)counts,
+                                (int64_t)((size_t)W * (RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS) * sizeof(int32_t)),
+                                (uint8_t *)&buf, (int64_t)sizeof(buf));
+    return rt_moe_epn_flush_spans(st, buf.spans, nr, errcode, errbuf, errsz);
 }
 
 static bool rt_moe_epn_pack(RtState *st, int W, CUdeviceptr peer_buffer, CUdeviceptr sorted,
                             const int32_t *offsets, int experts, int capacity, size_t row_bytes,
                             bool reverse, char *errcode, char *errbuf, size_t errsz) {
-    RtMoeSpanList plan = {0};
-    unsigned nr = 0;
-    for (int peer = 0; peer < W; ++peer) {
-        int n = offsets[(peer + 1) * experts] - offsets[peer * experts];
-        CUdeviceptr p = peer_buffer + (size_t)peer * capacity * row_bytes;
-        CUdeviceptr x = sorted + (size_t)offsets[peer * experts] * row_bytes;
-        if (!rt_moe_epn_add_flush(st, &plan, &nr, reverse ? x : p, reverse ? p : x,
-                                  (size_t)n * row_bytes, errcode, errbuf, errsz)) return false;
-        if (!reverse) {
-            if (!rt_moe_epn_add_flush(st, &plan, &nr, p + (size_t)n * row_bytes, UINT64_MAX,
-                                      (size_t)(capacity - n) * row_bytes, errcode, errbuf, errsz)) return false;
-        }
-    }
-    return nr ? rt_moe_copy_spans(st, &plan, nr, errcode, errbuf, errsz) : true;
+    RtS8MoeSpanArgs a = {W,        (int64_t)peer_buffer, (int64_t)sorted, 0, experts,
+                         capacity, (int64_t)row_bytes,   reverse ? 1 : 0};
+    RtMoeSpan spans[32];
+    memset(spans, 0, sizeof(spans));
+    int64_t nr = s8_as_moe_pack_spans((const uint8_t *)&a, (int64_t)sizeof(a), (const uint8_t *)offsets,
+                                      (int64_t)((size_t)(RT_MOE_MAX_EXPERTS + 1) * sizeof(int32_t)), (uint8_t *)spans,
+                                      (int64_t)sizeof(spans));
+    return rt_moe_epn_flush_spans(st, spans, nr, errcode, errbuf, errsz);
 }
 
 static bool rt_moe_epn_plan(RtState *st, RtDistGroup *pg, int pg_id, int64_t seq, RtDtype dtype,
@@ -305,13 +329,8 @@ static bool rt_moe_epn_plan(RtState *st, RtDistGroup *pg, int pg_id, int64_t seq
                             int32_t source_offsets[RT_MOE_MAX_EXPERTS + 1],
                             int32_t expert_offsets[RT_MOE_MAX_EXPERTS + 1],
                             int *capacity, char *errcode, char *errbuf, size_t errsz) {
-    const int W = pg->world_size;
-    const int rank = pg->rank;
-    const int fields = RT_MOE_EP_FIELDS;
-    const int len = fields + RT_MOE_MAX_EXPERTS;
-    int32_t header[RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS] = {
-        s.experts, s.dim, s.hidden, s.topk, (int32_t)dtype
-    };
+    const int W = pg->world_size, fields = RT_MOE_EP_FIELDS, len = fields + RT_MOE_MAX_EXPERTS;
+    int32_t header[RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS] = {s.experts, s.dim, s.hidden, s.topk, (int32_t)dtype};
     uint64_t send = 0, gathered = 0, out_h = 0;
     bool ok = false;
     CUdeviceptr send_ptr = rt_moe_alloc(st, DT_I32, len, &send, errcode, errbuf, errsz);
@@ -325,42 +344,24 @@ static bool rt_moe_epn_plan(RtState *st, RtDistGroup *pg, int pg_id, int64_t seq
                                        sizeof(int32_t) * (size_t)len * (size_t)W),
                         "MoE EP-N count readback", errcode, errbuf, errsz)) goto done;
 
-    const int local = s.experts / W;
-    *capacity = 0;
-    for (int peer = 0; peer < W; ++peer) {
-        if (memcmp(counts[peer], header, (size_t)fields * sizeof(int32_t)) != 0) {
-            rt_dist_abort_group_consistent(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "MoE EP-N ranks disagree on layer shape");
-            goto done;
-        }
-        for (int dest = 0; dest < W; ++dest) {
-            int64_t bucket = 0;
-            for (int j = dest * local; j < (dest + 1) * local; ++j) {
-                int32_t n = counts[peer][fields + j];
-                if (n < 0) {
-                    strcpy(errcode, "ERR_INVALID_ARG");
-                    snprintf(errbuf, errsz, "negative MoE EP-N route count");
-                    goto done;
-                }
-                bucket += n;
-            }
-            if (bucket > INT_MAX) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "MoE EP-N bucket overflow");
-                goto done;
-            }
-            if ((int)bucket > *capacity) *capacity = (int)bucket;
-        }
+    RtS8MoePlanMeta pm = {(uint32_t)header[0], (uint32_t)header[1], (uint32_t)header[2], (uint32_t)header[3],
+                          (uint32_t)header[4], (uint32_t)W,         (uint32_t)pg->rank,  (uint32_t)s.experts};
+    int32_t offs_buf[2 * (RT_MOE_MAX_EXPERTS + 1)];
+    int64_t cap = s8_as_moe_plan_counts((const uint8_t *)counts, (int64_t)(sizeof(int32_t) * (size_t)len * (size_t)W),
+                                        (const uint8_t *)&pm, (int64_t)sizeof(pm), (uint8_t *)offs_buf,
+                                        (int64_t)sizeof(offs_buf));
+    if (cap == -1) {
+        rt_dist_abort_group_consistent(pg);
+        rt_moe_fail(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "MoE EP-N ranks disagree on layer shape");
+        goto done;
     }
-    source_offsets[0] = 0;
-    for (int j = 0; j < s.experts; ++j) source_offsets[j + 1] = source_offsets[j] + counts[rank][fields + j];
-    expert_offsets[0] = 0;
-    for (int j = 0; j < local; ++j) {
-        int n = 0;
-        for (int peer = 0; peer < W; ++peer) n += counts[peer][fields + rank * local + j];
-        expert_offsets[j + 1] = expert_offsets[j] + n;
+    if (cap < 0) {
+        rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or overflowing MoE EP-N route counts");
+        goto done;
     }
+    *capacity = (int)cap;
+    memcpy(source_offsets, offs_buf, (RT_MOE_MAX_EXPERTS + 1) * sizeof(int32_t));
+    memcpy(expert_offsets, offs_buf + (RT_MOE_MAX_EXPERTS + 1), (RT_MOE_MAX_EXPERTS + 1) * sizeof(int32_t));
     ok = true;
 done:
     rt_moe_drop(st, gathered);
@@ -368,35 +369,44 @@ done:
     return ok;
 }
 
+static bool rt_moe_epn_validate(RtState *st, int W, const uint64_t *ins, RtMoeLayerShape s, int overlap, bool has_dy,
+                                RtS8MoeSpecDesc *sp, RtSlot *out_slots[5], char *errcode, char *errbuf, size_t errsz) {
+    RtS8SlotDesc ds[5];
+    int n = has_dy ? 5 : 4;
+    for (int i = 0; i < n; ++i) {
+        out_slots[i] = rt_lookup_handle(st, ins[i]);
+        rt_scale8_fill_slot(&ds[i], out_slots[i]);
+    }
+    memset(sp, 0, sizeof(*sp));
+    sp->w = W;
+    sp->tokens = s.tokens;
+    sp->experts = s.experts;
+    sp->topk = s.topk;
+    sp->dim = s.dim;
+    sp->hidden = s.hidden;
+    sp->overlap = overlap;
+    sp->has_dy = has_dy ? 1 : 0;
+    int64_t rc = s8_as_moe_validate((uint8_t *)sp, (int64_t)sizeof(*sp), (const uint8_t *)ds,
+                                    (int64_t)((size_t)n * sizeof(RtS8SlotDesc)));
+    if (rc == 0) return true;
+    if (rc == -4) return rt_moe_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale MoE tensor handle");
+    return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE EP-N shape, dtype, or slot size");
+}
+
 static bool rt_moe_epn_forward_impl(RtState *st, RtDistGroup *pg, int pg_id, int64_t seq,
                                     const uint64_t ins[4], RtMoeLayerShape s, uint64_t *out,
                                     char *errcode, char *errbuf, size_t errsz) {
     const int W = pg ? pg->world_size : 1;
-    if (W < 1 || W > RT_SCALE8_EP_MAX_WORLD || !rt_moe_route_shape(s.tokens, s.experts, s.topk) ||
-        s.dim < 1 || s.hidden < 1 || s.hidden > INT_MAX / 2 || (s.experts % W) != 0)
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE EP-N shape");
+    RtS8MoeSpecDesc sp;
+    RtSlot *sl[5] = {0};
+    if (!rt_moe_epn_validate(st, W, ins, s, 0, false, &sp, sl, errcode, errbuf, errsz)) return false;
+    RtDtype dtype = sl[0]->dtype;
+    if (!pg || W == 1) return rt_moe_layer_forward(st, NULL, -1, 0, dtype, ins, s, out, NULL, errcode, errbuf, errsz);
+
     const int local = s.experts / W;
-    int64_t weights;
-    if (__builtin_mul_overflow((int64_t)local * s.dim, (int64_t)s.hidden * 2, &weights))
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N weight size overflow");
-    RtSlot *sx = rt_moe_slot(st, ins[0], -1, (int64_t)s.tokens * s.dim, errcode, errbuf, errsz);
-    if (!sx) return false;
-    RtDtype dtype = sx->dtype;
-    if (dtype != DT_F32 && dtype != DT_BF16)
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N requires f32 or bf16");
-    if (!rt_moe_slot(st, ins[1], -1, (int64_t)s.tokens * s.experts, errcode, errbuf, errsz)) return false;
-    RtSlot *sg = rt_moe_slot(st, ins[2], dtype, weights, errcode, errbuf, errsz);
-    RtSlot *sd = rt_moe_slot(st, ins[3], dtype, weights / 2, errcode, errbuf, errsz);
-    if (!sg || !sd) return false;
-
-    if (!pg || W == 1) {
-        return rt_moe_layer_forward(st, NULL, -1, 0, dtype, ins, s, out, NULL, errcode, errbuf, errsz);
-    }
-
     uint64_t route[7] = {0}, sorted = 0, send = 0, recv = 0, local_x = 0, local_y = 0, returned = 0, out_h = 0;
     int32_t counts[RT_SCALE8_EP_MAX_WORLD][RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS];
-    int32_t source_offsets[RT_MOE_MAX_EXPERTS + 1];
-    int32_t expert_offsets[RT_MOE_MAX_EXPERTS + 1];
+    int32_t source_offsets[RT_MOE_MAX_EXPERTS + 1], expert_offsets[RT_MOE_MAX_EXPERTS + 1];
     int capacity = 0;
     bool ok = false;
 
@@ -406,11 +416,10 @@ static bool rt_moe_epn_forward_impl(RtState *st, RtDistGroup *pg, int pg_id, int
     if (!rt_moe_epn_plan(st, pg, pg_id, seq, dtype, s, route[3], counts, source_offsets, expert_offsets,
                          &capacity, errcode, errbuf, errsz)) goto done;
     if (capacity > 0) {
-        const int first = pg->rank * local;
-        const int rows = expert_offsets[local];
+        const int first = pg->rank * local, rows = expert_offsets[local];
         const size_t row_bytes = (size_t)s.dim * rt_dtype_size(dtype);
         int64_t padded = 0;
-        if (__builtin_mul_overflow((int64_t)W * (int64_t)capacity, (int64_t)s.dim, &padded)) {
+        if (!s8_as_moe_padded_numel(W, capacity, s.dim, (uint8_t *)&padded, 8)) {
             rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N padded buffer overflow");
             goto done;
         }
@@ -423,10 +432,12 @@ static bool rt_moe_epn_forward_impl(RtState *st, RtDistGroup *pg, int pg_id, int
         if (rows) {
             x = rt_moe_alloc(st, dtype, (int64_t)rows * s.dim, &local_x, errcode, errbuf, errsz);
             y = x ? rt_moe_alloc(st, dtype, (int64_t)rows * s.dim, &local_y, errcode, errbuf, errsz) : 0;
-            if (!y || !rt_moe_epn_reorder(st, W, rt_lookup_handle(st, recv)->dev_ptr, x, counts, expert_offsets,
-                                          first, local, capacity, row_bytes, false, errcode, errbuf, errsz) ||
-                !rt_moe_experts(st, dtype, x, sg->dev_ptr, sd->dev_ptr, y, expert_offsets, rows, local,
-                                s.dim, s.hidden, errcode, errbuf, errsz)) goto done;
+            if (!y ||
+                !rt_moe_epn_reorder(st, W, rt_lookup_handle(st, recv)->dev_ptr, x, counts, expert_offsets, first, local,
+                                    capacity, row_bytes, false, errcode, errbuf, errsz) ||
+                !rt_moe_experts(st, dtype, x, sl[2]->dev_ptr, sl[3]->dev_ptr, y, expert_offsets, rows, local, s.dim,
+                                s.hidden, errcode, errbuf, errsz))
+                goto done;
         }
         if (!rt_moe_epn_reorder(st, W, p, y, counts, expert_offsets, first, local, capacity, row_bytes,
                                 true, errcode, errbuf, errsz) ||
@@ -454,9 +465,8 @@ static int rt_scale8_temp_event_alloc(RtState *st, RtCudaStreamsState *ss, char 
     for (int i = 1; i < RT_MAX_EVENTS; ++i) {
         if (!ss->event_used[i]) {
             CUevent ev = NULL;
-            if (!st->cu.cuEventCreate || st->cu.cuEventCreate(&ev, 2u /* disable timing */) != CUDA_SUCCESS || !ev) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "scale8 temp event creation failed");
+            if (!st->cu.cuEventCreate || st->cu.cuEventCreate(&ev, 2u) != CUDA_SUCCESS || !ev) {
+                rt_moe_fail(errcode, errbuf, errsz, "ERR_CUDA", "scale8 temp event creation failed");
                 return -1;
             }
             ss->events[i] = ev;
@@ -467,8 +477,7 @@ static int rt_scale8_temp_event_alloc(RtState *st, RtCudaStreamsState *ss, char 
             return i;
         }
     }
-    strcpy(errcode, "ERR_OOM");
-    snprintf(errbuf, errsz, "scale8: event pool exhausted");
+    rt_moe_fail(errcode, errbuf, errsz, "ERR_OOM", "scale8: event pool exhausted");
     return -1;
 }
 
@@ -484,7 +493,10 @@ static void rt_scale8_temp_event_free(RtState *st, RtCudaStreamsState *ss, int e
 
 static bool rt_scale8_ev_record_compute(RtState *st, RtCudaStreamsState *ss, int eid,
                                         char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.cuEventRecord(ss->events[eid], st->cu.stream) != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "scale8 cuEventRecord failed");
+    if (!ss || eid < 0 || eid >= RT_MAX_EVENTS)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INTERNAL", "scale8 invalid event id");
+    if (st->cu.cuEventRecord(ss->events[eid], st->cu.stream) != CUDA_SUCCESS)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "scale8 cuEventRecord failed");
     ss->event_recorded[eid] = true;
     ss->event_captured[eid] = false;
     uint64_t *sdep = rt_streams_dep_of_stream(ss, st->cu.stream);
@@ -493,18 +505,15 @@ static bool rt_scale8_ev_record_compute(RtState *st, RtCudaStreamsState *ss, int
     return true;
 }
 
-/* Helper: run one EP-N forward+backward chunk (either full batch or one micro-chunk when overlapping). */
 typedef struct {
     int tokens, tok_off;
-    uint64_t x_h, logits_h, dy_h;
-    uint64_t route[7];
+    uint64_t x_h, logits_h, dy_h, route[7];
     uint64_t sorted_x, sorted_y, dsorted_y, dweights, dsorted_x;
     uint64_t send_f, recv_f, local_x, local_y, ret_f;
     uint64_t send_b, recv_b, local_dy, local_dx, ret_b, offs_h;
     uint64_t out_h, dx_h, dgate_h, ddown_h;
     int32_t counts[RT_SCALE8_EP_MAX_WORLD][RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS];
-    int32_t source_offsets[RT_MOE_MAX_EXPERTS + 1];
-    int32_t expert_offsets[RT_MOE_MAX_EXPERTS + 1];
+    int32_t source_offsets[RT_MOE_MAX_EXPERTS + 1], expert_offsets[RT_MOE_MAX_EXPERTS + 1];
     int capacity, rows;
 } RtMoeEpChunk;
 
@@ -515,26 +524,99 @@ static void rt_moe_ep_chunk_drop(RtState *st, RtMoeEpChunk *c, bool drop_views) 
         rt_moe_drop(st, c->dy_h);
     }
     for (int i = 0; i < 7; ++i) rt_moe_drop(st, c->route[i]);
-    rt_moe_drop(st, c->sorted_x);
-    rt_moe_drop(st, c->sorted_y);
-    rt_moe_drop(st, c->dsorted_y);
-    rt_moe_drop(st, c->dweights);
-    rt_moe_drop(st, c->dsorted_x);
-    rt_moe_drop(st, c->send_f);
-    rt_moe_drop(st, c->recv_f);
-    rt_moe_drop(st, c->local_x);
-    rt_moe_drop(st, c->local_y);
-    rt_moe_drop(st, c->ret_f);
-    rt_moe_drop(st, c->send_b);
-    rt_moe_drop(st, c->recv_b);
-    rt_moe_drop(st, c->local_dy);
-    rt_moe_drop(st, c->local_dx);
-    rt_moe_drop(st, c->ret_b);
-    rt_moe_drop(st, c->offs_h);
-    rt_moe_drop(st, c->out_h);
-    rt_moe_drop(st, c->dx_h);
-    rt_moe_drop(st, c->dgate_h);
-    rt_moe_drop(st, c->ddown_h);
+    uint64_t hs[] = {c->sorted_x, c->sorted_y, c->dsorted_y, c->dweights, c->dsorted_x, c->send_f,   c->recv_f,
+                     c->local_x,  c->local_y,  c->ret_f,     c->send_b,   c->recv_b,    c->local_dy, c->local_dx,
+                     c->ret_b,    c->offs_h,   c->out_h,     c->dx_h,     c->dgate_h,   c->ddown_h};
+    for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); ++i)
+        rt_moe_drop(st, hs[i]);
+}
+
+static bool rt_moe_epn_zero_grads(RtState *st, RtDtype dtype, int64_t weights, uint64_t *dg_h, uint64_t *dd_h,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    CUdeviceptr dg = rt_moe_alloc(st, dtype, weights, dg_h, errcode, errbuf, errsz);
+    CUdeviceptr dd = dg ? rt_moe_alloc(st, dtype, weights / 2, dd_h, errcode, errbuf, errsz) : 0;
+    return dd && rt_moe_zero(st, dg, (size_t)weights * rt_dtype_size(dtype), errcode, errbuf, errsz) &&
+           rt_moe_zero(st, dd, (size_t)(weights / 2) * rt_dtype_size(dtype), errcode, errbuf, errsz);
+}
+
+static bool rt_moe_epn_async_send_pack(RtState *st, RtCudaStreamsState *ss, int pg_id, int W, int local,
+                                       size_t row_bytes, RtMoeEpChunk *c, uint64_t send_h, uint64_t recv_h,
+                                       uint64_t src_h, int ev_rec, int ev_done, char *ec, char *eb, size_t es) {
+    if (c->capacity <= 0) return true;
+    return rt_moe_epn_pack(st, W, rt_lookup_handle(st, send_h)->dev_ptr, rt_lookup_handle(st, src_h)->dev_ptr,
+                           c->source_offsets, local, c->capacity, row_bytes, false, ec, eb, es) &&
+           rt_scale8_ev_record_compute(st, ss, ev_rec, ec, eb, es) &&
+           rt_nccl_alltoall_async(st, pg_id, send_h, recv_h, ev_rec, ev_done, ec, eb, es);
+}
+
+static bool rt_moe_epn_async_experts_fwd(RtState *st, RtCudaStreamsState *ss, int pg_id, int W, int first, int local,
+                                         RtDtype dt, RtMoeLayerShape s, size_t rb, CUdeviceptr gptr, CUdeviceptr dptr,
+                                         RtMoeEpChunk *c, int ev_wait, int ev_rec, int ev_done, char *ec, char *eb,
+                                         size_t es) {
+    if (c->capacity <= 0) return true;
+    if (!rt_streams_wait_event_on(st, ss, st->cu.stream, ev_wait, ec, eb, es)) return false;
+    if (c->rows > 0) {
+        if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->recv_f)->dev_ptr,
+                                rt_lookup_handle(st, c->local_x)->dev_ptr, c->counts, c->expert_offsets, first, local,
+                                c->capacity, rb, false, ec, eb, es) ||
+            !rt_moe_experts(st, dt, rt_lookup_handle(st, c->local_x)->dev_ptr, gptr, dptr,
+                            rt_lookup_handle(st, c->local_y)->dev_ptr, c->expert_offsets, c->rows, local, s.dim,
+                            s.hidden, ec, eb, es))
+            return false;
+    }
+    return rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->send_f)->dev_ptr,
+                              c->rows ? rt_lookup_handle(st, c->local_y)->dev_ptr : 0, c->counts, c->expert_offsets,
+                              first, local, c->capacity, rb, true, ec, eb, es) &&
+           rt_scale8_ev_record_compute(st, ss, ev_rec, ec, eb, es) &&
+           rt_nccl_alltoall_async(st, pg_id, c->send_f, c->ret_f, ev_rec, ev_done, ec, eb, es);
+}
+
+static bool rt_moe_epn_async_fwd_finish_bwd_start(RtState *st, RtCudaStreamsState *ss, int pg_id, int W, int local,
+                                                  RtMoeLayerShape s, size_t rb, RtMoeEpChunk *c, int ev_wait,
+                                                  int ev_rec, int ev_done, char *ec, char *eb, size_t es) {
+    if (c->capacity > 0 &&
+        (!rt_streams_wait_event_on(st, ss, st->cu.stream, ev_wait, ec, eb, es) ||
+         !rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->ret_f)->dev_ptr, rt_lookup_handle(st, c->sorted_y)->dev_ptr,
+                          c->source_offsets, local, c->capacity, rb, true, ec, eb, es)))
+        return false;
+    if (!rt_moe_combine(st, c->sorted_y, c->route[5], c->route[1], c->tokens, s.topk, s.dim, &c->out_h, ec, eb, es))
+        return false;
+    uint64_t uin[4] = {c->dy_h, c->sorted_y, c->route[5], c->route[1]}, ub[2] = {0};
+    if (!rt_moe_unperm_bwd(st, uin, c->tokens, s.topk, s.dim, ub, ec, eb, es)) return false;
+    c->dsorted_y = ub[0];
+    c->dweights = ub[1];
+    return rt_moe_epn_async_send_pack(st, ss, pg_id, W, local, rb, c, c->send_b, c->recv_b, c->dsorted_y, ev_rec,
+                                      ev_done, ec, eb, es);
+}
+
+static bool rt_moe_epn_async_experts_bwd(RtState *st, RtCudaStreamsState *ss, int pg_id, int W, int first, int local,
+                                         RtDtype dt, RtMoeLayerShape s, size_t rb, int64_t weights, uint64_t gh,
+                                         uint64_t dh, RtMoeEpChunk *c, RtMoeEpChunk *accum, int ev_wait, int ev_rec,
+                                         int ev_done, char *ec, char *eb, size_t es) {
+    if (c->capacity > 0 && !rt_streams_wait_event_on(st, ss, st->cu.stream, ev_wait, ec, eb, es)) return false;
+    if (c->rows > 0) {
+        uint64_t gb[3] = {0};
+        if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->recv_b)->dev_ptr,
+                                rt_lookup_handle(st, c->local_dy)->dev_ptr, c->counts, c->expert_offsets, first, local,
+                                c->capacity, rb, false, ec, eb, es))
+            return false;
+        uint64_t bin[5] = {c->local_x, c->local_dy, c->offs_h, gh, dh};
+        if (!rt_moe_grouped_bwd(st, dt, bin, c->rows, local, s.dim, s.hidden, gb, ec, eb, es)) return false;
+        c->local_dx = gb[0];
+        c->dgate_h = gb[1];
+        c->ddown_h = gb[2];
+        if (accum && (!rt_scale8_add_inplace(st, accum->dgate_h, c->dgate_h, weights, ec, eb, es) ||
+                      !rt_scale8_add_inplace(st, accum->ddown_h, c->ddown_h, weights / 2, ec, eb, es)))
+            return false;
+    } else if (!accum) {
+        if (!rt_moe_epn_zero_grads(st, dt, weights, &c->dgate_h, &c->ddown_h, ec, eb, es)) return false;
+    }
+    if (c->capacity <= 0) return true;
+    return rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->send_b)->dev_ptr,
+                              c->rows ? rt_lookup_handle(st, c->local_dx)->dev_ptr : 0, c->counts, c->expert_offsets,
+                              first, local, c->capacity, rb, true, ec, eb, es) &&
+           rt_scale8_ev_record_compute(st, ss, ev_rec, ec, eb, es) &&
+           rt_nccl_alltoall_async(st, pg_id, c->send_b, c->ret_b, ev_rec, ev_done, ec, eb, es);
 }
 
 static bool rt_moe_epn_fwd_bwd_impl(RtState *st, RtDistGroup *pg, int pg_id, int64_t seq,
@@ -542,25 +624,14 @@ static bool rt_moe_epn_fwd_bwd_impl(RtState *st, RtDistGroup *pg, int pg_id, int
                                     uint64_t outs[5], char *errcode, char *errbuf, size_t errsz) {
     const int W = pg ? pg->world_size : 1;
     for (int i = 0; i < 5; ++i) outs[i] = 0;
-    if (W < 1 || W > RT_SCALE8_EP_MAX_WORLD || !rt_moe_route_shape(s.tokens, s.experts, s.topk) ||
-        s.dim < 1 || s.hidden < 1 || s.hidden > INT_MAX / 2 || (s.experts % W) != 0 || !isfinite(aux_grad))
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE EP-N fwd/bwd shape");
+    if (!isfinite(aux_grad)) return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE EP-N aux_grad");
+    RtS8MoeSpecDesc sp;
+    RtSlot *sl[5] = {0};
+    if (!rt_moe_epn_validate(st, W, ins, s, overlap, true, &sp, sl, errcode, errbuf, errsz)) return false;
     const int local = s.experts / W;
-    int64_t weights;
-    if (__builtin_mul_overflow((int64_t)local * s.dim, (int64_t)s.hidden * 2, &weights))
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N weight overflow");
-    RtSlot *sx = rt_moe_slot(st, ins[0], -1, (int64_t)s.tokens * s.dim, errcode, errbuf, errsz);
-    if (!sx) return false;
-    RtDtype dtype = sx->dtype;
-    if (dtype != DT_F32 && dtype != DT_BF16)
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N requires f32 or bf16");
-    RtSlot *sl = rt_moe_slot(st, ins[1], -1, (int64_t)s.tokens * s.experts, errcode, errbuf, errsz);
-    RtSlot *sg = rt_moe_slot(st, ins[2], dtype, weights, errcode, errbuf, errsz);
-    RtSlot *sd = rt_moe_slot(st, ins[3], dtype, weights / 2, errcode, errbuf, errsz);
-    RtSlot *sdy = rt_moe_slot(st, ins[4], dtype, (int64_t)s.tokens * s.dim, errcode, errbuf, errsz);
-    if (!sl || !sg || !sd || !sdy) return false;
+    const int64_t weights = sp.out_weights;
+    RtDtype dtype = sl[0]->dtype;
 
-    /* Single-GPU exact path (W == 1) */
     if (!pg || W == 1) {
         uint64_t route[7] = {0}, sorted_x = 0, sorted_y = 0, ub[2] = {0}, gb[3] = {0};
         bool ok = false;
@@ -568,378 +639,268 @@ static bool rt_moe_epn_fwd_bwd_impl(RtState *st, RtDistGroup *pg, int pg_id, int
             !rt_moe_permute(st, ins[0], route[5], s.tokens, s.topk, s.dim, &sorted_x, errcode, errbuf, errsz)) goto d1;
         {
             uint64_t gin[4] = { sorted_x, route[4], ins[2], ins[3] };
-            if (!rt_moe_grouped(st, dtype, gin, s.tokens * s.topk, s.experts, s.dim, s.hidden, &sorted_y,
-                                errcode, errbuf, errsz)) goto d1;
+            if (!rt_moe_grouped(st, dtype, gin, s.tokens * s.topk, s.experts, s.dim, s.hidden, &sorted_y, errcode,
+                                errbuf, errsz))
+                goto d1;
         }
-        if (!rt_moe_combine(st, sorted_y, route[5], route[1], s.tokens, s.topk, s.dim, &outs[0],
-                            errcode, errbuf, errsz)) goto d1;
+        if (!rt_moe_combine(st, sorted_y, route[5], route[1], s.tokens, s.topk, s.dim, &outs[0], errcode, errbuf,
+                            errsz))
+            goto d1;
         {
             uint64_t uin[4] = { ins[4], sorted_y, route[5], route[1] };
             if (!rt_moe_unperm_bwd(st, uin, s.tokens, s.topk, s.dim, ub, errcode, errbuf, errsz)) goto d1;
             uint64_t rin[5] = { route[2], route[0], route[1], route[3], ub[1] };
-            if (!rt_moe_router_bwd(st, rin, s.tokens, s.experts, s.topk, aux_grad, &outs[2],
-                                   errcode, errbuf, errsz)) goto d1;
+            if (!rt_moe_router_bwd(st, rin, s.tokens, s.experts, s.topk, aux_grad, &outs[2], errcode, errbuf, errsz))
+                goto d1;
             uint64_t bin[5] = { sorted_x, ub[0], route[4], ins[2], ins[3] };
-            if (!rt_moe_grouped_bwd(st, dtype, bin, s.tokens * s.topk, s.experts, s.dim, s.hidden, gb,
-                                    errcode, errbuf, errsz)) goto d1;
-            if (!rt_moe_combine(st, gb[0], route[5], 0, s.tokens, s.topk, s.dim, &outs[1],
-                                errcode, errbuf, errsz)) goto d1;
-            outs[3] = gb[1]; gb[1] = 0;
-            outs[4] = gb[2]; gb[2] = 0;
+            if (!rt_moe_grouped_bwd(st, dtype, bin, s.tokens * s.topk, s.experts, s.dim, s.hidden, gb, errcode, errbuf,
+                                    errsz))
+                goto d1;
+            if (!rt_moe_combine(st, gb[0], route[5], 0, s.tokens, s.topk, s.dim, &outs[1], errcode, errbuf, errsz))
+                goto d1;
+            outs[3] = gb[1];
+            gb[1] = 0;
+            outs[4] = gb[2];
+            gb[2] = 0;
             ok = true;
         }
     d1:
         rt_moe_drop(st, gb[0]); rt_moe_drop(st, gb[1]); rt_moe_drop(st, gb[2]);
-        rt_moe_drop(st, ub[0]); rt_moe_drop(st, ub[1]);
-        rt_moe_drop(st, sorted_y); rt_moe_drop(st, sorted_x);
+        rt_moe_drop(st, ub[0]);
+        rt_moe_drop(st, ub[1]);
+        rt_moe_drop(st, sorted_y);
+        rt_moe_drop(st, sorted_x);
         for (int i = 0; i < 7; ++i) rt_moe_drop(st, route[i]);
-        if (!ok) { for (int i = 0; i < 5; ++i) { rt_moe_drop(st, outs[i]); outs[i] = 0; } }
+        if (!ok)
+            for (int i = 0; i < 5; ++i) {
+                rt_moe_drop(st, outs[i]);
+                outs[i] = 0;
+            }
         return ok;
     }
 
-    /* Multi-GPU EP-N forward + backward: 1-chunk sync or 2-chunk async overlapped NCCL_ALLTOALL_ASYNC */
-    if (s.tokens < 1) {
+    if (s.tokens < 1)
         return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N fwd/bwd requires tokens >= 1");
-    }
-    if (overlap && st->cu.is_capturing) {
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N overlap is not allowed during CUDA Graph capture");
-    }
-    const int nchunks = (overlap && s.tokens >= 2) ? 2 : 1;
+    if (overlap && st->cu.is_capturing)
+        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                           "MoE EP-N overlap is not allowed during CUDA Graph capture");
+    const int nchunks = (int)sp.out_nchunks;
     RtCudaStreamsState *ss = NULL;
     int evs[6] = { -1, -1, -1, -1, -1, -1 };
     RtMoeEpChunk ch[2];
     memset(ch, 0, sizeof(ch));
     uint64_t full_route[7] = {0}, full_dw = 0;
     bool ok = false;
-    const size_t row_bytes = (size_t)s.dim * rt_dtype_size(dtype);
-    const size_t logit_row_bytes = (size_t)s.experts * rt_dtype_size(sl->dtype);
+    const size_t rb = (size_t)s.dim * rt_dtype_size(dtype), lrb = (size_t)s.experts * rt_dtype_size(sl[1]->dtype);
     const int first = pg->rank * local;
 
     if (nchunks == 2) {
         ss = rt_streams_ensure(st, errcode, errbuf, errsz);
         if (!ss) return false;
-        for (int e = 0; e < 6; ++e) {
-            evs[e] = rt_scale8_temp_event_alloc(st, ss, errcode, errbuf, errsz);
-            if (evs[e] < 0) goto cleanup;
-        }
-        /* Full-batch router metadata for exact aux_grad dlogits parity */
+        for (int e = 0; e < 6; ++e)
+            if ((evs[e] = rt_scale8_temp_event_alloc(st, ss, errcode, errbuf, errsz)) < 0) goto cleanup;
         if (!rt_moe_route(st, ins[1], s.tokens, s.experts, s.topk, full_route, errcode, errbuf, errsz)) goto cleanup;
-        int t0 = s.tokens / 2, t1 = s.tokens - t0;
-        ch[0].tokens = t0; ch[0].tok_off = 0;
-        ch[1].tokens = t1; ch[1].tok_off = t0;
+        int t0 = (int)sp.out_t0;
+        ch[0].tokens = t0;
+        ch[0].tok_off = 0;
+        ch[1].tokens = s.tokens - t0;
+        ch[1].tok_off = t0;
         for (int c = 0; c < 2; ++c) {
             CUdeviceptr px = rt_moe_alloc(st, dtype, (int64_t)ch[c].tokens * s.dim, &ch[c].x_h, errcode, errbuf, errsz);
-            CUdeviceptr pl = px ? rt_moe_alloc(st, sl->dtype, (int64_t)ch[c].tokens * s.experts, &ch[c].logits_h, errcode, errbuf, errsz) : 0;
+            CUdeviceptr pl = px ? rt_moe_alloc(st, sl[1]->dtype, (int64_t)ch[c].tokens * s.experts, &ch[c].logits_h,
+                                               errcode, errbuf, errsz)
+                                : 0;
             CUdeviceptr pdy = pl ? rt_moe_alloc(st, dtype, (int64_t)ch[c].tokens * s.dim, &ch[c].dy_h, errcode, errbuf, errsz) : 0;
-            if (!pdy) goto cleanup;
-            if (!rt_moe_ep_copy(st, px, sx->dev_ptr + (size_t)ch[c].tok_off * row_bytes, (size_t)ch[c].tokens * row_bytes, errcode, errbuf, errsz) ||
-                !rt_moe_ep_copy(st, pl, sl->dev_ptr + (size_t)ch[c].tok_off * logit_row_bytes, (size_t)ch[c].tokens * logit_row_bytes, errcode, errbuf, errsz) ||
-                !rt_moe_ep_copy(st, pdy, sdy->dev_ptr + (size_t)ch[c].tok_off * row_bytes, (size_t)ch[c].tokens * row_bytes, errcode, errbuf, errsz))
+            if (!pdy ||
+                !rt_moe_ep_copy(st, px, sl[0]->dev_ptr + (size_t)ch[c].tok_off * rb, (size_t)ch[c].tokens * rb, errcode,
+                                errbuf, errsz) ||
+                !rt_moe_ep_copy(st, pl, sl[1]->dev_ptr + (size_t)ch[c].tok_off * lrb, (size_t)ch[c].tokens * lrb,
+                                errcode, errbuf, errsz) ||
+                !rt_moe_ep_copy(st, pdy, sl[4]->dev_ptr + (size_t)ch[c].tok_off * rb, (size_t)ch[c].tokens * rb,
+                                errcode, errbuf, errsz))
                 goto cleanup;
         }
     } else {
-        ch[0].tokens = s.tokens; ch[0].tok_off = 0;
-        ch[0].x_h = ins[0]; ch[0].logits_h = ins[1]; ch[0].dy_h = ins[4];
+        ch[0].tokens = s.tokens;
+        ch[0].x_h = ins[0];
+        ch[0].logits_h = ins[1];
+        ch[0].dy_h = ins[4];
     }
 
-    /* Route, permute, and plan each chunk */
     for (int c = 0; c < nchunks; ++c) {
         RtMoeLayerShape cs = s;
         cs.tokens = ch[c].tokens;
         if (!rt_moe_route(st, ch[c].logits_h, cs.tokens, cs.experts, cs.topk, ch[c].route, errcode, errbuf, errsz) ||
-            !rt_moe_permute(st, ch[c].x_h, ch[c].route[5], cs.tokens, cs.topk, cs.dim, &ch[c].sorted_x, errcode, errbuf, errsz) ||
-            !rt_moe_epn_plan(st, pg, pg_id, seq + c, dtype, cs, ch[c].route[3], ch[c].counts,
-                             ch[c].source_offsets, ch[c].expert_offsets, &ch[c].capacity, errcode, errbuf, errsz))
+            !rt_moe_permute(st, ch[c].x_h, ch[c].route[5], cs.tokens, cs.topk, cs.dim, &ch[c].sorted_x, errcode, errbuf,
+                            errsz) ||
+            !rt_moe_epn_plan(st, pg, pg_id, seq + c, dtype, cs, ch[c].route[3], ch[c].counts, ch[c].source_offsets,
+                             ch[c].expert_offsets, &ch[c].capacity, errcode, errbuf, errsz))
             goto cleanup;
         ch[c].rows = ch[c].expert_offsets[local];
         if (!rt_moe_alloc(st, DT_I32, local + 1, &ch[c].offs_h, errcode, errbuf, errsz) ||
             !dist_host_to_slot(st, rt_lookup_handle(st, ch[c].offs_h), ch[c].expert_offsets,
                                (size_t)(local + 1) * sizeof(int32_t), errcode, errbuf, errsz)) goto cleanup;
         int64_t padded = 0;
-        if (__builtin_mul_overflow((int64_t)W * (int64_t)ch[c].capacity, (int64_t)s.dim, &padded)) {
+        if (!s8_as_moe_padded_numel(W, ch[c].capacity, s.dim, (uint8_t *)&padded, 8)) {
             rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP-N padded buffer overflow");
             goto cleanup;
         }
+        int64_t td = (int64_t)ch[c].tokens * s.topk * s.dim;
         if (!rt_moe_alloc(st, dtype, padded, &ch[c].send_f, errcode, errbuf, errsz) ||
             !rt_moe_alloc(st, dtype, padded, &ch[c].recv_f, errcode, errbuf, errsz) ||
             !rt_moe_alloc(st, dtype, padded, &ch[c].ret_f, errcode, errbuf, errsz) ||
-            !rt_moe_alloc(st, dtype, (int64_t)ch[c].tokens * s.topk * s.dim, &ch[c].sorted_y, errcode, errbuf, errsz) ||
-            !rt_moe_alloc(st, dtype, (int64_t)ch[c].tokens * s.topk * s.dim, &ch[c].dsorted_x, errcode, errbuf, errsz) ||
+            !rt_moe_alloc(st, dtype, td, &ch[c].sorted_y, errcode, errbuf, errsz) ||
+            !rt_moe_alloc(st, dtype, td, &ch[c].dsorted_x, errcode, errbuf, errsz) ||
             !rt_moe_alloc(st, dtype, padded, &ch[c].send_b, errcode, errbuf, errsz) ||
             !rt_moe_alloc(st, dtype, padded, &ch[c].recv_b, errcode, errbuf, errsz) ||
-            !rt_moe_alloc(st, dtype, padded, &ch[c].ret_b, errcode, errbuf, errsz)) goto cleanup;
-        if (ch[c].rows > 0) {
-            if (!rt_moe_alloc(st, dtype, (int64_t)ch[c].rows * s.dim, &ch[c].local_x, errcode, errbuf, errsz) ||
-                !rt_moe_alloc(st, dtype, (int64_t)ch[c].rows * s.dim, &ch[c].local_y, errcode, errbuf, errsz) ||
-                !rt_moe_alloc(st, dtype, (int64_t)ch[c].rows * s.dim, &ch[c].local_dy, errcode, errbuf, errsz))
-                goto cleanup;
-        }
+            !rt_moe_alloc(st, dtype, padded, &ch[c].ret_b, errcode, errbuf, errsz))
+            goto cleanup;
+        if (ch[c].rows > 0 &&
+            (!rt_moe_alloc(st, dtype, (int64_t)ch[c].rows * s.dim, &ch[c].local_x, errcode, errbuf, errsz) ||
+             !rt_moe_alloc(st, dtype, (int64_t)ch[c].rows * s.dim, &ch[c].local_y, errcode, errbuf, errsz) ||
+             !rt_moe_alloc(st, dtype, (int64_t)ch[c].rows * s.dim, &ch[c].local_dy, errcode, errbuf, errsz)))
+            goto cleanup;
     }
 
     if (nchunks == 1) {
-        /* 1-chunk forward */
         RtMoeEpChunk *c = &ch[0];
+        uint64_t tmp_h = 0;
         if (c->capacity > 0) {
-            uint64_t tmp_h = 0;
-            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->send_f)->dev_ptr, rt_lookup_handle(st, c->sorted_x)->dev_ptr,
-                                 c->source_offsets, local, c->capacity, row_bytes, false, errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall(st, pg_id, seq + 2, c->send_f, c->recv_f, &tmp_h, errcode, errbuf, errsz)) goto cleanup;
-            if (c->rows > 0) {
-                if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->recv_f)->dev_ptr, rt_lookup_handle(st, c->local_x)->dev_ptr,
-                                        c->counts, c->expert_offsets, first, local, c->capacity, row_bytes, false,
-                                        errcode, errbuf, errsz) ||
-                    !rt_moe_experts(st, dtype, rt_lookup_handle(st, c->local_x)->dev_ptr, sg->dev_ptr, sd->dev_ptr,
-                                    rt_lookup_handle(st, c->local_y)->dev_ptr, c->expert_offsets, c->rows, local,
-                                    s.dim, s.hidden, errcode, errbuf, errsz)) goto cleanup;
-            }
+            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->send_f)->dev_ptr,
+                                 rt_lookup_handle(st, c->sorted_x)->dev_ptr, c->source_offsets, local, c->capacity, rb,
+                                 false, errcode, errbuf, errsz) ||
+                !rt_nccl_alltoall(st, pg_id, seq + 2, c->send_f, c->recv_f, &tmp_h, errcode, errbuf, errsz))
+                goto cleanup;
+            if (c->rows > 0 &&
+                (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->recv_f)->dev_ptr,
+                                     rt_lookup_handle(st, c->local_x)->dev_ptr, c->counts, c->expert_offsets, first,
+                                     local, c->capacity, rb, false, errcode, errbuf, errsz) ||
+                 !rt_moe_experts(st, dtype, rt_lookup_handle(st, c->local_x)->dev_ptr, sl[2]->dev_ptr, sl[3]->dev_ptr,
+                                 rt_lookup_handle(st, c->local_y)->dev_ptr, c->expert_offsets, c->rows, local, s.dim,
+                                 s.hidden, errcode, errbuf, errsz)))
+                goto cleanup;
             if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->send_f)->dev_ptr,
-                                    c->rows ? rt_lookup_handle(st, c->local_y)->dev_ptr : 0,
-                                    c->counts, c->expert_offsets, first, local, c->capacity, row_bytes, true,
-                                    errcode, errbuf, errsz) ||
+                                    c->rows ? rt_lookup_handle(st, c->local_y)->dev_ptr : 0, c->counts,
+                                    c->expert_offsets, first, local, c->capacity, rb, true, errcode, errbuf, errsz) ||
                 !rt_nccl_alltoall(st, pg_id, seq + 3, c->send_f, c->ret_f, &tmp_h, errcode, errbuf, errsz) ||
-                !rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->ret_f)->dev_ptr, rt_lookup_handle(st, c->sorted_y)->dev_ptr,
-                                 c->source_offsets, local, c->capacity, row_bytes, true, errcode, errbuf, errsz)) goto cleanup;
+                !rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->ret_f)->dev_ptr,
+                                 rt_lookup_handle(st, c->sorted_y)->dev_ptr, c->source_offsets, local, c->capacity, rb,
+                                 true, errcode, errbuf, errsz))
+                goto cleanup;
         }
-        if (!rt_moe_combine(st, c->sorted_y, c->route[5], c->route[1], s.tokens, s.topk, s.dim, &outs[0],
-                            errcode, errbuf, errsz)) goto cleanup;
-        /* 1-chunk backward */
+        if (!rt_moe_combine(st, c->sorted_y, c->route[5], c->route[1], s.tokens, s.topk, s.dim, &outs[0], errcode,
+                            errbuf, errsz))
+            goto cleanup;
         uint64_t uin[4] = { ins[4], c->sorted_y, c->route[5], c->route[1] }, ub[2] = {0};
         if (!rt_moe_unperm_bwd(st, uin, s.tokens, s.topk, s.dim, ub, errcode, errbuf, errsz)) goto cleanup;
         c->dsorted_y = ub[0]; c->dweights = ub[1];
         uint64_t rin[5] = { c->route[2], c->route[0], c->route[1], c->route[3], c->dweights };
         if (!rt_moe_router_bwd(st, rin, s.tokens, s.experts, s.topk, aux_grad, &outs[2], errcode, errbuf, errsz)) goto cleanup;
         if (c->capacity > 0) {
-            uint64_t tmp_h = 0, gb[3] = {0};
-            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->send_b)->dev_ptr, rt_lookup_handle(st, c->dsorted_y)->dev_ptr,
-                                 c->source_offsets, local, c->capacity, row_bytes, false, errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall(st, pg_id, seq + 4, c->send_b, c->recv_b, &tmp_h, errcode, errbuf, errsz)) goto cleanup;
+            uint64_t gb[3] = {0};
+            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->send_b)->dev_ptr,
+                                 rt_lookup_handle(st, c->dsorted_y)->dev_ptr, c->source_offsets, local, c->capacity, rb,
+                                 false, errcode, errbuf, errsz) ||
+                !rt_nccl_alltoall(st, pg_id, seq + 4, c->send_b, c->recv_b, &tmp_h, errcode, errbuf, errsz))
+                goto cleanup;
             if (c->rows > 0) {
-                if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->recv_b)->dev_ptr, rt_lookup_handle(st, c->local_dy)->dev_ptr,
-                                        c->counts, c->expert_offsets, first, local, c->capacity, row_bytes, false,
-                                        errcode, errbuf, errsz)) goto cleanup;
+                if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->recv_b)->dev_ptr,
+                                        rt_lookup_handle(st, c->local_dy)->dev_ptr, c->counts, c->expert_offsets, first,
+                                        local, c->capacity, rb, false, errcode, errbuf, errsz))
+                    goto cleanup;
                 uint64_t bin[5] = { c->local_x, c->local_dy, c->offs_h, ins[2], ins[3] };
                 if (!rt_moe_grouped_bwd(st, dtype, bin, c->rows, local, s.dim, s.hidden, gb, errcode, errbuf, errsz)) goto cleanup;
                 c->local_dx = gb[0]; outs[3] = gb[1]; outs[4] = gb[2];
-            } else {
-                CUdeviceptr dg = rt_moe_alloc(st, dtype, weights, &outs[3], errcode, errbuf, errsz);
-                CUdeviceptr dd = dg ? rt_moe_alloc(st, dtype, weights / 2, &outs[4], errcode, errbuf, errsz) : 0;
-                if (!dd || !rt_moe_zero(st, dg, (size_t)weights * rt_dtype_size(dtype), errcode, errbuf, errsz) ||
-                    !rt_moe_zero(st, dd, (size_t)(weights / 2) * rt_dtype_size(dtype), errcode, errbuf, errsz)) goto cleanup;
-            }
+            } else if (!rt_moe_epn_zero_grads(st, dtype, weights, &outs[3], &outs[4], errcode, errbuf, errsz))
+                goto cleanup;
             if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, c->send_b)->dev_ptr,
-                                    c->rows ? rt_lookup_handle(st, c->local_dx)->dev_ptr : 0,
-                                    c->counts, c->expert_offsets, first, local, c->capacity, row_bytes, true,
-                                    errcode, errbuf, errsz) ||
+                                    c->rows ? rt_lookup_handle(st, c->local_dx)->dev_ptr : 0, c->counts,
+                                    c->expert_offsets, first, local, c->capacity, rb, true, errcode, errbuf, errsz) ||
                 !rt_nccl_alltoall(st, pg_id, seq + 5, c->send_b, c->ret_b, &tmp_h, errcode, errbuf, errsz) ||
-                !rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->ret_b)->dev_ptr, rt_lookup_handle(st, c->dsorted_x)->dev_ptr,
-                                 c->source_offsets, local, c->capacity, row_bytes, true, errcode, errbuf, errsz)) goto cleanup;
-        } else {
-            CUdeviceptr dg = rt_moe_alloc(st, dtype, weights, &outs[3], errcode, errbuf, errsz);
-            CUdeviceptr dd = dg ? rt_moe_alloc(st, dtype, weights / 2, &outs[4], errcode, errbuf, errsz) : 0;
-            if (!dd || !rt_moe_zero(st, dg, (size_t)weights * rt_dtype_size(dtype), errcode, errbuf, errsz) ||
-                !rt_moe_zero(st, dd, (size_t)(weights / 2) * rt_dtype_size(dtype), errcode, errbuf, errsz)) goto cleanup;
-        }
-        if (!rt_moe_combine(st, c->dsorted_x, c->route[5], 0, s.tokens, s.topk, s.dim, &outs[1],
-                            errcode, errbuf, errsz)) goto cleanup;
+                !rt_moe_epn_pack(st, W, rt_lookup_handle(st, c->ret_b)->dev_ptr,
+                                 rt_lookup_handle(st, c->dsorted_x)->dev_ptr, c->source_offsets, local, c->capacity, rb,
+                                 true, errcode, errbuf, errsz))
+                goto cleanup;
+        } else if (!rt_moe_epn_zero_grads(st, dtype, weights, &outs[3], &outs[4], errcode, errbuf, errsz))
+            goto cleanup;
+        if (!rt_moe_combine(st, c->dsorted_x, c->route[5], 0, s.tokens, s.topk, s.dim, &outs[1], errcode, errbuf,
+                            errsz))
+            goto cleanup;
         ok = true;
     } else {
-        /* 2-chunk pipelined async overlapped NCCL_ALLTOALL_ASYNC forward + backward! */
-        /* evs[0]=pack_a, evs[1]=disp_a, evs[2]=pack_b, evs[3]=disp_b, evs[4]=exp_a/comb_a, evs[5]=exp_b/comb_b */
-        /* FWD Stage 1: pack A -> async dispatch A || pack B -> async dispatch B */
-        if (ch[0].capacity > 0) {
-            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[0].send_f)->dev_ptr, rt_lookup_handle(st, ch[0].sorted_x)->dev_ptr,
-                                 ch[0].source_offsets, local, ch[0].capacity, row_bytes, false, errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[0], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[0].send_f, ch[0].recv_f, evs[0], evs[1], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        if (ch[1].capacity > 0) {
-            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[1].send_f)->dev_ptr, rt_lookup_handle(st, ch[1].sorted_x)->dev_ptr,
-                                 ch[1].source_offsets, local, ch[1].capacity, row_bytes, false, errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[2], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[1].send_f, ch[1].recv_f, evs[2], evs[3], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        /* FWD Stage 2: wait disp A -> experts A (overlaps disp B!) -> async combine A */
-        if (ch[0].capacity > 0) {
-            if (!rt_streams_wait_event_on(st, ss, st->cu.stream, evs[1], errcode, errbuf, errsz)) goto cleanup;
-            if (ch[0].rows > 0) {
-                if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[0].recv_f)->dev_ptr, rt_lookup_handle(st, ch[0].local_x)->dev_ptr,
-                                        ch[0].counts, ch[0].expert_offsets, first, local, ch[0].capacity, row_bytes, false,
-                                        errcode, errbuf, errsz) ||
-                    !rt_moe_experts(st, dtype, rt_lookup_handle(st, ch[0].local_x)->dev_ptr, sg->dev_ptr, sd->dev_ptr,
-                                    rt_lookup_handle(st, ch[0].local_y)->dev_ptr, ch[0].expert_offsets, ch[0].rows, local,
-                                    s.dim, s.hidden, errcode, errbuf, errsz)) goto cleanup;
-            }
-            if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[0].send_f)->dev_ptr,
-                                    ch[0].rows ? rt_lookup_handle(st, ch[0].local_y)->dev_ptr : 0,
-                                    ch[0].counts, ch[0].expert_offsets, first, local, ch[0].capacity, row_bytes, true,
-                                    errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[0], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[0].send_f, ch[0].ret_f, evs[0], evs[4], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        /* FWD Stage 3: wait disp B -> experts B (overlaps combine A!) -> async combine B */
-        if (ch[1].capacity > 0) {
-            if (!rt_streams_wait_event_on(st, ss, st->cu.stream, evs[3], errcode, errbuf, errsz)) goto cleanup;
-            if (ch[1].rows > 0) {
-                if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[1].recv_f)->dev_ptr, rt_lookup_handle(st, ch[1].local_x)->dev_ptr,
-                                        ch[1].counts, ch[1].expert_offsets, first, local, ch[1].capacity, row_bytes, false,
-                                        errcode, errbuf, errsz) ||
-                    !rt_moe_experts(st, dtype, rt_lookup_handle(st, ch[1].local_x)->dev_ptr, sg->dev_ptr, sd->dev_ptr,
-                                    rt_lookup_handle(st, ch[1].local_y)->dev_ptr, ch[1].expert_offsets, ch[1].rows, local,
-                                    s.dim, s.hidden, errcode, errbuf, errsz)) goto cleanup;
-            }
-            if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[1].send_f)->dev_ptr,
-                                    ch[1].rows ? rt_lookup_handle(st, ch[1].local_y)->dev_ptr : 0,
-                                    ch[1].counts, ch[1].expert_offsets, first, local, ch[1].capacity, row_bytes, true,
-                                    errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[2], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[1].send_f, ch[1].ret_f, evs[2], evs[5], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        /* FWD Stage 4 + BWD Stage 1: unpack & combine A + unperm_bwd A + async bwd dispatch A (overlaps combine B!) */
-        if (ch[0].capacity > 0 && !rt_streams_wait_event_on(st, ss, st->cu.stream, evs[4], errcode, errbuf, errsz)) goto cleanup;
-        if (ch[0].capacity > 0 &&
-            !rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[0].ret_f)->dev_ptr, rt_lookup_handle(st, ch[0].sorted_y)->dev_ptr,
-                             ch[0].source_offsets, local, ch[0].capacity, row_bytes, true, errcode, errbuf, errsz)) goto cleanup;
-        if (!rt_moe_combine(st, ch[0].sorted_y, ch[0].route[5], ch[0].route[1], ch[0].tokens, s.topk, s.dim, &ch[0].out_h,
-                            errcode, errbuf, errsz)) goto cleanup;
-        {
-            uint64_t uin[4] = { ch[0].dy_h, ch[0].sorted_y, ch[0].route[5], ch[0].route[1] }, ub[2] = {0};
-            if (!rt_moe_unperm_bwd(st, uin, ch[0].tokens, s.topk, s.dim, ub, errcode, errbuf, errsz)) goto cleanup;
-            ch[0].dsorted_y = ub[0]; ch[0].dweights = ub[1];
-        }
-        if (ch[0].capacity > 0) {
-            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[0].send_b)->dev_ptr, rt_lookup_handle(st, ch[0].dsorted_y)->dev_ptr,
-                                 ch[0].source_offsets, local, ch[0].capacity, row_bytes, false, errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[0], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[0].send_b, ch[0].recv_b, evs[0], evs[1], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        /* Finish combine B + unperm_bwd B + async bwd dispatch B (overlaps bwd dispatch A!) */
-        if (ch[1].capacity > 0 && !rt_streams_wait_event_on(st, ss, st->cu.stream, evs[5], errcode, errbuf, errsz)) goto cleanup;
-        if (ch[1].capacity > 0 &&
-            !rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[1].ret_f)->dev_ptr, rt_lookup_handle(st, ch[1].sorted_y)->dev_ptr,
-                             ch[1].source_offsets, local, ch[1].capacity, row_bytes, true, errcode, errbuf, errsz)) goto cleanup;
-        if (!rt_moe_combine(st, ch[1].sorted_y, ch[1].route[5], ch[1].route[1], ch[1].tokens, s.topk, s.dim, &ch[1].out_h,
-                            errcode, errbuf, errsz)) goto cleanup;
-        {
-            uint64_t uin[4] = { ch[1].dy_h, ch[1].sorted_y, ch[1].route[5], ch[1].route[1] }, ub[2] = {0};
-            if (!rt_moe_unperm_bwd(st, uin, ch[1].tokens, s.topk, s.dim, ub, errcode, errbuf, errsz)) goto cleanup;
-            ch[1].dsorted_y = ub[0]; ch[1].dweights = ub[1];
-        }
-        if (ch[1].capacity > 0) {
-            if (!rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[1].send_b)->dev_ptr, rt_lookup_handle(st, ch[1].dsorted_y)->dev_ptr,
-                                 ch[1].source_offsets, local, ch[1].capacity, row_bytes, false, errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[2], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[1].send_b, ch[1].recv_b, evs[2], evs[3], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        /* Assemble full out and full router backward dlogits */
+        if (!rt_moe_epn_async_send_pack(st, ss, pg_id, W, local, rb, &ch[0], ch[0].send_f, ch[0].recv_f, ch[0].sorted_x,
+                                        evs[0], evs[1], errcode, errbuf, errsz) ||
+            !rt_moe_epn_async_send_pack(st, ss, pg_id, W, local, rb, &ch[1], ch[1].send_f, ch[1].recv_f, ch[1].sorted_x,
+                                        evs[2], evs[3], errcode, errbuf, errsz) ||
+            !rt_moe_epn_async_experts_fwd(st, ss, pg_id, W, first, local, dtype, s, rb, sl[2]->dev_ptr, sl[3]->dev_ptr,
+                                          &ch[0], evs[1], evs[0], evs[4], errcode, errbuf, errsz) ||
+            !rt_moe_epn_async_experts_fwd(st, ss, pg_id, W, first, local, dtype, s, rb, sl[2]->dev_ptr, sl[3]->dev_ptr,
+                                          &ch[1], evs[3], evs[2], evs[5], errcode, errbuf, errsz) ||
+            !rt_moe_epn_async_fwd_finish_bwd_start(st, ss, pg_id, W, local, s, rb, &ch[0], evs[4], evs[0], evs[1],
+                                                   errcode, errbuf, errsz) ||
+            !rt_moe_epn_async_fwd_finish_bwd_start(st, ss, pg_id, W, local, s, rb, &ch[1], evs[5], evs[2], evs[3],
+                                                   errcode, errbuf, errsz))
+            goto cleanup;
         CUdeviceptr pout = rt_moe_alloc(st, dtype, (int64_t)s.tokens * s.dim, &outs[0], errcode, errbuf, errsz);
         CUdeviceptr pdw = pout ? rt_moe_alloc(st, DT_F32, (int64_t)s.tokens * s.topk, &full_dw, errcode, errbuf, errsz) : 0;
         if (!pdw) goto cleanup;
         for (int c = 0; c < 2; ++c) {
-            if (!rt_moe_ep_copy(st, pout + (size_t)ch[c].tok_off * row_bytes,
-                                rt_lookup_handle(st, ch[c].out_h)->dev_ptr, (size_t)ch[c].tokens * row_bytes,
-                                errcode, errbuf, errsz) ||
+            if (!rt_moe_ep_copy(st, pout + (size_t)ch[c].tok_off * rb, rt_lookup_handle(st, ch[c].out_h)->dev_ptr,
+                                (size_t)ch[c].tokens * rb, errcode, errbuf, errsz) ||
                 !rt_moe_ep_copy(st, pdw + (size_t)ch[c].tok_off * (size_t)s.topk * sizeof(float),
                                 rt_lookup_handle(st, ch[c].dweights)->dev_ptr,
                                 (size_t)ch[c].tokens * (size_t)s.topk * sizeof(float), errcode, errbuf, errsz))
                 goto cleanup;
         }
-        {
-            uint64_t rin[5] = { full_route[2], full_route[0], full_route[1], full_route[3], full_dw };
-            if (!rt_moe_router_bwd(st, rin, s.tokens, s.experts, s.topk, aux_grad, &outs[2], errcode, errbuf, errsz))
+        uint64_t rin[5] = {full_route[2], full_route[0], full_route[1], full_route[3], full_dw};
+        if (!rt_moe_router_bwd(st, rin, s.tokens, s.experts, s.topk, aux_grad, &outs[2], errcode, errbuf, errsz) ||
+            !rt_moe_epn_async_experts_bwd(st, ss, pg_id, W, first, local, dtype, s, rb, weights, ins[2], ins[3], &ch[0],
+                                          NULL, evs[1], evs[0], evs[4], errcode, errbuf, errsz) ||
+            !rt_moe_epn_async_experts_bwd(st, ss, pg_id, W, first, local, dtype, s, rb, weights, ins[2], ins[3], &ch[1],
+                                          &ch[0], evs[3], evs[2], evs[5], errcode, errbuf, errsz))
+            goto cleanup;
+        int wait_ev[2] = {evs[4], evs[5]};
+        for (int c = 0; c < 2; ++c) {
+            if (ch[c].capacity > 0 &&
+                (!rt_streams_wait_event_on(st, ss, st->cu.stream, wait_ev[c], errcode, errbuf, errsz) ||
+                 !rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[c].ret_b)->dev_ptr,
+                                  rt_lookup_handle(st, ch[c].dsorted_x)->dev_ptr, ch[c].source_offsets, local,
+                                  ch[c].capacity, rb, true, errcode, errbuf, errsz)))
+                goto cleanup;
+            if (!rt_moe_combine(st, ch[c].dsorted_x, ch[c].route[5], 0, ch[c].tokens, s.topk, s.dim, &ch[c].dx_h,
+                                errcode, errbuf, errsz))
                 goto cleanup;
         }
-        /* BWD Stage 2: wait bwd disp A -> experts_bwd A (overlaps bwd disp B!) -> async bwd combine A */
-        if (ch[0].capacity > 0 && !rt_streams_wait_event_on(st, ss, st->cu.stream, evs[1], errcode, errbuf, errsz)) goto cleanup;
-        if (ch[0].rows > 0) {
-            uint64_t gb[3] = {0};
-            if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[0].recv_b)->dev_ptr, rt_lookup_handle(st, ch[0].local_dy)->dev_ptr,
-                                    ch[0].counts, ch[0].expert_offsets, first, local, ch[0].capacity, row_bytes, false,
-                                    errcode, errbuf, errsz)) goto cleanup;
-            uint64_t bin[5] = { ch[0].local_x, ch[0].local_dy, ch[0].offs_h, ins[2], ins[3] };
-            if (!rt_moe_grouped_bwd(st, dtype, bin, ch[0].rows, local, s.dim, s.hidden, gb, errcode, errbuf, errsz)) goto cleanup;
-            ch[0].local_dx = gb[0]; ch[0].dgate_h = gb[1]; ch[0].ddown_h = gb[2];
-        } else {
-            CUdeviceptr dg = rt_moe_alloc(st, dtype, weights, &ch[0].dgate_h, errcode, errbuf, errsz);
-            CUdeviceptr dd = dg ? rt_moe_alloc(st, dtype, weights / 2, &ch[0].ddown_h, errcode, errbuf, errsz) : 0;
-            if (!dd || !rt_moe_zero(st, dg, (size_t)weights * rt_dtype_size(dtype), errcode, errbuf, errsz) ||
-                !rt_moe_zero(st, dd, (size_t)(weights / 2) * rt_dtype_size(dtype), errcode, errbuf, errsz)) goto cleanup;
-        }
-        if (ch[0].capacity > 0) {
-            if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[0].send_b)->dev_ptr,
-                                    ch[0].rows ? rt_lookup_handle(st, ch[0].local_dx)->dev_ptr : 0,
-                                    ch[0].counts, ch[0].expert_offsets, first, local, ch[0].capacity, row_bytes, true,
-                                    errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[0], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[0].send_b, ch[0].ret_b, evs[0], evs[4], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        /* BWD Stage 3: wait bwd disp B -> experts_bwd B (overlaps bwd combine A!) -> async bwd combine B */
-        if (ch[1].capacity > 0 && !rt_streams_wait_event_on(st, ss, st->cu.stream, evs[3], errcode, errbuf, errsz)) goto cleanup;
-        if (ch[1].rows > 0) {
-            uint64_t gb[3] = {0};
-            if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[1].recv_b)->dev_ptr, rt_lookup_handle(st, ch[1].local_dy)->dev_ptr,
-                                    ch[1].counts, ch[1].expert_offsets, first, local, ch[1].capacity, row_bytes, false,
-                                    errcode, errbuf, errsz)) goto cleanup;
-            uint64_t bin[5] = { ch[1].local_x, ch[1].local_dy, ch[1].offs_h, ins[2], ins[3] };
-            if (!rt_moe_grouped_bwd(st, dtype, bin, ch[1].rows, local, s.dim, s.hidden, gb, errcode, errbuf, errsz)) goto cleanup;
-            ch[1].local_dx = gb[0]; ch[1].dgate_h = gb[1]; ch[1].ddown_h = gb[2];
-            if (!rt_scale8_add_inplace(st, ch[0].dgate_h, ch[1].dgate_h, weights, errcode, errbuf, errsz) ||
-                !rt_scale8_add_inplace(st, ch[0].ddown_h, ch[1].ddown_h, weights / 2, errcode, errbuf, errsz)) goto cleanup;
-        }
-        if (ch[1].capacity > 0) {
-            if (!rt_moe_epn_reorder(st, W, rt_lookup_handle(st, ch[1].send_b)->dev_ptr,
-                                    ch[1].rows ? rt_lookup_handle(st, ch[1].local_dx)->dev_ptr : 0,
-                                    ch[1].counts, ch[1].expert_offsets, first, local, ch[1].capacity, row_bytes, true,
-                                    errcode, errbuf, errsz) ||
-                !rt_scale8_ev_record_compute(st, ss, evs[2], errcode, errbuf, errsz) ||
-                !rt_nccl_alltoall_async(st, pg_id, ch[1].send_b, ch[1].ret_b, evs[2], evs[5], errcode, errbuf, errsz))
-                goto cleanup;
-        }
-        /* BWD Stage 4: unpack + permute_bwd A & B -> assemble full dx */
-        if (ch[0].capacity > 0 && !rt_streams_wait_event_on(st, ss, st->cu.stream, evs[4], errcode, errbuf, errsz)) goto cleanup;
-        if (ch[0].capacity > 0 &&
-            !rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[0].ret_b)->dev_ptr, rt_lookup_handle(st, ch[0].dsorted_x)->dev_ptr,
-                             ch[0].source_offsets, local, ch[0].capacity, row_bytes, true, errcode, errbuf, errsz)) goto cleanup;
-        if (!rt_moe_combine(st, ch[0].dsorted_x, ch[0].route[5], 0, ch[0].tokens, s.topk, s.dim, &ch[0].dx_h,
-                            errcode, errbuf, errsz)) goto cleanup;
-        if (ch[1].capacity > 0 && !rt_streams_wait_event_on(st, ss, st->cu.stream, evs[5], errcode, errbuf, errsz)) goto cleanup;
-        if (ch[1].capacity > 0 &&
-            !rt_moe_epn_pack(st, W, rt_lookup_handle(st, ch[1].ret_b)->dev_ptr, rt_lookup_handle(st, ch[1].dsorted_x)->dev_ptr,
-                             ch[1].source_offsets, local, ch[1].capacity, row_bytes, true, errcode, errbuf, errsz)) goto cleanup;
-        if (!rt_moe_combine(st, ch[1].dsorted_x, ch[1].route[5], 0, ch[1].tokens, s.topk, s.dim, &ch[1].dx_h,
-                            errcode, errbuf, errsz)) goto cleanup;
         CUdeviceptr pdx = rt_moe_alloc(st, dtype, (int64_t)s.tokens * s.dim, &outs[1], errcode, errbuf, errsz);
         if (!pdx) goto cleanup;
         for (int c = 0; c < 2; ++c) {
-            if (!rt_moe_ep_copy(st, pdx + (size_t)ch[c].tok_off * row_bytes,
-                                rt_lookup_handle(st, ch[c].dx_h)->dev_ptr, (size_t)ch[c].tokens * row_bytes,
-                                errcode, errbuf, errsz)) goto cleanup;
+            if (!rt_moe_ep_copy(st, pdx + (size_t)ch[c].tok_off * rb, rt_lookup_handle(st, ch[c].dx_h)->dev_ptr,
+                                (size_t)ch[c].tokens * rb, errcode, errbuf, errsz))
+                goto cleanup;
         }
-        outs[3] = ch[0].dgate_h; ch[0].dgate_h = 0;
-        outs[4] = ch[0].ddown_h; ch[0].ddown_h = 0;
+        outs[3] = ch[0].dgate_h;
+        ch[0].dgate_h = 0;
+        outs[4] = ch[0].ddown_h;
+        ch[0].ddown_h = 0;
         ok = true;
     }
 
 cleanup:
     if (nchunks == 2 && ss) {
         char ec_cl[64] = {0}, eb_cl[256] = {0};
-        (void)rt_streams_wait_bounded(st, ss, NULL, NULL, pg_id, "moe epn overlap cleanup",
-                                      ec_cl, eb_cl, sizeof(eb_cl));
+        (void)rt_streams_wait_bounded(st, ss, NULL, NULL, pg_id, "moe epn overlap cleanup", ec_cl, eb_cl,
+                                      sizeof(eb_cl));
         if (!st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
         for (int e = 0; e < 6; ++e) rt_scale8_temp_event_free(st, ss, evs[e]);
     }
     rt_moe_drop(st, full_dw);
     for (int i = 0; i < 7; ++i) rt_moe_drop(st, full_route[i]);
     for (int c = 0; c < nchunks; ++c) rt_moe_ep_chunk_drop(st, &ch[c], nchunks == 2);
-    if (!ok) {
-        for (int i = 0; i < 5; ++i) { rt_moe_drop(st, outs[i]); outs[i] = 0; }
-    }
+    if (!ok)
+        for (int i = 0; i < 5; ++i) {
+            rt_moe_drop(st, outs[i]);
+            outs[i] = 0;
+        }
     return ok;
 }
 
@@ -952,230 +913,176 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
                                            char *errcode, char *errbuf, size_t errsz) {
     if (strcmp(verb, "SCALE8_PREPARE") == 0) {
         if (ntoks != 3) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SCALE8_PREPARE takes no arguments");
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE", "SCALE8_PREPARE takes no arguments");
             return -1;
         }
         return rt_scale8_ensure_mod(st, errcode, errbuf, errsz) ? 1 : -1;
     }
-
     if (strcmp(verb, "RING_ATTN_MERGE") == 0) {
-        uint64_t h_oacc = 0, h_lacc = 0, h_oblk = 0, h_lblk = 0;
+        uint64_t hs[4] = {0};
         int64_t rows = 0;
         int d = 0;
-        if (ntoks != 9 || !rt_parse_u64(toks[3], &h_oacc) || !rt_parse_u64(toks[4], &h_lacc) ||
-            !rt_parse_u64(toks[5], &h_oblk) || !rt_parse_u64(toks[6], &h_lblk) ||
-            !rt_parse_i64(toks[7], &rows) || !rt_parse_int(toks[8], &d) || rows <= 0 || d <= 0) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "RING_ATTN_MERGE expects o_acc lse_acc o_blk lse_blk rows D");
+        if (ntoks != 9 || !rt_parse_u64(toks[3], &hs[0]) || !rt_parse_u64(toks[4], &hs[1]) ||
+            !rt_parse_u64(toks[5], &hs[2]) || !rt_parse_u64(toks[6], &hs[3]) || !rt_parse_i64(toks[7], &rows) ||
+            !rt_parse_int(toks[8], &d)) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE",
+                        "RING_ATTN_MERGE expects o_acc lse_acc o_blk lse_blk rows D");
             return -1;
         }
-        RtSlot *oa = rt_lookup_handle(st, h_oacc), *la = rt_lookup_handle(st, h_lacc);
-        RtSlot *ob = rt_lookup_handle(st, h_oblk), *lb = rt_lookup_handle(st, h_lblk);
-        if (!oa || !la || !ob || !lb) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "RING_ATTN_MERGE: stale handle");
+        RtSlot *sl[4];
+        RtS8SlotDesc ds[4];
+        for (int i = 0; i < 4; ++i) {
+            sl[i] = rt_lookup_handle(st, hs[i]);
+            rt_scale8_fill_slot(&ds[i], sl[i]);
+        }
+        RtS8ArgsDesc ar = {2, rows, d, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        RtS8PlanDesc pl = {0};
+        int64_t rc = s8_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds, (int64_t)sizeof(ds),
+                                   (uint8_t *)&pl, (int64_t)sizeof(pl));
+        if (rc == -4) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE", "RING_ATTN_MERGE expects rows > 0 and D > 0");
             return -1;
         }
-        int64_t need_od = 0;
-        size_t ob_align = (ob->dtype == DT_BF16) ? 2u : 4u;
-        if (!oa->is_cuda || !la->is_cuda || !ob->is_cuda || !lb->is_cuda ||
-            oa->dtype != DT_F32 || la->dtype != DT_F32 || lb->dtype != DT_F32 ||
-            (ob->dtype != DT_F32 && ob->dtype != DT_BF16) ||
-            __builtin_mul_overflow(rows, (int64_t)d, &need_od) ||
-            oa->numel < need_od || ob->numel < need_od || la->numel < rows || lb->numel < rows ||
-            (((uint64_t)oa->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)la->dev_ptr & 3ULL) != 0ULL) ||
-            (((uint64_t)lb->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)ob->dev_ptr & (uint64_t)(ob_align - 1u)) != 0ULL) ||
-            rt_scale8_overlap(oa, la) || rt_scale8_overlap(oa, ob) || rt_scale8_overlap(oa, lb) ||
-            rt_scale8_overlap(la, ob) || rt_scale8_overlap(la, lb)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "RING_ATTN_MERGE: invalid slot dtype, size, alignment, or aliasing");
+        if (rc == -1) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "RING_ATTN_MERGE: stale handle");
             return -1;
         }
-        if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return -1;
+        if (rc < 0) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                        "RING_ATTN_MERGE: invalid slot dtype, size, alignment, or aliasing");
+            return -1;
+        }
         uint64_t urows = (uint64_t)rows;
         uint32_t ud = (uint32_t)d;
-        bool use_v4 = (ob->dtype == DT_BF16) && ((ud & 3u) == 0u) &&
-                      (((uint64_t)oa->dev_ptr & 15ULL) == 0ULL) && (((uint64_t)ob->dev_ptr & 7ULL) == 0ULL);
-        unsigned int gx, bx;
-        CUfunction fn;
-        RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
-        if (use_v4) {
-            uint64_t gx64 = (urows + 3ULL) / 4ULL;
-            gx = (gx64 > 65535ULL) ? 65535u : (unsigned int)gx64;
-            bx = 128u;
-            fn = s8->fn_merge_bf16_v4;
-        } else {
-            gx = (urows > 65535ULL) ? 65535u : (unsigned int)urows;
-            bx = (ud <= 32u) ? 32u : (ud <= 64u ? 64u : 128u);
-            fn = (ob->dtype == DT_BF16) ? s8->fn_merge_bf16 : s8->fn_merge_f32;
-        }
-        void *params[6] = { &oa->dev_ptr, &la->dev_ptr, &ob->dev_ptr, &lb->dev_ptr, &urows, &ud };
-        CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
-        if (r != CUDA_SUCCESS) {
-            rt_cgraph_mark_failed(st);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "RING_ATTN_MERGE launch failed: %d", (int)r);
-            return -1;
-        }
-        st->cuda_launches++;
-        return 1;
+        void *params[6] = {&sl[0]->dev_ptr, &sl[1]->dev_ptr, &sl[2]->dev_ptr, &sl[3]->dev_ptr, &urows, &ud};
+        return rt_scale8_launch(st, (int)pl.fn_idx, (unsigned int)pl.gx, (unsigned int)pl.bx, params, "RING_ATTN_MERGE",
+                                errcode, errbuf, errsz)
+                   ? 1
+                   : -1;
     }
-
     if (strcmp(verb, "RING_ATTN_LSE_TO_NORM") == 0) {
         uint64_t h_lse = 0, h_norm = 0;
         int64_t rows = 0;
         int is_bf16 = 0;
         if (ntoks != 7 || !rt_parse_u64(toks[3], &h_lse) || !rt_parse_u64(toks[4], &h_norm) ||
-            !rt_parse_i64(toks[5], &rows) || !rt_parse_int(toks[6], &is_bf16) ||
-            rows <= 0 || (is_bf16 != 0 && is_bf16 != 1)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "RING_ATTN_LSE_TO_NORM expects lse norm rows is_bf16");
+            !rt_parse_i64(toks[5], &rows) || !rt_parse_int(toks[6], &is_bf16)) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE", "RING_ATTN_LSE_TO_NORM expects lse norm rows is_bf16");
             return -1;
         }
         RtSlot *sl = rt_lookup_handle(st, h_lse), *sn = rt_lookup_handle(st, h_norm);
-        if (!sl || !sn) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "RING_ATTN_LSE_TO_NORM: stale handle");
+        RtS8SlotDesc ds[2];
+        rt_scale8_fill_slot(&ds[0], sl);
+        rt_scale8_fill_slot(&ds[1], sn);
+        RtS8ArgsDesc ar = {3, rows, is_bf16, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        RtS8PlanDesc pl = {0};
+        int64_t rc = s8_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds, (int64_t)sizeof(ds),
+                                   (uint8_t *)&pl, (int64_t)sizeof(pl));
+        if (rc == -4) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE",
+                        "RING_ATTN_LSE_TO_NORM expects rows > 0 and is_bf16 in {0,1}");
             return -1;
         }
-        int64_t need_norm = 0;
-        if (!sl->is_cuda || !sn->is_cuda || sl->dtype != DT_F32 || sn->dtype != DT_F32 ||
-            (((uint64_t)sl->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)sn->dev_ptr & 7ULL) != 0ULL) ||
-            rt_scale8_overlap(sl, sn) || __builtin_mul_overflow(rows, (int64_t)2, &need_norm) ||
-            sl->numel < rows || sn->numel < need_norm) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "RING_ATTN_LSE_TO_NORM: invalid slot dtype, size, alignment, or aliasing");
+        if (rc == -1) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "RING_ATTN_LSE_TO_NORM: stale handle");
             return -1;
         }
-        if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return -1;
+        if (rc < 0) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                        "RING_ATTN_LSE_TO_NORM: invalid slot dtype, size, alignment, or aliasing");
+            return -1;
+        }
         uint64_t urows = (uint64_t)rows;
-        /* origin/main rt_cuda_flash_attn.h uses natural-log norm (score - rn.x) for both f32 and bf16 */
         uint32_t bf = 0u;
-        (void)is_bf16;
-        uint64_t gx64 = (urows + 255ULL) / 256ULL;
-        unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
         void *params[4] = { &sl->dev_ptr, &sn->dev_ptr, &urows, &bf };
-        RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
-        CUresult r = st->cu.cuLaunchKernel(s8->fn_lse_to_norm, gx, 1u, 1u, 256u, 1u, 1u, 0u,
-                                           st->cu.stream, params, NULL);
-        if (r != CUDA_SUCCESS) {
-            rt_cgraph_mark_failed(st);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "RING_ATTN_LSE_TO_NORM launch failed: %d", (int)r);
-            return -1;
-        }
-        st->cuda_launches++;
-        return 1;
+        return rt_scale8_launch(st, (int)pl.fn_idx, (unsigned int)pl.gx, (unsigned int)pl.bx, params,
+                                "RING_ATTN_LSE_TO_NORM", errcode, errbuf, errsz)
+                   ? 1
+                   : -1;
     }
-
     if (strcmp(verb, "SCALE8_ADD_INPLACE") == 0) {
         uint64_t h_dst = 0, h_src = 0;
         int64_t n = 0;
         if (ntoks != 6 || !rt_parse_u64(toks[3], &h_dst) || !rt_parse_u64(toks[4], &h_src) ||
             !rt_parse_i64(toks[5], &n)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE expects dst src n");
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE", "SCALE8_ADD_INPLACE expects dst src n");
             return -1;
         }
         return rt_scale8_add_inplace(st, h_dst, h_src, n, errcode, errbuf, errsz) ? 1 : -1;
     }
-
     if (strcmp(verb, "RING_ATTN_SLICE_SEQ") == 0) {
         uint64_t h_src = 0, h_dst = 0;
         int64_t bh = 0, s_src = 0, s_dst = 0, src_off = 0, dst_off = 0, s_cnt = 0, d = 0;
-        int64_t src_end = 0, dst_end = 0;
         if (ntoks != 12 || !rt_parse_u64(toks[3], &h_src) || !rt_parse_u64(toks[4], &h_dst) ||
             !rt_parse_i64(toks[5], &bh) || !rt_parse_i64(toks[6], &s_src) || !rt_parse_i64(toks[7], &s_dst) ||
-            !rt_parse_i64(toks[8], &src_off) || !rt_parse_i64(toks[9], &dst_off) ||
-            !rt_parse_i64(toks[10], &s_cnt) || !rt_parse_i64(toks[11], &d) ||
-            bh <= 0 || s_src <= 0 || s_dst <= 0 || src_off < 0 || dst_off < 0 || s_cnt <= 0 || d <= 0 ||
-            __builtin_add_overflow(src_off, s_cnt, &src_end) || src_end > s_src ||
-            __builtin_add_overflow(dst_off, s_cnt, &dst_end) || dst_end > s_dst) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "RING_ATTN_SLICE_SEQ expects src dst bh s_src s_dst src_off dst_off s_cnt d");
+            !rt_parse_i64(toks[8], &src_off) || !rt_parse_i64(toks[9], &dst_off) || !rt_parse_i64(toks[10], &s_cnt) ||
+            !rt_parse_i64(toks[11], &d)) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE",
+                        "RING_ATTN_SLICE_SEQ expects src dst bh s_src s_dst src_off dst_off s_cnt d");
             return -1;
         }
         RtSlot *sslot = rt_lookup_handle(st, h_src), *dslot = rt_lookup_handle(st, h_dst);
-        if (!sslot || !dslot) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "RING_ATTN_SLICE_SEQ: stale handle");
+        RtS8SlotDesc ds[2];
+        rt_scale8_fill_slot(&ds[0], sslot);
+        rt_scale8_fill_slot(&ds[1], dslot);
+        RtS8ArgsDesc ar = {4, bh, s_src, s_dst, src_off, dst_off, s_cnt, d, 0, 0, 0, 0};
+        RtS8PlanDesc pl = {0};
+        int64_t rc = s8_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds, (int64_t)sizeof(ds),
+                                   (uint8_t *)&pl, (int64_t)sizeof(pl));
+        if (rc == -4) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE", "RING_ATTN_SLICE_SEQ expects valid positive slice bounds");
             return -1;
         }
-        size_t es = rt_dtype_size(sslot->dtype);
-        int64_t src_bh_s = 0, src_need = 0, dst_bh_s = 0, dst_need = 0;
-        uint64_t d_bytes = 0;
-        if (!sslot->is_cuda || !dslot->is_cuda || rt_scale8_overlap(sslot, dslot) || sslot->dtype != dslot->dtype ||
-            (((uint64_t)sslot->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)dslot->dev_ptr & 3ULL) != 0ULL) ||
-            __builtin_mul_overflow((uint64_t)d, (uint64_t)es, &d_bytes) || (d_bytes % 4ULL) != 0ULL ||
-            __builtin_mul_overflow(bh, s_src, &src_bh_s) || __builtin_mul_overflow(src_bh_s, d, &src_need) ||
-            __builtin_mul_overflow(bh, s_dst, &dst_bh_s) || __builtin_mul_overflow(dst_bh_s, d, &dst_need) ||
-            sslot->numel < src_need || dslot->numel < dst_need) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "RING_ATTN_SLICE_SEQ: incompatible slots, overflow, aliasing, or unaligned D");
+        if (rc == -1) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "RING_ATTN_SLICE_SEQ: stale handle");
             return -1;
         }
-        if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return -1;
+        if (rc < 0) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                        "RING_ATTN_SLICE_SEQ: incompatible slots, overflow, aliasing, or unaligned D");
+            return -1;
+        }
         uint64_t ubh = (uint64_t)bh, uss = (uint64_t)s_src, usd = (uint64_t)s_dst;
-        uint64_t uso = (uint64_t)src_off, udo = (uint64_t)dst_off, usc = (uint64_t)s_cnt;
-        uint64_t udw = d_bytes / 4ULL;
-        uint64_t total_hs = 0, total = 0;
-        if (__builtin_mul_overflow(ubh, usc, &total_hs) || __builtin_mul_overflow(total_hs, udw, &total)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "RING_ATTN_SLICE_SEQ: element count overflow");
-            return -1;
-        }
-        uint64_t gx64 = (total - 1ULL) / 256ULL + 1ULL;
-        unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
+        uint64_t uso = (uint64_t)src_off, udo = (uint64_t)dst_off, usc = (uint64_t)s_cnt, udw = (uint64_t)pl.udw;
         void *params[9] = { &sslot->dev_ptr, &dslot->dev_ptr, &ubh, &uss, &usd, &uso, &udo, &usc, &udw };
-        RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
-        CUresult r = st->cu.cuLaunchKernel(s8->fn_slice_seq, gx, 1u, 1u, 256u, 1u, 1u, 0u,
-                                           st->cu.stream, params, NULL);
-        if (r != CUDA_SUCCESS) {
-            rt_cgraph_mark_failed(st);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "RING_ATTN_SLICE_SEQ launch failed: %d", (int)r);
-            return -1;
-        }
-        st->cuda_launches++;
-        return 1;
+        return rt_scale8_launch(st, (int)pl.fn_idx, (unsigned int)pl.gx, (unsigned int)pl.bx, params,
+                                "RING_ATTN_SLICE_SEQ", errcode, errbuf, errsz)
+                   ? 1
+                   : -1;
     }
-
     if (strcmp(verb, "NCCL_RING_EXCHANGE_ASYNC") == 0) {
         int pg_id = 0, send_peer = 0, recv_peer = 0, wait_eid = 0, done_eid = 0, n_pairs = 0;
         if (ntoks < 9 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &send_peer) ||
             !rt_parse_int(toks[5], &recv_peer) || !rt_parse_int(toks[6], &wait_eid) ||
             !rt_parse_int(toks[7], &done_eid) || !rt_parse_int(toks[8], &n_pairs) ||
             n_pairs < 1 || n_pairs > RT_SCALE8_RING_MAX_PAIRS || ntoks != 9 + 2 * n_pairs) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC expects pg send_peer recv_peer wait_eid done_eid n s0 r0 ...");
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE",
+                        "NCCL_RING_EXCHANGE_ASYNC expects pg send_peer recv_peer wait_eid done_eid n s0 r0 ...");
             return -1;
         }
         uint64_t sh[RT_SCALE8_RING_MAX_PAIRS], rh[RT_SCALE8_RING_MAX_PAIRS];
         for (int i = 0; i < n_pairs; ++i) {
             if (!rt_parse_u64(toks[9 + 2 * i], &sh[i]) || !rt_parse_u64(toks[10 + 2 * i], &rh[i])) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC: invalid handle arg");
+                rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE", "NCCL_RING_EXCHANGE_ASYNC: invalid handle arg");
                 return -1;
             }
         }
-        return rt_nccl_ring_exchange_async(st, pg_id, send_peer, recv_peer, wait_eid, done_eid,
-                                           n_pairs, sh, rh, errcode, errbuf, errsz) ? 1 : -1;
+        return rt_nccl_ring_exchange_async(st, pg_id, send_peer, recv_peer, wait_eid, done_eid, n_pairs, sh, rh,
+                                           errcode, errbuf, errsz)
+                   ? 1
+                   : -1;
     }
-
     if (strcmp(verb, "MOE_EP_N_FORWARD") == 0) {
         int pg_id = -1;
         int64_t seq = 0;
         uint64_t ins[4], out = 0;
         RtMoeLayerShape shape;
         if (ntoks != 14 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq) || seq < 0 ||
-            !rt_parse_u64(toks[5], &ins[0]) || !rt_parse_u64(toks[6], &ins[1]) ||
-            !rt_parse_u64(toks[7], &ins[2]) || !rt_parse_u64(toks[8], &ins[3]) ||
-            !rt_parse_int(toks[9], &shape.tokens) || !rt_parse_int(toks[10], &shape.experts) ||
-            !rt_parse_int(toks[11], &shape.topk) || !rt_parse_int(toks[12], &shape.dim) ||
-            !rt_parse_int(toks[13], &shape.hidden)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "MOE_EP_N_FORWARD expects pg seq x logits gate_up down T E K D F");
+            !rt_parse_u64(toks[5], &ins[0]) || !rt_parse_u64(toks[6], &ins[1]) || !rt_parse_u64(toks[7], &ins[2]) ||
+            !rt_parse_u64(toks[8], &ins[3]) || !rt_parse_int(toks[9], &shape.tokens) ||
+            !rt_parse_int(toks[10], &shape.experts) || !rt_parse_int(toks[11], &shape.topk) ||
+            !rt_parse_int(toks[12], &shape.dim) || !rt_parse_int(toks[13], &shape.hidden)) {
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE",
+                        "MOE_EP_N_FORWARD expects pg seq x logits gate_up down T E K D F");
             return -1;
         }
         RtDistGroup *pg = (pg_id >= 0) ? rt_p2p_group(st, pg_id, errcode, errbuf, errsz) : NULL;
@@ -1188,7 +1095,6 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         snprintf(payload, payload_sz, "%" PRIu64, out);
         return 1;
     }
-
     if (strcmp(verb, "MOE_EP_N_FWD_BWD") == 0) {
         int pg_id = -1, overlap = 0;
         int64_t seq = 0;
@@ -1196,35 +1102,33 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         RtMoeLayerShape shape;
         char *end = NULL;
         if (ntoks != 17 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq) || seq < 0 ||
-            !rt_parse_u64(toks[5], &ins[0]) || !rt_parse_u64(toks[6], &ins[1]) ||
-            !rt_parse_u64(toks[7], &ins[2]) || !rt_parse_u64(toks[8], &ins[3]) ||
-            !rt_parse_u64(toks[9], &ins[4]) ||
+            !rt_parse_u64(toks[5], &ins[0]) || !rt_parse_u64(toks[6], &ins[1]) || !rt_parse_u64(toks[7], &ins[2]) ||
+            !rt_parse_u64(toks[8], &ins[3]) || !rt_parse_u64(toks[9], &ins[4]) ||
             !rt_parse_int(toks[10], &shape.tokens) || !rt_parse_int(toks[11], &shape.experts) ||
             !rt_parse_int(toks[12], &shape.topk) || !rt_parse_int(toks[13], &shape.dim) ||
             !rt_parse_int(toks[14], &shape.hidden) || !rt_parse_int(toks[16], &overlap)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "MOE_EP_N_FWD_BWD expects pg seq x logits gate_up down dy T E K D F aux_grad overlap");
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE",
+                        "MOE_EP_N_FWD_BWD expects pg seq x logits gate_up down dy T E K D F aux_grad overlap");
             return -1;
         }
         float aux_grad = strtof(toks[15], &end);
         if (end == toks[15] || *end != '\0' || !isfinite(aux_grad)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "MOE_EP_N_FWD_BWD: invalid aux_grad");
+            rt_moe_fail(errcode, errbuf, errsz, "ERR_PARSE", "MOE_EP_N_FWD_BWD: invalid aux_grad");
             return -1;
         }
         RtDistGroup *pg = (pg_id >= 0) ? rt_p2p_group(st, pg_id, errcode, errbuf, errsz) : NULL;
         if (pg_id >= 0 && !pg) return -1;
-        bool ok = rt_moe_epn_fwd_bwd_impl(st, pg, pg_id, seq, ins, shape, aux_grad, overlap, outs,
-                                          errcode, errbuf, errsz);
+        bool ok =
+            rt_moe_epn_fwd_bwd_impl(st, pg, pg_id, seq, ins, shape, aux_grad, overlap, outs, errcode, errbuf, errsz);
         if (!rt_moe_finish(st, ok, errcode, errbuf, errsz)) {
-            for (int i = 0; i < 5; ++i) rt_moe_drop(st, outs[i]);
+            for (int i = 0; i < 5; ++i)
+                rt_moe_drop(st, outs[i]);
             return -1;
         }
-        snprintf(payload, payload_sz, "%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64,
-                 outs[0], outs[1], outs[2], outs[3], outs[4]);
+        snprintf(payload, payload_sz, "%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, outs[0], outs[1],
+                 outs[2], outs[3], outs[4]);
         return 1;
     }
-
     return 0;
 }
 

@@ -397,7 +397,7 @@
 ;; CLI parsing & atomic build/verify orchestration
 ;; ---------------------------------------------------------------------------
 
-;; Parses CLI flags (--src, --quoted-def, --out, --batch-w2, --w5a-all, --out-dir, --repo-root/--repo,
+;; Parses CLI flags (--src, --quoted-def, --out, --prelude, --stamp-key, --batch-w2, --w5a-all, --out-dir, --repo-root/--repo,
 ;; --alien, --compiler, --verifier, --target/--fs-target, --format, --visibility, --platform, --minos, --cache).
 (def- parse-args ((av (list str)) (opts (map str str))) -> (map str str)
   (if (null av)
@@ -413,6 +413,7 @@
                (rest (cdr (cdr av))))
            (cond
              ((or (equal k "--src") (equal k "--quoted-def") (equal k "--out")
+                  (equal k "--prelude") (equal k "--stamp-key")
                   (equal k "--batch-w2") (equal k "--out-dir") (equal k "--repo-root") (equal k "--repo")
                   (equal k "--alien") (equal k "--compiler") (equal k "--verifier") (equal k "--fs-target")
                   (equal k "--target") (equal k "--format") (equal k "--visibility")
@@ -526,15 +527,18 @@
     (cat (if (fx> (len bin-p) 0) (file-sha256 bin-p) "nobin") ":"
          (if (fx> (len src-p) 0) (file-sha256 src-p) "nosrc"))))
 
-;; Computes the cryptographic input key for a single leaf build (source, tools, target, format, visibility, ABI).
-(def- leaf-input-hash ((src str) (qdef str) (meta-key str)) -> str (!fs-ro)
-  (s/bytes-to-hex (sha256 (cat meta-key "\n" qdef "\n" (file-sha256 src)))))
+;; Computes the cryptographic input key for a single leaf build (source, optional prelude, tools, target, format, visibility, ABI).
+(def- leaf-input-hash ((src str) (qdef str) (prelude str) (meta-key str)) -> str (!fs-ro)
+  (let ((ph (if (fx> (len prelude) 0) (file-sha256 prelude) "")))
+    (s/bytes-to-hex (sha256 (cat meta-key "\n" qdef "\n" ph "\n" (file-sha256 src))))))
 
-;; Writes sidecar content atomically via a sibling temp file.
-(def- write-sidecar! ((path str) (content str)) -> i64 (!fs)
-  (let ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 8)))))
-    (write-file tmp content)
-    (publish-atomic! tmp path)))
+;; Writes sidecar content atomically via a sibling temp file, refusing symlink or directory targets.
+(def- write-sidecar! ((path str) (content str)) -> i64 (!fs !fs-ro)
+  (if (unsafe-dst-stat-p (sys-lstat path))
+    (error (cat "build_fs_leaf_obj: refused symlink/dir sidecar: " path))
+    (let ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 8)))))
+      (write-file tmp content)
+      (publish-atomic! tmp path))))
 
 ;; Resolves symlinks on a binary path (POSIX-portable across Linux and macOS) so sibling tool lookup and hashing
 ;; always bind the real executable bytes behind any wrapper symlink.
@@ -570,10 +574,13 @@
 
 ;; Compiles, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes one leaf object + SHA-256 sidecar.
 ;; Reuses an existing regular out file ONLY when its sidecar cryptographically matches both inputs and output bytes.
-(def- build-one-leaf! ((src str) (qdef str) (out str) (alien str) (comp str) (verifier str) (tgt str)
+(def- build-one-leaf! ((src str) (qdef str) (out str) (prelude str) (stamp-key str)
+                       (alien str) (comp str) (verifier str) (tgt str)
                        (fmt str) (hidden bool) (plat-id i64) (minos-u32 i64) (meta-key str)) -> i64 (!fs !fs-ro !exec !try)
-  (if (not (sh/file-p src))
-    (error (cat "build_fs_leaf_obj: missing freestanding leaf source: " src)))
+  (if (not (reg-stat-p (sys-lstat src)))
+    (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source: " src)))
+  (if (and (fx> (len prelude) 0) (not (reg-stat-p (sys-lstat prelude))))
+    (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)))
   (let* ((sc-path (cat out ".sha256"))
          (out-st (sys-lstat out))
          (sc-st (sys-lstat sc-path))
@@ -583,19 +590,26 @@
                 ((or (unsafe-dst-stat-p out-st) (unsafe-dst-stat-p sc-st))
                  (error (cat "build_fs_leaf_obj: refused symlink or directory output/sidecar: " out)))
                 (t t)))
-         (in-hash (leaf-input-hash src qdef meta-key))
+         (in-hash (if (fx> (len stamp-key) 0) stamp-key (leaf-input-hash src qdef prelude meta-key)))
          (cached (and (reg-stat-p out-st) (reg-stat-p sc-st)
                       (equal (s/trim (read-file sc-path)) (cat in-hash ":" (file-sha256 out))))))
     (if cached
       0
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
+             (tmp-src (if (fx> (len prelude) 0) (cat out ".tmp." tok ".src.aln") ""))
+             (eff-src (if (fx> (len prelude) 0)
+                        (let ((_ws (write-file tmp-src (cat (read-file prelude) "\n" (read-file src)))))
+                          tmp-src)
+                        src))
+             (eff-qdef (if (fx> (len prelude) 0) (cat "xa-w3-common-src," qdef) qdef))
              (tmp-elf (cat out ".tmp." tok ".elf.o"))
              (tmp-mir (cat out ".tmp." tok ".mir"))
              (tmp-out (cat out ".tmp." tok ".out.o"))
-             (r1 (sh/exec-cmd (list alien "--compiler" comp "--target" tgt "-O2" "--file" src
-                                    "--quoted-def" qdef "--trap-mode" "inline"
+             (r1 (sh/exec-cmd (list alien "--compiler" comp "--target" tgt "-O2" "--file" eff-src
+                                    "--quoted-def" eff-qdef "--trap-mode" "inline"
                                     "--out-obj" tmp-elf "--emit-mir" tmp-mir
-                                    "--verify-ir" "--ir-verify-bin" verifier) "")))
+                                    "--verify-ir" "--ir-verify-bin" verifier) ""))
+             (_us (if (fx> (len tmp-src) 0) (sys-unlink tmp-src) nil)))
         (if (not (fx= (at r1 0) 0))
           (progn
             (sys-unlink tmp-elf) (sys-unlink tmp-mir)
@@ -629,7 +643,7 @@
 
 ;; Returns W2E + W2F + W2H (Batch 1) freestanding Typed Alien-S leaf specs matching sel.
 (def- w2-b1-specs ((sel str)) -> (list (list str))
-  (let* ((want-all (or (equal sel "w2") (equal sel "all") (equal sel "w2b1")))
+  (let* ((want-all (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b1")))
          (e-specs (if (or want-all (equal sel "w2e"))
                     (list (list "ext/ml/kernels/rt_video_dit_leaves.aln"
                                 "xa-vd-layout-src,xa-vd-util-src,xa-vd-gif-mc-src,xa-vd-gif-mc-b-src,xa-vd-gif-lut-src,xa-vd-gif-enc-src,xa-vd-blit-src,xa-vd-dit-a-src,xa-vd-dit-b-src,xa-vd-vae-a-src,xa-vd-vae-b-src,xa-vd-vae-c-src"
@@ -692,10 +706,66 @@
         (check-w5a-sources! repo (cdr specs))
         (error (cat "build_fs_leaf_obj: missing W5A leaf source: " p))))))
 
-;; Returns all selected Wave 2 + Wave 5A freestanding Typed Alien-S leaf specs (rel-src qdefs out-name).
+;; Returns Wave 3 (W3A + W3B + W3C + W3D) freestanding Typed Alien-S leaf specs (rel-src qdefs out-name rel-prelude).
+(def- w3-leaf-specs ((sel str)) -> (list (list str))
+  (let* ((p "ext/ml/kernels/rt_w3_common_leaves.aln")
+         (want-all (or (equal sel "w2") (equal sel "all") (equal sel "w3")))
+         (a-specs (if (or want-all (equal sel "w3a"))
+                    (list (list "ext/ml/kernels/rt_safetensors_parse_leaves.aln"
+                                "xa-stp-layout-src,xa-stp-utf8-src,xa-stp-json-src,xa-stp-hdr-src,xa-stp-idx-src"
+                                "rt_safetensors_parse_leaves.o" p)
+                          (list "ext/ml/kernels/rt_safetensors_leaves.aln"
+                                "xa-st-layout-src,xa-st-core-src,xa-st-quant-src,xa-st-writer-src"
+                                "rt_safetensors_leaves.o" p)
+                          (list "ext/ml/kernels/rt_bulk_io_leaves.aln"
+                                "xa-bio-layout-src,xa-bio-wire-src,xa-bio-dma-src,xa-bio-proto-src"
+                                "rt_bulk_io_leaves.o" p))
+                    nil))
+         (b-specs (if (or want-all (equal sel "w3b"))
+                    (list (list "ext/ml/kernels/rt_cublas_leaves.aln"
+                                "xa-cb-layout-src,xa-cb-core-src"
+                                "rt_cublas_leaves.o" p)
+                          (list "ext/ml/kernels/rt_cublaslt_leaves.aln"
+                                "xa-lt-layout-src,xa-lt-parse-src,xa-lt-plan-src,xa-lt-cache-src,xa-lt-lease-src"
+                                "rt_cublaslt_leaves.o" p)
+                          (list "ext/ml/kernels/rt_cublaslt_fp8_leaves.aln"
+                                "xa-fp8-layout-src,xa-fp8-util-src,xa-fp8-plan-src,xa-fp8-tune-src"
+                                "rt_cublaslt_fp8_leaves.o" p)
+                          (list "ext/ml/kernels/rt_cublaslt_fp4_leaves.aln"
+                                "xa-fp4-layout-src,xa-fp4-core-src,xa-fp4-plan-src"
+                                "rt_cublaslt_fp4_leaves.o" p))
+                    nil))
+         (c-specs (if (or want-all (equal sel "w3c"))
+                    (list (list "ext/ml/kernels/rt_dist_hostred_8gpu_leaves.aln"
+                                "xa-w3-parse-i64-src,xa-hr8-layout-src,xa-hr-core-src,xa-s8-util-src,xa-s8-ops-src,xa-s8-moe-src"
+                                "rt_dist_hostred_8gpu_leaves.o" p)
+                          (list "ext/ml/kernels/rt_dist_oneshot_leaves.aln"
+                                "xa-w3-parse-i64-src,xa-os-layout-src,xa-os-cfg-src,xa-os-setup-src,xa-os-sched-src"
+                                "rt_dist_oneshot_leaves.o" p)
+                          (list "ext/ml/kernels/rt_nccl_p2p_leaves.aln"
+                                "xa-p2p-layout-src,xa-p2p-core-src,xa-p2p-ar-src,xa-p2p-comm-src"
+                                "rt_nccl_p2p_leaves.o" p))
+                    nil))
+         (d-specs (if (or want-all (equal sel "w3d"))
+                    (list (list "ext/ml/kernels/rt_streams_leaves.aln"
+                                "xa-stm-layout-src,xa-stm-core-src,xa-stm-dag-src,xa-stm-coll-src"
+                                "rt_streams_leaves.o" p)
+                          (list "ext/ml/kernels/rt_llama3_tp4_leaves.aln"
+                                "xa-l3tp-layout-src,xa-l3tp-core-src,xa-l3tp-io-src,xa-l3tp-plan-src"
+                                "rt_llama3_tp4_leaves.o" p)
+                          (list "ext/ml/kernels/rt_ep8_train_leaves.aln"
+                                "xa-ep8-layout-src,xa-ep8-util-src,xa-ep8-ops-src,xa-ep8-sched-src"
+                                "rt_ep8_train_leaves.o" p)
+                          (list "ext/ml/kernels/rt_skinny_gemm_leaves.aln"
+                                "xa-sk-layout-src,xa-sk-util-src,xa-sk-plan-src,xa-sk-cache-src"
+                                "rt_skinny_gemm_leaves.o" p))
+                    nil)))
+    (append a-specs (append b-specs (append c-specs d-specs)))))
+
+;; Returns all selected Wave 2 + Wave 5A + Wave 3 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name [rel-prelude]).
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
-  (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2b2")))
-         (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w5a")))
+  (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
+         (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
          (d-specs (if (or want-b2 (equal sel "w2d"))
                     (list (list "ext/ml/kernels/rt_cuda_kernels_leaves.aln"
                                 "xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-vec-src"
@@ -719,7 +789,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append d-specs (append g-specs (append (w2-b1-specs sel) w5a-specs)))))
+    (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (w3-leaf-specs sel)))))))
 
 ;; Tail-recursively builds each leaf in specs and prints its output object path.
 (def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
@@ -729,21 +799,27 @@
     0
     (let* ((sp (car rem))
            (src (sh/path-join repo (nth 0 sp)))
-           (out (sh/path-join out-dir (nth 2 sp))))
-      (build-one-leaf! src (nth 1 sp) out alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key)
+           (out (sh/path-join out-dir (nth 2 sp)))
+           (pre (if (fx>= (length sp) 4) (sh/path-join repo (nth 3 sp)) "")))
+      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key)
       (print out)
       (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key))))
 
-;; Builds all selected W2/W5A leaves into out-dir and prints compile/link flags (one per line) to stdout.
+;; Builds all selected W2/W5A/W3 leaves into out-dir and prints compile/link flags (one per line) to stdout.
 (def- run-batch-w2! ((sel str) (repo str) (out-dir str) (alien str) (comp str) (verifier str) (tgt str)
                      (fmt str) (hidden bool) (plat-id i64) (minos-u32 i64) (meta-key str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((all-p (or (equal sel "w2") (equal sel "all"))))
-    (if (or all-p (equal sel "w2b2") (equal sel "w2d")) (print "-DALIEN_ML_HAVE_W2D_LEAVES"))
-    (if (or all-p (equal sel "w2b2") (equal sel "w2g")) (print "-DALIEN_ML_HAVE_W2G_LEAVES"))
-    (if (or all-p (equal sel "w2b1") (equal sel "w2e")) (print "-DALIEN_ML_HAVE_W2E_LEAVES"))
-    (if (or all-p (equal sel "w2b1") (equal sel "w2f")) (print "-DALIEN_ML_HAVE_W2F_LEAVES"))
-    (if (or all-p (equal sel "w2b1") (equal sel "w2h") (equal sel "common")) (print "-DALIEN_ML_HAVE_W2H_LEAVES"))
-    (if (or all-p (equal sel "w5a")) (print "-DALIEN_ML_HAVE_W5A_LEAVES"))
+  (let ((w2-p (or (equal sel "w2") (equal sel "all") (equal sel "w2only")))
+        (w3-p (or (equal sel "w2") (equal sel "all") (equal sel "w3"))))
+    (if (or w2-p (equal sel "w2b2") (equal sel "w2d")) (print "-DALIEN_ML_HAVE_W2D_LEAVES"))
+    (if (or w2-p (equal sel "w2b2") (equal sel "w2g")) (print "-DALIEN_ML_HAVE_W2G_LEAVES"))
+    (if (or w2-p (equal sel "w2b1") (equal sel "w2e")) (print "-DALIEN_ML_HAVE_W2E_LEAVES"))
+    (if (or w2-p (equal sel "w2b1") (equal sel "w2f")) (print "-DALIEN_ML_HAVE_W2F_LEAVES"))
+    (if (or w2-p (equal sel "w2b1") (equal sel "w2h") (equal sel "common")) (print "-DALIEN_ML_HAVE_W2H_LEAVES"))
+    (if (or w2-p (equal sel "w5a")) (print "-DALIEN_ML_HAVE_W5A_LEAVES"))
+    (if (or w3-p (equal sel "w3a")) (print "-DALIEN_ML_HAVE_W3A_LEAVES"))
+    (if (or w3-p (equal sel "w3b")) (print "-DALIEN_ML_HAVE_W3B_LEAVES"))
+    (if (or w3-p (equal sel "w3c")) (print "-DALIEN_ML_HAVE_W3C_LEAVES"))
+    (if (or w3-p (equal sel "w3d")) (print "-DALIEN_ML_HAVE_W3D_LEAVES"))
     (let ((specs (w2-leaf-specs sel)))
       (if (null specs)
         (error (cat "build_fs_leaf_obj: unknown --batch-w2 selector: " sel))
@@ -804,12 +880,14 @@
     (if (fx> (len batch) 0)
       (let ((raw-out-dir (map-get-or opts "--out-dir" "")))
         (if (fx= (len raw-out-dir) 0)
-          (error "usage: build_fs_leaf_obj.aln --batch-w2 <w2|w2d|w2g|w5a> --out-dir <dir> [--repo-root <repo>]"))
+          (error "usage: build_fs_leaf_obj.aln --batch-w2 <w2|w2d|w2g|w5a|w3> --out-dir <dir> [--repo-root <repo>]"))
         (let ((out-dir (resolve-target-out-dir raw-out-dir)))
           (run-batch-w2! batch repo out-dir alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key)))
       (let ((src (map-get-or opts "--src" ""))
             (qdef (map-get-or opts "--quoted-def" ""))
-            (out (map-get-or opts "--out" "")))
+            (out (map-get-or opts "--out" ""))
+            (prelude (map-get-or opts "--prelude" ""))
+            (stamp-key (map-get-or opts "--stamp-key" "")))
         (if (or (fx= (len src) 0) (fx= (len qdef) 0) (fx= (len out) 0))
           (error "usage: build_fs_leaf_obj.aln --src <file> --quoted-def <def> --out <out.o>"))
-        (build-one-leaf! src qdef out alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key)))))
+        (build-one-leaf! src qdef out prelude stamp-key alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key)))))

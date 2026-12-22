@@ -4695,8 +4695,8 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                 rt_cublaslt_drain_reclaimable(st);
                 st_check(lt->n_graph_ws[4] == 1 && lt->graph_ws[4][0].ws == qws &&
                          lt->graph_ws[4][0].scratch == qsc &&
-                         lt->reclaimable_graph_ws == 0 && lt->reclaimable_graph_scratch == 0 &&
-                         lt->tbkt_mask == 0,
+                         lt->reclaimable_graph_ws == 0 && lt->tbkt.reclaimable_graph_scratch == 0 &&
+                         lt->tbkt.tbkt_mask == 0,
                          "WS-LEASE drain_reclaimable never reaps queued gid that became in_use again (0 drift)");
                 st->cgraphs[4].in_use = false;
                 rt_cublaslt_on_cgraph_free(st, 4);
@@ -4731,7 +4731,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                          "WS-LEASE O(1) size-bucketed transpose reclaim handles miss (64K, 5K) and hit (16K->32K) with 0 scans");
                 if (hit16) rt_lt_free_scratch(st, hit16);
                 rt_cublaslt_drain_reclaimable(st);
-                st_check(lt->total_graph_slots == 0 && lt->tbkt_mask == 0 && lt->reclaimable_graph_scratch == 0,
+                st_check(lt->total_graph_slots == 0 && lt->tbkt.tbkt_mask == 0 && lt->tbkt.reclaimable_graph_scratch == 0,
                          "WS-LEASE size-bucketed drain clears all 20 remaining dead-graph scratch slots");
                 for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
                     rt_lt_free_scratch(st, lt->spare_transpose[s].scratch);

@@ -1,0 +1,565 @@
+;;; ext/ml/kernels/rt_skinny_gemm_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cuda_skinny_gemm.h.
+;;;
+;;; Implements pure-CPU env/arch parsers, two-pass argmax chunk/grid planner, M=2..8 BF16/F32
+;;; split-K & tile planner, strict IEEE FP32 skinny-M (1..64) winning-envelope heuristic & variant
+;;; planner, RoPE QKV BSHD & fused BF16 GEMM+SwiGLU planners, cuBLASLt descriptor geometry planner,
+;;; ABBA burst-rep & 6-sample sort helpers, and scratch/plan/K-major cache lookups (sk_as_*).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_skinny_gemm.h).
+(def xa-sk-layout-src ()
+  '(
+    ;; Two-pass argmax launch & scratch plan (64 bytes, 8 x i64).
+    (struct-layout SkArgmaxPlan
+      (c i64) (l_step i64) (dt i64) (pv_off i64)
+      (pi_off i64) (gx1 i64) (gy1 i64) (gx2 i64))
+
+    ;; Skinny-M (2..8) BF16/F32 GEMM request (56 bytes, 7 x i64).
+    (struct-layout SkGemmReq
+      (dt_in i64) (dt_out i64) (x_ptr i64) (w_ptr i64)
+      (m i64) (n i64) (k i64))
+
+    ;; Skinny-M (2..8) BF16/F32 GEMM plan (72 bytes, 9 x i64).
+    (struct-layout SkGemmPlan
+      (fn_idx i64) (tiles i64) (bx i64) (want_splits i64)
+      (max_splits i64) (per_split i64) (of32 i64) (need_scratch i64) (is_bf i64))
+
+    ;; Strict IEEE FP32 skinny-M (1..64) request (104 bytes, 13 x i64).
+    (struct-layout SkF32Req
+      (mode i64) (defer_m2_8_nt i64) (a_ptr i64) (b_ptr i64)
+      (m i64) (n i64) (k i64) (tb i64)
+      (lda i64) (ldb i64) (ldc i64) (alpha_bits i64) (beta_bits i64))
+
+    ;; Strict IEEE FP32 skinny-M (1..64) plan (40 bytes, 5 x i64).
+    (struct-layout SkF32Plan
+      (fn_idx i64) (tiles i64) (bx i64) (flags i64) (is_gemv i64))
+
+    ;; Fused BF16 GEMM+SwiGLU request (72 bytes, 9 x i64).
+    (struct-layout SkSwigluReq
+      (arch_ok i64) (has_m32 i64) (has_128x80 i64) (x_ptr i64)
+      (w_ptr i64) (y_ptr i64) (m i64) (f i64) (k i64))
+
+    ;; Fused BF16 GEMM+SwiGLU plan (32 bytes, 4 x i64).
+    (struct-layout SkSwigluPlan
+      (variant i64) (grid i64) (smem i64) (used_m32 i64))
+
+    ;; cuBLASLt descriptor geometry plan (104 bytes, 13 x i64).
+    (struct-layout SkLtDescPlan
+      (row i64) (km i64) (ta i64) (tb_op i64)
+      (ar i64) (ac i64) (lda i64) (br i64)
+      (bc i64) (ldb i64) (cr i64) (cc i64) (ldc i64))
+
+    ;; Prefill eligibility request (88 bytes, 11 x i64).
+    (struct-layout SkPrefillReq
+      (m i64) (dt i64) (tb i64) (tf32 i64)
+      (deterministic i64) (has_lt i64) (plain_en i64) (has_cb i64)
+      (has_gemm_ex i64) (ptr_or i64) (warmup_dry i64))
+
+    ;; Flat plan cache lookup key (40 bytes, 5 x i64).
+    (struct-layout SkPlanKey
+      (m i64) (n i64) (k i64) (dt i64) (tb i64))
+
+    ;; Flat K-major cache entry key (48 bytes, 6 x i64).
+    (struct-layout SkKmKey
+      (slot i64) (gen i64) (epoch i64) (w i64) (n i64) (k i64))
+
+    ;; Flat graph scratch buffer key (24 bytes, 3 x i64).
+    (struct-layout SkGraphKey
+      (gid i64) (cap_seq i64) (stream i64))))
+
+;; Core math, env/arch parsers, winning-envelope heuristic, and ABBA helpers.
+(def xa-sk-util-src ()
+  '(
+    ;; Parses ALIEN_ML_SKINNY_GEMM: "" -> 1, "0" -> 0, "2" -> 2, else 1.
+    (def sk_as_parse_f32_mode ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (<= n 0) (return 1))
+        (if (= n 1)
+          (let ((c i64 (at s 0)))
+            (if (= c 48) (return 0))
+            (if (= c 50) (return 2))))
+        (return 1)))
+
+    ;; Parses ALIEN_ML_SK_PREFER_F32_INPLACE: returns 1 iff s == "1".
+    (def sk_as_prefer_inplace ((s (slice u8))) -> i64
+      (if (< (len s) 1) (return 0))
+      (return (if (and (= (len s) 1) (= (at s 0) 49)) 1 0)))
+
+    ;; Parses ALIEN_ML_SK_TUNE_BUDGET_MS: strict u64 clamped to [100, 60000] ms -> ns (default 2000000000).
+    (def sk_as_parse_budget_ns ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (<= n 0) (return 2000000000))
+        (let ((i i64 0) (v i64 0) (sat i64 0))
+          (while (< i n)
+            (let ((c i64 (at s i)))
+              (if (or (< c 48) (> c 57)) (return 2000000000))
+              (if (= sat 0)
+                (let ((d i64 (- c 48)))
+                  (if (or (u> v 1844674407370955161)
+                          (and (= v 1844674407370955161) (> d 5)))
+                    (set! sat 1)
+                    (set! v (+ (* v 10) d))))))
+            (set! i (+ i 1)))
+          (if (!= sat 0) (return 60000000000))
+          (if (u< v 100) (set! v 100))
+          (if (u> v 60000) (set! v 60000))
+          (return (* v 1000000)))))
+
+    ;; Parses SM arch string "sm_<digits>[a]" and returns 1 iff 80 <= sm < 100.
+    (def sk_as_swiglu_arch_ok ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (< n 4) (return 0))
+        (if (or (!= (at s 0) 115) (!= (at s 1) 109) (!= (at s 2) 95)) (return 0))
+        (let ((i i64 3) (v i64 0) (nd i64 0))
+          (while (< i n)
+            (let ((c i64 (at s i)))
+              (if (and (>= c 48) (<= c 57))
+                (progn
+                  (if (< v 1000000) (set! v (+ (* v 10) (- c 48))))
+                  (set! nd (+ nd 1))
+                  (set! i (+ i 1)))
+                (progn
+                  (if (and (= c 97) (= (+ i 1) n) (> nd 0))
+                    (return (if (and (>= v 80) (< v 100)) 1 0)))
+                  (return 0)))))
+          (return (if (and (> nd 0) (>= v 80) (< v 100)) 1 0)))))
+
+    ;; Tight A100 winning-envelope heuristic for auto mode (ALIEN_ML_SKINNY_GEMM=1).
+    (def- sk_f32_should_use ((m i64) (n i64) (k i64) (tb i64)) -> i64
+      (if (or (< k 32) (!= (bit-and k 3) 0) (< n 32)) (return 0))
+      (if (and (= m 1) (!= tb 0)) (return 1))
+      (if (> n 1024) (return 0))
+      (if (= m 1) (return (if (<= k 1024) 1 0)))
+      (if (< m 8) (return 0))
+      (if (> k 512) (return 0))
+      (if (and (> m 16) (> k 256) (> n 512)) (return 0))
+      (if (and (= m 8) (!= tb 0) (< k 512)) (return 0))
+      (return 1))
+
+    ;; Returns 1 iff M*N*K >= thresh (all >= 0, overflow-safe via umulh).
+    (def- sk_mnk_ge ((m i64) (n i64) (k i64) (thresh i64)) -> i64
+      (if (or (<= m 0) (<= n 0) (<= k 0)) (return 0))
+      (if (!= (umulh m n) 0) (return 1))
+      (let ((mn i64 (* m n)))
+        (if (!= (umulh mn k) 0) (return 1))
+        (return (if (u>= (* mn k) thresh) 1 0))))
+
+    ;; Returns ABBA burst rep count (3 if 2*M*N*K > 1.5e12, 5 if > 3.0e11, else 10).
+    (def sk_as_abba_reps ((m i64) (n i64) (k i64)) -> i64
+      (if (!= (call-leaf sk_mnk_ge m n k 750000000001) 0) (return 3))
+      (if (!= (call-leaf sk_mnk_ge m n k 150000000001) 0) (return 5))
+      (return 10))
+
+    ;; Returns 1 iff BF16 sm_90 prefill GEMM qualifies for A-B-B-A head-to-head tuning (M*N*K >= 3.2e10).
+    (def sk_as_abba_eligible ((dt i64) (arch (slice u8)) (m i64) (n i64) (k i64)) -> i64
+      (if (or (!= dt 8) (!= (len arch) 5)) (return 0))
+      (if (or (!= (at arch 0) 115) (!= (at arch 1) 109) (!= (at arch 2) 95)
+              (!= (at arch 3) 57) (!= (at arch 4) 48))
+        (return 0))
+      (return (call-leaf sk_mnk_ge m n k 32000000000)))
+
+    ;; Sorts 6 non-negative IEEE-754 f32 values (as u32s in 24-byte slice) ascending in place.
+    (def sk_as_sort6_u32 ((vals (slice u8 mut))) -> i64
+      (if (< (len vals) 24) (return -1))
+      (let ((i i64 0))
+        (while (< i 6)
+          (let ((j i64 (+ i 1)))
+            (while (< j 6)
+              (let* ((oi i64 (shl i 2)) (oj i64 (shl j 2))
+                     (vi i64 (load-u32 vals oi)) (vj i64 (load-u32 vals oj)))
+                (if (u> vi vj)
+                  (progn (put-u32! vals oi vj) (put-u32! vals oj vi))))
+              (set! j (+ j 1))))
+          (set! i (+ i 1))))
+      (return 0))))
+
+;; Launch & geometry planners: argmax, skinny GEMM M=2..8, F32 skinny M=1..64, RoPE QKV, SwiGLU, cuBLASLt.
+(def xa-sk-plan-src ()
+  '(
+    ;; Two-pass argmax planner: validates (N, V), computes chunk/grid/offsets into SkArgmaxPlan; returns 1 ok else 0.
+    (def sk_as_plan_argmax ((n i64) (v i64) (bf16 i64) (logits_ptr i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof SkArgmaxPlan)) (< n 1) (> n 65535) (< v 2) (> v 2147483647)) (return 0))
+      (let* ((l0 i64 (if (>= n 16) 8192 2048))
+             (c0 i64 (call-leaf w3_udiv64 (+ (- v 1) l0) l0))
+             (c1 i64 (if (> c0 64) 64 c0))
+             ;; SK_DATA_BYTES = (2<<20) - (64<<10) = 2031616; SK_DATA_BYTES / 8 = 253952.
+             (cap i64 (call-leaf w3_udiv64 253952 n))
+             (c2 i64 (if (> c1 cap) cap c1)))
+        (if (< c2 2) (return 0))
+        (let* ((l_raw i64 (call-leaf w3_udiv64 (+ (- v 1) c2) c2))
+               (l_step i64 (shl (shr (+ l_raw 7) 3) 3))
+               (c i64 (call-leaf w3_udiv64 (+ (- v 1) l_step) l_step))
+               (vec i64 (if (and (= (bit-and v 7) 0) (= (bit-and logits_ptr 15) 0)) 2 0))
+               (dt i64 (bit-or (if (!= bf16 0) 1 0) vec))
+               (pv_off i64 65536)
+               (pi_off i64 (+ 65536 (shl (* n c) 2)))
+               (gx2 i64 (shr (+ n 3) 2)))
+          (field-put! SkArgmaxPlan c out 0 c)
+          (field-put! SkArgmaxPlan l_step out 0 l_step)
+          (field-put! SkArgmaxPlan dt out 0 dt)
+          (field-put! SkArgmaxPlan pv_off out 0 pv_off)
+          (field-put! SkArgmaxPlan pi_off out 0 pi_off)
+          (field-put! SkArgmaxPlan gx1 out 0 c)
+          (field-put! SkArgmaxPlan gy1 out 0 n)
+          (field-put! SkArgmaxPlan gx2 out 0 gx2)
+          (return 1))))
+
+    ;; Skinny-M GEMM (2 <= M <= 8, packed BF16 or F32) split-K & variant planner.
+    (def sk_as_plan_gemm ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof SkGemmReq)) (< (len out) (sizeof SkGemmPlan))) (return 0))
+      (let* ((dt_in i64 (field-get SkGemmReq dt_in req 0))
+             (dt_out i64 (field-get SkGemmReq dt_out req 0))
+             (x i64 (field-get SkGemmReq x_ptr req 0))
+             (w i64 (field-get SkGemmReq w_ptr req 0))
+             (m i64 (field-get SkGemmReq m req 0))
+             (n i64 (field-get SkGemmReq n req 0))
+             (k i64 (field-get SkGemmReq k req 0))
+             (bf i64 (if (and (= dt_in 8) (or (= dt_out 8) (= dt_out 0))) 1 0))
+             (f32 i64 (if (and (= dt_in 0) (= dt_out 0)) 1 0)))
+        (if (or (< m 2) (> m 8) (< n 1) (> n 1073741824) (< k 1) (> k 1073741824)
+                (and (= bf 0) (= f32 0)) (!= (bit-and (bit-or x w) 15) 0))
+          (return 0))
+        (if (!= bf 0)
+          (progn
+            (if (!= (bit-and k 7) 0) (return 0))
+            (let* ((tiles i64 (shr (+ n 15) 4))
+                   (nkb i64 (shr (+ (shr k 3) 3) 2))
+                   (wide i64 (if (>= tiles 768) 1 0))
+                   (t8 i64 (shl tiles 3))
+                   (w0 i64 (if (!= wide 0) 1 (call-leaf w3_udiv64 (+ 2559 t8) t8)))
+                   (w1 i64 (if (> w0 8) 8 w0))
+                   (nk8 i64 (shr nkb 3))
+                   (want i64 (if (> w1 nk8) nk8 w1))
+                   (per_sp i64 (shl tiles 9))
+                   ;; SK_MAX_TILES = 16384, SK_DATA_BYTES = 2031616.
+                   (cap i64 (if (or (<= want 1) (> tiles 16384)) 1 (call-leaf w3_udiv64 2031616 per_sp)))
+                   (max_sp i64 (if (> want cap) cap want))
+                   (need_s i64 (if (and (> want 1) (<= tiles 16384) (> max_sp 1)) 1 0)))
+              (field-put! SkGemmPlan fn_idx out 0 (if (!= wide 0) 2 3))
+              (field-put! SkGemmPlan tiles out 0 tiles)
+              (field-put! SkGemmPlan bx out 0 (if (!= wide 0) 128 256))
+              (field-put! SkGemmPlan want_splits out 0 want)
+              (field-put! SkGemmPlan max_splits out 0 (if (!= need_s 0) max_sp 1))
+              (field-put! SkGemmPlan per_split out 0 per_sp)
+              (field-put! SkGemmPlan of32 out 0 (if (= dt_out 0) 1 0))
+              (field-put! SkGemmPlan need_scratch out 0 need_s)
+              (field-put! SkGemmPlan is_bf out 0 1)
+              (return 1))))
+        (if (!= (bit-and k 3) 0) (return 0))
+        (let* ((tiles i64 (shr (+ n 7) 3))
+               (w0 i64 (shr (+ k 8191) 13))
+               (want i64 (if (> w0 4) 4 w0))
+               (per_sp i64 (shl tiles 8))
+               (cap i64 (if (or (<= want 1) (> tiles 16384)) 1 (call-leaf w3_udiv64 2031616 per_sp)))
+               (max_sp i64 (if (> want cap) cap want))
+               (need_s i64 (if (and (> want 1) (<= tiles 16384) (> max_sp 1)) 1 0)))
+          (field-put! SkGemmPlan fn_idx out 0 4)
+          (field-put! SkGemmPlan tiles out 0 tiles)
+          (field-put! SkGemmPlan bx out 0 128)
+          (field-put! SkGemmPlan want_splits out 0 want)
+          (field-put! SkGemmPlan max_splits out 0 (if (!= need_s 0) max_sp 1))
+          (field-put! SkGemmPlan per_split out 0 per_sp)
+          (field-put! SkGemmPlan of32 out 0 0)
+          (field-put! SkGemmPlan need_scratch out 0 need_s)
+          (field-put! SkGemmPlan is_bf out 0 0)
+          (return 1))))
+
+    ;; Strict IEEE FP32 skinny-M GEMM (1 <= M <= 64) eligibility & variant/tile planner.
+    (def sk_as_plan_gemm_f32 ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof SkF32Req)) (< (len out) (sizeof SkF32Plan))) (return 0))
+      (let* ((mode i64 (field-get SkF32Req mode req 0))
+             (defer i64 (field-get SkF32Req defer_m2_8_nt req 0))
+             (a i64 (field-get SkF32Req a_ptr req 0))
+             (b i64 (field-get SkF32Req b_ptr req 0))
+             (m i64 (field-get SkF32Req m req 0))
+             (n i64 (field-get SkF32Req n req 0))
+             (k i64 (field-get SkF32Req k req 0))
+             (tb i64 (field-get SkF32Req tb req 0))
+             (lda i64 (field-get SkF32Req lda req 0))
+             (ldb i64 (field-get SkF32Req ldb req 0))
+             (ldc i64 (field-get SkF32Req ldc req 0))
+             (abits i64 (field-get SkF32Req alpha_bits req 0))
+             (bbits i64 (field-get SkF32Req beta_bits req 0)))
+        (if (or (= mode 0) (< m 1) (> m 64) (< n 1) (> n 1073741824) (< k 1) (> k 1073741824))
+          (return 0))
+        (if (= mode 1)
+          (progn
+            (if (and (!= defer 0) (>= m 2) (<= m 8) (!= tb 0) (= lda k) (= ldb k) (= ldc n)
+                     (= abits 1065353216) (= (bit-and bbits 2147483647) 0)
+                     (= (bit-and (bit-or a b) 15) 0) (= (bit-and k 3) 0))
+              (return 0))
+            (if (= (call-leaf sk_f32_should_use m n k tb) 0) (return 0))))
+        (let ((fa i64 (if (and (= (bit-and a 15) 0) (= (bit-and lda 3) 0)) 1 0))
+              (fb i64 (if (and (= (bit-and b 15) 0) (= (bit-and ldb 3) 0)) 2 0)))
+          (if (= m 1)
+            (let ((tiles i64 (if (!= tb 0) (shr (+ n 3) 2) (shr (+ n 7) 3))))
+              (if (or (< tiles 1) (> tiles 2147483647)) (return 0))
+              (field-put! SkF32Plan fn_idx out 0 (if (!= tb 0) 0 1))
+              (field-put! SkF32Plan tiles out 0 tiles)
+              (field-put! SkF32Plan bx out 0 128)
+              (field-put! SkF32Plan flags out 0 (bit-or fa fb))
+              (field-put! SkF32Plan is_gemv out 0 1)
+              (return 1)))
+          (let* ((u16x32 i64 (if (and (> m 32) (>= n 1024)) 1 0))
+                 (tm i64 (shr (+ m 15) 4))
+                 (tn i64 (if (!= u16x32 0) (shr (+ n 31) 5) (shr (+ n 15) 4)))
+                 (tiles i64 (* tm tn)))
+            (if (or (< tiles 1) (> tiles 2147483647)) (return 0))
+            (let ((fn i64 (if (!= u16x32 0) (if (!= tb 0) 4 5) (if (!= tb 0) 2 3))))
+              (field-put! SkF32Plan fn_idx out 0 fn)
+              (field-put! SkF32Plan tiles out 0 tiles)
+              (field-put! SkF32Plan bx out 0 (if (!= u16x32 0) 128 256))
+              (field-put! SkF32Plan flags out 0 (bit-or fa fb))
+              (field-put! SkF32Plan is_gemv out 0 0)
+              (return 1))))))
+
+    ;; Validates fused GQA prefill RoPE QKV BSHD geometry and returns gy in [1..65535] or 0.
+    (def sk_as_plan_rope_qkv ((s i64) (hq i64) (hkv i64) (dh i64)) -> i64
+      (if (or (< s 1) (< hq 1) (> hq 262144) (< hkv 1) (> hkv 262144) (< dh 2) (!= (bit-and dh 1) 0)) (return 0))
+      (let* ((tot_h i64 (+ hq (shl hkv 1)))
+             (gy i64 (shr (+ tot_h 3) 2)))
+        (if (or (< gy 1) (> gy 65535)) (return 0))
+        (return gy)))
+
+    ;; Validates & selects fused BF16 GEMM+SwiGLU variant (m32 vs 128x80); returns 1 ok else 0.
+    (def sk_as_plan_swiglu ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof SkSwigluReq)) (< (len out) (sizeof SkSwigluPlan))) (return 0))
+      (let* ((arch_ok i64 (field-get SkSwigluReq arch_ok req 0))
+             (has_m32 i64 (field-get SkSwigluReq has_m32 req 0))
+             (has_128 i64 (field-get SkSwigluReq has_128x80 req 0))
+             (x i64 (field-get SkSwigluReq x_ptr req 0))
+             (w i64 (field-get SkSwigluReq w_ptr req 0))
+             (y i64 (field-get SkSwigluReq y_ptr req 0))
+             (m i64 (field-get SkSwigluReq m req 0))
+             (f i64 (field-get SkSwigluReq f req 0))
+             (k i64 (field-get SkSwigluReq k req 0)))
+        (if (or (= arch_ok 0) (< m 16) (> m 128) (< f 1) (> f 2147483647) (< k 64) (> k 2147483647)
+                (!= (bit-and k 63) 0) (!= (bit-and (bit-or x w) 15) 0))
+          (return 0))
+        (if (and (<= m 32) (!= has_m32 0))
+          (let ((grid i64 (shr (+ f 63) 6)))
+            (if (or (!= (bit-and y 1) 0) (< grid 1) (> grid 2147483647)) (return 0))
+            (field-put! SkSwigluPlan variant out 0 1)
+            (field-put! SkSwigluPlan grid out 0 grid)
+            (field-put! SkSwigluPlan smem out 0 0)
+            (field-put! SkSwigluPlan used_m32 out 0 1)
+            (return 1)))
+        (if (!= has_128 0)
+          (let* ((gm i64 (shr (+ m 127) 7))
+                 (gf i64 (call-leaf w3_udiv64 (+ f 79) 80))
+                 (grid i64 (* gm gf)))
+            (if (or (and (= (bit-and f 1) 0) (!= (bit-and y 3) 0)) (< grid 1) (> grid 2147483647))
+              (return 0))
+            (field-put! SkSwigluPlan variant out 0 2)
+            (field-put! SkSwigluPlan grid out 0 grid)
+            (field-put! SkSwigluPlan smem out 0 110592)
+            (field-put! SkSwigluPlan used_m32 out 0 0)
+            (return 1)))
+        (return 0)))
+
+    ;; Computes cuBLASLt descriptor geometry (kind_flags: bits 0..7=kind, bit 8=p_tb, bit 9=has_layout_set).
+    (def sk_as_plan_lt_desc ((kind_flags i64) (m i64) (n i64) (k i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof SkLtDescPlan)) (< m 1) (< n 1) (< k 1)) (return 0))
+      (let* ((kind i64 (bit-and kind_flags 255))
+             (p_tb i64 (bit-and (shr kind_flags 8) 1))
+             (has_ls i64 (bit-and (shr kind_flags 9) 1))
+             (row i64 (if (or (= kind 2) (= kind 6)) 1 0))
+             (km i64 (if (or (= p_tb 0) (= kind 5) (= kind 6)) 1 0)))
+        (if (and (!= row 0) (= has_ls 0)) (return 0))
+        ;; CUBLAS_OP_N = 0, CUBLAS_OP_T = 1.
+        (let* ((ta i64 (if (or (!= row 0) (!= km 0)) 0 1))
+               (tb_op i64 (if (and (!= row 0) (= km 0)) 1 0))
+               (ar i64 (if (!= row 0) m (if (!= km 0) n k)))
+               (ac i64 (if (!= row 0) k (if (!= km 0) k n)))
+               (br i64 (if (!= row 0) (if (!= km 0) k n) k))
+               (bc i64 (if (!= row 0) (if (!= km 0) n k) m))
+               (lda i64 (if (!= row 0) k (if (!= km 0) n k)))
+               (ldb i64 (if (and (!= row 0) (!= km 0)) n k))
+               (cr i64 (if (!= row 0) m n))
+               (cc i64 (if (!= row 0) n m)))
+          (field-put! SkLtDescPlan row out 0 row)
+          (field-put! SkLtDescPlan km out 0 km)
+          (field-put! SkLtDescPlan ta out 0 ta)
+          (field-put! SkLtDescPlan tb_op out 0 tb_op)
+          (field-put! SkLtDescPlan ar out 0 ar)
+          (field-put! SkLtDescPlan ac out 0 ac)
+          (field-put! SkLtDescPlan lda out 0 lda)
+          (field-put! SkLtDescPlan br out 0 br)
+          (field-put! SkLtDescPlan bc out 0 bc)
+          (field-put! SkLtDescPlan ldb out 0 ldb)
+          (field-put! SkLtDescPlan cr out 0 cr)
+          (field-put! SkLtDescPlan cc out 0 cc)
+          (field-put! SkLtDescPlan ldc out 0 n)
+          (return 1))))))
+
+;; Prefill eligibility, CUDA Graph static-weight guard, and flat cache table lookups.
+(def xa-sk-cache-src ()
+  '(
+    ;; Checks rt_sk_prefill eligibility preconditions; returns 1 eligible else 0.
+    (def sk_as_prefill_eligible ((req (slice u8))) -> i64
+      (if (< (len req) (sizeof SkPrefillReq)) (return 0))
+      (let* ((m i64 (field-get SkPrefillReq m req 0))
+             (dt i64 (field-get SkPrefillReq dt req 0))
+             (tb i64 (field-get SkPrefillReq tb req 0))
+             (tf32 i64 (field-get SkPrefillReq tf32 req 0))
+             (det i64 (field-get SkPrefillReq deterministic req 0))
+             (hlt i64 (field-get SkPrefillReq has_lt req 0))
+             (plen i64 (field-get SkPrefillReq plain_en req 0))
+             (hcb i64 (field-get SkPrefillReq has_cb req 0))
+             (hgex i64 (field-get SkPrefillReq has_gemm_ex req 0))
+             (por i64 (field-get SkPrefillReq ptr_or req 0))
+             (dry i64 (field-get SkPrefillReq warmup_dry req 0)))
+        (if (or (<= m 8) (and (!= dt 0) (!= dt 8)) (and (= tb 0) (!= dt 0))
+                (and (= dt 0) (!= tf32 0)) (!= det 0) (= hlt 0) (= plen 0) (= hcb 0)
+                (and (= dt 8) (= hgex 0)) (!= (bit-and por 255) 0) (!= dry 0))
+          (return 0))
+        (return 1)))
+
+    ;; Validates captured static-weight epoch before CUDA Graph replay; returns 1 valid else 0.
+    (def sk_as_cgraph_ok ((uses_static i64) (cg_epoch i64) (has_cx i64) (static_weights i64) (cx_epoch i64)) -> i64
+      (if (= uses_static 0) (return 1))
+      (if (or (= has_cx 0) (= static_weights 0) (!= cg_epoch cx_epoch)) (return 0))
+      (return 1))
+
+    ;; FNV-1a 64-bit hash over n_words i64 words at byte offset off in slice s.
+    (def- sk_hash_i64s ((s (slice u8)) (off i64) (n_words i64)) -> i64
+      (let ((h i64 -3750763034362895579) (i i64 0))
+        (while (< i n_words)
+          (set! h (* (bit-xor h (load-u64 s (+ off (shl i 3)))) 1099511628211))
+          (set! i (+ i 1)))
+        (return (bit-xor h (shr h 32)))))
+
+    ;; O(1) open-addressing hash lookup in SkPlanKey table via u16[256] ht (val = idx + 1; 0 = empty).
+    (def sk_as_plan_find ((keys (slice u8)) (ht (slice u8)) (target (slice u8))) -> i64
+      (if (or (< (len keys) 0) (< (len ht) 512) (< (len target) (sizeof SkPlanKey))) (return -1))
+      (let* ((tm i64 (field-get SkPlanKey m target 0)) (tn i64 (field-get SkPlanKey n target 0))
+             (tk i64 (field-get SkPlanKey k target 0)) (tdt i64 (field-get SkPlanKey dt target 0))
+             (ttb i64 (field-get SkPlanKey tb target 0))
+             (slot i64 (bit-and (call-leaf sk_hash_i64s target 0 5) 255)) (step i64 0))
+        (while (< step 256)
+          (let ((e i64 (load-u16 ht (shl slot 1))))
+            (if (= e 0) (return -1))
+            (let* ((idx i64 (- e 1)) (off i64 (* idx 40)))
+              (if (and (<= (+ off 40) (len keys))
+                       (= (field-get SkPlanKey m keys off) tm) (= (field-get SkPlanKey n keys off) tn)
+                       (= (field-get SkPlanKey k keys off) tk) (= (field-get SkPlanKey dt keys off) tdt)
+                       (= (field-get SkPlanKey tb keys off) ttb))
+                (return idx))))
+          (set! slot (bit-and (+ slot 1) 255))
+          (set! step (+ step 1)))
+        (return -1)))
+
+    ;; O(1) insert of SkPlanKey index idx into u16[256] ht; returns 0 ok, -1 full/bad.
+    (def sk_as_plan_ht_put ((keys (slice u8)) (ht (slice u8 mut)) (idx i64)) -> i64
+      (if (or (< (len keys) 0) (< idx 0) (>= idx 128) (< (len ht) 512)) (return -1))
+      (let ((off i64 (* idx 40)))
+        (if (> (+ off 40) (len keys)) (return -1))
+        (let ((slot i64 (bit-and (call-leaf sk_hash_i64s keys off 5) 255)) (step i64 0))
+          (while (< step 256)
+            (let ((e i64 (load-u16 ht (shl slot 1))))
+              (if (= e 0)
+                (progn (put-u16! ht (shl slot 1) (+ idx 1)) (return 0))))
+            (set! slot (bit-and (+ slot 1) 255))
+            (set! step (+ step 1)))
+          (return -1))))
+
+    ;; O(1) open-addressing hash lookup in SkKmKey table via u16[1024] ht (val = idx + 1; 0 = empty).
+    (def sk_as_km_find ((keys (slice u8)) (ht (slice u8)) (target (slice u8))) -> i64
+      (if (or (< (len keys) 0) (< (len ht) 2048) (< (len target) (sizeof SkKmKey))) (return -1))
+      (let* ((ts i64 (field-get SkKmKey slot target 0)) (tg i64 (field-get SkKmKey gen target 0))
+             (te i64 (field-get SkKmKey epoch target 0)) (tw i64 (field-get SkKmKey w target 0))
+             (tn i64 (field-get SkKmKey n target 0)) (tk i64 (field-get SkKmKey k target 0))
+             (slot i64 (bit-and (call-leaf sk_hash_i64s target 0 6) 1023)) (step i64 0))
+        (while (< step 1024)
+          (let ((e i64 (load-u16 ht (shl slot 1))))
+            (if (= e 0) (return -1))
+            (let* ((idx i64 (- e 1)) (off i64 (* idx 48)))
+              (if (and (<= (+ off 48) (len keys))
+                       (= (field-get SkKmKey slot keys off) ts) (= (field-get SkKmKey gen keys off) tg)
+                       (= (field-get SkKmKey epoch keys off) te) (= (field-get SkKmKey w keys off) tw)
+                       (= (field-get SkKmKey n keys off) tn) (= (field-get SkKmKey k keys off) tk))
+                (return idx))))
+          (set! slot (bit-and (+ slot 1) 1023))
+          (set! step (+ step 1)))
+        (return -1)))
+
+    ;; O(1) insert (idx >= 0) or full rebuild (idx < 0, count = -idx - 1) for SkKmKey u16[1024] ht.
+    (def sk_as_km_ht_sync ((keys (slice u8)) (ht (slice u8 mut)) (op i64)) -> i64
+      (if (or (< (len keys) 0) (< (len ht) 2048) (< op -513)) (return -1))
+      (if (>= op 0)
+        (let ((off i64 (* op 48)))
+          (if (or (>= op 512) (> (+ off 48) (len keys))) (return -1))
+          (let ((slot i64 (bit-and (call-leaf sk_hash_i64s keys off 6) 1023)) (step i64 0))
+            (while (< step 1024)
+              (if (= (load-u16 ht (shl slot 1)) 0)
+                (progn (put-u16! ht (shl slot 1) (+ op 1)) (return 0)))
+              (set! slot (bit-and (+ slot 1) 1023))
+              (set! step (+ step 1)))
+            (return -1))))
+      (let ((n i64 (- (- 0 op) 1)) (j i64 0))
+        (if (or (< n 0) (> n 512) (> (* n 48) (len keys))) (return -1))
+        (while (< j 2048) (put-u64! ht j 0) (set! j (+ j 8)))
+        (set! j 0)
+        (while (< j n)
+          (let ((slot i64 (bit-and (call-leaf sk_hash_i64s keys (* j 48) 6) 1023)) (step i64 0))
+            (while (< step 1024)
+              (if (= (load-u16 ht (shl slot 1)) 0)
+                (progn (put-u16! ht (shl slot 1) (+ j 1)) (set! step 1024))
+                (progn (set! slot (bit-and (+ slot 1) 1023)) (set! step (+ step 1))))))
+          (set! j (+ j 1)))
+        (return 0)))
+
+    ;; O(1) open-addressing hash lookup in SkGraphKey table via u16[256] ht (val = idx + 1; 0 = empty).
+    (def sk_as_graph_buf_find ((keys (slice u8)) (ht (slice u8)) (target (slice u8))) -> i64
+      (if (or (< (len keys) 0) (< (len ht) 512) (< (len target) (sizeof SkGraphKey))) (return -1))
+      (let* ((tg i64 (field-get SkGraphKey gid target 0))
+             (tq i64 (field-get SkGraphKey cap_seq target 0))
+             (ts i64 (field-get SkGraphKey stream target 0))
+             (slot i64 (bit-and (call-leaf sk_hash_i64s target 0 3) 255)) (step i64 0))
+        (while (< step 256)
+          (let ((e i64 (load-u16 ht (shl slot 1))))
+            (if (= e 0) (return -1))
+            (let* ((idx i64 (- e 1)) (off i64 (* idx 24)))
+              (if (and (<= (+ off 24) (len keys))
+                       (= (field-get SkGraphKey gid keys off) tg)
+                       (= (field-get SkGraphKey cap_seq keys off) tq)
+                       (= (field-get SkGraphKey stream keys off) ts))
+                (return idx))))
+          (set! slot (bit-and (+ slot 1) 255))
+          (set! step (+ step 1)))
+        (return -1)))
+
+    ;; O(1) insert (op >= 0) or full rebuild (op < 0, count = -op - 1) for SkGraphKey u16[256] ht.
+    (def sk_as_graph_ht_sync ((keys (slice u8)) (ht (slice u8 mut)) (op i64)) -> i64
+      (if (or (< (len keys) 0) (< (len ht) 512) (< op -129)) (return -1))
+      (if (>= op 0)
+        (let ((off i64 (* op 24)))
+          (if (or (>= op 128) (> (+ off 24) (len keys))) (return -1))
+          (let ((slot i64 (bit-and (call-leaf sk_hash_i64s keys off 3) 255)) (step i64 0))
+            (while (< step 256)
+              (if (= (load-u16 ht (shl slot 1)) 0)
+                (progn (put-u16! ht (shl slot 1) (+ op 1)) (return 0)))
+              (set! slot (bit-and (+ slot 1) 255))
+              (set! step (+ step 1)))
+            (return -1))))
+      (let ((n i64 (- (- 0 op) 1)) (j i64 0))
+        (if (or (< n 0) (> n 128) (> (* n 24) (len keys))) (return -1))
+        (while (< j 512) (put-u64! ht j 0) (set! j (+ j 8)))
+        (set! j 0)
+        (while (< j n)
+          (let ((slot i64 (bit-and (call-leaf sk_hash_i64s keys (* j 24) 3) 255)) (step i64 0))
+            (while (< step 256)
+              (if (= (load-u16 ht (shl slot 1)) 0)
+                (progn (put-u16! ht (shl slot 1) (+ j 1)) (set! step 256))
+                (progn (set! slot (bit-and (+ slot 1) 255)) (set! step (+ step 1))))))
+          (set! j (+ j 1)))
+        (return 0)))
+
+    ;; Linear lookup in tiny eager stream u64 array (n_eager <= 16); returns matching index or -1.
+    (def sk_as_eager_buf_find ((streams (slice u8)) (n_eager i64) (stream i64)) -> i64
+      (if (or (< (len streams) 0) (< n_eager 1) (> n_eager (shr (len streams) 3))) (return -1))
+      (let ((i i64 0))
+        (while (< i n_eager)
+          (if (= (load-u64 streams (shl i 3)) stream) (return i))
+          (set! i (+ i 1)))
+        (return -1)))))
