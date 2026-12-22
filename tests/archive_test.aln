@@ -1337,6 +1337,194 @@
       (ck-ok-ents "r3-fallback: >255 B dir paths roundtrip via PAX" e-dirs
                   (arc/tar-unpack (unwrap-str (arc/tar-pack e-dirs)))))))
 
+;; Builds n regular file entries ("f0.bin" .. "f<n-1>.bin") plus optional trailing entry for 6-arg tar-ht-probe collision coverage.
+(def- make-probe-entries ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (make-probe-entries (fx+ i 1) n (cons (arc/archive-file (cat "d/f" (str i) ".bin") "v") acc))))
+
+;; Pins Round-5 optimizations: path-ascii-fast? / path-ascii-safe? overlapping last-8B tail + fused '/'|'.' + '#' (0x23^0x5C=0x7F)
+;; no-borrow SWAR, 2 MiB (0o7777777 / 0o10000000) octal pack/unpack boundaries, sum-u8-512/sum-u8-word multiply-fold with 0xFF bytes,
+;; tar-entry-bytes zero-alloc USTAR split probe, 6-arg tar-ht-probe collision/dup detection, and non-ASCII USTAR fast->slow routing.
+(def- t-r5-swar-tail-octal-and-probe-pins ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         (p-2m-1 (rep "a" 2097151))
+         (p-2m (cat p-2m-1 "b"))
+         (e-2m-1 (list (arc/archive-file "sz_2m_minus1.bin" p-2m-1)))
+         (e-2m (list (arc/archive-file "sz_2m_exact.bin" p-2m)))
+         (t-2m-1 (unwrap-str (arc/tar-pack e-2m-1)))
+         (t-2m (unwrap-str (arc/tar-pack e-2m)))
+         (e-mt (list (arc/archive-file-meta "mt_sub2m.bin" "m1" 420 2097151)
+                     (arc/archive-file-meta "mt_ge2m.bin" "m2" 420 2097152)
+                     (arc/archive-file-meta "mt_hi.bin" "m3" 493 1700000000)))
+         (t-mt (unwrap-str (arc/tar-pack e-mt)))
+         ;; High-byte 0xFF header fields (uname/gname) to stress sum-u8-512 multiply-fold + tar-chksum-fast? dsum.
+         (h-ff0 (patch-str (raw-tar-hdr "ff_test" 0 48 (cat "ustar" nul) "00") 265 (rep (bytes-byte 255) 64)))
+         (h-ff (fix-tar-chksum h-ff0 nil))
+         (h-ff-bad (set-byte h-ff 153 (if (fx= (byte h-ff 153) 48) 49 (fx- (byte h-ff 153) 1))))
+         ;; Non-ASCII valid UTF-8 filename directly in USTAR header (no PAX) exercising fast->slow path in tar-decode-loop.
+         (u8-nm (cat "caf" (bytes-byte 195) (bytes-byte 169) ".txt"))
+         (h-u8 (raw-tar-hdr u8-nm 0 48 (cat "ustar" nul) "00"))
+         ;; USTAR 101..255 B split vs non-split exact byte-size checks (tar-entry-bytes zero-alloc probe).
+         (p-101-sp (cat (rep "a" 50) "/" (rep "b" 50)))
+         (p-101-no (rep "a" 101))
+         (p-255-sp (cat (rep "p" 155) "/" (rep "q" 99)))
+         (p-100-dir (cat (rep "d" 50) "/" (rep "e" 49)))
+         (t-101-sp (unwrap-str (arc/tar-pack (list (arc/archive-file p-101-sp "x")))))
+         (t-101-no (unwrap-str (arc/tar-pack (list (arc/archive-file p-101-no "x")))))
+         (t-255-sp (unwrap-str (arc/tar-pack (list (arc/archive-file p-255-sp "x")))))
+         (t-100-dir (unwrap-str (arc/tar-pack (list (arc/archive-dir p-100-dir)))))
+         ;; 48 entries + trailing duplicate forcing multi-step 6-arg tar-ht-probe collisions and wrap-around.
+         (e48 (make-probe-entries 0 48 nil))
+         (t-48 (unwrap-str (arc/tar-pack e48)))
+         (t-48-dup (unwrap-str (arc/tar-pack (append e48 (list (arc/archive-file "d/f7.bin" "dup"))))))
+         (opts-nodup (arc/make-archiveunpackopts 10000 16777216 33554432 nil)))
+    (->> tl
+      (ck "r5-swar: overlap tail rejects // and /.. at n-9/n-8 seam (len 9,10,11,17)"
+          (and (not (arc/archive-safe-path? "a//bcdefg"))
+               (not (arc/archive-safe-path? "a/b1234//x"))
+               (not (arc/archive-safe-path? "a/b1234/./x"))
+               (not (arc/archive-safe-path? "a/b1234/../x"))
+               (not (arc/archive-safe-path? "12345678//a"))
+               (not (arc/archive-safe-path? "12345678/./"))
+               (not (arc/archive-safe-path? "12345678/.."))))
+      (ck "r5-swar: overlap tail accepts valid dotfiles & '#' (0x23^0x5C=0x7F) across all lanes"
+          (and (arc/archive-safe-path? "a/b1234/.ok")
+               (arc/archive-safe-path? "12345678/.env")
+               (arc/archive-safe-path? "#########")
+               (arc/archive-safe-path? "a/#/b/###/c#d")
+               (arc/archive-safe-path? "a/b./c")
+               (arc/archive-safe-path? ".########")))
+      (ck "r5-swar: overlap tail rejects backslash, 0x1F, 0x7F, 0x80, 0xFF in path-ascii-fast? & path-ascii-safe?"
+          (and (not (arc/archive-safe-path? "12345678\\"))
+               (not (arc/archive-safe-path? "########\\"))
+               (not (arc/archive-safe-path? (cat "12345678" (bytes-byte 31))))
+               (not (arc/archive-safe-path? (cat "12345678" (bytes-byte 127))))
+               (not (arc/archive-safe-path? (cat "12345678" (bytes-byte 128))))
+               (not (arc/archive-safe-path? (cat "12345678" (bytes-byte 255))))
+               (not (arc/archive-safe-path? ".123456\\"))
+               (not (arc/archive-safe-path? ".1234567\\"))
+               (not (arc/archive-safe-path? ".123456789012345\\"))))
+      (ck "r5-octal: exact 2 MiB - 1 (00007777777) and 2 MiB (00010000000) header octal bytes"
+          (and (string-eq-at t-2m-1 124 (cat "00007777777" nul))
+               (string-eq-at t-2m 124 (cat "00010000000" nul))))
+      (ck-ok-ents "r5-octal: 2 MiB - 1 regular file roundtrips via tar-push-file-hdr! + tar-oct12-fast"
+                  e-2m-1 (arc/tar-unpack t-2m-1))
+      (ck-ok-ents "r5-octal: 2 MiB exact regular file roundtrips via tar-push-file-hdr! + tar-oct12-fast"
+                  e-2m (arc/tar-unpack t-2m))
+      (ck-ok-ents "r5-octal: non-zero mtimes across 2 MiB boundary roundtrip"
+                  e-mt (arc/tar-unpack t-mt))
+      (ck-ok-ents "r5-chksum: 64x 0xFF header fields verify cleanly under sum-u8-512 multiply-fold + dsum"
+                  (list (arc/archive-file "ff_test" "")) (arc/tar-unpack (cat h-ff (zeros 1024))))
+      (ck-err-ents "r5-chksum: 64x 0xFF header with -1 checksum rejected" "checksum"
+                   (arc/tar-unpack (cat h-ff-bad (zeros 1024))))
+      (ck-ok-ents "r5-decode: raw USTAR UTF-8 path (no PAX) routes fast->slow cleanly"
+                  (list (arc/archive-file u8-nm "")) (arc/tar-unpack (cat h-u8 (zeros 1024))))
+      (ck "r5-split: 101 B & 255 B splittable paths emit USTAR (no PAX), 101 B unsplittable emits PAX"
+          (and (fx= (len t-101-sp) 2048) (fx= (len t-101-no) 3072)
+               (fx= (len t-255-sp) 2048) (fx= (len t-100-dir) 1536)))
+      (ck-ok-ents "r5-split: 101/255 B splittable & unsplittable paths roundtrip"
+                  (list (arc/archive-file p-255-sp "x")) (arc/tar-unpack t-255-sp))
+      (ck-ok-ents "r5-probe: 48-entry table unpacks cleanly with 6-arg tar-ht-probe + inline slot0"
+                  e48 (arc/tar-unpack t-48))
+      (ck-err-ents "r5-probe: duplicate in 49-entry archive caught across 6-arg probe chain" "duplicate path"
+                   (arc/tar-unpack t-48-dup))
+      (ck "r5-probe: rej-dup=nil allows 49-entry duplicate archive"
+          (match (arc/tar-unpack-opts t-48-dup opts-nodup)
+            ((res/Ok xs) (fx= (length xs) 49))
+            ((res/Err _) nil))))))
+
+;; Checks that appending a duplicate of entry k (for every k in 0..n-1) in an n-entry archive is rejected.
+(def- check-probe-dup-k ((k i64) (n i64) (es (list arc/ArchiveEntry))) -> bool
+  (if (fx>= k n) t
+    (let ((dup-tar (unwrap-str (arc/tar-pack (append es (list (arc/archive-file (cat "d/f" (str k) ".bin") "dup")))))))
+      (match (arc/tar-unpack dup-tar)
+        ((res/Err m) (if (fx>= (string-find m "duplicate path" 0) 0) (check-probe-dup-k (fx+ k 1) n es) nil))
+        ((res/Ok _) nil)))))
+
+;; Sweeps N = n..lim checking every single duplicate index k in 0..N-1 to stress 6-arg tar-ht-probe mask wrap & advance.
+(def- check-probe-dup-sweep ((n i64) (lim i64)) -> bool
+  (cond
+    ((fx> n lim) t)
+    ((check-probe-dup-k 0 n (make-probe-entries 0 n nil))
+     (check-probe-dup-sweep (fx+ n 1) lim))
+    (t nil)))
+
+;; Finds need distinct keys "c<i>" whose xxh32(seed) maps to bucket 0 mod mask+1 (triggers tar-ht-probe -> tar-decode-loop-map).
+(def- mk-flood-hdrs ((i i64) (need i64) (seed i64) (mask i64) (acc (list str))) -> (list str)
+  (if (fx<= need 0) (reverse acc)
+    (let ((nm (cat "c" (str i))))
+      (if (fx= (fxand (bytes-xxh32 nm 0 (len nm) seed) mask) 0)
+        (mk-flood-hdrs (fx+ i 1) (fx- need 1) seed mask (cons (raw-tar-hdr nm 0 48 (cat "ustar" (bytes-byte 0)) "00") acc))
+        (mk-flood-hdrs (fx+ i 1) need seed mask acc)))))
+
+;; Prepends k copies of a 1 MiB regular file entry sharing one payload string (for exact 64 MiB tar-pack boundary pins).
+(def- mk-63-mb-entries ((i i64) (mb str) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx<= i 0) acc
+    (mk-63-mb-entries (fx- i 1) mb (cons (arc/archive-file (cat "m" (str i) ".bin") mb) acc))))
+
+;; Pins Round-2 adversarial audit mutant kills: n=8k+7 overlap seam, N=2..20 probe wrap-around sweep, exact 64 MiB
+;; 155-byte USTAR split boundary, hash-flood tar-decode-loop-map trailing-slash rejection, non-ASCII PAX emission
+;; alongside a dir, 99/100-byte tar-push-file-hdr! boundary, and tar-chksum-fast? dsum>=32 (+32 forged checksum).
+(def- t-r5-r2-audit-mutant-pins ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         ;; Exact 64 MiB output with a 155-byte USTAR prefix (63 x 1 MiB + 1 x 1,014,784 B + 1024 EOF = 67,108,864 B).
+         (mb1 (rep "x" 1048576))
+         (p155 (cat (rep "p" 155) "/" (rep "q" 99)))
+         (es-64m (mk-63-mb-entries 63 mb1 (list (arc/archive-file p155 (sub mb1 0 1014784)))))
+         (ok-64m (match (arc/tar-pack es-64m)
+                   ((res/Ok raw) (fx= (len raw) 67108864))
+                   ((res/Err _) nil)))
+         ;; Hash-flood archive (131 colliding headers mod 512 + 1 trailing-slash file header) forcing tar-decode-loop-map.
+         (fh0 (raw-tar-hdr "h0.txt" 0 48 (cat "ustar" nul) "00"))
+         (fn-len (fx+ (fx* 132 512) 1024))
+         (fseed (bytes-xxh32 fh0 0 512 fn-len))
+         (fh-coll (mk-flood-hdrs 0 130 fseed 511 nil))
+         (fh-bad (raw-tar-hdr "bad/" 0 48 (cat "ustar" nul) "00"))
+         (flood-raw (bytes-concat (cons fh0 (append fh-coll (list fh-bad (zeros 1024))))))
+         ;; L1: dir + non-ASCII <=100B mode=420 mtime=0 file must emit PAX 'x' (120) header before USTAR header.
+         (u8-es (list (arc/archive-dir "d")
+                      (arc/archive-file-meta (cat "caf" (bytes-byte 195) (bytes-byte 169) ".txt") "hi" 420 0)))
+         (u8-tar (unwrap-str (arc/tar-pack u8-es)))
+         ;; L2: 99-byte and 100-byte filename boundary in tar-push-file-hdr!.
+         (p99 (cat (rep "n" 95) ".txt"))
+         (p100 (cat (rep "n" 96) ".txt"))
+         (t99 (unwrap-str (arc/tar-pack (list (arc/archive-file p99 "z")))))
+         (t100 (unwrap-str (arc/tar-pack (list (arc/archive-file p100 "z")))))
+         ;; L3: header with true checksum 32735 (077737) and forged stored checksum 077777 (32767, dsum=35>=32, off by +32).
+         (h-base (patch-str (patch-str (raw-tar-hdr "dsum35.txt" 0 48 (cat "ustar" nul) "00") 148 "        ")
+                   265 (rep (bytes-byte 255) 64)))
+         (base-sum (sum-u8 h-base 0 512 0))
+         (need (fx- 32735 base-sum))
+         (nff (fx/ need 255))
+         (rem (fxmod need 255))
+         (pad-ff (cat (rep (bytes-byte 255) nff) (bytes-byte rem)))
+         (h-d35-raw (patch-str h-base 158 pad-ff))
+         (h-d35-forged (patch-str h-d35-raw 148 (cat "077777" nul " "))))
+    (->> tl
+      (ck "r5-r2-med1: n=8k+7 overlap seam rejects // and /.. at lengths 15, 23, 31"
+          (and (not (arc/archive-safe-path? "aaaaaaa//bbbbbb"))
+               (not (arc/archive-safe-path? "aaaaaaa/../bbbb"))
+               (not (arc/archive-safe-path? "aaaaaaaaaaaaaaa//bbbbbb"))
+               (not (arc/archive-safe-path? "aaaaaaaaaaaaaaaaaaaaaaa/../bbbb"))))
+      (ck "r5-r2-med2: N=2..20 duplicate sweep across all indices kills 6-arg tar-ht-probe mask mutations"
+          (check-probe-dup-sweep 2 20))
+      (ck "r5-r2-m1-1: exact 64 MiB tar-pack with 155-byte USTAR prefix succeeds (kills 155->154)"
+          ok-64m)
+      (ck-err-ents "r5-r2-m1-3: hash-flood tar-decode-loop-map rejects regular file with trailing slash"
+                   "file path ends with /" (arc/tar-unpack flood-raw))
+      (ck "r5-r2-l1: dir + non-ASCII <=100B file emits PAX 'x' header (not raw USTAR)"
+          (and (fx> (len u8-tar) 2560) (fx= (byte u8-tar 668) 120)))
+      (ck-ok-ents "r5-r2-l1: dir + non-ASCII <=100B file roundtrips cleanly"
+                  u8-es (arc/tar-unpack u8-tar))
+      (ck "r5-r2-l2: 99-byte and 100-byte filenames emit exact 2048-byte USTAR tar"
+          (and (fx= (len t99) 2048) (fx= (len t100) 2048)))
+      (ck-ok-ents "r5-r2-l2: 99-byte filename roundtrips cleanly via tar-push-file-hdr!"
+                  (list (arc/archive-file p99 "z")) (arc/tar-unpack t99))
+      (ck-ok-ents "r5-r2-l2: 100-byte filename roundtrips cleanly via tar-push-file-hdr!"
+                  (list (arc/archive-file p100 "z")) (arc/tar-unpack t100))
+      (ck-err-ents "r5-r2-l3: tar-chksum-fast? rejects forged +32 checksum when dsum=35>=32 (kills 63->31)"
+                   "checksum" (arc/tar-unpack (cat h-d35-forged (zeros 1024)))))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (make-tally 0 nil))
@@ -1358,7 +1546,9 @@
                (t-tar-ht-1024-boundaries)
                (t-tar-swar-path-and-octal-edges)
                (t-swar-zip-slip-and-fallback-pins)
-               (t-r3-chksum-and-dir-fallback-pins))))
+               (t-r3-chksum-and-dir-fallback-pins)
+               (t-r5-swar-tail-octal-and-probe-pins)
+               (t-r5-r2-audit-mutant-pins))))
     (if (null (tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (tally-n t1)))
       (cat "FAIL (" (str (length (tally-fails t1))) "/" (str (tally-n t1)) "): "
