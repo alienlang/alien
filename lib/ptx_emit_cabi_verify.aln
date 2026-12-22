@@ -6,7 +6,7 @@
 
 (module ptx_emit_cabi_verify
   (import ml.ptx_verify_o2 :as o2)
-  (export verify-cabi-ptx verify-cabi-ptx-isa verify-cabi-ptx-structure)
+  (export verify-cabi-ptx verify-cabi-ptx-isa verify-cabi-ptx-structure lower-match-for-o2)
 
   ;; Sequences (ok . v) / (err . msg) bindings left to right, short-circuiting on first err.
   (defmacro with-ok (bindings body)
@@ -22,6 +22,9 @@
 
   ;; Wraps msg in an err pair.
   (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
+
+  ;; Returns t iff c is ASCII space, tab, or CR.
+  (def- ws-byte-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 13)))
 
   ;; Advances i past leading spaces and tabs.
   (def- skip-ws-fwd ((s str) (i i64) (n i64)) -> i64
@@ -59,8 +62,8 @@
     (let ((ops '("mov" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "abs" "neg"
                  "and" "or" "xor" "not" "shl" "shr" "setp" "selp" "cvt" "cvta" "prmt" "dp4a"
                  "popc" "clz" "testp" "copysign" "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
-                 "ld" "st" "ldmatrix" "mma" "wgmma" "cp" "shfl" "vote" "redux" "red" "atom" "multimem"
-                 "bar" "barrier" "membar" "fence" "mbarrier" "elect" "mapa" "setmaxnreg" "tcgen05" "bra" "ret" "trap" "exit")))
+                 "ld" "st" "ldmatrix" "mma" "wgmma" "cp" "shfl" "vote" "match" "redux" "red" "atom" "multimem"
+                 "bar" "barrier" "membar" "fence" "mbarrier" "elect" "mapa" "setmaxnreg" "nanosleep" "tcgen05" "bra" "ret" "trap" "exit")))
       (build-op-map ops (map))))
 
   ;; Checks that every branch target in refs is present in defined label map lbls.
@@ -201,6 +204,229 @@
           (t
            (verify-ptx-lines ptx nxt n depth entries pending seen opm lbls refs))))))
 
+  ;; Returns t iff s is a valid %register token.
+  (def- reg-tok-p ((s str)) -> bool
+    (and (fx>= (len s) 2) (fx= (byte s 0) 37) (ptx-ident-all-p s 1 (len s))))
+
+  ;; Returns digit value of ASCII byte b in base (2, 8, 10, or 16), or -1 if invalid.
+  (def- digit-val ((b i64) (base i64)) -> i64
+    (let ((d (cond
+               ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+               ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+               ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+               (t -1))))
+      (if (and (fx>= d 0) (fx< d base)) d -1)))
+
+  ;; Parses non-negative ASCII integer in s[i..n) in given base, or -1 on invalid digit / overflow > 4294967295.
+  (def- parse-base-u32 ((s str) (i i64) (n i64) (base i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (digit-val (byte s i) base)))
+        (if (fx< d 0)
+          -1
+          (let ((nv (fx+ (fx* acc base) d)))
+            (if (fx> nv 4294967295) -1 (parse-base-u32 s (fx+ i 1) n base nv)))))))
+
+  ;; Returns t iff s is a strict uint32 hex (0x), binary (0b), octal (0...), or decimal literal (<= 4294967295).
+  (def- uint32-lit-p ((s str)) -> bool
+    (let* ((n0 (len s))
+           (n (if (and (fx> n0 1) (fx= (byte s (fx- n0 1)) 85)) (fx- n0 1) n0)))
+      (cond
+        ((fx<= n 0) nil)
+        ((and (fx>= n 3) (fx= (byte s 0) 48) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88)))
+         (fx>= (parse-base-u32 s 2 n 16 0) 0))
+        ((and (fx>= n 3) (fx= (byte s 0) 48) (or (fx= (byte s 1) 98) (fx= (byte s 1) 66)))
+         (fx>= (parse-base-u32 s 2 n 2 0) 0))
+        ((and (fx> n 1) (fx= (byte s 0) 48))
+         (fx>= (parse-base-u32 s 1 n 8 0) 0))
+        (t (fx>= (parse-base-u32 s 0 n 10 0) 0)))))
+
+  ;; Parses leading ASCII decimal digits in s[i..n) returning parsed integer (0 if none).
+  (def- parse-lead-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-lead-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          acc))))
+
+  ;; Parses module .target sm_NN whitespace-agnostically from comment-stripped PTX, returning SM arch (0 if unknown).
+  (def- parse-target-sm-go ((ptx str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      0
+      (let* ((nl (string-find ptx "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (ln (trim-ws (sub ptx pos end)))
+             (ln-n (len ln)))
+        (if (and (fx>= ln-n 8) (equal (sub ln 0 7) ".target") (ws-byte-p (byte ln 7)))
+          (let* ((t0 (skip-ws-fwd ln 7 ln-n))
+                 (rem (if (fx< t0 ln-n) (sub ln t0 ln-n) "")))
+            (if (and (fx>= (len rem) 4) (equal (sub rem 0 3) "sm_"))
+              (parse-lead-digits rem 3 (len rem) 0)
+              (parse-target-sm-go ptx nxt n)))
+          (parse-target-sm-go ptx nxt n)))))
+
+  ;; Splits comma-separated operands in s[pos..n) into trimmed tokens.
+  (def- split-csv-ops ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (let ((c (string-find s "," pos)))
+      (if (or (fx< c 0) (fx>= c n))
+        (reverse (cons (trim-ws (sub s pos n)) acc))
+        (split-csv-ops s (fx+ c 1) n (cons (trim-ws (sub s pos c)) acc)))))
+
+  ;; Records one .reg declaration token (scalar "%r0" or parameterized "%pfx<N>") into reg-type map rm.
+  (def- record-reg-decl-tok ((tok str) (ty str) (rm any)) -> any
+    (let* ((t0 (trim-ws tok))
+           (n (len t0))
+           (lt (string-find t0 "<" 0))
+           (gt (if (fx> lt 0) (string-find t0 ">" lt) -1)))
+      (cond
+        ((and (fx> lt 1) (fx> gt (fx+ lt 1)) (fx= gt (fx- n 1)) (reg-tok-p (sub t0 0 lt)))
+         (let ((cnt (parse-base-u32 t0 (fx+ lt 1) gt 10 0)))
+           (if (fx> cnt 0) (map-put rm (cat (sub t0 0 lt) "<") (cons ty cnt)) rm)))
+        ((reg-tok-p t0) (map-put rm t0 ty))
+        (t rm))))
+
+  ;; Records all comma-separated names from one .reg directive into rm.
+  (def- record-reg-decl-list ((toks (list str)) (ty str) (rm any)) -> any
+    (if (null toks) rm (record-reg-decl-list (cdr toks) ty (record-reg-decl-tok (car toks) ty rm))))
+
+  ;; Parses a .reg directive statement (e.g. ".reg .b32 %r<8>") and updates reg-type map rm.
+  (def- parse-reg-dir-stmt ((stmt str) (rm any)) -> any
+    (let* ((n (len stmt))
+           (p1 (skip-ws-fwd stmt 4 n))
+           (p2 (scan-ws-semi stmt p1 n)))
+      (if (or (fx>= p1 n) (not (fx= (byte stmt p1) 46)))
+        rm
+        (let* ((ty (sub stmt p1 p2))
+               (p3 (skip-ws-fwd stmt p2 n)))
+          (if (fx>= p3 n) rm (record-reg-decl-list (split-csv-ops stmt p3 n nil) ty rm))))))
+
+  ;; Scans backwards over at most 10 trailing ASCII digits down to lim to locate the numeric suffix start.
+  (def- find-digit-tail ((s str) (i i64) (lim i64)) -> i64
+    (if (fx<= i lim)
+      i
+      (let ((b (byte s (fx- i 1))))
+        (if (and (fx>= b 48) (fx<= b 57)) (find-digit-tail s (fx- i 1) lim) i))))
+
+  ;; Probes valid prefix/numeric-suffix splits in [d0..n) (capped at <= 10 trailing digits, max uint32 width)
+  ;; for parameterized .reg %pfx<N> declarations in strict O(1) probe count.
+  (def- lookup-param-reg ((rm any) (tok str) (pos i64) (d0 i64) (n i64)) -> str
+    (if (or (fx< pos d0) (fx> (fx- n pos) 10))
+      ""
+      (let ((k (cat (sub tok 0 pos) "<")))
+        (if (and (map-has rm k)
+                 (or (fx= (fx- n pos) 1) (not (fx= (byte tok pos) 48))))
+          (let ((pr (map-get rm k))
+                (idx (parse-base-u32 tok pos n 10 0)))
+            (if (and (pairp pr) (fx>= idx 0) (fx< idx (cdr pr)))
+              (car pr)
+              (lookup-param-reg rm tok (fx- pos 1) d0 n)))
+          (lookup-param-reg rm tok (fx- pos 1) d0 n)))))
+
+  ;; Looks up declared PTX register type of tok in rm (supporting scalar and %pfx<N> declarations), or "".
+  (def- lookup-reg-ty ((rm any) (tok str)) -> str
+    (cond
+      ((not (reg-tok-p tok)) "")
+      ((map-has rm tok) (let ((v (map-get rm tok))) (if (stringp v) v "")))
+      (t
+       (let* ((n (len tok))
+              (lim (if (fx> (fx- n 10) 2) (fx- n 10) 2))
+              (d0 (find-digit-tail tok n lim)))
+         (if (fx< d0 n) (lookup-param-reg rm tok (fx- n 1) d0 n) "")))))
+
+  ;; Returns t iff tok is a declared 32-bit integer/bit register (.b32, .u32, or .s32) in rm.
+  (def- reg-32b-int-p ((rm any) (tok str)) -> bool
+    (let ((ty (lookup-reg-ty rm tok)))
+      (or (equal ty ".b32") (equal ty ".u32") (equal ty ".s32"))))
+
+  ;; Strips optional leading "LABEL:" from trimmed statement s, returning (lbl-pfx . rest).
+  (def- split-opt-label ((s str)) -> (pair str str)
+    (let* ((n (len s))
+           (col (string-find s ":" 0)))
+      (if (and (fx> col 0) (ptx-ident-all-p s 0 col))
+        (let ((r0 (skip-ws-fwd s (fx+ col 1) n)))
+          (cons (cat (sub s 0 (fx+ col 1)) " ") (if (fx< r0 n) (sub s r0 n) "")))
+        (cons "" s))))
+
+  ;; Validates one ';'-terminated statement (updating rm on .reg, validating & lowering match.any.sync.b32).
+  (def- check-lower-stmt ((raw-st str) (sm i64) (rm any)) -> (pair sym any)
+    (let* ((tln (trim-ws raw-st))
+           (lp (split-opt-label tln))
+           (lbl (car lp))
+           (st (cdr lp))
+           (n (len st)))
+      (cond
+        ((and (fx>= n 5) (equal (sub st 0 4) ".reg") (ws-byte-p (byte st 4)))
+         (ok (cons raw-st (parse-reg-dir-stmt st rm))))
+        (t
+         (let* ((has-p (and (fx> n 0) (fx= (byte st 0) 64)))
+                (sp (if has-p (scan-ws-semi st 0 n) 0))
+                (pfx (if has-p (cat (sub st 0 sp) " ") ""))
+                (op0 (if has-p (skip-ws-fwd st sp n) 0))
+                (rest (if (fx< op0 n) (sub st op0 n) "")))
+           (cond
+             ((not (and (fx>= (len rest) 6) (equal (sub rest 0 6) "match.")))
+              (ok (cons raw-st rm)))
+             ((fx< sm 70) (err "match.any.sync.b32 requires sm_70+ target"))
+             ((or (fx< (len rest) 19)
+                  (not (equal (sub rest 0 18) "match.any.sync.b32"))
+                  (not (ws-byte-p (byte rest 18))))
+              (err (cat "invalid match instruction (expected match.any.sync.b32 d, a, mask;): " tln)))
+             (t
+              (let ((ops (split-csv-ops rest 19 (len rest) nil)))
+                (if (and (fx= (length ops) 3)
+                         (reg-32b-int-p rm (nth 0 ops))
+                         (reg-32b-int-p rm (nth 1 ops))
+                         (or (uint32-lit-p (nth 2 ops)) (reg-32b-int-p rm (nth 2 ops))))
+                  (ok (cons (cat lbl pfx "and.b32 " (nth 0 ops) ", " (nth 1 ops) ", " (nth 2 ops)) rm))
+                  (err (cat "invalid match.any.sync.b32 operands or register types: " tln)))))))))))
+
+  ;; Processes all ';'-separated statements within a single line ln, returning (ok (new-line . rm)).
+  (def- lower-line-stmts ((ln str) (pos i64) (n i64) (sm i64) (rm any) (sb !strbuf)) -> (pair sym any)
+    (let ((semi (string-find ln ";" pos)))
+      (if (fx< semi 0)
+        (let ((tail (sub ln pos n)))
+          (if (fx>= (string-find (trim-ws tail) "match." 0) 0)
+            (err (cat "unterminated match instruction: " (trim-ws tail)))
+            (ok (cons (strbuf-to-str (strbuf-push-str! sb tail)) rm))))
+        (with-ok ((r (check-lower-stmt (sub ln pos semi) sm rm)))
+          (lower-line-stmts ln (fx+ semi 1) n sm (cdr r)
+            (strbuf-push-byte! (strbuf-push-str! sb (car r)) 59))))))
+
+  ;; Scans all lines of comment-stripped PTX tracking brace depth & per-entry .reg scopes before Oracle 2.
+  (def- lower-match-for-o2-go ((ptx str) (pos i64) (n i64) (sm i64) (depth i64) (rms (list any)) (sb !strbuf)) -> (pair sym any)
+    (if (fx>= pos n)
+      (ok (strbuf-to-str sb))
+      (let* ((nl (string-find ptx "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (ln (sub ptx pos end))
+             (tln (trim-ws ln)))
+        (cond
+          ((equal tln "{")
+           (let ((d1 (fx+ depth 1))
+                 (rms1 (if (fx= depth 0) (list (map)) (cons (if (null rms) (map) (car rms)) rms))))
+             (lower-match-for-o2-go ptx nxt n sm d1 rms1
+               (if (fx< nl 0) (strbuf-push-str! sb ln) (strbuf-push-byte! (strbuf-push-str! sb ln) 10)))))
+          ((equal tln "}")
+           (let* ((d1 (if (fx> depth 0) (fx- depth 1) 0))
+                  (rms1 (if (or (fx= d1 0) (null rms)) nil (cdr rms))))
+             (lower-match-for-o2-go ptx nxt n sm d1 rms1
+               (if (fx< nl 0) (strbuf-push-str! sb ln) (strbuf-push-byte! (strbuf-push-str! sb ln) 10)))))
+          (t
+           (let ((rm0 (if (null rms) (map) (car rms))))
+             (with-ok ((r (lower-line-stmts ln 0 (len ln) sm rm0 (strbuf-new (fx+ (len ln) 8)))))
+               (lower-match-for-o2-go ptx nxt n sm depth
+                 (if (null rms) nil (cons (cdr r) (cdr rms)))
+                 (if (fx< nl 0) (strbuf-push-str! sb (car r)) (strbuf-push-byte! (strbuf-push-str! sb (car r)) 10))))))))))
+
+  ;; Strips comments and lowers validated match.any.sync.b32 -> and.b32 for Oracle 2, returning (ok rewritten-ptx).
+  (def lower-match-for-o2 ((ptx str)) -> (pair sym any)
+    (with-ok ((clean (o2/strip-ptx-comments ptx)))
+      (let ((sm (parse-target-sm-go clean 0 (len clean))))
+        (lower-match-for-o2-go clean 0 (len clean) sm 0 nil (strbuf-new (fx+ (len clean) 16))))))
+
   ;; Runs structural PTX verification once, returning (ok (entries . clean-ptx)) to avoid double comment-stripping.
   (def- verify-cabi-ptx-structure-clean ((ptx str)) -> (pair sym any)
     (if (has-nul-byte ptx 0 (len ptx))
@@ -218,11 +444,15 @@
   ;; Verifies structural PTX safety plus full Oracle 2 ISA/header/alignment/opcode verification (without single-thread async CFG).
   (def verify-cabi-ptx-isa ((ptx str)) -> (pair sym any)
     (with-ok ((r (verify-cabi-ptx-structure-clean ptx))
-              (_ (o2/verify-lowered-ptx-isa (cdr r))))
+              (o2-ptx (lower-match-for-o2-go (cdr r) 0 (len (cdr r))
+                        (parse-target-sm-go (cdr r) 0 (len (cdr r))) 0 nil (strbuf-new (fx+ (len (cdr r)) 16))))
+              (_ (o2/verify-lowered-ptx-isa o2-ptx)))
       (ok (car r))))
 
-  ;; Verifies a lowered C-ABI PTX module (structural checks plus unconditional per-entry Oracle 2 ISA + TMEM + pipelined async ordering verification).
+  ;; Verifies a lowered C-ABI PTX module (structural checks, match.any validation, plus unconditional per-entry Oracle 2 ISA + TMEM + pipelined async ordering verification).
   (def verify-cabi-ptx ((ptx str)) -> (pair sym any)
     (with-ok ((r (verify-cabi-ptx-structure-clean ptx))
-              (_ (o2/verify-lowered-ptx-cabi (cdr r))))
+              (o2-ptx (lower-match-for-o2-go (cdr r) 0 (len (cdr r))
+                        (parse-target-sm-go (cdr r) 0 (len (cdr r))) 0 nil (strbuf-new (fx+ (len (cdr r)) 16))))
+              (_ (o2/verify-lowered-ptx-cabi o2-ptx)))
       (ok (car r)))))

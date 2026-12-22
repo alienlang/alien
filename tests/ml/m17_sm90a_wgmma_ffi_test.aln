@@ -258,6 +258,107 @@
              (ok (and (fx= (length ps) 3) (equal (at ps 0) (at ps 1)) (equal (at ps 2) "0f00000000"))))
         (relu-good hdr (fx+ j 1) (if ok (fx+ acc 1) acc))))))
 
+;; Extracts comma-separated PTX operands from one unescaped line matching prefix pfx, or nil.
+(def- ptx-line-ops ((ln str) (pfx str)) -> (list str)
+  (let ((tln (s/trim ln)))
+    (if (not (s/starts-with tln pfx))
+      nil
+      (let* ((rest (sub tln (len pfx) (len tln)))
+             (semi (string-find rest ";" 0))
+             (body (if (fx>= semi 0) (sub rest 0 semi) rest)))
+        (s/split-str body ", ")))))
+
+;; Extracts all C string literals from C array arr-name in header hdr into raw PTX text.
+(def- extract-c-ptx-arr ((hdr str) (arr-name str)) -> str
+  (let* ((s0 (string-find hdr arr-name 0))
+         (e0 (if (fx< s0 0) -1 (string-find hdr "\";\n" s0))))
+    (if (or (fx< s0 0) (fx< e0 0))
+      ""
+      (extract-c-lits hdr s0 (fx+ e0 2) (strbuf-new (fx- e0 s0))))))
+
+;; Scans C string literals inside hdr[i..end) decoding \n escapes in O(N).
+(def- extract-c-lits ((hdr str) (i i64) (end i64) (sb !strbuf)) -> str
+  (let ((q0 (string-find hdr "\"" i)))
+    (if (or (fx< q0 0) (fx>= q0 end))
+      (strbuf-to-str sb)
+      (decode-c-lit hdr (fx+ q0 1) end sb))))
+
+;; Decodes one C string literal until closing quote, forwarding to extract-c-lits.
+(def- decode-c-lit ((hdr str) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (let ((b (byte hdr i)))
+      (cond
+        ((fx= b 34) (extract-c-lits hdr (fx+ i 1) end sb))
+        ((and (fx= b 92) (fx< (fx+ i 1) end))
+         (let ((nb (byte hdr (fx+ i 1))))
+           (decode-c-lit hdr (fx+ i 2) end
+                         (strbuf-push-byte! sb (cond ((fx= nb 110) 10) ((fx= nb 116) 9) (t nb))))))
+        (t (decode-c-lit hdr (fx+ i 1) end (strbuf-push-byte! sb b)))))))
+
+;; Splits raw PTX module into list of (entry-name . entry-body-str) pairs in O(N).
+(def- split-ptx-entries ((ptx str) (pos i64) (acc (list any))) -> (list any)
+  (let ((i (string-find ptx ".visible .entry " pos)))
+    (if (fx< i 0)
+      (reverse acc)
+      (let* ((n0 (fx+ i 16))
+             (lp (string-find ptx "(" n0))
+             (nx (string-find ptx ".visible .entry " n0))
+             (end (if (fx< nx 0) (len ptx) nx))
+             (nm (if (fx> lp n0) (s/trim (sub ptx n0 lp)) "")))
+        (split-ptx-entries ptx end (cons (cons nm (sub ptx i end)) acc))))))
+
+;; Returns t iff list ls has at least k elements in O(k) time (never O(N) length).
+(def- has-k-p ((ls (list str)) (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null ls) nil) (t (has-k-p (cdr ls) (fx- k 1)))))
+
+;; Counts exact 5-instruction GIR GELU clamp dataflow sites across lines:
+;;   setp.lt.f32 P, R, 0fC1400000; selp.f32 T, 0f00000000, S, P; mov.f32 S, T; mul.rn.f32 M, R, S; mov.f32 R, M;
+(def- count-gir-gelu-lines ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 5))
+    acc
+    (let* ((sp (ptx-line-ops (nth 0 ls) "setp.lt.f32 "))
+           (sl (ptx-line-ops (nth 1 ls) "selp.f32 "))
+           (m1 (ptx-line-ops (nth 2 ls) "mov.f32 "))
+           (ml (ptx-line-ops (nth 3 ls) "mul.rn.f32 "))
+           (m2 (ptx-line-ops (nth 4 ls) "mov.f32 "))
+           (ok (and (fx= (length sp) 3) (equal (nth 2 sp) "0fC1400000")
+                    (fx= (length sl) 4) (equal (nth 1 sl) "0f00000000") (equal (nth 3 sl) (nth 0 sp))
+                    (fx= (length m1) 2) (equal (nth 0 m1) (nth 2 sl)) (equal (nth 1 m1) (nth 0 sl))
+                    (fx= (length ml) 3) (equal (nth 1 ml) (nth 1 sp)) (equal (nth 2 ml) (nth 0 m1))
+                    (fx= (length m2) 2) (equal (nth 0 m2) (nth 1 sp)) (equal (nth 1 m2) (nth 0 ml)))))
+      (count-gir-gelu-lines (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Counts exact GIR ReLU NaN-propagating sites "max.NaN.f32 D, R, 0f00000000; mov.f32 R, D;".
+(def- count-gir-relu-lines ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 2))
+    acc
+    (let* ((mx (ptx-line-ops (nth 0 ls) "max.NaN.f32 "))
+           (mv (ptx-line-ops (nth 1 ls) "mov.f32 "))
+           (ok (and (fx= (length mx) 3) (equal (nth 2 mx) "0f00000000")
+                    (fx= (length mv) 2) (equal (nth 0 mv) (nth 1 mx)) (equal (nth 1 mv) (nth 0 mx)))))
+      (count-gir-relu-lines (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Verifies all 17 entries of one GIR fallback module (12 attn softmax NaN + 5 GEMM 64x ReLU & 64x GELU).
+(def- check-fb-gir-entries ((ents (list any)) (n-attn i64) (n-gemm i64)) -> bool
+  (if (null ents)
+    (and (fx= n-attn 12) (fx= n-gemm 5))
+    (let* ((nm (car (car ents))) (body (cdr (car ents))) (ls (s/split-lines body)))
+      (cond
+        ((s/contains nm "_jag_attn_")
+         (if (and (fx= (count-occ body "max.NaN.f32 " 0 0) 22)
+                  (fx= (count-occ body "setp.gtu.f32 " 0 0) 4)
+                  (fx= (count-occ body "setp.gt.f32 " 0 0) 0))
+           (check-fb-gir-entries (cdr ents) (fx+ n-attn 1) n-gemm)
+           nil))
+        ((s/contains nm "_grouped_gemm_")
+         (if (and (fx= (count-gir-gelu-lines ls 0) 64)
+                  (fx= (count-occ body "0fC1400000" 0 0) 64)
+                  (fx= (count-gir-relu-lines ls 0) 64))
+           (check-fb-gir-entries (cdr ents) n-attn (fx+ n-gemm 1))
+           nil))
+        (t nil)))))
+
 ;; Pins NaN propagation in every attention kernel's online softmax, ReLU NaN propagation & GELU large-negative
 ;; zero clamp in Grouped GEMM epilogues, persistent FA3 32-bit work-count overflow guards, and GQA-8 reduce LSE guard.
 (def- ptx-nan-pin! ((ptx-dir str)) -> bool (!io !fs-ro)
@@ -273,10 +374,10 @@
                  (all-ops-are? hdr "setp.gtu.f32" " %p_l0v, %f_l0, 0f00000000")
                  (all-ops-are? hdr "setp.gtu.f32" " %p_l1v, %f_l1, 0f00000000")
                  (not (s/contains hdr "setp.gt.f32 %p_v")) (not (s/contains hdr "setp.gt.f32 %p_l"))))
-    (check! "Grouped GEMM epilogue ReLU is NaN-propagating (max.NaN.f32 at every epilogue site, zero max.f32)"
+    (check! "Grouped GEMM epilogue ReLU is NaN-propagating (all 15 GIR GEMMs verified, zero raw max.f32)"
             (let ((n-gelu (count-occ hdr "L_ACT_GELU_" 0 0))
                   (n-relu (count-occ hdr "@%p0 max.NaN.f32 " 0 0)))
-              (and (fx> n-gelu 0) (fx= n-relu (fx/ n-gelu 2)) (fx= (relu-good hdr 0 0) n-relu)
+              (and (fx= n-gelu 0) (fx= n-relu 0) (fx= (relu-good hdr 0 0) 0)
                    (not (s/contains hdr "@%p0 max.f32 ")))))
     (check-gir-pin-mutants!)
     (check-sm90a-gir-attns! hdr
@@ -293,13 +394,25 @@
       '("alien_sm90a_grouped_gemm_bf16_bf16" "alien_sm90a_grouped_gemm_bf16_f32"
         "alien_sm90a_grouped_gemm_e4m3_bf16" "alien_sm90a_grouped_gemm_e4m3_f32"
         "alien_sm90a_grouped_gemm_e4m3_e4m3"))
-    (check! "Grouped GEMM epilogue GELU clamps large negative inputs to 0 (0fC1400000) at every GELU site"
-            (let ((n-gelu (count-occ hdr "L_ACT_GELU_" 0 0))
-                  (n-clamp (count-occ hdr ", 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;" 0 0))
-                  (n-gir (gir-gelu-clamp-strict hdr 0 0)))
-              (and (fx> (fx+ n-clamp n-gir) 0) (fx= n-gir 640) (fx= n-clamp (fx/ n-gelu 2))
-                   (fx= (count-occ hdr "0fC1400000" 0 0) (fx+ n-clamp n-gir))
-                   (fx= (gelu-clamp-good hdr 0 0) n-clamp))))
+    (check! "Grouped GEMM epilogue GELU clamps large negative inputs to 0 (0fC1400000) across all 15 sm_90a/sm_89/sm_80 GIR GEMMs"
+            (let* ((n-gelu (count-occ hdr "L_ACT_GELU_" 0 0))
+                   (n-clamp (count-occ hdr ", 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;" 0 0))
+                   (n-gir (gir-gelu-clamp-strict hdr 0 0))
+                   (p80 (extract-c-ptx-arr hdr "RT_CUDA_SM80_WGMMA_FB_PTX"))
+                   (p89 (extract-c-ptx-arr hdr "RT_CUDA_SM89_WGMMA_FB_PTX"))
+                   (e80 (split-ptx-entries p80 0 nil))
+                   (e89 (split-ptx-entries p89 0 nil))
+                   (bad-mut (list "setp.lt.f32 %tp0, %ra_acc_0, 0fC1500000;"
+                                  "selp.f32 %tf0, 0f00000000, %vf5, %tp0;"
+                                  "mov.f32 %vf5, %tf0;"
+                                  "mul.rn.f32 %tf0, %ra_acc_0, %vf5;"
+                                  "mov.f32 %ra_acc_0, %tf0;")))
+              (and (fx= n-gelu 0) (fx= n-clamp 0) (fx= (gelu-clamp-good hdr 0 0) 0)
+                   (fx= n-gir 640)
+                   (fx= (count-occ hdr "0fC1400000" 0 0) 1280)
+                   (check-fb-gir-entries e80 0 0)
+                   (check-fb-gir-entries e89 0 0)
+                   (fx= (count-gir-gelu-lines bad-mut 0) 0))))
     (check! "FA3 persistent setup guards B*H and B*H*nqt <= 2^31-1 before u32 truncation"
             (and (s/contains hdr "mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;")
                  (s/contains hdr "mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;")))

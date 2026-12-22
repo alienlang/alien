@@ -1,315 +1,377 @@
-;;; ext/ml/kernels/emit_paged_attn.aln -- Pure-Alien PTX emitter for PagedAttention
+;;; ext/ml/kernels/emit_paged_attn.aln -- 100% Pure-Alien GIR emitter for PagedAttention
 ;;; fused paged KV-cache write, fused RoPE + paged KV-cache write, and split-KV
 ;;; partition reduction kernels (f32 and bf16 outputs).
 ;;;
-;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Reproduces
-;;; RT_CUDA_PAGED_ATTN_PTX from ext/ml/rt_cuda_paged_attn.h byte-for-byte.
+;;; Compiles structured GIR via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local, zero bra.uni).
 
 (module emit_paged_attn
   (import emit_ptx_common :as c)
+  (import ptx_emit_cabi :as cg)
   (export emit-paged-attn-ptx emit-paged-attn-ptx-header)
 
-  ;; Appends s followed by an LF byte to sb.
-  (def- push-ln! ((sb !strbuf) (s str)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+  ;; Typed GIR shorthands.
+  (def- vu ((n str)) -> any (cg/c-var 'u32 n))
+  (def- vs ((n str)) -> any (cg/c-var 's32 n))
+  (def- vp ((n str)) -> any (cg/c-var 'u64 n))
+  (def- vf ((n str)) -> any (cg/c-var 'f32 n))
+  (def- vb ((n str)) -> any (cg/c-var 'bool n))
+  (def- lu ((v i64)) -> any (cg/c-lit 'u32 v))
+  (def- ls ((v i64)) -> any (cg/c-lit 's32 v))
+  (def- lp ((v i64)) -> any (cg/c-lit 'u64 v))
+  (def- lf ((v f64)) -> any (cg/c-lit 'f32 v))
+  (def- au ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  (def- su ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  (def- mu ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  (def- du ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  (def- ap ((a any) (b any)) -> any (cg/c-ptr-add a b))
+  (def- mp ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  (def- af ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  (def- sf ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  (def- mf ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  (def- maxn ((a any) (b any)) -> any (cg/c-binop 'f32 'max-nan a b))
+  (def- u64u ((e any)) -> any (cg/c-cast 'u64 'u32 e))
 
-  ;; Appends each string in lines followed by LF to sb in O(N).
-  (def- push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
-    (if (null lines)
-      sb
-      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+  ;; 4-lane weighted FMA accumulation: a0..a3 += <vpfx>0..3 * w-e.
+  (def- stmts-fma4 ((vpfx str) (w-e any)) -> (list any)
+    (list
+      (cg/c-set "a0" 'f32 (cg/c-fma 'f32 (vf (cat vpfx "0")) w-e (vf "a0")))
+      (cg/c-set "a1" 'f32 (cg/c-fma 'f32 (vf (cat vpfx "1")) w-e (vf "a1")))
+      (cg/c-set "a2" 'f32 (cg/c-fma 'f32 (vf (cat vpfx "2")) w-e (vf "a2")))
+      (cg/c-set "a3" 'f32 (cg/c-fma 'f32 (vf (cat vpfx "3")) w-e (vf "a3")))))
 
-  ;; Appends a 5-step warp butterfly reduction (deltas 16, 8, 4, 2, 1) applying op to acc.
-  (def- push-warp-bfly! ((sb !strbuf) (acc str) (op str) (deltas (list str))) -> !strbuf
-    (if (null deltas)
-      sb
-      (push-warp-bfly!
-        (push-ln! sb
-          (cat "  shfl.sync.bfly.b32 %x, " acc ", " (car deltas) ", 31, -1; "
-               op " " acc ", " acc ", %x;"))
-        acc op (cdr deltas))))
+  ;; Kernel 1: alien_paged_kv_write (16-byte chunk per thread, K and V together).
+  (def- mk-paged-kv-write () -> any
+    (let* ((ps (list (cg/cparam-ptr "kn") (cg/cparam-ptr "vn") (cg/cparam-ptr "kc")
+                     (cg/cparam-ptr "vc") (cg/cparam-ptr "slot")
+                     (cg/cparam-scalar "ntok" 'u32) (cg/cparam-scalar "hkv" 'u32)
+                     (cg/cparam-scalar "cpr" 'u32) (cg/cparam-scalar "bs" 'u32)
+                     (cg/cparam-scalar "nslots" 'u32)))
+           (body
+             (list
+               (cg/c-let "tot" 'u32 (mu (mu (vu "ntok") (vu "hkv")) (vu "cpr")))
+               (cg/c-let "gid" 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x) (cg/c-coord 'tid-x)))
+               (cg/c-let "step" 'u32 (mu (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
+               (cg/c-let "x0" 'u32 (lu 0)) (cg/c-let "x1" 'u32 (lu 0))
+               (cg/c-let "x2" 'u32 (lu 0)) (cg/c-let "x3" 'u32 (lu 0))
+               (cg/c-let "x4" 'u32 (lu 0)) (cg/c-let "x5" 'u32 (lu 0))
+               (cg/c-let "x6" 'u32 (lu 0)) (cg/c-let "x7" 'u32 (lu 0))
+               (cg/c-for "idx" 'u32 (vu "gid") (vu "tot") (vu "step")
+                 (list
+                   (cg/c-let "rem" 'u32 (du (vu "idx") (vu "cpr")))
+                   (cg/c-let "ch" 'u32 (su (vu "idx") (mu (vu "rem") (vu "cpr"))))
+                   (cg/c-let "tok" 'u32 (du (vu "rem") (vu "hkv")))
+                   (cg/c-let "h" 'u32 (su (vu "rem") (mu (vu "tok") (vu "hkv"))))
+                   (cg/c-let "sl" 's32 (cg/c-ld 's32 'global-nc (ap (vp "slot") (cg/c-mul-wide 'u64 'u32 (vu "tok") (lu 4)))))
+                   (cg/c-if (cg/c-binop 'bool 'bit-and
+                              (cg/c-cmp 'ge 's32 (vs "sl") (ls 0))
+                              (cg/c-cmp 'lt 's32 (vs "sl") (cg/c-bitcast 's32 'u32 (vu "nslots"))))
+                     (list
+                       (cg/c-let "slu" 'u32 (cg/c-bitcast 'u32 's32 (vs "sl")))
+                       (cg/c-let "blk" 'u32 (du (vu "slu") (vu "bs")))
+                       (cg/c-let "boff" 'u32 (su (vu "slu") (mu (vu "blk") (vu "bs"))))
+                       (cg/c-let "bh" 'u32 (cg/c-mad 'u32 (vu "blk") (vu "hkv") (vu "h")))
+                       (cg/c-let "d0" 'u64 (ap (cg/c-mul-wide 'u64 'u32 (vu "bh") (vu "bs")) (u64u (vu "boff"))))
+                       (cg/c-let "d_off" 'u64 (cg/c-binop 'u64 'shl (ap (mp (vp "d0") (u64u (vu "cpr"))) (u64u (vu "ch"))) (lu 4)))
+                       (cg/c-let "s_off" 'u64 (cg/c-mul-wide 'u64 'u32 (vu "idx") (lu 16)))
+                       (cg/c-ldv 'global-nc 'u32 4 '("x0" "x1" "x2" "x3") (ap (vp "kn") (vp "s_off")))
+                       (cg/c-ldv 'global-nc 'u32 4 '("x4" "x5" "x6" "x7") (ap (vp "vn") (vp "s_off")))
+                       (cg/c-stv 'global 'u32 4 (ap (vp "kc") (vp "d_off")) (list (vu "x0") (vu "x1") (vu "x2") (vu "x3")))
+                       (cg/c-stv 'global 'u32 4 (ap (vp "vc") (vp "d_off")) (list (vu "x4") (vu "x5") (vu "x6") (vu "x7"))))
+                     nil))))))
+      (cg/make-cabikernel "alien_paged_kv_write" ps nil nil nil body)))
 
-  ;; Appends 4-lane weighted FMA accumulation: %a0..%a3 += <vp>0..3 * wreg.
-  (def- push-fma4! ((sb !strbuf) (vp str) (wreg str)) -> !strbuf
-    (push-lines! sb
-      (list (cat "  fma.rn.f32 %a0, " vp "0, " wreg ", %a0; fma.rn.f32 %a1, " vp "1, " wreg ", %a1;")
-            (cat "  fma.rn.f32 %a2, " vp "2, " wreg ", %a2; fma.rn.f32 %a3, " vp "3, " wreg ", %a3;"))))
+  ;; Kernel 2: alien_rope_paged_kv_write (Q rotation + K rotation + raw V copy, zero bra.uni).
+  (def- mk-rope-paged-kv-write () -> any
+    (let* ((ps (list (cg/cparam-ptr "qkv") (cg/cparam-ptr "qo") (cg/cparam-ptr "kc") (cg/cparam-ptr "vc")
+                     (cg/cparam-ptr "cos") (cg/cparam-ptr "sin") (cg/cparam-ptr "pos") (cg/cparam-ptr "slot")
+                     (cg/cparam-scalar "hq" 'u32) (cg/cparam-scalar "hkv" 'u32)
+                     (cg/cparam-scalar "d" 'u32) (cg/cparam-scalar "ld" 'u32)
+                     (cg/cparam-scalar "bs" 'u32) (cg/cparam-scalar "nslots" 'u32)
+                     (cg/cparam-scalar "npos" 'u32) (cg/cparam-scalar "flags" 'u32)))
+           (qnan (cg/c-bitcast 'f32 'u32 (lu 2147483647)))
+           (kv-branch
+             (list
+               (cg/c-let "sl" 'u32 (cg/c-ld 'u32 'global (ap (vp "slot") (cg/c-mul-wide 'u64 'u32 (vu "row") (lu 4)))))
+               (cg/c-if (cg/c-cmp 'ge 'u32 (vu "sl") (vu "nslots")) (list (cg/c-return)) nil)
+               (cg/c-let "blk" 'u32 (du (vu "sl") (vu "bs")))
+               (cg/c-let "sb" 'u32 (su (vu "sl") (mu (vu "blk") (vu "bs"))))
+               (cg/c-let "kh" 'u32 (su (vu "head") (vu "hq")))
+               (cg/c-let "k_off0" 'u64
+                 (ap (mp (ap (cg/c-mul-wide 'u64 'u32 (vu "blk") (vu "hkv")) (u64u (vu "kh"))) (u64u (vu "bs")))
+                     (u64u (vu "sb"))))
+               (cg/c-let "k_off" 'u64 (cg/c-binop 'u64 'shl (mp (vp "k_off0") (u64u (vu "d"))) (vu "shift")))
+               (cg/c-set "out_p" 'u64 (ap (vp "kc") (vp "k_off")))
+               (cg/c-let "v_p" 'u64 (ap (vp "vc") (vp "k_off")))
+               (cg/c-let "v_delta" 'u64 (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (vu "hkv") (vu "d")) (vu "shift")))
+               (cg/c-let "vs0" 'u64 (ap (vp "ptr0") (vp "v_delta")))
+               (cg/c-let "vs1" 'u64 (ap (vp "ptr1") (vp "v_delta")))
+               (cg/c-let "vd0" 'u64 (ap (vp "v_p") (vp "ip0")))
+               (cg/c-let "vd1" 'u64 (ap (vp "v_p") (vp "ip1")))
+               (cg/c-if (vb "bf")
+                 (list (cg/c-st 'global 'u16 (vp "vd0") (cg/c-ld 'u16 'global (vp "vs0")))
+                       (cg/c-st 'global 'u16 (vp "vd1") (cg/c-ld 'u16 'global (vp "vs1"))))
+                 (list (cg/c-st 'global 'u32 (vp "vd0") (cg/c-ld 'u32 'global (vp "vs0")))
+                       (cg/c-st 'global 'u32 (vp "vd1") (cg/c-ld 'u32 'global (vp "vs1")))))))
+           (q-branch
+             (list
+               (cg/c-let "q_off" 'u64
+                 (cg/c-binop 'u64 'shl
+                   (mp (ap (cg/c-mul-wide 'u64 'u32 (vu "row") (vu "hq")) (u64u (vu "head"))) (u64u (vu "d")))
+                   (vu "shift")))
+               (cg/c-set "out_p" 'u64 (ap (vp "qo") (vp "q_off")))))
+           (body
+             (list
+               (cg/c-let "half" 'u32 (cg/c-binop 'u32 'shr (vu "d") (lu 1)))
+               (cg/c-let "i" 'u32 (cg/c-coord 'tid-x))
+               (cg/c-if (cg/c-cmp 'ge 'u32 (vu "i") (vu "half")) (list (cg/c-return)) nil)
+               (cg/c-let "f0" 'u32 (cg/c-binop 'u32 'bit-and (vu "flags") (lu 1)))
+               (cg/c-let "bf" 'bool (cg/c-cmp 'ne 'u32 (vu "f0") (lu 0)))
+               (cg/c-let "shift" 'u32 (su (lu 2) (vu "f0")))
+               (cg/c-let "inter" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (vu "flags") (lu 2)) (lu 0)))
+               (cg/c-let "nt" 'u32 (au (vu "hq") (vu "hkv")))
+               (cg/c-let "s" 'u32 (cg/c-coord 'bid-x))
+               (cg/c-let "row" 'u32 (du (vu "s") (vu "nt")))
+               (cg/c-let "head" 'u32 (su (vu "s") (mu (vu "row") (vu "nt"))))
+               (cg/c-let "in_off" 'u64
+                 (cg/c-binop 'u64 'shl
+                   (ap (cg/c-mul-wide 'u64 'u32 (vu "head") (vu "d"))
+                       (cg/c-mul-wide 'u64 'u32 (vu "row") (vu "ld")))
+                   (vu "shift")))
+               (cg/c-let "in_p" 'u64 (ap (vp "qkv") (vp "in_off")))
+               (cg/c-let "j0" 'u32 (cg/c-select 'u32 (vb "inter") (cg/c-binop 'u32 'shl (vu "i") (lu 1)) (vu "i")))
+               (cg/c-let "j1" 'u32 (cg/c-select 'u32 (vb "inter") (au (vu "j0") (lu 1)) (au (vu "i") (vu "half"))))
+               (cg/c-let "ip0" 'u64 (cg/c-binop 'u64 'shl (u64u (vu "j0")) (vu "shift")))
+               (cg/c-let "ip1" 'u64 (cg/c-binop 'u64 'shl (u64u (vu "j1")) (vu "shift")))
+               (cg/c-let "ptr0" 'u64 (ap (vp "in_p") (vp "ip0")))
+               (cg/c-let "ptr1" 'u64 (ap (vp "in_p") (vp "ip1")))
+               (cg/c-let "out_p" 'u64 (lp 0))
+               (cg/c-if (cg/c-cmp 'ge 'u32 (vu "head") (vu "hq")) kv-branch q-branch)
+               (cg/c-let "p_ptr" 'u64
+                 (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (vu "flags") (lu 4)) (lu 0))
+                   (ap (vp "pos") (cg/c-mul-wide 'u64 'u32 (vu "row") (lu 4)))
+                   (vp "pos")))
+               (cg/c-let "pv" 'u32 (cg/c-ld 'u32 'global (vp "p_ptr")))
+               (cg/c-let "x0" 'f32 qnan)
+               (cg/c-let "x1" 'f32 qnan)
+               (cg/c-if (cg/c-cmp 'lt 'u32 (vu "pv") (vu "npos"))
+                 (list
+                   (cg/c-if (vb "bf")
+                     (list (cg/c-set "x0" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (vp "ptr0"))))
+                           (cg/c-set "x1" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (vp "ptr1")))))
+                     (list (cg/c-set "x0" 'f32 (cg/c-ld 'f32 'global (vp "ptr0")))
+                           (cg/c-set "x1" 'f32 (cg/c-ld 'f32 'global (vp "ptr1")))))
+                   (cg/c-let "cs_off" 'u64
+                     (cg/c-binop 'u64 'shl (ap (cg/c-mul-wide 'u64 'u32 (vu "pv") (vu "half")) (u64u (vu "i"))) (lu 2)))
+                   (cg/c-let "cv" 'f32 (cg/c-ld 'f32 'global (ap (vp "cos") (vp "cs_off"))))
+                   (cg/c-let "sv" 'f32 (cg/c-ld 'f32 'global (ap (vp "sin") (vp "cs_off"))))
+                   (cg/c-let "tmpf" 'f32 (mf (vf "x0") (vf "sv")))
+                   (cg/c-let "nx0" 'f32 (sf (mf (vf "x0") (vf "cv")) (mf (vf "x1") (vf "sv"))))
+                   (cg/c-set "x1" 'f32 (cg/c-fma 'f32 (vf "x1") (vf "cv") (vf "tmpf")))
+                   (cg/c-set "x0" 'f32 (vf "nx0")))
+                 nil)
+               (cg/c-let "op0" 'u64 (ap (vp "out_p") (vp "ip0")))
+               (cg/c-let "op1" 'u64 (ap (vp "out_p") (vp "ip1")))
+               (cg/c-if (vb "bf")
+                 (list (cg/c-st 'global 'u16 (vp "op0") (cg/c-f32-to-bf16 (vf "x0")))
+                       (cg/c-st 'global 'u16 (vp "op1") (cg/c-f32-to-bf16 (vf "x1"))))
+                 (list (cg/c-st 'global 'f32 (vp "op0") (vf "x0"))
+                       (cg/c-st 'global 'f32 (vp "op1") (vf "x1")))))))
+      (cg/make-cabikernel "alien_rope_paged_kv_write" ps nil nil nil body)))
 
-  ;; Appends predicated normalization lines for %a0..%a3 against %invL.
-  (def- push-norm4! ((sb !strbuf) (k i64)) -> !strbuf
-    (if (fx>= k 4)
-      sb
-      (let ((ak (cat "%a" (str k))))
-        (push-norm4!
-          (push-ln! sb (cat "  @%p0 mov.f32 " ak ", 0f00000000; @!%p0 mul.f32 " ak ", " ak ", %invL;"))
-          (fx+ k 1)))))
+  ;; Phase 1 & 2 of split-KV partition merge: global max M and softmax weight staging + sum L.
+  (def- reduce-phases-12 () -> (list any)
+    (let ((neg-inf (cg/c-bitcast 'f32 'u32 (lu 4286578688))))
+      (list
+        (cg/c-let "hqi" 'u32 (cg/c-coord 'bid-x))
+        (cg/c-let "bi" 'u32 (cg/c-coord 'bid-y))
+        (cg/c-let "t" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (vu "t") (lu 31)))
+        (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr (vu "t") (lu 5)))
+        (cg/c-let "ctx0" 's32 (cg/c-ld 's32 'global-nc (ap (vp "cl") (cg/c-mul-wide 'u64 'u32 (vu "bi") (lu 4)))))
+        (cg/c-let "ctx1" 's32 (cg/c-binop 's32 'min (cg/c-binop 's32 'max (vs "ctx0") (ls 0))
+                                          (cg/c-bitcast 's32 'u32 (cg/c-binop 'u32 'shl (vu "mbps") (lu 4)))))
+        (cg/c-let "nblk" 'u32 (cg/c-bitcast 'u32 's32 (cg/c-binop 's32 'shr (cg/c-binop 's32 'add (vs "ctx1") (ls 15)) (lu 4))))
+        (cg/c-let "vp" 'u32 (du (su (au (vu "nblk") (vu "pb")) (lu 1)) (vu "pb")))
+        (cg/c-if (cg/c-cmp 'le 'u32 (vu "vp") (lu 1)) (list (cg/c-return)) nil)
+        (cg/c-let "row" 'u32 (cg/c-mad 'u32 (vu "bi") (vu "hq") (vu "hqi")))
+        (cg/c-let "rdbase" 'u64 (cg/c-mul-wide 'u64 'u32 (vu "row") (vu "np")))
+        (cg/c-let "rbo4" 'u64 (cg/c-binop 'u64 'shl (vp "rdbase") (lu 2)))
+        (cg/c-let "mp_p" 'u64 (ap (vp "mp") (vp "rbo4")))
+        (cg/c-let "lp_p" 'u64 (ap (vp "lp") (vp "rbo4")))
+        (cg/c-let "fast_p" 'bool (cg/c-cmp 'le 'u32 (vu "vp") (lu 256)))
+        (cg/c-let "t_ok" 'bool (cg/c-cmp 'lt 'u32 (vu "t") (vu "vp")))
+        (cg/c-let "xm" 'f32 neg-inf)
+        (cg/c-let "xl" 'f32 (lf 0.0))
+        (cg/c-let "M" 'f32 neg-inf)
+        (cg/c-if (vb "fast_p")
+          (list
+            (cg/c-if (vb "t_ok")
+              (list
+                (cg/c-let "t4" 'u64 (cg/c-mul-wide 'u64 'u32 (vu "t") (lu 4)))
+                (cg/c-set "xm" 'f32 (cg/c-ld 'f32 'global-nc (ap (vp "mp_p") (vp "t4"))))
+                (cg/c-set "xl" 'f32 (cg/c-ld 'f32 'global-nc (ap (vp "lp_p") (vp "t4")))))
+              nil)
+            (cg/c-set "M" 'f32 (vf "xm")))
+          (list
+            (cg/c-for "p" 'u32 (vu "t") (vu "vp") (lu 256)
+              (list (cg/c-set "M" 'f32
+                      (maxn (vf "M") (cg/c-ld 'f32 'global-nc (ap (vp "mp_p") (cg/c-mul-wide 'u64 'u32 (vu "p") (lu 4))))))))))
+        (cg/c-warp-max-f32 "M")
+        (cg/c-let "sa_red" 'u32 (cg/c-smem-base "sm_red"))
+        (cg/c-let "is_l0" 'bool (cg/c-cmp 'eq 'u32 (vu "lane") (lu 0)))
+        (cg/c-let "w_red" 'u32 (au (vu "sa_red") (cg/c-binop 'u32 'shl (vu "wid") (lu 2))))
+        (cg/c-pred-st (vb "is_l0") 'shared 'f32 (vu "w_red") (vf "M"))
+        (cg/c-sync 0)
+        (cg/c-let "v0" 'f32 (lf 0.0)) (cg/c-let "v1" 'f32 (lf 0.0))
+        (cg/c-let "v2" 'f32 (lf 0.0)) (cg/c-let "v3" 'f32 (lf 0.0))
+        (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (vu "sa_red"))
+        (cg/c-set "M" 'f32 (maxn (maxn (maxn (vf "v0") (vf "v1")) (vf "v2")) (vf "v3")))
+        (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (au (vu "sa_red") (lu 16)))
+        (cg/c-set "M" 'f32 (maxn (maxn (maxn (maxn (vf "M") (vf "v0")) (vf "v1")) (vf "v2")) (vf "v3")))
+        (cg/c-set "M" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 (vf "M") neg-inf) (lf 0.0) (vf "M")))
+        (cg/c-let "sa_w" 'u32 (cg/c-smem-base "sm_w"))
+        (cg/c-let "Ls" 'f32 (lf 0.0))
+        (cg/c-if (vb "fast_p")
+          (list
+            (cg/c-if (vb "t_ok")
+              (list
+                (cg/c-let "w" 'f32 (cg/c-math 'ex2-ftz (sf (vf "xm") (vf "M"))))
+                (cg/c-st 'shared 'f32 (au (vu "sa_w") (cg/c-binop 'u32 'shl (vu "t") (lu 2))) (vf "w"))
+                (cg/c-set "Ls" 'f32 (mf (vf "xl") (vf "w"))))
+              nil))
+          (list
+            (cg/c-for "p" 'u32 (vu "t") (vu "vp") (lu 256)
+              (list
+                (cg/c-let "p4" 'u64 (cg/c-mul-wide 'u64 'u32 (vu "p") (lu 4)))
+                (cg/c-let "w" 'f32 (cg/c-math 'ex2-ftz (sf (cg/c-ld 'f32 'global-nc (ap (vp "mp_p") (vp "p4"))) (vf "M"))))
+                (cg/c-st 'shared 'f32 (au (vu "sa_w") (cg/c-binop 'u32 'shl (vu "p") (lu 2))) (vf "w"))
+                (cg/c-set "Ls" 'f32 (cg/c-fma 'f32 (cg/c-ld 'f32 'global-nc (ap (vp "lp_p") (vp "p4"))) (vf "w") (vf "Ls")))))))
+        (cg/c-warp-sum-f32 "Ls")
+        (cg/c-pred-st (vb "is_l0") 'shared 'f32 (au (vu "w_red") (lu 32)) (vf "Ls"))
+        (cg/c-sync 0)
+        (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (au (vu "sa_red") (lu 32)))
+        (cg/c-let "L" 'f32 (af (af (af (vf "v0") (vf "v1")) (vf "v2")) (vf "v3")))
+        (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (au (vu "sa_red") (lu 48)))
+        (cg/c-set "L" 'f32 (af (af (af (af (vf "L") (vf "v0")) (vf "v1")) (vf "v2")) (vf "v3"))))))
 
-  ;; Appends the fused paged KV-cache write kernel (16-byte chunk per thread, K and V together).
-  (def- push-paged-kv-write! ((sb !strbuf)) -> !strbuf
-    (push-lines! sb
-      '(".visible .entry alien_paged_kv_write("
-        "  .param .u64 p_kn, .param .u64 p_vn, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_slot,"
-        "  .param .u32 p_ntok, .param .u32 p_hkv, .param .u32 p_cpr, .param .u32 p_bs, .param .u32 p_nslots"
-        ") {"
-        "  .reg .pred %p<3>; .reg .u32 %r<20>; .reg .u64 %rd<12>; .reg .b32 %x<8>;"
-        "  ld.param.u64 %rd0, [p_kn]; ld.param.u64 %rd1, [p_vn]; ld.param.u64 %rd2, [p_kc];"
-        "  ld.param.u64 %rd3, [p_vc]; ld.param.u64 %rd4, [p_slot];"
-        "  ld.param.u32 %r0, [p_ntok]; ld.param.u32 %r1, [p_hkv]; ld.param.u32 %r2, [p_cpr];"
-        "  ld.param.u32 %r3, [p_bs]; ld.param.u32 %r4, [p_nslots];"
-        "  mul.lo.u32 %r5, %r0, %r1; mul.lo.u32 %r5, %r5, %r2;"
-        "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ntid.x; mov.u32 %r8, %tid.x;"
-        "  mad.lo.u32 %r9, %r6, %r7, %r8;"
-        "  mov.u32 %r10, %nctaid.x; mul.lo.u32 %r10, %r10, %r7;"
-        "L_KVW_LOOP:"
-        "  setp.ge.u32 %p0, %r9, %r5; @%p0 bra L_KVW_END;"
-        "  div.u32 %r11, %r9, %r2; mul.lo.u32 %r12, %r11, %r2; sub.u32 %r12, %r9, %r12;"
-        "  div.u32 %r13, %r11, %r1; mul.lo.u32 %r14, %r13, %r1; sub.u32 %r14, %r11, %r14;"
-        "  mul.wide.u32 %rd5, %r13, 4; add.u64 %rd5, %rd4, %rd5; ld.global.nc.s32 %r15, [%rd5];"
-        "  setp.lt.s32 %p1, %r15, 0; setp.ge.s32 %p2, %r15, %r4; or.pred %p1, %p1, %p2; @%p1 bra L_KVW_NEXT;"
-        "  div.u32 %r16, %r15, %r3; mul.lo.u32 %r17, %r16, %r3; sub.u32 %r17, %r15, %r17;"
-        "  mad.lo.u32 %r18, %r16, %r1, %r14;"
-        "  mul.wide.u32 %rd6, %r18, %r3; cvt.u64.u32 %rd7, %r17; add.u64 %rd6, %rd6, %rd7;"
-        "  cvt.u64.u32 %rd7, %r2; mul.lo.u64 %rd6, %rd6, %rd7; cvt.u64.u32 %rd7, %r12; add.u64 %rd6, %rd6, %rd7;"
-        "  shl.b64 %rd6, %rd6, 4;"
-        "  mul.wide.u32 %rd8, %r9, 16;"
-        "  add.u64 %rd9, %rd0, %rd8; ld.global.nc.v4.b32 {%x0, %x1, %x2, %x3}, [%rd9];"
-        "  add.u64 %rd10, %rd1, %rd8; ld.global.nc.v4.b32 {%x4, %x5, %x6, %x7}, [%rd10];"
-        "  add.u64 %rd9, %rd2, %rd6; st.global.v4.b32 [%rd9], {%x0, %x1, %x2, %x3};"
-        "  add.u64 %rd10, %rd3, %rd6; st.global.v4.b32 [%rd10], {%x4, %x5, %x6, %x7};"
-        "L_KVW_NEXT:"
-        "  add.u32 %r9, %r9, %r10; bra L_KVW_LOOP;"
-        "L_KVW_END: ret;"
-        "}")))
-
-  ;; Appends the fused RoPE + paged KV-cache write kernel (Q rotation + K rotation + raw V copy).
-  (def- push-rope-paged-kv-write! ((sb !strbuf)) -> !strbuf
-    (push-lines! sb
-      '(".visible .entry alien_rope_paged_kv_write("
-        "  .param .u64 p_qkv, .param .u64 p_qo, .param .u64 p_kc, .param .u64 p_vc,"
-        "  .param .u64 p_cos, .param .u64 p_sin, .param .u64 p_pos, .param .u64 p_slot,"
-        "  .param .u32 p_hq, .param .u32 p_hkv, .param .u32 p_d, .param .u32 p_ld,"
-        "  .param .u32 p_bs, .param .u32 p_nslots, .param .u32 p_npos, .param .u32 p_flags"
-        ") {"
-        "  .reg .pred %p, %bf, %kv, %inter, %ok; .reg .b16 %h0, %h1; .reg .b32 %x0, %x1;"
-        "  .reg .u32 %hq, %hkv, %d, %ld, %s, %half, %nt, %i, %row, %head, %tmp, %flags, %shift;"
-        "  .reg .u32 %j0, %j1, %bs, %slot, %max, %blk; .reg .f32 %c, %sn, %tmpf;"
-        "  .reg .u64 %in, %out, %qkv, %v, %so, %co, %idx, %ptr0, %ptr1, %ip0, %ip1, %delta, %off;"
-        "  ld.param.u32 %d, [p_d]; shr.u32 %half, %d, 1; mov.u32 %i, %tid.x;"
-        "  setp.ge.u32 %p, %i, %half; @%p ret;"
-        "  ld.param.u32 %hq, [p_hq]; ld.param.u32 %hkv, [p_hkv]; ld.param.u32 %ld, [p_ld];"
-        "  ld.param.u32 %flags, [p_flags]; and.b32 %shift, %flags, 1; setp.ne.u32 %bf, %shift, 0;"
-        "  sub.u32 %shift, 2, %shift; and.b32 %tmp, %flags, 2; setp.ne.u32 %inter, %tmp, 0;"
-        "  add.u32 %nt, %hq, %hkv; mov.u32 %s, %ctaid.x; div.u32 %row, %s, %nt;"
-        "  mul.lo.u32 %tmp, %row, %nt; sub.u32 %head, %s, %tmp; setp.ge.u32 %kv, %head, %hq;"
-        "  mul.wide.u32 %off, %row, %ld; mul.wide.u32 %idx, %head, %d; add.u64 %idx, %idx, %off;"
-        "  shl.b64 %idx, %idx, %shift; ld.param.u64 %qkv, [p_qkv]; add.u64 %in, %qkv, %idx;"
-        "  shl.b32 %j0, %i, 1; add.u32 %j1, %j0, 1; @!%inter mov.u32 %j0, %i; @!%inter add.u32 %j1, %i, %half;"
-        "  mul.wide.u32 %ip0, %j0, 1; mul.wide.u32 %ip1, %j1, 1; shl.b64 %ip0, %ip0, %shift;"
-        "  shl.b64 %ip1, %ip1, %shift; add.u64 %ptr0, %in, %ip0; add.u64 %ptr1, %in, %ip1;"
-        "  @%kv bra.uni L_RPKV_CACHE;"
-        "  ld.param.u64 %out, [p_qo];"
-        "  mul.wide.u32 %off, %row, %hq; cvt.u64.u32 %idx, %head; add.u64 %off, %off, %idx;"
-        "  cvt.u64.u32 %idx, %d; mul.lo.u64 %off, %off, %idx; shl.b64 %off, %off, %shift;"
-        "  add.u64 %out, %out, %off; bra.uni L_RPKV_ROT;"
-        "L_RPKV_CACHE:"
-        "  ld.param.u64 %so, [p_slot]; mul.wide.u32 %off, %row, 4; add.u64 %so, %so, %off;"
-        "  ld.global.u32 %slot, [%so]; ld.param.u32 %max, [p_nslots]; setp.ge.u32 %p, %slot, %max; @%p ret;"
-        "  ld.param.u32 %bs, [p_bs]; div.u32 %blk, %slot, %bs; mul.lo.u32 %tmp, %blk, %bs;"
-        "  sub.u32 %slot, %slot, %tmp; sub.u32 %head, %head, %hq; mul.wide.u32 %off, %blk, %hkv;"
-        "  cvt.u64.u32 %idx, %head; add.u64 %off, %off, %idx; cvt.u64.u32 %idx, %bs; mul.lo.u64 %off, %off, %idx;"
-        "  cvt.u64.u32 %idx, %slot; add.u64 %off, %off, %idx;"
-        "  cvt.u64.u32 %idx, %d; mul.lo.u64 %off, %off, %idx; shl.b64 %off, %off, %shift;"
-        "  ld.param.u64 %out, [p_kc]; ld.param.u64 %v, [p_vc]; add.u64 %out, %out, %off; add.u64 %v, %v, %off;"
-        "  mul.wide.u32 %delta, %hkv, %d; shl.b64 %delta, %delta, %shift;"
-        "  add.u64 %so, %ptr0, %delta; add.u64 %co, %ptr1, %delta;"
-        "  add.u64 %off, %v, %ip0; add.u64 %idx, %v, %ip1;"
-        "  @%bf ld.global.b16 %h0, [%so]; @%bf ld.global.b16 %h1, [%co];"
-        "  @!%bf ld.global.b32 %x0, [%so]; @!%bf ld.global.b32 %x1, [%co];"
-        "  @%bf st.global.b16 [%off], %h0; @%bf st.global.b16 [%idx], %h1;"
-        "  @!%bf st.global.b32 [%off], %x0; @!%bf st.global.b32 [%idx], %x1;"
-        "L_RPKV_ROT:"
-        "  ld.param.u32 %max, [p_npos]; ld.param.u64 %so, [p_pos]; and.b32 %tmp, %flags, 4;"
-        "  setp.eq.u32 %p, %tmp, 0; @%p mul.wide.u32 %off, %row, 4; @%p add.u64 %so, %so, %off;"
-        "  ld.global.u32 %tmp, [%so]; setp.lt.u32 %ok, %tmp, %max;"
-        "  mov.b32 %x0, 0x7fffffff; mov.b32 %x1, 0x7fffffff; @!%ok bra.uni L_RPKV_STORE;"
-        "  @%bf ld.global.b16 %h0, [%ptr0]; @%bf ld.global.b16 %h1, [%ptr1];"
-        "  @%bf mov.b32 %x0, {0,%h0}; @%bf mov.b32 %x1, {0,%h1};"
-        "  @!%bf ld.global.b32 %x0, [%ptr0]; @!%bf ld.global.b32 %x1, [%ptr1];"
-        "  mul.wide.u32 %off, %tmp, %half; cvt.u64.u32 %idx, %i; add.u64 %off, %off, %idx; shl.b64 %off, %off, 2;"
-        "  ld.param.u64 %co, [p_cos]; ld.param.u64 %so, [p_sin]; add.u64 %co, %co, %off; add.u64 %so, %so, %off;"
-        "  ld.global.f32 %c, [%co]; ld.global.f32 %sn, [%so];"
-        "  mul.f32 %tmpf, %x0, %sn; mul.f32 %x0, %x0, %c; mul.f32 %sn, %x1, %sn;"
-        "  sub.f32 %x0, %x0, %sn; fma.rn.f32 %x1, %x1, %c, %tmpf;"
-        "L_RPKV_STORE:"
-        "  add.u64 %ptr0, %out, %ip0; add.u64 %ptr1, %out, %ip1;"
-        "  @%bf cvt.rn.bf16.f32 %h0, %x0; @%bf cvt.rn.bf16.f32 %h1, %x1;"
-        "  @%bf st.global.b16 [%ptr0], %h0; @%bf st.global.b16 [%ptr1], %h1;"
-        "  @!%bf st.global.b32 [%ptr0], %x0; @!%bf st.global.b32 [%ptr1], %x1; ret;"
-        "}")))
-
-  ;; Appends the prologue and phase-1 max-reduction of the split-KV partition merge kernel.
-  (def- push-reduce-phase1! ((sb !strbuf) (name str)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              (list (cat ".visible .entry " name "(")
-                    "  .param .u64 p_out, .param .u64 p_tmp, .param .u64 p_mp, .param .u64 p_lp, .param .u64 p_cl,"
-                    "  .param .u32 p_hq, .param .u32 p_d, .param .u32 p_np, .param .u32 p_pb, .param .u32 p_mbps"
-                    ")"
-                    ".maxntid 256, 1, 1"
-                    "{"
-                    "  .shared .align 16 .b8 sm_w[4096]; .shared .align 16 .b8 sm_red[64]; .shared .align 16 .b8 sm_part[4096];"
-                    "  .reg .pred %p<4>; .reg .b16 %hs0, %hs1, %hs2, %hs3;"
-                    "  .reg .u32 %hqi, %bi, %t, %lane, %wid, %D, %Dq, %np, %pb, %mbps, %hqn, %ctx, %vp, %row;"
-                    "  .reg .u32 %p, %s, %S, %dq, %d, %sa, %t0, %t1, %ws;"
-                    "  .reg .u64 %rdo, %rdt, %rdm, %rdl, %rdc, %ra, %rb, %rstep, %rdbase;"
-                    "  .reg .f32 %M, %x, %y, %xm, %xl, %w, %Ls, %L, %invL;"
-                    "  .reg .f32 %a0, %a1, %a2, %a3, %v0, %v1, %v2, %v3, %u0, %u1, %u2, %u3, %w0, %w1;"
-                    "  ld.param.u64 %rdo, [p_out]; ld.param.u64 %rdt, [p_tmp]; ld.param.u64 %rdm, [p_mp];"
-                    "  ld.param.u64 %rdl, [p_lp]; ld.param.u64 %rdc, [p_cl];"
-                    "  ld.param.u32 %hqn, [p_hq]; ld.param.u32 %D, [p_d]; ld.param.u32 %np, [p_np];"
-                    "  ld.param.u32 %pb, [p_pb]; ld.param.u32 %mbps, [p_mbps];"
-                    "  mov.u32 %hqi, %ctaid.x; mov.u32 %bi, %ctaid.y; mov.u32 %t, %tid.x;"
-                    "  and.b32 %lane, %t, 31; shr.u32 %wid, %t, 5;"
-                    "  mul.wide.u32 %ra, %bi, 4; add.u64 %ra, %rdc, %ra; ld.global.nc.s32 %ctx, [%ra];"
-                    "  max.s32 %ctx, %ctx, 0; shl.b32 %t0, %mbps, 4; min.s32 %ctx, %ctx, %t0;"
-                    "  add.s32 %ctx, %ctx, 15; shr.s32 %ctx, %ctx, 4;"
-                    "  add.u32 %vp, %ctx, %pb; sub.u32 %vp, %vp, 1; div.u32 %vp, %vp, %pb;"
-                    "  setp.le.u32 %p0, %vp, 1; @%p0 bra L_END;"
-                    "  mad.lo.u32 %row, %bi, %hqn, %hqi; mul.wide.u32 %rdbase, %row, %np;"
-                    "  shl.b64 %ra, %rdbase, 2; add.u64 %rdm, %rdm, %ra; add.u64 %rdl, %rdl, %ra;"
-                    "  setp.le.u32 %p3, %vp, 256; @!%p3 bra L_SLOW_M;"
-                    "  mov.f32 %xm, 0fFF800000; mov.f32 %xl, 0f00000000; setp.lt.u32 %p2, %t, %vp;"
-                    "  mul.wide.u32 %ra, %t, 4; add.u64 %rb, %rdm, %ra; @%p2 ld.global.nc.f32 %xm, [%rb];"
-                    "  add.u64 %rb, %rdl, %ra; @%p2 ld.global.nc.f32 %xl, [%rb];"
-                    "  mov.f32 %M, %xm; bra L_P1E;"
-                    "L_SLOW_M:"
-                    "  mov.f32 %M, 0fFF800000; mov.u32 %p, %t;"
-                    "L_P1:"
-                    "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P1E;"
-                    "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.nc.f32 %x, [%rb]; max.NaN.f32 %M, %M, %x;"
-                    "  add.u32 %p, %p, 256; bra L_P1;"
-                    "L_P1E:")))
-           ((s2 !strbuf) (push-warp-bfly! s1 "%M" "max.NaN.f32" '("16" "8" "4" "2" "1"))))
-      (push-lines! s2
-        '("  mov.u32 %sa, sm_red; setp.eq.u32 %p1, %lane, 0; shl.b32 %t0, %wid, 2; add.u32 %t1, %sa, %t0;"
-          "  @%p1 st.shared.f32 [%t1], %M;"
-          "  bar.sync 0;"
-          "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa]; max.NaN.f32 %M, %v0, %v1; max.NaN.f32 %M, %M, %v2; max.NaN.f32 %M, %M, %v3;"
-          "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa+16]; max.NaN.f32 %M, %M, %v0; max.NaN.f32 %M, %M, %v1;"
-          "  max.NaN.f32 %M, %M, %v2; max.NaN.f32 %M, %M, %v3;"
-          "  setp.eq.f32 %p0, %M, 0fFF800000; selp.f32 %M, 0f00000000, %M, %p0;"))))
-
-  ;; Appends phase-2 softmax-weight staging and sum-of-weights reduction for partition merge.
-  (def- push-reduce-phase2! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              '("  @!%p3 bra L_SLOW_L;"
-                "  mov.f32 %Ls, 0f00000000;"
-                "  @!%p2 bra L_P2E;"
-                "  sub.f32 %x, %xm, %M; ex2.approx.ftz.f32 %w, %x;"
-                "  mov.u32 %t0, sm_w; shl.b32 %ws, %t, 2; add.u32 %t0, %t0, %ws; st.shared.f32 [%t0], %w;"
-                "  mul.f32 %Ls, %xl, %w; bra L_P2E;"
-                "L_SLOW_L:"
-                "  mov.f32 %Ls, 0f00000000; mov.u32 %p, %t;"
-                "L_P2:"
-                "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P2E;"
-                "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.nc.f32 %x, [%rb];"
-                "  add.u64 %rb, %rdl, %ra; ld.global.nc.f32 %y, [%rb];"
-                "  sub.f32 %x, %x, %M; ex2.approx.ftz.f32 %w, %x;"
-                "  mov.u32 %t0, sm_w; shl.b32 %ws, %p, 2; add.u32 %t0, %t0, %ws; st.shared.f32 [%t0], %w;"
-                "  fma.rn.f32 %Ls, %y, %w, %Ls;"
-                "  add.u32 %p, %p, 256; bra L_P2;"
-                "L_P2E:")))
-           ((s2 !strbuf) (push-warp-bfly! s1 "%Ls" "add.f32" '("16" "8" "4" "2" "1"))))
-      (push-lines! s2
-        '("  @%p1 st.shared.f32 [%t1+32], %Ls;"
-          "  bar.sync 0;"
-          "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa+32]; add.f32 %L, %v0, %v1; add.f32 %L, %L, %v2; add.f32 %L, %L, %v3;"
-          "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa+48]; add.f32 %L, %L, %v0; add.f32 %L, %L, %v1;"
-          "  add.f32 %L, %L, %v2; add.f32 %L, %L, %v3;"))))
-
-  ;; Appends phase-3/4 weighted output accumulation, shared combine, normalize, and store.
-  (def- push-reduce-phase34! ((sb !strbuf) (is-bf16 bool)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              '("  shr.u32 %Dq, %D, 2; mov.u32 %t0, 256; div.u32 %S, %t0, %Dq;"
-                "  div.u32 %s, %t, %Dq; mul.lo.u32 %t0, %s, %Dq; sub.u32 %dq, %t, %t0; shl.b32 %d, %dq, 2;"
-                "  cvt.u64.u32 %ra, %s; add.u64 %ra, %rdbase, %ra; cvt.u64.u32 %rb, %D; mul.lo.u64 %ra, %ra, %rb;"
-                "  cvt.u64.u32 %rb, %d; add.u64 %ra, %ra, %rb; shl.b64 %ra, %ra, 2; add.u64 %rb, %rdt, %ra;"
-                "  mul.lo.u32 %t0, %S, %D; mul.wide.u32 %rstep, %t0, 4;"
-                "  mov.u32 %sa, sm_w; shl.b32 %t0, %s, 2; add.u32 %t1, %sa, %t0; shl.b32 %ws, %S, 2;"
-                "  mov.f32 %a0, 0f00000000; mov.f32 %a1, 0f00000000; mov.f32 %a2, 0f00000000; mov.f32 %a3, 0f00000000;"
-                "  mov.u32 %p, %s;"
-                "L_P3:"
-                "  add.u32 %t0, %p, %S; setp.ge.u32 %p0, %t0, %vp; @%p0 bra L_P3T;"
-                "  ld.global.nc.L2::256B.v4.f32 {%v0, %v1, %v2, %v3}, [%rb]; add.u64 %ra, %rb, %rstep;"
-                "  ld.global.nc.L2::256B.v4.f32 {%u0, %u1, %u2, %u3}, [%ra];"
-                "  ld.shared.f32 %w0, [%t1]; add.u32 %t0, %t1, %ws; ld.shared.f32 %w1, [%t0];")))
-           ((s2 !strbuf) (push-fma4! (push-fma4! s1 "%v" "%w0") "%u" "%w1"))
-           ((s3 !strbuf)
-            (push-lines! s2
-              '("  add.u64 %rb, %ra, %rstep; add.u32 %t1, %t0, %ws; shl.b32 %t0, %S, 1; add.u32 %p, %p, %t0; bra L_P3;"
-                "L_P3T:"
-                "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P3E;"
-                "  ld.global.nc.L2::256B.v4.f32 {%v0, %v1, %v2, %v3}, [%rb]; ld.shared.f32 %w0, [%t1];")))
-           ((s4 !strbuf) (push-fma4! s3 "%v" "%w0"))
-           ((s5 !strbuf)
-            (push-lines! s4
-              '("  add.u64 %rb, %rb, %rstep; add.u32 %t1, %t1, %ws; add.u32 %p, %p, %S; bra L_P3T;"
-                "L_P3E:"
-                "  mov.u32 %sa, sm_part; shl.b32 %t0, %t, 4; add.u32 %t0, %sa, %t0; st.shared.v4.f32 [%t0], {%a0, %a1, %a2, %a3};"
-                "  bar.sync 0;"
-                "  setp.ne.u32 %p0, %s, 0; @%p0 bra L_END;"
-                "  shl.b32 %t0, %dq, 4; add.u32 %t1, %sa, %t0; shl.b32 %ws, %Dq, 4;"
-                "  mov.u32 %p, 1; add.u32 %t1, %t1, %ws;"
-                "L_P4:"
-                "  setp.ge.u32 %p0, %p, %S; @%p0 bra L_P4E;"
-                "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%t1];"
-                "  add.f32 %a0, %a0, %v0; add.f32 %a1, %a1, %v1; add.f32 %a2, %a2, %v2; add.f32 %a3, %a3, %v3;"
-                "  add.u32 %t1, %t1, %ws; add.u32 %p, %p, 1; bra L_P4;"
-                "L_P4E:"
-                "  setp.eq.f32 %p0, %L, 0f00000000;"
-                "  @!%p0 div.rn.f32 %invL, 0f3F800000, %L;")))
-           ((s6 !strbuf) (push-norm4! s5 0))
-           ((s7 !strbuf) (push-ln! s6 "  mad.lo.u32 %t0, %row, %D, %d;"))
-           ((s8 !strbuf)
+  ;; Phase 3 & 4 of split-KV partition merge: L2::256B weighted accumulation, sm_part combine, normalize & store.
+  (def- reduce-phases-34 ((is-bf16 bool)) -> (list any)
+    (let ((store-ss
             (if is-bf16
-              (push-lines! s7
-                '("  mul.wide.u32 %ra, %t0, 2; add.u64 %ra, %rdo, %ra;"
-                  "  cvt.rn.bf16.f32 %hs0, %a0; cvt.rn.bf16.f32 %hs1, %a1; cvt.rn.bf16.f32 %hs2, %a2; cvt.rn.bf16.f32 %hs3, %a3;"
-                  "  st.global.b16 [%ra], %hs0; st.global.b16 [%ra+2], %hs1; st.global.b16 [%ra+4], %hs2; st.global.b16 [%ra+6], %hs3;"))
-              (push-lines! s7
-                '("  mul.wide.u32 %ra, %t0, 4; add.u64 %ra, %rdo, %ra;"
-                  "  st.global.f32 [%ra], %a0; st.global.f32 [%ra+4], %a1; st.global.f32 [%ra+8], %a2; st.global.f32 [%ra+12], %a3;")))))
-      (push-lines! s8 '("L_END: ret;" "}"))))
+              (list
+                (cg/c-let "o_p" 'u64 (ap (vp "out") (cg/c-mul-wide 'u64 'u32 (vu "out_idx") (lu 2))))
+                (cg/c-st 'global 'u16 (vp "o_p") (cg/c-f32-to-bf16 (vf "a0")))
+                (cg/c-st 'global 'u16 (ap (vp "o_p") (lp 2)) (cg/c-f32-to-bf16 (vf "a1")))
+                (cg/c-st 'global 'u16 (ap (vp "o_p") (lp 4)) (cg/c-f32-to-bf16 (vf "a2")))
+                (cg/c-st 'global 'u16 (ap (vp "o_p") (lp 6)) (cg/c-f32-to-bf16 (vf "a3"))))
+              (list
+                (cg/c-let "o_p" 'u64 (ap (vp "out") (cg/c-mul-wide 'u64 'u32 (vu "out_idx") (lu 4))))
+                (cg/c-st 'global 'f32 (vp "o_p") (vf "a0"))
+                (cg/c-st 'global 'f32 (ap (vp "o_p") (lp 4)) (vf "a1"))
+                (cg/c-st 'global 'f32 (ap (vp "o_p") (lp 8)) (vf "a2"))
+                (cg/c-st 'global 'f32 (ap (vp "o_p") (lp 12)) (vf "a3"))))))
+      (list
+        (cg/c-let "Dq" 'u32 (cg/c-binop 'u32 'shr (vu "d") (lu 2)))
+        (cg/c-let "S" 'u32 (du (lu 256) (vu "Dq")))
+        (cg/c-let "s" 'u32 (du (vu "t") (vu "Dq")))
+        (cg/c-let "dq" 'u32 (su (vu "t") (mu (vu "s") (vu "Dq"))))
+        (cg/c-let "d0" 'u32 (cg/c-binop 'u32 'shl (vu "dq") (lu 2)))
+        (cg/c-let "rb" 'u64
+          (ap (vp "tmp")
+              (cg/c-binop 'u64 'shl (ap (mp (ap (vp "rdbase") (u64u (vu "s"))) (u64u (vu "d"))) (u64u (vu "d0"))) (lu 2))))
+        (cg/c-let "rstep" 'u64 (cg/c-mul-wide 'u64 'u32 (mu (vu "S") (vu "d")) (lu 4)))
+        (cg/c-let "wp" 'u32 (au (vu "sa_w") (cg/c-binop 'u32 'shl (vu "s") (lu 2))))
+        (cg/c-let "ws" 'u32 (cg/c-binop 'u32 'shl (vu "S") (lu 2)))
+        (cg/c-let "a0" 'f32 (lf 0.0)) (cg/c-let "a1" 'f32 (lf 0.0))
+        (cg/c-let "a2" 'f32 (lf 0.0)) (cg/c-let "a3" 'f32 (lf 0.0))
+        (cg/c-let "u0" 'f32 (lf 0.0)) (cg/c-let "u1" 'f32 (lf 0.0))
+        (cg/c-let "u2" 'f32 (lf 0.0)) (cg/c-let "u3" 'f32 (lf 0.0))
+        (cg/c-let "p3" 'u32 (vu "s"))
+        (cg/c-let "s2" 'u32 (cg/c-binop 'u32 'shl (vu "S") (lu 1)))
+        (cg/c-while (cg/c-cmp 'lt 'u32 (au (vu "p3") (vu "S")) (vu "vp"))
+          (append
+            (list
+              (cg/c-ldv 'global-nc-l2-256 'f32 4 '("v0" "v1" "v2" "v3") (vp "rb"))
+              (cg/c-let "ra2" 'u64 (ap (vp "rb") (vp "rstep")))
+              (cg/c-ldv 'global-nc-l2-256 'f32 4 '("u0" "u1" "u2" "u3") (vp "ra2"))
+              (cg/c-let "w0" 'f32 (cg/c-ld 'f32 'shared (vu "wp")))
+              (cg/c-let "wp1" 'u32 (au (vu "wp") (vu "ws")))
+              (cg/c-let "w1" 'f32 (cg/c-ld 'f32 'shared (vu "wp1"))))
+            (stmts-fma4 "v" (vf "w0"))
+            (stmts-fma4 "u" (vf "w1"))
+            (list
+              (cg/c-set "rb" 'u64 (ap (vp "ra2") (vp "rstep")))
+              (cg/c-set "wp" 'u32 (au (vu "wp1") (vu "ws")))
+              (cg/c-set "p3" 'u32 (au (vu "p3") (vu "s2"))))))
+        (cg/c-while (cg/c-cmp 'lt 'u32 (vu "p3") (vu "vp"))
+          (append
+            (list
+              (cg/c-ldv 'global-nc-l2-256 'f32 4 '("v0" "v1" "v2" "v3") (vp "rb"))
+              (cg/c-let "w0" 'f32 (cg/c-ld 'f32 'shared (vu "wp"))))
+            (stmts-fma4 "v" (vf "w0"))
+            (list
+              (cg/c-set "rb" 'u64 (ap (vp "rb") (vp "rstep")))
+              (cg/c-set "wp" 'u32 (au (vu "wp") (vu "ws")))
+              (cg/c-set "p3" 'u32 (au (vu "p3") (vu "S"))))))
+        (cg/c-let "sa_pt" 'u32 (cg/c-smem-base "sm_part"))
+        (cg/c-stv 'shared 'f32 4 (au (vu "sa_pt") (cg/c-binop 'u32 'shl (vu "t") (lu 4)))
+                  (list (vf "a0") (vf "a1") (vf "a2") (vf "a3")))
+        (cg/c-sync 0)
+        (cg/c-if (cg/c-cmp 'ne 'u32 (vu "s") (lu 0)) (list (cg/c-return)) nil)
+        (cg/c-let "ps_st" 'u32 (cg/c-binop 'u32 'shl (vu "Dq") (lu 4)))
+        (cg/c-let "pp" 'u32 (au (au (vu "sa_pt") (cg/c-binop 'u32 'shl (vu "dq") (lu 4))) (vu "ps_st")))
+        (cg/c-for "p4" 'u32 (lu 1) (vu "S") (lu 1)
+          (list
+            (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (vu "pp"))
+            (cg/c-set "a0" 'f32 (af (vf "a0") (vf "v0")))
+            (cg/c-set "a1" 'f32 (af (vf "a1") (vf "v1")))
+            (cg/c-set "a2" 'f32 (af (vf "a2") (vf "v2")))
+            (cg/c-set "a3" 'f32 (af (vf "a3") (vf "v3")))
+            (cg/c-set "pp" 'u32 (au (vu "pp") (vu "ps_st")))))
+        (cg/c-if (cg/c-cmp 'eq 'f32 (vf "L") (lf 0.0))
+          (list (cg/c-set "a0" 'f32 (lf 0.0)) (cg/c-set "a1" 'f32 (lf 0.0))
+                (cg/c-set "a2" 'f32 (lf 0.0)) (cg/c-set "a3" 'f32 (lf 0.0)))
+          (list (cg/c-let "invL" 'f32 (cg/c-binop 'f32 'div (lf 1.0) (vf "L")))
+                (cg/c-set "a0" 'f32 (mf (vf "a0") (vf "invL")))
+                (cg/c-set "a1" 'f32 (mf (vf "a1") (vf "invL")))
+                (cg/c-set "a2" 'f32 (mf (vf "a2") (vf "invL")))
+                (cg/c-set "a3" 'f32 (mf (vf "a3") (vf "invL")))))
+        (cg/c-let "out_idx" 'u32 (cg/c-mad 'u32 (vu "row") (vu "d") (vu "d0")))
+        (cg/c-seq store-ss))))
 
-  ;; Appends one split-KV partition reduce kernel (f32 or bf16 output).
-  (def- push-paged-attn-reduce! ((sb !strbuf) (name str) (is-bf16 bool)) -> !strbuf
-    (push-reduce-phase34! (push-reduce-phase2! (push-reduce-phase1! sb name)) is-bf16))
+  ;; Builds one split-KV partition reduce CabiKernel (f32 or bf16 output).
+  (def- mk-paged-attn-reduce ((name str) (is-bf16 bool)) -> any
+    (let ((ps (list (cg/cparam-ptr "out") (cg/cparam-ptr "tmp") (cg/cparam-ptr "mp")
+                    (cg/cparam-ptr "lp") (cg/cparam-ptr "cl")
+                    (cg/cparam-scalar "hq" 'u32) (cg/cparam-scalar "d" 'u32)
+                    (cg/cparam-scalar "np" 'u32) (cg/cparam-scalar "pb" 'u32)
+                    (cg/cparam-scalar "mbps" 'u32)))
+          (sm (list (cg/csmem-static "sm_w" 16 4096)
+                    (cg/csmem-static "sm_red" 16 64)
+                    (cg/csmem-static "sm_part" 16 4096))))
+      (cg/make-cabikernel name ps 256 nil sm (append (reduce-phases-12) (reduce-phases-34 is-bf16)))))
 
-  ;; Emits the complete RT_CUDA_PAGED_ATTN_PTX module (4 PagedAttention utility kernels).
+  ;; Emits and verifies the complete RT_CUDA_PAGED_ATTN_PTX module (4 PagedAttention kernels, PTX 7.4 sm_80).
   (def emit-paged-attn-ptx () -> str
-    (let* (((s0 !strbuf) (strbuf-new 24576))
-           ((s1 !strbuf) (push-lines! s0 '(".version 7.4" ".target sm_80" ".address_size 64" "")))
-           ((s2 !strbuf) (push-paged-kv-write! s1))
-           ((s3 !strbuf) (push-rope-paged-kv-write! s2))
-           ((s4 !strbuf) (push-paged-attn-reduce! s3 "alien_paged_attn_reduce_f32" nil))
-           ((s5 !strbuf) (push-paged-attn-reduce! s4 "alien_paged_attn_reduce_bf16" t)))
-      (strbuf-to-str s5)))
+    (let* ((ks (list (mk-paged-kv-write)
+                     (mk-rope-paged-kv-write)
+                     (mk-paged-attn-reduce "alien_paged_attn_reduce_f32" nil)
+                     (mk-paged-attn-reduce "alien_paged_attn_reduce_bf16" t)))
+           (r (cg/emit-cabi-module-ver 'sm_80 "7.4" ks)))
+      (if (eq (car r) 'ok)
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (if (and (eq (car vr) 'ok) (fx= (cdr vr) 4))
+            (cdr r)
+            (error (cat "emit_paged_attn verify failed: " (str vr)))))
+        (error (cat "emit_paged_attn emit failed: " (str (cdr r)))))))
 
   ;; Emits the C11 overlay header defining RT_CUDA_PAGED_ATTN_PTX.
   (def emit-paged-attn-ptx-header () -> str
     (let* ((ptx (emit-paged-attn-ptx))
-           ((s0 !strbuf) (strbuf-new 28672))
+           ((s0 !strbuf) (strbuf-new 32768))
            ((s1 !strbuf)
-            (push-lines! s0
-              '("/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_paged_attn.aln. */"
-                "#ifndef ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H"
-                "#define ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H"
-                "")))
+            (strbuf-push-str! s0
+              "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_paged_attn.aln. */\n#ifndef ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H\n#define ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H\n\n"))
            ((s2 !strbuf) (c/push-c-ptx-array! s1 "RT_CUDA_PAGED_ATTN_PTX" ptx))
-           ((s3 !strbuf)
-            (push-lines! s2
-              '(""
-                "#endif /* ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H */"))))
+           ((s3 !strbuf) (strbuf-push-str! s2 "\n#endif /* ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H */\n")))
       (strbuf-to-str s3))))

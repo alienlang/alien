@@ -4,9 +4,11 @@
 
 (module ptx_emit_cabi_sm100
   (import ml.ptx_emit_sm80 :as sm80)
-  (export sm89-target-p sm90-target-p sm100-target-p legacy-target-p vec-mem-ok-p check-tcgen05-group-lines
+  (export sm70-target-p sm80-target-p sm89-target-p sm90-target-p sm100-target-p legacy-target-p
+          vec-mem-ok-p check-tcgen05-group-lines
           tcgen05-ncols-ok-p cvt-round-legal-p fp8-ptx-ver-ok-p param-ptx-ty-checked raw-param-name-ok-p
           parse-ptx-ver ptx-ver-ge-p target-ver-ok-p fmt-sync-bar-line mm-val-ty-ok-p
+          check-ld-space check-nanosleep fmt-bar-red-or-line fmt-match-any-line mul-wide-types-ok-p
           fmt-unop-line fmt-binop-line fmt-cast-line fmt-reg-decls fmt-ntid-dir-parts
           ty-cls ptx-ty mov-ty mem-ty ty-bits ty-mem-bytes cls-bits bit-ty param-ptx-ty
           ld-space-str st-space-str atom-space-str
@@ -49,6 +51,14 @@
     (tbl-get ty '((i32 . "s32") (s32 . "s32") (u32 . "u32") (i64 . "s64") (s64 . "s64") (u64 . "u64")
                   (f32 . "f32") (f64 . "f64") (f16 . "f16") (bf16 . "bf16")
                   (s8 . "s8") (u8 . "u8") (s16 . "s16") (u16 . "u16")) ""))
+
+  ;; Returns t iff target is Volta sm_70+ (supporting nanosleep, match.any.sync, bar.red.or.pred, ordered ld/st).
+  (def sm70-target-p ((target sym)) -> bool
+    (not (eq target 'sm_50)))
+
+  ;; Returns t iff target is Ampere sm_80+ (supporting L2::256B and L1::evict_first cache hints).
+  (def sm80-target-p ((target sym)) -> bool
+    (not (mem-sym-p target '(sm_50 sm_70 sm_75))))
 
   ;; Returns t iff target is Ada Lovelace sm_89+ (supporting native FP8 cvt.{e4m3x2,e5m2x2}).
   (def sm89-target-p ((target sym)) -> bool
@@ -308,10 +318,15 @@
   ;; True iff raw parameter identifier id is a legal non-reserved PTX symbol (matching name verbatim).
   (def raw-param-name-ok-p ((name str) (id str)) -> bool
     (and (fx> (len id) 0) (equal name id)
-         (let ((c0 (byte id 0))) (not (and (fx>= c0 48) (fx<= c0 57))))
+         (let ((c0 (byte id 0)))
+           (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95)))
          (not (gen-label-name-p id))
          (not (tbl-get id
-                       '(("_" . t) ("WARP_SZ" . t)
+                       '(("_" . t) ("WARP_SZ" . t) ("dyn_smem" . t)
+                         ("entry" . t) ("func" . t) ("param" . t) ("reg" . t)
+                         ("shared" . t) ("global" . t) ("local" . t) ("const" . t)
+                         ("visible" . t) ("extern" . t) ("align" . t) ("target" . t)
+                         ("version" . t) ("address_size" . t)
                          ("add" . t) ("sub" . t) ("mul" . t) ("div" . t) ("rem" . t)
                          ("mov" . t) ("ret" . t) ("bra" . t) ("brx" . t) ("call" . t)
                          ("exit" . t) ("trap" . t) ("ld" . t) ("st" . t) ("cvt" . t) ("cvta" . t)
@@ -358,16 +373,18 @@
   ;; Returns the PTX load space modifier string for space symbol.
   (def ld-space-str ((space sym)) -> str
     (tbl-get space
-             '((global . "global") (global-nc . "global.nc") (global-cs . "global.cs")
-               (global-cg . "global.cg") (global-volatile . "volatile.global")
-               (global-acquire . "acquire.gpu") (global-acquire-sys . "acquire.sys.global")
+             '((global . "global") (global-nc . "global.nc") (global-nc-l2-256 . "global.nc.L2::256B")
+               (global-evict-first-l2-256 . "global.L1::evict_first.L2::256B")
+               (global-cs . "global.cs") (global-cg . "global.cg") (global-cv . "global.cv")
+               (global-volatile . "volatile.global") (global-acquire . "acquire.gpu")
+               (global-acquire-gpu . "acquire.gpu.global") (global-acquire-sys . "acquire.sys.global")
                (global-relaxed-gpu . "relaxed.gpu.global") (global-relaxed-sys . "relaxed.sys.global")
-               (shared . "shared") (param . "param")) ""))
+               (shared . "shared") (shared-volatile . "volatile.shared") (param . "param")) ""))
 
   ;; Returns the PTX store space modifier string for space symbol.
   (def st-space-str ((space sym)) -> str
     (tbl-get space
-             '((global . "global") (global-cs . "global.cs")
+             '((global . "global") (global-cs . "global.cs") (global-cg . "global.cg") (global-wt . "global.wt")
                (global-relaxed . "relaxed.gpu") (global-relaxed-gpu . "relaxed.gpu.global")
                (global-relaxed-sys . "relaxed.sys.global")
                (global-release-gpu . "release.gpu.global") (global-release-sys . "release.sys.global")
@@ -380,6 +397,57 @@
                (acq-rel-gpu-global . "acq_rel.gpu.global")
                (relaxed-gpu-global . "relaxed.gpu.global")
                (relaxed-sys-global . "relaxed.sys.global")) ""))
+
+  ;; Validates load space sk against target arch and parsed PTX version, returning (ok sp-str).
+  (def check-ld-space ((sk sym) (target sym) (ver any)) -> (pair sym any)
+    (let ((sp (ld-space-str sk)))
+      (cond
+        ((fx= (len sp) 0) (err (cat "illegal load space: " (str sk))))
+        ((mem-sym-p sk '(global-nc-l2-256 global-evict-first-l2-256))
+         (if (and (sm80-target-p target) (ptx-ver-ge-p ver 7 4))
+           (ok sp)
+           (err (cat "load space " (str sk) " requires sm_80+ and PTX >= 7.4"))))
+        ((mem-sym-p sk '(global-acquire global-acquire-gpu global-acquire-sys global-relaxed-gpu global-relaxed-sys))
+         (if (sm70-target-p target) (ok sp) (err (cat "ordered load space requires sm_70+: " (str sk)))))
+        (t (ok sp)))))
+
+  ;; Validates c-nanosleep operand type, exact uint32 literal range, sm_80+ target, and PTX >= 7.0 floor (aligned with Oracle 2).
+  (def check-nanosleep ((target sym) (ver any) (ty any) (ns-e any)) -> (pair sym any)
+    (cond
+      ((not (and (sm80-target-p target) (ptx-ver-ge-p ver 7 0)))
+       (err "c-nanosleep requires sm_80+ target and PTX >= 7.0"))
+      ((not (mem-sym-p ty '(u32 b32)))
+       (err (cat "c-nanosleep requires u32/b32 operand, got: " (str ty))))
+      ((and (pairp ns-e) (eq (car ns-e) 'c-lit))
+       (let ((v (nth 2 ns-e)))
+         (if (and (fixnump v) (fx>= v 0) (fx<= v 4294967295))
+           (ok t)
+           (err (cat "c-nanosleep literal must be integer in [0, 4294967295], got: " (str v))))))
+      (t (ok t))))
+
+  ;; Formats validated bar.red.or.pred instruction (sm_70+, barrier id 0..15).
+  (def fmt-bar-red-or-line ((dst-r str) (bar-id any) (pred-r str) (target sym)) -> (pair sym any)
+    (cond
+      ((not (sm70-target-p target)) (err "c-bar-red-or requires sm_70+ target"))
+      ((or (not (fixnump bar-id)) (fx< bar-id 0) (fx> bar-id 15))
+       (err (cat "c-bar-red-or barrier id out of range [0..15]: " (str bar-id))))
+      (t (ok (cat "bar.red.or.pred " dst-r ", " (str bar-id) ", " pred-r ";")))))
+
+  ;; Formats validated match.any.sync.b32 instruction (sm_70+).
+  (def fmt-match-any-line ((dst-b32 str) (src-b32 str) (mask-r str) (target sym)) -> (pair sym any)
+    (if (not (sm70-target-p target))
+      (err "c-match-any requires sm_70+ target")
+      (ok (cat "match.any.sync.b32 " dst-b32 ", " src-b32 ", " mask-r ";"))))
+
+  ;; Returns t iff c-mul-wide result/source/operand types are legal widening pairs.
+  (def mul-wide-types-ok-p ((ty sym) (sty sym) (at any) (bt any) (rt-a any) (rt-b any)) -> bool
+    (let ((pair-ok (or (and (eq ty 'u64) (eq sty 'u32))
+                       (and (mem-sym-p ty '(i64 s64)) (mem-sym-p sty '(i32 s32)))
+                       (and (eq ty 'u32) (eq sty 'u16))
+                       (and (mem-sym-p ty '(i32 s32)) (mem-sym-p sty '(i16 s16))))))
+      (and pair-ok (not (null at)) (not (null rt-a)) (not (null bt)) (not (null rt-b))
+           (equal (ptx-ty at) (ptx-ty sty)) (equal (ptx-ty rt-a) (ptx-ty sty))
+           (equal (ptx-ty bt) (ptx-ty sty)) (equal (ptx-ty rt-b) (ptx-ty sty)))))
 
   ;; Formats validated sm_89+ cvt.rn.satfinite.{e4m3x2,e5m2x2}.f32 lines (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
   (def fmt-pack-fp8x2-lines ((is-e5 bool) (db str) (d str) (rlo str) (rhi str) (target sym) (vp (pair i64 i64))) -> (pair sym any)
@@ -414,21 +482,25 @@
           ((mem-sym-p ty '(i64 s64 u64 b64 f64)) 64)
           (t 0)))
 
-  ;; Returns t iff vector load/store (space, ty, width) is legal on target (enforces <= 128-bit width on sm < 100 and global-only 256-bit on sm_100+).
+  ;; Returns t iff vector load/store (space, ty, width) is legal on target (permits sm_70+ sys ordered <=128b, rejects global-acquire-gpu & >128b ordered).
   (def vec-mem-ok-p ((sk sym) (ty sym) (w i64) (target sym) (is-ld bool)) -> bool
     (let* ((eb (mem-ty-bits ty))
            (tot (fx* eb w))
+           (ord-sys (if is-ld
+                      (mem-sym-p sk '(global-acquire-sys global-relaxed-sys))
+                      (mem-sym-p sk '(global-release-sys global-relaxed-sys))))
            (sp-ok (if is-ld
-                    (mem-sym-p sk '(global global-nc global-cs global-cg global-volatile
-                                    global-acquire global-acquire-sys global-relaxed-gpu global-relaxed-sys
-                                    shared param))
-                    (mem-sym-p sk '(global global-cs global-relaxed global-relaxed-gpu global-relaxed-sys
-                                    global-release-gpu global-release-sys shared))))
-           (is-global (not (mem-sym-p sk '(shared param))))
+                    (or (mem-sym-p sk '(global global-nc global-nc-l2-256 global-evict-first-l2-256
+                                        global-cs global-cg global-cv global-volatile
+                                        shared shared-volatile param))
+                        (and ord-sys (sm70-target-p target)))
+                    (or (mem-sym-p sk '(global global-cs global-cg global-wt shared))
+                        (and ord-sys (sm70-target-p target)))))
+           (is-global (not (mem-sym-p sk '(shared shared-volatile param))))
            (w-ok (or (fx= w 2) (fx= w 4))))
       (and sp-ok w-ok (fx> eb 0)
            (or (fx<= tot 128)
-               (and (fx= tot 256) is-global
+               (and (not ord-sys) (fx= tot 256) is-global
                     (mem-sym-p target '(sm_100 sm_100a sm_100f sm_103 sm_103a sm_120)))))))
 
   ;; Verifies an emitted kernel's PTX lines do not mix tcgen05 cta_group::1 and cta_group::2.
