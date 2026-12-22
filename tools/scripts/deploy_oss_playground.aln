@@ -1,0 +1,797 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/deploy_oss_playground.aln -- Idempotent Pure-Alien OSS Playground rebuild & gh-pages deploy.
+;;; Fingerprints every git-tracked playground build input (Git's NUL-delimited `git ls-tree -r -z` traversal hashed
+;;; directly with lib/crypto SHA-256), compares it with `playground/BUILD_SHA.txt` on `<remote>/<branch>` (default
+;;; `origin/gh-pages`), and when stale builds the bundle from an isolated `git archive` snapshot of the exact
+;;; fingerprinted commit, runs the 18-group E2E gate, and replaces ONLY `playground/` on the pinned pages commit.
+;;; Usage: tools/scripts/deploy_oss_playground.aln [--check | --print-sha | --print-inputs | --print-mk-modules | --dry-run |
+;;;          --self-test]
+;;;          [--force] [--remote NAME] [--branch NAME] [--ref REV] [--no-fetch]
+;;;          [--wait-for-main SHA [--wait-timeout SEC]] [--write-deployed-sha PATH]
+;;;   --check          print [OK] and exit 0 when deployed BUILD_SHA.txt matches; print [DRIFT] and exit 1 otherwise
+;;;   --print-sha      print the 64-hex input SHA-256 of --ref (default HEAD) and exit 0
+;;;   --print-inputs   print the watched input paths (kept 1:1 with check_pre_push.aln and deploy-playground.yml)
+;;;   --print-mk-modules  print the fallback parser's CLI_MODULES / RUN_MODULES expansion of the repo Makefile
+;;;   --dry-run        build + E2E + stage into a detached pages worktree, verify only playground/ changed, never push
+;;;   --self-test      run the pure-core unit checks and exit
+;;;   --force          redeploy even when BUILD_SHA.txt already matches
+;;;   --no-fetch       use the cached `refs/remotes/<remote>/<branch>` (fetch failures otherwise fail closed)
+;;;   --wait-for-main  poll `git ls-remote <remote> refs/heads/main` until SHA has landed (default 120 s), then deploy
+;;;                    SHA; exits 0 without touching the pages branch when SHA never lands
+;;;   --write-deployed-sha  write the published (or, when already up to date, the stamped) source commit to PATH
+;;;   ALIEN_DEPLOY_AUTHOR_NAME / ALIEN_DEPLOY_AUTHOR_EMAIL override the default deploy commit identity.
+;;; Exit codes: 0 success, up-to-date, or skipped; 1 drift or deploy failure; 2 usage error.
+(import sh :as sh)
+(import str :as s)
+(import crypto :as crypto)
+;; ===========================================================================
+;; Pure core: watched inputs, fail-closed argument validation, fingerprint, BUILD_SHA.txt
+;; ===========================================================================
+;; The 14 brand SVGs copied verbatim by examples/alienpic/playground/build_playground.aln.
+(def- pg-brand-svgs () -> (list str)
+  (list "docs/assets/alien-lockup-dark.svg" "docs/assets/alien-lockup-light.svg"
+        "docs/assets/alien-web-icon.svg" "docs/assets/alien-web-icon-dark.svg"
+        "docs/assets/alien-db-icon.svg" "docs/assets/alien-db-icon-dark.svg"
+        "docs/assets/alien-warehouse-icon.svg" "docs/assets/alien-warehouse-icon-dark.svg"
+        "docs/assets/alien-ml-icon.svg" "docs/assets/alien-ml-icon-dark.svg"
+        "docs/assets/alien-touch-icon.svg" "docs/assets/alien-touch-icon-dark.svg"
+        "docs/assets/alien-os-icon.svg" "docs/assets/alien-os-icon-dark.svg"))
+;; Toolchain sources (Makefile module lists plus the alien / alien-run CLI trees) feeding the snapshot build.
+(def- pg-toolchain-paths () -> (list str) (list "Makefile" "tools/xa_cli.aln" "tools/alien_cli" "tools/xa_run.aln" "tools/run"))
+;; Every git-tracked playground build input (sources, imported lib/, ext/touch/, compiler src/, toolchain, assets, SVGs).
+(def- pg-input-paths () -> (list str)
+  (append (list "examples/alienpic/playground" "examples/alienpic/assets" "examples/alien_os/os_wasm_live.aln"
+                "lib" "ext/touch" "src")
+          (pg-toolchain-paths) (pg-brand-svgs)))
+;; Paths archived into the isolated build snapshot (inputs with only the assembled compiler source, plus the E2E suite).
+(def- snapshot-paths () -> (list str)
+  (append (list "examples/alienpic/playground" "examples/alienpic/assets" "examples/alien_os/os_wasm_live.aln"
+                "lib" "ext/touch" "src/xa_compiler_all.aln" "tests/web")
+          (pg-toolchain-paths) (pg-brand-svgs)))
+;; Domain-separation tag prefixed to the raw NUL-delimited ls-tree payload (bump on any format change).
+(def- fp-tag () -> str "alien-oss-playground-inputs-v2\n")
+;; True when byte b is an ASCII letter or digit.
+(def- alnum-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+;; True when byte b is a lowercase hex digit.
+(def- lhex-byte-p ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))
+;; True when byte b is allowed in a remote name ([A-Za-z0-9._-]) or, when slash-ok, a ref name (adds '/').
+(def- name-byte-p ((b i64) (slash-ok bool)) -> bool
+  (or (alnum-byte-p b) (fx= b 46) (fx= b 95) (fx= b 45) (and slash-ok (fx= b 47))))
+;; True when every byte of s0[i..n) is a valid name byte.
+(def- name-chars-ok-p ((s0 str) (i i64) (n i64) (slash-ok bool)) -> bool
+  (cond ((fx>= i n) t)
+        ((name-byte-p (byte s0 i) slash-ok) (name-chars-ok-p s0 (fx+ i 1) n slash-ok))
+        (t nil)))
+;; True when name r avoids Git's forbidden '..' sequence and trailing '.' or '.lock'.
+(def- name-shape-ok-p ((r str)) -> bool
+  (and (not (s/contains r "..")) (not (s/ends-with r ".")) (not (s/ends-with r ".lock"))))
+;; Validates a remote name: 1..64 bytes of [A-Za-z0-9._-], no leading '-' or '.', no '..', '.'/'.lock' tail.
+(def- valid-remote-p ((r str)) -> bool
+  (let ((n (len r)))
+    (and (fx> n 0) (fx<= n 64) (not (fx= (byte r 0) 45)) (not (fx= (byte r 0) 46)) (name-chars-ok-p r 0 n nil)
+         (name-shape-ok-p r))))
+;; Validates a branch/ref: safe [A-Za-z0-9._/-] charset, no leading '-'/'/'/'.', no '..', '//', '/.', or bad tails.
+(def- valid-ref-p ((r str)) -> bool
+  (let ((n (len r)))
+    (and (fx> n 0) (fx<= n 200) (not (fx= (byte r 0) 45)) (not (fx= (byte r 0) 47)) (not (fx= (byte r 0) 46))
+         (name-chars-ok-p r 0 n t) (name-shape-ok-p r) (not (s/contains r "//")) (not (s/contains r "/."))
+         (not (s/ends-with r "/")))))
+;; True when s0[i..n) is entirely lowercase hex.
+(def- lhex-all-p ((s0 str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((lhex-byte-p (byte s0 i)) (lhex-all-p s0 (fx+ i 1) n)) (t nil)))
+;; True when s0 is exactly k lowercase hex digits.
+(def- hex-len-p ((s0 str) (k i64)) -> bool (and (fx= (len s0) k) (lhex-all-p s0 0 k)))
+;; True when s0[i..n) is clean printable ASCII text (TAB, LF, CR, and 0x20..0x7E only).
+(def- ascii-text-p ((s0 str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((let ((b (byte s0 i))) (or (fx= b 9) (fx= b 10) (fx= b 13) (and (fx>= b 32) (fx<= b 126))))
+         (ascii-text-p s0 (fx+ i 1) n))
+        (t nil)))
+;; Drops empty strings from xs in O(N).
+(def- drop-empty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((fx= (len (car xs)) 0) (drop-empty (cdr xs) acc))
+        (t (drop-empty (cdr xs) (cons (car xs) acc)))))
+;; Splits NUL-delimited git output into its non-empty records.
+(def- split-nul ((raw str)) -> (list str) (drop-empty (s/split-char raw 0) nil))
+;; True when ls-tree metadata `<mode> <type> <oid>` has a 6-digit mode, a blob/commit type, and a 40/64-hex oid.
+(def- tree-meta-ok-p ((meta str)) -> bool
+  (let ((fs (s/split-char meta 32)))
+    (and (fx= (len fs) 3) (fx= (len (car fs)) 6) (s/digits-p (car fs))
+         (or (equal (cadr fs) "blob") (equal (cadr fs) "commit"))
+         (or (hex-len-p (car (cddr fs)) 40) (hex-len-p (car (cddr fs)) 64)))))
+;; Validates every NUL-terminated `<mode> <type> <oid>\t<path>` record of raw[i..n) in one O(N) pass; counts records.
+(def- tree-recs-ok-loop ((raw str) (i i64) (n i64) (cnt i64)) -> i64
+  (if (fx>= i n) cnt
+    (let* ((nul (bytes-find-byte-in raw i n 0)) (tab (if (fx< nul 0) -1 (bytes-find-byte-in raw i nul 9))))
+      (if (or (fx< nul 0) (fx<= tab i) (fx>= (fx+ tab 1) nul) (not (tree-meta-ok-p (sub raw i tab)))) -1
+        (tree-recs-ok-loop raw (fx+ nul 1) n (fx+ cnt 1))))))
+;; Hashes Git's raw NUL-delimited ls-tree traversal (tree order) into the 64-hex fingerprint, or "" if empty/malformed.
+(def- fingerprint-ls-tree ((raw str)) -> str
+  (if (fx<= (tree-recs-ok-loop raw 0 (len raw) 0) 0) "" (crypto/sha256-hex (cat (fp-tag) raw))))
+;; Renders canonical BUILD_SHA.txt content (clean ASCII key=value lines).
+(def- render-build-sha ((input-sha str) (src str)) -> str (cat "input_sha256=" input-sha "\nsource_main=" src "\n"))
+;; Parses BUILD_SHA.txt lines into `#(ok input-sha source-main)`, rejecting unknown, empty, or duplicate keys.
+(def- parse-build-sha-loop ((ls (list str)) (in-sha str) (src str)) -> (vec any)
+  (if (null ls) (vec (and (hex-len-p in-sha 64) (hex-len-p src 40)) in-sha src)
+    (let* ((ln (s/trim-right (car ls))) (eq-i (bytes-find-byte-in ln 0 (len ln) 61))
+           (k (if (fx> eq-i 0) (sub ln 0 eq-i) "")) (v (if (fx> eq-i 0) (sub ln (fx+ eq-i 1) (len ln)) "")))
+      (cond ((fx= (len ln) 0) (parse-build-sha-loop (cdr ls) in-sha src))
+            ((fx= (len v) 0) (vec nil "" ""))
+            ((and (equal k "input_sha256") (equal in-sha "")) (parse-build-sha-loop (cdr ls) v src))
+            ((and (equal k "source_main") (equal src "")) (parse-build-sha-loop (cdr ls) in-sha v))
+            (t (vec nil "" ""))))))
+;; Parses BUILD_SHA.txt text (<= 4 KiB of clean ASCII) into `#(ok input-sha source-main)` (fail closed).
+(def- parse-build-sha ((txt str)) -> (vec any)
+  (if (or (fx> (len txt) 4096) (not (ascii-text-p txt 0 (len txt)))) (vec nil "" "")
+    (parse-build-sha-loop (s/split-lines txt) "" "")))
+;; Classifies deployed state against live sha as `#(match label)`; label is the deployed sha, "missing", or "malformed".
+(def- classify-deployed ((live str) (present bool) (txt str)) -> (vec any)
+  (if (not present) (vec nil "missing")
+    (let ((p (parse-build-sha txt)))
+      (if (at p 0) (vec (equal (at p 1) live) (at p 1)) (vec nil "malformed")))))
+;; Returns the first path in ps outside `playground/`, or "" when every change is confined to playground/.
+(def- first-outside-playground ((ps (list str))) -> str
+  (cond ((null ps) "") ((s/starts-with (car ps) "playground/") (first-outside-playground (cdr ps))) (t (car ps))))
+;; Strips the 3-byte `XY ` prefix from NUL-delimited `git status --porcelain -z` records.
+(def- porcelain-paths ((recs (list str)) (acc (list str))) -> (list str)
+  (cond ((null recs) (reverse acc))
+        ((fx> (len (car recs)) 3) (porcelain-paths (cdr recs) (cons (sub (car recs) 3 (len (car recs))) acc)))
+        (t (porcelain-paths (cdr recs) (cons (car recs) acc)))))
+;; Collects OIDs of `git ls-remote` lines whose refname is LITERALLY `refs/heads/main` (decoys such as
+;; `refs/heads/example/refs/heads/main` never match).
+(def- main-oid-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) acc
+    (let ((ln (s/trim-right (car ls))))
+      (if (and (fx= (len ln) 56) (fx= (byte ln 40) 9) (hex-len-p (sub ln 0 40) 40) (equal (sub ln 41 56) "refs/heads/main"))
+        (main-oid-lines (cdr ls) (cons (sub ln 0 40) acc)) (main-oid-lines (cdr ls) acc)))))
+;; Returns the OID of the single exact `refs/heads/main` line in `git ls-remote` output, or "" (none or ambiguous).
+(def- ls-remote-oid ((out str)) -> str
+  (let ((xs (main-oid-lines (s/split-lines out) nil))) (if (and (pairp xs) (null (cdr xs))) (car xs) "")))
+;; ===========================================================================
+;; CLI parsing into an option map (fail-closed validation)
+;; ===========================================================================
+;; Default option map.
+(def- default-opts () -> (map str any)
+  (map "ok" t "mode" "deploy" "force" nil "remote" "origin" "branch" "gh-pages" "ref" "HEAD" "fetch" t "wait" ""
+       "wait-set" nil "timeout" "120" "write-sha" "" "err" ""))
+;; Builds a CLI parse failure record carrying msg.
+(def- cli-err ((msg str)) -> (map str any) (put (put (default-opts) "ok" nil) "err" msg))
+;; Maps a mode flag to its mode name.
+(def- mode-of ((a str)) -> str
+  (cond ((equal a "--check") "check") ((equal a "--print-sha") "print-sha") ((equal a "--print-inputs") "print-inputs")
+        ((equal a "--print-mk-modules") "print-mk-modules")
+        ((equal a "--dry-run") "dry-run") ((equal a "--self-test") "self-test") (t "help")))
+;; True when a is one of the mutually exclusive mode flags.
+(def- mode-flag-p ((a str)) -> bool
+  (or (equal a "--check") (equal a "--print-sha") (equal a "--print-inputs") (equal a "--print-mk-modules") (equal a "--dry-run")
+      (equal a "--self-test") (equal a "--help") (equal a "-h")))
+;; Returns the option key consuming a value for flag a, or "".
+(def- value-key ((a str)) -> str
+  (cond ((equal a "--remote") "remote") ((equal a "--branch") "branch") ((equal a "--ref") "ref")
+        ((equal a "--wait-timeout") "timeout") ((equal a "--write-deployed-sha") "write-sha") (t "")))
+;; Validates --wait-for-main / --wait-timeout (40-hex SHA, 1..3600 s, deploy or dry-run only; --ref must match).
+(def- finish-wait ((o (map str any))) -> (map str any)
+  (let ((w (get o "wait")) (tmo (s/parse-pos-int (get o "timeout"))))
+    (cond ((or (null tmo) (fx> tmo 3600)) (cli-err (cat "refusing --wait-timeout value: " (get o "timeout"))))
+          ((not (get o "wait-set")) o)
+          ((not (hex-len-p w 40)) (cli-err (cat "--wait-for-main needs a 40-hex commit SHA: " w)))
+          ((not (or (equal (get o "mode") "deploy") (equal (get o "mode") "dry-run")))
+           (cli-err "--wait-for-main only applies to deploy or --dry-run"))
+          ((equal (get o "ref") "HEAD") (put o "ref" w))
+          ((equal (get o "ref") w) o)
+          (t (cli-err "--ref conflicts with --wait-for-main")))))
+;; Validates parsed values fail-closed (no flag injection, safe refs, never deploying onto main/master).
+(def- finish-cli ((o (map str any))) -> (map str any)
+  (let ((br (get o "branch")))
+    (cond ((not (valid-remote-p (get o "remote"))) (cli-err (cat "refusing unsafe --remote value: " (get o "remote"))))
+          ((not (valid-ref-p br)) (cli-err (cat "refusing unsafe --branch value: " br)))
+          ((or (equal br "main") (equal br "master")) (cli-err (cat "refusing to deploy onto --branch " br)))
+          ((not (valid-ref-p (get o "ref"))) (cli-err (cat "refusing unsafe --ref value: " (get o "ref"))))
+          ((and (get o "force") (not (equal (get o "mode") "deploy"))) (cli-err "--force only applies to deploy mode"))
+          ((and (not (equal (get o "write-sha") "")) (or (not (equal (get o "mode") "deploy")) (s/starts-with (get o "write-sha") "-")))
+           (cli-err (cat "--write-deployed-sha needs a path (not starting with '-') and deploy mode: " (get o "write-sha"))))
+          (t (finish-wait o)))))
+;; Parses CLI args into the option map; mode flags are mutually exclusive.
+(def- parse-cli ((args (list str)) (o (map str any))) -> (map str any)
+  (let ((a (if (null args) "" (car args))) (more (and (pairp args) (pairp (cdr args)))))
+    (cond ((null args) (finish-cli o))
+          ((mode-flag-p a)
+           (if (equal (get o "mode") "deploy") (parse-cli (cdr args) (put o "mode" (mode-of a)))
+             (cli-err (cat "conflicting mode flag: " a))))
+          ((equal a "--force") (parse-cli (cdr args) (put o "force" t)))
+          ((equal a "--no-fetch") (parse-cli (cdr args) (put o "fetch" nil)))
+          ((and more (equal a "--wait-for-main")) (parse-cli (cddr args) (put (put o "wait" (cadr args)) "wait-set" t)))
+          ((and more (not (equal (value-key a) ""))) (parse-cli (cddr args) (put o (value-key a) (cadr args))))
+          (t (cli-err (cat "unknown or incomplete argument: " a))))))
+;; Usage text printed by --help and on usage errors.
+(def- usage () -> str
+  (cat "usage: deploy_oss_playground.aln [--check | --print-sha | --print-inputs | --print-mk-modules | --dry-run | --self-test]\n"
+       "         [--force] [--remote NAME] [--branch NAME] [--ref REV] [--no-fetch]\n"
+       "         [--wait-for-main SHA [--wait-timeout SEC]] [--write-deployed-sha PATH]"))
+;; Remote-tracking ref holding the deployed pages tree (`refs/remotes/<remote>/<branch>`).
+(def- pages-ref ((o (map str any))) -> str (cat "refs/remotes/" (get o "remote") "/" (get o "branch")))
+;; ===========================================================================
+;; Pure-core self-test (`--self-test`)
+;; ===========================================================================
+;; Records one self-test assertion and returns the updated failure count.
+(def- st ((ok bool) (msg str) (fails i64)) -> i64 !io
+  (if ok (progn (print (cat "  [PASS] " msg)) fails) (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
+;; Makefile in which GNU make leaves CLI_MODULES undefined (else branch) and RUN_MODULES after a recipe `\tifdef`.
+(def- sol-repro-mk () -> (list str)
+  (list "ifeq (a,a)" "unused:" "\tendif" "else" "CLI_MODULES := tools/unused.aln" "endif" "unused2:" "\tifdef Y"
+        "RUN_MODULES := tools/xa_run.aln"))
+;; Makefile hiding a top-level define behind a tab-prefixed `private define` line.
+(def- sol-define-repro-mk () -> (list str)
+  (list "\tprivate define BODY" "CLI_MODULES := tools/xa_cli.aln" "override define TEXT" "endef" "RUN_MODULES := tools/xa_run.aln" "all: ;"))
+;; Runs pure unit checks over BUILD_SHA.txt parsing, drift classification, fingerprint validation, and name guards.
+(def- run-self-test () -> i64 !io
+  (let* ((h64 (s/repeat "a" 64)) (h40 (s/repeat "b" 40)) (good (render-build-sha h64 h40))
+         (nul (s/hex-to-bytes "00")) (rec (cat "100644 blob " h40 "\tlib/a.aln"))
+         (raw (cat rec nul "100644 blob " h40 "\tlib/b\nc.aln" nul)))
+    (->> 0
+         (st (at (parse-build-sha good) 0) "BUILD_SHA.txt round-trips")
+         (st (not (at (parse-build-sha (cat good "extra=1\n")) 0)) "BUILD_SHA.txt rejects unknown keys")
+         (st (not (at (parse-build-sha (cat "input_sha256=" h64 "\n")) 0)) "BUILD_SHA.txt rejects missing source_main")
+         (st (not (at (parse-build-sha (cat "input_sha256=" (s/repeat "A" 64) "\nsource_main=" h40 "\n")) 0)) "BUILD_SHA.txt rejects uppercase hex")
+         (st (equal (at (classify-deployed h64 t "garbage") 1) "malformed") "classify: malformed stamp")
+         (st (equal (at (classify-deployed h64 nil "") 1) "missing") "classify: missing stamp")
+         (st (at (classify-deployed h64 t good) 0) "classify: matching stamp")
+         (st (equal (first-outside-playground (list "playground/a" "index.html")) "index.html") "outside-playground detector")
+         (st (equal (first-outside-playground (list "playground/a" "playground/b/c")) "") "playground-only changes pass")
+         (st (hex-len-p (fingerprint-ls-tree raw) 64) "fingerprint accepts NUL-delimited records (newline in path)")
+         (st (not (equal (fingerprint-ls-tree raw) (fingerprint-ls-tree (cat rec nul)))) "fingerprint is sensitive to records")
+         (st (equal (fingerprint-ls-tree (cat "100644 blob zz\tx" nul)) "") "fingerprint rejects malformed records")
+         (st (equal (fingerprint-ls-tree (cat rec)) "") "fingerprint rejects an unterminated record")
+         (st (equal (fingerprint-ls-tree "") "") "fingerprint rejects empty input")
+         (st (and (not (valid-remote-p "a..b")) (not (valid-remote-p "x.lock")) (not (valid-remote-p "x."))
+                  (not (valid-remote-p "-x")) (valid-remote-p "origin")) "remote-name guard")
+         (st (and (not (valid-ref-p "a.lock")) (not (valid-ref-p "a//b")) (not (valid-ref-p "--x")) (valid-ref-p "gh-pages"))
+             "ref-name guard")
+         (st (equal (ls-remote-oid (cat h40 "\trefs/heads/main\n")) h40) "ls-remote OID parser")
+         (st (equal (ls-remote-oid (cat (s/repeat "c" 40) "\trefs/heads/example/refs/heads/main\n" h40 "\trefs/heads/main\n")) h40)
+             "ls-remote parser ignores decoy refs ending in refs/heads/main")
+         (st (equal (ls-remote-oid (cat (s/repeat "c" 40) "\trefs/heads/example/refs/heads/main\n")) "") "ls-remote parser: decoy only -> none")
+         (st (equal (mk-var-rhs (list "X := a b" "t: $(X)" "# X note" "\tfor m in $(X); do :; done") "X") "a b") "Makefile: single := plus $(X) refs")
+         (st (equal (mk-var-rhs (list "X := a" "X := b") "X") "") "Makefile: trailing override fails closed")
+         (st (equal (mk-var-rhs (list "X := a" "X += b") "X") "") "Makefile: append fails closed")
+         (st (equal (mk-var-rhs (list "override X := a") "X") "") "Makefile: override fails closed")
+         (st (equal (mk-var-rhs (list "ifeq (1,1)" "X := a" "endif") "X") "") "Makefile: conditional assignment fails closed")
+         (st (equal (mk-var-rhs (list "include extra.mk" "X := a") "X") "") "Makefile: include fails closed")
+         (st (equal (mk-var-rhs (list "Y := b \\" "X := a") "X") "") "Makefile: assignment swallowed by a trailing backslash fails closed")
+         (st (equal (mk-var-rhs (list "include\textra.mk" "X := a") "X") "") "Makefile: tab-separated include fails closed")
+         (st (equal (mk-var-rhs (list "define BODY" "X := a" "endef") "X") "") "Makefile: assignment inside define..endef fails closed")
+         (st (equal (mk-var-rhs (list "define BODY" "echo hi" "endef" "X := a b") "X") "a b") "Makefile: define blocks before the assignment are fine")
+         (st (equal (mk-var-rhs (list "\tinclude extra.mk" "X := a") "X") "") "Makefile: tab-indented include fails closed")
+         (st (equal (mk-var-rhs (list "\tifneq (a,a)" "X := evil" "\tendif") "X") "") "Makefile: tab-indented conditional still guards the assignment (fails closed)")
+         (st (and (equal (mk-var-rhs (sol-repro-mk) "CLI_MODULES") "") (equal (mk-var-rhs (sol-repro-mk) "RUN_MODULES") ""))
+             "Makefile: R7 repro (tab endif/ifdef after rules) fails closed")
+         (st (equal (mk-var-rhs (list "unused:" "ifeq (a,a)" "\tendif" "else" "CLI_MODULES := tools/unused.aln" "\tifdef Y" "endif") "CLI_MODULES") "")
+             "Makefile: R8 repro (non-tab ifeq after a rule, then tab endif/ifdef) fails closed")
+         (st (equal (mk-var-rhs (list "t:" "ifeq (a,a)" "\tendif" "X := a" "endif") "X") "") "Makefile: rule, then ifeq, then tab endif fails closed")
+         (st (equal (mk-var-rhs (list "t: dep" "\tifdef Y" "X := a") "X") "") "Makefile: any tab-prefixed conditional keyword fails closed")
+         (st (equal (mk-var-rhs (list "Y := 1" "\tifdef Y" "X := a" "\tendif") "X") "") "Makefile: tab directives outside any rule still fail closed")
+         (st (equal (mk-var-rhs (list "CLI_MODULES := tools/xa_cli.aln" "RUN_MODULES := tools/xa_run.aln" "\tendif# comment") "CLI_MODULES") "")
+             "Makefile: `#` terminates keywords (tab `endif# comment` fails closed)")
+         (st (equal (mk-var-rhs (list "X := a" "endif# stray") "X") "") "Makefile: extraneous `endif#` leaves unbalanced depth (fails closed)")
+         (st (equal (mk-var-rhs (list "ifeq(a,b)" "X := a" "endif") "X") "") "Makefile: `ifeq(` without a space opens a conditional")
+         (st (equal (mk-var-rhs (list "\tifneq(a,b)" "X := a") "X") "") "Makefile: tab `ifneq(` fails closed")
+         (st (equal (mk-var-rhs (list "define B# note" "X := b" "endef# done" "X := a") "X") "") "Makefile: `#`-terminated define/endef nest")
+         (st (equal (mk-var-rhs (list "ifdefined := 1" "X := a") "X") "a") "Makefile: a keyword prefix inside a longer word is not a directive")
+         (st (equal (mk-var-rhs (list "private define A" "CLI_MODULES := evil.aln" "override define C" "endef") "CLI_MODULES") "")
+             "Makefile: `private define` opens a body (assignment inside fails closed)")
+         (st (equal (mk-var-rhs (list "export \t override  define A" "echo hi" "endef" "X := a") "X") "a")
+             "Makefile: stacked modifiers with mixed whitespace before `define` stay balanced")
+         (st (equal (mk-var-rhs (list "define A" "override define B" "endef" "X := a") "X") "a")
+             "Makefile: inside a define body only bare `define` nests (like GNU make)")
+         (st (equal (mk-var-rhs (list "endef" "X := a") "X") "") "Makefile: negative define depth fails closed immediately")
+         (st (equal (mk-var-rhs (list "endif" "X := a") "X") "") "Makefile: negative conditional depth fails closed immediately")
+         (st (equal (mk-var-rhs (sol-define-repro-mk) "RUN_MODULES") "") "Makefile: tab-prefixed `private define` outside bodies fails closed")
+         (st (equal (mk-var-rhs (list "X := a" "\tendef") "X") "") "Makefile: tab-prefixed `endef` outside bodies fails closed")
+         (st (equal (mk-var-rhs (list "\t-include x.mk" "X := a") "X") "") "Makefile: tab-prefixed `-include` fails closed")
+         (st (equal (mk-var-rhs (list "define A" "echo hi" "endef# x" "CLI_MODULES := evil" "define# y" "endef") "CLI_MODULES") "")
+             "Makefile: inside a body `endef#` / `define#` are not directives (body text, fails closed)")
+         (st (equal (mk-var-rhs (list "define A" "endef# x" "endef" "X := a") "X") "a") "Makefile: `endef#` inside a body does not close it")
+         (st (equal (mk-var-rhs (list (cat "override" (s/hex-to-bytes "0c") "define A") "echo" "endef" "X := a") "X") "")
+             "Makefile: form-feed control whitespace fails closed")
+         (st (equal (mk-var-rhs (list (cat "X := a" (s/hex-to-bytes "0d"))) "X") "") "Makefile: carriage return fails closed")
+         (st (null (mk-safe-lines (cat "X := a\n# comment" (s/hex-to-bytes "0d") "\n"))) "Makefile: raw CRLF is rejected before split-lines can strip it")
+         (st (null (mk-safe-lines "X := a\n.RECIPEPREFIX := >\n")) "Makefile: raw .RECIPEPREFIX is rejected before splitting")
+         (st (equal (mk-safe-lines "X := a\nY := b\n") (list "X := a" "Y := b")) "Makefile: clean raw text splits normally")
+         (st (equal (mk-strip-mods "export \t private  override define A") "define A") "Makefile: O(N) modifier stripping")
+         (st (equal (mk-var-rhs (list "Y := a \\" (cat (s/hex-to-bytes "0c") "b") "X := a") "X") "") "Makefile: \\f at a continuation fragment fails closed (raw pre-scan)")
+         (st (equal (mk-var-rhs (list (cat "\tprivate" (s/hex-to-bytes "0c") "define BODY") "X := a") "X") "") "Makefile: tab `private\\fdefine` fails closed (raw pre-scan)")
+         (st (equal (mk-var-rhs (list (cat "\tinclude" (s/hex-to-bytes "0c") "x.mk") "X := a") "X") "") "Makefile: tab `include\\fx.mk` fails closed (raw pre-scan)")
+         (st (equal (mk-var-rhs (list (cat "\techo hi" (s/hex-to-bytes "0b")) "X := a") "X") "") "Makefile: \\v even inside a recipe line fails closed")
+         (st (equal (mk-var-rhs (list ".RECIPEPREFIX := C" "idle:" "CLI_MODULES := tools/xa_cli.aln") "CLI_MODULES") "") "Makefile: .RECIPEPREFIX fails closed")
+         (st (equal (mk-var-rhs (list "X := a" "t:" "\telse") "X") "") "Makefile: bare tab `else` fails closed")
+         (st (equal (mk-var-rhs (list "X := a" "t:" "\telse # c") "X") "") "Makefile: tab `else # comment` fails closed")
+         (st (equal (mk-var-rhs (list "X := a" "t:" "\telse echo hi" "\telsewhere") "X") "a") "Makefile: shell `else cmd` recipe lines stay accepted")
+         (st (equal (mk-var-rhs (list "X := a b" "t:" "\tif true; then :; \\" "\telse :; fi" "\telse :" "\techo $(X)") "X") "a b")
+             "Makefile: recipe shell `else` lines (as in the real Makefile) stay accepted")
+         (st (equal (mk-var-rhs (list "Y := one \\" "  two \\" "  three" "X := a") "X") "a") "Makefile: multi-line continuation folds linearly")
+         (st (equal (mk-var-rhs (list "Y := b \\\\" "X := a") "X") "a") "Makefile: an even trailing backslash run is not a continuation")
+         (st (equal (mk-var-rhs (list "define BODY" "ifdef FOO" "endef" "X := a") "X") "a") "Makefile: ifdef inside define..endef is body text")
+         (st (equal (mk-var-rhs (list "define BODY" "X := b" "endif" "endef" "X := a") "X") "") "Makefile: assignment text inside define still fails closed")
+         (st (null (expand-mk-list "")) "Makefile: empty module list fails closed"))))
+;; ===========================================================================
+;; Imperative shell: scrubbed git, fetch, wait, snapshot, build, gate, stage, publish
+;; ===========================================================================
+;; Raises a deploy failure carrying msg unless ok.
+(def- need ((ok bool) (msg str)) -> bool (if ok t (error msg)))
+;; Env overrides clearing inherited hook-scoped GIT_* selectors and marking child pushes as deploy-originated.
+(def- git-env () -> (list (pair str (? str)))
+  (list (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_OBJECT_DIRECTORY" nil)
+        (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
+        (cons "ALIEN_PLAYGROUND_DEPLOY_ACTIVE" "1")))
+;; Runs hook-disabled literal-pathspec `git <args>` inside dir with the scrubbed env, `GIT_NO_LAZY_FETCH=1` under --no-fetch
+;; (so partial clones never fetch implicitly), and extra env pairs appended, returning `#(rc out err)`.
+(def- git-in-env ((dir str) (o (map str any)) (extra (list (pair str (? str)))) (args (list str))) -> (vec any) !exec
+  (sh/exec-in-dir dir (append (git-env) (lazy-env o) extra)
+                  (append (list "git" "--literal-pathspecs" "-c" "core.hooksPath=/dev/null" "-c" "core.quotepath=false") args) ""))
+;; Runs scrubbed `git <args>` inside dir.
+(def- git-in ((dir str) (o (map str any)) (args (list str))) -> (vec any) !exec (git-in-env dir o nil args))
+;; True when scrubbed `git <args>` exits 0 inside dir.
+(def- git-ok-p ((dir str) (o (map str any)) (args (list str))) -> bool !exec (fx= (at (git-in dir o args) 0) 0))
+;; Trimmed stdout of scrubbed `git <args>` inside dir, or "" on failure.
+(def- git-out ((dir str) (o (map str any)) (args (list str))) -> str !exec
+  (let ((r (git-in dir o args))) (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+;; Resolves the repository top-level directory of the current working directory, or "" outside git.
+(def- repo-root ((o (map str any))) -> str (!fs-ro !exec)
+  (let ((cw (sh/cwd))) (if (null cw) "" (git-out cw o (list "rev-parse" "--show-toplevel")))))
+;; Resolves validated rev to an exact 40-hex commit SHA inside root, or "".
+(def- resolve-commit ((root str) (o (map str any)) (rev str)) -> str !exec
+  (let ((o (git-out root o (list "rev-parse" "--verify" "--quiet" "--end-of-options" (cat rev "^{commit}")))))
+    (if (hex-len-p o 40) o "")))
+;; Computes the deterministic input fingerprint of commit sha inside root, or "" when no inputs are tracked.
+(def- input-sha-at ((root str) (o (map str any)) (sha str)) -> str !exec
+  (let ((r (git-in root o (append (list "ls-tree" "-r" "-z" "--full-tree" sha "--") (pg-input-paths)))))
+    (if (fx= (at r 0) 0) (fingerprint-ls-tree (at r 1)) "")))
+;; Fetches `<remote>/<branch>` (forced refspec, no tags) unless --no-fetch; returns t on success.
+(def- fetch-pages-p ((root str) (o (map str any))) -> bool !exec
+  (or (not (get o "fetch"))
+      (git-ok-p root o (list "fetch" "--quiet" "--no-tags" (get o "remote")
+                           (cat "+refs/heads/" (get o "branch") ":" (pages-ref o))))))
+;; Extra env for read-only git commands: GIT_NO_LAZY_FETCH=1 under --no-fetch so partial clones never fetch implicitly.
+(def- lazy-env ((o (map str any))) -> (list (pair str (? str))) (if (get o "fetch") nil (list (cons "GIT_NO_LAZY_FETCH" "1"))))
+;; Reads `<rev>:playground/BUILD_SHA.txt` as `#(present txt)` (never lazily fetching under --no-fetch).
+(def- read-deployed ((root str) (o (map str any)) (rev str)) -> (vec any) !exec
+  (let ((r (git-in root o (list "cat-file" "blob" (cat rev ":playground/BUILD_SHA.txt")))))
+    (if (fx= (at r 0) 0) (vec t (at r 1)) (vec nil ""))))
+;; Prints a deploy failure line and returns 1.
+(def- fail ((msg str)) -> i64 !io (progn (print (cat "[FAIL] deploy_oss_playground: " msg)) 1))
+;; Failure message for a strict fetch failure.
+(def- fetch-fail-msg ((o (map str any))) -> str
+  (cat "git fetch " (get o "remote") " " (get o "branch") " failed (pass --no-fetch to use the cached " (pages-ref o) ")"))
+;; `--check`: compares live input sha with deployed BUILD_SHA.txt, printing [OK] (0) or [DRIFT] (1); fetch fails closed.
+(def- run-check ((root str) (o (map str any)) (live str)) -> i64 (!io !exec)
+  (if (not (fetch-pages-p root o)) (fail (fetch-fail-msg o))
+    (let* ((d (read-deployed root o (pages-ref o))) (c (classify-deployed live (at d 0) (at d 1))))
+      (if (at c 0) (progn (print (cat "[OK] playground up-to-date (" live ")")) 0)
+        (progn (print (cat "[DRIFT] playground stale (expected=" live " deployed=" (at c 1) ")")) 1)))))
+;; Ensures complete history for ancestry checks: a shallow repo is deepened with `git fetch --unshallow` (never under
+;; --no-fetch); t only when the repository is (now) complete, so a shallow boundary can never fake "not an ancestor".
+(def- full-history-p ((root str) (o (map str any))) -> bool !exec
+  (let ((r (git-in root o (list "rev-parse" "--is-shallow-repository"))))
+    (cond ((not (fx= (at r 0) 0)) nil)
+          ((equal (s/trim (at r 1)) "false") t)
+          ((not (get o "fetch")) nil)
+          (t (and (git-ok-p root o (list "fetch" "--quiet" "--no-tags" "--unshallow" (get o "remote")))
+                  (equal (git-out root o (list "rev-parse" "--is-shallow-repository")) "false"))))))
+;; Live `<remote>/main` tip OID via `git ls-remote` (exit status checked), or "".
+(def- remote-main-oid ((dir str) (o (map str any))) -> str !exec
+  (let ((r (git-in dir o (list "ls-remote" (get o "remote") "refs/heads/main")))) (if (fx= (at r 0) 0) (ls-remote-oid (at r 1)) "")))
+;; Returns the live `<remote>/main` tip when it strictly descends from sha (after fetching it, with complete history), else "".
+(def- descendant-tip ((root str) (o (map str any)) (sha str) (oid str)) -> str !exec
+  (if (and (not (equal oid "")) (not (equal oid sha)) (have-main-commit-p root o oid)
+           (full-history-p root o) (git-ok-p root o (list "merge-base" "--is-ancestor" sha oid)))
+    oid ""))
+;; True when commit oid is available locally, fetching `<remote>/main` first only when fetching is allowed (never under --no-fetch).
+(def- have-main-commit-p ((root str) (o (map str any)) (oid str)) -> bool !exec
+  (or (git-ok-p root o (list "cat-file" "-e" (cat oid "^{commit}")))
+      (and (get o "fetch")
+           (git-ok-p root o (list "fetch" "--quiet" "--no-tags" (get o "remote") (cat "+refs/heads/main:refs/remotes/" (get o "remote") "/main")))
+           (git-ok-p root o (list "cat-file" "-e" (cat oid "^{commit}"))))))
+;; Polls until sha is the `<remote>/main` tip (returns sha), main advanced to a descendant tip (returns that tip), or the
+;; monotonic deadline passes (returns ""), at a 2 s cadence; an unchanged tip (last-oid) skips the ancestry re-check.
+(def- wait-main-loop ((root str) (o (map str any)) (sha str) (deadline i64) (sleep-bin str) (last-oid str)) -> str (!io !exec)
+  (let ((oid (remote-main-oid root o)))
+    (if (equal oid sha) sha
+      (let ((tip (if (equal oid last-oid) "" (descendant-tip root o sha oid))))
+        (cond ((not (equal tip "")) tip)
+              ((fx>= (sys-time-ns) deadline) "")
+              (t (progn (sh/exec-cmd (list sleep-bin "2") "") (wait-main-loop root o sha deadline sleep-bin oid))))))))
+;; `--wait-for-main`: returns the commit to deploy (SHA once it is the `<remote>/main` tip, or the newer descendant tip so
+;; Pages converges on main), or "" (after a [SKIP] line) when SHA never lands.
+(def- wait-for-main ((root str) (o (map str any))) -> str (!io !fs-ro !exec)
+  (let* ((sha (get o "wait")) (secs (s/parse-pos-int (get o "timeout"))) (sleep-bin (sh/sys-which "sleep")) (rm (get o "remote"))
+         (_p (print (cat "[..] waiting up to " (str secs) " s for " (sub sha 0 10) " to land on " rm "/main")))
+         (tgt (wait-main-loop root o sha (fx+ (sys-time-ns) (fx* secs 1000000000)) (if (null sleep-bin) "/bin/sleep" sleep-bin) "")))
+    (cond ((equal tgt sha) (progn (print (cat "[OK] " (sub sha 0 10) " landed on " rm "/main")) tgt))
+          ((not (equal tgt "")) (progn (print (cat "[..] " rm "/main advanced past " (sub sha 0 10) "; targeting the newer tip " (sub tgt 0 10))) tgt))
+          (t (progn (print (cat "[SKIP] " (sub sha 0 10) " did not land on " rm "/main within " (str secs)
+                                " s (push rejected, aborted, or sent elsewhere?); pages branch untouched")) "")))))
+;; PATH for build/E2E children: inherited PATH plus /usr/local/bin and $HOME/.local/bin (node lookups from hooks).
+(def- child-path () -> str !exec
+  (let ((p (sh/getenv-or "PATH" "/usr/bin:/bin")) (home (sh/getenv-or "HOME" "")))
+    (cat p ":/usr/local/bin" (if (s/starts-with home "/") (cat ":" home "/.local/bin") ""))))
+;; Runs `<snap>/build/alien-run --lib-dir <snap>/lib <snap>/<rel> args...` in snap, raising on failure; returns stdout.
+(def- run-alien-script ((snap str) (rel str) (args (list str)) (what str)) -> str !exec
+  (let ((r (sh/exec-in-dir snap (append (git-env) (list (cons "PATH" (child-path))))
+                           (append (list (sh/path-join snap "build/alien-run") "--lib-dir" (sh/path-join snap "lib")
+                                         (sh/path-join snap rel)) args) "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (exit " (str (at r 0)) ")\n" (at r 1) (at r 2))))))
+;; Toolchain binaries linked from the checkout into the isolated snapshot.
+(def- toolchain-bins () -> (list str) (list "alien-compiler" "alien" "alien-run"))
+;; True when every toolchain binary is an executable under root/build.
+(def- toolchain-ok-p ((root str) (bins (list str))) -> bool !fs-ro
+  (or (null bins) (and (sh/exec-p (sh/path-join root (cat "build/" (car bins)))) (toolchain-ok-p root (cdr bins)))))
+;; Symlinks the checkout toolchain binaries into `<snap>/build/` (stub snapshots without compiler src/ only).
+(def- link-toolchain ((root str) (snap str) (bins (list str))) -> bool (!fs !exec)
+  (or (null bins)
+      (and (fx= (at (sh/exec-cmd (list "/bin/ln" "-s" "--" (sh/path-join root (cat "build/" (car bins)))
+                                       (sh/path-join snap (cat "build/" (car bins)))) "") 0) 0)
+           (link-toolchain root snap (cdr bins)))))
+;; Counts non-overlapping occurrences of needle in s0 from index i (O(N)).
+(def- count-sub ((s0 str) (needle str) (i i64) (n i64)) -> i64
+  (let ((p (string-find s0 needle i))) (if (fx< p 0) n (count-sub s0 needle (fx+ p (len needle)) (fx+ n 1)))))
+;; Counts the run of backslashes ending just before index i of s0.
+(def- trailing-bs ((s0 str) (i i64) (n i64)) -> i64
+  (if (and (fx> i 0) (fx= (byte s0 (fx- i 1)) 92)) (trailing-bs s0 (fx- i 1) (fx+ n 1)) n))
+;; Folds backslash-newline continuations into logical lines first (only an ODD trailing backslash run continues; an even
+;; run is escaped literal backslashes), so a trailing `\` can never hide or swallow an assignment. Continuation chunks
+;; collect in a reversed list joined once per logical line (O(N) total).
+(def- mk-logical-lines ((ls (list str)) (chunks (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse (if (null chunks) acc (cons (string-join (reverse chunks) " ") acc)))
+    (let* ((raw (if (null chunks) (car ls) (s/trim (car ls)))) (more (fx= (fxand (trailing-bs raw (len raw) 0) 1) 1)))
+      (if more (mk-logical-lines (cdr ls) (cons (sub raw 0 (fx- (len raw) 1)) chunks) acc)
+        (mk-logical-lines (cdr ls) nil (cons (string-join (reverse (cons raw chunks)) " ") acc))))))
+;; True when trimmed t0 is directive word kw followed by end-of-line, space, tab, or `#` (as in GNU make), or by `(` for
+;; `ifeq` / `ifneq` (`ifeq(a,b)`).
+(def- mk-directive-p ((t0 str) (kw str)) -> bool
+  (and (s/starts-with t0 kw)
+       (or (fx= (len t0) (len kw))
+           (let ((b (byte t0 (len kw))))
+             (or (fx= b 32) (fx= b 9) (fx= b 35) (and (fx= b 40) (or (equal kw "ifeq") (equal kw "ifneq"))))))))
+;; True when trimmed t0 is keyword kw followed by end-of-line, space, or tab only (GNU make's rule inside define bodies,
+;; where `#` does NOT terminate `define` / `endef`).
+(def- mk-body-directive-p ((t0 str) (kw str)) -> bool
+  (and (s/starts-with t0 kw)
+       (or (fx= (len t0) (len kw)) (let ((b (byte t0 (len kw)))) (or (fx= b 32) (fx= b 9))))))
+;; Next define..endef nesting depth after trimmed non-recipe logical line t0: at top level, modifier-prefixed `define` with
+;; `#`-terminated keywords; inside a body, only a bare `define` / `endef` ended by space, tab, or end of line.
+(def- mk-def-step ((t0 str) (dd i64)) -> i64
+  (cond ((and (fx= dd 0) (mk-directive-p (mk-strip-mods t0) "define")) 1)
+        ((fx= dd 0) (if (mk-directive-p t0 "endef") -1 0))
+        ((mk-body-directive-p t0 "define") (fx+ dd 1))
+        ((mk-body-directive-p t0 "endef") (fx- dd 1))
+        (t dd)))
+;; GNU make variable modifiers that may prefix a top-level `define` (`override`, `export`, `private`, `unexport`).
+(def- mk-define-mods () -> (list str) (list "override" "export" "private" "unexport"))
+;; Advances past spaces and tabs in t0 from index i.
+(def- mk-skip-blanks ((t0 str) (i i64)) -> i64
+  (if (and (fx< i (len t0)) (or (fx= (byte t0 i) 32) (fx= (byte t0 i) 9))) (mk-skip-blanks t0 (fx+ i 1)) i))
+;; Returns the index just past zero or more space/tab-separated modifier words starting at i (byte offsets, no slicing).
+(def- mk-mods-end ((t0 str) (i i64) (mods (list str))) -> i64
+  (cond ((null mods) i)
+        ((let ((e (fx+ i (len (car mods)))))
+           (and (fx< e (len t0)) (string-eq-at t0 i (car mods)) (or (fx= (byte t0 e) 32) (fx= (byte t0 e) 9))))
+         (mk-mods-end t0 (mk-skip-blanks t0 (fx+ i (len (car mods)))) (mk-define-mods)))
+        (t (mk-mods-end t0 i (cdr mods)))))
+;; Strips zero or more whitespace-separated modifier words from the front of trimmed t0 in O(N) (one final slice).
+(def- mk-strip-mods ((t0 str)) -> str
+  (let ((i (mk-mods-end t0 0 (mk-define-mods)))) (if (fx= i 0) t0 (sub t0 i (len t0)))))
+;; Next conditional (ifeq/ifneq/ifdef/ifndef..endif) depth after trimmed non-recipe logical line t0 outside define bodies.
+(def- mk-cond-step ((t0 str) (cd i64)) -> i64
+  (cond ((or (mk-directive-p t0 "ifeq") (mk-directive-p t0 "ifneq") (mk-directive-p t0 "ifdef") (mk-directive-p t0 "ifndef")) (fx+ cd 1))
+        ((mk-directive-p t0 "endif") (fx- cd 1))
+        (t cd)))
+;; True when trimmed non-comment logical line t0 is a make include directive (space- or tab-separated).
+(def- mk-include-p ((t0 str)) -> bool
+  (or (mk-directive-p t0 "include") (mk-directive-p t0 "-include") (mk-directive-p t0 "sinclude")))
+;; True when trimmed t0 starts with a make conditional keyword that can open or close a conditional (ifeq/ifneq/ifdef/
+;; ifndef/endif). `else` is excluded: it never changes nesting depth here, and real recipes use shell `else`.
+(def- mk-cond-keyword-p ((t0 str)) -> bool
+  (or (mk-directive-p t0 "ifeq") (mk-directive-p t0 "ifneq") (mk-directive-p t0 "ifdef") (mk-directive-p t0 "ifndef")
+      (mk-directive-p t0 "endif")))
+;; True when line ln contains form feed, vertical tab, or carriage return (control whitespace GNU make may treat as
+;; blanks where this parser would not, so such non-recipe lines fail closed).
+(def- mk-ctl-ws-p ((ln str)) -> bool
+  (let ((n (len ln)))
+    (or (fx>= (bytes-find-byte-in ln 0 n 12) 0) (fx>= (bytes-find-byte-in ln 0 n 11) 0) (fx>= (bytes-find-byte-in ln 0 n 13) 0))))
+;; True when trimmed t0 is a bare `else` (optionally followed by blanks and/or a `#` comment), not a shell `else cmd`.
+(def- mk-bare-else-p ((t0 str)) -> bool
+  (and (s/starts-with t0 "else") (let ((i (mk-skip-blanks t0 4))) (or (fx= i (len t0)) (fx= (byte t0 i) 35)))))
+;; True when ANY raw (pre-continuation) Makefile line carries \f/\v/\r control whitespace or a `.RECIPEPREFIX` override.
+(def- mk-raw-unsafe-p ((ls (list str))) -> bool
+  (cond ((null ls) nil)
+        ((or (mk-ctl-ws-p (car ls)) (fx>= (string-find (car ls) ".RECIPEPREFIX" 0) 0)) t)
+        (t (mk-raw-unsafe-p (cdr ls)))))
+;; Strictly scans logical Makefile lines for variable v: exactly ONE `v := ...` line with BOTH define..endef depth dd and
+;; conditional depth cd at 0, both 0 at EOF, every other mention a `$(v)` reference or comment, no (indented) include
+;; directives, and NO tab-prefixed conditional keyword, `define`, `endef`, or bare `else` outside define bodies (whether GNU
+;; make reads such a line as recipe text or a directive depends on rule context, so it fails closed instead of guessing).
+;; `mk-var-rhs` rejects `.RECIPEPREFIX` and \f/\v/\r control whitespace on raw lines first; returns `#(ok rhs)`.
+(def- mk-var-loop ((ls (list str)) (v str) (dd i64) (cd i64) (rhs (? str)) (ok bool)) -> (vec any)
+  (if (or (null ls) (not ok) (fx< dd 0) (fx< cd 0))
+    (vec (and ok (not (null rhs)) (fx= dd 0) (fx= cd 0)) (if (null rhs) "" rhs))
+    (let* ((ln (car ls)) (t0 (s/trim ln)) (pfx (cat v " :=")) (refs (count-sub ln (cat "$(" v ")") 0 0)) (hits (count-sub ln v 0 0))
+           (tab (and (fx> (len ln) 0) (fx= (byte ln 0) 9))))
+      (cond ((s/starts-with t0 "#") (mk-var-loop (cdr ls) v dd cd rhs ok))
+            ((mk-include-p t0) (vec nil ""))
+            ((and tab (fx= dd 0) (or (mk-cond-keyword-p t0) (mk-directive-p (mk-strip-mods t0) "define") (mk-directive-p t0 "endef")
+                                     (mk-bare-else-p t0)))
+             (vec nil ""))
+            ((and (s/starts-with ln pfx) (fx= hits 1) (fx= dd 0) (fx= cd 0) (null rhs))
+             (mk-var-loop (cdr ls) v dd cd (s/trim (sub ln (len pfx) (len ln))) ok))
+            ((not (fx= hits refs)) (vec nil ""))
+            ((or tab (fx= (len t0) 0)) (mk-var-loop (cdr ls) v dd cd rhs ok))
+            ((fx> dd 0) (mk-var-loop (cdr ls) v (mk-def-step t0 dd) cd rhs ok))
+            (t (mk-var-loop (cdr ls) v (mk-def-step t0 dd) (mk-cond-step t0 cd) rhs ok))))))
+;; Splits RAW Makefile text into lines only when the raw bytes are free of \f/\v/\r control whitespace and `.RECIPEPREFIX`
+;; (checked BEFORE `s/split-lines`, which would silently drop a CRLF `\r`); nil means fail closed.
+(def- mk-safe-lines ((raw str)) -> (list str)
+  (if (or (mk-ctl-ws-p raw) (fx>= (string-find raw ".RECIPEPREFIX" 0) 0)) nil (s/split-lines raw)))
+;; Expands CLI_MODULES / RUN_MODULES from the Makefile file at mkp as `#(cli run)` (nil lists when missing or unsafe).
+(def- mk-file-modules ((mkp str)) -> (vec any) (!fs-ro !try)
+  (let ((ls (if (sh/file-p mkp) (mk-safe-lines (read-file mkp)) nil)))
+    (vec (expand-mk-list (mk-var-rhs ls "CLI_MODULES")) (expand-mk-list (mk-var-rhs ls "RUN_MODULES")))))
+;; Returns the single unconditional `v :=` right-hand side of Makefile lines ls, or "" when ambiguous (fail closed).
+(def- mk-var-rhs ((ls (list str)) (v str)) -> str
+  (if (mk-raw-unsafe-p ls) ""
+    (let ((r (mk-var-loop (mk-logical-lines ls nil nil) v 0 0 nil t))) (if (at r 0) (at r 1) ""))))
+;; True when no token contains a make expansion (`$` or parentheses).
+(def- plain-tokens-p ((ts (list str))) -> bool
+  (or (null ts) (and (not (s/contains (car ts) "$")) (not (s/contains (car ts) "(")) (not (s/contains (car ts) ")"))
+                     (plain-tokens-p (cdr ts)))))
+;; Prefixes every item with pfx.
+(def- prefix-all ((pfx str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (prefix-all pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
+;; Expands `[$(addprefix P,a b ...)] tok ...` module lists; returns nil on any other make construct (fail closed).
+(def- expand-mk-list ((rhs str)) -> (list str)
+  (cond
+    ((fx= (len rhs) 0) nil)
+    ((not (s/starts-with rhs "$(addprefix "))
+     (let ((ts (s/split-ws rhs))) (if (plain-tokens-p ts) ts nil)))
+    (t
+     (let* ((cm (string-find rhs "," 0)) (cp (if (fx< cm 0) -1 (string-find rhs ")" cm))))
+       (if (fx< cp 0) nil
+         (let ((items (s/split-ws (sub rhs (fx+ cm 1) cp))) (rest (s/split-ws (sub rhs (fx+ cp 1) (len rhs)))))
+           (if (and (plain-tokens-p items) (plain-tokens-p rest))
+             (append (prefix-all (sub rhs 12 cm) items nil) rest) nil)))))))
+;; Concatenates snapshot modules (newline-separated, trailing newline) into `<snap>/<out>` like the Makefile assembly rules.
+(def- assemble-modules ((snap str) (mods (list str)) (out str)) -> bool (!fs !fs-ro !try)
+  (need (and (not (null mods)) (all-files-p snap mods)) (cat "snapshot is missing a module listed for " out))
+  (let ((body (string-join (map-read snap mods nil) "\n")))
+    (sh/write-atomic (sh/path-join snap out) (if (s/ends-with body "\n") body (cat body "\n")) 420)))
+;; True when every relative path in mods is a regular file under snap.
+(def- all-files-p ((snap str) (mods (list str))) -> bool !fs-ro
+  (or (null mods) (and (sh/file-p (sh/path-join snap (car mods))) (all-files-p snap (cdr mods)))))
+;; Reads every module under snap in order.
+(def- map-read ((snap str) (mods (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null mods) (reverse acc) (map-read snap (cdr mods) (cons (read-file (sh/path-join snap (car mods))) acc))))
+;; Compiles one native tool with comp (`--call xa-compile-air-m4b-elf-packed`), failing closed with what.
+(def- compile-tool ((comp str) (src str) (out str) (extra (list str)) (what str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (append (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src "--out-elf" out) extra) "")))
+    (need (and (fx= (at r 0) 0) (sh/exec-p out)) (cat "snapshot toolchain: " what " build failed (exit " (str (at r 0)) ")\n" (at r 1) (at r 2)))))
+;; Env for the snapshot `make`: inherited MAKEFLAGS/MFLAGS/GNUMAKEFLAGS/MAKEFILES/MAKELEVEL removed (an outer `make -i`/`-k`
+;; or extra makefile can never fail open), scrubbed GIT_* selectors, and the child PATH.
+(def- make-env () -> (list (pair str (? str))) !exec (append (git-env) (make-unsets) (child-path-env)))
+;; Unset pairs for every inherited make control variable.
+(def- make-unsets () -> (list (pair str (? str)))
+  (list (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MAKEFILES" nil) (cons "MAKELEVEL" nil)))
+;; PATH pair for build/E2E/make children.
+(def- child-path-env () -> (list (pair str (? str))) !exec (list (cons "PATH" (child-path))))
+;; True when snapshot file rel exists and is non-empty.
+(def- nonempty-file-p ((snap str) (rel str)) -> bool (!fs-ro !try)
+  (let ((p (sh/path-join snap rel))) (and (sh/file-p p) (fx> (len (read-file p)) 0))))
+;; Assembles `<snap>/build/xa_{cli,run}_all.aln`: the strict fail-closed Pure-Alien CLI_MODULES / RUN_MODULES pre-check runs
+;; FIRST (always), then GNU make's own recipes when `make` is installed, else direct assembly from the parsed lists; both
+;; outputs must exist and be non-empty.
+(def- assemble-snap-modules ((snap str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((mk (sh/sys-which "make")) (outs (list "build/xa_cli_all.aln" "build/xa_run_all.aln"))
+         (mods (mk-file-modules (sh/path-join snap "Makefile"))) (cli (at mods 0)) (run (at mods 1)))
+    (need (and (not (null cli)) (not (null run))) "snapshot toolchain: CLI_MODULES / RUN_MODULES must each have exactly one unconditional `:=` assignment (no overrides, appends, conditionals, includes, .RECIPEPREFIX, or control whitespace)")
+    (if (null mk)
+      (progn (print "[..] make not found: assembling snapshot CLI/RUN modules from the strict Pure-Alien Makefile parse")
+             (need (and (assemble-modules snap cli (car outs)) (assemble-modules snap run (cadr outs))) "snapshot toolchain: module assembly failed"))
+      (let ((r (progn (print "[..] strict module-list pre-check passed; assembling snapshot CLI/RUN modules with GNU make's own recipes")
+                      (sh/exec-in-dir snap (make-env) (append (list mk "-C" snap "--no-print-directory") outs) ""))))
+        (need (fx= (at r 0) 0) (cat "snapshot toolchain: make " (string-join outs " ") " failed (exit " (str (at r 0)) ")\n" (at r 1) (at r 2)))))
+    (need (and (nonempty-file-p snap (car outs)) (nonempty-file-p snap (cadr outs))) "snapshot toolchain: assembled CLI/RUN module files are missing or empty")))
+;; Builds the snapshot's own toolchain from its sources: assembles the CLI/RUN module files FIRST (failing closed before
+;; any compilation), then a Stage-1 alien-compiler from `<snap>/src/xa_compiler_all.aln` (bootstrapped by the checkout
+;; compiler), then alien and alien-run.
+(def- build-snap-toolchain ((root str) (snap str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((comp (sh/path-join snap "build/alien-compiler")))
+    (print "[..] building the snapshot's own toolchain (CLI/RUN modules, Stage-1 alien-compiler from snapshot src/, then alien + alien-run)")
+    (assemble-snap-modules snap)
+    (compile-tool (sh/path-join root "build/alien-compiler") (sh/path-join snap "src/xa_compiler_all.aln") comp
+                  (list "--" "--compiler-host") "alien-compiler (Stage-1)")
+    (compile-tool comp (sh/path-join snap "build/xa_cli_all.aln") (sh/path-join snap "build/alien") nil "alien")
+    (compile-tool comp (sh/path-join snap "build/xa_run_all.aln") (sh/path-join snap "build/alien-run") nil "alien-run")))
+;; Extracts an isolated `git archive` snapshot of commit sha into tmp/src and provisions its toolchain: built from the
+;; snapshot's own src/ when present (never certifying stale checkout binaries), else linked for stub repos.
+(def- make-snapshot ((root str) (o (map str any)) (sha str) (tmp str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((snap (sh/path-join tmp "src")) (tar (sh/path-join tmp "snap.tar"))
+         (lr (git-in root o (append (list "ls-tree" "-z" "--name-only" sha "--") (snapshot-paths)))) (present (split-nul (at lr 1))))
+    (need (and (fx= (at lr 0) 0) (not (null present))) "no snapshot paths tracked at the fingerprinted commit")
+    (need (git-ok-p root o (append (list "archive" "--format=tar" "-o" tar sha "--") present)) "git archive snapshot failed")
+    (need (and (sh/mkdir-p snap) (sh/mkdir-p (sh/path-join snap "build"))) "mkdir snapshot failed")
+    (need (fx= (at (sh/exec-cmd (list "/bin/tar" "-xf" tar "-C" snap) "") 0) 0) "tar -x snapshot failed")
+    (if (sh/file-p (sh/path-join snap "src/xa_compiler_all.aln")) (build-snap-toolchain root snap)
+      (progn (print "[..] snapshot has no compiler src/ (stub repo): linking the checkout toolchain")
+             (need (link-toolchain root snap (toolchain-bins)) "linking toolchain into snapshot failed")))
+    snap))
+;; Builds a fresh bundle into dist from snap and runs the full 18-group playground E2E gate against it (fail closed).
+(def- build-and-gate ((snap str) (dist str)) -> bool (!io !fs !exec)
+  (need (sh/mkdir-p dist) "mkdir dist failed")
+  (print (cat "[..] building fresh playground bundle from isolated snapshot -> " dist))
+  (run-alien-script snap "examples/alienpic/playground/build_playground.aln" (list "--out-dir" dist) "build_playground.aln")
+  (print "[..] running tests/web/alienpic_playground_e2e_test.aln against the fresh bundle")
+  (let ((out (run-alien-script snap "tests/web/alienpic_playground_e2e_test.aln" (list dist) "alienpic_playground_e2e_test.aln")))
+    (need (s/contains out "(18/18 groups)") "E2E gate did not report 18/18 groups")
+    (print "[PASS] playground E2E gate (18/18 groups)")
+    t))
+;; Writes playground BUILD_SHA.txt and .nojekyll into the built dist directory.
+(def- stamp-dist ((dist str) (live str) (src str)) -> bool (!fs !try)
+  (need (and (sh/write-atomic (sh/path-join dist "BUILD_SHA.txt") (render-build-sha live src) 420)
+             (sh/write-atomic (sh/path-join dist ".nojekyll") "" 420))
+        "failed to write BUILD_SHA.txt/.nojekyll"))
+;; NUL-delimited paths printed by scrubbed `git <args>` in wt (raising on failure).
+(def- git-paths ((wt str) (o (map str any)) (args (list str)) (what str)) -> (list str) !exec
+  (let ((r (git-in wt o args))) (need (fx= (at r 0) 0) (cat what " failed")) (split-nul (at r 1))))
+;; Replaces ONLY `<wt>/playground/` with dist and stages it (ignored files force-added); returns staged paths.
+(def- stage-playground ((wt str) (o (map str any)) (dist str)) -> (list str) (!fs-ro !exec)
+  (let ((pg (sh/path-join wt "playground")))
+    (need (git-ok-p wt o (list "rm" "-r" "-q" "--ignore-unmatch" "--" "playground")) "git rm playground/ failed")
+    (need (or (not (sh/exists-p pg)) (sh/rm-rf pg)) "failed to clear playground/")
+    (need (sh/copy-tree dist pg) "copying the fresh bundle into playground/ failed")
+    (need (git-ok-p wt o (list "add" "-A" "-f" "--" "playground")) "git add playground/ failed")
+    (git-paths wt o (list "diff" "--cached" "--name-only" "--no-renames" "-z" "HEAD" "--") "git diff --cached")))
+;; Deploy commit identity (ALIEN_DEPLOY_AUTHOR_NAME / _EMAIL override the default) as author+committer env pairs.
+(def- deploy-identity () -> (list (pair str (? str))) !exec
+  (let ((nm (sh/getenv-or "ALIEN_DEPLOY_AUTHOR_NAME" "Yariv Sadan"))
+        (em (sh/getenv-or "ALIEN_DEPLOY_AUTHOR_EMAIL" "yarivmeta@users.noreply.github.com")))
+    (list (cons "GIT_AUTHOR_NAME" nm) (cons "GIT_AUTHOR_EMAIL" em) (cons "GIT_COMMITTER_NAME" nm) (cons "GIT_COMMITTER_EMAIL" em))))
+;; Commits staged playground/ unsigned, verifies parent == pinned and the committed tree touches only playground/.
+(def- commit-verified ((wt str) (o (map str any)) (pinned str) (live str) (src str)) -> bool !exec
+  (let ((msg (cat "deploy(playground): refresh OSS playground from " (sub src 0 10) "\n\ninput_sha256=" live "\nsource_main=" src "\n")))
+    (need (fx= (at (git-in-env wt o (deploy-identity) (list "-c" "commit.gpgsign=false" "commit" "--no-verify" "--no-gpg-sign"
+                                                          "--quiet" "-m" msg)) 0) 0) "git commit failed")
+    (need (equal (resolve-commit wt o "HEAD^") pinned) "deploy commit parent is not the pinned pages commit")
+    (let* ((ch (git-paths wt o (list "diff-tree" "--no-commit-id" "--no-renames" "--name-only" "-r" "-z" "HEAD") "git diff-tree"))
+           (bad (first-outside-playground ch)))
+      (need (and (not (null ch)) (equal bad "")) (cat "refusing: committed tree touches a path outside playground/: " bad)))))
+;; Pushes HEAD fast-forward onto `<remote>/<branch>` leased on the pinned OID (no tags, no submodules, hooks bypassed).
+(def- push-leased ((wt str) (o (map str any)) (pinned str)) -> bool !exec
+  (let ((dst (cat "refs/heads/" (get o "branch"))))
+    (need (git-ok-p wt o (list "-c" "push.followTags=false" "-c" "push.recurseSubmodules=no" "-c" "push.gpgSign=false"
+                             "push" "--no-verify" "--no-follow-tags" "--quiet" (cat "--force-with-lease=" dst ":" pinned)
+                             (get o "remote") (cat "HEAD:" dst)))
+          (cat "git push " (get o "remote") " HEAD:" dst " rejected (pages branch moved since " (sub pinned 0 10) "? rerun)"))))
+;; True when (without --force) the exact `<remote>/main` tip is no longer src.
+(def- main-moved-p ((dir str) (o (map str any)) (src str)) -> bool !exec
+  (and (not (get o "force")) (not (equal (remote-main-oid dir o) src))))
+;; Stages dist as playground/, asserts zero non-playground changes, then commits and pushes (report-only on --dry-run).
+(def- publish-in-wt ((wt str) (o (map str any)) (dist str) (pinned str) (live str) (src str)) -> i64 (!io !fs-ro !exec)
+  (let* ((staged (stage-playground wt o dist)) (out1 (first-outside-playground staged))
+         (out2 (first-outside-playground (porcelain-paths (git-paths wt o (list "status" "--porcelain" "-z" "--no-renames"
+                                                                               "--untracked-files=all") "git status") nil))))
+    (need (equal out1 "") (cat "refusing: staged change outside playground/: " out1))
+    (need (equal out2 "") (cat "refusing: working-tree change outside playground/: " out2))
+    (cond ((equal (get o "mode") "dry-run")
+           (progn (print (cat "[DRY-RUN] " (str (len staged)) " change(s) confined to playground/; not committing or pushing")) 0))
+          ((null staged) (progn (print "[OK] pages playground/ already byte-identical; nothing to commit") 0))
+          ((main-moved-p wt o src)
+           (progn (print (cat "[..] " (get o "remote") "/main is no longer " (sub src 0 10) "; refusing to publish a superseded build")) 3))
+          ((progn (commit-verified wt o pinned live src) (main-moved-p wt o src))
+           (progn (print (cat "[..] " (get o "remote") "/main moved after the deploy commit was verified; refusing to push a superseded build")) 3))
+          (t (progn (push-leased wt o pinned)
+                    (print (cat "[DEPLOYED] " (str (len staged)) " playground/ change(s) -> " (get o "remote") "/" (get o "branch")
+                                " @ " (resolve-commit wt o "HEAD") " (input_sha256=" live ")"))
+                    0)))))
+;; Creates the pinned detached pages worktree and publishes inside xa-try, then verifies `worktree remove` + `prune`.
+(def- with-pages-wt ((root str) (o (map str any)) (tmp str) (dist str) (pinned str) (live str) (src str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((wt (sh/path-join tmp "pages"))
+         (tr (xa-try (lambda () (progn (need (git-ok-p root o (list "worktree" "add" "--quiet" "--detach" wt pinned)) "git worktree add failed")
+                                       (publish-in-wt wt o dist pinned live src)))))
+         (rm-ok (or (not (sh/exists-p wt)) (git-ok-p root o (list "worktree" "remove" "--force" wt))))
+         (pr-ok (git-ok-p root o (list "worktree" "prune"))) (clean (and rm-ok pr-ok)))
+    (cond ((and (eq (at tr 0) 'ok) clean) (at tr 1))
+          ((eq (at tr 0) 'ok) (error (cat "pages worktree cleanup failed (git worktree remove/prune): " wt)))
+          (t (error (cat (str (at tr 1)) (if clean "" (cat " (and pages worktree cleanup failed: " wt ")"))))))))
+;; Snapshots, builds, gates, stamps, and publishes inside private temp dir tmp.
+(def- build-and-publish ((root str) (o (map str any)) (tmp str) (pinned str) (live str) (src str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((snap (make-snapshot root o src tmp)) (dist (sh/path-join tmp "dist")))
+    (build-and-gate snap dist)
+    (stamp-dist dist live src)
+    (with-pages-wt root o tmp dist pinned live src)))
+;; Deploy/--force/--dry-run pipeline: strict fetch, pin the pages OID, skip when up-to-date, else build and publish.
+(def- run-deploy ((root str) (o (map str any)) (live str) (src str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((dry (equal (get o "mode") "dry-run")) (fetched (fetch-pages-p root o))
+         (pinned (if fetched (resolve-commit root o (pages-ref o)) ""))
+         (d (read-deployed root o (if (equal pinned "") (pages-ref o) pinned))) (c (classify-deployed live (at d 0) (at d 1))))
+    (cond ((not fetched) (fail (fetch-fail-msg o)))
+          ((equal pinned "") (fail (cat "missing pages ref " (pages-ref o))))
+          ((and (at c 0) (not (get o "force")) (not dry))
+           (let ((w (progn (print (cat "[OK] playground up-to-date (" live "); skipping deploy (use --force to redeploy)"))
+                           (record-deployed o (at (parse-build-sha (at d 1)) 2) 0))))
+             (if (fx= w 0) 4 w)))
+          ((not (toolchain-ok-p root (toolchain-bins))) (fail "build/{alien-compiler,alien,alien-run} missing (run make build/alien build/alien-run)"))
+          ((rollback-refused-p root o src (at d 0) (at d 1) dry) 1)
+          (t (progn (print (cat "[..] " (if dry "dry-run" "deploy") ": expected=" live " deployed=" (at c 1) " pages=" (sub pinned 0 10)))
+                    (sh/with-temp-dir "alien-pg-deploy" (lambda ((tmp str)) -> i64 (build-and-publish root o tmp pinned live src))))))))
+;; Classifies deploying src over the deployed stamp text: "ok", "rollback" (stamp source_main strictly descends from src), or
+;; "unknown" (stamp source_main is not a known commit even after fetching `<remote>/main`).
+(def- rollback-state ((root str) (o (map str any)) (src str) (present bool) (txt str)) -> str !exec
+  (let* ((p (if present (parse-build-sha txt) (vec nil "" ""))) (dep (at p 2)))
+    (cond ((or (not (at p 0)) (equal dep src)) "ok")
+          ((not (have-main-commit-p root o dep)) "unknown")
+          ((not (full-history-p root o)) "unknown")
+          ((git-ok-p root o (list "merge-base" "--is-ancestor" src dep)) "rollback")
+          (t "ok"))))
+;; Refuses (prints [FAIL], returns t) to replace a newer or unknown deployment unless --force; --dry-run only warns.
+(def- rollback-refused-p ((root str) (o (map str any)) (src str) (present bool) (txt str) (dry bool)) -> bool (!io !exec)
+  (let ((st (if (get o "force") "ok" (rollback-state root o src present txt))))
+    (cond ((equal st "ok") nil)
+          (dry (progn (print (cat "[WARN] a real deploy would refuse: deployed source_main is " st " relative to " (sub src 0 10))) nil))
+          ((equal st "rollback")
+           (progn (fail (cat "refusing to roll back a newer deployment (deployed source_main descends from " (sub src 0 10) "; pass --force)")) t))
+          (t (progn (fail (cat "refusing to replace a deployment whose source_main ancestry is unknown (missing commit or shallow history; pass --force)")) t)))))
+;; On success in deploy mode, writes the deployed (or confirmed up-to-date) source commit to `--write-deployed-sha`; returns rc.
+(def- record-deployed ((o (map str any)) (src str) (rc i64)) -> i64 (!io !fs !try)
+  (cond ((or (not (fx= rc 0)) (equal (get o "write-sha") "") (not (equal (get o "mode") "deploy"))) rc)
+        ((sh/write-atomic (get o "write-sha") (cat src "\n") 420) (progn (print (cat "[..] wrote deployed source " src " -> " (get o "write-sha"))) 0))
+        (t (fail (cat "could not write --write-deployed-sha " (get o "write-sha"))))))
+;; One deploy attempt of rev inside a coarse fault boundary; when `<remote>/main` moved past rev mid-build (rc 3) it
+;; retargets the newer descendant tip at most `retries` more times, else fails closed without publishing.
+(def- deploy-attempt ((root str) (o (map str any)) (rev str) (retries i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((src (resolve-commit root o rev)) (live (if (equal src "") "" (input-sha-at root o src))))
+    (cond ((equal src "") (fail (cat "cannot resolve --ref " rev)))
+          ((equal live "") (fail (cat "no tracked playground inputs at " rev)))
+          (t (let* ((tr (xa-try (lambda () (run-deploy root o live src)))) (rc (if (eq (at tr 0) 'ok) (at tr 1) (fail (str (at tr 1))))))
+               (cond ((fx= rc 4) 0) ((not (fx= rc 3)) (record-deployed o src rc)) (t
+                 (let ((tip (descendant-tip root o src (remote-main-oid root o))))
+                   (if (and (fx> retries 0) (not (equal tip "")))
+                     (progn (print (cat "[..] retargeting the newer " (get o "remote") "/main tip " (sub tip 0 10)))
+                            (deploy-attempt root o tip (fx- retries 1)))
+                     (fail (cat (sub src 0 10) " is not the " (get o "remote") "/main tip (main moved during the build, retries exhausted, "
+                                "or the commit was never pushed); nothing published (pass --force to override)")))))))))))
+;; Runs the deploy pipeline (after waiting for main when requested) with at most one retarget on a mid-build main move.
+(def- run-deploy-guarded ((root str) (o (map str any))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((tgt (if (get o "wait-set") (wait-for-main root o) (get o "ref"))))
+    (if (equal tgt "") 0 (deploy-attempt root o tgt 1))))
+;; Dispatches git-backed modes after resolving the repo root, destination ref format, --ref commit, and fingerprint.
+(def- run-mode ((o (map str any))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((root (repo-root o)) (mode (get o "mode")))
+    (cond ((equal root "") (progn (print-err "deploy_oss_playground: run inside the Alien git checkout") 2))
+          ((not (git-ok-p root o (list "check-ref-format" (cat "refs/heads/" (get o "branch")))))
+           (progn (print-err (cat "deploy_oss_playground: invalid destination ref refs/heads/" (get o "branch"))) 2))
+          ((equal mode "print-mk-modules") (print-mk-modules root))
+          ((or (equal mode "deploy") (equal mode "dry-run")) (run-deploy-guarded root o))
+          (t (let* ((src (resolve-commit root o (get o "ref"))) (live (if (equal src "") "" (input-sha-at root o src))))
+               (cond ((equal src "") (progn (print-err (cat "deploy_oss_playground: cannot resolve --ref " (get o "ref"))) 2))
+                     ((equal live "") (fail (cat "no tracked playground inputs at " (get o "ref"))))
+                     ((equal mode "print-sha") (progn (print live) 0))
+                     (t (run-check root o live))))))))
+;; `--print-mk-modules`: prints the Pure-Alien fallback parser's CLI_MODULES then RUN_MODULES expansions of `<root>/Makefile`
+;; (one space-separated line each, for equivalence checks against GNU make), or fails closed with exit 1.
+(def- print-mk-modules ((root str)) -> i64 (!io !fs-ro !try)
+  (let* ((mods (mk-file-modules (sh/path-join root "Makefile"))) (cli (at mods 0)) (run (at mods 1)))
+    (if (or (null cli) (null run)) (fail "Makefile CLI_MODULES / RUN_MODULES are not unambiguously parseable")
+      (progn (print (string-join cli " ")) (print (string-join run " ")) 0))))
+;; Prints each watched input path on its own line.
+(def- print-lines ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
+;; Main CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((o (parse-cli (cdr (sys-argv)) (default-opts))))
+    (cond ((not (get o "ok")) (progn (print-err (cat "deploy_oss_playground: " (get o "err"))) (print-err (usage)) 2))
+          ((equal (get o "mode") "help") (progn (print (usage)) 0))
+          ((equal (get o "mode") "print-inputs") (print-lines (pg-input-paths)))
+          ((equal (get o "mode") "self-test")
+           (let ((f (run-self-test)))
+             (if (fx= f 0) (progn (print "[PASS] deploy_oss_playground --self-test") 0)
+               (progn (print (cat "[FAIL] deploy_oss_playground --self-test: " (str f) " failure(s)")) 1))))
+          (t (run-mode o)))))
