@@ -1,0 +1,267 @@
+;;; lib/ml/plan_sparse_batch.aln -- General-purpose compiled-plan sparse multi-table batcher
+;;;
+;;; Rewrites independent EMBEDDING_BAG and EMBEDDING_BAG_BWD plan lines (K >= 2) into single
+;;; EMB_BAG_MULTI / EMB_BAG_BWD_MULTI launches, and formats ROWWISE_ADAGRAD_MULTI plan lines
+;;; for in-place coalesced multi-table sparse updates inside CUDA-Graph-captured plans.
+(module ml.plan_sparse_batch
+  (import str :as s)
+  (import ml.tensor :as ten)
+  (export SparseBatchResult make-sparsebatchresult sparsebatchresult-p
+          sparsebatchresult-lines sparsebatchresult-out-regs
+          sparsebatchresult-fwd-batched sparsebatchresult-bwd-batched
+          batch-sparse-plan-lines format-rwad-multi-lines
+          split-first-n split-any-n train-tuple-grads train-gnorm-lines train-adamw-lines
+          sparse-tuple-grads format-sparse-rwad-lines
+          count-fused-ops kcache-kids count-cast-ops plan-param-numels plan-param-dtypes)
+  ;; Result of batching independent sparse ops in a compiled plan.
+  (struct SparseBatchResult (lines (list str)) (out-regs (list i64)) (fwd-batched i64) (bwd-batched i64))
+  ;; Parses a non-negative integer string, or -1 on error.
+  (def- parse-nonneg ((x str)) -> i64
+    (let ((v (s/parse-int-strict x))) (if (and (not (null v)) (fx>= v 0)) v -1)))
+  ;; Returns (prefix . reg-id) if tk is "r:<id>" or "<rw>:<dt>:r:<id>", else nil.
+  (def- split-reg-tok ((tk str)) -> any
+    (let ((n (len tk)))
+      (if (not (or (and (fx> n 2) (s/starts-with tk "r:")) (and (fx> n 4) (s/starts-with tk "w:"))))
+        nil
+        (let ((d (if (s/starts-with tk "r:") (parse-nonneg (sub tk 2 n)) -1)))
+          (if (fx>= d 0)
+            (cons "r:" d)
+            (let ((p (s/last-index-of tk ":r:")))
+              (if (fx>= p 0)
+                (let ((d2 (parse-nonneg (sub tk (fx+ p 3) n))))
+                  (if (fx>= d2 0) (cons (sub tk 0 (fx+ p 3)) d2) nil))
+                nil)))))))
+  ;; Register id referenced by token, or -1.
+  (def- token-reg-id ((tk str)) -> i64 (let ((sp (split-reg-tok tk))) (if (null sp) -1 (cdr sp))))
+  ;; Remaps a single token's register reference using old->new index map rmap.
+  (def- remap-tok ((tk str) (rmap any)) -> str
+    (let ((sp (split-reg-tok tk))) (if (and (not (null sp)) (has rmap (cdr sp))) (cat (car sp) (str (get rmap (cdr sp)))) tk)))
+  ;; Remaps every token in ts and joins with spaces.
+  (def- remap-toks ((ts (list str)) (rmap any) (acc (list str))) -> str
+    (if (null ts) (string-join (reverse acc) " ") (remap-toks (cdr ts) rmap (cons (remap-tok (car ts) rmap) acc))))
+  ;; True when any token (or w: token if writes-only) references a register id in s.
+  (def- line-touches-any? ((ts (list str)) (s any) (writes-only bool)) -> bool
+    (if (null ts) nil
+      (let* ((tk (car ts)) (rid (if (or (not writes-only) (s/starts-with tk "w:")) (token-reg-id tk) -1)))
+        (if (and (fx>= rid 0) (has s rid)) t (line-touches-any? (cdr ts) s writes-only)))))
+  ;; Builds reg-id -> root backing reg-id map in O(N) over 0..n-1 so VIEW chain lookups are O(1).
+  (def- build-view-src ((tmap any) (i i64) (n i64) (vm any)) -> any
+    (if (fx>= i n) vm
+      (let* ((ts (get tmap i))
+             (rid (if (and (pairp ts) (equal (car ts) "VIEW") (pairp (cdr ts))) (token-reg-id (cadr ts)) -1))
+             (root (if (and (fx>= rid 0) (has vm rid)) (get vm rid) rid)))
+        (build-view-src tmap (fx+ i 1) n (if (fx>= root 0) (put vm i root) vm)))))
+  ;; Inserts rid and its O(1) root VIEW backing reg-id into in-set.
+  (def- put-with-view-ancestors ((rid i64) (vsrc any) (in-set any)) -> any
+    (if (fx< rid 0) in-set
+      (let ((s1 (put in-set rid t)))
+        (if (has vsrc rid) (put s1 (get vsrc rid) t) s1))))
+  ;; Adds all register ids (and transitive VIEW ancestors) read by an EMBEDDING_BAG[_BWD] entry into in-set.
+  (def- add-entry-ins ((ts (list str)) (vsrc any) (in-set any)) -> any
+    (if (null ts) in-set
+      (add-entry-ins (cdr ts) vsrc (put-with-view-ancestors (token-reg-id (car ts)) vsrc in-set))))
+  ;; True when any KERNEL_LAUNCH arg writes an external handle or plan input (w:dt:h:... or w:dt:p:...).
+  (def- klaunch-writes-ext? ((xs (list str))) -> bool
+    (and (pairp xs) (or (and (s/starts-with (car xs) "w:") (or (s/contains (car xs) ":h:") (s/contains (car xs) ":p:")))
+                        (klaunch-writes-ext? (cdr xs)))))
+  ;; Strict allowlist of pure non-mutating verbs safe to skip past an open sparse wave.
+  (def- line-safe-skip? ((ts (list str))) -> bool
+    (if (null ts) nil
+      (let ((v (car ts)))
+        (cond
+          ((or (equal v "ALLOC") (equal v "VIEW") (equal v "CAST") (equal v "FILL")
+               (equal v "EW_UNARY") (equal v "EW_BINARY") (equal v "EW_TERNARY")
+               (equal v "REDUCE_AXIS") (equal v "TRANSPOSE") (equal v "SLICE") (equal v "CONCAT")
+               (equal v "GEMM") (equal v "BATCHED_GEMM") (equal v "BATCHED_GEMM_EX")
+               (equal v "LAYER_NORM") (equal v "LAYER_NORM_BWD") (equal v "RMSNORM")
+               (equal v "EMBEDDING_BAG") (equal v "EMBEDDING_BAG_BWD")) t)
+          ((equal v "LT_GEMM")
+           (let ((epi (if (pairp (cdr ts)) (cadr ts) "")))
+             (not (or (s/starts-with epi "bgradb") (s/starts-with epi "drelu_bgrad") (s/starts-with epi "dgelu_bgrad")))))
+          ((equal v "KERNEL_LAUNCH") (not (klaunch-writes-ext? (cdr ts))))
+          (t nil)))))
+  ;; Parses EMBEDDING_BAG[_BWD] <p0> <vals> <offs> <w|none> <V> <B> <D> <mode_code> -> (idx kind mode p0 vals offs w V D -1 B).
+  ;; Gates EMBEDDING_BAG_BWD batching to V <= 8192 so large-vocab tables keep the parallel B x gy kernel.
+  (def- parse-emb-line ((idx i64) (ts (list str))) -> any
+    (if (and (fx= (length ts) 9) (or (equal (car ts) "EMBEDDING_BAG") (equal (car ts) "EMBEDDING_BAG_BWD")))
+      (let* ((v (parse-nonneg (at ts 5))) (b (parse-nonneg (at ts 6)))
+             (d (parse-nonneg (at ts 7))) (mc (parse-nonneg (at ts 8))))
+        (if (and (fx>= v 0) (fx>= b 0) (fx>= d 0) (fx<= d 4194240) (or (fx= mc 0) (fx= mc 1))
+                 (or (equal (car ts) "EMBEDDING_BAG") (fx<= v 8192)))
+          (list idx (car ts) (if (fx= mc 1) "mean" "sum") (at ts 1) (at ts 2) (at ts 3) (at ts 4) v d -1 b) nil))
+      nil))
+  ;; Splits the first n i64 elements from xs, returning (cons first-n rest).
+  (def split-first-n ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (split-first-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Splits the first n any elements from xs, returning (cons first-n rest).
+  (def split-any-n ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (split-any-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Splits a wave of entries into chunks of at most 192 tables.
+  (def- chunk-wave ((ws (list any)) (acc (list (list any)))) -> (list (list any))
+    (if (null ws) (reverse acc) (let ((sp (split-any-n ws 192 nil))) (chunk-wave (cdr sp) (cons (car sp) acc)))))
+  ;; Flushes cur onto waves when it holds >= 2 entries.
+  (def- flush-wave ((cur (list any)) (waves (list (list any)))) -> (list (list any))
+    (if (fx>= (length cur) 2) (append (reverse (chunk-wave (reverse cur) nil)) waves) waves))
+  ;; Finds independent waves of EMBEDDING_BAG or EMBEDDING_BAG_BWD ops (>= 2 entries, max 192 per wave).
+  (def- collect-waves ((tmap any) (vsrc any) (kind str) (i i64) (n i64)
+                       (cur (list any)) (cur-set any) (in-set any) (waves (list (list any)))) -> (list (list any))
+    (if (fx>= i n)
+      (reverse (flush-wave cur waves))
+      (let* ((ts (get tmap i)) (pe (parse-emb-line i ts)))
+        (cond
+          ((and (not (null pe)) (equal (cadr pe) kind))
+           (if (line-touches-any? ts cur-set nil)
+             (collect-waves tmap vsrc kind (fx+ i 1) n (list pe) (put (map) i t) (add-entry-ins (cdr ts) vsrc (map)) (flush-wave cur waves))
+             (collect-waves tmap vsrc kind (fx+ i 1) n (cons pe cur) (put cur-set i t) (add-entry-ins (cdr ts) vsrc in-set) waves)))
+          ((and (pairp cur) (or (line-touches-any? ts cur-set nil) (line-touches-any? ts in-set t) (not (line-safe-skip? ts))))
+           (collect-waves tmap vsrc kind (fx+ i 1) n nil (map) (map) (flush-wave cur waves)))
+          (t
+           (let ((in2 (if (and (pairp cur) (equal (car ts) "VIEW") (line-touches-any? (cdr ts) in-set nil))
+                        (put in-set i t) in-set)))
+             (collect-waves tmap vsrc kind (fx+ i 1) n cur cur-set in2 waves)))))))
+  ;; Formats table tokens for EMB_BAG_MULTI / EMB_BAG_BWD_MULTI.
+  (def- fmt-emb-multi-toks ((ws (list any)) (rmap any) (acc (list str))) -> (list str)
+    (if (null ws) (reverse acc)
+      (let ((e (car ws)))
+        (fmt-emb-multi-toks (cdr ws) rmap
+          (cons (str (at e 10)) (cons (str (at e 9)) (cons (str (at e 8)) (cons (str (at e 7))
+                (cons (cat "r:" (str (get rmap (car e)))) (cons (remap-tok (at e 6) rmap)
+                (cons (remap-tok (at e 5) rmap) (cons (remap-tok (at e 4) rmap)
+                (cons (remap-tok (at e 3) rmap) (cons (at e 2) acc))))))))))))))
+  ;; Builds one EMB_BAG_MULTI or EMB_BAG_BWD_MULTI plan line from a wave.
+  (def- fmt-emb-multi-line ((wave (list any)) (rmap any)) -> str
+    (let ((verb (if (equal (cadr (car wave)) "EMBEDDING_BAG_BWD") "EMB_BAG_BWD_MULTI" "EMB_BAG_MULTI")))
+      (string-join (append (list verb (str (length wave))) (fmt-emb-multi-toks wave rmap nil)) " ")))
+  ;; Marks each wave member slot with ALLOC f32 <nel> UNINIT, returning (alloc-map . last-idx).
+  (def- mark-wave-allocs ((es (list any)) (is-bwd bool) (am any) (last-i i64)) -> (pair any i64)
+    (if (null es) (cons am last-i)
+      (let* ((e (car es)) (nel (fx* (at e (if is-bwd 7 10)) (at e 8))))
+        (mark-wave-allocs (cdr es) is-bwd (put am (car e) (cat "ALLOC f32 " (str nel) " UNINIT")) (car e)))))
+  ;; Builds lookup tables for replaced lines (idx -> ALLOC) and wave insertions (last-idx -> waves).
+  (def- index-waves ((ws (list (list any))) (alloc-m any) (ins-m any)) -> (pair any any)
+    (if (null ws) (cons alloc-m ins-m)
+      (let* ((w (car ws)) (mr (mark-wave-allocs w (equal (cadr (car w)) "EMBEDDING_BAG_BWD") alloc-m -1)) (li (cdr mr)))
+        (index-waves (cdr ws) (car mr) (put ins-m li (append (map-get-or ins-m li nil) (list w)))))))
+  ;; Indexes plan lines and their token lists into (lmap . tmap) in O(N).
+  (def- index-lines ((xs (list str)) (i i64) (lm any) (tm any)) -> (pair any any)
+    (if (null xs) (cons lm tm) (index-lines (cdr xs) (fx+ i 1) (put lm i (car xs)) (put tm i (s/split-ws (car xs))))))
+  ;; Builds old-index -> new-index mapping map rmap in O(N).
+  (def- build-rmap ((i i64) (n i64) (shift i64) (ins-m any) (acc any)) -> any
+    (if (fx>= i n) acc (build-rmap (fx+ i 1) n (fx+ shift (length (map-get-or ins-m i nil))) ins-m (put acc i (fx+ i shift)))))
+  ;; Prepends formatted multi-op lines for all waves scheduled after line i.
+  (def- emit-waves-after ((ws (list (list any))) (rmap any) (acc (list str))) -> (list str)
+    (if (null ws) acc (emit-waves-after (cdr ws) rmap (cons (fmt-emb-multi-line (car ws) rmap) acc))))
+  ;; Emits rewritten plan lines with ALLOC replacements and inserted EMB_BAG[_BWD]_MULTI lines.
+  (def- emit-rewritten ((i i64) (n i64) (tmap any) (alloc-m any) (ins-m any) (rmap any) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let ((ln (if (has alloc-m i) (get alloc-m i) (remap-toks (get tmap i) rmap nil))))
+        (emit-rewritten (fx+ i 1) n tmap alloc-m ins-m rmap (emit-waves-after (map-get-or ins-m i nil) rmap (cons ln acc))))))
+  ;; Remaps output register indices through rmap.
+  (def- remap-out-regs ((os (list i64)) (rmap any) (acc (list i64))) -> (list i64)
+    (if (null os) (reverse acc) (remap-out-regs (cdr os) rmap (cons (get rmap (car os)) acc))))
+  ;; Counts total tables batched across a list of waves.
+  (def- count-wave-tables ((ws (list (list any))) (acc i64)) -> i64
+    (if (null ws) acc (count-wave-tables (cdr ws) (fx+ acc (length (car ws))))))
+  ;; Rewrites plan lines, batching independent EMBEDDING_BAG and EMBEDDING_BAG_BWD waves into multi-table launches.
+  (def batch-sparse-plan-lines ((lines (list str)) (out-regs (list i64))) -> SparseBatchResult
+    (let* ((n (length lines)) (lt (index-lines lines 0 (map) (map))) (tmap (cdr lt))
+           (vsrc (build-view-src tmap 0 n (map)))
+           (fw (collect-waves tmap vsrc "EMBEDDING_BAG" 0 n nil (map) (map) nil))
+           (bw (collect-waves tmap vsrc "EMBEDDING_BAG_BWD" 0 n nil (map) (map) nil))
+           (all-w (append fw bw)))
+      (if (null all-w)
+        (make-sparsebatchresult lines out-regs 0 0)
+        (let* ((idx (index-waves all-w (map) (map))) (rmap (build-rmap 0 n 0 (cdr idx) (map))))
+          (make-sparsebatchresult (emit-rewritten 0 n tmap (car idx) (cdr idx) rmap nil)
+                                  (remap-out-regs out-regs rmap nil)
+                                  (count-wave-tables fw 0) (count-wave-tables bw 0))))))
+  ;; Formats (w g acc V D) tokens for one ROWWISE_ADAGRAD_MULTI line.
+  (def- rwad-ref-toks ((ts (list any)) (acc (list str))) -> (list str)
+    (if (null ts) (reverse acc)
+      (let ((e (car ts)))
+        (rwad-ref-toks (cdr ts) (cons (str (at e 4)) (cons (str (at e 3)) (cons (at e 2) (cons (at e 1) (cons (car e) acc)))))))))
+  ;; Chunk-formats ROWWISE_ADAGRAD_MULTI plan lines (<= 384 tables/op).
+  (def- rwad-chunks ((state-ref str) (lr-s str) (eps-s str) (wd-s str) (fl-s str) (rem (list any)) (acc (list str))) -> (list str)
+    (if (null rem) (reverse acc)
+      (let* ((sp (split-any-n rem 384 nil))
+             (ln (string-join (append (list "ROWWISE_ADAGRAD_MULTI" state-ref lr-s eps-s wd-s fl-s (str (length (car sp))))
+                                      (rwad-ref-toks (car sp) nil)) " ")))
+        (rwad-chunks state-ref lr-s eps-s wd-s fl-s (cdr sp) (cons ln acc)))))
+  ;; Formats ROWWISE_ADAGRAD_MULTI plan line(s) for tuples ((w-ref g-ref acc-ref V D) ...).
+  (def format-rwad-multi-lines ((state-ref str) (lr f64) (eps f64) (wd f64) (flags i64) (tuples (list any))) -> (list str)
+    (rwad-chunks state-ref (str lr) (str eps) (str wd) (str flags) tuples nil))
+  ;; Extracts gradient Tensors from dense param tuples ((p-h g-t m-h v-h) ...).
+  (def train-tuple-grads ((ts (list any)) (acc (list any))) -> (list any)
+    (if (null ts) (reverse acc) (train-tuple-grads (cdr ts) (cons (at (car ts) 1) acc))))
+  ;; Extracts gradient Tensors from sparse tuples ((w-h g-t acc-h V D) ...).
+  (def sparse-tuple-grads ((ts (list any)) (acc (list any))) -> (list any) (train-tuple-grads ts acc))
+  ;; Formats (h:p r:g h:m h:v) tokens for ADAMW_MULTI_STEP.
+  (def- adamw-ref-toks ((ts (list any)) (gregs (list i64)) (acc (list str))) -> (list str)
+    (if (or (null ts) (null gregs)) (reverse acc)
+      (let ((e (car ts)))
+        (adamw-ref-toks (cdr ts) (cdr gregs)
+          (cons (cat "h:" (str (at e 3))) (cons (cat "h:" (str (at e 2)))
+                (cons (cat "r:" (str (car gregs))) (cons (cat "h:" (str (car e))) acc))))))))
+  ;; Formats r:<g> tokens for GRAD_NORM_MULTI.
+  (def- gnorm-ref-toks ((gregs (list i64)) (acc (list str))) -> (list str)
+    (if (null gregs) (reverse acc) (gnorm-ref-toks (cdr gregs) (cons (cat "r:" (str (car gregs))) acc))))
+  ;; Emits chunked (<= 512) GRAD_NORM_MULTI lines (NO_FINALIZE = 2 on non-final chunks, USE_SCALER = 1 when scaler-bit != 0).
+  (def train-gnorm-lines ((state-h i64) (max-norm f64) (scaler-bit i64) (gregs (list i64)) (acc (list str))) -> (list str)
+    (if (null gregs) (reverse acc)
+      (let* ((sp (split-first-n gregs 512 nil))
+             (gfl (fxor scaler-bit (if (null (cdr sp)) 0 2)))
+             (ln (string-join (append (list "GRAD_NORM_MULTI" (cat "h:" (str state-h)) (str max-norm)
+                                            (str gfl) (str (length (car sp))))
+                                      (gnorm-ref-toks (car sp) nil)) " ")))
+        (train-gnorm-lines state-h max-norm scaler-bit (cdr sp) (cons ln acc)))))
+  ;; Emits chunked (<= 512) ADAMW_MULTI_STEP lines (NO_ADVANCE = 64 on non-final chunks).
+  (def train-adamw-lines ((state-h i64) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
+                          (flags i64) (tuples (list any)) (gregs (list i64)) (acc (list str))) -> (list str)
+    (if (or (null tuples) (null gregs)) (reverse acc)
+      (let* ((st (split-any-n tuples 512 nil)) (sg (split-first-n gregs 512 nil))
+             (ln (string-join (append (list "ADAMW_MULTI_STEP" (cat "h:" (str state-h)) (str lr) (str beta1)
+                                            (str beta2) (str eps) (str wd)
+                                            (str (if (null (cdr st)) flags (fxor flags 64))) (str (length (car st))))
+                                      (adamw-ref-toks (car st) (car sg) nil)) " ")))
+        (train-adamw-lines state-h lr beta1 beta2 eps wd flags (cdr st) (cdr sg) (cons ln acc)))))
+  ;; Builds sparse (h:w r:g h:acc V D) entries from sparse tuples and grad regs.
+  (def- mk-sparse-rwad-tuples ((ts (list any)) (gs (list i64)) (acc (list any))) -> (list any)
+    (if (or (null ts) (null gs)) (reverse acc)
+      (let ((e (car ts)))
+        (mk-sparse-rwad-tuples (cdr ts) (cdr gs)
+          (cons (list (cat "h:" (str (car e))) (cat "r:" (str (car gs))) (cat "h:" (str (at e 2))) (at e 3) (at e 4)) acc)))))
+  ;; Formats ROWWISE_ADAGRAD_MULTI lines from sparse tuples ((w-h g-t acc-h V D) ...) and their grad regs.
+  (def format-sparse-rwad-lines ((state-h i64) (lr f64) (eps f64) (wd f64) (flags i64)
+                                 (stuples (list any)) (sgregs (list i64))) -> (list str)
+    (if (null stuples) nil
+      (format-rwad-multi-lines (if (fx> state-h 0) (cat "h:" (str state-h)) "none")
+                               lr eps wd flags (mk-sparse-rwad-tuples stuples sgregs nil))))
+  ;; True when string x occurs in xs.
+  (def- str-member-p ((x str) (xs (list str))) -> bool
+    (and (pairp xs) (or (equal x (car xs)) (str-member-p x (cdr xs)))))
+  ;; Returns (LT_GEMM_ACC, LT_GEMM bgradb, DCN cross launch) line counts.
+  (def count-fused-ops ((ops (list str)) (dcn-kids (list str)) (a i64) (b i64) (d i64)) -> (list i64)
+    (if (null ops) (list a b d)
+      (let ((l (car ops)))
+        (count-fused-ops (cdr ops) dcn-kids
+                         (if (s/starts-with l "LT_GEMM_ACC ") (fx+ a 1) a)
+                         (if (s/starts-with l "LT_GEMM bgradb ") (fx+ b 1) b)
+                         (if (and (s/starts-with l "KERNEL_LAUNCH ") (str-member-p (cadr (s/split-ws l)) dcn-kids)) (fx+ d 1) d)))))
+  ;; Kernel ids (as strings) of kcache entries whose key starts with pre.
+  (def kcache-kids ((kc any) (ks (list any)) (pre str) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (kcache-kids kc (cdr ks) pre
+                     (if (and (stringp k) (s/starts-with k pre) (fx> (get kc k) 0)) (cons (str (get kc k)) acc) acc)))))
+  ;; Counts native CAST verb lines in a lowered plan op list.
+  (def count-cast-ops ((ops (list str)) (acc i64)) -> i64
+    (if (null ops) acc (count-cast-ops (cdr ops) (if (s/starts-with (car ops) "CAST ") (fx+ acc 1) acc))))
+  ;; Collects ("p:i" . numel) pairs for plan inputs so LT_GEMM_ACC checks residual operand sizes.
+  (def plan-param-numels ((inputs (list ten/Tensor)) (i i64) (acc (list any))) -> (list any)
+    (if (null inputs) (reverse acc)
+      (plan-param-numels (cdr inputs) (fx+ i 1) (cons (cons (cat "p:" (str i)) (ten/tensor-numel (car inputs))) acc))))
+  ;; Collects ("p:i" . dtype-str) pairs for plan inputs so fuse-plan-lines-typed knows operand dtypes.
+  (def plan-param-dtypes ((inputs (list ten/Tensor)) (i i64) (acc (list any))) -> (list any)
+    (if (null inputs) (reverse acc)
+      (plan-param-dtypes (cdr inputs) (fx+ i 1)
+                         (cons (cons (cat "p:" (str i)) (str (ten/tensor-dtype (car inputs)))) acc)))))

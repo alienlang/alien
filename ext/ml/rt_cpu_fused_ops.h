@@ -674,6 +674,7 @@ static inline bool rt_ln_row_stats(const float *xr, int64_t D, float eps,
     float var = sum_sq / d_f - delta * delta;
     if (var < 0.0f) var = 0.0f;
     float std = sqrtf(var + eps);
+    if (!(std > 1.0e-18f)) return false;
     /* A rounded f32 mean can lose meaningful low bits when the row is nearly
      * constant relative to its offset. Recenter in f64 in that case. */
     if (fabsf(mu0) > 4096.0f * std) return false;
@@ -705,11 +706,15 @@ static void rt_ln_fwd_rows(const RtLnFwdCtx *c, int64_t r0, int64_t r1) {
     const float *w = c->w;
     const float *b = c->b;
     const float eps = c->eps;
+    bool wide_affine = false;
+    for (int64_t j = 0; j < D; ++j) {
+        if (!(fabsf(w[j]) <= 1.0e30f) || (b && !(fabsf(b[j]) <= 1.0e30f))) { wide_affine = true; break; }
+    }
     for (int64_t r = r0; r < r1; ++r) {
         const float *xr = c->x + r * D;
         float *yr = c->y + r * D;
         float mu, inv_std;
-        if (!rt_ln_row_stats(xr, D, eps, &mu, &inv_std)) {
+        if (wide_affine || !rt_ln_row_stats(xr, D, eps, &mu, &inv_std)) {
             RtLnWideStats s = rt_ln_row_stats_wide(xr, D, eps);
             for (int64_t j = 0; j < D; ++j) {
                 double y = ((double)xr[j] - s.mean) * s.inv_std * w[j];
@@ -801,23 +806,20 @@ typedef struct {
     bool has_bias;
 } RtLnBwdCtx;
 
-/* Keep the wide row's normalized values and gradient reductions in f64. */
-static void rt_ln_bwd_row_wide(const float *x, const float *dy, const float *w,
-                               float *dx, float *dw, float *db, int64_t D, float eps) {
+/* Keep the wide row's normalized values and gradient reductions in f64 (optionally f64 dw/db). */
+static void rt_ln_bwd_row_wide(const float *x, const float *dy, const float *w, float *dx,
+                               float *dw, float *db, double *dw64, double *db64, int64_t D, float eps) {
     RtLnWideStats s = rt_ln_row_stats_wide(x, D, eps);
     double g_sum = 0.0, gx_sum = 0.0;
     for (int64_t j = 0; j < D; ++j) {
-        double xh = ((double)x[j] - s.mean) * s.inv_std;
-        double g = (double)dy[j] * w[j];
-        g_sum += g;
-        gx_sum += g * xh;
-        dw[j] += (float)(dy[j] * xh);
-        if (db) db[j] += dy[j];
+        double xh = ((double)x[j] - s.mean) * s.inv_std, g = (double)dy[j] * w[j];
+        g_sum += g; gx_sum += g * xh;
+        if (dw64) { dw64[j] += (double)dy[j] * xh; if (db64) db64[j] += (double)dy[j]; }
+        else { dw[j] += (float)((double)dy[j] * xh); if (db) db[j] += dy[j]; }
     }
     double c1 = g_sum / (double)D, c2 = gx_sum / (double)D;
     for (int64_t j = 0; j < D; ++j) {
-        double xh = ((double)x[j] - s.mean) * s.inv_std;
-        double g = (double)dy[j] * w[j];
+        double xh = ((double)x[j] - s.mean) * s.inv_std, g = (double)dy[j] * w[j];
         dx[j] = (float)(s.inv_std * ((g - c1) - xh * c2));
     }
 }
@@ -841,8 +843,8 @@ static void rt_ln_bwd_block(const RtLnBwdCtx *c, int64_t blk) {
         float *dxr = c->dx + r * D;
 
         float mu, inv_std;
-        if (!rt_ln_row_stats(xr, D, eps, &mu, &inv_std)) {
-            rt_ln_bwd_row_wide(xr, dyr, w, dxr, dw_acc, db_acc, D, eps);
+        if (!rt_ln_row_stats(xr, D, eps, &mu, &inv_std) || inv_std > 1.0e8f) {
+            rt_ln_bwd_row_wide(xr, dyr, w, dxr, dw_acc, db_acc, NULL, NULL, D, eps);
             continue;
         }
 
@@ -985,6 +987,24 @@ static bool rt_op_layernorm_bwd(RtState *st, const RtSlot *dy, const RtSlot *x,
     if (M == 0) {
         memset(dwp, 0, (size_t)D * sizeof(float));
         if (dbp) memset(dbp, 0, (size_t)D * sizeof(float));
+        return true;
+    }
+
+    const float *dyp = (const float *)dy->host_ptr, *xp = (const float *)x->host_ptr, *wp = (const float *)w->host_ptr;
+    bool wide_all = (D > 1000000 || M > 100000000);
+    for (int64_t j = 0; !wide_all && j < D; ++j) if (!(fabsf(wp[j]) <= 1.0e8f)) wide_all = true;
+    for (int64_t i = 0; !wide_all && i < md; ++i) if (!(fabsf(dyp[i]) <= 1.0e8f)) wide_all = true;
+    if (wide_all) {
+        double *dw64 = (double *)calloc((size_t)D, sizeof(double));
+        double *db64 = has_bias ? (double *)calloc((size_t)D, sizeof(double)) : NULL;
+        if (!dw64 || (has_bias && !db64)) {
+            free(dw64); free(db64); rt_free_slot_idx(st, slot); *out_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "LAYERNORM_BWD wide workspace OOM");
+        }
+        for (int64_t r = 0; r < M; ++r)
+            rt_ln_bwd_row_wide(xp + r * D, dyp + r * D, wp, dxp + r * D, NULL, NULL, dw64, db64, D, eps);
+        for (int64_t j = 0; j < D; ++j) { dwp[j] = (float)dw64[j]; if (dbp) dbp[j] = (float)db64[j]; }
+        free(dw64); free(db64);
         return true;
     }
 

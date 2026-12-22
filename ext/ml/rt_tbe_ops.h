@@ -1,5 +1,6 @@
 #ifndef ALIEN_ML_RT_TBE_OPS_H
 #define ALIEN_ML_RT_TBE_OPS_H
+#define TBE_ERR(c, m) rt_op_err(errcode, errbuf, errsz, (c), (m))
 
 #include "rt_common.h"
 #include "rt_fp8.h"
@@ -562,39 +563,39 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                                 int64_t *out_total_rows, int64_t *out_active_nnz,
                                 char *errcode, char *errbuf, size_t errsz) {
     if (!row_offs || !indices || !bag_offs) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale TBE CSR handle");
+        return TBE_ERR("ERR_STALE_HANDLE", "stale TBE CSR handle");
     }
     if (row_offs->is_cuda || indices->is_cuda || bag_offs->is_cuda || (psw && psw->is_cuda)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE op not supported on CUDA backend");
+        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE op not supported on CUDA backend");
     }
     if (!rt_tbe_is_idx_dtype(row_offs->dtype) || !rt_tbe_is_idx_dtype(indices->dtype) ||
         !rt_tbe_is_idx_dtype(bag_offs->dtype)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE index/offset tensors must be i64 or i32");
+        return TBE_ERR("ERR_INVALID_ARG", "TBE index/offset tensors must be i64 or i32");
     }
     if (psw && (psw->dtype != DT_F32 || psw->numel < indices->numel)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE per_sample_weights must be f32 with numel >= indices.numel");
+        return TBE_ERR("ERR_INVALID_ARG", "TBE per_sample_weights must be f32 with numel >= indices.numel");
     }
     int64_t t1 = 0, tb = 0, tb1 = 0;
     if (B < 0 || T < 0 || __builtin_add_overflow(T, 1, &t1) ||
         __builtin_mul_overflow(T, B, &tb) || __builtin_add_overflow(tb, 1, &tb1)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE invalid B/T dimensions");
+        return TBE_ERR("ERR_INVALID_ARG", "TBE invalid B/T dimensions");
     }
     if (row_offs->numel < t1) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE table_row_offsets shorter than T+1");
+        return TBE_ERR("ERR_RANGE", "TBE table_row_offsets shorter than T+1");
     }
     if (bag_offs->numel < tb1) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets shorter than T*B+1");
+        return TBE_ERR("ERR_RANGE", "TBE bag_offsets shorter than T*B+1");
     }
 
     int64_t r0 = rt_read_idx_elem(row_offs, 0);
     if (r0 != 0) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE table_row_offsets[0] must be 0");
+        return TBE_ERR("ERR_RANGE", "TBE table_row_offsets[0] must be 0");
     }
     int64_t prev_r = r0;
     for (int64_t t = 1; t <= T; ++t) {
         int64_t cur_r = rt_read_idx_elem(row_offs, t);
         if (cur_r < prev_r) {
-            return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE table_row_offsets not monotonic");
+            return TBE_ERR("ERR_RANGE", "TBE table_row_offsets not monotonic");
         }
         prev_r = cur_r;
     }
@@ -602,7 +603,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
     int64_t L = indices->numel;
     int64_t b0 = rt_read_idx_elem(bag_offs, 0);
     if (b0 < 0 || b0 > L) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets[0] out of range");
+        return TBE_ERR("ERR_RANGE", "TBE bag_offsets[0] out of range");
     }
     int64_t prev_b = b0;
     if (bag_offs->dtype == DT_I64) {
@@ -614,7 +615,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
             __m512i vp = _mm512_loadu_si512((const void *)(bo64 + i - 1));
             __m512i vc = _mm512_loadu_si512((const void *)(bo64 + i));
             if (_mm512_cmpgt_epi64_mask(vp, vc) != 0 || _mm512_cmpgt_epi64_mask(vc, vL) != 0) {
-                return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+                return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
             }
         }
         prev_b = bo64[i - 1];
@@ -622,7 +623,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
         for (; i <= tb; ++i) {
             int64_t cur_b = bo64[i];
             if (cur_b < prev_b || cur_b > L) {
-                return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+                return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
             }
             prev_b = cur_b;
         }
@@ -636,7 +637,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                 __m512i vp = _mm512_loadu_si512((const void *)(bo32 + i - 1));
                 __m512i vc = _mm512_loadu_si512((const void *)(bo32 + i));
                 if (_mm512_cmpgt_epi32_mask(vp, vc) != 0 || _mm512_cmpgt_epi32_mask(vc, vL) != 0) {
-                    return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+                    return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
                 }
             }
             prev_b = (int64_t)bo32[i - 1];
@@ -645,7 +646,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
         for (; i <= tb; ++i) {
             int64_t cur_b = (int64_t)bo32[i];
             if (cur_b < prev_b || cur_b > L) {
-                return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+                return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
             }
             prev_b = cur_b;
         }
@@ -668,14 +669,14 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
             for (; k + 8 <= seg_end; k += 8) {
                 __m512i vi = _mm512_loadu_si512((const void *)(idx64 + k));
                 if (_mm512_cmpge_epu64_mask(vi, vlim) != 0) {
-                    return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE index out of table bounds");
+                    return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
                 }
             }
 #endif
             for (; k < seg_end; ++k) {
                 uint64_t uidx = (uint64_t)idx64[k];
                 if (uidx >= (uint64_t)local_v) {
-                    return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE index out of table bounds");
+                    return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
                 }
             }
         } else {
@@ -686,7 +687,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                 for (; k + 16 <= seg_end; k += 16) {
                     __m512i vi = _mm512_loadu_si512((const void *)(idx32 + k));
                     if (_mm512_cmpge_epu32_mask(vi, vlim) != 0) {
-                        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE index out of table bounds");
+                        return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
                     }
                 }
             }
@@ -694,7 +695,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
             for (; k < seg_end; ++k) {
                 int64_t idx = (int64_t)idx32[k];
                 if (idx < 0 || idx >= local_v) {
-                    return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE index out of table bounds");
+                    return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
                 }
             }
         }
@@ -1085,10 +1086,10 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
                           int64_t B, int64_t T, int64_t D, int mode,
                           uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda || (weights && weights->is_cuda)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE_FWD not supported on CUDA backend");
+        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_FWD not supported on CUDA backend");
     }
     if (!weights || !rt_tbe_is_weight_dtype(weights->dtype) || D < 0 || (mode != 0 && mode != 1)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_FWD args");
+        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_FWD args");
     }
     int64_t total_rows = 0, active_nnz = 0;
     if (!rt_tbe_validate_csr(row_offs, indices, bag_offs, psw, B, T,
@@ -1100,7 +1101,7 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
         weights->numel < w_needed ||
         __builtin_mul_overflow(B, T, &tb) ||
         __builtin_mul_overflow(tb, D, &out_numel)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_FWD weights/output shape overflow or underflow");
+        return TBE_ERR("ERR_RANGE", "TBE_FWD weights/output shape overflow or underflow");
     }
 
     bool need_zero = (out_numel == 0 || active_nnz == 0);
@@ -1128,7 +1129,7 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
     if (has_mmap && !rt_sigbus_init()) {
         rt_free_slot_idx(st, slot);
         if (out_h) *out_h = 0;
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_FWD failed to install SIGBUS guard");
+        return TBE_ERR("ERR_IO", "TBE_FWD failed to install SIGBUS guard");
     }
 
     int64_t work_elems = out_numel, nnz_d = 0;
@@ -1140,7 +1141,7 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
     if (has_mmap && atomic_load_explicit(&ctx.sigbus_hit, memory_order_relaxed)) {
         rt_free_slot_idx(st, slot);
         if (out_h) *out_h = 0;
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+        return TBE_ERR("ERR_IO",
                          "TBE_FWD mmap I/O error (SIGBUS: backing file truncated or unreadable)");
     }
     return true;
@@ -2078,7 +2079,7 @@ static bool rt_tbe_bwd_prepare_outputs(RtState *st, RtSlot *weights, RtSlot *row
             rt_free_slot_idx(st, ws);
             *out_w_h = 0;
             *out_acc_h = 0;
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
         }
     }
@@ -2091,7 +2092,7 @@ static bool rt_tbe_bwd_prepare_outputs(RtState *st, RtSlot *weights, RtSlot *row
             rt_free_slot_idx(st, ws);
             *out_w_h = 0;
             *out_acc_h = 0;
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
         }
     }
@@ -2131,7 +2132,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                                      char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda || (weights && weights->is_cuda) || (row_acc && row_acc->is_cuda) ||
         (dout && dout->is_cuda)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE_BWD_ADAGRAD not supported on CUDA backend");
+        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_BWD_ADAGRAD not supported on CUDA backend");
     }
     if (!weights || !row_acc || !dout ||
         !rt_tbe_is_weight_dtype(weights->dtype) || row_acc->dtype != DT_F32 || dout->dtype != DT_F32 ||
@@ -2139,10 +2140,10 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         !isfinite(lr) || lr < 0.0 || lr > FLT_MAX ||
         !isfinite(eps) || eps <= 0.0 || eps > FLT_MAX ||
         !isfinite(wd) || wd < 0.0 || wd > FLT_MAX) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_BWD_ADAGRAD args");
+        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_BWD_ADAGRAD args");
     }
     if (in_place && (rt_slot_is_readonly(weights) || rt_slot_is_readonly(row_acc))) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+        return TBE_ERR("ERR_INVALID_ARG",
                          "TBE_BWD_ADAGRAD in_place rejected on read-only mmap table");
     }
     /* Check the values the f32 update will actually use, before even the
@@ -2150,10 +2151,14 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     float lrf = (float)lr, epsf = (float)eps, wdf = (float)wd;
     if (!isfinite(lrf) || lrf < 0.0f || !isfinite(epsf) || epsf <= 0.0f ||
         !isfinite(wdf) || wdf < 0.0f) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid narrowed TBE_BWD_ADAGRAD args");
+        return TBE_ERR("ERR_INVALID_ARG", "invalid narrowed TBE_BWD_ADAGRAD args");
     }
-    if (in_place && (weights == row_acc || weights == dout || row_acc == dout)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_BWD_ADAGRAD in_place handles must not alias");
+    if (in_place && (rt_slots_overlap(weights, row_acc) || rt_slots_overlap(weights, dout) ||
+                     rt_slots_overlap(row_acc, dout) || rt_slots_overlap(row_offs, weights) ||
+                     rt_slots_overlap(row_offs, row_acc) || rt_slots_overlap(indices, weights) ||
+                     rt_slots_overlap(indices, row_acc) || rt_slots_overlap(bag_offs, weights) ||
+                     rt_slots_overlap(bag_offs, row_acc))) {
+        return TBE_ERR("ERR_INVALID_ARG", "TBE_BWD_ADAGRAD in_place handles must not alias");
     }
 
     int64_t total_rows = 0, active_nnz = 0;
@@ -2169,7 +2174,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         __builtin_mul_overflow(B, T, &tb) ||
         __builtin_mul_overflow(tb, D, &dout_needed) ||
         dout->numel < dout_needed) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_BWD_ADAGRAD tensor size mismatch");
+        return TBE_ERR("ERR_RANGE", "TBE_BWD_ADAGRAD tensor size mismatch");
     }
 
     /* Zero active indices: fast path without touching any rows. */
@@ -2184,7 +2189,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
 
     RtTbeScratch *sc = rt_tbe_scratch_get(st);
     if (!sc) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD scratch arena OOM");
+        return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD scratch arena OOM");
     }
 
     float inv_d = 1.0f / (float)D;
@@ -2201,14 +2206,14 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                     row_offs->is_mmap || indices->is_mmap || bag_offs->is_mmap ||
                     (psw && psw->is_mmap);
     if (has_mmap && !rt_sigbus_init()) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_BWD_ADAGRAD failed to install SIGBUS guard");
+        return TBE_ERR("ERR_IO", "TBE_BWD_ADAGRAD failed to install SIGBUS guard");
     }
 
     int64_t work_elems = 0;
     if (__builtin_mul_overflow(active_nnz, D, &work_elems)) work_elems = INT64_MAX;
     /* In-place psw aliasing weights/row_acc must read all psw before any in-place
      * update, so route to sequential Path C (zero races, exact base semantics). */
-    bool psw_aliases_out = in_place && psw && (psw == weights || psw == row_acc);
+    bool psw_aliases_out = in_place && psw && (rt_slots_overlap(psw, weights) || rt_slots_overlap(psw, row_acc));
     int max_nt = psw_aliases_out ? 1 : rt_tbe_choose_threads(st, work_elems, active_nnz, 8192, 64);
 
     /* Fast path A: Per-table parallel execution when multiple balanced tables exist.
@@ -2227,7 +2232,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         if (non_empty >= 2 && (non_empty >= max_nt || max_t_nnz <= active_nnz / 2)) {
             int nt = ((int64_t)max_nt < non_empty) ? max_nt : (int)non_empty;
             if (!rt_tbe_scratch_ensure_tables(sc, (size_t)T)) {
-                return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD table schedule OOM");
+                return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD table schedule OOM");
             }
             int64_t *nnz_by_t = sc->nnz_by_t;
             int64_t *cap_by_t = sc->cap_by_t;
@@ -2300,13 +2305,13 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                 if (__builtin_mul_overflow((size_t)thr_max_cap[r], (size_t)2, &min_cap) ||
                     min_cap > (size_t)(1ULL << 30) ||
                     __builtin_mul_overflow((size_t)thr_max_cap[r], (size_t)D, &grad_elems)) {
-                    return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD per-thread scratch OOM");
+                    return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD per-thread scratch OOM");
                 }
                 size_t ht_cap = 16;
                 while (ht_cap < min_cap) ht_cap <<= 1;
                 if (!rt_tbe_thread_arena_ensure(&sc->thr[r], ht_cap,
                                                 (size_t)thr_max_cap[r], grad_elems, need_wf32)) {
-                    return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD per-thread scratch OOM");
+                    return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD per-thread scratch OOM");
                 }
             }
 
@@ -2321,7 +2326,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                         &tctx);
             if (has_mmap && atomic_load_explicit(&tctx.sigbus_hit, memory_order_relaxed)) {
                 rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
-                return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                return TBE_ERR("ERR_IO",
                                  "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
             }
 
@@ -2378,7 +2383,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                     has_mmap ? rt_tbe_bwd_row_count_worker_guarded : rt_tbe_bwd_row_count_worker,
                     &rctx);
         if (has_mmap && atomic_load_explicit(&rctx.sigbus_hit, memory_order_relaxed)) {
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
         }
 
@@ -2389,14 +2394,14 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
             if (__builtin_mul_overflow((size_t)cap_r, (size_t)2, &min_cap) ||
                 min_cap > (size_t)(1ULL << 30) ||
                 __builtin_mul_overflow((size_t)cap_r, (size_t)D, &grad_elems)) {
-                return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD row-partition scratch OOM");
+                return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD row-partition scratch OOM");
             }
             size_t ht_cap = 16;
             while (ht_cap < min_cap) ht_cap <<= 1;
             rctx.thr_ht_cap[r] = ht_cap;
             if (!rt_tbe_thread_arena_ensure(&sc->thr[r], ht_cap,
                                             (size_t)cap_r, grad_elems, need_wf32)) {
-                return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD row-partition scratch OOM");
+                return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD row-partition scratch OOM");
             }
         }
 
@@ -2410,7 +2415,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                     &rctx);
         if (has_mmap && atomic_load_explicit(&rctx.sigbus_hit, memory_order_relaxed)) {
             rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
         }
 
@@ -2429,14 +2434,14 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     size_t min_cap = 0, grad_elems = 0;
     if (__builtin_mul_overflow((size_t)cap_total, (size_t)2, &min_cap) || min_cap > (size_t)(1ULL << 30) ||
         __builtin_mul_overflow((size_t)cap_total, (size_t)D, &grad_elems)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD active nnz too large");
+        return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD active nnz too large");
     }
     while (ht_cap < min_cap) ht_cap <<= 1;
     size_t ht_mask = ht_cap - 1;
 
     RtTbeThreadArena *ta = &sc->thr[0];
     if (!rt_tbe_thread_arena_ensure(ta, ht_cap, (size_t)cap_total, grad_elems, need_wf32)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD scratch OOM");
+        return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD scratch OOM");
     }
     int64_t *ht_keys = ta->ht_keys;
     int64_t *ht_vals = ta->ht_vals;
@@ -2462,7 +2467,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     actx.out_n_active = 0;
     if (has_mmap) {
         if (!rt_tbe_bwd_seq_accum_guarded(&actx)) {
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
         }
     } else {
@@ -2497,7 +2502,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     if (has_mmap) {
         if (!rt_tbe_bwd_seq_update_guarded(&uctx)) {
             rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
         }
     } else {
@@ -2770,10 +2775,10 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
                                  uint64_t *out_q_h, uint64_t *out_p_h,
                                  char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda || (weights && weights->is_cuda)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE_QUANT_PACK not supported on CUDA backend");
+        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_QUANT_PACK not supported on CUDA backend");
     }
     if (!weights || weights->dtype != DT_F32 || rows < 0 || D <= 0 || !rt_tbe_quant_valid(bits)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_QUANT_PACK args");
+        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_QUANT_PACK args");
     }
     int64_t w_needed = 0, q_stride = rt_tbe_quant_stride(bits, D);
     int64_t q_numel = 0, p_numel = 0;
@@ -2781,25 +2786,25 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
         weights->numel < w_needed ||
         __builtin_mul_overflow(rows, q_stride, &q_numel) ||
         __builtin_mul_overflow(rows, rt_tbe_quant_params(bits), &p_numel)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
+        return TBE_ERR("ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
     }
 
     /* Affine integer formats reject non-finites; FP8 has its own policy. */
     const float *wp = (const float *)weights->host_ptr;
     if (weights->is_mmap && !rt_sigbus_init()) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_QUANT_PACK failed to install SIGBUS guard");
+        return TBE_ERR("ERR_IO", "TBE_QUANT_PACK failed to install SIGBUS guard");
     }
     if (bits != RT_TBE_FP8 && weights->is_mmap) {
         int fin = rt_tbe_quant_check_finite_guarded(wp, w_needed);
         if (fin < 0) {
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
         }
         if (fin == 0) {
-            return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
+            return TBE_ERR("ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
         }
     } else if (bits != RT_TBE_FP8 && !rt_tbe_quant_check_finite(wp, w_needed)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
+        return TBE_ERR("ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
     }
 
     int qslot = rt_alloc_slot_ex(st, DT_U8, q_numel, false, out_q_h, errbuf, errsz);
@@ -2832,7 +2837,7 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
         rt_free_slot_idx(st, qslot);
         *out_q_h = 0;
         *out_p_h = 0;
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+        return TBE_ERR("ERR_IO",
                          "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
     }
     return true;
@@ -3382,14 +3387,14 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
                                 int64_t B, int64_t T, int64_t D, int bits, int mode,
                                 uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda || (q_data && q_data->is_cuda) || (q_params && q_params->is_cuda)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE_QUANT_FWD not supported on CUDA backend");
+        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_QUANT_FWD not supported on CUDA backend");
     }
     if (!q_data || !q_params || q_data->dtype != DT_U8 || q_params->dtype != DT_F32 ||
         D <= 0 || !rt_tbe_quant_valid(bits) || (mode != 0 && mode != 1)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_QUANT_FWD args");
+        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_QUANT_FWD args");
     }
     if (bits == RT_TBE_FP8 && (q_data->numel % D != 0 || q_data->numel / D != q_params->numel))
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "FP8 TBE expects W[R,D] and scale[R]");
+        return TBE_ERR("ERR_RANGE", "FP8 TBE expects W[R,D] and scale[R]");
 
     int64_t total_rows = 0, active_nnz = 0;
     if (!rt_tbe_validate_csr(row_offs, indices, bag_offs, psw, B, T,
@@ -3405,7 +3410,7 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
         q_params->numel < p_needed ||
         __builtin_mul_overflow(B, T, &tb) ||
         __builtin_mul_overflow(tb, D, &out_numel)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_QUANT_FWD buffer size mismatch");
+        return TBE_ERR("ERR_RANGE", "TBE_QUANT_FWD buffer size mismatch");
     }
 
     bool need_zero = (out_numel == 0 || active_nnz == 0);
@@ -3435,7 +3440,7 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
     if (has_mmap && !rt_sigbus_init()) {
         rt_free_slot_idx(st, slot);
         if (out_h) *out_h = 0;
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_QUANT_FWD failed to install SIGBUS guard");
+        return TBE_ERR("ERR_IO", "TBE_QUANT_FWD failed to install SIGBUS guard");
     }
 
     int64_t work_elems = out_numel, nnz_d = 0;
@@ -3449,7 +3454,7 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
     if (has_mmap && atomic_load_explicit(&ctx.sigbus_hit, memory_order_relaxed)) {
         rt_free_slot_idx(st, slot);
         if (out_h) *out_h = 0;
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+        return TBE_ERR("ERR_IO",
                          "TBE_QUANT_FWD mmap I/O error (SIGBUS: backing file truncated or unreadable)");
     }
     return true;
@@ -3471,16 +3476,16 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
                                 int64_t numel, bool writable,
                                 uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+        return TBE_ERR("ERR_INVALID_ARG",
                          "TBE_MMAP_OPEN not supported on CUDA backend");
     }
     if (!path || path[0] == '\0' || !rt_tbe_is_mmap_dtype(dt) || numel <= 0) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+        return TBE_ERR("ERR_INVALID_ARG",
                          "invalid TBE_MMAP_OPEN args (require non-empty path, f32/bf16/f16/u8, numel > 0)");
     }
     for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
         if (*p < 0x20 || *p == 0x7f) {
-            return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+            return TBE_ERR("ERR_INVALID_ARG",
                              "TBE_MMAP_OPEN path contains control byte");
         }
     }
@@ -3488,45 +3493,45 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
     size_t nbytes = 0;
     if (es == 0 || __builtin_mul_overflow((size_t)numel, es, &nbytes) ||
         nbytes == 0 || nbytes > RT_MAX_SLOT_BYTES) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+        return TBE_ERR("ERR_INVALID_ARG",
                          "TBE_MMAP_OPEN byte size overflow or exceeds limit");
     }
 
     int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
     if (slot >= RT_MAX_SLOTS) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "slot table full");
+        return TBE_ERR("ERR_OOM", "slot table full");
     }
 
     RtPathRef ref;
     const char *pcode = NULL, *pmsg = NULL;
     if (!rt_pg_resolve(st, path, writable, &ref, &pcode, &pmsg)) {
-        return rt_op_err(errcode, errbuf, errsz, pcode, pmsg);
+        return TBE_ERR(pcode, pmsg);
     }
     bool unsafe_path = ref.unsafe;
     int flags = (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK | (unsafe_path ? 0 : O_NOFOLLOW);
     int fd = openat(ref.dirfd, ref.leaf, flags);
     rt_pg_release(&ref);
     if (fd < 0) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_MMAP_OPEN failed to open file");
+        return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN failed to open file");
     }
 
     struct stat sb;
     if (fstat(fd, &sb) != 0) {
         close(fd);
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_MMAP_OPEN fstat failed");
+        return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN fstat failed");
     }
     if (!S_ISREG(sb.st_mode)) {
         close(fd);
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+        return TBE_ERR("ERR_INVALID_ARG",
                          "TBE_MMAP_OPEN path is not a regular file");
     }
     if (writable && !unsafe_path && sb.st_uid != geteuid()) {
         close(fd);
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", RT_PG_MSG_REPLACE);
+        return TBE_ERR("ERR_INVALID_ARG", RT_PG_MSG_REPLACE);
     }
     if (sb.st_size < 0 || (uint64_t)sb.st_size < (uint64_t)nbytes) {
         close(fd);
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+        return TBE_ERR("ERR_INVALID_ARG",
                          "TBE_MMAP_OPEN file smaller than requested numel * dtype_size");
     }
     /* Ensure backing blocks are allocated for writable maps so sparse-hole
@@ -3535,7 +3540,7 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
         int fa = rt_posix_fallocate(fd, 0, (off_t)nbytes);
         if (fa != 0 && fa != EOPNOTSUPP && fa != EINVAL) {
             close(fd);
-            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+            return TBE_ERR("ERR_IO",
                              "TBE_MMAP_OPEN posix_fallocate failed (insufficient disk space or I/O error)");
         }
     }
@@ -3544,7 +3549,7 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
     void *ptr = mmap(NULL, nbytes, prot, MAP_SHARED, fd, 0);
     close(fd);
     if (ptr == MAP_FAILED) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_MMAP_OPEN mmap failed");
+        return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN mmap failed");
     }
     (void)madvise(ptr, nbytes, MADV_RANDOM);
 
@@ -3580,4 +3585,5 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
 #pragma GCC pop_options
 #endif
 
+#undef TBE_ERR
 #endif /* ALIEN_ML_RT_TBE_OPS_H */

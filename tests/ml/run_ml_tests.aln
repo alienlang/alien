@@ -2086,6 +2086,12 @@
         nil "xa-cli-main" "M37_CUDA_FUSED_QKV_ROPE_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m39_cuda_fused_ce_retrieval_test" "tests/ml/m39_cuda_fused_ce_retrieval_test.aln"
         nil "xa-cli-main" "M39_CUDA_FUSED_CE_RETRIEVAL_CPU_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m39_plan_optim_prof_test" "tests/ml/m39_plan_optim_prof_test.aln"
+        nil "xa-cli-main" "M39_PLAN_OPTIM_PROF_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m39_plan_sparse_multi_test" "tests/ml/m39_plan_sparse_multi_test.aln"
+        nil "main" "ALL GATES PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m39_plan_swish_ln_test" "tests/ml/m39_plan_swish_ln_test.aln"
+        nil "main" "ALL m39_plan_swish_ln_test CHECKS PASSED!" (list 'o1))
       (run-modes-entry repo-dir alien "m40_cuda_moe_gate_dispatch_test" "tests/ml/m40_cuda_moe_gate_dispatch_test.aln"
         nil "xa-cli-main" "M40_CUDA_MOE_GATE_DISPATCH_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m41_cuda_fused_flash_decode_test" "tests/ml/m41_cuda_fused_flash_decode_test.aln"

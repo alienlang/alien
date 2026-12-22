@@ -372,16 +372,14 @@ static bool dlp_cg_copy_outputs_to_ptrs(RtState *st, RtCompiledPlan *pl,
 static int32_t dlp_cg_replay(RtState *st, RtCompiledPlan *pl, CUstream caller_stream,
                              RtSlot *const *in_ptrs, int32_t n_out, const RtDlPtrArg *outputs,
                              const size_t *out_nbytes, bool async, bool *fallback_eager) {
-    *fallback_eager = false;
-    char errbuf[256] = {0};
-    if (!dlp_cg_check_outputs(pl, n_out, outputs, out_nbytes, errbuf, sizeof(errbuf))) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", errbuf);
-    }
-    if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, caller_stream)) {
-        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before replay failed");
-    }
+    *fallback_eager = false; char errcode[64] = {0}, errbuf[256] = {0};
+    if (!dlp_cg_check_outputs(pl, n_out, outputs, out_nbytes, errbuf, sizeof(errbuf))) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", errbuf);
+    if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, caller_stream)) return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before replay failed");
     CUstream saved = st->cu.stream;
     st->cu.stream = caller_stream;
+    int o_rc = rt_plan_optim_rounds_step(st, pl, false, errcode, errbuf, sizeof(errbuf));
+    if (o_rc == 0) { st->cu.stream = saved; return ffi_fail(RT_FFI_E_INVAL, "%s %s", errcode[0] ? errcode : "ERR_INVALID_ARG", errbuf); }
+    if (o_rc < 0) { st->cu.stream = saved; *fallback_eager = true; return RT_FFI_OK; }
     bool launched = false;
     /* CR11-W5: patched inputs / outputs are bound to the caller's buffers instead of staged. */
     if (!rt_plan_cg_stage_io(st, pl, in_ptrs,
@@ -389,6 +387,7 @@ static int32_t dlp_cg_replay(RtState *st, RtCompiledPlan *pl, CUstream caller_st
         goto replay_fail;
     launched = true;
     if (st->cu.cuGraphLaunch(pl->cg_exec, caller_stream) != CUDA_SUCCESS) goto replay_fail;
+    (void)rt_plan_optim_rounds_step(st, pl, true, errcode, errbuf, sizeof(errbuf));
     if (!dlp_cg_copy_outputs_to_ptrs(st, pl, n_out, outputs, out_nbytes, errbuf, sizeof(errbuf))) goto replay_fail;
     st->cu.stream = saved;
     if (async) {
@@ -476,11 +475,11 @@ static bool dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg
         RtSlot *os = rt_lookup_handle(st, reg_h[ri]);
         if (os) {
             pl->cg_out_bufs[j].dev_ptr = os->dev_ptr;
-            pl->cg_out_bufs[j].alloc_bytes = os->alloc_bytes;
+            pl->cg_out_bufs[j].alloc_bytes = os->is_external ? 0 : os->alloc_bytes;
             pl->cg_out_nbytes[j] = os->nbytes;
             pl->cg_out_numel[j] = os->numel;
             pl->cg_out_dtype[j] = os->dtype;
-            os->dev_ptr = 0; os->alloc_bytes = 0; os->nbytes = 0;
+            if (!os->is_external) { os->dev_ptr = 0; os->alloc_bytes = 0; os->nbytes = 0; }
             rt_free_slot_idx(st, rt_handle_slot(reg_h[ri]));
             detached_for_reg[ri] = j;
             reg_h[ri] = 0;
@@ -588,11 +587,11 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         return RT_FFI_OK;
     }
 
-    if (!rt_plan_cg_destroy(st, pl) || st->poisoned) {
-        (void)dlp_switch_stream(st, saved_stream);
-        pl->cg_disabled = true;
-        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED destroy prior graph before capture failed");
-    }
+    if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, cap_stream)) { (void)dlp_switch_stream(st, saved_stream); return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before capture failed"); }
+    { int o_rc = rt_plan_optim_rounds_step(st, pl, false, ec, eb, sizeof(eb));
+      if (o_rc == 0) { (void)dlp_switch_stream(st, saved_stream); return ffi_fail(RT_FFI_E_INVAL, "%s %s", ec[0] ? ec : "ERR_INVALID_ARG", eb); }
+      if (o_rc < 0) { (void)dlp_switch_stream(st, saved_stream); *fallback_eager = true; return RT_FFI_OK; } }
+    if (!rt_plan_cg_destroy(st, pl) || st->poisoned) { (void)dlp_switch_stream(st, saved_stream); pl->cg_disabled = true; return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED destroy prior graph before capture failed"); }
     dlp_prearm_static_inputs(ds, pl, n_in, inputs, in_slots, n_out, outputs, out_nbytes);
     bool prep_ok = rt_streams_drain_all(st, false);
     for (int i = 0; i < n_in && prep_ok; ++i) prep_ok = rt_plan_cg_prepare_input(st, pl, i, in_ptrs[i]);
@@ -750,17 +749,18 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         (void)dlp_switch_stream(st, saved_stream);
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", eb);
     }
-    bool run_ok = rt_plan_cgp_bind(st, pl, in_ptrs, dlp_cg_patch_dsts(st, pl, n_in, in_ptrs, n_out, outputs, out_nbytes)) &&
-                  st->cu.cuGraphLaunch(pl->cg_exec, cap_stream) == CUDA_SUCCESS &&
-                  dlp_cg_copy_outputs_to_ptrs(st, pl, n_out, outputs, out_nbytes, eb, sizeof(eb)) &&
-                  rt_cuda_sync(st) == CUDA_SUCCESS;
+    bool launched = rt_plan_cgp_bind(st, pl, in_ptrs, dlp_cg_patch_dsts(st, pl, n_in, in_ptrs, n_out, outputs, out_nbytes)) &&
+                    st->cu.cuGraphLaunch(pl->cg_exec, cap_stream) == CUDA_SUCCESS;
+    if (launched) (void)rt_plan_optim_rounds_step(st, pl, true, ec, eb, sizeof(eb));
+    bool run_ok = launched && dlp_cg_copy_outputs_to_ptrs(st, pl, n_out, outputs, out_nbytes, eb, sizeof(eb)) && rt_cuda_sync(st) == CUDA_SUCCESS;
     if (run_ok) rt_plan_cgp_release(st, pl); /* CR11-W5 */
     (void)dlp_switch_stream(st, saved_stream);
     if (!run_ok) {
+        if (launched && pl->cg_mutates_ext) st->poisoned = true;
         (void)rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;
         return ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_CUDA,
-                        "ERR_CUDA first CUDA Graph launch after capture failed");
+                        st->poisoned ? "ERR_SESSION_POISONED mutating graph failed after launch" : "ERR_CUDA first CUDA Graph launch after capture failed");
     }
     return RT_FFI_OK;
 }
@@ -834,11 +834,11 @@ static bool dlp_walk_plan_ref_handles(const RtCompiledPlan *pl, RtDlpRefHandleVi
         for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
             if (op->refs[r].kind == REF_HANDLE && !visit(op->refs[r].handle, ctx)) return false;
         }
-        if (op->kind == POP_ADAMW_MULTI && op->adamw_multi) {
+        if (rt_plan_is_multi_op(op->kind) && op->adamw_multi) {
             const struct RtPlanAdamwMulti *am = op->adamw_multi;
             if (am->state_ref.kind == REF_HANDLE && !visit(am->state_ref.handle, ctx)) return false;
             if (am->refs) {
-                for (int t = 0; t < am->k * 4; ++t) {
+                for (int t = 0; t < am->nrefs; ++t) {
                     if (am->refs[t].kind == REF_HANDLE && !visit(am->refs[t].handle, ctx)) return false;
                 }
             }
@@ -868,7 +868,7 @@ typedef struct {
 static bool dlp_ref_probe_visit(uint64_t handle, void *vctx) {
     RtDlpRefProbeCtx *ctx = (RtDlpRefProbeCtx *)vctx;
     if (handle == 0u) return true;
-    RtSlot *hs = rt_lookup_handle(ctx->st, handle);
+    RtSlot *hs = rt_lookup_any(ctx->st, handle);
     if (!hs || !hs->is_cuda || hs->nbytes == 0u || hs->dev_ptr == 0u) return true;
     if (hs->dlp_ref_seen == ctx->seen_gen) return true;
     hs->dlp_ref_seen = ctx->seen_gen;
@@ -929,7 +929,7 @@ typedef struct {
 static bool dlp_ref_collect_visit(uint64_t handle, void *vctx) {
     RtDlpRefCollectCtx *ctx = (RtDlpRefCollectCtx *)vctx;
     if (handle == 0u) return true;
-    RtSlot *hs = rt_lookup_handle(ctx->st, handle);
+    RtSlot *hs = rt_lookup_any(ctx->st, handle);
     if (!hs || !hs->is_cuda || hs->nbytes == 0u || hs->dev_ptr == 0u) return true;
     if (hs->dlp_ref_seen == ctx->seen_gen) return true;
     hs->dlp_ref_seen = ctx->seen_gen;
@@ -1019,6 +1019,7 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
         st->dlpack_eager_stream = caller_stream;
         st->dlpack_eager_active = true;
     }
+    bool mutated_ext = false;
     for (int i = 0; i < pl->n_ops; ++i) {
         uint64_t oh = 0;
         ec[0] = '\0'; eb[0] = '\0';
@@ -1029,12 +1030,14 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
             st->dlpack_out_target_dtype = (RtDtype)outputs[oj].dtype;
             st->dlpack_out_target_armed = true;
         }
-        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, in_ptrs, &oh, NULL, NULL, ec, eb, sizeof(eb));
+        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, in_ptrs, &oh, &mutated_ext, NULL, ec, eb, sizeof(eb));
         st->dlpack_out_target_armed = false;
         reg_h[i] = (ok || rt_lookup_handle(st, oh)) ? oh : 0;
         if (!ok || !oh || st->poisoned) {
+            if (mutated_ext) st->poisoned = true;
             rc = ffi_fail(st->poisoned ? RT_FFI_E_POISONED : ffi_gpu_code_status(ec[0] ? ec : "ERR_INTERNAL"),
-                          "%s op %d: %s", ec[0] ? ec : "ERR_INTERNAL", i, eb[0] ? eb : "plan op failed");
+                          "%s op %d: %s", st->poisoned ? "ERR_SESSION_POISONED" : (ec[0] ? ec : "ERR_INTERNAL"),
+                          i, eb[0] ? eb : "plan op failed");
             break;
         }
         /* Safe on both CPU and single-stream in-order CUDA: expired intermediates recycle via cu_pool. */
@@ -1063,6 +1066,10 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
                 if (dst != os->host_ptr) memmove(dst, os->host_ptr, out_nbytes[j]);
             }
         }
+    }
+    if (rc != RT_FFI_OK && mutated_ext) {
+        st->poisoned = true;
+        rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED eager plan failed after mutating external state");
     }
     dlp_free_reg_handles(st, reg_h, pl->n_ops);
     if (st->is_cuda) {

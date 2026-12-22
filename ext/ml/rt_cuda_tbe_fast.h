@@ -1396,7 +1396,7 @@ typedef struct RtTbeFastBwdArgs {
 /* Stream-ordered launch chain: owner, keys, passes x (hist, scan, scatter), heads, update, long runs. */
 static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const RtTbeFastLayout *lo,
                                    const RtTbeFastBwdArgs *a, CUdeviceptr base, CUdeviceptr p_cnt,
-                                   char *errcode, char *errbuf, size_t errsz) {
+                                   bool *mutated, char *errcode, char *errbuf, size_t errsz) {
     int64_t B = a->B, T = a->T, L = a->idx->numel, R = a->R;
     uint32_t L32 = (uint32_t)L, R32 = (uint32_t)R, D32 = (uint32_t)a->D, ipt = lo->ipt, ntiles = lo->ntiles,
              nhist = 256u * lo->ntiles;
@@ -1444,6 +1444,7 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
     CUfunction fl = hi >= 0 ? (a->D <= 128 ? fn->long4h[hi] : fn->long8h[hi]) : a->D <= 128 ? fn->long4 : fn->long8;
     if (!rt_pr_launch(st, fu, (unsigned int)ctas, 1u, 1u, 128u, 1u, 0u, pu, "TBE_BWD fast update", errcode, errbuf, errsz))
         return false;
+    if (mutated) *mutated = true;
     /* Deferred runs of >= RT_TBF_LONG_MIN positions: a CTA per run stages S dout rows at a time (S * D <= 4096). */
     uint32_t S = (uint32_t)(4096 / a->D);
     if (S > 64u) S = 64u;
@@ -1458,7 +1459,7 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
  * plan-owned ps (stable addresses for capture) or a temporary slot; cnt_h receives the active-row count.
  * Returns 1 when handled, 0 when the scalar kernels must run, -1 on error. */
 static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch *ps, uint64_t *cnt_h,
-                           char *errcode, char *errbuf, size_t errsz) {
+                           bool *mutated, char *errcode, char *errbuf, size_t errsz) {
     int64_t L = a->idx->numel, tb = 0;
     /* B==0 or T==0 is allowed here (unlike fwd, where out_n==0 returns early) and handled below as an empty no-op. */
     bool tb_ok = a->B >= 0 && a->T >= 0 && !__builtin_mul_overflow(a->B, a->T, &tb);
@@ -1505,7 +1506,7 @@ static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch
     if (ok && cnt_slot >= 0) ok = rt_pr_memset32(st, p_cnt, 0u, 2u, errcode, errbuf, errsz);
     /* The plan's pre-capture warm-up only reserves buffers: the first graph launch applies the update. */
     if (ok && !st->plan_warmup_dry && !empty)
-        ok = rt_tbe_fast_bwd_launch(st, &fn, &lo, a, base, p_cnt, errcode, errbuf, errsz);
+        ok = rt_tbe_fast_bwd_launch(st, &fn, &lo, a, base, p_cnt, mutated, errcode, errbuf, errsz);
     if (tmp_slot >= 0) {
         /* A later synchronous upload could reuse the pooled scratch: drain the stream first
          * (inside a caller's capture the pool is pinned to the graph instead). */
