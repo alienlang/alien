@@ -56,14 +56,15 @@
           obj
           (progn (print-err (cat "[FAIL] compile duplex_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
-;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
-(def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str)) -> (? str) (!io !fs-ro !exec)
+;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir` plus `extra` flags.
+(def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str) (extra (list str))) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
       nil
       (let* ((obj (sh/path-join tmp out-name))
-             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
-                                   "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)
+             (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                           "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)
+                                     extra)
                              "")))
         (if (fx= (at r 0) 0)
           obj
@@ -93,7 +94,7 @@
                        (sh/path-join root "tests/audio_rt/duplex_shim_test.c")
                        ksrc))
            (cmd (append (list clang "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
-                              "-Wno-unused-function" "-D_GNU_SOURCE" (cat "-I" inc))
+                              "-Wno-unused-function" "-D_GNU_SOURCE" (cat "-I" inc) (cat "-I" tmp))
                         (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
            (cr (sh/exec-cmd cmd "")))
       (if (not (fx= (at cr 0) 0))
@@ -234,7 +235,7 @@
              (_ (write-file ksrc (match (c11/emit-c11 (kw5/w9-aec 16000 t))
                                    ((res/Ok s) s) ((res/Err m) (error m)))))
              (so (sh/path-join tmp "libadsp_rt_interpose.so"))
-             (ip-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o"))
+             (ip-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o" nil))
              (ri (if (null ip-obj)
                    (list 1 "" "adsp_interpose_s.o failed")
                    (sh/exec-cmd (list clang "-std=c11" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-shared" "-fPIC"
@@ -243,9 +244,10 @@
                                       ip-obj "-ldl" "-pthread" "-o" so) "")))
              (preload (if (fx= (at ri 0) 0) so ""))
              (drv-obj (compile-driver-obj root tmp))
-             (leaf-obj (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
-             (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
-             (cb-obj (compile-alien-s-obj root tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"))
+             (leaf-obj (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
+             (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o" nil))
+             (cb-obj (compile-alien-s-obj root tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"
+                                     (list "--allow-fp-simd" "--emit-header" (sh/path-join tmp "audio_test_cb_s.h"))))
              (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
                    (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj "rt_interpose"
                                   (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))

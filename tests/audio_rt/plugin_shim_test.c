@@ -1,5 +1,5 @@
 /* tests/audio_rt/plugin_shim_test.c -- irreducible C-ABI caller stub for the Pure-Alien Phase 3 Track A3 harness
- * tests/audio_rt/plugin_shim_driver.aln: dlopen + indirect CLAP entry/factory/plugin/extension vtable calls,
+ * tests/audio_rt/plugin_shim_driver.aln: layout pins for its direct dlopen + `call-c-fn` CLAP vtable calls,
  * RT-path event-list thunks, kernel vtables (incl. fault-injecting ring_push_n), private layout offsets, and the
  * pthread paused load-before-enter race. Events, buffers, streams, descriptors, and COM mocks live in Alien. */
 #define _POSIX_C_SOURCE 200809L
@@ -8,7 +8,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
-#include <stdlib.h>
 
 #include "adsp_abi.h"
 #include "native/adsp_gate.h"
@@ -31,56 +30,22 @@ _Static_assert(sizeof(void *) == 8 && sizeof(clap_event_note_t) == 40 && sizeof(
                    sizeof(struct adsp_au_render_event) == 40 && offsetof(struct adsp_au_render_event, param_value) == 32 &&
                    offsetof(struct adsp_au_render_event, midi_data) == 36,
                "plugin_shim_driver.aln foreign-memory layout mismatch");
-
-struct ps_clap_so { void *dl; const clap_plugin_entry_t *entry; const clap_plugin_factory_t *fac; clap_host_t host; };
-
-void *ps_clap_open(const char *so_path, uint32_t *out_count) {
-  struct ps_clap_so *h = (struct ps_clap_so *)calloc(1, sizeof(*h));
-  if (!h || !(h->dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL))) { free(h); return NULL; }
-  h->entry = (const clap_plugin_entry_t *)dlsym(h->dl, "clap_entry");
-  if (!h->entry || !clap_version_is_compatible(h->entry->clap_version) || !h->entry->init(so_path)) { dlclose(h->dl); free(h); return NULL; }
-  if (!(h->fac = (const clap_plugin_factory_t *)h->entry->get_factory(CLAP_PLUGIN_FACTORY_ID))) {
-    h->entry->deinit(); dlclose(h->dl); free(h); return NULL;
-  }
-  h->host.clap_version = (clap_version_t){1u, 2u, 0u}; h->host.name = "adsp-test-host";
-  *out_count = h->fac->get_plugin_count(h->fac);
-  return h;
-}
-void ps_clap_close(void *vh) {
-  struct ps_clap_so *h = (struct ps_clap_so *)vh;
-  if (h) { h->entry->deinit(); dlclose(h->dl); free(h); }
-}
-const char *ps_clap_desc_id(void *vh, uint32_t idx) {
-  struct ps_clap_so *h = (struct ps_clap_so *)vh;
-  const clap_plugin_descriptor_t *d = h->fac->get_plugin_descriptor(h->fac, idx);
-  return d ? d->id : "";
-}
-const clap_plugin_t *ps_clap_create(void *vh, const char *id) {
-  struct ps_clap_so *h = (struct ps_clap_so *)vh;
-  return h->fac->create_plugin(h->fac, &h->host, id);
-}
-
-int32_t ps_clap_init(const clap_plugin_t *p) { return p->init(p) ? 1 : 0; }
-int32_t ps_clap_activate(const clap_plugin_t *p, double sr, uint32_t mn, uint32_t mx) { return p->activate(p, sr, mn, mx) ? 1 : 0; }
-void ps_clap_deactivate(const clap_plugin_t *p) { p->deactivate(p); }
-void ps_clap_reset(const clap_plugin_t *p) { p->reset(p); }
-void ps_clap_destroy(const clap_plugin_t *p) { p->destroy(p); }
-int32_t ps_clap_process(const clap_plugin_t *p, const clap_process_t *pr) { return (int32_t)p->process(p, pr); }
-
-static const clap_plugin_params_t *ps_pm(const clap_plugin_t *p) { return (const clap_plugin_params_t *)p->get_extension(p, CLAP_EXT_PARAMS); }
-uint32_t ps_clap_param_count(const clap_plugin_t *p) { return ps_pm(p) ? ps_pm(p)->count(p) : 0u; }
-int64_t ps_clap_param_id(const clap_plugin_t *p, uint32_t slot) {
-  clap_param_info_t pi;
-  return (ps_pm(p) && ps_pm(p)->get_info(p, slot, &pi)) ? (int64_t)pi.id : -1;
-}
-int32_t ps_clap_param_get(const clap_plugin_t *p, uint32_t pid, double *v) { return (ps_pm(p) && ps_pm(p)->get_value(p, pid, v)) ? 1 : 0; }
-int32_t ps_clap_param_t2v(const clap_plugin_t *p, uint32_t pid, const char *t, double *v) { return (ps_pm(p) && ps_pm(p)->text_to_value(p, pid, t, v)) ? 1 : 0; }
-void ps_clap_flush(const clap_plugin_t *p, const clap_input_events_t *in) { if (ps_pm(p)) ps_pm(p)->flush(p, in, NULL); }
-int32_t ps_clap_state_io(const clap_plugin_t *p, const void *stream, int32_t is_load) {
-  const clap_plugin_state_t *st = (const clap_plugin_state_t *)p->get_extension(p, CLAP_EXT_STATE);
-  if (!st) return -1;
-  return (is_load ? st->load(p, (const clap_istream_t *)stream) : st->save(p, (const clap_ostream_t *)stream)) ? 1 : 0;
-}
+#define OF(T, f, v) (offsetof(T, f) == (v))
+/* CLAP entry/factory/host/plugin/params/state vtable slots and param-info size called via `call-c-fn`. */
+_Static_assert(sizeof(clap_version_t) == 12 && OF(clap_version_t, minor, 4) &&
+                   sizeof(clap_plugin_entry_t) == 40 && OF(clap_plugin_entry_t, init, 16) && OF(clap_plugin_entry_t, deinit, 24) &&
+                   OF(clap_plugin_entry_t, get_factory, 32) && sizeof(clap_plugin_factory_t) == 24 &&
+                   OF(clap_plugin_factory_t, get_plugin_count, 0) && OF(clap_plugin_factory_t, get_plugin_descriptor, 8) &&
+                   OF(clap_plugin_factory_t, create_plugin, 16) && sizeof(clap_host_t) == 88 && OF(clap_host_t, name, 24) &&
+                   sizeof(clap_plugin_t) == 96 && OF(clap_plugin_t, init, 16) && OF(clap_plugin_t, destroy, 24) &&
+                   OF(clap_plugin_t, activate, 32) && OF(clap_plugin_t, deactivate, 40) && OF(clap_plugin_t, reset, 64) &&
+                   OF(clap_plugin_t, process, 72) && OF(clap_plugin_t, get_extension, 80) && sizeof(clap_process_status) == 4 &&
+                   sizeof(clap_plugin_params_t) == 48 && OF(clap_plugin_params_t, count, 0) && OF(clap_plugin_params_t, get_info, 8) &&
+                   OF(clap_plugin_params_t, get_value, 16) && OF(clap_plugin_params_t, text_to_value, 32) &&
+                   OF(clap_plugin_params_t, flush, 40) && sizeof(clap_param_info_t) == 1320 && OF(clap_param_info_t, id, 0) &&
+                   sizeof(clap_id) == 4 && sizeof(clap_plugin_state_t) == 16 && OF(clap_plugin_state_t, save, 0) &&
+                   OF(clap_plugin_state_t, load, 8),
+               "plugin_shim_driver.aln CLAP vtable layout mismatch");
 
 /* RT-path input-event list over an Alien-built `{items, count}` context (no Alien callback inside process()). */
 struct ps_ev_list { const clap_event_header_t *const *items; uint32_t count; };
@@ -120,7 +85,7 @@ int32_t ps_auv3_locked(struct adsp_auv3_adapter *ad, int32_t mode, int64_t ts, u
   return rc;
 }
 
-/* Private AUv3 / WASAPI struct sizes and field offsets read by the Alien harness. */
+/* Private AUv3 / WASAPI struct sizes and field offsets read by the Alien harness + dlopen mode. */
 uint64_t ps_off(int32_t k) {
   static const uint64_t t[] = {
     sizeof(struct adsp_auv3_adapter), offsetof(struct adsp_auv3_adapter, active_ctx), offsetof(struct adsp_auv3_active_ctx, voices),
@@ -129,7 +94,7 @@ uint64_t ps_off(int32_t k) {
     offsetof(struct adsp_wasapi_shim, stats) + offsetof(struct adsp_shim_stats, gap_frames_marked),
     offsetof(struct adsp_wasapi_shim, stats) + offsetof(struct adsp_shim_stats, frames_rendered),
     offsetof(struct adsp_wasapi_active_ctx, last_clean_frames), offsetof(struct adsp_wasapi_active_ctx, last_discontinuity_frames),
-    offsetof(struct adsp_wasapi_active_ctx, channels_in), offsetof(struct adsp_wasapi_active_ctx, in_chunk_buf)
+    offsetof(struct adsp_wasapi_active_ctx, channels_in), offsetof(struct adsp_wasapi_active_ctx, in_chunk_buf), RTLD_NOW | RTLD_LOCAL
   };
   return (k >= 0 && (size_t)k < sizeof(t) / sizeof(t[0])) ? t[k] : 0u;
 }

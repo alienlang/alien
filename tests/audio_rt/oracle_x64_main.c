@@ -1,5 +1,6 @@
-/* tests/audio_rt/oracle_x64_main.c -- Minimal C-ABI vtable & hostile-MXCSR trampoline for
+/* tests/audio_rt/oracle_x64_main.c -- Minimal C-ABI vtable table & hostile-MXCSR trampoline for
  * tests/audio_rt/oracle_x64_driver.aln (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.6, 5.7, 7.2). */
+#include <stddef.h>
 #include <stdint.h>
 #include "adsp_abi.h"
 #include "adsp_oracle_x64.h"
@@ -67,23 +68,20 @@ static int g_vg = 0;
   return _rc; \
 } while (0)
 
+#define OF(f, v) (offsetof(struct ox_vt, f) == (v))
+/* `struct ox_vt` slots read by oracle_x64_driver.aln (`call-c-fn` for meta getters and every non-hostile call). */
+_Static_assert(sizeof(void *) == 8 && sizeof(struct ox_vt) == 144 && OF(abi_v, 0) && OF(hash, 8) && OF(s_bytes, 16) &&
+                   OF(s_align, 24) && OF(max_f, 32) && OF(ch_in, 40) && OF(ch_out, 48) && OF(lat, 56) && OF(rcap, 64) &&
+                   OF(init, 72) && OF(pset, 80) && OF(tset, 88) && OF(bset, 96) && OF(pf, 104) && OF(pos, 112) &&
+                   OF(push, 120) && OF(proc, 128) && OF(proci, 136),
+               "oracle_x64_driver.aln struct ox_vt layout mismatch");
+
 void ox_set_vg(int32_t v) { g_vg = (v != 0); }
 int32_t ox_has_fma(void) { return adsp_x64_has_usable_fma(); }
 uint64_t ox_off(int32_t i) { return (i < 29) ? g_offs[i] : g_offs2[i - 29]; }
-uint64_t ox_meta(int32_t k, int32_t w) {
-  const struct ox_vt *v = &g_vt[k];
-  switch (w) {
-    case 0: return v->abi_v(); case 1: return v->hash(); case 2: return v->s_bytes();
-    case 3: return v->s_align(); case 4: return v->max_f(); case 5: return v->ch_in();
-    case 6: return v->ch_out(); case 7: return v->lat(); default: return v->rcap();
-  }
-}
+const void *ox_vt_ptr(int32_t k) { return &g_vt[k]; }
 int32_t ox_init(int32_t k, void *s, uint32_t r, int32_t h) { H_WRAP(h, g_vt[k].init(s, r)); }
 int32_t ox_pset(int32_t k, void *s, uint32_t i, double v, int32_t h) { H_WRAP(h, g_vt[k].pset(s, i, v)); }
-int32_t ox_tset(int32_t k, void *s, uint32_t i, const float *d, uint32_t n) { return g_vt[k].tset(s, i, d, n); }
 int32_t ox_bset(int32_t k, void *s, uint32_t i, const double *c, uint32_t n, int32_t h) { H_WRAP(h, g_vt[k].bset(s, i, c, n)); }
-int32_t ox_pf(int32_t k, const void *s) { return g_vt[k].pf(s); }
-int32_t ox_pos(int32_t k, const void *s, uint32_t *p) { return g_vt[k].pos(s, p); }
 int32_t ox_push(int32_t k, void *s, const struct adsp_event *e, uint32_t n, int32_t h) { H_WRAP(h, g_vt[k].push(s, e, n)); }
 int32_t ox_proc(int32_t k, void *s, const float *const *i, float *const *o, uint32_t n, int32_t h) { H_WRAP(h, g_vt[k].proc(s, i, o, n)); }
-int32_t ox_proci(int32_t k, void *s, const float *i, float *o, uint32_t n) { return g_vt[k].proci(s, i, o, n); }

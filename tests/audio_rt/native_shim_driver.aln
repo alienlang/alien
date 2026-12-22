@@ -61,16 +61,16 @@
 (extern-c c-sr-act-lat "ns_sr_act_lat" ((r c-ptr)) -> u32)
 (extern-c c-sr-act-idx-raw "ns_sr_act_idx" ((r c-ptr)) -> u32)
 (extern-c c-sr-state-raw "ns_sr_state" ((r c-ptr)) -> u32)
-(extern-c c-sr-tele "ns_sr_tele" ((r c-ptr) (o4 c-ptr)) -> void)
-(extern-c c-read-stats "ns_read_stats" ((s c-ptr) (o4 c-ptr)) -> void)
-(extern-c c-dup-ca-info "ns_dup_ca_info" ((c c-ptr) (ds c-ptr) (o3 c-ptr)) -> void)
-(extern-c b-dup-acct-disc "ns_dup_acct_disc" ((a c-ptr)) -> u64)
+(extern-c c-ptry "adsp_producer_try_enter" ((pg c-ptr)) -> i32)
+(extern-c c-pleave "adsp_producer_leave" ((pg c-ptr)) -> void)
+(extern-c c-aa-dup-init "adsp_aa_duplex_ctx_init"
+          ((c c-ptr) (vt c-ptr) (sl c-ptr) (sr u32) (hm u32) (cc u32) (fc u32) (spk u32) (snd u32) (ins c-ptr) (ops c-ptr)
+           (icap u32) (lw u32) (hw u32) (cf c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (ac c-ptr)) -> i32)
 
 (extern-c b-is-san "ns_is_sanitized" () -> i32)
 (extern-c b-ctrl-ptr "ns_ctrl_ptr" () -> c-ptr)
 (extern-c b-vt "ns_vt" ((k i32)) -> c-ptr)
 (extern-c b-gate-op "ns_gate_op" ((g c-ptr) (op i32)) -> i32)
-(extern-c b-prod-try "ns_prod_try" ((pg c-ptr)) -> i32)
 (extern-c b-pause-start "ns_pause_start" ((is-aa i32) (ctx c-ptr) (b0 c-ptr) (b1 c-ptr) (nf i32)) -> c-ptr)
 (extern-c b-pause-rel "ns_pause_release" ((h c-ptr)) -> void)
 (extern-c b-cam-new "ns_ca_mgr_new" ((hm u32) (tmo u64) (race i32)) -> c-ptr)
@@ -83,16 +83,13 @@
 (extern-c b-aam-new "ns_aa_mgr_new" ((m i32) (er u32) (gt u64) (st u64)) -> c-ptr)
 (extern-c b-aam-start "ns_aa_mgr_start" ((e c-ptr) (sr u32) (sel i32)) -> i32)
 (extern-c b-aam-poll "ns_aa_mgr_poll" ((e c-ptr) (sr u32) (sel i32)) -> i32)
-(extern-c b-dca-pull-fn "ns_dca_pull_fn" () -> c-ptr)
-(extern-c b-dup-aa-init "ns_dup_aa_init"
-          ((c c-ptr) (sl c-ptr) (sr u32) (mi c-ptr) (lw u32) (hw u32)
-           (cf c-ptr) (ff c-ptr) (sf c-ptr) (ac c-ptr) (og i32)) -> i32)
+(extern-c b-fn "ns_fn" ((k i32)) -> c-ptr)
 (extern-c b-sr-st-start "ns_swap_stress_start" ((r c-ptr)) -> c-ptr)
 (extern-c b-sr-st-stop "ns_swap_stress_stop" ((h c-ptr)) -> i32)
 
 ;; Initialize CoreAudio duplex context directly from Pure Alien.
 (def- b-dup-ca-init ((c int) (sl int) (sr i64) (ff int) (sf int) (ds int) (og i64)) -> i64 !ffi
-  (let ((rc (c-ca-dup-init c (b-vt 7) sl sr 64 1 1 1 1 (b-dca-pull-fn) (ffi-null-ptr) ff sf (ffi-null-ptr) ds)))
+  (let ((rc (c-ca-dup-init c (b-vt 7) sl sr 64 1 1 1 1 (b-fn 0) (ffi-null-ptr) ff sf (ffi-null-ptr) ds)))
     (if (and (fx= rc 0) (not (fx= og 0))) (b-gate-op c 1) nil)
     rc))
 
@@ -242,9 +239,12 @@
 (def- b-aa-u32 ((c int) (fld i64)) -> i64 !ffi
   (if (= c 0) 0 (ffi-read-u32 c (cond ((fx= fld 0) 232) ((fx= fld 1) 192) (t 196)))))
 
-;; Read 4 fields of `adsp_shim_stats` atomically (unready, ts_disc, chunk_err, restarts).
+;; Read 4 u64 `adsp_shim_stats` counters (unready@8, ts_disc@56, chunk_err@48, restarts@80) into o4[0..3].
 (def- b-read-stats ((s int) (o4 int)) -> i64 !ffi
-  (c-read-stats s o4)
+  (ffi-write-u64 o4 0 (ffi-read-u64 s 8))
+  (ffi-write-u64 o4 8 (ffi-read-u64 s 56))
+  (ffi-write-u64 o4 16 (ffi-read-u64 s 48))
+  (ffi-write-u64 o4 24 (ffi-read-u64 s 80))
   0)
 
 ;; Invoke `adsp_ca_render_callback` packing buffers, buffer lists, and optional timestamp in Pure Alien.
@@ -282,10 +282,35 @@
           (c-free b)
           rc)))))
 
-;; Read CoreAudio duplex baseline/valid/ts_disc fields atomically into o3[0..2].
+;; Read CoreAudio duplex ts_baseline_valid@292, last_frame0_valid@296 (u32) and dstats ts_disc@24 into o3[0..2].
 (def- b-dup-ca-info ((c int) (ds int) (o3 int)) -> i64 !ffi
-  (c-dup-ca-info c ds o3)
+  (ffi-write-u64 o3 0 (ffi-read-u32 c 292))
+  (ffi-write-u64 o3 8 (ffi-read-u32 c 296))
+  (ffi-write-u64 o3 16 (ffi-read-u64 ds 24))
   0)
+
+;; `adsp_aa_duplex_account.discarded_resync_frames` (u64 @56).
+(def- b-dup-acct-disc ((a int)) -> int !ffi (ffi-read-u64 a 56))
+
+;; One producer enter/leave probe (`adsp_producer_try_enter`, then `adsp_producer_leave` on success).
+(def- b-prod-try ((pg int)) -> i64 !ffi
+  (let ((ok (c-ptry pg)))
+    (if (not (fx= ok 0)) (c-pleave pg) nil)
+    ok))
+
+;; Direct 19-arg `adsp_aa_duplex_ctx_init` over vtable 7 with mock input ops `{mi, read, xrun, NULL}` (copied by
+;; init), opening the gate on success when `og` != 0.
+(def- b-dup-aa-init ((c int) (sl int) (sr i64) (mi int) (lw i64) (hw i64) (cf int) (ff int) (sf int) (ac int) (og i64))
+  -> i64 !ffi
+  (let ((ops (c-calloc 1 32)))
+    (if (= ops 0)
+      -1
+      (progn
+        (ffi-write-ptr ops 0 mi) (ffi-write-ptr ops 8 (b-fn 1)) (ffi-write-ptr ops 16 (b-fn 2))
+        (let ((rc (c-aa-dup-init c (b-vt 7) sl sr 64 1 1 1 1 (ffi-null-ptr) ops 128 lw hw cf ff sf (ffi-null-ptr) ac)))
+          (c-free ops)
+          (if (and (fx= rc 0) (not (fx= og 0))) (b-gate-op c 1) 0)
+          rc)))))
 
 ;; Read `dup_spy_slab.last_val0` at offset 0.
 (def- b-dup-val0 ((s int)) -> f64 !ffi
@@ -338,9 +363,13 @@
         (ffi-write-i32 ev 0 1) (ffi-write-f64 ev 16 v)
         (let ((rc (c-sr-push-evs r ev 1))) (c-free ev) rc)))))
 
-;; Read 4 swap-rack telemetry counters (completed, xfade_samples, swap_err, proc_err) via C relaxed atomics.
+;; Read 4 u64 swap-rack telemetry counters (completed@456, xfade_samples@472, swap_err@464, proc_err@488).
 (def- b-sr-stats ((r int) (o4 int)) -> i64 !ffi
-  (progn (c-sr-tele r o4) 0))
+  (ffi-write-u64 o4 0 (ffi-read-u64 r 456))
+  (ffi-write-u64 o4 8 (ffi-read-u64 r 472))
+  (ffi-write-u64 o4 16 (ffi-read-u64 r 464))
+  (ffi-write-u64 o4 24 (ffi-read-u64 r 488))
+  0)
 
 ;; Allocate 128-byte-aligned zeroed memory for structs carrying _Alignas(128).
 (def- zalloc128 ((sz int)) -> int !ffi
