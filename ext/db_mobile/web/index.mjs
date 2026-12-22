@@ -10,7 +10,7 @@ export {
   assertI61, assertU60, hasWebCodec, initWebCodec,
 } from './admp_codec.mjs';
 
-const { assertI61, dbErr, toOwnedBytes } = C;
+const { assertI61, dbErr, toOwnedBytes, takeHead } = C;
 const WASM_TAIL_CALL_PROBE = new Uint8Array([
   0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11,
 ]);
@@ -23,24 +23,19 @@ export function checkPlatformSupport(env = globalThis, { allowInsecureTestHost =
   } catch {}
   const opfs = Boolean(typeof nav?.storage?.getDirectory === 'function' && (env.FileSystemSyncAccessHandle !== undefined
     || typeof env.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function'));
-  const webLocks = typeof nav?.locks?.request === 'function', missing = [];
-  for (const [k, ok] of [
-    ['secure-context', secureContext], ['wasm-tail-calls', wasmTailCalls],
-    ['opfs-sync-access-handle', opfs], ['web-locks', webLocks],
-  ]) if (!ok) missing.push(k);
-  return { supported: !missing.length, missing, details: { secureContext, wasmTailCalls, opfs, webLocks } };
+  const webLocks = typeof nav?.locks?.request === 'function';
+  const details = { secureContext, wasmTailCalls, opfs, webLocks };
+  const missing = [
+    !secureContext && 'secure-context', !wasmTailCalls && 'wasm-tail-calls',
+    !opfs && 'opfs-sync-access-handle', !webLocks && 'web-locks',
+  ].filter(Boolean);
+  return { supported: !missing.length, missing, details };
 }
 async function requestPersist(env = globalThis) {
   try {
     const st = env.navigator?.storage, fn = st?.persist;
     return typeof fn === 'function' && (await fn.call(st)) === true;
   } catch { return false; }
-}
-function takeHead(q) {
-  const v = q.a[q.h++]; q.a[q.h - 1] = undefined;
-  if (q.h === q.a.length) { q.a.length = 0; q.h = 0; }
-  else if (q.h >= 64 && q.h * 2 >= q.a.length) { q.a = q.a.slice(q.h); q.h = 0; }
-  return v;
 }
 class AsyncEventQueue {
   constructor(onCancel) {
@@ -59,10 +54,8 @@ class AsyncEventQueue {
   [Symbol.asyncIterator]() {
     const s = this;
     return {
-      next() {
-        if (s._buf.h < s._buf.a.length) return Promise.resolve({ value: takeHead(s._buf), done: false });
-        return s._ended ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => s._wait.a.push(r));
-      },
+      next: () => (s._buf.h < s._buf.a.length ? Promise.resolve({ value: takeHead(s._buf), done: false })
+        : s._ended ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => s._wait.a.push(r))),
       async return() { s.end(); if (s._onCancel) await s._onCancel(); return { value: undefined, done: true }; },
     };
   }
@@ -156,20 +149,21 @@ export function disposeSharedWorker() {
 }
 function getTransport(options = {}) {
   const o = options ?? {};
-  if (o.host) return { transport: new WorkerTransport({ host: o.host }), isShared: false, isTransientWorker: false };
-  if (o.port) return { transport: new WorkerTransport({ port: o.port }), isShared: false, isTransientWorker: false };
+  if (o.host || o.port) return {
+    transport: new WorkerTransport(o.host ? { host: o.host } : { port: o.port }),
+    isShared: false, isTransientWorker: false,
+  };
   const env = o.env ?? globalThis;
   const sup = checkPlatformSupport(env, { allowInsecureTestHost: Boolean(o.allowInsecureTestHost) });
   if (!sup.supported) throw dbErr('unsupported-platform', `missing: ${sup.missing.join(', ')}`, 0, sup);
   const wUrl = o.workerUrl ?? null, key = wUrl ? String(wUrl) : 'default', Ctor = env.Worker ?? globalThis.Worker;
-  const mkT = (isS, isTr) => ({
-    transport: new WorkerTransport({ workerUrl: wUrl, WorkerCtor: Ctor }), isShared: isS, isTransientWorker: isTr,
-  });
+  const mkT = (isShared, isTransientWorker) => (
+    { transport: new WorkerTransport({ workerUrl: wUrl, WorkerCtor: Ctor }), isShared, isTransientWorker }
+  );
   if (o.dedicatedWorker || (sharedWorkerState && sharedWorkerState.workerUrlKey !== key)) return mkT(false, true);
   if (sharedWorkerState && !sharedWorkerState.transport.terminated)
     return { transport: sharedWorkerState.transport, isShared: true, isTransientWorker: false };
-  const info = mkT(true, false);
-  sharedWorkerState = { transport: info.transport, workerUrlKey: key, activeDbs: 0 };
+  const info = mkT(true, false); sharedWorkerState = { transport: info.transport, workerUrlKey: key, activeDbs: 0 };
   return info;
 }
 const OPT_CLS = Object.assign(Object.create(null), {
@@ -203,23 +197,19 @@ export class AlienDBMobile {
   get dbId() { return this._dbId; }
   static checkPlatformSupport(env = globalThis, opts) { return checkPlatformSupport(env, opts); }
   static disposeSharedWorker() { disposeSharedWorker(); }
-  static async _withTransport(opts, persist, keepOpen, fn) {
-    const info = getTransport(opts);
+  static async _withClean(opts, persist, keepOpen, fn) {
+    let clean = null, info = null, ok = false;
     try {
-      await info.transport.ensureCapabilities();
+      clean = sanitizeWorkerOptions(opts); info = getTransport(opts); await info.transport.ensureCapabilities();
       if (persist) {
         const persisted = await requestPersist(opts?.env ?? globalThis);
         await info.transport.call('setPersisted', { persisted });
       }
-      const res = await fn(info); if (!keepOpen && info.isTransientWorker) info.transport.terminate(); return res;
-    } catch (e) { if (info.isTransientWorker) info.transport.terminate(); throw e; }
-  }
-  static async _withClean(opts, persist, keepOpen, fn) {
-    let clean = null;
-    try {
-      clean = sanitizeWorkerOptions(opts);
-      return await AlienDBMobile._withTransport(opts, persist, keepOpen, (info) => fn(info, clean));
-    } finally { C.wipeSealCfg(clean?.seal); }
+      const res = await fn(info, clean); ok = true; return res;
+    } finally {
+      if (info?.isTransientWorker && (!ok || !keepOpen)) info.transport.terminate();
+      C.wipeSealCfg(clean?.seal);
+    }
   }
   static create(opts) { return AlienDBMobile._withClean(opts, true, false, (i, c) => i.transport.call('create', c)); }
   static open(opts) {
@@ -275,10 +265,11 @@ export class AlienDBMobile {
     }
   }
 }
-for (const k of 'newId flush stats poll'.split(' ')) AlienDBMobile.prototype[k] = function () { return this._c(k); };
-for (const [k, f] of [
-  ['query', 'spec'], ['search', 'req'], ['vectorSearch', 'req'], ['maintain', 'args'],
-  ['setSegFormat', 'segFormat'], ['syncStep', 'req'], ['syncAbort', 'peerId'],
-]) AlienDBMobile.prototype[k] = function (v) { return this._c(k, { [f]: v }); };
-for (const [k, f1, f2] of [['syncSeal', 'direction', 'rawAdmc'], ['syncOpen', 'expectedDir', 'sealedEnv']])
+for (const k of C.RPC_SPEC[0].split(' ')) AlienDBMobile.prototype[k] = function () { return this._c(k); };
+for (const s of C.RPC_SPEC[1].split(' ')) {
+  const [k, f] = s.split(':'); AlienDBMobile.prototype[k] = function (v) { return this._c(k, { [f]: v }); };
+}
+for (const s of C.RPC_SPEC[2].split(' ')) {
+  const [k, f1, f2] = s.split(':');
   AlienDBMobile.prototype[k] = function (a, b) { return this._c(k, { [f1]: a, [f2]: b }); };
+}

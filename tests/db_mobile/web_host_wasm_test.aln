@@ -62,6 +62,7 @@
     "(import web_host_seg :as wg)\n"
     "(import web_host_rpc :as wr)\n"
     "(import web_host_opfs :as wo)\n"
+    "(import web_host_ctl :as wctl)\n"
     "(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))\n"
     "(def- test-scalars () -> i64\n"
     "  (chk (fx= (wc/web-error-code-id 901) 1) \"err 901\")\n"
@@ -92,6 +93,8 @@
     "  (chk (fx= (ws/web-admission-check 1 4 900 1000 100 1) 0) \"adm ok\")\n"
     "  (chk (fx= (ws/web-clamp-free-space 1000 200 150) 650) \"clamp 650\")\n"
     "  (chk (fx= (ws/web-clamp-free-space 100 500 0) 0) \"clamp 0\")\n"
+    "  (chk (fx= (ws/web-open-opts-validate 1 0 2 0 0 1 1 1) -4) \"open opts sealed v2\")\n"
+    "  (chk (fx= (ws/web-open-opts-validate 0 1 2 0 0 1 1 1) 1) \"open opts unsealed v2\")\n"
     "  0)\n"
     "(def- test-ffi-codecs () -> i64 !ffi\n"
     "  (let* ((buf (ffi-alloc-buf 512)) (out (ffi-alloc-buf 128)) (st (ffi-alloc-buf 4608)))\n"
@@ -145,9 +148,77 @@
     "    (ffi-write-bytes (ffi-ptr-add buf 32) 21 \"0123456789abcdefappdb\")\n"
     "    (chk (fx= (wo/web-opfs-inspect-ed buf 53 st out 32) 0) \"opfs inspect ok\")\n"
     "    (chk (fx= (ffi-read-u8 out 0) 5) \"opfs inspect garbage\")\n"
+    "    (ffi-write-u8 buf 0 6) (wc/write-u32-le! buf 1 20971520)\n"
+    "    (chk (fx= (wc/web-admp-heap-charge buf 5 25165824) 20971592) \"heap charge 20MiB\")\n"
+    "    (wc/write-u32-le! buf 0 1397572673) (wc/write-u32-le! buf 4 1)\n"
+    "    (chk (fx= (wc/web-check-inner-adms-v1 buf 164) 1) \"inner adms v1 ok\")\n"
+    "    (wc/write-u32-le! buf 4 2)\n"
+    "    (chk (fx= (wc/web-check-inner-adms-v1 buf 164) 0) \"inner adms v2 rej\")\n"
+    "    (chk (fx= (ws/web-log-dur-lost 5 3 10 out 16) 1) \"dur lost dedup\")\n"
+    "    (chk (and (= (ffi-read-u64 out 0) 6) (= (ffi-read-u64 out 8) 10)) \"dur lost range\")\n"
+    "    (chk (fx= (ws/web-log-dur-lost 10 3 10 out 16) 0) \"dur lost empty\")\n"
+    "    (chk (fx= (ws/web-log-dur-lost 1152921504606846975 1152921504606846975\n"
+    "                                   1152921504606846975 out 16) 0) \"dur lost i61 max\")\n"
+    "    (ffi-zeroize! buf 40) (wc/write-u32-le! buf 4 1)\n"
+    "    (chk (fx= (wc/web-seal-parse-select buf 65576 out 32) -1) \"seal sel hi32 rej\")\n"
+    "    (ffi-zeroize! buf 24)\n"
+    "    (ffi-write-u8 buf 0 5) (ffi-write-u8 buf 12 2)\n"
+    "    (chk (fx> (wo/web-opfs-plan-lifecycle 1 1 2 buf 24 out 128) 0) \"opfs plan open ok\")\n"
+    "    (chk (and (fx= (ffi-read-u32 out 0) 1) (fx= (ffi-read-u8 out 4) 7)\n"
+    "              (fx= (ffi-read-u32 out 8) 1)) \"opfs plan sel 1\")\n"
+    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -2) \"opfs plan create exists\")\n"
+    "    (ffi-zeroize! buf 24)\n"
+    "    (ffi-write-u8 buf 0 0) (ffi-write-u8 buf 8 1) (ffi-write-u8 buf 9 2)\n"
+    "    (ffi-write-u8 buf 12 2)\n"
+    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -2) \"create exists beats dur\")\n"
+    "    (ffi-write-u8 buf 12 1)\n"
+    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -1) \"create unr beats dur\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 2)\n"
+    "    (ffi-write-u8 buf 5 3) (ffi-write-i64 buf 6 0)\n"
+    "    (ffi-write-u8 buf 14 3) (ffi-write-i64 buf 15 901)\n"
+    "    (chk (fx> (wctl/web-ctl 1 buf 23 st out 128) 5) \"web ctl err_str\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 2)\n"
+    "    (ffi-write-u8 buf 5 6) (wc/write-u32-le! buf 6 2)\n"
+    "    (ffi-write-u8 buf 12 3) (ffi-write-i64 buf 13 65576)\n"
+    "    (chk (fx= (wctl/web-ctl 17 buf 21 st out 128) 1) \"ctl op17 short span null\")\n"
+    "    (chk (fx= (ffi-read-u8 out 0) 0) \"ctl op17 null tag\")\n"
+    "    (chk (fx= (wctl/web-ctl 18 buf 21 st out 128) 1) \"ctl op18 short span false\")\n"
+    "    (chk (fx= (ffi-read-u8 out 0) 1) \"ctl op18 false tag\")\n"
+    "    (chk (fx= (wctl/web-ctl-i 1 16 0) 1) \"ctl-i op write\")\n"
+    "    (chk (fx= (wctl/web-ctl-i 4 2 0) 2) \"ctl-i parse opt\")\n"
+    "    (chk (fx= (wctl/web-ctl-i 6 1 0) 1) \"ctl-i raw maintain guard\")\n"
+    "    (chk (fx= (wctl/web-ctl-i 7 1 34) 513) \"ctl-i sync policy\")\n"
+    "    (ffi-zeroize! buf 64)\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 3)\n"
+    "    (ffi-write-u8 buf 5 6) (wc/write-u32-le! buf 6 24)\n"
+    "    (wc/write-u32-le! buf 10 12) (wc/write-u32-le! buf 14 7)\n"
+    "    (ffi-write-u64 buf 18 99)\n"
+    "    (ffi-write-u8 buf 34 3) (ffi-write-i64 buf 35 36)\n"
+    "    (ffi-write-u8 buf 43 3)\n"
+    "    (chk (fx> (wctl/web-ctl 10 buf 43 st out 128) 20) \"mv-at trunc op10 ok\")\n"
+    "    (chk (fx= (ffi-read-u8 out 0) 7) \"mv-at trunc op10 ignores poison\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 4)\n"
+    "    (ffi-write-u8 buf 5 0) (ffi-write-u8 buf 6 0)\n"
+    "    (chk (fx= (wctl/web-ctl 34 buf 7 st out 128) -1) \"ctl trunc list op34\")\n"
     "    (ffi-free-buf st 4608) (ffi-free-buf buf 512) (ffi-free-buf out 128) 0))\n"
     "(def xa-cli-main () -> i64 (!io !ffi)\n"
     "  (test-scalars) (test-ffi-codecs) (print \"PARITY_OK\") 0)\n"))
+
+;; Emit pure (--caps none -O2) scalar verification driver exercising pure web_host_{codec,state} logic.
+(def- pure-driver-src () -> str
+  (cat
+    "(import web_host_codec :as wc)\n"
+    "(import web_host_state :as ws)\n"
+    "(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))\n"
+    "(def main () -> i64\n"
+    "  (chk (fx= (wc/web-error-code-id 914) 12) \"pure err 914\")\n"
+    "  (chk (fx= (wc/web-proto-query 1 16 0) 1) \"pure op write\")\n"
+    "  (chk (fx= (wc/web-proto-query 3 1 1) 1) \"pure dur valid\")\n"
+    "  (chk (fx= (ws/web-open-opts-validate 1 0 2 0 0 1 1 1) -4) \"pure sealed v2\")\n"
+    "  (chk (fx= (ws/web-check-ckpt-chunk 0 1024 1024 -1 4096 1) 0) \"pure ckpt\")\n"
+    "  (chk (fx= (ws/web-admission-check 0 4 100 1000 500 0) 0) \"pure adm\")\n"
+    "  (chk (fx= (ws/web-clamp-free-space 1000 250 100) 650) \"pure clamp\")\n"
+    "  0)\n"))
 
 ;; Compile and run the native parity driver under -O1, -O2, and -O2 + GC64K and assert identical output.
 (def- run-parity-tiers ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -161,8 +232,19 @@
          (_c3 (write-file (sh/path-join wd "web_host_seg.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_seg.aln"))))
          (_c4 (write-file (sh/path-join wd "web_host_rpc.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_rpc.aln"))))
          (_c5 (write-file (sh/path-join wd "web_host_opfs.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_opfs.aln"))))
+         (_c6 (write-file (sh/path-join wd "web_host_ctl.aln")
+                          (read-file (sh/path-join root "ext/db_mobile/web/web_host_ctl.aln"))))
+         (pdrv (sh/path-join wd "pure_drv.aln"))
+         (_pd (write-file pdrv (pure-driver-src)))
+         (p-res (sh/exec-cmd (list alien-bin "-O2" "--caps" "none" "--strict-types" "--lib-dir" lib-dir
+                                   "--file" pdrv "--run" "main") ""))
+         (p-lines (s/split-lines (s/trim (at p-res 1))))
+         (p-last (if (null p-lines) "" (car (reverse p-lines))))
          (_d (write-file drv (native-driver-src)))
-         (b1 (sh/exec-cmd (list alien-bin "-O1" "--strict-types" "--lib-dir" lib-dir "--file" drv "--out-elf" exe1) ""))
+         (b1 (if (and (fx= (at p-res 0) 0) (equal p-last "0"))
+               (sh/exec-cmd (list alien-bin "-O1" "--strict-types" "--lib-dir" lib-dir
+                                  "--file" drv "--out-elf" exe1) "")
+               (list 1 "" (cat "pure --caps none -O2 failed: " (at p-res 1) (at p-res 2)))))
          (b2 (if (fx= (at b1 0) 0)
                (sh/exec-cmd (list alien-bin "-O2" "--strict-types" "--lib-dir" lib-dir "--file" drv "--out-elf" exe2) "")
                b1)))
