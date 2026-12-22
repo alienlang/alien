@@ -412,6 +412,34 @@
       (build-ovl-parts (cdr ps)
         (strbuf-push-str! (strbuf-push-byte! acc 124) (b/repeat-pattern unit (fx* p reps)))))))
 
+;; Compares two `i64-vec` FSE tables element-by-element for exact bit-for-bit parity.
+(def- i64-vec-eq? ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+        (t (i64-vec-eq? a b (fx+ i 1) n))))
+
+;; Verifies exported formatted-dictionary FSE tables match `zstd_fse/read-coded-fse` bit-for-bit (512/256/512).
+(def- fmt-dict-fse-parity? ((fmt-dict str) (pd z/Dictionary)) -> bool
+  (let* ((end (len fmt-dict))
+         (ent (z/dictionary-entropy pd))
+         (ll (zs/entropy-ll ent))
+         (of (zs/entropy-of ent))
+         (ml (zs/entropy-ml ent)))
+    (bind ((_ zh/Huff) (p0 i64)) (zh/read-huff fmt-dict 8 end)
+      (bind ((eof zf/Fse) (p1 i64)) (zf/read-coded-fse fmt-dict p0 end 32 8 1)
+        (bind ((eml zf/Fse) (p2 i64)) (zf/read-coded-fse fmt-dict p1 end 53 9 2)
+          (bind ((ell zf/Fse) (p3 i64)) (zf/read-coded-fse fmt-dict p2 end 36 9 0)
+            (and (fx> p3 0)
+                 (fx= (zf/fse-log ll) (zf/fse-log ell))
+                 (fx= (zf/fse-log of) (zf/fse-log eof))
+                 (fx= (zf/fse-log ml) (zf/fse-log eml))
+                 (fx= (i64-vec-len (zf/fse-tab ll)) 512)
+                 (fx= (i64-vec-len (zf/fse-tab of)) 256)
+                 (fx= (i64-vec-len (zf/fse-tab ml)) 512)
+                 (i64-vec-eq? (zf/fse-tab ll) (zf/fse-tab ell) 0 512)
+                 (i64-vec-eq? (zf/fse-tab of) (zf/fse-tab eof) 0 256)
+                 (i64-vec-eq? (zf/fse-tab ml) (zf/fse-tab eml) 0 512))))))))
+
 ;; Verifies prepare-dict / decompress-prepared-dict / decompress-prepared-range with real formatted dictionaries,
 ;; <= 128 KiB vs > 128 KiB dictionary prepend boundaries, overlapping distances 1..33, long literals/matches,
 ;; and per-kind read-coded-fse max-log ceilings.
@@ -443,7 +471,8 @@
                    (_ nil)))
          (ok-fmt (match (z/prepare-dict fmt-dict)
                    ((res/Ok pd)
-                    (and (expect "prepared formatted dict" (z/decompress-prepared-dict fmt-frame pd 4096 131072) fmt-msg)
+                    (and (fmt-dict-fse-parity? fmt-dict pd)
+                         (expect "prepared formatted dict" (z/decompress-prepared-dict fmt-frame pd 4096 131072) fmt-msg)
                          (expect "prepared formatted range" (z/decompress-prepared-range fmt-wrap 2 (fx+ 2 (len fmt-frame)) pd 4096 131072) fmt-msg)))
                    (_ nil)))
          (ok-bounds (and (match (z/prepare-dict d-small)
@@ -1036,11 +1065,98 @@
          ((mt-ref (!i64-vec 1280)) (zf/build-into-1280 mcnts 5 0 1 (i64-vec-make 1280 0))))
     (and ok-raw-at ok-empty-at ok-rle18k
          (fx= (i64-vec-ref rtab 31) 999999)
-         (fx= (i64-vec-ref rtab 131) 165)
+         ;; Rare sym 0 (`width=5, base=0, bl=0, ew=0`) in 59-bit 7-bit carry-free `need` layout: `5 | (5 << 7) = 645`.
+         (fx= (i64-vec-ref rtab 131) 645)
          (w16-i64-off-eq? ft16 ft16-ref 1 0 16)
          (w16-i64-off-eq? ft16-c ft16-ref 1 0 16)
          (w16-i64-off-eq? mt-sc mt-ref 1 0 32)
          (fx= (i64-vec-ref ft16 16) 0))))
+
+;; Find the first state index in default FSE table `tab` carrying symbol `want`.
+(def- w16-find-fse-sym ((tab i64-vec) (i i64) (n i64) (want i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (zf/fse-symbol (i64-vec-ref tab i)) want) i) (t (w16-find-fse-sym tab (fx+ i 1) n want))))
+
+;; Build a 1-block Zstd frame with RLE literal byte `lit-b` of length `lit-n`, Predefined FSE tables (`mode=0`),
+;; `count` sequences (`count < 128`), and raw bitstream `bs`.
+(def- w16-def-seq-frame-n ((count i64) (lit-n i64) (lit-b i64) (bs str)) -> str
+  (let* ((lh (w15-bytes (list (fxor 13 (fxshl (fxand lit-n 15) 4)) (fxand (fxshr lit-n 4) 255) (fxand (fxshr lit-n 12) 255) lit-b)))
+         (pay (cat lh (cat (w15-bytes (list count 0)) bs)))
+         (bh (w15-le-u24 (fxor (fxshl (len pay) 3) 5))))
+    (cat (hex "28b52ffd0040") (cat bh pay))))
+
+;; Build a 2-sequence 1-block Zstd frame with RLE literal byte `lit-b` of length `lit-n` and Predefined FSE tables.
+(def- w16-def-seq-frame ((lit-n i64) (lit-b i64) (bs str)) -> str
+  (w16-def-seq-frame-n 2 lit-n lit-b bs))
+
+;; Pack a list of `(val width)` pairs LSB-to-MSB into a Zstd reverse bitstream terminated by sentinel bit 1.
+(def- w16-pack-vw ((ps (list (list i64))) (c i64) (b i64) (acc (list i64))) -> str
+  (if (null ps) (w15-fin-bits c b acc)
+    (let ((p (car ps)))
+      (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits (nth 0 p) (nth 1 p) c b acc)
+        (w16-pack-vw (cdr ps) c1 b1 a1)))))
+
+;; Wave 16 `decode-seq-58-u8` (`need > 57`, `err == 10`) regression suite:
+;; verifies exact scalar error-code precedence (`err 2` vs `err 1`, `err 3` before `err 2`), valid `need = 62` decode,
+;; and dictionary-offset (`dist > dst`) decode through `decode-seq-58-u8`.
+(def- w16-seq58-precedence-ok? () -> bool
+  (let* ((lt (zf/fse-tab (zf/default-fse 0)))
+         (ot (zf/fse-tab (zf/default-fse 1)))
+         (mt (zf/fse-tab (zf/default-fse 2)))
+         (sll34 (w16-find-fse-sym lt 0 64 34))
+         (sll33 (w16-find-fse-sym lt 0 64 33))
+         (sll14 (w16-find-fse-sym lt 0 64 14))
+         (sll0 (w16-find-fse-sym lt 0 64 0))
+         (sof15 (w16-find-fse-sym ot 0 32 15))
+         (sof0 (w16-find-fse-sym ot 0 32 0))
+         (sml51 (w16-find-fse-sym mt 0 64 51))
+         (sml13 (w16-find-fse-sym mt 0 64 13))
+         (sml0 (w16-find-fse-sym mt 0 64 0))
+         ;; 1. `need = 62 > 57` (`ll=34:15+6, of=15:15+5, ml=51:15+6`), `bit = floor + 60 >= floor + 57`:
+         ;;    `p = floor + 15 >= floor`, `q = floor - 2 < floor`.
+         ;;    With `lit-n = 32768`, sequence validates -> MUST return `err 2` ("zstd: invalid end of sequence bitstream").
+         (bs-qshort (w16-pack-vw (list '(0 15) '(0 15) '(0 15) '(0 15) (list sml51 6) (list sof15 5) (list sll34 6)) 0 0 nil))
+         (fr-err2 (w16-def-seq-frame 32768 65 bs-qshort))
+         ;; 2. Same 60-bit bitstream with `lit-n = 100` (`l = 32768 > 100`) -> MUST return `err 3` before `err 2`!
+         (fr-err3 (w16-def-seq-frame 100 65 bs-qshort))
+         ;; 3. Valid 2-sequence `need = 62 > 57` frame (`l=32768, m=32771, dist=32765` then `l=0, m=3, rep1`): 65542 `'A'`s!
+         (bs-ok (w16-pack-vw (list (list sof0 5) (list sml0 6) (list sll0 6)
+                                   '(0 15) '(0 15) '(0 15) (list sml51 6) (list sof15 5) (list sll34 6)) 0 0 nil))
+         (fr-ok (w16-def-seq-frame 32768 65 bs-ok))
+         ;; 4. Valid dictionary-offset `need = 61 > 57` frame (`ll=33 -> l=16384`, `of=15 -> dist=32765 > dst=16384`, `dn=32768`):
+         (bs-dict (w16-pack-vw (list (list sof0 5) (list sml0 6) (list sll0 6)
+                                     '(0 14) '(0 15) '(0 15) (list sml51 6) (list sof15 5) (list sll33 6)) 0 0 nil))
+         (fr-dict (w16-def-seq-frame 16384 65 bs-dict))
+         (raw-dict (b/repeat-byte 66 32768))
+         ;; 5. Truncated `need <= 57` sequence (`ll=34:15+6, of=0:0+5, ml=0:0+6` -> `need = 32`, `bit = floor + 10 < floor + 57`
+         ;;    with `lit-n = 10` so `l = 32768 > 10`): fast loop MUST exit BEFORE reading below `floor` and report `err 1`
+         ;;    ("zstd: truncated sequence bits"), NOT `err 3` ("zstd: sequence overruns literals").
+         (bs-trunc (w16-pack-vw (list '(0 10) (list sml0 6) (list sof0 5) (list sll34 6)) 0 0 nil))
+         (fr-trunc (w16-def-seq-frame 10 65 bs-trunc))
+         ;; 6. `err == 10` output-limit precedence regression (`count = 3`, `lit-n = 20`, `max-out = 30`):
+         ;;    Pre-check `20 + 3*3 = 29 <= 30` passes; Seq 1 (`sll14`: l=14, `sof0`: dist=1, `sml13`: m=16) runs in `seq-u8-leaf`,
+         ;;    leaving `pos1 = 30 <= 30` and `pos1 + (lend - lp1) = 30 + 6 = 36 > max-out = 30`, then transitions to
+         ;;    `(sll34, sof15, sml51)` (`need = 62 > 57`, `err == 10`). Guard at `lib/zstd_seq.aln` MUST report `err 4`
+         ;;    ("compression: output exceeds limit") BEFORE `decode-seq-slow-vals` checks `l = 32768 > 6` (`err 3`)!
+         (bs-e10cap (w16-pack-vw (list '(0 15) '(0 15) '(0 15) '(0 15) '(0 15)
+                                       (list sof15 5) (list sml51 6) (list sll34 6)
+                                       (list sml13 6) (list sof0 5) (list sll14 6)) 0 0 nil))
+         (fr-e10cap (w16-def-seq-frame-n 3 20 65 bs-e10cap))
+         (r-err2 (z/decompress fr-err2))
+         (r-err3 (z/decompress fr-err3))
+         (r-ok (z/decompress fr-ok))
+         (r-dict (z/decompress-dict fr-dict raw-dict 67108864 8388608))
+         (r-trunc (z/decompress fr-trunc))
+         (r-e10cap (z/decompress-limits fr-e10cap 30 8388608))
+         (want-dict (cat (b/repeat-byte 65 16384)
+                         (cat (b/repeat-byte 66 16381)
+                              (cat (b/repeat-byte 65 16384) (b/repeat-byte 66 9))))))
+    (and (fx>= sll34 0) (fx>= sll33 0) (fx>= sll14 0) (fx>= sof15 0) (fx>= sml51 0) (fx>= sml13 0)
+         (equal r-err2 (res/Err "zstd: invalid end of sequence bitstream"))
+         (equal r-err3 (res/Err "zstd: sequence overruns literals"))
+         (match r-ok ((res/Ok out) (and (fx= (len out) 65542) (fx= (byte out 0) 65) (fx= (byte out 65541) 65))) (_ nil))
+         (equal r-dict (res/Ok want-dict))
+         (equal r-trunc (res/Err "zstd: truncated sequence bits"))
+         (equal r-e10cap (res/Err "compression: output exceeds limit")))))
 
 ;; Wave 16 regressions: in-place split-literal lbase + prefix preservation, multi-frame DCtx growth + isolation,
 ;; cross-floor Huffman reservoir rejection, non-canonical rare-1280 + build-into-1280-sc, err=6 limit precedence,
@@ -1095,7 +1211,7 @@
          (tiny-lit (cat (hex "28b52ffd2004") (cat (w15-le-u24 33) "ABCD")))
          (ok-adapt-dict (equal (z/decompress-dict tiny-lit big-raw-dict 4096 65536) (res/Ok "ABCD"))))
     (and ok-multi ok-iso ok-floor-reject ok-adapt-dict
-         (w16-guards-and-fse-ok?) (w16-err6-limit-ok?) (w16-dict-edges-ok?))))
+         (w16-guards-and-fse-ok?) (w16-err6-limit-ok?) (w16-dict-edges-ok?) (w16-seq58-precedence-ok?))))
 
 ;; Exercises reusable ZCtx lifecycle: tiny-buffer growth, multi-frame FSE reuse, cross-frame isolation, and error recovery.
 (def- w20-zctx-lifecycle-ok? () -> bool
@@ -1197,11 +1313,146 @@
          ((wk1 (!i64-vec 1280)) (z/build-off-lg8-disj fs3 128 259 wk0))
          ((wk2 (!i64-vec 1280)) (z/build-len-lg9-disj fs3 192 303 2 768 4 wk1))
          ((wk-cb1 (!i64-vec 1280)) (z/build-len-lg9-disj fs3 192 303 2 768 1 (i64-vec-make 1280 0)))
-         ((wk-cb3 (!i64-vec 1280)) (z/build-len-lg9-disj fs3 192 303 2 768 3 (i64-vec-make 1280 0))))
+         ((wk-cb3 (!i64-vec 1280)) (z/build-len-lg9-disj fs3 192 303 2 768 3 (i64-vec-make 1280 0)))
+         ;; CRITICAL-1 direct unit guard: LL sym 31 count=512 via build-len-lg9-hi (cb=5 -> tab[799] bit-38 carry)
+         ;; followed by build-off-lg8-hi (clen=3 < 32), plus OF sym 31 count=256 and dirty pre-existing bit-39 sentinel.
+         ((fs512 (!i32-vec 320)) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 320 0) 95 512) 128 -1) 129 100) 130 155))
+         ((fs256 (!i32-vec 320)) (i32-vec-set (i32-vec-make 320 0) 159 256))
+         ((r512a (!i64-vec 1280)) (zf/build-into-1280-wksp fs512 64 32 9 0 0 (i64-vec-make 1280 0)))
+         ((r512b (!i64-vec 1280)) (zf/build-into-1280-wksp fs512 128 259 8 1 512 r512a))
+         ((r512c (!i64-vec 1280)) (zf/build-into-1280-wksp fs3 192 303 9 2 768 r512b))
+         ((r256 (!i64-vec 1280)) (zf/build-into-1280-wksp fs256 128 32 8 1 512 (i64-vec-make 1280 0)))
+         ((w512a (!i64-vec 1280)) (z/build-len-lg9-disj fs3 192 303 2 768 0 (i64-vec-make 1280 0)))
+         (v799 (fxor (i64-vec-ref w512a 799) 549755813888))
+         (v831 (fxor (i64-vec-ref w512a 831) 549755813888))
+         ((w512b (!i64-vec 1280)) (i64-vec-set (i64-vec-set w512a 799 v799) 831 v831))
+         ((w512c (!i64-vec 1280)) (z/build-len-lg9-hi fs512 64 32 0 0 5 w512b))
+         (ok-bit38 (fx= (fxand (i64-vec-ref w512c 799) 274877906944) 0))
+         ((w512d (!i64-vec 1280)) (z/build-off-lg8-hi fs512 128 259 w512c))
+         ((w256 (!i64-vec 1280)) (z/build-off-lg8-hi fs256 128 32 (i64-vec-set (i64-vec-make 1280 0) 799 549755813888)))
+         ;; Error-path cleanup: invalid sum must clear bits 25..39 on both sentinel and cursor slots.
+         ((fsbad (!i32-vec 320)) (i32-vec-set (i32-vec-make 320 0) 64 100))
+         ((wbad1 (!i64-vec 1280)) (z/build-len-lg9-hi fsbad 64 4 0 0 5 (i64-vec-make 1280 0)))
+         ((wbad2 (!i64-vec 1280)) (z/build-off-lg8-hi fsbad 64 4 (i64-vec-make 1280 0))))
     (and (w16-i64-off-eq? wk2 ref2 0 0 512)
          (w16-i64-off-eq? ref2 wk2 0 0 1280)
          (w16-i64-off-eq? ref2 wk-cb1 0 768 512)
-         (w16-i64-off-eq? ref2 wk-cb3 0 768 512))))
+         (w16-i64-off-eq? ref2 wk-cb3 0 768 512)
+         ok-bit38
+         (w16-i64-off-eq? w512d r512c 0 0 1280)
+         (w16-i64-off-eq? w256 r256 0 512 256)
+         (fx= (i64-vec-ref w256 799) 0)
+         (fx= (i64-vec-ref wbad1 768) 0) (fx= (i64-vec-ref wbad1 831) 0)
+         (fx= (i64-vec-ref wbad2 768) 0) (fx= (i64-vec-ref wbad2 799) 0))))
+
+;; Verifies `z/build-len-lg8-disj` (`lg in 5..8` LL & ML) bit-for-bit against `zf/build-into-1280-wksp`, including
+;; `lg=5` all-rare (`rcnt=32`, `top1=0`), `lg=6`/`lg=7` mixed counts, `lg=8` single-symbol `c=256`, and bad-count rejection.
+(def- w20-fill-n-i32! ((v (!i32-vec 320)) (off i64) (i i64) (n i64) (val i64)) -> (!i32-vec 320)
+  (if (fx>= i n) v (w20-fill-n-i32! (i32-vec-set v (fx+ off i) val) off (fx+ i 1) n val)))
+
+;; Runs all `build-len-lg8-disj` bit-exact parity and sentinel checks across `lg = 5..8`.
+(def- w20-lg-small-disj-ok? () -> bool
+  (let* (;; 1. lg=5 (sz=32) all-rare LL (`rcnt=32`, `top1=0`, 32 symbols each `-1`).
+         ((fs5 (!i32-vec 320)) (w20-fill-n-i32! (i32-vec-make 320 0) 64 0 32 -1))
+         ((w5 (!i64-vec 1280)) (z/build-len-lg8-disj fs5 64 (fxor 32 (fxshl 32 8)) 0 0 5 (i64-vec-make 1280 0)))
+         ((r5 (!i64-vec 1280)) (zf/build-into-1280-wksp fs5 64 (fxor 32 (fxshl 32 8)) 5 0 0 (i64-vec-make 1280 0)))
+         ;; 2. lg=6 (sz=64) mixed LL (`c = [20, 15, -1, 0, 28]`, sum=64, rcnt=1, clen=5).
+         ((fs6 (!i32-vec 320)) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 320 0) 64 20) 65 15) 66 -1) 68 28))
+         ((w6 (!i64-vec 1280)) (z/build-len-lg8-disj fs6 64 (fxor 5 (fxshl 1 8)) 0 0 6 (i64-vec-make 1280 0)))
+         ((r6 (!i64-vec 1280)) (zf/build-into-1280-wksp fs6 64 (fxor 5 (fxshl 1 8)) 6 0 0 (i64-vec-make 1280 0)))
+         ;; 3. lg=7 (sz=128) mixed ML (`off=768`, `c = [50, -1, 40, -1, 36]`, sum=128, rcnt=2, clen=5).
+         ((fs7 (!i32-vec 320)) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 320 0) 192 50) 193 -1) 194 40) 195 -1) 196 36))
+         ((w7 (!i64-vec 1280)) (z/build-len-lg8-disj fs7 192 (fxor 5 (fxshl 2 8)) 2 768 7 (i64-vec-make 1280 0)))
+         ((r7 (!i64-vec 1280)) (zf/build-into-1280-wksp fs7 192 (fxor 5 (fxshl 2 8)) 7 2 768 (i64-vec-make 1280 0)))
+         ;; 4. lg=8 (sz=256) max-count single-symbol ML (`c[52] = 256`, `clen=53`, exercises `wbt` offset 4092).
+         ((fs8 (!i32-vec 320)) (i32-vec-set (i32-vec-make 320 0) (fx+ 192 52) 256))
+         ((w8 (!i64-vec 1280)) (z/build-len-lg8-disj fs8 192 53 2 768 8 (i64-vec-make 1280 0)))
+         ((r8 (!i64-vec 1280)) (zf/build-into-1280-wksp fs8 192 53 8 2 768 (i64-vec-make 1280 0)))
+         ;; 5. Bad-count rejection (`sum != sz` -> stamps `-1` at `o7 + 511`).
+         ((fsb (!i32-vec 320)) (i32-vec-set (i32-vec-make 320 0) 64 10))
+         ((wb (!i64-vec 1280)) (z/build-len-lg8-disj fsb 64 1 0 0 6 (i64-vec-make 1280 0))))
+    (and (w16-i64-off-eq? w5 r5 0 0 32)
+         (w16-i64-off-eq? w6 r6 0 0 64)
+         (w16-i64-off-eq? w7 r7 768 768 128)
+         (w16-i64-off-eq? w8 r8 768 768 256)
+         (fx= (i64-vec-ref wb 511) -1))))
+
+;; Verifies `zh/quad4-x1-nb` floor-safety `(nb - 1) * 5 * depth <= md` across all depths 1..11 (`sh = 53..63`).
+;; Fails immediately on `depth = 10` (`sh = 54`) if the old `1456` multiplier is restored (e.g. `md = 1536` or `5000`).
+(def- w20-d10-nb-mds? ((depth i64) (mds (list i64))) -> bool
+  (if (null mds) t
+    (let* ((md (car mds))
+           (sh (fx- 64 depth))
+           (nb (zh/quad4-x1-nb md 10000000 sh))
+           (max-step (fx* 5 depth)))
+      (and (fx>= nb 1) (fx<= (fx* (fx- nb 1) max-step) md)
+           (w20-d10-nb-mds? depth (cdr mds))))))
+
+;; Checks `zh/quad4-x1-nb` across depths 1..11 plus negative `md` and `ma >> 6` cap.
+(def- w20-d10-nb-safe? ((depth i64)) -> bool
+  (if (fx> depth 11)
+    (and (fx= (zh/quad4-x1-nb -1 10000000 54) 0)
+         (fx= (zh/quad4-x1-nb 1536 10000000 54) 31)
+         (fx= (zh/quad4-x1-nb 5000 10000000 54) 100)
+         (fx= (zh/quad4-x1-nb 5000 640 54) 10))
+    (and (w20-d10-nb-mds? depth (list 0 49 50 500 1536 5000 10000 65536))
+         (w20-d10-nb-safe? (fx+ depth 1)))))
+
+;; Encodes a reverse depth=10 Huffman lane: first `n10` symbols are 10-bit (sym 9/10), remaining are 1-bit (sym 0, code 1).
+(def- w20-d10-enc-lp ((i i64) (n10 i64) (c i64) (b i64) (acc (list i64))) -> str
+  (if (fx< i 0)
+    (w15-fin-bits c b acc)
+    (let ((w (if (fx< i n10) 10 1))
+          (code
+            (if (and (fx< i n10) (fx= (fxand i 1) 0))
+              0
+              1)))
+      (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits code w c b acc)
+        (w20-d10-enc-lp (fx- i 1) n10 c1 b1 a1)))))
+
+;; Materializes expected decoded bytes for one depth=10 Huffman lane (`n10` alternating 9/10 bytes + remaining 0 bytes).
+(def- w20-d10-syms ((i i64) (n10 i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (if (fx< i n10) (if (fx= (fxand i 1) 0) 9 10) 0)))
+      (w20-d10-syms (fx+ i 1) n10 n (strbuf-push-byte! sb v)))))
+
+;; Builds the 3-block CRITICAL-1 frame plus bit-budget-capped (`nb < ma>>6 < no0`) depth=10 (sh=54) valid & corrupt frames.
+(def- w20-c1-and-d10-cases () -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (let* ((ed (z/empty-dictionary))
+         ;; 1. 3-block CRITICAL-1 frame verified against system `zstd -d` (12,308 decoded bytes).
+         (b1-pay (cat (w15-bytes (list (fxshl 8 3))) (cat "ABCDEFGH" (hex "01680893f70ff43f000002"))))
+         (b2-lits (w15-mk-lit 4096 17 3))
+         (b2-lh (w15-le-u24 (fxor 12 (fxshl 4096 4))))
+         (b2-pay (cat b2-lh (cat b2-lits (hex "01bc14e0fffff91f0000000040"))))
+         (b3-lits (cat (b/repeat-byte 88 4088) (cat "ABCD1234" (cat (b/repeat-byte 89 4088) "EFGH5678"))))
+         (b3-lh (w15-le-u24 (fxor 12 (fxshl 8192 4))))
+         (b3-pay (cat b3-lh (cat b3-lits (hex "02ec93f80700000000480310"))))
+         (c1-fr (cat (hex "28b52ffd0040")
+                     (cat (w15-le-u24 (fxor (fxshl (len b1-pay) 3) 4)) (cat b1-pay
+                     (cat (w15-le-u24 (fxor (fxshl (len b2-pay) 3) 4)) (cat b2-pay
+                     (cat (w15-le-u24 (fxor (fxshl (len b3-pay) 3) 5)) b3-pay)))))))
+         (c1-exp (match (z/decompress c1-fr) ((res/Ok v) v) ((res/Err e) (error (cat "c1-fr oracle: " e)))))
+         ;; 2. Bit-budget-capped depth=10 (sh=54) 4-stream X1 valid frame: 128B skippable prefix ensures `ma>>6 = 44`,
+         ;;    700 symbols/lane (2800 total < 4096 -> X1, `no0 = 139`), 100 10-bit + 600 1-bit symbols -> `md = 1536`,
+         ;;    so `quad4-driver` is strictly capped by `nb = 31` (`31 < 44 < 139`), NOT output space `no0`.
+         (skip-fr (cat (hex "502a4d1880000000") (b/repeat-byte 0 128)))
+         (d10-e (w20-d10-enc-lp 699 100 0 0 nil))
+         (d10-jt (cat (w15-le-u16 (len d10-e)) (cat (w15-le-u16 (len d10-e)) (w15-le-u16 (len d10-e)))))
+         (d10-lb (cat (hex "89a987654321") (cat d10-jt (cat d10-e (cat d10-e (cat d10-e d10-e))))))
+         (d10-bb (cat (w15-le-u32 (fxor 10 (fxor (fxshl 2800 4) (fxshl (len d10-lb) 18)))) (cat d10-lb (hex "00"))))
+         (d10-fr (cat skip-fr (cat (hex "28b52ffd0040") (cat (w15-le-u24 (fxor (fxshl (len d10-bb) 3) 5)) d10-bb))))
+         (d10-lane (w20-d10-syms 0 100 700 (strbuf-new 700)))
+         (d10-exp (cat d10-lane (cat d10-lane (cat d10-lane d10-lane))))
+         ;; 3. Corrupt short depth=10 4-stream X1 frame with valid non-zero sentinel byte (159 10-bit symbols/lane = 1590 bits
+         ;;    >= 700 = left, so `reverse-end` succeeds and `quad4-driver` runs with `nb = 31 < 44 < 139` before failing).
+         (d10-bad-e (w20-d10-enc-lp 158 159 0 0 nil))
+         (d10-bad-jt (cat (w15-le-u16 (len d10-bad-e)) (cat (w15-le-u16 (len d10-bad-e)) (w15-le-u16 (len d10-bad-e)))))
+         (d10-bad-lb (cat (hex "89a987654321") (cat d10-bad-jt (cat d10-bad-e (cat d10-bad-e (cat d10-bad-e d10-bad-e))))))
+         (d10-bad-bb (cat (w15-le-u32 (fxor 10 (fxor (fxshl 2800 4) (fxshl (len d10-bad-lb) 18)))) (cat d10-bad-lb (hex "00"))))
+         (d10-bad-fr (cat skip-fr (cat (hex "28b52ffd0040") (cat (w15-le-u24 (fxor (fxshl (len d10-bad-bb) 3) 5)) d10-bad-bb)))))
+    (list (vec c1-fr 0 (len c1-fr) ed 65536 8388608 t c1-exp)
+          (vec d10-fr 0 (len d10-fr) ed 65536 8388608 t d10-exp)
+          (vec d10-bad-fr 0 (len d10-bad-fr) ed 65536 8388608 nil "zstd: invalid Huffman literals"))))
 
 ;; Sequential zero-allocation workspace runner verifying a table of `(s start send dict out-lim win-lim ok? want)` cases
 ;; on the EXACT SAME 5 workspace vectors `(zctx, ftab, fscr, htab, htab2)` across errors and recoveries.
@@ -1364,7 +1615,11 @@
                       (vec wrap-df 4 (fx- (len wrap-df) 3) pdict 65536 8388608 t (cat df1-exp df1-exp)))))
     (and (fx= (len pr-exp) 2056)
          (w20-wksp-fse-disj-ok?)
+         (w20-lg-small-disj-ok?)
+         (w20-d10-nb-safe? 1)
          (w20-wksp-run-cases! cases (z/make-zctx 0) (zw/make-zctx-ftab) (zw/make-zctx-fscr)
+                              (zw/make-zctx-htab) (zw/make-zctx-htab))
+         (w20-wksp-run-cases! (w20-c1-and-d10-cases) (z/make-zctx 0) (zw/make-zctx-ftab) (zw/make-zctx-fscr)
                               (zw/make-zctx-htab) (zw/make-zctx-htab))
          (w20-r2-regressions-ok? fmt-dict pdict df1 df1-exp chk-ok))))
 

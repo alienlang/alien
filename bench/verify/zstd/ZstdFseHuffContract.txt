@@ -166,32 +166,52 @@ theorem disjoint_slots_implies_prefix_free (depth p1 len1 p2 len2 : Nat)
              (p2 + 1) * 2 ^ (depth - len2) ≤ p1 * 2 ^ (depth - len1)) :
     p2 / 2 ^ (len2 - len1) ≠ p1
 
-theorem extracted_pack_tab2_meta_sound (w1 w2 : Nat)
-    (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11)
-    (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
-    let raw := zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int)
-    let m := raw.toNat
-    0 ≤ raw ∧ m < 256 ∧
-    (w1 + w2 ≤ 11 → (m &&& 63) = w1 + w2 ∧ (m >>> 6) = 2) ∧
-    (w1 + w2 > 11 → (m &&& 63) = w1 ∧ (m >>> 6) = 1)
+theorem extracted_pack_tab3_word_sound (nb s1 s2 s3 nbytes : Nat)
+    (hnb_lo : 1 ≤ nb) (hnb_hi : nb ≤ 11)
+    (hs1 : s1 < 256) (hs2 : s2 < 256) (hs3 : s3 < 256)
+    (hny_lo : 1 ≤ nbytes) (hny_hi : nbytes ≤ 3)
+    (h1z : nbytes = 1 → s2 = 0 ∧ s3 = 0)
+    (h2z : nbytes = 2 → s3 = 0) :
+    let raw := zstd_huff_pack_tab3_word_typed (nb : Int) (s1 : Int) (s2 : Int) (s3 : Int) (nbytes : Int)
+    let lo := nb + s1 * 64 + s2 * 16384 + s3 * 4194304
+    (-2147483648 : Int) ≤ raw ∧ raw < 2147483648 ∧
+    (nbytes = 1 → raw = ((lo + 1073741824 : Nat) : Int)) ∧
+    (nbytes = 2 → raw = (lo : Int) - 2147483648) ∧
+    (nbytes = 3 → raw = (lo : Int) - 1073741824) ∧
+    aFxAndInt raw 63 = (nb : Int) ∧
+    aFxAndInt (aFxShrInt raw 6) 255 = (s1 : Int) ∧
+    aFxAndInt (aFxShrInt raw 14) 255 = (s2 : Int) ∧
+    aFxAndInt (aFxShrInt raw 22) 255 = (s3 : Int) ∧
+    aFxAndInt (aFxShrInt raw 30) 3 = (nbytes : Int)
 
-theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
+theorem pack_tab3_slot_exact (tab : Nat → Nat) (depth k : Nat)
     (hd1 : 1 ≤ depth) (hd11 : depth ≤ 11) (hk : k < 2048)
     (hvalid : ∀ idx < 2 ^ depth,
       let e := tab idx
-      (e >>> 4) < 256 ∧ 1 ≤ (e &&& 15) ∧ (e &&& 15) ≤ depth) :
+      (e >>> 8) < 256 ∧ 1 ≤ (e &&& 15) ∧ (e &&& 15) ≤ depth) :
     let sh := 11 - depth
     let e1 := tab (k >>> sh)
     let w1 := e1 &&& 15
-    let s1 := e1 >>> 4
+    let s1 := e1 >>> 8
     let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
     let w2 := e2 &&& 15
-    let s2 := e2 >>> 4
-    let slot := packTab2Slot tab sh k
-    slot.1 < 65536 ∧ slot.1 % 256 = s1 ∧ (slot.1 / 256) % 256 = s2 ∧
-    slot.2 < 256 ∧
-    (w1 + w2 ≤ 11 → (slot.2 &&& 63) = w1 + w2 ∧ (slot.2 >>> 6) = 2) ∧
-    (w1 + w2 > 11 → (slot.2 &&& 63) = w1 ∧ (slot.2 >>> 6) = 1)
+    let s2 := e2 >>> 8
+    let e3 := tab (((k <<< (w1 + w2)) &&& 2047) >>> sh)
+    let w3 := e3 &&& 15
+    let s3 := e3 >>> 8
+    let slot := packTab3Slot tab sh k
+    (-2147483648 : Int) ≤ slot ∧ slot < 2147483648 ∧
+    aFxAndInt (aFxShrInt slot 6) 255 = (s1 : Int) ∧
+    (w1 + w2 > 11 → aFxAndInt slot 63 = (w1 : Int) ∧ aFxAndInt (aFxShrInt slot 30) 3 = 1) ∧
+    (w1 + w2 ≤ 11 ∧ w1 + w2 + w3 > 11 →
+      aFxAndInt slot 63 = ((w1 + w2 : Nat) : Int) ∧
+      aFxAndInt (aFxShrInt slot 14) 255 = (s2 : Int) ∧
+      aFxAndInt (aFxShrInt slot 30) 3 = 2) ∧
+    (w1 + w2 + w3 ≤ 11 →
+      aFxAndInt slot 63 = ((w1 + w2 + w3 : Nat) : Int) ∧
+      aFxAndInt (aFxShrInt slot 14) 255 = (s2 : Int) ∧
+      aFxAndInt (aFxShrInt slot 22) 255 = (s3 : Int) ∧
+      aFxAndInt (aFxShrInt slot 30) 3 = 3)
 
 theorem quad4_u32_pair_exact (b0 b1 b2 b3 : Nat) (n1 n2 : Bool)
     (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
@@ -213,24 +233,24 @@ theorem pack_len_1280_exact (width base bl ew : Nat)
     (hw : width ≤ 9) (hb : base < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
     let code : Int := ((bl * 32 + ew : Nat) : Int)
     let packed := zstd_fse_pack_len_1280_typed (width : Int) (base : Int) code
-    0 ≤ packed ∧ packed < 2 ^ 40 ∧
-    packed.toNat % 32 = width + ew ∧
-    (packed.toNat / 2 ^ 5) % 16 = width ∧
-    (packed.toNat / 2 ^ 9) % 32 = ew ∧
-    (packed.toNat / 2 ^ 14) % 512 = base ∧
-    (packed.toNat / 2 ^ 23) = bl
+    0 ≤ packed ∧ packed < 2 ^ 59 ∧
+    packed.toNat % 128 = width + ew ∧
+    (packed.toNat / 2 ^ 7) % 16 = width ∧
+    (packed.toNat / 2 ^ 11) % 32 = ew ∧
+    (packed.toNat / 2 ^ 16) % 512 = base ∧
+    (packed.toNat / 2 ^ 42) = bl
 
 theorem extracted_len_code_1280_lut_exact :
     (∀ c : Fin 36,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (c.val : Int))) ∧
       aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
-        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 512 + rfcLitBase c.val * 8388608 : Nat) : Int)) ∧
+        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 2048 + rfcLitBase c.val * 4398046511104 : Nat) : Int)) ∧
     (∀ c : Fin 53,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (c.val : Int))) ∧
       aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
-        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 512 + rfcMatchBase c.val * 8388608 : Nat) : Int))
+        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 2048 + rfcMatchBase c.val * 4398046511104 : Nat) : Int))
 
 theorem extracted_default_lut_1280_exact :
     (∀ i : Fin 64,
@@ -256,13 +276,24 @@ theorem extracted_decorate_entry_1280_exact :
       zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 1) =
         zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) ∧
       zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) =
-        AVal.int ((s.val + 2 ^ (s.val + 18) : Nat) : Int)) ∧
+        AVal.int ((s.val + 2 ^ (s.val + 19) : Nat) : Int)) ∧
     (∀ s : Fin 53,
       zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 2) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (s.val : Int)))) ∧
     zstd_fse_decorate_entry_1280 (AVal.int 36) (AVal.int 0) = AVal.int 0 ∧
     zstd_fse_decorate_entry_1280 (AVal.int 32) (AVal.int 1) = AVal.int 0 ∧
     zstd_fse_decorate_entry_1280 (AVal.int 53) (AVal.int 2) = AVal.int 0
+
+theorem carry_free_need_1280_exact
+    (ll_w ll_ew ml_w ml_ew of_w of_ow ll_hi ml_hi of_hi : Nat)
+    (hllw : ll_w ≤ 9) (hllew : ll_ew ≤ 16)
+    (hmlw : ml_w ≤ 9) (hmlew : ml_ew ≤ 16)
+    (hofw : of_w ≤ 8) (hofow : of_ow ≤ 31) :
+    let ll := (ll_w + ll_ew) + ll_hi * 128
+    let ml := (ml_w + ml_ew) + ml_hi * 128
+    let of := (of_ow + of_w) + of_hi * 128
+    (ll + ml + of) % 128 = (ll_w + ll_ew) + (ml_w + ml_ew) + (of_ow + of_w) ∧
+    (ll_w + ll_ew) + (ml_w + ml_ew) + (of_ow + of_w) ≤ 89
 
 theorem huff_shifted_cursor_and_sentinel_exact
     (ap sLen w c op oend n0 n1 n2 n3 n4 : Nat)

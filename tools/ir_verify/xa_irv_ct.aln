@@ -1139,7 +1139,7 @@
                (w (cond ((fx= op 41) 1) ((fx= op 389) 2) ((or (fx= op 43) (fx= op 248)) 4) (t 8))))
            (xcb-st-gpr-sc c st idx (nth 1 ins) (nth 2 ins) sc (xcb-idx-disp ins) w (nth 3 ins)))))
       ((xcb-xmm-store-w op)
-       (if (not (fx= al 4))
+       (if (not (or (fx= al 4) (and (fx= op 151) (fx= al 5) (equal (nth 4 ins) 1))))
          (values (xct-viol c (cat (xcb-where c idx) ": malformed XMM/YMM store arity (fail closed)")) (xcb-drop-sv st) 3 nil)
          (xcb-st-xmm c st idx (nth 1 ins) -1 (nth 2 ins) (xcb-xmm-store-w op) (nth 3 ins))))
       ((fx= op 190) (xcb-step-rmw c st ins idx))
@@ -1183,10 +1183,10 @@
 ;; XMM/YMM load (dst xmm, base, disp) with its true width; vcvtps2pd from memory is a floating-point sink.
 ;; Legacy non-VEX SSE loads (81, 95, 97, 114) preserve ymm[255:128]; VEX 256-bit loads overwrite both lanes.
 (def xcb-ld-x ((c xai-cfg-map) st ins (idx i64))
-  (let ((op (nth 0 ins)))
-    (if (not (fx= (xav-list-len ins) 4))
+  (let* ((op (nth 0 ins)) (al (xav-list-len ins)) (v128 (and (fx= op 81) (fx= al 5) (equal (nth 4 ins) 1))))
+    (if (not (or (fx= al 4) v128))
       (values (xct-viol c (cat (xcb-where c idx) ": malformed XMM/YMM load arity (fail closed)")) st 3 nil)
-      (bind (c2 st2 ctl tgt) (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) -1 1 (nth 3 ins) (xcb-xmm-load-w op) nil (if (xcb-xmm-load-vex256-p op) 1 0))
+      (bind (c2 st2 ctl tgt) (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) -1 1 (nth 3 ins) (xcb-xmm-load-w op) nil (cond (v128 2) ((xcb-xmm-load-vex256-p op) 1) (t 0)))
         (if (and (fx= op 134) (not (fx= ctl 3)) (xct-s (xcb-reg st2 (fx+ 16 (nth 1 ins)))))
           (values (xct-viol c2 (cat (xcb-where c idx) ": secret operand to floating-point MIR opcode 134")) st2 ctl tgt)
           (values c2 st2 ctl tgt))))))

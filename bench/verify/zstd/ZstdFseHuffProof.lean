@@ -1192,118 +1192,406 @@ theorem disjoint_slots_implies_prefix_free (depth p1 len1 p2 len2 : Nat)
     rw [Nat.add_mul, Nat.one_mul] at this
     omega
 
-/-- Production bridge for `pack-tab2-meta` (`lib/zstd_huff.aln:146`): the extracted function
-    `zstd_huff_pack_tab2_meta_typed w1 w2` on valid 1-symbol widths (`1 <= w1, w2 <= 11`):
-    1. returns a non-negative byte strictly inside `[0, 256)` (`u8-vec` safe),
-    2. when `w1 + w2 <= 11`, packs `total_bits = w1 + w2` in bits `[5..0]` and `nbBytes = 2` in bits `[7..6]`,
-    3. when `w1 + w2 > 11`, packs `total_bits = w1` in bits `[5..0]` and `nbBytes = 1` in bits `[7..6]`. -/
-theorem extracted_pack_tab2_meta_sound (w1 w2 : Nat)
-    (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11)
-    (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
-    let raw := zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int)
-    let m := raw.toNat
-    0 ≤ raw ∧ m < 256 ∧
-    (w1 + w2 ≤ 11 → (m &&& 63) = w1 + w2 ∧ (m >>> 6) = 2) ∧
-    (w1 + w2 > 11 → (m &&& 63) = w1 ∧ (m >>> 6) = 1) := by
-  have hadd : aFxAddInt (w1 : Int) (w2 : Int) = ((w1 + w2 : Nat) : Int) := by
-    unfold aFxAddInt
-    rw [aFxWrap_eq_self (w1 : Int) (by omega) (by omega),
-        aFxWrap_eq_self (w2 : Int) (by omega) (by omega)]
-    have hcast : (w1 : Int) + (w2 : Int) = ((w1 + w2 : Nat) : Int) := by omega
-    rw [hcast]; exact aFxWrap_eq_self ((w1 + w2 : Nat) : Int) (by omega) (by omega)
-  have hwtot : aFxWrap ((w1 + w2 : Nat) : Int) = ((w1 + w2 : Nat) : Int) :=
-    aFxWrap_eq_self ((w1 + w2 : Nat) : Int) (by omega) (by omega)
-  have hw11 : aFxWrap 11 = 11 := aFxWrap_eq_self 11 (by omega) (by omega)
-  by_cases htot : w1 + w2 ≤ 11
-  · have hcond : ((w1 + w2 : Nat) : Int) ≤ (11 : Int) := by omega
-    have hm : (w1 + w2) ||| 128 = (w1 + w2) + 128 := by
-      have h := pack_or_add (w1 + w2) 2 6 (by omega); simpa using h
-    have hraw : zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int) = ((w1 + w2 + 128 : Nat) : Int) := by
-      unfold zstd_huff_pack_tab2_meta_typed
-      dsimp only
-      rw [hadd, hwtot, hw11]
-      simp only [hcond, ↓reduceDIte]
-      change aFxOrInt ((w1 + w2 : Nat) : Int) ((128 : Nat) : Int) = _
-      rw [aFxOrInt_nat _ _ (by omega) (by omega), hm]
-    dsimp only
-    rw [hraw, Int.toNat_natCast]
-    have hm6 : ∀ x, x &&& 63 = x % 2 ^ 6 := fun x => Nat.and_two_pow_sub_one_eq_mod x 6
-    refine ⟨by omega, by omega, fun _ => ?_, fun h => by omega⟩
-    rw [hm6, Nat.shiftRight_eq_div_pow]
-    exact ⟨by omega, by omega⟩
-  · have hcond : ¬(((w1 + w2 : Nat) : Int) ≤ (11 : Int)) := by omega
-    have hm : w1 ||| 64 = w1 + 64 := by
-      have h := pack_or_add w1 1 6 (by omega); simpa using h
-    have hraw : zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int) = ((w1 + 64 : Nat) : Int) := by
-      unfold zstd_huff_pack_tab2_meta_typed
-      dsimp only
-      rw [hadd, hwtot, hw11]
-      simp only [hcond, ↓reduceDIte]
-      change aFxOrInt (w1 : Int) ((64 : Nat) : Int) = _
-      rw [aFxOrInt_nat _ _ (by omega) (by omega), hm]
-    dsimp only
-    rw [hraw, Int.toNat_natCast]
-    have hm6 : ∀ x, x &&& 63 = x % 2 ^ 6 := fun x => Nat.and_two_pow_sub_one_eq_mod x 6
-    refine ⟨by omega, by omega, fun h => by omega, fun _ => ?_⟩
-    rw [hm6, Nat.shiftRight_eq_div_pow]
-    exact ⟨by omega, by omega⟩
+private theorem fdiv_pos_eq_ediv (x : Int) (d : Nat) (hd : 0 < d) :
+    Int.fdiv x (d : Int) = x / (d : Int) := by
+  have h : (0 : Int) ≤ (d : Int) ∨ (d : Int) ∣ x := Or.inl (by omega)
+  rw [Int.fdiv_eq_ediv]; simp only [h, ↓reduceIte]; omega
 
-/-- Exact specification of the split `(tab2, meta2)` 2-symbol lookup slot built by `build-tab2-loop`
-    (`lib/zstd_huff.aln:151-184`) for 11-bit prefix `k < 2048` from a single-symbol table `tab` of
-    depth `1 <= depth <= 11` (`sh = 11 - depth`), bridged directly to `zstd_huff_pack_tab2_meta_typed`. -/
-def packTab2Slot (tab : Nat → Nat) (sh k : Nat) : Nat × Nat :=
+private theorem pow2_14_eq : (2 : Nat) ^ 14 = 16384 := by
+  have h10 : (2 : Nat) ^ 10 = 1024 := rfl
+  have h4 : (2 : Nat) ^ 4 = 16 := rfl
+  rw [show (14 : Nat) = 10 + 4 from rfl, Nat.pow_add, h10, h4]
+
+private theorem pow2_22_eq : (2 : Nat) ^ 22 = 4194304 := by
+  have h10 : (2 : Nat) ^ 10 = 1024 := rfl
+  have h2 : (2 : Nat) ^ 2 = 4 := rfl
+  rw [show (22 : Nat) = 10 + 10 + 2 from rfl, Nat.pow_add, Nat.pow_add, h10, h2]
+
+private theorem pow2_30_eq : (2 : Nat) ^ 30 = 1073741824 := by
+  have h10 : (2 : Nat) ^ 10 = 1024 := rfl
+  rw [show (30 : Nat) = 10 + 10 + 10 from rfl, Nat.pow_add, Nat.pow_add, h10]
+
+private theorem pow2_31_eq : (2 : Nat) ^ 31 = 2147483648 := by
+  rw [show (31 : Nat) = 30 + 1 from rfl, Nat.pow_add, pow2_30_eq]
+
+private theorem pow2_60_eq : (2 : Nat) ^ 60 = 1152921504606846976 := by
+  rw [show (60 : Nat) = 30 + 30 from rfl, Nat.pow_add, pow2_30_eq]
+
+private theorem pow2_61_eq : (2 : Nat) ^ 61 = 2305843009213693952 := by
+  rw [show (61 : Nat) = 30 + 31 from rfl, Nat.pow_add, pow2_30_eq, pow2_31_eq]
+
+/-- Helper: bitwise OR of a high multiple of `2^k` (`h * 2^k`) with `lo < 2^k` equals addition. -/
+private theorem hi_mul_or_add (lo h k : Nat) (hlo : lo < 2 ^ k) :
+    (h * 2 ^ k) ||| lo = h * 2 ^ k + lo := by
+  rw [Nat.or_comm]
+  have h1 := pack_or_add lo h k hlo
+  rw [Nat.shiftLeft_eq] at h1
+  omega
+
+private theorem aFxAndInt_pow2_sub_one (x : Int) (m k : Nat) (hm : m = 2 ^ k - 1) (hk : k ≤ 8) :
+    aFxAndInt x (m : Int) = x % ((2 ^ k : Nat) : Int) := by
+  have h2k_pos : 0 < 2 ^ k := Nat.two_pow_pos k
+  have h2k_le : 2 ^ k ≤ 256 := Nat.pow_le_pow_right (by omega) hk
+  have hmod_m : Int.emod (m : Int) aFxModVal = (m : Int) :=
+    Int.emod_eq_of_lt (by omega) (by unfold aFxModVal; omega)
+  have hxmod_nonneg : 0 ≤ Int.emod x aFxModVal := Int.emod_nonneg x (by unfold aFxModVal; omega)
+  have htoNat : (Int.emod x aFxModVal).toNat &&& m = (Int.emod x aFxModVal).toNat % (2 ^ k) := by
+    rw [hm]; exact Nat.and_two_pow_sub_one_eq_mod _ k
+  have hdvd : ((2 ^ k : Nat) : Int) ∣ aFxModVal := by
+    have h1 : (2 ^ k : Nat) ∣ 2 ^ 61 := Nat.pow_dvd_pow 2 (by omega)
+    have h2 : aFxModVal = ((2 ^ 61 : Nat) : Int) := by rw [pow2_61_eq]; rfl
+    rw [h2]; exact Int.ofNat_dvd.mpr h1
+  have hrem_eq : Int.ofNat ((Int.emod x aFxModVal).toNat % (2 ^ k)) =
+      x % ((2 ^ k : Nat) : Int) := by
+    change (((Int.emod x aFxModVal).toNat % (2 ^ k) : Nat) : Int) = _
+    rw [Int.natCast_emod, Int.toNat_of_nonneg hxmod_nonneg]
+    exact Int.emod_emod_of_dvd x hdvd
+  unfold aFxAndInt
+  rw [hmod_m, Int.toNat_natCast, htoNat, hrem_eq]
+  have hrem_lo : 0 ≤ x % ((2 ^ k : Nat) : Int) := Int.emod_nonneg x (by omega)
+  have hrem_hi : x % ((2 ^ k : Nat) : Int) < ((2 ^ k : Nat) : Int) := Int.emod_lt_of_pos x (by omega)
+  exact aFxWrap_eq_self _ (by omega) (by omega)
+
+private theorem aFxShrInt_i32_ediv (x : Int) (s d : Nat)
+    (hx1 : -2147483648 ≤ x) (hx2 : x < 2147483648) (hs : s ≤ 30) (hd : 2 ^ s = d) :
+    aFxShrInt x (s : Int) = x / (d : Int) := by
+  subst hd
+  unfold aFxShrInt
+  rw [aFxWrap_eq_self x (by omega) (by omega),
+      aFxWrap_eq_self (s : Int) (by omega) (by omega)]
+  have hms : (Int.emod (s : Int) 64).toNat = s := by
+    change ((s : Int) % 64).toNat = s
+    rw [Int.emod_eq_of_lt (by omega) (by omega)]; exact Int.toNat_natCast s
+  rw [hms]
+  dsimp only
+  have h2pos : 0 < 2 ^ s := Nat.two_pow_pos s
+  have h2p : (0 : Int) < ((2 ^ s : Nat) : Int) := by omega
+  have h2ge1 : (1 : Int) ≤ ((2 ^ s : Nat) : Int) := by omega
+  have h2cast : ((2 : Int) ^ s) = ((2 ^ s : Nat) : Int) := by simp
+  rw [h2cast, fdiv_pos_eq_ediv x (2 ^ s) h2pos]
+  have hfd_lo : -2147483648 ≤ x / ((2 ^ s : Nat) : Int) := by
+    rw [Int.le_ediv_iff_mul_le h2p]
+    have hmul : (2147483648 : Int) * 1 ≤ (2147483648 : Int) * ((2 ^ s : Nat) : Int) :=
+      Int.mul_le_mul_of_nonneg_left h2ge1 (by omega)
+    omega
+  have hfd_hi : x / ((2 ^ s : Nat) : Int) < 2147483648 := by
+    rw [Int.ediv_lt_iff_lt_mul h2p]
+    have hmul : (2147483648 : Int) * 1 ≤ (2147483648 : Int) * ((2 ^ s : Nat) : Int) :=
+      Int.mul_le_mul_of_nonneg_left h2ge1 (by omega)
+    omega
+  exact aFxWrap_eq_self _ (by omega) (by omega)
+
+private theorem tab3_fields_exact (nb s1 s2 s3 nbytes : Nat) (raw : Int)
+    (hnb : nb ≤ 11) (hs1 : s1 < 256) (hs2 : s2 < 256) (hs3 : s3 < 256)
+    (hr1 : -2147483648 ≤ raw) (hr2 : raw < 2147483648)
+    (hcases :
+      (raw = ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 + 1073741824 : Nat) : Int) ∧ nbytes = 1) ∨
+      (raw = ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 : Nat) : Int) - 2147483648 ∧ nbytes = 2) ∨
+      (raw = ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 : Nat) : Int) - 1073741824 ∧ nbytes = 3)) :
+    aFxAndInt raw 63 = (nb : Int) ∧
+    aFxAndInt (aFxShrInt raw 6) 255 = (s1 : Int) ∧
+    aFxAndInt (aFxShrInt raw 14) 255 = (s2 : Int) ∧
+    aFxAndInt (aFxShrInt raw 22) 255 = (s3 : Int) ∧
+    aFxAndInt (aFxShrInt raw 30) 3 = (nbytes : Int) := by
+  rw [show aFxAndInt raw 63 = raw % 64 from aFxAndInt_pow2_sub_one raw 63 6 rfl (by omega),
+      show aFxShrInt raw 6 = raw / 64 from aFxShrInt_i32_ediv raw 6 64 hr1 hr2 (by omega) rfl,
+      show aFxShrInt raw 14 = raw / 16384 from aFxShrInt_i32_ediv raw 14 16384 hr1 hr2 (by omega) pow2_14_eq,
+      show aFxShrInt raw 22 = raw / 4194304 from aFxShrInt_i32_ediv raw 22 4194304 hr1 hr2 (by omega) pow2_22_eq,
+      show aFxShrInt raw 30 = raw / 1073741824 from aFxShrInt_i32_ediv raw 30 1073741824 hr1 hr2 (by omega) pow2_30_eq,
+      show aFxAndInt (raw / 64) 255 = (raw / 64) % 256 from aFxAndInt_pow2_sub_one _ 255 8 rfl (by omega),
+      show aFxAndInt (raw / 16384) 255 = (raw / 16384) % 256 from aFxAndInt_pow2_sub_one _ 255 8 rfl (by omega),
+      show aFxAndInt (raw / 4194304) 255 = (raw / 4194304) % 256 from aFxAndInt_pow2_sub_one _ 255 8 rfl (by omega),
+      show aFxAndInt (raw / 1073741824) 3 = (raw / 1073741824) % 4 from aFxAndInt_pow2_sub_one _ 3 2 rfl (by omega)]
+  rcases hcases with ⟨hraw, hny⟩ | ⟨hraw, hny⟩ | ⟨hraw, hny⟩ <;> (subst hraw; subst hny; refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> omega)
+
+private theorem aFxOrInt_hi_neg (lo hi hiMod : Nat) (hneg : Int)
+    (hlo : lo < 1073741824)
+    (hme : Int.emod hneg aFxModVal = ((hi * 1073741824 : Nat) : Int))
+    (hhi : hi * 1073741824 = hiMod)
+    (hge_base : 1152921504606846976 ≤ hiMod)
+    (hlt_base : hiMod + 1073741824 ≤ 2305843009213693952) :
+    aFxOrInt hneg (lo : Int) = ((hiMod + lo : Nat) : Int) - 2305843009213693952 := by
+  unfold aFxOrInt
+  have hmlo : Int.emod (lo : Int) aFxModVal = (lo : Int) :=
+    Int.emod_eq_of_lt (by omega) (by unfold aFxModVal; omega)
+  rw [hme, hmlo, Int.toNat_natCast, Int.toNat_natCast]
+  have hor_nat := hi_mul_or_add lo hi 30 (by rw [pow2_30_eq]; omega)
+  rw [pow2_30_eq] at hor_nat
+  rw [hor_nat, hhi]
+  unfold aFxWrap aFxHalf aFxModVal
+  have hge : (1152921504606846976 : Int) ≤ ((hiMod + lo : Nat) : Int) := by omega
+  have hlt : ((hiMod + lo : Nat) : Int) < 2305843009213693952 := by omega
+  have hmod : (Int.ofNat (hiMod + lo)).emod 2305843009213693952 = ((hiMod + lo : Nat) : Int) :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg _) hlt
+  dsimp only
+  rw [hmod]; simp only [hge, ↓reduceIte]
+
+private theorem aFxOrInt_neg_2G (lo : Nat) (hlo : lo < 1073741824) :
+    aFxOrInt (-2147483648 : Int) (lo : Int) = (lo : Int) - 2147483648 := by
+  have h := aFxOrInt_hi_neg lo 2147483646 2305843007066210304 (-2147483648) hlo rfl rfl (by omega) (by omega)
+  omega
+
+private theorem aFxOrInt_neg_1G (lo : Nat) (hlo : lo < 1073741824) :
+    aFxOrInt (-1073741824 : Int) (lo : Int) = (lo : Int) - 1073741824 := by
+  have h := aFxOrInt_hi_neg lo 2147483647 2305843008139952128 (-1073741824) hlo rfl rfl (by omega) (by omega)
+  omega
+
+/-- Production bridge for live `pack-tab3-word` (`lib/zstd_huff.aln`, called at all 5 arms of
+    `build-tab3-loop`): proves exact signed `i32` bounds, exact 1/2/3-symbol signed values,
+    zero bits `[5..4]` (`aFxAndInt raw 63 = nb`, justifying shift-without-mask `(u64-shl b (u64 e))`),
+    exact little-endian symbol bytes `s1`/`s2`/`s3` at bit offsets `6`/`14`/`22`, and exact
+    arithmetic-right-shift `nbBytes` recovery `aFxAndInt (aFxShrInt raw 30) 3 = nbytes`. -/
+theorem extracted_pack_tab3_word_sound (nb s1 s2 s3 nbytes : Nat)
+    (hnb_lo : 1 ≤ nb) (hnb_hi : nb ≤ 11)
+    (hs1 : s1 < 256) (hs2 : s2 < 256) (hs3 : s3 < 256)
+    (hny_lo : 1 ≤ nbytes) (hny_hi : nbytes ≤ 3)
+    (h1z : nbytes = 1 → s2 = 0 ∧ s3 = 0)
+    (h2z : nbytes = 2 → s3 = 0) :
+    let raw := zstd_huff_pack_tab3_word_typed (nb : Int) (s1 : Int) (s2 : Int) (s3 : Int) (nbytes : Int)
+    let lo := nb + s1 * 64 + s2 * 16384 + s3 * 4194304
+    (-2147483648 : Int) ≤ raw ∧ raw < 2147483648 ∧
+    (nbytes = 1 → raw = ((lo + 1073741824 : Nat) : Int)) ∧
+    (nbytes = 2 → raw = (lo : Int) - 2147483648) ∧
+    (nbytes = 3 → raw = (lo : Int) - 1073741824) ∧
+    aFxAndInt raw 63 = (nb : Int) ∧
+    aFxAndInt (aFxShrInt raw 6) 255 = (s1 : Int) ∧
+    aFxAndInt (aFxShrInt raw 14) 255 = (s2 : Int) ∧
+    aFxAndInt (aFxShrInt raw 22) 255 = (s3 : Int) ∧
+    aFxAndInt (aFxShrInt raw 30) 3 = (nbytes : Int) := by
+  have hlo1 : (s1 * 64) ||| nb = nb + s1 * 64 := by
+    have h := hi_mul_or_add nb s1 6 (by omega)
+    rw [show (2 : Nat) ^ 6 = 64 from rfl] at h; rw [h]; exact Nat.add_comm _ _
+  have hlo2 : (s2 * 16384) ||| (nb + s1 * 64) = nb + s1 * 64 + s2 * 16384 := by
+    have h := hi_mul_or_add (nb + s1 * 64) s2 14 (by rw [pow2_14_eq]; omega)
+    rw [pow2_14_eq] at h; rw [h]; exact Nat.add_comm _ _
+  have hlo3 : (s3 * 4194304) ||| (nb + s1 * 64 + s2 * 16384) =
+      nb + s1 * 64 + s2 * 16384 + s3 * 4194304 := by
+    have h := hi_mul_or_add (nb + s1 * 64 + s2 * 16384) s3 22 (by rw [pow2_22_eq]; omega)
+    rw [pow2_22_eq] at h; rw [h]; exact Nat.add_comm _ _
+  have hs1sh : aFxShlInt (s1 : Int) 6 = ((s1 * 64 : Nat) : Int) := by
+    change aFxShlInt (s1 : Int) ((6 : Nat) : Int) = _
+    rw [aFxShlInt_nat s1 6 (by rw [pow2_60_eq]; omega) (by omega) (by rw [pow2_60_eq]; omega), Nat.shiftLeft_eq]
+  have hs2sh : aFxShlInt (s2 : Int) 14 = ((s2 * 16384 : Nat) : Int) := by
+    change aFxShlInt (s2 : Int) ((14 : Nat) : Int) = _
+    rw [aFxShlInt_nat s2 14 (by rw [pow2_60_eq]; omega) (by omega) (by rw [pow2_14_eq, pow2_60_eq]; omega), Nat.shiftLeft_eq, pow2_14_eq]
+  have hs3sh : aFxShlInt (s3 : Int) 22 = ((s3 * 4194304 : Nat) : Int) := by
+    change aFxShlInt (s3 : Int) ((22 : Nat) : Int) = _
+    rw [aFxShlInt_nat s3 22 (by rw [pow2_60_eq]; omega) (by omega) (by rw [pow2_22_eq, pow2_60_eq]; omega), Nat.shiftLeft_eq, pow2_22_eq]
+  have hor1 : aFxOrInt ((s1 * 64 : Nat) : Int) (nb : Int) = ((nb + s1 * 64 : Nat) : Int) := by
+    rw [aFxOrInt_nat _ _ (by rw [pow2_60_eq]; omega) (by rw [pow2_60_eq]; omega), hlo1]
+  have hor2 : aFxOrInt ((s2 * 16384 : Nat) : Int) ((nb + s1 * 64 : Nat) : Int) =
+      ((nb + s1 * 64 + s2 * 16384 : Nat) : Int) := by
+    rw [aFxOrInt_nat _ _ (by rw [pow2_60_eq]; omega) (by rw [pow2_60_eq]; omega), hlo2]
+  have hor3 : aFxOrInt ((s3 * 4194304 : Nat) : Int) ((nb + s1 * 64 + s2 * 16384 : Nat) : Int) =
+      ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 : Nat) : Int) := by
+    rw [aFxOrInt_nat _ _ (by rw [pow2_60_eq]; omega) (by rw [pow2_60_eq]; omega), hlo3]
+  have hmain : ∀ (raw : Int),
+      raw = zstd_huff_pack_tab3_word_typed (nb : Int) (s1 : Int) (s2 : Int) (s3 : Int) (nbytes : Int) →
+      (-2147483648 : Int) ≤ raw ∧ raw < 2147483648 ∧
+      (nbytes = 1 → raw = ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 + 1073741824 : Nat) : Int)) ∧
+      (nbytes = 2 → raw = ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 : Nat) : Int) - 2147483648) ∧
+      (nbytes = 3 → raw = ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 : Nat) : Int) - 1073741824) ∧
+      aFxAndInt raw 63 = (nb : Int) ∧
+      aFxAndInt (aFxShrInt raw 6) 255 = (s1 : Int) ∧
+      aFxAndInt (aFxShrInt raw 14) 255 = (s2 : Int) ∧
+      aFxAndInt (aFxShrInt raw 22) 255 = (s3 : Int) ∧
+      aFxAndInt (aFxShrInt raw 30) 3 = (nbytes : Int) := by
+    intro raw hraw_def
+    have hny_cases : nbytes = 1 ∨ nbytes = 2 ∨ nbytes = 3 := by omega
+    rcases hny_cases with h1 | h2 | h3
+    · subst h1
+      have ⟨hs2z, hs3z⟩ := h1z rfl
+      subst hs2z; subst hs3z
+      have hraw : raw = ((nb + s1 * 64 + 1073741824 : Nat) : Int) := by
+        rw [hraw_def]; unfold zstd_huff_pack_tab3_word_typed
+        have heq1 : aFxWrap ((1 : Nat) : Int) = aFxWrap 1 := rfl
+        simp only [heq1, ↓reduceDIte]
+        rw [hs1sh, hor1]
+        change aFxOrInt ((1073741824 : Nat) : Int) ((nb + s1 * 64 : Nat) : Int) = _
+        rw [aFxOrInt_nat _ _ (by rw [pow2_60_eq]; omega) (by rw [pow2_60_eq]; omega)]
+        have hhi := hi_mul_or_add (nb + s1 * 64) 1 30 (by rw [pow2_30_eq]; omega)
+        rw [pow2_30_eq, Nat.one_mul] at hhi
+        rw [hhi, Nat.add_comm]
+      clear hraw_def hlo1 hlo2 hlo3 hs1sh hs2sh hs3sh hor1 hor2 hor3 h1z h2z
+      have hr1 : (-2147483648 : Int) ≤ raw := by rw [hraw]; omega
+      have hr2 : raw < 2147483648 := by rw [hraw]; omega
+      have hreq : raw = ((nb + s1 * 64 + 0 * 16384 + 0 * 4194304 + 1073741824 : Nat) : Int) := by
+        simpa using hraw
+      have hf := tab3_fields_exact nb s1 0 0 1 raw hnb_hi hs1 (Nat.zero_lt_succ 255) (Nat.zero_lt_succ 255) hr1 hr2 (Or.inl ⟨hreq, rfl⟩)
+      exact ⟨hr1, hr2, fun _ => hreq, fun h => absurd h (by decide), fun h => absurd h (by decide), hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2⟩
+    · subst h2
+      have hs3z := h2z rfl
+      subst hs3z
+      have hsub : aFxSubInt ((2 : Nat) : Int) 4 = (-2 : Int) := rfl
+      have hsh30 : aFxShlInt (-2 : Int) 30 = (-2147483648 : Int) := rfl
+      have hraw : raw = ((nb + s1 * 64 + s2 * 16384 : Nat) : Int) - 2147483648 := by
+        rw [hraw_def]; unfold zstd_huff_pack_tab3_word_typed
+        have hne : ¬ (aFxWrap ((2 : Nat) : Int) = aFxWrap 1) := by
+          rw [show aFxWrap ((2 : Nat) : Int) = 2 from rfl, show aFxWrap 1 = 1 from rfl]; omega
+        simp only [hne, ↓reduceDIte]
+        rw [hsub, hsh30, hs1sh, hor1, hs2sh, hor2, hs3sh, hor3,
+            aFxOrInt_neg_2G _ (by clear hraw_def hsub hsh30 hne hlo1 hlo2 hlo3 hs1sh hs2sh hs3sh hor1 hor2 hor3; omega)]
+        omega
+      clear hraw_def hsub hsh30 hlo1 hlo2 hlo3 hs1sh hs2sh hs3sh hor1 hor2 hor3 h1z h2z
+      have hr1 : (-2147483648 : Int) ≤ raw := by rw [hraw]; omega
+      have hr2 : raw < 2147483648 := by rw [hraw]; omega
+      have hreq : raw = ((nb + s1 * 64 + s2 * 16384 + 0 * 4194304 : Nat) : Int) - 2147483648 := by
+        simpa using hraw
+      have hf := tab3_fields_exact nb s1 s2 0 2 raw hnb_hi hs1 hs2 (Nat.zero_lt_succ 255) hr1 hr2 (Or.inr (Or.inl ⟨hreq, rfl⟩))
+      exact ⟨hr1, hr2, fun h => absurd h (by decide), fun _ => hreq, fun h => absurd h (by decide), hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2⟩
+    · subst h3
+      have hsub : aFxSubInt ((3 : Nat) : Int) 4 = (-1 : Int) := rfl
+      have hsh30 : aFxShlInt (-1 : Int) 30 = (-1073741824 : Int) := rfl
+      have hraw : raw = ((nb + s1 * 64 + s2 * 16384 + s3 * 4194304 : Nat) : Int) - 1073741824 := by
+        rw [hraw_def]; unfold zstd_huff_pack_tab3_word_typed
+        have hne : ¬ (aFxWrap ((3 : Nat) : Int) = aFxWrap 1) := by
+          rw [show aFxWrap ((3 : Nat) : Int) = 3 from rfl, show aFxWrap 1 = 1 from rfl]; omega
+        simp only [hne, ↓reduceDIte]
+        rw [hsub, hsh30, hs1sh, hor1, hs2sh, hor2, hs3sh, hor3,
+            aFxOrInt_neg_1G _ (by clear hraw_def hsub hsh30 hne hlo1 hlo2 hlo3 hs1sh hs2sh hs3sh hor1 hor2 hor3; omega)]
+      clear hraw_def hsub hsh30 hlo1 hlo2 hlo3 hs1sh hs2sh hs3sh hor1 hor2 hor3 h1z h2z
+      have hr1 : (-2147483648 : Int) ≤ raw := by rw [hraw]; omega
+      have hr2 : raw < 2147483648 := by rw [hraw]; omega
+      have hf := tab3_fields_exact nb s1 s2 s3 3 raw hnb_hi hs1 hs2 hs3 hr1 hr2 (Or.inr (Or.inr ⟨hraw, rfl⟩))
+      exact ⟨hr1, hr2, fun h => absurd h (by decide), fun h => absurd h (by decide), fun _ => hraw, hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2⟩
+  exact hmain _ rfl
+
+/-- Exact specification of the 3-symbol 32-bit lookup word built by `build-tab3-loop`
+    (`lib/zstd_huff.aln`) for 11-bit prefix `k < 2048` from a single-symbol table `tab` of
+    depth `1 <= depth <= 11` (`sh = 11 - depth`, `sym = e >>> 8`, `w = e &&& 15`),
+    bridged directly to live `zstd_huff_pack_tab3_word_typed`. -/
+def packTab3Slot (tab : Nat → Nat) (sh k : Nat) : Int :=
   let e1 := tab (k >>> sh)
   let w1 := e1 &&& 15
-  let s1 := e1 >>> 4
-  let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
-  let w2 := e2 &&& 15
-  let s2 := e2 >>> 4
-  (s1 ||| (s2 <<< 8), (zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int)).toNat)
+  let s1 := e1 >>> 8
+  if w1 ≥ 11 then
+    zstd_huff_pack_tab3_word_typed (w1 : Int) (s1 : Int) 0 0 1
+  else
+    let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
+    let w2 := e2 &&& 15
+    let s2 := e2 >>> 8
+    let tot2 := w1 + w2
+    if tot2 > 11 then
+      zstd_huff_pack_tab3_word_typed (w1 : Int) (s1 : Int) 0 0 1
+    else if tot2 = 11 then
+      zstd_huff_pack_tab3_word_typed 11 (s1 : Int) (s2 : Int) 0 2
+    else
+      let e3 := tab (((k <<< tot2) &&& 2047) >>> sh)
+      let w3 := e3 &&& 15
+      let s3 := e3 >>> 8
+      let tot3 := tot2 + w3
+      if tot3 > 11 then
+        zstd_huff_pack_tab3_word_typed (tot2 : Int) (s1 : Int) (s2 : Int) 0 2
+      else
+        zstd_huff_pack_tab3_word_typed (tot3 : Int) (s1 : Int) (s2 : Int) (s3 : Int) 3
 
-/-- Unpacked 1- or 2-symbol decode semantics of `packTab2Slot` on any 11-bit prefix `k < 2048`
-    over a valid depth-`1..11` single-symbol Huffman table `tab`: both table lookups stay strictly
-    in bounds `< 2^depth`, `tab2` holds exact little-endian `(s1, s2)` `< 65536`, and `meta2` matches
-    `extracted_pack_tab2_meta_sound`. -/
-theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
+/-- Unpacked 1-, 2-, or 3-symbol decode semantics of `packTab3Slot` on any 11-bit prefix `k < 2048`
+    over a valid depth-`1..11` single-symbol Huffman table `tab`: all table lookups stay strictly
+    in bounds `< 2^depth`, the resulting word fits losslessly in signed `i32`, and every bitfield
+    matches `extracted_pack_tab3_word_sound` across all three multi-symbol cases. -/
+theorem pack_tab3_slot_exact (tab : Nat → Nat) (depth k : Nat)
     (hd1 : 1 ≤ depth) (hd11 : depth ≤ 11) (hk : k < 2048)
     (hvalid : ∀ idx < 2 ^ depth,
       let e := tab idx
-      (e >>> 4) < 256 ∧ 1 ≤ (e &&& 15) ∧ (e &&& 15) ≤ depth) :
+      (e >>> 8) < 256 ∧ 1 ≤ (e &&& 15) ∧ (e &&& 15) ≤ depth) :
     let sh := 11 - depth
     let e1 := tab (k >>> sh)
     let w1 := e1 &&& 15
-    let s1 := e1 >>> 4
+    let s1 := e1 >>> 8
     let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
     let w2 := e2 &&& 15
-    let s2 := e2 >>> 4
-    let slot := packTab2Slot tab sh k
-    slot.1 < 65536 ∧ slot.1 % 256 = s1 ∧ (slot.1 / 256) % 256 = s2 ∧
-    slot.2 < 256 ∧
-    (w1 + w2 ≤ 11 → (slot.2 &&& 63) = w1 + w2 ∧ (slot.2 >>> 6) = 2) ∧
-    (w1 + w2 > 11 → (slot.2 &&& 63) = w1 ∧ (slot.2 >>> 6) = 1) := by
-  intro sh e1 w1 s1 e2 w2 s2 slot
+    let s2 := e2 >>> 8
+    let e3 := tab (((k <<< (w1 + w2)) &&& 2047) >>> sh)
+    let w3 := e3 &&& 15
+    let s3 := e3 >>> 8
+    let slot := packTab3Slot tab sh k
+    (-2147483648 : Int) ≤ slot ∧ slot < 2147483648 ∧
+    aFxAndInt (aFxShrInt slot 6) 255 = (s1 : Int) ∧
+    (w1 + w2 > 11 → aFxAndInt slot 63 = (w1 : Int) ∧ aFxAndInt (aFxShrInt slot 30) 3 = 1) ∧
+    (w1 + w2 ≤ 11 ∧ w1 + w2 + w3 > 11 →
+      aFxAndInt slot 63 = ((w1 + w2 : Nat) : Int) ∧
+      aFxAndInt (aFxShrInt slot 14) 255 = (s2 : Int) ∧
+      aFxAndInt (aFxShrInt slot 30) 3 = 2) ∧
+    (w1 + w2 + w3 ≤ 11 →
+      aFxAndInt slot 63 = ((w1 + w2 + w3 : Nat) : Int) ∧
+      aFxAndInt (aFxShrInt slot 14) 255 = (s2 : Int) ∧
+      aFxAndInt (aFxShrInt slot 22) 255 = (s3 : Int) ∧
+      aFxAndInt (aFxShrInt slot 30) 3 = 3) := by
+  intro sh e1 w1 s1 e2 w2 s2 e3 w3 s3
+  dsimp only
   have hsh_pow : 2 ^ sh * 2 ^ depth = 2048 := by
     rw [← Nat.pow_add]; have : sh + depth = 11 := by omega
     rw [this]
   have hidx1 : k >>> sh < 2 ^ depth := by
     rw [Nat.shiftRight_eq_div_pow]
     exact Nat.div_lt_of_lt_mul (by rw [hsh_pow]; exact hk)
-  have hidx2 : ((k <<< w1) &&& 2047) >>> sh < 2 ^ depth := by
-    have hlt2048 : (k <<< w1) &&& 2047 < 2048 := by
-      have : (k <<< w1) &&& (2 ^ 11 - 1) = (k <<< w1) % 2 ^ 11 :=
-        Nat.and_two_pow_sub_one_eq_mod _ 11
-      change (k <<< w1) &&& (2 ^ 11 - 1) < 2048
+  have hidx_mask : ∀ x, (x &&& 2047) >>> sh < 2 ^ depth := by
+    intro x
+    have hlt2048 : x &&& 2047 < 2048 := by
+      have : x &&& (2 ^ 11 - 1) = x % 2 ^ 11 := Nat.and_two_pow_sub_one_eq_mod x 11
+      change x &&& (2 ^ 11 - 1) < 2048
       rw [this]; exact Nat.mod_lt _ (by decide)
     rw [Nat.shiftRight_eq_div_pow]
     exact Nat.div_lt_of_lt_mul (by rw [hsh_pow]; exact hlt2048)
   have ⟨hs1, hw1_lo, hw1_hi⟩ := hvalid _ hidx1
-  have ⟨hs2, hw2_lo, hw2_hi⟩ := hvalid _ hidx2
-  have hv : s1 ||| (s2 <<< 8) = s1 + s2 * 256 := pack_or_add s1 s2 8 hs1
-  have hmain := extracted_pack_tab2_meta_sound w1 w2 hw1_lo (Nat.le_trans hw1_hi hd11)
-                  hw2_lo (Nat.le_trans hw2_hi hd11)
-  change (s1 ||| (s2 <<< 8)) < 65536 ∧ (s1 ||| (s2 <<< 8)) % 256 = s1 ∧ ((s1 ||| (s2 <<< 8)) / 256) % 256 = s2 ∧ _
-  rw [hv]
-  exact ⟨by omega, by omega, by omega, hmain.2.1, hmain.2.2.1, hmain.2.2.2⟩
+  have ⟨hs2, hw2_lo, hw2_hi⟩ := hvalid _ (hidx_mask (k <<< w1))
+  have ⟨hs3, hw3_lo, hw3_hi⟩ := hvalid _ (hidx_mask (k <<< (w1 + w2)))
+  have hw1_lo' : 1 ≤ w1 := hw1_lo
+  have hw2_lo' : 1 ≤ w2 := hw2_lo
+  have hw3_lo' : 1 ≤ w3 := hw3_lo
+  have hw1_11 : w1 ≤ 11 := Nat.le_trans hw1_hi hd11
+  have hw2_11 : w2 ≤ 11 := Nat.le_trans hw2_hi hd11
+  have hw3_11 : w3 ≤ 11 := Nat.le_trans hw3_hi hd11
+  have hrun : ∀ (r : Int), r = packTab3Slot tab sh k →
+      -2147483648 ≤ r ∧ r < 2147483648 ∧
+      aFxAndInt (aFxShrInt r 6) 255 = (s1 : Int) ∧
+      (w1 + w2 > 11 → aFxAndInt r 63 = (w1 : Int) ∧ aFxAndInt (aFxShrInt r 30) 3 = 1) ∧
+      (w1 + w2 ≤ 11 ∧ w1 + w2 + w3 > 11 →
+        aFxAndInt r 63 = ((w1 + w2 : Nat) : Int) ∧
+        aFxAndInt (aFxShrInt r 14) 255 = (s2 : Int) ∧
+        aFxAndInt (aFxShrInt r 30) 3 = 2) ∧
+      (w1 + w2 + w3 ≤ 11 →
+        aFxAndInt r 63 = ((w1 + w2 + w3 : Nat) : Int) ∧
+        aFxAndInt (aFxShrInt r 14) 255 = (s2 : Int) ∧
+        aFxAndInt (aFxShrInt r 22) 255 = (s3 : Int) ∧
+        aFxAndInt (aFxShrInt r 30) 3 = 3) := by
+    intro r hr
+    by_cases hw11 : w1 ≥ 11
+    · have hsp : r = zstd_huff_pack_tab3_word_typed (w1 : Int) (s1 : Int) ((0 : Nat) : Int) ((0 : Nat) : Int) ((1 : Nat) : Int) := by
+        rw [hr]; unfold packTab3Slot; dsimp only; dsimp only [w1, e1] at hw11; simp only [hw11, ↓reduceIte]; rfl
+      have ⟨hb1, hb2, _, _, _, hnb, hs1', _, _, hny⟩ :=
+        extracted_pack_tab3_word_sound w1 s1 0 0 1 hw1_lo' hw1_11 hs1 (by decide) (by decide) (by decide) (by decide) (fun _ => ⟨rfl, rfl⟩) (fun h => absurd h (by decide))
+      rw [← hsp] at hb1 hb2 hnb hs1' hny
+      exact ⟨hb1, hb2, hs1', fun _ => ⟨hnb, hny⟩, fun h => by omega, fun h => by omega⟩
+    · by_cases hgt2 : w1 + w2 > 11
+      · have hsp : r = zstd_huff_pack_tab3_word_typed (w1 : Int) (s1 : Int) ((0 : Nat) : Int) ((0 : Nat) : Int) ((1 : Nat) : Int) := by
+          rw [hr]; unfold packTab3Slot; dsimp only; dsimp only [w1, w2, e1, e2] at hw11 hgt2; simp only [hw11, hgt2, ↓reduceIte]; rfl
+        have ⟨hb1, hb2, _, _, _, hnb, hs1', _, _, hny⟩ :=
+          extracted_pack_tab3_word_sound w1 s1 0 0 1 hw1_lo' hw1_11 hs1 (by decide) (by decide) (by decide) (by decide) (fun _ => ⟨rfl, rfl⟩) (fun h => absurd h (by decide))
+        rw [← hsp] at hb1 hb2 hnb hs1' hny
+        exact ⟨hb1, hb2, hs1', fun _ => ⟨hnb, hny⟩, fun h => by omega, fun h => by omega⟩
+      · by_cases heq2 : w1 + w2 = 11
+        · have hsp : r = zstd_huff_pack_tab3_word_typed ((11 : Nat) : Int) (s1 : Int) (s2 : Int) ((0 : Nat) : Int) ((2 : Nat) : Int) := by
+            rw [hr]; unfold packTab3Slot; dsimp only; dsimp only [w1, w2, e1, e2] at hw11 heq2; simp only [hw11, heq2, ↓reduceIte]; rfl
+          have ⟨hb1, hb2, _, _, _, hnb, hs1', hs2', _, hny⟩ :=
+            extracted_pack_tab3_word_sound 11 s1 s2 0 2 (by decide) (by decide) hs1 hs2 (by decide) (by decide) (by decide) (fun h => absurd h (by decide)) (fun _ => rfl)
+          rw [← hsp] at hb1 hb2 hnb hs1' hs2' hny
+          refine ⟨hb1, hb2, hs1', fun h => by omega, fun _ => ?_, fun h => by omega⟩
+          rw [heq2]; exact ⟨hnb, hs2', hny⟩
+        · by_cases hgt3 : w1 + w2 + w3 > 11
+          · have hsp : r = zstd_huff_pack_tab3_word_typed ((w1 + w2 : Nat) : Int) (s1 : Int) (s2 : Int) ((0 : Nat) : Int) ((2 : Nat) : Int) := by
+              rw [hr]; unfold packTab3Slot; dsimp only; dsimp only [w1, w2, w3, e1, e2, e3] at hw11 hgt2 heq2 hgt3; simp only [hw11, hgt2, heq2, hgt3, ↓reduceIte]; rfl
+            have ⟨hb1, hb2, _, _, _, hnb, hs1', hs2', _, hny⟩ :=
+              extracted_pack_tab3_word_sound (w1 + w2) s1 s2 0 2 (by omega) (by omega) hs1 hs2 (by decide) (by decide) (by decide) (fun h => absurd h (by decide)) (fun _ => rfl)
+            rw [← hsp] at hb1 hb2 hnb hs1' hs2' hny
+            exact ⟨hb1, hb2, hs1', fun h => by omega, fun _ => ⟨hnb, hs2', hny⟩, fun h => by omega⟩
+          · have hsp : r = zstd_huff_pack_tab3_word_typed ((w1 + w2 + w3 : Nat) : Int) (s1 : Int) (s2 : Int) (s3 : Int) ((3 : Nat) : Int) := by
+              rw [hr]; unfold packTab3Slot; dsimp only; dsimp only [w1, w2, w3, e1, e2, e3] at hw11 hgt2 heq2 hgt3; simp only [hw11, hgt2, heq2, hgt3, ↓reduceIte]; rfl
+            have ⟨hb1, hb2, _, _, _, hnb, hs1', hs2', hs3', hny⟩ :=
+              extracted_pack_tab3_word_sound (w1 + w2 + w3) s1 s2 s3 3 (by omega) (by omega) hs1 hs2 hs3 (by decide) (by decide) (fun h => absurd h (by decide)) (fun h => absurd h (by decide))
+            rw [← hsp] at hb1 hb2 hnb hs1' hs2' hs3' hny
+            exact ⟨hb1, hb2, hs1', fun h => by omega, fun h => by omega, fun _ => ⟨hnb, hs2', hs3', hny⟩⟩
+  exact hrun (packTab3Slot tab sh k) rfl
 
 /-- Arithmetic model lemma (distinct from extracted-function proofs above) for Wave 15's pre-biased
     Huffman cursor `ap57 = ap - 57`, entry bound `ap57 <= (sLen - 8) * 8`, live pre-shift sentinel
@@ -1533,12 +1821,12 @@ theorem pack_len_1280_exact (width base bl ew : Nat)
     (hw : width ≤ 9) (hb : base < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
     let code : Int := ((bl * 32 + ew : Nat) : Int)
     let packed := zstd_fse_pack_len_1280_typed (width : Int) (base : Int) code
-    0 ≤ packed ∧ packed < 2 ^ 40 ∧
-    packed.toNat % 32 = width + ew ∧
-    (packed.toNat / 2 ^ 5) % 16 = width ∧
-    (packed.toNat / 2 ^ 9) % 32 = ew ∧
-    (packed.toNat / 2 ^ 14) % 512 = base ∧
-    (packed.toNat / 2 ^ 23) = bl := by
+    0 ≤ packed ∧ packed < 2 ^ 59 ∧
+    packed.toNat % 128 = width + ew ∧
+    (packed.toNat / 2 ^ 7) % 16 = width ∧
+    (packed.toNat / 2 ^ 11) % 32 = ew ∧
+    (packed.toNat / 2 ^ 16) % 512 = base ∧
+    (packed.toNat / 2 ^ 42) = bl := by
   intro code packed
   have hcode_lt : bl * 32 + ew < 2 ^ 60 := by omega
   have hew_eq : aFxAndInt code 31 = (ew : Int) := by
@@ -1561,66 +1849,66 @@ theorem pack_len_1280_exact (width base bl ew : Nat)
     have hc : (width : Int) + (ew : Int) = ((width + ew : Nat) : Int) := by omega
     rw [hc]
     exact aFxWrap_eq_self ((width + ew : Nat) : Int) (by omega) (by omega)
-  have hsh23 : aFxShlInt (bl : Int) ((23 : Nat) : Int) = ((bl <<< 23 : Nat) : Int) :=
-    aFxShlInt_nat bl 23 (by omega) (by omega) (by omega)
-  have hsh14 : aFxShlInt (base : Int) ((14 : Nat) : Int) = ((base <<< 14 : Nat) : Int) :=
-    aFxShlInt_nat base 14 (by omega) (by omega) (by omega)
-  have hsh9 : aFxShlInt (ew : Int) ((9 : Nat) : Int) = ((ew <<< 9 : Nat) : Int) :=
-    aFxShlInt_nat ew 9 (by omega) (by omega) (by omega)
-  have hsh5 : aFxShlInt (width : Int) ((5 : Nat) : Int) = ((width <<< 5 : Nat) : Int) :=
-    aFxShlInt_nat width 5 (by omega) (by omega) (by omega)
-  have hbl_v : bl <<< 23 = bl * 2 ^ 23 := Nat.shiftLeft_eq _ _
-  have hbase_v : base <<< 14 = base * 2 ^ 14 := Nat.shiftLeft_eq _ _
-  have hew_v : ew <<< 9 = ew * 2 ^ 9 := Nat.shiftLeft_eq _ _
-  have hw_v : width <<< 5 = width * 2 ^ 5 := Nat.shiftLeft_eq _ _
-  have ho1 : (base <<< 14) ||| (bl <<< 23) = base * 2 ^ 14 + bl * 2 ^ 23 := by
-    rw [pack_or_add _ _ 23 (by rw [hbase_v]; omega), hbase_v]
-  have ho2 : (ew <<< 9) ||| (base * 2 ^ 14 + bl * 2 ^ 23) =
-      ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 := by
-    have hf : base * 2 ^ 14 + bl * 2 ^ 23 = (base + bl * 2 ^ 9) <<< 14 := by
+  have hsh42 : aFxShlInt (bl : Int) ((42 : Nat) : Int) = ((bl <<< 42 : Nat) : Int) :=
+    aFxShlInt_nat bl 42 (by omega) (by omega) (by omega)
+  have hsh16 : aFxShlInt (base : Int) ((16 : Nat) : Int) = ((base <<< 16 : Nat) : Int) :=
+    aFxShlInt_nat base 16 (by omega) (by omega) (by omega)
+  have hsh11 : aFxShlInt (ew : Int) ((11 : Nat) : Int) = ((ew <<< 11 : Nat) : Int) :=
+    aFxShlInt_nat ew 11 (by omega) (by omega) (by omega)
+  have hsh7 : aFxShlInt (width : Int) ((7 : Nat) : Int) = ((width <<< 7 : Nat) : Int) :=
+    aFxShlInt_nat width 7 (by omega) (by omega) (by omega)
+  have hbl_v : bl <<< 42 = bl * 2 ^ 42 := Nat.shiftLeft_eq _ _
+  have hbase_v : base <<< 16 = base * 2 ^ 16 := Nat.shiftLeft_eq _ _
+  have hew_v : ew <<< 11 = ew * 2 ^ 11 := Nat.shiftLeft_eq _ _
+  have hw_v : width <<< 7 = width * 2 ^ 7 := Nat.shiftLeft_eq _ _
+  have ho1 : (base <<< 16) ||| (bl <<< 42) = base * 2 ^ 16 + bl * 2 ^ 42 := by
+    rw [pack_or_add _ _ 42 (by rw [hbase_v]; omega), hbase_v]
+  have ho2 : (ew <<< 11) ||| (base * 2 ^ 16 + bl * 2 ^ 42) =
+      ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42 := by
+    have hf : base * 2 ^ 16 + bl * 2 ^ 42 = (base + bl * 2 ^ 26) <<< 16 := by
       rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add]
-    rw [hf, pack_or_add _ _ 14 (by rw [hew_v]; omega), hew_v, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add, Nat.add_assoc]
-  have ho3 : (width <<< 5) ||| (ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23) =
-      width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 := by
-    have hf : ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 =
-        (ew + base * 2 ^ 5 + bl * 2 ^ 14) <<< 9 := by
+    rw [hf, pack_or_add _ _ 16 (by rw [hew_v]; omega), hew_v, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add, Nat.add_assoc]
+  have ho3 : (width <<< 7) ||| (ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42) =
+      width * 2 ^ 7 + ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42 := by
+    have hf : ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42 =
+        (ew + base * 2 ^ 5 + bl * 2 ^ 31) <<< 11 := by
       rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add]
-    rw [hf, pack_or_add _ _ 9 (by rw [hw_v]; omega), hw_v, Nat.add_mul, Nat.add_mul,
+    rw [hf, pack_or_add _ _ 11 (by rw [hw_v]; omega), hw_v, Nat.add_mul, Nat.add_mul,
         Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.add_assoc, ← Nat.add_assoc]
-  have ho4 : (width + ew) ||| (width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23) =
-      (width + ew) + width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 := by
-    have hf : width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 =
-        (width + ew * 2 ^ 4 + base * 2 ^ 9 + bl * 2 ^ 18) <<< 5 := by
+  have ho4 : (width + ew) ||| (width * 2 ^ 7 + ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42) =
+      (width + ew) + width * 2 ^ 7 + ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42 := by
+    have hf : width * 2 ^ 7 + ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42 =
+        (width + ew * 2 ^ 4 + base * 2 ^ 9 + bl * 2 ^ 35) <<< 7 := by
       rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.add_mul, Nat.add_mul,
           Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add]
-    rw [hf, pack_or_add _ _ 5 (by omega), Nat.add_mul, Nat.add_mul, Nat.add_mul,
+    rw [hf, pack_or_add _ _ 7 (by omega), Nat.add_mul, Nat.add_mul, Nat.add_mul,
         Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add,
         ← Nat.add_assoc, ← Nat.add_assoc, ← Nat.add_assoc]
-  have hraw : packed = (((width + ew) + width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 : Nat) : Int) := by
+  have hraw : packed = (((width + ew) + width * 2 ^ 7 + ew * 2 ^ 11 + base * 2 ^ 16 + bl * 2 ^ 42 : Nat) : Int) := by
     change zstd_fse_pack_len_1280_typed (width : Int) (base : Int) code = _
     unfold zstd_fse_pack_len_1280_typed
     dsimp only
     rw [hew_eq, hbl_eq, hwe]
     change aFxOrInt ((width + ew : Nat) : Int)
-             (aFxOrInt (aFxShlInt (width : Int) ((5 : Nat) : Int))
-               (aFxOrInt (aFxShlInt (ew : Int) ((9 : Nat) : Int))
-                 (aFxOrInt (aFxShlInt (base : Int) ((14 : Nat) : Int))
-                   (aFxShlInt (bl : Int) ((23 : Nat) : Int))))) = _
-    rw [hsh23, hsh14, hsh9, hsh5,
+             (aFxOrInt (aFxShlInt (width : Int) ((7 : Nat) : Int))
+               (aFxOrInt (aFxShlInt (ew : Int) ((11 : Nat) : Int))
+                 (aFxOrInt (aFxShlInt (base : Int) ((16 : Nat) : Int))
+                   (aFxShlInt (bl : Int) ((42 : Nat) : Int))))) = _
+    rw [hsh42, hsh16, hsh11, hsh7,
         aFxOrInt_nat _ _ (by rw [hbase_v]; omega) (by rw [hbl_v]; omega), ho1,
         aFxOrInt_nat _ _ (by rw [hew_v]; omega) (by omega), ho2,
         aFxOrInt_nat _ _ (by rw [hw_v]; omega) (by omega), ho3,
         aFxOrInt_nat _ _ (by omega) (by omega), ho4]
   rw [hraw, Int.toNat_natCast]
-  clear hew_eq hbl_eq hwe hsh23 hsh14 hsh9 hsh5 hbl_v hbase_v hew_v hw_v ho1 ho2 ho3 ho4 hraw
+  clear hew_eq hbl_eq hwe hsh42 hsh16 hsh11 hsh7 hbl_v hbase_v hew_v hw_v ho1 ho2 ho3 ho4 hraw
   simp only [Nat.reducePow]
-  have hd5 : (width + ew + width * 32 + ew * 512 + base * 16384 + bl * 8388608) / 32 =
-      width + ew * 16 + base * 512 + bl * 262144 := by omega
-  have hd9 : (width + ew + width * 32 + ew * 512 + base * 16384 + bl * 8388608) / 512 =
-      ew + base * 32 + bl * 16384 := by omega
-  have hd14 : (width + ew + width * 32 + ew * 512 + base * 16384 + bl * 8388608) / 16384 =
-      base + bl * 512 := by omega
-  refine ⟨by omega, by omega, by omega, by rw [hd5]; omega, by rw [hd9]; omega, by rw [hd14]; omega, by omega⟩
+  have hd7 : (width + ew + width * 128 + ew * 2048 + base * 65536 + bl * 4398046511104) / 128 =
+      width + ew * 16 + base * 512 + bl * 34359738368 := by omega
+  have hd11 : (width + ew + width * 128 + ew * 2048 + base * 65536 + bl * 4398046511104) / 2048 =
+      ew + base * 32 + bl * 2147483648 := by omega
+  have hd16 : (width + ew + width * 128 + ew * 2048 + base * 65536 + bl * 4398046511104) / 65536 =
+      base + bl * 67108864 := by omega
+  refine ⟨by omega, by omega, by omega, by rw [hd7]; omega, by rw [hd11]; omega, by rw [hd16]; omega, by omega⟩
 
 private def checkPow2 (f g : Nat → AVal) (n : Nat) : Nat → Nat → Bool
   | lo, 0 => if lo < n then decide (f lo = g lo) else true
@@ -1649,18 +1937,18 @@ private theorem fin_all_eq {n : Nat} (f g : Nat → AVal)
 
 /-- Every single one of the 89 live entries in extracted production `zstd_fse_len_code_1280_vec`
     (36 LL entries at `0..35` and 53 ML entries at `64..116`) matches both `zstd_fse_pack_len_1280`
-    and the RFC 8878 cumulative recurrence `(ew) | (ew << 9) | (bl << 23)`. -/
+    and the RFC 8878 cumulative recurrence `(ew) | (ew << 11) | (bl << 42)` (7-bit carry-free need layout). -/
 theorem extracted_len_code_1280_lut_exact :
     (∀ c : Fin 36,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (c.val : Int))) ∧
       aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
-        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 512 + rfcLitBase c.val * 8388608 : Nat) : Int)) ∧
+        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 2048 + rfcLitBase c.val * 4398046511104 : Nat) : Int)) ∧
     (∀ c : Fin 53,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (c.val : Int))) ∧
       aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
-        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 512 + rfcMatchBase c.val * 8388608 : Nat) : Int)) := by
+        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 2048 + rfcMatchBase c.val * 4398046511104 : Nat) : Int)) := by
   have hll1 : ∀ c : Fin 36,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (c.val : Int))) :=
@@ -1669,9 +1957,9 @@ theorem extracted_len_code_1280_lut_exact :
       (by omega) rfl
   have hll2 : ∀ c : Fin 36,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
-        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 512 + rfcLitBase c.val * 8388608 : Nat) : Int) :=
+        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 2048 + rfcLitBase c.val * 4398046511104 : Nat) : Int) :=
     fin_all_eq (fun k => aVecRef zstd_fse_len_code_1280_vec (AVal.int (k : Int)))
-      (fun k => AVal.int ((rfcLitExtra k + rfcLitExtra k * 512 + rfcLitBase k * 8388608 : Nat) : Int))
+      (fun k => AVal.int ((rfcLitExtra k + rfcLitExtra k * 2048 + rfcLitBase k * 4398046511104 : Nat) : Int))
       (by omega) rfl
   have hml1 : ∀ c : Fin 53,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
@@ -1681,9 +1969,9 @@ theorem extracted_len_code_1280_lut_exact :
       (by omega) rfl
   have hml2 : ∀ c : Fin 53,
       aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
-        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 512 + rfcMatchBase c.val * 8388608 : Nat) : Int) :=
+        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 2048 + rfcMatchBase c.val * 4398046511104 : Nat) : Int) :=
     fin_all_eq (fun k => aVecRef zstd_fse_len_code_1280_vec (AVal.int ((k + 64 : Nat) : Int)))
-      (fun k => AVal.int ((rfcMatchExtra k + rfcMatchExtra k * 512 + rfcMatchBase k * 8388608 : Nat) : Int))
+      (fun k => AVal.int ((rfcMatchExtra k + rfcMatchExtra k * 2048 + rfcMatchBase k * 4398046511104 : Nat) : Int))
       (by omega) rfl
   exact ⟨fun c => ⟨hll1 c, hll2 c⟩, fun c => ⟨hml1 c, hml2 c⟩⟩
 
@@ -1745,7 +2033,7 @@ theorem extracted_decorate_entry_1280_exact :
       zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 1) =
         zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) ∧
       zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) =
-        AVal.int ((s.val + 2 ^ (s.val + 18) : Nat) : Int)) ∧
+        AVal.int ((s.val + 2 ^ (s.val + 19) : Nat) : Int)) ∧
     (∀ s : Fin 53,
       zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 2) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (s.val : Int)))) ∧
@@ -1765,9 +2053,9 @@ theorem extracted_decorate_entry_1280_exact :
       (fun k => zstd_fse_pack_off_1280 (AVal.int (k : Int)) (AVal.int 0) (AVal.int 0)) (by omega) rfl
   have hof2 : ∀ s : Fin 32,
       zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) =
-        AVal.int ((s.val + 2 ^ (s.val + 18) : Nat) : Int) :=
+        AVal.int ((s.val + 2 ^ (s.val + 19) : Nat) : Int) :=
     fin_all_eq (fun k => zstd_fse_pack_off_1280 (AVal.int (k : Int)) (AVal.int 0) (AVal.int 0))
-      (fun k => AVal.int ((k + 2 ^ (k + 18) : Nat) : Int)) (by omega) rfl
+      (fun k => AVal.int ((k + 2 ^ (k + 19) : Nat) : Int)) (by omega) rfl
   have hml : ∀ s : Fin 53,
       zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 2) =
         zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (s.val : Int))) :=
@@ -1775,5 +2063,20 @@ theorem extracted_decorate_entry_1280_exact :
       (fun k => zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (k : Int))))
       (by omega) rfl
   exact ⟨hll, fun s => ⟨hof1 s, hof2 s⟩, hml, rfl, rfl, rfl⟩
+
+/-- Wave 16 7-bit carry-free `need` invariant: summing raw packed LL, ML, and OF entries and masking
+    with `127` (`% 128`) recovers the exact total sequence bit-width `need_ll + need_ml + need_of`
+    with zero carry out of bits `0..6` across all RFC 8878 legal widths (`25 + 25 + 39 = 89 < 128`). -/
+theorem carry_free_need_1280_exact
+    (ll_w ll_ew ml_w ml_ew of_w of_ow ll_hi ml_hi of_hi : Nat)
+    (hllw : ll_w ≤ 9) (hllew : ll_ew ≤ 16)
+    (hmlw : ml_w ≤ 9) (hmlew : ml_ew ≤ 16)
+    (hofw : of_w ≤ 8) (hofow : of_ow ≤ 31) :
+    let ll := (ll_w + ll_ew) + ll_hi * 128
+    let ml := (ml_w + ml_ew) + ml_hi * 128
+    let of := (of_ow + of_w) + of_hi * 128
+    (ll + ml + of) % 128 = (ll_w + ll_ew) + (ml_w + ml_ew) + (of_ow + of_w) ∧
+    (ll_w + ll_ew) + (ml_w + ml_ew) + (of_ow + of_w) ≤ 89 := by
+  omega
 
 end ZstdFseHuffProof

@@ -1098,13 +1098,14 @@
                (xa-air-sink-gap-small-p p src blocks idom (fx+ hops 1)
                  (if (null piv) icnt (fx+ icnt (vec-len piv)))))))))))
 
-;; Allow cold sinks and tiny-gap branch sinks; cap wide multi-block hot sinks to `<= 1` distinct var operand.
+;; Allow cold sinks; reject non-loop/large-fn phi-joins and `l.and`/`l.shr` (breaks `add;and`); allow tiny-gap or <=1-var sinks.
 (def xa-air-sink-pressure-ok-p (ins (src i64) (tgt i64) (blocks vec) idom)
-  (let ((tat (xa-air-blk-attrs (vec-ref blocks tgt))))
-    (or (xa-air-v-has-attr-p tat "cold")
-        (xa-air-v-has-attr-p tat "pwf-cold")
-        (xa-air-sink-gap-small-p tgt src blocks idom 0 0)
-        (not (xa-air-sink-multi-var-p (xa-air-inst-args ins) nil)))))
+  (let* ((tblk (vec-ref blocks tgt)) (tat (xa-air-blk-attrs tblk)) (op (str (xa-air-inst-op ins))))
+    (cond
+      ((or (xa-air-v-has-attr-p tat "cold") (xa-air-v-has-attr-p tat "pwf-cold")) t)
+      ((or (and (fx>= (vec-len blocks) 64) (pairp (xa-air-blk-params tblk))) (equal op "l.and") (equal op "l.shr")) nil)
+      (t (or (xa-air-sink-gap-small-p tgt src blocks idom 0 0)
+             (not (xa-air-sink-multi-var-p (xa-air-inst-args ins) nil)))))))
 
 ;;; ============================================================================
 ;;; Disjoint Self-Copy Guard (`u8-vec-copy`), Lo61 `sar3` Verifier, & `sar`-Chain Fold
@@ -2733,9 +2734,15 @@
       (if (not (and (pairp as) (pairp (cdr as))))
         (xa-air-uiv2-scan-pays-iv bks blocks iv (fx+ i 1) n vb-m arith-only pm)
         (let* ((a0 (car as)) (a1 (cadr as))
+               (r2 (cdr (cdr as)))
                (p0 (if (eq (xa-air-v-op-tag a0) 'var) (get vb-m (xa-air-v-op-arg1 a0)) nil))
-               (p1 (if (eq (xa-air-v-op-tag a1) 'var) (get vb-m (xa-air-v-op-arg1 a1)) nil)))
-          (if (and (null p0) (null p1))
+               (p1 (if (eq (xa-air-v-op-tag a1) 'var) (get vb-m (xa-air-v-op-arg1 a1)) nil))
+               (p2 (if (and (pairp r2) (pairp (cdr r2)) (eq (xa-air-v-op-tag (car r2)) 'var)
+                            (equal (cadr r2) '(imm-i 1)) (eq (xa-air-v-op-tag a0) 'imm-type)
+                            (let ((ts (str (xa-air-v-op-arg1 a0))))
+                              (or (equal ts "i64") (equal ts "val") (equal ts "ptr") (equal ts "f64"))))
+                     (get vb-m (xa-air-v-op-arg1 (car r2))) nil)))
+          (if (and (null p0) (null p1) (null p2))
             (xa-air-uiv2-scan-pays-iv bks blocks iv (fx+ i 1) n vb-m arith-only pm)
             (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
                    (cmp-ok (and (not arith-only) (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))))
@@ -2746,9 +2753,11 @@
                                      (let ((m (xa-air-v-op-arg1 a1))) (and (xa-air-opt-kb-word-p m) (= (mod m 8) 0))))
                                 (equal op "l.add") (equal op "l.sub") cmp-ok)))
                    (w1 (and (not (null p1)) (or (equal op "l.add") (equal op "l.sub") cmp-ok)))
+                   (w2 (and (not (null p2)) (or (equal op "l.loadx") (equal op "l.storex"))))
                    ((pm1 !map) (if w0 (put pm p0 t) pm))
-                   ((pm2 !map) (if w1 (put pm1 p1 t) pm1)))
-              (xa-air-uiv2-scan-pays-iv bks blocks iv (fx+ i 1) n vb-m arith-only pm2))))))))
+                   ((pm2 !map) (if w1 (put pm1 p1 t) pm1))
+                   ((pm3 !map) (if w2 (put pm2 p2 t) pm2)))
+              (xa-air-uiv2-scan-pays-iv bks blocks iv (fx+ i 1) n vb-m arith-only pm3))))))))
 (def xa-air-uiv2-scan-pays (bks (blocks vec) vb-m arith-only (pm !map)) -> !map
   (if (null bks) pm
     (let ((iv (xa-air-blk-insts (vec-ref blocks (car bks)))))

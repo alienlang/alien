@@ -869,15 +869,12 @@
                (xa-be-x64-store-xmm d0-xloc tx fr))))
     (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest-op fr 97 tx tmp0 s1) s1)))
 
-;; Address form of `base + off + disp` for a register-resident v.load / v.store from the base and offset GPR ids `bg`
-;; / `og` (-1 outside the general registers), whether the base is a variable (`b-var`), the offset's operand tag
-;; `otag`, the immediate offset with the tail displacement folded in (`oimm`, nil unless `otag` is 'imm-i) and that
-;; displacement `d0`: 'imm (GPR base + disp) or 'imm-r11 (spilled base loaded into r11), 'sib or 'sib-swap (GPR base and
-;; index, swapped for an rsp index), 'b11 or 'b11-swap (spilled base in r11 beside a GPR index), 'o11 (spilled offset in
-;; r11 as the index), or nil when no form applies. The emitter (xa-be-x64-v-mem-addr) and the AVX2 dual-width check
-;; (xa-be-x64-wide-unlowered-p) share this decision, so they cannot disagree.
+;; Address form of `base + off + disp` for a register-resident v.load / v.store (`bg`/`og`: >=0 GPR, -1 spilled/const,
+;; -2 unallocated/non-GPR), `b-var`, `otag`, folded immediate `oimm`, and `d0`: 'imm/'imm-r11, 'sib/'sib-swap,
+;; 'b11/'b11-swap, 'o11, 'bo11 (spilled base+off via r11+rax; clobbers flags), or nil. Shared with wide-unlowered-p.
 (def xa-be-x64-v-mem-form ((bg i64) (og i64) b-var otag oimm d0 (sc i64))
   (cond
+    ((or (fx< bg -1) (fx< og -1)) nil)
     ((not (null oimm))
      (cond
        ((or (not (fx= sc 0)) (not (xa-be-x64-i32-fits oimm))) nil)
@@ -888,7 +885,7 @@
     ((and (fx>= bg 0) (fx>= og 0)) (cond ((not (fx= og 4)) 'sib) ((and (fx= sc 0) (not (fx= bg 4))) 'sib-swap) (t nil)))
     ((and (fx>= og 0) b-var) (cond ((not (fx= og 4)) 'b11) ((fx= sc 0) 'b11-swap) (t nil)))
     ((fx>= bg 0) 'o11)
-    ((and b-var (eq otag 'var) (fx>= sc 0) (fx<= sc 3)) 'bo11)
+    ((and b-var (fx>= sc 0) (fx<= sc 3)) 'bo11)
     (t nil)))
 
 ;; Address `base + off*(1<<sc) + disp` of a register-resident v.load / v.store (`ext`: nil, `((imm-i disp))`, or
@@ -920,12 +917,16 @@
       (t (list bg 11 d0 sc (xa-be-x64-load-op-gpr op-off 11 loc-map vmap fr nil nil st))))))
 
 ;; GPR id of operand `op` under an allocation (`vmap`: AIR name -> vreg id, `loc-map`: vreg id -> location), -1 for a
-;; constant or a value outside the general registers: xa-be-x64-sel-op-gpr before the frame exists.
+;; constant or a spilled value outside the general registers, -2 for a variable with no location or a non-GPR register:
+;; xa-be-x64-sel-op-gpr before the frame exists.
 (def- xa-be-x64-ra-op-gpr (op vmap loc-map)
   (if (eq (xa-air-v-op-tag op) 'var)
     (let* ((vid (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))
            (loc (if (null vid) nil (get loc-map vid))))
-      (if (stringp loc) (xa-be-x64-gpr-id loc) -1))
+      (cond
+        ((null loc) -2)
+        ((stringp loc) (let ((gid (xa-be-x64-gpr-id loc))) (if (fx>= gid 0) gid -2)))
+        (t -1)))
     -1))
 
 ;; XMM id of operand `op` under an allocation (as xa-be-x64-ra-op-gpr): -1 for a constant or a value placed outside
@@ -1049,13 +1050,12 @@
 (def- xa-be-x64-wide-mem-bad-p (rem ext vmap loc-map)
   (if (not (and (pairp rem) (pairp (cdr rem))))
     t
-    (let* ((ob (nth 0 rem))
-           (oo (nth 1 rem))
-           (d0 (xa-be-x64-v-ext-disp ext))
-           (sc (xa-be-x64-v-ext-sc ext))
+    (let* ((ob (nth 0 rem)) (oo (nth 1 rem))
+           (bg (xa-be-x64-ra-op-gpr ob vmap loc-map)) (og (xa-be-x64-ra-op-gpr oo vmap loc-map))
+           (d0 (xa-be-x64-v-ext-disp ext)) (sc (xa-be-x64-v-ext-sc ext))
            (oimm (if (eq (xa-air-v-op-tag oo) 'imm-i) (+ d0 (xa-air-v-op-arg1 oo)) nil)))
-      (null (xa-be-x64-v-mem-form (xa-be-x64-ra-op-gpr ob vmap loc-map) (xa-be-x64-ra-op-gpr oo vmap loc-map)
-              (eq (xa-air-v-op-tag ob) 'var) (xa-air-v-op-tag oo) oimm d0 sc)))))
+      (or (fx= bg -2) (fx= og -2)
+          (null (xa-be-x64-v-mem-form bg og (eq (xa-air-v-op-tag ob) 'var) (xa-air-v-op-tag oo) oimm d0 sc))))))
 
 ;; True when some wide (256/512-bit) value of AIR-L function `air-fn` (a block parameter included, which moves on edges
 ;; as a "ymmN" register for 256-bit and a "zmmN" register for 512-bit) is placed outside the vector registers, or some wide
@@ -1275,7 +1275,7 @@
 ;; Scan insts[i..n) collecting `l.add`/`l.sub` candidates `cm`, `l.shl` candidates `sm`, and vector-offset use counts
 ;; `km`, returning `(fm . dropm)` where `fm` maps offset var -> `(idx . (disp . sc))`.
 (def- xa-be-x64-vsf-pick (insts i n valtbl ucm cm sm km)
-  (if (fx>= i n) (xa-be-x64-vsf-chain (xa-be-x64-vsf-keep (map-keys cm) cm km ucm (map)) sm km ucm)
+  (if (fx>= i n) (xa-be-x64-vsf-chain (xa-be-x64-vsf-keep (map-keys cm) cm km ucm (map)) cm sm km ucm)
     (let* ((ins (xa-air-v-inst-at insts i)) (cd (xa-be-x64-vsf-cand ins valtbl))
            (sd (if (null cd) (xa-be-x64-vsf-shl-cand ins valtbl) nil)) (ov (xa-be-x64-vsf-off-var ins)))
       (xa-be-x64-vsf-pick insts (fx+ i 1) n valtbl ucm

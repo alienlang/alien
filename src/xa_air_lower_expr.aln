@@ -300,11 +300,13 @@
       (let* ((plan (cdr pr)) (tag (nth 0 plan)) (data (nth 1 plan)))
         (cond
           ((and (eq tag 'prim-error) (fx= argc 1) (stringp (car args))
-                (not (null (xa-air-l-const-trap-kind (car args)))))
-           (xa-air-l-cont (list 'term) kstk
-             (xa-air-l-close-blk
-               (xa-air-mkt1 "trap" (list 'imm-sym (xa-air-l-const-trap-kind (car args))) nil nil)
-               st)))
+                (or (not (null (xa-air-l-const-trap-kind (car args))))
+                    (and (equal hn "__xa_b_error") (equal (car args) "Runtime type error\n"))))
+           (let ((tk (xa-air-l-const-trap-kind (car args))))
+             (xa-air-l-cont (list 'term) kstk
+               (xa-air-l-close-blk
+                 (xa-air-mkt1 "trap" (list 'imm-sym (if (null tk) "type" tk)) nil nil)
+                 st))))
           ((eq tag 'call-clo-sym) (xa-air-l-eval-args (cons hd args) env 'call-clo data kstk st))
           ((and (eq tag 'prim-call-rt)
                 (equal (nth 0 data) "rt_b_funcall")
@@ -2849,3 +2851,149 @@
                      (xa-air-l-dual-match-binders (cdr (cdr e)) acc))
                     (t acc))))
        (xa-air-l-dual-collect-binders (xa-air-l-rcc-push-all e (cdr stk)) acc1)))))
+
+;; ---- Hot Call-Graph DFS `.text` Locality Ordering (`xa-air-cg-order`) ----
+;; Unwrap optional `'ptw-l` tag from a compilation item.
+(def- xa-air-cg-fn (it) (if (and (pairp it) (eq (car it) 'ptw-l)) (cdr it) it))
+
+;; Collect direct call targets from hot-block instructions `iv[i..n)` in program order into `(rev-acc . seen)`.
+(def- xa-air-cg-iv ((iv vec) (i i64) (n i64) (self str) acc seen)
+  (if (fx>= i n) (cons acc seen)
+    (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (t0 (if (and (or (equal op "call") (equal op "call.u")) (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))
+                 (str (xa-air-v-op-arg1 (car as))) nil)))
+      (if (and (not (null t0)) (not (equal t0 self)) (not (has seen t0)))
+        (xa-air-cg-iv iv (fx+ i 1) n self (cons t0 acc) (put seen t0 t))
+        (xa-air-cg-iv iv (fx+ i 1) n self acc seen)))))
+
+;; Collect hot-block direct call & tailcall targets of `fn` (skipping cold/pwf-cold/cold-ver blocks).
+(def- xa-air-cg-blks ((blks vec) (b i64) (nb i64) (self str) acc seen)
+  (if (fx>= b nb) (reverse acc)
+    (let* ((blk (vec-ref blks b)) (at (xa-air-blk-attrs blk))
+           (cold-p (and (pairp at) (or (xa-air-v-has-attr-p at "cold") (xa-air-v-has-attr-p at "pwf-cold") (xa-air-v-has-attr-p at "cold-ver")))))
+      (if cold-p
+        (xa-air-cg-blks blks (fx+ b 1) nb self acc seen)
+        (let* ((iv (xa-air-blk-insts blk)) (r1 (xa-air-cg-iv iv 0 (vec-len iv) self acc seen))
+               (tm (xa-air-blk-term blk)) (top (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))
+               (tas (if (null tm) nil (xa-air-term-args tm)))
+               (t0 (if (and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym))
+                     (str (xa-air-v-op-arg1 (car tas))) nil)))
+          (if (and (not (null t0)) (not (equal t0 self)) (not (has (cdr r1) t0)))
+            (xa-air-cg-blks blks (fx+ b 1) nb self (cons t0 (car r1)) (put (cdr r1) t0 t))
+            (xa-air-cg-blks blks (fx+ b 1) nb self (car r1) (cdr r1))))))))
+
+;; Return hot direct callees of `fn` in program order.
+(def- xa-air-cg-callees (fn)
+  (let ((blks (xa-air-fn-blocks fn))) (xa-air-cg-blks blks 0 (vec-len blks) (str (xa-air-fn-name fn)) nil (map))))
+
+;; Build `name -> witem` map for all items in `sw` (compact split `ptw-wrap` stubs are placed right beside their `__pwf` when called).
+(def- xa-air-cg-imap (sw m)
+  (if (null sw) m
+    (let* ((wi (car sw)) (fn (xa-air-cg-fn (cdr wi))))
+      (xa-air-cg-imap (cdr sw) (put m (str (xa-air-fn-name fn)) wi)))))
+
+;; Resolve callee `c` to its exact key in `imap`.
+(def- xa-air-cg-resolve (c imap) (if (has imap c) c nil))
+
+;; True when `nm` (or its `__pwf` twin) in `imap` contains a loop header (`xa-air-r2-has-lh-p`).
+(def- xa-air-cg-has-lh-p (nm imap) -> bool
+  (let* ((p (cat nm "__pwf")) (wi (if (has imap p) (get imap p) (get imap nm))))
+    (if (null wi) nil (let ((bs (xa-air-fn-blocks (xa-air-cg-fn (cdr wi))))) (xa-air-r2-has-lh-p bs 0 (vec-len bs))))))
+
+;; Deduplicate resolved callee names in `cs` while preserving first-seen order in O(|cs|).
+(def- xa-air-cg-dedup (cs imap seen acc)
+  (if (null cs) (reverse acc)
+    (let ((k (xa-air-cg-resolve (car cs) imap)))
+      (if (and (not (null k)) (not (has seen k)))
+        (xa-air-cg-dedup (cdr cs) imap (put seen k t) (cons k acc))
+        (xa-air-cg-dedup (cdr cs) imap seen acc)))))
+
+;; Keep only loop-containing deduplicated callees of `cs` (caching loop checks in `lh-m` in O(1) per repeat).
+(def- xa-air-cg-keep-lh (cs imap lh-m acc)
+  (if (null cs) (reverse acc)
+    (let* ((k (car cs))
+           (has-lh (if (has lh-m k) (get lh-m k) (xa-air-cg-has-lh-p k imap)))
+           (m1 (if (has lh-m k) lh-m (put lh-m k has-lh))))
+      (xa-air-cg-keep-lh (cdr cs) imap m1 (if has-lh (cons k acc) acc)))))
+
+;; Collect initial hot DFS roots: deduplicated loop-containing callees of `top-hfns` and `"main"` (falling back to all unique callees).
+(def- xa-air-cg-roots (ths imap acc)
+  (if (null ths)
+    (let* ((mwi (get imap "main"))
+           (mcs (if (null mwi) nil (xa-air-cg-callees (xa-air-cg-fn (cdr mwi)))))
+           (all (xa-air-cg-dedup (xa-append-fast (reverse acc) mcs) imap (map) nil))
+           (lh (xa-air-cg-keep-lh all imap (map) nil)))
+      (if (null lh) all lh))
+    (xa-air-cg-roots (cdr ths) imap (xa-rev-prepend (xa-air-cg-callees (xa-air-cg-fn (car ths))) acc))))
+
+;; Effective hot weight of callee `nm` (uses `__pwf` weight when `nm` is a split `ptw-wrap` stub).
+(def- xa-air-cg-wt (nm imap) -> i64
+  (let* ((p (cat nm "__pwf")) (wi (if (has imap p) (get imap p) (get imap nm))))
+    (if (null wi) 999999 (car wi))))
+
+;; Merge two descending-weight `(wt . nm)` lists stably for strictly O(d log d) tail-recursive mergesort.
+(def- xa-air-cg-merge-desc (xs ys acc)
+  (cond
+    ((null xs) (xa-rev-prepend acc ys))
+    ((null ys) (xa-rev-prepend acc xs))
+    ((fx>= (car (car xs)) (car (car ys))) (xa-air-cg-merge-desc (cdr xs) ys (cons (car xs) acc)))
+    (t (xa-air-cg-merge-desc xs (cdr ys) (cons (car ys) acc)))))
+
+;; Merge adjacent pairs of descending sorted runs in `rs` (strictly tail-recursive).
+(def- xa-air-cg-mpass (rs acc)
+  (cond
+    ((null rs) (reverse acc))
+    ((null (cdr rs)) (reverse (cons (car rs) acc)))
+    (t (xa-air-cg-mpass (cdr (cdr rs)) (cons (xa-air-cg-merge-desc (car rs) (car (cdr rs)) nil) acc)))))
+
+;; Strictly tail-recursive bottom-up O(d log d) stable mergesort over singleton `(wt . nm)` runs.
+(def- xa-air-cg-bmsort (rs)
+  (cond ((null rs) nil) ((null (cdr rs)) (car rs)) (t (xa-air-cg-bmsort (xa-air-cg-mpass rs nil)))))
+
+;; Collect unvisited unique callees of `cs` as singleton runs, then sort descending in O(d log d) so DFS pops smallest first.
+(def- xa-air-cg-runs (cs imap vis seen acc)
+  (if (null cs) (reverse acc)
+    (let ((k (xa-air-cg-resolve (car cs) imap)))
+      (if (and (not (null k)) (not (has vis k)) (not (has seen k)))
+        (xa-air-cg-runs (cdr cs) imap vis (put seen k t) (cons (list (cons (xa-air-cg-wt k imap) k)) acc))
+        (xa-air-cg-runs (cdr cs) imap vis seen acc)))))
+
+;; Return unvisited unique callees of `cs` sorted by descending weight via O(d log d) bottom-up mergesort.
+(def- xa-air-cg-sort-cs (cs imap vis)
+  (xa-air-cg-bmsort (xa-air-cg-runs cs imap vis (map) nil)))
+
+;; Push sorted `(wt . nm)` pairs onto DFS stack `stk` (descending list -> smallest weight ends up on top of `stk`!).
+(def- xa-air-cg-push-sorted (ps stk)
+  (if (null ps) stk (xa-air-cg-push-sorted (cdr ps) (cons (cdr (car ps)) stk))))
+
+;; Iterative smallest-callee-first hot-call-graph DFS placing each call-mode subgraph + adjacent ~90B `ptw-wrap` -> `__pwf`
+;; pairs contiguously at the front of `.text` without interleaving unrelated sibling modes or giant fallback kernels.
+(def- xa-air-cg-dfs (stk imap vis acc)
+  (if (null stk) (cons (reverse acc) vis)
+    (let ((nm (car stk)) (rest (cdr stk)))
+      (if (or (has vis nm) (not (has imap nm)))
+        (xa-air-cg-dfs rest imap vis acc)
+        (let* ((wi (get imap nm)) (fn (xa-air-cg-fn (cdr wi))) (at (xa-air-fn-attrs fn))
+               (vis1 (put vis nm t))
+               (pnm (cat nm "__pwf")))
+          (if (and (pairp at) (xa-air-v-has-attr-p at "ptw-wrap") (has imap pnm) (not (has vis1 pnm)))
+            (let* ((pwi (get imap pnm)) (vis2 (put vis1 pnm t))
+                   (cs (xa-air-cg-callees (xa-air-cg-fn (cdr pwi)))))
+              (xa-air-cg-dfs (xa-air-cg-push-sorted (xa-air-cg-sort-cs cs imap vis2) rest) imap vis2 (cons pwi (cons wi acc))))
+            (let ((cs (xa-air-cg-callees fn)))
+              (xa-air-cg-dfs (xa-air-cg-push-sorted (xa-air-cg-sort-cs cs imap vis1) rest) imap vis1 (cons wi acc)))))))))
+
+;; Append unvisited items from sorted `sw` after the hot DFS prefix.
+(def- xa-air-cg-tail (sw vis acc)
+  (if (null sw) (reverse acc)
+    (let* ((wi (car sw)) (nm (str (xa-air-fn-name (xa-air-cg-fn (cdr wi))))))
+      (xa-air-cg-tail (cdr sw) vis (if (has vis nm) acc (cons wi acc))))))
+
+;; Reorder `sw` by smallest-callee-first hot call-graph DFS from `top-hfns`/`main` so each active mode packs into contiguous L1i pages.
+(def xa-air-cg-order (sw top-hfns)
+  (if (null sw) sw
+    (let* ((imap (xa-air-cg-imap sw (map)))
+           (roots (xa-air-cg-roots top-hfns imap nil))
+           (stk0 (xa-air-cg-push-sorted (xa-air-cg-sort-cs roots imap (map)) nil))
+           (res (xa-air-cg-dfs stk0 imap (map) nil)))
+      (if (null (car res)) sw (xa-append-fast (car res) (xa-air-cg-tail sw (cdr res) nil))))))

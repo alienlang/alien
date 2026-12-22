@@ -526,7 +526,8 @@
            (if (and (fx= alen 3) (xav-i32-ok-p (xav-i1 ins)) (xav-i32-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid mov-gsi64 operand in op 150")))
           (151
-           (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-i32-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
+           (if (and (or (fx= alen 4) (and (fx= alen 5) (equal (nth 4 ins) 1)))
+                    (xav-reg-ok-p (xav-i1 ins)) (xav-i32-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid movdqu-mx operand in op 151")))
           ((152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 240 241 242)
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
@@ -699,6 +700,7 @@
            (and (fx>= op 268) (fx<= op 278)) (fx= op 289) (fx= op 290)
            (and (fx>= op 321) (fx<= op 325)) (and (fx>= op 358) (fx<= op 360))
            (and (fx>= op 366) (fx<= op 370)) (fx= op 387) (and (fx>= op 393) (fx<= op 395)) (fx= op 406) (fx= op 407)
+           (and (or (fx= op 81) (fx= op 151)) (pairp (cdr (cdr (cdr (cdr ins))))) (equal (nth 4 ins) 1))
            (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (or (fx= (nth 6 ins) 2) (fx= (nth 6 ins) 3) (fx= (nth 6 ins) 8)))) 1)
       ((or (fx= op 225) (fx= op 226)) 2) ((or (fx= op 156) (fx= op 262)) 4)
       ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 326) (fx<= op 357)) (fx= op 361) (and (fx>= op 371) (fx<= op 383)) (and (fx>= op 398) (fx<= op 404)) (fx= op 408) (fx= op 409)

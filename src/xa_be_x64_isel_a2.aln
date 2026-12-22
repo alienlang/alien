@@ -2826,7 +2826,8 @@
                        (c2 (xa-air-mk-inst (list (list "_has_a512" "b1")) "l.cpu.has" (list (list 'imm-sym fsym)) nil nil nil))
                        (t2 (xa-air-mk-term "br" (list (xa-air-vop "_has_a512") (list 'blk-ref b0bm pargs) (list 'blk-ref b0bm-b pargs)) nil nil)))
                   (xa-append-fast hdr0 (list (xa-air-mk-blk 2 "_a512_disp" nil (xa-air-list-to-vec (list c2)) t2 nil))))))
-         (body (if wide-p (xa-append-fast cln1 (xa-append-fast cln2 orig)) (xa-append-fast cln1 orig)))
+         (orig-c (xa-be-x64-tag-cold-ver orig nil)) (cln2-c (if wide-p (xa-be-x64-tag-cold-ver cln2 nil) nil))
+         (body (if wide-p (xa-append-fast cln1 (xa-append-fast cln2-c orig-c)) (xa-append-fast cln1 orig-c)))
          (fn1 (xa-air-opt-rebuild-fn fn (xa-be-x64-bmi2-renum (xa-append-fast hdr body) 0 nil))))
     (if need-s41 (xa-air-opt-l-cfg-dce fn1) fn1)))
 
