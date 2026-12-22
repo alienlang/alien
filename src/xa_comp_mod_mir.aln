@@ -2155,9 +2155,7 @@
 
 ;; Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `((nm len sha256 open-offs) . ref-m)`.
 (def- xa-m4b-reencode-rt-one (index o2-p nm st tbl ref-m)
-  (let* ((o1 (xa-sb-get-val nm (at index 3)))
-         (o2 (if o2-p (xa-sb-get-val nm (at index 5)) nil))
-         (start (if (null o2) o1 o2)))
+  (let ((start (xa-air-m4b-tmpl-pick index nm o2-p)))
     (if (null start)
       (error (cat "rt item missing from trusted x86-64 template shards: " nm))
       (let* ((sub (at (at index 0) (fxand start 15)))
@@ -2746,7 +2744,9 @@
                     raw-it core-r (xa-air-m4b-tmpl-err-roots core-r nil) nil (nth 2 sstf) user-irs init-args)))
         (xa-tv-dump-lmod lmod flm top-fn "x86-64")
         (xa-tv-write "tv_x64_rt_air.sexp"
-          (xa-cat5 (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2-p " \"air-m4b-o2\"" " \"air-m4b\"") "\n" (xa-air-print-mod hmod))
+          (xa-cat5 (xa-cat5 "(" (xa-be-x64-mir-dump-root)
+                     (cond ((eq o2-p 'size) " \"air-m4b-os\"") (o2-p " \"air-m4b-o2\"") (t " \"air-m4b\""))
+                     "\n" (xa-air-print-mod hmod))
             "\n" (xa-air-print-mod lmod) "\n" (xa-cat3 smir (xa-be-x64-mir-dump-rt-air ctx) ")\n")))
         (xa-tv-write "tv_x64_data.sexp" (format-sexp (list 'tv-x64-data-v1 (list 'udata udata) (list 'rtdata rtdata))))
         (xa-emit-raw-ir-gas-to (xa-tv-concat-irs user-irs nil) (cat d "/tv_x64_user.s"))

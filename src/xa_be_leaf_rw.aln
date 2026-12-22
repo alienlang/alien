@@ -2565,7 +2565,11 @@
         ((xa-be-x64-him-store-p ins)
          (if (or has411 (fx>= n142 1)) t (xa-be-x64-him-has-cand-p (cdr xs) (fx+ n142 1) has411)))
         ((and (fx= op 4) (fx= (nth 1 ins) 11) (numberp (nth 2 ins)))
-         (if (fx>= n142 1) t (xa-be-x64-him-has-cand-p (cdr xs) n142 t)))
+         (xa-be-x64-him-has-cand-p (cdr xs) 0 t))
+        ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 53) (fx= op 59) (fx= op 60) (fx= op 75))
+         (xa-be-x64-him-has-cand-p (cdr xs) 0 nil))
+        ((or (fx= op 5) (fx= op 6))
+         (xa-be-x64-him-has-cand-p (cdr xs) 0 has411))
         (t (xa-be-x64-him-has-cand-p (cdr xs) n142 has411))))))
 
 ;; True when instruction `ins` stops a branch-free `r11`-free hoisting segment.
@@ -2575,23 +2579,36 @@
         (fx= op 59) (fx= op 60) (fx= op 75) (not (eq (xa-be-x64-r11-eff ins lbl-m) 'none)))))
 
 
-;; Tail-recursively increment count for integer `imm` in tiny alist `al` (<= 3 distinct values `{6152,7,0}`),
-;; returning `(cons new-cnt new-al)`.
-(def- xa-be-x64-him-al-inc-tr (al imm acc)
+;; Convert small immediate-count alist `al` into an O(1) hash map when distinct immediates exceed 8.
+(def- xa-be-x64-him-al-to-map (al m)
+  (if (null al) m (xa-be-x64-him-al-to-map (cdr al) (put m (car (car al)) (cdr (car al))))))
+
+;; Tail-recursively increment count for integer `imm` in hybrid histogram `al` (tiny alist <= 8 keys, else map),
+;; returning `(cons new-cnt new-cnts)` in O(1) worst-case time.
+(def- xa-be-x64-him-al-inc-tr (al imm acc (n i64))
   (if (null al)
-    (cons 1 (cons (cons imm 1) acc))
+    (let ((al1 (cons (cons imm 1) acc)))
+      (cons 1 (if (fx>= n 8) (xa-be-x64-him-al-to-map al1 (map)) al1)))
     (let ((p (car al)))
       (if (equal (car p) imm)
         (let ((nc (fx+ (cdr p) 1))) (cons nc (xa-rev-prepend acc (cons (cons imm nc) (cdr al)))))
-        (xa-be-x64-him-al-inc-tr (cdr al) imm (cons p acc))))))
-(def- xa-be-x64-him-al-inc (al imm) (xa-be-x64-him-al-inc-tr al imm nil))
+        (xa-be-x64-him-al-inc-tr (cdr al) imm (cons p acc) (fx+ n 1))))))
+(def xa-be-x64-him-al-inc (al imm)
+  (if (mapp al)
+    (let* ((v (get al imm)) (nc (fx+ (if (null v) 0 v) 1))) (cons nc (put al imm nc)))
+    (xa-be-x64-him-al-inc-tr al imm nil 0)))
 
-;; Lookup count for integer `imm` in small alist `al`, returning `0` when absent.
+;; Lookup count for integer `imm` in hybrid histogram `al` (alist <= 8 keys or map), returning `0` when absent.
 (def- xa-be-x64-him-al-get (al imm) -> i64
-  (cond ((null al) 0) ((equal (car (car al)) imm) (cdr (car al))) (t (xa-be-x64-him-al-get (cdr al) imm))))
+  (cond
+    ((mapp al) (let ((v (get al imm))) (if (null v) 0 v)))
+    ((null al) 0)
+    ((equal (car (car al)) imm) (cdr (car al)))
+    (t (xa-be-x64-him-al-get (cdr al) imm))))
 
-;; Collect a maximal branch-free `r11`-free segment from `xs`, counting eligible `(142 ...)` stores in a zero-overhead
-;; alist (`nil` when segment has 0 stores). Returns `(list rev-seg rest cnt-al best-imm best-cnt)`.
+;; Collect a maximal branch-free `r11`-free segment from `xs`, counting eligible `(142 ...)` stores in a hybrid
+;; histogram (zero-overhead alist <= 8 keys, upgrading to O(1) map above 8; `nil` when 0 stores).
+;; Returns `(list rev-seg rest cnts best-imm best-cnt)`.
 (def- xa-be-x64-him-take-seg (xs lbl-m rev-seg al best-imm (best-cnt i64))
   (if (or (null xs) (xa-be-x64-him-seg-stop-p (car xs) lbl-m))
     (list rev-seg xs al best-imm best-cnt)
@@ -2955,7 +2972,7 @@
       (xa-be-x64-cold-da-rw-blks blks (fx+ i 1) nb (cons nblk acc) (or chg (not (null niv)))))))
 
 ;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`, and mark
-;; non-loop trap/unreachable/noreturn-error constant `l.alloc` under `-O2`/`--compiler-host`/`rt_*` for zero hot-path overhead.
+;; non-loop trap/unreachable/noreturn-error constant `l.alloc` under `-O2` / per-fn `"opt-size"`/`"loop-opt"`.
 (def xa-be-x64-mark-os-or-cold-da (fn)
   (let* ((at (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))
