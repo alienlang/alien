@@ -1,0 +1,799 @@
+;;; Pure, zero-alloc, strictly O(P + S) single-pass System V gABI ELF64 Anti-CVE
+;;; Executable & Shared-Object Loader Validator and Canonical Checked Encoders
+;;; (`--caps none --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes:
+;;;   -1  bad args / OOB span / undersized < 14-slot meta / invalid flags (not 0..31) / bad caps
+;;;   -2  truncated (< 64 B) or invalid ELF64 ident (magic, EI_CLASS, EI_DATA, EI_VERSION, EI_PAD)
+;;;   -3  unsupported e_type ({2,3}, or {1,2,3} with FLAG-ALLOW-ET-REL), e_machine ({62,183,243}), or e_version != 1
+;;;   -4  bad header sizes/counts (e_ehsize!=64, e_phentsize!=56, e_shentsize!=64, > caps, PN_XNUM=65535,
+;;;       SHN_LORESERVE>=65280, zero-num nonzero-off)
+;;;   -5  PHDR/SHDR table OOB, e_shstrndx out of range, or header u64 >= 2^60 (61-bit overflow)
+;;;   -6  segment bounds/overflow (p_filesz > p_memsz, p_offset + p_filesz > n, vaddr+memsz overflow, PT_LOAD memsz==0,
+;;;       USER-VA > 2^47, or any PHDR u64 >= 2^60)
+;;;   -7  W+X (PF_W|PF_X) on PT_LOAD/PT_GNU_RELRO or shared 4 KiB page, executable or missing required PT_GNU_STACK
+;;;       (ET_DYN or FLAG-REQUIRE-GNU-STACK without FLAG-ALLOW-WX), or p_flags > 7
+;;;   -8  invalid p_align on PT_LOAD (unconditional 4 KiB page congruence, plus 0, 1, or pow2 in [4096..2^30])
+;;;   -9  unsorted or overlapping PT_LOAD virtual address ranges (single-pass prev_load_end <= p_vaddr)
+;;;  -10  missing PT_LOAD (for ET_EXEC/ET_DYN) or non-zero e_entry not inside any executable (PF_X) PT_LOAD
+;;;  -11  malformed PT_INTERP (duplicate, after PT_LOAD, filesz < 2 or > 4096, not leading '/', missing/interior NUL,
+;;;       non-0x21..0x7E, or '..' segment)
+;;;  -12  malformed PT_TLS (dup, filesz > memsz, non-pow2 align > 1), PT_PHDR (dup, after PT_LOAD, offset/filesz,
+;;;       not covered by any PT_LOAD with matching vaddr & memsz), PT_DYNAMIC (dup), or duplicate PT_GNU_STACK
+;;;  -13  malformed SHDR (shdr[0] non-zero type/flags/offset/size, non-SHT_NOBITS OOB, non-pow2 addralign > 1,
+;;;       sh_addr % sh_addralign != 0, or u64 >= 2^60)
+;;; Flags (strictly 0..31):
+;;;   1=FLAG-ALLOW-WX, 2=FLAG-ALLOW-ET-REL, 4=FLAG-USER-VA, 8=FLAG-BIG-ENDIAN, 16=FLAG-REQUIRE-GNU-STACK.
+;;; Meta `!i64-vec` layout (length 14):
+;;;   [0]=rc (n on success, -1..-13 on failure), [1]=e-type, [2]=e-machine, [3]=e-entry,
+;;;   [4]=e-phoff, [5]=e-phnum, [6]=e-shoff, [7]=e-shnum, [8]=load-count, [9]=min-vaddr,
+;;;   [10]=max-vaddr, [11]=seg-flags, [12]=interp-off, [13]=interp-len.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module elf_checked
+  (import result :as res)
+  (export FLAG-REQUIRE-GNU-STACK
+          elf64-flags-valid? elf64-meta-new elf64-meta-rc
+          elf64-pow2? elf64-read-u64-safe
+          elf64-validate-into elf64-validate elf64-valid? elf64-validate-checked
+          elf64-encode-ehdr-check elf64-encode-ehdr-into
+          elf64-encode-phdr-check elf64-encode-phdr-into
+          elf64-encode-minimal-exec-size elf64-encode-minimal-exec-check
+          elf64-encode-minimal-exec-into)
+
+  ;; ==========================================================================
+  ;; 1. Overflow-Free Span, Safe Access, Flags, Bitmask & 14-Slot Metadata
+  ;; ==========================================================================
+
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  (def- user-va-limit () -> i64 140737488355328)
+
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  ;; Flag bit 4 (`16`): require non-executable `PT_GNU_STACK` even on `ET_EXEC` images.
+  (def FLAG-REQUIRE-GNU-STACK () -> i64 16)
+
+  ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def elf64-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  (def- bit-set? ((mask i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod mask 2) 1))
+      (2 (= (mod (/ mask 2) 2) 1))
+      (4 (= (mod (/ mask 4) 2) 1))
+      (8 (= (mod (/ mask 8) 2) 1))
+      (16 (= (mod (/ mask 16) 2) 1))
+      (32 (= (mod (/ mask 32) 2) 1))
+      (64 (= (mod (/ mask 64) 2) 1))
+      (else nil)))
+
+  (def- set-bit ((mask i64) (bit i64)) -> i64
+    (if (bit-set? mask bit) mask (+ mask bit)))
+
+  ;; Allocate a fresh reusable 14-slot `!i64-vec` metadata buffer for `elf64-validate-into`.
+  (def elf64-meta-new () -> !i64-vec
+    (i64-vec-make 14 -1))
+
+  ;; Read status / total file span from `meta[0]` without consuming `meta` (`-1` if `< 14` slots).
+  (def elf64-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0)))
+
+  (def- meta-write-lo ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                       (s4 i64) (s5 i64) (s6 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 14)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2)
+              3 s3)
+            4 s4)
+          5 s5)
+        6 s6)))
+
+  (def- meta-write-hi ((meta !i64-vec) (s7 i64) (s8 i64) (s9 i64) (s10 i64)
+                       (s11 i64) (s12 i64) (s13 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 14)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64 (put-i64 (put-i64 meta 7 s7) 8 s8) 9 s9)
+              10 s10)
+            11 s11)
+          12 s12)
+        13 s13)))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 -1))
+
+  ;; ==========================================================================
+  ;; 2. O(1) Bitwise Power-of-Two Predicate & Strict 61-Bit-Safe Endian Readers
+  ;; ==========================================================================
+
+  (def- or-flags ((a i64) (b i64)) -> i64
+    (fxor a b))
+
+  ;; True iff `x` is a positive power of two in 61-bit fixnum range (`1 .. 2^59`) in O(1).
+  (def elf64-pow2? ((x i64)) -> bool
+    (and (> x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 1)) 0)))
+
+  (def- read-u16 ((buf &u8-vec) (off i64) (be bool)) -> i64
+    (let ((b0 (get-u8 buf off))
+          (b1 (get-u8 buf (+ off 1))))
+      (if be (+ (* b0 256) b1) (+ b0 (* b1 256)))))
+
+  (def- read-u32 ((buf &u8-vec) (off i64) (be bool)) -> i64
+    (let ((b0 (get-u8 buf off))
+          (b1 (get-u8 buf (+ off 1)))
+          (b2 (get-u8 buf (+ off 2)))
+          (b3 (get-u8 buf (+ off 3))))
+      (if be
+        (+ (+ (+ (* b0 16777216) (* b1 65536)) (* b2 256)) b3)
+        (+ (+ (+ b0 (* b1 256)) (* b2 65536)) (* b3 16777216)))))
+
+  (def- read-u64-at ((buf &u8-vec) (off i64) (be bool)) -> i64
+    (let ((top (get-u8 buf (if be off (+ off 7)))))
+      (cond
+        ((>= top 16) -1)
+        (be
+         (let ((hi (+ (+ (+ (* top 16777216) (* (get-u8 buf (+ off 1)) 65536))
+                         (* (get-u8 buf (+ off 2)) 256))
+                      (get-u8 buf (+ off 3))))
+               (lo (+ (+ (+ (* (get-u8 buf (+ off 4)) 16777216) (* (get-u8 buf (+ off 5)) 65536))
+                         (* (get-u8 buf (+ off 6)) 256))
+                      (get-u8 buf (+ off 7)))))
+           (+ (* hi 4294967296) lo)))
+        (t
+         (let ((lo (+ (+ (+ (get-u8 buf off) (* (get-u8 buf (+ off 1)) 256))
+                         (* (get-u8 buf (+ off 2)) 65536))
+                      (* (get-u8 buf (+ off 3)) 16777216)))
+               (hi (+ (+ (+ (get-u8 buf (+ off 4)) (* (get-u8 buf (+ off 5)) 256))
+                         (* (get-u8 buf (+ off 6)) 65536))
+                      (* top 16777216))))
+           (+ (* hi 4294967296) lo))))))
+
+  ;; Strict 61-bit-safe u64 reader at `buf[pos..end)` (`be=t` big-endian, `be=nil` little-endian).
+  ;; Rejects OOB spans and any 64-bit value with top 4 bits non-zero (`top-byte >= 16`, i.e. `>= 2^60`),
+  ;; returning `-1` so 64-bit inputs can never wrap or overflow Alien signed 61-bit fixnums.
+  (def elf64-read-u64-safe ((buf &u8-vec) (pos i64) (end i64) (be bool)) -> i64
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)) (< (- end pos) 8))
+      -1
+      (read-u64-at buf pos be)))
+
+  ;; ==========================================================================
+  ;; 3. ELF64 Header (Ehdr), PT_INTERP, Program Header & Section Header Checks
+  ;; ==========================================================================
+
+  (def- valid-e-type? ((e-type i64) (flags i64)) -> bool
+    (or (= e-type 2) (= e-type 3) (and (= e-type 1) (bit-set? flags 2))))
+
+  (def- valid-e-machine? ((e-machine i64)) -> bool
+    (or (= e-machine 62) (= e-machine 183) (= e-machine 243)))
+
+  (def- ident-ok? ((buf &u8-vec) (pos i64) (be bool)) -> bool
+    (and (= (get-u8 buf pos) 127)
+         (= (get-u8 buf (+ pos 1)) 69)
+         (= (get-u8 buf (+ pos 2)) 76)
+         (= (get-u8 buf (+ pos 3)) 70)
+         (= (get-u8 buf (+ pos 4)) 2)
+         (= (get-u8 buf (+ pos 5)) (if be 2 1))
+         (= (get-u8 buf (+ pos 6)) 1)
+         (= (get-u8 buf (+ pos 9)) 0)
+         (= (get-u8 buf (+ pos 10)) 0)
+         (= (get-u8 buf (+ pos 11)) 0)
+         (= (get-u8 buf (+ pos 12)) 0)
+         (= (get-u8 buf (+ pos 13)) 0)
+         (= (get-u8 buf (+ pos 14)) 0)
+         (= (get-u8 buf (+ pos 15)) 0)))
+
+  ;; Validate ELF64 64-byte header fields (`0` on OK, or exact error `-2..-5`).
+  (def- validate-ehdr ((buf &u8-vec) (pos i64) (n i64) (flags i64) (be bool)
+                       (max-phdrs i64) (max-shdrs i64)) -> i64
+    (cond
+      ((< n 64) -2)
+      ((not (ident-ok? buf pos be)) -2)
+      (t
+       (let ((e-type (read-u16 buf (+ pos 16) be))
+             (e-machine (read-u16 buf (+ pos 18) be))
+             (e-version (read-u32 buf (+ pos 20) be))
+             (e-ehsize (read-u16 buf (+ pos 52) be))
+             (e-phentsize (read-u16 buf (+ pos 54) be))
+             (e-phnum (read-u16 buf (+ pos 56) be))
+             (e-shentsize (read-u16 buf (+ pos 58) be))
+             (e-shnum (read-u16 buf (+ pos 60) be))
+             (e-shstrndx (read-u16 buf (+ pos 62) be)))
+         (cond
+           ((or (not (valid-e-type? e-type flags))
+                (not (valid-e-machine? e-machine))
+                (not (= e-version 1)))
+            -3)
+           ((or (not (= e-ehsize 64))
+                (= e-phnum 65535)
+                (>= e-shnum 65280)
+                (>= e-shstrndx 65280)
+                (> e-phnum max-phdrs)
+                (> e-shnum max-shdrs)
+                (and (> e-phnum 0) (not (= e-phentsize 56)))
+                (and (> e-shnum 0) (not (= e-shentsize 64))))
+            -4)
+           (t
+            (let ((e-entry (read-u64-at buf (+ pos 24) be))
+                  (e-phoff (read-u64-at buf (+ pos 32) be))
+                  (e-shoff (read-u64-at buf (+ pos 40) be)))
+              (cond
+                ((or (< e-entry 0) (< e-phoff 0) (< e-shoff 0)) -5)
+                ((or (and (= e-phnum 0) (not (= e-phoff 0)))
+                     (and (= e-shnum 0) (not (= e-shoff 0))))
+                 -4)
+                ((and (> e-phnum 0)
+                      (or (< e-phoff 64) (> e-phoff n) (> (* e-phnum 56) (- n e-phoff))))
+                 -5)
+                ((and (> e-shnum 0)
+                      (or (< e-shoff 64) (> e-shoff n) (> (* e-shnum 64) (- n e-shoff))))
+                 -5)
+                ((if (= e-shnum 0) (not (= e-shstrndx 0)) (>= e-shstrndx e-shnum)) -5)
+                (t 0)))))))))
+
+  (def- interp-next-state ((b i64) (seg-st i64)) -> i64
+    (cond
+      ((or (< b 33) (> b 126)) -1)
+      ((= b 47) (if (= seg-st 2) -1 0))
+      ((= b 46) (cond ((= seg-st 0) 1) ((= seg-st 1) 2) (t 3)))
+      (t 3)))
+
+  ;; Single-pass O(L) PT_INTERP string validator:
+  ;; requires printable non-space ASCII 0x21..0x7E in `buf[i..end)`, rejecting interior NUL
+  ;; and any exact `..` path traversal segment (seg-st: 0=seg-start, 1='.', 2='..', 3=other).
+  (def- validate-interp-loop ((buf &u8-vec) (i i64) (end i64) (seg-st i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (not (= seg-st 2)))
+      ((<= rem 0) (not (= seg-st 2)))
+      (t
+       (let ((nst (interp-next-state (get-u8 buf i) seg-st)))
+         (if (< nst 0)
+           nil
+           (validate-interp-loop buf (+ i 1) end nst (- rem 1)))))))
+
+  (def- validate-interp-str? ((buf &u8-vec) (start i64) (filesz i64)) -> bool
+    (cond
+      ((< filesz 2) nil)
+      ((> filesz 4096) nil)
+      ((not (= (get-u8 buf start) 47)) nil)
+      ((not (= (get-u8 buf (+ start (- filesz 1))) 0)) nil)
+      (t (validate-interp-loop buf start (+ start (- filesz 1)) 0 (- filesz 1)))))
+
+  ;; Validate `p_align` for `PT_LOAD` (unconditional 4 KiB page congruence, plus 0, 1, or pow2 in [4096..2^30]).
+  (def- load-align-ok? ((p-vaddr i64) (p-offset i64) (p-align i64)) -> bool
+    (cond
+      ((not (= (mod p-vaddr 4096) (mod p-offset 4096))) nil)
+      ((or (= p-align 0) (= p-align 1)) t)
+      ((or (< p-align 4096) (> p-align 1073741824) (not (elf64-pow2? p-align))) nil)
+      (t (= (mod p-vaddr p-align) (mod p-offset p-align)))))
+
+  (def- wx-forbidden? ((p-flags i64) (flags i64)) -> bool
+    (and (not (bit-set? flags 1)) (bit-set? p-flags 2) (bit-set? p-flags 1)))
+
+  ;; Validate one PT_LOAD segment (`0` on OK, or exact error `-6..-9`), including O(1) page-level W^X.
+  (def- validate-pt-load ((n i64) (flags i64) (p-flags i64) (p-offset i64) (p-vaddr i64)
+                          (p-filesz i64) (p-memsz i64) (p-align i64) (vaddr-end i64)
+                          (load-cnt i64) (max-va i64) (prev-end-page i64)
+                          (prev-p-flags i64)) -> i64
+    (cond
+      ((or (> p-filesz p-memsz) (= p-memsz 0) (> p-offset n) (> p-filesz (- n p-offset))
+           (and (bit-set? flags 4) (> vaddr-end (user-va-limit))))
+       -6)
+      ((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)
+      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)
+      ((and (> load-cnt 0) (< p-vaddr max-va)) -9)
+      ((and (> load-cnt 0)
+            (= (/ p-vaddr 4096) prev-end-page)
+            (wx-forbidden? (or-flags prev-p-flags p-flags) flags))
+       -7)
+      (t 0)))
+
+  ;; Validate one non-PT_LOAD segment (`0` on OK, or exact error `-6/-7/-11/-12`).
+  (def- validate-other-phdr ((buf &u8-vec) (pos i64) (n i64) (flags i64)
+                             (e-phoff i64) (e-phnum i64) (load-cnt i64) (seg-flags i64)
+                             (p-type i64) (p-flags i64) (p-offset i64)
+                             (p-filesz i64) (p-memsz i64) (p-align i64)) -> i64
+    (cond
+      ((= p-type 3)
+       (cond
+         ((or (bit-set? seg-flags 64) (> load-cnt 0) (< p-filesz 2) (> p-filesz 4096)) -11)
+         ((or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6)
+         ((not (validate-interp-str? buf (+ pos p-offset) p-filesz)) -11)
+         (t 0)))
+      ((= p-type 7)
+       (cond
+         ((or (bit-set? seg-flags 16) (> p-filesz p-memsz)
+              (and (> p-align 1) (not (elf64-pow2? p-align))))
+          -12)
+         ((or (> p-offset n) (> p-filesz (- n p-offset))) -6)
+         (t 0)))
+      ((= p-type 6)
+       (cond
+         ((or (bit-set? seg-flags 32) (> load-cnt 0)
+              (not (= p-offset e-phoff)) (not (= p-filesz (* e-phnum 56))))
+          -12)
+         ((> p-filesz p-memsz) -6)
+         ((not (= p-memsz (* e-phnum 56))) -12)
+         (t 0)))
+      ((= p-type 2)
+       (cond
+         ((bit-set? seg-flags 8) -12)
+         ((or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6)
+         (t 0)))
+      ((= p-type 1685382481)
+       (cond
+         ((bit-set? seg-flags 2) -12)
+         ((or (< p-flags 0) (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)
+         ((or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6)
+         (t 0)))
+      ((= p-type 1685382482)
+       (cond
+         ((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)
+         ((or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6)
+         (t 0)))
+      (t
+       (if (or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6 0))))
+
+  (def- phdr-seg-flag-bit ((p-type i64) (p-flags i64)) -> i64
+    (case p-type
+      (1 (if (bit-set? p-flags 1) 1 0))
+      (1685382481 2)
+      (1685382482 4)
+      (2 8)
+      (7 16)
+      (6 32)
+      (3 64)
+      (else 0)))
+
+  ;; True iff a file-backed `PT_LOAD` covers `PT_PHDR`'s file span AND maps `phdr-vaddr`
+  ;; at the exact virtual address offset with exact `phdr-memsz == phdr-filesz` memory span.
+  (def- phdr-covered-by-load? ((load-off i64) (load-va i64) (load-filesz i64) (load-memsz i64)
+                               (phdr-off i64) (phdr-va i64) (phdr-filesz i64) (phdr-memsz i64)) -> bool
+    (and (>= phdr-va 0)
+         (= phdr-memsz phdr-filesz)
+         (<= load-off phdr-off)
+         (<= (+ phdr-off phdr-filesz) (+ load-off load-filesz))
+         (= (+ load-va (- phdr-off load-off)) phdr-va)
+         (<= (+ phdr-va phdr-memsz) (+ load-va load-memsz))))
+
+  ;; Finalize PHDR loop checking `-12` (unmapped PT_PHDR), `-10` (missing PT_LOAD / bad e_entry),
+  ;; and `-7` (missing PT_GNU_STACK on ET_DYN or under FLAG-REQUIRE-GNU-STACK when FLAG-ALLOW-WX is clear).
+  (def- finish-phdrs ((e-type i64) (flags i64) (e-entry i64) (load-cnt i64) (min-va i64)
+                      (max-va i64) (seg-flags i64) (entry-ok bool) (phdr-mapped bool)
+                      (interp-off i64) (interp-len i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((and (bit-set? seg-flags 32) (not phdr-mapped)) (meta-fail meta -12))
+      ((and (not (= e-type 1)) (= load-cnt 0)) (meta-fail meta -10))
+      ((and (> e-entry 0) (not entry-ok)) (meta-fail meta -10))
+      ((and (not (bit-set? flags 1))
+            (or (= e-type 3) (bit-set? flags 16))
+            (not (bit-set? seg-flags 2)))
+       (meta-fail meta -7))
+      (t
+       (let (((m0 !i64-vec) (put-i64 meta 0 0)))
+         (meta-write-hi m0 0 load-cnt min-va max-va seg-flags interp-off interp-len)))))
+
+  ;; Single-pass O(P) program header loop enforcing `-6..-12` with zero heap allocations.
+  (def- scan-phdrs-loop ((buf &u8-vec) (pos i64) (n i64) (be bool) (flags i64)
+                         (e-type i64) (e-entry i64) (e-phoff i64) (e-phnum i64)
+                         (i i64) (load-cnt i64) (min-va i64) (max-va i64)
+                         (prev-end-page i64) (prev-p-flags i64) (seg-flags i64)
+                         (entry-ok bool) (phdr-mapped bool) (phdr-va i64) (phdr-memsz i64)
+                         (interp-off i64) (interp-len i64)
+                         (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e-phnum)
+       (finish-phdrs e-type flags e-entry load-cnt min-va max-va seg-flags entry-ok phdr-mapped
+                     interp-off interp-len meta))
+      ((<= rem 0)
+       (finish-phdrs e-type flags e-entry load-cnt min-va max-va seg-flags entry-ok phdr-mapped
+                     interp-off interp-len meta))
+      (t
+       (let* ((off (+ (+ pos e-phoff) (* i 56)))
+              (p-type (read-u32 buf off be))
+              (p-flags (read-u32 buf (+ off 4) be))
+              (p-offset (read-u64-at buf (+ off 8) be))
+              (p-vaddr (read-u64-at buf (+ off 16) be))
+              (p-paddr (read-u64-at buf (+ off 24) be))
+              (p-filesz (read-u64-at buf (+ off 32) be))
+              (p-memsz (read-u64-at buf (+ off 40) be))
+              (p-align (read-u64-at buf (+ off 48) be))
+              (va-end (if (or (< p-vaddr 0) (< p-memsz 0)) -1 (add-bounded p-vaddr p-memsz))))
+         (if (or (< p-offset 0) (< p-vaddr 0) (< p-paddr 0)
+                 (< p-filesz 0) (< p-memsz 0) (< p-align 0) (< va-end 0))
+           (meta-fail meta -6)
+           (let ((err (if (= p-type 1)
+                        (validate-pt-load n flags p-flags p-offset p-vaddr p-filesz p-memsz
+                                          p-align va-end load-cnt max-va prev-end-page prev-p-flags)
+                        (validate-other-phdr buf pos n flags e-phoff e-phnum load-cnt seg-flags
+                                             p-type p-flags p-offset p-filesz p-memsz p-align))))
+             (if (< err 0)
+               (meta-fail meta err)
+               (let* ((is-load (= p-type 1))
+                      (nlc (if is-load (+ load-cnt 1) load-cnt))
+                      (nmin (if (and is-load (= load-cnt 0)) p-vaddr min-va))
+                      (nmax (if is-load va-end max-va))
+                      (npep (if is-load (/ (- va-end 1) 4096) prev-end-page))
+                      (nppf (if is-load
+                              (if (and (> load-cnt 0) (= npep prev-end-page))
+                                (or-flags prev-p-flags p-flags)
+                                p-flags)
+                              prev-p-flags))
+                      (bit (phdr-seg-flag-bit p-type p-flags))
+                      (nsf (if (> bit 0) (set-bit seg-flags bit) seg-flags))
+                      (nentry (or entry-ok
+                                  (and is-load (bit-set? p-flags 1) (> e-entry 0)
+                                       (<= p-vaddr e-entry) (< e-entry va-end))))
+                      (nphva (if (= p-type 6) p-vaddr phdr-va))
+                      (nphmsz (if (= p-type 6) p-memsz phdr-memsz))
+                      (nphmap (or phdr-mapped
+                                  (and is-load
+                                       (bit-set? seg-flags 32)
+                                       (phdr-covered-by-load? p-offset p-vaddr p-filesz p-memsz
+                                                              e-phoff phdr-va (* e-phnum 56) phdr-memsz))))
+                      (nio (if (= p-type 3) p-offset interp-off))
+                      (niln (if (= p-type 3) (- p-filesz 1) interp-len)))
+                 (scan-phdrs-loop buf pos n be flags e-type e-entry e-phoff e-phnum
+                                  (+ i 1) nlc nmin nmax npep nppf nsf nentry nphmap nphva nphmsz
+                                  nio niln meta (- rem 1))))))))))
+
+  ;; Single-pass O(S) section header loop enforcing `-13` (SHT_NULL[0], non-NOBITS bounds, pow2 & addr align).
+  (def- scan-shdrs-loop ((buf &u8-vec) (pos i64) (n i64) (be bool)
+                         (e-shoff i64) (e-shnum i64) (i i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e-shnum) 0)
+      ((<= rem 0) 0)
+      (t
+       (let* ((off (+ (+ pos e-shoff) (* i 64)))
+              (sh-type (read-u32 buf (+ off 4) be))
+              (sh-flags (read-u64-at buf (+ off 8) be))
+              (sh-addr (read-u64-at buf (+ off 16) be))
+              (sh-offset (read-u64-at buf (+ off 24) be))
+              (sh-size (read-u64-at buf (+ off 32) be))
+              (sh-align (read-u64-at buf (+ off 48) be))
+              (sh-entsz (read-u64-at buf (+ off 56) be)))
+         (cond
+           ((or (< sh-flags 0) (< sh-addr 0) (< sh-offset 0)
+                (< sh-size 0) (< sh-align 0) (< sh-entsz 0))
+            -13)
+           ((and (= i 0)
+                 (or (not (= sh-type 0)) (not (= sh-flags 0))
+                     (not (= sh-offset 0)) (not (= sh-size 0))))
+            -13)
+           ((and (not (= sh-type 8)) (or (> sh-offset n) (> sh-size (- n sh-offset)))) -13)
+           ((and (> sh-align 1) (or (not (elf64-pow2? sh-align)) (not (= (mod sh-addr sh-align) 0)))) -13)
+           (t (scan-shdrs-loop buf pos n be e-shoff e-shnum (+ i 1) (- rem 1))))))))
+
+  (def- scan-phdrs ((buf &u8-vec) (pos i64) (n i64) (be bool) (flags i64)
+                    (e-type i64) (e-entry i64) (e-phoff i64) (e-phnum i64)
+                    (meta !i64-vec)) -> !i64-vec
+    (if (< e-phnum 0)
+      (meta-fail meta -4)
+      (scan-phdrs-loop buf pos n be flags e-type e-entry e-phoff e-phnum
+                       0 0 -1 -1 -1 0 0 nil nil -1 -1 -1 -1 meta e-phnum)))
+
+  (def- scan-shdrs ((buf &u8-vec) (pos i64) (n i64) (be bool)
+                    (e-shoff i64) (e-shnum i64)) -> i64
+    (if (<= e-shnum 0) 0 (scan-shdrs-loop buf pos n be e-shoff e-shnum 0 e-shnum)))
+
+  ;; ==========================================================================
+  ;; 4. Public Validator APIs (`-into`, `validate`, `valid?`, `checked`)
+  ;; ==========================================================================
+
+  ;; Zero-alloc O(P + S) System V gABI ELF64 anti-CVE validator writing all 14 slots into `meta`.
+  ;; Steady-state reuse performs `0` GC allocations.
+  (def elf64-validate-into ((buf &u8-vec) (pos i64) (n i64) (flags i64)
+                            (max-phdrs i64) (max-shdrs i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 14) meta)
+      ((or (not (check-span (u8-vec-len buf) pos n))
+           (not (elf64-flags-valid? flags))
+           (< max-phdrs 0) (> max-phdrs 65535)
+           (< max-shdrs 0) (> max-shdrs 65535))
+       (meta-fail meta -1))
+      (t
+       (let* ((be (bit-set? flags 8))
+              (eh-rc (validate-ehdr buf pos n flags be max-phdrs max-shdrs)))
+         (if (< eh-rc 0)
+           (meta-fail meta eh-rc)
+           (let* ((e-type (read-u16 buf (+ pos 16) be))
+                  (e-machine (read-u16 buf (+ pos 18) be))
+                  (e-entry (read-u64-at buf (+ pos 24) be))
+                  (e-phoff (read-u64-at buf (+ pos 32) be))
+                  (e-shoff (read-u64-at buf (+ pos 40) be))
+                  (e-phnum (read-u16 buf (+ pos 56) be))
+                  (e-shnum (read-u16 buf (+ pos 60) be))
+                  ((m1 !i64-vec)
+                   (scan-phdrs buf pos n be flags e-type e-entry e-phoff e-phnum meta)))
+             (if (< (get-i64 m1 0) 0)
+               m1
+               (let ((sh-rc (scan-shdrs buf pos n be e-shoff e-shnum)))
+                 (if (< sh-rc 0)
+                   (meta-fail m1 sh-rc)
+                   (let (((m2 !i64-vec)
+                          (meta-write-lo m1 n e-type e-machine e-entry e-phoff e-phnum e-shoff)))
+                     (put-i64 m2 7 e-shnum)))))))))))
+
+  ;; Convenience ELF64 validator returning total file span `n >= 64` or exact error `-1..-13`.
+  (def elf64-validate ((buf &u8-vec) (pos i64) (n i64) (flags i64)
+                       (max-phdrs i64) (max-shdrs i64)) -> i64
+    (if (or (not (check-span (u8-vec-len buf) pos n))
+            (not (elf64-flags-valid? flags))
+            (< max-phdrs 0) (> max-phdrs 65535)
+            (< max-shdrs 0) (> max-shdrs 65535))
+      -1
+      (elf64-meta-rc (elf64-validate-into buf pos n flags max-phdrs max-shdrs (elf64-meta-new)))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..pos+n)` is a valid ELF64 image.
+  (def elf64-valid? ((buf &u8-vec) (pos i64) (n i64) (flags i64)
+                     (max-phdrs i64) (max-shdrs i64)) -> bool
+    (>= (elf64-validate buf pos n flags max-phdrs max-shdrs) 0))
+
+  (def- elf64-err-msg ((r i64)) -> str
+    (case r
+      (-1 "elf64: bad args/bounds/flags/caps/meta")
+      (-2 "elf64: truncated or invalid e_ident")
+      (-3 "elf64: unsupported e_type, e_machine, or e_version")
+      (-4 "elf64: invalid header size, entry size, or table count")
+      (-5 "elf64: PHDR/SHDR table OOB, bad e_shstrndx, or 61-bit overflow")
+      (-6 "elf64: segment bounds, USER-VA ceiling, or 61-bit overflow")
+      (-7 "elf64: W+X segment, executable GNU_STACK, or unknown p_flags")
+      (-8 "elf64: invalid PT_LOAD p_align or page congruence violation")
+      (-9 "elf64: unsorted or overlapping PT_LOAD virtual ranges")
+      (-10 "elf64: missing PT_LOAD or e_entry outside executable PT_LOAD")
+      (-11 "elf64: malformed PT_INTERP string or path traversal")
+      (-12 "elf64: malformed PT_TLS or PT_PHDR segment")
+      (-13 "elf64: malformed section header")
+      (else "elf64: malformed")))
+
+  ;; Checked Result-returning ELF64 validator with human-readable error strings.
+  (def elf64-validate-checked ((buf &u8-vec) (pos i64) (n i64) (flags i64)
+                               (max-phdrs i64) (max-shdrs i64)) -> (res/Result i64 str)
+    (let ((r (elf64-validate buf pos n flags max-phdrs max-shdrs)))
+      (if (>= r 0) (res/Ok r) (res/Err (elf64-err-msg r)))))
+
+  ;; ==========================================================================
+  ;; 5. Canonical Checked ELF64 Encoders (Error Leaves `dst` Untouched)
+  ;; ==========================================================================
+
+  (def- write-u16 ((dst !u8-vec) (wp i64) (v i64) (be bool)) -> !u8-vec
+    (let ((b0 (mod v 256))
+          (b1 (mod (/ v 256) 256)))
+      (if be
+        (put-u8 (put-u8 dst wp b1) (+ wp 1) b0)
+        (put-u8 (put-u8 dst wp b0) (+ wp 1) b1))))
+
+  (def- write-u32 ((dst !u8-vec) (wp i64) (v i64) (be bool)) -> !u8-vec
+    (let ((b0 (mod v 256))
+          (b1 (mod (/ v 256) 256))
+          (b2 (mod (/ v 65536) 256))
+          (b3 (mod (/ v 16777216) 256)))
+      (if be
+        (put-u8 (put-u8 (put-u8 (put-u8 dst wp b3) (+ wp 1) b2) (+ wp 2) b1) (+ wp 3) b0)
+        (put-u8 (put-u8 (put-u8 (put-u8 dst wp b0) (+ wp 1) b1) (+ wp 2) b2) (+ wp 3) b3))))
+
+  (def- write-u64 ((dst !u8-vec) (wp i64) (v i64) (be bool)) -> !u8-vec
+    (let ((lo (mod v 4294967296))
+          (hi (/ v 4294967296)))
+      (if be
+        (write-u32 (write-u32 dst wp hi t) (+ wp 4) lo t)
+        (write-u32 (write-u32 dst wp lo nil) (+ wp 4) hi nil))))
+
+  (def- copy-u8-loop ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))))
+
+  (def- copy-u8 ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (n i64)) -> !u8-vec
+    (if (< n 0) dst (copy-u8-loop src sp dst wp n)))
+
+  (def- write-zero-9 ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8
+            (put-u8
+              (put-u8 (put-u8 (put-u8 (put-u8 dst wp 0) (+ wp 1) 0) (+ wp 2) 0) (+ wp 3) 0)
+              (+ wp 4) 0)
+            (+ wp 5) 0)
+          (+ wp 6) 0)
+        (+ wp 7) 0)
+      (+ wp 8) 0))
+
+  ;; Validate parameters and capacity for 64-byte canonical Elf64_Ehdr (`64` on OK, or `-1..-5`).
+  (def elf64-encode-ehdr-check ((e-type i64) (e-machine i64) (e-entry i64)
+                                (e-phoff i64) (e-phnum i64) (e-shoff i64)
+                                (e-shnum i64) (e-shstrndx i64) (flags i64)
+                                (dst-len i64) (dst-off i64)) -> i64
+    (cond
+      ((or (not (elf64-flags-valid? flags))
+           (not (check-span dst-len dst-off 64)))
+       -1)
+      ((or (not (valid-e-type? e-type flags))
+           (not (valid-e-machine? e-machine)))
+       -3)
+      ((or (< e-phnum 0) (>= e-phnum 65535) (< e-shnum 0) (>= e-shnum 65280)
+           (>= e-shstrndx 65280)
+           (and (= e-phnum 0) (not (= e-phoff 0)))
+           (and (= e-shnum 0) (not (= e-shoff 0))))
+       -4)
+      ((or (< e-entry 0) (> e-entry (max-fixnum))
+           (< e-phoff 0) (> e-phoff (max-fixnum))
+           (< e-shoff 0) (> e-shoff (max-fixnum))
+           (and (> e-phnum 0) (< e-phoff 64))
+           (and (> e-shnum 0) (< e-shoff 64))
+           (if (= e-shnum 0) (not (= e-shstrndx 0)) (or (< e-shstrndx 0) (>= e-shstrndx e-shnum))))
+       -5)
+      (t 64)))
+
+  ;; Zero-alloc 64-byte canonical Elf64_Ehdr encoder into `dst[dst-off..)`.
+  ;; Validates all fields and capacity BEFORE writing; leaves `dst` completely untouched on error.
+  (def elf64-encode-ehdr-into ((e-type i64) (e-machine i64) (e-entry i64)
+                               (e-phoff i64) (e-phnum i64) (e-shoff i64)
+                               (e-shnum i64) (e-shstrndx i64) (flags i64)
+                               (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (elf64-encode-ehdr-check e-type e-machine e-entry e-phoff e-phnum e-shoff
+                                    e-shnum e-shstrndx flags (u8-vec-len dst) dst-off)
+           0)
+      dst
+      (let* ((be (bit-set? flags 8))
+             ((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst dst-off 127)
+                                                   (+ dst-off 1) 69)
+                                           (+ dst-off 2) 76)
+                                   (+ dst-off 3) 70))
+             ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 d0 (+ dst-off 4) 2)
+                                           (+ dst-off 5) (if be 2 1))
+                                   (+ dst-off 6) 1))
+             ((d2 !u8-vec) (write-zero-9 d1 (+ dst-off 7)))
+             ((d3 !u8-vec) (write-u16 (write-u16 d2 (+ dst-off 16) e-type be)
+                                      (+ dst-off 18) e-machine be))
+             ((d4 !u8-vec) (write-u32 d3 (+ dst-off 20) 1 be))
+             ((d5 !u8-vec) (write-u64 (write-u64 (write-u64 d4 (+ dst-off 24) e-entry be)
+                                                 (+ dst-off 32) e-phoff be)
+                                      (+ dst-off 40) e-shoff be))
+             ((d6 !u8-vec) (write-u16 (write-u32 d5 (+ dst-off 48) 0 be)
+                                      (+ dst-off 52) 64 be))
+             ((d7 !u8-vec) (write-u16 (write-u16 d6 (+ dst-off 54) (if (> e-phnum 0) 56 0) be)
+                                      (+ dst-off 56) e-phnum be)))
+        (write-u16 (write-u16 (write-u16 d7 (+ dst-off 58) (if (> e-shnum 0) 64 0) be)
+                              (+ dst-off 60) e-shnum be)
+                   (+ dst-off 62) e-shstrndx be))))
+
+  ;; Validate parameters and capacity for 56-byte canonical Elf64_Phdr (`56` on OK, or negative error).
+  (def elf64-encode-phdr-check ((p-type i64) (p-flags i64) (p-offset i64) (p-vaddr i64)
+                                (p-paddr i64) (p-filesz i64) (p-memsz i64) (p-align i64)
+                                (flags i64) (dst-len i64) (dst-off i64)) -> i64
+    (cond
+      ((or (not (elf64-flags-valid? flags))
+           (not (check-span dst-len dst-off 56))
+           (< p-type 0) (> p-type 4294967295)
+           (< p-flags 0) (> p-flags 4294967295))
+       -1)
+      ((or (< p-offset 0) (> p-offset (max-fixnum))
+           (< p-vaddr 0) (> p-vaddr (max-fixnum))
+           (< p-paddr 0) (> p-paddr (max-fixnum))
+           (< p-filesz 0) (> p-filesz (max-fixnum))
+           (< p-memsz 0) (> p-memsz (max-fixnum))
+           (< p-align 0) (> p-align (max-fixnum))
+           (< (add-bounded p-vaddr p-memsz) 0))
+       -6)
+      ((= p-type 1)
+       (cond
+         ((or (> p-filesz p-memsz) (= p-memsz 0)
+              (and (bit-set? flags 4) (> (+ p-vaddr p-memsz) (user-va-limit))))
+          -6)
+         ((or (> p-flags 7) (wx-forbidden? p-flags flags)) -7)
+         ((not (load-align-ok? p-vaddr p-offset p-align)) -8)
+         (t 56)))
+      ((= p-type 7)
+       (if (or (> p-filesz p-memsz) (and (> p-align 1) (not (elf64-pow2? p-align)))) -12 56))
+      ((= p-type 1685382481)
+       (cond
+         ((or (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)
+         ((> p-filesz p-memsz) -6)
+         ((and (> p-align 1) (not (elf64-pow2? p-align))) -8)
+         (t 56)))
+      ((= p-type 1685382482)
+       (cond
+         ((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)
+         ((> p-filesz p-memsz) -6)
+         ((and (> p-align 1) (not (elf64-pow2? p-align))) -8)
+         (t 56)))
+      (t
+       (cond
+         ((> p-filesz p-memsz) -6)
+         ((and (> p-align 1) (not (elf64-pow2? p-align))) -8)
+         (t 56)))))
+
+  ;; Zero-alloc 56-byte canonical Elf64_Phdr encoder into `dst[dst-off..)`.
+  ;; Validates all fields and capacity BEFORE writing; leaves `dst` completely untouched on error.
+  (def elf64-encode-phdr-into ((p-type i64) (p-flags i64) (p-offset i64) (p-vaddr i64)
+                               (p-paddr i64) (p-filesz i64) (p-memsz i64) (p-align i64)
+                               (flags i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (elf64-encode-phdr-check p-type p-flags p-offset p-vaddr p-paddr p-filesz p-memsz
+                                    p-align flags (u8-vec-len dst) dst-off)
+           0)
+      dst
+      (let* ((be (bit-set? flags 8))
+             ((d0 !u8-vec) (write-u32 (write-u32 dst dst-off p-type be)
+                                      (+ dst-off 4) p-flags be))
+             ((d1 !u8-vec) (write-u64 (write-u64 (write-u64 d0 (+ dst-off 8) p-offset be)
+                                                 (+ dst-off 16) p-vaddr be)
+                                      (+ dst-off 24) p-paddr be))
+             ((d2 !u8-vec) (write-u64 (write-u64 d1 (+ dst-off 32) p-filesz be)
+                                      (+ dst-off 40) p-memsz be)))
+        (write-u64 d2 (+ dst-off 48) p-align be))))
+
+  ;; Exact byte size of minimal static ELF64 executable (64 B Ehdr + 2*56 B PHDRs + code), or `-1`.
+  (def elf64-encode-minimal-exec-size ((code-len i64)) -> i64
+    (if (or (< code-len 1) (> code-len (- (max-fixnum) 176))) -1 (+ 176 code-len)))
+
+  ;; Validate parameters and capacity for minimal static ELF64 executable (`176 + code-len` or negative error).
+  (def elf64-encode-minimal-exec-check ((e-machine i64) (base-vaddr i64)
+                                        (code &u8-vec) (code-pos i64) (code-len i64)
+                                        (flags i64) (dst-len i64) (dst-off i64)) -> i64
+    (let ((total (elf64-encode-minimal-exec-size code-len)))
+      (cond
+        ((or (< total 0)
+             (not (elf64-flags-valid? flags))
+             (not (check-span (u8-vec-len code) code-pos code-len))
+             (not (check-span dst-len dst-off total)))
+         -1)
+        ((not (valid-e-machine? e-machine)) -3)
+        ((or (< base-vaddr 4096) (> base-vaddr (max-fixnum))
+             (< (add-bounded base-vaddr total) 0)
+             (and (bit-set? flags 4) (> (+ base-vaddr total) (user-va-limit))))
+         -6)
+        ((not (= (mod base-vaddr 4096) 0)) -8)
+        (t total))))
+
+  ;; Zero-alloc canonical minimal static ELF64 builder (64 B Ehdr + RX PT_LOAD + RW PT_GNU_STACK + code).
+  ;; Output immediately passes `elf64-validate-into` under both `flags=0` and `FLAG-REQUIRE-GNU-STACK`.
+  ;; Leaves `dst` completely untouched on any error.
+  (def elf64-encode-minimal-exec-into ((e-machine i64) (base-vaddr i64)
+                                       (code &u8-vec) (code-pos i64) (code-len i64)
+                                       (flags i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (elf64-encode-minimal-exec-check e-machine base-vaddr code code-pos code-len
+                                                  flags (u8-vec-len dst) dst-off)))
+      (if (< total 0)
+        dst
+        (let* (((d0 !u8-vec) (elf64-encode-ehdr-into 2 e-machine (+ base-vaddr 176)
+                                                     64 2 0 0 0 flags dst dst-off))
+               ((d1 !u8-vec) (elf64-encode-phdr-into 1 5 0 base-vaddr base-vaddr
+                                                     total total 4096 flags d0 (+ dst-off 64)))
+               ((d2 !u8-vec) (elf64-encode-phdr-into 1685382481 6 0 0 0
+                                                     0 0 16 flags d1 (+ dst-off 120))))
+          (copy-u8 code code-pos d2 (+ dst-off 176) code-len))))))

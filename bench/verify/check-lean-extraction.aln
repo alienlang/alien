@@ -225,7 +225,17 @@
       (list "bench/verify/multipart_checked/MultipartCheckedExtracted.lean")
       (list "lib/multipart_checked.aln" "bench/verify/multipart_checked/multipart_roots.txt")
       (list "bench/verify/multipart_checked/MultipartCheckedProof.lean")
-      "./bench/verify/multipart_checked/check-multipart-extraction.aln --update")))
+      "./bench/verify/multipart_checked/check-multipart-extraction.aln --update")
+    (script-entry "ssh-checked" "bench/verify/ssh_checked/check-ssh-extraction.aln" (list "--check")
+      (list "bench/verify/ssh_checked/SshCheckedExtracted.lean")
+      (list "lib/ssh_checked.aln" "bench/verify/ssh_checked/ssh_roots.txt")
+      (list "bench/verify/ssh_checked/SshCheckedProof.lean")
+      "./bench/verify/ssh_checked/check-ssh-extraction.aln --update")
+    (script-entry "elf-checked" "bench/verify/elf_checked/check-elf-extraction.aln" (list "--check")
+      (list "bench/verify/elf_checked/ElfCheckedExtracted.lean")
+      (list "lib/elf_checked.aln" "bench/verify/elf_checked/elf_roots.txt")
+      (list "bench/verify/elf_checked/ElfCheckedProof.lean")
+      "./bench/verify/elf_checked/check-elf-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
