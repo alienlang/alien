@@ -215,7 +215,17 @@
       (list "bench/verify/x509_checked/X509CheckedExtracted.lean")
       (list "lib/x509_checked.aln" "bench/verify/x509_checked/x509_roots.txt")
       (list "bench/verify/x509_checked/X509CheckedProof.lean")
-      "./bench/verify/x509_checked/check-x509-extraction.aln --update")))
+      "./bench/verify/x509_checked/check-x509-extraction.aln --update")
+    (script-entry "cose-checked" "bench/verify/cose_checked/check-cose-extraction.aln" (list "--check")
+      (list "bench/verify/cose_checked/CoseCheckedExtracted.lean")
+      (list "lib/cose_checked.aln" "bench/verify/cose_checked/cose_roots.txt")
+      (list "bench/verify/cose_checked/CoseCheckedProof.lean")
+      "./bench/verify/cose_checked/check-cose-extraction.aln --update")
+    (script-entry "multipart-checked" "bench/verify/multipart_checked/check-multipart-extraction.aln" (list "--check")
+      (list "bench/verify/multipart_checked/MultipartCheckedExtracted.lean")
+      (list "lib/multipart_checked.aln" "bench/verify/multipart_checked/multipart_roots.txt")
+      (list "bench/verify/multipart_checked/MultipartCheckedProof.lean")
+      "./bench/verify/multipart_checked/check-multipart-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
