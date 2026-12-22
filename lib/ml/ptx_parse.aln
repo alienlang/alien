@@ -394,6 +394,8 @@
       ((equal s "%laneid") 'laneid) ((equal s "%dynamic_smem_size") 'dynamic-smem-size)
       ((equal s "%cluster_ctarank") 'cluster-ctarank)
       ((equal s "%cluster_nctarank") 'cluster-nctarank)
+      ((equal s "%globaltimer") 'globaltimer)
+      ((equal s "%clock") 'clock) ((equal s "%clock64") 'clock64)
       (t nil)))
 
   ;; Parses one ".param .<ty> <name>" or ".param .align <N> .b8 <name>[<bytes>]" declaration line into a PtxParam.
