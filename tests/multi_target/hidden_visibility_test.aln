@@ -298,7 +298,8 @@
                          "__attribute__((visibility(\"default\"))) int64_t wrap_call(int64_t a, int64_t b) {\n"
                          "  if (" pfx "alien_lib_init() != 0) return -1;\n"
                          "  int64_t r = " sym "(a, b);\n"
-                         "  " pfx "alien_lib_shutdown();\n"
+                         "  if (" pfx "alien_lib_thread_detach() != 0) return -2;\n"
+                         "  if (" pfx "alien_lib_shutdown() != 0) return -3;\n"
                          "  return r;\n}\n")))
              (sr (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11" "-fPIC" "-shared"
                                  wc obj "-o" so "-lpthread" "-lm" "-ldl") ""))
@@ -598,7 +599,8 @@
                      "extern \"C\" __attribute__((visibility(\"default\"))) int64_t cpp20_wrap(int64_t a, int64_t b) {\n"
                      "  if (fs_o2_alien_lib_init() != 0) return -1;\n"
                      "  int64_t r = hv_fs_calc(a, b) + s_pub_calc(a, b);\n"
-                     "  fs_o2_alien_lib_shutdown();\n"
+                     "  if (fs_o2_alien_lib_thread_detach() != 0) return -2;\n"
+                     "  if (fs_o2_alien_lib_shutdown() != 0) return -3;\n"
                      "  return r;\n}\n")))
          (st (if (null clpp)
                (rec-skip "header C++20 compilation + -shared link" "clang++" st)
