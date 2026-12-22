@@ -1793,10 +1793,12 @@
              (res1 (if need-retry
                      (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr flm-emit data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
                      res0))
+             (leaf-clone-p (and (mapp data-map) (has data-map 'xa-leaf-clone-ctx)))
              (ir-list0 (if (and r15b-p (xa-be-x64-r15b-has-mv-reset-p (car res1)))
                          (xa-be-x64-r15b-move-mv-reset (car res1) t nil)
                          (car res1)))
-             (ir-list (if (and (not fast-ra-p) (xa-air-o2-only-fn-p air-l-fn)) (xa-air-sbce-x64-base-ptr-ir ir-list0) ir-list0))
+             (ir-list (if (and (not fast-ra-p) (not leaf-clone-p) (xa-air-o2-only-fn-p air-l-fn))
+                        (xa-air-sbce-x64-base-ptr-ir ir-list0) ir-list0))
              (new-cmod (cdr res1))
              (n-vregs (vec-len (xa-air-ra-mfn-vregs mfn)))
              (n-gc-slots (xa-be-x64-fr-n-tot fr))
