@@ -1,0 +1,1100 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration differential/property fuzzer
+;;; for Checked Codec #21 (`lib/tar_checked.aln`: POSIX.1-1988 ustar + POSIX.1-2001
+;;; PAX Anti-CVE Tar Validator, Entry Indexer, Tar-Slip/Link-Escape Guard & Encoders).
+;;;
+;;; 1. Runs 500,000 deterministic differential & property fuzz iterations covering:
+;;;    - tar-path-safe? & tar-link-safe? vs independent segment/depth reference oracle
+;;;    - tar-hdr-checksum vs independent byte-sum oracle & strict octal/base-256 checks
+;;;    - malformed archives, error codes -1..-13, reused meta/parse-into buffer hygiene
+;;;    - PAX 'x' extended header grammar, anti-smuggling, chained/orphan & Tar-Bomb
+;;;    - multi-entry canonical encode -> validate -> index round-trip & -14 untouched dst
+;;; 2. Reads bench/verify/tar_checked/tar_roots.txt, positive-control checks unmutated
+;;;    TarCheckedProof.lean on Lean 4.36.0, injects 88 strictly non-equivalent planted
+;;;    faults directly into temp copies of lib/tar_checked.aln, re-extracts
+;;;    TarCheckedExtracted via build/alien + build/alien-lean, verifies every mutated
+;;;    extraction compiles cleanly, and asserts Lean rejects the SPECIFIC pinned PUBLIC
+;;;    `theorem ` declaration in bench/verify/tar_checked/TarCheckedProof.lean.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import tar_checked :as tar)
+
+;; ============================================================================
+;; 1. Shared Utilities & Strict Public-Theorem Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/tar_checked/tar_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed end line of a top-level theorem definition inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "set_option maxRecDepth ")
+              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+              (s/starts-with t0 "private def ") (s/starts-with t0 "end ")
+              (s/starts-with t0 "#print axioms "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; True iff line starts with exact public declaration `theorem <name>` (followed by space, ':', or EOL).
+(def- public-thm-line? ((line str) (pfx str)) -> bool
+  (if (not (s/starts-with line pfx))
+    nil
+    (let ((n (len pfx)))
+      (if (fx= (len line) n)
+        t
+        (let ((c (byte line n)))
+          (or (fx= c 32) (fx= c 58) (fx= c 40) (fx= c 13)))))))
+
+;; Locate 1-indexed [start . end] line span of ONLY a public `theorem <name>` declaration.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((public-thm-line? (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. 500,000-Iteration Differential & Property Fuzzer (Pure Zero-Alloc Loops)
+;; ============================================================================
+
+;; Park-Miller MINSTD PRNG (full period 2^31-2, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let ((x (fxmod (fx* s 48271) 2147483647)))
+    (if (fx<= x 0) 1 x)))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- write-str ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) b (write-str (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
+
+(def- u8-from-str ((s str)) -> u8-vec
+  (write-str (u8-vec-make (len s) 0) 0 s 0))
+
+(def- write-oct6 ((b !u8-vec) (p i64) (v i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) b (write-oct6 (u8-vec-set b p (fx+ 48 (fxmod v 8))) (fx- p 1) (fx/ v 8) (fx- k 1))))
+
+(def- fix-hdr-chk ((b !u8-vec) (off i64)) -> !u8-vec
+  (let ((c (tar/tar-hdr-checksum b off)))
+    (u8-vec-set (u8-vec-set (write-oct6 b (fx+ off 153) c 6) (fx+ off 154) 0) (fx+ off 155) 32)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- pad512 ((sz i64)) -> i64
+  (let ((r (fxmod sz 512)))
+    (if (fx= r 0) sz (fx+ sz (fx- 512 r)))))
+
+;; Independent reference segment-by-segment Tar-Slip & relative-symlink oracle.
+(def- ref-seg-bad-byte? ((b i64)) -> bool
+  (or (fx< b 32) (fx= b 127) (fx= b 92) (fx= b 58)))
+
+(def- ref-link-scan ((buf &u8-vec) (i i64) (end i64) (seg-s i64) (depth i64) (is-sym bool)) -> bool
+  (if (fx= i end)
+    (let ((slen (fx- end seg-s)))
+      (cond
+        ((fx= slen 0) nil)
+        ((and (fx= slen 1) (fx= (u8-vec-ref buf seg-s) 46)) nil)
+        ((and (fx= slen 2) (fx= (u8-vec-ref buf seg-s) 46) (fx= (u8-vec-ref buf (fx+ seg-s 1)) 46))
+         (and is-sym (fx> depth 1)))
+        (t t)))
+    (let ((b (u8-vec-ref buf i)))
+      (cond
+        ((ref-seg-bad-byte? b) nil)
+        ((fx= b 47)
+         (let ((slen (fx- i seg-s)))
+           (cond
+             ((fx= slen 0) nil)
+             ((and (fx= slen 1) (fx= (u8-vec-ref buf seg-s) 46)) nil)
+             ((and (fx= slen 2) (fx= (u8-vec-ref buf seg-s) 46) (fx= (u8-vec-ref buf (fx+ seg-s 1)) 46))
+              (if (and is-sym (fx> depth 0))
+                (ref-link-scan buf (fx+ i 1) end (fx+ i 1) (fx- depth 1) is-sym)
+                nil))
+             (t (ref-link-scan buf (fx+ i 1) end (fx+ i 1) (fx+ depth 1) is-sym)))))
+        (t (ref-link-scan buf (fx+ i 1) end seg-s depth is-sym))))))
+
+(def- ref-link-safe? ((buf &u8-vec) (n i64) (pdepth i64) (is-sym bool)) -> bool
+  (if (or (fx<= n 0) (fx> n (u8-vec-len buf)) (fx< pdepth 0) (fx> pdepth 1048576))
+    nil
+    (ref-link-scan buf 0 n 0 (if is-sym pdepth 0) is-sym)))
+
+;; Pick an adversarial path byte for Fuzz 1.
+(def- adv-path-byte ((k i64)) -> i64
+  (case (fxmod k 16)
+    (0 97) (1 98) (2 47) (3 46) (4 46) (5 47) (6 99) (7 45)
+    (8 92) (9 58) (10 0) (11 31) (12 32) (13 127) (14 128) (else 255)))
+
+(def- fill-adv-path ((b !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-adv-path (u8-vec-set b i (adv-path-byte s1)) (fx+ i 1) n s1))))
+
+;; Targeted Tar-Slip & relative-symlink patterns injected on every 4th path-fuzz iteration.
+(def- targeted-path-str ((which i64)) -> str
+  (case (fxmod which 12)
+    (0 "../etc/passwd") (1 "/etc/shadow") (2 "a/../b") (3 "a//b")
+    (4 "..") (5 ".") (6 "a/") (7 "a\\b") (8 "C:foo")
+    (9 "../b") (10 "../../b") (else "a/b/c.txt")))
+
+;; Fuzz Suite 1: 100,000 differential tar-path-safe? + tar-link-safe? iterations.
+(def- fuzz-paths-loop ((rem i64) (s i64) (b !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (pdepth (fxmod s2 5))
+           (is-sym (fx= (fxmod (fx/ s2 5) 2) 1))
+           (targeted (fx= (fxmod rem 4) 0))
+           (pat (if targeted (targeted-path-str (fx/ rem 4)) ""))
+           (plen (if targeted (len pat) (fxmod s1 17)))
+           ((b1 !u8-vec) (if targeted (write-str b 0 pat 0) (fill-adv-path b 0 plen s2)))
+           (ok-p (equal (tar/tar-path-safe? b1 0 plen) (ref-link-safe? b1 plen 0 nil)))
+           (ok-l (equal (tar/tar-link-safe? b1 0 plen pdepth is-sym)
+                        (ref-link-safe? b1 plen pdepth is-sym))))
+      (if (and ok-p ok-l)
+        (fuzz-paths-loop (fx- rem 1) (rng-next s2) b1)
+        (values 1 s2)))))
+
+;; Independent simple byte-by-byte unsigned 512-byte ustar checksum reference.
+(def- ref-hdr-chk-loop ((b &u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 512)
+    acc
+    (let ((v (if (and (fx>= i 148) (fx< i 156)) 32 (u8-vec-ref b i))))
+      (ref-hdr-chk-loop b (fx+ i 1) (fx+ acc v)))))
+
+(def- rand-mut-hdr ((b !u8-vec) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (off (fxmod s1 512))
+           (val (fxmod s2 256)))
+      (rand-mut-hdr (u8-vec-set b off val) (fx- k 1) s2))))
+
+(def- octal-field-off ((idx i64)) -> i64
+  (case (fxmod idx 8)
+    (0 100) (1 108) (2 116) (3 124) (4 136) (5 148) (6 329) (else 337)))
+
+;; Fuzz Suite 2: 100,000 differential checksum + strict octal / base-256 iterations.
+(def- fuzz-chk-oct-loop ((rem i64) (s i64) (buf !u8-vec) (nm u8-vec) (eb u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (kind (fxmod rem 4))
+           ((b0 !u8-vec) (tar/tar-encode-hdr-into nm 0 5 eb 0 0 eb 0 0 420 10 20 0 100 48 buf 0)))
+      (cond
+        ((fx= kind 0)
+         (let (((b1 !u8-vec) (rand-mut-hdr b0 16 s2)))
+           (if (fx= (tar/tar-hdr-checksum b1 0) (ref-hdr-chk-loop b1 0 0))
+             (fuzz-chk-oct-loop (fx- rem 1) (rng-next s2) b1 nm eb)
+             (values 1 s2))))
+        ((fx= kind 1)
+         (let* ((off (fxmod s1 100))
+                (old (u8-vec-ref b0 off))
+                ((b1 !u8-vec) (u8-vec-set b0 off (fxmod (fx+ old (fx+ 1 (fxmod s2 250))) 256)))
+                (rc (tar/tar-validate b1 0 1536 0 8 4096 4096)))
+           (if (fx= rc -4)
+             (fuzz-chk-oct-loop (fx- rem 1) s2 b1 nm eb)
+             (values 2 s2))))
+        ((fx= kind 2)
+         (let* ((foff (octal-field-off s1))
+                (bad (case (fxmod s2 5) (0 128) (1 56) (2 57) (3 45) (else 255)))
+                ((b1 !u8-vec) (u8-vec-set b0 foff bad))
+                ((b2 !u8-vec) (if (fx= foff 148) b1 (fix-hdr-chk b1 0)))
+                (rc (tar/tar-validate b2 0 1536 0 8 4096 4096)))
+           (if (fx= rc -5)
+             (fuzz-chk-oct-loop (fx- rem 1) s2 b2 nm eb)
+             (values 3 s2))))
+        (t
+         (let* (((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 100 32) 101 32))
+                ((b2 !u8-vec) (fix-hdr-chk b1 0))
+                (rc (tar/tar-validate b2 0 1536 0 8 4096 4096)))
+           (if (fx= rc 1536)
+             (fuzz-chk-oct-loop (fx- rem 1) s2 b2 nm eb)
+             (values 4 s2))))))))
+
+;; Check meta + parse-into invariants for Fuzz Suite 3 on caller-borrowed views.
+(def- archive-invariants-ok? ((b &u8-vec) (start i64) (end i64) (fl i64)
+                              (m1 &i64-vec) (p1 &i64-vec)) -> bool
+  (let* ((rc (tar/tar-meta-rc m1))
+         (vp (tar/tar-valid? b start end fl 8 4096 4096))
+         (rc-ok (or (and (fx>= rc -13) (fx<= rc -1))
+                    (and (fx>= rc 1024) (fx<= rc (fx- end start)) (fx= (fxmod rc 512) 0))))
+         (vp-ok (equal vp (fx>= rc 0)))
+         (clean-ok (if (fx< rc 0)
+                     (and (all-i64-eq? m1 1 8 -1) (fx= (i64-vec-ref p1 0) rc) (all-i64-eq? p1 1 8 -1))
+                     (and (fx= (i64-vec-ref p1 0) rc) (fx= (i64-vec-ref m1 1) rc)
+                          (fx= (i64-vec-ref m1 2) (i64-vec-ref p1 2))))))
+    (and rc-ok vp-ok clean-ok)))
+
+;; Fuzz Suite 3: 100,000 malformed archive + targeted anti-CVE + reused-buffer hygiene iterations.
+(def- fuzz-archive-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec) (pout !i64-vec)
+                         (nm u8-vec) (eb u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           ((b0 !u8-vec) (tar/tar-encode-hdr-into nm 0 5 eb 0 0 eb 0 0 420 0 0 5 100 48 buf 0))
+           ((b1 !u8-vec) (tar/tar-encode-eof-into (fill-u8 (write-str b0 512 "hello" 0) 517 507 0) 1024))
+           (kind (fxmod rem 8)))
+      (cond
+        ((fx= kind 0)
+         (let* ((off (fxmod s1 2048))
+                ((b2 !u8-vec) (u8-vec-set b1 off (fxmod s2 256)))
+                (fl (fx- (fxmod (fx/ s2 256) 18) 1))
+                ((m1 !i64-vec) (tar/tar-validate-into b2 0 2048 fl 8 4096 4096 (dirty-i64 meta 0 8 999)))
+                ((p1 !i64-vec) (tar/tar-parse-into b2 0 2048 fl 8 4096 4096 (dirty-i64 pout 0 56 888))))
+           (if (archive-invariants-ok? b2 0 2048 fl m1 p1)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 m1 p1 nm eb)
+             (values 1 s2))))
+        ((fx= kind 1)
+         (let* ((tlen (fxmod s1 1537))
+                (fl (fxmod s2 16))
+                ((m1 !i64-vec) (tar/tar-validate-into b1 0 tlen fl 8 4096 4096 (dirty-i64 meta 0 8 999)))
+                ((p1 !i64-vec) (tar/tar-parse-into b1 0 tlen fl 8 4096 4096 (dirty-i64 pout 0 56 888))))
+           (if (archive-invariants-ok? b1 0 tlen fl m1 p1)
+             (fuzz-archive-loop (fx- rem 1) s2 b1 m1 p1 nm eb)
+             (values 2 s2))))
+        ((fx= kind 2)
+         (let* ((bad-tf (case (fxmod s1 6) (0 51) (1 52) (2 54) (3 103) (4 76) (else 75)))
+                ((b2 !u8-vec) (fix-hdr-chk (u8-vec-set b1 156 bad-tf) 0)))
+           (if (fx= (tar/tar-validate b2 0 2048 15 8 4096 4096) -6)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 3 s2))))
+        ((fx= kind 3)
+         (let* ((suid (case (fxmod s1 3) (0 52) (1 50) (else 49)))
+                ((b2 !u8-vec) (fix-hdr-chk (u8-vec-set b1 103 suid) 0)))
+           (if (fx= (tar/tar-validate b2 0 2048 15 8 4096 4096) -13)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 4 s2))))
+        ((fx= kind 4)
+         (let* ((poff (fx+ 517 (fxmod s1 507)))
+                ((b2 !u8-vec) (u8-vec-set b1 poff (fx+ 1 (fxmod s2 255)))))
+           (if (fx= (tar/tar-validate b2 0 2048 0 8 4096 4096) -12)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 5 s2))))
+        ((fx= kind 5)
+         (let* (((b2 !u8-vec) (fix-hdr-chk (u8-vec-set (write-str b1 257 "ustar  " 0) 264 0) 0)))
+           (if (and (fx= (tar/tar-validate b2 0 2048 0 8 4096 4096) -3)
+                    (fx= (tar/tar-validate b2 0 2048 4 8 4096 4096) 2048))
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 6 s2))))
+        ((fx= kind 6)
+         (let* (((b2 !u8-vec) (u8-vec-set (fill-u8 b1 0 1024 0) 1024 65)))
+           (if (and (fx= (tar/tar-validate b2 0 1536 0 8 4096 4096) -12)
+                    (fx= (tar/tar-validate b2 0 1536 8 8 4096 4096) 1024))
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 7 s2))))
+        (t
+         (let ((cap (fxmod s1 5)))
+           (if (fx= (tar/tar-validate b1 0 2048 0 8 cap 4096) -11)
+             (fuzz-archive-loop (fx- rem 1) s2 b1 meta pout nm eb)
+             (values 8 s2))))))))
+
+(def- pax-buf-total ((psz i64) (pay-len i64)) -> i64
+  (fx+ (fx+ (fx+ 512 (pad512 psz)) (fx+ 512 (pad512 pay-len))) 1024))
+
+;; Build a PAX archive into reusable 3072-byte buffer `buf`.
+(def- build-pax-buf ((buf !u8-vec) (pax-rec str) (ename str) (tflag i64) (lnk str)
+                     (usz i64) (pay-len i64)) -> !u8-vec
+  (let* ((psz (len pax-rec))
+         (ppad (pad512 psz))
+         (dpad (pad512 pay-len))
+         (eoff (fx+ 512 ppad))
+         (tot (pax-buf-total psz pay-len))
+         (eb (u8-vec-make 0 0))
+         ((b0 !u8-vec) (fill-u8 buf 0 tot 0))
+         ((b1 !u8-vec) (tar/tar-encode-hdr-into (u8-from-str "pax/x0") 0 6 eb 0 0 eb 0 0
+                                                420 0 0 psz 0 120 b0 0))
+         ((b2 !u8-vec) (write-str b1 512 pax-rec 0))
+         ((b3 !u8-vec) (tar/tar-encode-hdr-into (u8-from-str ename) 0 (len ename) eb 0 0
+                                                (u8-from-str lnk) 0 (len lnk)
+                                                420 0 0 usz 100 tflag b2 eoff))
+         ((b4 !u8-vec) (fill-u8 b3 (fx+ eoff 512) pay-len 65)))
+    (tar/tar-encode-eof-into b4 (fx+ (fx+ eoff 512) dpad))))
+
+;; Fuzz Suite 4: 100,000 PAX 'x' extended header grammar & anti-smuggling iterations.
+(def- fuzz-pax-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod rem 8)))
+      (cond
+        ((fx= kind 0)
+         (let* ((rec (if (fx= (fxmod s1 2) 0)
+                       "16 path=x/y.txt\n10 size=5\n16 mtime=1234.5\n"
+                       "12 path=a/b\n10 size=3\n12 mtime=99\n"))
+                (plen (if (fx= (fxmod s1 2) 0) 5 3))
+                (tot (pax-buf-total (len rec) plen))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 plen)))
+           (if (and (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) tot)
+                    (fx= (tar/tar-validate b1 0 tot 0 8 4096 4096) -6))
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 1 s1))))
+        ((fx= kind 1)
+         (let* ((rec (case (fxmod s1 4)
+                       (0 "015 path=a.txt\n") (1 "99 path=a.txt\n")
+                       (2 "12 path=a/bX") (else "10 noequals\n")))
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 2 s1))))
+        ((fx= kind 2)
+         (let* ((rec (case (fxmod s1 4)
+                       (0 "8 uid=0\n") (1 "13 mode=4755\n")
+                       (2 "13 uname=root\n") (else "20 SCHILY.xattr.a=1\n")))
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 3 s1))))
+        ((fx= kind 3)
+         (let* ((rec (case (fxmod s1 4)
+                       (0 "13 path=../e\n") (1 "14 path=/etc/p\n")
+                       (2 "12 path=a\\b\n") (else "12 path=a.t\n12 path=b.t\n")))
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 4 s1))))
+        ((fx= kind 4)
+         (let* ((rec "20 linkpath=../../e\n")
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "a/l" 50 "ok" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 3 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 5 s1))))
+        ((fx= kind 5)
+         (let* ((rec "17 linkpath=../b\n")
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "a/l" 50 "ok" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 3 8 4096 4096) tot)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 6 s1))))
+        ((fx= kind 6)
+         (if (fx= (fxmod s1 2) 0)
+           (let* ((rec "14 linkpath=a\n")
+                  (tot (pax-buf-total (len rec) 0))
+                  ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+             (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+               (fuzz-pax-loop (fx- rem 1) s1 b1)
+               (values 7 s1)))
+           (let* ((eb (u8-vec-make 0 0))
+                  ((b0 !u8-vec) (fill-u8 buf 0 2048 0))
+                  ((b1 !u8-vec) (tar/tar-encode-hdr-into (u8-from-str "pax/x") 0 5 eb 0 0 eb 0 0
+                                                         420 0 0 12 0 120 b0 0))
+                  ((b2 !u8-vec) (tar/tar-encode-eof-into (write-str b1 512 "12 path=a.t\n" 0) 1024)))
+             (if (fx= (tar/tar-validate b2 0 2048 2 8 4096 4096) -9)
+               (fuzz-pax-loop (fx- rem 1) s1 b2)
+               (values 8 s1)))))
+        (t
+         (let* ((rec "28 size=1152921504606846975\n")
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 1152921504606846975 1152921504606846975) -11)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 9 s1))))))))
+
+;; Fuzz Suite 5: 100,000 multi-entry encode -> validate -> index round-trip & -14 untouched dst.
+(def- fuzz-enc-rt-loop ((rem i64) (s i64) (buf !u8-vec) (canary !u8-vec) (pout !i64-vec)
+                        (eb u8-vec) (dnm u8-vec) (fnm u8-vec) (pfx u8-vec)
+                        (lnm u8-vec) (ltgt u8-vec) (badnm u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (mode1 (fxmod s1 512))
+           (mode2 (fxmod s2 512))
+           (fsz (fxmod (fx/ s1 512) 513))
+           (fpad (pad512 fsz))
+           (mtime1 (fxmod s1 1000000))
+           (mtime2 (fxmod s2 1000000))
+           (off2 (fx+ 512 (fx+ 512 fpad)))
+           (eof-off (fx+ off2 512))
+           (tot (fx+ eof-off 1024))
+           (c0 (tar/tar-encode-hdr-check dnm 0 4 eb 0 0 eb 0 0 mode1 1 2 0 mtime1 53 4096 0))
+           (c1 (tar/tar-encode-hdr-check fnm 0 5 pfx 0 3 eb 0 0 mode2 3 4 fsz mtime2 48 4096 512))
+           (c2 (tar/tar-encode-hdr-check lnm 0 5 eb 0 0 ltgt 0 4 511 0 0 0 77 50 4096 off2))
+           (ce (tar/tar-encode-eof-check 4096 eof-off)))
+      (if (not (and (fx= c0 512) (fx= c1 512) (fx= c2 512) (fx= ce 1024)))
+        (values 1 s2)
+        (let* (((b0 !u8-vec) (tar/tar-encode-hdr-into dnm 0 4 eb 0 0 eb 0 0 mode1 1 2 0 mtime1 53 buf 0))
+               ((b1 !u8-vec) (tar/tar-encode-hdr-into fnm 0 5 pfx 0 3 eb 0 0 mode2 3 4 fsz mtime2 48 b0 512))
+               ((b2 !u8-vec) (fill-u8 (fill-u8 b1 1024 fsz 88) (fx+ 1024 fsz) (fx- fpad fsz) 0))
+               ((b3 !u8-vec) (tar/tar-encode-hdr-into lnm 0 5 eb 0 0 ltgt 0 4 511 0 0 0 77 50 b2 off2))
+               ((b4 !u8-vec) (tar/tar-encode-eof-into b3 eof-off))
+               ((p1 !i64-vec) (tar/tar-parse-into b4 0 tot 1 8 4096 4096 pout))
+               (rt-ok (and (fx= (i64-vec-ref p1 0) tot) (fx= (i64-vec-ref p1 2) 3)
+                           (fx= (i64-vec-ref p1 3) fsz) (fx= (i64-vec-ref p1 4) 1)
+                           (fx= (i64-vec-ref p1 5) 1) (fx= (i64-vec-ref p1 8) 0)
+                           (fx= (i64-vec-ref p1 11) 53) (fx= (i64-vec-ref p1 12) mode1)
+                           (fx= (i64-vec-ref p1 14) 512) (fx= (i64-vec-ref p1 15) 1024)
+                           (fx= (i64-vec-ref p1 16) fsz) (fx= (i64-vec-ref p1 18) mode2)
+                           (fx= (i64-vec-ref p1 20) off2) (fx= (i64-vec-ref p1 23) 50)))
+               (neg-case (fxmod rem 4))
+               (neg-chk (cond
+                          ((fx= neg-case 0)
+                           (tar/tar-encode-hdr-check badnm 0 4 eb 0 0 eb 0 0 420 0 0 0 0 48 512 0))
+                          ((fx= neg-case 1)
+                           (tar/tar-encode-hdr-check fnm 0 5 eb 0 0 eb 0 0 (fx+ 512 mode1) 0 0 0 0 48 512 0))
+                          ((fx= neg-case 2)
+                           (tar/tar-encode-hdr-check dnm 0 4 eb 0 0 eb 0 0 420 0 0 1 0 53 512 0))
+                          (t (tar/tar-encode-eof-check 512 0))))
+               ((can1 !u8-vec) (cond
+                                 ((fx= neg-case 0)
+                                  (tar/tar-encode-hdr-into badnm 0 4 eb 0 0 eb 0 0 420 0 0 0 0 48 canary 0))
+                                 ((fx= neg-case 1)
+                                  (tar/tar-encode-hdr-into fnm 0 5 eb 0 0 eb 0 0 (fx+ 512 mode1) 0 0 0 0 48 canary 0))
+                                 ((fx= neg-case 2)
+                                  (tar/tar-encode-hdr-into dnm 0 4 eb 0 0 eb 0 0 420 0 0 1 0 53 canary 0))
+                                 (t (tar/tar-encode-eof-into canary 0))))
+               (neg-ok (and (fx= neg-chk -14) (all-u8-eq? can1 0 512 165))))
+          (if (and rt-ok neg-ok)
+            (fuzz-enc-rt-loop (fx- rem 1) s2 b4 can1 p1 eb dnm fnm pfx lnm ltgt badnm)
+            (values 2 s2)))))))
+
+;; Execute all 5 fuzz suites totaling >= `total-iters` iterations (default 500,000).
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (fx/ (fx+ total-iters 4) 5))
+         (actual (fx* per 5))
+         (eb (u8-vec-make 0 0))
+         (nm (u8-from-str "a.txt")))
+    (bind ((e1 i64) (s1 i64)) (fuzz-paths-loop per 1337421 (u8-vec-make 32 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] fuzz suite 1 (paths/links) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64)) (fuzz-chk-oct-loop per s1 (u8-vec-make 1536 0) nm eb)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] fuzz suite 2 (checksum/octal) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64))
+              (fuzz-archive-loop per s2 (u8-vec-make 2048 0) (tar/tar-meta-new) (i64-vec-make 56 -1) nm eb)
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] fuzz suite 3 (archive/hygiene) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64)) (fuzz-pax-loop per s3 (u8-vec-make 3072 0))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] fuzz suite 4 (PAX grammar) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (_s5 i64))
+                      (fuzz-enc-rt-loop per s4 (u8-vec-make 4096 0) (u8-vec-make 512 165) (i64-vec-make 56 -1)
+                                        eb (u8-from-str "pkg/") nm (u8-from-str "pkg")
+                                        (u8-from-str "pkg/l") (u8-from-str "../b") (u8-from-str "../x"))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] fuzz suite 5 (encode roundtrip) violation code=" (str e5))) 1)
+                        (progn
+                          (print (cat "[PASS] differential/property fuzzer: " (str actual)
+                                      " iterations (5 x " (str per) "), 0 violations"))
+                          0)))))))))))))
+
+;; ============================================================================
+;; 3. Mutant Catalogs (88 Strictly Non-Equivalent Planted Faults, 100% Public Theorems)
+;; ============================================================================
+
+;; Catalog A: Flags, flag constants, meta hygiene & entries layout (12 mutants: T01..T12).
+(def- tar-mutants-flags-meta () -> (list (list str))
+  (list
+    (list "T01_flags_lo_m1" "tar_checked.aln" "tar_flags_bounds_exact"
+          "(and (>= flags 0) (<= flags 15))"
+          "(and (>= flags -1) (<= flags 15))")
+    (list "T02_flags_hi_16" "tar_checked.aln" "tar_flags_bounds_exact"
+          "(and (>= flags 0) (<= flags 15))"
+          "(and (>= flags 0) (<= flags 16))")
+    (list "T03_flag_const_links" "tar_checked.aln" "tar_flags_bounds_exact"
+          "(def FLAG-ALLOW-LINKS () -> i64 1)"
+          "(def FLAG-ALLOW-LINKS () -> i64 2)")
+    (list "T04_flag_const_pax" "tar_checked.aln" "tar_flags_bounds_exact"
+          "(def FLAG-ALLOW-PAX () -> i64 2)"
+          "(def FLAG-ALLOW-PAX () -> i64 4)")
+    (list "T05_flag_const_gnu" "tar_checked.aln" "tar_flags_bounds_exact"
+          "(def FLAG-ALLOW-GNU-MAGIC () -> i64 4)"
+          "(def FLAG-ALLOW-GNU-MAGIC () -> i64 8)")
+    (list "T06_flag_const_trailing" "tar_checked.aln" "tar_flags_bounds_exact"
+          "(def FLAG-ALLOW-TRAILING () -> i64 8)"
+          "(def FLAG-ALLOW-TRAILING () -> i64 16)")
+    (list "T07_meta_fail_stale_slot1" "tar_checked.aln" "tar_meta_fail_clears_all_slots"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1)")
+    (list "T08_meta_fail_stale_slot7" "tar_checked.aln" "tar_meta_fail_clears_all_slots"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 0)")
+    (list "T09_meta_rc_len9" "tar_checked.aln" "tar_meta_fail_clears_all_slots"
+          "(if (< (i64-vec-len meta) 8) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
+    (list "T10_meta_write_len9" "tar_checked.aln" "tar_meta_fail_clears_all_slots"
+          "(if (< (i64-vec-len meta) 8)\n      meta"
+          "(if (< (i64-vec-len meta) 9)\n      meta")
+    (list "T11_put_i64_skip_slot0" "tar_checked.aln" "witness_valid_empty_and_multi_entry_index"
+          "(if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m)"
+          "(if (and (>= i 1) (< i (i64-vec-len m))) (i64-vec-set m i v) m)")
+    (list "T12_entries_new_stride5" "tar_checked.aln" "witness_valid_empty_and_multi_entry_index"
+          "(let ((n (* max-entries 6)))"
+          "(let ((n (* max-entries 5)))")))
+
+;; Catalog B: Argument bounds (-1), truncation (-2), wrapper parity & 61-bit ceil512 (12 mutants: T13..T24).
+(def- tar-mutants-bounds-61bit () -> (list (list str))
+  (list
+    (list "T13_max_entries_allow_0" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(< max-entries 1) (> max-entries 65536)"
+          "(< max-entries 0) (> max-entries 65536)")
+    (list "T14_max_entries_allow_65537" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(< max-entries 1) (> max-entries 65536)"
+          "(< max-entries 1) (> max-entries 65537)")
+    (list "T15_max_entry_allow_neg" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(< max-entry-bytes 0) (> max-entry-bytes (max-fixnum))"
+          "(< max-entry-bytes -1) (> max-entry-bytes (max-fixnum))")
+    (list "T16_max_total_allow_neg" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(< max-total-bytes 0) (> max-total-bytes (max-fixnum))"
+          "(< max-total-bytes -1) (> max-total-bytes (max-fixnum))")
+    (list "T17_bounds_reject_empty" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(and (>= n 0) (>= start 0) (<= start end) (<= end n))"
+          "(and (>= n 0) (>= start 0) (< start end) (<= end n))")
+    (list "T18_bounds_allow_oob1" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(and (>= n 0) (>= start 0) (<= start end) (<= end n))"
+          "(and (>= n 0) (>= start 0) (<= start end) (<= end (+ n 1)))")
+    (list "T19_max_entry_allow_ovf1" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(< max-entry-bytes 0) (> max-entry-bytes (max-fixnum))"
+          "(< max-entry-bytes 0) (> max-entry-bytes (+ (max-fixnum) 1))")
+    (list "T20_valid_p_ge_neg1" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(>= (tar-validate buf start end flags max-entries max-entry-bytes max-total-bytes) 0)"
+          "(>= (tar-validate buf start end flags max-entries max-entry-bytes max-total-bytes) -1)")
+    (list "T21_meta_new_len7" "tar_checked.aln" "tar_validate_bad_flags_and_bounds_rejected"
+          "(i64-vec-make 8 -1)"
+          "(i64-vec-make 7 -1)")
+    (list "T22_ceil512_exact_add512" "tar_checked.aln" "tar_61bit_size_rounding_safe"
+          "(pad (if (= r 0) 0 (- 512 r)))"
+          "(pad (if (= r 0) 512 (- 512 r)))")
+    (list "T23_ceil512_pad_511" "tar_checked.aln" "tar_61bit_size_rounding_safe"
+          "(pad (if (= r 0) 0 (- 512 r)))"
+          "(pad (if (= r 0) 0 (- 511 r)))")
+    (list "T24_add_bounded_overflow" "tar_checked.aln" "tar_61bit_size_rounding_safe"
+          "(if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b))"
+          "(if (or (< a 0) (< b 0) (> a (max-fixnum))) -1 (+ a b))")))
+
+;; Catalog C: CVE-2007-4559 Tar-Slip path safety & directory rules (12 mutants: T25..T36).
+(def- tar-mutants-tarslip () -> (list (list str))
+  (list
+    (list "T25_path_allow_ctl_31" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
+          "(or (< b 31) (= b 127) (= b 92) (= b 58))")
+    (list "T26_path_allow_nul_ctl" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
+          "(or (< b 0) (= b 127) (= b 92) (= b 58))")
+    (list "T27_path_allow_del_127" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
+          "(or (< b 32) (= b 128) (= b 92) (= b 58))")
+    (list "T28_path_allow_backslash" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
+          "(or (< b 32) (= b 127) (= b 93) (= b 58))")
+    (list "T29_path_allow_colon" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
+          "(or (< b 32) (= b 127) (= b 92) (= b 59))")
+    (list "T30_path_allow_lead_dbl_slash" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "((= st 3) (* (+ depth 1) 4))"
+          "((>= st 0) (* (+ depth 1) 4))")
+    (list "T31_path_allow_dot_seg" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "((= st 0) 1)"
+          "((= st 0) 3)")
+    (list "T32_path_allow_dotdot_seg" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "((= st 1) 2)"
+          "((= st 1) 3)")
+    (list "T33_path_allow_dot_end" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(or (= st 3) (and (= st 2) is-sym (> depth 1)))"
+          "(or (= st 3) (= st 1) (and (= st 2) is-sym (> depth 1)))")
+    (list "T34_path_allow_dotdot_end" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(or (= st 3) (and (= st 2) is-sym (> depth 1)))"
+          "(or (= st 3) (= st 2) (and (= st 2) is-sym (> depth 1)))")
+    (list "T35_path_safe_uses_sym_mode" "tar_checked.aln" "tar_path_safe_rejects_tar_slip"
+          "(tar-link-safe? buf pos plen 0 nil)"
+          "(tar-link-safe? buf pos plen 1 t)")
+    (list "T36_dir_allow_nonzero_size" "tar_checked.aln" "witness_err_neg7_tar_slip_paths"
+          "((and (= tflag 53) (not (= eff-sz 0))) -7)"
+          "((and (= tflag 53) (< eff-sz 0)) -7)")))
+
+;; Catalog D: Symlink/hardlink escape (-8), forbidden typeflags (-6) & sticky mode (-13) (14 mutants: T37..T50).
+(def- tar-mutants-links-types () -> (list (list str))
+  (list
+    (list "T37_link_noflag_err_neg6" "tar_checked.aln" "tar_symlink_hardlink_blocked_without_flag"
+          "((not (flag-set? flags 1)) -8)"
+          "((not (flag-set? flags 1)) -6)")
+    (list "T38_link_allow_without_flag" "tar_checked.aln" "tar_symlink_hardlink_blocked_without_flag"
+          "((not (flag-set? flags 1)) -8)"
+          "((not (flag-set? flags 1)) 0)")
+    (list "T39_link_allow_nonzero_size" "tar_checked.aln" "tar_symlink_hardlink_blocked_without_flag"
+          "((not (= eff-sz 0)) -8)"
+          "((< eff-sz 0) -8)")
+    (list "T40_link_allow_abs_symlink" "tar_checked.aln" "tar_symlink_hardlink_blocked_without_flag"
+          "(link-safe-loop buf pos (if is-sym (* parent-depth 4) 0) is-sym llen)"
+          "(link-safe-loop buf pos (if is-sym (+ (* parent-depth 4) 3) 0) is-sym llen)")
+    (list "T41_symlink_depth_no_decrement" "tar_checked.aln" "witness_safe_relative_symlink_with_flag"
+          "((and (= st 2) is-sym (> depth 0)) (* (- depth 1) 4))"
+          "((and (= st 2) is-sym (> depth 0)) (* depth 4))")
+    (list "T42_symlink_reject_valid_up1" "tar_checked.aln" "witness_safe_relative_symlink_with_flag"
+          "((and (= st 2) is-sym (> depth 0)) (* (- depth 1) 4))"
+          "((and (= st 2) is-sym (> depth 1)) (* (- depth 1) 4))")
+    (list "T43_flag_links_inverted" "tar_checked.aln" "witness_err_neg8_symlink_escape"
+          "(1 (= (mod flags 2) 1))"
+          "(1 (= (mod flags 2) 0))")
+    (list "T44_typeflag_allow_chardev" "tar_checked.aln" "tar_forbidden_typeflag_devices_and_gnu_blocked"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53))"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53) (= tflag 51))")
+    (list "T45_typeflag_allow_blkdev" "tar_checked.aln" "tar_forbidden_typeflag_devices_and_gnu_blocked"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53))"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53) (= tflag 52))")
+    (list "T46_typeflag_allow_fifo" "tar_checked.aln" "tar_forbidden_typeflag_devices_and_gnu_blocked"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53))"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53) (= tflag 54))")
+    (list "T47_typeflag_allow_gpax" "tar_checked.aln" "witness_err_neg6_devices_fifo_gnu"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53))"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53) (= tflag 103))")
+    (list "T48_typeflag_allow_gnu_L" "tar_checked.aln" "witness_err_neg6_devices_fifo_gnu"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53))"
+          "(or (= tflag 48) (= tflag 0) (= tflag 53) (= tflag 76))")
+    (list "T49_typeflag_err_neg7" "tar_checked.aln" "tar_forbidden_typeflag_devices_and_gnu_blocked"
+          "((or (< mode 0) (> mode 511)) -13)\n         (t 0)))\n      (t -6)))"
+          "((or (< mode 0) (> mode 511)) -13)\n         (t 0)))\n      (t -7)))")
+    (list "T50_mode_allow_sticky_reg" "tar_checked.aln" "tar_mode_suid_sgid_sticky_forbidden"
+          "(if (or (< mode 0) (> mode 511)) -13 0))"
+          "(if (or (< mode 0) (> mode 1023)) -13 0))")))
+
+;; Catalog E: SUID/SGID mode (-13), ustar/GNU magic (-3), checksum (-4) & octal (-5) (12 mutants: T51..T62).
+(def- tar-mutants-mode-magic-chk () -> (list (list str))
+  (list
+    (list "T51_mode_allow_sgid_link" "tar_checked.aln" "tar_mode_suid_sgid_sticky_forbidden"
+          "((or (< mode 0) (> mode 511)) -13)\n         (t 0)))\n      ((= tflag 120)"
+          "((or (< mode 0) (> mode 2047)) -13)\n         (t 0)))\n      ((= tflag 120)")
+    (list "T52_mode_allow_suid_pax" "tar_checked.aln" "tar_mode_suid_sgid_sticky_forbidden"
+          "(has-pax -9)\n         ((or (< mode 0) (> mode 511)) -13)"
+          "(has-pax -9)\n         ((or (< mode 0) (> mode 4095)) -13)")
+    (list "T53_mode_err_neg6" "tar_checked.aln" "witness_err_neg10_neg11_neg12_neg13_caps_pad_suid"
+          "(if (or (< mode 0) (> mode 511)) -13 0))"
+          "(if (or (< mode 0) (> mode 511)) -6 0))")
+    (list "T54_magic_allow_gnu_noflag" "tar_checked.aln" "witness_err_neg3_bad_magic"
+          "((and (= b5 32) (= b6 32) (= b7 0) (flag-set? flags 4)) 2)"
+          "((and (= b5 32) (= b6 32) (= b7 0)) 2)")
+    (list "T55_magic_reject_gnu_flag" "tar_checked.aln" "witness_err_neg3_bad_magic"
+          "(4 (= (mod (/ flags 4) 2) 1))"
+          "(4 (= (mod (/ flags 4) 2) 0))")
+    (list "T56_magic_bad_err_neg4" "tar_checked.aln" "witness_err_neg3_bad_magic"
+          "((and (= b5 32) (= b6 32) (= b7 0) (flag-set? flags 4)) 2)\n            (t -3)"
+          "((and (= b5 32) (= b6 32) (= b7 0) (flag-set? flags 4)) 2)\n            (t -4)")
+    (list "T57_chksum_disable_check" "tar_checked.aln" "tar_checksum_mismatch_rejected_neg4"
+          "((not (= chk (tar-hdr-checksum buf hdr))) -4)"
+          "((= chk -999) -4)")
+    (list "T58_chksum_err_neg5" "tar_checked.aln" "tar_checksum_mismatch_rejected_neg4"
+          "((not (= chk (tar-hdr-checksum buf hdr))) -4)"
+          "((not (= chk (tar-hdr-checksum buf hdr))) -5)")
+    (list "T59_chksum_init_zero_no_blank" "tar_checked.aln" "witness_err_neg4_bad_checksum"
+          "(let ((s1 (sum-u8-4-loop buf hdr-off 256 37)))"
+          "(let ((s1 (sum-u8-4-loop buf hdr-off 0 37)))")
+    (list "T60_chksum_skip_tail_89" "tar_checked.aln" "witness_err_neg10_max_entries"
+          "(sum-u8-4-loop buf (+ hdr-off 156) s1 89)"
+          "(sum-u8-4-loop buf (+ hdr-off 156) s1 88)")
+    (list "T61_octal_reject_uid0" "tar_checked.aln" "witness_err_neg10_max_entries"
+          "(< (parse-octal-field buf (+ hdr 108) 8 nil) 0)"
+          "(<= (parse-octal-field buf (+ hdr 108) 8 nil) 0)")
+    (list "T62_get_u8_skip_idx0" "tar_checked.aln" "witness_err_neg5_bad_octal_and_base256"
+          "(if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0)"
+          "(if (and (> i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0)")))
+
+;; Catalog F: PAX extended header (-9), max-entries (-10) & Tar-Bomb caps (-11) (12 mutants: T63..T74).
+(def- tar-mutants-pax-caps () -> (list (list str))
+  (list
+    (list "T63_pax_noflag_err_neg9" "tar_checked.aln" "tar_pax_forbidden_without_flag"
+          "((not (flag-set? flags 2)) -6)"
+          "((not (flag-set? flags 2)) -9)")
+    (list "T64_pax_allow_without_flag" "tar_checked.aln" "tar_pax_forbidden_without_flag"
+          "((not (flag-set? flags 2)) -6)"
+          "((not (flag-set? flags 2)) 0)")
+    (list "T65_pax_allow_chained" "tar_checked.aln" "tar_pax_forbidden_without_flag"
+          "(has-pax -9)"
+          "(has-pax 0)")
+    (list "T66_pax_chained_err_neg6" "tar_checked.aln" "tar_pax_forbidden_without_flag"
+          "(has-pax -9)"
+          "(has-pax -6)")
+    (list "T67_pax_key_path_corrupt" "tar_checked.aln" "witness_safe_pax_with_flag"
+          "(= (get-u8 buf (+ kpos 3)) 104))"
+          "(= (get-u8 buf (+ kpos 3)) 105))")
+    (list "T68_pax_allow_unknown_key" "tar_checked.aln" "witness_err_neg9_pax_violations"
+          "(if (or (= kid 0)"
+          "(if (or (= kid -1)")
+    (list "T69_pax_skip_val_check" "tar_checked.aln" "witness_err_neg9_pax_violations"
+          "(not (validate-pax-value buf kid vpos vlen)))"
+          "nil)")
+    (list "T70_pax_vpos_off_by_one" "tar_checked.aln" "witness_safe_pax_with_flag"
+          "(vpos (+ eq 1))"
+          "(vpos eq)")
+    (list "T71_pax_vlen_include_lf" "tar_checked.aln" "witness_safe_pax_with_flag"
+          "(vlen (- (- rend 1) vpos))"
+          "(vlen (- rend vpos))")
+    (list "T72_max_entries_off_by_one" "tar_checked.aln" "witness_err_neg10_max_entries"
+          "((>= ecount max-entries) -10)"
+          "((> ecount max-entries) -10)")
+    (list "T73_data_max_entry_bypass" "tar_checked.aln" "witness_err_neg10_neg11_neg12_neg13_caps_pad_suid"
+          "(if (or (< eff-sz 0) (> eff-sz max-entry) (> eff-sz rem-total))"
+          "(if (or (< eff-sz 0) (> eff-sz rem-total))")
+    (list "T74_data_rem_total_bypass" "tar_checked.aln" "witness_err_neg10_neg11_neg12_neg13_caps_pad_suid"
+          "(if (or (< eff-sz 0) (> eff-sz max-entry) (> eff-sz rem-total))"
+          "(if (or (< eff-sz 0) (> eff-sz max-entry))")))
+
+;; Catalog G: Truncation (-2), padding/trailing (-12), indexer, octal & encoders (-14) (14 mutants: T75..T88).
+(def- tar-mutants-pad-enc () -> (list (list str))
+  (list
+    (list "T75_data_trunc_err_neg11" "tar_checked.aln" "witness_err_neg2_truncated"
+          "((> padded (- end data-off)) -2)"
+          "((> padded (- end data-off)) -11)")
+    (list "T76_eof_missing_2nd_err_neg12" "tar_checked.aln" "witness_err_neg2_truncated"
+          "((< (- end pos) 1024) (fail-out out ebase ecount -2))"
+          "((< (- end pos) 1024) (fail-out out ebase ecount -12))")
+    (list "T77_data_pad_nonzero_allow" "tar_checked.aln" "witness_err_neg10_neg11_neg12_neg13_caps_pad_suid"
+          "((not (all-zero-span? buf (+ data-off eff-sz) (- padded eff-sz))) -12)"
+          "((not (all-zero-span? buf (+ data-off eff-sz) 0)) -12)")
+    (list "T78_eof_allow_trailing_default" "tar_checked.aln" "witness_err_neg10_neg11_neg12_neg13_caps_pad_suid"
+          "(if (and (< eof-end end) (not (flag-set? flags 8)))"
+          "(if (and (< eof-end end) (flag-set? flags 8))")
+    (list "T79_eof_consumed_wrong" "tar_checked.aln" "witness_valid_empty_and_multi_entry_index"
+          "(let ((consumed (- eof-end start))"
+          "(let ((consumed (- pos start))")
+    (list "T80_entry_row_corrupt_data_off" "tar_checked.aln" "witness_valid_empty_and_multi_entry_index"
+          "(put-i64 (put-i64 (put-i64 out base hdr-off) (+ base 1) data-off) (+ base 2) data-len)"
+          "(put-i64 (put-i64 (put-i64 out base hdr-off) (+ base 1) hdr-off) (+ base 2) data-len)")
+    (list "T81_enc_hdr_allow_suid" "tar_checked.aln" "tar_mode_suid_sgid_sticky_forbidden"
+          "(< mode 0) (> mode 511)\n           (< uid 0)"
+          "(< mode 0) (> mode 4095)\n           (< uid 0)")
+    (list "T82_enc_hdr_skip_path_check" "tar_checked.aln" "witness_err_neg14_encoder_and_roundtrip"
+          "((not (entry-name-safe? name name-pos name-len typeflag)) -14)"
+          "((not (entry-name-safe? name name-pos name-len typeflag)) 512)")
+    (list "T83_enc_hdr_short_dst_allow" "tar_checked.aln" "witness_err_neg14_encoder_and_roundtrip"
+          "(not (check-span dst-len dst-off 512))"
+          "(not (check-span dst-len dst-off 64))")
+    (list "T84_enc_hdr_into_corrupt_dst" "tar_checked.aln" "tar_encoders_error_leave_dst_untouched"
+          "typeflag (u8-vec-len dst) dst-off)\n           0)\n      dst"
+          "typeflag (u8-vec-len dst) dst-off)\n           0)\n      (put-u8 dst dst-off 0)")
+    (list "T85_enc_eof_check_err_neg1" "tar_checked.aln" "tar_encoders_error_leave_dst_untouched"
+          "(if (check-span dst-len dst-off 1024) 1024 -14)"
+          "(if (check-span dst-len dst-off 1024) 1024 -1)")
+    (list "T86_enc_eof_into_corrupt_dst" "tar_checked.aln" "tar_encoders_error_leave_dst_untouched"
+          "(if (< (tar-encode-eof-check (u8-vec-len dst) dst-off) 0)\n      dst"
+          "(if (< (tar-encode-eof-check (u8-vec-len dst) dst-off) 0)\n      (put-u8 dst dst-off 0)")
+    (list "T87_octal_reject_nul_devmajor" "tar_checked.aln" "witness_err_neg10_max_entries"
+          "(< (parse-octal-field buf (+ hdr 329) 8 t) 0)"
+          "(< (parse-octal-field buf (+ hdr 329) 8 nil) 0)")
+    (list "T88_dir_trailing_slash_wrong_tf" "tar_checked.aln" "witness_err_neg7_tar_slip_paths"
+          "((and (= tflag 53) (> nlen 1) (= (get-u8 buf (+ pos (- nlen 1))) 47))"
+          "((and (= tflag 48) (> nlen 1) (= (get-u8 buf (+ pos (- nlen 1))) 47))")))
+
+;; Full mutant catalog: 88 strictly non-equivalent planted faults across lib/tar_checked.aln.
+(def- tar-mutants () -> (list (list str))
+  (append (tar-mutants-flags-meta)
+          (append (tar-mutants-bounds-61bit)
+                  (append (tar-mutants-tarslip)
+                          (append (tar-mutants-links-types)
+                                  (append (tar-mutants-mode-magic-chk)
+                                          (append (tar-mutants-pax-caps) (tar-mutants-pad-enc))))))))
+
+(def- expected-mutant-count () -> i64 88)
+
+(def- str-in-list? ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-in-list? x (cdr xs)))))
+
+(def- find-dup-id ((ms (list (list str))) (seen (list str))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (str-in-list? id seen) id (find-dup-id (cdr ms) (cons id seen))))))
+
+(def- count-unique-targets ((ms (list (list str))) (seen (list str))) -> i64
+  (if (null ms)
+    (length seen)
+    (let ((thm (nth 2 (car ms))))
+      (count-unique-targets (cdr ms) (if (str-in-list? thm seen) seen (cons thm seen))))))
+
+(def- validate-mutant-catalog ((ms (list (list str)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (dup (find-dup-id ms nil)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] tar mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] tar mutants: duplicate mutant id " dup)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "TAR_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 12)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean + unmutated TarCheckedExtracted.olean and verify TarCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "TarCheckedExtracted.olean")
+                                  "bench/verify/tar_checked/TarCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated TarCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/tar_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "tar_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "tar_checked.aln"))
+           (expanded (sh/path-join mdir "TarCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "TarCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "TarCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "TarCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0 phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (tar-mutants))
+         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+    (if (not (validate-mutant-catalog ms))
+      1
+      (sh/with-temp-dir "tar-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated TarCheckedExtracted" r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file plines ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/tar_checked/tar_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "TarCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/tar_checked/TarCheckedProof.lean")
+              (ms (tar-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] tar mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] tar mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] tar mutants: missing TarCheckedExtracted in tar_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] tar mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production tar mutants KILLED across "
+                              (str (count-unique-targets ms nil)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
