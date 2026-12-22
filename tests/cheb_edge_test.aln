@@ -1,8 +1,8 @@
 ;;; Every trial calls a pure API and requires Err. Any raise aborts the process.
 (import result :as res)
-(import cheb :as ch)
-(import cheb_ops :as o)
-(import poly_roots :as p)
+(import num.cheb :as ch)
+(import num.cheb_ops :as o)
+(import num.poly_roots :as p)
 (import ml.math_pure :as mp)
 
 ;; Treat unexpected success as an assertion failure rather than counting it as a rejection.

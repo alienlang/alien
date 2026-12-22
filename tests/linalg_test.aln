@@ -1,4 +1,4 @@
-;;; tests/linalg_test.aln -- Pure zero-capability strict test suite for linalg & linalg_decomp
+;;; tests/linalg_test.aln -- Pure zero-capability strict test suite for num.linalg & num.linalg_decomp
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/linalg_test.aln --run main
 ;;;
 ;;; Verifies blocked SIMD GEMM (1c and pmap-vec), LU (factor/solve/det/inv), Cholesky (factor/solve),
@@ -6,8 +6,8 @@
 ;;; matrix utilities, Hilbert ill-conditioned matrices, rank-deficient/singular/non-SPD matrices,
 ;;; rectangular shapes (m > n, m < n), 0x0/1x1 edge cases, and hostile input rejection (0 raises).
 
-(import linalg :as la)
-(import linalg_core :as lc)
+(import num.linalg :as la)
+(import num.linalg_core :as lc)
 (import ml.bin_codec :as bc)
 (import raster_math :as rm)
 (import result :as r)
@@ -841,7 +841,7 @@
             "mat-sym-p rejects 2x2 diagonal -Inf")))
       t)))
 
-;; Verifies exported linalg_core helpers fail closed on diagonal NaN/Inf, 61-bit wraparound, and undersized buffers.
+;; Verifies exported num.linalg_core helpers fail closed on diagonal NaN/Inf, 61-bit wraparound, and undersized buffers.
 (def- test-exported-core-guards () -> bool
   (let* ((nan (f64/ 0.0 0.0))
          (inf (f64/ 1.0 0.0))
@@ -1265,7 +1265,7 @@
       (assert-true (f64< (f64-vec-ref ss 2) 1.0e-240) "hh tall svd s2")
       t)))
 
-;; Runs all linalg tests and returns ALL_TESTS_PASSED on success.
+;; Runs all num.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
     (test-utils)

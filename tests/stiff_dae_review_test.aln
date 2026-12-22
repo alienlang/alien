@@ -1,11 +1,11 @@
 ;;; Twelve bounded reproductions for the stiff solver numerical review.
 (import result :as r)
 (import macros)
-(import stiff_core :as s)
-(import stiff_radau :as rad)
-(import stiff_bdf :as bdf)
-(import stiff_dae :as dae)
-(import ode_core :as oc)
+(import num.stiff_core :as s)
+(import num.stiff_radau :as rad)
+(import num.stiff_bdf :as bdf)
+(import num.stiff_dae :as dae)
+(import num.ode_core :as oc)
 
 ;; Deliberately crosses the reader boundary with an object that is not a pair.
 (def review-lu () -> bool

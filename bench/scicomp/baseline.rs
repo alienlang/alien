@@ -429,7 +429,7 @@ fn gk15<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64) -> (f64, f64) {
     (resk * h, e1)
 }
 
-// Max-error heap of [a, b, value, error] records with running totals (mirrors lib/interp_quad.aln).
+// Max-error heap of [a, b, value, error] records with running totals (mirrors num.interp_quad).
 fn quad<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64, eps: f64, limit: usize) -> f64 {
     let mut h: Vec<[f64; 4]> = Vec::with_capacity(limit + 1);
     let (v0, e0) = gk15(f, a, b);

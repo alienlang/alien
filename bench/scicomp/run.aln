@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/scicomp/run.aln -- Interleaved 5-language benchmark runner for sparse, ode and interp
+;;; bench/scicomp/run.aln -- Interleaved 5-language benchmark runner for num.sparse, num.ode and num.interp
 ;;; Usage: [ALIEN_BIN=...] [ALIEN_PYTHON_BIN=...] [ALIEN_RUSTC=...] [ALIEN_SANITIZER_CC=...]
 ;;;        [ALIEN_BENCH_CPU_BASE=...] [ALIEN_BEFORE_BIN=...] ./bench/scicomp/run.aln [--rounds N] [--out-json PATH]
 ;;;

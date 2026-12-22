@@ -1,8 +1,8 @@
 ;;; Strict, zero-capability hostile and valid interpolation cases. An unexpected raise fails the process.
 (import result :as r)
-(import interp_spline :as s)
-(import interp_nd :as g)
-(import interp_rbf :as b)
+(import num.interp_spline :as s)
+(import num.interp_nd :as g)
+(import num.interp_rbf :as b)
 
 ;; Keep real fitted objects among malformed-input cases to catch always-reject implementations.
 (struct Fixture (spline s/Spline1D) (grid g/InterpGrid) (rbf b/InterpRBF) (limits s/InterpLimits)
@@ -24,22 +24,22 @@
 ;; The reader can construct right-tag records with malformed lengths, types or numerical budgets.
 (def- (forged-limits a) ((i i64)) -> a
   (car (parse-lisp (case (fxmod i 5)
-    (0 "#(__struct_interp_spline/interplimits)")
-    (1 "#(__struct_interp_spline/interplimits 33554433)")
-    (2 "#(__struct_interp_spline/interplimits string)")
-    (3 "#(__struct_interp_spline/interplimits 32 extra)")
-    (else (cat "#(__struct_interp_spline/interplimits " (str (wide i)) ")"))))))
+    (0 "#(__struct_num.interp_spline/interplimits)")
+    (1 "#(__struct_num.interp_spline/interplimits 33554433)")
+    (2 "#(__struct_num.interp_spline/interplimits string)")
+    (3 "#(__struct_num.interp_spline/interplimits 32 extra)")
+    (else (cat "#(__struct_num.interp_spline/interplimits " (str (wide i)) ")"))))))
 
 ;; Corrupt each model on the raw-reader path, including wrong arity and wide fixnum-guarded fields.
 (def- forged-model? ((i i64) (f Fixture)) -> bool
   (let* ((x (fixture-axis f)) (q (f64-vec-from-list '(0.25 0.375))) (d (i64-vec-make 2 0)))
     (case (fxmod i 6)
-      (0 (r/err-p (s/interp-spline-at (car (parse-lisp "#(__struct_interp_spline/spline1d x)")) 0.2 0)))
-      (1 (r/err-p (s/interp-spline-batch (car (parse-lisp "#(__struct_interp_spline/spline1d #(0.0 1.0) #() extrapolate #(limits 32))")) x 0)))
-      (2 (r/err-p (g/interp-grid-at (car (parse-lisp (cat "#(__struct_interp_nd/interpgrid #() #() " (str (wide i)) " error nil)"))) q d)))
-      (3 (r/err-p (g/interp-bicubic-gradient (car (parse-lisp "#(__struct_interp_nd/interpgrid #())")) 0.1 0.1)))
-      (4 (r/err-p (b/interp-rbf-at (car (parse-lisp (cat "#(__struct_interp_rbf/interprbf #() " (str (wide i)) " 2 1.0 1 nil nil nil nil)"))) q)))
-      (else (r/err-p (b/interp-rbf-batch (car (parse-lisp "#(__struct_interp_rbf/interprbf)")) q))))))
+      (0 (r/err-p (s/interp-spline-at (car (parse-lisp "#(__struct_num.interp_spline/spline1d x)")) 0.2 0)))
+      (1 (r/err-p (s/interp-spline-batch (car (parse-lisp "#(__struct_num.interp_spline/spline1d #(0.0 1.0) #() extrapolate #(limits 32))")) x 0)))
+      (2 (r/err-p (g/interp-grid-at (car (parse-lisp (cat "#(__struct_num.interp_nd/interpgrid #() #() " (str (wide i)) " error nil)"))) q d)))
+      (3 (r/err-p (g/interp-bicubic-gradient (car (parse-lisp "#(__struct_num.interp_nd/interpgrid #())")) 0.1 0.1)))
+      (4 (r/err-p (b/interp-rbf-at (car (parse-lisp (cat "#(__struct_num.interp_rbf/interprbf #() " (str (wide i)) " 2 1.0 1 nil nil nil nil)"))) q)))
+      (else (r/err-p (b/interp-rbf-batch (car (parse-lisp "#(__struct_num.interp_rbf/interprbf)")) q))))))
 
 ;; Copies a tagged record through an untyped lane for tests that splice genuine packed fields.
 (def- (raw a b) ((x a)) -> (vec b) (let ((i 1)) (at (vec 0 x) i)))

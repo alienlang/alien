@@ -21,7 +21,7 @@
 (import wavelet_filters :as wf)
 (import wavelet_dwt :as wd)
 (import wavelet_2d :as w2)
-(import fft :as fft)
+(import num.fft :as fft)
 
 ;; Asserts cond is true, raising a clear failure message otherwise.
 (def- assert! ((ok bool) (msg str)) -> bool

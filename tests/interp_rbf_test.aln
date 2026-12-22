@@ -1,8 +1,8 @@
 ;;; SciPy-derived numerical oracles and raw IEEE-754 transcript for cross-target parity.
 (import result :as r)
-(import interp_spline :as s)
-(import interp_nd :as g)
-(import interp_rbf :as b)
+(import num.interp_spline :as s)
+(import num.interp_nd :as g)
+(import num.interp_rbf :as b)
 
 ;; Count the worst absolute error separately from the complete transcript.
 (struct Trial (worst f64) (raw str))

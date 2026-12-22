@@ -1,4 +1,4 @@
-;;; tests/scicomp_test.aln -- Pure zero-capability strict suite for sparse, ode and interp
+;;; tests/scicomp_test.aln -- Pure zero-capability strict suite for num.sparse, num.ode and num.interp
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/scicomp_test.aln --run main
 ;;;
 ;;; Verifies the CSR/CSC builders, transpose, SpMV (sequential and pmap-vec, bit-identical), Gustavson SpMM, add,
@@ -8,10 +8,10 @@
 ;;; bicubic grids and adaptive Gauss-Kronrod quadrature, plus hostile-input rejection with zero raises.
 
 (import result :as r)
-(import sparse :as sp)
-(import sparse_core :as sc)
-(import ode :as ode)
-(import interp :as ip)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
+(import num.ode :as ode)
+(import num.interp :as ip)
 (import ml.math_pure :as m)
 
 ;; Fails the suite with msg when cond-v is nil.
@@ -625,7 +625,7 @@
     (assert-err (sp/csc-to-csr csc-ninf) "csc-to-csr -Inf data")
     (assert-true (equal (sp/csrmatrix-data (ok (sp/csc-to-csr good-csc) "csc-to-csr good")) d12) "csc-to-csr finite ok")))
 
-;; Runs every sparse / ode / interp test and returns ALL_TESTS_PASSED on success.
+;; Runs every num.sparse / num.ode / num.interp test and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
     (test-sparse-build)

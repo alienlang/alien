@@ -1,9 +1,9 @@
 ;;; NLS split-step kick precision on odd-log2 grids: the fused radix-2 kick leaf must evaluate sin(theta) to full
 ;;; binary64 precision (degree-9 odd polynomial, as in the even-log2 leaf), so every grid size kicks identically.
 
-(import spectral_pde :as p)
-(import spectral_etd :as etd)
-(import fft :as fft)
+(import num.spectral_pde :as p)
+(import num.spectral_etd :as etd)
+(import num.fft :as fft)
 (import ml.math_pure :as math)
 (import result :as r)
 

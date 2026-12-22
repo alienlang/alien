@@ -3,7 +3,7 @@
 (import acoust_room :as room)
 (import acoust_duct :as duct)
 (import acoust_array :as ar)
-(import fft :as fft)
+(import num.fft :as fft)
 (import ml.math_pure :as m)
 (import crypto :as crypto)
 

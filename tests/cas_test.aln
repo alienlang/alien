@@ -1,4 +1,4 @@
-;;; tests/cas_test.aln -- Deterministic suite for decimal, rational and cas.
+;;; tests/cas_test.aln -- Deterministic suite for num.decimal, num.rational and num.cas.
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/cas_test.aln --run main
 ;;;
 ;;; Pure (--strict-types --caps none): known answers from Python's decimal module for every operation and
@@ -8,11 +8,11 @@
 ;;; differences, exact derivative and Taylor coefficients, polynomial divmod/gcd/square-free/root/Sturm
 ;;; identities, and a golden digest over every result string, so -O1, -O2, GC64K and AArch64 agree exactly.
 
-(import decimal :as d)
-(import decimal_core :as dc)
-(import rational :as q)
-(import rational_mat :as qm)
-(import cas :as c)
+(import num.decimal :as d)
+(import num.decimal_core :as dc)
+(import num.rational :as q)
+(import num.rational_mat :as qm)
+(import num.cas :as c)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------

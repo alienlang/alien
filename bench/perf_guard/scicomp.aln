@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; bench/perf_guard/scicomp.aln -- Fixed SciComp runtime workload for the perf guard (tools/scripts/check_perf_guard.aln).
-;;; Exercises lib/sparse.aln (CSR 2D Poisson assembly, Jacobi-preconditioned CG, and reusable-buffer CSR SpMV).
+;;; Exercises lib/num/sparse.aln (CSR 2D Poisson assembly, Jacobi-preconditioned CG, and reusable-buffer CSR SpMV).
 ;;; Usage: scicomp [outer] [grid]
 ;;; Runs 2 warmup rounds plus `outer` measured rounds, checks every round against an exact known checksum,
 ;;; and prints `RESULT scicomp median_us=<us> min_us=<us> check=<n> verify=OK|FAIL`.
 
 (import result :as r)
-(import sparse :as sp)
+(import num.sparse :as sp)
 
 ;; Unwraps an Ok result or raises an error.
 (def- (unwrap a) ((res (r/Result a str))) -> a

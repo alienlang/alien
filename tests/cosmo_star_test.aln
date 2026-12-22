@@ -3,7 +3,7 @@
 (import cosmo_star :as s)
 (import cosmo_rad :as a)
 (import ml.math_pure :as m)
-(import quad_gk :as q)
+(import num.quad_gk :as q)
 (import crypto :as crypto)
 (import result :as r)
 

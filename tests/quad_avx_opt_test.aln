@@ -1,11 +1,11 @@
-;;; tests/quad_avx_opt_test.aln -- Regression, bit-exact parity, and mutant-killing suite for lib/interp_quad.aln
+;;; tests/quad_avx_opt_test.aln -- Regression, bit-exact parity, and mutant-killing suite for lib/num/interp_quad.aln
 ;;; Pure (`--strict-types --caps none --verify-ir`). Verifies define-quad-avx single-pass panel reduction, frameless
 ;;; leaf asc/floor helpers, bottom-of-loop convergence/stall/limit/NaN/Inf handling, negative/sign-changing/singular
 ;;; integrands, subnormal/overflow csafe & tree-mode handoff, direct OOB/NaN guards on exported helpers, and
 ;;; bit-exact parity with baseline c9e59088 across x86-64 (-O1/-O2/GC64K), AArch64, and Wasm32.
 
-(import interp :as ip)
-(import interp_quad :as iq)
+(import num.interp :as ip)
+(import num.interp_quad :as iq)
 (import ml.math_pure :as mp)
 (import result :as r)
 

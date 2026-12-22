@@ -3,11 +3,11 @@
 (import sig_ar :as ar)
 (import sig_spectral :as sp)
 (import stats.ica :as ic)
-(import fft :as fft)
+(import num.fft :as fft)
 (import stats.num :as num)
 (import ml.math_pure :as math)
 (import crypto :as crypto)
-(import linalg :as la)
+(import num.linalg :as la)
 
 ;; Turns any unexpected library error into a failing process.
 (def- (ok a) ((v (r/Result a str))) -> a (match v ((r/Ok x) x) ((r/Err e) (error e))))

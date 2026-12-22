@@ -1,9 +1,9 @@
-;;; Extreme-magnitude regressions for spectral_pde: exact-scale L2/mass diagnostics, NaN-propagating square sums,
+;;; Extreme-magnitude regressions for num.spectral_pde: exact-scale L2/mass diagnostics, NaN-propagating square sums,
 ;;; NLS mass restoration across the subnormal boundary and overflow, subnormal 2D wavenumbers, and dispersive phases.
 
-(import spectral_pde :as p)
-(import spectral_etd :as etd)
-(import fft :as fft)
+(import num.spectral_pde :as p)
+(import num.spectral_etd :as etd)
+(import num.fft :as fft)
 (import ml.math_pure :as math)
 (import result :as r)
 
