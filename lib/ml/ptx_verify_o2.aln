@@ -8,7 +8,6 @@
   (import ml.ptx_parse :as pp)
   (import ml.ptx_verify_isa :as isa)
   (export target-info strip-ptx-comments verify-lowered-ptx-structure verify-lowered-ptx-structure-sm90a verify-lowered-ptx-isa verify-lowered-ptx-cabi)
-
   ;; Larger of two fixnums.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
   ;; Smaller of two fixnums.
@@ -25,11 +24,9 @@
     (sym-assoc target '((sm_80 70 166912 80) (sm_86 71 101376 86) (sm_89 78 101376 89) (sm_90 78 232448 90)
                         (sm_90a 80 232448 90) (sm_100 86 232448 100) (sm_100a 86 232448 100) (sm_103 88 232448 103)
                         (sm_103a 88 232448 103) (sm_100f 90 232448 100) (sm_120 87 101376 120))))
-
   ;; Returns (min-ptx-isa max-smem-optin sm-number) for legacy pre-Ampere scalar C-ABI targets, or nil.
   (def- legacy-target-info ((target any)) -> any
     (sym-assoc target '((sm_50 60 49152 50) (sm_70 60 98304 70) (sm_75 63 65536 75))))
-
   ;; Returns target-info for target, additionally allowing legacy pre-Ampere scalar targets when allow-legacy is t.
   (def- resolve-target-info ((target any) (allow-legacy bool)) -> any
     (let ((ti (target-info target)))
@@ -37,7 +34,6 @@
         ((not (null ti)) ti)
         (allow-legacy (legacy-target-info target))
         (t nil))))
-
   ;; Splits one comment-stripped PTX line on ';' so multi-statement lines ("a; b;") validate every statement.
   (def- split-semi ((line str) (pos i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= pos n) acc
@@ -89,13 +85,11 @@
                    (seg (if (fx< c3 0) rest (isa/trim-s (sub rest 0 c3)))))
               (isa/parse-ptx-uint seg))))
         (let* ((bn (len clean)) (st (scan-rev-arg clean bn))) (isa/parse-ptx-uint (sub clean st bn))))))
-
   ;; Module header & per-entry body collector state for Oracle 2 Phase 1.
   (struct PtxHdr (ver str) (vcode i64) (tgt str) (sm i64) (as-seen bool) (entry bool) (body bool) (depth i64)
                  (reqntid any) (maxntid any) (cur (list any)) (rtypes any) (entries (list any)) (exts any))
   ;; Immutable per-entry CFG context for Oracle 2 Phase 2 worklist fixpoint.
   (struct PtxCfg (vcode i64) (tgt str) (sm i64) (mset any) (blks any) (lmap any) (nblks i64) (reqntid i64))
-
   ;; Joins two register-set maps (O(1) fast path when equal or empty).
   (def- reg-map-union ((a any) (b any)) -> any
     (cond ((eq a b) a) ((fx= (len a) 0) b) ((fx= (len b) 0) a)
@@ -155,8 +149,9 @@
   (def- compute-rpo ((cfg PtxCfg)) -> any
     (let ((ord (rpo-dfs cfg (list (cons 0 (cfg-blk-succs cfg 0))) (put (map) 0 t) nil)))
       (rpo-index-go ord 0 (map))))
-  ;; Merges two skew min-heaps ordered by ascending RPO rank (O(log N) amortized).
-  (def- heap-merge ((a any) (b any)) -> any
+  ;; Merges skew min-heaps by ascending RPO rank (O(log N) amortized).
+  ;; Keep (list any) params until -O2 self-recursive base-case inlining handles swapped args.
+  (def- heap-merge ((a (list any)) (b (list any))) -> (list any)
     (cond ((null a) b) ((null b) a)
           ((fx<= (nth 0 a) (nth 0 b)) (list (nth 0 a) (nth 1 a) (heap-merge (nth 3 a) b) (nth 2 a)))
           (t (list (nth 0 b) (nth 1 b) (heap-merge (nth 3 b) a) (nth 2 b)))))
@@ -166,7 +161,6 @@
   ;; Pops minimum-RPO block from skew heap q: returns (bid . q1) or nil if empty.
   (def- q-pop ((q any)) -> any
     (if (null q) nil (cons (nth 1 q) (heap-merge (nth 2 q) (nth 3 q)))))
-
   ;; Returns t iff 5-state proxy value represents an unreleased generic SMEM write (1:dirty, 2:fenced, 4:dirtyRel).
   (def- proxy-unrel-p ((st i64)) -> bool (or (fx= st 1) (fx= st 2) (fx= st 4)))
   ;; Detects cross-arm divergent SMEM write/async-read proxy race across two incoming CFG edges.
@@ -420,7 +414,6 @@
                      (if (not (eq (car rp) 'ok)) rp
                        (let ((st (cdr rp)))
                          (cfg-worklist cfg (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) rpo (fx- fuel 1) strict-proxy))))))))))
-
   ;; Collects all %reg tokens occurring in string s[pos..n) into a list.
   (def- collect-reg-toks ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
     (let ((p (string-find s "%" pos)))
@@ -695,7 +688,6 @@
                    (let ((rp (tmem-prop (cdr rs) cfg in-st q1 (map-del in-wl b) rpo)))
                      (if (not (eq (car rp) 'ok)) rp
                        (let ((ns (cdr rp))) (tmem-worklist cfg (nth 0 ns) (nth 1 ns) (nth 2 ns) rpo (fx- fuel 1)))))))))))
-
   ;; --- Sound O(N) Object-ID Per-Group FIFO + Proxy-Fence C-ABI Async Worklist ---
   ;; Group entry = (list omap unk live), where omap maps obj-id -> range-list (or t), unk = unknown addr, live = ever issued.
   (def- empty-grp () -> (list any) (list (map) nil nil))
@@ -877,7 +869,6 @@
     (cond ((null a) t) ((null b) nil)
           ((or (car b) (not (car a))) (bools-le-p (cdr a) (cdr b)))
           (t nil)))
-
   ;; --- O(1) Per-Instruction Object-Offset Alias Map ---
   ;; Joins two offset specs (i64, (lo . 'ge), or 'any).
   (def- ooff-join ((a any) (b any)) -> any
@@ -1476,7 +1467,6 @@
                      (if (not (eq (car rp) 'ok)) rp
                        (let ((ns (cdr rp)))
                          (cabi-async-wl cfg (nth 0 ns) (nth 1 ns) (nth 2 ns) (nth 3 ns) rpo (fx- fuel 1) rinfo))))))))))
-
   ;; Builds basic blocks and label map for one .entry body while validating ALL instructions' opcodes,
   ;; category-specific modifiers, operand counts/widths, feature floors, and unmodeled cp.async variants.
   (def- build-cfg-blocks ((items (list any)) (v i64) (tgt str) (sm i64) (mset any) (reqntid i64) (rtypes any) (bid i64)
@@ -1582,7 +1572,6 @@
                       (if (eq (car ra) 'ok) (verify-entries-cfg (cdr entries) v tgt sm mset strict-proxy wl-mode) ra)))
                    (t (let ((rw (cfg-worklist cfg (put (map) 0 (ptx-init-pack)) (map) q0 (put (map) 0 t) rpo fuel strict-proxy)))
                         (if (eq (car rw) 'ok) (verify-entries-cfg (cdr entries) v tgt sm mset strict-proxy wl-mode) rw))))))))))))
-
   ;; Parses a .version operand into its x10 code, or -1.
   (def- version-code ((vs str)) -> i64
     (let* ((dot (string-find vs "." 0)) (maj (if (fx> dot 0) (isa/parse-uint (sub vs 0 dot) 0 dot 0) -1))
@@ -1734,8 +1723,10 @@
                                        (ptxhdr-with-cur (ptxhdr-with-entries s1 (cons (list nt (ptxhdr-rtypes s1) (reverse (ptxhdr-cur s1))) (ptxhdr-entries s1))) nil)
                                        s1)))))
                       ((and (fx> d 0) (dir-match-p line ".reg"))
-                       (cons 'ok (ptxhdr-with-rtypes st (isa/record-reg-decl line (ptxhdr-rtypes st)))))
-                      ((or (fx= d 0) (dir-match-p line ".reg") (dir-match-p line ".shared") (dir-match-p line ".param")
+                       (let* ((rt (isa/record-reg-decl line (ptxhdr-rtypes st)))
+                              (re (get-or rt "__ERR__" nil)))
+                         (if (null re) (cons 'ok (ptxhdr-with-rtypes st rt)) (cons 'err re))))
+                      ((or (fx= d 0) (dir-match-p line ".shared") (dir-match-p line ".param")
                            (dir-match-p line ".pragma") (dir-match-p line ".loc"))
                        (cons 'ok st))
                       ((fx= (byte line (fx- (len line) 1)) 58)

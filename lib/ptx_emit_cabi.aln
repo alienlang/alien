@@ -496,7 +496,6 @@
     (reg-arrays any)
     (ra-decls (list str))
     (lines (list str)))
-
   ;; Delegated type/space lookup helpers (implemented in ptx_emit_cabi_sm100 to stay modular).
   (def- ty-cls ((ty sym)) -> sym (s100/ty-cls ty))
   (def- ptx-ty ((ty sym)) -> str (s100/ptx-ty ty))
@@ -504,28 +503,14 @@
   (def- mem-ty ((ty sym)) -> str (s100/mem-ty ty))
   (def- ty-bits ((ty sym)) -> i64 (s100/ty-bits ty))
   (def- ty-mem-bytes ((ty sym)) -> i64 (s100/ty-mem-bytes ty))
-  (def- cls-bits ((c sym)) -> i64 (s100/cls-bits c))
   (def- bit-ty ((ty sym)) -> str (s100/bit-ty ty))
   (def- param-ptx-ty ((ty sym)) -> str (s100/param-ptx-ty ty))
-
-  ;; True when register class ca is float and cb is integer.
-  (def- flt-int-cls-p ((ca sym) (cb sym)) -> bool
-    (and (mem-sym-p ca '(f fd)) (mem-sym-p cb '(r ru rd rdu))))
-
-  ;; True when GIR types ta and tb share a PTX register width without mixing int and float.
-  (def- reg-compat-p ((ta sym) (tb sym)) -> bool
-    (let ((ca (ty-cls ta)) (cb (ty-cls tb)))
-      (and (fx= (cls-bits ca) (cls-bits cb))
-           (not (flt-int-cls-p ca cb))
-           (not (flt-int-cls-p cb ca)))))
-
   ;; Allocates a permanent register %v<cls><n> for a named variable or parameter.
   (def- alloc-vreg ((st CabiState) (cls sym)) -> (pair str CabiState)
     (let* ((vm (cabistate-vregs st))
            (n (map-get-or vm cls 0)))
       (cons (cat "%v" (str cls) (str n))
             (cabistate-with-vregs st (put vm cls (fx+ n 1))))))
-
   ;; Allocates a statement-scoped temporary register %t<cls><n> and updates high-water mark.
   (def- alloc-treg ((st CabiState) (cls sym)) -> (pair str CabiState)
     (let* ((tm (cabistate-tregs st))
@@ -536,59 +521,47 @@
            (st1 (cabistate-with-tregs st (put tm cls n1)))
            (st2 (if (fx> n1 cur-m) (cabistate-with-tmax st1 (put mm cls n1)) st1)))
       (cons (cat "%t" (str cls) (str n)) st2)))
-
   ;; Resets statement-scoped temporary counters to 0 while keeping high-water marks intact.
   (def- reset-temps ((st CabiState)) -> CabiState
     (cabistate-with-tregs st (map)))
-
   ;; Allocates a fresh unique label L_<n>.
   (def- fresh-lbl ((st CabiState)) -> (pair str CabiState)
     (let ((n (cabistate-n-lbl st)))
       (cons (cat "L_" (str n)) (cabistate-with-n-lbl st (fx+ n 1)))))
-
   ;; Appends one PTX instruction line to state (compact: no redundant leading indent).
   (def- emit-ln ((st CabiState) (line str)) -> CabiState
     (cabistate-with-lines st (cons line (cabistate-lines st))))
-
   ;; Appends multiple indented PTX instruction lines in order.
   (def- emit-lns ((st CabiState) (ls (list str))) -> CabiState
     (if (null ls) st (emit-lns (emit-ln st (car ls)) (cdr ls))))
-
   ;; Appends one unindented PTX label line to state.
   (def- emit-lbl ((st CabiState) (lbl str)) -> CabiState
     (cabistate-with-lines st (cons (cat lbl ":") (cabistate-lines st))))
-
   ;; Formats an unsigned 32-bit integer as 8 uppercase hex digits (delegated to ptx_emit_cabi_sm100).
   (def- u32-hex8 ((v i64)) -> str (s100/u32-hex8 v))
-
   ;; Formats a typed literal as a PTX immediate token string (delegated to ptx_emit_cabi_sm100).
   (def- fmt-lit ((ty sym) (val any)) -> (pair sym any) (s100/fmt-lit-str ty val))
-
   ;; Copies register src to dst for type ty, using clean predicate copy when ty is bool.
   (def- emit-copy ((st CabiState) (ty sym) (dst str) (src str)) -> CabiState
     (cond
       ((equal dst src) st)
       ((eq ty 'bool) (emit-ln st (cat "or.pred " dst ", " src ", " src ";")))
       (t (emit-ln st (cat "mov." (mov-ty ty) " " dst ", " src ";")))))
-
   ;; Returns the PTX load space modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
   (def- ld-space-str ((space sym)) -> str (s100/ld-space-str space))
   ;; Returns the PTX store space modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
   (def- st-space-str ((space sym)) -> str (s100/st-space-str space))
   ;; Returns the PTX atomic space/scope modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
   (def- atom-space-str ((space sym)) -> str (s100/atom-space-str space))
-
   ;; ---------------------------------------------------------------------------
   ;; Expression code generation
   ;; ---------------------------------------------------------------------------
-
   ;; Emits a list of expressions into registers, returning (ok (regs . st2)).
   (def- emit-exprs ((st CabiState) (es (list any)) (acc (list str))) -> (pair sym any)
     (if (null es)
       (ok (cons (reverse acc) st))
       (with-ok ((r (emit-expr st (car es))))
         (emit-exprs (cdr r) (cdr es) (cons (car r) acc)))))
-
   ;; Emits warp-id as linear CTA thread index >> 5.
   (def- emit-warp-id ((st CabiState)) -> (pair sym any)
     (let* ((a (alloc-treg st 'ru)) (b (alloc-treg (cdr a) 'ru)) (d (alloc-treg (cdr b) 'ru))
@@ -601,17 +574,14 @@
                                 (cat "mov.u32 " y ", %ntid.x;")
                                 (cat "mad.lo.u32 " x ", " x ", " y ", %tid.x;")
                                 (cat "shr.u32 " (car d) ", " x ", 5;")))))))
-
   ;; Emits unary operator op on operand register ra of type ty.
   (def- emit-unop ((st CabiState) (ty sym) (op sym) (ra str)) -> (pair sym any)
     (let ((d (alloc-treg st (ty-cls ty))))
       (with-ok ((ln (s100/fmt-unop-line ty op (car d) ra))) (ok (cons (car d) (emit-ln (cdr d) ln))))))
-
   ;; Emits binary operator op on operand registers ra and rb of type ty.
   (def- emit-binop ((st CabiState) (ty sym) (op sym) (ra str) (rb str)) -> (pair sym any)
     (let ((d (alloc-treg st (ty-cls ty))))
       (with-ok ((ln (s100/fmt-binop-line ty op (car d) ra rb))) (ok (cons (car d) (emit-ln (cdr d) ln))))))
-
   ;; Emits scalar cast from src-ty to dst-ty on register ra.
   (def- emit-cast ((st CabiState) (dst-ty sym) (src-ty sym) (ra str)) -> (pair sym any)
     (cond
@@ -626,14 +596,12 @@
       (t
        (let ((d (alloc-treg st (ty-cls dst-ty))))
          (ok (cons (car d) (emit-ln (cdr d) (s100/fmt-cast-line dst-ty src-ty (car d) ra))))))))
-
   ;; Emits fast/HW single-instruction f32 math operation.
   (def- emit-math-op ((st CabiState) (op sym) (ra str)) -> (pair sym any)
     (let* ((d (alloc-treg st 'f)) (opc (s100/math-op-ptx-name op)))
       (if (fx= (len opc) 0)
         (err (cat "unsupported math op: " (str op)))
         (ok (cons (car d) (emit-ln (cdr d) (cat opc " " (car d) ", " ra ";")))))))
-
   ;; Emits software FP4 E2M1 single-nibble decode (lane 0..7) from packed u32 reg pk into f32.
   (def- emit-e2m1-lane ((st CabiState) (pk str) (lane i64)) -> (pair sym any)
     (if (or (fx< lane 0) (fx> lane 7))
@@ -688,9 +656,18 @@
            (let ((vi (map-get-or (cabistate-vars st) (nth 2 e) nil)))
              (if (null vi) nil (car vi))))
           ((eq tag 'c-ra-get)
-           (let* ((idx (nth 3 e)) (ri (map-get-or (cabistate-reg-arrays st) (nth 2 e) nil)))
-             (if (or (null ri) (fx< idx 0) (fx>= idx (cdr ri))) nil (car ri))))
+           (let* ((ty (nth 1 e)) (idx (nth 3 e))
+                  (ri (map-get-or (cabistate-reg-arrays st) (nth 2 e) nil)))
+             (cond
+               ((or (null ri) (fx< idx 0) (fx>= idx (cdr ri))) nil)
+               ((cv/ra-bit-decl-view-p (ty-cls (car ri)) (ty-cls ty)) ty)
+               (t (car ri)))))
           (t (nth 1 e))))))
+
+  ;; Defers unresolved operand errors to emission; otherwise checks the resolved class.
+  (def- val-expr-ok-p ((st CabiState) (dst-ty sym) (ve any)) -> bool
+    (let ((rty (resolved-expr-ty st ve)))
+      (or (null rty) (cv/reg-val-ok-p dst-ty (ty-cls dst-ty) (ty-cls rty)))))
 
   ;; Emits one structured GIR expression, returning (ok (reg . st2)).
   (def- emit-expr ((st CabiState) (e any)) -> (pair sym any)
@@ -710,7 +687,12 @@
                (ok (cons (car d) (emit-ln (cdr d) (cat "mov." (mov-ty ty) " " (car d) ", " imm ";"))))))))
         ((eq tag 'c-var)
          (let ((vi (map-get-or (cabistate-vars st) (nth 2 e) nil)))
-           (if (null vi) (err (cat "unbound variable: " (nth 2 e))) (ok (cons (cdr vi) st)))))
+           (cond
+             ((null vi) (err (cat "unbound variable: " (nth 2 e))))
+             ((not (eq (ty-cls (car vi)) (ty-cls ty)))
+              (err (cat "c-var type mismatch on " (nth 2 e) ": "
+                        (str (car vi)) " vs " (str ty))))
+             (t (ok (cons (cdr vi) st))))))
         ((eq tag 'c-coord)
          (let ((which (nth 2 e)))
            (cond
@@ -787,8 +769,8 @@
                  (ok (cons (car d) (emit-ln (cdr d) (cat "mul.wide." (ptx-ty sty) " " (car d) ", " (car ra) ", " (car rb) ";")))))))))
         ((eq tag 'c-cast)
          (let* ((sty (nth 2 e)) (inner (nth 3 e)) (rty (resolved-expr-ty st inner)))
-           (if (and (equal (ptx-ty ty) (ptx-ty sty)) (not (null rty)) (not (equal (ptx-ty rty) (ptx-ty sty))))
-             (err (cat "c-cast elided source type mismatch: " (str sty) " vs " (str rty)))
+           (if (and (not (null rty)) (not (eq (ty-cls rty) (ty-cls sty))))
+             (err (cat "c-cast source type mismatch: " (str sty) " vs " (str rty)))
              (with-ok ((ra (emit-expr st inner))) (emit-cast (cdr ra) ty sty (car ra))))))
         ((eq tag 'c-cvt-round)
          (let* ((sty (nth 3 e)) (inner (nth 4 e)) (rty (resolved-expr-ty st inner)))
@@ -1036,7 +1018,7 @@
        (let* ((nm (nth 2 e)) (idx (nth 3 e))
               (ri (map-get-or (cabistate-reg-arrays st) nm nil)))
          (if (or (null ri) (fx< idx 0) (fx>= idx (cdr ri))
-                 (not (reg-compat-p (car ri) ty)))
+                 (not (cv/ra-view-ok-p (ty-cls (car ri)) ty (ty-cls ty))))
            (err (cat "invalid reg-array access: " nm "[" (str idx) "]"))
            (ok (cons (cat "%ra_" (sm80/ptx-ident nm) "_" (str idx)) st)))))
       ((eq tag 'c-shfl)
@@ -1118,50 +1100,67 @@
              (s1 (emit-ln (cdr bt) (cat "mov.b32 " (car bt) ", " (car regs) ";"))))
         (regs-to-b32 s1 (cdr regs) (cons (car bt) acc)))))
 
+  ;; Validates and binds a value, reusing the named register within the same scope.
+  (def- emit-let-stmt ((st CabiState) (nm str) (ty sym) (ve any)) -> (pair sym any)
+    (if (not (val-expr-ok-p st ty ve))
+      (err (cat "c-let value type mismatch on " nm ": "
+                (str ty) " vs " (str (resolved-expr-ty st ve))))
+      (with-ok ((rv (emit-atom st ve)))
+        (let* ((s0 (cdr rv)) (d0 (cabistate-depth s0))
+               (old (map-get-or (cabistate-vars s0) nm nil))
+               (od (map-get-or (cabistate-vdepth s0) nm -1))
+               (vr (if (and (not (null old)) (eq (car old) ty) (fx= od d0))
+                     (cons (cdr old) s0)
+                     (alloc-vreg s0 (ty-cls ty))))
+               (s1 (emit-copy (cdr vr) ty (car vr) (car rv)))
+               (s2 (cabistate-with-vars s1 (put (cabistate-vars s1) nm (cons ty (car vr))))))
+          (ok (reset-temps (cabistate-with-vdepth s2 (put (cabistate-vdepth s2) nm d0))))))))
+
   ;; Emits a single structured GIR statement, resetting statement-scoped temps upon completion.
   (def- emit-stmt ((st CabiState) (s any)) -> (pair sym any)
     (let ((tag (car s)))
       (cond
         ((eq tag 'c-seq) (emit-stmts st (nth 1 s)))
         ((eq tag 'c-reg-array) (ok st))
-        ((eq tag 'c-let)
-         (with-ok ((rv (emit-atom st (nth 3 s))))
-           (let* ((nm (nth 1 s)) (ty (nth 2 s)) (s0 (cdr rv))
-                  (d0 (cabistate-depth s0))
-                  (old (map-get-or (cabistate-vars s0) nm nil))
-                  (od (map-get-or (cabistate-vdepth s0) nm -1))
-                  (vr (if (and (not (null old)) (eq (car old) ty) (fx= od d0))
-                        (cons (cdr old) s0)
-                        (alloc-vreg s0 (ty-cls ty))))
-                  (s1 (emit-copy (cdr vr) ty (car vr) (car rv)))
-                  (s2 (cabistate-with-vars s1 (put (cabistate-vars s1) nm (cons ty (car vr))))))
-             (ok (reset-temps (cabistate-with-vdepth s2 (put (cabistate-vdepth s2) nm d0)))))))
+        ((eq tag 'c-let) (emit-let-stmt st (nth 1 s) (nth 2 s) (nth 3 s)))
         ((eq tag 'c-set)
-         (let ((vi (map-get-or (cabistate-vars st) (nth 1 s) nil)) (ty (nth 2 s)))
+         (let ((vi (map-get-or (cabistate-vars st) (nth 1 s) nil))
+               (sty (nth 2 s)) (ve (nth 3 s)))
            (cond
              ((null vi) (err (cat "unbound variable in c-set: " (nth 1 s))))
-             ((not (reg-compat-p (car vi) ty))
-              (err (cat "c-set type mismatch on " (nth 1 s) ": " (str ty))))
-             (t
-              (with-ok ((rv (emit-atom st (nth 3 s))))
-                (ok (reset-temps (emit-copy (cdr rv) ty (cdr vi) (car rv)))))))))
+             ((not (eq (ty-cls (car vi)) (ty-cls sty)))
+              (err (cat "c-set type mismatch on " (nth 1 s) ": "
+                        (str (car vi)) " vs " (str sty))))
+             ((not (val-expr-ok-p st sty ve))
+              (err (cat "c-set value type mismatch on " (nth 1 s) ": "
+                        (str sty) " vs " (str (resolved-expr-ty st ve)))))
+             (t (with-ok ((rv (emit-atom st ve)))
+                  (ok (reset-temps (emit-copy (cdr rv) sty (cdr vi) (car rv)))))))))
         ((eq tag 'c-ra-set)
-         (let* ((nm (nth 1 s)) (ty (nth 2 s)) (idx (nth 3 s))
+         (let* ((nm (nth 1 s)) (ty (nth 2 s)) (idx (nth 3 s)) (ve (nth 4 s))
                 (ri (map-get-or (cabistate-reg-arrays st) nm nil)))
-           (if (or (null ri) (fx< idx 0) (fx>= idx (cdr ri))
-                   (not (reg-compat-p (car ri) ty)))
-             (err (cat "invalid reg-array set: " nm "[" (str idx) "]"))
-             (with-ok ((rv (emit-atom st (nth 4 s))))
-               (ok (reset-temps
-                     (emit-copy (cdr rv) ty
-                                (cat "%ra_" (sm80/ptx-ident nm) "_" (str idx)) (car rv))))))))
+           (cond
+             ((or (null ri) (fx< idx 0) (fx>= idx (cdr ri))
+                  (not (eq (ty-cls (car ri)) (ty-cls ty))))
+              (err (cat "invalid reg-array set: " nm "[" (str idx) "]")))
+             ((not (val-expr-ok-p st ty ve))
+              (err (cat "c-ra-set value type mismatch on " nm ": "
+                        (str ty) " vs " (str (resolved-expr-ty st ve)))))
+             (t (with-ok ((rv (emit-atom st ve)))
+                  (ok (reset-temps (emit-copy (cdr rv) ty
+                                              (cat "%ra_" (sm80/ptx-ident nm) "_" (str idx))
+                                              (car rv)))))))))
         ((eq tag 'c-st)
-         (let ((sp (st-space-str (nth 1 s))))
-           (if (fx= (len sp) 0)
-             (err (cat "illegal store space: " (str (nth 1 s))))
-             (with-ok ((ra (emit-expr st (nth 3 s))) (rv (emit-expr (cdr ra) (nth 4 s))))
-               (ok (reset-temps (emit-ln (cdr rv) (cat "st." sp "." (mem-ty (nth 2 s))
-                                                       " [" (car ra) "], " (car rv) ";"))))))))
+         (let ((sp (st-space-str (nth 1 s))) (sty (nth 2 s)) (ve (nth 4 s)))
+           (cond
+             ((fx= (len sp) 0) (err (cat "illegal store space: " (str (nth 1 s)))))
+             ((eq sty 'bool) (err "cannot store pred register directly; cast to u8"))
+             ((not (val-expr-ok-p st sty ve))
+              (err (cat "c-st value type mismatch: "
+                        (str sty) " vs " (str (resolved-expr-ty st ve)))))
+             (t (with-ok ((ra (emit-expr st (nth 3 s))) (rv (emit-expr (cdr ra) ve)))
+                  (let ((ln (cat "st." sp "." (mem-ty sty) " [" (car ra) "], " (car rv) ";")))
+                    (ok (reset-temps (emit-ln (cdr rv) ln)))))))))
         ((eq tag 'c-ldv)
          (let ((sk (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s)) (vs (nth 4 s)))
            (with-ok ((sp (s100/check-ld-space sk (cabistate-target st) (cabistate-ver st))))
