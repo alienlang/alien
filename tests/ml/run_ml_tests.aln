@@ -2631,6 +2631,7 @@
              (list "Wave 5B-3 Pure-Alien GIR Jagged BMM/Attn suite (m18_w5b3_gir_jagged_bmm_test)" '("tests/ml/m18_w5b3_gir_jagged_bmm_test.aln") "M18_W5B3_GIR_JAGGED_BMM_OK")
              (list "Pure-Alien GIR P2-W3F-1 elastic TBE 25-kernel suite (m18_p2w3f1_elastic_tbe_gir_test)"
                    '("tests/ml/m18_p2w3f1_elastic_tbe_gir_test.aln") "M18_P2W3F1_ELASTIC_TBE_GIR_OK")
+             (list "Pure-Alien GIR P2-W3F-2 optim+plan-ops 14-kernel suite (m18_p2w3f2_optim_plan_gir_test)" '("tests/ml/m18_p2w3f2_optim_plan_gir_test.aln") "M18_P2W3F2_OPTIM_PLAN_GIR_OK")
              (list "Pure-Alien GPU P2-W1 bridge suite (pure_aln_gpu_bridge_test)" '("tests/ml/pure_aln_gpu_bridge_test.aln") "PURE_ALN_GPU_BRIDGE_ALL_PASSED")
              (list "Pure-Alien GPU P2-W2 sm_90a bridge suite (pure_aln_gpu_sm90a_bridge_test)" '("tests/ml/pure_aln_gpu_sm90a_bridge_test.aln") "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED")
              (list "Pure-Alien diffusion Unicode 16.0 generator (gen_unicode_tables.aln --check)" '("ext/ml/diffusion/gen_unicode_tables.aln" "--check") "diff_unicode_tables.aln is up to date")
