@@ -6,7 +6,21 @@
 
 (module ptx_emit_cabi_verify
   (import ml.ptx_verify_o2 :as o2)
-  (export verify-cabi-ptx)
+  (export reg-val-ok-p verify-cabi-ptx)
+
+  ;; Maps a PTX register class to its physical width, including predicates.
+  (def- cls-bits ((c sym)) -> i64
+    (case c
+      ((rhu rhb) 16)
+      ((r ru rb f) 32)
+      ((rd rdu rdb fd) 64)
+      (else 1)))
+
+  ;; Reports whether a source class fits a mov or scalar store destination.
+  (def reg-val-ok-p ((dst-ty sym) (dc sym) (sc sym)) -> bool
+    (and (fx= (cls-bits dc) (cls-bits sc))
+         (or (eq dc sc) (eq dst-ty 'b32) (eq dst-ty 'b64) (eq sc 'rb) (eq sc 'rdb)
+             (not (or (eq dc 'f) (eq dc 'fd) (eq sc 'f) (eq sc 'fd))))))
 
   ;; Sequences (ok . v) / (err . msg) bindings left to right, short-circuiting on first err.
   (defmacro with-ok (bindings body)
