@@ -1495,7 +1495,7 @@
                              (wk (xa-be-leaf-iv-ckey cfg (nth 1 wop)))
                              (ma (if (eq wav 'bot) 'bot (xa-be-leaf-iv-env-add m1 wk wav))))
                         (if (or (eq ma 'bot) (eq (get ma wk) 'bot)) 'bot ma)) m1))
-                (sb (if (and (not (eq m2 'bot)) (= (xa-be-leaf-iv-ulo av) 0) (<= (xa-be-leaf-iv-uhi av) 1048576))
+                (sb (if (and (not (eq m2 'bot)) (= (xa-be-leaf-iv-ulo av) 0) (<= (xa-be-leaf-iv-uhi av) 4611686018427387904))
                       (xa-be-leaf-iv-sub-src cfg vn) nil))
                 (m3 (if (and sb (<= (+ (cdr sb) (xa-be-leaf-iv-uhi av)) (xa-be-leaf-iv-smax)))
                       (let* ((lo2 (+ (cdr sb) (xa-be-leaf-iv-ulo av))) (hi2 (+ (cdr sb) (xa-be-leaf-iv-uhi av)))

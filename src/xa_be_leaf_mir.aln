@@ -880,18 +880,79 @@
     ((xa-be-x64-leaf-writes-p (vec-ref code lo) r) nil)
     (t (xa-be-x64-leaf-no-write-in code (fx+ lo 1) hi r))))
 
+;; Find straight-line 64-bit immediate materialization `(4 r k)` before index `q` (zero labels/branches/writes to `r`), or nil.
+(def- xa-be-x64-leaf-imm-at (code q r)
+  (if (fx< q 0)
+    nil
+    (let* ((ins (vec-ref code q)) (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((or (not (numberp op)) (equal op 0) (xa-be-x64-leaf-in-p op '(5 6 7 8 21))) nil)
+        ((not (xa-be-x64-leaf-writes-p ins r)) (xa-be-x64-leaf-imm-at code (fx- q 1) r))
+        ((and (fx= op 4) (equal (nth 1 ins) r) (numberp (nth 2 ins)) (not (f64p (nth 2 ins))))
+         (cdr (xa-be-leaf-iv-word (nth 2 ins))))
+        (t nil)))))
+
+;; Find straight-line offset subtraction defining `tr = (src - lo)` (`1 <= lo <= 2^31`) before index `q`, returning
+;; `(list qd src lo)` (`src = -1` when in-place `sub tr, lo` / `add tr, -lo` so caller checks `tr == cur` before `qd`).
+(def- xa-be-x64-leaf-sub-def (code q tr)
+  (if (fx< q 0)
+    nil
+    (let* ((ins (vec-ref code q)) (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((or (not (numberp op)) (equal op 0) (xa-be-x64-leaf-in-p op '(5 6 7 8 21))) nil)
+        ((not (xa-be-x64-leaf-writes-p ins tr)) (xa-be-x64-leaf-sub-def code (fx- q 1) tr))
+        ((and (fx= op 14) (equal (nth 1 ins) tr) (numberp (nth 2 ins)) (not (equal (nth 2 ins) tr))
+              (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (>= (nth 3 ins) -2147483648) (<= (nth 3 ins) -1))
+         (list q (nth 2 ins) (- 0 (nth 3 ins))))
+        ((and (fx= op 12) (equal (nth 1 ins) tr) (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
+              (>= (nth 2 ins) 1) (<= (nth 2 ins) 2147483647))
+         (list q -1 (nth 2 ins)))
+        ((and (fx= op 11) (equal (nth 1 ins) tr) (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
+              (>= (nth 2 ins) -2147483648) (<= (nth 2 ins) -1))
+         (list q -1 (- 0 (nth 2 ins))))
+        (t nil)))))
+
+;; True when reaching flag-setter `(q . ti)` + `cc`/`taken-p` forms a fused unsigned range check
+;; `u(cur - lo) <= hi_u` (`1 <= lo <= 2^31`, `0 <= hi_u <= 2^62`), proving 64-bit `cur != 0`.
+(def- xa-be-x64-leaf-nz-urange-p (code p q ti cc taken-p cur)
+  (let* ((ecc (if taken-p cc (xa-be-x64-leaf-inv-cc cc)))
+         (op (if (pairp ti) (car ti) nil))
+         (tr (if (and (pairp ti) (pairp (cdr ti)) (numberp (nth 1 ti))) (nth 1 ti) nil))
+         (span (cond
+                 ((not (and tr (or (equal ecc "be") (equal ecc "b")))) nil)
+                 ((and (fx= op 10) (xa-be-x64-leaf-i32-p (nth 2 ti)) (>= (nth 2 ti) 0)) (nth 2 ti))
+                 ((and (fx= op 22) (numberp (nth 2 ti)) (not (equal (nth 2 ti) tr)))
+                  (xa-be-x64-leaf-imm-at code (fx- q 1) (nth 2 ti)))
+                 (t nil)))
+         (hiu
+           (cond
+             ((null span) -1)
+             ((equal ecc "be") span)
+             (t (- span 1))))
+         (sd (if (and (>= hiu 0) (<= hiu 4611686018427387904) (xa-be-x64-leaf-no-write-in code (fx+ q 1) p tr))
+               (xa-be-x64-leaf-sub-def code (fx- q 1) tr) nil)))
+    (if (null sd)
+      nil
+      (let ((qd (nth 0 sd)) (src (nth 1 sd)))
+        (if (fx>= src 0)
+          (and (xa-be-x64-leaf-no-write-in code (fx+ qd 1) p src)
+               (xa-be-x64-leaf-same-val-p code (fx- p 1) src cur))
+          (and (not (equal tr cur))
+               (xa-be-x64-leaf-no-write-in code qd p cur)
+               (xa-be-x64-leaf-same-val-p code (fx- qd 1) tr cur)))))))
+
 ;; True when branch at index p with condition cc (taken when `taken-p`, else fallthrough) proves 64-bit `cur != 0`
-;; via its reaching flag-defining instruction `(q . ti)`: `ti` tests register `tr`, `tr` is untouched in `(q, p)`,
-;; `ti` + `cc` prove `tr != 0`, AND `same-val-p` proves `tr == cur` at `p - 1` (handling peephole copy-propagation
-;; of `mov cur, tr; test tr, tr; jcc` with zero intervening labels or writes to `cur`/`tr`).
+;; via its reaching flag-defining instruction `(q . ti)`: either direct nonzero bound on `tr == cur`, or a fused
+;; unsigned range check `u(cur - lo) <= hi_u` with `lo >= 1`.
 (def- xa-be-x64-leaf-nz-at-p (code p cc taken-p cur)
   (let* ((rf (xa-be-x64-leaf-reach-flag-any code p))
          (q (if rf (car rf) -1)) (ti (if rf (cdr rf) nil))
          (tr (if (and ti (pairp (cdr ti)) (numberp (nth 1 ti))) (nth 1 ti) nil)))
     (and tr
-         (xa-be-x64-leaf-no-write-in code (fx+ q 1) p tr)
-         (xa-be-x64-leaf-nz-branch-p ti cc taken-p tr)
-         (xa-be-x64-leaf-same-val-p code (fx- p 1) tr cur))))
+         (or (and (xa-be-x64-leaf-no-write-in code (fx+ q 1) p tr)
+                  (xa-be-x64-leaf-nz-branch-p ti cc taken-p tr)
+                  (xa-be-x64-leaf-same-val-p code (fx- p 1) tr cur))
+             (xa-be-x64-leaf-nz-urange-p code p q ti cc taken-p cur)))))
 
 ;; True when `test-ins` immediately feeding branch condition `cc` (taken when `taken-p`, else fallthrough) proves
 ;; full-width 64-bit `cur != 0`: ZF-producing zero tests for `ne`, `test r, r` / `cmp r, 0` for `s`, and `test r, r` /
@@ -2615,7 +2676,6 @@
       (if (fx= (map-len (car r)) 0) ir
         (xa-be-x64-dtl-apply iv 0 n (car r) (map) (cdr r) (map) nil)))))
 
-
 ;; True when `ir` contains indirect jumps (`60`), jump-table label quads (`47`), or inline catch-stack ops (`gs:[208]`).
 (def xa-be-x64-dtl-unsafe-ir-p (xs) -> bool
   (if (null xs)
@@ -2786,7 +2846,6 @@
            (r (xa-be-x64-mt-scan iv 0 n 0 allow-c allow-e fl-p pfx (map) (map) (map) (map) 0)))
       (if (fx= (map-len (nth 2 r)) 0) ir
         (xa-be-x64-dtl-apply iv 0 n (map) (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
-
 
 ;; Post-emit x86-64 MIR code-size diet sharing one `r11` CFG state across `pack-nil`, `shrink-tag-test`, and `hoist-imm`.
 ;; Deep diet (`deep-p = t`) runs on `-Os`/per-fn `"opt-size"`/cold `-O2` `rt_*`/`-O1` `rt_*`; `--compiler-host` (`deep-p = 'host`)

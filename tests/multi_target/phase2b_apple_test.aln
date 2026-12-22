@@ -908,13 +908,48 @@
                 (not (p2b-has-p body "_pthread_create"))
                 (p2b-alias-callers-ok-p (cdr chunks) alias alias-m al-pcs fb-m fb-pcs lbl->dw (fx+ calls c)))))))))
 
-;; Partition `labels` into `(cons park-trim-labels other-labels)` by exact DWARF subprogram name.
-(def- p2b-split-park-stubs ((labels (list str)) (lbl->dw any) (pk (list str)) (ot (list str))) -> any
+;; Partition `labels` into `(list park-trim-labels old-pf-labels other-labels)` by exact DWARF subprogram name.
+(def- p2b-split-park-stubs ((labels (list str)) (lbl->dw any) (pk (list str)) (pf (list str)) (ot (list str))) -> any
   (cond
-    ((null labels) (cons (reverse pk) (reverse ot)))
+    ((null labels) (list (reverse pk) (reverse pf) (reverse ot)))
     ((equal (get lbl->dw (car labels)) "rt_w2p_pool_park_trim")
-     (p2b-split-park-stubs (cdr labels) lbl->dw (cons (car labels) pk) ot))
-    (t (p2b-split-park-stubs (cdr labels) lbl->dw pk (cons (car labels) ot)))))
+     (p2b-split-park-stubs (cdr labels) lbl->dw (cons (car labels) pk) pf ot))
+    ((equal (get lbl->dw (car labels)) "rt_w1s_old_pf_step")
+     (p2b-split-park-stubs (cdr labels) lbl->dw pk (cons (car labels) pf) ot))
+    (t (p2b-split-park-stubs (cdr labels) lbl->dw pk pf (cons (car labels) ot)))))
+
+;; True when every reference to `tgt` in `ins` is an exact 0-offset `bl <tgt>`.
+(def- p2b-all-exact-bl-p ((ins (list str)) (tgt str) (tgt-m any) (tgt-pcs any)) -> bool
+  (if (null ins)
+    t
+    (let* ((ln (car ins))
+           (tg (p2b-line-tgt ln tgt-m tgt-pcs)))
+      (cond
+        ((not (and (pairp tg) (equal (car tg) tgt)))
+         (p2b-all-exact-bl-p (cdr ins) tgt tgt-m tgt-pcs))
+        ((or (cdr tg) (not (p2b-has-p ln "\tbl\t"))) nil)
+        (t (p2b-all-exact-bl-p (cdr ins) tgt tgt-m tgt-pcs))))))
+
+;; Single O(N) pass verifying every reference to the portable `-1` `rt_w1s_old_pf_step` stub is an exact 0-offset
+;; `bl` from an Apple minor-GC scanner subprogram (`rt_w1s_gc_scan_minor_loop`, `rt_w1s_gc_scan_all_roots_minor`,
+;; or `rt_gc_run`) with zero `_pthread_create`.
+(def- p2b-old-pf-callers-ok-p ((chunks (list any)) (pf str) (pf-m any) (pf-pcs any) (lbl->dw any)) -> bool
+  (if (null chunks)
+    t
+    (let* ((ch (car chunks))
+           (lbl (car ch))
+           (body (cdr ch))
+           (dw (get lbl->dw lbl))
+           (owned (or (equal dw "rt_w1s_gc_scan_minor_loop")
+                      (equal dw "rt_w1s_gc_scan_all_roots_minor")
+                      (equal dw "rt_gc_run")))
+           (ins (p2b-insns (s/split-lines body) nil))
+           (hk (p2b-ins-hit-kind ins pf-m pf-pcs nil)))
+      (cond
+        ((null hk) (p2b-old-pf-callers-ok-p (cdr chunks) pf pf-m pf-pcs lbl->dw))
+        ((or (eq hk 'off) (not owned) (p2b-has-p body "_pthread_create")) nil)
+        (t (and (p2b-all-exact-bl-p ins pf pf-m pf-pcs)
+                (p2b-old-pf-callers-ok-p (cdr chunks) pf pf-m pf-pcs lbl->dw)))))))
 
 ;; Count exact 0-offset `bl <target>` calls in `ins` targeting `tgt` whose instruction PC lies strictly inside
 ;; `[lo, hi)`, returning -1 on any non-`bl`, offset, out-of-range PC, or >1 hit.
@@ -983,9 +1018,10 @@
       ((p2b-map-has-val-p dks lbl->dw "rt_clone_thread") nil)
       ((null labels) t)
       (t
-       (let* ((sp (p2b-split-park-stubs labels lbl->dw nil nil))
-              (pk-lbls (car sp))
-              (ot-lbls (cdr sp))
+       (let* ((sp (p2b-split-park-stubs labels lbl->dw nil nil nil))
+              (pk-lbls (nth 0 sp))
+              (pf-lbls (nth 1 sp))
+              (ot-lbls (nth 2 sp))
               (pk-rng (get lbl->dw "__pk_rng"))
               (pk-ok (cond
                        ((null pk-lbls) t)
@@ -995,6 +1031,13 @@
                                  (pk-m (put (map) pk t))
                                  (pk-pcs (p2b-tgt-pc-map chunks pk-m (map))))
                             (p2b-park-trim-callers-ok-p chunks pk pk-m pk-pcs lbl->dw (car pk-rng) (cdr pk-rng) 0)))))
+              (pf-ok (cond
+                       ((null pf-lbls) t)
+                       ((not (fx= (len pf-lbls) 1)) nil)
+                       (t (let* ((pf (car pf-lbls))
+                                 (pf-m (put (map) pf t))
+                                 (pf-pcs (p2b-tgt-pc-map chunks pf-m (map))))
+                            (p2b-old-pf-callers-ok-p chunks pf pf-m pf-pcs lbl->dw)))))
               (ot-ok (if (null ot-lbls)
                        t
                        (let* ((stub-m (p2b-lbl-set ot-lbls (map)))
@@ -1011,7 +1054,7 @@
                               (and (equal (get lbl->dw (cdr al)) "rt_ret_neg1")
                                    (equal (get lbl->dw (car al)) "rt_w1s_env_max_heap")
                                    (p2b-alias-callers-ok-p chunks (car al) al-m al-pcs fb-m fb-pcs lbl->dw 0)))))))))
-         (and pk-ok ot-ok))))))
+         (and pk-ok pf-ok ot-ok))))))
 
 ;; Positive and fail-closed negative unit fixtures for audit H1 (`p2b-unref-p` + DWARF parser).
 (def- p2b-h1-neg-ok-p () -> bool
@@ -1178,7 +1221,21 @@
          (funcall bad-f (s/replace-all (s/replace-all ok-seq "csinv\tx1," "csinv\tx23,") "str\tx1," "str\tx23,"))
          (funcall bad-f (s/replace-all ok-seq "x23" "x9"))
          (funcall bad-f (s/replace-all (s/replace-all ok-seq "csinv\tx1," "csinv\txzr,") "str\tx1," "str\txzr,"))
-         (funcall bad-f (s/replace-all ok-seq "[x17, #0x1f0]" "[x17, #0x1f0]!")))))
+         (funcall bad-f (s/replace-all ok-seq "[x17, #0x1f0]" "[x17, #0x1f0]!"))
+         ;; Portable `-1` `rt_w1s_old_pf_step` stub: accepted solely from minor-GC scanners via exact `bl`, rejected elsewhere.
+         (let* ((pf-ch (cons "pf0" " 500:\tmov\tx0, #-0x1\n 504:\tret\n"))
+                (dw-pf (put (put (put dw-ok "pf0" "rt_w1s_old_pf_step") "gc0" "rt_w1s_gc_scan_minor_loop")
+                            "gc1" "rt_w1s_gc_scan_all_roots_minor")))
+           (and (p2b-unref-p (list pf-ch (cons "gc0" " 600:\tbl\t0x500 <pf0>\n 604:\tret\n")
+                                   (cons "gc1" " 610:\tbl\t0x500 <pf0>\n 614:\tret\n")) (list "pf0") dw-pf)
+                (not (p2b-unref-p (list pf-ch (cons "gc0" " 600:\tb\t0x500 <pf0>\n")) (list "pf0") dw-pf))
+                (not (p2b-unref-p (list pf-ch (cons "gc0" " 600:\tbl\t0x504 <pf0+0x4>\n")) (list "pf0") dw-pf))
+                (not (p2b-unref-p (list pf-ch (cons "other" " 600:\tbl\t0x500 <pf0>\n 604:\tret\n"))
+                       (list "pf0") (put dw-pf "other" "rt_w2p_pool_grow")))
+                (not (p2b-unref-p (list pf-ch (cons "pf1" " 508:\tmov\tx0, #-0x1\n 50c:\tret\n"))
+                       (list "pf0" "pf1") (put dw-pf "pf1" "rt_w1s_old_pf_step")))
+                (not (p2b-unref-p (list pf-ch (cons "gc0" " 600:\tbl\t0x0 <_pthread_create>\n 604:\tbl\t0x500 <pf0>\n 608:\tret\n"))
+                       (list "pf0") dw-pf)))))))
 
 ;; True when every body contains needle (and there is at least one body).
 (def p2b-every-has-p ((bodies (list str)) (needle str)) -> bool

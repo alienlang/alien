@@ -389,7 +389,7 @@
 ;;; Compact Wasm32 ADT slow-path, 2-arm ADT match, and fast/slow diamond passes
 ;;; ---------------------------------------------------------------------------
 ;; Verify a 0-param non-handler 1-inst compare-and-branch block `(= (c b1) (op (var lhs) (imm-i imm))) ; (br c ok err)`.
-(def- xa-be-wasm-gd-adt-cmp-br-p (blk op lhs imm ok err uc)
+(def xa-be-wasm-gd-adt-cmp-br-p (blk op lhs imm ok err uc)
   (if (or (null blk) (pairp (xa-air-blk-params blk)) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
           (not (fx= (xa-air-v-ninsts (xa-air-blk-insts blk)) 1)))
     nil
@@ -411,7 +411,7 @@
              (fx= (xa-list-len ha) 1) (eq (xa-air-v-op-tag (car ha)) 'imm-i)
              (equal (xa-air-v-op-arg1 (car ha)) k)) hd nil)))
 ;; Verify a 0-param non-handler BigInt compare block (`[h.const k-imm]; call.rt rnm a0 a1; l.val.bits; l.ne 7; br ok err`).
-(def- xa-be-wasm-gd-adt-rt-br-p (blk rnm a0 a1 k-imm ok err uc)
+(def xa-be-wasm-gd-adt-rt-br-p (blk rnm a0 a1 k-imm ok err uc)
   (let* ((is (if (null blk) nil (xa-air-blk-insts blk)))
          (ni (if (null is) 0 (xa-air-v-ninsts is)))
          (off (if (null a1) 1 0)))
@@ -438,7 +438,7 @@
              (equal (nth 1 (nth 1 ta)) ok) (null (nth 2 (nth 1 ta)))
              (equal (nth 1 (nth 2 ta)) err) (null (nth 2 (nth 2 ta))))))))
 ;; Verify upper-bound tail `b14 -> {b15, blt} -> {ok, err}` of the ADT slow BigInt range check (sunk or unsunk `h.const`).
-(def- xa-be-wasm-gd-adt-hi-ok-p (b14 tv hi_w ok err bmap uc)
+(def xa-be-wasm-gd-adt-hi-ok-p (b14 tv hi_w ok err bmap uc)
   (let ((ni (if (null b14) -1 (xa-air-v-ninsts (xa-air-blk-insts b14)))))
     (if (or (null b14) (pairp (xa-air-blk-params b14)) (xa-air-v-has-attr-p (xa-air-blk-attrs b14) "handler")
             (and (not (fx= ni 4)) (not (fx= ni 3))))
@@ -503,7 +503,7 @@
           (xa-air-v-has-attr-p (xa-air-blk-attrs b_j) "handler")
           (not (fx= (xa-air-v-ninsts (xa-air-blk-insts b_big)) 1)))
     nil
-    (let* ((cse-ct (equal (get uc ct0) 4))
+    (let* ((cse-ct (or (equal (get uc ct0) 4) (equal (get uc ct0) 3)))
            (j0 (xa-air-v-inst-at (xa-air-blk-insts b_big) 0))
            (j0d (xa-air-sroa-dst1 j0)) (ja0 (xa-air-inst-args j0))
            (tm1 (xa-air-blk-term b_big)) (tm1-op (if (null tm1) "" (str (xa-air-term-op tm1))))
