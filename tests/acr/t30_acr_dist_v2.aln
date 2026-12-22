@@ -13,6 +13,7 @@
 ;;;   h) W=1 fairness ticker running concurrently throughout
 
 (import acr_cluster :as cluster)
+(import acr_supervisor :as sup)
 (import acr_net :as net)
 (import acr_tls :as tls)
 
@@ -135,12 +136,12 @@
     ((fx= (car xs) target) t)
     (t (list-has-i64 (cdr xs) target))))
 
-;; Find the local actor ID of target on node nid by scanning [cur, limit].
+;; Find the local actor ID of target on node nid within [cur, limit] from its printed #<pid:N.L> form. After
+;; node-listen the node field N is (creation << 16) | node id, so only its low 16 bits name the node.
 (def- (find-local-id m) ((nid i64) (target (pid m)) (cur i64) (limit i64)) -> i64 !net
-  (cond
-    ((fx> cur limit) -1)
-    ((equal (make-pid nid cur) target) cur)
-    (t (find-local-id nid target (fx+ cur 1) limit))))
+  (let ((nf (sup/pid-node-field target))
+        (lid (sup/pid-local-id target)))
+    (if (and (fx>= nf 0) (fx= (fxand nf 65535) nid) (fx>= lid cur) (fx<= lid limit)) lid -1)))
 
 ;; Start cluster node on port (retrying +3 on bind collision), returning (cons node bound-port).
 (def- cluster-start-retry ((nid i64) (port i64) (tries i64)) -> (pair cluster/ClusterNode i64) (!net !actors !try !dyn)

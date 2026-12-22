@@ -830,9 +830,16 @@ data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
       (let-mv ((cf val) (cb i64) (cbump i64) (ce i64)) (call "rt_acr_copy_capture" fn_keep tc)
         (set! c_fn cf) (set! cap_b cb) (set! cap_bump cbump)
         (set! cap_e ce)))
-    (let ((act i64 (if (< cap_b 0) 0 (call "rt_acr_desc_alloc"))))
+    ;; spawn-link (lnk = the linking parent's descriptor) takes both link nodes before the descriptor with the
+    ;; non-raising allocator, so an allocation failure unwinds through the same rollback (live count, stack/TC region,
+    ;; capture, argument message) and then raises out of memory, never leaving an unlinked child behind.
+    (let* ((ln1 i64 (if (and (!= lnk 0) (>= cap_b 0)) (call "rt_acr_mon_node_try") 0))
+           (ln2 i64 (if (!= ln1 0) (call "rt_acr_mon_node_try") 0))
+           (act i64 (if (or (< cap_b 0) (and (!= lnk 0) (== ln2 0))) 0 (call "rt_acr_desc_alloc"))))
       (if (== act 0)
         (progn
+          (if (!= ln1 0) (call-void "rt_w2p_mon_free" ln1))
+          (if (!= ln2 0) (call-void "rt_w2p_mon_free" ln2))
           ;; A slab actor without a spawn-time TC owns no registrations yet.
           (if (!= tc 0)
             (progn
@@ -861,15 +868,41 @@ data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
           (store i64 ap 24 0)
           (let ((srsp i64 (call "rt_acr_init_tc" act w ns0 rb0))) (store i64 (i64->ptr act) 24 srsp)))
         )
-      ;; Retain a locally spawned child in this worker's 1-slot cache (atomic xadd: a lock-free tbl_lookup walking
-      ;; an older chain before unlink/recycle may hold a stray pin on this reused descriptor after desc_alloc).
-      ;; Skip remote flood spawns so bulk fanout does not bounce descriptors across cores.
-      (if (and (!= cur_w 0) (== w cur_w))
-        (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104))) (xadd i64 (i64->ptr act) 208 1)
-          (store i64 (i64->ptr cur_w) 104 act) (store i64 (i64->ptr cur_w) 112 lid)
-          (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached))))
-      ;; Commit point: publish in hash table, then enqueue.
-      (call-void "rt_acr_tbl_insert" act) (call-void "rt_acr_spawn_enqueue" w cur_w act) (ret pid_val))
+      ;; spawn-link: install both link halves before the child is published or runnable, so it can never be seen (or
+      ;; outlive) a parent it is not yet linked to.
+      (if (!= lnk 0) (call-void "rt_acr_spawn_link_install" lnk act ln1 ln2))
+      ;; Commit point: publish (rt_acr_publish_actor: the id is checked and inserted under the actor-table bucket lock,
+      ;; retried with a fresh id after a wrap). When publication is impossible (no table, no free id), the links are
+      ;; undone and everything is rolled back before raising; the child never ran and was never visible.
+      (let ((fl i64 (call "rt_acr_publish_actor" act (- (val->i64 pid_val) 5))))
+        (if (== fl 0)
+          (progn
+            (if (!= lnk 0)
+              (call-void "rt_acr_spawn_link_undo" lnk act)
+              (progn
+                (if (!= ln1 0) (call-void "rt_w2p_mon_free" ln1))
+                (if (!= ln2 0) (call-void "rt_w2p_mon_free" ln2))))
+            (store-rel i64 (i64->ptr act) 88 0) (store i64 (i64->ptr act) 112 0)
+            (call-void "rt_acr_desc_release" act)
+            (if (!= tc 0)
+              (progn
+                (call-void "rt_w2p_sbin_release_all_tc" tc 1) (call-void "rt_w1s_fut_weak_release_all" tc 0)
+                (call-void "rt_w2p_fut_drain_dead" tc) (call-void "rt_w1s_fut_weak_unmap_tab" tc)
+                (if (!= slab 0) (call-void "rt_acr_tc_put" tc))))
+            (if (> cap_b 0) (call-void "rt_acr_cap_release" cap_b (- cap_e cap_b)))
+            (call-void "rt_acr_free_actor_region" stk tc ns0 rb0 stk_bytes)
+            (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
+            (if (u> amsg 15) (call-void "rt_acr_sarg_free" amsg))
+            (call-void "rt_fatal_str" (data "acr_d_msg_id_ovf"))
+            (ret (nil))))
+        ;; Retain a locally spawned child in this worker's 1-slot cache (atomic xadd: a lock-free tbl_lookup walking
+        ;; an older chain before unlink/recycle may hold a stray pin on this reused descriptor after desc_alloc).
+        ;; Skip remote flood spawns so bulk fanout does not bounce descriptors across cores.
+        (if (and (!= cur_w 0) (== w cur_w))
+          (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104))) (xadd i64 (i64->ptr act) 208 1)
+            (store i64 (i64->ptr cur_w) 104 act) (store i64 (i64->ptr cur_w) 112 fl)
+            (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached)))))
+      (call-void "rt_acr_spawn_enqueue" w cur_w act) (ret pid_val))
     ))
 
 ;; Emit worker-local live-actor credit reservation, cold reclaim, and sticky peer placement helpers for rt_acr_spawn.
@@ -924,9 +957,11 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
 ;; Assemble the actor spawn builtin with unchanged allocation and cleanup scopes.
 (def- xa-acr-rt-abi-spawn ()
   `(
-    ;; (spawn fn args) -> spawn a preemptive green actor with a private nursery, checked stack,
-    ;; power-of-two-choices worker placement, and full rollback on any pre-commit failure.
-    (routine "rt_acr_spawn" ((fn val) (args val)) -> (val)
+    ;; (spawn fn args) -> spawn a preemptive green actor (tail call; lnk 0 means no link).
+    (routine "rt_acr_spawn" ((fn val) (args val)) -> (val) (tailcall "rt_acr_spawn_impl" fn args 0))
+    ;; Spawn a preemptive green actor with a private nursery, checked stack, power-of-two-choices worker
+    ;; placement, and full rollback on any pre-commit failure; a nonzero lnk links it to that parent first.
+    (routine "rt_acr_spawn_impl" ((fn val) (args val) (lnk i64)) -> (val)
       (if (== (tc-load sandbox) 2)
         (progn
           (if (== (and (tc-load caps-mask) 32) 0) (tailcall "rt_w2p_sb_cap_err_val"))
@@ -946,7 +981,7 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
       (let* ((fn_keep val fn)
              (args_keep val args)
              (live0 i64 (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0))
-             (lid i64 (if (> live0 256) (call "rt_acr_alloc_lid") (call "rt_w2p_alloc_local_id"))))
+             (lid i64 (if (> live0 256) (call "rt_acr_alloc_lid") (call "rt_acr_lid_next"))))
         (if (or (<= lid 0) (u>= lid 4294967295))
           (progn (call-void "rt_fatal_str" (data "acr_d_msg_id_ovf")) (ret (nil))))
         (let* ((nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
@@ -1053,7 +1088,8 @@ $x13 cur_act(progn(if(==(load-acq i64(i64->ptr(sym-addr\"rt_multicore_active\"))
 122896)0)0)(and(!=(tc-load thread-kind)0)(!=(and(tc-load thread-kind)4294967295)1)))(call
 \"rt_acr_current_actor\"))))(if(!= dst_node 0)(if(!= dst_node(load-acq i64
 (i64->ptr(sym-addr\"rt_node_id\"))0))(impl(acr-no-node(call-void\"rt_fatal_str\"(data
-\"acr_d_node_msg_no_peer\"))(ret(nil)))(portable(tailcall\"rt_acr_node_send_remote\"raw_pid dst_node msg))
+\"acr_d_node_msg_no_peer\"))(ret(nil)))(portable($x9(lr(call\"rt_acr_pid_lid\"raw_pid))(if(< lr 0)(tailcall
+\"rt_acr_node_send_remote\"raw_pid(and dst_node 65535)msg))(if(== lr 0)(ret msg))))
 )))($x9(pair_buf(ptr->i64(alloca 16))imm 1 enc 0)($x13(and mw 7)(set! enc mw)($x9(true_w(val->i64(true)))(
 if(or(==(and mw 7)3)(== mw 7)(== mw true_w))(set! enc(if(== mw true_w)6 mw))(progn(set! imm 0)(if(==(and
 mw 7)1)($x9(cw($x6(- mw 1)8)dw($x6(- mw 1)16))($x11(and(or(==(and cw 7)0)(==(and cw 7)3)(== cw 7)(== cw
@@ -1356,27 +1392,21 @@ and wd 7)0)(progn(call-void\"rt_err_not_num\")(ret(nil))))(let-mv((mv val)(ok i6
 \"acr_d_msg_not_pid\"))(ret(nil))))(if(==(load-acq i64(i64->ptr(sym-addr\"rt_multicore_active\"))0)0)(
 call-void\"rt_w2p_enter_multicore\"))($x8(tc0(tc-load base)self_act0($x6(+ tc0 122888)0)self_act($x12
 self_act0 self_act0(call\"rt_acr_current_actor\"))raw_pid($x6(-(val->i64 pid)5)8)dst_node(shr raw_pid 32)
-dst_local(and raw_pid 4294967295)my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))($x11(or(==
-dst_node my_node)(== dst_node 0))(let*(($x2 cur_w($x6(+ tc0 122896)0)cached($x12 cur_w($x6 cur_w 104)0))(
+my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)dst_local(if(or(== dst_node 0)(== dst_node my_node))(
+and raw_pid 4294967295)(call\"rt_acr_pid_lid\"raw_pid)))($x11(>= dst_local 0)(let*(($x2 cur_w($x6(+ tc0 122896)0)cached($x12 cur_w($x6 cur_w 104)0))(
 cache_hit b1(and(!= cached 0)(==($x6 cur_w 112)dst_local)(!=(load-acq i64(i64->ptr cached)88)0)))(target
-i64(if cache_hit cached(call\"rt_acr_tbl_lookup\"dst_local))))($x12 target($x9(mlk(+ target 64)wid($x6
-self_act 0)spill 0)(call-void\"rt_spin_lock\"mlk)($x12(load-acq i64(i64->ptr target)88)($x13($x6 target
-240)(progn($x45 target 240 wid)(call-void\"rt_spin_unlock\"mlk)(if(not cache_hit)(call-void
-\"rt_acr_desc_release\"target))(ret(true)))(set! spill 1)))(call-void\"rt_spin_unlock\"mlk)($x12 spill($x9
-(mn(call\"rt_w2p_mon_alloc\"))($x11(== mn 0)(if(not cache_hit)(call-void\"rt_acr_desc_release\"target))(
-call-void\"rt_gc_oom\")(ret(nil)))(call-void\"rt_spin_lock\"mlk)($x12(load-acq i64(i64->ptr target)88)(
-progn($x3(i64->ptr mn)0 wid 8($x6 target 96))($x45 target 96 mn)(call-void\"rt_spin_unlock\"mlk)(if(not
-cache_hit)(call-void\"rt_acr_desc_release\"target))(ret(true))))(call-void\"rt_spin_unlock\"mlk)(call-void
-\"rt_w2p_mon_free\"mn)))(if(not cache_hit)(call-void\"rt_acr_desc_release\"target)))))(let*((pid_keep val
+i64(if cache_hit cached(call\"rt_acr_tbl_lookup\"dst_local))))($x12 target($x9(mr(call\"rt_acr_mon_local\"
+target self_act))(if(not cache_hit)(call-void\"rt_acr_desc_release\"target))(if(> mr 0)(ret(true)))(if(< mr 0)(
+progn(call-void\"rt_gc_oom\")(ret(nil)))))))(let*((pid_keep val
 pid)(np val(call\"rt_b_string_to_symbol\"(data\"acr_d_sym_noproc\")))(dn val(call\"rt_b_string_to_symbol\"
 (data\"acr_d_sym_down\")))(tail1 val(call\"rt_b_cons\"np(nil)))(tail2 val(call\"rt_b_cons\"pid_keep tail1)
 )(msg_val val(call\"rt_b_cons\"dn tail2))(enc i64(call\"rt_acr_wire_encode\"msg_val 0)))(if(<=(call
 \"rt_acr_deliver_msg\"self_act enc 4)0)(call-void\"rt_acr_msg_free\"enc))(ret(true))))($x9(ref(xadd i64(
 i64->ptr(sym-addr\"acr_rmon_next_ref\"))0 1))(impl(acr-no-node(call-void\"rt_acr_deliver_rmon_down\"
 self_act ref raw_pid 3))(portable($x8(my_lid(and($x6 self_act 0)4294967295)peer(call\"rt_w2p_peer_lookup\"
-dst_node))($x11(or(== peer 0)(<(load-acq i64(i64->ptr peer)8)0))(call-void\"rt_acr_deliver_rmon_down\"
+(and dst_node 65535)))($x11(or(== peer 0)(<(load-acq i64(i64->ptr peer)8)0))(call-void\"rt_acr_deliver_rmon_down\"
 self_act ref raw_pid 3)(ret(fix-word(shl ref 3))))(call-void\"rt_acr_reactor_ensure\")($x9(rc(call
-\"rt_acr_node_send_mon_req\"raw_pid dst_node peer my_node my_lid ref))(if(< rc 0)(progn(call-void
+\"rt_acr_node_send_mon_req\"raw_pid(and dst_node 65535)peer my_node my_lid ref))(if(< rc 0)(progn(call-void
 \"rt_gc_oom\")(ret(nil))))(if(== rc 0)(call-void\"rt_acr_deliver_rmon_down\"self_act ref raw_pid 3))))))(
 ret(fix-word(shl ref 3)))))))"))
 
@@ -1464,7 +1494,7 @@ ret(fix-word(shl ref 3)))))))"))
   (xa-append-fast
     (xa-append-fast
       (xa-append-fast (xa-acr-rt-expected-sigs-w9b) (xa-acr-rt-expected-sigs-wake))
-      (xa-acr-parse-sigs "rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i rt_acr_scrub_qwords:ii: rt_acr_scrub_tc:i: rt_acr_tc_ffi_release:i: rt_acr_slab_cold_push_locked:i: rt_acr_slab_cold_pop_locked::i rt_acr_alloc_actor_region::iiii rt_acr_free_actor_region:iiiii: rt_acr_slab_warm_add_locked:i: rt_acr_slab_detach_excess:iii:i rt_acr_slab_reclaim_yield:iiii:i rt_acr_slab_reclaim_idle:iii: rt_acr_tc_get::i rt_acr_tc_alloc::i rt_acr_madvise_pages:iii:i rt_acr_pagesz::i rt_acr_madvise_inward:ii:i rt_acr_tc_drop_cold_pages:i: rt_acr_tc_put:i: rt_acr_tc_fresh::i rt_acr_fn_needs_tc:v:i rt_acr_tc_clean:i:i rt_acr_tc_snapshot:iii: rt_acr_cblk_alloc:i:i rt_acr_cblk_pop_free:i:i rt_acr_cblk_shrink:iiii: rt_acr_cblk_free:i: rt_acr_msg_mag:i:i rt_acr_msg_node_init:ii:i rt_acr_msg_refill:ii:i rt_acr_msg_spill:iii: rt_acr_msg_alloc::i rt_acr_msg_alloc_fresh:iii:i rt_acr_msg_free:i: rt_acr_msg_pool_drain:: rt_acr_msg_trim_ready::i rt_acr_msg_trim_due::i rt_acr_msg_trim_detach:i:i rt_acr_msg_pool_trim_idle:iiii: rt_acr_wire_encode:vi:i rt_acr_nz_range:ii:i rt_acr_snap_nnz:i:i rt_acr_spk_pack:iiiiii:i rt_acr_spk_unpack:iiiii:i rt_acr_snap_sparse:iiii:i rt_acr_stk_detach:iii:i rt_acr_snap_word:ii:i rt_acr_stk_drop:i: rt_acr_stk_attach:i:i rt_acr_glob_pop:iiii:i rt_acr_sarg_try_inline:v:iii rt_acr_sarg_compact:i:i rt_acr_sarg_free:i: rt_acr_mag_slot:i:i rt_acr_mag_pop:iiiii:i rt_acr_mag_push:iiiiii: rt_acr_desc_alloc::i rt_acr_desc_recycle:i: rt_acr_tbl_ensure::i rt_acr_tbl_insert:i: rt_acr_tbl_lookup:i:i rt_acr_tbl_alive_lf:i:i rt_acr_tbl_unlink:i: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: rt_acr_timer_insert_locked:iii:i rt_acr_timer_update_locked:iii: rt_acr_timer_remove_locked:ii: rt_acr_runq_push_locked:ii: rt_acr_runq_dec_locked:ii: rt_acr_pop_ready:i:i rt_acr_wake_sleeping_peer:i: rt_acr_wake_sleeping_peer_io:i: rt_acr_sleep_bit:ii: rt_acr_signal_sleeping_peer:i: rt_acr_peer_runnext_locked:i:i rt_acr_rn_tag:i:i rt_acr_try_steal:ii:i rt_acr_no_thp_main:: rt_acr_ensure_max_mbox::i rt_acr_ensure_main::i rt_acr_current_actor::i rt_acr_claim_worker_wake_ex:i:i rt_acr_claim_worker_wake:i:i rt_acr_reactor_shard_has_waiters:i:i rt_acr_reactor_kick_worker:i: rt_acr_signal_worker:ii: rt_acr_wake_local_io:iiiii:i rt_acr_wake_batch_on_worker:iii:i rt_acr_pool_pop:ii:iiii rt_acr_init_tc:iiii:i rt_acr_deliver_msg:iii:i rt_acr_finish_handoff:: rt_acr_try_recv_handoff:i:i rt_acr_decode_local_down:i:v rt_acr_deliver_local_down:iiii: rt_acr_reap_actor:iii: rt_acr_slot_oom:ii: rt_acr_worker_entry:i: rt_acr_sim_release:: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_probe_fsgsbase::i rt_acr_probe_pagesz::i rt_acr_auxv_pagesz::i rt_acr_ensure_sched:: rt_acr_reclaim_heap_keep_rb:i: rt_acr_actor_catch:v: rt_acr_apply_list_entry::v rt_acr_actor_entry:: rt_acr_actor_finish:i: rt_acr_poll_slow:: rt_acr_park_gc_move:iiiiiiii:i rt_acr_park_evac:: rt_acr_park_restore:: rt_acr_clock_now:i:i rt_acr_dl_after:ii:i rt_acr_park_timer_locked:iii:i rt_acr_park_key:i:i rt_acr_arm_pending_locked:iiii:ii rt_acr_recv_mbox_impl:i:vi rt_acr_self::v rt_acr_make_ref::v rt_acr_spawn:vv:v rt_acr_send:vv:v rt_acr_mv_detach:v:i rt_acr_mv_drop:i: rt_acr_mv_pin_ok:i:i rt_acr_mv_old_bump:i:i rt_acr_mv_adopt:i:v rt_acr_send_move:vv:v rt_acr_recv_vec_kind:vi:v rt_acr_recv_i64_vec:v:v rt_acr_recv_f64_vec:v:v rt_acr_recv_slow::v rt_acr_recv_pbatch::v rt_acr_recv::v rt_acr_recv_timeout:v:v rt_acr_ok_cons:v:v rt_acr_recv_deadline:v:v rt_acr_recv_mbox_raw:v:v rt_acr_monitor:v:v"))
+      (xa-acr-parse-sigs "rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i rt_acr_scrub_qwords:ii: rt_acr_scrub_tc:i: rt_acr_tc_ffi_release:i: rt_acr_slab_cold_push_locked:i: rt_acr_slab_cold_pop_locked::i rt_acr_alloc_actor_region::iiii rt_acr_free_actor_region:iiiii: rt_acr_slab_warm_add_locked:i: rt_acr_slab_detach_excess:iii:i rt_acr_slab_reclaim_yield:iiii:i rt_acr_slab_reclaim_idle:iii: rt_acr_tc_get::i rt_acr_tc_alloc::i rt_acr_madvise_pages:iii:i rt_acr_pagesz::i rt_acr_madvise_inward:ii:i rt_acr_tc_drop_cold_pages:i: rt_acr_tc_put:i: rt_acr_tc_fresh::i rt_acr_fn_needs_tc:v:i rt_acr_tc_clean:i:i rt_acr_tc_snapshot:iii: rt_acr_cblk_alloc:i:i rt_acr_cblk_pop_free:i:i rt_acr_cblk_shrink:iiii: rt_acr_cblk_free:i: rt_acr_msg_mag:i:i rt_acr_msg_node_init:ii:i rt_acr_msg_refill:ii:i rt_acr_msg_spill:iii: rt_acr_msg_alloc::i rt_acr_msg_alloc_fresh:iii:i rt_acr_msg_free:i: rt_acr_msg_pool_drain:: rt_acr_msg_trim_ready::i rt_acr_msg_trim_due::i rt_acr_msg_trim_detach:i:i rt_acr_msg_pool_trim_idle:iiii: rt_acr_wire_encode:vi:i rt_acr_nz_range:ii:i rt_acr_snap_nnz:i:i rt_acr_spk_pack:iiiiii:i rt_acr_spk_unpack:iiiii:i rt_acr_snap_sparse:iiii:i rt_acr_stk_detach:iii:i rt_acr_snap_word:ii:i rt_acr_stk_drop:i: rt_acr_stk_attach:i:i rt_acr_glob_pop:iiii:i rt_acr_sarg_try_inline:v:iii rt_acr_sarg_compact:i:i rt_acr_sarg_free:i: rt_acr_mag_slot:i:i rt_acr_mag_pop:iiiii:i rt_acr_mag_push:iiiiii: rt_acr_desc_alloc::i rt_acr_desc_recycle:i: rt_acr_tbl_ensure::i rt_acr_tbl_insert:i: rt_acr_tbl_lookup:i:i rt_acr_tbl_alive_lf:i:i rt_acr_tbl_unlink:i: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: rt_acr_timer_insert_locked:iii:i rt_acr_timer_update_locked:iii: rt_acr_timer_remove_locked:ii: rt_acr_runq_push_locked:ii: rt_acr_runq_dec_locked:ii: rt_acr_pop_ready:i:i rt_acr_wake_sleeping_peer:i: rt_acr_wake_sleeping_peer_io:i: rt_acr_sleep_bit:ii: rt_acr_signal_sleeping_peer:i: rt_acr_peer_runnext_locked:i:i rt_acr_rn_tag:i:i rt_acr_try_steal:ii:i rt_acr_no_thp_main:: rt_acr_ensure_max_mbox::i rt_acr_ensure_main::i rt_acr_current_actor::i rt_acr_claim_worker_wake_ex:i:i rt_acr_claim_worker_wake:i:i rt_acr_reactor_shard_has_waiters:i:i rt_acr_reactor_kick_worker:i: rt_acr_signal_worker:ii: rt_acr_wake_local_io:iiiii:i rt_acr_wake_batch_on_worker:iii:i rt_acr_pool_pop:ii:iiii rt_acr_init_tc:iiii:i rt_acr_deliver_msg:iii:i rt_acr_finish_handoff:: rt_acr_try_recv_handoff:i:i rt_acr_decode_local_down:i:v rt_acr_deliver_local_down:iiii: rt_acr_deliver_down_to:iii: rt_acr_reap_actor:iii: rt_acr_slot_oom:ii: rt_acr_worker_entry:i: rt_acr_sim_release:: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_probe_fsgsbase::i rt_acr_probe_pagesz::i rt_acr_auxv_pagesz::i rt_acr_ensure_sched:: rt_acr_reclaim_heap_keep_rb:i: rt_acr_actor_catch:v: rt_acr_apply_list_entry::v rt_acr_actor_entry:: rt_acr_actor_finish:i: rt_acr_poll_slow:: rt_acr_park_gc_move:iiiiiiii:i rt_acr_park_evac:: rt_acr_park_restore:: rt_acr_clock_now:i:i rt_acr_dl_after:ii:i rt_acr_park_timer_locked:iii:i rt_acr_park_key:i:i rt_acr_arm_pending_locked:iiii:ii rt_acr_recv_mbox_impl:i:vi rt_acr_self::v rt_acr_make_ref::v rt_acr_spawn:vv:v rt_acr_spawn_impl:vvi:v rt_acr_send:vv:v rt_acr_mv_detach:v:i rt_acr_mv_drop:i: rt_acr_mv_pin_ok:i:i rt_acr_mv_old_bump:i:i rt_acr_mv_adopt:i:v rt_acr_send_move:vv:v rt_acr_recv_vec_kind:vi:v rt_acr_recv_i64_vec:v:v rt_acr_recv_f64_vec:v:v rt_acr_recv_slow::v rt_acr_recv_pbatch::v rt_acr_recv::v rt_acr_recv_timeout:v:v rt_acr_ok_cons:v:v rt_acr_recv_deadline:v:v rt_acr_recv_mbox_raw:v:v rt_acr_monitor:v:v"))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================

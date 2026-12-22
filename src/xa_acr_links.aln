@@ -10,7 +10,9 @@
 (def xa-acr-links-data-forms ()
   '((data "acr_d_sym_exit" "string" "exit")
     (data "acr_d_sym_kill" "string" "kill") (data "acr_d_msg_noproc" "string" "link: target process does not exist\n")
-    (data "acr_d_msg_killed" "string" "actor exited by signal\n")))
+    (data "acr_d_msg_killed" "string" "actor exited by signal\n")
+    (data "acr_d_env_test_hooks" "raw" "ALIEN_ACR_TEST_HOOKS=")
+    (data "acr_d_msg_test_hooks" "string" "lid_seed/test_mon_fail: test hooks require ALIEN_ACR_TEST_HOOKS=1\n")))
 
 ;; Collect the locked link-list operations that manage peer pins and in-flight nodes.
 (def- xa-acr-links-link-nodes ()
@@ -64,9 +66,9 @@ kind 3)(progn(store i32 p 22(trunc i32 6))($x4 p 26 110)($x4 p 27 111)($x4 p 28 
 "(routine\"rt_acr_link\"((target_pid_val val))->(val)(call-void\"rt_w1s_chk_cap\"32)($x9(wp(val->i64
 target_pid_val))(if(or(!=(and wp 7)5)(!=(and($x6(- wp 5)0)248)72))(progn(call-void\"rt_fatal_str\"(data
 \"acr_d_msg_not_pid\"))(ret(nil))))(call-void\"rt_w2p_enter_multicore\")($x8(self_act(call
-\"rt_acr_current_actor\")raw_pid($x6(-(val->i64 target_pid_val)5)8)dst_node(shr raw_pid 32)dst_local(and
-raw_pid 4294967295)my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))(if(or(== dst_node my_node)(==
-dst_node 0))($x9(target(call\"rt_acr_tbl_lookup\"dst_local))($x11(== target self_act)(call-void
+\"rt_acr_current_actor\")raw_pid($x6(-(val->i64 target_pid_val)5)8)dst_local(call\"rt_acr_pid_lid\"
+raw_pid))(if(>= dst_local 0)
+($x9(target(call\"rt_acr_tbl_lookup\"dst_local))($x11(== target self_act)(call-void
 \"rt_acr_desc_release\"target)(ret(true)))($x12 target($x9(n1(call\"rt_w2p_mon_alloc\")n2(call
 \"rt_w2p_mon_alloc\"))($x11(or(== n1 0)(== n2 0))($x12 n1(call-void\"rt_w2p_mon_free\"n1))($x12 n2(
 call-void\"rt_w2p_mon_free\"n2))(call-void\"rt_acr_desc_release\"target)(call-void\"rt_gc_oom\")(ret(nil))
@@ -83,8 +85,7 @@ $x12 linked(ret(true))))))))($x12(load-acq i64(i64->ptr self_act)184)(progn(call
 \"rt_w1s_chk_cap\"32)($x9(wp(val->i64 target_pid_val))(if(or(!=(and wp 7)5)(!=(and($x6(- wp 5)0)248)72))(
 progn(call-void\"rt_fatal_str\"(data\"acr_d_msg_not_pid\"))(ret(nil))))(call-void
 \"rt_w2p_enter_multicore\")($x8(self_act(call\"rt_acr_current_actor\")raw_pid($x6(-(val->i64
-target_pid_val)5)8)dst_node(shr raw_pid 32)dst_local(and raw_pid 4294967295)my_node(load-acq i64(i64->ptr(
-sym-addr\"rt_node_id\"))0))(if(or(== dst_node my_node)(== dst_node 0))($x9(target(call
+target_pid_val)5)8)dst_local(call\"rt_acr_pid_lid\"raw_pid))(if(>= dst_local 0)($x9(target(call
 \"rt_acr_tbl_lookup\"dst_local))(if(and(!= target 0)(!= target self_act))($x8(lo(if(u< self_act target)
 self_act target)hi(if(u< self_act target)target self_act)lo_lk(+ lo 64)hi_lk(+ hi 64))(call-void
 \"rt_spin_lock\"lo_lk)(call-void\"rt_spin_lock\"hi_lk)($x9(_r1(call\"rt_acr_otp_link_remove_locked\"
@@ -95,14 +96,265 @@ target self_act)($x9(mlk(+ self_act 64)st 0)(while(== 1 1)(call-void\"rt_spin_lo
 break))(sys-void sched_yield))))))(ret(true)))))(routine\"rt_acr_pid_alive\"((target_pid_val val))->(val)(
 call-void\"rt_w1s_chk_cap\"32)($x9(wp(val->i64 target_pid_val))(if(or(!=(and wp 7)5)(!=(and($x6(- wp 5)0)
 248)72))(progn(call-void\"rt_fatal_str\"(data\"acr_d_msg_not_pid\"))(ret(nil))))($x8(raw_pid($x6(- wp 5)8)
-dst_node(shr raw_pid 32)dst_local(and raw_pid 4294967295)my_node(load-acq i64(i64->ptr(sym-addr
-\"rt_node_id\"))0))($x14(and(!= dst_node my_node)(!= dst_node 0))(true))($x9(lf(call
+dst_node(shr raw_pid 32)my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)dst_local(if(or(== dst_node 0
+)(== dst_node my_node))(and raw_pid 4294967295)(call\"rt_acr_pid_lid\"raw_pid)))($x14(< dst_local 0)(call
+\"rt_acr_pid_alive_remote\"raw_pid))($x9(lf(call
 \"rt_acr_tbl_alive_lf\"dst_local))($x14(>= lf 0)($x12 lf(true)(nil))))($x9(target(call
 \"rt_acr_tbl_lookup\"dst_local))($x13 target(ret(nil)))($x9(live(load-acq i64(i64->ptr target)88))(
 call-void\"rt_acr_desc_release\"target)(ret(if(!= live 0)(true)(nil))))))))(routine\"rt_acr_trap_exit\"((
 flag_val val))->(val)($x8(self_act(call\"rt_acr_current_actor\")new_f(if(==(val->i64 flag_val)7)0 1)mlk(+
 self_act 64)prev 0)(call-void\"rt_spin_lock\"mlk)(set! prev($x6 self_act 184))($x48 self_act 184 new_f)(
 call-void\"rt_spin_unlock\"mlk)(ret(if(!= prev 0)(true)(nil)))))"))
+
+;; Emit atomic spawn-link: the child is linked to its parent before it is published or runnable.
+(def- xa-acr-links-spawn-link ()
+  '(
+    ;; (spawn-link thunk) -> pid. Spawns a green actor running thunk with a bidirectional link to the caller
+    ;; already installed, so neither side can die in a spawn-to-link window (the child cannot run first and a
+    ;; parent crash after spawn always reaches the child through the link).
+    (routine "rt_acr_spawn_link" ((fn val)) -> (val)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_acr_spawn_impl" fn (nil) 0))
+      (call-void "rt_w1s_chk_cap" 32)
+      (call-void "rt_w2p_enter_multicore")
+      (let ((self_act i64 (call "rt_acr_current_actor")))
+        (tailcall "rt_acr_spawn_impl" fn (nil) self_act)))
+    ;; Link unpublished child to parent with the preallocated nodes n1 (parent side) and n2 (child side), taking
+    ;; both mailbox locks in address order exactly like rt_acr_link; each node pins its peer's descriptor.
+    (routine "rt_acr_spawn_link_install" ((parent i64) (child i64) (n1 i64) (n2 i64)) -> ()
+      (attrs noguard)
+      (let* ((lo i64 (if (u< parent child) parent child))
+             (hi i64 (if (u< parent child) child parent)))
+        (call-void "rt_spin_lock" (+ lo 64)) (call-void "rt_spin_lock" (+ hi 64))
+        (xadd i64 (i64->ptr parent) 208 1) (xadd i64 (i64->ptr child) 208 1)
+        (store i64 (i64->ptr n1) 0 child) (store i64 (i64->ptr n1) 8 (load i64 (i64->ptr parent) 176))
+        (store i64 (i64->ptr parent) 176 n1)
+        (store i64 (i64->ptr n2) 0 parent) (store i64 (i64->ptr n2) 8 (load i64 (i64->ptr child) 176))
+        (store i64 (i64->ptr child) 176 n2)
+        (call-void "rt_spin_unlock" (+ hi 64)) (call-void "rt_spin_unlock" (+ lo 64))))
+    ;; Undo rt_acr_spawn_link_install for a child that could not be published: under both mailbox locks (address
+    ;; order) remove the parent's node for child and the child's node for parent, freeing both and dropping both pins.
+    (routine "rt_acr_spawn_link_undo" ((parent i64) (child i64)) -> ()
+      (attrs noguard)
+      (let* ((lo i64 (if (u< parent child) parent child))
+             (hi i64 (if (u< parent child) child parent)))
+        (call-void "rt_spin_lock" (+ lo 64)) (call-void "rt_spin_lock" (+ hi 64))
+        (call "rt_acr_otp_link_remove_locked" parent child)
+        (call "rt_acr_otp_link_remove_locked" child parent)
+        (call-void "rt_spin_unlock" (+ hi 64)) (call-void "rt_spin_unlock" (+ lo 64))))))
+
+;; Emit bounded local-monitor registration on a watched actor. A registration names its watcher by the watcher's
+;; descriptor, pinned (act+208) for as long as the registration exists, so a registration never aliases a later actor
+;; that reuses the watcher's local id after the id counter wraps; a watcher is live exactly while its descriptor's
+;; act+88 is nonzero. The inline slot (act+240) holds one pinned watcher and is reused in O(1) once that watcher has
+;; exited. Spilled registrations live on act+96: a 16-byte header node (word 0 = log2 threshold k in bits 0..5 and the
+;; list length in bits 6..63, word 8 = first entry) followed by 16-byte entries (word 0 = pinned watcher descriptor,
+;; word 8 = next). A push is O(1); when the length reaches 2^k the list is swept of exited watchers and k becomes the
+;; smallest value with 2^k >= max(64, 2 x live), so the list stays below 2 x max(64, 2 x live at the last sweep) at
+;; amortized O(1) per monitor call. Swept entries are returned as a chain and their pins are dropped after the lock.
+(def- xa-acr-links-local-monitor-gc ()
+  '(
+    ;; Pop a 16-byte monitor node from the shared free list or allocate one, returning 0 on exhaustion (never raises).
+    (routine "rt_acr_mon_node_try" () -> (i64)
+      (attrs noguard)
+      (let ((fc i64 (load-acq i64 (i64->ptr (sym-addr "acr_test_mon_fail")) 0)))
+        (while (> fc 0)
+          (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr (sym-addr "acr_test_mon_fail")) 0 fc (- fc 1))
+            (if ok (progn (if (== fc 1) (ret 0)) (break)))
+            (set! fc old))))
+      (let ((lk i64 (sym-addr "rt_mon_fl_lock")) (fl i64 (sym-addr "rt_mon_freelist")))
+        (call-void "rt_spin_lock" lk)
+        (let ((n i64 (load i64 (i64->ptr fl) 0)))
+          (if (!= n 0)
+            (progn (store i64 (i64->ptr fl) 0 (load i64 (i64->ptr n) 8)) (call-void "rt_spin_unlock" lk) (ret n))))
+        (call-void "rt_spin_unlock" lk)
+        (ret (call "rt_perm_alloc_try" 16))))
+    ;; Take target's inline monitor slot for watcher descriptor wd when it is empty or held by an exited watcher,
+    ;; pinning wd. Returns (1, displaced exited watcher or 0) when taken, (0, 0) when the caller must spill. Caller
+    ;; holds target's mailbox lock and target is live; it drops the displaced watcher's pin after unlocking.
+    (routine "rt_acr_mon_imon_locked" ((target i64) (wd i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((cur i64 (load i64 (i64->ptr target) 240)))
+        (if (or (== cur 0) (and (!= cur wd) (== (load-acq i64 (i64->ptr cur) 88) 0)))
+          (progn (xadd i64 (i64->ptr wd) 208 1) (store i64 (i64->ptr target) 240 wd) (ret 1 cur)))
+        (ret 0 0)))
+    ;; Unlink every spilled entry whose watcher has exited and restamp the header with the live length and the
+    ;; smallest threshold 2^k >= max(64, 2 x live) (k <= 40; the 58-bit length never saturates). Returns the chain of
+    ;; unlinked entries (linked through word 8) for rt_acr_mons_drop. Caller holds target's mailbox lock.
+    (routine "rt_acr_mons_sweep_locked" ((target i64)) -> (i64)
+      (attrs noguard)
+      (let ((hd i64 (load i64 (i64->ptr target) 96)) (dead i64 0) (live i64 0) (k i64 6))
+        (if (== hd 0) (ret 0))
+        (let ((prev i64 hd) (cur i64 (load i64 (i64->ptr hd) 8)))
+          (while (!= cur 0)
+            (let ((nxt i64 (load i64 (i64->ptr cur) 8)))
+              (if (== (load-acq i64 (i64->ptr (load i64 (i64->ptr cur) 0)) 88) 0)
+                (progn (store i64 (i64->ptr prev) 8 nxt) (store i64 (i64->ptr cur) 8 dead) (set! dead cur))
+                (progn (set! live (+ live 1)) (set! prev cur)))
+              (set! cur nxt))))
+        (while (and (< (shl 1 k) (shl live 1)) (< k 40)) (set! k (+ k 1)))
+        (store i64 (i64->ptr hd) 0 (or k (shl live 6)))
+        (ret dead)))
+    ;; Push entry mn for watcher descriptor wd (pinned here) in O(1). When target has no header yet, hd becomes it.
+    ;; Returns (chain of swept entries or 0, 1 when hd was consumed). Caller holds target's lock; target is live.
+    (routine "rt_acr_mons_push_locked" ((target i64) (mn i64) (wd i64) (hd i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((h i64 (load i64 (i64->ptr target) 96)) (used i64 0))
+        (if (== h 0)
+          (progn (store i64 (i64->ptr hd) 0 6) (store i64 (i64->ptr hd) 8 0) (store i64 (i64->ptr target) 96 hd)
+                 (set! h hd) (set! used 1)))
+        (let* ((meta i64 (load i64 (i64->ptr h) 0)) (k i64 (and meta 63)) (n i64 (+ (shr meta 6) 1)))
+          (xadd i64 (i64->ptr wd) 208 1)
+          (store i64 (i64->ptr mn) 0 wd) (store i64 (i64->ptr mn) 8 (load i64 (i64->ptr h) 8))
+          (store i64 (i64->ptr h) 8 mn)
+          (store i64 (i64->ptr h) 0 (or k (shl n 6)))
+          (if (>= n (shl 1 k)) (ret (call "rt_acr_mons_sweep_locked" target) used))
+          (ret 0 used))))
+    ;; Drop the watcher pins of an entry chain linked through word 8 and free its nodes. Called without locks held.
+    (routine "rt_acr_mons_drop" ((chain i64)) -> ()
+      (attrs noguard)
+      (let ((cur i64 chain))
+        (while (!= cur 0)
+          (let ((nxt i64 (load i64 (i64->ptr cur) 8)))
+            (call-void "rt_acr_desc_release" (load i64 (i64->ptr cur) 0))
+            (call-void "rt_w2p_mon_free" cur)
+            (set! cur nxt)))))
+    ;; Register watcher descriptor wd as a local monitor of target (a looked-up, pinned descriptor). Returns 1 when
+    ;; registered, 0 when target is not alive (the caller reports noproc), -1 when no monitor node could be allocated.
+    (routine "rt_acr_mon_local" ((target i64) (wd i64)) -> (i64)
+      (attrs noguard)
+      (let ((mlk i64 (+ target 64)) (mn i64 0) (hd i64 0))
+        (call-void "rt_spin_lock" mlk)
+        (if (== (load-acq i64 (i64->ptr target) 88) 0) (progn (call-void "rt_spin_unlock" mlk) (ret 0)))
+        (let-mv ((taken i64) (old i64)) (call "rt_acr_mon_imon_locked" target wd)
+          (if (!= taken 0)
+            (progn (call-void "rt_spin_unlock" mlk) (if (!= old 0) (call-void "rt_acr_desc_release" old)) (ret 1))))
+        (call-void "rt_spin_unlock" mlk)
+        (while (== 1 1)
+          (if (== mn 0) (set! mn (call "rt_acr_mon_node_try")))
+          (if (and (!= mn 0) (== hd 0) (== (load-acq i64 (i64->ptr target) 96) 0)) (set! hd (call "rt_acr_mon_node_try")))
+          (if (or (== mn 0) (and (== hd 0) (== (load-acq i64 (i64->ptr target) 96) 0)))
+            (progn (call-void "rt_w2p_mon_free" mn) (call-void "rt_w2p_mon_free" hd) (ret -1)))
+          (call-void "rt_spin_lock" mlk)
+          (if (== (load-acq i64 (i64->ptr target) 88) 0)
+            (progn (call-void "rt_spin_unlock" mlk) (call-void "rt_w2p_mon_free" mn) (call-void "rt_w2p_mon_free" hd)
+                   (ret 0)))
+          (if (or (!= hd 0) (!= (load i64 (i64->ptr target) 96) 0))
+            (let-mv ((dead i64) (used i64)) (call "rt_acr_mons_push_locked" target mn wd hd)
+              (call-void "rt_spin_unlock" mlk)
+              (if (== used 0) (call-void "rt_w2p_mon_free" hd))
+              (call-void "rt_acr_mons_drop" dead)
+              (ret 1)))
+          (call-void "rt_spin_unlock" mlk))
+        (ret -1)))
+    ;; Reaper side: deliver DOWN for target raw_pid to the inline watcher imon and every spilled entry of header mons
+    ;; whose watcher is still live (exact descriptor identity, so a reused local id never receives it), then drop
+    ;; every pin and free every node. Called by the reaper after it detached both from the exited actor.
+    (routine "rt_acr_mons_reap" ((imon i64) (mons i64) (raw_pid i64) (is_err i64)) -> ()
+      (attrs noguard)
+      (if (!= imon 0)
+        (progn
+          (if (!= (load-acq i64 (i64->ptr imon) 88) 0) (call-void "rt_acr_deliver_down_to" imon raw_pid is_err))
+          (call-void "rt_acr_desc_release" imon)))
+      (if (!= mons 0)
+        (let ((cur i64 (load i64 (i64->ptr mons) 8)))
+          (call-void "rt_w2p_mon_free" mons)
+          (while (!= cur 0)
+            (let ((nxt i64 (load i64 (i64->ptr cur) 8)) (wd i64 (load i64 (i64->ptr cur) 0)))
+              (if (!= (load-acq i64 (i64->ptr wd) 88) 0) (call-void "rt_acr_deliver_down_to" wd raw_pid is_err))
+              (call-void "rt_acr_desc_release" wd)
+              (call-void "rt_w2p_mon_free" cur)
+              (set! cur nxt))))))
+    ;; Lock-free hint for the node reader: 1 when act's queued ordinary messages already reach ALIEN_ACR_MAX_MBOX.
+    ;; A stale 0 is harmless (rt_acr_deliver_msg still enforces the cap exactly); a stale 1 drops one frame at cap.
+    (routine "rt_acr_mbox_full_p" ((act i64)) -> (i64)
+      (attrs noguard)
+      (let ((mx i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_mbox")) 0)))
+        (if (<= mx 0) (ret 0))
+        (ret (if (>= (call "rt_acr_mbox_queued" act) mx) 1 0))))
+    ;; Lock-free count of act's queued ordinary messages, the same quantity ALIEN_ACR_MAX_MBOX bounds: the mailbox
+    ;; count (act+168 low 32 bits) plus unread batch words (act+224) while no argument message is pending.
+    (routine "rt_acr_mbox_queued" ((act i64)) -> (i64)
+      (attrs noguard)
+      (ret (+ (and (load-acq i64 (i64->ptr act) 168) 4294967295)
+              (if (== (load-acq i64 (i64->ptr act) 112) 0) (load-acq i64 (i64->ptr act) 224) 0))))
+    ;; Diagnostics hook (mon_count): number of local monitor registrations (inline slot plus the spilled list length
+    ;; kept in its header, read in O(1)) held by the live local actor p, or -1 when p is remote or not alive. Only
+    ;; binaries that call the hook link it.
+    (routine "rt_acr_mon_count" ((p val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (let ((wp i64 (val->i64 p)))
+        (if (or (!= (and wp 7) 5) (!= (and (load i64 (i64->ptr (- wp 5)) 0) 248) 72))
+          (progn (call-void "rt_fatal_str" (data "acr_d_msg_not_pid")) (ret (nil))))
+        (let* ((raw i64 (load i64 (i64->ptr (- wp 5)) 8))
+               (lid i64 (call "rt_acr_pid_lid" raw))
+               (target i64 (if (> lid 0) (call "rt_acr_tbl_lookup" lid) 0))
+               (n i64 -1))
+          (if (!= target 0)
+            (progn
+              (call-void "rt_spin_lock" (+ target 64))
+              (if (!= (load-acq i64 (i64->ptr target) 88) 0)
+                (let ((hd i64 (load i64 (i64->ptr target) 96)))
+                  (set! n (+ (if (!= (load i64 (i64->ptr target) 240) 0) 1 0)
+                             (if (!= hd 0) (shr (load i64 (i64->ptr hd) 0) 6) 0)))))
+              (call-void "rt_spin_unlock" (+ target 64))
+              (call-void "rt_acr_desc_release" target)))
+          (ret (fix-word (shl n 3))))))))
+
+;; Emit pid routing by node incarnation and the remote pid-alive / exit-signal contract (Issue #7 Wave 2). After
+;; node-listen a pid's 32-bit node field is (creation << 16) | node id; creation 0 (make-pid, pre-listen peers) matches
+;; any incarnation. Remote pid-alive reports node-incarnation reachability (an authenticated connection to the pid's
+;; node and, for a pid that carries a creation, a HELLO on that connection naming the same creation; until the HELLO
+;; arrives it is nil), never per-actor liveness; use monitor for that. Remote exit-signal is forwarded over the node
+;; connection (ACR_CTRL_EXIT) and fails closed without one.
+(def- xa-acr-links-remote-ops ()
+  '(
+    ;; Local id of raw pid on this node: the id for a pid of this incarnation (or creation 0, or node 0), 0 for a pid
+    ;; of an earlier incarnation of this node id (always dead, never aliased to a live actor), -1 for a remote pid.
+    (routine "rt_acr_pid_lid" ((raw i64)) -> (i64)
+      (attrs noguard)
+      (let* ((nf i64 (shr raw 32))
+             (lid i64 (and raw 4294967295))
+             (my i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
+        (if (or (== nf 0) (== nf my)) (ret lid))
+        (if (and (!= my 0) (== (and nf 65535) (and my 65535))) (ret (if (== (shr nf 16) 0) lid 0)))
+        (ret -1)))
+    ;; Remote pid-alive: t iff this node holds an authenticated connection to raw's node id and that node's HELLO
+    ;; creation (when received) matches raw's creation; nil when unreachable or stale.
+    (routine "rt_acr_pid_alive_remote" ((raw i64)) -> (val)
+      (impl
+        (acr-no-node (ret (nil)))
+        (portable
+          (let* ((nf i64 (shr raw 32))
+                 (ni i64 (and nf 65535))
+                 (peer i64 (if (or (== ni 0) (== ni 65535)) 0 (call "rt_w2p_peer_lookup" ni))))
+            (if (or (== peer 0) (< (load-acq i64 (i64->ptr peer) 8) 0)) (ret (nil)))
+            ;; Fail closed: nil after an invalid HELLO, and for a pid carrying a creation t only once this
+            ;; connection generation's HELLO named the same one.
+            (let ((pc i64 (call "rt_acr_peer_hello" peer)))
+              (if (== pc -1) (ret (nil)))
+              (if (and (!= (shr nf 16) 0) (or (<= pc 0) (!= (shr nf 16) (shr pc 16)))) (ret (nil))))
+            (ret (true))))))
+    ;; HELLO state of peer's current connection generation from peer+40 = (generation << 34) | (state << 32) | code
+    ;; (30-bit generation): the listener's node field (> 0) for a valid HELLO (state 1), -1 for an invalid one
+    ;; (state 3), -2 for a legacy peer that sent none (state 2), 0 when unknown or tagged with another generation.
+    (routine "rt_acr_peer_hello" ((peer i64)) -> (i64)
+      (attrs noguard)
+      (let* ((g i64 (and (load-acq i64 (i64->ptr peer) 32) 1073741823))
+             (v i64 (load-acq i64 (i64->ptr peer) 40))
+             (st i64 (and (shr v 32) 3)))
+        (if (!= (shr v 34) g) (ret 0))
+        (if (== st 1) (ret (and v 4294967295)))
+        (if (== st 3) (ret -1))
+        (if (== st 2) (ret -2))
+        (ret 0)))
+    ;; Remote exit-signal: forwarded by rt_acr_node_send_exit as one ACR_CTRL_EXIT frame (kind 1 kill, 2 normal,
+    ;; 3 other); raises without a node connection or when the write fails, and treats a known-stale pid as dead (t).
+    (routine "rt_acr_exit_signal_remote" ((pid val) (reason val) (is_kill i64) (is_norm i64)) -> (val)
+      (impl
+        (acr-no-node (call-void "rt_fatal_str" (data "acr_d_node_msg_no_peer")) (ret (nil)))
+        (portable
+          (tailcall "rt_acr_node_send_exit" pid reason is_kill is_norm
+            (call "rt_b_string_to_symbol" (data "acr_d_sym_exit"))))))))
 
 ;; Collect the explicit exit-signal entry point and the reaper propagation hook.
 (def- xa-acr-links-exit-propagation ()
@@ -113,9 +365,9 @@ call-void\"rt_spin_unlock\"mlk)(ret(if(!= prev 0)(true)(nil)))))"))
 pid_keep val target_pid_val)(reason_keep val reason_val)(kill_sym val(call\"rt_b_string_to_symbol\"(data
 \"acr_d_sym_kill\")))(norm_sym val(call\"rt_b_string_to_symbol\"(data\"acr_d_sym_normal\")))($x2 is_kill(
 if(==(val->i64 reason_keep)(val->i64 kill_sym))1 0)is_norm(if(==(val->i64 reason_keep)(val->i64 norm_sym))
-1 0)raw_pid($x6(-(val->i64 pid_keep)5)8)dst_node(shr raw_pid 32)dst_local(and raw_pid 4294967295)my_node(
-load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)))($x9(self_act(call\"rt_acr_current_actor\"))($x14(and(!=
-dst_node my_node)(!= dst_node 0))(true))($x9(target(call\"rt_acr_tbl_lookup\"dst_local))($x13 target(ret(
+1 0)raw_pid($x6(-(val->i64 pid_keep)5)8)dst_local(call\"rt_acr_pid_lid\"raw_pid)))($x9(self_act(call
+\"rt_acr_current_actor\"))($x14(< dst_local 0)(call\"rt_acr_exit_signal_remote\"pid_keep reason_keep is_kill
+is_norm))($x9(target(call\"rt_acr_tbl_lookup\"dst_local))($x13 target(ret(
 true)))($x12 is_kill(progn($x11(and(== target self_act)(>=(load-acq i64(i64->ptr target)8)0))(call-void
 \"rt_acr_desc_release\"target)(call-void\"rt_fatal_str\"(data\"acr_d_msg_killed\"))(ret(true)))(call-void
 \"rt_acr_otp_force_exit\"target)(call-void\"rt_acr_desc_release\"target)(ret(true))))($x9(trap(load-acq
@@ -164,8 +416,8 @@ fl 0))(if(!= n 0)($x45 fl 0($x6 n 0)))(call-void\"rt_spin_unlock\"lk)($x15(== n 
 )($x9(lk(sym-addr\"acr_rmon_fl_lock\")fl(sym-addr\"acr_rmon_fl_head\"))(call-void\"rt_spin_lock\"lk)($x45
 n 0($x6 fl 0))($x45 fl 0 n)(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_rmon_add\"(($x7 ref
 watcher_node watcher_lid remote_pid target_node conn_gen))i64($x9(n(call\"rt_acr_rmon_alloc\"))($x14(== n
-0)0)($x9(lk(sym-addr\"acr_rmon_lock\")hd(sym-addr\"acr_rmon_head\"))($x3(i64->ptr n)8 ref 16 watcher_lid
-24 remote_pid 32 target_node 40 conn_gen 48 watcher_node 56 0)(call-void\"rt_spin_lock\"lk)($x45 n 0($x6
+0)0)($x9(lk(sym-addr\"acr_rmon_lock\")hd(sym-addr\"acr_rmon_head\")wd(call\"rt_acr_tbl_lookup\"watcher_lid))($x3(
+i64->ptr n)8 ref 16 watcher_lid 24 remote_pid 32 target_node 40 conn_gen 48 watcher_node 56 wd)(call-void\"rt_spin_lock\"lk)($x45 n 0($x6
 hd 0))($x48 hd 0 n)(call-void\"rt_spin_unlock\"lk)(ret 1))))(routine\"rt_acr_rmon_take_node\"(($x7 ref
 req_owner))i64($x9(lk(sym-addr\"acr_rmon_lock\")hd(sym-addr\"acr_rmon_head\")node 0)(call-void
 \"rt_spin_lock\"lk)($x9(cur($x6 hd 0)prev 0)(while(!= cur 0)(let((nxt i64($x6 cur 0)))($x11(and(==($x6 cur
@@ -188,14 +440,14 @@ set! plen 43))(if(== reason_code 2)(progn(store i32 p 33(trunc i32 6))($x4 p 37 
 44 101)($x4 p 45 99)($x4 p 46 116)($x4 p 47 105)($x4 p 48 111)($x4 p 49 110)($x4 p 50 0)(set! plen 51)))))
 ($x45 enc 16 plen)(if(<=(call\"rt_acr_deliver_msg\"dst_act enc 4)0)(call-void\"rt_w2p_msg_free\"enc)))))(
 routine\"rt_acr_rmon_handle_down\"(($x7 peer_node conn_gen ref remote_pid reason_code))->()(attrs noguard)
-(if(or(< reason_code 0)(> reason_code 3)(!=(shr remote_pid 32)peer_node))(ret))($x9(lk(sym-addr
+(if(or(< reason_code 0)(> reason_code 3)(!=(and(shr remote_pid 32)65535)peer_node))(ret))($x9(lk(sym-addr
 \"acr_rmon_lock\")hd(sym-addr\"acr_rmon_head\")wl 0 node 0)(call-void\"rt_spin_lock\"lk)($x9(cur($x6 hd 0)
 prev 0)(while(!= cur 0)(let((nxt i64($x6 cur 0))(cp ptr(i64->ptr cur)))($x11(and(==(load i64 cp 8)ref)(==(
 load i64 cp 24)remote_pid)(==(load i64 cp 32)peer_node)(==(load i64 cp 40)conn_gen))(if(== prev 0)($x48 hd
 0 nxt)($x45 prev 0 nxt))($x10 wl(load i64 cp 16)node cur)(break))($x10 prev cur cur nxt))))(call-void
-\"rt_spin_unlock\"lk)($x12 node(progn(call-void\"rt_acr_rmon_free\"node)($x9(wact(call
-\"rt_acr_tbl_lookup\"wl))($x11(!= wact 0)(call-void\"rt_acr_deliver_rmon_down\"wact ref remote_pid
-reason_code)(call-void\"rt_acr_desc_release\"wact)))))))"))
+\"rt_spin_unlock\"lk)($x12 node($x9(wd($x6 node 56))(call-void\"rt_acr_rmon_free\"node)($x12 wd(progn(if(!=(load-acq i64(
+i64->ptr wd)88)0)(call-void\"rt_acr_deliver_rmon_down\"wd ref remote_pid reason_code))(call-void
+\"rt_acr_desc_release\"wd)))))))"))
 
 ;; Collect generation-scoped remote-monitor cleanup and incoming watcher allocation.
 (def- xa-acr-links-remote-monitor-cleanup ()
@@ -205,16 +457,16 @@ i64->ptr(sym-addr\"acr_rmon_head\"))0)(ret))($x9(lk(sym-addr\"acr_rmon_lock\")hd
 )detached 0)(call-void\"rt_spin_lock\"lk)($x9(cur($x6 hd 0)prev 0)(while(!= cur 0)(let((nxt i64($x6 cur 0)
 ))(if(and(==($x6 cur 32)peer_node)(==($x6 cur 40)conn_gen))(progn(if(== prev 0)($x48 hd 0 nxt)($x45 prev 0
 nxt))($x45 cur 0 detached)(set! detached cur))(set! prev cur))(set! cur nxt))))(call-void
-\"rt_spin_unlock\"lk)($x9(c detached)(while(!= c 0)($x9(nxt($x6 c 0)ref($x6 c 8)wl($x6 c 16)rp($x6 c 24))(
-call-void\"rt_acr_rmon_free\"c)($x9(wact(call\"rt_acr_tbl_lookup\"wl))($x11(!= wact 0)(call-void
-\"rt_acr_deliver_rmon_down\"wact ref rp 3)(call-void\"rt_acr_desc_release\"wact)))(set! c nxt))))))(
+\"rt_spin_unlock\"lk)($x9(c detached)(while(!= c 0)($x9(nxt($x6 c 0)ref($x6 c 8)wl($x6 c 16)rp($x6 c 24))($x9(
+wd($x6 c 56))(call-void\"rt_acr_rmon_free\"c)($x12 wd(progn(if(!=(load-acq i64(i64->ptr wd)88)0)(call-void
+\"rt_acr_deliver_rmon_down\"wd ref rp 3))(call-void\"rt_acr_desc_release\"wd))))(set! c nxt))))))(
 routine\"rt_acr_rmon_purge_watcher\"((watcher_lid i64))->()(attrs noguard)($x9(lk(sym-addr
 \"acr_rmon_lock\")hd(sym-addr\"acr_rmon_head\")detached 0)(call-void\"rt_spin_lock\"lk)($x9(cur($x6 hd 0)
 prev 0)(while(!= cur 0)(let((nxt i64($x6 cur 0)))(if(==($x6 cur 16)watcher_lid)(progn(if(== prev 0)($x48
 hd 0 nxt)($x45 prev 0 nxt))($x45 cur 0 detached)(set! detached cur))(set! prev cur))(set! cur nxt))))(
 call-void\"rt_spin_unlock\"lk)($x9(c detached)(while(!= c 0)(let*((cp ptr(i64->ptr c))($x2 nxt(load i64 cp
-0)ref(load i64 cp 8)rp(load i64 cp 24)tn(load i64 cp 32)cgen(load i64 cp 40)wn(load i64 cp 48)))(call-void
-\"rt_acr_rmon_free\"c)(call-void\"rt_acr_node_send_demon_async\"rp tn wn watcher_lid ref cgen)(set! c nxt)
+0)ref(load i64 cp 8)rp(load i64 cp 24)tn(load i64 cp 32)cgen(load i64 cp 40)wn(load i64 cp 48)wd(load i64
+cp 56)))(call-void\"rt_acr_rmon_free\"c)($x12 wd(call-void\"rt_acr_desc_release\"wd))(call-void\"rt_acr_node_send_demon_async\"rp tn wn watcher_lid ref cgen)(set! c nxt)
 )))))(routine\"rt_acr_rwatch_alloc\"()i64($x9(lk(sym-addr\"acr_rwatch_fl_lock\")fl(sym-addr
 \"acr_rwatch_fl_head\")n 0)(call-void\"rt_spin_lock\"lk)(set! n($x6 fl 0))(if(!= n 0)($x45 fl 0($x6 n 0)))
 (call-void\"rt_spin_unlock\"lk)($x15(== n 0)n(call\"rt_perm_alloc_try\"64))(ret n)))(routine
@@ -270,7 +522,8 @@ call-void\"rt_acr_rwatch_free\"c)(call-void\"rt_acr_node_send_down_async\"conn r
 ref_val))($x14(!=(and w 7)0)(true))($x9(ref(sar w 3))($x14(<= ref 0)(true))(call-void
 \"rt_w2p_enter_multicore\")($x8(self_act(call\"rt_acr_current_actor\")my_lid(and($x6 self_act 0)4294967295
 )node(call\"rt_acr_rmon_take_node\"ref my_lid))($x12 node(let*((np ptr(i64->ptr node))($x2 rpid(load i64
-np 24)tn(load i64 np 32)cgen(load i64 np 40)wn(load i64 np 48)))(call-void\"rt_acr_rmon_free\"node)(
+np 24)tn(load i64 np 32)cgen(load i64 np 40)wn(load i64 np 48)wd(load i64 np 56)))(call-void\"rt_acr_rmon_free\"
+node)($x12 wd(call-void\"rt_acr_desc_release\"wd))(
 call-void\"rt_acr_node_send_demon_async\"rpid tn wn my_lid ref cgen)))(ret(true))))))"))
 
 ;; Emit the per-word delta pack and relative-word recheck routines for template-delta parked images.
@@ -435,15 +688,148 @@ i64(i64->ptr hp)0 0))($x12(shr c2 48)($x9(rem2(call\"rt_acr_mlane_append_chain\"
 \"rt_acr_mlane_reverse\"(and c2 281474976710652))))($x11(!= rem2 0)(call-void\"rt_acr_mlane_free_list\"
 rem2)(ret -2))))))(ret 0))))))"))
 
+;; Emit wrap-safe local ID allocation. rt_next_local_id packs (wrap epoch << 32) | next id, so one 64-bit CAS both hands
+;; out an id and, at the ceiling 4,294,967,230, wraps the id back to 2 and increments the epoch. An id is reused only
+;; after a full cycle of about 4.29 billion allocations. Worker id magazines (TC+127552, 64 ids, never past the
+;; ceiling) are refilled by that same CAS and tagged with its epoch (bits 40.. of their end word), so a magazine from an
+;; earlier epoch is discarded. Once the epoch is nonzero, allocation skips ids held by live actors and publication
+;; (rt_acr_tbl_insert_new) refuses an id already present in the actor table under the bucket lock, so two in-flight
+;; spawns can never both publish one id. Epoch 0 keeps the pre-wrap fast path unchanged.
+(def- xa-acr-links-lid-alloc ()
+  '(
+    ;; Take the next local id with one CAS on the packed word, wrapping to 2 (epoch + 1) at the ceiling.
+    (routine "rt_acr_lid_next" () -> (i64)
+      (attrs noguard)
+      (let ((ap i64 (sym-addr "rt_next_local_id")) (tries i64 0))
+        (while (< tries 4294967296)
+          (let* ((cur i64 (load-acq i64 (i64->ptr ap) 0))
+                 (ep i64 (shr cur 32))
+                 (n i64 (and cur 4294967295))
+                 (wrap b1 (u>= n 4294967230))
+                 (base i64 (if (or (< n 2) wrap) 2 n))
+                 (nep i64 (if wrap (+ ep 1) ep)))
+            (let-mv ((_old i64) (ok b1)) (cas i64 (i64->ptr ap) 0 cur (or (shl nep 32) (+ base 1)))
+              (if ok
+                (progn
+                  (if (or (== nep 0) (== (call "rt_acr_tbl_alive_lf" base) 0)) (ret base))
+                  (set! tries (+ tries 1)))))))
+        (ret 0)))
+    ;; Batched id allocation for more than 256 live actors: pop this worker's magazine, refilling 64 ids per CAS.
+    (routine "rt_acr_alloc_lid" () -> (i64)
+      (attrs noguard)
+      (if (and (> (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 256)
+               (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
+        (let* ((mw i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0))
+               (slot i64 (if (!= mw 0) (+ (load i64 (i64->ptr mw) 48) 127552) 0)))
+          (if (!= slot 0)
+            (let* ((ap i64 (sym-addr "rt_next_local_id"))
+                   (ep i64 (shr (load-acq i64 (i64->ptr ap) 0) 32)))
+              (while (== 1 1)
+                (let* ((cur i64 (load i64 (i64->ptr slot) 0))
+                       (e i64 (load i64 (i64->ptr slot) 8)))
+                  (if (or (>= cur (and e 1099511627775)) (!= (shr e 40) ep)) (break))
+                  (store i64 (i64->ptr slot) 0 (+ cur 1))
+                  (if (or (== ep 0) (== (call "rt_acr_tbl_alive_lf" cur) 0)) (ret cur))))
+              (while (== 1 1)
+                (let* ((g i64 (load-acq i64 (i64->ptr ap) 0))
+                       (gep i64 (shr g 32))
+                       (n i64 (and g 4294967295))
+                       (base i64 (if (< n 2) 2 n)))
+                  (if (u> (+ base 64) 4294967230) (break))
+                  (let-mv ((_old i64) (ok b1)) (cas i64 (i64->ptr ap) 0 g (or (shl gep 32) (+ base 64)))
+                    (if ok
+                      (progn
+                        (store i64 (i64->ptr slot) 0 (+ base 1))
+                        (store i64 (i64->ptr slot) 8 (or (+ base 64) (shl gep 40)))
+                        (if (or (== gep 0) (== (call "rt_acr_tbl_alive_lf" base) 0)) (ret base))
+                        (tailcall "rt_acr_alloc_lid"))))))))))
+      (tailcall "rt_acr_lid_next"))
+    ;; Publish act in the actor table. Returns 1 when inserted and -1 when there is no table; once the id epoch is
+    ;; nonzero it returns 0 without
+    ;; inserting when another descriptor with the same local id is already present (checked under the bucket lock, so
+    ;; the check and the insert are one atomic step), and the spawner retries with a fresh id.
+    (routine "rt_acr_tbl_insert_new" ((act i64)) -> (i64)
+      (attrs noguard)
+      (let ((tbl i64 (call "rt_acr_tbl_ensure_try")))
+        (if (== tbl 0) (ret -1))
+        (let* ((lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
+               (bkt i64 (and lid 262143))
+               (lk i64 (+ (+ tbl 2097152) (shl (and bkt 255) 6)))
+               (hp i64 (+ tbl (shl bkt 3))))
+          (if (!= (xchg i64 (i64->ptr lk) 0 1) 0) (call-void "rt_spin_lock" lk))
+          (if (!= (shr (load-acq i64 (i64->ptr (sym-addr "rt_next_local_id")) 0) 32) 0)
+            (let ((cur i64 (load i64 (i64->ptr hp) 0)))
+              (while (!= cur 0)
+                (if (== (and (load i64 (i64->ptr cur) 0) 4294967295) lid)
+                  (progn (store-rel i64 (i64->ptr lk) 0 0) (ret 0)))
+                (set! cur (load i64 (i64->ptr cur) 160)))))
+          (store i64 (i64->ptr act) 160 (load i64 (i64->ptr hp) 0))
+          (store-rel i64 (i64->ptr hp) 0 act)
+          (store-rel i64 (i64->ptr lk) 0 0)
+          (ret 1))))
+    ;; Return the actor table, mapping it on first use without raising: 0 when the mapping fails (the spawner rolls
+    ;; back), unlike rt_acr_tbl_ensure, which raises out of memory.
+    (routine "rt_acr_tbl_ensure_try" () -> (i64)
+      (attrs noguard)
+      (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tbl_ptr")) 0)))
+        (if (!= tbl 0) (ret tbl))
+        (call-void "rt_spin_lock" (sym-addr "acr_tbl_lock"))
+        (set! tbl (load-acq i64 (i64->ptr (sym-addr "acr_tbl_ptr")) 0))
+        (if (== tbl 0)
+          (let ((m i64 (sys mmap 0 2113536 3 34 -1 0)))
+            (if (and (> m 0) (u<= m -4096)) (progn (store-rel i64 (i64->ptr (sym-addr "acr_tbl_ptr")) 0 m) (set! tbl m)))))
+        (call-void "rt_spin_unlock" (sym-addr "acr_tbl_lock"))
+        (ret tbl)))
+    ;; Publish a fully built, unpublished actor: insert it with rt_acr_tbl_insert_new and, on an id collision after a
+    ;; wrap, take a fresh id and patch it into the descriptor (act+0), its pid object pid_p (when nonzero) and an
+    ;; already initialized TC's thread-kind word (TC+8) before retrying. Returns the published local id, or 0 (nothing
+    ;; published, nothing raised) when there is no actor table or no free id is left, so the caller rolls back.
+    (routine "rt_acr_publish_actor" ((act i64) (pid_p i64)) -> (i64)
+      (attrs noguard)
+      (while (== 1 1)
+        (let ((ins i64 (call "rt_acr_tbl_insert_new" act)))
+          (if (> ins 0) (break))
+          (if (< ins 0) (ret 0)))
+        (let ((nl i64 (call "rt_acr_lid_next")) (hi i64 -4294967296))
+          (if (<= nl 0) (ret 0))
+          (store i64 (i64->ptr act) 0 nl)
+          (if (!= pid_p 0) (store i64 (i64->ptr pid_p) 8 (or (and (load i64 (i64->ptr pid_p) 8) hi) nl)))
+          (let ((tc i64 (load i64 (i64->ptr act) 32)))
+            (if (and (!= tc 0) (!= (load i64 (i64->ptr act) 24) 0))
+              (store i64 (i64->ptr tc) 8 (or (and (load i64 (i64->ptr tc) 8) hi) nl))))))
+      (ret (and (load i64 (i64->ptr act) 0) 4294967295)))
+    ;; Test hook (test_mon_fail): with ALIEN_ACR_TEST_HOOKS=1 only (fatal otherwise), make the n-th next link or
+    ;; monitor node allocation fail (n = 1 the very next one, n = 2 the one after it, 0 none), so regressions can
+    ;; drive the out-of-memory rollback of spawn-link and monitor. Returns the previous countdown value.
+    (routine "rt_acr_test_mon_fail" ((n val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (if (== (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_test_hooks")) 21 0 0 1) 0)
+        (progn (call-void "rt_fatal_str" (data "acr_d_msg_test_hooks")) (ret (nil))))
+      (let ((w i64 (val->i64 n)))
+        (if (!= (and w 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+        (ret (fix-word (shl (xchg i64 (i64->ptr (sym-addr "acr_test_mon_fail")) 0 (sar w 3)) 3)))))
+    ;; Test hook (lid_seed): with ALIEN_ACR_TEST_HOOKS=1 only (fatal otherwise), move the next local id to n
+    ;; (2..4294967229) and bump the epoch in the same CAS, so worker magazines are discarded and every later id is
+    ;; checked against live actors. Returns the previous next id. Only binaries that call the hook link it.
+    (routine "rt_acr_lid_seed" ((n val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (if (== (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_test_hooks")) 21 0 0 1) 0)
+        (progn (call-void "rt_fatal_str" (data "acr_d_msg_test_hooks")) (ret (nil))))
+      (let ((w i64 (val->i64 n)))
+        (if (!= (and w 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+        (let ((v i64 (sar w 3)) (ap ptr (i64->ptr (sym-addr "rt_next_local_id"))))
+          (if (or (< v 2) (> v 4294967229)) (progn (call-void "rt_prim_oob") (ret (nil))))
+          (let ((cur i64 (load-acq i64 ap 0)))
+            (while (== 1 1)
+              (let-mv ((old i64) (ok b1)) (cas i64 ap 0 cur (or (shl (+ (shr cur 32) 1) 32) v))
+                (if ok (ret (fix-word (shl (and cur 4294967295) 3))))
+                (set! cur old)))
+            (ret (nil))))))))
+
 ;; Emit batched worker local ID allocation and worker send-target cache helpers.
 (def- xa-acr-links-fast-helpers ()
   (xa-std-parse-lisp
-"(routine\"rt_acr_alloc_lid\"()i64(if(and(>($x6(sym-addr\"acr_live_actors\")0)256)(==(load-acq i64(
-i64->ptr(sym-addr\"acr_sim_seed\"))0)0))($x8(mw($x6(+(tc-load base)122896)0)slot(if(!= mw 0)(+($x6 mw 48)
-127552)0))($x12 slot($x9(cur($x6 slot 0)end($x6 slot 8))($x11(< cur end)($x45 slot 0(+ cur 1))(ret cur))(
-let((ap ptr(i64->ptr(sym-addr\"rt_next_local_id\"))))(while(== 1 1)($x8(g(load-acq i64 ap 0)base(if(< g 2)
-2 g))(if(u>= base 4294967230)(break))(let-mv((_old i64)(ok b1))(cas i64 ap 0 g(+ base 64))($x11 ok($x3(
-i64->ptr slot)0(+ base 1)8(+ base 64))(ret base))))))))))(tailcall\"rt_w2p_alloc_local_id\"))(routine
+"(routine
 \"rt_acr_wsc_set\"(($x7 w act lid))->()(attrs noguard)($x8(stc($x6 w 48)old($x6(+ stc 127536)0))($x11(==
 old act)(call-void\"rt_acr_desc_release\"act)(ret))($x45(+ stc 127536)0 act)($x45(+ stc 127544)0 lid)($x12
 old(call-void\"rt_acr_desc_release\"old))))(routine\"rt_acr_wsc_clear\"((stc i64))->()(attrs noguard)($x9(
@@ -658,7 +1044,7 @@ drop_m m)(set! p 0))))))(set! p 0)))(if(!= p 0)(progn($x45(sym-addr\"acr_stpl_pt
     '("acr_slab_growing" "acr_tcp_growing" "acr_slab_act" "acr_slab_trim_seen" "acr_slab_trim_ns"
       "acr_cap_act" "acr_cap_trim_seen" "acr_cap_trim_ns" "acr_nur_pool_lock" "acr_nur_pool_free" 3
       "acr_nur_pool_cnt" 3 "acr_nur_pool_cap" "acr_nur_pool_bytes" "acr_nur_bkt_act" 3
-      "acr_nur_bkt_seen" 3 "acr_nur_bkt_ns" 3)
+      "acr_nur_bkt_seen" 3 "acr_nur_bkt_ns" 3 "acr_node_ovf_drops" "acr_test_mon_fail")
     acc))
 
 ;; Return the static .data labels emitted by xa-acr-links-data-ir.
@@ -668,7 +1054,7 @@ drop_m m)(set! p 0))))))(set! p 0)))(if(!= p 0)(progn($x45(sym-addr\"acr_stpl_pt
     "acr_cap_act" "acr_cap_trim_seen" "acr_cap_trim_ns"
     "acr_nur_pool_lock" "acr_nur_pool_free" "acr_nur_pool_cnt"
     "acr_nur_pool_cap" "acr_nur_pool_bytes"
-    "acr_nur_bkt_act" "acr_nur_bkt_seen" "acr_nur_bkt_ns"))
+    "acr_nur_bkt_act" "acr_nur_bkt_seen" "acr_nur_bkt_ns" "acr_node_ovf_drops" "acr_test_mon_fail"))
 
 ;; Emit grown-nursery pool allocation and release (32K, 64K, 128K, 256K; lock-free worker mags at TC+130176).
 (def- xa-acr-links-nur-pool-core ()
@@ -1392,12 +1778,16 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
       (xa-append-fast (xa-acr-links-exit-delivery)
         (xa-append-fast (xa-acr-links-link-api)
           (xa-append-fast (xa-acr-links-exit-propagation)
+           (xa-append-fast (xa-acr-links-spawn-link)
+            (xa-append-fast (xa-acr-links-local-monitor-gc)
+             (xa-append-fast (xa-acr-links-remote-ops)
             (xa-append-fast (xa-acr-links-remote-monitor-nodes)
               (xa-append-fast (xa-acr-links-remote-monitor-delivery)
                 (xa-append-fast (xa-acr-links-remote-monitor-cleanup)
                   (xa-append-fast (xa-acr-links-remote-watcher-registry)
                     (xa-append-fast (xa-acr-links-remote-watch-exit)
                       (xa-append-fast (xa-acr-links-glane-routines)
+                        (xa-append-fast (xa-acr-links-lid-alloc)
                         (xa-append-fast (xa-acr-links-fast-helpers)
                           (xa-append-fast (xa-acr-links-park-direct)
                             (xa-append-fast (xa-acr-links-fast-msg)
@@ -1407,9 +1797,9 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
                                     (xa-append-fast (xa-acr-links-inbox-core)
                                       (xa-append-fast (xa-acr-links-inbox-ops)
                                         (xa-append-fast (xa-acr-links-deliver-drop)
-                                          (xa-acr-links-mbox-guard-selftest))))))))))))))))))))
+                                          (xa-acr-links-mbox-guard-selftest))))))))))))))))))))))))
     nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.
 (def xa-acr-links-expected-sigs ()
-  (xa-acr-parse-sigs "rt_acr_otp_link_has_locked:ii:i rt_acr_otp_link_remove_locked:ii:i rt_acr_otp_link_remove_lid_locked:ii:i rt_acr_otp_link_mark_locked:ii:i rt_acr_otp_link_unmark_locked:ii:i rt_acr_otp_force_exit:i: rt_acr_otp_deliver_exit_sym:iii: rt_acr_link:v:v rt_acr_unlink:v:v rt_acr_pid_alive:v:v rt_acr_trap_exit:v:v rt_acr_exit_signal:vv:v rt_acr_propagate_links:ii: rt_acr_conn_alloc::i rt_acr_conn_release:i: rt_acr_conn_close:i: rt_acr_rmon_alloc::i rt_acr_rmon_free:i: rt_acr_rmon_add:iiiiii:i rt_acr_rmon_take_node:ii:i rt_acr_deliver_rmon_down:iiii: rt_acr_rmon_handle_down:iiiii: rt_acr_rmon_flush_node_gen:ii: rt_acr_rmon_purge_watcher:i: rt_acr_rwatch_alloc::i rt_acr_rwatch_free:i: rt_acr_rwatch_attach:iiiiii:i rt_acr_rwatch_remove:iiiii: rt_acr_rwatch_purge_conn:i: rt_acr_rwatch_on_exit:ii: rt_acr_demonitor:v:v rt_acr_mlane_ret_one:i: rt_acr_mlane_free_list:i: rt_acr_glane_wake:i: rt_acr_glane_push:ii:i rt_acr_glane_spill_locked:i:i rt_acr_alloc_lid::i rt_acr_wsc_set:iii: rt_acr_wsc_clear:i: rt_acr_nursery_direct_p:iii:i rt_acr_park_evac_direct:ii:i rt_acr_deliver_imm_wake:iii:i rt_acr_deliver_imm_fast:iii:i rt_acr_recv_stash_take::v rt_acr_recv_stash_put:v:v rt_acr_pool_lock:i: rt_acr_nur_bucket:i:i rt_acr_nur_pool_cap::i rt_acr_nur_pool_reserve:ii:i rt_acr_nur_alloc:i:i rt_acr_nur_free:ii: rt_acr_nur_keep_floor::i rt_acr_nur_bkt_idle:ii:i rt_acr_nur_trim_due::i rt_acr_nur_pool_trim_idle:iiii: rt_acr_nur_pool_drain:: rt_acr_slab_trim_ready::i rt_acr_slab_trim_due::i rt_acr_cap_trim_ready::i rt_acr_cap_trim_due::i rt_acr_all_trim_due::i rt_acr_inbox_push:iii:i rt_acr_inbox_wake:ii: rt_acr_inbox_drain:ii:i rt_acr_inbox_steal:iiiii:i rt_acr_deliver_remote_lf:iiiiiiii:i rt_acr_spawn_enqueue:iii: rt_acr_deliver_imm_drop:ii:i rt_acr_mbox_guard_selftest::v"))
+  (xa-acr-parse-sigs "rt_acr_otp_link_has_locked:ii:i rt_acr_otp_link_remove_locked:ii:i rt_acr_otp_link_remove_lid_locked:ii:i rt_acr_otp_link_mark_locked:ii:i rt_acr_otp_link_unmark_locked:ii:i rt_acr_otp_force_exit:i: rt_acr_otp_deliver_exit_sym:iii: rt_acr_link:v:v rt_acr_unlink:v:v rt_acr_pid_alive:v:v rt_acr_trap_exit:v:v rt_acr_exit_signal:vv:v rt_acr_spawn_link:v:v rt_acr_spawn_link_install:iiii: rt_acr_spawn_link_undo:ii: rt_acr_mon_node_try::i rt_acr_mon_imon_locked:ii:ii rt_acr_mons_sweep_locked:i:i rt_acr_mons_push_locked:iiii:ii rt_acr_mons_drop:i: rt_acr_mon_local:ii:i rt_acr_mons_reap:iiii: rt_acr_mbox_full_p:i:i rt_acr_mbox_queued:i:i rt_acr_mon_count:v:v rt_acr_pid_lid:i:i rt_acr_pid_alive_remote:i:v rt_acr_peer_hello:i:i rt_acr_exit_signal_remote:vvii:v rt_acr_propagate_links:ii: rt_acr_conn_alloc::i rt_acr_conn_release:i: rt_acr_conn_close:i: rt_acr_rmon_alloc::i rt_acr_rmon_free:i: rt_acr_rmon_add:iiiiii:i rt_acr_rmon_take_node:ii:i rt_acr_deliver_rmon_down:iiii: rt_acr_rmon_handle_down:iiiii: rt_acr_rmon_flush_node_gen:ii: rt_acr_rmon_purge_watcher:i: rt_acr_rwatch_alloc::i rt_acr_rwatch_free:i: rt_acr_rwatch_attach:iiiiii:i rt_acr_rwatch_remove:iiiii: rt_acr_rwatch_purge_conn:i: rt_acr_rwatch_on_exit:ii: rt_acr_demonitor:v:v rt_acr_mlane_ret_one:i: rt_acr_mlane_free_list:i: rt_acr_glane_wake:i: rt_acr_glane_push:ii:i rt_acr_glane_spill_locked:i:i rt_acr_lid_next::i rt_acr_alloc_lid::i rt_acr_tbl_insert_new:i:i rt_acr_tbl_ensure_try::i rt_acr_publish_actor:ii:i rt_acr_test_mon_fail:v:v rt_acr_lid_seed:v:v rt_acr_wsc_set:iii: rt_acr_wsc_clear:i: rt_acr_nursery_direct_p:iii:i rt_acr_park_evac_direct:ii:i rt_acr_deliver_imm_wake:iii:i rt_acr_deliver_imm_fast:iii:i rt_acr_recv_stash_take::v rt_acr_recv_stash_put:v:v rt_acr_pool_lock:i: rt_acr_nur_bucket:i:i rt_acr_nur_pool_cap::i rt_acr_nur_pool_reserve:ii:i rt_acr_nur_alloc:i:i rt_acr_nur_free:ii: rt_acr_nur_keep_floor::i rt_acr_nur_bkt_idle:ii:i rt_acr_nur_trim_due::i rt_acr_nur_pool_trim_idle:iiii: rt_acr_nur_pool_drain:: rt_acr_slab_trim_ready::i rt_acr_slab_trim_due::i rt_acr_cap_trim_ready::i rt_acr_cap_trim_due::i rt_acr_all_trim_due::i rt_acr_inbox_push:iii:i rt_acr_inbox_wake:ii: rt_acr_inbox_drain:ii:i rt_acr_inbox_steal:iiiii:i rt_acr_deliver_remote_lf:iiiiiiii:i rt_acr_spawn_enqueue:iii: rt_acr_deliver_imm_drop:ii:i rt_acr_mbox_guard_selftest::v"))
