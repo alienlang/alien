@@ -1776,7 +1776,7 @@
   (and (pairp xloc) (or (eq (car xloc) 'gpr) (eq (car xloc) 'mem))))
 
 ;; True when select arm `op` is a scalar constant, GPR, or 8-byte stack slot eligible for branchless `cmovcc`.
-(def- xa-be-x64-sel-scalar-op-p (op loc-map vmap fr)
+(def xa-be-x64-sel-scalar-op-p (op loc-map vmap fr)
   (or (not (eq (xa-air-v-op-tag op) 'var))
       (xa-be-x64-sel-scalar-xloc-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr))))
 

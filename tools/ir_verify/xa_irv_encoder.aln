@@ -303,6 +303,9 @@
       (xav-gen-cross 211 (list (list 0 4 5 12 13) (list 0 12) (list 0 8 15) (list 0 8 11 19 64 75 -64 128 -8192 8128 -8256 8192) (list 0 2 3) (list 4 5 6 7)))
       ;; SHA-NI & SSE/SSSE3 opcodes 151..160 + paddb (179), pcmpgtb (181), minsd/maxsd (184, 185), paddq/psubq/subpd/pand (192..195)
       (xav-gen-sse-mem 151 (list 0 7 8 12 15) (list 0 4 5 12 13) (list 0 16 -16 256))
+      ;; VEX.128 base+disp vmovdqu (81 load / 151 store with optional 5th flag 1): REX/VEX ~R/~B, rsp/r12, rbp/r13 disp0, disp8/disp32
+      (xav-gen-cross 81 (list (list 0 7 8 15) (list 0 4 5 12 13) (list 0 11 -16 256) (list 1)))
+      (xav-gen-cross 151 (list (list 0 4 5 12 13) (list 0 11 -16 256) (list 0 7 8 15) (list 1)))
       (xav-gen-rr-ops (list 152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206
                             208 209 240 241 242)
         (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0)))

@@ -1714,10 +1714,17 @@
                       (and (equal top "ret") (pairp tas) (null (cdr tas)) (xa-air-opt-licm-var-p (car tas)))
                       (and allow-tc (or (equal top "tailcall") (equal top "tailcall.u")) (pairp tas)
                            (eq (car (car tas)) 'imm-sym) (not (equal (str (nth 1 (car tas))) self-nm)))))))
-      (if (and (fx<= ni1 (if allow-call 600 480)) tm-ok (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
-               (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) vt)
-               (xa-air-opt-ll-params-ok-p (xa-air-blk-params blk))
-               (xa-air-r3ip-insts-ok iv 0 k top self-nm allow-call))
+      (if (and
+            (fx<= ni1
+              (cond
+                (allow-tc 800)
+                (allow-call 600)
+                (t 480)))
+            tm-ok
+            (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+            (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) vt)
+            (xa-air-opt-ll-params-ok-p (xa-air-blk-params blk))
+            (xa-air-r3ip-insts-ok iv 0 k top self-nm allow-call))
         (xa-air-r3ip-blks-ok-lp blocks (fx+ b 1) nb vt blkidx ni1 self-nm allow-tc allow-call)
         -1))))
 ;; Verify all blocks in `blocks` satisfy R3IP inlining rules and return total instruction count, or `-1`.
