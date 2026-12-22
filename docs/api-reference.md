@@ -3385,7 +3385,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 - **`bench`:**
   - **File:** [`lib/bench.aln`](../lib/bench.aln)
   - **Capabilities (max):** `pure` + `!io !fs !exec`
-  - **Key Exports & Role:** Pure i64/f64 statistics (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), exact fixed-decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`).
+  - **Key Exports & Role:** Pure i64/f64 statistics (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), exact fixed-decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), carryover-balanced Williams run orders for interleaved multi-arm benchmarks (`balanced-order`, `balanced-order-cycle`, `balanced-rounds`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`).
 - **`testkit`:**
   - **File:** [`lib/testkit.aln`](../lib/testkit.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec !try`
