@@ -200765,7 +200765,7 @@ CJ U2 ^ !CJ0 xA8w
 ;; (4-7 B each) whenever `rax` is killed next or `r11` is proven dead via exact O(B+E) CFG liveness.
 (def xa-be-x64-pack-nil-runs (ir) (car (xa-be-x64-pack-nil-runs-st ir nil)))
 
-;; 2-arg wrapper running dead CSP scrub elimination (`-O1`/`-Os`), nil-run packing, and post-emit code-size compaction.
+;; 2-arg wrapper running dead CSP scrub elimination (`--compiler-host`/`-Os`/`rt_*`), nil-run packing, and diet.
 (def xa-be-x64-pack-nil-runs-ex (ir mode) (xa-be-x64-pack-nil-runs-ex-impl ir mode))
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
@@ -213237,7 +213237,7 @@ CJ U2 ^ !CJ0 xA8w
 
 ;; Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
 (def xa-be-x64-partition-cold-pair (ord blks bjoin-m hot-acc cold-acc)
-  (xa-be-x64-sink-cold-pair (xa-be-x64-partition-cold-pair-loop ord blks (xa-be-x64-cold-ord-set blks (xa-air-v-nblks blks) bjoin-m) hot-acc cold-acc) blks))
+  (xa-be-x64-partition-cold-pair-loop ord blks (xa-be-x64-cold-ord-set blks (xa-air-v-nblks blks) bjoin-m) hot-acc cold-acc))
 ;; Split block order `ord` into `(hot-ord . cold-ord)` using cold block set `cm`.
 (def- xa-be-x64-partition-cold-pair-loop (ord blks cm hot-acc cold-acc)
   (if (null ord) (cons (reverse hot-acc) (reverse cold-acc))
@@ -230410,7 +230410,7 @@ CJ U2 ^ !CJ0 xA8w
                  (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
                  ir-pp))))
          (ir-fin (if (or (eq ir-clean ir-dead) (not (eq ir-dead ir-dead0))) ir-clean (xa-be-x64-guard-sink ir-clean (cdr fx-res))))
-         (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (cons (or (not (xa-cmod-o2-p cmod1)) sz-p rt-p) (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))))
+         (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (xa-be-x64-pack-nil-mode cmod1 sz-p rt-p air-l-fn mv-ret-p data-map))))
          (se-jmp (and (not rt-p) (or (not (xa-cmod-o2-p cmod1)) sz-p)))
          (se (if (or isr-p leaf-cabi-p has-eh mv-ret-p (fx>= (xa-list-len (xa-air-fn-rets air-l-fn)) 2)
                      (and (not se-jmp) (xa-be-x64-fr-frameless-p fr)))
@@ -233629,7 +233629,14 @@ CJ U2 ^ !CJ0 xA8w
                      ((xa-cmod-map-p nhr-tag) (xa-obj-x64-str-set (map-keys nhr-tag) nogc-fns))
                      ((has nogc-fns fn0-name) nogc-fns)
                      (t (put nogc-fns fn0-name t))))
-         (air-l-fn0a (if fast-ra-p air-l-fn0 (xa-be-x64-mark-os-direct-allocs air-l-fn0)))
+         (air-l-fn0a (if (or fast-ra-p
+                             (not (or (xa-cmod-o2-p cmod) (xa-cmod-compiler-host-p cmod)
+                                      (let ((fl (xa-be-x64-fn-lbl fn0-name fn-lbl-map)))
+                                        (and (stringp fl) (fx>= (len fl) 3) (string-eq-at fl 0 "rt_")))
+                                      (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "opt-size")
+                                      (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "loop-opt"))))
+                       air-l-fn0
+                       (xa-be-x64-mark-os-direct-allocs air-l-fn0)))
          (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
          (rm (xa-be-x64-ra-remat-ipra-on-pgo air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m fn-lbl-map on-p fn-pgo))
          (on-ev (if on-p (nth 3 rm) nil))
@@ -233664,10 +233671,18 @@ CJ U2 ^ !CJ0 xA8w
              (use-cnt-m (xa-be-x64-count-fn-uses blks nblks vmap (vec-len (xa-air-ra-mfn-vregs mfn))))
              (bjoin-m (if fast-ra-p nil (xa-be-x64-map-or-nil (xa-be-x64-build-bool-joins blks 0 nblks use-cnt-m (map)))))
              (cand-pgo (if fast-ra-p nil (xa-pgo-project-fn-pgo fn-pgo air-l-fn)))
-             (cpr (if (null cand-pgo) nil (xa-be-x64-partition-cold-pair (xa-air-ra-res-order ra-res) blks bjoin-m nil nil)))
+             (sink-p (or (xa-cmod-o2-p cmod1)
+                         (xa-air-v-has-attr-p fattrs "loop-opt")
+                         (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_"))))
+             (cpr0 (if (null cand-pgo) nil (xa-be-x64-partition-cold-pair (xa-air-ra-res-order ra-res) blks bjoin-m nil nil)))
+             (cpr (if (and (not (null cpr0)) sink-p) (xa-be-x64-sink-cold-pair cpr0 blks) cpr0))
              (pgo-lo (if (null cpr) nil (xa-pgo-native-block-layout air-l-fn (car cpr) (cdr cpr) cand-pgo)))
              (emit-ord0 (cond (fast-ra-p (xa-air-ra-res-order ra-res))
                               ((not (null pgo-lo)) nil)
+                              ((not (null cpr)) (xa-append-fast (car cpr) (cdr cpr)))
+                              (sink-p
+                               (let ((pr (xa-be-x64-sink-cold-pair (xa-be-x64-partition-cold-pair (xa-air-ra-res-order ra-res) blks bjoin-m nil nil) blks)))
+                                 (xa-append-fast (car pr) (cdr pr))))
                               (t (xa-be-x64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil))))
              (emit-ord (cond (fast-ra-p emit-ord0)
                              ((not (null pgo-lo)) pgo-lo)
@@ -246401,7 +246416,7 @@ CJ U2 ^ !CJ0 xA8w
       (xa-be-x64-cold-da-rw-blks blks (fx+ i 1) nb (cons nblk acc) (or chg (not (null niv)))))))
 
 ;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`, and mark
-;; non-loop trap/unreachable/noreturn-error constant `l.alloc` under `-O1`/`-O2` for zero hot-path overhead savings.
+;; non-loop trap/unreachable/noreturn-error constant `l.alloc` under `-O2`/`--compiler-host`/`rt_*` for zero hot-path overhead.
 (def xa-be-x64-mark-os-or-cold-da (fn)
   (let* ((at (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))
@@ -258062,14 +258077,25 @@ CJ U2 ^ !CJ0 xA8w
              (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 lbl-kill-m nil nil)))
         (cons (if (null r) ir r) st1)))))
 
-;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`-O1`/`-Os`), nil-run packing, and diet.
+;; Select post-emit `.text`-diet mode: `'(t . sr-p)` for `--compiler-host`/`-Os`/`rt_*`, `'(nil . sr-p)` for `-O2`,
+;; or `'o1` for ordinary `-O0`/`-O1` builds (skipping heavy `.text`-diet passes to preserve fast dev compile times).
+(def xa-be-x64-pack-nil-mode (cmod1 sz-p rt-p air-l-fn mv-ret-p data-map)
+  (let ((dp (or (xa-cmod-compiler-host-p cmod1) sz-p rt-p)))
+    (if (or dp (xa-cmod-o2-p cmod1))
+      (cons dp (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map))
+      'o1)))
+
+;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`--compiler-host`/`-Os`/`rt_*`),
+;; nil-run packing, and diet (`'o1` runs only cheap nil-run packing).
 (def xa-be-x64-pack-nil-runs-ex-impl (ir mode)
-  (let* ((deep-p (if (pairp mode) (car mode) mode))
-         (sr-p (if (pairp mode) (cdr mode) nil))
-         (ir0 (if deep-p (xa-be-x64-drop-dead-csp-scrubs ir) ir))
-         (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
-         (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
-    (xa-be-x64-diet-post (car pk) deep-p sr-p r11s1)))
+  (if (eq mode 'o1)
+    (car (xa-be-x64-pack-nil-runs-st ir nil))
+    (let* ((deep-p (if (pairp mode) (car mode) mode))
+           (sr-p (if (pairp mode) (cdr mode) nil))
+           (ir0 (if deep-p (xa-be-x64-drop-dead-csp-scrubs ir) ir))
+           (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
+           (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
+      (xa-be-x64-diet-post (car pk) deep-p sr-p r11s1))))
 
 ;;; src/xa_be_leaf_frame.aln -- Wave 4A-1 Part B (docs/ALIEN-LEAF-CABI-DESIGN.md Sections 3.5-3.6): the explicit
 ;;; internal leaf clone context and `(trap "leaf_bail")` lowering on x86-64 and AArch64, the single checked
@@ -263666,7 +263692,7 @@ CJ U2 ^ !CJ0 xA8w
 
 
 ;; Post-emit x86-64 MIR code-size diet sharing one `r11` CFG state across `pack-nil`, `shrink-tag-test`, and `hoist-imm`.
-;; Heavy size-diet passes run on `-O1`/`-Os` (`deep-p`), while `-O2` keeps fast stack-reload forwarding and cold/latch dedup.
+;; Heavy size-diet passes run on `--compiler-host`/`-Os`/`rt_*` (`deep-p`), while `-O2` keeps fast reload/dedup passes.
 ;; Skips `.Lmt_` label synthesis in `rt_*` runtime/template routines (`[0-9A-Za-z_]+` template label grammar).
 (def xa-be-x64-diet-post (ir deep-p sr-p r11s)
   (let* ((ir3 (if deep-p
@@ -302535,7 +302561,7 @@ CJ U2 ^ !CJ0 xA8w
                   (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx anc-m il1 dm1 rm1 nk1))
                 (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))
         (xa-be-a64-mt-scan iv (fx+ i 1) n (if (eq (car ins) 'lbl) (fx+ i 1) min-k) allow-e pfx anc-m ins-lbl drop-m repl-m nk)))))
-;; Public O(N) `-O1`/`-Os` AArch64 pass: share unlabeled identical `3..24`-inst suffixes ending in local `b` or epilogue.
+;; Public O(N) `-O2`/`-Os`/`--compiler-host` AArch64 pass: share unlabeled identical `3..24`-inst suffixes ending in local `b` or epilogue.
 ;; Skips `rt_*` runtime routines (preserving Mach-O PAL/ACR symbol chunks and `bl _fcntl` + `sxtw` boundaries).
 (def xa-be-a64-merge-tails (ir fn-lbl)
   (if (or (not (xa-be-a64-dtl-len-ge-p ir 40)) (xa-be-a64-peep-has-catch-top-p ir)
@@ -302547,7 +302573,7 @@ CJ U2 ^ !CJ0 xA8w
            (r (xa-be-a64-mt-scan iv 0 n 0 allow-e pfx (map) (map) (map) (map) 0)))
       (if (fx= (map-len (nth 2 r)) 0) ir
         (xa-be-a64-dtl-apply iv 0 n (map) (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
-;; Public AArch64 MIR pass: `-O1`/`-Os` O(1)-anchor tail merging + non-fallthrough cold-stub dedup (no redundant pass).
+;; Public AArch64 MIR pass: `-O2`/`-Os`/`--compiler-host` O(1)-anchor tail merging + non-fallthrough cold-stub dedup.
 (def xa-be-a64-dedup-tail-blks-ex (ir fn-lbl ft-p)
   (let ((ir1
           (cond
@@ -304942,7 +304968,7 @@ CJ U2 ^ !CJ0 xA8w
              (ir-dts0 (if (or isr-p leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
                         ir-list0
                         (xa-be-a64-dedup-trap-stubs ir-list0)))
-             (ir-dts (if isr-p
+             (ir-dts (if (or isr-p (not (xa-be-a64-post-diet-p cmod1 air-l-fn (xa-be-a64-fn-lbl fname fn-lbl-map))))
                        ir-dts0
                        (xa-be-a64-post-diet ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
                          (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)))))
@@ -305455,6 +305481,16 @@ CJ U2 ^ !CJ0 xA8w
              (preds-m (if (null pri) (map) (nth 0 pri)))
              (bmap (xa-be-a64-fq-apply bids blocks preds-m vqm (xa-air-fn-valtbl fn) (map) (map) (map) 0)))
         (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil)))))))
+
+;; Return non-nil when `xa-be-a64-post-diet` should run: `-O2`/`-Os` (including lifted lambdas via `cmod1`),
+;; `--compiler-host`, per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones), or `rt_*` runtime labels.
+(def xa-be-a64-post-diet-p (cmod1 air-l-fn fn-lbl)
+  (let ((at (xa-air-fn-attrs air-l-fn)))
+    (or (xa-cmod-o2-p cmod1)
+        (xa-cmod-compiler-host-p cmod1)
+        (xa-air-v-has-attr-p at "loop-opt")
+        (xa-air-v-has-attr-p at "opt-size")
+        (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))))
 
 ;;; src/xa_be_a64_peep.aln -- AArch64 AIR-L Backend Kit: post-RA peephole, no-heap-regs (NHR) call facts, f64 constants
 ;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
@@ -473839,7 +473875,7 @@ CJ U2 ^ !CJ0 xA8w
            pend
            t))))
 
-;; Re-attach slot 10 (`acr-preempt`), slot 11 (`fp-contract=fast`), slot 12 (`otel-p`), and slot 13 (`pgo`) from `cf` onto `ncf`.
+;; Re-attach slots 10..14 (`acr-preempt`, `fp-contract=fast`, `otel-p`, `pgo`, `compiler-host-p`) from `cf` onto `ncf`.
 (def xa-cflags-keep11 (ncf cf)
   (let* ((a10 (xa-nth-safe 10 cf))
          (ncf1 (if (and (not (null a10)) (null (xa-nth-safe 10 ncf)))
@@ -473849,10 +473885,10 @@ CJ U2 ^ !CJ0 xA8w
                  ncf))
          (k (xa-nth-safe 11 cf))
          (ncf2 (if (null k) ncf1 (xa-xao-cflags-put11 ncf1 0 k nil)))
-         (a12 (xa-nth-safe 12 cf))
-         (ncf3 (if (null a12) ncf2 (xa-cflags-put12 ncf2 0 a12 nil)))
-         (a13 (xa-nth-safe 13 cf)))
-    (if (null a13) ncf3 (xa-cflags-put13 ncf3 0 a13 nil))))
+         (a12 (xa-nth-safe 12 cf)) (a13 (xa-nth-safe 13 cf))
+         (a14 (xa-nth-safe 14 cf))
+         (ncf4 (let ((n3 (if (null a12) ncf2 (xa-cflags-put12 ncf2 0 a12 nil)))) (if (null a13) n3 (xa-cflags-put13 n3 0 a13 nil)))))
+    (if (null a14) ncf4 (xa-cflags-put14 ncf4 0 a14 nil))))
 
 ;; Pad compiler flags `cf` with nil to 13 slots and store `v` at slot 13 (`pgo` sidecar), preserving trailing slots.
 (def xa-cflags-put13 (cf i v acc)
@@ -498122,10 +498158,11 @@ CJ U2 ^ !CJ0 xA8w
 ;; Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 (def xa-air-m4b-worker-cmod (mod prof)
   (let* ((o2-p (xa-cmod-o2-p mod))
-         (otel-p (xa-cmod-otel-p mod)) (pgo (xa-cmod-pgo mod))
+         (otel-p (xa-cmod-otel-p mod)) (pgo (xa-cmod-pgo mod)) (host-p (xa-cmod-compiler-host-p mod))
          (wcf0 (if otel-p (xa-cflags-put12 nil 0 t nil) nil))
-         (wcf (if pgo (xa-cflags-put13 wcf0 0 pgo nil) wcf0))
-         (o2-slot (if (or otel-p pgo) (list o2-p nil nil wcf nil nil) o2-p))
+         (wcf1 (if pgo (xa-cflags-put13 wcf0 0 pgo nil) wcf0))
+         (wcf (if host-p (xa-cflags-put14 wcf1 0 t nil) wcf1))
+         (o2-slot (if (or otel-p pgo host-p) (list o2-p nil nil wcf nil nil) o2-p))
          (w (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
               nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
               nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
@@ -527293,7 +527330,7 @@ CJ U2 ^ !CJ0 xA8w
 ;;; ============================================================================
 
 ;; Pad compiler flags `cf` with nil to 14 slots and store `v` at slot 14 (`compiler-host-p`), preserving trailing slots.
-(def- xa-cflags-put14 (cf (i i64) v acc)
+(def xa-cflags-put14 (cf (i i64) v acc)
   (if (fx= i 14)
     (let ((tl (if (pairp cf) (cdr cf) nil)))
       (if (null tl) (reverse (cons v acc)) (xa-append-fast (reverse (cons v acc)) tl)))
