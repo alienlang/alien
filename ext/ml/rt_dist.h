@@ -104,19 +104,49 @@ static bool rt_nccl_load(char *errbuf, size_t errsz) {
     return true;
 }
 
+/* Pinned flat layout matching DistA2avCtx in ext/ml/kernels/rt_dist_leaves.aln. */
+typedef struct {
+    int64_t w, r, es, in_numel, qmode, row_dim, out_recv_tot, out_wire_bytes;
+} DistA2avCtx;
+_Static_assert(sizeof(DistA2avCtx) == 64 && offsetof(DistA2avCtx, qmode) == 32 &&
+               offsetof(DistA2avCtx, out_wire_bytes) == 56, "DistA2avCtx layout must match .aln");
+
+#ifndef ALIEN_ML_HAVE_W2H_LEAVES
+#error "rt_dist.h requires -DALIEN_ML_HAVE_W2H_LEAVES and rt_dist_leaves.o"
+#endif
+extern int64_t dist_as_dtype_to_nccl(int64_t dt);
+extern int64_t dist_as_parse_redop(const uint8_t *s, int64_t n, int64_t allow_max);
+extern int64_t dist_as_parse_qmode(const uint8_t *s, int64_t n);
+extern int64_t dist_as_group_within(int64_t g, int64_t v);
+extern int64_t dist_as_init_validate(int64_t pg_id, int64_t rank, int64_t w, int64_t port, int64_t auth_len, int64_t active);
+extern int64_t dist_as_ct_eq(const uint8_t *a, int64_t an, const uint8_t *b, int64_t bn);
+extern int64_t dist_as_normalize_host(const uint8_t *host, int64_t hn, uint8_t *out, int64_t out_n);
+extern int64_t dist_as_chunk_start(int64_t n, int64_t r, int64_t w);
+extern int64_t dist_as_chunk_end(int64_t n, int64_t r, int64_t w);
+extern int64_t dist_as_ring_step(int64_t n, int64_t r_s_ph, int64_t w, uint8_t *out, int64_t on);
+extern int64_t dist_as_ring_buf_sizes(int64_t numel, int64_t w, int64_t es, int64_t is_lowp, uint8_t *out, int64_t on);
+extern int64_t dist_as_fault_parse(const uint8_t *spec, int64_t n, uint8_t *out, int64_t out_n);
+extern int64_t dist_as_fault_take(uint8_t *st, int64_t st_n, int64_t kind, int64_t rank);
+extern int64_t dist_as_hello_build(uint8_t *dst, int64_t dn, const uint8_t *auth, int64_t an, int64_t prp, int64_t is_nccl);
+extern int64_t dist_as_hello_verify(const uint8_t *h, int64_t hn, const uint8_t *auth, int64_t an, int64_t meta);
+extern int64_t dist_as_preflight_match(const uint8_t *l, int64_t ln, const uint8_t *r, int64_t rn, int64_t chk1);
+extern int64_t dist_as_preflight_check_all(const uint8_t *l, int64_t ln, const uint8_t *all, int64_t an, int64_t w_flags);
+extern int64_t dist_as_preflight_match_qcomms(const uint8_t *l, int64_t ln, const uint8_t *r, int64_t rn, int64_t exp_rd);
+extern int64_t dist_as_quant_split_bytes(int64_t nelem, int64_t qmode, int64_t row_dim);
+extern int64_t dist_as_allgather_plan(const uint8_t *numels, int64_t nn, uint8_t *ol, int64_t oln, int64_t w, int64_t es);
+extern int64_t dist_as_a2av_plan(uint8_t *ctx, int64_t cn, const uint8_t *sp, int64_t spn, uint8_t *offs, int64_t on);
+extern int64_t dist_as_a2av_peer_verify(const uint8_t *ctx, int64_t cn, const uint8_t *ps, int64_t psn, int64_t exp_r, int64_t pay);
+extern int64_t dist_as_reduce_int(uint8_t *dst, int64_t dn, const uint8_t *src, int64_t sn, int64_t is_i64, int64_t rop);
+extern int64_t dist_as_a2a_equal_splits(int64_t numel, int64_t w, uint8_t *splits, int64_t sn);
+extern int64_t dist_as_peer_wire_bytes(const uint8_t *splits, int64_t sn, int64_t w, int64_t r, int64_t es);
+extern int64_t dist_as_ag_check_even(const uint8_t *numels, int64_t nn, int64_t w, int64_t expect);
+extern int64_t dist_as_scale_mean_int(uint8_t *dst, int64_t dn, int64_t is_i64, int64_t w);
+
 static bool rt_dtype_to_nccl(RtDtype dt, ncclDataType_t *out) {
-    switch (dt) {
-        case DT_F32:  *out = ncclFloat32; return true;
-        case DT_F64:  *out = ncclFloat64; return true;
-        case DT_I32:  *out = ncclInt32; return true;
-        case DT_U32:  *out = ncclUint32; return true;
-        case DT_I64:  *out = ncclInt64; return true;
-        case DT_U64:  *out = ncclUint64; return true;
-        case DT_F16:  *out = ncclFloat16; return true;
-        case DT_BF16: *out = ncclBfloat16; return true;
-        case DT_U8:   *out = ncclUint8; return true;
-        default: return false;
-    }
+    int64_t r = dist_as_dtype_to_nccl((int64_t)dt);
+    if (r < 0) return false;
+    *out = (ncclDataType_t)r;
+    return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -210,9 +240,7 @@ static bool rt_dist_graph_capture_reducescatter(RtState *st, int pg_id, int64_t 
                                                 uint64_t in_h, uint64_t into_h, uint64_t *out_h,
                                                 char *errcode, char *errbuf, size_t errsz);
 static bool rt_dist_group_within(int g, int v) {
-    if (g < 0 || g >= RT_MAX_DIST_GROUPS || v < 0 || v >= RT_MAX_DIST_GROUPS) return false;
-    if (g == v) return true;
-    return false;
+    return dist_as_group_within((int64_t)g, (int64_t)v) != 0;
 }
 static bool g_dist_preflight_entered;
 static uint64_t g_dist_close_gen[RT_MAX_DIST_GROUPS];
@@ -236,38 +264,20 @@ typedef struct {
     int armed_kind;
     int armed_rank;
 } RtDistFault;
+_Static_assert(sizeof(RtDistFault) == 20 && offsetof(RtDistFault, env_parsed) == 0 &&
+               offsetof(RtDistFault, env_kind) == 4 && offsetof(RtDistFault, env_rank) == 8 &&
+               offsetof(RtDistFault, armed_kind) == 12 && offsetof(RtDistFault, armed_rank) == 16,
+               "RtDistFault layout must match DistFaultSt");
 
 static RtDistFault g_dist_fault;
 
 static bool rt_dist_fault_parse(const char *spec, int *kind, int *rank) {
-    *kind = RT_DIST_FAULT_NONE;
-    *rank = -1;
-    if (!spec || spec[0] == '\0' || strcmp(spec, "none") == 0) return true;
-    static const struct { const char *name; int kind; } kinds[] = {
-        { "uid_drop", RT_DIST_FAULT_UID_DROP },
-        { "go_skip", RT_DIST_FAULT_GO_SKIP },
-        { "go_late", RT_DIST_FAULT_GO_LATE },
-        { "graph_reject", RT_DIST_FAULT_GRAPH_REJECT },
-        { "graph_skip", RT_DIST_FAULT_GRAPH_SKIP },
-        { "oneshot_nowatch", RT_DIST_FAULT_ONESHOT_NOWATCH },
-        { "oneshot_die", RT_DIST_FAULT_ONESHOT_DIE },
-        { "oneshot_setup_skip", RT_DIST_FAULT_ONESHOT_SETUP_SKIP },
-        { "oneshot_setup", RT_DIST_FAULT_ONESHOT_SETUP },
-        { "boot_transient", RT_DIST_FAULT_BOOT_TRANSIENT },
-    };
-    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
-        size_t n = strlen(kinds[k].name);
-        if (strncmp(spec, kinds[k].name, n) != 0) continue;
-        if (spec[n] == '\0') { *kind = kinds[k].kind; return true; }
-        if (spec[n] != ':') return false;
-        char *end = NULL;
-        long r = strtol(spec + n + 1, &end, 10);
-        if (!end || *end != '\0' || end == spec + n + 1 || r < 0 || r >= RT_DIST_MAX_WORLD) return false;
-        *kind = kinds[k].kind;
-        *rank = (int)r;
-        return true;
-    }
-    return false;
+    int64_t out[2] = { RT_DIST_FAULT_NONE, -1 };
+    const char *s = spec ? spec : "";
+    bool ok = dist_as_fault_parse((const uint8_t *)s, (int64_t)strlen(s), (uint8_t *)out, 16) != 0;
+    *kind = (int)out[0];
+    *rank = (int)out[1];
+    return ok;
 }
 
 static inline void dist_begin_collective(void) {}
@@ -282,11 +292,7 @@ static bool rt_dist_fault_take(int kind, int rank) {
         if (!rt_dist_fault_parse(getenv("ALIEN_ML_DIST_FAULT"), &g_dist_fault.env_kind, &g_dist_fault.env_rank))
             g_dist_fault.env_kind = RT_DIST_FAULT_NONE;
     }
-    if (g_dist_fault.armed_kind == kind && (g_dist_fault.armed_rank < 0 || g_dist_fault.armed_rank == rank)) {
-        g_dist_fault.armed_kind = RT_DIST_FAULT_NONE;
-        return true;
-    }
-    return g_dist_fault.env_kind == kind && (g_dist_fault.env_rank < 0 || g_dist_fault.env_rank == rank);
+    return dist_as_fault_take((uint8_t *)&g_dist_fault, (int64_t)sizeof(g_dist_fault), (int64_t)kind, (int64_t)rank) != 0;
 }
 static int64_t rt_nccl_launch_wait_ms(void) {
     const char *v = getenv("ALIEN_ML_NCCL_LAUNCH_WAIT_MS");
@@ -363,6 +369,9 @@ typedef struct {
     int32_t ring_port;
     char auth_token[128];
 } DistHello;
+_Static_assert(sizeof(DistHello) == 148 && offsetof(DistHello, magic) == 0 && offsetof(DistHello, pg_id) == 8 &&
+               offsetof(DistHello, rank) == 12 && offsetof(DistHello, ring_port) == 16 &&
+               offsetof(DistHello, auth_token) == 20, "DistHello layout must match DistHelloHdr");
 
 typedef struct {
     int32_t pg_id;
@@ -372,6 +381,10 @@ typedef struct {
     int32_t meta2;   /* dtype */
     int32_t meta3;   /* red_op or src_rank */
 } DistPreflight;
+_Static_assert(sizeof(DistPreflight) == 32 && offsetof(DistPreflight, pg_id) == 0 &&
+               offsetof(DistPreflight, op_code) == 4 && offsetof(DistPreflight, seq_num) == 8 &&
+               offsetof(DistPreflight, meta1) == 16 && offsetof(DistPreflight, meta2) == 24 &&
+               offsetof(DistPreflight, meta3) == 28, "DistPreflight layout must match DistPfRec");
 
 /* -------------------------------------------------------------------------
  * Bounded-Timeout TCP & Ring Helpers
@@ -396,12 +409,8 @@ static void dist_set_nodelay(int fd) {
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
-static bool dist_ct_eq(const char *a, const char *b, size_t n) {
-    uint8_t diff = 0;
-    for (size_t i = 0; i < n; ++i) {
-        diff |= (uint8_t)a[i] ^ (uint8_t)b[i];
-    }
-    return diff == 0;
+static inline bool dist_ct_eq(const char *a, const char *b, size_t n) {
+    return dist_as_ct_eq((const uint8_t *)a, (int64_t)n, (const uint8_t *)b, (int64_t)n) != 0;
 }
 
 static bool dist_send_exact(int fd, const void *buf, size_t len, int64_t deadline, bool *timed_out) {
@@ -540,28 +549,10 @@ static bool dist_ring_sendrecv(int send_fd, const void *sbuf, size_t slen,
 static bool dist_normalize_host(const char *host, char *buf, size_t bufsz, bool *out_bracketed) {
     if (out_bracketed) *out_bracketed = false;
     if (!buf || bufsz < 2) return false;
-    if (!host || !host[0]) {
-        buf[0] = '\0';
-        return true;
-    }
-    size_t len = strlen(host);
-    if (host[0] == '[') {
-        if (len < 3 || host[len - 1] != ']') return false;
-        size_t inner = len - 2;
-        if (inner >= bufsz) return false;
-        bool has_colon = false;
-        for (size_t i = 1; i < len - 1; ++i) {
-            if (host[i] == '[' || host[i] == ']') return false;
-            if (host[i] == ':') has_colon = true;
-        }
-        if (!has_colon) return false; /* RFC 3986 brackets apply only to IPv6 literals */
-        memcpy(buf, host + 1, inner);
-        buf[inner] = '\0';
-        if (out_bracketed) *out_bracketed = true;
-        return true;
-    }
-    if (len >= bufsz || strchr(host, '[') != NULL || strchr(host, ']') != NULL) return false;
-    memcpy(buf, host, len + 1);
+    const char *h = host ? host : "";
+    int64_t r = dist_as_normalize_host((const uint8_t *)h, (int64_t)strlen(h), (uint8_t *)buf, (int64_t)bufsz);
+    if (r < 0) return false;
+    if (out_bracketed) *out_bracketed = (r != 0);
     return true;
 }
 
@@ -873,15 +864,11 @@ static int dist_connect_retry(const char *host, int port, int64_t deadline, bool
 }
 
 static inline int64_t dist_chunk_start(int64_t N, int r, int W) {
-    int64_t q = N / (int64_t)W;
-    int64_t rem = N % (int64_t)W;
-    return (int64_t)r * q + ((int64_t)r * rem) / (int64_t)W;
+    return dist_as_chunk_start(N, (int64_t)r, (int64_t)W);
 }
 
 static inline int64_t dist_chunk_end(int64_t N, int r, int W) {
-    int64_t q = N / (int64_t)W;
-    int64_t rem = N % (int64_t)W;
-    return (int64_t)(r + 1) * q + ((int64_t)(r + 1) * rem) / (int64_t)W;
+    return dist_as_chunk_end(N, (int64_t)r, (int64_t)W);
 }
 
 /* -------------------------------------------------------------------------
@@ -950,22 +937,9 @@ static void dist_reduce_inplace(void *dst, const void *src, int64_t n, RtDtype d
         } else {
             for (int64_t i = 0; i < n; ++i) d[i] += s[i];
         }
-    } else if (dt == DT_I32) {
-        int32_t *d = (int32_t *)dst;
-        const int32_t *s = (const int32_t *)src;
-        if (red_op == 2) {
-            for (int64_t i = 0; i < n; ++i) if (s[i] > d[i]) d[i] = s[i];
-        } else {
-            for (int64_t i = 0; i < n; ++i) d[i] = (int32_t)((uint32_t)d[i] + (uint32_t)s[i]);
-        }
-    } else if (dt == DT_I64) {
-        int64_t *d = (int64_t *)dst;
-        const int64_t *s = (const int64_t *)src;
-        if (red_op == 2) {
-            for (int64_t i = 0; i < n; ++i) if (s[i] > d[i]) d[i] = s[i];
-        } else {
-            for (int64_t i = 0; i < n; ++i) d[i] = (int64_t)((uint64_t)d[i] + (uint64_t)s[i]);
-        }
+    } else if (dt == DT_I32 || dt == DT_I64) {
+        size_t nb = (size_t)n * (dt == DT_I64 ? 8u : 4u);
+        (void)dist_as_reduce_int((uint8_t *)dst, (int64_t)nb, (const uint8_t *)src, (int64_t)nb, dt == DT_I64 ? 1 : 0, (int64_t)red_op);
     } else if (dt == DT_F16) {
         uint16_t *d = (uint16_t *)dst;
         const uint16_t *s = (const uint16_t *)src;
@@ -1013,28 +987,18 @@ static void dist_premul_mean_inplace(void *dst, int64_t n, RtDtype dt, int W) {
 }
 
 static void dist_lowp_to_f32(const void *src, float *dst, int64_t n, RtDtype dt) {
-    const uint16_t *s = (const uint16_t *)src;
-    if (dt == DT_F16) {
-        for (int64_t i = 0; i < n; ++i) dst[i] = rt_f16_to_f32(s[i]);
-    } else {
-        for (int64_t i = 0; i < n; ++i) dst[i] = rt_bf16_to_f32(s[i]);
-    }
+    if (n > 0) (void)cmn_as_lowp_to_f32_buf((const uint8_t *)src, n * 2, (uint8_t *)dst, n * 4, n, dt == DT_BF16 ? 1 : 0);
 }
 
 static void dist_f32_to_lowp(const float *src, void *dst, int64_t n, RtDtype dt, int div_w) {
-    uint16_t *d = (uint16_t *)dst;
-    float denom = (div_w > 1) ? (float)div_w : 1.0f;
-    if (dt == DT_F16) {
-        for (int64_t i = 0; i < n; ++i) {
-            float v = (div_w > 1) ? (src[i] / denom) : src[i];
-            d[i] = rt_f32_to_f16(v);
-        }
-    } else {
-        for (int64_t i = 0; i < n; ++i) {
-            float v = (div_w > 1) ? (src[i] / denom) : src[i];
-            d[i] = rt_f32_to_bf16(v);
-        }
+    if (n <= 0) return;
+    if (div_w <= 1) {
+        (void)cmn_as_f32_to_lowp_buf((const uint8_t *)src, n * 4, (uint8_t *)dst, n * 2, n, dt == DT_BF16 ? 1 : 0);
+        return;
     }
+    uint16_t *d = (uint16_t *)dst;
+    float denom = (float)div_w;
+    for (int64_t i = 0; i < n; ++i) d[i] = (dt == DT_F16) ? rt_f32_to_f16(src[i] / denom) : rt_f32_to_bf16(src[i] / denom);
 }
 
 static void dist_scale_mean_inplace(void *dst, int64_t n, RtDtype dt, int W) {
@@ -1047,12 +1011,9 @@ static void dist_scale_mean_inplace(void *dst, int64_t n, RtDtype dt, int W) {
         double *d = (double *)dst;
         double denom = (double)W;
         for (int64_t i = 0; i < n; ++i) d[i] /= denom;
-    } else if (dt == DT_I32) {
-        int32_t *d = (int32_t *)dst;
-        for (int64_t i = 0; i < n; ++i) d[i] /= (int32_t)W;
-    } else if (dt == DT_I64) {
-        int64_t *d = (int64_t *)dst;
-        for (int64_t i = 0; i < n; ++i) d[i] /= (int64_t)W;
+    } else if (dt == DT_I32 || dt == DT_I64) {
+        size_t nb = (size_t)n * (dt == DT_I64 ? 8u : 4u);
+        (void)dist_as_scale_mean_int((uint8_t *)dst, (int64_t)nb, dt == DT_I64 ? 1 : 0, (int64_t)W);
     } else if (dt == DT_F16) {
         uint16_t *d = (uint16_t *)dst;
         float denom = (float)W;
@@ -1107,13 +1068,8 @@ static bool dist_preflight_ring(RtDistGroup *pg, const DistPreflight *local,
             rt_dist_abort_group(pg);
             return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", timed_out ? "preflight timed out" : "peer closed during preflight");
         }
-        if (recv_pf.pg_id != local->pg_id ||
-            recv_pf.seq_num != local->seq_num ||
-            recv_pf.op_code != local->op_code ||
-            recv_pf.meta2 != local->meta2 ||
-            recv_pf.meta3 != local->meta3 ||
-            recv_pf.meta1 < 0 ||
-            (check_meta1 && recv_pf.meta1 != local->meta1)) {
+        if (!dist_as_preflight_match((const uint8_t *)local, (int64_t)sizeof(*local),
+                                     (const uint8_t *)&recv_pf, (int64_t)sizeof(recv_pf), check_meta1 ? 1 : 0)) {
             rt_dist_abort_group(pg);
             return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d)", local->seq_num, recv_pf.seq_num, local->op_code, recv_pf.op_code);
         }
@@ -1151,18 +1107,13 @@ static bool dist_preflight_ring_qcomms(RtDistGroup *pg, const DistPreflight *loc
             rt_dist_abort_group(pg);
             return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", timed_out ? "preflight timed out" : "peer closed during preflight");
         }
-        int64_t rdim = (recv_pf.meta1 == INT64_MIN) ? -1
-                       : (recv_pf.meta1 < 0 ? -recv_pf.meta1 : recv_pf.meta1);
-        if (recv_pf.pg_id != local->pg_id ||
-            recv_pf.seq_num != local->seq_num ||
-            recv_pf.op_code != local->op_code ||
-            recv_pf.meta2 != local->meta2 ||
-            recv_pf.meta3 != local->meta3 ||
-            rdim != expected_row_dim) {
+        int64_t qrc = dist_as_preflight_match_qcomms((const uint8_t *)local, (int64_t)sizeof(*local),
+                                                     (const uint8_t *)&recv_pf, (int64_t)sizeof(recv_pf), expected_row_dim);
+        if (qrc < 0) {
             rt_dist_abort_group(pg);
             return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d)", local->seq_num, recv_pf.seq_num, local->op_code, recv_pf.op_code);
         }
-        if (recv_pf.meta1 < 0) any_data_err = true;
+        if (qrc > 0) any_data_err = true;
         send_pf = recv_pf;
     }
     if (out_data_err) *out_data_err = any_data_err;
@@ -1347,17 +1298,15 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
         memcpy(all, base, rec * (size_t)W);
     }
     rt_free_slot_idx(st, slot);
-    for (int i = 0; i < W; ++i) {
-        const DistPreflight *p = &all[i];
-        if (p->pg_id != local->pg_id || p->seq_num != local->seq_num ||
-            p->op_code != local->op_code || p->meta2 != local->meta2 ||
-            p->meta3 != local->meta3 || p->meta1 < 0 ||
-            (check_meta1 && p->meta1 != local->meta1)) {
-            rt_nccl_abort_comm(pg);
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ")", i, local->seq_num, p->seq_num, local->op_code, p->op_code, local->meta1, p->meta1);
-        }
-        if (out_numels) out_numels[i] = p->meta1;
+    int64_t bad = dist_as_preflight_check_all((const uint8_t *)local, (int64_t)sizeof(*local),
+                                              (const uint8_t *)all, (int64_t)(rec * (size_t)W),
+                                              (int64_t)W | ((int64_t)(check_meta1 ? 1 : 0) << 16));
+    if (bad >= 0) {
+        const DistPreflight *p = &all[bad];
+        rt_nccl_abort_comm(pg);
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ")", (int)bad, local->seq_num, p->seq_num, local->op_code, p->op_code, local->meta1, p->meta1);
     }
+    if (out_numels) for (int i = 0; i < W; ++i) out_numels[i] = all[i].meta1;
     return true;
 }
 
@@ -1385,11 +1334,13 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                          const char *auth_token, int timeout_ms,
                          char *errcode, char *errbuf, size_t errsz) {
     if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "pg_id out of range 0..%d", RT_MAX_DIST_GROUPS - 1);
-    if (g_dist_groups[pg_id].active) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "pg_id %d already active", pg_id);
-    if (world_size < 1 || world_size > RT_DIST_MAX_WORLD || rank < 0 || rank >= world_size) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid rank/world_size (%d/%d)", rank, world_size);
-    if (!auth_token || auth_token[0] == '\0' || strlen(auth_token) >= sizeof(g_dist_groups[pg_id].auth_token)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "auth_token must be 1..%zu bytes", sizeof(g_dist_groups[pg_id].auth_token) - 1);
-    if (world_size > 1 && (master_port < 1 || master_port > 65535)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid master_port %d (must be 1..65535)", master_port);
+    int64_t iv = dist_as_init_validate(pg_id, rank, world_size, master_port, auth_token ? (int64_t)strlen(auth_token) : 0,
+                                       (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS && g_dist_groups[pg_id].active) ? 1 : 0);
+    if (iv == -1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "pg_id out of range 0..%d", RT_MAX_DIST_GROUPS - 1);
+    if (iv == -2) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "pg_id %d already active", pg_id);
+    if (iv == -3) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid rank/world_size (%d/%d)", rank, world_size);
+    if (iv == -4) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "auth_token must be 1..%zu bytes", sizeof(g_dist_groups[pg_id].auth_token) - 1);
+    if (iv == -5) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid master_port %d (must be 1..65535)", master_port);
     if (timeout_ms <= 0) timeout_ms = 5000;
     int64_t deadline = dist_now_ms() + (int64_t)timeout_ms;
 
@@ -1460,13 +1411,10 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                         boot_ok = false;
                         break;
                     }
-                    uint32_t peer_raw = (uint32_t)h.ring_port;
-                    if (memcmp(h.magic, RT_DIST_NCCL_MAGIC, 8) != 0 ||
-                        h.pg_id != pg_id ||
-                        h.rank <= 0 || h.rank >= world_size ||
-                        seen[h.rank] ||
-                        (peer_raw & RT_DIST_CAP_VALID) == 0u ||
-                        !dist_ct_eq(h.auth_token, pg->auth_token, sizeof(h.auth_token))) {
+                    int64_t hv = dist_as_hello_verify((const uint8_t *)&h, (int64_t)sizeof(h),
+                                                      (const uint8_t *)pg->auth_token, 128,
+                                                      (int64_t)pg_id | ((int64_t)world_size << 16) | (INT64_C(1) << 32));
+                    if (hv < 0 || seen[hv & 0xffff]) {
                         uint8_t reject = 0;
                         int64_t rdl = dist_now_ms() + 500;
                         (void)dist_send_exact(cfd, &reject, 1, rdl, NULL);
@@ -1476,9 +1424,9 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                         boot_ok = false;
                         break;
                     }
-                    group_caps &= (uint8_t)(peer_raw & 0x3fu);
-                    seen[h.rank] = true;
-                    peer_fds[h.rank] = cfd;
+                    group_caps &= (uint8_t)((hv >> 16) & 0x3fu);
+                    seen[hv & 0xffff] = true;
+                    peer_fds[hv & 0xffff] = cfd;
                 }
                 close(boot_fd);
                 if (boot_ok && g_nccl.ncclGetUniqueId(&uid) != ncclSuccess) {
@@ -1516,12 +1464,8 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                     return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "nccl bootstrap connect failed");
                 }
                 DistHello h;
-                memset(&h, 0, sizeof(h));
-                memcpy(h.magic, RT_DIST_NCCL_MAGIC, 8);
-                h.pg_id = (int32_t)pg_id;
-                h.rank = (int32_t)rank;
-                h.ring_port = (int32_t)(RT_DIST_CAP_VALID | local_caps);
-                memcpy(h.auth_token, pg->auth_token, sizeof(h.auth_token));
+                (void)dist_as_hello_build((uint8_t *)&h, (int64_t)sizeof(h), (const uint8_t *)pg->auth_token, 128,
+                                          (int64_t)pg_id | ((int64_t)rank << 16) | ((int64_t)(RT_DIST_CAP_VALID | local_caps) << 32), 1);
                 uint8_t status = 0;
                 if (!dist_send_exact(cfd, &h, sizeof(h), deadline, &timed_out) ||
                     !dist_recv_exact(cfd, &status, 1, deadline, &timed_out)) {
@@ -1611,12 +1555,10 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                 boot_ok = false;
                 break;
             }
-            if (memcmp(h.magic, RT_DIST_MAGIC, 8) != 0 ||
-                h.pg_id != pg_id ||
-                h.rank <= 0 || h.rank >= world_size ||
-                h.ring_port < 1 || h.ring_port > 65535 ||
-                seen[h.rank] ||
-                !dist_ct_eq(h.auth_token, pg->auth_token, sizeof(h.auth_token))) {
+            int64_t hv = dist_as_hello_verify((const uint8_t *)&h, (int64_t)sizeof(h),
+                                              (const uint8_t *)pg->auth_token, 128,
+                                              (int64_t)pg_id | ((int64_t)world_size << 16));
+            if (hv < 0 || seen[hv & 0xffff]) {
                 uint8_t reject = 0;
                 int64_t rdl = dist_now_ms() + 500;
                 (void)dist_send_exact(cfd, &reject, 1, rdl, NULL);
@@ -1626,9 +1568,9 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                 boot_ok = false;
                 break;
             }
-            seen[h.rank] = true;
-            ring_ports[h.rank] = h.ring_port;
-            peer_fds[h.rank] = cfd;
+            seen[hv & 0xffff] = true;
+            ring_ports[hv & 0xffff] = (int32_t)(hv >> 16);
+            peer_fds[hv & 0xffff] = cfd;
         }
         close(boot_fd);
 
@@ -1660,12 +1602,8 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "bootstrap connect to %s:%d failed", master_host, master_port);
         }
         DistHello h;
-        memset(&h, 0, sizeof(h));
-        memcpy(h.magic, RT_DIST_MAGIC, 8);
-        h.pg_id = (int32_t)pg_id;
-        h.rank = (int32_t)rank;
-        h.ring_port = (int32_t)my_ring_port;
-        memcpy(h.auth_token, pg->auth_token, sizeof(h.auth_token));
+        (void)dist_as_hello_build((uint8_t *)&h, (int64_t)sizeof(h), (const uint8_t *)pg->auth_token, 128,
+                                  (int64_t)pg_id | ((int64_t)rank << 16) | ((int64_t)my_ring_port << 32), 0);
 
         uint8_t status = 0;
         if (!dist_send_exact(cfd, &h, sizeof(h), deadline, &timed_out) ||
@@ -1697,14 +1635,11 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_AUTH", "invalid next_rank ring_port %d", (int)ring_ports[next_rank]);
     }
     DistHello my_hello;
-    memset(&my_hello, 0, sizeof(my_hello));
-    memcpy(my_hello.magic, RT_DIST_MAGIC, 8);
-    my_hello.pg_id = (int32_t)pg_id;
-    my_hello.rank = (int32_t)rank;
-    my_hello.ring_port = (int32_t)my_ring_port;
-    memcpy(my_hello.auth_token, pg->auth_token, sizeof(my_hello.auth_token));
+    (void)dist_as_hello_build((uint8_t *)&my_hello, (int64_t)sizeof(my_hello), (const uint8_t *)pg->auth_token, 128,
+                              (int64_t)pg_id | ((int64_t)rank << 16) | ((int64_t)my_ring_port << 32), 0);
 
     bool timed_out = false;
+    const int64_t ring_meta = (int64_t)pg_id | ((int64_t)prev_rank << 16) | (INT64_C(1) << 33);
     if (rank == 0) {
         pg->send_fd = dist_connect_retry("127.0.0.1", (int)ring_ports[next_rank], deadline, &timed_out);
         if (pg->send_fd < 0 || !dist_send_exact(pg->send_fd, &my_hello, sizeof(my_hello), deadline, &timed_out)) {
@@ -1720,9 +1655,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             close(ring_listen_fd);
             return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "ring accept from prev rank failed");
         }
-        if (memcmp(peer_h.magic, RT_DIST_MAGIC, 8) != 0 ||
-            peer_h.pg_id != pg_id || peer_h.rank != prev_rank ||
-            !dist_ct_eq(peer_h.auth_token, pg->auth_token, sizeof(peer_h.auth_token))) {
+        if (dist_as_hello_verify((const uint8_t *)&peer_h, (int64_t)sizeof(peer_h), (const uint8_t *)pg->auth_token, 128, ring_meta) < 0) {
             close(pg->recv_fd); pg->recv_fd = -1;
             close(pg->send_fd); pg->send_fd = -1;
             close(ring_listen_fd);
@@ -1736,9 +1669,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             close(ring_listen_fd);
             return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "ring accept from prev rank failed");
         }
-        if (memcmp(peer_h.magic, RT_DIST_MAGIC, 8) != 0 ||
-            peer_h.pg_id != pg_id || peer_h.rank != prev_rank ||
-            !dist_ct_eq(peer_h.auth_token, pg->auth_token, sizeof(peer_h.auth_token))) {
+        if (dist_as_hello_verify((const uint8_t *)&peer_h, (int64_t)sizeof(peer_h), (const uint8_t *)pg->auth_token, 128, ring_meta) < 0) {
             close(pg->recv_fd); pg->recv_fd = -1;
             close(ring_listen_fd);
             return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_AUTH", "ring peer auth verification failed");
@@ -1782,6 +1713,54 @@ static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf,
 static int rt_hr_allreduce(RtState *st, RtDistGroup *pg, DistPreflight *npf, RtSlot *in, RtSlot *out, int red_op,
                            char *errcode, char *errbuf, size_t errsz);
 
+/* Shared TCP ring Reduce-Scatter phase (handles both low-precision FP32 accumulation and native dtypes). */
+static bool dist_ring_rs_host(RtState *st, RtDistGroup *pg, uint8_t *buf, int64_t numel, RtDtype dt,
+                              int red_op, int64_t deadline, const char *what,
+                              char *errcode, char *errbuf, size_t errsz) {
+    int W = pg->world_size, r = pg->rank;
+    size_t es = rt_dtype_size(dt);
+    bool is_lowp = (dt == DT_F16 || dt == DT_BF16);
+    uint64_t bsz[2] = {0, 0};
+    if (dist_as_ring_buf_sizes(numel, W, (int64_t)es, is_lowp ? 1 : 0, (uint8_t *)bsz, 16) != 0) {
+        rt_dist_abort_group(pg);
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "ring scratch size overflow");
+    }
+    uint8_t *work = is_lowp ? (uint8_t *)malloc(bsz[0] ? (size_t)bsz[0] : 1u) : buf;
+    uint8_t *tmp = (uint8_t *)malloc(bsz[1] ? (size_t)bsz[1] : 1u);
+    if (!work || !tmp) {
+        rt_dist_abort_group(pg);
+        free(tmp);
+        if (is_lowp) free(work);
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "ring scratch alloc failed");
+    }
+    RtDtype rdt = is_lowp ? DT_F32 : dt;
+    size_t res = is_lowp ? sizeof(float) : es;
+    if (is_lowp) dist_lowp_to_f32(buf, (float *)work, numel, dt);
+    if (red_op == 1) dist_premul_mean_inplace(work, numel, rdt, W);
+    for (int s = 0; s < W - 1; ++s) {
+        int64_t stp[4] = {0};
+        (void)dist_as_ring_step(numel, (int64_t)r | ((int64_t)s << 16), W, (uint8_t *)stp, 32);
+        bool timed_out = false;
+        if (!dist_ring_sendrecv(pg->send_fd, work + (size_t)stp[0] * res, (size_t)stp[1] * res,
+                                pg->recv_fd, tmp, (size_t)stp[3] * res, deadline, &timed_out)) {
+            rt_dist_abort_group(pg);
+            free(tmp);
+            if (is_lowp) free(work);
+            return rt_dist_errf(errcode, errbuf, errsz,
+                                st->poisoned ? "ERR_SESSION_POISONED" : (timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED"),
+                                "%s", what);
+        }
+        dist_reduce_inplace(work + (size_t)stp[2] * res, tmp, stp[3], rdt, red_op);
+    }
+    if (is_lowp) {
+        int64_t ms = dist_chunk_start(numel, r, W), me = dist_chunk_end(numel, r, W);
+        dist_f32_to_lowp((const float *)work + ms, buf + (size_t)ms * es, me - ms, dt, 1);
+        free(work);
+    }
+    free(tmp);
+    return true;
+}
+
 static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
                                    uint64_t in_h, uint64_t into_h, uint64_t *out_h,
                                    char *errcode, char *errbuf, size_t errsz) {
@@ -1792,11 +1771,8 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
     if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale input handle");
-    int red_op = -1;
-    if (strcmp(op_str, "sum") == 0) red_op = 0;
-    else if (strcmp(op_str, "mean") == 0) red_op = 1;
-    else if (strcmp(op_str, "max") == 0) red_op = 2;
-    else return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported allreduce op: %s", op_str);
+    int red_op = op_str ? (int)dist_as_parse_redop((const uint8_t *)op_str, (int64_t)strlen(op_str), 1) : -1;
+    if (red_op < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported allreduce op: %s", op_str);
     ncclDataType_t ndt = ncclFloat32;
     if (pg->is_nccl) {
         if (!rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
@@ -1886,111 +1862,17 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
     int W = pg->world_size;
     int r = pg->rank;
     if (W >= 2 && in->numel > 0) {
-        int64_t max_chunk = (in->numel / (int64_t)W) + ((in->numel % (int64_t)W) ? 1 : 0);
-        bool is_lowp = (in->dtype == DT_F16 || in->dtype == DT_BF16);
-        if (is_lowp) {
-            size_t f32_bytes = 0, tmp_bytes = 0;
-            if (__builtin_mul_overflow((size_t)in->numel, sizeof(float), &f32_bytes) ||
-                __builtin_mul_overflow((size_t)max_chunk, sizeof(float), &tmp_bytes)) {
-                rt_dist_abort_group(pg);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator size overflow");
-            }
-            float *f32_acc = (float *)malloc(f32_bytes > 0 ? f32_bytes : 1);
-            float *tmp_f32 = (float *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
-            if (!f32_acc || !tmp_f32) {
-                rt_dist_abort_group(pg);
-                free(tmp_f32);
-                free(f32_acc);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator alloc failed");
-            }
-            dist_lowp_to_f32(buf, f32_acc, in->numel, in->dtype);
-            if (red_op == 1) dist_premul_mean_inplace(f32_acc, in->numel, DT_F32, W);
-            /* Phase 1: Reduce-Scatter (W-1 steps) in FP32 -> rank r holds reduced chunk r */
-            for (int s = 0; s < W - 1; ++s) {
-                int sc = (r - s - 1 + W * 2) % W;
-                int rc = (r - s - 2 + W * 2) % W;
-                int64_t ss = dist_chunk_start(in->numel, sc, W);
-                int64_t se = dist_chunk_end(in->numel, sc, W);
-                int64_t rs = dist_chunk_start(in->numel, rc, W);
-                int64_t re = dist_chunk_end(in->numel, rc, W);
-                bool timed_out = false;
-                if (!dist_ring_sendrecv(pg->send_fd, f32_acc + ss, (size_t)(se - ss) * sizeof(float),
-                                        pg->recv_fd, tmp_f32, (size_t)(re - rs) * sizeof(float),
-                                        deadline, &timed_out)) {
-                    rt_dist_abort_group(pg);
-                    free(tmp_f32);
-                    free(f32_acc);
-                    free(buf);
-                    rt_free_slot_idx(st, out_slot);
-                    strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED"
-                                                 : (timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED"));
-                    snprintf(errbuf, errsz, "allreduce phase 1 failed");
-                    return false;
-                }
-                dist_reduce_inplace(f32_acc + rs, tmp_f32, re - rs, DT_F32, red_op);
-            }
-            int64_t my_start = dist_chunk_start(in->numel, r, W);
-            int64_t my_end = dist_chunk_end(in->numel, r, W);
-            dist_f32_to_lowp(f32_acc + my_start, buf + (size_t)my_start * es,
-                             my_end - my_start, in->dtype, 1);
-            free(tmp_f32);
-            free(f32_acc);
-        } else {
-            size_t tmp_bytes = 0;
-            if (__builtin_mul_overflow((size_t)max_chunk, es, &tmp_bytes)) {
-                rt_dist_abort_group(pg);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp size overflow");
-            }
-            uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
-            if (!tmp) {
-                rt_dist_abort_group(pg);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp alloc failed");
-            }
-            if (red_op == 1) dist_premul_mean_inplace(buf, in->numel, in->dtype, W);
-            /* Phase 1: Reduce-Scatter (W-1 steps) -> rank r holds reduced chunk r */
-            for (int s = 0; s < W - 1; ++s) {
-                int sc = (r - s - 1 + W * 2) % W;
-                int rc = (r - s - 2 + W * 2) % W;
-                int64_t ss = dist_chunk_start(in->numel, sc, W);
-                int64_t se = dist_chunk_end(in->numel, sc, W);
-                int64_t rs = dist_chunk_start(in->numel, rc, W);
-                int64_t re = dist_chunk_end(in->numel, rc, W);
-                bool timed_out = false;
-                if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)ss * es, (size_t)(se - ss) * es,
-                                        pg->recv_fd, tmp, (size_t)(re - rs) * es,
-                                        deadline, &timed_out)) {
-                    rt_dist_abort_group(pg);
-                    free(tmp);
-                    free(buf);
-                    rt_free_slot_idx(st, out_slot);
-                    strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED"
-                                                 : (timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED"));
-                    snprintf(errbuf, errsz, "allreduce phase 1 failed");
-                    return false;
-                }
-                dist_reduce_inplace(buf + (size_t)rs * es, tmp, re - rs, in->dtype, red_op);
-            }
-            free(tmp);
+        if (!dist_ring_rs_host(st, pg, buf, in->numel, in->dtype, red_op, deadline, "allreduce phase 1 failed", errcode, errbuf, errsz)) {
+            free(buf);
+            rt_free_slot_idx(st, out_slot);
+            return false;
         }
-        /* Phase 2: All-Gather (W-1 steps) */
         for (int s = 0; s < W - 1; ++s) {
-            int sc = (r - s + W * 2) % W;
-            int rc = (r - s - 1 + W * 2) % W;
-            int64_t ss = dist_chunk_start(in->numel, sc, W);
-            int64_t se = dist_chunk_end(in->numel, sc, W);
-            int64_t rs = dist_chunk_start(in->numel, rc, W);
-            int64_t re = dist_chunk_end(in->numel, rc, W);
+            int64_t stp[4] = {0};
+            (void)dist_as_ring_step(in->numel, (int64_t)r | ((int64_t)s << 16) | (INT64_C(1) << 32), W, (uint8_t *)stp, 32);
             bool timed_out = false;
-            if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)ss * es, (size_t)(se - ss) * es,
-                                    pg->recv_fd, buf + (size_t)rs * es, (size_t)(re - rs) * es,
+            if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)stp[0] * es, (size_t)stp[1] * es,
+                                    pg->recv_fd, buf + (size_t)stp[2] * es, (size_t)stp[3] * es,
                                     deadline, &timed_out)) {
                 rt_dist_abort_group(pg);
                 free(buf);
@@ -2047,13 +1929,10 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
             return false;
         }
         if (into_h) {
-            int64_t total = 0;
-            for (int i = 0; i < W; ++i) total += ag_numels[i];
+            int64_t total = dist_as_ag_check_even((const uint8_t *)ag_numels, (int64_t)((size_t)W * 8u), W, in->numel);
+            if (total < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "DIST_ALLGATHER into requires equal counts");
             RtSlot *out = rt_lookup_handle(st, into_h);
             if (!out || out->dtype != in->dtype || out->numel != total || !out->is_cuda || !in->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE", "bad DIST_ALLGATHER into handle");
-            bool even = true;
-            for (int i = 0; i < W; ++i) if (ag_numels[i] != in->numel) even = false;
-            if (!even) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "DIST_ALLGATHER into requires equal counts");
             if (g_nccl.ncclAllGather((const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
                                      (size_t)in->numel, ndt, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
                 rt_nccl_abort_comm(pg);
@@ -2074,23 +1953,16 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
         return false;
     }
 
-    size_t byte_offsets[RT_DIST_MAX_WORLD];
-    size_t byte_lens[RT_DIST_MAX_WORLD];
-    int64_t total_numel = 0;
-    for (int i = 0; i < W; ++i) {
-        if (numels[i] < 0 ||
-            __builtin_mul_overflow((size_t)total_numel, es, &byte_offsets[i]) ||
-            __builtin_mul_overflow((size_t)numels[i], es, &byte_lens[i]) ||
-            __builtin_add_overflow(total_numel, numels[i], &total_numel)) {
-            rt_dist_abort_group(pg);
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "allgather size overflow");
-        }
-    }
-    size_t total_bytes = 0;
-    if (__builtin_mul_overflow((size_t)total_numel, es, &total_bytes)) {
+    size_t ag_ol[2 * RT_DIST_MAX_WORLD];
+    int64_t total_numel = dist_as_allgather_plan((const uint8_t *)numels, (int64_t)((size_t)W * 8u),
+                                                 (uint8_t *)ag_ol, (int64_t)((size_t)W * 16u), (int64_t)W, (int64_t)es);
+    if (total_numel < 0) {
         rt_dist_abort_group(pg);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "allgather total_bytes overflow");
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "allgather size overflow");
     }
+    const size_t *byte_offsets = ag_ol;
+    const size_t *byte_lens = ag_ol + W;
+    size_t total_bytes = (size_t)total_numel * es;
 
     int out_slot = rt_alloc_slot(st, in->dtype, total_numel, out_h, errbuf, errsz);
     if (out_slot < 0) {
@@ -2157,10 +2029,8 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
     if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale input handle");
-    int red_op = -1;
-    if (strcmp(op_str, "sum") == 0) red_op = 0;
-    else if (strcmp(op_str, "mean") == 0) red_op = 1;
-    else return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported reducescatter op: %s", op_str);
+    int red_op = op_str ? (int)dist_as_parse_redop((const uint8_t *)op_str, (int64_t)strlen(op_str), 0) : -1;
+    if (red_op < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported reducescatter op: %s", op_str);
     ncclDataType_t ndt = ncclFloat32;
     if (pg->is_nccl) {
         if (!rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
@@ -2246,98 +2116,13 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
     }
 
     if (W >= 2 && in->numel > 0) {
-        int64_t max_chunk = (in->numel / (int64_t)W) + ((in->numel % (int64_t)W) ? 1 : 0);
-        bool is_lowp = (in->dtype == DT_F16 || in->dtype == DT_BF16);
-        if (is_lowp) {
-            size_t f32_bytes = 0, tmp_bytes = 0;
-            if (__builtin_mul_overflow((size_t)in->numel, sizeof(float), &f32_bytes) ||
-                __builtin_mul_overflow((size_t)max_chunk, sizeof(float), &tmp_bytes)) {
-                rt_dist_abort_group(pg);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator size overflow");
-            }
-            float *f32_acc = (float *)malloc(f32_bytes > 0 ? f32_bytes : 1);
-            float *tmp_f32 = (float *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
-            if (!f32_acc || !tmp_f32) {
-                rt_dist_abort_group(pg);
-                free(tmp_f32);
-                free(f32_acc);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator alloc failed");
-            }
-            dist_lowp_to_f32(buf, f32_acc, in->numel, in->dtype);
-            if (red_op == 1) dist_premul_mean_inplace(f32_acc, in->numel, DT_F32, W);
-            for (int s = 0; s < W - 1; ++s) {
-                int sc = (r - s - 1 + W * 2) % W;
-                int rc = (r - s - 2 + W * 2) % W;
-                int64_t ss = dist_chunk_start(in->numel, sc, W);
-                int64_t se = dist_chunk_end(in->numel, sc, W);
-                int64_t rs = dist_chunk_start(in->numel, rc, W);
-                int64_t re = dist_chunk_end(in->numel, rc, W);
-                bool timed_out = false;
-                if (!dist_ring_sendrecv(pg->send_fd, f32_acc + ss, (size_t)(se - ss) * sizeof(float),
-                                        pg->recv_fd, tmp_f32, (size_t)(re - rs) * sizeof(float),
-                                        deadline, &timed_out)) {
-                    rt_dist_abort_group(pg);
-                    free(tmp_f32);
-                    free(f32_acc);
-                    free(buf);
-                    rt_free_slot_idx(st, out_slot);
-                    strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED"
-                                                 : (timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED"));
-                    snprintf(errbuf, errsz, "reducescatter ring step failed");
-                    return false;
-                }
-                dist_reduce_inplace(f32_acc + rs, tmp_f32, re - rs, DT_F32, red_op);
-            }
-            dist_f32_to_lowp(f32_acc + my_start, buf + (size_t)my_start * es,
-                             my_numel, in->dtype, 1);
-            free(tmp_f32);
-            free(f32_acc);
-        } else {
-            size_t tmp_bytes = 0;
-            if (__builtin_mul_overflow((size_t)max_chunk, es, &tmp_bytes)) {
-                rt_dist_abort_group(pg);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp size overflow");
-            }
-            uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
-            if (!tmp) {
-                rt_dist_abort_group(pg);
-                free(buf);
-                rt_free_slot_idx(st, out_slot);
-                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp alloc failed");
-            }
-            if (red_op == 1) dist_premul_mean_inplace(buf, in->numel, in->dtype, W);
-            for (int s = 0; s < W - 1; ++s) {
-                int sc = (r - s - 1 + W * 2) % W;
-                int rc = (r - s - 2 + W * 2) % W;
-                int64_t ss = dist_chunk_start(in->numel, sc, W);
-                int64_t se = dist_chunk_end(in->numel, sc, W);
-                int64_t rs = dist_chunk_start(in->numel, rc, W);
-                int64_t re = dist_chunk_end(in->numel, rc, W);
-                bool timed_out = false;
-                if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)ss * es, (size_t)(se - ss) * es,
-                                        pg->recv_fd, tmp, (size_t)(re - rs) * es,
-                                        deadline, &timed_out)) {
-                    rt_dist_abort_group(pg);
-                    free(tmp);
-                    free(buf);
-                    rt_free_slot_idx(st, out_slot);
-                    strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED"
-                                                 : (timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED"));
-                    snprintf(errbuf, errsz, "reducescatter ring step failed");
-                    return false;
-                }
-                dist_reduce_inplace(buf + (size_t)rs * es, tmp, re - rs, in->dtype, red_op);
-            }
-            free(tmp);
-            if (red_op == 1 && (in->dtype == DT_I32 || in->dtype == DT_I64)) {
-                dist_scale_mean_inplace(buf + (size_t)my_start * es, my_numel, in->dtype, W);
-            }
+        if (!dist_ring_rs_host(st, pg, buf, in->numel, in->dtype, red_op, deadline, "reducescatter ring step failed", errcode, errbuf, errsz)) {
+            free(buf);
+            rt_free_slot_idx(st, out_slot);
+            return false;
+        }
+        if (red_op == 1 && (in->dtype == DT_I32 || in->dtype == DT_I64)) {
+            dist_scale_mean_inplace(buf + (size_t)my_start * es, my_numel, in->dtype, W);
         }
     }
 
@@ -2569,20 +2354,21 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
      * would read past them, and more would silently drop splits for ranks that
      * do not exist. */
     if (n_splits != W) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all_v got %d splits for world size %d", n_splits, W);
-    int64_t send_off[RT_DIST_MAX_WORLD];
-    int64_t recv_off[RT_DIST_MAX_WORLD];
-    int64_t send_tot = 0, recv_tot = 0;
-    for (int i = 0; i < W; ++i) {
-        if (send_splits[i] < 0 || recv_splits[i] < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "negative split in all_to_all_v");
-        send_off[i] = send_tot;
-        recv_off[i] = recv_tot;
-        if (__builtin_add_overflow(send_tot, send_splits[i], &send_tot) ||
-            __builtin_add_overflow(recv_tot, recv_splits[i], &recv_tot))
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "split sum overflow in all_to_all_v");
-    }
-    if (send_tot != in->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "send_splits sum (%" PRId64 ") != input numel (%" PRId64 ")", send_tot, in->numel);
-    if (send_splits[r] != recv_splits[r]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "self send_split != self recv_split");
-    size_t es = rt_dtype_size(in->dtype);
+    int64_t sp_pair[2 * RT_DIST_MAX_WORLD], offs_pair[2 * RT_DIST_MAX_WORLD];
+    memcpy(sp_pair, send_splits, (size_t)W * sizeof(int64_t));
+    memcpy(sp_pair + W, recv_splits, (size_t)W * sizeof(int64_t));
+    DistA2avCtx actx = { W, r, (int64_t)rt_dtype_size(in->dtype), in->numel, -1, 0, 0, 0 };
+    int64_t prc = dist_as_a2av_plan((uint8_t *)&actx, (int64_t)sizeof(actx),
+                                    (const uint8_t *)sp_pair, (int64_t)((size_t)W * 16u),
+                                    (uint8_t *)offs_pair, (int64_t)((size_t)W * 16u));
+    if (prc == -1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "negative split in all_to_all_v");
+    if (prc == -3) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "split sum overflow in all_to_all_v");
+    if (prc == -4) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "send_splits sum != input numel (%" PRId64 ")", in->numel);
+    if (prc != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "self send_split != self recv_split");
+    const int64_t *send_off = offs_pair;
+    const int64_t *recv_off = offs_pair + W;
+    int64_t recv_tot = actx.out_recv_tot;
+    size_t es = (size_t)actx.es;
     if (es == 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported dtype for all_to_all_v");
     ncclDataType_t ndt = ncclFloat32;
     if (pg->is_nccl) {
@@ -2719,21 +2505,11 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             cur_len = (size_t)rlen64;
 
             int src = (r - step - 1 + W * 2) % W;
-            const int64_t *peer_splits = (const int64_t *)cur_pkt;
-            int64_t peer_off_r = 0, peer_tot = 0;
-            size_t peer_bytes = 0, peer_off_bytes = 0;
-            bool ok_splits = true;
-            for (int j = 0; j < W; ++j) {
-                if (peer_splits[j] < 0) { ok_splits = false; break; }
-                if (j < r && __builtin_add_overflow(peer_off_r, peer_splits[j], &peer_off_r)) { ok_splits = false; break; }
-                if (__builtin_add_overflow(peer_tot, peer_splits[j], &peer_tot)) { ok_splits = false; break; }
-            }
-            if (ok_splits && (__builtin_mul_overflow((size_t)peer_tot, es, &peer_bytes) ||
-                              __builtin_mul_overflow((size_t)peer_off_r, es, &peer_off_bytes))) {
-                ok_splits = false;
-            }
-            if (!ok_splits || peer_splits[r] != recv_splits[src] ||
-                hdr_bytes > cur_len || peer_bytes != cur_len - hdr_bytes) {
+            int64_t pob = (hdr_bytes <= cur_len)
+                ? dist_as_a2av_peer_verify((const uint8_t *)&actx, (int64_t)sizeof(actx),
+                                           cur_pkt, (int64_t)hdr_bytes, recv_splits[src], (int64_t)(cur_len - hdr_bytes))
+                : -1;
+            if (pob < 0) {
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
@@ -2741,7 +2517,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             }
             if (recv_splits[src] > 0) {
                 memcpy(rbuf + (size_t)recv_off[src] * es,
-                       cur_pkt + hdr_bytes + peer_off_bytes,
+                       cur_pkt + hdr_bytes + (size_t)pob,
                        (size_t)recv_splits[src] * es);
             }
         }
@@ -2767,10 +2543,9 @@ static bool rt_dist_all_to_all(RtState *st, int pg_id, int64_t seq_num, uint64_t
     RtSlot *in = rt_lookup_handle(st, in_h);
     if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "invalid input handle");
     int W = pg->world_size;
-    if (W <= 0 || W > RT_DIST_MAX_WORLD || (in->numel % (int64_t)W) != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all requires input numel divisible by world_size");
-    int64_t chunk = in->numel / (int64_t)W;
     int64_t splits[RT_DIST_MAX_WORLD];
-    for (int i = 0; i < W; ++i) splits[i] = chunk;
+    if (dist_as_a2a_equal_splits(in->numel, (int64_t)W, (uint8_t *)splits, (int64_t)sizeof(splits)) < 0)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all requires input numel divisible by world_size");
     return rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, W, splits, splits, out_h, errcode, errbuf, errsz);
 }
 
@@ -2789,30 +2564,17 @@ enum {
 
 static inline bool rt_dist_parse_qmode(const char *s, int *out_qmode) {
     if (!s) return false;
-    if (strcmp(s, "f32") == 0) { *out_qmode = RT_DIST_Q_F32; return true; }
-    if (strcmp(s, "bf16") == 0) { *out_qmode = RT_DIST_Q_BF16; return true; }
-    if (strcmp(s, "f16") == 0) { *out_qmode = RT_DIST_Q_F16; return true; }
-    if (strcmp(s, "int8") == 0) { *out_qmode = RT_DIST_Q_INT8; return true; }
-    return false;
+    int64_t r = dist_as_parse_qmode((const uint8_t *)s, (int64_t)strlen(s));
+    if (r < 0) return false;
+    *out_qmode = (int)r;
+    return true;
 }
 
 static inline bool rt_dist_quant_split_bytes(int64_t nelem, int qmode, int64_t row_dim, size_t *out_bytes) {
-    if (nelem < 0) return false;
-    if (nelem == 0) {
-        *out_bytes = 0;
-        return true;
-    }
-    if (qmode == RT_DIST_Q_BF16 || qmode == RT_DIST_Q_F16) {
-        return !__builtin_mul_overflow((size_t)nelem, (size_t)2u, out_bytes);
-    }
-    if (qmode == RT_DIST_Q_INT8) {
-        if (row_dim <= 0 || (nelem % row_dim) != 0) return false;
-        size_t nrows = (size_t)(nelem / row_dim);
-        size_t row_bytes = 0;
-        if (__builtin_add_overflow((size_t)row_dim, (size_t)8u, &row_bytes)) return false;
-        return !__builtin_mul_overflow(nrows, row_bytes, out_bytes);
-    }
-    return false;
+    int64_t r = dist_as_quant_split_bytes(nelem, (int64_t)qmode, row_dim);
+    if (r < 0) return false;
+    *out_bytes = (size_t)r;
+    return true;
 }
 
 static inline uint8_t rt_dist_quant_int8_f32_scalar(float v, float mn, float inv_scale) {
@@ -3038,13 +2800,9 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
             return false;
         }
         if (out_wire_bytes) {
-            uint64_t peer_elems = 0;
-            if (W0 >= 2 && n_splits == W0 && send_splits && r0 >= 0 && r0 < W0) {
-                for (int p = 0; p < W0; ++p) {
-                    if (p != r0 && send_splits[p] > 0) peer_elems += (uint64_t)send_splits[p];
-                }
-            }
-            *out_wire_bytes = peer_elems * (uint64_t)es0;
+            *out_wire_bytes = (n_splits == W0 && send_splits)
+                ? (uint64_t)dist_as_peer_wire_bytes((const uint8_t *)send_splits, (int64_t)((size_t)W0 * 8u), W0, r0, (int64_t)es0)
+                : 0u;
         }
         return true;
     }
@@ -3062,22 +2820,25 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid all_to_all_v_quant world, splits, or row_dim");
     if (qmode == RT_DIST_Q_INT8 && row_dim < 3) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "int8 all_to_all_v_quant requires row_dim >= 3 (use bf16 or f16 for smaller rows)");
 
-    int64_t send_off[RT_DIST_MAX_WORLD];
-    int64_t recv_off[RT_DIST_MAX_WORLD];
-    int64_t send_tot = 0, recv_tot = 0;
-    for (int i = 0; i < W; ++i) {
-        if (send_splits[i] < 0 || recv_splits[i] < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "negative split in all_to_all_v_quant");
-        if (qmode == RT_DIST_Q_INT8 &&
-            ((send_splits[i] % row_dim) != 0 || (recv_splits[i] % row_dim) != 0))
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "int8 all_to_all_v_quant splits must be divisible by row_dim");
-        send_off[i] = send_tot;
-        recv_off[i] = recv_tot;
-        if (__builtin_add_overflow(send_tot, send_splits[i], &send_tot) ||
-            __builtin_add_overflow(recv_tot, recv_splits[i], &recv_tot))
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "split sum overflow in all_to_all_v_quant");
-    }
-    if (send_tot != in->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "send_splits sum (%" PRId64 ") != input numel (%" PRId64 ")", send_tot, in->numel);
-    if (send_splits[r] != recv_splits[r]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "self send_split != self recv_split");
+    int64_t qsp[2 * RT_DIST_MAX_WORLD], qoffs[3 * RT_DIST_MAX_WORLD];
+    memcpy(qsp, send_splits, (size_t)W * sizeof(int64_t));
+    memcpy(qsp + W, recv_splits, (size_t)W * sizeof(int64_t));
+    DistA2avCtx qctx = { W, r, 4, in->numel, qmode, row_dim, 0, 0 };
+    int64_t qrc = dist_as_a2av_plan((uint8_t *)&qctx, (int64_t)sizeof(qctx),
+                                    (const uint8_t *)qsp, (int64_t)((size_t)W * 16u),
+                                    (uint8_t *)qoffs, (int64_t)((size_t)W * 24u));
+    if (qrc == -1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "negative split in all_to_all_v_quant");
+    if (qrc == -2) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "int8 all_to_all_v_quant splits must be divisible by row_dim");
+    if (qrc == -3) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "split sum overflow in all_to_all_v_quant");
+    if (qrc == -4) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "send_splits sum != input numel (%" PRId64 ")", in->numel);
+    if (qrc == -5) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "self send_split != self recv_split");
+    if (qrc != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all_v_quant wire payload overflow");
+    const int64_t *send_off = qoffs;
+    const int64_t *recv_off = qoffs + W;
+    const int64_t *wire_splits = qoffs + 2 * W;
+    int64_t recv_tot = qctx.out_recv_tot;
+    size_t hdr_bytes = (size_t)W * sizeof(int64_t);
+    size_t wire_payload_bytes = (size_t)qctx.out_wire_bytes;
 
     size_t send_bytes = in->nbytes;
     uint8_t *send_stage = in->is_cuda ? (uint8_t *)malloc(send_bytes ? send_bytes : 1u) : NULL;
@@ -3086,22 +2847,6 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
     if (in->is_cuda && !dist_slot_to_host(st, in, send_stage, send_bytes, errcode, errbuf, errsz)) {
         free(send_stage);
         return false;
-    }
-
-    /* Validate self slice finiteness for int8 and pre-compress peer slices.
-     * Any non-finite value is propagated through preflight (meta1 = -row_dim)
-     * so all ranks fail fast with ERR_INVALID_ARG without stalling or aborting pg. */
-    int64_t wire_splits[RT_DIST_MAX_WORLD];
-    size_t hdr_bytes = (size_t)W * sizeof(int64_t);
-    size_t wire_payload_bytes = 0;
-    for (int p = 0; p < W; ++p) {
-        wire_splits[p] = (p == r) ? 0 : send_splits[p];
-        size_t sb = 0;
-        if (!rt_dist_quant_split_bytes(wire_splits[p], qmode, row_dim, &sb) ||
-            __builtin_add_overflow(wire_payload_bytes, sb, &wire_payload_bytes)) {
-            free(send_stage);
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all_v_quant wire payload overflow");
-        }
     }
 
     bool local_finite_ok = true;
@@ -3225,34 +2970,18 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
             cur_len = (size_t)rlen64;
 
             int src = (r - step - 1 + W * 2) % W;
-            const int64_t *peer_splits = (const int64_t *)(const void *)cur_pkt;
-            size_t peer_bytes = 0, peer_off_bytes = 0;
-            bool ok_splits = true;
-            for (int j = 0; j < W; ++j) {
-                size_t jb = 0;
-                if (peer_splits[j] < 0 ||
-                    !rt_dist_quant_split_bytes(peer_splits[j], qmode, row_dim, &jb)) {
-                    ok_splits = false;
-                    break;
-                }
-                if (j < r && __builtin_add_overflow(peer_off_bytes, jb, &peer_off_bytes)) {
-                    ok_splits = false;
-                    break;
-                }
-                if (__builtin_add_overflow(peer_bytes, jb, &peer_bytes)) {
-                    ok_splits = false;
-                    break;
-                }
-            }
-            if (!ok_splits || peer_splits[r] != recv_splits[src] ||
-                hdr_bytes > cur_len || peer_bytes != cur_len - hdr_bytes) {
+            int64_t pob = (hdr_bytes <= cur_len)
+                ? dist_as_a2av_peer_verify((const uint8_t *)&qctx, (int64_t)sizeof(qctx),
+                                           cur_pkt, (int64_t)hdr_bytes, recv_splits[src], (int64_t)(cur_len - hdr_bytes))
+                : -1;
+            if (pob < 0) {
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
                 return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_MISMATCH", "all_to_all_v_quant split mismatch from rank %d", src);
             }
             if (recv_splits[src] > 0) {
-                rt_dist_quant_unpack_buf(cur_pkt + hdr_bytes + peer_off_bytes,
+                rt_dist_quant_unpack_buf(cur_pkt + hdr_bytes + (size_t)pob,
                                          recv_splits[src], qmode, row_dim,
                                          rbuf + recv_off[src]);
             }

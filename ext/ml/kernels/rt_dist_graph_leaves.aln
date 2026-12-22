@@ -1,0 +1,336 @@
+;;; ext/ml/kernels/rt_dist_graph_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_dist_graph.h.
+;;;
+;;; Implements FNV-1a schedule hashing, 48-byte RtDgRec & final-step hashing, pending-abort verb gating,
+;;; opt-in / mark-stride / timeout policies, overflow-safe mark-table growth, commit/abort group masks,
+;;; pure one-shot batch eligibility, capture mode/shape checks, and replay-wait watch/timeout resolution.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist_graph.h).
+(def xa-dg-layout-src ()
+  '(
+    ;; Pinned captured collective record matching C RtDgRec (48 bytes).
+    (struct-layout DgRec
+      (pg u32) (op u32)
+      (seq i64) (numel i64)
+      (dtype u32) (meta u32)
+      (kind u32) (n u32)
+      (aux u64))
+
+    ;; Pinned replay-wait poll decision state (192 bytes, 24 i64 fields).
+    ;; span_mask holds the incrementally accumulated unmarked-collective group mask since span_start.
+    (struct-layout DgWaitState
+      (ci_pg i64) (span_mask i64) (span_start i64) (pre_done i64)
+      (sparse_any i64) (sparse_tail i64) (sparse_tail_pg i64) (sparse_tail_mask i64)
+      (tail_live i64) (oe i64) (oe_pg i64) (os_exp i64)
+      (now i64) (clk i64) (nowatch i64) (nowatch_ms i64)
+      (ci_mark_nonnull i64)
+      (out_watch_mask i64) (out_watch_tmo i64) (out_watch_pg i64)
+      (out_cpg i64) (out_timeout i64) (out_expired i64) (out_err_mask i64))))
+
+;; FNV-1a schedule hashing, record folding, and unsigned division helpers.
+(def xa-dg-hash-src ()
+  '(
+    ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
+    (def- dg_udiv64 ((a i64) (b i64)) -> i64
+      (if (or (= b 0) (u< a b)) (return 0))
+      (let* ((sh i64 (- (clz b) (clz a)))
+             (d i64 (shl b sh))
+             (q i64 0)
+             (rem i64 a)
+             (k i64 sh))
+        (while (>= k 0)
+          (set! q (shl q 1))
+          (if (u>= rem d)
+            (progn
+              (set! rem (- rem d))
+              (set! q (bit-or q 1))))
+          (set! d (shr d 1))
+          (set! k (- k 1)))
+        (return q)))
+
+    ;; Parses strict unsigned decimal integer in [lo, hi]; returns parsed value or -1 on error.
+    (def- dg_parse_u64_range ((s (slice u8)) (lo i64) (hi i64)) -> i64
+      (let ((n i64 (len s)))
+        (if (<= n 0) (return -1))
+        (let ((i i64 0) (v i64 0))
+          (while (< i n)
+            (let ((d i64 (- (at s i) 48)))
+              (if (or (< d 0) (> d 9)) (return -1))
+              (if (or (> v 922337203685477580)
+                      (and (= v 922337203685477580) (> d 7)))
+                (return -1))
+              (set! v (+ (* v 10) d)))
+            (set! i (+ i 1)))
+          (if (or (< v lo) (> v hi)) (return -1))
+          (return v))))
+
+    ;; Bit-exact 64-bit FNV-1a over buf[0..len(buf)), using FNV offset basis when seed == 0.
+    (def dg_as_fnv1a ((buf (slice u8)) (seed i64)) -> i64
+      (let ((h i64 (if (!= seed 0) seed 1469598103934665603))
+            (i i64 0)
+            (n i64 (len buf)))
+        (while (< i n)
+          (set! h (* (bit-xor h (at buf i)) 1099511628211))
+          (set! i (+ i 1)))
+        (return h)))
+
+    ;; Exact rt_dg_hash63: FNV-1a of 8-byte little-endian extra over h (or FNV offset basis), masked to 63 bits.
+    (def dg_as_hash63 ((h i64) (extra i64)) -> i64
+      (let ((acc i64 (if (!= h 0) h 1469598103934665603))
+            (k i64 0))
+        (while (< k 8)
+          (let ((b i64 (bit-and (shr extra (shl k 3)) 255)))
+            (set! acc (* (bit-xor acc b) 1099511628211)))
+          (set! k (+ k 1)))
+        (return (bit-and acc 9223372036854775807))))
+
+    ;; Transport kind folded into capture record: only collectives on V itself fold transport kind.
+    (def dg_as_rec_kind ((dg_pg i64) (pg_id i64) (kind i64)) -> i64
+      (let ((v i64 (if (>= dg_pg 0) dg_pg pg_id)))
+        (return (if (= v pg_id) kind 0))))
+
+    ;; Folds a 48-byte RtDgRec into prev_hash via FNV-1a.
+    (def dg_as_fold_rec ((rec (slice u8)) (prev_hash i64)) -> i64
+      (if (< (len rec) (sizeof DgRec)) (return prev_hash))
+      (return (call-leaf dg_as_fnv1a rec prev_hash)))
+
+    ;; Folds final-step 8-byte record {has_chan ? 9 : 10, has_chan ? 1 : 0} into prev_hash via FNV-1a.
+    (def dg_as_fold_final ((prev_hash i64) (has_chan i64)) -> i64
+      (let* ((w0 i64 (if (!= has_chan 0) 9 10))
+             (w1 i64 (if (!= has_chan 0) 1 0))
+             (extra i64 (bit-or w0 (shl w1 32)))
+             (acc i64 (if (!= prev_hash 0) prev_hash 1469598103934665603))
+             (k i64 0))
+        (while (< k 8)
+          (let ((b i64 (bit-and (shr extra (shl k 3)) 255)))
+            (set! acc (* (bit-xor acc b) 1099511628211)))
+          (set! k (+ k 1)))
+        (return acc)))))
+
+;; Verb gating, policy resolution, mark capacity, batching, capture mode, and replay-wait watch scheduling.
+(def xa-dg-policy-a-src ()
+  '(
+    ;; Parses reduction op ("sum"->0, "mean"->1, "max"->2 when allow_max!=0) or -1.
+    (def dg_as_parse_redop ((s (slice u8)) (allow_max i64)) -> i64
+      (let ((n i64 (len s)))
+        (if (= n 3)
+          (let ((c0 i64 (at s 0)) (c1 i64 (at s 1)) (c2 i64 (at s 2)))
+            (if (and (= c0 115) (= c1 117) (= c2 109)) (return 0))
+            (if (and (!= allow_max 0) (= c0 109) (= c1 97) (= c2 120)) (return 2))
+            (return -1)))
+        (if (and (= n 4) (= (load-u32 s 0) 1851876717)) (return 1))
+        (return -1)))
+
+    ;; Classifies whether verb is refused while an aborted capture's peers remain pending.
+    (def dg_as_pending_refuses ((verb (slice u8))) -> i64
+      (let ((n i64 (len verb)))
+        (if (and (>= n 5) (= (load-u32 verb 0) 1279476558) (= (at verb 4) 95))
+          (return (if (and (= n 14) (= (load-u64 verb 0) 5570745340661023566)
+                           (= (load-u32 verb 8) 1498636109) (= (load-u16 verb 12) 17230))
+                    0 1)))
+        (if (and (>= n 7) (= (load-u32 verb 0) 1296125004)
+                 (= (load-u16 verb 4) 13121) (= (at verb 6) 95))
+          (progn
+            (if (and (= n 11) (= (load-u64 verb 0) 5287000843118267468)
+                     (= (load-u16 verb 8) 18766) (= (at verb 10) 84)) (return 1))
+            (if (and (= n 10) (= (load-u64 verb 0) 5935519189459618892)
+                     (= (load-u16 verb 8) 20053)) (return 1))
+            (return 0)))
+        (if (and (>= n 5) (= (load-u32 verb 0) 1414744388) (= (at verb 4) 95))
+          (progn
+            (if (and (= n 9) (= (load-u64 verb 0) 5282240086737635652) (= (at verb 8) 84)) (return 0))
+            (if (and (= n 10) (= (load-u64 verb 0) 6143268741960649028) (= (load-u16 verb 8) 21580)) (return 0))
+            (if (and (= n 12) (= (load-u64 verb 0) 6865544527316470084) (= (load-u32 verb 8) 1330007625)) (return 0))
+            (if (and (= n 12) (= (load-u64 verb 0) 6000277254768380228) (= (load-u32 verb 8) 1498370644)) (return 0))
+            (if (and (= n 16) (= (load-u64 verb 0) 4706903035317799236) (= (load-u64 verb 8) 6001981368825759824)) (return 0))
+            (if (and (= n 16) (= (load-u64 verb 0) 4706903035317799236) (= (load-u64 verb 8) 5641111829848475728)) (return 0))
+            (if (and (= n 17) (= (load-u64 verb 0) 4706903035317799236) (= (load-u64 verb 8) 5495026299772553296) (= (at verb 16) 69)) (return 0))
+            (return 1)))
+        (return 0)))
+
+    ;; Advertised graph-collective opt-in (RtFxHdr.graph_req): 1 or 0.
+    (def dg_as_req_optin ((is_nccl i64) (has_ev_fn i64) (graph_req i64) (env_on i64)) -> i64
+      (if (or (= is_nccl 0) (= has_ev_fn 0)) (return 0))
+      (if (or (> graph_req 0) (and (= graph_req 0) (!= env_on 0))) (return 1))
+      (return 0))
+
+    ;; Effective mark stride for pg_id; stored_gen = stored_stride | (gen_match << 32).
+    (def dg_as_mark_stride ((pg_id i64) (lw_ms i64) (os_marks i64) (stored_gen i64) (env (slice u8))) -> i64
+      (if (or (< pg_id 0) (>= pg_id 16) (<= lw_ms 0) (!= os_marks 0)) (return 1))
+      (let ((stored i64 (bit-and stored_gen 4294967295))
+            (gmatch i64 (shr stored_gen 32)))
+        (if (and (> stored 0) (!= gmatch 0)) (return stored))
+        (let ((v i64 (call-leaf dg_parse_u64_range env 1 65536)))
+          (return (if (>= v 1) v 1)))))
+
+    ;; Effective per-collective timeout_ms for pg (env ALIEN_ML_NCCL_TIMEOUT_MS overrides when >= 0).
+    (def dg_as_timeout_ms ((pg_tmo i64) (env (slice u8))) -> i64
+      (let ((tmo i64 (if (> pg_tmo 0) pg_tmo 5000))
+            (ov i64 (call-leaf dg_parse_u64_range env 0 9223372036854775807)))
+        (return (if (>= ov 0) ov tmo))))
+
+    ;; Overflow-safe next capacity for replay mark table; returns new cap, or 0 on overflow.
+    (def dg_as_next_marks_cap ((n_marks i64) (cap_marks i64)) -> i64
+      (if (u> n_marks 4294967293) (return 0))
+      (let ((need i64 (+ n_marks 2)))
+        (if (u<= need cap_marks) (return cap_marks))
+        (let ((nc i64 (if (!= cap_marks 0) cap_marks 64)))
+          (if (u> nc 2147483647) (return 0))
+          (while (u< nc need)
+            (if (u> nc 2147483647) (return 0))
+            (set! nc (shl nc 1)))
+          (if (u> nc 1152921504606846975) (return 0))
+          (return nc))))
+
+    ;; Returns 1 iff graph captured collectives of any group other than verification group pg.
+    (def dg_as_needs_commit ((pg i64) (used_mask i64)) -> i64
+      (if (or (< pg 0) (>= pg 16)) (return 0))
+      (return (if (!= (bit-and used_mask (bit-not (shl 1 pg))) 0) 1 0)))
+
+    ;; Returns bitmask of all groups a failed replay must abort.
+    (def dg_as_abort_set ((pg i64) (used_mask i64)) -> i64
+      (if (!= (call-leaf dg_as_needs_commit pg used_mask) 0)
+        (return (bit-or used_mask (shl 1 pg)))
+        (return used_mask)))))
+
+;; One-shot batching, capture prologue/mode, and O(1) replay-wait watch/timeout resolution.
+(def xa-dg-policy-b-src ()
+  '(
+    ;; Returns 1 iff pure one-shot graph replays can pipeline up to 32 launches per wait.
+    ;; flags: bit0=repeat>1, bit1=gid_ok, bit2=disqualified, bit3=os_marks_env, bit4=env_zero, bit5=os_mask_nz,
+    ;;        bit6=has_replay_marks, bit7=tracked_no_marks (O(1) fast path when graph tracks has_replay_marks).
+    (def dg_as_can_batch_os ((n i64) (os_gcolls i64) (flags i64) (marks (slice u8))) -> i64
+      (if (or (<= n 0) (u> n 1048576) (!= os_gcolls n)
+              (= (bit-and flags 1) 0) (= (bit-and flags 2) 0)
+              (!= (bit-and flags 4) 0) (!= (bit-and flags 8) 0)
+              (!= (bit-and flags 16) 0) (= (bit-and flags 32) 0)
+              (!= (bit-and flags 64) 0))
+        (return 0))
+      (if (!= (bit-and flags 128) 0) (return 1))
+      (let ((need i64 (shl n 4)))
+        (if (or (< (len marks) 0) (< (len marks) need)) (return 0))
+        (let ((i i64 0))
+          (while (< i need)
+            (if (!= (load-u64 marks i) 0) (return 0))
+            (set! i (+ i 8))))
+        (return 1)))
+
+    ;; Overflow-checked AllGather total output numel (numel * W), or -1 on overflow.
+    (def dg_as_allgather_total ((numel i64) (w i64)) -> i64
+      (if (or (< numel 0) (<= w 0)) (return -1))
+      (if (= numel 0) (return 0))
+      (if (!= (umulh numel w) 0) (return -1))
+      (let ((p i64 (* numel w)))
+        (return (if (< p 0) -1 p))))
+
+    ;; Validates ReduceScatter divisibility (numel % W == 0) and returns chunk = numel / W, or -1 if uneven.
+    (def dg_as_reducescatter_chunk ((numel i64) (w i64)) -> i64
+      (if (or (< numel 0) (<= w 0)) (return -1))
+      (let* ((q i64 (call-leaf dg_udiv64 numel w))
+             (rem i64 (- numel (* q w))))
+        (return (if (= rem 0) q -1))))
+
+    ;; Validates rt_dg_capture_prologue preconditions:
+    ;; flags: bit0=is_nccl&&comm, bit1=world>1, bit2=fx_enabled, bit3=negotiated, bit4=has_ev_fn,
+    ;;        bit5=dg_declared, bit6=within_v.
+    ;; Returns 0 ok, -1 not nccl, -2 fx disabled, -3 not negotiated, -4 undeclared multi-group, -5 not within V, -6 max colls.
+    (def dg_as_prologue_check ((flags i64) (dg_pg i64) (pg_id i64) (dg_n i64)) -> i64
+      (if (= (bit-and flags 1) 0) (return -1))
+      (if (and (!= (bit-and flags 2) 0) (= (bit-and flags 4) 0)) (return -2))
+      (if (or (= (bit-and flags 8) 0) (= (bit-and flags 16) 0)) (return -3))
+      (if (and (>= dg_pg 0) (!= dg_pg pg_id))
+        (progn
+          (if (= (bit-and flags 32) 0) (return -4))
+          (if (= (bit-and flags 64) 0) (return -5))))
+      (if (u>= dg_n 1048576) (return -6))
+      (return 0))
+
+    ;; Updates one channel's one-shot progress state [os_since, os_ent, os_dn] in prog[0..24) given (en, dn, now, lim_ms).
+    ;; Returns bit0 = dn changed (caller updates phase0=now), bit1 = timed out (en > dn && elapsed >= lim_ms).
+    (def dg_as_os_chan_tick ((prog (slice u8 mut)) (en i64) (dn i64) (now i64) (lim_ms i64)) -> i64
+      (if (< (len prog) 24) (return 0))
+      (let ((since i64 (load-u64 prog 0))
+            (ent i64 (load-u64 prog 8))
+            (pdn i64 (load-u64 prog 16))
+            (flags i64 0))
+        (if (!= dn pdn)
+          (progn
+            (put-u64! prog 16 dn)
+            (set! flags 1)))
+        (if (u<= en dn)
+          (put-u64! prog 0 -1)
+          (if (or (< since 0) (!= ent en))
+            (progn
+              (put-u64! prog 0 now)
+              (put-u64! prog 8 en))
+            (if (and (> lim_ms 0) (>= (- now since) lim_ms))
+              (set! flags (bit-or flags 2)))))
+        (return flags)))
+
+    ;; Selects capture mode for all-reduce: 0=os_nomark, 1=sparse_unmarked, 2=marked.
+    (def dg_as_capture_mode ((numel i64) (os_nomark i64) (mstride i64) (cur_n i64)) -> i64
+      (if (!= os_nomark 0) (return 0))
+      (if (and (> numel 0) (> mstride 1))
+        (let* ((q i64 (call-leaf dg_udiv64 cur_n mstride))
+               (rem i64 (- cur_n (* q mstride))))
+          (if (!= rem (- mstride 1)) (return 1))))
+      (return 2))
+
+    ;; O(1) replay-wait watch_mask, tightest positive watch_tmo/watch_pg, cpg, timeout, expired, and err_mask.
+    (def dg_as_wait_select_watch ((st (slice u8 mut)) (tmo_of (slice u8))) -> i64
+      (if (or (< (len st) (sizeof DgWaitState)) (< (len tmo_of) 128)) (return -1))
+      (let* ((ci_pg i64 (bit-and (field-get DgWaitState ci_pg st 0) 15))
+             (smask i64 (bit-and (field-get DgWaitState span_mask st 0) 65535))
+             (pre_done i64 (field-get DgWaitState pre_done st 0))
+             (sp_any i64 (field-get DgWaitState sparse_any st 0))
+             (st_pg i64 (field-get DgWaitState sparse_tail_pg st 0))
+             (st_msk i64 (field-get DgWaitState sparse_tail_mask st 0))
+             (tail_live i64 (field-get DgWaitState tail_live st 0))
+             (oe i64 (field-get DgWaitState oe st 0))
+             (oe_pg i64 (field-get DgWaitState oe_pg st 0))
+             (os_exp i64 (field-get DgWaitState os_exp st 0))
+             (now i64 (field-get DgWaitState now st 0))
+             (clk i64 (field-get DgWaitState clk st 0))
+             (nowatch i64 (field-get DgWaitState nowatch st 0))
+             (nw_ms i64 (field-get DgWaitState nowatch_ms st 0))
+             (ci_mk i64 (field-get DgWaitState ci_mark_nonnull st 0))
+             (wmask i64 0) (wtmo i64 0) (wpg i64 -1) (texp i64 0))
+        (if (!= tail_live 0)
+          (set! wmask (if (!= st_msk 0) st_msk (if (and (>= st_pg 0) (< st_pg 16)) (shl 1 st_pg) 0)))
+          (if (and (= oe 0) (< os_exp 0))
+            (progn
+              (set! wmask (if (and (>= ci_pg 0) (< ci_pg 16)) (shl 1 ci_pg) 0))
+              (if (and (= pre_done 0) (!= sp_any 0))
+                (set! wmask (bit-or wmask smask))))))
+        (if (!= wmask 0)
+          (progn
+            (set! wpg (if (!= tail_live 0) st_pg ci_pg))
+            (let ((g i64 0))
+              (while (< g 16)
+                (if (!= (bit-and wmask (shl 1 g)) 0)
+                  (let ((tg i64 (load-u64 tmo_of (shl g 3))))
+                    (if (and (> tg 0) (or (<= wtmo 0) (< tg wtmo)))
+                      (progn (set! wtmo tg) (set! wpg g)))))
+                (set! g (+ g 1))))
+            (if (!= tail_live 0)
+              (set! texp (if (and (>= clk 0) (> wtmo 0) (>= (- now clk) wtmo)) 1 0)))))
+        (let* ((cpg i64 (if (and (!= oe 0) (>= oe_pg 0)) oe_pg
+                          (if (>= os_exp 0) os_exp (if (>= wpg 0) wpg ci_pg))))
+               (cpg_tmo i64 (if (and (>= cpg 0) (< cpg 16)) (load-u64 tmo_of (shl cpg 3)) 0))
+               (tmo i64 (if (and (!= wmask 0) (= oe 0) (< os_exp 0)) wtmo cpg_tmo))
+               (exp0 i64 (if (and (>= clk 0) (> tmo 0) (>= (- now clk) tmo) (!= ci_mk 0)) 1 0))
+               (exp1 i64 (if (!= nowatch 0)
+                           (if (and (>= clk 0) (>= (- now clk) nw_ms) (!= ci_mk 0)) 1 0)
+                           exp0))
+               (exp2 i64 (if (!= tail_live 0) texp exp1))
+               (exp3 i64 (if (>= os_exp 0) 1 exp2))
+               (cpg_m i64 (if (and (>= cpg 0) (< cpg 16)) (shl 1 cpg) 0))
+               (emask i64 (if (and (!= wmask 0) (= oe 0) (< os_exp 0)) wmask cpg_m)))
+          (field-put! DgWaitState out_watch_mask st 0 wmask)
+          (field-put! DgWaitState out_watch_tmo st 0 wtmo)
+          (field-put! DgWaitState out_watch_pg st 0 wpg)
+          (field-put! DgWaitState out_cpg st 0 cpg)
+          (field-put! DgWaitState out_timeout st 0 tmo)
+          (field-put! DgWaitState out_expired st 0 exp3)
+          (field-put! DgWaitState out_err_mask st 0 emask)
+          (return 0))))))

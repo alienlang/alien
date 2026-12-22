@@ -1,0 +1,353 @@
+;;; ext/ml/kernels/rt_quant_suite_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cuda_quant_suite.h.
+;;;
+;;; Implements overflow-checked slot bounds / alignment / interval overlap guards, blocked Cholesky
+;;; strip sizing, and complete validation + scratch/grid/kernel planning for all 16 Quantization
+;;; Suite (Wanda 2:4, Sparse-LoRA, GPTQ, AWQ, MXFP4, NVFP4, Eval/KL-Distill) CUDA verbs.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_quant_suite.h).
+(def xa-qs-layout-src ()
+  '(
+    ;; Flat descriptor for one RtSlot (56 bytes, 7 x i64).
+    (struct-layout QsSlot
+      (dev_ptr i64) (numel i64) (nbytes i64) (alloc_bytes i64)
+      (dtype i64) (present i64) (slot_id i64))
+
+    ;; Operation request arguments (96 bytes, 12 x i64).
+    (struct-layout QsArgs
+      (op i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64)
+      (d5 i64) (d6 i64) (d7 i64) (d8 i64) (d9 i64) (d10 i64))
+
+    ;; Output launch & scratch plan (96 bytes, 12 x i64).
+    (struct-layout QsPlan
+      (fn_idx i64) (gx i64) (gy i64) (bx i64)
+      (scratch_a i64) (scratch_b i64)
+      (aux0 i64) (aux1 i64) (aux2 i64) (aux3 i64) (aux4 i64)
+      (err_code i64))))
+
+;; Core helpers: slot fit/alignment, interval overlap, Cholesky strip sizing, and plan writer.
+(def xa-qs-util-src ()
+  '(
+    ;; Checks QsSlot at index idx fits (dt, need, align).
+    (def- qs_fits_at ((slots (slice u8)) (idx i64) (dt i64) (need i64) (align i64)) -> i64
+      (let ((base i64 (* idx 56)))
+        (if (or (< idx 0) (> (+ base 56) (len slots))) (return 0))
+        (let* ((pres i64 (field-get QsSlot present slots base))
+               (sdt i64 (field-get QsSlot dtype slots base))
+               (num i64 (field-get QsSlot numel slots base))
+               (ptr i64 (field-get QsSlot dev_ptr slots base)))
+          (if (or (= pres 0) (!= sdt dt) (< num 0) (u< num need)) (return 0))
+          (if (and (> align 1) (!= (bit-and ptr (- align 1)) 0)) (return 0))
+          (return 1))))
+
+    ;; Public C-ABI slot-fits check for one QsSlot descriptor.
+    (def qs_as_slot_fits ((slot (slice u8)) (dt i64) (need i64) (align i64)) -> i64
+      (return (call-leaf qs_fits_at slot 0 dt need align)))
+
+    ;; Returns 1 iff slots[ia] and slots[ib] overlap (matches rt_qs_overlap bit-for-bit).
+    (def- qs_ov_at ((slots (slice u8)) (ia i64) (ib i64)) -> i64
+      (let ((ba i64 (* ia 56)) (bb i64 (* ib 56)))
+        (if (or (< ia 0) (< ib 0) (> (+ ba 56) (len slots)) (> (+ bb 56) (len slots))) (return 1))
+        (if (or (= (field-get QsSlot present slots ba) 0) (= (field-get QsSlot present slots bb) 0)) (return 0))
+        (if (= (field-get QsSlot slot_id slots ba) (field-get QsSlot slot_id slots bb)) (return 1))
+        (let* ((nba i64 (field-get QsSlot nbytes slots ba)) (aba i64 (field-get QsSlot alloc_bytes slots ba))
+               (nbb i64 (field-get QsSlot nbytes slots bb)) (abb i64 (field-get QsSlot alloc_bytes slots bb))
+               (alen i64 (if (u> nba aba) nba aba)) (blen i64 (if (u> nbb abb) nbb abb)))
+          (if (or (= alen 0) (= blen 0)) (return 0))
+          (let ((a0 i64 (field-get QsSlot dev_ptr slots ba))
+                (b0 i64 (field-get QsSlot dev_ptr slots bb)))
+            (return (if (u<= a0 b0) (if (u< (- b0 a0) alen) 1 0) (if (u< (- a0 b0) blen) 1 0)))))))
+
+    ;; Public C-ABI overlap check for two QsSlot descriptors.
+    (def qs_as_slot_overlap ((sa (slice u8)) (sb (slice u8))) -> i64
+      (if (or (< (len sa) 56) (< (len sb) 56)) (return 1))
+      (if (or (= (field-get QsSlot present sa 0) 0) (= (field-get QsSlot present sb 0) 0)) (return 0))
+      (if (= (field-get QsSlot slot_id sa 0) (field-get QsSlot slot_id sb 0)) (return 1))
+      (let* ((nba i64 (field-get QsSlot nbytes sa 0)) (aba i64 (field-get QsSlot alloc_bytes sa 0))
+             (nbb i64 (field-get QsSlot nbytes sb 0)) (abb i64 (field-get QsSlot alloc_bytes sb 0))
+             (alen i64 (if (u> nba aba) nba aba)) (blen i64 (if (u> nbb abb) nbb abb)))
+        (if (or (= alen 0) (= blen 0)) (return 0))
+        (let ((a0 i64 (field-get QsSlot dev_ptr sa 0)) (b0 i64 (field-get QsSlot dev_ptr sb 0)))
+          (return (if (u<= a0 b0) (if (u< (- b0 a0) alen) 1 0) (if (u< (- a0 b0) blen) 1 0))))))
+
+    ;; Checks slots[out_idx] does not overlap slots[i] for i in [lo, hi), skipping skip_idx.
+    (def- qs_no_ov_range ((slots (slice u8)) (out_idx i64) (lo i64) (hi i64) (skip_idx i64)) -> i64
+      (let ((i i64 lo))
+        (while (< i hi)
+          (if (and (!= i out_idx) (!= i skip_idx))
+            (if (!= (call-leaf qs_ov_at slots out_idx i) 0) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Blocked Cholesky / H_inv strip width (is_hinv=0: 4-strip for rem>=1024; is_hinv=1: 8-strip for K>=1024).
+    (def qs_as_chol_strip ((n i64) (is_hinv i64)) -> i64
+      (if (< n 1024) (return n))
+      (return (if (!= is_hinv 0) (shr (+ n 7) 3) (shr (+ n 3) 2))))
+
+    ;; Writes launch grid into QsPlan (fn_bx = (fn<<16)|bx) and returns 0.
+    (def- qs_set_plan ((plan (slice u8 mut)) (fn_bx i64) (gx i64) (gy i64)) -> i64
+      (field-put! QsPlan fn_idx plan 0 (sar fn_bx 16))
+      (field-put! QsPlan gx plan 0 gx)
+      (field-put! QsPlan gy plan 0 gy)
+      (field-put! QsPlan bx plan 0 (bit-and fn_bx 65535))
+      (field-put! QsPlan err_code plan 0 0)
+      (return 0))))
+
+;; Calibration, 2:4 pruning/Sparse-LoRA, Hessian/Cholesky, and GPTQ planners (ops 1..9).
+(def xa-qs-ops-a-src ()
+  '(
+    ;; Op 1..5: ACCUM_L2 (1), COL_SQRT (2), WANDA_24 (3), SP24_APPLY_LORA (4), SP24_MASK_GRAD (5).
+    (def- qs_plan_cal_sp24 ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((op i64 (field-get QsArgs op args 0))
+            (d0 i64 (field-get QsArgs d0 args 0)) (d1 i64 (field-get QsArgs d1 args 0))
+            (d2 i64 (field-get QsArgs d2 args 0)))
+        (if (= op 1)
+          (progn
+            (if (or (< d0 1) (< d1 1) (!= (umulh d0 d1) 0)) (return -1))
+            (if (or (= (call-leaf qs_fits_at slots 0 8 (* d0 d1) 2) 0)
+                    (= (call-leaf qs_fits_at slots 1 0 d1 4) 0)
+                    (!= (call-leaf qs_ov_at slots 0 1) 0))
+              (return -1))
+            (return (call-leaf qs_set_plan plan 256 (shr (+ d1 31) 5) 1))))
+        (if (= op 2)
+          (let ((same i64 (if (= (field-get QsSlot slot_id slots 0) (field-get QsSlot slot_id slots 56)) 1 0)))
+            (if (or (< d0 1) (= (call-leaf qs_fits_at slots 0 0 d0 4) 0)
+                    (= (call-leaf qs_fits_at slots 1 0 d0 4) 0)
+                    (and (= same 0) (!= (call-leaf qs_ov_at slots 0 1) 0)))
+              (return -1))
+            (return (call-leaf qs_set_plan plan (bit-or (shl 1 16) 256) (shr (+ d0 255) 8) 1))))
+        (if (or (< d0 1) (< d1 32) (!= (bit-and d1 31) 0)) (return -1))
+        (let* ((npad i64 (shl (shr (+ d0 15) 4) 4)) (nh i64 (shr npad 1)) (ks i64 (shr d1 4)) (kh i64 (shr d1 1)))
+          (if (or (!= (umulh d0 d1) 0) (!= (umulh d0 kh) 0) (!= (umulh nh ks) 0)) (return -1))
+          (let* ((nk i64 (* d0 d1)) (nc i64 (* d0 kh)) (nm i64 (* nh ks)) (gx i64 (shr (+ nm 255) 8)))
+            (if (or (u< (+ nm 255) nm) (u> gx 2147483647)) (return -2))
+            (if (= op 3)
+              (let ((wdt i64 (field-get QsSlot dtype slots 0)))
+                (if (or (and (!= wdt 8) (!= wdt 7))
+                        (= (call-leaf qs_fits_at slots 0 wdt nk 16) 0)
+                        (= (call-leaf qs_fits_at slots 1 0 d1 16) 0)
+                        (= (call-leaf qs_fits_at slots 2 wdt nc 16) 0)
+                        (= (call-leaf qs_fits_at slots 3 3 nm 4) 0)
+                        (= (call-leaf qs_no_ov_range slots 2 0 4 -1) 0)
+                        (= (call-leaf qs_no_ov_range slots 3 0 4 -1) 0))
+                  (return -1))
+                (return (call-leaf qs_set_plan plan (bit-or (shl (if (= wdt 7) 3 2) 16) 256) gx 1))))
+            (if (= op 4)
+              (let ((same_wb i64 (if (= (field-get QsSlot slot_id slots 224) (field-get QsSlot slot_id slots 0)) 1 0)))
+                (if (or (< d2 1) (> d2 256) (!= (umulh d2 d1) 0) (!= (umulh d0 d2) 0)
+                        (= (call-leaf qs_fits_at slots 0 8 nc 16) 0)
+                        (= (call-leaf qs_fits_at slots 1 3 nm 4) 0)
+                        (= (call-leaf qs_fits_at slots 2 8 (* d2 d1) 2) 0)
+                        (= (call-leaf qs_fits_at slots 3 8 (* d0 d2) 2) 0)
+                        (= (call-leaf qs_fits_at slots 4 8 nc 16) 0)
+                        (= (call-leaf qs_no_ov_range slots 4 0 4 (if (!= same_wb 0) 0 -1)) 0))
+                  (return -1))
+                (return (call-leaf qs_set_plan plan (bit-or (shl 4 16) 256) gx 1))))
+            (let ((gdt i64 (field-get QsSlot dtype slots 56)))
+              (if (or (and (!= gdt 8) (!= gdt 0))
+                      (= (call-leaf qs_fits_at slots 0 3 nm 4) 0)
+                      (= (call-leaf qs_fits_at slots 1 gdt nk 4) 0)
+                      (!= (call-leaf qs_ov_at slots 0 1) 0))
+                (return -1))
+              (return (call-leaf qs_set_plan plan (bit-or (shl (if (= gdt 0) 6 5) 16) 256) gx 1)))))))
+
+    ;; Op 6..9: HESSIAN_ACCUM (6), HESSIAN_CHOLESKY_INV (7), GPTQ_COL_UPDATE (8), GPTQ_QUANT_W4 (9).
+    (def- qs_plan_hess_gptq ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((op i64 (field-get QsArgs op args 0))
+            (d0 i64 (field-get QsArgs d0 args 0)) (d1 i64 (field-get QsArgs d1 args 0))
+            (d2 i64 (field-get QsArgs d2 args 0)) (d3 i64 (field-get QsArgs d3 args 0)))
+        (if (= op 6)
+          (progn
+            (if (or (< d0 1) (< d1 1) (!= (umulh d0 d1) 0) (!= (umulh d1 d1) 0)
+                    (= (call-leaf qs_fits_at slots 0 8 (* d0 d1) 4) 0)
+                    (= (call-leaf qs_fits_at slots 1 0 (* d1 d1) 4) 0)
+                    (!= (call-leaf qs_ov_at slots 0 1) 0))
+              (return -1))
+            (return (call-leaf qs_set_plan plan -65536 0 0))))
+        (if (= op 7)
+          (progn
+            (if (or (< d0 1) (> d0 32768) (!= (umulh d0 d0) 0)) (return -1))
+            (let ((kk i64 (* d0 d0)))
+              (if (or (!= (umulh kk 4) 0)
+                      (= (call-leaf qs_fits_at slots 0 0 kk 4) 0)
+                      (= (call-leaf qs_fits_at slots 1 0 kk 4) 0)
+                      (!= (call-leaf qs_ov_at slots 0 1) 0))
+                (return -1))
+              (field-put! QsPlan scratch_a plan 0 (shl kk 2))
+              (field-put! QsPlan scratch_b plan 0 (shl kk 2))
+              (field-put! QsPlan aux0 plan 0 (shr (+ kk 255) 8))
+              (field-put! QsPlan aux1 plan 0 (shr (+ d0 31) 5))
+              (return (call-leaf qs_set_plan plan -65536 0 0)))))
+        (if (or (< d0 1) (< d1 128) (!= (bit-and d1 127) 0) (< d3 0) (> d3 12)
+                (!= (umulh d0 d1) 0) (!= (umulh d1 d1) 0) (!= (umulh d0 (shr d1 3)) 0) (!= (umulh d0 (shr d1 7)) 0))
+          (return -1))
+        (let ((nk i64 (* d0 d1)) (kk i64 (* d1 d1)) (nc i64 (* d0 (shr d1 3))) (ns i64 (* d0 (shr d1 7))))
+          (if (= op 8)
+            (progn
+              (if (or (< d2 0) (!= (bit-and d2 127) 0) (> (+ d2 128) d1) (!= (umulh d0 128) 0)
+                      (= (call-leaf qs_fits_at slots 0 0 nk 16) 0)
+                      (= (call-leaf qs_fits_at slots 1 0 kk 16) 0)
+                      (= (call-leaf qs_fits_at slots 2 3 nc 4) 0)
+                      (= (call-leaf qs_fits_at slots 3 0 ns 4) 0)
+                      (= (call-leaf qs_fits_at slots 4 0 (shl d0 7) 4) 0)
+                      (!= (call-leaf qs_ov_at slots 0 1) 0)
+                      (= (call-leaf qs_no_ov_range slots 2 0 5 -1) 0)
+                      (= (call-leaf qs_no_ov_range slots 3 0 5 -1) 0)
+                      (= (call-leaf qs_no_ov_range slots 4 0 5 -1) 0))
+                (return -1))
+              (return (call-leaf qs_set_plan plan (bit-or (shl 15 16) 128) (shr (+ d0 3) 2) 1))))
+          (let ((ump i64 (field-get QsSlot present slots 56)))
+            (if (or (!= d2 128) (!= (umulh nk 4) 0) (!= (umulh d0 512) 0)
+                    (= (call-leaf qs_fits_at slots 0 8 nk 8) 0)
+                    (and (!= ump 0) (= (call-leaf qs_fits_at slots 1 0 kk 16) 0))
+                    (= (call-leaf qs_fits_at slots 2 3 nc 4) 0)
+                    (= (call-leaf qs_fits_at slots 3 0 ns 4) 0)
+                    (= (call-leaf qs_no_ov_range slots 2 0 4 -1) 0)
+                    (= (call-leaf qs_no_ov_range slots 3 0 4 -1) 0))
+              (return -1))
+            (if (= ump 0)
+              (let ((gx i64 (shr (+ ns 7) 3)))
+                (if (or (u< (+ ns 7) ns) (u> gx 2147483647)) (return -2))
+                (return (call-leaf qs_set_plan plan (bit-or (shl 16 16) 256) gx 1))))
+            (let ((gxc i64 (shr (+ nk 255) 8)))
+              (if (or (u< (+ nk 255) nk) (u> gxc 2147483647)) (return -2))
+              (field-put! QsPlan scratch_a plan 0 (shl nk 2))
+              (field-put! QsPlan scratch_b plan 0 (shl d0 9))
+              (field-put! QsPlan aux0 plan 0 nk)
+              (field-put! QsPlan aux1 plan 0 (shr (+ d0 3) 2))
+              (return (call-leaf qs_set_plan plan (bit-or (shl 14 16) 256) gxc 1)))))))))
+
+;; AWQ, MXFP4/NVFP4 quant & GEMV, eval logits, KL distill bwd planners (ops 10..16) + dispatcher.
+(def xa-qs-ops-b-src ()
+  '(
+    ;; Op 10..14: AWQ_SCALE (10), AWQ_FOLD (11), QUANT_MXFP4 (12), QUANT_NVFP4 (13), MXFP4_GEMV (14).
+    (def- qs_plan_awq_fp4 ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((op i64 (field-get QsArgs op args 0))
+            (d0 i64 (field-get QsArgs d0 args 0)) (d1 i64 (field-get QsArgs d1 args 0))
+            (d2 i64 (field-get QsArgs d2 args 0)))
+        (if (= op 10)
+          (let ((same_w i64 (if (= (field-get QsSlot slot_id slots 112) (field-get QsSlot slot_id slots 0)) 1 0)))
+            (if (or (< d0 1) (< d1 1) (!= (umulh d0 d1) 0)) (return -1))
+            (let* ((nk i64 (* d0 d1)) (gx i64 (shr (+ nk 255) 8)))
+              (if (or (u< (+ nk 255) nk) (u> gx 2147483647)
+                      (= (call-leaf qs_fits_at slots 0 8 nk 2) 0) (= (call-leaf qs_fits_at slots 1 0 d1 4) 0)
+                      (= (call-leaf qs_fits_at slots 2 8 nk 2) 0) (= (call-leaf qs_fits_at slots 3 0 d1 4) 0)
+                      (= (call-leaf qs_no_ov_range slots 2 0 4 (if (!= same_w 0) 0 -1)) 0)
+                      (= (call-leaf qs_no_ov_range slots 3 0 4 -1) 0))
+                (return -1))
+              (field-put! QsPlan scratch_a plan 0 (shl d1 2))
+              (return (call-leaf qs_set_plan plan (bit-or (shl 18 16) 256) gx 1)))))
+        (if (= op 11)
+          (let ((same_n i64 (if (= (field-get QsSlot slot_id slots 112) (field-get QsSlot slot_id slots 0)) 1 0)))
+            (if (or (< d0 1) (= (call-leaf qs_fits_at slots 0 8 d0 2) 0)
+                    (= (call-leaf qs_fits_at slots 1 0 d0 4) 0) (= (call-leaf qs_fits_at slots 2 8 d0 2) 0)
+                    (!= (call-leaf qs_ov_at slots 2 1) 0)
+                    (and (= same_n 0) (!= (call-leaf qs_ov_at slots 2 0) 0)))
+              (return -1))
+            (return (call-leaf qs_set_plan plan (bit-or (shl 19 16) 256) (shr (+ d0 255) 8) 1))))
+        (if (= op 12)
+          (progn
+            (if (or (< d0 1) (< d1 32) (!= (bit-and d1 31) 0)
+                    (!= (umulh d0 d1) 0) (!= (umulh d0 (shr d1 1)) 0) (!= (umulh d0 (shr d1 5)) 0))
+              (return -1))
+            (let* ((nk i64 (* d0 d1)) (nb i64 (* d0 (shr d1 1))) (ns i64 (* d0 (shr d1 5)))
+                   (gx i64 (shr (+ ns 7) 3)))
+              (if (or (u< (+ ns 7) ns) (u> gx 2147483647)
+                      (= (call-leaf qs_fits_at slots 0 8 nk 16) 0) (= (call-leaf qs_fits_at slots 1 9 nb 16) 0)
+                      (= (call-leaf qs_fits_at slots 2 9 ns 1) 0)
+                      (= (call-leaf qs_no_ov_range slots 1 0 3 -1) 0) (= (call-leaf qs_no_ov_range slots 2 0 3 -1) 0))
+                (return -1))
+              (return (call-leaf qs_set_plan plan (bit-or (shl 20 16) 256) gx 1)))))
+        (if (= op 13)
+          (progn
+            (if (or (< d0 1) (< d1 16) (!= (bit-and d1 15) 0)
+                    (!= (umulh d0 d1) 0) (!= (umulh d0 (shr d1 1)) 0) (!= (umulh d0 (shr d1 4)) 0))
+              (return -1))
+            (let* ((nk i64 (* d0 d1)) (nb i64 (* d0 (shr d1 1))) (ns1 i64 (* d0 (shr d1 4)))
+                   (gx i64 (shr (+ ns1 15) 4)))
+              (if (or (u< (+ ns1 15) ns1) (u> gx 2147483647)
+                      (= (call-leaf qs_fits_at slots 0 8 nk 16) 0) (= (call-leaf qs_fits_at slots 1 9 nb 8) 0)
+                      (= (call-leaf qs_fits_at slots 2 9 ns1 1) 0) (= (call-leaf qs_fits_at slots 3 0 1 4) 0)
+                      (= (call-leaf qs_no_ov_range slots 1 0 4 -1) 0)
+                      (= (call-leaf qs_no_ov_range slots 2 0 4 -1) 0)
+                      (= (call-leaf qs_no_ov_range slots 3 0 4 -1) 0))
+                (return -1))
+              (field-put! QsPlan aux0 plan 0 nk)
+              (return (call-leaf qs_set_plan plan (bit-or (shl 23 16) 256) gx 1)))))
+        ;; Op 14: QS_MXFP4_GEMV_BF16. Slots: 0=x, 1=blk, 2=sc, 3=res(opt), 4=out.
+        (if (or (< d0 1) (> d0 64) (< d1 1) (< d2 32) (!= (bit-and d2 31) 0)) (return -1))
+        (if (and (> d0 8) (or (!= (bit-and d2 63) 0) (!= (bit-and d1 7) 0))) (return -1))
+        (if (or (!= (umulh d0 d2) 0) (!= (umulh d0 d1) 0) (!= (umulh d1 (shr d2 1)) 0) (!= (umulh d1 (shr d2 5)) 0))
+          (return -1))
+        (let* ((mk i64 (* d0 d2)) (mn i64 (* d0 d1)) (nb i64 (* d1 (shr d2 1))) (ns i64 (* d1 (shr d2 5)))
+               (resp i64 (field-get QsSlot present slots 168))
+               (same_ro i64 (if (and (!= resp 0) (= (field-get QsSlot slot_id slots 168) (field-get QsSlot slot_id slots 224))) 1 0)))
+          (if (or (= (call-leaf qs_fits_at slots 0 8 mk 16) 0) (= (call-leaf qs_fits_at slots 1 9 nb 16) 0)
+                  (= (call-leaf qs_fits_at slots 2 9 ns 1) 0) (= (call-leaf qs_fits_at slots 4 8 mn 2) 0)
+                  (and (!= resp 0) (= (call-leaf qs_fits_at slots 3 8 mn 2) 0))
+                  (= (call-leaf qs_no_ov_range slots 4 0 4 (if (!= same_ro 0) 3 -1)) 0))
+            (return -1))
+          (if (= d0 1) (return (call-leaf qs_set_plan plan (bit-or (shl 24 16) 128) (shr (+ d1 3) 2) 1)))
+          (if (<= d0 8) (return (call-leaf qs_set_plan plan (bit-or (shl 25 16) 128) (shr (+ d1 3) 2) 1)))
+          (if (<= d0 16) (return (call-leaf qs_set_plan plan (bit-or (shl 26 16) 128) (shr (+ d1 31) 5) 1)))
+          (return (call-leaf qs_set_plan plan (bit-or (shl 27 16) 128) (shr (+ d1 31) 5) (shr (+ d0 31) 5))))))
+
+    ;; Op 15/16: EVAL_LOGITS (15), KL_DISTILL_BWD (16).
+    (def- qs_plan_eval_kl ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let* ((op i64 (field-get QsArgs op args 0))
+             (tt i64 (field-get QsArgs d0 args 0)) (vv i64 (field-get QsArgs d1 args 0))
+             (tv_ i64 (field-get QsArgs d2 args 0))
+             (dt0 i64 (field-get QsSlot dtype slots 0)) (dt1 i64 (field-get QsSlot dtype slots 56)))
+        (if (or (< tt 1) (< vv 1) (!= (umulh tt vv) 0)
+                (and (!= dt0 0) (!= dt0 8)) (and (!= dt1 0) (!= dt1 8)))
+          (return -1))
+        (let ((tv i64 (* tt vv)))
+          (if (= op 15)
+            (progn
+              (if (or (> tt 1073741823) (!= (umulh tt 4) 0)
+                      (= (call-leaf qs_fits_at slots 0 dt0 tv 2) 0)
+                      (= (call-leaf qs_fits_at slots 1 dt1 tv 2) 0)
+                      (= (call-leaf qs_fits_at slots 2 2 tt 4) 0)
+                      (= (call-leaf qs_fits_at slots 3 0 (shl tt 2) 4) 0)
+                      (= (call-leaf qs_no_ov_range slots 3 0 3 -1) 0))
+                (return -1))
+              (field-put! QsPlan aux0 plan 0 (if (= dt0 0) 1 0))
+              (field-put! QsPlan aux1 plan 0 (if (= dt1 0) 1 0))
+              (return (call-leaf qs_set_plan plan (bit-or (shl 28 16) 256) tt 1))))
+          (let* ((dt3 i64 (field-get QsSlot dtype slots 168))
+                 (same_ds i64 (if (= (field-get QsSlot slot_id slots 168) (field-get QsSlot slot_id slots 0)) 1 0)))
+            (if (or (< tv_ 1) (and (!= dt3 0) (!= dt3 8))
+                    (= (call-leaf qs_fits_at slots 0 dt0 tv 2) 0)
+                    (= (call-leaf qs_fits_at slots 1 dt1 tv 2) 0)
+                    (= (call-leaf qs_fits_at slots 2 2 tt 4) 0)
+                    (= (call-leaf qs_fits_at slots 3 dt3 tv 2) 0)
+                    (= (call-leaf qs_fits_at slots 4 0 tt 4) 0)
+                    (and (!= same_ds 0) (!= dt3 dt0))
+                    (= (call-leaf qs_no_ov_range slots 3 0 5 (if (!= same_ds 0) 0 -1)) 0)
+                    (= (call-leaf qs_no_ov_range slots 4 0 3 -1) 0))
+              (return -1))
+            (field-put! QsPlan aux0 plan 0 (if (= dt0 0) 1 0))
+            (field-put! QsPlan aux1 plan 0 (if (= dt1 0) 1 0))
+            (field-put! QsPlan aux2 plan 0 (if (= dt3 0) 1 0))
+            (return (call-leaf qs_set_plan plan (bit-or (shl 29 16) 256) tt 1))))))
+
+    ;; Returns required QsSlot count for op (1..16), or -1 if op is unknown.
+    (def- qs_op_need_slots ((op i64)) -> i64
+      (if (or (= op 1) (= op 2) (= op 5) (= op 6) (= op 7)) (return 2))
+      (if (or (= op 11) (= op 12)) (return 3))
+      (if (or (= op 3) (= op 9) (= op 10) (= op 13) (= op 15)) (return 4))
+      (if (or (= op 4) (= op 8) (= op 14) (= op 16)) (return 5))
+      (return -1))
+
+    ;; Top-level Quant-Suite planner entrypoint: validates slots/args and fills QsPlan; returns 0 ok or <0 error.
+    (def qs_as_plan_op ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len args) (sizeof QsArgs)) (< (len plan) (sizeof QsPlan)) (< (len slots) 0)) (return -1))
+      (let* ((op i64 (field-get QsArgs op args 0))
+             (ns i64 (call-leaf qs_op_need_slots op))
+             (rc i64 -1))
+        (if (or (< ns 1) (< (len slots) (* ns (sizeof QsSlot)))) (return -1))
+        (if (and (>= op 1) (<= op 5)) (set! rc (call-leaf qs_plan_cal_sp24 args slots plan)))
+        (if (and (>= op 6) (<= op 9)) (set! rc (call-leaf qs_plan_hess_gptq args slots plan)))
+        (if (and (>= op 10) (<= op 14)) (set! rc (call-leaf qs_plan_awq_fp4 args slots plan)))
+        (if (or (= op 15) (= op 16)) (set! rc (call-leaf qs_plan_eval_kl args slots plan)))
+        (return rc)))))

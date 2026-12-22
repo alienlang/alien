@@ -119,7 +119,8 @@
          (rs (sh/exec-timeout 1800 nil
                               (append (list cc "-std=c11" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                             "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2D_LEAVES"
-                                            "-DALIEN_ML_HAVE_W2G_LEAVES" "-Iext/ml")
+                                            "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                                            "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml")
                                       (append extra (list "-c" shim-c "-o" shim-o))) ""))
          (ra (if (fx= (at rs 0) 0)
                (sh/exec-timeout 1800 nil
