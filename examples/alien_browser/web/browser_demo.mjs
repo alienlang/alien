@@ -94,15 +94,14 @@ export function urlBarWithWasm(mw, rawUrl, via = "", title = "") {
   };
 }
 
-const builtinPage = (url) => {
-  if (url === "about:pdf") return { kind: "pdf" };
-  if (url === "about:audio") return { kind: "audio", lazyKind: 0 };
+// Cold built-ins (including unknown aml:// errors) stay synchronous with 0 lazy media fetches; lazy built-ins resolve in Wasm.
+const classifyBuiltinUrl = (url) => {
+  if (url === "about:pdf" || url === "about:audio") return "lazy";
   if (!url.startsWith("aml://")) return null;
   const k = url.slice(6).replace(/\/+$/, "");
-  if (!k || k === "home" || k === "newtab") return { kind: "html", src: homeHtml() };
-  if (k === "html-js-demo") return { kind: "html", src: htmlJsDemo() };
-  if (k === "aml-demo" || k === "dashboard") return { kind: "aml", lazyKind: 1 };
-  return { kind: "not-found" };
+  if (!k || k === "home" || k === "newtab") return "home";
+  if (k === "html-js-demo") return "html-js-demo";
+  return k === "aml-demo" || k === "dashboard" ? "lazy" : "not-found";
 };
 
 // Built-in cold pages (instant, zero network, zero lazy Wasm) + Pure-Alien error page
@@ -316,23 +315,34 @@ function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapPlain =
   });
 }
 
-const isJinaErrorEnvelope = (raw, mw) => !!(mw?.e?.browser_media_is_jina_error && mw.callStrRc("browser_media_is_jina_error", [String(raw || "")]) === 1);
-const jinaReaderToHtml = (text, pageUrl, mw) => (mw?.e?.browser_media_jina_to_html && mw.callStrText("browser_media_jina_to_html", [String(text || ""), String(pageUrl || "")], [prefersDark() ? 1 : 0], 65536, 4194304)) || `<!doctype html><html><body><pre>${escapeHtml(text)}</pre></body></html>`;
+const jinaCompileWithWasm = (raw, pageUrl, mw) =>
+  mw?.e?.browser_media_jina_compile
+    ? mw.callStrText("browser_media_jina_compile", [String(raw || ""), String(pageUrl || "")], [prefersDark() ? 1 : 0], 65536, 4194304)
+    : null;
 
 async function runAttempt(a, u, signal, onPartial, getMediaWasm = null, readyMw = null) {
   let mwReady = readyMw;
+  const pageUrl = a.pageUrl || u.href;
   const mwP = a.kind === "jina" && getMediaWasm ? getMediaWasm().then((w) => (mwReady = w)).catch(() => null) : null;
   const onChunk = onPartial ? (partial, received, total) => {
-    if (a.kind === "jina") { if (mwReady && !isJinaErrorEnvelope(partial, mwReady)) onPartial({ html: jinaReaderToHtml(partial, a.pageUrl || u.href, mwReady), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, received, total }); }
-    else onPartial({ html: streamPrepWithWasm(mwReady, partial, "", 0), via: a.via, themed: false, effectiveUrl: null, received, total });
+    if (a.kind === "jina") {
+      const html = jinaCompileWithWasm(partial, pageUrl, mwReady);
+      if (html) onPartial({ html, via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, received, total });
+    } else onPartial({ html: streamPrepWithWasm(mwReady, partial, "", 0), via: a.via, themed: false, effectiveUrl: null, received, total });
   } : null;
   const fetchMeta = { csp: "" };
-  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || (a.cors ? { mode: "cors" } : {}), onChunk, a.kind !== "jina" && !/\.aml(?:\?|#|$)/i.test(a.pageUrl || u.href), fetchMeta, mwReady);
+  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || (a.cors ? { mode: "cors" } : {}), onChunk, a.kind !== "jina" && !/\.aml(?:\?|#|$)/i.test(pageUrl), fetchMeta, mwReady);
   if (a.kind !== "jina") return { html: raw, via: a.via, themed: false, effectiveUrl: null, csp: fetchMeta.csp };
   const mw = mwP ? await mwP : null;
   if (!mw) throw new Error("media wasm unavailable for Jina validation");
-  if (isJinaErrorEnvelope(raw, mw)) throw new Error("upstream TLS/connection error");
-  return { html: jinaReaderToHtml(raw, a.pageUrl || u.href, mw), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, csp: fetchMeta.csp };
+  const html = jinaCompileWithWasm(raw, pageUrl, mw);
+  if (!html) {
+    if (mw?.e?.browser_media_is_jina_error && mw.callStrRc("browser_media_is_jina_error", [String(raw || "")]) === 1) {
+      throw new Error("upstream TLS/connection error");
+    }
+    return { html: `<!doctype html><html><body><pre>${escapeHtml(raw)}</pre></body></html>`, via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, csp: fetchMeta.csp };
+  }
+  return { html, via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, csp: fetchMeta.csp };
 }
 
 async function fetchBoundedWithFallback(rawUrl, signal, maxBytes, directMs, proxyMs, mw = null, sizeErr = "too large") {
@@ -540,11 +550,11 @@ async function boot() {
       let res = execJs(JSON.stringify(d.jsFetchCache || {}));
       if (res?.ok && res.pending_fetches?.length) {
         const mw = await loadShellWasm().catch(() => null), fetched = {};
-        if (mw) {
-          const cspConnect = combinePageCspWithWasm(d.headerCsp || "", htmlStr, mw);
-          for (const rawUrl of res.pending_fetches.slice(0, 8)) {
-            if (!anet5CspConnectAllowed(rawUrl, base, cspConnect, mw)) continue;
-            let resolvedUrl; try { resolvedUrl = base ? new URL(rawUrl, base).href : new URL(rawUrl).href; } catch { continue; }
+        const filt = mw?.e?.browser_media_filter_csp_urls_json
+          ? mw.callStrJson("browser_media_filter_csp_urls_json", [JSON.stringify(res.pending_fetches.slice(0, 8)), base, d.headerCsp || "", htmlStr])
+          : null;
+        if (filt?.ok && Array.isArray(filt.urls)) {
+          for (const [rawUrl, resolvedUrl] of filt.urls) {
             try { fetched[rawUrl] = fetched[resolvedUrl] = (await fetchTextStream(resolvedUrl, null, DIRECT_TIMEOUT_MS, { redirect: "error" }, null, false, null, mw)).slice(0, 65536); } catch {}
           }
         }
@@ -668,10 +678,9 @@ async function boot() {
           return;
         }
         const info = mediaWasm.callStrJson("browser_media_load_pdf_json", [d.url, pdfBytes], [S.cssW, S.cssH, dark]);
-        if (info?.ok) {
+        if (info?.ok && info.html) {
           d.title = info.title || d.title || "PDF Document"; d.meta = info;
-          const pdfHtml = info.html || errorPageWithWasm(mediaWasm, info.url || d.url, d.title, `Zero-Cap PDF (${pdfBytes.length} bytes)`);
-          r = renderHtmlBuf("about:pdf", capBytes(TE.encode(pdfHtml), MAX_DOC_BYTES), dark, need);
+          r = renderHtmlBuf("about:pdf", capBytes(TE.encode(info.html), MAX_DOC_BYTES), dark, need);
           if (!syncWebMeta(null)) S.contentH = Math.max(S.cssH, info.content_h | 0);
         } else r = { n: -1, error: info?.error || "PDF decode failed" };
       } else {
@@ -773,33 +782,29 @@ async function boot() {
       errMeta: { url, heading, detail, code }, src: errorPageWithWasm(mediaWasm, url, heading, detail, code),
     };
   }
-  async function loadLazyBuiltinSrc(lazyKind) {
-    const mw = await loadShellWasm().catch(() => null);
-    return mw?.callText("browser_media_builtin_page", [lazyKind, prefersDark() ? 1 : 0], 4096, 65536) || "";
-  }
-  async function resolveBuiltinDoc(url, bp, loadAudio = true) {
-    if (bp.kind === "html") return { kind: "html", url, src: bp.src, title: "", via: "builtin" };
-    if (bp.kind === "not-found") {
-      return errDoc(url, "Page not found", "There is no built-in page at this address.", "ERR_AML_NOT_FOUND", "error", { title: "" });
+  async function resolveBuiltinDoc(url, kind, loadAudio = true) {
+    if (kind === "home" || kind === "html-js-demo") {
+      return { doc: { kind: "html", url, src: kind === "home" ? homeHtml() : htmlJsDemo(), title: "", via: "builtin" } };
+    }
+    if (kind === "not-found") {
+      return { doc: errDoc(url, "Page not found", "There is no built-in page at this address.", "ERR_AML_NOT_FOUND", "error", { title: "" }) };
     }
     const mw = await loadShellWasm().catch(() => null);
-    if (bp.kind === "pdf") {
-      const pdfBytes = mw?.callRawBytes("browser_media_sample_pdf", [], mw.json, 4096, 65536) || null;
-      return pdfBytes
-        ? { kind: "pdf", url, pdfBytes, title: "AlienBrowser V10 Zero-Cap PDF", via: "builtin" }
-        : errDoc(url, "PDF unavailable", "Could not load alien_browser_media.wasm.", "ERR_MEDIA_LOAD", "error", { title: "PDF Error" });
+    const r = mw?.e?.browser_media_builtin_resolve_json
+      ? mw.callStrJson("browser_media_builtin_resolve_json", [url], [prefersDark() ? 1 : 0])
+      : null;
+    const failDoc = (h, t) => ({ doc: errDoc(url, h, "Could not load alien_browser_media.wasm.", "ERR_MEDIA_LOAD", "error", t !== undefined ? { title: t } : {}) });
+    if (!r?.ok) {
+      if (url === "about:pdf") return failDoc("PDF unavailable", "PDF Error");
+      if (url === "about:audio") return failDoc("Audio unavailable", "Pure-Alien WAV Audio Player");
+      return failDoc("Built-in page unavailable");
     }
-    if (bp.kind === "audio") {
-      const src = mw?.callText("browser_media_builtin_page", [0, prefersDark() ? 1 : 0], 4096, 65536) || "";
-      const doc = src
-        ? { kind: "html", url, src, title: "Pure-Alien WAV Audio Player", via: "builtin", themed: true }
-        : errDoc(url, "Audio unavailable", "Could not load alien_browser_media.wasm.", "ERR_MEDIA_LOAD", "error", { title: "Pure-Alien WAV Audio Player" });
-      return { doc, wav: loadAudio ? (mw?.callRawBytes("browser_media_demo_wav", [], mw.json, 65536, 131072) || null) : null };
+    if (r.need_pdf) {
+      const pdfBytes = mw.callRawBytes("browser_media_sample_pdf", [], mw.json, 4096, 65536);
+      return pdfBytes ? { doc: { kind: "pdf", url, pdfBytes, title: r.title, via: "builtin" } } : failDoc("PDF unavailable", "PDF Error");
     }
-    const src = mw?.callText("browser_media_builtin_page", [bp.lazyKind, prefersDark() ? 1 : 0], 4096, 65536) || "";
-    return src
-      ? { kind: "aml", url, src, title: "", via: "builtin" }
-      : errDoc(url, "Built-in page unavailable", "Could not load alien_browser_media.wasm.", "ERR_MEDIA_LOAD");
+    const wav = r.need_wav && loadAudio ? (mw.callRawBytes("browser_media_demo_wav", [], mw.json, 65536, 131072) || null) : null;
+    return { doc: { kind: r.kind, url, src: r.src, title: r.title || "", via: "builtin", themed: !!r.themed }, wav };
   }
   function show(doc, scrollY = 0, stateN = 0) {
     abortSubresources(); closeAudio(); clearSelection(false); resetFocus();
@@ -820,21 +825,26 @@ async function boot() {
   async function navigate(raw, { push = true } = {}) {
     const url = urlBarWithWasm(mediaWasm, raw).normalized; if (!url) return;
     S.nav?.abort();
-    const ctl = new AbortController(), seq = ++S.navSeq, prev = snapshot(), bp = builtinPage(url);
+    const ctl = new AbortController(), seq = ++S.navSeq, prev = snapshot(), biKind = classifyBuiltinUrl(url);
     S.nav = ctl; S.hostRealmEpoch = (S.hostRealmEpoch || 0) + 1; let pushed = false;
     const commit = (doc) => {
       if (seq !== S.navSeq) return;
-      if (push && prev && !pushed) { S.back.push(prev); S.fwd = []; pushed = true; }
+      if (!pushed) { if (push && prev) { S.back.push(prev); S.fwd = []; } pushed = true; }
       updateNavButtons(); show(doc);
       if (doc.via !== "error" && doc.via !== "blocked" && !doc.streaming) recordHistory(doc.url, tabTitle(doc));
     };
-    pill.classList.remove("show"); setUrlBar(url, bp ? "builtin" : "loading");
-    if (bp) {
+    const commitPdf = (uPdf, bytes, via, t0) => {
+      if (!ctl.signal.aborted && seq === S.navSeq) {
+        commit({ kind: "pdf", url: uPdf, pdfBytes: bytes, title: uPdf.split("/").pop() || "PDF", via, fetchMs: performance.now() - t0 });
+      }
+    };
+    pill.classList.remove("show"); setUrlBar(url, biKind ? "builtin" : "loading");
+    if (biKind) {
       setLoading(false); S.nav = null;
       S.urlAudit = { ok: true, canonical: url, origin: url.startsWith("about:") ? "about:" : "aml://", builtin: true };
-      const res = await resolveBuiltinDoc(url, bp, true);
+      const res = await resolveBuiltinDoc(url, biKind, true);
       if (seq !== S.navSeq) return;
-      commit(res.doc || res);
+      commit(res.doc);
       if (res.wav) decodeAndLoadWav(res.wav, "440 Hz C-Major Chime (about:audio)").catch(() => {});
       return;
     }
@@ -849,13 +859,7 @@ async function boot() {
     const fetchPdf = (u) => fetchBoundedWithFallback(u, ctl.signal, MAX_PDF_BYTES, DIRECT_TIMEOUT_MS, PROXY_TIMEOUT_MS, mediaWasm, "PDF exceeds 4 MiB limit");
     setLoading(true);
     try {
-      if (isPdfUrlOrType(canonical, "")) {
-        const { bytes, via } = await fetchPdf(canonical);
-        if (!ctl.signal.aborted && seq === S.navSeq) {
-          commit({ kind: "pdf", url: canonical, pdfBytes: bytes, title: canonical.split("/").pop() || "PDF", via, fetchMs: performance.now() - t0 });
-        }
-        return;
-      }
+      if (isPdfUrlOrType(canonical, "")) { const { bytes, via } = await fetchPdf(canonical); commitPdf(canonical, bytes, via, t0); return; }
       const onPartial = ({ html, via, themed, effectiveUrl, received, total }) => {
         if (ctl.signal.aborted || seq !== S.navSeq) return;
         const pct = total > 0 ? 18 + Math.min(72, Math.round((received / total) * 72)) : Math.min(86, 18 + Math.round(Math.log2(1 + received / 1024) * 11));
@@ -863,21 +867,15 @@ async function boot() {
         const finalUrl = effectiveUrl || canonical;
         if (html.startsWith("%PDF-") || (/\.aml(?:\?|#|$)/i.test(finalUrl) && isAmlSource(html))) return;
         const pdoc = { kind: "html", url: finalUrl, src: html, title: "", via, themed: !!themed, streaming: true };
-        if (!pushed) {
-          if (push && prev) { S.back.push(prev); S.fwd = []; }
-          pushed = true; updateNavButtons(); show(pdoc, 0, 0);
-        } else {
-          resetFieldForNewHtml(S, pdoc.src, closeField); S.doc = pdoc; setUrlBar(pdoc.url, pdoc.via); renderDoc();
-        }
+        if (!pushed) commit(pdoc);
+        else { resetFieldForNewHtml(S, pdoc.src, closeField); S.doc = pdoc; setUrlBar(pdoc.url, pdoc.via); renderDoc(); }
       };
       const { html, via, themed, effectiveUrl, csp } = await fetchUrlHtml(canonical, ctl.signal, onPartial, loadShellWasm, () => mediaWasm);
       if (ctl.signal.aborted || seq !== S.navSeq) return;
       const finalUrl = effectiveUrl || canonical;
       if (html.startsWith("%PDF-")) {
         let pdfBytes = null; try { pdfBytes = (await fetchPdf(finalUrl))?.bytes || null; } catch {}
-        if (!ctl.signal.aborted && seq === S.navSeq) {
-          commit({ kind: "pdf", url: finalUrl, pdfBytes: pdfBytes || TE.encode(html), title: finalUrl.split("/").pop() || "PDF", via, fetchMs: performance.now() - t0 });
-        }
+        commitPdf(finalUrl, pdfBytes || TE.encode(html), via, t0);
         return;
       }
       const isAml = /\.aml(?:\?|#|$)/i.test(finalUrl) && isAmlSource(html);
@@ -1008,11 +1006,11 @@ async function boot() {
     drop: async (ev) => {
       ev.preventDefault(); viewport.classList.remove("drop-active");
       const file = ev.dataTransfer?.files?.[0]; if (!file) return;
-      if (typeof file.size === "number" && file.size > MAX_PDF_BYTES) { showSubPill("PDF exceeds 4 MiB limit", 2000); return; }
       try {
+        if (typeof file.size === "number" && file.size > MAX_PDF_BYTES) { showSubPill("PDF exceeds 4 MiB limit", 2000); return; }
         const bytes = new Uint8Array(await file.arrayBuffer());
-        if (!isPdfBytes(bytes) && !/\.pdf$/i.test(file.name)) { showSubPill("Drop a .pdf file to open zero-cap", 1800); return; }
         if (bytes.length > MAX_PDF_BYTES) { showSubPill("PDF exceeds 4 MiB limit", 2000); return; }
+        if (!isPdfBytes(bytes) && !/\.pdf$/i.test(file.name)) { showSubPill("Drop a .pdf file to open zero-cap", 1800); return; }
         cancelNav(); const prev = snapshot(); if (prev) { S.back.push(prev); S.fwd = []; updateNavButtons(); }
         show({ kind: "pdf", url: `file://${file.name}`, pdfBytes: bytes, title: file.name, via: "local-pdf" });
       } catch { showSubPill("Could not read dropped PDF", 1800); }
@@ -1077,7 +1075,9 @@ async function boot() {
   }
   async function runOmniboxSearch() {
     const q = urlInput.value.trim(); if (!q || !W) { closeOmniDrop(); return; }
-    const qBytes = capBytes(TE.encode(q), 256), tbs = tabs.map((t) => [t?.doc?.url || "", t?.doc?.title || ""]); let hits = null;
+    const qBytes = capBytes(TE.encode(q), 256);
+    const tbs = tabs.map((t) => [trimUtf8(t?.doc?.url || "", 512), trimUtf8(t?.doc?.title || "", 256)]);
+    let hits = null;
     if (W?.e?.browser_omnibox_search_json) {
       const docs = []; let id = 1;
       for (const [arr, kind, visits] of [[S.library.bookmarks, "bookmark", 10], [S.library.history, "history", 3], [tbs, "tab", 5], [BUILTIN_OMNI, "bookmark", 2]]) {
@@ -1088,7 +1088,8 @@ async function boot() {
     } else {
       const mw = mediaWasm || await loadShellWasm().catch(() => null);
       if (!mw?.e?.browser_media_omnibox_query_json || urlInput.value.trim() !== q) { closeOmniDrop(); return; }
-      const bms = [...(S.library.bookmarks || [])], hist = [...(S.library.history || [])];
+      const bms = (S.library.bookmarks || []).map(([u, t]) => [trimUtf8(u, 512), trimUtf8(t || u, 256)]);
+      const hist = (S.library.history || []).map(([u, t]) => [trimUtf8(u, 512), trimUtf8(t || u, 256)]);
       let stJson = JSON.stringify({ bookmarks: bms, history: hist, tabs: tbs });
       while (TE.encode(stJson).length > 1048576 && (hist.length || bms.length || tbs.length)) {
         (hist.length ? hist : bms.length ? bms : tbs).pop();
@@ -1164,30 +1165,26 @@ async function boot() {
   const isBuiltinHistoryUrl = (u) => urlBarWithWasm(mediaWasm, u).is_builtin_history;
   const bytesToBase64 = (u8) => { let bin = ""; for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(bin); };
 
+  const applyLibState = (m, bytes, valid) => {
+    if (!m?.ok) return false;
+    Object.assign(S.library, { bookmarks: m.bookmarks, history: m.history, ...(bytes !== undefined ? { walBytes: bytes } : {}), ...(valid !== undefined ? { walValid: !!valid } : {}) });
+    return true;
+  };
   async function hydrateAlienFsUnlocked() {
     if (alienFsHydrated) return;
     const hasV14 = lsGet("alien_browser_alienfs_v14") === "1", legacyWalB64 = lsGet(WAL_STORAGE_KEY);
     if (!hasV14 && !legacyWalB64) { alienFsHydrated = true; return; }
     const be = await ensureAlienFsPersist(), mw = mediaWasm || await loadShellWasm().catch(() => null);
     if (!be || !mw) { alienFsHydrated = true; return; }
-    const mergeIntoS = (obj, maxB = 0) => (obj && Array.isArray(obj.bookmarks) ? applyLibraryWithFallback(mw, S.library, obj, null, maxB) : null);
+    const mergeIntoS = (obj, maxB = 0) => (Array.isArray(obj?.bookmarks) ? applyLibraryWithFallback(mw, S.library, obj, null, maxB) : null);
     try {
       const fr = await be.load();
-      if (fr?.payload) {
-        const m = mergeIntoS(parseJsonPayload(fr.payload));
-        if (m?.ok) Object.assign(S.library, { bookmarks: m.bookmarks, history: m.history, walBytes: fr.payload.byteLength, walValid: !!be.durable });
-      } else if (legacyWalB64) {
+      if (fr?.payload) applyLibState(mergeIntoS(parseJsonPayload(fr.payload)), fr.payload.byteLength, be.durable);
+      else if (legacyWalB64) {
         const mig = mergeIntoS(importLegacyWal(W?.e?.browser_storage_import_wal ? W : mw, legacyWalB64), 262112);
         if (mig?.ok) {
           const migBlob = TE.encode(mig.blob_json);
-          const res = await be.update((ex) => {
-            if (ex) {
-              const em = mergeIntoS(parseJsonPayload(ex));
-              if (em?.ok) Object.assign(S.library, { bookmarks: em.bookmarks, history: em.history });
-              return null;
-            }
-            Object.assign(S.library, { bookmarks: mig.bookmarks, history: mig.history }); return migBlob;
-          });
+          const res = await be.update((ex) => (ex ? (applyLibState(mergeIntoS(parseJsonPayload(ex))), null) : (applyLibState(mig), migBlob)));
           if (res) { S.library.walBytes = migBlob.byteLength; S.library.walValid = !!res.durable; if (res.durable) lsSet("alien_browser_alienfs_v14", "1"); }
         }
       }
@@ -1200,8 +1197,8 @@ async function boot() {
       if (rawB64) {
         try {
           const bytes = bytesFromBase64(rawB64), parsed = importLegacyWal(W, rawB64);
-          const clean = parsed && Array.isArray(parsed.bookmarks) && Array.isArray(parsed.history) ? applyLibraryWithFallback(mediaWasm, null, parsed, null, 0) : null;
-          if (clean?.ok) S.library = { bookmarks: clean.bookmarks, history: clean.history, walBytes: bytes.length, walValid: true }; else S.library.walValid = false;
+          const clean = Array.isArray(parsed?.bookmarks) && Array.isArray(parsed?.history) ? applyLibraryWithFallback(mediaWasm, null, parsed, null, 0) : null;
+          if (!applyLibState(clean, bytes.length, true)) S.library.walValid = false;
         } catch { S.library.walValid = false; }
       }
       alienFsHydrated = true; return;
@@ -1212,10 +1209,7 @@ async function boot() {
     const isBm = Boolean(bmDelta?.toggle || bmDelta?.remove), histAdd = bmDelta?.histAdd;
     const hasExt = (histAdd && !isBuiltinHistoryUrl(histAdd[0])) || S.library.history.some((h) => Array.isArray(h) && !isBuiltinHistoryUrl(h[0]));
     if (!isBm && !S.library.bookmarks.length && !hasExt && !hasPersistedLibraryFlag()) {
-      if (histAdd?.[0] && TE.encode(String(histAdd[0])).length <= 4000) {
-        const u = String(histAdd[0]);
-        S.library.history = [...S.library.history.filter((x) => x[0] !== u), [u, trimUtf8(histAdd[1] || u, 4000)]].slice(-256);
-      }
+      if (histAdd?.[0]) applyLibState(applyLibraryWithFallback(mediaWasm, S.library, null, { histAdd }, 0));
       return Promise.resolve("saved");
     }
     const p = alienFsQueue.then(async () => {
@@ -1224,13 +1218,10 @@ async function boot() {
           let action = "saved";
           try {
             const curB64 = localStorage.getItem(WAL_STORAGE_KEY), disk = curB64 ? importLegacyWal(W, curB64) : null;
-            const res = applyLibraryWithFallback(mediaWasm, disk && Array.isArray(disk.bookmarks) ? disk : S.library, null, bmDelta, 0);
+            const res = applyLibraryWithFallback(mediaWasm, Array.isArray(disk?.bookmarks) ? disk : S.library, null, bmDelta, 0);
             if (!res?.ok || !checkLibAction(action = res.action)) return false;
             const wal = W.callStrRaw("browser_storage_export_wal", [res.blob_json, WAL_SALT], [], W.json, 16384, 2097152);
-            if (wal?.length) {
-              localStorage.setItem(WAL_STORAGE_KEY, bytesToBase64(wal));
-              Object.assign(S.library, { bookmarks: res.bookmarks, history: res.history, walBytes: wal.length, walValid: true });
-            }
+            if (wal?.length) { localStorage.setItem(WAL_STORAGE_KEY, bytesToBase64(wal)); applyLibState(res, wal.length, true); }
           } catch { S.library.walValid = false; }
           return action;
         };
@@ -1241,11 +1232,11 @@ async function boot() {
       if (!mw || !be) { S.library.walValid = false; return false; }
       let committedBytes = 0, action = "saved";
       const res = await be.update((latest) => {
-        const disk = parseJsonPayload(latest), applied = applyLibraryWithFallback(mw, disk && Array.isArray(disk.bookmarks) ? disk : S.library, null, bmDelta, 262112);
+        const disk = parseJsonPayload(latest), applied = applyLibraryWithFallback(mw, Array.isArray(disk?.bookmarks) ? disk : S.library, null, bmDelta, 262112);
         if (!applied?.ok) throw new RangeError(applied?.error || "ERR_QUOTA: 256 KiB ceiling exceeded");
         action = applied.action;
         if (action === "full" || action === "too_long") return null;
-        Object.assign(S.library, { bookmarks: applied.bookmarks, history: applied.history }); committedBytes = applied.blob_bytes; return TE.encode(applied.blob_json);
+        applyLibState(applied); committedBytes = applied.blob_bytes; return TE.encode(applied.blob_json);
       });
       if (!checkLibAction(action)) return false;
       S.library.walBytes = committedBytes; S.library.walValid = !!res?.durable;
@@ -1293,16 +1284,12 @@ async function boot() {
       const startNavSeq = S.navSeq, startGen = d.loadGen || 0, r = await extractReaderHtml(d.readerOrig.src, d.readerOrig.title);
       if (S.navSeq === startNavSeq && S.doc === d && (d.loadGen || 0) === startGen && d.readerOn && r?.ok && r.html) { d.src = r.html; repaintKeep(); }
     } else if (d.kind === "pdf") repaintKeep();
-    else if (d.errMeta) {
-      d.src = errorPageWithWasm(mediaWasm, d.errMeta.url, d.errMeta.heading, d.errMeta.detail, d.errMeta.code);
-      repaintKeep();
-    } else {
-      const bp = builtinPage(d.url || "");
-      if (!bp || bp.kind === "pdf" || bp.kind === "not-found") return;
-      if (bp.lazyKind !== undefined) {
-        const src = await loadLazyBuiltinSrc(bp.lazyKind);
-        if (src && S.doc === d) { d.kind = bp.kind === "audio" ? "html" : bp.kind; d.src = src; repaintKeep(); }
-      } else { d.kind = bp.kind; d.src = bp.src; repaintKeep(); }
+    else if (d.errMeta) { d.src = errorPageWithWasm(mediaWasm, d.errMeta.url, d.errMeta.heading, d.errMeta.detail, d.errMeta.code); repaintKeep(); }
+    else {
+      const biKind = classifyBuiltinUrl(d.url || "");
+      if (!biKind || biKind === "not-found" || d.url === "about:pdf") return;
+      const { doc } = await resolveBuiltinDoc(d.url, biKind, false);
+      if (S.doc === d && doc.kind !== "pdf" && doc.via !== "error") { d.kind = doc.kind; d.src = doc.src; repaintKeep(); }
     }
   }
 
@@ -1402,9 +1389,9 @@ async function boot() {
     try {
       const k = Math.min(1, SUB_IMG_MAX_SIDE / Math.max(bmp.width, bmp.height), Math.sqrt(maxPx / Math.max(1, bmp.width * bmp.height)));
       const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
-      let blob;
-      if (typeof OffscreenCanvas === "function") { const oc = new OffscreenCanvas(w, h); oc.getContext("2d").drawImage(bmp, 0, 0, w, h); blob = await oc.convertToBlob({ type: "image/png" }); }
-      else { const cv = document.createElement("canvas"); cv.width = w; cv.height = h; cv.getContext("2d").drawImage(bmp, 0, 0, w, h); blob = await new Promise((res) => cv.toBlob(res, "image/png")); }
+      const cv = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(w, h) : Object.assign(document.createElement("canvas"), { width: w, height: h });
+      cv.getContext("2d").drawImage(bmp, 0, 0, w, h);
+      const blob = cv.convertToBlob ? await cv.convertToBlob({ type: "image/png" }) : await new Promise((res) => cv.toBlob(res, "image/png"));
       return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
     } finally { bmp.close?.(); }
   }
@@ -1510,17 +1497,13 @@ async function boot() {
     if (!info.ctl) return false;
     syncFocusIdx(info.ctl);
     if (TEXT_CTL_KINDS.has(r.kind)) { openField(info, r.kind); return true; }
-    if (act === "details_toggle" || act === "select_cycle") {
-      if (r.changed) { S.formVals[info.ctl] = info.value || ""; return false; }
-      const next = act === "details_toggle" ? (info.value === "open" ? "closed" : "open") : (info.value || "");
-      S.formVals[info.ctl] = next; setInput(info.ctl, next, false); repaint(); return true;
-    }
-    if (r.kind === "checkbox") {
-      const next = /^(?:1|on|true)$/i.test(info.value || "") ? "" : "1";
-      S.formVals[info.ctl] = next; setInput(info.ctl, next, false); repaint(); return true;
-    }
     if (r.kind === "submit") { closeField(true); submitForm(info.ctl, ""); return true; }
-    return false;
+    const isToggle = act === "details_toggle" || act === "select_cycle";
+    if (!isToggle && r.kind !== "checkbox") return false;
+    if (isToggle && r.changed) { S.formVals[info.ctl] = info.value || ""; return false; }
+    const next = act === "details_toggle" ? (info.value === "open" ? "closed" : "open")
+      : r.kind === "checkbox" ? (/^(?:1|on|true)$/i.test(info.value || "") ? "" : "1") : (info.value || "");
+    S.formVals[info.ctl] = next; setInput(info.ctl, next, false); repaint(); return true;
   }
   function openField(info, kind) {
     closeField(true);
@@ -1545,12 +1528,17 @@ async function boot() {
     const sh = S.pwdShadow, ok = !!(sh && sh.ctl === f.ctl && sh.docUrl === (S.doc?.url || ""));
     S.pwdShadow = null; f.el.value = ""; return { ok, val: ok ? sh.value : "" };
   };
+  const readFieldVal = (f, commit) => {
+    if (f.kind === "password") { const r = consumePwdShadow(f); return { ok: commit && r.ok, val: r.val }; }
+    const val = f.el.value;
+    if (commit) S.formVals[f.ctl] = val; else f.el.value = "";
+    return { ok: commit, val };
+  };
   function closeField(commit) {
     const f = S.field; if (!f) return;
-    S.field = null; clearTimeout(S.fieldTimer); let val = f.el.value;
-    if (f.kind === "password") { const r = consumePwdShadow(f); val = r.val; if (commit && !r.ok) commit = false; } else if (!commit) f.el.value = "";
-    fieldPill.hidden = true;
-    if (commit) { if (f.kind !== "password") S.formVals[f.ctl] = val; setInput(f.ctl, val, false); requestPaint(); }
+    S.field = null; clearTimeout(S.fieldTimer); fieldPill.hidden = true;
+    const { ok, val } = readFieldVal(f, commit);
+    if (ok) { setInput(f.ctl, val, false); requestPaint(); }
   }
   for (const el of [fieldInput, fieldArea]) on(el, {
     input: (ev) => {
@@ -1568,8 +1556,9 @@ async function boot() {
       const f = S.field; if (!f) return;
       if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { closeField(true); if (focusNextControl(ev.shiftKey ? -1 : 1)) ev.preventDefault(); }
       else if (ev.key === "Enter" && (f.kind !== "textarea" || ev.ctrlKey || ev.metaKey)) {
-        ev.preventDefault(); let val = f.el.value;
-        if (f.kind === "password") { const r = consumePwdShadow(f); if (!r.ok) { closeField(false); return; } val = r.val; } else S.formVals[f.ctl] = val;
+        ev.preventDefault();
+        const { ok, val } = readFieldVal(f, true);
+        if (!ok) { closeField(false); return; }
         if (!submitForm(f.ctl, val, f.kind === "password")) repaint();
       } else if (ev.key === "Escape") { ev.preventDefault(); closeField(true); viewport.focus({ preventScroll: true }); }
     },

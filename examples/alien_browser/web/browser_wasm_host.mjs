@@ -11,6 +11,7 @@ export class AlienWasm {
     for (const k of SLOTS) this[k] = { ptr: 0, cap: 0 };
   }
   memoryBytes() { return this.e.memory.buffer.byteLength; }
+  _free(ptr, cap) { if (ptr) { try { this.e.alien_wasm_free(ptr, cap); } catch {} } }
   _alloc(cap, throwErr) {
     let ptr = 0;
     try { ptr = this.e.alien_wasm_alloc(cap); } catch (err) { this.recover(String(err)); if (throwErr) throw new Error("alien_wasm_alloc failed"); return 0; }
@@ -19,7 +20,7 @@ export class AlienWasm {
   }
   ensure(slot, need) {
     if (slot.cap >= need && slot.ptr) return slot;
-    if (slot.ptr) { try { this.e.alien_wasm_free(slot.ptr, slot.cap); } catch {} }
+    this._free(slot.ptr, slot.cap);
     slot.ptr = slot.cap = 0;
     const cap = Math.max(need, 65536), ptr = this._alloc(cap, false);
     if (ptr) { slot.ptr = ptr; slot.cap = cap; }
@@ -30,12 +31,10 @@ export class AlienWasm {
     if (n) new Uint8Array(this.e.memory.buffer, ptr, n).set(bytes);
     return [ptr, n, alloc];
   }
-  free(a) { if (a?.[0]) { try { this.e.alien_wasm_free(a[0], a[2]); } catch {} } }
+  free(a) { if (a) this._free(a[0], a[2]); }
   lastError() {
-    const raw = Number(this.e.alien_last_error ? this.e.alien_last_error() : 0);
-    if (!Number.isFinite(raw) || raw === 0) return "";
-    const base = raw >>> 0, buf = this.e.memory.buffer;
-    if (base >= buf.byteLength) return "";
+    const raw = Number(this.e.alien_last_error?.() || 0), base = raw >>> 0, buf = this.e.memory.buffer;
+    if (!Number.isFinite(raw) || !raw || base >= buf.byteLength) return "";
     const u = new Uint8Array(buf, base, Math.min(4096, buf.byteLength - base));
     let n = 0; while (n < u.length && u[n]) n++;
     return TD.decode(u.subarray(0, n));
@@ -52,39 +51,32 @@ export class AlienWasm {
     if (!slot.ptr || slot.cap < minCap) return { n: -1, error: "out of memory" };
     let r = this._invoke(fn, big, slot);
     if (!r.ok) return { n: -1, error: r.error };
-    let n = r.n;
-    if (n <= -2) {
-      const need = -n - 1;
+    if (r.n <= -2) {
+      const need = -r.n - 1;
       if (maxResize <= 0 || need > maxResize) return { n: -1, error: "output too large" };
       this.ensure(slot, need);
       if (!slot.ptr || slot.cap < need) return { n: -1, error: "out of memory" };
-      if (!retryOnResize) return { n, need };
+      if (!retryOnResize) return { n: r.n, need };
       r = this._invoke(fn, big, slot);
       if (!r.ok) return { n: -1, error: r.error };
-      n = r.n;
     }
-    if (checkZeroErr && n === 0) { const msg = this.lastError(); if (msg) { this.recover(msg); return { n: -1, error: msg }; } }
-    return { n };
+    if (checkZeroErr && r.n === 0) { const msg = this.lastError(); if (msg) { this.recover(msg); return { n: -1, error: msg }; } }
+    return { n: r.n };
   }
   recover(msg) {
     console.warn("[alien_browser.wasm]", msg);
     this.img = null;
     try { this.e.alien_wasm_reset?.(); } catch {}
-    for (const k of SLOTS) {
-      try { if (this[k]?.ptr) this.e.alien_wasm_free(this[k].ptr, this[k].cap); } catch {}
-      this[k] = { ptr: 0, cap: 0 };
-    }
+    for (const k of SLOTS) { this._free(this[k]?.ptr, this[k]?.cap); this[k] = { ptr: 0, cap: 0 }; }
     if (this.onFatal && /out of memory/i.test(String(msg))) this.onFatal(msg);
   }
   _view(slot, n) {
-    if (n < 0 || n > slot.cap) return null;
     const base = slot.ptr >>> 0, buf = this.e.memory.buffer;
-    return base + n <= buf.byteLength ? new Uint8Array(buf, base, n) : null;
+    return n >= 0 && n <= slot.cap && base + n <= buf.byteLength ? new Uint8Array(buf, base, n) : null;
   }
   callRawBytes(fnName, args, slot, needCap, maxResizeCap = 0) {
     if (!this.e[fnName]) return null;
-    const r = this.call(fnName, args, slot, Math.max(1024, needCap), maxResizeCap > 0, maxResizeCap, false);
-    const v = this._view(slot, r.n);
+    const r = this.call(fnName, args, slot, Math.max(1024, needCap), maxResizeCap > 0, maxResizeCap, false), v = this._view(slot, r.n);
     return v ? v.slice() : null;
   }
   callText(fnName, args, minCap = 65536, maxResizeCap = 4194304) {
