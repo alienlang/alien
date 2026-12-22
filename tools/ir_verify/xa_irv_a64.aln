@@ -158,7 +158,7 @@
                 (xav-a64-fx-p (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)
                 (xav-a64-fx-p (xav-i3 ins)) (fx>= (xav-i3 ins) 0) (fx<= (xav-i3 ins) 3))
          "" (cat fn-name "@" (str idx) ": invalid movw operand")))
-      ((mov-rr mvn-r neg-r clz rbit rev rev32 fsqrt-d frintm-d frintp-d frintz-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
+      ((mov-rr mvn-r mvn-w neg-r clz rbit rev rev32 fsqrt-d frintm-d frintp-d frintz-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
                fsqrt-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
                ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
                ldaxr-x ldaxr-w ldaxr-h ldaxr-b fcmp-d fcmp-s cmp-r cmp-sp cmp-r-asr63 tst-r)
@@ -506,7 +506,7 @@
     (case op
       ;; the most frequent opcodes first (case tests its keys in order)
       ((add-i mov-rr movz adr-lbl-add sub-i ldur-x ldr-x and-bm ubfm sbfm add-r sub-r cset
-              adr-ldr-x movk csel orr-r eor-r and-r mul adr-lbl add-i12 sub-i12 movn neg-r mvn-r
+              adr-ldr-x movk csel orr-r eor-r and-r mul adr-lbl add-i12 sub-i12 movn neg-r mvn-r mvn-w
               bic-r orr-bm eor-bm adds-i subs-i adds-r subs-r adc sdiv udiv)
        (let ((r1 (xav-i1 ins))) (if (and (fixnump r1) (fx>= r1 0) (fx< r1 31)) (xav-bit r1) 0)))
       ((stp-off stur-x str-x lbl bcond cmp-i b cmp-r cbz cbnz tst-bm ret brk) 0)
@@ -561,7 +561,7 @@
       ;; the most frequent opcodes first (case tests its keys in order)
       ((movz adr-lbl-add lbl bl bcond ldur-x ldr-x ldp-off b ret cset adr-lbl adr-ldr-x ldp-post brk) 0)
       ((add-i mov-rr sub-i) (xav-a64-reg-bit (xav-i2 ins) t))
-      ((and-bm ubfm sbfm orr-bm eor-bm mvn-r neg-r) (xav-a64-reg-bit (xav-i2 ins) nil))
+      ((and-bm ubfm sbfm orr-bm eor-bm mvn-r mvn-w neg-r) (xav-a64-reg-bit (xav-i2 ins) nil))
       ((add-r sub-r orr-r eor-r and-r bic-r mul csel adds-r subs-r adc)
        (fxor (xav-a64-reg-bit (xav-i2 ins) nil) (xav-a64-reg-bit (xav-i3 ins) nil)))
       (stp-off (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
@@ -1728,7 +1728,7 @@
       ((and (fx= sa-raw 0) (fx= (at st 28) 0)
             (case op
               ((movz movn mov-rr add-i sub-i add-i12 sub-i12 add-r sub-r orr-r eor-r and-r and-bm orr-bm eor-bm
-                     ubfm sbfm cset movk csel neg-r mvn-r mul adds-i subs-i) t)
+                     ubfm sbfm cset movk csel neg-r mvn-r mvn-w mul adds-i subs-i) t)
               (else (fx< (xav-a64-load-addr-mask ins) 0))))
        0)
       (t
@@ -1973,7 +1973,7 @@
                                              stp-pre adr-str-x) t) (else nil)))))
          (pure-alu (and nonst-gpr
                         (case op ((movn and-bm orr-bm eor-bm ubfm sbfm sub-i add-i12 sub-i12
-                                        adds-i subs-i neg-r mvn-r add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv) t)
+                                        adds-i subs-i neg-r mvn-r mvn-w add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv) t)
                           (else nil))))
          (e-st (if nonst-gpr "" (xav-a64-check-store ins st strict-p fn-name idx in-pat (at ctx 10)))))
         (if (not (equal e-st ""))
@@ -2009,7 +2009,7 @@
                             (if (or (fx= (fxand wmask 2147483647) 0)
                                     (and (fx= (at st 7) 0) (not (has (at st 13) 7000))
                                          (case op ((mov-rr movn movk add-i sub-i add-i12 sub-i12 adds-i subs-i orr-bm eor-bm
-                                                           sbfm neg-r mvn-r add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv
+                                                           sbfm neg-r mvn-r mvn-w add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv
                                                            csel ldur-x ldr-x ldp-off adr-lbl adr-lbl-add) t)
                                            (else nil))))
                               (values (at st 6) (at st 7))
@@ -2019,7 +2019,7 @@
                                        (or (fx= (fxand wmask 2147483647) 0)
                                            (and (fx= (map-len (at st 14)) 0) (fx= (map-len (at st 15)) 0)
                                                 (fx= (at st 16) 0) (fx= (at st 17) 0) (fx= (at st 18) 0) (fx= (at st 19) 0)
-                                                (case op ((movz movn cset movk and-bm orr-bm eor-bm ubfm sbfm neg-r mvn-r
+                                                (case op ((movz movn cset movk and-bm orr-bm eor-bm ubfm sbfm neg-r mvn-r mvn-w
                                                                  mul sdiv udiv adr-lbl adr-lbl-add) t)
                                                   (else nil)))))
                                 (values (at st 14) (at st 15) (at st 16) (at st 17) (at st 18) (at st 19))

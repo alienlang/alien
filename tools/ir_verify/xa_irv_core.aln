@@ -1127,8 +1127,9 @@
     (cat fn-name "@" (str idx) ": instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (and (> op 139) (not (fx= op 142))))
-        (cat fn-name "@" (str idx) ": opcode out of range 0..139 (or 142): " (str op))
+      (if (or (not (numberp op)) (< op 0)
+              (and (> op 139) (not (fx= op 142)) (not (fx= op 146)) (not (fx= op 147))))
+        (cat fn-name "@" (str idx) ": opcode out of range 0..139 (or 142/146/147): " (str op))
         (case op
           ;; 0: (0 lbl) -- forbid rt_* definitions and foreign sublabels inside user/std IR!
           (0
@@ -1166,7 +1167,7 @@
              nil
              (cat fn-name "@" (str idx) ": invalid reg-mem operand/disp in op " (str op))))
           ;; 3,39,72,73,74,96,98,107,115,122,128,136,292,307,327,340: (op base disp src)
-          ((3 39 72 73 74 96 98 107 115 122 128 136 292 307 327 340)
+          ((3 39 72 73 74 96 98 107 115 122 128 136 146 147 292 307 327 340)
            (if (and (fx= alen 4)
                     (xav-reg-ok-p (xav-i1 ins))
                     (xav-i32-ok-p (xav-i2 ins))
@@ -1398,7 +1399,7 @@
 ;; GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 (def- xav-inst-needs-ptr60-p ((ins list) (op i64)) -> bool
   (case op
-    ((10 17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 171 259 291 294 306 309 326 339 342 343 344 372 373) t)
+    ((10 17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 146 147 171 259 291 294 306 309 326 339 342 343 344 372 373) t)
     (31 (and (pairp (cdr ins)) (not (equal (xav-i1 ins) 4)) (pairp (cdr (cdr ins)))
              (let ((imm (xav-i2 ins))) (not (and (numberp imm) (>= imm 0) (<= imm 7))))))
     (70 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (equal (xav-i2 ins) 0)))
@@ -2674,7 +2675,7 @@
 ;; and unknown op returns `t` (invalidating `tmap[200]` and `tmap[203]`).
 (def xav-a64-csp-clob-flags-p (op) -> bool
   (case op
-    ((movz movk movn mov-rr mvn-r neg-r clz rbit rev rev32
+    ((movz movk movn mov-rr mvn-r mvn-w neg-r clz rbit rev rev32
       add-r sub-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh sdiv udiv udiv32
       lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
       add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr

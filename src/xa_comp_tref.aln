@@ -2257,7 +2257,7 @@
       ((not (or (fx= (byte op 0) 108) (fx= (byte op 0) 118))) nil)
       (t (or (string-eq-at op 0 "l.load") (string-eq-at op 0 "l.store")
              (string-eq-at op 0 "v.load") (string-eq-at op 0 "v.store")
-             (xa-set-has op " l.memcpy l.memset l.xchg l.xadd l.alloc.fill l.tc.load l.tc.store "))))))
+             (xa-set-has op " l.memcpy l.memset l.xchg l.xadd l.xbor l.xband l.alloc.fill l.tc.load l.tc.store "))))))
 
 ;; Extract allowlisted kind name from fact list `fs`, or nil.
 (def- xa-lrt-ur-fs-kind (fs)
@@ -2713,7 +2713,7 @@
             (rs (if (stringp rty) rty "")) (is-val (equal rs "val")) (is-ptr (equal rs "ptr"))
             (is-ld (or (string-eq-at op 0 "l.load") (string-eq-at op 0 "v.load")))
             (is-st (or (string-eq-at op 0 "l.store") (string-eq-at op 0 "v.store")))
-            (is-rmw (xa-set-has op " l.cas l.xchg l.xadd ")))
+            (is-rmw (xa-set-has op " l.cas l.xchg l.xadd l.xbor l.xband ")))
        (cond
          ((or (null rty) is-ptr) nil)
          (is-rmw (and (not is-val) (pairp rem) (let ((bnm (xa-lrt-ur-var-nm (car rem)))) (and (stringp bnm) (has ffi-p bnm)))))

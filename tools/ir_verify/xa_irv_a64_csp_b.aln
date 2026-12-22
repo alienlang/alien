@@ -1766,7 +1766,7 @@
 
 ;; True when `op` is a pure integer ALU/bitop/shift instruction that cannot conjure a GC pointer from non-pointer inputs.
 (def xav-a64-csp-pure-np-alu-p ((op sym)) -> bool
-  (not (null (member op '(mul madd msub neg-r mvn-r rev32 rev rbit sdiv udiv udiv32
+  (not (null (member op '(mul madd msub neg-r mvn-r mvn-w rev32 rev rbit sdiv udiv udiv32
                           and-r bic-r and-bm and-bm0 ubfm sbfm lsrv asrv ror-i32 ror-i64 rorv rorv32)))))
 
 ;; SSA roots in `af` whose AIR definition is syntactically tag-0 (`l.shl _ (i k>=3)`, `l.and`/`l.const` tag-0,

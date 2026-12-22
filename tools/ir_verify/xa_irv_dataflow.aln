@@ -365,15 +365,15 @@
                  (and (null (xav-fpm-tc-prov fpm (xav-i2 ins))) (null (xav-fpm-tc-prov fpm (xav-i3 ins)))))
            f0
            (put (put f0 d 'raw) (fx+ d 16) 'raw))))
-      ((72 73)
+      ((72 73 146)
        (let ((d (xav-i3 ins))
              (f0 (xav-fpm-del-reg fpm (xav-i3 ins))))
          (if (or (fx= d 4) (fx= d 5))
            f0
-           (xav-fpm-load-dst f0 fpm d (xav-i1 ins) (xav-i2 ins) 8))))
-      (74
+           (xav-fpm-load-dst f0 fpm d (xav-i1 ins) (xav-i2 ins) (if (fx= op 146) 4 8)))))
+      ((74 147)
        (let* ((f0 (xav-fpm-del-reg fpm 0))
-              (tm (xav-tc-load-taint (xav-fpm-tc-prov fpm (xav-i1 ins)) (xav-i2 ins) 8))
+              (tm (xav-tc-load-taint (xav-fpm-tc-prov fpm (xav-i1 ins)) (xav-i2 ins) (if (fx= op 147) 4 8)))
               (f1 (if (or (has fpm 0) (not (fx= (fxand tm 2) 0))) (put f0 0 'raw) f0)))
          (if (or (has fpm 16) (not (fx= (fxand tm 1) 0))) (put f1 16 'raw) f1)))
       ((4 15 16 80 93)
@@ -891,9 +891,9 @@
       ((63 64) (values (fxor 1 (xav-bitm (xav-i1 ins))) 5 0 0))
       ((65 66 238) (values (fxor 5 (xav-bitm (xav-i1 ins))) 5 0 0))
       (68 (values 0 5 0 0))                 ;; rdtsc: writes rax, rdx
-      ((72 73)
+      ((72 73 146)
        (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i3 ins)) 0 0))
-      (74
+      ((74 147)
        (values (fxor 1 (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i3 ins)))) 1 0 0))
       (76
        (let ((d (xav-i2 ins)) (s (xav-i3 ins)))
@@ -1085,6 +1085,7 @@
       (142 (values 3 (xav-i1 ins) (xav-i2 ins) 8))
       (39  (values 4 (xav-i1 ins) (xav-i2 ins) 1))
       ((72 73 74) (values 4 (xav-i1 ins) (xav-i2 ins) 8))
+      ((146 147) (values 4 (xav-i1 ins) (xav-i2 ins) 4))
       (96  (values 5 (xav-i1 ins) (xav-i2 ins) 8))
       (98  (values 5 (xav-i1 ins) (xav-i2 ins) 16))
       (151 (values 5 (xav-i1 ins) (xav-i2 ins) 16))
@@ -1338,24 +1339,26 @@
            (let ((roff (fx+ (fx+ be off) 8)))
              (values vk (xav-taint-store-range roff (fx+ roff width) rslots) nfx))
            (values vk rslots nfx))))
-      ((72 73 74)
+      ((72 73 74 146 147)
        ;; lock-xadd/xchg/cmpxchg: dest reg receives previous slot contents (classified like a load before tainting);
-       ;; for cmpxchg (74), rax stays unchanged when [base+off]==rax, so join dk/dnfx with rax's prior state.
+       ;; for cmpxchg (74/147), rax stays unchanged when [base+off]==rax, so join dk/dnfx with rax's prior state.
        (let* ((base (nth 1 ins)) (off (nth 2 ins))
-              (d (if (fx= op 74) 0 (nth 3 ins)))
+              (is-cas (or (fx= op 74) (fx= op 147)))
+              (w (if (or (fx= op 146) (fx= op 147)) 4 8))
+              (d (if is-cas 0 (nth 3 ins)))
               (be (xav-fp-base-ea base rsp framed fpm))
               (fp (and framed (numberp be)))
               (roff (if fp (fx+ (fx+ be off) 8) 0))
               (lk (cond
                     ((eq be 'raw) 2)
-                    (fp (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)))
+                    (fp (if (fx= w 4) 2 (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff))))
                     ((numberp be) 2)
-                    (t 3)))
-              (dk (if (fx= op 74) (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
-              (ln (and fp (fx= (fxand roff 7) 0)
+                    (t (if (fx= w 4) 2 3))))
+              (dk (if is-cas (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
+              (ln (and fp (fx= w 8) (fx= (fxand roff 7) 0)
                        (let ((rt (xav-rs-get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil)))))
-              (dnfx (if (fx= op 74) (or ln (xav-nfx-p nfx 0)) ln))
-              (nrslots (if fp (xav-taint-store-range roff (fx+ roff 8) rslots) rslots)))
+              (dnfx (if is-cas (or ln (xav-nfx-p nfx 0)) ln))
+              (nrslots (if fp (xav-taint-store-range roff (fx+ roff w) rslots) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
       ((96 98 107 115 122 128 151 292 307 327 340)
        ;; Float/SIMD stores to [rbp/rsp+disp]: mark fully covered tracked stack slots (<= -40) raw (t) while keeping

@@ -215,7 +215,7 @@
 (def xca-step-alu ((c xai-cfg-map) st ins (idx i64))
   (let* ((op (car ins))
          (d (nth 1 ins))
-         (unary (or (eq op 'mvn-r) (eq op 'neg-r)))
+         (unary (or (eq op 'mvn-r) (eq op 'mvn-w) (eq op 'neg-r)))
          (ext (or (eq op 'add-ext) (eq op 'sub-ext)))
          (n (if unary 31 (nth 2 ins)))
          (m (if unary (nth 2 ins) (nth 3 ins)))
@@ -225,11 +225,12 @@
                   (or (null kind) (xca-imm-ok-p (nth 4 ins) 0 63)))))
     (if (not ok)
       (values (xct-viol c (cat (xcb-where c idx) ": invalid AArch64 register or shift operand in " (str op) " (fail closed)")) st 3 nil)
-      (let* ((fam (cond ((eq op 'mvn-r) "orn") ((eq op 'neg-r) "sub") (t (xca-alu-fam op))))
+      (let* ((fam (cond ((or (eq op 'mvn-r) (eq op 'mvn-w)) "orn") ((eq op 'neg-r) "sub") (t (xca-alu-fam op))))
              (a (if ext (xcb-reg st n) (xca-rz st n)))
              (b (if (null kind) (xca-rz st m) (xca-shift-av (xca-rz st m) kind (nth 4 ins))))
              (same (and (null kind) (not ext) (not unary) (fx= n m) (not (fx= n 31)) (or (equal fam "sub") (equal fam "eor"))))
-             (r (if same (xct-const 0) (xca-alu2 fam a b)))
+             (r0 (if same (xct-const 0) (xca-alu2 fam a b)))
+             (r (if (eq op 'mvn-w) (xct-zext r0 32) r0))
              (st1 (if (and ext (fx= d 31)) (xcb-set st 31 r) (xca-wz st d r (xcb-fresh idx)))))
         (cond
           ((eq op 'subs-r)
@@ -1186,7 +1187,7 @@
 ;; Register ALU mnemonics handled by xca-step-alu.
 (def xca-alu-op-p (op) -> bool
   (case op
-    ((add-r adds-r sub-r subs-r and-r bic-r orr-r eor-r orn-r mvn-r neg-r add-ext sub-ext
+    ((add-r adds-r sub-r subs-r and-r bic-r orr-r eor-r orn-r mvn-r mvn-w neg-r add-ext sub-ext
       add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
       orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr) t)
     (else nil)))

@@ -1840,6 +1840,7 @@
       (xrt-cmd-job "alien-s-freestanding-e2e" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_e2e_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wave-a-macho" "" (xrt-aln-script repo "tests/multi_target/alien_s_wave_a_macho_test.aln" nil) env wd 180)
       (xrt-cmd-job "hidden-visibility" "" (xrt-aln-script repo "tests/multi_target/hidden_visibility_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-u32-atomics" "" (xrt-aln-script repo "tests/multi_target/alien_s_u32_atomics_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-cold-attach-syscall" "" (xrt-aln-script repo "tests/multi_target/lib_cold_attach_syscall_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-tc-r15-borrow" "" (xrt-aln-script repo "tests/multi_target/lib_tc_r15_borrow_test.aln" nil) env wd 180)
       (xrt-cmd-job "opt-h2l-f64-result-f64vec-sroa" "" (xrt-aln-script repo "tests/multi_target/opt_h2l_f64_result_f64vec_sroa_test.aln" nil) env wd 180)

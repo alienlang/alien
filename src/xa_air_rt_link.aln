@@ -874,7 +874,12 @@
              ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put")
                   (equal hd "xa-s-mmio-load") (equal hd "xa-s-mmio-put")
                   (equal hd "xa-s-atomic-load") (equal hd "xa-s-atomic-store")
-                  (equal hd "xa-s-atomic-cas") (equal hd "xa-s-atomic-xadd"))
+                  (equal hd "xa-s-atomic-cas") (equal hd "xa-s-atomic-xadd")
+                  (equal hd "xa-s-atomic-xbor") (equal hd "xa-s-atomic-xband")
+                  (equal hd "xa-s-ptr-atomic-load") (equal hd "xa-s-ptr-atomic-store")
+                  (equal hd "xa-s-ptr-atomic-cas") (equal hd "xa-s-ptr-atomic-xadd")
+                  (equal hd "xa-s-ptr-atomic-xbor") (equal hd "xa-s-ptr-atomic-xband")
+                  (equal hd "xa-s-ptr-load-w") (equal hd "xa-s-ptr-put-w"))
               (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr form)) rem) target bclo-tbl
                 (cons "rt_prim_oob" acc)))
              ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))

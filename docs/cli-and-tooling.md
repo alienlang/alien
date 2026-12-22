@@ -565,7 +565,9 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--entry <leaf>`:** Exported leaf name for `ET_EXEC` `e_entry` under `--out-elf` (default: first leaf in module order).
   - **`--section <name>`:** Executable section name for ELF64 `--out-obj` (default `.text`; rejected on Apple Mach-O64 targets, which emit `__TEXT,__text`).
   - **`--sym-prefix <pfx>`:** Optional ASCII symbol prefix prepended to emitted ELF/Mach-O, C header, and symmap leaf names (Apple Mach-O64 automatically prepends `_`).
-  - **`--leaf-align <1|4|16|32|64>`:** Per-leaf code alignment in bytes (default `32`; `1` is rejected on AArch64 targets).
+  - **`--leaf-align <1|4|16|32|64>`:** Per-leaf code alignment in bytes (default `32`, or under `-Os`: `1` on x86-64 and `4` on AArch64; `1` is rejected on AArch64 targets).
+  - **`-Os`:** Optimize freestanding Typed Alien-S codegen for size (attaches `opt-size`, elides internal 16-byte loop alignment padding on x86-64, and compacts default `--leaf-align` to `1` on x86-64 / `4` on AArch64; a subsequent `-O1` or `-O2` clears `-Os`).
+  - **`--a64-lse` / `--no-a64-lse`:** Force ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`ldsetal`/`mvn w` + `ldclral`) vs baseline ARMv8.0 LL/SC (`ldaxr`/`stlxr`) on AArch64 Typed Alien-S targets (rejected on x86-64 targets).
   - **`--minos <ver>` / `--sdk-version <ver>`:** Apple `LC_BUILD_VERSION` minimum OS / SDK version (`<major>[.<minor>[.<patch>]]`) for `aarch64-apple-none` and `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`.
   - **`--android-api <N>`:** Android API level (`21..99`) accepted with `--alien-s --target aarch64-linux-android` / `x86-64-linux-android`.
   - **`--trap-mode <inline|extern|sym:NAME>`:** Bounds-trap (`rt_prim_oob`) lowering: `inline` appends a local `ud2`/`brk #1` stub (default); `extern` and `sym:NAME` emit direct external calls to a `noreturn` assembly panic stub (`--out-obj` only).

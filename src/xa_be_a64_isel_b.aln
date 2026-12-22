@@ -561,6 +561,14 @@
            ((equal mty "i16") 'ldaddal-h)
            ((or (equal mty "i32") (equal mty "f32")) 'ldaddal-w)
            (t 'ldaddal-x)))
+    ((equal kind "xbor")
+     (cond ((equal mty "i32") 'ldsetal-w)
+           ((equal mty "i64") 'ldsetal-x)
+           (t (error (cat "l.xbor requires i32 or i64 type, got: " mty)))))
+    ((equal kind "xband")
+     (cond ((equal mty "i32") 'ldclral-w)
+           ((equal mty "i64") 'ldclral-x)
+           (t (error (cat "l.xband requires i32 or i64 type, got: " mty)))))
     (t
      (cond ((or (equal mty "b1") (equal mty "i8")) 'swpal-b)
            ((equal mty "i16") 'swpal-h)
@@ -636,12 +644,15 @@
                    (t st-o)))
                s1b))
          (s3 (xa-be-a64-emit-addr-add t2 op-base op-off loc-map vmap fr data-map s2))
-         (s4 (if is-cas
-               (->> s3
-                 (xa-be-a64-e3 'mov-rr 16 t1) (xa-be-a64-e4 lse-op 16 t0 t2)
-                 (xa-be-a64-e1 'dmb-ish) (xa-be-a64-e3 'cmp-r 16 t1)
-                 (xa-be-a64-e3 'cset 17 "eq"))
-               (->> s3 (xa-be-a64-e4 lse-op t0 16 t2) (xa-be-a64-e1 'dmb-ish))))
+         (s4 (cond
+               (is-cas
+                (->> s3
+                  (xa-be-a64-e3 'mov-rr 16 t1) (xa-be-a64-e4 lse-op 16 t0 t2)
+                  (xa-be-a64-e1 'dmb-ish) (xa-be-a64-e3 'cmp-r 16 t1)
+                  (xa-be-a64-e3 'cset 17 "eq")))
+               ((equal kind "xband")
+                (->> s3 (xa-be-a64-e3 (if (equal mty "i32") 'mvn-w 'mvn-r) t0 t0) (xa-be-a64-e4 lse-op t0 16 t2) (xa-be-a64-e1 'dmb-ish)))
+               (t (->> s3 (xa-be-a64-e4 lse-op t0 16 t2) (xa-be-a64-e1 'dmb-ish)))))
          (s5a (->> s4 (xa-be-a64-e3 'mov-rr t2 16) (xa-be-a64-emit-store-off 'x t2 29 tmp3 16)))
          (s5b (if is-cas
                 (->> s5a
@@ -666,9 +677,13 @@
 
 ;; Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 ldaxr/stlxr).
 (def xa-be-a64-emit-atomic (kind mty dsts args loc-map vmap fr data-map st)
-  (if (xa-be-a64-use-lse-p (nth 2 st))
-    (xa-be-a64-emit-atomic-lse kind mty dsts args loc-map vmap fr data-map st)
-    (let* ((op-base (nth 0 args))
+  (cond
+    ((and (or (equal kind "xbor") (equal kind "xband"))
+          (not (or (equal mty "i32") (equal mty "i64"))))
+     (error (cat "l." kind " requires i32 or i64 type, got: " mty)))
+    ((xa-be-a64-use-lse-p (nth 2 st))
+     (xa-be-a64-emit-atomic-lse kind mty dsts args loc-map vmap fr data-map st))
+    (t (let* ((op-base (nth 0 args))
          (op-off (nth 1 args))
          (is-cas (equal kind "cas"))
          (is-xadd (equal kind "xadd"))
@@ -759,6 +774,8 @@
                   (xa-be-a64-e3 'cmp-r 16 t1) (xa-be-a64-e3 'bcond "ne" lfail)
                   (xa-be-a64-e3 'mov-rr 17 t0)))
                (is-xadd (xa-be-a64-e4 'add-r 17 16 t0 s3))
+               ((equal kind "xbor") (xa-be-a64-e4 'orr-r 17 16 t0 s3))
+               ((equal kind "xband") (xa-be-a64-e4 'and-r 17 16 t0 s3))
                (t (xa-be-a64-e3 'mov-rr 17 t0 s3))))
          (s5 (->> s4
                (xa-be-a64-e4 stlxr-op t3 17 t2) (xa-be-a64-e3 'cbnz t3 lloop)
@@ -783,7 +800,7 @@
                     (->> sr
                       (xa-be-a64-wrap-reg-width 16 mty (not (equal mty "b1")))
                       (xa-be-a64-store-gpr d0-xloc 16))))))))
-    (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16))))))
+    (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16)))))))
 
 ;; NEON arrangement of an AIR vector type: the Q form for vectors over 8 bytes, the 64-bit form otherwise (i64/f64
 ;; lanes are always 2D, whose second lane a narrower vector ignores).
@@ -2395,11 +2412,13 @@
      (cond
        ((equal opstr "l.xor")
         (xa-be-a64-emit-alu-gpr 'eor-r 'xor d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
-       ((or (equal opstr "l.xchg") (equal opstr "l.xadd"))
+       ((or (equal opstr "l.xchg") (equal opstr "l.xadd") (equal opstr "l.xbor") (equal opstr "l.xband"))
         (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
                (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) (str d0-ty)))
-               (rem (if has-ty (cdr args) args)))
-          (xa-be-a64-emit-atomic (if (equal opstr "l.xadd") "xadd" "xchg") mty dsts rem loc-map vmap fr data-map st)))
+               (rem (if has-ty (cdr args) args))
+               (akind (cond ((equal opstr "l.xadd") "xadd") ((equal opstr "l.xbor") "xbor")
+                            ((equal opstr "l.xband") "xband") (t "xchg"))))
+          (xa-be-a64-emit-atomic akind mty dsts rem loc-map vmap fr data-map st)))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (else (xa-be-a64-lower-inst-op-g6 st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc))))
 

@@ -370,7 +370,7 @@ Memory:
 - **`l.tc.load` `l.tc.store`:** thread-context slot (Appendix B)
 - **`l.hp.get/set` `l.hl.get/set` `l.fp.get`:** pinned registers (privileged)
 
-Atomics (§8): `l.load.acq`, `l.load.sc`, `l.store.rel`, `l.store.sc`, `l.cas`, `l.xchg`, `l.xadd` (each with an ordering: `rlx`, `acq`, `rel`, `acqrel`, `sc`), `l.fence`, `l.spin-hint`. `l.fence` also accepts `io-acq`, `io-rel`, and `io-seq` for the native hardware barriers documented in [Typed Alien-S](alien-s.md#checked-mmio-and-hardware-fences).
+Atomics (Section 8): `l.load.acq`, `l.load.sc`, `l.store.rel`, `l.store.sc`, `l.cas`, `l.xchg`, `l.xadd`, `l.xbor`, `l.xband` (each with an ordering: `rlx`, `acq`, `rel`, `acqrel`, `sc`; `l.xbor` and `l.xband` are strictly restricted to `(type i32)` or `(type i64)`, carry effect mask `read|write|sync`, and require an explicit valid `(ord ...)` clause), `l.fence`, `l.spin-hint`. `l.fence` also accepts `io-acq`, `io-rel`, and `io-seq` for the native hardware barriers documented in [Typed Alien-S](alien-s.md#checked-mmio-and-hardware-fences).
 
 Floats: `l.fadd`, `l.fsub`, `l.fmul`, `l.fdiv`, `l.fsqrt`, `l.ffloor`, `l.fceil`, `l.ftrunc`, `l.fma`, `l.fmsub`, `l.fmin`, `l.fmax`, `l.fcmp`, `l.cvt.i64.f64`, `l.cvt.f64.i64`, `l.cvt.f32.f64`, `l.cvt.f64.f32`, `l.f16.widen` (low 16 bits of `i64` to `f32`), `l.f16.narrow` (`f32` to `i64` in `0..65535`), `l.bitcast`.
 
@@ -651,6 +651,10 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
 - **xchg.acqrel:**
   - **x86-64:** xchg
   - **AArch64:** swpal / LL-SC
+- **xbor.acqrel / xband.acqrel (`i32` or `i64` only, effect mask `read|write|sync`, explicit `(ord ...)` required):**
+  - **x86-64:** `lock cmpxchg` retry loop (32-bit dword or 64-bit qword)
+  - **AArch64:** LSE `ldsetal` / (`mvn w` or `mvn x`) + `ldclral`, or ARMv8.0 `ldaxr` + `orr`/`and` + `stlxr`
+  - **Wasm32:** single-threaded read-modify-write (`i32`/`i64` load + `or`/`and` + store)
 - **fence.sc:**
   - **x86-64:** mfence
   - **AArch64:** dmb ish
@@ -661,7 +665,7 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
 - `load.sc` is never `ldapr`. An acq_rel RMW is **not** a StoreLoad fence on AArch64: where code relies on a `lock` op as a full fence (Dekker or futex-waiter patterns), the runtime writes RMW + `fence.sc`. On a failed compare-and-swap, `l.cas` follows C11/Linux `cmpxchg` acquire-on-failure semantics (`casal` performs an acquire load without a trailing release/full fence on mismatch); callers requiring a full StoreLoad fence after a CAS emit `fence.sc` explicitly.
 - **AArch64 LSE & CRC32 selection (compile-time)**:
   - Baseline AArch64 (`aarch64-linux`, `aarch64-linux-android`, and `aarch64-apple-ios` with `--minos < 26`, including default `16.0` for A9 iPadOS 16 and `17.x`/`18.x` for A10/A10X iPadOS 17/18) defaults to ARMv8.0 LL/SC loops (`ldaxr`/`stlxr`).
-  - ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`) auto-enable on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 26` (Apple A12+ floor matching Apple Clang).
+  - ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`/`ldsetal`/`ldclral`) auto-enable on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 26` (Apple A12+ floor matching Apple Clang).
   - Pass `--a64-lse` (or `ALIEN_A64_LSE=1`) to force LSE, or `--no-a64-lse` (or `ALIEN_A64_LSE=0`) to force ARMv8.0 LL/SC on any AArch64 target (CLI flags override `ALIEN_A64_LSE`).
   - Static ARMv8.0 CRC32 (`rt_has_sse42=1`) requires `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, or `aarch64-apple-ios` with `--minos >= 17` (A10+ floor; iOS `< 17` uses software CRC32C, `rt_has_sse42=2`, for A9/A9X safety).
 - **Ordering obligations the runtime makes explicit** (each is an ordered AIR op, never an x86-64 TSO assumption):
