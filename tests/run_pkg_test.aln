@@ -221,7 +221,8 @@
 ;;;            14 predictors + color cache, BMP 1/4/8/16/24/32/RLE4/RLE8/bitfields, Netpbm P1-P6) and hostile+60,000-mutant suite
 ;;;            (tests/gif_webp_hostile_test.aln, zero raises) across -O1/-O2/GC64K and AArch64 -O2 under qemu-aarch64, plus the live
 ;;;            bidirectional Go image/gif differential oracle (tests/gif_oracle_test.aln, [SKIP] without go),
-;;;            and gif_checked GIF87a/GIF89a anti-CVE conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
+;;;            and gif_checked GIF87a/GIF89a + webp_checked RFC 9649 WebP anti-CVE conformance
+;;;            (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   media    mobile media runner (tests/media/run_media_tests.aln): golden vectors against the pinned libpng and libwebp
 ;;;            decodes, the PNG and VP8L presubmit fuzz tiers (2,000 seeded structure-aware mutants each, per-process
 ;;;            timeout and memory cap), and the wasm32 build check; always the fast tier (--fast).
@@ -6204,8 +6205,22 @@
     (run-pure-a64 repo-dir alien tmp-dir "gif_checked" "tests/gif_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "gif_checked" "tests/gif_checked_test.aln")))
 
+;; Section webp_checked: RFC 9649 WebP RIFF/VP8/VP8L/VP8X/ANIM/ANMF/ALPH anti-CVE checked codec across
+;; -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+(def run-webp-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-modes repo-dir alien "webp_checked --strict-types --caps none" "tests/webp_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "WEBP_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "webp_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/webp_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "webp_checked" "tests/webp_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "webp_checked" "tests/webp_checked_test.aln")))
+
 ;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
-;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, live Go image/gif oracle, and gif_checked.
+;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, live Go image/gif oracle,
+;; gif_checked, and webp_checked.
 (def run-gif ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir
@@ -6222,7 +6237,8 @@
     (run-gif-oracle-mode repo-dir alien 'o1 "main-fast")
     (run-gif-oracle-mode repo-dir alien 'o2gc "main-fast")
     (run-gif-oracle-a64 repo-dir alien tmp-dir)
-    (run-gif-checked repo-dir alien tmp-dir)))
+    (run-gif-checked repo-dir alien tmp-dir)
+    (run-webp-checked repo-dir alien tmp-dir)))
 
 ;; The 60,000-mutant OBJ/STL/PLY campaign of tests/raytrace_hostile_test.aln in one mode (-O2 or -O2 GC64K).
 (def- run-raytrace-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -9334,7 +9350,9 @@
          (t68 (if (or all-p (equal section "x509")) (run-x509 repo-dir alien tmp-dir t67) t67))
          (t69 (if (or all-p (equal section "gif")) (run-gif repo-dir alien tmp-dir t68) t68))
          (t69c (if (equal section "gif_checked") (run-gif-checked repo-dir alien tmp-dir t69) t69))
-         (t70 (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69c) t69c))
+         (t69w (if (or (equal section "webp_checked") (equal section "webp"))
+                 (run-webp-checked repo-dir alien tmp-dir t69c) t69c))
+         (t70 (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69w) t69w))
          (t71 (if (or all-p (equal section "raft")) (run-raft repo-dir alien tmp-dir t70) t70))
          (t72 (if (or all-p (equal section "cryptoproto")) (run-cryptoproto repo-dir alien tmp-dir t71) t71))
          (t73 (if (or all-p (equal section "ropecrdt")) (run-ropecrdt repo-dir alien tmp-dir t72) t72))
@@ -9746,7 +9764,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "quic" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "png_checked" "jpeg" "image" "gif" "gif_checked" "media" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "fmm_levelset" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "png_checked" "jpeg" "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "fmm_levelset" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "md_thermo" "chem_kinetics" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "peg" "physics2d" "physics3d" "robo" "mplan" "mvg" "timeseries"
