@@ -1,0 +1,84 @@
+#!/usr/bin/env alien-run
+;;; Host-only regression witnesses for the M11 reference ports.
+(import sh :as sh)
+(import str :as s)
+(import m11_ref_common :as rc)
+(import m11_ref_math :as rm)
+
+;; Stops before printing a success marker on the first failed oracle assertion.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "M11 reference: " label))))
+
+;; Tests the signed-zero distinction made by the FP8 byte comparison, including underflow.
+(def- check-e4m3! () -> bool
+  (let ((tab (rm/e4m3-mag-table)))
+    (check (fx= (f64->f32-bits (cdr (rc/e4m3-encode tab -0.0001))) 2147483648) "FP8 negative underflow")
+    (check (fx= (f64->f32-bits (cdr (rc/e4m3-encode tab 0.0001))) 0) "FP8 positive underflow")
+    (check (fx= (car (rc/e4m3-encode tab 1.0625)) 56) "FP8 ties round to even")))
+
+;; Tests stable group/expert selection when all corrected scores are equal.
+(def- check-routing! () -> bool
+  (let* ((z (f64-vec-make 16 0.0))
+         (res (rm/noaux-tc-route z z 1 16 4 2 4 t 2.5 nil)))
+    (check (equal (at res 0) (list (list 0 1 2 3))) "equal scores prefer lower group and expert IDs")
+    (check (equal (at res 1) (list (list 0.625 0.625 0.625 0.625))) "normalized expert weights")
+    (check (rm/route-ids-equal? (list 1 2 3) (list 3 2 1)) "route sets ignore order")
+    (check (not (rm/route-ids-equal? (list 1 1 2) (list 1 2 3))) "duplicate experts cannot match a set")
+    (check (not (rm/route-ids-equal? (list 1 2) (list 1 2 3))) "a subset cannot match a set")))
+
+;; A non-finite first lane must fail even when most of a padded result is valid.
+(def- check-prefix! () -> bool
+  (let* ((ref (f64-vec-make 2 1.0)) (pad (f64-vec-make 4 1.0))
+         (nan (f64-vec-set pad 0 (f64/ 0.0 0.0))))
+    (check (f64= (rm/max-abs-prefix-diff pad ref 2) 0.0) "valid padded output compares its prefix")
+    (check (f64> (rm/max-abs-prefix-diff nan ref 2) 1.0) "a NaN cannot disappear from a prefix")
+    (check (f64> (rm/max-abs-prefix-diff pad ref 3) 1.0) "missing logits fail prefix comparison")))
+
+;; Tests positive assembly, first-route divergence, truncated input, and non-finite logits.
+(def- check-traces! ((dir str)) -> bool (!fs !fs-ro !io !try)
+  (let* ((a (sh/path-join dir "a.trace"))
+         (b (sh/path-join dir "b.trace"))
+         (out (sh/path-join dir "joined.trace"))
+         (ref (sh/path-join dir "ref.trace")))
+    (write-file a "ROUTE 0 0 1 2\nSTEP 0 2 0.125 1.0\nSTEP 1 1 0.25 -1.0\n")
+    (write-file b "ROUTE 0 0 1 2\nSTEP 0 2 2.0\nSTEP 1 1 -2.0\n")
+    (write-file ref "ROUTE 0 0 1 2\nSTEP 0 2 0.125 1.0 2.0\nSTEP 1 1 0.25 -1.0 -2.0\n")
+    (check (fx= (rm/trace-assemble! out (list a b)) 0) "trace assembly")
+    (check (fx= (rm/trace-compare! out ref 0.0) 0) "assembled logits match the independent values")
+    (write-file ref "ROUTE 0 0 2 1\nSTEP 0 2 0.125 1.0 2.0\nSTEP 1 1 0.25 -1.0 -2.0\n")
+    (check (fx= (rm/trace-compare! out ref 0.0) 1) "route divergence rejects trace comparison")
+    (write-file b "ROUTE 0 0 1 2\nSTEP 0 2 2.0\n")
+    (check (fx= (rm/trace-assemble! out (list a b)) 1) "truncated slice rejects trace assembly")
+    (write-file b "STEP 0 2 1e999\n")
+    (check (eq (at (xa-try (lambda () (rm/read-trace b))) 0) 'err) "non-finite logits reject trace parsing")
+    (write-file a "ROUTE 10 0 1 2\nROUTE 2 10 1 2\nROUTE 2 1 1 2\nSTEP 0 2 1.0\n")
+    (check (fx= (rm/trace-assemble! out (list a)) 0) "single-slice trace assembly")
+    (check (s/starts-with (read-file out) "ROUTE 2 1 1 2\nROUTE 2 10 1 2\nROUTE 10 0 1 2\n")
+           "trace assembly preserves numeric route ordering")
+    (write-file b "ROUTE 0 0 1 2\nROUTE 0 0 2 1\nSTEP 0 2 1.0\n")
+    (check (eq (at (xa-try (lambda () (rm/read-routes b))) 0) 'err) "duplicate routes reject trace parsing")))
+
+;; Tests exact packing and rejects a file that lies about its tensor offsets.
+(def- check-safetensors! ((dir str)) -> bool (!fs !fs-ro !try)
+  (let* ((file (sh/path-join dir "bytes.safetensors"))
+         (v (u8-vec-set (u8-vec-make 4 170) 2 0))
+         (sp (list (list "values" "U8" (list 4))))
+         (w (rc/st-writer-open file sp)))
+    (rc/st-writer-close! (rc/st-writer-put-u8! w v))
+    (let* ((st (rc/st-open file)) (got (rc/st-read-u8 st "values")))
+      (rc/st-close st)
+      (check (u8-vec-eq-range v 0 got 0 4) "safetensors byte round trip"))
+    (rc/st-writer-close! (rc/st-writer-put-u8! (rc/st-writer-open file sp) (u8-vec-make 3 170)))
+    (let* ((st (rc/st-open file)) (r (xa-try (lambda () (rc/st-read-u8 st "values")))))
+      (rc/st-close st)
+      (check (eq (at r 0) 'err) "safetensors rejects truncated data"))))
+
+;; Exercises the CPU-only reference logic without requiring a CUDA driver or Python.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (check-e4m3!)
+  (check-routing!)
+  (check-prefix!)
+  (check (sh/with-temp-dir "m11-ref-math" check-traces!) "trace tests completed")
+  (check (sh/with-temp-dir "m11-ref-st" check-safetensors!) "safetensors tests completed")
+  (print "M11_REF_MATH_PASSED")
+  0)
