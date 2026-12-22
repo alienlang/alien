@@ -74,31 +74,35 @@
   (def- pos-inv64 ((n int)) -> int (inv64-loop n n 5))
 
   ;; One u64 Seiler Montgomery rho step (y^2 / 2^64 + c) mod n keeping y in [0, 3n) (and [1, 3n) after step 1) for odd n < 2^58:
-  ;; because m = inv * (y^2 mod 2^64) satisfies m*n == y^2 (mod 2^64), the low 64-bit words cancel identically
-  ;; (zero carry, zero mask, zero branch), and cn = n + c guarantees h1 + cn - h2 >= 1 without unsigned underflow.
+  ;; keeping u64-mulhi and u64* strictly adjacent before u64+ lets x86-64 fuse both into a single mul/mulx instruction.
   (defmacro rho-sq64 (y cn n inv)
-    `(let* ((y# ,y) (yy# (u64* y# y#)) (h1# (u64-mulhi y# y#)) (m# (u64* ,inv yy#)))
-       (u64- (u64+ h1# ,cn) (u64-mulhi m# ,n))))
+    `(let* ((y# ,y) (h1# (u64-mulhi y# y#)) (yy# (u64* y# y#))
+            (m# (u64* ,inv yy#)) (s# (u64+ h1# ,cn)))
+       (u64- s# (u64-mulhi m# ,n))))
 
   ;; Unsigned u64 Seiler Montgomery difference product q * (xn3 - z) / 2^64 (mod n) keeping q in [1, 2n) for odd n < 2^58:
-  ;; with xn3 = x + 3n and z in [1, 3n), xn3 - z lies in [1, 6n), q*(xn3 - z) < 12*n^2 < n*2^64, so h1 < n, h2 < n,
-  ;; and h1 + n - h2 lies in [1, 2n) with zero branch, zero abs, zero mask, and zero carry.
+  ;; keeps u64-mulhi and u64* adjacent before u64+ so x86-64 fuses every step into one BMI2 mulx (0 redundant imul).
   (defmacro mont64-diff (q xn3 z n inv)
-    `(let* ((q# ,q) (d# (u64- ,xn3 ,z)) (lo# (u64* q# d#)) (h1# (u64-mulhi q# d#)) (m# (u64* ,inv lo#)))
-       (u64- (u64+ h1# ,n) (u64-mulhi m# ,n))))
+    `(let* ((q# ,q) (d# (u64- ,xn3 ,z)) (h1# (u64-mulhi q# d#)) (lo# (u64* q# d#))
+            (m# (u64* ,inv lo#)) (s# (u64+ h1# ,n)))
+       (u64- s# (u64-mulhi m# ,n))))
 
-  ;; Euclid remainder loop on fixnums (a, b >= 0).
-  (def- gcd-euclid-fx ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-euclid-fx b (fxmod a b))))
+  ;; Branchless binary Stein GCD on positive odd fixnums a, b (0 idiv, 0 bool boxing, 0 a>b mispredicts).
+  (def- gcd-odd-fx ((a i64) (b i64)) -> i64
+    (if (fx= a b) a
+      (let* ((d0 (fx- a b))
+             (lo (if (fx< d0 0) a b))
+             (d (if (fx< d0 0) (fx- 0 d0) d0)))
+        (gcd-odd-fx (fxshr d (i64-ctz d)) lo))))
 
-  ;; gcd(|a|, b) for b > 0 using i64-ctz when both operands are even, else direct Euclid.
+  ;; gcd(|a|, |b|) using branchless binary Stein GCD with i64-ctz (zero idiv, safe when b == 0).
   (def- gcd-fx ((a i64) (b i64)) -> i64
-    (let ((u (if (fx< a 0) (fx- 0 a) a)))
+    (let ((u (if (fx< a 0) (fx- 0 a) a)) (v (if (fx< b 0) (fx- 0 b) b)))
       (cond
-        ((fx= u 0) b)
-        ((fx= (fxand (fxor u b) 1) 0)
-         (let* ((tu (i64-ctz u)) (tb (i64-ctz b)) (tz (if (fx< tu tb) tu tb)))
-           (fxshl (gcd-euclid-fx (fxshr u tu) (fxshr b tb)) tz)))
-        (t (gcd-euclid-fx b u)))))
+        ((fx= u 0) v)
+        ((fx= v 0) u)
+        (t (let* ((tu (i64-ctz u)) (tv (i64-ctz v)) (tz (if (fx< tu tv) tu tv)))
+             (fxshl (gcd-odd-fx (fxshr u tu) (fxshr v tv)) tz))))))
 
   ;; Narrow a proven-fixnum u64 value in [0, 3n) (n < 2^58 < 2^60/3) to i64; out-of-range fallback maps to 0.
   (defmacro as-fx (x) `(let ((v# ,x)) (if (fixnump v#) v# 0)))
@@ -111,7 +115,7 @@
              (y3 (rho-sq64 y2 cn n inv)) (y4 (rho-sq64 y3 cn n inv)))
         (fast-walk4 y4 (fx- quads 1) cfg))))
 
-  ;; Advance Montgomery walk by power-of-two `span` steps (span >= 4 is always a multiple of 4: zero tail call!).
+  ;; Advance Montgomery walk by power-of-two `span` steps.
   (def- fast-walk ((y i64) (span i64) (cfg &i64-vec)) -> i64
     (cond
       ((fx>= span 4) (as-fx (fast-walk4 (u64 y) (fxshr span 2) cfg)))
@@ -122,15 +126,25 @@
        (as-fx (rho-sq64 (u64 y) (i64-vec-ref cfg 0) (i64-vec-ref cfg 1) (i64-vec-ref cfg 2))))
       (t y)))
 
-  ;; Single-latch 4x-unrolled u64 Seiler Montgomery product loop reading raw (cn, n, inv, xn3) once per 4 steps.
+  ;; Unsigned u64 Seiler Montgomery product a * b / 2^64 (mod n) keeping result in [1, 2n) for odd n < 2^58.
+  (defmacro mont64-mul (a b n inv)
+    `(let* ((a# ,a) (b# ,b) (h1# (u64-mulhi a# b#)) (lo# (u64* a# b#))
+            (m# (u64* ,inv lo#)) (s# (u64+ h1# ,n)))
+       (u64- s# (u64-mulhi m# ,n))))
+
+  ;; Single-latch 4x-unrolled u64 Seiler Montgomery product loop with 2-level parallel q-tree (halves q latency chain!).
   (def- fast-prod4 ((y int) (q int) (quads i64) (cfg &i64-vec)) -> (values int int)
     (if (fx<= quads 0) (values y q)
       (let* ((cn (i64-vec-ref cfg 0)) (n (i64-vec-ref cfg 1))
              (inv (i64-vec-ref cfg 2)) (xn3 (i64-vec-ref cfg 3))
-             (z1 (rho-sq64 y cn n inv)) (q1 (mont64-diff q xn3 z1 n inv))
-             (z2 (rho-sq64 z1 cn n inv)) (q2 (mont64-diff q1 xn3 z2 n inv))
-             (z3 (rho-sq64 z2 cn n inv)) (q3 (mont64-diff q2 xn3 z3 n inv))
-             (z4 (rho-sq64 z3 cn n inv)) (q4 (mont64-diff q3 xn3 z4 n inv)))
+             (z1 (rho-sq64 y cn n inv))
+             (z2 (rho-sq64 z1 cn n inv))
+             (d12 (mont64-mul (u64- xn3 z1) (u64- xn3 z2) n inv))
+             (z3 (rho-sq64 z2 cn n inv))
+             (q12 (mont64-mul q d12 n inv))
+             (z4 (rho-sq64 z3 cn n inv))
+             (d34 (mont64-mul (u64- xn3 z3) (u64- xn3 z4) n inv))
+             (q4 (mont64-mul q12 d34 n inv)))
         (fast-prod4 z4 q4 (fx- quads 1) cfg))))
 
   ;; Single-latch 1x tail for the rare 1..3 remaining steps when fuel ends mid-batch.
@@ -160,11 +174,31 @@
           (bind ((wy int) (wp int)) (fast-prod1 wy0 wp0 rem cfg)
             (values (as-fx wy) (as-fx wp)))))))
 
-  ;; Zero-allocation 2-batch (128-step/GCD) Brent loop: cuts gcd-fx calls 2x vs 1-batch, compact Wasm32, zero st array!
+  ;; Resolves a 2-batch hit (gcd(p2, n) = g > 1) preserving exact 64-step batch divisor and fuel semantics.
+  (def- resolve-hit2 ((y0 i64) (y1 i64) (p1 i64) (g i64) (k1 i64) (k2 i64) (f1 i64) (f2 i64)
+                      (x i64) (n i64) (cfg &i64-vec)) -> Split
+    (let ((d1 (gcd-fx p1 n)))
+      (cond ((fx= d1 n) (fast-replay y0 x k1 f1 cfg)) ((fx> d1 1) (make-split d1 f1))
+        ((fx= g n) (fast-replay y1 x k2 f2 cfg)) (t (make-split g f2)))))
+
+  ;; Zero-allocation 4-batch (256-step/GCD) Brent loop: cuts GCD calls 2x vs 2-batch (4x vs 1-batch) with exact 64-step parity.
   (def- fast-batches ((y i64) (span i64) (left i64) (fuel i64) (x i64) (cfg !i64-vec)) -> Split
     (cond
       ((fx<= fuel 0) (make-split 0 fuel))
       ((fx= left 0) (fast-block y (fx* span 2) fuel cfg))
+      ((and (fx>= left 256) (fx>= fuel 256))
+       (let* ((one (as-fx (i64-vec-ref cfg 5))) (n (as-fx (i64-vec-ref cfg 1))))
+         (bind ((y1 i64) (p1 i64)) (fast-step-batch y one 64 cfg)
+           (bind ((y2 i64) (p2 i64)) (fast-step-batch y1 p1 64 cfg)
+             (bind ((y3 i64) (p3 i64)) (fast-step-batch y2 p2 64 cfg)
+               (bind ((y4 i64) (p4 i64)) (fast-step-batch y3 p3 64 cfg)
+                 (let ((g (gcd-fx p4 n)))
+                   (if (fx= g 1)
+                     (fast-batches y4 span (fx- left 256) (fx- fuel 256) x cfg)
+                     (let ((g2 (gcd-fx p2 n)))
+                       (if (fx> g2 1)
+                         (resolve-hit2 y y1 p1 g2 64 64 (fx- fuel 64) (fx- fuel 128) x n cfg)
+                         (resolve-hit2 y2 y3 p3 g 64 64 (fx- fuel 192) (fx- fuel 256) x n cfg)))))))))))
       (t
        (let* ((one (as-fx (i64-vec-ref cfg 5))) (n (as-fx (i64-vec-ref cfg 1)))
               (m1 (if (fx< left 64) left 64)) (k1 (if (fx< fuel m1) fuel m1))
@@ -179,17 +213,38 @@
                (bind ((y2 i64) (p2 i64)) (fast-step-batch y1 p1 k2 cfg)
                  (let ((g (gcd-fx p2 n)))
                    (if (fx= g 1) (fast-batches y2 span l2 f2 x cfg)
-                     (let ((d1 (gcd-fx p1 n)))
-                       (cond ((fx= d1 n) (fast-replay y x k1 f1 cfg)) ((fx> d1 1) (make-split d1 f1))
-                         ((fx= g n) (fast-replay y1 x k2 f2 cfg)) (t (make-split g f2))))))))))))))
+                     (resolve-hit2 y y1 p1 g k1 k2 f1 f2 x n cfg)))))))))))
 
-  ;; One Brent block on the u64 Seiler Montgomery path (identical steps, divisor & budget to rho-block).
-  ;; Stores exact 64-bit x + 3n via u64+ (not 61-bit fx+) because x + 3n reaches ~5.14n > 2^60 for n near 2^58.
-  (def- fast-block ((y i64) (span i64) (fuel i64) (cfg !i64-vec)) -> Split
+  ;; Exact small-block replay from (y, span, fuel) when the deferred prefix product (span=1..64) finds a factor.
+  (def- fast-block-exact ((y i64) (span i64) (fuel i64) (cfg !i64-vec)) -> Split
     (if (fx>= span fuel) (make-split 0 fuel)
       (let* ((y1 (fast-walk y span cfg))
              ((cfg1 !i64-vec) (i64-vec-set cfg 3 (u64->i64 (u64+ y (i64-vec-ref cfg 4))))))
         (fast-batches y1 span span (fx- fuel span) y cfg1))))
+
+  ;; Accumulates product q across small blocks span=1,2,4,8,16,32,64 (127 product steps, 254 total steps) into ONE GCD!
+  ;; On the rare hit (gcd(q, n) > 1), replays from span=1 via fast-block-exact to return the bit-identical divisor and fuel.
+  (def- fast-small-prefix ((y i64) (q i64) (span i64) (fuel i64) (y0 i64) (f0 i64) (cfg !i64-vec)) -> Split
+    (if (fx> span 64)
+      (let ((g (gcd-fx q (as-fx (i64-vec-ref cfg 1)))))
+        (if (fx= g 1) (fast-block y span fuel cfg) (fast-block-exact y0 1 f0 cfg)))
+      (let* ((y1 (fast-walk y span cfg))
+             ((cfg1 !i64-vec) (i64-vec-set cfg 3 (u64->i64 (u64+ y (i64-vec-ref cfg 4))))))
+        (bind ((y2 i64) (q2 i64)) (fast-step-batch y1 q span cfg1)
+          (fast-small-prefix y2 q2 (fxshl span 1) (fx- fuel (fxshl span 1)) y0 f0 cfg1)))))
+
+  ;; One Brent block on the u64 Seiler Montgomery path (identical steps, divisor & budget to rho-block).
+  (def- fast-block ((y i64) (span i64) (fuel i64) (cfg !i64-vec)) -> Split
+    (if (and (fx= span 1) (fx>= fuel 256))
+      (fast-small-prefix y (as-fx (i64-vec-ref cfg 5)) 1 fuel y fuel cfg)
+      (fast-block-exact y span fuel cfg)))
+
+  ;; Computes (k * a) mod n for small nonnegative k without BigInt multiplication (0 <= a < n < 2^58).
+  (def- mul-small-mod ((a i64) (k i64) (n i64) (acc i64)) -> i64
+    (if (fx<= k 0) acc
+      (let* ((acc1 (if (fx= (fxand k 1) 1) (let ((s (fx+ acc a))) (if (fx>= s n) (fx- s n) s)) acc))
+             (a2 (let ((d (fx+ a a))) (if (fx>= d n) (fx- d n) d))))
+        (mul-small-mod a2 (fxshr k 1) n acc1))))
 
   ;; Seeds the fixnum path with cfg=[cn, n, raw_inv64, 0, 3n, one] without heap group-record allocation.
   (def- fast-attempt ((n i64) (y i64) (c i64) (one i64) (fuel i64)) -> Split
@@ -201,10 +256,13 @@
   ;; path; every other modulus takes the exact path. Both report the same divisor and budget.
   (def- rho-attempt ((n int) (seed int) (fuel int)) -> Split
     (if (and (< n 288230376151711744) (= (mod n 2) 1))
-      (let* ((one (u64-rem (u64- 0 n) n)) (y (mod (* (+ seed 1) one) n)) (c (mod (* (+ (* 2 seed) 1) one) n)))
-        (if (and (fixnump n) (fixnump y) (fixnump c) (fixnump one) (fixnump fuel))
-          (fast-attempt n y c one fuel)
-          (rho-block (mod (+ seed 1) n) (mod (+ (* 2 seed) 1) n) n 1 fuel)))
+      (let ((one (u64-rem (u64- 0 n) n)))
+        (if (and (fixnump n) (fixnump one) (fixnump seed) (fx<= seed 1048576) (fixnump fuel))
+          (fast-attempt n (mul-small-mod one (fx+ seed 1) n 0) (mul-small-mod one (fx+ (fxshl seed 1) 1) n 0) one fuel)
+          (let ((y (mod (* (+ seed 1) one) n)) (c (mod (* (+ (* 2 seed) 1) one) n)))
+            (if (and (fixnump n) (fixnump y) (fixnump c) (fixnump one) (fixnump fuel))
+              (fast-attempt n y c one fuel)
+              (rho-block (mod (+ seed 1) n) (mod (+ (* 2 seed) 1) n) n 1 fuel)))))
       (rho-block (mod (+ seed 1) n) (mod (+ (* 2 seed) 1) n) n 1 fuel)))
 
   ;; Try one reproducible Brent polynomial with the given positive search budget.

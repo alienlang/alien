@@ -56,21 +56,12 @@
              (h (f64* tail (f64- 1.0 tail))) (j (fx* 2 i)))
         (grad-bin (f64-vec-set (f64-vec-set v j g) (fx+ j 1) h) y raw (fx+ i 1) size))))
 
-  ;; Reduces squared-error trial loss 4-wide in exact left-to-right summation order (borrows raw).
+  ;; Reduces squared-error trial loss in exact left-to-right summation order (borrows raw).
   (def- trial-loss-reg ((y f64-vec) (raw &f64-vec) (delta f64-vec) (rate f64)
                         (i i64) (size i64) (sum f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* ((d0 (f64- (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))) (f64-vec-ref y i)))
-              (d1 (f64- (f64+ (f64-vec-ref raw (fx+ i 1)) (f64* rate (f64-vec-ref delta (fx+ i 1)))) (f64-vec-ref y (fx+ i 1))))
-              (d2 (f64- (f64+ (f64-vec-ref raw (fx+ i 2)) (f64* rate (f64-vec-ref delta (fx+ i 2)))) (f64-vec-ref y (fx+ i 2))))
-              (d3 (f64- (f64+ (f64-vec-ref raw (fx+ i 3)) (f64* rate (f64-vec-ref delta (fx+ i 3)))) (f64-vec-ref y (fx+ i 3))))
-              (s0 (f64+ sum (f64* d0 d0))) (s1 (f64+ s0 (f64* d1 d1)))
-              (s2 (f64+ s1 (f64* d2 d2))) (s3 (f64+ s2 (f64* d3 d3))))
-         (trial-loss-reg y raw delta rate (fx+ i 4) size s3)))
-      ((fx= i size) sum)
-      (t (let ((d (f64- (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))) (f64-vec-ref y i))))
-           (trial-loss-reg y raw delta rate (fx+ i 1) size (f64+ sum (f64* d d)))))))
+    (if (fx= i size) sum
+      (let ((d (f64- (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))) (f64-vec-ref y i))))
+        (trial-loss-reg y raw delta rate (fx+ i 1) size (f64+ sum (f64* d d))))))
 
   ;; Sums binary log-loss for one candidate shrinkage factor without allocating (borrows raw).
   (def- trial-loss-bin ((y f64-vec) (raw &f64-vec) (delta f64-vec) (rate f64)
@@ -257,108 +248,92 @@
             (_a6 (fstep0 ,cf ,cv ,x ,off _a5)))
        (f64-vec-ref ,cv (fxand _a6 127))))
 
-  ;; Zero-BCE 2-row-interleaved depth-6 scorer directly on standalone per-tree (cf, cv) with hoisted L0+L1!
+  ;; Evaluates one depth-6 step on row at byte/elem offset off with clamped feature index when dim16? holds.
+  (defmacro fstep0-16 (cf cv x off idx)
+    `(let ((_i (fxand ,idx 63)))
+       (fx+ (fxshl _i 1)
+         (if (f64> (f64-vec-ref ,x (fx+ ,off (fxand (i32-vec-ref ,cf _i) 15))) (f64-vec-ref ,cv _i)) 2 1))))
+
+  ;; Hoisted L0+L1 dispatch unpacking f0/f1/f2 from one packed GPR f012 (saves 2 GPRs -> zero TLS spills!).
+  (defmacro l01-pack (x off f012 th0 t1 t2)
+    `(if (f64> (f64-vec-ref ,x (fx+ ,off (fxand ,f012 255))) ,th0)
+       (if (f64> (f64-vec-ref ,x (fx+ ,off (fxand (fxshr ,f012 16) 255))) ,t2) 6 5)
+       (if (f64> (f64-vec-ref ,x (fx+ ,off (fxand (fxshr ,f012 8) 255))) ,t1) 4 3)))
+
+  ;; Zero-spill 6-GPR + 3-XMM 4-row-interleaved depth-6 scorer for dim=16 (0 spills, 0 BCE, shares tail with d6-own!).
+  (def- score-tree-d6-16 ((out !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec)
+                          (i i64) (f012-end i64) (th0 f64) (t1 f64) (t2 f64)) -> !f64-vec
+    (let ((end (fxshr f012-end 24)))
+      (cond
+        ((or (fx< (i32-vec-len cf) 64) (fx< (f64-vec-len cv) 128) (fx< (f64-vec-len out) end)
+             (fx< (f64-vec-len x) (fxshl end 4)) (fx>= i end)) out)
+        ((fx<= (fx+ i 4) end)
+         (let* ((o0 (fxshl i 4)) (o1 (fx+ o0 16)) (o2 (fx+ o0 32)) (o3 (fx+ o0 48))
+                (a2 (l01-pack x o0 f012-end th0 t1 t2)) (b2 (l01-pack x o1 f012-end th0 t1 t2))
+                (c2 (l01-pack x o2 f012-end th0 t1 t2)) (d2 (l01-pack x o3 f012-end th0 t1 t2))
+                (a3 (fstep0-16 cf cv x o0 a2)) (b3 (fstep0-16 cf cv x o1 b2))
+                (c3 (fstep0-16 cf cv x o2 c2)) (d3 (fstep0-16 cf cv x o3 d2))
+                (a4 (fstep0-16 cf cv x o0 a3)) (b4 (fstep0-16 cf cv x o1 b3))
+                (c4 (fstep0-16 cf cv x o2 c3)) (d4 (fstep0-16 cf cv x o3 d3))
+                (a5 (fstep0-16 cf cv x o0 a4)) (b5 (fstep0-16 cf cv x o1 b4))
+                (c5 (fstep0-16 cf cv x o2 c4)) (d5 (fstep0-16 cf cv x o3 d4))
+                (a6 (fstep0-16 cf cv x o0 a5)) (b6 (fstep0-16 cf cv x o1 b5))
+                (c6 (fstep0-16 cf cv x o2 c5)) (d6 (fstep0-16 cf cv x o3 d5))
+                ((w0 !f64-vec) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref cv (fxand a6 127)))))
+                ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64+ (f64-vec-ref w0 (fx+ i 1)) (f64-vec-ref cv (fxand b6 127)))))
+                ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64+ (f64-vec-ref w1 (fx+ i 2)) (f64-vec-ref cv (fxand c6 127))))))
+           (score-tree-d6-16 (f64-vec-set w2 (fx+ i 3) (f64+ (f64-vec-ref w2 (fx+ i 3)) (f64-vec-ref cv (fxand d6 127))))
+             cf cv x (fx+ i 4) f012-end th0 t1 t2)))
+        (t (score-tree-d6-own out cf cv x (fxshl i 4) i end 16 (fxand f012-end 255) th0)))))
+
+  ;; General-dimension fallback depth-6 scorer (compact 1-row loop so trees_test.wasm stays <= +1.5%!).
   (def- score-tree-d6-own ((out !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec)
-                           (off i64) (i i64) (end i64) (dim i64)
-                           (f0 i64) (f1 i64) (f2 i64) (th0 f64) (t1 f64) (t2 f64)) -> !f64-vec
-    (cond
-      ((or (fx< (i32-vec-len cf) 64) (fx< (f64-vec-len cv) 128) (fx< (f64-vec-len out) end) (fx>= i end)) out)
-      ((fx<= (fx+ i 2) end)
-       (let* ((o1 (fx+ off dim))
-              (a2
-                (cond
-                  ((f64> (f64-vec-ref x (fx+ off f0)) th0)
-                   (if (f64> (f64-vec-ref x (fx+ off f2)) t2) 6 5))
-                  ((f64> (f64-vec-ref x (fx+ off f1)) t1) 4)
-                  (t 3)))
-              (b2
-                (cond
-                  ((f64> (f64-vec-ref x (fx+ o1 f0)) th0)
-                   (if (f64> (f64-vec-ref x (fx+ o1 f2)) t2) 6 5))
-                  ((f64> (f64-vec-ref x (fx+ o1 f1)) t1) 4)
-                  (t 3)))
-              (a3 (fstep0 cf cv x off a2))
-              (b3 (fstep0 cf cv x o1 b2))
-              (a4 (fstep0 cf cv x off a3))
-              (b4 (fstep0 cf cv x o1 b3))
-              (a5 (fstep0 cf cv x off a4))
-              (b5 (fstep0 cf cv x o1 b4))
-              (a6 (fstep0 cf cv x off a5))
-              (b6 (fstep0 cf cv x o1 b5))
-              (p0 (f64+ (f64-vec-ref out i) (f64-vec-ref cv (fxand a6 127))))
-              (p1 (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref cv (fxand b6 127))))
-              ((w0 !f64-vec) (f64-vec-set out i p0)))
-         (score-tree-d6-own (f64-vec-set w0 (fx+ i 1) p1) cf cv x (fx+ o1 dim) (fx+ i 2) end dim f0 f1 f2 th0 t1 t2)))
-      (t (let ((p0 (f64+ (f64-vec-ref out i) (eval1-d6-own cf cv x off f0 th0))))
-           (score-tree-d6-own (f64-vec-set out i p0) cf cv x (fx+ off dim) (fx+ i 1) end dim f0 f1 f2 th0 t1 t2)))))
+                           (off i64) (i i64) (end i64) (dim i64) (f0 i64) (th0 f64)) -> !f64-vec
+    (if (or (fx< (i32-vec-len cf) 64) (fx< (f64-vec-len cv) 128) (fx< (f64-vec-len out) end) (fx>= i end)) out
+      (let ((p0 (f64+ (f64-vec-ref out i) (eval1-d6-own cf cv x off f0 th0))))
+        (score-tree-d6-own (f64-vec-set out i p0) cf cv x (fx+ off dim) (fx+ i 1) end dim f0 th0))))
 
   ;; Scores all depth-6 trees in exact fit order over one L1-hot tile of rows [r0, r1).
   (def- score-tile-d6 ((out !f64-vec) (ts (list Tree)) (x f64-vec) (r0 i64) (r1 i64) (dim i64)) -> !f64-vec
     (if (null ts) out
       (let* ((tr (car ts)) (cf (tree-cfeats tr)) (cv (tree-cvals tr))
-             ((o1 !f64-vec) (score-tree-d6-own out cf cv x (fx* r0 dim) r0 r1 dim
-                              (i32-vec-ref cf 0) (i32-vec-ref cf 1) (i32-vec-ref cf 2)
-                              (f64-vec-ref cv 0) (f64-vec-ref cv 1) (f64-vec-ref cv 2))))
+             ((o1 !f64-vec)
+              (if (and (fx= dim 16) (fx< r1 16777216))
+                (let ((f012-end (fxor (fxshl r1 24)
+                                  (fxor (fxshl (fxand (i32-vec-ref cf 2) 15) 16)
+                                    (fxor (fxshl (fxand (i32-vec-ref cf 1) 15) 8)
+                                      (fxand (i32-vec-ref cf 0) 15))))))
+                  (score-tree-d6-16 out cf cv x r0 f012-end
+                    (f64-vec-ref cv 0) (f64-vec-ref cv 1) (f64-vec-ref cv 2)))
+                (score-tree-d6-own out cf cv x (fx* r0 dim) r0 r1 dim (i32-vec-ref cf 0) (f64-vec-ref cv 0)))))
         (score-tile-d6 o1 (cdr ts) x r0 r1 dim))))
 
-  ;; Scores all rows in L1-hot 256-row tiles across all depth-6 trees (1.28 KB tree + 2 KB tile stay 100% L1d hot).
+  ;; Scores all rows in L1-hot 128-row tiles across all depth-6 trees (1.28 KB tree + 16 KB x tile stay L1d hot).
   (def- predict-d6 ((v !f64-vec) (ts (list Tree)) (x f64-vec) (dim i64) (i i64) (size i64)) -> !f64-vec
     (if (fx>= i size) v
-      (let* ((r1 (if (fx< (fx+ i 256) size) (fx+ i 256) size))
+      (let* ((r1 (if (fx< (fx+ i 128) size) (fx+ i 128) size))
              ((v1 !f64-vec) (score-tile-d6 v ts x i r1 dim)))
         (predict-d6 v1 ts x dim r1 size))))
 
-  ;; 6-parameter zero-spill inner loop scoring one L1-hot row across all depth-5 trees in exact fit order.
-  (def- eval-row-d5 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (fb i64) (acc f64)) -> f64
+  ;; Unified zero-spill inner loop scoring one L1-hot row across all depth-4 or depth-5 trees (compact Wasm32).
+  (def- eval-row-d45 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (fb i64) (acc f64) (d5 bool)) -> f64
     (if (fx= fb (i32-vec-len cf)) acc
       (let* ((vb (fxshl fb 1))
              (a1 (if (f64> (f64-vec-ref x (fx+ off (i32-vec-ref cf fb))) (f64-vec-ref cv vb)) 2 1))
              (a2 (fstep cf cv x off fb vb a1)) (a3 (fstep cf cv x off fb vb a2))
-             (a4 (fstep cf cv x off fb vb a3)) (a5 (fstep cf cv x off fb vb a4)))
-        (eval-row-d5 cf cv x off (fx+ fb 32) (f64+ acc (f64-vec-ref cv (fx+ vb a5)))))))
+             (a4 (fstep cf cv x off fb vb a3))
+             (leaf (if d5 (fstep cf cv x off fb vb a4) a4)))
+        (eval-row-d45 cf cv x off (fx+ fb (if d5 32 16)) (f64+ acc (f64-vec-ref cv (fx+ vb leaf))) d5))))
 
-  ;; 6-parameter zero-spill inner loop scoring one L1-hot row across all depth-4 trees in exact fit order.
-  (def- eval-row-d4 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (fb i64) (acc f64)) -> f64
-    (if (fx= fb (i32-vec-len cf)) acc
-      (let* ((vb (fxshl fb 1))
-             (a1 (if (f64> (f64-vec-ref x (fx+ off (i32-vec-ref cf fb))) (f64-vec-ref cv vb)) 2 1))
-             (a2 (fstep cf cv x off fb vb a1)) (a3 (fstep cf cv x off fb vb a2))
-             (a4 (fstep cf cv x off fb vb a3)))
-        (eval-row-d4 cf cv x off (fx+ fb 16) (f64+ acc (f64-vec-ref cv (fx+ vb a4)))))))
-
-  ;; Scores every row once across all depth-5 trees with 4-wide fused output writes (param 0 enables __pwf).
+  ;; Scores every row once across all depth-5 trees (param 0 enables __pwf).
   (def- predict-d5 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* ((o0 (fx* i dim))
-              (p0 (eval-row-d5 cf cv x o0 0 bias))
-              (p1 (eval-row-d5 cf cv x (fx+ o0 dim) 0 bias))
-              (p2 (eval-row-d5 cf cv x (fx+ o0 (fx* dim 2)) 0 bias))
-              (p3 (eval-row-d5 cf cv x (fx+ o0 (fx* dim 3)) 0 bias))
-              ((w0 !f64-vec) (f64-vec-set v i p0))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) p1))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) p2))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) p3)))
-         (predict-d5 w3 cf cv x dim bias (fx+ i 4) size)))
-      ((fx= i size) v)
-      (t (predict-d5 (f64-vec-set v i (eval-row-d5 cf cv x (fx* i dim) 0 bias)) cf cv x dim bias (fx+ i 1) size))))
+    (if (fx= i size) v
+      (predict-d5 (f64-vec-set v i (eval-row-d45 cf cv x (fx* i dim) 0 bias t)) cf cv x dim bias (fx+ i 1) size)))
 
-  ;; Scores every row once across all depth-4 trees with 4-wide fused output writes (param 0 enables __pwf).
+  ;; Scores every row once across all depth-4 trees (param 0 enables __pwf).
   (def- predict-d4 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* ((o0 (fx* i dim))
-              (p0 (eval-row-d4 cf cv x o0 0 bias))
-              (p1 (eval-row-d4 cf cv x (fx+ o0 dim) 0 bias))
-              (p2 (eval-row-d4 cf cv x (fx+ o0 (fx* dim 2)) 0 bias))
-              (p3 (eval-row-d4 cf cv x (fx+ o0 (fx* dim 3)) 0 bias))
-              ((w0 !f64-vec) (f64-vec-set v i p0))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) p1))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) p2))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) p3)))
-         (predict-d4 w3 cf cv x dim bias (fx+ i 4) size)))
-      ((fx= i size) v)
-      (t (predict-d4 (f64-vec-set v i (eval-row-d4 cf cv x (fx* i dim) 0 bias)) cf cv x dim bias (fx+ i 1) size))))
+    (if (fx= i size) v
+      (predict-d4 (f64-vec-set v i (eval-row-d45 cf cv x (fx* i dim) 0 bias nil)) cf cv x dim bias (fx+ i 1) size)))
 
   ;; General preorder traversal for depth 0..3 and 7..16 trees (leaves already pre-scaled by rate).
   (def- leaf-score ((splits i32-vec) (vals f64-vec) (x f64-vec) (off i64) (i i64)) -> f64

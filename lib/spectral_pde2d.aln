@@ -239,7 +239,7 @@
       (pack-jac-all (pack-jac-row ws (fx+ dw (fx* rx ny)) (fx+ dp (fx* rx ny)) (fx+ jb (fx* rx half-y)) imst half-y inv-n2 0)
         dw dp jb imst nx ny half-y inv-n2 (fx+ rx 1))))
 
-  ;; 8-wide %zmm single-lane Jacobian helper: j[k] = inv2 * ((p0r*d0i - p0i*d0r) + (p1r*d1i - p1i*d1r)) (8 GPRs, 1 store).
+  ;; 8-wide %zmm single-lane Jacobian helper: j[k] = inv2 * ((p0r*d0i - p0i*d0r) + (p1r*d1i - p1i*d1r)) (8 GPRs, 1 store -> ZMM!).
   (def- pack-jac-r2-lane ((ws !f64-vec) (a0 i64) (a1 i64) (b0 i64) (b1 i64) (jo i64) (imst i64) (inv2 f64)
                           (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) ws
@@ -329,14 +329,19 @@
            (fuse-y? (not (e/colplan-even-log2 cpy))) (fuse-x? (not (e/colplan-even-log2 cpx)))
            ((w0 !f64-vec) (pack-grad-slab ws kx ky src s-dw imst 0 (fx* ycut nw)))
            ((w1 !f64-vec) (pack-grad-slab w0 kx ky src s-dw imst (fx* yhi nw) (fx* ny nw)))
-           ((w2 !f64-vec) (zero-range (zero-range w1 (fx+ s-dw (fx* ycut nw)) (fx+ s-dw (fx* yhi nw)))
-                            (fx+ s-dw (fx+ imst (fx* ycut nw))) (fx+ s-dw (fx+ imst (fx* yhi nw)))))
-           ((w3 !f64-vec) (if fuse-y? (e/spde-col-dif-vec-nor2 w2 s-dw imst cpy) (e/spde-col-dif-vec-axis w2 s-dw imst cpy)))
+           ((w3 !f64-vec)
+            (if fuse-y?
+              (e/spde-col-dif-vec-nor2-pruned w1 s-dw imst cpy ycut yhi)
+              (let (((w2 !f64-vec) (zero-range (zero-range w1 (fx+ s-dw (fx* ycut nw)) (fx+ s-dw (fx* yhi nw)))
+                                     (fx+ s-dw (fx+ imst (fx* ycut nw))) (fx+ s-dw (fx+ imst (fx* yhi nw))))))
+                (e/spde-col-dif-vec-axis w2 s-dw imst cpy))))
            ((w4 !f64-vec) (transpose-band (transpose-band w3 s-dw dst imst nw ny 0 xcut 0 fuse-y?)
-                            s-dw dst imst nw ny xcut nw (fx- xhi xcut) fuse-y?))
-           ((w5 !f64-vec) (zero-range (zero-range w4 (fx+ dst (fx* xcut ny)) (fx+ dst (fx* xhi ny)))
-                            (fx+ dst (fx+ imst (fx* xcut ny))) (fx+ dst (fx+ imst (fx* xhi ny))))))
-      (if fuse-x? (e/spde-col-dif-vec-nor2 w5 dst imst cpx) (e/spde-col-dif-vec-axis w5 dst imst cpx))))
+                            s-dw dst imst nw ny xcut nw (fx- xhi xcut) fuse-y?)))
+      (if fuse-x?
+        (e/spde-col-dif-vec-nor2-pruned w4 dst imst cpx xcut xhi)
+        (let (((w5 !f64-vec) (zero-range (zero-range w4 (fx+ dst (fx* xcut ny)) (fx+ dst (fx* xhi ny)))
+                               (fx+ dst (fx+ imst (fx* xcut ny))) (fx+ dst (fx+ imst (fx* xhi ny))))))
+          (e/spde-col-dif-vec-axis w5 dst imst cpx)))))
 
   ;; Zero-allocation 2D NS Jacobian rhs: compact nw-wide slots + Y-DIF + fused r2 transpose/Jacobian + half-width DIT!
   (def- ns-rhs-slab ((ws !f64-vec) (src i64) (dst i64) (ctx NsFastCtx)) -> !f64-vec
