@@ -430,14 +430,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install host tools (clang/LLVM, qemu-aarch64, node, arm64 cross-gcc)
+      - name: Install host tools (clang/LLVM/lld, qemu-aarch64, node, arm64 cross-gcc)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential bubblewrap clang llvm qemu-user strace zstd \
+          sudo apt-get install -y -qq build-essential bubblewrap clang lld llvm qemu-user strace zstd \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           ./tools/scripts/setup-deps.sh --check || true
           command -v qemu-aarch64 && command -v clang && command -v node && node -v
           command -v llvm-nm || command -v llvm-nm-18
+          command -v wasm-ld || command -v ld.lld
           command -v timeout && command -v aarch64-linux-gnu-gcc
           ndk=''
           usable_ndk() {

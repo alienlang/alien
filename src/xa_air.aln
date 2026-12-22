@@ -469,6 +469,8 @@
          '("aarch64-none" "aarch64" "none" "elf64" "" 0 1023 ("aarch64-none" "freestanding" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-none") (equal s "arm64-apple-none") (equal s "aarch64-apple-none-macho"))
          '("aarch64-apple-none" "aarch64" "none" "macho64" "_" 1 1023 ("aarch64-apple-none" "freestanding" "apple" "aarch64" "portable")))
+        ((or (equal s "wasm32-none") (equal s "wasm32-unknown-none"))
+         '("wasm32-none" "wasm32" "none" "wasm32" "" 0 1023 ("wasm32-none" "freestanding" "wasm32" "portable")))
         ((or (equal s "x86-64-alienos") (equal s "x86_64-alienos") (equal s "x86-64-unikernel"))
          (xa-tgt-mk "x86-64-alienos" "x86-64" "alienos" "elf64" "" 0 (xa-tgt-cap-deny-wasm-unknown) '("x86-64-alienos" "alienos" "tc-r15" "x86-64" "portable")))
         ((or (equal s "aarch64-alienos") (equal s "arm64-alienos") (equal s "aarch64-unikernel"))
