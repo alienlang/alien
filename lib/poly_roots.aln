@@ -558,8 +558,20 @@
   (def- zmm-zero-tail ((dst !f64-vec) (i i64) (end i64)) -> !f64-vec
     (if (fx>= i end) dst (zmm-zero-tail (f64-vec-set dst i 0.0) (fx+ i 1) end)))
 
-  ;; Fused 1-pass 8-wide %zmm straight-line repulsion accumulate into sr[0..2d) (zero branches, zero inv buffer!).
-  ;; At i==j: u=0, v=0, m=1e-300 -> u/m=0.0, v/m=0.0 exactly.
+  ;; 2x-unrolled 8-wide %zmm straight-line repulsion accumulate for pair (xj0,yj0) and (xj1,yj1) into sr[0..2d).
+  ;; Halves sr load/store + z2 load traffic and overlaps two independent 8-wide vdivpd %zmm pipelines!
+  (def- zmm-repel-j2 ((sr !f64-vec) (z2 &f64-vec) (xj0 f64) (yj0 f64) (xj1 f64) (yj1 f64) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) sr
+      (let* ((id (fx+ i d)) (xi (f64-vec-ref z2 i)) (yi (f64-vec-ref z2 id))
+             (u0 (f64- xi xj0)) (v0 (f64- yi yj0))
+             (inv0 (f64/ 1.0 (f64+ (f64+ (f64* u0 u0) (f64* v0 v0)) 1.0e-300)))
+             (u1 (f64- xi xj1)) (v1 (f64- yi yj1))
+             (inv1 (f64/ 1.0 (f64+ (f64+ (f64* u1 u1) (f64* v1 v1)) 1.0e-300)))
+             (s0 (f64+ (f64+ (f64-vec-ref sr i) (f64* u0 inv0)) (f64* u1 inv1)))
+             (s1 (f64- (f64- (f64-vec-ref sr id) (f64* v0 inv0)) (f64* v1 inv1))))
+        (zmm-repel-j2 (f64-vec-set (f64-vec-set sr i s0) id s1) z2 xj0 yj0 xj1 yj1 (fx+ i 1) d))))
+
+  ;; Single-j tail of 8-wide %zmm repulsion accumulate for odd degree d.
   (def- zmm-repel-j ((sr !f64-vec) (z2 &f64-vec) (xj f64) (yj f64) (i i64) (d i64)) -> !f64-vec
     (if (fx>= i d) sr
       (let* ((id (fx+ i d))
@@ -570,10 +582,17 @@
              (s1 (f64- (f64-vec-ref sr id) (f64* v inv))))
         (zmm-repel-j (f64-vec-set (f64-vec-set sr i s0) id s1) z2 xj yj (fx+ i 1) d))))
 
-  ;; Sweeps j=0..d-1 accumulating exact all-pairs Aberth repulsion into sr[0..2d) via 1-pass 8-wide %zmm (0 allocs).
+  ;; Sweeps j=0..d-1 by 2 accumulating exact all-pairs Aberth repulsion into sr[0..2d) via 8-wide %zmm (0 allocs).
   (def- zmm-repel-all ((sr !f64-vec) (z2 &f64-vec) (j i64) (d i64)) -> !f64-vec
-    (if (fx>= j d) sr
-      (zmm-repel-all (zmm-repel-j sr z2 (f64-vec-ref z2 j) (f64-vec-ref z2 (fx+ j d)) 0 d) z2 (fx+ j 1) d)))
+    (cond
+      ((fx>= j d) sr)
+      ((fx< (fx+ j 1) d)
+       (let ((j1 (fx+ j 1)))
+         (zmm-repel-all
+           (zmm-repel-j2 sr z2 (f64-vec-ref z2 j) (f64-vec-ref z2 (fx+ j d))
+             (f64-vec-ref z2 j1) (f64-vec-ref z2 (fx+ j1 d)) 0 d)
+           z2 (fx+ j 2) d)))
+      (t (zmm-repel-j sr z2 (f64-vec-ref z2 j) (f64-vec-ref z2 (fx+ j d)) 0 d))))
 
   ;; 8-wide %zmm denominator c = dp - p * sr into cbuf[0..2d) (hoisted d2/d3 -> %zmm!).
   (def- zmm-aberth-den ((cbuf !f64-vec) (pd &f64-vec) (sr &f64-vec) (i i64) (d i64) (d2 i64) (d3 i64)) -> !f64-vec
@@ -597,20 +616,93 @@
           (f64-vec-set (f64-vec-set zout i (f64- (f64-vec-ref z2 i) u)) id (f64- (f64-vec-ref z2 id) v))
           z2 pd cbuf (fx+ i 1) d))))
 
-  ;; Evaluates max(|z1 - z0| / max(1, |z1|)) and max(|z1|^2) over all d SoA roots in one pass.
-  (def- zmm-step-stats ((z1 &f64-vec) (z0 &f64-vec) (i i64) (d i64) (mr f64) (r2m f64)) -> (values f64 f64)
-    (if (fx>= i d) (values mr r2m)
-      (let* ((x1 (f64-vec-ref z1 i)) (y1 (f64-vec-ref z1 (fx+ i d)))
-             (dx (fabs-m (f64- x1 (f64-vec-ref z0 i)))) (dy (fabs-m (f64- y1 (f64-vec-ref z0 (fx+ i d)))))
+  ;; Branch-free single-pass stats over d SoA roots: propagates any NaN/Inf via r2sum checked once at exit!
+  (def- zmm-step-stats-go ((z1 &f64-vec) (z0 &f64-vec) (i i64) (d i64) (mr f64) (r2m f64) (r2s f64)) -> (values f64 f64)
+    (if (fx>= i d)
+      (if (fin-m r2s) (values mr r2m) (values 1.0e+300 1.0e+300))
+      (let* ((id (fx+ i d)) (x1 (f64-vec-ref z1 i)) (y1 (f64-vec-ref z1 id))
+             (dx (fabs-m (f64- x1 (f64-vec-ref z0 i)))) (dy (fabs-m (f64- y1 (f64-vec-ref z0 id))))
              (step (fmax-u dx dy)) (sc (fmax-u 1.0 (fmax-u (fabs-m x1) (fabs-m y1))))
              (r2 (f64+ (f64* x1 x1) (f64* y1 y1))))
-        (if (not (and (fin-m x1) (fin-m y1) (fin-m r2))) (values 1.0e+300 1.0e+300)
-          (zmm-step-stats z1 z0 (fx+ i 1) d (fmax-u mr (f64/ step sc)) (fmax-u r2m r2))))))
+        (zmm-step-stats-go z1 z0 (fx+ i 1) d (fmax-u mr (f64/ step sc)) (fmax-u r2m r2) (f64+ r2s r2)))))
+
+  ;; Evaluates max(|z1 - z0| / max(1, |z1|)) and max(|z1|^2) over all d SoA roots in one branch-free pass.
+  (def- zmm-step-stats ((z1 &f64-vec) (z0 &f64-vec) (i i64) (d i64) (mr f64) (r2m f64)) -> (values f64 f64)
+    (zmm-step-stats-go z1 z0 i d mr r2m 0.0))
+
+  ;; 8-wide %zmm magnitude pass into dst[off..off+d): dst[off+i] = sqrt(x^2 + y^2) (1 store -> 8-wide %zmm!).
+  (def- zmm-mag-off ((out !f64-vec) (z &f64-vec) (off i64) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) out
+      (let ((x (f64-vec-ref z i)) (y (f64-vec-ref z (fx+ i d))))
+        (zmm-mag-off (f64-vec-set out (fx+ off i) (f64sqrt (f64+ (f64* x x) (f64* y y)))) z off (fx+ i 1) d))))
+
+  ;; 8-wide %zmm majorant Horner step into pd1[d2..d2+d) from pd0[d2..d2+d) * rv[roff..roff+d) + cw (zero extra alloc!).
+  (def- zmm-bd-off ((pd1 !f64-vec) (pd0 &f64-vec) (rv &f64-vec) (d2 i64) (roff i64) (cw f64) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) pd1
+      (zmm-bd-off (f64-vec-set pd1 (fx+ d2 i) (f64+ cw (f64* (f64-vec-ref rv (fx+ roff i)) (f64-vec-ref pd0 (fx+ d2 i)))))
+        pd0 rv d2 roff cw (fx+ i 1) d)))
+
+  ;; 8-wide %zmm real fill into out[off..off+d) = c (1 store -> 8-wide %zmm!).
+  (def- zmm-rfill-off ((out !f64-vec) (off i64) (c f64) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) out (zmm-rfill-off (f64-vec-set out (fx+ off i) c) off c (fx+ i 1) d)))
+
+  ;; 8-wide %zmm backward-error check over all d SoA roots using pd0[0..2d)=p and pd0[2d..3d)=bd (0.5*tol conservative margin).
+  (def- zmm-verify-check ((pd0 &f64-vec) (i i64) (d i64) (d2 i64) (htol f64)) -> bool
+    (if (fx>= i d) t
+      (let ((bd (f64-vec-ref pd0 (fx+ d2 i))))
+        (if (not (and (f64> bd 1.0e-100) (f64< bd 1.0e+100))) nil
+          (let ((pr (f64-vec-ref pd0 i)) (pi (f64-vec-ref pd0 (fx+ i d))) (tb (f64* htol bd)))
+            (if (fle-m (f64+ (f64* pr pr) (f64* pi pi)) (f64* tb tb))
+              (zmm-verify-check pd0 (fx+ i 1) d d2 htol) nil))))))
+
+  ;; Zero-alloc 8-wide %zmm polynomial + majorant evaluator reusing pd0[2d..3d)=bd, pd0[3d..4d)=rv, pd1[2d..3d)=bd_next, pd1[3d..4d)=rg!
+  ;; Note: uses z0[0..2d) as scratch b (zn is preserved in z1[0..2d)!); restores ZERO allocations vs HEAD!
+  (def- zmm-verify-sm ((p Poly) (mode i64) (zn &f64-vec) (zb !f64-vec) (sr !f64-vec) (pd0 !f64-vec)
+                       (pd1 !f64-vec) (ap !f64-vec) (k i64) (lim i64) (m i64) (d i64) (htol f64)) -> bool
+    (let ((d2 (fx+ d d)) (d3 (fx+ (fx+ d d) d)))
+      (cond
+        ((fx= mode 3)
+         (if (fx<= m 0)
+           (let* ((sc (poly-srev p)) (off (fxshl k 2))
+                  ((p1a !f64-vec) (zmm-horner-p pd1 pd0 sr (f64-vec-ref sc off) (f64-vec-ref sc (fx+ off 1)) 0 d))
+                  ((rg !f64-vec) (zmm-mag-off zb sr 0 0 d))
+                  ((p1b !f64-vec) (zmm-bd-off p1a pd0 rg d2 0 (f64-vec-ref sc (fx+ off 2)) 0 d)))
+             (zmm-verify-sm p 2 zn rg sr p1b pd0 ap (fx+ k 1) lim 0 d htol))
+           (let ((m1 (fxshr m 1)))
+             (if (fx= (fxand m 1) 1)
+               (let (((na !f64-vec) (zmm-cmul2 ap sr zb 0 d)))
+                 (if (fx= m1 0)
+                   (zmm-verify-sm p 3 zn zb na pd0 pd1 sr k lim 0 d htol)
+                   (zmm-verify-sm p 3 zn (zmm-csqr2 sr zb 0 d) na pd0 pd1 zb k lim m1 d htol)))
+               (zmm-verify-sm p 3 zn (zmm-csqr2 ap zb 0 d) sr pd0 pd1 zb k lim m1 d htol)))))
+        ((fx>= k lim) (zmm-verify-check pd0 0 d d2 htol))
+        (t
+         (let* ((sp (fx= mode 2)) (arr (if sp (poly-srev p) (poly-rev p)))
+                (g (if sp (i64-vec-ref (poly-srev-g p) k) 1)) (off (if sp (fxshl k 2) k)))
+           (if (fx= g 1)
+             (let* (((p1a !f64-vec) (zmm-horner-p pd1 pd0 zn (f64-vec-ref arr off) (f64-vec-ref arr (fx+ off 1)) 0 d))
+                    ((p1b !f64-vec) (zmm-bd-off p1a pd0 pd0 d2 d3 (f64-vec-ref arr (fx+ off 2)) 0 d)))
+               (zmm-verify-sm p mode zn zb sr p1b pd0 ap (fx+ k (if sp 1 4)) lim 0 d htol))
+             (zmm-verify-sm p 3 zn (zmm-copy zb zn 0 d2) (zmm-fill2 sr 1.0 0.0 0 d) pd0 pd1 ap k lim g d htol)))))))
+
+  ;; Launches ZERO-ALLOCATION 8-wide %zmm root certification reusing existing zb, sr, pd0, pd1, ap!
+  ;; Delegates tolerances below 8*(d+1)*2^-53 to scalar compensated-Horner verify-res-ro (sound error bound!).
+  (def- zmm-verify-roots ((p Poly) (zn &f64-vec) (zb !f64-vec) (sr !f64-vec) (pd0 !f64-vec)
+                          (pd1 !f64-vec) (ap !f64-vec) (d i64) (tol f64)) -> bool
+    (if (f64< tol (f64* (f64 (fx+ d 1)) 8.881784197001252e-16)) nil
+      (let* ((nnz (poly-nnz p)) (sp (fx> nnz 0)) (arr (if sp (poly-srev p) (poly-rev p)))
+             (d2 (fx+ d d)) (d3 (fx+ d2 d))
+             ((p0a !f64-vec) (zmm-fill2 pd0 (f64-vec-ref arr 0) (f64-vec-ref arr 1) 0 d))
+             ((p0b !f64-vec) (zmm-rfill-off p0a d2 (f64-vec-ref arr 2) 0 d))
+             ((p0c !f64-vec) (zmm-mag-off p0b zn d3 0 d))
+             ((p1a !f64-vec) (zmm-mag-off pd1 zn d3 0 d)))
+        (zmm-verify-sm p (if sp 2 1) zn zb sr p0c p1a ap
+          (if sp 1 4) (if sp nnz (fxshl (fx+ d 1) 2)) 0 d (f64* 0.5 tol)))))
 
   ;; Strictly self-tail-recursive 8-wide %zmm Jacobi-Aberth state machine (O(1) stack on Wasm32 --wasm-no-tail-call!).
-  ;; mode: 0=start sweep, 1=dense Horner, 2=sparse Horner, 3=binary-exp cpow, 4=repel+Aberth finish.
+  ;; mode: 0=start sweep, 1=dense Horner, 2=sparse Horner, 3=binary-exp cpow, 4=repel+Aberth finish+ZMM certify (flag 2.0=certified!).
   (def- zmm-jacobi-sm ((p Poly) (mode i64) (z0 !f64-vec) (z1 !f64-vec) (sr !f64-vec) (pd0 !f64-vec)
-                       (pd1 !f64-vec) (ap !f64-vec) (k i64) (lim i64) (m i64) (d i64) (r2-lim f64) (left i64)) -> !f64-vec
+                       (pd1 !f64-vec) (ap !f64-vec) (k i64) (lim i64) (m i64) (d i64) (r2-lim f64) (tol f64) (left i64)) -> !f64-vec
     (let ((d2 (fx+ d d)) (d3 (fx+ (fx+ d d) d)))
       (cond
         ((fx= mode 0)
@@ -618,30 +710,30 @@
            (if (fx> nnz 0)
              (let* ((sc (poly-srev p))
                     ((p0 !f64-vec) (zmm-init-pd pd0 (f64-vec-ref sc 0) (f64-vec-ref sc 1) d)))
-               (zmm-jacobi-sm p 2 z0 z1 sr p0 pd1 ap 1 nnz 0 d r2-lim left))
+               (zmm-jacobi-sm p 2 z0 z1 sr p0 pd1 ap 1 nnz 0 d r2-lim tol left))
              (let* ((rev (poly-rev p)) (end (fxshl (fx+ d 1) 2))
                     ((p0 !f64-vec) (zmm-init-pd pd0 (f64-vec-ref rev 0) (f64-vec-ref rev 1) d)))
-               (zmm-jacobi-sm p 1 z0 z1 sr p0 pd1 ap 4 end 0 d r2-lim left)))))
+               (zmm-jacobi-sm p 1 z0 z1 sr p0 pd1 ap 4 end 0 d r2-lim tol left)))))
         ((fx= mode 1)
          (if (fx>= k lim)
-           (zmm-jacobi-sm p 4 z0 z1 sr pd0 pd1 ap 0 0 0 d r2-lim left)
+           (zmm-jacobi-sm p 4 z0 z1 sr pd0 pd1 ap 0 0 0 d r2-lim tol left)
            (let* ((rev (poly-rev p))
                   ((t1 !f64-vec) (zmm-horner-d pd1 pd0 pd0 z0 1.0 0 d d2 d3))
                   ((t2 !f64-vec) (zmm-horner-p t1 pd0 z0 (f64-vec-ref rev k) (f64-vec-ref rev (fx+ k 1)) 0 d)))
-             (zmm-jacobi-sm p 1 z0 z1 sr t2 pd0 ap (fx+ k 4) lim 0 d r2-lim left))))
+             (zmm-jacobi-sm p 1 z0 z1 sr t2 pd0 ap (fx+ k 4) lim 0 d r2-lim tol left))))
         ((fx= mode 2)
          (if (fx>= k lim)
-           (zmm-jacobi-sm p 4 z0 z1 sr pd0 pd1 ap 0 0 0 d r2-lim left)
+           (zmm-jacobi-sm p 4 z0 z1 sr pd0 pd1 ap 0 0 0 d r2-lim tol left)
            (let* ((sc (poly-srev p)) (sg (poly-srev-g p))
                   (g (i64-vec-ref sg k)) (off (fxshl k 2))
                   (cr (f64-vec-ref sc off)) (ci (f64-vec-ref sc (fx+ off 1))))
              (if (fx= g 1)
                (let* (((t1 !f64-vec) (zmm-horner-d pd1 pd0 pd0 z0 1.0 0 d d2 d3))
                       ((t2 !f64-vec) (zmm-horner-p t1 pd0 z0 cr ci 0 d)))
-                 (zmm-jacobi-sm p 2 z0 z1 sr t2 pd0 ap (fx+ k 1) lim 0 d r2-lim left))
+                 (zmm-jacobi-sm p 2 z0 z1 sr t2 pd0 ap (fx+ k 1) lim 0 d r2-lim tol left))
                (let (((b0 !f64-vec) (zmm-copy z1 z0 0 d2))
                      ((a0 !f64-vec) (zmm-fill2 sr 1.0 0.0 0 d)))
-                 (zmm-jacobi-sm p 3 z0 b0 a0 pd0 pd1 ap k lim (fx- g 1) d r2-lim left))))))
+                 (zmm-jacobi-sm p 3 z0 b0 a0 pd0 pd1 ap k lim (fx- g 1) d r2-lim tol left))))))
         ((fx= mode 3)
          (if (fx<= m 0)
            (let* ((sc (poly-srev p)) (sg (poly-srev-g p))
@@ -651,25 +743,28 @@
                   ((app !f64-vec) (zmm-cmul2 ap sr pd0 0 d))
                   ((t1 !f64-vec) (zmm-horner-d pd1 pd0 app gp1 (f64 g) 0 d d2 d3))
                   ((t2 !f64-vec) (zmm-horner-p t1 pd0 gp1 cr ci 0 d)))
-             (zmm-jacobi-sm p 2 z0 gp1 sr t2 pd0 app (fx+ k 1) lim 0 d r2-lim left))
+             (zmm-jacobi-sm p 2 z0 gp1 sr t2 pd0 app (fx+ k 1) lim 0 d r2-lim tol left))
            (let ((m1 (fxshr m 1)))
              (if (fx= (fxand m 1) 1)
                (let (((na !f64-vec) (zmm-cmul2 ap sr z1 0 d)))
                  (if (fx= m1 0)
-                   (zmm-jacobi-sm p 3 z0 z1 na pd0 pd1 sr k lim 0 d r2-lim left)
+                   (zmm-jacobi-sm p 3 z0 z1 na pd0 pd1 sr k lim 0 d r2-lim tol left)
                    (let (((nb !f64-vec) (zmm-csqr2 sr z1 0 d)))
-                     (zmm-jacobi-sm p 3 z0 nb na pd0 pd1 z1 k lim m1 d r2-lim left))))
+                     (zmm-jacobi-sm p 3 z0 nb na pd0 pd1 z1 k lim m1 d r2-lim tol left))))
                (let (((nb !f64-vec) (zmm-csqr2 ap z1 0 d)))
-                 (zmm-jacobi-sm p 3 z0 nb sr pd0 pd1 z1 k lim m1 d r2-lim left))))))
+                 (zmm-jacobi-sm p 3 z0 nb sr pd0 pd1 z1 k lim m1 d r2-lim tol left))))))
         (t
          (let* (((sr1 !f64-vec) (zmm-repel-all (zmm-fill2 sr 0.0 0.0 0 d) z0 0 d))
                 ((cb1 !f64-vec) (zmm-aberth-den ap pd0 sr1 0 d d2 d3))
                 ((zn !f64-vec) (zmm-aberth-step z1 z0 pd0 cb1 0 d)))
            (bind (mr r2m) (zmm-step-stats zn z0 0 d 0.0 0.0)
              (cond
-               ((fle-m mr 3.552713678800501e-15) (f64-vec-set (soa-to-aos zn z0 0 d) (fx+ d2 7) 1.0))
+               ((fle-m mr 3.552713678800501e-15)
+                (let* ((cert (zmm-verify-roots p zn z0 sr1 pd0 pd1 cb1 d tol))
+                       ((out !f64-vec) (soa-to-aos zn (f64-vec-make (fx+ d2 8) 0.0) 0 d)))
+                  (f64-vec-set out (fx+ d2 7) (if cert 2.0 1.0))))
                ((or (fx<= left 1) (f64> r2m r2-lim)) (f64-vec-set (soa-to-aos z0 zn 0 d) (fx+ d2 7) 0.0))
-               (t (zmm-jacobi-sm p 0 zn z0 sr1 pd0 pd1 cb1 0 0 0 d r2-lim (fx- left 1))))))))))
+               (t (zmm-jacobi-sm p 0 zn z0 sr1 pd0 pd1 cb1 0 0 0 d r2-lim tol (fx- left 1))))))))))
 
   ;; Packs interleaved AoS z[0..2d) into SoA z2[0..2d) = [re_0..re_{d-1}, im_0..im_{d-1}].
   (def- aos-to-soa ((z &f64-vec) (z2 !f64-vec) (i i64) (d i64)) -> !f64-vec
@@ -709,11 +804,12 @@
                       ((za !f64-vec)
                        (zmm-jacobi-sm p 0 z0 z (f64-vec-make (fx+ nz 8) 0.0)
                          (f64-vec-make d4 0.0) (f64-vec-make d4 0.0)
-                         (f64-vec-make (fx+ nz 8) 0.0) 0 0 0 d r2-lim jlim)))
-                 (if (and (f64> (f64-vec-ref za (fx+ nz 7)) 0.5)
-                          (verify-res-ro p za (f64-vec-make 8 0.0) 0 nz tol))
-                   (res/Ok za)
-                   (gs-sweep p za 0 nz tol t left)))))))
+                         (f64-vec-make (fx+ nz 8) 0.0) 0 0 0 d r2-lim tol jlim))
+                      (flg (f64-vec-ref za (fx+ nz 7))))
+                 (cond
+                   ((f64> flg 1.5) (res/Ok za))
+                   ((and (f64> flg 0.5) (verify-res-ro p za (f64-vec-make 8 0.0) 0 nz tol)) (res/Ok za))
+                   (t (gs-sweep p za 0 nz tol t left))))))))
         (t (gs-sweep p z 0 nz tol t left)))))
 
   ;; Lexicographic <= comparator on flat root indices ia, ib (each represents lane 2*ia, 2*ia+1).
