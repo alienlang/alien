@@ -827,11 +827,14 @@
     (xav-pt-spill-step st (xav-i2 ins) (xav-fpx-rm-get (at st 1) (xav-i3 ins)) hc)
     (values (xav-amir-fpx-step st ins) hc)))
 
-;; Verify CPU feature guards on every lowered x86-64 MIR function in `fents` once dataflow checks succeed.
-(def xav-amir-fpx-guard-fns ((fents list)) -> (? str)
+;; Verify MIR-level CPU feature guards across all MIR functions (`init-gm` seeds statically proven masks).
+(def xav-amir-fpx-guard-fns-ex ((fents list) (init-gm i64)) -> (? str)
   (if (null fents) nil
-    (let* ((fe (car fents)) (e (xav-amir-fpx-guard-err (nth 4 fe) (str (nth 0 fe)) (if (fx= (xav-list-len fe) 6) (nth 5 fe) nil))))
-      (if (not (null e)) e (xav-amir-fpx-guard-fns (cdr fents))))))
+    (let* ((fe (car fents)) (e (xav-amir-fpx-guard-err-ex (nth 4 fe) (str (nth 0 fe)) (if (fx= (xav-list-len fe) 6) (nth 5 fe) nil) init-gm)))
+      (if (not (null e)) e (xav-amir-fpx-guard-fns-ex (cdr fents) init-gm)))))
+
+;; Verify CPU feature guards on every lowered x86-64 MIR function in `fents` with zero initial feature mask.
+(def xav-amir-fpx-guard-fns ((fents list)) -> (? str) (xav-amir-fpx-guard-fns-ex fents 0))
 
 ;; RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
 ;; (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).
@@ -1659,7 +1662,7 @@
 ;; Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots and the catch
 ;; records this function installed (fpm key 35) MUST match! The dirty bits (448) and the freed-header flag (32768, set
 ;; by `mov rsp, rbp`) join by union.
-(def xav-amir-st-merge ((old xai-amir-st) (new xai-amir-st) (fn-name str) (blk i64)) -> (values bool any)
+(def xav-amir-st-merge ((old xai-amir-st) (new xai-amir-st) (fn-name str) (blk i64) (raw-s-p bool)) -> (values bool any)
   (let ((rsp1 (at old 0)) (rsp2 (at new 0))
         (ns1 (at old 1))  (ns2 (at new 1))
         (fl1 (at old 2))  (fl2 (at new 2))
@@ -1699,16 +1702,17 @@
               (mrs (xav-rslots-merge (at old 6) (at new 6)))
               (maux (fxand (at old 8) (at new 8)))
               (mnfx (xav-nfx-merge (at old 9) (at new 9)))
-              (mfpm (xav-fpm-merge fpm1 fpm2))
+              (mfpm0 (xav-fpm-merge fpm1 fpm2))
               (mcd (xav-cd-join (at old 13) (at new 13))))
          (bind (mub mum) (xav-ubnd-merge (at old 11) (at old 12) (at new 11) (at new 12))
-           (bind (mca mcb mcm mce) (xav-amir-cfi-join old new)
-             (if (and (fx= mns ns1) (fx= mfl fl1) (fx= mam (at old 3)) (fx= mb1 (at old 4))
-                      (fx= mvk (at old 5)) (fx= maux (at old 8)) (fx= mnfx (at old 9))
-                      (fx= mum (at old 12)) (fx= mcd (at old 13)) (eq mrs (at old 6)) (eq mfpm fpm1) (eq mub (at old 11))
-                      (fx= mca (at old 14)) (fx= mcb (at old 15)) (eq mcm (at old 16)) (fx= mce (at old 17)))
-               (values t old)
-               (values t (vec rsp1 mns mfl mam mb1 mvk mrs (at old 7) maux mnfx mfpm mub mum mcd mca mcb mcm mce))))))))))
+           (let ((mfpm (if (not raw-s-p) mfpm0 (xav-amir-merge-nn49 mfpm0 fpm1 fpm2 (at old 12) (at new 12) mum))))
+             (bind (mca mcb mcm mce) (xav-amir-cfi-join old new)
+               (if (and (fx= mns ns1) (fx= mfl fl1) (fx= mam (at old 3)) (fx= mb1 (at old 4))
+                        (fx= mvk (at old 5)) (fx= maux (at old 8)) (fx= mnfx (at old 9))
+                        (fx= mum (at old 12)) (fx= mcd (at old 13)) (eq mrs (at old 6)) (eq mfpm fpm1) (eq mub (at old 11))
+                        (fx= mca (at old 14)) (fx= mcb (at old 15)) (eq mcm (at old 16)) (fx= mce (at old 17)))
+                 (values t old)
+                 (values t (vec rsp1 mns mfl mam mb1 mvk mrs (at old 7) maux mnfx mfpm mub mum mcd mca mcb mcm mce)))))))))))
 
 ;; Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the
 ;; active GC window (slots start at -16) and no deeper than -408 as 'uninit, freshly reserved or left unscanned across
@@ -2321,6 +2325,8 @@
           "rep movs writes through a rip-relative label address in rdi")
          ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 37 0) 64) 0)))
           "rep movs reads through a rip-relative label address in rsi")
+         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 47 0) 128) 0)))
+          "rep movs writes through a read-only .rodata address in rdi")
          (t "")))
       ((243 244)
        (cond
@@ -2330,6 +2336,8 @@
           "rep stos through a local code label or jump-table rdi")
          ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 37 0) 128) 0)))
           "rep stos writes through a rip-relative label address in rdi")
+         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 47 0) 128) 0)))
+          "rep stos writes through a read-only .rodata address in rdi")
          (t "")))
       (53
        (cond
@@ -2339,6 +2347,8 @@
           "local code label passed to syscall")
          ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 37 0) 1988) 0)))
           "rip-relative label address passed to syscall")
+         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 47 0) 1988) 0)))
+          "read-only .rodata address passed to syscall")
          (t "")))
       ((71 150)
        (let ((off (xav-i1 ins)))
@@ -2506,18 +2516,39 @@
        (cat "catch-return value " (xav-reg-name r) " is a call-clobbered dead register"))
       (t (cat "catch-return value " (xav-reg-name r) " is a frame or thread-context pointer or a raw word")))))
 
-;; Clear the GPR bits of `mask` from the local-code-label and exact-label-address register masks (fpm keys 36 and 37),
-;; removing a key when it becomes zero.
+;; Clear the GPR bits of `mask` from the local-code-label, exact-label-address, and `.rodata` masks (`fpm` keys 36/37/47).
 (def- xav-amir-llbl-clr ((fpm xai-fp-map) (mask i64)) -> xai-fp-map
   (if (xav-fpm-bare-p fpm)
     fpm
     (let* ((keep (fxand (fxxor mask 65535) 65535))
-           (m0 (get-or fpm 36 0))
-           (e0 (get-or fpm 37 0))
-           (m1 (fxand m0 keep))
-           (e1 (fxand e0 keep))
-           (f1 (cond ((fx= m0 m1) fpm) ((fx= m1 0) (del fpm 36)) (t (put fpm 36 m1)))))
-      (cond ((fx= e0 e1) f1) ((fx= e1 0) (del f1 37)) (t (put f1 37 e1))))))
+           (m0 (get-or fpm 36 0)) (e0 (get-or fpm 37 0)) (r0 (get-or fpm 47 0))
+           (m1 (fxand m0 keep)) (e1 (fxand e0 keep)) (r1 (fxand r0 keep))
+           (f1 (cond ((fx= m0 m1) fpm) ((fx= m1 0) (del fpm 36)) (t (put fpm 36 m1))))
+           (f2 (cond ((fx= e0 e1) f1) ((fx= e1 0) (del f1 37)) (t (put f1 37 e1)))))
+      (cond ((fx= r0 r1) f2) ((fx= r1 0) (del f2 47)) (t (put f2 47 r1))))))
+
+;; True when GPR `r` holds a raw freestanding read-only `.rodata` pointer (`xbx_dr_*`, fpm key 47): reads are
+;; permitted (yielding plain `i64`), while stores through it are strictly forbidden.
+(def- xav-amir-ro-reg-p ((fpm xai-fp-map) r) -> bool
+  (and (fx> (map-len fpm) 0) (numberp r) (fx>= r 0) (fx< r 16) (not (fx= (fxand (get-or fpm 47 0) (xav-bitm r)) 0))))
+
+;; True when `raw-s-p` is true and `ins` is `(15 d lbl)` targeting a raw read-only `.rodata` table `xbx_dr_*`.
+(def- xav-amir-raw-ro-lrip-p ((ins list) (raw-s-p bool) (code-lbls xai-str-set)) -> bool
+  (and raw-s-p (fx= (car ins) 15) (stringp (nth 2 ins))
+       (not (and (not (null code-lbls)) (has code-lbls (xav-lbl-key (nth 2 ins)))))
+       (xav-amir-user-ns-p (nth 2 ins) "xbx_dr_")))
+
+;; Advance the raw read-only `.rodata` pointer mask (`fpm` key 47): set on `lea-rip xbx_dr_*` in `raw-s-p`,
+;; propagated across pointer moves/arithmetic, and cleared on memory loads or unrelated writes.
+(def- xav-amir-ro-step ((ins list) (ro0 i64) (rmask i64) (wmask i64) (raw-ro-p bool)) -> i64
+  (let ((op (car ins)) (notw (fxand (fxxor wmask 65535) 65535)))
+    (cond
+      (raw-ro-p (fxor (fxand ro0 (fxand (fxxor (xav-bit (nth 1 ins)) 65535) 65535)) (xav-bit (nth 1 ins))))
+      ((fx= ro0 0) 0)
+      ((fx= op 15) (fxand ro0 (fxand (fxxor (xav-bit (nth 1 ins)) 65535) 65535)))
+      ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (nth 1 ins) (nth 2 ins))) (fxand ro0 notw))
+      ((or (fx= wmask 0) (fx= (fxand rmask ro0) 0) (xav-amir-addr-read-op-p op)) (fxand ro0 notw))
+      (t (fxor (fxand ro0 notw) wmask)))))
 
 ;; True when GPR `r` holds a local code label or a pointer into a jump table or a local label (fpm key 36): such a
 ;; register may not reach an indirect transfer, be stored, or serve as a load or store address (xav-amir-llbl-step).
@@ -2605,10 +2636,12 @@
 ;; indirect transfer. No XMM register ever holds a marked word: xav-amir-step-inst rejects an XMM load of a handler
 ;; word or through a marked base, and xav-amir-llbl-escape-err a GPR-to-XMM move of a marked GPR.
 (def- xav-amir-llbl-step ((ins list) prev-ins (fpm xai-fp-map) (fpm1 xai-fp-map) (l2b xai-str-int-map) (rmask i64) (wmask i64)
-                          (code-lbls xai-str-set)) -> xai-fp-map
+                          (code-lbls xai-str-set) (raw-s-p bool)) -> xai-fp-map
   (let* ((op (car ins))
+         (raw-ro-p (xav-amir-raw-ro-lrip-p ins raw-s-p code-lbls))
          (m0 (get-or fpm 36 0))
          (m1 (cond
+               (raw-ro-p (fxand m0 (fxand (fxxor (xav-bit (nth 1 ins)) 65535) 65535)))
                ((or (fx= op 15) (fx= op 16))
                 (let ((b (xav-bit (nth 1 ins))))
                   (if (or (xav-amir-code-ref-p (nth 2 ins) l2b)
@@ -2687,9 +2720,12 @@
          (e0 (get-or fpm 37 0)))
     (bind (e1 pm) (xav-amir-elbl-step ins prev-ins e0 rmask wmask l2b code-lbls (xav-amir-bsx-nz-p ins fpm))
       (let* ((m2 (fxor m1 pm))
-             (e2 (fxand e1 (fxand (fxxor m2 65535) 65535)))
-             (f1 (if (fx= m2 0) (if (has fpm1 36) (del fpm1 36) fpm1) (put fpm1 36 m2))))
-        (if (fx= e2 0) (if (has f1 37) (del f1 37) f1) (put f1 37 e2))))))
+             (e2 (if raw-ro-p (fxand e1 (fxand (fxxor (xav-bit (nth 1 ins)) 65535) 65535))
+                   (fxand e1 (fxand (fxxor m2 65535) 65535))))
+             (ro1 (xav-amir-ro-step ins (get-or fpm 47 0) rmask wmask raw-ro-p))
+             (f1 (if (fx= m2 0) (if (has fpm1 36) (del fpm1 36) fpm1) (put fpm1 36 m2)))
+             (f2 (if (fx= e2 0) (if (has f1 37) (del f1 37) f1) (put f1 37 e2))))
+        (if (fx= ro1 0) (if (has f2 47) (del f2 47) f2) (put f2 47 ro1))))))
 
 ;; True when `ins` is `movzx-rb r` (141) right after `setcc cc, r` (140) in the same block: r becomes the flag value
 ;; 0 or 1 whatever it held before, so no local code label or exact label address mark survives in it.
@@ -2787,6 +2823,13 @@
               (equal (xav-i2 ins) 24) (xav-amir-hlbl-p ins prev-ins l2b))
          "")
         (t "local code label escapes register file outside h.catch.enter handler slot")))))
+
+;; Read-only `.rodata` pointer (`fpm[47]`) escape check: blocks stack spills, memory stores, `push`, and GPR->XMM moves.
+(def- xav-amir-ro-escape-err ((ins list) (fpm xai-fp-map)) -> str
+  (let ((src (xav-amir-escape-src ins)))
+    (if (or (fx< src 0) (not (xav-amir-ro-reg-p fpm src)))
+      ""
+      "read-only .rodata address escapes register file")))
 
 ;; Exact-label-address escape check: "", or why `ins` copies an exact label address (fpm key 37) where the verifier
 ;; would lose its mark although it tracks the destination: an XMM register, a frame slot (push, or a store whose base

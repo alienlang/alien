@@ -1876,26 +1876,95 @@
         (xav-a64-r159c-fn "xfn_r159c18" (append '((str-x 0 31 0)) (append bnc '((ldr-x 0 31 0) (movz 1 0 0) (bl "rt_call_clo")))))
         (cat "xfn_r159c18@7: " uw)))))
 
+;; Build a 2- or 3-function AArch64 `a64-alien-s` negative test passing a 64B `local-buf` (`x0`) and `len` (`x1`) to `tgt`.
+(def- xav-a64-wb1-call-neg ((name str) (tgt str) (len-v i64) (fns list)) -> list
+  (let* ((cn (cat tgt "c"))
+         (cbody (if (fx>= len-v 0)
+                  (list (list 'lbl cn) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 80) '(sub-i 0 29 80) (list 'movz 1 len-v 0) (list 'bl tgt) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+                  (list (list 'lbl cn) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 80) '(sub-i 0 29 80) (list 'bl tgt) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (ci (if (fx>= len-v 0) 6 5))
+         (cfn (list cn 0 96 t cbody nil (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) (list 'calls (list ci (list 'user tgt) 0))) (list 'air-fn cn)))))
+    (list name t (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (append fns (list cfn)))
+      (cat cn "@" (str ci) ": frame/stack/TC pointer passed in x0 to " tgt))))
+
+;; Build one minimal `a64-alien-s` callee entry `(fn 0 16 t body nil ev)` for `xav-a64-wb1-call-neg`.
+(def- xav-a64-wb1-fn ((fn str) (body list) (calls list)) -> list
+  (list fn 0 16 t (cons (list 'lbl fn) body) nil (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls calls)) (list 'air-fn fn))))
+
+;; Wave B1 AArch64 negative PoCs: [x29+8] LR overwrite/read, unbounded mutant, hosted a64-mir isolation, l.alloca escapes, CRC32 baseline, and pw bounds.
+(def- xav-a64-neg-wb1-cases () -> list
+  (list
+    (list "a64-neg-wb1-lr-overwrite" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_lrw" 0 64 t ((lbl "wb1_lrw") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (sub-i 0 29 48) (movz 1 56 0) (str-rx 2 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_lrw"))))) "wb1_lrw@6: forbidden indexed/atomic store through frame/stack/TC base x0")
+    (list "a64-neg-wb1-lr-read" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_lrr" 0 64 t ((lbl "wb1_lrr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (sub-i 0 29 48) (movz 1 56 0) (ldr-rx 0 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_lrr"))))) "wb1_lrr@6: forbidden indexed load through frame/stack pointer x0")
+    (list "a64-neg-wb1-unbounded-ldr" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_ub" 0 64 t ((lbl "wb1_ub") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (sub-i 2 29 48) (ldr-rb 0 2 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_ub"))))) "wb1_ub@5: forbidden indexed load through frame/stack pointer x2")
+    (list "a64-neg-wb1-hosted-a64-mir-ldr" t '(xa-air-a64-mir-dump-v2 "a64-mir" nil nil (("xfn_hosted_ldr" 0 64 t ((lbl "xfn_hosted_ldr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (sub-i 2 29 48) (movz 1 0 0) (ldr-rb 3 2 1 0) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "xfn_hosted_ldr"))))) "[A-CSP] @6: register-offset memory access through frame/stack/TC")
+    (xav-a64-wb1-call-neg "a64-neg-wb1-alloca-call-ret" "wb1_aid" -1 (list (xav-a64-wb1-fn "wb1_aid" '((ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-alloca-call-out" "wb1_ast" -1 (list (xav-a64-wb1-fn "wb1_ast" '((str-x 0 1 0) (movz 0 0 0) (ret)) nil)))
+    (list "a64-neg-wb1-alloca-tail-b" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_ard" 0 16 t ((lbl "wb1_ard") (ldr-b 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_ard"))) ("wb1_atb" 0 64 t ((lbl "wb1_atb") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (sub-i 0 29 48) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "wb1_ard")) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (user "wb1_ard") 0))) (air-fn "wb1_atb"))))) "wb1_atb@7: frame/stack/TC pointer passed in x0 to wb1_ard")
+    (list "a64-neg-wb1-crc32-noopt" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_crc" 0 16 t ((lbl "wb1_crc") (crc32cb 0 0 1) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_crc"))))) "CRC32 (pass --allow-crc32)")
+    (xav-a64-wb1-call-neg "a64-neg-wb1-14blk-al-ret" "wb1_14r" -1 (list (xav-a64-wb1-fn "wb1_14r" '((mov-rr 2 0) (b 23) (lbl 10) (mov-rr 0 2) (ret) (lbl 11) (b 10) (lbl 12) (b 11) (lbl 13) (b 12) (lbl 14) (b 13) (lbl 15) (b 14) (lbl 16) (b 15) (lbl 17) (b 16) (lbl 18) (b 17) (lbl 19) (b 18) (lbl 20) (b 19) (lbl 21) (b 20) (lbl 22) (b 21) (lbl 23) (b 22)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-stlxr-al-out" "wb1_stx" -1 (list (xav-a64-wb1-fn "wb1_stx" '((stlxr-x 2 0 1) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-casal-al-out" "wb1_cas" -1 (list (xav-a64-wb1-fn "wb1_cas" '((casal-x 2 0 1) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-call-len-oob" "wb1_asw" 4096 (list (xav-a64-wb1-fn "wb1_asw" '((movz 2 0 0) (b 2) (lbl 3) (str-rb 31 0 2 0) (add-i 2 2 1) (lbl 2) (cmp-r 2 1) (bcond "lo" 3) (movz 0 0 0) (ret)) nil)))
+    (list "a64-neg-wb1-call-len-ptr" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_asw2" 0 16 t ((lbl "wb1_asw2") (movz 2 0 0) (b 2) (lbl 3) (str-rb 31 0 2 0) (add-i 2 2 1) (lbl 2) (cmp-r 2 1) (bcond "lo" 3) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_asw2"))) ("wb1_alpc" 0 80 t ((lbl "wb1_alpc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (sub-i 0 29 64) (mov-rr 1 0) (bl "wb1_asw2") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (user "wb1_asw2") 0))) (air-fn "wb1_alpc"))))) "wb1_alpc@6: frame/stack/TC pointer passed in x0 to wb1_asw2")
+    (xav-a64-wb1-call-neg "a64-neg-wb1-call-fixed-oob" "wb1_afw" -1 (list (xav-a64-wb1-fn "wb1_afw" '((stur-x 31 0 152) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-call-le-offby1" "wb1_alew" 64 (list (xav-a64-wb1-fn "wb1_alew" '((movz 2 0 0) (b 2) (lbl 3) (str-rb 31 0 2 0) (add-i 2 2 1) (lbl 2) (cmp-r 2 1) (bcond "ls" 3) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c1-movz-clob" "wb1_ac1m" 64 (list (xav-a64-wb1-fn "wb1_ac1m" '((cmp-r 2 1) (movz 2 152 0) (bcond "hs" 9) (str-rb 31 0 2 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c1-addi-clob" "wb1_ac1a" 64 (list (xav-a64-wb1-fn "wb1_ac1a" '((cmp-r 2 1) (add-i 2 2 16) (bcond "hi" 9) (str-rb 31 0 2 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c2-sub-underflow" "wb1_ac2d" 4 (list (xav-a64-wb1-fn "wb1_ac2d" '((sub-i 1 1 8) (cmp-r 2 1) (bcond "hs" 9) (str-rb 31 0 2 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c2-mid-subslice" "wb1_ac2m" 4 (list (xav-a64-wb1-fn "wb1_ac2l" '((movz 2 0 0) (b 2) (lbl 3) (str-rb 31 0 2 0) (add-i 2 2 1) (lbl 2) (cmp-r 2 1) (bcond "lo" 3) (movz 0 0 0) (ret)) nil) (xav-a64-wb1-fn "wb1_ac2m" '((sub-i 1 1 8) (add-i 0 0 8) (b "wb1_ac2l")) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c3-padd-wrap" "wb1_ac3" 64 (list (xav-a64-wb1-fn "wb1_ac3" '((movn 2 7 0) (add-i 3 2 16) (cmp-r 3 1) (bcond "hs" 9) (str-rb 31 0 2 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c4-nn-forge" "wb1_ac4" 64 (list (xav-a64-wb1-fn "wb1_ac4" '((movn 3 999 0) (cmp-r 3 2) (bcond "hs" 9) (cmp-i 3 64) (bcond "ge" 9) (str-rb 31 0 3 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c5-str-rd" "wb1_ac5" 64 (list (xav-a64-wb1-fn "wb1_ac5" '((movz 2 152 0) (str-rd 0 0 2 0) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-c6-cbz-tail" "wb1_ac6m" 64 (list (xav-a64-wb1-fn "wb1_ac6w" '((stur-x 31 0 152) (movz 0 0 0) (ret)) nil) (xav-a64-wb1-fn "wb1_ac6m" '((cbz 1 "wb1_ac6w") (movz 0 0 0) (ret)) nil)))
+    (list "a64-neg-wb1-zinit-0trip" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_az0" 0 80 t ((lbl "wb1_az0") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (sub-i 1 29 64) (movz 2 0 0) (b 2) (lbl 3) (str-rx 31 1 2 0) (add-i 2 2 8) (lbl 2) (movz 2 64 0) (cmp-i 2 64) (bcond "lo" 3) (ldur-x 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_az0"))))) "wb1_az0@14: read of unwritten stack bytes [-80..-72)")
+    (list "a64-neg-wb1-zinit-tbnz" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_aztb" 0 80 t ((lbl "wb1_aztb") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (sub-i 1 29 64) (tbnz 0 0 2) (movz 2 0 0) (b 2) (lbl 3) (str-rx 31 1 2 0) (add-i 2 2 8) (lbl 2) (cmp-i 2 64) (bcond "lo" 3) (ldur-x 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_aztb"))))) "wb1_aztb@14: read of unwritten stack bytes [-80..-72)")
+    (xav-a64-wb1-call-neg "a64-neg-wb1-fp-reload-oob" "wb1_afpr" -1 (list (list "wb1_afpr" 0 48 t '((lbl "wb1_afpr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 0 29 -32) (sub-i 10 29 32) (ldr-x 11 10 0) (movz 12 0 0) (str-x 12 11 4096) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil '(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_afpr")))))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-adr-str-esc" "wb1_aglb" -1 (list (xav-a64-wb1-fn "wb1_aglb" '((adr-str-x 0 16 "xglb_leak") (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-ltp-mix" "wb1_almx" 64 (list (xav-a64-wb1-fn "wb1_almx" '((cbz 3 7) (movz 4 100 0) (cmp-r 4 2) (bcond "hs" 9) (b 8) (lbl 7) (movz 4 0 0) (cmp-r 4 2) (bcond "ge" 9) (lbl 8) (add-i 4 4 1) (cmp-r 4 1) (bcond "ge" 9) (str-rb 31 0 4 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-sllo-uns" "wb1_aslu" 64 (list (xav-a64-wb1-fn "wb1_aslu" '((tbnz 2 63 9) (cmp-i 1 8) (bcond "lo" 9) (sub-i 3 1 8) (cmp-r 2 3) (bcond "ge" 9) (str-rb 31 0 2 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-padd-self" "wb1_apsf" 64 (list (xav-a64-wb1-fn "wb1_apsf" '((tbnz 2 63 9) (add-i 10 2 8) (mov-rr 2 10) (cmp-r 2 1) (bcond "hs" 9) (str-rx 31 0 2 0) (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-v0-ret" "wb1_av0r" -1 (list (xav-a64-wb1-fn "wb1_av0r" '((fmov-dx 0 0) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-v4-ret" "wb1_av4r" -1 (list (xav-a64-wb1-fn "wb1_av4r" '((fmov-dx 4 0) (movz 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-v16-2hop" "wb1_av16m" -1 (list (xav-a64-wb1-fn "wb1_av16h" '((fmov-xd 0 16) (str-x 0 1 0) (movz 0 0 0) (ret)) nil) (xav-a64-wb1-fn "wb1_av16m" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (fmov-dx 16 0) (movz 0 0 0) (bl "wb1_av16h") (movz 0 0 0) (ldp-post 29 30 31 2) (ret)) '((5 (call "wb1_av16h") 1)))))
+    (list "a64-neg-wb1-idx-uninit" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_iu" 0 80 t ((lbl "wb1_iu") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (sub-i 2 29 64) (movz 1 0 0) (ldr-rb 0 2 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_iu"))))) "wb1_iu@6: forbidden indexed load through frame/stack pointer x2")
+    (xav-a64-wb1-call-neg "a64-neg-wb1-selfrec-bl" "wb1_asr" -1 (list (xav-a64-wb1-fn "wb1_asr" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (stur-x 31 0 0) (add-i 0 0 8) (cbz 1 9) (sub-i 1 1 1) (bl "wb1_asr") (lbl 9) (movz 0 0 0) (ldp-post 29 30 31 2) (ret)) '((7 (call "wb1_asr") 1)))))
+    (list "a64-neg-wb1-x19-write" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_ax19w" 0 16 t ((lbl "wb1_ax19w") (str-x 31 19 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_ax19w"))) ("wb1_ax19wc" 0 96 t ((lbl "wb1_ax19wc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 19 29 -8) (sub-i 19 29 80) (movz 0 0 0) (bl "wb1_ax19w") (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (user "wb1_ax19w") 0))) (air-fn "wb1_ax19wc"))))) "wb1_ax19wc@7: frame/stack/TC pointer in callee-saved x19 live across call to wb1_ax19w")
+    (list "a64-neg-wb1-x19-esc" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_ax19e" 0 16 t ((lbl "wb1_ax19e") (mov-rr 0 19) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_ax19e"))) ("wb1_ax19ec" 0 96 t ((lbl "wb1_ax19ec") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 19 29 -8) (sub-i 19 29 80) (movz 0 0 0) (bl "wb1_ax19e") (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (user "wb1_ax19e") 0))) (air-fn "wb1_ax19ec"))))) "wb1_ax19ec@7: frame/stack/TC pointer in callee-saved x19 live across call to wb1_ax19e")
+    (xav-a64-wb1-call-neg "a64-neg-wb1-bl-oob-read" "wb1_afr" -1 (list (xav-a64-wb1-fn "wb1_afr" '((ldur-x 0 0 152) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-bl-uninit-read" "wb1_aur" -1 (list (xav-a64-wb1-fn "wb1_aur" '((ldur-x 0 0 0) (ret)) nil)))
+    (xav-a64-wb1-call-neg "a64-neg-wb1-peq-tag" "wb1_apqt" 32 (list (xav-a64-wb1-fn "wb1_apqr" '((movz 2 0 0) (b 2) (lbl 3) (ldr-rb 3 0 2 0) (add-i 2 2 1) (lbl 2) (cmp-r 2 1) (bcond "lo" 3) (movz 0 0 0) (ret)) nil) (xav-a64-wb1-fn "wb1_apqt" '((sub-i 2 1 1) (cmp-r 2 1) (bcond "ge" 9) (movz 3 46 1) (cmp-r 1 3) (bcond "lt" 9) (add-i 0 0 100) (mov-rr 1 2) (b "wb1_apqr") (lbl 9) (movz 0 0 0) (ret)) nil)))
+    (list "a64-neg-wb1-css-x29-sp" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_cx29s" 0 32 t ((lbl "wb1_cx29s") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (ldr-x 0 31 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_cx29s"))) ("wb1_cx29sc" 0 96 t ((lbl "wb1_cx29sc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 19 29 -8) (sub-i 19 29 80) (movz 0 0 0) (bl "wb1_cx29s") (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (user "wb1_cx29s") 0))) (air-fn "wb1_cx29sc"))))) "wb1_cx29sc@7: frame/stack/TC pointer in callee-saved x19 live across call to wb1_cx29s")
+    (list "a64-neg-wb1-css-sp-x29" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_cspx29" 0 32 t ((lbl "wb1_cspx29") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (str-x 19 31 0) (ldur-x 0 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_cspx29"))) ("wb1_cspx29c" 0 96 t ((lbl "wb1_cspx29c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 19 29 -8) (sub-i 19 29 80) (movz 0 0 0) (bl "wb1_cspx29") (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (user "wb1_cspx29") 0))) (air-fn "wb1_cspx29c"))))) "wb1_cspx29c@7: frame/stack/TC pointer in callee-saved x19 live across call to wb1_cspx29")
+    (xav-a64-wb1-call-neg "a64-neg-wb1-self-tail-esc" "wb1_ste" -1 (list (xav-a64-wb1-fn "wb1_ste" '((cbz 3 9) (str-x 1 2 0) (movz 0 0 0) (ret) (lbl 9) (mov-rr 1 0) (movz 3 1 0) (b "wb1_ste")) nil)))
+    (list "a64-neg-wb1-hdr-str-rx" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_hsr" 0 128 t ((lbl "wb1_hsr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 112) (sub-i 0 29 112) (movz 1 104 0) (str-rx 2 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_hsr"))))) "wb1_hsr@6: forbidden indexed/atomic store through frame/stack/TC base x0")
+    (list "a64-neg-wb1-hdr-fixed-112" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_hf112" 0 16 t ((lbl "wb1_hf112") (stur-x 31 0 104) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_hf112"))) ("wb1_hf112c" 0 128 t ((lbl "wb1_hf112c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 112) (sub-i 0 29 112) (bl "wb1_hf112") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (5 (user "wb1_hf112") 0))) (air-fn "wb1_hf112c"))))) "wb1_hf112c@5: frame/stack/TC pointer passed in x0 to wb1_hf112")
+    (list "a64-neg-wb1-hdr-rel-112" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_hrw" 0 16 t ((lbl "wb1_hrw") (movz 2 0 0) (b 2) (lbl 3) (str-rb 31 0 2 0) (add-i 2 2 1) (lbl 2) (cmp-r 2 1) (bcond "lo" 3) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_hrw"))) ("wb1_hr112" 0 128 t ((lbl "wb1_hr112") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 112) (sub-i 0 29 112) (tbnz 4 63 9) (cmp-i 1 112) (bcond "hi" 9) (movz 2 112 0) (sub-r 3 2 1) (cmp-r 4 3) (bcond "gt" 9) (add-r 0 0 4) (bl "wb1_hrw") (lbl 9) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (13 (user "wb1_hrw") 0))) (air-fn "wb1_hr112"))))) "wb1_hr112@13: frame/stack/TC pointer passed in x0 to wb1_hrw")
+    (list "a64-neg-wb1-wrap-no-lt" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_awnl" 0 80 t ((lbl "wb1_awnl") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (sub-i 1 29 64) (stp-off 31 31 1 0) (stp-off 31 31 1 2) (movz 3 0 0) (lbl 3) (cmp-i 3 32) (bcond "ge" 4) (str-rb 31 1 3 0) (lbl 4) (add-i 3 3 1) (b 3)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_awnl"))))) "wb1_awnl@11: forbidden indexed/atomic store through frame/stack/TC base x1")
+    (list "a64-neg-wb1-wrap-add2" t '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (("wb1_awa2" 0 80 t ((lbl "wb1_awa2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (sub-i 1 29 64) (stp-off 31 31 1 0) (stp-off 31 31 1 2) (movz 3 0 0) (b 5) (lbl 3) (cmp-i 3 32) (bcond "ge" 4) (str-rb 31 1 3 0) (lbl 4) (add-i 3 3 2) (lbl 5) (cmp-r 3 0) (bcond "lt" 3) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_awa2"))))) "wb1_awa2@12: forbidden indexed/atomic store through frame/stack/TC base x1")))
+
 ;; Negatives (R159c) on forged closure constants: `movn` and a `movk` at halfword 3 or on a `movn` word keep an exact
 ;; 48-bit sign-extended constant, so a tag-4 word built without ALU ops is no deliverable caught value.
 (def- xav-a64-neg-r159c-cases-b () -> list
   (let ((fc "catch-return value x0 is a forged closure (an exact tag-4 constant)"))
-    (list
-      (list "a64-neg-r159c-forged-movk-hw3" nil
-        (xav-a64-dump "xfn_r159c15"
-          '((lbl "xfn_r159c15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 4 0) (movk 0 4096 1) (movk 0 0 3) (b "rt_unwind_return")))
-        (cat "xfn_r159c15@6: " fc))
-      (list "a64-neg-r159c-forged-movn" nil
-        (xav-a64-dump "xfn_r159c16" '((lbl "xfn_r159c16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movn 0 3 0) (b "rt_unwind_return")))
-        (cat "xfn_r159c16@4: " fc))
-      (list "a64-neg-r159c-forged-movn-movk" nil
-        (xav-a64-dump "xfn_r159c17"
-          '((lbl "xfn_r159c17") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movn 0 0 0) (movk 0 65532 0) (b "rt_unwind_return")))
-        (cat "xfn_r159c17@5: " fc))
-      ;; a movk keeps the sign of a movn word (-16, no sp drop of 2^48 - 16; origin/main refuses it untracked: mutant guard)
-      (list "a64-neg-r159c-movn-movk-sp-sign" nil
-        (xav-a64-r159c-fn "xfn_r159c19" '((movn 9 0 0) (movk 9 65520 0) (sub-ext 31 31 9)))
-        "xfn_r159c19@6: unaligned or out-of-range sp ext adjustment"))))
+    (append
+      (list
+        (list "a64-neg-r159c-forged-movk-hw3" nil
+          (xav-a64-dump "xfn_r159c15"
+            '((lbl "xfn_r159c15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 4 0) (movk 0 4096 1) (movk 0 0 3) (b "rt_unwind_return")))
+          (cat "xfn_r159c15@6: " fc))
+        (list "a64-neg-r159c-forged-movn" nil
+          (xav-a64-dump "xfn_r159c16" '((lbl "xfn_r159c16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movn 0 3 0) (b "rt_unwind_return")))
+          (cat "xfn_r159c16@4: " fc))
+        (list "a64-neg-r159c-forged-movn-movk" nil
+          (xav-a64-dump "xfn_r159c17"
+            '((lbl "xfn_r159c17") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movn 0 0 0) (movk 0 65532 0) (b "rt_unwind_return")))
+          (cat "xfn_r159c17@5: " fc))
+        ;; a movk keeps the sign of a movn word (-16, no sp drop of 2^48 - 16; origin/main refuses it untracked: mutant guard)
+        (list "a64-neg-r159c-movn-movk-sp-sign" nil
+          (xav-a64-r159c-fn "xfn_r159c19" '((movn 9 0 0) (movk 9 65520 0) (sub-ext 31 31 9)))
+          "xfn_r159c19@6: unaligned or out-of-range sp ext adjustment"))
+      (xav-a64-neg-wb1-cases))))
 
 ;; Positives (R159c): exact non-tag-4 `movn` / halfword-3 constants are deliverable, and a dead x16 save slot that sp
 ;; released and re-exposed is clean again once rewritten whole.
