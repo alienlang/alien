@@ -148,7 +148,9 @@
              (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" dir) ""))
              (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
-             (w2f (rb/w2-leaf-flags "." dir))
+             (w2r (rb/emit-ptx-overlays-into "." dir "w2+w4"))
+             (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+             (w2f (cdr w2r))
              (leaves (append (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o")) w2f))
              (shim-c (sh/path-join dir "qd_ffi_leak_shim.c"))
              (cabi-o (sh/path-join dir "m14_qdecode_ffi_leak_cabi.o"))

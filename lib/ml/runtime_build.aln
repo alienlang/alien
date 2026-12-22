@@ -79,15 +79,17 @@
     (let ((e (if (stringp p) (hash-file-entry k (str p)) nil)))
       (if (stringp e) (cons (str e) acc) acc)))
 
-  ;; Hashes resolved real leaf toolchain binaries (alien, sibling/PATH/verifier-sibling compiler, sibling/PATH verifier).
+  ;; Hashes resolved real leaf toolchain binaries (alien-run, alien, sibling/PATH/verifier-sibling compiler, verifier).
   (def- leaf-tool-entries ((repo-root str)) -> (list str) (!fs-ro !exec)
-    (let* ((al (find-leaf-tool repo-root "alien")) (ral (if (stringp al) (resolve-real-file (str al) 32) nil))
+    (let* ((ar (find-alien-run repo-root)) (rar (if (stringp ar) (resolve-real-file (str ar) 32) nil))
+           (al (find-leaf-tool repo-root "alien")) (ral (if (stringp al) (resolve-real-file (str al) 32) nil))
            (rvf (resolve-leaf-bin ral repo-root (list "alien-ir-verify"))) (cns (list "alien-compiler" "xa_stage2"))
            (rc (if (stringp ral)
                  (or (resolve-leaf-bin ral repo-root cns)
                      (if (stringp rvf) (probe-bin-names (sh/dirname (str rvf)) cns) nil))
                  nil)))
-      (cons-tool-entry "tool:alien" ral (cons-tool-entry "tool:compiler" rc (cons-tool-entry "tool:verifier" rvf nil)))))
+      (cons-tool-entry "tool:alien-run" rar
+        (cons-tool-entry "tool:alien" ral (cons-tool-entry "tool:compiler" rc (cons-tool-entry "tool:verifier" rvf nil))))))
 
   ;; True when environment variable k is set to "1".
   (def- env-opt-out-p ((k str)) -> bool (!fs-ro !exec) (equal (sh/getenv-or k "") "1"))
@@ -95,11 +97,8 @@
   ;; Resolves alien-run for Pure-Alien PTX/leaf builds (ALIEN_RUN, repo build/alien-run, ./build/alien-run, strict $PATH).
   (def- find-alien-run ((repo-root str)) -> (? str) (!fs-ro !exec)
     (let ((env-ar (sh/getenv-or "ALIEN_RUN" "")) (local-ar (sh/path-join repo-root "build/alien-run")))
-      (cond
-        ((user-exec-p env-ar) env-ar)
-        ((user-exec-p local-ar) local-ar)
-        ((user-exec-p "./build/alien-run") "./build/alien-run")
-        (t (which-in-path "alien-run")))))
+      (cond ((user-exec-p env-ar) env-ar) ((user-exec-p local-ar) local-ar)
+            ((user-exec-p "./build/alien-run") "./build/alien-run") (t (which-in-path "alien-run")))))
 
   ;; Returns t iff a /proc/cpuinfo flag names an ISA extension that -march=native code may use.
   (def- isa-flag-p ((f str)) -> bool
@@ -230,14 +229,10 @@
                   (cons 'ok out-path)
                   (try-compile-daemon (cdr ccs) src-path out-path asan-p ptx-flags (at res-fb 2))))))))))
 
-  ;; Resolves ALIEN_ML_SAN_CC like a command name: a value containing '/' must name an executable file, and a bare
-  ;; name is looked up with sh/which (never in the CWD, where sys-exec could not run it); nil when unset or unusable.
+  ;; Resolves ALIEN_ML_SAN_CC like a command name (effective X_OK); nil when unset or unusable.
   (def- env-san-cc () -> (? str) (!fs-ro !exec)
     (let ((env (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
-      (cond
-        ((fx= (len env) 0) nil)
-        ((s/contains env "/") (if (and (sh/file-p env) (sh/exec-p env)) env nil))
-        (t (sh/which env)))))
+      (cond ((fx= (len env) 0) nil) ((s/contains env "/") (if (user-exec-p env) env nil)) (t (sh/which env)))))
 
   ;; Collects the distinct C11 compilers for a plain build (gcc, cc, clang, then the resolved ALIEN_ML_SAN_CC), keeping
   ;; the first of each realpath so an alias (cc -> gcc) never repeats a failing multi-second compile.
@@ -304,8 +299,7 @@
 
   ;; Resolves an existing directory to its physical POSIX `pwd -P` path (immune to CDPATH, rejects empty input).
   (def- resolve-physical-dir ((dir str)) -> (? str) !exec
-    (if (fx= (len dir) 0)
-      nil
+    (if (fx= (len dir) 0) nil
       (let* ((op (if (fx= (byte dir 0) 47) dir (cat "./" dir)))
              (r (sh/exec-cmd (list "/bin/sh" "-c" "unset -f cd pwd 2>/dev/null; CDPATH= cd -P -- \"$1\" >/dev/null && pwd -P" "--" op) ""))
              (raw (at r 1)) (rn (len raw))
@@ -367,10 +361,12 @@
     (if (null ls) (reverse acc)
       (split-nonempty-lines (cdr ls) (if (fx> (len (car ls)) 0) (cons (car ls) acc) acc))))
 
-  ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir.
+  ;; Emits Pure-Alien PTX overlays and/or freestanding W2/W4 leaf objects into an existing non-symlink directory out-dir.
   (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((emit-script (sh/path-join repo-root "ext/ml/kernels/emit_ml_ptx.aln"))
-           (leaf-only-p (not (null (member only (list "w2" "w2only" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a" "w3" "w3a" "w3b" "w3c" "w3d" "w4" "w4d" "w4e" "w4-leaves")))))
+           (w2-only (not (null (member only (list "w2" "w2only" "w2+w4" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a" "w3" "w3a" "w3b" "w3c" "w3d" "w4" "w4d" "w4e" "w4-leaves")))))
+           (w4-only (not (null (member only (list "w4a" "w4b" "w4b-leaves" "w4c" "w4c-leaves" "w4-batch1")))))
+           (leaf-only-p (or w2-only w4-only))
            (ar (find-alien-run repo-root)))
       (cond
         ((and (not leaf-only-p) (not (sh/file-p emit-script)))
@@ -382,12 +378,12 @@
              (cons 'err (cat "emit-ptx-overlays: out-dir missing, symlinked, or invalid: " out-dir))
              (let* ((rlib (sh/path-join repo-root "lib"))
                     (lib-dir (if (sh/dir-p rlib) rlib "lib"))
-                    (mode (if leaf-only-p only "w2"))
-                    (w2 (run-leaf-builder repo-root (str ar) lib-dir ptx-dir
-                          (list "--batch-w2" mode "--repo-root" repo-root "--out-dir" ptx-dir) "W2 leaves")))
-               (if (not (eq (car w2) 'ok)) w2
-                 (let ((w2-flags (split-nonempty-lines (s/split-lines (str (cdr w2))) nil)))
-                   (if leaf-only-p (cons 'ok w2-flags)
+                    (mode (cond (leaf-only-p only) ((or (equal only "vulkan-spirv") (equal only "metal-msl") (equal only "shaders")) "w2") (t "w2+w4")))
+                    (bargs (list (if w4-only "--batch" "--batch-w2") mode "--repo-root" repo-root "--out-dir" ptx-dir))
+                    (lf (run-leaf-builder repo-root (str ar) lib-dir ptx-dir bargs "ML leaves")))
+               (if (not (eq (car lf) 'ok)) lf
+                 (let ((lflags (split-nonempty-lines (s/split-lines (str (cdr lf))) nil)))
+                   (if leaf-only-p (cons 'ok lflags)
                      (let* ((argv (if (or (fx= (len only) 0) (equal only "all"))
                                     (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)
                                     (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir "--only" only)))
@@ -404,8 +400,8 @@
                                        (list "--src" (sh/path-join repo-root "ext/ml/kernels/vulkan_spirv_leaves.aln")
                                              "--quoted-def" "xa-vulkan-spirv-leaves-src" "--out" spv-o)
                                        "vulkan_spirv_leaves.o")))
-                            (if (eq (car lo) 'ok) (cons 'ok (overlay-flags only ptx-dir spv-o w2-flags)) lo)))
-                         (t (cons 'ok (overlay-flags only ptx-dir nil w2-flags)))))))))))))))
+                            (if (eq (car lo) 'ok) (cons 'ok (overlay-flags only ptx-dir spv-o lflags)) lo)))
+                         (t (cons 'ok (overlay-flags only ptx-dir nil lflags)))))))))))))))
 
   ;; Builds all Wave 2 + Wave 5A freestanding Typed Alien-S leaf objects into out-dir and returns their compile/link flags.
   (def w2-leaf-flags ((repo-root str) (out-dir str)) -> (list str) (!fs !fs-ro !exec)
