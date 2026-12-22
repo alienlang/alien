@@ -5780,9 +5780,14 @@
     (search-core-check repo-dir alien tmp-dir "hnsw_build")
     (search-core-check repo-dir alien tmp-dir "hnsw")
     (search-core-check repo-dir alien tmp-dir "search")
+    (search-core-check repo-dir alien tmp-dir "posting_set")
+    (search-core-check repo-dir alien tmp-dir "posting_query")
     (run-modes repo-dir alien "search --strict-types --caps none" "tests/search_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "search" "tests/search_test.aln")
+    (run-modes repo-dir alien "posting_set + posting_query + ScoreAccum (--strict-types --caps io,fs-ro)"
+      "tests/posting_set_test.aln" (list "--strict-types" "--caps" "io,fs-ro") "PASS posting_set_test" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "posting_set" "tests/posting_set_test.aln" "io,fs-ro")
     (run-modes-call repo-dir alien "search 10k x 128d HNSW Recall@10 >= 0.97 (Cosine/IP/L2)"
       "tests/search_test.aln" (list "--strict-types" "--caps" "none") "recall-gate-10k" nil "RECALL_10K_OK" (list 'o2))
     (run-modes repo-dir alien "search_hostile crafted + truncation + mutation fuzz (--caps io,try)"
