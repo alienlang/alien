@@ -1,0 +1,824 @@
+;;; lib/surface/print_helpers.aln -- Pure identifier, literal, comment, type, effect, pattern, and datum printers
+;;; Part of the Alien surface syntax (.al) pure bidirectional transpiler library (--caps none).
+
+(module surface.print_helpers
+  (export
+    is-plain-ident-p encode-backtick print-ident print-ident-no-qual print-mod-path print-kw
+    print-sexp-escape clamp-indent inc-indent print-spaces print-comments print-trail-comment print-trail-comments
+    is-valid-al-float-p is-quote-node-p quote-node-inner
+    sym-folded-eq-p join-strs
+    rope-cat2 rope-cat3 rope-cat4 rope-join rope-to-str rope-short-single-line-p
+    print-effects print-len-expr print-type-with print-type
+    print-pattern print-datum print-case-key)
+
+  (import surface.sexpr :as sx)
+  (import surface.lex :as lx)
+
+  ;; ---- Small list & string utilities ----
+
+  ;; Maps a 4-bit nibble 0..15 to its lowercase ASCII hex byte code.
+  (def- hex-digit ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Clamps an indentation width into [0, 40] to bound output growth on deeply nested forms.
+  (def clamp-indent ((n i64)) -> i64
+    (cond
+      ((fx> n 40) 40)
+      ((fx< n 0) 0)
+      (t n)))
+
+  ;; Advances an indentation width by 2 spaces, clamped to [0, 40].
+  (def inc-indent ((indent i64)) -> i64
+    (clamp-indent (fx+ (clamp-indent indent) 2)))
+
+  ;; Returns a string of k ASCII spaces (clamped to [0, 40]) with fast paths for common small indents.
+  (def print-spaces ((k i64)) -> str
+    (let ((c (clamp-indent k)))
+      (case c
+        (0 "")
+        (2 "  ")
+        (4 "    ")
+        (6 "      ")
+        (8 "        ")
+        (else (sub "                                        " 0 c)))))
+
+  ;; Joins a list of strings with separator sep in O(output) via !strbuf.
+  (def- join-loop ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb sep))))
+        (join-loop (cdr xs) sep nil (strbuf-push-str! sb1 (car xs))))))
+
+  ;; Joins a list of strings with separator sep.
+  (def join-strs ((xs (list str)) (sep str)) -> str
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (car xs))
+      (t (join-loop xs sep t (strbuf-new 64)))))
+
+  ;; ---- O(output) chunked rope helpers ----
+
+  ;; Concatenates two rope fragments (str | nil | pair) in O(1) without copying.
+  (def rope-cat2 ((a any) (b any)) -> any
+    (cond
+      ((null a) b)
+      ((null b) a)
+      (t (cons a b))))
+
+  ;; Concatenates three rope fragments in O(1) without copying.
+  (def rope-cat3 ((a any) (b any) (c any)) -> any
+    (rope-cat2 a (rope-cat2 b c)))
+
+  ;; Concatenates four rope fragments in O(1) without copying.
+  (def rope-cat4 ((a any) (b any) (c any) (d any)) -> any
+    (rope-cat2 (rope-cat2 a b) (rope-cat2 c d)))
+
+  ;; Tail-recursively joins a reversed list of ropes with separator sep into a right-nested rope.
+  (def- rope-join-rev ((rxs list) (sep str) (acc any)) -> any
+    (if (null rxs)
+      acc
+      (let ((hd (car rxs))
+            (tl (cdr rxs)))
+        (rope-join-rev tl sep (if (null acc) hd (cons hd (cons sep acc)))))))
+
+  ;; Joins a list of ropes with separator sep in O(len xs) without string copying.
+  (def rope-join ((xs list) (sep str)) -> any
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (car xs))
+      (t (rope-join-rev (reverse xs) sep nil))))
+
+  ;; Iteratively flattens a rope worklist into sb in exact O(output) time.
+  (def- rope-push-loop ((stk list) (sb !strbuf)) -> !strbuf
+    (if (null stk)
+      sb
+      (let ((cur (car stk))
+            (rem (cdr stk)))
+        (cond
+          ((null cur) (rope-push-loop rem sb))
+          ((stringp cur) (rope-push-loop rem (strbuf-push-str! sb cur)))
+          ((pairp cur) (rope-push-loop (cons (car cur) (cons (cdr cur) rem)) sb))
+          (t (rope-push-loop rem sb))))))
+
+  ;; Flattens a rope (str | nil | pair of ropes) into a single str in exact O(output) time.
+  (def rope-to-str ((r any)) -> str
+    (cond
+      ((null r) "")
+      ((stringp r) r)
+      (t (strbuf-to-str (rope-push-loop (list r) (strbuf-new 128))))))
+
+  ;; Bounded O(limit) check verifying rope has no LF byte and total length < limit.
+  (def- rope-short-loop ((stk list) (acc i64) (limit i64)) -> bool
+    (if (null stk)
+      t
+      (let ((cur (car stk))
+            (rem (cdr stk)))
+        (cond
+          ((null cur) (rope-short-loop rem acc limit))
+          ((stringp cur)
+           (let ((nacc (fx+ acc (len cur))))
+             (if (or (fx>= nacc limit) (fx>= (string-find cur "\n" 0) 0))
+               nil
+               (rope-short-loop rem nacc limit))))
+          ((pairp cur) (rope-short-loop (cons (car cur) (cons (cdr cur) rem)) acc limit))
+          (t (rope-short-loop rem acc limit))))))
+
+  ;; Returns t iff rope r is a single line shorter than limit bytes (O(limit) worst case).
+  (def rope-short-single-line-p ((r any) (limit i64)) -> bool
+    (rope-short-loop (list r) 0 limit))
+
+  ;; Returns t iff node is a 'sym SNode whose ASCII-folded value equals target.
+  (def sym-folded-eq-p ((node any) (target str)) -> bool
+    (and (eq (sx/snode-tag node) 'sym)
+         (equal (sx/sym-ascii-fold (sx/snode-val node)) target)))
+
+  ;; Returns t iff node is a quote form (either 'quote tag or 2-element (quote x) list).
+  (def is-quote-node-p ((node any)) -> bool
+    (let ((tag (sx/snode-tag node)))
+      (cond
+        ((eq tag 'quote) t)
+        ((eq tag 'list)
+         (let ((vs (sx/snode-val node)))
+           (and (pairp vs) (pairp (cdr vs)) (null (cdr (cdr vs)))
+                (sym-folded-eq-p (car vs) "quote"))))
+        (t nil))))
+
+  ;; Extracts the quoted inner SNode from a quote form.
+  (def quote-node-inner ((node any)) -> any
+    (if (eq (sx/snode-tag node) 'quote)
+      (sx/snode-val node)
+      (car (cdr (sx/snode-val node)))))
+
+  ;; ---- Identifier, keyword & raw-escape printers ----
+
+  ;; Tests whether cc is an ASCII identifier start byte [A-Za-z_].
+  (def- ident-start-p ((cc i64)) -> bool
+    (or (and (fx>= cc 65) (fx<= cc 90))
+        (and (fx>= cc 97) (fx<= cc 122))
+        (fx= cc 95)))
+
+  ;; Tests whether cc is an ASCII identifier continuation byte [A-Za-z0-9_].
+  (def- ident-cont-p ((cc i64)) -> bool
+    (or (ident-start-p cc) (and (fx>= cc 48) (fx<= cc 57))))
+
+  ;; Checks that s[i..n) consists solely of identifier continuation bytes.
+  (def- ident-rest-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((ident-cont-p (char-code-at s i)) (ident-rest-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t iff s is a plain non-keyword .al identifier matching [A-Za-z_][A-Za-z0-9_]*.
+  (def is-plain-ident-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (ident-start-p (char-code-at s 0))
+           (ident-rest-p s 1 n)
+           (not (lx/is-keyword-p s)))))
+
+  ;; Pushes escaped backtick raw-identifier bytes of s[i..n) into sb and closes with '`'.
+  (def- backtick-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 96))
+      (let ((cc (char-code-at s i)))
+        (cond
+          ((fx= cc 96) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\`")))
+          ((fx= cc 92) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= cc 10) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= cc 13) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= cc 9) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((or (fx< cc 32) (fx= cc 127))
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\x"))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-digit (fxshr cc 4))))
+                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-digit (fxand cc 15)))))
+             (backtick-loop s (fx+ i 1) n sb3)))
+          (t (backtick-loop s (fx+ i 1) n (strbuf-push-byte! sb cc)))))))
+
+  ;; Encodes an arbitrary symbol string as a backtick raw identifier `...`.
+  (def encode-backtick ((s str)) -> str
+    (backtick-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 96)))
+
+  ;; Prints an identifier as bare plain ident or backtick raw ident (never alias::member).
+  (def print-ident-no-qual ((name str)) -> str
+    (if (is-plain-ident-p name) name (encode-backtick name)))
+
+  ;; Checks whether s[i..n) is one or more non-empty '.'-separated plain .al identifiers.
+  (def- dotted-plain-mod-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((dot (string-find s "." i)))
+        (if (fx< dot 0)
+          (is-plain-ident-p (sub s i n))
+          (and (fx> dot i)
+               (is-plain-ident-p (sub s i dot))
+               (dotted-plain-mod-loop s (fx+ dot 1) n))))))
+
+  ;; Returns t iff s is one or more non-empty '.'-separated plain .al identifiers (no leading/trailing/double dots).
+  (def- is-dotted-plain-mod-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (dotted-plain-mod-loop s 0 n))))
+
+  ;; Prints a module path as bare dotted plain identifiers (foo.bar) when valid, otherwise print-ident-no-qual.
+  (def print-mod-path ((name str)) -> str
+    (if (is-dotted-plain-mod-p name) name (print-ident-no-qual name)))
+
+  ;; Prints an identifier as bare plain ident, a::b (single '/' with plain halves), or `raw`.
+  (def print-ident ((name str)) -> str
+    (if (is-plain-ident-p name)
+      name
+      (let* ((n (len name))
+             (sl (string-find name "/" 0)))
+        (if (and (fx> sl 0)
+                 (fx< (fx+ sl 1) n)
+                 (fx< (string-find name "/" (fx+ sl 1)) 0))
+          (let ((a (sub name 0 sl))
+                (b (sub name (fx+ sl 1) n)))
+            (if (and (is-plain-ident-p a) (is-plain-ident-p b))
+              (cat a "::" b)
+              (encode-backtick name)))
+          (encode-backtick name)))))
+
+  ;; Prints a keyword symbol (with or without leading ':') as :foo or :`raw`, or nil for bare ":".
+  (def print-kw ((sym-text str)) -> (? str)
+    (let* ((n (len sym-text))
+           (kname (if (and (fx> n 0) (fx= (char-code-at sym-text 0) 58))
+                    (sub sym-text 1 n)
+                    sym-text)))
+      (cond
+        ((fx= (len kname) 0) nil)
+        ((is-plain-ident-p kname) (cat ":" kname))
+        (t (cat ":" (encode-backtick kname))))))
+
+  ;; Wraps raw .aln text in a byte-safe sexp("...") transport escape.
+  (def print-sexp-escape ((raw str)) -> str
+    (cat "sexp(" (sx/encode-str raw) ")"))
+
+  ;; ---- Comment & trivia printers ----
+
+  ;; Maps a surface.sexpr comment kind to its bijective .al prefix.
+  (def- al-comment-prefix ((kind sym) (is-def-lead bool)) -> str
+    (cond
+      ((eq kind 'c4) "//!;")
+      ((eq kind 'c3) "//!")
+      ((eq kind 'c2) (if is-def-lead "///" "//;"))
+      (t "//")))
+
+  ;; Appends formatted leading comments into sb.
+  (def- comments-loop ((cs list) (ind str) (is-def-lead bool) (sb !strbuf)) -> str
+    (if (null cs)
+      (strbuf-to-str sb)
+      (let* ((c (car cs))
+             (kind (at c 2))
+             (txt (at c 3)))
+        (if (eq kind 'blank)
+          (comments-loop (cdr cs) ind is-def-lead (strbuf-push-byte! sb 10))
+          (let* (((sb1 !strbuf) (strbuf-push-str! sb ind))
+                 ((sb2 !strbuf) (strbuf-push-str! sb1 (al-comment-prefix kind is-def-lead)))
+                 ((sb3 !strbuf) (strbuf-push-str! sb2 txt))
+                 ((sb4 !strbuf) (strbuf-push-byte! sb3 10)))
+            (comments-loop (cdr cs) ind is-def-lead sb4))))))
+
+  ;; Prints a list of leading comment records at the given indent with bijective prefix mapping.
+  (def print-comments ((cs list) (indent i64) (is-def-lead bool)) -> str
+    (if (null cs)
+      ""
+      (comments-loop cs (print-spaces indent) is-def-lead (strbuf-new 64))))
+
+  ;; Prints optional trailing same-line comments (only the first non-blank comment, inline).
+  (def print-trail-comment ((cs list)) -> str
+    (if (null cs)
+      ""
+      (let* ((c (car cs))
+             (kind (at c 2))
+             (txt (at c 3)))
+        (if (eq kind 'blank)
+          ""
+          (cat " " (al-comment-prefix kind nil) txt)))))
+
+  ;; Prints trailing same-line comment plus any extra pre-close comments at indent (without trailing LF).
+  (def print-trail-comments ((cs list) (indent i64)) -> str
+    (if (null cs)
+      ""
+      (let* ((c (car cs))
+             (kind (at c 2))
+             (txt (at c 3))
+             (rest (cdr cs))
+             (first-str (if (eq kind 'blank) "" (cat " " (al-comment-prefix kind nil) txt))))
+        (if (null rest)
+          first-str
+          (let* ((rc (print-comments rest indent nil))
+                 (rn (len rc)))
+            (cond
+              ((and (fx> rn 0) (fx= (char-code-at rc (fx- rn 1)) 10))
+               (let ((trimmed (sub rc 0 (fx- rn 1))))
+                 (if (fx= (len trimmed) 0) first-str (cat first-str "\n" trimmed))))
+              ((fx= (len rc) 0) first-str)
+              (t (cat first-str "\n" rc))))))))
+
+  ;; ---- Numeric float lexeme validation ----
+
+  ;; Scans contiguous ASCII decimal digits starting at i and returns the first non-digit index.
+  (def- scan-digs ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((cc (char-code-at s i)))
+        (if (and (fx>= cc 48) (fx<= cc 57)) (scan-digs s (fx+ i 1) n) i))))
+
+  ;; Returns t iff raw is a valid .al float literal (optional '-', digits, '.' or 'e'/'E'; rejects '+1.25' and '.5').
+  (def is-valid-al-float-p ((raw str)) -> bool
+    (let ((n (len raw)))
+      (if (fx= n 0)
+        nil
+        (let* ((i0 (if (fx= (char-code-at raw 0) 45) 1 0))
+               (i1 (scan-digs raw i0 n)))
+          (if (fx= i1 i0)
+            nil
+            (let* ((has-dot (and (fx< i1 n) (fx= (char-code-at raw i1) 46)))
+                   (i2 (if has-dot (scan-digs raw (fx+ i1 1) n) i1)))
+              (if (and has-dot (fx= i2 (fx+ i1 1)))
+                nil
+                (let* ((has-exp (and (fx< i2 n)
+                                     (let ((ec (char-code-at raw i2)))
+                                       (or (fx= ec 101) (fx= ec 69)))))
+                       (i3 (if has-exp
+                             (let ((j (fx+ i2 1)))
+                               (if (and (fx< j n)
+                                        (let ((sc (char-code-at raw j)))
+                                          (or (fx= sc 43) (fx= sc 45))))
+                                 (fx+ j 1)
+                                 j))
+                             i2))
+                       (i4 (if has-exp (scan-digs raw i3 n) i2)))
+                  (and (or has-dot has-exp)
+                       (or (not has-exp) (fx> i4 i3))
+                       (fx= i4 n))))))))))
+
+  ;; ---- Effect printer ----
+
+  ;; Checks that s[i..n) contains only valid adjacent effect tail chars [A-Za-z0-9_-].
+  (def- eff-chars-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((cc (char-code-at s i)))
+        (if (or (ident-cont-p cc) (fx= cc 45))
+          (eff-chars-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Returns t iff s is a valid single effect token like !io, !fs-ro, !pure, or !e.
+  (def- is-effect-str-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 2)
+           (fx= (char-code-at s 0) 33)
+           (ident-start-p (char-code-at s 1))
+           (eff-chars-p s 2 n))))
+
+  ;; Prints a list of effect atoms inside (!e1 !e2 ...), returning nil if any item is non-canonical.
+  (def- print-eff-list ((xs list) (acc (list str))) -> (? str)
+    (if (null xs)
+      (cat "(" (join-strs (reverse acc) " ") ")")
+      (let ((nd (car xs)))
+        (if (and (eq (sx/snode-tag nd) 'sym) (is-effect-str-p (sx/snode-val nd)))
+          (print-eff-list (cdr xs) (cons (sx/snode-val nd) acc))
+          nil))))
+
+  ;; Prints an effect SNode (!io, (!io !fs), (!fs), !pure, or ()), returning nil if non-canonical.
+  (def print-effects ((node any)) -> (? str)
+    (let ((tag (sx/snode-tag node))
+          (val (sx/snode-val node)))
+      (cond
+        ((eq tag 'sym)
+         (if (is-effect-str-p val) val nil))
+        ((eq tag 'nil)
+         (if (equal (sx/snode-raw node) "()") "()" nil))
+        ((eq tag 'list)
+         (if (null val) "()" (print-eff-list val nil)))
+        (t nil))))
+
+  ;; ---- Length expression & Type printers ----
+
+  ;; Returns t iff folded name is one of Alien's packed typed-vector names.
+  (def- packed-vec-p ((nm str)) -> bool
+    (or (equal nm "i64-vec") (equal nm "f64-vec")
+        (equal nm "i32-vec") (equal nm "f32-vec") (equal nm "u8-vec")))
+
+  ;; Returns t iff folded name is a valid bare unique (!) type name in Alien.
+  (def- valid-unique-bare-p ((nm str)) -> bool
+    (or (equal nm "vec") (equal nm "map") (equal nm "strbuf") (packed-vec-p nm)))
+
+  ;; Prints a vector length expression (int, ident, or binary +,-,*,/), returning nil if non-canonical.
+  (def print-len-expr ((node any)) -> (? str)
+    (let ((tag (sx/snode-tag node))
+          (val (sx/snode-val node)))
+      (cond
+        ((eq tag 'int) val)
+        ((eq tag 'sym) (print-ident-no-qual val))
+        ((eq tag 'list)
+         (if (and (pairp val) (pairp (cdr val)) (pairp (cdr (cdr val))) (null (cdr (cdr (cdr val))))
+                  (eq (sx/snode-tag (car val)) 'sym))
+           (let ((op (sx/snode-val (car val))))
+             (if (or (equal op "+") (equal op "-") (equal op "*") (equal op "/"))
+               (let ((l (print-len-expr (car (cdr val))))
+                     (r (print-len-expr (car (cdr (cdr val))))))
+                 (if (and l r) (cat "(" l " " op " " r ")") nil))
+               nil))
+           nil))
+        (t nil))))
+
+  ;; Returns t iff node is a list headed by a comparison/boolean op typical of refinement predicates.
+  (def- pred-list-p ((node any)) -> bool
+    (if (not (eq (sx/snode-tag node) 'list))
+      nil
+      (let ((vs (sx/snode-val node)))
+        (if (and (pairp vs) (eq (sx/snode-tag (car vs)) 'sym))
+          (let ((h (sx/sym-ascii-fold (sx/snode-val (car vs)))))
+            (or (equal h ">") (equal h ">=") (equal h "<") (equal h "<=")
+                (equal h "=") (equal h "equal") (equal h "and") (equal h "or") (equal h "not")
+                (equal h "fx>") (equal h "fx>=") (equal h "fx<") (equal h "fx<=") (equal h "fx=")))
+          nil))))
+
+  ;; Prints a list of types joined by sep (returns "" for empty list, nil on failure).
+  (def- print-type-list ((xs list) (no-union bool) (expr-fn any) (sep str) (acc (list str))) -> (? str)
+    (if (null xs)
+      (join-strs (reverse acc) sep)
+      (let ((s (print-type-with (car xs) no-union nil expr-fn)))
+        (if (null s)
+          nil
+          (print-type-list (cdr xs) no-union expr-fn sep (cons s acc))))))
+
+  ;; Prints generic type arguments (allowing !effect atoms), returning nil on failure.
+  (def- print-ty-args ((xs list) (expr-fn any) (acc (list str))) -> (? (list str))
+    (if (null xs)
+      (reverse acc)
+      (let* ((nd (car xs))
+             (s (if (and (eq (sx/snode-tag nd) 'sym) (is-effect-str-p (sx/snode-val nd)))
+                  (sx/snode-val nd)
+                  (print-type-with nd nil nil expr-fn))))
+        (if (null s)
+          nil
+          (print-ty-args (cdr xs) expr-fn (cons s acc))))))
+
+  ;; Prints record type fields ((:k T), (:k :opt T), and optional final &open), returning "" for empty or nil on error.
+  (def- print-rec-type-fields ((xs list) (expr-fn any) (acc (list str))) -> (? str)
+    (if (null xs)
+      (join-strs (reverse acc) ", ")
+      (let ((f (car xs))
+            (rest (cdr xs)))
+        (cond
+          ((sym-folded-eq-p f "&open")
+           (if (null rest) (join-strs (reverse (cons ".." acc)) ", ") nil))
+          ((eq (sx/snode-tag f) 'list)
+           (let ((fvs (sx/snode-val f)))
+             (if (and (pairp fvs) (eq (sx/snode-tag (car fvs)) 'sym)
+                      (fx> (len (sx/snode-val (car fvs))) 1)
+                      (fx= (char-code-at (sx/snode-val (car fvs)) 0) 58))
+               (let ((kstr (print-kw (sx/snode-val (car fvs))))
+                     (r1 (cdr fvs)))
+                 (cond
+                   ((null kstr) nil)
+                   ((and (pairp r1) (null (cdr r1)))
+                    (let ((ts (print-type-with (car r1) nil nil expr-fn)))
+                      (if ts (print-rec-type-fields rest expr-fn (cons (cat kstr ": " ts) acc)) nil)))
+                   ((and (pairp r1) (sym-folded-eq-p (car r1) ":opt")
+                         (pairp (cdr r1)) (null (cdr (cdr r1))))
+                    (let ((ts (print-type-with (car (cdr r1)) nil nil expr-fn)))
+                      (if ts (print-rec-type-fields rest expr-fn (cons (cat kstr "?: " ts) acc)) nil)))
+                   (t nil)))
+               nil)))
+          (t nil)))))
+
+  ;; Prints a callable type (fn (A1 ...) Ret [Eff]).
+  (def- print-callable-type ((args list) (expr-fn any)) -> (? str)
+    (if (not (and (pairp args) (pairp (cdr args))))
+      nil
+      (let* ((ps-node (car args))
+             (ret-node (car (cdr args)))
+             (rem (cdr (cdr args)))
+             (pnodes (cond
+                       ((eq (sx/snode-tag ps-node) 'list) (sx/snode-val ps-node))
+                       ((and (eq (sx/snode-tag ps-node) 'nil) (equal (sx/snode-raw ps-node) "()")) nil)
+                       (t 'bad))))
+        (if (eq pnodes 'bad)
+          nil
+          (let ((pstr (print-type-list pnodes nil expr-fn ", " nil))
+                (rstr (print-type-with ret-node t nil expr-fn)))
+            (if (and pstr rstr)
+              (cond
+                ((null rem)
+                 (cat "fn(" pstr ") -> " rstr))
+                ((null (cdr rem))
+                 (let ((estr (print-effects (car rem))))
+                   (if estr (cat "fn(" pstr ") " estr " -> " rstr) nil)))
+                (t nil))
+              nil))))))
+
+  ;; Prints a list-shaped type SNode headed by a symbol or refinement base type.
+  (def- print-list-type ((vs list) (no-union bool) (allow-ret-refine bool) (expr-fn any)) -> (? str)
+    (if (null vs)
+      nil
+      (let* ((hd (car vs))
+             (args (cdr vs))
+             (nargs (len args)))
+        (if (not (eq (sx/snode-tag hd) 'sym))
+          ;; Possible refinement on a compound base type
+          (cond
+            ((and (fx= nargs 2) expr-fn (eq (sx/snode-tag (car args)) 'sym) (pred-list-p (car (cdr args))))
+             (let ((bs (print-type-with hd nil nil expr-fn))
+                   (ps (funcall expr-fn (car (cdr args)))))
+               (if (and bs ps) (cat "(" bs " as " (print-ident-no-qual (sx/snode-val (car args))) " where " ps ")") nil)))
+            ((and allow-ret-refine (fx= nargs 1) expr-fn (pred-list-p (car args)))
+             (let ((bs (print-type-with hd nil nil expr-fn))
+                   (ps (funcall expr-fn (car args))))
+               (if (and bs ps) (cat "(" bs " where " ps ")") nil)))
+            (t nil))
+          (let* ((orig (sx/snode-val hd))
+                 (h (sx/sym-ascii-fold orig)))
+            (cond
+              ((equal h "?")
+               (if (fx= nargs 1)
+                 (let ((s (print-type-with (car args) t nil expr-fn)))
+                   (if s (cat "?" s) nil))
+                 nil))
+              ((equal h "or")
+               (if (fx>= nargs 2)
+                 (let ((u (print-type-list args t expr-fn " | " nil)))
+                   (if u
+                     (if no-union (cat "(" u ")") u)
+                     nil))
+                 nil))
+              ((equal h "tuple")
+               (if (fx>= nargs 2)
+                 (let ((ss (print-type-list args nil expr-fn ", " nil)))
+                   (if ss (cat "(" ss ")") nil))
+                 nil))
+              ((equal h "values")
+               (let ((ss (print-type-list args nil expr-fn ", " nil)))
+                 (if ss (cat "values(" ss ")") nil)))
+              ((or (equal h "record") (equal h "!record") (equal h "&record"))
+               (let ((fs (print-rec-type-fields args expr-fn nil)))
+                 (if fs
+                   (if (fx= (len fs) 0) (cat h " {}") (cat h " { " fs " }"))
+                   nil)))
+              ((equal h "fn")
+               (print-callable-type args expr-fn))
+              ((equal h "dyn")
+               (if (fx= nargs 1)
+                 (let* ((inner (car args))
+                        (itag (sx/snode-tag inner)))
+                   (if (or (eq itag 'sym)
+                           (and (eq itag 'list) (pairp (sx/snode-val inner))
+                                (eq (sx/snode-tag (car (sx/snode-val inner))) 'sym)
+                                (let ((ih (sx/sym-ascii-fold (sx/snode-val (car (sx/snode-val inner))))))
+                                  (and (not (equal ih "?")) (not (equal ih "or"))
+                                       (not (equal ih "fn")) (not (equal ih "dyn"))))))
+                     (let ((s (print-type-with inner t nil expr-fn)))
+                       (if s (cat "dyn " s) nil))
+                     nil))
+                 nil))
+              ((and (fx= nargs 1) (or (packed-vec-p h)
+                                      (and (fx> (len h) 1)
+                                           (or (fx= (char-code-at h 0) 33) (fx= (char-code-at h 0) 38))
+                                           (packed-vec-p (sub h 1 (len h))))))
+               (let ((ls (print-len-expr (car args))))
+                 (if ls
+                   (let ((pfx (if (or (fx= (char-code-at orig 0) 33) (fx= (char-code-at orig 0) 38))
+                                (cat (sub orig 0 1) (print-ident-no-qual (sub orig 1 (len orig))))
+                                (print-ident-no-qual orig))))
+                     (cat pfx "<" ls ">"))
+                   nil)))
+              ((or (equal h "!vec") (equal h "&vec") (equal h "vec"))
+               (cond
+                 ((fx= nargs 1)
+                  (let ((ts (print-type-with (car args) nil nil expr-fn)))
+                    (if ts (cat h "<" ts ">") nil)))
+                 ((fx= nargs 2)
+                  (let ((ts (print-type-with (car args) nil nil expr-fn))
+                        (ls (print-len-expr (car (cdr args)))))
+                    (if (and ts ls) (cat h "<" ts "; " ls ">") nil)))
+                 (t nil)))
+              ((or (equal h "!map") (equal h "&map"))
+               (if (fx= nargs 2)
+                 (let ((ks (print-type-with (car args) nil nil expr-fn))
+                       (vs2 (print-type-with (car (cdr args)) nil nil expr-fn)))
+                   (if (and ks vs2) (cat h "<" ks ", " vs2 ">") nil))
+                 nil))
+              ((and (fx= nargs 2) expr-fn (eq (sx/snode-tag (car args)) 'sym) (pred-list-p (car (cdr args))))
+               (let ((bs (print-type-with hd nil nil expr-fn))
+                     (ps (funcall expr-fn (car (cdr args)))))
+                 (if (and bs ps) (cat "(" bs " as " (print-ident-no-qual (sx/snode-val (car args))) " where " ps ")") nil)))
+              ((and allow-ret-refine (fx= nargs 1) expr-fn (pred-list-p (car args)))
+               (let ((bs (print-type-with hd nil nil expr-fn))
+                     (ps (funcall expr-fn (car args))))
+                 (if (and bs ps) (cat "(" bs " where " ps ")") nil)))
+              ((and (fx>= nargs 1)
+                    (fx> (len orig) 0)
+                    (not (fx= (char-code-at orig 0) 33))
+                    (not (fx= (char-code-at orig 0) 38)))
+               (let ((ss (print-ty-args args expr-fn nil)))
+                 (if ss (cat (print-ident orig) "<" (join-strs ss ", ") ">") nil)))
+              (t nil)))))))
+
+  ;; Prints a symbol-shaped type atom (!vec, &Buf, fn, i64, mod::T, etc.), returning nil if invalid.
+  (def- print-sym-type ((val str)) -> (? str)
+    (let ((n (len val)))
+      (if (fx= n 0)
+        nil
+        (let ((c0 (char-code-at val 0)))
+          (cond
+            ((fx= c0 33)
+             (let* ((rest (sub val 1 n))
+                    (frest (sx/sym-ascii-fold rest)))
+               (if (valid-unique-bare-p frest) (cat "!" (print-ident-no-qual rest)) nil)))
+            ((fx= c0 38)
+             (let ((rest (sub val 1 n)))
+               (if (and (fx> (len rest) 0) (not (fx= (char-code-at rest 0) 38)))
+                 (cat "&" (print-ident-no-qual rest))
+                 nil)))
+            ((equal (sx/sym-ascii-fold val) "fn") "fn")
+            (t (print-ident val)))))))
+
+  ;; Prints any Alien type SNode with optional return-refinement flag and predicate expression printer.
+  (def print-type-with ((node any) (no-union bool) (allow-ret-refine bool) (expr-fn any)) -> (? str)
+    (let ((tag (sx/snode-tag node))
+          (val (sx/snode-val node)))
+      (cond
+        ((eq tag 'sym) (print-sym-type val))
+        ((is-quote-node-p node)
+         (let ((inner (quote-node-inner node)))
+           (if (eq (sx/snode-tag inner) 'sym)
+             (cat "'" (print-ident-no-qual (sx/snode-val inner)))
+             nil)))
+        ((eq tag 'list) (print-list-type val no-union allow-ret-refine expr-fn))
+        (t nil))))
+
+  ;; Prints an Alien type SNode (parenthesizing unions when no-union is true), returning nil if non-canonical.
+  (def print-type ((node any) (no-union bool)) -> (? str)
+    (print-type-with node no-union nil nil))
+
+  ;; ---- Pattern printer ----
+
+  ;; Prints a list of sub-patterns joined by sep (returns "" for empty, nil on failure).
+  (def- print-pat-list ((xs list) (sep str) (acc (list str))) -> (? str)
+    (if (null xs)
+      (join-strs (reverse acc) sep)
+      (let ((s (print-pattern (car xs))))
+        (if s (print-pat-list (cdr xs) sep (cons s acc)) nil))))
+
+  ;; Prints record pattern fields ((:k) or (:k pat)), returning "" for empty or nil on error.
+  (def- print-rec-pat-fields ((xs list) (acc (list str))) -> (? str)
+    (if (null xs)
+      (join-strs (reverse acc) ", ")
+      (let ((f (car xs)))
+        (if (not (eq (sx/snode-tag f) 'list))
+          nil
+          (let ((fvs (sx/snode-val f)))
+            (if (and (pairp fvs) (eq (sx/snode-tag (car fvs)) 'sym)
+                     (fx> (len (sx/snode-val (car fvs))) 1)
+                     (fx= (char-code-at (sx/snode-val (car fvs)) 0) 58))
+              (let ((kstr (print-kw (sx/snode-val (car fvs))))
+                    (r1 (cdr fvs)))
+                (cond
+                  ((null kstr) nil)
+                  ((null r1) (print-rec-pat-fields (cdr xs) (cons kstr acc)))
+                  ((null (cdr r1))
+                   (let* ((pnd (car r1))
+                          (ps (print-pattern pnd)))
+                     (if ps
+                       (let ((pout (if (and (eq (sx/snode-tag pnd) 'list)
+                                            (pairp (sx/snode-val pnd))
+                                            (sym-folded-eq-p (car (sx/snode-val pnd)) ":"))
+                                     (cat "(" ps ")")
+                                     ps)))
+                         (print-rec-pat-fields (cdr xs) (cons (cat kstr ": " pout) acc)))
+                       nil)))
+                  (t nil)))
+              nil))))))
+
+  ;; Prints a list-shaped pattern SNode ((: p T), (or p1 p2), (record ...), or (Ctor p1 ...)).
+  (def- print-list-pattern ((vs list)) -> (? str)
+    (if (or (null vs) (not (eq (sx/snode-tag (car vs)) 'sym)))
+      nil
+      (let* ((orig (sx/snode-val (car vs)))
+             (h (sx/sym-ascii-fold orig))
+             (args (cdr vs))
+             (nargs (len args)))
+        (cond
+          ((equal h ":")
+           (if (fx= nargs 2)
+             (let* ((pnd (car args))
+                    (ps (print-pattern pnd))
+                    (ts (print-type (car (cdr args)) t)))
+               (if (and ps ts)
+                 (let ((need-p (and (eq (sx/snode-tag pnd) 'list)
+                                    (pairp (sx/snode-val pnd))
+                                    (or (sym-folded-eq-p (car (sx/snode-val pnd)) "or")
+                                        (sym-folded-eq-p (car (sx/snode-val pnd)) ":")))))
+                   (cat (if need-p (cat "(" ps ")") ps) ": " ts))
+                 nil))
+             nil))
+          ((equal h "or")
+           (if (fx>= nargs 2)
+             (print-pat-list args " | " nil)
+             nil))
+          ((equal h "record")
+           (let ((fs (print-rec-pat-fields args nil)))
+             (if fs
+               (if (fx= (len fs) 0) "record {}" (cat "record { " fs " }"))
+               nil)))
+          ((equal h "type-pat") nil)
+          (t
+           (let ((ss (print-pat-list args ", " nil)))
+             (if ss (cat (print-ident orig) "(" ss ")") nil)))))))
+
+  ;; Prints a match pattern SNode, returning nil if non-canonical (triggering sexp("...") fallback).
+  (def print-pattern ((node any)) -> (? str)
+    (let ((tag (sx/snode-tag node))
+          (val (sx/snode-val node)))
+      (cond
+        ((is-quote-node-p node)
+         (let ((inner (quote-node-inner node)))
+           (if (eq (sx/snode-tag inner) 'sym)
+             (let ((sv (sx/snode-val inner)))
+               (cond
+                 ((equal (sx/sym-ascii-fold sv) "t") "true")
+                 ((and (fx> (len sv) 1) (fx= (char-code-at sv 0) 58)) (print-kw sv))
+                 (t (cat "'" (print-ident-no-qual sv)))))
+             nil)))
+        ((eq tag 'nil)
+         (if (equal (sx/snode-raw node) "nil") "nil" nil))
+        ((eq tag 'int) val)
+        ((eq tag 'f64) (if (is-valid-al-float-p val) val nil))
+        ((eq tag 'str) (sx/encode-str val))
+        ((eq tag 'vec)
+         (let ((ss (print-datum-list val nil)))
+           (if ss (cat "#[" ss "]") nil)))
+        ((eq tag 'sym)
+         (let ((fv (sx/sym-ascii-fold val)))
+           (cond
+             ((equal val "_") "_")
+             ((equal fv "t") "t")
+             (t (print-ident val)))))
+        ((eq tag 'list) (print-list-pattern val))
+        (t nil))))
+
+  ;; ---- Datum & case-key printers ----
+
+  ;; Prints a list of datums inside #[...], returning "" for empty or nil on error.
+  (def- print-datum-list ((xs list) (acc (list str))) -> (? str)
+    (if (null xs)
+      (join-strs (reverse acc) ", ")
+      (let ((s (print-datum (car xs))))
+        (if s (print-datum-list (cdr xs) (cons s acc)) nil))))
+
+  ;; Prints an unevaluated datum SNode for #[...] or 'D, returning nil if non-canonical.
+  (def print-datum ((node any)) -> (? str)
+    (let ((tag (sx/snode-tag node))
+          (val (sx/snode-val node)))
+      (cond
+        ((is-quote-node-p node)
+         (let ((s (print-datum (quote-node-inner node))))
+           (if s (cat "'" s) nil)))
+        ((eq tag 'int) val)
+        ((eq tag 'f64) (if (is-valid-al-float-p val) val nil))
+        ((eq tag 'str) (sx/encode-str val))
+        ((eq tag 'nil) (if (equal (sx/snode-raw node) "nil") "nil" nil))
+        ((eq tag 'sym)
+         (if (and (fx> (len val) 1) (fx= (char-code-at val 0) 58))
+           (print-kw val)
+           (print-ident val)))
+        ((eq tag 'vec)
+         (let ((ss (print-datum-list val nil)))
+           (if ss (cat "#[" ss "]") nil)))
+        (t nil))))
+
+  ;; Prints a single atom datum for a case key (rejecting bare reserved atoms when in-list is nil).
+  (def- print-case-atom ((node any) (in-list bool)) -> (? str)
+    (let ((tag (sx/snode-tag node))
+          (val (sx/snode-val node)))
+      (cond
+        ((eq tag 'int) val)
+        ((eq tag 'str) (sx/encode-str val))
+        ((eq tag 'sym)
+         (if (and (fx> (len val) 1) (fx= (char-code-at val 0) 58))
+           (print-kw val)
+           (let ((fv (sx/sym-ascii-fold val)))
+             (if (and (not in-list)
+                      (or (equal fv "t") (equal fv "else") (equal fv "true")
+                          (equal fv "false") (equal fv "nil")))
+               nil
+               (print-ident val)))))
+        (t nil))))
+
+  ;; Prints a non-empty list of case key atoms '(k1, k2, ...)'.
+  (def- print-case-atom-list ((xs list) (acc (list str))) -> (? str)
+    (if (null xs)
+      (cat "(" (join-strs (reverse acc) ", ") ")")
+      (let ((s (print-case-atom (car xs) t)))
+        (if s (print-case-atom-list (cdr xs) (cons s acc)) nil))))
+
+  ;; Prints a case arm key SNode (single atom or parenthesized key list), returning nil if non-canonical.
+  (def print-case-key ((node any)) -> (? str)
+    (let ((tag (sx/snode-tag node))
+          (val (sx/snode-val node)))
+      (if (eq tag 'list)
+        (if (null val) nil (print-case-atom-list val nil))
+        (print-case-atom node nil)))))
