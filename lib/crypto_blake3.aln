@@ -101,11 +101,11 @@
            ((b !strbuf) (strbuf-push-u32! b (at v 15))))
       (strbuf-to-str b)))
 
-  ;; Copy bytes `s[off..off+n)` into `buf` without `sub`.
-  (def- push-bytes-loop ((buf !strbuf) (s str) (off i64) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
+  ;; Copy bytes `s[pos..end)` into `buf` without `sub`.
+  (def- push-bytes-loop ((buf !strbuf) (s str) (pos i64) (end i64)) -> !strbuf
+    (if (fx>= pos end)
       buf
-      (push-bytes-loop (strbuf-push-byte! buf (byte s (fx+ off i))) s off (fx+ i 1) n)))
+      (push-bytes-loop (strbuf-push-byte! buf (byte s pos)) s (fx+ pos 1) end)))
 
   ;; Append `n` zero bytes into `buf`.
   (def- push-zeros-loop ((buf !strbuf) (n i64)) -> !strbuf
@@ -137,19 +137,18 @@
            ((dst (!i64-vec 16)) (put dst 14 (at src 14))))
       (put dst 15 (at src 15))))
 
-  ;; Write `n` bytes from `s[pos..pos+n)` into zero-initialized little-endian byte slots `blen..blen+n-1` of `b`.
-  (def- buf-put-bytes! ((b (!i64-vec 16)) (blen i64) (s str) (pos i64) (i i64) (n i64)) -> (!i64-vec 16)
-    (if (fx>= i n)
+  ;; Write bytes from `s[pos..end)` into zero-initialized little-endian byte slots starting at `bidx` of `b`.
+  (def- buf-put-bytes! ((b (!i64-vec 16)) (bidx i64) (s str) (pos i64) (end i64)) -> (!i64-vec 16)
+    (if (fx>= pos end)
       b
-      (let* ((bidx (fx+ blen i))
-             (widx (fxand (fxshr bidx 2) 15))
+      (let* ((widx (fxand (fxshr bidx 2) 15))
              (shift (fxshl (fxand bidx 3) 3))
-             (w (fxor (at b widx) (fxshl (byte s (fx+ pos i)) shift))))
-        (buf-put-bytes! (put b widx w) blen s pos (fx+ i 1) n))))
+             (w (fxor (fxshl (byte s pos) shift) (i64-vec-ref b widx))))
+        (buf-put-bytes! (put b widx w) (fx+ bidx 1) s (fx+ pos 1) end))))
 
   ;; Append `n` bytes (`blen + n <= 64`) from `s[pos..pos+n)` into packed block `src`, returning an immutable `(i64-vec 16)`.
   (def- buf-append ((src (i64-vec 16)) (blen i64) (s str) (pos i64) (n i64)) -> (i64-vec 16)
-    (buf-put-bytes! (clone-block16 src) blen s pos 0 n))
+    (buf-put-bytes! (clone-block16 src) blen s pos (fx+ pos n)))
 
   ;; Load 16 little-endian `u32` words from `s[off..off+64)` into an `(i64-vec 16)`.
   (def- load-block16 ((s str) (off i64)) -> (i64-vec 16)
@@ -234,7 +233,7 @@
                (b3-round-m m9 m14 m11 m5 m8 m12 m15 m1 m13 m3 m0 m10 m2 m6 m4 m7
                  (b3-round-m m11 m15 m5 m0 m1 m9 m8 m6 m14 m10 m2 m12 m3 m4 m7 m13 ,body))))))))
 
-  ;; Full 16-word BLAKE3 compression (`out[0..7] = v[0..7] ^ v[8..15]`, `out[8..15] = v[8..15] ^ cv[0..7]`).
+  ;; @opt-hot Full 16-word BLAKE3 compression (`out[0..7] = v[0..7] ^ v[8..15]`, `out[8..15] = v[8..15] ^ cv[0..7]`).
   (def- compress16 ((cv (i64-vec 8)) (m (i64-vec 16)) (counter i64) (block-len i64) (flags i64)) -> (i64-vec 16)
     (let ((v0 (at cv 0)) (v1 (at cv 1)) (v2 (at cv 2)) (v3 (at cv 3))
           (v4 (at cv 4)) (v5 (at cv 5)) (v6 (at cv 6)) (v7 (at cv 7))
@@ -336,7 +335,7 @@
       (ws-push-stack-loop ws (fx+ i 1) depth
                           (cons (ws-extract8 ws (fx+ 16 (fxshl i 3))) stack))))
 
-  ;; Hot 6-register-arg zero-allocation loop compressing all 16 blocks of a 1,024-byte chunk at `s[off..off+1024)` into `ws[0..7]`.
+  ;; @opt-hot Hot 6-register-arg zero-allocation loop compressing all 16 blocks of a 1,024-byte chunk at `s[off..off+1024)` into `ws[0..7]`.
   (def- ws-compress-chunk! ((ws (!i64-vec 448)) (s str) (off i64) (blk-idx i64)
                             (chunk-ctr i64) (flags i64)) -> (!i64-vec 448)
     (let* ((f-start (if (fx= blk-idx 0) 1 0))
@@ -347,7 +346,7 @@
         ws
         (ws-compress-chunk! ws s off (fx+ blk-idx 1) chunk-ctr flags))))
 
-  ;; Compress parent node `ws[lo..lo+8) || ws[0..7]` under key `ws[8..15]` with flags `rf`, writing 8-word CV to `ws[0..7]`.
+  ;; @opt-hot Compress parent node `ws[lo..lo+8) || ws[0..7]` under key `ws[8..15]` with flags `rf`, writing 8-word CV to `ws[0..7]`.
   (def- ws-parent-step! ((ws (!i64-vec 448)) (lo i64) (rf i64)) -> (!i64-vec 448)
     (let ((v0 (at ws 8)) (v1 (at ws 9)) (v2 (at ws 10)) (v3 (at ws 11))
           (v4 (at ws 12)) (v5 (at ws 13)) (v6 (at ws 14)) (v7 (at ws 15))
@@ -551,13 +550,13 @@
              (take (if (fx< rem avail) rem avail))
              ((buf !strbuf) (if (and (fx= skip 0) (fx= take 64))
                               (strbuf-push-str! buf blk)
-                              (push-bytes-loop buf blk skip 0 take))))
+                              (push-bytes-loop buf blk skip (fx+ skip take)))))
         (xof-expand-loop o (fx+ ctr 1) 0 (fx- rem take) buf))))
 
   ;; Pad slice `s[pos..pos+n)` (`0 <= n <= 64`) with trailing zeros to exactly 64 bytes without `sub`.
   (def- pad-slice64 ((s str) (pos i64) (n i64)) -> str
     (let* (((b !strbuf) (strbuf-new 64))
-           ((b !strbuf) (push-bytes-loop b s pos 0 n))
+           ((b !strbuf) (push-bytes-loop b s pos (fx+ pos n)))
            ((b !strbuf) (push-zeros-loop b (fx- 64 n))))
       (strbuf-to-str b)))
 
@@ -574,7 +573,7 @@
            ((b !strbuf) (strbuf-push-u32! b (at ws 7))))
       (strbuf-to-str b)))
 
-  ;; Compress one block from `s[off..off+64)` into `ws[0..7]` with explicit `counter`, `blen`, `flags`.
+  ;; @opt-hot Compress one block from `s[off..off+64)` into `ws[0..7]` with explicit `counter`, `blen`, `flags`.
   (def- ws-compress-str-block! ((ws (!i64-vec 448)) (s str) (off i64) (counter i64) (blen i64) (flags i64)) -> (!i64-vec 448)
     (let ((v0 (at ws 0)) (v1 (at ws 1)) (v2 (at ws 2)) (v3 (at ws 3))
           (v4 (at ws 4)) (v5 (at ws 5)) (v6 (at ws 6)) (v7 (at ws 7))
@@ -715,7 +714,7 @@
                          (fxxor v4 v12) (fxxor v5 v13) (fxxor v6 v14) (fxxor v7 v15)
                          (fxxor v8 c0) (fxxor v9 c1) (fxxor v10 c2) (fxxor v11 c3)
                          (fxxor v12 c4) (fxxor v13 c5) (fxxor v14 c6) (fxxor v15 c7)))))
-            (push-bytes-loop buf tmp 0 0 take))))))
+            (push-bytes-loop buf tmp 0 take))))))
 
   ;; Zero-struct XOF expansion loop from root CV `ws[0..7]` and root block `ws[16..31]` (`outlen > 0`).
   (def- ws-xof-expand-loop ((ws (i64-vec 448)) (ctr i64) (rem i64) (blen i64) (rf i64) (buf !strbuf)) -> str
