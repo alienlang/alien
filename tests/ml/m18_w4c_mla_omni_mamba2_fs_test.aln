@@ -399,6 +399,7 @@
                                     "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                                     "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES"
                                     "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7A_LEAVES"
                                     (cat "-I" od) "-Iext/ml"
                                     "-c" "ext/ml/alien_ml_rt.c" "-o" bad-o) ""))
              (_nz (if (not (fx= (at nr 0) 0)) t (error "FAIL: expected compile-fail #error without -DALIEN_ML_HAVE_W4C_LEAVES")))
