@@ -1110,46 +1110,120 @@
        (ftmpl-cls-enc ctab off idx (fx+ b 1) (if (fx< lo 0) b lo) b (fx+ cnt 1)))
       (t (ftmpl-cls-enc ctab off idx (fx+ b 1) lo hi cnt))))
 
-  ;; Walks a straight-line BYTE/CLASS/JMP/SAVE -> MATCH program directly into dst[0..flen), putting literals first at head.
-  (def- ftmpl-walk ((code i64-vec) (ctab str) (m i64) (pc i64) (off i64) (steps i64) (hi i64) (lo i64)
-                    (dst !i64-vec)) -> i64-vec
+  ;; Returns true when ctab[off..off+256) is exactly lowercase hex [0-9a-f] (16 bits).
+  (def- ftmpl-lhex? ((ctab str) (off i64) (b i64)) -> bool
+    (if (fx>= b 256) t
+      (let ((want (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) 1 0)))
+        (if (fx= (byte ctab (fx+ off b)) want) (ftmpl-lhex? ctab off (fx+ b 1)) nil))))
+
+  ;; Returns true when raw[i..i+m) are all identical ctab class offset c0 (compact helper for Wasm32 size!).
+  (def- ftmpl-run-cls? ((raw &i64-vec) (i i64) (end i64) (c0 i64)) -> bool
+    (if (fx>= i end) t
+      (let ((e (at raw i)))
+        (if (and (fx< e 0) (fx= (fxand (fx- -1 e) 16777215) c0))
+          (ftmpl-run-cls? raw (fx+ i 1) end c0) nil))))
+
+  ;; Coalesces raw per-position encodings raw[0..flen) into SWAR-packed ft (literals first, then 8B/4B hex & 4B/2B digit runs!).
+  (def- ftmpl-coalesce ((raw &i64-vec) (ctab str) (i i64) (n i64) (k i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      (vec-sub out 0 k)
+      (let ((e (at raw i)))
+        (cond
+          ((and (fx>= e 0) (fx= (fxand e 255) 0))
+           (ftmpl-coalesce raw ctab (fx+ i 1) n k out))
+          ((and (fx>= e 0) (fx= (fxand e 65535) 12297))
+           (cond
+             ((and (fx<= (fx+ i 4) n) (fx= (fxand (at raw (fx+ i 1)) 65535) 12297)
+                   (fx= (fxand (at raw (fx+ i 2)) 65535) 12297) (fx= (fxand (at raw (fx+ i 3)) 65535) 12297))
+              (ftmpl-coalesce raw ctab (fx+ i 4) n (fx+ k 1) (put out k (fxor 50331648 (fxshl i 16)))))
+             ((and (fx<= (fx+ i 2) n) (fx= (fxand (at raw (fx+ i 1)) 65535) 12297))
+              (ftmpl-coalesce raw ctab (fx+ i 2) n (fx+ k 1) (put out k (fxor 67108864 (fxshl i 16)))))
+             (t (ftmpl-coalesce raw ctab (fx+ i 1) n (fx+ k 1) (put out k e)))))
+          ((and (fx< e 0) (ftmpl-lhex? ctab (fxand (fx- -1 e) 16777215) 0))
+           (let ((c0 (fxand (fx- -1 e) 16777215)))
+             (cond
+               ((and (fx<= (fx+ i 8) n) (ftmpl-run-cls? raw (fx+ i 1) (fx+ i 8) c0))
+                (ftmpl-coalesce raw ctab (fx+ i 8) n (fx+ k 1) (put out k (fxor 16777216 (fxshl i 16)))))
+               ((and (fx<= (fx+ i 4) n) (ftmpl-run-cls? raw (fx+ i 1) (fx+ i 4) c0))
+                (ftmpl-coalesce raw ctab (fx+ i 4) n (fx+ k 1) (put out k (fxor 33554432 (fxshl i 16)))))
+               (t (ftmpl-coalesce raw ctab (fx+ i 1) n (fx+ k 1) (put out k e))))))
+          (t (ftmpl-coalesce raw ctab (fx+ i 1) n (fx+ k 1) (put out k e)))))))
+
+  ;; Copies non-anchor literal checks from raw[0..n) into out[0..k) first, then coalesces class runs via ftmpl-coalesce.
+  ;; Skips bytes already proven by ftmpl-find-st's SIMD anchor (string-find lit, pf-find-b1-b2, or bytes-find-byte b1).
+  (def- ftmpl-lits-first ((raw &i64-vec) (ctab str) (i i64) (n i64) (k i64) (skip-lo i64) (skip-hi i64)
+                          (skip2 i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) (ftmpl-coalesce raw ctab 0 n k out)
+      (let ((e (at raw i)))
+        (if (and (fx>= e 0) (fx= (fxand e 255) 0)
+                 (not (or (and (fx>= i skip-lo) (fx< i skip-hi)) (fx= i skip2))))
+          (ftmpl-lits-first raw ctab (fx+ i 1) n (fx+ k 1) skip-lo skip-hi skip2 (put out k e))
+          (ftmpl-lits-first raw ctab (fx+ i 1) n k skip-lo skip-hi skip2 out)))))
+
+  ;; Walks a straight-line BYTE/CLASS/JMP/SAVE -> MATCH program into ordered raw[0..flen), then SWAR-coalesces!
+  (def- ftmpl-walk ((code i64-vec) (ctab str) (m i64) (pc i64) (off i64) (steps i64)
+                    (skip-lo i64) (skip-hi i64) (skip2 i64) (dst !i64-vec)) -> i64-vec
     (if (or (fx>= steps 256) (fx< pc 0) (fx>= pc m) (fx> off (len dst)))
       (i64-vec-make 0 0)
       (let* ((o (fx* 3 pc)) (op (at code o)) (a (at code (fx+ o 1))) (b (at code (fx+ o 2))))
         (cond
           ((fx= op 0)
-           (if (fx> lo hi) (i64-vec-make 0 0)
-             (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) hi (fx+ lo 1)
-                         (put dst lo (fxor (fxshl off 16) (fxshl a 8))))))
+           (if (fx>= off (len dst)) (i64-vec-make 0 0)
+             (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) skip-lo skip-hi skip2
+                         (put dst off (fxor (fxshl off 16) (fxshl a 8))))))
           ((fx= op 1)
-           (if (fx> lo hi) (i64-vec-make 0 0)
-             (let ((enc (ftmpl-cls-enc ctab a off 0 -1 -1 0)))
-               (if (and (fx>= enc 0) (fx= (fxand enc 255) 0))
-                 (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) hi (fx+ lo 1) (put dst lo enc))
-                 (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) (fx- hi 1) lo (put dst hi enc))))))
-          ((fx= op 3) (ftmpl-walk code ctab m a off (fx+ steps 1) hi lo dst))
-          ((fx= op 5) (ftmpl-walk code ctab m (fx+ pc 1) off (fx+ steps 1) hi lo dst))
-          ((and (fx= op 2) (fx= off (len dst))) (let ((done dst)) done))
+           (if (fx>= off (len dst)) (i64-vec-make 0 0)
+             (ftmpl-walk code ctab m b (fx+ off 1) (fx+ steps 1) skip-lo skip-hi skip2
+                         (put dst off (ftmpl-cls-enc ctab a off 0 -1 -1 0)))))
+          ((fx= op 3) (ftmpl-walk code ctab m a off (fx+ steps 1) skip-lo skip-hi skip2 dst))
+          ((fx= op 5) (ftmpl-walk code ctab m (fx+ pc 1) off (fx+ steps 1) skip-lo skip-hi skip2 dst))
+          ((and (fx= op 2) (fx= off (len dst)))
+           (ftmpl-lits-first dst ctab 0 off 0 skip-lo skip-hi skip2 (i64-vec-make off 0)))
           (t (i64-vec-make 0 0))))))
 
-  ;; Extracts a fixed-template byte verifier for straight-line fixed-length patterns with exact-offset SIMD anchor.
+  ;; Extracts a SWAR-accelerated fixed-template verifier for straight-line fixed-length patterns with SIMD anchor.
   (def- extract-ftmpl ((code i64-vec) (ctab str) (m i64) (flen i64) (elit str) (anch bool)
                        (pfs sx/PfSpec)) -> i64-vec
     (let ((pk (sx/pfspec-kind pfs)))
       (if (and (fx>= flen 1) (fx<= flen 64) (fx= (len elit) 0) (not anch)
                (or (fx= pk 1) (fx= pk 2)) (fx= (sx/pfspec-min pfs) (sx/pfspec-max pfs)))
-        (ftmpl-walk code ctab m 0 0 0 (fx- flen 1) 0 (i64-vec-make flen 0))
+        (let* ((lit (sx/pfspec-lit pfs)) (ln (len lit)) (mn (sx/pfspec-min pfs)) (b2 (sx/pfspec-b2 pfs))
+               (skip-lo mn)
+               (skip-hi (if (fx>= ln 2) (fx+ mn ln) (fx+ mn 1)))
+               (skip2 (if (and (fx< ln 2) (fx>= b2 0)) (fx+ mn (sx/pfspec-d2 pfs)) -1)))
+          (ftmpl-walk code ctab m 0 0 0 skip-lo skip-hi skip2 (i64-vec-make flen 0)))
         (i64-vec-make 0 0))))
 
-  ;; Verifies all flen packed byte checks in ft[i..fn) at s[st..st+flen) (single-latch #505 BCE, literals checked first).
+  ;; Verifies all SWAR-packed checks in ft[i..fn) at s[st..st+flen): tag 0=byte/range, 1=8B lhex, 2=4B lhex, 3=4B digit, 4=2B digit!
   (def- ftmpl-ok? ((s str) (st i64) (ctab str) (ft i64-vec) (i i64) (fn i64)) -> bool
     (if (fx>= i fn) t
       (let* ((e (at ft i))
-             (ok (if (fx>= e 0)
-                   (let ((d (fx- (byte s (fx+ st (fxshr e 16))) (fxand (fxshr e 8) 255))))
-                     (and (fx>= d 0) (fx<= d (fxand e 255))))
-                   (let ((v (fx- -1 e)))
-                     (fx= (byte ctab (fx+ (fxand v 16777215) (byte s (fx+ st (fxshr v 24))))) 1)))))
+             (ok (cond
+                   ((fx< e 0)
+                    (let ((v (fx- -1 e)))
+                      (fx= (byte ctab (fx+ (fxand v 16777215) (byte s (fx+ st (fxshr v 24))))) 1)))
+                   ((fx< e 16777216)
+                    (let ((d (fx- (byte s (fx+ st (fxshr e 16))) (fxand (fxshr e 8) 255))))
+                      (and (fx>= d 0) (fx<= d (fxand e 255)))))
+                   (t
+                    (let ((tag (fxshr e 24)) (p (fx+ st (fxand (fxshr e 16) 255))))
+                      (cond
+                        ((fx= tag 1)
+                         (let ((w (bytes-u64-at s p)) (c80 (u64 9259542123273814144)))
+                           (and (u64= (u64-and w c80) 0)
+                                (u64= (u64-and (u64-or (u64-and (u64+ w 5787213827046133840) (u64-not (u64+ w 5063812098665367110)))
+                                                      (u64-and (u64+ w 2242545357980376863) (u64-not (u64+ w 1808504320951916825)))) c80) c80))))
+                        ((fx= tag 2)
+                         (let ((w (bytes-u32-at s p)))
+                           (and (fx= (fxand w 2155905152) 0)
+                                (fx= (fxand (fxor (fxand (fx+ w 1347440720) (fxxor (fx+ w 1179010630) -1))
+                                                  (fxand (fx+ w 522133279) (fxxor (fx+ w 421075225) -1))) 2155905152) 2155905152))))
+                        ((fx= tag 3)
+                         (let ((w (bytes-u32-at s p)))
+                           (and (fx= (fxand w 4042322160) 808464432) (fx= (fxand (fx+ w 101058054) 4042322160) 808464432))))
+                        (t
+                         (let ((w (bytes-u16-at s p)))
+                           (and (fx= (fxand w 61680) 12336) (fx= (fxand (fx+ w 1542) 61680) 12336))))))))))
         (if ok (ftmpl-ok? s st ctab ft (fx+ i 1) fn) nil))))
 
   ;; Finds first fixed-template match start >= pos in s[0..n) using SIMD anchor jump, or -1 if none.
@@ -1164,7 +1238,7 @@
           (let ((st (fx- j mn)))
             (cond
               ((fx> (fx+ st flen) n) -1)
-              ((ftmpl-ok? s st ctab ft 0 flen) st)
+              ((ftmpl-ok? s st ctab ft 0 (len ft)) st)
               (t (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ j 1)))))))))
 
   ;; Collects all non-overlapping matches of a group-free fixed-template pattern directly (zero DFA/mem allocation!).
