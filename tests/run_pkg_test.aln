@@ -8152,9 +8152,54 @@
         (run-marker-check repo-dir "graph analytics parity on 1 CPU" (list ts "-c" "0" bin "--call" "main") nil (graph-analytics-marker))
         (run-marker-check repo-dir "graph analytics parity on 8 CPUs" (list ts "-c" "0-7" bin "--call" "main") nil (graph-analytics-marker))))))
 
+;; Runs a compiled wasm32-wasip1 module under Bun or reports why it cannot run.
+(def- run-wasm32-bun-marker ((repo-dir str) (wout str) (name str) (marker str)
+                             (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (pkg-fast-p)
+    tally
+    (let* ((label (cat name " wasm32 compact/no-tail-call -O2 (bun)"))
+           (bun (sh/which "bun"))
+           (reason (cond
+                     ((null bun) "bun not found")
+                     ((null (sh/sys-which "node")) "node not found (shared build not run)")
+                     ((not (sh/file-p wout)) "shared compact Wasm build unavailable")
+                     (t nil))))
+      (if reason
+        (progn (print (cat "[SKIP] " label ": " reason)) tally)
+        (let ((js (cat "const fs=require('fs'),p=process.argv[1];"
+                       "const mod=new WebAssembly.Module(fs.readFileSync(p));"
+                       "let mem=null,rc=0;const imps={};"
+                       "for(const d of WebAssembly.Module.imports(mod)){"
+                       "if(!imps[d.module])imps[d.module]={};imps[d.module][d.name]=()=>0;}"
+                       "if(!imps.wasi_snapshot_preview1)imps.wasi_snapshot_preview1={};"
+                       "imps.wasi_snapshot_preview1.fd_write=(fd,iv,n,nw)=>{"
+                       "const dv=new DataView(mem.buffer),u8=new Uint8Array(mem.buffer);"
+                       "let t=0;for(let i=0;i<n;i++){"
+                       "const ptr=dv.getUint32(iv+i*8,true),ln=dv.getUint32(iv+i*8+4,true);"
+                       "const b=Buffer.from(u8.subarray(ptr,ptr+ln));"
+                       "if(fd===1)process.stdout.write(b);"
+                       "else if(fd===2)process.stderr.write(b);t+=ln;}"
+                       "dv.setUint32(nw,t,true);return 0;};"
+                       "imps.wasi_snapshot_preview1.proc_exit=(c)=>{rc=c;throw{__x:1};};"
+                       "const inst=new WebAssembly.Instance(mod,imps);"
+                       "mem=inst.exports.memory;"
+                       "try{inst.exports._start();}catch(e){"
+                       "if(!e||!e.__x){console.error(e&&e.message?e.message:e);"
+                       "process.exit(3);}}"
+                       "const lp=inst.exports.alien_last_error?"
+                       "inst.exports.alien_last_error():0;"
+                       "if(lp){const m=new Uint8Array(mem.buffer);"
+                       "console.error(new TextDecoder().decode("
+                       "m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                       "process.exit(rc);")))
+          (run-marker-check repo-dir label (list bun "-e" js wout) nil marker tally))))))
+
 ;; Strict pure module builds, mathematical oracles, and a memory- and time-bounded validation campaign.
 (def- run-graph-analytics ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((flags (list "--strict-types" "--caps" "none")) (file "tests/graph_comm_test.aln"))
+  (let ((flags (list "--strict-types" "--caps" "none"))
+        (io-flags (list "--strict-types" "--caps" "io"))
+        (file "tests/graph_comm_test.aln")
+        (wout (sh/path-join tmp-dir "graph_comm_wasm32_cmp_w2.wasm")))
     (->> tally
       (run-catalog-count repo-dir)
       (scicomp-compiles repo-dir alien tmp-dir (list "graph_comm" "graph_cent" "graph_spectral"))
@@ -8163,6 +8208,11 @@
       (run-modes repo-dir alien "graph analytics review regressions" "tests/graph_comm_review_test.aln"
         flags "GRAPH_REVIEW_OK" (all-modes))
       (run-pure-a64-marker repo-dir alien tmp-dir "graph_review" "tests/graph_comm_review_test.aln" "GRAPH_REVIEW_OK")
+      (run-modes repo-dir alien "graph analytics wasm32 stack regressions"
+        "tests/graph_comm_wasm32_test.aln" io-flags "GRAPH_WASM32_OK" (list 'o1 'o2 'o2gc))
+      (run-wasm32-compact-marker repo-dir alien tmp-dir "graph_comm_wasm32"
+        "tests/graph_comm_wasm32_test.aln" io-flags "GRAPH_WASM32_OK")
+      (run-wasm32-bun-marker repo-dir wout "graph_comm_wasm32" "GRAPH_WASM32_OK")
       (run-graph-analytics-quality repo-dir alien tmp-dir)
       (graph-analytics-cores repo-dir alien tmp-dir)
       (graph-analytics-edge repo-dir alien tmp-dir))))
