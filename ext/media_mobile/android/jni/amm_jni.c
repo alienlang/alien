@@ -1,19 +1,16 @@
-/*
- * ext/media_mobile/android/jni/amm_jni.c -- Zero-pin C11 JNI bridge for Android 15.
- *
- * Uses strictly GetByteArrayRegion / NewByteArray + SetByteArrayRegion (ZERO pinning)
- * and checks (*env)->ExceptionCheck(env) after every JNI call.
- * Link with -Wl,-z,max-page-size=16384 for Android 15 16 KiB ELF alignment.
- */
+/* ext/media_mobile/android/jni/amm_jni.c -- Zero-pin C11 JNI bridge for Android 15.
+ * Uses strictly GetByteArrayRegion / NewByteArray + SetByteArrayRegion (ZERO pinning),
+ * checks ExceptionCheck after every JNI call, and delegates pure error formatting,
+ * range validation, and metadata packing to `lib/media_core_leaf_s.aln`. */
 #include <jni.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "amm_core.h"
+#include "amm_leaf_s.h"
 
-#define AMM_JNI_MAX_BYTES ((size_t)(64u * 1024u * 1024u))
+_Static_assert(sizeof(jint) == 4u, "amm_jni requires 32-bit jint matching lib/media_core_leaf_s.aln");
 
 static void amm_jni_throw(JNIEnv *env, AmmError code, const char *local_msg) {
     if ((*env)->ExceptionCheck(env)) return;
@@ -24,18 +21,7 @@ static void amm_jni_throw(JNIEnv *env, AmmError code, const char *local_msg) {
     }
     const char *msg = (local_msg != NULL) ? local_msg : amm_last_error();
     char buf[600];
-    memcpy(buf, "amm_error=0", 12u);
-    buf[10] = (char)('0' + (code >= 0 && code <= 9 ? code : 8));
-    if (msg != NULL && msg[0] != '\0') {
-        size_t mlen = strlen(msg);
-        if (mlen > 500u) mlen = 500u;
-        buf[11] = ':'; buf[12] = ' ';
-        for (size_t i = 0u; i < mlen; ++i) {
-            unsigned char c = (unsigned char)msg[i];
-            buf[13u + i] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : '?';
-        }
-        buf[13u + mlen] = '\0';
-    }
+    (void)amm_s_jni_format_error((uint8_t *)buf, (int64_t)sizeof(buf), (int64_t)code, (const uint8_t *)msg);
     (void)(*env)->ThrowNew(env, ex_cls, buf);
     (*env)->DeleteLocalRef(env, ex_cls);
 }
@@ -65,8 +51,11 @@ static uint8_t *amm_jni_copy_in(JNIEnv *env, jbyteArray arr, size_t *out_len) {
     if (arr == NULL) { amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid input byte array"); return NULL; }
     jsize n = (*env)->GetArrayLength(env, arr);
     if ((*env)->ExceptionCheck(env)) return NULL;
-    if (n <= 0) { amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid input byte array"); return NULL; }
-    if ((size_t)n > AMM_JNI_MAX_BYTES) { amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: input exceeds 64 MiB limit"); return NULL; }
+    int64_t vr = amm_s_jni_check_in_len((int64_t)n);
+    if (vr != 0) {
+        amm_jni_throw(env, (AmmError)vr, vr == 1 ? "amm_jni: invalid input byte array" : "amm_jni: input exceeds 64 MiB limit");
+        return NULL;
+    }
     uint8_t *buf = (uint8_t *)malloc((size_t)n);
     if (buf == NULL) { amm_jni_throw(env, AMM_ERR_OOM, "amm_jni: input allocation failed"); return NULL; }
     (*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte *)buf);
@@ -77,8 +66,11 @@ static uint8_t *amm_jni_copy_in(JNIEnv *env, jbyteArray arr, size_t *out_len) {
 
 static jbyteArray amm_jni_copy_out(JNIEnv *env, const uint8_t *src, size_t len) {
     if ((*env)->ExceptionCheck(env)) return NULL;
-    if (len > (size_t)INT32_MAX) { amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: output exceeds JVM array limit"); return NULL; }
-    if (len > 0u && src == NULL) { amm_jni_throw(env, AMM_ERR_TRAPPED, "amm_jni: null output buffer with nonzero length"); return NULL; }
+    int64_t vr = amm_s_jni_check_out_span((int64_t)(uintptr_t)src, (int64_t)len);
+    if (vr != 0) {
+        amm_jni_throw(env, (AmmError)vr, vr == 3 ? "amm_jni: output exceeds JVM array limit" : "amm_jni: null output buffer with nonzero length");
+        return NULL;
+    }
     jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
     if ((*env)->ExceptionCheck(env)) { if (out != NULL) (*env)->DeleteLocalRef(env, out); return NULL; }
     if (out == NULL) { amm_jni_throw_oom_if_none(env, "amm_jni: NewByteArray returned NULL"); return NULL; }
@@ -91,12 +83,11 @@ static jbyteArray amm_jni_copy_out(JNIEnv *env, const uint8_t *src, size_t len) 
 
 static jbyteArray amm_jni_finish_image(JNIEnv *env, AmmError rc, AmmImage *img, jintArray outMeta6) {
     if (rc != AMM_OK) { amm_image_free(img); amm_jni_throw(env, rc, NULL); return NULL; }
-    if (img->width > (uint32_t)INT32_MAX || img->height > (uint32_t)INT32_MAX || img->pixel_format > (uint32_t)INT32_MAX) {
+    jint meta[6];
+    if (amm_s_jni_pack_image_meta((const uint8_t *)img, (int64_t)sizeof(*img), (uint8_t *)meta, (int64_t)sizeof(meta)) == 0) {
         amm_image_free(img); amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: decoded metadata exceeds signed jint range"); return NULL;
     }
     jbyteArray out = amm_jni_copy_out(env, img->data, img->len);
-    jint meta[6] = { (jint)img->width, (jint)img->height, (jint)img->channels,
-                     (jint)img->pixel_format, (jint)img->orientation, (jint)img->orientation_applied };
     amm_image_free(img);
     if (out == NULL) return NULL;
     (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
@@ -114,11 +105,10 @@ static jbyteArray amm_jni_run_image(JNIEnv *env, int kind, jbyteArray data, jint
     if (kind == 1) return amm_jni_finish_image(env, amm_decode_region(NULL, 0u, 0u, 0u, 0u, 0u, NULL, &img), &img, outMeta6);
     if (kind == 2) return amm_jni_finish_image(env, amm_decode_thumbnail(NULL, 0u, 0u, 0u, NULL, &img), &img, outMeta6);
 #else
-    if (kind == 1 && (a < 0 || b < 0 || c <= 0 || d <= 0)) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid region coordinates or dimensions"); return NULL;
-    }
-    if (kind == 2 && (a <= 0 || b <= 0 || a > 65535 || b > 65535)) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid thumbnail max dimensions"); return NULL;
+    int64_t ar = amm_s_jni_validate_image_args((int64_t)kind, (int64_t)a, (int64_t)b, (int64_t)c, (int64_t)d);
+    if (ar != 0) {
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, ar == 1 ? "amm_jni: invalid region coordinates or dimensions" : "amm_jni: invalid thumbnail max dimensions");
+        return NULL;
     }
 #endif
     size_t in_len = 0u;
@@ -138,13 +128,8 @@ static jbyteArray amm_jni_run_image(JNIEnv *env, int kind, jbyteArray data, jint
     return amm_jni_finish_image(env, rc, &img, outMeta6);
 }
 
-JNIEXPORT jint JNICALL Java_dev_alien_media_AlienMedia_nativeAbiVersion(JNIEnv *env, jclass cls) {
-    (void)env; (void)cls; return (jint)amm_abi_version();
-}
-
-JNIEXPORT jint JNICALL Java_dev_alien_media_AlienMedia_nativeShutdown(JNIEnv *env, jclass cls) {
-    (void)env; (void)cls; return (jint)amm_shutdown();
-}
+JNIEXPORT jint JNICALL Java_dev_alien_media_AlienMedia_nativeAbiVersion(JNIEnv *e, jclass c) { (void)e; (void)c; return (jint)amm_abi_version(); }
+JNIEXPORT jint JNICALL Java_dev_alien_media_AlienMedia_nativeShutdown(JNIEnv *e, jclass c) { (void)e; (void)c; return (jint)amm_shutdown(); }
 
 JNIEXPORT jint JNICALL Java_dev_alien_media_AlienMedia_nativeExifOrientation(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
@@ -156,19 +141,14 @@ JNIEXPORT jint JNICALL Java_dev_alien_media_AlienMedia_nativeExifOrientation(JNI
     return (jint)ori;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeDecode(
-    JNIEnv *env, jclass cls, jbyteArray data, jboolean autoOrient, jintArray outMeta6) {
-    (void)cls; return amm_jni_run_image(env, 0, data, 0, 0, 0, 0, autoOrient, outMeta6);
+JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeDecode(JNIEnv *e, jclass c, jbyteArray d, jboolean ao, jintArray m6) {
+    (void)c; return amm_jni_run_image(e, 0, d, 0, 0, 0, 0, ao, m6);
 }
-
-JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeDecodeRegion(
-    JNIEnv *env, jclass cls, jbyteArray data, jint x, jint y, jint w, jint h, jintArray outMeta6) {
-    (void)cls; return amm_jni_run_image(env, 1, data, x, y, w, h, JNI_FALSE, outMeta6);
+JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *e, jclass c, jbyteArray d, jint x, jint y, jint w, jint h, jintArray m6) {
+    (void)c; return amm_jni_run_image(e, 1, d, x, y, w, h, JNI_FALSE, m6);
 }
-
-JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail(
-    JNIEnv *env, jclass cls, jbyteArray data, jint maxW, jint maxH, jboolean autoOrient, jintArray outMeta6) {
-    (void)cls; return amm_jni_run_image(env, 2, data, maxW, maxH, 0, 0, autoOrient, outMeta6);
+JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail(JNIEnv *e, jclass c, jbyteArray d, jint mw, jint mh, jboolean ao, jintArray m6) {
+    (void)c; return amm_jni_run_image(e, 2, d, mw, mh, 0, 0, ao, m6);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeEncode(
@@ -180,11 +160,10 @@ JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeEncode(
     (void)pixels; (void)w; (void)h; (void)pixFmt; (void)dstFmt; (void)quality;
     amm_jni_throw(env, amm_encode(NULL, 0u, 0u, 0u, 0u, 0u, 0u, NULL, &enc_buf, &enc_len), NULL); return NULL;
 #else
-    if (dstFmt < (jint)AMM_FMT_PNG || dstFmt > (jint)AMM_FMT_JPEG) {
-        amm_jni_throw(env, AMM_ERR_UNSUPPORTED_FORMAT, "amm_jni: unsupported destination container format"); return NULL;
-    }
-    if (pixFmt < (jint)AMM_PIX_GRAY8 || pixFmt > (jint)AMM_PIX_RGBA8 || w <= 0 || h <= 0 || quality < 0 || quality > 100) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid encode dimensions, pixel format, or quality"); return NULL;
+    int64_t ev = amm_s_jni_validate_encode_args((int64_t)w, (int64_t)h, (int64_t)pixFmt, (int64_t)dstFmt, (int64_t)quality);
+    if (ev != 0) {
+        amm_jni_throw(env, (AmmError)ev, ev == 2 ? "amm_jni: unsupported destination container format" : "amm_jni: invalid encode dimensions, pixel format, or quality");
+        return NULL;
     }
     size_t pix_len = 0u;
     uint8_t *pix_buf = amm_jni_copy_in(env, pixels, &pix_len);
@@ -199,8 +178,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_alien_media_AlienMedia_nativeEncode(
 #endif
 }
 
-JNIEXPORT void JNICALL Java_dev_alien_media_AlienMedia_nativeProbe(
-    JNIEnv *env, jclass cls, jbyteArray data, jintArray outProbe8) {
+JNIEXPORT void JNICALL Java_dev_alien_media_AlienMedia_nativeProbe(JNIEnv *env, jclass cls, jbyteArray data, jintArray outProbe8) {
     (void)cls;
     if (!amm_jni_check_int_array(env, outProbe8, 8, "amm_jni: outProbe8 must have length >= 8")) return;
     AmmProbe pr; amm_probe_init(&pr);
@@ -212,11 +190,10 @@ JNIEXPORT void JNICALL Java_dev_alien_media_AlienMedia_nativeProbe(
     if (in_buf == NULL) return;
     AmmError rc = amm_probe(in_buf, in_len, &pr); free(in_buf);
     if (rc != AMM_OK) { amm_jni_throw(env, rc, NULL); return; }
-    if (pr.format > (uint32_t)INT32_MAX || pr.width > (uint32_t)INT32_MAX || pr.height > (uint32_t)INT32_MAX) {
+    jint fields[8];
+    if (amm_s_jni_pack_probe((const uint8_t *)&pr, (int64_t)sizeof(pr), (uint8_t *)fields, (int64_t)sizeof(fields)) == 0) {
         amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: probe dimensions exceed signed jint range"); return;
     }
-    jint fields[8] = { (jint)pr.format, (jint)pr.width, (jint)pr.height, (jint)pr.channels,
-                       (jint)pr.bit_depth, (jint)pr.interlaced, (jint)pr.progressive, (jint)pr.orientation };
     (*env)->SetIntArrayRegion(env, outProbe8, 0, 8, fields);
     (void)(*env)->ExceptionCheck(env);
 #endif
@@ -227,15 +204,13 @@ JNIEXPORT jobjectArray JNICALL Java_dev_alien_media_AlienMedia_nativeExtractMeta
     if ((*env)->ExceptionCheck(env)) return NULL;
     AmmMeta meta; amm_meta_init(&meta);
 #if AMM_PROFILE < 1
-    (void)data;
-    AmmError rc = amm_extract_meta(NULL, 0u, &meta); amm_meta_free(&meta); amm_jni_throw(env, rc, NULL); return NULL;
+    (void)data; AmmError rc = amm_extract_meta(NULL, 0u, &meta); amm_meta_free(&meta); amm_jni_throw(env, rc, NULL); return NULL;
 #else
     size_t in_len = 0u;
     uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len);
     if (in_buf == NULL) return NULL;
     AmmError rc = amm_extract_meta(in_buf, in_len, &meta); free(in_buf);
     if (rc != AMM_OK) { amm_meta_free(&meta); amm_jni_throw(env, rc, NULL); return NULL; }
-
     jobjectArray out = NULL;
     const char *oom_msg = "amm_jni: FindClass([B) returned NULL";
     jclass byte_arr_cls = (*env)->FindClass(env, "[B");
@@ -247,7 +222,6 @@ JNIEXPORT jobjectArray JNICALL Java_dev_alien_media_AlienMedia_nativeExtractMeta
     jboolean exc = (*env)->ExceptionCheck(env);
     (*env)->DeleteLocalRef(env, byte_arr_cls);
     if (exc || out == NULL) { oom_msg = "amm_jni: NewObjectArray returned NULL"; goto fail_oom; }
-
     const uint8_t *ptrs[3] = { meta.icc_data, meta.exif_data, meta.xmp_data };
     const size_t   lens[3] = { meta.icc_len,  meta.exif_len,  meta.xmp_len  };
     for (jsize i = 0; i < 3; ++i) {
@@ -262,16 +236,12 @@ JNIEXPORT jobjectArray JNICALL Java_dev_alien_media_AlienMedia_nativeExtractMeta
         (*env)->DeleteLocalRef(env, slot);
         if (exc) goto fail_clean;
     }
-    amm_meta_free(&meta);
-    return out;
+    amm_meta_free(&meta); return out;
 fail_oom:
     if (out != NULL) (*env)->DeleteLocalRef(env, out);
-    amm_meta_free(&meta);
-    amm_jni_throw_oom_if_none(env, oom_msg);
-    return NULL;
+    amm_meta_free(&meta); amm_jni_throw_oom_if_none(env, oom_msg); return NULL;
 fail_clean:
     if (out != NULL) (*env)->DeleteLocalRef(env, out);
-    amm_meta_free(&meta);
-    return NULL;
+    amm_meta_free(&meta); return NULL;
 #endif
 }
