@@ -2924,7 +2924,7 @@
                     (let ((p (nth pi b0-ps))) (and (equal (str (xa-air-v-param-type p)) "val") (xa-air-opt-licm-tag-p (xa-air-v-param-facts p) "fix"))))))
       (xa-air-opt-sf-ipa-ub s (fx+ (cdr r3) 1) n b0-ps (if ok (put m (cat "ubp:" (xa-air-v-param-name (nth pi b0-ps))) t) m)))))
 ;; True when AIR-L instruction `di` produces a single `i64` result (blocks narrow `i8`/`i16`/`i32` wraparound in `xa-air-r3mb-idx-ub`).
-(def- xa-air-r3mb-i64-def-p (di) -> bool
+(def xa-air-r3mb-i64-def-p (di) -> bool
   (let ((ds (if (null di) nil (xa-air-inst-dsts di))))
     (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64"))))
 ;; Static non-negative upper bound `0 <= op + acc <= U <= 1048576` (else `-1`) for `i64` bounded-index / LUT BCE (`imm`, `and`, `shr >= 44`, `add`, `sar3(and)`).
@@ -2945,14 +2945,6 @@
 (def xa-air-r3mb-lut-cnt-iv ((iv vec) (i i64) (n i64) lv def-m (cnt i64) (umax i64)) (if (fx>= i n) (cons cnt umax) (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (u (if (and (equal (str (xa-air-inst-op ins)) "l.ult") (fx= (xa-list-len as) 2) (equal (nth 1 as) (xa-air-vop lv))) (xa-air-r3mb-idx-ub (nth 0 as) def-m 4 0) -1)) (ok (and (fx>= u 0) (fx<= u 65536)))) (xa-air-r3mb-lut-cnt-iv iv (fx+ i 1) n lv def-m (if ok (fx+ cnt 1) cnt) (if (and ok (fx> u umax)) u umax)))))
 ;; Pick first dominating immutable `len-m` var `lv` with `>= 2` bounded `(l.ult a0 lv)` checks in `bks` (Mode 3C).
 (def xa-air-r3mb-pick-lut (lks bks (h i64) (blocks vec) idom (nb i64) def-m len-m) (if (null lks) nil (let* ((lv (car lks)) (lb (get len-m lv))) (if (or (null lb) (fx= lb h) (not (xa-air-r1-dom-p lb h idom nb))) (xa-air-r3mb-pick-lut (cdr lks) bks h blocks idom nb def-m len-m) (let ((r (xa-air-r3mb-lut-cnt bks blocks lv def-m 0 -1))) (if (and (fx>= (car r) 2) (fx>= (cdr r) 0)) (vec 'lut (cdr r) nil 0 0 0 h nil lv nil) (xa-air-r3mb-pick-lut (cdr lks) bks h blocks idom nb def-m len-m)))))))
-;; Fast post-PTW bounded-index LUT preheader BCE + window-guard entry for `-O2` loops (`xa-air-opt-l-shl-factor-fn`).
-(def xa-air-opt-r3-post-bce-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (at (xa-air-fn-attrs fn)))
-    (if (or (fx< nb 4) (fx> nb 600) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "wproof-body") (xa-air-v-has-attr-p at "ptw-wrap") (not (xa-air-opt-loop-attr-any-p blocks 1 nb "loop-header")) (xa-air-opt-has-handler-p blocks 0 nb) (fx> (xa-air-r3ml-scan-blks blocks 0 nb 'fbip 0) 0)) fn
-      (let* ((f0 (if (fx< (xa-air-r3ml-scan-blks blocks 0 nb 'ult 0) 2) fn (xa-air-r3mb-dom-arena fn)))
-             (f1 (if (fx< (xa-air-r3ml-scan-blks (xa-air-fn-blocks f0) 0 (vec-len (xa-air-fn-blocks f0)) 'ult 0) 2) f0 (xa-air-r3mb-ver-rounds f0 2 t)))
-             (b1 (xa-air-fn-blocks f1)))
-        (if (fx> (vec-len b1) 400) f1 (xa-air-opt-r3-win-guard-fn f1))))))
 ;; Builds block-0 `(l.val.bits p)` + `(l.sar _ 3)` untag instructions for needed entry fixnum params, propagating `ub:` marks.
 (def xa-air-opt-sf-fp0-prep (ps fp0-m vt (tid i64) um f61 f60 ub-m adds)
   (if (null ps) (list um f61 f60 (reverse adds) tid ub-m)
