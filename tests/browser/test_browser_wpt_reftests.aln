@@ -3509,6 +3509,94 @@
                    "w4-css-spec-l4-arm-backslash-newline-no-hang" p)))
     p))
 
+;; Wave 5 WebKit rendering parity regressions (12 checks): :first-letter, generated content & CSS counters,
+;; Selectors-4 :lang()/:open & CSS2 escapes, Grid alignment/auto-fit/fixed tracks, Flexbox wrap/column alignment,
+;; aspect-ratio/fit-content, zero table UA margin + rowspan bg, transforms/box-shadow, and html5-std parity.
+(def- run-wave5-webkit-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((ref-g100 "<!doctype html><html><body style=\"margin:8px\"><div style=\"width:100px;height:100px;background:green\"></div></body></html>")
+         (p (check-wpt "w5-first-letter-color-and-punctuation" nil
+              "<!doctype html><html><head><style>p::first-letter{color:green}</style></head><body style=\"margin:8px\"><p>\"Hello\" world</p></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><p><span style=\"color:green\">\"H</span>ello\" world</p></body></html>"
+              lims p0))
+         (p (check-wpt "w5-generated-content-and-counters-styles" nil
+              "<!doctype html><html><head><style>ol{counter-reset:c}li{counter-increment:c}li::before{content:counter(c,lower-roman) '. '}</style></head><body style=\"margin:8px\"><ol><li>A</li><li>B</li><li>C</li></ol></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><ol><li>i. A</li><li>ii. B</li><li>iii. C</li></ol></body></html>"
+              lims p))
+         (p (check-wpt "w5-counters-nested-scopes" nil
+              "<!doctype html><html><head><style>.s{counter-reset:n}.i{counter-increment:n}.i::before{content:counters(n,'.') ' '}</style></head><body style=\"margin:8px\"><div class=s><div class=i>X<div class=s><div class=i>Y</div></div></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><div class=s><div class=i>1 X<div class=s><div class=i>1.1 Y</div></div></div></div></body></html>"
+              lims p))
+         (p (check-wpt "w5-selectors4-lang-open-and-css2-escapes" nil
+              "<!doctype html><html><head><style>div:lang(\"*-US\"){color:green}.\\31 a{background:green}details:open{border:2px solid green}</style></head><body style=\"margin:8px\"><div lang=\"en-US\" class=\"1a\">OK</div><details open><summary>S</summary></details></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"color:green;background:green\">OK</div><details open style=\"border:2px solid green\"><summary>S</summary></details></body></html>"
+              lims p))
+         (p (check-wpt "w5-grid-justify-align-content-distribution" nil
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"display:grid;width:100px;height:100px;grid-template-columns:40px 40px;grid-template-rows:40px;justify-content:space-between;align-content:center;background:white\"><div style=\"background:green\"></div><div style=\"background:green\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"width:100px;height:100px;background:white;position:relative\"><div style=\"position:absolute;left:0;top:30px;width:40px;height:40px;background:green\"></div><div style=\"position:absolute;left:60px;top:30px;width:40px;height:40px;background:green\"></div></div></body></html>"
+              lims p))
+         (p (check-wpt "w5-grid-autofit-collapse-and-fixed-tracks" nil
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"display:grid;width:100px;grid-template-columns:repeat(auto-fit,50px);justify-content:center\"><div style=\"height:100px;background:green\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"margin-left:25px;width:50px;height:100px;background:green\"></div></body></html>"
+              lims p))
+         (p (check-wpt "w5-flexbox-wrap-align-content-and-column-space-between" nil
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"display:flex;flex-direction:column;justify-content:space-between;width:100px;height:100px\"><div style=\"height:40px;background:green\"></div><div style=\"height:40px;background:green\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"width:100px;height:40px;background:green\"></div><div style=\"width:100px;height:40px;margin-top:20px;background:green\"></div></body></html>"
+              lims p))
+         (p (check-wpt "w5-sizing-fit-content-and-aspect-ratio-pct-height" nil
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"height:200px\"><div style=\"height:50%;aspect-ratio:1/1;background:green\"></div></div></body></html>"
+              ref-g100 lims p))
+         (p (check-wpt "w5-table-zero-ua-margin-explicit-cols-and-rowspan-bg" nil
+              "<!doctype html><html><body style=\"margin:8px\"><table style=\"border-collapse:collapse;width:100px\"><tr><td style=\"width:50px;height:50px;padding:0;background:green\"></td><td style=\"width:50px;height:50px;padding:0;background:green\"></td></tr><tr><td style=\"height:50px;padding:0;background:green\"></td><td style=\"height:50px;padding:0;background:green\"></td></tr></table></body></html>"
+              ref-g100 lims p))
+         (p (check-wpt "w5-transform-translate-and-box-shadow-parity" nil
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"width:100px;height:100px;background:green;transform:translate(10px,10px);box-shadow:0 0 0 4px green\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><div style=\"margin:6px 0 0 6px;width:108px;height:108px;background:green\"></div></body></html>"
+              lims p))
+         (h5-src "<!doctype html><html><head><title>W5</title></head><body><div id='a' class='x y'><p>Hi &amp; bye</p><table><tr><td>1</td></tr></table></div></body></html>")
+         (h5-lim (h5/html-default-limits))
+         (h5-fast (h5/html-parse-opts h5-src h5-lim))
+         (h5-std (h5/html-parse-opts-std h5-src h5-lim))
+         (p (check (and (res/ok-p h5-fast) (res/ok-p h5-std)
+                        (equal (h5/html-serialize (res/ok-val h5-fast)) (h5/html-serialize (res/ok-val h5-std)))
+                        (res/err-p (h5/html-parse-opts-std h5-src (h5/html-limits-i64 16 16 64 16 64))))
+                   "w5-html5-parse-opts-std-exact-parity-and-limit-seal" p))
+         (p (check (and (fx= (css/css-display-id "inline-block") 5)
+                        (fx= (css/css-display-id "table-cell") 9)
+                        (fx= (css/css-display-id "grid") 4)
+                        (fx= (css/css-display-id "bogus-disp") -1)
+                        (fx> (css/css-prop-id "justify-content") 0)
+                        (fx= (c4/c4-unit-kind "rem") 1)
+                        (fx= (c4/c4-unit-kind "deg") 2))
+                   "w5-compact-shared-dispatch-tables" p))
+         ;; Opus 5.5 audit seals: single-pass O(N) counters past 1500 items + hostile inherit + O(popped) 64-name stack,
+         ;; >1023 track distribution, and unquoted-semicolon smuggling vs quoted-semicolon preservation.
+         (h1500 (cat "<!doctype html><style>ol{counter-reset:c}li{counter-increment:c}li::before{content:counter(c) '. '}</style><ol>" (rep-html "<li>x</li>" 1500 (strbuf-new 16384)) "</ol>"))
+         (pg1500 (we/web-render-page-nojs "https://wpt.local/" h1500 "" (map) (map) "" 800 600 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (bs1500 (we/webpage-boxes pg1500))
+         (h-inh (cat "<!doctype html><style>*{counter-reset:inherit;counter-increment:inherit}ol{counter-reset:c}li::before{content:counter(c) '.'}</style>"
+                     (rep-html "<div>" 30 (strbuf-new 256)) "<ol>" (rep-html "<li>x</li>" 400 (strbuf-new 4096)) "</ol>" (rep-html "</div>" 30 (strbuf-new 256))))
+         (pg-inh (we/web-render-page-nojs "https://wpt.local/" h-inh "" (map) (map) "" 800 600 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (h-d64 (cat "<!doctype html><style>div{counter-reset:a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5}b::before{content:counter(a0)}</style>"
+                     (rep-html "<div>" 20 (strbuf-new 128)) (rep-html "<b>x</b>" 500 (strbuf-new 4096)) (rep-html "</div>" 20 (strbuf-new 128))))
+         (pg-d64 (we/web-render-page-nojs "https://wpt.local/" h-d64 "" (map) (map) "" 800 600 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (p (check (and (fx> (len bs1500) 0)
+                        (fx>= (string-find (we/webbox-text (we/at-box bs1500 (fx- (len bs1500) 1))) "1500." 0) 0)
+                        (fx>= (len (we/webpage-boxes pg-inh)) 400)
+                        (fx>= (len (we/webpage-boxes pg-d64)) 1))
+                   "w5-counters-single-pass-1500-inherit-and-deep-pop-seal" p))
+         (hf1100 (cat "<!doctype html><body style='margin:0'><div style='display:flex;flex-direction:column;justify-content:space-between;height:3000px'>"
+                      (rep-html "<div style='height:1px;background:green'></div>" 1100 (strbuf-new 50000)) "</div></body>"))
+         (pg1100 (we/web-render-page-nojs "https://wpt.local/" hf1100 "" (map) (map) "" 800 3200 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (bs1100 (we/webpage-boxes pg1100))
+         (p (check (and (fx>= (len bs1100) 1100)
+                        (fx= (we/webbox-y (we/at-box bs1100 (fx- (len bs1100) 1))) 2999))
+                   "w5-track-distribution-1100-items-no-10bit-overflow" p))
+         (p (check-wpt "w5-pseudo-push-decl-no-semicolon-smuggling-preserves-quoted-semi" nil
+              "<!doctype html><html><head><style>p::before{content:'Hello ';color:red\\3b font-size\\3a 80px}q{quotes:'<;' ';>'}q::before{content:open-quote}q::after{content:close-quote}</style></head><body style=\"margin:8px\"><p>World <q>hi</q></p></body></html>"
+              "<!doctype html><html><body style=\"margin:8px\"><p>Hello World &lt;;hi;&gt;</p></body></html>"
+              lims p)))
+    p))
+
 (def main () -> i64 (!io !try)
   (let* ((lims (lim/browser-default-limits))
          (p 0)
@@ -3539,7 +3627,8 @@
          (p (run-wave3-snapshots-k lims p))
          (p (run-wave3-snapshots-l lims p))
          (p (run-wave3-snapshots-m lims p))
-         (p (run-wave4-webkit-parity lims p)))
+         (p (run-wave4-webkit-parity lims p))
+         (p (run-wave5-webkit-parity lims p)))
     (if (fx< p 0)
       (error "FAIL: test_browser_wpt_reftests failed")
       (progn

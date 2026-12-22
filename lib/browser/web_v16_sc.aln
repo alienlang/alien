@@ -5,7 +5,7 @@
 (module browser.web_v16_sc
   (export CompiledSel SibCache empty-sibcache sibcache-next-sid sibcache-ecnt sibcache-hcnt
           MRes make-mres mres-ok mres-rem mres-sc h5-intern-sel h5-strip-sel
-          v16-selector-valid? v16-compile-selector h5-sel-needs-tix? h5-make-tix
+          v16-selector-valid? v16-filter-valid-rules v16-compile-selector h5-sel-needs-tix? h5-make-tix
           h5-matches-selector? h5-matches-compiled-ctx? h5-query-all-metered h5-query-all
           css-prematch-html-rules v16-nth-matches? v16-match-compound-elem?
           SelNode make-selnode selnode-p selnode-dom-id selnode-uid selnode-tag selnode-attrs
@@ -183,10 +183,9 @@
   ;; Scan semicolon-separated SVG camelCase tag table `tab` to validate exact-case SVG selector suffix `sw`.
   (def- svg-tag-scan ((tab str) (i i64) (tn i64) (sl str) (sw str)) -> bool
     (if (fx>= i tn) (lim/lim-se? sw sl)
-      (let* ((sep (bytes-find-byte tab i 59)) (e (if (fx< sep 0) tn sep)))
-        (if (fx= (fx- e i) (len sl))
-          (let ((ent (sub tab i e)))
-            (if (lim/lim-se? (bytes-ascii-downcase ent) sl) (lim/lim-se? sw ent) (svg-tag-scan tab (fx+ e 1) tn sl sw)))
+      (let* ((sep (bytes-find-byte tab i 59)) (e (if (fx< sep 0) tn sep)) (ln (len sl)))
+        (if (and (fx= (fx- e i) ln) (_cu/ci-match? tab i sl 0 ln))
+          (and (fx= (len sw) ln) (string-eq-at tab i sw))
           (svg-tag-scan tab (fx+ e 1) tn sl sw)))))
   ;; Match an SVG element tag `tg` against selector `want` (exact case for the 37 camelCase SVG tags).
   (def- svg-tag-ok? ((tg str) (want str) (lc str)) -> bool
@@ -237,11 +236,56 @@
       (let ((b (lim/lim-b-at s i)))
         (if (or (fx= b 46) (fx= b 35) (fx= b 91) (fx= b 58) (fx= b 31) (_cu/ws?-2 b)) i
           (simple-tok-end s (if (esc-at? s i n) (css/css-escape-end s i n) (fx+ i 1)) n)))))
-  ;; Walk up to `hops` element ancestors of `nid` for inherited `lang` or `dir` attribute.
+  ;; Walk up to `hops` element ancestors of `nid` for inherited `lang` (`xml:lang` then `lang`) or valid `dir` (`ltr`/`rtl`) attribute.
   (def- h5-inherited-attr ((doc h5/HtmlDoc) (m i64-vec) (nid i64) (attr str) (hops i64)) -> str
     (if (or (fx< nid 0) (fx<= hops 0) (not (nd-el? m nid))) ""
-      (let ((v (h5-attr-val doc nid attr)))
-        (if (and (not (null v)) (fx> (len (css/css-trim v)) 0)) (bytes-ascii-downcase (css/css-trim v)) (h5-inherited-attr doc m (nd m nid 2) attr (fx- hops 1))))))
+      (let* ((is-lang? (lim/lim-se? attr "lang"))
+             (v0 (if is-lang? (h5-attr-val doc nid "xml:lang") nil))
+             (v (if (and (not (null v0)) (fx> (len (css/css-trim v0)) 0)) v0 (h5-attr-val doc nid attr)))
+             (lo (if (null v) "" (bytes-ascii-downcase (css/css-trim v)))))
+        (cond
+          ((fx= (len lo) 0) (h5-inherited-attr doc m (nd m nid 2) attr (fx- hops 1)))
+          ((or is-lang? (lim/lim-se? lo "ltr") (lim/lim-se? lo "rtl")) lo)
+          (t (h5-inherited-attr doc m (nd m nid 2) attr (fx- hops 1)))))))
+  ;; Decode one `:lang(...)` argument item (`<ident>` or quoted `<string>`), returning lowercased range or `nil` if invalid.
+  (def- lang-item-val ((raw str)) -> (? str)
+    (let* ((s (css/css-trim raw))
+           (n (len s)))
+      (if (fx= n 0)
+        nil
+        (let ((b0 (lim/lim-b-at s 0)))
+          (cond
+            ((or (fx= b0 34) (fx= b0 39))
+             (let ((q2 (find-close-quote s 1 n b0)))
+               (if (and (fx= q2 (fx- n 1)) (fx> q2 1)) (bytes-ascii-downcase (css/css-unesc-ident (sub s 1 q2))) nil)))
+            ((and (sel-ident-start-ok? s 0 n) (fx= (simple-tok-end s 0 n) n))
+             (bytes-ascii-downcase (css/css-unesc-ident s)))
+            (t nil))))))
+  ;; Split lowercase language tag/range `s[i..n)` on `'-'` into non-empty subtags.
+  (def- lang-subtags ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let* ((d (_cu/find-char s i n 45)) (e (if (fx< d 0) n d)))
+        (lang-subtags s (if (fx< d 0) n (fx+ d 1)) n (cons (sub s i e) acc)))))
+  ;; RFC 4647 §3.3.2 Extended Filtering match of element subtags `cs` against language range subtags `rs` (`mode`: 0=first, 1=next, 2=search).
+  (def- lang-ext-match? ((cs (list str)) (rs (list str)) (mode i64)) -> bool
+    (cond ((null rs) t)
+          ((and (fx= mode 1) (lim/lim-se? (car rs) "*")) (lang-ext-match? cs (cdr rs) 1))
+          ((null cs) nil)
+          ((or (lim/lim-se? (car cs) (car rs)) (and (fx= mode 0) (lim/lim-se? (car rs) "*")))
+           (lang-ext-match? (cdr cs) (cdr rs) 1))
+          ((or (fx= mode 0) (fx= (len (car cs)) 1)) nil)
+          (t (lang-ext-match? (cdr cs) rs 2))))
+  ;; Validate (`val?=t`) or match (`val?=nil` against pre-split `cs`) comma-separated Selectors 4 `:lang(...)` list `s[i..n)`.
+  (def- lang-list-go ((cs (list str)) (s str) (i i64) (n i64) (val? bool)) -> bool
+    (let* ((cm (find-top-comma s i n 0))
+           (e (if (fx< cm 0) n cm))
+           (rng (lang-item-val (sub s i e))))
+      (cond
+        (val?
+         (cond ((null rng) nil) ((fx< cm 0) t) (t (lang-list-go cs s (fx+ cm 1) n t))))
+        ((and (not (null rng)) (fx> (len rng) 0) (lang-ext-match? cs (lang-subtags rng 0 (len rng) nil) 0)) t)
+        ((fx< cm 0) nil)
+        (t (lang-list-go cs s (fx+ cm 1) n nil)))))
   ;; Two-pass fill of `(index, total)` pairs in `v` for all element children of one parent using injective `(tag<<2)+ns` keys.
   (def- tix-fill ((m i64-vec) (c i64) (first i64) (cnts (map i64 i64)) (v !i64-vec) (pass2? bool)) -> !i64-vec
     (cond ((fx< c 0) (if pass2? v (tix-fill m first first cnts v t)))
@@ -424,7 +468,7 @@
              (p (h5-count-same m (nd m nid (if fwd? 3 4)) t0 ns fwd? stop1? 0 rem))
              (p2 (if (and (fx= b0 111) (fx= (car p) 0)) (h5-count-same m (nd m nid 3) t0 ns t t 0 (cdr p)) p)))
         (cons (if stop1? (fx= (car p2) 0) (and (fx>= (car p2) 0) (nth-matches? arg (fx+ (car p2) 1)))) (cdr p2)))))
-  ;; Map ASCII-lowercased pseudo-class name `nm` and call form `fn?` to a compact dispatch ID (`0` if invalid).
+  ;; Map ASCII-lowercased pseudo-class name `nm` and call form `fn?` to a compact dispatch ID (`0` if invalid, `22` for CSS2.1 single-colon pseudo-elements).
   (def- pseudo-id ((nm str) (fn? bool)) -> i64
     (cond
       ((fx< (len nm) 2) 0)
@@ -432,14 +476,15 @@
        (let ((k (lim/tbl-u8 ";nth-child=10;nth-last-child=10;nth-of-type=11;nth-last-of-type=11;nth-col=20;nth-last-col=20;not=12;is=13;where=13;matches=13;-webkit-any=13;has=14;lang=15;dir=16;host=18;host-context=18;current=18;state=19;heading=19;active-view-transition-type=19;" nm)))
          (if (fx< k 0) 0 k)))
       (t
-       (let ((k (lim/tbl-u8 ";root=01;scope=01;empty=02;first-child=03;last-child=03;only-child=03;first-of-type=04;last-of-type=04;only-of-type=04;defined=05;checked=06;disabled=07;enabled=08;link=09;any-link=09;" nm)))
+       (let ((k (lim/tbl-u8 ";root=01;scope=01;empty=02;first-child=03;last-child=03;only-child=03;first-of-type=04;last-of-type=04;only-of-type=04;defined=05;checked=06;disabled=07;enabled=08;link=09;any-link=09;open=21;" nm)))
          (cond ((fx>= k 0) k)
-               ((lim/tbl-has? ";active;active-view-transition;after;autofill;before;blank;buffering;closed;current;default;first-letter;first-line;focus;focus-visible;focus-within;fullscreen;future;has-slotted;heading;host;hover;in-range;indeterminate;invalid;local-link;modal;muted;open;optional;out-of-range;past;paused;picture-in-picture;placeholder-shown;playing;popover-open;read-only;read-write;required;seeking;stalled;target;target-current;target-within;user-invalid;user-valid;valid;visited;volume-locked;xr-overlay;-webkit-autofill;" nm) 17)
+               ((lim/tbl-has? ";before;after;first-letter;first-line;" nm) 22)
+               ((lim/tbl-has? ";active;active-view-transition;autofill;blank;buffering;closed;current;default;focus;focus-visible;focus-within;fullscreen;future;has-slotted;heading;host;hover;in-range;indeterminate;invalid;local-link;modal;muted;optional;out-of-range;past;paused;picture-in-picture;placeholder-shown;playing;popover-open;read-only;read-write;required;seeking;stalled;target;target-current;target-within;user-invalid;user-valid;valid;visited;volume-locked;xr-overlay;-webkit-autofill;" nm) 17)
                (t 0))))))
   ;; Step-budgeted pseudo-class evaluator threading shared `(rem, sc)` across `:not`/`:is`/`:where`/`:has`.
   (def- match-pseudo? ((doc h5/HtmlDoc) (tix i64-vec) (nid i64) (ps str) (depth i64) (rem i64) (sc SibCache)) -> MRes
     (if (fx<= rem 0) (mr0 sc)
-      (let* ((rem1 (fx- rem 1)) (m (h5/html-doc-mem doc)) (par (nd m nid 2)) (lo (bytes-ascii-downcase ps))
+      (let* ((rem1 (fx- rem 1)) (m (h5/html-doc-mem doc)) (par (nd m nid 2)) (lo (css/css-fast-lo ps))
              (lp (_cu/find-char lo 0 (len lo) 40)) (nm (if (fx< lp 0) lo (sub lo 0 lp)))
              (arg (if (and (fx>= lp 0) (fx> (len lo) (fx+ lp 1)) (fx= (lim/lim-b-at lo (fx- (len lo) 1)) 41)) (sub ps (fx+ lp 1) (fx- (len ps) 1)) ""))
              (pid (pseudo-id nm (fx>= lp 0))))
@@ -460,9 +505,11 @@
                           (if (fx= pid 5) (fx< (_cu/find-char tg 0 (len tg) 45) 0)
                             (and (fx= (nd m nid 5) 0) (or (lim/lim-se? tg "a") (lim/lim-se? tg "area")) (not (null (h5-attr-val doc nid "href")))))))
                  ((6 7 8) (let ((hv (not (null (h5-attr-val doc nid (if (fx= pid 6) "checked" "disabled")))))) (if (fx= pid 8) (not hv) hv)))
-                 ((15 16) (let ((cur (h5-inherited-attr doc m nid (if (fx= pid 15) "lang" "dir") 64)) (want (bytes-ascii-downcase (css/css-trim arg))))
-                            (if (fx= pid 16) (lim/lim-se? (if (lim/lim-se? cur "rtl") "rtl" "ltr") want)
-                              (and (fx> (len want) 0) (or (lim/lim-se? cur want) (and (fx> (len cur) (len want)) (string-eq-at cur 0 want) (fx= (lim/lim-b-at cur (len want)) 45)))))))
+                 ((15 16) (let ((cur (h5-inherited-attr doc m nid (if (fx= pid 15) "lang" "dir") 64)))
+                            (if (fx= pid 16) (lim/lim-se? (if (lim/lim-se? cur "rtl") "rtl" "ltr") (css/css-fast-lo (css/css-trim arg)))
+                              (and (fx> (len cur) 0) (fx> (len arg) 0) (lang-list-go (lang-subtags cur 0 (len cur) nil) arg 0 (len arg) nil)))))
+                 ((21) (let ((tg (h5/html-tag-name doc nid)))
+                         (and (fx= (nd m nid 5) 0) (or (lim/lim-se? tg "details") (lim/lim-se? tg "dialog")) (not (null (h5-attr-val doc nid "open"))))))
                  (else nil)) rem1 sc))))))
   ;; End index of a pseudo-class token starting at `s[i]` (after `:`), consuming balanced `(...)` when present.
   (def- pseudo-end ((s str) (i i64) (n i64)) -> i64
@@ -566,16 +613,28 @@
   (def- pseudo-nm-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
       (let ((b (lim/lim-b-at s i))) (if (or (_cu/ascii-alpha? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)) (pseudo-nm-end s (fx+ i 1) n) i))))
-  ;; Validate pseudo-class at `s[i]` (after `:`) at nesting `dep`; return end index or `-1`.
+  ;; Validate bracketed attribute selector body `s[a..b)` (rejects empty/malformed RHS such as `[title~=]`).
+  (def- attr-body-valid? ((s str) (a i64) (b i64)) -> bool
+    (let* ((tr (css/css-trim (sub s a b))) (n (len tr)) (eqp (_cu/find-char tr 0 n 61)))
+      (cond ((fx= n 0) nil)
+            ((fx< eqp 0) t)
+            (t (let* ((op (if (fx> eqp 0) (lim/lim-b-at tr (fx- eqp 1)) 0))
+                      (has-op (fx>= (bytes-find-byte "~|^$*" 0 op) 0))
+                      (kn (css/css-trim (sub tr 0 (if has-op (fx- eqp 1) eqp)))))
+                 (and (fx> (len kn) 0) (fx>= (car (parse-attr-rhs (sub tr (fx+ eqp 1) n))) 0)))))))
+  ;; Validate pseudo-class at `s[i]` (after `:`) at nesting `dep`; return end index or `-1` (CSS2.1 pseudo-elements must end the arm).
   (def- sel-pseudo-valid-end ((s str) (i i64) (n i64) (dep i64)) -> i64
     (let* ((pe (pseudo-nm-end s i n)) (fn? (and (fx< pe n) (fx= (lim/lim-b-at s pe) 40)))
            (id (if (fx= pe i) 0 (pseudo-id (bytes-ascii-downcase (sub s i pe)) fn?))))
-      (cond ((fx= id 0) -1) ((not fn?) pe)
+      (cond ((fx= id 0) -1)
+            ((fx= id 22) (if (fx>= (css/css-trim-l s pe n) n) pe -1))
+            ((not fn?) pe)
             (t (let ((rp (find-close-paren s (fx+ pe 1) n 1)))
                  (if (fx< rp 0) -1
                    (let* ((in (sub s (fx+ pe 1) rp)) (has? (fx= id 14))
                           (ok (cond ((or (fx= id 10) (fx= id 11) (fx= id 20)) (nth-eval in 0))
-                                    ((or (fx= id 15) (fx= id 16) (fx= id 19)) (fx> (len (css/css-trim in)) 0))
+                                    ((fx= id 15) (lang-list-go nil in 0 (len in) t))
+                                    ((or (fx= id 16) (fx= id 19)) (fx> (len (css/css-trim in)) 0))
                                     ((fx= id 13) (and (fx< (fxand dep 15) 8) (fx> (len (css/css-trim in)) 0) (or (fx< dep 16) (fx< (string-find (bytes-ascii-downcase in) ":has(" 0) 0))))
                                     (t (and (fx< (fxand dep 15) 8) (not (and has? (fx>= dep 16))) (sel-list-valid-go s (fx+ pe 1) rp (fxor (fx+ dep 1) (if has? 16 0)) has?))))))
                      (if ok (fx+ rp 1) -1))))))))
@@ -585,7 +644,7 @@
       (let* ((b (lim/lim-b-at s i))
              (nx (cond
                    ((fx= b 31) (if (fx> (sel-sep-kind s (fx+ i 1) n) 0) (fxor (fxshl (fx+ i 1) 2) st) -1))
-                   ((fx= b 91) (let ((j (css/css-trim-l s (fx+ i 1) n))) (if (or (fx>= j n) (fx= (lim/lim-b-at s j) 93)) -1 (let ((e (scan-q-delim s j n 4096 0 3))) (if (fx< e 0) -1 (fxshl e 2))))))
+                   ((fx= b 91) (let ((j (css/css-trim-l s (fx+ i 1) n))) (if (or (fx>= j n) (fx= (lim/lim-b-at s j) 93)) -1 (let ((e (scan-q-delim s j n 4096 0 3))) (if (or (fx< e 0) (not (attr-body-valid? s j (fx- e 1)))) -1 (fxshl e 2))))))
                    ((fx= b 58) (let ((pe (sel-pseudo-valid-end s (fx+ i 1) n dep))) (if (fx< pe 0) -1 (fxshl pe 2))))
                    ((or (fx= b 46) (fx= b 35)) (if (not (sel-ident-start-ok? s (fx+ i 1) n)) -1 (fxor (fxshl (if (esc-at? s (fx+ i 1) n) (css/css-escape-end s (fx+ i 1) n) (fx+ i 2)) 2) 3)))
                    ((fx> (comb-id b) 1) (if (fx= st 2) -1 (fxor (fxshl (fx+ i 1) 2) 2)))
@@ -603,6 +662,28 @@
   ;; True when `sel` is a valid CSS Selectors Level 4 selector list within 2,048 bytes.
   (def v16-selector-valid? ((sel str)) -> bool
     (let ((tr (css/css-trim sel))) (and (fx> (len tr) 0) (fx<= (len tr) 2048) (sel-list-valid-go tr 0 (len tr) 0 nil))))
+  ;; True when `sel` is a syntactically valid `::pseudo-element` selector (allowed as a sibling arm in CSS rulesets without invalidating the group).
+  (def- css-pe-arm? ((sel str)) -> bool
+    (let* ((tr (css/css-trim sel)) (n (len tr)) (dc (string-find tr "::" 0)))
+      (and (fx>= dc 0) (fx< (fx+ dc 2) n)
+           (let ((pe (pseudo-nm-end tr (fx+ dc 2) n)))
+             (and (fx> pe (fx+ dc 2)) (fx= pe n)
+                  (lim/tbl-has? ";before;after;first-letter;first-line;marker;selection;placeholder;backdrop;file-selector-button;" (bytes-ascii-downcase (sub tr (fx+ dc 2) pe)))
+                  (or (fx= dc 0) (sel-arm-valid-go tr 0 dc 2 0)))))))
+  ;; Scan one contiguous ruleset group sharing `decls` pointer `d0`, returning `(new-acc . rest)`.
+  (def- filter-grp-go ((crs (list css/CssRule)) (d0 (list css/CssDecl)) (ok? bool) (acc0 (list css/CssRule)) (kept (list css/CssRule)))
+      -> (pair (list css/CssRule) (list css/CssRule))
+    (if (or (null crs) (not (eq (css/cssrule-decls (car crs)) d0))) (cons (if ok? kept acc0) crs)
+      (let* ((r (car crs)) (sel (css/cssrule-selector r)) (v? (v16-selector-valid? sel)))
+        (filter-grp-go (cdr crs) d0 (and ok? (or v? (css-pe-arm? sel))) acc0 (if (and ok? v?) (cons r kept) kept)))))
+  ;; Filter stylesheet rules dropping any comma-separated ruleset group containing an invalid selector arm (CSS2.1 §4.1.7).
+  (def- filter-valid-go ((crs (list css/CssRule)) (acc (list css/CssRule))) -> (list css/CssRule)
+    (if (null crs) (reverse acc)
+      (let ((gr (filter-grp-go crs (css/cssrule-decls (car crs)) t acc acc)))
+        (filter-valid-go (cdr gr) (car gr)))))
+  ;; Return stylesheet rules with invalid selector lists atomically dropped (CSS2.1 §4.1.7 / Selectors 4 §3.1).
+  (def v16-filter-valid-rules ((crs (list css/CssRule))) -> (list css/CssRule)
+    (filter-valid-go crs nil))
   ;; Pre-compiled CSS selector list: one reversed `(combinator . compound)` list per comma arm.
   (type CompiledSel (list (list (pair i64 str))))
   ;; Validate and parse comma-separated selector arms in `s[i, n)` into a `CompiledSel`.
@@ -661,20 +742,22 @@
   (def- cpx-pf-comp ((hdoc h5/HtmlDoc) (q? bool) (anc? bool) (s str) (i i64) (n i64) (pf PfRes)) -> PfRes
     (if (fx>= i n) pf
       (let* ((b (lim/lim-b-at s i)) (am (pfres-am pf)) (sf (pfres-sf pf)) (rts (pfres-rts pf)) (want (pfres-want pf))
+             (id-cl? (or (fx= b 46) (fx= b 35)))
+             (sp? (or id-cl? (fx= b 42) (fx= b 31) (fx= b 91) (fx= b 58)))
              (ni (cond
                    ((or (fx= b 42) (fx= b 31)) (fx+ i 1))
                    ((fx= b 91) (let ((rb (find-close-brack s (fx+ i 1) n 0))) (if (fx< rb 0) n (fx+ rb 1))))
                    ((fx= b 58) (pseudo-end s (fx+ i 1) n))
-                   ((or (fx= b 46) (fx= b 35)) (simple-tok-end s (fx+ i 1) n))
+                   (id-cl? (simple-tok-end s (fx+ i 1) n))
                    (t (let ((e (simple-tok-end s i n))) (if (fx> e i) e (fx+ i 1))))))
              (pf1
                (cond
-                 ((and (or (fx= b 46) (fx= b 35)) anc? (fx> ni (fx+ i 1)))
+                 ((and id-cl? anc? (fx> ni (fx+ i 1)))
                   (let* ((tok (sub s (fx+ i 1) ni)) (bits (if q? 0 (cpx-fnv tok 0 (len tok) (if (fx= b 46) 2166136261 84696351))))
-                         (rk (cat (if (fx= b 46) "." "#") (if q? (bytes-ascii-downcase tok) tok))))
+                         (rk (cat (if (fx= b 46) "." "#") (if q? (css/css-fast-lo tok) tok))))
                     (make-pfres (fxor am bits) (fxor sf (fxshl (if (fx= b 46) 8 16) 21)) (cons rk rts) (mb-p want rk))))
-                 ((and (not (or (fx= b 91) (fx= b 58) (fx= b 42) (fx= b 31) (fx= b 46) (fx= b 35))) (fx= i 0) (fx> ni 0))
-                  (let* ((lc (bytes-ascii-downcase (sub s 0 ni))) (tid (h5/html-tag-id-of hdoc lc)))
+                 ((and (not sp?) (fx= i 0) (fx> ni 0))
+                  (let* ((lc (css/css-fast-lo (sub s 0 ni))) (tid (h5/html-tag-id-of hdoc lc)))
                     (cond ((fx< tid 0) (make-pfres 0 (fxand sf -2097152) nil want))
                           (anc? (let ((rk (cat "t:" lc)))
                                   (make-pfres (fxor am (h5/html-tag-bit tid)) (fxor sf (fxshl 32 21)) (cons rk rts) (mb-p want rk))))
@@ -746,17 +829,18 @@
   (def- cpx-set-f ((f CpxFrame) (rid i64) (v i64)) -> CpxFrame
     (let ((meta (cpxframe-meta f)) (pc (cpxframe-pc f)))
       (if (and (fx< (fxand meta 1048575) 128) (fx< (len pc) 2048)) (make-cpxframe meta (cpxframe-acls f) (mi-p pc rid v)) f)))
-  ;; Unwind `rev` frames into `stk`, evaluating uncached ancestor frames for rule `rid` (single back-edge).
+  ;; Unwind `rev` frames into `stk`, evaluating uncached ancestor frames for rule `rid` (single back-edge, zero per-step `CpxSt` alloc).
   (def- cpx-memo-fill ((hdoc h5/HtmlDoc) (m i64-vec) (tix i64-vec) (stk (list CpxFrame)) (rev (list CpxFrame)) (cur i64) (rid i64) (arm (list (pair i64 str))) (cap i64) (sc SibCache)) -> CpxSt
     (if (null rev) (make-cpxst nil cur cap sc stk)
-      (let* ((f (car rev))
-             (st1 (cond ((fx= cur 1) (make-cpxst nil 1 cap sc (cons (cpx-set-f f rid 1) stk)))
-                        ((or (fx< cur 0) (fx<= cap 0)) (make-cpxst nil -1 0 sc (cons f stk)))
-                        (t (let* ((ma (match-parts? hdoc m tix (fxshr (cpxframe-meta f) 20) (cdr arm) 0 cap -1 sc))
-                                  (ok (mres-ok ma)) (rem2 (mres-rem ma)) (sc2 (mres-sc ma)))
-                             (if (and (not ok) (fx<= rem2 0)) (make-cpxst nil -1 0 sc2 (cons f stk))
-                               (let ((v (if ok 1 0))) (make-cpxst nil v rem2 sc2 (cons (cpx-set-f f rid v) stk)))))))))
-        (cpx-memo-fill hdoc m tix (cpxst-astk st1) (cdr rev) (cpxst-wh st1) rid arm (cpxst-rem st1) (cpxst-sc st1)))))
+      (let ((f (car rev)))
+        (cond
+          ((fx= cur 1) (cpx-memo-fill hdoc m tix (cons (cpx-set-f f rid 1) stk) (cdr rev) 1 rid arm cap sc))
+          ((or (fx< cur 0) (fx<= cap 0)) (cpx-memo-fill hdoc m tix (cons f stk) (cdr rev) -1 rid arm 0 sc))
+          (t (let* ((ma (match-parts? hdoc m tix (fxshr (cpxframe-meta f) 20) (cdr arm) 0 cap -1 sc))
+                    (ok (mres-ok ma)) (rem2 (mres-rem ma)) (sc2 (mres-sc ma))
+                    (exh? (and (not ok) (fx<= rem2 0))) (v (if ok 1 0)))
+               (cpx-memo-fill hdoc m tix (cons (if exh? f (cpx-set-f f rid v)) stk) (cdr rev)
+                 (if exh? -1 v) rid arm (if exh? 0 rem2) sc2)))))))
   ;; Walk `stk` down to the deepest cached frame for `rid`, then unwind via `cpx-memo-fill` (single back-edge).
   (def- cpx-memo-find ((hdoc h5/HtmlDoc) (m i64-vec) (tix i64-vec) (stk (list CpxFrame)) (rev (list CpxFrame)) (rid i64) (arm (list (pair i64 str))) (cap i64) (sc SibCache)) -> CpxSt
     (cond ((null stk) (cpx-memo-fill hdoc m tix nil rev 0 rid arm cap sc))
@@ -890,8 +974,9 @@
                (let ((cp (_cu/find-char inner 0 in-n 58)))
                  (if (fx>= cp 0)
                    (if (and (fx> (len (css/css-trim (sub inner (fx+ cp 1) in-n))) 0)
-                            (lim/tbl-has? ";align-items;aspect-ratio;background;background-color;background-image;border;border-radius;bottom;box-shadow;clear;clip;clip-path;color;column-gap;content;direction;display;filter;flex;flex-basis;flex-direction;flex-grow;flex-shrink;flex-wrap;float;font-family;font-size;font-weight;gap;grid-area;grid-column;grid-row;grid-template;grid-template-areas;grid-template-columns;grid-template-rows;height;justify-content;left;line-height;margin;max-height;max-width;min-height;min-width;object-fit;opacity;overflow;overflow-x;overflow-y;padding;position;right;row-gap;text-align;top;transform;visibility;white-space;width;z-index;"
-                                          (css/css-trim (sub inner 0 cp)))) 1 0)
+                            (let ((pid (css/css-prop-id (css/css-trim (sub inner 0 cp)))))
+                              (and (fx>= pid 1) (fx<= pid 78)
+                                   (not (fx= (fxand (if (fx< pid 58) 143904019545848942 1500145) (fxshl 1 (if (fx< pid 58) pid (fx- pid 58)))) 0))))) 1 0)
                    (supports-go inner (fx+ d 1)))))))
           (t
            (let ((pk (sup-op s n)))

@@ -6,7 +6,7 @@
   (import common_util :as _cu)
   (import browser.limits :as lim)
   (import browser.web_v17 :as w17)
-  (export css-color4-rgba c4-tab-k c4-mq-len-cmp c4-mq-ratio-cmp c4-mq-res-cmp c4-exact-zero? c4-unit-start c4-parse-milli c4-parse-micro c4-progress-pct C4-INT-NONE c4-eval-css-int c4-angle-udeg)
+  (export css-color4-rgba c4-tab-k c4-unit-kind c4-mq-len-cmp c4-mq-ratio-cmp c4-mq-res-cmp c4-exact-zero? c4-unit-start c4-parse-milli c4-parse-micro c4-progress-pct C4-INT-NONE c4-eval-css-int c4-angle-udeg)
 
   ;; True when every byte in `s[i..n)` is ASCII lowercase `a..z`.
   (def- all-alpha-lower? ((s str) (i i64) (n i64)) -> bool
@@ -16,11 +16,32 @@
   (def- b64n ((s str) (i i64) (k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (let ((c (lim/lim-b-at s i))) (b64n s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 6) (fx- c (if (fx> c 92) 49 48)))))))
 
-  ;; Lookup ASCII-lowercase named/system CSS Color 4 color, returning `0xRRGGBBFF` or `-1`.
+  ;; Search alias-grouped named-color table `tab` for exact `|key` followed by `|` or `~`, returning index of `~` + 1 or `-1`.
+  (def- find-named-go ((tab str) (pat str) (pn i64) (pos i64)) -> i64
+    (let ((p (string-find tab pat pos)))
+      (if (fx< p 0) -1
+        (let ((nb (lim/lim-b-at tab (fx+ p pn))))
+          (if (or (fx= nb 124) (fx= nb 126))
+            (fx+ (bytes-find-byte tab (fx+ p pn) 126) 1)
+            (find-named-go tab pat pn (fx+ p 1)))))))
+
+  ;; Compress lowercase color key `k` using `|`-delimited dictionary `d[i..n)` (`code` = `'A'..`).
+  (def- enc-cname ((k str) (d str) (i i64) (n i64) (code i64)) -> str
+    (if (fx>= i n) k
+      (let* ((sep (bytes-find-byte d i 124)) (e (if (fx< sep 0) n sep))
+             (tok (sub d i e)) (p (string-find k tok 0)))
+        (if (fx< p 0) (enc-cname k d (fx+ e 1) n (fx+ code 1))
+          (enc-cname (cat (cat (sub k 0 p) (bytes-byte code)) (sub k (fx+ p (len tok)) (len k))) d i n code)))))
+
+  ;; Lookup ASCII-lowercase named/system CSS Color 4 color (folding `grey` -> `gray`), returning `0xRRGGBBFF` or `-1`.
   (def- find-named ((key str) (kn i64)) -> i64
-    (let* ((tab "|accentcolor~07SG|accentcolortext~pppp|activeborder~MWIg|activecaption~pppp|activetext~pa00|aliceblue~m?Sp|antiquewhite~o_`G|appworkspace~pppp|aqua~0?pp|aquamarine~OppD|azure~m?pp|background~pppp|beige~nOGL|bisque~poC4|black~0000|blanchedalmond~po`=|blue~003p|blueviolet~RR`R|brown~YBXZ|burlywood~h[R7|buttonborder~MWIg|buttonface~m?3a|buttonhighlight~m?3a|buttonshadow~m?3a|buttontext~0000|cadetblue~GjkP|canvas~pppp|canvastext~0000|captiontext~0000|chartreuse~Opm0|chocolate~eVTN|coral~phn@|cornflowerblue~I9G^|cornsilk~ppSL|crimson~h1@m|cyan~0?pp|darkblue~002;|darkcyan~08_;|darkgoldenrod~_8H;|darkgray~ZJVY|darkgreen~06@0|darkgrey~ZJVY|darkkhaki~`KM[|darkmagenta~Ra2;|darkolivegreen~EF]`|darkorange~pia0|darkorchid~VC;<|darkred~Ra00|darksalmon~kIIk|darkseagreen~Slc?|darkslateblue~B3g;|darkslategray~;en?|darkslategrey~;en?|darkturquoise~0<lA|darkviolet~U03C|deeppink~pbBC|deepskyblue~0;pp|dimgray~JFUY|dimgrey~JFUY|dodgerblue~7Y3p|field~pppp|fieldtext~0000|firebrick~]R8R|floralwhite~pp[a|forestgreen~8X]R|fuchsia~pa3p|gainsboro~h=dL|ghostwhite~o?Sp|gold~pnL0|goldenrod~gZDP|gray~P820|graytext~KFf^|green~0800|greenyellow~[Om`|grey~P820|highlight~07SG|highlighttext~pppp|honeydew~m?pa|hotpink~pgVe|inactiveborder~MWIg|inactivecaption~pppp|inactivecaptiontext~KFf^|indianred~dEbL|indigo~Ba22|infobackground~pppp|infotext~0000|ivory~pppa|khaki~m>J<|lavender~j_Kk|lavenderblush~pp3f|lawngreen~O?a0|lemonchiffon~pp[=|lightblue~[MSV|lightcoral~m820|lightcyan~i?pp|lightgoldenrodyellow~o`[B|lightgray~en?C|lightgreen~T>k@|lightgrey~en?C|lightpink~plK1|lightsalmon~pk1k|lightseagreen~8;:Z|lightskyblue~Qmlk|lightslategray~MiRI|lightslategrey~MiRI|lightsteelblue~]<CN|lightyellow~pppP|lime~0?m0|limegreen~<]ec|linen~o`3V|linktext~003_|magenta~pa3p|mark~ppm0|marktext~0000|maroon~P000|mediumaquamarine~I]gZ|mediumblue~003=|mediumorchid~_UGC|mediumpurple~Th3K|mediumseagreen~?;=b|mediumslateblue~NgS_|mediumspringgreen~0?ZJ|mediumturquoise~B=7<|mediumvioletred~bbF5|menu~pppp|menutext~0000|midnightblue~6AUa|mintcream~nOpk|mistyrose~poCQ|moccasin~poBf|navajowhite~pnk^|navy~0020|oldlace~pOGV|olive~P800|olivedrab~JiiS|orange~pkD0|orangered~peD0|orchid~gW3F|palegoldenrod~l_RZ|palegreen~V?_H|paleturquoise~[ol_|palevioletred~gh2C|papayawhip~popE|peachpuff~pnZj|peru~dHDp|pink~pm3;|plum~hJ3M|powderblue~]>3V|purple~P020|rebeccapurple~IS>I|red~pa00|rosybrown~`8o?|royalblue~@FWQ|saddlebrown~ReDC|salmon~oX1c|sandybrown~n:AP|scrollbar~pppp|seagreen~;X^G|seashell~ppG_|selecteditem~07SG|selecteditemtext~pppp|sienna~X58^|silver~a<30|skyblue~Qml[|slateblue~JU[=|slategray~L82@|slategrey~L82@|snow~pp[k|springgreen~0?np|steelblue~AX:e|tan~e[B<|teal~0820|thistle~g;pH|threeddarkshadow~MWIg|threedface~m?3a|threedhighlight~MWIg|threedlightshadow~MWIg|threedshadow~MWIg|tomato~pg=7|turquoise~@>3@|violet~lX;_|visitedtext~EAZ;|wheat~nMkd|white~pppp|whitesmoke~nOGf|window~pppp|windowframe~MWIg|windowtext~0000|yellow~ppm0|yellowgreen~V]ec|")
-           (p (string-find tab (cat (cat "|" key) "~") 0)))
-      (if (fx< p 0) -1 (fxor (fxshl (b64n tab (fx+ p (fx+ kn 2)) 4 0) 8) 255))))
+    (let* ((gp (string-find key "grey" 0))
+           (k0 (if (fx< gp 0) key (cat (cat (sub key 0 gp) "gray") (sub key (fx+ gp 4) kn))))
+           (d "light|green|blue|dark|text|medium|active|goldenrod|turquoise|in|gray|te|button|threed|violet|yellow|or|caption|hi|shadow|al|an|brown|la|er|purple")
+           (k1 (enc-cname k0 d 0 (len d) 65))
+           (tab "|accentcolQ|SghA|selecLdiLm~07SG|accentcolQE|GR|appwQkspace|background|cVvas|field|SghAE|JGR|Jfobackground|menu|scrollbar|selecLdiLmE|wSL|wJdow~pppp|GbQdY|MbQdY|JGbQdY|NDT|NSghA|NAT|NT|wJdowframe~MWIg|GE|red~pa00|UiceC~m?Sp|VtiquewSL~o_`G|aqua|cyV~0?pp|aquamarJe~OppD|azure~m?pp|beige~nOGL|bisque~poC4|bXck|ME|cVvasE|RE|fieldE|JfoE|markE|menuE|wJdowE~0000|blVchedUmond~po`=|C~003p|CO~RR`R|W~YBXZ|burlywood~h[R7|Mface|MSghA|MT|Nface~m?3a|cadetC~GjkP|chartreuse~Opm0|chocoXL~eVTN|cQU~phn@|cQnflowYC~I9G^|cQnsilk~ppSL|crimson~h1@m|DC~002;|DcyV~08_;|DH~_8H;|DK~ZJVY|DB~06@0|Dkhaki~`KM[|Dmagenta~Ra2;|DoliveB~EF]`|DQVge~pia0|DQcSd~VC;<|Dred~Ra00|DsUmon~kIIk|DseaB~Slc?|DsXLC~B3g;|DsXLK~;en?|DI~0<lA|DO~U03C|deeppJk~pbBC|deepskyC~0;pp|dimK~JFUY|dodgYC~7Y3p|firebrick~]R8R|flQUwSL~pp[a|fQestB~8X]R|fuchsia|magenta~pa3p|gaJsbQo~h=dL|ghostwSL~o?Sp|gold~pnL0|H~gZDP|K~P820|KE|JGRE~KFf^|B~0800|BP~[Om`|honeydew~m?pa|hotpJk~pgVe|JdiVred~dEbL|Jdigo~Ba22|ivQy~pppa|khaki~m>J<|XvendY~j_Kk|XvendYblush~pp3f|XwnB~O?a0|lemoncSffon~pp[=|AC~[MSV|AcQU~m820|AcyV~i?pp|AHP~o`[B|AK~en?C|AB~T>k@|ApJk~plK1|AsUmon~pk1k|AseaB~8;:Z|AskyC~Qmlk|AsXLK~MiRI|AsLelC~]<CN|AP~pppP|lime~0?m0|limeB~<]ec|lJen~o`3V|lJkE~003_|mark|P~ppm0|maroon~P000|FaquamarJe~I]gZ|FC~003=|FQcSd~_UGC|FZ~Th3K|FseaB~?;=b|FsXLC~NgS_|FsprJgB~0?ZJ|FI~B=7<|FOred~bbF5|midnightC~6AUa|mJtcream~nOpk|mistyrose~poCQ|moccasJ~poBf|navajowSL~pnk^|navy~0020|oldXce~pOGV|olive~P800|olivedrab~JiiS|QVge~pkD0|QVgYed~peD0|QcSd~gW3F|pUeH~l_RZ|pUeB~V?_H|pUeI~[ol_|pUeOred~gh2C|papayawSp~popE|peachpuff~pnZj|pYu~dHDp|pJk~pm3;|plum~hJ3M|powdYC~]>3V|Z~P020|rebeccaZ~IS>I|rosyW~`8o?|royUC~@FWQ|saddleW~ReDC|sUmon~oX1c|sVdyW~n:AP|seaB~;X^G|seashell~ppG_|sienna~X58^|silvY~a<30|skyC~Qml[|sXLC~JU[=|sXLK~L82@|snow~pp[k|sprJgB~0?np|sLelC~AX:e|tV~e[B<|LU~0820|tSstle~g;pH|tomato~pg=7|I~@>3@|O~lX;_|visiLdE~EAZ;|wheat~nMkd|wSLsmoke~nOGf|PB~V]ec|")
+           (vo (find-named-go tab (cat "|" k1) (fx+ (len k1) 1) 0)))
+      (if (fx< vo 0) -1 (fxor (fxshl (b64n tab vo 4 0) 8) 255))))
 
   ;; Parse unsigned exponent integer saturated at `10^12`, returning packed `(acc << 19) | end`.
   (def- p-exp-int ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -100,6 +121,10 @@
               ((and (fx> num-scale 0) (fx= e n))
                (_cu/clampi (if (fx= num-scale 1000000) v (mul-div-safe v num-scale 1000000)) -100000000000 100000000000))
               (t -200000000000)))))
+
+  ;; Classify lowercase CSS length/angle/percentage unit: `1`=length, `2`=angle, `4`=`%`, `5`=`q`, `0`=other.
+  (def c4-unit-kind ((u str)) -> i64
+    (c4-tab-k "|%=4|px=1|em=1|rem=1|vw=1|vh=1|vmin=1|vmax=1|ch=1|ex=1|cm=1|mm=1|in=1|pt=1|pc=1|q=5|deg=2|rad=2|grad=2|turn=2|" u 0))
 
   ;; Exact `|key=digit|` table lookup returning ASCII digit value (`'0'`->0, ...), or `d` when absent.
   (def c4-tab-k ((tbl str) (k str) (d i64)) -> i64
@@ -227,20 +252,20 @@
         ((and (fx= k 1) (fx<= sp 2)) (pack-rgb (fx= sp 2) c0 c1 c2 a))
         ((fx= k 1) (mat-apply (cond ((fx= sp 7) 2) ((fx= sp 8) 0) ((fx= sp 9) 3) (t sp)) (xfer-c4 sp c0) (xfer-c4 sp c1) (xfer-c4 sp c2) a))
         ((fx= k 4)
-         (let* ((w0 (_cu/clampi c1 0 M)) (b1 (_cu/clampi c2 0 M)) (wb (fx+ w0 b1)))
+         (let* ((w0 (_cu/clampi c1 0 M)) (wb (fx+ w0 (_cu/clampi c2 0 M))))
            (if (fx>= wb M) (let ((g (lim/lim-fxd (fx* w0 M) wb))) (pack-rgb nil g g g a))
              (let ((sc (fx- M wb))) (pack-rgb nil (hwb-c 0 c0 sc w0) (hwb-c 8 c0 sc w0) (hwb-c 4 c0 sc w0) a)))))
         (t (let* ((lch? (or (fx= k 3) (fx= k 6))) (ok? (fx<= k 3)) (lmax (if ok? M 100000000)) (l0 (_cu/clampi c0 0 lmax)) (eps (if ok? 10 1000)))
-             (cond ((fx<= l0 eps) (pack-rgb nil 0 0 0 a))
-                   ((fx>= l0 (fx- lmax eps)) (pack-rgb nil M M M a))
-                   (t (let* ((lim (if ok? 10000000 10000000000)) (cm (if lch? (_cu/clampi c1 0 lim) c1))
-                             (a1 (_cu/clampi (if lch? (mmul cm (sin-udeg (fx+ c2 90000000))) cm) (fx- 0 lim) lim))
-                             (b1 (_cu/clampi (if lch? (mmul cm (sin-udeg c2)) c2) (fx- 0 lim) lim))
-                             (fy (lim/lim-fxd (fx+ l0 16000000) 116)))
-                        (mat-apply (if ok? 1 0)
-                          (if ok? (ok-c l0 a1 b1 396338 215804) (mmul (lab-f-inv (fx+ fy (lim/lim-fxd a1 500))) 964296))
-                          (if ok? (ok-c l0 a1 b1 -105561 -63854) (if (fx> l0 7999625) (cube-m fy) (lim/lim-fxd l0 903)))
-                          (if ok? (ok-c l0 a1 b1 -89484 -1291486) (mmul (lab-f-inv (fx- fy (lim/lim-fxd b1 200))) 825105)) a)))))))))
+             (if (or (fx<= l0 eps) (fx>= l0 (fx- lmax eps)))
+               (let ((g (if (fx<= l0 eps) 0 M))) (pack-rgb nil g g g a))
+               (let* ((lim (if ok? 10000000 10000000000)) (cm (if lch? (_cu/clampi c1 0 lim) c1))
+                      (a1 (_cu/clampi (if lch? (mmul cm (sin-udeg (fx+ c2 90000000))) cm) (fx- 0 lim) lim))
+                      (b1 (_cu/clampi (if lch? (mmul cm (sin-udeg c2)) c2) (fx- 0 lim) lim))
+                      (fy (lim/lim-fxd (fx+ l0 16000000) 116)))
+                 (mat-apply (if ok? 1 0)
+                   (if ok? (ok-c l0 a1 b1 396338 215804) (mmul (lab-f-inv (fx+ fy (lim/lim-fxd a1 500))) 964296))
+                   (if ok? (ok-c l0 a1 b1 -105561 -63854) (if (fx> l0 7999625) (cube-m fy) (lim/lim-fxd l0 903)))
+                   (if ok? (ok-c l0 a1 b1 -89484 -1291486) (mmul (lab-f-inv (fx- fy (lim/lim-fxd b1 200))) 825105)) a))))))))
 
   ;; Parse channel `ch` (`0..2`) of CSS Color 4 function `k` (`1..6`) via compact 18-byte spec table.
   (def- parse-c4-ch ((tok str) (k i64) (ch i64)) -> i64
@@ -415,8 +440,8 @@
                 (rem1 (xprod-rem n1 q2 d1 r2 0 rem nil)))
            (if (fx< rem1 0) (rat-err)
              (rat-norm rd (not (eq g1 g2)) (bn-mul-u n1 r2) (bn-mul-u d1 q2) (if m? (fx+ e1 e2) (fx- e1 e2)) rem1))))
-        ((null n2) (rat-norm rd g1 n1 d1 e1 (fx- rem 1)))
-        ((null n1) (rat-norm rd g2 n2 d2 e2 (fx- rem 1)))
+        ((or (null n2) (null n1))
+         (if (null n2) (rat-norm rd g1 n1 d1 e1 (fx- rem 1)) (rat-norm rd g2 n2 d2 e2 (fx- rem 1))))
         ((fx< e1 e2) (rat-op (if (fx= op 45) (make-mqrat (fxxor (mqrat-hdr b) 8) n2 d2 e2) b) a 43 rd rem))
         (t (let* ((de (fx- e1 e2)) (rem1 (xprod-rem n1 d1 n2 d2 de rem t)))
              (if (fx< rem1 0) (rat-err)
@@ -447,21 +472,33 @@
 
   ;; Budgeted exact rational comparison returning packed `(rem1 << 2) | (cm + 1)`, or `-1` on budget overflow.
   (def- rat-cmp-w ((a MqRat) (b MqRat) (rem i64)) -> i64
-    (if (fx<= rem 0) -1
-      (let ((n1 (mqrat-num a)) (n2 (mqrat-num b)) (g1 (rneg a)) (g2 (rneg b)) (r0 (fx- rem 1)))
-        (cond ((and (null n1) (null n2)) (pk-cmp 0 r0)) ((null n1) (pk-cmp (if g2 1 -1) r0)) ((null n2) (pk-cmp (if g1 -1 1) r0))
-              ((and g1 (not g2)) (pk-cmp -1 r0)) ((and (not g1) g2) (pk-cmp 1 r0))
+    (if (fx<= rem 0)
+      -1
+      (let* ((n1 (mqrat-num a))
+             (n2 (mqrat-num b))
+             (g1 (rneg a))
+             (r0 (fx- rem 1))
+             (s1
+               (cond
+                 ((null n1) 0)
+                 (g1 -1)
+                 (t 1)))
+             (s2
+               (cond
+                 ((null n2) 0)
+                 ((rneg b) -1)
+                 (t 1))))
+        (cond ((not (fx= s1 s2)) (pk-cmp (if (fx< s1 s2) -1 1) r0))
+              ((fx= s1 0) (pk-cmp 0 r0))
               ((fx< (mqrat-e10 a) (mqrat-e10 b))
                (let ((r (rat-cmp-w b a rem))) (if (fx< r 0) -1 (fxor (fxand r -4) (fx- 2 (fxand r 3))))))
-              (t (let* ((d1 (mqrat-den a)) (e1 (mqrat-e10 a)) (ln1 (len n1)) (ld1 (len d1))
-                        (d2 (mqrat-den b)) (e2 (mqrat-e10 b)) (ln2 (len n2)) (ld2 (len d2))
-                        (md (fx- (fx+ (fx* (fx- ln1 ld1) 9) e1) (fx+ (fx* (fx- ln2 ld2) 9) e2))))
-                   (cond ((or (fx> ln1 52) (fx> ld1 52) (fx> ln2 52) (fx> ld2 52)) -1)
-                         ((fx>= md 18) (pk-cmp (if g1 -1 1) r0)) ((fx<= md -18) (pk-cmp (if g1 1 -1) r0))
-                         (t (let* ((de (fx- e1 e2)) (rem1 (xprod-rem n1 d1 n2 d2 de rem nil)))
-                              (if (fx< rem1 0) -1
-                                (let ((cm (bn-cmp (bn-mul10 (bn-mul-u n1 d2) de) (bn-mul-u n2 d1) 0)))
-                                  (pk-cmp (if g1 (fx- 0 cm) cm) rem1))))))))))))
+              (t (let* ((d1 (mqrat-den a)) (e1 (mqrat-e10 a)) (d2 (mqrat-den b)) (e2 (mqrat-e10 b))
+                        (md (fx- (fx+ (fx* (fx- (len n1) (len d1)) 9) e1) (fx+ (fx* (fx- (len n2) (len d2)) 9) e2))))
+                   (if (or (fx>= md 18) (fx<= md -18)) (pk-cmp (if (eq g1 (fx> md 0)) -1 1) r0)
+                     (let* ((de (fx- e1 e2)) (rem1 (xprod-rem n1 d1 n2 d2 de rem nil)))
+                       (if (fx< rem1 0) -1
+                         (let ((cm (bn-cmp (bn-mul10 (bn-mul-u n1 d2) de) (bn-mul-u n2 d1) 0)))
+                           (pk-cmp (if g1 (fx- 0 cm) cm) rem1)))))))))))
 
   ;; Construct dimensionless `MqRat` from signed `i64`.
   (def- rat-i64 ((k i64)) -> MqRat (make-mqrat (phdr 0 (fx< k 0) 0) (bn-from-i64 (if (fx< k 0) (fx- 0 k) k)) (list 1) 0))

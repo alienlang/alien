@@ -1,7 +1,7 @@
 ;;; lib/browser/web_grid_table.aln -- Real-Web V11 CSS Custom Properties (`var()`), bounded `calc()`, CSS Grid track solver, Flexbox §9.7, and HTML `<table>` layout helpers.
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 (module browser.web_grid_table
-  (export V11Extra v11extra-z-index v11extra-grid-tpl v11extra-fixed-left css-var-resolve css-calc-eval GridTrack make-gridtrack gridtrack-kind grid-parse-template grid-parse-template-vh grid-resolve-tracks grid-resolve-tracks-ext grid-resolve-cols img-req-wh grid-span-x grid-span-w table-cell-colspan table-cell-rowspan table-assign-row-slots table-compute-col-widths table-span-x table-span-w v11-apply-extra-style content-w box-padh box-padv box-mh clamp-content-w has-expl-w? has-complex-child? flex-grow-go flex-solve flex-auto-mc flex-shrink-go flex-fit-count flex-needs-rowh? flex-def-item-h? flex-def-h flex-item-yoff flex-item-style grid-mode grid-srowh grid-row-tracks grid-item-stretch grid-place-all grid-row-str? grid-row-h grid-needs-meas? grid-row-auto? grid-first-auto grid-y-step grid-row-ys grid-span-srh grid-upd-rh grid-apply-spans grid-prepend-rows grid-fit-cols raw-attr js-attrs scripts-need-classes? scripts-need-text? has-onclick-sink? has-js-state? count-ignored has-nonempty-scripts? override-node-raw table-cells-go table-row-spans take-node-sty drop-node-sty map-flex-grow diff-attrs-map merge-state-map walk-dom-keys-nojs keys-to-clk state-click-keys img-cands off-canvas-st? hitem? hrun-split hrun-sty explicit-w-raw intr-full? flex-crush? flex-rtl? flex-jc flex-sort-order flex-sort-eff-order flex-col-order flex-col-shrink flex-col-yoff flex-col? flow-item-y flow-next-y flow-pack-pf flow-next-pf flow-pf-pmb inset-px oof-mt oof-margin-w oof-flex-x split-oof abs-inset-m abs-cbh-mode abs-needs-cbh? Pcb make-pcb pcb-x pcb-y pcb-w pcb-h pcb-d pcb-gpk pcb-cols abs-pcb-rect abs-def-bot-dy grid-tpl-cols grid-plan grid-slot grid-eff-fs hstart? vis-node resolve-block-h child-cbh special-block? gii)
+  (export V11Extra v11extra-z-index v11extra-grid-tpl v11extra-fixed-left css-var-resolve css-calc-eval GridTrack make-gridtrack gridtrack-kind grid-parse-template grid-parse-template-vh grid-resolve-tracks grid-resolve-tracks-ext grid-resolve-cols grid-col-pos img-req-wh grid-span-x grid-span-w table-cell-colspan table-cell-rowspan table-assign-row-slots table-compute-col-widths v11-apply-extra-style content-w box-padh box-padv box-mh clamp-content-w ar-width-cbh ar-clamp-w has-expl-w? has-complex-child? flex-grow-go flex-solve flex-auto-mc flex-shrink-go flex-fit-count flex-needs-rowh? flex-def-item-h? flex-def-h flex-item-yoff flex-item-style grid-mode grid-srowh grid-row-tracks grid-item-stretch grid-place-all grid-row-str? grid-needs-meas? grid-row-auto? grid-first-auto grid-y-step grid-span-srh grid-upd-rh grid-apply-spans grid-prepend-rows grid-fit-cols raw-attr js-attrs scripts-need-classes? scripts-need-text? has-onclick-sink? has-js-state? count-ignored has-nonempty-scripts? override-node-raw table-cells-go table-row-spans take-node-sty drop-node-sty map-flex-grow diff-attrs-map merge-state-map walk-dom-keys-nojs keys-to-clk state-click-keys img-cands off-canvas-st? hitem? hrun-split hrun-sty explicit-w-raw intr-full? flex-crush? flex-rtl? flex-jc flex-sort-order flex-sort-eff-order flex-col-order flex-col-shrink flex-col-yoff flex-col? flow-item-y flow-next-y flow-pack-pf flow-next-pf flow-pf-pmb inset-px oof-mt oof-margin-w oof-flex-x split-oof abs-inset-m abs-cbh-mode abs-needs-cbh? Pcb make-pcb pcb-x pcb-y pcb-w pcb-h pcb-d pcb-gpk pcb-cols abs-pcb-rect abs-def-bot-dy grid-tpl-cols grid-plan grid-slot grid-eff-fs hstart? vis-node resolve-block-h child-cbh special-block?)
   (import result :as res)
   (import html5 :as h5)
   (import browser.css_core :as css)
@@ -9,6 +9,7 @@
   (import browser.verify_sec :as vs)
   (import browser.web_v17 :as w17)
   (import browser.web_v13 :as w13)
+  (import browser.web_v12 :as w12)
   (import browser.css_color4 :as c4)
   (import browser.limits :as lim)
   (import browser.legacy_parse :as lh)
@@ -25,8 +26,8 @@
   (type GridTrack GridTrackData)
   ;; Construct a `GridTrack` record with `kind` and `val`.
   (def make-gridtrack ((kind i64) (val i64)) -> GridTrack (make-gridtrackdata kind val nil))
-  ;; Track sizing kind (`0` fixed px, `1` milli-fr, `2` intrinsic).
-  (def gridtrack-kind ((t0 GridTrack)) -> i64 (gridtrackdata-kind t0))
+  ;; Track sizing kind (`0` fixed px, `1` milli-fr, `2` intrinsic; bit 2 marks `auto-fit` internally).
+  (def gridtrack-kind ((t0 GridTrack)) -> i64 (fxand (gridtrackdata-kind t0) 3))
   ;; --- CSS Custom Properties: `var(--name, fallback)` with strict cycle detection & depth cap <= 16 ---
   ;; Out-of-line in-place `i32-vec-set` on `!i32-vec` (avoids repeating inline bounds/range check codegen in Wasm32 `-O1`).
   (def- i32s! ((v !i32-vec) (i i64) (x i64)) -> !i32-vec (i32-vec-set v i x))
@@ -35,7 +36,7 @@
   ;; Out-of-line monomorphic `(map i64 i64)` update (deduplicates inline HAMT put across grid/table/layer trackers).
   (def- pii ((m (map i64 i64)) (k i64) (v i64)) -> (map i64 i64) (put m k v))
   ;; Out-of-line monomorphic `(map i64 i64)` lookup with default (deduplicates inline HAMT lookup across grid/table/layer trackers).
-  (def gii ((m (map i64 i64)) (k i64) (d i64)) -> i64 (get-or m k d))
+  (def- gii ((m (map i64 i64)) (k i64) (d i64)) -> i64 (get-or m k d))
   ;; Consolidated onto canonical browser.css_core/css-resolve-var (eliminates duplicate cold var() engine).
   (def css-var-resolve ((val str) (vars (map str str))) -> str (if (or (fx= (len val) 0) (fx< (bytes-find-byte val 0 40) 0)) val (css/css-resolve-var val vars)))
   ;; Resolve var() against already-computed element custom properties in O(1) per lookup.
@@ -84,14 +85,16 @@
         ((and (fx< dep 4) (fx>= n 8) (string-eq-at lo 0 "minmax(") (fx= (lim/lim-b-at tok (fx- n 1)) 41))
          (let ((cm (css/css-find-top-comma tok 7 (fx- n 1) 0)))
            (if (fx< cm 0) (if row? 2 4001)
-             (let ((b (parse-tk (sub tok (fx+ cm 1) (fx- n 1)) vars fs cw vw vh (fx+ dep 1))))
-               (if (not row?) b
-                 (let ((a (parse-tk (sub tok 7 cm) vars fs cw vw vh (fx+ dep 1))))
-                   (cond ((and (fx= (fxand a 3) 0) (fx= (fxand b 3) 0)) (fxshl (ws/imax (fxshr a 2) (fxshr b 2)) 2))
-                         ((fx= (fxand a 3) 0) a) (t b))))))))
+             (let* ((a (parse-tk (sub tok 7 cm) vars fs cw vw vh (fx+ dep 1)))
+                    (b (parse-tk (sub tok (fx+ cm 1) (fx- n 1)) vars fs cw vw vh (fx+ dep 1)))
+                    (ka (fxand a 3)) (kb (fxand b 3)))
+               (cond ((and (fx= ka 0) (fx= kb 0)) (fxshl (ws/imax (fxshr a 2) (fxshr b 2)) 2))
+                     ((and (fx= ka 0) (fx= kb 2)) (fxor 2 (fxshl (fxshr a 2) 2)))
+                     ((and row? (fx= ka 0) (fx= kb 1)) a)
+                     (t b))))))
         (t (let ((fr (parse-fr-milli tok)))
              (cond
-               ((fx>= fr 0) (if row? 2 (fxor 1 (fxshl fr 2))))
+               ((fx>= fr 0) (fxor 1 (fxshl fr 2)))
                (row?
                 (if (and (fx>= (bytes-find-byte tok 0 37) 0) (fx< cw 0)) 2
                   (let ((px (ws/len-px-vp-vh (resolve-var-comp tok vars) fs (ws/pos0 cw) vw vh)))
@@ -99,11 +102,11 @@
                ((and (fx>= n 2) (fx= (lim/lim-b-at tok (fx- n 1)) 37))
                 (fxshl (ws/imax 1 (lim/lim-fxd (fx* cw (ws/clampi (ws/len-px tok 100 100) 0 100)) 100)) 2))
                (t (fxshl (ws/imax 1 (css-resolve-len-vh tok vars fs cw vh)) 2))))))))
-  ;; Repeat packed track list `ts` `k` times into reversed `acc`, capping total length at 64.
-  (def- rep-pk-cap ((ts (list i64)) (cur (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  ;; Repeat packed track list `ts` `k` times into reversed `acc`, ORing `afm` (`0` or `16777216`), capping at 64.
+  (def- rep-pk-cap ((ts (list i64)) (cur (list i64)) (k i64) (afm i64) (acc (list i64))) -> (list i64)
     (cond ((or (fx<= k 0) (fx>= (len acc) 64)) acc)
-          ((null cur) (rep-pk-cap ts ts (fx- k 1) acc))
-          (t (rep-pk-cap ts (cdr cur) k (cons (car cur) acc)))))
+          ((null cur) (rep-pk-cap ts ts (fx- k 1) afm acc))
+          (t (rep-pk-cap ts (cdr cur) k afm (cons (fxor (car cur) afm) acc)))))
   ;; Minimum pixel size of one grid track token for CSS Grid `repeat(auto-fill|auto-fit, ...)` budgeting.
   (def- track-min-px ((tk str) (vars (map str str)) (fs i64) (cw i64) (vh i64)) -> i64
     (let ((lo (bytes-ascii-downcase tk)))
@@ -143,12 +146,13 @@
            (avail (ws/imax 1 (fx- (fx- cw (fxshr op 11)) (fx* (fxand op 2047) gap))))
            (step (ws/imax 1 (fx+ (ws/imax 1 (fxshr rp 11)) (fx* (ws/imax 1 (fxand rp 2047)) gap)))))
       (ws/clampi (lim/lim-fxd (fx+ avail gap) step) 1 64)))
-  ;; Expand a token list into packed `kind | (val << 2)` tracks (`vw < 0`: columns; `vw >= 0`: rows with viewport width `vw`; capped at 64).
+  ;; Expand a token list into packed `kind | (val << 2) | (af << 24)` tracks (`vw < 0`: columns; `vw >= 0`: rows; capped at 64).
   (def- parse-tracks-go ((toks (list str)) (all-toks (list str)) (vars (map str str)) (fs i64) (cw i64) (vw i64) (vh i64) (gap i64) (dep i64) (acc (list i64))) -> (list i64)
     (if (or (null toks) (fx>= (len acc) 64)) (reverse acc)
       (let* ((tk (ws/trim (car toks))) (rp (parse-repeat-tok tk all-toks vars fs cw vh gap dep (if (fx>= vw 0) 2 1))) (rc (car rp))
+             (afm (if (and (fx> rc 0) (fx>= (string-find (bytes-ascii-downcase tk) "auto-fit" 0) 0)) 16777216 0))
              (acc1 (cond ((fx= rc 0) acc)
-                         ((fx> rc 0) (let ((sub (parse-tracks-go (cdr rp) (cdr rp) vars fs cw vw vh gap (fx+ dep 1) nil))) (rep-pk-cap sub sub rc acc)))
+                         ((fx> rc 0) (let ((sub (parse-tracks-go (cdr rp) (cdr rp) vars fs cw vw vh gap (fx+ dep 1) nil))) (rep-pk-cap sub sub rc afm acc)))
                          (t (cons (parse-tk tk vars fs cw vw vh 0) acc)))))
         (parse-tracks-go (cdr toks) all-toks vars fs cw vw vh gap dep acc1))))
   ;; Record whitespace-separated case-sensitive names inside `[a b]` as mapping to 1-based grid line `ln`.
@@ -174,9 +178,9 @@
     (let ((v (ws/trim (resolve-var-comp raw vars))))
       (if (or (fx= (len v) 0) (fx< (bytes-find-byte v 0 91) 0)) (map)
         (let ((toks (split-grid-toks v 0 (len v) 132 nil))) (parse-lnames-go toks toks vars fs cw vh gap 1 0 (map))))))
-  ;; Convert packed track list `kind | (val << 2)` to exported `(list GridTrack)`.
+  ;; Convert packed track list `kind | (val << 2) | (af << 24)` to exported `(list GridTrack)`.
   (def- pk->gts ((xs (list i64)) (acc (list GridTrack))) -> (list GridTrack)
-    (if (null xs) (reverse acc) (let ((x (car xs))) (pk->gts (cdr xs) (cons (make-gridtrack (fxand x 3) (fxshr x 2)) acc)))))
+    (if (null xs) (reverse acc) (let ((x (car xs))) (pk->gts (cdr xs) (cons (make-gridtrack (fxor (fxand x 3) (if (fx> (fxand x 16777216) 0) 4 0)) (fxshr (fxand x 16777215) 2)) acc)))))
   ;; Parse a CSS `grid-template-columns` string with real `(vh, gap)` for `vmin`/`vmax`/`auto-fill`.
   (def grid-parse-template-vh ((raw str) (vars (map str str)) (fs i64) (cw i64) (vh i64) (gap i64)) -> (list GridTrack)
     (let* ((v (ws/trim (resolve-var-comp raw vars))) (lo (bytes-ascii-downcase v)))
@@ -212,7 +216,7 @@
     (if (fx>= i n) out
       (let* ((x (i32r v i)) (val (fxshr x 2))
              (w (cond ((fx= val 0) 0)
-                      ((fx= (fxand x 3) 0) (let ((vc (ws/imin val 65536))) (if (and (fx> mfr 0) (fx> fpx avail) (fx> fpx 0)) (ws/imax 1 (lim/lim-fxd (fx* vc avail) fpx)) (ws/imax 1 vc))))
+                      ((fx= (fxand x 3) 0) (ws/imax 1 (ws/imin val 65536)))
                       ((fx> frs 0) (if (fx<= rem 0) mfr (ws/imax 1 (lim/lim-fxd (fx* rem val) den))))
                       (t 1))))
         (iv-res-go v (fx+ i 1) n avail fpx frs rem den mfr (vec-set out i w)))))
@@ -228,14 +232,6 @@
     (let ((n (len tracks)))
       (if (fx<= n 0) (vec (ws/clampi cw 1 65536))
         (iv-res-g (iv-intr! (gts->iv! tracks (i32-vec-make (fx+ n 3) 0) 0 n 0) 0 n 0 0 (map) 0 0 0 0) n cw gap (fx- n 1) 1))))
-  ;; Mark n columns starting at c as occupied.
-  (def- occ-mark ((occ (map i64 i64)) (c i64) (n i64)) -> (map i64 i64)
-    (if (fx<= n 0) occ (occ-mark (pii occ c 1) (fx+ c 1) (fx- n 1))))
-  ;; Columns occupied by grid items from packed §8.5 placements.
-  (def- grid-occ-go ((pls (list i64)) (cols i64) (occ (map i64 i64))) -> (map i64 i64)
-    (if (or (null pls) (fx>= (len occ) cols)) occ
-      (let ((p (car pls)))
-        (grid-occ-go (cdr pls) cols (occ-mark occ (fxand (fxshr p 20) 127) (fxand (fxshr p 27) 127))))))
   ;; Resolved `grid-auto-columns` fixed px or `%` against `cw`, or `-1` when auto/unresolved.
   (def- imp-col-px ((st ws/Sty) (cw i64)) -> i64
     (let ((gac (ws/sg1 st "gac")) (gacp (ws/sg0 st "gacp")))
@@ -251,18 +247,30 @@
              (gtk (if full? (if (fx> (len graw) 0) (parse-tk graw (ws/sty-vars st) (grid-eff-fs st) cw -1 720 0) 2) 0))
              (n1 (if full? (fx+ lc (fx+ ne tc)) ne))
              ((v0 !i32-vec) (if full? (gts->iv! tracks (i32-vec-make (fx+ n1 3) gtk) lc n1 (if (fx= (fxand gtk 3) 1) (fx* ex (fxshr gtk 2)) 0)) ve))
-             (frs (i32-vec-ref v0 (fx+ n1 1)))
-             (occ (if (fx= frs 0) (map) (grid-occ-go pls tot (map))))
+             (frs (i32-vec-ref v0 (fx+ n1 1))) (occ (if (fx= frs 0) (map) (w12/v12-grid-occ-axis pls nil (map))))
              ((ts !i32-vec) (iv-intr! v0 0 n1 (if full? 0 lc) frs occ (ws/imax 1 (ws/imin 220 (lim/lim-fxd cw 4))) 0 0 0))
              (fpx (i32-vec-ref ts n1)) (tz (i32-vec-ref ts (fx+ n1 2)))
              (cwc (ws/clampi cw 1 65536)) (gapc (ws/clampi gap 0 4096)) (ng (ws/pos0 (fx- n1 1))))
-        (if full?
-          (iv-res-g ts n1 (ws/imax cw (fx+ fpx (fx* gap ng))) gap ng 0)
+        (if full? (iv-res-g ts n1 (ws/imax cw (fx+ fpx (fx* gap ng))) gap ng 0)
           (let* ((adj? (and (fx> ex 0) (fx> frs 0) (fx>= imp 0)))
                  (cw-e (if adj? (ws/imax (fx+ fpx (fx* gapc ng)) (fx- cwc (fx* ex (fx+ imp gapc)))) cwc))
-                 (ng1 (if adj? ng (ws/pos0 (fx- ng (ws/imin (fx- ne 1) tz)))))
-                 (cws0 (iv-res-g ts ne cw-e gapc ng1 (if (fx> ex 0) 0 1))))
+                 (cws0 (iv-res-g ts ne cw-e gapc (if adj? ng (ws/pos0 (fx- ng (ws/imin (fx- ne 1) tz)))) (if (fx> ex 0) 0 1))))
             (if (fx<= ex 0) cws0 (grid-fit-cols cws0 lc tot st cw gap)))))))
+  ;; Fill packed `(sz<<2 | fl)` `!i64-vec` for `grid-col-pos` (`fl`: 0=fixed, 1=auto-stretch, 2=collapsed).
+  (def- gcol-fill! ((ts (list GridTrack)) (cws (vec i64)) (i i64) (n i64) (lc i64) (occ (map i64 i64)) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out
+      (let* ((in? (and (fx>= i lc) (not (null ts))))
+             (kd (if in? (gridtrackdata-kind (car ts)) 0)) (af? (and in? (fx> (fxand kd 4) 0)))
+             (col? (and af? (not (has occ i)))) (au? (and af? (fx= (fxand kd 3) 2)))
+             (v (cond (col? 2) (au? (fxor (fxshl (ws/pos0 (gridtrackdata-val (car ts))) 2) 1)) (t (fxshl (ws/pos0 (ws/vi cws i)) 2)))))
+        (gcol-fill! (if in? (cdr ts) ts) cws (fx+ i 1) n lc occ (ws/iv-set! out i v)))))
+  ;; True when any `GridTrack` in `ts` carries the `auto-fit` bit.
+  (def- gts-af? ((ts (list GridTrack))) -> bool
+    (cond ((null ts) nil) ((fx> (fxand (gridtrackdata-kind (car ts)) 4) 0) t) (t (gts-af? (cdr ts)))))
+  ;; Compute `2*n` `(start, end)` column track coordinates honoring `auto-fit` collapsing and `justify-content`.
+  (def grid-col-pos ((tracks (list GridTrack)) (cws (vec i64)) (lc i64) (pls (list i64)) (st ws/Sty) (cw i64) (gap i64)) -> i64-vec
+    (let* ((n (len cws)) (occ (if (gts-af? tracks) (w12/v12-grid-occ-axis pls nil (map)) (map))))
+      (w12/v12-grid-axis-pos (gcol-fill! tracks cws 0 n lc occ (i64-vec-make n 0)) n gap cw (w12/v12-grid-jc->al (ws/sg0 st "jc")))))
   ;; Occupancy-aware track resolution (legacy wrapper delegating to `grid-resolve-cols` without implicit expansion).
   (def grid-resolve-tracks-ext ((tracks (list GridTrack)) (cw i64) (gap i64) (its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty)) -> (vec i64)
     (if (null tracks) (vec (ws/clampi cw 1 65536))
@@ -288,44 +296,9 @@
   (def table-cell-rowspan ((nd lh/LegacyNode)) -> i64 (cell-span nd "rowspan"))
   ;; Assign `(col-idx . colspan)` slots for one table row while tracking `rowspan` occupancy into the next row.
   (def table-assign-row-slots ((cells (list (pair i64 i64))) (occ (map i64 i64))) -> (pair (list (pair i64 i64)) (map i64 i64)) (w13/v13-table-assign-row-slots cells occ))
-  ;; Sum `v[i..i+rem)` (`per < 0`), then if `w - acc > 0` add `ceil((w-acc)/sp)` to `v[c..c+sp)` in-place.
-  (def- tv-span! ((v !i32-vec) (c i64) (sp i64) (i i64) (rem i64) (w i64) (per i64) (acc i64)) -> !i32-vec
-    (cond ((fx> rem 0)
-           (let ((cur (i32-vec-ref v i)))
-             (if (fx< per 0) (tv-span! v c sp (fx+ i 1) (fx- rem 1) w -1 (fx+ acc cur))
-               (tv-span! (i32s! v i (fx+ cur per)) c sp (fx+ i 1) (fx- rem 1) w per acc))))
-          ((and (fx< per 0) (fx> (fx- w acc) 0))
-           (tv-span! v c sp c sp w (ws/imax 1 (lim/lim-fxd (fx+ (fx- w acc) (fx- sp 1)) sp)) 0))
-          (t v)))
-  ;; Fold one row's `(col, colspan, intrinsic-w)` triples into `!i32-vec` `v` (bounded c in [0..63], sp in [1..32]).
-  (def- fold-row-widths! ((cells (list (tuple i64 i64 i64))) (multi? bool) (v !i32-vec)) -> !i32-vec
-    (if (null cells) v
-      (let* ((it (car cells)) (c (ws/vi it 0)) (sp0 (ws/vi it 1)) (w (ws/clampi (ws/vi it 2) 0 65536))
-             ((v1 !i32-vec)
-              (cond ((or (fx< c 0) (fx>= c 64)) v)
-                    ((and (not multi?) (fx= sp0 1)) (let ((cur (i32-vec-ref v c))) (i32s! v c (ws/imax cur w))))
-                    ((and multi? (fx> sp0 1)) (let ((sp (ws/imin (ws/clampi sp0 1 32) (fx- 64 c)))) (tv-span! v c sp c sp w -1 0)))
-                    (t v))))
-        (fold-row-widths! (cdr cells) multi? v1))))
-  ;; Fold all rows' cell widths into `!i32-vec` `v` (pass 1: single-col cells; pass 2: multi-colspan deficits).
-  (def- fold-all-rows! ((rows (list (list (tuple i64 i64 i64)))) (multi? bool) (v !i32-vec)) -> !i32-vec
-    (if (null rows) v (fold-all-rows! (cdr rows) multi? (fold-row-widths! (car rows) multi? v))))
-  ;; Sum `v[i..n)` (`tot < 0`) then populate final `(vec i64)` column widths, scaling to `cwc` when `tot > cwc` or `st?`.
-  (def- tbl-fin ((v i32-vec) (i i64) (ncc i64) (cwc i64) (tot i64) (st? bool) (acc i64) (out (!vec i64))) -> (vec i64)
-    (cond ((fx< tot 0)
-           (if (fx< i ncc) (tbl-fin v (fx+ i 1) ncc cwc -1 st? (fx+ acc (i32r v i)) out)
-             (let ((t1 (ws/imax 1 acc))) (tbl-fin v 0 ncc cwc t1 (or (fx> t1 cwc) st?) 0 (vec-make ncc 0)))))
-          ((fx>= i ncc) out)
-          (t (let ((w (i32r v i)))
-               (tbl-fin v (fx+ i 1) ncc cwc tot st? 0 (vec-set out i (if st? (ws/imax 16 (lim/lim-fxd (fx* w cwc) tot)) w)))))))
-  ;; Compute concrete column widths for a table from per-row `(col, colspan, intrinsic-w)` tuples (capped <= 64 cols).
+  ;; Compute concrete column widths for a table from per-row `(col, colspan, intrinsic-w)` tuples (delegates to `web_v12`).
   (def table-compute-col-widths ((rows (list (list (tuple i64 i64 i64)))) (nc i64) (cw i64) (stretch? bool)) -> (vec i64)
-    (if (fx<= nc 0) (vec)
-      (tbl-fin (fold-all-rows! rows t (fold-all-rows! rows nil (i32-vec-make 64 24))) 0 (ws/imin nc 64) (ws/clampi cw 1 65536) -1 stretch? 0 (vec))))
-  ;; Starting X offset of table column `c` in `col-ws`.
-  (def table-span-x ((col-ws (vec i64)) (c i64)) -> i64 (grid-span-x col-ws c 0))
-  ;; Spanned width of `span` table columns starting at `c` in `col-ws`.
-  (def table-span-w ((col-ws (vec i64)) (c i64) (span i64)) -> i64 (grid-span-w col-ws c span 0))
+    (w12/v12-table-col-widths nil nil rows nc cw stretch?))
   ;; --- V11 Extra Style Pass (slim Diet Wave 7: grid-template-columns, z-index & fixed insets; var/calc unified in web_style+web_v17) ---
   (def- apply-v11-decls-slim ((ds (list css/CssDecl)) (vars (map str str)) (st ws/Sty) (ex V11Extra) (vw i64)) -> (pair ws/Sty V11Extra)
     (if (null ds) (cons st ex)
@@ -404,6 +377,16 @@
   (def- res-dim ((st ws/Sty) (k str) (kp str) (cb i64)) -> i64
     (let ((r (ws/sg st k -1)) (p (ws/sg st kp 0)))
       (cond ((fx>= r 0) r) ((and (fx> p 0) (fx>= cb 0)) (lim/lim-fxd (fx* cb p) 100)) (t -1))))
+  ;; Width derived from `aspect-ratio` and resolved height against `cbh` (`-1` when absent/indefinite).
+  (def ar-width-cbh ((st ws/Sty) (cbh i64) (hi i64)) -> i64
+    (let ((h (res-dim st "h" "hp" cbh)))
+      (if (or (fx< h 0) (fx= (ws/sg0 st "hx") 2) (not (fx= (ws/sg0 st "jst") 0))) -1 (ar-scale st h nil hi))))
+  ;; Transfer `max-height`/`min-height` constraints through `aspect-ratio` onto content width `cw` when `width` and `height` are auto.
+  (def ar-clamp-w ((st ws/Sty) (cbh i64) (padh i64) (cw i64)) -> i64
+    (if (or (fx>= (ws/sg1 st "w") 0) (fx> (ws/sg0 st "wp") 0) (fx= (len (ws/svar st " __v17_ar")) 0) (fx>= (res-dim st "h" "hp" cbh) 0)) cw
+      (let* ((bb (fx= (ws/sg0 st "bbox") 1)) (mxh (res-dim st "maxh" "maxhp" cbh)) (mnh (res-dim st "minh" "minhp" cbh))
+             (c1 (if (fx>= mxh 0) (let ((ax (ar-scale st mxh nil 4096))) (if (fx>= ax 0) (ws/imin cw (adj-box bb ax padh)) cw)) cw)))
+        (if (fx>= mnh 0) (let ((an (ar-scale st mnh nil 4096))) (if (fx>= an 0) (ws/imax c1 (adj-box bb an padh)) c1)) c1))))
   ;; Definite content height passed to children (`-1` when auto/unresolved), honoring `box-sizing`, `aspect-ratio`, and `min`/`max-height`.
   (def child-cbh ((st ws/Sty) (disp i64) (cw i64) (padv i64) (cbh i64)) -> i64
     (if (or (not (ws/sty-has-box st)) (fx= disp 7))
@@ -435,7 +418,10 @@
                     ((fx>= hexp 0) eh-of)
                     ((and (fx> boxw 0) (or hw pw0))
                      (let ((arh (ar-scale st (if bb boxw (ws/pos0 (fx- boxw (box-padh st)))) t (if expl-w 4096 900))))
-                       (if (fx>= arh 0) (ws/imax h0 (add-box bb arh padv)) h0)))
+                       (if (fx>= arh 0)
+                         (let ((ah (add-box bb arh padv)))
+                           (if (or (fx> ovfy 0) (fx>= minh 0)) ah (ws/imax h0 ah)))
+                         h0)))
                     (t h0)))
              (bh1 (if (fx>= maxh 0) (let ((m (ws/imin bh0 (add-box bb maxh padv)))) (if (fx= (ws/sty-disp st) 7) (ws/imax h0 m) m)) bh0))
              (bh2 (cond ((fx<= mnr -1000000) (ws/imax bh1 (ws/imin (fx- -1000000 mnr) h0))) ((fx= mnr -2) (ws/imax bh1 h0)) ((fx>= minh 0) (ws/imax bh1 (add-box bb minh padv))) (t bh1))))
@@ -478,26 +464,19 @@
          (flex-vstep! grow? v 0 n room ifree fuel rem ssf 0 0)))))
   ;; Compute clamped targets `v[k+5]` and violation signs `v[k+6]` (`-1/0/1`) in-place via cumulative Bresenham shrink rounding, then freeze via direct tail-call.
   (def- flex-vstep! ((grow? bool) (v !i32-vec) (i i64) (n i64) (room i64) (ifree i64) (fuel i64) (rem i64) (ssf i64) (cw i64) (tv i64)) -> !i32-vec
-    (if (fx< i n)
-      (let* ((k (fx* i 10))
-             (c (i32-vec-ref v k))
-             (f (i32-vec-ref v (fx+ k 1)))
-             (ib (i32-vec-ref v (fx+ k 2)))
-             (w (if grow? f (fx* ib f)))
-             (cw1 (if (fx< f 0) cw (fx+ cw w)))
-             (mag (if (fx< rem 0) (fx- 0 rem) rem))
-             (dl
-               (cond
-                 ((or (fx< f 0) (fx<= ssf 0) (fx= rem 0)) 0)
-                 (grow? (lim/lim-fxd (fx* mag w) ssf))
-                 (t
-                  (fx- (lim/lim-fxd (fx* mag cw1) ssf) (lim/lim-fxd (fx* mag cw) ssf)))))
-             (t0 (cond ((fx< f 0) c) ((and grow? (fx> rem 0)) (fx+ c dl)) ((and (not grow?) (fx< rem 0)) (fx- c dl)) (t c)))
-             (cl (if (fx< f 0) c (ws/clampi t0 (i32-vec-ref v (fx+ k 3)) (i32-vec-ref v (fx+ k 4)))))
-             (vi (fx- cl t0))
-             (vs (cond ((fx> vi 0) 1) ((fx< vi 0) -1) (t 0))))
-        (flex-vstep! grow? (i32s! (i32s! v (fx+ k 5) cl) (fx+ k 6) vs) (fx+ i 1) n room ifree fuel rem ssf cw1 (fx+ tv vi)))
-      (flex-vfrz! grow? v 0 n room ifree fuel tv)))
+    (if (fx>= i n) (flex-vfrz! grow? v 0 n room ifree fuel tv)
+      (let* ((k (fx* i 10)) (c (i32-vec-ref v k)) (f (i32-vec-ref v (fx+ k 1))))
+        (if (fx< f 0)
+          (flex-vstep! grow? (i32s! (i32s! v (fx+ k 5) c) (fx+ k 6) 0) (fx+ i 1) n room ifree fuel rem ssf cw tv)
+          (let* ((w (if grow? f (fx* (i32-vec-ref v (fx+ k 2)) f))) (cw1 (fx+ cw w))
+                 (mag (if (fx< rem 0) (fx- 0 rem) rem))
+                 (dl (cond ((or (fx<= ssf 0) (fx= rem 0)) 0) (grow? (lim/lim-fxd (fx* mag w) ssf))
+                           (t (fx- (lim/lim-fxd (fx* mag cw1) ssf) (lim/lim-fxd (fx* mag cw) ssf)))))
+                 (t0 (cond ((and grow? (fx> rem 0)) (fx+ c dl)) ((and (not grow?) (fx< rem 0)) (fx- c dl)) (t c)))
+                 (cl (ws/clampi t0 (i32-vec-ref v (fx+ k 3)) (i32-vec-ref v (fx+ k 4))))
+                 (vi (fx- cl t0)))
+            (flex-vstep! grow? (i32s! (i32s! v (fx+ k 5) cl) (fx+ k 6) (cond ((fx> vi 0) 1) ((fx< vi 0) -1) (t 0)))
+              (fx+ i 1) n room ifree fuel rem ssf cw1 (fx+ tv vi)))))))
   ;; Commit final clamped targets (`tv == 0`) or freeze violating items and iterate (`tv != 0`) in-place.
   (def- flex-vfrz! ((grow? bool) (v !i32-vec) (i i64) (n i64) (room i64) (ifree i64) (fuel i64) (tv i64)) -> !i32-vec
     (cond
@@ -521,13 +500,13 @@
       (flex-row-fin! (fx>= room hs) v 0 i room 0)
       (let* ((st (cdr (car its))) (b (car bs)) (hb (ws/sty-has-box st)) (k (fx* i 10))
              (padh (if hb (box-padh st) 0)) (ext (if hb (fx+ (box-mh st) padh) 0)) (ib (ws/pos0 (fx- b ext)))
+             (clo (if hb (clamp-content-w st cw padh 0) 0)) (chi (if hb (clamp-content-w st cw padh 1000000) 1000000))
+             (mx (ws/imin 1000000 (fx+ ext chi))) (mng (fx+ ext clo))
              (has-mn (and hb (or (fx>= (ws/sg1 st "minw") 0) (fx> (ws/sg0 st "minwp") 0))))
-             (mx (if hb (ws/imin 1000000 (fx+ ext (clamp-content-w st cw padh 1000000))) 1000000))
-             (mng (if hb (fx+ ext (clamp-content-w st cw padh 0)) 0))
              (mns (if (or has-mn (has-expl-w? st)) mng (ws/imin mx (ws/imin b (ws/imax ext 24)))))
              ((v1 !i32-vec) (fv-set5! v k b ib mng mns mx))
              ((v2 !i32-vec) (i32s! (i32s! v1 (fx+ k 5) (ws/sg0 st "grow")) (fx+ k 6) (ws/sg st "fsh" 1000))))
-        (flex-row-prep! (cdr its) (cdr bs) cw room (fx+ i 1) (fx+ hs (fx+ ext (clamp-content-w st cw padh ib))) v2))))
+        (flex-row-prep! (cdr its) (cdr bs) cw room (fx+ i 1) (fx+ hs (fx+ ext (ws/clampi ib clo chi))) v2))))
   ;; Finalize row flex slots `[c, f, ib, mn, mx]` once `grow?` is known, then run `flex-vsum!`.
   (def- flex-row-fin! ((grow? bool) (v !i32-vec) (i i64) (n i64) (room i64) (sum0 i64)) -> !i32-vec
     (if (fx< i n)
@@ -581,9 +560,8 @@
     (if (fx<= rowh 0) 0
       (let ((amt (fx= (ws/sg0 st "mt") (ws/AUTO))) (amb (fx= (ws/sg0 st "mb") (ws/AUTO))) (free (fx- rowh ih)))
         (cond ((and amt amb) (ws/pos0 (lim/lim-fxd free 2))) (amt (ws/pos0 free)) (amb 0)
-              (t (let* ((as0 (fxand aself 7)) (ai0 (fxand ai 7))
-                        (sf? (if (fx> as0 0) (fx> (fxand aself 8) 0) (fx> (fxand ai 8) 0)))
-                        (eff (cond ((fx> as0 0) as0) ((fx= ai0 1) 2) ((fx= ai0 2) 3) ((fx= ai0 3) 4) (t 1))))
+              (t (let* ((as0 (fxand aself 7)) (sf? (fx> (fxand (if (fx> as0 0) aself ai) 8) 0))
+                        (eff (if (fx> as0 0) as0 (fxand (fxshr 82721 (fxshl (fxand ai 7) 2)) 7))))
                    (cond ((and sf? (fx< free 0)) 0) ((fx= eff 2) (lim/lim-fxd free 2)) ((fx= eff 3) free) (t 0))))))))
   ;; Shared cross-axis stretch helper setting `key` (`"h"` definite with `hx=2`, `"minh"` indefinite) when height is auto.
   (def- stretch-h ((st ws/Sty) (key str) (stretch? bool) (rowh i64) (cbh i64) (fixed? bool)) -> ws/Sty
@@ -600,11 +578,14 @@
   (def grid-mode ((st ws/Sty)) -> i64 (let ((g (fxand (ws/sg0 st "ai") 7))) (cond ((fx= g 3) 2) ((fx= g 0) 1) (t 0))))
   ;; Encode a fixed grid row track `(px << 3) | 4 | mode`.
   (def- enc-row ((px i64) (mode i64)) -> i64 (fx+ (fxshl px 3) (fx+ 4 mode)))
-  ;; Encode packed row track list into `(px << 3) | 4 | mode` entries (`-1` for intrinsic/fr tracks).
+  ;; Encode packed row track list into `(px << 3) | 4 | mode | (af << 25)` or negative (`-1073741824` for `fr`, else `-(1 + (min<<1) + af)` for `auto`).
   (def- tracks->srh ((ts (list i64)) (mode i64) (acc (list i64))) -> (list i64)
     (if (null ts) (reverse acc)
-      (let ((x (car ts)))
-        (tracks->srh (cdr ts) mode (cons (if (fx= (fxand x 3) 0) (enc-row (fxshr x 2) mode) -1) acc)))))
+      (let* ((x (car ts)) (k (fxand x 3)) (val (fxshr (fxand x 16777215) 2)) (af? (fx> (fxand x 16777216) 0)))
+        (tracks->srh (cdr ts) mode
+          (cons (cond ((fx= k 0) (fxor (enc-row val mode) (if af? 33554432 0)))
+                      ((fx= k 1) -1073741824)
+                      (t (fx- -1 (fxor (fxshl val 1) (if af? 1 0))))) acc)))))
   ;; Encoded explicit `grid-template-rows` tracks `(trh << 3) | 4 | mode` (`-1` for explicit intrinsic/fr tracks).
   (def grid-row-tracks ((st ws/Sty) (gch i64) (vw i64) (vh i64) (rgap i64)) -> (vec i64)
     (if (not (ws/sty-has-box st)) (vec)
@@ -623,22 +604,12 @@
         (cond ((fx>= gar 0) (enc-row gar mode))
               ((and single? (fx= gtr0 -1) (fx= (len raw) 0) (fx>= gch 0)) (fx+ (fxshl gch 3) mode))
               (t -1)))))
-  ;; Realized height of row `k` (explicit `rh` override, else fixed track height from `rhs`/`dflt`, else 0).
-  (def grid-row-h ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (k i64)) -> i64
-    (if (has rh k) (get rh k) (let ((e (if (fx< k (len rhs)) (ws/vi rhs k) dflt))) (if (and (fx>= e 0) (fx= (fxand e 4) 4)) (fxshr e 3) 0))))
   ;; Advance row offset `acc = sum_{k<i}(h(k)+rgap)` from `i` to `n` (O(1) fast path for fixed implicit tail).
   (def grid-y-step ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (rgap i64) (i i64) (n i64) (acc i64)) -> i64
     (cond ((fx>= i n) acc)
           ((and (fx>= i (len rhs)) (or (fx= (len rh) 0) (not (grid-row-auto? rhs dflt i))))
-           (fx+ acc (fx* (fx- n i) (fx+ (if (and (fx>= dflt 0) (fx= (fxand dflt 4) 4)) (fxshr dflt 3) 0) rgap))))
-          (t (grid-y-step rhs dflt rh rgap (fx+ i 1) n (fx+ acc (fx+ (grid-row-h rhs dflt rh i) rgap))))))
-  ;; Fill unboxed prefix-sum vector `rys[k] = sum_{j<k}(h(j)+rgap)` for `0..mr` in O(mr).
-  (def- row-ys-go ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (rgap i64) (k i64) (mr i64) (acc i64) (v !i64-vec)) -> i64-vec
-    (let (((v1 !i64-vec) (ws/iv-set! v k acc)))
-      (if (fx>= k mr) v1 (row-ys-go rhs dflt rh rgap (fx+ k 1) mr (fx+ acc (fx+ (grid-row-h rhs dflt rh k) rgap)) v1))))
-  ;; Precompute unboxed O(1)-lookup row y-offset prefix sums for `0..mr`.
-  (def grid-row-ys ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (rgap i64) (mr i64)) -> i64-vec
-    (let ((m (ws/pos0 mr))) (row-ys-go rhs dflt rh rgap 0 m 0 (i64-vec-make (fx+ m 1) 0))))
+           (fx+ acc (fx* (fx- n i) (fx+ (if (and (fx>= dflt 0) (fx= (fxand dflt 4) 4)) (fxand (fxshr dflt 3) 4194303) 0) rgap))))
+          (t (grid-y-step rhs dflt rh rgap (fx+ i 1) n (fx+ acc (fx+ (w12/v12-grid-row-h rhs dflt rh i) rgap))))))
   ;; True when row `k` is non-fixed (intrinsic `auto`/`fr`).
   (def grid-row-auto? ((rhs (vec i64)) (dflt i64) (k i64)) -> bool
     (let ((s (if (fx< k (len rhs)) (ws/vi rhs k) dflt))) (or (fx< s 0) (not (fx= (fxand s 4) 4)))))
@@ -672,21 +643,21 @@
         ((fx< (grid-first-auto rhs dflt r1 (fx+ r1 rsp)) 0)
          (fx+ (fxshl (fx- (grid-y-step rhs dflt (map) rgap r1 (fx+ r1 rsp) 0) rgap) 3) (fx+ 4 mode)))
         (t -1))
-      (let ((h (ws/pos0 (fx- (fx- (ws/iv-ref rys (fx+ r1 rsp)) (ws/iv-ref rys r1)) rgap))))
+      (let ((h (w12/v12-grid-span rys r1 (ws/imax 1 rsp))))
         (fx+ (fxshl h 3) (fx+ (if (fx< (grid-first-auto rhs dflt r1 (fx+ r1 rsp)) 0) 4 0) mode)))))
   ;; Update realized row heights `rh` after laying out an item of outer height `ih` at `[r1, r1+rsp)`.
   (def grid-upd-rh ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (rgap i64) (r1 i64) (rsp i64) (ih i64)) -> (map i64 i64)
     (let ((ar (grid-first-auto rhs dflt r1 (fx+ r1 rsp))))
       (if (fx< ar 0) rh
         (let ((cur (fx- (grid-y-step rhs dflt rh rgap r1 (fx+ r1 rsp) 0) rgap)))
-          (if (fx<= ih cur) rh (pii rh ar (fx+ (grid-row-h rhs dflt rh ar) (fx- ih cur))))))))
+          (if (fx<= ih cur) rh (pii rh ar (fx+ (w12/v12-grid-row-h rhs dflt rh ar) (fx- ih cur))))))))
   ;; Distribute equal shares `(base, rem)` across auto rows in `[i, e)` into `plan` against frozen `rh` (`base < 0`: count auto rows into `rem`).
   (def- span-auto-go ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (plan (map i64 i64)) (i i64) (e i64) (base i64) (rem i64)) -> (pair (map i64 i64) i64)
     (cond ((fx>= i e) (cons plan rem))
           ((and (fx< base 0) (fx>= i (len rhs))) (cons plan (if (grid-row-auto? rhs dflt i) (fx+ rem (fx- e i)) rem)))
           ((grid-row-auto? rhs dflt i)
            (if (fx< base 0) (span-auto-go rhs dflt rh plan (fx+ i 1) e base (fx+ rem 1))
-             (let ((nh (fx+ (grid-row-h rhs dflt rh i) (fx+ base (if (fx> rem 0) 1 0)))))
+             (let ((nh (fx+ (w12/v12-grid-row-h rhs dflt rh i) (fx+ base (if (fx> rem 0) 1 0)))))
                (span-auto-go rhs dflt rh (pii plan i (ws/imax (gii plan i 0) nh)) (fx+ i 1) e base (if (fx> rem 0) (fx- rem 1) 0)))))
           (t (span-auto-go rhs dflt rh plan (fx+ i 1) e base rem))))
   ;; One CSS Grid §12.5 span-group pass: plan all `rsp == sp` items against frozen `rh`, tracking next larger `rsp` in `nxt`.
@@ -727,7 +698,7 @@
                         (not (fx= (ws/sg0 st0 "ml") (ws/AUTO))) (not (fx= (ws/sg0 st0 "mr") (ws/AUTO))))
                  (ws/sp st0 "jst" 1) st0)))
       (if (fx< srh 0) s0
-        (let* ((trh (fxshr srh 3)) (fixed? (fx= (fxand srh 4) 4)) (st (if fixed? (ws/sp s0 "hx" 1) s0)))
+        (let* ((trh (fxand (fxshr srh 3) 4194303)) (fixed? (fx= (fxand srh 4) 4)) (st (if fixed? (ws/sp s0 "hx" 1) s0)))
           (stretch-h st "h" (grid-item-str? st (fxand srh 3)) trh trh fixed?)))))
   ;; Resolve a percentage bound `kp` against `cbw` into px key `k` (`min?`: take `imin` vs existing, else `imax`), clearing `kp`.
   (def- res-pct-b ((st ws/Sty) (k str) (kp str) (cbw i64) (min? bool)) -> ws/Sty
@@ -917,23 +888,32 @@
            (fx= (ws/sty-disp nst) 0) (fx= (ws/sg0 nst "flt") 0) (fx= (fxand (ws/sg0 nst "clr") 1) 0)
            (not (oof? nst)) (fx< (ws/sg1 nst "w") 0) (fx= (ws/sg0 nst "wp") 0)
            (fx>= ml (lim/lim-fxd ofw 2)) (fx<= ml (fx+ ofw 16)))))
+  ;; True when a single float (`flt = 1|2`) pairs beside an immediately following non-cleared BFC block (`overflow != visible` or `display: table`).
+  (def- bfc-beside? ((fit (pair lh/LegacyNode ws/Sty)) (nxt (pair lh/LegacyNode ws/Sty))) -> i64
+    (let* ((fst (cdr fit)) (nst (cdr nxt)) (flt (ws/sg0 fst "flt")) (ofw (float-outer-w fst))
+           (disp (ws/sty-disp nst)) (ovf? (or (fx> (ws/sg0 nst "ovfx") 0) (fx> (ws/sg0 nst "ovfy") 0))))
+      (if (and (fx> flt 0) (fx> ofw 0) (fx= (ws/sg0 nst "flt") 0) (fx= (fxand (ws/sg0 nst "clr") flt) 0)
+               (not (oof? nst)) (fx< (ws/sg1 nst "w") 0) (fx= (ws/sg0 nst "wp") 0))
+        (cond ((and (fx= disp 0) ovf?) 1) ((fx= disp 7) 2) (t 0)) 0)))
+  ;; Synthetic anonymous flex spacer node pushing right floats to the trailing edge of a horizontal run.
+  (def- anon-sp ((st ws/Sty)) -> (pair lh/LegacyNode ws/Sty)
+    (cons (lh/make-legacynode "#anon" (map) "" nil -1) (ws/sp (ws/inherit st) "grow" 1000)))
   ;; Gather consecutive run members (skipping whitespace text, stopping at non-members and `clear`ed items).
   (def- hrun-go ((xs (list (pair lh/LegacyNode ws/Sty))) (it (pair lh/LegacyNode ws/Sty)) (st ws/Sty)
                  (ls (list (pair lh/LegacyNode ws/Sty))) (rs (list (pair lh/LegacyNode ws/Sty))))
       -> (pair (list (pair lh/LegacyNode ws/Sty)) (list (pair lh/LegacyNode ws/Sty)))
-    (let* ((right? (fx= (ws/sg0 (cdr it) "flt") 2))
-           (ls1 (if right? ls (cons it ls))) (rs1 (if right? (cons it rs) rs))
-           (nx (skip-ws-items xs)))
+    (let* ((right? (fx= (ws/sg0 (cdr it) "flt") 2)) (ls1 (if right? ls (cons it ls))) (rs1 (if right? (cons it rs) rs))
+           (nx (skip-ws-items xs)) (lone? (and (null ls) (null rs) (not (null nx)))))
       (cond
         ((and (not (null nx)) (or (hitem? (car nx)) (and (ib-elem? it) (ib-elem? (car nx)))) (fx= (ws/sg (cdr (car nx)) "clr" 0) 0))
          (hrun-go (cdr nx) (car nx) st ls1 rs1))
-        ((and (null ls) (null rs) (not (null nx)) (float-beside? it (car nx)))
-         (let* ((nxt (car nx)) (nst (cdr nxt)) (ofw (float-outer-w (cdr it)))
-                (nst1 (sp2 nst "ml" (ws/pos0 (fx- (ws/sg0 nst "ml") ofw)) "grow" 1000)))
+        ((and lone? (float-beside? it (car nx)))
+         (let* ((nxt (car nx)) (nst (cdr nxt)) (nst1 (sp2 nst "ml" (ws/pos0 (fx- (ws/sg0 nst "ml") (float-outer-w (cdr it)))) "grow" 1000)))
            (cons (list it (cons (car nxt) nst1)) (cdr nx))))
-        (t (cons (rev-app-it ls1
-                   (if (or (null ls1) (null rs1)) rs1
-                     (cons (cons (lh/make-legacynode "#anon" (map) "" nil -1) (ws/sp (ws/inherit st) "grow" 1000)) rs1))) nx)))))
+        ((and lone? (fx> (bfc-beside? it (car nx)) 0))
+         (let* ((nxt (car nx)) (bk (bfc-beside? it nxt)) (n2 (if (fx= bk 1) (cons (car nxt) (sp2 (cdr nxt) "fb" 0 "grow" 1000)) nxt)))
+           (cons (cond ((not right?) (list it n2)) ((fx= bk 1) (list n2 it)) (t (list n2 (anon-sp st) it))) (cdr nx))))
+        (t (cons (rev-app-it ls1 (if (or (null ls1) (null rs1)) rs1 (cons (anon-sp st) rs1))) nx)))))
   ;; Split a horizontal float / inline-block run off the front of non-empty items: (ordered-run . rest).
   (def hrun-split ((items (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty)) -> (pair (list (pair lh/LegacyNode ws/Sty)) (list (pair lh/LegacyNode ws/Sty)))
     (hrun-go (cdr items) (car items) st nil nil))
@@ -1030,47 +1010,43 @@
   (def- box-mv ((st ws/Sty)) -> i64 (box-m2 st "mt" "mb"))
   ;; Write one in-flow column-flex item's §9.7 state into stride-10 `!i32-vec` `v` at `k` (stores `ib` at `k+2`, `hyp` at `k+5`).
   (def- fcs-item! ((s ws/Sty) (cbh i64) (k i64) (v !i32-vec)) -> !i32-vec
-    (let* ((bb (fx= (ws/sg0 s "bbox") 1))
-           (pv (box-padv s))
-           (mv (box-mv s))
-           (mn0 (res-dim s "minh" "minhp" cbh))
-           (sh0 (res-dim s "h" "hp" cbh))
-           (dfb (res-dim s "fb" "fbp" cbh))
-           (braw (if (fx>= dfb 0) dfb sh0))
-           (auto? (fx< braw 0))
-           (b0 (if auto? -1 (add-box bb braw pv)))
-           (mx0 (if auto? -1 (res-dim s "maxh" "maxhp" cbh)))
-           (mx1 (if (fx>= mx0 0) (add-box bb mx0 pv) 1000000))
-           (amn? (and (not auto?) (fx< mn0 0) (fx= (ws/sg0 s "ovfy") 0)))
-           (w0 (if amn? (ws/sg1 s "w") -1))
-           (arh (if (fx>= w0 0) (ar-scale s w0 t 4096) -1))
-           (trh (if (fx>= arh 0) (ws/imin (ws/imin b0 mx1) (add-box bb arh pv)) pv))
-           (mn
-             (fx+
-               (cond
-                 ((fx>= mn0 0) (add-box bb mn0 pv))
-                 (auto? 0)
-                 (t trh))
-               mv))
-           (mx (if auto? mn (ws/imax mn (fx+ mx1 mv))))
-           (bo (if auto? mn (fx+ b0 mv)))
-           (hyp (ws/clampi bo mn mx))
-           (fsh (if auto? 0 (ws/sg s "fsh" 1000)))
-           (ib (if auto? 0 (ws/pos0 (fx- b0 pv))))
-           (frz? (or auto? (fx<= fsh 0) (fx< bo hyp)))
-           (cap (if amn? (ws/imin (if (fx> b0 0) b0 (if (fx>= sh0 0) (add-box bb sh0 pv) 1000000)) mx1) -1))
-           ((v1 !i32-vec) (fv-set5! v k (if frz? hyp bo) (if frz? -1 fsh) ib mn mx)))
-      (fv-set5! v1 (fx+ k 5) hyp 0 cap mv (if auto? -1 (fxor (fxshl pv 1) (if bb 1 0))))))
-  ;; Populate stride-10 `!i32-vec` for column-flex shrink pass, solving and applying directly when `hs > room`.
+    (let* ((bb (fx= (ws/sg0 s "bbox") 1)) (pv (box-padv s)) (mv (box-mv s))
+           (mn0 (res-dim s "minh" "minhp" cbh)) (sh0 (res-dim s "h" "hp" cbh))
+           (dfb (res-dim s "fb" "fbp" cbh)) (braw (if (fx>= dfb 0) dfb sh0)))
+      (if (fx< braw 0)
+        (let ((mn (fx+ (if (fx>= mn0 0) (add-box bb mn0 pv) 0) mv)))
+          (fv-set5! (fv-set5! v k mn -1 0 mn mn) (fx+ k 5) mn 0 -1 mv -1))
+        (let* ((b0 (add-box bb braw pv)) (mx0 (res-dim s "maxh" "maxhp" cbh))
+               (mx1 (if (fx>= mx0 0) (add-box bb mx0 pv) 1000000))
+               (amn? (and (fx< mn0 0) (fx= (ws/sg0 s "ovfy") 0)))
+               (w0 (if amn? (ws/sg1 s "w") -1)) (arh (if (fx>= w0 0) (ar-scale s w0 t 4096) -1))
+               (trh (if (fx>= arh 0) (ws/imin (ws/imin b0 mx1) (add-box bb arh pv)) pv))
+               (mn (fx+ (if (fx>= mn0 0) (add-box bb mn0 pv) trh) mv))
+               (mx (ws/imax mn (fx+ mx1 mv))) (bo (fx+ b0 mv)) (hyp (ws/clampi bo mn mx))
+               (fsh (ws/sg s "fsh" 1000)) (frz? (or (fx<= fsh 0) (fx< bo hyp)))
+               (cap (if amn? (ws/imin (if (fx> b0 0) b0 (if (fx>= sh0 0) (add-box bb sh0 pv) 1000000)) mx1) -1)))
+          (fv-set5! (fv-set5! v k (if frz? hyp bo) (if frz? -1 fsh) (ws/pos0 (fx- b0 pv)) mn mx)
+                    (fx+ k 5) hyp (ws/sg0 s "grow") cap mv (fxor (fxshl pv 1) (if bb 1 0)))))))
+  ;; Prepare stride-10 `!i32-vec` `v` for column-flex `flex-grow` pass when `hs < room` and all items have definite basis.
+  (def- fcs-grow! ((v !i32-vec) (i i64) (n i64) (room i64) (sum0 i64)) -> !i32-vec
+    (if (fx< i n)
+      (let* ((k (fx* i 10)) (hyp (i32-vec-ref v (fx+ k 5))) (gr (i32-vec-ref v (fx+ k 6)))
+             (frz? (or (fx<= gr 0) (fx>= hyp (i32-vec-ref v (fx+ k 4))))))
+        (fcs-grow! (i32s! (i32s! v k hyp) (fx+ k 1) (if frz? -1 gr)) (fx+ i 1) n room (fx+ sum0 hyp)))
+      (flex-vsum! t v 0 n room (fx- room sum0) 32 0 0 0)))
+  ;; Populate stride-10 `!i32-vec` for column-flex grow/shrink pass, solving and applying directly when needed.
   (def- fcs-fill! ((orig (list (pair lh/LegacyNode ws/Sty))) (its (list (pair lh/LegacyNode ws/Sty))) (cbh i64) (rgap i64)
-                   (ni i64) (hs i64) (sum0 i64) (v !i32-vec)) -> (list (pair lh/LegacyNode ws/Sty))
+                   (ni i64) (hs i64) (sum0 i64) (gfl i64) (v !i32-vec)) -> (list (pair lh/LegacyNode ws/Sty))
     (if (null its)
       (let ((room (fx- cbh (if (fx> ni 1) (fx* rgap (fx- ni 1)) 0))))
-        (if (fx<= hs room) orig (fcs-apply orig (flex-vsum! nil v 0 ni room (fx- room sum0) 32 0 0 0) 0 nil)))
-      (let* ((s (cdr (car its))) (of? (oof? s)) (k (fx* ni 10))
-             ((v1 !i32-vec) (if of? v (fcs-item! s cbh k v)))
-             (hyp (if of? 0 (i32-vec-ref v1 (fx+ k 5)))) (c0 (if of? 0 (i32-vec-ref v1 k))))
-        (fcs-fill! orig (cdr its) cbh rgap (if of? ni (fx+ ni 1)) (fx+ hs hyp) (fx+ sum0 c0) v1))))
+        (cond ((fx> hs room) (fcs-apply orig (flex-vsum! nil v 0 ni room (fx- room sum0) 32 0 0 0) 0 nil))
+              ((and (fx< hs room) (fx= gfl 2)) (fcs-apply orig (fcs-grow! v 0 ni room 0) 0 nil))
+              (t orig)))
+      (let ((s (cdr (car its))))
+        (if (oof? s) (fcs-fill! orig (cdr its) cbh rgap ni hs sum0 gfl v)
+          (let* ((k (fx* ni 10)) ((v1 !i32-vec) (fcs-item! s cbh k v))
+                 (gfl1 (fxor gfl (fxor (if (fx< (i32-vec-ref v1 (fx+ k 9)) 0) 1 0) (if (fx> (i32-vec-ref v1 (fx+ k 6)) 0) 2 0)))))
+            (fcs-fill! orig (cdr its) cbh rgap (fx+ ni 1) (fx+ hs (i32-vec-ref v1 (fx+ k 5))) (fx+ sum0 (i32-vec-ref v1 k)) gfl1 v1))))))
   ;; Apply solved outer heights from stride-10 `i32-vec` `v` back onto column-flex items (updating `"h"` and automatic `min-height` sentinel).
   (def- fcs-apply ((its (list (pair lh/LegacyNode ws/Sty))) (v i32-vec) (idx i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
     (if (null its) (reverse acc)
@@ -1083,9 +1059,9 @@
                            (s1 (sp2 s "hp" 0 "h" (if bb nh (ws/pos0 (fx- nh pv))))))
                       (cons (car it) (if (and (fx>= ac 0) (fx< nh ac)) (ws/sp s1 "minh" (fx- -1000000 ac)) s1))))))
         (fcs-apply (cdr its) v (if of? idx (fx+ idx 1)) (cons it1 acc)))))
-  ;; Single-line column-flex shrink pass (CSS Flexbox §9.7 / §4.5): reuses `flex-vsum!` freeze-and-redistribute with partial-factor scaling and signed margins.
+  ;; Single-line column-flex grow/shrink pass (CSS Flexbox §9.7 / §4.5): reuses `flex-vsum!` freeze-and-redistribute with partial-factor scaling and signed margins.
   (def flex-col-shrink ((its (list (pair lh/LegacyNode ws/Sty))) (cbh i64) (rgap i64)) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (or (null its) (fx< cbh 0)) its (fcs-fill! its its cbh rgap 0 0 0 (i32-vec-make (fx* (len its) 10) 0))))
+    (if (or (null its) (fx< cbh 0)) its (fcs-fill! its its cbh rgap 0 0 0 0 (i32-vec-make (fx* (len its) 10) 0))))
   ;; Main-axis vertical offset for `flex-direction: column`/`column-reverse` with explicit height.
   (def flex-col-yoff ((st ws/Sty) (disp i64) (h i64) (h0 i64)) -> i64
     (if (or (not (fx= disp 3)) (fx<= h h0)) 0
@@ -1296,17 +1272,11 @@
   ;; Resolve signed `(start0 . span)` per CSS Grid §8.3.1 as packed `(start-enc | (span << 14))` (`0` = auto, else `start0 + 65`).
   (def- grid-line-span ((s str) (e str) (nexpl i64) (lnames (map str i64)) (min-i i64) (max-i i64) (max-sp i64)) -> i64
     (let* ((si (line-num s nexpl lnames)) (ei (line-num e nexpl lnames)) (hs? (not (fx= si -999999))) (he? (not (fx= ei -999999)))
-           (sn (span-n s)) (en (span-n e))
-           (lo (ws/imin si ei)) (hi (ws/imax si ei))
-           (s0 (cond ((and hs? he?) (ws/clampi (fx- lo 1) min-i max-i))
-                     (hs? (ws/clampi (fx- si 1) min-i max-i))
-                     (he? (ws/clampi (fx- (fx- ei (if (fx> sn 0) sn 1)) 1) min-i max-i))
-                     (t -999999)))
-           (sp (cond ((and hs? he?) (ws/clampi (if (fx= lo hi) 1 (fx- hi lo)) 1 max-sp))
-                     (hs? (ws/clampi (if (fx> en 0) en 1) 1 max-sp))
-                     (he? (ws/clampi (if (fx> sn 0) sn 1) 1 max-sp))
-                     (t (ws/clampi (if (fx> sn 0) sn (if (fx> en 0) en 0)) 0 max-sp)))))
-      (fxor (if (fx= s0 -999999) 0 (fx+ s0 65)) (fxshl sp 14))))
+           (sn (span-n s)) (en (span-n e)) (lo (ws/imin si ei)) (hi (ws/imax si ei))
+           (s0 (cond ((and hs? he?) (fx- lo 1)) (hs? (fx- si 1)) (he? (fx- (fx- ei (if (fx> sn 0) sn 1)) 1)) (t -999999)))
+           (sp (cond ((and hs? he?) (if (fx= lo hi) 1 (fx- hi lo))) (hs? (if (fx> en 0) en 1))
+                     (he? (if (fx> sn 0) sn 1)) (t (if (fx> sn 0) sn en)))))
+      (fxor (if (fx= s0 -999999) 0 (fx+ (ws/clampi s0 min-i max-i) 65)) (fxshl (ws/clampi sp (if (or hs? he?) 1 0) max-sp) 14))))
   ;; Trimmed style-var lookup helper (reduces repeated `ws/trim` + `ws/gs` sequences in `grid-item-req`).
   (def- tv ((vs (map str str)) (k str)) -> str (ws/trim (ws/gs vs k)))
   ;; Resolve one placement axis (`col?=nil`: row `er-enc | (ersp<<14)`, `col?=t`: col `ec-enc | (ecsp<<14)`) with minimal live GC roots.
@@ -1359,12 +1329,12 @@
                              ((fx= ph 1) (let* ((cs (gii rcur er 0)) (f0 (w13/v13-gocc-row-c occ er cs 64 ecsp ersp)))
                                            (fxor (fxshl er 7) (cond ((fx>= f0 0) f0) ((fx> cs 0) (ws/pos0 (w13/v13-gocc-row-c occ er 0 64 ecsp ersp))) (t 0)))))
                              (t (let ((fc? (fx>= ec 0))) (w13/v13-gocc-find occ (if (and fc? (fx< ec ac)) (fx+ ar 1) ar) (if fc? ec ac) cols ecsp ersp fc? mr 8320)))))
-                   (r (fxshr rc 7)) (c (fxand rc 127)) (sp (ws/clampi ecsp 1 (fx- 64 c))) (nc (fx+ c sp)) (full? (and (fx= c 0) (fx>= sp cols)))
-                   (cur1 (if (fx< ph 2) cur (fxor (fxshl (cond (full? (fx+ r ersp)) ((fx>= nc cols) (fx+ r 1)) (t r)) 7) (if (or full? (fx>= nc cols)) 0 nc)))))
+                   (r (fxshr rc 7)) (c (fxand rc 127)) (sp (ws/clampi ecsp 1 (fx- 64 c))) (nc (fx+ c sp)) (full? (and (fx= c 0) (fx>= sp cols))))
               (gstep ph qv (fx+ i 1) n cols cfg
                 (w13/v13-gocc-mark occ r ersp (w13/v13-mask-half c nc 0) (w13/v13-mask-half c nc 32))
                 (ws/iv-set! pm i (pack-gpl r c sp ersp))
-                (if (fx= ph 1) (pii rcur er nc) rcur) cur1
+                (if (fx= ph 1) (pii rcur er nc) rcur)
+                (if (fx< ph 2) cur (fxor (fxshl (cond (full? (fx+ r ersp)) ((fx>= nc cols) (fx+ r 1)) (t r)) 7) (if (or full? (fx>= nc cols)) 0 nc)))
                 (fxor (fxshl (ws/imax mr (fx+ r ersp)) 7) (ws/imax mc nc)))))))))
   ;; Single-pass request collector into `!i64-vec` `qv`, returning `(packed-bounds . qv)` (`-1` when pure 1x1 auto-placed).
   (def- greqs-fill! ((its (list (pair lh/LegacyNode ws/Sty))) (areas (map str i64)) (lnames (map str i64)) (rnames (map str i64))
