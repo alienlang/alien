@@ -176,3 +176,326 @@
 (def adsp_s_swap_telemetry_inc ((r (slice u8 mut)) (off i64)) -> i64
   (if (or (< (len r) 496) (< off 456) (> off 488) (!= (bit-and off 7) 0)) (return -1))
   (let ((_prev i64 (atomic-xadd-u64! r off 1))) (return 0)))
+
+;; Count trailing zero bits in a 64-bit mask (returns 64 when x == 0).
+(def adsp_s_clap_ctz64 ((x i64)) -> i64
+  (return (ctz x)))
+
+;; Clamp IEEE-754 f64 bit pattern v to [lo, hi] with NaN -> df (exact integer total order for all 2^64 bit patterns,
+;; deterministic on subnormals independent of host MXCSR/FPCR DAZ/FTZ state).
+(def adsp_s_clap_clamp_bits ((v i64) (lo i64) (hi i64) (df i64)) -> i64
+  (let ((mask i64 9223372036854775807)
+        (nlim i64 9218868437227405312))
+    (if (u> (bit-and v mask) nlim) (return df))
+    (let ((kv i64 (if (< v 0) (- 0 (bit-and v mask)) v)))
+      (if (u<= (bit-and lo mask) nlim)
+        (let ((klo i64 (if (< lo 0) (- 0 (bit-and lo mask)) lo)))
+          (if (< kv klo) (return lo))))
+      (if (u<= (bit-and hi mask) nlim)
+        (let ((khi i64 (if (< hi 0) (- 0 (bit-and hi mask)) hi)))
+          (if (> kv khi) (return hi))))
+      (return v))))
+
+;; Return exact 0.5-ULP IEEE-754 f64 bit pattern of MIDI note frequency 440*2^((clamp(key,0,127)-69)/12) Hz.
+(def adsp_s_clap_midi_hz_bits ((key i64)) -> i64
+  (let* ((k i64 (if (< key 0) 0 (if (> key 127) 127 key)))
+         (oct i64 (shr (* k 683) 13))
+         (semi i64 (- k (* oct 12)))
+         (base i64 4620792183673502038))
+    (if (= semi 1) (set! base 4621065866467184239))
+    (if (= semi 2) (set! base 4621355823286651681))
+    (if (= semi 3) (set! base 4621663021835835236))
+    (if (= semi 4) (set! base 4621988487361335931))
+    (if (= semi 5) (set! base 4622333306074090172))
+    (if (= semi 6) (set! base 4622698628774497769))
+    (if (= semi 7) (set! base 4623085674693111295))
+    (if (= semi 8) (set! base 4623495735559704718))
+    (if (= semi 9) (set! base 4623930179914301440))
+    (if (= semi 10) (set! base 4624390457674549410))
+    (if (= semi 11) (set! base 4624878104974686490))
+    (return (+ base (shl oct 52)))))
+
+;; Build struct adsp_param_table (1536 B: atomic bits[64]@0..512 from defaults + 128-slot open-addressed LUT@512..1536, first-match on duplicate IDs).
+(def adsp_s_clap_param_lut_build ((params (slice u8)) (pt (slice u8 mut))) -> i64
+  (if (< (len pt) 1536) (return -1))
+  (let ((off i64 0))
+    (while (< off 512) (atomic-store-rel-u64! pt off 0) (set! off (+ off 8)))
+    (while (< off 1536) (put-u64! pt off 0) (set! off (+ off 8))))
+  (let ((n i64 (len params)) (i i64 0) (po i64 0))
+    (while (and (< i 64) (<= (+ po 40) n))
+      (let* ((pid i64 (load-u32 params po))
+             (idx i64 (bit-and (shr (* pid 2654435761) 25) 127))
+             (step i64 0))
+        (atomic-store-rel-u64! pt (shl i 3) (load-u64 params (+ po 32)))
+        (while (< step 128)
+          (let* ((lo i64 (+ 512 (shl idx 3)))
+                 (e i64 (load-u64 pt lo)))
+            (if (= e 0) (progn (put-u64! pt lo (bit-or pid (shl (+ i 1) 32))) (break)))
+            (if (= (bit-and e 4294967295) pid) (break)))
+          (set! idx (bit-and (+ idx 1) 127))
+          (set! step (+ step 1))))
+      (set! i (+ i 1))
+      (set! po (+ po 40))))
+  (return 0))
+
+;; O(1) amortized lookup of kernel param_id in struct adsp_param_table LUT@512..1536; returns slot 0..63 or 64 if absent.
+(def adsp_s_clap_find_param_slot ((pt (slice u8)) (param_id i64)) -> i64
+  (if (< (len pt) 1536) (return 64))
+  (let* ((want i64 (bit-and param_id 4294967295))
+         (idx i64 (bit-and (shr (* want 2654435761) 25) 127))
+         (step i64 0))
+    (while (< step 128)
+      (let ((e i64 (load-u64 pt (+ 512 (shl idx 3)))))
+        (if (= e 0) (return 64))
+        (if (= (bit-and e 4294967295) want) (return (- (shr e 32) 1))))
+      (set! idx (bit-and (+ idx 1) 127))
+      (set! step (+ step 1)))
+    (return 64)))
+
+;; Clamp IEEE-754 val_bits against params[slot], store atomically into pt.bits[slot]@0..512, and return exact local clamped bits.
+(def adsp_s_clap_param_store_slot ((params (slice u8)) (pt (slice u8 mut)) (slot i64) (val_bits i64)) -> i64
+  (if (or (< (len pt) 512) (< slot 0) (>= slot 64)) (return val_bits))
+  (let ((off i64 (* slot 40)))
+    (if (> (+ off 40) (len params)) (return val_bits))
+    (let* ((lo i64 (load-u64 params (+ off 16)))
+           (hi i64 (load-u64 params (+ off 24)))
+           (df i64 (load-u64 params (+ off 32)))
+           (cl i64 (call-leaf adsp_s_clap_clamp_bits val_bits lo hi df)))
+      (atomic-store-rel-u64! pt (shl slot 3) cl)
+      (return cl))))
+
+;; Write one 24-byte struct adsp_event (ADSP_EV_PARAM, SINGLE) at index idx in evs; returns idx+1 or -1.
+(def adsp_s_clap_fill_param_ev ((evs (slice u8 mut)) (idx i64) (target i64) (when i64) (val_bits i64)) -> i64
+  (if (or (< idx 0) (> idx 63)) (return -1))
+  (let ((off i64 (* idx 24)))
+    (if (> (+ off 24) (len evs)) (return -1))
+    (put-u16! evs off 1)
+    (put-u16! evs (+ off 2) 0)
+    (put-u32! evs (+ off 4) (bit-and target 4294967295))
+    (put-u32! evs (+ off 8) (bit-and when 4294967295))
+    (put-u32! evs (+ off 12) 0)
+    (put-u64! evs (+ off 16) val_bits)
+    (return (+ idx 1))))
+
+;; Reset struct adsp_clap_voices (sizeof=1048): zero 64-bit atomic masks, age_counter@16, and age[0..64)@24..536.
+(def adsp_s_clap_voices_reset ((vs (slice u8 mut))) -> i64
+  (if (< (len vs) 1048) (return -1))
+  (atomic-store-rel-u64! vs 0 0)
+  (atomic-store-rel-u64! vs 8 0)
+  (let ((off i64 16))
+    (while (< off 536) (put-u64! vs off 0) (set! off (+ off 8))))
+  (return 0))
+
+;; Allocate a voice index in [0, min(vc,64)): O(1) ctz(~active) for free voice, else steal oldest unsigned age.
+(def adsp_s_clap_alloc_voice ((vs (slice u8)) (vc i64)) -> i64
+  (if (or (< (len vs) 1048) (<= vc 0)) (return 0))
+  (let* ((lim i64 (if (> vc 64) 64 vc))
+         (act i64 (atomic-load-acq-u64 vs 0))
+         (fv i64 (ctz (bit-not act))))
+    (if (< fv lim) (return fv))
+    (let ((best i64 0) (best_age i64 (load-u64 vs 24)) (v i64 1))
+      (while (< v lim)
+        (let ((a i64 (load-u64 vs (+ 24 (shl v 3)))))
+          (if (u< a best_age) (progn (set! best_age a) (set! best v))))
+        (set! v (+ v 1)))
+      (return best))))
+
+;; Commit Note-On metadata into struct adsp_clap_voices[v], increment age_counter, set active bit and clear pending-off bit.
+(def adsp_s_clap_voice_commit_on ((vs (slice u8 mut)) (v i64) (key_ch i64) (note_id i64)) -> i64
+  (if (or (< (len vs) 1048) (< v 0) (>= v 64)) (return -1))
+  (let* ((age i64 (+ (load-u64 vs 16) 1))
+         (bit i64 (shl 1 v)))
+    (put-u64! vs 16 age)
+    (put-u64! vs (+ 24 (shl v 3)) age)
+    (put-u32! vs (+ 536 (shl v 2)) (bit-and note_id 4294967295))
+    (put-u16! vs (+ 792 (shl v 1)) (bit-and key_ch 65535))
+    (put-u16! vs (+ 920 (shl v 1)) (bit-and (shr key_ch 16) 65535))
+    (atomic-store-rel-u64! vs 0 (bit-or (atomic-load-acq-u64 vs 0) bit))
+    (atomic-store-rel-u64! vs 8 (bit-and (atomic-load-acq-u64 vs 8) (bit-not bit)))
+    (return 0)))
+
+;; Compute 64-bit mask of active voices matching Note-Off/Choke/Expr (key_ch packs int16 key|(int16 ch<<16), int32 note_id).
+(def adsp_s_clap_match_note ((vs (slice u8)) (vc i64) (key_ch i64) (note_id i64)) -> i64
+  (if (or (< (len vs) 1048) (<= vc 0)) (return 0))
+  (let ((lim i64 (if (> vc 64) 64 vc))
+        (key i64 (sar (shl key_ch 48) 48))
+        (ch i64 (sar (shl key_ch 32) 48))
+        (nid i64 (sar (shl note_id 32) 32))
+        (rem i64 (atomic-load-acq-u64 vs 0))
+        (mask i64 0))
+    (while (!= rem 0)
+      (let ((v i64 (ctz rem)))
+        (set! rem (bit-and rem (- rem 1)))
+        (if (< v lim)
+          (if (>= nid 0)
+            (let ((vn i64 (sar (shl (load-u32 vs (+ 536 (shl v 2))) 32) 32)))
+              (if (= vn nid) (set! mask (bit-or mask (shl 1 v)))))
+            (let ((vch i64 (sar (shl (load-u16 vs (+ 920 (shl v 1))) 48) 48))
+                  (vk i64 (sar (shl (load-u16 vs (+ 792 (shl v 1))) 48) 48)))
+              (if (and (or (< ch 0) (= vch ch)) (or (< key 0) (= vk key)))
+                (set! mask (bit-or mask (shl 1 v)))))))))
+    (return mask)))
+
+;; Suffix-scan Note-Off/Choke: OR matched active voices (or all active voices on miss) into pending_off_mask@8.
+(def adsp_s_clap_suffix_note_off ((vs (slice u8 mut)) (vc i64) (key_ch i64) (note_id i64)) -> i64
+  (if (< (len vs) 1048) (return -1))
+  (let* ((m i64 (call-leaf adsp_s_clap_match_note vs vc key_ch note_id))
+         (act i64 (atomic-load-acq-u64 vs 0))
+         (pend i64 (atomic-load-acq-u64 vs 8)))
+    (atomic-store-rel-u64! vs 8 (bit-or pend (if (!= m 0) m act)))
+    (return 0)))
+
+;; Build 2 or 3 Note-On struct adsp_event entries (freq, optional clamped vel, gate=1.0); vals={pitch_bits, vel_bits}, v_when=v|(when<<32).
+(def adsp_s_clap_note_on_evs ((nm (slice u8)) (evs (slice u8 mut)) (vals (ptr u64)) (v_when i64)) -> i64
+  (if (or (< (len nm) 28) (< (len evs) 96) (ptr-null? vals)) (return 0))
+  (let* ((v i64 (bit-and v_when 63))
+         (when i64 (bit-and (shr v_when 32) 4294967295))
+         (vbase i64 (bit-and (+ (load-u32 nm 4) (* v (load-u32 nm 8))) 4294967295))
+         (gate_off i64 (load-u32 nm 12))
+         (freq_off i64 (load-u32 nm 16))
+         (vel_off i64 (load-u32 nm 20))
+         (cnt i64 (call-leaf adsp_s_clap_fill_param_ev evs 0 (bit-and (+ vbase freq_off) 4294967295) when (ptr-load-u64 vals 0))))
+    (if (< cnt 0) (return 0))
+    (if (!= vel_off 4294967295)
+      (let ((vel i64 (call-leaf adsp_s_clap_clamp_bits (ptr-load-u64 vals 1) 0 4607182418800017408 0)))
+        (set! cnt (call-leaf adsp_s_clap_fill_param_ev evs cnt (bit-and (+ vbase vel_off) 4294967295) when vel))))
+    (set! cnt (call-leaf adsp_s_clap_fill_param_ev evs cnt (bit-and (+ vbase gate_off) 4294967295) when 4607182418800017408))
+    (return (if (< cnt 0) 0 cnt))))
+
+;; Build up to 4 voice events from meta[0]=matched mask (meta[1]: 0=gate 0.0, 1=vel clamp(meta[2])); fail-closed on invalid bounds.
+(def adsp_s_clap_note_mask_evs ((nm (slice u8)) (evs (slice u8 mut)) (meta (ptr u64 mut)) (when i64)) -> i64
+  (if (ptr-null? meta) (return 0))
+  (if (or (< (len nm) 28) (< (len evs) 96))
+    (progn (ptr-put-u64! meta 0 0) (ptr-put-u64! meta 1 0) (ptr-put-u64! meta 2 0) (return 0)))
+  (let* ((rem i64 (ptr-load-u64 meta 0))
+         (mode i64 (ptr-load-u64 meta 1))
+         (base i64 (load-u32 nm 4))
+         (stride i64 (load-u32 nm 8))
+         (poff i64 (load-u32 nm (if (= mode 0) 12 20)))
+         (val i64 (if (= mode 0) 0 (call-leaf adsp_s_clap_clamp_bits (ptr-load-u64 meta 2) 0 4607182418800017408 0)))
+         (w i64 (bit-and when 4294967295))
+         (cnt i64 0)
+         (bmask i64 0)
+         (pvs i64 0))
+    (while (and (!= rem 0) (< cnt 4))
+      (let* ((v i64 (ctz rem))
+             (pid i64 (bit-and (+ base (+ (* v stride) poff)) 4294967295))
+             (nxt i64 (call-leaf adsp_s_clap_fill_param_ev evs cnt pid w val)))
+        (if (< nxt 0) (break))
+        (set! rem (bit-and rem (- rem 1)))
+        (set! bmask (bit-or bmask (shl 1 v)))
+        (set! pvs (bit-or pvs (shl v (shl cnt 3))))
+        (set! cnt nxt)))
+    (ptr-put-u64! meta 0 rem)
+    (ptr-put-u64! meta 1 bmask)
+    (ptr-put-u64! meta 2 pvs)
+    (return cnt)))
+
+;; Validate adsp_clap_plugin_create descriptor bounds (abi_version==1, param_count<=64, params non-null if >0, voice_count<=64).
+(def adsp_s_clap_validate_create ((abi_ver i64) (p_cnt i64) (has_params i64) (has_nm i64) (nm_vc i64)) -> i64
+  (if (or (!= abi_ver 1) (< p_cnt 0) (> p_cnt 64)) (return 0))
+  (if (and (> p_cnt 0) (= has_params 0)) (return 0))
+  (if (and (!= has_nm 0) (or (< nm_vc 0) (> nm_vc 64))) (return 0))
+  (return 1))
+
+;; Validate planar channel pointer array: need_ch<=0 ok, else ptrs!=NULL, avail_ch>=need_ch, and all ptrs[0..need_ch)!=0.
+(def adsp_s_clap_validate_io_buf ((ptrs (ptr u64)) (avail_ch i64) (need_ch i64)) -> i64
+  (if (<= need_ch 0) (return 1))
+  (if (or (ptr-null? ptrs) (< avail_ch need_ch) (> need_ch 32)) (return 0))
+  (let ((c i64 0))
+    (while (< c need_ch)
+      (if (= (ptr-load-u64 ptrs c) 0) (return 0))
+      (set! c (+ c 1))))
+  (return 1))
+
+;; Populate planar scratch float* pointers ptrs[0..ch) = mem_addr + c * mf * 4; returns 1 on valid dims else 0.
+(def adsp_s_clap_init_scratch ((ptrs (ptr u64 mut)) (mem_addr i64) (ch i64) (mf i64)) -> i64
+  (if (or (< ch 0) (> ch 32) (<= mf 0)) (return 0))
+  (if (= ch 0) (return 1))
+  (if (or (ptr-null? ptrs) (= mem_addr 0)) (return 0))
+  (let ((stride i64 (shl mf 2)) (c i64 0))
+    (while (< c ch) (ptr-put-u64! ptrs c (+ mem_addr (* c stride))) (set! c (+ c 1))))
+  (return 1))
+
+;; Validate CLAP binary state header: magic==0x50534441 ("ADSP"), version==want_ver, param_count<=64.
+(def adsp_s_clap_state_hdr_ok ((magic i64) (ver i64) (cnt i64) (want_ver i64)) -> i64
+  (if (or (!= magic 1347634241) (!= ver want_ver) (< cnt 0) (> cnt 64)) (return 0))
+  (return 1))
+
+;; Pack CLAP binary state into buf (caller pre-writes ver@4, cnt@8); writes magic@0 and (id, atomic param_bits[s]) records; returns total bytes or 0.
+(def adsp_s_clap_state_pack ((buf (slice u8 mut)) (params (slice u8)) (bits (slice u8))) -> i64
+  (if (or (< (len buf) 12) (< (len bits) 512)) (return 0))
+  (let* ((cnt i64 (load-u32 buf 8))
+         (total i64 (+ 12 (* cnt 12))))
+    (if (or (> cnt 64) (< (len buf) total) (< (len params) (* cnt 40))) (return 0))
+    (put-u32! buf 0 1347634241)
+    (let ((s i64 0) (bo i64 12) (po i64 0))
+      (while (< s cnt)
+        (put-u32! buf bo (load-u32 params po))
+        (put-u64! buf (+ bo 4) (atomic-load-acq-u64 bits (shl s 3)))
+        (set! s (+ s 1))
+        (set! bo (+ bo 12))
+        (set! po (+ po 40))))
+    (return total)))
+
+;; Apply staged 12-byte (u32 id, u64 val_bits) state payload records in O(1)/record via pt LUT into atomic pt.bits; returns dirty bitmask.
+(def adsp_s_clap_state_apply ((buf (slice u8)) (params (slice u8)) (pt (slice u8 mut))) -> i64
+  (if (< (len pt) 1536) (return 0))
+  (let ((n i64 (len buf)) (off i64 0) (i i64 0) (dirty i64 0))
+    (while (and (< i 64) (<= (+ off 12) n))
+      (let* ((id i64 (load-u32 buf off))
+             (vb i64 (load-u64 buf (+ off 4)))
+             (slot i64 (call-leaf adsp_s_clap_find_param_slot pt id)))
+        (if (< slot 64)
+          (let ((_cl i64 (call-leaf adsp_s_clap_param_store_slot params pt slot vb)))
+            (set! dirty (bit-or dirty (shl 1 slot))))))
+      (set! i (+ i 1))
+      (set! off (+ off 12)))
+    (return dirty)))
+
+;; Pack clap_audio_port_info_t (sizeof=288) for main input (is_in!=0) or output; returns 1 on success else 0.
+(def adsp_s_clap_pack_audio_port ((info (slice u8 mut)) (ch_in i64) (ch_out i64) (is_in i64) (ptype_ptr i64)) -> i64
+  (let ((ch i64 (if (!= is_in 0) ch_in ch_out)))
+    (if (or (< (len info) 288) (<= ch 0)) (return 0))
+    (let ((off i64 0)) (while (< off 288) (put-u64! info off 0) (set! off (+ off 8))))
+    (put-u32! info 0 (if (!= is_in 0) 0 1))
+    (put-u32! info 4 1852399949)
+    (put! info 8 32)
+    (if (!= is_in 0)
+      (progn (put-u32! info 9 1970302537) (put! info 13 116))
+      (progn (put-u32! info 9 1886680399) (put-u16! info 13 29813)))
+    (put-u32! info 260 1)
+    (put-u32! info 264 (bit-and ch 4294967295))
+    (put-u64! info 272 ptype_ptr)
+    (put-u32! info 280 (if (= ch_in ch_out) (if (!= is_in 0) 1 0) 4294967295))
+    (return 1)))
+
+;; Pack clap_note_port_info_t (sizeof=268) for CLAP note input port; returns 1 on success else 0.
+(def adsp_s_clap_pack_note_port ((info (slice u8 mut))) -> i64
+  (if (< (len info) 268) (return 0))
+  (let ((off i64 0)) (while (< off 264) (put-u64! info off 0) (set! off (+ off 8))))
+  (put-u32! info 264 0)
+  (put-u32! info 4 1)
+  (put-u32! info 8 1)
+  (put-u32! info 12 1702129486)
+  (put! info 16 115)
+  (return 1))
+
+;; Pack clap_param_info_t (sizeof=1320) from struct adsp_param_desc (40 B) and optional NUL-terminated name_src; returns 1 or 0.
+(def adsp_s_clap_pack_param_info ((info (slice u8 mut)) (pd (slice u8)) (name_src (ptr u8)) (idx i64)) -> i64
+  (if (or (< (len info) 1320) (< (len pd) 40)) (return 0))
+  (let ((off i64 0)) (while (< off 1320) (put-u64! info off 0) (set! off (+ off 8))))
+  (put-u32! info 0 (load-u32 pd 0))
+  (put-u32! info 4 32)
+  (put-u64! info 8 idx)
+  (if (not (ptr-null? name_src))
+    (let ((k i64 0))
+      (while (< k 255)
+        (let ((b i64 (ptr-load-u8 name_src k)))
+          (if (= b 0) (break))
+          (put! info (+ 16 k) b)
+          (set! k (+ k 1))))))
+  (put-u64! info 1296 (load-u64 pd 16))
+  (put-u64! info 1304 (load-u64 pd 24))
+  (put-u64! info 1312 (load-u64 pd 32))
+  (return 1))

@@ -17,32 +17,10 @@
 
   (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
-
-  ;; Exact f32 constant expression from an f64 literal.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Fused multiply-add (`a * b + c`) when `fused`, else `(a * b) + c`.
-  (def- fmac ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma (ir/TF32) a b c) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
-
-  ;; Guarded + denormal-flushed scalar f32 expression (`safe32`).
-  (def- safe-f ((u ir/Expr)) -> ir/Expr
-    (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
-
-  ;; Replace NaN with `fb` while preserving finite and infinite values for subsequent clamp.
-  (def- denan ((x ir/Expr) (fb ir/Expr)) -> ir/Expr
-    (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FEq) (ir/TF32) x x) x fb))
-
-  ;; Clamp scalar f32 `x` (with NaN fallback `fb`) to `[lo, hi]`.
-  (def- clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
-    (let ((f32 (ir/TF32)))
-      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan x (kf32 fb)) (kf32 lo)) (kf32 hi))))
-
-  ;; Load parameter `pid` from `"g_params"`.
-  (def- ld-param ((pid i64)) -> ir/Expr (ir/XLoad (ir/TF32) "g_params" (ir/IConst pid)))
 
   ;; Build a 256-entry `sin(2 * pi * i / 256)` table bounded in `[-1, 1]` for `KConst`.
   (def- sine-lut-vals ((i i64) (acc (list ev/Val))) -> (list ev/Val)
@@ -90,39 +68,27 @@
       (voice-gate-params (fx+ v 1) n
         (cons (sc/make-paramspec (fx+ n v) (cat "v" (str v) "_gate") "g_params" (fx+ n v) 0.0 1.0 0.0 t 0.0) acc))))
 
-  ;; Exact `TF32x4` splat constant expression from an f64 literal.
-  (def- kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
-
-  ;; Fused multiply-add (`a * b + c`) when `fused`, else `(a * b) + c` on `TF32x4`.
-  (def- fmac4 ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (let ((v4 (ir/TF32x4)))
-      (if fused (ir/XFma v4 a b c) (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FMul) v4 a b) c))))
-
-  ;; Guarded + denormal-flushed `TF32x4` expression (`safe32`).
-  (def- safe-v4 ((u ir/Expr)) -> ir/Expr
-    (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kf32x4 0.0))))
-
   ;; Clamp `TF32x4` `x` (with NaN fallback `fb`) to `[lo, hi]`.
   (def- clamp-v4 ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
     (let ((v4 (ir/TF32x4)))
       (ir/XFBin (ir/FPmin) v4
-        (ir/XFBin (ir/FPmax) v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 x x) x (kf32x4 fb)) (kf32x4 lo))
-        (kf32x4 hi))))
+        (ir/XFBin (ir/FPmax) v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 x x) x (fc/kf32x4 fb)) (fc/kf32x4 lo))
+        (fc/kf32x4 hi))))
 
   ;; Pack 4 scalar `TF32` expressions into a `TF32x4` vector.
   (def- pack4 ((e0 ir/Expr) (e1 ir/Expr) (e2 ir/Expr) (e3 ir/Expr)) -> ir/Expr
     (let ((v4 (ir/TF32x4)))
-      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (kf32x4 0.0) e0) e1) e2) e3)))
+      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (fc/kf32x4 0.0) e0) e1) e2) e3)))
 
   ;; Shared branchless 4-voice `TF32x4` ADSR step producing `<pfx>_en` and `<pfx>_sn` (0-ULP identical to `adsr-step`).
   (def- adsr-step-v4 ((env-e ir/Expr) (stg-e ir/Expr) (gate-e ir/Expr)
                       (atk-e ir/Expr) (dec-e ir/Expr) (sus-e ir/Expr) (rel-e ir/Expr) (pfx str)) -> (list ir/Stmt)
     (let* ((v4 (ir/TF32x4)) (m4 (ir/TMask4))
-           (z (kf32x4 0.0)) (one (kf32x4 1.0)) (two (kf32x4 2.0)) (three (kf32x4 3.0)) (four (kf32x4 4.0))
+           (z (fc/kf32x4 0.0)) (one (fc/kf32x4 1.0)) (two (fc/kf32x4 2.0)) (three (fc/kf32x4 3.0)) (four (fc/kf32x4 4.0))
            (v-go (cat pfx "_go")) (v-s0 (cat pfx "_s0")) (v-e1 (cat pfx "_e1"))
            (v-e2 (cat pfx "_e2")) (v-e4 (cat pfx "_e4")) (v-en (cat pfx "_en")) (v-sn (cat pfx "_sn")))
       (list
-        (ir/SLet v-go m4 (ir/XFCmp (ir/FLt) v4 (kf32x4 0.01) gate-e))
+        (ir/SLet v-go m4 (ir/XFCmp (ir/FLt) v4 (fc/kf32x4 0.01) gate-e))
         (ir/SLet v-s0 v4
           (ir/XSelect v4 (ir/XVar v-go)
             (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 stg-e z) one
@@ -132,7 +98,7 @@
         (ir/SLet v-e2 v4 (ir/XFBin (ir/FSub) v4 env-e dec-e))
         (ir/SLet v-e4 v4 (ir/XFBin (ir/FSub) v4 env-e rel-e))
         (ir/SLet v-en v4
-          (safe-v4
+          (fc/safe-v4
             (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 (ir/XVar v-s0) one)
               (ir/XFBin (ir/FPmin) v4 (ir/XVar v-e1) one)
               (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 (ir/XVar v-s0) two)
@@ -142,7 +108,7 @@
                   (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 (ir/XVar v-s0) four)
                     (ir/XFBin (ir/FPmax) v4 (ir/XVar v-e4) z) z))))))
         (ir/SLet v-sn v4
-          (safe-v4
+          (fc/safe-v4
             (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 (ir/XVar v-s0) one)
               (ir/XSelect v4 (ir/XFCmp (ir/FLe) v4 one (ir/XVar v-e1)) two one)
               (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 (ir/XVar v-s0) two)
@@ -184,7 +150,7 @@
       (append
         (list
           (ir/SLet vm v4 (clamp-v4 mod-cyc -4.0 4.0 0.0))
-          (ir/SLet vs v4 (ir/XFBin (ir/FMul) v4 (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 ph-e (ir/XVar vm)) (kf32x4 4.0)) (kf32x4 256.0))))
+          (ir/SLet vs v4 (ir/XFBin (ir/FMul) v4 (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 ph-e (ir/XVar vm)) (fc/kf32x4 4.0)) (fc/kf32x4 256.0))))
         (append (emit-sin-lut-lane pfx vs 0)
           (append (emit-sin-lut-lane pfx vs 1)
             (append (emit-sin-lut-lane pfx vs 2)
@@ -196,7 +162,7 @@
                                          (ir/XVar (cat pfx "_a2")) (ir/XVar (cat pfx "_a3"))))
                   (ir/SLet vy1 v4 (pack4 (ir/XVar (cat pfx "_b0")) (ir/XVar (cat pfx "_b1"))
                                          (ir/XVar (cat pfx "_b2")) (ir/XVar (cat pfx "_b3"))))
-                  (ir/SLet out-var v4 (fmac4 fused (ir/XVar vf) (ir/XFBin (ir/FSub) v4 (ir/XVar vy1) (ir/XVar vy0)) (ir/XVar vy0)))))))))))
+                  (ir/SLet out-var v4 (fc/fmac-v4 fused (ir/XVar vf) (ir/XFBin (ir/FSub) v4 (ir/XVar vy1) (ir/XVar vy0)) (ir/XVar vy0)))))))))))
 
   ;; Emit one 4-voice `TF32x4` FM operator (`op` in `0..3`, voice-group loop var `"vg"` in `0..1`).
   (def- emit-fm4-op-v4 ((fused bool) (op i64) (mod-rad ir/Expr) (raw-var str) (out-var str)) -> (list ir/Stmt)
@@ -207,7 +173,7 @@
            (env-v (cat pfx "_ev")) (stg-v (cat pfx "_st"))
            (rat-v (cat "r" s)) (lvl-v (cat "l" s))
            (atk-v (cat "a" s)) (dec-v (cat "d" s)) (sus-v (cat "s" s)) (rel-v (cat "q" s))
-           (mod-cyc (ir/XFBin (ir/FMul) v4 mod-rad (kf32x4 0.15915494309189535)))
+           (mod-cyc (ir/XFBin (ir/FMul) v4 mod-rad (fc/kf32x4 0.15915494309189535)))
            (pre
              (list
                (ir/SLet ph-v v4 (clamp-v4 (ir/XLoad v4 "fm_ph" idx) 0.0 0.99999994 0.0))
@@ -221,8 +187,8 @@
              (list
                (ir/SLet phn0 v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar ph-v) (ir/XVar dt-v)))
                (ir/SLet phn v4
-                 (safe-v4 (clamp-v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar phn0) (kf32x4 1.0))
-                                                (ir/XVar phn0) (ir/XFBin (ir/FSub) v4 (ir/XVar phn0) (kf32x4 1.0)))
+                 (fc/safe-v4 (clamp-v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar phn0) (fc/kf32x4 1.0))
+                                                (ir/XVar phn0) (ir/XFBin (ir/FSub) v4 (ir/XVar phn0) (fc/kf32x4 1.0)))
                                     0.0 0.99999994 0.0)))
                (ir/SStore v4 "fm_ph" idx (ir/XVar phn))
                (ir/SStore v4 "fm_env" idx (ir/XVar (cat pfx "_ad_en")))
@@ -239,13 +205,13 @@
         (emit-fm4-op-param-loads (fx+ op 1)
           (append acc
             (list
-              (ir/SLet (cat "r" s) v4 (ir/XSplat v4 (clamp-f (ld-param b) 0.125 16.0 1.0)))
-              (ir/SLet (cat "l" s) v4 (ir/XSplat v4 (clamp-f (ld-param (fx+ b 1)) 0.0 4.0 1.0)))
-              (ir/SLet (cat "cl" s) v4 (ir/XSplat v4 (clamp-f (clamp-f (ld-param (fx+ b 1)) 0.0 4.0 1.0) 0.0 1.0 1.0)))
-              (ir/SLet (cat "a" s) v4 (ir/XSplat v4 (clamp-f (ld-param (fx+ b 2)) 0.00001 1.0 0.005)))
-              (ir/SLet (cat "d" s) v4 (ir/XSplat v4 (clamp-f (ld-param (fx+ b 3)) 0.00001 1.0 0.0005)))
-              (ir/SLet (cat "s" s) v4 (ir/XSplat v4 (clamp-f (ld-param (fx+ b 4)) 0.0 1.0 0.7)))
-              (ir/SLet (cat "q" s) v4 (ir/XSplat v4 (clamp-f (ld-param (fx+ b 5)) 0.00001 1.0 0.0005)))))))))
+              (ir/SLet (cat "r" s) v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param b) 0.125 16.0 1.0)))
+              (ir/SLet (cat "l" s) v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param (fx+ b 1)) 0.0 4.0 1.0)))
+              (ir/SLet (cat "cl" s) v4 (ir/XSplat v4 (fc/clamp-f (fc/clamp-f (fc/ld-param (fx+ b 1)) 0.0 4.0 1.0) 0.0 1.0 1.0)))
+              (ir/SLet (cat "a" s) v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param (fx+ b 2)) 0.00001 1.0 0.005)))
+              (ir/SLet (cat "d" s) v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param (fx+ b 3)) 0.00001 1.0 0.0005)))
+              (ir/SLet (cat "s" s) v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param (fx+ b 4)) 0.0 1.0 0.7)))
+              (ir/SLet (cat "q" s) v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param (fx+ b 5)) 0.00001 1.0 0.0005)))))))))
 
   ;; Emit the 4-voice `TF32x4` FM4 synthesis loop body (`vg in 0..1`, 0-ULP bit-exact to scalar 8-voice loop).
   (def- emit-fm4-voice-body ((fused bool)) -> (list ir/Stmt)
@@ -260,18 +226,18 @@
                (ir/SLet "m3" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "beta") (ir/XVar "v_fbp")))))
            ;; Op4 (index 3) runs first with self-feedback `beta * prev_op4` (`|beta| <= 0.85` rad).
            (s-op3 (emit-fm4-op-v4 fused 3 (ir/XVar "m3") "raw3" "y3"))
-           (fb-st (list (ir/SStore v4 "fm_fb" vg4 (safe-v4 (clamp-v4 (ir/XVar "raw3") -1.0 1.0 0.0)))))
+           (fb-st (list (ir/SStore v4 "fm_fb" vg4 (fc/safe-v4 (clamp-v4 (ir/XVar "raw3") -1.0 1.0 0.0)))))
            ;; Op3 (index 2): modulated by Op4 in algos 0 and 2, unmodulated in algos 1 and 3.
            (m2-e (ir/XSelect v4 (ir/XVar "is_a0") (ir/XVar "y3")
-                   (ir/XSelect v4 (ir/XVar "is_a2") (ir/XVar "y3") (kf32x4 0.0))))
+                   (ir/XSelect v4 (ir/XVar "is_a2") (ir/XVar "y3") (fc/kf32x4 0.0))))
            (s-op2 (emit-fm4-op-v4 fused 2 m2-e "raw2" "y2"))
            ;; Op2 (index 1): modulated by Op3 in algo 0, by (Op3 + Op4) in algo 1, unmodulated in algos 2 and 3.
            (m1-e (ir/XSelect v4 (ir/XVar "is_a0") (ir/XVar "y2")
                    (ir/XSelect v4 (ir/XVar "is_a1") (ir/XFBin (ir/FAdd) v4 (ir/XVar "y2") (ir/XVar "y3"))
-                               (kf32x4 0.0))))
+                               (fc/kf32x4 0.0))))
            (s-op1 (emit-fm4-op-v4 fused 1 m1-e "raw1" "y1"))
            ;; Op1 (index 0): modulated by Op2 in algos 0, 1, 2; unmodulated in algo 3.
-           (m0-e (ir/XSelect v4 (ir/XVar "is_a3") (kf32x4 0.0) (ir/XVar "y1")))
+           (m0-e (ir/XSelect v4 (ir/XVar "is_a3") (fc/kf32x4 0.0) (ir/XVar "y1")))
            (s-op0 (emit-fm4-op-v4 fused 0 m0-e "raw0" "y0"))
            ;; Carrier sum scaled by `0.25` (unit level) and accumulated in exact lane order `0..3`.
            (mix
@@ -286,20 +252,20 @@
                                    (ir/XFBin (ir/FMul) v4 (ir/XVar "o3_ad_en") (ir/XVar "cl3"))))
                (ir/SLet "vy" v4
                  (ir/XSelect v4 (ir/XVar "is_a2")
-                   (ir/XFBin (ir/FMul) v4 (kf32x4 0.5) (ir/XFBin (ir/FAdd) v4 (ir/XVar "c0") (ir/XVar "c2")))
+                   (ir/XFBin (ir/FMul) v4 (fc/kf32x4 0.5) (ir/XFBin (ir/FAdd) v4 (ir/XVar "c0") (ir/XVar "c2")))
                    (ir/XSelect v4 (ir/XVar "is_a3")
-                     (ir/XFBin (ir/FMul) v4 (kf32x4 0.25)
+                     (ir/XFBin (ir/FMul) v4 (fc/kf32x4 0.25)
                        (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "c0") (ir/XVar "c1"))
                                  (ir/XFBin (ir/FAdd) v4 (ir/XVar "c2") (ir/XVar "c3"))))
                      (ir/XVar "c0"))))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" vg8) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 1))) (ir/XVar "accR")))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 2))) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 3))) (ir/XVar "accR")))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 4))) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 5))) (ir/XVar "accR")))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 6))) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 7))) (ir/XVar "accR"))))))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" vg8) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 1))) (ir/XVar "accR")))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 2))) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 3))) (ir/XVar "accR")))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 4))) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 5))) (ir/XVar "accR")))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 6))) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "fm_pan" (ir/IAdd vg8 (ir/IConst 7))) (ir/XVar "accR"))))))
       (append hdr (append s-op3 (append fb-st (append s-op2 (append s-op1 (append s-op0 mix))))))))
 
   ;; Build certified 8-voice 4-op FM synthesizer Program (`adsp_fm4_synth`, 0 -> 2, 48 kHz, 128 fr).
@@ -325,25 +291,25 @@
            (head
              (append
                (list
-                 (ir/SLet "alg_f" f32 (clamp-f (ld-param 16) 0.0 3.0 0.0))
-                 (ir/SLet "alg_i" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "alg_f") (kf32 0.5))))
+                 (ir/SLet "alg_f" f32 (fc/clamp-f (fc/ld-param 16) 0.0 3.0 0.0))
+                 (ir/SLet "alg_i" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "alg_f") (fc/kf32 0.5))))
                  (ir/SLet "alg_v" v4 (ir/XSplat v4 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "alg_i"))))
-                 (ir/SLet "is_a0" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (kf32x4 0.0)))
-                 (ir/SLet "is_a1" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (kf32x4 1.0)))
-                 (ir/SLet "is_a2" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (kf32x4 2.0)))
-                 (ir/SLet "is_a3" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (kf32x4 3.0)))
+                 (ir/SLet "is_a0" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (fc/kf32x4 0.0)))
+                 (ir/SLet "is_a1" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (fc/kf32x4 1.0)))
+                 (ir/SLet "is_a2" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (fc/kf32x4 2.0)))
+                 (ir/SLet "is_a3" m4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "alg_v") (fc/kf32x4 3.0)))
                  ;; Strict `|beta| <= 0.85` radians feedback clamp.
-                 (ir/SLet "beta" v4 (ir/XSplat v4 (clamp-f (ld-param 17) -0.85 0.85 0.25)))
-                 (ir/SLet "mgain" f32 (ir/XFBin (ir/FMul) f32 (clamp-f (ld-param 18) 0.0 2.0 0.8) (kf32 0.25))))
+                 (ir/SLet "beta" v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param 17) -0.85 0.85 0.25)))
+                 (ir/SLet "mgain" f32 (ir/XFBin (ir/FMul) f32 (fc/clamp-f (fc/ld-param 18) 0.0 2.0 0.8) (fc/kf32 0.25))))
                (emit-fm4-op-param-loads 0 nil)))
            (body
              (append head
                (list
-                 (ir/SLet "accL" f32 (kf32 0.0))
-                 (ir/SLet "accR" f32 (kf32 0.0))
+                 (ir/SLet "accL" f32 (fc/kf32 0.0))
+                 (ir/SLet "accR" f32 (fc/kf32 0.0))
                  (ir/SFor "vg" 2 (emit-fm4-voice-body fused))
-                 (ir/SOut 0 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accL") (ir/XVar "mgain"))))
-                 (ir/SOut 1 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accR") (ir/XVar "mgain")))))))
+                 (ir/SOut 0 (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accL") (ir/XVar "mgain"))))
+                 (ir/SOut 1 (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accR") (ir/XVar "mgain")))))))
            (st0 (ir/make-step "fm4" (ir/SKFrame) 0 2 body))
            (kern (ir/make-kernel "adsp_fm4_synth" 128 0 2 (list 48000) 6 32 8 fused 4194304 regs (list st0)))
            (consts (list (sc/make-constinit "fm_sin" (sine-lut-vals 0 nil))
@@ -428,7 +394,7 @@
                (ir/SLet "ph" v4 (clamp-v4 (ir/XLoad v4 "wt_ph" vg4) 0.0 0.99999994 0.0))
                (ir/SLet "dt" v4 (clamp-v4 (ir/XLoad v4 "g_params" vg4) 0.0001 0.45 0.009166667))
                (ir/SLet "gt" v4 (clamp-v4 (ir/XLoad v4 "g_params" (ir/IAdd vg4 (ir/IConst 8))) 0.0 1.0 0.0))
-               (ir/SLet "ps" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "ph") (kf32x4 256.0)))))
+               (ir/SLet "ps" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "ph") (fc/kf32x4 256.0)))))
            (reads
              (append (emit-wt-lane-read 0)
                (append (emit-wt-lane-read 1)
@@ -436,17 +402,17 @@
            (interp
              (list
                (ir/SLet "pf" v4 (pack4 (ir/XVar "pf0") (ir/XVar "pf1") (ir/XVar "pf2") (ir/XVar "pf3")))
-               (ir/SLet "s00" v4 (safe-v4 (pack4 (ir/XVar "s00_0") (ir/XVar "s00_1") (ir/XVar "s00_2") (ir/XVar "s00_3"))))
-               (ir/SLet "s01" v4 (safe-v4 (pack4 (ir/XVar "s01_0") (ir/XVar "s01_1") (ir/XVar "s01_2") (ir/XVar "s01_3"))))
-               (ir/SLet "s10" v4 (safe-v4 (pack4 (ir/XVar "s10_0") (ir/XVar "s10_1") (ir/XVar "s10_2") (ir/XVar "s10_3"))))
-               (ir/SLet "s11" v4 (safe-v4 (pack4 (ir/XVar "s11_0") (ir/XVar "s11_1") (ir/XVar "s11_2") (ir/XVar "s11_3"))))
-               (ir/SLet "w0" v4 (fmac4 fused (ir/XVar "pf") (ir/XFBin (ir/FSub) v4 (ir/XVar "s01") (ir/XVar "s00")) (ir/XVar "s00")))
-               (ir/SLet "w1" v4 (fmac4 fused (ir/XVar "pf") (ir/XFBin (ir/FSub) v4 (ir/XVar "s11") (ir/XVar "s10")) (ir/XVar "s10")))
-               (ir/SLet "osc" v4 (fmac4 fused (ir/XVar "vmf") (ir/XFBin (ir/FSub) v4 (ir/XVar "w1") (ir/XVar "w0")) (ir/XVar "w0")))
+               (ir/SLet "s00" v4 (fc/safe-v4 (pack4 (ir/XVar "s00_0") (ir/XVar "s00_1") (ir/XVar "s00_2") (ir/XVar "s00_3"))))
+               (ir/SLet "s01" v4 (fc/safe-v4 (pack4 (ir/XVar "s01_0") (ir/XVar "s01_1") (ir/XVar "s01_2") (ir/XVar "s01_3"))))
+               (ir/SLet "s10" v4 (fc/safe-v4 (pack4 (ir/XVar "s10_0") (ir/XVar "s10_1") (ir/XVar "s10_2") (ir/XVar "s10_3"))))
+               (ir/SLet "s11" v4 (fc/safe-v4 (pack4 (ir/XVar "s11_0") (ir/XVar "s11_1") (ir/XVar "s11_2") (ir/XVar "s11_3"))))
+               (ir/SLet "w0" v4 (fc/fmac-v4 fused (ir/XVar "pf") (ir/XFBin (ir/FSub) v4 (ir/XVar "s01") (ir/XVar "s00")) (ir/XVar "s00")))
+               (ir/SLet "w1" v4 (fc/fmac-v4 fused (ir/XVar "pf") (ir/XFBin (ir/FSub) v4 (ir/XVar "s11") (ir/XVar "s10")) (ir/XVar "s10")))
+               (ir/SLet "osc" v4 (fc/fmac-v4 fused (ir/XVar "vmf") (ir/XFBin (ir/FSub) v4 (ir/XVar "w1") (ir/XVar "w0")) (ir/XVar "w0")))
                (ir/SLet "phn0" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ph") (ir/XVar "dt")))
                (ir/SStore v4 "wt_ph" vg4
-                 (safe-v4 (clamp-v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "phn0") (kf32x4 1.0))
-                                                (ir/XVar "phn0") (ir/XFBin (ir/FSub) v4 (ir/XVar "phn0") (kf32x4 1.0)))
+                 (fc/safe-v4 (clamp-v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "phn0") (fc/kf32x4 1.0))
+                                                (ir/XVar "phn0") (ir/XFBin (ir/FSub) v4 (ir/XVar "phn0") (fc/kf32x4 1.0)))
                                     0.0 0.99999994 0.0)))
                (ir/SLet "ev" v4 (clamp-v4 (ir/XLoad v4 "wt_env" vg4) 0.0 1.0 0.0))
                (ir/SLet "sv" v4 (clamp-v4 (ir/XLoad v4 "wt_stg" vg4) 0.0 4.0 0.0))))
@@ -457,14 +423,14 @@
                (ir/SStore v4 "wt_env" vg4 (ir/XVar "wa_en"))
                (ir/SStore v4 "wt_stg" vg4 (ir/XVar "wa_sn"))
                (ir/SLet "vy" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "osc") (ir/XVar "wa_en")))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" vg8) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 1))) (ir/XVar "accR")))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 2))) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 3))) (ir/XVar "accR")))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 4))) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 5))) (ir/XVar "accR")))
-               (ir/SSet "accL" (fmac fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 6))) (ir/XVar "accL")))
-               (ir/SSet "accR" (fmac fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 7))) (ir/XVar "accR"))))))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" vg8) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 0 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 1))) (ir/XVar "accR")))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 2))) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 1 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 3))) (ir/XVar "accR")))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 4))) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 2 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 5))) (ir/XVar "accR")))
+               (ir/SSet "accL" (fc/fmac-f32 fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 6))) (ir/XVar "accL")))
+               (ir/SSet "accR" (fc/fmac-f32 fused (ir/XExtract v4 3 (ir/XVar "vy")) (ir/XLoad f32 "wt_pan" (ir/IAdd vg8 (ir/IConst 7))) (ir/XVar "accR"))))))
       (append pre (append reads (append interp (append ad post))))))
 
   ;; Build certified 8-voice 8-frame x 256-sample morphing wavetable synth (`adsp_wt_synth`, 0 -> 2, 48 kHz, 128 fr).
@@ -489,32 +455,32 @@
            (tables (list (sc/make-tablespec 0 "wt_atlas" "wt_atlas" 2048 0 nil)))
            (body
              (list
-               (ir/SLet "m_tgt" f32 (clamp-f (ld-param 16) 0.0 7.0 0.0))
+               (ir/SLet "m_tgt" f32 (fc/clamp-f (fc/ld-param 16) 0.0 7.0 0.0))
                (ir/SLet "m_inited" f32 (ir/XLoad f32 "wt_mst" (ir/IConst 1)))
-               (ir/SLet "m_prev" f32 (clamp-f (ir/XLoad f32 "wt_mst" (ir/IConst 0)) 0.0 7.0 0.0))
+               (ir/SLet "m_prev" f32 (fc/clamp-f (ir/XLoad f32 "wt_mst" (ir/IConst 0)) 0.0 7.0 0.0))
                ;; Snap morph on first sample after init, then 1-pole clickless smooth on live EV_PARAM changes.
                (ir/SLet "m_sm" f32
-                 (safe-f (clamp-f
-                           (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "m_inited") (kf32 0.5))
+                 (fc/safe-f (fc/clamp-f
+                           (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "m_inited") (fc/kf32 0.5))
                              (ir/XVar "m_tgt")
-                             (fmac fused (kf32 0.02) (ir/XFBin (ir/FSub) f32 (ir/XVar "m_tgt") (ir/XVar "m_prev"))
+                             (fc/fmac-f32 fused (fc/kf32 0.02) (ir/XFBin (ir/FSub) f32 (ir/XVar "m_tgt") (ir/XVar "m_prev"))
                                    (ir/XVar "m_prev")))
                            0.0 7.0 0.0)))
                (ir/SStore f32 "wt_mst" (ir/IConst 0) (ir/XVar "m_sm"))
-               (ir/SStore f32 "wt_mst" (ir/IConst 1) (safe-f (kf32 1.0)))
+               (ir/SStore f32 "wt_mst" (ir/IConst 1) (fc/safe-f (fc/kf32 1.0)))
                (ir/SLet "f0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "m_sm")))
                (ir/SLet "f1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "f0") (ir/XInt i32 1)))
-               (ir/SLet "vmf" v4 (ir/XSplat v4 (clamp-f (ir/XFBin (ir/FSub) f32 (ir/XVar "m_sm") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "f0"))) 0.0 1.0 0.0)))
-               (ir/SLet "vatk" v4 (ir/XSplat v4 (clamp-f (ld-param 17) 0.00001 1.0 0.005)))
-               (ir/SLet "vdec" v4 (ir/XSplat v4 (clamp-f (ld-param 18) 0.00001 1.0 0.0005)))
-               (ir/SLet "vsus" v4 (ir/XSplat v4 (clamp-f (ld-param 19) 0.0 1.0 0.7)))
-               (ir/SLet "vrel" v4 (ir/XSplat v4 (clamp-f (ld-param 20) 0.00001 1.0 0.0005)))
-               (ir/SLet "mgain" f32 (ir/XFBin (ir/FMul) f32 (clamp-f (ld-param 21) 0.0 2.0 0.8) (kf32 0.25)))
-               (ir/SLet "accL" f32 (kf32 0.0))
-               (ir/SLet "accR" f32 (kf32 0.0))
+               (ir/SLet "vmf" v4 (ir/XSplat v4 (fc/clamp-f (ir/XFBin (ir/FSub) f32 (ir/XVar "m_sm") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "f0"))) 0.0 1.0 0.0)))
+               (ir/SLet "vatk" v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param 17) 0.00001 1.0 0.005)))
+               (ir/SLet "vdec" v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param 18) 0.00001 1.0 0.0005)))
+               (ir/SLet "vsus" v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param 19) 0.0 1.0 0.7)))
+               (ir/SLet "vrel" v4 (ir/XSplat v4 (fc/clamp-f (fc/ld-param 20) 0.00001 1.0 0.0005)))
+               (ir/SLet "mgain" f32 (ir/XFBin (ir/FMul) f32 (fc/clamp-f (fc/ld-param 21) 0.0 2.0 0.8) (fc/kf32 0.25)))
+               (ir/SLet "accL" f32 (fc/kf32 0.0))
+               (ir/SLet "accR" f32 (fc/kf32 0.0))
                (ir/SFor "vg" 2 (emit-wt-voice-body-v4 fused))
-               (ir/SOut 0 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accL") (ir/XVar "mgain"))))
-               (ir/SOut 1 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accR") (ir/XVar "mgain"))))))
+               (ir/SOut 0 (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accL") (ir/XVar "mgain"))))
+               (ir/SOut 1 (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "accR") (ir/XVar "mgain"))))))
            (st0 (ir/make-step "wt" (ir/SKFrame) 0 2 body))
            (kern (ir/make-kernel "adsp_wt_synth" 128 0 2 (list 48000) 6 32 8 fused 1048576 regs (list st0)))
            (consts (list (sc/make-constinit "wt_pan" (pan8-vals 0 nil)))))
@@ -559,26 +525,26 @@
                ;; Extract two uniform [0, 1) floats from deterministic xorshift32 word `rv`.
                (ir/SLet "ru0" f32 (ir/XFBin (ir/FMul) f32
                                     (ir/XCvt (ir/CvtS) i32 f32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "rv") (ir/XInt i32 65535)))
-                                    (kf32 1.52587890625e-5)))
+                                    (fc/kf32 1.52587890625e-5)))
                (ir/SLet "ru1" f32 (ir/XFBin (ir/FMul) f32
                                     (ir/XCvt (ir/CvtS) i32 f32 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "rv") (ir/XInt i32 16)) (ir/XInt i32 65535)))
-                                    (kf32 1.52587890625e-5)))
+                                    (fc/kf32 1.52587890625e-5)))
                (ir/SLet "dur_i" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "gsize")))
-               (ir/SLet "back" f32 (fmac fused (ir/XVar "ru0") (ir/XFBin (ir/FMul) f32 (ir/XVar "spray") (kf32 8192.0)) (kf32 64.0)))
+               (ir/SLet "back" f32 (fc/fmac-f32 fused (ir/XVar "ru0") (ir/XFBin (ir/FMul) f32 (ir/XVar "spray") (fc/kf32 8192.0)) (fc/kf32 64.0)))
                (ir/SLet "p_raw" f32 (ir/XFBin (ir/FSub) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "wp")) (ir/XVar "back")))
                (ir/SLet "p_init" f32
-                 (safe-f (clamp-f (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "p_raw") (kf32 0.0))
-                                              (ir/XFBin (ir/FAdd) f32 (ir/XVar "p_raw") (kf32 16384.0))
+                 (fc/safe-f (fc/clamp-f (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "p_raw") (fc/kf32 0.0))
+                                              (ir/XFBin (ir/FAdd) f32 (ir/XVar "p_raw") (fc/kf32 16384.0))
                                               (ir/XVar "p_raw"))
                                   0.0 16383.999 0.0)))
-               (ir/SLet "pan_n" f32 (safe-f (fmac fused (kf32 0.6) (ir/XVar "ru1") (kf32 0.2))))
+               (ir/SLet "pan_n" f32 (fc/safe-f (fc/fmac-f32 fused (fc/kf32 0.6) (ir/XVar "ru1") (fc/kf32 0.2))))
                (ir/SStore i32 "gr_act" (ir/IClamp 0 7 (ir/IVar "pick")) (ir/XInt i32 1))
                (ir/SStore i32 "gr_age" (ir/IClamp 0 7 (ir/IVar "pick")) (ir/XInt i32 0))
                (ir/SStore i32 "gr_dur" (ir/IClamp 0 7 (ir/IVar "pick")) (ir/XVar "dur_i"))
                (ir/SStore f32 "gr_pos" (ir/IClamp 0 7 (ir/IVar "pick")) (ir/XVar "p_init"))
-               (ir/SStore f32 "gr_rate" (ir/IClamp 0 7 (ir/IVar "pick")) (safe-f (ir/XVar "prate")))
+               (ir/SStore f32 "gr_rate" (ir/IClamp 0 7 (ir/IVar "pick")) (fc/safe-f (ir/XVar "prate")))
                (ir/SStore f32 "gr_pan" (ir/IClamp 0 7 (ir/IVar "pick")) (ir/XVar "pan_n"))
-               (ir/SLet "cd_f" f32 (clamp-f (ir/XFBin (ir/FDiv) f32 (ir/XVar "gsize") (ir/XVar "dens")) 16.0 4096.0 512.0))
+               (ir/SLet "cd_f" f32 (fc/clamp-f (ir/XFBin (ir/FDiv) f32 (ir/XVar "gsize") (ir/XVar "dens")) 16.0 4096.0 512.0))
                (ir/SStore i32 "gr_wr" (ir/IConst 1) (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "cd_f"))))))
       (list
         (ir/SLet "cd" i32 (ir/XLoad i32 "gr_wr" (ir/IConst 1)))
@@ -596,45 +562,45 @@
              (list
                (ir/SLet "gage" i32 (ir/XLoad i32 "gr_age" g))
                (ir/SLet "gdur" i32 (ir/XLoad i32 "gr_dur" g))
-               (ir/SLet "gdur_c" f32 (clamp-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "gdur")) 64.0 8192.0 1024.0))
-               (ir/SLet "gpos0" f32 (safe-f (ir/XLoad f32 "gr_pos" g)))
-               (ir/SLet "gpos1" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "gpos0") (kf32 0.0))
-                                                (ir/XFBin (ir/FAdd) f32 (ir/XVar "gpos0") (kf32 16384.0))
+               (ir/SLet "gdur_c" f32 (fc/clamp-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "gdur")) 64.0 8192.0 1024.0))
+               (ir/SLet "gpos0" f32 (fc/safe-f (ir/XLoad f32 "gr_pos" g)))
+               (ir/SLet "gpos1" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "gpos0") (fc/kf32 0.0))
+                                                (ir/XFBin (ir/FAdd) f32 (ir/XVar "gpos0") (fc/kf32 16384.0))
                                                 (ir/XVar "gpos0")))
-               (ir/SLet "gpos" f32 (clamp-f (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (kf32 16384.0) (ir/XVar "gpos1"))
-                                                        (ir/XFBin (ir/FSub) f32 (ir/XVar "gpos1") (kf32 16384.0))
+               (ir/SLet "gpos" f32 (fc/clamp-f (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (fc/kf32 16384.0) (ir/XVar "gpos1"))
+                                                        (ir/XFBin (ir/FSub) f32 (ir/XVar "gpos1") (fc/kf32 16384.0))
                                                         (ir/XVar "gpos1"))
                                             0.0 16383.999 0.0))
-               (ir/SLet "grat" f32 (clamp-f (ir/XLoad f32 "gr_rate" g) 0.25 4.0 1.0))
-               (ir/SLet "gpan" f32 (clamp-f (ir/XLoad f32 "gr_pan" g) 0.0 1.0 0.5))
+               (ir/SLet "grat" f32 (fc/clamp-f (ir/XLoad f32 "gr_rate" g) 0.25 4.0 1.0))
+               (ir/SLet "gpan" f32 (fc/clamp-f (ir/XLoad f32 "gr_pan" g) 0.0 1.0 0.5))
                (ir/SLet "gi0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "gpos")))
                (ir/SLet "gfr" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "gpos") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "gi0"))))
                (ir/SLet "rl0" f32 (ir/XLoad f32 "gr_ring_l" i0-ix))
                (ir/SLet "rl1" f32 (ir/XLoad f32 "gr_ring_l" i1-ix))
                (ir/SLet "rr0" f32 (ir/XLoad f32 "gr_ring_r" i0-ix))
                (ir/SLet "rr1" f32 (ir/XLoad f32 "gr_ring_r" i1-ix))
-               (ir/SLet "sl" f32 (fmac fused (ir/XVar "gfr") (ir/XFBin (ir/FSub) f32 (ir/XVar "rl1") (ir/XVar "rl0")) (ir/XVar "rl0")))
-               (ir/SLet "sr" f32 (fmac fused (ir/XVar "gfr") (ir/XFBin (ir/FSub) f32 (ir/XVar "rr1") (ir/XVar "rr0")) (ir/XVar "rr0")))
+               (ir/SLet "sl" f32 (fc/fmac-f32 fused (ir/XVar "gfr") (ir/XFBin (ir/FSub) f32 (ir/XVar "rl1") (ir/XVar "rl0")) (ir/XVar "rl0")))
+               (ir/SLet "sr" f32 (fc/fmac-f32 fused (ir/XVar "gfr") (ir/XFBin (ir/FSub) f32 (ir/XVar "rr1") (ir/XVar "rr0")) (ir/XVar "rr0")))
                ;; 256-entry Hann window linear interpolation.
-               (ir/SLet "wph" f32 (clamp-f (ir/XFBin (ir/FMul) f32
+               (ir/SLet "wph" f32 (fc/clamp-f (ir/XFBin (ir/FMul) f32
                                              (ir/XFBin (ir/FDiv) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "gage")) (ir/XVar "gdur_c"))
-                                             (kf32 255.0))
+                                             (fc/kf32 255.0))
                                            0.0 255.0 0.0))
                (ir/SLet "wi" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "wph")))
                (ir/SLet "wf" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "wph") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "wi"))))
                (ir/SLet "hw0" f32 (ir/XLoad f32 "gr_hann" (ir/IClamp 0 255 (ir/IVar "wi"))))
                (ir/SLet "hw1" f32 (ir/XLoad f32 "gr_hann" (ir/IClamp 0 255 (ir/IAdd (ir/IVar "wi") (ir/IConst 1)))))
-               (ir/SLet "win" f32 (fmac fused (ir/XVar "wf") (ir/XFBin (ir/FSub) f32 (ir/XVar "hw1") (ir/XVar "hw0")) (ir/XVar "hw0")))
-               (ir/SLet "wl" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "win") (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "gpan"))))
+               (ir/SLet "win" f32 (fc/fmac-f32 fused (ir/XVar "wf") (ir/XFBin (ir/FSub) f32 (ir/XVar "hw1") (ir/XVar "hw0")) (ir/XVar "hw0")))
+               (ir/SLet "wl" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "win") (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar "gpan"))))
                (ir/SLet "wr" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "win") (ir/XVar "gpan")))
-               (ir/SSet "wetL" (fmac fused (ir/XVar "sl") (ir/XVar "wl") (ir/XVar "wetL")))
-               (ir/SSet "wetR" (fmac fused (ir/XVar "sr") (ir/XVar "wr") (ir/XVar "wetR")))
+               (ir/SSet "wetL" (fc/fmac-f32 fused (ir/XVar "sl") (ir/XVar "wl") (ir/XVar "wetL")))
+               (ir/SSet "wetR" (fc/fmac-f32 fused (ir/XVar "sr") (ir/XVar "wr") (ir/XVar "wetR")))
                ;; Advance grain age & phase; deactivate on completion (`age + 1 >= dur`).
                (ir/SLet "age_n" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "gage") (ir/XInt i32 1)))
                (ir/SLet "pos_n0" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "gpos") (ir/XVar "grat")))
                (ir/SLet "pos_n" f32
-                 (safe-f (clamp-f (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (kf32 16384.0) (ir/XVar "pos_n0"))
-                                              (ir/XFBin (ir/FSub) f32 (ir/XVar "pos_n0") (kf32 16384.0))
+                 (fc/safe-f (fc/clamp-f (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (fc/kf32 16384.0) (ir/XVar "pos_n0"))
+                                              (ir/XFBin (ir/FSub) f32 (ir/XVar "pos_n0") (fc/kf32 16384.0))
                                               (ir/XVar "pos_n0"))
                                   0.0 16383.999 0.0)))
                (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "age_n") (ir/XVar "gdur"))
@@ -670,26 +636,26 @@
                    (ir/make-region "gr_pan" (ir/EF32) 8 16 (ir/KState) "gran")))
            (head
              (list
-               (ir/SLet "dens" f32 (clamp-f (ld-param 0) 0.5 8.0 4.0))
-               (ir/SLet "gsize" f32 (clamp-f (ld-param 1) 64.0 8192.0 2048.0))
-               (ir/SLet "prate" f32 (clamp-f (ld-param 2) 0.25 4.0 1.0))
-               (ir/SLet "spray" f32 (clamp-f (ld-param 3) 0.0 1.0 0.35))
-               (ir/SLet "mix" f32 (clamp-f (ld-param 4) 0.0 1.0 0.65))
-               (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "mix")))
-               (ir/SLet "xinL" f32 (safe-f (clamp-f (ir/XIn 0) -4.0 4.0 0.0)))
-               (ir/SLet "xinR" f32 (safe-f (clamp-f (ir/XIn 1) -4.0 4.0 0.0)))
+               (ir/SLet "dens" f32 (fc/clamp-f (fc/ld-param 0) 0.5 8.0 4.0))
+               (ir/SLet "gsize" f32 (fc/clamp-f (fc/ld-param 1) 64.0 8192.0 2048.0))
+               (ir/SLet "prate" f32 (fc/clamp-f (fc/ld-param 2) 0.25 4.0 1.0))
+               (ir/SLet "spray" f32 (fc/clamp-f (fc/ld-param 3) 0.0 1.0 0.35))
+               (ir/SLet "mix" f32 (fc/clamp-f (fc/ld-param 4) 0.0 1.0 0.65))
+               (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar "mix")))
+               (ir/SLet "xinL" f32 (fc/safe-f (fc/clamp-f (ir/XIn 0) -4.0 4.0 0.0)))
+               (ir/SLet "xinR" f32 (fc/safe-f (fc/clamp-f (ir/XIn 1) -4.0 4.0 0.0)))
                (ir/SLet "wp" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "gr_wr" (ir/IConst 0)) (ir/XInt i32 16383)))
                (ir/SStore f32 "gr_ring_l" (ir/IMask 14 (ir/IVar "wp")) (ir/XVar "xinL"))
                (ir/SStore f32 "gr_ring_r" (ir/IMask 14 (ir/IVar "wp")) (ir/XVar "xinR"))))
            (tail
              (list
-               (ir/SLet "wetL" f32 (kf32 0.0))
-               (ir/SLet "wetR" f32 (kf32 0.0))
+               (ir/SLet "wetL" f32 (fc/kf32 0.0))
+               (ir/SLet "wetR" f32 (fc/kf32 0.0))
                (ir/SFor "g" 8 (emit-grain-step fused))
                (ir/SStore i32 "gr_wr" (ir/IConst 0) (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1)) (ir/XInt i32 16383)))
-               (ir/SOut 0 (safe-f (fmac fused (ir/XVar "mix") (ir/XFBin (ir/FMul) f32 (ir/XVar "wetL") (kf32 0.5))
+               (ir/SOut 0 (fc/safe-f (fc/fmac-f32 fused (ir/XVar "mix") (ir/XFBin (ir/FMul) f32 (ir/XVar "wetL") (fc/kf32 0.5))
                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar "xinL")))))
-               (ir/SOut 1 (safe-f (fmac fused (ir/XVar "mix") (ir/XFBin (ir/FMul) f32 (ir/XVar "wetR") (kf32 0.5))
+               (ir/SOut 1 (fc/safe-f (fc/fmac-f32 fused (ir/XVar "mix") (ir/XFBin (ir/FMul) f32 (ir/XVar "wetR") (fc/kf32 0.5))
                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar "xinR")))))))
            (body (append head (append (emit-xorshift-step "rv") (append (emit-grain-spawn fused) tail))))
            (st0 (ir/make-step "gran" (ir/SKFrame) 2 2 body))
