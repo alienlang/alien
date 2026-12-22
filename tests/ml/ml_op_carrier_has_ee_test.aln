@@ -1,0 +1,293 @@
+;;; tests/ml/ml_op_carrier_has_ee_test.aln -- Regression suite for pure op carrier & static
+;;; conv expanders under modules with escaping effectful closures (has-ee).
+;;;
+;;; Combines an effectful sq/RtLink with ml.tensor, ml.ops, ml.autograd, ml.graph, and
+;;; ml.cpu_lower across t-istft, t-conv1d, t-conv2d, and t-conv-transpose2d.
+
+(import str :as s)
+(import ml.tensor :as ten)
+(import ml.tensor_pr1_kernels :as p1k)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.graph :as gr)
+(import ml.cpu_lower :as cl)
+(import ml.serve_quant :as sq)
+
+;; Raises with context when cond-p is false.
+(def- chk ((lbl str) (cond-p bool)) -> bool
+  (if cond-p t (error (cat "ml_op_carrier_has_ee_test FAILED: " lbl))))
+
+;; Returns t iff |a - b| <= tol.
+(def- near-p ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b)))
+    (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol))))
+
+;; Returns 2^e as an exact normal f64 power of two for e in [-1022, 1023].
+(def- pow2-f64 ((e i64)) -> f64
+  (bits->f64 (u64-shl (u64+ e 1023) 52)))
+
+;; Builds a real effectful RtLink so the module carries escaping effectful closures (has-ee).
+(def- make-effectful-link () -> (sq/RtLink !io) !io
+  (sq/make-rtlink
+    (lambda ((cmd str) (_tmo i64)) -> (pair sym any) (print cmd) (cons 'ok "OK"))
+    (lambda ((_dt str) (_n i64) (_raw str)) -> (pair sym any) (cons 'ok 1))
+    (lambda ((_h i64)) -> (pair sym any) (cons 'ok ""))
+    "cpu"))
+
+;; Asserts that thunk throws an error containing needle.
+(def- assert-err-has ((lbl str) (needle str) (thunk (fn () any ()))) -> bool !try
+  (let ((r (xa-try thunk)))
+    (if (not (eq (at r 0) 'err))
+      (error (cat lbl ": expected error containing " needle))
+      (let ((msg (str (at r 1))))
+        (if (s/contains msg needle)
+          t
+          (error (cat lbl ": expected '" needle "', got '" msg "'")))))))
+
+;; Verifies t-istft pure eval, strided views, multi-band spread, meta preservation, and errors.
+(def- test-istft-pure-and-errors! () -> bool (!io !try)
+  (let* ((re (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0)))
+         (im (ten/tensor-zeros '(1 3) 'f64))
+         (win (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)))
+         (st0 (ops/t-istft re im win 4 4 nil 0))
+         (st-ev (ten/ml-eval-pure st0))
+         (st-xs (ten/tensor-to-list st-ev))
+         ;; Preserves slot-5 pure result when with-cpu-fusion rewrites slot-4 meta.
+         (st-meta (ops/with-cpu-fusion st0 'istft-f64 (list re im win) (list 4 4 nil 4)))
+         (st-meta-xs (ten/tensor-to-list (ten/ml-eval-pure st-meta)))
+         ;; Strided transposed pure input view exercises collect-pvecs-loop contiguity.
+         (re-t (ten/t-transpose (ten/tensor-from-f64-list '(3 1) '(4.0 0.0 0.0)) 0 1))
+         (st-tr-xs (ten/tensor-to-list (ten/ml-eval-pure (ops/t-istft re-t im win 4 4 nil 0))))
+         ;; Multi-band spread (>=448 bits) exercises istft-frame-bands in istft-frames-pure.
+         (p448 (pow2-f64 448))
+         (p449 (pow2-f64 449))
+         (st-sp (ten/ml-eval-pure
+                  (ops/t-istft
+                    (ten/tensor-from-f64-list '(1 5) (list 0.5 0.0 p448 0.0 (f64- 0.0 p449)))
+                    (ten/tensor-zeros '(1 5) 'f64)
+                    (ten/tensor-from-f64-list '(8) '(1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0))
+                    8 8 nil 0)))
+         (sp-xs (ten/tensor-to-list st-sp))
+         ;; Direct exported eval-istft-f64-node / eval-istft-f64-pv ok path.
+         (pv-re (car (cdr (ten/tensor-storage re))))
+         (pv-im (car (cdr (ten/tensor-storage (ten/ml-eval-pure im)))))
+         (pv-w (car (cdr (ten/tensor-storage win))))
+         (direct-pv (p1k/eval-istft-f64-node (list pv-re pv-im pv-w) '(4 4 nil 4) 'f64))
+         (direct-pv2 (p1k/eval-istft-f64-pv pv-re pv-im pv-w 4 4 nil 4))
+         ;; Lazy error carriers: construction must not throw; ml-eval-pure throws exact msg.
+         (pinf (f64/ 1.0 0.0))
+         (bad-win (ops/t-istft re im (ten/tensor-from-f64-list '(4) (list pinf 1.0 1.0 1.0))
+                               4 4 nil 0))
+         (bad-zwin (ops/t-istft (ten/tensor-from-f64-list '(1 2) '(1.0 0.0))
+                                (ten/tensor-zeros '(1 2) 'f64)
+                                (ten/tensor-from-f64-list '(2) '(0.0 0.0)) 2 1 nil 0))
+         (bad-zwin4 (ops/t-istft re im (ten/tensor-from-f64-list '(4) '(0.0 0.0 0.0 0.0))
+                                 4 4 nil 0))
+         (bad-spec (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list pinf 0.0 0.0))
+                                im win 4 4 nil 0))
+         (bad-nola (ops/t-istft re im (ten/tensor-from-f64-list '(4) '(1.0 0.0 1.0 1.0))
+                                4 4 nil 0))
+         (dmax 1.7976931348623157e308)
+         (tiny-w (ten/tensor-from-f64-list '(4) '(1.0e-5 1.0e-5 1.0e-5 1.0e-5)))
+         (bad-ovf (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmax 0.0 0.0))
+                               im tiny-w 4 4 nil 0))
+         ;; Nested t-istft over a lazy-error t-istft propagates deferred error lazily.
+         (bad-nested (ops/t-istft (ten/t-reshape (ten/t-slice bad-zwin4 0 0 3) '(1 3))
+                                  (ten/tensor-zeros '(1 3) 'f64)
+                                  win 4 4 nil 0))
+         ;; Unhooked manual make-op-tensor 'istft-f64 fails closed directly & when nested.
+         (raw-istft (ten/make-op-tensor 'istft-f64 'f64 '(4) (list re im win) '(4 4 nil 4)))
+         (nest-raw (ops/t-istft (ten/t-reshape (ten/t-slice raw-istft 0 0 3) '(1 3))
+                                (ten/tensor-zeros '(1 3) 'f64)
+                                win 4 4 nil 0))
+         ;; Non-pure inputs (rt-handle, rt-op, symbolic, unknown node) skip pure eval.
+         (rt-re (ten/tensor-from-rt-handle 7 'f64 '(1 3)))
+         (rt-op (ten/make-tensor 93 94 'f64 '(1 3) '(3 1) 0 '(rt-handle 7)
+                                 (list 'op 'fill nil '(0.0))))
+         (sym-re (ten/tensor-symbolic "re" 'f64 '(1 3)))
+         (unk-re (ten/make-tensor 91 92 'f64 '(1 3) '(3 1) 0 nil '(unknown)))
+         (st-rt (ops/t-istft rt-re im win 4 4 nil 0))
+         (st-rtop (ops/t-istft rt-op im win 4 4 nil 0))
+         (st-sym (ops/t-istft sym-re im win 4 4 nil 0))
+         (st-unk (ops/t-istft unk-re im win 4 4 nil 0)))
+    (chk "istft len" (fx= (length st-xs) 4))
+    (chk "istft keeps CpuFusion meta" (not (null (ops/tensor-cpu-fusion st0))))
+    (chk "istft val0" (near-p (car st-xs) 1.0 1.0e-12))
+    (chk "istft with-cpu-fusion preserves slot5" (equal st-xs st-meta-xs))
+    (chk "istft strided view" (equal st-xs st-tr-xs))
+    (chk "istft 448-bit spread" (near-p (car sp-xs) 0.0625 1.0e-15))
+    (chk "istft direct node" (near-p (pvec-ref direct-pv 0) 1.0 1.0e-12))
+    (chk "istft direct pv" (near-p (pvec-ref direct-pv2 0) 1.0 1.0e-12))
+    (assert-err-has "non-finite win" "non-finite window"
+                    (lambda () (ten/ml-eval-pure bad-win)))
+    (assert-err-has "zero win NOLA" "NOLA violated" (lambda () (ten/ml-eval-pure bad-zwin)))
+    (assert-err-has "non-finite spec" "non-finite spectrum"
+                    (lambda () (ten/ml-eval-pure bad-spec)))
+    (assert-err-has "partial NOLA" "NOLA violated" (lambda () (ten/ml-eval-pure bad-nola)))
+    (assert-err-has "output overflow" "output overflow" (lambda () (ten/ml-eval-pure bad-ovf)))
+    (assert-err-has "nested lazy err" "NOLA violated"
+                    (lambda () (ten/ml-eval-pure bad-nested)))
+    (assert-err-has "direct eval-istft err" "NOLA violated"
+                    (lambda () (p1k/eval-istft-f64-node
+                                 (list pv-re pv-im (car (cdr (ten/tensor-storage
+                                   (ten/tensor-from-f64-list '(4) '(0.0 0.0 0.0 0.0))))))
+                                 '(4 4 nil 4) 'f64)))
+    (assert-err-has "direct eval-istft-pv err" "NOLA violated"
+                    (lambda () (p1k/eval-istft-f64-pv
+                                 pv-re pv-im (car (cdr (ten/tensor-storage
+                                   (ten/tensor-from-f64-list '(4) '(0.0 0.0 0.0 0.0)))))
+                                 4 4 nil 4)))
+    (assert-err-has "unhooked raw istft" "unsupported op"
+                    (lambda () (ten/ml-eval-pure raw-istft)))
+    (assert-err-has "nested unhooked istft" "unsupported op"
+                    (lambda () (ten/ml-eval-pure nest-raw)))
+    (chk "rt istft stays lazy"
+         (and (null (ten/tensor-storage st-rt)) (null (nth 5 (ten/tensor-node st-rt)))))
+    (chk "rt-op istft stays lazy"
+         (and (null (ten/tensor-storage st-rtop)) (null (nth 5 (ten/tensor-node st-rtop)))))
+    (chk "sym istft stays lazy"
+         (and (null (ten/tensor-storage st-sym)) (null (nth 5 (ten/tensor-node st-sym)))))
+    (chk "unk istft stays lazy"
+         (and (null (ten/tensor-storage st-unk)) (null (nth 5 (ten/tensor-node st-unk)))))
+    (assert-err-has "rt istft ml-eval-pure" "rt-handle" (lambda () (ten/ml-eval-pure st-rt)))
+    (assert-err-has "sym istft ml-eval-pure" "symbolic" (lambda () (ten/ml-eval-pure st-sym)))
+    (assert-err-has "unk istft ml-eval-pure" "unknown" (lambda () (ten/ml-eval-pure st-unk)))
+    (print "  [PASS] Site 1a: t-istft pure carrier, views, spread, meta, and lazy errors")
+    t))
+
+;; Verifies t-conv-transpose2d pure carrier (f32+meta, f64, nested, diamond, lazy-err, raw).
+(def- test-conv-t2d-pure! () -> bool (!io !try)
+  (let* ((x32 (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (w32 (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 0.0 0.0 1.0)))
+         (b32 (ten/tensor-from-f32-list '(1) '(0.5)))
+         (y32 (ops/t-conv-transpose2d x32 w32 b32 0 0))
+         (xs32 (ten/tensor-to-list (ten/ml-eval-pure y32)))
+         (y32-m (ops/with-cpu-fusion y32 'conv-transpose2d-fwd (list x32 w32 b32)
+                                     '(1 1 2 2 1 2 2 0 0)))
+         (xs32-m (ten/tensor-to-list (ten/ml-eval-pure y32-m)))
+         ;; f64 (meta=nil), shared diamond (t-add x64 x64), and nested conv-transpose2d!
+         (x64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (w64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 0.0 0.0 1.0)))
+         (y64-diam (ops/t-conv-transpose2d (ops/t-add x64 x64) w64 nil 0 0))
+         (xs64-diam (ten/tensor-to-list (ten/ml-eval-pure y64-diam)))
+         (y64-nest (ops/t-conv-transpose2d y64-diam w64 nil 1 1))
+         (xs64-nest (ten/tensor-to-list (ten/ml-eval-pure y64-nest)))
+         ;; Lazy-error propagation through t-conv-transpose2d!
+         (bad-z (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(1.0 0.0 0.0))
+                             (ten/tensor-zeros '(1 3) 'f64)
+                             (ten/tensor-from-f64-list '(4) '(0.0 0.0 0.0 0.0)) 4 4 nil 0))
+         (ct-err (ops/t-conv-transpose2d (ten/t-reshape bad-z '(1 1 2 2)) w64 nil 0 0))
+         ;; Unhooked manual conv-transpose2d node fails closed directly & nested.
+         (raw-ct (ten/make-op-tensor 'conv-transpose2d 'f64 '(1 1 3 3) (list x64 w64)
+                                     '(1 1 2 2 1 2 2 0 0)))
+         (ct-raw-nest (ops/t-conv-transpose2d raw-ct w64 nil 1 1)))
+    (chk "ct2d f32 len" (fx= (length xs32) 9))
+    (chk "ct2d f32 keeps CpuFusion meta" (not (null (ops/tensor-cpu-fusion y32))))
+    (chk "ct2d f32 center" (near-p (nth 4 xs32) 5.5 1.0e-5))
+    (chk "ct2d f32 meta preserved" (equal xs32 xs32-m))
+    (chk "ct2d f64 diamond center" (near-p (nth 4 xs64-diam) 10.0 1.0e-12))
+    (chk "ct2d f64 nested len" (fx= (length xs64-nest) 4))
+    (chk "ct2d f64 nested val0" (near-p (car xs64-nest) 12.0 1.0e-12))
+    (assert-err-has "ct2d lazy-err prop" "NOLA violated" (lambda () (ten/ml-eval-pure ct-err)))
+    (assert-err-has "ct2d raw unhooked" "unsupported op" (lambda () (ten/ml-eval-pure raw-ct)))
+    (assert-err-has "ct2d nested unhooked" "unsupported op"
+                    (lambda () (ten/ml-eval-pure ct-raw-nest)))
+    (print "  [PASS] Site 1b: t-conv-transpose2d pure carrier (f32, f64, diamond, nested)")
+    t))
+
+;; Returns t iff no MlNode in ns has op equal to target-op.
+(def- nodes-lack-op-p ((ns (list gr/MlNode)) (target-op sym)) -> bool
+  (cond
+    ((null ns) t)
+    ((eq (gr/mlnode-op (car ns)) target-op) nil)
+    (t (nodes-lack-op-p (cdr ns) target-op))))
+
+;; Verifies Sites 2, 3, and 4 (autograd VJP, graph capture, unfused cpu_lower) under has-ee.
+(def- test-autograd-graph-and-cpu-lower! () -> bool !io
+  (let* (;; Site 2: autograd value-and-grad on t-conv-transpose2d (forward + backward).
+         (x64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (w64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (b64 (ten/tensor-from-f64-list '(1) '(0.5)))
+         (vg (ag/value-and-grad
+               (lambda (ps)
+                 (ops/t-sum (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) (nth 2 ps) 0 0)
+                            nil nil))
+               (list x64 w64 b64)))
+         (fwd (car (ten/tensor-to-list (ten/ml-eval-pure (car vg)))))
+         (gs (cdr vg))
+         (dx (ten/tensor-to-list (ten/ml-eval-pure (nth 0 gs))))
+         (dw (ten/tensor-to-list (ten/ml-eval-pure (nth 1 gs))))
+         (db (ten/tensor-to-list (ten/ml-eval-pure (nth 2 gs))))
+         ;; Site 2b: autograd VJP on deferred rt-handle conv1d-f32 and conv2d-f32.
+         (rx1 (ten/tensor-from-rt-handle 10 'f32 '(1 1 4)))
+         (rw1 (ten/tensor-from-rt-handle 11 'f32 '(1 1 3)))
+         (rx2 (ten/tensor-from-rt-handle 12 'f32 '(1 1 3 3)))
+         (rw2 (ten/tensor-from-rt-handle 13 'f32 '(1 1 2 2)))
+         (g1 (ag/grad (lambda (ps) (ops/t-sum (ops/t-conv1d (nth 0 ps) (nth 1 ps) nil 1 0 1)
+                                              nil nil))
+                      (list rx1 rw1)))
+         (g2 (ag/grad (lambda (ps) (ops/t-sum (ops/t-conv2d (nth 0 ps) (nth 1 ps) nil 1 1 0 0)
+                                              nil nil))
+                      (list rx2 rw2)))
+         ;; Site 3: gr/ml-capture on t-conv-transpose2d (primitive exp) & t-istft (pure attrs).
+         (cap-ct (gr/ml-capture "has_ee_ct" 1
+                                (lambda (ps)
+                                  (let ((y (ops/t-conv-transpose2d
+                                             (nth 0 ps) (nth 1 ps) nil 0 0)))
+                                    (ops/t-add y y)))
+                                (list (list "x" 'f32 '(1 1 2 2))
+                                      (list "w" 'f32 '(1 1 2 2)))
+                                nil))
+         (cap-st (gr/ml-capture "has_ee_istft" 1
+                                (lambda (ps)
+                                  (ops/t-istft (nth 0 ps) (nth 1 ps) (nth 2 ps) 4 4 nil 0))
+                                (list (list "re" 'f64 '(1 3)) (list "im" 'f64 '(1 3))
+                                      (list "win" 'f64 '(4)))
+                                nil))
+         ;; Site 4: cl/run-via unfused (cpu-fused=nil) on deferred conv1d/conv2d/conv-t2d.
+         (c1-rt (ops/t-conv1d rx1 rw1 nil 1 1 1))
+         (c2-rt (ops/t-conv2d rx2 rw2 nil 1 1 0 0))
+         (ct-rt (ops/t-conv-transpose2d rx2 rw2 nil 0 0))
+         (ct-sym (ops/t-conv-transpose2d (ten/tensor-symbolic "sx" 'f32 '(1 1 3 3))
+                                         (ten/tensor-symbolic "sw" 'f32 '(1 1 2 2))
+                                         nil 0 0))
+         (cl-res (cl/run-via (list c1-rt c2-rt ct-rt) nil nil
+                             (lambda ((_t ten/Tensor)) -> (pair sym any) (cons 'ok 99))
+                             (lambda ((_don (list i64)) (out-regs (list i64))
+                                      (op-lines (list str)))
+                               -> (pair sym any)
+                               (if (and (fx= (length out-regs) 3) (fx> (length op-lines) 3))
+                                 (cons 'ok (list 101 102 103))
+                                 (cons 'err "cpu_lower emitted too few ops")))
+                             (lambda ((_h i64)) -> (pair sym any) (cons 'ok t))
+                             (lambda ((_t ten/Tensor) (_op sym) (_ins (list ten/Tensor))
+                                      (_refs (list str)) (_a any) (_ops (list str)) (_nr i64))
+                               -> any
+                               (cons 'err "unexpected fallback")))))
+    ;; sum(x)=10, sum(w)=10, 9 output pixels * 0.5 bias = 4.5 -> sum(y) = 10*10 + 4.5 = 104.5!
+    (chk "ad fwd value" (near-p fwd 104.5 1.0e-12))
+    (chk "ad dx0 == sum(w) == 10" (near-p (car dx) 10.0 1.0e-12))
+    (chk "ad dw0 == sum(x) == 10" (near-p (car dw) 10.0 1.0e-12))
+    (chk "ad db0 == 9" (near-p (car db) 9.0 1.0e-12))
+    (chk "ad deferred conv1d" (fx= (length g1) 2))
+    (chk "ad deferred conv2d" (fx= (length g2) 2))
+    (chk "graph capture conv-t2d ok" (eq (car cap-ct) 'ok))
+    (chk "graph capture expanded conv-t2d"
+         (nodes-lack-op-p (gr/mlgraph-nodes (cdr cap-ct)) 'conv-transpose2d))
+    (chk "graph capture istft ok" (eq (car cap-st) 'ok))
+    (chk "rt conv-t2d skips pure carrier" (null (nth 5 (ten/tensor-node ct-rt))))
+    (chk "sym conv-t2d skips pure carrier" (null (nth 5 (ten/tensor-node ct-sym))))
+    (chk "cpu_lower unfused deferred convs ok" (eq (car cl-res) 'ok))
+    (chk "cpu_lower output count" (fx= (length (cdr cl-res)) 3))
+    (print "  [PASS] Sites 2/3/4: autograd VJP, graph capture, unfused cpu_lower (has-ee)")
+    t))
+
+;; Entrypoint for has-ee ML pure op carrier & static expander regression suite.
+(def main () -> i64 (!io !try)
+  (let ((_link (make-effectful-link)))
+    (print "=== ML Op Carrier has-ee Regression Suite ===")
+    (test-istft-pure-and-errors!)
+    (test-conv-t2d-pure!)
+    (test-autograd-graph-and-cpu-lower!)
+    (print "ML_OP_CARRIER_HAS_EE_PASSED")
+    0))

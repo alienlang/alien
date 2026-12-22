@@ -10,6 +10,7 @@
   (import ml.num :as num)
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
+  (import ml.ops :as ops)
   (import ml.autograd :as ag)
   (export MlNode make-mlnode mlnode-p
           mlnode-idx mlnode-id-lo mlnode-id-hi mlnode-kind mlnode-op
@@ -190,7 +191,8 @@
                            (in-ts (car (cdr (cdr nd))))
                            (attrs (car (cdr (cdr (cdr nd)))))
                            (exp (if (or (eq op-sym 'conv1d-f32) (eq op-sym 'conv2d-f32) (eq op-sym 'conv-transpose2d))
-                                  (funcall (cdr (car (reverse attrs))) op-sym in-ts attrs (ten/tensor-dtype x))
+                                  (ops/expand-conv-with
+                                    op-sym in-ts attrs (ten/tensor-dtype x))
                                   nil)))
                       (if (not (null exp))
                         (capture-dfs-loop (cons (cons 'enter exp) (cons (cons 'alias tid) rest))
