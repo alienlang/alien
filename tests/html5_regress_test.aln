@@ -931,12 +931,228 @@
                (ent-until-lt-eq? 32 (cat "ab&amp;" (sub p16 0 6) "&hellip;" (sub p16 0 1) "<") 0 2 40
                                  (cat "ab&" (sub p16 0 6) (bytes-byte 226) (bytes-byte 128) (bytes-byte 166) "0") 22)))))))
 
+;; Repeats chunk k times into sb.
+(def- rep-chunk ((sb !strbuf) (chunk str) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (rep-chunk (strbuf-push-str! sb chunk) chunk (fx- k 1))))
+
+;; Builds a valid fast-path document with k repetitions of chunk inside body.
+(def- rep-doc ((chunk str) (k i64)) -> str
+  (strbuf-to-str (strbuf-push-str! (rep-chunk (strbuf-push-str! (strbuf-new 8192) "<!DOCTYPE html><html><head></head><body>") chunk k) "</body></html>")))
+
+;; Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack regressions (run live under Node WASI in main-u64 AND native main):
+;; exercises 250x script, 250x entity-attr, 250x rare entity leaf, 250x lone-& text, and direct html-decode-until-lt on
+;; 250x "&nGt;" and 400x "&bogus;" + "<".
+(def- wasm-o1-stack-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "wasm32 O(1) stack: 250x <script>, 250x <script src=ent>, 250x <title data-t=ent>ent, 250x entity-attr, 250x &nGt;, 250x lone-&, decode-until-lt"
+      (lambda () -> bool
+        (let* ((n1 (h/html-node-count (doc-of (h/html-parse (rep-doc "<script>x</script>" 250)))))
+               (n1b (h/html-node-count (doc-of (h/html-parse (rep-doc "<script src=\"https://cdn.example.com/a.js?v=1&amp;x=2\">x</script>" 250)))))
+               (n1c (h/html-node-count (doc-of (h/html-parse (rep-doc "<title data-t=\"a&amp;b\">A &amp; &mdash;</title>" 250)))))
+               (n2 (h/html-node-count (doc-of (h/html-parse (rep-doc "<a href=\"/?a=1&amp;b=2\">x</a>" 250)))))
+               (n3 (h/html-node-count (doc-of (h/html-parse (rep-doc "<p>&nGt;</p>" 250)))))
+               (n4 (h/html-node-count (doc-of (h/html-parse (rep-doc "<div>a & b<span>x</span></div>" 250)))))
+               (s5 (strbuf-to-str (strbuf-push-str! (rep-chunk (strbuf-new 2048) "&nGt;" 250) "<")))
+               ((p5 !u8-vec) (ent/html-decode-until-lt (u8-vec-set-u32 (u8-vec-make 4096 0) 0 8) s5 0 0 (len s5)))
+               (s6 (strbuf-to-str (strbuf-push-str! (rep-chunk (strbuf-new 4096) "&bogus;" 400) "<")))
+               ((p6 !u8-vec) (ent/html-decode-until-lt (u8-vec-set-u32 (u8-vec-make 4096 0) 0 8) s6 0 0 (len s6))))
+          (and (fx= n1 505) (fx= n1b 505) (fx= n1c 505) (fx= n2 505) (fx= n3 505) (fx= n4 1005)
+               (fx= (u8-vec-u32-at p5 4) 1250) (fx= (u8-vec-u32-at p5 0) 1508)
+               (fx= (u8-vec-u32-at p6 4) 2800) (fx= (u8-vec-u32-at p6 0) 2808)))))))
+
 ;; Lightweight entry for the Wasm32 compact gate in tests/run_pkg_test.aln (the full main's stack-depth bombs overflow the
-;; compact shadow stack by design): runs only the u64 entity decoder differential and word-offset probes.
+;; compact shadow stack by design): runs the u64 entity decoder differential, word-offset probes, and O(1)-stack checks.
 (def main-u64 () -> str !try
-  (let ((fails (reverse (u64-ent-decode-regress nil))))
+  (let ((fails (reverse (wasm-o1-stack-regress (u64-ent-decode-regress nil)))))
     (if (null fails) "REGRESS_U64_OK html-decode-until-lt differential and word-offset probes"
       (error (cat "U64 DECODER REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
+
+;; Unwraps a compiled selector or raises.
+(def- sel-of ((r (res/Result cp/CssSelector str))) -> cp/CssSelector
+  (match r ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Verifies every Wave-2 PTW/fast-path kernel: 4-word compact comments (text/serialize/sanitize/bailout),
+;; html-tag-name-eq-at?, fp-cold-ent-attr (multi-ent attrs, void, form, rawtext), fp-cold-ent-leaf/txt (rare entity +
+;; pool grow + <8B tail), fp-id-hash lengths 0..20 via CSS #id, utf8-bridge-16! valid+invalid sequences, inline doctype
+;; case-insensitive check, and single-load fp-class-probe-fast! 0..14B boundaries.
+(def- ptw-fastpath-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "html-tag-name-eq-at? exact/case/bounds/exact-EOF/invalid-id parity"
+      (lambda () -> bool
+        (and (tg/html-tag-name-eq-at? "</article>" 2 (tg/tag article))
+             (tg/html-tag-name-eq-at? "xxarticle" 2 (tg/tag article))
+             (tg/html-tag-name-eq-at? "</section>" 2 (tg/tag section))
+             (tg/html-tag-name-eq-at? "</blockquote>" 2 (tg/tag blockquote))
+             (not (tg/html-tag-name-eq-at? "</ARTICLE>" 2 (tg/tag article)))
+             (not (tg/html-tag-name-eq-at? "</articl" 2 (tg/tag article)))
+             (not (tg/html-tag-name-eq-at? "</article>" -1 (tg/tag article)))
+             (not (tg/html-tag-name-eq-at? "</article>" 2 0))
+             (not (tg/html-tag-name-eq-at? "</article>" 2 99999)))))
+    (probe "compact 4-word fast-path comments: html-text, serialize, sanitize(keep/drop), trailing ws, bailout"
+      (lambda () -> bool
+        (let* ((src "<!DOCTYPE html><html><head></head><body><!-- c1 -->\n<p>a<!-- c2 -->b</p><pre><!-- c3 -->\nx</pre> <div id=\"x\">ok</div></body></html>")
+               (d1 (doc-of (h/html-parse src)))
+               (d2 (doc-of (h/html-parse-opts-std src (h/html-default-limits))))
+               (s1 (out-of (h/html-serialize d1))) (s2 (out-of (h/html-serialize d2)))
+               (bsrc "<!DOCTYPE html><html><head></head><body><!-- before-bail -->\n<p>1<p>2</p></body></html>")
+               (bd1 (doc-of (h/html-parse bsrc)))
+               (bd2 (doc-of (h/html-parse-opts-std bsrc (h/html-default-limits))))
+               (o-drop (sz/sanitize-opts (list "p" "div" "pre") (list "id") (list "https") nil))
+               (o-keep (sz/sanitize-opts (list "p" "div" "pre") (list "id") (list "https") t))
+               (san-drop (out-of (sz/html-sanitize-doc d1 o-drop)))
+               (san-keep (out-of (sz/html-sanitize-doc d1 o-keep)))
+               (san-keep-std (out-of (sz/html-sanitize-doc d2 o-keep)))
+               (body (car (cdr (h/html-element-children d1 (h/html-root-element d1)))))
+               (c1 (car (h/html-children d1 body))))
+          (and (equal s1 s2)
+               (equal (out-of (h/html-serialize bd1)) (out-of (h/html-serialize bd2)))
+               (equal (h/html-text d1 c1) " c1 ")
+               (equal san-keep san-keep-std)
+               (fx< (string-find san-drop "<!--" 0) 0)
+               (fx>= (string-find san-keep "<!-- c1 -->" 0) 0)
+               (fx>= (string-find san-keep "<!-- c2 -->" 0) 0)
+               (fx>= (string-find san-keep "<!-- c3 -->" 0) 0)))))
+    (probe "fp-cold-ent-attr: multi-entity attrs, void img, form, rawtext title & std parity"
+      (lambda () -> bool
+        (let* ((src (cat "<!DOCTYPE html><html><head><title data-t=\"a&amp;b\">T &mdash; 1</title></head><body>"
+                         "<form action=\"/s?a=1&amp;b=2\" data-q=\"x&lt;y\"><a href=\"https://e.org/?a=1&amp;b=2\" title=\"q&quot;r&amp;s\">link</a>"
+                         "<img src=\"https://e.org/i?x=1&amp;y=2\" alt=\"a&amp;b\" width=\"8\"></form></body></html>"))
+               (d1 (doc-of (h/html-parse src)))
+               (d2 (doc-of (h/html-parse-opts-std src (h/html-default-limits)))))
+          (equal (out-of (h/html-serialize d1)) (out-of (h/html-serialize d2))))))
+    (probe "fp-cold-ent-leaf/txt: rare named entities (&NotEqualTilde; &nGt;) + <8B EOF tail vs std parity"
+      (lambda () -> bool
+        (let* ((src "<!DOCTYPE html><html><head></head><body><p>&NotEqualTilde; &nGt; &amp; &#8217; &#x1F600;</p><div>a&NotEqualTilde;b<span>&nLt;</span></div></body></html>")
+               (d1 (doc-of (h/html-parse src)))
+               (d2 (doc-of (h/html-parse-opts-std src (h/html-default-limits)))))
+          (equal (out-of (h/html-serialize d1)) (out-of (h/html-serialize d2))))))
+    (probe "fp-id-hash lengths 0..20 match css-select #id and std parity"
+      (lambda () -> bool
+        (let* ((src (cat "<!DOCTYPE html><html><head></head><body>"
+                         "<div id=\"\"></div><div id=\"a\"></div><div id=\"ab\"></div><div id=\"abc\"></div>"
+                         "<div id=\"abcd\"></div><div id=\"abcde\"></div><div id=\"abcdef\"></div><div id=\"abcdefg\"></div>"
+                         "<div id=\"abcdefgh\"></div><div id=\"post-12-3\"></div><div id=\"abcdefghijk\"></div>"
+                         "<div id=\"abcdefghijkl\"></div><div id=\"id-0123456789-abcdef\"></div></body></html>"))
+               (d1 (doc-of (h/html-parse src)))
+               (d2 (doc-of (h/html-parse-opts-std src (h/html-default-limits)))))
+          (and (equal (out-of (h/html-serialize d1)) (out-of (h/html-serialize d2)))
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#a"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#ab"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#abc"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#abcd"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#abcdef"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#abcdefg"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#post-12-3"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#abcdefghijkl"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#id-0123456789-abcdef"))))) 1)))))))
+
+;; Part 2 of PTW fast-path regressions (kept <= 150 LOC/fn): ord resize, u8-copy-raw 28B, utf8-bridge-16!,
+;; fp-bang doctype/16B comment SWAR boundary, rawtext entity-attr fast path, N2/N5/N10 mutant pins.
+(def- ptw-fastpath-regress-2 ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "ord-vector resize (3,000 <img>) + u8-copy-raw >=35B prefix + utf8-bridge-16! lanes 8..15"
+      (lambda () -> bool
+        (let* ((d-img (doc-of (h/html-parse (rep-doc "<img>" 3000))))
+               (p35 "0123456789abcdefghijABCDEFGHIJ!@#$%")
+               (s35 (cat p35 "&amp;z<"))
+               (fffd (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189))))
+               (e-ac (cat (bytes-byte 195) (bytes-byte 169)))
+               (b8 (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "01234567" (bytes-byte 255) "9abcdef</p></body></html>"))
+               (b9 (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "012345678" (bytes-byte 255) "abcdef</p></body></html>"))
+               (b10 (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "0123456789" (bytes-byte 255) "bcdef</p></body></html>"))
+               (b14 (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "0123456789abcd" (bytes-byte 255) "f</p></body></html>"))
+               (b15 (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "0123456789abcde" (bytes-byte 255) "</p></body></html>")))
+          (and (fx= (length (ids (css/css-select d-img (sel-of (css/css-compile "img"))))) 3000)
+               (ent-until-lt-eq? 128 s35 0 35 (len s35) (cat p35 "&z") 41)
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse b8))))
+                      (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "01234567" fffd "9abcdef</p></body></html>"))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse b9))))
+                      (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "012345678" fffd "abcdef</p></body></html>"))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse b10))))
+                      (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "0123456789" fffd "bcdef</p></body></html>"))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse b14))))
+                      (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "0123456789abcd" fffd "f</p></body></html>"))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse b15))))
+                      (cat "<!DOCTYPE html><html><head></head><body><p>" e-ac "0123456789abcde" fffd "</p></body></html>"))))))
+    (probe "utf8-bridge-16! consecutive 2B/3B/4B valid & ill-formed UTF-8 repair parity"
+      (lambda () -> bool
+        (let* ((fffd (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189))))
+               (e-ac (cat (bytes-byte 195) (bytes-byte 169)))
+               (zh (cat (bytes-byte 208) (bytes-byte 182)))
+               (uu (cat (bytes-byte 209) (bytes-byte 131)))
+               (zhuk (cat zh (cat uu (cat (bytes-byte 208) (bytes-byte 186)))))
+               (jp (cat (bytes-byte 230) (cat (bytes-byte 151) (cat (bytes-byte 165) (cat (bytes-byte 230) (cat (bytes-byte 156) (bytes-byte 172)))))))
+               (good (cat "<!DOCTYPE html><html><head></head><body><p>caf" e-ac " " jp " " zhuk " " zhuk zhuk " 0123456789abcdef caf" e-ac "</p></body></html>"))
+               (bad1 (cat "<!DOCTYPE html><html><head></head><body><p>" zh (bytes-byte 194) "x</p></body></html>"))
+               (bad2 (cat "<!DOCTYPE html><html><head></head><body><p>" zh (bytes-byte 192) (bytes-byte 128) "</p></body></html>"))
+               (bad3 (cat "<!DOCTYPE html><html><head></head><body><p>" zh uu (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "</p></body></html>"))
+               (s1 (out-of (h/html-serialize (doc-of (h/html-parse bad1)))))
+               (s2 (out-of (h/html-serialize (doc-of (h/html-parse bad2)))))
+               (s3 (out-of (h/html-serialize (doc-of (h/html-parse bad3))))))
+          (and (equal (out-of (h/html-serialize (doc-of (h/html-parse good)))) good)
+               (equal s1 (cat "<!DOCTYPE html><html><head></head><body><p>" zh fffd "x</p></body></html>"))
+               (equal s2 (cat "<!DOCTYPE html><html><head></head><body><p>" zh fffd fffd "</p></body></html>"))
+               (equal s3 (cat "<!DOCTYPE html><html><head></head><body><p>" zh uu fffd fffd fffd "</p></body></html>"))))))
+    (probe "fp-bang inline doctype CI check, 14B comment SWAR boundary & fp-class-probe-fast! 0..14B"
+      (lambda () -> bool
+        (let* ((dt1 "<!DoCtYpE html><html><head></head><body><!--abcdefghijklmn-->x<!--q--><p class=\"\">0</p><p class=\"a\">1</p><p class=\"abcdef\">6</p><p class=\"abcdefg\">7</p><p class=\"abcdefghijklm\">13</p><p class=\"abcdefghijklmn\">14</p><p class=\"abcdef\" id=\"q\">6i</p><p class=\"abcdefghijklm\" id=\"r\">13i</p></body></html>")
+               (dt2 "<!DoCtYpE hTmL><html><head></head><body><p>ok</p></body></html>")
+               (dt-bad "<!d0ctype html><html><head></head><body><p>q</p></body></html>")
+               (d1 (doc-of (h/html-parse dt1))) (d2 (doc-of (h/html-parse-opts-std dt1 (h/html-default-limits))))
+               (dm (doc-of (h/html-parse dt2))) (dms (doc-of (h/html-parse-opts-std dt2 (h/html-default-limits))))
+               (b1 (doc-of (h/html-parse dt-bad))) (b2 (doc-of (h/html-parse-opts-std dt-bad (h/html-default-limits))))
+               (body1 (car (cdr (h/html-element-children d1 (h/html-root-element d1)))))
+               (c1 (car (h/html-children d1 body1))))
+          (and (equal (out-of (h/html-serialize d1)) (out-of (h/html-serialize d2)))
+               (equal (out-of (h/html-serialize dm)) (out-of (h/html-serialize dms)))
+               (equal (out-of (h/html-serialize b1)) (out-of (h/html-serialize b2)))
+               (fx= (fxand (i64-vec-ref (h/html-doc-mem d1) c1) 64) 64)
+               (equal (h/html-text d1 c1) "abcdefghijklmn")
+               (fx= (h/htmldoc-quirks d1) 0) (fx= (h/htmldoc-quirks b1) (h/htmldoc-quirks b2))
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile ".abcdef"))))) 2)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile ".abcdefghijklm"))))) 2)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile ".abcdefghijklmn"))))) 1)))))
+    (probe "R3/R4: rawtext entity-attr fast path (<title data-t=ent>ent, <script>/<iframe src=ent>), raw-ci-eq? (N2), legacy attr = (N5), pool grow [0..p0) (N10)"
+      (lambda () -> bool
+        (let* ((s-raw (cat "<!DOCTYPE html><html><head><title data-t=\"a&amp;b\">A &amp; &mdash; Z</TITLE></head><body><!-- c -->"
+                           "<script src=\"https://cdn.example.com/a.js?v=1&amp;x=2\">x</script>"
+                           "<iframe src=\"?a=1&amp;b=2\">y</iframe>"
+                           "<a title=\"x&eacute=1\">ok</a></body></html>"))
+               (s-n2 "<!DOCTYPE html><html><head><title>a</TITLE>b</title></head><body></body></html>")
+               (dr1 (doc-of (h/html-parse s-raw)))
+               (dr2 (doc-of (h/html-parse-opts-std s-raw (h/html-default-limits))))
+               (dn2a (doc-of (h/html-parse s-n2)))
+               (dn2b (doc-of (h/html-parse-opts-std s-n2 (h/html-default-limits))))
+               (b-raw (car (cdr (h/html-element-children dr1 (h/html-root-element dr1)))))
+               (c-raw (car (h/html-children dr1 b-raw)))
+               (pad16k (strbuf-to-str (rep-chunk (strbuf-new 24576) "0123456789abcdef" 1536)))
+               (pad32k (cat pad16k pad16k))
+               (s-n10 (cat "<!DOCTYPE html><html><head></head><body><!-- c --><p>A&amp;Z</p>"
+                           "<a href=\"" pad16k "&amp;1\">k</a>"
+                           "<p>" pad32k "&amp;leaf</p>"
+                           "<div>" pad32k "&amp;txt<span>q</span></div></body></html>"))
+               (dn1 (doc-of (h/html-parse s-n10)))
+               (dn2 (doc-of (h/html-parse-opts-std s-n10 (h/html-default-limits))))
+               (b-n10 (car (cdr (h/html-element-children dn1 (h/html-root-element dn1)))))
+               (c-n10 (car (h/html-children dn1 b-n10)))
+               (ser-raw (out-of (h/html-serialize dr1)))
+               (ser-n2 (out-of (h/html-serialize dn2a)))
+               (ser-n10 (out-of (h/html-serialize dn1)))
+               (a-raw (car (cdr (cdr (h/html-element-children dr1 b-raw)))))
+               (mdash (cat (bytes-byte 226) (cat (bytes-byte 128) (bytes-byte 148))))
+               (exp-raw (cat "<!DOCTYPE html><html><head><title data-t=\"a&amp;b\">A &amp; " mdash " Z</title></head><body><!-- c -->"
+                             "<script src=\"https://cdn.example.com/a.js?v=1&amp;x=2\">x</script>"
+                             "<iframe src=\"?a=1&amp;b=2\">y</iframe>"
+                             "<a title=\"x&amp;eacute=1\">ok</a></body></html>")))
+          (and (equal ser-raw (out-of (h/html-serialize dr2)))
+               (equal ser-raw exp-raw)
+               (equal (h/html-attr dr1 a-raw "title") (res/Some "x&eacute=1"))
+               (fx= (fxand (i64-vec-ref (h/html-doc-mem dr1) c-raw) 64) 64)
+               (equal ser-n2 (out-of (h/html-serialize dn2b)))
+               (equal ser-n2 "<!DOCTYPE html><html><head><title>a</title></head><body>b</body></html>")
+               (equal ser-n10 (out-of (h/html-serialize dn2)))
+               (fx= (fxand (i64-vec-ref (h/html-doc-mem dn1) c-n10) 64) 64)
+               (equal (sub ser-n10 0 64) "<!DOCTYPE html><html><head></head><body><!-- c --><p>A&amp;Z</p>")))))))
 
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
@@ -945,6 +1161,7 @@
                              (fp-parser-regress) (ent-utf8-regress) (stream-san-regress) (swing113-review-regress)
                              (mxss-swar-boundary-regress) (swing144-review-regress)
                              (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)
-                             (slice-and-tidx-bounds-regress) (u64-ent-decode-regress)))))
+                             (slice-and-tidx-bounds-regress) (u64-ent-decode-regress)
+                             (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

@@ -3,8 +3,8 @@
 ;;; records searched without allocation.
 (module html5_ent
   (export html-entity-match html-numeric-ref html-push-utf8 html-decode-refs html-ref-needs-decode?
-          html-decode-refs-i64 html-ref-needs-decode-i64? html-decode-into-buf html-decode-into-u8
-          html-decode-until-lt html-decode-esc-into-buf)
+          html-decode-refs-i64 html-ref-needs-decode-i64? html-decode-into-buf html-decode-into-u8 html-decode-into-u8-fast
+          html-decode-until-lt html-decode-until-lt-fast html-decode-until-lt-cold html-decode-until-lt-resume html-decode-esc-into-buf)
 
   ;; First half of the packed named-reference table (names AElig through the midpoint, sorted by bytes).
   (def- ent-src-1 () -> str
@@ -1122,38 +1122,45 @@ zscr:1D4CF zwj:200D zwnj:200C")
           (else 0)))))
 
   ;; Cold non-acyclic single-step fallback for decode-u8-lt-loop/decode-u8-loop (keeps 3 KiB of cold code OUT of hot L1i!).
+  ;; Strictly zero-alloc PTW (__pwf)-eligible single-step cold entity decoder covering all 2,231 WHATWG named entities
+  ;; (1- and 2-codepoint), numeric refs, attribute legacy boundaries, and literal `&` without pair allocation.
+  ;; Stores new pool offset p1 in dst[0..4) and next source offset nx in dst[4..8).
   (def- u8-cold-step ((dst !u8-vec) (p i64) (s str) (j i64) (b i64) (attr bool)) -> !u8-vec
     (if (fx< p 0) (u8-cold-step dst 0 s j b attr)
-      (let* ((ck (ent-cold-pack s j b attr))
-             ((d1 !u8-vec) (u8-cold-apply dst p s j b attr ck)))
-        (u8-vec-set-u32 d1 4 (ent-cold-next s j b attr ck)))))
+      (let* ((p1 (fx+ j 1)) (c (if (fx< p1 b) (b-at s p1) -1)))
+        (cond
+          ((fx= c 35)
+           (let* ((nr (numeric-ref s (fx+ j 2) b)) (used (fxand nr 4294967295)))
+             (if (fx= used 0)
+               (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)) 4 p1)
+               (let ((u (cp->utf8-le-len (fxshr nr 32))))
+                 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 dst p (fxand u 4294967295)) 0 (fx+ p (fxshr u 32))) 4 (fx+ (fx+ j 2) used))))))
+          ((alnum? c)
+           (let* ((er (entity-match s p1 b)) (used (fxshr er 42)) (nx (fx+ p1 used)))
+             (if (or (fx= used 0)
+                     (and attr (not (fx= (b-at s (fx- nx 1)) 59)) (fx< nx b)
+                          (let ((d (b-at s nx))) (or (fx= d 61) (alnum? d)))))
+               (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)) 4 p1)
+               (let* ((c1 (fxand er 2097151)) (c2 (fxand (fxshr er 21) 2097151))
+                      (u1 (cp->utf8-le-len c1)) (l1 (fxshr u1 32))
+                      ((d1 !u8-vec) (u8-vec-set-u32 dst p (fxand u1 4294967295))))
+                 (if (fx= c2 0)
+                   (u8-vec-set-u32 (u8-vec-set-u32 d1 0 (fx+ p l1)) 4 nx)
+                   (let ((u2 (cp->utf8-le-len c2)))
+                     (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 d1 (fx+ p l1) (fxand u2 4294967295)) 0 (fx+ (fx+ p l1) (fxshr u2 32))) 4 nx)))))))
+          (t (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)) 4 p1))))))
 
-  ;; Non-recursive cold fallback writing 1 or 2 decoded UTF-8 scalars into dst at p and storing new p in dst[0..4).
-  (def- u8-cold-apply ((dst !u8-vec) (p i64) (s str) (j i64) (b i64) (attr bool) (ck i64)) -> !u8-vec
-    (if (fx< ck 0)
-      (let* ((cps (car (ref-end s j b attr)))
-             (u1 (cp->utf8-le-len (fxand cps 2097151))) (l1 (fxshr u1 32))
-             ((d1 !u8-vec) (u8-vec-set-u32 dst p (fxand u1 4294967295)))
-             (u2 (cp->utf8-le-len (fxshr cps 21))) (l2 (fxshr u2 32)))
-        (u8-vec-set-u32 (u8-vec-set-u32 d1 (fx+ p l1) (fxand u2 4294967295)) 0 (fx+ (fx+ p l1) l2)))
-      (let ((cp (fx- (fxand ck 4194303) 1)))
-        (if (fx< cp 0)
-          (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1))
-          (let ((u (cp->utf8-le-len cp)))
-            (u8-vec-set-u32 (u8-vec-set-u32 dst p (fxand u 4294967295)) 0 (fx+ p (fxshr u 32))))))))
-
-  ;; Cold byte-at-a-time tail used when fewer than 7 bytes remain in source string s (stores final p in dst[0..4)).
+  ;; Zero-alloc byte-at-a-time tail used when fewer than 7 bytes remain in source string s (stores final p in dst[0..4)).
   (def- decode-u8-tail ((dst !u8-vec) (p i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
     (cond
       ((fx>= i b) (u8-vec-set-u32 dst 0 p))
       ((not (fx= (b-at s i) 38)) (decode-u8-tail (u8-vec-set dst p (b-at s i)) (fx+ p 1) s (fx+ i 1) b attr))
       ((fx>= (fx+ i 1) b) (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)))
-      (t (let* ((ck (ent-cold-pack s i b attr))
-                ((d1 !u8-vec) (u8-cold-apply dst p s i b attr ck))
-                (p1 (u8-vec-u32-at d1 0)))
-           (decode-u8-tail d1 p1 s (ent-cold-next s i b attr ck) b attr)))))
+      (t (let* (((d1 !u8-vec) (u8-cold-step dst p s i b attr))
+                (p1 (u8-vec-u32-at d1 0)) (nx1 (u8-vec-u32-at d1 4)))
+           (decode-u8-tail d1 p1 s nx1 b attr)))))
 
-  ;; Branchless 6-arg pure-fixnum 7B/14B SWAR streaming entity decoder into !u8-vec using single-store u8-vec-set-u56!
+  ;; Branchless 6-arg pure-fixnum zero-alloc PTW (__pwf)-eligible 7B/14B SWAR streaming entity decoder into !u8-vec.
   (def- decode-u8-loop ((dst !u8-vec) (p i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
     (let ((slen (len s)))
       (cond
@@ -1168,19 +1175,19 @@ zscr:1D4CF zwj:200D zwnj:200C")
                 (k (if (fx= h 0) 7 (fxshr (i64-ctz h) 3))))
            (cond
              ((and (fx= k 7) (fx>= rem 7))
-              (let (((d1 !u8-vec) (u8-vec-set-u56 dst p w)) (i1 (fx+ i 7)) (p1 (fx+ p 7)))
+              (let (((d1 !u8-vec) (u8-vec-set-u64 dst p w)) (i1 (fx+ i 7)) (p1 (fx+ p 7)))
                 (if (and (fx>= rem 14) (fx<= (fx+ i1 7) slen))
                   (let* ((w2 (bytes-u56-at s i1))
                          (x2 (fxxor w2 10737994405652006))
                          (h2 (fxand (fxand (fx- x2 l7) (fxxor -1 x2)) m7)))
                     (if (fx= h2 0)
-                      (decode-u8-loop (u8-vec-set-u56 d1 p1 w2) (fx+ p1 7) s (fx+ i1 7) b attr)
+                      (decode-u8-loop (u8-vec-set-u64 d1 p1 w2) (fx+ p1 7) s (fx+ i1 7) b attr)
                       (decode-u8-loop d1 p1 s i1 b attr)))
                   (decode-u8-loop d1 p1 s i1 b attr))))
-             ((fx>= k rem) (u8-vec-set-u32 (u8-vec-set-u56 dst p w) 0 (fx+ p rem)))
+             ((fx>= k rem) (u8-vec-set-u32 (u8-vec-set-u64 dst p w) 0 (fx+ p rem)))
              (t
               (let* ((j (fx+ i k)) (p1 (fx+ p k))
-                     ((d1 !u8-vec) (if (fx= k 0) dst (u8-vec-set-u56 dst p w))))
+                     ((d1 !u8-vec) (if (fx= k 0) dst (u8-vec-set-u64 dst p w))))
                 (if (fx> (fx+ j 8) slen)
                   (decode-u8-tail d1 p1 s j b attr)
                   (let ((pk (fast-ent-w7-u8 s j b)))
@@ -1190,6 +1197,35 @@ zscr:1D4CF zwj:200D zwnj:200C")
                       (let* (((d2 !u8-vec) (u8-cold-step d1 p1 s j b attr))
                              (p2 (u8-vec-u32-at d2 0)) (nx2 (u8-vec-u32-at d2 4)))
                         (decode-u8-loop d2 p2 s nx2 b attr)))))))))))))
+
+  ;; One-shot pre-loop chunked prefix skip (4 KiB windows -> O(N) fuel) invoked ONLY when slice len >= 4096 B.
+  ;; Scans past long `&`-free prefixes via AVX2 bytes-find-byte-in + 28B u8-copy-raw, then hands off once to decode-u8-loop.
+  (def- decode-u8-prefix-skip ((dst !u8-vec) (p i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
+    (let* ((cap (fx+ i 4096))
+           (win (if (fx< cap b) cap b))
+           (a0 (bytes-find-byte-in s i win 38))
+           (end (if (fx< a0 0) win a0))
+           ((d1 !u8-vec) (u8-copy-raw dst p s i end))
+           (p1 (fx+ p (fx- end i))))
+      (cond
+        ((fx>= end b) (u8-vec-set-u32 d1 0 p1))
+        ((fx< a0 0) (decode-u8-prefix-skip d1 p1 s end b attr))
+        (t (decode-u8-loop d1 p1 s end b attr)))))
+
+  ;; Strictly zero-alloc PTW (__pwf)-eligible bounded slice decoder into !u8-vec pool dst (sets dst[4..8)=1<<31 if grow needed, else 0).
+  (def html-decode-into-u8-fast ((dst !u8-vec) (p0 i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
+    (if (fx< p0 0) (html-decode-into-u8-fast dst 0 s i b attr)
+      (let* ((slen (len s))
+             (b1 (cond ((fx< b 0) 0) ((fx> b slen) slen) (t b)))
+             (i1 (cond ((fx< i 0) 0) ((fx> i b1) b1) (t i)))
+             (need (fx+ p0 (fx+ (fx- b1 i1) (fx+ (fxshr (fx- b1 i1) 2) 32)))))
+        (if (fx> need (u8-vec-len dst))
+          (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p0) 4 2147483648)
+          (let (((d1 !u8-vec)
+                 (if (fx>= (fx- b1 i1) 4096)
+                   (decode-u8-prefix-skip dst p0 s i1 b1 attr)
+                   (decode-u8-loop dst p0 s i1 b1 attr))))
+            (u8-vec-set-u32 d1 4 0))))))
 
   ;; Decodes NUL-free s[i..b) into !u8-vec pool dst (current offset stored in dst[0..4); returns updated dst).
   ;; Reserves 1.25x the input: &nGt;/&nLt; (5 bytes) decode to 6 UTF-8 bytes, the only expanding references.
@@ -1201,7 +1237,9 @@ zscr:1D4CF zwj:200D zwnj:200C")
             (if (fx<= need cap) dst
               (let* ((c2 (fx* cap 2)) (nc (if (fx> need c2) (fx+ need 64) c2)))
                 (u8-vec-copy (u8-vec-make nc 0) 0 dst 0 p0)))))
-      (decode-u8-loop d0 p0 s i b attr)))
+      (if (fx>= (fx- b i) 4096)
+        (decode-u8-prefix-skip d0 p0 s i b attr)
+        (decode-u8-loop d0 p0 s i b attr))))
 
   ;; Cold non-acyclic !u8-vec pool grower ensuring at least p + need bytes (0 calls on normal documents).
   (def- u8-grow-pool ((dst !u8-vec) (p i64) (need i64)) -> !u8-vec
@@ -1212,26 +1250,31 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; @opt-hot
   ;; Raw byte copier for already-verified `&`/`<`-free s[i..end): each 7-byte word goes out as ONE unaligned
   ;; u8-vec-set-u64 of its u56 fixnum value (never boxed at any tier; its zero high byte lands past the copied word, where
-  ;; the next store or the reserved slack absorbs it), 14 bytes per step.
+  ;; the next store or the reserved slack absorbs it), 28 bytes (4x7B) per step.
   (def- u8-copy-raw ((dst !u8-vec) (p i64) (s str) (i i64) (end i64)) -> !u8-vec
     (let ((d (fx- end i)))
       (cond
         ((fx<= d 0) dst)
-        ((and (fx>= d 14) (fx<= (fx+ i 14) (len s)))
-         (u8-copy-raw (u8-vec-set-u64 (u8-vec-set-u64 dst p (bytes-u56-at s i)) (fx+ p 7) (bytes-u56-at s (fx+ i 7)))
-                      (fx+ p 14) s (fx+ i 14) end))
+        ((and (fx>= d 28) (fx<= (fx+ i 28) (len s)))
+         (u8-copy-raw
+           (u8-vec-set-u64
+             (u8-vec-set-u64
+               (u8-vec-set-u64
+                 (u8-vec-set-u64 dst p (bytes-u56-at s i))
+                 (fx+ p 7) (bytes-u56-at s (fx+ i 7)))
+               (fx+ p 14) (bytes-u56-at s (fx+ i 14)))
+             (fx+ p 21) (bytes-u56-at s (fx+ i 21)))
+           (fx+ p 28) s (fx+ i 28) end))
         ((fx<= (fx+ i 7) (len s))
          (if (fx<= d 7) (u8-vec-set-u64 dst p (bytes-u56-at s i))
            (u8-copy-raw (u8-vec-set-u64 dst p (bytes-u56-at s i)) (fx+ p 7) s (fx+ i 7) end)))
-        ((and (fx<= d 4) (fx<= (fx+ i 4) (len s))) (u8-vec-set-u32 dst p (bytes-u32-at s i)))
         (t (u8-copy-raw (u8-vec-set dst p (b-at s i)) (fx+ p 1) s (fx+ i 1) end)))))
 
-  ;; Cold byte-at-a-time tail for decode-u8-lt-loop when fewer than 8 bytes remain before slice end n; stores p in
-  ;; dst[0..4) and lt in dst[4..8).
+  ;; Zero-alloc PTW (__pwf)-eligible byte-at-a-time tail when <8B remain before n; stores p in dst[0..4) and lt (or
+  ;; (1<<31)|i if pool grow is needed) in dst[4..8).
   (def- decode-u8-lt-tail ((dst !u8-vec) (p i64) (s str) (i i64) (n i64)) -> !u8-vec
     (cond
-      ((fx> (fx+ p 16) (u8-vec-len dst))
-       (decode-u8-lt-tail (u8-grow-pool dst p 64) p s i n))
+      ((fx> (fx+ p 16) (u8-vec-len dst)) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 2147483648)))
       ((fx>= i n) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 n))
       ((fx= (b-at s i) 60) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 i))
       ((not (fx= (b-at s i) 38)) (decode-u8-lt-tail (u8-vec-set dst p (b-at s i)) (fx+ p 1) s (fx+ i 1) n))
@@ -1240,99 +1283,126 @@ zscr:1D4CF zwj:200D zwnj:200C")
                 (p1 (u8-vec-u32-at d1 0)) (nx1 (u8-vec-u32-at d1 4)))
            (decode-u8-lt-tail d1 p1 s nx1 n)))))
 
-  ;; @opt-hot
-  ;; Single-pass 7B/14B fixnum SWAR entity decoder stopping at `<` OR slice end n: every scanned 7-byte word goes out as
-  ;; ONE unaligned u8-vec-set-u64 of its u56 value (never boxed at any tier; bytes past a match are overwritten or lie past
-  ;; the final offset). Stores final pool offset p1 in dst[0..4) and `<` (or n) offset lt in dst[4..8).
-  (def- decode-u8-lt-loop ((dst !u8-vec) (p i64) (cap i64) (s str) (i i64) (n i64)) -> !u8-vec
-    (cond
-      ((fx> p cap)
-       (let* (((dg !u8-vec) (u8-grow-pool dst p 64)) (ncap (fx- (u8-vec-len dg) 24)))
-         (decode-u8-lt-loop dg p ncap s i n)))
-      ((fx> (fx+ i 7) n) (decode-u8-lt-tail dst p s i n))
-      (t
-       (let* ((w (bytes-u56-at s i))
-              (l7 282578800148737) (m7 36170086419038336)
-              (xa (fxxor w 10737994405652006))
-              (xl (fxxor w 16954728008924220))
-              (ha (fxand (fx- xa l7) (fxxor -1 xa)))
-              (hl (fxand (fx- xl l7) (fxxor -1 xl)))
-              (h (fxand (fxor ha hl) m7)))
-         (if (fx= h 0)
-           (let (((d1 !u8-vec) (u8-vec-set-u64 dst p w)) (i1 (fx+ i 7)) (p1 (fx+ p 7)))
-             (if (fx<= (fx+ i1 7) n)
-               (let* ((w2 (bytes-u56-at s i1))
-                      (xa2 (fxxor w2 10737994405652006)) (xl2 (fxxor w2 16954728008924220))
-                      (ha2 (fxand (fx- xa2 l7) (fxxor -1 xa2)))
-                      (hl2 (fxand (fx- xl2 l7) (fxxor -1 xl2)))
-                      (h2 (fxand (fxor ha2 hl2) m7)))
-                 (if (fx= h2 0)
-                   (decode-u8-lt-loop (u8-vec-set-u64 d1 p1 w2) (fx+ p1 7) cap s (fx+ i1 7) n)
-                   (let* ((k2 (fxshr (i64-ctz h2) 3))
-                          (j2 (fx+ i1 k2)) (p2 (fx+ p1 k2))
-                          (lsb2 (fxand h2 (fx- 0 h2)))
-                          ((d2 !u8-vec) (if (fx= k2 0) d1 (u8-vec-set-u64 d1 p1 w2))))
-                     (cond
-                       ((not (fx= (fxand lsb2 hl2) 0))
-                        (u8-vec-set-u32 (u8-vec-set-u32 d2 0 p2) 4 j2))
-                       ((fx> (fx+ j2 8) n) (decode-u8-lt-tail d2 p2 s j2 n))
-                       (t (let ((pk2 (fast-ent-w7-u8 s j2 n)))
-                            (if (not (fx= pk2 0))
-                              (decode-u8-lt-loop (u8-vec-set-u32 d2 p2 (fxand pk2 4294967295))
-                                                 (fx+ p2 (fxand (fxshr pk2 32) 7)) cap s (fx+ j2 (fxshr pk2 36)) n)
-                              (let* (((d3 !u8-vec) (u8-cold-step d2 p2 s j2 n nil))
-                                     (p3 (u8-vec-u32-at d3 0)) (nx3 (u8-vec-u32-at d3 4)))
-                                (decode-u8-lt-loop d3 p3 cap s nx3 n)))))))))
-               (decode-u8-lt-loop d1 p1 cap s i1 n)))
-           (let* ((k (fxshr (i64-ctz h) 3))
-                  (j (fx+ i k))
-                  (p1 (fx+ p k))
-                  (lsb (fxand h (fx- 0 h)))
-                  ((d1 !u8-vec) (if (fx= k 0) dst (u8-vec-set-u64 dst p w))))
-             (cond
-               ((not (fx= (fxand lsb hl) 0))
-                (u8-vec-set-u32 (u8-vec-set-u32 d1 0 p1) 4 j))
-               ((fx> (fx+ j 8) n) (decode-u8-lt-tail d1 p1 s j n))
-               (t
-                (let ((pk (fast-ent-w7-u8 s j n)))
-                  (if (not (fx= pk 0))
-                    (decode-u8-lt-loop (u8-vec-set-u32 d1 p1 (fxand pk 4294967295))
-                                       (fx+ p1 (fxand (fxshr pk 32) 7)) cap s (fx+ j (fxshr pk 36)) n)
-                    (let* (((d2 !u8-vec) (u8-cold-step d1 p1 s j n nil))
-                           (p2 (u8-vec-u32-at d2 0)) (nx2 (u8-vec-u32-at d2 4)))
-                      (decode-u8-lt-loop d2 p2 cap s nx2 n))))))))))))
+  ;; Shared single-site entity/lt match handler for html-decode-until-lt-fast (call-free in hot SWAR loop -> zero spills!).
+  (defmacro ent-hit-step! (dst p s i amp n w h hl)
+    `(let* ((eh--k (fxshr (i64-ctz ,h) 3))
+            (eh--j (fx+ ,i eh--k))
+            (eh--p1 (fx+ ,p eh--k))
+            ((eh--d1 !u8-vec) (if (fx= eh--k 0) ,dst (u8-vec-set-u64 ,dst ,p ,w))))
+       (cond
+         ((not (u64= (u64-and (u64-and ,h (u64- (u64 0) ,h)) ,hl) (u64 0)))
+          (u8-vec-set-u32 (u8-vec-set-u32 eh--d1 0 eh--p1) 4 eh--j))
+         ((fx> (fx+ eh--j 8) ,n) (u8-vec-set-u32 (u8-vec-set-u32 eh--d1 0 eh--p1) 4 (fxor eh--j 1073741824)))
+         (t
+          (let ((eh--pk (fast-ent-w7-u8 ,s eh--j ,n)))
+            (if (not (fx= eh--pk 0))
+              (html-decode-until-lt-fast (u8-vec-set-u32 eh--d1 eh--p1 (fxand eh--pk 4294967295))
+                                         (fx+ eh--p1 (fxand (fxshr eh--pk 32) 7)) ,s (fx+ eh--j (fxshr eh--pk 36)) ,amp ,n)
+              (u8-vec-set-u32 (u8-vec-set-u32 eh--d1 0 eh--p1) 4 (fxor eh--j 1073741824))))))))
 
-  ;; Decodes NUL-free text s[i..n) up to first `<` (or slice end n) in ONE pass: copies the verified prefix s[i..amp)
-  ;; (one or two u8-vec-set-u64 stores, or u8-copy-raw past 14 bytes) AND immediately decodes the known `&` at amp
-  ;; (skipping a wasted k==0 SWAR pass in decode-u8-lt-loop). Stores the final pool offset p1 in dst[0..4) and the `<`
-  ;; (or clamped n) offset lt in dst[4..8).
-  (def html-decode-until-lt ((dst !u8-vec) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
+  ;; @opt-hot
+  ;; Fused strictly zero-alloc PTW (__pwf)-eligible 7B/14B u64-SWAR entity decoder stopping at `<` OR slice end n.
+  ;; Keeps u8-cold-step and decode-u8-lt-tail OUT of the hot SWAR loop (zero spills, 0 opt fallbacks); returns status
+  ;; (1<<30)|j for cold entity / <8B tail (resumed zero-alloc by html-decode-until-lt-cold) or (1<<31)|i for pool grow.
+  (def html-decode-until-lt-fast ((dst !u8-vec) (p i64) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
+    (if (fx>= amp 0)
+      (let* ((d (fx- amp i)) (c0 (u8-vec-len dst)))
+        (if (fx> (fx+ p (fx+ d 32)) c0)
+          (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 2147483648))
+          (let* ((ncap (fx- 24 c0))
+                 (p1 (fx+ p d))
+                 (slen (len s))
+                 ((d1 !u8-vec)
+                  (cond
+                    ((fx= d 0) dst)
+                    ((and (fx<= d 7) (fx<= (fx+ i 7) slen)) (u8-vec-set-u64 dst p (bytes-u56-at s i)))
+                    ((and (fx<= d 14) (fx<= (fx+ i 14) slen))
+                     (u8-vec-set-u64 (u8-vec-set-u64 dst p (bytes-u56-at s i)) (fx+ p 7) (bytes-u56-at s (fx+ i 7))))
+                    (t (u8-copy-raw dst p s i amp)))))
+            (if (and (fx<= (fx+ amp 8) n) (fx= (byte s amp) 38))
+              (let ((pk (fast-ent-w7-u8 s amp n)))
+                (if (not (fx= pk 0))
+                  (html-decode-until-lt-fast (u8-vec-set-u32 d1 p1 (fxand pk 4294967295))
+                                             (fx+ p1 (fxand (fxshr pk 32) 7)) s (fx+ amp (fxshr pk 36)) ncap n)
+                  (u8-vec-set-u32 (u8-vec-set-u32 d1 0 p1) 4 (fxor amp 1073741824))))
+              (html-decode-until-lt-fast d1 p1 s amp ncap n)))))
+      (let ((cap (fx- 0 amp)))
+        (cond
+          ((fx> p cap) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 2147483648)))
+          ((fx> (fx+ i 7) n) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 1073741824)))
+          (t
+           (let* ((w (bytes-u56-at s i))
+                  (l7 (u64 282578800148737)) (m7 (u64 36170086419038336))
+                  (wu (u64 w))
+                  (xa (u64-xor wu (u64 10737994405652006)))
+                  (xl (u64-xor wu (u64 16954728008924220)))
+                  (hl (u64-and (u64- xl l7) (u64-not xl)))
+                  (h (u64-and (u64-or (u64-and (u64- xa l7) (u64-not xa)) hl) m7)))
+             (if (u64= h (u64 0))
+               (let (((d1 !u8-vec) (u8-vec-set-u64 dst p w)) (i1 (fx+ i 7)) (p1 (fx+ p 7)))
+                 (if (fx<= (fx+ i1 7) n)
+                   (let* ((w2 (bytes-u56-at s i1))
+                          (wu2 (u64 w2))
+                          (xa2 (u64-xor wu2 (u64 10737994405652006)))
+                          (xl2 (u64-xor wu2 (u64 16954728008924220)))
+                          (hl2 (u64-and (u64- xl2 l7) (u64-not xl2)))
+                          (h2 (u64-and (u64-or (u64-and (u64- xa2 l7) (u64-not xa2)) hl2) m7)))
+                     (if (u64= h2 (u64 0))
+                       (html-decode-until-lt-fast (u8-vec-set-u64 d1 p1 w2) (fx+ p1 7) s (fx+ i1 7) amp n)
+                       (ent-hit-step! d1 p1 s i1 amp n w2 h2 hl2)))
+                   (html-decode-until-lt-fast d1 p1 s i1 amp n)))
+               (ent-hit-step! dst p s i amp n w h hl))))))))
+
+  ;; Strictly zero-alloc self-tail-recursive PTW (__pwf)-eligible cold entity / <8B tail continuation loop (O(1) Wasm32 stack!).
+  ;; Stops only when finished (st < 1<<30) or when pool capacity doubling is needed (st >= 1<<31).
+  (def html-decode-until-lt-cold ((d1 !u8-vec) (s str) (n i64)) -> !u8-vec
     (let* ((slen (len s))
            (n1 (cond ((fx< n 0) 0) ((fx> n slen) slen) (t n)))
-           (i1 (if (fx< i 0) 0 i))
-           (p0 (u8-vec-u32-at dst 0))
-           (d (if (and (fx> amp i1) (fx< amp n1)) (fx- amp i1) 0))
-           (c0 (u8-vec-len dst))
-           ((d0 !u8-vec) (if (fx<= (fx+ p0 (fx+ d 32)) c0) dst (u8-grow-pool dst p0 (fx+ d 64))))
-           (cap (fx- (u8-vec-len d0) 24))
-           (p1 (fx+ p0 d))
-           (st (if (fx> d 0) amp i1))
-           ((d1 !u8-vec)
-            (cond
-              ((fx= d 0) d0)
-              ((and (fx<= d 7) (fx<= (fx+ i1 7) n1)) (u8-vec-set-u64 d0 p0 (bytes-u56-at s i1)))
-              ((and (fx<= d 14) (fx<= (fx+ i1 14) n1))
-               (u8-vec-set-u64 (u8-vec-set-u64 d0 p0 (bytes-u56-at s i1)) (fx+ p0 7) (bytes-u56-at s (fx+ i1 7))))
-              (t (u8-copy-raw d0 p0 s i1 amp)))))
-      (if (and (fx<= (fx+ st 8) n1) (fx= (byte s st) 38))
-        (let ((pk (fast-ent-w7-u8 s st n1)))
-          (if (not (fx= pk 0))
-            (decode-u8-lt-loop (u8-vec-set-u32 d1 p1 (fxand pk 4294967295))
-                               (fx+ p1 (fxand (fxshr pk 32) 7)) cap s (fx+ st (fxshr pk 36)) n1)
-            (let* (((d2 !u8-vec) (u8-cold-step d1 p1 s st n1 nil))
-                   (p2 (u8-vec-u32-at d2 0)) (nx2 (u8-vec-u32-at d2 4)))
-              (decode-u8-lt-loop d2 p2 cap s nx2 n1))))
-        (decode-u8-lt-loop d1 p1 cap s st n1))))
+           (st (u8-vec-u32-at d1 4))
+           (p1 (u8-vec-u32-at d1 0)))
+      (if (or (fx< st 1073741824) (fx>= st 2147483648))
+        d1
+        (let ((j (fx- st 1073741824))
+              (ncap (fx- 24 (u8-vec-len d1))))
+          (cond
+            ((fx> (fx+ j 8) n1)
+             (let (((dt !u8-vec) (decode-u8-lt-tail d1 p1 s j n1)))
+               (if (fx< n -1) (html-decode-until-lt-cold dt s 0) dt)))
+            ((fx> (fx+ p1 16) (u8-vec-len d1))
+             (u8-vec-set-u32 (u8-vec-set-u32 d1 0 p1) 4 (fxor j 2147483648)))
+            (t
+             (let* (((d2 !u8-vec) (u8-cold-step d1 p1 s j n1 nil))
+                    (p2 (u8-vec-u32-at d2 0)) (nx2 (u8-vec-u32-at d2 4))
+                    ((d3 !u8-vec) (html-decode-until-lt-fast d2 p2 s nx2 ncap n1)))
+               (html-decode-until-lt-cold d3 s n1))))))))
+
+  ;; Strictly self-tail-recursive pool-grow + cold-entity resumption loop (O(1) stack on Wasm32 --wasm-no-tail-call!).
+  ;; When amp0 >= 0 (known first `&` from fast-path scan), reserves exact (amp0 - i0) + 64 in ONE grow and bulk-copies
+  ;; [i0..amp0) via u8-copy-raw instead of repeatedly doubling and rescanning a multi-MiB prefix.
+  (def html-decode-until-lt-resume ((d0 !u8-vec) (s str) (amp0 i64) (n i64)) -> !u8-vec
+    (let* ((slen (len s)) (n1 (cond ((fx< n 0) 0) ((fx> n slen) slen) (t n)))
+           ((d1 !u8-vec) (html-decode-until-lt-cold d0 s n1))
+           (st (u8-vec-u32-at d1 4)) (p1 (u8-vec-u32-at d1 0)))
+      (if (fx< st 2147483648) d1
+        (let* ((i0 (fx- st 2147483648))
+               (use-amp (and (fx>= amp0 i0) (fx< amp0 n1)))
+               (need (if use-amp (fx+ (fx- amp0 i0) 64) 64))
+               ((dg !u8-vec) (u8-grow-pool d1 p1 need))
+               (ncap (fx- 24 (u8-vec-len dg)))
+               ((d2 !u8-vec) (html-decode-until-lt-fast dg p1 s i0 (if use-amp amp0 ncap) n1)))
+          (html-decode-until-lt-resume d2 s -1 n1)))))
+
+  ;; Decodes NUL-free text s[i..n) up to first `<` (or slice end n) in ONE pass with O(1) Wasm32 stack.
+  (def html-decode-until-lt ((dst !u8-vec) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
+    (let ((slen (len s)) (p0 (u8-vec-u32-at dst 0)))
+      (if (and (fx>= i 0) (fx<= i amp) (fx< amp n) (fx<= n slen))
+        (let (((d1 !u8-vec) (html-decode-until-lt-fast dst p0 s i amp n)))
+          (if (fx< (u8-vec-u32-at d1 4) 1073741824) d1 (html-decode-until-lt-resume d1 s amp n)))
+        (let* ((n1 (cond ((fx< n 0) 0) ((fx> n slen) slen) (t n)))
+               (i1 (cond ((fx< i 0) 0) ((fx> i n1) n1) (t i)))
+               (a1 (if (and (fx> amp i1) (fx< amp n1)) amp i1))
+               ((d1 !u8-vec) (html-decode-until-lt-fast dst p0 s i1 a1 n1)))
+          (if (fx< (u8-vec-u32-at d1 4) 1073741824) d1 (html-decode-until-lt-resume d1 s a1 n1))))))
 
   ;; Inline sanitizer-escape append for one decoded Unicode scalar cp into sb.
   (defmacro push-esc-cp! (sb cp attr?)
