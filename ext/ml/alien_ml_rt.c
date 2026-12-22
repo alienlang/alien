@@ -5866,7 +5866,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
     if (st->cu.is_capturing && (V_IS("DOWNLOAD") || V_IS("DOWNLOAD_INLINE"))) return R_ERR("ERR_CAPTURE", RT_CGRAPH_NO_DOWNLOAD);
 
     if ((verb[0] == 'P' || verb[0] == 'A') && pq_dispatch(st, fd, req_id, verb, rest)) return true;
-    if ((verb[0] == 'U' || verb[0] == 'D') && rt_bulk_dispatch(st, fd, req_id, verb, rest)) return true;
+    /* Only bulk verbs enter rt_bulk_dispatch: GCC inlines its handlers into a ~20 KiB frame that DIST_* / DOWNLOAD / DELETE must not pay. */
+    if ((verb[0] == 'U' || verb[0] == 'D') &&
+        (strncmp(verb, "UPLOAD_MULTI", 12) == 0 || strncmp(verb, "DOWNLOAD_MULTI", 14) == 0 || strcmp(verb, "UL_RUN_DL") == 0) &&
+        rt_bulk_dispatch(st, fd, req_id, verb, rest)) return true;
     if (verb[0] == 'E' && V_IS("EXT_MULTI")) {
         handle_ext_multi(st, fd, req_id, t0, t1, rest);
         return true;
