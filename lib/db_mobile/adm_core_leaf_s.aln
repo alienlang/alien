@@ -1480,7 +1480,8 @@
       (while (< i cl)
         (if (!= (at root i) (at cont i)) (return 0))
         (set! i (+ i 1))))
-    (if (and (> cl 1) (< cl rl) (!= (at root cl) 47)) (return 0))
+    (if (and (not (and (= cl 1) (= (at cont 0) 47))) (< cl rl) (!= (at root cl) 47))
+      (return 0))
     (return 1)))
 
 ;; Step next path component in rel[pos..) rejecting '.', '..', and >=256 B; out={start,clen,next_pos}, ret 1/0/-1.
