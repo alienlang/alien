@@ -138,9 +138,10 @@
   (let ((fns (if (mapp mc) (get mc "fns") nil)))
     (and (mapp fns) (not (null (get fns "rt_wasm_retguard_state"))))))
 
-;; True when the module declares at least one `extern-c` host import (uses lazy `$act == 2` + `$g_pages` fast path).
+;; True when the module declares at least one `extern-c` host import or `call.ext.ind` indirect host call.
 (def xa-be-wasm-has-imp-p (mc)
-  (let ((imps (if (mapp mc) (get mc "imports") nil))) (and (mapp imps) (fx> (map-len imps) 0))))
+  (let ((imps (if (mapp mc) (get mc "imports") nil)))
+    (or (and (mapp imps) (fx> (map-len imps) 0)) (and (mapp mc) (not (null (get mc "has-ext-ind")))))))
 
 ;; Cached linear-memory page count global (`i32`, sits right after optional tail-guard globals).
 (def xa-be-wasm-g-pages (mc) (if (xa-be-wasm-has-tg-p mc) 30 28))
@@ -587,7 +588,7 @@
             (not (null (get ng (xa-air-v-callee-name args)))))
        nil)
       ((or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "h.mv.call")
-           (equal op "call.ext") (equal op "l.alloc") (equal op "l.alloc.fill")
+           (equal op "call.ext") (equal op "call.ext.ind") (equal op "l.alloc") (equal op "l.alloc.fill")
            (equal op "h.arena.enter") (equal op "h.arena.exit"))
        t)
       ((equal op "h.clo.new") (fx> (xa-list-len args) 1))
@@ -2565,7 +2566,7 @@
          (ei (xa-be-wasm-ext-imports exts nwi nil (map)))
          (imports (xa-append-fast wasi-imps (nth 0 ei)))
          (nimp (nth 2 ei))
-         (mc0 (->> (map)
+         (mc00 (->> (map)
                 (xa-be-wasm-mput "cmod" cmod1) (xa-be-wasm-mput "fns" (map)) (xa-be-wasm-mput "thunks" (map)) (xa-be-wasm-mput "thunk-ord" nil) (xa-be-wasm-mput "nthunk" 0)
                 (xa-be-wasm-mput "raw-lbls" (map)) (xa-be-wasm-mput "f64-lbls" (map)) (xa-be-wasm-mput "caps" caps) (xa-be-wasm-mput "dm" data-map)
                 (xa-be-wasm-mput "wasi" wasi) (xa-be-wasm-mput "lib-p" lib-p) (xa-be-wasm-mput "imports" (nth 1 ei))
@@ -2578,6 +2579,7 @@
                                             (xa-be-wasm-fixret-set ufns exps bclo-flbls fn-lbl-map cmod1) (map)))
                 (xa-be-wasm-mput "has-exps" (pairp exps)) (xa-be-wasm-mput "exp-has-64" (xa-be-wasm-exps-has-64-p exps)) (xa-be-wasm-mput "exp-i64-cnt" (xa-be-wasm-exps-cnt-i64 exps 0)) (xa-be-wasm-mput "opt-size" (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-size")) (xa-be-wasm-mput "par-workers" (xa-be-wasm-read-par-workers))
                 (xa-be-wasm-mput "nursery" (if (numberp nursery-bytes) nursery-bytes 4194304))))
+         (mc0 (if (get caps "uses-ext-ind") (xa-be-wasm-preintern-ext-ind ufns mc00) mc00))
          (_mchk (xa-be-wasm-chk-minimal-abi mc0 exts wasi caps))
          (mc0b (if wasi (car (xa-be-wasm-reg-named (xa-append-fast '(("wasi_fd_write" nil nil) ("wasi_fd_read" nil nil) ("wasi_clock_time_get" nil nil) ("wasi_proc_exit" nil nil)) (if otel-wasi-p '(("wasi_random_get" nil nil)) nil)) 0 mc0)) mc0))
          (rt-all-fns (xa-append-fast rfns own-fns)) (all-air-fns (xa-append-fast ufns rt-all-fns)) (nogc0 (xa-be-wasm-nogc-set all-air-fns))
@@ -2630,7 +2632,8 @@
                          (xa-append-fast (reverse (car co))
                            (xa-append-fast (list (car gi) rti) (xa-append-fast gens helpers)))))))
          (gen-names (xa-air-opt-loop-ck-bids (xa-append-fast gens helpers) nil))
-         (exports0 (xa-cl3 "memory" 2 0 (xa-be-wasm-exports-for gen-names (fx+ gen-base 2) nil)))
+         (exports0a (xa-cl3 "memory" 2 0 (xa-be-wasm-exports-for gen-names (fx+ gen-base 2) nil)))
+         (exports0 (if (get mc3i "has-ext-ind") (xa-cl3 "__indirect_function_table" 1 0 exports0a) exports0a))
          (exp-fidxs (xa-be-wasm-export-fidxs exports0 nil))
          (root-fidxs (if shake-p exp-fidxs
                        (xa-append-fast exp-fidxs (xa-be-wasm-iota-from (cdr r0) (fx- (cdr r1) (cdr r0)) nil))))
@@ -2739,7 +2742,7 @@
       (cond ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
              (let ((r (xa-be-wasm-rts-add self (xa-air-v-callee-name (xa-air-inst-args ins)) rta bad deps seen)))
                (xa-be-wasm-rts-si self insts (fx+ i 1) n rta (nth 0 r) (nth 1 r) (nth 2 r))))
-            ((or (equal op "call.clo") (equal op "h.mv.call") (equal op "call.ext") (equal op "call.ext.raw")) (list t deps seen))
+            ((or (equal op "call.clo") (equal op "h.mv.call") (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind")) (list t deps seen))
             (t (xa-be-wasm-rts-si self insts (fx+ i 1) n rta bad deps seen))))))
 
 ;; Scan all blocks of one runtime function for `rt-safe` dependencies.

@@ -200,6 +200,7 @@
            acc))
         ((equal hn "cond") (xa-mod-uses-loop (xa-mod-uses-cond-clauses (xa-list-tail-safe x 1) bnd rem) acc))
         ((xa-str-in hn "->>" "->") (xa-mod-uses-loop (xa-mod-uses-steps (xa-list-tail-safe x 1) bnd rem) acc))
+        ((equal hn "call-c-fn") (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-list-tail-safe x 2) bnd rem) acc))
         (t
          (let* ((h (car x))
                 (nm (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
@@ -951,6 +952,7 @@
       ((null exps) (error "--freestanding requires at least one export-c declaration"))
       ((pairp exts) (error "--freestanding forbids extern-c host imports"))
       ((pairp cbs) (error "--freestanding forbids callback trampolines"))
+      ((xa-ffi-cmod-ind-used-p cmod0) (error "--freestanding forbids call-c-fn indirect C calls"))
       ((pairp (xa-cmod-xcmglobord cmod0)) (error "--freestanding forbids mutable/global runtime state"))
       ((and (not (null tf)) (not (xa-obj-fs-fn-trivial-p tf)))
        (error "--freestanding forbids non-trivial top-level module initialization"))

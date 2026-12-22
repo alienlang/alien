@@ -1123,6 +1123,9 @@
     ((and (equal hn "__xa_uniq") (xa-trdyn-mspec args)) (xa-trdyn-rw-marker hd args st))
     ((equal hn "__xa_uniq") (xa-tr-rw-uniq hd args env tps ctx st))
     ((and (equal hn "pack-dyn") (xa-trdyn-pack-form-p (cons hd args))) (xa-trdyn-rw-pack args env tps ctx st))
+    ((and (equal hn "call-c-fn") (pairp args))
+     (let ((r (xa-tr-rw-args (cdr args) env (xa-trmp-want-clear tps) ctx st nil nil)))
+       (list (cons hd (cons (car args) (nth 0 r))) nil (nth 2 r))))
     (t (xa-tr-rw-call hn e env tps ctx st))))
 
 ;; Receiver type of an integer literal during trait dispatch, matching `xa-typ-int-lit-type` exactly: a 61-bit
@@ -2295,7 +2298,7 @@
                        (xa-fe-scan-expr (xa-ffi-push-any args rem) (xa-fe-flag-set flags 4 t)))))))
                ((quasiquote defmacro defvar setq while module import
                  defstruct struct data type export defun defun-local def def-
-                 par-let match recv-match lambda mv-let bind
+                 par-let match recv-match lambda mv-let bind call-c-fn
                  future unquote unquote-splicing map with-arena return-val)
                 (xa-fe-scan-expr rem (xa-fe-scan-form hd (str hd) args nil nil flags)))
                (else
@@ -2414,6 +2417,9 @@
        (xa-fe-scan-loop (xa-chk-syms-or-exprs args nil rem) f1)))
     ((and istop (or (equal hn "extern-c") (equal hn "export-c")))
      (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any args nil)))) (xa-fe-scan-loop rem flags)))
+    ((and (equal hn "call-c-fn") (pairp args))
+     (let ((_dok (xa-chk-decl-loop (list (car args)))))
+       (xa-fe-scan-loop (xa-chk-push-proper-exprs (cdr args) nil rem) flags)))
     ((and istop (or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-")))
      (xa-fe-scan-defun hn args rem flags))
     ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
@@ -2527,7 +2533,7 @@
                ((quote quasiquote defmacro defvar setq while module import
                  defstruct struct data type export defun defun-local def def-
                  trait impl
-                 let par-let let* cond case match recv-match lambda mv-let bind
+                 let par-let let* cond case match recv-match lambda mv-let bind call-c-fn
                  future ->> unquote unquote-splicing map with-arena return-val)
                 (xa-fe-scan-form hd (str hd) args istop rem flags))
                (else
