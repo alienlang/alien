@@ -10,7 +10,7 @@ Reproducible benchmark, cross-target parity (x86-64, AArch64, Wasm32, `alien-eva
 - `bench/u64/results.json`: Captured output from `bench/u64/run.sh` with all summaries reproducible to `0.000 ms` from `samples_ms`.
 - `bench/u64/u64_wasm_values.aln`: Pure (`--caps none`, zero `!try`) Wasm32-safe value parity corpus covering all 25 `u64` builtins, interop, loops, `eq` identity, GC raw pointer-pattern stress, and `apply`.
 - `bench/u64/wasm32_parity.mjs`: Node ESM runner checking exact value parity across x86-64 (`-O1`, `-O2`), AArch64 (`-O2`, when `qemu-aarch64` is installed), `alien-eval`, and Wasm32 (`-O1`, `-O2`), native Wasm32 `i64.rotl` (`0x42 0x1f 0x89`) emission, standalone `alien-ir-verify --strict-unpriv` on x86-64 and AArch64, and 7 trap fixtures with exact normalized diagnostic parity.
-- `bench/u64/oracle_check.py`: Independent Python 3 arbitrary-precision exact-integer oracle checking `tests/regress/u64_alu_test.expected`, live `bench/u64/u64_wasm_values.aln` execution, and all stored summaries in `bench/u64/results.json`.
+- `bench/u64/oracle_check.py`: Independent Python 3 arbitrary-precision exact-integer oracle checking `tests/regress/codegen/u64_alu_test.expected`, live `bench/u64/u64_wasm_values.aln` execution, and all stored summaries in `bench/u64/results.json`.
 - `bench/u64/u64_alu_proofs.aln` & `bench/u64/U64AluProofs.lean`: Extracted `u64` functions and 16 kernel-checked Lean 4 theorems (`0 sorry`, `0 sorryAx`).
 - `bench/u64/check_hygiene.sh`: Fail-closed OSS provenance and hygiene gate running `sync-doc-links.aln --check`, `check-test-hygiene.aln`, commit metadata/diff/template/fixture structural scans, and optional `OSS_HYGIENE_DENYLIST` pattern file checks; prints `IP_HITS=<N>` and exits nonzero when `N != 0`.
 

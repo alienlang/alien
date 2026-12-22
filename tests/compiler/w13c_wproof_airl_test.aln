@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/w13c_wproof_airl_test.aln -- Wave 13 track C: certified cross-call `len-lin` facts and `wproof` sites
 ;;; Checks, in order:
-;;;   1. `alien -O2 --emit-air-l` on the `tests/regress/w13c_*` corpus: every positive fixture has a guard-free twin
+;;;   1. `alien -O2 --emit-air-l` on the `tests/regress/w/w13c_*` corpus: every positive fixture has a guard-free twin
 ;;;      `__air_u_<callee>` with zero `l.ult` bounds checks, the checked callee keeps its checks, and the witnessing
 ;;;      caller site carries a `(wproof ...)` clause; unwitnessed callers, the `(* R C)` product and the unindexed
 ;;;      variant stay checked; in the SCC fixture only twin bodies forward W3 (checked `even-sum` calls checked
@@ -39,6 +39,12 @@
 ;; Joins a directory and a file name.
 (def- join-path ((dir str) (name str)) -> str
   (cat dir (cat "/" name)))
+
+;; Corpus dir for one bucket: the canonical nested `<root>/<bucket>` when it exists, else `<root>` itself (a flat
+;; REGRESS_DIR override holding the fixtures directly).
+(def- regress-bucket-dir ((root str) (bucket str)) -> str !fs-ro
+  (let ((nested (join-path root bucket)))
+    (if (sh/dir-p nested) nested root)))
 
 ;; Prints one result line and returns 1 on failure, 0 otherwise.
 (def- report ((ok bool) (label str) (detail str)) -> i64 !io
@@ -531,7 +537,7 @@
          (alien (env-or "ALIEN" "build/alien"))
          (comp (env-or "COMPILER" "build/alien-compiler"))
          (st-comp (tk/resolve-selftest-compiler))
-         (rdir (env-or "REGRESS_DIR" "tests/regress"))
+         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "w"))
          (_m (sh/mkdir-p work))
          (f1 (check-fixtures alien rdir work (corpus) 0))
          (f1b (check-extra alien rdir work))
