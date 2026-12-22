@@ -1,0 +1,86 @@
+;;; Framebuffer analysis runs on immutable copies, never live views into growing Wasm memory.
+(module browser_race_render
+  (export run rgb)
+  (import browser_race_host :as r)
+  (import sjson :as j)
+
+  ;; Ignore alpha only for RGB point, bounds and differing-pixel counts.
+  (def rgb ((px str) (w i64) (x i64) (y i64)) -> (vec i64)
+    (let ((p (fx* 4 (fx+ x (fx* y w)))))
+      (vec (byte px p) (byte px (fx+ p 1)) (byte px (fx+ p 2)))))
+
+  ;; Accumulate an inclusive bounding rectangle for one packed RGB triplet.
+  (def- bounds ((px str) (w i64) (color i64) (i i64) (n i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> (map str i64)
+    (cond
+      ((fx= i (len px))
+       (if (fx= n 0) (map "c" 0 "x" -1 "y" -1 "w" 0 "h" 0 "maxY" -1)
+         (map "c" n "x" x0 "y" y0 "w" (fx+ 1 (fx- x1 x0)) "h" (fx+ 1 (fx- y1 y0)) "maxY" y1)))
+      ((fx= (fxand (bytes-u32-at px i) 16777215) color)
+       (let* ((k (fxshr i 2)) (x (fxmod k w)) (y (fx/ k w)))
+         (bounds px w color (fx+ i 4) (fx+ n 1) (if (fx< x x0) x x0) (if (fx< y y0) y y0) (if (fx> x x1) x x1) y)))
+      (t (bounds px w color (fx+ i 4) n x0 y0 x1 y1))))
+
+  ;; At most a few reference colors per layout fixture.
+  (def- boxes ((px str) (w i64) (colors (vec any))) -> (vec any)
+    (r/each colors (lambda ((c any))
+      (bounds px w (fx+ (at c 0) (fx+ (fxshl (at c 1) 8) (fxshl (at c 2) 16))) 0 0 w (len px) -1 -1))))
+
+  ;; Count differing RGB pixels, not differing bytes.
+  (def- diff ((a str) (b str) (i i64) (n i64)) -> i64
+    (if (fx= i (len a)) n
+      (diff a b (fx+ i 4) (if (fx= (fxand (bytes-u32-at a i) 16777215) (fxand (bytes-u32-at b i) 16777215)) n (fx+ n 1)))))
+
+  ;; Find the first near-green pixel in device scan order.
+  (def- first-green ((px str) (w i64) (i i64)) -> str
+    (cond ((fx= i (len px)) "none")
+          ((and (fx< (byte px i) 20) (fx> (byte px (fx+ i 1)) 100) (fx< (byte px (fx+ i 2)) 20))
+           (cat (str (fxmod (fxshr i 2) w)) "," (str (fx/ (fxshr i 2) w))))
+          (t (first-green px w (fx+ i 4)))))
+
+  ;; Frame-aware device probes run before legacy hover and nested scroll.
+  (def- device ((h r/Host) (id str) (op any) (key str) (name str) (out any)) -> any !exec
+    (if (or (not (has op key)) (j/json-false-p (r/rpc h (vec "has" id name)))) out
+      (let* ((p (get op key)) (m (if (has out "meta") (get out "meta") (r/meta h id))))
+        (if (has m "frame_id") (put out key (r/json h id name (vec (get m "frame_id") (at p 0) (at p 1)))) out))))
+
+  ;; Keep metadata, hover latency, nested-scroll equality and post-scroll color bounds.
+  (def- interactions ((h r/Host) (id str) (op any) (px str) (w i64) (ht i64) (out any)) -> any (!exec !fs-ro)
+    (let* ((a (if (has op "meta") (put out "meta" (r/meta h id)) out))
+           (b (device h id op "hoverDev" "browser_web_hover_dev_json" a))
+           (c (device h id op "clickDev" "browser_web_click_dev_json" b))
+           (d (if (has op "hoverInfo")
+                (let ((v (r/timed h id "json" "browser_web_hover_info_json" (get op "hoverInfo") 0 0)))
+                  (put (put c "hoverInfo" (at v 0)) "hoverMs" (at v 1))) c))
+           (e (if (has op "hover") (put d "hover" (r/json h id "browser_web_hover_json" (get op "hover"))) d)))
+      (if (not (has op "scrollAt")) e
+        (let* ((s (get op "scrollAt")) (fid (if (has a "meta") (get (get a "meta") "frame_id") (r/fid h id)))
+               (args (vec fid (at s 0) (at s 1) (at s 2) (at s 3) w ht 16 0))
+               (next (at (r/frame h id "browser_web_scroll_at_dev_rgba" args (len px)) 0)))
+          (put (put e "scrollEq" (j/json-bool (equal px next))) "scrollBoxes" (boxes next w (get-or op "scrollRgbs" (vec))))))))
+
+  ;; Render and optionally scroll before sampling: deep cases only scroll if content overflows.
+  (def- one ((h r/Host) (op any)) -> any (!exec !fs-ro)
+    (let* ((id (get op "inst")) (_ (if (equal id "web_fresh") (r/fresh h id 0) nil))
+           (url (get-or op "url" "https://v12.example.com/")) (k (get op "k"))
+           (w (get op "w")) (ht (get op "h")) (sy (get-or op "sy" 0))
+           (same (equal k "eq")) (deep (equal k "deep"))
+           (a (r/render h id url (get op (if same "a" "html")) w ht 16 sy))
+           (ch (if (or deep (has op "scrollMax")) (get-or (r/meta h id) "content_h" (if deep ht 0)) 0))
+           (px (if (or (has op "scrollMax") (and deep (fx> ch ht)))
+                 (r/scroll h id (if (fx> ch ht) (fx- ch ht) 0) w ht 16) (at a 0)))
+           (base (map "dt" (at a 1) "ok" (j/json-bool (fx= (len (at a 0)) (fx* 4 (fx* w ht)))) "ch" ch
+                      "boxes" (boxes px w (get-or op "rgbs" (vec))))))
+      (cond
+        (deep (put (put base "scrollOk" (j/json-bool (fx= (len px) (len (at a 0))))) "g" (get (bounds px w 32768 0 0 w ht -1 -1) "c")))
+        (same (let ((b (at (r/render h id url (get op "b") w ht 16 (get-or op "syB" sy)) 0)))
+                (put (put base "eq" (j/json-bool (equal px b))) "diff" (diff px b 0 0))))
+        ((equal k "box")
+         (let* ((pts (r/each (get-or op "pts" (vec)) (lambda ((p any)) (rgb px w (at p 0) (at p 1)))))
+                (out (put base "pts" pts)))
+           (interactions h id op px w ht (if (has op "firstGreen") (put out "fg" (first-green px w 0)) out))))
+        (t (error (cat "unknown layout op " k))))))
+
+  ;; Named instances persist across both batches; web_fresh is replaced per fixture.
+  (def run ((h r/Host) (ops (vec any))) -> (vec any) (!exec !fs-ro)
+    (r/each ops (lambda ((op any)) (one h op))))
+)

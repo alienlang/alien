@@ -1,0 +1,159 @@
+#!/usr/bin/env alien-run
+;;; tests/db/w13_wasm_wal_host_test.aln -- Real compiled native and Wasm verification of the W13 WAL suite
+;;;
+;;; Builds tests/db/w13_wasm_wal_test.aln as an -O2 native ELF (w13-tests, w13-wire > 0, w13-budget), builds
+;;; lib/db/embed_wasm_wal.aln as native, wasm32 and wasm32-wasi --lib objects, then compiles the same test functions
+;;; with export-c wrappers to a wasm32 --lib module. The thin host tests/db/fixtures/w13_wasm_wal_host.cjs --verify
+;;; then loads that exact binary on Node 24 and Bun 1.3.11 (each a [SKIP] when absent, a FAIL on any other version),
+;;; checks it needs no imports, matches the native wire fingerprint and returns 0 from every group.
+;;; Every output stays in a private temporary directory that is always removed. Any failure exits 1.
+;;; Run from the repository root: ./tests/db/w13_wasm_wal_host_test.aln
+;;; (or node tests/db/fixtures/w13_wasm_wal_host.cjs, which runs this driver)
+
+(import sh :as sh)
+(import str :as s)
+
+;; The result groups the Wasm host checks, in order.
+(def- groups () -> (list str)
+  (list "tests" "roundtrip" "cuts" "checkpoints" "malformed" "values" "packed" "mixed-snapshot"))
+
+;; Shared compiler flags for every build.
+(def- flags () -> (list str)
+  (list "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib"))
+
+;; Export symbol for group g: w13_ plus g with dashes as underscores.
+(def- c-name ((g str)) -> str
+  (cat "w13_" (s/replace-all g "-" "_")))
+
+;; One export-c wrapper line per group and for wire, appended to the fixture copy of the test source.
+(def- export-lines ((gs (list str)) (acc str)) -> str
+  (if (null gs)
+    acc
+    (export-lines (cdr gs) (cat acc "(export-c \"" (c-name (car gs)) "\" w13-" (car gs) " () -> i64)\n"))))
+
+;; Keep the original JS deadline. GNU timeout lets native builds run even without Node or Bun.
+(def- run-deadline ((argv (list str))) -> any (!fs-ro !exec)
+  (let ((host (or (find-host "node") (find-host "bun"))))
+    (if (null host)
+      (sh/exec-timeout 120 nil argv "")
+      (sh/exec-cmd (append (list host "tests/db/fixtures/w13_wasm_wal_host.cjs" "--run") argv) ""))))
+
+;; Returns (vec "" stdout) on exit 0, else (vec message stdout).
+(def- run ((bin str) (args (list str))) -> any (!fs-ro !exec)
+  (if (not (and (sh/file-p bin) (sh/exec-p bin)))
+    (vec (cat bin " is not an executable file") "")
+    (let ((r (run-deadline (cons bin args))))
+      (if (fx= (at r 0) 0)
+        (vec "" (at r 1))
+        (vec (cat bin " " (s/join-nonempty args " ") " exited " (str (at r 0)) "\n" (at r 1) (at r 2)) (at r 1))))))
+
+;; Prints a [PASS] line and returns "" so it can end a step.
+(def- pass ((what str)) -> str !io
+  (progn (print (cat "[PASS] " what)) ""))
+
+;; Runs bin with args and requires the trimmed stdout to equal want.
+(def- expect-out ((bin str) (args (list str)) (want str) (what str)) -> str (!fs-ro !exec)
+  (let ((r (run bin args)))
+    (cond
+      ((not (equal (at r 0) "")) (at r 0))
+      ((equal (s/trim (at r 1)) want) "")
+      (t (cat what ": got " (s/trim (at r 1)) " want " want)))))
+
+;; True when some byte of w at or after i is not the digit 0.
+(def- nonzero-digit-p ((w str) (i i64)) -> bool
+  (cond ((fx>= i (len w)) nil) ((fx= (byte w i) 48) (nonzero-digit-p w (fx+ i 1))) (t t)))
+
+;; True when w is a positive decimal integer (digits only, at least one nonzero digit).
+(def- positive-decimal-p ((w str)) -> bool
+  (and (s/digits-p w) (nonzero-digit-p w 0)))
+
+;; Native -O2 ELF: w13-tests and w13-budget return 0 and w13-wire is positive; returns (vec message wire).
+(def- native-checks ((compiler str) (dir str)) -> any (!io !fs !exec)
+  (let* ((native (cat dir "/native"))
+         (b (run compiler (append (flags) (list "--file" "tests/db/w13_wasm_wal_test.aln" "--out-elf" native))))
+         (e1 (if (equal (at b 0) "") (expect-out native (list "--call" "w13-tests") "0" "w13-tests") (at b 0)))
+         (w (if (equal e1 "") (run native (list "--call" "w13-wire")) (vec e1 "")))
+         (wire (s/trim (at w 1)))
+         (e2 (cond ((not (equal (at w 0) "")) (at w 0))
+                   ((positive-decimal-p wire) "")
+                   (t (cat "w13-wire is not a positive integer: " wire))))
+         (e3 (if (equal e2 "") (expect-out native (list "--call" "w13-budget") "0" "w13-budget") e2)))
+    (vec (if (equal e3 "") (pass "W13 native O2 and checkpoint budget") e3) wire)))
+
+;; Builds lib/db/embed_wasm_wal.aln as a --lib object for target (empty for native) at out.
+(def- build-lib ((compiler str) (target str) (out str)) -> str (!fs-ro !exec)
+  (let ((tflags (if (equal target "") nil (list "--target" target))))
+    (at (run compiler
+             (append (flags) (append tflags (list "--file" "lib/db/embed_wasm_wal.aln" "--lib" "--out-obj" out))))
+        0)))
+
+;; Writes the export-c fixture and compiles it to the wasm32 --lib module at wasm.
+(def- build-fixture ((compiler str) (dir str) (wasm str)) -> str (!fs !exec)
+  (let* ((fixture (cat dir "/tests.aln"))
+         (src (read-file "tests/db/w13_wasm_wal_test.aln")))
+    (if (write-file fixture (cat src "\n" (export-lines (append (groups) (list "wire")) "")))
+      (at (run compiler (append (flags) (list "--target" "wasm32" "--file" fixture "--lib" "--out-obj" wasm))) 0)
+      "could not write W13 Wasm fixture")))
+
+;; First executable named name on PATH or a vetted user tool directory, then a vetted $HOME/bin, else nil.
+(def- find-host ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((hit (sh/which name)))
+    (if (not (null hit))
+      hit
+      (let* ((home (sh/getenv "HOME"))
+             (cand (if (stringp home) (sh/path-join home (cat "bin/" name)) "")))
+        (if (and (stringp home) (sh/safe-exe-p cand)) cand nil)))))
+
+;; Version gate: Node must be v24.x and Bun exactly 1.3.11.
+(def- version-ok-p ((name str) (version str)) -> bool
+  (if (equal name "node") (s/starts-with version "v24.") (equal version "1.3.11")))
+
+;; Runs the thin Wasm host on one JS runtime (a [SKIP] when it is absent) and forwards its [PASS] lines.
+(def- host-check ((name str) (host-js str) (wasm str) (wire str)) -> str (!io !fs-ro !exec)
+  (let ((host (find-host name)))
+    (if (null host)
+      (progn (print (cat "[SKIP] W13 Wasm: " name " not found")) "")
+      (let* ((v (run host (list "--version")))
+             (version (s/trim (at v 1))))
+        (cond
+          ((not (equal (at v 0) "")) (at v 0))
+          ((not (version-ok-p name version))
+           (cat (if (equal name "node") "W13 requires Node 24" "W13 requires Bun 1.3.11") ": got " version))
+          (t (let ((r (run host (list host-js "--verify" wasm wire))))
+               (if (equal (at r 0) "")
+                 (progn (write-stdout (at r 1)) (pass (cat "W13 " name " " version)))
+                 (at r 0)))))))))
+
+;; Native, wasm32 and WASI --lib builds of lib/db/embed_wasm_wal.aln; returns the first failure message or "".
+(def- lib-checks ((compiler str) (dir str)) -> str (!io !fs-ro !exec)
+  (let* ((e1 (build-lib compiler "" (cat dir "/wal.o")))
+         (p1 (if (equal e1 "") (pass "W13 native --lib") e1))
+         (e2 (if (equal p1 "") (build-lib compiler "wasm32" (cat dir "/wal.wasm")) p1))
+         (e3 (if (equal e2 "") (build-lib compiler "wasm32-wasi" (cat dir "/wal.wasi.wasm")) e2)))
+    (if (equal e3 "") (pass "W13 wasm32 and WASI --lib") e3)))
+
+;; Every build and host check in order inside dir, stopping at the first failure; returns its message or "".
+(def- all-checks ((compiler str) (dir str)) -> str (!io !fs !exec)
+  (let* ((n (native-checks compiler dir))
+         (wire (at n 1))
+         (wasm (cat dir "/tests.wasm"))
+         (host-js (sh/abs-path "tests/db/fixtures/w13_wasm_wal_host.cjs"))
+         (e1 (at n 0))
+         (e2 (if (equal e1 "") (lib-checks compiler dir) e1))
+         (e3 (if (equal e2 "") (build-fixture compiler dir wasm) e2))
+         (e4 (if (equal e3 "") (host-check "node" host-js wasm wire) e3)))
+    (if (equal e4 "") (host-check "bun" host-js wasm wire) e4)))
+
+;; Entry point: requires build/alien, runs every check in a private temporary directory and always removes it.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((compiler (sh/abs-path "build/alien")))
+    (if (not (and (sh/file-p compiler) (sh/exec-p compiler)))
+      (progn (print "[FAIL] W13: build/alien is not an executable file (run from the repository root)") 1)
+      (let ((dir (sh/mktemp-dir "alndb-w13-wal-")))
+        (if (not (stringp dir))
+          (progn (print "[FAIL] W13: cannot create a temporary directory") 1)
+          (let* ((e (all-checks compiler dir))
+                 (_rm (sh/rm-rf dir)))
+            (if (equal e "")
+              0
+              (progn (print (cat "[FAIL] " e)) 1))))))))

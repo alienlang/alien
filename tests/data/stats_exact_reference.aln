@@ -1,0 +1,113 @@
+;;; Exact rational t-statistic and high-precision closed-form beta references.
+;;; Included by stats_reference.py in the existing stats reference test.
+;;; Keep these calculations independent of the stats functions under test.
+
+(import rational :as q)
+(import decimal :as d)
+
+;; Convert the sampled binary64 values to exact fractions, not decimal renderings.
+(def- ref-rats ((xs (list f64)) (out (list q/Rat))) -> (list q/Rat)
+  (if (null xs) out (ref-rats (cdr xs) (cons (unwrap (q/rat-from-f64 (car xs))) out))))
+
+;; The paired test subtracts the original sampled doubles exactly before averaging.
+(def- ref-diffs ((xs (list f64)) (ys (list f64)) (out (list q/Rat))) -> (list q/Rat)
+  (if (null xs)
+    out
+    (let ((a (unwrap (q/rat-from-f64 (car xs)))) (b (unwrap (q/rat-from-f64 (car ys)))))
+      (ref-diffs (cdr xs) (cdr ys) (cons (q/rat-sub a b) out)))))
+
+;; Sum the samples exactly to avoid cancellation at extreme scales.
+(def- ref-sum ((xs (list q/Rat)) (out q/Rat)) -> q/Rat
+  (if (null xs) out (ref-sum (cdr xs) (q/rat-add out (car xs)))))
+
+;; Compute the sum of squared deviations about the exact mean.
+(def- ref-m2 ((xs (list q/Rat)) (mean q/Rat) (out q/Rat)) -> q/Rat
+  (if (null xs)
+    out
+    (let ((v (q/rat-sub (car xs) mean)))
+      (ref-m2 (cdr xs) mean (q/rat-add out (q/rat-mul v v))))))
+
+;; Divide a rational by an exact sample-count factor.
+(def- ref-div-i ((v q/Rat) (k i64)) -> q/Rat
+  (unwrap (q/rat-div v (q/rat-from-int k))))
+
+;; Exact sufficient statistics for an independent or paired sample.
+(struct RefSample (mean q/Rat) (m2 q/Rat))
+
+;; Form the mean once and reuse it in the second pass.
+(def- ref-sample ((xs (list q/Rat)) (n i64)) -> RefSample
+  (let ((mean (ref-div-i (ref-sum xs (q/rat-zero)) n)))
+    (make-refsample mean (ref-m2 xs mean (q/rat-zero)))))
+
+;; Exact inputs to the only rounded step (an 80-digit square root).
+(struct RefT (diff q/Rat) (se2 q/Rat) (df q/Rat))
+
+;; Welch's unequal-variance standard error and Satterthwaite degrees of freedom.
+(def- ref-welch ((diff q/Rat) (x RefSample) (y RefSample) (nx i64) (ny i64)) -> RefT
+  (let* ((u (ref-div-i (refsample-m2 x) (fx* nx (fx- nx 1))))
+         (w (ref-div-i (refsample-m2 y) (fx* ny (fx- ny 1))))
+         (se2 (q/rat-add u w))
+         (df (if (q/rat-zero-p se2) (q/rat-zero)
+               (unwrap (q/rat-div (q/rat-mul se2 se2)
+                         (q/rat-add (ref-div-i (q/rat-mul u u) (fx- nx 1))
+                                    (ref-div-i (q/rat-mul w w) (fx- ny 1))))))))
+    (make-reft diff se2 df)))
+
+;; Compute the exact variance of the mean difference for the chosen t-test.
+(def- ref-t ((kind str) (xs (list f64)) (ys (list f64))) -> RefT
+  (let ((nx (len xs)) (ny (len ys)))
+    (if (equal kind "paired-t-test")
+      (let ((pairs (ref-sample (ref-diffs xs ys nil) nx)))
+        (make-reft (refsample-mean pairs) (ref-div-i (refsample-m2 pairs) (fx* nx (fx- nx 1)))
+                   (q/rat-from-int (fx- nx 1))))
+      (let* ((x (ref-sample (ref-rats xs nil) nx)) (y (ref-sample (ref-rats ys nil) ny))
+             (diff (q/rat-sub (refsample-mean x) (refsample-mean y))))
+        (if (equal kind "student-t-test")
+          (let* ((df (fx- (fx+ nx ny) 2))
+                 (pooled (ref-div-i (q/rat-add (refsample-m2 x) (refsample-m2 y)) df))
+                 (correction (ref-div-i (q/rat-from-int (fx+ nx ny)) (fx* nx ny))))
+            (make-reft diff (q/rat-mul pooled correction) (q/rat-from-int df)))
+          (ref-welch diff x y nx ny))))))
+
+;; Use the same 80-digit, half-even context as the prior standard-library oracle.
+(def- ref-context () -> d/DecCtx (unwrap (d/dec-ctx 80 (d/rnd-half-even))))
+
+;; Convert the exact fractions only at the final square root and division.
+(def- ref-t-stat ((v RefT)) -> f64
+  (let* ((c (ref-context)) (diff (unwrap (q/rat-to-dec c (reft-diff v))))
+         (se2 (unwrap (q/rat-to-dec c (reft-se2 v)))) (se (unwrap (d/dec-sqrt c se2))))
+    (d/dec-to-f64 (unwrap (d/dec-div c diff se)))))
+
+;; Compare supported samples and count actual assertions, not filtered-out cases.
+(struct RefChecks (worst f64) (count i64))
+
+;; Exercise the original t-statistic and df checks at the given tolerances.
+(def- check-exact-t ((st RefChecks) (kind str) (xs (list f64)) (ys (list f64)) (tol f64)) -> RefChecks
+  (let* ((v (ref-t kind xs ys))
+         (want (if (q/rat-zero-p (reft-se2 v)) 1e300 (ref-t-stat v))))
+    (if (not (f64< (n/abs want) 1e300)) st
+      (let* ((a (f64-vec-from-list xs)) (b (f64-vec-from-list ys))
+             (got (unwrap (cond ((equal kind "paired-t-test") (s/paired-t-test a b))
+                                ((equal kind "student-t-test") (s/student-t-test a b))
+                                (t (s/welch-t-test a b)))))
+             (w1 (rcheck (cat kind ".statistic") (s/test-statistic got) want tol (refchecks-worst st)))
+             (df (unwrap (q/rat-to-f64 (reft-df v))))
+             (w2 (rcheck (cat kind ".df") (s/test-df got) df 1e-13 w1)))
+        (make-refchecks w2 (fx+ (refchecks-count st) 2))))))
+
+;; Beta(1,b) and Beta(a,1) quantiles reduce to elementary powers.
+(def- ref-beta ((p f64) (a f64) (b f64)) -> f64
+  (let* ((c (ref-context)) (dp (unwrap (d/dec-from-f64 p))) (one (d/dec-one)))
+    (d/dec-to-f64
+      (if (f64= a 1.0)
+        (let* ((base (unwrap (d/dec-sub c one dp)))
+               (pow (unwrap (d/dec-div c one (unwrap (d/dec-from-f64 b))))))
+          (unwrap (d/dec-sub c one (unwrap (d/dec-pow c base pow)))))
+        (let* ((logp (unwrap (d/dec-ln c dp)))
+               (scaled (unwrap (d/dec-div c logp (unwrap (d/dec-from-f64 a))))))
+          (unwrap (d/dec-exp c scaled)))))))
+
+;; Exercise one analytic beta reference at the original relative tolerance.
+(def- check-closed-beta ((st RefChecks) (p f64) (a f64) (b f64) (tol f64)) -> RefChecks
+  (make-refchecks (rcheck "beta-ppf closed form" (unwrap (s/beta-ppf p a b)) (ref-beta p a b) tol (refchecks-worst st))
+                  (fx+ (refchecks-count st) 1)))
