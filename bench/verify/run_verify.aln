@@ -3704,6 +3704,12 @@
     (vec "PngCheckedExtracted" 'extracted "bench/verify/png_checked/PngCheckedExtracted.lean"
          "lib/png_checked.aln"
          "@manifest:bench/verify/png_checked/png_roots.txt")
+    (vec "TarCheckedExtracted" 'extracted "bench/verify/tar_checked/TarCheckedExtracted.lean"
+         "lib/tar_checked.aln"
+         "@manifest:bench/verify/tar_checked/tar_roots.txt")
+    (vec "ZipCheckedExtracted" 'extracted "bench/verify/zip_checked/ZipCheckedExtracted.lean"
+         "lib/zip_checked.aln"
+         "@manifest:bench/verify/zip_checked/zip_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11278,6 +11284,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict png_checked Init-only allowlist")))
          ((null (member "PngCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import PngCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "TarCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "TarCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict tar_checked Init-only allowlist")))
+         ((null (member "TarCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import TarCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "ZipCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "ZipCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict zip_checked Init-only allowlist")))
+         ((null (member "ZipCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import ZipCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
