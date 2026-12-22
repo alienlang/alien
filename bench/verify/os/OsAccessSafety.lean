@@ -1894,8 +1894,8 @@ def encodeProperList : List AVal -> AVal
   | [] => AVal.nil
   | e :: es => AVal.pair e (encodeProperList es)
 
-theorem aCar_pair (a b : AVal) : aCar (AVal.pair a b) = a := rfl
-theorem aCdr_pair (a b : AVal) : aCdr (AVal.pair a b) = b := rfl
+theorem aCar_pair [AValModel] (a b : AVal) : aCar (AVal.pair a b) = a := rfl
+theorem aCdr_pair [AValModel] (a b : AVal) : aCdr (AVal.pair a b) = b := rfl
 theorem aNull_pair (a b : AVal) : aNull (AVal.pair a b) = AVal.nil := rfl
 theorem aIsList_pair (a b : AVal) : aIsList (AVal.pair a b) = true := rfl
 
@@ -2350,7 +2350,7 @@ theorem decodeEntry10_none_of_not_shape {e : AVal} (h : Not (isEntry10Shape e)) 
     | _ => contradiction
 
 -- Helper: exact single-row guard truth equality against decodeEntry10 + entry_visible_core_typed
-theorem filter_row_pred_eq
+theorem filter_row_pred_eq [AValModel]
     (e : AVal)
     (cap_active anc_alive cap_boot live_boot cap_owner caller_dom
      cap_gen caller_gen cap_obj_ep live_obj_ep cap_slot_ep live_slot_ep

@@ -505,9 +505,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **347** Lean 4 proof files prove **13,768 public / 19,072 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **353** Lean 4 proof files prove **13,847 public / 19,208 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
-`make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 109 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
+`make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 112 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire/DNS/WebSocket/ASN.1/QUIC/TLS 1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`, `make verify-ws-checked`, `make verify-asn1-checked`, `make verify-quic-checked`, `make verify-tls13-checked`, `make verify-http2-checked`, `make verify-cbor-checked`, `make verify-proto-checked`, `make verify-msgpack-checked`, `make verify-jwt-checked`, `make verify-http1-checked`, `make verify-uri-checked`, `make verify-pem-checked`, `make verify-x509-checked`, `make verify-cose-checked`, `make verify-multipart-checked`, `make verify-ssh-checked`, `make verify-elf-checked`, `make verify-png-checked`, `make verify-tar-checked`, `make verify-zip-checked`, `make verify-gzip-checked`, `make verify-xaoa-checked`, `make verify-gif-checked`, `make verify-wav-checked`, `make verify-bmp-checked`, `make verify-tv-x86`, `make verify-tv-validators`
@@ -610,6 +610,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 215
   - **Total Theorems:** 389
   - **Make Target / Notes:** `make verify-os` (also run by `make verify`; see [AlienOS Formal Verification](os-formal.md))
+- **AlienOS `--typed` Extracted Refinements (`bench/verify/os/typed_extract/`):**
+  - **Directory / Files:** [`bench/verify/os/typed_extract/`](../bench/verify/os/typed_extract/) (`OsRefKernelTypedExtracted`, `OsRefKernelTypedProofs`, `OsSpecTypedExtracted`, `OsSpecTypedProofs`, `OsFsFlashJournalTypedExtracted`, `OsFsFlashJournalTypedProofs`)
+  - **Files:** 6
+  - **Public Theorems:** 79
+  - **Total Theorems:** 136
+  - **Make Target / Notes:** `make verify-os-typed-extract`, `make verify-os`, and `make verify-alienfs` (also run by `make verify`; 0-drift `alien-lean --typed` extraction from live runtime `lib/os_sys.aln`, `lib/os_vfs.aln`, and `lib/os_hal_flash_ej.aln` plus Layer-0 spec-mirror fixture `bench/verify/os/os_spec_extract.aln`, with 14 auto `*_aval_bridge` + 22 auto `*_spec` generated theorems and 43 handwritten refinement theorems `RK1..RK13`, `OSP1..OSP15`, `FJE1..FJE15` bridging to `AlienOSModel` and `OsFsFlashJournalSafety`; Init-only Lean 4.36.0, `0 sorry`, 100% `#print axioms` audited)
 - **AlienOS Proven Access (AlienFS & Flash Journal `AOSEJ2`):**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`, `OsFsFlashJournalSafety`)
   - **Files:** 5
@@ -1035,9 +1041,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-typed-pilot` (also run by `make verify`; closed `0700` open-fd regular-file snapshots via `pilot_snap.aln` rejecting symlinks, 0-drift `alien-lean --typed` extraction freshness + full-envelope raw byte-offset top-level `M` equality, single resolved real Lean `4.36.0` compiler binary past Elan shims passed via `--lean` to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots, and Lean 4.36.0 kernel `Environment` elaborated-type + transitive helper + namespace-ownership parity verifying `129/129` baseline public theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **347**
-  - **Public Theorems:** **13,768**
-  - **Total Theorems:** **19,072**
+  - **Files:** **353**
+  - **Public Theorems:** **13,847**
+  - **Total Theorems:** **19,208**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
