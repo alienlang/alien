@@ -2192,3 +2192,62 @@
              (fx>= (string-find t18w "ptw-wrap" 0) 0) (fx>= (string-find t18w "(attr abi ((raw-f64-v2)" 0) 0)
              (fx>= (string-find t18 "raw-f64-v2" 0) 0) (fx< (string-find t18 "rt_fbip_" 0) 0)
              (xa-air-opt-lvf-w4e-uok-p))))))
+
+;; Apply one function-level AIR-L pass `pass-fn` to every function in `fns`.
+(def- xa-air-opt-l-map-pass-fns (fns pass-fn acc)
+  (if (null fns) (reverse acc) (xa-air-opt-l-map-pass-fns (cdr fns) pass-fn (cons (funcall pass-fn (car fns)) acc))))
+
+;; Parse an AIR-L module from `in-path`, apply `pass-fn` to every function, verify, and write to `out-path`.
+(def- xa-air-opt-l-pass-mod-file ((in-path str) (out-path str) pass-fn) -> str (!fs !io)
+  (let ((pr (xa-air-parse-str (read-file in-path))))
+    (if (xa-air-err-p pr) (error (cat "parse-err: " (str (cdr pr))))
+      (let* ((m0 (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                   (xa-air-opt-l-map-pass-fns (xa-air-mod-funcs m0) pass-fn nil) (xa-air-mod-attrs m0)))
+             (v1 (xa-air-verify-mod m1)))
+        (if (null (car v1)) (error (cat "verify-err: " (str (nth 1 v1)))) (progn (write-file out-path (xa-air-print-mod m1)) "OK"))))))
+
+;; Direct AIR-L file driver for `xa-air-opt-l-idx-disp-fn` (invoked by `alien-compiler-selftest`).
+(def xa-air-opt-l-idx-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
+  (xa-air-opt-l-pass-mod-file in-path out-path xa-air-opt-l-idx-disp-fn))
+
+;; Direct AIR-L file driver for `xa-air-opt-l-ovf-cse-fn` (invoked by `alien-compiler-selftest`).
+(def xa-air-opt-l-ovf-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
+  (xa-air-opt-l-pass-mod-file in-path out-path xa-air-opt-l-ovf-cse-fn))
+
+;; Build `n` synthetic entry params `(p0 i64) .. (p<n-1> i64)` for `xa-air-dm-phi-var-may-t0-p` unit check.
+(def- xa-air-st-mk-i64-params ((i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (xa-air-st-mk-i64-params (fx+ i 1) n (cons (list (cat "p" (str i)) "i64" nil) acc))))
+
+;; Direct pass-level unit checks for `xa-air-opt-l-idx-blk-mask` (l.select bit 2 & l.storex bit 1), `ovf-cse` prefilter,
+;; and `xa-air-dm-phi-var-may-t0-p` non-integer `bid` fail-open + wide-param O(1) lookup (wired into `xa-air-opt-selftest`).
+(def xa-air-opt-st-r4-seal-checks ()
+  (let* ((s-sel "(air-module st_sel (func f ((i i64) (a i64) (x i64) (y i64)) -> (i64) (attrs loop-opt) (block entry ((i i64) (a i64) (x i64) (y i64)) (= (c b1) (l.eq i a)) (= (s i64) (l.add x y)) (= (r i64) (l.select c s x)) (ret r))))")
+         (s-stx "(air-module st_stx (func f ((base ptr) (i i64) (v i64)) -> (i64) (attrs (effects write) loop-opt) (block entry ((base ptr) (i i64) (v i64)) (= (idx i64) (l.add i (i 1))) (l.storex (type i64) base idx (i 8) (i 11) v) (ret (i 0)))))")
+         (s-ovf "(air-module st_ovf (func f ((a i64) (b i64)) -> (i64) (attrs loop-opt) (block entry ((a i64) (b i64)) (= ((s1 i64) (o1 b1)) (l.add.ovf a b)) (= ((s2 i64) (o2 b1)) (l.add.ovf a b)) (= (u1 i64) (l.select o1 (i 0) s1)) (= (u2 i64) (l.select o2 (i 0) s2)) (= (z i64) (l.add u1 u2)) (ret z))))")
+         (p-sel (xa-air-parse-str s-sel))
+         (f-sel (if (xa-air-err-p p-sel) nil (xa-air-opt-l-idx-disp-fn (car (xa-air-mod-funcs (cdr p-sel))))))
+         (t-sel (if (null f-sel) "" (xa-air-print-fn f-sel)))
+         (i-add (string-find t-sel "(l.add " 0)) (i-eq (string-find t-sel "(l.eq " 0)) (i-sel (string-find t-sel "(l.select " 0))
+         (p-stx (xa-air-parse-str s-stx))
+         (f-stx (if (xa-air-err-p p-stx) nil (xa-air-opt-l-idx-disp-fn (car (xa-air-mod-funcs (cdr p-stx))))))
+         (t-stx (if (null f-stx) "" (xa-air-print-fn f-stx)))
+         (p-ovf (xa-air-parse-str s-ovf))
+         (f-ovf (if (xa-air-err-p p-ovf) nil (xa-air-opt-l-ovf-cse-fn (car (xa-air-mod-funcs (cdr p-ovf))))))
+         (iv-ovf (if (null f-ovf) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-ovf) 0))))
+         (n-ovf (if (null iv-ovf) -1 (xa-air-opt-st-count-op-insts iv-ovf 0 (vec-len iv-ovf) "l.add.ovf" 0)))
+         (wps (xa-air-st-mk-i64-params 0 20 nil))
+         (wblks (vec (xa-air-mk-blk 0 "entry" wps (vec) (xa-air-mk-term "ret" (list (xa-air-iop 0)) nil nil) nil)))
+         (vt-bad (put (map) "x" (list 0 "i64" nil 'bad-bid -1 "param")))
+         (vt-w (put (put (map) "p15" (list 15 "i64" nil 0 -1 "param")) "ghost" (list 99 "i64" nil 0 -1 "param")))
+         (r-bad (xa-air-dm-phi-var-may-t0-p "x" wblks 1 vt-bad nil))
+         (r-w1 (xa-air-dm-phi-var-may-t0-p "p15" wblks 1 vt-w nil))
+         (r-w2 (if (mapp r-w1) (xa-air-dm-phi-var-may-t0-p "p15" wblks 1 vt-w r-w1) 'err))
+         (r-gh (if (mapp r-w1) (xa-air-dm-phi-var-may-t0-p "ghost" wblks 1 vt-w r-w1) 'err)))
+    (list
+      (xa-air-opt-st-check (and (fx>= i-add 0) (fx> i-eq i-add) (fx> i-sel i-eq)) "r4-idx-disp-lselect-bit2")
+      (xa-air-opt-st-check (and (fx>= (string-find t-stx "(l.storex (type i64) base i (i 8) (i 19) v)" 0) 0)
+                                (fx< (string-find t-stx "(l.add " 0) 0))
+        "r4-idx-disp-lstorex-bit1")
+      (xa-air-opt-st-check (fx= n-ovf 1) "r4-ovf-cse-prefilter-dedup")
+      (xa-air-opt-st-check (and (eq r-bad t) (mapp r-w1) (null r-w2) (eq r-gh t)) "r4-dm-may-t0-bid-guard-and-wide-pset"))))
