@@ -1,0 +1,189 @@
+;;; examples/alienpic/playground/pg_share_codec.aln -- Pure-Alien #pg1/#pg1z share permalink codec.
+;;; Implements strict RFC 4648 base64url encoding/decoding, hash framing, and allowlisted
+;;; workspace snapshot schema validation (<=32 KiB decoded UTF-8 JSON, <=24 KiB URL hash).
+
+(module pg_share_codec
+  (export SHARE-MAX-HASH-CHARS SHARE-MAX-DECODED-BYTES
+          b64u-encode b64u-decode
+          share-parse-hash share-validate-snapshot share-format-hash)
+  (import base64 :as b64)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Maximum allowed URL hash character length (24 KiB).
+  (def SHARE-MAX-HASH-CHARS () -> i64 24576)
+
+  ;; Maximum allowed decoded UTF-8 JSON payload size (32 KiB).
+  (def SHARE-MAX-DECODED-BYTES () -> i64 32768)
+
+  ;; Encode raw byte string into unpadded RFC 4648 base64url ASCII via shared lib/base64.aln.
+  (def b64u-encode ((raw str)) -> str
+    (b64/base64url-nopad-encode raw))
+
+  ;; Compact bounded base64url decoder kept isolated for pre-allocation max-bytes capping and
+  ;; legacy #pg1= link compatibility without pulling lib/base64's 32 KiB decode LUT into Wasm32.
+  (def- b64u-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
+      ((fx= c 45) 62)
+      ((fx= c 95) 63)
+      (t -1)))
+
+  ;; Decode base64url bytes in 4-char groups; returns (cons t bytes) or (cons nil err).
+  (def- b64u-dec-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
+    (let ((rem (fx- n i)))
+      (cond
+        ((fx<= rem 0) (cons t (strbuf-to-str sb)))
+        ((fx= rem 2)
+         (let ((v0 (b64u-val (byte s i)))
+               (v1 (b64u-val (byte s (fx+ i 1)))))
+           (if (or (fx< v0 0) (fx< v1 0))
+             (cons nil "Invalid base64url share payload")
+             (cons t (strbuf-to-str (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))))))
+        ((fx= rem 3)
+         (let ((v0 (b64u-val (byte s i)))
+               (v1 (b64u-val (byte s (fx+ i 1))))
+               (v2 (b64u-val (byte s (fx+ i 2)))))
+           (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0))
+             (cons nil "Invalid base64url share payload")
+             (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
+                    ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255))))
+               (cons t (strbuf-to-str s2))))))
+        (t
+         (let ((v0 (b64u-val (byte s i)))
+               (v1 (b64u-val (byte s (fx+ i 1))))
+               (v2 (b64u-val (byte s (fx+ i 2))))
+               (v3 (b64u-val (byte s (fx+ i 3)))))
+           (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0) (fx< v3 0))
+             (cons nil "Invalid base64url share payload")
+             (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
+                    ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255)))
+                    ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxor (fxshl v2 6) v3) 255))))
+               (b64u-dec-loop s (fx+ i 4) n s3))))))))
+
+  ;; Strictly validate and decode unpadded base64url ASCII into raw bytes bounded by max-bytes.
+  (def b64u-decode ((b64u str) (max-bytes i64)) -> (pair bool str)
+    (let ((n (len b64u)))
+      (cond
+        ((or (fx= n 0) (fx= (fxmod n 4) 1))
+         (cons nil "Invalid base64url share payload"))
+        (t
+         (let* ((pad (fxmod (fx- 4 (fxmod n 4)) 4))
+                (est (fx/ (fx* (fx+ n pad) 3) 4)))
+           (if (fx> est (fx+ max-bytes 4))
+             (cons nil (cat "Share payload exceeds cap (" (str est) " > " (str max-bytes) ")"))
+             (let ((res (b64u-dec-loop b64u 0 n (strbuf-new est))))
+               (cond
+                 ((not (car res)) res)
+                 ((fx> (len (cdr res)) max-bytes)
+                  (cons nil (cat "Share payload exceeds cap (" (str (len (cdr res))) " > " (str max-bytes) ")")))
+                 (t res)))))))))
+
+  ;; True when key is one of the 8 allowlisted share snapshot keys.
+  (def- allowed-key-p ((k str)) -> bool
+    (or (equal k "v") (equal k "tab") (equal k "ws") (equal k "ui")
+        (equal k "backend") (equal k "aql") (equal k "wh") (equal k "ml")))
+
+  ;; True when tab is one of the 5 allowlisted editor tabs.
+  (def- allowed-tab-p ((tab str)) -> bool
+    (or (equal tab "ui") (equal tab "backend") (equal tab "aql") (equal tab "wh") (equal tab "ml")))
+
+  ;; True when ws is one of the 3 allowlisted workspace layout modes.
+  (def- allowed-ws-p ((ws str)) -> bool
+    (or (equal ws "playground") (equal ws "split") (equal ws "os")))
+
+  ;; Return maximum UTF-8 byte cap for a share code field.
+  (def- field-cap ((f str)) -> i64
+    (cond
+      ((equal f "ui") 28672)
+      ((equal f "backend") 8192)
+      (t 4096)))
+
+  ;; Reject any key outside the strict allowlist; returns "" on success or error message.
+  (def- check-keys-loop ((ks (list str))) -> str
+    (cond
+      ((null ks) "")
+      ((not (allowed-key-p (car ks))) (cat "Unknown share key rejected: " (car ks)))
+      (t (check-keys-loop (cdr ks)))))
+
+  ;; Validate optional string fields (ui, backend, aql, wh, ml) against type and UTF-8 byte caps.
+  (def- validate-fields ((raw (map str any)) (fs (list str)) (clean (map str any))) -> (pair bool any)
+    (if (null fs)
+      (cons t clean)
+      (let ((f (car fs)))
+        (if (not (has raw f))
+          (validate-fields raw (cdr fs) clean)
+          (let ((val (get raw f)))
+            (cond
+              ((not (stringp val)) (cons nil (cat "Share field " f " must be a string")))
+              ((fx> (len val) (field-cap f))
+               (cons nil (cat "Share field " f " exceeds " (str (field-cap f)) " B cap")))
+              (t (validate-fields raw (cdr fs) (put clean f val)))))))))
+
+  ;; Validate tab and ws optional fields and attach to clean snapshot map.
+  (def- validate-meta-fields ((raw (map str any)) (clean (map str any))) -> (pair bool any)
+    (let ((r1 (if (not (has raw "tab"))
+                (cons t clean)
+                (let ((tv (get raw "tab")))
+                  (if (and (stringp tv) (allowed-tab-p tv))
+                    (cons t (put clean "tab" tv))
+                    (cons nil (cat "Invalid share tab: " (str tv))))))))
+      (if (not (car r1))
+        r1
+        (let ((c1 (cdr r1)))
+          (if (not (has raw "ws"))
+            (cons t c1)
+            (let ((wv (get raw "ws")))
+              (if (and (stringp wv) (allowed-ws-p wv))
+                (cons t (put c1 "ws" wv))
+                (cons nil (cat "Invalid share workspace mode: " (str wv))))))))))
+
+  ;; Build an error response map.
+  (def- err-obj ((msg str)) -> (map str any)
+    (put (put (map) "ok" (j/json-false)) "error" msg))
+
+  ;; Strictly validate a decoded share snapshot map and check total encoded JSON byte cap.
+  (def share-validate-snapshot ((raw any)) -> (map str any)
+    (if (not (mapp raw))
+      (err-obj "Share payload must be a JSON object")
+      (let* ((kerr (check-keys-loop (map-keys raw)))
+             (ver-ok (and (has raw "v") (integerp (get raw "v")) (= (int (get raw "v")) 1))))
+        (cond
+          ((not (equal kerr "")) (err-obj kerr))
+          ((not ver-ok) (err-obj (cat "Unsupported share schema version: " (str (get-or raw "v" "undefined")))))
+          (t
+           (let ((mr (validate-meta-fields raw (put (map) "v" 1))))
+             (if (not (car mr))
+               (err-obj (str (cdr mr)))
+               (let ((fr (validate-fields raw (list "ui" "backend" "aql" "wh" "ml") (cdr mr))))
+                 (if (not (car fr))
+                   (err-obj (str (cdr fr)))
+                   (let* ((clean (cdr fr))
+                          (encoded (j/encode clean)))
+                     (if (fx> (len encoded) (SHARE-MAX-DECODED-BYTES))
+                       (err-obj (cat "Workspace snapshot exceeds " (str (SHARE-MAX-DECODED-BYTES)) " B share cap"))
+                       (put (put (put (map) "ok" (j/json-true)) "clean" clean) "json" encoded))))))))))))
+
+  ;; Parse and cap-check a URL hash string (#pg1= or #pg1z=).
+  (def share-parse-hash ((hash-str str)) -> (map str any)
+    (let ((trimmed (s/trim hash-str)))
+      (cond
+        ((not (or (s/starts-with trimmed "#pg1=") (s/starts-with trimmed "#pg1z=")))
+         (put (put (map) "ok" (j/json-true)) "present" (j/json-false)))
+        ((fx> (len trimmed) (SHARE-MAX-HASH-CHARS))
+         (err-obj (cat "Share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap")))
+        (t
+         (let* ((comp (s/starts-with trimmed "#pg1z="))
+                (payload (sub trimmed (if comp 6 5) (len trimmed))))
+           (put (put (put (put (map) "ok" (j/json-true)) "present" (j/json-true))
+                     "compressed" (j/json-bool comp))
+                "payload" payload))))))
+
+  ;; Assemble final #pg1= or #pg1z= fragment from base64url payload and enforce hash char cap.
+  (def share-format-hash ((compressed bool) (b64u str)) -> (map str any)
+    (let ((hash (cat (if compressed "#pg1z=" "#pg1=") b64u)))
+      (if (fx> (len hash) (SHARE-MAX-HASH-CHARS))
+        (err-obj (cat "Encoded share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap"))
+        (put (put (map) "ok" (j/json-true)) "hash" hash)))))
