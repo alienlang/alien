@@ -549,34 +549,51 @@
              (apgo-scan-json-lines txt np n (fx+ lno 1) ln 1))
            (apgo-scan-json-lines txt np n (fx+ lno 1) hit cnt))))))
 
+;; Return true iff frame name nm is a non-empty user function (excluding [...] synthetic frames and _[k] kernel frames).
+(def- apgo-user-frame-p ((nm str)) -> bool
+  (let ((n (len nm)))
+    (not (or (fx= n 0)
+             (and (fx>= n 2) (fx= (at nm 0) 91) (fx= (at nm (fx- n 1)) 93))
+             (and (fx>= n 4) (string-eq-at nm (fx- n 4) "_[k]"))))))
+
 ;; Accumulate per-function raw weights from prof/Row records using saturating addition.
-(def- apgo-rows-to-fm ((rows (list prof/Row)) (fm (map str i64))) -> (map str i64)
+;; When filter-synth is true (perf format), synthetic non-user frames ([...], _[k]) are excluded.
+(def- apgo-rows-to-fm ((rows (list prof/Row)) (filter-synth bool) (fm (map str i64))) -> (map str i64)
   (if (null rows)
     fm
     (let* ((rw (car rows))
            (nm (prof/row-name rw))
+           (keep (if filter-synth (apgo-user-frame-p nm) (fx> (len nm) 0)))
            (v0
              (cond
                ((fx>= (prof/row-total rw) 0) (prof/row-total rw))
                ((fx>= (prof/row-self rw) 0) (prof/row-self rw))
                (t (prof/row-calls rw))))
            (v (if (fx< v0 0) 0 v0)))
-      (apgo-rows-to-fm (cdr rows) (if (fx= (len nm) 0) fm (put fm nm (apgo-sat-add (or (get fm nm) 0) v)))))))
+      (apgo-rows-to-fm (cdr rows) filter-synth
+        (if keep (put fm nm (apgo-sat-add (or (get fm nm) 0) v)) fm)))))
 
 ;; Accumulate adjacent non-self caller->callee co-occurrence edges along one call stack.
-(def- apgo-stack-edges-l ((fs (list str)) (w i64) (em (map str any))) -> (map str any)
-  (if (or (null fs) (null (cdr fs))) em
-    (let* ((u (car fs)) (v (car (cdr fs))))
-      (if (or (fx= (len u) 0) (fx= (len v) 0) (equal u v))
-        (apgo-stack-edges-l (cdr fs) w em)
-        (let ((um (or (get em u) (map))))
-          (apgo-stack-edges-l (cdr fs) w (put em u (put um v (apgo-sat-add (or (get um v) 0) w)))))))))
+;; When filter-synth is true (perf format), synthetic non-user frames ([...], _[k]) break direct caller->callee adjacency.
+(def- apgo-stack-edges-l ((fs (list str)) (prev str) (filter-synth bool) (w i64) (em (map str any))) -> (map str any)
+  (if (null fs)
+    em
+    (let* ((v (car fs))
+           (keep (if filter-synth (apgo-user-frame-p v) (fx> (len v) 0))))
+      (cond
+        ((not keep) (apgo-stack-edges-l (cdr fs) "" filter-synth w em))
+        ((or (fx= (len prev) 0) (equal prev v))
+         (apgo-stack-edges-l (cdr fs) v filter-synth w em))
+        (t
+         (let ((um (or (get em prev) (map))))
+           (apgo-stack-edges-l (cdr fs) v filter-synth w
+             (put em prev (put um v (apgo-sat-add (or (get um v) 0) w))))))))))
 
 ;; Convert a prof/Profile call-stack map into a nested caller->callee raw weight map in O(N).
-(def- apgo-stacks-to-em ((stks (map str i64)) (em (map str any))) -> (map str any)
+(def- apgo-stacks-to-em ((stks (map str i64)) (filter-synth bool) (em (map str any))) -> (map str any)
   (map-fold
     (lambda ((acc (map str any)) (k str) (w i64)) -> (map str any)
-      (if (fx> w 0) (apgo-stack-edges-l (apgo-split-b k (bytes-byte 1) 0 (len k) nil) w acc) acc))
+      (if (fx> w 0) (apgo-stack-edges-l (apgo-split-b k (bytes-byte 1) 0 (len k) nil) "" filter-synth w acc) acc))
     em stks))
 
 ;; Normalize prof/Profile unit strings to canonical ALNPGO1 unit tags.
@@ -610,9 +627,10 @@
                      (match (prof/parse-format fmt txt symtab)
                        ((r/Err e) (r/Err (cat path ": " e)))
                        ((r/Ok p)
-                        (let* ((fm (apgo-rows-to-fm (prof/profile-rows p) (map)))
+                        (let* ((filter-synth (equal fmt "perf"))
+                               (fm (apgo-rows-to-fm (prof/profile-rows p) filter-synth (map)))
                                (stks (prof/profile-stacks p))
-                               (em (apgo-stacks-to-em stks (map)))
+                               (em (apgo-stacks-to-em stks filter-synth (map)))
                                (u (if (and (fx= (map-len fm) 0) (fx= (map-len em) 0))
                                     ""
                                     (apgo-norm-unit (prof/profile-unit p)))))
