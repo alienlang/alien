@@ -64,7 +64,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make all`:**
   - Builds `build/alien-compiler` (**Stage-2 == Stage-3 fixed point**: Stage 1 via C Stage-0 VM, Stage 2 via Stage 1, Stage 3 via Stage 2; Stage 2 and Stage 3 are byte-identical).
   - Builds all 17 native tools (`build/alien*`) and incrementally re-renders changed curated showcase examples (`examples/*.aln` and `examples/tutorial/*.aln`) into [`docs/rendered/`](rendered/README.md) (pass `NO_RENDER=1` to skip rendering).
-- **`make render-src` (`make render-examples`):** Incrementally re-renders the curated showcase examples (`examples/*.aln` and `examples/tutorial/*.aln`) into all 9 languages under [`docs/rendered/`](rendered/README.md) via [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4`; pass `--all --out-dir /tmp/...` to render [`src/`](../src/), [`tools/`](../tools/), and [`lib/`](../lib/) locally, or override languages with `$RENDER_LANGS` / `--langs`).
+- **`make render-src` (`make render-examples`):** Incrementally re-renders the curated showcase examples (`examples/*.aln` and `examples/tutorial/*.aln`) into all 10 syntaxes (starting with `alien-h`) under [`docs/rendered/`](rendered/README.md) via [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4`; pass `--all --out-dir /tmp/...` to render [`src/`](../src/), [`tools/`](../tools/), and [`lib/`](../lib/) locally, or override languages with `$RENDER_LANGS` / `--langs`).
 - **`make compiler`:** Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point.
 - **`make build/alien-compiler-selftest`:** Builds the on-demand Linux selftest compiler (`build/alien-compiler-selftest`) by combining [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) with the 19 compiler unit-selftest modules under [`tests/compiler/selftest/`](../tests/compiler/selftest/) (keeping selftest fixtures out of the shipped `build/alien-compiler` binary and Stage-1/2/3 bootstrap). Built automatically by `make test`, `make check`, Linux `make test-mt`, `alien-test`, and `tk/resolve-selftest-compiler` (override with `SELFTEST_COMPILER=/path/to/bin`; on macOS, selftests dispatch via [`tests/multi_target/darwin_portable_test.aln`](../tests/multi_target/darwin_portable_test.aln)).
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch.
@@ -449,7 +449,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--verify-native`:** Verify pure compilation + zero-dependency native certifying verifier (`alien-verify`).
 - **`--native`:** Use native verifier backend with `--verify` (alias for `--verify-native`).
 - **`--lean`:** Extract pure Alien `--file` to Lean 4 via `alien-lean`.
-- **`--render <py\|js\|ts\|rust\|go\|erl\|cpp\|compact>`:** Render `--file` to human-readable Python/JS/TS/Rust/Go/Erlang/C++20 (with `;;` docblocks preserved) or compact 1-token Alien via `alien-render` (`swift` and `kotlin`/`kt` are available via standalone `alien-render --lang`).
+- **`--render <alien-h\|py\|js\|ts\|rust\|go\|erl\|cpp\|swift\|kotlin\|compact>`:** Render `--file` to human-readable Alien-H (`.al`), Python, JS, TS, Rust, Go, Erlang, C++20, Swift, or Kotlin (with `;;` docblocks preserved) or compact 1-token Alien via `alien-render`.
 - **`--fmt`:** Format/flatten `--file` (`let`->`let*`, `->>`, `cond`, `and`/`or`) via `alien-fmt`.
 - **`--fmt-in-place`, `-i`:** Format `--file` in place (implies `--fmt`; requires a regular file).
 - **`--fmt-check`:** Check if `--file` needs formatting (implies `--fmt`; exits non-zero on diff).
@@ -457,7 +457,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--no-macro-cache`:** Bypass both tiers of the [macro expansion cache](#macro-expansion-cache).
 - **`--emit-air`:** Emit verified AIR-H IR for `--file` (stdout or `--out <path>`).
 - **`--emit-air-l`:** Emit verified AIR-L IR for `--file` (stdout or `--out <path>`).
-- **`--setup-git-diff <py\|js\|ts\|rust\|go\|erl>`:** Configure Git `diff.alien.textconv` + `.gitattributes` atomically.
+- **`--setup-git-diff <alien-h\|py\|js\|ts\|rust\|go\|erl>`:** Configure Git `diff.alien.textconv` + `.gitattributes` atomically.
 
 ### Target, Optimization, Verification & Output Flags
 
@@ -966,11 +966,13 @@ Alien keeps repositories 100% pure S-expression AST while projecting code on dem
 
 ```bash
 # Render via the alien CLI
+build/alien --file examples/hello_pure.aln --render alien-h
 build/alien --file bench/mini_alien.aln --render py --annotate
 build/alien --file examples/hello_pure.aln --render ts
 build/alien --file your_app.aln --render compact --render-out app_compact.aln  # --out also works
 
-# Standalone alien-render (9 human targets + compact)
+# Standalone alien-render (10 human targets starting with alien-h + compact)
+build/alien-render --file app.aln --lang alien-h --out app_review.al
 build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --stats
 build/alien-render --file app.aln --lang cpp --out app_review.cpp
 build/alien-render --lang swift examples/touch/counter.aln
@@ -980,6 +982,7 @@ build/alien-render --lang kotlin examples/touch/counter.aln
 ### Supported Targets & Options
 
 - **Targets (`--render` / `--lang`)**:
+  - `alien-h` (`alien_h`, `al`): Writeable, lossless **Alien-H (`.al`)** braces syntax delegated directly to [`lib/surface/`](../lib/surface/) (`surface.alien_h/from-aln`)
   - `py` (`python`): PEP 484 typed Python
   - `js` (`javascript`): JSDoc JavaScript
   - `ts` (`typescript`): TypeScript
@@ -987,15 +990,15 @@ build/alien-render --lang kotlin examples/touch/counter.aln
   - `go` (`golang`): `gofmt`-clean Go with sealed-interface ADTs, generics, and multi-value returns
   - `erl` (`erlang`): Idiomatic Erlang with `-module`/`-export`/`-record`, tagged-tuple ADTs, single-assignment scoping, and native `spawn`/`!`/`receive ... after` actors
   - `cpp` (`c++`, `cxx`): C++20 with `::` namespaces, `std::variant` ADTs, `std::optional`, `std::get_if` matching, and a selective `AlVal`/`AlSym`/`AlPid` prelude
-  - `swift`: Idiomatic Swift with `struct`/`enum` ADTs, `Int64`/`Double`/`String` types, `switch` matching, and `///` doc comments (available via standalone `alien-render --lang swift`)
-  - `kotlin` (`kt`): Idiomatic Kotlin with `data class`/`sealed interface` ADTs, `Long`/`Double`/`String` types, `when` matching, and `//` doc comments (available via standalone `alien-render --lang kotlin` / `kt`)
+  - `swift`: Idiomatic Swift with `struct`/`enum` ADTs, `Int64`/`Double`/`String` types, `switch` matching, and `///` doc comments
+  - `kotlin` (`kt`): Idiomatic Kotlin with `data class`/`sealed interface` ADTs, `Long`/`Double`/`String` types, `when` matching, and `//` doc comments
   - `compact` (`alien`): Canonical 1-token Alien (`--render compact` only canonicalizes provably identical aliases)
-- **Docblock preservation**: All nine human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`#` in Python, `/** ... */` in JS/TS, `///` in Rust, C++20, and Swift, `//` in Go and Kotlin, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
+- **Docblock preservation**: All ten human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`///` in Alien-H, Rust, C++20, and Swift, `#` in Python, `/** ... */` in JS/TS, `//` in Go and Kotlin, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
 - **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc`, `g++ -std=c++20 -fsyntax-only` (when present), structural Erlang, Swift, Kotlin, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).
 
 ### Semantics-Preserving Review Helpers
 
-Rendered Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`, all 10 targets) preserves Alien's exact evaluation semantics and full typing syntax:
+Rendered Alien-H/Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`, all 11 targets) preserves Alien's exact evaluation semantics and full typing syntax:
 - Generic `data`/`struct`, `(pvec T)`, `(!vec T)`, `(!map K V)`, nullable `(? T)` (`T | null` in TS, `Option<T>` in Rust), `(tuple T1 T2 ...)`, `(future T)`, `(values T1 T2 ...)`, and typed `bind`/`mv-let`/`lambda`.
 - Function-level type/effect parameters `(def (name a b !e) ... !e)`, 3-arg `(fn (A ...) R eff)`, exact numeric types `int`/`num`, `trait` (`:super`, defaults) and concrete/parameterized `impl`, `(type ...)` aliases, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts.
 
@@ -1010,21 +1013,21 @@ Rendered Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`, all 10 
 - **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L408))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-16), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Closed unions, typed actors, typed `&rest`, multi-parameter traits, and structural records**:
   - **Unions & actors:** `(or T1 T2 ...)` renders as PEP 604 `T1 | T2` (Python), JSDoc alternatives, TS union, Rust `AlienVal<(T1, T2)>`, Erlang `-type`, or `any`/`AlVal` + `/* T1 | T2 */` comment (Go/C++20). `(pid M)` renders as `Pid[M]`/`Pid<M>`/`AlPid[M]`/`AlPid<M>` (erased to `pid()` in Erlang).
-  - **Variadics, traits & records:** Typed `&rest (xs (list T))` uses native variadics (`*xs: T`, `...xs`, `xs ...T`) or a packed tail collection (`Vec<T>`, `const std::vector<T>&`, Erlang list). Multi-parameter traits, `:where`, associated types `(:type Elem)` / `(Elem c)`, and return-only witness calls render across all 10 targets with erasure-collision detection; `(record ...)` / `(!record ...)` renders as TS `AlRecord<{...}>` / `ReadonlyMap<unknown, unknown>`, Python `Annotated[dict[_AlSym, Any], ...]`, Rust `HashMap<Val, Val>`, and Go `map[any]any`.
+  - **Variadics, traits & records:** Typed `&rest (xs (list T))` uses native variadics (`*xs: T`, `...xs`, `xs ...T`) or a packed tail collection (`Vec<T>`, `const std::vector<T>&`, Erlang list). Multi-parameter traits, `:where`, associated types `(:type Elem)` / `(Elem c)`, and return-only witness calls render across all 11 targets with erasure-collision detection; `(record ...)` / `(!record ...)` renders as TS `AlRecord<{...}>` / `ReadonlyMap<unknown, unknown>`, Python `Annotated[dict[_AlSym, Any], ...]`, Rust `HashMap<Val, Val>`, and Go `map[any]any`.
 - **Idiomatic read-only borrow views (`&T`)**:
-  - Non-compact targets render `&T` using native read-only views ([`tools/render/xa_render_t21.aln`](../tools/render/xa_render_t21.aln)): Rust `&[T]`/`&HashMap<K, V>`/`&Strbuf`/`&T` (with `&arg` calls, bare re-lending, and negative-index-safe `al_vec_ref`), C++20 `const T&`, TS `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, and Python `Sequence[T]`/`Mapping[K, V]` (`collections.abc`).
-  - Go and Erlang keep native collection types plus a `&borrow:` comment; Swift and Kotlin keep native read-only types; `compact` preserves `&` verbatim.
+  - `alien-h` and `compact` preserve `&` spellings verbatim; the other 9 human targets render `&T` using native read-only views ([`tools/render/xa_render_t21.aln`](../tools/render/xa_render_t21.aln)): Rust `&[T]`/`&HashMap<K, V>`/`&Strbuf`/`&T` (with `&arg` calls, bare re-lending, and negative-index-safe `al_vec_ref`), C++20 `const T&`, TS `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, and Python `Sequence[T]`/`Mapping[K, V]` (`collections.abc`).
+  - Go and Erlang keep native collection types plus a `&borrow:` comment; Swift and Kotlin keep native read-only types.
 - **Collision-free identifiers**: Distinct Alien identifiers never collapse under sanitization (e.g. `foo-bar` and `foo_bar` render as `foo_bar` and `foo_bar_2`).
-- **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl`/`cpp`/`swift`/`kotlin` (with helper constants for non-finite values where required) and preserved verbatim in `compact`.
+- **Float literals**: Preserved verbatim in `alien-h` and `compact`, and rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl`/`cpp`/`swift`/`kotlin` (with helper constants for non-finite values where required).
 
 ### Incremental `docs/rendered/` Multi-Language Views (`make render-src`)
 
-[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/README.md)`{py,js,ts,rust,go,erlang,cpp,swift,kotlin}/examples/` (all 9 languages by default, overridable via `$RENDER_LANGS` or `--langs`) synchronized with the curated showcase (`examples/*.aln` and `examples/tutorial/*.aln`, keeping Git clones lean instead of checking in ~747 MB of generated copies; pass `--all` to render `src/`, `tools/`, and `lib/` locally on demand):
+[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/README.md)`{alien-h,py,js,ts,rust,go,erlang,cpp,swift,kotlin}/examples/` (all 10 syntaxes starting with `alien-h` by default, overridable via `$RENDER_LANGS` or `--langs`) synchronized with the curated showcase (`examples/*.aln` and `examples/tutorial/*.aln`, keeping Git clones lean instead of checking in ~747 MB of generated copies; pass `--all` to render `src/`, `tools/`, and `lib/` locally on demand):
 
 ```bash
-make render-src                                            # incremental rerender (RENDER_JOBS=4, all 9 languages)
-PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --force -j 8             # force all 9 languages
-PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --langs "py go erlang"    # render a subset (or set $RENDER_LANGS)
+make render-src                                            # incremental rerender (RENDER_JOBS=4, all 10 syntaxes)
+PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --force -j 8             # force all 10 syntaxes
+PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --langs "alien-h py go"   # render a subset (or set $RENDER_LANGS)
 NO_RENDER=1 make all                                       # skip docs/rendered/ during build
 ```
 
@@ -1032,11 +1035,11 @@ Change detection hashes both the source `.aln` file and `build/alien-render` int
 
 ### Git Human-Readable Diffs (`--setup-git-diff`)
 
-Configure Git so `git diff` renders `.aln` changes in Python, JS, TS, Rust, Go, or Erlang automatically:
+Configure Git so `git diff` renders `.aln` changes in Alien-H, Python, JS, TS, Rust, Go, or Erlang automatically:
 
 ```bash
-build/alien --setup-git-diff py --dry-run   # preview config + .gitattributes changes
-build/alien --setup-git-diff py             # apply atomically (also accepts js, ts, rust, go, erl)
+build/alien --setup-git-diff alien-h --dry-run   # preview config + .gitattributes changes
+build/alien --setup-git-diff alien-h             # apply atomically (also accepts py, js, ts, rust, go, erl)
 ```
 
 `--setup-git-diff` updates Git `diff.alien.textconv` and `.gitattributes` atomically in one command, recording the **canonical absolute path** of `alien-render`.
@@ -1130,7 +1133,7 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Purpose & Key Flags:** Zero-dependency native certifying formal verifier (0 Lean, 0 Python, 0 libc): `--file <path>`, `--equiv-orig <orig.aln>`, `--json`, `--stats`, `--self-test` (27 suites).
 - **`alien-render`:**
   - **Source:** [`tools/xa_render.aln`](../tools/xa_render.aln)
-  - **Purpose & Key Flags:** Code-review & compact Alien renderer (with `;;` docblock preservation): `--file <in.aln>` (or positional), `--lang py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|cpp\|c++\|cxx\|swift\|kotlin\|kt\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test` (all 9 human targets plus `compact`, including singleton symbol types, length-variable vectors, refinement types, multi-parameter traits, associated types, and structural records).
+  - **Purpose & Key Flags:** Code-review & compact Alien renderer (with `;;` docblock preservation): `--file <in.aln>` (or positional), `--lang alien-h\|alien_h\|al\|py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|cpp\|c++\|cxx\|swift\|kotlin\|kt\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test` (all 10 human syntaxes starting with `alien-h` plus `compact`, 11 targets total, including singleton symbol types, length-variable vectors, refinement types, multi-parameter traits, associated types, and structural records).
 - **`alien-fmt`:**
   - **Source:** [`tools/xa_fmt.aln`](../tools/xa_fmt.aln)
   - **Purpose & Key Flags:** Comment-preserving formatter, macro folder & discoverer: `-i`/`--in-place`, `--check`, `--no-letstar`, `--no-thread`, `--no-cond`, `--no-and`, `--fold-macros`, `--fold-discovered`, `--discover-macros`, `--discover-higher-order`, `--discover-prefix <pfx>`, `--discover-min-gain <n>`, `--discover-max <n>`, `--self-test` (299 cases), `--` before filenames that start with a dash.

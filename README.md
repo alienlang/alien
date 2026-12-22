@@ -11,7 +11,7 @@
 **Our mission is to unlock unparalleled performance and efficiency across the software ecosystem while improving verifiability and trust.**
 
 Alien is a pure, native, formally verifiable language across systems, databases, web, mobile, games, browser, ML, analytics, and operating systems.
-Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can render Alien's syntax in [`9 popular syntaxes`](docs/rendered/README.md) or edit Alien code using the more conventional [`Alien-H`](docs/language-guide.md#optional-surface-syntax-alien-h-al-and-aln) syntax. 
+Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can render Alien's syntax in [`10 syntaxes`](docs/rendered/README.md) (starting with Alien-H, Python, JavaScript, TypeScript, Rust, and Go) or edit Alien code directly in [`Alien-H`](docs/language-guide.md#optional-surface-syntax-alien-h-al-and-aln). 
 Alien's immutable defaults make it amenable for formal verification by pairing compiler-extracted [Lean 4](https://lean-lang.org/) contracts directly from pure Alien code with hand-written Lean 4 abstract protocol and state-machine models.
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
 
@@ -130,7 +130,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
 ## 1. Language
 
 Alien is a pure, zero-libc native language compiling S-expression ASTs through **AIR** to **[12 targets](docs/multi-target.md#1-supported-targets--default-static-invariant)** (10 hosted Linux/macOS/iOS/Android/Windows/`wasm32` + 2 freestanding bare-metal `x86-64-none`/`aarch64-none`).
-Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
+Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax rendering come built in.
 
 - **Fast Compilation & Native Speed:**
   - **Cold compile speed:**
@@ -324,7 +324,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 
 </details>
 
-**Start here:** **[Beginner Tutorial](docs/tutorial.md)** (7 runnable lessons with rendered views in 9 languages) | **[Language Intro](docs/language-intro.md)** (architecture, execution/checking continuum, and Quickstart).
+**Start here:** **[Beginner Tutorial](docs/tutorial.md)** (7 runnable lessons with rendered views in 10 syntaxes (starting with Alien-H)) | **[Language Intro](docs/language-intro.md)** (architecture, execution/checking continuum, and Quickstart).
 
 **Alien** (verified with `build/alien --verify-native --caps none`):
 
@@ -1452,7 +1452,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Why Alien Is Fast](docs/why-alien-is-fast.md):** Architecture survey covering the AIR/MIR compiler, ACR concurrency, stdlib, all 9 pillars, and honest ceilings.
 - **[API & Builtins Reference](docs/api-reference.md):** Builtins, collections, SIMD vectors, actors, and [`lib/`](lib/) index.
 - **[Agent Skills Playbook (`skills/alien/SKILL.md`)](skills/alien/SKILL.md):** Ready-to-load open-standard playbook for external AI coding agents covering `.aln` idioms, low-GC FBIP, Big-O discipline, formal verification, and benchmarking.
-- **[CLI & Tooling](docs/cli-and-tooling.md):** CLI flags, warm daemon, `.xao` linker, 9-language `alien-render`, `alien-fmt`, LSP, and flamegraph.
+- **[CLI & Tooling](docs/cli-and-tooling.md):** CLI flags, warm daemon, `.xao` linker, 10-syntax `alien-render` (Alien-H first), `alien-fmt`, LSP, and flamegraph.
 - **[Concurrency & ACR](docs/concurrency-guide.md):** Pure fork-join (`par-let`, `pmap`, `pfold`), actors, and `--acr` green actors ([ACR Reference](docs/acr.md)).
 - **[OpenTelemetry (`--otel` & `lib/otel/`)](docs/otel.md):** Zero-cost compile-time tracing (`!trace`), pure W3C context/baggage, OTLP/HTTP & OTLP/gRPC exporters, and 214 public Lean 4 proofs ([Design](docs/designs/web/alien-otel-design.md)).
 

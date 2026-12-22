@@ -207,7 +207,7 @@ Key rules for `f64` literals:
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
   - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2474) model bars float-like symbols identically to the runtime.
-  - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin and keeps them verbatim in `compact`.
+  - `alien-render` preserves float literals verbatim in `alien-h` and `compact`, and emits plain host float literals in Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
 
@@ -1189,7 +1189,7 @@ Supertraits, default methods, and parameterized impls build on that core:
   - `(trait ...)` and `(impl ...)` may appear inside `(module m ...)`. A module trait takes the canonical identity `m/Name` (and methods `m/method`), exported via `(export Name ...)` and imported with `(import m)` or `(import m :as alias)`.
   - Unexported traits remain private to `m`, and so do the mangled `__xat_impl_*` helpers of their impls. Impls written inside `m` or in an importing caller register under the same canonical `(m/Name Type)` key, preserving whole-program coherence across modules and `.xao` units.
 - **Toolchain & verification support**:
-  - Compiler, `alien-eval`, `alien-link` (`XIF1`/XAO coherence), `alien-fmt`, and `alien-render` across all 10 targets support `trait`, `impl`, and constrained generics (see [Internals: Toolchain Support](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)).
+  - Compiler, `alien-eval`, `alien-link` (`XIF1`/XAO coherence), `alien-fmt`, and `alien-render` across all 11 targets support `trait`, `impl`, and constrained generics (see [Internals: Toolchain Support](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)).
   - `alien-verify` and `alien-lean` verify monomorphized `trait`/`impl` instances (including module-scoped `m/Name` traits and pure structs/ADTs; see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
 
 ### Multi-Parameter Traits and `:where` Constraints
@@ -1342,7 +1342,7 @@ Each impl binds them positionally after its type targets: `(impl (Store Mem) ...
 
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 
-`alien-render` maps Alien's extended type system across all 10 targets (Python, JS, TypeScript, Rust, Go, Erlang, C++20, Swift, Kotlin, and `compact`).
+`alien-render` maps Alien's extended type system across all 11 targets (Alien-H, Python, JS, TypeScript, Rust, Go, Erlang, C++20, Swift, Kotlin, and `compact`).
 
 Covered constructs include closed unions, singleton symbol types and their exhaustive `case`, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors (literal and length-variable), refinement types and refined `struct`/`data` fields, the exact numeric types `int` and `num`, the `trait` extensions (`:super` supertraits, default methods, parameterized impls), multi-parameter `trait` / `:where` / associated types, and structural `record` / `!record` types:
 
@@ -1545,7 +1545,7 @@ Covered constructs include closed unions, singleton symbol types and their exhau
   - **Kotlin:** `Map<Any, Any?> /* record ... */`
   - **compact:** preserved verbatim
 
-Swift and Kotlin (the remaining two of the 10 targets) map multi-parameter traits and records to `protocol Convert { associatedtype A; associatedtype B; associatedtype Elem; ... }` / witness `enum Convert_i64_str: Convert` / `[AnyHashable: Any] /* record ... */` (Swift) and `interface Convert<A, B, Elem>` / `object ConvertI64Str : Convert<Long, String>` / `Map<Any, Any?> /* record ... */` (Kotlin).
+Swift and Kotlin (two of the 10 human syntaxes) map multi-parameter traits and records to `protocol Convert { associatedtype A; associatedtype B; associatedtype Elem; ... }` / witness `enum Convert_i64_str: Convert` / `[AnyHashable: Any] /* record ... */` (Swift) and `interface Convert<A, B, Elem>` / `object ConvertI64Str : Convert<Long, String>` / `Map<Any, Any?> /* record ... */` (Kotlin).
 
 **Range limits of the `int` views:**
 - **Python, JS, TS, Erlang:** Exact arbitrary-precision integers.
@@ -1579,7 +1579,7 @@ Python, JS and TypeScript spell a singleton union as a string literal union beca
 
 `alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them, including `:super` clauses, default trait methods, parameterized and N-ary `impl` headers, `(:type ...)` entries, `:where` constraints (wrapped one per line under the first when over budget), and `(record ...)` / `(!record ...)` types (wrapped one field per line with `&open [r]` last).
 
-For the 10-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, associated types, records, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
+For the 11-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, associated types, records, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
 
 ### Opt-In Strict Typing (`--strict-types`)
 
@@ -2126,7 +2126,7 @@ The qualifier is static and erased before lowering: it costs nothing at run time
 - **Pure `par-let` borrows**:
   - Top-level pure `par-let` branches may read outer `!T` owners and `&T` parameters in borrow positions (concurrent sibling reads, re-lending to `&T` helpers, dynamically nested `par-let` inside `&T` callees) while keeping `!T` owned for post-join FBIP updates (see [`examples/linear_vecn_par_demo.aln`](../examples/linear_vecn_par_demo.aln)).
   - Returning, consuming/updating/storing, assigning, or capturing an outer `!T`/`&T` in a nested `lambda`/`future`/`spawn`/`pmap-vec`/`pfold`/lexically nested `par-let` fails statically; identical semantics hold under `--acr` (see [ACR structured parallelism](acr.md#structured-parallelism-on-green-actors)).
-- **Tools**: `alien-eval`, `alien-verify`, and `alien-lean` treat `(&T)` as its base type `T` (exact for value semantics); `alien-render` projects `&T` into idiomatic read-only views per target (Python `Sequence[T]`/`Mapping[K, V]`, TypeScript `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, Rust `&[T]`/`&HashMap<K, V>`/`&T` with call-site `&arg` and bare re-lending, C++20 `const T&`, Go/Erlang `&borrow` comments, Swift/Kotlin base types), while `compact` and `alien-fmt` keep `&` spellings verbatim.
+- **Tools**: `alien-eval`, `alien-verify`, and `alien-lean` treat `(&T)` as its base type `T` (exact for value semantics); `alien-render` keeps `&` spellings verbatim in `alien-h` and `compact` (matching `alien-fmt`) and projects `&T` into idiomatic read-only views across the other 9 human targets (Python `Sequence[T]`/`Mapping[K, V]`, TypeScript `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, Rust `&[T]`/`&HashMap<K, V>`/`&T` with call-site `&arg` and bare re-lending, C++20 `const T&`, Go/Erlang `&borrow` comments, Swift/Kotlin base types).
 
 ### Scoped Pure Bump Arenas (`with-arena`)
 
