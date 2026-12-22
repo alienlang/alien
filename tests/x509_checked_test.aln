@@ -243,9 +243,244 @@
       (fx= (x509/x509-der-tlv-total-size 2147483647) 2147483653) (fx= (x509/x509-der-tlv-total-size 2147483648) -1)
       (fx= (x509/x509-encode-san-dns-size 0) -15) (fx= (x509/x509-encode-san-dns-size 2147483648) -1))))
 
+(def- other-san ((inner (list i64))) -> (list i64)
+  (der-tlv 48 (der-tlv 160 (append (der-tlv 6 (list 42)) (der-tlv 160 inner)))))
+
+(def- test-der-and-ext-hardening () -> bool
+  (let* ((alg-08 (der-tlv 48 (append (der-tlv 6 (list 42 134 72 134 247 13 1 1 11))
+                                     (list 8 2 0 255))))
+         (bc-nc-ca (ext-tlv (list 85 29 19) nil (der-tlv 48 (list 1 1 255))))
+         (bc-nc-pl (ext-tlv (list 85 29 19) nil
+                            (der-tlv 48 (append (list 1 1 255) (list 2 1 0)))))
+         (ku-kcs (ku-ext (list 2 4)))
+         (ku-crl (ku-ext (list 1 2)))
+         (deep-unk (der-tlv 48 (der-tlv 48 (der-tlv 48 (der-tlv 48
+                    (der-tlv 48 (der-tlv 48 (list 5 0)))))))))
+    (and
+      ;; Always-constructed universal tags 0x08/0x0B/0x1D forbidden as primitive (X.690)
+      (fx= (alg-cert alg-08) -5)
+      (fx= (sub-cert (name-of (list 11 1 0))) -5)
+      (fx= (run-san (other-san (list 29 3 97 98 99))) -15)
+      ;; Open-type X.690 UTCTime (0x17) & GeneralizedTime (0x18) DER validation
+      (fx= (run-san (other-san (list 23 0))) -15)
+      (fx= (run-san (other-san (list 23 3 0 0 0))) -15)
+      (fx= (run-san (other-san (der-tlv 23 (sbytes "250229000000Z")))) -15)
+      (fx= (run-san (other-san (der-tlv 23 (sbytes "240101000000+0200")))) -15)
+      (fx= (run-san (other-san (der-tlv 23 (sbytes "240229000000Z")))) 0)
+      (fx= (run-san (other-san (list 24 0))) -15)
+      (fx= (run-san (other-san (list 24 3 0 0 0))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20250229000000Z")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240101000000X")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240101000000+0200")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240101000000.Z")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240101000000.0Z")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240101000000.50Z")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240101000000,5Z")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240101000000.1a5Z")))) -15)
+      (fx= (run-san (other-san (der-tlv 24 (sbytes "20240229000000.125Z")))) 0)
+      (fx= (sub-cert (name-of (list 24 1 255))) -5)
+      ;; Embedded NUL rejected in legacy string tags 0x07/0x15/0x19/0x1B
+      (fx= (run-san (other-san (list 7 3 97 0 98))) -15)
+      (fx= (run-san (other-san (list 21 3 97 0 98))) -15)
+      (fx= (run-san (other-san (list 25 3 97 0 98))) -15)
+      (fx= (run-san (other-san (list 27 3 97 0 98))) -15)
+      (fx= (run-san (other-san (list 27 2 97 98))) 0)
+      ;; RFC 5280 s4.2.1.9: CA cert with keyCertSign MUST mark BasicConstraints critical
+      (fx= (run-val (v3-ext (append bc-nc-ca ku-kcs)) 1) -13)
+      (fx= (run-val (v3-ext (append ku-kcs bc-nc-ca)) 1) -13)
+      (fx= (run-val (v3-ext (append bc-nc-pl ku-kcs)) 1) -13)
+      (fx> (run-val (v3-ext (append bc-nc-ca ku-crl)) 1) 0)
+      ;; RFC 5280 s4.1: unknown non-critical extnValue must be a single canonical DER TLV
+      (fx= (run-val (v3-ext (ext-tlv (list 85 29 99) nil nil)) 1) -12)
+      (fx= (run-val (v3-ext (ext-tlv (list 85 29 99) nil (list 48 128 0 0))) 1) -3)
+      (fx= (run-val (v3-ext (ext-tlv (list 85 29 99) nil (list 48 127))) 1) -2)
+      (fx= (run-val (v3-ext (ext-tlv (list 85 29 99) nil (list 5 0 5 0))) 1) -12)
+      (fx= (run-val (v3-ext (ext-tlv (list 85 29 99) nil (list 44 2 12 0))) 1) -12)
+      (fx= (run-val (v3-ext (ext-tlv (list 85 29 99) nil (list 1 1 1))) 1) -12)
+      (fx> (run-val (v3-ext (ext-tlv (list 85 29 99) nil deep-unk)) 1) 0))))
+
+;; Pin open-type digit boundaries and extension flags across the whole scan.
+(def- test-open-types-and-ext-flags () -> bool
+  (let* ((dns (der-tlv 130 (sbytes "a.example")))
+         (eku (ext-tlv (list 85 29 37) nil
+                (der-tlv 48 (der-tlv 6 (list 43 6 1 5 5 7 3 1)))))
+         (ski (ext-tlv (list 85 29 14) nil (der-tlv 4 (list 1 2 3))))
+         (ku-kcs (ku-ext (list 2 4)))
+         (bc-nc-ca (ext-tlv (list 85 29 19) nil (der-tlv 48 (list 1 1 255))))
+         (ca-ok (v3-ext (cat-all (list (bc-ca nil) (san-ext dns) eku ski ku-kcs))))
+         (ca-bad (v3-ext (cat-all (list bc-nc-ca ku-kcs (san-ext dns) eku ski))))
+         (san-crit (ext-tlv (list 85 29 17) (list 1 1 255) (der-tlv 48 dns)))
+         (esub-ok (cert-names (v3-hdr) (list 2 1 1) (alg-sha256) (name-seq "CA")
+                    (std-val) (list 48 0) (exts-wrap (append (bc-leaf) san-crit))
+                    (alg-sha256) (std-sig)))
+         (esub-bad (cert-names (v3-hdr) (list 2 1 1) (alg-sha256) (name-seq "CA")
+                     (std-val) (list 48 0) (exts-wrap (bc-leaf))
+                     (alg-sha256) (std-sig))))
+    (and
+      ;; GeneralizedTime uses Gregorian dates and checks every fraction digit.
+      (fx= (run-san (other-san (gen-tlv "18000229000000Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "A2240101000000Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20100229000000Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20AB0101000000Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20240101000000.a5Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20240101000000.1aZ"))) -15)
+      (fx= (run-san (other-san (gen-tlv "19991231235959Z"))) 0)
+      ;; Reject NUL in IA5String and DEL in VisibleString, not NUL in binary data.
+      (fx= (run-san (other-san (list 22 3 97 0 98))) -15)
+      (fx= (run-san (other-san (list 26 3 97 127 98))) -15)
+      (fx> (sub-cert (name-of (list 4 3 97 0 98))) 0)
+      ;; SAN, EKU and SKI must preserve either value of the BC critical flag.
+      (fx= (run-val ca-ok 1) (u8-vec-len ca-ok))
+      (fx= (run-val ca-bad 1) -13)
+      ;; BC and SAN criticality are separate; empty subjects require critical SAN.
+      (fx= (run-val esub-ok 1) (u8-vec-len esub-ok))
+      (fx= (run-val esub-bad 1) -5))))
+
+;; Build a v3 certificate with an empty subject Name and the given extensions.
+(def- empty-sub-cert ((es (list i64))) -> u8-vec
+  (cert-names (v3-hdr) (list 2 1 1) (alg-sha256) (name-seq "CA")
+              (std-val) (list 48 0) (exts-wrap es) (alg-sha256) (std-sig)))
+
+;; Validate via -into and return metadata slot 15 (ext-cnt*65536 + ku-bits), or rc on error.
+(def- meta-slot15 ((b u8-vec)) -> i64
+  (let* (((m !i64-vec) (x509/x509-validate-into
+                         b 0 (u8-vec-len b) 1 4096 32 (x509/x509-meta-new)))
+         (rc (x509/x509-meta-rc m)))
+    (if (fx< rc 0) rc (i64-vec-ref m 15))))
+
+;; Build an n-byte non-minimal DER INTEGER body starting with two zero bytes.
+(def- mk-nonmin-int ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 2)
+    (cons 0 (cons 0 acc))
+    (mk-nonmin-int (fx- n 1) (cons 1 acc))))
+
+;; Build n distinct unknown non-critical extensions with OIDs 2.5.29.(60+i).
+(def- mk-unk-exts ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    acc
+    (mk-unk-exts (fx+ i 1) n
+                 (append acc (ext-tlv (list 85 29 (fx+ 60 i)) nil (list 5 0))))))
+
+;; Build an n-byte list filled with byte value v.
+(def- mk-pad ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (mk-pad (fx- n 1) v (cons v acc))))
+
+;; Pin GeneralizedTime field boundaries, unknown extnValue DER, and bc/san flag isolation.
+(def- test-gentime-and-ext-flag-pins () -> bool
+  (let* ((dns (der-tlv 130 (sbytes "a.example")))
+         (eku (ext-tlv (list 85 29 37) nil
+                (der-tlv 48 (der-tlv 6 (list 43 6 1 5 5 7 3 1)))))
+         (eku-crit (ext-tlv (list 85 29 37) (list 1 1 255)
+                     (der-tlv 48 (der-tlv 6 (list 43 6 1 5 5 7 3 1)))))
+         (ski (ext-tlv (list 85 29 14) nil (der-tlv 4 (list 1 2 3))))
+         (ku-kcs (ku-ext (list 2 4)))
+         (san-crit (ext-tlv (list 85 29 17) (list 1 1 255) (der-tlv 48 dns)))
+         (bc-nc-ca (ext-tlv (list 85 29 19) nil (der-tlv 48 (list 1 1 255))))
+         (bc-nc-leaf (ext-tlv (list 85 29 19) nil (list 48 0)))
+         (unk-int33 (v3-ext (ext-tlv (list 85 29 99) nil
+                              (der-tlv 2 (mk-nonmin-int 33 nil)))))
+         (unk-bool0 (v3-ext (ext-tlv (list 85 29 99) nil (list 1 1 0))))
+         (pad-ext32 (ext-tlv (list 85 29 88) nil (der-tlv 4 (mk-pad 32 65 nil))))
+         (unk-pad-bad (v3-ext (append pad-ext32
+                                      (ext-tlv (list 85 29 99) nil (list 1 1 1)))))
+         (kcs-sanc-ncbc (v3-ext (cat-all (list ku-kcs san-crit bc-nc-ca))))
+         (esub-sanc-ncbc (empty-sub-cert (cat-all (list eku san-crit bc-nc-leaf))))
+         (esub-sanc-tail (empty-sub-cert (cat-all (list san-crit eku ski))))
+         (esub-bcc-nosan (empty-sub-cert (cat-all (list (bc-ca nil) eku ku-kcs ski))))
+         (esub-bcc-ncsan (empty-sub-cert (cat-all (list (bc-ca nil) ku-kcs (san-ext dns)))))
+         (ncbc-eku (v3-ext (append bc-nc-leaf eku))))
+    (and
+      ;; GeneralizedTime hour/minute/second bounds, delimiters, and year/fraction edges.
+      (fx= (run-san (other-san (gen-tlv "20240101240000Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20240101006000Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20240101000060Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20240101000000z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20240101000000/5Z"))) -15)
+      (fx= (run-san (other-san (gen-tlv "20240101060000Z"))) 0)
+      (fx= (run-san (other-san (gen-tlv "00000101000000Z"))) 0)
+      (fx= (run-san (other-san (gen-tlv "00010101000000Z"))) 0)
+      (fx= (run-san (other-san (gen-tlv "20000101000000Z"))) 0)
+      (fx= (run-san (other-san (gen-tlv "19960229000000Z"))) 0)
+      (fx= (run-san (other-san (gen-tlv "20240101000000.5Z"))) 0)
+      ;; Legacy string tag 0x07 accepts non-NUL non-digit bytes (tag 24 digit check is exact).
+      (fx= (run-san (other-san (list 7 2 97 98))) 0)
+      ;; Unknown non-critical extnValue tag vs length/offset and primitive value offset.
+      (fx= (run-val unk-int33 1) -12)
+      (fx= (run-val unk-pad-bad 1) -12)
+      (fx= (run-val unk-bool0 1) (u8-vec-len unk-bool0))
+      ;; Critical SAN/BC/EKU flags stay isolated and preserved across all extension steps.
+      (fx= (run-val kcs-sanc-ncbc 1) -13)
+      (fx= (run-val esub-sanc-ncbc 1) (u8-vec-len esub-sanc-ncbc))
+      (fx= (run-val esub-sanc-tail 1) (u8-vec-len esub-sanc-tail))
+      (fx= (run-val (empty-sub-cert eku-crit) 1) -5)
+      (fx= (run-val esub-bcc-nosan 1) -5)
+      (fx= (run-val esub-bcc-ncsan 1) -5)
+      ;; Non-critical BC flag arithmetic must not perturb -into slot 15.
+      (fx= (meta-slot15 ncbc-eku) 131072))))
+
+;; Pin full-certificate extension error paths, -into slot 15 arithmetic, and max-exts bounds.
+(def- test-ext-errors-meta-and-budgets () -> bool
+  (let* ((dns (der-tlv 130 (sbytes "a.example")))
+         (san-crit (ext-tlv (list 85 29 17) (list 1 1 255) (der-tlv 48 dns)))
+         (bad-ku (v3-ext (append (bc-ca nil) (ku-ext (list 8 0)))))
+         (empty-eku (v3-ext (append (bc-ca nil) (ext-tlv (list 85 29 37) nil (list 48 0)))))
+         (bad-crit5 (v3-ext (der-tlv 48 (append (der-tlv 6 (list 85 29 19))
+                                                (list 1 5 255 4 2 48 0)))))
+         (dup4 (v3-ext (append (mk-unk-exts 0 3 nil)
+                               (ext-tlv (list 85 29 62) nil (list 5 0)))))
+         (ds-leaf (v3-ext (append (ku-ext (list 7 128)) (bc-leaf))))
+         (ca-sanc (v3-ext (append (bc-ca nil) san-crit)))
+         (exts-18 (v3-ext (mk-unk-exts 0 18 nil)))
+         (exts-2 (v3-ext (mk-unk-exts 0 2 nil))))
+    (and
+      (fx= (run-val bad-ku 1) -13)
+      (fx= (run-val empty-eku 1) -12)
+      (fx= (run-val bad-crit5 1) -12)
+      (fx= (x509/x509-validate dup4 0 (u8-vec-len dup4) 1 4096 4) -11)
+      (fx= (meta-slot15 ds-leaf) 163840)
+      (fx= (meta-slot15 ca-sanc) 131072)
+      (fx= (run-val exts-18 1) (u8-vec-len exts-18))
+      (fx= (x509/x509-validate exts-2 0 (u8-vec-len exts-2) 1 4096 2)
+           (u8-vec-len exts-2)))))
+
+;; Exercise valid open types at different offsets and extension limits after the first step.
+(def- test-open-type-spans-and-ext-limits () -> bool
+  (let* ((time-tlv (gen-tlv "20240101000000Z"))
+         (ext-time (v3-ext (ext-tlv (list 85 29 99) nil time-tlv)))
+         (long-text (mk-pad 40 65 nil))
+         (dup-fifth (v3-ext (append (mk-unk-exts 0 4 nil)
+                                   (ext-tlv (list 85 29 63) nil (list 5 0)))))
+         (two-exts (v3-ext (mk-unk-exts 0 2 nil))))
+    (and
+      (fx> (sub-cert (name-of time-tlv)) 0)
+      (fx= (run-val ext-time 1) (u8-vec-len ext-time))
+      ;; A century year is a leap year only when divisible by 400.
+      (fx= (run-san (other-san (gen-tlv "20000229000000Z"))) 0)
+      (fx= (run-san (other-san (der-tlv 22 long-text))) 0)
+      (fx= (run-san (other-san (der-tlv 7 long-text))) 0)
+      ;; The fifth extension duplicates the fourth, beyond a three-entry scan.
+      (fx= (run-val dup-fifth 1) -11)
+      (fx= (x509/x509-validate two-exts 0 (u8-vec-len two-exts) 1 4096 1) -8))))
+
+;; Scan the entire fraction even when it has more digits than the year fields.
+(def- test-gentime-fraction-span () -> bool
+  (fx= (run-san (other-san (gen-tlv "20000229000000.12345678901234561Z"))) 0))
+
 (def main () -> str
   (cond
     ((not (test-valid-and-framing)) (error "x509_checked_test: valid/framing failed"))
     ((not (test-anti-cve-rules)) (error "x509_checked_test: anti-cve failed"))
+    ((not (test-der-and-ext-hardening))
+     (error "x509_checked_test: der/ext hardening failed"))
+    ((not (test-open-types-and-ext-flags))
+     (error "x509_checked_test: open types/extension flags failed"))
+    ((not (test-gentime-and-ext-flag-pins))
+     (error "x509_checked_test: gentime/ext flag pins failed"))
+    ((not (test-ext-errors-meta-and-budgets))
+     (error "x509_checked_test: ext errors/meta/budgets failed"))
+    ((not (test-open-type-spans-and-ext-limits))
+     (error "x509_checked_test: open-type spans/extension limits failed"))
+    ((not (test-gentime-fraction-span))
+     (error "x509_checked_test: GeneralizedTime fraction span failed"))
     ((not (test-into-and-encoders)) (error "x509_checked_test: into/encoders failed"))
     (t "X509_CHECKED_OK ALL_TESTS_PASSED")))
