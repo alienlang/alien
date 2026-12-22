@@ -1,8 +1,8 @@
 ;;; Scale regressions for the fitted saddle-point system, shape slopes and far-field kernels.
 (import result :as r)
-(import interp_spline :as s)
-(import interp_nd :as g)
-(import interp_rbf :as b)
+(import num.interp_spline :as s)
+(import num.interp_nd :as g)
+(import num.interp_rbf :as b)
 
 ;; Records both the result of a check and the exact binary64 value being checked.
 (struct Probe (pass bool) (value f64))

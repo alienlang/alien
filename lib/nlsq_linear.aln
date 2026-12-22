@@ -4,7 +4,7 @@
           normal-max-elems cholesky-step cholesky-step-ws! chol-factor-ws!
           predicted-decrease predicted-decrease-b predicted-decrease-gram-b cost-half-norm2 norm-inf)
   (import result :as res)
-  (import linalg_core :as lc)
+  (import num.linalg_core :as lc)
 
   ;; Exposes the existing checked Cholesky kernel's capacity to the solver preflight.
   (def normal-max-elems () -> i64 (lc/mat-max-elems))

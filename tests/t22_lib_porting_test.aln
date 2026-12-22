@@ -1,10 +1,10 @@
-;;; Wave-T22 library porting: drives the ported rope, rational, autodiff_rev, timeseries_core, audio, stats_sample
+;;; Wave-T22 library porting: drives the ported rope, num.rational, num.autodiff_rev, timeseries_core, audio, stats_sample
 ;;; and robo_spatial entry points through the newtype, par-let and vec-* builtin paths.
 (import result :as res)
 (import rope :as rp)
-(import rational :as q)
-(import autodiff :as ad)
-(import autodiff_rev :as rev)
+(import num.rational :as q)
+(import num.autodiff :as ad)
+(import num.autodiff_rev :as rev)
 (import series.timeseries_core :as tc)
 (import audio_pcm :as pcm)
 (import audio :as au)

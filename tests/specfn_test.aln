@@ -3,9 +3,9 @@
 ;;; 80-digit mpmath pins cover PV, negative Jacobi parameters, near-branch W, and
 ;;; known SciPy roundoff outliers. The numerical assertions do not quantize results.
 (import result :as r)
-(import specfn_bessel :as b)
-(import specfn_elliptic :as e)
-(import specfn_other :as o)
+(import num.specfn_bessel :as b)
+(import num.specfn_elliptic :as e)
+(import num.specfn_other :as o)
 (import stats.num :as n)
 (import ml.math_pure :as m)
 (import crypto :as hash)

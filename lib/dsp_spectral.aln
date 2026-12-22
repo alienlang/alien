@@ -1,4 +1,4 @@
-;;; lib/dsp_spectral.aln -- Pure spectral DSP over fft: partitioned FFT overlap-add convolution, STFT power,
+;;; lib/dsp_spectral.aln -- Pure spectral DSP over num.fft: partitioned FFT overlap-add convolution, STFT power,
 ;;; Slaney/HTK mel filterbanks, log-mel spectrograms, DCT-II MFCCs and YIN pitch estimation
 ;;; Usage:
 ;;;   (import dsp_spectral :as dsx)
@@ -8,7 +8,7 @@
 ;;;   (dsx/dsp-yin-pitch x 48000.0 60.0 2000.0 0.1)              ; -> (res/Result f64 str), Hz (0.0 when unvoiced)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
-;;; 100% pure (`--caps none --strict-types`). fft is used read-only through its public plan API. Spectrograms
+;;; 100% pure (`--caps none --strict-types`). num.fft is used read-only through its public plan API. Spectrograms
 ;;; follow librosa's conventions (centered frames with zero padding, periodic Hann window, power 2, Slaney or HTK
 ;;; mel scale with optional Slaney area normalization, power_to_db with amin/top_db, orthonormal DCT-II) and are
 ;;; returned row-major as frames x features, ready for ml. Every entry point validates its inputs and the
@@ -22,7 +22,7 @@
 
   (import result :as res)
   (import ml.math_pure :as mp)
-  (import fft :as fft)
+  (import num.fft :as fft)
   (import dsp_core :as dc)
   (import common_util :as _cu)
 
@@ -610,7 +610,7 @@
           (if (fx<= nr 4) (cons br1 bi1)
             (col-fft-once br1 bi1 are aim (f64-vec-make 3096 0.0) wr wi nr nc 4 (fxshr nr 4) (fxshr nr 4) 0 0 0))))))
 
-  ;; Computes scaled real-FFT spectrum (H / h) of kernel h0 using our 4-step AVX2 plan (zero fft_core overhead).
+  ;; Computes scaled real-FFT spectrum (H / h) of kernel h0 using our 4-step AVX2 plan (zero num.fft_core overhead).
   (def- ola4s-kernel-spec ((h0 f64-vec) (fp Fft4sPlan) (tc f64-vec) (ts f64-vec)) -> (pair f64-vec f64-vec)
     (let* ((h (fft4splan-h fp)) (nr (fft4splan-nr fp)) (nc (fft4splan-nc fp))
            (twf (fft4splan-tw-f fp)) (ioff (fft4splan-im-off fp))

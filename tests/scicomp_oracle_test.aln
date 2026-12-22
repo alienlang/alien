@@ -1,4 +1,4 @@
-;;; tests/scicomp_oracle_test.aln -- Live SciPy differential oracle and cross-build digest for sparse/ode/interp
+;;; tests/scicomp_oracle_test.aln -- Live SciPy differential oracle and cross-build digest for num.sparse/num.ode/num.interp
 ;;; Usage: [ALIEN_PYTHON_BIN=...] build/alien -O2 --lib-dir lib --file tests/scicomp_oracle_test.aln --run main
 ;;;        build/alien -O2 --lib-dir lib --file tests/scicomp_oracle_test.aln --run digest
 ;;;
@@ -12,9 +12,9 @@
 ;;; results across -O1, -O2, -O2 GC64K and AArch64 -O2.
 
 (import result :as r)
-(import sparse :as sp)
-(import ode :as ode)
-(import interp :as ip)
+(import num.sparse :as sp)
+(import num.ode :as ode)
+(import num.interp :as ip)
 (import ml.math_pure :as m)
 (import ml.bin_codec :as bc)
 (import sh :as sh)

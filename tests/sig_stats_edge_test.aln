@@ -3,7 +3,7 @@
 (import sig_ar :as ar)
 (import sig_spectral :as sp)
 (import stats.ica :as ic)
-(import fft :as fft)
+(import num.fft :as fft)
 (import stats.num :as num)
 
 ;; Unwraps only the small, valid limit policy used to force pre-allocation rejection.

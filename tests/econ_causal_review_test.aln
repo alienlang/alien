@@ -6,7 +6,7 @@
 (import series.econ_scm :as scm)
 (import series.econ_iv :as iv)
 (import series.econ_panel :as pn)
-(import linalg_core :as m)
+(import num.linalg_core :as m)
 
 ;; Reject any accidental successful fit when the underlying statistic is undefined.
 (def- (rejected a) ((x (r/Result a str))) -> bool

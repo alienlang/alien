@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/linalg_fft/run_bench.aln -- Interleaved 6-language benchmark runner for fft and linalg
+;;; bench/linalg_fft/run_bench.aln -- Interleaved 6-language benchmark runner for num.fft and num.linalg
 ;;; Usage: [ALIEN_BIN=...] [ALIEN_PYTHON_BIN=...] [ALIEN_BEFORE_BIN=...] ./bench/linalg_fft/run_bench.aln [--rounds N] [--out-json PATH]
 ;;;
 ;;; Compares Alien -O2 against C -O3, Rust -O, Go, Node.js, and NumPy across 1D FFT (64K, 1M), RFFT (1M),

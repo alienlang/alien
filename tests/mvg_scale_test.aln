@@ -3,7 +3,7 @@
 (import result :as r)
 (import mvg_epipolar :as ep)
 (import mvg_pnp :as pn)
-(import linalg_core :as lc)
+(import num.linalg_core :as lc)
 
 ;; An unexpected error stops the test rather than providing a plausible fallback estimate.
 (def- (ok a) ((x (r/Result a str))) -> a (match x ((r/Ok v) v) ((r/Err e) (error e))))

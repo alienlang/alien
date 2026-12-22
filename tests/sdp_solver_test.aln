@@ -4,7 +4,7 @@
 ;;; primal/dual infeasibility certificates, and SOS polynomial Gram certificates.
 
 (import result :as r)
-(import linalg_core :as lc)
+(import num.linalg_core :as lc)
 (import sdp_core :as sc)
 (import sdp_ipm :as ipm)
 (import sdp_admm :as admm)

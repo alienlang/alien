@@ -1,8 +1,8 @@
 ;;; Deterministic 51,200-trial hostile-shape, wide-int, forged-struct, and finite-output validation corpus.
 (import result :as r)
-(import bvp_abd :as abd)
-(import bvp_lobatto :as lob)
-(import bvp_solve :as bvp)
+(import num.bvp_abd :as abd)
+(import num.bvp_lobatto :as lob)
+(import num.bvp_solve :as bvp)
 (import ml.math_pure :as m)
 
 ;; Alternates wide 64-bit signed integers (2^60, 2^62, -2^63) and BigInt without fixnum coercion.
@@ -68,40 +68,40 @@
 ;; Forges malformed BvpLimits records via parse-lisp to test runtime struct certification.
 (def- (forged-limits a) ((kind i64)) -> (list a)
   (case kind
-    ((0) (parse-lisp "#(__struct_bvp_abd/bvplimits 16 16)"))
-    ((1) (parse-lisp "#(__struct_bvp_abd/bvplimits 33554433 100 100)"))
-    ((2) (parse-lisp "#(__struct_bvp_abd/bvplimits 1152921504606846976 100 100)"))
-    ((3) (parse-lisp "#(__struct_bvp_abd/bvplimits bad 100 100)"))
-    (t (parse-lisp "#(__struct_bvp_abd/bvplimits 100 1 -9223372036854775808)"))))
+    ((0) (parse-lisp "#(__struct_num.bvp_abd/bvplimits 16 16)"))
+    ((1) (parse-lisp "#(__struct_num.bvp_abd/bvplimits 33554433 100 100)"))
+    ((2) (parse-lisp "#(__struct_num.bvp_abd/bvplimits 1152921504606846976 100 100)"))
+    ((3) (parse-lisp "#(__struct_num.bvp_abd/bvplimits bad 100 100)"))
+    (t (parse-lisp "#(__struct_num.bvp_abd/bvplimits 100 1 -9223372036854775808)"))))
 
 ;; Forges malformed BvpOpts records via parse-lisp.
 (def- (forged-opts a) ((kind i64)) -> (list a)
   (case kind
-    ((0) (parse-lisp "#(__struct_bvp_solve/bvpopts 1e-6)"))
-    ((1) (parse-lisp "#(__struct_bvp_solve/bvpopts -1.0 1e-6 100 10 10)"))
-    ((2) (parse-lisp "#(__struct_bvp_solve/bvpopts 1e-6 1e-6 1152921504606846976 10 10)"))
-    (t (parse-lisp "#(__struct_bvp_solve/bvpopts nope 1e-6 100 10 10)"))))
+    ((0) (parse-lisp "#(__struct_num.bvp_solve/bvpopts 1e-6)"))
+    ((1) (parse-lisp "#(__struct_num.bvp_solve/bvpopts -1.0 1e-6 100 10 10)"))
+    ((2) (parse-lisp "#(__struct_num.bvp_solve/bvpopts 1e-6 1e-6 1152921504606846976 10 10)"))
+    (t (parse-lisp "#(__struct_num.bvp_solve/bvpopts nope 1e-6 100 10 10)"))))
 
 ;; Forges malformed AbdFactor records (including max-fixnum m=2^60-1, wrong arity, and bad scale vectors).
 (def- (forged-factor a) ((kind i64)) -> (list a)
   (case kind
-    ((0) (parse-lisp "#(__struct_bvp_abd/abdfactor 1 1 0 #() #() #(1.0 0.0 0.0 1.0) #(0 1) #(1.0 1.0) #(1.0 1.0))"))
-    ((1) (parse-lisp "#(__struct_bvp_abd/abdfactor 1152921504606846975 1 0 #() #() #() #() #() #())"))
-    ((2) (parse-lisp "#(__struct_bvp_abd/abdfactor 1152921504606846976 1 0 #() #() #() #() #() #())"))
-    (t (parse-lisp "#(__struct_bvp_abd/abdfactor 1 1)"))))
+    ((0) (parse-lisp "#(__struct_num.bvp_abd/abdfactor 1 1 0 #() #() #(1.0 0.0 0.0 1.0) #(0 1) #(1.0 1.0) #(1.0 1.0))"))
+    ((1) (parse-lisp "#(__struct_num.bvp_abd/abdfactor 1152921504606846975 1 0 #() #() #() #() #() #())"))
+    ((2) (parse-lisp "#(__struct_num.bvp_abd/abdfactor 1152921504606846976 1 0 #() #() #() #() #() #())"))
+    (t (parse-lisp "#(__struct_num.bvp_abd/abdfactor 1 1)"))))
 
 ;; Forges malformed BvpSolution records via parse-lisp.
 (def- (forged-solution a) ((kind i64)) -> (list a)
   (case kind
-    ((0) (parse-lisp "#(__struct_bvp_solve/bvpsolution #(0.0 1.0) #(1.0 2.0) #(1.0 2.0) #() #(0.0) 0.0 t 1 1)"))
-    ((1) (parse-lisp "#(__struct_bvp_solve/bvpsolution 1 2 3)"))
-    (t (parse-lisp "#(__struct_bvp_solve/bvpsolution bad bad bad bad bad bad t 1152921504606846976 1)"))))
+    ((0) (parse-lisp "#(__struct_num.bvp_solve/bvpsolution #(0.0 1.0) #(1.0 2.0) #(1.0 2.0) #() #(0.0) 0.0 t 1 1)"))
+    ((1) (parse-lisp "#(__struct_num.bvp_solve/bvpsolution 1 2 3)"))
+    (t (parse-lisp "#(__struct_num.bvp_solve/bvpsolution bad bad bad bad bad bad t 1152921504606846976 1)"))))
 
 ;; Forges malformed CollocEval records via parse-lisp.
 (def- (forged-eval a) ((kind i64)) -> (list a)
   (case kind
-    ((0) (parse-lisp "#(__struct_bvp_lobatto/colloceval #() #() #() #() 1152921504606846975 1 0)"))
-    (t (parse-lisp "#(__struct_bvp_lobatto/colloceval 1 2)"))))
+    ((0) (parse-lisp "#(__struct_num.bvp_lobatto/colloceval #() #() #() #() 1152921504606846975 1 0)"))
+    (t (parse-lisp "#(__struct_num.bvp_lobatto/colloceval 1 2)"))))
 
 ;; Verifies an Ok BvpSolution contains zero NaNs/Infs across every field.
 (def- ok-sol-finite? ((res (r/Result bvp/BvpSolution str)) (want-conv bool)) -> bool
@@ -126,13 +126,13 @@
          (ok-sc (f64-vec-from-list (list 1.0 1.0)))
          (ok-piv (i64-vec-from-list (list 0 1)))
          (raw (case (fxmod idx 4)
-                ((0) (vec '__struct_bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                ((0) (vec '__struct_num.bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
                        (f64-vec-from-list (list 1.0 0.0 0.0 1.0)) (wide-i64-vec idx) ok-sc ok-sc))
-                ((1) (vec '__struct_bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                ((1) (vec '__struct_num.bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
                        (f64-vec-from-list (list 1.0 0.0 0.0 1.0)) ok-piv zero-sc ok-sc))
-                ((2) (vec '__struct_bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                ((2) (vec '__struct_num.bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
                        (f64-vec-from-list (list 1.0 0.0 0.0 1.0)) ok-piv ok-sc neg-sc))
-                (t (vec '__struct_bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                (t (vec '__struct_num.bvp_abd/abdfactor 1 1 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
                      (f64-vec-from-list (list 1.0 0.0 0.0 1.0)) ok-piv nan-sc ok-sc)))))
     (abd/bvp-narrow raw)))
 
@@ -323,15 +323,15 @@
          (xm (f64-vec-from-list (list 0.0 0.1 0.25 0.3 0.5 0.6 0.7 0.85 1.0)))
          (y0 (f64-vec-make 18 0.1)) (p0 (f64-vec-make 0 0.0)) (r1 (f64-vec-make 8 1.0)) (r0 (f64-vec-make 8 0.0))
          ((fg-short lob/CollocEval)
-          (abd/bvp-narrow (vec '__struct_bvp_lobatto/colloceval (f64-vec-make 1 0.0) (f64-vec-make 1 0.0)
+          (abd/bvp-narrow (vec '__struct_num.bvp_lobatto/colloceval (f64-vec-make 1 0.0) (f64-vec-make 1 0.0)
                             (f64-vec-make 1 0.0) (f64-vec-make 1 0.0) 8 2 0)))
          ((fg-str lob/CollocEval)
-          (abd/bvp-narrow (vec '__struct_bvp_lobatto/colloceval "s" "s" "s" "s" 8 2 0)))
+          (abd/bvp-narrow (vec '__struct_num.bvp_lobatto/colloceval "s" "s" "s" "s" 8 2 0)))
          ((fg-nan lob/CollocEval)
-          (abd/bvp-narrow (vec '__struct_bvp_lobatto/colloceval (f64-vec-make 18 0.0) (f64-vec-make 18 (f64/ 0.0 0.0))
+          (abd/bvp-narrow (vec '__struct_num.bvp_lobatto/colloceval (f64-vec-make 18 0.0) (f64-vec-make 18 (f64/ 0.0 0.0))
                             (f64-vec-make 16 0.0) (f64-vec-make 16 0.0) 8 2 0)))
          ((fg-wide lob/CollocEval)
-          (abd/bvp-narrow (vec '__struct_bvp_lobatto/colloceval (f64-vec-make 18 0.0) (f64-vec-make 18 0.0)
+          (abd/bvp-narrow (vec '__struct_num.bvp_lobatto/colloceval (f64-vec-make 18 0.0) (f64-vec-make 18 0.0)
                             (f64-vec-make 16 0.0) (f64-vec-make 16 0.0) (wide-int 0) 2 0)))
          (forge-ok
            (match (lob/bvp-mesh-session xm 2 0 lim)

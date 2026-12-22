@@ -1,0 +1,1978 @@
+;;; Reusable flat vector/array reverse-mode Wengert tape (zero per-pass allocation, SIMD-friendly SoA pools).
+;;; Records arbitrary DAGs of vector and scalar nodes into three opaque nominal affine handle types:
+;;;   VtapeMeta (!i64-vec, len = 12 + 8*max_nodes): header [magic, max_nodes, val_cap, n_nodes, val_used, err, meta_gen, g0..g4]
+;;;     followed by 8-word descriptors [op, a, b, voff, vlen, aux_off, last_exec, 0] per node (256-bit SipHash/ARX+Mul graph digest).
+;;;   VtapeVal  (!f64-vec, len = 16 + val_cap): 128B-aligned header [magic, val_cap, exec_hi, val_gen, val_err, max_abs_bound, vs0..vs4, gp0..gp4]
+;;;     followed by contiguous 8-aligned primal and saved partial/param slices starting at offset 16.
+;;;   VtapeAdj  (!f64-vec, len = adj_cap + 4*max_nodes + max_pages + 2*ht_cap + 21): 8-aligned dense/paged adjoint pool,
+;;;     scalar adjoints, 4-state tags (-1 zero, -2 uniform scalar, off [000] full-width dense, off|4 CoW borrow, head_p*8|2
+;;;     8-lane paged sparse), live active-range (act_lo, act_len), per-page intrusive list metadata, epoch-stamped open-addressed
+;;;     page hash table (keyed by g0, O(1) epoch reset), and 21-slot trailer
+;;;     [magic, adj_cap, max_nodes, adj_used, val_gen, out_id, adj_err, exec_hi, g0..g4, vs0..vs4, max_pages, ht_cap, ht_epoch].
+(module num.autodiff_vec
+  (export VtapeMeta VtapeVal VtapeAdj
+          ad-vtape-new-meta ad-vtape-new-val ad-vtape-new-adj
+          ad-vtape-reset ad-vtape-val-reset ad-vtape-count
+          ad-vtape-rec-input ad-vtape-rec-const ad-vtape-rec-slice
+          ad-vtape-rec-add ad-vtape-rec-sub ad-vtape-rec-mul ad-vtape-rec-div
+          ad-vtape-rec-sq ad-vtape-rec-neg ad-vtape-rec-scale ad-vtape-rec-rsub-const
+          ad-vtape-rec-add-const ad-vtape-rec-pow-const
+          ad-vtape-rec-sin ad-vtape-rec-cos ad-vtape-rec-exp ad-vtape-rec-log ad-vtape-rec-sqrt
+          ad-vtape-rec-sum ad-vtape-rec-dot
+          ad-vtape-val-input ad-vtape-val-const ad-vtape-val-const-vec
+          ad-vtape-val-add ad-vtape-val-sub ad-vtape-val-mul ad-vtape-val-div
+          ad-vtape-val-sq ad-vtape-val-neg ad-vtape-val-scale ad-vtape-val-rsub-const
+          ad-vtape-val-add-const ad-vtape-val-pow-const
+          ad-vtape-val-sin ad-vtape-val-cos ad-vtape-val-exp ad-vtape-val-log ad-vtape-val-sqrt
+          ad-vtape-val-sum ad-vtape-val-dot
+          ad-vtape-sweep ad-vtape-sweep-vjp
+          ad-vtape-ok? ad-vtape-sweep-ok? ad-vtape-val-ok?
+          ad-vtape-val-at ad-vtape-adj-at ad-vtape-adj-off ad-vtape-adj-vec ad-vtape-adj-copy)
+  (import num.autodiff_rules :as r)
+  (import ml.math_pure :as math)
+
+  ;; Opaque nominal affine handle for recorded vector-tape DAG metadata.
+  (newtype VtapeMeta !i64-vec)
+
+  ;; Opaque nominal affine handle for reusable 8-aligned forward primal pool.
+  (newtype VtapeVal !f64-vec)
+
+  ;; Opaque nominal affine handle for reusable 3-state CoW reverse adjoint pool.
+  (newtype VtapeAdj !f64-vec)
+
+  ;; Body-only inline finiteness predicate for bound f64 locals.
+  (defmacro vt-fin? (x)
+    `(f64= (f64- ,x ,x) 0.0))
+
+  ;; Computes the starting word index in meta for 8-word node descriptor id.
+  (defmacro vt-nb (id)
+    `(fx+ 12 (fxshl ,id 3)))
+
+  ;; True when x is finite and strictly inside (-pi/4, +pi/4) (bit-exact via x^2 < (pi/4)^2; NaN/Inf fail closed).
+  (defmacro vt-trig-lane-ok? (x)
+    `(f64< (f64* ,x ,x) 0.6168502750680849))
+
+  ;; Rounds element count n in [1..8388607] up to an 8-lane stride; returns 16777216 (> max cap) on invalid n to prevent wrap.
+  (defmacro vt-pad8 (n)
+    `(let ((n# ,n)) (if (and (fx> n# 0) (fx<= n# 8388607)) (fxand (fx+ n# 7) -8) 16777216)))
+
+  ;; Computes the 4-state tag index in adj for node id.
+  (defmacro vt-st-idx (ac mn id) `(fx+ (fx+ ,ac ,mn) ,id))
+
+  ;; Computes the live active-range start index (act_lo) in adj for node id.
+  (defmacro vt-lo-idx (ac mn id) `(fx+ (fx+ ,ac (fxshl ,mn 1)) ,id))
+
+  ;; Computes the live active-range length index (act_len) in adj for node id.
+  (defmacro vt-ln-idx (ac mn id) `(fx+ (fx+ ,ac (fx+ (fxshl ,mn 1) ,mn)) ,id))
+
+  ;; Computes the keyed Fibonacci hash bucket for 37-bit (id, blk) page key using tape digest salt g0.
+  (defmacro vt-ht-hash (key salt mask)
+    `(let* ((h# (u64* (u64-xor (u64 ,key) ,salt) 11400714819323198485))
+            (r# (u64-and (u64-xor h# (u64-shr h# 32)) (u64 ,mask))))
+       (if (fixnump r#) r# 0)))
+
+  ;; Initializes the 5 exact integer digest slots val[6..10] (52+52+52+52+48 = 256 bits) to the SipHash IV.
+  (defmacro vt-sig-iv! (v)
+    `(let (((v0# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ,v 6 4342407096395125.0) 7 1714028149135158.0)
+                             8 4052191608598386.0)))
+       (f64-vec-set (f64-vec-set v0# 9 1784742648641110.0) 10 127978824694132.0)))
+
+  ;; True when f64 x is an exact non-negative integer in [0 .. lim] with lim < 2^52 (zero-call IEEE-754 2^52 rounding check).
+  (defmacro vt-sig-word-ok? (x lim)
+    `(let ((x# ,x))
+       (and (not (f64< x# 0.0)) (not (f64> x# ,lim))
+            (f64= (f64- (f64+ x# 4503599627370496.0) 4503599627370496.0) x#))))
+
+  ;; One full 4-word SipHash ARX round on u64 state (v0..v3) binding outputs into body.
+  (defmacro vt-sipround (v0 v1 v2 v3 o0 o1 o2 o3 body)
+    `(let* ((a0# (u64+ ,v0 ,v1)) (a1# (u64-xor (u64-rotl ,v1 13) a0#)) (b0# (u64-rotl a0# 32))
+            (a2# (u64+ ,v2 ,v3)) (a3# (u64-xor (u64-rotl ,v3 16) a2#))
+            (c0# (u64+ b0# a3#)) (,o3 (u64-xor (u64-rotl a3# 21) c0#))
+            (c2# (u64+ a2# a1#)) (,o1 (u64-xor (u64-rotl a1# 17) c2#))
+            (,o0 c0#) (,o2 (u64-rotl c2# 32)))
+       ,body))
+
+  ;; Two full SipRounds with odd 64-bit SplitMix64 multiplier mixing between rounds.
+  (defmacro vt-sip2mul (v0 v1 v2 v3 o0 o1 o2 o3 body)
+    `(vt-sipround ,v0 ,v1 ,v2 ,v3 m0# m1# m2# m3#
+       (let ((p0# (u64* m0# 13787848793156543929))
+             (p2# (u64* m2# 10723151780598845931)))
+         (vt-sipround p0# m1# p2# m3# ,o0 ,o1 ,o2 ,o3 ,body))))
+
+  ;; Unpacks val[6..10] (52+52+52+52+48 = 256 bits) losslessly into 4 u64 words (h0..h3) inside body (0 GC).
+  (defmacro vt-load-sig5 (val h0 h1 h2 h3 body)
+    `(let* ((s0# (f64->int (f64-vec-ref ,val 6)))
+            (s1# (f64->int (f64-vec-ref ,val 7)))
+            (s2# (f64->int (f64-vec-ref ,val 8)))
+            (s3# (f64->int (f64-vec-ref ,val 9)))
+            (s4# (f64->int (f64-vec-ref ,val 10)))
+            (,h0 (u64-or (u64 s0#) (u64-shl (u64 (fxand s1# 4095)) 52)))
+            (,h1 (u64-or (u64 (fxshr s1# 12)) (u64-shl (u64 (fxand s2# 16777215)) 40)))
+            (,h2 (u64-or (u64 (fxshr s2# 24)) (u64-shl (u64 (fxand s3# 68719476735)) 28)))
+            (,h3 (u64-or (u64 (fxshr s3# 36)) (u64-shl (u64 s4#) 16))))
+       ,body))
+
+  ;; Splits 256-bit state (h0..h3) losslessly into 5 exact integer slots (52+52+52+52+48 bits) in val[6..10] (0 GC).
+  (defmacro vt-store-sig5! (val h0 h1 h2 h3)
+    `(let* ((k0# (u64-and ,h0 4503599627370495))
+            (k1# (u64-and (u64-or (u64-shr ,h0 52) (u64-shl ,h1 12)) 4503599627370495))
+            (k2# (u64-and (u64-or (u64-shr ,h1 40) (u64-shl ,h2 24)) 4503599627370495))
+            (k3# (u64-and (u64-or (u64-shr ,h2 28) (u64-shl ,h3 36)) 4503599627370495))
+            (k4# (u64-shr ,h3 16))
+            (f0# (f64 (if (fixnump k0#) k0# 0)))
+            (f1# (f64 (if (fixnump k1#) k1# 0)))
+            (f2# (f64 (if (fixnump k2#) k2# 0)))
+            (f3# (f64 (if (fixnump k3#) k3# 0)))
+            (f4# (f64 (if (fixnump k4#) k4# 0)))
+            ((v1# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ,val 6 f0#) 7 f1#) 8 f2#)))
+       (f64-vec-set (f64-vec-set v1# 9 f3#) 10 f4#)))
+
+  ;; True when 5 consecutive f64 slots v[off..off+4] hold a valid 52+52+52+52+48-bit 256-bit digest.
+  (def- vt-sig5-f64-ok? ((v &f64-vec) (off i64)) -> bool
+    (and (vt-sig-word-ok? (f64-vec-ref v off) 4503599627370495.0)
+         (vt-sig-word-ok? (f64-vec-ref v (fx+ off 1)) 4503599627370495.0)
+         (vt-sig-word-ok? (f64-vec-ref v (fx+ off 2)) 4503599627370495.0)
+         (vt-sig-word-ok? (f64-vec-ref v (fx+ off 3)) 4503599627370495.0)
+         (vt-sig-word-ok? (f64-vec-ref v (fx+ off 4)) 281474976710655.0)))
+
+  ;; True when 5 consecutive i64 slots m[off..off+4] hold a valid 52+52+52+52+48-bit 256-bit digest.
+  (def- vt-sig5-i64-ok? ((m &i64-vec) (off i64)) -> bool
+    (let ((w0 (i64-vec-ref m off)) (w1 (i64-vec-ref m (fx+ off 1))) (w2 (i64-vec-ref m (fx+ off 2)))
+          (w3 (i64-vec-ref m (fx+ off 3))) (w4 (i64-vec-ref m (fx+ off 4))))
+      (and (fx>= w0 0) (fx<= w0 4503599627370495) (fx>= w1 0) (fx<= w1 4503599627370495)
+           (fx>= w2 0) (fx<= w2 4503599627370495) (fx>= w3 0) (fx<= w3 4503599627370495)
+           (fx>= w4 0) (fx<= w4 281474976710655))))
+
+  ;; True when 5 consecutive f64 slots v[off..off+4] are all 0.0.
+  (def- vt-sig5-zero? ((v &f64-vec) (off i64)) -> bool
+    (and (f64= (f64-vec-ref v off) 0.0) (f64= (f64-vec-ref v (fx+ off 1)) 0.0)
+         (f64= (f64-vec-ref v (fx+ off 2)) 0.0) (f64= (f64-vec-ref v (fx+ off 3)) 0.0)
+         (f64= (f64-vec-ref v (fx+ off 4)) 0.0)))
+
+  ;; True when 5 consecutive f64 digest slots a[ao..ao+4] equal b[bo..bo+4].
+  (def- vt-sig5-eq-f64? ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64)) -> bool
+    (and (f64= (f64-vec-ref a ao) (f64-vec-ref b bo))
+         (f64= (f64-vec-ref a (fx+ ao 1)) (f64-vec-ref b (fx+ bo 1)))
+         (f64= (f64-vec-ref a (fx+ ao 2)) (f64-vec-ref b (fx+ bo 2)))
+         (f64= (f64-vec-ref a (fx+ ao 3)) (f64-vec-ref b (fx+ bo 3)))
+         (f64= (f64-vec-ref a (fx+ ao 4)) (f64-vec-ref b (fx+ bo 4)))))
+
+  ;; True when 5 consecutive f64 digest slots a[ao..ao+4] equal validated 52-bit i64 slots m[mo..mo+4] (inline cvtsi2sd).
+  (def- vt-sig5-eq-i64? ((a &f64-vec) (ao i64) (m &i64-vec) (mo i64)) -> bool
+    (and (f64= (f64-vec-ref a ao) (f64 (fxand (i64-vec-ref m mo) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 1)) (f64 (fxand (i64-vec-ref m (fx+ mo 1)) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 2)) (f64 (fxand (i64-vec-ref m (fx+ mo 2)) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 3)) (f64 (fxand (i64-vec-ref m (fx+ mo 3)) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 4)) (f64 (fxand (i64-vec-ref m (fx+ mo 4)) 281474976710655)))))
+
+  ;; Zeroes 5 consecutive f64 digest slots dst[off..off+4].
+  (def- vt-zero-sig5! ((dst !f64-vec) (off i64)) -> !f64-vec
+    (let (((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dst off 0.0) (fx+ off 1) 0.0) (fx+ off 2) 0.0)))
+      (f64-vec-set (f64-vec-set a1 (fx+ off 3) 0.0) (fx+ off 4) 0.0)))
+
+  ;; Copies 5 exact integer digest words from m[moff..moff+4] into dst[doff..doff+4].
+  (def- vt-copy-sig5-i64! ((dst !f64-vec) (doff i64) (m &i64-vec) (moff i64)) -> !f64-vec
+    (let (((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dst doff (f64 (i64-vec-ref m moff)))
+                           (fx+ doff 1) (f64 (i64-vec-ref m (fx+ moff 1))))
+                           (fx+ doff 2) (f64 (i64-vec-ref m (fx+ moff 2))))))
+      (f64-vec-set (f64-vec-set a1 (fx+ doff 3) (f64 (i64-vec-ref m (fx+ moff 3))))
+        (fx+ doff 4) (f64 (i64-vec-ref m (fx+ moff 4))))))
+
+  ;; Copies 5 f64 digest words from src[soff..soff+4] into dst[doff..doff+4].
+  (def- vt-copy-sig5-f64! ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64)) -> !f64-vec
+    (let (((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dst doff (f64-vec-ref src soff))
+                           (fx+ doff 1) (f64-vec-ref src (fx+ soff 1)))
+                           (fx+ doff 2) (f64-vec-ref src (fx+ soff 2)))))
+      (f64-vec-set (f64-vec-set a1 (fx+ doff 3) (f64-vec-ref src (fx+ soff 3)))
+        (fx+ doff 4) (f64-vec-ref src (fx+ soff 4)))))
+
+  ;; Initializes meta's 256-bit graph_fp in m[7..11] from SipHash IV + meta_gen ng via 4 SipRounds + odd multiplies (0 GC).
+  (def- vt-meta-sig-init! ((m !i64-vec) (ng i64)) -> !i64-vec
+    (let* ((h0 (u64 8317987319222330741)) (h1 (u64 7237128888997146477))
+           (h2 (u64 7816392313619706465)) (h3 (u64 8387220255154660723))
+           (x0 (u64-xor h0 (u64 ng)))
+           (x1 (u64* (u64+ h1 (u64 ng)) 11400714819323198485))
+           (x2 (u64-xor h2 253)))
+      (vt-sip2mul x0 x1 x2 h3 r0 r1 r2 r3
+        (vt-sip2mul r0 r1 r2 r3 f0 f1 f2 f3
+          (let* ((g0 (u64+ f0 h0)) (g1 (u64+ f1 h1)) (g2 (u64+ f2 h2)) (g3 (u64+ f3 h3))
+                 (k0 (u64-and g0 4503599627370495))
+                 (k1 (u64-and (u64-or (u64-shr g0 52) (u64-shl g1 12)) 4503599627370495))
+                 (k2 (u64-and (u64-or (u64-shr g1 40) (u64-shl g2 24)) 4503599627370495))
+                 (k3 (u64-and (u64-or (u64-shr g2 28) (u64-shl g3 36)) 4503599627370495))
+                 (k4 (u64-shr g3 16))
+                 ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m 7 (if (fixnump k0) k0 0))
+                                               8 (if (fixnump k1) k1 0)) 9 (if (fixnump k2) k2 0))))
+            (i64-vec-set (i64-vec-set m1 10 (if (fixnump k3) k3 0)) 11 (if (fixnump k4) k4 0)))))))
+
+  ;; Absorbs one validated node's 8 fields losslessly into meta's 256-bit graph_fp (m[7..11]) via SipRound + odd multiplies.
+  (def- vt-meta-sig-step! ((m !i64-vec) (id i64) (op i64) (a i64) (b i64)
+                           (voff i64) (vlen i64) (xoff i64) (lns i64)) -> !i64-vec
+    (let* ((s0 (i64-vec-ref m 7)) (s1 (i64-vec-ref m 8)) (s2 (i64-vec-ref m 9))
+           (s3 (i64-vec-ref m 10)) (s4 (i64-vec-ref m 11))
+           (h0 (u64-or (u64 s0) (u64-shl (u64 (fxand s1 4095)) 52)))
+           (h1 (u64-or (u64 (fxshr s1 12)) (u64-shl (u64 (fxand s2 16777215)) 40)))
+           (h2 (u64-or (u64 (fxshr s2 24)) (u64-shl (u64 (fxand s3 68719476735)) 28)))
+           (h3 (u64-or (u64 (fxshr s3 36)) (u64-shl (u64 s4) 16)))
+           (w0 (u64-or (u64-shl (u64 id) 32) (u64 op)))
+           (w1 (u64-or (u64-shl (u64 (fx+ a 1)) 32) (u64 (fx+ b 1))))
+           (w2 (u64-or (u64-shl (u64 voff) 32) (u64 vlen)))
+           (w3 (u64-or (u64-shl (u64 (fx+ xoff 1)) 32) (u64 lns))))
+      (vt-sipround (u64* (u64-xor h0 w0) 13787848793156543929) (u64+ h1 w1)
+        (u64* (u64-xor h2 w2) 10723151780598845931) (u64+ h3 w3) f0 f1 f2 f3
+        (let* ((g0 (u64-xor (u64+ f0 h0) w2)) (g1 (u64+ (u64-xor f1 h1) w3))
+               (g2 (u64-xor (u64+ f2 h2) w0)) (g3 (u64+ (u64-xor f3 h3) w1))
+               (k0 (u64-and g0 4503599627370495))
+               (k1 (u64-and (u64-or (u64-shr g0 52) (u64-shl g1 12)) 4503599627370495))
+               (k2 (u64-and (u64-or (u64-shr g1 40) (u64-shl g2 24)) 4503599627370495))
+               (k3 (u64-and (u64-or (u64-shr g2 28) (u64-shl g3 36)) 4503599627370495))
+               (k4 (u64-shr g3 16))
+               ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m 7 (if (fixnump k0) k0 0))
+                                             8 (if (fixnump k1) k1 0)) 9 (if (fixnump k2) k2 0))))
+          (i64-vec-set (i64-vec-set m1 10 (if (fixnump k3) k3 0)) 11 (if (fixnump k4) k4 0))))))
+
+  ;; Validates capacity against AdLimits and the caller-provided safe ceiling.
+  (def- vt-clamp-cap ((cap i64) (lim i64) (ceil i64)) -> i64
+    (let ((hi (if (fx> lim ceil) ceil lim)))
+      (cond ((fx<= hi 0) 0) ((fx<= cap 0) 0) ((fx> cap hi) hi) (t cap))))
+
+  ;; Allocates reusable vector-tape graph metadata for up to max-nodes nodes and val-cap pool lanes.
+  (def ad-vtape-new-meta ((max-nodes i64) (val-cap i64) (limits r/AdLimits)) -> VtapeMeta
+    (make-vtapemeta
+      (if (not (r/ad-limits-valid? limits))
+        (i64-vec-set (i64-vec-make 12 0) 5 1)
+        (let* ((mn (vt-clamp-cap max-nodes (r/adlimits-max-nodes limits) 131072))
+               (vc (vt-clamp-cap val-cap (r/adlimits-max-nodes limits) 8388607))
+               ((m0 !i64-vec) (i64-vec-make (vt-nb mn) 0)))
+          (if (or (fx<= mn 0) (fx<= vc 0))
+            (i64-vec-set m0 5 1)
+            (let (((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m0 0 492817263544332211) 1 mn) 2 vc) 6 1)))
+              (vt-meta-sig-init! m1 1)))))))
+
+  ;; Allocates the reusable primal pool (length 16 + val-cap; 128B header at [0..15]).
+  (def ad-vtape-new-val ((val-cap i64) (limits r/AdLimits)) -> VtapeVal
+    (make-vtapeval
+      (let ((vc (if (r/ad-limits-valid? limits) (vt-clamp-cap val-cap (r/adlimits-max-nodes limits) 8388607) 0)))
+        (if (fx<= vc 0)
+          (f64-vec-set (f64-vec-set (f64-vec-make 16 0.0) 2 -1.0) 4 1.0)
+          (let* (((v0 !f64-vec) (f64-vec-make (fx+ vc 16) 0.0))
+                 ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v0 0 3377699720527873.0) 1 (f64 vc)) 2 -1.0)))
+            (vt-sig-iv! (f64-vec-set v1 3 1.0)))))))
+
+  ;; Smallest power of 2 >= n starting from k (used for <= 0.5 load-factor page hash table sizing).
+  (def- vt-pow2 ((k i64) (n i64)) -> i64
+    (if (fx>= k n) k (vt-pow2 (fxshl k 1) n)))
+
+  ;; Allocates the reusable adjoint pool (adj-cap + 4*max-nodes + max-pages + 2*ht-cap + 21; 21-slot trailer).
+  (def ad-vtape-new-adj ((adj-cap i64) (max-nodes i64) (limits r/AdLimits)) -> VtapeAdj
+    (make-vtapeadj
+      (if (not (r/ad-limits-valid? limits))
+        (f64-vec-set (f64-vec-set (f64-vec-make 21 0.0) 5 -1.0) 6 1.0)
+        (let* ((ac (vt-clamp-cap adj-cap (r/adlimits-max-nodes limits) 8388607))
+               (mn (vt-clamp-cap max-nodes (r/adlimits-max-nodes limits) 131072)))
+          (if (or (fx<= ac 0) (fx<= mn 0))
+            (f64-vec-set (f64-vec-set (f64-vec-make 21 0.0) 5 -1.0) 6 1.0)
+            (let* ((mp (fxshr ac 3))
+                   (htc (if (fx= mp 0) 0 (vt-pow2 16 (fxshl mp 1))))
+                   (uidx (fx+ (fx+ (fx+ ac (fxshl mn 2)) mp) (fxshl htc 1)))
+                   ((a0 !f64-vec) (f64-vec-make (fx+ uidx 21) 0.0))
+                   ((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set a0 uidx 281474976710657.0)
+                                    (fx+ uidx 1) (f64 ac)) (fx+ uidx 2) (f64 mn)))
+                   ((a2 !f64-vec) (f64-vec-set (f64-vec-set a1 (fx+ uidx 5) -1.0) (fx+ uidx 7) -1.0)))
+              (f64-vec-set (f64-vec-set (f64-vec-set a2 (fx+ uidx 18) (f64 mp)) (fx+ uidx 19) (f64 htc))
+                (fx+ uidx 20) 1.0)))))))
+
+  ;; True in O(1) when meta magic, lengths, caps, node count, pool bump pointer, meta_gen, and 256-bit graph_fp are consistent.
+  (def- vt-meta-hdr-ok? ((meta &i64-vec)) -> bool
+    (let ((ml (i64-vec-len meta)))
+      (if (or (fx< ml 20) (not (fx= (i64-vec-ref meta 0) 492817263544332211))) nil
+        (let ((mn (i64-vec-ref meta 1)) (vc (i64-vec-ref meta 2)) (nn (i64-vec-ref meta 3))
+              (vu (i64-vec-ref meta 4)) (mg (i64-vec-ref meta 6)))
+          (and (fx> mn 0) (fx<= mn 131072) (fx= ml (vt-nb mn)) (fx> vc 0) (fx<= vc 8388607)
+               (fx>= nn 0) (fx<= nn mn) (fx>= vu 0) (fx<= vu vc) (fx>= mg 1) (fx<= mg 4503599627370495)
+               (vt-sig5-i64-ok? meta 7))))))
+
+  ;; True in O(1) when val magic, capacity/length, generation counter, and both 256-bit digest slots are consistent.
+  (def- vt-val-hdr-ok? ((val &f64-vec)) -> bool
+    (let ((vl (f64-vec-len val)))
+      (if (or (fx< vl 17) (not (f64= (f64-vec-ref val 0) 3377699720527873.0))) nil
+        (let ((vc (fx- vl 16)) (g (f64-vec-ref val 3)))
+          (and (fx> vc 0) (fx<= vc 8388607) (f64= (f64-vec-ref val 1) (f64 vc))
+               (not (f64< g 1.0)) (f64< g 9007199254740992.0)
+               (if (f64< g 4503599627370496.0)
+                 (f64= (f64- (f64+ g 4503599627370496.0) 4503599627370496.0) g)
+                 (f64= (f64 (f64->int g)) g))
+               (vt-sig5-f64-ok? val 6))))))
+
+  ;; True in O(1) when adj magic, adj_cap, max_nodes, page-table geometry, epoch, and total length are consistent.
+  (def- vt-adj-hdr-ok? ((adj &f64-vec)) -> bool
+    (let ((al (f64-vec-len adj)))
+      (if (fx< al 26) nil
+        (let* ((uidx (fx- al 21))
+               (acf (f64-vec-ref adj (fx+ uidx 1))) (mnf (f64-vec-ref adj (fx+ uidx 2)))
+               (mpf (f64-vec-ref adj (fx+ uidx 18))) (htf (f64-vec-ref adj (fx+ uidx 19))) (epf (f64-vec-ref adj (fx+ uidx 20))))
+          (if (not (and (f64= (f64-vec-ref adj uidx) 281474976710657.0)
+                        (vt-fin? acf) (f64> acf 0.0) (not (f64> acf 8388607.0))
+                        (vt-fin? mnf) (f64> mnf 0.0) (not (f64> mnf 131072.0))
+                        (vt-fin? mpf) (not (f64< mpf 0.0)) (not (f64> mpf 1048576.0))
+                        (vt-fin? htf) (not (f64< htf 0.0)) (not (f64> htf 2097152.0))
+                        (vt-fin? epf) (not (f64< epf 1.0)) (not (f64> epf 268435455.0))))
+            nil
+            (let* ((ac (f64->int acf)) (mn (f64->int mnf)) (mp (f64->int mpf)) (htc (f64->int htf)) (ep (f64->int epf))
+                   (exp-mp (fxshr ac 3)) (exp-ht (if (fx= exp-mp 0) 0 (vt-pow2 16 (fxshl exp-mp 1)))))
+              (and (f64= (f64 ac) acf) (f64= (f64 mn) mnf) (f64= (f64 mp) mpf) (f64= (f64 htc) htf) (f64= (f64 ep) epf)
+                   (fx= mp exp-mp) (fx= htc exp-ht) (fx= uidx (fx+ (fx+ (fx+ ac (fxshl mn 2)) mp) (fxshl htc 1))))))))))
+
+  ;; Resets recorded node count, bump pointer, error flag, and advances meta_gen + 256-bit graph_fp in O(1) without clearing pools.
+  (def ad-vtape-reset ((meta VtapeMeta)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (vt-meta-hdr-ok? m))
+          (if (fx>= (i64-vec-len m) 6) (i64-vec-set m 5 1) m)
+          (let ((mg (i64-vec-ref m 6)))
+            (if (fx>= mg 4503599627370495)
+              (i64-vec-set m 5 1)
+              (let* ((ng (fx+ mg 1))
+                     ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 3 0) 4 0) 5 0) 6 ng)))
+                (vt-meta-sig-init! m1 ng))))))))
+
+  ;; Resets execution watermark to -1, advances val_gen, resets 256-bit digest IV, and clears prefix binding and val_err in O(1).
+  (def ad-vtape-val-reset ((val VtapeVal)) -> VtapeVal
+    (let (((v !f64-vec) (vtapeval-val val)))
+      (make-vtapeval
+        (if (not (vt-val-hdr-ok? v))
+          (vt-val-fail v)
+          (let ((g (f64-vec-ref v 3)))
+            (if (not (f64< g 9007199254740991.0))
+              (vt-val-fail v)
+              (let* (((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v 2 -1.0) 3 (f64+ g 1.0)) 4 0.0))
+                     ((v2 !f64-vec) (vt-sig-iv! (f64-vec-set v1 5 0.0))))
+                (vt-zero-sig5! v2 11))))))))
+
+  ;; Borrowed helper returning current number of recorded nodes, or -1 if meta is invalid or faulted.
+  (def- vt-count ((m &i64-vec)) -> i64
+    (if (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)) (i64-vec-ref m 3) -1))
+
+  ;; Returns the current number of recorded nodes, or -1 if meta is invalid or faulted.
+  (def ad-vtape-count ((meta &VtapeMeta)) -> i64 (vt-count (vtapemeta-val meta)))
+
+  ;; Marks a sticky graph/capacity fault in meta.
+  (def- vt-meta-fail ((meta !i64-vec)) -> !i64-vec
+    (if (fx>= (i64-vec-len meta) 6) (i64-vec-set meta 5 1) meta))
+
+  ;; Marks a sticky primal/domain fault in val.
+  (def- vt-val-fail ((val !f64-vec)) -> !f64-vec
+    (let ((vl (f64-vec-len val)))
+      (cond
+        ((fx>= vl 5) (f64-vec-set val 4 1.0))
+        ((fx> vl 0) (f64-vec-set val (fx- vl 1) 1.0))
+        (t val))))
+
+  ;; Marks a sticky sweep fault in adj and clears swept-pass markers without disturbing astate.
+  (def- vt-adj-fail ((adj !f64-vec)) -> !f64-vec
+    (let ((al (f64-vec-len adj)))
+      (cond
+        ((fx>= al 21)
+         (let* ((u (fx- al 21))
+                ((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set adj (fx+ u 4) 0.0)
+                                 (fx+ u 5) -1.0) (fx+ u 6) 1.0) (fx+ u 7) -1.0)))
+           (vt-zero-sig5! (vt-zero-sig5! a1 (fx+ u 8)) (fx+ u 13))))
+        ((fx> al 0) (f64-vec-set adj (fx- al 1) 1.0))
+        (t adj))))
+
+  ;; True in O(1) when parent node pid (< id) has an in-bounds pool slice inside [16 .. 16 + vu].
+  (def- vt-rec-parent-ok? ((meta &i64-vec) (pid i64) (id i64) (vu i64)) -> bool
+    (and (fx>= pid 0) (fx< pid id)
+         (let* ((pb (vt-nb pid)) (poff (i64-vec-ref meta (fx+ pb 3))) (plen (i64-vec-ref meta (fx+ pb 4)))
+                (lim (fx+ 16 vu)))
+           (and (fx>= poff 16) (fx> plen 0) (fx<= poff lim) (fx<= plen (fx- lim poff))))))
+
+  ;; Appends one validated 8-word node descriptor and advances n_nodes, val_used, 256-bit graph_fp, and last_exec in O(1).
+  (def- vt-rec-push ((meta !i64-vec) (op i64) (a i64) (b i64) (voff i64) (vlen i64)
+                     (aux-off i64) (new-used i64)) -> !i64-vec
+    (let* ((id (i64-vec-ref meta 3)) (mn (i64-vec-ref meta 1)) (vc (i64-vec-ref meta 2))
+           (lns (if (fx= op 2) (if (fx> id 0) (i64-vec-ref meta (fx+ (vt-nb (fx- id 1)) 6)) -1) id)))
+      (if (not (and (fx>= id 0) (fx< id mn) (fx>= new-used 0) (fx<= new-used vc) (fx>= lns 0)))
+        (vt-meta-fail meta)
+        (let* ((nb (vt-nb id))
+               ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set meta nb op) (fx+ nb 1) a) (fx+ nb 2) b))
+               ((m2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m1 (fx+ nb 3) voff) (fx+ nb 4) vlen) (fx+ nb 5) aux-off))
+               ((m3 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m2 (fx+ nb 6) lns) 3 (fx+ id 1)) 4 new-used)))
+          (vt-meta-sig-step! m3 id op a b voff vlen aux-off lns)))))
+
+  ;; Records an input vector leaf of length n > 0.
+  (def ad-vtape-rec-input ((meta VtapeMeta) (n i64)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0) (fx> n 0) (fx<= n 8388607)))
+          (vt-meta-fail m)
+          (let ((id (i64-vec-ref m 3)) (mn (i64-vec-ref m 1))
+                (used (i64-vec-ref m 4)) (vc (i64-vec-ref m 2)) (need (vt-pad8 n)))
+            (if (and (fx>= id 0) (fx< id mn) (fx<= need (fx- vc used)))
+              (vt-rec-push m 0 -1 -1 (fx+ 16 used) n -1 (fx+ used need))
+              (vt-meta-fail m)))))))
+
+  ;; Records a constant vector leaf of length n > 0.
+  (def ad-vtape-rec-const ((meta VtapeMeta) (n i64)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0) (fx> n 0) (fx<= n 8388607)))
+          (vt-meta-fail m)
+          (let ((id (i64-vec-ref m 3)) (mn (i64-vec-ref m 1))
+                (used (i64-vec-ref m 4)) (vc (i64-vec-ref m 2)) (need (vt-pad8 n)))
+            (if (and (fx>= id 0) (fx< id mn) (fx<= need (fx- vc used)))
+              (vt-rec-push m 1 -1 -1 (fx+ 16 used) n -1 (fx+ used need))
+              (vt-meta-fail m)))))))
+
+  ;; Records a zero-copy contiguous view slice(parent, off, len) with strict O(1) parent bounds validation.
+  (def ad-vtape-rec-slice ((meta VtapeMeta) (parent i64) (off i64) (slen i64)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)))
+          (vt-meta-fail m)
+          (let ((id (i64-vec-ref m 3)) (mn (i64-vec-ref m 1)) (used (i64-vec-ref m 4)))
+            (if (and (fx>= id 0) (fx< id mn) (vt-rec-parent-ok? m parent id used) (fx>= off 0) (fx> slen 0))
+              (let* ((pb (vt-nb parent)) (poff (i64-vec-ref m (fx+ pb 3))) (plen (i64-vec-ref m (fx+ pb 4))))
+                (if (and (fx<= off plen) (fx<= slen (fx- plen off)))
+                  (vt-rec-push m 2 parent off (fx+ poff off) slen -1 used)
+                  (vt-meta-fail m)))
+              (vt-meta-fail m)))))))
+
+  ;; Shared recorder for elementwise unary ops (aux-mode: 0 none, 1 one scalar slot, 2 full partial vector).
+  (def- vt-rec-un ((meta VtapeMeta) (op i64) (a i64) (aux-mode i64)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)))
+          (vt-meta-fail m)
+          (let ((id (i64-vec-ref m 3)) (mn (i64-vec-ref m 1))
+                (used (i64-vec-ref m 4)) (vc (i64-vec-ref m 2)))
+            (if (and (fx>= id 0) (fx< id mn) (vt-rec-parent-ok? m a id used))
+              (let* ((n (i64-vec-ref m (fx+ (vt-nb a) 4)))
+                     (p8 (vt-pad8 n))
+                     (extra (cond ((fx= aux-mode 2) p8) ((fx= aux-mode 1) 8) (t 0)))
+                     (need (fx+ p8 extra))
+                     (voff (fx+ 16 used)))
+                (if (fx<= need (fx- vc used))
+                  (vt-rec-push m op a -1 voff n (if (fx= aux-mode 0) -1 (fx+ voff p8)) (fx+ used need))
+                  (vt-meta-fail m)))
+              (vt-meta-fail m)))))))
+
+  ;; Shared recorder for elementwise equal-length binary ops.
+  (def- vt-rec-bin ((meta VtapeMeta) (op i64) (a i64) (b i64)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)))
+          (vt-meta-fail m)
+          (let ((id (i64-vec-ref m 3)) (mn (i64-vec-ref m 1))
+                (used (i64-vec-ref m 4)) (vc (i64-vec-ref m 2)))
+            (if (and (fx>= id 0) (fx< id mn) (vt-rec-parent-ok? m a id used) (vt-rec-parent-ok? m b id used))
+              (let* ((na (i64-vec-ref m (fx+ (vt-nb a) 4)))
+                     (nb (i64-vec-ref m (fx+ (vt-nb b) 4)))
+                     (need (vt-pad8 na)))
+                (if (and (fx= na nb) (fx<= need (fx- vc used)))
+                  (vt-rec-push m op a b (fx+ 16 used) na -1 (fx+ used need))
+                  (vt-meta-fail m)))
+              (vt-meta-fail m)))))))
+
+  ;; Records elementwise addition a + b.
+  (def ad-vtape-rec-add ((meta VtapeMeta) (a i64) (b i64)) -> VtapeMeta (vt-rec-bin meta 3 a b))
+  ;; Records elementwise subtraction a - b.
+  (def ad-vtape-rec-sub ((meta VtapeMeta) (a i64) (b i64)) -> VtapeMeta (vt-rec-bin meta 4 a b))
+  ;; Records elementwise product a * b.
+  (def ad-vtape-rec-mul ((meta VtapeMeta) (a i64) (b i64)) -> VtapeMeta (vt-rec-bin meta 5 a b))
+  ;; Records elementwise quotient a / b.
+  (def ad-vtape-rec-div ((meta VtapeMeta) (a i64) (b i64)) -> VtapeMeta (vt-rec-bin meta 6 a b))
+  ;; Records elementwise square a^2.
+  (def ad-vtape-rec-sq ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 7 a 0))
+  ;; Records elementwise scalar scale s * a.
+  (def ad-vtape-rec-scale ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 8 a 1))
+  ;; Records elementwise constant minus vector c - a.
+  (def ad-vtape-rec-rsub-const ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 9 a 1))
+  ;; Records elementwise negation -a.
+  (def ad-vtape-rec-neg ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 10 a 0))
+  ;; Records elementwise sine with saved cosine partial.
+  (def ad-vtape-rec-sin ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 11 a 2))
+  ;; Records elementwise cosine with saved sine partial.
+  (def ad-vtape-rec-cos ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 12 a 2))
+  ;; Records elementwise exponential exp(a).
+  (def ad-vtape-rec-exp ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 13 a 0))
+  ;; Records elementwise natural logarithm log(a).
+  (def ad-vtape-rec-log ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 14 a 0))
+  ;; Records elementwise square root sqrt(a).
+  (def ad-vtape-rec-sqrt ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 15 a 0))
+  ;; Records elementwise constant shift a + c.
+  (def ad-vtape-rec-add-const ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 18 a 1))
+  ;; Records elementwise fixed power a^e.
+  (def ad-vtape-rec-pow-const ((meta VtapeMeta) (a i64)) -> VtapeMeta (vt-rec-un meta 19 a 1))
+
+  ;; Records scalar sum reduction sum(a) (1-element output).
+  (def ad-vtape-rec-sum ((meta VtapeMeta) (a i64)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)))
+          (vt-meta-fail m)
+          (let ((id (i64-vec-ref m 3)) (mn (i64-vec-ref m 1))
+                (used (i64-vec-ref m 4)) (vc (i64-vec-ref m 2)))
+            (if (and (fx>= id 0) (fx< id mn) (vt-rec-parent-ok? m a id used) (fx<= 8 (fx- vc used)))
+              (vt-rec-push m 16 a -1 (fx+ 16 used) 1 -1 (fx+ used 8))
+              (vt-meta-fail m)))))))
+
+  ;; Records scalar dot product dot(a, b) (1-element output).
+  (def ad-vtape-rec-dot ((meta VtapeMeta) (a i64) (b i64)) -> VtapeMeta
+    (let (((m !i64-vec) (vtapemeta-val meta)))
+      (make-vtapemeta
+        (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)))
+          (vt-meta-fail m)
+          (let ((id (i64-vec-ref m 3)) (mn (i64-vec-ref m 1))
+                (used (i64-vec-ref m 4)) (vc (i64-vec-ref m 2)))
+            (if (and (fx>= id 0) (fx< id mn)
+                     (vt-rec-parent-ok? m a id used) (vt-rec-parent-ok? m b id used)
+                     (fx= (i64-vec-ref m (fx+ (vt-nb a) 4)) (i64-vec-ref m (fx+ (vt-nb b) 4)))
+                     (fx<= 8 (fx- vc used)))
+              (vt-rec-push m 17 a b (fx+ 16 used) 1 -1 (fx+ used 8))
+              (vt-meta-fail m)))))))
+
+  ;; === Vectorizable / 8-Lane Unrolled Core Float Kernels ===
+
+  ;; Scalar tail for 8-accumulator finiteness reduction over v[i..end).
+  (def- vt-fin-tail ((v &f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc
+      (let ((d (f64-vec-ref v i))) (vt-fin-tail v (fx+ i 1) end (f64+ acc (f64- d d))))))
+
+  ;; 8-lane unrolled finiteness reduction over v[i..end): returns 0.0 iff every lane is finite.
+  (def- vt-fin-8 ((v &f64-vec) (i i64) (end8 i64) (end i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= i end8)
+      (vt-fin-tail v i end (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7))))
+      (let ((d0 (f64-vec-ref v i)) (d1 (f64-vec-ref v (fx+ i 1)))
+            (d2 (f64-vec-ref v (fx+ i 2))) (d3 (f64-vec-ref v (fx+ i 3)))
+            (d4 (f64-vec-ref v (fx+ i 4))) (d5 (f64-vec-ref v (fx+ i 5)))
+            (d6 (f64-vec-ref v (fx+ i 6))) (d7 (f64-vec-ref v (fx+ i 7))))
+        (vt-fin-8 v (fx+ i 8) end8 end
+          (f64+ s0 (f64- d0 d0)) (f64+ s1 (f64- d1 d1)) (f64+ s2 (f64- d2 d2)) (f64+ s3 (f64- d3 d3))
+          (f64+ s4 (f64- d4 d4)) (f64+ s5 (f64- d5 d5)) (f64+ s6 (f64- d6 d6)) (f64+ s7 (f64- d7 d7))))))
+
+  ;; True iff every element in v[lo..lo+n) is finite (8-lane unrolled).
+  (def- vt-all-finite? ((v &f64-vec) (lo i64) (n i64)) -> bool
+    (let ((hi (fx+ lo n)))
+      (f64= (vt-fin-8 v lo (fx+ lo (fxand n -8)) hi 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0)))
+
+  ;; Single self-tail-recursive 256-bit 4-lane ARX+Mul leaf hasher (4-lane unrolled high-index BCE + 4 independent zero-spill lanes).
+  (def- vt-arx-hash! ((val !f64-vec) (i i64) (end i64) (idn i64)
+                      (h0 int) (h1 int) (h2 int) (h3 int)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((w3 (f64->bits (f64-vec-ref val (fx+ i 3))))
+              (a0 (u64* (u64-xor (u64-rotl h0 13) (f64->bits (f64-vec-ref val i))) 11400714819323198485))
+              (a1 (u64* (u64-xor (u64-rotl h1 17) (f64->bits (f64-vec-ref val (fx+ i 1)))) 14029467366897019727))
+              (a2 (u64* (u64-xor (u64-rotl h2 23) (f64->bits (f64-vec-ref val (fx+ i 2)))) 1609587929392839161))
+              (a3 (u64* (u64-xor (u64-rotl h3 29) w3) 9650029242287828579)))
+         (vt-arx-hash! val (fx+ i 4) end idn a0 a1 a2 a3)))
+      ((fx< i end)
+       (let* ((w (f64->bits (f64-vec-ref val i)))
+              (a3 (u64* (u64-xor h3 w) 11400714819323198485)))
+         (vt-sipround h0 h1 h2 a3 b0 b1 b2 b3
+           (vt-arx-hash! val (fx+ i 1) end idn
+             (u64+ (u64-xor b0 w) h0) (u64+ b1 h1) (u64+ b2 h2) (u64+ b3 h3)))))
+      ((fx> i end)
+       (vt-load-sig5 val u0 u1 u2 u3
+         (vt-arx-hash! val (fx- (fx- i end) 1) end idn u0 u1 u2 u3)))
+      (t
+       (let* ((d0 (u64 idn))
+              (d1 (u64* (u64+ d0 1) 14313749767032793493))
+              (x0 (u64-xor h0 d0)) (x1 (u64-xor h1 d1)) (x2 (u64-xor h2 255)))
+         (vt-sip2mul x0 x1 x2 h3 r0 r1 r2 r3
+           (vt-sip2mul r0 r1 r2 r3 f0 f1 f2 f3
+             (vt-store-sig5! val (u64+ f0 h0) (u64+ f1 h1) (u64+ f2 h2) (u64+ f3 h3))))))))
+
+  ;; Chains node id and all 64 IEEE-754 bits of scalar param p into the 256-bit digest in val[6..10] (0 B/pass).
+  (def- vt-param-arx-hash! ((val !f64-vec) (id i64) (p f64)) -> !f64-vec
+    (vt-load-sig5 val h0 h1 h2 h3
+      (let* ((w (f64->bits p))
+             (a0 (u64* (u64-xor h0 w) 11400714819323198485))
+             (a1 (u64* (u64-xor h1 (u64 id)) 14313749767032793493))
+             (a2 (u64-xor h2 254)))
+        (vt-sip2mul a0 a1 a2 h3 r0 r1 r2 r3
+          (let ((b0 (u64-xor r0 w)) (b1 (u64-xor r1 (u64 id))))
+            (vt-sip2mul b0 b1 r2 r3 f0 f1 f2 f3
+              (vt-store-sig5! val (u64+ f0 h0) (u64+ f1 h1) (u64+ f2 h2) (u64+ f3 h3))))))))
+
+  ;; Scalar tail for 8-accumulator sum reduction over v[i..end).
+  (def- vt-sum-tail ((v &f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc (vt-sum-tail v (fx+ i 1) end (f64+ acc (f64-vec-ref v i)))))
+
+  ;; 8-lane unrolled sum reduction over v[i..end).
+  (def- vt-sum-8 ((v &f64-vec) (i i64) (end8 i64) (end i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= i end8)
+      (vt-sum-tail v i end (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7))))
+      (vt-sum-8 v (fx+ i 8) end8 end
+        (f64+ s0 (f64-vec-ref v i)) (f64+ s1 (f64-vec-ref v (fx+ i 1)))
+        (f64+ s2 (f64-vec-ref v (fx+ i 2))) (f64+ s3 (f64-vec-ref v (fx+ i 3)))
+        (f64+ s4 (f64-vec-ref v (fx+ i 4))) (f64+ s5 (f64-vec-ref v (fx+ i 5)))
+        (f64+ s6 (f64-vec-ref v (fx+ i 6))) (f64+ s7 (f64-vec-ref v (fx+ i 7))))))
+
+  ;; Scalar tail for dot product of v[aoff+i..aoff+n) and v[boff+i..boff+n).
+  (def- vt-dot-tail ((v &f64-vec) (aoff i64) (boff i64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (vt-dot-tail v aoff boff (fx+ i 1) n
+        (f64+ acc (f64* (f64-vec-ref v (fx+ aoff i)) (f64-vec-ref v (fx+ boff i)))))))
+
+  ;; 4-way unrolled dot product of two slices inside v.
+  (def- vt-dot-4 ((v &f64-vec) (aoff i64) (boff i64) (i i64) (end4 i64) (n i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= i end4)
+      (vt-dot-tail v aoff boff i n (f64+ (f64+ s0 s1) (f64+ s2 s3)))
+      (let ((ai (fx+ aoff i)) (bi (fx+ boff i)))
+        (vt-dot-4 v aoff boff (fx+ i 4) end4 n
+          (f64+ s0 (f64* (f64-vec-ref v ai) (f64-vec-ref v bi)))
+          (f64+ s1 (f64* (f64-vec-ref v (fx+ ai 1)) (f64-vec-ref v (fx+ bi 1))))
+          (f64+ s2 (f64* (f64-vec-ref v (fx+ ai 2)) (f64-vec-ref v (fx+ bi 2))))
+          (f64+ s3 (f64* (f64-vec-ref v (fx+ ai 3)) (f64-vec-ref v (fx+ bi 3))))))))
+
+  ;; Elementwise minimum over finite v[i..end).
+  (def- vt-min-r ((v &f64-vec) (i i64) (end i64) (mn f64)) -> f64
+    (if (fx>= i end) mn
+      (let ((x (f64-vec-ref v i))) (vt-min-r v (fx+ i 1) end (if (f64< x mn) x mn)))))
+
+  ;; Vectorizable fill dst[doff+i] = c for i in [0..n).
+  (def- vt-fill! ((dst !f64-vec) (doff i64) (c f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (vt-fill! (f64-vec-set dst (fx+ doff i) c) doff c (fx+ i 1) n)))
+
+  ;; Vectorizable copy dst[doff+i] = src[soff+i] for distinct vectors.
+  (def- vt-copy-ext! ((dst !f64-vec) (src &f64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (vt-copy-ext! (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) n)))
+
+  ;; Vectorizable copy dst[doff+i] = (+0.0) + src[soff+i] for distinct vectors (canonicalizes -0.0 on VJP seeds).
+  (def- vt-copy-ext-canon! ((dst !f64-vec) (src &f64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (vt-copy-ext-canon! (f64-vec-set dst (fx+ doff i) (f64+ 0.0 (f64-vec-ref src (fx+ soff i)))) src doff soff (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector copy v[doff+i] = v[soff+i] (forward, safe when doff < soff or disjoint).
+  (def- vt-copy-same! ((v !f64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-copy-same! (f64-vec-set v (fx+ doff i) (f64-vec-ref v (fx+ soff i))) doff soff (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector negated copy v[doff+i] = -v[soff+i].
+  (def- vt-neg-same! ((v !f64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-neg-same! (f64-vec-set v (fx+ doff i) (f64- 0.0 (f64-vec-ref v (fx+ soff i)))) doff soff (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise addition.
+  (def- vt-add! ((v !f64-vec) (doff i64) (aoff i64) (boff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-add! (f64-vec-set v (fx+ doff i) (f64+ (f64-vec-ref v (fx+ aoff i)) (f64-vec-ref v (fx+ boff i))))
+        doff aoff boff (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise subtraction.
+  (def- vt-sub! ((v !f64-vec) (doff i64) (aoff i64) (boff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-sub! (f64-vec-set v (fx+ doff i) (f64- (f64-vec-ref v (fx+ aoff i)) (f64-vec-ref v (fx+ boff i))))
+        doff aoff boff (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise multiplication.
+  (def- vt-mul! ((v !f64-vec) (doff i64) (aoff i64) (boff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-mul! (f64-vec-set v (fx+ doff i) (f64* (f64-vec-ref v (fx+ aoff i)) (f64-vec-ref v (fx+ boff i))))
+        doff aoff boff (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise division (caller validates b[i] != 0 and finite partials).
+  (def- vt-div! ((v !f64-vec) (doff i64) (aoff i64) (boff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-div! (f64-vec-set v (fx+ doff i) (f64/ (f64-vec-ref v (fx+ aoff i)) (f64-vec-ref v (fx+ boff i))))
+        doff aoff boff (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise square.
+  (def- vt-sq! ((v !f64-vec) (doff i64) (aoff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((x (f64-vec-ref v (fx+ aoff i))))
+        (vt-sq! (f64-vec-set v (fx+ doff i) (f64* x x)) doff aoff (fx+ i 1) n))))
+
+  ;; Vectorizable same-vector elementwise scalar multiply v[doff+i] = s * v[aoff+i].
+  (def- vt-scale! ((v !f64-vec) (doff i64) (aoff i64) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-scale! (f64-vec-set v (fx+ doff i) (f64* (f64-vec-ref v (fx+ aoff i)) s)) doff aoff s (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise reverse constant subtraction v[doff+i] = c - v[aoff+i].
+  (def- vt-rsub-c! ((v !f64-vec) (doff i64) (aoff i64) (c f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-rsub-c! (f64-vec-set v (fx+ doff i) (f64- c (f64-vec-ref v (fx+ aoff i)))) doff aoff c (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise constant addition v[doff+i] = v[aoff+i] + c.
+  (def- vt-add-c! ((v !f64-vec) (doff i64) (aoff i64) (c f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-add-c! (f64-vec-set v (fx+ doff i) (f64+ (f64-vec-ref v (fx+ aoff i)) c)) doff aoff c (fx+ i 1) n)))
+
+  ;; Vectorizable same-vector elementwise square root (post-validated by vt-sqrt-partials-ok?).
+  (def- vt-sqrt! ((v !f64-vec) (doff i64) (aoff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (vt-sqrt! (f64-vec-set v (fx+ doff i) (f64sqrt (f64-vec-ref v (fx+ aoff i)))) doff aoff (fx+ i 1) n)))
+
+  ;; Vectorizable minimax sin(x) for |x| < pi/4 (bit-identical to ml.math_pure sin-kern, 8-wide %zmm).
+  (def- vt-sin-small! ((v !f64-vec) (doff i64) (aoff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((x (f64-vec-ref v (fx+ aoff i))) (z (f64* x x)) (z2 (f64* z z)) (vx (f64* z x))
+             (p0 (f64+ 0.008333333333333331 (f64* z -0.00019841269841265063)))
+             (p1 (f64+ 2.755731921933705e-06 (f64* z -2.505210623165715e-08)))
+             (p2 (f64+ 1.6058531486513813e-10 (f64* z -7.586688955864934e-13)))
+             (p (f64+ p0 (f64* z2 (f64+ p1 (f64* z2 p2)))))
+             (s (f64- x (f64- (f64* vx 0.16666666666666666) (f64* (f64* vx z) p)))))
+        (vt-sin-small! (f64-vec-set v (fx+ doff i) s) doff aoff (fx+ i 1) n))))
+
+  ;; Vectorizable minimax cos(x) with compensated 1 - x^2/2 for |x| < pi/4 (bit-identical to ml.math_pure cos-kern, 8-wide %zmm).
+  (def- vt-cos-small! ((v !f64-vec) (doff i64) (aoff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((x (f64-vec-ref v (fx+ aoff i))) (z (f64* x x)) (z2 (f64* z z))
+             (q0 (f64+ 0.041666666666666664 (f64* z -0.0013888888888887398)))
+             (q1 (f64+ 2.4801587298764788e-05 (f64* z -2.7557317271175225e-07)))
+             (q2 (f64+ 2.087614613858505e-09 (f64* z -1.1382622252384216e-11)))
+             (q (f64+ q0 (f64* z2 (f64+ q1 (f64* z2 q2)))))
+             (hz (f64* 0.5 z)) (w (f64- 1.0 hz))
+             (c (f64+ w (f64+ (f64- (f64- 1.0 w) hz) (f64* q z2)))))
+        (vt-cos-small! (f64-vec-set v (fx+ doff i) c) doff aoff (fx+ i 1) n))))
+
+  ;; Full-range fallback writing sin(x) into soff and cos(x) into coff over [i..end); fails closed on nonfinite x.
+  (def- vt-sincos-slow! ((v !f64-vec) (soff i64) (coff i64) (aoff i64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) v
+      (let ((x (f64-vec-ref v (fx+ aoff i))))
+        (if (not (vt-fin? x)) (vt-val-fail v)
+          (vt-sincos-slow! (f64-vec-set (f64-vec-set v (fx+ soff i) (math/sin x)) (fx+ coff i) (math/cos x))
+            soff coff aoff (fx+ i 1) end)))))
+
+  ;; True when all 8 lanes v[off..off+8) are finite and strictly inside (-pi/4, +pi/4).
+  (def- vt-blk8-trig-ok? ((v &f64-vec) (off i64)) -> bool
+    (and (vt-trig-lane-ok? (f64-vec-ref v off)) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 1)))
+         (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 2))) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 3)))
+         (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 4))) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 5)))
+         (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 6))) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 7)))))
+
+  ;; True when all lanes v[i..end) are finite and strictly inside (-pi/4, +pi/4).
+  (def- vt-tail-trig-ok? ((v &f64-vec) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t (and (vt-trig-lane-ok? (f64-vec-ref v i)) (vt-tail-trig-ok? v (fx+ i 1) end))))
+
+  ;; Advances i by 8 while every lane in each 8-lane block satisfies |x| < pi/4.
+  (def- vt-scan-trig-run ((v &f64-vec) (aoff i64) (i i64) (end8 i64)) -> i64
+    (if (and (fx< i end8) (vt-blk8-trig-ok? v (fx+ aoff i))) (vt-scan-trig-run v aoff (fx+ i 8) end8) i))
+
+  ;; Dispatches sin/cos per 8-lane block: maximal contiguous |x| < pi/4 runs use depth-4 Estrin %zmm, others ml.math_pure.
+  (def- vt-sincos-runs! ((v !f64-vec) (soff i64) (coff i64) (aoff i64) (i i64) (end8 i64) (n i64)) -> !f64-vec
+    (cond
+      ((not (f64= (f64-vec-ref v 4) 0.0)) v)
+      ((fx>= i end8)
+       (cond ((fx>= i n) v)
+             ((vt-tail-trig-ok? v (fx+ aoff i) (fx+ aoff n))
+              (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- n i)) (fx+ coff i) (fx+ aoff i) 0 (fx- n i)))
+             (t (vt-sincos-slow! v soff coff aoff i n))))
+      (t
+       (let ((r (vt-scan-trig-run v aoff i end8)))
+         (cond
+           ((and (fx= r end8) (vt-tail-trig-ok? v (fx+ aoff end8) (fx+ aoff n)))
+            (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- n i)) (fx+ coff i) (fx+ aoff i) 0 (fx- n i)))
+           ((fx> r i)
+            (vt-sincos-runs! (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- r i)) (fx+ coff i) (fx+ aoff i) 0 (fx- r i))
+                             soff coff aoff r end8 n))
+           (t (vt-sincos-runs! (vt-sincos-slow! v soff coff aoff i (fx+ i 8)) soff coff aoff (fx+ i 8) end8 n)))))))
+
+  ;; Elementwise exp(x) failing closed on overflow or nonfinite input.
+  (def- vt-exp! ((v !f64-vec) (doff i64) (aoff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((x (f64-vec-ref v (fx+ aoff i))) (y (math/exp x)))
+        (if (and (vt-fin? x) (vt-fin? y))
+          (vt-exp! (f64-vec-set v (fx+ doff i) y) doff aoff (fx+ i 1) n)
+          (vt-val-fail v)))))
+
+  ;; Elementwise log(x) failing closed on x <= 0, nonfinite x, or nonfinite partial 1/x.
+  (def- vt-log! ((v !f64-vec) (doff i64) (aoff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((x (f64-vec-ref v (fx+ aoff i))))
+        (if (and (vt-fin? x) (f64> x 0.0))
+          (let ((y (math/log x)) (dx (f64/ 1.0 x)))
+            (if (and (vt-fin? y) (vt-fin? dx))
+              (vt-log! (f64-vec-set v (fx+ doff i) y) doff aoff (fx+ i 1) n)
+              (vt-val-fail v)))
+          (vt-val-fail v)))))
+
+  ;; Unboxed zero-allocation fixed-power primal x^e (returns NaN on domain error/overflow; preserves -0.0 on odd integer e).
+  (def- vt-powc-val ((x f64) (e f64)) -> f64
+    (cond
+      ((not (and (vt-fin? x) (vt-fin? e))) (bits->f64 9221120237041090560))
+      ((f64= e 0.0) 1.0)
+      ((f64= e 1.0) x)
+      ((f64= e 2.0) (let ((v (f64* x x))) (if (vt-fin? v) v (bits->f64 9221120237041090560))))
+      ((f64= e 3.0) (let ((v (f64* (f64* x x) x))) (if (vt-fin? v) v (bits->f64 9221120237041090560))))
+      ((f64= x 0.0)
+       (if (f64> e 1.0)
+         (if (and (f64< e 9007199254740992.0) (f64= (f64 (f64->int e)) e) (fx= (fxand (f64->int e) 1) 1))
+           x 0.0)
+         (bits->f64 9221120237041090560)))
+      (t (let ((v (math/pow x e))) (if (vt-fin? v) v (bits->f64 9221120237041090560))))))
+
+  ;; Cold-path log-domain derivative d(x^e)/dx for subnormal, underflowing, overflowing, or |e| >= 2^53 edge cases.
+  (def- vt-powc-deriv-log ((x f64) (e f64)) -> f64
+    (let* ((ax (if (f64< x 0.0) (f64- 0.0 x) x))
+           (ae (if (f64< e 0.0) (f64- 0.0 e) e)))
+      (if (and (f64< x 0.0) (f64< ae 9007199254740992.0) (not (f64= (f64 (f64->int e)) e)))
+        (bits->f64 9221120237041090560)
+        (let* ((t (f64-fma (f64- e 1.0) (math/log ax) (math/log ae)))
+               (m (math/exp t)))
+          (if (not (vt-fin? m)) (bits->f64 9221120237041090560)
+            (let ((neg? (if (f64< x 0.0)
+                          (if (or (not (f64< ae 9007199254740992.0)) (fx= (fxand (f64->int e) 1) 0))
+                            (not (f64< e 0.0))
+                            (f64< e 0.0))
+                          (f64< e 0.0))))
+              (if neg? (f64- 0.0 m) m)))))))
+
+  ;; Unboxed zero-allocation fixed-power derivative d(x^e)/dx (exact parity for |e|>=2^53, subnormal-accurate via log-domain fallback).
+  (def- vt-powc-deriv ((x f64) (y f64) (e f64)) -> f64
+    (cond
+      ((not (and (vt-fin? x) (vt-fin? y) (vt-fin? e))) (bits->f64 9221120237041090560))
+      ((f64= e 0.0) 0.0)
+      ((f64= e 1.0) 1.0)
+      ((f64= e 2.0) (let ((d (f64* 2.0 x))) (if (vt-fin? d) d (bits->f64 9221120237041090560))))
+      ((f64= e 3.0) (let ((d (f64* (f64* 3.0 x) x))) (if (vt-fin? d) d (bits->f64 9221120237041090560))))
+      ((f64= x 0.0) (if (f64> e 1.0) 0.0 (bits->f64 9221120237041090560)))
+      ((or (f64= x 1.0) (f64= x -1.0)) (f64* e (f64/ y x)))
+      ((or (not (f64< e 9007199254740992.0)) (not (f64> e -9007199254740992.0)))
+       (let ((ay (if (f64< y 0.0) (f64- 0.0 y) y)))
+         (if (not (f64< ay 2.2250738585072014e-308))
+           (let ((d (f64* e (f64/ y x))))
+             (if (vt-fin? d) d (vt-powc-deriv-log x e)))
+           (vt-powc-deriv-log x e))))
+      (t
+       (let* ((p (math/pow x (f64- e 1.0)))
+              (ap (if (f64< p 0.0) (f64- 0.0 p) p))
+              (d0 (f64* e p)))
+         (if (and (vt-fin? d0) (not (f64< ap 2.2250738585072014e-308)))
+           d0
+           (vt-powc-deriv-log x e))))))
+
+  ;; Elementwise fixed power x^e with zero heap allocation (plain -> f64 helpers) and finite derivative checks.
+  (def- vt-pow-c! ((v !f64-vec) (doff i64) (aoff i64) (e f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((x (f64-vec-ref v (fx+ aoff i)))
+             (pv (vt-powc-val x e))
+             (pd (vt-powc-deriv x pv e)))
+        (if (and (vt-fin? pv) (vt-fin? pd))
+          (vt-pow-c! (f64-vec-set v (fx+ doff i) pv) doff aoff e (fx+ i 1) n)
+          (vt-val-fail v)))))
+
+  ;; Single-pass check that division denominators are finite/nonzero and both q and partials 1/b, -q/b are finite.
+  (def- vt-div-partials-ok? ((v &f64-vec) (doff i64) (boff i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((q (f64-vec-ref v (fx+ doff i))) (b (f64-vec-ref v (fx+ boff i))))
+        (if (or (not (vt-fin? b)) (f64= b 0.0) (not (vt-fin? q))
+                (not (vt-fin? (f64/ 1.0 b))) (not (vt-fin? (f64/ (f64- 0.0 q) b))))
+          nil
+          (vt-div-partials-ok? v doff boff (fx+ i 1) n)))))
+
+  ;; Single-pass check that every sqrt output is finite and 0.5/r is finite when r > 0 (r == 0 uses 0 subgradient).
+  (def- vt-sqrt-partials-ok? ((v &f64-vec) (doff i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((r (f64-vec-ref v (fx+ doff i))))
+        (if (and (vt-fin? r) (or (f64= r 0.0) (vt-fin? (f64/ 0.5 r))))
+          (vt-sqrt-partials-ok? v doff (fx+ i 1) n)
+          nil))))
+
+  ;; === Forward Primal Execution and O(1) Watermark Validation ===
+
+  ;; Decodes val's pass execution watermark exec_hi in [-1..nn-1] (never a slice node), returning -2 if malformed.
+  (def- vt-val-exec-hi ((val &f64-vec) (meta &i64-vec) (nn i64)) -> i64
+    (let ((ehf (f64-vec-ref val 2)))
+      (if (not (and (vt-fin? ehf) (not (f64< ehf -1.0)) (f64< ehf (f64 nn))))
+        -2
+        (let ((eh (f64->int ehf)))
+          (if (and (f64= (f64 eh) ehf) (fx>= eh -1) (fx< eh nn)
+                   (or (fx= eh -1) (not (fx= (i64-vec-ref meta (vt-nb eh)) 2))))
+            eh -2)))))
+
+  ;; True in O(1) when val has executed every non-slice node up to and including upto in the current pass.
+  (def- vt-exec-covers? ((val &f64-vec) (meta &i64-vec) (upto i64)) -> bool
+    (let* ((nn (i64-vec-ref meta 3))
+           (eh (vt-val-exec-hi val meta nn)))
+      (if (not (and (fx>= eh 0) (fx>= upto 0) (fx< upto nn))) nil
+        (let ((lns (i64-vec-ref meta (fx+ (vt-nb upto) 6))))
+          (and (fx>= lns 0) (fx<= lns upto) (fx<= lns eh))))))
+
+  ;; Advances exec_hi and proven-finite magnitude bound val[5] in O(1) (binds full 256-bit graph_fp on id=0).
+  (def- vt-val-done-fin-m! ((val !f64-vec) (meta &i64-vec) (id i64) (m f64)) -> !f64-vec
+    (if (f64= (f64-vec-ref val 4) 0.0)
+      (let (((v1 !f64-vec) (f64-vec-set (f64-vec-set val 2 (f64 id)) 5 m))) (if (fx= id 0) (vt-copy-sig5-i64! v1 11 meta 7) v1))
+      val))
+
+  ;; Advances exec_hi with unbounded +Inf sentinel when output magnitude is unbounded.
+  (def- vt-val-done-fin! ((val !f64-vec) (meta &i64-vec) (id i64)) -> !f64-vec (vt-val-done-fin-m! val meta id (f64/ 1.0 0.0)))
+
+  ;; Commits a validated leaf vector node (input / const-vec), proving finiteness and underflow-safe upper bound via L2 norm.
+  (def- vt-val-done-leaf! ((val !f64-vec) (meta &i64-vec) (id i64) (x &f64-vec)) -> !f64-vec
+    (if (not (f64= (f64-vec-ref val 4) 0.0)) val
+      (let* ((nb (vt-nb id)) (doff (i64-vec-ref meta (fx+ nb 3))) (n (i64-vec-ref meta (fx+ nb 4)))
+             (ss (f64-vec-dot x x)) (old-m (f64-vec-ref val 5)) (end (fx+ doff n)))
+        (cond
+          ((f64< ss 1.0e300)
+           (let* ((lm (if (f64< ss 1.0) 1.0 (f64* 1.000000000000001 (f64sqrt ss))))
+                  ((v1 !f64-vec) (vt-val-done-fin-m! val meta id (if (f64> lm old-m) lm old-m))))
+             (vt-arx-hash! v1 (fx+ (fx+ end 1) doff) end (fxor (fxshl id 24) n) 0 0 0 0)))
+          ((vt-all-finite? val doff n)
+           (vt-arx-hash! (vt-val-done-fin-m! val meta id (f64/ 1.0 0.0)) (fx+ (fx+ end 1) doff) end (fxor (fxshl id 24) n) 0 0 0 0))
+          (t (vt-val-fail val))))))
+
+  ;; Commits a validated scalar-const or scalar-parameter node with proven bound m and mixes param p into val[6..10].
+  (def- vt-val-done-param-m! ((val !f64-vec) (meta &i64-vec) (id i64) (p f64) (m f64)) -> !f64-vec
+    (if (f64= (f64-vec-ref val 4) 0.0) (vt-param-arx-hash! (vt-val-done-fin-m! val meta id m) id p) val))
+
+  ;; Commits a validated scalar-parameter node with unbounded +Inf sentinel and mixes param p into val[6..10].
+  (def- vt-val-done-param-fin! ((val !f64-vec) (meta &i64-vec) (id i64) (p f64)) -> !f64-vec (vt-val-done-param-m! val meta id p (f64/ 1.0 0.0)))
+
+  ;; Verifies finiteness of scalar-parameter node id's output lanes [doff..doff+n) and commits param p into val[6..10].
+  (def- vt-val-done-param! ((val !f64-vec) (meta &i64-vec) (id i64) (p f64)) -> !f64-vec
+    (if (not (f64= (f64-vec-ref val 4) 0.0)) val
+      (let ((nb (vt-nb id)))
+        (if (vt-all-finite? val (i64-vec-ref meta (fx+ nb 3)) (i64-vec-ref meta (fx+ nb 4)))
+          (vt-val-done-param-fin! val meta id p) (vt-val-fail val)))))
+
+  ;; Verifies finiteness of intermediate node id's output lanes [doff..doff+n) and commits O(1) watermark metadata.
+  (def- vt-val-done! ((val !f64-vec) (meta &i64-vec) (id i64)) -> !f64-vec
+    (if (not (f64= (f64-vec-ref val 4) 0.0)) val
+      (let ((nb (vt-nb id)))
+        (if (vt-all-finite? val (i64-vec-ref meta (fx+ nb 3)) (i64-vec-ref meta (fx+ nb 4)))
+          (vt-val-done-fin! val meta id) (vt-val-fail val)))))
+
+  ;; Validates meta/val headers, fault flags, capacity, 256-bit graph_fp binding, O(1) monotonic order, and opcode.
+  (def- vt-val-ready? ((val &f64-vec) (meta &i64-vec) (id i64) (want-op i64)) -> bool
+    (and (vt-meta-hdr-ok? meta) (vt-val-hdr-ok? val)
+         (fx= (i64-vec-ref meta 5) 0) (f64= (f64-vec-ref val 4) 0.0)
+         (let ((nn (i64-vec-ref meta 3)) (vu (i64-vec-ref meta 4)))
+           (and (fx>= (fx- (f64-vec-len val) 16) vu) (fx>= id 0) (fx< id nn)
+                (fx= (i64-vec-ref meta (vt-nb id)) want-op)
+                (if (fx= id 0)
+                  (and (f64= (f64-vec-ref val 2) -1.0) (vt-sig5-zero? val 11))
+                  (let ((eh (i64-vec-ref meta (fx+ (vt-nb (fx- id 1)) 6))))
+                    (and (fx>= eh 0) (fx< eh id)
+                         (f64= (f64-vec-ref val 2) (f64 (fxand eh 131071)))
+                         (vt-sig5-eq-i64? val 11 meta 7))))))))
+
+  ;; Shared forward primal helper for leaf vector inputs and constant vectors (op 0 or 1).
+  (def- vt-val-leaf ((v !f64-vec) (m &i64-vec) (id i64) (op i64) (x &f64-vec)) -> !f64-vec
+    (if (not (vt-val-ready? v m id op)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))))
+        (if (fx= (f64-vec-len x) n)
+          (vt-val-done-leaf! (vt-copy-ext! v x doff 0 0 n) m id x)
+          (vt-val-fail v)))))
+
+  ;; Shared forward primal helper for uniform-scalar CONST nodes.
+  (def- vt-val-const ((v !f64-vec) (m &i64-vec) (id i64) (c f64)) -> !f64-vec
+    (if (not (and (vt-val-ready? v m id 1) (vt-fin? c))) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4)))
+             (ac (if (f64< c 0.0) (f64- 0.0 c) c)) (om (f64-vec-ref v 5)))
+        (vt-val-done-param-m! (vt-fill! v doff c 0 n) m id c (if (f64> ac om) ac om)))))
+
+  ;; Commits a bounded scalar result s at doff into val and updates proven magnitude bound val[5].
+  (def- vt-val-done-sc! ((v !f64-vec) (m &i64-vec) (id i64) (doff i64) (s f64) (om f64)) -> !f64-vec
+    (if (vt-fin? s)
+      (let ((as (if (f64< s 0.0) (f64- 0.0 s) s))) (vt-val-done-fin-m! (f64-vec-set v doff s) m id (if (f64> as om) as om)))
+      (vt-val-fail v)))
+
+  ;; Commits a quadratic-growth op (mul/sq) skipping the second scan when om < 1e153.
+  (def- vt-val-done-sq! ((v !f64-vec) (m &i64-vec) (id i64) (om f64)) -> !f64-vec
+    (if (f64< om 1.0e153)
+      (let ((m2 (f64* 1.000000000000001 (f64* om om)))) (vt-val-done-fin-m! v m id (if (f64> m2 om) m2 om)))
+      (vt-val-done! v m id)))
+
+  ;; Commits a bounded scalar-parameter op (scale/rsub/add-const) skipping the second scan when bm < 1e307.
+  (def- vt-val-done-pb! ((v !f64-vec) (m &i64-vec) (id i64) (p f64) (bm f64) (om f64)) -> !f64-vec
+    (if (f64< bm 1.0e307)
+      (let ((bm1 (f64* 1.000000000000001 bm))) (vt-val-done-param-m! v m id p (if (f64> bm1 om) bm1 om)))
+      (vt-val-done-param! v m id p)))
+
+  ;; Executes elementwise add/sub primal (op 3=add, 4=sub; skips second scan when proven overflow-free).
+  (def- vt-val-as ((v !f64-vec) (m &i64-vec) (id i64) (op i64)) -> !f64-vec
+    (if (not (vt-val-ready? v m id op)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (boff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 2))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))) (om (f64-vec-ref v 5))
+             ((v1 !f64-vec) (if (fx= op 3) (vt-add! v doff aoff boff 0 n) (vt-sub! v doff aoff boff 0 n))))
+        (if (f64< om 8.0e307) (vt-val-done-fin-m! v1 m id (f64+ om om)) (vt-val-done! v1 m id)))))
+
+  ;; Shared forward primal dispatcher for elementwise mul/div ops (5=mul, 6=div).
+  (def- vt-val-md ((v !f64-vec) (m &i64-vec) (id i64) (op i64)) -> !f64-vec
+    (if (not (vt-val-ready? v m id op)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (boff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 2))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))))
+        (if (fx= op 5)
+          (let ((om (f64-vec-ref v 5))) (vt-val-done-sq! (vt-mul! v doff aoff boff 0 n) m id om))
+          (let (((v1 !f64-vec) (vt-div! v doff aoff boff 0 n)))
+            (if (vt-div-partials-ok? v1 doff boff 0 n) (vt-val-done-fin! v1 m id) (vt-val-fail v1)))))))
+
+  ;; Executes elementwise square primal for node id (skips second scan when proven overflow-free).
+  (def- vt-val-sq ((v !f64-vec) (m &i64-vec) (id i64)) -> !f64-vec
+    (if (not (vt-val-ready? v m id 7)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))) (om (f64-vec-ref v 5)))
+        (vt-val-done-sq! (vt-sq! v doff aoff 0 n) m id om))))
+
+  ;; Executes elementwise sine primal and saves cosine partial.
+  (def- vt-val-sin ((v !f64-vec) (m &i64-vec) (id i64)) -> !f64-vec
+    (if (not (vt-val-ready? v m id 11)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))) (xoff (i64-vec-ref m (fx+ nb 5)))
+             (om (f64-vec-ref v 5))
+             ((v1 !f64-vec) (if (f64< om 0.785398163397448)
+                              (vt-cos-small! (vt-sin-small! v doff aoff 0 n) xoff aoff 0 n)
+                              (vt-sincos-runs! v doff xoff aoff 0 (fxand n -8) n))))
+        (vt-val-done-fin-m! v1 m id (if (f64> 1.0 om) 1.0 om)))))
+
+  ;; Shared forward primal dispatcher for cold unary ops (10=neg, 12=cos, 13=exp, 14=log, 15=sqrt).
+  (def- vt-val-un ((v !f64-vec) (m &i64-vec) (id i64) (op i64)) -> !f64-vec
+    (if (not (vt-val-ready? v m id op)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4)))
+             (xoff (i64-vec-ref m (fx+ nb 5))) (om (f64-vec-ref v 5)))
+        (cond
+          ((fx= op 10) (vt-val-done-fin-m! (vt-neg-same! v doff aoff 0 n) m id om))
+          ((fx= op 12) (vt-val-done-fin-m! (vt-sincos-runs! v xoff doff aoff 0 (fxand n -8) n) m id (if (f64> 1.0 om) 1.0 om)))
+          ((fx= op 13) (vt-val-done-fin! (vt-exp! v doff aoff 0 n) m id))
+          ((fx= op 14) (vt-val-done-fin! (vt-log! v doff aoff 0 n) m id))
+          (t (let (((v1 !f64-vec) (vt-sqrt! v doff aoff 0 n)))
+               (if (vt-sqrt-partials-ok? v1 doff 0 n) (vt-val-done-fin! v1 m id) (vt-val-fail v1))))))))
+
+  ;; Executes elementwise scalar multiply primal s * a and saves s in val[aux_off].
+  (def- vt-val-scale ((v !f64-vec) (m &i64-vec) (id i64) (s f64)) -> !f64-vec
+    (if (not (and (vt-val-ready? v m id 8) (vt-fin? s))) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))) (om (f64-vec-ref v 5))
+             (as (if (f64< s 0.0) (f64- 0.0 s) s))
+             ((v0 !f64-vec) (f64-vec-set v (i64-vec-ref m (fx+ nb 5)) s)))
+        (vt-val-done-pb! (vt-scale! v0 doff aoff s 0 n) m id s (f64* as om) om))))
+
+  ;; Executes elementwise c - a primal and saves c in val[aux_off].
+  (def- vt-val-rsub ((v !f64-vec) (m &i64-vec) (id i64) (c f64)) -> !f64-vec
+    (if (not (and (vt-val-ready? v m id 9) (vt-fin? c))) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))) (om (f64-vec-ref v 5))
+             (ac (if (f64< c 0.0) (f64- 0.0 c) c))
+             ((v0 !f64-vec) (f64-vec-set v (i64-vec-ref m (fx+ nb 5)) c)))
+        (vt-val-done-pb! (vt-rsub-c! v0 doff aoff c 0 n) m id c (f64+ ac om) om))))
+
+  ;; Shared forward primal dispatcher for cold scalar-parameter ops (18=add-const, 19=pow-const).
+  (def- vt-val-param ((v !f64-vec) (m &i64-vec) (id i64) (op i64) (p f64)) -> !f64-vec
+    (if (not (and (vt-val-ready? v m id op) (vt-fin? p))) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 1))) 3)))
+             (doff (i64-vec-ref m (fx+ nb 3))) (n (i64-vec-ref m (fx+ nb 4))) (om (f64-vec-ref v 5))
+             ((v0 !f64-vec) (f64-vec-set v (i64-vec-ref m (fx+ nb 5)) p)))
+        (if (fx= op 18)
+          (vt-val-done-pb! (vt-add-c! v0 doff aoff p 0 n) m id p (f64+ (if (f64< p 0.0) (f64- 0.0 p) p) om) om)
+          (vt-val-done-param-fin! (vt-pow-c! v0 doff aoff p 0 n) m id p)))))
+
+  ;; Executes scalar sum reduction primal via 8-lane unrolled sum.
+  (def- vt-val-sum ((v !f64-vec) (m &i64-vec) (id i64)) -> !f64-vec
+    (if (not (vt-val-ready? v m id 16)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (ab (vt-nb (i64-vec-ref m (fx+ nb 1)))) (doff (i64-vec-ref m (fx+ nb 3)))
+             (aoff (i64-vec-ref m (fx+ ab 3))) (n (i64-vec-ref m (fx+ ab 4))) (om (f64-vec-ref v 5))
+             (s (vt-sum-8 v aoff (fx+ aoff (fxand n -8)) (fx+ aoff n) 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+        (vt-val-done-sc! v m id doff s om))))
+
+  ;; Executes scalar dot product primal.
+  (def- vt-val-dot ((v !f64-vec) (m &i64-vec) (id i64)) -> !f64-vec
+    (if (not (vt-val-ready? v m id 17)) (vt-val-fail v)
+      (let* ((nb (vt-nb id)) (ab (vt-nb (i64-vec-ref m (fx+ nb 1)))) (doff (i64-vec-ref m (fx+ nb 3)))
+             (aoff (i64-vec-ref m (fx+ ab 3))) (n (i64-vec-ref m (fx+ ab 4))) (om (f64-vec-ref v 5))
+             (s (vt-dot-4 v aoff (i64-vec-ref m (fx+ (vt-nb (i64-vec-ref m (fx+ nb 2))) 3)) 0 (fxand n -4) n 0.0 0.0 0.0 0.0)))
+        (vt-val-done-sc! v m id doff s om))))
+
+  ;; Copies input vector x into recorded INPUT node id and verifies finiteness + 256-bit leaf digest.
+  (def ad-vtape-val-input ((val VtapeVal) (meta &VtapeMeta) (id i64) (x &f64-vec)) -> VtapeVal (make-vtapeval (vt-val-leaf (vtapeval-val val) (vtapemeta-val meta) id 0 x)))
+  ;; Fills recorded CONST node id with uniform finite scalar c.
+  (def ad-vtape-val-const ((val VtapeVal) (meta &VtapeMeta) (id i64) (c f64)) -> VtapeVal (make-vtapeval (vt-val-const (vtapeval-val val) (vtapemeta-val meta) id c)))
+  ;; Copies vector xs into recorded CONST node id and verifies finiteness + 256-bit leaf digest.
+  (def ad-vtape-val-const-vec ((val VtapeVal) (meta &VtapeMeta) (id i64) (xs &f64-vec)) -> VtapeVal (make-vtapeval (vt-val-leaf (vtapeval-val val) (vtapemeta-val meta) id 1 xs)))
+  ;; Executes elementwise addition primal for node id.
+  (def ad-vtape-val-add ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-as (vtapeval-val val) (vtapemeta-val meta) id 3)))
+  ;; Executes elementwise subtraction primal for node id.
+  (def ad-vtape-val-sub ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-as (vtapeval-val val) (vtapemeta-val meta) id 4)))
+  ;; Executes elementwise product primal for node id.
+  (def ad-vtape-val-mul ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-md (vtapeval-val val) (vtapemeta-val meta) id 5)))
+  ;; Executes elementwise division primal for node id with single-pass denominator and partial checks.
+  (def ad-vtape-val-div ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-md (vtapeval-val val) (vtapemeta-val meta) id 6)))
+  ;; Executes elementwise square primal for node id.
+  (def ad-vtape-val-sq ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-sq (vtapeval-val val) (vtapemeta-val meta) id)))
+  ;; Executes elementwise scalar multiply primal s * a and saves s in val[aux_off].
+  (def ad-vtape-val-scale ((val VtapeVal) (meta &VtapeMeta) (id i64) (s f64)) -> VtapeVal (make-vtapeval (vt-val-scale (vtapeval-val val) (vtapemeta-val meta) id s)))
+  ;; Executes elementwise c - a primal and saves c in val[aux_off].
+  (def ad-vtape-val-rsub-const ((val VtapeVal) (meta &VtapeMeta) (id i64) (c f64)) -> VtapeVal (make-vtapeval (vt-val-rsub (vtapeval-val val) (vtapemeta-val meta) id c)))
+  ;; Executes elementwise negation primal for node id (negating finite values stays finite).
+  (def ad-vtape-val-neg ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-un (vtapeval-val val) (vtapemeta-val meta) id 10)))
+  ;; Executes elementwise sine primal and saves cosine partial (per-8-lane Estrin fast path on |x| < pi/4).
+  (def ad-vtape-val-sin ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-sin (vtapeval-val val) (vtapemeta-val meta) id)))
+  ;; Executes elementwise cosine primal and saves sine partial (per-8-lane Estrin fast path on |x| < pi/4).
+  (def ad-vtape-val-cos ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-un (vtapeval-val val) (vtapemeta-val meta) id 12)))
+  ;; Executes elementwise exp(a) primal with overflow/finiteness checking.
+  (def ad-vtape-val-exp ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-un (vtapeval-val val) (vtapemeta-val meta) id 13)))
+  ;; Executes elementwise log(a) primal with strict positivity and partial-finiteness checking.
+  (def ad-vtape-val-log ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-un (vtapeval-val val) (vtapemeta-val meta) id 14)))
+  ;; Executes elementwise sqrt(a) primal with fused single-pass domain and partial checks.
+  (def ad-vtape-val-sqrt ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-un (vtapeval-val val) (vtapemeta-val meta) id 15)))
+  ;; Executes scalar sum reduction primal via 8-lane unrolled sum.
+  (def ad-vtape-val-sum ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-sum (vtapeval-val val) (vtapemeta-val meta) id)))
+  ;; Executes scalar dot product primal.
+  (def ad-vtape-val-dot ((val VtapeVal) (meta &VtapeMeta) (id i64)) -> VtapeVal (make-vtapeval (vt-val-dot (vtapeval-val val) (vtapemeta-val meta) id)))
+  ;; Executes elementwise a + c primal and saves c in val[aux_off].
+  (def ad-vtape-val-add-const ((val VtapeVal) (meta &VtapeMeta) (id i64) (c f64)) -> VtapeVal (make-vtapeval (vt-val-param (vtapeval-val val) (vtapemeta-val meta) id 18 c)))
+  ;; Executes elementwise fixed power a^e primal and saves e in val[aux_off].
+  (def ad-vtape-val-pow-const ((val VtapeVal) (meta &VtapeMeta) (id i64) (e f64)) -> VtapeVal (make-vtapeval (vt-val-param (vtapeval-val val) (vtapemeta-val meta) id 19 e)))
+
+  ;; === Backward Sweep Elementwise Adjoint Accumulation Kernels ===
+
+  ;; Vectorizable in-place scalar add adj[toff+i] += sc.
+  (def- vt-adj-add-sc! ((adj !f64-vec) (toff i64) (sc f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-add-sc! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) sc)) toff sc (fx+ i 1) n)))
+  ;; Vectorizable scalar + vector write adj[toff+i] = sc + adj[doff+i].
+  (def- vt-adj-sc-add! ((adj !f64-vec) (toff i64) (doff i64) (sc f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-sc-add! (f64-vec-set adj (fx+ toff i) (f64+ sc (f64-vec-ref adj (fx+ doff i)))) toff doff sc (fx+ i 1) n)))
+  ;; Vectorizable scalar - vector write adj[toff+i] = sc - adj[doff+i].
+  (def- vt-adj-sc-sub! ((adj !f64-vec) (toff i64) (doff i64) (sc f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-sc-sub! (f64-vec-set adj (fx+ toff i) (f64- sc (f64-vec-ref adj (fx+ doff i)))) toff doff sc (fx+ i 1) n)))
+  ;; Vectorizable vector accumulate adj[toff+i] += adj[doff+i].
+  (def- vt-adj-acc-add! ((adj !f64-vec) (toff i64) (doff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-add! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64-vec-ref adj (fx+ doff i)))) toff doff (fx+ i 1) n)))
+  ;; Vectorizable vector subtract-accumulate adj[toff+i] -= adj[doff+i].
+  (def- vt-adj-acc-sub! ((adj !f64-vec) (toff i64) (doff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-sub! (f64-vec-set adj (fx+ toff i) (f64- (f64-vec-ref adj (fx+ toff i)) (f64-vec-ref adj (fx+ doff i)))) toff doff (fx+ i 1) n)))
+  ;; Vectorizable scaled vector write adj[toff+i] = c + s * adj[doff+i].
+  (def- vt-adj-sc-axpy! ((adj !f64-vec) (toff i64) (doff i64) (c f64) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-sc-axpy! (f64-vec-set adj (fx+ toff i) (f64+ c (f64* s (f64-vec-ref adj (fx+ doff i))))) toff doff c s (fx+ i 1) n)))
+  ;; Vectorizable scaled vector accumulate adj[toff+i] += s * adj[doff+i].
+  (def- vt-adj-acc-scale! ((adj !f64-vec) (toff i64) (doff i64) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-scale! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64* s (f64-vec-ref adj (fx+ doff i))))) toff doff s (fx+ i 1) n)))
+  ;; Vectorizable write adj[toff+i] = (+0.0) + s * adj[doff+i] (canonicalizes -0.0 on untouched zero lanes).
+  (def- vt-adj-set-scale! ((adj !f64-vec) (toff i64) (doff i64) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-set-scale! (f64-vec-set adj (fx+ toff i) (f64+ 0.0 (f64* (f64-vec-ref adj (fx+ doff i)) s))) toff doff s (fx+ i 1) n)))
+  ;; Vectorizable write adj[toff+i] = (+0.0) + s * val[voff+i] (distinct vectors; canonicalizes -0.0).
+  (def- vt-adj-set-sval! ((adj !f64-vec) (val &f64-vec) (toff i64) (voff i64) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-set-sval! (f64-vec-set adj (fx+ toff i) (f64+ 0.0 (f64* s (f64-vec-ref val (fx+ voff i))))) val toff voff s (fx+ i 1) n)))
+  ;; Vectorizable write adj[toff+i] = c + s * val[voff+i] (distinct vectors).
+  (def- vt-adj-sc-sval! ((adj !f64-vec) (val &f64-vec) (toff i64) (voff i64) (c f64) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-sc-sval! (f64-vec-set adj (fx+ toff i) (f64+ c (f64* s (f64-vec-ref val (fx+ voff i))))) val toff voff c s (fx+ i 1) n)))
+  ;; Vectorizable accumulate adj[toff+i] += s * val[voff+i] (distinct vectors).
+  (def- vt-adj-acc-sval! ((adj !f64-vec) (val &f64-vec) (toff i64) (voff i64) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-sval! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64* s (f64-vec-ref val (fx+ voff i))))) val toff voff s (fx+ i 1) n)))
+  ;; Vectorizable write adj[toff+i] = (+0.0) + (m * val[voff+i]) * adj[doff+i] (canonicalizes -0.0).
+  (def- vt-adj-set-vdm! ((adj !f64-vec) (val &f64-vec) (toff i64) (voff i64) (doff i64) (m f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-set-vdm! (f64-vec-set adj (fx+ toff i) (f64+ 0.0 (f64* (f64* m (f64-vec-ref val (fx+ voff i))) (f64-vec-ref adj (fx+ doff i))))) val toff voff doff m (fx+ i 1) n)))
+  ;; Vectorizable write adj[toff+i] = c + (m * val[voff+i]) * adj[doff+i].
+  (def- vt-adj-sc-vdm! ((adj !f64-vec) (val &f64-vec) (toff i64) (voff i64) (doff i64) (c f64) (m f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-sc-vdm! (f64-vec-set adj (fx+ toff i) (f64+ c (f64* (f64* m (f64-vec-ref val (fx+ voff i))) (f64-vec-ref adj (fx+ doff i))))) val toff voff doff c m (fx+ i 1) n)))
+  ;; Vectorizable accumulate adj[toff+i] += (m * val[voff+i]) * adj[doff+i].
+  (def- vt-adj-acc-vdm! ((adj !f64-vec) (val &f64-vec) (toff i64) (voff i64) (doff i64) (m f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-vdm! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64* (f64* m (f64-vec-ref val (fx+ voff i))) (f64-vec-ref adj (fx+ doff i))))) val toff voff doff m (fx+ i 1) n)))
+  ;; Vectorizable accumulate adj[toff+i] += d / val[boff+i] (d uniform scalar).
+  (def- vt-adj-acc-sc-div! ((adj !f64-vec) (val &f64-vec) (toff i64) (boff i64) (d f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-sc-div! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64/ d (f64-vec-ref val (fx+ boff i))))) val toff boff d (fx+ i 1) n)))
+  ;; Vectorizable accumulate adj[toff+i] += adj[doff+i] / val[boff+i].
+  (def- vt-adj-acc-vdiv! ((adj !f64-vec) (val &f64-vec) (toff i64) (boff i64) (doff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-vdiv! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64/ (f64-vec-ref adj (fx+ doff i)) (f64-vec-ref val (fx+ boff i))))) val toff boff doff (fx+ i 1) n)))
+  ;; Vectorizable accumulate adj[toff+i] += (-val[qoff+i] / val[boff+i]) * d (d uniform scalar).
+  (def- vt-adj-acc-divb-sc! ((adj !f64-vec) (val &f64-vec) (toff i64) (qoff i64) (boff i64) (d f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-divb-sc! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64* (f64/ (f64- 0.0 (f64-vec-ref val (fx+ qoff i))) (f64-vec-ref val (fx+ boff i))) d))) val toff qoff boff d (fx+ i 1) n)))
+  ;; Vectorizable accumulate adj[toff+i] += (-val[qoff+i] / val[boff+i]) * adj[doff+i].
+  (def- vt-adj-acc-divb-v! ((adj !f64-vec) (val &f64-vec) (toff i64) (qoff i64) (boff i64) (doff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-divb-v! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64* (f64/ (f64- 0.0 (f64-vec-ref val (fx+ qoff i))) (f64-vec-ref val (fx+ boff i))) (f64-vec-ref adj (fx+ doff i))))) val toff qoff boff doff (fx+ i 1) n)))
+
+  ;; Elementwise sqrt backward preserving exact zero subgradient at 0.0 and exact (0.5 * d) / r parity with DENSE.
+  (def- vt-adj-acc-sqrt! ((adj !f64-vec) (val &f64-vec) (toff i64) (qoff i64)
+                          (d-sc? bool) (d-sc f64) (doff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj
+      (let* ((r (f64-vec-ref val (fx+ qoff i)))
+             (d (if d-sc? d-sc (f64-vec-ref adj (fx+ doff i))))
+             (g (cond
+                  ((f64= r 0.0) (f64* 0.0 d))
+                  ((or (not (f64< d 4.450147717014403e-308)) (not (f64> d -4.450147717014403e-308))) (f64/ (f64* 0.5 d) r))
+                  (t (f64* (f64/ 0.5 r) d)))))
+        (vt-adj-acc-sqrt!
+          (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) g))
+          val toff qoff d-sc? d-sc doff (fx+ i 1) n))))
+
+  ;; Zero-allocation pow-const backward using cached primal val[qoff+i] and fail-closed derivative check.
+  (def- vt-adj-acc-powc! ((adj !f64-vec) (val &f64-vec) (toff i64) (aoff i64) (qoff i64) (e f64)
+                          (d-sc? bool) (d-sc f64) (doff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj
+      (let* ((x (f64-vec-ref val (fx+ aoff i)))
+             (y (f64-vec-ref val (fx+ qoff i)))
+             (dx (vt-powc-deriv x y e)))
+        (if (not (vt-fin? dx))
+          (vt-adj-fail adj)
+          (let ((d (if d-sc? d-sc (f64-vec-ref adj (fx+ doff i)))))
+            (vt-adj-acc-powc!
+              (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64* dx d)))
+              val toff aoff qoff e d-sc? d-sc doff (fx+ i 1) n))))))
+
+  ;; === 2-Mode (Contiguous Dense + 8-Lane Paged Sparse) Zero-Relocation Adjoint Allocator ===
+
+  ;; Returns the starting index of the 21-slot trailer in adj.
+  (defmacro vt-uidx (a) `(fx- (f64-vec-len ,a) 21))
+  ;; True in O(1) when adj's sticky error flag is non-zero (borrowed, uniqueness-safe).
+  (def- vt-adj-err? ((a &f64-vec)) -> bool (not (f64= (f64-vec-ref a (fx- (f64-vec-len a) 15)) 0.0)))
+  ;; Returns the starting index of the per-page intrusive list metadata array p_meta[0..mp).
+  (defmacro vt-pm-base (ac mn) `(fx+ ,ac (fxshl ,mn 2)))
+  ;; True when node tgt is SCALAR with live active range matching [rlo..rlo+rlen) exactly.
+  (defmacro vt-sc-exact? (adj st lo-idx ln-idx rlo rlen)
+    `(and (f64= ,st -2.0) (fx= (f64->int (f64-vec-ref ,adj ,lo-idx)) ,rlo) (fx= (f64->int (f64-vec-ref ,adj ,ln-idx)) ,rlen)))
+  ;; True when node tgt is full-width DENSE (st >= 0, low 3 bits == 000).
+  (defmacro vt-dense-ok? (st) `(and (not (f64< ,st 0.0)) (fx= (fxand (f64->int ,st) 7) 0)))
+  ;; True when node tgt is PAGED (st >= 0, low 3 bits == 010).
+  (defmacro vt-paged-ok? (st) `(and (not (f64< ,st 0.0)) (fx= (fxand (f64->int ,st) 7) 2)))
+  ;; True when [rlo..rlo+rlen) (or its gapless union with SCALAR/BORROWED [olo..ohi)) touches every 8-lane block 0..(vlen-1)>>3.
+  (def- vt-all-blks? ((adj &f64-vec) (st f64) (lo-idx i64) (ln-idx i64) (rlo i64) (rlen i64) (vlen i64)) -> bool
+    (let ((rhi (fx+ rlo rlen))
+          (lastb (fxshr (fx- vlen 1) 3)))
+      (cond
+        ((and (fx= (fxshr rlo 3) 0) (fx= (fxshr (fx- rhi 1) 3) lastb)) t)
+        ((or (f64= st -1.0) (vt-paged-ok? st)) nil)
+        (t
+         (let* ((olo (f64->int (f64-vec-ref adj lo-idx)))
+                (ohi (fx+ olo (f64->int (f64-vec-ref adj ln-idx))))
+                (ulo (if (fx< olo rlo) olo rlo)) (uhi (if (fx> ohi rhi) ohi rhi))
+                (glo (if (fx< ohi rhi) ohi rhi)) (ghi (if (fx> olo rlo) olo rlo)))
+           (and (fx= (fxshr ulo 3) 0) (fx= (fxshr (fx- uhi 1) 3) lastb)
+                (or (fx<= ghi glo) (fx<= (fxshr ghi 3) (fx+ (fxshr (fx- glo 1) 3) 1)))))))))
+  ;; True when remaining worst-case pool demand rem fits in ac alongside current adj_used (proves promotion monotonicity).
+  (defmacro vt-can-promote? (adj ac rem) `(fx<= (fx+ (f64->int (f64-vec-ref ,adj (fx+ (vt-uidx ,adj) 3))) ,rem) ,ac))
+  ;; True when tgt is already DENSE, or can enter/promote to DENSE on all-block write [rlo..rlo+rlen).
+  (defmacro vt-use-dense? (adj st lo-idx ln-idx rlo rlen vlen ac rem)
+    `(or (vt-dense-ok? ,st) (and (vt-all-blks? ,adj ,st ,lo-idx ,ln-idx ,rlo ,rlen ,vlen) (or (not (vt-paged-ok? ,st)) (vt-can-promote? ,adj ,ac ,rem)))))
+
+  ;; Extends node tgt's live bounding range [act_lo, act_lo+act_len) in O(1) to cover [rlo..rlo+rlen).
+  (def- vt-extend-live! ((adj !f64-vec) (lo-idx i64) (ln-idx i64) (rlo i64) (rlen i64)) -> !f64-vec
+    (let* ((olo (f64->int (f64-vec-ref adj lo-idx)))
+           (oln (f64->int (f64-vec-ref adj ln-idx)))
+           (ohi (fx+ olo oln))
+           (rhi (fx+ rlo rlen)))
+      (if (and (fx<= olo rlo) (fx<= rhi ohi)) adj
+        (let ((nlo (if (fx< rlo olo) rlo olo))
+              (nhi (if (fx> rhi ohi) rhi ohi)))
+          (f64-vec-set (f64-vec-set adj lo-idx (f64 nlo)) ln-idx (f64 (fx- nhi nlo)))))))
+
+  ;; Bump-allocates a permanent full-width 8-aligned DENSE slab [used..used+pad8(vlen)) for node tgt, zeroing tail padding.
+  (def- vt-alloc-dense! ((adj !f64-vec) (tgt i64) (vlen i64) (ac i64) (mn i64)) -> !f64-vec
+    (let* ((uidx (vt-uidx adj)) (used-idx (fx+ uidx 3))
+           (used (f64->int (f64-vec-ref adj used-idx)))
+           (cap (vt-pad8 vlen)))
+      (if (or (fx<= vlen 0) (fx> cap ac) (fx> cap (fx- ac used)))
+        (vt-adj-fail adj)
+        (let* (((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set adj (vt-st-idx ac mn tgt) (f64 used))
+                                (vt-lo-idx ac mn tgt) 0.0) (vt-ln-idx ac mn tgt) (f64 vlen)))
+               ((a2 !f64-vec) (f64-vec-set a1 used-idx (f64 (fx+ used cap)))))
+          (vt-fill! a2 (fx+ used vlen) 0.0 0 (fx- cap vlen))))))
+
+  ;; Materializes a partial SCALAR or BORROWED node into a permanent full-width DENSE slab [0..vlen).
+  (def- vt-mat-dense! ((adj !f64-vec) (tgt i64) (vlen i64) (ac i64) (mn i64)) -> !f64-vec
+    (let* ((st-idx (vt-st-idx ac mn tgt)) (st (f64-vec-ref adj st-idx))
+           (olo (f64->int (f64-vec-ref adj (vt-lo-idx ac mn tgt))))
+           (oln (f64->int (f64-vec-ref adj (vt-ln-idx ac mn tgt))))
+           (sc (f64-vec-ref adj (fx+ ac tgt)))
+           ((a1 !f64-vec) (vt-alloc-dense! adj tgt vlen ac mn)))
+      (if (vt-adj-err? a1) a1
+        (let* ((off (f64->int (f64-vec-ref a1 st-idx)))
+               (ohi (fx+ olo oln))
+               ((a2 !f64-vec) (vt-fill! (vt-fill! a1 off 0.0 0 olo) (fx+ off ohi) 0.0 0 (fx- vlen ohi))))
+          (if (f64= st -2.0) (vt-fill! a2 (fx+ off olo) sc 0 oln)
+            (vt-copy-same! a2 (fx+ off olo) (fxand (f64->int st) -8) 0 oln))))))
+
+  ;; Read-only linear probe for page key in epoch-stamped open-addressed table (returns page id >= 0 or -1).
+  (def- vt-ht-probe-ro ((a &f64-vec) (hk i64) (hv i64) (mask i64) (key i64) (ep i64) (s i64) (steps i64)) -> i64
+    (if (fx> steps mask) -1
+      (let ((v (f64->int (f64-vec-ref a (fx+ hv s)))))
+        (cond
+          ((not (fx= (fxshr v 22) ep)) -1)
+          ((fx= (f64->int (f64-vec-ref a (fx+ hk s))) key) (fxand v 4194303))
+          (t (vt-ht-probe-ro a hk hv mask key ep (fxand (fx+ s 1) mask) (fx+ steps 1)))))))
+
+  ;; Looks up 8-lane page id for (id, blk) in O(1) using tape digest salt g0 (returns page id >= 0 or -1 if untouched).
+  (def- vt-page-find ((a &f64-vec) (id i64) (blk i64) (ac i64) (mn i64)) -> i64
+    (let* ((uidx (vt-uidx a))
+           (mp (f64->int (f64-vec-ref a (fx+ uidx 18))))
+           (htc (f64->int (f64-vec-ref a (fx+ uidx 19)))))
+      (if (fx= htc 0) -1
+        (let* ((ep (f64->int (f64-vec-ref a (fx+ uidx 20))))
+               (salt (u64 (f64->int (f64-vec-ref a (fx+ uidx 8)))))
+               (key (fxor (fxshl id 20) blk))
+               (mask (fx- htc 1))
+               (hk (fx+ (vt-pm-base ac mn) mp))
+               (hv (fx+ hk htc)))
+          (vt-ht-probe-ro a hk hv mask key ep (vt-ht-hash key salt mask) 0)))))
+
+  ;; Inserts (key, (ep<<22)|p) into the first non-current-epoch slot of the page hash table (load factor <= 0.5).
+  (def- vt-ht-ins! ((a !f64-vec) (hk i64) (hv i64) (mask i64) (key i64) (ep i64) (val f64) (s i64)) -> !f64-vec
+    (if (not (fx= (fxshr (f64->int (f64-vec-ref a (fx+ hv s))) 22) ep))
+      (f64-vec-set (f64-vec-set a (fx+ hk s) (f64 key)) (fx+ hv s) val)
+      (vt-ht-ins! a hk hv mask key ep val (fxand (fx+ s 1) mask))))
+
+  ;; Allocates one zeroed 8-lane page at adj_used for (tgt, blk), prepends to tgt's intrusive list, and inserts in hash table.
+  (def- vt-page-alloc! ((adj !f64-vec) (tgt i64) (blk i64) (ac i64) (mn i64)) -> !f64-vec
+    (let* ((uidx (vt-uidx adj)) (used-idx (fx+ uidx 3))
+           (used (f64->int (f64-vec-ref adj used-idx))))
+      (if (fx> 8 (fx- ac used))
+        (vt-adj-fail adj)
+        (let* ((p (fxshr used 3))
+               (st-idx (vt-st-idx ac mn tgt)) (st (f64-vec-ref adj st-idx))
+               (prev1 (if (vt-paged-ok? st) (fx+ (fxshr (f64->int st) 3) 1) 0))
+               (pm-base (vt-pm-base ac mn))
+               (mp (f64->int (f64-vec-ref adj (fx+ uidx 18))))
+               (htc (f64->int (f64-vec-ref adj (fx+ uidx 19))))
+               (ep (f64->int (f64-vec-ref adj (fx+ uidx 20))))
+               (salt (u64 (f64->int (f64-vec-ref adj (fx+ uidx 8)))))
+               (key (fxor (fxshl tgt 20) blk)) (mask (fx- htc 1))
+               (hk (fx+ pm-base mp)) (hv (fx+ hk htc))
+               ((a1 !f64-vec) (vt-fill! adj used 0.0 0 8))
+               ((a2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set a1 used-idx (f64 (fx+ used 8)))
+                                (fx+ pm-base p) (f64 (fxor (fxshl blk 22) prev1)))
+                                st-idx (f64 (fxor used 2)))))
+          (vt-ht-ins! a2 hk hv mask key ep (f64 (fxor (fxshl ep 22) p)) (vt-ht-hash key salt mask))))))
+
+  ;; Looks up or allocates the 8-lane page for (tgt, blk) and evaluates body with bound (a-var, poff-var) when valid.
+  (defmacro vt-with-page (adj tgt blk ac mn a-var poff-var body)
+    `(let ((p# (vt-page-find ,adj ,tgt ,blk ,ac ,mn)))
+       (if (fx>= p# 0)
+         (let (((,a-var !f64-vec) ,adj) (,poff-var (fxshl p# 3))) ,body)
+         (let* ((u# (vt-uidx ,adj))
+                (,poff-var (f64->int (f64-vec-ref ,adj (fx+ u# 3))))
+                ((,a-var !f64-vec) (vt-page-alloc! ,adj ,tgt ,blk ,ac ,mn)))
+           (if (vt-adj-err? ,a-var) ,a-var ,body)))))
+
+  ;; Accumulates (mode 0: +v, 1: -v, 2: s*v, 3: +s) into PAGED node tgt over [pos..end) page-by-page.
+  (def- vt-paged-vec! ((adj !f64-vec) (tgt i64) (rlo i64) (pos i64) (end i64)
+                       (src-off i64) (mode i64) (s f64) (ac i64) (mn i64)) -> !f64-vec
+    (if (fx>= pos end) adj
+      (let* ((blk (fxshr pos 3)) (inb (fxand pos 7))
+             (r1 (fx- 8 inb)) (r2 (fx- end pos)) (ch (if (fx< r1 r2) r1 r2))
+             (doff (fx+ src-off (fx- pos rlo))))
+        (vt-with-page adj tgt blk ac mn a1 poff
+          (let* ((w (fx+ poff inb))
+                 ((a2 !f64-vec) (cond ((fx= mode 0) (vt-adj-acc-add! a1 w doff 0 ch))
+                                      ((fx= mode 1) (vt-adj-acc-sub! a1 w doff 0 ch))
+                                      ((fx= mode 2) (vt-adj-acc-scale! a1 w doff s 0 ch))
+                                      (t (vt-adj-add-sc! a1 w s 0 ch)))))
+            (vt-paged-vec! a2 tgt rlo (fx+ pos ch) end src-off mode s ac mn))))))
+
+  ;; Accumulates (mult * val[voff+k]) * d into PAGED node tgt over [pos..end).
+  (def- vt-paged-val! ((adj !f64-vec) (val &f64-vec) (tgt i64) (rlo i64) (pos i64) (end i64)
+                       (voff i64) (d-sc? bool) (d-sc f64) (src-off i64) (mult f64) (ac i64) (mn i64)) -> !f64-vec
+    (if (fx>= pos end) adj
+      (let* ((blk (fxshr pos 3)) (inb (fxand pos 7))
+             (r1 (fx- 8 inb)) (r2 (fx- end pos)) (ch (if (fx< r1 r2) r1 r2))
+             (k (fx- pos rlo)) (vo (fx+ voff k)) (doff (fx+ src-off k)))
+        (vt-with-page adj tgt blk ac mn a1 poff
+          (let* ((w (fx+ poff inb))
+                 ((a2 !f64-vec) (cond
+                                  ((and d-sc? (not (vt-fin? (f64* mult d-sc))))
+                                   (vt-adj-acc-vdm-sc! a1 val w vo mult d-sc 0 ch))
+                                  (d-sc? (vt-adj-acc-sval! a1 val w vo (f64* mult d-sc) 0 ch))
+                                  (t (vt-adj-acc-vdm! a1 val w vo doff mult 0 ch)))))
+            (vt-paged-val! a2 val tgt rlo (fx+ pos ch) end voff d-sc? d-sc src-off mult ac mn))))))
+
+  ;; Accumulates special backward op (0:div-a/log, 1:div-b, 2:sqrt, 3:pow-const) into PAGED node tgt over [pos..end).
+  (def- vt-paged-spec! ((adj !f64-vec) (val &f64-vec) (tgt i64) (rlo i64) (pos i64) (end i64)
+                        (kind i64) (p1 i64) (p2 i64) (ep f64) (d-sc? bool) (d-sc f64)
+                        (src-off i64) (ac i64) (mn i64)) -> !f64-vec
+    (if (fx>= pos end) adj
+      (let* ((blk (fxshr pos 3)) (inb (fxand pos 7))
+             (r1 (fx- 8 inb)) (r2 (fx- end pos)) (ch (if (fx< r1 r2) r1 r2))
+             (k (fx- pos rlo)) (o1 (fx+ p1 k)) (o2 (fx+ p2 k)) (doff (fx+ src-off k)))
+        (vt-with-page adj tgt blk ac mn a1 poff
+          (let* ((w (fx+ poff inb))
+                 ((a2 !f64-vec)
+                  (cond
+                    ((fx= kind 0) (if d-sc? (vt-adj-acc-sc-div! a1 val w o1 d-sc 0 ch) (vt-adj-acc-vdiv! a1 val w o1 doff 0 ch)))
+                    ((fx= kind 1) (if d-sc? (vt-adj-acc-divb-sc! a1 val w o1 o2 d-sc 0 ch) (vt-adj-acc-divb-v! a1 val w o1 o2 doff 0 ch)))
+                    ((fx= kind 2) (vt-adj-acc-sqrt! a1 val w o1 d-sc? d-sc doff 0 ch))
+                    (t (vt-adj-acc-powc! a1 val w o1 o2 ep d-sc? d-sc doff 0 ch)))))
+            (if (vt-adj-err? a2) a2
+              (vt-paged-spec! a2 val tgt rlo (fx+ pos ch) end kind p1 p2 ep d-sc? d-sc src-off ac mn)))))))
+
+  ;; Prepares node tgt for PAGED writes covering [rlo..rlo+rlen), materializing SCALAR/BORROWED into 8-lane pages if needed.
+  (def- vt-mat-paged! ((adj !f64-vec) (tgt i64) (rlo i64) (rlen i64) (ac i64) (mn i64)) -> !f64-vec
+    (let* ((st-idx (vt-st-idx ac mn tgt)) (lo-idx (vt-lo-idx ac mn tgt)) (ln-idx (vt-ln-idx ac mn tgt))
+           (st (f64-vec-ref adj st-idx)))
+      (cond
+        ((f64= st -1.0) (f64-vec-set (f64-vec-set adj lo-idx (f64 rlo)) ln-idx (f64 rlen)))
+        ((vt-paged-ok? st) (vt-extend-live! adj lo-idx ln-idx rlo rlen))
+        (t
+         (let* ((olo (f64->int (f64-vec-ref adj lo-idx))) (oln (f64->int (f64-vec-ref adj ln-idx)))
+                (sc? (f64= st -2.0)) (sc (if sc? (f64-vec-ref adj (fx+ ac tgt)) 1.0))
+                (src (if sc? 0 (fxand (f64->int st) -8)))
+                ((a1 !f64-vec) (vt-paged-vec! (f64-vec-set adj st-idx -1.0) tgt olo olo (fx+ olo oln) src (if sc? 3 0) sc ac mn)))
+           (if (vt-adj-err? a1) a1 (vt-extend-live! a1 lo-idx ln-idx rlo rlen)))))))
+
+  ;; Scatters a PAGED node's touched 8-lane pages into a newly zeroed DENSE slab at [toff..toff+vlen).
+  (def- vt-scatter-pages! ((adj !f64-vec) (toff i64) (p i64) (pm-base i64) (vlen i64)) -> !f64-vec
+    (let* ((pm (f64->int (f64-vec-ref adj (fx+ pm-base p))))
+           (blk (fxshr pm 22)) (next1 (fxand pm 4194303))
+           (seg-lo (fxshl blk 3)) (rem (fx- vlen seg-lo))
+           (seg-len (if (fx< rem 8) rem 8))
+           ((a1 !f64-vec) (vt-copy-same! adj (fx+ toff seg-lo) (fxshl p 3) 0 seg-len)))
+      (if (fx= next1 0) a1 (vt-scatter-pages! a1 toff (fx- next1 1) pm-base vlen))))
+
+  ;; Promotes a PAGED node tgt to DENSE when adj_used + rem_pad8 <= ac (proven monotonic in ac).
+  (def- vt-promote-dense! ((adj !f64-vec) (tgt i64) (vlen i64) (ac i64) (mn i64)) -> !f64-vec
+    (let* ((st-idx (vt-st-idx ac mn tgt))
+           (head-p (fxshr (f64->int (f64-vec-ref adj st-idx)) 3))
+           ((a1 !f64-vec) (vt-alloc-dense! adj tgt vlen ac mn)))
+      (if (vt-adj-err? a1) a1
+        (let* ((toff (f64->int (f64-vec-ref a1 st-idx)))
+               ((a2 !f64-vec) (vt-fill! a1 toff 0.0 0 vlen)))
+          (vt-scatter-pages! a2 toff head-p (vt-pm-base ac mn) vlen)))))
+
+  ;; Prepares tgt as DENSE (allocating, materializing SCALAR/BORROWED, or promoting PAGED); returns err-flagged adj on OOM.
+  (def- vt-prep-dense! ((adj !f64-vec) (tgt i64) (vlen i64) (ac i64) (mn i64)) -> !f64-vec
+    (let ((st (f64-vec-ref adj (vt-st-idx ac mn tgt))))
+      (cond
+        ((vt-dense-ok? st) adj)
+        ((f64= st -1.0)
+         (let (((a0 !f64-vec) (vt-alloc-dense! adj tgt vlen ac mn)))
+           (if (vt-adj-err? a0) a0
+             (let ((w0 (f64->int (f64-vec-ref a0 (vt-st-idx ac mn tgt))))) (vt-fill! a0 w0 0.0 0 vlen)))))
+        ((vt-paged-ok? st) (vt-promote-dense! adj tgt vlen ac mn))
+        (t (vt-mat-dense! adj tgt vlen ac mn)))))
+
+  ;; Allocates a full-width DENSE slab for tgt and evaluates body with bound (a-var, w-var) when valid.
+  (defmacro vt-with-dense (adj tgt vlen ac mn a-var w-var body)
+    `(let (((,a-var !f64-vec) (vt-alloc-dense! ,adj ,tgt ,vlen ,ac ,mn)))
+       (if (vt-adj-err? ,a-var) ,a-var
+         (let ((,w-var (f64->int (f64-vec-ref ,a-var (vt-st-idx ,ac ,mn ,tgt))))) ,body))))
+
+  ;; Adds uniform scalar sc to node tgt[rlo..rlo+rlen) (ZERO->SCALAR, matching SCALAR, DENSE direct/promote, else PAGED).
+  (def- vt-add-scalar-rng! ((adj !f64-vec) (tgt i64) (vlen i64) (rlo i64) (rlen i64) (sc f64) (ac i64) (mn i64) (rem i64)) -> !f64-vec
+    (let* ((st-idx (vt-st-idx ac mn tgt)) (lo-idx (vt-lo-idx ac mn tgt)) (ln-idx (vt-ln-idx ac mn tgt))
+           (sc-idx (fx+ ac tgt)) (st (f64-vec-ref adj st-idx)))
+      (cond
+        ((f64= st -1.0)
+         (let (((a1 !f64-vec) (f64-vec-set (f64-vec-set adj sc-idx (f64+ 0.0 sc)) st-idx -2.0)))
+           (f64-vec-set (f64-vec-set a1 lo-idx (f64 rlo)) ln-idx (f64 rlen))))
+        ((vt-sc-exact? adj st lo-idx ln-idx rlo rlen) (f64-vec-set adj sc-idx (f64+ (f64-vec-ref adj sc-idx) sc)))
+        ((vt-use-dense? adj st lo-idx ln-idx rlo rlen vlen ac rem)
+         (let (((a1 !f64-vec) (vt-prep-dense! adj tgt vlen ac mn)))
+           (if (vt-adj-err? a1) a1 (let ((w (fx+ (f64->int (f64-vec-ref a1 st-idx)) rlo))) (vt-adj-add-sc! a1 w sc 0 rlen)))))
+        (t
+         (let (((a1 !f64-vec) (vt-mat-paged! adj tgt rlo rlen ac mn)))
+           (if (vt-adj-err? a1) a1 (vt-paged-vec! a1 tgt rlo rlo (fx+ rlo rlen) 0 3 sc ac mn)))))))
+
+  ;; Adds vec (mode 0: +v, 1: -v, 2: s*v) from src-off into tgt[rlo..rlo+rlen) (O(1) CoW borrow when borrow? & ZERO).
+  (def- vt-add-vec-rng! ((adj !f64-vec) (tgt i64) (vlen i64) (rlo i64) (rlen i64)
+                         (src-off i64) (mode i64) (s f64) (borrow? bool) (ac i64) (mn i64) (rem i64)) -> !f64-vec
+    (let* ((st-idx (vt-st-idx ac mn tgt)) (lo-idx (vt-lo-idx ac mn tgt)) (ln-idx (vt-ln-idx ac mn tgt))
+           (st (f64-vec-ref adj st-idx)) (full? (and (fx= rlo 0) (fx= rlen vlen))))
+      (cond
+        ((and borrow? full? (fx= mode 0) (f64= st -1.0))
+         (let (((a1 !f64-vec) (f64-vec-set (f64-vec-set adj st-idx (f64 (fxor src-off 4))) lo-idx 0.0)))
+           (f64-vec-set a1 ln-idx (f64 vlen))))
+        ((and full? (f64= st -1.0))
+         (vt-with-dense adj tgt vlen ac mn a1 w
+           (cond ((fx= mode 0) (vt-copy-same! a1 w src-off 0 vlen))
+                 ((fx= mode 1) (vt-neg-same! a1 w src-off 0 vlen))
+                 (t (vt-adj-set-scale! a1 w src-off s 0 vlen)))))
+        ((and full? (vt-sc-exact? adj st lo-idx ln-idx 0 vlen))
+         (vt-with-dense adj tgt vlen ac mn a1 w
+           (let ((c (f64-vec-ref a1 (fx+ ac tgt))))
+             (cond ((fx= mode 0) (vt-adj-sc-add! a1 w src-off c 0 vlen))
+                   ((fx= mode 1) (vt-adj-sc-sub! a1 w src-off c 0 vlen))
+                   (t (vt-adj-sc-axpy! a1 w src-off c s 0 vlen))))))
+        ((vt-use-dense? adj st lo-idx ln-idx rlo rlen vlen ac rem)
+         (let (((a1 !f64-vec) (vt-prep-dense! adj tgt vlen ac mn)))
+           (if (vt-adj-err? a1) a1
+             (let ((w (fx+ (f64->int (f64-vec-ref a1 st-idx)) rlo)))
+               (cond ((fx= mode 0) (vt-adj-acc-add! a1 w src-off 0 rlen))
+                     ((fx= mode 1) (vt-adj-acc-sub! a1 w src-off 0 rlen))
+                     (t (vt-adj-acc-scale! a1 w src-off s 0 rlen)))))))
+        (t
+         (let (((a1 !f64-vec) (vt-mat-paged! adj tgt rlo rlen ac mn)))
+           (if (vt-adj-err? a1) a1 (vt-paged-vec! a1 tgt rlo rlo (fx+ rlo rlen) src-off mode s ac mn)))))))
+
+  ;; Vectorizable accumulate adj[toff+i] += (m * val[voff+i]) * d without premultiplying m * d (safe when |d| > DBL_MAX/2).
+  (def- vt-adj-acc-vdm-sc! ((adj !f64-vec) (val &f64-vec) (toff i64) (voff i64) (m f64) (d f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) adj (vt-adj-acc-vdm-sc! (f64-vec-set adj (fx+ toff i) (f64+ (f64-vec-ref adj (fx+ toff i)) (f64* (f64* m (f64-vec-ref val (fx+ voff i))) d))) val toff voff m d (fx+ i 1) n)))
+
+  ;; Adds (mult * val[voff..voff+rlen)) * d into node tgt[rlo..rlo+rlen) (canonical +0.0 on untouched zero lanes).
+  (def- vt-add-mul-val! ((adj !f64-vec) (val &f64-vec) (tgt i64) (vlen i64) (rlo i64) (rlen i64) (voff i64)
+                         (d-sc? bool) (d-sc f64) (src-off i64) (mult f64) (ac i64) (mn i64) (rem i64)) -> !f64-vec
+    (let* ((st-idx (vt-st-idx ac mn tgt)) (lo-idx (vt-lo-idx ac mn tgt)) (ln-idx (vt-ln-idx ac mn tgt))
+           (st (f64-vec-ref adj st-idx)) (full? (and (fx= rlo 0) (fx= rlen vlen)))
+           (ovf? (and d-sc? (not (vt-fin? (f64* mult d-sc))))))
+      (cond
+        ((and full? (not ovf?) (f64= st -1.0))
+         (vt-with-dense adj tgt vlen ac mn a1 w
+           (if d-sc?
+             (let ((s (f64* mult d-sc)))
+               (if (f64= s 1.0) (vt-copy-ext-canon! a1 val w voff 0 vlen)
+                 (vt-adj-set-sval! a1 val w voff s 0 vlen)))
+             (vt-adj-set-vdm! a1 val w voff src-off mult 0 vlen))))
+        ((and full? (not ovf?) (vt-sc-exact? adj st lo-idx ln-idx 0 vlen))
+         (vt-with-dense adj tgt vlen ac mn a1 w
+           (let ((c (f64-vec-ref a1 (fx+ ac tgt))))
+             (if d-sc? (vt-adj-sc-sval! a1 val w voff c (f64* mult d-sc) 0 vlen)
+               (vt-adj-sc-vdm! a1 val w voff src-off c mult 0 vlen)))))
+        ((vt-use-dense? adj st lo-idx ln-idx rlo rlen vlen ac rem)
+         (let (((a1 !f64-vec) (vt-prep-dense! adj tgt vlen ac mn)))
+           (if (vt-adj-err? a1) a1
+             (let ((w (fx+ (f64->int (f64-vec-ref a1 st-idx)) rlo)))
+               (cond (ovf? (vt-adj-acc-vdm-sc! a1 val w voff mult d-sc 0 rlen))
+                     (d-sc? (vt-adj-acc-sval! a1 val w voff (f64* mult d-sc) 0 rlen))
+                     (t (vt-adj-acc-vdm! a1 val w voff src-off mult 0 rlen)))))))
+        (t
+         (let (((a1 !f64-vec) (vt-mat-paged! adj tgt rlo rlen ac mn)))
+           (if (vt-adj-err? a1) a1
+             (vt-paged-val! a1 val tgt rlo rlo (fx+ rlo rlen) voff d-sc? d-sc src-off mult ac mn)))))))
+
+  ;; Propagates slice child's active range [sl-off+c-lo..+c-len) into parent lazily in O(1) when ZERO (scalar or CoW borrow).
+  (def- vt-add-slice! ((adj !f64-vec) (parent i64) (plen i64) (sl-off i64) (c-lo i64) (c-len i64)
+                       (d-sc? bool) (d-sc f64) (src-off i64) (borrow? bool) (ac i64) (mn i64) (rem i64)) -> !f64-vec
+    (let* ((p-lo (fx+ sl-off c-lo)) (st-idx (vt-st-idx ac mn parent)) (st (f64-vec-ref adj st-idx)))
+      (cond
+        (d-sc? (vt-add-scalar-rng! adj parent plen p-lo c-len d-sc ac mn rem))
+        ((and borrow? (f64= st -1.0))
+         (let (((a1 !f64-vec) (f64-vec-set (f64-vec-set adj st-idx (f64 (fxor src-off 4))) (vt-lo-idx ac mn parent) (f64 p-lo))))
+           (f64-vec-set a1 (vt-ln-idx ac mn parent) (f64 c-len))))
+        (t (vt-add-vec-rng! adj parent plen p-lo c-len src-off 0 1.0 nil ac mn rem)))))
+
+  ;; Dispatches one special backward accumulation (kind 0:div-a/log, 1:div-b, 2:sqrt, 3:powc) on DENSE or PAGED tgt.
+  (def- vt-apply-spec! ((adj !f64-vec) (val &f64-vec) (tgt i64) (vlen i64) (c-lo i64) (c-len i64)
+                        (kind i64) (p1 i64) (p2 i64) (ep f64) (d-sc? bool) (d-sc f64)
+                        (src-off i64) (ac i64) (mn i64) (rem i64)) -> !f64-vec
+    (let* ((st-idx (vt-st-idx ac mn tgt)) (st (f64-vec-ref adj st-idx)))
+      (if (vt-use-dense? adj st (vt-lo-idx ac mn tgt) (vt-ln-idx ac mn tgt) c-lo c-len vlen ac rem)
+        (let (((a1 !f64-vec) (vt-prep-dense! adj tgt vlen ac mn)))
+          (if (vt-adj-err? a1) a1
+            (let ((w (fx+ (f64->int (f64-vec-ref a1 st-idx)) c-lo)))
+              (cond
+                ((fx= kind 0) (if d-sc? (vt-adj-acc-sc-div! a1 val w p1 d-sc 0 c-len) (vt-adj-acc-vdiv! a1 val w p1 src-off 0 c-len)))
+                ((fx= kind 1) (if d-sc? (vt-adj-acc-divb-sc! a1 val w p1 p2 d-sc 0 c-len) (vt-adj-acc-divb-v! a1 val w p1 p2 src-off 0 c-len)))
+                ((fx= kind 2)
+                 (if (and d-sc? (or (not (f64< d-sc 4.450147717014403e-308)) (not (f64> d-sc -4.450147717014403e-308)))
+                          (f64> (vt-min-r val p1 (fx+ p1 c-len) (f64-vec-ref val p1)) 0.0))
+                   (vt-adj-acc-sc-div! a1 val w p1 (f64* 0.5 d-sc) 0 c-len)
+                   (vt-adj-acc-sqrt! a1 val w p1 d-sc? d-sc src-off 0 c-len)))
+                (t (vt-adj-acc-powc! a1 val w p1 p2 ep d-sc? d-sc src-off 0 c-len))))))
+        (let (((a1 !f64-vec) (vt-mat-paged! adj tgt c-lo c-len ac mn)))
+          (if (vt-adj-err? a1) a1
+            (vt-paged-spec! a1 val tgt c-lo c-lo (fx+ c-lo c-len) kind p1 p2 ep d-sc? d-sc src-off ac mn))))))
+
+  ;; Dispatches backward VJP propagation for division, log, sqrt, and pow-const nodes over active range [c-lo..c-lo+c-len).
+  (def- vt-bwd-special! ((adj !f64-vec) (meta &i64-vec) (val &f64-vec) (op i64) (a i64) (b i64)
+                         (voff i64) (vlen i64) (xoff i64) (d-sc? bool) (d-sc f64) (src-off i64)
+                         (c-lo i64) (c-len i64) (ac i64) (mn i64) (rem i64)) -> !f64-vec
+    (let ((aoff (fx+ (i64-vec-ref meta (fx+ (vt-nb a) 3)) c-lo)) (qoff (fx+ voff c-lo)))
+      (cond
+        ((fx= op 6)
+         (let ((boff (fx+ (i64-vec-ref meta (fx+ (vt-nb b) 3)) c-lo)))
+           (if (fx= a b)
+             (if (if d-sc? (vt-fin? d-sc) (vt-all-finite? adj src-off c-len)) adj (vt-adj-fail adj))
+             (let (((a1 !f64-vec) (vt-apply-spec! adj val a vlen c-lo c-len 0 boff 0 0.0 d-sc? d-sc src-off ac mn rem)))
+               (if (vt-adj-err? a1) a1
+                 (vt-apply-spec! a1 val b vlen c-lo c-len 1 qoff boff 0.0 d-sc? d-sc src-off ac mn rem))))))
+        ((fx= op 14) (vt-apply-spec! adj val a vlen c-lo c-len 0 aoff 0 0.0 d-sc? d-sc src-off ac mn rem))
+        ((fx= op 15) (vt-apply-spec! adj val a vlen c-lo c-len 2 qoff 0 0.0 d-sc? d-sc src-off ac mn rem))
+        (t (vt-apply-spec! adj val a vlen c-lo c-len 3 aoff qoff (f64-vec-ref val xoff) d-sc? d-sc src-off ac mn rem)))))
+
+  ;; Dispatches one active node's backward VJP rule over [c-lo..c-lo+c-len) into its operand adjoint(s).
+  (def- vt-bwd-step! ((adj !f64-vec) (meta &i64-vec) (val &f64-vec) (i i64)
+                      (d-sc? bool) (d-sc f64) (src-off i64) (borrow? bool)
+                      (c-lo i64) (c-len i64) (ac i64) (mn i64) (rem i64)) -> !f64-vec
+    (let* ((nb (vt-nb i)) (op (i64-vec-ref meta nb))
+           (a (i64-vec-ref meta (fx+ nb 1))) (b (i64-vec-ref meta (fx+ nb 2)))
+           (voff (i64-vec-ref meta (fx+ nb 3))) (vlen (i64-vec-ref meta (fx+ nb 4)))
+           (xoff (i64-vec-ref meta (fx+ nb 5))))
+      (cond
+        ((or (fx= op 0) (fx= op 1))
+         (if (if d-sc? (vt-fin? d-sc) (vt-all-finite? adj src-off c-len)) adj (vt-adj-fail adj)))
+        ((fx= op 2) (vt-add-slice! adj a (i64-vec-ref meta (fx+ (vt-nb a) 4)) b c-lo c-len d-sc? d-sc src-off borrow? ac mn rem))
+        ((fx= op 3)
+         (if d-sc?
+           (vt-add-scalar-rng! (vt-add-scalar-rng! adj a vlen c-lo c-len d-sc ac mn rem) b vlen c-lo c-len d-sc ac mn rem)
+           (vt-add-vec-rng! (vt-add-vec-rng! adj a vlen c-lo c-len src-off 0 1.0 borrow? ac mn rem) b vlen c-lo c-len src-off 0 1.0 borrow? ac mn rem)))
+        ((fx= op 4)
+         (cond
+           ((fx= a b) (if (if d-sc? (vt-fin? d-sc) (vt-all-finite? adj src-off c-len)) adj (vt-adj-fail adj)))
+           (d-sc?
+            (vt-add-scalar-rng! (vt-add-scalar-rng! adj a vlen c-lo c-len d-sc ac mn rem) b vlen c-lo c-len (f64- 0.0 d-sc) ac mn rem))
+           (t (vt-add-vec-rng! (vt-add-vec-rng! adj a vlen c-lo c-len src-off 0 1.0 borrow? ac mn rem) b vlen c-lo c-len src-off 1 1.0 nil ac mn rem))))
+        ((fx= op 5)
+         (let ((aoff (fx+ (i64-vec-ref meta (fx+ (vt-nb a) 3)) c-lo))
+               (boff (fx+ (i64-vec-ref meta (fx+ (vt-nb b) 3)) c-lo)))
+           (vt-add-mul-val! (vt-add-mul-val! adj val a vlen c-lo c-len boff d-sc? d-sc src-off 1.0 ac mn rem)
+             val b vlen c-lo c-len aoff d-sc? d-sc src-off 1.0 ac mn rem)))
+        ((fx= op 7)
+         (vt-add-mul-val! adj val a vlen c-lo c-len (fx+ (i64-vec-ref meta (fx+ (vt-nb a) 3)) c-lo) d-sc? d-sc src-off 2.0 ac mn rem))
+        ((fx= op 8)
+         (let ((s (f64-vec-ref val xoff)))
+           (cond
+             ((f64= s 0.0) (if (if d-sc? (vt-fin? d-sc) (vt-all-finite? adj src-off c-len)) adj (vt-adj-fail adj)))
+             (d-sc? (vt-add-scalar-rng! adj a vlen c-lo c-len (f64* s d-sc) ac mn rem))
+             (t (vt-add-vec-rng! adj a vlen c-lo c-len src-off 2 s nil ac mn rem)))))
+        ((or (fx= op 9) (fx= op 10))
+         (if d-sc? (vt-add-scalar-rng! adj a vlen c-lo c-len (f64- 0.0 d-sc) ac mn rem)
+           (vt-add-vec-rng! adj a vlen c-lo c-len src-off 1 1.0 nil ac mn rem)))
+        ((fx= op 11) (vt-add-mul-val! adj val a vlen c-lo c-len (fx+ xoff c-lo) d-sc? d-sc src-off 1.0 ac mn rem))
+        ((fx= op 12) (vt-add-mul-val! adj val a vlen c-lo c-len (fx+ xoff c-lo) d-sc? d-sc src-off -1.0 ac mn rem))
+        ((fx= op 13) (vt-add-mul-val! adj val a vlen c-lo c-len (fx+ voff c-lo) d-sc? d-sc src-off 1.0 ac mn rem))
+        ((fx= op 16)
+         (let ((ds (if d-sc? d-sc (f64-vec-ref adj src-off)))
+               (na (i64-vec-ref meta (fx+ (vt-nb a) 4))))
+           (if (vt-fin? ds) (vt-add-scalar-rng! adj a na 0 na ds ac mn rem) (vt-adj-fail adj))))
+        ((fx= op 17)
+         (let* ((ds (if d-sc? d-sc (f64-vec-ref adj src-off)))
+                (ab (vt-nb a)) (aoff (i64-vec-ref meta (fx+ ab 3))) (na (i64-vec-ref meta (fx+ ab 4)))
+                (boff (i64-vec-ref meta (fx+ (vt-nb b) 3))))
+           (if (vt-fin? ds)
+             (vt-add-mul-val! (vt-add-mul-val! adj val a na 0 na boff t ds 0 1.0 ac mn rem)
+               val b na 0 na aoff t ds 0 1.0 ac mn rem)
+             (vt-adj-fail adj))))
+        ((fx= op 18)
+         (if d-sc? (vt-add-scalar-rng! adj a vlen c-lo c-len d-sc ac mn rem)
+           (vt-add-vec-rng! adj a vlen c-lo c-len src-off 0 1.0 borrow? ac mn rem)))
+        (t (vt-bwd-special! adj meta val op a b voff vlen xoff d-sc? d-sc src-off c-lo c-len ac mn rem)))))
+
+  ;; Advances lo while adj[base+lo] is exact +0.0 (bits == 0; preserves -0.0, NaN, Inf).
+  (def- vt-trim-lo ((a &f64-vec) (base i64) (lo i64) (hi i64)) -> i64
+    (if (or (fx>= lo hi) (not (u64= (f64->bits (f64-vec-ref a (fx+ base lo))) (u64 0)))) lo
+      (vt-trim-lo a base (fx+ lo 1) hi)))
+
+  ;; Retreats hi while adj[base+hi-1] is exact +0.0 (bits == 0; preserves -0.0, NaN, Inf).
+  (def- vt-trim-hi ((a &f64-vec) (base i64) (lo i64) (hi i64)) -> i64
+    (if (or (fx<= hi lo) (not (u64= (f64->bits (f64-vec-ref a (fx+ base (fx- hi 1)))) (u64 0)))) hi
+      (vt-trim-hi a base lo (fx- hi 1))))
+
+  ;; Walks a PAGED node's intrusive 8-lane page list, clipping to live range & trimming +0.0 padding before dispatching.
+  (def- vt-sweep-paged! ((adj !f64-vec) (meta &i64-vec) (val &f64-vec) (i i64) (w-src i64)
+                         (act-lo i64) (act-hi i64) (p i64) (pm-base i64) (ac i64) (mn i64) (eidx i64) (rem i64)) -> !f64-vec
+    (if (not (f64= (f64-vec-ref adj eidx) 0.0)) adj
+      (let* ((pm (f64->int (f64-vec-ref adj (fx+ pm-base p))))
+             (blk (fxshr pm 22)) (next1 (fxand pm 4194303))
+             (seg-lo (fxshl blk 3)) (rrem (fx- w-src seg-lo))
+             (seg-hi (fx+ seg-lo (if (fx< rrem 8) rrem 8)))
+             (lo0 (if (fx> seg-lo act-lo) seg-lo act-lo))
+             (hi0 (if (fx< seg-hi act-hi) seg-hi act-hi))
+             ((a1 !f64-vec)
+              (if (fx>= lo0 hi0) adj
+                (let* ((pbase (fxshl p 3)) (b-end (fx- hi0 seg-lo))
+                       (b-lo (vt-trim-lo adj pbase (fx- lo0 seg-lo) b-end)))
+                  (if (fx>= b-lo b-end) adj
+                    (let ((b-hi (vt-trim-hi adj pbase b-lo b-end)))
+                      (vt-bwd-step! adj meta val i nil 0.0 (fx+ pbase b-lo)
+                        (and (fx= next1 0) (fx= b-lo 0)) (fx+ seg-lo b-lo) (fx- b-hi b-lo) ac mn rem)))))))
+        (if (fx= next1 0) a1
+          (vt-sweep-paged! a1 meta val i w-src act-lo act-hi (fx- next1 1) pm-base ac mn eidx rem)))))
+
+  ;; Computes sum_{k=0}^{i} pad8(vlen(k)) as a monotonic upper bound on remaining worst-case pool demand.
+  (def- vt-sum-pad8 ((m &i64-vec) (i i64) (acc i64)) -> i64
+    (if (fx< i 0) acc
+      (vt-sum-pad8 m (fx- i 1) (fx+ acc (vt-pad8 (i64-vec-ref m (fx+ (vt-nb i) 4)))))))
+
+  ;; Walks validated vector nodes from i down to 0, propagating non-zero adjoints and normalizing internal CoW borrow tags.
+  (def- vt-sweep-loop! ((adj !f64-vec) (meta &i64-vec) (val &f64-vec) (i i64)
+                        (ac i64) (mn i64) (eidx i64) (rem i64)) -> !f64-vec
+    (cond
+      ((fx< i 0) adj)
+      ((not (f64= (f64-vec-ref adj eidx) 0.0)) adj)
+      (t
+       (let* ((st-idx (vt-st-idx ac mn i)) (st (f64-vec-ref adj st-idx))
+              (w-src (i64-vec-ref meta (fx+ (vt-nb i) 4)))
+              (rem1 (fx- rem (vt-pad8 w-src))))
+         (cond
+           ((f64= st -1.0) (vt-sweep-loop! adj meta val (fx- i 1) ac mn eidx rem1))
+           ((f64= st -2.0)
+            (let ((ds (f64-vec-ref adj (fx+ ac i)))
+                  (c-lo (f64->int (f64-vec-ref adj (vt-lo-idx ac mn i))))
+                  (c-len (f64->int (f64-vec-ref adj (vt-ln-idx ac mn i)))))
+              (cond
+                ((not (vt-fin? ds)) (vt-adj-fail adj))
+                ((f64= ds 0.0) (vt-sweep-loop! adj meta val (fx- i 1) ac mn eidx rem1))
+                (t (vt-sweep-loop! (vt-bwd-step! adj meta val i t ds 0 nil c-lo c-len ac mn rem1) meta val (fx- i 1) ac mn eidx rem1)))))
+           (t
+            (let* ((raw (f64->int st)) (tag (fxand raw 7))
+                   (c-lo (f64->int (f64-vec-ref adj (vt-lo-idx ac mn i))))
+                   (c-len (f64->int (f64-vec-ref adj (vt-ln-idx ac mn i)))))
+              (if (fx= tag 2)
+                (vt-sweep-loop!
+                  (vt-sweep-paged! adj meta val i w-src c-lo (fx+ c-lo c-len) (fxshr raw 3) (vt-pm-base ac mn) ac mn eidx rem1)
+                  meta val (fx- i 1) ac mn eidx rem1)
+                (let* ((src-off (fxand raw -8))
+                       ((a1 !f64-vec) (vt-bwd-step! adj meta val i nil 0.0 src-off t c-lo c-len ac mn rem1))
+                       ((a2 !f64-vec) (if (fx= tag 4) (f64-vec-set a1 st-idx (f64 src-off)) a1)))
+                  (vt-sweep-loop! a2 meta val (fx- i 1) ac mn eidx rem1))))))))))
+
+  ;; Resets adjoint state tags for active sweep prefix [0..end) to -1.0 (ZERO).
+  (def- vt-reset-states! ((adj !f64-vec) (st-base i64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) adj (vt-reset-states! (f64-vec-set adj (fx+ st-base i) -1.0) st-base (fx+ i 1) end)))
+
+  ;; Resets adj trailer stamps, advances page hash table epoch in O(1), seeds salt g0, and resets state tags [0..out-id].
+  (def- vt-sweep-init! ((adj !f64-vec) (meta &i64-vec) (ac i64) (mn i64) (out-id i64) (uidx i64)) -> !f64-vec
+    (let* ((ep (f64->int (f64-vec-ref adj (fx+ uidx 20))))
+           (mp (f64->int (f64-vec-ref adj (fx+ uidx 18))))
+           (htc (f64->int (f64-vec-ref adj (fx+ uidx 19))))
+           ((a0 !f64-vec) (if (fx>= ep 268435455)
+                            (f64-vec-set (vt-fill! adj (fx+ (fx+ (vt-pm-base ac mn) mp) htc) 0.0 0 htc) (fx+ uidx 20) 1.0)
+                            (f64-vec-set adj (fx+ uidx 20) (f64 (fx+ ep 1)))))
+           ((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set a0 (fx+ uidx 3) 0.0) (fx+ uidx 4) 0.0) (fx+ uidx 5) (f64 out-id)))
+           ((a2 !f64-vec) (f64-vec-set (f64-vec-set a1 (fx+ uidx 6) 0.0) (fx+ uidx 7) -1.0))
+           ((a3 !f64-vec) (vt-zero-sig5! (vt-zero-sig5! a2 (fx+ uidx 8)) (fx+ uidx 13)))
+           ((a4 !f64-vec) (f64-vec-set a3 (fx+ uidx 8) (f64 (i64-vec-ref meta 7)))))
+      (vt-reset-states! a4 (fx+ ac mn) 0 (fx+ out-id 1))))
+
+  ;; O(1) pre-sweep validation checking headers, capacity bounds, full 256-bit graph_fp binding, and coverage of out-id.
+  (def- vt-sweep-ready? ((adj &f64-vec) (meta &i64-vec) (val &f64-vec) (out-id i64)) -> bool
+    (if (not (and (vt-meta-hdr-ok? meta) (fx= (i64-vec-ref meta 5) 0)
+                  (vt-val-hdr-ok? val) (f64= (f64-vec-ref val 4) 0.0) (vt-adj-hdr-ok? adj)))
+      nil
+      (let* ((nn (i64-vec-ref meta 3)) (vu (i64-vec-ref meta 4))
+             (mn (f64->int (f64-vec-ref adj (fx- (f64-vec-len adj) 19)))))
+        (and (fx>= (fx- (f64-vec-len val) 16) vu) (fx>= mn nn)
+             (vt-exec-covers? val meta out-id) (vt-sig5-eq-i64? val 11 meta 7)))))
+
+  ;; Finalizes a completed sweep in O(1) by stamping val_gen, out-id, exec_hi, and both 256-bit digests into adj.
+  (def- vt-sweep-finish! ((adj !f64-vec) (meta &i64-vec) (val &f64-vec) (ac i64)
+                          (out-id i64) (uidx i64) (eidx i64)) -> !f64-vec
+    (if (not (f64= (f64-vec-ref adj eidx) 0.0)) (vt-adj-fail adj)
+      (let ((au (vt-adj-used-decode adj uidx ac)))
+        (if (fx< au 0) (vt-adj-fail adj)
+          (let* (((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set adj (fx+ uidx 4) (f64-vec-ref val 3))
+                                  (fx+ uidx 5) (f64 out-id)) (fx+ uidx 7) (f64-vec-ref val 2)))
+                 ((a2 !f64-vec) (vt-copy-sig5-i64! a1 (fx+ uidx 8) meta 7)))
+            (vt-copy-sig5-f64! a2 (fx+ uidx 13) val 6))))))
+
+  ;; Sweeps the recorded vector tape backward from scalar output node out-id (vlen == 1) with unit seed 1.0 in O(out-id).
+  (def- vt-sweep ((a !f64-vec) (m &i64-vec) (v &f64-vec) (out-id i64)) -> !f64-vec
+    (if (not (vt-sweep-ready? a m v out-id)) (vt-adj-fail a)
+      (let* ((uidx (vt-uidx a)) (ac (f64->int (f64-vec-ref a (fx+ uidx 1))))
+             (mn (f64->int (f64-vec-ref a (fx+ uidx 2)))) (eidx (fx+ uidx 6))
+             (olen (i64-vec-ref m (fx+ (vt-nb out-id) 4))))
+        (if (not (fx= olen 1)) (vt-adj-fail a)
+          (let* (((a0 !f64-vec) (vt-sweep-init! a m ac mn out-id uidx))
+                 ((a1 !f64-vec) (f64-vec-set (f64-vec-set a0 (fx+ ac out-id) 1.0) (vt-st-idx ac mn out-id) -2.0))
+                 ((a2 !f64-vec) (f64-vec-set (f64-vec-set a1 (vt-lo-idx ac mn out-id) 0.0) (vt-ln-idx ac mn out-id) 1.0))
+                 ((a3 !f64-vec) (vt-sweep-loop! a2 m v out-id ac mn eidx (vt-sum-pad8 m out-id 0))))
+            (vt-sweep-finish! a3 m v ac out-id uidx eidx))))))
+
+  ;; Sweeps the recorded vector tape backward from scalar output node out-id (vlen == 1) with unit seed 1.0.
+  (def ad-vtape-sweep ((adj VtapeAdj) (meta &VtapeMeta) (val &VtapeVal) (out-id i64)) -> VtapeAdj (make-vtapeadj (vt-sweep (vtapeadj-val adj) (vtapemeta-val meta) (vtapeval-val val) out-id)))
+
+  ;; Sweeps the recorded vector tape backward from vector output node out-id seeded with finite weights in O(out-id).
+  (def- vt-sweep-vjp ((a !f64-vec) (m &i64-vec) (v &f64-vec) (out-id i64) (weights &f64-vec)) -> !f64-vec
+    (if (not (vt-sweep-ready? a m v out-id)) (vt-adj-fail a)
+      (let* ((uidx (vt-uidx a)) (ac (f64->int (f64-vec-ref a (fx+ uidx 1))))
+             (mn (f64->int (f64-vec-ref a (fx+ uidx 2)))) (eidx (fx+ uidx 6))
+             (olen (i64-vec-ref m (fx+ (vt-nb out-id) 4))))
+        (if (not (and (fx= (f64-vec-len weights) olen) (vt-all-finite? weights 0 olen))) (vt-adj-fail a)
+          (let* (((a0 !f64-vec) (vt-sweep-init! a m ac mn out-id uidx))
+                 ((a1 !f64-vec) (vt-alloc-dense! a0 out-id olen ac mn)))
+            (if (not (f64= (f64-vec-ref a1 eidx) 0.0)) a1
+              (let* ((toff (f64->int (f64-vec-ref a1 (vt-st-idx ac mn out-id))))
+                     ((a2 !f64-vec) (vt-copy-ext-canon! a1 weights toff 0 0 olen))
+                     ((a3 !f64-vec) (vt-sweep-loop! a2 m v out-id ac mn eidx (vt-sum-pad8 m out-id 0))))
+                (vt-sweep-finish! a3 m v ac out-id uidx eidx))))))))
+
+  ;; Sweeps the recorded vector tape backward from vector output node out-id seeded with finite weights.
+  (def ad-vtape-sweep-vjp ((adj VtapeAdj) (meta &VtapeMeta) (val &VtapeVal) (out-id i64) (weights &f64-vec)) -> VtapeAdj (make-vtapeadj (vt-sweep-vjp (vtapeadj-val adj) (vtapemeta-val meta) (vtapeval-val val) out-id weights)))
+
+  ;; === Status and Result Accessors ===
+
+  ;; Decodes canonical 8-aligned adj_used in [0..ac], returning -1 if malformed.
+  (def- vt-adj-used-decode ((adj &f64-vec) (uidx i64) (ac i64)) -> i64
+    (let ((auf (f64-vec-ref adj (fx+ uidx 3))))
+      (if (and (vt-fin? auf) (not (f64< auf 0.0)) (not (f64> auf (f64 ac)))
+               (not (u64= (f64->bits auf) (u64-shl (u64 1) 63))))
+        (let ((au (f64->int auf)))
+          (if (and (f64= (f64 au) auf) (fx>= au 0) (fx<= au ac) (fx= (fxand au 7) 0)) au -1))
+        -1)))
+
+  ;; True when node id's sparse active range (act_lo, act_len) is canonical inside [0..vlen).
+  (def- vt-act-range-ok? ((a &f64-vec) (ac i64) (mn i64) (id i64) (vlen i64)) -> bool
+    (let ((lof (f64-vec-ref a (vt-lo-idx ac mn id)))
+          (lnf (f64-vec-ref a (vt-ln-idx ac mn id))))
+      (if (and (vt-fin? lof) (not (f64< lof 0.0)) (f64< lof (f64 vlen))
+               (vt-fin? lnf) (not (f64< lnf 1.0)) (not (f64> lnf (f64 vlen))))
+        (let ((lo (f64->int lof)) (ln (f64->int lnf)))
+          (and (f64= (f64 lo) lof) (f64= (f64 ln) lnf)
+               (fx>= lo 0) (fx> ln 0) (fx<= lo vlen) (fx<= ln (fx- vlen lo))))
+        nil)))
+
+  ;; Decodes canonical adjoint state tag: -1 (ZERO), -2 (SCALAR), 8-aligned offset (DENSE or PAGED head_p*8), or -3.
+  (def- vt-adj-state-off ((a &f64-vec) (ac i64) (mn i64) (id i64) (st f64) (au i64)) -> i64
+    (cond
+      ((or (not (vt-fin? st)) (fx< au 0) (fx> au ac)) -3)
+      ((f64= st -1.0) -1)
+      ((f64= st -2.0) -2)
+      ((and (not (f64< st 0.0)) (f64< st (f64 au))
+            (not (u64= (f64->bits st) (u64-shl (u64 1) 63))))
+       (let* ((raw (f64->int st)) (tag (fxand raw 7)) (off (fxand raw -8))
+              (aln (f64->int (f64-vec-ref a (vt-ln-idx ac mn id)))))
+         (cond
+           ((not (f64= (f64 raw) st)) -3)
+           ((and (fx= tag 0) (fx>= off 0) (fx<= (vt-pad8 aln) (fx- au off))) off)
+           ((and (fx= tag 2) (fx>= off 0) (fx<= 8 (fx- au off))) off)
+           (t -3))))
+      (t -3)))
+
+  ;; Borrowed helper checking forward primal pool health in O(1).
+  (def- vt-val-ok? ((v &f64-vec)) -> bool
+    (and (vt-val-hdr-ok? v) (f64= (f64-vec-ref v 4) 0.0)))
+
+  ;; O(1) forward primal pool health predicate (true iff header is valid and no domain/overflow fault occurred).
+  (def ad-vtape-val-ok? ((val &VtapeVal)) -> bool (vt-val-ok? (vtapeval-val val)))
+
+  ;; Borrowed O(1) post-sweep health check verifying headers, generation, both 256-bit digests, out_id, and coverage.
+  (def- vt-sweep-ok? ((m &i64-vec) (v &f64-vec) (a &f64-vec)) -> bool
+    (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)
+                  (vt-val-hdr-ok? v) (f64= (f64-vec-ref v 4) 0.0)
+                  (vt-adj-hdr-ok? a)))
+      nil
+      (let* ((nn (i64-vec-ref m 3)) (vu (i64-vec-ref m 4))
+             (uidx (vt-uidx a))
+             (ac (f64->int (f64-vec-ref a (fx+ uidx 1))))
+             (mn (f64->int (f64-vec-ref a (fx+ uidx 2)))))
+        (if (and (fx>= (fx- (f64-vec-len v) 16) vu)
+                 (fx>= mn nn)
+                 (f64= (f64-vec-ref a (fx+ uidx 6)) 0.0)
+                 (f64= (f64-vec-ref a (fx+ uidx 4)) (f64-vec-ref v 3))
+                 (f64= (f64-vec-ref a (fx+ uidx 7)) (f64-vec-ref v 2))
+                 (vt-sig5-eq-i64? a (fx+ uidx 8) m 7)
+                 (vt-sig5-eq-f64? a (fx+ uidx 13) v 6))
+          (let ((au (vt-adj-used-decode a uidx ac))
+                (eh (vt-val-exec-hi v m nn)))
+            (if (and (fx>= au 0) (fx>= eh 0)
+                     (vt-sig5-eq-i64? v 11 m 7))
+              (let ((oidf (f64-vec-ref a (fx+ uidx 5))))
+                (and (vt-fin? oidf) (not (f64< oidf 0.0)) (f64< oidf (f64 nn))
+                     (let ((oid (f64->int oidf)))
+                       (and (f64= (f64 oid) oidf) (vt-exec-covers? v m oid)))))
+              nil))
+          nil))))
+
+  ;; O(1) post-sweep health check verifying headers, generation, 256-bit graph/value digests, out_id, and coverage.
+  (def ad-vtape-sweep-ok? ((meta &VtapeMeta) (val &VtapeVal) (adj &VtapeAdj)) -> bool (vt-sweep-ok? (vtapemeta-val meta) (vtapeval-val val) (vtapeadj-val adj)))
+  ;; O(1) end-to-end health check for opaque (VtapeMeta, VtapeVal, VtapeAdj) handles (validates adj against current val).
+  (def ad-vtape-ok? ((meta &VtapeMeta) (val &VtapeVal) (adj &VtapeAdj)) -> bool (vt-sweep-ok? (vtapemeta-val meta) (vtapeval-val val) (vtapeadj-val adj)))
+
+  ;; Borrowed O(1) primal element accessor validating headers, full 256-bit graph_fp binding, execution coverage, and index bounds.
+  (def- vt-val-at ((v &f64-vec) (m &i64-vec) (id i64) (i i64)) -> f64
+    (if (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0)
+             (vt-val-hdr-ok? v) (f64= (f64-vec-ref v 4) 0.0)
+             (fx>= (fx- (f64-vec-len v) 16) (i64-vec-ref m 4))
+             (fx>= id 0) (fx< id (i64-vec-ref m 3)))
+      (let* ((nb (vt-nb id)) (voff (i64-vec-ref m (fx+ nb 3))) (vlen (i64-vec-ref m (fx+ nb 4))))
+        (if (and (vt-sig5-eq-i64? v 11 m 7)
+                 (vt-exec-covers? v m id)
+                 (fx>= i 0) (fx< i vlen))
+          (let ((x (f64-vec-ref v (fx+ voff i))))
+            (if (vt-fin? x) x (bits->f64 9221120237041090560)))
+          (bits->f64 9221120237041090560)))
+      (bits->f64 9221120237041090560)))
+
+  ;; O(1) primal element accessor validating headers, full 256-bit graph_fp binding, execution coverage, and index bounds (NaN if invalid).
+  (def ad-vtape-val-at ((val &VtapeVal) (meta &VtapeMeta) (id i64) (i i64)) -> f64 (vt-val-at (vtapeval-val val) (vtapemeta-val meta) id i))
+
+  ;; Borrowed O(1) adjoint-state accessor validating headers, 256-bit graph_fp/out_id binding, active range, and adj_used bounds.
+  (def- vt-adj-off ((a &f64-vec) (m &i64-vec) (id i64)) -> i64
+    (if (not (and (vt-meta-hdr-ok? m) (fx= (i64-vec-ref m 5) 0) (vt-adj-hdr-ok? a))) -3
+      (let* ((nn (i64-vec-ref m 3)) (uidx (vt-uidx a))
+             (ac (f64->int (f64-vec-ref a (fx+ uidx 1)))) (mn (f64->int (f64-vec-ref a (fx+ uidx 2))))
+             (oidf (f64-vec-ref a (fx+ uidx 5))))
+        (if (and (fx>= mn nn) (f64= (f64-vec-ref a (fx+ uidx 6)) 0.0)
+                 (vt-sig5-eq-i64? a (fx+ uidx 8) m 7)
+                 (vt-fin? oidf) (not (f64< oidf 0.0)) (f64< oidf (f64 nn))
+                 (f64= (f64 (f64->int oidf)) oidf) (fx>= id 0) (fx< id nn))
+          (let* ((au (vt-adj-used-decode a uidx ac)) (oid (f64->int oidf))
+                 (vlen (i64-vec-ref m (fx+ (vt-nb id) 4))))
+            (cond
+              ((fx< au 0) -3)
+              ((fx> id oid) -1)
+              (t (let ((st (f64-vec-ref a (vt-st-idx ac mn id))))
+                   (cond ((f64= st -1.0) -1)
+                         ((not (vt-act-range-ok? a ac mn id vlen)) -3)
+                         (t (vt-adj-state-off a ac mn id st au)))))))
+          -3))))
+
+  ;; O(1) adjoint-state accessor validating headers, 256-bit graph_fp/out_id binding, and 8-aligned adj_used bounds (-3 if invalid).
+  (def ad-vtape-adj-off ((adj &VtapeAdj) (meta &VtapeMeta) (id i64)) -> i64 (vt-adj-off (vtapeadj-val adj) (vtapemeta-val meta) id))
+
+  ;; Borrowed O(1) adjoint element accessor across ZERO, SCALAR, DENSE, and PAGED states.
+  (def- vt-adj-at ((a &f64-vec) (m &i64-vec) (id i64) (i i64)) -> f64
+    (let ((off (vt-adj-off a m id)))
+      (if (fx< off -2) (bits->f64 9221120237041090560)
+        (let ((vlen (i64-vec-ref m (fx+ (vt-nb id) 4))))
+          (cond
+            ((or (fx< i 0) (fx>= i vlen)) (bits->f64 9221120237041090560))
+            ((fx= off -1) 0.0)
+            (t
+             (let* ((uidx (vt-uidx a))
+                    (ac (f64->int (f64-vec-ref a (fx+ uidx 1)))) (mn (f64->int (f64-vec-ref a (fx+ uidx 2))))
+                    (alo (f64->int (f64-vec-ref a (vt-lo-idx ac mn id)))) (aln (f64->int (f64-vec-ref a (vt-ln-idx ac mn id)))))
+               (cond
+                 ((fx= off -2)
+                  (let ((sc (f64-vec-ref a (fx+ ac id))))
+                    (cond ((not (vt-fin? sc)) (bits->f64 9221120237041090560))
+                          ((and (fx>= i alo) (fx< i (fx+ alo aln))) sc)
+                          (t 0.0))))
+                 ((or (fx< i alo) (fx>= i (fx+ alo aln))) 0.0)
+                 ((fx= (fxand (f64->int (f64-vec-ref a (vt-st-idx ac mn id))) 7) 2)
+                  (let ((p (vt-page-find a id (fxshr i 3) ac mn)))
+                    (if (fx< p 0) 0.0
+                      (let ((x (f64-vec-ref a (fx+ (fxshl p 3) (fxand i 7)))))
+                        (if (vt-fin? x) x (bits->f64 9221120237041090560))))))
+                 (t
+                  (let ((x (f64-vec-ref a (fx+ off (fx- i alo)))))
+                    (if (vt-fin? x) x (bits->f64 9221120237041090560))))))))))))
+
+  ;; O(1) adjoint element accessor across ZERO, SCALAR, DENSE, and PAGED states (NaN if invalid/nonfinite).
+  (def ad-vtape-adj-at ((adj &VtapeAdj) (meta &VtapeMeta) (id i64) (i i64)) -> f64 (vt-adj-at (vtapeadj-val adj) (vtapemeta-val meta) id i))
+
+  ;; Scatters a PAGED node's touched 8-lane pages into zeroed output buffer out[0..vlen).
+  (def- vt-adj-copy-paged! ((out !f64-vec) (a &f64-vec) (p i64) (pm-base i64) (vlen i64) (rem-steps i64)) -> !f64-vec
+    (if (fx<= rem-steps 0) out
+      (let* ((pm (f64->int (f64-vec-ref a (fx+ pm-base p))))
+             (blk (fxshr pm 22)) (next1 (fxand pm 4194303))
+             (seg-lo (fxshl blk 3)) (rem (fx- vlen seg-lo))
+             (seg-len (if (fx< rem 8) rem 8))
+             ((o1 !f64-vec) (vt-copy-ext! out a seg-lo (fxshl p 3) 0 seg-len)))
+        (if (fx= next1 0) o1
+          (vt-adj-copy-paged! o1 a (fx- next1 1) pm-base vlen (fx- rem-steps 1))))))
+
+  ;; Borrowed helper copying node id's swept adjoint into caller-supplied out (NaN on invalid or short out).
+  (def- vt-adj-copy ((a &f64-vec) (m &i64-vec) (id i64) (out !f64-vec)) -> !f64-vec
+    (let ((off (vt-adj-off a m id)) (olen (f64-vec-len out)))
+      (if (fx< off -2) (vt-fill! out 0 (bits->f64 9221120237041090560) 0 olen)
+        (let ((vlen (i64-vec-ref m (fx+ (vt-nb id) 4))))
+          (cond
+            ((fx< olen vlen) (vt-fill! out 0 (bits->f64 9221120237041090560) 0 olen))
+            ((fx= off -1) (vt-fill! out 0 0.0 0 vlen))
+            (t
+             (let* ((uidx (vt-uidx a))
+                    (ac (f64->int (f64-vec-ref a (fx+ uidx 1)))) (mn (f64->int (f64-vec-ref a (fx+ uidx 2))))
+                    (alo (f64->int (f64-vec-ref a (vt-lo-idx ac mn id)))) (aln (f64->int (f64-vec-ref a (vt-ln-idx ac mn id)))))
+               (cond
+                 ((fx= off -2)
+                  (let ((sc (f64-vec-ref a (fx+ ac id))))
+                    (cond
+                      ((not (vt-fin? sc)) (vt-fill! out 0 (bits->f64 9221120237041090560) 0 vlen))
+                      ((and (fx= alo 0) (fx= aln vlen)) (vt-fill! out 0 sc 0 vlen))
+                      (t (let (((o1 !f64-vec) (vt-fill! (vt-fill! out 0 0.0 0 alo) (fx+ alo aln) 0.0 0 (fx- vlen (fx+ alo aln)))))
+                           (vt-fill! o1 alo (f64-vec-ref a (fx+ ac id)) 0 aln))))))
+                 ((fx= (fxand (f64->int (f64-vec-ref a (vt-st-idx ac mn id))) 7) 2)
+                  (let ((mp (f64->int (f64-vec-ref a (fx+ uidx 18)))))
+                    (vt-adj-copy-paged! (vt-fill! out 0 0.0 0 vlen) a (fxshr off 3) (vt-pm-base ac mn) vlen mp)))
+                 (t
+                  (if (and (fx= alo 0) (fx= aln vlen)) (vt-copy-ext! out a 0 off 0 vlen)
+                    (let* (((o1 !f64-vec) (vt-fill! out 0 0.0 0 alo))
+                           ((o2 !f64-vec) (vt-copy-ext! o1 a alo off 0 aln)))
+                      (vt-fill! o2 (fx+ alo aln) 0.0 0 (fx- vlen (fx+ alo aln))))))))))))))
+
+  ;; Copies node id's swept adjoint into caller-supplied out (length >= vlen); fills out with NaN on invalid or short out.
+  (def ad-vtape-adj-copy ((adj &VtapeAdj) (meta &VtapeMeta) (id i64) (out !f64-vec)) -> !f64-vec (vt-adj-copy (vtapeadj-val adj) (vtapemeta-val meta) id out))
+
+  ;; Borrowed helper materializing a fresh f64-vec holding node id's swept adjoint.
+  (def- vt-adj-vec ((a &f64-vec) (m &i64-vec) (id i64)) -> f64-vec
+    (let ((off (vt-adj-off a m id)))
+      (if (fx< off -2) (f64-vec-make 0 0.0) (vt-adj-copy a m id (f64-vec-make (i64-vec-ref m (fx+ (vt-nb id) 4)) 0.0)))))
+
+  ;; Materializes a fresh f64-vec holding node id's swept adjoint (empty vector when invalid/unswept).
+  (def ad-vtape-adj-vec ((adj &VtapeAdj) (meta &VtapeMeta) (id i64)) -> f64-vec (vt-adj-vec (vtapeadj-val adj) (vtapemeta-val meta) id)))

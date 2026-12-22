@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64,notc
-;; Wave-T22 library porting: standalone twins of the ported rope, rational, autodiff_rev, timeseries_core, audio,
+;; Wave-T22 library porting: standalone twins of the ported rope, num.rational, num.autodiff_rev, timeseries_core, audio,
 ;; stats_sample and robo_spatial kernels (newtypes, par-let rankings here read through &f64-vec borrows, linear vector
 ;; lengths and the vec-* builtins).
 

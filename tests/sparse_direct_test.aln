@@ -1,17 +1,17 @@
 ;;; tests/sparse_direct_test.aln -- Exact mathematical oracles & deterministic SHA-256 parity
-;;; for sparse_amd, sparse_direct, and sparse_eigen (--caps none --strict-types).
+;;; for num.sparse_amd, num.sparse_direct, and num.sparse_eigen (--caps none --strict-types).
 
 (import result :as r)
 (import macros)
 (import crypto :as cr)
-(import linalg :as la)
-(import sparse :as sp)
-(import sparse_core :as sc)
-(import sparse_amd :as amd)
-(import sparse_direct :as sd)
-(import sparse_direct_sym :as sds)
-(import sparse_direct_solve :as sdv)
-(import sparse_eigen :as se)
+(import num.linalg :as la)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
+(import num.sparse_amd :as amd)
+(import num.sparse_direct :as sd)
+(import num.sparse_direct_sym :as sds)
+(import num.sparse_direct_solve :as sdv)
+(import num.sparse_eigen :as se)
 
 ;; Deterministic 32-bit LCG for portable bit-exact test matrices across x86-64 and AArch64.
 (def- lcg ((s i64)) -> i64
@@ -554,7 +554,7 @@
                       ":e2si0=" (str (q9 (f64-vec-ref (se/sparseeigresult-values e2-si) 0)))
                       ":e2sa0=" (str (q9 (f64-vec-ref (se/sparseeigresult-values e2-sa) 0))))))))))
 
-;; Checks sparse-svds against linalg dense SVD on a rectangular matrix a.
+;; Checks sparse-svds against num.linalg dense SVD on a rectangular matrix a.
 (def- check-svds-vs-dense ((a sp/CsrMatrix) (k i64)) -> (r/Result i64 str)
   (let-result ((sv (se/sparse-svds a k))
                (dvec (sp/csr-to-dense a))
@@ -603,7 +603,7 @@
                   (f64* -0.3 (f64* (f64 (fx- r 17)) (f64 (fx- c 11)))) 0.0)))
        (rank3-fill (f64-vec-set d (fx+ (fx* r 20) c) (f64+ v0 (f64+ v1 v2))) r (fx+ c 1))))))
 
-;; Verifies sparse-svds across tall, wide, square, rank-deficient, and all-zero matrices vs linalg/svd,
+;; Verifies sparse-svds across tall, wide, square, rank-deficient, and all-zero matrices vs num.linalg/svd,
 ;; plus dense-row AMD arrow reduction (> 50x fill reduction) and indefinite eigsh ('lm/'la/'sa/'si).
 (def- test-svds-oracles () -> (r/Result str str)
   (let-result ((atall (make-rect-sparse 40 20 180 31415))

@@ -18,7 +18,7 @@
   (import result :as res)
   (import common_util :as _cu)
   (import ml.math_pure :as mp)
-  (import fft :as fft)
+  (import num.fft :as fft)
   (import dsp_spectral :as dsx)
   (import audio_rt.ir :as ir)
   (import audio_rt.fft_common :as fc)

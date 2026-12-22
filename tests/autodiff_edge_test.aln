@@ -1,9 +1,9 @@
 ;;; Deterministic randomized validation of domain, shape, budget, and recording errors.
-(import autodiff :as ad)
-(import autodiff_rev :as rev)
+(import num.autodiff :as ad)
+(import num.autodiff_rev :as rev)
 (import nlsq :as lm)
 (import nlsq_linear :as lin)
-(import autodiff_rules :as r)
+(import num.autodiff_rules :as r)
 (import ml.math_pure :as math)
 (import result :as res)
 

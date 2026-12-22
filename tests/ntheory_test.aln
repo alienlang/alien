@@ -1,7 +1,7 @@
 ;;; Independent integer oracles and deterministic result transcript for number theory.
-(import ntheory_prime :as p)
-(import ntheory_factor :as f)
-(import ntheory_mod :as m)
+(import num.ntheory_prime :as p)
+(import num.ntheory_factor :as f)
+(import num.ntheory_mod :as m)
 (import result :as r)
 
 ;; Keep all suite failures visible, including a mismatched exact value.

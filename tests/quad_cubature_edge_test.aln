@@ -1,10 +1,10 @@
-;;; tests/quad_cubature_edge_test.aln -- 56,000 Hostile, Wide-Int & Forged-Struct Trials for quad_*
+;;; tests/quad_cubature_edge_test.aln -- 56,000 Hostile, Wide-Int & Forged-Struct Trials for num.quad_*
 ;;; Pure (`--strict-types --caps none`). Any unhandled raise or NaN inside Ok fails the process immediately.
 
 (import result :as r)
-(import quad_gk :as qk)
-(import quad_osc :as qo)
-(import quad_cubature :as qc)
+(import num.quad_gk :as qk)
+(import num.quad_osc :as qo)
+(import num.quad_cubature :as qc)
 (import ml.math_pure :as m)
 
 ;; Compact packed f64-vec builder.
@@ -67,17 +67,17 @@
 
 ;; Checks that a forged QuadResult / QuadRule / QuadVecResult fails validation and never raises on safe readers.
 (def- forged-rejected? ((s i64) (w int)) -> bool
-  (let* ((f-lim1 (car (parse-lisp (cat "#(__struct_quad_gk/quadlimits " (str w) " 100 1000)"))))
-         (f-lim2 (car (parse-lisp "#(__struct_quad_gk/quadlimits 10 100)")))
-         (f-lim3 (car (parse-lisp "#(__struct_quad_gk/quadlimits 10 broken 100)")))
-         (f-lim4 (car (parse-lisp "#(__struct_quad_gk/quadlimits 10 100 33554433)")))
-         (f-res1 (car (parse-lisp "#(__struct_quad_gk/quadresult 1.0 broken 1 1 t ok)")))
-         (f-res2 (car (parse-lisp (cat "#(__struct_quad_gk/quadresult 1.0 0.0 " (str w) " 1 t ok)"))))
-         (f-res3 (car (parse-lisp "#(__struct_quad_gk/quadresult 1.0 -0.5 1 1 t ok)")))
-         (f-rul1 (car (parse-lisp "#(__struct_quad_osc/quadrule broken broken 2)")))
-         (f-rul2 (car (parse-lisp (cat "#(__struct_quad_osc/quadrule #f64(0.0) #f64(1.0) " (str w) ")"))))
-         (f-vr1 (car (parse-lisp "#(__struct_quad_cubature/quadvecresult broken broken 1 1 t ok)")))
-         (f-vr2 (car (parse-lisp (cat "#(__struct_quad_cubature/quadvecresult #f64(1.0) #f64(0.0) " (str w) " 1 t ok)"))))
+  (let* ((f-lim1 (car (parse-lisp (cat "#(__struct_num.quad_gk/quadlimits " (str w) " 100 1000)"))))
+         (f-lim2 (car (parse-lisp "#(__struct_num.quad_gk/quadlimits 10 100)")))
+         (f-lim3 (car (parse-lisp "#(__struct_num.quad_gk/quadlimits 10 broken 100)")))
+         (f-lim4 (car (parse-lisp "#(__struct_num.quad_gk/quadlimits 10 100 33554433)")))
+         (f-res1 (car (parse-lisp "#(__struct_num.quad_gk/quadresult 1.0 broken 1 1 t ok)")))
+         (f-res2 (car (parse-lisp (cat "#(__struct_num.quad_gk/quadresult 1.0 0.0 " (str w) " 1 t ok)"))))
+         (f-res3 (car (parse-lisp "#(__struct_num.quad_gk/quadresult 1.0 -0.5 1 1 t ok)")))
+         (f-rul1 (car (parse-lisp "#(__struct_num.quad_osc/quadrule broken broken 2)")))
+         (f-rul2 (car (parse-lisp (cat "#(__struct_num.quad_osc/quadrule #f64(0.0) #f64(1.0) " (str w) ")"))))
+         (f-vr1 (car (parse-lisp "#(__struct_num.quad_cubature/quadvecresult broken broken 1 1 t ok)")))
+         (f-vr2 (car (parse-lisp (cat "#(__struct_num.quad_cubature/quadvecresult #f64(1.0) #f64(0.0) " (str w) " 1 t ok)"))))
          (f-id (lambda ((x f64)) -> f64 x)))
     (and (not (qk/quad-limits-valid? f-lim1)) (not (qk/quad-limits-valid? f-lim2))
          (not (qk/quad-limits-valid? f-lim3)) (not (qk/quad-limits-valid? f-lim4))

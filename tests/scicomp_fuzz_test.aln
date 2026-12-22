@@ -1,4 +1,4 @@
-;;; tests/scicomp_fuzz_test.aln -- Hostile and edge-case fuzzing of sparse, ode and interp (0 raises)
+;;; tests/scicomp_fuzz_test.aln -- Hostile and edge-case fuzzing of num.sparse, num.ode and num.interp (0 raises)
 ;;; Usage: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/scicomp_fuzz_test.aln --run main
 ;;;
 ;;; Drives 56,000 deterministic hostile cases (8,000 per family) through every public entry point: COO builders with
@@ -9,9 +9,9 @@
 ;;; aborts the run, so reaching SCICOMP_FUZZ_OK proves 0 raises; the runner adds the time limit and the heap bound.
 
 (import result :as r)
-(import sparse :as sp)
-(import ode :as ode)
-(import interp :as ip)
+(import num.sparse :as sp)
+(import num.ode :as ode)
+(import num.interp :as ip)
 (import ml.math_pure :as m)
 
 ;; Deterministic pseudo-random lane k of case i (a 31-bit LCG step of a mixed seed).

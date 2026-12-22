@@ -1,7 +1,7 @@
 ;;; Hostile numerical domains and reader-forged values for the number theory API.
-(import ntheory_prime :as p)
-(import ntheory_factor :as f)
-(import ntheory_mod :as m)
+(import num.ntheory_prime :as p)
+(import num.ntheory_factor :as f)
+(import num.ntheory_mod :as m)
 (import result :as r)
 
 ;; A native raw-f64 struct can have the right number of fields but is not a limits record.
@@ -16,7 +16,7 @@
 
 ;; Supply dynamically malformed policies or congruences without exporting a constructor.
 (def- forged ((lim p/NtheoryLimits) (mode i64) (a int)) -> bool
-  (let* ((tag "__struct_ntheory_prime/ntheorylimits") (bad (str a))
+  (let* ((tag "__struct_num.ntheory_prime/ntheorylimits") (bad (str a))
          (payload (case mode
            ((0) (cat "#(" tag " " bad " 17 29)"))
            ((1) (cat "#(" tag " 5.0 17.0 29.0)"))

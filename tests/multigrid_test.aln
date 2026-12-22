@@ -1,9 +1,9 @@
 ;;; Exact finite-difference and sparse algebra oracles, plus portable quantized SHA-256 parity.
 (import result :as r)
 (import macros)
-(import multigrid :as mg)
-(import sparse :as sp)
-(import sparse_core :as sc)
+(import num.multigrid :as mg)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
 (import ml.math_pure :as math)
 (import crypto :as cr)
 (import fem :as fem)

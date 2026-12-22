@@ -1,4 +1,4 @@
-;;; tests/fft_test.aln -- Pure zero-capability strict test suite for fft
+;;; tests/fft_test.aln -- Pure zero-capability strict test suite for num.fft
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/fft_test.aln --run main
 ;;;
 ;;; Verifies power-of-two Radix-4/2 and AVX2 Four-Step Stockham FFT, Bluestein arbitrary-length FFT
@@ -6,9 +6,9 @@
 ;;; convolution, cross-correlation, Hann/Hamming/Blackman/Kaiser windows, STFT, Parseval's theorem,
 ;;; and hostile/edge input rejection with zero raises.
 
-(import fft :as fft)
-(import fft_core :as fc)
-(import fft_plan :as fp)
+(import num.fft :as fft)
+(import num.fft_core :as fc)
+(import num.fft_plan :as fp)
 (import ml.math_pure :as mp)
 (import result :as r)
 
@@ -487,7 +487,7 @@
       (assert-true (fx= (fp/next-pow2 (fx+ p59 1)) p59) "next-pow2(2^59+1) saturates at 2^59")
       (assert-true (fx= (fp/next-pow2 max61) p59) "next-pow2(2^60-1) saturates at 2^59"))))
 
-;; Verifies subnormal rfft precision, near-DBL_MAX ifft2/irfft prescaling, forged FftPlan rejection, and 61-bit fft_core guards.
+;; Verifies subnormal rfft precision, near-DBL_MAX ifft2/irfft prescaling, forged FftPlan rejection, and 61-bit num.fft_core guards.
 (def- test-numerical-and-plan-guards () -> bool
   (let* ((sub4 (f64-vec-from-list (list 5.0e-324 0.0 0.0 0.0)))
          (rsub4 (ok-cv (fft/rfft sub4) "rfft subnormal 4"))
@@ -1390,7 +1390,7 @@
       t
       (error (cat "fft_test FAIL " lbl " oct=" (str oct) " rc=" (str rc) " ec=" (str ec) " rs=" (str rs) " es=" (str es))))))
 
-;; Verifies fft_plan twiddle builders match ml.math_pure/cos and sin bit-for-bit across octant 0,
+;; Verifies num.fft_plan twiddle builders match ml.math_pure/cos and sin bit-for-bit across octant 0,
 ;; the k = oct pi/4 fallback, build-real-twiddles-from, and direct build-real-twiddles (pow2 and non-pow2).
 (def- test-twiddle-sincos-bit-exact ((ns (list i64)) (direct-ms (list i64))) -> bool
   (cond
@@ -1421,7 +1421,7 @@
          (test-twiddle-sincos-bit-exact nil (cdr direct-ms)))))
     (t t)))
 
-;; Runs all fft tests and returns ALL_TESTS_PASSED on success.
+;; Runs all num.fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
     (test-twiddle-sincos-bit-exact (list 8 16 64 512 2048) (list 7 15 97 100))
