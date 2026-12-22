@@ -617,9 +617,10 @@
         (harris-resp-row sxx syy sxy (f64-vec-set dst (fx+ doff x) (f64- det (f64* k (f64* tr tr))))
                          doff (fx+ x 1) w k))))
 
-  ;; Chooses column tile width: full width w when slots*w <= 2M, else bounded step keeping each ring <= ~1M lanes.
+  ;; Chooses column tile width keeping each Harris tensor ring <= 512 KiB (65536 f64 lanes): full-width 1-pass on 2048x2048
+  ;; and cleanly tiled under strict RSS budgets on 2M/8.37M/33.59M large-radius images!
   (def- harris-col-step ((w i64) (slots i64)) -> i64
-    (if (fx<= (fx* slots w) 2097152) w (c/clamp-i64 (fx/ 1048576 (c/max-i64 1 slots)) 64 w)))
+    (if (fx<= (fx* slots w) 65536) w (c/clamp-i64 (fx/ 65536 (c/max-i64 1 slots)) 64 w)))
 
   ;; Unpacks row sy columns [sx0, sx0+sw) into 3-row padded f64 ring sbuf (row stride sw+2) with 1-px clamped halo.
   (def- harris-unpack-span ((src u8-vec) (w i64) (sy i64) (sx0 i64) (sw i64) (sbuf !f64-vec)) -> !f64-vec
@@ -758,10 +759,10 @@
            (not (f64> (f64-vec-ref rmap (fx+ rd x)) v))
            (not (f64> (f64-vec-ref rmap (fx+ rd xp)) v)))))
 
-  ;; Scans one row y of a rolling rmap ring (width rw, global left rx0) appending local maxima into cand.
-  (def- harris-scan-row-off ((rmap &f64-vec) (rw i64) (rx0 i64) (nslots i64) (nr i64) (y i64)
-                             (ru i64) (rc i64) (rd i64) (x i64) (xe i64)
-                             (thresh f64) (floor-r f64) (nf i64) (cand !f64-vec)) -> !f64-vec
+  ;; Scans one active 64-pixel sub-span [x, xe) of rolling rmap ring appending local maxima into cand.
+  (def- harris-scan-span ((rmap &f64-vec) (rw i64) (rx0 i64) (nslots i64) (nr i64) (y i64)
+                          (ru i64) (rc i64) (rd i64) (x i64) (xe i64)
+                          (thresh f64) (floor-r f64) (nf i64) (cand !f64-vec)) -> !f64-vec
     (cond
       ((fx>= x xe) (f64-vec-set cand 0 (f64 nf)))
       ((and (fx<= (fx+ x 4) xe)
@@ -769,7 +770,7 @@
             (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 1))) thresh))
             (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 2))) thresh))
             (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 3))) thresh)))
-       (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd (fx+ x 4) xe thresh floor-r nf cand))
+       (harris-scan-span rmap rw rx0 nslots nr y ru rc rd (fx+ x 4) xe thresh floor-r nf cand))
       (t
        (let ((v (f64-vec-ref rmap (fx+ rc x))))
          (if (and (f64> v thresh)
@@ -783,8 +784,21 @@
                                    (c/copy-f64-span (f64-vec-make (fx+ (fxshl (f64-vec-len cand) 1) 64) 0.0) 0 cand 0 o)))
                   ((c1 !f64-vec) (f64-vec-set c0 o v))
                   ((c2 !f64-vec) (f64-vec-set c1 (fx+ o 1) (f64 (fxor (fxshl y 16) (fx+ rx0 x))))))
-             (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r (fx+ nf 1) c2))
-           (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r nf cand))))))
+             (harris-scan-span rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r (fx+ nf 1) c2))
+           (harris-scan-span rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r nf cand))))))
+
+  ;; Outer 64-pixel 8-wide ZMM block-max skipper for Harris NMS row y (tests each 64-px chunk ONCE!).
+  (def- harris-scan-row-off ((rmap &f64-vec) (rw i64) (rx0 i64) (nslots i64) (nr i64) (y i64)
+                             (ru i64) (rc i64) (rd i64) (x i64) (xe i64)
+                             (thresh f64) (floor-r f64) (nf i64) (cand !f64-vec)) -> !f64-vec
+    (if (fx>= x xe) (f64-vec-set cand 0 (f64 nf))
+      (let* ((bx (let ((e (fx+ x 64))) (if (fx< e xe) e xe)))
+             (bmax (c/row-max-f64 rmap (fx+ rc x) (fx+ rc bx) thresh)))
+        (if (or (not (f64> bmax thresh)) (f64< bmax floor-r))
+          (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd bx xe thresh floor-r nf cand)
+          (let* (((c1 !f64-vec) (harris-scan-span rmap rw rx0 nslots nr y ru rc rd x bx thresh floor-r nf cand))
+                 (nf1 (f64->int (f64-vec-ref c1 0))))
+            (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd bx xe thresh floor-r nf1 c1))))))
 
   ;; Strictly self-tail-recursive streaming Harris corner engine (O(1) stack on Wasm32) for response span [rx0, rx0+rw).
   (def- harris-corners-col-stream ((src u8-vec) (w i64) (h i64) (rx0 i64) (rw i64)
