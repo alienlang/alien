@@ -405,11 +405,11 @@
                    ((eq tag 's-while) (scan-stmts (nth 2 s) (scan-expr (nth 1 s) acc))) (t acc))))
         (scan-stmts (cdr ss) a1))))
 
-  ;; Returns t iff any kernel parameter uses a non-v1 GIR v2 element type (writable u16 slices are v1 packed bf16).
+  ;; Returns t iff any kernel parameter uses a non-v1 GIR v2 element type (u16 slices are v1 16-bit storage).
   (def- params-use-v2-p ((ps (list ir/GirParam))) -> bool
     (if (null ps) nil
       (let* ((p (car ps)) (k (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)))
-        (if (and (v2-only-ty-p ty) (not (and (eq k 'slice-mut) (eq ty 'u16))))
+        (if (and (v2-only-ty-p ty) (not (and (not (eq k 'scalar)) (eq ty 'u16))))
           t (params-use-v2-p (cdr ps))))))
 
   ;; Returns t iff any static shared-memory declaration uses a non-v1 GIR v2 element type.
@@ -774,11 +774,22 @@
                      (s1 (emit-ln (cdr op) (cat "shl." bty " " (car op) ", " (car up) ", " sh ";"))))
                 (ok (cons (car ap) (emit-ln s1 (cat "add." aty " " (car ap) ", " (car bp) ", " (car op) ";")))))))))))
 
-  ;; Evaluates an expression as an immediate string if non-bool e-lit, else emits into a register.
-  (def- sm80-imm-or-reg ((st Sm80State) (e any)) -> (pair sym any)
+  ;; Evaluates an expression as an unsigned 32-bit immediate (masking i32/s32 literals) or a .u32/.b32 register
+  ;; (coercing dynamic i32/s32 registers via cvt.u32.s32 so shfl.sync / vote.sync / redux.sync stay PTX-valid).
+  (def- sm80-u32-imm-or-reg ((st Sm80State) (e any)) -> (pair sym any)
     (if (and (pairp e) (eq (ir/expr-tag e) 'e-lit) (not (eq (ir/expr-ty e) 'bool)))
-      (with-ok ((imm (fmt-imm (ir/expr-ty e) (nth 2 e)))) (ok (cons imm st)))
-      (sm80-emit-expr st e)))
+      (let ((ety (ir/expr-ty e)) (val (nth 2 e)))
+        (cond
+          ((and (mem-sym-p ety '(i32 s32)) (int-in-p val -2147483648 2147483647))
+           (ok (cons (str (fxand val 4294967295)) st)))
+          ((and (mem-sym-p ety '(u32 b32)) (int-in-p val -2147483648 4294967295))
+           (ok (cons (str (num/u32-mask val)) st)))
+          (t (with-ok ((imm (fmt-imm ety val))) (ok (cons imm st))))))
+      (with-ok ((r (sm80-emit-expr st e)))
+        (if (mem-sym-p (ir/expr-ty e) '(i32 s32))
+          (let ((u (fresh-reg (cdr r) 'ru)))
+            (ok (cons (car u) (emit-ln (cdr u) (cat "cvt.u32.s32 " (car u) ", " (car r) ";")))))
+          (ok r)))))
 
   ;; Emits a list of expressions into registers, returning (ok (regs . st2)).
   (def- sm80-emit-exprs ((st Sm80State) (es (list any)) (acc (list str))) -> (pair sym any)
@@ -873,17 +884,10 @@
   (def- sm80-emit-expr-v2 ((st Sm80State) (tag sym) (ty sym) (e any)) -> (pair sym any)
     (cond
       ((eq tag 'e-shfl-sync)
-       (if (not (sm80state-warp-aligned st)) (err "shfl.sync requires warp-aligned block size")
-         (with-ok ((rm (sm80-imm-or-reg st (nth 3 e))) (rv (sm80-emit-expr (cdr rm) (nth 4 e)))
-                   (ro (sm80-imm-or-reg (cdr rv) (nth 5 e))) (rc (sm80-imm-or-reg (cdr ro) (nth 6 e))))
-           (let* ((bs (fresh-reg (cdr rc) 'rb)) (bd (fresh-reg (cdr bs) 'rb))
-                  (dst (fresh-reg (cdr bd) (ty-reg-cls ty)))
-                  (s1 (emit-ln (cdr dst) (cat "mov.b32 " (car bs) ", " (car rv) ";"))))
-             (with-ok ((lns (emit-shfl-sync-line (nth 2 e) (car bd) (car bs) (car ro) (car rc) (car rm))))
-               (ok (cons (car dst) (emit-ln (emit-lns s1 lns) (cat "mov.b32 " (car dst) ", " (car bd) ";")))))))))
+       (sm80-emit-shfl st ty (nth 2 e) (nth 3 e) (nth 4 e) (nth 5 e) (nth 6 e) nil))
       ((or (eq tag 'e-vote-sync) (eq tag 'e-redux-sync))
        (if (not (sm80state-warp-aligned st)) (err (cat (str tag) " requires warp-aligned block size"))
-         (with-ok ((rm (sm80-imm-or-reg st (nth 3 e))) (rv (sm80-emit-expr (cdr rm) (nth 4 e))))
+         (with-ok ((rm (sm80-u32-imm-or-reg st (nth 3 e))) (rv (sm80-emit-expr (cdr rm) (nth 4 e))))
            (let ((dst (fresh-reg (cdr rv) (ty-reg-cls ty))))
              (finish-reg-lns dst
                (if (eq tag 'e-vote-sync)
@@ -1076,6 +1080,38 @@
            (s1 (emit-ln s0 (cat op "." sfx " " (if store (cat mem ", " v) (cat v ", " mem)) ";"))))
       (if (and pred (not store)) (emit-ln s1 (cat "setp.ne.u32 " r ", " v ", 0;")) s1)))
 
+  ;; True when global slice name stores 16-bit u16 elements (accessed through zero-extended u32 registers).
+  (def- sm80-u16-slice-p ((st Sm80State) (name str)) -> bool
+    (let ((info (map-get-or (sm80state-slices st) name nil))) (and (pairp info) (eq (car info) 'u16))))
+
+  ;; Emits an exact 64-bit warp shuffle as two 32-bit shfl.sync halves split and rejoined with mov.b64.
+  (def- sm80-shfl64 ((st Sm80State) (ty sym) (mode sym) (src str) (off str) (clamp str) (mask str)) -> (pair sym any)
+    (let* ((lo (fresh-reg st 'rb)) (hi (fresh-reg (cdr lo) 'rb)) (lo2 (fresh-reg (cdr hi) 'rb))
+           (hi2 (fresh-reg (cdr lo2) 'rb)) (dst (fresh-reg (cdr hi2) (ty-reg-cls ty)))
+           (s1 (emit-ln (cdr dst) (cat "mov.b64 {" (car lo) ", " (car hi) "}, " src ";"))))
+      (with-ok ((l1 (emit-shfl-sync-line mode (car lo2) (car lo) off clamp mask))
+                (l2 (emit-shfl-sync-line mode (car hi2) (car hi) off clamp mask)))
+        (ok (cons (car dst) (emit-ln (emit-lns (emit-lns s1 l1) l2)
+                                     (cat "mov.b64 " (car dst) ", {" (car lo2) ", " (car hi2) "};")))))))
+
+  ;; Emits a 32-bit or (when allow64) 64-bit f64/i64/u64 warp shuffle with unsigned 32-bit control operands.
+  (def- sm80-emit-shfl ((st Sm80State) (ty sym) (mode sym) (mask-e any) (val-e any) (off-e any) (clamp-e any)
+                        (allow64 bool)) -> (pair sym any)
+    (cond
+      ((not (sm80state-warp-aligned st)) (err "shfl.sync requires warp-aligned block size"))
+      ((not (or (fx= (ir/ty-bytes ty) 4) (and allow64 (mem-sym-p ty '(f64 i64 u64)))))
+       (err (cat "illegal shfl type: " (str ty))))
+      (t
+       (with-ok ((rm (sm80-u32-imm-or-reg st mask-e)) (rv (sm80-emit-expr (cdr rm) val-e))
+                 (ro (sm80-u32-imm-or-reg (cdr rv) off-e)) (rc (sm80-u32-imm-or-reg (cdr ro) clamp-e)))
+         (if (fx= (ir/ty-bytes ty) 8)
+           (sm80-shfl64 (cdr rc) ty mode (car rv) (car ro) (car rc) (car rm))
+           (let* ((bs (fresh-reg (cdr rc) 'rb)) (bd (fresh-reg (cdr bs) 'rb))
+                  (dst (fresh-reg (cdr bd) (ty-reg-cls ty)))
+                  (s1 (emit-ln (cdr dst) (cat "mov.b32 " (car bs) ", " (car rv) ";"))))
+             (with-ok ((lns (emit-shfl-sync-line mode (car bd) (car bs) (car ro) (car rc) (car rm))))
+               (ok (cons (car dst) (emit-ln (emit-lns s1 lns) (cat "mov.b32 " (car dst) ", " (car bd) ";")))))))))))
+
   ;; Emits the legacy atomic add using the unsigned opcode for signed 64-bit modular addition.
   (def- sm80-atomic-add ((st Sm80State) (ty sym) (name str) (idx any) (val any)) -> (pair sym any)
     (with-ok ((a (sm80-addr st t name idx)) (v (sm80-emit-expr (cdr a) val)))
@@ -1124,8 +1160,8 @@
          (with-ok ((a (sm80-emit-expr st (nth 3 e))) (b (sm80-emit-expr (cdr a) (nth 4 e))))
            (sm80-binop (cdr b) ty (ir/expr-ty (nth 3 e)) (nth 2 e) (car a) (car b))))
         ((mem-sym-p tag '(e-shfl-down e-shfl-xor))
-         (sm80-emit-expr-v2 st 'e-shfl-sync ty (ir/e-shfl-sync ty (if (eq tag 'e-shfl-down) 'down 'bfly)
-                                                            (ir/e-lit 'u32 4294967295) (nth 2 e) (nth 3 e) (ir/e-lit 'u32 31))))
+         (sm80-emit-shfl st ty (if (eq tag 'e-shfl-down) 'down 'bfly)
+                         (ir/e-lit 'u32 4294967295) (nth 2 e) (nth 3 e) (ir/e-lit 'u32 31) t))
         ((eq tag 'e-atomic-add) (sm80-atomic-add st ty (nth 2 e) (nth 3 e) (nth 4 e)))
         ((eq tag 'e-fma)
          (with-ok ((ra (sm80-emit-expr st (nth 2 e))) (rb (sm80-emit-expr (cdr ra) (nth 3 e))) (rc (sm80-emit-expr (cdr rb) (nth 4 e))))
@@ -1143,8 +1179,12 @@
         ((mem-sym-p tag '(e-load-global e-load-shared))
          (let ((global (eq tag 'e-load-global)))
            (with-ok ((ra (sm80-addr st global (nth 2 e) (nth 3 e))))
-             (let ((d (fresh-reg (cdr ra) (ty-reg-cls ty))))
-               (ok (cons (car d) (sm80-mem (cdr d) (if global "ld.global" "ld.shared") ty (car d) (car ra) nil)))))))
+             (if (and global (eq ty 'u32) (sm80-u16-slice-p (cdr ra) (nth 2 e)))
+               (let* ((h (fresh-reg (cdr ra) 'rhu)) (d (fresh-reg (cdr h) (ty-reg-cls ty))))
+                 (ok (cons (car d) (emit-lns (cdr d) (list (cat "ld.global.u16 " (car h) ", [" (car ra) "];")
+                                                           (cat "cvt.u32.u16 " (car d) ", " (car h) ";"))))))
+               (let ((d (fresh-reg (cdr ra) (ty-reg-cls ty))))
+                 (ok (cons (car d) (sm80-mem (cdr d) (if global "ld.global" "ld.shared") ty (car d) (car ra) nil))))))))
         (t (sm80-emit-expr-v2 st tag ty e)))))
 
   ;; Emits a single GIR v1/v2 statement node in sm80 module mode.
@@ -1173,7 +1213,11 @@
          (let ((sp (if (eq tag 's-store-global) "global" "shared")))
            (with-ok ((ra (sm80-addr st (eq tag 's-store-global) (nth 1 s) (nth 3 s)))
                      (rv (sm80-emit-expr (cdr ra) (nth 4 s))))
-             (ok (sm80-mem (cdr rv) (cat "st." sp) (nth 2 s) (car rv) (car ra) t)))))
+             (if (and (eq tag 's-store-global) (eq (nth 2 s) 'u32) (sm80-u16-slice-p (cdr rv) (nth 1 s)))
+               (let ((h (fresh-reg (cdr rv) 'rhu)))
+                 (ok (emit-lns (cdr h) (list (cat "cvt.u16.u32 " (car h) ", " (car rv) ";")
+                                             (cat "st.global.u16 [" (car ra) "], " (car h) ";")))))
+               (ok (sm80-mem (cdr rv) (cat "st." sp) (nth 2 s) (car rv) (car ra) t))))))
         ((eq tag 's-atomic-add-void)
          (with-ok ((r (sm80-atomic-add st (nth 2 s) (nth 1 s) (nth 3 s) (nth 4 s)))) (ok (cdr r))))
         ((eq tag 's-cp-async)

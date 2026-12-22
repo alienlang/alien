@@ -111,6 +111,34 @@
            (data (sim/simbuf-data buf)) (n (pvec-len data)))
       (simbuf-to-bytes-loop ety data 0 n (pvec-empty))))
 
+  ;; Narrows a fixnum-safe u64 limb (< 2^60) to i64 under --strict-types (fails loudly if out of range).
+  (defmacro u64->fx (v)
+    `(let ((x# ,v)) (if (fixnump x#) x# (error "u64->fx: value out of fixnum range"))))
+
+  ;; Extracts raw IEEE-754 binary64 bits as (lo32 . hi32) preserving NaN payloads verbatim.
+  (def- f64-raw-bits ((x f64)) -> (pair i64 i64)
+    (let ((b (f64->bits x)))
+      (num/u64-make (u64->fx (u64-and b 4294967295)) (u64->fx (u64-shr b 32)))))
+
+  ;; Decodes raw 32-bit binary32 bits into f64, carrying non-canonical f32 NaN payloads in a tagged quiet
+  ;; f64 NaN (hi32 = 0x7ff95a5a, lo32 = raw bits) so mov.b32/mov.b64/shfl/memory ops keep exact bits
+  ;; on raw register and memory inputs (0f... source literals are parsed by ptx_parse.aln).
+  (def- bits-to-f32-raw ((bits i64)) -> f64
+    (let ((u (num/u32-mask bits)))
+      (if (fx> (fxand u 2147483647) 2139095040)
+        (bc/bits-to-f64 (num/u64-make u 2147048026))
+        (bc/bits-to-f32 u))))
+
+  ;; Extracts raw 32-bit binary32 bits from an f32 register value, preserving tagged raw NaN payloads.
+  (def- f32-raw-bits ((x f64)) -> i64
+    (if (f64= x x)
+      (bc/f32-to-bits x)
+      (let ((b (f64-raw-bits x)))
+        (if (and (fx= (num/u64-hi b) 2147048026)
+                 (fx> (fxand (num/u64-lo b) 2147483647) 2139095040))
+          (num/u64-lo b)
+          2143289344))))
+
   ;; Helper loop for simbuf-to-bytes.
   (def- simbuf-to-bytes-loop ((ety sym) (data any) (i i64) (n i64) (pv any)) -> any
     (if (fx>= i n) pv
@@ -118,8 +146,8 @@
              (pv1
                (cond
                  ((eq ety 'bool) (pvec-push pv (if (or (null v) (and (numberp v) (= v 0))) 0 1)))
-                 ((eq ety 'u16) (push-u16-le pv v)) ((eq ety 'f32) (push-u32-le pv (bc/f32-to-bits v)))
-                 ((eq ety 'f64) (push-u64-le pv (bc/f64-to-bits v)))
+                 ((eq ety 'u16) (push-u16-le pv v)) ((eq ety 'f32) (push-u32-le pv (f32-raw-bits v)))
+                 ((eq ety 'f64) (push-u64-le pv (f64-raw-bits v)))
                  ((or (eq ety 'i32) (eq ety 'u32)) (push-u32-le pv (num/u32-mask v)))
                  (t (push-u64-le pv (if (pairp v) v (num/u64-from-fixnum v)))))))
         (simbuf-to-bytes-loop ety data (fx+ i 1) n pv1))))
@@ -139,7 +167,7 @@
              (v
                (cond
                  ((eq ety 'bool) (if (fx= (pvec-ref bytes off) 0) 0 1)) ((eq ety 'u16) (read-u16-le bytes off))
-                 ((eq ety 'f32) (bc/bits-to-f32 (read-u32-le bytes off)))
+                 ((eq ety 'f32) (bits-to-f32-raw (read-u32-le bytes off)))
                  ((eq ety 'f64) (bc/bits-to-f64 (read-u64-le bytes off)))
                  ((eq ety 'i32) (num/u32-to-i32 (read-u32-le bytes off))) ((eq ety 'u32) (read-u32-le bytes off))
                  (t (read-u64-le bytes off)))))
@@ -305,29 +333,29 @@
          (if (or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) (num/u64-from-fixnum (cadr op)) (num/u32-mask (cadr op))))
         (t 0))))
 
-  ;; Extracts raw 32-bit unsigned bit pattern from an operand value.
+  ;; Extracts raw 32-bit unsigned bit pattern from an operand without canonicalizing raw register/memory f32 NaN payloads.
   (def- op-to-b32 ((ctx any) (tid i64) (regs any) (op any)) -> i64
     (let* ((tag (car op)))
       (cond
         ((eq tag 'reg)
          (let* ((v (pvec-ref regs (cadr op)))
                 (rty (nth 2 op)))
-           (if (eq rty 'f32) (bc/f32-to-bits v) (num/u32-mask v))))
-        ((eq tag 'imm-f32) (bc/f32-to-bits (cadr op))) (t (num/u32-mask (eval-op ctx tid regs op 'u32))))))
+           (if (eq rty 'f32) (f32-raw-bits v) (num/u32-mask v))))
+        ((eq tag 'imm-f32) (f32-raw-bits (cadr op))) (t (num/u32-mask (eval-op ctx tid regs op 'u32))))))
 
-  ;; Converts raw 32-bit unsigned bits to the representation of register type rty.
+  ;; Converts raw 32-bit unsigned bits to the representation of register type rty without canonicalizing f32 NaNs.
   (def- b32-to-reg ((bits i64) (rty sym)) -> any
-    (cond ((eq rty 'f32) (bc/bits-to-f32 bits)) ((eq rty 's32) (num/u32-to-i32 bits)) (t (num/u32-mask bits))))
+    (cond ((eq rty 'f32) (bits-to-f32-raw bits)) ((eq rty 's32) (num/u32-to-i32 bits)) (t (num/u32-mask bits))))
 
-  ;; Extracts raw 64-bit U64 bit pattern from an operand value.
+  ;; Extracts raw 64-bit U64 bit pattern from an operand value without canonicalizing f64 NaN payloads.
   (def- op-to-b64 ((ctx any) (tid i64) (regs any) (op any)) -> (pair i64 i64)
     (let* ((tag (car op)))
       (cond
         ((eq tag 'reg)
          (let* ((v (pvec-ref regs (cadr op)))
                 (rty (nth 2 op)))
-           (if (eq rty 'f64) (bc/f64-to-bits v) v)))
-        ((eq tag 'imm-f64) (bc/f64-to-bits (cadr op))) (t (eval-op ctx tid regs op 'u64)))))
+           (if (eq rty 'f64) (f64-raw-bits v) v)))
+        ((eq tag 'imm-f64) (f64-raw-bits (cadr op))) (t (eval-op ctx tid regs op 'u64)))))
 
   ;; Converts raw 64-bit U64 bits to the representation of register type rty.
   (def- b64-to-reg ((bits any) (rty sym)) -> any (if (eq rty 'f64) (bc/bits-to-f64 bits) bits))
@@ -338,7 +366,7 @@
   (def- mem-read-ty ((bytes any) (off i64) (ty sym)) -> any
     (cond
       ((or (eq ty 'u8) (eq ty 'b8)) (pvec-ref bytes off)) ((eq ty 'u16) (read-u16-le bytes off))
-      ((eq ty 'f32) (bc/bits-to-f32 (read-u32-le bytes off)))
+      ((eq ty 'f32) (bits-to-f32-raw (read-u32-le bytes off)))
       ((eq ty 'f64) (bc/bits-to-f64 (read-u64-le bytes off)))
       ((eq ty 's32) (num/u32-to-i32 (read-u32-le bytes off)))
       ((or (eq ty 'u32) (eq ty 'b32)) (read-u32-le bytes off)) (t (read-u64-le bytes off))))
@@ -348,8 +376,8 @@
     (cond
       ((or (eq ty 'u8) (eq ty 'b8)) (pvec-set bytes off (fxand (num/u32-mask val) 255)))
       ((eq ty 'u16) (pvec-set (pvec-set bytes off (fxand val 255)) (fx+ off 1) (fxand (fxshr val 8) 255)))
-      ((eq ty 'f32) (write-u32-le bytes off (bc/f32-to-bits val)))
-      ((eq ty 'f64) (write-u64-le bytes off (bc/f64-to-bits val)))
+      ((eq ty 'f32) (write-u32-le bytes off (f32-raw-bits val)))
+      ((eq ty 'f64) (write-u64-le bytes off (f64-raw-bits val)))
       ((or (eq ty 's32) (eq ty 'u32) (eq ty 'b32)) (write-u32-le bytes off (num/u32-mask val)))
       (t (write-u64-le bytes off val))))
 
@@ -486,7 +514,9 @@
     (cond
       ((equal op "cvt.rzi.f32.f32") (cons 'ok (num/f32-round (num/f64-trunc (eval-op ctx tid regs src 'f32)))))
       ((equal op "cvt.rzi.f64.f64") (cons 'ok (num/f64-trunc (eval-op ctx tid regs src 'f64))))
-      ((or (equal op "cvt.f64.f32") (equal op "cvt.rn.f64.f32")) (cons 'ok (eval-op ctx tid regs src 'f32)))
+      ((or (equal op "cvt.f64.f32") (equal op "cvt.rn.f64.f32"))
+       (let ((v (eval-op ctx tid regs src 'f32)))
+         (cons 'ok (if (f64= v v) v (bc/bits-to-f64 (num/u64-make 0 2146959360))))))
       ((or (equal op "cvt.rn.f32.f64") (equal op "cvt.f32.f64"))
        (cons 'ok (num/f32-round (eval-op ctx tid regs src 'f64))))
       ((equal op "cvt.rn.f32.s32") (cons 'ok (num/f32-round (f64 (eval-op ctx tid regs src 's32)))))
@@ -813,8 +843,21 @@
          (advance-reg ((dst (car args)) (bits (op-to-b32 ctx tid regs (cadr args))))
            pc regs dst (b32-to-reg bits (nth 2 dst)) smem gmem))
         ((equal op "mov.b64")
-         (advance-reg ((dst (car args)) (bits (op-to-b64 ctx tid regs (cadr args))))
-           pc regs dst (b64-to-reg bits (nth 2 dst)) smem gmem))
+         (let ((dst (car args)) (src (cadr args)))
+           (cond
+             ((tag-op-p dst 'reg-vec)
+              (let* ((bits (op-to-b64 ctx tid regs src))
+                     (lo-op (car (cadr dst))) (hi-op (cadr (cadr dst)))
+                     (r1 (pvec-set regs (cadr lo-op) (b32-to-reg (num/u64-lo bits) (nth 2 lo-op))))
+                     (r2 (pvec-set r1 (cadr hi-op) (b32-to-reg (num/u64-hi bits) (nth 2 hi-op)))))
+                (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil r2) smem gmem))))
+             ((tag-op-p src 'reg-vec)
+              (let* ((lo-op (car (cadr src))) (hi-op (cadr (cadr src)))
+                     (bits (num/u64-make (op-to-b32 ctx tid regs lo-op) (op-to-b32 ctx tid regs hi-op))))
+                (advance-reg () pc regs dst (b64-to-reg bits (nth 2 dst)) smem gmem)))
+             (t
+              (advance-reg ((bits (op-to-b64 ctx tid regs src)))
+                pc regs dst (b64-to-reg bits (nth 2 dst)) smem gmem)))))
         ((str-starts-with op "mov.")
          (let ((ty (parse-ty-suffix (sub op 4 (len op)))))
            (if (eq ty 'invalid) (cons 'err (cat "PTX unsupported mov type: " op))
@@ -1204,6 +1247,12 @@
   ;; Returns t iff rv is a 'reg-vec operand of exactly n registers.
   (def- reg-vec-n-p ((rv any) (n i64)) -> bool (and (tag-op-p rv 'reg-vec) (fx= (length (cadr rv)) n)))
 
+  ;; Returns t iff rv is a 2-register 'reg-vec of 32-bit registers (for mov.b64 brace pack/unpack).
+  (def- reg32-vec2-p ((rv any)) -> bool
+    (and (reg-vec-n-p rv 2)
+         (let ((es (cadr rv)))
+           (and (fx= (ty-bits (nth 2 (car es))) 32) (fx= (ty-bits (nth 2 (cadr es))) 32)))))
+
   ;; Returns t iff op starts with any prefix in pfxs.
   (def- op-prefix-any-p ((op str) (pfxs (list str))) -> bool
     (cond ((null pfxs) nil) ((str-starts-with op (car pfxs)) t) (t (op-prefix-any-p op (cdr pfxs)))))
@@ -1233,6 +1282,11 @@
          (and (fx= n 2) (tag-op-p (car args) 'reg) (mem-op-p (cadr args))))
         ((or (str-starts-with op "st.global.") (str-starts-with op "st.shared."))
          (and (fx= n 2) (mem-op-p (car args)) (src-op-p (cadr args))))
+        ((equal op "mov.b64")
+         (and (fx= n 2)
+              (or (dst-srcs-ok-p args 1)
+                  (and (reg32-vec2-p (car args)) (src-op-p (cadr args)))
+                  (and (tag-op-p (car args) 'reg) (reg32-vec2-p (cadr args))))))
         ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "sqrt." "ex2." "lg2." "rsqrt."))
          (and (fx= n 2) (dst-srcs-ok-p args 1)))
         ((str-starts-with op "setp.") (and (fx= n 3) (dst-srcs-ok-p args 2)))
@@ -1283,12 +1337,18 @@
 
   ;; Returns one allowed-kind list per operand of op (nil entry: any operand), or nil to skip the check; a cvt
   ;; without both type suffixes gets the unsatisfiable kind 'none instead of indexing before its first token.
-  (def- inst-kind-spec ((op str) (n i64)) -> (list any)
-    (let* ((toks (op-tokens-loop op (fx- (len op) 1) (len op) nil))
+  (def- inst-kind-spec ((op str) (args (list any))) -> (list any)
+    (let* ((n (length args))
+           (toks (op-tokens-loop op (fx- (len op) 1) (len op) nil))
            (base (car toks)) (ty (last-tok toks)) (k (ty-kinds ty nil)) (kb (ty-kinds ty t)) (nk (list 'n)))
       (cond
         ((equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
          (list (list 'f4) (list 'n 'f4) (list 'n 'f4) (list 'f4)))
+        ((equal op "mov.b64")
+         (cond
+           ((tag-op-p (car args) 'reg-vec) (list (list 'n 'f4) kb))
+           ((tag-op-p (cadr args) 'reg-vec) (list kb (list 'n 'f4)))
+           (t (rep-list n kb))))
         ((or (equal base "and") (equal base "or") (equal base "xor") (equal base "not"))
          (if (equal ty "pred") (rep-list n k) (cons k (rep-list (fx- n 1) kb))))
         ((equal base "shl") (list k kb nk)) ((equal base "shr") (list k k nk))
@@ -1368,7 +1428,7 @@
         (cond
           ((not shape-ok) (cons 'err (cat "PTX malformed operands for " op " at instruction " (str i))))
           ((stringp fe) (cons 'err (cat "PTX invalid " op " at instruction " (str i) ": " fe)))
-          ((not (operands-kind-ok-p args (inst-kind-spec op (length args))))
+          ((not (operands-kind-ok-p args (inst-kind-spec op args)))
            (cons 'err (cat "PTX register kind mismatch for " op " at instruction " (str i))))
           (t (validate-insts insts ptys (fx+ i 1) n))))))
 

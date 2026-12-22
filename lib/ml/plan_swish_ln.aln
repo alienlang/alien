@@ -1,4 +1,4 @@
-;;; lib/ml/plan_swish_ln.aln -- 128-thread f32 LayerNorm, fused SwishLayerNorm (fwd/bwd), and DAG matchers
+;;; lib/ml/plan_swish_ln.aln -- 128-thread f32 and warp-per-row f32/bf16 LayerNorm, fused SwishLayerNorm (fwd/bwd), and DAG matchers
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings). All GPU kernels are Alien-S-GPU GIR ASTs verified
 ;;; through ml.gpu_fe and ml.gpu_verify and compiled via ml.ptx_emit_sm80.
@@ -27,6 +27,10 @@
           swish-ln-bwd-dwdb-s1-args swish-ln-bwd-dwdb-s2-args
           swish-ln-bwd-dwdb-1k-ast swish-ln-bwd-dwdb-1k-key swish-ln-bwd-dwdb-1k-grid
           swish-ln-bwd-dwdb-1k-block swish-ln-bwd-dwdb-1k-args
+          warp-row-p ln-warp-fwd-ast ln-warp-fwd-key ln-warp-dx-ast ln-warp-dx-key ln-warp-grid ln-warp-block
+          ln-warp-dwdb-splits ln-warp-dwdb-rps ln-warp-dwdb-np ln-warp-dwdb-partials-len
+          ln-warp-dwdb-s1-ast ln-warp-dwdb-s2-ast ln-warp-dwdb-s1-key ln-warp-dwdb-s2-key
+          ln-warp-dwdb-s1-grid ln-warp-dwdb-s2-grid ln-warp-dwdb-s1-args ln-warp-dwdb-s2-args swish-ln-warp-dwdb-s2-args
           SwishLnFwdMatch make-swishlnfwdmatch swishlnfwdmatch-p
           swishlnfwdmatch-root swishlnfwdmatch-x swishlnfwdmatch-w swishlnfwdmatch-b
           swishlnfwdmatch-eps swishlnfwdmatch-rows swishlnfwdmatch-cols
@@ -434,6 +438,264 @@
   (def swish-ln-bwd-dwdb-1k-grid ((cols i64)) -> (list i64) (ln-fast-dwdb-1k-grid cols))
   ;; Launch block (256, 1, 1) of swish-ln-bwd-dwdb-1k-ast.
   (def swish-ln-bwd-dwdb-1k-block () -> (list i64) '(256 1 1))
+  ;; 4b. Warp-per-row (1 <= cols <= 64) f32 / bf16 LayerNorm & SwishLayerNorm kernels (zero bar.sync)
+  ;; One warp owns one row (4 rows per 128-thread CTA); lane l holds columns l and l + 32, statistics fold
+  ;; with fixed-order f64 reduction butterfly shuffles, and bf16 tensors use element-aligned 16-bit u16 loads and stores.
+  ;; True when cols fits the warp-per-row kernels (any width, odd included, up to 2 columns per lane).
+  (def warp-row-p ((cols i64)) -> bool (and (fx>= cols 1) (fx<= cols 64)))
+  ;; Kernel name "<stem>_<dt>[_bias]" of a warp-per-row kernel.
+  (def- wr-name ((stem str) (dt sym) (biased bool)) -> str (cat stem "_" (str dt) (if biased "_bias" "")))
+  ;; Global slice parameter type of dtype dt (bf16 rides 16-bit u16 storage).
+  (def- wr-slice ((dt sym) (mut bool)) -> any
+    (let ((ety (if (eq dt 'bf16) 'u16 'f32))) (if mut `(slice ,ety global mut) `(slice ,ety global))))
+  ;; Exact f32 value of element idx of dt slice buf.
+  (def- wr-ld ((dt sym) (buf sym) (idx any)) -> any
+    (if (eq dt 'bf16) `(bf16-u32-to-f32 (at ,buf ,idx)) `(at ,buf ,idx)))
+  ;; Stores f32 expression v into element idx of dt slice buf (bf16 rounds to nearest even, 16-bit store).
+  (def- wr-st ((dt sym) (buf sym) (idx any) (v any)) -> any
+    (if (eq dt 'bf16) `(put! ,buf ,idx (f32-to-bf16-u32 ,v)) `(put! ,buf ,idx ,v)))
+  ;; Butterfly warp fold of f64 variable v: every lane ends with the same bitwise total (commutative pairs).
+  (def- wr-bfly ((v sym)) -> (list any)
+    (list `(set! ,v (+ ,v (warp-shfl-xor ,v 16))) `(set! ,v (+ ,v (warp-shfl-xor ,v 8)))
+          `(set! ,v (+ ,v (warp-shfl-xor ,v 4))) `(set! ,v (+ ,v (warp-shfl-xor ,v 2)))
+          `(set! ,v (+ ,v (warp-shfl-xor ,v 1)))))
+  ;; Neumaier-compensated f64 accumulation: adds (x, xc) into (s, c), using commutative (c + xc) + err and
+  ;; guarding non-finite sums so Inf + finite never turns into NaN.
+  (def- wr-neumaier ((s sym) (c sym) (x any) (xc any)) -> any
+    `(let* ((nx f64 ,x) ,@(if (null xc) nil `((nxc f64 ,xc))) (tsum f64 (+ ,s nx))
+            (nerr f64 (if (= (- tsum tsum) 0.0)
+                        (if (>= (abs ,s) (abs nx)) (+ (- ,s tsum) nx) (+ (- nx tsum) ,s))
+                        0.0)))
+       (set! ,c ,(if (null xc) `(+ ,c nerr) `(+ (+ ,c nxc) nerr)))
+       (set! ,s tsum)))
+  ;; One Neumaier-compensated butterfly step on f64 pair (s, c) at XOR distance d.
+  (def- wr-bfly-neumaier-step ((s sym) (c sym) (d i64)) -> any
+    `(let ((os f64 (warp-shfl-xor ,s ,d)) (oc f64 (warp-shfl-xor ,c ,d)))
+       ,(wr-neumaier s c 'os 'oc)))
+  ;; Neumaier-compensated 5-step butterfly warp fold of f64 pair (s, c): single-level compensated f64
+  ;; accumulation (preserving single-step cancellation such as +2^60 + 1 - 2^60 across any lane order).
+  (def- wr-bfly-neumaier ((s sym) (c sym)) -> (list any)
+    (list (wr-bfly-neumaier-step s c 16) (wr-bfly-neumaier-step s c 8)
+          (wr-bfly-neumaier-step s c 4) (wr-bfly-neumaier-step s c 2)
+          (wr-bfly-neumaier-step s c 1)))
+  ;; Lane column symbol for strip k (c0 = lane, c1 = lane + 32).
+  (def- wr-col ((k i64)) -> sym (knm "c" k))
+  ;; Row prologue: lane, warp row (4 per CTA), lane columns, live/ok masks, row base, and stat accumulators.
+  (def- wr-prologue () -> (list any)
+    '((lane i32 (bit-and (tid-x) 31))
+      (row i64 (+ (* (cast i64 (bid-x)) (cast i64 4)) (cast i64 (shr (tid-x) 5))))
+      (width i64 (cast i64 cols)) (d f64 (cast f64 cols))
+      (live bool (and (< row (cast i64 rows)) (and (> width (cast i64 0)) (<= width (cast i64 64)))))
+      (c0 i64 (cast i64 lane)) (c1 i64 (+ c0 (cast i64 32)))
+      (ok0 bool (and live (< c0 width))) (ok1 bool (and live (< c1 width)))
+      (base i64 (* row width)) (x0 f32 0.0) (x1 f32 0.0)
+      (s f64 0.0) (q f64 0.0) (mu f64 0.0) (rstd f64 0.0) (e0 f64 0.0) (e1 f64 0.0)))
+  ;; Masked strip loads (set! <pfx>k (buf[off + ck])) for k in {0, 1}.
+  (def- wr-loads ((dt sym) (pfx str) (buf sym) (off any)) -> (list any)
+    (list `(if ok0 (set! ,(knm pfx 0) ,(wr-ld dt buf (if (null off) 'c0 `(+ ,off c0)))))
+          `(if ok1 (set! ,(knm pfx 1) ,(wr-ld dt buf (if (null off) 'c1 `(+ ,off c1)))))))
+  ;; Zero-initialized float strip bindings ((<pfx>0 ty 0.0) (<pfx>1 ty 0.0)).
+  (def- wr-zero2 ((pfx str) (ty sym)) -> (list any)
+    (list (list (knm pfx 0) ty 0.0) (list (knm pfx 1) ty 0.0)))
+  ;; Row statistics: fixed-order f64 reduction mean, then two-pass variance and rstd, both via butterfly folds.
+  (def- wr-stats () -> (list any)
+    (append '((set! s (+ (cast f64 x0) (cast f64 x1)))) (wr-bfly 's)
+            '((set! mu (/ s d)) (set! e0 (if ok0 (- (cast f64 x0) mu) 0.0)) (set! e1 (if ok1 (- (cast f64 x1) mu) 0.0))
+              (set! q (+ (* e0 e0) (* e1 e1))))
+            (wr-bfly 'q)
+            '((set! rstd (/ 1.0 (sqrt (+ (/ q d) eps)))))))
+  ;; Forward store of strip k (plain LN when swish nil, SwishLN x * sigmoid(LN) when t), same f64 order as 128-thread.
+  (def- wr-fwd-store ((dt sym) (biased bool) (swish bool) (k i64)) -> any
+    (let* ((xv (knm "x" k)) (c (wr-col k)) (wv (knm "w" k)) (bv (knm "b" k))
+           (wt `(* (* (- (cast f64 ,xv) mu) rstd) (cast f64 ,wv)))
+           (ln (if biased `(+ ,wt (cast f64 ,bv)) wt)))
+      `(if ,(knm "ok" k)
+         ,(wr-st dt 'y `(+ base ,c) (if swish `(* ,xv ,(sigmoid-f32-expr `(cast f32 ,ln) k)) `(cast f32 ,ln))))))
+  ;; Warp-per-row forward kernel generator for LayerNorm (swish nil) and SwishLayerNorm (swish t).
+  (def- make-fwd-warp-ast ((dt sym) (biased bool) (swish bool)) -> any
+    (let ((params (append `((x ,(wr-slice dt nil)) (w ,(wr-slice dt nil))) (if biased `((b ,(wr-slice dt nil))) nil)
+                          `((y ,(wr-slice dt t)) (rows i32) (cols i32) (eps f64)))))
+      `(def-kernel ,(sym (wr-name (if swish "swish_ln_warp_fwd" "ln_warp_fwd") dt biased)) ,params (:block (128 1 1))
+         (let* (,@(wr-prologue) ,@(wr-zero2 "w" 'f32) ,@(if biased (wr-zero2 "b" 'f32) nil))
+           ,@(wr-loads dt "x" 'x 'base) ,@(wr-loads dt "w" 'w nil) ,@(if biased (wr-loads dt "b" 'b nil) nil)
+           ,@(wr-stats)
+           ,(wr-fwd-store dt biased swish 0) ,(wr-fwd-store dt biased swish 1)))))
+  ;; dX strip k phase 1: xhat, (SwishLN) sigmoid, and the f64 VJP term g (exact f32 rounding as 128-thread).
+  (def- wr-dx-prep ((swish bool) (biased bool) (k i64)) -> any
+    (let* ((xv (knm "x" k)) (dyv (knm "g" k)) (wv (knm "w" k)) (bv (knm "b" k))
+           (xh (knm "xh" k)) (gv (knm "gv" k)) (sg (knm "sg" k)))
+      `(if ,(knm "ok" k)
+         ,(if (not swish)
+            `(progn (set! ,xh (* (- (cast f64 ,xv) mu) rstd)) (set! ,gv (* (cast f64 ,dyv) (cast f64 ,wv))))
+            (let ((ln (if biased `(+ (* ,xh (cast f64 ,wv)) (cast f64 ,bv)) `(* ,xh (cast f64 ,wv)))))
+              `(progn (set! ,xh (* (- (cast f64 ,xv) mu) rstd))
+                      (set! ,sg ,(sigmoid-f32-expr `(cast f32 ,ln) k))
+                      (set! ,gv (* (cast f64 (* (* ,dyv ,xv) (* ,sg (- (cast f32 1.0) ,sg)))) (cast f64 ,wv)))))))))
+  ;; dX strip k phase 2 store: rstd * (g - m1 - xhat * m2) (+ dy * sig [+ prev] for SwishLN).
+  (def- wr-dx-store ((dt sym) (swish bool) (has-add bool) (k i64)) -> any
+    (let* ((c (wr-col k)) (j `(+ base ,c)) (xh (knm "xh" k)) (gv (knm "gv" k))
+           (core `(cast f32 (* rstd (- (- ,gv m1) (* ,xh m2)))))
+           (ds `(* ,(knm "g" k) ,(knm "sg" k))))
+      `(if ,(knm "ok" k)
+         ,(if (not swish) (wr-st dt 'out j core)
+            (wr-st dt 'dx j `(+ ,(if has-add `(+ ,(wr-ld dt 'prev j) ,ds) ds) ,core))))))
+  ;; Warp-per-row backward dX kernel generator for LN (swish nil) and SwishLN (swish t, optional residual add).
+  (def- make-dx-warp-ast ((dt sym) (swish bool) (biased bool) (has-add bool)) -> any
+    (let* ((stem (cond ((not swish) "ln_warp_dx") (has-add "swish_ln_warp_dx_add") (t "swish_ln_warp_dx")))
+           (params (append `((dy ,(wr-slice dt nil)) (x ,(wr-slice dt nil)) (w ,(wr-slice dt nil)))
+                           (if (and swish biased) `((b ,(wr-slice dt nil))) nil)
+                           (if (and swish has-add) `((prev ,(wr-slice dt nil))) nil)
+                           `((,(if swish 'dx 'out) ,(wr-slice dt t)) (stats (slice f64 global mut))
+                             (rows i32) (cols i32) (eps f64))))
+           (sb (and swish biased)))
+      `(def-kernel ,(sym (wr-name stem dt (and swish biased))) ,params (:block (128 1 1))
+         (let* (,@(wr-prologue) ,@(wr-zero2 "g" 'f32) ,@(wr-zero2 "w" 'f32) ,@(if sb (wr-zero2 "b" 'f32) nil)
+                ,@(if swish (wr-zero2 "sg" 'f32) nil) ,@(wr-zero2 "xh" 'f64) ,@(wr-zero2 "gv" 'f64) (sa f64 0.0) (sx f64 0.0))
+           ,@(wr-loads dt "x" 'x 'base) ,@(wr-loads dt "g" 'dy 'base) ,@(wr-loads dt "w" 'w nil)
+           ,@(if sb (wr-loads dt "b" 'b nil) nil)
+           ,@(wr-stats)
+           (if (and live (= lane 0))
+             (let ((slot i64 (* row (cast i64 2)))) (put! stats slot mu) (put! stats (+ slot (cast i64 1)) rstd)))
+           ,(wr-dx-prep swish sb 0) ,(wr-dx-prep swish sb 1)
+           (set! sa (+ gv0 gv1)) (set! sx (+ (* gv0 xh0) (* gv1 xh1)))
+           ,@(wr-bfly 'sa) ,@(wr-bfly 'sx)
+           (let ((m1 f64 (/ sa d)) (m2 f64 (/ sx d)))
+             ,(wr-dx-store dt swish has-add 0) ,(wr-dx-store dt swish has-add 1))))))
+  ;; dW/dB Stage-1 Neumaier-compensated accumulation of strip k for row r (stats mu/is), LN or SwishLN.
+  (def- wr-dwdb-accum ((dt sym) (swish bool) (biased bool) (k i64)) -> any
+    (let* ((c (wr-col k)) (ga (knm "ga" k)) (gac (knm "gac" k)) (ba (knm "ba" k)) (bac (knm "bac" k))
+           (wc (knm "wc" k)) (bc (knm "bc" k)) (ld-dy (wr-ld dt 'dy `(+ pos ,c))) (ld-x (wr-ld dt 'x `(+ pos ,c))))
+      `(if ,(knm "ok" k)
+         ,(if (not swish)
+            `(let* ((v f64 (cast f64 ,ld-dy)) (h f64 (* (- (cast f64 ,ld-x) mu) is)))
+               ,(wr-neumaier ga gac '(* v h) nil)
+               ,@(if biased (list (wr-neumaier ba bac 'v nil)) nil))
+            `(let* ((dyv f32 ,ld-dy) (xv f32 ,ld-x) (h f64 (* (- (cast f64 xv) mu) is))
+                    (sig f32 ,(sigmoid-f32-expr `(cast f32 ,(if biased `(+ (* h ,wc) ,bc) `(* h ,wc))) k))
+                    (dln f64 (cast f64 (* (* dyv xv) (* sig (- (cast f32 1.0) sig))))))
+               ,(wr-neumaier ga gac '(* dln h) nil)
+               ,@(if biased (list (wr-neumaier ba bac 'dln nil)) nil))))))
+  ;; Planar column-major Neumaier (sum, comp) partial store of strip k:
+  ;; dW sum at col * np + p, dW comp at (cols + col) * np + p, dB sum at (2*cols + col) * np + p, dB comp at (3*cols + col) * np + p.
+  (def- wr-dwdb-put ((biased bool) (k i64)) -> any
+    (let ((c (wr-col k)))
+      `(if ,(knm "ok" k)
+         (progn (put! partials (+ (* ,c np) p) ,(knm "ga" k))
+                (put! partials (+ (* (+ width ,c) np) p) ,(knm "gac" k))
+                ,@(if biased
+                    (list `(put! partials (+ (* (+ (* (cast i64 2) width) ,c) np) p) ,(knm "ba" k))
+                          `(put! partials (+ (* (+ (* (cast i64 3) width) ,c) np) p) ,(knm "bac" k)))
+                    nil)))))
+  ;; Warp-per-row dW/dB Stage 1: CTA s owns rows [s*rps, s*rps + rps), warp w every 4th row, partial p = 4s + w.
+  (def- make-dwdb-warp-s1-ast ((dt sym) (swish bool) (biased bool)) -> any
+    (let ((params (append `((dy ,(wr-slice dt nil)) (x ,(wr-slice dt nil)))
+                          (if swish `((w ,(wr-slice dt nil))) nil) (if (and swish biased) `((b ,(wr-slice dt nil))) nil)
+                          '((stats (slice f64 global)) (partials (slice f64 global mut))
+                            (rows i32) (cols i32) (splits i32) (rps i32)))))
+      `(def-kernel ,(sym (wr-name (if swish "swish_ln_warp_dwdb_s1" "ln_warp_dwdb_s1") dt biased)) ,params (:block (128 1 1))
+         (let* ((lane i32 (bit-and (tid-x) 31)) (wp i64 (cast i64 (shr (tid-x) 5))) (sp i64 (cast i64 (bid-x)))
+                (width i64 (cast i64 cols)) (np i64 (* (cast i64 splits) (cast i64 4))) (p i64 (+ (* sp (cast i64 4)) wp))
+                (live bool (and (< sp (cast i64 splits)) (and (> width (cast i64 0)) (<= width (cast i64 64)))))
+                (c0 i64 (cast i64 lane)) (c1 i64 (+ c0 (cast i64 32)))
+                (ok0 bool (and live (< c0 width))) (ok1 bool (and live (< c1 width)))
+                (r0 i64 (* sp (cast i64 rps))) (r1raw i64 (+ r0 (cast i64 rps)))
+                (r1 i64 (if (< r1raw (cast i64 rows)) r1raw (cast i64 rows))) (r i64 (if live (+ r0 wp) r1))
+                ,@(wr-zero2 "ga" 'f64) ,@(wr-zero2 "gac" 'f64)
+                ,@(if biased (wr-zero2 "ba" 'f64) nil) ,@(if biased (wr-zero2 "bac" 'f64) nil)
+                ,@(if swish (wr-zero2 "wc" 'f64) nil) ,@(if (and swish biased) (wr-zero2 "bc" 'f64) nil))
+           ,@(if swish (list `(if ok0 (set! wc0 (cast f64 ,(wr-ld dt 'w 'c0)))) `(if ok1 (set! wc1 (cast f64 ,(wr-ld dt 'w 'c1))))) nil)
+           ,@(if (and swish biased)
+               (list `(if ok0 (set! bc0 (cast f64 ,(wr-ld dt 'b 'c0)))) `(if ok1 (set! bc1 (cast f64 ,(wr-ld dt 'b 'c1))))) nil)
+           (while (< r r1)
+             (let* ((st0 i64 (* r (cast i64 2))) (mu f64 (at stats st0)) (is f64 (at stats (+ st0 (cast i64 1))))
+                    (pos i64 (* r width)))
+               ,(wr-dwdb-accum dt swish biased 0) ,(wr-dwdb-accum dt swish biased 1))
+             (set! r (+ r (cast i64 4))))
+           ,(wr-dwdb-put biased 0) ,(wr-dwdb-put biased 1)))))
+  ;; Warp-per-column dW/dB Stage 2: warp folds np Neumaier (sum, comp) column-major partials with a compensated
+  ;; butterfly (coalesced lanes, single-level compensated f64 accumulation preserving single-step cancellation
+  ;; such as +2^60 + 1 - 2^60 across any warp/split distribution), and lane 0 stores sum + comp.
+  (def- make-dwdb-warp-s2-ast ((dt sym) (swish bool) (biased bool)) -> any
+    (let* ((params (append '((partials (slice f64 global)))
+                           (if swish (append `((dw ,(wr-slice dt t))) (if biased `((db ,(wr-slice dt t))) nil))
+                             `((out ,(wr-slice dt t)) (rows i32)))
+                           '((cols i32) (np i32))))
+           (stores (if swish
+                     (cons (wr-st dt 'dw 'c '(cast f32 (+ ga gac)))
+                           (if biased (list (wr-st dt 'db 'c '(cast f32 (+ ba bac)))) nil))
+                     (let ((md '(* (cast i64 rows) width)))
+                       (cons (wr-st dt 'out `(+ ,md c) '(cast f32 (+ ga gac)))
+                             (if biased (list (wr-st dt 'out `(+ (+ ,md width) c) '(cast f32 (+ ba bac)))) nil))))))
+      `(def-kernel ,(sym (wr-name (if swish "swish_ln_warp_dwdb_s2" "ln_warp_dwdb_s2") dt biased)) ,params (:block (128 1 1))
+         (let* ((lane i32 (bit-and (tid-x) 31)) (width i64 (cast i64 cols)) (n i64 (cast i64 np))
+                (c i64 (+ (* (cast i64 (bid-x)) (cast i64 4)) (cast i64 (shr (tid-x) 5))))
+                (live bool (< c width)) (ga f64 0.0) (gac f64 0.0)
+                ,@(if biased '((ba f64 0.0) (bac f64 0.0)) nil)
+                (p i64 (if live (cast i64 lane) n)))
+           (while (< p n)
+             ,(wr-neumaier 'ga 'gac '(at partials (+ (* c n) p)) '(at partials (+ (* (+ width c) n) p)))
+             ,@(if biased
+                 (list (wr-neumaier 'ba 'bac
+                                    '(at partials (+ (* (+ (* (cast i64 2) width) c) n) p))
+                                    '(at partials (+ (* (+ (* (cast i64 3) width) c) n) p))))
+                 nil)
+             (set! p (+ p (cast i64 32))))
+           ,@(wr-bfly-neumaier 'ga 'gac)
+           ,@(if biased (wr-bfly-neumaier 'ba 'bac) nil)
+           (if (and live (= lane 0)) (progn ,@stores))))))
+  ;; Warp-per-row forward GIR kernel AST for dt in {f32, bf16}: LayerNorm (swish nil) or SwishLayerNorm (swish t).
+  (def ln-warp-fwd-ast ((dt sym) (biased bool) (swish bool)) -> any (make-fwd-warp-ast dt biased swish))
+  ;; Cache key of ln-warp-fwd-ast.
+  (def ln-warp-fwd-key ((dt sym) (biased bool) (swish bool)) -> str
+    (wr-name (if swish "swish_ln_warp_fwd" "ln_warp_fwd") dt biased))
+  ;; Warp-per-row backward dX GIR kernel AST (LN: swish nil; SwishLN: optional bias and residual add).
+  (def ln-warp-dx-ast ((dt sym) (swish bool) (biased bool) (has-add bool)) -> any (make-dx-warp-ast dt swish biased has-add))
+  ;; Cache key of ln-warp-dx-ast.
+  (def ln-warp-dx-key ((dt sym) (swish bool) (biased bool) (has-add bool)) -> str
+    (wr-name (cond ((not swish) "ln_warp_dx") (has-add "swish_ln_warp_dx_add") (t "swish_ln_warp_dx")) dt (and swish biased)))
+  ;; Launch grid (ceil(rows / 4), 1, 1) of the warp-per-row forward and dX kernels.
+  (def ln-warp-grid ((rows i64)) -> (list i64) (list (let ((g (ceil-div rows 4))) (if (fx< g 1) 1 g)) 1 1))
+  ;; Launch block (128, 1, 1) of every warp-per-row kernel (4 warps).
+  (def ln-warp-block () -> (list i64) '(128 1 1))
+  ;; Stage-1 split count: up to 1024 CTAs holding at most 64 rows each until the 1024-CTA cap, every split owning >= 1 row.
+  (def ln-warp-dwdb-splits ((rows i64)) -> i64
+    (if (fx<= rows 0) 1
+      (let* ((s0 (ceil-div rows 64)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 1024) 1024) (t s0)))) (ceil-div rows (ceil-div rows s1)))))
+  ;; Rows per Stage-1 split CTA.
+  (def ln-warp-dwdb-rps ((rows i64)) -> i64 (if (fx<= rows 0) 1 (ceil-div rows (ln-warp-dwdb-splits rows))))
+  ;; Partial rows (4 warps per split) folded by Stage 2.
+  (def ln-warp-dwdb-np ((rows i64)) -> i64 (fx* 4 (ln-warp-dwdb-splits rows)))
+  ;; Partials buffer f64 element count (2 * np * cols for Neumaier (sum, comp) dW, doubled with dB).
+  (def ln-warp-dwdb-partials-len ((rows i64) (cols i64) (biased bool)) -> i64
+    (fx* (ln-warp-dwdb-np rows) (if biased (fx* 4 cols) (fx* 2 cols))))
+  ;; Warp-per-row dW/dB Stage-1 GIR kernel AST (LN: swish nil, SwishLN: swish t).
+  (def ln-warp-dwdb-s1-ast ((dt sym) (swish bool) (biased bool)) -> any (make-dwdb-warp-s1-ast dt swish biased))
+  ;; Warp-per-column dW/dB Stage-2 GIR kernel AST (LN writes the packed dx|dw|db buffer, SwishLN separate dw/db).
+  (def ln-warp-dwdb-s2-ast ((dt sym) (swish bool) (biased bool)) -> any (make-dwdb-warp-s2-ast dt swish biased))
+  ;; Cache key of ln-warp-dwdb-s1-ast.
+  (def ln-warp-dwdb-s1-key ((dt sym) (swish bool) (biased bool)) -> str
+    (wr-name (if swish "swish_ln_warp_dwdb_s1" "ln_warp_dwdb_s1") dt biased))
+  ;; Cache key of ln-warp-dwdb-s2-ast.
+  (def ln-warp-dwdb-s2-key ((dt sym) (swish bool) (biased bool)) -> str
+    (wr-name (if swish "swish_ln_warp_dwdb_s2" "ln_warp_dwdb_s2") dt biased))
+  ;; Launch grid (splits, 1, 1) of Stage 1.
+  (def ln-warp-dwdb-s1-grid ((rows i64)) -> (list i64) (list (ln-warp-dwdb-splits rows) 1 1))
+  ;; Launch grid (ceil(cols / 4), 1, 1) of Stage 2 (one warp per column).
+  (def ln-warp-dwdb-s2-grid ((cols i64)) -> (list i64) (list (let ((g (ceil-div cols 4))) (if (fx< g 1) 1 g)) 1 1))
+  ;; KERNEL_LAUNCH arguments of ln-warp-dwdb-s1-ast (w-ref/b-ref "" omit SwishLN affine inputs).
+  (def ln-warp-dwdb-s1-args ((dt sym) (rows i64) (cols i64) (dy-ref str) (x-ref str) (w-ref str) (b-ref str)
+                             (stats-ref str) (part-ref str)) -> (list str)
+    (let ((rt (cat "r:" (str dt) ":")))
+      (append (list (cat rt dy-ref) (cat rt x-ref)) (opt-tok rt w-ref) (opt-tok rt b-ref)
+              (list (cat "r:f64:" stats-ref) (cat "w:f64:" part-ref) (i32-tok rows) (i32-tok cols)
+                    (i32-tok (ln-warp-dwdb-splits rows)) (i32-tok (ln-warp-dwdb-rps rows))))))
+  ;; KERNEL_LAUNCH arguments of the LN packed-output Stage 2 (out holds dx | dw | db).
+  (def ln-warp-dwdb-s2-args ((dt sym) (rows i64) (cols i64) (part-ref str) (out-ref str)) -> (list str)
+    (list (cat "r:f64:" part-ref) (cat "w:" (str dt) ":" out-ref) (i32-tok rows) (i32-tok cols) (i32-tok (ln-warp-dwdb-np rows))))
+  ;; KERNEL_LAUNCH arguments of the SwishLN Stage 2 (db-ref "" omits bias).
+  (def swish-ln-warp-dwdb-s2-args ((dt sym) (rows i64) (cols i64) (part-ref str) (dw-ref str) (db-ref str)) -> (list str)
+    (append (list (cat "r:f64:" part-ref) (cat "w:" (str dt) ":" dw-ref)) (opt-tok (cat "w:" (str dt) ":") db-ref)
+            (list (i32-tok cols) (i32-tok (ln-warp-dwdb-np rows)))))
   ;; 5. Pattern matchers: SwishLayerNorm forward & autograd VJP backward
   ;; Matched f32 SwishLayerNorm forward subgraph: y = x * sigmoid(layer-norm(x, w, [b], eps)).
   (struct SwishLnFwdMatch (root ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b any) (eps f64) (rows i64) (cols i64))
