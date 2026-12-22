@@ -1346,13 +1346,17 @@
                       (i32-vec-make (fxshl (fx+ fm rm) 1) 0)))
                   empty))
            (ck0 (cond
+                  ((and fok (fx>= n 20000) (fx>= (fx+ fm rm) (fx* n 4))) (lim/i64-min n 32768))
                   ((and fok (fx>= n 20000)) 8192)
                   ((and fok (fx>= n 512)) 256)
                   (t 0)))
-           (clab (if (fx> ck0 0)
-                   (lim/build-ch-labels rf-off rf-tw rr-off rr-tw fm2 ck0 max-work)
-                   (vec empty empty empty empty empty empty)))
-           (ck (if (fx> (len (at clab 0)) 0) ck0 0)))
+           (clab0 (if (fx> ck0 0)
+                    (lim/build-ch-labels rf-off rf-tw rr-off rr-tw fm2 ck0 max-work)
+                    (vec empty empty empty empty empty empty)))
+           (clab (if (and (fx= (len (at clab0 0)) 0) (fx> ck0 16384))
+                   (lim/build-ch-labels rf-off rf-tw rr-off rr-tw fm2 16384 max-work)
+                   clab0))
+           (ck (if (fx> (len (at clab 0)) 0) (if (fx> (len (at clab0 0)) 0) ck0 16384) 0)))
       (make-contractionhierarchy n (roadgraph-scale g) (roadgraph-m g) sc rank
         foff fto fw fmid roff rto rw rmid
         (if has-f (roadgraph-fwd-off g) empty)
