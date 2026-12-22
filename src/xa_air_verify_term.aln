@@ -2773,6 +2773,7 @@
             (not (fx= (vec-len iv0) 1)) (null tm0) (not (equal (str (xa-air-term-op tm0)) "br"))
             (not (null (xa-air-term-attrs tm0))) (not (equal (str (xa-air-inst-op (vec-ref iv0 0))) "l.ge"))
             (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size")
+            (xa-air-v-has-attr-p at "wasm-compact")
             (xa-air-v-has-attr-p at "wproof-body") (xa-air-v-has-attr-p at "ffi-export")
             (xa-air-v-has-attr-p at "entry") (xa-air-v-has-attr-p at "raw-mv") (has fn-names (cat fname "__glf"))
             (has fn-names (cat fname "__gk1")) (has fn-names (cat fname "__gk2")) (has fn-names (cat fname "__gk3"))
