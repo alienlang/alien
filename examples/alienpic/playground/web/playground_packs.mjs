@@ -7,7 +7,6 @@ export { base64ToBytes, bytesToBase64 };
 
 const CACHE_NAME = "alienpic-playground-packs-v2";
 export const MAX_IMPORT_ALNDW_BYTES = 8 * 1024 * 1024;
-export const MAX_IMPORT_ALNM_BYTES = 4 * 1024 * 1024;
 
 async function readResponseBounded(resp, maxBytes, onProgress = null) {
   const cap = Math.max(1, maxBytes || MAX_IMPORT_ALNDW_BYTES);

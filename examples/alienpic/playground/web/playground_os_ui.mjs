@@ -2,14 +2,7 @@
 // Thin zero-innerHTML DOM renderer for AlienOS Chrome, Terminal & 5-Tab Kernel Inspector
 // backed by Pure-Alien pg_os_ui_core.aln view-models (Profile B CSP compliant).
 
-import { pgCoreCall } from "./playground_core_bridge.mjs";
-
-const mk = (doc, tag, cls = "", text = null) => {
-  const el = doc.createElement(tag);
-  if (cls) el.className = cls;
-  if (text !== null) el.textContent = String(text);
-  return el;
-};
+import { buildTree, pgCoreCall } from "./playground_core_bridge.mjs";
 
 /** Format 8-bit AlienOS rights mask via Pure-Alien pg_os_core.aln. */
 export function formatRightsMask(mask) { return pgCoreCall("os_format_rights", { mask: Number(mask || 0) }).text; }
@@ -24,17 +17,17 @@ export function createAlienOsUi({
   const healthStrip = $("pg-os-health-strip"), tickBadge = $("pg-os-tick-badge");
   const termOut = $("pg-os-term-out"), termInput = $("pg-os-term-input"), termRunBtn = $("pg-os-term-run");
   const inspBody = $("pg-os-insp-body"), rebootBtn = $("pg-os-reboot-btn");
-  const inspTabs = Array.from(doc.querySelectorAll(".pg-os-insp-tab"));
-  const modeBtns = Array.from(doc.querySelectorAll(".pg-ws-mode-btn"));
+  const chrome = pgCoreCall("os_ui_static", { framedReadOnly: Boolean(framedReadOnly) });
+  const trees = (kids, onAct) => (kids || []).map((n) => buildTree(doc, n, onAct));
+  const onInspTab = (n) => { activeInspTab = n.arg; syncInspTabs(); renderInspector(lastSnapshot); };
+  const inspTabs = trees(chrome.inspTabs, onInspTab), modeBtns = trees(chrome.wsModes, (n) => setWorkspaceMode(n.arg));
   let activeInspTab = "domains", workspaceMode = "playground", focusedDomain = null, lastSnapshot = null, histIdx = 0;
   const cmdHistory = [];
 
   function appendTerminalLine(cmd, out, isErr = false) {
     if (!termOut) return;
-    const entry = mk(doc, "div", "pg-os-term-entry"), text = String(out || "");
-    if (cmd) entry.appendChild(mk(doc, "div", "pg-os-term-cmd", `alien-os> ${cmd}`));
-    entry.appendChild(mk(doc, "pre", pgCoreCall("os_ui_term_class", { text, isErr: Boolean(isErr) }).cls || "pg-os-term-out", text));
-    termOut.appendChild(entry);
+    const tr = pgCoreCall("os_ui_term_entry", { cmd: `${cmd || ""}`, text: `${out || ""}`, isErr: Boolean(isErr) });
+    termOut.appendChild(buildTree(doc, tr.tree || { tag: "div" }));
     while (termOut.children.length > 80) termOut.removeChild(termOut.firstChild);
     termOut.scrollTop = termOut.scrollHeight;
   }
@@ -53,17 +46,11 @@ export function createAlienOsUi({
   function renderHealthStrip(snap) {
     if (!healthStrip || !snap) return;
     const idle = { alienai: Boolean(osHost?.isDomainLazyIdle?.("alienai")), aliendw: Boolean(osHost?.isDomainLazyIdle?.("aliendw")), alienml: Boolean(osHost?.isDomainLazyIdle?.("alienml")) };
-    const model = pgCoreCall("os_ui_health", { snap, idle }), frag = doc.createDocumentFragment();
-    for (const p of model.pills || []) {
-      const btn = mk(doc, "button", p.cls); btn.type = "button"; btn.title = p.title;
-      btn.append(mk(doc, "span", "pg-os-pill-dot", p.dot), mk(doc, "span", "pg-os-pill-name", p.short), mk(doc, "span", "pg-os-pill-gen", p.gen));
-      btn.addEventListener("click", () => {
-        focusedDomain = p.dom; activeInspTab = "domains"; syncInspTabs();
-        if (workspaceMode === "playground") setWorkspaceMode("split"); else renderInspector(lastSnapshot);
-      });
-      frag.appendChild(btn);
-    }
-    healthStrip.replaceChildren(frag);
+    const model = pgCoreCall("os_ui_health", { snap, idle }), onFocus = (n) => {
+      focusedDomain = n.arg; activeInspTab = "domains"; syncInspTabs();
+      if (workspaceMode === "playground") setWorkspaceMode("split"); else renderInspector(lastSnapshot);
+    };
+    healthStrip.replaceChildren(...(model.pills || []).map((p) => buildTree(doc, p, onFocus)));
     if (tickBadge) tickBadge.textContent = model.badge;
   }
 
@@ -85,43 +72,16 @@ export function createAlienOsUi({
     finally { if (act === "crash") btn.disabled = framedReadOnly; refresh(); }
   }
 
+  async function onInspAct(n, btn) {
+    if (n.act !== "restore") return handleAction(n.act, n.arg, btn);
+    await runLogged("init: restore-defaults", () => onRestoreDefaults?.(), () => "Default capabilities restored.");
+    refresh();
+  }
   function renderInspector(snap) {
     if (!inspBody || !snap) return;
-    const { blocks = [] } = pgCoreCall("os_ui_inspector", { tab: activeInspTab, snap, focused: focusedDomain || "", framedReadOnly: Boolean(framedReadOnly) }, 262144);
-    const wrap = mk(doc, "div", "pg-os-tab-wrap");
-    for (const blk of blocks) {
-      if (blk.kind === "title") wrap.appendChild(mk(doc, "div", blk.cls, blk.text));
-      else if (blk.kind === "subbar") {
-        const bar = mk(doc, "div", "pg-os-subbar"), btn = mk(doc, "button", "pg-btn pg-btn-sm pg-btn-primary", blk.btnText);
-        btn.type = "button"; btn.disabled = Boolean(blk.disabled);
-        btn.addEventListener("click", async () => { await runLogged("init: restore-defaults", () => onRestoreDefaults?.(), () => "Default capabilities restored."); refresh(); });
-        bar.append(mk(doc, "span", "pg-os-subbar-title", blk.title), btn); wrap.appendChild(bar);
-      } else if (blk.kind === "table") {
-        const tbl = mk(doc, "table", "pg-os-table"), thead = mk(doc, "thead"), htr = mk(doc, "tr"), tbody = mk(doc, "tbody");
-        for (const h of blk.headers || []) htr.appendChild(mk(doc, "th", "", h));
-        thead.appendChild(htr);
-        for (const row of blk.rows || []) {
-          const tr = mk(doc, "tr", row.cls || "");
-          for (const cell of row.cells || []) {
-            if (cell.kind === "text") tr.appendChild(mk(doc, "td", cell.cls || "", cell.text));
-            else if (cell.kind === "badge" || cell.kind === "muted") { const td = mk(doc, "td"); td.appendChild(mk(doc, "span", cell.kind === "badge" ? cell.cls : "pg-os-muted", cell.text)); tr.appendChild(td); }
-            else if (cell.kind === "btn") {
-              const td = mk(doc, "td"), btn = mk(doc, "button", cell.cls, cell.text);
-              btn.type = "button"; btn.disabled = Boolean(cell.disabled);
-              btn.addEventListener("click", () => handleAction(cell.act, cell.arg, btn));
-              td.appendChild(btn); tr.appendChild(td);
-            }
-          }
-          tbody.appendChild(tr);
-        }
-        tbl.append(thead, tbody); wrap.appendChild(tbl);
-      } else if (blk.kind === "list") {
-        const ul = mk(doc, "ul", "pg-os-list");
-        for (const it of blk.items || []) ul.appendChild(mk(doc, "li", it.cls || "", it.text));
-        wrap.appendChild(ul);
-      }
-    }
-    inspBody.replaceChildren(wrap);
+    const req = { tab: activeInspTab, snap, focused: focusedDomain || "", framedReadOnly: Boolean(framedReadOnly) };
+    const { tree = { tag: "div" } } = pgCoreCall("os_ui_inspector", req, 262144);
+    inspBody.replaceChildren(buildTree(doc, tree, onInspAct));
   }
 
   function refresh(snapOverride = null) {
@@ -138,12 +98,9 @@ export function createAlienOsUi({
     refresh();
   }
 
-  modeBtns.forEach((b) => b.addEventListener("click", () => setWorkspaceMode(b.dataset.wsMode)));
-  inspTabs.forEach((b) => b.addEventListener("click", () => { activeInspTab = b.dataset.osTab || "domains"; syncInspTabs(); renderInspector(lastSnapshot); }));
-  for (const b of doc.querySelectorAll(".pg-os-scenario-btn")) {
-    if (framedReadOnly && b.dataset.mutating === "true") { b.disabled = true; b.title = "Disabled in framed read-only preview"; }
-    b.addEventListener("click", () => runCmdText(b.dataset.osCmd || ""));
-  }
+  $("pg-os-insp-tabs")?.append(...inspTabs);
+  $("pg-ws-toggle")?.append(...modeBtns);
+  $("pg-os-scenarios")?.append(...trees(chrome.scenarios, (n) => runCmdText(n.arg)), ...[rebootBtn].filter(Boolean));
   if (termRunBtn && termInput) {
     const submit = () => { const v = termInput.value; termInput.value = ""; runCmdText(v); };
     termRunBtn.addEventListener("click", submit);
