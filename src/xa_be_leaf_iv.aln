@@ -2607,3 +2607,244 @@
 
 ;; Block index of block name nm in analysis state st, or nil.
 (def xa-be-leaf-iv-bidx (st nm) (let ((bi (get (get st "cfg") "bidx"))) (if (has bi nm) (get bi nm) nil)))
+
+;; Single-pass pre-scan: returns `0` (bail), `1` (needs walk, no `lt-m`), or `2` (needs walk + `lt-m` for `388`/`add` hoist).
+(def- xa-be-x64-fsl-pre (xs (smin i64) (nld i64) (nref i64) need-lt) -> i64
+  (if (null xs) (if (and (fx>= nld 1) (fx>= nref 2)) (if need-lt 2 1) 0)
+    (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)))
+      (cond
+        ((or (fx= op 0) (and (fx> op 3) (fx< op 14)) (and (fx> op 14) (fx< op 23))
+             (and (fx> op 24) (not (fx= op 148)) (not (fx= op 388))))
+         (xa-be-x64-fsl-pre rest smin nld nref need-lt))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) smin) (fx< (nth 3 ins) -8))
+         (xa-be-x64-fsl-pre rest smin (fx+ nld 1) (fx+ nref 1)
+           (or need-lt (and (pairp rest) (fx= (car (car rest)) 11) (fx= (nth 1 (car rest)) (nth 1 ins))))))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx>= (nth 2 ins) smin) (fx< (nth 2 ins) -8))
+         (xa-be-x64-fsl-pre rest smin nld (fx+ nref 1) need-lt))
+        ((and (fx= op 388) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) smin) (fx< (nth 3 ins) -8))
+         (xa-be-x64-fsl-pre rest smin (fx+ nld 1) (fx+ nref 1) t))
+        ((or (and (fx= op 1) (or (fx= (nth 2 ins) 5) (fx= (nth 2 ins) 4)) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+             (and (fx= op 14) (or (fx= (nth 2 ins) 5) (fx= (nth 2 ins) 4)) (not (fx= (nth 1 ins) 4)))
+             (and (fx= op 148) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5) (fx= (nth 2 ins) 4) (fx= (nth 3 ins) 4)))
+             (and (or (fx= op 23) (fx= op 24)) (or (fx= (nth 2 ins) 5) (fx= (nth 2 ins) 4))))
+         0)
+        (t (xa-be-x64-fsl-pre rest smin nld nref need-lt))))))
+;; Forward intra-block `[rbp+off]` stack-slot reloads (`need388 = nil`: straight-line only; `need388 = t`: full + `388`/`r11` hoists).
+(def xa-be-x64-fwd-slot-loads (ir (smin i64) has-fp-get-p need388)
+  (if (or has-fp-get-p (fx>= smin 0) (null ir)) ir
+    (let ((mode (xa-be-x64-fsl-pre ir smin 0 0 nil)))
+      (if (or (fx= mode 0) (and need388 (not (fx= mode 2)))) ir
+        (xa-be-x64-fsl-walk ir smin (if (and need388 (fx= mode 2)) (xa-be-x64-pp-lbl-tails ir (map)) nil) nil nil)))))
+;; Upper `[rbp + off]` ceiling of strictly raw non-GC, non-callee-save stack slots in `fr`.
+(def xa-be-x64-raw-slot-ceil (fr) -> i64
+  (if (xa-be-x64-fr-counted-p fr)
+    (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr)))
+    (fx- -8 (fx* 8 (xa-list-len (xa-be-x64-fr-saved-raw-offs fr))))))
+;; True when `u` is a pure/load `r11 -> r11` consumer valid in `xa-be-x64-sro-scan`.
+(def- xa-be-x64-sro-u-ok-p (u) -> bool
+  (let ((op (car u)))
+    (case op
+      ((40 42 44 120 187 246 247)
+       (and (fx= (nth 1 u) 11) (fx= (nth 3 u) 11) (not (fx= (nth 2 u) 4)) (not (fx= (nth 2 u) 5)) (not (fx= (nth 2 u) 11))))
+      ((2 38 135 143 245 261) (and (fx= (nth 1 u) 11) (fx= (nth 2 u) 11)))
+      ((11 12 31 32 33 34 35 36) (and (fx= (nth 1 u) 11) (numberp (nth 2 u))))
+      ((384 385 386 392)
+       (and (fx= (nth 1 u) 11) (or (fx= (nth 2 u) 11) (fx= (nth 3 u) 11))
+            (not (fx= (nth 2 u) 4)) (not (fx= (nth 2 u) 5)) (not (fx= (nth 3 u) 4)) (not (fx= (nth 3 u) 5))))
+      (else nil))))
+;; True when `u` unconditionally writes all RFLAGS.
+(def- xa-be-x64-sro-u-kills-fl-p (u) -> bool
+  (let ((op (car u)))
+    (cond ((or (fx= op 11) (fx= op 12) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 392)) t)
+          ((or (fx= op 34) (fx= op 35) (fx= op 36)) (and (numberp (nth 2 u)) (fx>= (nth 2 u) 1) (fx<= (nth 2 u) 63)))
+          (t nil))))
+;; True when `m` unconditionally overwrites `r11` without reading `r11`.
+(def- xa-be-x64-sro-ovw11-p (m) -> bool
+  (let ((op (car m)))
+    (or (and (or (fx= op 1) (fx= op 2) (fx= op 14)) (fx= (nth 1 m) 11) (not (fx= (nth 2 m) 11)))
+        (and (fx= op 4) (fx= (nth 1 m) 11))
+        (equal m '(163 11 11)))))
+;; True when straight-line op `m` neither touches `[rbp + off]`, modifies `src` or `[rbp + off-s]`, nor branches/calls/reads flags.
+(def- xa-be-x64-sro-mid-ok-p (m (off i64) (src i64) (off-s i64)) -> bool
+  (let ((op (car m)))
+    (case op
+      ((3 142) (and (fx= (nth 1 m) 5) (numberp (nth 2 m)) (fx= (fxand (nth 2 m) 7) 0)
+                    (not (fx= (nth 2 m) off)) (not (fx= (nth 2 m) off-s))))
+      (2 (let ((d2 (nth 1 m)))
+           (and (not (fx= d2 4)) (not (fx= d2 5)) (not (fx= d2 src))
+                (not (and (fx= (nth 2 m) 5) (equal (nth 3 m) off))))))
+      ((1 4 11 12 31 32 33 34 35 36 56 163 384 385 386 392)
+       (let ((d2 (nth 1 m))) (and (not (fx= d2 4)) (not (fx= d2 5)) (not (fx= d2 src)))))
+      ((14 38 135 143 245 261)
+       (let ((d2 (nth 1 m)) (b2 (nth 2 m)))
+         (and (not (fx= d2 4)) (not (fx= d2 5)) (not (fx= d2 src)) (not (fx= b2 4)) (not (fx= b2 5)))))
+      ((40 42 44 120 148 187 246 247)
+       (let ((d2 (nth 1 m)) (b2 (nth 2 m)) (x2 (nth 3 m)))
+         (and (not (fx= d2 4)) (not (fx= d2 5)) (not (fx= d2 src))
+              (not (fx= b2 4)) (not (fx= b2 5)) (not (fx= x2 4)) (not (fx= x2 5)))))
+      (145 (let ((d2 (nth 2 m))) (and (not (fx= d2 4)) (not (fx= d2 5)) (not (fx= d2 src)))))
+      (else nil))))
+;; Scan `0..16` straight-line ops `M` after `(3 5 off 11)` for `(2 11 5 off); U; (3 5 off 11)`.
+(def- xa-be-x64-sro-scan (cur (off i64) (src i64) (off-s i64) p-fl (step i64) rev-m)
+  (cond
+    ((and (pairp cur) (equal (car cur) (list 2 11 5 off)) (pairp (cdr cur)) (pairp (cddr cur))
+          (equal (nth 2 cur) (list 3 5 off 11)) (xa-be-x64-sro-u-ok-p (cadr cur))
+          (or (not p-fl) (fx= step 0) (xa-be-x64-sro-u-kills-fl-p (cadr cur))
+              (xa-be-x64-pp-r2-flags-dead-p (cdr (cddr cur)) 24)))
+     (list (reverse rev-m) (cadr cur) (nth 2 cur) (cdr (cddr cur))))
+    ((or (null cur) (fx>= step 16)) nil)
+    ((and (or (fx> step 0) (xa-be-x64-sro-ovw11-p (car cur)))
+          (xa-be-x64-sro-mid-ok-p (car cur) off src off-s))
+     (xa-be-x64-sro-scan (cdr cur) off src off-s p-fl (fx+ step 1) (cons (car cur) rev-m)))
+    (t nil)))
+;; Try matching `P(->11); (3 5 off 11); M; (2 11 5 off); U; (3 5 off 11)` at `xs`.
+(def- xa-be-x64-sro-try (xs (smin i64) (raw-ceil i64))
+  (if (or (null xs) (null (cdr xs))) nil
+    (let* ((i0 (car xs)) (o0 (car i0))
+           (src (if (and (fx= o0 1) (fx= (nth 1 i0) 11) (not (fx= (nth 2 i0) 4))
+                         (not (fx= (nth 2 i0) 5)) (not (fx= (nth 2 i0) 11))) (nth 2 i0) -1))
+           (off-s (if (and (fx= o0 2) (fx= (nth 1 i0) 11) (fx= (nth 2 i0) 5) (numberp (nth 3 i0))
+                           (fx>= (nth 3 i0) smin) (fx< (nth 3 i0) raw-ceil) (fx= (fxand (nth 3 i0) 7) 0))
+                    (nth 3 i0) 0)))
+      (if (and (fx< src 0) (fx= off-s 0)) nil
+        (let* ((x1 (cadr xs)) (x1op (car x1))
+               (p2-p (and (case x1op ((11 12 31 32 33 34 35 36) t) (else nil))
+                          (fx= (nth 1 x1) 11) (numberp (nth 2 x1)) (pairp (cddr xs))))
+               (s1 (if p2-p (nth 2 xs) x1))
+               (after-s1 (if p2-p (cdr (cddr xs)) (cddr xs))))
+          (if (not (and (fx= (car s1) 3) (fx= (nth 1 s1) 5) (fx= (nth 3 s1) 11) (numberp (nth 2 s1))
+                        (fx>= (nth 2 s1) smin) (fx< (nth 2 s1) raw-ceil) (fx= (fxand (nth 2 s1) 7) 0)
+                        (not (fx= (nth 2 s1) off-s)))) nil
+            (let ((hit (xa-be-x64-sro-scan after-s1 (nth 2 s1) src off-s p2-p 0 nil)))
+              (if (null hit) nil
+                (cons (if p2-p (list i0 x1) (list i0)) hit)))))))))
+;; Linear worker for `xa-be-x64-sro-pass` (strictly decreases IR length by 2 on every fusion).
+(def- xa-be-x64-sro-loop (xs (smin i64) (raw-ceil i64) acc chg)
+  (if (null xs) (if chg (reverse acc) nil)
+    (let ((m (xa-be-x64-sro-try xs smin raw-ceil)))
+      (if (null m)
+        (xa-be-x64-sro-loop (cdr xs) smin raw-ceil (cons (car xs) acc) chg)
+        (let* ((p (car m)) (mid (nth 1 m)) (u (nth 2 m)) (s2 (nth 3 m)) (tail (nth 4 m))
+               (fused (xa-append-fast p (cons u (cons s2 tail)))))
+          (if (null mid)
+            (xa-be-x64-sro-loop tail smin raw-ceil (cons s2 (cons u (xa-rev-prepend p acc))) t)
+            (xa-be-x64-sro-loop (xa-append-fast mid fused) smin raw-ceil acc t)))))))
+;; Fuse raw-slot `r11` spill-reload-overwrite chains `P(->11); (3 5 off 11); M; (2 11 5 off); U; (3 5 off 11)`.
+(def xa-be-x64-sro-pass (ir (smin i64) (raw-ceil i64))
+  (let ((rw (xa-be-x64-sro-loop ir smin raw-ceil nil nil))) (if (null rw) ir rw)))
+;; Fast prescan checking if `ir` has any `(1 11 src); (34|35|36 11 k); (3 5 off 11)` raw-slot shift store.
+(def- xa-be-x64-rss-prescan (xs (smin i64) (raw-ceil i64)) -> bool
+  (cond
+    ((or (null xs) (null (cdr xs)) (null (cddr xs))) nil)
+    ((let ((i0 (car xs)) (i1 (cadr xs)) (i2 (nth 2 xs)))
+       (and (fx= (car i0) 1) (fx= (nth 1 i0) 11) (not (fx= (nth 2 i0) 4)) (not (fx= (nth 2 i0) 5)) (not (fx= (nth 2 i0) 11))
+            (or (fx= (car i1) 34) (fx= (car i1) 35) (fx= (car i1) 36)) (fx= (nth 1 i1) 11)
+            (numberp (nth 2 i1)) (fx>= (nth 2 i1) 1) (fx<= (nth 2 i1) 63)
+            (fx= (car i2) 3) (fx= (nth 1 i2) 5) (fx= (nth 3 i2) 11) (numberp (nth 2 i2))
+            (fx>= (nth 2 i2) smin) (fx< (nth 2 i2) raw-ceil) (fx= (fxand (nth 2 i2) 7) 0))) t)
+    (t (xa-be-x64-rss-prescan (cdr xs) smin raw-ceil))))
+;; Collect back-edge/non-local labels and reject indirect jumps or `rbp`/`rsp` escapes for `remat-slot-shifts`.
+(def- xa-be-x64-rss-back-lbls (xs (raw-ceil i64) (seen !map) (bm !map))
+  (if (null xs) bm
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (case op
+        (60 'bail)
+        (0 (xa-be-x64-rss-back-lbls r1 raw-ceil (put seen (nth 1 ins) t) bm))
+        ((5 6)
+         (let* ((l (nth 2 ins)) (bk-p (or (not (xa-be-x64-peep-local-lbl-p l)) (has seen l))))
+           (xa-be-x64-rss-back-lbls r1 raw-ceil seen (if bk-p (put bm l t) bm))))
+        ((7 8)
+         (let* ((l (nth 1 ins)) (bk-p (or (not (xa-be-x64-peep-local-lbl-p l)) (has seen l))))
+           (xa-be-x64-rss-back-lbls r1 raw-ceil seen (if bk-p (put bm l t) bm))))
+        ((9 17 47) (xa-be-x64-rss-back-lbls r1 raw-ceil seen (put bm (nth 1 ins) t)))
+        ((15 16 180) (xa-be-x64-rss-back-lbls r1 raw-ceil seen (put bm (nth 2 ins) t)))
+        (1 (if (or (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4)))
+                   (and (fx= (nth 2 ins) 4) (not (fx= (nth 1 ins) 5))))
+             'bail (xa-be-x64-rss-back-lbls r1 raw-ceil seen bm)))
+        (14 (if (or (fx= (nth 2 ins) 4) (and (fx= (nth 2 ins) 5) (or (not (numberp (nth 3 ins))) (fx< (nth 3 ins) raw-ceil))))
+              'bail (xa-be-x64-rss-back-lbls r1 raw-ceil seen bm)))
+        ((3 142)
+         (if (and (fx= (nth 1 ins) 5) (or (not (numberp (nth 2 ins))) (not (fx= (fxand (nth 2 ins) 7) 0))))
+           'bail (xa-be-x64-rss-back-lbls r1 raw-ceil seen bm)))
+        ((40 41 42 43 44 45 120 148 187 188 190 196 197 210 211 246 247 248 389)
+         (if (or (equal (nth 1 ins) 4) (equal (nth 1 ins) 5) (equal (nth 2 ins) 4) (equal (nth 2 ins) 5)
+                 (equal (nth 3 ins) 4) (equal (nth 3 ins) 5))
+           'bail (xa-be-x64-rss-back-lbls r1 raw-ceil seen bm)))
+        (else (xa-be-x64-rss-back-lbls r1 raw-ceil seen bm))))))
+;; Kill entries in `se` (`((off . (src . (sh . k))) ...)`) matching `off` (`off != 0`) or `dm` on `src`.
+(def- xa-be-x64-rss-kill (se (off i64) (dm i64) acc)
+  (if (null se) (reverse acc)
+    (let ((e (car se)))
+      (if (or (and (not (fx= off 0)) (fx= (car e) off))
+              (not (fx= (fxand dm (fxshl 1 (car (cdr e)))) 0)))
+        (xa-be-x64-rss-kill (cdr se) off dm acc)
+        (xa-be-x64-rss-kill (cdr se) off dm (cons e acc))))))
+;; Propagate `se` along forward edge to `tgt` in `edge-m` (`'empty` sentinel marks an empty-alist predecessor).
+(def- xa-be-x64-rss-edge (tgt se back-m (edge-m !map)) -> !map
+  (cond
+    ((or (not (xa-be-x64-peep-local-lbl-p tgt)) (has back-m tgt)) edge-m)
+    ((not (has edge-m tgt)) (put edge-m tgt (if (null se) 'empty se)))
+    (t
+     (let ((old (get edge-m tgt)))
+       (if (or (eq old 'empty) (null se)) (put edge-m tgt 'empty)
+         (let ((is (xa-be-x64-peep-al-isect old se nil)))
+           (put edge-m tgt (if (null is) 'empty is))))))))
+;; Single-pass forward rematerializer for `(1 11 src); (34|35|36 11 k); (3 5 off 11)` into `(2 dst 5 off)`.
+(def- xa-be-x64-rss-walk (xs (smin i64) (raw-ceil i64) back-m se (edge-m !map) reach-p acc chg)
+  (if (null xs) (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((fx= op 0)
+         (let ((l (nth 1 ins)))
+           (cond
+             ((and (stringp l) (fx>= (len l) 5) (string-eq-at l 0 "xdbg_"))
+              (xa-be-x64-rss-walk r1 smin raw-ceil back-m se edge-m reach-p (cons ins acc) chg))
+             ((or (not (xa-be-x64-peep-local-lbl-p l)) (has back-m l))
+              (xa-be-x64-rss-walk r1 smin raw-ceil back-m nil edge-m t (cons ins acc) chg))
+             ((has edge-m l)
+              (let* ((v (get edge-m l)) (ev (if (eq v 'empty) nil v))
+                     (se1 (if reach-p (xa-be-x64-peep-al-isect se ev nil) ev)))
+                (xa-be-x64-rss-walk r1 smin raw-ceil back-m se1 edge-m t (cons ins acc) chg)))
+             (t (xa-be-x64-rss-walk r1 smin raw-ceil back-m (if reach-p se nil) edge-m reach-p (cons ins acc) chg)))))
+        ((not reach-p) (xa-be-x64-rss-walk r1 smin raw-ceil back-m nil edge-m nil (cons ins acc) chg))
+        ((or (fx= op 5) (fx= op 6))
+         (xa-be-x64-rss-walk r1 smin raw-ceil back-m se (xa-be-x64-rss-edge (nth 2 ins) se back-m edge-m) t (cons ins acc) chg))
+        ((or (fx= op 7) (fx= op 8))
+         (xa-be-x64-rss-walk r1 smin raw-ceil back-m nil (xa-be-x64-rss-edge (nth 1 ins) se back-m edge-m) nil (cons ins acc) chg))
+        ((or (fx= op 21) (fx= op 60) (fx= op 75))
+         (xa-be-x64-rss-walk r1 smin raw-ceil back-m nil edge-m nil (cons ins acc) chg))
+        ((and (fx= op 1) (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)) (not (fx= (nth 2 ins) 11))
+              (pairp r1) (pairp (cdr r1))
+              (let ((i1 (car r1)) (i2 (cadr r1)))
+                (and (or (fx= (car i1) 34) (fx= (car i1) 35) (fx= (car i1) 36)) (fx= (nth 1 i1) 11)
+                     (numberp (nth 2 i1)) (fx>= (nth 2 i1) 1) (fx<= (nth 2 i1) 63)
+                     (fx= (car i2) 3) (fx= (nth 1 i2) 5) (fx= (nth 3 i2) 11) (numberp (nth 2 i2))
+                     (fx>= (nth 2 i2) smin) (fx< (nth 2 i2) raw-ceil) (fx= (fxand (nth 2 i2) 7) 0))))
+         (let* ((src (nth 2 ins)) (i1 (car r1)) (i2 (cadr r1)) (off (nth 2 i2))
+                (se1 (cons (cons off (cons src (cons (car i1) (nth 2 i1)))) (xa-be-x64-rss-kill se off 2048 nil))))
+           (xa-be-x64-rss-walk (cddr r1) smin raw-ceil back-m se1 edge-m t (cons i2 (cons i1 (cons ins acc))) chg)))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) smin) (fx< (nth 3 ins) raw-ceil)
+              (fx= (fxand (nth 3 ins) 7) 0) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (let* ((dst (nth 1 ins)) (off (nth 3 ins)) (hit (if (null se) nil (xa-air-ra-alist-get-int off se))))
+           (if (and (pairp hit) (xa-be-x64-pp-r2-flags-dead-p r1 16))
+             (let* ((src (car hit)) (sh (car (cdr hit))) (k (cdr (cdr hit)))
+                    (se1 (xa-be-x64-rss-kill se 0 (fxshl 1 dst) nil))
+                    (a1 (if (fx= dst src) (xa-cl3 sh dst k acc) (xa-cl3 sh dst k (xa-cl3 1 dst src acc)))))
+               (xa-be-x64-rss-walk r1 smin raw-ceil back-m se1 edge-m t a1 t))
+             (xa-be-x64-rss-walk r1 smin raw-ceil back-m (xa-be-x64-rss-kill se 0 (fxshl 1 dst) nil) edge-m t (cons ins acc) chg))))
+        ((and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5))
+         (xa-be-x64-rss-walk r1 smin raw-ceil back-m (xa-be-x64-rss-kill se (nth 2 ins) 0 nil) edge-m t (cons ins acc) chg))
+        ((or (fx= op 39) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 96) (fx= op 98) (fx= op 107) (fx= op 115)
+             (fx= op 122) (fx= op 128) (fx= op 136) (fx= op 144) (fx= op 151) (fx= op 292) (fx= op 307) (fx= op 327) (fx= op 340))
+         (xa-be-x64-rss-walk r1 smin raw-ceil back-m (if (fx= (nth 1 ins) 5) nil se) edge-m t (cons ins acc) chg))
+        (t (let ((dm (xa-be-x64-rcs-def-mask ins nil)))
+             (xa-be-x64-rss-walk r1 smin raw-ceil back-m
+               (cond ((or (fx= dm 65535) (not (fx= (fxand dm 48) 0))) nil) ((fx= dm 0) se) (t (xa-be-x64-rss-kill se 0 dm nil)))
+               edge-m t (cons ins acc) chg)))))))
+;; Rematerialize raw-slot shift expressions across forward acyclic CFG edges before `p2`.
+(def xa-be-x64-remat-slot-shifts (ir (smin i64) (raw-ceil i64))
+  (if (not (xa-be-x64-rss-prescan ir smin raw-ceil)) ir
+    (let ((bm (xa-be-x64-rss-back-lbls ir raw-ceil (map) (map))))
+      (if (eq bm 'bail) ir
+        (let ((rw (xa-be-x64-rss-walk ir smin raw-ceil bm nil (map) t nil nil)))
+          (if (null rw) ir rw))))))
