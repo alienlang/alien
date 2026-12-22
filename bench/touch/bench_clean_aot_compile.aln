@@ -1870,10 +1870,14 @@
                      "-Iext/touch/core" "-Iext/touch/ios"
                      "-c" main-m "-o" (cat d-rel "/main.o"))
                "ios clang -Os AOT-only main.m")
-    (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
-      d-dbg "c_" (len (core-ios-uikit-dbg-srcs)) (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o")))
-    (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
-      d-rel "c_" (len (core-ios-uikit-aot-srcs)) (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o")))
+    (let ((leaf-o (cat work-dir "/am_ios_leaf_s_ios_arm64.o")))
+      (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                       "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o)
+                 "alien-s am_ios_leaf_s ios arm64")
+      (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
+        d-dbg "c_" (len (core-ios-uikit-dbg-srcs)) (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o))
+      (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
+        d-rel "c_" (len (core-ios-uikit-aot-srcs)) (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o)))
     0))
 
 ;; Common iOS UIKit link frameworks.
@@ -1882,13 +1886,13 @@
         "-framework" "CoreGraphics" "-framework" "QuartzCore" "-framework" "ImageIO"))
 
 ;; Build the full UIKit engine and app in one Clang invocation without shell parsing.
-(def- ios-full-link ((opt str) (input str) (main-m str) (out str) (release bool)) -> (list str)
+(def- ios-full-link ((opt str) (input str) (main-m str) (out str) (release bool) (leaf-o str)) -> (list str)
   (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
                 "-fobjc-arc" opt "-Iext/touch/core" "-Iext/touch/ios" input)
     (append (if release
               (append (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,-dead_strip") (core-ios-uikit-aot-srcs))
               (core-ios-uikit-dbg-srcs))
-      (append (list "ext/touch/ios/AMUIKitHost.m" main-m) (append (ios-frameworks) (list "-o" out))))))
+      (append (list leaf-o "ext/touch/ios/AMUIKitHost.m" main-m) (append (ios-frameworks) (list "-o" out))))))
 
 ;; Benchmark full from-scratch engine + app build on Apple Silicon macOS (AlienPic & PulseFeed).
 (def- bench-macos-from-scratch ((id str) (src str) (d str) (bdir str) (main-m str)
@@ -1898,6 +1902,9 @@
          (emit-arm64 (cat bdir "/emit_arm64"))
          (emit-aot (cat bdir "/emit_aot"))
          (ios-o (cat d "/fs_app.o"))
+         (leaf-o (cat d "/am_ios_leaf_s.o"))
+         (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                         "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))
          (b-arm-os (cat d "/fs_arm_os"))
@@ -1905,18 +1912,18 @@
          (b-c-o2 (cat d "/fs_c_o2"))
          (arm (list emit-arm64 src ios-o "app" "ios" "wave3"))
          (c11 (list emit-aot src c-file "app"))
-         (st-arm-o1 (measure-steps (list ios-o b-arm-o1)
-                      (list arm (ios-full-link "-O1" ios-o main-m b-arm-o1 nil))
+         (st-arm-o1 (measure-steps (list ios-o leaf-o b-arm-o1)
+                      (list arm leaf-cmd (ios-full-link "-O1" ios-o main-m b-arm-o1 nil leaf-o))
                       b-arm-o1 warm reps (cat id " full arm64 -O1")))
-         (st-arm-os (measure-macho-release (list ios-o b-arm-os)
-                      (list arm (ios-full-link "-Os" ios-o main-m b-arm-os t))
+         (st-arm-os (measure-macho-release (list ios-o leaf-o b-arm-os)
+                      (list arm leaf-cmd (ios-full-link "-Os" ios-o main-m b-arm-os t leaf-o))
                       b-arm-os warm reps (cat id " full arm64 -Os")))
          (tx-arm-os (macho-text-bytes b-arm-os (cat id " full arm64 -Os")))
-         (st-c-o0 (measure-steps (list c-file b-c-o0)
-                    (list c11 (ios-full-link "-O0" c-file main-m b-c-o0 nil))
+         (st-c-o0 (measure-steps (list c-file leaf-o b-c-o0)
+                    (list c11 leaf-cmd (ios-full-link "-O0" c-file main-m b-c-o0 nil leaf-o))
                     b-c-o0 warm reps (cat id " full C11 -O0")))
-         (st-c-o2 (measure-macho-release (list c-file b-c-o2)
-                    (list c11 (ios-full-link "-O2" c-file main-m b-c-o2 t))
+         (st-c-o2 (measure-macho-release (list c-file leaf-o b-c-o2)
+                    (list c11 leaf-cmd (ios-full-link "-O2" c-file main-m b-c-o2 t leaf-o))
                     b-c-o2 warm reps (cat id " full C11 -O2")))
          (tx-c-o2 (macho-text-bytes b-c-o2 (cat id " full c11 -O2"))))
     (print (cat "  [macos-ios from-scratch " id "] arm64(-O1/-Os)="
