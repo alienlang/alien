@@ -200,6 +200,7 @@
       (let* ((alien-bin (sh/path-join root "build/alien"))
              (lib-dir (sh/path-join root "lib"))
              (seal-wasm (sh/path-join wd "profile_seal.wasm"))
+             (wc-wasm (sh/path-join wd "web_codec.wasm"))
              (seal-obj (sh/path-join wd "profile_seal_native.o"))
              (hc-obj (sh/path-join wd "host_codec_native.o"))
              (c-file (sh/path-join wd "interop.c"))
@@ -213,9 +214,16 @@
                                      "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
                                      "--lib-dir" lib-dir
                                      "--file" (sh/path-join root "lib/db_mobile/profile_seal.aln")
-                                     "--out-obj" seal-wasm) "")))
-        (if (not (fx= (at wrc 0) 0))
-          (progn (print-err (cat "[FAIL] seal_sdk_e2e_test profile_seal.wasm build: " (at wrc 2))) 1)
+                                     "--out-obj" seal-wasm) ""))
+             (wcrc (if (fx= (at wrc 0) 0)
+                     (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os"
+                                        "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                                        "--lib-dir" lib-dir
+                                        "--file" (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln")
+                                        "--out-obj" wc-wasm) "")
+                     wrc)))
+        (if (not (and (fx= (at wrc 0) 0) (fx= (at wcrc 0) 0)))
+          (progn (print-err (cat "[FAIL] seal_sdk_e2e_test wasm build: " (at wrc 2) (at wcrc 2))) 1)
           (progn
             (write-file c-file (interop-c-src))
             (write-file js-file (interop-js-src root))
@@ -226,7 +234,8 @@
                 (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop C link: " (at crc 2))) 1)
                 (let* ((r1 (sh/exec-cmd (list exe nat-env wasm-env nat-seg wasm-seg) ""))
                        (r2 (if (fx= (at r1 0) 0)
-                             (sh/exec-cmd (list node js-file seal-wasm nat-env wasm-env nat-seg wasm-seg) "")
+                             (sh/exec-env (list (cons "DBM_WEB_CODEC_WASM" wc-wasm))
+                                          (list node js-file seal-wasm nat-env wasm-env nat-seg wasm-seg) "")
                              r1))
                        (r3 (if (fx= (at r2 0) 0)
                              (sh/exec-cmd (list exe nat-env wasm-env nat-seg wasm-seg) "")
