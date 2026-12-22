@@ -21,12 +21,6 @@
   (import audio_rt.fft_common :as rfft)
   (import ml.math_pure :as mp)
 
-  ;; Exact f32 constant expression from an f64 literal.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Exact TF32x4 splat constant expression from an f64 literal.
-  (def- kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
-
   ;; 2 * pi in f64.
   (def- two-pi () -> f64 6.283185307179586476925286766559)
 
@@ -145,8 +139,8 @@
            (i0 (ir/IAdd (ir/IMulc (fx* 3 q) (ir/IVar "b")) j4))
            (i1 (ir/IAdd i0 (ir/IConst q)))
            (i2 (ir/IAdd i0 (ir/IConst (fxshl q 1))))
-           (half (kf32x4 0.5))
-           (s3 (kf32x4 0.8660254037844386)))
+           (half (rfft/kf32x4 0.5))
+           (s3 (rfft/kf32x4 0.8660254037844386)))
       (ir/SFor "b" nb
         (list
           (ir/SFor "j" (fxshr q 2)
@@ -182,8 +176,8 @@
            (i2 (ir/IAdd j4 (ir/IConst (fx* 2 q))))
            (i3 (ir/IAdd j4 (ir/IConst (fx* 3 q))))
            (i4 (ir/IAdd j4 (ir/IConst (fx* 4 q))))
-           (c51 (kf32x4 0.30901699437494745)) (c52 (kf32x4 -0.8090169943749475))
-           (s51 (kf32x4 0.9510565162951535)) (s52 (kf32x4 0.5877852522924731)))
+           (c51 (rfft/kf32x4 0.30901699437494745)) (c52 (rfft/kf32x4 -0.8090169943749475))
+           (s51 (rfft/kf32x4 0.9510565162951535)) (s52 (rfft/kf32x4 0.5877852522924731)))
       (ir/SFor "j" (fxshr q 2)
         (append
           (rfft/emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
@@ -465,8 +459,8 @@
                    (if (fx= m 0)
                      (list
                        (ir/SLet (funcall p-nm 0) i32 (ir/XLoad i32 "perm" (funcall p-ix 0)))
-                       (ir/SLet xa v4 (ir/XInsert v4 0 (kf32x4 0.0) (funcall ld-a 0)))
-                       (ir/SLet xb v4 (ir/XInsert v4 0 (kf32x4 0.0) (funcall ld-b 0))))
+                       (ir/SLet xa v4 (ir/XInsert v4 0 (rfft/kf32x4 0.0) (funcall ld-a 0)))
+                       (ir/SLet xb v4 (ir/XInsert v4 0 (rfft/kf32x4 0.0) (funcall ld-b 0))))
                      (list
                        (ir/SLet (funcall p-nm m) i32 (ir/XLoad i32 "perm" (funcall p-ix m)))
                        (ir/SSet xa (ir/XInsert v4 m (ir/XVar xa) (funcall ld-a m)))
@@ -634,9 +628,9 @@
              (list
                (ir/SFor "i" blk-sz
                  (list (ir/SStore f32 "in_b" (ir/IVar "i")
-                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0)))))
+                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (rfft/kf32 0.0)))))
                (ir/SFor "z" (fxshr (fx+ blk-sz 64) 2)
-                 (list (ir/SStore v4 "tmp" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))))
+                 (list (ir/SStore v4 "tmp" (ir/IMulc 4 (ir/IVar "z")) (rfft/kf32x4 0.0))))
                (ir/SFor "z" 15
                  (list (ir/SStore v4 "tmp" (ir/IMulc 4 (ir/IVar "z")) (ir/XLoad v4 "ov_mem" (ir/IMulc 4 (ir/IVar "z"))))))
                (if use-r16 (emit-pre-r16 fused t blk-sz n4) (emit-imdct-pre-r4 fused blk-sz n4))))
@@ -650,10 +644,10 @@
                (emit-imdct-tdac-v4 fused)
                (ir/SFor "z" (fxshr blk-sz 2)
                  (list (ir/SStore v4 "out_b" (ir/IMulc 4 (ir/IVar "z"))
-                                  (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (ir/XLoad v4 "tmp" (ir/IMulc 4 (ir/IVar "z"))) (kf32x4 0.0))))))
+                                  (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (ir/XLoad v4 "tmp" (ir/IMulc 4 (ir/IVar "z"))) (rfft/kf32x4 0.0))))))
                (ir/SFor "z" 15
                  (list (ir/SStore v4 "ov_mem" (ir/IMulc 4 (ir/IVar "z"))
-                                  (ir/XGuard v4 (ir/XLoad v4 "tmp" (ir/IAdd (ir/IConst blk-sz) (ir/IMulc 4 (ir/IVar "z")))) (kf32x4 0.0)))))
+                                  (ir/XGuard v4 (ir/XLoad v4 "tmp" (ir/IAdd (ir/IConst blk-sz) (ir/IMulc 4 (ir/IVar "z")))) (rfft/kf32x4 0.0)))))
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
            (fft-stmts
              (if use-r16
@@ -773,10 +767,10 @@
                                   (ir/XFBin (ir/FMul) v4 (ir/XVar "fi1") (ir/XVar "t1b"))))
           (ir/SLet "yi1" v4 (rfft/fmac fused v4 nil (ir/XVar "fi1") (ir/XVar "t0b")
                                   (ir/XFBin (ir/FMul) v4 (ir/XVar "fr1") (ir/XVar "t1b"))))
-          (ir/SStore v4 "out_b" p0 (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr0" "yi1" nil) (kf32x4 0.0))))
-          (ir/SStore v4 "out_b" (ir/IAdd p0 (ir/IConst 4)) (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr0" "yi1" t) (kf32x4 0.0))))
-          (ir/SStore v4 "out_b" p1 (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr1" "yi0" nil) (kf32x4 0.0))))
-          (ir/SStore v4 "out_b" (ir/IAdd p1 (ir/IConst 4)) (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr1" "yi0" t) (kf32x4 0.0))))))))
+          (ir/SStore v4 "out_b" p0 (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr0" "yi1" nil) (rfft/kf32x4 0.0))))
+          (ir/SStore v4 "out_b" (ir/IAdd p0 (ir/IConst 4)) (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr0" "yi1" t) (rfft/kf32x4 0.0))))
+          (ir/SStore v4 "out_b" p1 (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr1" "yi0" nil) (rfft/kf32x4 0.0))))
+          (ir/SStore v4 "out_b" (ir/IAdd p1 (ir/IConst 4)) (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 (pack4-mirror "yr1" "yi0" t) (rfft/kf32x4 0.0))))))))
 
   ;; Emit guarded+flushed MDCT post-rotation for `blk-sz = 120` (`n4 / 4 = 15`, odd).
   (def- emit-mdct-post-120 ((fused bool) (blk-sz i64) (n4 i64)) -> ir/Stmt
@@ -794,14 +788,14 @@
                                  (ir/XFBin (ir/FMul) v4 (ir/XVar "fi") (ir/XVar "t1"))))
           (ir/SLet "yi" v4 (rfft/fmac fused v4 nil (ir/XVar "fi") (ir/XVar "t0")
                                  (ir/XFBin (ir/FMul) v4 (ir/XVar "fr") (ir/XVar "t1"))))
-          (ir/SStore f32 "out_b" i8 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 0 (ir/XVar "yr")) (kf32 0.0))))
-          (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 2)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 1 (ir/XVar "yr")) (kf32 0.0))))
-          (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 4)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 2 (ir/XVar "yr")) (kf32 0.0))))
-          (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 6)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 3 (ir/XVar "yr")) (kf32 0.0))))
-          (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 6)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 0 (ir/XVar "yi")) (kf32 0.0))))
-          (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 4)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 1 (ir/XVar "yi")) (kf32 0.0))))
-          (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 2)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 2 (ir/XVar "yi")) (kf32 0.0))))
-          (ir/SStore f32 "out_b" rev0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 3 (ir/XVar "yi")) (kf32 0.0))))))))
+          (ir/SStore f32 "out_b" i8 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 0 (ir/XVar "yr")) (rfft/kf32 0.0))))
+          (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 2)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 1 (ir/XVar "yr")) (rfft/kf32 0.0))))
+          (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 4)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 2 (ir/XVar "yr")) (rfft/kf32 0.0))))
+          (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 6)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 3 (ir/XVar "yr")) (rfft/kf32 0.0))))
+          (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 6)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 0 (ir/XVar "yi")) (rfft/kf32 0.0))))
+          (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 4)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 1 (ir/XVar "yi")) (rfft/kf32 0.0))))
+          (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 2)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 2 (ir/XVar "yi")) (rfft/kf32 0.0))))
+          (ir/SStore f32 "out_b" rev0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 3 (ir/XVar "yi")) (rfft/kf32 0.0))))))))
 
   ;; Build audited `adsp_opus_celt_mdct_<blk-sz>` ADSP IR `sc/Program` (`blk-sz in {120, 240, 480, 960}`).
   (def- build-celt-mdct ((blk-sz i64) (fused bool)) -> sc/Program
@@ -828,16 +822,16 @@
            (load-stmts
              (list
                (ir/SFor "z" (fxshr n4 2)
-                 (list (ir/SStore v4 "f_re" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))
-                       (ir/SStore v4 "f_im" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))))
+                 (list (ir/SStore v4 "f_re" (ir/IMulc 4 (ir/IVar "z")) (rfft/kf32x4 0.0))
+                       (ir/SStore v4 "f_im" (ir/IMulc 4 (ir/IVar "z")) (rfft/kf32x4 0.0))))
                (ir/SFor "i" blk-sz
                  (list (ir/SStore f32 "in_b" (ir/IVar "i")
-                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0)))))))
+                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (rfft/kf32 0.0)))))))
            (mem-upd
              (list
                (ir/SFor "z" 30
                  (list (ir/SStore v4 "in_mem" (ir/IMulc 4 (ir/IVar "z"))
-                                  (ir/XGuard v4 (ir/XLoad v4 "in_b" (ir/IAdd (ir/IConst (fx- blk-sz 120)) (ir/IMulc 4 (ir/IVar "z")))) (kf32x4 0.0)))))))
+                                  (ir/XGuard v4 (ir/XLoad v4 "in_b" (ir/IAdd (ir/IConst (fx- blk-sz 120)) (ir/IMulc 4 (ir/IVar "z")))) (rfft/kf32x4 0.0)))))))
            (pre-rot (list (if use-r16 (emit-pre-r16 fused nil blk-sz n4) (emit-mdct-pre-r4 fused n4))))
            (fft-stmts
              (if use-r16
@@ -883,7 +877,7 @@
   ;; Pack 4 scalar `TF32` expressions into a `TF32x4` vector via `XInsert`.
   (def- pack4 ((e0 ir/Expr) (e1 ir/Expr) (e2 ir/Expr) (e3 ir/Expr)) -> ir/Expr
     (let ((v4 (ir/TF32x4)))
-      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (kf32x4 0.0) e0) e1) e2) e3)))
+      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (rfft/kf32x4 0.0) e0) e1) e2) e3)))
 
   ;; Certified `adsp_opus_pitch_xcorr` (`2 in -> 1 out`, 256 fr): computes 128 lags of length-128 dot product
   ;; `sum_{k=0}^{127} x[k] * y[k + lag]` via 4x-`y`-reuse sliding-`x` 8-lane partial sums + pairwise `XHadd` reduction
@@ -899,13 +893,13 @@
              (list
                (ir/SFor "i" 128
                  (list (ir/SStore f32 "x_b" (ir/IVar "i")
-                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0)))))
+                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (rfft/kf32 0.0)))))
                (ir/SFor "i" 256
                  (list (ir/SStore f32 "y_b" (ir/IVar "i")
-                                  (ir/XGuard f32 (ir/XBlockIn 1 (ir/IVar "i")) (kf32 0.0)))))
+                                  (ir/XGuard f32 (ir/XBlockIn 1 (ir/IVar "i")) (rfft/kf32 0.0)))))
                (ir/SFor "blk" 4
                  (list (ir/SFor "sub" 4 (rfft/build-slide4-body fused "x_b" "y_b" "out_b" base "j" 12))))
-               (ir/SFor "z" 32 (list (ir/SStore v4 "out_b" (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "z"))) (kf32x4 0.0))))
+               (ir/SFor "z" 32 (list (ir/SStore v4 "out_b" (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "z"))) (rfft/kf32x4 0.0))))
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
            (st-blk (ir/make-step "xcorr" (ir/SKBlock 256) 2 0 body))
            (st-fr (make-readout-step "xcorr" 256))
@@ -955,7 +949,7 @@
                  (rfft/fmac fused v4 nil (ir/XLoad v4 "coef" c1) (ir/XVar "xhi")
                        (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "coef" c0) (ir/XVar "xlo"))))
         (ir/SStore f32 "out_b" oix
-                   (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XHadd v4 (ir/XVar (cat "p" (str ph)))) (kf32 0.0)))))))
+                   (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XHadd v4 (ir/XVar (cat "p" (str ph)))) (rfft/kf32 0.0)))))))
 
   ;; Emit all `ratio` phases (`0 .. ratio - 1`).
   (def- emit-all-phases ((fused bool) (ph i64) (ratio i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
@@ -977,11 +971,11 @@
            (body
              (list
                (ir/SFor "z" (fxshr (fx+ in-n 8) 2)
-                 (list (ir/SStore v4 "in_b" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))))
+                 (list (ir/SStore v4 "in_b" (ir/IMulc 4 (ir/IVar "z")) (rfft/kf32x4 0.0))))
                (ir/SFor "i" 8 (list (ir/SStore f32 "in_b" (ir/IVar "i") (ir/XLoad f32 "hist" (ir/IVar "i")))))
                (ir/SFor "i" in-n
                  (list (ir/SStore f32 "in_b" (ir/IAdd (ir/IConst 8) (ir/IVar "i"))
-                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0)))))
+                                  (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (rfft/kf32 0.0)))))
                (ir/SFor "i" in-n
                  (append
                    (list
@@ -998,7 +992,7 @@
                    (emit-all-phases fused 0 ratio nil)))
                (ir/SFor "i" 8
                  (list (ir/SStore f32 "hist" (ir/IVar "i")
-                                  (ir/XGuard f32 (ir/XLoad f32 "in_b" (ir/IAdd (ir/IConst in-n) (ir/IVar "i"))) (kf32 0.0)))))
+                                  (ir/XGuard f32 (ir/XLoad f32 "in_b" (ir/IAdd (ir/IConst in-n) (ir/IVar "i"))) (rfft/kf32 0.0)))))
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
            (st-blk (ir/make-step "resamp" (ir/SKBlock 480) 1 0 body))
            (st-fr (make-readout-step "resamp" 480))

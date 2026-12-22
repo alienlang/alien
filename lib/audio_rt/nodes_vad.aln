@@ -16,20 +16,9 @@
 
   (import audio_rt.ir :as ir)
   (import audio_rt.fft_common :as fc)
-  (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_vad_resamp :as vr)
-
-  ;; Exact f32 constant expression.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Signed 32-bit integer constant expression.
-  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
-
-  ;; Convert list of integers to `ev/Val` list.
-  (def- vi-list ((xs (list i64)) (acc (list ev/Val))) -> (list ev/Val)
-    (if (null xs) (reverse acc) (vi-list (cdr xs) (cons (ev/VI (car xs)) acc))))
 
   ;; Repeat integer `v` `n` times as `ev/Val` list.
   (def- vi-rep ((n i64) (v i64) (acc (list ev/Val))) -> (list ev/Val)
@@ -38,20 +27,20 @@
   ;; Exact `WebRtcSpl_DivW32W16(num, den)`: `den == 0 ? 0x7FFFFFFF : num / den`.
   (def- div-w32-w16 ((num ir/Expr) (den ir/Expr)) -> ir/Expr
     (let ((i32 (ir/TI32)))
-      (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 den (ki32 0))
-                  (ki32 2147483647) (ir/XIBin (ir/IDivS) i32 num den))))
+      (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 den (fc/ki32 0))
+                  (fc/ki32 2147483647) (ir/XIBin (ir/IDivS) i32 num den))))
 
   ;; Exact `WebRtcSpl_NormW32(a)`: `a == 0 ? 0 : clz(a < 0 ? ~a : a) - 1`.
   (def- norm-w32 ((a ir/Expr)) -> ir/Expr
     (let* ((i32 (ir/TI32))
-           (adj (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 a (ki32 0)) (ir/XIUn (ir/INot) i32 a) a)))
-      (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 a (ki32 0))
-                  (ki32 0) (ir/XIBin (ir/ISubW) i32 (ir/XIUn (ir/IClz) i32 adj) (ki32 1)))))
+           (adj (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 a (fc/ki32 0)) (ir/XIUn (ir/INot) i32 a) a)))
+      (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 a (fc/ki32 0))
+                  (fc/ki32 0) (ir/XIBin (ir/ISubW) i32 (ir/XIUn (ir/IClz) i32 adj) (fc/ki32 1)))))
 
   ;; Exact `WebRtcSpl_NormU32(a)`: `a == 0 ? 0 : clz(a)`.
   (def- norm-u32 ((a ir/Expr)) -> ir/Expr
     (let ((i32 (ir/TI32)))
-      (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 a (ki32 0)) (ki32 0) (ir/XIUn (ir/IClz) i32 a))))
+      (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 a (fc/ki32 0)) (fc/ki32 0) (ir/XIUn (ir/IClz) i32 a))))
 
   ;; ---- Compile-time constant tables (`KConst`) & initial state images (`ResetInit`) ----
 
@@ -65,15 +54,15 @@
   ;; `ConstInit` payloads matching `vad-const-regions`.
   (def vad-const-inits () -> (list sc/ConstInit)
     (list
-      (sc/make-constinit "vad_c_nw" (vi-list (list 34 62 72 66 53 25 94 66 56 62 75 103) nil))
-      (sc/make-constinit "vad_c_sw" (vi-list (list 48 82 45 87 50 47 80 46 83 41 78 81) nil))
-      (sc/make-constinit "vad_c_spec" (vi-list (list 6 8 10 12 14 16 0 0) nil))
-      (sc/make-constinit "vad_c_mdiff" (vi-list (list 544 544 576 576 576 576 0 0) nil))
-      (sc/make-constinit "vad_c_maxs" (vi-list (list 11392 11392 11520 11520 11520 11520 0 0) nil))
-      (sc/make-constinit "vad_c_maxn" (vi-list (list 9216 9088 8960 8832 8704 8576 0 0) nil))
-      (sc/make-constinit "vad_c_minm" (vi-list (list 640 768 0 0) nil))
+      (sc/make-constinit "vad_c_nw" (fc/vi-list (list 34 62 72 66 53 25 94 66 56 62 75 103) nil))
+      (sc/make-constinit "vad_c_sw" (fc/vi-list (list 48 82 45 87 50 47 80 46 83 41 78 81) nil))
+      (sc/make-constinit "vad_c_spec" (fc/vi-list (list 6 8 10 12 14 16 0 0) nil))
+      (sc/make-constinit "vad_c_mdiff" (fc/vi-list (list 544 544 576 576 576 576 0 0) nil))
+      (sc/make-constinit "vad_c_maxs" (fc/vi-list (list 11392 11392 11520 11520 11520 11520 0 0) nil))
+      (sc/make-constinit "vad_c_maxn" (fc/vi-list (list 9216 9088 8960 8832 8704 8576 0 0) nil))
+      (sc/make-constinit "vad_c_minm" (fc/vi-list (list 640 768 0 0) nil))
       (sc/make-constinit "vad_c_thr"
-                         (vi-list (list 8 14 24 57   8 14 37 100   6 9 82 285   6 9 94 1100) nil))))
+                         (fc/vi-list (list 8 14 24 57   8 14 37 100   6 9 82 285   6 9 94 1100) nil))))
 
   ;; Exact C `(int16_t)` sign-extended wrap of a compile-time integer.
   (def- s16-wrap-i ((x i64)) -> i64
@@ -117,10 +106,10 @@
     (let ((ns0 (list 378 1064 493 582 688 593 474 697 475 688 421 455))
           (ss0 (list 555 505 567 524 585 1231 509 828 492 1540 1079 850)))
       (list
-        (sc/make-resetinit "vad_nm" (vi-list (list 6738 4892 7065 6715 6771 3369 7646 3863 7820 7266 5020 4362) nil))
-        (sc/make-resetinit "vad_sm" (vi-list (list 8306 10085 10078 11823 11843 6309 9473 9571 10879 7581 8180 7483) nil))
-        (sc/make-resetinit "vad_ns" (vi-list ns0 nil))
-        (sc/make-resetinit "vad_ss" (vi-list ss0 nil))
+        (sc/make-resetinit "vad_nm" (fc/vi-list (list 6738 4892 7065 6715 6771 3369 7646 3863 7820 7266 5020 4362) nil))
+        (sc/make-resetinit "vad_sm" (fc/vi-list (list 8306 10085 10078 11823 11843 6309 9473 9571 10879 7581 8180 7483) nil))
+        (sc/make-resetinit "vad_ns" (fc/vi-list ns0 nil))
+        (sc/make-resetinit "vad_ss" (fc/vi-list ss0 nil))
         (sc/make-resetinit "vad_nis" (vi-map inv-std-i ns0 nil))
         (sc/make-resetinit "vad_nis2" (vi-map inv-std2-i ns0 nil))
         (sc/make-resetinit "vad_sis" (vi-map inv-std-i ss0 nil))
@@ -128,8 +117,8 @@
         (sc/make-resetinit "vad_nrec" (vi-map recip32-i ns0 nil))
         (sc/make-resetinit "vad_srec" (vi-map sden-recip-i ss0 nil))
         (sc/make-resetinit "vad_low" (vi-rep 96 10000 nil))
-        (sc/make-resetinit "vad_mv" (vi-list (list 1600 1600 1600 1600 1600 1600 0 0) nil))
-        (sc/make-resetinit "vad_meta" (vi-list (list 0 0 0 1) nil)))))
+        (sc/make-resetinit "vad_mv" (fc/vi-list (list 1600 1600 1600 1600 1600 1600 0 0) nil))
+        (sc/make-resetinit "vad_meta" (fc/vi-list (list 0 0 0 1) nil)))))
 
   ;; ---- Filterbank (`vad_filterbank.c`) ----
 
@@ -146,13 +135,13 @@
         (list
           (ir/SLet "t" i32 (norm-w32 (ir/XIBin (ir/IMulW) i32 (ir/XVar smax-v) (ir/XVar smax-v))))
           (ir/SLet "scl" i32
-                   (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar smax-v) (ki32 0)) (ki32 0)
-                               (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 nbits) (ir/XVar "t"))
-                                           (ki32 0) (ir/XIBin (ir/ISubW) i32 (ki32 nbits) (ir/XVar "t")))))
+                   (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar smax-v) (fc/ki32 0)) (fc/ki32 0)
+                               (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 nbits) (ir/XVar "t"))
+                                           (fc/ki32 0) (ir/XIBin (ir/ISubW) i32 (fc/ki32 nbits) (ir/XVar "t")))))
           (ir/SLet "en" i32 (ir/XVar en-v))
-          (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "scl"))
+          (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "scl"))
             (list
-              (ir/SSet "en" (ki32 0))
+              (ir/SSet "en" (fc/ki32 0))
               (ir/SFor "i" len-n
                 (list
                   (ir/SLet "v" i32 (ir/XLoad i32 in-rn (ir/IVar "i")))
@@ -160,34 +149,34 @@
                                           (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "v") (ir/XVar "v"))
                                                     (ir/XVar "scl")))))))
             nil)
-          (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "en") (ki32 0))
-            (list (ir/SStore i32 "vad_feat" (ir/IConst feat-idx) (ki32 offset)))
+          (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "en") (fc/ki32 0))
+            (list (ir/SStore i32 "vad_feat" (ir/IConst feat-idx) (fc/ki32 offset)))
             (list
-              (ir/SLet "nrsh" i32 (ir/XIBin (ir/ISubW) i32 (ki32 17) (norm-u32 (ir/XVar "en"))))
+              (ir/SLet "nrsh" i32 (ir/XIBin (ir/ISubW) i32 (fc/ki32 17) (norm-u32 (ir/XVar "en"))))
               (ir/SLet "trsh" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "scl") (ir/XVar "nrsh")))
               (ir/SLet "enn" i32
-                       (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nrsh") (ki32 0))
-                                   (ir/XIBin (ir/IShl) i32 (ir/XVar "en") (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "nrsh")))
+                       (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nrsh") (fc/ki32 0))
+                                   (ir/XIBin (ir/IShl) i32 (ir/XVar "en") (ir/XIBin (ir/ISubW) i32 (fc/ki32 0) (ir/XVar "nrsh")))
                                    (ir/XIBin (ir/IShrU) i32 (ir/XVar "en") (ir/XVar "nrsh"))))
               (ir/SLet "l2e" i32
-                       (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ki32 14336)
-                                              (ir/XIBin (ir/IShrU) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "enn") (ki32 16383))
-                                                        (ki32 4)))))
+                       (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (fc/ki32 14336)
+                                              (ir/XIBin (ir/IShrU) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "enn") (fc/ki32 16383))
+                                                        (fc/ki32 4)))))
               (ir/SLet "le0" i32
                        (vr/s16-wrap
                          (ir/XIBin (ir/IAddW) i32
-                                   (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ki32 24660) (ir/XVar "l2e")) (ki32 19))
-                                   (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "trsh") (ki32 24660)) (ki32 9)))))
-              (ir/SLet "le1" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "le0") (ki32 0)) (ki32 0) (ir/XVar "le0")))
-              (ir/SStore i32 "vad_feat" (ir/IConst feat-idx) (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "le1") (ki32 offset))))
-              (ir/SIf (ir/XICmp (ir/ILeS) i32 (ir/XVar "tot_en") (ki32 10))
+                                   (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 24660) (ir/XVar "l2e")) (fc/ki32 19))
+                                   (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "trsh") (fc/ki32 24660)) (fc/ki32 9)))))
+              (ir/SLet "le1" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "le0") (fc/ki32 0)) (fc/ki32 0) (ir/XVar "le0")))
+              (ir/SStore i32 "vad_feat" (ir/IConst feat-idx) (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "le1") (fc/ki32 offset))))
+              (ir/SIf (ir/XICmp (ir/ILeS) i32 (ir/XVar "tot_en") (fc/ki32 10))
                 (list
-                  (ir/SIf (ir/XICmp (ir/ILeS) i32 (ki32 0) (ir/XVar "trsh"))
-                    (list (ir/SSet "tot_en" (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "tot_en") (ki32 11)))))
+                  (ir/SIf (ir/XICmp (ir/ILeS) i32 (fc/ki32 0) (ir/XVar "trsh"))
+                    (list (ir/SSet "tot_en" (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "tot_en") (fc/ki32 11)))))
                     (list
                       (ir/SLet "add_e" i32
                                (vr/s16-wrap (ir/XIBin (ir/IShrU) i32 (ir/XVar "enn")
-                                                      (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "trsh")))))
+                                                      (ir/XIBin (ir/ISubW) i32 (fc/ki32 0) (ir/XVar "trsh")))))
                       (ir/SSet "tot_en" (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "tot_en") (ir/XVar "add_e")))))))
                 nil)))))))
 
@@ -195,8 +184,8 @@
   (def- emit-en-accum ((val-v str) (sa-v str) (smax-v str) (en-v str)) -> (list ir/Stmt)
     (let ((i32 (ir/TI32)))
       (list
-        (ir/SLet sa-v i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar val-v))
-                                      (ir/XVar val-v) (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar val-v)))))
+        (ir/SLet sa-v i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar val-v))
+                                      (ir/XVar val-v) (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (fc/ki32 0) (ir/XVar val-v)))))
         (ir/SSet smax-v (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar smax-v) (ir/XVar sa-v))
                                     (ir/XVar sa-v) (ir/XVar smax-v)))
         (ir/SSet en-v (ir/XIBin (ir/IAddW) i32 (ir/XVar en-v)
@@ -210,10 +199,10 @@
            (ev-ix (ir/IMulc 2 (ir/IVar "i")))
            (od-ix (ir/IAdd ev-ix (ir/IConst 1)))
            (do-hp (fx>= hp-fi 0)) (do-lp (fx>= lp-fi 0))
-           (inits (append (list (ir/SLet "stu" i32 (ir/XIBin (ir/IShl) i32 (ir/XLoad i32 "vad_up" (ir/IConst band)) (ki32 16)))
-                                (ir/SLet "stl" i32 (ir/XIBin (ir/IShl) i32 (ir/XLoad i32 "vad_lo" (ir/IConst band)) (ki32 16))))
-                          (append (if do-hp (list (ir/SLet "smh" i32 (ki32 -1)) (ir/SLet "enh" i32 (ki32 0))) nil)
-                                  (if do-lp (list (ir/SLet "sml" i32 (ki32 -1)) (ir/SLet "enl" i32 (ki32 0))) nil))))
+           (inits (append (list (ir/SLet "stu" i32 (ir/XIBin (ir/IShl) i32 (ir/XLoad i32 "vad_up" (ir/IConst band)) (fc/ki32 16)))
+                                (ir/SLet "stl" i32 (ir/XIBin (ir/IShl) i32 (ir/XLoad i32 "vad_lo" (ir/IConst band)) (fc/ki32 16))))
+                          (append (if do-hp (list (ir/SLet "smh" i32 (fc/ki32 -1)) (ir/SLet "enh" i32 (fc/ki32 0))) nil)
+                                  (if do-lp (list (ir/SLet "sml" i32 (fc/ki32 -1)) (ir/SLet "enl" i32 (fc/ki32 0))) nil))))
            (loop-body
              (append
                (list
@@ -221,28 +210,28 @@
                  (ir/SLet "xl" i32 (ir/XLoad i32 in-rn od-ix))
                  (ir/SLet "hu" i32 (ir/XIBin (ir/IShrS) i32
                                              (ir/XIBin (ir/IAddW) i32 (ir/XVar "stu")
-                                                       (ir/XIBin (ir/IMulW) i32 (ki32 20972) (ir/XVar "xu")))
-                                             (ki32 16)))
+                                                       (ir/XIBin (ir/IMulW) i32 (fc/ki32 20972) (ir/XVar "xu")))
+                                             (fc/ki32 16)))
                  (ir/SSet "stu" (ir/XIBin (ir/IShl) i32
-                                          (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "xu") (ki32 14))
-                                                    (ir/XIBin (ir/IMulW) i32 (ki32 20972) (ir/XVar "hu")))
-                                          (ki32 1)))
+                                          (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "xu") (fc/ki32 14))
+                                                    (ir/XIBin (ir/IMulW) i32 (fc/ki32 20972) (ir/XVar "hu")))
+                                          (fc/ki32 1)))
                  (ir/SLet "hl" i32 (ir/XIBin (ir/IShrS) i32
                                              (ir/XIBin (ir/IAddW) i32 (ir/XVar "stl")
-                                                       (ir/XIBin (ir/IMulW) i32 (ki32 5571) (ir/XVar "xl")))
-                                             (ki32 16)))
+                                                       (ir/XIBin (ir/IMulW) i32 (fc/ki32 5571) (ir/XVar "xl")))
+                                             (fc/ki32 16)))
                  (ir/SSet "stl" (ir/XIBin (ir/IShl) i32
-                                          (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "xl") (ki32 14))
-                                                    (ir/XIBin (ir/IMulW) i32 (ki32 5571) (ir/XVar "hl")))
-                                          (ki32 1)))
+                                          (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "xl") (fc/ki32 14))
+                                                    (ir/XIBin (ir/IMulW) i32 (fc/ki32 5571) (ir/XVar "hl")))
+                                          (fc/ki32 1)))
                  (ir/SLet "ohp" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "hu") (ir/XVar "hl"))))
                  (ir/SLet "olp" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "hl") (ir/XVar "hu"))))
                  (ir/SStore i32 hp-rn (ir/IVar "i") (ir/XVar "ohp"))
                  (ir/SStore i32 lp-rn (ir/IVar "i") (ir/XVar "olp")))
                (append (if do-hp (emit-en-accum "ohp" "sah" "smh" "enh") nil)
                        (if do-lp (emit-en-accum "olp" "sal" "sml" "enl") nil))))
-           (tail (append (list (ir/SStore i32 "vad_up" (ir/IConst band) (ir/XIBin (ir/IShrS) i32 (ir/XVar "stu") (ki32 16)))
-                               (ir/SStore i32 "vad_lo" (ir/IConst band) (ir/XIBin (ir/IShrS) i32 (ir/XVar "stl") (ki32 16))))
+           (tail (append (list (ir/SStore i32 "vad_up" (ir/IConst band) (ir/XIBin (ir/IShrS) i32 (ir/XVar "stu") (fc/ki32 16)))
+                               (ir/SStore i32 "vad_lo" (ir/IConst band) (ir/XIBin (ir/IShrS) i32 (ir/XVar "stl") (fc/ki32 16))))
                          (append (if do-hp (list (emit-log-energy-finish hp-rn half hp-off hp-fi "smh" "enh")) nil)
                                  (if do-lp (list (emit-log-energy-finish lp-rn half lp-off lp-fi "sml" "enl")) nil)))))
       (list (ir/SFor "sfw" 1 (append inits (cons (ir/SFor "i" half loop-body) tail))))))
@@ -256,26 +245,26 @@
           (ir/SLet "h1" i32 (ir/XLoad i32 "vad_hp" (ir/IConst 1)))
           (ir/SLet "h2" i32 (ir/XLoad i32 "vad_hp" (ir/IConst 2)))
           (ir/SLet "h3" i32 (ir/XLoad i32 "vad_hp" (ir/IConst 3)))
-          (ir/SLet "sm0" i32 (ki32 -1))
-          (ir/SLet "en0" i32 (ki32 0))
+          (ir/SLet "sm0" i32 (fc/ki32 -1))
+          (ir/SLet "en0" i32 (fc/ki32 0))
           (ir/SFor "i" len-n
             (append
               (list
                 (ir/SLet "x" i32 (ir/XLoad i32 in-rn (ir/IVar "i")))
                 (ir/SLet "t0" i32
                          (ir/XIBin (ir/IAddW) i32
-                                   (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IMulW) i32 (ki32 6631) (ir/XVar "x"))
-                                             (ir/XIBin (ir/IMulW) i32 (ki32 -13262) (ir/XVar "h0")))
-                                   (ir/XIBin (ir/IMulW) i32 (ki32 6631) (ir/XVar "h1"))))
+                                   (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 6631) (ir/XVar "x"))
+                                             (ir/XIBin (ir/IMulW) i32 (fc/ki32 -13262) (ir/XVar "h0")))
+                                   (ir/XIBin (ir/IMulW) i32 (fc/ki32 6631) (ir/XVar "h1"))))
                 (ir/SSet "h1" (ir/XVar "h0"))
                 (ir/SSet "h0" (ir/XVar "x"))
                 (ir/SLet "t1" i32
                          (ir/XIBin (ir/ISubW) i32
                                    (ir/XIBin (ir/ISubW) i32 (ir/XVar "t0")
-                                             (ir/XIBin (ir/IMulW) i32 (ki32 -7756) (ir/XVar "h2")))
-                                   (ir/XIBin (ir/IMulW) i32 (ki32 5620) (ir/XVar "h3"))))
+                                             (ir/XIBin (ir/IMulW) i32 (fc/ki32 -7756) (ir/XVar "h2")))
+                                   (ir/XIBin (ir/IMulW) i32 (fc/ki32 5620) (ir/XVar "h3"))))
                 (ir/SSet "h3" (ir/XVar "h2"))
-                (ir/SSet "h2" (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "t1") (ki32 14))))
+                (ir/SSet "h2" (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "t1") (fc/ki32 14))))
                 (ir/SStore i32 out-rn (ir/IVar "i") (ir/XVar "h2")))
               (emit-en-accum "h2" "sa0" "sm0" "en0")))
           (ir/SStore i32 "vad_hp" (ir/IConst 0) (ir/XVar "h0"))
@@ -289,7 +278,7 @@
   (def- emit-calc-features ((nb-rn str)) -> (list ir/Stmt)
     (let ((i32 (ir/TI32)))
       (append
-        (list (ir/SLet "tot_en" i32 (ki32 0)))
+        (list (ir/SLet "tot_en" i32 (fc/ki32 0)))
         (append (emit-split-filter nb-rn 80 0 "vad_hp120" "vad_lp120" -1 0 -1 0)
           (append (emit-split-filter "vad_hp120" 40 1 "vad_hp60" "vad_lp60" 5 176 4 176)
             (append (emit-split-filter "vad_lp120" 40 2 "vad_hp60" "vad_lp60" 3 176 -1 0)
@@ -308,20 +297,20 @@
           (esh (cat pfx "_esh")) (ev (cat pfx "_ev")) (val (cat pfx "_val")))
       (list
         (ir/SLet is i32 is-e)
-        (ir/SLet xm i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 inp (ki32 3))) mean)))
-        (ir/SLet del i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 is2-e (ir/XVar xm)) (ki32 10))))
-        (ir/SLet ex i32 (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar del) (ir/XVar xm)) (ki32 9)))
-        (ir/SLet e0 i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ki32 0)
+        (ir/SLet xm i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 inp (fc/ki32 3))) mean)))
+        (ir/SLet del i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 is2-e (ir/XVar xm)) (fc/ki32 10))))
+        (ir/SLet ex i32 (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar del) (ir/XVar xm)) (fc/ki32 9)))
+        (ir/SLet e0 i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (fc/ki32 0)
                                                (vr/s16-wrap (ir/XIBin (ir/IShrS) i32
-                                                                      (ir/XIBin (ir/IMulW) i32 (ki32 5909) (ir/XVar ex))
-                                                                      (ki32 12))))))
-        (ir/SLet e1 i32 (vr/s16-wrap (ir/XIBin (ir/IOr) i32 (ki32 1024) (ir/XIBin (ir/IAnd) i32 (ir/XVar e0) (ki32 1023)))))
+                                                                      (ir/XIBin (ir/IMulW) i32 (fc/ki32 5909) (ir/XVar ex))
+                                                                      (fc/ki32 12))))))
+        (ir/SLet e1 i32 (vr/s16-wrap (ir/XIBin (ir/IOr) i32 (fc/ki32 1024) (ir/XIBin (ir/IAnd) i32 (ir/XVar e0) (fc/ki32 1023)))))
         (ir/SLet esh i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32
-                                                (ir/XIBin (ir/IShrS) i32 (vr/s16-wrap (ir/XIUn (ir/INot) i32 (ir/XVar e0))) (ki32 10))
-                                                (ki32 1))))
-        (ir/SLet ev i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar ex) (ki32 22005))
+                                                (ir/XIBin (ir/IShrS) i32 (vr/s16-wrap (ir/XIUn (ir/INot) i32 (ir/XVar e0))) (fc/ki32 10))
+                                                (fc/ki32 1))))
+        (ir/SLet ev i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar ex) (fc/ki32 22005))
                                     (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar e1) (ir/XVar esh)))
-                                    (ki32 0)))
+                                    (fc/ki32 0)))
         (ir/SLet val i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar is) (ir/XVar ev))))))
 
   ;; Bit-exact `WebRtcVad_FindMinimum(ch, feat, fcnt)` binding `"fmin"` (in Q4).
@@ -336,7 +325,7 @@
            (ix-rkm1 (ir/IAdd base (ir/IAdd (ir/IConst 14) (ir/IMulc -1 (ir/IVar "k"))))))
       (list
         ;; Age entries and evict age == 100: 4x unrolled optimistic +1 loop (eliminates 72 loop back-edges/frame).
-        (ir/SLet "has100" i32 (ki32 0))
+        (ir/SLet "has100" i32 (fc/ki32 0))
         (ir/SFor "q" 4
           (let* ((b4 (ir/IAdd base (ir/IMulc 4 (ir/IVar "q"))))
                  (step1 (lambda ((off i64)) -> (list ir/Stmt)
@@ -344,18 +333,18 @@
                             (list
                               (ir/SLet vn i32 (ir/XLoad i32 "vad_idx" ix))
                               (ir/SSet "has100" (ir/XIBin (ir/IOr) i32 (ir/XVar "has100")
-                                                          (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar vn) (ki32 100)) (ki32 1) (ki32 0))))
-                              (ir/SStore i32 "vad_idx" ix (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar vn) (ki32 1)))))))))
+                                                          (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar vn) (fc/ki32 100)) (fc/ki32 1) (fc/ki32 0))))
+                              (ir/SStore i32 "vad_idx" ix (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar vn) (fc/ki32 1)))))))))
             (append (step1 0) (append (step1 1) (append (step1 2) (step1 3))))))
-        (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "has100"))
+        (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "has100"))
           (list
             (ir/SFor "i" 16
               (list (ir/SStore i32 "vad_idx" ix-i
-                               (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XLoad i32 "vad_idx" ix-i) (ki32 1))))))
+                               (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XLoad i32 "vad_idx" ix-i) (fc/ki32 1))))))
             (ir/SFor "i" 16
               (list
                 (ir/SLet "ag" i32 (ir/XLoad i32 "vad_idx" ix-i))
-                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "ag") (ki32 100))
+                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "ag") (fc/ki32 100))
                   (list
                     (ir/SFor "j" 15
                       (list
@@ -364,53 +353,53 @@
                             (ir/SStore i32 "vad_low" ix-j (ir/XLoad i32 "vad_low" ix-jp1))
                             (ir/SStore i32 "vad_idx" ix-j (ir/XLoad i32 "vad_idx" ix-jp1)))
                           nil)))
-                    (ir/SStore i32 "vad_idx" ix-15 (ki32 101))
-                    (ir/SStore i32 "vad_low" ix-15 (ki32 10000)))
-                  (list (ir/SStore i32 "vad_idx" ix-i (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "ag") (ki32 1)))))))))
+                    (ir/SStore i32 "vad_idx" ix-15 (fc/ki32 101))
+                    (ir/SStore i32 "vad_low" ix-15 (fc/ki32 10000)))
+                  (list (ir/SStore i32 "vad_idx" ix-i (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "ag") (fc/ki32 1)))))))))
           nil)
         ;; Fast-path guard + 4-comparison binary search matching `vad_sp.c` whenever `fv < vad_low[15]` (sorted ascending).
         (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "fv") (ir/XLoad i32 "vad_low" ix-15))
           (list
-            (ir/SLet "p0" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "fv") (ir/XLoad i32 "vad_low" (ir/IAdd base (ir/IConst 7)))) (ki32 0) (ki32 8)))
+            (ir/SLet "p0" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "fv") (ir/XLoad i32 "vad_low" (ir/IAdd base (ir/IConst 7)))) (fc/ki32 0) (fc/ki32 8)))
             (ir/SLet "p1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "p0")
                                         (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "fv")
                                                                   (ir/XLoad i32 "vad_low" (ir/IAdd base (ir/IClamp 0 15 (ir/IAdd (ir/IVar "p0") (ir/IConst 3))))))
-                                                    (ki32 0) (ki32 4))))
+                                                    (fc/ki32 0) (fc/ki32 4))))
             (ir/SLet "p2" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "p1")
                                         (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "fv")
                                                                   (ir/XLoad i32 "vad_low" (ir/IAdd base (ir/IClamp 0 15 (ir/IAdd (ir/IVar "p1") (ir/IConst 1))))))
-                                                    (ki32 0) (ki32 2))))
+                                                    (fc/ki32 0) (fc/ki32 2))))
             (ir/SLet "pos" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "p2")
                                          (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "fv")
                                                                    (ir/XLoad i32 "vad_low" (ir/IAdd base (ir/IClamp 0 15 (ir/IVar "p2")))))
-                                                     (ki32 0) (ki32 1))))
-            (ir/SLoopExit "k" 15 (ir/XICmp (ir/ILeS) i32 (ir/XIBin (ir/ISubW) i32 (ki32 15) (ir/XIdx (ir/IVar "k"))) (ir/XVar "pos"))
+                                                     (fc/ki32 0) (fc/ki32 1))))
+            (ir/SLoopExit "k" 15 (ir/XICmp (ir/ILeS) i32 (ir/XIBin (ir/ISubW) i32 (fc/ki32 15) (ir/XIdx (ir/IVar "k"))) (ir/XVar "pos"))
               (list
                 (ir/SStore i32 "vad_low" ix-rk (ir/XLoad i32 "vad_low" ix-rkm1))
                 (ir/SStore i32 "vad_idx" ix-rk (ir/XLoad i32 "vad_idx" ix-rkm1))))
             (ir/SLet "pin" i32 (ir/XVar "pos"))
             (ir/SStore i32 "vad_low" (ir/IAdd base (ir/IClamp 0 15 (ir/IVar "pin"))) (ir/XVar "fv"))
-            (ir/SStore i32 "vad_idx" (ir/IAdd base (ir/IClamp 0 15 (ir/IVar "pin"))) (ki32 1)))
+            (ir/SStore i32 "vad_idx" (ir/IAdd base (ir/IClamp 0 15 (ir/IVar "pin"))) (fc/ki32 1)))
           nil)
         (ir/SLet "cmed" i32
-                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 2) (ir/XVar "fcnt"))
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 2) (ir/XVar "fcnt"))
                              (ir/XLoad i32 "vad_low" (ir/IAdd base (ir/IConst 2)))
-                             (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "fcnt"))
+                             (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "fcnt"))
                                          (ir/XLoad i32 "vad_low" base)
-                                         (ki32 1600))))
+                                         (fc/ki32 1600))))
         (ir/SLet "omv" i32 (ir/XLoad i32 "vad_mv" (ir/IVar "ch")))
         (ir/SLet "alp" i32
-                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "fcnt"))
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "fcnt"))
                              (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "cmed") (ir/XVar "omv"))
-                                         (ki32 6553) (ki32 32439))
-                             (ki32 0)))
+                                         (fc/ki32 6553) (fc/ki32 32439))
+                             (fc/ki32 0)))
         (ir/SLet "sm32" i32
                  (ir/XIBin (ir/IAddW) i32
                            (ir/XIBin (ir/IAddW) i32
-                                     (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "alp") (ki32 1)) (ir/XVar "omv"))
-                                     (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/ISubW) i32 (ki32 32767) (ir/XVar "alp")) (ir/XVar "cmed")))
-                           (ki32 16384)))
-        (ir/SLet "fmin" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "sm32") (ki32 15))))
+                                     (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "alp") (fc/ki32 1)) (ir/XVar "omv"))
+                                     (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/ISubW) i32 (fc/ki32 32767) (ir/XVar "alp")) (ir/XVar "cmed")))
+                           (fc/ki32 16384)))
+        (ir/SLet "fmin" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "sm32") (fc/ki32 15))))
         (ir/SStore i32 "vad_mv" (ir/IVar "ch") (ir/XVar "fmin")))))
 
   ;; Emit Part 1 of `GmmProbability`: division-free likelihood ratio test across 6 bands (defers ng0/sg0 division until vflag is known).
@@ -419,7 +408,7 @@
            (g0 (ir/IVar "ch"))
            (g1 (ir/IAdd (ir/IVar "ch") (ir/IConst 6))))
       (list
-        (ir/SLet "sum_llr" i32 (ki32 0))
+        (ir/SLet "sum_llr" i32 (fc/ki32 0))
         (ir/SFor "ch" 6
           (append
             (list (ir/SLet "fv" i32 (ir/XLoad i32 "vad_feat" g0)))
@@ -442,20 +431,20 @@
                       (ir/SLet "sp0" i32 (ir/XIBin (ir/IMulW) i32 (ir/XLoad i32 "vad_c_sw" g0) (ir/XVar "s0_val")))
                       (ir/SLet "h1t" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "sp0")
                                                    (ir/XIBin (ir/IMulW) i32 (ir/XLoad i32 "vad_c_sw" g1) (ir/XVar "s1_val"))))
-                      (ir/SLet "sh0" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar "h0t") (ki32 0)) (ki32 31) (norm-w32 (ir/XVar "h0t"))))
-                      (ir/SLet "sh1" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar "h1t") (ki32 0)) (ki32 31) (norm-w32 (ir/XVar "h1t"))))
+                      (ir/SLet "sh0" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar "h0t") (fc/ki32 0)) (fc/ki32 31) (norm-w32 (ir/XVar "h0t"))))
+                      (ir/SLet "sh1" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar "h1t") (fc/ki32 0)) (fc/ki32 31) (norm-w32 (ir/XVar "h1t"))))
                       (ir/SLet "llr" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "sh0") (ir/XVar "sh1"))))
                       (ir/SSet "sum_llr" (ir/XIBin (ir/IAddW) i32 (ir/XVar "sum_llr")
                                                    (ir/XIBin (ir/IMulW) i32 (ir/XVar "llr") (ir/XLoad i32 "vad_c_spec" g0))))
-                      (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "ind_t") (ir/XIBin (ir/IMulW) i32 (ir/XVar "llr") (ki32 4)))
-                        (list (ir/SSet "vflag" (ki32 1))) nil)
+                      (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "ind_t") (ir/XIBin (ir/IMulW) i32 (ir/XVar "llr") (fc/ki32 4)))
+                        (list (ir/SSet "vflag" (fc/ki32 1))) nil)
                       ;; Stash `(np0, h0)` and `(sp0, h1)` so only the active half (`vflag == 0` vs `> 0`) divides.
                       (ir/SStore i32 "vad_ngpr" g0 (ir/XVar "np0"))
-                      (ir/SStore i32 "vad_ngpr" g1 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "h0t") (ki32 12))))
+                      (ir/SStore i32 "vad_ngpr" g1 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "h0t") (fc/ki32 12))))
                       (ir/SStore i32 "vad_sgpr" g0 (ir/XVar "sp0"))
-                      (ir/SStore i32 "vad_sgpr" g1 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "h1t") (ki32 12)))))))))))
+                      (ir/SStore i32 "vad_sgpr" g1 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "h1t") (fc/ki32 12)))))))))))
         (ir/SIf (ir/XICmp (ir/ILeS) i32 (ir/XVar "tot_t") (ir/XVar "sum_llr"))
-          (list (ir/SSet "vflag" (ki32 1))) nil))))
+          (list (ir/SSet "vflag" (fc/ki32 1))) nil))))
 
   ;; Emit cached `inv_std`/`inv_std2`/`recip32` refresh whenever `new-std != old-std`.
   (def- emit-std-cache-store ((std-rn str) (is-rn str) (is2-rn str) (rec-rn str) (mul10 bool)
@@ -464,22 +453,22 @@
       (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar new-v) (ir/XVar old-v)) nil
         (list
           (ir/SStore i32 std-rn gk (ir/XVar new-v))
-          (ir/SLet "cis" i32 (vr/s16-wrap (div-w32-w16 (ir/XIBin (ir/IAddW) i32 (ki32 131072) (ir/XIBin (ir/IShrS) i32 (ir/XVar new-v) (ki32 1)))
+          (ir/SLet "cis" i32 (vr/s16-wrap (div-w32-w16 (ir/XIBin (ir/IAddW) i32 (fc/ki32 131072) (ir/XIBin (ir/IShrS) i32 (ir/XVar new-v) (fc/ki32 1)))
                                                        (ir/XVar new-v))))
           (ir/SStore i32 is-rn gk (ir/XVar "cis"))
-          (ir/SLet "cs8" i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "cis") (ki32 2)))
-          (ir/SStore i32 is2-rn gk (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "cs8") (ir/XVar "cs8")) (ki32 2))))
-          (ir/SLet "crd" i32 (if mul10 (vr/s16-wrap (ir/XIBin (ir/IMulW) i32 (ir/XVar new-v) (ki32 10))) (ir/XVar new-v)))
-          (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 1) (ir/XVar "crd"))
+          (ir/SLet "cs8" i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "cis") (fc/ki32 2)))
+          (ir/SStore i32 is2-rn gk (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "cs8") (ir/XVar "cs8")) (fc/ki32 2))))
+          (ir/SLet "crd" i32 (if mul10 (vr/s16-wrap (ir/XIBin (ir/IMulW) i32 (ir/XVar new-v) (fc/ki32 10))) (ir/XVar new-v)))
+          (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 1) (ir/XVar "crd"))
             (list
-              (ir/SLet "cq0" i32 (div-w32-w16 (ki32 1073741824) (ir/XVar "crd")))
-              (ir/SLet "cr0" i32 (ir/XIBin (ir/ISubW) i32 (ki32 1073741824) (ir/XIBin (ir/IMulW) i32 (ir/XVar "cq0") (ir/XVar "crd"))))
+              (ir/SLet "cq0" i32 (div-w32-w16 (fc/ki32 1073741824) (ir/XVar "crd")))
+              (ir/SLet "cr0" i32 (ir/XIBin (ir/ISubW) i32 (fc/ki32 1073741824) (ir/XIBin (ir/IMulW) i32 (ir/XVar "cq0") (ir/XVar "crd"))))
               (ir/SStore i32 rec-rn gk
                          (ir/XIBin (ir/IAddW) i32
-                                   (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "cq0") (ki32 2))
-                                             (div-w32-w16 (ir/XIBin (ir/IShl) i32 (ir/XVar "cr0") (ki32 2)) (ir/XVar "crd")))
-                                   (ki32 1))))
-            (list (ir/SStore i32 rec-rn gk (ki32 0))))))))
+                                   (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "cq0") (fc/ki32 2))
+                                             (div-w32-w16 (ir/XIBin (ir/IShl) i32 (ir/XVar "cr0") (fc/ki32 2)) (ir/XVar "crd")))
+                                   (fc/ki32 1))))
+            (list (ir/SStore i32 rec-rn gk (fc/ki32 0))))))))
 
   ;; Emit weighted average expression `data[ch]*w[ch] + data[ch+6]*w[ch+6]`.
   (def- wavg-expr ((d-rn str) (w-rn str)) -> ir/Expr
@@ -494,142 +483,142 @@
            (g0 (ir/IVar "ch"))
            (g1 (ir/IAdd (ir/IVar "ch") (ir/IConst 6)))
            (gk (ir/IAdd (ir/IVar "ch") (ir/IMulc 6 (ir/IVar "k")))))
-      (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "vflag"))
+      (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "vflag"))
         ;; Speech frame (`vflag > 0`): fast-path `sg0` on 0/dominant Gaussian (skips `idiv` when `sp0 < 4096` or `sp0>>12 == h1`).
         (list
           (ir/SLet "h1" i32 (ir/XLoad i32 "vad_sgpr" g1))
           (ir/SLet "sp0_v" i32 (ir/XLoad i32 "vad_sgpr" g0))
-          (ir/SLet "sg0" i32 (ki32 0))
-          (ir/SLet "sg1" i32 (ki32 0))
-          (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "h1"))
+          (ir/SLet "sg0" i32 (fc/ki32 0))
+          (ir/SLet "sg1" i32 (fc/ki32 0))
+          (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "h1"))
             (list
-              (ir/SLet "sp0_hi" i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "sp0_v") (ki32 12)))
-              (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "sp0_hi") (ki32 0))
-                (list (ir/SSet "sg1" (ki32 16384)))
+              (ir/SLet "sp0_hi" i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "sp0_v") (fc/ki32 12)))
+              (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "sp0_hi") (fc/ki32 0))
+                (list (ir/SSet "sg1" (fc/ki32 16384)))
                 (list
                   (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "sp0_hi") (ir/XVar "h1"))
-                    (list (ir/SSet "sg0" (ki32 16384)))
+                    (list (ir/SSet "sg0" (fc/ki32 16384)))
                     (list
-                      (ir/SSet "sg0" (vr/s16-wrap (div-w32-w16 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "sp0_v") (ki32 -4096)) (ki32 2))
+                      (ir/SSet "sg0" (vr/s16-wrap (div-w32-w16 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "sp0_v") (fc/ki32 -4096)) (fc/ki32 2))
                                                                (ir/XVar "h1"))))
-                      (ir/SSet "sg1" (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ki32 16384) (ir/XVar "sg0")))))))))
+                      (ir/SSet "sg1" (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (fc/ki32 16384) (ir/XVar "sg0")))))))))
             nil)
-          (ir/SLet "ndlt" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XVar "fmin") (ki32 4)))
+          (ir/SLet "ndlt" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XVar "fmin") (fc/ki32 4)))
                                                      (ir/XVar "ngm_q8"))))
-          (ir/SLet "ndlt_s" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "ndlt") (ki32 154)) (ki32 9))))
+          (ir/SLet "ndlt_s" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "ndlt") (fc/ki32 154)) (fc/ki32 9))))
           (ir/SFor "k" 2
             (list
               (ir/SLet "nmk" i32 (ir/XLoad i32 "vad_nm" gk))
               (ir/SLet "smk" i32 (ir/XLoad i32 "vad_sm" gk))
               (ir/SLet "ssk" i32 (ir/XLoad i32 "vad_ss" gk))
-              (ir/SLet "sgk" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "k")) (ki32 0)) (ir/XVar "sg0") (ir/XVar "sg1")))
+              (ir/SLet "sgk" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "k")) (fc/ki32 0)) (ir/XVar "sg0") (ir/XVar "sg1")))
               (ir/SLet "nmk3" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "nmk") (ir/XVar "ndlt_s"))))
-              (ir/SLet "nlo" i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XIdx (ir/IVar "k")) (ki32 5)) (ki32 7))))
+              (ir/SLet "nlo" i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XIdx (ir/IVar "k")) (fc/ki32 5)) (fc/ki32 7))))
               (ir/SLet "nhi" i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32
-                                                        (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IAddW) i32 (ki32 72) (ir/XIdx (ir/IVar "k")))
+                                                        (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IAddW) i32 (fc/ki32 72) (ir/XIdx (ir/IVar "k")))
                                                                   (ir/XIdx (ir/IVar "ch")))
-                                                        (ki32 7))))
+                                                        (fc/ki32 7))))
               (ir/SSet "nmk3" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nmk3") (ir/XVar "nlo")) (ir/XVar "nlo") (ir/XVar "nmk3")))
               (ir/SSet "nmk3" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nhi") (ir/XVar "nmk3")) (ir/XVar "nhi") (ir/XVar "nmk3")))
               (ir/SStore i32 "vad_nm" gk (ir/XVar "nmk3"))
               (ir/SLet "sdlt" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32
                                                          (ir/XIBin (ir/IMulW) i32 (ir/XVar "sgk") (ir/XLoad i32 "vad_ds_g" gk))
-                                                         (ki32 11))))
-              (ir/SLet "st0" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "sdlt") (ki32 6554)) (ki32 21))))
+                                                         (fc/ki32 11))))
+              (ir/SLet "st0" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "sdlt") (fc/ki32 6554)) (fc/ki32 21))))
               (ir/SLet "smk2" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "smk")
-                                                         (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "st0") (ki32 1)) (ki32 1)))))
+                                                         (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "st0") (fc/ki32 1)) (fc/ki32 1)))))
               (ir/SLet "mmin" i32 (ir/XLoad i32 "vad_c_minm" (ir/IVar "k")))
               (ir/SSet "smk2" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "smk2") (ir/XVar "mmin")) (ir/XVar "mmin") (ir/XVar "smk2")))
-              (ir/SLet "maxmu" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "maxspe") (ki32 640))))
+              (ir/SLet "maxmu" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "maxspe") (fc/ki32 640))))
               (ir/SSet "smk2" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "maxmu") (ir/XVar "smk2")) (ir/XVar "maxmu") (ir/XVar "smk2")))
               (ir/SStore i32 "vad_sm" gk (ir/XVar "smk2"))
               (ir/SLet "fx" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "fv")
-                                                       (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "smk") (ki32 4)) (ki32 3)))))
+                                                       (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "smk") (fc/ki32 4)) (fc/ki32 3)))))
               (ir/SLet "sv0" i32 (ir/XIBin (ir/ISubW) i32
-                                           (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XLoad i32 "vad_ds_g" gk) (ir/XVar "fx")) (ki32 3))
-                                           (ki32 4096)))
+                                           (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XLoad i32 "vad_ds_g" gk) (ir/XVar "fx")) (fc/ki32 3))
+                                           (fc/ki32 4096)))
               (ir/SLet "sv1" i32 (ir/XIBin (ir/IShrS) i32
-                                           (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "sgk") (ki32 2)) (ir/XVar "sv0"))
-                                           (ki32 4)))
-              (ir/SLet "sden" i32 (vr/s16-wrap (ir/XIBin (ir/IMulW) i32 (ir/XVar "ssk") (ki32 10))))
-              (ir/SLet "spos" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "sv1")))
+                                           (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "sgk") (fc/ki32 2)) (ir/XVar "sv0"))
+                                           (fc/ki32 4)))
+              (ir/SLet "sden" i32 (vr/s16-wrap (ir/XIBin (ir/IMulW) i32 (ir/XVar "ssk") (fc/ki32 10))))
+              (ir/SLet "spos" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "sv1")))
               (ir/SLet "sabs" i32 (ir/XSelect i32 (ir/XVar "spos") (ir/XVar "sv1")
-                                              (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "sv1"))))
+                                              (ir/XIBin (ir/ISubW) i32 (fc/ki32 0) (ir/XVar "sv1"))))
               (ir/SLet "srec" i32 (ir/XLoad i32 "vad_srec" gk))
-              (ir/SLet "sq0" i32 (ki32 0))
-              (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "srec"))
+              (ir/SLet "sq0" i32 (fc/ki32 0))
+              (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "srec"))
                 (list
                   (ir/SLet "sqe" i32 (ir/XIBin (ir/IMulhiU) i32 (ir/XVar "sabs") (ir/XVar "srec")))
                   (ir/SSet "sq0" (vr/s16-wrap
                                    (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "sabs")
                                                              (ir/XIBin (ir/IMulW) i32 (ir/XVar "sqe") (ir/XVar "sden")))
-                                               (ir/XIBin (ir/ISubW) i32 (ir/XVar "sqe") (ki32 1))
+                                               (ir/XIBin (ir/ISubW) i32 (ir/XVar "sqe") (fc/ki32 1))
                                                (ir/XVar "sqe")))))
                 (list (ir/SSet "sq0" (vr/s16-wrap (div-w32-w16 (ir/XVar "sabs") (ir/XVar "sden"))))))
               (ir/SLet "sq" i32 (ir/XSelect i32 (ir/XVar "spos") (ir/XVar "sq0")
-                                            (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "sq0")))))
+                                            (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (fc/ki32 0) (ir/XVar "sq0")))))
               (ir/SLet "nssk" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "ssk")
-                                                         (ir/XIBin (ir/IShrS) i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "sq") (ki32 128))) (ki32 8)))))
-              (ir/SLet "nssk2" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nssk") (ki32 384)) (ki32 384) (ir/XVar "nssk")))
+                                                         (ir/XIBin (ir/IShrS) i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "sq") (fc/ki32 128))) (fc/ki32 8)))))
+              (ir/SLet "nssk2" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nssk") (fc/ki32 384)) (fc/ki32 384) (ir/XVar "nssk")))
               (emit-std-cache-store "vad_ss" "vad_sis" "vad_sis2" "vad_srec" t gk "ssk" "nssk2"))))
         ;; Noise frame (`vflag == 0`): fast-path `ng0` on 0/dominant Gaussian (skips `idiv` when `np0 < 4096` or `np0>>12 == h0`).
         (list
           (ir/SLet "h0" i32 (ir/XLoad i32 "vad_ngpr" g1))
           (ir/SLet "np0_v" i32 (ir/XLoad i32 "vad_ngpr" g0))
-          (ir/SLet "ng0" i32 (ki32 16384))
-          (ir/SLet "ng1" i32 (ki32 0))
-          (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "h0"))
+          (ir/SLet "ng0" i32 (fc/ki32 16384))
+          (ir/SLet "ng1" i32 (fc/ki32 0))
+          (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "h0"))
             (list
-              (ir/SLet "np0_hi" i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "np0_v") (ki32 12)))
-              (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "np0_hi") (ki32 0))
-                (list (ir/SSet "ng0" (ki32 0)) (ir/SSet "ng1" (ki32 16384)))
+              (ir/SLet "np0_hi" i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "np0_v") (fc/ki32 12)))
+              (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "np0_hi") (fc/ki32 0))
+                (list (ir/SSet "ng0" (fc/ki32 0)) (ir/SSet "ng1" (fc/ki32 16384)))
                 (list
                   (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "np0_hi") (ir/XVar "h0"))
                     nil
                     (list
-                      (ir/SSet "ng0" (vr/s16-wrap (div-w32-w16 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "np0_v") (ki32 -4096)) (ki32 2))
+                      (ir/SSet "ng0" (vr/s16-wrap (div-w32-w16 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "np0_v") (fc/ki32 -4096)) (fc/ki32 2))
                                                                (ir/XVar "h0"))))
-                      (ir/SSet "ng1" (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ki32 16384) (ir/XVar "ng0")))))))))
+                      (ir/SSet "ng1" (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (fc/ki32 16384) (ir/XVar "ng0")))))))))
             nil)
-          (ir/SLet "ndlt" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XVar "fmin") (ki32 4)))
+          (ir/SLet "ndlt" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XVar "fmin") (fc/ki32 4)))
                                                      (ir/XVar "ngm_q8"))))
-          (ir/SLet "ndlt_s" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "ndlt") (ki32 154)) (ki32 9))))
+          (ir/SLet "ndlt_s" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "ndlt") (fc/ki32 154)) (fc/ki32 9))))
           (ir/SFor "k" 2
             (list
               (ir/SLet "nmk" i32 (ir/XLoad i32 "vad_nm" gk))
               (ir/SLet "nsk" i32 (ir/XLoad i32 "vad_ns" gk))
-              (ir/SLet "ngk" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "k")) (ki32 0)) (ir/XVar "ng0") (ir/XVar "ng1")))
+              (ir/SLet "ngk" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "k")) (fc/ki32 0)) (ir/XVar "ng0") (ir/XVar "ng1")))
               (ir/SLet "dlt" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32
                                                         (ir/XIBin (ir/IMulW) i32 (ir/XVar "ngk") (ir/XLoad i32 "vad_dn" gk))
-                                                        (ki32 11))))
+                                                        (fc/ki32 11))))
               (ir/SLet "nmk2" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "nmk")
                                                          (vr/s16-wrap (ir/XIBin (ir/IShrS) i32
-                                                                                (ir/XIBin (ir/IMulW) i32 (ir/XVar "dlt") (ki32 655))
-                                                                                (ki32 22))))))
+                                                                                (ir/XIBin (ir/IMulW) i32 (ir/XVar "dlt") (fc/ki32 655))
+                                                                                (fc/ki32 22))))))
               (ir/SLet "nmk3" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "nmk2") (ir/XVar "ndlt_s"))))
-              (ir/SLet "nlo" i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XIdx (ir/IVar "k")) (ki32 5)) (ki32 7))))
+              (ir/SLet "nlo" i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XIdx (ir/IVar "k")) (fc/ki32 5)) (fc/ki32 7))))
               (ir/SLet "nhi" i32 (vr/s16-wrap (ir/XIBin (ir/IShl) i32
-                                                        (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IAddW) i32 (ki32 72) (ir/XIdx (ir/IVar "k")))
+                                                        (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IAddW) i32 (fc/ki32 72) (ir/XIdx (ir/IVar "k")))
                                                                   (ir/XIdx (ir/IVar "ch")))
-                                                        (ki32 7))))
+                                                        (fc/ki32 7))))
               (ir/SSet "nmk3" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nmk3") (ir/XVar "nlo")) (ir/XVar "nlo") (ir/XVar "nmk3")))
               (ir/SSet "nmk3" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nhi") (ir/XVar "nmk3")) (ir/XVar "nhi") (ir/XVar "nmk3")))
               (ir/SStore i32 "vad_nm" gk (ir/XVar "nmk3"))
-              (ir/SLet "nx" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "fv") (ir/XIBin (ir/IShrS) i32 (ir/XVar "nmk") (ki32 3)))))
+              (ir/SLet "nx" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "fv") (ir/XIBin (ir/IShrS) i32 (ir/XVar "nmk") (fc/ki32 3)))))
               (ir/SLet "nv0" i32 (ir/XIBin (ir/ISubW) i32
-                                           (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XLoad i32 "vad_dn" gk) (ir/XVar "nx")) (ki32 3))
-                                           (ki32 4096)))
-              (ir/SLet "np2" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ngk") (ki32 2)) (ki32 2))))
-              (ir/SLet "nv1" i32 (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "np2") (ir/XVar "nv0")) (ki32 14)))
-              (ir/SLet "npos" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "nv1")))
+                                           (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XLoad i32 "vad_dn" gk) (ir/XVar "nx")) (fc/ki32 3))
+                                           (fc/ki32 4096)))
+              (ir/SLet "np2" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ngk") (fc/ki32 2)) (fc/ki32 2))))
+              (ir/SLet "nv1" i32 (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "np2") (ir/XVar "nv0")) (fc/ki32 14)))
+              (ir/SLet "npos" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "nv1")))
               (ir/SLet "nabs" i32 (ir/XSelect i32 (ir/XVar "npos") (ir/XVar "nv1")
-                                              (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "nv1"))))
+                                              (ir/XIBin (ir/ISubW) i32 (fc/ki32 0) (ir/XVar "nv1"))))
               (ir/SLet "nq0" i32 (vr/s16-wrap (ir/XIBin (ir/IMulhiU) i32 (ir/XVar "nabs") (ir/XLoad i32 "vad_nrec" gk))))
               (ir/SLet "nq" i32 (ir/XSelect i32 (ir/XVar "npos") (ir/XVar "nq0")
-                                            (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "nq0")))))
+                                            (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (fc/ki32 0) (ir/XVar "nq0")))))
               (ir/SLet "nnsk" i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "nsk")
-                                                         (ir/XIBin (ir/IShrS) i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "nq") (ki32 32))) (ki32 6)))))
-              (ir/SLet "nnsk2" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nnsk") (ki32 384)) (ki32 384) (ir/XVar "nnsk")))
+                                                         (ir/XIBin (ir/IShrS) i32 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "nq") (fc/ki32 32))) (fc/ki32 6)))))
+              (ir/SLet "nnsk2" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nnsk") (fc/ki32 384)) (fc/ki32 384) (ir/XVar "nnsk")))
               (emit-std-cache-store "vad_ns" "vad_nis" "vad_nis2" "vad_nrec" nil gk "nsk" "nnsk2")))))))
 
   ;; Emit Part 2 of `GmmProbability`: FindMinimum + mean/std updates + model separation + drift clamping.
@@ -638,27 +627,27 @@
            (g0 (ir/IVar "ch"))
            (g1 (ir/IAdd (ir/IVar "ch") (ir/IConst 6))))
       (list
-        (ir/SLet "maxspe" i32 (ki32 12800))
+        (ir/SLet "maxspe" i32 (fc/ki32 12800))
         (ir/SFor "ch" 6
           (append
             (list (ir/SLet "fv" i32 (ir/XLoad i32 "vad_feat" g0)))
             (append (emit-find-minimum)
               (list
                 (ir/SLet "ngm0" i32 (wavg-expr "vad_nm" "vad_c_nw"))
-                (ir/SLet "ngm_q8" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "ngm0") (ki32 6))))
+                (ir/SLet "ngm_q8" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "ngm0") (fc/ki32 6))))
                 (emit-gmm-update-k)
                 ;; Separate models if global means are closer than `kMinimumDifference[ch]`
                 (ir/SLet "ngm" i32 (wavg-expr "vad_nm" "vad_c_nw"))
                 (ir/SLet "sgm" i32 (wavg-expr "vad_sm" "vad_c_sw"))
                 (ir/SLet "diff" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32
-                                                           (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "sgm") (ki32 9)))
-                                                           (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "ngm") (ki32 9))))))
+                                                           (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "sgm") (fc/ki32 9)))
+                                                           (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "ngm") (fc/ki32 9))))))
                 (ir/SLet "mdiff" i32 (ir/XLoad i32 "vad_c_mdiff" g0))
                 (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "diff") (ir/XVar "mdiff"))
                   (list
                     (ir/SLet "dd" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "mdiff") (ir/XVar "diff"))))
-                    (ir/SLet "ds1" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ki32 13) (ir/XVar "dd")) (ki32 2))))
-                    (ir/SLet "dn1" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (ki32 3) (ir/XVar "dd")) (ki32 2))))
+                    (ir/SLet "ds1" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 13) (ir/XVar "dd")) (fc/ki32 2))))
+                    (ir/SLet "dn1" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 3) (ir/XVar "dd")) (fc/ki32 2))))
                     (ir/SStore i32 "vad_sm" g0 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XLoad i32 "vad_sm" g0) (ir/XVar "ds1"))))
                     (ir/SStore i32 "vad_sm" g1 (vr/s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XLoad i32 "vad_sm" g1) (ir/XVar "ds1"))))
                     (ir/SSet "sgm" (wavg-expr "vad_sm" "vad_c_sw"))
@@ -668,7 +657,7 @@
                   nil)
                 ;; Drift clamping
                 (ir/SSet "maxspe" (ir/XLoad i32 "vad_c_maxs" g0))
-                (ir/SLet "sgt" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "sgm") (ki32 7))))
+                (ir/SLet "sgt" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "sgm") (fc/ki32 7))))
                 (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "maxspe") (ir/XVar "sgt"))
                   (list
                     (ir/SLet "ov" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "sgt") (ir/XVar "maxspe"))))
@@ -676,15 +665,15 @@
                     (ir/SStore i32 "vad_sm" g1 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XLoad i32 "vad_sm" g1) (ir/XVar "ov")))))
                   nil)
                 (ir/SLet "maxn" i32 (ir/XLoad i32 "vad_c_maxn" g0))
-                (ir/SLet "ngt" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "ngm") (ki32 7))))
+                (ir/SLet "ngt" i32 (vr/s16-wrap (ir/XIBin (ir/IShrS) i32 (ir/XVar "ngm") (fc/ki32 7))))
                 (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "maxn") (ir/XVar "ngt"))
                   (list
                     (ir/SLet "ov" i32 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XVar "ngt") (ir/XVar "maxn"))))
                     (ir/SStore i32 "vad_nm" g0 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XLoad i32 "vad_nm" g0) (ir/XVar "ov"))))
                     (ir/SStore i32 "vad_nm" g1 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XLoad i32 "vad_nm" g1) (ir/XVar "ov")))))
                   nil)))))
-        (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "fcnt") (ki32 1000))
-          (list (ir/SSet "fcnt" (ir/XIBin (ir/IAddW) i32 (ir/XVar "fcnt") (ki32 1))))
+        (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "fcnt") (fc/ki32 1000))
+          (list (ir/SSet "fcnt" (ir/XIBin (ir/IAddW) i32 (ir/XVar "fcnt") (fc/ki32 1))))
           nil))))
 
   ;; Emit full 8 kHz 10 ms WebRTC VAD core (`nb-rn[0..79]` -> updates `vad_meta[3]` = 0/1 decision) using `mode-expr` in `0..3`.
@@ -701,28 +690,28 @@
           (ir/SLet "fcnt" i32 (ir/XLoad i32 "vad_meta" (ir/IConst 0)))
           (ir/SLet "oh" i32 (ir/XLoad i32 "vad_meta" (ir/IConst 1)))
           (ir/SLet "nsph" i32 (ir/XLoad i32 "vad_meta" (ir/IConst 2)))
-          (ir/SLet "vflag" i32 (ki32 0))
-          (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 10) (ir/XVar "tot_en"))
+          (ir/SLet "vflag" i32 (fc/ki32 0))
+          (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 10) (ir/XVar "tot_en"))
             (append (emit-gmm-lrt) (emit-gmm-model-update))
             nil)
           ;; Transition hysteresis
-          (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "vflag") (ki32 0))
+          (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "vflag") (fc/ki32 0))
             (list
-              (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "oh"))
-                (list (ir/SSet "vflag" (ir/XIBin (ir/IAddW) i32 (ki32 2) (ir/XVar "oh")))
-                      (ir/SSet "oh" (ir/XIBin (ir/ISubW) i32 (ir/XVar "oh") (ki32 1))))
+              (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "oh"))
+                (list (ir/SSet "vflag" (ir/XIBin (ir/IAddW) i32 (fc/ki32 2) (ir/XVar "oh")))
+                      (ir/SSet "oh" (ir/XIBin (ir/ISubW) i32 (ir/XVar "oh") (fc/ki32 1))))
                 nil)
-              (ir/SSet "nsph" (ki32 0)))
+              (ir/SSet "nsph" (fc/ki32 0)))
             (list
-              (ir/SSet "nsph" (ir/XIBin (ir/IAddW) i32 (ir/XVar "nsph") (ki32 1)))
-              (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 6) (ir/XVar "nsph"))
-                (list (ir/SSet "nsph" (ki32 6)) (ir/SSet "oh" (ir/XVar "oh2")))
+              (ir/SSet "nsph" (ir/XIBin (ir/IAddW) i32 (ir/XVar "nsph") (fc/ki32 1)))
+              (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 6) (ir/XVar "nsph"))
+                (list (ir/SSet "nsph" (fc/ki32 6)) (ir/SSet "oh" (ir/XVar "oh2")))
                 (list (ir/SSet "oh" (ir/XVar "oh1"))))))
           (ir/SStore i32 "vad_meta" (ir/IConst 0) (ir/XVar "fcnt"))
           (ir/SStore i32 "vad_meta" (ir/IConst 1) (ir/XVar "oh"))
           (ir/SStore i32 "vad_meta" (ir/IConst 2) (ir/XVar "nsph"))
           (ir/SStore i32 "vad_meta" (ir/IConst 3)
-                     (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "vflag")) (ki32 1) (ki32 0)))))))
+                     (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "vflag")) (fc/ki32 1) (fc/ki32 0)))))))
 
   ;; Build certified W7 WebRTC VAD Program for sample rate `sr` in `{8000, 16000, 32000, 48000}`
   ;; (10 ms `SKBlock (sr/100)`, param 0 = aggressiveness mode `0..3` defaulting to `mode-def`, 1 in -> 1 out 0.0/1.0).
@@ -737,9 +726,9 @@
            (mode-e (ir/XCvt (ir/CvtFI32) f32 i32
                             (ir/XFBin (ir/FPmin) f32
                                       (ir/XFBin (ir/FPmax) f32
-                                                (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 0)) (kf32 0.0))
-                                                (kf32 0.0))
-                                      (kf32 3.0))))
+                                                (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 0)) (fc/kf32 0.0))
+                                                (fc/kf32 0.0))
+                                      (fc/kf32 3.0))))
            (extra-regs
              (case sr
                (8000 (list (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vad")))
@@ -769,8 +758,8 @@
            (st-fr (ir/make-step "vad" (ir/SKFrame) 0 1
                                 (list (ir/SLet "vout" f32
                                                (ir/XSelect f32
-                                                 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XLoad i32 "vad_meta" (ir/IConst 3)))
-                                                 (kf32 1.0) (kf32 0.0)))
+                                                 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XLoad i32 "vad_meta" (ir/IConst 3)))
+                                                 (fc/kf32 1.0) (fc/kf32 0.0)))
                                       (ir/SOut 0 (ir/XVar "vout")))))
            (ps (list (sc/make-paramspec 0 "mode" "g_params" 0 0.0 3.0 (f64 mode-def) t 0.0)))
            (kern (ir/make-kernel kname blk 1 1 (list sr) 6 8 4 fused 16777216 regs (list st-blk st-fr))))

@@ -14,34 +14,12 @@
 
   (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_dyn :as ndyn)
   (import audio_rt.nodes_spatial :as nsp)
-
-  ;; Exact f32 constant expression from an f64 literal.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Fused multiply-add (`a * b + c`) when `fused`, else `(a * b) + c`.
-  (def- fmac ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma (ir/TF32) a b c) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
-
-  ;; Guarded + denormal-flushed scalar f32 expression.
-  (def- safe-f ((u ir/Expr)) -> ir/Expr
-    (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
-
-  ;; Replace NaN with `fb` while preserving finite/infinite values for clamping.
-  (def- denan ((x ir/Expr) (fb ir/Expr)) -> ir/Expr
-    (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FEq) (ir/TF32) x x) x fb))
-
-  ;; Clamp scalar f32 `x` (with NaN fallback `fb`) to `[lo, hi]`.
-  (def- clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
-    (let ((f32 (ir/TF32)))
-      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan x (kf32 fb)) (kf32 lo)) (kf32 hi))))
-
-  ;; Load parameter `pid` from `"g_params"`.
-  (def- ld-param ((pid i64)) -> ir/Expr (ir/XLoad (ir/TF32) "g_params" (ir/IConst pid)))
 
   ;; Validate supported studio sample rate `sr in {44100, 48000, 96000}` and return suffix `"44k"`/`"48k"`/`"96k"`.
   (def- rate-tag ((sr i64)) -> str
@@ -60,25 +38,25 @@
            (vt1 (cat pfx "_t1")) (vy (cat pfx "_y")) (vx (cat pfx "_x"))
            (cap-m1 (f64 (fx- cap 1))))
       (list
-        (ir/SLet vx f32 (safe-f (ir/XIn in-port)))
+        (ir/SLet vx f32 (fc/safe-f (ir/XIn in-port)))
         (ir/SLet vd f32
-                 (clamp-f (ir/XFBin (ir/FMul) f32
-                                    (fmac fused (ir/XVar "depth_ms") (ir/XVar lfo-var) (ir/XVar "delay_ms"))
+                 (fc/clamp-f (ir/XFBin (ir/FMul) f32
+                                    (fc/fmac-f32 fused (ir/XVar "depth_ms") (ir/XVar lfo-var) (ir/XVar "delay_ms"))
                                     (ir/XVar "ms2s"))
                           1.0 cap-m1 1.0))
         (ir/SLet vdi i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar vd)))
         (ir/SLet vdi1 i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar vdi) (ir/XInt i32 1)))
         (ir/SLet vfr f32 (ir/XFBin (ir/FSub) f32 (ir/XVar vd) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar vdi))))
-        (ir/SLet vomf f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar vfr)))
+        (ir/SLet vomf f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar vfr)))
         (ir/SLet vt0 f32 (ir/XDelayRead dl-rn (ir/XVar vdi)))
         (ir/SLet vt1 f32 (ir/XDelayRead dl-rn (ir/XVar vdi1)))
         (ir/SLet vy f32
-                 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar vfr) (kf32 0.0))
+                 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar vfr) (fc/kf32 0.0))
                              (ir/XVar vt0)
-                             (fmac fused (ir/XVar vfr) (ir/XVar vt1)
+                             (fc/fmac-f32 fused (ir/XVar vfr) (ir/XVar vt1)
                                    (ir/XFBin (ir/FMul) f32 (ir/XVar vomf) (ir/XVar vt0)))))
-        (ir/SDelayWrite dl-rn (safe-f (fmac fused (ir/XVar "fb") (ir/XVar vy) (ir/XVar vx))))
-        (ir/SOut out-port (safe-f (fmac fused (ir/XVar "mix") (ir/XVar vy)
+        (ir/SDelayWrite dl-rn (fc/safe-f (fc/fmac-f32 fused (ir/XVar "fb") (ir/XVar vy) (ir/XVar vx))))
+        (ir/SOut out-port (fc/safe-f (fc/fmac-f32 fused (ir/XVar "mix") (ir/XVar vy)
                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar vx))))))))
 
   ;; Shared builder for stereo quadrature-LFO modulated fractional-delay effects (`NChorus` and `NFlanger`).
@@ -103,22 +81,22 @@
            (ms-scale (f64/ (f64 sr) 1000.0))
            (head
              (list
-               (ir/SLet "rate" f32 (clamp-f (ld-param 0) 0.05 10.0 def-rate))
-               (ir/SLet "depth_ms" f32 (clamp-f (ld-param 1) 0.0 max-depth def-depth))
-               (ir/SLet "delay_ms" f32 (clamp-f (ld-param 2) min-delay max-delay def-delay))
-               (ir/SLet "fb" f32 (clamp-f (ld-param 3) -0.9 0.9 def-fb))
-               (ir/SLet "mix" f32 (clamp-f (ld-param 4) 0.0 1.0 def-mix))
-               (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "mix")))
-               (ir/SLet "ms2s" f32 (kf32 ms-scale))
+               (ir/SLet "rate" f32 (fc/clamp-f (fc/ld-param 0) 0.05 10.0 def-rate))
+               (ir/SLet "depth_ms" f32 (fc/clamp-f (fc/ld-param 1) 0.0 max-depth def-depth))
+               (ir/SLet "delay_ms" f32 (fc/clamp-f (fc/ld-param 2) min-delay max-delay def-delay))
+               (ir/SLet "fb" f32 (fc/clamp-f (fc/ld-param 3) -0.9 0.9 def-fb))
+               (ir/SLet "mix" f32 (fc/clamp-f (fc/ld-param 4) 0.0 1.0 def-mix))
+               (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar "mix")))
+               (ir/SLet "ms2s" f32 (fc/kf32 ms-scale))
                (ir/SLet "ph" f32 (ir/XLoad f32 "lfo_st" (ir/IConst 0)))))
            (lfo-sc (nsp/eval-sincos-approx fused "lfo" (ir/XVar "ph") "lfo_c" "lfo_s"))
            (ph-upd
              (append
                (nsp/wrap-pi-stmts "phu"
                                   (ir/XFBin (ir/FAdd) f32 (ir/XVar "ph")
-                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "rate") (kf32 dph-scale)))
+                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "rate") (fc/kf32 dph-scale)))
                                   "ph_next")
-               (list (ir/SStore f32 "lfo_st" (ir/IConst 0) (safe-f (ir/XVar "ph_next"))))))
+               (list (ir/SStore f32 "lfo_st" (ir/IConst 0) (fc/safe-f (ir/XVar "ph_next"))))))
            (body (append head
                    (append lfo-sc
                      (append ph-upd
@@ -190,19 +168,19 @@
       (list
         (ir/SLet vz1 f32 (ir/XLoad f32 "xover_st" (ir/IConst sb)))
         (ir/SLet vz2 f32 (ir/XLoad f32 "xover_st" (ir/IConst (fx+ sb 1))))
-        (ir/SLet out-var f32 (fmac fused b0 (ir/XVar in-var) (ir/XVar vz1)))
+        (ir/SLet out-var f32 (fc/fmac-f32 fused b0 (ir/XVar in-var) (ir/XVar vz1)))
         (ir/SStore f32 "xover_st" (ir/IConst sb)
-                   (safe-f (ir/XFBin (ir/FSub) f32 (fmac fused b1 (ir/XVar in-var) (ir/XVar vz2))
+                   (fc/safe-f (ir/XFBin (ir/FSub) f32 (fc/fmac-f32 fused b1 (ir/XVar in-var) (ir/XVar vz2))
                                      (ir/XFBin (ir/FMul) f32 a1 (ir/XVar out-var)))))
         (ir/SStore f32 "xover_st" (ir/IConst (fx+ sb 1))
-                   (safe-f (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FMul) f32 b2 (ir/XVar in-var))
+                   (fc/safe-f (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FMul) f32 b2 (ir/XVar in-var))
                                      (ir/XFBin (ir/FMul) f32 a2 (ir/XVar out-var))))))))
 
   ;; Emit exact Split 1 (250 Hz LR4) -> Split 2 (2500 Hz LR4 on H1) + AP2(2500 Hz) on L1 for one channel `c`.
   (def- emit-xover-chan ((fused bool) (c i64)) -> (list ir/Stmt)
     (let ((s (str c)) (base (fx* c 9)))
       (append
-        (list (ir/SLet (cat "x" s) (ir/TF32) (safe-f (ir/XIn c))))
+        (list (ir/SLet (cat "x" s) (ir/TF32) (fc/safe-f (ir/XIn c))))
         (append (emit-tdf2-bq fused 0 (fx+ base 0) (cat "x" s) (cat "l1a" s) (cat "l1a" s))
           (append (emit-tdf2-bq fused 0 (fx+ base 1) (cat "l1a" s) (cat "l1" s) (cat "l1" s))
             (append (emit-tdf2-bq fused 4 (fx+ base 2) (cat "l1" s) (cat "lo" s) (cat "ap" s))
@@ -266,10 +244,10 @@
                               (ndyn/lower-comp fused "chi_st" (list "chi_dl0" "chi_dl1") 2 16 10 11 12 13 14)))
            (st4 (ir/make-step "sum3" (ir/SKFrame) 6 2
                               (list
-                                (ir/SOut 0 (safe-f (ir/XFBin (ir/FAdd) f32
+                                (ir/SOut 0 (fc/safe-f (ir/XFBin (ir/FAdd) f32
                                                              (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XIn 2))
                                                              (ir/XIn 4))))
-                                (ir/SOut 1 (safe-f (ir/XFBin (ir/FAdd) f32
+                                (ir/SOut 1 (fc/safe-f (ir/XFBin (ir/FAdd) f32
                                                              (ir/XFBin (ir/FAdd) f32 (ir/XIn 1) (ir/XIn 3))
                                                              (ir/XIn 5)))))))
            (st5 (ir/make-step "lim" (ir/SKFrame) 2 2

@@ -84,13 +84,20 @@
         ((sh/file-p (sh/path-join root (cat "tests/audio_rt/" (car names)))) (missing root (cdr names) acc))
         (t (missing root (cdr names) (cons (car names) acc)))))
 
+;; Effectful suites invoked via `build/alien-run` (`xa-cli-main` exit code) instead of `--run main`.
+(def- cli-suites () -> (list str)
+  (list "native_leaf_s_test.aln"))
+
 ;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
 (def- make-job ((root str) (tmp str) (path-env str) (home str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)
   (let* ((dir (sh/path-join tmp (str idx)))
          (eff (not (null (member name (effect-suites)))))
-         (base-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file"
-                         (sh/path-join root (cat "tests/audio_rt/" name)) "--run" "main" "-O2"))
-         (cmd (if eff base-cmd (append base-cmd (list "--caps" "none" "--strict-types"))))
+         (cli (not (null (member name (cli-suites)))))
+         (fpath (sh/path-join root (cat "tests/audio_rt/" name)))
+         (base-cmd (if cli
+                     (list (sh/path-join root "build/alien-run") "--no-cache" "--lib-dir" (sh/path-join root "lib") fpath)
+                     (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file" fpath "--run" "main" "-O2")))
+         (cmd (if (or eff cli) base-cmd (append base-cmd (list "--caps" "none" "--strict-types"))))
          (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
                     (cons "ALIEN_AUDIO_RT_ROOT" root))))
     (if (not (sh/mkdir-p dir)) nil (vec name cmd env dir 300))))
@@ -111,14 +118,15 @@
       (last-nonempty-line (cdr lines) (if (equal tline "") last tline)))))
 
 ;; Why a suite failed (exit status, [FAIL] lines, or a `main` result other than 0), or "" when it passed.
-(def- check-output ((rc i64) (out str) (err str)) -> str
+(def- check-output ((name str) (rc i64) (out str) (err str)) -> str
   (let* ((fail-lines (tk/fail-lines (cat out "\n" err)))
+         (cli (not (null (member name (cli-suites)))))
          (last (last-nonempty-line (s/split-lines out) "")))
     (cond
       ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
       ((not (fx= rc 0)) (cat "exit " (str rc)))
       ((not (null fail-lines)) (cat "reported failure: " (car fail-lines)))
-      ((not (equal last "0")) (cat "main returned " (if (equal last "") "nothing" last)))
+      ((and (not cli) (not (equal last "0"))) (cat "main returned " (if (equal last "") "nothing" last)))
       (t ""))))
 
 ;; Print every child skip line (each starts with its [SKIP] tag) with the suite it came from.
@@ -133,7 +141,7 @@
     (vec pass fail skips)
     (let* ((r (car results))
            (text (cat (at r 2) "\n" (at r 3)))
-           (why (if (tk/has-skip-suite text) "skipped the whole suite" (check-output (at r 1) (at r 2) (at r 3))))
+           (why (if (tk/has-skip-suite text) "skipped the whole suite" (check-output (at r 0) (at r 1) (at r 2) (at r 3))))
            (skip-lines (tk/skip-scan text)))
       (if (equal why "")
         (progn

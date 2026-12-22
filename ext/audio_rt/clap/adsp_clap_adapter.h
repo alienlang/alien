@@ -225,7 +225,8 @@ typedef struct clap_plugin_note_ports {
   bool (*get)(const clap_plugin_t *plugin, uint32_t index, bool is_input, clap_note_port_info_t *info);
 } clap_plugin_note_ports_t;
 
-#define CLAP_PARAM_IS_AUTOMATABLE (1u << 0)
+#define CLAP_PARAM_IS_STEPPED     (1u << 0)
+#define CLAP_PARAM_IS_AUTOMATABLE (1u << 5)
 
 typedef struct clap_param_info {
   clap_id id;
