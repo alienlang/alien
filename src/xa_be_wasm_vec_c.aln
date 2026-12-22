@@ -546,3 +546,143 @@
     (xa-be-wasm-asm nil (xa-be-wasm-acc-append init-fr) (i32 (+ (xa-be-wasm-scratch mc) 60)) (mem 40 2 0)
       (if bt) (xa-be-wasm-acc-append dflt) (else) (xa-be-wasm-acc-append body0) (end))
     (xa-be-wasm-asm nil (xa-be-wasm-acc-append init-fr) (xa-be-wasm-acc-append body0))))
+
+;; Return `(list kind u32-p argc alloc-p)` for the 8 pointer-based `rt_ffi_atomic_*` intrinsics, else nil.
+(def- xa-be-wasm-ffi-atomic-spec (nm)
+  (xa-be-wasm-str-case nm
+    ("rt_ffi_atomic_load_acq_u32" (list 'load t 2 nil))
+    ("rt_ffi_atomic_store_rel_u32" (list 'store t 3 nil))
+    ("rt_ffi_atomic_cas_u32" (list 'cas t 4 nil))
+    ("rt_ffi_atomic_xadd_u32" (list 'xadd t 3 nil))
+    ("rt_ffi_atomic_load_acq_i64" (list 'load nil 2 t))
+    ("rt_ffi_atomic_store_rel_i64" (list 'store nil 3 nil))
+    ("rt_ffi_atomic_cas_i64" (list 'cas nil 4 t))
+    ("rt_ffi_atomic_xadd_i64" (list 'xadd nil 3 t))
+    (else nil)))
+
+;; Emit inline 61-bit fixnum boxing of i64 local `rloc`, falling back to `call bidx` (`rt_ffi_i64_to_val`) on overflow.
+(def- xa-be-wasm-ffi-atomic-box-i64 (rloc bidx sp-a rl-a acc)
+  (xa-be-wasm-asm acc
+    (lget rloc) (i64 1152921504606846976) (op 124) (i64 61) (op 136) (op 80)
+    (if 126)
+      (lget rloc) (i64 3) (op 134)
+    (else)
+      (xa-be-wasm-acc-append sp-a)
+      (lget rloc) (call bidx)
+      (xa-be-wasm-acc-append rl-a)
+    (end)
+    (br 1)))
+
+;; Return exact untagged signed fixnum value when `op` is a constant tagged fixnum (`imm-i` or `kconst`), else nil.
+(def- xa-be-wasm-ffi-fix-imm (op fx)
+  (let ((k0 (cond ((eq (xa-air-v-op-tag op) 'imm-i) (xa-air-v-op-arg1 op))
+                  ((eq (xa-air-v-op-tag op) 'var) (xa-be-wasm-kconst-of (xa-air-v-op-arg1 op) fx))
+                  (t nil))))
+    (if (and (numberp k0) (not (f64p k0)))
+      (let ((k (xa-obj-wasm-norm-i64 k0))) (if (= (mod k 8) 0) (/ k 8) nil))
+      nil)))
+
+;; Emit value guards, single-threaded RMW/load/store at validated i32 address `$ti`, and fast result boxing.
+(def- xa-be-wasm-ffi-atomic-body (kind u32-p args bidx sp-a rl-a fx mc acc)
+  (let ((ta (get fx "ta")) (tb (get fx "tb")) (tc (get fx "tc")) (ti (get fx "ti")))
+    (cond
+      ((eq kind 'load)
+       (cons
+         (if u32-p
+           (xa-be-wasm-asm acc (lget ti) (mem 53 2 0) (i64 3) (op 134) (br 1))
+           (xa-be-wasm-ffi-atomic-box-i64 tc bidx sp-a rl-a
+             (xa-be-wasm-asm acc (lget ti) (mem 41 3 0) (lset tc))))
+         mc))
+      ((eq kind 'store)
+       (let ((vk (xa-be-wasm-ffi-fix-imm (nth 3 args) fx)))
+         (if (and (not (null vk)) (or (not u32-p) (and (>= vk 0) (<= vk 4294967295))))
+           (cons (xa-be-wasm-asm acc (lget ti) (i64 vk) (mem (if u32-p 62 55) (if u32-p 2 3) 0) (i64 7) (br 1)) mc)
+           (let* ((rv (xa-be-wasm-op (nth 3 args) 126 nil fx mc acc))
+                  (a1 (if u32-p
+                        (xa-be-wasm-asm (car rv)
+                          (ltee tb) (i64 7) (op 131) (op 167)
+                          (lget tb) (i64 34359738360) (op 86) (op 114) (xa-obj-wasm-br-if 0)
+                          (lget ti) (lget tb) (i64 3) (op 136) (mem 62 2 0) (i64 7) (br 1))
+                        (xa-be-wasm-asm (car rv)
+                          (ltee tb) (i64 7) (op 131) (op 167) (xa-obj-wasm-br-if 0)
+                          (lget ti) (lget tb) (i64 3) (op 135) (mem 55 3 0) (i64 7) (br 1)))))
+             (cons a1 (cdr rv))))))
+      ((eq kind 'xadd)
+       (let* ((dk (xa-be-wasm-ffi-fix-imm (nth 3 args) fx))
+              (rd (if (not (null dk)) (cons acc mc) (xa-be-wasm-op (nth 3 args) 126 nil fx mc acc)))
+              (a0 (if (not (null dk)) (car rd)
+                    (xa-be-wasm-asm (car rd) (ltee tb) (i64 7) (op 131) (op 167) (xa-obj-wasm-br-if 0))))
+              (dadd (if (not (null dk)) (xa-be-wasm-asm nil (i64 dk) (op 124))
+                      (xa-be-wasm-asm nil (lget tb) (i64 3) (op 135) (op 124))))
+              (a1 (if u32-p
+                    (xa-be-wasm-asm a0
+                      (lget ti) (lget ti) (mem 53 2 0) (ltee tc)
+                      (xa-be-wasm-acc-append dadd) (mem 62 2 0)
+                      (lget tc) (i64 3) (op 134) (br 1))
+                    (xa-be-wasm-ffi-atomic-box-i64 tc bidx sp-a rl-a
+                      (xa-be-wasm-asm a0
+                        (lget ti) (lget ti) (mem 41 3 0) (ltee tc)
+                        (xa-be-wasm-acc-append dadd) (mem 55 3 0))))))
+         (cons a1 (cdr rd))))
+      (t
+       (let* ((re (xa-be-wasm-op (nth 3 args) 126 nil fx mc acc))
+              (rd (xa-be-wasm-op (nth 4 args) 126 nil fx (cdr re) (xa-obj-wasm-local-tee tb (car re))))
+              (a0 (xa-be-wasm-asm (car rd) (ltee tc) (op 132) (i64 7) (op 131) (op 167)))
+              (a1 (if u32-p
+                    (xa-be-wasm-asm a0
+                      (lget tb) (i64 34359738360) (op 86) (op 114)
+                      (lget tc) (i64 34359738360) (op 86) (op 114) (xa-obj-wasm-br-if 0)
+                      (lget ti) (mem 53 2 0) (ltee ta)
+                      (lget tb) (i64 3) (op 136) (op 81)
+                      (if 64) (lget ti) (lget tc) (i64 3) (op 136) (mem 62 2 0) (end)
+                      (lget ta) (i64 3) (op 134) (br 1))
+                    (xa-be-wasm-ffi-atomic-box-i64 ta bidx sp-a rl-a
+                      (xa-be-wasm-asm a0 (xa-obj-wasm-br-if 0)
+                        (lget ti) (mem 41 3 0) (ltee ta)
+                        (lget tb) (i64 3) (op 135) (op 81)
+                        (if 64) (lget ti) (lget tc) (i64 3) (op 135) (mem 55 3 0) (end))))))
+         (cons a1 (cdr rd)))))))
+
+;; Emit checked inline Wasm32 fast path for all 8 pointer-based `rt_ffi_atomic_*` intrinsics across -O1/-O2/-Os.
+;; Validates fixnum tags, `1 <= base <= top`, `4096 <= addr && addr + sz <= top`, alignment, and value ranges before
+;; touching memory; any failure falls back to cold `call.rt rt_ffi_atomic_*` for exact parity with the runtime.
+(def xa-be-wasm-emit-ffi-atomic-inline (nm args ds bi ii fx mc acc)
+  (let ((sp (xa-be-wasm-ffi-atomic-spec nm)))
+    (if (or (null sp) (not (fx= (xa-list-len args) (fx+ (nth 2 sp) 1))) (and (pairp ds) (pairp (cdr ds))))
+      nil
+      (let* ((kind (nth 0 sp)) (u32-p (nth 1 sp)) (argc (nth 2 sp)) (alloc-p (nth 3 sp))
+             (info (xa-be-wasm-fn-info nm mc))
+             (binfo (if alloc-p (xa-be-wasm-fn-info "rt_ffi_i64_to_val" mc) nil)))
+        (if (or (null info) (and alloc-p (null binfo)))
+          nil
+          (let* ((fidx (nth 0 info)) (bidx (if alloc-p (nth 0 binfo) 0))
+                 (ta (get fx "ta")) (tb (get fx "tb")) (tc (get fx "tc")) (ti (get fx "ti"))
+                 (sz (if u32-p 4 8)) (amask (if u32-p 3 7))
+                 (ok (xa-be-wasm-ffi-fix-imm (nth 2 args) fx))
+                 (xs (if alloc-p (xa-be-wasm-across bi ii fx) nil))
+                 (sp-a (if (null xs) nil (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx nil)))
+                 (rl-a (if (null xs) nil (xa-be-wasm-reload-at bi ii xs fx nil)))
+                 (a0 (xa-be-wasm-asm acc (xa-obj-wasm-block 126) (xa-obj-wasm-block 64)))
+                 (rp (xa-be-wasm-op (nth 1 args) 126 nil fx mc a0))
+                 (ro (if (not (null ok)) (cons (xa-obj-wasm-local-tee ta (car rp)) (cdr rp))
+                       (xa-be-wasm-op (nth 2 args) 126 nil fx (cdr rp) (xa-obj-wasm-local-tee ta (car rp)))))
+                 (tag-a (if (not (null ok))
+                          (xa-be-wasm-asm (car ro) (i64 7) (op 131) (op 167) (xa-obj-wasm-br-if 0))
+                          (xa-be-wasm-asm (car ro) (ltee tb) (op 132) (i64 7) (op 131) (op 167) (xa-obj-wasm-br-if 0))))
+                 (ea-a (cond
+                         ((and (not (null ok)) (= ok 0)) (xa-be-wasm-asm nil (lget ta)))
+                         ((not (null ok)) (xa-be-wasm-asm nil (lget ta) (i64 ok) (op 124) (ltee ta)))
+                         (t (xa-be-wasm-asm nil (lget ta) (lget tb) (i64 3) (op 135) (op 124) (ltee ta)))))
+                 (a1 (xa-be-wasm-asm tag-a
+                       (lget ta) (i64 3) (op 136) (ltee ta) (i64 1) (op 125)
+                       (gget (xa-be-wasm-g-lim sz)) (ltee tc) (i64 (fx+ 4096 sz)) (op 124) (op 90) (xa-obj-wasm-br-if 0)
+                       (xa-be-wasm-acc-append ea-a)
+                       (i64 4096) (op 125) (lget tc) (op 86)
+                       (lget ta) (op 167) (ltee ti) (i32 amask) (op 113) (op 114) (xa-obj-wasm-br-if 0)))
+                 (rb (xa-be-wasm-ffi-atomic-body kind u32-p args bidx sp-a rl-a fx (cdr ro) a1))
+                 (a2 (xa-be-wasm-asm (car rb) (end) (xa-be-wasm-acc-append sp-a)))
+                 (wants (cond ((fx= argc 2) '(126 126)) ((fx= argc 3) '(126 126 126)) (t '(126 126 126 126))))
+                 (rc (xa-be-wasm-ops (cdr args) wants fx (cdr rb) a2))
+                 (a3 (xa-be-wasm-asm (car rc) (call fidx) (xa-be-wasm-acc-append rl-a) (end)))
+                 (a4 (if (null ds) (xa-obj-wasm-drop a3) (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx a3))))
+            (cons a4 (cdr rc))))))))

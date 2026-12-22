@@ -1112,7 +1112,7 @@
               (xa-set-has tgt " rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_bytes_u64_at rt_b_bytes_i64_at ")
               (xa-set-has tgt " rt_b_car rt_b_cdr rt_b_at rt_b_vec_ref rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_b_char_code_at rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len ")))
            ((fx= c3 102)
-            (xa-set-has tgt " rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u16 rt_ffi_read_u64 rt_ffi_read_ptr rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update "))
+            (xa-set-has tgt " rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u16 rt_ffi_read_u64 rt_ffi_read_ptr rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_atomic_load_acq_u32 rt_ffi_atomic_cas_u32 rt_ffi_atomic_xadd_u32 rt_ffi_atomic_load_acq_i64 rt_ffi_atomic_cas_i64 rt_ffi_atomic_xadd_i64 rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update "))
            ((or (fx= c3 97) (fx= c3 115) (fx= c3 109) (fx= c3 100) (fx= c3 110) (fx= c3 105) (fx= c3 117))
             (xa-set-has tgt " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_sym_raw rt_str_range_to_str "))
            (t nil)))))
