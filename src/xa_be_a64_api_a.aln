@@ -2963,7 +2963,7 @@
                   (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx anc-m il1 dm1 rm1 nk1))
                 (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))
         (xa-be-a64-mt-scan iv (fx+ i 1) n (if (eq (car ins) 'lbl) (fx+ i 1) min-k) allow-e pfx anc-m ins-lbl drop-m repl-m nk)))))
-;; Public O(N) `-O1`/`-Os` AArch64 pass: share unlabeled identical `3..24`-inst suffixes ending in local `b` or epilogue.
+;; Public O(N) `-O2`/`-Os`/`--compiler-host` AArch64 pass: share unlabeled identical `3..24`-inst suffixes ending in local `b` or epilogue.
 ;; Skips `rt_*` runtime routines (preserving Mach-O PAL/ACR symbol chunks and `bl _fcntl` + `sxtw` boundaries).
 (def xa-be-a64-merge-tails (ir fn-lbl)
   (if (or (not (xa-be-a64-dtl-len-ge-p ir 40)) (xa-be-a64-peep-has-catch-top-p ir)
@@ -2975,7 +2975,7 @@
            (r (xa-be-a64-mt-scan iv 0 n 0 allow-e pfx (map) (map) (map) (map) 0)))
       (if (fx= (map-len (nth 2 r)) 0) ir
         (xa-be-a64-dtl-apply iv 0 n (map) (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
-;; Public AArch64 MIR pass: `-O1`/`-Os` O(1)-anchor tail merging + non-fallthrough cold-stub dedup (no redundant pass).
+;; Public AArch64 MIR pass: `-O2`/`-Os`/`--compiler-host` O(1)-anchor tail merging + non-fallthrough cold-stub dedup.
 (def xa-be-a64-dedup-tail-blks-ex (ir fn-lbl ft-p)
   (let ((ir1
           (cond

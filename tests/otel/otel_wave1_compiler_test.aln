@@ -357,7 +357,19 @@
              "         (cf1 (list nil nil nil nil nil nil nil nil nil nil nil \"fp-contract=fast\" t)))\n"
              "    (if (and (equal (nth 11 cf1) \"fp-contract=fast\") (eq (nth 12 cf1) t) (eq (nth 12 cf0) t)) 1 0)))\n"))
          (cf-p11 (comp-call "xa-xao-cflags-put11" "((nil nil nil nil nil nil nil nil nil nil nil nil t) 0 \"fp-contract=fast\" nil)" nil))
-         (cf-k11 (comp-call "xa-cflags-keep11" "((nil nil nil nil nil nil nil nil nil nil) (nil nil nil nil nil nil nil nil nil nil t \"fp-contract=fast\" t))" nil)))
+         (cf-k11 (comp-call "xa-cflags-keep11" "((nil nil nil nil nil nil nil nil nil nil) (nil nil nil nil nil nil nil nil nil nil t \"fp-contract=fast\" t))" nil))
+         (cf-k14 (comp-call "xa-cflags-keep11" "((nil nil nil nil nil nil nil nil nil nil) (nil nil nil nil nil nil nil nil nil nil t \"fp-contract=fast\" t nil t))" nil))
+         (m0-r (comp-call "xa-cmod-new" "()" nil))
+         (m1-r (if (fx= (nth 0 m0-r) 0) (comp-call "xa-cmod-with-compiler-host" (cat "(" (nth 1 m0-r) " t)") nil) m0-r))
+         (mw-r (if (fx= (nth 0 m1-r) 0) (comp-call "xa-air-m4b-worker-cmod" (cat "(" (nth 1 m1-r) " nil)") nil) m1-r))
+         (w-chost (if (fx= (nth 0 mw-r) 0) (comp-call "xa-cmod-compiler-host-p" (cat "(" (nth 1 mw-r) ")") nil) mw-r))
+         (m-o2-r (comp-call "make-xa-cmod" "(nil nil 1 nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t t nil nil)" nil))
+         (m-os-r (comp-call "make-xa-cmod" "(nil nil 1 nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t size nil nil)" nil))
+         (a64-lam-fn "#(\"lam_1\" nil nil #() nil nil #() nil)")
+         (a64-o2-lam (if (fx= (nth 0 m-o2-r) 0) (comp-call "xa-be-a64-post-diet-p" (cat "(" (nth 1 m-o2-r) " " a64-lam-fn " \"xfn_lam_1\")") nil) m-o2-r))
+         (a64-os-lam (if (fx= (nth 0 m-os-r) 0) (comp-call "xa-be-a64-post-diet-p" (cat "(" (nth 1 m-os-r) " " a64-lam-fn " \"xfn_lam_1\")") nil) m-os-r))
+         (a64-o1-urt (if (fx= (nth 0 m0-r) 0) (comp-call "xa-be-a64-post-diet-p" (cat "(" (nth 1 m0-r) " " a64-lam-fn " \"xfn_rt_step\")") nil) m0-r))
+         (a64-o1-rt (if (fx= (nth 0 m0-r) 0) (comp-call "xa-be-a64-post-diet-p" (cat "(" (nth 1 m0-r) " " a64-lam-fn " \"rt_step\")") nil) m0-r)))
     (->> fails
       (check "pure-otel-kv-from-caps-none"
         (and (fx= (nth 0 rc) 0) (fx= (nth 0 rr) 0)
@@ -370,7 +382,25 @@
         (nth 3 cf-p11))
       (check "cflags-keep11-preserves-slot10-11-12"
         (and (fx= (nth 0 cf-k11) 0) (has-sub-p (nth 1 cf-k11) "t \"fp-contract=fast\" t)"))
-        (nth 3 cf-k11)))))
+        (nth 3 cf-k11))
+      (check "cflags-keep11-preserves-slot14-compiler-host"
+        (and (fx= (nth 0 cf-k14) 0) (has-sub-p (nth 1 cf-k14) "t \"fp-contract=fast\" t nil t)"))
+        (nth 3 cf-k14))
+      (check "m4b-worker-cmod-preserves-compiler-host"
+        (and (fx= (nth 0 w-chost) 0) (equal (nth 1 w-chost) "t\n"))
+        (nth 3 w-chost))
+      (check "a64-post-diet-p-o2-lifted-lambda"
+        (and (fx= (nth 0 a64-o2-lam) 0) (equal (nth 1 a64-o2-lam) "t\n"))
+        (nth 3 a64-o2-lam))
+      (check "a64-post-diet-p-os-lifted-lambda"
+        (and (fx= (nth 0 a64-os-lam) 0) (equal (nth 1 a64-os-lam) "t\n"))
+        (nth 3 a64-os-lam))
+      (check "a64-post-diet-p-o1-user-rt-label-false"
+        (and (fx= (nth 0 a64-o1-urt) 0) (equal (nth 1 a64-o1-urt) "nil\n"))
+        (nth 3 a64-o1-urt))
+      (check "a64-post-diet-p-o1-runtime-rt-label-true"
+        (and (fx= (nth 0 a64-o1-rt) 0) (equal (nth 1 a64-o1-rt) "t\n"))
+        (nth 3 a64-o1-rt)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. AIR Verifier Unit Tests (4-Mode CFG, Loop, Catch Checkpoint & Negatives)

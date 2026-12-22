@@ -2940,11 +2940,22 @@
              (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 lbl-kill-m nil nil)))
         (cons (if (null r) ir r) st1)))))
 
-;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`-O1`/`-Os`), nil-run packing, and diet.
+;; Select post-emit `.text`-diet mode: `'(t . sr-p)` for `--compiler-host`/`-Os`/`rt_*`, `'(nil . sr-p)` for `-O2`,
+;; or `'o1` for ordinary `-O0`/`-O1` builds (skipping heavy `.text`-diet passes to preserve fast dev compile times).
+(def xa-be-x64-pack-nil-mode (cmod1 sz-p rt-p air-l-fn mv-ret-p data-map)
+  (let ((dp (or (xa-cmod-compiler-host-p cmod1) sz-p rt-p)))
+    (if (or dp (xa-cmod-o2-p cmod1))
+      (cons dp (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map))
+      'o1)))
+
+;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`--compiler-host`/`-Os`/`rt_*`),
+;; nil-run packing, and diet (`'o1` runs only cheap nil-run packing).
 (def xa-be-x64-pack-nil-runs-ex-impl (ir mode)
-  (let* ((deep-p (if (pairp mode) (car mode) mode))
-         (sr-p (if (pairp mode) (cdr mode) nil))
-         (ir0 (if deep-p (xa-be-x64-drop-dead-csp-scrubs ir) ir))
-         (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
-         (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
-    (xa-be-x64-diet-post (car pk) deep-p sr-p r11s1)))
+  (if (eq mode 'o1)
+    (car (xa-be-x64-pack-nil-runs-st ir nil))
+    (let* ((deep-p (if (pairp mode) (car mode) mode))
+           (sr-p (if (pairp mode) (cdr mode) nil))
+           (ir0 (if deep-p (xa-be-x64-drop-dead-csp-scrubs ir) ir))
+           (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
+           (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
+      (xa-be-x64-diet-post (car pk) deep-p sr-p r11s1))))
