@@ -685,14 +685,15 @@
     ((let ((base (if (equal pfx "runtime.") (pgc/run-base (at (car xs) 0)) (cat pfx (at (car xs) 0)))))
        (or (has bad-m (cat base ".wall_us")) (has bad-m (cat base ".median_us"))))
      (keep-wall-entries (cdr xs) pfx bad-m (cons (car xs) acc))) (t (keep-wall-entries (cdr xs) pfx bad-m acc))))
-;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, pc_lib_os_rss_solo, tools_loc_scope, and examples_loc_scope.
+;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, pc_lib_os_rss_solo, tools_loc_scope, examples_loc_scope, and ext_loc_scope.
 (def- enrich-provenance ((prov0 any) (st any)) -> any (let* ((s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
          (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m))) (prov2 (if (has (get st "samples") "mem.stage2_self.max_rss_kb")
                   (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st "samples")))) prov1))
          (prov3 (if (has (get st "samples") "mem.pc_lib_os.max_rss_kb") (put prov2 "pc_lib_os_rss_solo" t) prov2))
          (prov4 (if (has (get st "samples") "size.tools.loc") (put prov3 "tools_loc_scope" "multi-lang") prov3))
-         (els (if (and (has st "examples-loc-scope") (stringp (get st "examples-loc-scope"))) (get st "examples-loc-scope") "")))
-    (if (and (has (get st "samples") "size.examples_non_aln.loc") (not (equal els ""))) (put prov4 "examples_loc_scope" els) prov4)))
+         (els (if (and (has st "examples-loc-scope") (stringp (get st "examples-loc-scope"))) (get st "examples-loc-scope") ""))
+         (prov5 (if (and (has (get st "samples") "size.examples_non_aln.loc") (not (equal els ""))) (put prov4 "examples_loc_scope" els) prov4)))
+    (if (pgv/has-ext-loc-metric-p (get st "samples")) (put prov5 "ext_loc_scope" "non-aln-93-v1") prov5)))
 ;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, pc_lib_os_rss_solo, tools_loc_scope, workloads_verified, and verified workload pins (omitting pins when --skip-workload-check is active so unchecked inputs are never stamped as verified!).
 (def- attach-wl-prov ((prov0 any) (st any) (b any) (skip-wl bool)) -> any
   (let* ((p1 (enrich-provenance prov0 st)) (p2 (put p1 "workloads_verified" (not skip-wl))))
@@ -740,7 +741,9 @@
   (let* ((m (measure-all cfg0)) (cfg (at m 0)) (st0a (at m 1))
          (b-ex-err (pgv/baseline-examples-scope-err base-m (get st0a "samples")
                      (if (and (has st0a "examples-loc-scope") (stringp (get st0a "examples-loc-scope"))) (get st0a "examples-loc-scope") "")))
-         (st0 (if (fx> (len b-ex-err) 0) (pgm/add-err st0a b-ex-err) st0a))
+         (st0b (if (fx> (len b-ex-err) 0) (pgm/add-err st0a b-ex-err) st0a))
+         (b-ext-err (pgv/baseline-ext-scope-err base-m (get st0b "samples") "non-aln-93-v1"))
+         (st0 (if (fx> (len b-ext-err) 0) (pgm/add-err st0b b-ext-err) st0b))
          (rows0 (evaluate-rows cfg b1 (get st0 "samples") base-m)) (st1 (confirm-walls cfg st0 rows0))
          (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m))) (exp (pgc/expected-metrics cfg)) (st2 (check-coverage st1 exp))
          (st2b (add-errs st2 (pgv/check-baseline-coverage base-m rows nil)))
@@ -783,6 +786,8 @@
        (let ((gr (pgb/classify-git-root root)))
          (fail-early o argv (if (eq (at gr 0) 'err) (at gr 2)
                               (pgv/baseline-examples-scope-err base-m (map "size.examples_non_aln.loc" 0) (at gr 1))))))
+      ((and (mapp base-m) (pgv/has-ext-loc-metric-p base-m) (fx> (len (pgv/baseline-ext-scope-err base-m base-m "non-aln-93-v1")) 0))
+       (fail-early o argv (pgv/baseline-ext-scope-err base-m base-m "non-aln-93-v1")))
       ((pairp wl-errs) (fail-early o argv (car wl-errs))) ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler")))
        (fail-early o argv "build/alien or build/alien-compiler missing; run `make` first"))
       ((and (get o "strict-profile") (or (has b "error") (null (pgv/profile-metrics b (pgm/host-id)))))
@@ -855,7 +860,7 @@
 ;; Loads an `alien-perf-guard-report/v2` JSON report for `--score-tradeoff` (explicit `has-pcs`, `workloads_verified`, & `examples_loc_scope` tracking, fail-closed defaults on missing `mode`, `perf`, `stage2_rss_mode`, `stage2_rss_ratchet_ok`, plus `host_toolchain_sha` and per-row `workload_sha`).
 (def- load-tradeoff-report ((path str)) -> (vec any) (!fs-ro !try)
   (let ((bad (lambda ((msg str)) -> (vec any)
-(vec nil "" (make-map) "" nil nil "" nil 0 0 nil (make-map) (make-map) "" (make-map) msg nil nil ""))))
+(vec nil "" (make-map) "" nil nil "" nil 0 0 nil (make-map) (make-map) "" (make-map) msg nil nil "" ""))))
     (if (not (sh/file-p path))
       (bad (cat "report not found: " path))
       (let ((tr (xa-try (lambda () -> str (read-file path)))))
@@ -892,6 +897,11 @@
                                    ((has prov "examples_loc_scope") (get prov "examples_loc_scope")) (t nil)))
                      (bad-ex (and has-ex (not (and (stringp raw-ex) (or (equal raw-ex "tracked-v1") (equal raw-ex "walk-v1"))))))
                      (ex-scope (if (and has-ex (not bad-ex)) raw-ex ""))
+                     (has-ext (or (has r "ext_loc_scope") (has prov "ext_loc_scope")))
+                     (raw-ext (cond ((has r "ext_loc_scope") (get r "ext_loc_scope"))
+                                    ((has prov "ext_loc_scope") (get prov "ext_loc_scope")) (t nil)))
+                     (bad-ext (and has-ext (not (and (stringp raw-ext) (equal raw-ext "non-aln-93-v1")))))
+                     (ext-scope (if (and has-ext (not bad-ext)) raw-ext ""))
                      (htsha (js/jget-str r "host_toolchain_sha" (js/jget-str prov "host_toolchain_sha" "")))
                      (exp-c (js/jget-int r "expected_count" 0))
                      (meas-c (js/jget-int r "measured_count" 0))
@@ -906,15 +916,16 @@
 (bad (cat "unsupported report schema in " path ": " sc))) (bad-pcs (bad (cat "malformed non-boolean pc_lib_os_rss_solo in " path)))
 (bad-wlv (bad (cat "malformed non-boolean workloads_verified in " path)))
 (bad-ex (bad (cat "malformed or unknown examples_loc_scope in " path)))
+(bad-ext (bad (cat "malformed or unknown ext_loc_scope in " path)))
 ((or (not (pgc/member-str st (list "PASS" "FAIL"))) (fx> (len errs) 0))
 (bad (cat "report must have status PASS/FAIL and empty errors: " path)))
 ((null raw-m) (bad (cat "missing rows/metrics in report: " path))) ((vecp raw-m)
 (let ((ex (extract-report-metrics-vec raw-m 0 (len raw-m) (make-map) (make-map) (make-map)))) (cond
 ((not (at ex 0)) (bad (cat path ": " (at ex 4)))) ((fx= (map-len (at ex 1)) 0) (bad (cat "report has 0 measured rows: " path)))
 (t (vec t host (at ex 1) s2m pcs s2r mode perf-ok exp-c
-(if (fx> meas-c 0) meas-c (map-len (at ex 1))) part-f tvers (at ex 2) htsha (at ex 3) "" has-pcs wlv-ok ex-scope)))))
+(if (fx> meas-c 0) meas-c (map-len (at ex 1))) part-f tvers (at ex 2) htsha (at ex 3) "" has-pcs wlv-ok ex-scope ext-scope)))))
 ((mapp raw-m) (if (fx= (map-len raw-m) 0) (bad (cat "report has 0 measured metrics: " path))
-(vec t host raw-m s2m pcs s2r mode perf-ok exp-c (if (fx> meas-c 0) meas-c (map-len raw-m)) part-f tvers (make-map) htsha (make-map) "" has-pcs wlv-ok ex-scope)))
+(vec t host raw-m s2m pcs s2r mode perf-ok exp-c (if (fx> meas-c 0) meas-c (map-len raw-m)) part-f tvers (make-map) htsha (make-map) "" has-pcs wlv-ok ex-scope ext-scope)))
 (t (bad (cat "invalid rows/metrics in report: " path))))))))))))
 ;; Resolves default canonical commit `subject=` from git HEAD via `pgt/format-subject` (handles 1- and 2-parent merges, rejects octopus merges).
 (def- resolve-head-subject () -> (pair bool str) (!fs-ro !exec !try) (let ((r (sh/exec-cmd (list "git" "show" "-s" "--format=%P|%T" "HEAD") "")))
@@ -1086,6 +1097,9 @@
            ((fx> (len (pgv/baseline-examples-scope-err (put (at br 2) "__examples_loc_scope__" (at br 18)) (at hr 2) (at hr 18))) 0)
             (progn (print (cat "[ERROR] --score-tradeoff: "
                                (pgv/baseline-examples-scope-err (put (at br 2) "__examples_loc_scope__" (at br 18)) (at hr 2) (at hr 18)))) 2))
+           ((fx> (len (pgv/baseline-ext-scope-err (put (at br 2) "__ext_loc_scope__" (at br 19)) (at hr 2) (at hr 19))) 0)
+            (progn (print (cat "[ERROR] --score-tradeoff: "
+                               (pgv/baseline-ext-scope-err (put (at br 2) "__ext_loc_scope__" (at br 19)) (at hr 2) (at hr 19)))) 2))
            ((fx> (len na-err) 0)
             (progn (print (cat "[ERROR] --score-tradeoff: non-advisory precondition failed: " na-err " (pass --advisory for non-accepting preview)")) 2))
            ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at br 2))) 0))

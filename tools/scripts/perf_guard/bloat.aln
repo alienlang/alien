@@ -47,9 +47,8 @@
               (vec t raw "") (vec nil "" (cat "file changed during scan: " p))))))))
   ;; True when str p ends with any suffix in sfxs.
   (def- has-any-sfx-p ((p str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with p (car sfxs)) t) (t (has-any-sfx-p p (cdr sfxs)))))
-  ;; Source-file extension allowlist for ext/* trees (covers native, GPU/CUDA/Metal, mobile, web/ESM/HTML/CSS, and Alien).
-  (def ext-source-p ((path str)) -> bool (has-any-sfx-p path (list ".aln" ".c" ".h" ".cu" ".cuh" ".cpp" ".cc" ".hpp" ".metal" ".m" ".mm" ".swift" ".java" ".kt"
-                         ".js" ".mjs" ".cjs" ".ts" ".mts" ".cts" ".html" ".css" ".S" ".s" ".py" ".sh")))
+  ;; True when an ext/* file is a non-.aln source/script/assembly/shader/html file tracked by size.ext_*.loc and info.ext_ml.{loc,bytes} (1:1 shared 93-extension classifier with check_pre_push, tests-non-aln-p, and examples-non-aln-p via lib/non_aln_scope.aln; excludes .aln).
+  (def ext-source-p ((path str)) -> bool (nas/non-aln-code-ext-p path))
   ;; Enumerates non-directory entries under dir pruning build/.git/__pycache__ (and optionally node_modules) dirs; returns #(ok_bool paths err_msg). Includes all `-type l` symlinks (even suffixless directory symlinks) so lstat validation fails closed on every link/FIFO.
   (def- find-pruned-files-ex ((dir str) (aln-only bool) (prune-nm bool)) -> (vec any) (!io !fs-ro !exec !try) (let ((st (lstat-raw dir)))
       (if (not (and (eq (at st 0) 'ok) (pgf/lstat-dir-p (at st 1)))) (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
@@ -113,17 +112,27 @@
           ((and filter-ext (not (ext-source-p p))) (scan-paths-loc-bytes (cdr paths) filter-ext loc byt))
           (t (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0) (let ((raw (at rr 1))) (scan-paths-loc-bytes (cdr paths) filter-ext
                                        (fx+ loc (pgf/count-lines raw 0 0)) (fx+ byt (len raw)))) (vec nil -1 -1 (at rr 2)))))))))
-  ;; Reads enumerated ext/ml/ entries in one pass, tracking total LOC/bytes plus .h/.hpp, .cu/.cuh, and .c/.cpp/.cc LOC subtotals.
+  ;; Scans backwards from i for the last '.' in path strictly after the last '/', returning its index or -1.
+  (def- last-dot-idx ((p str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (at p i) 47) -1) ((fx= (at p i) 46) i) (t (last-dot-idx p (fx- i 1)))))
+  ;; Classifies an ext/ml/ non-.aln path into its subtotal bucket (1 = header .h/.hpp/.hh/.hxx, 2 = CUDA .cu/.cuh, 3 = C/C++ .c/.cpp/.cc/.cxx/.c++, 0 = other), case-insensitively in O(len(ext)).
+  (def- ext-ml-bucket ((p str)) -> i64
+    (let* ((n (len p)) (d (last-dot-idx p (fx- n 1))))
+      (if (or (fx< d 0) (fx> (fx- n d) 5)) 0
+        (let ((e (nas/ascii-lower (sub p d n))))
+          (cond ((or (equal e ".h") (equal e ".hpp") (equal e ".hh") (equal e ".hxx")) 1)
+            ((or (equal e ".cu") (equal e ".cuh")) 2)
+            ((or (equal e ".c") (equal e ".cpp") (equal e ".cc") (equal e ".cxx") (equal e ".c++")) 3)
+            (t 0))))))
+  ;; Reads enumerated ext/ml/ entries in one pass, tracking non-.aln LOC/bytes plus case-insensitive header, CUDA, and C/C++ LOC subtotals.
   (def- scan-ext-ml-paths ((paths (list str)) (loc i64) (byt i64) (h-loc i64) (cu-loc i64) (c-loc i64)) -> (vec any) (!fs-ro !try)
     (if (null paths) (vec t loc byt h-loc cu-loc c-loc "") (let* ((p (car paths)) (lr (lstat-raw p))) (cond ((not (eq (at lr 0) 'ok))
            (vec nil -1 -1 -1 -1 -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
           ((not (pgf/lstat-reg-p (at lr 1))) (vec nil -1 -1 -1 -1 -1 (cat "not a regular file: " p)))
           ((not (ext-source-p p)) (scan-ext-ml-paths (cdr paths) loc byt h-loc cu-loc c-loc))
-          (t (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0) (let* ((raw (at rr 1)) (nloc (pgf/count-lines raw 0 0))
-                      (is-h (or (s/ends-with p ".h") (s/ends-with p ".hpp"))) (is-cu (or (s/ends-with p ".cu") (s/ends-with p ".cuh")))
-                      (is-c (or (s/ends-with p ".c") (s/ends-with p ".cpp") (s/ends-with p ".cc"))))
-                 (scan-ext-ml-paths (cdr paths) (fx+ loc nloc) (fx+ byt (len raw)) (if is-h (fx+ h-loc nloc) h-loc) (if is-cu (fx+ cu-loc nloc) cu-loc)
-                                    (if is-c (fx+ c-loc nloc) c-loc))) (vec nil -1 -1 -1 -1 -1 (at rr 2)))))))))
+          (t (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0) (let* ((raw (at rr 1)) (nloc (pgf/count-lines raw 0 0)) (b (ext-ml-bucket p)))
+                 (scan-ext-ml-paths (cdr paths) (fx+ loc nloc) (fx+ byt (len raw)) (if (fx= b 1) (fx+ h-loc nloc) h-loc) (if (fx= b 2) (fx+ cu-loc nloc) cu-loc)
+                                    (if (fx= b 3) (fx+ c-loc nloc) c-loc))) (vec nil -1 -1 -1 -1 -1 (at rr 2)))))))))
   ;; Scans ext/ml/ in one pass returning #(ok_bool loc bytes h_loc cu_loc c_loc err_msg).
   (def- scan-ext-ml-source-stats ((dir str)) -> (vec any) (!io !fs-ro !exec !try)
     (let ((fr (find-pruned-files dir nil))) (if (at fr 0) (scan-ext-ml-paths (at fr 1) 0 0 0 0 0) (vec nil -1 -1 -1 -1 -1 (at fr 2)))))
@@ -400,19 +409,19 @@
       (if (not (and (eq (at se 0) 'ok) (pgf/lstat-dir-p (at se 1)))) (vec m0 (cons (cat "ext: directory missing, unreadable, or symlink: " ext-dir) e0))
         (let* ((rt-tu (scan-ext-ml-tu-bytes root)) (r2 (record-pos-stat (at rt-tu 0) "size.ext_ml.tu_bytes" (at rt-tu 1) (at rt-tu 2) m0 e0))
                (rt-ml (scan-ext-ml-source-stats (cat ext-dir "/ml")))
-               (r3a (record-pos-stat (at rt-ml 0) "info.ext_ml.loc" (at rt-ml 1) (at rt-ml 6) (at r2 0) (at r2 1)))
-               (r3b (record-pos-stat (at rt-ml 0) "info.ext_ml.bytes" (at rt-ml 2) (at rt-ml 6) (at r3a 0) (at r3a 1)))
+               (r3a (record-nonneg-stat (at rt-ml 0) "info.ext_ml.loc" (at rt-ml 1) (at rt-ml 6) (at r2 0) (at r2 1)))
+               (r3b (record-nonneg-stat (at rt-ml 0) "info.ext_ml.bytes" (at rt-ml 2) (at rt-ml 6) (at r3a 0) (at r3a 1)))
                (r3c (record-nonneg-stat (at rt-ml 0) "size.ext_ml_h.loc" (at rt-ml 3) (at rt-ml 6) (at r3b 0) (at r3b 1)))
                (r3d (record-nonneg-stat (at rt-ml 0) "size.ext_ml_cu.loc" (at rt-ml 4) (at rt-ml 6) (at r3c 0) (at r3c 1)))
-               (r3 (record-pos-stat (at rt-ml 0) "size.ext_ml_c.loc" (at rt-ml 5) (at rt-ml 6) (at r3d 0) (at r3d 1)))
+               (r3 (record-nonneg-stat (at rt-ml 0) "size.ext_ml_c.loc" (at rt-ml 5) (at rt-ml 6) (at r3d 0) (at r3d 1)))
                (rt-tch (sum-dirs-stats (list (cat ext-dir "/touch") (cat ext-dir "/touch_kit")) nil 0 0))
-               (r4 (record-pos-stat (at rt-tch 0) "size.ext_touch.loc" (at rt-tch 1) (at rt-tch 3) (at r3 0) (at r3 1)))
+               (r4 (record-nonneg-stat (at rt-tch 0) "size.ext_touch.loc" (at rt-tch 1) (at rt-tch 3) (at r3 0) (at r3 1)))
                (rt-dbm (scan-dir-source-stats (cat ext-dir "/db_mobile") nil))
-               (r5 (record-pos-stat (at rt-dbm 0) "size.ext_db_mobile.loc" (at rt-dbm 1) (at rt-dbm 3) (at r4 0) (at r4 1)))
+               (r5 (record-nonneg-stat (at rt-dbm 0) "size.ext_db_mobile.loc" (at rt-dbm 1) (at rt-dbm 3) (at r4 0) (at r4 1)))
                (rt-mlm (scan-dir-source-stats (cat ext-dir "/ml_mobile") nil))
-               (r6 (record-pos-stat (at rt-mlm 0) "size.ext_ml_mobile.loc" (at rt-mlm 1) (at rt-mlm 3) (at r5 0) (at r5 1)))
+               (r6 (record-nonneg-stat (at rt-mlm 0) "size.ext_ml_mobile.loc" (at rt-mlm 1) (at rt-mlm 3) (at r5 0) (at r5 1)))
                (rt-oth (sum-dirs-stats (list (cat ext-dir "/audio_rt") (cat ext-dir "/media_mobile") (cat ext-dir "/game")) nil 0 0)))
-          (record-pos-stat (at rt-oth 0) "size.ext_other.loc" (at rt-oth 1) (at rt-oth 3) (at r6 0) (at r6 1))))))
+          (record-nonneg-stat (at rt-oth 0) "size.ext_other.loc" (at rt-oth 1) (at rt-oth 3) (at r6 0) (at r6 1))))))
   ;; Collects all 25 hard repo-wide component size metrics plus 2 info.ext_ml.{loc,bytes} metrics. Returns #(samples_map errs_list examples_loc_scope). Reuses pruned tools_aln_loc and lib_recs from check-file-caps (zero .aln re-reads).
   (def collect-repo-bloat ((root str) (tools-loc i64) (lib-recs (list any))) -> (vec any) (!io !fs-ro !exec !try) (let* ((r-lib (if (pairp lib-recs)
                     (record-lib-subsystems (pgc/lib-subsystem-ids) (sum-lib-subsystems lib-recs) (map) nil) (vec (map) nil))) (rt-tn (scan-tools-non-aln-loc root))
