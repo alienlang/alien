@@ -149,51 +149,72 @@
       (let* ((k (if (fx< m 0) (fx- 0 m) m)) (p (polar l k theta)) (a (phase k phi)))
         (r/Ok (if (fx= k 0) p (f64* (f64* 1.4142135623730951 p) (if (fx< m 0) (math/sin a) (math/cos a))))))))
 
-  ;; Computes P_n and P_{n-1} near the pole without subtracting rounded cosines, staging (p, q) in out[a..a+1].
-  (def- gauss-near ((n i64) (k i64) (dx f64) (p f64) (q f64) (dp f64) (a i64) (out !f64-vec)) -> !f64-vec
-    (if (fx> k n) (f64-vec-set (f64-vec-set out a p) (fx+ a 1) q)
-      (let ((inc (f64/ (f64+ (f64* (f64 (fx- k 1)) dp) (f64* (f64 (fx- (fx* 2 k) 1)) (f64* dx p))) (f64 k))))
-        (gauss-near n (fx+ k 1) dx (f64+ p inc) p inc a out))))
+  ;; Precomputes reciprocal table invk[k] = 1/k for k=1..n so Gauss-Legendre recurrence runs division-free.
+  (def- fill-invk ((k i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx> k n) out (fill-invk (fx+ k 1) n (f64-vec-set out k (f64/ 1.0 (f64 k))))))
 
-  ;; Uses ordinary Legendre recurrence away from the endpoints, staging (p, q) in out[a..a+1].
-  (def- gauss-mid ((n i64) (k i64) (x f64) (p f64) (q f64) (a i64) (out !f64-vec)) -> !f64-vec
-    (if (fx> k n) (f64-vec-set (f64-vec-set out a p) (fx+ a 1) q)
-      (gauss-mid n (fx+ k 1) x
-        (f64/ (f64- (f64* (f64 (fx- (fx* 2 k) 1)) (f64* x p)) (f64* (f64 (fx- k 1)) q)) (f64 k)) p a out)))
+  ;; Computes P_n and P_{n-1} near the pole without dividing inside the loop, returning (values p q).
+  (def- gauss-near ((invk &f64-vec) (n i64) (k i64) (dx f64) (p f64) (q f64) (dp f64)) -> (values f64 f64)
+    (if (fx> k n) (values p q)
+      (let ((inc (f64* (f64+ (f64* (f64 (fx- k 1)) dp) (f64* (f64 (fx- (fx* 2 k) 1)) (f64* dx p))) (f64-vec-ref invk k))))
+        (gauss-near invk n (fx+ k 1) dx (f64+ p inc) p inc))))
+
+  ;; Uses division-free Legendre recurrence away from the endpoints, returning (values p q).
+  (def- gauss-mid ((invk &f64-vec) (n i64) (k i64) (x f64) (p f64) (q f64)) -> (values f64 f64)
+    (if (fx> k n) (values p q)
+      (gauss-mid invk n (fx+ k 1) x
+        (f64* (f64- (f64* (f64 (fx- (fx* 2 k) 1)) (f64* x p)) (f64* (f64 (fx- k 1)) q)) (f64-vec-ref invk k)) p)))
 
   ;; Writes the central equator node (x = 0, s = 1, w) for an odd Gauss-Legendre rule without boxing.
-  (def- gauss-center ((n i64) (a i64) (out !f64-vec)) -> !f64-vec
-    (let* (((v !f64-vec) (gauss-mid n 1 0.0 1.0 0.0 a out))
-           (p (f64-vec-ref v a)) (q (f64-vec-ref v (fx+ a 1)))
-           (d (f64/ (f64* (f64 n) (f64- (f64* 0.0 p) q)) 1.0))
-           (w (f64/ 2.0 (f64* d d))))
-      (f64-vec-set (f64-vec-set (f64-vec-set v a 0.0) (fx+ a 1) 1.0) (fx+ a 2) w)))
+  (def- gauss-center ((invk &f64-vec) (n i64) (a i64) (out !f64-vec)) -> !f64-vec
+    (bind (p q) (gauss-mid invk n 1 0.0 1.0 0.0)
+      (let* ((d (f64* (f64 n) (f64- 0.0 q))) (w (f64/ 2.0 (f64* d d))))
+        (f64-vec-set (f64-vec-set (f64-vec-set out a 0.0) (fx+ a 1) 1.0) (fx+ a 2) w))))
 
-  ;; Newton in colatitude also gives the weight, 2/(dP_n/dtheta)^2, writing the north/south pair in place.
-  (def- gauss-root ((n i64) (theta f64) (left i64) (a i64) (b i64) (out !f64-vec)) -> !f64-vec
+  ;; Cubic Halley iteration in colatitude using Legendre ODE P'' = -cot*P' - n(n+1)P and P''' = (1+2cot^2-n(n+1))P' + n(n+1)cot*P.
+  ;; Exits to full 53-bit precision when |n*step| < 1e-5 using exact O(step^3) Taylor update (~1.1 iters from Tricomi guess).
+  (def- gauss-root ((invk &f64-vec) (n i64) (nn1 f64) (theta f64) (left i64) (a i64) (b i64) (out !f64-vec)) -> !f64-vec
     (let* ((x (math/cos theta)) (s (math/sin theta))
-           (dx (f64/ (f64* -1.0 (f64* s s)) (f64+ 1.0 x)))
-           ((v !f64-vec) (if (f64> x 0.75) (gauss-near n 1 dx 1.0 0.0 0.0 a out) (gauss-mid n 1 x 1.0 0.0 a out)))
-           (p (f64-vec-ref v a)) (q (f64-vec-ref v (fx+ a 1)))
-           (d (f64/ (f64* (f64 n) (f64- (f64* x p) q)) s)) (next (f64- theta (f64/ p d))))
-      (if (or (fx= left 0) (f64= next theta))
-        (let* ((w (f64/ 2.0 (f64* d d)))
-               ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v a x) (fx+ a 1) s) (fx+ a 2) w)))
-          (f64-vec-set (f64-vec-set (f64-vec-set v1 b (f64* -1.0 x)) (fx+ b 1) s) (fx+ b 2) w))
-        (gauss-root n next (fx- left 1) a b v))))
+           (dx (f64/ (f64* -1.0 (f64* s s)) (f64+ 1.0 x))))
+      (bind (p q) (if (f64> x 0.75) (gauss-near invk n 1 dx 1.0 0.0 0.0) (gauss-mid invk n 1 x 1.0 0.0))
+        (let* ((d (f64/ (f64* (f64 n) (f64- (f64* x p) q)) s))
+               (cot (f64/ x s))
+               (d2 (f64- (f64* (f64- 0.0 cot) d) (f64* nn1 p)))
+               (step (f64/ (f64* p d) (f64- (f64* d d) (f64* 0.5 (f64* p d2)))))
+               (next (f64- theta step))
+               (astep (if (f64< step 0.0) (f64- 0.0 step) step)))
+          (if (or (fx= left 0) (f64= next theta) (f64< (f64* (f64 n) astep) 1e-5))
+            (let* ((d3 (f64+ (f64* (f64- (f64+ 1.0 (f64* 2.0 (f64* cot cot))) nn1) d) (f64* nn1 (f64* cot p))))
+                   (s2 (f64* step step))
+                   (d1 (f64+ (f64- d (f64* d2 step)) (f64* 0.5 (f64* d3 s2))))
+                   (w (f64/ 2.0 (f64* d1 d1)))
+                   (h1 (f64- 1.0 (f64* 0.5 s2)))
+                   (xn (f64+ (f64* x h1) (f64* s step))) (sn (f64- (f64* s h1) (f64* x step)))
+                   ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out a xn) (fx+ a 1) sn) (fx+ a 2) w)))
+              (f64-vec-set (f64-vec-set (f64-vec-set v1 b (f64- 0.0 xn)) (fx+ b 1) sn) (fx+ b 2) w))
+            (gauss-root invk n nn1 next (fx- left 1) a b out))))))
 
-  ;; Reflects each computed root exactly, with a single central node for odd rules.
-  (def- gauss-fill ((n i64) (i i64) (out !f64-vec)) -> f64-vec
+  ;; Reflects each computed root exactly from Tricomi O(n^-4) asymptotic initial guess, with central node for odd rules.
+  (def- gauss-fill ((invk &f64-vec) (n i64) (nn1 f64) (i i64) (out !f64-vec)) -> f64-vec
     (let ((j (fx- (fx- n 1) i)))
       (if (fx> i j) out
         (let ((a (fx* 3 i)) (b (fx* 3 j)))
-          (if (fx= i j) (gauss-center n a out)
-            (let ((guess (f64* 3.141592653589793 (f64/ (f64+ (f64 i) 0.75) (f64+ (f64 n) 0.5)))))
-              (gauss-fill n (fx+ i 1) (gauss-root n guess 12 a b out))))))))
+          (if (fx= i j) (gauss-center invk n a out)
+            (let* ((g (f64* 3.141592653589793 (f64/ (f64+ (f64 i) 0.75) (f64+ (f64 n) 0.5))))
+                   (guess (if (fx< n 8) g
+                            (let* ((sg (math/sin g)) (cg (math/cos g))
+                                   (in1 (f64-vec-ref invk n)) (in2 (f64* in1 in1))
+                                   (c (f64+ (f64* (f64- 1.0 in1) (f64* 0.125 in2))
+                                            (f64* (f64- 39.0 (f64/ 28.0 (f64* sg sg))) (f64* (f64* in2 in2) 0.0026041666666666665))))
+                                   (th (f64+ g (f64* c (f64/ cg sg)))))
+                              (if (and (f64> th 0.0) (f64< th 1.5707963267948966)) th g)))))
+              (gauss-fill invk n nn1 (fx+ i 1) (gauss-root invk n nn1 guess 8 a b out))))))))
 
   ;; Returns interleaved (cos theta, sin theta, weight) in north-to-south order on [-1,1].
   (def sharm-gauss-legendre ((n int)) -> (r/Result f64-vec str)
-    (if (and (fixnump n) (fx>= n 1) (fx<= n 513)) (r/Ok (gauss-fill n 0 (f64-vec-make (fx* 3 n) 0.0)))
+    (if (and (fixnump n) (fx>= n 1) (fx<= n 513))
+      (let ((invk (fill-invk 1 n (f64-vec-make (fx+ n 1) 0.0))))
+        (r/Ok (gauss-fill invk n (f64 (fx* n (fx+ n 1))) 0 (f64-vec-make (fx* 3 n) 0.0))))
       (r/Err "sharm: Gauss-Legendre order must be 1..513")))
 
   ;; Locates the radial shell of a zero-based triangular sequence.
