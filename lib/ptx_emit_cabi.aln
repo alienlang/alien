@@ -25,11 +25,11 @@
           c-pack-e4m3x2 c-e4m3x2-to-f16x2 c-pack-e5m2x2 c-e5m2x2-to-f16x2 c-pack-b32-u16 c-tf32-rna c-prmt c-dp4a c-popc c-clz
           c-math-f64 c-e2m1-lane c-testp-finite c-elect-one c-globaltimer c-mapa-cluster c-cvta-shared
           c-ld c-param-ld c-param-ld-dyn c-param-addr c-smem-base c-ra-get
-          c-shfl c-vote c-redux
+          c-shfl c-vote c-match-any c-redux
           c-let c-set c-st c-ldv c-stv c-pred-ld c-pred-st c-pred-ldv c-pred-stv
           c-cp-async c-cp-async-l2 c-cp-commit c-cp-wait c-cp-wait-all
-          c-ldmatrix c-mma c-mma-sp c-mma-3x-tf32 c-red c-red-scoped c-red-v4 c-atom c-atom-cas c-sync c-bar-sync-n c-sync-bar c-sync-warp
-          c-membar c-fence c-fence-mbar-init c-fence-proxy-async c-barrier-cluster c-setmaxnreg c-trap c-pred-trap
+          c-ldmatrix c-mma c-mma-sp c-mma-3x-tf32 c-red c-red-scoped c-red-v4 c-atom c-atom-cas c-sync c-bar-sync-n c-sync-bar c-sync-warp c-bar-red-or
+          c-membar c-fence c-fence-mbar-init c-fence-proxy-async c-barrier-cluster c-setmaxnreg c-nanosleep c-trap c-pred-trap
           c-mbar-init c-mbar-arrive c-mbar-arrive-tx c-mbar-arrive-cluster c-mbar-arrive-tx-cluster c-mbar-wait
           c-tma-load-2d c-tma-load-3d c-tma-load-4d c-tma-load-cluster c-tma-load-cta c-tma-load-3d-cg2 c-tma-load-4d-cg2
           c-tma-store c-tma-reduce-add-3d c-tma-reduce-add-4d c-tma-commit c-tma-wait c-tma-wait-read
@@ -217,11 +217,11 @@
   (def c-shfl ((ty sym) (mode sym) (val-e any) (off-e any) (clamp-e any) (mask-e any)) -> (list any)
     (list 'c-shfl ty mode val-e off-e clamp-e mask-e))
   ;; Warp vote expression (mode in ballot, any, all).
-  (def c-vote ((ty sym) (mode sym) (pred-e any) (mask-e any)) -> (list any)
-    (list 'c-vote ty mode pred-e mask-e))
+  (def c-vote ((ty sym) (mode sym) (pred-e any) (mask-e any)) -> (list any) (list 'c-vote ty mode pred-e mask-e))
+  ;; Warp match.any.sync.b32 expression returning 32-bit lane mask of threads with equal 32-bit val-e (sm_70+).
+  (def c-match-any ((val-e any) (mask-e any)) -> (list any) (list 'c-match-any 'u32 val-e mask-e))
   ;; Warp redux.sync expression (op in add, min, max, and, or, xor).
-  (def c-redux ((ty sym) (op sym) (val-e any) (mask-e any)) -> (list any)
-    (list 'c-redux ty op val-e mask-e))
+  (def c-redux ((ty sym) (op sym) (val-e any) (mask-e any)) -> (list any) (list 'c-redux ty op val-e mask-e))
 
   ;; ---------------------------------------------------------------------------
   ;; Structured GIR statement constructors
@@ -301,6 +301,8 @@
   (def c-sync-bar ((id-e any) (cnt i64)) -> (list any) (list 'c-sync-bar id-e cnt))
   ;; Emits warp barrier synchronization bar.warp.sync <mask-e>;.
   (def c-sync-warp ((mask-e any)) -> (list any) (list 'c-sync-warp mask-e))
+  ;; Emits CTA barrier boolean OR reduction bar.red.or.pred dst-var, bar-id, pred-e; (sm_70+).
+  (def c-bar-red-or ((dst-var str) (bar-id i64) (pred-e any)) -> (list any) (list 'c-bar-red-or dst-var bar-id pred-e))
   ;; Emits memory barrier membar.<level>; (level: gl, cta, sys).
   (def c-membar ((level sym)) -> (list any) (list 'c-membar level))
   ;; Emits PTX 7.0+ memory fence fence.<sem>.<scope>; (sem: acq-rel; scope: gpu, cta, sys).
@@ -313,6 +315,8 @@
   (def c-barrier-cluster ((mode sym)) -> (list any) (list 'c-barrier-cluster mode))
   ;; Emits dynamic register budget adjustment setmaxnreg.{inc,dec}.sync.aligned.u32 nregs (sm_90a/sm_100+).
   (def c-setmaxnreg ((dir sym) (nregs i64)) -> (list any) (list 'c-setmaxnreg dir nregs))
+  ;; Emits hardware spin-backoff instruction (nanosleep.u32 ns;).
+  (def c-nanosleep ((ns-e any)) -> (list any) (list 'c-nanosleep ns-e))
   ;; Initializes CTA mbarrier at smem address saddr-e with arrival count cnt-e.
   (def c-mbar-init ((saddr-e any) (cnt-e any)) -> (list any) (list 'c-mbar-init saddr-e cnt-e))
   ;; Arrives at CTA mbarrier at smem address saddr-e.
@@ -458,24 +462,18 @@
 
   ;; IEEE-accurate tanhf(x) (< 1.5e-7 max abs err; preserves -0.0, +-Inf, NaN) writing into dst-var.
   (def c-tanhf-ieee ((dst-var str) (x-e any)) -> (list any) (s100/ast-tanhf-ieee dst-var x-e))
-
   ;; Fast GELU tanh approximation preserving legacy inner FMA order and pre-halving x.
   (def c-gelu-tanh-fast ((x any)) -> any (s100/ast-gelu-tanh-fast x))
-
   ;; IEEE-accurate GELU tanh approximation writing into dst-var (matches CUDA libdevice tanhf).
   (def c-gelu-tanh-ieee ((dst-var str) (x-e any)) -> (list any) (s100/ast-gelu-tanh-ieee dst-var x-e))
-
   ;; Abramowitz-Stegun 7.1.26 erff(x) accurate to 1.5e-7 in GIR (stores result into dst-var).
   (def c-erff-fast ((dst-var str) (x-e any)) -> (list any) (s100/ast-erff-fast dst-var x-e))
-
   ;; Exact erf-based GELU(x) = 0.5 * x * (1 + erf(x * 0.7071067811865476)) writing into dst-var.
   (def c-gelu-erf-fast ((dst-var str) (x-e any)) -> (list any) (s100/ast-gelu-erf-fast dst-var x-e))
   ;; High-accuracy Chebyshev erf GELU (0 ULP FP16 vs CUDA erff) writing into dst-var.
   (def c-gelu-erf-exact ((dst-var str) (x-e any)) -> (list any) (s100/ast-gelu-erf-exact dst-var x-e))
-
   ;; Warp butterfly sum reduction of f32 variable vname across all 32 lanes.
   (def c-warp-sum-f32 ((vname str)) -> (list any) (s100/ast-warp-sum-f32 vname))
-
   ;; Warp butterfly NaN-propagating max reduction of f32 variable vname across all 32 lanes.
   (def c-warp-max-f32 ((vname str)) -> (list any) (s100/ast-warp-max-f32 vname))
 
@@ -781,22 +779,12 @@
         ((eq tag 'c-mul-wide)
          (let* ((sty (nth 2 e)) (ea (nth 3 e)) (eb (nth 4 e))
                 (at (if (pairp ea) (nth 1 ea) nil)) (bt (if (pairp eb) (nth 1 eb) nil))
-                (rt-a (resolved-expr-ty st ea)) (rt-b (resolved-expr-ty st eb))
-                (pair-ok (or (and (eq ty 'u64) (eq sty 'u32))
-                             (and (mem-sym-p ty '(i64 s64)) (mem-sym-p sty '(i32 s32)))
-                             (and (eq ty 'u32) (eq sty 'u16))
-                             (and (mem-sym-p ty '(i32 s32)) (mem-sym-p sty '(i16 s16)))))
-                (a-ok (and (not (null at)) (not (null rt-a))
-                           (equal (ptx-ty at) (ptx-ty sty)) (equal (ptx-ty rt-a) (ptx-ty sty))))
-                (b-ok (and (not (null bt)) (not (null rt-b))
-                           (equal (ptx-ty bt) (ptx-ty sty)) (equal (ptx-ty rt-b) (ptx-ty sty)))))
-           (if (not (and pair-ok a-ok b-ok))
-             (err (cat "illegal c-mul-wide types: " (str ty) " <- " (str sty)
-                       " (" (str rt-a) ", " (str rt-b) ")"))
+                (rt-a (resolved-expr-ty st ea)) (rt-b (resolved-expr-ty st eb)))
+           (if (not (s100/mul-wide-types-ok-p ty sty at bt rt-a rt-b))
+             (err (cat "illegal c-mul-wide types: " (str ty) " <- " (str sty) " (" (str rt-a) ", " (str rt-b) ")"))
              (with-ok ((ra (emit-atom st ea)) (rb (emit-atom (cdr ra) eb)))
                (let ((d (alloc-treg (cdr rb) (ty-cls ty))))
-                 (ok (cons (car d) (emit-ln (cdr d) (cat "mul.wide." (ptx-ty sty) " " (car d) ", "
-                                                         (car ra) ", " (car rb) ";")))))))))
+                 (ok (cons (car d) (emit-ln (cdr d) (cat "mul.wide." (ptx-ty sty) " " (car d) ", " (car ra) ", " (car rb) ";")))))))))
         ((eq tag 'c-cast)
          (let* ((sty (nth 2 e)) (inner (nth 3 e)) (rty (resolved-expr-ty st inner)))
            (if (and (equal (ptx-ty ty) (ptx-ty sty)) (not (null rty)) (not (equal (ptx-ty rty) (ptx-ty sty))))
@@ -981,17 +969,20 @@
   (def- emit-expr-mem-warp ((st CabiState) (tag sym) (ty sym) (e any)) -> (pair sym any)
     (cond
       ((eq tag 'c-ld)
-       (let* ((sk (nth 2 e)) (gen (eq sk 'generic)) (sp (if gen "" (ld-space-str sk))))
+       (let* ((sk (nth 2 e)) (gen (eq sk 'generic)))
          (cond
            ((eq ty 'bool) (err "cannot load directly into pred register; load u8 and compare"))
-           ((and (not gen) (fx= (len sp) 0)) (err (cat "illegal load space: " (str sk))))
            ((and gen (not (ty-int64-p (resolved-expr-ty st (nth 3 e)))))
             (err (cat "generic c-ld requires 64-bit pointer addr, got: " (str (resolved-expr-ty st (nth 3 e))))))
-           (t
+           (gen
             (with-ok ((ra (emit-expr st (nth 3 e))))
               (let ((d (alloc-treg (cdr ra) (ty-cls ty))))
-                (ok (cons (car d) (emit-ln (cdr d) (cat "ld." (if gen "" (cat sp ".")) (mem-ty ty) " "
-                                                        (car d) ", [" (car ra) "];"))))))))))
+                (ok (cons (car d) (emit-ln (cdr d) (cat "ld." (mem-ty ty) " " (car d) ", [" (car ra) "];")))))))
+           (t
+            (with-ok ((sp (s100/check-ld-space sk (cabistate-target st) (cabistate-ver st)))
+                      (ra (emit-expr st (nth 3 e))))
+              (let ((d (alloc-treg (cdr ra) (ty-cls ty))))
+                (ok (cons (car d) (emit-ln (cdr d) (cat "ld." sp "." (mem-ty ty) " " (car d) ", [" (car ra) "];"))))))))))
       ((eq tag 'c-param-ld)
        (let* ((pname (nth 2 e)) (off (nth 3 e))
               (pinfo (map-get-or (cabistate-structs st) pname nil))
@@ -1068,6 +1059,15 @@
          (let ((d (alloc-treg (cdr rm) (ty-cls ty))))
            (with-ok ((lns (sm80/emit-vote-sync-line (nth 2 e) (car d) (car rp) (car rm))))
              (ok (cons (car d) (emit-lns (cdr d) lns)))))))
+      ((eq tag 'c-match-any)
+       (let ((vt (resolved-expr-ty st (nth 2 e))) (mt (resolved-expr-ty st (nth 3 e))))
+         (if (not (and (mem-sym-p vt '(u32 i32 s32 b32)) (mem-sym-p mt '(u32 b32))))
+           (err (cat "c-match-any requires 32-bit val and u32/b32 mask, got: " (str vt) ", " (str mt)))
+           (with-ok ((rv (emit-expr st (nth 2 e))) (rm (emit-atom (cdr rv) (nth 3 e))))
+             (let* ((bs (alloc-treg (cdr rm) 'rb)) (bd (alloc-treg (cdr bs) 'rb)) (d (alloc-treg (cdr bd) 'ru)))
+               (with-ok ((ln (s100/fmt-match-any-line (car bd) (car bs) (car rm) (cabistate-target (cdr d)))))
+                 (ok (cons (car d) (emit-lns (cdr d) (list (cat "mov.b32 " (car bs) ", " (car rv) ";")
+                                                           ln (cat "mov.b32 " (car d) ", " (car bd) ";")))))))))))
       ((eq tag 'c-redux)
        (with-ok ((rv (emit-expr st (nth 3 e))) (rm (emit-expr (cdr rv) (nth 4 e))))
          (let ((d (alloc-treg (cdr rm) (ty-cls ty))))
@@ -1163,58 +1163,47 @@
                (ok (reset-temps (emit-ln (cdr rv) (cat "st." sp "." (mem-ty (nth 2 s))
                                                        " [" (car ra) "], " (car rv) ";"))))))))
         ((eq tag 'c-ldv)
-         (let ((sk (nth 1 s)) (sp (ld-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)) (vs (nth 4 s)))
-           (if (or (fx= (len sp) 0) (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) t)) (not (fx= (length vs) w)))
-             (err "illegal vector load space, type, or width")
-             (with-ok ((drs (resolve-vars st vs nil)) (ra (emit-expr st (nth 5 s))))
-               (ok (reset-temps
-                     (emit-ln (cdr ra) (cat "ld." sp ".v" (str w) "." (mem-ty ty)
-                                            " {" (string-join drs ", ") "}, ["
-                                            (car ra) "];"))))))))
+         (let ((sk (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s)) (vs (nth 4 s)))
+           (with-ok ((sp (s100/check-ld-space sk (cabistate-target st) (cabistate-ver st))))
+             (if (or (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) t)) (not (fx= (length vs) w)))
+               (err "illegal vector load space, type, or width")
+               (with-ok ((drs (resolve-vars st vs nil)) (ra (emit-expr st (nth 5 s))))
+                 (ok (reset-temps (emit-ln (cdr ra) (cat "ld." sp ".v" (str w) "." (mem-ty ty)
+                                                         " {" (string-join drs ", ") "}, [" (car ra) "];")))))))))
         ((eq tag 'c-stv)
          (let ((sk (nth 1 s)) (sp (st-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)) (vs (nth 5 s)))
            (if (or (fx= (len sp) 0) (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) nil)) (not (fx= (length vs) w)))
              (err "illegal vector store space, type, or width")
              (with-ok ((ra (emit-expr st (nth 4 s))) (rvs (emit-exprs (cdr ra) vs nil)))
-               (ok (reset-temps
-                     (emit-ln (cdr rvs) (cat "st." sp ".v" (str w) "." (mem-ty ty)
-                                             " [" (car ra) "], {"
-                                             (string-join (car rvs) ", ") "};"))))))))
+               (ok (reset-temps (emit-ln (cdr rvs) (cat "st." sp ".v" (str w) "." (mem-ty ty)
+                                                        " [" (car ra) "], {" (string-join (car rvs) ", ") "};"))))))))
         ((eq tag 'c-pred-ld)
-         (let ((sp (ld-space-str (nth 3 s))) (ty (nth 4 s)))
-           (if (or (fx= (len sp) 0) (eq ty 'bool))
+         (let ((ty (nth 4 s)))
+           (if (eq ty 'bool)
              (err (cat "illegal predicated load space or type: " (str (nth 3 s))))
-             (with-ok ((drs (resolve-vars st (list (nth 2 s)) nil))
-                       (rp (emit-expr st (nth 1 s)))
-                       (ra (emit-expr (cdr rp) (nth 5 s)))
-                       (rd (emit-expr (cdr ra) (nth 6 s))))
+             (with-ok ((sp (s100/check-ld-space (nth 3 s) (cabistate-target st) (cabistate-ver st)))
+                       (drs (resolve-vars st (list (nth 2 s)) nil))
+                       (rp (emit-expr st (nth 1 s))) (ra (emit-expr (cdr rp) (nth 5 s))) (rd (emit-expr (cdr ra) (nth 6 s))))
                (let* ((dst (car drs))
-                      (s1 (emit-ln (cdr rd) (cat "@" (car rp) " ld." sp "." (mem-ty ty) " "
-                                                 dst ", [" (car ra) "];")))
-                      (s2 (emit-ln s1 (cat "@!" (car rp) " mov." (mov-ty ty) " " dst ", "
-                                           (car rd) ";"))))
+                      (s1 (emit-ln (cdr rd) (cat "@" (car rp) " ld." sp "." (mem-ty ty) " " dst ", [" (car ra) "];")))
+                      (s2 (emit-ln s1 (cat "@!" (car rp) " mov." (mov-ty ty) " " dst ", " (car rd) ";"))))
                  (ok (reset-temps s2)))))))
         ((eq tag 'c-pred-st)
          (let ((sp (st-space-str (nth 2 s))) (ty (nth 3 s)))
            (if (fx= (len sp) 0)
              (err (cat "illegal predicated store space: " (str (nth 2 s))))
-             (with-ok ((rp (emit-expr st (nth 1 s)))
-                       (ra (emit-expr (cdr rp) (nth 4 s)))
-                       (rv (emit-expr (cdr ra) (nth 5 s))))
-               (ok (reset-temps (emit-ln (cdr rv) (cat "@" (car rp) " st." sp "." (mem-ty ty)
-                                                       " [" (car ra) "], " (car rv) ";"))))))))
+             (with-ok ((rp (emit-expr st (nth 1 s))) (ra (emit-expr (cdr rp) (nth 4 s))) (rv (emit-expr (cdr ra) (nth 5 s))))
+               (ok (reset-temps (emit-ln (cdr rv) (cat "@" (car rp) " st." sp "." (mem-ty ty) " [" (car ra) "], " (car rv) ";"))))))))
         ((eq tag 'c-pred-ldv)
-         (let ((sk (nth 2 s)) (sp (ld-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)) (vs (nth 5 s)))
-           (if (or (fx= (len sp) 0) (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) t)) (not (fx= (length vs) w)))
-             (err "illegal predicated vector load space, type, or width")
-             (with-ok ((drs (resolve-vars st vs nil))
-                       (rp (emit-expr st (nth 1 s)))
-                       (ra (emit-expr (cdr rp) (nth 6 s))))
-               (let* ((s1 (emit-ln (cdr ra) (cat "@" (car rp) " ld." sp ".v" (str w) "."
-                                                 (mem-ty ty) " {" (string-join drs ", ")
-                                                 "}, [" (car ra) "];")))
-                      (s2 (emit-pred-zeros s1 (car rp) ty drs)))
-                 (ok (reset-temps s2)))))))
+         (let ((sk (nth 2 s)) (ty (nth 3 s)) (w (nth 4 s)) (vs (nth 5 s)))
+           (with-ok ((sp (s100/check-ld-space sk (cabistate-target st) (cabistate-ver st))))
+             (if (or (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) t)) (not (fx= (length vs) w)))
+               (err "illegal predicated vector load space, type, or width")
+               (with-ok ((drs (resolve-vars st vs nil)) (rp (emit-expr st (nth 1 s))) (ra (emit-expr (cdr rp) (nth 6 s))))
+                 (let* ((s1 (emit-ln (cdr ra) (cat "@" (car rp) " ld." sp ".v" (str w) "." (mem-ty ty)
+                                                   " {" (string-join drs ", ") "}, [" (car ra) "];")))
+                        (s2 (emit-pred-zeros s1 (car rp) ty drs)))
+                   (ok (reset-temps s2))))))))
         ((eq tag 'c-pred-stv)
          (let ((sk (nth 2 s)) (sp (st-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)) (vs (nth 6 s)))
            (if (or (fx= (len sp) 0) (not (s100/vec-mem-ok-p sk ty w (cabistate-target st) nil)) (not (fx= (length vs) w)))
@@ -1399,6 +1388,19 @@
       ((eq tag 'c-setmaxnreg)
        (with-ok ((ln (s100/fmt-setmaxnreg-line (nth 1 s) (nth 2 s) (cabistate-target st))))
          (ok (reset-temps (emit-ln st ln)))))
+      ((eq tag 'c-bar-red-or)
+       (let ((vi (map-get-or (cabistate-vars st) (nth 1 s) nil)) (pt (resolved-expr-ty st (nth 3 s))))
+         (cond
+           ((or (null vi) (not (eq (car vi) 'bool))) (err (cat "c-bar-red-or dst must be bound bool var: " (str (nth 1 s)))))
+           ((not (eq pt 'bool)) (err (cat "c-bar-red-or pred expr must be bool, got: " (str pt))))
+           (t (with-ok ((rp (emit-expr st (nth 3 s)))
+                        (ln (s100/fmt-bar-red-or-line (cdr vi) (nth 2 s) (car rp) (cabistate-target (cdr rp)))))
+                (ok (reset-temps (emit-ln (cdr rp) ln))))))))
+      ((eq tag 'c-nanosleep)
+       (let ((ns-e (nth 1 s)))
+         (with-ok ((_chk (s100/check-nanosleep (cabistate-target st) (cabistate-ver st) (resolved-expr-ty st ns-e) ns-e))
+                   (rn (emit-atom st ns-e)))
+           (ok (reset-temps (emit-ln (cdr rn) (cat "nanosleep.u32 " (car rn) ";")))))))
       (t (emit-stmt-sm90 st tag s))))
 
   ;; True when ty is a 32-bit scalar PTX register type compatible with mov.b32 / TMEM 32b data slots.

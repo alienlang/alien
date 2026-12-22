@@ -12,7 +12,6 @@
           push-ld-nonneg!
           push-mbar-wait!
           push-epilogue-act!
-          push-sw-ofp8-funcs!
           push-reg-range!
           push-zero-range!
           push-c-ptx-array!)
@@ -73,65 +72,6 @@
               (cat "  setp.lt.f32 %p0, " reg ", 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;")
               (cat "  mul.f32 " reg ", " reg ", %ft0;")
               (cat "L_ACT_DONE_" sfx ":")))))
-
-  ;; Emits bit-exact sm_80 software OFP8 E4M3FN decode and encode device functions.
-  (def push-sw-ofp8-funcs! ((sb !strbuf)) -> !strbuf
-    (push-lines! sb
-      '(".func (.reg .f32 out_f) _sw_e4m3_to_f32(.reg .u32 b) {"
-        "  .reg .u32 s, e, m, bits, lz, shift;"
-        "  .reg .pred p0, p1;"
-        "  and.b32 s, b, 0x80; shl.b32 s, s, 24;"
-        "  and.b32 e, b, 0x78; shr.u32 e, e, 3;"
-        "  and.b32 m, b, 0x07;"
-        "  setp.eq.u32 p0, e, 15; setp.eq.u32 p1, m, 7; and.pred p0, p0, p1;"
-        "  @p0 mov.u32 bits, 0x7fc00000;"
-        "  @p0 bra L_D4_OUT;"
-        "  setp.ne.u32 p0, e, 0;"
-        "  @!p0 bra L_D4_SUB;"
-        "  add.u32 e, e, 120; shl.b32 e, e, 23; shl.b32 m, m, 20;"
-        "  or.b32 bits, s, e; or.b32 bits, bits, m;"
-        "  bra L_D4_OUT;"
-        "L_D4_SUB:"
-        "  setp.eq.u32 p0, m, 0;"
-        "  @p0 mov.u32 bits, s;"
-        "  @p0 bra L_D4_OUT;"
-        "  clz.b32 lz, m;             // 31 for m=1, 30 for m=2..3, 29 for m=4..7"
-        "  sub.u32 shift, lz, 28;     // 3, 2, 1"
-        "  sub.u32 e, 121, shift;     // 118, 119, 120"
-        "  shl.b32 m, m, shift;"
-        "  and.b32 m, m, 0x07;"
-        "  shl.b32 e, e, 23; shl.b32 m, m, 20;"
-        "  or.b32 bits, s, e; or.b32 bits, bits, m;"
-        "L_D4_OUT:"
-        "  mov.b32 out_f, bits;"
-        "  ret;"
-        "}"
-        ".func (.reg .u32 dst) _sw_f32_to_e4m3(.reg .f32 src) {"
-        "  .reg .u32 t0, t1, t2, t3, t4;"
-        "  .reg .pred p0, p1;"
-        "  mov.b32 t0, src;"
-        "  and.b32 t1, t0, 0x80000000; shr.u32 t1, t1, 24;"
-        "  and.b32 t2, t0, 0x7fffffff;"
-        "  shr.u32 t3, t2, 23; and.b32 t4, t2, 0x007fffff;"
-        "  sub.u32 dst, t3, 120; shl.b32 dst, dst, 3;"
-        "  shr.u32 t0, t4, 20; or.b32 dst, dst, t0;"
-        "  and.b32 t0, t4, 0x000fffff; and.b32 t3, dst, 1; add.u32 t0, t0, t3;"
-        "  setp.gt.u32 p0, t0, 0x00080000; @p0 add.u32 dst, dst, 1;"
-        "  setp.lt.u32 p0, t2, 0x3c800000; @!p0 bra L_E4_S;"
-        "  shr.u32 t3, t2, 23; setp.lt.u32 p0, t3, 117;"
-        "  @p0 mov.u32 dst, 0; @p0 bra L_E4_S;"
-        "  or.b32 t4, t4, 0x00800000; sub.u32 t3, 141, t3;"
-        "  shr.u32 dst, t4, t3; sub.u32 t0, 32, t3; shl.b32 t4, t4, t0;"
-        "  and.b32 t3, dst, 1;"
-        "  setp.gt.u32 p0, t4, 0x80000000; @p0 add.u32 dst, dst, 1;"
-        "  setp.eq.u32 p0, t4, 0x80000000; setp.ne.u32 p1, t3, 0; and.pred p0, p0, p1;"
-        "  @p0 add.u32 dst, dst, 1;"
-        "L_E4_S:"
-        "  min.u32 dst, dst, 0x7e;"
-        "  or.b32 dst, dst, t1;"
-        "  setp.gt.u32 p0, t2, 0x7f800000; @p0 mov.u32 dst, 0x7f;"
-        "  ret;"
-        "}")))
 
   ;; Appends separated register sequence <pfx><i..n-1> into sb.
   (def push-reg-range! ((sb !strbuf) (pfx str) (i i64) (n i64) (sep str)) -> !strbuf

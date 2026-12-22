@@ -1,462 +1,487 @@
-;;; ext/ml/kernels/emit_cublaslt_silu.aln -- Pure-Alien PTX emitter for CR9 fused GEMM+bias+SiLU.
+;;; ext/ml/kernels/emit_cublaslt_silu.aln -- Pure-Alien structured GIR emitter for CR9 fused GEMM+bias+SiLU.
 ;;;
-;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Parameterizes tile size
-;;; (32, 64, 128), layout (nn, nt), and dtype (bf16, f16) to replace all 30 RT_CR9_* C macros
-;;; and emit RT_CR9_SILU_GEMM_PTX byte-identically to ext/ml/rt_cublaslt.h.
+;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Parameterizes tile size
+;;; (32, 64, 128), layout (nn, nt), and dtype (bf16, f16) across all 12 sm_80 m16n8k16 Tensor Core
+;;; fused GEMM+bias+SiLU kernels via lib/ptx_emit_cabi.aln (PTX 7.1 sm_80, zero .local, zero bra.uni).
 
 (module emit_cublaslt_silu
   (import emit_ptx_common :as c)
+  (import ptx_emit_cabi :as cg)
   (export emit-cublaslt-silu-ptx emit-cublaslt-silu-ptx-header)
 
-  ;; Appends a single line followed by LF into sb.
-  (def- push-ln! ((sb !strbuf) (s str)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+  ;; Shorthand u32 literal.
+  (def- u32l ((n i64)) -> (list any) (cg/c-lit 'u32 n))
+  ;; Shorthand s32 literal.
+  (def- s32l ((n i64)) -> (list any) (cg/c-lit 's32 n))
+  ;; Shorthand u64 literal.
+  (def- u64l ((n i64)) -> (list any) (cg/c-lit 'u64 n))
+  ;; Shorthand u32 add.
+  (def- uadd ((a any) (b any)) -> (list any) (cg/c-binop 'u32 'add a b))
+  ;; Shorthand u32 shl.
+  (def- ushl ((a any) (n i64)) -> (list any) (cg/c-binop 'u32 'shl a (u32l n)))
+  ;; Shorthand u32 shr.
+  (def- ushr ((a any) (n i64)) -> (list any) (cg/c-binop 'u32 'shr a (u32l n)))
+  ;; Shorthand u32 bit-and.
+  (def- uand ((a any) (n i64)) -> (list any) (cg/c-binop 'u32 'bit-and a (u32l n)))
+  ;; Shorthand u32 bit-xor.
+  (def- uxor ((a any) (b any)) -> (list any) (cg/c-binop 'u32 'bit-xor a b))
+  ;; Shorthand s32 add.
+  (def- sadd ((a any) (b any)) -> (list any) (cg/c-binop 's32 'add a b))
+  ;; Converts s32 to u64 via zero-extended bitcast (matches original cvt.u64.s32 for non-neg indices).
+  (def- s32->u64 ((e any)) -> (list any) (cg/c-cast 'u64 's64 (cg/c-cast 's64 's32 e)))
 
-  ;; Appends each string in lines followed by LF into sb in O(N).
-  (def- push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
-    (if (null lines)
-      sb
-      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+  ;; Computes 64-bit byte pointer base + ((s64(row) * s64(stride) + s64(col)) << 1).
+  (def- half-ptr ((base any) (row-s32 any) (stride-s32 any) (col-s32 any)) -> (list any)
+    (let* ((lin (cg/c-binop 's64 'add (cg/c-mul-wide 's64 's32 row-s32 stride-s32) (cg/c-cast 's64 's32 col-s32))))
+      (cg/c-binop 'u64 'add base (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 lin) (u32l 1)))))
 
-  ;; Appends a 16-byte predicated cp.async (or zero-fill st.shared) into smem stage.
-  (def- push-cp16! ((sb !strbuf) (p-lhs str) (p-rhs str) (stg str) (off str) (ptr str)) -> !strbuf
-    (push-lines! sb
-      (list (cat "  and.pred %p7, " p-lhs ", " p-rhs ";")
-            (cat "  add.u32 %r40, " stg ", " off ";")
-            (cat "  @%p7  cp.async.cg.shared.global [%r40], [" ptr "], 16;")
-            "  @!%p7 st.shared.v4.u32 [%r40], {%r39, %r39, %r39, %r39};")))
+  ;; Builds swizzled 16B shared byte offset ((row << rsh) + (col ^ (row & rmask))) << 4 + extra.
+  (def- swiz-off ((row-u32 any) (col-u32 any) (rsh i64) (rmask i64) (extra i64)) -> (list any)
+    (let* ((sw (uxor col-u32 (uand row-u32 rmask)))
+           (b (ushl (uadd (ushl row-u32 rsh) sw) 4)))
+      (if (fx= extra 0) b (uadd b (u32l extra)))))
 
-  ;; Appends one 1x4 m16n8k16 MMA strip starting at accumulator index c0 using A-regs a-quad.
-  (def- push-mma4-strip! ((sb !strbuf) (dt str) (c0 i64) (a-quad str) (bi i64)) -> !strbuf
-    (if (fx>= bi 4)
-      sb
-      (let* ((ci (fx+ c0 (fx* bi 4)))
-             (cs (cat "%c" (str ci) ",%c" (str (fx+ ci 1)) ",%c" (str (fx+ ci 2)) ",%c" (str (fx+ ci 3))))
-             (bs (cat "%b" (str (fx* bi 2)) ",%b" (str (fx+ (fx* bi 2) 1))))
-             (line (cat "  mma.sync.aligned.m16n8k16.row.col.f32." dt "." dt ".f32 {" cs "}, {" a-quad "}, {" bs "}, {" cs "};")))
-        (push-mma4-strip! (push-ln! sb line) dt c0 a-quad (fx+ bi 1)))))
-
-  ;; Appends 4 or 8 m16n8k16 MMA instructions for one half-step of K.
-  (def- push-mma-block! ((sb !strbuf) (dt str) (c-base i64) (two-a bool)) -> !strbuf
-    (let (((sb1 !strbuf) (push-mma4-strip! sb dt c-base "%a0,%a1,%a2,%a3" 0)))
-      (if two-a
-        (push-mma4-strip! sb1 dt (fx+ c-base 16) "%a4,%a5,%a6,%a7" 0)
-        sb1)))
-
-  ;; Appends zero-initialization lines for accumulators %c0..%c(nc-1), 4 per line.
-  (def- push-zero-c! ((sb !strbuf) (i i64) (nc i64)) -> !strbuf
+  ;; Emits zero-initialization statements for accumulator reg-array c[0..nc-1].
+  (def- zero-acc-stmts ((i i64) (nc i64) (acc (list any))) -> (list any)
     (if (fx>= i nc)
-      sb
-      (let ((line (cat "  mov.f32 %c" (str i) ",0f00000000; mov.f32 %c" (str (fx+ i 1))
-                       ",0f00000000; mov.f32 %c" (str (fx+ i 2)) ",0f00000000; mov.f32 %c"
-                       (str (fx+ i 3)) ",0f00000000;")))
-        (push-zero-c! (push-ln! sb line) (fx+ i 4) nc))))
+      (reverse acc)
+      (zero-acc-stmts (fx+ i 1) nc (cons (cg/c-ra-set "c" 'f32 i (cg/c-lit 'f32 0.0)) acc))))
 
-  ;; Appends inline fast SiLU activation v = v / (1 + exp(-v)) on f32 register v.
-  (def- push-silu-f32! ((sb !strbuf) (v str)) -> !strbuf
-    (push-lines! sb
-      (list (cat "  mul.f32 %f6, " v ", 0fBFB8AA3B;")
-            "  ex2.approx.ftz.f32 %f6, %f6;"
-            "  add.f32 %f6, %f6, 0f3F800000;"
-            "  rcp.approx.ftz.f32 %f6, %f6;"
-            (cat "  mul.f32 " v ", " v ", %f6;"))))
+  ;; Emits one predicated 16B cp.async.cg with hardware zero-fill (src_size = ok ? 16 : 0).
+  (def- cp16-stmt ((p-lhs any) (p-rhs any) (stg any) (off any) (ptr any) (safe-base any)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "cpok" 'bool (cg/c-binop 'bool 'bit-and p-lhs p-rhs))
+        (cg/c-let "cpga" 'u64 (cg/c-select 'u64 (cg/c-var 'bool "cpok") ptr safe-base))
+        (cg/c-let "cpnb" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "cpok") (u32l 16) (u32l 0)))
+        (cg/c-cp-async 'cg 16 (uadd stg off) (cg/c-var 'u64 "cpga") (cg/c-var 'u32 "cpnb")))))
 
-  ;; Appends bf16x2 or f16x2 pack from f32 registers lo and hi into destination reg r.
-  (def- push-pack! ((sb !strbuf) (is-bf16 bool) (r str) (lo str) (hi str)) -> !strbuf
-    (if is-bf16
-      (push-ln! sb (cat "  cvt.rn.bf16x2.f32 " r ", " hi ", " lo ";"))
-      (push-ln! sb (cat "  cvt.rn.f16.f32 %h0, " lo "; cvt.rn.f16.f32 %h1, " hi "; mov.b32 " r ", {%h0, %h1};"))))
+  ;; Emits one double-buffered async-copy batch for A and B tiles.
+  (def- cp-batch-stmts ((tile i64) (is-nt bool)) -> (list any)
+    (let ((stg (cg/c-var 'u32 "cp_stg"))
+          (p-a (cg/c-var 'u64 "a")) (p-b (cg/c-var 'u64 "b"))
+          (p0 (cg/c-var 'bool "pa0")) (p1 (cg/c-var 'bool "pa1"))
+          (p2 (cg/c-var 'bool "pb0")) (p3 (cg/c-var 'bool "pb1"))
+          (p4 (cg/c-var 'bool "pkb0")) (p5 (cg/c-var 'bool "pkb1"))
+          (p6 (cg/c-var 'bool "pka")))
+      (append
+        (list (cp16-stmt p0 p6 stg (cg/c-var 'u32 "sa0") (cg/c-var 'u64 "ga0") p-a))
+        (if (fx= tile 32) nil (list (cp16-stmt p1 p6 stg (cg/c-var 'u32 "sa1") (cg/c-var 'u64 "ga1") p-a)))
+        (list (cp16-stmt p2 (if is-nt p6 p4) stg (cg/c-var 'u32 "sb0") (cg/c-var 'u64 "gb0") p-b)
+              (cp16-stmt (if is-nt p3 p2) (if is-nt p6 p5) stg (cg/c-var 'u32 "sb1") (cg/c-var 'u64 "gb1") p-b)))))
 
-  ;; Appends bias unpack from packed b32 %r41 into f32 pair %f0/%f1.
-  (def- push-bias! ((sb !strbuf) (is-bf16 bool)) -> !strbuf
-    (if is-bf16
-      (push-ln! sb "  shl.b32 %r42, %r41, 16; and.b32 %r43, %r41, 0xffff0000; mov.b32 %f0, %r42; mov.b32 %f1, %r43;")
-      (push-ln! sb "  mov.b32 {%h0, %h1}, %r41; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;")))
+  ;; Emits one 1x4 m16n8k16 MMA strip starting at accumulator index c0 using A-quad a0..a0+3.
+  (def- mma4-strip-stmts ((dt sym) (c0 i64) (a0 i64) (bi i64) (acc (list any))) -> (list any)
+    (if (fx>= bi 4)
+      (reverse acc)
+      (let* ((ci (fx+ c0 (fx* bi 4)))
+             (b0 (fx* bi 2))
+             (aes (list (cg/c-ra-get 'b32 "a" a0) (cg/c-ra-get 'b32 "a" (fx+ a0 1))
+                        (cg/c-ra-get 'b32 "a" (fx+ a0 2)) (cg/c-ra-get 'b32 "a" (fx+ a0 3))))
+             (bes (list (cg/c-ra-get 'b32 "b" b0) (cg/c-ra-get 'b32 "b" (fx+ b0 1))))
+             (ces (list (cg/c-ra-get 'f32 "c" ci) (cg/c-ra-get 'f32 "c" (fx+ ci 1))
+                        (cg/c-ra-get 'f32 "c" (fx+ ci 2)) (cg/c-ra-get 'f32 "c" (fx+ ci 3))))
+             (csl (list (cg/c-ra-slot "c" ci) (cg/c-ra-slot "c" (fx+ ci 1))
+                        (cg/c-ra-slot "c" (fx+ ci 2)) (cg/c-ra-slot "c" (fx+ ci 3)))))
+        (mma4-strip-stmts dt c0 a0 (fx+ bi 1)
+                          (cons (cg/c-mma 'm16n8k16 dt dt 'f32 'f32 aes bes ces csl) acc)))))
 
-  ;; Appends one epilogue row: add bias, SiLU, pack, and store b32 to smem (swizzled for tile=128).
-  (def- push-epi-srow! ((sb !strbuf) (tile i64) (is-bf16 bool) (row-l str) (c0 str) (c1 str)) -> !strbuf
-    (let* (((sb1 !strbuf) (push-ln! sb (cat "  add.f32 %f2, " c0 ", %f0; add.f32 %f3, " c1 ", %f1;")))
-           ((sb2 !strbuf) (push-silu-f32! sb1 "%f2"))
-           ((sb3 !strbuf) (push-silu-f32! sb2 "%f3"))
-           ((sb4 !strbuf) (push-pack! sb3 is-bf16 "%r44" "%f2" "%f3")))
-      (if (fx= tile 128)
-        (push-lines! sb4
-          (list (cat "  and.b32 %r40, " row-l ", 7; xor.b32 %r40, %r45, %r40; shl.b32 %r40, %r40, 4;")
-                (cat "  shl.b32 %r52, " row-l ", 8; add.u32 %r40, %r40, %r52; add.u32 %r40, %r40, %r51; add.u32 %r40, %r10, %r40;")
-                "  st.shared.b32 [%r40], %r44;"))
-        (push-lines! sb4
-          (list (cat "  mad.lo.u32 %r40, " row-l ", 144, %r45; add.u32 %r40, %r10, %r40;")
-                "  st.shared.b32 [%r40], %r44;")))))
+  ;; Emits 4 or 8 m16n8k16 MMA statements for one half-step of K.
+  (def- mma-block-stmts ((dt sym) (c-base i64) (two-a bool)) -> (list any)
+    (append (mma4-strip-stmts dt c-base 0 0 nil)
+            (if two-a (mma4-strip-stmts dt (fx+ c-base 16) 4 0 nil) nil)))
 
-  ;; Appends epilogue N-tile blocks ni..n-max-1 (0..3 for tile 32/64, 0..7 for tile 128).
-  (def- push-epi-nis! ((sb !strbuf) (tile i64) (is-bf16 bool) (ni i64) (n-max i64)) -> !strbuf
+  ;; Emits one ldmatrix + MMA half-K step (ks = 0 or 1).
+  (def- kstep-stmts ((tile i64) (is-nt bool) (dt sym) (ks i64)) -> (list any)
+    (let* ((base (cg/c-var 'u32 "ld_stg"))
+           (trans (not is-nt))
+           (ra0 (cg/c-var 'u32 (if (fx= ks 0) "la0" "la2")))
+           (ra1 (cg/c-var 'u32 (if (fx= ks 0) "la1" "la3")))
+           (rb0 (cg/c-var 'u32 (cond ((fx= ks 0) "lb0") ((fx= tile 128) "lb4") (t "lb2"))))
+           (rb1 (cg/c-var 'u32 (cond ((fx= ks 0) "lb1") ((fx= tile 128) "lb5") (t "lb3"))))
+           (rb2 (cg/c-var 'u32 (if (fx= ks 0) "lb2" "lb6")))
+           (rb3 (cg/c-var 'u32 (if (fx= ks 0) "lb3" "lb7")))
+           (as0 (list (cg/c-ra-slot "a" 0) (cg/c-ra-slot "a" 1) (cg/c-ra-slot "a" 2) (cg/c-ra-slot "a" 3)))
+           (as1 (list (cg/c-ra-slot "a" 4) (cg/c-ra-slot "a" 5) (cg/c-ra-slot "a" 6) (cg/c-ra-slot "a" 7)))
+           (bs0 (list (cg/c-ra-slot "b" 0) (cg/c-ra-slot "b" 1) (cg/c-ra-slot "b" 2) (cg/c-ra-slot "b" 3)))
+           (bs1 (list (cg/c-ra-slot "b" 4) (cg/c-ra-slot "b" 5) (cg/c-ra-slot "b" 6) (cg/c-ra-slot "b" 7))))
+      (append
+        (list (cg/c-ldmatrix 'x4 nil (uadd base ra0) as0))
+        (if (fx= tile 32) nil (list (cg/c-ldmatrix 'x4 nil (uadd base ra1) as1)))
+        (list (cg/c-ldmatrix 'x4 trans (uadd base rb0) bs0)
+              (cg/c-ldmatrix 'x4 trans (uadd base rb1) bs1))
+        (mma-block-stmts dt 0 (not (fx= tile 32)))
+        (if (fx= tile 128)
+          (append (list (cg/c-ldmatrix 'x4 trans (uadd base rb2) bs0)
+                        (cg/c-ldmatrix 'x4 trans (uadd base rb3) bs1))
+                  (mma-block-stmts dt 32 t))
+          nil))))
+
+  ;; Builds fast SiLU f32 expression v * rcp.approx.ftz(1.0 + ex2.approx.ftz(v * -log2(e))).
+  (def- silu-expr ((v any)) -> (list any)
+    (let* ((nlog2e (cg/c-bitcast 'f32 'u32 (u32l 3216550459)))
+           (e (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'mul v nlog2e)))
+           (sig (cg/c-math 'rcp-ftz (cg/c-binop 'f32 'add e (cg/c-lit 'f32 1.0)))))
+      (cg/c-binop 'f32 'mul v sig)))
+
+  ;; Emits one epilogue row: add bias, SiLU, pack bf16x2/f16x2, store u32 to smem.
+  (def- epi-srow-stmts ((tile i64) (is-bf16 bool) (row-l any) (c0-idx i64) (c1-idx i64)) -> (list any)
+    (let* ((v0 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "c" c0-idx) (cg/c-var 'f32 "eb0")))
+           (v1 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "c" c1-idx) (cg/c-var 'f32 "eb1")))
+           (s0 (silu-expr (cg/c-var 'f32 "es0")))
+           (s1 (silu-expr (cg/c-var 'f32 "es1")))
+           (pk (if is-bf16 (cg/c-pack-bf16x2 s0 s1) (cg/c-pack-f16x2 s0 s1)))
+           (sm (cg/c-var 'u32 "sm_base"))
+           (dst-addr
+             (if (fx= tile 128)
+               (uadd sm (uadd (uadd (ushl (uxor (cg/c-var 'u32 "er45") (uand row-l 7)) 4) (ushl row-l 8))
+                              (cg/c-var 'u32 "er51")))
+               (uadd sm (cg/c-mad 'u32 row-l (u32l 144) (cg/c-var 'u32 "er45"))))))
+      (list
+        (cg/c-let "es0" 'f32 v0)
+        (cg/c-let "es1" 'f32 v1)
+        (cg/c-st 'shared 'u32 dst-addr pk))))
+
+  ;; Emits epilogue N-tile blocks ni..n-max-1.
+  (def- epi-nis-stmts ((tile i64) (is-bf16 bool) (ni i64) (n-max i64) (acc (list any))) -> (list any)
     (if (fx>= ni n-max)
-      sb
-      (let* ((pfx (cond ((fx= tile 32) "L32_") ((fx= tile 128) "L128_") (t "L_")))
-             (base (if (fx< ni 4) (fx* ni 4) (fx+ 32 (fx* (fx- ni 4) 4))))
-             (c0 (cat "%c" (str base)))
-             (c1 (cat "%c" (str (fx+ base 1))))
-             (c2 (cat "%c" (str (fx+ base 2))))
-             (c3 (cat "%c" (str (fx+ base 3))))
-             (c16 (cat "%c" (str (fx+ base 16))))
-             (c17 (cat "%c" (str (fx+ base 17))))
-             (c18 (cat "%c" (str (fx+ base 18))))
-             (c19 (cat "%c" (str (fx+ base 19))))
-             (nis (str ni))
-             ((sb1 !strbuf)
-              (push-lines! sb
-                (list (cat "  add.s32 %r42, %r46, " nis "*8;")
-                      "  setp.lt.s32 %p12, %r42, %r1;"
-                      (cat "  @!%p12 bra " pfx "en_" nis ";")
-                      "  cvt.u64.s32 %rd12, %r42; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd2, %rd12;"
-                      "  ld.global.nc.b32 %r41, [%rd12];")))
-             ((sb2 !strbuf) (push-bias! sb1 is-bf16))
-             ((sb3 !strbuf)
-              (push-ln! sb2
-                (if (fx= tile 128)
-                  (cat "  add.u32 %r45, %r53, " nis ";")
-                  (cat "  add.u32 %r45, %r51, " nis "*16;"))))
-             ((sb4 !strbuf) (push-epi-srow! sb3 tile is-bf16 "%r47" c0 c1))
-             ((sb5 !strbuf) (push-epi-srow! sb4 tile is-bf16 "%r48" c2 c3))
-             ((sb6 !strbuf) (if (fx= tile 32) sb5 (push-epi-srow! sb5 tile is-bf16 "%r49" c16 c17)))
-             ((sb7 !strbuf) (if (fx= tile 32) sb6 (push-epi-srow! sb6 tile is-bf16 "%r50" c18 c19)))
-             ((sb8 !strbuf) (push-ln! sb7 (cat pfx "en_" nis ":"))))
-        (push-epi-nis! sb8 tile is-bf16 (fx+ ni 1) n-max))))
+      (reverse acc)
+      (let* ((base (if (fx< ni 4) (fx* ni 4) (fx+ 32 (fx* (fx- ni 4) 4))))
+             (col-e (sadd (cg/c-var 's32 "er46") (s32l (fx* ni 8))))
+             (bptr (cg/c-binop 'u64 'add (cg/c-var 'u64 "bias")
+                               (cg/c-binop 'u64 'shl (s32->u64 (cg/c-var 's32 "ecol")) (u32l 1))))
+             (bw (cg/c-var 'u32 "ebw"))
+             (eb0-e (if is-bf16 (cg/c-bf16x2-lo-f32 bw) (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 bw))))
+             (eb1-e (if is-bf16 (cg/c-bf16x2-hi-f32 bw) (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (ushr bw 16)))))
+             (r45-e (if (fx= tile 128) (uadd (cg/c-var 'u32 "er53") (u32l ni))
+                                       (uadd (cg/c-var 'u32 "er51") (u32l (fx* ni 16)))))
+             (blk
+               (cg/c-seq
+                 (list
+                   (cg/c-let "ecol" 's32 col-e)
+                   (cg/c-if (cg/c-cmp 'lt 's32 (cg/c-var 's32 "ecol") (cg/c-var 's32 "n"))
+                            (append
+                              (list
+                                (cg/c-let "ebw" 'u32 (cg/c-ld 'u32 'global-nc bptr))
+                                (cg/c-let "eb0" 'f32 eb0-e)
+                                (cg/c-let "eb1" 'f32 eb1-e)
+                                (cg/c-let "er45" 'u32 r45-e))
+                              (epi-srow-stmts tile is-bf16 (cg/c-var 'u32 "er47") base (fx+ base 1))
+                              (epi-srow-stmts tile is-bf16 (cg/c-var 'u32 "er48") (fx+ base 2) (fx+ base 3))
+                              (if (fx= tile 32) nil
+                                (append (epi-srow-stmts tile is-bf16 (cg/c-var 'u32 "er49") (fx+ base 16) (fx+ base 17))
+                                        (epi-srow-stmts tile is-bf16 (cg/c-var 'u32 "er50") (fx+ base 18) (fx+ base 19)))))
+                            nil)))))
+        (epi-nis-stmts tile is-bf16 (fx+ ni 1) n-max (cons blk acc)))))
 
-  ;; Appends coalesced 16-byte global epilogue stores across row offsets 0, 16, ..., tile-16.
-  (def- push-epi-stores! ((sb !strbuf) (tile i64) (idx i64) (n-rows i64)) -> !strbuf
+  ;; Emits coalesced 16-byte global epilogue stores across row offsets 0, 16, ..., tile-16.
+  (def- epi-stores-stmts ((tile i64) (idx i64) (n-rows i64) (acc (list any))) -> (list any)
     (if (fx>= idx n-rows)
-      sb
-      (let* ((pfx (cond ((fx= tile 32) "L32_") ((fx= tile 128) "L128_") (t "L_")))
-             (roff (str (fx* idx 16)))
-             (lbl (cat pfx "sv" (str idx)))
-             ((sb1 !strbuf)
-              (if (fx= tile 128)
-                (push-lines! sb
-                  (list (cat "  add.s32 %r47, %r46, " roff ";")
-                        "  setp.lt.s32 %p8, %r47, %r0;"
-                        (cat "  @!%p8 bra " lbl ";")
-                        (cat "  add.u32 %r48, %r40, " roff "; and.b32 %r49, %r48, 7; xor.b32 %r49, %r41, %r49; shl.b32 %r49, %r49, 4;")
-                        "  shl.b32 %r48, %r48, 8; add.u32 %r48, %r48, %r49; add.u32 %r48, %r10, %r48;"
-                        "  ld.shared.v4.u32 {%r52, %r53, %r54, %r55}, [%r48];"
-                        "  st.global.v4.u32 [%rd12], {%r52, %r53, %r54, %r55};"
-                        "  add.s64 %rd12, %rd12, %rd14;"
-                        (cat lbl ":")))
-                (push-lines! sb
-                  (list (cat "  add.s32 %r47, %r46, " roff ";")
-                        "  setp.lt.s32 %p8, %r47, %r0;"
-                        (cat "  @!%p8 bra " lbl ";")
-                        (cat "  add.u32 %r48, %r44, " roff "*144;")
-                        "  ld.shared.v4.u32 {%r52, %r53, %r54, %r55}, [%r48];"
-                        "  mul.wide.s32 %rd12, %r47, %r1; add.s64 %rd12, %rd12, %rd13; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd3, %rd12;"
-                        "  st.global.v4.u32 [%rd12], {%r52, %r53, %r54, %r55};"
-                        (cat lbl ":"))))))
-        (push-epi-stores! sb1 tile (fx+ idx 1) n-rows))))
+      (reverse acc)
+      (let* ((roff (fx* idx 16))
+             (sm (cg/c-var 'u32 "sm_base"))
+             (st-one
+               (cg/c-seq
+                 (list
+                   (cg/c-let "grow" 's32 (sadd (cg/c-var 's32 "s_row0") (s32l roff)))
+                   (cg/c-if (cg/c-cmp 'lt 's32 (cg/c-var 's32 "grow") (cg/c-var 's32 "m"))
+                            (if (fx= tile 128)
+                              (list
+                                (cg/c-let "sr" 'u32 (uadd (cg/c-var 'u32 "s_lrow") (u32l roff)))
+                                (cg/c-let "sa" 'u32 (uadd sm (uadd (ushl (cg/c-var 'u32 "sr") 8)
+                                                                   (ushl (uxor (cg/c-var 'u32 "s_lcol") (uand (cg/c-var 'u32 "sr") 7)) 4))))
+                                (cg/c-ldv 'shared 'u32 4 (list "sv0" "sv1" "sv2" "sv3") (cg/c-var 'u32 "sa"))
+                                (cg/c-stv 'global 'u32 4 (cg/c-var 'u64 "gd_ptr")
+                                          (list (cg/c-var 'u32 "sv0") (cg/c-var 'u32 "sv1") (cg/c-var 'u32 "sv2") (cg/c-var 'u32 "sv3")))
+                                (cg/c-set "gd_ptr" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "gd_ptr") (cg/c-var 'u64 "gd_step"))))
+                              (list
+                                (cg/c-let "sa" 'u32 (uadd (cg/c-var 'u32 "s_base") (u32l (fx* roff 144))))
+                                (cg/c-ldv 'shared 'u32 4 (list "sv0" "sv1" "sv2" "sv3") (cg/c-var 'u32 "sa"))
+                                (cg/c-stv 'global 'u32 4
+                                          (half-ptr (cg/c-var 'u64 "d") (cg/c-var 's32 "grow") (cg/c-var 's32 "n") (cg/c-var 's32 "s_gcol"))
+                                          (list (cg/c-var 'u32 "sv0") (cg/c-var 'u32 "sv1") (cg/c-var 'u32 "sv2") (cg/c-var 'u32 "sv3")))))
+                            nil)))))
+        (epi-stores-stmts tile (fx+ idx 1) n-rows (cons st-one acc)))))
 
-  ;; Appends the complete fused bias+SiLU+pack+coalesced-store epilogue for tile 32, 64, or 128.
-  (def- push-epilogue! ((sb !strbuf) (tile i64) (is-bf16 bool)) -> !strbuf
-    (let* ((pfx (cond ((fx= tile 32) "L32_") ((fx= tile 128) "L128_") (t "L_")))
-           (n-ni (if (fx= tile 128) 8 4))
-           (n-sv (cond ((fx= tile 32) 2) ((fx= tile 128) 8) (t 4)))
-           ((sb1 !strbuf)
-            (push-lines! sb
-              (list "  shr.u32 %r40, %r5, 2; and.b32 %r41, %r5, 3; shl.b32 %r41, %r41, 1;"
-                    "  add.s32 %r46, %r7, %r9; add.s32 %r46, %r46, %r41;"
-                    (if (fx= tile 128)
-                      "  shr.u32 %r53, %r9, 3; shl.b32 %r51, %r41, 1;"
-                      "  add.u32 %r51, %r9, %r41; shl.b32 %r51, %r51, 1;")
-                    (if (fx= tile 32)
-                      "  add.u32 %r47, %r8, %r40; add.u32 %r48, %r47, 8;"
-                      "  add.u32 %r47, %r8, %r40; add.u32 %r48, %r47, 8; add.u32 %r49, %r47, 16; add.u32 %r50, %r47, 24;"))))
-           ((sb2 !strbuf) (push-epi-nis! sb1 tile is-bf16 0 n-ni))
-           ((sb3 !strbuf)
-            (push-lines! sb2
-              (if (fx= tile 128)
-                (list "  bar.sync 0;"
-                      "  shr.u32 %r40, %r3, 4; and.b32 %r41, %r3, 15; shl.b32 %r42, %r41, 3; add.s32 %r43, %r7, %r42;"
-                      "  setp.lt.s32 %p9, %r43, %r1;"
-                      (cat "  @!%p9 bra " pfx "edone;")
-                      "  add.s32 %r46, %r6, %r40; cvt.u64.s32 %rd13, %r43;"
-                      "  mul.wide.s32 %rd12, %r46, %r1; add.s64 %rd12, %rd12, %rd13; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd3, %rd12;"
-                      "  cvt.u64.s32 %rd14, %r1; shl.b64 %rd14, %rd14, 5;")
-                (list "  bar.sync 0;"
-                      "  shr.u32 %r40, %r3, 3; and.b32 %r41, %r3, 7; shl.b32 %r42, %r41, 3; add.s32 %r43, %r7, %r42;"
-                      "  setp.lt.s32 %p9, %r43, %r1;"
-                      (cat "  @!%p9 bra " pfx "edone;")
-                      "  shl.b32 %r45, %r41, 4; mad.lo.u32 %r44, %r40, 144, %r45; add.u32 %r44, %r10, %r44;"
-                      "  add.s32 %r46, %r6, %r40; cvt.u64.s32 %rd13, %r43;"))))
-           ((sb4 !strbuf) (push-epi-stores! sb3 tile 0 n-sv)))
-      (push-ln! sb4 (cat pfx "edone:"))))
+  ;; Builds A-tile setup statements (shared offsets, global pointers, and ldmatrix offsets).
+  (def- a-setup-stmts ((tile i64)) -> (list any)
+    (let* ((tid (cg/c-var 'u32 "tid")) (lane (cg/c-var 'u32 "lane"))
+           (bm (cg/c-var 's32 "bm")) (wm (cg/c-var 'u32 "wm"))
+           (p-a (cg/c-var 'u64 "a")) (p-m (cg/c-var 's32 "m")) (p-k (cg/c-var 's32 "k"))
+           (half (if (fx= tile 128) 64 32))
+           (hbytes (if (fx= tile 128) 4096 2048)))
+      (append
+        (list
+          (cg/c-let "ar0" 'u32 (ushr tid 2))
+          (cg/c-let "ac0" 'u32 (uand tid 3))
+          (cg/c-let "sa0" 'u32 (swiz-off (cg/c-var 'u32 "ar0") (cg/c-var 'u32 "ac0") 2 3 0))
+          (cg/c-let "a_row0" 's32 (sadd bm (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "ar0"))))
+          (cg/c-let "pa0" 'bool (cg/c-cmp 'lt 's32 (cg/c-var 's32 "a_row0") p-m))
+          (cg/c-let "ak_col" 's32 (cg/c-bitcast 's32 'u32 (ushl (cg/c-var 'u32 "ac0") 3)))
+          (cg/c-let "ga0" 'u64 (half-ptr p-a (cg/c-var 's32 "a_row0") p-k (cg/c-var 's32 "ak_col"))))
+        (if (fx= tile 32)
+          (list (cg/c-let "sa1" 'u32 (u32l 0)) (cg/c-let "pa1" 'bool (cg/c-cmp 'lt 's32 (s32l 0) (s32l 0)))
+                (cg/c-let "ga1" 'u64 (u64l 0)))
+          (list
+            (cg/c-let "sa1" 'u32 (uadd (cg/c-var 'u32 "sa0") (u32l hbytes)))
+            (cg/c-let "a_row1" 's32 (sadd bm (cg/c-bitcast 's32 'u32 (uadd (cg/c-var 'u32 "ar0") (u32l half)))))
+            (cg/c-let "pa1" 'bool (cg/c-cmp 'lt 's32 (cg/c-var 's32 "a_row1") p-m))
+            (cg/c-let "ga1" 'u64 (half-ptr p-a (cg/c-var 's32 "a_row1") p-k (cg/c-var 's32 "ak_col")))))
+        (list
+          (cg/c-let "lar" 'u32 (uadd wm (uand lane 15)))
+          (cg/c-let "lac" 'u32 (ushr lane 4))
+          (cg/c-let "la0" 'u32 (swiz-off (cg/c-var 'u32 "lar") (cg/c-var 'u32 "lac") 2 3 0))
+          (cg/c-let "la2" 'u32 (swiz-off (cg/c-var 'u32 "lar") (uadd (cg/c-var 'u32 "lac") (u32l 2)) 2 3 0))
+          (cg/c-let "la1" 'u32 (uadd (cg/c-var 'u32 "la0") (u32l 1024)))
+          (cg/c-let "la3" 'u32 (uadd (cg/c-var 'u32 "la2") (u32l 1024)))))))
 
-  ;; Appends kernel entry header, registers, CTA/warp coordinates, and A-tile smem/ldmatrix setup.
-  (def- push-prolog-and-a! ((sb !strbuf) (name str) (tile i64)) -> !strbuf
-    (let* ((ntid (if (fx= tile 128) "256" "128"))
-           (mcta (if (fx= tile 32) "4" "2"))
-           (smem (cond ((fx= tile 32) "12288") ((fx= tile 128) "32768") (t "16384")))
-           (nreg (if (fx= tile 128) "72" "64"))
-           (nc (cond ((fx= tile 32) 16) ((fx= tile 128) 64) (t 32)))
-           (na (if (fx= tile 32) "4" "8"))
-           (cy-sh (cond ((fx= tile 32) "5") ((fx= tile 128) "7") (t "6")))
-           (cx-sh (if (fx= tile 128) "7" "6"))
-           (wm-sh (if (fx= tile 32) "4" "5"))
-           (wn-sh (if (fx= tile 128) "6" "5"))
-           ((sb1 !strbuf)
-            (push-lines! sb
-              (list (cat ".visible .entry " name "(")
-                    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_bias, .param .u64 p_d,"
-                    "  .param .s32 p_m, .param .s32 p_n, .param .s32 p_k"
-                    (cat ") .maxntid " ntid ", 1, 1 .minnctapersm " mcta " {")
-                    (cat "  .shared .align 16 .b8 smem_silu[" smem "];")
-                    (cat "  .reg .pred %p<16>; .reg .b32 %r<" nreg ">; .reg .b64 %rd<16>;")
-                    (cat "  .reg .f32 %c<" (str nc) ">; .reg .f32 %f<8>; .reg .b16 %h<4>;")
-                    (cat "  .reg .b32 %a<" na ">; .reg .b32 %b<8>;")
-                    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_bias]; ld.param.u64 %rd3, [p_d];"
-                    "  ld.param.s32 %r0, [p_m]; ld.param.s32 %r1, [p_n]; ld.param.s32 %r2, [p_k];"
-                    "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;"
-                    (cat "  mov.u32 %r6, %ctaid.y; shl.b32 %r6, %r6, " cy-sh "; mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, " cx-sh ";")
-                    (cat "  shr.u32 %r8, %r4, 1; shl.b32 %r8, %r8, " wm-sh "; and.b32 %r9, %r4, 1; shl.b32 %r9, %r9, " wn-sh ";")
-                    "  mov.u32 %r10, smem_silu; mov.u32 %r39, 0;")))
-           ((sb2 !strbuf) (push-zero-c! sb1 0 nc)))
-      (if (fx= tile 32)
-        (push-lines! sb2
-          '("  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3;"
-            "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;"
-            "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;"
-            "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;"
-            "  shl.b32 %r36, %r31, 3;"
-            "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;"
-            "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;"
-            "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;"
-            "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;"
-            "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;"
-            "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;"))
-        (let ((half (if (fx= tile 128) "64" "32"))
-              (hbytes (if (fx= tile 128) "4096" "2048")))
-          (push-lines! sb2
-            (list (cat "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, " half ";")
-                  "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;"
-                  "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;"
-                  (cat "  add.u32 %r12, %r11, " hbytes ";")
-                  "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;"
-                  "  add.s32 %r35, %r6, %r32; setp.lt.s32 %p1, %r35, %r0;"
-                  "  shl.b32 %r36, %r31, 3;"
-                  "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;"
-                  "  mul.wide.s32 %rd5, %r35, %r2; add.s64 %rd5, %rd5, %rd12; shl.b64 %rd5, %rd5, 1; add.s64 %rd5, %rd0, %rd5;"
-                  "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;"
-                  "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;"
-                  "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;"
-                  "  add.u32 %r21, %r20, 1024;"
-                  "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;"
-                  "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;"
-                  "  add.u32 %r23, %r22, 1024;"))))))
-
-  ;; Appends B-tile smem, global pointer, and ldmatrix offset setup for (tile, is-nt).
-  (def- push-b-setup! ((sb !strbuf) (tile i64) (is-nt bool)) -> !strbuf
-    (cond
-      ((and (not is-nt) (fx= tile 128))
-       (push-lines! sb
-         '("  shr.u32 %r30, %r3, 4; and.b32 %r31, %r3, 15; add.u32 %r32, %r30, 16;"
-           "  and.b32 %r33, %r30, 7; xor.b32 %r33, %r31, %r33;"
-           "  shl.b32 %r13, %r30, 4; add.u32 %r13, %r13, %r33; shl.b32 %r13, %r13, 4; add.u32 %r13, %r13, 8192;"
-           "  add.u32 %r14, %r13, 4096;"
-           "  shl.b32 %r34, %r31, 3; add.s32 %r34, %r7, %r34; setp.lt.s32 %p2, %r34, %r1;"
-           "  mov.s32 %r37, %r30; mov.s32 %r38, %r32;"
-           "  mul.wide.s32 %rd6, %r30, %r1; cvt.u64.s32 %rd12, %r34; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;"
-           "  mul.wide.s32 %rd7, %r32, %r1; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;"
-           "  cvt.u64.s32 %rd8, %r1; shl.b64 %rd8, %rd8, 6;"
-           "  and.b32 %r30, %r5, 15; shr.u32 %r31, %r9, 3; shr.u32 %r32, %r5, 4; add.u32 %r31, %r31, %r32;"
-           "  and.b32 %r33, %r30, 7; shl.b32 %r35, %r30, 4;"
-           "  xor.b32 %r34, %r31, %r33; add.u32 %r24, %r35, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 8192; add.u32 %r60, %r24, 4096;"
-           "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33; add.u32 %r25, %r35, %r34; shl.b32 %r25, %r25, 4; add.u32 %r25, %r25, 8192; add.u32 %r61, %r25, 4096;"
-           "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33; add.u32 %r26, %r35, %r34; shl.b32 %r26, %r26, 4; add.u32 %r26, %r26, 8192; add.u32 %r62, %r26, 4096;"
-           "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33; add.u32 %r27, %r35, %r34; shl.b32 %r27, %r27, 4; add.u32 %r27, %r27, 8192; add.u32 %r63, %r27, 4096;")))
-      ((not is-nt)
-       (let ((boff (if (fx= tile 32) "2048" "4096")))
-         (push-lines! sb
-           (list "  shr.u32 %r30, %r3, 3; and.b32 %r31, %r3, 7; add.u32 %r32, %r30, 16;"
-                 "  and.b32 %r33, %r30, 7; xor.b32 %r33, %r31, %r33;"
-                 (cat "  shl.b32 %r13, %r30, 3; add.u32 %r13, %r13, %r33; shl.b32 %r13, %r13, 4; add.u32 %r13, %r13, " boff ";")
-                 "  add.u32 %r14, %r13, 2048;"
-                 "  shl.b32 %r34, %r31, 3; add.s32 %r34, %r7, %r34; setp.lt.s32 %p2, %r34, %r1;"
-                 "  mov.s32 %r37, %r30; mov.s32 %r38, %r32;"
-                 "  mul.wide.s32 %rd6, %r30, %r1; cvt.u64.s32 %rd12, %r34; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;"
-                 "  mul.wide.s32 %rd7, %r32, %r1; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;"
-                 "  cvt.u64.s32 %rd8, %r1; shl.b64 %rd8, %rd8, 6;"
-                 "  and.b32 %r30, %r5, 15; shr.u32 %r31, %r9, 3; shr.u32 %r32, %r5, 4; add.u32 %r31, %r31, %r32;"
-                 "  and.b32 %r33, %r30, 7; xor.b32 %r34, %r31, %r33;"
-                 (cat "  shl.b32 %r24, %r30, 3; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, " boff ";")
-                 "  add.u32 %r26, %r24, 2048;"
-                 "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;"
-                 (cat "  shl.b32 %r25, %r30, 3; add.u32 %r25, %r25, %r34; shl.b32 %r25, %r25, 4; add.u32 %r25, %r25, " boff ";")
-                 "  add.u32 %r27, %r25, 2048;"))))
-      ((fx= tile 128)
-       (push-lines! sb
-         '("  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 64;"
-           "  add.u32 %r13, %r11, 8192; add.u32 %r14, %r12, 8192;"
-           "  add.s32 %r34, %r7, %r30; setp.lt.s32 %p2, %r34, %r1;"
-           "  add.s32 %r35, %r7, %r32; setp.lt.s32 %p3, %r35, %r1;"
-           "  mul.wide.s32 %rd6, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;"
-           "  mul.wide.s32 %rd7, %r35, %r2; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;"
-           "  mov.u64 %rd8, 64;"
-           "  shr.u32 %r30, %r5, 4; shl.b32 %r30, %r30, 3; and.b32 %r31, %r5, 7; add.u32 %r30, %r30, %r31; add.u32 %r30, %r9, %r30;"
-           "  shr.u32 %r31, %r5, 3; and.b32 %r31, %r31, 1;"
-           "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;"
-           "  shl.b32 %r24, %r30, 2; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 8192;"
-           "  add.u32 %r25, %r24, 1024; add.u32 %r26, %r24, 2048; add.u32 %r27, %r24, 3072;"
-           "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;"
-           "  shl.b32 %r60, %r30, 2; add.u32 %r60, %r60, %r34; shl.b32 %r60, %r60, 4; add.u32 %r60, %r60, 8192;"
-           "  add.u32 %r61, %r60, 1024; add.u32 %r62, %r60, 2048; add.u32 %r63, %r60, 3072;")))
-      (t
-       (let ((boff (if (fx= tile 32) "2048" "4096")))
-         (push-lines! sb
+  ;; Builds B-tile setup statements (shared offsets, global pointers, and ldmatrix offsets).
+  (def- b-setup-stmts ((tile i64) (is-nt bool)) -> (list any)
+    (let ((tid (cg/c-var 'u32 "tid")) (lane (cg/c-var 'u32 "lane"))
+          (bn (cg/c-var 's32 "bn")) (wn (cg/c-var 'u32 "wn"))
+          (p-b (cg/c-var 'u64 "b")) (p-n (cg/c-var 's32 "n")) (p-k (cg/c-var 's32 "k"))
+          (boff (cond ((fx= tile 32) 2048) ((fx= tile 128) 8192) (t 4096))))
+      (cond
+        ((and (not is-nt) (fx= tile 128))
+         (list
+           (cg/c-let "br0" 'u32 (ushr tid 4)) (cg/c-let "bc0" 'u32 (uand tid 15))
+           (cg/c-let "br1" 'u32 (uadd (cg/c-var 'u32 "br0") (u32l 16)))
+           (cg/c-let "sb0" 'u32 (swiz-off (cg/c-var 'u32 "br0") (cg/c-var 'u32 "bc0") 4 7 8192))
+           (cg/c-let "sb1" 'u32 (uadd (cg/c-var 'u32 "sb0") (u32l 4096)))
+           (cg/c-let "bcol" 's32 (sadd bn (cg/c-bitcast 's32 'u32 (ushl (cg/c-var 'u32 "bc0") 3))))
+           (cg/c-let "pb0" 'bool (cg/c-cmp 'lt 's32 (cg/c-var 's32 "bcol") p-n))
+           (cg/c-let "pb1" 'bool (cg/c-var 'bool "pb0"))
+           (cg/c-let "bk0" 's32 (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "br0")))
+           (cg/c-let "bk1" 's32 (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "br1")))
+           (cg/c-let "gb0" 'u64 (half-ptr p-b (cg/c-var 's32 "bk0") p-n (cg/c-var 's32 "bcol")))
+           (cg/c-let "gb1" 'u64 (half-ptr p-b (cg/c-var 's32 "bk1") p-n (cg/c-var 's32 "bcol")))
+           (cg/c-let "gb_step" 'u64 (cg/c-binop 'u64 'shl (s32->u64 p-n) (u32l 6)))
+           (cg/c-let "lbr" 'u32 (uand lane 15))
+           (cg/c-let "lbc" 'u32 (uadd (ushr wn 3) (ushr lane 4)))
+           (cg/c-let "lb0" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (cg/c-var 'u32 "lbc") 4 7 8192))
+           (cg/c-let "lb4" 'u32 (uadd (cg/c-var 'u32 "lb0") (u32l 4096)))
+           (cg/c-let "lb1" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (uadd (cg/c-var 'u32 "lbc") (u32l 2)) 4 7 8192))
+           (cg/c-let "lb5" 'u32 (uadd (cg/c-var 'u32 "lb1") (u32l 4096)))
+           (cg/c-let "lb2" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (uadd (cg/c-var 'u32 "lbc") (u32l 4)) 4 7 8192))
+           (cg/c-let "lb6" 'u32 (uadd (cg/c-var 'u32 "lb2") (u32l 4096)))
+           (cg/c-let "lb3" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (uadd (cg/c-var 'u32 "lbc") (u32l 6)) 4 7 8192))
+           (cg/c-let "lb7" 'u32 (uadd (cg/c-var 'u32 "lb3") (u32l 4096)))))
+        ((not is-nt)
+         (list
+           (cg/c-let "br0" 'u32 (ushr tid 3)) (cg/c-let "bc0" 'u32 (uand tid 7))
+           (cg/c-let "br1" 'u32 (uadd (cg/c-var 'u32 "br0") (u32l 16)))
+           (cg/c-let "sb0" 'u32 (swiz-off (cg/c-var 'u32 "br0") (cg/c-var 'u32 "bc0") 3 7 boff))
+           (cg/c-let "sb1" 'u32 (uadd (cg/c-var 'u32 "sb0") (u32l 2048)))
+           (cg/c-let "bcol" 's32 (sadd bn (cg/c-bitcast 's32 'u32 (ushl (cg/c-var 'u32 "bc0") 3))))
+           (cg/c-let "pb0" 'bool (cg/c-cmp 'lt 's32 (cg/c-var 's32 "bcol") p-n))
+           (cg/c-let "pb1" 'bool (cg/c-var 'bool "pb0"))
+           (cg/c-let "bk0" 's32 (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "br0")))
+           (cg/c-let "bk1" 's32 (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "br1")))
+           (cg/c-let "gb0" 'u64 (half-ptr p-b (cg/c-var 's32 "bk0") p-n (cg/c-var 's32 "bcol")))
+           (cg/c-let "gb1" 'u64 (half-ptr p-b (cg/c-var 's32 "bk1") p-n (cg/c-var 's32 "bcol")))
+           (cg/c-let "gb_step" 'u64 (cg/c-binop 'u64 'shl (s32->u64 p-n) (u32l 6)))
+           (cg/c-let "lbr" 'u32 (uand lane 15))
+           (cg/c-let "lbc" 'u32 (uadd (ushr wn 3) (ushr lane 4)))
+           (cg/c-let "lb0" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (cg/c-var 'u32 "lbc") 3 7 boff))
+           (cg/c-let "lb2" 'u32 (uadd (cg/c-var 'u32 "lb0") (u32l 2048)))
+           (cg/c-let "lb1" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (uadd (cg/c-var 'u32 "lbc") (u32l 2)) 3 7 boff))
+           (cg/c-let "lb3" 'u32 (uadd (cg/c-var 'u32 "lb1") (u32l 2048)))
+           (cg/c-let "lb4" 'u32 (u32l 0)) (cg/c-let "lb5" 'u32 (u32l 0))
+           (cg/c-let "lb6" 'u32 (u32l 0)) (cg/c-let "lb7" 'u32 (u32l 0))))
+        (t
+         (let ((half (if (fx= tile 128) 64 32)) (hbytes (if (fx= tile 128) 4096 2048)))
            (append
-             (if (fx= tile 32)
-               '("  shr.u32 %r30, %r3, 2; add.u32 %r32, %r30, 32;"
-                 "  add.u32 %r13, %r11, 2048; add.u32 %r14, %r13, 2048;")
-               '("  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 32;"
-                 "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;"
-                 "  shl.b32 %r13, %r30, 2; add.u32 %r13, %r13, %r33; shl.b32 %r13, %r13, 4; add.u32 %r13, %r13, 4096;"
-                 "  add.u32 %r14, %r13, 2048;"))
-             (list "  add.s32 %r34, %r7, %r30; setp.lt.s32 %p2, %r34, %r1;"
-                   "  add.s32 %r35, %r7, %r32; setp.lt.s32 %p3, %r35, %r1;"
-                   "  mul.wide.s32 %rd6, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;"
-                   "  mul.wide.s32 %rd7, %r35, %r2; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;"
-                   "  mov.u64 %rd8, 64;"
-                   "  shr.u32 %r30, %r5, 4; shl.b32 %r30, %r30, 3; and.b32 %r31, %r5, 7; add.u32 %r30, %r30, %r31; add.u32 %r30, %r9, %r30;"
-                   "  shr.u32 %r31, %r5, 3; and.b32 %r31, %r31, 1;"
-                   "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;"
-                   (cat "  shl.b32 %r24, %r30, 2; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, " boff ";")
-                   "  add.u32 %r25, %r24, 1024;"
-                   "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;"
-                   (cat "  shl.b32 %r26, %r30, 2; add.u32 %r26, %r26, %r34; shl.b32 %r26, %r26, 4; add.u32 %r26, %r26, " boff ";")
-                   "  add.u32 %r27, %r26, 1024;")))))))
+             (list
+               (cg/c-let "br0" 'u32 (ushr tid 2))
+               (cg/c-let "br1" 'u32 (uadd (cg/c-var 'u32 "br0") (u32l half)))
+               (cg/c-let "sb0" 'u32 (uadd (cg/c-var 'u32 "sa0") (u32l boff)))
+               (cg/c-let "sb1" 'u32 (uadd (cg/c-var 'u32 "sb0") (u32l hbytes)))
+               (cg/c-let "b_row0" 's32 (sadd bn (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "br0"))))
+               (cg/c-let "b_row1" 's32 (sadd bn (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "br1"))))
+               (cg/c-let "pb0" 'bool (cg/c-cmp 'lt 's32 (cg/c-var 's32 "b_row0") p-n))
+               (cg/c-let "pb1" 'bool (cg/c-cmp 'lt 's32 (cg/c-var 's32 "b_row1") p-n))
+               (cg/c-let "bk0" 's32 (s32l 0)) (cg/c-let "bk1" 's32 (s32l 0))
+               (cg/c-let "gb0" 'u64 (half-ptr p-b (cg/c-var 's32 "b_row0") p-k (cg/c-var 's32 "ak_col")))
+               (cg/c-let "gb1" 'u64 (half-ptr p-b (cg/c-var 's32 "b_row1") p-k (cg/c-var 's32 "ak_col")))
+               (cg/c-let "gb_step" 'u64 (u64l 64))
+               (cg/c-let "lbr" 'u32 (uadd wn (uadd (ushl (ushr lane 4) 3) (uand lane 7))))
+               (cg/c-let "lbc" 'u32 (uand (ushr lane 3) 1))
+               (cg/c-let "lb0" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (cg/c-var 'u32 "lbc") 2 3 boff))
+               (cg/c-let "lb1" 'u32 (uadd (cg/c-var 'u32 "lb0") (u32l 1024))))
+             (if (fx= tile 128)
+               (list
+                 (cg/c-let "lb2" 'u32 (uadd (cg/c-var 'u32 "lb0") (u32l 2048)))
+                 (cg/c-let "lb3" 'u32 (uadd (cg/c-var 'u32 "lb0") (u32l 3072)))
+                 (cg/c-let "lb4" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (uadd (cg/c-var 'u32 "lbc") (u32l 2)) 2 3 boff))
+                 (cg/c-let "lb5" 'u32 (uadd (cg/c-var 'u32 "lb4") (u32l 1024)))
+                 (cg/c-let "lb6" 'u32 (uadd (cg/c-var 'u32 "lb4") (u32l 2048)))
+                 (cg/c-let "lb7" 'u32 (uadd (cg/c-var 'u32 "lb4") (u32l 3072))))
+               (list
+                 (cg/c-let "lb2" 'u32 (swiz-off (cg/c-var 'u32 "lbr") (uadd (cg/c-var 'u32 "lbc") (u32l 2)) 2 3 boff))
+                 (cg/c-let "lb3" 'u32 (uadd (cg/c-var 'u32 "lb2") (u32l 1024)))
+                 (cg/c-let "lb4" 'u32 (u32l 0)) (cg/c-let "lb5" 'u32 (u32l 0))
+                 (cg/c-let "lb6" 'u32 (u32l 0)) (cg/c-let "lb7" 'u32 (u32l 0))))))))))
 
-  ;; Appends one double-buffered async-copy batch for A and B tiles.
-  (def- push-cp-batch! ((sb !strbuf) (tile i64) (is-nt bool)) -> !strbuf
-    (let* (((sb1 !strbuf) (push-cp16! sb "%p0" "%p6" "%r55" "%r11" "%rd4"))
-           ((sb2 !strbuf) (if (fx= tile 32) sb1 (push-cp16! sb1 "%p1" "%p6" "%r55" "%r12" "%rd5")))
-           ((sb3 !strbuf)
-            (if is-nt
-              (push-cp16! sb2 "%p2" "%p6" "%r55" "%r13" "%rd6")
-              (push-cp16! sb2 "%p2" "%p4" "%r55" "%r13" "%rd6"))))
-      (if is-nt
-        (push-cp16! sb3 "%p3" "%p6" "%r55" "%r14" "%rd7")
-        (push-cp16! sb3 "%p2" "%p5" "%r55" "%r14" "%rd7"))))
+  ;; Builds the double-buffered K-loop statements.
+  (def- kloop-stmts ((tile i64) (is-nt bool) (dt sym)) -> (list any)
+    (let* ((p-k (cg/c-var 's32 "k"))
+           (sm (cg/c-var 'u32 "sm_base"))
+           (v-st (cg/c-var 'u32 "stg_off"))
+           (v-kk (cg/c-var 's32 "kk"))
+           (flip-e (cond ((fx= tile 32) (cg/c-binop 'u32 'sub (u32l 6144) v-st))
+                         ((fx= tile 128) (uxor v-st (u32l 16384)))
+                         (t (uxor v-st (u32l 8192))))))
+      (list
+        (cg/c-if (cg/c-cmp 'gt 's32 p-k (s32l 0))
+          (append
+            (list
+              (cg/c-let "kk" 's32 (s32l 0))
+              (cg/c-let "stg_off" 'u32 (u32l 0))
+              (cg/c-let "cp_stg" 'u32 sm)
+              (cg/c-let "pka" 'bool (cg/c-cmp 'lt 's32 (cg/c-var 's32 "ak_col") p-k))
+              (cg/c-let "pkb0" 'bool (if is-nt (cg/c-var 'bool "pka") (cg/c-cmp 'lt 's32 (cg/c-var 's32 "bk0") p-k)))
+              (cg/c-let "pkb1" 'bool (if is-nt (cg/c-var 'bool "pka") (cg/c-cmp 'lt 's32 (cg/c-var 's32 "bk1") p-k))))
+            (cp-batch-stmts tile is-nt)
+            (list
+              (cg/c-cp-commit)
+              (cg/c-while (cg/c-cmp 'lt 's32 v-kk p-k)
+                (append
+                  (list
+                    (cg/c-let "knxt" 's32 (sadd v-kk (s32l 32)))
+                    (cg/c-if (cg/c-cmp 'lt 's32 (cg/c-var 's32 "knxt") p-k)
+                             (append
+                               (list
+                                 (cg/c-set "ga0" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "ga0") (u64l 64))))
+                               (if (fx= tile 32) nil
+                                 (list (cg/c-set "ga1" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "ga1") (u64l 64)))))
+                               (list
+                                 (cg/c-set "gb0" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "gb0") (cg/c-var 'u64 "gb_step")))
+                                 (cg/c-set "gb1" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "gb1") (cg/c-var 'u64 "gb_step")))
+                                 (cg/c-set "cp_stg" 'u32 (uadd sm flip-e))
+                                 (cg/c-set "pka" 'bool (cg/c-cmp 'lt 's32 (sadd (cg/c-var 's32 "knxt") (cg/c-var 's32 "ak_col")) p-k)))
+                               (if is-nt nil
+                                 (list (cg/c-set "pkb0" 'bool (cg/c-cmp 'lt 's32 (sadd (cg/c-var 's32 "knxt") (cg/c-var 's32 "bk0")) p-k))
+                                       (cg/c-set "pkb1" 'bool (cg/c-cmp 'lt 's32 (sadd (cg/c-var 's32 "knxt") (cg/c-var 's32 "bk1")) p-k))))
+                               (cp-batch-stmts tile is-nt)
+                               (list (cg/c-cp-commit) (cg/c-cp-wait 1)))
+                             (list (cg/c-cp-wait 0)))
+                    (cg/c-sync 0)
+                    (cg/c-let "ld_stg" 'u32 (uadd sm v-st)))
+                  (kstep-stmts tile is-nt dt 0)
+                  (kstep-stmts tile is-nt dt 1)
+                  (list
+                    (cg/c-sync 0)
+                    (cg/c-set "stg_off" 'u32 flip-e)
+                    (cg/c-set "kk" 's32 (sadd v-kk (s32l 32))))))
+              (cg/c-cp-wait 0)))
+          nil))))
 
-  ;; Appends one ldmatrix + MMA half-K step (ks = 0 or 1).
-  (def- push-kstep! ((sb !strbuf) (tile i64) (is-nt bool) (dt str) (ks i64)) -> !strbuf
-    (let* ((b-op (if is-nt "ldmatrix.sync.aligned.m8n8.x4.shared.b16" "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"))
-           (ra0 (if (fx= ks 0) "%r20" "%r22"))
-           (ra1 (if (fx= ks 0) "%r21" "%r23"))
-           (rb0
-             (cond
-               ((fx= ks 0) "%r24")
-               ((fx= tile 128) "%r60")
-               (t "%r26")))
-           (rb1
-             (cond
-               ((fx= ks 0) "%r25")
-               ((fx= tile 128) "%r61")
-               (t "%r27")))
-           (rb2 (if (fx= ks 0) "%r26" "%r62"))
-           (rb3 (if (fx= ks 0) "%r27" "%r63"))
-           ((sb1 !strbuf) (push-ln! sb (cat "  add.u32 %r59, %r58, " ra0 "; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];")))
-           ((sb2 !strbuf) (if (fx= tile 32) sb1 (push-ln! sb1 (cat "  add.u32 %r59, %r58, " ra1 "; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];"))))
-           ((sb3 !strbuf)
-            (push-lines! sb2
-              (list (cat "  add.u32 %r59, %r58, " rb0 "; " b-op " {%b0,%b1,%b2,%b3}, [%r59];")
-                    (cat "  add.u32 %r59, %r58, " rb1 "; " b-op " {%b4,%b5,%b6,%b7}, [%r59];"))))
-           ((sb4 !strbuf) (push-mma-block! sb3 dt 0 (not (fx= tile 32)))))
-      (if (fx= tile 128)
-        (let (((sb5 !strbuf)
-               (push-lines! sb4
-                 (list (cat "  add.u32 %r59, %r58, " rb2 "; " b-op " {%b0,%b1,%b2,%b3}, [%r59];")
-                       (cat "  add.u32 %r59, %r58, " rb3 "; " b-op " {%b4,%b5,%b6,%b7}, [%r59];")))))
-          (push-mma-block! sb5 dt 32 t))
-        sb4)))
+  ;; Builds epilogue statements (bias+SiLU+pack to smem + coalesced 16B global stores).
+  (def- epilogue-stmts ((tile i64) (is-bf16 bool)) -> (list any)
+    (let* ((lane (cg/c-var 'u32 "lane")) (tid (cg/c-var 'u32 "tid"))
+           (bm (cg/c-var 's32 "bm")) (bn (cg/c-var 's32 "bn"))
+           (wm (cg/c-var 'u32 "wm")) (wn (cg/c-var 'u32 "wn"))
+           (n-ni (if (fx= tile 128) 8 4))
+           (n-sv (cond ((fx= tile 32) 2) ((fx= tile 128) 8) (t 4))))
+      (append
+        (list
+          (cg/c-let "er40" 'u32 (ushr lane 2))
+          (cg/c-let "er41" 'u32 (ushl (uand lane 3) 1))
+          (cg/c-let "er46" 's32 (sadd (sadd bn (cg/c-bitcast 's32 'u32 wn)) (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "er41"))))
+          (cg/c-let "er53" 'u32 (ushr wn 3))
+          (cg/c-let "er51" 'u32 (if (fx= tile 128) (ushl (cg/c-var 'u32 "er41") 1)
+                                                   (ushl (uadd wn (cg/c-var 'u32 "er41")) 1)))
+          (cg/c-let "er47" 'u32 (uadd wm (cg/c-var 'u32 "er40")))
+          (cg/c-let "er48" 'u32 (uadd (cg/c-var 'u32 "er47") (u32l 8)))
+          (cg/c-let "er49" 'u32 (uadd (cg/c-var 'u32 "er47") (u32l 16)))
+          (cg/c-let "er50" 'u32 (uadd (cg/c-var 'u32 "er47") (u32l 24))))
+        (epi-nis-stmts tile is-bf16 0 n-ni nil)
+        (list
+          (cg/c-sync 0)
+          (cg/c-let "s_lrow" 'u32 (ushr tid (if (fx= tile 128) 4 3)))
+          (cg/c-let "s_lcol" 'u32 (uand tid (if (fx= tile 128) 15 7)))
+          (cg/c-let "s_gcol" 's32 (sadd bn (cg/c-bitcast 's32 'u32 (ushl (cg/c-var 'u32 "s_lcol") 3))))
+          (cg/c-if (cg/c-cmp 'lt 's32 (cg/c-var 's32 "s_gcol") (cg/c-var 's32 "n"))
+                   (append
+                     (list
+                       (cg/c-let "s_row0" 's32 (sadd bm (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "s_lrow"))))
+                       (cg/c-let "sv0" 'u32 (u32l 0)) (cg/c-let "sv1" 'u32 (u32l 0))
+                       (cg/c-let "sv2" 'u32 (u32l 0)) (cg/c-let "sv3" 'u32 (u32l 0)))
+                     (if (fx= tile 128)
+                       (list
+                         (cg/c-let "gd_ptr" 'u64 (half-ptr (cg/c-var 'u64 "d") (cg/c-var 's32 "s_row0") (cg/c-var 's32 "n") (cg/c-var 's32 "s_gcol")))
+                         (cg/c-let "gd_step" 'u64 (cg/c-binop 'u64 'shl (s32->u64 (cg/c-var 's32 "n")) (u32l 5))))
+                       (list
+                         (cg/c-let "s_base" 'u32 (uadd (cg/c-var 'u32 "sm_base")
+                                                       (cg/c-mad 'u32 (cg/c-var 'u32 "s_lrow") (u32l 144) (ushl (cg/c-var 'u32 "s_lcol") 4))))))
+                     (epi-stores-stmts tile 0 n-sv nil))
+                   nil)))))
 
-  ;; Appends the double-buffered K-loop (prefetch, async copy, sync, ldmatrix+MMA).
-  (def- push-kloop! ((sb !strbuf) (tile i64) (is-nt bool) (dt str)) -> !strbuf
-    (let* ((pfx (cond ((fx= tile 32) "L32_") ((fx= tile 128) "L128_") (t "L_")))
-           (flip-next (cond ((fx= tile 32) "  sub.u32 %r54, 6144, %r53; add.u32 %r55, %r10, %r54;")
-                            ((fx= tile 128) "  xor.b32 %r54, %r53, 16384; add.u32 %r55, %r10, %r54;")
-                            (t "  xor.b32 %r54, %r53, 8192; add.u32 %r55, %r10, %r54;")))
-           (flip-cur (cond ((fx= tile 32) "  sub.u32 %r53, 6144, %r53;")
-                           ((fx= tile 128) "  xor.b32 %r53, %r53, 16384;")
-                           (t "  xor.b32 %r53, %r53, 8192;")))
-           ((sb1 !strbuf)
-            (push-lines! sb
-              (if is-nt
-                '("  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;"
-                  "  setp.lt.s32 %p6, %r36, %r2;")
-                '("  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;"
-                  "  setp.lt.s32 %p6, %r36, %r2;"
-                  "  setp.lt.s32 %p4, %r37, %r2; setp.lt.s32 %p5, %r38, %r2;"))))
-           ((sb2 !strbuf) (push-cp-batch! sb1 tile is-nt))
-           ((sb3 !strbuf)
-            (push-lines! sb2
-              (list "  cp.async.commit_group;"
-                    (cat pfx "kloop:")
-                    "  add.s32 %r56, %r52, 32;"
-                    "  setp.lt.s32 %p13, %r56, %r2;"
-                    (cat "  @!%p13 bra " pfx "kwait0;")
-                    (if (fx= tile 32) "  add.s64 %rd4, %rd4, 64;" "  add.s64 %rd4, %rd4, 64; add.s64 %rd5, %rd5, 64;")
-                    "  add.s64 %rd6, %rd6, %rd8; add.s64 %rd7, %rd7, %rd8;"
-                    flip-next
-                    "  add.s32 %r57, %r56, %r36; setp.lt.s32 %p6, %r57, %r2;")))
-           ((sb4 !strbuf)
-            (if is-nt
-              sb3
-              (push-lines! sb3
-                '("  add.s32 %r57, %r56, %r37; setp.lt.s32 %p4, %r57, %r2;"
-                  "  add.s32 %r57, %r56, %r38; setp.lt.s32 %p5, %r57, %r2;"))))
-           ((sb5 !strbuf) (push-cp-batch! sb4 tile is-nt))
-           ((sb6 !strbuf)
-            (push-lines! sb5
-              (list "  cp.async.commit_group;"
-                    "  cp.async.wait_group 1;"
-                    (cat "  bra " pfx "ksync;")
-                    (cat pfx "kwait0:")
-                    "  cp.async.wait_group 0;"
-                    (cat pfx "ksync:")
-                    "  bar.sync 0;"
-                    "  add.u32 %r58, %r10, %r53;")))
-           ((sb7 !strbuf) (push-kstep! sb6 tile is-nt dt 0))
-           ((sb8 !strbuf) (push-kstep! sb7 tile is-nt dt 1)))
-      (push-lines! sb8
-        (list "  bar.sync 0;"
-              flip-cur
-              "  add.s32 %r52, %r52, 32;"
-              "  setp.lt.s32 %p14, %r52, %r2;"
-              (cat "  @%p14 bra " pfx "kloop;")))))
-
-  ;; Emits one complete CR9 fused GEMM+bias+SiLU kernel parameterized by tile, dtype, and layout.
-  (def- push-cr9-kernel! ((sb !strbuf) (tile i64) (is-bf16 bool) (is-nt bool)) -> !strbuf
-    (let* ((dt (if is-bf16 "bf16" "f16"))
+  ;; Builds one CR9 fused GEMM+bias+SiLU CabiKernel parameterized by tile, dtype, and layout.
+  (def- k-cr9-silu ((tile i64) (is-bf16 bool) (is-nt bool)) -> cg/CabiKernel
+    (let* ((dt (if is-bf16 'bf16 'f16))
            (ts (if (fx= tile 64) "" (str tile)))
-           (ls (if is-nt "nt" "nn"))
-           (name (cat "alien_cr9_gemm" ts "_silu_bias_" dt "_" ls))
-           ((sb1 !strbuf) (push-prolog-and-a! sb name tile))
-           ((sb2 !strbuf) (push-b-setup! sb1 tile is-nt))
-           ((sb3 !strbuf) (push-kloop! sb2 tile is-nt dt))
-           ((sb4 !strbuf) (push-epilogue! sb3 tile is-bf16)))
-      (push-lines! sb4 '("  ret;" "}"))))
+           (name (cat "alien_cr9_gemm" ts "_silu_bias_" (if is-bf16 "bf16" "f16") "_" (if is-nt "nt" "nn")))
+           (ntid (if (fx= tile 128) 256 128))
+           (mcta (if (fx= tile 32) 4 2))
+           (smem (cond ((fx= tile 32) 12288) ((fx= tile 128) 32768) (t 16384)))
+           (nc (cond ((fx= tile 32) 16) ((fx= tile 128) 64) (t 32)))
+           (na (if (fx= tile 32) 4 8))
+           (cy-sh (cond ((fx= tile 32) 5) ((fx= tile 128) 7) (t 6)))
+           (cx-sh (if (fx= tile 128) 7 6))
+           (wm-sh (if (fx= tile 32) 4 5))
+           (wn-sh (if (fx= tile 128) 6 5))
+           (ps (list (cg/cparam-ptr "a") (cg/cparam-ptr "b") (cg/cparam-ptr "bias") (cg/cparam-ptr "d")
+                     (cg/cparam-scalar "m" 's32) (cg/cparam-scalar "n" 's32) (cg/cparam-scalar "k" 's32)))
+           (body
+             (append
+               (list
+                 (cg/c-reg-array "c" 'f32 nc)
+                 (cg/c-reg-array "a" 'b32 na)
+                 (cg/c-reg-array "b" 'b32 8)
+                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+                 (cg/c-let "warp" 'u32 (ushr (cg/c-var 'u32 "tid") 5))
+                 (cg/c-let "lane" 'u32 (uand (cg/c-var 'u32 "tid") 31))
+                 (cg/c-let "bm" 's32 (cg/c-bitcast 's32 'u32 (ushl (cg/c-coord 'bid-y) cy-sh)))
+                 (cg/c-let "bn" 's32 (cg/c-bitcast 's32 'u32 (ushl (cg/c-coord 'bid-x) cx-sh)))
+                 (cg/c-let "wm" 'u32 (ushl (ushr (cg/c-var 'u32 "warp") 1) wm-sh))
+                 (cg/c-let "wn" 'u32 (ushl (uand (cg/c-var 'u32 "warp") 1) wn-sh))
+                 (cg/c-let "sm_base" 'u32 (cg/c-smem-base "smem_silu")))
+               (zero-acc-stmts 0 nc nil)
+               (a-setup-stmts tile)
+               (b-setup-stmts tile is-nt)
+               (kloop-stmts tile is-nt dt)
+               (epilogue-stmts tile is-bf16))))
+      (cg/with-minnctapersm
+        (cg/make-cabikernel name ps (list ntid 1 1) nil (list (cg/csmem-static "smem_silu" 16 smem)) body)
+        mcta)))
 
-  ;; Emits all 4 (dtype x layout) variants for one CTA tile size.
-  (def- push-tile-variants! ((sb !strbuf) (tile i64)) -> !strbuf
-    (let* (((sb1 !strbuf) (push-cr9-kernel! sb tile t nil))
-           ((sb2 !strbuf) (push-cr9-kernel! sb1 tile t t))
-           ((sb3 !strbuf) (push-cr9-kernel! sb2 tile nil nil)))
-      (push-cr9-kernel! sb3 tile nil t)))
+  ;; Returns all 4 (dtype x layout) CabiKernels for one CTA tile size.
+  (def- tile-variants ((tile i64)) -> (list cg/CabiKernel)
+    (list (k-cr9-silu tile t nil)
+          (k-cr9-silu tile t t)
+          (k-cr9-silu tile nil nil)
+          (k-cr9-silu tile nil t)))
 
   ;; Emits the complete PTX 7.1 sm_80 module for all 12 CR9 fused GEMM+bias+SiLU kernels.
   (def emit-cublaslt-silu-ptx () -> str
-    (let* (((sb0 !strbuf) (strbuf-new 290000))
-           ((sb1 !strbuf) (push-lines! sb0 '(".version 7.1" ".target sm_80" ".address_size 64")))
-           ((sb2 !strbuf) (push-tile-variants! sb1 32))
-           ((sb3 !strbuf) (push-tile-variants! sb2 64))
-           ((sb4 !strbuf) (push-tile-variants! sb3 128)))
-      (strbuf-to-str sb4)))
+    (let* ((ks (append (tile-variants 32) (append (tile-variants 64) (tile-variants 128))))
+           (res (cg/emit-cabi-module-ver 'sm_80 "7.1" ks)))
+      (if (eq (car res) 'ok)
+        (let* ((ptx (cdr res))
+               (vr (cg/verify-cabi-ptx ptx)))
+          (if (eq (car vr) 'ok)
+            ptx
+            (error (cat "emit_cublaslt_silu verify-cabi-ptx failed: " (str (cdr vr))))))
+        (error (cat "emit_cublaslt_silu emit-cabi-module failed: " (str (cdr res)))))))
+
+  ;; Appends s followed by LF to sb.
+  (def- push-ln! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+
+  ;; Appends each string in lines followed by LF to sb in O(N).
+  (def- push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
+    (if (null lines) sb (push-lines! (push-ln! sb (car lines)) (cdr lines))))
 
   ;; Emits the C11 overlay header defining RT_CR9_SILU_GEMM_PTX.
   (def emit-cublaslt-silu-ptx-header () -> str

@@ -19,11 +19,6 @@
     (let ((r (cg/cabi-module-header target ver smems)))
       (if (eq (car r) 'ok) (cdr r) (error (cat "emit_sm90a_wgmma: " (cdr r))))))
 
-  ;; Emits the extern dynamic shared memory declaration line cleanly via cabi-extern-smem-decl.
-  (def- dyn-smem-decl () -> str
-    (let ((r (cg/cabi-extern-smem-decl (cg/csmem-extern "dyn_smem" 1024))))
-      (if (eq (car r) 'ok) (cdr r) (error (cat "emit_sm90a_wgmma: " (cdr r))))))
-
   ;; Emits all 4 head dimensions (64, 128, 192, 256) of sm_90a jagged attention for one (dt, out-dt) pair.
   (def- push-90a-attn-dims! ((sb !strbuf) (dt str) (out-dt str) (dims (list i64))) -> !strbuf
     (if (null dims)
@@ -55,23 +50,19 @@
   (def- emit-fb-ptx ((arch str)) -> str
     (let* ((dims '(64 128 192 256))
            (is-sm80 (equal arch "sm_80"))
+           (smems (list (cg/csmem-extern "dyn_smem" 1024)))
            ((sb0 !strbuf) (strbuf-new 1441792))
            ((sb1 !strbuf)
-            (strbuf-push-str! sb0
-              (if is-sm80
-                (mod-hdr 'sm_80 "7.8" nil)
-                (mod-hdr 'sm_89 "8.4" (list (cg/csmem-extern "dyn_smem" 1024))))))
-           ((sb2 !strbuf) (if is-sm80 (c/push-sw-ofp8-funcs! sb1) sb1))
-           ((sb3 !strbuf) (if is-sm80 (strbuf-push-str! sb2 (dyn-smem-decl)) sb2))
-           ((sb4 !strbuf) (push-fb-attn-dims! sb3 "bf16" "bf16" arch dims))
-           ((sb5 !strbuf) (push-fb-attn-dims! sb4 "e4m3" "bf16" arch dims))
-           ((sb6 !strbuf) (push-fb-attn-dims! sb5 "e4m3" "e4m3" arch dims))
-           ((sb7 !strbuf) (fbg/emit-fb-grouped-gemm! sb6 "bf16" arch "bf16"))
-           ((sb8 !strbuf) (fbg/emit-fb-grouped-gemm! sb7 "bf16" arch "f32"))
-           ((sb9 !strbuf) (fbg/emit-fb-grouped-gemm! sb8 "e4m3" arch "bf16"))
-           ((sb10 !strbuf) (fbg/emit-fb-grouped-gemm! sb9 "e4m3" arch "f32"))
-           ((sb11 !strbuf) (fbg/emit-fb-grouped-gemm! sb10 "e4m3" arch "e4m3")))
-      (strbuf-to-str sb11)))
+            (strbuf-push-str! sb0 (if is-sm80 (mod-hdr 'sm_80 "7.8" smems) (mod-hdr 'sm_89 "8.4" smems))))
+           ((sb2 !strbuf) (push-fb-attn-dims! sb1 "bf16" "bf16" arch dims))
+           ((sb3 !strbuf) (push-fb-attn-dims! sb2 "e4m3" "bf16" arch dims))
+           ((sb4 !strbuf) (push-fb-attn-dims! sb3 "e4m3" "e4m3" arch dims))
+           ((sb5 !strbuf) (fbg/emit-fb-grouped-gemm! sb4 "bf16" arch "bf16"))
+           ((sb6 !strbuf) (fbg/emit-fb-grouped-gemm! sb5 "bf16" arch "f32"))
+           ((sb7 !strbuf) (fbg/emit-fb-grouped-gemm! sb6 "e4m3" arch "bf16"))
+           ((sb8 !strbuf) (fbg/emit-fb-grouped-gemm! sb7 "e4m3" arch "f32"))
+           ((sb9 !strbuf) (fbg/emit-fb-grouped-gemm! sb8 "e4m3" arch "e4m3")))
+      (strbuf-to-str sb9)))
 
   ;; Emits the complete Ada/Blackwell sm_89 native FP8 fallback PTX module.
   (def emit-sm89-wgmma-fb-ptx () -> str

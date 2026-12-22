@@ -1,83 +1,91 @@
-;;; ext/ml/hopper/h100_b2_embed_rope.aln -- Pure-Alien Hopper sm_90a QKV Split + RoPE D=64 PTX 8.5.
+;;; ext/ml/hopper/h100_b2_embed_rope.aln -- Pure-Alien GIR Hopper sm_90a QKV Split + RoPE D=64 PTX 8.5.
 ;;;
-;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Emits k_h100_qkv_rope_d64_bf16 (256T,
-;;; mincta=4, 64-bit indexed fused QKV split and RoPE rotation for head_dim=64 in BF16).
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local, zero bra.uni). Builds
+;;; k_h100_qkv_rope_d64_bf16 (256T, mincta=4, 64-bit indexed fused QKV split and RoPE D=64 in BF16).
 
 (module h100_b2_embed_rope
-  (import ml.cuda_ptx_util :as pu)
-  (import h100_b2_embed_fa_f64 :as faf)
-  (export emit-qkv-rope-d64)
+  (import ptx_emit_cabi :as cg)
+  (export build-qkv-rope-d64)
 
-  ;; Emits register declarations and token/position setup for k_h100_qkv_rope_d64_bf16.
-  (def- emit-rope-prologue () -> (list str)
-    (pu/cat-lines
-      (list (list (pu/ins ".reg .pred %p<3>, %p_vp")
-                  (pu/ins ".reg .b16 %rs0, %rs1, %h0, %h1")
-                  (pu/ins ".reg .u32 %r_tid, %r_toku, %r_posu, %r_mpu, %r_u0, %r_u1")
-                  (pu/ins ".reg .s32 %r_ntok, %r_Hq, %r_Hkv, %r_mpos, %r_tok, %r_pos")
-                  (pu/ins (cat ".reg .u64 %rd_QKV, %rd_cos, %rd_sin, %rd_pids, %rd_Qo, %rd_Ko, "
-                               "%rd_Vo, %rd_cp, %rd_sp, %rd_src, %rd_p, %rd_dst"))
-                  (pu/ins (cat ".reg .s64 %rd_Hq, %rd_Hkv, %rd_hqkv, %rd_toth, %rd_np, "
-                               "%rd_tok, %rd_tq, %rd_tk, %rd_idx, %rd_h, %rd_i, %rd_t0, %rd_t1"))
-                  (pu/ins ".reg .f32 %f_x0, %f_x1, %f_c, %f_s, %f_o0, %f_o1, %f_t0"))
-            (pu/il (cat "ld.param.s32 %r_ntok, [p_n_tok]|mov.u32 %r_toku, %ctaid.x|"
-                        "mov.b32 %r_tok, %r_toku|setp.ge.s32 %p0, %r_tok, %r_ntok|"
-                        "@%p0 bra L_RP_END|ld.param.u64 %rd_QKV, [p_QKV]|"
-                        "ld.param.u64 %rd_cos, [p_cos_tab]|ld.param.u64 %rd_sin, [p_sin_tab]|"
-                        "ld.param.u64 %rd_pids, [p_pos_ids]|ld.param.u64 %rd_Qo, [p_Q_out]|"
-                        "ld.param.u64 %rd_Ko, [p_K_out]|ld.param.u64 %rd_Vo, [p_V_out]|"
-                        "ld.param.s32 %r_Hq, [p_Hq]|ld.param.s32 %r_Hkv, [p_Hkv]|"
-                        "ld.param.s32 %r_mpos, [p_max_pos]|mov.u32 %r_tid, %tid.x|"
-                        "cvt.s64.s32 %rd_Hq, %r_Hq|cvt.s64.s32 %rd_Hkv, %r_Hkv|"
-                        "add.s64 %rd_hqkv, %rd_Hq, %rd_Hkv|add.s64 %rd_toth, %rd_hqkv, %rd_Hkv|"
-                        "shl.b64 %rd_np, %rd_toth, 5|cvt.s64.s32 %rd_tok, %r_tok|"
-                        "shl.b64 %rd_t0, %rd_tok, 2|add.u64 %rd_p, %rd_pids, %rd_t0|"
-                        "ld.global.nc.s32 %r_pos, [%rd_p]|mov.b32 %r_posu, %r_pos|"
-                        "mov.b32 %r_mpu, %r_mpos|setp.lt.u32 %p_vp, %r_posu, %r_mpu|"
-                        "cvt.s64.s32 %rd_t0, %r_pos|shl.b64 %rd_t0, %rd_t0, 7|"
-                        "add.u64 %rd_cp, %rd_cos, %rd_t0|add.u64 %rd_sp, %rd_sin, %rd_t0|"
-                        "mul.lo.s64 %rd_t0, %rd_tok, %rd_toth|shl.b64 %rd_t0, %rd_t0, 7|"
-                        "add.u64 %rd_src, %rd_QKV, %rd_t0|mul.lo.s64 %rd_tq, %rd_tok, %rd_Hq|"
-                        "mul.lo.s64 %rd_tk, %rd_tok, %rd_Hkv|cvt.s64.u32 %rd_idx, %r_tid")))))
-
-  ;; Emits the per-pair QKV split, RoPE rotation, and Q/K/V store loop for D=64.
-  (def- emit-rope-loop () -> (list str)
-    (pu/il (cat "L_RP_LP:|setp.ge.s64 %p0, %rd_idx, %rd_np|@%p0 bra L_RP_END|"
-                "shr.s64 %rd_h, %rd_idx, 5|and.b64 %rd_i, %rd_idx, 31|"
-                "shl.b64 %rd_t0, %rd_h, 7|shl.b64 %rd_t1, %rd_i, 1|"
-                "add.u64 %rd_p, %rd_src, %rd_t0|add.u64 %rd_p, %rd_p, %rd_t1|"
-                "ld.global.nc.b16 %rs0, [%rd_p]|ld.global.nc.b16 %rs1, [%rd_p+64]|"
-                "setp.ge.s64 %p0, %rd_h, %rd_hqkv|@%p0 bra L_RP_V|"
-                "cvt.u32.u16 %r_u0, %rs0|shl.b32 %r_u0, %r_u0, 16|mov.b32 %f_x0, %r_u0|"
-                "cvt.u32.u16 %r_u1, %rs1|shl.b32 %r_u1, %r_u1, 16|mov.b32 %f_x1, %r_u1|"
-                "mov.f32 %f_c, 0f7FC00000|mov.f32 %f_s, 0f7FC00000|"
-                "shl.b64 %rd_t0, %rd_i, 2|add.u64 %rd_p, %rd_cp, %rd_t0|"
-                "@%p_vp ld.global.nc.f32 %f_c, [%rd_p]|add.u64 %rd_p, %rd_sp, %rd_t0|"
-                "@%p_vp ld.global.nc.f32 %f_s, [%rd_p]|mul.f32 %f_t0, %f_x1, %f_s|"
-                "neg.f32 %f_t0, %f_t0|fma.rn.f32 %f_o0, %f_x0, %f_c, %f_t0|"
-                "mul.f32 %f_t0, %f_x0, %f_s|fma.rn.f32 %f_o1, %f_x1, %f_c, %f_t0|"
-                "cvt.rn.bf16.f32 %h0, %f_o0|cvt.rn.bf16.f32 %h1, %f_o1|"
-                "setp.ge.s64 %p0, %rd_h, %rd_Hq|@%p0 bra L_RP_K|"
-                "add.s64 %rd_t0, %rd_tq, %rd_h|shl.b64 %rd_t0, %rd_t0, 7|"
-                "add.u64 %rd_dst, %rd_Qo, %rd_t0|add.u64 %rd_dst, %rd_dst, %rd_t1|"
-                "st.global.b16 [%rd_dst], %h0|st.global.b16 [%rd_dst+64], %h1|bra L_RP_NX|"
-                "L_RP_K:|sub.s64 %rd_t0, %rd_h, %rd_Hq|add.s64 %rd_t0, %rd_tk, %rd_t0|"
-                "shl.b64 %rd_t0, %rd_t0, 7|add.u64 %rd_dst, %rd_Ko, %rd_t0|"
-                "add.u64 %rd_dst, %rd_dst, %rd_t1|st.global.b16 [%rd_dst], %h0|"
-                "st.global.b16 [%rd_dst+64], %h1|bra L_RP_NX|"
-                "L_RP_V:|sub.s64 %rd_t0, %rd_h, %rd_hqkv|add.s64 %rd_t0, %rd_tk, %rd_t0|"
-                "shl.b64 %rd_t0, %rd_t0, 7|add.u64 %rd_dst, %rd_Vo, %rd_t0|"
-                "add.u64 %rd_dst, %rd_dst, %rd_t1|st.global.b16 [%rd_dst], %rs0|"
-                "st.global.b16 [%rd_dst+64], %rs1|L_RP_NX:|add.s64 %rd_idx, %rd_idx, 256|"
-                "bra L_RP_LP|L_RP_END:|ret|}")))
-
-  ;; Emits k_h100_qkv_rope_d64_bf16 (256T, mincta=4, 64-bit indexed fused QKV split + RoPE D=64).
-  (def emit-qkv-rope-d64 () -> (list str)
-    (let ((params (list ".param .u64 p_QKV" ".param .u64 p_cos_tab" ".param .u64 p_sin_tab"
-                        ".param .u64 p_pos_ids" ".param .u64 p_Q_out" ".param .u64 p_K_out"
-                        ".param .u64 p_V_out" ".param .s32 p_n_tok" ".param .s32 p_Hq"
-                        ".param .s32 p_Hkv" ".param .s32 p_max_pos")))
-      (pu/cat-lines
-        (list (faf/entry-hdr-min "k_h100_qkv_rope_d64_bf16" params 256 4)
-              (emit-rope-prologue)
-              (emit-rope-loop))))))
+  ;; Builds k_h100_qkv_rope_d64_bf16 CabiKernel (256T, mincta=4).
+  (def build-qkv-rope-d64 () -> any
+    (let* ((params (list (cg/cparam-ptr "QKV") (cg/cparam-ptr "cos_tab") (cg/cparam-ptr "sin_tab")
+                         (cg/cparam-ptr "pos_ids") (cg/cparam-ptr "Q_out") (cg/cparam-ptr "K_out")
+                         (cg/cparam-ptr "V_out") (cg/cparam-scalar "n_tok" 's32)
+                         (cg/cparam-scalar "Hq" 's32) (cg/cparam-scalar "Hkv" 's32)
+                         (cg/cparam-scalar "max_pos" 's32)))
+           (tok (cg/c-var 's32 "tok")) (tid (cg/c-var 'u32 "tid"))
+           (hq64 (cg/c-var 's64 "hq64")) (hkv64 (cg/c-var 's64 "hkv64"))
+           (hqkv (cg/c-var 's64 "hqkv")) (toth (cg/c-var 's64 "toth"))
+           (tok64 (cg/c-var 's64 "tok64")) (hv (cg/c-var 's64 "hv")) (iv (cg/c-var 's64 "iv"))
+           (t1 (cg/c-var 'u64 "t1")) (p (cg/c-var 'u64 "p"))
+           (x0 (cg/c-var 'f32 "x0")) (x1 (cg/c-var 'f32 "x1"))
+           (cv (cg/c-var 'f32 "cv")) (sv (cg/c-var 'f32 "sv"))
+           (qnan (cg/c-lit 'f32 (f32-bits->f64 2143289344)))
+           (body
+             (list
+               (cg/c-let "tok" 's32 (cg/c-bitcast 's32 'u32 (cg/c-coord 'bid-x)))
+               (cg/c-if (cg/c-cmp 'ge 's32 tok (cg/c-var 's32 "n_tok")) (list (cg/c-return)) nil)
+               (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+               (cg/c-let "hq64" 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "Hq")))
+               (cg/c-let "hkv64" 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "Hkv")))
+               (cg/c-let "hqkv" 's64 (cg/c-binop 's64 'add hq64 hkv64))
+               (cg/c-let "toth" 's64 (cg/c-binop 's64 'add hqkv hkv64))
+               (cg/c-let "np" 's64 (cg/c-binop 's64 'shl toth (cg/c-lit 's64 5)))
+               (cg/c-let "tok64" 's64 (cg/c-cast 's64 's32 tok))
+               (cg/c-let "pos" 's32 (cg/c-ld 's32 'global-nc
+                                      (cg/c-ptr-add (cg/c-var 'u64 "pos_ids")
+                                        (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 tok64) (cg/c-lit 'u64 2)))))
+               (cg/c-let "vp" 'bool (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 's32 (cg/c-var 's32 "pos"))
+                                              (cg/c-bitcast 'u32 's32 (cg/c-var 's32 "max_pos"))))
+               (cg/c-let "poff" 'u64 (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "pos"))) (cg/c-lit 'u64 7)))
+               (cg/c-let "cp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "cos_tab") (cg/c-var 'u64 "poff")))
+               (cg/c-let "sp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "sin_tab") (cg/c-var 'u64 "poff")))
+               (cg/c-let "src" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "QKV")
+                                      (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'mul tok64 toth)) (cg/c-lit 'u64 7))))
+               (cg/c-let "tq" 's64 (cg/c-binop 's64 'mul tok64 hq64))
+               (cg/c-let "tk" 's64 (cg/c-binop 's64 'mul tok64 hkv64))
+               (cg/c-let "cv" 'f32 qnan) (cg/c-let "sv" 'f32 qnan)
+               (cg/c-for "idx" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) (cg/c-var 's64 "np") (cg/c-lit 's64 256)
+                 (list
+                   (cg/c-let "hv" 's64 (cg/c-binop 's64 'shr (cg/c-var 's64 "idx") (cg/c-lit 's64 5)))
+                   (cg/c-let "iv" 's64 (cg/c-binop 's64 'bit-and (cg/c-var 's64 "idx") (cg/c-lit 's64 31)))
+                   (cg/c-let "t1" 'u64 (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 iv) (cg/c-lit 'u64 1)))
+                   (cg/c-let "p" 'u64 (cg/c-ptr-add (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 hv) (cg/c-lit 'u64 7))) t1))
+                   (cg/c-let "rs0" 'u16 (cg/c-ld 'u16 'global-nc p))
+                   (cg/c-let "rs1" 'u16 (cg/c-ld 'u16 'global-nc (cg/c-ptr-add p (cg/c-lit 'u64 64))))
+                   (cg/c-if (cg/c-cmp 'ge 's64 hv hqkv)
+                     (list
+                       (cg/c-let "dstv" 'u64
+                         (cg/c-ptr-add
+                           (cg/c-ptr-add (cg/c-var 'u64 "V_out")
+                             (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "tk") (cg/c-binop 's64 'sub hv hqkv))) (cg/c-lit 'u64 7)))
+                           t1))
+                       (cg/c-st 'global 'u16 (cg/c-var 'u64 "dstv") (cg/c-var 'u16 "rs0"))
+                       (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "dstv") (cg/c-lit 'u64 64)) (cg/c-var 'u16 "rs1")))
+                     (list
+                       (cg/c-let "x0" 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "rs0")))
+                       (cg/c-let "x1" 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "rs1")))
+                       (cg/c-let "i4" 'u64 (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 iv) (cg/c-lit 'u64 2)))
+                       (cg/c-pred-ld (cg/c-var 'bool "vp") "cv" 'global-nc 'f32 (cg/c-ptr-add (cg/c-var 'u64 "cp") (cg/c-var 'u64 "i4")) qnan)
+                       (cg/c-pred-ld (cg/c-var 'bool "vp") "sv" 'global-nc 'f32 (cg/c-ptr-add (cg/c-var 'u64 "sp") (cg/c-var 'u64 "i4")) qnan)
+                       (cg/c-let "h0" 'u16 (cg/c-f32-to-bf16 (cg/c-fma 'f32 x0 cv (cg/c-unop 'f32 'neg (cg/c-binop 'f32 'mul x1 sv)))))
+                       (cg/c-let "h1" 'u16 (cg/c-f32-to-bf16 (cg/c-fma 'f32 x1 cv (cg/c-binop 'f32 'mul x0 sv))))
+                       (cg/c-if (cg/c-cmp 'lt 's64 hv hq64)
+                         (list
+                           (cg/c-let "dstq" 'u64
+                             (cg/c-ptr-add
+                               (cg/c-ptr-add (cg/c-var 'u64 "Q_out")
+                                 (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "tq") hv)) (cg/c-lit 'u64 7)))
+                               t1))
+                           (cg/c-st 'global 'u16 (cg/c-var 'u64 "dstq") (cg/c-var 'u16 "h0"))
+                           (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "dstq") (cg/c-lit 'u64 64)) (cg/c-var 'u16 "h1")))
+                         (list
+                           (cg/c-let "dstk" 'u64
+                             (cg/c-ptr-add
+                               (cg/c-ptr-add (cg/c-var 'u64 "K_out")
+                                 (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "tk") (cg/c-binop 's64 'sub hv hq64))) (cg/c-lit 'u64 7)))
+                               t1))
+                           (cg/c-st 'global 'u16 (cg/c-var 'u64 "dstk") (cg/c-var 'u16 "h0"))
+                           (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "dstk") (cg/c-lit 'u64 64)) (cg/c-var 'u16 "h1")))))))))))
+      (cg/with-minnctapersm (cg/make-cabikernel "k_h100_qkv_rope_d64_bf16" params nil 256 nil body) 4))))
