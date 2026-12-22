@@ -972,17 +972,26 @@
                    (xav-pol-fuzz-loop (fx+ i 1) s1 rt-a rt-b)))))))))))
 
 ;; Positive regressions for exact arity-1 runtime routines previously over-checked (f64_to_bits, bits_to_f64,
-;; sys_random_bytes).
+;; sys_random_bytes), arity-0 `rt_ffi_atomic_fence`, and initialized x86-64 `l.fence` stack-slot `xchg`.
 (def- xav-pol-pos-arity-cases () -> list
-  (xav-pol-mpos-rows "arity-pos-" t
-    '(("f64-to-bits-1"
-        (("xfn_artp1" (fr (4 7 7) (9 "xfn_artp1h") (4 7 7) (9 "rt_b_f64_to_bits") (4 0 7))) ("xfn_artp1h" ((70 6 0) (4 0 7)))))
-      ("bits-to-f64-1"
-        (("xfn_artp2" (fr (4 7 7) (9 "xfn_artp2h") (4 7 7) (9 "rt_b_bits_to_f64") (4 0 7))) ("xfn_artp2h" ((70 6 0) (70 8 0) (4 0 7)))))
-      ("sys-random-bytes-1" nil
-        (("xfn_artp3" (fr (4 7 7) (9 "xfn_artp3h") (4 7 7) (9 "rt_b_sys_random_bytes") (4 0 7))) ("xfn_artp3h" ((70 1 0) (4 0 7)))))) nil))
+  (append
+    (list
+      (list "arity-pos-ffi-atomic-fence-xchg-init" nil
+        (xav-pol-dump "xfn_artp_fi" 0
+          '((0 "xfn_artp_fi") (18 5) (1 5 4) (20 0) (12 4 16) (4 11 0) (3 5 -16 11) (73 5 -16 11)
+            (4 0 7) (1 4 5) (19 5) (21)))))
+    (xav-pol-mpos-rows "arity-pos-" t
+      '(("f64-to-bits-1"
+          (("xfn_artp1" (fr (4 7 7) (9 "xfn_artp1h") (4 7 7) (9 "rt_b_f64_to_bits") (4 0 7))) ("xfn_artp1h" ((70 6 0) (4 0 7)))))
+        ("bits-to-f64-1"
+          (("xfn_artp2" (fr (4 7 7) (9 "xfn_artp2h") (4 7 7) (9 "rt_b_bits_to_f64") (4 0 7))) ("xfn_artp2h" ((70 6 0) (70 8 0) (4 0 7)))))
+        ("sys-random-bytes-1" nil
+          (("xfn_artp3" (fr (4 7 7) (9 "xfn_artp3h") (4 7 7) (9 "rt_b_sys_random_bytes") (4 0 7))) ("xfn_artp3h" ((70 1 0) (4 0 7)))))
+        ("ffi-atomic-fence-0" nil
+          (("xfn_artp4" (fr (4 7 7) (9 "xfn_artp4h") (9 "rt_ffi_atomic_fence") (4 0 7))) ("xfn_artp4h" ((70 7 0) (4 0 7)))))) nil)))
 
-;; Negative regressions for multi-arg runtime routines previously under-checked at arity 2 by broad prefix wildcards.
+;; Negative regressions for multi-arg runtime routines previously under-checked at arity 2 by broad prefix wildcards,
+;; plus exact-arity, Tier-A/Tier-B allowlist, and uninitialized `xchg` fence regressions for `rt_ffi_atomic_*`.
 (def- xav-pol-neg-arity-cases () -> list
   (append
     (list
@@ -990,14 +999,52 @@
         (xav-pol-dump "xfn_artn1" 0
           (list (list 0 "xfn_artn1") (list 18 5) (list 1 5 4) (list 20 0) (list 14 1 5 -16) (list 4 7 7)
                 (list 4 6 7) (list 4 2 7) (list 9 "rt_b_strbuf_push_slice") (list 1 4 5) (list 19 5) (list 21)))
-        "frame pointer passed in rcx to rt_b_strbuf_push_slice"))
+        "frame pointer passed in rcx to rt_b_strbuf_push_slice")
+      (list "arity-neg-ffi-atomic-xchg-uninit" nil
+        (xav-pol-dump "xfn_artn_fu" 0
+          '((0 "xfn_artn_fu") (18 5) (1 5 4) (20 0) (12 4 16) (4 11 0) (73 5 -16 11)
+            (4 0 7) (1 4 5) (19 5) (21)))
+        "R4 violation: read of stack bytes this frame has not written since allocating them"))
+    (xav-pol-neg-rows "arity-neg-ffi-atomic-" nil
+      '(("tiera-addr" "xfn_afan1" (fr (4 7 0) (4 6 0) (4 2 4) (9 "rt_ffi_atomic_addr") (4 0 7))
+          "non-user-callable runtime routine: rt_ffi_atomic_addr")
+        ("strict-load-u32" t "xfn_afan2" (fr (4 7 0) (4 6 0) (9 "rt_ffi_atomic_load_acq_u32") (4 0 7))
+          "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_atomic_load_acq_u32")
+        ("strict-cas-i64" t "xfn_afan3" (fr (4 7 0) (4 6 0) (4 2 0) (4 1 0) (9 "rt_ffi_atomic_cas_i64") (4 0 7))
+          "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_atomic_cas_i64")
+        ("strict-fence" t "xfn_afan4" (fr (9 "rt_ffi_atomic_fence") (4 0 7))
+          "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_atomic_fence")) nil)
     (xav-pol-mneg-rows "arity-neg-" t
       '(("f64-vec-dot-sel-arg3-dead"
           (("xfn_artn2" (fr (4 7 7) (9 "xfn_artn2h") (4 7 7) (4 6 7) (9 "rt_b_f64_vec_dot_sel") (4 0 7))) ("xfn_artn2h" ((70 2 0) (4 0 7))))
           "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel")
         ("i64-vec-hash-sum-arg4-dead"
           (("xfn_artn3" (fr (4 7 7) (9 "xfn_artn3h") (4 7 7) (4 6 7) (4 2 7) (9 "rt_b_i64_vec_hash_sum") (4 0 7)))
-           ("xfn_artn3h" ((70 1 0) (4 0 7)))) "call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum")) nil)))
+           ("xfn_artn3h" ((70 1 0) (4 0 7)))) "call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum")
+        ("ffi-atomic-load-u32-arg2-dead" nil
+          (("xfn_artn4" (fr (4 7 7) (9 "xfn_artn4h") (4 7 0) (9 "rt_ffi_atomic_load_acq_u32") (4 0 7)))
+           ("xfn_artn4h" ((70 6 0) (4 0 7)))) "call-clobbered register passed in rsi to rt_ffi_atomic_load_acq_u32")
+        ("ffi-atomic-load-i64-arg2-dead" nil
+          (("xfn_artn5" (fr (4 7 7) (9 "xfn_artn5h") (4 7 0) (9 "rt_ffi_atomic_load_acq_i64") (4 0 7)))
+           ("xfn_artn5h" ((70 6 0) (4 0 7)))) "call-clobbered register passed in rsi to rt_ffi_atomic_load_acq_i64")
+        ("ffi-atomic-store-u32-arg3-dead" nil
+          (("xfn_artn6" (fr (4 7 7) (9 "xfn_artn6h") (4 7 0) (4 6 0) (9 "rt_ffi_atomic_store_rel_u32") (4 0 7)))
+           ("xfn_artn6h" ((70 2 0) (4 0 7)))) "call-clobbered register passed in rdx to rt_ffi_atomic_store_rel_u32")
+        ("ffi-atomic-xadd-u32-arg3-dead" nil
+          (("xfn_artn7" (fr (4 7 7) (9 "xfn_artn7h") (4 7 0) (4 6 0) (9 "rt_ffi_atomic_xadd_u32") (4 0 7)))
+           ("xfn_artn7h" ((70 2 0) (4 0 7)))) "call-clobbered register passed in rdx to rt_ffi_atomic_xadd_u32")
+        ("ffi-atomic-store-i64-arg3-dead" nil
+          (("xfn_artn8" (fr (4 7 7) (9 "xfn_artn8h") (4 7 0) (4 6 0) (9 "rt_ffi_atomic_store_rel_i64") (4 0 7)))
+           ("xfn_artn8h" ((70 2 0) (4 0 7)))) "call-clobbered register passed in rdx to rt_ffi_atomic_store_rel_i64")
+        ("ffi-atomic-xadd-i64-arg3-dead" nil
+          (("xfn_artn9" (fr (4 7 7) (9 "xfn_artn9h") (4 7 0) (4 6 0) (9 "rt_ffi_atomic_xadd_i64") (4 0 7)))
+           ("xfn_artn9h" ((70 2 0) (4 0 7)))) "call-clobbered register passed in rdx to rt_ffi_atomic_xadd_i64")
+        ("ffi-atomic-cas-u32-arg4-dead" nil
+          (("xfn_artn10" (fr (4 7 7) (9 "xfn_artn10h") (4 7 0) (4 6 0) (4 2 0) (9 "rt_ffi_atomic_cas_u32") (4 0 7)))
+           ("xfn_artn10h" ((70 1 0) (4 0 7)))) "call-clobbered register passed in rcx to rt_ffi_atomic_cas_u32")
+        ("ffi-atomic-cas-i64-arg4-dead" nil
+          (("xfn_artn11" (fr (4 7 7) (9 "xfn_artn11h") (4 7 0) (4 6 0) (4 2 0) (9 "rt_ffi_atomic_cas_i64") (4 0 7)))
+           ("xfn_artn11h" ((70 1 0) (4 0 7)))) "call-clobbered register passed in rcx to rt_ffi_atomic_cas_i64")) nil)))
 
 ;; Closure-arity fixture: `<p>a` calls helper `<p>h`, sets the argument registers with `args`, then calls `<p>f`, so
 ;; every caller-saved argument register `args` does not set stays dead from the helper call and the dump passes
