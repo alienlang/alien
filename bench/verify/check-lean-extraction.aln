@@ -264,7 +264,17 @@
       (list "bench/verify/png_checked/PngCheckedExtracted.lean")
       (list "lib/png_checked.aln" "bench/verify/png_checked/png_roots.txt")
       (list "bench/verify/png_checked/PngCheckedProof.lean")
-      "./bench/verify/png_checked/check-png-extraction.aln --update")))
+      "./bench/verify/png_checked/check-png-extraction.aln --update")
+    (script-entry "tar-checked" "bench/verify/tar_checked/check-tar-extraction.aln" (list "--check")
+      (list "bench/verify/tar_checked/TarCheckedExtracted.lean")
+      (list "lib/tar_checked.aln" "bench/verify/tar_checked/tar_roots.txt")
+      (list "bench/verify/tar_checked/TarCheckedProof.lean")
+      "./bench/verify/tar_checked/check-tar-extraction.aln --update")
+    (script-entry "zip-checked" "bench/verify/zip_checked/check-zip-extraction.aln" (list "--check")
+      (list "bench/verify/zip_checked/ZipCheckedExtracted.lean")
+      (list "lib/zip_checked.aln" "bench/verify/zip_checked/zip_roots.txt")
+      (list "bench/verify/zip_checked/ZipCheckedProof.lean")
+      "./bench/verify/zip_checked/check-zip-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
