@@ -3693,6 +3693,9 @@
     (vec "ElfCheckedExtracted" 'extracted "bench/verify/elf_checked/ElfCheckedExtracted.lean"
          "lib/elf_checked.aln"
          "@manifest:bench/verify/elf_checked/elf_roots.txt")
+    (vec "PngCheckedExtracted" 'extracted "bench/verify/png_checked/PngCheckedExtracted.lean"
+         "lib/png_checked.aln"
+         "@manifest:bench/verify/png_checked/png_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11103,6 +11106,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict elf_checked Init-only allowlist")))
          ((null (member "ElfCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import ElfCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "PngCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "PngCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict png_checked Init-only allowlist")))
+         ((null (member "PngCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import PngCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))

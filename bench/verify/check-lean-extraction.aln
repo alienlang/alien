@@ -235,7 +235,12 @@
       (list "bench/verify/elf_checked/ElfCheckedExtracted.lean")
       (list "lib/elf_checked.aln" "bench/verify/elf_checked/elf_roots.txt")
       (list "bench/verify/elf_checked/ElfCheckedProof.lean")
-      "./bench/verify/elf_checked/check-elf-extraction.aln --update")))
+      "./bench/verify/elf_checked/check-elf-extraction.aln --update")
+    (script-entry "png-checked" "bench/verify/png_checked/check-png-extraction.aln" (list "--check")
+      (list "bench/verify/png_checked/PngCheckedExtracted.lean")
+      (list "lib/png_checked.aln" "bench/verify/png_checked/png_roots.txt")
+      (list "bench/verify/png_checked/PngCheckedProof.lean")
+      "./bench/verify/png_checked/check-png-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
