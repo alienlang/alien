@@ -56,20 +56,18 @@
           obj
           (progn (print-err (cat "[FAIL] compile duplex_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
-;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--verify-ir`.
-(def- compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
+(def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
       nil
-      (let* ((obj (sh/path-join tmp "adsp_native_leaf_s.o"))
-             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "-O2" "--verify-ir"
-                                   "--target" tgt
-                                   "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
-                                   "--out-obj" obj)
+      (let* ((obj (sh/path-join tmp out-name))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                   "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)
                              "")))
         (if (fx= (at r 0) 0)
           obj
-          (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
+          (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
 
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags` (without masking real suite build errors).
 (def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool (!fs !exec)
@@ -79,15 +77,15 @@
          (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
     (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
-;; Build and run Pure-Alien `duplex_shim_driver.o` + Typed Alien-S `adsp_native_leaf_s.o` + thin C bridge.
-(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (tag str)
-                     (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !fs !fs-ro !exec)
+;; Build and run Pure-Alien `duplex_shim_driver.o` + Typed Alien-S leaf objects + thin C bridge.
+(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str)
+                     (tag str) (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !fs !fs-ro !exec)
   (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
            (not (probe-sanitizer clang tmp tag extra-cc)))
     (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj leaf-obj
+           (srcs (list drv-obj leaf-obj shim-obj
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
@@ -130,6 +128,98 @@
           (progn (print "[OK] duplex_shim_test (android-ndk-29): adsp_fifo + adsp_aaudio_duplex compiled clean") 0)
           (progn (print-err (cat "[FAIL] android-ndk-29 duplex compile:\n" (at r1 2) "\n" (at r2 2))) 1))))))
 
+;; Extract disassembly body of `<sym>:` from `objdump -dr` lines (until next blank line or `>:` header).
+(def- extract-fn-disasm ((lines (list str)) (hdr str) (in-fn bool) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((not in-fn)
+     (if (s/contains (car lines) hdr) (extract-fn-disasm (cdr lines) hdr t nil)
+       (extract-fn-disasm (cdr lines) hdr nil nil)))
+    ((or (equal (s/trim (car lines)) "") (s/contains (car lines) ">:")) (reverse acc))
+    (t (extract-fn-disasm (cdr lines) hdr t (cons (car lines) acc)))))
+
+;; Regression test: verify both public duplex constructors reject 32-bit channel counts whose low 16 bits
+;; collide (0x10003, 65538, 131075/0) and verify AAudio duplex callback emits zero memcpy@PLT relocations.
+(def- run-duplex-hardening-checks ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((inc (sh/path-join root "ext/audio_rt"))
+         (src (sh/path-join tmp "dup_pack_reg.c"))
+         (bin (sh/path-join tmp "dup_pack_reg"))
+         (code (cat
+                 "#include <stdint.h>\n"
+                 "#include \"native/adsp_fifo.h\"\n"
+                 "#include \"android/adsp_aaudio_duplex.h\"\n"
+                 "#include \"apple/adsp_coreaudio_duplex.h\"\n"
+                 "static uint32_t g_ci = 3u, g_co = 2u;\n"
+                 "static uint32_t k_abi(void){return ADSP_ABI_VERSION_V1;} static uint64_t k_lh(void){return 1ull;}\n"
+                 "static uint32_t k_ci(void){return g_ci;} static uint32_t k_co(void){return g_co;}\n"
+                 "static uint32_t k_mf(void){return 64u;} static uint32_t k_sb(void){return 128u;}\n"
+                 "static uint32_t k_sa(void){return 128u;} static uint32_t k_z(void){return 0u;}\n"
+                 "static int32_t k_init(void *s, uint32_t sr){(void)s;(void)sr;return ADSP_OK;}\n"
+                 "static int32_t k_ps(void *s, uint32_t id, double v){(void)s;(void)id;(void)v;return ADSP_OK;}\n"
+                 "static int32_t k_ts(void *s, uint32_t id, const float *d, uint32_t n){(void)s;(void)id;(void)d;(void)n;return ADSP_OK;}\n"
+                 "static int32_t k_bs(void *s, uint32_t id, const double *c, uint32_t n){(void)s;(void)id;(void)c;(void)n;return ADSP_OK;}\n"
+                 "static int32_t k_pf(const void *s){(void)s;return ADSP_OK;}\n"
+                 "static int32_t k_pos(const void *s, uint32_t *p){(void)s;*p=0u;return ADSP_OK;}\n"
+                 "static int32_t k_rp(void *s, const struct adsp_event *e, uint32_t n){(void)s;(void)e;(void)n;return ADSP_OK;}\n"
+                 "static int32_t k_proc(void *s, const float *const *i, float *const *o, uint32_t n){(void)s;(void)i;(void)o;(void)n;return ADSP_OK;}\n"
+                 "static int32_t k_pi(void *s, const float *i, float *o, uint32_t n){(void)s;(void)i;(void)o;(void)n;return ADSP_OK;}\n"
+                 "static int32_t d_read(void *u, void *st, float *b, int32_t n){(void)u;(void)st;(void)b;(void)n;return 0;}\n"
+                 "static int32_t d_pull(void *u, uint32_t n, const struct adsp_ca_timestamp *t, float *const *c, uint32_t ch){(void)u;(void)n;(void)t;(void)c;(void)ch;return ADSP_CA_OK;}\n"
+                 "int main(void){\n"
+                 "  struct adsp_kernel_vtable vt={k_abi,k_lh,k_sb,k_sa,k_mf,k_ci,k_co,k_z,k_z,k_init,k_ps,k_ts,k_bs,k_pf,k_pos,k_rp,k_proc,k_pi};\n"
+                 "  _Alignas(128) uint8_t slab[128]={0}; float b1[64], b2[64], b3[64];\n"
+                 "  struct adsp_spsc_fifo f1, f2, f3;\n"
+                 "  if(adsp_fifo_init(&f1,b1,64u,1u)||adsp_fifo_init(&f2,b2,64u,1u)||adsp_fifo_init(&f3,b3,64u,1u)) return 2;\n"
+                 "  struct adsp_aa_input_ops ops={.read_nonblocking=d_read}; struct adsp_aa_duplex_ctx aactx; struct adsp_ca_duplex_ctx cactx;\n"
+                 "  uint32_t bad[3][2]={{0x10003u,2u},{3u,65538u},{131075u,0u}};\n"
+                 "  for(int t=0;t<3;t++){\n"
+                 "    g_ci=bad[t][0]; g_co=bad[t][1];\n"
+                 "    if(adsp_aa_duplex_ctx_init(&aactx,&vt,slab,48000u,64u,1u,1u,1u,1u,NULL,&ops,64u,0u,0u,&f1,&f2,&f3,NULL,NULL)==0) return 10+t;\n"
+                 "    if(adsp_ca_duplex_ctx_init(&cactx,&vt,slab,48000u,64u,1u,1u,1u,1u,d_pull,NULL,&f2,&f3,NULL,NULL)==0) return 20+t;\n"
+                 "  }\n"
+                 "  g_ci=3u; g_co=2u;\n"
+                 "  if(adsp_aa_duplex_ctx_init(&aactx,&vt,slab,48000u,64u,1u,1u,1u,1u,NULL,&ops,64u,0u,0u,&f1,&f2,&f3,NULL,NULL)!=0) return 30;\n"
+                 "  adsp_aa_duplex_ctx_destroy(&aactx);\n"
+                 "  if(adsp_ca_duplex_ctx_init(&cactx,&vt,slab,48000u,64u,1u,1u,1u,1u,d_pull,NULL,&f2,&f3,NULL,NULL)!=0) return 31;\n"
+                 "  adsp_ca_duplex_ctx_destroy(&cactx);\n"
+                 "  return 0;\n"
+                 "}\n"))
+         (_ (write-file src code))
+         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                src leaf-obj shim-obj
+                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                                (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
+                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
+                                "-lm" "-pthread" "-o" bin) ""))
+         (r-reg (if (not (fx= (at rc 0) 0))
+                  (progn (print-err (cat "[FAIL] compile dup_pack_reg:\n" (at rc 2))) 1)
+                  (let ((rr (sh/exec-cmd (list bin) "")))
+                    (if (fx= (at rr 0) 0)
+                      (progn (print "[OK] duplex_shim_test (32-bit channel-count packing regression)") 0)
+                      (progn (print-err (cat "[FAIL] run dup_pack_reg rc=" (str (at rr 0)) ":\n" (at rr 2))) 1)))))
+         (aa-o (sh/path-join tmp "adsp_aaudio_duplex_pic.o"))
+         (r-pic (sh/exec-cmd (list clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                   "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" aa-o) ""))
+         (r-plt (if (not (fx= (at r-pic 0) 0))
+                  (progn (print-err (cat "[FAIL] compile adsp_aaudio_duplex -fPIC:\n" (at r-pic 2))) 1)
+                  (if-some (od (find-tool "objdump"))
+                    (let* ((ro (sh/exec-cmd (list od "-dr" aa-o) ""))
+                           (hdr (if (s/contains (at ro 1) "file format mach-o")
+                                  "<_adsp_aa_duplex_data_callback>:" "<adsp_aa_duplex_data_callback>:"))
+                           (fn-lines (if (fx= (at ro 0) 0)
+                                       (extract-fn-disasm (s/split-lines (at ro 1)) hdr nil nil)
+                                       nil))
+                           (body (s/join-nonempty fn-lines "\n")))
+                      (cond
+                        ((not (fx= (at ro 0) 0)) (progn (print-err (cat "[FAIL] objdump -dr adsp_aaudio_duplex:\n" (at ro 2))) 1))
+                        ((null fn-lines) (progn (print-err (cat "[FAIL] objdump -dr missing non-empty " hdr " body")) 1))
+                        ((or (s/contains body "memcpy") (s/contains body "memmove") (s/contains body "memset"))
+                         (progn (print-err (cat "[FAIL] PLT memcpy/memset inside adsp_aa_duplex_data_callback:\n" body)) 1))
+                        (t (progn (print (cat "[OK] duplex_shim_test (0 memcpy/memset@PLT across " (str (len fn-lines)) " disasm lines of adsp_aa_duplex_data_callback)")) 0))))
+                    (progn (print "[SKIP] duplex_shim_test (memcpy@PLT check): objdump not found") 0)))))
+    (fx+ r-reg r-plt)))
+
 ;; Main entry point.
 (def main () -> i64 (!io !fs !fs-ro !exec)
   (let ((clang (find-tool "clang"))
@@ -150,29 +240,30 @@
                                     "-ldl" "-pthread" "-o" so) ""))
              (preload (if (fx= (at ri 0) 0) so ""))
              (drv-obj (compile-driver-obj root tmp))
-             (leaf-obj (compile-leaf-s-obj root tmp))
-             (r1 (if (or (null drv-obj) (null leaf-obj)) 1
-                   (build-and-run clang root tmp ksrc drv-obj leaf-obj "rt_interpose"
+             (leaf-obj (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
+             (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
+             (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj "rt_interpose"
                                   (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))
                                   preload nil)))
-             (r2 (if (or (null drv-obj) (null leaf-obj)) 1
-                   (build-and-run clang root tmp ksrc drv-obj leaf-obj "ubsan_trap"
+             (r2 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj "ubsan_trap"
                                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil)))
              (vg (find-tool "valgrind"))
              (r3 (cond
-                   ((or (null drv-obj) (null leaf-obj)) 1)
+                   ((or (null drv-obj) (null leaf-obj) (null shim-obj)) 1)
                    ((null vg) (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0))
-                   (t (build-and-run clang root tmp ksrc drv-obj leaf-obj "valgrind" nil "" vg))))
+                   (t (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj "valgrind" nil "" vg))))
              (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
              (san-found (if (and (not (null san-env)) (not (equal san-env "")))
                           (if (sh/file-p san-env) san-env (find-tool san-env))
                           nil))
              (san-cc (if (not (null san-found)) san-found clang))
-             (r4 (if (or (null drv-obj) (null leaf-obj)) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj "asan_ubsan"
+             (r4 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj "asan_ubsan"
                                   (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil)))
-             (r5 (if (or (null drv-obj) (null leaf-obj)) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj "tsan"
+             (r5 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj "tsan"
                                   (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil)))
              (r6 (probe-ndk root tmp))
              ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)
@@ -188,5 +279,7 @@
                      (if (fx= (at cr 0) 0)
                        (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)
                        (progn (print-err (cat "[FAIL] cpp17 header check:\n" (at cr 2))) 1)))))
+             (r8 (if (or (null leaf-obj) (null shim-obj)) 1
+                   (run-duplex-hardening-checks clang root tmp leaf-obj shim-obj)))
              (_ (sh/exec-cmd (list "rm" "-rf" tmp) "")))
-        (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0)) 0 1))))))
+        (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0)) 0 1))))))
