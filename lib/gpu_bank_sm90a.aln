@@ -23,7 +23,20 @@
           wgmma-acc-ty-ok-p
           wgmma-rs-a-ty-ok-p
           wgmma-elem-bytes
-          wgmma-tile-bytes)
+          wgmma-tile-bytes
+          sm90a-reg-array-ty-ok-p
+          sm90a-ty-eq-p
+          sm90a-expr-ty-compat-p
+          sm90a-tma-coords-ok-p
+          sm90a-tma-mcast-ty-ok-p
+          sm90a-binop-common-ty
+          sm90a-expr-ops-ok-p
+          sm90a-vis-set
+          sm90a-vis-join
+          sm90a-set-inter
+          sm90a-fresh-arrive
+          sm90a-expr-cluster-sym-p
+          sm90a-count-extern-smem)
 
   ;; Smaller of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64
@@ -332,12 +345,21 @@
            (if (fx= swb 0)
              (if (fx< sbo 128)
                (cons 'err (cat "wgmma-desc SBO (" (str sbo) ") < 128 for non-swizzled layout"))
-               (let* ((kcores (imax 1 (fx/ (fx+ k-bytes 15) 16)))
-                      (mncores (imax 1 (fx/ rows 8)))
-                      (span
-                        (if (not trans)
-                          (imax dense (fx+ (fx+ (fx* (fx- mncores 1) sbo) (fx* (fx- kcores 1) lbo)) 128))
-                          (imax dense (fx+ (fx+ (fx* (fx- kcores 1) sbo) (fx* (fx- mncores 1) lbo)) 128)))))
+               (let ((span
+                       (if (not trans)
+                         (let ((kcores (imax 1 (fx/ (fx+ k-bytes 15) 16)))
+                               (mncores (imax 1 (fx/ rows 8))))
+                           (imax dense
+                                 (fx+ (fx+ (fx* (fx- mncores 1) sbo)
+                                           (fx* (fx- kcores 1) lbo))
+                                      128)))
+                         (let* ((mn-bytes (fx* rows eb))
+                                (mncores (imax 1 (fx/ (fx+ mn-bytes 15) 16)))
+                                (kgroups (imax 1 (fx/ (fx+ kv 7) 8))))
+                           (imax dense
+                                 (fx+ (fx+ (fx* (fx- kgroups 1) sbo)
+                                           (fx* (fx- mncores 1) lbo))
+                                      128))))))
                  (cons 'ok span)))
              (let ((atom-bytes (fx* 8 swb)))
                (if (fx< sbo atom-bytes)
@@ -349,6 +371,265 @@
                              (imax dense (fx+ (fx+ (fx* (fx- groups 1) sbo) (fx* (fx- katoms 1) lbo)) atom-bytes)))
                            (let* ((mn-bytes (fx* rows eb))
                                   (mnatoms (imax 1 (fx/ (fx+ mn-bytes (fx- swb 1)) swb)))
-                                  (kgroups (imax 1 (fx/ kv 8))))
+                                  (kgroups (imax 1 (fx/ (fx+ kv 7) 8))))
                              (imax dense (fx+ (fx+ (fx* (fx- kgroups 1) sbo) (fx* (fx- mnatoms 1) lbo)) atom-bytes))))))
-                   (cons 'ok span)))))))))))
+                   (cons 'ok span))))))))))
+
+  ;; Returns t iff symbol k occurs in small constant list xs.
+  (def- sym-in-p ((k any) (xs (list sym))) -> bool
+    (cond ((null xs) nil) ((eq k (car xs)) t) (t (sym-in-p k (cdr xs)))))
+
+  ;; Returns t iff ty is a legal Hopper sm_90a s-reg-array element type.
+  (def sm90a-reg-array-ty-ok-p ((ty sym)) -> bool
+    (sym-in-p ty '(f32 f64 i32 s32 u32 i64 u64 b32 b64 b16 u16 bool f16x2 bf16x2)))
+
+  ;; Returns t iff two GIR scalar types represent the same PTX register type (i32 == s32).
+  (def sm90a-ty-eq-p ((a sym) (b sym)) -> bool
+    (or (eq a b) (and (eq a 'i32) (eq b 's32)) (and (eq a 's32) (eq b 'i32))))
+
+  ;; Returns exact validated GIR result type symbol of expression e, or nil if forged.
+  (def- sm90a-expr-ty ((e any)) -> any
+    (if (not (and (pairp e) (symbolp (car e)) (pairp (cdr e)) (symbolp (nth 1 e))))
+      nil
+      (let ((tag (car e)) (ty (nth 1 e)))
+        (cond
+          ((eq tag 'e-coord) (if (eq ty 'i32) 'i32 nil))
+          ((eq tag 'e-slice-len) (if (eq ty 'i64) 'i64 nil))
+          ((eq tag 'e-wgmma-desc) (if (eq ty 'u64) 'u64 nil))
+          ((eq tag 'e-elect-sync) (if (eq ty 'bool) 'bool nil))
+          ((eq tag 'e-mapa-cluster) (if (eq ty 'u32) 'u32 nil))
+          (t ty)))))
+
+  ;; Returns t iff expression e produces a PTX register width/type compatible with want.
+  (def sm90a-expr-ty-compat-p ((e any) (want sym)) -> bool
+    (let ((ty (sm90a-expr-ty e)))
+      (if (null ty)
+        nil
+        (let ((tag (car e)))
+          (cond
+            ((eq tag 'e-coord) (sym-in-p want '(i32 s32 u32)))
+            ((eq tag 'e-slice-len) (sym-in-p want '(i64 u64)))
+            ((eq tag 'e-wgmma-desc) (sym-in-p want '(u64 i64 b64)))
+            ((eq tag 'e-mapa-cluster) (sym-in-p want '(u32 i32 s32)))
+            (t (sm90a-ty-eq-p ty want)))))))
+
+  ;; Returns t iff ty is convertible to .s32 for Hopper TMA coordinates.
+  (def- sm90a-tma-coord-ty-ok-p ((ty sym)) -> bool
+    (sym-in-p ty '(i32 s32 u32 u16 s16 i64 u64 u8 s8 b32)))
+
+  ;; Returns t iff every coordinate expression in es has a legal TMA coordinate type.
+  (def sm90a-tma-coords-ok-p ((es (list any))) -> bool
+    (cond
+      ((null es) t)
+      (t (let ((ty (sm90a-expr-ty (car es))))
+           (and (not (null ty)) (sm90a-tma-coord-ty-ok-p ty)
+                (sm90a-tma-coords-ok-p (cdr es)))))))
+
+  ;; Returns t iff ty is convertible to .u16/.b16 for Hopper TMA multicast masks.
+  (def sm90a-tma-mcast-ty-ok-p ((ty sym)) -> bool
+    (sym-in-p ty '(u16 b16 u32 i32 s32 u64 i64)))
+
+  ;; Validates unary op/result/source types against legal Hopper sm_90a PTX 8.5 instructions.
+  (def- sm90a-unop-ok-p ((ty sym) (op sym) (src sym)) -> bool
+    (cond
+      ((eq op 'not) (and (eq ty 'bool) (eq src 'bool)))
+      ((sym-in-p op '(rsqrt-approx exp2-approx log2-approx))
+       (and (eq ty 'f32) (eq src 'f32)))
+      ((eq op 'sqrt) (and (sym-in-p ty '(f32 f64)) (sm90a-ty-eq-p ty src)))
+      ((sym-in-p op '(neg abs))
+       (and (sym-in-p ty '(u16 s16 f16 bf16 i32 s32 u32 f32 i64 u64 f64))
+            (sm90a-ty-eq-p ty src)))
+      ((eq op 'bit-not)
+       (and (sym-in-p ty '(u16 s16 b16 i32 s32 u32 b32 i64 u64 b64))
+            (sm90a-ty-eq-p ty src)))
+      ((sym-in-p op '(f32-to-bf16-u32 f32-to-f16-u32))
+       (and (eq ty 'u32) (eq src 'f32)))
+      ((sym-in-p op '(f16-u32-to-f32 bf16-u32-to-f32))
+       (and (eq ty 'f32) (sym-in-p src '(u32 b32))))
+      (t nil)))
+
+  ;; Resolves common operand type for a binary op (allowing 32-bit e-coord with u32), or nil.
+  (def sm90a-binop-common-ty ((a-e any) (b-e any)) -> any
+    (let ((at (sm90a-expr-ty a-e)) (bt (sm90a-expr-ty b-e)))
+      (cond
+        ((or (null at) (null bt)) nil)
+        ((sm90a-ty-eq-p at bt) at)
+        ((and (eq (car a-e) 'e-coord) (eq bt 'u32)) 'u32)
+        ((and (eq (car b-e) 'e-coord) (eq at 'u32)) 'u32)
+        (t nil))))
+
+  ;; Validates binary op/result/operand types against legal Hopper sm_90a PTX 8.5 instructions.
+  (def- sm90a-binop-ok-p ((ty sym) (op sym) (a-e any) (b-e any)) -> bool
+    (let ((ct (sm90a-binop-common-ty a-e b-e)))
+      (cond
+        ((null ct) nil)
+        ((sym-in-p op '(eq ne))
+         (and (eq ty 'bool)
+              (sym-in-p ct '(bool u16 s16 f16 bf16 i32 s32 u32 f32 i64 u64 f64))))
+        ((sym-in-p op '(lt le gt ge))
+         (and (eq ty 'bool)
+              (sym-in-p ct '(u16 s16 f16 bf16 i32 s32 u32 f32 i64 u64 f64))))
+        ((sym-in-p op '(add sub mul min max))
+         (and (sm90a-ty-eq-p ty ct)
+              (sym-in-p ct '(u16 s16 f16 bf16 i32 s32 u32 f32 i64 u64 f64))))
+        ((eq op 'div)
+         (and (sm90a-ty-eq-p ty ct)
+              (sym-in-p ct '(u16 s16 i32 s32 u32 f32 i64 u64 f64))))
+        ((sym-in-p op '(rem div-ceil))
+         (and (sm90a-ty-eq-p ty ct)
+              (sym-in-p ct '(u16 s16 i32 s32 u32 i64 u64))))
+        ((sym-in-p op '(bit-and bit-or bit-xor))
+         (and (sm90a-ty-eq-p ty ct)
+              (sym-in-p ct '(bool u16 s16 b16 i32 s32 u32 b32 i64 u64 b64))))
+        ((sym-in-p op '(shl shr))
+         (and (sm90a-ty-eq-p ty ct)
+              (sym-in-p ct '(i32 s32 u32 b32 i64 u64 b64))))
+        (t nil))))
+
+  ;; Validates e-fma floating-point type and operand agreement against Hopper PTX 8.5 fma.rn.
+  (def- sm90a-fma-ok-p ((ty sym) (a-e any) (b-e any) (c-e any)) -> bool
+    (and (sym-in-p ty '(f16 bf16 f32 f64))
+         (sm90a-expr-ty-compat-p a-e ty)
+         (sm90a-expr-ty-compat-p b-e ty)
+         (sm90a-expr-ty-compat-p c-e ty)))
+
+  ;; Returns t iff ty is a scalar integer, float, or bool type supported by PTX scalar casts.
+  (def- sm90a-cast-scalar-ty-p ((ty sym)) -> bool
+    (sym-in-p ty '(bool u8 s8 u16 s16 i32 s32 u32 i64 u64 f16 bf16 f32 f64)))
+
+  ;; Returns t iff ty is a bit/packed type restricted to same-width mov.b* reinterpret casts.
+  (def- sm90a-cast-bit-ty-p ((ty sym)) -> bool
+    (sym-in-p ty '(b8 b16 b32 b64 f16x2 bf16x2 e4m3x2 e5m2x2)))
+
+  ;; Validates e-cast target/source type legality matching sm90a-cast in the PTX 8.5 emitter.
+  (def- sm90a-cast-ok-p ((ty sym) (src sym)) -> bool
+    (let ((ts (sm90a-cast-scalar-ty-p ty)) (ss (sm90a-cast-scalar-ty-p src))
+          (tb (sm90a-cast-bit-ty-p ty)) (sb (sm90a-cast-bit-ty-p src)))
+      (cond
+        ((and ts ss) t)
+        ((and (or ts tb) (or ss sb) (not (eq ty 'bool)) (not (eq src 'bool)))
+         (fx= (ir/ty-bytes ty) (ir/ty-bytes src)))
+        (t nil))))
+
+  ;; Validates e-select boolean condition and matching branch types for Hopper PTX 8.5 selp.
+  (def- sm90a-select-ok-p ((ty sym) (c-e any) (a-e any) (b-e any)) -> bool
+    (and (or (sm90a-cast-scalar-ty-p ty) (sm90a-cast-bit-ty-p ty))
+         (sm90a-expr-ty-compat-p c-e 'bool)
+         (sm90a-expr-ty-compat-p a-e ty)
+         (sm90a-expr-ty-compat-p b-e ty)))
+
+  ;; Validates intrinsic node types and scalar operator legality for expression nodes.
+  (def sm90a-expr-ops-ok-p ((e any)) -> bool
+    (if (null (sm90a-expr-ty e))
+      nil
+      (let ((tag (car e)))
+        (cond
+          ((eq tag 'e-unop)
+           (let ((st (sm90a-expr-ty (nth 3 e))))
+             (and (not (null st)) (sm90a-unop-ok-p (nth 1 e) (nth 2 e) st))))
+          ((eq tag 'e-binop) (sm90a-binop-ok-p (nth 1 e) (nth 2 e) (nth 3 e) (nth 4 e)))
+          ((eq tag 'e-cast)
+           (and (symbolp (nth 2 e))
+                (sm90a-cast-ok-p (nth 1 e) (nth 2 e))
+                (sm90a-expr-ty-compat-p (nth 3 e) (nth 2 e))))
+          ((eq tag 'e-fma) (sm90a-fma-ok-p (nth 1 e) (nth 2 e) (nth 3 e) (nth 4 e)))
+          ((eq tag 'e-select) (sm90a-select-ok-p (nth 1 e) (nth 2 e) (nth 3 e) (nth 4 e)))
+          (t t)))))
+
+  ;; Sets every mbarrier key in ks to cluster-visibility stage v in acc.
+  (def- sm90a-vis-set-go ((ks (list any)) (v i64) (acc any)) -> any
+    (if (null ks) acc (sm90a-vis-set-go (cdr ks) v (put acc (car ks) v))))
+
+  ;; Sets every key present in map m to cluster-visibility stage v (O(1) when empty).
+  (def sm90a-vis-set ((m any) (v i64)) -> any
+    (if (fx= (len m) 0) (map) (sm90a-vis-set-go (map-keys m) v (map))))
+
+  ;; Intersects visibility map keys ks from src with dst keeping minimum stage per key.
+  (def- sm90a-vis-join-go ((ks (list any)) (src any) (dst any) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (sm90a-vis-join-go (cdr ks) src dst
+          (if (has dst k) (put acc k (imin (get src k) (get dst k))) acc)))))
+
+  ;; Intersects two per-mbarrier cluster-visibility maps across branches.
+  (def sm90a-vis-join ((a any) (b any)) -> any
+    (cond
+      ((eq a b) a)
+      ((or (fx= (len a) 0) (fx= (len b) 0)) (map))
+      (t (sm90a-vis-join-go (map-keys a) a b (map)))))
+
+  ;; Retains keys from ks present in map dst with value t.
+  (def- sm90a-set-inter-go ((ks (list any)) (dst any) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (sm90a-set-inter-go (cdr ks) dst (if (has dst k) (put acc k t) acc)))))
+
+  ;; Intersects two t-valued key-set maps across branches (O(1) when identical or empty).
+  (def sm90a-set-inter ((a any) (b any)) -> any
+    (cond
+      ((eq a b) a)
+      ((or (fx= (len a) 0) (fx= (len b) 0)) (map))
+      (t (sm90a-set-inter-go (map-keys a) b (map)))))
+
+  ;; Marks SMEM arrays in ks with no pending local async/proxy hazard as cluster-fresh.
+  (def- sm90a-fresh-arrive-go ((ks (list any)) (wg-sm any) (st-ps any)
+                               (ld-dst any) (pm any) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((sn (car ks))
+             (ps (get-or pm sn 0))
+             (busy (or (has wg-sm sn) (has st-ps sn) (has ld-dst sn)
+                       (not (or (fx= ps 0) (fx= ps 3))))))
+        (sm90a-fresh-arrive-go (cdr ks) wg-sm st-ps ld-dst pm
+          (if busy acc (put acc sn t))))))
+
+  ;; Computes cluster-fresh SMEM set at s-cluster-arrive (empty if cp.async is in flight).
+  (def sm90a-fresh-arrive ((smap any) (wg-sm any) (st-ps any)
+                           (ld-dst any) (pm any) (cp-busy bool)) -> any
+    (if (or cp-busy (fx= (len smap) 0))
+      (map)
+      (sm90a-fresh-arrive-go (map-keys smap) wg-sm st-ps ld-dst pm (map))))
+
+  ;; Returns t iff w is a cluster-symmetric SIMT coordinate (same at matching CTA thread).
+  (def- cluster-sym-coord-p ((w any)) -> bool
+    (sym-in-p w '(bdim-x bdim-y bdim-z gdim-x gdim-y gdim-z
+                  ntid-x ntid-y ntid-z nctaid-x nctaid-y nctaid-z cluster-nctarank
+                  tid-x tid-y tid-z lane-id warp-id)))
+
+  ;; Returns t iff expression e evaluates identically at matching threads in all cluster CTAs.
+  (def sm90a-expr-cluster-sym-p ((e any) (csv any)) -> bool
+    (let ((tag (car e)))
+      (cond
+        ((sym-in-p tag '(e-lit e-slice-len e-elect-sync)) t)
+        ((eq tag 'e-coord) (cluster-sym-coord-p (nth 2 e)))
+        ((eq tag 'e-var) (eq (get-or csv (nth 2 e) nil) t))
+        ((sym-in-p tag '(e-unop e-cast)) (sm90a-expr-cluster-sym-p (nth 3 e) csv))
+        ((eq tag 'e-binop)
+         (and (sm90a-expr-cluster-sym-p (nth 3 e) csv)
+              (sm90a-expr-cluster-sym-p (nth 4 e) csv)))
+        ((sym-in-p tag '(e-fma e-select))
+         (and (sm90a-expr-cluster-sym-p (nth 2 e) csv)
+              (sm90a-expr-cluster-sym-p (nth 3 e) csv)
+              (sm90a-expr-cluster-sym-p (nth 4 e) csv)))
+        (t nil))))
+
+  ;; Counts s-extern-smem statements across a GIR body (including s-if and s-while).
+  (def sm90a-count-extern-smem ((ss any) (acc i64)) -> i64
+    (if (not (pairp ss))
+      acc
+      (let* ((s (car ss))
+             (tag (if (pairp s) (car s) nil))
+             (c1 (if (pairp s) (cdr s) nil))
+             (c2 (if (pairp c1) (cdr c1) nil))
+             (c3 (if (pairp c2) (cdr c2) nil))
+             (acc1 (cond
+                     ((eq tag 's-extern-smem) (fx+ acc 1))
+                     ((and (eq tag 's-if) (pairp c3))
+                      (sm90a-count-extern-smem (car c3)
+                        (sm90a-count-extern-smem (car c2) acc)))
+                     ((and (eq tag 's-while) (pairp c2))
+                      (sm90a-count-extern-smem (car c2) acc))
+                     (t acc))))
+        (sm90a-count-extern-smem (cdr ss) acc1)))))
