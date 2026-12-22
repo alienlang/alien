@@ -1,6 +1,6 @@
 {
   "schema": "alien-tradeoff-policy/v1",
-  "spec": "docs/TRADEOFF-FRAMEWORK.md",
+  "spec": "docs/tradeoff-framework.md",
   "epsilon_bp": {
     "compile_insns": 10,
     "runtime_insns": 10,

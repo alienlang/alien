@@ -1,6 +1,6 @@
 # AlienOS HW-HAL Embedded Bus & Read-Only Raw-Flash Modules (`ahal-3`)
 
-This directory hosts the HW-HAL build driver (`build_hal.aln`) and documentation for the pure control-plane bus transducers delivered by track `ahal-3` of [`docs/ALIEN-OS-HW-HAL-DESIGN.md`](../../../docs/ALIEN-OS-HW-HAL-DESIGN.md).
+This directory hosts the HW-HAL build driver (`build_hal.aln`) and documentation for the pure control-plane bus transducers delivered by track `ahal-3` of [`docs/designs/os/alien-os-hw-hal-design.md`](../../../docs/designs/os/alien-os-hw-hal-design.md).
 
 ## Architecture (Model-First Gate)
 

@@ -212,7 +212,7 @@
   (def- fmt-k-span (vals)
     (let ((lo (safe-fmt-k-exact (s/min-i64 vals)))
           (hi (safe-fmt-k-exact (s/max-i64 vals))))
-      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+      (if (equal lo hi) lo (cat lo "-" hi))))
 
   ;; Builds the HIGHLIGHTS_TOKENS parent bullet and 1-result-per-line token/LOC sub-bullets for README.md.
   (def build-highlights-tokens (results)
@@ -1355,7 +1355,7 @@
                (hi-s (funcall fmt-fn (f64-max c-val r-val))))
            (if (equal lo-s hi-s)
              (cat "**" lo-s "** C/Rust")
-             (cat "**" lo-s (u-ndash) hi-s "** C/Rust"))))
+             (cat "**" lo-s "-" hi-s "** C/Rust"))))
         (c-ok (cat "**" (funcall fmt-fn c-val) "** C"))
         (r-ok (cat "**" (funcall fmt-fn r-val) "** Rust"))
         (t nil))))
@@ -1617,7 +1617,7 @@
   (def- conc-peer-win-loop (conc specs peer wins losses ratios)
     (if (null specs)
       (if (and (> wins 0) (= losses 0) (not (null ratios)))
-        (ml-fmt-ratio-range ratios)
+        (s/replace-all (ml-fmt-ratio-range ratios) (u-ndash) "-")
         nil)
       (let* ((sp (car specs))
              (wkey (at sp 0))
@@ -1700,7 +1700,7 @@
                  (list "  - Unifies zero-copy fork-join (`par-let`/`pmap`/`pfold`), green actors, and ACR networking")
                  lines)))
            (parent (cat "- **Lock-Free Parallelism & Green Actors (`--acr` " (u-mdot)
-                        " [ACR](docs/ACR.md) " (u-mdot)
+                        " [ACR](docs/acr.md) " (u-mdot)
                         " [Benchmarks](bench/acr/conc_bench/README.md)):**")))
       (string-join (cons parent body-lines) "\n")))
 
@@ -2055,7 +2055,7 @@
            (hi (ml-fmt-ms-num (list-max-f64 vs)))
            (txt (if (equal lo hi)
                   (cat lo " ms")
-                  (cat lo (u-ndash) hi " ms"))))
+                  (cat lo "-" hi " ms"))))
       (if bold (cat "**" txt "**") txt)))
 
   ;; Builds the JSON-grounded lead-in prefix for ML summaries from host, threads, optional count-part, and zero-leaks.
@@ -2089,7 +2089,7 @@
                           ((fx= c-win-n c-valid-n) "graph plans")
                           (t (cat (str c-win-n) " of " (str c-valid-n) " graph plans")))))
           (cat "- **Graph compile" meta-s ":** Compiles " comp-obj " **"
-               (ml-fmt-ratio-range (ml-pairs-ratios c-win-pairs)) " faster** than " pt-lbl
+               (s/replace-all (ml-fmt-ratio-range (ml-pairs-ratios c-win-pairs)) (u-ndash) "-") " faster** than " pt-lbl
                " (" (ml-fmt-ms-range (lmap car c-win-pairs) t) " vs "
                (ml-fmt-ms-range (lmap cdr c-win-pairs) nil) ").")))))
 
@@ -2195,7 +2195,7 @@
     (if (null xs) (reverse acc)
       (ml-bullet-clauses (cdr xs) (cons (cat "- " (car xs) ".") acc))))
 
-  ;; Builds the Alien-only quantized inference summary block (ML_INFER_SUMMARY) for docs/ML-GUIDE.md and docs/benchmarks.md.
+  ;; Builds the Alien-only quantized inference summary block (ML_INFER_SUMMARY) for docs/ml.md and docs/benchmarks.md.
   (def build-ml-infer-summary (ml)
     (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
            (threads (get-ml-meta-int-opt ml "threads"))
@@ -2327,11 +2327,11 @@
                            (if (ml-cat-won-p st-ps) "MiniGPT" nil))))
              (rt-seg (cond
                        ((and (> rt-wins 0) (fx= rt-wins rt-tot))
-                        (cat "**" (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps))
+                        (cat "**" (s/replace-all (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps)) (u-ndash) "-")
                              " faster** across " (ml-join-amp cats)))
                        ((> rt-wins 0)
                         (let ((trail (if (> rt-losses 0) (cat " (trails on " (str rt-losses) ")") "")))
-                          (cat "**" (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps))
+                          (cat "**" (s/replace-all (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps)) (u-ndash) "-")
                                " faster** on " (str rt-wins) " of " (str rt-tot) " runtime ops" trail)))
                        ((> rt-tot 0)
                         (cat "parity or trailing on " (str rt-tot)
@@ -2344,10 +2344,10 @@
              (c-win-ps (at c-tally 4))
              (c-seg (cond
                       ((and (> c-wins 0) (fx= c-wins c-tot))
-                       (cat "**" (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps)) " faster** graph compile"))
+                       (cat "**" (s/replace-all (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps)) (u-ndash) "-") " faster** graph compile"))
                       ((> c-wins 0)
                        (let ((trail (if (> c-losses 0) (cat " (trails on " (str c-losses) ")") "")))
-                         (cat "**" (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps))
+                         (cat "**" (s/replace-all (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps)) (u-ndash) "-")
                               " faster** on " (str c-wins) " of " (str c-tot) " compile plans" trail)))
                       ((> c-tot 0)
                        (cat "parity or trailing on " (str c-tot)

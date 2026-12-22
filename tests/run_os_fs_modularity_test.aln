@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_fs_modularity_test.aln -- AlienFS 6-Profile Modularity, Negative-Import & Footprint Suite
 ;;;
-;;; Verifies Section 2, Section 6.2, and Section 7.1 item 4 of docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md:
+;;; Verifies Section 2, Section 6.2, and Section 7.1 item 4 of docs/designs/os/alien-fs-proven-access-design.md:
 ;;;   1. Compiler-exact recursive transitive import-closure audit via `parse-lisp` across all 6 profiles
 ;;;      (T0 embedded-min, T1 embedded-io, T1-Enc embedded-io-enc, T2 server-hw, T3-Wasm, T3-HW),
 ;;;      preserving exact module case, splitting dotted names on `.`, keeping top-level entry-dir fixed
@@ -1742,7 +1742,7 @@
       (equal p "examples/alien_os/unified_x64/desktop_fs.aln")
       (equal p "examples/alien_os/web_fs_persist.mjs")
       (s/starts-with p "bench/alien_os/alienfs_")
-      (equal p "docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md")
+      (equal p "docs/designs/os/alien-fs-proven-access-design.md")
       (s/starts-with p "tests/run_os_fs_")
       (s/starts-with p "tests/run_alienfs")
       (s/starts-with p "tests/run_os_access")))
@@ -1816,8 +1816,8 @@
                (s/contains p "mlkem") (s/contains p "mldsa") (s/contains p "webauth"))
            (not (s/contains p "alienfs"))
            (not (s/contains p "os_fs")))
-      (equal p "docs/CRYPTOGRAPHY.md")
-      (equal p "docs/CRYPTO-AUDIT-SCOPE.md")
+      (equal p "docs/cryptography.md")
+      (equal p "docs/designs/crypto/crypto-audit-scope.md")
       (equal p "examples/crypto_ct_verified.aln")))
 
 ;; Collect non-empty strings from a NUL-split list into `acc`.
@@ -2552,7 +2552,7 @@
       ""
       (substring ln sp n))))
 
-;; Extract the complete visible Section 7.2 `### 3.2` error-registry slice of `docs/ALIEN-OS-API.md`,
+;; Extract the complete visible Section 7.2 `### 3.2` error-registry slice of `docs/os.md`,
 ;; tracking CommonMark 0..3-space indentation, exact fence char/length, and HTML comments (`<!-- ... -->`).
 (def- api-doc-err-corrupt-loop ((lines (list str)) (in-s32 bool) (fch i64) (flen i64) (in-cm bool) (acc (list str))) -> (list str) ()
   (if (null lines)
@@ -2580,25 +2580,93 @@
          (api-doc-err-corrupt-loop (cdr lines) nil nfch nflen next-cm (cons (cat "__RAW_HTML__:" ln) acc)))
         (t (api-doc-err-corrupt-loop (cdr lines) nil nfch nflen next-cm acc))))))
 
-;; True iff the visible Section 7.2 `### 3.2` error-registry slice of `docs/ALIEN-OS-API.md` changed between `src-a` and `src-b`.
+;; True iff the visible Section 7.2 `### 3.2` error-registry slice of `docs/os.md` changed between `src-a` and `src-b`.
 (def- api-doc-err-corrupt-changed-p ((src-a str) (src-b str)) -> bool ()
   (if (equal src-a src-b)
     nil
     (not (equal (api-doc-err-corrupt-loop (s/split-char src-a 10) nil 0 0 nil nil)
                 (api-doc-err-corrupt-loop (s/split-char src-b 10) nil 0 0 nil nil)))))
 
-;; Inspect `docs/ALIEN-OS-API.md` across all 3 Git stages (`merge-base -> HEAD`, `HEAD -> index`, `index -> worktree`)
+;; Inspect `docs/os.md` across all 3 Git stages (`merge-base -> HEAD`, `HEAD -> index`, `index -> worktree`)
 ;; to detect edits to the Section 7.2 AlienFS-owned `ERR_CORRUPT` slice without misclassifying unrelated doc edits.
 ;; Returns `(vec ok-p api-alienfs-changed)`.
+(def- api-doc-show-stage ((git-bin str) (root str) (spec-prefix str)) -> (vec any) (!fs-ro !exec !try)
+  (let ((r0 (sh/exec-cmd (list git-bin "-C" root "show" (cat spec-prefix "docs/os.md")) "")))
+    (if (fx= (at r0 0) 0) r0
+      (sh/exec-cmd (list git-bin "-C" root "show" (cat spec-prefix "docs/ALIEN-OS-API.md")) ""))))
+
+;; Pick the single valid regular worktree API doc path (`docs/os.md` or legacy `docs/ALIEN-OS-API.md`).
+;; `try-lstat` returns `(res/Ok st)` on presence, `(res/Ok nil)` on ENOENT, and `(res/Err ...)` on I/O errors:
+;; reject fail-closed (`""`) on any lstat error, when both paths exist, when neither exists, or on any non-regular entry (symlink/dir).
+(def- api-doc-pick-worktree ((root str)) -> str (!fs-ro !try)
+  (let* ((p0 (sh/path-join root "docs/os.md"))
+         (p1 (sh/path-join root "docs/ALIEN-OS-API.md"))
+         (r0 (try-lstat p0))
+         (r1 (try-lstat p1)))
+    (if (or (res/err-p r0) (res/err-p r1))
+      ""
+      (let* ((v0 (res/ok-val r0))
+             (v1 (res/ok-val r1))
+             (e0 (not (null v0)))
+             (e1 (not (null v1))))
+        (cond
+          ((and e0 (not e1) (lstat-reg-p v0)) p0)
+          ((and (not e0) e1 (lstat-reg-p v1)) p1)
+          (t ""))))))
+
+;; Live 6-case regression for api-doc-pick-worktree & api-doc-inspect-git-stages (canonical-only, legacy-only, both-present, neither-present, symlink+legacy, staged Git rename).
+(def- test-api-doc-rename-selftest ((git-bin str)) -> bool (!io !fs !exec !try)
+  (let* ((tmp (sh/mktemp-dir "alien-apidoc-st"))
+         (_rm0 (sh/exec-cmd (list "rm" "-rf" tmp) ""))
+         (d (sh/path-join tmp "docs"))
+         (_md (sh/mkdir-p d))
+         (p0 (sh/path-join d "os.md"))
+         (p1 (sh/path-join d "ALIEN-OS-API.md"))
+         (doc-a "### 3.1 Rights
+R=1
+### 3.2 Error Codes
+`ERR_CORRUPT` orig
+### 3.3 Counters
+52-bit
+")
+         ;; 1. Neither present -> rejected
+         (ok1 (equal (api-doc-pick-worktree tmp) ""))
+         ;; 2. Legacy-only regular -> accepted
+         (_w1 (sh/write-atomic p1 doc-a 420))
+         (ok2 (equal (api-doc-pick-worktree tmp) p1))
+         ;; 3. Both present -> rejected fail-closed
+         (_w0 (sh/write-atomic p0 doc-a 420))
+         (ok3 (equal (api-doc-pick-worktree tmp) ""))
+         ;; 4. Canonical-only regular -> accepted
+         (_rm1 (sh/exec-cmd (list "rm" "-f" p1) ""))
+         (ok4 (equal (api-doc-pick-worktree tmp) p0))
+         ;; 5. Symlinked docs/os.md + regular legacy copy -> rejected fail-closed (never masks symlink!)
+         (_rm0b (sh/exec-cmd (list "rm" "-f" p0) ""))
+         (_w1b (sh/write-atomic p1 doc-a 420))
+         (_sym (sh/exec-cmd (list "ln" "-s" p1 p0) ""))
+         (ok5 (equal (api-doc-pick-worktree tmp) ""))
+         ;; 6. Staged uncommitted Git rename (HEAD has ALIEN-OS-API.md, index+worktree have os.md) -> ok=t, changed=nil
+         (_rm0c (sh/exec-cmd (list "rm" "-f" p0) ""))
+         (_gi (sh/exec-cmd (list git-bin "-C" tmp "init" "-q") ""))
+         (_gc1 (sh/exec-cmd (list git-bin "-C" tmp "config" "user.name" "t") ""))
+         (_gc2 (sh/exec-cmd (list git-bin "-C" tmp "config" "user.email" "t@t") ""))
+         (_ga1 (sh/exec-cmd (list git-bin "-C" tmp "add" "docs/ALIEN-OS-API.md") ""))
+         (_gcm (sh/exec-cmd (list git-bin "-C" tmp "commit" "-q" "-m" "base") ""))
+         (mb-r (sh/exec-cmd (list git-bin "-C" tmp "rev-parse" "HEAD") ""))
+         (mb-s (s/trim (at mb-r 1)))
+         (_gmv (sh/exec-cmd (list git-bin "-C" tmp "mv" "docs/ALIEN-OS-API.md" "docs/os.md") ""))
+         (stg (api-doc-inspect-git-stages git-bin tmp mb-s))
+         (ok6 (and (at stg 0) (not (at stg 1))))
+         (_clean (sh/exec-cmd (list "rm" "-rf" tmp) "")))
+    (and ok1 ok2 ok3 ok4 ok5 ok6)))
+
 (def- api-doc-inspect-git-stages ((git-bin str) (root str) (mb-sha str)) -> (vec any) (!fs-ro !exec !try)
-  (let* ((rel "docs/ALIEN-OS-API.md")
-         (wt-p (sh/path-join root rel))
-         (wt-m (rv-worktree-mode wt-p)))
-    (if (equal wt-m "")
+  (let ((wt-p (api-doc-pick-worktree root)))
+    (if (equal wt-p "")
       (vec nil nil)
-      (let* ((r-mb (sh/exec-cmd (list git-bin "-C" root "show" (cat mb-sha ":" rel)) ""))
-             (r-hd (sh/exec-cmd (list git-bin "-C" root "show" (cat "HEAD:" rel)) ""))
-             (r-ix (sh/exec-cmd (list git-bin "-C" root "show" (cat ":" rel)) ""))
+      (let* ((r-mb (api-doc-show-stage git-bin root (cat mb-sha ":")))
+             (r-hd (api-doc-show-stage git-bin root "HEAD:"))
+             (r-ix (api-doc-show-stage git-bin root ":"))
              (r-wt (xa-try (lambda () (read-file wt-p)))))
         (if (or (not (fx= (at r-mb 0) 0)) (not (fx= (at r-hd 0) 0)) (not (fx= (at r-ix 0) 0))
                 (not (eq (at r-wt 0) 'ok)) (not (stringp (at r-wt 1))))
@@ -2644,8 +2712,8 @@
                       (not (str-mem-p "Makefile" b1)))
                (cons "Makefile" b1)
                b1)))
-    (if (and (not api-ok) (not (str-mem-p "docs/ALIEN-OS-API.md" b2)))
-      (cons "docs/ALIEN-OS-API.md" b2)
+    (if (and (not api-ok) (not (str-mem-p "docs/os.md" b2)))
+      (cons "docs/os.md" b2)
       b2)))
 
 ;; Classify touched paths carrying `(rv-ok, rv-crypto, rv-alienfs)`, `(mk-ok, mk-crypto, mk-alienfs)`, and `api-ok`.
@@ -2683,9 +2751,9 @@
         (cons (and (fx= (at r 0) 0) (equal (portable-real-dir ld) (portable-real-dir rd))) 0)))))
 
 ;; Real-Git production-caller regressions for GNU Make backslash continuation across allowlist boundaries
-;; (`ALIENFS_* := foo \` before `.PHONY:`) and `docs/ALIEN-OS-API.md` section 3.2 `ERR_CORRUPT` vs unrelated doc edits.
+;; (`ALIENFS_* := foo \` before `.PHONY:`) and `docs/os.md` section 3.2 `ERR_CORRUPT` vs unrelated doc edits.
 (def- test-mk-cont-and-api-e2e ((git-bin str) (tmp str) (mb str) (mkp str) (crp str)) -> (pair bool i64) (!io !fs !exec !try)
-  (let* ((apip (sh/path-join tmp "docs/ALIEN-OS-API.md"))
+  (let* ((apip (sh/path-join tmp "docs/os.md"))
          (mk-cont "IR_VERIFY_MODULES := a b\nALIENFS_MODULARITY_BASE_REF := foo \\\n.PHONY: all check verify verify-crypto verify-crypto-lean crypto-extract verify-acr verify-alienfs\nhelper: FLAG = example\nall: build/alien-run\ndefine COMPILER_STAGES\n@echo ok\nendef\nverify-crypto: build/alien-run\n\t@echo vc\nverify: all verify-crypto verify-acr verify-alienfs\ncheck: all\n\t$(MAKE) verify-crypto verify-acr verify-alienfs\n")
          (mk-crlf "IR_VERIFY_MODULES := a b\nALIENFS_MODULARITY_BASE_REF := foo \\\r\n.PHONY: all check verify verify-crypto verify-crypto-lean crypto-extract verify-acr verify-alienfs\nhelper: FLAG = example\nall: build/alien-run\ndefine COMPILER_STAGES\n@echo ok\nendef\nverify-crypto: build/alien-run\n\t@echo vc\nverify: all verify-crypto verify-acr verify-alienfs\ncheck: all\n\t$(MAKE) verify-crypto verify-acr verify-alienfs\n")
          (mk-eval "IR_VERIFY_MODULES := a b\nALIENFS_X := $(eval verify-crypto: fake)\n.PHONY: all check verify verify-crypto verify-crypto-lean crypto-extract verify-acr verify-alienfs\nhelper: FLAG = example\nall: build/alien-run\ndefine COMPILER_STAGES\n@echo ok\nendef\nverify-crypto: build/alien-run\n\t@echo vc\nverify: all verify-crypto verify-acr verify-alienfs\ncheck: all\n\t$(MAKE) verify-crypto verify-acr verify-alienfs\n")
@@ -2704,7 +2772,7 @@
          (api-incm "### 3.1 Rights\nR=1\n### 3.2 Error Codes\n| Code | Meaning |\n<!-- editorial note -->\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n")
          (api-unrel "### 3.1 Rights\nR=1 edited\n### 3.2 Error Codes\n| Code | Meaning |\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n")
          (_r0 (sh/exec-cmd (list git-bin "-C" tmp "update-index" "--no-assume-unchanged" "lib/crypto.aln") ""))
-         (_r1 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "Makefile" "lib/crypto.aln" "docs/ALIEN-OS-API.md") ""))
+         (_r1 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "Makefile" "lib/crypto.aln" "docs/os.md") ""))
          (_c1 (sh/write-atomic mkp mk-cont 420))
          (rc1 (check-zero-crypto-git-core tmp t mb t t t))
          (_c1b (sh/write-atomic mkp mk-crlf 420))
@@ -2745,7 +2813,7 @@
          (ra2 (check-zero-crypto-git-core tmp nil mb t t t))
          (ok-all (and (not (at rc1 0)) (not (at rc2 0)) (not (at rc3 0)) (not (at rc4 0)) (not (at rc5 0)) (not (at rc6 0)) (not (at rc7 0)) (not (at rc8 0)) (not (at rc9 0))
          (not (at ra1 0)) (not (at ra1b 0)) (not (at ra1c 0)) (not (at ra1d 0)) (not (at ra1e 0)) (not (at ra1f 0)) (not (at ra1g 0))
-         (equal (effective-crypto-paths nil nil t nil t nil) (list "docs/ALIEN-OS-API.md"))
+         (equal (effective-crypto-paths nil nil t nil t nil) (list "docs/os.md"))
          (not (text-skip-noticed-p (list "[SKIP] cortex_m33: bare-metal not built")))
          (text-skip-noticed-p (list "[SKIP] cortex_m33: x" "[SKIP] native_elf_audit: host OS is Darwin"))
          (text-skip-noticed-p (list "[SKIP] text_bytes: nm/objdump not found"))
@@ -2851,8 +2919,8 @@
                         (sh/write-atomic mkp mk-base 420)
                         (sh/write-atomic crp "(module crypto)\n" 420)
                         (sh/write-atomic ckp "#!/usr/bin/env alien-run\n" 493)
-                        (sh/write-atomic (sh/path-join tmp "docs/ALIEN-OS-API.md") "### 3.1 Rights\nR=1\n### 3.2 Error Codes\n| Code | Meaning |\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n" 420)
-                        (sh/exec-cmd (list git-bin "-C" tmp "add" "bench/verify/run_verify.aln" "Makefile" "lib/crypto.aln" "bench/verify/crypto/check.aln" "docs/ALIEN-OS-API.md") "")
+                        (sh/write-atomic (sh/path-join tmp "docs/os.md") "### 3.1 Rights\nR=1\n### 3.2 Error Codes\n| Code | Meaning |\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n" 420)
+                        (sh/exec-cmd (list git-bin "-C" tmp "add" "bench/verify/run_verify.aln" "Makefile" "lib/crypto.aln" "bench/verify/crypto/check.aln" "docs/os.md") "")
                         (sh/exec-cmd (list git-bin "-C" tmp "commit" "-q" "-m" "base") "")
                         (let* ((mb (s/trim (at (sh/exec-cmd (list git-bin "-C" tmp "rev-parse" "HEAD") "") 1)))
                                (_a1 (sh/write-atomic rvp pred-edit 493))
@@ -2991,12 +3059,12 @@
                         (not (alienfs-owned-path-p "lib/os_net.aln"))
                         (equal (classify-zero-crypto-git-paths (list "lib/os_net.aln" "src/xa_air_rt_w1_data.aln") nil) "skip-pure-crypto")
                         (equal (classify-zero-crypto-git-paths (list "lib/os_net.aln" "src/xa_air_rt_w1_data.aln") t) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "docs/ALIEN-OS-API.md" "src/xa_air_rt_w1_data.aln") nil) "skip-pure-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "docs/ALIEN-OS-API.md" "src/xa_air_rt_w1_data.aln") t) "fail-crypto")
+                        (equal (classify-zero-crypto-git-paths (list "docs/os.md" "src/xa_air_rt_w1_data.aln") nil) "skip-pure-crypto")
+                        (equal (classify-zero-crypto-git-paths (list "docs/os.md" "src/xa_air_rt_w1_data.aln") t) "fail-crypto")
                         (alienfs-owned-path-p "bench/verify/os/OsAccessSafety.lean")
                         (alienfs-owned-path-p "bench/verify/os/AlienOsAccessCert.lean")
                         (not (alienfs-owned-path-p "bench/verify/run_verify.aln"))
-                        (not (alienfs-owned-path-p "docs/ALIEN-OS-API.md"))
+                        (not (alienfs-owned-path-p "docs/os.md"))
                         (not (alienfs-owned-path-p "docs/cli-and-tooling.md"))
                         (not (alienfs-owned-path-p "Makefile"))
                         (equal shared-src-verdict "skip-pure-crypto")
@@ -3174,7 +3242,7 @@
                        (mk-res (if (and ok (or mk-in-tree (str-mem-p "Makefile" all-paths)))
                                  (mk-inspect-git-stages git-bin root mb-sha)
                                  (vec t nil nil)))
-                       (api-hit (and ok (str-mem-p "docs/ALIEN-OS-API.md" all-paths)))
+                       (api-hit (and ok (str-mem-p "docs/os.md" all-paths)))
                        (api-res (if api-hit (api-doc-inspect-git-stages git-bin root mb-sha) (vec t nil)))
                        (mk-ok (at mk-res 0))
                        (api-ok (at api-res 0))
@@ -3946,6 +4014,7 @@
          (root (or (if (equal script "") nil (find-root (sh/dirname (sh/abs-path script))))
                    (find-root (sh/cwd)))))
     (cond
+      ((and (pairp args) (equal (car args) "--test-api-doc-pick")) (let ((gb (sh/which "git"))) (if (and (not (null gb)) (test-api-doc-rename-selftest gb)) (progn (print "[PASS] api-doc-rename-selftest: all 6 cases passed") 0) (progn (print-err "[FAIL] api-doc-rename-selftest") 1))))
       ((and (pairp args) (equal (car args) "--probe-rv-stages")
             (pairp (cdr args)) (pairp (cddr args)))
        (let* ((git-bin (sh/which "git"))

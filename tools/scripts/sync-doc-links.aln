@@ -2634,7 +2634,7 @@
          (if (fx< (at metrics 0) 0)
            (list "[BROWSER-BENCH-SYNC] bench/browser/results.json: failed to parse live browser benchmark metrics")
            (check-browser-bench-docs-loop root
-             (list "docs/ALIEN-BROWSER-GUIDE.md"
+             (list "docs/browser.md"
                    "docs/benchmarks.md"
                    "bench/browser/README.md"
                    "examples/alien_browser/README.md"
