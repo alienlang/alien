@@ -1171,6 +1171,122 @@
         (e2e-ok "R1: live qemu-aarch64 soundness (5 kernels, hostile lens, urange, CRC32C 0..64B+1024B)" (list qemu r-elf))))
     t))
 
+;; Freestanding module testing (slice-null? s) fail-closed NULL guards, local (def-) helper, load-u32@16, and 4-byte cmp.
+(def- e2e-slicenull-src () -> str
+  (cat
+    "(def- priv_load16 ((env (slice u8))) -> i64\n"
+    "  (if (< (len env) 20) (return -2))\n"
+    "  (return (load-u32 env 16)))\n"
+    "(def check_env_u32 ((env (slice u8))) -> i64\n"
+    "  (if (slice-null? env) (return -1))\n"
+    "  (return (call-leaf priv_load16 env)))\n"
+    "(def check_magic4 ((env (slice u8))) -> i64\n"
+    "  (if (slice-null? env) (return -1))\n"
+    "  (if (< (len env) 4) (return -2))\n"
+    "  (if (and (= (load-u8 env 0) 65) (= (load-u8 env 1) 77)\n"
+    "           (= (at env 2) 80) (= (at env 3) 28))\n"
+    "    (return 1)\n"
+    "    (return 0)))\n"
+    "(def write_nonnull ((out (slice u8 mut)) (v i64)) -> i64\n"
+    "  (if (slice-null? out) (return -1))\n"
+    "  (if (< (len out) 4) (return -2))\n"
+    "  (put-u32! out 0 (bit-and v 4294967295))\n"
+    "  (return (load-u32 out 0)))\n"))
+
+;; Build AArch64 _start runner calling freestanding leaves with (NULL, 16), (NULL, 0), short, and valid slices.
+(def- build-a64-slicenull-runner ((sm (map str any))) -> (list i64)
+  (let* ((st (cons nil 0))
+         (buf 5242880)
+         (out 5243008)
+         ;; Populate buf[0..3] = {65, 77, 80, 28} (0x1c504d41) and buf[16..19] = 0x12345678 (305419896).
+         (st (a64-emit-poke32 st buf 475024705))
+         (st (a64-emit-poke32 st (fx+ buf 16) 305419896))
+         ;; check_env_u32(NULL, 16) == -1 (fail-closed, zero segfault!)
+         (st (a64-emit st (append (a64-load-imm 0 0) (a64-load-imm 1 16))))
+         (st (a64-emit-bl st sm "check_env_u32"))
+         (st (a64-emit st (a64-assert-eq 0 -1 1)))
+         ;; check_env_u32(NULL, 0) == -1
+         (st (a64-emit st (append (a64-load-imm 0 0) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "check_env_u32"))
+         (st (a64-emit st (a64-assert-eq 0 -1 2)))
+         ;; check_env_u32(buf, 8) == -2 (short), check_env_u32(buf, 20) == 0x12345678
+         (st (a64-emit st (append (a64-load-imm 0 buf) (a64-load-imm 1 8))))
+         (st (a64-emit-bl st sm "check_env_u32"))
+         (st (a64-emit st (a64-assert-eq 0 -2 3)))
+         (st (a64-emit st (append (a64-load-imm 0 buf) (a64-load-imm 1 20))))
+         (st (a64-emit-bl st sm "check_env_u32"))
+         (st (a64-emit st (a64-assert-eq 0 305419896 4)))
+         ;; check_magic4(NULL, 16) == -1, check_magic4(buf, 4) == 1
+         (st (a64-emit st (append (a64-load-imm 0 0) (a64-load-imm 1 16))))
+         (st (a64-emit-bl st sm "check_magic4"))
+         (st (a64-emit st (a64-assert-eq 0 -1 5)))
+         (st (a64-emit st (append (a64-load-imm 0 buf) (a64-load-imm 1 4))))
+         (st (a64-emit-bl st sm "check_magic4"))
+         (st (a64-emit st (a64-assert-eq 0 1 6)))
+         ;; write_nonnull(NULL, 16, 77) == -1, write_nonnull(out, 4, 77) == 77
+         (st (a64-emit st (append (a64-load-imm 0 0) (a64-load-imm 1 16) (a64-load-imm 2 77))))
+         (st (a64-emit-bl st sm "write_nonnull"))
+         (st (a64-emit st (a64-assert-eq 0 -1 7)))
+         (st (a64-emit st (append (a64-load-imm 0 out) (a64-load-imm 1 4) (a64-load-imm 2 77))))
+         (st (a64-emit-bl st sm "write_nonnull"))
+         (st (a64-emit st (a64-assert-eq 0 77 8)))
+         (st (a64-emit-chk32 st out 77 9))
+         ;; exit_group(0)
+         (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793))))
+    (reverse (car st))))
+
+;; Test 10: Live x86-64 C-ABI & qemu-aarch64 execution of (slice-null? s) with (NULL, 16) fail-closed returns + local def-.
+(def- test-slice-null-live ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/t10_slicenull"))
+         (sf (cat d "/sn.aln"))
+         (x-o (cat d "/sn_x64.o"))
+         (x-h (cat d "/sn_x64.h"))
+         (a-b (cat d "/sn_a64.bin"))
+         (a-s (cat d "/sn_a64.json"))
+         (qemu (e2e-find-qemu-a64))
+         (gcc (sh/which "gcc")))
+    (sh/mkdir-p d)
+    (write-file sf (e2e-slicenull-src))
+    (e2e-ok "slice-null?: x86-64-none -O2 --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--file" sf "--out-obj" x-o
+            "--emit-header" x-h "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok "slice-null?: aarch64-none -O2 --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--file" sf "--leaf-align" "4"
+            "--out-bin" a-b "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-check "slice-null?: generated header omits def- priv_load16"
+      (fx< (string-find (read-file x-h) "priv_load16" 0) 0))
+    (if (and (equal (e2e-host-arch) "x86_64") (stringp gcc))
+      (let ((c-src (cat d "/sn_e2e.c"))
+            (c-exe (cat d "/sn_e2e")))
+        (write-file c-src
+          (cat "#include <stddef.h>\n#include <stdint.h>\n#include \"sn_x64.h\"\n"
+               "int main(void) {\n"
+               "  uint8_t buf[24] = {0};\n"
+               "  buf[0] = 65; buf[1] = 77; buf[2] = 80; buf[3] = 28;\n"
+               "  buf[16] = 0x78; buf[17] = 0x56; buf[18] = 0x34; buf[19] = 0x12;\n"
+               "  uint32_t out = 0;\n"
+               "  if (check_env_u32(NULL, 16) != -1) return 1;\n"
+               "  if (check_env_u32(NULL, 0) != -1) return 2;\n"
+               "  if (check_env_u32(buf, 8) != -2) return 3;\n"
+               "  if (check_env_u32(buf, 20) != 0x12345678LL) return 4;\n"
+               "  if (check_magic4(NULL, 16) != -1) return 5;\n"
+               "  if (check_magic4(buf, 4) != 1) return 6;\n"
+               "  buf[3] = 29;\n"
+               "  if (check_magic4(buf, 4) != 0) return 7;\n"
+               "  if (write_nonnull(NULL, 16, 77) != -1) return 8;\n"
+               "  if (write_nonnull((uint8_t *)&out, 4, 77) != 77 || out != 77u) return 9;\n"
+               "  return 0;\n}\n"))
+        (e2e-ok "slice-null?: x86-64 C99 link" (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe))
+        (e2e-ok "slice-null?: live x86-64 C-ABI (NULL, 16) fail-closed + valid loads/stores" (list c-exe)))
+      (print "[SKIP] slice-null? live x86-64 C-ABI: host/gcc unavailable"))
+    (if (null qemu)
+      (print "[SKIP] slice-null? live qemu-aarch64: qemu-aarch64 not found")
+      (let ((r-elf (cat d "/run_sn_a64.elf")))
+        (write-a64-runner-elf r-elf (build-a64-slicenull-runner (e2e-parse-json a-s)) (read-file a-b))
+        (sys-exec (list "/bin/chmod" "+x" r-elf) "")
+        (e2e-ok "slice-null?: live qemu-aarch64 (NULL, 16) fail-closed + valid loads/stores" (list qemu r-elf))))
+    t))
+
 ;; Run the full Track A Wave 2c end-to-end integration test suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien (e2e-bin "ALIEN_CLI" "./build/alien"))
@@ -1187,6 +1303,7 @@
     (test-migrated-footprint dir)
     (test-isr-multi-and-tail-call alien irv dir)
     (test-r1-perf-soundness alien irv dir)
+    (test-slice-null-live alien irv dir)
     (sh/rm-rf dir)
     (print "[OK] Track A freestanding E2E integration suite passed!")
     0))
