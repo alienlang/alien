@@ -20,6 +20,7 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
+(import ml.cabi_harness :as ch)
 
 ;; Fails the test with a labelled message unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -505,36 +506,72 @@
                                                                       "0" "4" "0.000001" "0")))
       (print "[PASS] VIT_ADAMW bitwise, VIT_GEMM, malformed requests (alignment, overlap, grid bounds) rejected"))))
 
-;; Finds a host C compiler via CC or PATH (cc / clang / gcc) without hardcoding user paths.
-(def- find-cc () -> (? str) (!io !fs-ro !exec)
-  (let ((env (sh/getenv "CC")))
-    (cond ((and (stringp env) (fx> (len env) 0) (sh/exec-p env)) env)
-          ((sh/which "cc") (sh/which "cc"))
-          ((sh/which "clang") (sh/which "clang"))
-          (t (sh/which "gcc")))))
+;; Maps `uname -s`/`uname -m` to the freestanding Typed Alien-S object target, or nil when unsupported.
+(def- vit-mock-target () -> (? str) (!io !exec)
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-none")
+          ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-none")
+          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-none")
+          (t nil))))
 
-;; Compiles and runs the C unit test for rt_vit_bf16_bad_splitk() fail-closed & reduction-scheme gating.
+;; Runs the compiled M14 split-K guard binary under Valgrind Memcheck ([SKIP] only when valgrind is absent).
+(def- run-bf16-splitk-guard-valgrind! ((bin str)) -> bool (!io !fs-ro !exec !try)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg)
+      (progn (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard Valgrind: valgrind not found") t)
+      (let* ((vr (sh/exec-timeout 300 nil
+                   (list vg "--error-exitcode=99" "--leak-check=full"
+                         "--errors-for-leak-kinds=definite,indirect,possible" bin) ""))
+             (vrc (at vr 0))
+             (vout (at vr 1))
+             (verr (at vr 2)))
+        (check (cat "rt_vit_bf16_bad_splitk C-ABI guard Valgrind failed (rc=" (str vrc) "): " verr)
+               (and (fx= vrc 0) (s/contains vout "[PASS] rt_vit_bf16_bad_splitk: all 22 ")))
+        (print "[PASS] rt_vit_bf16_bad_splitk C-ABI guard Valgrind: 0 errors, 0 leaks")
+        t))))
+
+;; Builds the Typed Alien-S mock object + header, the C bridge, and the Pure-Alien C-ABI test, then runs it.
+(def- run-bf16-splitk-guard! ((cc-cmd (list str)) (alien str) (tgt str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((mock-o (sh/path-join tmp "vitm_mock.o"))
+         (mock-h (sh/path-join tmp "vitm_mock.h"))
+         (shim-c "tests/ml/m14_vit_bf16_splitk_guard_test.c")
+         (bin (sh/path-join tmp "vitg_test"))
+         (ok (and (ch/run-step! "compile tests/ml/m14_vit_splitk_mock_s.aln"
+                                (list alien "--target" tgt "-O2" "--trap-mode" "inline" "--verify-ir" "--hidden"
+                                      "--file" "tests/ml/m14_vit_splitk_mock_s.aln" "--out-obj" mock-o
+                                      "--emit-header" mock-h))
+                  (ch/compile-and-link-cabi!
+                    cc-cmd alien "lib" shim-c (sh/path-join tmp "vitg_bridge.o")
+                    "tests/ml/m14_vit_bf16_splitk_guard_cabi_test.aln" (sh/path-join tmp "vitg_cabi.o") bin
+                    nil (list "-O2") nil nil (list "-Iext/ml" (cat "-I" tmp)) (list mock-o)
+                    (list "-pthread" "-ldl" "-lm")))))
+    (check "rt_vit_bf16_bad_splitk C-ABI guard build failed" ok)
+    (let* ((r (sh/exec-cmd (list bin) nil))
+           (rrc (at r 0))
+           (rout (at r 1)))
+      (check (cat "rt_vit_bf16_bad_splitk C-ABI guard test failed (rc=" (str rrc) "): " (at r 2))
+             (and (fx= rrc 0) (s/contains rout "[PASS] rt_vit_bf16_bad_splitk: all 22 ")))
+      (print (s/trim-right rout))
+      (run-bf16-splitk-guard-valgrind! bin))))
+
+;; Runs the GPU-free ViT split-K guard C-ABI test ([SKIP] only without alien, a C11 compiler, or a mock target).
 (def- check-bf16-splitk-guard-c! () -> any (!io !fs !fs-ro !exec !try)
-  (let ((cc (find-cc))
-        (src "tests/ml/m14_vit_bf16_splitk_guard_test.c"))
-    (cond ((not (stringp cc))
-           (print "[SKIP] rt_vit_bf16_bad_splitk C guard test: cc/clang/gcc not found"))
-          ((not (sh/file-p src))
-           (error (cat "M14 VIT FAIL: missing " src)))
-          (t
-           (let* ((tdir (sh/getenv-or "TMPDIR" "/tmp"))
-                  (tmp (sh/path-join tdir (cat "m14_vit_bf16_splitk_guard_" (sh/rand-hex 4))))
-                  (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wno-overlength-strings"
-                                        "-Iext/ml" src "-o" tmp "-pthread" "-ldl" "-lm") nil))
-                  (brc (at b 0)) (berr (at b 2)))
-             (if (not (fx= brc 0))
-               (progn (sh/rm-rf tmp) (error (cat "M14 VIT FAIL: compile " src " failed: " berr)))
-               (let* ((r (sh/exec-cmd (list tmp) nil))
-                      (rrc (at r 0)) (rout (at r 1)) (rerr (at r 2)))
-                 (sh/rm-rf tmp)
-                 (check (cat "rt_vit_bf16_bad_splitk C guard test failed (rc=" (str rrc) "): " rerr)
-                        (and (fx= rrc 0) (s/contains rout "[PASS] rt_vit_bf16_bad_splitk:")))
-                 (print (s/trim-right rout)))))))))
+  (let ((cabi "tests/ml/m14_vit_bf16_splitk_guard_cabi_test.aln")
+        (alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+        (tgt (vit-mock-target)))
+    (cond
+      ((null alien) (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: alien not found"))
+      ((null tgt) (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: no Typed Alien-S object target for host"))
+      ((not (and (sh/file-p cabi) (sh/file-p "tests/ml/m14_vit_splitk_mock_s.aln")))
+       (error (cat "M14 VIT FAIL: missing " cabi " or tests/ml/m14_vit_splitk_mock_s.aln")))
+      (t
+       (match (ch/resolve-cc-cmd "VIT_GUARD")
+         ((ch/CcErr msg) (error (cat "M14 VIT FAIL: " msg)))
+         ((ch/CcMissing reason) (print (cat "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: " reason)))
+         ((ch/CcOk cc-cmd)
+          (sh/with-temp-dir "m14_vit_bf16_splitk_guard_"
+            (lambda (tmp) (run-bf16-splitk-guard! cc-cmd alien tgt tmp)))))))))
 
 ;; Checks that stderr contains `[VIT_SPLITK_PROOF] M=16 N=16 K=<k> splitK=<sk>=2.. red=2`.
 (def- verify-splitk-proof-line ((err str) (k-dim i64)) -> str

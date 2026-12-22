@@ -1,0 +1,19 @@
+;;; Shared subprocess boundary for the M11 reference tests.
+(module m11_ref_runner
+  (import sh :as sh)
+  (import str :as s)
+  (export resolve run!)
+
+  ;; Prefers the prebuilt tool in this checkout; leaves a missing dependency visible to run!.
+  (def resolve () -> str (!fs-ro !exec)
+    (if (sh/exec-p "build/alien-run") "./build/alien-run" (or (sh/which "alien-run") "")))
+
+  ;; Runs one reference command from the repository root, requiring both exit zero and its expected output.
+  (def run! ((runner str) (script str) (args (list str)) (label str) (needle str)) -> str (!exec !try)
+    (let* ((r (if (equal runner "")
+                (error "M11 reference requires alien-run")
+                (sh/exec-cmd (append (list runner "--lib-dir" "lib" script) args) "")))
+           (out (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (s/contains out needle))
+        out
+        (error (cat label " failed (exit " (str (at r 0)) "):\n" out "\n" (at r 2)))))))
