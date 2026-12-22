@@ -59,7 +59,7 @@
     (let ((ops '("mov" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "abs" "neg"
                  "and" "or" "xor" "not" "shl" "shr" "setp" "selp" "cvt" "cvta" "prmt" "dp4a"
                  "popc" "clz" "testp" "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
-                 "ld" "st" "ldmatrix" "mma" "cp" "shfl" "vote" "redux" "red" "atom"
+                 "ld" "st" "ldmatrix" "mma" "wgmma" "cp" "shfl" "vote" "redux" "red" "atom"
                  "bar" "barrier" "membar" "fence" "mbarrier" "elect" "mapa" "setmaxnreg" "tcgen05" "bra" "ret" "trap" "exit")))
       (build-op-map ops (map))))
 

@@ -1,0 +1,613 @@
+;;; ext/ml/moe/amoe_launch.aln -- Pure-Alien CUDA Driver kernel launch orchestrator for AlienMoE.
+;;;
+;;; Orchestrates lazy PTX module pinning (mod 1..4), per-device SMEM/carveout attribute opt-in,
+;;; Hopper TMA 2D/3D tensor map encoding (L2_256B), Top-K router, zero-atomic dispatch,
+;;; shared-expert stream branch, B=1 GEMV (with synchronized Split-K boost), sm_80 BF16/Quant
+;;; Grouped-GEMMs, sm_90a Hopper 4-stage TMA+WGMMA Prefill64, Split-K reductions, combine, and W4T pack.
+
+(module amoe_launch
+  (import amoe_cuda_ffi :as cu)
+  (import moe_ptx_all :as mptx)
+  (export
+    amoe-pin-sm80-mods amoe-config-sm80-attrs amoe-pin-sm90-mod amoe-config-sm90-attrs
+    amoe-build-tma-2d-act amoe-build-tma-3d-w
+    amoe-launch-router amoe-launch-dispatch-meta amoe-launch-shared-branch
+    amoe-launch-routed-gemms amoe-launch-combine amoe-launch-permute-m40
+    amoe-launch-aux-loss amoe-launch-pack-w4)
+
+  ;; Bitwise OR on fixnum flag masks (fxor is OR; XOR is fxxor), so (bit-or 1 1) == 1.
+  (def- bit-or ((a i64) (b i64)) -> i64 (fxor a b))
+
+  ;; Lazily pins PTX module mid in h100_cu_driver (skips PTX emission if already pinned in process).
+  (def- pin-lazy ((mid i64) (gen (fn () str)) (st int)) -> i64 !ffi
+    (let ((t0 (cu/amoe-drv-pin-mod mid "" st)))
+      (if (fx> t0 0) t0
+        (let ((ptx (gen)))
+          (if (fx= (len ptx) 0) -1 (cu/amoe-drv-pin-mod mid ptx st))))))
+
+  ;; Pins Modules 1..3 (core, sm80_bf16, sm80_quant) on engine creation; returns 0 on ok else non-zero.
+  (def amoe-pin-sm80-mods ((eng int) (st int)) -> i64 !ffi
+    (let* ((m1 (pin-lazy 1 (lambda () (mptx/moe-core-ptx-str)) st))
+           (m2 (if (fx> m1 0) (pin-lazy 2 (lambda () (mptx/moe-sm80-bf16-ptx-str)) st) -1))
+           (m3 (if (fx> m2 0) (pin-lazy 3 (lambda () (mptx/moe-sm80-quant-ptx-str)) st) -1)))
+      (ffi-write-i64 eng (cu/ENG_MOD1) m1)
+      (ffi-write-i64 eng (cu/ENG_MOD2) m2)
+      (ffi-write-i64 eng (cu/ENG_MOD3) m3)
+      (if (and (fx> m1 0) (fx> m2 0) (fx> m3 0)) 0 -1)))
+
+  ;; Sets >48KB dynamic SMEM opt-in and PreferredSharedMemoryCarveout=100 on all sm_80 kernels for this device.
+  (def amoe-config-sm80-attrs ((eng int) (st int)) -> i64 !ffi
+    (let ((m1 (ffi-read-i64 eng (cu/ENG_MOD1)))
+          (m2 (ffi-read-i64 eng (cu/ENG_MOD2)))
+          (m3 (ffi-read-i64 eng (cu/ENG_MOD3))))
+      (if (and (fx= (cu/amoe-drv-set-attr m1 "amoe_aux_loss_part_kernel" 8 65536 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_gate_up_tm16_g0_kernel" 8 55296 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_gate_up_tm16_g1_kernel" 8 55296 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_gate_up_tm16_g1_kernel" 9 100 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_down_tm16_p0_kernel" 8 30720 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_down_tm16_p1_kernel" 8 30720 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_down_tm16_p1_kernel" 9 100 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_gate_up_prefill64_kernel" 8 81920 st) 0)
+               (fx= (cu/amoe-drv-set-attr m2 "amoe_sm80_bf16_down_prefill64_kernel" 8 81920 st) 0)
+               (fx= (cu/amoe-drv-set-attr m3 "amoe_sm80_quant_gate_up_tm64_g0_dt1_b1_kernel" 8 65536 st) 0))
+        0 -1)))
+
+  ;; Lazily pins Module 4 (sm90_hopper, 9 4-stage TMA+WGMMA kernels) on verified sm_90a devices.
+  (def amoe-pin-sm90-mod ((eng int) (st int)) -> i64 !ffi
+    (let ((m4 (pin-lazy 4 (lambda () (mptx/moe-sm90-hopper-ptx-str)) st)))
+      (ffi-write-i64 eng (cu/ENG_MOD4) m4)
+      m4))
+
+  ;; Sets >48KB dynamic SMEM opt-in on all 9 Hopper sm_90a kernels for this engine's device.
+  (def amoe-config-sm90-attrs ((eng int) (st int)) -> i64 !ffi
+    (let ((m4 (ffi-read-i64 eng (cu/ENG_MOD4))))
+      (if (and (fx> m4 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_bf16_gate_up_prefill64_kernel" 8 180224 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_bf16_down_prefill64_1wg_kernel" 8 131072 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_bf16_down_prefill64_2wg_kernel" 8 180224 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_fp8_gate_up_prefill64_pc_kernel" 8 180224 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_fp8_gate_up_prefill64_b128_kernel" 8 180224 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_fp8_down_prefill64_1wg_pc_kernel" 8 131072 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_fp8_down_prefill64_1wg_b128_kernel" 8 131072 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_fp8_down_prefill64_2wg_pc_kernel" 8 180224 st) 0)
+               (fx= (cu/amoe-drv-set-attr m4 "amoe_sm90_fp8_down_prefill64_2wg_b128_kernel" 8 180224 st) 0))
+        0 -1)))
+
+  ;; Encodes a 2D Hopper TMA tensor map for activations [rows, K] into out-tmap (128 B) with L2_256B promotion (3).
+  (def amoe-build-tma-2d-act ((eng int) (out-tmap int) (gptr int) (rows int) (k int)
+                              (box-k i64) (box-m i64) (cu-dt i64) (eb i64)) -> i64 !ffi
+    (let ((scr (+ eng (cu/ENG_SCR))))
+      (ffi-write-u64 scr 0 gptr) (ffi-write-u64 scr 8 2)
+      (ffi-write-u64 scr 16 k) (ffi-write-u64 scr 24 rows) (ffi-write-u64 scr 32 1)
+      (ffi-write-u64 scr 40 (* k eb)) (ffi-write-u64 scr 48 0)
+      (ffi-write-u64 scr 56 box-k) (ffi-write-u64 scr 64 box-m)
+      (ffi-write-u64 scr 72 eb) (ffi-write-u64 scr 80 1)
+      (if (not (cu/as-tma-legal scr)) (cu/AMOE_ERR_INVALID_ARG)
+        (let ((gd (+ scr 96)) (gs (+ scr 120)) (bd (+ scr 136)) (es (+ scr 152)))
+          (ffi-write-u64 gd 0 k) (ffi-write-u64 gd 8 rows)
+          (ffi-write-u64 gs 0 (* k eb))
+          (ffi-write-i32 bd 0 box-k) (ffi-write-i32 bd 4 box-m)
+          (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 1)
+          (if (fx= (cu/cu-tmap-encode out-tmap cu-dt 2 gptr gd gs bd es 0 3 3 0) 0)
+            (cu/AMOE_OK) (cu/AMOE_ERR_CUDA))))))
+
+  ;; Encodes a 3D Hopper TMA tensor map for expert weights [E, N, K] into out-tmap (128 B) with L2_256B promotion (3).
+  (def amoe-build-tma-3d-w ((eng int) (out-tmap int) (gptr int) (e int) (n int) (k int)
+                            (box-k i64) (box-n i64) (cu-dt i64) (eb i64)) -> i64 !ffi
+    (let ((scr (+ eng (cu/ENG_SCR))))
+      (ffi-write-u64 scr 0 gptr) (ffi-write-u64 scr 8 3)
+      (ffi-write-u64 scr 16 k) (ffi-write-u64 scr 24 n) (ffi-write-u64 scr 32 e)
+      (ffi-write-u64 scr 40 (* k eb)) (ffi-write-u64 scr 48 (* (* n k) eb))
+      (ffi-write-u64 scr 56 box-k) (ffi-write-u64 scr 64 box-n)
+      (ffi-write-u64 scr 72 eb) (ffi-write-u64 scr 80 1)
+      (if (not (cu/as-tma-legal scr)) (cu/AMOE_ERR_INVALID_ARG)
+        (let ((gd (+ scr 96)) (gs (+ scr 120)) (bd (+ scr 136)) (es (+ scr 152)))
+          (ffi-write-u64 gd 0 k) (ffi-write-u64 gd 8 n) (ffi-write-u64 gd 16 e)
+          (ffi-write-u64 gs 0 (* k eb)) (ffi-write-u64 gs 8 (* (* n k) eb))
+          (ffi-write-i32 bd 0 box-k) (ffi-write-i32 bd 4 box-n) (ffi-write-i32 bd 8 1)
+          (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 1) (ffi-write-i32 es 8 1)
+          (if (fx= (cu/cu-tmap-encode out-tmap cu-dt 3 gptr gd gs bd es 0 3 3 0) 0)
+            (cu/AMOE_OK) (cu/AMOE_ERR_CUDA))))))
+
+  ;; Selects Split-K factor via freestanding Typed Alien-S leaf amoe_as_select_split_k.
+  (def- pick-split-k ((eng int) (b i64) (k i64) (e i64) (n i64) (bn i64) (kdim i64)) -> i64 !ffi
+    (let ((scr (+ eng (cu/ENG_SCR))))
+      (ffi-write-i32 scr 0 b) (ffi-write-i32 scr 4 k) (ffi-write-i32 scr 8 e)
+      (ffi-write-i32 scr 12 n) (ffi-write-i32 scr 16 bn) (ffi-write-i32 scr 20 kdim)
+      (ffi-write-i32 scr 24 (ffi-read-i32 eng (cu/ENG_NUM_SMS)))
+      (cu/as-select-split-k scr)))
+
+  ;; Launches amoe_router_topk_kernel on stream.
+  (def amoe-launch-router ((eng int) (logits int) (out-idx int) (out-w int)
+                           (b i64) (logits-bf16 i64) (st int)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20))
+           (g (fx/ (fx+ b 3) 4))
+           (e-pad (fxand (fx+ e 1) -2))
+           (smem (fx* (fx* 4 e-pad) 20))
+           (m1 (ffi-read-i64 eng (cu/ENG_MOD1))))
+      (cu/karg-u64 eng 0 logits) (cu/karg-u64 eng 1 (cu/w-u64 eng 136))
+      (cu/karg-u64 eng 2 out-idx) (cu/karg-u64 eng 3 out-w)
+      (cu/karg-i32 eng 4 b) (cu/karg-i32 eng 5 e) (cu/karg-i32 eng 6 k)
+      (cu/karg-i32 eng 7 logits-bf16) (cu/karg-i32 eng 8 (cu/cfg-i32 eng 40))
+      (cu/karg-i32 eng 9 (cu/cfg-i32 eng 48)) (cu/karg-i32 eng 10 (cu/cfg-i32 eng 52))
+      (cu/karg-i32 eng 11 (cu/cfg-i32 eng 56)) (cu/karg-f32 eng 12 (cu/cfg-f32 eng 64))
+      (cu/karg-f32 eng 13 (cu/cfg-f32 eng 68))
+      (cu/klaunch eng m1 "amoe_router_topk_kernel" g 1 1 128 1 1 smem st)))
+
+  ;; Launches zero-atomic dispatch metadata (C==1 fastpath or 3-stage chunked scan).
+  (def amoe-launch-dispatch-meta ((eng int) (topk-idx int) (b i64) (tm i64) (st int)
+                                  (ext-cnt int) (ext-off int) (ext-smap int) (skip-tm i64)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20))
+           (m (fx* b k)) (ct (fx/ 512 k)) (cs (fx* ct k))
+           (ch (fx/ (fx+ m (fx- cs 1)) cs))
+           (cnt (if (not (= ext-cnt 0)) ext-cnt (cu/arena-ptr eng 176)))
+           (off (if (not (= ext-off 0)) ext-off (cu/arena-ptr eng 184)))
+           (poff (cu/arena-ptr eng 192)) (toff (cu/arena-ptr eng 200))
+           (tmap (cu/arena-ptr eng 208))
+           (smap (if (not (= ext-smap 0)) ext-smap (cu/arena-ptr eng 216)))
+           (psmap (cu/arena-ptr eng 224)) (inv (cu/arena-ptr eng 232))
+           (sexp (cu/arena-ptr eng 240)) (ff (cu/arena-ptr eng 256))
+           (m1 (ffi-read-i64 eng (cu/ENG_MOD1))))
+      (if (fx= ch 1)
+        (progn
+          (cu/karg-u64 eng 0 topk-idx) (cu/karg-u64 eng 1 cnt) (cu/karg-u64 eng 2 off)
+          (cu/karg-u64 eng 3 poff) (cu/karg-u64 eng 4 toff) (cu/karg-u64 eng 5 tmap)
+          (cu/karg-u64 eng 6 smap) (cu/karg-u64 eng 7 psmap) (cu/karg-u64 eng 8 inv)
+          (cu/karg-u64 eng 9 sexp) (cu/karg-u64 eng 10 ff)
+          (cu/karg-i32 eng 11 m) (cu/karg-i32 eng 12 e) (cu/karg-i32 eng 13 k) (cu/karg-i32 eng 14 tm)
+          (cu/klaunch eng m1 "amoe_dispatch_c1_kernel" 1 1 1 128 1 1 0 st))
+        (let* ((chist (cu/arena-ptr eng 144)) (cbase (cu/arena-ptr eng 152))
+               (sblk (cu/arena-ptr eng 160)) (cf (cu/arena-ptr eng 168))
+               (cblk (fx/ (fx+ ch 63) 64)))
+          (cu/karg-u64 eng 0 topk-idx) (cu/karg-u64 eng 1 chist) (cu/karg-u64 eng 2 cf)
+          (cu/karg-i32 eng 3 m) (cu/karg-i32 eng 4 e) (cu/karg-i32 eng 5 cs) (cu/karg-i32 eng 6 ch)
+          (let ((r1 (cu/klaunch eng m1 "amoe_dispatch_s1_hist_kernel" ch 1 1 32 1 1 0 st)))
+            (if (not (fx= r1 0)) r1
+              (progn
+                (cu/karg-u64 eng 0 chist) (cu/karg-u64 eng 1 cbase) (cu/karg-u64 eng 2 sblk)
+                (cu/karg-u64 eng 3 cnt) (cu/karg-i32 eng 4 e) (cu/karg-i32 eng 5 ch) (cu/karg-i32 eng 6 cblk)
+                (let* ((r2a (cu/klaunch eng m1 "amoe_dispatch_s2a_scan_kernel" e cblk 1 64 1 1 0 st))
+                       (r2b (if (and (fx= r2a 0) (fx> cblk 1))
+                              (progn
+                                (cu/karg-u64 eng 0 cbase) (cu/karg-u64 eng 1 sblk) (cu/karg-u64 eng 2 cnt)
+                                (cu/karg-i32 eng 3 e) (cu/karg-i32 eng 4 ch) (cu/karg-i32 eng 5 cblk)
+                                (cu/klaunch eng m1 "amoe_dispatch_s2b_merge_kernel" e 1 1 64 1 1 0 st))
+                              r2a))
+                       (r2c (if (fx= r2b 0)
+                              (progn
+                                (cu/karg-u64 eng 0 cnt) (cu/karg-u64 eng 1 cf) (cu/karg-u64 eng 2 off)
+                                (cu/karg-u64 eng 3 poff) (cu/karg-u64 eng 4 toff) (cu/karg-u64 eng 5 ff)
+                                (cu/karg-i32 eng 6 e) (cu/karg-i32 eng 7 ch) (cu/karg-i32 eng 8 tm)
+                                (cu/klaunch eng m1 "amoe_dispatch_s2c_offsets_kernel" 1 1 1 128 1 1 0 st))
+                              r2b))
+                       (r2d (if (and (fx= r2c 0) (fx= skip-tm 0))
+                              (progn
+                                (cu/karg-u64 eng 0 cnt) (cu/karg-u64 eng 1 poff) (cu/karg-u64 eng 2 toff)
+                                (cu/karg-u64 eng 3 tmap) (cu/karg-u64 eng 4 inv) (cu/karg-i32 eng 5 e)
+                                (cu/klaunch eng m1 "amoe_dispatch_s2d_tilemap_kernel" e 1 1 64 1 1 0 st))
+                              r2c)))
+                  (if (not (fx= r2d 0)) r2d
+                    (progn
+                      (cu/karg-u64 eng 0 topk-idx) (cu/karg-u64 eng 1 cbase) (cu/karg-u64 eng 2 off)
+                      (cu/karg-u64 eng 3 poff) (cu/karg-u64 eng 4 smap) (cu/karg-u64 eng 5 psmap)
+                      (cu/karg-u64 eng 6 inv) (cu/karg-u64 eng 7 sexp)
+                      (cu/karg-i32 eng 8 m) (cu/karg-i32 eng 9 e) (cu/karg-i32 eng 10 k)
+                      (cu/karg-i32 eng 11 cs) (cu/karg-i32 eng 12 ch)
+                      (cu/klaunch eng m1 "amoe_dispatch_s3_rank_kernel" ch 1 1 32 1 1 0 st)))))))))))
+
+  ;; Launches dense BF16->FP8 quantization kernel on stream.
+  (def- launch-quant-dense ((eng int) (x int) (out-fp8 int) (out-sc int) (rows i64) (cols i64) (blk128 i64) (st int)) -> i64 !ffi
+    (cu/karg-u64 eng 0 x) (cu/karg-u64 eng 1 out-fp8) (cu/karg-u64 eng 2 out-sc)
+    (cu/karg-i32 eng 3 rows) (cu/karg-i32 eng 4 cols) (cu/karg-i32 eng 5 blk128)
+    (cu/klaunch eng (ffi-read-i64 eng (cu/ENG_MOD1)) "amoe_quant_dense_bf16_to_fp8_kernel"
+                (fx/ (fx+ rows 3) 4) 1 1 128 1 1 0 st))
+
+  ;; Launches concurrent shared-expert branch on shared_stream sh.
+  (def amoe-launch-shared-branch ((eng int) (x-bf16 int) (b i64) (sh int)) -> i64 !ffi
+    (let* ((d (cu/cfg-i32 eng 24)) (is (cu/cfg-i32 eng 32)) (dt (cu/cfg-i32 eng 36))
+           (fmode (cu/cfg-i32 eng 44)) (m2 (ffi-read-i64 eng (cu/ENG_MOD2)))
+           (sh-out (cu/arena-ptr eng 312)) (sh-inter (cu/arena-ptr eng 328)))
+      (if (and (fx= dt (cu/AMOE_DTYPE_BF16)) (fx> b 0))
+        (progn
+          (cu/karg-u64 eng 0 x-bf16) (cu/karg-u64 eng 1 (cu/w-u64 eng 72)) (cu/karg-u64 eng 2 sh-inter)
+          (cu/karg-i32 eng 3 b) (cu/karg-i32 eng 4 d) (cu/karg-i32 eng 5 is)
+          (let ((r1 (cu/klaunch eng m2 "amoe_shared_bf16_gu_kernel" (fxshr is 6) (fxshr (fx+ b 63) 6) 1 128 1 1 0 sh)))
+            (if (not (fx= r1 0)) r1
+              (progn
+                (cu/karg-u64 eng 0 sh-inter) (cu/karg-u64 eng 1 (cu/w-u64 eng 104)) (cu/karg-u64 eng 2 sh-out)
+                (cu/karg-i32 eng 3 b) (cu/karg-i32 eng 4 d) (cu/karg-i32 eng 5 is)
+                (cu/klaunch eng m2 "amoe_shared_bf16_dn_kernel" (fxshr d 6) (fxshr (fx+ b 63) 6) 1 128 1 1 0 sh)))))
+        (let* ((is-w8a8 (fx= dt (cu/AMOE_DTYPE_FP8_E4M3)))
+               (is-b128 (and is-w8a8 (fx= fmode (cu/AMOE_FP8_SCALE_BLOCK_128))))
+               (sh-xfp8 (cu/arena-ptr eng 360)) (sh-sx (if is-w8a8 (cu/arena-ptr eng 376) 0))
+               (r0 (if is-w8a8 (launch-quant-dense eng x-bf16 sh-xfp8 sh-sx b d (if is-b128 1 0) sh) 0)))
+          (if (not (fx= r0 0)) r0
+            (let* ((x-in (if is-w8a8 sh-xfp8 x-bf16))
+                   (si-bf (if is-b128 0 sh-inter))
+                   (si-fp (if is-w8a8 (cu/arena-ptr eng 344) 0))
+                   (s-si (if is-w8a8 (cu/arena-ptr eng 392) 0))
+                   (bm16 (fx<= b 16))
+                   (gy (if bm16 1 (fx/ (fx+ b 63) 64)))
+                   (fn-gu (if bm16 "amoe_shared_gate_up_tc_bm16_kernel" "amoe_shared_gate_up_tc_bm64_kernel"))
+                   (fn-dn (if bm16 "amoe_shared_down_tc_bm16_kernel" "amoe_shared_down_tc_bm64_kernel")))
+              (cu/karg-u64 eng 0 x-in) (cu/karg-u64 eng 1 sh-sx)
+              (cu/karg-u64 eng 2 (cu/w-u64 eng 72)) (cu/karg-u64 eng 3 (cu/w-u64 eng 88))
+              (cu/karg-u64 eng 4 si-bf) (cu/karg-u64 eng 5 si-fp) (cu/karg-u64 eng 6 s-si)
+              (cu/karg-i32 eng 7 b) (cu/karg-i32 eng 8 d) (cu/karg-i32 eng 9 is)
+              (cu/karg-i32 eng 10 dt) (cu/karg-i32 eng 11 fmode)
+              (let* ((r1 (cu/klaunch eng m2 fn-gu (fx/ is 128) gy 1 128 1 1 0 sh))
+                     (r2 (if (and (fx= r1 0) is-w8a8 (not is-b128))
+                           (launch-quant-dense eng si-bf si-fp s-si b is 0 sh) r1)))
+                (if (not (fx= r2 0)) r2
+                  (progn
+                    (cu/karg-u64 eng 0 (if is-w8a8 si-fp si-bf)) (cu/karg-u64 eng 1 s-si)
+                    (cu/karg-u64 eng 2 (cu/w-u64 eng 104)) (cu/karg-u64 eng 3 (cu/w-u64 eng 120))
+                    (cu/karg-u64 eng 4 sh-out)
+                    (cu/karg-i32 eng 5 b) (cu/karg-i32 eng 6 d) (cu/karg-i32 eng 7 is)
+                    (cu/karg-i32 eng 8 dt) (cu/karg-i32 eng 9 fmode)
+                    (cu/klaunch eng m2 fn-dn (fx/ d 64) gy 1 128 1 1 0 sh))))))))))
+
+  ;; Zero-alloc static lookup of specialized sm_80 Quantized Gate+Up kernel symbol name.
+  (def- q-gu-kernel-name ((is-dec bool) (tm i64) (dt i64) (b128 bool)) -> str
+    (let ((use-tm (if is-dec 16 tm)))
+      (cond
+        ((and (fx= use-tm 16) is-dec (fx= dt 3)) "amoe_sm80_quant_gate_up_tm16_g1_dt3_b0_kernel")
+        ((and (fx= use-tm 16) (not is-dec) (fx= dt 3)) "amoe_sm80_quant_gate_up_tm16_g0_dt3_b0_kernel")
+        ((and (fx= use-tm 64) (fx= dt 3)) "amoe_sm80_quant_gate_up_tm64_g0_dt3_b0_kernel")
+        ((and (fx= use-tm 16) is-dec (fx= dt 2)) "amoe_sm80_quant_gate_up_tm16_g1_dt2_b0_kernel")
+        ((and (fx= use-tm 16) (not is-dec) (fx= dt 2)) "amoe_sm80_quant_gate_up_tm16_g0_dt2_b0_kernel")
+        ((and (fx= use-tm 64) (fx= dt 2)) "amoe_sm80_quant_gate_up_tm64_g0_dt2_b0_kernel")
+        ((and (fx= use-tm 16) is-dec (not b128)) "amoe_sm80_quant_gate_up_tm16_g1_dt1_b0_kernel")
+        ((and (fx= use-tm 16) (not is-dec) (not b128)) "amoe_sm80_quant_gate_up_tm16_g0_dt1_b0_kernel")
+        ((and (fx= use-tm 64) (not b128)) "amoe_sm80_quant_gate_up_tm64_g0_dt1_b0_kernel")
+        ((and (fx= use-tm 16) is-dec b128) "amoe_sm80_quant_gate_up_tm16_g1_dt1_b1_kernel")
+        ((and (fx= use-tm 16) (not is-dec) b128) "amoe_sm80_quant_gate_up_tm16_g0_dt1_b1_kernel")
+        (t "amoe_sm80_quant_gate_up_tm64_g0_dt1_b1_kernel"))))
+
+  ;; Zero-alloc static lookup of specialized sm_80 Quantized Down kernel symbol name.
+  (def- q-dn-kernel-name ((is-dec bool) (tm i64) (dt i64)) -> str
+    (let ((use-tm (if is-dec 16 tm)))
+      (cond
+        ((and (fx= use-tm 16) is-dec (fx= dt 3)) "amoe_sm80_quant_down_tm16_p1_dt3_kernel")
+        ((and (fx= use-tm 16) (not is-dec) (fx= dt 3)) "amoe_sm80_quant_down_tm16_p0_dt3_kernel")
+        ((and (fx= use-tm 64) (fx= dt 3)) "amoe_sm80_quant_down_tm64_p0_dt3_kernel")
+        ((and (fx= use-tm 16) is-dec (fx= dt 2)) "amoe_sm80_quant_down_tm16_p1_dt2_kernel")
+        ((and (fx= use-tm 16) (not is-dec) (fx= dt 2)) "amoe_sm80_quant_down_tm16_p0_dt2_kernel")
+        ((and (fx= use-tm 64) (fx= dt 2)) "amoe_sm80_quant_down_tm64_p0_dt2_kernel")
+        ((and (fx= use-tm 16) is-dec) "amoe_sm80_quant_down_tm16_p1_dt1_kernel")
+        ((and (fx= use-tm 16) (not is-dec)) "amoe_sm80_quant_down_tm16_p0_dt1_kernel")
+        (t "amoe_sm80_quant_down_tm64_p0_dt1_kernel"))))
+
+  ;; Launches specialized sm_80 Quantized Gate+Up kernel on stream.
+  (def- launch-q-gu ((eng int) (is-dec bool) (tm i64) (dt i64) (b128 bool) (grid i64) (dyn i64)
+                     (x-src int) (sx int) (ibf int) (ifp int) (si int) (sk-v i64) (m i64) (st int)) -> i64 !ffi
+    (let ((fn (q-gu-kernel-name is-dec tm dt b128))
+          (m3 (ffi-read-i64 eng (cu/ENG_MOD3))))
+      (cu/karg-u64 eng 0 x-src) (cu/karg-u64 eng 1 sx)
+      (cu/karg-u64 eng 2 (cu/w-u64 eng 8)) (cu/karg-u64 eng 3 (cu/w-u64 eng 24))
+      (cu/karg-u64 eng 4 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 184))
+      (cu/karg-u64 eng 6 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 200))
+      (cu/karg-u64 eng 8 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 9 (cu/arena-ptr eng 232))
+      (cu/karg-u64 eng 10 ibf) (cu/karg-u64 eng 11 ifp)
+      (cu/karg-u64 eng 12 si) (cu/karg-u64 eng 13 (cu/arena-ptr eng 112))
+      (cu/karg-i32 eng 14 (cu/cfg-i32 eng 16)) (cu/karg-i32 eng 15 (cu/cfg-i32 eng 24))
+      (cu/karg-i32 eng 16 (cu/cfg-i32 eng 28)) (cu/karg-i32 eng 17 (if is-dec sk-v 1))
+      (cu/karg-i32 eng 18 m) (cu/karg-i32 eng 19 (cu/cfg-i32 eng 44))
+      (cu/klaunch eng m3 fn grid 1 1 128 1 1 dyn st)))
+
+  ;; Launches specialized sm_80 Quantized Down kernel on stream.
+  (def- launch-q-dn ((eng int) (is-dec bool) (tm i64) (dt i64) (grid i64)
+                     (inter-in int) (si int) (sk-v i64) (m i64) (st int)) -> i64 !ffi
+    (let ((fn (q-dn-kernel-name is-dec tm dt))
+          (m3 (ffi-read-i64 eng (cu/ENG_MOD3))))
+      (cu/karg-u64 eng 0 inter-in) (cu/karg-u64 eng 1 si)
+      (cu/karg-u64 eng 2 (cu/w-u64 eng 40)) (cu/karg-u64 eng 3 (cu/w-u64 eng 56))
+      (cu/karg-u64 eng 4 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 184))
+      (cu/karg-u64 eng 6 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 200))
+      (cu/karg-u64 eng 8 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 9 (cu/arena-ptr eng 96))
+      (cu/karg-u64 eng 10 (cu/arena-ptr eng 112))
+      (cu/karg-i32 eng 11 (cu/cfg-i32 eng 16)) (cu/karg-i32 eng 12 (cu/cfg-i32 eng 24))
+      (cu/karg-i32 eng 13 (cu/cfg-i32 eng 28)) (cu/karg-i32 eng 14 (if is-dec sk-v 1))
+      (cu/karg-i32 eng 15 m) (cu/karg-i32 eng 16 (cu/cfg-i32 eng 44))
+      (cu/klaunch eng m3 fn grid 1 1 128 1 1 0 st)))
+
+  ;; Launches Hopper sm_90a BF16 or FP8 Gate+Up 4-stage TMA+WGMMA Prefill64 kernel (384 th, 164,864 B dyn SMEM).
+  (def- launch-sm90-gu ((eng int) (is-fp8 bool) (is-b128 bool) (sx int) (ibf int) (ifp int) (si int) (m i64) (st int)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (d (cu/cfg-i32 eng 24)) (ii (cu/cfg-i32 eng 28))
+           (max-t (fx/ (fx+ m (fx* e 63)) 64))
+           (max-tasks (fx* max-t (fxshr ii 7)))
+           (nsms (ffi-read-i32 eng (cu/ENG_NUM_SMS)))
+           (g90 (if (and (not is-fp8) (fx> max-tasks 512)) max-tasks nsms))
+           (m4 (ffi-read-i64 eng (cu/ENG_MOD4)))
+           (fn (cond ((not is-fp8) "amoe_sm90_bf16_gate_up_prefill64_kernel")
+                     (is-b128 "amoe_sm90_fp8_gate_up_prefill64_b128_kernel")
+                     (t "amoe_sm90_fp8_gate_up_prefill64_pc_kernel"))))
+      (ffi-write-i32 eng (cu/ENG_DISP_FLAGS) (bit-or (ffi-read-i32 eng (cu/ENG_DISP_FLAGS)) (cu/AMOE_DISPATCH_SM90_GU)))
+      (cu/karg-ptr-ref eng 0 (+ eng (cu/ENG_TMAP_X64)))
+      (cu/karg-ptr-ref eng 1 (+ eng (cu/ENG_TMAP_WGU)))
+      (if (not is-fp8)
+        (progn
+          (cu/karg-u64 eng 2 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 192))
+          (cu/karg-u64 eng 4 (cu/arena-ptr eng 200)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 208))
+          (cu/karg-u64 eng 6 ibf)
+          (cu/karg-i32 eng 7 e) (cu/karg-i32 eng 8 d) (cu/karg-i32 eng 9 ii)
+          (cu/klaunch eng m4 fn g90 1 1 384 1 1 164864 st))
+        (progn
+          (cu/karg-u64 eng 2 sx) (cu/karg-u64 eng 3 (cu/w-u64 eng 24))
+          (cu/karg-u64 eng 4 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 192))
+          (cu/karg-u64 eng 6 (cu/arena-ptr eng 200)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 208))
+          (cu/karg-u64 eng 8 ibf) (cu/karg-u64 eng 9 ifp) (cu/karg-u64 eng 10 si)
+          (cu/karg-i32 eng 11 e) (cu/karg-i32 eng 12 d) (cu/karg-i32 eng 13 ii)
+          (cu/klaunch eng m4 fn g90 1 1 384 1 1 164864 st)))))
+
+  ;; Launches Hopper sm_90a BF16 or FP8 Down 4-stage TMA+WGMMA Prefill64 kernel (1-WG 256 th / 99,328 B or 2-WG 384 th / 164,864 B).
+  (def- launch-sm90-dn ((eng int) (is-fp8 bool) (is-b128 bool) (si int) (m i64) (st int)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (d (cu/cfg-i32 eng 24)) (ii (cu/cfg-i32 eng 28))
+           (two-wg (fx= (fxand d 255) 0))
+           (max-t (fx/ (fx+ m (fx* e 63)) 64))
+           (max-tasks (fx* max-t (if two-wg (fxshr d 8) (fxshr d 7))))
+           (nsms (ffi-read-i32 eng (cu/ENG_NUM_SMS)))
+           (g90 (if (and (not is-fp8) (fx> max-tasks 512)) max-tasks nsms))
+           (bx (if two-wg 384 256))
+           (smem (if two-wg 164864 99328))
+           (m4 (ffi-read-i64 eng (cu/ENG_MOD4)))
+           (fl0 (bit-or (ffi-read-i32 eng (cu/ENG_DISP_FLAGS)) (cu/AMOE_DISPATCH_SM90_DOWN)))
+           (fl1 (if two-wg (bit-or fl0 (cu/AMOE_DISPATCH_SM90_DOWN_2WG)) fl0))
+           (fn (cond
+                 ((and (not is-fp8) two-wg) "amoe_sm90_bf16_down_prefill64_2wg_kernel")
+                 ((not is-fp8) "amoe_sm90_bf16_down_prefill64_1wg_kernel")
+                 ((and two-wg is-b128) "amoe_sm90_fp8_down_prefill64_2wg_b128_kernel")
+                 (two-wg "amoe_sm90_fp8_down_prefill64_2wg_pc_kernel")
+                 (is-b128 "amoe_sm90_fp8_down_prefill64_1wg_b128_kernel")
+                 (t "amoe_sm90_fp8_down_prefill64_1wg_pc_kernel"))))
+      (ffi-write-i32 eng (cu/ENG_DISP_FLAGS) fl1)
+      (cu/karg-ptr-ref eng 0 (+ eng (cu/ENG_TMAP_INTER64)))
+      (cu/karg-ptr-ref eng 1 (+ eng (cu/ENG_TMAP_WD)))
+      (if (not is-fp8)
+        (progn
+          (cu/karg-u64 eng 2 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 184))
+          (cu/karg-u64 eng 4 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 200))
+          (cu/karg-u64 eng 6 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 96))
+          (cu/karg-i32 eng 8 e) (cu/karg-i32 eng 9 d) (cu/karg-i32 eng 10 ii)
+          (cu/klaunch eng m4 fn g90 1 1 bx 1 1 smem st))
+        (progn
+          (cu/karg-u64 eng 2 si) (cu/karg-u64 eng 3 (cu/w-u64 eng 56))
+          (cu/karg-u64 eng 4 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 184))
+          (cu/karg-u64 eng 6 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 200))
+          (cu/karg-u64 eng 8 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 9 (cu/arena-ptr eng 96))
+          (cu/karg-i32 eng 10 e) (cu/karg-i32 eng 11 d) (cu/karg-i32 eng 12 ii)
+          (cu/klaunch eng m4 fn g90 1 1 bx 1 1 smem st)))))
+
+  ;; Launches routed Gate+Up GEMM stage using pre-boosted effective sk-gu across all architectures.
+  (def- launch-routed-gu-stage ((eng int) (x-gu int) (sx-gu int) (ibf int) (ifp int) (si int)
+                                (b i64) (tm i64) (m i64) (sk-gu i64) (use-b1-gu bool) (gctas i64) (st int)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20)) (d (cu/cfg-i32 eng 24)) (ii (cu/cfg-i32 eng 28))
+           (dt (cu/cfg-i32 eng 36)) (fmode (cu/cfg-i32 eng 44))
+           (is-dec (fx<= b 32)) (is-w8a8 (fx= dt (cu/AMOE_DTYPE_FP8_E4M3)))
+           (is-b128 (and is-w8a8 (fx= fmode (cu/AMOE_FP8_SCALE_BLOCK_128))))
+           (sm90-ok (and (not (fx= (ffi-read-i32 eng (cu/ENG_SM90A_OK)) 0))
+                         (not (fx= (ffi-read-i32 eng (cu/ENG_TMA_ACT_RDY)) 0))
+                         (not (fx= (ffi-read-i32 eng (cu/ENG_TMA_W_RDY)) 0))))
+           (m2 (ffi-read-i64 eng (cu/ENG_MOD2))))
+      (cond
+        (use-b1-gu
+         (let ((n-blks (fxshr ii 2)))
+           (cu/karg-u64 eng 0 x-gu) (cu/karg-u64 eng 1 sx-gu)
+           (cu/karg-u64 eng 2 (cu/w-u64 eng 8)) (cu/karg-u64 eng 3 (cu/w-u64 eng 24))
+           (cu/karg-u64 eng 4 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 184))
+           (cu/karg-u64 eng 6 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 200))
+           (cu/karg-u64 eng 8 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 9 ibf) (cu/karg-u64 eng 10 ifp)
+           (cu/karg-u64 eng 11 si) (cu/karg-u64 eng 12 (cu/arena-ptr eng 112))
+           (cu/karg-i32 eng 13 e) (cu/karg-i32 eng 14 d) (cu/karg-i32 eng 15 ii)
+           (cu/karg-i32 eng 16 sk-gu) (cu/karg-i32 eng 17 m) (cu/karg-i32 eng 18 dt) (cu/karg-i32 eng 19 fmode)
+           (cu/klaunch eng m2 "amoe_sm80_gemv_b1_gate_up_kernel" n-blks k sk-gu 128 1 1 (fx* d 2) st)))
+        ((fx= dt (cu/AMOE_DTYPE_BF16))
+         (cond
+           ((or is-dec (fx= tm 16))
+            (let* ((mt0 (fx/ (fx+ m (fx* e 15)) 16)) (mt16 (if (fx< m mt0) m mt0))
+                   (g16 (fx* (fx* mt16 (fxshr ii 6)) (if is-dec sk-gu 1))))
+              (cu/karg-u64 eng 0 x-gu) (cu/karg-u64 eng 1 (cu/w-u64 eng 8))
+              (cu/karg-u64 eng 2 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 184))
+              (cu/karg-u64 eng 4 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 200))
+              (cu/karg-u64 eng 6 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 232))
+              (cu/karg-u64 eng 8 ibf) (cu/karg-u64 eng 9 (cu/arena-ptr eng 112))
+              (cu/karg-i32 eng 10 e) (cu/karg-i32 eng 11 d) (cu/karg-i32 eng 12 ii)
+              (cu/karg-i32 eng 13 (if is-dec sk-gu 1)) (cu/karg-i32 eng 14 m)
+              (cu/klaunch eng m2 "amoe_sm80_bf16_gate_up_tm16_g1_kernel" g16 1 1 128 1 1 55296 st)))
+           (sm90-ok (launch-sm90-gu eng nil nil 0 ibf 0 0 m st))
+           (t
+            (let* ((mt64 (fx/ (fx+ m (fx* e 63)) 64)) (gpf (fx* mt64 (fxshr ii 6))))
+              (cu/karg-u64 eng 0 x-gu) (cu/karg-u64 eng 1 (cu/w-u64 eng 8))
+              (cu/karg-u64 eng 2 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 192))
+              (cu/karg-u64 eng 4 (cu/arena-ptr eng 200)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 208))
+              (cu/karg-u64 eng 6 ibf) (cu/karg-i32 eng 7 e) (cu/karg-i32 eng 8 d) (cu/karg-i32 eng 9 ii)
+              (cu/klaunch eng m2 "amoe_sm80_bf16_gate_up_prefill64_kernel" gpf 1 1 256 1 1 73728 st)))))
+        ((and is-w8a8 (not is-dec) (fx= tm 64) sm90-ok)
+         (launch-sm90-gu eng t is-b128 sx-gu ibf ifp si m st))
+        (t
+         (let ((dyn (if is-b128 (fx* (fx* tm 128) 4) 0)))
+           (launch-q-gu eng is-dec tm dt is-b128 gctas dyn x-gu sx-gu ibf ifp si sk-gu m st))))))
+
+  ;; Launches routed Down GEMM stage using pre-boosted effective sk-dn across all architectures.
+  (def- launch-routed-dn-stage ((eng int) (inter-in int) (si int) (b i64) (tm i64) (m i64)
+                                (sk-dn i64) (use-b1 bool) (gctas i64) (st int)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20)) (d (cu/cfg-i32 eng 24)) (ii (cu/cfg-i32 eng 28))
+           (dt (cu/cfg-i32 eng 36)) (fmode (cu/cfg-i32 eng 44))
+           (is-dec (fx<= b 32)) (is-w8a8 (fx= dt (cu/AMOE_DTYPE_FP8_E4M3)))
+           (is-b128 (and is-w8a8 (fx= fmode (cu/AMOE_FP8_SCALE_BLOCK_128))))
+           (sm90-ok (and (not (fx= (ffi-read-i32 eng (cu/ENG_SM90A_OK)) 0))
+                         (not (fx= (ffi-read-i32 eng (cu/ENG_TMA_ACT_RDY)) 0))
+                         (not (fx= (ffi-read-i32 eng (cu/ENG_TMA_W_RDY)) 0))))
+           (m2 (ffi-read-i64 eng (cu/ENG_MOD2))))
+      (cond
+        (use-b1
+         (let ((d-blks (fxshr d 2)))
+           (cu/karg-u64 eng 0 inter-in) (cu/karg-u64 eng 1 si)
+           (cu/karg-u64 eng 2 (cu/w-u64 eng 40)) (cu/karg-u64 eng 3 (cu/w-u64 eng 56))
+           (cu/karg-u64 eng 4 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 184))
+           (cu/karg-u64 eng 6 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 200))
+           (cu/karg-u64 eng 8 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 9 (cu/arena-ptr eng 96))
+           (cu/karg-u64 eng 10 (cu/arena-ptr eng 112))
+           (cu/karg-i32 eng 11 e) (cu/karg-i32 eng 12 d) (cu/karg-i32 eng 13 ii)
+           (cu/karg-i32 eng 14 sk-dn) (cu/karg-i32 eng 15 m) (cu/karg-i32 eng 16 dt) (cu/karg-i32 eng 17 fmode)
+           (cu/klaunch eng m2 "amoe_sm80_gemv_b1_down_kernel" d-blks k sk-dn 128 1 1 (fx* ii 2) st)))
+        ((fx= dt (cu/AMOE_DTYPE_BF16))
+         (cond
+           ((or is-dec (fx= tm 16))
+            (let* ((mt0 (fx/ (fx+ m (fx* e 15)) 16)) (mt16 (if (fx< m mt0) m mt0))
+                   (g16 (fx* (fx* mt16 (fxshr d 6)) (if is-dec sk-dn 1))))
+              (cu/karg-u64 eng 0 inter-in) (cu/karg-u64 eng 1 (cu/w-u64 eng 40))
+              (cu/karg-u64 eng 2 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 184))
+              (cu/karg-u64 eng 4 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 200))
+              (cu/karg-u64 eng 6 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 96))
+              (cu/karg-u64 eng 8 (cu/arena-ptr eng 112))
+              (cu/karg-i32 eng 9 e) (cu/karg-i32 eng 10 d) (cu/karg-i32 eng 11 ii)
+              (cu/karg-i32 eng 12 (if is-dec sk-dn 1)) (cu/karg-i32 eng 13 m)
+              (cu/klaunch eng m2 "amoe_sm80_bf16_down_tm16_p1_kernel" g16 1 1 128 1 1 30720 st)))
+           (sm90-ok (launch-sm90-dn eng nil nil 0 m st))
+           (t
+            (let* ((mt64 (fx/ (fx+ m (fx* e 63)) 64)) (gpf (fx* mt64 (fxshr d 7))))
+              (cu/karg-u64 eng 0 inter-in) (cu/karg-u64 eng 1 (cu/w-u64 eng 40))
+              (cu/karg-u64 eng 2 (cu/arena-ptr eng 176)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 184))
+              (cu/karg-u64 eng 4 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 200))
+              (cu/karg-u64 eng 6 (cu/arena-ptr eng 208)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 96))
+              (cu/karg-i32 eng 8 e) (cu/karg-i32 eng 9 d) (cu/karg-i32 eng 10 ii)
+              (cu/klaunch eng m2 "amoe_sm80_bf16_down_prefill64_kernel" gpf 1 1 256 1 1 73728 st)))))
+        ((and is-w8a8 (not is-dec) (fx= tm 64) sm90-ok)
+         (launch-sm90-dn eng t is-b128 si m st))
+        (t
+         (launch-q-dn eng is-dec tm dt gctas inter-in si sk-dn m st)))))
+
+  ;; Computes boosted B=1 Split-K factor so GEMV and Split-K reduction always receive the exact same split_k.
+  (def- boost-b1-split-k ((sk0 i64) (n-blks i64) (k i64) (kdim i64) (nsms i64)) -> i64
+    (if (and (fx< (fx* n-blks k) (fx* nsms 2)) (fx>= (fxshr kdim 7) 2) (fx< sk0 4))
+      (if (fx< (fxshr kdim 7) 4) (fxshr kdim 7) 4)
+      sk0))
+
+  ;; Full routed GEMM pipeline: prep/permute -> Gate+Up -> Split-K reduce -> FP8 quant -> Down -> Split-K reduce.
+  (def amoe-launch-routed-gemms ((eng int) (x-bf16 int) (b i64) (tm i64) (pre-routed i64) (st int)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20)) (d (cu/cfg-i32 eng 24))
+           (ii (cu/cfg-i32 eng 28)) (is (cu/cfg-i32 eng 32)) (dt (cu/cfg-i32 eng 36))
+           (fmode (cu/cfg-i32 eng 44)) (m (fx* b k))
+           (is-dec (fx<= b 32)) (is-w8a8 (fx= dt (cu/AMOE_DTYPE_FP8_E4M3)))
+           (is-b128 (and is-w8a8 (fx= fmode (cu/AMOE_FP8_SCALE_BLOCK_128))))
+           (nsms (ffi-read-i32 eng (cu/ENG_NUM_SMS)))
+           (g0 (fx* nsms 3))
+           (gctas (if (and (fx> is 0) (not is-dec) (fx> g0 32)) (fx- g0 16) g0))
+           (ibf (if is-b128 0 (cu/arena-ptr eng 64)))
+           (ifp (if is-w8a8 (cu/arena-ptr eng 80) 0))
+           (si (if is-w8a8 (cu/arena-ptr eng 296) 0))
+           (bf16-dir (and (fx= dt (cu/AMOE_DTYPE_BF16)) (fx= tm 16)))
+           (m1 (ffi-read-i64 eng (cu/ENG_MOD1)))
+           (x-gu (cond ((or is-dec bf16-dir) (if is-w8a8 (cu/arena-ptr eng 48) x-bf16))
+                       (t (cu/arena-ptr eng 32))))
+           (sx-gu (cond ((not is-w8a8) 0)
+                        ((or is-dec bf16-dir) (cu/arena-ptr eng 280))
+                        (t (cu/arena-ptr eng 264))))
+           (r0 (if (or is-dec bf16-dir)
+                 (if is-w8a8 (launch-quant-dense eng x-bf16 x-gu sx-gu b d (if is-b128 1 0) st) 0)
+                 (progn
+                   (cu/karg-u64 eng 0 x-bf16) (cu/karg-u64 eng 1 (cu/arena-ptr eng 232))
+                   (cu/karg-u64 eng 2 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 3 x-gu) (cu/karg-u64 eng 4 sx-gu)
+                   (cu/karg-i32 eng 5 e) (cu/karg-i32 eng 6 d)
+                   (cu/karg-i32 eng 7 (if is-w8a8 1 0)) (cu/karg-i32 eng 8 (if is-b128 1 0))
+                   (cu/klaunch eng m1 "amoe_permute_prefill_kernel" (fx* nsms 8) 1 1 256 1 1 0 st)))))
+      (if (not (fx= r0 0)) r0
+        (let* ((bn-gu (if (fx= dt (cu/AMOE_DTYPE_BF16)) 64 128))
+               (bn-dn (if (and (fx= dt (cu/AMOE_DTYPE_BF16)) (not (or is-dec (fx= tm 16)))) 128 64))
+               (sk-gu0 (pick-split-k eng b k e ii bn-gu d))
+               (sk-dn0 (pick-split-k eng b k e d bn-dn ii))
+               (use-b1 (and (fx= b 1) (fx= pre-routed 0) (fx<= d 16384) (fx<= ii 16384)))
+               (use-b1-gu (and use-b1 (not (and is-b128 (fx= sk-gu0 1)))))
+               (sk-gu (if use-b1-gu (boost-b1-split-k sk-gu0 (fxshr ii 2) k d nsms) sk-gu0))
+               (sk-dn (if use-b1 (boost-b1-split-k sk-dn0 (fxshr d 2) k ii nsms) sk-dn0)))
+          (ffi-write-i32 eng (cu/ENG_DISP_FLAGS) 0)
+          (let* ((r-gu (launch-routed-gu-stage eng x-gu sx-gu ibf ifp si b tm m sk-gu use-b1-gu gctas st))
+                 (r-skg (if (and (fx= r-gu 0) (fx> sk-gu 1))
+                          (let* ((rb1 (fx* m tm)) (rb2 (fx+ m (fx* e (fx- tm 1))))
+                                 (mr (if (fx< rb1 rb2) rb1 rb2)))
+                            (cu/karg-u64 eng 0 (cu/arena-ptr eng 112)) (cu/karg-u64 eng 1 sx-gu)
+                            (cu/karg-u64 eng 2 (cu/w-u64 eng 24)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 176))
+                            (cu/karg-u64 eng 4 (cu/arena-ptr eng 184)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 192))
+                            (cu/karg-u64 eng 6 (cu/arena-ptr eng 200)) (cu/karg-u64 eng 7 (cu/arena-ptr eng 208))
+                            (cu/karg-u64 eng 8 (cu/arena-ptr eng 232)) (cu/karg-u64 eng 9 ibf)
+                            (cu/karg-u64 eng 10 ifp) (cu/karg-u64 eng 11 si)
+                            (cu/karg-i32 eng 12 e) (cu/karg-i32 eng 13 ii) (cu/karg-i32 eng 14 tm)
+                            (cu/karg-i32 eng 15 sk-gu) (cu/karg-i32 eng 16 m)
+                            (cu/karg-i32 eng 17 dt) (cu/karg-i32 eng 18 fmode)
+                            (cu/klaunch eng m1 "amoe_splitk_reduce_swiglu_kernel" (fx/ ii 128) mr 1 128 1 1 0 st))
+                          r-gu))
+                 (r-qt (if (and (fx= r-skg 0) is-w8a8 (not is-b128))
+                         (progn
+                           (cu/karg-u64 eng 0 ibf) (cu/karg-u64 eng 1 (cu/arena-ptr eng 176))
+                           (cu/karg-u64 eng 2 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 208))
+                           (cu/karg-u64 eng 4 (cu/arena-ptr eng 200)) (cu/karg-u64 eng 5 ifp)
+                           (cu/karg-u64 eng 6 si) (cu/karg-i32 eng 7 e) (cu/karg-i32 eng 8 ii) (cu/karg-i32 eng 9 tm)
+                           (cu/klaunch eng m1 "amoe_quant_fp8_per_token_kernel" (fx* nsms 2) 1 1 128 1 1 0 st))
+                         r-skg))
+                 (r-dn (if (fx= r-qt 0)
+                         (launch-routed-dn-stage eng (if is-w8a8 ifp ibf) si b tm m sk-dn use-b1 gctas st)
+                         r-qt)))
+            (if (and (fx= r-dn 0) (fx> sk-dn 1))
+              (progn
+                (cu/karg-u64 eng 0 (cu/arena-ptr eng 112)) (cu/karg-u64 eng 1 si)
+                (cu/karg-u64 eng 2 (cu/w-u64 eng 56)) (cu/karg-u64 eng 3 (cu/arena-ptr eng 184))
+                (cu/karg-u64 eng 4 (cu/arena-ptr eng 192)) (cu/karg-u64 eng 5 (cu/arena-ptr eng 240))
+                (cu/karg-u64 eng 6 (cu/arena-ptr eng 96))
+                (cu/karg-i32 eng 7 e) (cu/karg-i32 eng 8 d) (cu/karg-i32 eng 9 sk-dn)
+                (cu/karg-i32 eng 10 m) (cu/karg-i32 eng 11 dt) (cu/karg-i32 eng 12 fmode)
+                (cu/klaunch eng m1 "amoe_splitk_reduce_down_kernel" (fx/ d 128) m 1 128 1 1 0 st))
+              r-dn))))))
+
+  ;; Launches amoe_combine_bf16_kernel on stream.
+  (def amoe-launch-combine ((eng int) (t-w int) (sh-out int) (y-out int) (b i64) (st int)) -> i64 !ffi
+    (cu/karg-u64 eng 0 (cu/arena-ptr eng 96)) (cu/karg-u64 eng 1 (cu/arena-ptr eng 216))
+    (cu/karg-u64 eng 2 t-w) (cu/karg-u64 eng 3 sh-out) (cu/karg-u64 eng 4 y-out)
+    (cu/karg-i32 eng 5 b) (cu/karg-i32 eng 6 (cu/cfg-i32 eng 20)) (cu/karg-i32 eng 7 (cu/cfg-i32 eng 24))
+    (cu/klaunch eng (ffi-read-i64 eng (cu/ENG_MOD1)) "amoe_combine_bf16_kernel" b 1 1 256 1 1 0 st))
+
+  ;; Launches amoe_permute_m40_kernel on stream.
+  (def amoe-launch-permute-m40 ((eng int) (x int) (tw int) (smap int) (oxp int) (owp int) (b i64) (st int)) -> i64 !ffi
+    (cu/karg-u64 eng 0 x) (cu/karg-u64 eng 1 tw) (cu/karg-u64 eng 2 smap)
+    (cu/karg-u64 eng 3 oxp) (cu/karg-u64 eng 4 owp)
+    (cu/karg-i32 eng 5 b) (cu/karg-i32 eng 6 (cu/cfg-i32 eng 20)) (cu/karg-i32 eng 7 (cu/cfg-i32 eng 24))
+    (cu/klaunch eng (ffi-read-i64 eng (cu/ENG_MOD1)) "amoe_permute_m40_kernel" b 1 1 128 1 1 0 st))
+
+  ;; Launches FP64 aux-loss part + finalize kernels on stream.
+  (def amoe-launch-aux-loss ((eng int) (logits int) (cnt int) (out-aux int)
+                             (b i64) (logits-bf16 i64) (aux-alpha f64) (st int)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20))
+           (nblks (fx/ (fx+ b 31) 32))
+           (part-p (cu/arena-ptr eng 248))
+           (a-smem (fx* (fx* 8 (fxand (fx+ e 1) -2)) 16))
+           (m1 (ffi-read-i64 eng (cu/ENG_MOD1))))
+      (cu/karg-u64 eng 0 logits) (cu/karg-u64 eng 1 (cu/w-u64 eng 136)) (cu/karg-u64 eng 2 part-p)
+      (cu/karg-i32 eng 3 b) (cu/karg-i32 eng 4 e) (cu/karg-i32 eng 5 logits-bf16)
+      (cu/karg-i32 eng 6 (cu/cfg-i32 eng 40)) (cu/karg-f32 eng 7 (cu/cfg-f32 eng 68))
+      (let ((r1 (cu/klaunch eng m1 "amoe_aux_loss_part_kernel" nblks 1 1 256 1 1 a-smem st)))
+        (if (not (fx= r1 0)) r1
+          (progn
+            (cu/karg-u64 eng 0 part-p) (cu/karg-u64 eng 1 cnt) (cu/karg-u64 eng 2 out-aux)
+            (cu/karg-i32 eng 3 b) (cu/karg-i32 eng 4 e) (cu/karg-i32 eng 5 k)
+            (cu/karg-i32 eng 6 nblks) (cu/karg-f32 eng 7 aux-alpha)
+            (cu/klaunch eng m1 "amoe_aux_loss_finalize_kernel" 1 1 1 512 1 1 0 st))))))
+
+  ;; Launches offline W4T weight + scale repacker kernel (independent of AlienMoeEngine).
+  (def amoe-launch-pack-w4 ((ri int) (rs int) (ow int) (os int) (e i64) (n i64) (k i64) (st int)) -> i64 !ffi
+    (let ((m1 (pin-lazy 1 (lambda () (mptx/moe-core-ptx-str)) st)))
+      (if (fx<= m1 0) -1
+        (let ((buf (cu/c-calloc 1 128)))
+          (if (= buf 0) -1
+            (let* ((args buf) (ptrs (+ buf 64))
+                   (tot (fx* (fx* e n) (fxshr k 7)))
+                   (grid (fx/ (fx+ tot 255) 256)))
+              (ffi-write-u64 args 0 ri) (ffi-write-u64 ptrs 0 args)
+              (ffi-write-u64 args 8 rs) (ffi-write-u64 ptrs 8 (+ args 8))
+              (ffi-write-u64 args 16 ow) (ffi-write-u64 ptrs 16 (+ args 16))
+              (ffi-write-u64 args 24 os) (ffi-write-u64 ptrs 24 (+ args 24))
+              (ffi-write-i32 args 32 e) (ffi-write-u64 ptrs 32 (+ args 32))
+              (ffi-write-i32 args 40 n) (ffi-write-u64 ptrs 40 (+ args 40))
+              (ffi-write-i32 args 48 k) (ffi-write-u64 ptrs 48 (+ args 48))
+              (let ((rc (cu/amoe-drv-launch m1 "amoe_pack_w4_kernel" grid 1 1 256 1 1 0 st ptrs)))
+                (cu/c-free buf)
+                rc))))))))

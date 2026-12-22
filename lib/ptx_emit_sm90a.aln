@@ -369,7 +369,7 @@
          (err "TMA load mcast register must be nil or a non-empty register string"))
         (t
          (ok (list (cat "cp.async.bulk.tensor." (str rank)
-                        "d.shared::cluster.global.mbarrier::complete_tx::bytes"
+                        "d.shared::cluster.global.tile.mbarrier::complete_tx::bytes"
                         (if has-mcast ".multicast::cluster" "")
                         " [" dst-reg "], [" tmap-reg ", {" (string-join coord-regs ", ") "}], [" mbar-reg "]"
                         (if has-mcast (cat ", " mcast-reg) "") ";")))))))

@@ -1,0 +1,158 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/moe/ptxas_check.aln -- Fail-closed per-kernel `ptxas -v` resource gate for AlienMoE PTX modules.
+;;;
+;;; Usage: ptxas_check.aln <expected-kernel-count> <module.ptx> <ptxas.log> [<module.ptx> <ptxas.log> ...]
+;;;
+;;; Every `.visible .entry NAME` emitted into a module must appear in its ptxas log exactly once, each with its OWN
+;;; `Function properties for NAME` header (NAME must EXACTLY equal the active `Compiling entry function 'NAME'`), followed by
+;;; its resource line (`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`), and its OWN `Used N registers`
+;;; line. Duplicate or data-less `Compiling entry function` lines, mislabeled or missing/orphan headers, unknown extra
+;;; entries, any non-zero stack/spill, and a total entry count other than <expected-kernel-count> all fail closed.
+
+(import str :as s)
+
+;; Returns the text between the first pair of single quotes in line ln, or "" when absent.
+(def- quoted ((ln str)) -> str
+  (let ((a (string-find ln "'" 0)))
+    (if (fx< a 0) ""
+      (let ((b (string-find ln "'" (fx+ a 1))))
+        (if (fx< b 0) "" (sub ln (fx+ a 1) b))))))
+
+;; Fresh per-kernel record: (compile-count props-count stack spill-st spill-ld used-count regs hdr-count hdr-bad).
+(def- rec-new () -> (list i64) (list 0 0 -1 -1 -1 0 -1 0 0))
+
+;; Replaces field idx of record r with v.
+(def- rec-set ((r (list i64)) (idx i64) (v i64)) -> (list i64)
+  (if (fx= idx 0) (cons v (cdr r)) (cons (car r) (rec-set (cdr r) (fx- idx 1) v))))
+
+;; Returns the token following the first token equal to w in toks, or "".
+(def- tok-after ((toks (list str)) (w str)) -> str
+  (cond ((null toks) "") ((null (cdr toks)) "")
+        ((equal (car toks) w) (car (cdr toks)))
+        (t (tok-after (cdr toks) w))))
+
+;; Parses a non-negative decimal token, returning -9 (always rejected) when malformed.
+(def- num-or-bad ((tok str)) -> i64
+  (let ((v (s/parse-uint tok))) (if (null v) -9 v)))
+
+;; Parses "N bytes stack frame, N bytes spill stores, N bytes spill loads" tokens into (stack st ld), or all -9 if malformed.
+(def- parse-props ((toks (list str))) -> (list i64)
+  (if (and (fx= (len toks) 12) (equal (at toks 1) "bytes") (equal (at toks 2) "stack") (equal (at toks 3) "frame,")
+           (equal (at toks 5) "bytes") (equal (at toks 6) "spill") (equal (at toks 7) "stores,")
+           (equal (at toks 9) "bytes") (equal (at toks 10) "spill") (equal (at toks 11) "loads"))
+    (list (num-or-bad (at toks 0)) (num-or-bad (at toks 4)) (num-or-bad (at toks 8)))
+    (list -9 -9 -9)))
+
+;; Marker of the ptxas per-function header whose NAME must equal the active entry.
+(def- hdr-marker () -> str "Function properties for ")
+
+;; Returns the function name following the `Function properties for ` marker in ln (trimmed).
+(def- hdr-owner ((ln str)) -> str
+  (let ((a (string-find ln (hdr-marker) 0)))
+    (s/trim (sub ln (fx+ a (len (hdr-marker))) (len ln)))))
+
+;; Folds a `Function properties for NAME` header: counts it for cur when NAME == cur, else flags cur (or the orphan key) bad.
+(def- step-header ((st (pair any str)) (ln str)) -> (pair any str)
+  (let* ((m (car st)) (cur (cdr st))
+         (key (if (equal cur "") "<header-without-entry>" cur))
+         (r (get-or m key (rec-new)))
+         (ok (and (not (equal cur "")) (equal (hdr-owner ln) cur)))
+         (r1 (if ok (rec-set r 7 (fx+ (at r 7) 1)) (rec-set r 8 (fx+ (at r 8) 1)))))
+    (cons (put m key r1) cur)))
+
+;; Folds one ptxas log line into state st = (records-map . current-kernel-name).
+(def- step-line ((st (pair any str)) (ln str)) -> (pair any str)
+  (let ((m (car st)) (cur (cdr st)))
+    (cond
+      ((s/contains ln (hdr-marker)) (step-header st ln))
+      ((s/contains ln "Compiling entry function '")
+       (let* ((nm (quoted ln)) (r (get-or m nm (rec-new))))
+         (cons (put m nm (rec-set r 0 (fx+ (at r 0) 1))) nm)))
+      ((and (not (equal cur "")) (s/contains ln " bytes stack frame"))
+       (let* ((r (get-or m cur (rec-new))) (p (parse-props (s/split-ws ln)))
+              (r0 (if (fx> (at r 7) (at r 1)) r (rec-set r 8 (fx+ (at r 8) 1))))
+              (r1 (rec-set (rec-set (rec-set (rec-set r0 1 (fx+ (at r0 1) 1)) 2 (at p 0)) 3 (at p 1)) 4 (at p 2))))
+         (cons (put m cur r1) cur)))
+      ((and (not (equal cur "")) (s/contains ln "Used ") (s/contains ln " registers"))
+       (let* ((r (get-or m cur (rec-new)))
+              (n (num-or-bad (tok-after (s/split-ws ln) "Used")))
+              (r1 (rec-set (rec-set r 5 (fx+ (at r 5) 1)) 6 n)))
+         (cons (put m cur r1) cur)))
+      (t st))))
+
+;; Parses a whole ptxas log into a map kernel-name -> record.
+(def- parse-log ((log str)) -> any
+  (car (fold-lines (s/split-lines log) (cons (map) ""))))
+
+;; Left-folds step-line over lines.
+(def- fold-lines ((lines (list str)) (st (pair any str))) -> (pair any str)
+  (if (null lines) st (fold-lines (cdr lines) (step-line st (car lines)))))
+
+;; Extracts the kernel entry names declared in PTX text (lines beginning `.visible .entry NAME(`).
+(def- ptx-entries ((ptx str)) -> (list str)
+  (collect-entries (s/split-lines ptx) nil))
+
+;; Line prefix introducing a PTX kernel entry (assembled from parts so this checker carries no PTX literal payload).
+(def- entry-marker () -> str (cat ".visible ." "entry "))
+
+;; Collects entry names from PTX lines into acc (reverse order).
+(def- collect-entries ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) acc)
+    ((s/starts-with (car lines) (entry-marker))
+     (let* ((rest (sub (car lines) 16 (len (car lines))))
+            (e (string-find rest "(" 0))
+            (nm (s/trim (if (fx< e 0) rest (sub rest 0 e)))))
+       (collect-entries (cdr lines) (cons nm acc))))
+    (t (collect-entries (cdr lines) acc))))
+
+;; Returns an error string for kernel nm given its log record r, or "" when it has complete zero-spill resource data.
+(def- kernel-error ((nm str) (recs any)) -> str
+  (let ((r (get-or recs nm nil)))
+    (cond
+      ((null r) (cat nm ": no ptxas `Compiling entry function` record"))
+      ((not (fx= (at r 0) 1)) (cat nm ": expected exactly 1 compile record, got " (str (at r 0))))
+      ((not (fx= (at r 8) 0)) (cat nm ": `Function properties for` header names another function, is orphaned, or is missing before a resource line"))
+      ((not (fx= (at r 7) 1)) (cat nm ": expected exactly 1 own `Function properties for " nm "` header, got " (str (at r 7))))
+      ((not (fx= (at r 1) 1)) (cat nm ": expected exactly 1 own `bytes stack frame` resource line, got " (str (at r 1))))
+      ((not (fx= (at r 5) 1)) (cat nm ": expected exactly 1 own `Used N registers` line, got " (str (at r 5))))
+      ((fx< (at r 6) 1) (cat nm ": malformed register count"))
+      ((not (fx= (at r 2) 0)) (cat nm ": non-zero stack frame (" (str (at r 2)) " bytes)"))
+      ((not (fx= (at r 3) 0)) (cat nm ": non-zero spill stores (" (str (at r 3)) " bytes)"))
+      ((not (fx= (at r 4) 0)) (cat nm ": non-zero spill loads (" (str (at r 4)) " bytes)"))
+      (t ""))))
+
+;; Returns the first kernel error among names, or "".
+(def- first-error ((names (list str)) (recs any)) -> str
+  (if (null names) ""
+    (let ((e (kernel-error (car names) recs)))
+      (if (equal e "") (first-error (cdr names) recs) e))))
+
+;; Checks one (ptx, log) module pair; returns (error-string . kernel-count).
+(def- check-module ((ptx-path str) (log-path str)) -> (pair str i64) (!io !fs-ro)
+  (let* ((names (ptx-entries (read-file ptx-path)))
+         (recs (parse-log (read-file log-path)))
+         (extra (- (map-len recs) (len names)))
+         (err (first-error names recs)))
+    (cond
+      ((not (equal err "")) (cons (cat ptx-path ": " err) 0))
+      ((not (fx= extra 0)) (cons (cat log-path ": log has " (str (map-len recs)) " entries but PTX declares " (str (len names))) 0))
+      (t (cons "" (len names))))))
+
+;; Checks every (ptx, log) pair in args, accumulating the total verified kernel count; returns (error . total).
+(def- check-all ((args (list str)) (total i64)) -> (pair str i64) (!io !fs-ro)
+  (if (or (null args) (null (cdr args))) (cons "" total)
+    (let ((r (check-module (car args) (car (cdr args)))))
+      (if (equal (car r) "") (check-all (cdr (cdr args)) (fx+ total (cdr r))) r))))
+
+;; CLI entry: ptxas_check.aln <expected-count> <ptx> <log> [<ptx> <log> ...].
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((argv (sys-argv)) (args (cdr (cdr argv))))
+    (if (or (fx< (len argv) 4) (null (s/parse-uint (at argv 1))) (not (fx= (mod (len args) 2) 0)))
+      (progn (print "usage: ptxas_check.aln <expected-count> <module.ptx> <ptxas.log> [...]") 2)
+      (let ((want (s/parse-uint (at argv 1))) (r (check-all args 0)))
+        (cond
+          ((not (equal (car r) "")) (progn (print (cat "FAIL: " (car r))) 1))
+          ((not (fx= (cdr r) want))
+           (progn (print (cat "FAIL: expected " (str want) " ptxas entry resource records, got " (str (cdr r)))) 1))
+          (t (print (cat "[PASS] per-kernel ptxas resource gate: " (str (cdr r)) " entries, each with own 0 stack/spill + registers line")) 0))))))

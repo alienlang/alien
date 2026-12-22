@@ -39,6 +39,9 @@ struct Geom {
     int32_t E, K, D, I, Is, rmode, ng, tkg;
 };
 
+/* Row accounting: main() fails closed unless at least one row was measured and none failed to create. */
+static int g_measured_rows = 0, g_failed_rows = 0;
+
 static void bench_one(const Geom &g, int32_t dtype, int32_t fp8_mode, const char *dname,
                       const std::vector<int32_t> &batches, uint32_t *flush_buf, size_t flush_elems) {
     int32_t max_b = 2048;
@@ -65,6 +68,7 @@ static void bench_one(const Geom &g, int32_t dtype, int32_t fp8_mode, const char
     AlienMoeEngine *eng = nullptr;
     if (alien_moe_create(&c, nullptr, 0, &eng) != AMOE_OK) {
         fprintf(stderr, "create failed %s %s\n", g.name, dname);
+        ++g_failed_rows;
         return;
     }
 
@@ -144,6 +148,7 @@ static void bench_one(const Geom &g, int32_t dtype, int32_t fp8_mode, const char
         double bw_gbs = (active_w_bytes / (med_ms * 1e-3)) / 1e9;
         printf("%-13s %-10s B=%-4d : %8.3f ms | %6.1f TFLOPS | %7.1f GB/s eff-W\n",
                g.name, dname, B, med_ms, tflops, bw_gbs);
+        ++g_measured_rows;
     }
 
     cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaStreamDestroy(st);
@@ -175,5 +180,11 @@ int main() {
         bench_one(g, AMOE_DTYPE_W4A16, 0, "W4A16", batches, flush_buf, flush_elems);
     }
     cudaFree(flush_buf);
+    if (g_failed_rows > 0 || g_measured_rows == 0) {
+        fprintf(stderr, "FAIL bench-moe: measured_rows=%d failed_rows=%d (every geometry x dtype must create and time)\n",
+                g_measured_rows, g_failed_rows);
+        return 1;
+    }
+    printf("bench-moe: %d rows measured, 0 failed\n", g_measured_rows);
     return 0;
 }
