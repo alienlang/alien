@@ -99,56 +99,7 @@
   (def invntt-at ((v !i64-vec) (o i64)) -> !i64-vec
     (i64-vec-ntt v 3 o 1))
 
-  ;; Inline one k = 3 BaseCaseMultiply coefficient pair at offset i with stride as and twiddle z.
-  (defmacro bm-k3-one (dst o a ao as b i z)
-    `(let* ((ii# ,i)
-            (ia0# (fx+ ,ao ii#))
-            (ia1# (fx+ ia0# ,as))
-            (ia2# (fx+ ia1# ,as))
-            (a00# (i64-vec-ref ,a ia0#))
-            (a01# (i64-vec-ref ,a (fx+ ia0# 1)))
-            (b00# (i64-vec-ref ,b ii#))
-            (b01# (i64-vec-ref ,b (fx+ ii# 1)))
-            (a10# (i64-vec-ref ,a ia1#))
-            (a11# (i64-vec-ref ,a (fx+ ia1# 1)))
-            (b10# (i64-vec-ref ,b (fx+ ii# 256)))
-            (b11# (i64-vec-ref ,b (fx+ ii# 257)))
-            (a20# (i64-vec-ref ,a ia2#))
-            (a21# (i64-vec-ref ,a (fx+ ia2# 1)))
-            (b20# (i64-vec-ref ,b (fx+ ii# 512)))
-            (b21# (i64-vec-ref ,b (fx+ ii# 513)))
-            (s00# (fx+ (fx* a00# b00#) (fx+ (fx* a10# b10#) (fx* a20# b20#))))
-            (s11# (fx+ (fx* a01# b01#) (fx+ (fx* a11# b11#) (fx* a21# b21#))))
-            (s01# (fx+ (fx+ (fx* a00# b01#) (fx* a01# b00#))
-                       (fx+ (fx+ (fx* a10# b11#) (fx* a11# b10#)) (fx+ (fx* a20# b21#) (fx* a21# b20#)))))
-            (r0# (mont-red (fx+ s00# (fx* (mont-red s11#) ,z))))
-            (r1# (mont-red s01#))
-            (io# (fxand (fx+ ,o ii#) 8191))
-            ((,dst !i64-vec) (put ,dst io# r0#))
-            ((,dst !i64-vec) (put ,dst (fx+ io# 1) r1#)))
-       ,dst))
-
-  ;; Fast k = 3 BaseCaseMultiply for row walk (as = 256, bo = 0): 6 register args, 2 pairs per iter (64 iters).
-  (def- bm-k3-row ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (b i64-vec) (g i64)) -> !i64-vec
-    (if (fx>= g 64)
-      dst
-      (let* ((z (zeta (fx+ 64 g)))
-             (i (fxshl g 2))
-             ((dst !i64-vec) (bm-k3-one dst o a ao 256 b i z))
-             ((dst !i64-vec) (bm-k3-one dst o a ao 256 b (fx+ i 2) (fx- 0 z))))
-        (bm-k3-row dst o a ao b (fx+ g 1)))))
-
-  ;; Fast k = 3 BaseCaseMultiply for column walk (as = 768, bo = 0): 6 register args, 2 pairs per iter (64 iters).
-  (def- bm-k3-col ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (b i64-vec) (g i64)) -> !i64-vec
-    (if (fx>= g 64)
-      dst
-      (let* ((z (zeta (fx+ 64 g)))
-             (i (fxshl g 2))
-             ((dst !i64-vec) (bm-k3-one dst o a ao 768 b i z))
-             ((dst !i64-vec) (bm-k3-one dst o a ao 768 b (fx+ i 2) (fx- 0 z))))
-        (bm-k3-col dst o a ao b (fx+ g 1)))))
-
-  ;; General k = 3 BaseCaseMultiply fallback for non-standard stride or bo != 0.
+  ;; General k = 3 BaseCaseMultiply fallback for unaligned offsets or non-standard stride.
   (def- bm-pairs-k3 ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (p i64))
                     -> !i64-vec
     (if (fx>= p 128)
@@ -326,8 +277,6 @@
   ;; The coefficient-loop BaseCaseMultiply paths of basemul-acc-at.
   (def- bm-scalar ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (k i64)) -> !i64-vec
     (cond
-      ((and (fx= k 3) (fx= bo 0) (fx= as 256) (fx>= o 0) (fx<= o 4096)) (bm-k3-row dst o a ao b 0))
-      ((and (fx= k 3) (fx= bo 0) (fx= as 768) (fx>= o 0) (fx<= o 4096)) (bm-k3-col dst o a ao b 0))
       ((fx= k 3) (bm-pairs-k3 dst o a ao as b bo 0))
       ((fx= k 4) (bm-pairs-k4 dst o a ao as b bo 0))
       ((fx= k 2) (bm-pairs-k2 dst o a ao as b bo 0))
@@ -364,30 +313,33 @@
   (def freeze-at ((v !i64-vec) (o i64) (n i64)) -> !i64-vec
     (freeze-loop v o (fx+ o n)))
 
-  ;; dst[o+i] += src[so+i] for i in i..n (PolyAdd, no reduction).
+  ;; @opt-hot dst[o+i] += src[so+i] for i in i..n (PolyAdd, no reduction).
   (def add-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
     (if (fx<= n 0)
       dst
-      (add-at (put dst o (fx+ (i64-vec-ref dst o) (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1))))
+      (let ((dv (fx+ (i64-vec-ref dst o) 0)))
+        (add-at (put dst o (fx+ dv (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
 
-  ;; dst[o+i] -= src[so+i] for n coefficients (PolySub, no reduction).
+  ;; @opt-hot dst[o+i] -= src[so+i] for n coefficients (PolySub, no reduction).
   (def sub-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
     (if (fx<= n 0)
       dst
-      (sub-at (put dst o (fx- (i64-vec-ref dst o) (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1))))
+      (let ((dv (fx+ (i64-vec-ref dst o) 0)))
+        (sub-at (put dst o (fx- dv (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
 
-  ;; Fused tomont + add + freeze in one pass over dst[o..o+n) (used by K-PKE.KeyGen).
+  ;; @opt-hot Fused tomont + add + freeze in one pass over dst[o..o+n) (used by K-PKE.KeyGen).
   (def tomont-add-freeze-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
     (if (fx<= n 0)
       dst
       (let ((x (fx+ (mont-red (fx* 1353 (i64-vec-ref dst o))) (i64-vec-ref src so))))
         (tomont-add-freeze-at (put dst o (cadd-q (barrett-red x))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
 
-  ;; Inner loop of add-freeze-compress-at with precomputed mask = (1 << d) - 1 (6 register args).
+  ;; @opt-hot Inner loop of add-freeze-compress-at with precomputed mask = (1 << d) - 1 (6 register args).
   (def- afc-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64) (d i64) (mask i64)) -> !i64-vec
     (if (fx>= o end)
       dst
-      (let* ((x (cadd-q (barrett-red (fx+ (i64-vec-ref dst o) (i64-vec-ref src so)))))
+      (let* ((dv (fx+ (i64-vec-ref dst o) 0))
+             (x (cadd-q (barrett-red (fx+ dv (i64-vec-ref src so)))))
              (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
         (afc-loop (put dst o c) (fx+ o 1) end src (fx+ so 1) d mask))))
 
@@ -395,11 +347,12 @@
   (def add-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
     (afc-loop dst o (fx+ o n) src so d (fx- (fxshl 1 d) 1)))
 
-  ;; Inner loop of sub-freeze-compress-at with precomputed mask = (1 << d) - 1.
+  ;; @opt-hot Inner loop of sub-freeze-compress-at with precomputed mask = (1 << d) - 1.
   (def- sfc-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64) (d i64) (mask i64)) -> !i64-vec
     (if (fx>= o end)
       dst
-      (let* ((x (cadd-q (barrett-red (fx- (i64-vec-ref dst o) (i64-vec-ref src so)))))
+      (let* ((dv (fx+ (i64-vec-ref dst o) 0))
+             (x (cadd-q (barrett-red (fx- dv (i64-vec-ref src so)))))
              (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
         (sfc-loop (put dst o c) (fx+ o 1) end src (fx+ so 1) d mask))))
 
@@ -438,8 +391,8 @@
   ;; 3. ByteEncode_d / ByteDecode_d (FIPS 203 Algorithms 5 and 6)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fast ByteEncode_12: pack 4 coefficients per iteration into 6 bytes (u32 + u16).
-  (def- enc-d12 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  ;; @opt-hot Fast ByteEncode_12: pack 4 coefficients per iteration into 6 bytes (u32 + u16).
+  (def- enc-d12 ((sb !strbuf) (v i64-vec) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end)
       sb
       (let* ((c0 (fxand (cadd-q (i64-vec-ref v i)) 4095))
@@ -450,10 +403,10 @@
              (w1 (fxor (fxshr c2 8) (fxshl c3 4)))
              ((sb !strbuf) (strbuf-push-u32! sb w0))
              ((sb !strbuf) (strbuf-push-u16! sb w1)))
-        (enc-d12 v (fx+ i 4) end sb))))
+        (enc-d12 sb v (fx+ i 4) end))))
 
-  ;; Fast ByteEncode_10: pack 4 coefficients per iteration into 5 bytes (u32 + byte).
-  (def- enc-d10 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  ;; @opt-hot Fast ByteEncode_10: pack 4 coefficients per iteration into 5 bytes (u32 + byte).
+  (def- enc-d10 ((sb !strbuf) (v i64-vec) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end)
       sb
       (let* ((c0 (fxand (cadd-q (i64-vec-ref v i)) 1023))
@@ -463,10 +416,10 @@
              (w0 (fxor c0 (fxor (fxshl c1 10) (fxor (fxshl c2 20) (fxshl (fxand c3 3) 30)))))
              ((sb !strbuf) (strbuf-push-u32! sb w0))
              ((sb !strbuf) (strbuf-push-byte! sb (fxshr c3 2))))
-        (enc-d10 v (fx+ i 4) end sb))))
+        (enc-d10 sb v (fx+ i 4) end))))
 
-  ;; Fast ByteEncode_4: pack 8 coefficients per iteration into 4 bytes (u32).
-  (def- enc-d4 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  ;; @opt-hot Fast ByteEncode_4: pack 8 coefficients per iteration into 4 bytes (u32).
+  (def- enc-d4 ((sb !strbuf) (v i64-vec) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end)
       sb
       (let* ((b0 (fxor (fxand (cadd-q (i64-vec-ref v i)) 15) (fxshl (fxand (cadd-q (i64-vec-ref v (fx+ i 1))) 15) 4)))
@@ -474,10 +427,10 @@
              (b2 (fxor (fxand (cadd-q (i64-vec-ref v (fx+ i 4))) 15) (fxshl (fxand (cadd-q (i64-vec-ref v (fx+ i 5))) 15) 4)))
              (b3 (fxor (fxand (cadd-q (i64-vec-ref v (fx+ i 6))) 15) (fxshl (fxand (cadd-q (i64-vec-ref v (fx+ i 7))) 15) 4)))
              (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-        (enc-d4 v (fx+ i 8) end (strbuf-push-u32! sb w)))))
+        (enc-d4 (strbuf-push-u32! sb w) v (fx+ i 8) end))))
 
-  ;; Fast ByteEncode_1: pack 8 1-bit coefficients per iteration into 1 byte.
-  (def- enc-d1 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  ;; @opt-hot Fast ByteEncode_1: pack 8 1-bit coefficients per iteration into 1 byte.
+  (def- enc-d1 ((sb !strbuf) (v i64-vec) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end)
       sb
       (let ((b (fxor (fxand (i64-vec-ref v i) 1)
@@ -488,28 +441,28 @@
                                              (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 5)) 1) 5)
                                                    (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 6)) 1) 6)
                                                          (fxshl (fxand (i64-vec-ref v (fx+ i 7)) 1) 7))))))))))
-        (enc-d1 v (fx+ i 8) end (strbuf-push-byte! sb b)))))
+        (enc-d1 (strbuf-push-byte! sb b) v (fx+ i 8) end))))
 
   ;; Pack coefficients v[i..end) (d bits each, little-endian bit order) through the bit accumulator (acc, nb).
-  (def- enc-loop ((v i64-vec) (i i64) (end i64) (d i64) (mask i64) (acc i64) (nb i64) (sb !strbuf)) -> !strbuf
+  (def- enc-loop ((sb !strbuf) (v i64-vec) (i i64) (end i64) (d i64) (mask i64) (acc i64) (nb i64)) -> !strbuf
     (cond
-      ((fx>= nb 8) (enc-loop v i end d mask (fxshr acc 8) (fx- nb 8) (strbuf-push-byte! sb (fxand acc 255))))
+      ((fx>= nb 8) (enc-loop (strbuf-push-byte! sb (fxand acc 255)) v i end d mask (fxshr acc 8) (fx- nb 8)))
       ((fx>= i end) sb)
-      (t (enc-loop v (fx+ i 1) end d mask (fxor acc (fxshl (fxand (cadd-q (i64-vec-ref v i)) mask) nb)) (fx+ nb d) sb))))
+      (t (enc-loop sb v (fx+ i 1) end d mask (fxor acc (fxshl (fxand (cadd-q (i64-vec-ref v i)) mask) nb)) (fx+ nb d)))))
 
   ;; ByteEncode_d of the n coefficients v[o..o+n) (n a multiple of 8): 32 d bytes per polynomial.
   (def byte-encode ((v i64-vec) (o i64) (n i64) (d i64)) -> str
     (let (((sb !strbuf) (strbuf-new (fxshr (fx* n d) 3)))
           (end (fx+ o n)))
       (strbuf-to-str (cond
-                       ((fx= d 12) (enc-d12 v o end sb))
-                       ((fx= d 10) (enc-d10 v o end sb))
-                       ((fx= d 4) (enc-d4 v o end sb))
-                       ((fx= d 1) (enc-d1 v o end sb))
-                       (t (enc-loop v o end d (fx- (fxshl 1 d) 1) 0 0 sb))))))
+                       ((fx= d 12) (enc-d12 sb v o end))
+                       ((fx= d 10) (enc-d10 sb v o end))
+                       ((fx= d 4) (enc-d4 sb v o end))
+                       ((fx= d 1) (enc-d1 sb v o end))
+                       (t (enc-loop sb v o end d (fx- (fxshl 1 d) 1) 0 0))))))
 
-  ;; Fast ByteDecode_12: unpack 4 coefficients per 6 bytes (u32 + u16).
-  (def- dec-d12 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+  ;; @opt-hot Fast ByteDecode_12: unpack 4 coefficients per 6 bytes (u32 + u16).
+  (def- dec-d12 ((dst !i64-vec) (s str) (pos i64) (o i64) (end i64)) -> !i64-vec
     (if (fx>= o end)
       dst
       (let* ((w0 (bytes-u32-at s pos))
@@ -518,10 +471,10 @@
              ((dst !i64-vec) (put dst (fx+ o 1) (fxand (fxshr w0 12) 4095)))
              ((dst !i64-vec) (put dst (fx+ o 2) (fxor (fxshr w0 24) (fxshl (fxand w1 15) 8))))
              ((dst !i64-vec) (put dst (fx+ o 3) (fxshr w1 4))))
-        (dec-d12 s (fx+ pos 6) dst (fx+ o 4) end))))
+        (dec-d12 dst s (fx+ pos 6) (fx+ o 4) end))))
 
-  ;; Fast ByteDecode_10: unpack 4 coefficients per 5 bytes (u32 + byte).
-  (def- dec-d10 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+  ;; @opt-hot Fast ByteDecode_10: unpack 4 coefficients per 5 bytes (u32 + byte).
+  (def- dec-d10 ((dst !i64-vec) (s str) (pos i64) (o i64) (end i64)) -> !i64-vec
     (if (fx>= o end)
       dst
       (let* ((w0 (bytes-u32-at s pos))
@@ -530,10 +483,10 @@
              ((dst !i64-vec) (put dst (fx+ o 1) (fxand (fxshr w0 10) 1023)))
              ((dst !i64-vec) (put dst (fx+ o 2) (fxand (fxshr w0 20) 1023)))
              ((dst !i64-vec) (put dst (fx+ o 3) (fxor (fxshr w0 30) (fxshl b4 2)))))
-        (dec-d10 s (fx+ pos 5) dst (fx+ o 4) end))))
+        (dec-d10 dst s (fx+ pos 5) (fx+ o 4) end))))
 
   ;; Fast ByteDecode_4: unpack 8 coefficients per 4 bytes (u32).
-  (def- dec-d4 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+  (def- dec-d4 ((dst !i64-vec) (s str) (pos i64) (o i64) (end i64)) -> !i64-vec
     (if (fx>= o end)
       dst
       (let* ((w (bytes-u32-at s pos))
@@ -545,10 +498,10 @@
              ((dst !i64-vec) (put dst (fx+ o 5) (fxand (fxshr w 20) 15)))
              ((dst !i64-vec) (put dst (fx+ o 6) (fxand (fxshr w 24) 15)))
              ((dst !i64-vec) (put dst (fx+ o 7) (fxshr w 28))))
-        (dec-d4 s (fx+ pos 4) dst (fx+ o 8) end))))
+        (dec-d4 dst s (fx+ pos 4) (fx+ o 8) end))))
 
   ;; Fast ByteDecode_1: unpack 8 1-bit coefficients per byte.
-  (def- dec-d1 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+  (def- dec-d1 ((dst !i64-vec) (s str) (pos i64) (o i64) (end i64)) -> !i64-vec
     (if (fx>= o end)
       dst
       (let* ((b (byte s pos))
@@ -560,26 +513,26 @@
              ((dst !i64-vec) (put dst (fx+ o 5) (fxand (fxshr b 5) 1)))
              ((dst !i64-vec) (put dst (fx+ o 6) (fxand (fxshr b 6) 1)))
              ((dst !i64-vec) (put dst (fx+ o 7) (fxshr b 7))))
-        (dec-d1 s (fx+ pos 1) dst (fx+ o 8) end))))
+        (dec-d1 dst s (fx+ pos 1) (fx+ o 8) end))))
 
   ;; Unpack n d-bit coefficients from s at byte position pos into dst[o..), refilling the accumulator bytewise.
-  (def- dec-loop ((s str) (pos i64) (dst !i64-vec) (o i64) (n i64) (d i64) (mask i64) (acc i64) (nb i64))
+  (def- dec-loop ((dst !i64-vec) (s str) (pos i64) (o i64) (n i64) (d i64) (mask i64) (acc i64) (nb i64))
                  -> !i64-vec
     (cond
       ((fx<= n 0) dst)
-      ((fx< nb d) (dec-loop s (fx+ pos 1) dst o n d mask (fxor acc (fxshl (byte s pos) nb)) (fx+ nb 8)))
-      (t (dec-loop s pos (put dst o (fxand acc mask)) (fx+ o 1) (fx- n 1) d mask (fxshr acc d) (fx- nb d)))))
+      ((fx< nb d) (dec-loop dst s (fx+ pos 1) o n d mask (fxor acc (fxshl (byte s pos) nb)) (fx+ nb 8)))
+      (t (dec-loop (put dst o (fxand acc mask)) s pos (fx+ o 1) (fx- n 1) d mask (fxshr acc d) (fx- nb d)))))
 
   ;; ByteDecode_d of n coefficients from s[off..) into dst[o..o+n); for d = 12 the raw 12-bit values are kept,
   ;; which every later operation treats modulo q exactly as FIPS 203 does (callers check ek with count-ge-q).
   (def byte-decode ((s str) (off i64) (n i64) (d i64) (dst !i64-vec) (o i64)) -> !i64-vec
     (let ((end (fx+ o n)))
       (cond
-        ((and (fx= d 12) (fx= (fxand n 3) 0)) (dec-d12 s off dst o end))
-        ((and (fx= d 10) (fx= (fxand n 3) 0)) (dec-d10 s off dst o end))
-        ((and (fx= d 4) (fx= (fxand n 7) 0)) (dec-d4 s off dst o end))
-        ((and (fx= d 1) (fx= (fxand n 7) 0)) (dec-d1 s off dst o end))
-        (t (dec-loop s off dst o n d (fx- (fxshl 1 d) 1) 0 0)))))
+        ((and (fx= d 12) (fx= (fxand n 3) 0)) (dec-d12 dst s off o end))
+        ((and (fx= d 10) (fx= (fxand n 3) 0)) (dec-d10 dst s off o end))
+        ((and (fx= d 4) (fx= (fxand n 7) 0)) (dec-d4 dst s off o end))
+        ((and (fx= d 1) (fx= (fxand n 7) 0)) (dec-d1 dst s off o end))
+        (t (dec-loop dst s off o n d (fx- (fxshl 1 d) 1) 0 0)))))
 
   ;; Count coefficients of v[i..end) that are >= q without a data-dependent branch (sign bit of q - 1 - x).
   (def- ge-q-loop ((v i64-vec) (i i64) (end i64) (acc i64)) -> i64
