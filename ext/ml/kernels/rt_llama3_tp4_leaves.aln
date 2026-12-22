@@ -1,0 +1,565 @@
+;;; ext/ml/kernels/rt_llama3_tp4_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cuda_llama3_tp4.h.
+;;;
+;;; Implements TP=2/4/8 shape selection & sharding planner, W4T matrix & fused-concat layout
+;;; planners, exact IEEE-754 F32/F16/BF16 -> BF16 norm gain conversion & finite verification,
+;;; binary & HF checkpoint layout validators, O(N) page-table builder, L3 split-K parser/planner
+;;; & gemm_name formatter, FNV-1a signature/fingerprint hashing, nccl.conf line matching &
+;;; strtoll/oneshot policy, and O(1) LLAMA3_* verb classification (l3tp_as_*).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_llama3_tp4.h).
+(def xa-l3tp-layout-src ()
+  '(
+    ;; Model shape descriptor (56 bytes, 7 x i64).
+    (struct-layout L3tpShape
+      (layers i64) (dim i64) (heads i64) (kv i64) (ffn i64) (vocab i64) (dh i64))
+
+    ;; Per-rank sharded dimensions & workspace byte sizes (104 bytes, 13 x i64).
+    (struct-layout L3tpShardDims
+      (hq i64) (kv_dim i64) (ff i64) (local_vocab i64)
+      (blocks i64) (q_len i64) (kv_len i64) (max_rows i64)
+      (max_pk i64) (raw_bytes i64) (codes_bytes i64) (qkv_bytes i64) (gu_bytes i64))
+
+    ;; Matrix packing layout (40 bytes, 5 x i64).
+    (struct-layout L3tpMatLayout
+      (padded_k i64) (words i64) (scales i64) (raw_bytes i64) (pack_gx i64))
+
+    ;; Concat part input descriptor (32 bytes, 4 x i64).
+    (struct-layout L3tpPartDesc
+      (words i64) (scales i64) (n i64) (k i64))
+
+    ;; Concat fusion output plan (144 bytes, 18 x i64).
+    (struct-layout L3tpConcatPlan
+      (n i64) (k i64) (padded_k i64) (groups i64)
+      (tot_wb i64) (tot_sb i64)
+      (wb0 i64) (wb1 i64) (wb2 i64) (sb0 i64) (sb1 i64) (sb2 i64)
+      (wo0 i64) (wo1 i64) (wo2 i64) (so0 i64) (so1 i64) (so2 i64))
+
+    ;; HF matrix chunking request (88 bytes, 11 x i64).
+    (struct-layout L3tpHfReq
+      (rank i64) (world i64) (n i64) (k i64)
+      (row_sharded i64) (embedding i64) (t_rank i64) (t_sh0 i64)
+      (t_sh1 i64) (sdt i64) (es_and_raw i64))
+
+    ;; HF matrix chunking plan (64 bytes, 8 x i64).
+    (struct-layout L3tpHfPlan
+      (padded_k i64) (words i64) (scales i64) (dst_row_bytes i64)
+      (chunk_rows i64) (src_row_bytes i64) (col_off i64) (err i64))
+
+    ;; L3 split-K planner input per matrix (40 bytes, 5 x i64; 10 entries = 400 bytes).
+    (struct-layout L3tpSplitItem
+      (present i64) (n i64) (k i64) (force_sp i64) (default_sp i64))
+
+    ;; L3 split-K planner request (64 bytes, 8 x i64).
+    (struct-layout L3tpPlanReq
+      (use_l3 i64) (batch i64) (batch_inv i64) (fuse_qkv i64)
+      (fuse_gu i64) (fast_norm i64) (micro i64) (pad i64))
+
+    ;; L3 split-K planner output header (96 bytes, 12 x i64: split[10], ws, sem).
+    (struct-layout L3tpPlanOut
+      (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+      (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
+      (ws_elems i64) (sem_elems i64))))
+
+;; Core math, shape/shard/matrix/concat planners, and verb classifier.
+(def xa-l3tp-core-src ()
+  '(
+    ;; Classifies LLAMA3_* verb: 0 not LLAMA3_, -1 unknown LLAMA3_, 1..13 valid verb id.
+    (def l3tp_as_classify_verb ((v (slice u8))) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< n 7) (!= (load-u32 v 0) 1296125004) (!= (load-u16 v 4) 13121) (!= (at v 6) 95))
+          (return 0))
+        (if (and (= n 11) (= (load-u32 v 7) 1414090313)) (return 1))
+        (if (and (= n 12) (= (load-u32 v 7) 1397705795) (= (at v 11) 69)) (return 2))
+        (if (and (= n 15) (= (load-u32 v 7) 1599624513) (= (load-u32 v 11) 1346459475)) (return 3))
+        (if (and (= n 12) (= (load-u32 v 7) 1163085138) (= (at v 11) 84)) (return 4))
+        (if (and (= n 11) (= (load-u32 v 7) 1128616019)) (return 5))
+        (if (and (= n 16) (= (load-u32 v 7) 1128616019) (= (load-u32 v 11) 1279870559) (= (at v 15) 76)) (return 6))
+        (if (and (= n 13) (= (load-u32 v 7) 1431520594) (= (load-u16 v 11) 17741)) (return 7))
+        (if (and (= n 12) (= (load-u32 v 7) 1431326281) (= (at v 11) 84)) (return 8))
+        (if (and (= n 10) (= (load-u16 v 7) 21842) (= (at v 9) 78)) (return 9))
+        (if (and (= n 13) (= (load-u32 v 7) 1229410124) (= (load-u16 v 11) 21332)) (return 10))
+        (if (and (= n 14) (= (load-u32 v 7) 1179603536) (= (load-u16 v 11) 19529) (= (at v 13) 69)) (return 11))
+        (if (and (= n 14) (= (load-u32 v 7) 1180651600) (= (load-u16 v 11) 19529) (= (at v 13) 76)) (return 12))
+        (if (and (= n 11) (= (load-u32 v 7) 1330007625)) (return 13))
+        (return -1)))
+
+    ;; Selects built-in shape ("full", "scaled", "scaled8") into L3tpShape; returns 1 ok else 0.
+    (def l3tp_as_shape_select ((s (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof L3tpShape)) (<= (len s) 0)) (return 0))
+      (let ((n i64 (len s)))
+        (if (and (= n 4) (= (load-u32 s 0) 1819047270))
+          (progn
+            (field-put! L3tpShape layers out 0 80)
+            (field-put! L3tpShape dim out 0 8192)
+            (field-put! L3tpShape heads out 0 64)
+            (field-put! L3tpShape kv out 0 8)
+            (field-put! L3tpShape ffn out 0 28672)
+            (field-put! L3tpShape vocab out 0 128256)
+            (field-put! L3tpShape dh out 0 128)
+            (return 1)))
+        (if (and (= n 6) (= (load-u32 s 0) 1818321779) (= (load-u16 s 4) 25701))
+          (progn
+            (field-put! L3tpShape layers out 0 4)
+            (field-put! L3tpShape dim out 0 1024)
+            (field-put! L3tpShape heads out 0 16)
+            (field-put! L3tpShape kv out 0 4)
+            (field-put! L3tpShape ffn out 0 2816)
+            (field-put! L3tpShape vocab out 0 1024)
+            (field-put! L3tpShape dh out 0 64)
+            (return 1)))
+        (if (and (= n 7) (= (load-u32 s 0) 1818321779) (= (load-u16 s 4) 25701) (= (at s 6) 56))
+          (progn
+            (field-put! L3tpShape layers out 0 4)
+            (field-put! L3tpShape dim out 0 1024)
+            (field-put! L3tpShape heads out 0 16)
+            (field-put! L3tpShape kv out 0 8)
+            (field-put! L3tpShape ffn out 0 3072)
+            (field-put! L3tpShape vocab out 0 1024)
+            (field-put! L3tpShape dh out 0 64)
+            (return 1)))
+        (return 0)))
+
+    ;; Returns 1 iff every sharded dimension of L3tpShape splits evenly over world (TP=2, 4, or 8).
+    (def l3tp_as_shape_fits ((sh (slice u8)) (world i64)) -> i64
+      (if (< (len sh) (sizeof L3tpShape)) (return 0))
+      (if (and (!= world 2) (!= world 4) (!= world 8)) (return 0))
+      (let* ((wmask i64 (- world 1))
+             (ffmask i64 (- (shl world 3) 1))
+             (heads i64 (field-get L3tpShape heads sh 0))
+             (kv i64 (field-get L3tpShape kv sh 0))
+             (dim i64 (field-get L3tpShape dim sh 0))
+             (ffn i64 (field-get L3tpShape ffn sh 0))
+             (vocab i64 (field-get L3tpShape vocab sh 0)))
+        (if (or (<= heads 0) (<= kv 0) (<= dim 0) (<= ffn 0) (<= vocab 0)
+                (!= (bit-and heads wmask) 0) (!= (bit-and kv wmask) 0)
+                (!= (bit-and dim wmask) 0) (!= (bit-and ffn ffmask) 0)
+                (!= (bit-and vocab wmask) 0))
+          (return 0))
+        (return 1)))
+
+    ;; Computes TP-sharded dimensions & staging buffer sizes into L3tpShardDims; returns 1 ok else 0.
+    (def l3tp_as_shard_dims ((sh (slice u8)) (w_b_cap i64) (out (slice u8 mut))) -> i64
+      ;; w_b_cap packs: bits 0..7 = world, bits 8..15 = batch, bits 16..47 = capacity.
+      (if (or (< (len sh) (sizeof L3tpShape)) (< (len out) (sizeof L3tpShardDims))) (return 0))
+      (let* ((world i64 (bit-and w_b_cap 255))
+             (batch i64 (bit-and (shr w_b_cap 8) 255))
+             (cap i64 (bit-and (shr w_b_cap 16) 4294967295))
+             (dim i64 (field-get L3tpShape dim sh 0))
+             (kv i64 (field-get L3tpShape kv sh 0))
+             (ffn i64 (field-get L3tpShape ffn sh 0))
+             (vocab i64 (field-get L3tpShape vocab sh 0))
+             (dh i64 (field-get L3tpShape dh sh 0)))
+        (if (or (< world 1) (> world 16) (< batch 1) (> batch 1024) (< cap 1) (> cap 1048576)
+                (< dim 1) (> dim 1048576) (< kv 1) (> kv 1024) (< ffn 1) (> ffn 4194304)
+                (< vocab 1) (> vocab 16777216) (< dh 1) (> dh 1024))
+          (return 0))
+        (let* ((hq i64 (call-leaf w3_udiv64 dim world))
+               (kv_dim i64 (call-leaf w3_udiv64 (* kv dh) world))
+               (ff i64 (call-leaf w3_udiv64 ffn world))
+               (lv i64 (call-leaf w3_udiv64 vocab world))
+               ;; RT_PA_BLOCK = 16.
+               (blocks i64 (shr (+ cap 15) 4))
+               (q_len i64 (* batch hq))
+               (kv_len i64 (* batch kv_dim))
+               (mr0 i64 (if (> lv ff) lv ff))
+               (mr i64 (if (> dim mr0) dim mr0))
+               (mk i64 (if (> dim ff) dim ff))
+               (mpk i64 (shl (shr (+ mk 127) 7) 7))
+               (raw_b i64 (if (>= dim 4096) 67108864 4194304))
+               (codes_b i64 (shl (* mr (shr mpk 3)) 2)))
+          (field-put! L3tpShardDims hq out 0 hq)
+          (field-put! L3tpShardDims kv_dim out 0 kv_dim)
+          (field-put! L3tpShardDims ff out 0 ff)
+          (field-put! L3tpShardDims local_vocab out 0 lv)
+          (field-put! L3tpShardDims blocks out 0 blocks)
+          (field-put! L3tpShardDims q_len out 0 q_len)
+          (field-put! L3tpShardDims kv_len out 0 kv_len)
+          (field-put! L3tpShardDims max_rows out 0 mr)
+          (field-put! L3tpShardDims max_pk out 0 mpk)
+          (field-put! L3tpShardDims raw_bytes out 0 raw_b)
+          (field-put! L3tpShardDims codes_bytes out 0 codes_b)
+          (field-put! L3tpShardDims qkv_bytes out 0 (shl (+ q_len (shl kv_len 1)) 1))
+          (field-put! L3tpShardDims gu_bytes out 0 (shl (* batch ff) 2))
+          (return 1))))
+
+    ;; Computes W4T matrix packing layout (padded_k, words, scales, raw_bytes, pack_gx).
+    (def l3tp_as_matrix_layout ((n i64) (k i64) (embedding i64) (out (slice u8 mut))) -> i64
+      (if (or (< n 1) (> n 268435456) (< k 1) (> k 268435456) (< (len out) (sizeof L3tpMatLayout))) (return 0))
+      (let* ((pk i64 (shl (shr (+ k 127) 7) 7))
+             (raw i64 (shr (* n k) 1))
+             (npad i64 (shl (shr (+ n 15) 4) 4))
+             (words i64 (if (!= embedding 0) (shr raw 2) (* npad (shr pk 3))))
+             (scales i64 (* n (shr (+ k 127) 7)))
+             (pgx i64 (shr (+ words 255) 8)))
+        (field-put! L3tpMatLayout padded_k out 0 pk)
+        (field-put! L3tpMatLayout words out 0 words)
+        (field-put! L3tpMatLayout scales out 0 scales)
+        (field-put! L3tpMatLayout raw_bytes out 0 raw)
+        (field-put! L3tpMatLayout pack_gx out 0 pgx)
+        (return 1)))
+
+    ;; Validates & plans row-concatenated W4T fusion for 2..3 matrices into L3tpConcatPlan.
+    ;; Returns 1 if fusable, 0 if not fusable (caller keeps separate parts).
+    (def l3tp_as_concat_plan ((parts (slice u8)) (count i64) (out (slice u8 mut))) -> i64
+      (if (or (< count 1) (> count 3) (< (len parts) (* count 32)) (< (len out) (sizeof L3tpConcatPlan)))
+        (return 0))
+      (let ((k0 i64 (field-get L3tpPartDesc k parts 0)) (ntot i64 0) (i i64 0))
+        (if (or (< k0 1) (> k0 268435456)) (return 0))
+        (while (< i count)
+          (let* ((off i64 (* i 32))
+                 (wn i64 (field-get L3tpPartDesc n parts off))
+                 (wk i64 (field-get L3tpPartDesc k parts off))
+                 (ww i64 (field-get L3tpPartDesc words parts off))
+                 (ws i64 (field-get L3tpPartDesc scales parts off)))
+            (if (or (!= wk k0) (< wn 16) (> wn 268435456) (!= (bit-and wn 15) 0) (= ww 0) (= ws 0)) (return 0))
+            (set! ntot (+ ntot wn)))
+          (set! i (+ i 1)))
+        (let* ((pk i64 (shl (shr (+ k0 127) 7) 7))
+               (grp i64 (shr (+ k0 127) 7))
+               (pk8 i64 (shr pk 3))
+               (tot_wb i64 (shl (* (shl (shr (+ ntot 15) 4) 4) pk8) 2))
+               (tot_sb i64 (shl (* ntot grp) 2))
+               (woff i64 0) (soff i64 0))
+          (field-put! L3tpConcatPlan n out 0 ntot)
+          (field-put! L3tpConcatPlan k out 0 k0)
+          (field-put! L3tpConcatPlan padded_k out 0 pk)
+          (field-put! L3tpConcatPlan groups out 0 grp)
+          (field-put! L3tpConcatPlan tot_wb out 0 tot_wb)
+          (field-put! L3tpConcatPlan tot_sb out 0 tot_sb)
+          (set! i 0)
+          (while (< i count)
+            (let* ((wn i64 (field-get L3tpPartDesc n parts (* i 32)))
+                   (wb i64 (shl (* wn pk8) 2))
+                   (sb i64 (shl (* wn grp) 2)))
+              (put-u64! out (+ 48 (shl i 3)) wb)
+              (put-u64! out (+ 72 (shl i 3)) sb)
+              (put-u64! out (+ 96 (shl i 3)) woff)
+              (put-u64! out (+ 120 (shl i 3)) soff)
+              (set! woff (+ woff wb))
+              (set! soff (+ soff sb)))
+            (set! i (+ i 1)))
+          (return 1))))))
+
+;; Checkpoints, exact IEEE-754 norm conversion, page table, FNV-1a hashing, and nccl.conf/oneshot.
+(def xa-l3tp-io-src ()
+  '(
+    ;; Validates & converts count norm weights (fc: 0=F32, 1=BF16, 2=F16) to BF16; returns 0 ok, -1 non-finite/bad.
+    (def l3tp_as_convert_norm_bf16 ((raw (slice u8)) (dst (slice u8 mut)) (count i64) (fc i64)) -> i64
+      (if (or (< count 0) (> count 1073741824) (< (len dst) (shl count 1))) (return -1))
+      (if (= fc 1)
+        (progn
+          (if (< (len raw) (shl count 1)) (return -1))
+          (let ((i i64 0))
+            (while (< i count)
+              (let* ((off i64 (shl i 1)) (b i64 (load-u16 raw off)))
+                (if (= (bit-and b 32640) 32640) (return -1))
+                (put-u16! dst off b))
+              (set! i (+ i 1)))
+            (return 0))))
+      (if (= fc 0)
+        (progn
+          (if (< (len raw) (shl count 2)) (return -1))
+          (let ((i i64 0))
+            (while (< i count)
+              (let ((u i64 (load-u32 raw (shl i 2))))
+                (if (= (bit-and u 2139095040) 2139095040) (return -1))
+                (let ((r i64 (+ (+ u 32767) (bit-and (shr u 16) 1))))
+                  (put-u16! dst (shl i 1) (bit-and (shr r 16) 65535))))
+              (set! i (+ i 1)))
+            (return 0))))
+      (if (= fc 2)
+        (progn
+          (if (< (len raw) (shl count 1)) (return -1))
+          (let ((i i64 0))
+            (while (< i count)
+              (let* ((off i64 (shl i 1))
+                     (h i64 (load-u16 raw off))
+                     (sign i64 (shr h 15))
+                     (exp i64 (bit-and (shr h 10) 31))
+                     (mant i64 (bit-and h 1023)))
+                (if (= exp 31) (return -1))
+                (let ((u32 i64 (shl sign 31)))
+                  (if (= exp 0)
+                    (if (!= mant 0)
+                      (let* ((pos i64 (- 63 (clz mant)))
+                             (sh i64 (- 10 pos))
+                             (e32 i64 (- 113 sh))
+                             (m32 i64 (shl (bit-and (shl mant sh) 1023) 13)))
+                        (set! u32 (bit-or u32 (bit-or (shl e32 23) m32)))))
+                    (set! u32 (bit-or u32 (bit-or (shl (+ exp 112) 23) (shl mant 13)))))
+                  (let ((r i64 (+ (+ u32 32767) (bit-and (shr u32 16) 1))))
+                    (put-u16! dst off (bit-and (shr r 16) 65535)))))
+              (set! i (+ i 1)))
+            (return 0))))
+      (return -1))
+
+    ;; Compares 40-byte little-endian checkpoint header against expected 10 x u32 header.
+    (def l3tp_as_check_bin_hdr ((hdr (slice u8)) (expect (slice u8))) -> i64
+      (if (or (< (len hdr) 40) (< (len expect) 40)) (return 0))
+      (let ((i i64 0))
+        (while (< i 40)
+          (if (!= (load-u32 hdr i) (load-u32 expect i)) (return 0))
+          (set! i (+ i 4)))
+        (return 1)))
+
+    ;; Validates HF matrix tensor shape & computes chunking/strided-upload parameters into L3tpHfPlan.
+    ;; Returns 0 ok, -1 bad shape/dtype, -2 staging buffer smaller than one row.
+    (def l3tp_as_hf_matrix_plan ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof L3tpHfReq)) (< (len out) (sizeof L3tpHfPlan))) (return -1))
+      (let* ((rank i64 (field-get L3tpHfReq rank req 0))
+             (world i64 (field-get L3tpHfReq world req 0))
+             (n i64 (field-get L3tpHfReq n req 0))
+             (k i64 (field-get L3tpHfReq k req 0))
+             (rs i64 (field-get L3tpHfReq row_sharded req 0))
+             (emb i64 (field-get L3tpHfReq embedding req 0))
+             (tr i64 (field-get L3tpHfReq t_rank req 0))
+             (sh0 i64 (field-get L3tpHfReq t_sh0 req 0))
+             (sh1 i64 (field-get L3tpHfReq t_sh1 req 0))
+             (sdt i64 (field-get L3tpHfReq sdt req 0))
+             (er i64 (field-get L3tpHfReq es_and_raw req 0))
+             (es i64 (bit-and er 255))
+             (raw_b i64 (shr er 8)))
+        (if (or (< world 1) (> world 16) (< rank 0) (>= rank world)
+                (< n 1) (> n 268435456) (< k 1) (> k 268435456) (< es 1) (> es 16))
+          (return -1))
+        (let ((exp_r i64 (if (!= rs 0) (* n world) n))
+              (exp_c i64 (if (!= rs 0) k (* k world))))
+          (if (or (!= tr 2) (!= sh0 exp_r) (!= sh1 exp_c) (< sdt 0))
+            (return -1))
+          (let* ((pk i64 (shl (shr (+ k 127) 7) 7))
+                 (npad i64 (shl (shr (+ n 15) 4) 4))
+                 (words i64 (if (!= emb 0) (* n (shr pk 3)) (* npad (shr pk 3))))
+                 (scales i64 (* n (shr pk 7)))
+                 (dst_rb i64 (* pk es))
+                 (cr0 i64 (call-leaf w3_udiv64 raw_b dst_rb)))
+            (if (< cr0 1) (return -2))
+            (let ((cr i64 (if (> cr0 n) n cr0))
+                  (src_rb i64 (* exp_c es))
+                  (col_off i64 (if (!= rs 0) 0 (* (* rank k) es))))
+              (field-put! L3tpHfPlan padded_k out 0 pk)
+              (field-put! L3tpHfPlan words out 0 words)
+              (field-put! L3tpHfPlan scales out 0 scales)
+              (field-put! L3tpHfPlan dst_row_bytes out 0 dst_rb)
+              (field-put! L3tpHfPlan chunk_rows out 0 cr)
+              (field-put! L3tpHfPlan src_row_bytes out 0 src_rb)
+              (field-put! L3tpHfPlan col_off out 0 col_off)
+              (field-put! L3tpHfPlan err out 0 0)
+              (return 0))))))
+
+    ;; Fills paged-attention block table in O(batch*blocks): blocks[i] = spec ? (i % blocks) : i.
+    (def l3tp_as_fill_page_table ((out (slice u8 mut)) (batch i64) (blocks i64) (spec i64)) -> i64
+      (if (or (< batch 1) (< blocks 1) (!= (umulh batch blocks) 0)) (return -1))
+      (let ((tot i64 (* batch blocks)))
+        (if (or (u> tot 536870912) (< (len out) (shl tot 2))) (return -1))
+        (let ((i i64 0) (cur i64 0))
+          (while (< i tot)
+            (put-u32! out (shl i 2) (if (!= spec 0) cur i))
+            (set! cur (+ cur 1))
+            (if (= cur blocks) (set! cur 0))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; FNV-1a 64-bit update over raw bytes (prime 1099511628211).
+    (def l3tp_as_fnv1a_bytes ((seed i64) (data (slice u8))) -> i64
+      (let ((n i64 (len data)))
+        (if (<= n 0) (return seed))
+        (return (call-leaf w3_fnv1a64_at data 0 n seed))))
+
+    ;; FNV-1a 64-bit update over count u32 token ids (little-endian).
+    (def l3tp_as_fnv1a_u32s ((seed i64) (vals (slice u8)) (count i64)) -> i64
+      (if (or (< (len vals) 0) (< count 0) (> count (shr (len vals) 2))) (return seed))
+      (let ((h i64 seed) (i i64 0))
+        (while (< i count)
+          (set! h (* (bit-xor h (load-u32 vals (shl i 2))) 1099511628211))
+          (set! i (+ i 1)))
+        (return h)))
+
+    ;; Computes rt_llama3_agree meta3 hash & checks wants[0..W-1] all == 1.
+    (def l3tp_as_agree_meta3 ((sig i64) (graphs i64)) -> i64
+      (let* ((s0 i64 (* (bit-xor sig (+ graphs 1)) 1099511628211))
+             (s1 i64 (bit-xor s0 (shr s0 31))))
+        (return (bit-and s1 2147483647))))
+
+    ;; Checks wants[0..w-1] (i64 array) are all == 1.
+    (def l3tp_as_wants_all_one ((wants (slice u8)) (w i64)) -> i64
+      (if (or (< (len wants) 0) (< w 1) (> w (shr (len wants) 3))) (return 0))
+      (let ((i i64 0))
+        (while (< i w)
+          (if (!= (load-u64 wants (shl i 3)) 1) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Returns 1 iff ASCII byte c is whitespace (' ', '\t', '\n', '\v', '\f', '\r').
+    (def- l3tp_is_ws ((c i64)) -> i64
+      (return (if (or (= c 32) (and (>= c 9) (<= c 13))) 1 0)))
+
+    ;; Matches one line from nccl.conf against key ("KEY=VALUE", ignoring '#' comments, stripping \r\n).
+    ;; Writes NUL-terminated value into out_val and returns 1 on match, else 0.
+    (def l3tp_as_conf_match_line ((line (slice u8)) (key (slice u8)) (out_val (slice u8 mut))) -> i64
+      (let ((ll i64 (len line)) (kl i64 (len key)) (vsz i64 (len out_val)))
+        (if (or (<= kl 0) (<= vsz 0) (<= ll kl)) (return 0))
+        (if (= (at line 0) 35) (return 0))
+        (if (!= (at line kl) 61) (return 0))
+        (let ((i i64 0))
+          (while (< i kl)
+            (if (!= (at line i) (at key i)) (return 0))
+            (set! i (+ i 1))))
+        (let* ((rem i64 (- ll (+ kl 1)))
+               (n i64 (if (>= rem vsz) (- vsz 1) rem))
+               (j i64 0))
+          (while (< j n)
+            (put! out_val j (at line (+ (+ kl 1) j)))
+            (set! j (+ j 1)))
+          (while (and (> n 0) (or (= (at out_val (- n 1)) 10) (= (at out_val (- n 1)) 13)))
+            (set! n (- n 1)))
+          (put! out_val n 0)
+          (return 1))))
+
+    ;; Returns 1 iff strtoll(s, NULL, 0) != 0 (leading ASCII ws, optional +/-, hex 0x/octal 0/dec).
+    (def l3tp_as_strtoll_nz ((s (slice u8))) -> i64
+      (let ((n i64 (len s)) (i i64 0))
+        (if (<= n 0) (return 0))
+        (while (and (< i n) (!= (call-leaf l3tp_is_ws (at s i)) 0))
+          (set! i (+ i 1)))
+        (if (>= i n) (return 0))
+        (let ((c0 i64 (at s i)))
+          (if (or (= c0 43) (= c0 45)) (set! i (+ i 1))))
+        (if (>= i n) (return 0))
+        (let ((base i64 10))
+          (if (= (at s i) 48)
+            (progn
+              (set! i (+ i 1))
+              (if (and (< i n) (or (= (at s i) 120) (= (at s i) 88)))
+                (progn (set! base 16) (set! i (+ i 1)))
+                (set! base 8))))
+          (while (< i n)
+            (let ((c i64 (at s i)) (d i64 -1))
+              (if (and (>= c 48) (<= c 57)) (set! d (- c 48)))
+              (if (and (= base 16) (>= c 65) (<= c 70)) (set! d (+ 10 (- c 65))))
+              (if (and (= base 16) (>= c 97) (<= c 102)) (set! d (+ 10 (- c 97))))
+              (if (or (< d 0) (>= d base)) (return 0))
+              (if (> d 0) (return 1)))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Parses ALIEN_ML_LLAMA3_ONESHOT_BYTES and returns policy reason (1=env, 2=twoshot, 3=shm), writing i64 bytes.
+    (def l3tp_as_oneshot_policy ((env_s (slice u8)) (world i64) (shm_off i64) (out_b (slice u8 mut))) -> i64
+      (if (or (< (len out_b) 8) (< (len env_s) 0)) (return 0))
+      (let ((n i64 (len env_s)))
+        (if (> n 0)
+          (let ((i i64 0) (neg i64 0) (v i64 0) (nd i64 0) (bad i64 0))
+            (while (and (< i n) (!= (call-leaf l3tp_is_ws (at env_s i)) 0))
+              (set! i (+ i 1)))
+            (if (< i n)
+              (let ((c0 i64 (at env_s i)))
+                (if (= c0 43) (set! i (+ i 1)))
+                (if (= c0 45) (progn (set! neg 1) (set! i (+ i 1))))))
+            (while (and (< i n) (= bad 0))
+              (let ((c i64 (at env_s i)))
+                (if (and (>= c 48) (<= c 57))
+                  (let ((d i64 (- c 48)))
+                    (if (or (> v 922337203685477580) (and (= v 922337203685477580) (> d 7)))
+                      (set! v 9223372036854775807)
+                      (set! v (+ (* v 10) d)))
+                    (set! nd (+ nd 1)))
+                  (set! bad 1)))
+              (set! i (+ i 1)))
+            (if (and (= bad 0) (> nd 0) (or (= neg 0) (= v 0)))
+              (progn (put-u64! out_b 0 v) (return 1))))))
+      (put-u64! out_b 0 1048576)
+      (return (if (or (>= world 8) (!= shm_off 0)) 2 3)))))
+
+;; L3 split-K env parser, planner, and gemm_name formatter.
+(def xa-l3tp-plan-src ()
+  '(
+    ;; Parses ALIEN_ML_LLAMA3_L3_SPLITS (up to 10 comma-separated integers in [-1, 64]) into i32[10].
+    ;; Returns 0 ok, -1 invalid.
+    (def l3tp_as_parse_splits ((s (slice u8)) (out_i32 (slice u8 mut))) -> i64
+      (if (or (< (len out_i32) 40) (< (len s) 0)) (return -1))
+      (let ((k i64 0))
+        (while (< k 10) (put-u32! out_i32 (shl k 2) 0) (set! k (+ k 1))))
+      (let ((n i64 (len s)) (pos i64 0) (idx i64 0))
+        (while (and (< idx 10) (< pos n))
+          (while (and (< pos n) (!= (call-leaf l3tp_is_ws (at s pos)) 0))
+            (set! pos (+ pos 1)))
+          (let ((neg i64 0) (v i64 0) (nd i64 0))
+            (if (< pos n)
+              (let ((c0 i64 (at s pos)))
+                (if (= c0 45) (progn (set! neg 1) (set! pos (+ pos 1))))
+                (if (= c0 43) (set! pos (+ pos 1)))))
+            (while (and (< pos n) (>= (at s pos) 48) (<= (at s pos) 57))
+              (if (< v 1000) (set! v (+ (* v 10) (- (at s pos) 48))))
+              (set! nd (+ nd 1))
+              (set! pos (+ pos 1)))
+            (if (= nd 0) (return -1))
+            (let ((sv i64 (if (!= neg 0) (- 0 v) v)))
+              (if (or (< sv -1) (> sv 64)) (return -1))
+              (put-u32! out_i32 (shl idx 2) (bit-and sv 4294967295)))
+            (if (and (< pos n) (= (at s pos) 44)) (set! pos (+ pos 1))))
+          (set! idx (+ idx 1)))
+        (return 0)))
+
+    ;; Computes L3 split-K factors for all 10 matrix kinds and shared ws/sem sizes.
+    (def l3tp_as_plan_l3 ((req (slice u8)) (items (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof L3tpPlanReq)) (< (len items) 400) (< (len out) (sizeof L3tpPlanOut)))
+        (return -1))
+      (let* ((use_l3 i64 (field-get L3tpPlanReq use_l3 req 0))
+             (batch i64 (field-get L3tpPlanReq batch req 0))
+             (bi i64 (field-get L3tpPlanReq batch_inv req 0))
+             (ws i64 0) (sem i64 0) (i i64 0))
+        (if (or (< batch 1) (> batch 65536)) (return -1))
+        (while (< i 10)
+          (let* ((off i64 (* i 40))
+                 (pres i64 (field-get L3tpSplitItem present items off))
+                 (wn i64 (field-get L3tpSplitItem n items off))
+                 (wk i64 (field-get L3tpSplitItem k items off))
+                 (fsp i64 (field-get L3tpSplitItem force_sp items off))
+                 (dsp i64 (field-get L3tpSplitItem default_sp items off))
+                 (sp i64 0))
+            (if (and (!= use_l3 0) (!= pres 0) (>= fsp 0)
+                     (>= wn 8) (<= wn 268435456) (>= wk 128) (<= wk 268435456)
+                     (= (bit-and wn 7) 0) (= (bit-and wk 127) 0))
+              (progn
+                (set! sp (if (> fsp 0) fsp dsp))
+                (if (and (!= bi 0) (= sp 1) (= fsp 0))
+                  (set! sp (if (>= wn 16384) 8 2)))
+                (if (< sp 1) (set! sp 1))
+                (let ((k128 i64 (shr wk 7)))
+                  (if (> sp k128) (set! sp k128)))
+                (if (> sp 1)
+                  (let ((sb i64 (* sp batch)))
+                    (if (!= (umulh sb wn) 0) (return -1))
+                    (let ((need i64 (* sb wn))
+                          (cols i64 (shr (+ wn 127) 7)))
+                      (if (u> need ws) (set! ws need))
+                      (if (u> cols sem) (set! sem cols)))))))
+            (put-u64! out (shl i 3) sp))
+          (set! i (+ i 1)))
+        (field-put! L3tpPlanOut ws_elems out 0 ws)
+        (field-put! L3tpPlanOut sem_elems out 0 sem)
+        (return 0)))
+
+    ;; Computes RoPE launch parameters (b, s, stride, offset, gx) into out[0..40].
+    ;; req: i64[6] = {batch, spec, dh, h, ld, row0}.
+    (def l3tp_as_rope_params ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 48) (< (len out) 40)) (return -1))
+      (let* ((batch i64 (load-u64 req 0))
+             (spec i64 (load-u64 req 8))
+             (dh i64 (load-u64 req 16))
+             (h i64 (load-u64 req 24))
+             (ld i64 (load-u64 req 32))
+             (row0 i64 (load-u64 req 40))
+             (b i64 (if (!= spec 0) 1 batch))
+             (s i64 (if (!= spec 0) spec 1)))
+        (if (or (< b 1) (> b 65536) (< s 1) (> s 65536) (< h 1) (> h 65536) (< dh 2) (> dh 4096))
+          (return -1))
+        (let* ((stride i64 (if (!= ld 0) ld (* h dh)))
+               (offset i64 (if (!= spec 0) row0 0))
+               (gx i64 (shr (+ (shr (* (* (* b s) h) dh) 1) 255) 8)))
+          (put-u64! out 0 b)
+          (put-u64! out 8 s)
+          (put-u64! out 16 stride)
+          (put-u64! out 24 offset)
+          (put-u64! out 32 gx)
+          (return 0))))))

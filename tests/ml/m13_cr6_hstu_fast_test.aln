@@ -209,16 +209,14 @@
          (fresh (and (sh/exec-p bin) (sh/file-p stamp) (equal (read-file stamp) key))))
     (if fresh
       (print (cat "[INFO] " label " harness reused from " bdir))
-      (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-             (pdir (sh/realpath dir))
-             (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                              (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-             (_ov (check (cat "emit PTX overlays (" label "): " (at ov 2)) (fx= 0 (at ov 0))))
+      (let* ((pdir (sh/realpath dir))
+             (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+             (_ov (check (cat "emit PTX overlays (" label "): " (str (cdr ov))) (eq (car ov) 'ok)))
              (b (sh/exec-cmd (append (cons cc flags)
-                                     (rb/w2-leaf-flags "." pdir)
-                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                                           (sh/path-join pdir "hstu_fast_cache.c") "-o" bin "-pthread" "-ldl" "-lm"))
+                                     (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                                   (sh/path-join pdir "hstu_fast_cache.c"))
+                                             (append (cdr ov) (list "-o" bin "-pthread" "-ldl" "-lm"))))
                              "")))
         (check (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
         (check "write harness stamp" (sh/write-atomic stamp key 384))))
