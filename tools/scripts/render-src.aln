@@ -29,8 +29,8 @@
           "Options:"
           "  -j, --jobs <N>         Parallel render workers (default: 4, or $RENDER_JOBS)"
           "  --langs \"<list>\"       Space/comma-separated target list from:"
-          "                         py js ts rust go erlang cpp swift kotlin"
-          "                         (default: py js ts rust go erlang cpp swift kotlin, or $RENDER_LANGS)"
+          "                         alien-h py js ts rust go erlang cpp swift kotlin"
+          "                         (default: alien-h py js ts rust go erlang cpp swift kotlin, or $RENDER_LANGS)"
           "  --out-dir <dir>        Output root directory (default: docs/rendered, or $OUT_DIR)"
           "  --stamp-dir <dir>      Incremental stamp cache directory"
           "                         (default: .build_cache/render-stamps, or $STAMP_DIR)"
@@ -61,6 +61,7 @@
 ;; Normalizes a language token or alias to its canonical directory name, or nil if unsupported.
 (def rs-lang-canon (tok)
   (cond
+    ((or (equal tok "alien-h") (equal tok "alien_h") (equal tok "al")) "alien-h")
     ((or (equal tok "py") (equal tok "python")) "py")
     ((or (equal tok "js") (equal tok "javascript")) "js")
     ((or (equal tok "ts") (equal tok "typescript")) "ts")
@@ -74,11 +75,11 @@
 
 ;; Maps a canonical language name to the --lang flag accepted by alien-render.
 (def rs-lang-flag (lang)
-  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rust" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kotlin") lang nil))
+  (map-get-or (map "alien-h" "alien-h" "py" "py" "js" "js" "ts" "ts" "rust" "rust" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kotlin") lang nil))
 
 ;; Maps a canonical language name to its rendered output file extension without leading dot.
 (def rs-lang-ext (lang)
-  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rs" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kt") lang nil))
+  (map-get-or (map "alien-h" "al" "py" "py" "js" "js" "ts" "ts" "rust" "rs" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kt") lang nil))
 
 ;; Tests whether an ASCII byte code is a valid --langs delimiter (space, comma, or tab).
 (def rs-lang-sep-p (b)
@@ -116,7 +117,7 @@
            (canon (rs-lang-canon tok)))
       (cond
         ((null canon)
-         (cli/err (cat "unsupported language in --langs: '" tok "' (expected py, js, ts, rust, go, erlang, cpp, swift, kotlin)")))
+         (cli/err (cat "unsupported language in --langs: '" tok "' (expected alien-h, py, js, ts, rust, go, erlang, cpp, swift, kotlin)")))
         ((has seen canon)
          (rs-parse-langs-loop (cdr toks) seen acc))
         (t
@@ -198,7 +199,7 @@
 (def rs-parse-args (args env-map)
   (rs-parse-args-loop args
     (map "jobs" (rs-env-or env-map "RENDER_JOBS" "4")
-         "langs" (rs-env-or env-map "RENDER_LANGS" "py js ts rust go erlang cpp swift kotlin")
+         "langs" (rs-env-or env-map "RENDER_LANGS" "alien-h py js ts rust go erlang cpp swift kotlin")
          "out-dir" (rs-env-or env-map "OUT_DIR" "docs/rendered")
          "stamp-dir" (rs-env-or env-map "STAMP_DIR" ".build_cache/render-stamps")
          "render-bin" (rs-env-or env-map "RENDER_BIN" "build/alien-render")
@@ -1196,7 +1197,7 @@
 (def- rs-lang-weight (lang)
   (cond
     ((equal lang "go") 10)
-    ((or (equal lang "erlang") (equal lang "cpp") (equal lang "swift") (equal lang "kotlin")) 2)
+    ((or (equal lang "alien-h") (equal lang "erlang") (equal lang "cpp") (equal lang "swift") (equal lang "kotlin")) 2)
     (t 1)))
 
 ;; Appends one task descriptor #(weight fidx src lang lflag out-path cache-entry cache-read src-sha) per language for a validated source job.
