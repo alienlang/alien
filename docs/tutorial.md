@@ -2,13 +2,14 @@
 
 > **Related docs:** [Language Intro](language-intro.md) | [Language Guide (Full Reference)](language-guide.md) | [API Reference](api-reference.md) | [Rendered Example Views](rendered/README.md) | [App Builder Guide](app-builder.md)
 
-This hands-on tutorial builds one small, real program (an expense ledger analyzer) across seven runnable files under [`examples/tutorial/`](../examples/tutorial/). Each step adds one Alien idea, pairs the canonical `.aln` source with live rendered views in familiar languages (Python, TypeScript, Rust, and six more via `alien-render`), and links straight to the [Language Guide](language-guide.md) for complete rules instead of duplicating the reference manual.
+This hands-on tutorial builds one small, real program (an expense ledger analyzer) across seven runnable files under [`examples/tutorial/`](../examples/tutorial/). Canonical S-expression `.aln` stays primary throughout; each step pairs the `.aln` source with a writeable, lossless **Alien-H (`.al`)** braces-style view (`build/alien-surface`) plus read-only rendered views in familiar languages (Python, TypeScript, Rust, and six more via `alien-render`), and links straight to the [Language Guide](language-guide.md) instead of duplicating the reference manual.
 
 ## Prerequisites
 
 - **Build the toolchain once** from the repository root (`make`), or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/).
 - **Run every lesson automatically:** `make test-tutorial` (executes [`tests/tutorial_examples_test.aln`](../tests/tutorial_examples_test.aln), also wired into `make examples`).
-- **Read any `.aln` file in your favorite syntax:** run `build/alien-render --lang <py|js|ts|rust|go|erlang|cpp|swift|kotlin> <file.aln>` at any time.
+- **Optional writeable braces syntax (Alien-H, `.al`):** Prefer curly braces and infix operators over S-expressions? Build the Pure-Alien bidirectional transpiler once (`make build/alien-surface`), convert any lesson losslessly (`build/alien-surface from-aln examples/tutorial/01_hello_ledger.aln --verify --out /tmp/01.al`), convert back with `ALMAP1` source maps (`build/alien-surface to-aln /tmp/01.al --out /tmp/01.aln --sourcemap /tmp/01.al.map`), or compile/run `.al` directly on Linux via `build/alien --file /tmp/01.al --run xa-cli-main` (zero extra syscalls or heap allocations on `.aln` compile paths). See [Alien-H in the Language Guide](language-guide.md#optional-surface-syntax-alien-h-al-and-aln), the [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md), and the Wasm32 browser bridge [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln).
+- **Read-only rendered views in 9 familiar languages:** run `build/alien-render --lang <py|js|ts|rust|go|erlang|cpp|swift|kotlin> <file.aln>` at any time.
 - **Note on command output:** `build/alien --run <fn>` prints a `Built <path> (...) in <ms>` line before running and prints the function's return value on the last line (such as `0` in Lessons 2, 3, 5, and 7, or `37040` in Lesson 4); the `# =>` blocks below focus on the program output.
 
 ## Lesson 1: First Program, Native Binaries & Rendered Views
@@ -100,6 +101,37 @@ export function xaCliMain(): bigint {
   const total = totalThree(1250n, 480n, 2305n);
   print(("Ledger total: " + formatCents(total)));
   return 0n;
+}
+```
+
+</details>
+
+<details>
+<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+
+```rust
+//! examples/tutorial/01_hello_ledger.aln -- Lesson 1: First program, pure functions & --render
+//! Script: build/alien-run examples/tutorial/01_hello_ledger.aln
+//! Native: build/alien --strict-types --file examples/tutorial/01_hello_ledger.aln --run xa-cli-main
+//! Render: build/alien-render --lang py examples/tutorial/01_hello_ledger.aln
+
+/// Formats an integer amount in cents as a readable dollar string (e.g. 1250 -> "$12.50").
+pub fn `format-cents`(cents: i64) -> str {
+  let dollars = cents / 100;
+  let rem = cents % 100;
+  let pad = if rem < 10 { "0" } else { "" };
+  cat("$", str(dollars), ".", pad, str(rem))
+}
+
+/// Pure helper computing the total of three expense amounts in cents.
+pub fn `total-three`(a: i64, b: i64, c: i64) -> i64 { a + (b + c) }
+
+/// Script and native CLI entry point printing our first formatted ledger total.
+pub fn `xa-cli-main`() -> i64 !io {
+  let_par { total = `total-three`(1250, 480, 2305) } {
+    print(cat("Ledger total: ", `format-cents`(total)));
+    0
+  }
 }
 ```
 
@@ -268,6 +300,65 @@ pub fn main() -> i64 {
 
 </details>
 
+<details>
+<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+
+```rust
+//! examples/tutorial/02_data_and_match.aln -- Lesson 2: Structs, ADTs & exhaustive match
+//! Run: build/alien --strict-types --file examples/tutorial/02_data_and_match.aln --run main
+
+/// Closed algebraic data type for expense categories (omitting a variant in match fails to compile).
+enum category { food(), travel(), tools(), other(label: str) }
+
+/// Immutable expense record carrying a category, amount in cents, and short note.
+struct expense { cat: category, cents: i64, note: str }
+
+/// Maps a Category variant to a display label via exhaustive pattern matching.
+pub fn `category-name`(c: category) -> str {
+  match c {
+    food() => "food",
+    travel() => "travel",
+    tools() => "tools",
+    other(lbl) => cat("other:", lbl),
+  }
+}
+
+/// Computes reimbursable cents: Travel and Tools at 100%, Food capped at $25, Other at 0.
+pub fn `reimbursable-cents`(e: expense) -> i64 {
+  let_par { amt = `expense-cents`(e) } {
+    match `expense-cat`(e) {
+      travel() => amt,
+      tools() => amt,
+      food() if amt > 2500 => 2500,
+      food() => amt,
+      other(_) => 0,
+    }
+  }
+}
+
+/// Pure tail-recursive sum of reimbursable cents across a list of expenses.
+pub fn `sum-reimbursable`(items: list<expense>, acc: i64) -> i64 {
+  if null(items) { acc } else {
+    `sum-reimbursable`(cdr(items), acc + `reimbursable-cents`(car(items)))
+  }
+}
+
+/// Builds a sample expense list and prints each category and total reimbursable cents.
+pub fn main() -> i64 !io {
+  let e1 = `make-expense`(food(), 3200, "team lunch");
+  let e2 = `make-expense`(travel(), 14500, "train ticket");
+  let e3 = `make-expense`(tools(), 4900, "profiler license");
+  let e4 = `make-expense`(other("swag"), 1800, "stickers");
+  let items = list(e1, e2, e3, e4);
+  let reimb = `sum-reimbursable`(items, 0);
+  print(cat("Categories: ", `category-name`(`expense-cat`(e1)), ", ", `category-name`(`expense-cat`(e2)), ", ", `category-name`(`expense-cat`(e3)), ", ", `category-name`(`expense-cat`(e4))));
+  print(cat("Reimbursable cents: ", str(reimb)));
+  0
+}
+```
+
+</details>
+
 - **All 9 rendered views:** [Python](rendered/py/examples/tutorial/02_data_and_match.py) | [JS](rendered/js/examples/tutorial/02_data_and_match.js) | [TS](rendered/ts/examples/tutorial/02_data_and_match.ts) | [Rust](rendered/rust/examples/tutorial/02_data_and_match.rs) | [Go](rendered/go/examples/tutorial/02_data_and_match.go) | [Erlang](rendered/erlang/examples/tutorial/02_data_and_match.erl) | [C++](rendered/cpp/examples/tutorial/02_data_and_match.cpp) | [Swift](rendered/swift/examples/tutorial/02_data_and_match.swift) | [Kotlin](rendered/kotlin/examples/tutorial/02_data_and_match.kt)
 - **Mental model:** `(struct Expense ...)` automatically generates `make-expense`, `expense-cat`, `expense-cents`, and `expense-note` without mutating state. `(match ...)` is checked for exhaustiveness at compile time: delete the `((Other _) 0)` arm and the compiler refuses to build until every `Category` variant is handled.
 - **Go deeper:** [Data Types, Generics, `struct`, `data`, and `match`](language-guide.md#data-types-generics-struct-data-and-match)
@@ -388,6 +479,57 @@ def main() -> int:
 
 </details>
 
+<details>
+<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+
+```rust
+//! examples/tutorial/03_types_and_result.aln -- Lesson 3: --strict-types & pure Result error handling
+//! Run: build/alien --strict-types --lib-dir lib --file examples/tutorial/03_types_and_result.aln --run main
+
+import result as res;
+
+/// Parsed expense entry validated from raw input fields.
+struct entry { tag: str, cents: i64 }
+
+/// Validates a non-empty tag, returning Ok or a descriptive Err without throwing exceptions.
+pub fn `validate-tag`(tag: str) -> res::result<str, str> {
+  if `=`(len(tag), 0) { res::err("empty category tag") } else { res::ok(tag) }
+}
+
+/// Validates that an expense amount is strictly positive and within the $10,000 single-item cap.
+pub fn `validate-cents`(cents: i64) -> res::result<i64, str> {
+  cond {
+    cents <= 0 => res::err("amount must be positive"),
+    cents > 1000000 => res::err("amount exceeds single-item cap"),
+    t => res::ok(cents),
+  }
+}
+
+/// Chains both pure checks via result-and-then, short-circuiting on the first Err.
+pub fn `build-entry`(tag: str, cents: i64) -> res::result<entry, str> {
+  `res/result-and-then`(`validate-tag`(tag), |`clean-tag`: str| -> res::result<entry, str> {
+    `res/result-map`(`validate-cents`(cents), |`clean-cents`: i64| -> entry { `make-entry`(`clean-tag`, `clean-cents`) })
+  })
+}
+
+/// Formats a Result into a human-readable status line using explicit Ok/Err accessors.
+pub fn `describe-outcome`(r: res::result<entry, str>) -> str {
+  if `res/ok-p`(r) {
+    let_par { e = `res/ok-val`(r) } { cat("OK: ", `entry-tag`(e), " = ", str(`entry-cents`(e)), "c") }
+  } else { cat("ERR: ", `res/err-err`(r)) }
+}
+
+/// Exercises valid and invalid inputs under --strict-types with zero exceptions.
+pub fn main() -> i64 !io {
+  print(`describe-outcome`(`build-entry`("travel", 8900)));
+  print(`describe-outcome`(`build-entry`("", 500)));
+  print(`describe-outcome`(`build-entry`("food", -50)));
+  0
+}
+```
+
+</details>
+
 - **All 9 rendered views:** [Python](rendered/py/examples/tutorial/03_types_and_result.py) | [JS](rendered/js/examples/tutorial/03_types_and_result.js) | [TS](rendered/ts/examples/tutorial/03_types_and_result.ts) | [Rust](rendered/rust/examples/tutorial/03_types_and_result.rs) | [Go](rendered/go/examples/tutorial/03_types_and_result.go) | [Erlang](rendered/erlang/examples/tutorial/03_types_and_result.erl) | [C++](rendered/cpp/examples/tutorial/03_types_and_result.cpp) | [Swift](rendered/swift/examples/tutorial/03_types_and_result.swift) | [Kotlin](rendered/kotlin/examples/tutorial/03_types_and_result.kt)
 - **Mental model:** Alien uses a Rust/Erlang error split: expected domain failures (`empty category tag`, `amount must be positive`) are ordinary pure `Result` values checked by the typechecker, reserving runtime traps for bugs and isolated actor crashes. Flipping on `--strict-types` ensures every top-level function signature is explicit and rejects accidental `any`.
 - **Go deeper:** [Error Handling Model](language-guide.md#error-handling-model-rusterlang-3-layer-split) | [Standard Option & Result Libraries](api-reference.md#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
@@ -459,6 +601,36 @@ import core = ledger.core;
 export function main(): bigint {
   return core.netBudget(50000n, 12000n, 8n);
 }
+```
+
+</details>
+
+<details>
+<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+
+```rust
+//! examples/tutorial/04_effects_and_caps.aln -- Lesson 4: Explicit effects & zero ambient authority
+//! Pure run:    build/alien --strict-types --caps none --file examples/tutorial/04_effects_and_caps.aln --run main
+//! Contrast:    build/alien --strict-types --caps none --file examples/tutorial/01_hello_ledger.aln --run xa-cli-main
+//!              (rejected at compile time because Lesson 1's xa-cli-main declares !io)
+
+/// Pure core module: declares zero effects, so the whole file compiles under --caps none.
+module ledger.core {
+  export { `apply-tax`, `net-budget` };
+
+
+  /// Applies an integer percentage tax rate (e.g. 8 for 8%) purely without any I/O.
+  pub fn `apply-tax`(cents: i64, `rate-pct`: i64) -> i64 { cents + cents * `rate-pct` / 100 }
+
+
+  /// Computes remaining budget after taxed spend.
+  pub fn `net-budget`(`budget-cents`: i64, `spend-cents`: i64, `rate-pct`: i64) -> i64 { `budget-cents` - `apply-tax`(`spend-cents`, `rate-pct`) }
+}
+
+import ledger.core as core;
+
+/// Pure entry point: compiles and runs under --caps none (zero filesystem, network, or stdout authority).
+pub fn main() -> i64 { `core/net-budget`(50000, 12000, 8) }
 ```
 
 </details>
@@ -584,6 +756,52 @@ pub fn main() -> i64 {
 
 </details>
 
+<details>
+<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+
+```rust
+//! examples/tutorial/05_parallel_and_unique.aln -- Lesson 5: Pure parallelism (par-let) & affine !T
+//! Run: build/alien --strict-types --file examples/tutorial/05_parallel_and_unique.aln --run main
+
+/// Sums elements in [i, n) of a borrowed &i64-vec without copying.
+fn `sum-range`(v: &`i64-vec`, i: i64, n: i64, acc: i64) -> i64 {
+  if i >= n { acc } else { `sum-range`(v, i + 1, n, acc + `i64-vec-ref`(v, i)) }
+}
+
+/// Pure helper summing a borrowed batch of expense amounts via pure par-let (scheduled across available cores when beneficial).
+pub fn `par-sum-batch`(v: &`i64-vec`) -> i64 {
+  let n = `i64-vec-len`(v);
+  let mid = n / 2;
+  par_let { lo = `sum-range`(v, 0, mid, 0), hi = `sum-range`(v, mid, n, 0) } { lo + hi }
+}
+
+/// Fills a uniquely owned !i64-vec in place (zero extra copies; each i64-vec-set returns the unique handle).
+pub fn `fill-buckets`(buf: !`i64-vec`, i: i64, n: i64) -> !`i64-vec` {
+  if i >= n { buf } else { `fill-buckets`(`i64-vec-set`(buf, i, (i + 1) * 100), i + 1, n) }
+}
+
+/// Builds two unique !i64-vec buffers in place, sums both concurrently with pure par-let,
+/// then updates slot 0 of buffer a in place (FBIP) and re-sums with zero copies.
+pub fn `analyze-parallel`() -> (i64, i64, i64) {
+  let a: !`i64-vec` = `fill-buckets`(`i64-vec-make`(4, 0), 0, 4);
+  let b: !`i64-vec` = `fill-buckets`(`i64-vec-make`(6, 0), 0, 6);
+  let totals = par_let { ta = `par-sum-batch`(a), tb = `par-sum-batch`(b) } { [ta, tb] };
+  let a2: !`i64-vec` = `i64-vec-set`(a, 0, 500);
+  let `after-a` = `par-sum-batch`(a2);
+  [`vec-ref`(totals, 0), `vec-ref`(totals, 1), `after-a`]
+}
+
+/// Prints deterministic parallel totals and post-FBIP sum.
+pub fn main() -> i64 !io {
+  let_par { res = `analyze-parallel`() } {
+    print(cat("Batch A=", str(`vec-ref`(res, 0)), " Batch B=", str(`vec-ref`(res, 1)), " After in-place update=", str(`vec-ref`(res, 2))));
+    0
+  }
+}
+```
+
+</details>
+
 - **All 9 rendered views:** [Python](rendered/py/examples/tutorial/05_parallel_and_unique.py) | [JS](rendered/js/examples/tutorial/05_parallel_and_unique.js) | [TS](rendered/ts/examples/tutorial/05_parallel_and_unique.ts) | [Rust](rendered/rust/examples/tutorial/05_parallel_and_unique.rs) | [Go](rendered/go/examples/tutorial/05_parallel_and_unique.go) | [Erlang](rendered/erlang/examples/tutorial/05_parallel_and_unique.erl) | [C++](rendered/cpp/examples/tutorial/05_parallel_and_unique.cpp) | [Swift](rendered/swift/examples/tutorial/05_parallel_and_unique.swift) | [Kotlin](rendered/kotlin/examples/tutorial/05_parallel_and_unique.kt)
 - **Mental model:** `!i64-vec` means "this binding is the sole owner of the buffer", so `i64-vec-set` mutates memory in place with zero copies while preserving functional semantics (using an old handle after consuming it is a compile-time error). Inside `par-let`, read-only borrows (`&i64-vec`) let the runtime evaluate disjoint halves safely in parallel across available cores (or inline when small) with identical deterministic results.
 - **Go deeper:** [Affine Uniqueness (`!T`) & Scoped Arenas](language-guide.md#affine-uniqueness-t--scoped-arenas-with-arena) | [Concurrency Guide](concurrency-guide.md)
@@ -676,6 +894,48 @@ def sum_tiers(n: int) -> int:
 # Pure verified entry point combining all three proven invariants.
 def demo() -> tuple[int, int, int]:
     return [clamp_spend(4200, 2500), safe_remaining(10000, 14000), sum_tiers(10)]
+```
+
+</details>
+
+<details>
+<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+
+```rust
+//! examples/tutorial/06_prove_it.aln -- Lesson 6: Zero-install formal verification (--verify-native)
+//! Run:    build/alien --strict-types --caps none --file examples/tutorial/06_prove_it.aln --run demo
+//! Verify: build/alien --verify-native --caps none --file examples/tutorial/06_prove_it.aln
+
+/// Clamps an expense spend into [0, cap] with a machine-checked postcondition.
+pub fn `clamp-spend`(spend: i64, cap: i64) -> i64 {
+  requires(cap >= 0);
+  ensures(result >= 0 && result <= cap);
+  cond {
+    spend < 0 => 0,
+    spend > cap => cap,
+    t => spend,
+  }
+}
+
+/// Computes remaining non-negative budget after a clamped spend (proven never to underflow below 0).
+pub fn `safe-remaining`(budget: i64, spend: i64) -> i64 {
+  requires(budget >= 0);
+  ensures(result >= 0 && result <= budget);
+  budget - `clamp-spend`(spend, budget)
+}
+
+/// Verified terminating recursive sum of 1..n (proven non-negative and overflow-free in 61-bit i64).
+pub fn `sum-tiers`(n: i64) -> i64 {
+  requires(n >= 0 && n <= 1000);
+  ensures(result >= 0 && result <= n * 1000);
+  decreases(n);
+  if n <= 0 { 0 } else { n + `sum-tiers`(n - 1) }
+}
+
+/// Pure verified entry point combining all three proven invariants.
+pub fn demo() -> (i64, i64, i64) {
+  [`clamp-spend`(4200, 2500), `safe-remaining`(10000, 14000), `sum-tiers`(10)]
+}
 ```
 
 </details>
@@ -927,6 +1187,54 @@ def main() -> int:
 
 </details>
 
+<details>
+<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+
+Note: `recv-match` has no dedicated v1 `.al` sugar yet, so Alien-H preserves it verbatim via `sexp("...")` to guarantee a bit-exact `.aln <-> .al` round-trip.
+
+```rust
+//! examples/tutorial/07_actors.aln -- Lesson 7: Stateful concurrency with typed actors & selective receive
+//! Stock actors: build/alien --strict-types --file examples/tutorial/07_actors.aln --run main
+//! Green actors: build/alien --acr --strict-types --file examples/tutorial/07_actors.aln --run main
+
+/// Reply messages sent back from the ledger actor to a caller.
+enum replymsg { totalreply(cents: i64), stopped() }
+
+/// Typed actor handle that only accepts ReplyMsg values.
+type replypid = pid<replymsg>;
+
+/// Command protocol accepted by the stateful ledger actor.
+enum ledgermsg { addexpense(cents: i64), gettotal(`reply-to`: replypid), stop(`reply-to`: replypid) }
+
+/// Typed actor handle that only accepts LedgerMsg commands.
+type ledgerpid = pid<ledgermsg>;
+
+/// Stateful actor loop holding the running total purely as a tail-recursive argument (zero locks).
+sexp("(def- ledger-loop ((total i64)) -> i64 !actors\n  (recv-match\n    ((AddExpense cents) (ledger-loop (+ total cents)))\n    ((GetTotal caller)\n     (progn\n       (send caller (TotalReply total))\n       (ledger-loop total)))\n    ((Stop caller)\n     (progn\n       (send caller (Stopped))\n       total))))")
+
+/// Selectively receives a TotalReply from the ledger actor.
+sexp("(def- await-total () -> i64 !actors\n  (recv-match\n    ((TotalReply cents) cents)))")
+
+/// Selectively receives the synchronous Stopped confirmation before main exits.
+sexp("(def- await-stop () -> sym !actors\n  (recv-match\n    ((Stopped) 'stopped)))")
+
+/// Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
+pub fn main() -> i64 (!io !actors) {
+  let ledger: ledgerpid = spawn(`ledger-loop`, list(0));
+  let _1 = send(ledger, addexpense(1250));
+  let _2 = send(ledger, addexpense(480));
+  let _3 = send(ledger, addexpense(2305));
+  let _4 = send(ledger, gettotal(self()));
+  let total = `await-total`();
+  let _5 = send(ledger, stop(self()));
+  let _6 = `await-stop`();
+  print(cat("Actor ledger total: ", str(total)));
+  0
+}
+```
+
+</details>
+
 - **All 9 rendered views:** [Python](rendered/py/examples/tutorial/07_actors.py) | [JS](rendered/js/examples/tutorial/07_actors.js) | [TS](rendered/ts/examples/tutorial/07_actors.ts) | [Rust](rendered/rust/examples/tutorial/07_actors.rs) | [Go](rendered/go/examples/tutorial/07_actors.go) | [Erlang](rendered/erlang/examples/tutorial/07_actors.erl) | [C++](rendered/cpp/examples/tutorial/07_actors.cpp) | [Swift](rendered/swift/examples/tutorial/07_actors.swift) | [Kotlin](rendered/kotlin/examples/tutorial/07_actors.kt)
 - **Mental model:** An actor owns its state privately as a tail-recursive function argument (`(ledger-loop (+ total cents))`), so there are no mutexes or data races. Typed handles (`(pid LedgerMsg)`) let the compiler reject wrong message types at `send`, `recv-match` selectively pulls matching messages (and supports optional `((:after ms) fallback)` timeouts when needed), and functions touching actors must declare `!actors` explicitly.
 - **Go deeper:** [Actor Basics & Selective Receive](concurrency-guide.md#4-actor-basics--selective-receive) | [Links, Trapping Exits & Supervision Trees](concurrency-guide.md#5-links-trapping-exits--supervision-trees) | [ACR Runtime Reference](acr.md)
@@ -935,5 +1243,6 @@ def main() -> int:
 
 - **Build real multi-platform apps (Web, iOS/Android, Desktop, DB, ML):** [App Builder Guide](app-builder.md)
 - **Look up full language rules, macros, and semantics:** [Language Guide](language-guide.md)
+- **Write Alien in braces syntax (Alien-H `.al` <-> `.aln`):** [Alien-H Guide](language-guide.md#optional-surface-syntax-alien-h-al-and-aln) | [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md) | [`lib/surface/`](../lib/surface/)
 - **Browse every builtin, collection, and `lib/` package:** [API & Builtins Reference](api-reference.md) | [`lib/README.md`](../lib/README.md)
 - **Explore tooling (LSP, formatter, cross-compilation, `--render`):** [CLI & Tooling Reference](cli-and-tooling.md) | [Rendered Example Views](rendered/README.md)
