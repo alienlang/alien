@@ -2778,3 +2778,161 @@
                (xa-be-a64-t2-fmt-rodata ir-list xcmdata)
                "")))
     (cat " (ev 1 " (cat csp (if (equal t2 "") ")" (cat " " (cat t2 (cat ro ")"))))))))
+
+;; True when AArch64 MIR list `xs` has at least `k` elements (zero-alloc pre-check).
+(def xa-be-a64-dtl-len-ge-p (xs (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null xs) nil) (t (xa-be-a64-dtl-len-ge-p (cdr xs) (fx- k 1)))))
+;; True when AArch64 `(bl tgt)` is safe inside a merged `-O1`/`-Os` tail (non-GC-safepoint/noreturn allowlist matching x86-64).
+(def xa-be-a64-mt-safe-call-p (ins) -> bool
+  (and (eq (car ins) 'bl) (stringp (nth 1 ins))
+       (let ((tgt (nth 1 ins)))
+         (or (equal tgt "rt_b_car") (equal tgt "rt_b_cdr")
+             (equal tgt "rt_b_equal") (equal tgt "rt_b_str_eq")
+             (xa-be-x64-gcd-noreturn-lbl-p tgt)))))
+;; True when AArch64 `ir` has a mid-body `(stp-pre 29 30 31 -2)` prologue (using exact prologue-prefix tracking, never
+;; `idx > 12`) or an MV-return publish targeting `[x28 + 216/224]` via `str-x`, `stur-x`, or `stp-off`.
+(def- xa-be-a64-mt-mid-pro-scan (xs (idx i64) past-pro has-pro) -> bool
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)) (is-stp (equal ins '(stp-pre 29 30 31 -2)))
+           (is-mv (or (and (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 2 ins) 28)
+                           (or (equal (nth 3 ins) 216) (equal (nth 3 ins) 224)))
+                      (and (eq op 'stp-off) (equal (nth 3 ins) 28) (numberp (nth 4 ins))
+                           (fx>= (nth 4 ins) 26) (fx<= (nth 4 ins) 28))))
+           (is-sg (and (or (eq op 'bcond) (eq op 'bcond-far)) (equal (nth 2 ins) "rt_sb_stack_err"))))
+      (cond
+        ((or is-mv (and is-stp (or past-pro has-pro))) t)
+        (t
+         (let ((past1 (or past-pro is-stp (and (eq op 'lbl) (fx> idx 0))
+                          (eq op 'b) (eq op 'b-far) (eq op 'bl) (eq op 'ret)
+                          (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far)
+                          (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far)
+                          (and (or (eq op 'bcond) (eq op 'bcond-far)) (not is-sg)))))
+           (xa-be-a64-mt-mid-pro-scan (cdr xs) (fx+ idx 1) past1 (or has-pro is-stp))))))))
+;; True when AArch64 store `ins` targets `x28` TCB (covers GPR, FP/SIMD, release, indexed, and paired stores).
+(def xa-be-a64-mt-store-x28-p (ins) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((case op ((str-x stur-x str-w stur-w str-b stur-b str-h stur-h str-d stur-d str-s stur-s str-q stur-q
+                  stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb str-rd str-rs str-rq) t) (else nil))
+       (equal (nth 2 ins) 28))
+      ((case op ((stp-off stp-d-off stp-q-off) t) (else nil)) (equal (nth 3 ins) 28))
+      (t nil))))
+;; Wrapper checking for shrink-wrapped mid-body prologue or MV-return publish in AArch64 MIR `xs`.
+(def xa-be-a64-mt-has-mid-pro-p (xs (idx i64)) -> bool (xa-be-a64-mt-mid-pro-scan xs idx nil nil))
+;; True when placing an AArch64 merge label at index `k` would split an address-materialization pair or precede a flag reader.
+(def xa-be-a64-mt-split-bad-p ((iv vec) (k i64)) -> bool
+  (or (xa-be-a64-peep-flag-reader-p (car (vec-ref iv k)))
+      (and (fx> k 0)
+           (case (car (vec-ref iv (fx- k 1)))
+             ((adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl movz movn movk) t)
+             (else nil)))))
+;; True when AArch64 MIR `ins` is a pure non-stack-writing op safe to hoist `(mov-rr rB rA)` across (`rb < 0` skips reg check).
+(def- xa-be-a64-fsr-safe-op-p (ins (rb i64)) -> bool
+  (let ((op (car ins)))
+    (case op
+      ((mov-rr movz movn movk add-i sub-i add-i12 sub-i12 add-r sub-r and-r bic-r orr-r eor-r orn-r
+        and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 lslv lsrv asrv rorv ror-i64 ror-i32
+        ubfm sbfm mul madd msub neg-r mvn-r clz rbit rev rev32
+        ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
+        ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
+       (and (numberp (nth 1 ins)) (not (fx= (nth 1 ins) 29)) (not (fx= (nth 1 ins) 31))
+            (not (fx= (nth 1 ins) rb))
+            (not (and (pairp (cddr ins)) (numberp (nth 2 ins)) (not (eq op 'movz)) (not (eq op 'movn)) (not (eq op 'movk)) (fx= (nth 2 ins) rb)))
+            (not (and (pairp (cddr ins)) (pairp (cdr (cddr ins))) (numberp (nth 3 ins))
+                      (case op
+                        ((add-r sub-r and-r bic-r orr-r eor-r orn-r lslv lsrv asrv rorv mul madd msub
+                          ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx) t)
+                        (else nil))
+                      (fx= (nth 3 ins) rb)))
+            (not (and (or (eq op 'madd) (eq op 'msub)) (numberp (nth 4 ins)) (fx= (nth 4 ins) rb)))))
+      (else nil))))
+;; Verify every intervening AArch64 instruction in `mid` never reads or writes `rb`.
+(def- xa-be-a64-fsr-mid-ok-p (mid (rb i64)) -> bool
+  (cond ((null mid) t) ((xa-be-a64-fsr-safe-op-p (car mid) rb) (xa-be-a64-fsr-mid-ok-p (cdr mid) rb)) (t nil)))
+;; Scan up to `rem` AArch64 instructions after `(lop rA base off)` for matching `(lop rB base off)`.
+(def- xa-be-a64-fsr-find (xs lop (ra i64) (base i64) off (rem i64) mid-rev)
+  (if (or (null xs) (fx<= rem 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (eq op lop) (numberp (nth 1 ins)) (fx= (nth 2 ins) base) (equal (nth 3 ins) off)
+              (not (fx= (nth 1 ins) ra)) (not (fx= (nth 1 ins) base))
+              (not (fx= (nth 1 ins) 29)) (not (fx= (nth 1 ins) 31))
+              (xa-be-a64-fsr-mid-ok-p mid-rev (nth 1 ins)))
+         (list (nth 1 ins) mid-rev (cdr xs)))
+        ((xa-be-a64-fsr-safe-op-p ins -1)
+         (xa-be-a64-fsr-find (cdr xs) lop ra base off (fx- rem 1) (cons ins mid-rev)))
+        (t nil)))))
+;; Zero-alloc precheck: true when AArch64 `ir` contains `>= 2` stack `(ldr-x|ldur-x _ 29|31 _)` loads in one basic block.
+(def- xa-be-a64-fsr-has-cand-p (xs (cnt i64)) -> bool
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond ((and (or (eq op 'ldr-x) (eq op 'ldur-x)) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31)))
+             (if (fx>= cnt 1) t (xa-be-a64-fsr-has-cand-p (cdr xs) (fx+ cnt 1))))
+            ((case op ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far bl blr br ret brk) t) (else nil))
+             (xa-be-a64-fsr-has-cand-p (cdr xs) 0))
+            (t (xa-be-a64-fsr-has-cand-p (cdr xs) cnt))))))
+;; Forward straight-line duplicate AArch64 stack reloads `(ldr-x|ldur-x rA base off) ... (ldr-x|ldur-x rB base off)`.
+(def- xa-be-a64-fsr-loop (xs acc chg)
+  (if (null xs) (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and (or (eq op 'ldr-x) (eq op 'ldur-x)) (numberp (nth 1 ins))
+               (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31))
+               (not (fx= (nth 1 ins) 29)) (not (fx= (nth 1 ins) 31)))
+        (let ((hit (xa-be-a64-fsr-find (cdr xs) op (nth 1 ins) (nth 2 ins) (nth 3 ins) 6 nil)))
+          (if (not (null hit))
+            (xa-be-a64-fsr-loop (xa-rev-prepend (nth 1 hit) (nth 2 hit)) (cons (list 'mov-rr (nth 0 hit) (nth 1 ins)) (cons ins acc)) t)
+            (xa-be-a64-fsr-loop (cdr xs) (cons ins acc) chg)))
+        (xa-be-a64-fsr-loop (cdr xs) (cons ins acc) chg)))))
+;; Public O(N) AArch64 MIR pass (mirror of `xa-be-x64-fwd-stack-reload`): forward duplicate straight-line stack reloads.
+(def xa-be-a64-fwd-stack-reload (ir)
+  (if (not (xa-be-a64-fsr-has-cand-p ir 0)) ir
+    (let ((r (xa-be-a64-fsr-loop ir nil nil))) (if (null r) ir r))))
+
+;; True when AArch64 MIR instruction `ins` is guaranteed never to write scratch `x16` and is not a prologue boundary
+;; (`stp-pre`, `ldp-post`, `(mov-rr 29 31)` reset `x16` so GC count-header prologue `movz x16` is never dropped).
+(def- xa-be-a64-keeps-x16-p (ins) -> bool
+  (let ((op (car ins)))
+    (case op
+      ((str-x stur-x str-w stur-w str-b stur-b str-h stur-h stp-off cmp-i cmp-r cmp-i12 cmn-i tst-bm tst-r
+        bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far) t)
+      (mov-rr (and (not (equal (nth 1 ins) 16)) (not (and (equal (nth 1 ins) 29) (equal (nth 2 ins) 31)))))
+      ((movz movn movk add-i sub-i add-i12 sub-i12 add-r sub-r adds-r adds-i subs-r subs-i adc adcs
+        ldr-x ldur-x ldr-w ldur-w ldr-b ldur-b ldr-h ldur-h and-r bic-r orr-r eor-r orn-r
+        and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 lslv lsrv asrv rorv mul madd msub umulh smulh ubfm sbfm csel cset)
+       (not (equal (nth 1 ins) 16)))
+      (ldp-off (and (not (equal (nth 1 ins) 16)) (not (equal (nth 2 ins) 16))))
+      (else nil))))
+
+;; Single O(N) pass: drop redundant `(movz 16 imm 0)` / `(movn 16 imm 0)` when `x16` already holds that exact value
+;; (AArch64 mirror of x86-64 `r11` constant-store hoisting).
+(def- xa-be-a64-reuse-imm16-loop (xs cur acc chg)
+  (if (null xs)
+    (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs))
+           (next-movk16 (and (pairp rest) (eq (car (car rest)) 'movk) (equal (nth 1 (car rest)) 16))))
+      (cond
+        ((and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16) (equal (nth 3 ins) 0))
+         (if next-movk16
+           (xa-be-a64-reuse-imm16-loop rest nil (cons ins acc) chg)
+           (let ((tag (cons op (nth 2 ins))))
+             (if (and (not (null cur)) (equal cur tag))
+               (xa-be-a64-reuse-imm16-loop rest cur acc t)
+               (xa-be-a64-reuse-imm16-loop rest tag (cons ins acc) chg)))))
+        (t
+         (xa-be-a64-reuse-imm16-loop rest (if (and (not (null cur)) (xa-be-a64-keeps-x16-p ins)) cur nil)
+           (cons ins acc) chg))))))
+
+;; Zero-alloc precheck: true when AArch64 `ir` has `>= 2` `(movz|movn 16 _ 0)` loads.
+(def- xa-be-a64-has2-imm16-p (xs (cnt i64)) -> bool
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16) (equal (nth 3 ins) 0))
+        (if (fx>= cnt 1) t (xa-be-a64-has2-imm16-p (cdr xs) (fx+ cnt 1)))
+        (xa-be-a64-has2-imm16-p (cdr xs) cnt)))))
+;; Public AArch64 MIR pass: eliminate redundant `(movz|movn 16 imm 0)` across straight-line `x16`-preserving runs.
+(def xa-be-a64-reuse-imm16 (ir)
+  (if (not (xa-be-a64-has2-imm16-p ir 0)) ir
+    (let ((r (xa-be-a64-reuse-imm16-loop ir nil nil nil)))
+      (if (null r) ir r))))
