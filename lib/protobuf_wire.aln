@@ -5,24 +5,18 @@
           clip perr kind-wire kind-width packable? scalar-kind kind-name sat+ len-c be32 unlen tag-size put-tag
           quoted hex-pad esc-len cesc-loop put-len-str map-list stamp-nums push-all pvec-to-list pvec-rev kind64?
           small-nth small-set tx-fail-code tx-room tx-line tx-open tx-close tx-empty-block tx-empty-repeat
-          tx-quoted-slice tx-quoted)
+          tx-quoted-slice tx-quoted proto-validate-wire proto-validate-wire-strict)
   (import result :as res)
   (import json_scan :as scan)
+  (import proto_checked :as pc)
 
   ;; Varint length of a 32-bit unsigned value (1..5).
   (def- vsize32 ((v i64)) -> i64
     (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
 
-  ;; Varint length of a (hi, lo) 64-bit value (1..10).
+  ;; Varint length of a (hi, lo) 64-bit value (1..10), backed by Lean-verified proto_checked/proto-varint-size.
   (def- vsize64 ((hi i64) (lo i64)) -> i64
-    (cond
-      ((fx= hi 0) (vsize32 lo))
-      ((fx< hi 8) 5)
-      ((fx< hi 1024) 6)
-      ((fx< hi 131072) 7)
-      ((fx< hi 16777216) 8)
-      ((fx< hi 2147483648) 9)
-      (t 10)))
+    (pc/proto-varint-size hi lo))
 
   ;; Appends the common 1- and 2-byte forms without a loop, then continues by whole limbs.
   (def- put-varint ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
@@ -432,4 +426,37 @@
 
   ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking escaped size against cap first.
   (def- tx-quoted ((cap i64) (sb !strbuf) (ind str) (label str) (x str)) -> !strbuf
-    (tx-quoted-slice cap sb ind label x 0 (len x))))
+    (tx-quoted-slice cap sb ind label x 0 (len x)))
+
+  ;; Copy s[off..off+n) into a fresh u8-vec without slicing an intermediate string.
+  (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n) dst (copy-slice-u8 s off (fx+ i 1) n (u8-vec-set dst i (byte s (fx+ off i))))))
+
+  ;; Validate a Protobuf v2/v3 wire slice s[off..off+n) via Lean-verified proto_checked/proto-validate-checked.
+  ;; Enforces <=10-byte varints, 10th-byte overflow, field range 1..2^29-1, wire types 0/1/2/5 (+ optional
+  ;; balanced groups 3/4), reserved field range 19000..19999, optional canonical minimal varints, and budgets.
+  ;; Returns (Ok (off + n)) in caller cursor coordinates on success.
+  (def proto-validate-wire ((s str) (off i64) (n i64) (max-fields i64) (max-bytes i64) (max-depth i64)
+                            (strict-canon bool) (strict-reserved bool) (allow-groups bool)) -> (res/Result i64 str)
+    (let ((slen (len s)))
+      (cond
+        ((or (fx< off 0) (fx< n 0) (fx> off slen) (fx> n (fx- slen off)) (fx< max-fields 0) (fx< max-bytes 0))
+         (res/Err "proto_checked: invalid bounds or parameters"))
+        ((fx> n max-bytes)
+         (res/Err "proto_checked: max-fields or max-bytes budget exceeded"))
+        ((and allow-groups (or (fx< max-depth 1) (fx> max-depth 128)))
+         (res/Err "proto_checked: invalid bounds or parameters"))
+        ((and (fx> n 0) (fx= max-fields 0))
+         (res/Err "proto_checked: max-fields or max-bytes budget exceeded"))
+        (t
+         (let ((ub (if (and (fx= off 0) (fx= n slen))
+                     (u8-vec-copy-str (u8-vec-make n 0) 0 s)
+                     (copy-slice-u8 s off 0 n (u8-vec-make n 0)))))
+           (match (pc/proto-validate-checked ub 0 n max-fields max-bytes max-depth
+                                             strict-canon strict-reserved allow-groups)
+             ((res/Ok end) (res/Ok (fx+ off end)))
+             ((res/Err e) (res/Err e))))))))
+
+  ;; Strict proto3 wire validator (canonical minimal varints, reserved 19000..19999 rejected, groups forbidden).
+  (def proto-validate-wire-strict ((s str) (max-fields i64) (max-bytes i64)) -> (res/Result i64 str)
+    (proto-validate-wire s 0 (len s) max-fields max-bytes 16 t t nil)))
