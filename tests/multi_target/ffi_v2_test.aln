@@ -165,9 +165,18 @@
          (d3 (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-sort3 \"qsort_like\" ((p c-ptr) (k u64) (f (c-fn ((x c-ptr) (y c-ptr)) -> i64))) -> void)"))))
          (s3 (fv2-ok s2 "c-fn signatures with different return types differ"
                (null (xa-ffi-sigs-equal-p (xa-ffi-ext-params d) "void" (xa-ffi-ext-params d3) "void")) "equal"))
-         (s4 (fv2-expect-err s3 "reject 17 extern-c params"
-               (lambda () (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c c17 \"c17\" " (fv2-ps-src (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") 0 "") " -> i64)")))))
-               "too many parameters (17, max 16)"))
+         (t17 (cons "i64" (fv2-mixed16)))
+         (t64 (append (fv2-mixed16) (append (fv2-mixed16) (append (fv2-mixed16) (fv2-mixed16)))))
+         (t65 (cons "i64" t64))
+         (d17 (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c c17 \"c17\" " (fv2-ps-src t17 0 "") " -> i64)")))))
+         (d64 (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c c64 \"c64\" " (fv2-ps-src t64 0 "") " -> i64)")))))
+         (s3b (fv2-ok s3 "accept 17 and 64 extern-c params"
+                (and (equal (xa-ffi-list-len (xa-ffi-ext-params d17)) 17)
+                     (equal (xa-ffi-list-len (xa-ffi-ext-params d64)) 64))
+                (list d17 d64)))
+         (s4 (fv2-expect-err s3b "reject 65 extern-c params"
+               (lambda () (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c c65 \"c65\" " (fv2-ps-src t65 0 "") " -> i64)")))))
+               "too many parameters (65, max 64)"))
          (s5 (fv2-expect-err s4 "reject 17 export-c params"
                (lambda () (xa-ffi-parse-export (car (parse-lisp (cat "(export-c \"e17\" f " (fv2-ps-src (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "f64" "f64" "f64" "f64" "f64" "f64" "f64" "f64" "f64") 0 "") " -> i64)")))))
                "too many parameters (17, max 16)"))
@@ -283,9 +292,12 @@
          (s20 (fv2-expect-err s19 "reject user-written internal __xa_ffi_cb"
                 (lambda () (xa-prep-forms-opts (parse-lisp "(def run () !ffi (__xa_ffi_cb \"x\" \"\" \"->i64\")) (print (run))") nil nil))
                 "Forbidden internal compiler op"))
-         (s21 (fv2-expect-err s20 "reject 17 extern-c params in a module"
-                (lambda () (fv2-analyze (cat "(extern-c c17 \"c17\" " (fv2-ps-src (cons "i64" (fv2-mixed16)) 0 "") " -> i64)") nil "x86-64-linux" t))
-                "max 16")))
+         (t64 (append (fv2-mixed16) (append (fv2-mixed16) (append (fv2-mixed16) (fv2-mixed16)))))
+         (s20b (fv2-expect-ok s20 "accept 64 mixed extern-c params in a module"
+                 (lambda () (fv2-analyze (cat "(extern-c c64 \"c64\" " (fv2-ps-src t64 0 "") " -> i64)") nil "x86-64-linux" t))))
+         (s21 (fv2-expect-err s20b "reject 65 extern-c params in a module"
+                (lambda () (fv2-analyze (cat "(extern-c c65 \"c65\" " (fv2-ps-src (cons "i64" t64) 0 "") " -> i64)") nil "x86-64-linux" t))
+                "max 64")))
     s21))
 
 ;; Check that only statically proven callback values can cross a typed C function-pointer boundary.

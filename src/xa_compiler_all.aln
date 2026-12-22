@@ -19208,8 +19208,8 @@
     ((equal op "call.u")       '("both" "op" 1 -1 127 17))
     ((equal op "call.clo")     '("both" "op" 1 -1 127 17))
     ((equal op "call.rt")      '("both" "op" 1 -1 127 17))
-    ((equal op "call.ext")     '("l"    "op" 2 -1 127 1041))
-    ((equal op "call.ext.raw") '("l"    "op" 2 -1 35  1040))
+    ((equal op "call.ext")     '("l"    "op" 2 66 127 1041))
+    ((equal op "call.ext.raw") '("l"    "op" 2 66 35  1040))
     (t nil)))
 ;; Operation metadata table for all AIR block terminators (jump, br, switch, ret, tailcalls, trap, etc.).
 (def xa-air-op-info-term (op)
@@ -20348,7 +20348,7 @@
        (case (char-code-at nm 4)
          (102
           (or (xa-set-has nm
-                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memmove rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_find_byte rt_ffi_write_i32_vec ")
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memmove rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_val_to_i64 rt_ffi_val_to_u64 rt_ffi_val_to_i32 rt_ffi_val_to_u32 rt_ffi_val_to_f64 rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_val_to_cstr_buf rt_ffi_cleanup_pop_one ")
               (xa-word-rt-zc-ffi-p nm)))
          (115
           (xa-set-has nm
@@ -58227,7 +58227,7 @@
         ((xa-ffi-raw-c-fn-form-p raw-ret)
          (error (cat "FFI error in " (cat ctx ": nested c-fn return types are not supported in v2.0"))))
         (t
-         (let* ((ps (xa-ffi-parse-params-loop-opts raw-ps nil nil (cat ctx " c-fn") nil t))
+         (let* ((ps (xa-ffi-parse-params-loop-opts raw-ps (map) nil (cat ctx " c-fn") nil t))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
              ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
@@ -58235,7 +58235,7 @@
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid c-fn return type " (str raw-ret))))))
              (t (list 'c-fn ps rty)))))))))
-;; Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)`, optionally allowing `c-fn`.
+;; Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)` in O(arity), optionally allowing `c-fn`.
 (def- xa-ffi-parse-params-loop-opts (ps seen acc ctx allow-cfn in-cfn)
   (if (null ps)
     (reverse acc)
@@ -58244,7 +58244,7 @@
         (error (cat "FFI error in " (cat ctx ": parameter must be (name type)")))
         (let* ((pnm (str (car p))) (raw-ty (nth 1 p)))
           (cond
-            ((xa-air-dual-str-mem-p pnm seen)
+            ((has seen pnm)
              (error (cat "FFI error in " (cat ctx (cat ": duplicate parameter name " pnm)))))
             ((xa-ffi-raw-c-fn-form-p raw-ty)
              (cond
@@ -58254,7 +58254,7 @@
                 (error (cat "FFI error in " (cat ctx ": c-fn callback types are only allowed in extern-c parameters in v2.0"))))
                (t
                 (let ((cfn (xa-ffi-parse-c-fn-type raw-ty ctx)))
-                  (xa-ffi-parse-params-loop-opts (cdr ps) (cons pnm seen) (cons (cons pnm cfn) acc) ctx allow-cfn in-cfn)))))
+                  (xa-ffi-parse-params-loop-opts (cdr ps) (put seen pnm t) (cons (cons pnm cfn) acc) ctx allow-cfn in-cfn)))))
             (t
              (let ((ty (xa-ffi-type-tok raw-ty)))
                (cond
@@ -58264,7 +58264,7 @@
                  ((null (xa-ffi-atomic-param-type-valid-p ty))
                   (error (cat "FFI error in " (cat ctx (cat ": invalid FFI parameter type " (str raw-ty))))))
                  (t
-                  (xa-ffi-parse-params-loop-opts (cdr ps) (cons pnm seen) (cons (cons pnm ty) acc) ctx allow-cfn in-cfn)))))))))))
+                  (xa-ffi-parse-params-loop-opts (cdr ps) (put seen pnm t) (cons (cons pnm ty) acc) ctx allow-cfn in-cfn)))))))))))
 ;; Return true when downcased name `low` is a special form, a definition or reader form, or a reserved keyword (`if`,
 ;; `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
 ;; any call, so an extern-c binding of that name could never be called.
@@ -58277,6 +58277,7 @@
     (let* ((aname-sym (nth 1 form))
            (c-sym (nth 2 form))
            (raw-ps (nth 3 form))
+           (plen (xa-ffi-list-len raw-ps))
            (arrow (nth 4 form))
            (raw-ret (nth 5 form)))
       (cond
@@ -58291,10 +58292,10 @@
          (error (cat "FFI error: extern-c alien-name cannot start with __xa_: " (str aname-sym))))
         ((null (xa-ffi-c-ident-p c-sym))
          (error (cat "FFI error: extern-c C symbol must be a valid C identifier: " (str c-sym))))
-        ((fx< (xa-ffi-list-len raw-ps) 0)
+        ((fx< plen 0)
          (error (cat "FFI error in extern-c " (cat (str aname-sym) ": parameter list must be a proper list"))))
-        ((fx> (xa-ffi-list-len raw-ps) 16)
-         (error (cat "FFI error in extern-c " (cat (str aname-sym) (cat ": too many parameters (" (cat (str (xa-ffi-list-len raw-ps)) ", max 16)"))))))
+        ((fx> plen 64)
+         (error (cat "FFI error in extern-c " (cat (str aname-sym) (cat ": too many parameters (" (cat (str plen) ", max 64)"))))))
         ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
          (error (cat "FFI error in extern-c " (cat (str aname-sym) ": expected -> before return type"))))
         ((xa-ffi-raw-c-fn-form-p raw-ret)
@@ -58302,7 +58303,7 @@
         (t
          (let* ((_ns (xa-ffi-check-c-symbol-namespace c-sym))
                 (ctx (cat "extern-c " (str aname-sym)))
-                (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx t nil))
+                (params (xa-ffi-parse-params-loop-opts raw-ps (map) nil ctx t nil))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
              ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
@@ -58381,7 +58382,7 @@
           (t
            (let* ((_ns (xa-ffi-check-c-symbol-namespace c-sym))
                   (ctx (cat "export-c " c-sym))
-                  (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil nil))
+                  (params (xa-ffi-parse-params-loop-opts raw-ps (map) nil ctx nil nil))
                   (rty (xa-ffi-type-tok raw-ret)))
              (cond
                ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
@@ -58417,7 +58418,7 @@
          (error (cat "FFI error in ffi-callback " (cat (str afn-sym) ": c-fn is not allowed as a return type in v2.0"))))
         (t
          (let* ((ctx (cat "ffi-callback " (str afn-sym)))
-                (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil t))
+                (params (xa-ffi-parse-params-loop-opts raw-ps (map) nil ctx nil t))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
              ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
@@ -58425,11 +58426,11 @@
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
              (t (list 'ffi-callback (str afn-sym) params rty)))))))))
-;; Enforce FFI v2 C ABI parameter limits (0..16 parameters on all targets).
-(def- xa-ffi-check-abi-regs (params isa ctx)
+;; Enforce FFI C ABI parameter limits (0..64 for extern-c, 0..16 for export-c and ffi-callback).
+(def- xa-ffi-check-abi-regs (params max-p ctx)
   (let ((n (xa-ffi-list-len params)))
-    (if (fx> n 16)
-      (error (cat "FFI error in " (cat ctx (cat ": too many parameters (" (cat (str n) ", max 16)")))))
+    (if (fx> n max-p)
+      (error (cat "FFI error in " (cat ctx (cat ": too many parameters (" (cat (str n) (cat ", max " (cat (str max-p) ")")))))))
       t)))
 ;; Return the core C lifecycle export names with `--lib-prefix` applied.
 (def xa-ffi-lifecycle-names-core (lib-pfx)
@@ -58533,7 +58534,7 @@
 ;; Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
 ;; would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
 ;; symbol collisions.
-(def- xa-ffi-validate-externs-loop (exts isa sym-pfx funs tbl)
+(def- xa-ffi-validate-externs-loop (exts sym-pfx funs tbl)
   (if (null exts)
     tbl
     (let* ((d (car exts))
@@ -58546,7 +58547,7 @@
            (ahit (xa-sb-get-val akey tbl))
            (ip (xa-ffi-internal-prefix csym))
            (_ns (if (null ip) (xa-ffi-check-c-symbol-namespace nsym) t))
-           (_rok (xa-ffi-check-abi-regs ps isa (cat "extern-c " anm)))
+           (_rok (xa-ffi-check-abi-regs ps 64 (cat "extern-c " anm)))
            (hit (xa-sb-get-val nsym tbl)))
       (cond
         ((not (null ip))
@@ -58557,11 +58558,11 @@
         ((and (not (null funs)) (not (null (xa-sb-get-val (string-downcase anm) funs))))
          (error (cat "FFI error: extern-c binding " (cat anm " collides with a defined function"))))
         ((null hit)
-         (xa-ffi-validate-externs-loop (cdr exts) isa sym-pfx funs
+         (xa-ffi-validate-externs-loop (cdr exts) sym-pfx funs
            (xa-sb-put akey (list csym ps rty) (xa-sb-put nsym (list 'extern-c ps rty anm) tbl))))
         ((eq (car hit) 'extern-c)
          (if (xa-ffi-sigs-equal-p ps rty (nth 1 hit) (nth 2 hit))
-           (xa-ffi-validate-externs-loop (cdr exts) isa sym-pfx funs (xa-sb-put akey (list csym ps rty) tbl))
+           (xa-ffi-validate-externs-loop (cdr exts) sym-pfx funs (xa-sb-put akey (list csym ps rty) tbl))
            (error (cat "FFI error: conflicting extern-c signatures for C symbol " csym))))
         (t (error (cat "FFI error: extern-c symbol collides with " (cat (str (car hit)) (cat " symbol " nsym)))))))))
 ;; Return true when object-CLI flag `a` consumes a following value argument after `--`.
@@ -58635,7 +58636,7 @@
            (_ns (if (null (xa-ffi-internal-prefix csym)) (xa-ffi-check-c-symbol-namespace nsym) t))
            (why (xa-ffi-export-reserved-why csym pal-imports))
            (_why (if (null why) t (error (cat "FFI error: export-c symbol " (cat csym (cat " is reserved: " why))))))
-           (_rok (xa-ffi-check-abi-regs ps isa (cat "export-c " csym)))
+           (_rok (xa-ffi-check-abi-regs ps 16 (cat "export-c " csym)))
            (_werr (if (and (equal isa "wasm32") (equal rty "c-ptr") (> on-err 4294967295))
                     (error (cat "FFI error in export-c " (cat csym ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]")))
                     t))
@@ -58682,18 +58683,17 @@
       (if (not (fx= bad 0))
         (error (cat "Target error in " (cat fn (cat ": capability not supported on target: " (car (xa-mask-to-caps bad))))))
         (xa-ffi-check-denied-caps-loop (cdr names) fncaps deny-mask)))))
-;; Build a canonical structural type key string for an FFI parameter list (ignoring parameter names).
+;; Build a canonical structural type key string for an FFI parameter list in O(arity) (ignoring parameter names).
 (def- xa-ffi-param-types-key-loop (ps acc)
   (if (null ps)
-    acc
+    (string-join (reverse acc) ",")
     (let* ((ty (cdr (car ps)))
            (ts (if (xa-ffi-c-fn-ty-p ty)
                  (cat "cfn(" (cat (xa-ffi-sig-type-key (xa-ffi-c-fn-params ty) (xa-ffi-c-fn-ret ty)) ")"))
-                 (str ty)))
-           (nacc (if (fx= (len acc) 0) ts (cat acc (cat "," ts)))))
-      (xa-ffi-param-types-key-loop (cdr ps) nacc))))
+                 (str ty))))
+      (xa-ffi-param-types-key-loop (cdr ps) (cons ts acc)))))
 ;; Build a canonical structural signature key string for `(params -> ret)` (ignoring parameter names).
-(def- xa-ffi-sig-type-key (params rty) (cat (xa-ffi-param-types-key-loop params "") (cat "->" (str rty))))
+(def- xa-ffi-sig-type-key (params rty) (cat (xa-ffi-param-types-key-loop params nil) (cat "->" (str rty))))
 ;; Build a deterministic deduplication key for a `(ffi-callback afn params -> ret)` descriptor.
 (def xa-ffi-cb-sig-key (afn params rty) (cat afn (cat "|" (xa-ffi-sig-type-key params rty))))
 ;; Sanitize an Alien function name into a lowercase C/assembler symbol suffix for callback labels.
@@ -58701,16 +58701,14 @@
   (if (and (stringp s) (fx> (len s) 0)) (string-downcase (xa-ffi-sanitize-param-loop s 0 (len s) "")) "fn"))
 ;; Return true when `e` is a pair whose head is the (reader-downcased) symbol `nm`.
 (def- xa-ffi-head-is-p (e nm) (and (pairp e) (eq (car e) nm)))
-;; Join sanitized C parameter names of `ps` with commas (the canonical `__xa_ffi_cb` name field).
+;; Join sanitized C parameter names of `ps` with commas in O(arity) (the canonical `__xa_ffi_cb` name field).
 (def- xa-ffi-cb-names-loop (ps idx acc)
   (if (null ps)
-    acc
-    (let* ((nm (xa-ffi-c-param-name (car (car ps)) idx))
-           (nacc (if (fx= idx 0) nm (cat acc (cat "," nm)))))
-      (xa-ffi-cb-names-loop (cdr ps) (fx+ idx 1) nacc))))
+    (string-join (reverse acc) ",")
+    (xa-ffi-cb-names-loop (cdr ps) (fx+ idx 1) (cons (xa-ffi-c-param-name (car (car ps)) idx) acc))))
 ;; Encode a parsed `(ffi-callback afn params rty)` into the opaque canonical `(__xa_ffi_cb "afn" "names" "sig")` form.
 (def xa-ffi-cb-encode (cb)
-  (list '__xa_ffi_cb (nth 1 cb) (xa-ffi-cb-names-loop (nth 2 cb) 0 "") (xa-ffi-sig-type-key (nth 2 cb) (nth 3 cb))))
+  (list '__xa_ffi_cb (nth 1 cb) (xa-ffi-cb-names-loop (nth 2 cb) 0 nil) (xa-ffi-sig-type-key (nth 2 cb) (nth 3 cb))))
 ;; Return true when `e` is a canonical `(__xa_ffi_cb "afn" "names" "sig")` form with three string operands.
 (def xa-ffi-cb-canon-p (e)
   (and (xa-ffi-head-is-p e '__xa_ffi_cb) (fx= (xa-ffi-list-len e) 4) (stringp (nth 1 e)) (stringp (nth 2 e))
@@ -58898,7 +58896,7 @@
            (afn (nth 1 d))
            (ps (nth 2 d))
            (rty (nth 3 d))
-           (_rok (xa-ffi-check-abi-regs ps isa (cat "ffi-callback " afn)))
+           (_rok (xa-ffi-check-abi-regs ps 16 (cat "ffi-callback " afn)))
            (frec (xa-sb-get-val afn funs)))
       (cond
         ((null frec) (error (cat "FFI error in ffi-callback: target must be a defined top-level def function: " afn)))
@@ -59154,7 +59152,7 @@
            mod
            (let* ((t0 (xa-ffi-seed-sym-map (list "main" "_start") sym-pfx 'reserved (map)))
                   (t1 (xa-ffi-seed-sym-map (xa-ffi-lifecycle-names lib-pfx) sym-pfx 'lifecycle t0))
-                  (t2 (xa-ffi-validate-externs-loop exts isa sym-pfx (xa-cmod-xcmfuns mod) t1))
+                  (t2 (xa-ffi-validate-externs-loop exts sym-pfx (xa-cmod-xcmfuns mod) t1))
                   (tt (xa-cmod-typtbl mod))
                   (ftypes (if (null tt) nil (car tt)))
                   (stypes (if (null tt) nil (car (cdr tt))))
@@ -59245,10 +59243,10 @@
     (let ((key (xa-ffi-sig-type-key (xa-ffi-c-fn-params ty) (xa-ffi-c-fn-ret ty))))
       (if (and (not (null cb-map)) (has cb-map key)) (get cb-map key) "void *"))
     (xa-ffi-type-to-c99 ty)))
-;; Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty), resolving `c-fn` via `cb-map`/`cb-set`.
+;; Format a typed FFI parameter list into a C99 parameter list string in O(arity) (emitting `"void"` when empty), resolving `c-fn` via `cb-map`/`cb-set`.
 (def- xa-ffi-c99-params-loop-cb (ps idx seen cb-map cb-set acc)
   (if (null ps)
-    (if (fx= idx 0) "void" acc)
+    (if (fx= idx 0) "void" (string-join (reverse acc) ", "))
     (let* ((p (car ps))
            (pnm-raw (xa-ffi-c-param-name (car p) idx))
            (pnm0 (if (and (not (null cb-set)) (has cb-set pnm-raw)) (cat "p_" pnm-raw) pnm-raw))
@@ -59261,9 +59259,8 @@
            (cty (xa-ffi-type-to-c99-with-cb (cdr p) cb-map))
            (decl (if is-cb
                    (cat (xa-ffi-c99-decl cty pnm) (cat ", " (xa-ffi-c99-decl "size_t" lnm)))
-                   (xa-ffi-c99-decl cty pnm)))
-           (nacc (if (fx= idx 0) decl (cat acc (cat ", " decl)))))
-      (xa-ffi-c99-params-loop-cb (cdr ps) (fx+ idx 1) nseen cb-map cb-set nacc))))
+                   (xa-ffi-c99-decl cty pnm))))
+      (xa-ffi-c99-params-loop-cb (cdr ps) (fx+ idx 1) nseen cb-map cb-set (cons decl acc)))))
 ;; Generate a numbered callback typedef identifier, leaving user-exported names available unchanged.
 (def- xa-ffi-next-cb-typedef (pfx idx exports)
   (let ((nm (cat pfx (cat "cb_" (cat (str idx) "_t")))))
@@ -59284,7 +59281,7 @@
                    (cb-map1 (put cb-map key td-name))
                    (cb-set1 (put cb-set td-name t))
                    (ret-c (xa-ffi-type-to-c99 crty))
-                   (ps-c (xa-ffi-c99-params-loop-cb cps 0 (map) cb-map1 cb-set1 ""))
+                   (ps-c (xa-ffi-c99-params-loop-cb cps 0 (map) cb-map1 cb-set1 nil))
                    (sep (if (and (fx> (len ret-c) 0) (fx= (at ret-c (fx- (len ret-c) 1)) 42)) "" " "))
                    (line (cat "typedef " (cat ret-c (cat sep (cat "(*" (cat td-name (cat ")(" (cat ps-c ");\n")))))))))
               (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map1 cb-set1 (cdr td) (cons line lines-rev) exports))))
@@ -59308,7 +59305,7 @@
            (rty (xa-ffi-exp-ret d))
            (on-err (xa-ffi-exp-on-error d))
            (ret-c (xa-ffi-type-to-c99 rty))
-           (ps-c (xa-ffi-c99-params-loop-cb ps 0 (map) cb-map cb-set ""))
+           (ps-c (xa-ffi-c99-params-loop-cb ps 0 (map) cb-map cb-set nil))
            (note (if (or (equal on-err 0) (not has-ret-note))
                    ""
                    (cat " /* returns "
@@ -59458,7 +59455,7 @@
 ;; Round non-negative byte offset `off` up to the next multiple of power-of-two `align`.
 (def- xa-ffi-align-up (off align)
   (if (fx<= align 1) off (let ((rem (fxand off (fx- align 1)))) (if (fx= rem 0) off (fx+ off (fx- align rem))))))
-;; Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
+;; Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4+ at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
 (def- xa-ffi-classify-win64-at (ps idx pos acc)
   (if (null ps)
     (reverse acc)
@@ -215782,7 +215779,7 @@ GJ U2 ^ !GJ0 xA8w
         (xa-be-x64-load-imm-call-args imm-regs loc-map vmap fr data-map)
         (xa-be-x64-win64-dup-var-floats items nfixed)))))
 
-;; Lower call.ext.raw for target descriptor td (SysV 0..16 args or Win64 0..16 args with 32B shadow space).
+;; Lower call.ext.raw for target descriptor td (SysV 0..64 args or Win64 0..64 args with 32B shadow space).
 (def xa-be-x64-emit-call-ext-raw-td (dsts args loc-map vmap fr valtbl data-map td st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
@@ -215795,8 +215792,8 @@ GJ U2 ^ !GJ0 xA8w
          (nf (nth 1 meta))
          (spill-bytes (nth 2 meta)))
     (cond
-      ((fx> (xa-list-len cargs) 16)
-       (error (cat "x64 call.ext.raw exceeds 16-parameter FFI v2 limit: " c-name)))
+      ((fx> (xa-list-len cargs) 64)
+       (error (cat "x64 call.ext.raw exceeds 64-parameter FFI limit: " c-name)))
       ((and (not win64-p) (fx= spill-bytes 0))
        (let ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
          (->> (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st1) st1)
@@ -215893,8 +215890,8 @@ GJ U2 ^ !GJ0 xA8w
          (swap-gs-p (and (or lib-p out-obj-p) (not tc-r15-p)))
          (zero-skip-p (and swap-gs-p (not lib-p))))
     (cond
-      ((fx> (xa-list-len cargs) 16)
-       (error (cat "x64 call.ext exceeds 16-parameter FFI v2 limit: " c-name)))
+      ((fx> (xa-list-len cargs) 64)
+       (error (cat "x64 call.ext exceeds 64-parameter FFI limit: " c-name)))
       ((and (not win64-p) (not tc-r15-p) (fx= spill-bytes 0))
        (xa-be-x64-emit-call-ext dsts args loc-map vmap fr valtbl data-map st))
       (t
@@ -306792,56 +306789,60 @@ GJ U2 ^ !GJ0 xA8w
           (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p (if (fx> end mx) end mx)))
         (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p mx)))))
 
-;; Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` using scratch x16/x17/d30.
+;; Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` in O(arity) using scratch x16/x17/d30.
 (def- xa-be-a64-emit-ext-stack-args-loop (cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
-  (if (null cls-list)
-    st
-    (let* ((e (car cls-list)) (idx (nth 0 e)) (cls (nth 1 e)) (off (nth 2 e)) (sz (nth 3 e)))
-      (if (not (equal cls "stack"))
-        (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
-        (let* ((op (nth idx cargs))
-               (fty (nth idx arg-tys))
-               (var-p (and apple-p (fx> nfixed 0) (fx>= idx nfixed)))
-               (st1 (cond
-                      ((equal fty "f64")
-                       (->> st
-                         (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
-                         (xa-be-a64-emit-store-off 'd 30 31 off 17)))
-                      ((equal fty "f32")
-                       (if var-p
-                         (->> st
-                           (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
-                           (xa-be-a64-e3 'fcvt-ds 30 30)
-                           (xa-be-a64-emit-store-off 'd 30 31 off 17))
-                         (->> st
-                           (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
-                           (xa-be-a64-emit-store-off 's 30 31 off 17))))
-                      (t
-                       (let ((wk (cond ((not apple-p) 'x) ((fx= sz 1) 'b) ((fx= sz 4) 'w) (t 'x))))
-                         (->> st
-                           (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
-                           (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
-          (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) cargs arg-tys apple-p nfixed loc-map vmap fr data-map st1))))))
+  (cond
+    ((and (null cls-list) (null cargs) (null arg-tys)) st)
+    ((or (null cls-list) (null cargs) (null arg-tys))
+     (error "a64 call.ext stack-arg helper list length mismatch"))
+    (t
+     (let* ((e (car cls-list)) (idx (nth 0 e)) (cls (nth 1 e)) (off (nth 2 e)) (sz (nth 3 e))
+            (op (car cargs)) (fty (car arg-tys)))
+       (if (not (equal cls "stack"))
+         (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) (cdr cargs) (cdr arg-tys) apple-p nfixed loc-map vmap fr data-map st)
+         (let* ((var-p (and apple-p (fx> nfixed 0) (fx>= idx nfixed)))
+                (st1 (cond
+                       ((equal fty "f64")
+                        (->> st
+                          (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
+                          (xa-be-a64-emit-store-off 'd 30 31 off 17)))
+                       ((equal fty "f32")
+                        (if var-p
+                          (->> st
+                            (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
+                            (xa-be-a64-e3 'fcvt-ds 30 30)
+                            (xa-be-a64-emit-store-off 'd 30 31 off 17))
+                          (->> st
+                            (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
+                            (xa-be-a64-emit-store-off 's 30 31 off 17))))
+                       (t
+                        (let ((wk (cond ((not apple-p) 'x) ((fx= sz 1) 'b) ((fx= sz 4) 'w) (t 'x))))
+                          (->> st
+                            (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
+                            (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
+           (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) (cdr cargs) (cdr arg-tys) apple-p nfixed loc-map vmap fr data-map st1)))))))
 
-;; Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads.
+;; Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads in O(arity).
 (def- xa-be-a64-ext-reg-pairs-loop (cls-list cargs vmap loc-map reg-pairs imm-regs)
-  (if (null cls-list)
-    (cons (reverse reg-pairs) (reverse imm-regs))
-    (let* ((e (car cls-list)) (idx (nth 0 e)) (cls (nth 1 e)) (slot (nth 2 e)))
-      (cond
-        ((or (equal cls "gpr") (equal cls "fpr"))
-         (let* ((op (nth idx cargs))
-                (tag (xa-air-v-op-tag op))
-                (dst-reg (if (equal cls "fpr")
-                           (nth slot '("d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"))
-                           (nth slot '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")))))
-           (if (eq tag 'var)
-             (let ((loc0 (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))))
-               (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map
-                 (cons (cons dst-reg loc0) reg-pairs) imm-regs))
-             (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map
-               reg-pairs (cons (cons dst-reg op) imm-regs)))))
-        (t (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map reg-pairs imm-regs))))))
+  (cond
+    ((and (null cls-list) (null cargs)) (cons (reverse reg-pairs) (reverse imm-regs)))
+    ((or (null cls-list) (null cargs))
+     (error "a64 call.ext reg-arg helper list length mismatch"))
+    (t
+     (let* ((e (car cls-list)) (cls (nth 1 e)) (slot (nth 2 e)) (op (car cargs)))
+       (cond
+         ((or (equal cls "gpr") (equal cls "fpr"))
+          (let* ((tag (xa-air-v-op-tag op))
+                 (dst-reg (if (equal cls "fpr")
+                            (nth slot '("d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"))
+                            (nth slot '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")))))
+            (if (eq tag 'var)
+              (let ((loc0 (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))))
+                (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map
+                  (cons (cons dst-reg loc0) reg-pairs) imm-regs))
+              (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map
+                reg-pairs (cons (cons dst-reg op) imm-regs)))))
+         (t (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map reg-pairs imm-regs)))))))
 
 ;; Load register-classified C-ABI arguments into `x0..x7` / `d0..d7` via parallel copy.
 (def- xa-be-a64-emit-ext-reg-args (cls-list cargs loc-map vmap fr data-map st)
@@ -306855,13 +306856,16 @@ GJ U2 ^ !GJ0 xA8w
         (xa-be-a64-emit-parcopy-movs movs fr)
         (xa-be-a64-load-imm-call-args imm-regs loc-map vmap fr data-map)))))
 
-;; Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..16 Linux/Apple stack args and one combined 16B-aligned frame.
+;; Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..64 Linux/Apple stack args and one combined 16B-aligned frame.
 ;; Never touches x18; `call.ext.raw` performs zero x28/x27/x26/TC[70056] access.
 (def xa-be-a64-emit-call-ext (raw-p dsts args loc-map vmap fr valtbl data-map cmod-c tgt-desc st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
          (cargs (cddr args))
          (argc (xa-list-len cargs))
+         (_ac (if (fx> argc 64)
+                (error (cat (if raw-p "a64 call.ext.raw exceeds 64-parameter FFI limit: " "a64 call.ext exceeds 64-parameter FFI limit: ") c-name))
+                t))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
          (ffi (if (null cmod-c) nil (xa-cmod-ffi cmod-c)))
          (exts (if (pairp ffi) (car ffi) nil))
@@ -332500,12 +332504,12 @@ GJ U2 ^ !GJ0 xA8w
       (xa-be-wasm-slot-mult (cdr ks) slots (put m sl (fx+ c 1))))))
 
 ;; Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
-;; Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
-;; and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
+;; Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 4096` (zero binary-size growth on small fns)
+;; and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `4096`.
 (def xa-be-wasm-assign-slots (keys across m k)
   (cond
     ((null keys) (cons m k))
-    ((xa-be-wasm-slot-work-over-p keys across 0 1048576) (xa-be-wasm-slot-scan-assign keys across m k))
+    ((xa-be-wasm-slot-work-over-p keys across 0 4096) (xa-be-wasm-slot-scan-assign keys across m k))
     (t
      (let ((adj (xa-be-wasm-build-adj keys across (map))))
        (xa-be-wasm-color-loop (map-keys adj) adj m k k)))))
@@ -332609,7 +332613,7 @@ GJ U2 ^ !GJ0 xA8w
   (and (equal (str (xa-air-inst-op ins)) "call.rt")
        (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
          (and (stringp cn)
-              (xa-set-has cn " rt_ffi_val_to_i64 rt_ffi_val_to_u64 rt_ffi_val_to_i32 rt_ffi_val_to_u32 rt_ffi_val_to_bool rt_ffi_val_to_f64 rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_b_cons rt_b_vec_make rt_alloc_vec1_wasm rt_alloc_vec2_wasm rt_alloc_vec3_wasm rt_alloc_vec4_wasm rt_alloc_vec5_wasm rt_alloc_vec6_wasm rt_alloc_vec7_wasm rt_alloc_vec8_wasm rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ")))))
+              (xa-set-has cn " rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_b_cons rt_b_vec_make rt_alloc_vec1_wasm rt_alloc_vec2_wasm rt_alloc_vec3_wasm rt_alloc_vec4_wasm rt_alloc_vec5_wasm rt_alloc_vec6_wasm rt_alloc_vec7_wasm rt_alloc_vec8_wasm rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ")))))
 
 ;; Sync set after instruction ins at across key k with explicit `fn-cmp`: spilling `xs` invalidates any different
 ;; variable sharing a slot with `xs` (including on inline `l.alloc` / inline-call slow branches), adds `xs` on
@@ -340214,32 +340218,40 @@ GJ U2 ^ !GJ0 xA8w
         (if (and (not (null sk)) (not (null (get sk v))))
           m
           (put m v (fx+ 1 (let ((c (get m v))) (if (null c) 0 c)))))))))
-;; Accumulate effective (non-rskip) reload counts across `ks` of `across` (skipping cold blocks).
-(def- xa-be-wasm-eff-acnt (ks across rskip blks m)
+;; Accumulate `(non-cold . cold)` effective (non-rskip) reload counts across `ks` of `across`.
+(def- xa-be-wasm-eff-acnt (ks across rskip blks mh mc)
   (if (null ks)
-    m
+    (cons mh mc)
     (let* ((k (car ks))
            (bi (fx/ k 100000))
            (cold (and (fx>= bi 0) (fx< bi (xa-air-v-nblks blks))
-                      (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks bi)) "cold"))))
+                      (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks bi)) "cold")))
+           (xs (get across k))
+           (sk (get rskip k)))
       (xa-be-wasm-eff-acnt (cdr ks) across rskip blks
-        (if cold m (xa-be-wasm-eff-acnt-names (get across k) (get rskip k) m))))))
-;; Choose exclusive shadow-slot-resident vals with `rskip`-adjusted reload counts, loop awareness, and compact stub sizing.
-(def- xa-be-wasm-slot-res-opt-loop (names slots mult acnt uses luses compact-p m)
+        (if cold mh (xa-be-wasm-eff-acnt-names xs sk mh))
+        (if cold (xa-be-wasm-eff-acnt-names xs sk mc) mc)))))
+;; Choose exclusive shadow-slot-resident vals with `rskip`-adjusted reload counts, loop-aware O(n) cold-spill residency, and compact stub sizing.
+(def- xa-be-wasm-slot-res-opt-loop (names slots mult acnt cacnt uses luses compact-p m)
   (if (null names)
     m
     (let* ((nm (car names))
            (sl (get slots nm))
            (s (let ((v (get acnt nm))) (if (null v) 0 v)))
+           (c (let ((v (get cacnt nm))) (if (null v) 0 v)))
            (u (let ((v (get uses nm))) (if (null v) 0 v)))
            (in-lp (not (null (get luses nm))))
-           (ok (and (fx= (get mult sl) 1) (fx>= s 1)
-                    (cond
-                      ((eq compact-p 'o2-cmp)
-                       (and (or (not in-lp) (fx<= u 4)) (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s)))))
-                      (compact-p (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s))))
-                      (t (and (or (not in-lp) (fx<= u 4)) (fx<= (fx* 3 u) (fx* 7 s))))))))
-      (xa-be-wasm-slot-res-opt-loop (cdr names) slots mult acnt uses luses compact-p
+           (ok-hot (and (fx>= s 1)
+                        (cond
+                          ((eq compact-p 'o2-cmp)
+                           (and (or (not in-lp) (fx<= u 4)) (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s)))))
+                          (compact-p (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s))))
+                          (t (and (or (not in-lp) (fx<= u 4)) (fx<= (fx* 3 u) (fx* 7 s)))))))
+           (ok-cold (if (and in-lp (or (not compact-p) (eq compact-p 'o2-cmp)))
+                      (and (fx>= c 6) (fx<= (fx* 4 u) c))
+                      (and (fx>= c 4) (fx<= (fx* 3 u) (fx* 2 c)))))
+           (ok (and (fx= (get mult sl) 1) (or ok-hot ok-cold))))
+      (xa-be-wasm-slot-res-opt-loop (cdr names) slots mult acnt cacnt uses luses compact-p
         (if ok (put m nm sl) m)))))
 ;; Build mode- and loop-aware exclusive slot-resident map (`val-name -> shadow slot index`).
 (def- xa-be-wasm-slot-res-map-opt (slots across rskip uses blks ilb compact-p)
@@ -340247,9 +340259,9 @@ GJ U2 ^ !GJ0 xA8w
     (if (null ks)
       (map)
       (let ((mult (xa-be-wasm-slot-mult ks slots (map)))
-            (acnt (xa-be-wasm-eff-acnt (map-keys across) across rskip blks (map)))
+            (ac (xa-be-wasm-eff-acnt (map-keys across) across rskip blks (map) (map)))
             (luses (if (or (null ilb) (fx= (map-len ilb) 0)) (map) (xa-be-wasm-loop-uses blks 0 (xa-air-v-nblks blks) ilb (map)))))
-        (xa-be-wasm-slot-res-opt-loop ks slots mult acnt uses luses compact-p (map))))))
+        (xa-be-wasm-slot-res-opt-loop ks slots mult (car ac) (cdr ac) uses luses compact-p (map))))))
 ;; Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
 (def xa-be-wasm-diet-strbuf-i64-routines ()
   '(

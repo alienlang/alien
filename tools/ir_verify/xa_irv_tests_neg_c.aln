@@ -1547,7 +1547,10 @@
       (cons "air-neg-xband-attr-ordering" "f/entry: l.xband requires an explicit (ord ...) clause")
       (cons "air-neg-xband-attr-ordering-str" "f/entry: l.xband requires an explicit (ord ...) clause")
       (cons "air-neg-xbor-attr-and-ord" "f/entry: multiple ordering clauses")
-      (cons "air-neg-xband-ordering-and-ord" "f/entry: multiple ordering clauses"))
+      (cons "air-neg-xband-ordering-and-ord" "f/entry: multiple ordering clauses")
+      (cons "air-neg-call-ext-65-args" "f/entry: AIR op 'call.ext' arity mismatch (got 67 operands)")
+      (cons "air-neg-call-ext-100-args" "f/entry: AIR op 'call.ext' arity mismatch (got 102 operands)")
+      (cons "air-neg-call-ext-raw-65-args" "f/entry: AIR op 'call.ext.raw' arity mismatch (got 67 operands)"))
     (xav-air-neg-fpx-all-expected (xav-air-neg-fpx-all-shapes))))
 
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
@@ -2623,6 +2626,25 @@
              (= (r i32) (l.xband (type i32) x (i 8) v) (ord sc) (attr ordering sc))
              (ret r)))))))
 
+;; Repeat `(i 0)` `n` times for building oversized `call.ext` / `call.ext.raw` negative fixtures.
+(def- xav-air-neg-rep-i0 ((n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xav-air-neg-rep-i0 (fx- n 1) (cons '(i 0) acc))))
+
+;; Build one oversized `call.ext` / `call.ext.raw` AIR module with `n` C arguments (`> 64` rejected).
+(def- xav-air-neg-call-ext-mod (op (n i64)) -> list
+  (list 'air-module 'm
+    (list 'func 'f '() '-> '(i64)
+      (list 'block 'entry '()
+        (list '= '(r i64) (cons op (cons '(sym c_big) (cons '(i 0) (xav-air-neg-rep-i0 n nil)))))
+        '(ret r)))))
+
+;; Negative AIR fixtures pinning the 0..64 C-argument arity bound on `call.ext` and `call.ext.raw`.
+(def- xav-air-neg-call-ext-arity-cases () -> list
+  (list
+    (cons "air-neg-call-ext-65-args" (xav-air-neg-call-ext-mod 'call.ext 65))
+    (cons "air-neg-call-ext-100-args" (xav-air-neg-call-ext-mod 'call.ext 100))
+    (cons "air-neg-call-ext-raw-65-args" (xav-air-neg-call-ext-mod 'call.ext.raw 65))))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -2651,4 +2673,4 @@
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-fs-stack-cases) (xav-air-neg-raw-s-cases)
       (xav-air-neg-wb1-cases) (xav-air-neg-str6-cases) (xav-air-neg-str6-seal-cases)
-      (xav-air-neg-xbit-ord-cases)) nil))
+      (xav-air-neg-xbit-ord-cases) (xav-air-neg-call-ext-arity-cases)) nil))
