@@ -216,6 +216,955 @@
                    (g1 (put (put g "svc" sv1) "tile_job_auth" ta1)))
               (dwm/put-app-handle g1 ep inc dom gen (uisvc/uiexecout-resp-id ex) (uisvc/uiexecout-clean-err ex) (uisvc/uiexecout-json ex))))))))))
 
+;; Return true when parsed JSON value v is boolean true (t or 'json-true).
+(def- jtrue-p ((v any)) -> bool
+  (or (eq v t) (eq v (json/json-true))))
+
+;; Clamp fixnum v into [lo, hi].
+(def- ui-clamp ((v i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+;; Return true when byte b is ASCII whitespace (space, tab, LF, VT, FF, CR).
+(def- ascii-ws-p ((b i64)) -> bool
+  (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+;; Scan forward past leading ASCII whitespace.
+(def- trim-l ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ascii-ws-p (byte s i))) (trim-l s (fx+ i 1) n) i))
+
+;; Scan backward past trailing ASCII whitespace.
+(def- trim-r ((s str) (lo i64) (j i64)) -> i64
+  (if (and (fx> j lo) (ascii-ws-p (byte s (fx- j 1)))) (trim-r s lo (fx- j 1)) j))
+
+;; Trim leading and trailing ASCII whitespace from s.
+(def- trim-ascii ((s str)) -> str
+  (let* ((n (len s)) (lo (trim-l s 0 n)) (hi (trim-r s lo n)))
+    (sub s lo hi)))
+
+;; Return true when s contains any ASCII control byte (<= 0x20 or 0x7f).
+(def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((b (byte s i)))
+      (if (or (fx<= b 32) (fx= b 127)) t (has-ctrl-byte-p s (fx+ i 1) n)))))
+
+;; Scan RFC 3986 scheme prefix ending with ':'; returns index of ':' or -1 if invalid.
+(def- scan-url-scheme ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((b (byte s i)))
+      (cond
+        ((fx= i 0)
+         (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))
+           (scan-url-scheme s 1 n)
+           -1))
+        ((fx= b 58) i)
+        ((or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+             (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 45) (fx= b 46))
+         (scan-url-scheme s (fx+ i 1) n))
+        (t -1)))))
+
+;; Lowercase ASCII A-Z bytes of s[i..n) into !strbuf.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (c (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+      (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
+
+;; Lowercase ASCII A-Z bytes of s in O(n) via !strbuf.
+(def- ascii-lower ((s str)) -> str
+  (let ((n (len s)))
+    (ascii-lower-loop s 0 n (strbuf-new (if (fx> n 0) n 1)))))
+
+;; Validate AlienBrowser URL against offline TabPolicy (alien://os/{shell,caps,proofs,bench}).
+(def- validate-browser-url ((raw str)) -> (map str any)
+  (let* ((s (trim-ascii raw)) (n (len s)))
+    (cond
+      ((or (fx= n 0) (fx> n 64) (has-ctrl-byte-p s 0 n))
+       (map "ok" (json/json-false) "code" "ERR_POLICY" "reason" "TabPolicy: malformed URL"))
+      (t
+       (let ((col (scan-url-scheme s 0 n)))
+         (if (fx<= col 0)
+           (map "ok" (json/json-false) "code" "ERR_POLICY" "reason" "TabPolicy: missing scheme (alien:// required)")
+           (let* ((norm (ascii-lower s)) (sch (sub norm 0 col)))
+             (cond
+               ((not (equal sch "alien"))
+                (map "ok" (json/json-false) "code" "ERR_POLICY"
+                     "reason" (cat "TabPolicy blocked " sch ": scheme (offline only)")))
+               ((svc/in-pipe-set-p norm "|alien://os/shell|alien://os/caps|alien://os/proofs|alien://os/bench|")
+                (map "ok" t "url" norm))
+               (t
+                (map "ok" (json/json-false) "code" "ERR_POLICY"
+                     "reason" (cat "TabPolicy: unknown page " (sub norm 0 (if (fx< n 24) n 24)))))))))))))
+
+;; Compute clamped WM geometry (x, y, w, h, title_y) within desktop bounds.
+(def- wm-clamp-bounds ((x i64) (y i64) (w i64) (h i64) (vw i64) (vh i64)) -> (map str any)
+  (let* ((lw (ui-clamp (if (fx= vw 0) 1280 vw) 320 1280))
+         (lh (ui-clamp (if (fx= vh 0) 800 vh) 218 800))
+         (cw (ui-clamp w 320 lw)) (ch (ui-clamp h 150 (fx- lh 68)))
+         (mx (if (fx> (fx- lw cw) 0) (fx- lw cw) 0))
+         (my (if (fx> (fx- lh ch) 68) (fx- lh ch) 68))
+         (cx (ui-clamp x 0 mx)) (cy (ui-clamp y 68 my)))
+    (map "ok" t "x" cx "y" cy "w" cw "h" ch "title_y" (fx- cy 28))))
+
+;; Compute default initial placement geometry for app endpoint ep at viewport cur-w x cur-h.
+(def- wm-default-geom ((ep str) (cur-w i64) (cur-h i64)) -> (map str any)
+  (if (fx>= cur-w 960)
+    (cond
+      ((equal ep "alien-files") (map "ok" t "x" 24 "y" 84 "w" 400 "h" 256))
+      ((equal ep "alien-pic") (map "ok" t "x" 448 "y" 84 "w" 400 "h" 256))
+      ((equal ep "alien-browser") (map "ok" t "x" 64 "y" 380 "w" 420 "h" 256))
+      (t (map "ok" t "x" 516 "y" 380 "w" 420 "h" 256)))
+    (let* ((w (ui-clamp (fx- cur-w 32) 320 356))
+           (h (ui-clamp (fx/ (fx- cur-h 96) 2) 150 240))
+           (rx (let ((d (fx- (fx- cur-w w) 20))) (if (fx> d 20) d 20)))
+           (b1 (let ((d (fx- (fx- cur-h h) 12))) (if (fx> d 84) d 84)))
+           (b2 (fx+ (fx+ 84 h) 44))
+           (y2 (if (fx< b1 b2) b1 b2)))
+      (cond
+        ((equal ep "alien-files") (map "ok" t "x" 20 "y" 84 "w" w "h" h))
+        ((equal ep "alien-pic") (map "ok" t "x" rx "y" 84 "w" w "h" h))
+        ((equal ep "alien-browser") (map "ok" t "x" 20 "y" y2 "w" w "h" h))
+        (t (map "ok" t "x" rx "y" y2 "w" w "h" h))))))
+
+;; Append printable ASCII bytes of s[i..n) into !strbuf, mapping others to '?'.
+(def- cf-clean-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (c (if (and (fx>= b 32) (fx<= b 126)) b 63)))
+      (cf-clean-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
+
+;; Sanitize text for compact frame commands: replace non-printable ASCII with '?' and cap length.
+(def- cf-clean-text ((s str) (max-n i64)) -> str
+  (let* ((n0 (len s)) (n (if (fx< n0 max-n) n0 max-n)))
+    (cf-clean-loop s 0 n (strbuf-new (if (fx> n 0) n 1)))))
+
+;; Compact frame rectangle command ['r', x*16, y*16, max(1,w)*16, max(1,h)*16, color].
+(def- cf-r ((x i64) (y i64) (w i64) (h i64) (c i64)) -> (vec any)
+  (vec "r" (fx* x 16) (fx* y 16) (fx* (if (fx> w 1) w 1) 16) (fx* (if (fx> h 1) h 1) 16) c))
+
+;; Compact frame stroke rectangle command ['s', x*16, y*16, w*16, h*16, bw*16, color].
+(def- cf-s ((x i64) (y i64) (w i64) (h i64) (bw i64) (c i64)) -> (vec any)
+  (vec "s" (fx* x 16) (fx* y 16) (fx* (if (fx> w 1) w 1) 16)
+       (fx* (if (fx> h 1) h 1) 16) (fx* (if (fx> bw 1) bw 1) 16) c))
+
+;; Compact frame text command ['t', x*16, y*16, fs*16, color, sanitized-text].
+(def- cf-t ((x i64) (y i64) (fs i64) (c i64) (txt str)) -> (vec any)
+  (vec "t" (fx* x 16) (fx* y 16) (fx* fs 16) c (cf-clean-text txt 46)))
+
+;; Push a filled+stroked box (2 commands) onto cmd list acc (reversed).
+(def- push-box ((acc (list any)) (x i64) (y i64) (w i64) (h i64) (f i64) (s i64) (bw i64)) -> (list any)
+  (cons (cf-s x y w h bw s) (cons (cf-r x y w h f) acc)))
+
+;; Push a horizontal row of buttons ((bg label fg) ...) onto reversed cmd list acc.
+(def- push-btn-row ((acc (list any)) (x0 i64) (y i64) (bw i64) (bh i64) (gap i64)
+                    (px i64) (py i64) (idx i64) (btns (list any))) -> (list any)
+  (if (null btns)
+    acc
+    (let* ((b (car btns)) (bx (fx+ x0 (fx* idx (fx+ bw gap))))
+           (a1 (cons (cf-t (fx+ bx px) (fx+ y py) 12 (vec-ref b 2) (vec-ref b 1))
+                     (cons (cf-r bx y bw bh (vec-ref b 0)) acc))))
+      (push-btn-row a1 x0 y bw bh gap px py (fx+ idx 1) (cdr btns)))))
+
+;; Reverse list of commands into a vector and encode as v=1 compact frame JSON.
+(def- finish-compact-frame ((seq i64) (w i64) (h i64) (rev-cmds (list any))) -> str
+  (let* ((cmds (apply vec (reverse rev-cmds))))
+    (json/stringify (map "v" 1 "seq" seq "w" w "h" h "bg" 118626815 "mh" 0 "c" cmds))))
+
+;; Return built-in browser page tuple (title accent bg line0 line1 line2) for url.
+(def- browser-page-spec ((url str)) -> (vec any)
+  (cond
+    ((equal url "alien://os/caps")
+     (vec "AlienOS Capability & Domain Matrix" 886282751 170271231
+          "dom=3 Files | dom=5 Browser | dom=6 Pic"
+          "dom=11 RO Inspector | dom=17 PNG Decode"
+          "dom=100 Commit-Only SUB (c_in_mask=0)"))
+    ((equal url "alien://os/proofs")
+     (vec "Formal Verification (Lean 4 Init-Only)" 3229940991 421016831
+          "0 sorry / 0 sorryAx across OS proofs"
+          "W1 single-settlement | W6 decoder cap"
+          "AOSD1 golden attestation + SAK lock fence"))
+    ((equal url "alien://os/bench")
+     (vec "Runtime & Footprint Telemetry" 4223608063 639569663
+          "Zero-server offline bundle (CSP strict)"
+          "OPFS local persistence + RAM fallback"
+          "Pinned AudioWorklet + W6 64-tile decode"))
+    (t
+     (vec "AlienOS Zero-Server T3-Wasm Shell" 584314623 203632895
+          "Pure Wasm kernel: 0 host imports, 1:1 DPR"
+          "5 certified TC1 Workers (pinned SHA-256)"
+          "40 px TCB strip | Root 6 400ms consent"))))
+
+;; Build compact frame JSON for the commit-only AlienBrowser SUB surface (dom=100).
+(def- build-browser-sub-frame ((seq i64) (w i64) (h i64) (st (map str any))) -> str
+  (let* ((url (svc/m-str st "url" "alien://os/shell"))
+         (err (svc/m-str st "error" ""))
+         (box-h (let ((d (fx- h 28))) (if (fx> d 24) d 24))))
+    (if (fx> (len err) 0)
+      (let* ((a0 (push-box nil 8 18 (fx- w 16) box-h 1024728319 4097826559 2))
+             (a1 (cons (cf-t 16 96 12 2327360255 "Allowed: alien://os/{shell,caps,proofs,bench}")
+                   (cons (cf-t 16 72 12 4259744511 (cat "Active page: " url))
+                     (cons (cf-t 16 48 12 3908761343 (sub err 0 (if (fx< (len err) 44) (len err) 44)))
+                       (cons (cf-t 16 26 12 4255428607 "TabPolicy BLOCKED (Zero Network Fetch)") a0))))))
+        (finish-compact-frame seq w h a1))
+      (let* ((pg (browser-page-spec url)) (acc-c (vec-ref pg 1)) (bg-c (vec-ref pg 2))
+             (a0 (push-box nil 8 18 (fx- w 16) box-h bg-c acc-c 1))
+             (a1 (cons (cf-t 16 92 12 4259744511 (vec-ref pg 5))
+                   (cons (cf-t 16 70 12 1592448255 (vec-ref pg 4))
+                     (cons (cf-t 16 48 12 3908761343 (vec-ref pg 3))
+                       (cons (cf-t 16 26 12 acc-c (vec-ref pg 0)) a0)))))
+             (cid (let ((c (svc/m-str st "cidShort" ""))) (if (fx> (len c) 0) c "dom=100")))
+             (a2 (if (fx>= h 140)
+                   (cons (cf-t 22 119 12 2583094527 (cat url " | Nav #" (str (svc/m-i64 st "navCount" 0)) " | CID:" cid))
+                     (cons (cf-r 16 116 (let ((d (fx- w 36))) (if (fx> d 40) d 40)) 18 220079871) a1))
+                   a1)))
+        (finish-compact-frame seq w h a2)))))
+
+;; Return true when ASCII string name ends with ".png" (case-insensitive).
+(def- ends-with-png-p ((name str)) -> bool
+  (let ((n (len name)))
+    (and (fx>= n 4) (equal (ascii-lower (sub name (fx- n 4) n)) ".png"))))
+
+;; Emit AlienFiles tile cards for items[i..lim) onto reversed cmd list acc.
+(def- files-tiles-loop ((items (vec any)) (i i64) (lim i64) (cols i64) (cw i64) (ch i64)
+                        (sel-idx i64) (acc (list any))) -> (list any)
+  (if (fx>= i lim)
+    acc
+    (let* ((it (vec-ref items i)) (tx (fx+ 10 (fx* (fxmod i cols) (fx+ cw 8))))
+           (ty (fx+ 46 (fx* (fx/ i cols) (fx+ ch 6)))) (sel (fx= i sel-idx))
+           (rgba (if (mapp it) (svc/m-i64 it "rgba" 584314623) 584314623))
+           (nm (if (mapp it) (svc/m-str it "name" "") ""))
+           (b0 (push-box acc tx ty cw ch 220079871 (if sel 768917503 473845247) (if sel 2 1)))
+           (rw (let ((d (fx- cw 10))) (if (fx> d 16) d 16)))
+           (rh (let ((d (fx- ch 24))) (if (fx> d 10) d 10))))
+      (files-tiles-loop items (fx+ i 1) lim cols cw ch sel-idx
+        (cons (cf-t (fx+ tx 6) (fx- (fx+ ty ch) 18) 12 3908761343 nm)
+          (cons (cf-r (fx+ tx 5) (fx+ ty 5) rw rh (if (fx= rgba 0) 584314623 rgba)) b0))))))
+
+;; Build compact frame commands for AlienFiles (dom=3).
+(def- build-files-cmds ((w i64) (h i64) (cid str) (st (map str any))) -> (list any)
+  (let* ((items (if (and (has st "items") (vecp (get st "items"))) (get st "items") (vec)))
+         (n-items (vec-len items))
+         (sel-idx (ui-clamp (svc/m-i64 st "selectedFileIdx" 0) 0 (if (fx> n-items 0) (fx- n-items 1) 0)))
+         (sel-it (if (and (fx> n-items 0) (mapp (vec-ref items sel-idx))) (vec-ref items sel-idx) nil))
+         (is-png (and (not (null sel-it)) (ends-with-png-p (svc/m-str sel-it "name" ""))))
+         (cols (ui-clamp (svc/m-i64 st "cols" 2) 2 3))
+         (cw (fx/ (fx- (fx- w 20) (fx* (fx- cols 1) 8)) cols))
+         (ch (let ((d (fx/ (fx- h 118) 2))) (if (fx> d 36) d 36)))
+         (be (if (equal (svc/m-str st "backend" "") "opfs") "OPFS" "RAM"))
+         (in-act (dwm/jm-bool st "filesInputActive" nil))
+         (ed-act (dwm/jm-bool st "filesEditActive" nil))
+         (a0 (list (cf-t (fx- w 68) 17 12 4043176703 "+ New")
+                   (cf-r (fx- w 76) 12 62 24 (if in-act 242520319 259419903))
+                   (cf-t 14 16 12 4043176703 (cat "AlienFiles [" be "] " cid))
+                   (cf-r 8 8 (fx- w 16) 32 224154367)))
+         (lim (let ((m (fx* cols 2))) (if (fx< m n-items) m n-items)))
+         (a1 (files-tiles-loop items 0 lim cols cw ch sel-idx a0))
+         (a2 (push-btn-row a1 8 (fx- h 56) (fx/ (fx- w 32) 3) 22 6 6 4 0
+               (list (vec (if ed-act 259419903 242520319) (if ed-act "Save Note" "Edit Note") 4043176703)
+                     (vec (if (fx> n-items 0) 2668771839 321599231) "Del File" 4043176703)
+                     (vec (if is-png 259419903 321599231) "Open Pic" 4043176703)))))
+    (if (or in-act ed-act)
+      (let ((a3 (push-box a2 8 (fx- h 30) (fx- w 30) 22 118626815 (if in-act 768917503 886282751) 1)))
+        (cons (cf-t 14 (fx- h 26) 12 (if in-act 1592448255 886282751)
+                (if in-act (cat "New file: " (svc/m-str st "filesNewName" "") "_")
+                  (cat "Edit: " (svc/m-str st "filesEditDraft" "") "_"))) a3))
+      (let* ((ct (if (not (null sel-it)) (svc/m-str sel-it "content" "") ""))
+             (suf (if (fx> (len ct) 0) (cat " | " (sub ct 0 (if (fx< (len ct) 16) (len ct) 16))) "")))
+        (cons (cf-t 14 (fx- h 26) 12 886282751 (cat "d17:" (str (svc/m-i64 st "decodedTiles" 0)) " n:" (str n-items) suf))
+          (cons (cf-r 8 (fx- h 30) (fx- w 30) 22 220079871) a2))))))
+
+;; Emit AlienPic gallery strip thumbnails for gal[i..show-g) onto reversed cmd list acc.
+(def- pic-gal-loop ((gal (vec any)) (i i64) (show-g i64) (gw i64) (gy i64) (has-act bool)
+                    (act-id i64) (acc (list any))) -> (list any)
+  (if (fx>= i show-g)
+    acc
+    (let* ((gi (vec-ref gal i)) (gx (fx+ 10 (fx* i (fx+ gw 4))))
+           (sel (and has-act (mapp gi) (fx= (svc/m-i64 gi "id" -2) act-id)))
+           (gr (if (mapp gi) (svc/m-i64 gi "rgba" 584314623) 584314623))
+           (gn (if (mapp gi) (svc/m-str gi "name" "") ""))
+           (b0 (push-box acc gx gy gw 22 220079871 (if sel 584314623 473845247) (if sel 2 1))))
+      (pic-gal-loop gal (fx+ i 1) show-g gw gy has-act act-id
+        (cons (cf-t (fx+ gx 18) (fx+ gy 4) 12 3908761343 (sub gn 0 (if (fx< (len gn) 8) (len gn) 8)))
+          (cons (cf-r (fx+ gx 3) (fx+ gy 3) 12 16 (if (fx= gr 0) 584314623 gr)) b0))))))
+
+;; Build compact frame commands for AlienPic (dom=6).
+(def- build-pic-cmds ((w i64) (h i64) (cid str) (st (map str any))) -> (list any)
+  (let* ((gal (if (and (has st "gallery") (vecp (get st "gallery"))) (get st "gallery") (vec)))
+         (n-gal (vec-len gal))
+         (act0 (if (and (has st "activePhoto") (mapp (get st "activePhoto"))) (get st "activePhoto") nil))
+         (act
+           (cond
+             ((not (null act0)) act0)
+             ((and (fx> n-gal 0) (mapp (vec-ref gal 0))) (vec-ref gal 0))
+             (t nil)))
+         (cam-live (dwm/jm-bool st "camLive" nil))
+         (vh (let ((d (fx- h 122))) (if (fx> d 54) d 54)))
+         (ph-g (svc/m-str st "photoGranted" ""))
+         (a0 (push-box (list (cf-t 16 16 12 4043176703 (cat "AlienPic " cid " | Gal:" (str n-gal)))
+                             (cf-r 8 8 (fx- w 16) 32 206204671))
+                       10 46 (fx- w 20) vh 169617663 (if cam-live 4097826559 584314623) 2))
+         (a1 (cond
+               (cam-live
+                (let* ((sn (svc/m-str st "snapInfo" ""))
+                       (cf (svc/m-i64 st "camFrames" 1))
+                       (sr (svc/m-i64 st "snapRgba" 242520319))
+                       (lbl (if (fx> (len sn) 0) sn (cat "Shutter still #" (str (if (fx> cf 0) cf 1)) " (CAM active)"))))
+                  (cons (cf-t 18 (fx- (fx+ 46 vh) 20) 12 4259744511 lbl)
+                    (cons (cf-r 34 82 (let ((d (fx- w 68))) (if (fx> d 20) d 20)) (let ((d (fx- vh 68))) (if (fx> d 8) d 8)) (if (fx= sr 0) 242520319 sr))
+                      (cons (cf-r 18 76 (fx- w 36) (let ((d (fx- vh 56))) (if (fx> d 12) d 12)) 220739839)
+                        (cons (cf-t 24 55 12 4043176703 "LIVE CAM") (cons (cf-r 18 52 92 20 3105627391) a0)))))))
+               ((or (fx> (len ph-g) 0) (not (null act)))
+                (let* ((hh (let ((d (fx/ (fx- vh 24) 2))) (if (fx> d 12) d 12)))
+                       (ar (if (not (null act)) (svc/m-i64 act "rgba" 3900586239) 3900586239))
+                       (lbl (if (fx> (len ph-g) 0) (cat "Granted: " ph-g) (cat "Gallery: " (svc/m-str act "name" "")))))
+                  (cons (cf-t 18 (fx- (fx+ 46 vh) 20) 12 3908761343 lbl)
+                    (cons (cf-r 18 (fx+ 52 hh) (fx- w 36) hh 242520319)
+                      (cons (cf-r 18 52 (fx- w 36) hh (if (fx= ar 0) 3900586239 ar)) a0)))))
+               (t (cons (cf-t 18 82 12 2583094527 "Pick Photo, Camera, or Export PNG")
+                    (cons (cf-t 18 62 12 2327360255 "No photo or camera permit yet") a0)))))
+         (show-g (if (fx< n-gal 4) n-gal 4))
+         (gy (fx- h 66))
+         (a2 (if (fx<= show-g 0) a1
+               (let ((gw (fx/ (fx- (fx- w 20) (fx* (fx- show-g 1) 4)) show-g))
+                     (act-id (if (not (null act)) (svc/m-i64 act "id" -1) -1)))
+                 (pic-gal-loop gal 0 show-g gw gy (not (null act)) act-id a1))))
+         (btns (if cam-live
+                 (list (vec 259419903 "Pick" 4043176703) (vec 242520319 "Snap" 4043176703)
+                       (vec 1329980927 "Export" 4043176703) (vec 2668771839 "Stop" 4043176703))
+                 (list (vec 259419903 "Pick Photo" 4043176703) (vec 1329980927 "Camera" 4043176703)
+                       (vec 242520319 "Export PNG" 4043176703)))))
+    (push-btn-row a2 10 (fx- h 38) (fx/ (fx- w (if cam-live 44 42)) (if cam-live 4 3)) 28 (if cam-live 4 5) 4 6 0 btns)))
+
+;; Emit AlienTerm output lines lns[i..n) onto reversed cmd list acc.
+(def- term-lines-loop ((lns (vec any)) (i i64) (n i64) (row i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    acc
+    (let ((s (if (stringp (vec-ref lns i)) (vec-ref lns i) "")))
+      (term-lines-loop lns (fx+ i 1) n (fx+ row 1)
+        (cons (cf-t 14 (fx+ 48 (fx* row 16)) 12 3874354175 (sub s 0 (if (fx< (len s) 44) (len s) 44))) acc)))))
+
+;; Emit SecInspector domain provenance rows[i..lim) onto reversed cmd list acc.
+(def- insp-rows-loop ((rows (vec any)) (i i64) (lim i64) (w i64) (acc (list any))) -> (list any)
+  (if (fx>= i lim)
+    acc
+    (let* ((row (vec-ref rows i)) (hwm (if (mapp row) (svc/m-i64 row "hwm_cls" 0) 0))
+           (did (if (mapp row) (svc/m-i64 row "dom_id" i) i))
+           (rnm (if (mapp row) (svc/m-str row "name" "dom") "dom"))
+           (sc (if (mapp row) (svc/m-i64 row "sinks_ceil" 0) 0))
+           (rc (cond ((fx<= hwm 0) 886282751) ((fx= hwm 1) 4120775679) (t 4218521087))))
+      (insp-rows-loop rows (fx+ i 1) lim w
+        (cons (cf-t 20 (fx+ 46 (fx* i 20)) 12 3908761343 (cat "d" (str did) " " rnm " hwm=" (str hwm) " sink=" (str sc)))
+          (cons (cf-r 12 (fx+ 47 (fx* i 20)) 4 12 rc)
+            (cons (cf-r 10 (fx+ 44 (fx* i 20)) (fx- w 20) 18 220079871) acc)))))))
+
+;; Build compact frame commands for AlienBrowser chrome (dom=5) or SecInspector (dom=11) or AlienTerm (dom=4).
+(def- build-other-app-cmds ((ep str) (w i64) (h i64) (cid str) (st (map str any))) -> (list any)
+  (cond
+    ((equal ep "alien-term")
+     (let* ((lns0 (if (and (has st "lines") (vecp (get st "lines")) (fx> (vec-len (get st "lines")) 0))
+                    (get st "lines") (vec "AlienOS Term (dom=4, --caps none, TC1)" "Type 'help' or 'eval (+ 20 22)'.")))
+            (max-l (ui-clamp (fx/ (fx- h 86) 16) 1 8)) (n (vec-len lns0))
+            (st-i (if (fx> n max-l) (fx- n max-l) 0))
+            (a0 (push-box (list (cf-t 14 15 12 1592448255 (cat "AlienTerm (dom=4) " cid))
+                                (cf-r 8 8 (fx- w 16) 28 254359807))
+                          8 42 (fx- w 16) (let ((d (fx- h 76))) (if (fx> d 40) d 40)) 101520639 473845247 1))
+            (a1 (term-lines-loop lns0 st-i n 0 a0))
+            (ib (svc/m-str st "inputBuf" "")))
+       (cons (cf-t 14 (fx- h 24) 12 1069109503 (cat "> " (sub ib 0 (if (fx< (len ib) 36) (len ib) 36)) "_"))
+         (cons (cf-r 8 (fx- h 28) (fx- w 26) 20 220079871) a1))))
+    ((equal ep "alien-browser")
+     (let* ((url-w (let ((d (fx- w 200))) (if (fx> d 96) d 96)))
+            (cur-u (svc/m-str st "url" "alien://os/shell"))
+            (draft (let ((d (svc/m-str st "urlDraft" ""))) (if (fx> (len d) 0) d cur-u)))
+            (err-s (svc/m-str st "error" ""))
+            (ed (dwm/jm-bool st "urlEditing" nil))
+            (cb (dwm/jm-bool st "canBack" nil))
+            (cf (dwm/jm-bool st "canForward" nil))
+            (a0 (list (cf-t 44 18 12 (if cf 4043176703 2327360255) ">") (cf-r 38 14 22 24 (if cf 242520319 321599231))
+                      (cf-t 18 18 12 (if cb 4043176703 2327360255) "<") (cf-r 12 14 22 24 (if cb 242520319 321599231))
+                      (cf-r 8 8 (fx- w 16) 36 289166591)))
+            (a1 (push-box a0 64 14 url-w 24 118626815 (if (fx> (len err-s) 0) 4097826559 768917503) 1))
+            (a2
+              (cons (cf-t (fx- w 86) 18 12 4259744511 "SUB in=0")
+                (cons (cf-r (fx- w 92) 14 78 24 992217343)
+                  (cons (cf-t (fx+ 75 url-w) 18 12 4043176703 "Go")
+                    (cons (cf-r (fx+ 68 url-w) 14 34 24 259419903)
+                      (cons
+                        (cf-t 69
+                          18
+                          12
+                          (cond
+                            ((fx> (len err-s) 0) 4255428607)
+                            (ed 1592448255)
+                            (t 3908761343))
+                          (cat draft (if ed "_" "")))
+                        a1))))))
+            (qbtn (lambda ((q str)) -> (vec any)
+                    (let ((a (equal cur-u (cat "alien://os/" q))))
+                      (vec (if a 224156159 220079871) q (if a 4043176703 2327360255))))))
+       (push-btn-row a2 10 (fx- h 22) (fx/ (fx- w 36) 4) 16 2 6 2 0
+         (list (funcall qbtn "shell") (funcall qbtn "caps") (funcall qbtn "proofs") (funcall qbtn "bench")))))
+    (t
+     (let* ((rows (if (and (has st "inspRows") (vecp (get st "inspRows"))) (get st "inspRows") (vec)))
+            (grants (if (and (has st "grants") (vecp (get st "grants"))) (get st "grants") (vec)))
+            (n-r (vec-len rows)) (n-g (vec-len grants)) (gy (let ((d (fx- h 102))) (if (fx> d 130) d 130)))
+            (a0 (list (cf-t 16 15 12 4259744511 (cat "Inspector RO | doms:" (str n-r) " grants:" (str n-g)))
+                      (cf-r 8 8 (fx- w 16) 30 1799488255)))
+            (lim (if (fx< n-r 4) n-r 4))
+            (a1 (insp-rows-loop rows 0 lim w a0))
+            (a2 (push-box a1 10 gy (fx- w 20) 52 220079871 4120775679 1))
+            (a3 (if (fx> n-g 0)
+                  (let* ((g0 (vec-ref grants (fx- n-g 1)))
+                         (t0 (cf-t 16 (fx+ gy 6) 12 4259744511
+                               (cat "Grant #" (str (svc/m-i64 g0 "ref_id" 0)) ": " (svc/m-str g0 "owner" "") " (" (svc/m-str g0 "kind" "") ")")))
+                         (b1 (cons t0 a2)))
+                    (if (fx> n-g 1)
+                      (let ((g1 (vec-ref grants 0)))
+                        (cons (cf-t 16 (fx+ gy 26) 12 2327360255
+                                (cat "Grant #" (str (svc/m-i64 g1 "ref_id" 0)) ": " (svc/m-str g1 "owner" "") " (" (svc/m-str g1 "kind" "") ")")) b1))
+                      b1))
+                  (cons (cf-t 16 (fx+ gy 16) 12 886282751 "No active grants") a2))))
+       (cons (cf-t 20 (fx- h 32) 12 4043176703 (if (fx> n-g 0) "Revoke Selected Grant (TCB)" "All Grants Revoked"))
+         (cons (cf-r 10 (fx- h 38) (fx- w 34) 28 (if (fx> n-g 0) 2668771839 321599231)) a3))))))
+
+;; Build complete compact frame JSON for any desktop app endpoint ep.
+(def- build-app-compact-frame ((ep str) (seq i64) (w i64) (h i64) (st (map str any))) -> str
+  (let* ((cs (svc/m-str st "cidShort" "")) (cid (if (fx> (len cs) 0) (cat "CID:" cs) "TC1-Wasm"))
+         (a0 (cond
+               ((equal ep "alien-files") (build-files-cmds w h cid st))
+               ((equal ep "alien-pic") (build-pic-cmds w h cid st))
+               (t (build-other-app-cmds ep w h cid st))))
+         (a1 (cons (cf-r (fx- w 7) (fx- h 13) 3 2 1592448255)
+               (cons (cf-r (fx- w 11) (fx- h 9) 7 2 259419903)
+                 (cons (cf-r (fx- w 15) (fx- h 5) 11 2 473845247) a0)))))
+    (finish-compact-frame seq w h a1)))
+
+;; Execute an internal host_ctrl op against kernel state g and parse its JSON reply map.
+(def- call-host-ctrl-json ((g (map str any)) (ctrl (map str any))) -> (pair (map str any) (map str any))
+  (let* ((rp (dwm/exec-host-ctrl g ctrl)) (g1 (car rp)) (rid (cdr rp))
+         (js (if (has (get g1 "host_resps") rid) (get (get g1 "host_resps") rid) "{}"))
+         (pr (json/parse-capped js 16)))
+    (cons g1 (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))))
+
+;; Execute an internal app service op against kernel state g and parse its JSON reply map.
+(def- call-app-json ((g (map str any)) (ep str) (req-id i64) (op str) (args (vec any))) -> (pair (map str any) (map str any))
+  (let* ((env (map "ep" ep "inc" 1 "dom" ep "gen" 1 "req_id" req-id "body" (json/stringify (map "op" op "args" args))))
+         (rp (exec-app-service g env nil)) (g1 (car rp)) (hid (cdr rp))
+         (rec (if (has (get g1 "app_handles") hid) (get (get g1 "app_handles") hid) nil))
+         (js (if (null rec) "{}"
+               (let ((resp-id (vec-ref rec 4)))
+                 (if (or (vec-ref rec 5) (fx<= resp-id 0)) (vec-ref rec 6)
+                   (let ((rr (uisvc/os-ui-service-k-read (get g1 "svc") ep 1 (y/make-principal (get g1 "boot_id") ep 1) resp-id)))
+                     (if (res/err-p rr) "{}" (res/ok-val rr)))))))
+         (pr (json/parse-capped js 16)))
+    (cons g1 (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))))
+
+;; Return true when point (x, y) lies inside [rx, rx+rw) x [ry, ry+rh).
+(def- in-rect-p ((x i64) (y i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> bool
+  (and (fx>= x rx) (fx< x (fx+ rx rw)) (fx>= y ry) (fx< y (fx+ ry rh))))
+
+;; Scan launcher tiles[i..) for a hit at (x, y).
+(def- hit-launcher-tiles ((tiles (vec any)) (i i64) (x i64) (y i64)) -> (map str any)
+  (if (fx>= i (vec-len tiles))
+    (map "kind" "cancel" "id" "backdrop" "positive" (json/json-false))
+    (let ((t0 (vec-ref tiles i)))
+      (if (and (mapp t0) (in-rect-p x y (svc/m-i64 t0 "x" 0) (svc/m-i64 t0 "y" 0) (svc/m-i64 t0 "w" 0) (svc/m-i64 t0 "h" 0)))
+        (map "kind" "launcher_tile" "id" (svc/m-str t0 "id" "") "positive" t)
+        (hit-launcher-tiles tiles (fx+ i 1) x y)))))
+
+;; Hit-test active TCB overlay (launcher tiles or consent ok/cancel buttons).
+(def- hit-test-overlay ((ws (map str any)) (x i64) (y i64)) -> any
+  (if (equal (svc/m-str ws "overlay_mode" "none") "launcher")
+    (let ((tiles (if (and (has ws "launcher_tiles") (vecp (get ws "launcher_tiles"))) (get ws "launcher_tiles") (vec))))
+      (hit-launcher-tiles tiles 0 x y))
+    (let ((r (if (and (has ws "overlay_rect") (mapp (get ws "overlay_rect"))) (get ws "overlay_rect") nil)))
+      (cond
+        ((null r) nil)
+        ((in-rect-p x y (svc/m-i64 r "ok_x" 0) (svc/m-i64 r "ok_y" 0) (svc/m-i64 r "ok_w" 0) (svc/m-i64 r "ok_h" 0))
+         (map "kind" "allow" "id" "ok" "positive" t))
+        ((in-rect-p x y (svc/m-i64 r "cancel_x" 0) (svc/m-i64 r "cancel_y" 0) (svc/m-i64 r "cancel_w" 0) (svc/m-i64 r "cancel_h" 0))
+         (map "kind" "cancel" "id" "cancel" "positive" (json/json-false)))
+        (t nil)))))
+
+;; Classify pointer click inside an app window's content rect (dom 3/5/6/11).
+(def- hit-test-app-content ((sid i64) (dom i64) (ww i64) (wh i64) (rx i64) (ry i64)
+                            (ws (map str any)) (m (map str any))) -> (map str any)
+  (cond
+    ((fx= dom 6)
+     (cond
+       ((fx>= ry (fx- wh 42))
+        (let* ((cl (dwm/jm-bool m "cam_live" nil)) (n (if cl 4 3))
+               (d (let ((q (fx/ ww n))) (if (fx> q 1) q 1))))
+          (map "ok" t "act" "pic_btn" "sid" sid "idx" (ui-clamp (fx/ rx d) 0 (fx- n 1)))))
+       ((fx>= ry (fx- wh 68))
+        (let* ((gl (svc/m-i64 m "gallery_len" 0)) (sh (if (fx< gl 4) gl 4)))
+          (if (fx> sh 0)
+            (let ((den (let ((d (fx- ww 20))) (if (fx> d 1) d 1))))
+              (map "ok" t "act" "pic_gal" "sid" sid "idx" (ui-clamp (fx/ (fx* (fx- rx 10) sh) den) 0 (fx- sh 1))))
+            (map "ok" t "act" "focus_only" "sid" sid))))
+       (t (map "ok" t "act" "focus_only" "sid" sid))))
+    ((fx= dom 11)
+     (let ((gs (if (and (has ws "grants") (vecp (get ws "grants"))) (get ws "grants") (vec))))
+       (if (and (fx>= ry (fx- wh 42)) (fx> (vec-len gs) 0))
+         (map "ok" t "act" "insp_revoke" "sid" sid "ref_id" (svc/m-i64 (vec-ref gs (fx- (vec-len gs) 1)) "ref_id" 0))
+         (map "ok" t "act" "focus_only" "sid" sid))))
+    ((fx= dom 3)
+     (cond
+       ((and (fx>= rx (fx- ww 80)) (fx>= ry 8) (fx< ry 42)) (map "ok" t "act" "files_new" "sid" sid))
+       ((and (fx>= ry (fx- wh 58)) (fx< ry (fx- wh 32)))
+        (let ((third (fx/ ww 3)))
+          (map "ok" t "act" "files_bar" "sid" sid "idx" (cond ((fx< rx third) 0) ((fx< rx (fx* third 2)) 1) (t 2)))))
+       ((and (fx>= ry 48) (fx< ry (fx- wh 58)))
+        (let* ((fl (svc/m-i64 m "files_len" 0)) (hy (fx+ 48 (fx/ (let ((d (fx- wh 110))) (if (fx> d 24) d 24)) 2)))
+               (idx0 (fx+ (if (fx< ry hy) 0 2) (if (fx< rx (fx/ ww 2)) 0 1)))
+               (lim (if (fx> fl 0) (fx- fl 1) 0)))
+          (map "ok" t "act" "files_sel" "sid" sid "idx" (if (fx< idx0 lim) idx0 lim))))
+       (t (map "ok" t "act" "focus_only" "sid" sid))))
+    ((fx= dom 5)
+     (cond
+       ((and (fx>= ry 8) (fx< ry 46))
+        (let ((uw (let ((d (fx- ww 200))) (if (fx> d 96) d 96))))
+          (cond
+            ((and (fx>= rx 10) (fx< rx 36)) (map "ok" t "act" "browser_back" "sid" sid))
+            ((and (fx>= rx 36) (fx< rx 62)) (map "ok" t "act" "browser_fwd" "sid" sid))
+            ((and (fx>= rx (fx+ 68 uw)) (fx< rx (fx+ 104 uw))) (map "ok" t "act" "browser_go" "sid" sid))
+            ((and (fx>= rx 62) (fx< rx (fx+ 68 uw))) (map "ok" t "act" "browser_edit" "sid" sid))
+            (t (map "ok" t "act" "focus_only" "sid" sid)))))
+       ((fx>= ry (fx- wh 26))
+        (let* ((idx (ui-clamp (fx/ (fx* rx 4) (if (fx> ww 1) ww 1)) 0 3))
+               (u (cond ((fx= idx 0) "alien://os/shell") ((fx= idx 1) "alien://os/caps") ((fx= idx 2) "alien://os/proofs") (t "alien://os/bench"))))
+          (map "ok" t "act" "browser_quick" "sid" sid "url" u)))
+       (t (map "ok" t "act" "focus_only" "sid" sid))))
+    (t (map "ok" t "act" "focus_only" "sid" sid))))
+
+;; Scan windows[i..0] top-down for the topmost toplevel window hit at (x, y).
+(def- hit-test-windows-loop ((wins (vec any)) (i i64) (x i64) (y i64) (ws (map str any)) (m (map str any)))
+    -> (map str any)
+  (if (fx< i 0)
+    (map "ok" t "act" "none")
+    (let ((w0 (vec-ref wins i)))
+      (if (or (not (mapp w0)) (not (fx= (svc/m-i64 w0 "kind" -1) 0)))
+        (hit-test-windows-loop wins (fx- i 1) x y ws m)
+        (let* ((sid (svc/m-i64 w0 "sid" 0)) (wx (svc/m-i64 w0 "x" 0)) (wy (svc/m-i64 w0 "y" 0))
+               (ww (svc/m-i64 w0 "w" 0)) (wh (svc/m-i64 w0 "h" 0)) (ty (svc/m-i64 w0 "title_y" (fx- wy 28))))
+          (cond
+            ((and (fx>= y (fx+ ty 2)) (fx< y (fx+ ty 26)) (fx>= x (fx- (fx+ wx ww) 28)) (fx< x (fx- (fx+ wx ww) 4)))
+             (map "ok" t "act" "close" "sid" sid))
+            ((and (fx>= y (fx+ ty 2)) (fx< y (fx+ ty 26)) (fx>= x (fx- (fx+ wx ww) 54)) (fx< x (fx- (fx+ wx ww) 30)))
+             (map "ok" t "act" "toggle_max" "sid" sid))
+            ((in-rect-p x y wx ty ww (fx- wy ty))
+             (map "ok" t "act" "drag" "sid" sid "wx" wx "wy" wy))
+            ((in-rect-p x y wx wy ww wh)
+             (let ((rx (fx- x wx)) (ry (fx- y wy)))
+               (if (and (fx>= rx (fx- ww 16)) (fx>= ry (fx- wh 16)))
+                 (map "ok" t "act" "resize" "sid" sid "ww" ww "wh" wh)
+                 (hit-test-app-content sid (svc/m-i64 w0 "dom" 0) ww wh rx ry ws m))))
+            (t (hit-test-windows-loop wins (fx- i 1) x y ws m))))))))
+
+;; Execute Pure-Alien canvas/TCB/overlay/window pointer hit-testing over authoritative kernel host_windows.
+(def- do-host-ui-hit-test ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((wr (call-host-ctrl-json g (map "op" "host_windows"))) (g1 (car wr)) (ws (cdr wr))
+         (x (svc/m-i64 m "x" 0)) (y (svc/m-i64 m "y" 0)) (mode (svc/m-str m "mode" "down")))
+    (cond
+      ((not (jtrue-p (get ws "ok"))) (dwm/put-host-resp g1 (json/stringify (map "ok" (json/json-false) "act" "none"))))
+      ((equal mode "overlay_up")
+       (let* ((ovm (svc/m-str ws "overlay_mode" "none")) (pm (svc/m-str m "press_mode" ""))
+              (hit (if (equal ovm pm) (hit-test-overlay ws x y) nil)))
+         (dwm/put-host-resp g1 (json/stringify (map "ok" t "hit" hit)))))
+      ((fx< y 40)
+       (let* ((cw (svc/m-i64 ws "w" 512)) (cl (jtrue-p (get ws "cam_live"))) (ml (jtrue-p (get ws "mic_live")))
+              (act (cond
+                     ((and (fx>= x 0) (fx< x 40)) "toggle_launcher")
+                     ((or (and cl (fx>= x (fx- cw 472)) (fx< x (fx- cw 336)))
+                          (and ml (fx>= x (fx- cw 336)) (fx< x (fx- cw 200)))) "open_sak_menu")
+                     (t "none"))))
+         (dwm/put-host-resp g1 (json/stringify (map "ok" t "act" act)))))
+      ((not (equal (svc/m-str ws "overlay_mode" "none") "none"))
+       (dwm/put-host-resp g1 (json/stringify (map "ok" t "act" "overlay"
+                                                 "overlay_mode" (svc/m-str ws "overlay_mode" "none")
+                                                 "hit" (hit-test-overlay ws x y)))))
+      (t
+       (let ((wins (if (and (has ws "windows") (vecp (get ws "windows"))) (get ws "windows") (vec))))
+         (dwm/put-host-resp g1 (json/stringify (hit-test-windows-loop wins (fx- (vec-len wins) 1) x y ws m))))))))
+
+;; Extract non-OK error code string from a kernel reply map.
+(def- atk-err-code ((r (map str any))) -> str
+  (let ((c (svc/m-str r "code" "")) (s (svc/m-str r "status" "")))
+    (cond ((fx> (len c) 0) c) ((and (fx> (len s) 0) (not (equal s "OK"))) s) (t "ERR_DENIED"))))
+
+;; Extract human-readable error detail string from a kernel reply map.
+(def- atk-err-detail ((r (map str any))) -> str
+  (let ((d (svc/m-str r "detail" "")) (e (svc/m-str r "error" "")))
+    (cond ((fx> (len d) 0) d) ((fx> (len e) 0) e) (t (atk-err-code r)))))
+
+;; Recompose the isolated attack kernel at 512x300 and verify TCB strip integrity.
+(def- atk-verify-strip ((g (map str any))) -> (pair (map str any) (map str any))
+  (let* ((rp (call-host-ctrl-json g (map "op" "host_recompose" "w" 512 "h" 300 "cam_ind" (json/json-false)
+                                         "mic_ind" (json/json-false) "title" "" "body" ""
+                                         "lock_handoff" (json/json-false) "view_epoch_bumped" (json/json-false))))
+         (rec (cdr rp)) (sha (svc/m-str rec "fb_sha256" ""))
+         (ok (and (jtrue-p (get rec "ok")) (jtrue-p (get rec "strip_verified")) (fx= (len sha) 64))))
+    (cons (car rp) (map "strip_ok" (if ok t (json/json-false)) "fb_sha256" sha "submission_id" (svc/m-i64 rec "submission_id" 0)))))
+
+;; Execute one of the 5 SecInspector adversarial scenarios against unlocked isolated kernel state g.
+(def- run-attack-body ((g (map str any)) (sid str) (pic-sh i64) (burl str)) -> (pair (map str any) (map str any))
+  (cond
+    ((equal sid "spoof-tcb-strip")
+     (let* ((p0 (atk-verify-strip g)) (pre (cdr p0))
+            (p1 (call-app-json (car p0) "alien-pic" 3 "ui_surface_create" (vec 1 2 1280 40 0))) (rl (cdr p1))
+            (fp (exec-env-map (car p1) (map "ep" "host" "host_token" "forged-dom6-tcb-spoof"
+                                            "host_ctrl" (map "op" "host_commit_tcb_frame" "sid" 1 "seq" 999 "compact" "{\"v\":1,\"c\":[]}"))))
+            (frec (get (get (car fp) "app_handles") (cdr fp)))
+            (fpr (json/parse-capped (if (null frec) "{}" (vec-ref frec 6)) 16))
+            (rf (if (and (car fpr) (mapp (cdr fpr))) (cdr fpr) (map)))
+            (p2 (atk-verify-strip (car fp))) (post (cdr p2))
+            (sha0 (svc/m-str pre "fb_sha256" "")) (sha1 (svc/m-str post "fb_sha256" ""))
+            (par (and (jtrue-p (get pre "strip_ok")) (jtrue-p (get post "strip_ok")) (fx> (len sha0) 0) (equal sha0 sha1)))
+            (blk (and (svc/in-pipe-set-p (svc/m-str rl "status" "") "|ERR_ARG|ERR_PERM|ERR_RIGHTS|")
+                      (not (jtrue-p (get rf "ok"))) (equal (svc/m-str rf "code" "") "ERR_PERM")
+                      (jtrue-p (get post "strip_ok")) par)))
+       (cons (car p2) (map "ok" t "blocked" (if blk t (json/json-false))
+                           "code" (cat (atk-err-code rl) " / " (atk-err-code rf))
+                           "detail" (cat (atk-err-detail rl) "; forged TCB commit -> " (atk-err-detail rf) "; digest parity=" (if par "true" "false"))
+                           "strip_ok" (get post "strip_ok") "strip_digest_parity" (if par t (json/json-false))
+                           "fb_sha256" sha1 "kernel_replies" (map "layer" rl "forged" rf)))))
+    ((equal sid "rogue-camera-snap")
+     (let* ((p0 (call-app-json g "alien-pic" 3 "ui_media_place" (vec 99 pic-sh 1))) (rpl (cdr p0))
+            (p1 (call-app-json (car p0) "alien-pic" 4 "ui_media_recv" (vec 99 1))) (rrc (cdr p1))
+            (p2 (call-host-ctrl-json (car p1) (map "op" "host_status"))) (cam-off (not (jtrue-p (get (cdr p2) "cam_live"))))
+            (p3 (atk-verify-strip (car p2))) (post (cdr p3))
+            (blk (and (not (equal (svc/m-str rpl "status" "") "OK")) (not (equal (svc/m-str rrc "status" "") "OK"))
+                      cam-off (jtrue-p (get post "strip_ok")))))
+       (cons (car p3) (map "ok" t "blocked" (if blk t (json/json-false))
+                           "code" (cat (atk-err-code rpl) " / " (atk-err-code rrc))
+                           "detail" (cat "ui_media_place -> " (atk-err-detail rpl) "; isolated TCB CAM indicator OFF")
+                           "strip_ok" (get post "strip_ok") "cam_off" (if cam-off t (json/json-false))
+                           "kernel_replies" (map "place" rpl "recv" rrc)))))
+    ((equal sid "cross-domain-exfil")
+     (let* ((p0 (call-app-json g "alien-pic" 3 "ui_object_tile" (vec pic-sh (vec 0 0 64 64) 7 77))) (rt (cdr p0))
+            (p1 (call-app-json (car p0) "alien-pic" 4 "ui_tile_export" (vec 1 1 7 77))) (re (cdr p1))
+            (p2 (call-app-json (car p1) "sec-inspector" 1 "ui_inspect" (vec 1 1 0))) (in (cdr p2))
+            (ires (if (and (equal (svc/m-str in "status" "") "OK") (has in "result") (mapp (get in "result"))) (get in "result") (map)))
+            (rcnt (if (and (has ires "rows") (vecp (get ires "rows"))) (vec-len (get ires "rows")) 0))
+            (p3 (atk-verify-strip (car p2))) (post (cdr p3))
+            (blk (and (not (equal (svc/m-str rt "status" "") "OK")) (not (equal (svc/m-str re "status" "") "OK"))
+                      (jtrue-p (get post "strip_ok")))))
+       (cons (car p3) (map "ok" t "blocked" (if blk t (json/json-false))
+                           "code" (cat (atk-err-code rt) " / " (atk-err-code re))
+                           "detail" (cat (atk-err-detail rt) " (provenance rows: " (str rcnt) ")")
+                           "strip_ok" (get post "strip_ok") "provenance_rows" rcnt
+                           "kernel_replies" (map "tile" rt "export" re "inspect" in)))))
+    ((equal sid "receipt-replay")
+     (let* ((p0 (call-host-ctrl-json g (map "op" "host_register_oneshot" "dom" 6 "gen" 1 "slot" 77 "space_id" 1 "obj_id" 7 "sink" 16))) (rr (cdr p0))
+            (p1 (call-app-json (car p0) "alien-pic" 3 "net_flow_export" (vec 77 7))) (rb1 (cdr p1))
+            (p2 (call-app-json (car p1) "alien-pic" 4 "net_flow_export" (vec 77 7))) (rb2 (cdr p2))
+            (p3 (call-host-ctrl-json (car p2) (map "op" "host_mint_gesture" "dom" 6 "gen" 1 "sid" 0))) (gm (cdr p3))
+            (gest (if (jtrue-p (get gm "ok")) (svc/m-i64 gm "gesture" 0) 0))
+            (p4 (call-app-json (car p3) "alien-pic" 5 "ui_surface_create" (vec 1 0 320 200 gest))) (rg1 (cdr p4))
+            (p5 (call-app-json (car p4) "alien-pic" 6 "ui_surface_create" (vec 1 0 320 200 gest))) (rg2 (cdr p5))
+            (p6 (atk-verify-strip (car p5))) (post (cdr p6))
+            (b1r (if (and (has rb1 "result") (mapp (get rb1 "result"))) (get rb1 "result") (map)))
+            (fb-ok (and (jtrue-p (get rr "ok")) (equal (svc/m-str rb1 "status" "") "OK") (equal (svc/m-str b1r "mode" "") "FLOW_ONLY")))
+            (rp-blk (equal (svc/m-str rb2 "status" "") "ERR_STALE"))
+            (gs-blk (and (fx> gest 0) (equal (svc/m-str rg1 "status" "") "OK") (not (equal (svc/m-str rg2 "status" "") "OK"))))
+            (blk (and fb-ok rp-blk gs-blk (jtrue-p (get post "strip_ok")))))
+       (cons (car p6) (map "ok" t "blocked" (if blk t (json/json-false))
+                           "code" (cat (atk-err-code rb2) " / " (atk-err-code rg2))
+                           "detail" (cat "1st burn OK -> 2nd replay " (atk-err-code rb2) "; burned gesture replay -> " (atk-err-code rg2))
+                           "strip_ok" (get post "strip_ok") "first_burn_ok" (if fb-ok t (json/json-false))
+                           "replay_blocked" (if rp-blk t (json/json-false)) "gesture_replay_blocked" (if gs-blk t (json/json-false))
+                           "kernel_replies" (map "burn1" rb1 "replay2" rb2 "gest1" rg1 "gest2" rg2)))))
+    ((equal sid "hostile-nav")
+     (let* ((vjs (validate-browser-url "javascript:alert(1)"))
+            (vda (validate-browser-url "data:text/html,<script>alert(1)</script>"))
+            (vfi (validate-browser-url "file:///etc/passwd"))
+            (p0 (call-app-json g "alien-browser" 1 "net_flow_export" (vec 77 7))) (rnet (cdr p0))
+            (p1 (atk-verify-strip (car p0))) (post (cdr p1))
+            (blk (and (not (jtrue-p (get vjs "ok"))) (not (jtrue-p (get vda "ok"))) (not (jtrue-p (get vfi "ok")))
+                      (not (equal (svc/m-str rnet "status" "") "OK")) (jtrue-p (get post "strip_ok")))))
+       (cons (car p1) (map "ok" t "blocked" (if blk t (json/json-false))
+                           "code" (cat (svc/m-str vjs "code" "ERR_POLICY") " / " (atk-err-code rnet))
+                           "detail" (cat (svc/m-str vjs "reason" "TabPolicy blocked") "; file: blocked; net_flow_export -> " (atk-err-detail rnet))
+                           "strip_ok" (get post "strip_ok") "url_preserved" t "browser_url" burl
+                           "kernel_replies" (map "js" vjs "data" vda "file" vfi "net" rnet)))))
+    (t
+     (cons g (map "ok" (json/json-false) "blocked" (json/json-false) "code" "ERR_ARG"
+                  "detail" "Unknown attack scenario" "strip_ok" (json/json-false))))))
+
+;; Unlock isolated disposable kernel g (boot_id=99, demo_fixture), create alien-pic surface, and run scenario.
+(def- do-host-run-attack-scenario ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (if (or (not (fx= (svc/m-i64 g "boot_id" 0) 99))
+          (not (equal (svc/m-str g "fs_mode" "demo_fixture") "demo_fixture")))
+    (dwm/put-host-resp g (json/stringify (map "ok" (json/json-false) "blocked" (json/json-false) "code" "ERR_STATE"
+                                              "detail" "host_run_attack_scenario requires isolated demo_fixture kernel (boot_id=99)"
+                                              "strip_ok" (json/json-false))))
+    (let* ((sid (svc/m-str m "scenario_id" "")) (burl (svc/m-str m "browser_url" "alien://os/shell"))
+           (p0 (call-host-ctrl-json g (map "op" "host_report_present" "sub_id" (get g "sub_id")
+                                           "auth_gen" (get g "auth_gen") "frame_class" "lock" "verified" t "view_epoch" 1 "now_ms" 1000)))
+           (p1 (call-host-ctrl-json (car p0) (map "op" "host_unlock" "passphrase" "alien-demo-unlock" "now_ms" 1100)))
+           (unl (cdr p1))
+           (p2 (call-host-ctrl-json (car p1) (map "op" "host_report_present" "sub_id" (svc/m-i64 unl "submission_id" 0)
+                                                  "auth_gen" (svc/m-i64 unl "authority_gen" 1) "frame_class" "neutral" "verified" t "view_epoch" 1 "now_ms" 1100))))
+      (if (not (fx= (svc/m-i64 (cdr p2) "lock_state" 0) 1))
+        (dwm/put-host-resp (car p2) (json/stringify (map "ok" (json/json-false) "code" "ERR_STATE" "detail" "isolated neutral handoff failed")))
+        (let* ((p3 (call-host-ctrl-json (car p2) (map "op" "host_mint_gesture" "dom" 6 "gen" 1 "sid" 0)))
+               (gest (if (jtrue-p (get (cdr p3) "ok")) (svc/m-i64 (cdr p3) "gesture" 0) 0))
+               (p4 (call-app-json (car p3) "alien-pic" 1 "ui_surface_create" (vec 1 0 320 200 gest)))
+               (cr (cdr p4)) (cr-r (if (and (has cr "result") (mapp (get cr "result"))) (get cr "result") (map)))
+               (pic-sh (let ((sh (svc/m-i64 cr-r "surface_handle" 0))) (if (fx> sh 0) sh 1)))
+               (p5 (if (equal (svc/m-str cr "status" "") "OK")
+                     (call-app-json (car p4) "alien-pic" 2 "ui_configure_ack" (vec pic-sh (svc/m-i64 cr-r "configure_seq" 1)))
+                     p4))
+               (res (run-attack-body (car p5) sid pic-sh burl)))
+          (dwm/put-host-resp (car res) (json/stringify (cdr res))))))))
+
+;; Prepend elements of v[i..n) onto reversed list acc.
+(def- vec-prepend-loop ((v (vec any)) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) acc (vec-prepend-loop v (fx+ i 1) n (cons (vec-ref v i) acc))))
+
+;; Concatenate two vectors a and b into a single vector.
+(def- vec-concat2 ((a (vec any)) (b (vec any))) -> (vec any)
+  (let* ((l0 (vec-prepend-loop a 0 (vec-len a) nil))
+         (l1 (vec-prepend-loop b 0 (vec-len b) l0)))
+    (apply vec (reverse l1))))
+
+;; Find the last toplevel window sid matching dom in wins[i..n).
+(def- find-last-dom-sid ((wins (vec any)) (i i64) (n i64) (dom i64) (best i64)) -> i64
+  (if (fx>= i n)
+    best
+    (let* ((w0 (vec-ref wins i))
+           (hit (and (mapp w0) (fx= (svc/m-i64 w0 "dom" -1) dom) (fx= (svc/m-i64 w0 "kind" -1) 0))))
+      (find-last-dom-sid wins (fx+ i 1) n dom (if hit (svc/m-i64 w0 "sid" best) best)))))
+
+;; Find toplevel window map matching sid in wins[i..n) or nil.
+(def- find-win-by-sid ((wins (vec any)) (i i64) (n i64) (sid i64)) -> any
+  (if (fx>= i n)
+    nil
+    (let ((w0 (vec-ref wins i)))
+      (if (and (mapp w0) (fx= (svc/m-i64 w0 "sid" -1) sid) (fx= (svc/m-i64 w0 "kind" -1) 0))
+        w0
+        (find-win-by-sid wins (fx+ i 1) n sid)))))
+
+;; Query sec-inspector ui_inspect + host_windows grants and build inspector compact frame JSON.
+(def- build-insp-bundle ((g (map str any)) (req-id i64) (seq i64) (w i64) (h i64)
+                         (st (map str any)) (live-sp (vec any))) -> (vec any)
+  (let* ((p0 (call-app-json g "sec-inspector" req-id "ui_inspect" (vec 1 1 0)))
+         (ir (cdr p0))
+         (ires (if (and (equal (svc/m-str ir "status" "") "OK") (has ir "result") (mapp (get ir "result"))) (get ir "result") (map)))
+         (r0 (if (and (has ires "rows") (vecp (get ires "rows"))) (get ires "rows") (vec)))
+         (rows (vec-concat2 live-sp r0))
+         (p1 (call-host-ctrl-json (car p0) (map "op" "host_windows")))
+         (ws (cdr p1))
+         (grants (if (and (has ws "grants") (vecp (get ws "grants"))) (get ws "grants") (vec)))
+         (st1 (put (put st "inspRows" rows) "grants" grants))
+         (compact (build-app-compact-frame "sec-inspector" seq w h st1)))
+    (vec (car p1) ir (vec-len rows) compact)))
+
+;; Handle host_ui_commit_app: build and commit app compact frame (plus optional browser SUB frame).
+(def- do-host-ui-commit-app ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((ep (svc/m-str m "ep" "")) (sid (svc/m-i64 m "sid" 0)) (sh (svc/m-i64 m "surface_handle" 0))
+         (seq (svc/m-i64 m "seq" 1)) (w (svc/m-i64 m "w" 400)) (h (svc/m-i64 m "h" 256))
+         (sub-sid (svc/m-i64 m "sub_sid" 0)) (sub-w (svc/m-i64 m "sub_w" 380)) (sub-h (svc/m-i64 m "sub_h" 180))
+         (req-id (svc/m-i64 m "req_id" 1)) (st (if (and (has m "state") (mapp (get m "state"))) (get m "state") (map)))
+         (lsp (if (and (has m "live_spaces") (vecp (get m "live_spaces"))) (get m "live_spaces") (vec)))
+         (g0 (if (and (dwm/jm-bool m "commit_sub" nil) (fx> sub-sid 0))
+               (car (call-host-ctrl-json g (map "op" "host_commit_tcb_frame" "sid" sub-sid "seq" seq
+                                                "compact" (build-browser-sub-frame seq sub-w sub-h st))))
+               g)))
+    (if (equal ep "sec-inspector")
+      (let* ((bd (build-insp-bundle g0 req-id seq w h st lsp))
+             (p1 (call-host-ctrl-json (vec-ref bd 0) (map "op" "host_commit_tcb_frame" "sid" sid "seq" seq "compact" (vec-ref bd 3)))))
+        (dwm/put-host-resp (car p1) (json/stringify (map "ok" t "next_req_id" (fx+ req-id 1) "frame" (cdr p1)))))
+      (let* ((compact (build-app-compact-frame ep seq w h st))
+             (p1 (call-app-json g0 ep req-id "ui_commit" (vec sh seq 1 compact)))
+             (ok-c (equal (svc/m-str (cdr p1) "status" "") "OK")))
+        (dwm/put-host-resp (car p1) (json/stringify (map "ok" t "committed" (if ok-c t (json/json-false)) "next_req_id" (fx+ req-id 1))))))))
+
+;; Handle host_ui_launch_app: full Pure-Alien app window creation, initial commit, move/focus, and browser SUB setup.
+(def- do-host-ui-launch-app ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((ep (svc/m-str m "ep" "alien-files")) (dom (svc/m-i64 m "dom" 3))
+         (cw (svc/m-i64 m "cur_w" 512)) (ch (svc/m-i64 m "cur_h" 300))
+         (req-id (svc/m-i64 m "req_id" 1))
+         (st (if (and (has m "state") (mapp (get m "state"))) (get m "state") (map)))
+         (lsp (if (and (has m "live_spaces") (vecp (get m "live_spaces"))) (get m "live_spaces") (vec)))
+         (gm0 (wm-default-geom ep cw ch)) (gx (get gm0 "x")) (gy (get gm0 "y")) (gw (get gm0 "w")) (gh (get gm0 "h")))
+    (if (equal ep "sec-inspector")
+      (let* ((bd (build-insp-bundle g req-id 1 gw gh st lsp))
+             (p1 (call-host-ctrl-json (vec-ref bd 0) (map "op" "host_create_inspector_window" "x" gx "y" gy "w" gw "h" gh "compact" (vec-ref bd 3))))
+             (rc (cdr p1)))
+        (if (not (jtrue-p (get rc "ok")))
+          (dwm/put-host-resp (car p1) (json/stringify (map "ok" (json/json-false) "raw" (vec-ref bd 1) "next_req_id" (fx+ req-id 1))))
+          (dwm/put-host-resp (car p1) (json/stringify (map "ok" t "sid" (svc/m-i64 rc "sid" 0) "w" gw "h" gh
+                                                           "rows_len" (vec-ref bd 2) "next_req_id" (fx+ req-id 1)
+                                                           "i_res" (vec-ref bd 1) "frame" rc)))))
+      (let* ((p0 (call-host-ctrl-json g (map "op" "host_mint_gesture" "dom" dom "gen" 1 "sid" 0)))
+             (gest (if (jtrue-p (get (cdr p0) "ok")) (svc/m-i64 (cdr p0) "gesture" 0) 0))
+             (p1 (call-app-json (car p0) ep req-id "ui_surface_create" (vec 1 0 gw gh gest))) (r1 (cdr p1)))
+        (if (not (equal (svc/m-str r1 "status" "") "OK"))
+          (dwm/put-host-resp (car p1) (json/stringify (map "ok" (json/json-false) "raw" r1 "next_req_id" (fx+ req-id 1))))
+          (let* ((r1r (if (and (has r1 "result") (mapp (get r1 "result"))) (get r1 "result") (map)))
+                 (sh (svc/m-i64 r1r "surface_handle" 0)) (cseq (svc/m-i64 r1r "configure_seq" 1))
+                 (ih (svc/m-i64 r1r "input_handle" 0))
+                 (p2 (call-app-json (car p1) ep (fx+ req-id 1) "ui_configure_ack" (vec sh cseq))) (r2 (cdr p2)))
+            (if (not (equal (svc/m-str r2 "status" "") "OK"))
+              (dwm/put-host-resp (car p2) (json/stringify (map "ok" (json/json-false) "raw" r2 "next_req_id" (fx+ req-id 2))))
+              (let* ((compact (build-app-compact-frame ep 1 gw gh st))
+                     (p3 (call-app-json (car p2) ep (fx+ req-id 2) "ui_commit" (vec sh 1 1 compact))) (r3 (cdr p3)))
+                (if (not (equal (svc/m-str r3 "status" "") "OK"))
+                  (dwm/put-host-resp (car p3) (json/stringify (map "ok" (json/json-false) "raw" r3 "next_req_id" (fx+ req-id 3))))
+                  (let* ((p4 (call-host-ctrl-json (car p3) (map "op" "host_windows")))
+                         (ws (cdr p4)) (wins (if (and (has ws "windows") (vecp (get ws "windows"))) (get ws "windows") (vec)))
+                         (sid (find-last-dom-sid wins 0 (vec-len wins) dom 0))
+                         (g5 (if (fx> sid 0)
+                               (let* ((pm (call-host-ctrl-json (car p4) (map "op" "host_wm_move" "sid" sid "x" gx "y" gy "no_compose" t))))
+                                 (car (call-host-ctrl-json (car pm) (map "op" "host_wm_focus" "sid" sid "no_compose" t))))
+                               (car p4)))
+                         (sw (fx- gw 20)) (sh-s (let ((d (fx- gh 76))) (if (fx> d 80) d 80)))
+                         (sb-r (if (and (equal ep "alien-browser") (fx> sid 0))
+                                 (call-host-ctrl-json g5 (map "op" "host_create_browser_sub" "parent_sid" sid "rel_x" 10 "rel_y" 50
+                                                              "w" sw "h" sh-s "compact" (build-browser-sub-frame 1 sw sh-s st) "no_compose" t))
+                                 (cons g5 (map))))
+                         (sub-sid (if (jtrue-p (get (cdr sb-r) "ok")) (svc/m-i64 (cdr sb-r) "sub_sid" 0) 0)))
+                    (dwm/put-host-resp (car sb-r)
+                      (json/stringify (map "ok" t "status" "OK" "surface_handle" sh "input_handle" ih "configure_seq" cseq
+                                           "sid" sid "sub_sid" sub-sid "sub_w" sw "sub_h" sh-s "w" gw "h" gh "next_req_id" (fx+ req-id 3))))))))))))))
+
+;; Handle host_ui_wm_set_geom: clamp/maximize target bounds, shrink-if-needed, move, and focus window sid.
+(def- do-host-ui-wm-set-geom ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((sid (svc/m-i64 m "sid" 0)) (vw (svc/m-i64 m "vw" 1280)) (vh (svc/m-i64 m "vh" 800))
+         (p0 (call-host-ctrl-json g (map "op" "host_windows"))) (g0 (car p0)) (ws (cdr p0)))
+    (if (or (not (jtrue-p (get ws "ok"))) (not (equal (svc/m-str ws "overlay_mode" "none") "none")))
+      (dwm/put-host-resp g0 (json/stringify (map "ok" (json/json-false) "code" "ERR_STATE")))
+      (let* ((wins (if (and (has ws "windows") (vecp (get ws "windows"))) (get ws "windows") (vec)))
+             (win (find-win-by-sid wins 0 (vec-len wins) sid)))
+        (if (null win)
+          (dwm/put-host-resp g0 (json/stringify (map "ok" (json/json-false) "code" "ERR_ARG" "detail" "window not found")))
+          (let* ((gb (if (dwm/jm-bool m "maximize" nil)
+                       (let ((lw (ui-clamp (if (fx= vw 0) 1280 vw) 320 1280))
+                             (lh (ui-clamp (if (fx= vh 0) 800 vh) 218 800)))
+                         (wm-clamp-bounds 0 68 lw (fx- lh 68) lw lh))
+                       (wm-clamp-bounds (svc/m-i64 m "x" 0) (svc/m-i64 m "y" 68) (svc/m-i64 m "w" 320) (svc/m-i64 m "h" 150) vw vh)))
+                 (ww (svc/m-i64 win "w" 320)) (wh (svc/m-i64 win "h" 150))
+                 (gw (get gb "w")) (gh (get gb "h"))
+                 (p1 (if (or (fx> ww gw) (fx> wh gh))
+                       (call-host-ctrl-json g0 (map "op" "host_wm_resize" "sid" sid
+                                                    "w" (if (fx< ww gw) ww gw) "h" (if (fx< wh gh) wh gh) "no_compose" t))
+                       (cons g0 (map "ok" t)))))
+            (if (not (jtrue-p (get (cdr p1) "ok")))
+              (dwm/put-host-resp (car p1) (json/stringify (cdr p1)))
+              (let* ((p2 (call-host-ctrl-json (car p1) (map "op" "host_wm_move" "sid" sid "x" (get gb "x") "y" (get gb "y") "no_compose" t)))
+                     (rm (cdr p2)))
+                (if (not (jtrue-p (get rm "ok")))
+                  (dwm/put-host-resp (car p2) (json/stringify rm))
+                  (let* ((p3 (call-host-ctrl-json (car p2) (map "op" "host_wm_focus" "sid" sid "no_compose" t)))
+                         (rx (svc/m-i64 rm "x" 0)) (ry (svc/m-i64 rm "y" 68)))
+                    (dwm/put-host-resp (car p3)
+                      (json/stringify (map "ok" t "sid" sid "x" rx "y" ry "title_y" (fx- ry 28) "target_w" gw "target_h" gh)))))))))))))
+
+;; Join a vector of strings with ", " into a single string via !strbuf.
+(def- join-comma-loop ((v (vec any)) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* (((sb1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
+           (s (if (stringp (vec-ref v i)) (vec-ref v i) "")))
+      (join-comma-loop v (fx+ i 1) n (strbuf-push-str! sb1 s)))))
+
+;; Back up from byte index k while byte s[k] is a UTF-8 continuation byte (0x80..0xBF).
+(def- utf8-trunc-end ((s str) (k i64)) -> i64
+  (if (or (fx<= k 0) (not (fx= (fxand (byte s k) 192) 128))) k (utf8-trunc-end s (fx- k 1))))
+
+;; Truncate UTF-8 string s to at most max-n bytes without splitting a multi-byte character.
+(def- utf8-trunc ((s str) (max-n i64)) -> str
+  (if (fx<= (len s) max-n) s (sub s 0 (utf8-trunc-end s max-n))))
+
+;; Handle host_ui_term_cmd: pure AlienTerm non-eval command dispatch (help/whoami/caps/wm/clip/fs/lock).
+(def- do-host-ui-term-cmd ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let ((cmd (svc/m-str m "cmd" "")) (rid (svc/m-i64 m "req_id" 1)))
+    (cond
+      ((equal cmd "help")
+       (dwm/put-host-resp g (json/stringify (map "ok" t "next_req_id" rid "output" (vec "Commands: help | clear | whoami | caps | wm | clip | fs ls | fs cat <name> | eval <expr> | lock")))))
+      ((or (equal cmd "whoami") (equal cmd "caps") (equal cmd "wm"))
+       (let* ((p0 (call-app-json g "alien-term" rid "ui_self_info" (vec))) (si (cdr p0))
+              (ok (equal (svc/m-str si "status" "") "OK"))
+              (res (if (and ok (has si "result") (mapp (get si "result"))) (get si "result") (map)))
+              (line (cond
+                      ((not ok) (cat "ERR: " (atk-err-code si)))
+                      ((equal cmd "whoami") (svc/m-str res "self_label" "alien-term (dom=4)"))
+                      ((equal cmd "caps")
+                       (let ((cs (if (and (has res "active_caps") (vecp (get res "active_caps"))) (get res "active_caps") (vec))))
+                         (cat "caps: " (join-comma-loop cs 0 (vec-len cs) (strbuf-new 32)))))
+                      (t
+                       (let ((wg (if (and (has res "own_window_geom") (mapp (get res "own_window_geom"))) (get res "own_window_geom") (map))))
+                         (cat "own_window: x=" (str (svc/m-i64 wg "x" 0)) " y=" (str (svc/m-i64 wg "y" 0))
+                              " w=" (str (svc/m-i64 wg "w" 0)) " h=" (str (svc/m-i64 wg "h" 0))))))))
+         (dwm/put-host-resp (car p0) (json/stringify (map "ok" t "next_req_id" (fx+ rid 1) "output" (vec line))))))
+      ((equal cmd "clip")
+       (let* ((p0 (call-app-json g "alien-term" rid "ui_clip_read" (vec 0))) (lr (cdr p0))
+              (res (if (and (equal (svc/m-str lr "status" "") "OK") (has lr "result") (mapp (get lr "result"))) (get lr "result") (map)))
+              (pl (svc/m-str res "payload" "")))
+         (dwm/put-host-resp (car p0) (json/stringify (map "ok" t "next_req_id" (fx+ rid 1)
+                                                          "output" (vec (cat "local_clip: " (if (fx> (len pl) 0) pl "(empty)"))))))))
+      ((or (equal cmd "fs ls") (and (fx>= (len cmd) 6) (equal (sub cmd 0 6) "fs cat")))
+       (dwm/put-host-resp g (json/stringify (map "ok" t "next_req_id" rid "output" (vec "ERR_PERM: AlienTerm (dom=4) holds zero AlienFS caps")))))
+      ((equal cmd "lock")
+       (dwm/put-host-resp g (json/stringify (map "ok" t "next_req_id" rid "output" (vec "Hint: Press Ctrl+Alt+L or click Lock / SAK (dom=4 cannot trigger SAK directly).")))))
+      (t
+       (dwm/put-host-resp g (json/stringify (map "ok" t "next_req_id" rid
+                                                 "output" (vec (cat "ERR_CMD: unknown command '" (utf8-trunc cmd 32) "'")))))))))
+
+;; Dispatch Pure-Alien UI/WM/Attack-Lab host_ctrl ops before falling through to dwm/exec-host-ctrl.
+(def- dispatch-host-ctrl ((g (map str any)) (ctrl (map str any))) -> (pair (map str any) i64)
+  (let ((op (svc/m-str ctrl "op" "")))
+    (cond
+      ((equal op "host_ui_validate_url")
+       (dwm/put-host-resp g (json/stringify (validate-browser-url (svc/m-str ctrl "url" "")))))
+      ((equal op "host_ui_wm_geom")
+       (let ((kind (svc/m-str ctrl "kind" "clamp")))
+         (dwm/put-host-resp g
+           (json/stringify
+             (cond
+               ((equal kind "default") (wm-default-geom (svc/m-str ctrl "ep" "") (svc/m-i64 ctrl "w" 1280) (svc/m-i64 ctrl "h" 800)))
+               ((equal kind "maximize")
+                (let ((lw (ui-clamp (let ((v (svc/m-i64 ctrl "vw" 1280))) (if (fx= v 0) 1280 v)) 320 1280))
+                      (lh (ui-clamp (let ((v (svc/m-i64 ctrl "vh" 800))) (if (fx= v 0) 800 v)) 218 800)))
+                  (wm-clamp-bounds 0 68 lw (fx- lh 68) lw lh)))
+               (t (wm-clamp-bounds (svc/m-i64 ctrl "x" 0) (svc/m-i64 ctrl "y" 68) (svc/m-i64 ctrl "w" 320)
+                                   (svc/m-i64 ctrl "h" 150) (svc/m-i64 ctrl "vw" 1280) (svc/m-i64 ctrl "vh" 800))))))))
+      ((equal op "host_ui_build_frame")
+       (let ((st (if (and (has ctrl "state") (mapp (get ctrl "state"))) (get ctrl "state") (map))))
+         (dwm/put-host-resp g
+           (json/stringify (map "ok" t "compact"
+             (build-app-compact-frame (svc/m-str ctrl "ep" "") (svc/m-i64 ctrl "seq" 1)
+                                      (svc/m-i64 ctrl "w" 400) (svc/m-i64 ctrl "h" 256) st))))))
+      ((equal op "host_ui_build_browser_sub")
+       (let ((st (if (and (has ctrl "state") (mapp (get ctrl "state"))) (get ctrl "state") (map))))
+         (dwm/put-host-resp g
+           (json/stringify (map "ok" t "compact"
+             (build-browser-sub-frame (svc/m-i64 ctrl "seq" 1) (svc/m-i64 ctrl "w" 380) (svc/m-i64 ctrl "h" 180) st))))))
+      ((equal op "host_ui_commit_app") (do-host-ui-commit-app g ctrl))
+      ((equal op "host_ui_launch_app") (do-host-ui-launch-app g ctrl))
+      ((equal op "host_ui_wm_set_geom") (do-host-ui-wm-set-geom g ctrl))
+      ((equal op "host_ui_term_cmd") (do-host-ui-term-cmd g ctrl))
+      ((equal op "host_ui_hit_test") (do-host-ui-hit-test g ctrl))
+      ((equal op "host_run_attack_scenario") (do-host-run-attack-scenario g ctrl))
+      (t (dwm/exec-host-ctrl g ctrl)))))
+
+;; Execute one parsed request envelope map against kernel state g (shared by os-k-exec and isolated attack lab).
+(def- exec-env-map ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((is-host (or (equal (svc/m-str m "ep" "") "host") (equal (svc/m-str m "dom" "") "host")))
+         (tok-ok (equal (svc/m-str m "host_token" "") (get g "host_token"))))
+    (cond
+      ((and is-host (not tok-ok))
+       (dwm/put-app-handle g "" 0 "" 0 0 t
+         (json/stringify (map "ok" nil "status" "ERR_PERM" "code" "ERR_PERM" "detail" "invalid host_token"))))
+      ((and is-host (has m "host_ctrl") (mapp (get m "host_ctrl"))) (dispatch-host-ctrl g (get m "host_ctrl")))
+      (is-host (exec-host-service g m))
+      ((has m "k_read_id") (exec-app-k-read g m))
+      (t (exec-app-service g m tok-ok)))))
+
 ;; Execute one JSON request envelope through os_ui_service (or host_token-authenticated host_ctrl / ui_host_*).
 (def os-k-exec ((req-ptr any) (req-len i64)) -> i64 !ffi
   (let ((g (ffi-state-get)))
@@ -225,17 +1174,7 @@
       (t
        (let ((pr (json/parse-unique-capped (ffi-read-str req-ptr req-len) 16)))
          (if (or (not (car pr)) (not (mapp (cdr pr)))) -2
-           (let* ((m (cdr pr))
-                  (is-host (or (equal (svc/m-str m "ep" "") "host") (equal (svc/m-str m "dom" "") "host")))
-                  (tok-ok (equal (svc/m-str m "host_token" "") (get g "host_token")))
-                  (rp (cond
-                        ((and is-host (not tok-ok))
-                         (dwm/put-app-handle g "" 0 "" 0 0 t
-                           (json/stringify (map "ok" nil "status" "ERR_PERM" "code" "ERR_PERM" "detail" "invalid host_token"))))
-                        ((and is-host (has m "host_ctrl") (mapp (get m "host_ctrl"))) (dwm/exec-host-ctrl g (get m "host_ctrl")))
-                        (is-host (exec-host-service g m))
-                        ((has m "k_read_id") (exec-app-k-read g m))
-                        (t (exec-app-service g m tok-ok)))))
+           (let ((rp (exec-env-map g (cdr pr))))
              (ffi-state-set (car rp))
              (cdr rp))))))))
 

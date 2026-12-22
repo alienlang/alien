@@ -394,7 +394,33 @@
                  (neg-isolated-ok-p dset bpin (res/ok-val dm) (res/ok-val di) pay-a cid-a))
           1 0)))))
 
+;; Static inspector metadata JSON owned by Pure-Alien Wasm (expected handoff digest, boot checks, roots, tamper classes).
+(def- bpk-meta-json-str () -> str
+  (cat "{\"hx\":\"554d698e83c364bf505a5c0a58448e5195da87772f4259e1f11346a5d6568fe8\","
+       "\"profile\":\"T3-Wasm (tier=5)\","
+       "\"algo\":\"SIG-HYBRID-1 (Ed25519 + FIPS-204 ML-DSA-65, on-the-fly pk expand)\","
+       "\"checks\":[\"Root 3 (os-ba-release-admit-core) release admission\","
+       "\"SIG-HYBRID-1 (Ed25519 + ML-DSA-65) signature verify\","
+       "\"Section 6.4 companion-digest pinning (aosh1 pin, zero aosn1/aosp1/aosbs1/aosd1)\","
+       "\"Kernel + init + ENT-WASM32 app BlobRef 64 KiB Merkle checks\","
+       "\"AOSA1 <-> AOSI1 policy join + Root 14 launch gate + os_init settlement\"],"
+       "\"roots\":[\"Root 5 (slot-bootable)\",\"Root 8 (confirm-ok)\",\"Root 14 (launch-ok)\","
+       "\"Root 16 (svc-step)\",\"Root 17 (restart-action)\"],"
+       "\"tamper\":[\"Ed25519 & ML-DSA-65 signature bit flips (2)\","
+       "\"AOSU1 / AOSA1 / AOSI1 manifest corruption (3)\","
+       "\"Kernel / init / Wasm32 app payload BlobRef tampering (3)\","
+       "\"TrustAnchorSet epoch, device-class & threshold mismatch (3)\","
+       "\"Root 3 tier/kind/rotation/min-stage1 downgrade & Section 6.4 companion pin forgery (8)\","
+       "\"AOSA1/AOSI1 app_id, tier_mask, chunk_size, sinks_cap & FS/Net/IPC/UI capability escalation (17)\"]}"))
+
+;; Write static BPK inspector metadata JSON into caller linear-memory buffer; returns byte length or -1 on error/small cap.
+(def bpk-wasm-meta-json ((out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let* ((s (bpk-meta-json-str)) (n (len s)))
+    (if (or (ffi-ptr-null? out-ptr) (fx< out-cap n)) -1
+      (progn (ffi-write-bytes out-ptr out-cap s) n))))
+
 (export-c "bpk_wasm_init" bpk-wasm-init () -> i64) (export-c "bpk_wasm_verify_sig" bpk-wasm-verify-sig ((n i64)) -> i64)
 (export-c "bpk_wasm_verify_blob" bpk-wasm-verify-blob ((n i64)) -> i64) (export-c "bpk_wasm_verify_aosa1" bpk-wasm-verify-aosa1 ((n i64)) -> i64)
 (export-c "bpk_wasm_run_roots" bpk-wasm-run-roots ((n i64)) -> i64) (export-c "bpk_wasm_boot_init" bpk-wasm-boot-init () -> i64)
 (export-c "bpk_wasm_handoff_hex" bpk-wasm-handoff-hex ((out-ptr c-ptr) (out-cap i64)) -> i64) (export-c "bpk_wasm_neg_checks" bpk-wasm-neg-checks () -> i64)
+(export-c "bpk_wasm_meta_json" bpk-wasm-meta-json ((out-ptr c-ptr) (out-cap i64)) -> i64)
