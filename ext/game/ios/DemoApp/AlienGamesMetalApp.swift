@@ -306,47 +306,36 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     mutBtn.setTitle(mutGen > 0 ? "  AGOV GEN \(mutGen)  " : "  AGOV GEN 0  ", for: .normal)
   }
 
-  private func writeF64(_ buf: inout [UInt8], _ off: Int, _ v: Double) {
-    let u = v.bitPattern
-    for k in 0..<8 { buf[off + k] = UInt8((u >> (k * 8)) & 0xff) }
-  }
-
   private func buildHyperWarpAgov() {
     for i in 0..<528 { agovBuf[i] = 0 }
-    writeU32(&agovBuf, 0, 0x564F4741) // "AGOV"
+    writeLE(&agovBuf, 0, UInt32(0x564F4741)) // "AGOV"
     agovBuf[4] = 1; agovBuf[6] = 1    // v1, HAS_PARAMS
-    writeU32(&agovBuf, 8, mutGen)
+    writeLE(&agovBuf, 8, mutGen)
     let vals: [Double] = [30.0, 0.54, 215.0, 1.15, 3.8, 5.0, 1.1, 1.6, 2.1, 2.0, 1.2, 1.8, 4.2, 2.2, 1.35, 1.5]
-    for i in 0..<vals.count { writeF64(&agovBuf, 16 + i * 8, vals[i]) }
+    for i in 0..<vals.count { writeLE(&agovBuf, 16 + i * 8, vals[i].bitPattern) }
   }
 
-  private func writeU32(_ buf: inout [UInt8], _ off: Int, _ v: UInt32) {
-    buf[off] = UInt8(v & 0xff)
-    buf[off+1] = UInt8((v >> 8) & 0xff)
-    buf[off+2] = UInt8((v >> 16) & 0xff)
-    buf[off+3] = UInt8((v >> 24) & 0xff)
-  }
-
-  private func writeF32(_ buf: inout [UInt8], _ off: Int, _ v: Float) {
-    writeU32(&buf, off, v.bitPattern)
+  // Little-endian store of any fixed-width integer (u32 words, f32/f64 bit patterns) into an AGIN/AGOV buffer.
+  private func writeLE<T: FixedWidthInteger>(_ buf: inout [UInt8], _ off: Int, _ v: T) {
+    for k in 0..<MemoryLayout<T>.size { buf[off + k] = UInt8(truncatingIfNeeded: v >> (k * 8)) }
   }
 
   private func stepSim() {
     tick &+= 1
     for i in 0..<64 { aginBuf[i] = 0 }
-    writeU32(&aginBuf, 0, 0x4E494741) // "AGIN"
+    writeLE(&aginBuf, 0, UInt32(0x4E494741)) // "AGIN"
     aginBuf[4] = 1
     let kd: UInt32 = ptrDown ? 16 : (((tick % 90) < 45) ? 8 : 4)
     let kp: UInt32 = ((tick % 18) == 0) ? 16 : 0
-    writeU32(&aginBuf, 8, kd)
-    writeU32(&aginBuf, 12, kp)
+    writeLE(&aginBuf, 8, kd)
+    writeLE(&aginBuf, 12, kp)
     let sx = ptrDown ? ptrX : (195.0 + sinf(Float(tick) * 0.05) * 90.0)
-    writeF32(&aginBuf, 16, sx)
-    writeF32(&aginBuf, 20, ptrY)
-    writeU32(&aginBuf, 24, ptrDown ? 1 : 0)
-    writeU32(&aginBuf, 28, UInt32(vw))
-    writeU32(&aginBuf, 32, UInt32(vh))
-    writeU32(&aginBuf, 36, 65536)
+    writeLE(&aginBuf, 16, sx.bitPattern)
+    writeLE(&aginBuf, 20, ptrY.bitPattern)
+    writeLE(&aginBuf, 24, UInt32(ptrDown ? 1 : 0))
+    writeLE(&aginBuf, 28, UInt32(vw))
+    writeLE(&aginBuf, 32, UInt32(vh))
+    writeLE(&aginBuf, 36, UInt32(65536))
     if mutGen > 0 {
       buildHyperWarpAgov()
       _ = aginBuf.withUnsafeBufferPointer { ip in
@@ -598,47 +587,23 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
 
     var noLight = AgLightUniform(lx: 0, ly: 0, lr: 0, lg: 0, lb: 0, enabled: 0)
 
-    // Pass 0: Backdrop sky gradient (depth off)
-    if !bgVerts.isEmpty {
-      enc.setRenderPipelineState(alphaPipe)
-      enc.setDepthStencilState(depthStateOff)
-      enc.setFragmentBytes(&noLight, length: MemoryLayout<AgLightUniform>.stride, index: 1)
-      let len = bgVerts.count * MemoryLayout<AgVertex>.stride
-      if let vb = device.makeBuffer(bytes: bgVerts, length: len, options: .storageModeShared) {
-        enc.setVertexBuffer(vb, offset: 0, index: 0)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: bgVerts.count)
+    // Pass 0: backdrop sky gradient; 1: opaque 3D triangles with hardware depth32Float Z-buffer + dynamic
+    // point light; 2: translucent / legacy 2D & 3D geometry over Z-buffered geometry; 3: additive glow.
+    let passes: [([AgVertex], MTLRenderPipelineState, MTLDepthStencilState, Bool)] = [
+      (bgVerts, alphaPipe, depthStateOff, false), (depthVerts, depthPipe, depthStateOn, true),
+      (alphaVerts, alphaPipe, depthStateOff, false), (addVerts, addPipe, depthStateOff, false)]
+    for (verts, pipe, depthState, lit) in passes where !verts.isEmpty {
+      enc.setRenderPipelineState(pipe)
+      enc.setDepthStencilState(depthState)
+      if lit {
+        enc.setFragmentBytes(&lightUni, length: MemoryLayout<AgLightUniform>.stride, index: 1)
+      } else {
+        enc.setFragmentBytes(&noLight, length: MemoryLayout<AgLightUniform>.stride, index: 1)
       }
-    }
-    // Pass 1: Opaque 3D triangles with hardware depth32Float Z-buffer + dynamic point light
-    if !depthVerts.isEmpty {
-      enc.setRenderPipelineState(depthPipe)
-      enc.setDepthStencilState(depthStateOn)
-      enc.setFragmentBytes(&lightUni, length: MemoryLayout<AgLightUniform>.stride, index: 1)
-      let len = depthVerts.count * MemoryLayout<AgVertex>.stride
-      if let vb = device.makeBuffer(bytes: depthVerts, length: len, options: .storageModeShared) {
+      let len = verts.count * MemoryLayout<AgVertex>.stride
+      if let vb = device.makeBuffer(bytes: verts, length: len, options: .storageModeShared) {
         enc.setVertexBuffer(vb, offset: 0, index: 0)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: depthVerts.count)
-      }
-    }
-    // Pass 2: Translucent / legacy 2D & 3D geometry drawn over Z-buffered geometry
-    if !alphaVerts.isEmpty {
-      enc.setRenderPipelineState(alphaPipe)
-      enc.setDepthStencilState(depthStateOff)
-      enc.setFragmentBytes(&noLight, length: MemoryLayout<AgLightUniform>.stride, index: 1)
-      let len = alphaVerts.count * MemoryLayout<AgVertex>.stride
-      if let vb = device.makeBuffer(bytes: alphaVerts, length: len, options: .storageModeShared) {
-        enc.setVertexBuffer(vb, offset: 0, index: 0)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: alphaVerts.count)
-      }
-    }
-    if !addVerts.isEmpty {
-      enc.setRenderPipelineState(addPipe)
-      enc.setDepthStencilState(depthStateOff)
-      enc.setFragmentBytes(&noLight, length: MemoryLayout<AgLightUniform>.stride, index: 1)
-      let len = addVerts.count * MemoryLayout<AgVertex>.stride
-      if let vb = device.makeBuffer(bytes: addVerts, length: len, options: .storageModeShared) {
-        enc.setVertexBuffer(vb, offset: 0, index: 0)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: addVerts.count)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: verts.count)
       }
     }
     enc.endEncoding()
