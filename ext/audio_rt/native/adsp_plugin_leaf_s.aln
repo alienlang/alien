@@ -1,5 +1,5 @@
 ;;; ext/audio_rt/native/adsp_plugin_leaf_s.aln -- Freestanding Typed Alien-S zero-GC leaves
-;;; for Windows WASAPI (`ext/audio_rt/windows/adsp_wasapi.c`) and Apple AUv3 render helper
+;;; for Windows WASAPI (`ext/audio_rt/windows/adsp_wasapi.c`), CLAP event decode, and Apple AUv3 render helper
 ;;; (`ext/audio_rt/apple/adsp_auv3_render_c.c`). Compiled via `--alien-s --hidden -O2 --verify-ir`
 ;;; with zero heap, zero locks, zero UND symbols, and strict little-endian ABI assertions.
 
@@ -252,3 +252,32 @@
         (set! add (if (!= m 0) m act))))
     (put-u64! vs 8 (bit-or pnd add))
     (return 1)))
+
+;; Decode one host CLAP v1.2 core event (header + payload, ev = hdr[0..hdr->size)) into 4 i64 words of out.
+;; Returns 0 ignore, 1 PARAM_VALUE (out: param_id, 0, value bits, 0), 2 NOTE_ON, 3 NOTE_OFF/CHOKE, or
+;; 4 NOTE_EXPRESSION id 0 (notes: out = key[0..15] | ch[16..31], sign-extended note_id, f64 bits, signed key).
+(def adsp_s_plg_clap_ev_decode ((ev (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((n i64 (len ev)))
+    (if (or (< n 16) (< (len out) 32)) (return 0))
+    (if (!= (load-u16 ev 8) 0) (return 0))
+    (let ((ty i64 (load-u16 ev 10)))
+      (if (= ty 5)
+        (progn
+          (if (< n 56) (return 0))
+          (put-u64! out 0 (load-u32 ev 16))
+          (put-u64! out 8 0)
+          (put-u64! out 16 (load-u64 ev 48))
+          (put-u64! out 24 0)
+          (return 1)))
+      (if (or (< n 40) (= ty 3) (> ty 4)) (return 0))
+      (let* ((ex i64 (if (= ty 4) 4 0))
+             (nid i64 (load-u32 ev (+ 16 ex)))
+             (ch i64 (load-u16 ev (+ 22 ex)))
+             (key i64 (load-u16 ev (+ 24 ex))))
+        (if (and (= ty 4) (!= (load-u32 ev 16) 0)) (return 0))
+        (put-u64! out 0 (bit-or key (shl ch 16)))
+        (put-u64! out 8 (if (>= nid 2147483648) (- nid 4294967296) nid))
+        (put-u64! out 16 (load-u64 ev 32))
+        (put-u64! out 24 (if (>= key 32768) (- key 65536) key))
+        (if (= ty 0) (return 2))
+        (return (if (= ty 4) 4 3))))))

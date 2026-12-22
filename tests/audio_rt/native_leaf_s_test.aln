@@ -542,12 +542,16 @@
                (src (sh/path-join wd "leaf_unit.c"))
                (_ (write-file src (unit-c-source hdr au-tbl)))
                (obj (sh/path-join wd (cat "adsp_leaf_" htgt ".o")))
+               (plg-obj (sh/path-join wd (cat "adsp_plugin_leaf_" htgt ".o")))
+               (r-plg (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" htgt
+                                         "--file" (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
+                                         "--out-obj" plg-obj) ""))
                (cfiles (list src
                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
                              (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
-                             obj))
+                             obj plg-obj))
                (b-o2 (sh/path-join wd "leaf_unit_o2"))
                (r-o2 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
                                           (append cfiles (list "-pthread" "-lm" "-o" b-o2))) ""))
@@ -575,6 +579,7 @@
           (cond
             ((equal au-tbl "") (progn (print-err "[FAIL] native_leaf_s_test: could not extract adsp_au_midi_hz[128]") -1))
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
+            ((not (fx= (at r-plg 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln:\n" (at r-plg 1) (at r-plg 2))) -1))
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
             ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-w32 0)) -1)
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san (fx+ r-vg r-w32))))))
