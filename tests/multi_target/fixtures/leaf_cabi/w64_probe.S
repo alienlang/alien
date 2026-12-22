@@ -1,7 +1,8 @@
 /* tests/multi_target/fixtures/leaf_cabi/w64_probe.S -- Test #11 Win64 nonvolatile probe for the Linux x86-64 host that
- * executes Win64 leaf code (host_w64.c). w64_probe_f(fn, a, b, c, d) loads distinct patterns into rbx, rbp, rdi, rsi,
+ * executes Win64 leaf code (host_w64.aln). w64_probe_f(fn, a, b, c, d) loads distinct patterns into rbx, rbp, rdi, rsi,
  * r12..r15 and BOTH 64-bit halves of xmm6..xmm15, calls fn with the Win64 convention (a..d in xmm0..xmm3, 32 B shadow
- * space, rsp 16 B aligned at the call), and sets w64_bad when any of them changed; the double result stays in xmm0. */
+ * space, rsp 16 B aligned at the call), and sets w64_bad when any of them changed; the double result stays in xmm0.
+ * w64_bad_get / w64_bad_clear / w64_probe_neg_fn(k) give host_w64.aln the flag and the negative-control entry points. */
         .text
         .globl w64_probe_f
         .globl w64_probe_f8
@@ -10,6 +11,23 @@
         .globl w64_probe_bad_xmm6
         .globl w64_probe_bad_stk
         .globl w64_bad
+        .globl w64_bad_get
+        .globl w64_bad_clear
+        .globl w64_probe_neg_fn
+w64_bad_get:
+        movl w64_bad(%rip), %eax
+        ret
+w64_bad_clear:
+        movl $0, w64_bad(%rip)
+        ret
+w64_probe_neg_fn:
+        leaq w64_probe_bad_rbx(%rip), %rax
+        cmpl $1, %edi
+        jb 1f
+        leaq w64_probe_bad_xmm6(%rip), %rax
+        je 1f
+        leaq w64_probe_bad_stk(%rip), %rax
+1:      ret
 w64_probe_i10:
         movq %rdi, %rax
         pushq %rbx

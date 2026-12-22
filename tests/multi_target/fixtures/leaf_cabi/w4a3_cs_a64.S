@@ -12,6 +12,8 @@ w4a3_a64_ctx: .quad 0
 w4a3_a64_sp0: .quad 0
         .text
         .globl w4a3_a64_call
+        .globl w4a3_raw_call
+        .set w4a3_raw_call, w4a3_a64_call
         .globl w4a3_a64_bad_x19
         .globl w4a3_a64_bad_d8
         .globl w4a3_a64_bad_stk
