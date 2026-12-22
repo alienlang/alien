@@ -1023,12 +1023,10 @@ ML_RT_VULKAN_BUILD_SRCS = $(patsubst $(ML_RT_DIR)/%,$(ML_RT_SRC_DIR)/%,$(ML_VULK
 ML_RT_HOPPER_SOC_BUILD_SRCS = $(patsubst $(ML_RT_DIR)/%,$(ML_RT_SRC_DIR)/%,$(ML_HOPPER_SOC_SRCS))
 # Records ML_RT_PACK_PTX; rewritten only when it changes, so toggling it rebuilds both binaries.
 ML_RT_PACK_MODE := $(ML_RT_BUILD)/.pack_mode
-ML_DW_LINK = -L$(ML_RT_BUILD) -lalien_ml_rt -Wl,-rpath,'$$ORIGIN'
 ifdef DARWIN_HOST
 ML_RT_METAL := $(ML_RT_BUILD)/rt_metal_ops.o
 ML_RT_LIBS := -framework Metal -framework Foundation
 ML_RT_SHARED := -dynamiclib -install_name @rpath/libalien_ml_rt.so
-ML_DW_LINK = $(ML_RT_BUILD)/libalien_ml_rt.so -Wl,-rpath,@loader_path
 ML_RT_FLAGS += -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
 
 $(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) $(ML_GEN_MSL_DEP) $(ML_RT_PACK_MODE) Makefile
@@ -1071,7 +1069,7 @@ endif
 ALIEN_DW_TEST_COMPILER ?= $(CURDIR)/build/alien
 ML_DW_COMPILER_DEP := $(if $(filter $(CURDIR)/build/alien build/alien,$(ALIEN_DW_TEST_COMPILER)),build/alien)
 ML_DW_COMPILER_OK := $(if $(ML_DW_COMPILER_DEP),1,$(shell test -f '$(subst $(ML_SQ),$(ML_SQ_ESC),$(ALIEN_DW_TEST_COMPILER))' && test -x '$(subst $(ML_SQ),$(ML_SQ_ESC),$(ALIEN_DW_TEST_COMPILER))' && echo 1 || echo 0))
-ML_DW_STREAM_DEPS := $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),$(if $(filter 1,$(ML_DW_COMPILER_OK)),$(ML_DW_COMPILER_DEP) build/alien-run $(ML_RT_BUILD)/libalien_ml_rt.so $(ML_RT_BUILD)/test_rt_dw_ffi_fork))
+ML_DW_STREAM_DEPS := $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),$(if $(filter 1,$(ML_DW_COMPILER_OK)),$(ML_DW_COMPILER_DEP) build/alien-run $(ML_RT_BUILD)/libalien_ml_rt.so))
 
 test-dw-stream: $(ML_DW_STREAM_DEPS)
 	@set -eu; P=$(ML_CC_PARSE_Q); \
@@ -1096,15 +1094,37 @@ test-dw-stream: $(ML_DW_STREAM_DEPS)
 		printf '[SKIP] test-dw-stream wrappers: requires %s%s and a prebuilt Alien compiler\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, and ar)'; \
 	else \
 		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-		"$(ALIEN_DW_TEST_COMPILER)" --target "$(ML_LEAF_TARGET)" --lib-dir lib --file tests/ml/dw_stream_ffi_test.aln --out-obj "$$tmp/aldw-ffi.o"; \
-		$(CC) "$$tmp/aldw-ffi.o" "$(abspath $(ML_RT_BUILD))/libalien_ml_rt.so" -Wl,-rpath,"$(abspath $(ML_RT_BUILD))" -o "$$tmp/aldw-ffi" -pthread -ldl -lm; \
-		printf '%s\n' "$$tmp/fixture.aldw" | \
-			LD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" DYLD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" "$$tmp/aldw-ffi"; \
-		$(ML_RT_BUILD)/test_rt_dw_ffi_fork "$$tmp/fixture.aldw"; \
+		printf '%s\n' '#include <stddef.h>' '#include "rt_ffi_api.h"' \
+			'_Static_assert(RT_FFI_OK == 0 && RT_FFI_SHUTDOWN == 1 && RT_FFI_E_INVAL == -1 && RT_FFI_E_CLOSED == -3 && RT_FFI_E_STALE == -7, "ALDW status codes in dw_stream_ffi_fork_test.aln");' \
+			'_Static_assert(RT_FFI_DW_TARGETS == 6 && RT_FFI_I32 == 2, "ALDW target count and CSR dtype in dw_stream_ffi_fork_test.aln");' \
+			'#define O(f, n) offsetof(RtFfiDwConfig, f) == 8 * n' \
+			'_Static_assert(sizeof(RtFfiDwConfig) == 104 && O(batch_size, 0) && O(d_dense, 1) && O(n_tables, 2) && O(n_uhm_seqs, 3) && O(uhm_max_len, 4) && O(n_task_labels, 5), "ALDW config layout 0-5");' \
+			'_Static_assert(O(backend, 6) && O(repeat, 7) && O(sparse_offset_dtype, 8) && O(max_sparse_ids, 9) && O(max_uhm_ids, 10) && O(max_frame_bytes, 11) && O(hash_seed, 12), "ALDW config layout 6-12");' \
+			'_Static_assert(sizeof(RtFfiDwBatch) == 16 && offsetof(RtFfiDwBatch, sequence) == 0 && offsetof(RtFfiDwBatch, sparse_ids) == 8, "ALDW batch layout");' \
+			| $(CC) -std=c11 -I$(ML_RT_DIR) -fsyntax-only -x c -; \
+		for t in dw_stream_ffi_test dw_stream_ffi_fork_test; do \
+			"$(ALIEN_DW_TEST_COMPILER)" --target "$(ML_LEAF_TARGET)" --lib-dir lib --file tests/ml/$$t.aln --out-obj "$$tmp/$$t.o"; \
+			$(CC) "$$tmp/$$t.o" "$(abspath $(ML_RT_BUILD))/libalien_ml_rt.so" -Wl,-rpath,"$(abspath $(ML_RT_BUILD))" -o "$$tmp/$$t" -pthread -ldl -lm; \
+		done; \
+		export LD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" DYLD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))"; \
+		printf '%s\n' "$$tmp/fixture.aldw" | "$$tmp/dw_stream_ffi_test"; \
+		out=$$("$$tmp/dw_stream_ffi_fork_test" "$$tmp/fixture.aldw"); printf '%s\n' "$$out"; \
+		os=$$(uname -s); test -n "$$os"; \
+		if [ "$$os" != Linux ]; then \
+			printf '%s\n' "$$out" | grep -q '^\[SKIP\] ALDW fork descriptor checks'; \
+		else \
+			printf '%s\n' "$$out" | grep -q 'ALDW C validation and fork PASS'; \
+			if command -v valgrind >/dev/null 2>&1; then \
+				out=$$(valgrind --error-exitcode=99 --exit-on-first-error=yes --leak-check=full --errors-for-leak-kinds=definite,indirect --trace-children=yes \
+					--log-file="$$tmp/vg.%p.%n.log" "$$tmp/dw_stream_ffi_fork_test" "$$tmp/fixture.aldw"); \
+				printf '%s\n' "$$out"; printf '%s\n' "$$out" | grep -q 'ALDW C validation and fork PASS'; \
+				if grep -lE 'ERROR SUMMARY: [1-9]|Invalid (read|write|free)|uninitialised|Conditional jump|Syscall param|Mismatched free|(definitely|indirectly) lost in' "$$tmp"/vg.*.log; then \
+					cat "$$tmp"/vg.*.log >&2; exit 1; fi; \
+				test "$$(grep -l 'ERROR SUMMARY: 0 errors' "$$tmp"/vg.*.log | wc -l)" -ge 2; \
+				printf '[PASS] ALDW fork test (parent, pre-exec child and verdict re-exec) under Valgrind Memcheck: 0 errors, 0 definite/indirect leaks\n'; \
+			else printf '[SKIP] ALDW fork test Valgrind Memcheck: valgrind not found\n'; fi; \
+		fi; \
 	fi
-
-$(ML_RT_BUILD)/test_rt_dw_ffi_fork: tests/ml/dw_stream_ffi_fork_test.c $(ML_RT_BUILD)/libalien_ml_rt.so
-	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_DIR) $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
 
 alien-serve: build/alien-serve
 build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
