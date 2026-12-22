@@ -880,7 +880,7 @@
     "const g0 = loadB('gain_0'), g1 = loadB('gain_zero'), t15 = loadB('tape_15'), b513 = loadB('bad_513'), bm = loadB('bad_mono');\n"
     "const dA = loadB('dual_a'), dB = loadB('dual_b');\n"
     "let curFrame = 0;\n"
-    "class FakeBase { constructor() { this.msgs = []; this.port = { onmessage: null, postMessage: (m) => this.msgs.push(m) }; } }\n"
+    "class FakeBase { constructor() { this.msgs = []; this.port = { onmessage: null, postMessage: (m) => this.msgs.push(m && typeof m === 'object' ? { ...m } : m) }; } }\n"
     "const Proc = createAdspProcessorClass(FakeBase, () => 48000, () => curFrame);\n"
     "// 1. Exact raised-cosine table endpoints: w(0) === 0, w(63) === 1, monotonic\n"
     "const ft = buildSwapFadeTable();\n"
