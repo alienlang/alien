@@ -14,122 +14,22 @@
 ;;;      dirty reused meta[1..9] == -1 hygiene & wav-valid?
 ;;;    - dynamically synthesized randomized multi-chunk PCM/Float/Extensible streams
 ;;;      with odd-size chunks, pad/unpadded EOF, strict-chunks (-9) & DoS cap monotonicity
-;;; 2. Reads bench/verify/wav_checked/wav_roots.txt, positive-control checks unmutated
-;;;    WavCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem`
-;;;    declarations in one single-pass O(lines) scan stopping at `#print axioms `, injects
-;;;    100 strictly non-equivalent & pairwise-distinct planted faults into temp copies of
-;;;    lib/wav_checked.aln, re-extracts WavCheckedExtracted via build/alien + build/alien-lean,
-;;;    enforces exact result-count == mutant-count across every phase, and asserts Lean
-;;;    rejects the SPECIFIC pinned PUBLIC `theorem` declaration in WavCheckedProof.lean.
+;;; 2. Delegates positive control, fail-closed unique mutation, macro expansion,
+;;;    alien-lean extraction, signature parity, mutated .olean compilation,
+;;;    target-pinned diagnostic verification, and parallel worker dispatch to
+;;;    lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`,
+;;;    `--quiet`, `--fuzz-iters <N>`, `--fuzz-only`, `--mutants-only`) across all
+;;;    100 strictly non-equivalent & pairwise-distinct exported-API faults
+;;;    (22/22 public theorems).
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
 (import wav_checked :as wav)
+(import verify_mutants :as vm)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/wav_checked/wav_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
-      (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((s str) (i i64)) -> i64
-  (if (fx>= i (len s))
-    i
-    (let ((c (byte s i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end s (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` 1-indexed [start . end] spans,
-;; stopping cleanly at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
-(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len s))
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. Decorrelated PRNG, Buffer Helpers & Reference Oracles
+;; 1. Decorrelated PRNG, Buffer Helpers & Reference Oracles
 ;; ============================================================================
 
 ;; 32-bit xorshift PRNG (full period 2^32 - 1, strictly overflow-free inside 61-bit fixnums).
@@ -231,7 +131,7 @@
     (t -5)))
 
 ;; ============================================================================
-;; 3. 500,000-Iteration Decorrelated Differential & Property Fuzzer (5 Suites)
+;; 2. 500,000-Iteration Decorrelated Differential & Property Fuzzer (5 Suites)
 ;; ============================================================================
 
 ;; Fuzz Suite 1: wav-flags-valid?, wav-bits-valid?, wav-extensible-subtype & wav-err-msg.
@@ -683,7 +583,7 @@
         (values 16 s4)))))
 
 ;; Run all 5 fuzz suites totaling `total-iters` iterations and report 0 violations.
-(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
   (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
          (rem-last (fx- total-iters (fx* per 4)))
          (min-hit (if (fx>= per 200) 1 0)))
@@ -707,341 +607,343 @@
                       (if (not (fx= e5 0))
                         (progn (print-err (cat "[FAIL] wav fuzz suite 5 (aux-mono) violation code=" (str e5))) 1)
                         (progn
-                          (print (cat "[PASS] wav differential/property fuzzer: " (str total-iters)
-                                      " iterations, 0 violations (seed_out=" (str s5) ")"))
+                          (if (not json-p)
+                            (print (cat "[PASS] wav differential/property fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
                           0)))))))))))))
 
 ;; ============================================================================
-;; 4. 100 Strictly Non-Equivalent, Pairwise-Distinct Real-Production Mutants
+;; 3. 100 Strictly Non-Equivalent, Pairwise-Distinct Real-Production Mutants
 ;;    Covering 100% (22/22) of Public Theorems in WavCheckedProof.lean
 ;; ============================================================================
 
 ;; Catalog A: Flags, Bounds, Span & Meta Hygiene (15 mutants: W01..W15).
-(def- wav-mutants-flags-meta () -> (list (list str))
+(def- wav-mutants-flags-meta () -> (list vm/MutantSpec)
   (list
-    (list "W01_flags_allow_neg1" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(and (>= flags 0) (<= flags 31))"
-          "(and (>= flags -1) (<= flags 31))")
-    (list "W02_flags_allow_32" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(and (>= flags 0) (<= flags 31))"
-          "(and (>= flags 0) (<= flags 32))")
-    (list "W03_flag_bit1_invert" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(1 (= (mod flags 2) 1))"
-          "(1 (= (mod flags 2) 0))")
-    (list "W04_flag_bit2_invert" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(2 (= (mod (/ flags 2) 2) 1))"
-          "(2 (= (mod (/ flags 2) 2) 0))")
-    (list "W05_flag_bit4_invert" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(4 (= (mod (/ flags 4) 2) 1))"
-          "(4 (= (mod (/ flags 4) 2) 0))")
-    (list "W06_flag_bit8_invert" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(8 (= (mod (/ flags 8) 2) 1))"
-          "(8 (= (mod (/ flags 8) 2) 0))")
-    (list "W07_flag_bit16_invert" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(16 (= (mod (/ flags 16) 2) 1))"
-          "(16 (= (mod (/ flags 16) 2) 0))")
-    (list "W08_check_bounds_end_over_n" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
-          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end (+ n 1)))")
-    (list "W09_check_span_k_over" "wav_checked.aln" "wav_flags_and_bounds_exact_universal"
-          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
-          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (+ (- n pos) 1)))")
-    (list "W10_meta_new_len_9" "wav_checked.aln" "wav_meta_undersized_and_reuse_hygiene_universal"
-          "(i64-vec-make 10 -1)"
-          "(i64-vec-make 9 -1)")
-    (list "W11_meta_new_init_0" "wav_checked.aln" "wav_meta_undersized_and_reuse_hygiene_universal"
-          "(i64-vec-make 10 -1)"
-          "(i64-vec-make 10 0)")
-    (list "W12_meta_rc_short_ret_0" "wav_checked.aln" "wav_meta_undersized_and_reuse_hygiene_universal"
-          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
-          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
-    (list "W13_meta_rc_short_thresh_9" "wav_checked.aln" "wav_meta_undersized_and_reuse_hygiene_universal"
-          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
-          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
-    (list "W14_meta_fail_stale_slot1" "wav_checked.aln" "wav_meta_undersized_and_reuse_hygiene_universal"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
-          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
-    (list "W15_meta_fail_stale_slot9" "wav_checked.aln" "wav_meta_undersized_and_reuse_hygiene_universal"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")))
+    (vm/make-mutant "W01_flags_allow_neg1" "wav_flags_and_bounds_exact_universal"
+      "(and (>= flags 0) (<= flags 31))"
+      "(and (>= flags -1) (<= flags 31))")
+    (vm/make-mutant "W02_flags_allow_32" "wav_flags_and_bounds_exact_universal"
+      "(and (>= flags 0) (<= flags 31))"
+      "(and (>= flags 0) (<= flags 32))")
+    (vm/make-mutant "W03_flag_bit1_invert" "wav_flags_and_bounds_exact_universal"
+      "(1 (= (mod flags 2) 1))"
+      "(1 (= (mod flags 2) 0))")
+    (vm/make-mutant "W04_flag_bit2_invert" "wav_flags_and_bounds_exact_universal"
+      "(2 (= (mod (/ flags 2) 2) 1))"
+      "(2 (= (mod (/ flags 2) 2) 0))")
+    (vm/make-mutant "W05_flag_bit4_invert" "wav_flags_and_bounds_exact_universal"
+      "(4 (= (mod (/ flags 4) 2) 1))"
+      "(4 (= (mod (/ flags 4) 2) 0))")
+    (vm/make-mutant "W06_flag_bit8_invert" "wav_flags_and_bounds_exact_universal"
+      "(8 (= (mod (/ flags 8) 2) 1))"
+      "(8 (= (mod (/ flags 8) 2) 0))")
+    (vm/make-mutant "W07_flag_bit16_invert" "wav_flags_and_bounds_exact_universal"
+      "(16 (= (mod (/ flags 16) 2) 1))"
+      "(16 (= (mod (/ flags 16) 2) 0))")
+    (vm/make-mutant "W08_check_bounds_end_over_n" "wav_flags_and_bounds_exact_universal"
+      "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+      "(and (>= n 0) (>= pos 0) (<= pos end) (<= end (+ n 1)))")
+    (vm/make-mutant "W09_check_span_k_over" "wav_flags_and_bounds_exact_universal"
+      "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
+      "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (+ (- n pos) 1)))")
+    (vm/make-mutant "W10_meta_new_len_9" "wav_meta_undersized_and_reuse_hygiene_universal"
+      "(i64-vec-make 10 -1)"
+      "(i64-vec-make 9 -1)")
+    (vm/make-mutant "W11_meta_new_init_0" "wav_meta_undersized_and_reuse_hygiene_universal"
+      "(i64-vec-make 10 -1)"
+      "(i64-vec-make 10 0)")
+    (vm/make-mutant "W12_meta_rc_short_ret_0" "wav_meta_undersized_and_reuse_hygiene_universal"
+      "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+      "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (vm/make-mutant "W13_meta_rc_short_thresh_9" "wav_meta_undersized_and_reuse_hygiene_universal"
+      "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+      "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
+    (vm/make-mutant "W14_meta_fail_stale_slot1" "wav_meta_undersized_and_reuse_hygiene_universal"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+      "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (vm/make-mutant "W15_meta_fail_stale_slot9" "wav_meta_undersized_and_reuse_hygiene_universal"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")))
 
 ;; Catalog B: Validate Args (-1) & 12-Byte RIFF/WAVE Header (-2) (14 mutants: W16..W29).
-(def- wav-mutants-args-header () -> (list (list str))
+(def- wav-mutants-args-header () -> (list vm/MutantSpec)
   (list
-    (list "W16_val_mch_neg1" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
-          "(< max-channels -1) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)")
-    (list "W17_val_mch_over64" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
-          "(< max-channels 0) (> max-channels 65)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)")
-    (list "W18_val_mr_neg1" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
-          "(< max-channels 0) (> max-channels 64)\n           (< max-rate -1) (> max-rate 768000)\n           (< max-frames 0)")
-    (list "W19_val_mr_over768k" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
-          "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768001)\n           (< max-frames 0)")
-    (list "W20_val_mf_neg1" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))"
-          "(< max-frames -1) (< max-data-bytes 0) (< max-chunks 0))")
-    (list "W21_val_md_neg1" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))"
-          "(< max-frames 0) (< max-data-bytes -1) (< max-chunks 0))")
-    (list "W22_val_mc_neg1" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))"
-          "(< max-frames 0) (< max-data-bytes 0) (< max-chunks -1))")
-    (list "W23_val_bad_args_err_neg2" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))\n       (meta-fail meta -1))"
-          "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))\n       (meta-fail meta -2))")
-    (list "W24_riff_size_off_5" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(let ((rsize (get-le32 buf (+ pos 4))))"
-          "(let ((rsize (get-le32 buf (+ pos 5))))")
-    (list "W25_riff_magic_corrupt" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(= (get-le32 buf pos) 1179011410)"
-          "(= (get-le32 buf pos) 1179011411)")
-    (list "W26_wave_magic_corrupt" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(= (get-le32 buf (+ pos 8)) 1163280727)"
-          "(= (get-le32 buf (+ pos 8)) 1163280728)")
-    (list "W27_riff_size_min_3" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(and (>= rsize 4) (<= rsize (- (- end pos) 8)))"
-          "(and (>= rsize 3) (<= rsize (- (- end pos) 8)))")
-    (list "W28_riff_size_over_avail" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "(and (>= rsize 4) (<= rsize (- (- end pos) 8)))"
-          "(and (>= rsize 4) (<= rsize (- (- end pos) 7)))")
-    (list "W29_riff_fail_err_neg3" "wav_checked.aln" "wav_validate_bad_args_and_header_universal"
-          "((not (wav-has-riff-wave? buf pos end)) (meta-fail meta -2))"
-          "((not (wav-has-riff-wave? buf pos end)) (meta-fail meta -3))")))
+    (vm/make-mutant "W16_val_mch_neg1" "wav_validate_bad_args_and_header_universal"
+      "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
+      "(< max-channels -1) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)")
+    (vm/make-mutant "W17_val_mch_over64" "wav_validate_bad_args_and_header_universal"
+      "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
+      "(< max-channels 0) (> max-channels 65)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)")
+    (vm/make-mutant "W18_val_mr_neg1" "wav_validate_bad_args_and_header_universal"
+      "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
+      "(< max-channels 0) (> max-channels 64)\n           (< max-rate -1) (> max-rate 768000)\n           (< max-frames 0)")
+    (vm/make-mutant "W19_val_mr_over768k" "wav_validate_bad_args_and_header_universal"
+      "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768000)\n           (< max-frames 0)"
+      "(< max-channels 0) (> max-channels 64)\n           (< max-rate 0) (> max-rate 768001)\n           (< max-frames 0)")
+    (vm/make-mutant "W20_val_mf_neg1" "wav_validate_bad_args_and_header_universal"
+      "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))"
+      "(< max-frames -1) (< max-data-bytes 0) (< max-chunks 0))")
+    (vm/make-mutant "W21_val_md_neg1" "wav_validate_bad_args_and_header_universal"
+      "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))"
+      "(< max-frames 0) (< max-data-bytes -1) (< max-chunks 0))")
+    (vm/make-mutant "W22_val_mc_neg1" "wav_validate_bad_args_and_header_universal"
+      "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))"
+      "(< max-frames 0) (< max-data-bytes 0) (< max-chunks -1))")
+    (vm/make-mutant "W23_val_bad_args_err_neg2" "wav_validate_bad_args_and_header_universal"
+      "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))\n       (meta-fail meta -1))"
+      "(< max-frames 0) (< max-data-bytes 0) (< max-chunks 0))\n       (meta-fail meta -2))")
+    (vm/make-mutant "W24_riff_size_off_5" "wav_validate_bad_args_and_header_universal"
+      "(let ((rsize (get-le32 buf (+ pos 4))))"
+      "(let ((rsize (get-le32 buf (+ pos 5))))")
+    (vm/make-mutant "W25_riff_magic_corrupt" "wav_validate_bad_args_and_header_universal"
+      "(= (get-le32 buf pos) 1179011410)"
+      "(= (get-le32 buf pos) 1179011411)")
+    (vm/make-mutant "W26_wave_magic_corrupt" "wav_validate_bad_args_and_header_universal"
+      "(= (get-le32 buf (+ pos 8)) 1163280727)"
+      "(= (get-le32 buf (+ pos 8)) 1163280728)")
+    (vm/make-mutant "W27_riff_size_min_3" "wav_validate_bad_args_and_header_universal"
+      "(and (>= rsize 4) (<= rsize (- (- end pos) 8)))"
+      "(and (>= rsize 3) (<= rsize (- (- end pos) 8)))")
+    (vm/make-mutant "W28_riff_size_over_avail" "wav_validate_bad_args_and_header_universal"
+      "(and (>= rsize 4) (<= rsize (- (- end pos) 8)))"
+      "(and (>= rsize 4) (<= rsize (- (- end pos) 7)))")
+    (vm/make-mutant "W29_riff_fail_err_neg3" "wav_validate_bad_args_and_header_universal"
+      "((not (wav-has-riff-wave? buf pos end)) (meta-fail meta -2))"
+      "((not (wav-has-riff-wave? buf pos end)) (meta-fail meta -3))")))
 
 ;; Catalog C: Finish-Scan (-4/-12), Chunk Framing (-3), Storm (-11) & Ordering (-4) (18 mutants: W30..W47).
-(def- wav-mutants-framing-ordering () -> (list (list str))
+(def- wav-mutants-framing-ordering () -> (list vm/MutantSpec)
   (list
-    (list "W30_finish_allow_missing_data" "wav_checked.aln" "wav_finish_scan_missing_and_trailing_universal"
-          "((or (<= fmt-tag 0) (< data-off 0)) (meta-fail meta -4))"
-          "((<= fmt-tag 0) (meta-fail meta -4))")
-    (list "W31_finish_missing_err_neg3" "wav_checked.aln" "wav_finish_scan_missing_and_trailing_universal"
-          "((or (<= fmt-tag 0) (< data-off 0)) (meta-fail meta -4))"
-          "((or (<= fmt-tag 0) (< data-off 0)) (meta-fail meta -3))")
-    (list "W32_finish_allow_trailing_default" "wav_checked.aln" "wav_finish_scan_missing_and_trailing_universal"
-          "((and (< riff-end end) (not (flag-set? flags 1))) (meta-fail meta -12))"
-          "(nil (meta-fail meta -12))")
-    (list "W33_finish_trailing_err_neg3" "wav_checked.aln" "wav_finish_scan_missing_and_trailing_universal"
-          "((and (< riff-end end) (not (flag-set? flags 1))) (meta-fail meta -12))"
-          "((and (< riff-end end) (not (flag-set? flags 1))) (meta-fail meta -3))")
-    (list "W34_finish_rc_end_not_riff_end" "wav_checked.aln" "wav_finish_scan_missing_and_trailing_universal"
-          "(t (meta-write meta riff-end fmt-tag ch rate bits align data-off data-size nframes riff-end))"
-          "(t (meta-write meta end fmt-tag ch rate bits align data-off data-size nframes riff-end))")
-    (list "W35_chunk_hdr_len_9" "wav_checked.aln" "wav_chunk_framing_truncation_and_pad_universal"
-          "(if (< (- riff-end cur) 8)\n      -3"
-          "(if (< (- riff-end cur) 9)\n      -3")
-    (list "W36_chunk_hdr_err_neg4" "wav_checked.aln" "wav_chunk_framing_truncation_and_pad_universal"
-          "(if (< (- riff-end cur) 8)\n      -3"
-          "(if (< (- riff-end cur) 8)\n      -4")
-    (list "W37_chunk_payload_over_avail" "wav_checked.aln" "wav_chunk_framing_truncation_and_pad_universal"
-          "(if (> ck-size avail)\n          -3"
-          "(if (> ck-size (+ avail 1))\n          -3")
-    (list "W38_chunk_odd_mid_drop_pad" "wav_checked.aln" "wav_chunk_framing_truncation_and_pad_universal"
-          "((< payload-end riff-end) (+ payload-end 1))"
-          "((< payload-end riff-end) payload-end)")
-    (list "W39_chunk_odd_eof_allow_default" "wav_checked.aln" "wav_chunk_framing_truncation_and_pad_universal"
-          "((flag-set? flags 2) payload-end)"
-          "(t payload-end)")
-    (list "W40_chunk_odd_eof_err_neg4" "wav_checked.aln" "wav_chunk_framing_truncation_and_pad_universal"
-          "((flag-set? flags 2) payload-end)\n              (t -3)"
-          "((flag-set? flags 2) payload-end)\n              (t -4)")
-    (list "W41_chunk_storm_off_by_one" "wav_checked.aln" "wav_chunk_storm_dos_cap_universal"
-          "((>= chunks max-chunks) (meta-fail meta -11))"
-          "((> chunks max-chunks) (meta-fail meta -11))")
-    (list "W42_chunk_storm_err_neg8" "wav_checked.aln" "wav_chunk_storm_dos_cap_universal"
-          "((>= chunks max-chunks) (meta-fail meta -11))"
-          "((>= chunks max-chunks) (meta-fail meta -8))")
-    (list "W43_fmt_allow_duplicate" "wav_checked.aln" "wav_fmt_data_ordering_universal"
-          "(if (or (> fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
-          "(if nil\n                  (meta-fail meta -4)")
-    (list "W44_fmt_dup_err_neg5" "wav_checked.aln" "wav_fmt_data_ordering_universal"
-          "(if (or (> fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
-          "(if (or (> fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -5)")
-    (list "W45_data_allow_before_fmt" "wav_checked.aln" "wav_fmt_data_ordering_universal"
-          "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
-          "(if (>= data-off 0)\n                  (meta-fail meta -4)")
-    (list "W46_data_allow_duplicate" "wav_checked.aln" "wav_fmt_data_ordering_universal"
-          "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
-          "(if (<= fmt-tag 0)\n                  (meta-fail meta -4)")
-    (list "W47_data_order_err_neg7" "wav_checked.aln" "wav_fmt_data_ordering_universal"
-          "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
-          "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -7)")))
+    (vm/make-mutant "W30_finish_allow_missing_data" "wav_finish_scan_missing_and_trailing_universal"
+      "((or (<= fmt-tag 0) (< data-off 0)) (meta-fail meta -4))"
+      "((<= fmt-tag 0) (meta-fail meta -4))")
+    (vm/make-mutant "W31_finish_missing_err_neg3" "wav_finish_scan_missing_and_trailing_universal"
+      "((or (<= fmt-tag 0) (< data-off 0)) (meta-fail meta -4))"
+      "((or (<= fmt-tag 0) (< data-off 0)) (meta-fail meta -3))")
+    (vm/make-mutant "W32_finish_allow_trailing_default" "wav_finish_scan_missing_and_trailing_universal"
+      "((and (< riff-end end) (not (flag-set? flags 1))) (meta-fail meta -12))"
+      "(nil (meta-fail meta -12))")
+    (vm/make-mutant "W33_finish_trailing_err_neg3" "wav_finish_scan_missing_and_trailing_universal"
+      "((and (< riff-end end) (not (flag-set? flags 1))) (meta-fail meta -12))"
+      "((and (< riff-end end) (not (flag-set? flags 1))) (meta-fail meta -3))")
+    (vm/make-mutant "W34_finish_rc_end_not_riff_end" "wav_finish_scan_missing_and_trailing_universal"
+      "(t (meta-write meta riff-end fmt-tag ch rate bits align data-off data-size nframes riff-end))"
+      "(t (meta-write meta end fmt-tag ch rate bits align data-off data-size nframes riff-end))")
+    (vm/make-mutant "W35_chunk_hdr_len_9" "wav_chunk_framing_truncation_and_pad_universal"
+      "(if (< (- riff-end cur) 8)\n      -3"
+      "(if (< (- riff-end cur) 9)\n      -3")
+    (vm/make-mutant "W36_chunk_hdr_err_neg4" "wav_chunk_framing_truncation_and_pad_universal"
+      "(if (< (- riff-end cur) 8)\n      -3"
+      "(if (< (- riff-end cur) 8)\n      -4")
+    (vm/make-mutant "W37_chunk_payload_over_avail" "wav_chunk_framing_truncation_and_pad_universal"
+      "(if (> ck-size avail)\n          -3"
+      "(if (> ck-size (+ avail 1))\n          -3")
+    (vm/make-mutant "W38_chunk_odd_mid_drop_pad" "wav_chunk_framing_truncation_and_pad_universal"
+      "((< payload-end riff-end) (+ payload-end 1))"
+      "((< payload-end riff-end) payload-end)")
+    (vm/make-mutant "W39_chunk_odd_eof_allow_default" "wav_chunk_framing_truncation_and_pad_universal"
+      "((flag-set? flags 2) payload-end)"
+      "(t payload-end)")
+    (vm/make-mutant "W40_chunk_odd_eof_err_neg4" "wav_chunk_framing_truncation_and_pad_universal"
+      "((flag-set? flags 2) payload-end)\n              (t -3)"
+      "((flag-set? flags 2) payload-end)\n              (t -4)")
+    (vm/make-mutant "W41_chunk_storm_off_by_one" "wav_chunk_storm_dos_cap_universal"
+      "((>= chunks max-chunks) (meta-fail meta -11))"
+      "((> chunks max-chunks) (meta-fail meta -11))")
+    (vm/make-mutant "W42_chunk_storm_err_neg8" "wav_chunk_storm_dos_cap_universal"
+      "((>= chunks max-chunks) (meta-fail meta -11))"
+      "((>= chunks max-chunks) (meta-fail meta -8))")
+    (vm/make-mutant "W43_fmt_allow_duplicate" "wav_fmt_data_ordering_universal"
+      "(if (or (> fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
+      "(if nil\n                  (meta-fail meta -4)")
+    (vm/make-mutant "W44_fmt_dup_err_neg5" "wav_fmt_data_ordering_universal"
+      "(if (or (> fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
+      "(if (or (> fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -5)")
+    (vm/make-mutant "W45_data_allow_before_fmt" "wav_fmt_data_ordering_universal"
+      "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
+      "(if (>= data-off 0)\n                  (meta-fail meta -4)")
+    (vm/make-mutant "W46_data_allow_duplicate" "wav_fmt_data_ordering_universal"
+      "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
+      "(if (<= fmt-tag 0)\n                  (meta-fail meta -4)")
+    (vm/make-mutant "W47_data_order_err_neg7" "wav_fmt_data_ordering_universal"
+      "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -4)"
+      "(if (or (<= fmt-tag 0) (>= data-off 0))\n                  (meta-fail meta -7)")))
 
 ;; Catalog D: Bit-Depths, Extensible GUIDs, Format Tags & Extensible Rules (-5) (19 mutants: W48..W66).
-(def- wav-mutants-fmt-tags-ext () -> (list (list str))
+(def- wav-mutants-fmt-tags-ext () -> (list vm/MutantSpec)
   (list
-    (list "W48_bits_pcm_drop_8" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32)))"
-          "(1 (or (= bits 16) (= bits 24) (= bits 32)))")
-    (list "W49_bits_pcm_drop_24" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32)))"
-          "(1 (or (= bits 8) (= bits 16) (= bits 32)))")
-    (list "W50_bits_pcm_allow_64" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32)))"
-          "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32) (= bits 64)))")
-    (list "W51_bits_float_allow_16" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(3 (or (= bits 32) (= bits 64)))"
-          "(3 (or (= bits 16) (= bits 32) (= bits 64)))")
-    (list "W52_bits_float_drop_64" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(3 (or (= bits 32) (= bits 64)))"
-          "(3 (= bits 32))")
-    (list "W53_guid_w1_corrupt" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(= w1 1048576)"
-          "(= w1 1048577)")
-    (list "W54_guid_w2_corrupt" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(= w2 2852126848)"
-          "(= w2 2852126849)")
-    (list "W55_guid_w3_corrupt" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "(= w3 1905997824)"
-          "(= w3 1905997825)")
-    (list "W56_guid_float_ret_1" "wav_checked.aln" "wav_bits_valid_and_extensible_guid_universal"
-          "((= w0 3) 3)"
-          "((= w0 3) 1)")
-    (list "W57_fmt_pcm18_ignore_cbsize" "wav_checked.aln" "wav_fmt_format_tags_pcm_float_universal"
-          "(or (= clen 16) (and (= clen 18) (= (get-le16 buf (+ off 16)) 0)))"
-          "(or (= clen 16) (= clen 18))")
-    (list "W58_fmt_pcm_reject_18" "wav_checked.aln" "wav_fmt_format_tags_pcm_float_universal"
-          "(or (= clen 16) (and (= clen 18) (= (get-le16 buf (+ off 16)) 0)))"
-          "(= clen 16)")
-    (list "W59_fmt_reject_ieee_float_tag" "wav_checked.aln" "wav_fmt_format_tags_pcm_float_universal"
-          "((or (= tag 1) (= tag 3))"
-          "((= tag 1)")
-    (list "W60_fmt_short_err_neg6" "wav_checked.aln" "wav_fmt_format_tags_pcm_float_universal"
-          "(if (< clen 16)\n      -5"
-          "(if (< clen 16)\n      -6")
-    (list "W61_fmt_bad_tag_err_neg6" "wav_checked.aln" "wav_fmt_format_tags_pcm_float_universal"
-          "(if (not (check-fmt-format buf off clen flags tag bits))\n          -5"
-          "(if (not (check-fmt-format buf off clen flags tag bits))\n          -6")
-    (list "W62_ext_ignore_forbid_flag16" "wav_checked.aln" "wav_fmt_extensible_rules_universal"
-          "(and (not (flag-set? flags 16))\n            (= clen 40)"
-          "(and t\n            (= clen 40)")
-    (list "W63_ext_allow_clen_over_40" "wav_checked.aln" "wav_fmt_extensible_rules_universal"
-          "(and (not (flag-set? flags 16))\n            (= clen 40)"
-          "(and (not (flag-set? flags 16))\n            (>= clen 40)")
-    (list "W64_ext_allow_cbsize_over_22" "wav_checked.aln" "wav_fmt_extensible_rules_universal"
-          "(= (get-le16 buf (+ off 16)) 22)"
-          "(>= (get-le16 buf (+ off 16)) 22)")
-    (list "W65_ext_allow_vbits_0" "wav_checked.aln" "wav_fmt_extensible_rules_universal"
-          "(>= vbits 1)"
-          "(>= vbits 0)")
-    (list "W66_ext_allow_vbits_over_bits" "wav_checked.aln" "wav_fmt_extensible_rules_universal"
-          "(<= vbits bits)"
-          "(<= vbits (+ bits 1))")))
+    (vm/make-mutant "W48_bits_pcm_drop_8" "wav_bits_valid_and_extensible_guid_universal"
+      "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32)))"
+      "(1 (or (= bits 16) (= bits 24) (= bits 32)))")
+    (vm/make-mutant "W49_bits_pcm_drop_24" "wav_bits_valid_and_extensible_guid_universal"
+      "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32)))"
+      "(1 (or (= bits 8) (= bits 16) (= bits 32)))")
+    (vm/make-mutant "W50_bits_pcm_allow_64" "wav_bits_valid_and_extensible_guid_universal"
+      "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32)))"
+      "(1 (or (= bits 8) (= bits 16) (= bits 24) (= bits 32) (= bits 64)))")
+    (vm/make-mutant "W51_bits_float_allow_16" "wav_bits_valid_and_extensible_guid_universal"
+      "(3 (or (= bits 32) (= bits 64)))"
+      "(3 (or (= bits 16) (= bits 32) (= bits 64)))")
+    (vm/make-mutant "W52_bits_float_drop_64" "wav_bits_valid_and_extensible_guid_universal"
+      "(3 (or (= bits 32) (= bits 64)))"
+      "(3 (= bits 32))")
+    (vm/make-mutant "W53_guid_w1_corrupt" "wav_bits_valid_and_extensible_guid_universal"
+      "(= w1 1048576)"
+      "(= w1 1048577)")
+    (vm/make-mutant "W54_guid_w2_corrupt" "wav_bits_valid_and_extensible_guid_universal"
+      "(= w2 2852126848)"
+      "(= w2 2852126849)")
+    (vm/make-mutant "W55_guid_w3_corrupt" "wav_bits_valid_and_extensible_guid_universal"
+      "(= w3 1905997824)"
+      "(= w3 1905997825)")
+    (vm/make-mutant "W56_guid_float_ret_1" "wav_bits_valid_and_extensible_guid_universal"
+      "((= w0 3) 3)"
+      "((= w0 3) 1)")
+    (vm/make-mutant "W57_fmt_pcm18_ignore_cbsize" "wav_fmt_format_tags_pcm_float_universal"
+      "(or (= clen 16) (and (= clen 18) (= (get-le16 buf (+ off 16)) 0)))"
+      "(or (= clen 16) (= clen 18))")
+    (vm/make-mutant "W58_fmt_pcm_reject_18" "wav_fmt_format_tags_pcm_float_universal"
+      "(or (= clen 16) (and (= clen 18) (= (get-le16 buf (+ off 16)) 0)))"
+      "(= clen 16)")
+    (vm/make-mutant "W59_fmt_reject_ieee_float_tag" "wav_fmt_format_tags_pcm_float_universal"
+      "((or (= tag 1) (= tag 3))"
+      "((= tag 1)")
+    (vm/make-mutant "W60_fmt_short_err_neg6" "wav_fmt_format_tags_pcm_float_universal"
+      "(if (< clen 16)\n      -5"
+      "(if (< clen 16)\n      -6")
+    (vm/make-mutant "W61_fmt_bad_tag_err_neg6" "wav_fmt_format_tags_pcm_float_universal"
+      "(if (not (check-fmt-format buf off clen flags tag bits))\n          -5"
+      "(if (not (check-fmt-format buf off clen flags tag bits))\n          -6")
+    (vm/make-mutant "W62_ext_ignore_forbid_flag16" "wav_fmt_extensible_rules_universal"
+      "(and (not (flag-set? flags 16))\n            (= clen 40)"
+      "(and t\n            (= clen 40)")
+    (vm/make-mutant "W63_ext_allow_clen_over_40" "wav_fmt_extensible_rules_universal"
+      "(and (not (flag-set? flags 16))\n            (= clen 40)"
+      "(and (not (flag-set? flags 16))\n            (>= clen 40)")
+    (vm/make-mutant "W64_ext_allow_cbsize_over_22" "wav_fmt_extensible_rules_universal"
+      "(= (get-le16 buf (+ off 16)) 22)"
+      "(>= (get-le16 buf (+ off 16)) 22)")
+    (vm/make-mutant "W65_ext_allow_vbits_0" "wav_fmt_extensible_rules_universal"
+      "(>= vbits 1)"
+      "(>= vbits 0)")
+    (vm/make-mutant "W66_ext_allow_vbits_over_bits" "wav_fmt_extensible_rules_universal"
+      "(<= vbits bits)"
+      "(<= vbits (+ bits 1))")))
 
 ;; Catalog E: CVE Consistency (-6), Data Alignment & Bombs (-7/-8), Aux (-9) & Hygiene (18 mutants: W67..W84).
-(def- wav-mutants-cve-data-aux () -> (list (list str))
+(def- wav-mutants-cve-data-aux () -> (list vm/MutantSpec)
   (list
-    (list "W67_cve_allow_ch_0" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "(if (or (< ch 1) (> ch max-channels)"
-          "(if (or (< ch 0) (> ch max-channels)")
-    (list "W68_cve_ch_over_max" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "(if (or (< ch 1) (> ch max-channels)"
-          "(if (or (< ch 1) (> ch (+ max-channels 1))")
-    (list "W69_cve_allow_rate_0" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "(< rate 1) (> rate max-rate)"
-          "(< rate 0) (> rate max-rate)")
-    (list "W70_cve_rate_over_max" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "(< rate 1) (> rate max-rate)"
-          "(< rate 1) (> rate (+ max-rate 1))")
-    (list "W71_cve_drop_align_check" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "(not (= align exp-align))"
-          "nil")
-    (list "W72_cve_drop_avg_check" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "(not (= avg exp-avg))"
-          "nil")
-    (list "W73_cve_err_neg5" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "-6\n              0))))))"
-          "-5\n              0))))))")
-    (list "W74_parse_fmt_rc_drop_off" "wav_checked.aln" "wav_fmt_cve_consistency_universal"
-          "(meta-write meta (+ off clen)"
-          "(meta-write meta clen")
-    (list "W75_data_allow_empty_default" "wav_checked.aln" "wav_data_alignment_and_bomb_caps_universal"
-          "((and (= ck-size 0) (not (flag-set? flags 4))) -7)"
-          "((and (= ck-size -1) (not (flag-set? flags 4))) -7)")
-    (list "W76_data_drop_align_mod" "wav_checked.aln" "wav_data_alignment_and_bomb_caps_universal"
-          "((or (<= block-align 0) (not (= (mod-pos ck-size block-align) 0))) -7)"
-          "((or (<= block-align 0) (not (= (mod-pos ck-size 1) 0))) -7)")
-    (list "W77_data_empty_err_neg8" "wav_checked.aln" "wav_data_alignment_and_bomb_caps_universal"
-          "((and (= ck-size 0) (not (flag-set? flags 4))) -7)"
-          "((and (= ck-size 0) (not (flag-set? flags 4))) -8)")
-    (list "W78_data_max_bytes_off_by_one" "wav_checked.aln" "wav_data_alignment_and_bomb_caps_universal"
-          "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -8 nframes)"
-          "(if (or (> ck-size (+ max-data-bytes 1)) (> nframes max-frames)) -8 nframes)")
-    (list "W79_data_max_frames_off_by_one" "wav_checked.aln" "wav_data_alignment_and_bomb_caps_universal"
-          "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -8 nframes)"
-          "(if (or (> ck-size max-data-bytes) (> nframes (+ max-frames 1))) -8 nframes)")
-    (list "W80_data_bomb_err_neg7" "wav_checked.aln" "wav_data_alignment_and_bomb_caps_universal"
-          "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -8 nframes)"
-          "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -7 nframes)")
-    (list "W81_aux_strict_err_neg4" "wav_checked.aln" "wav_unknown_aux_chunk_strict_vs_skip_universal"
-          "((flag-set? flags 8) (meta-fail meta -9))"
-          "((flag-set? flags 8) (meta-fail meta -4))")
-    (list "W82_aux_skip_drop_chunk_inc" "wav_checked.aln" "wav_unknown_aux_chunk_strict_vs_skip_universal"
-          "nchunks fmt-tag ch rate bits align data-off data-size nframes\n                                  meta (- rem 1)"
-          "chunks fmt-tag ch rate bits align data-off data-size nframes\n                                  meta (- rem 1)")
-    (list "W83_val_riff_end_off_by_one" "wav_checked.aln" "wav_validate_into_error_hygiene_universal"
-          "(let ((riff-end (+ (+ pos 8) (get-le32 buf (+ pos 4)))))"
-          "(let ((riff-end (+ (+ pos 7) (get-le32 buf (+ pos 4)))))")
-    (list "W84_valid_p_allow_neg1" "wav_checked.aln" "wav_valid_iff_rc_nonneg_universal"
-          "(> (wav-validate buf pos end flags max-channels max-rate max-frames\n                     max-data-bytes max-chunks)\n       0)"
-          "(> (wav-validate buf pos end flags max-channels max-rate max-frames\n                     max-data-bytes max-chunks)\n       -2)")))
+    (vm/make-mutant "W67_cve_allow_ch_0" "wav_fmt_cve_consistency_universal"
+      "(if (or (< ch 1) (> ch max-channels)"
+      "(if (or (< ch 0) (> ch max-channels)")
+    (vm/make-mutant "W68_cve_ch_over_max" "wav_fmt_cve_consistency_universal"
+      "(if (or (< ch 1) (> ch max-channels)"
+      "(if (or (< ch 1) (> ch (+ max-channels 1))")
+    (vm/make-mutant "W69_cve_allow_rate_0" "wav_fmt_cve_consistency_universal"
+      "(< rate 1) (> rate max-rate)"
+      "(< rate 0) (> rate max-rate)")
+    (vm/make-mutant "W70_cve_rate_over_max" "wav_fmt_cve_consistency_universal"
+      "(< rate 1) (> rate max-rate)"
+      "(< rate 1) (> rate (+ max-rate 1))")
+    (vm/make-mutant "W71_cve_drop_align_check" "wav_fmt_cve_consistency_universal"
+      "(not (= align exp-align))"
+      "nil")
+    (vm/make-mutant "W72_cve_drop_avg_check" "wav_fmt_cve_consistency_universal"
+      "(not (= avg exp-avg))"
+      "nil")
+    (vm/make-mutant "W73_cve_err_neg5" "wav_fmt_cve_consistency_universal"
+      "-6\n              0))))))"
+      "-5\n              0))))))")
+    (vm/make-mutant "W74_parse_fmt_rc_drop_off" "wav_fmt_cve_consistency_universal"
+      "(meta-write meta (+ off clen)"
+      "(meta-write meta clen")
+    (vm/make-mutant "W75_data_allow_empty_default" "wav_data_alignment_and_bomb_caps_universal"
+      "((and (= ck-size 0) (not (flag-set? flags 4))) -7)"
+      "((and (= ck-size -1) (not (flag-set? flags 4))) -7)")
+    (vm/make-mutant "W76_data_drop_align_mod" "wav_data_alignment_and_bomb_caps_universal"
+      "((or (<= block-align 0) (not (= (mod-pos ck-size block-align) 0))) -7)"
+      "((or (<= block-align 0) (not (= (mod-pos ck-size 1) 0))) -7)")
+    (vm/make-mutant "W77_data_empty_err_neg8" "wav_data_alignment_and_bomb_caps_universal"
+      "((and (= ck-size 0) (not (flag-set? flags 4))) -7)"
+      "((and (= ck-size 0) (not (flag-set? flags 4))) -8)")
+    (vm/make-mutant "W78_data_max_bytes_off_by_one" "wav_data_alignment_and_bomb_caps_universal"
+      "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -8 nframes)"
+      "(if (or (> ck-size (+ max-data-bytes 1)) (> nframes max-frames)) -8 nframes)")
+    (vm/make-mutant "W79_data_max_frames_off_by_one" "wav_data_alignment_and_bomb_caps_universal"
+      "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -8 nframes)"
+      "(if (or (> ck-size max-data-bytes) (> nframes (+ max-frames 1))) -8 nframes)")
+    (vm/make-mutant "W80_data_bomb_err_neg7" "wav_data_alignment_and_bomb_caps_universal"
+      "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -8 nframes)"
+      "(if (or (> ck-size max-data-bytes) (> nframes max-frames)) -7 nframes)")
+    (vm/make-mutant "W81_aux_strict_err_neg4" "wav_unknown_aux_chunk_strict_vs_skip_universal"
+      "((flag-set? flags 8) (meta-fail meta -9))"
+      "((flag-set? flags 8) (meta-fail meta -4))")
+    (vm/make-mutant "W82_aux_skip_drop_chunk_inc" "wav_unknown_aux_chunk_strict_vs_skip_universal"
+      "nchunks fmt-tag ch rate bits align data-off data-size nframes\n                                  meta (- rem 1)"
+      "chunks fmt-tag ch rate bits align data-off data-size nframes\n                                  meta (- rem 1)")
+    (vm/make-mutant "W83_val_riff_end_off_by_one" "wav_validate_into_error_hygiene_universal"
+      "(let ((riff-end (+ (+ pos 8) (get-le32 buf (+ pos 4)))))"
+      "(let ((riff-end (+ (+ pos 7) (get-le32 buf (+ pos 4)))))")
+    (vm/make-mutant "W84_valid_p_allow_neg1" "wav_valid_iff_rc_nonneg_universal"
+      "(> (wav-validate buf pos end flags max-channels max-rate max-frames\n                     max-data-bytes max-chunks)\n       0)"
+      "(> (wav-validate buf pos end flags max-channels max-rate max-frames\n                     max-data-bytes max-chunks)\n       -2)")))
 
 ;; Catalog F: Encoder (-1/-10/0xAA), Error Messages & All 4 End-to-End Witnesses (16 mutants: W85..W100).
-(def- wav-mutants-encoder-witnesses () -> (list (list str))
+(def- wav-mutants-encoder-witnesses () -> (list vm/MutantSpec)
   (list
-    (list "W85_enc_size_allow_ch_0" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "(if (or (< channels 1) (> channels 64) (< num-frames 0))"
-          "(if (or (< channels 0) (> channels 64) (< num-frames 0))")
-    (list "W86_enc_size_allow_ch_65" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "(if (or (< channels 1) (> channels 64) (< num-frames 0))"
-          "(if (or (< channels 1) (> channels 65) (< num-frames 0))")
-    (list "W87_enc_size_allow_nf_neg1" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "(if (or (< channels 1) (> channels 64) (< num-frames 0))"
-          "(if (or (< channels 1) (> channels 64) (< num-frames -1))")
-    (list "W88_enc_size_u32_ovf_plus1" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "(div-pos 4294967259 block-align)"
-          "(div-pos 4294967260 block-align)")
-    (list "W89_enc_chk_allow_rate_0" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "((or (< total 0) (< sample-rate 1) (> sample-rate 768000)"
-          "((or (< total 0) (< sample-rate 0) (> sample-rate 768000)")
-    (list "W90_enc_chk_allow_rate_768001" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "((or (< total 0) (< sample-rate 1) (> sample-rate 768000)"
-          "((or (< total 0) (< sample-rate 1) (> sample-rate 768001)")
-    (list "W91_enc_chk_src_short_1" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "((> (- total 44) (- src-len src-off)) -1)"
-          "((> (- total 44) (+ (- src-len src-off) 1)) -1)")
-    (list "W92_enc_chk_dst_short_1" "wav_checked.aln" "wav_encode_pcm16_size_and_check_universal"
-          "((> total (- dst-len dst-off)) -10)"
-          "((> total (+ (- dst-len dst-off) 1)) -10)")
-    (list "W93_enc_into_touch_dst_on_err" "wav_checked.aln" "wav_encode_pcm16_error_leaves_dst_untouched_universal"
-          "(if (< total 44)\n        dst"
-          "(if (< total 44)\n        (put-u8 dst dst-off 0)")
-    (list "W94_err_msg_neg1_empty" "wav_checked.aln" "wav_err_msg_nonempty_universal"
-          "(-1 \"wav: bad bounds/flags/caps/args\")"
-          "(-1 \"\")")
-    (list "W95_enc_hdr_riff_size_35" "wav_checked.aln" "witness_encode_pcm16_roundtrip"
-          "(+ 36 data-bytes)"
-          "(+ 35 data-bytes)")
-    (list "W96_enc_hdr_bits_8" "wav_checked.aln" "witness_encode_pcm16_roundtrip"
-          "(put-le16 (put-le16 d3 (+ p 32) block-align) (+ p 34) 16)"
-          "(put-le16 (put-le16 d3 (+ p 32) block-align) (+ p 34) 8)")
-    (list "W97_enc_hdr_data_bytes_plus1" "wav_checked.aln" "witness_encode_pcm16_roundtrip"
-          "(put-le32 (put-le32 d4 (+ p 36) 1635017060) (+ p 40) data-bytes)"
-          "(put-le32 (put-le32 d4 (+ p 36) 1635017060) (+ p 40) (+ data-bytes 1))")
-    (list "W98_bits_float_drop_32" "wav_checked.aln" "witness_ieee_float32_accepted"
-          "(3 (or (= bits 32) (= bits 64)))"
-          "(3 (= bits 64))")
-    (list "W99_guid_pcm_drop" "wav_checked.aln" "witness_extensible_pcm_guid_accepted"
-          "((= w0 1) 1)"
-          "((= w0 1) 0)")
-    (list "W100_chunk_drop_odd_pad_flag" "wav_checked.aln" "witness_odd_junk_pad_accepted"
-          "(pad (fxand ck-size 1))"
-          "(pad 0)")))
+    (vm/make-mutant "W85_enc_size_allow_ch_0" "wav_encode_pcm16_size_and_check_universal"
+      "(if (or (< channels 1) (> channels 64) (< num-frames 0))"
+      "(if (or (< channels 0) (> channels 64) (< num-frames 0))")
+    (vm/make-mutant "W86_enc_size_allow_ch_65" "wav_encode_pcm16_size_and_check_universal"
+      "(if (or (< channels 1) (> channels 64) (< num-frames 0))"
+      "(if (or (< channels 1) (> channels 65) (< num-frames 0))")
+    (vm/make-mutant "W87_enc_size_allow_nf_neg1" "wav_encode_pcm16_size_and_check_universal"
+      "(if (or (< channels 1) (> channels 64) (< num-frames 0))"
+      "(if (or (< channels 1) (> channels 64) (< num-frames -1))")
+    (vm/make-mutant "W88_enc_size_u32_ovf_plus1" "wav_encode_pcm16_size_and_check_universal"
+      "(div-pos 4294967259 block-align)"
+      "(div-pos 4294967260 block-align)")
+    (vm/make-mutant "W89_enc_chk_allow_rate_0" "wav_encode_pcm16_size_and_check_universal"
+      "((or (< total 0) (< sample-rate 1) (> sample-rate 768000)"
+      "((or (< total 0) (< sample-rate 0) (> sample-rate 768000)")
+    (vm/make-mutant "W90_enc_chk_allow_rate_768001" "wav_encode_pcm16_size_and_check_universal"
+      "((or (< total 0) (< sample-rate 1) (> sample-rate 768000)"
+      "((or (< total 0) (< sample-rate 1) (> sample-rate 768001)")
+    (vm/make-mutant "W91_enc_chk_src_short_1" "wav_encode_pcm16_size_and_check_universal"
+      "((> (- total 44) (- src-len src-off)) -1)"
+      "((> (- total 44) (+ (- src-len src-off) 1)) -1)")
+    (vm/make-mutant "W92_enc_chk_dst_short_1" "wav_encode_pcm16_size_and_check_universal"
+      "((> total (- dst-len dst-off)) -10)"
+      "((> total (+ (- dst-len dst-off) 1)) -10)")
+    (vm/make-mutant "W93_enc_into_touch_dst_on_err" "wav_encode_pcm16_error_leaves_dst_untouched_universal"
+      "(if (< total 44)\n        dst"
+      "(if (< total 44)\n        (put-u8 dst dst-off 0)")
+    (vm/make-mutant "W94_err_msg_neg1_empty" "wav_err_msg_nonempty_universal"
+      "(-1 \"wav: bad bounds/flags/caps/args\")"
+      "(-1 \"\")")
+    (vm/make-mutant "W95_enc_hdr_riff_size_35" "witness_encode_pcm16_roundtrip"
+      "(+ 36 data-bytes)"
+      "(+ 35 data-bytes)")
+    (vm/make-mutant "W96_enc_hdr_bits_8" "witness_encode_pcm16_roundtrip"
+      "(put-le16 (put-le16 d3 (+ p 32) block-align) (+ p 34) 16)"
+      "(put-le16 (put-le16 d3 (+ p 32) block-align) (+ p 34) 8)")
+    (vm/make-mutant "W97_enc_hdr_data_bytes_plus1" "witness_encode_pcm16_roundtrip"
+      "(put-le32 (put-le32 d4 (+ p 36) 1635017060) (+ p 40) data-bytes)"
+      "(put-le32 (put-le32 d4 (+ p 36) 1635017060) (+ p 40) (+ data-bytes 1))")
+    (vm/make-mutant "W98_bits_float_drop_32" "witness_ieee_float32_accepted"
+      "(3 (or (= bits 32) (= bits 64)))"
+      "(3 (= bits 64))")
+    (vm/make-mutant "W99_guid_pcm_drop" "witness_extensible_pcm_guid_accepted"
+      "((= w0 1) 1)"
+      "((= w0 1) 0)")
+    (vm/make-mutant "W100_chunk_drop_odd_pad_flag" "witness_odd_junk_pad_accepted"
+      "(pad (fxand ck-size 1))"
+      "(pad 0)")))
 
-;; Full mutant catalog: 100 strictly non-equivalent, pairwise-distinct planted faults.
-(def- wav-mutants () -> (list (list str))
+;; Full mutant catalog: 100 strictly non-equivalent, pairwise-distinct planted faults across lib/wav_checked.aln.
+(def- wav-mutants () -> (list vm/MutantSpec)
   (append (wav-mutants-flags-meta)
           (append (wav-mutants-args-header)
                   (append (wav-mutants-framing-ordering)
@@ -1049,269 +951,79 @@
                                   (append (wav-mutants-cve-data-aux)
                                           (wav-mutants-encoder-witnesses)))))))
 
-(def- expected-mutant-count () -> i64 100)
-
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (dup (find-dup-id ms (make-map)))
-        (miss (find-missing-target ms thm-idx)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] wav mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] wav mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] wav mutants: target theorem not public in proof file: " miss)) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 4. CLI & Shared verify_mutants Runner
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
+;; Read optional non-negative integer worker count from env var key (clamped by parse-cli-opts), else fallback.
+(def- env-default-jobs ((key str) (fallback i64)) -> i64 !exec
+  (let* ((ev (sh/getenv-or key ""))
+         (n (if (fx> (len ev) 0) (vm/parse-uint-token ev 0) -1)))
+    (if (fx>= n 0) n fallback)))
 
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+;; Peel suite-specific fuzz flags (`--fuzz-only`, `--mutants-only`, `--fuzz-iters <N>`) from CLI args.
+(def- split-fuzz-args ((args (list str)) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64)
+                       (vm-rev (list str))) -> (values bool bool bool i64 (list str) str)
+  (if (null args)
+    (if (and fuzz-only mutants-only)
+      (values nil nil nil fuzz-iters nil "cannot combine --fuzz-only and --mutants-only")
+      (values t fuzz-only mutants-only fuzz-iters (reverse vm-rev) ""))
+    (let ((a (car args)))
+      (cond
+        ((equal a "--fuzz-only") (split-fuzz-args (cdr args) t mutants-only fuzz-iters vm-rev))
+        ((equal a "--mutants-only") (split-fuzz-args (cdr args) fuzz-only t fuzz-iters vm-rev))
+        ((equal a "--fuzz-iters")
+         (if (or (null (cdr args)) (fx= (len (cadr args)) 0))
+           (values nil nil nil fuzz-iters nil "missing value after --fuzz-iters")
+           (let* ((raw (cadr args))
+                  (n (vm/parse-uint-token raw 0)))
+             (if (or (fx< n 0) (not (equal (str n) raw)))
+               (values nil nil nil fuzz-iters nil (cat "invalid --fuzz-iters value: " raw))
+               (split-fuzz-args (cddr args) fuzz-only mutants-only (if (fx< n 5) 5 n) vm-rev)))))
+        ((or (equal a "--lean") (equal a "--jobs") (equal a "--only") (equal a "--alien") (equal a "--alien-lean"))
+         (if (null (cdr args))
+           (values nil nil nil fuzz-iters nil (cat "missing value after " a))
+           (let ((v (cadr args)))
+             (if (or (fx= (len v) 0) (and (fx>= (len v) 2) (equal (substring v 0 2) "--")))
+               (values nil nil nil fuzz-iters nil (cat "missing value after " a))
+               (split-fuzz-args (cddr args) fuzz-only mutants-only fuzz-iters (cons v (cons a vm-rev)))))))
+        (t (split-fuzz-args (cdr args) fuzz-only mutants-only fuzz-iters (cons a vm-rev)))))))
 
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "WAV_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Build AlienPrelude.olean + unmutated WavCheckedExtracted.olean and verify WavCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "WavCheckedExtracted.olean")
-                                  "bench/verify/wav_checked/WavCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated WavCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/wav_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "wav_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "wav_checked.aln"))
-           (expanded (sh/path-join mdir "WavCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "WavCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "WavCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "WavCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
-
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
-
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (wav-mutants))
-         (n-ms (length ms))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
-      1
-      (sh/with-temp-dir "wav-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated WavCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--only <ids>] [--json] [--quiet] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/wav_checked/wav_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "WavCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/wav_checked/WavCheckedProof.lean")
-              (ms (wav-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] wav mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] wav mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] wav mutants: missing WavCheckedExtracted in wav_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] wav mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production wav mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+  (bind ((fok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vm-args (list str)) (ferr str))
+    (split-fuzz-args (cdr (sys-argv)) nil nil 500000 nil)
+    (if (not fok)
+      (progn (print-err (cat "[FAIL] wav mutants: " ferr)) 2)
+      (bind ((ok bool) (opts vm/RunOpts) (err str))
+        (vm/parse-cli-opts vm-args (env-default-jobs "WAV_MUTANT_JOBS" 8))
+        (cond
+          ((not ok) (progn (print-err (cat "[FAIL] wav mutants: " err)) 2))
+          ((and fuzz-only (not (null (vm/RunOpts-only-ids opts))))
+           (progn (print-err "[FAIL] wav mutants: cannot combine --fuzz-only and --only") 2))
+          (t
+           (let ((ms (wav-mutants)))
+             (if (not (fx= (len ms) 100))
+               (progn (print-err (cat "[FAIL] wav mutants: expected 100 mutants, found " (str (len ms)))) 2)
+               (let ((suite (vm/make-MutantSuite
+                              "wav_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/wav_checked.aln"
+                              nil "bench/verify/wav_checked/wav_roots.txt" "WavCheckedExtracted" ""
+                              "WavCheckedExtracted" "bench/verify/wav_checked/WavCheckedProof.lean" ""
+                              (list "--no-macro-cache") (list "--import-prelude")
+                              (list "-DwarningAsError=true") ms)))
+                 (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
+                   (if fuzz-only (values t nil "") (vm/filter-mutants ms (vm/RunOpts-only-ids opts)))
+                   (if (not sel-ok)
+                     (vm/print-report (vm/run-mutant-suite suite opts) opts)
+                     (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
+                       (cond
+                         (fuzz-only
+                          (if (vm/RunOpts-json-out opts)
+                            (progn
+                              (print (cat "{\"suite\":\"wav_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                                            (str fuzz-iters) ",\"status\":\""
+                                            (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                              fuzz-rc)
+                            fuzz-rc))
+                         ((not (fx= fuzz-rc 0)) fuzz-rc)
+                         (t (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))))))))
