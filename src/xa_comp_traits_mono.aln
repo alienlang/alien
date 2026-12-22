@@ -1914,7 +1914,7 @@
     (cons (list '__xa_std_begin) (xa-append-fast std0 (list (list '__xa_std_end))))))
 
 ;; Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
-(def- xa-prep-has-xa-def-p (forms)
+(def xa-prep-has-xa-def-p (forms)
   (if (null forms)
     nil
     (let* ((f0 (car forms))
@@ -1929,7 +1929,7 @@
 
 ;; Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
 ;; `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
-(def- xa-prep-check-reserved-std (expanded)
+(def xa-prep-check-reserved-std (expanded)
   (if (null (xa-prep-has-xa-def-p expanded))
     expanded
     (let* ((defs (xa-prep-user-std-defs expanded nil)) (std (xa-std-embedded-forms)))
@@ -2557,13 +2557,9 @@
     (let* ((it (car tagged)) (f (car it)))
       (xa-nvl-apply-tagged (cdr tagged) (cons (if (cdr it) (xa-nvl-loop (list (cons 1 f)) nil) f) acc)))))
 
-;; Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
-;; and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
-;; runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
-;; Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
-;; `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
-;; flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
-(def xa-prep-forms-opts (forms0 embed allow-stash)
+;; Expand modules, vectors/f64 literals, macros, traits, and refinements flagged by the frontend scan without
+;; running the final stdlib embedding or reserved-name check (shared by `xa-prep-forms-opts` and demand JIT).
+(def xa-prep-forms-expand-only (forms0 allow-stash)
   (let* ((proper-top (and (pairp forms0) (pairp (cdr forms0)) (not (symbolp (car forms0))) (xa-asm-proper-list-p forms0)))
          (sr (if proper-top
                (xa-fe-scan-rev-forms (reverse forms0) (if allow-stash 16 0) (if allow-stash 16 0) nil)
@@ -2574,14 +2570,22 @@
                   (proper-top (xa-nvl-apply-tagged (cdr sr) nil))
                   (t (xa-nvl-forms forms0))))
          (hasmod (not (equal (fxand flags 2) 0)))
-         (modded (if hasmod (xa-expand-modules forms) forms))
-         (expanded
-           (cond
-             (hasmod (xa-expand-macros modded))
-             ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
-             ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
-             ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
-             (t modded))))
+         (modded (if hasmod (xa-expand-modules forms) forms)))
+    (cond
+      (hasmod (xa-expand-macros modded))
+      ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
+      ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
+      ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
+      (t modded))))
+
+;; Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
+;; and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
+;; runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
+;; Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
+;; `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
+;; flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
+(def xa-prep-forms-opts (forms0 embed allow-stash)
+  (let ((expanded (xa-prep-forms-expand-only forms0 allow-stash)))
     (if (or embed (xa-ref-defines-p expanded "__xa_ref_all_pvec"))
       (xa-prep-embed-std expanded)
       (xa-prep-check-reserved-std expanded))))
