@@ -296,47 +296,33 @@
        (cons (cat "if " (at st 1) " then SRes.trap " (at st 2) " else\n") nil))
       (t (cons "" nil)))))
 
-;; Pairs adjacent binary-tree nodes bottom-up so the final tree has height ceil(log2(K)) in O(K) total work.
-(def- xal-as-pair-nodes ((xs (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null xs) (reverse acc))
-    ((null (cdr xs)) (reverse (cons (car xs) acc)))
-    (t (xal-as-pair-nodes (cdr (cdr xs)) (cons (cons (car xs) (car (cdr xs))) acc)))))
+;; Tail-recursively formats comma-separated divisor expressions inside `([d0, d1, ...].any (fun x => x == 0#64))` in O(K) time.
+(def- xal-as-zero-list-sb ((ds (list str)) (first bool) (sb !strbuf)) -> !strbuf
+  (if (null ds)
+    (strbuf-push-str! sb "].any (fun x => x == 0#64))")
+    (let* (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", ")))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car ds))))
+      (xal-as-zero-list-sb (cdr ds) nil sb2))))
 
-;; Reduces a non-empty list of leaves into one balanced binary tree of `(left . right)` pairs in O(K) time.
-(def- xal-as-build-bal-tree ((xs (list any))) -> any
-  (if (null (cdr xs))
-    (car xs)
-    (xal-as-build-bal-tree (xal-as-pair-nodes xs nil))))
-
-;; Emits a balanced `||` tree of `(d == 0#64)` checks into `sb` in strictly O(K) time and O(log K) depth.
-(def- xal-as-bal-zero-or-sb ((node any) (sb !strbuf)) -> !strbuf
-  (if (stringp node)
-    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 40))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 node))
-           ((sb3 !strbuf) (strbuf-push-str! sb2 " == 0#64)")))
-      sb3)
-    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 40))
-           ((sb2 !strbuf) (xal-as-bal-zero-or-sb (car node) sb1))
-           ((sb3 !strbuf) (strbuf-push-str! sb2 " || "))
-           ((sb4 !strbuf) (xal-as-bal-zero-or-sb (cdr node) sb3)))
-      (strbuf-push-byte! sb4 41))))
-
-;; Formats a balanced disjunction of zero-divisor checks `(d == 0#64)` for non-empty list `ds`.
-(def- xal-as-bal-zero-or ((ds (list str))) -> str
-  (strbuf-to-str (xal-as-bal-zero-or-sb (xal-as-build-bal-tree ds) (strbuf-new 128))))
+;; Formats a flat zero-divisor guard for non-empty `ds`: `(d == 0#64)` for one divisor, or
+;; `([d0, d1, ...].any (fun x => x == 0#64))` for 2+ divisors so Lean 4 LCNF keeps O(1) `cases` depth, O(N) RC ops,
+;; and natural `d = 0#64` `simp` normal form instead of flattening `||` chains into N nested `cases` (overflowing 8 MB).
+(def- xal-as-zero-guard-cond ((ds (list str))) -> str
+  (if (null (cdr ds))
+    (cat "(" (car ds) " == 0#64)")
+    (strbuf-to-str (xal-as-zero-list-sb ds t (strbuf-push-str! (strbuf-new 128) "([")))))
 
 ;; Appends one batched `div-guard` step onto `acc` when `pend-ds` is non-empty, packing `MutState` once per batch.
 (def- xal-as-flush-div-batch ((pend-ds (list str)) (pend-mslots (list (pair str sym)))
                               (pend-live (map str str)) (acc (list vec))) -> (list vec)
   (if (null pend-ds)
     acc
-    (cons (vec 'div-guard (xal-as-bal-zero-or (reverse pend-ds))
+    (cons (vec 'div-guard (xal-as-zero-guard-cond (reverse pend-ds))
                (xal-as-pack-ms pend-mslots pend-live))
           acc)))
 
 ;; Coalesces consecutive `'div-chk` steps (separated only by pure `Word` `let-val` bindings with unchanged `MutState`)
-;; into flat `let` bindings plus O(1) balanced `div-guard` checks, preserving exact trap ordering and state snapshots.
+;; into flat `let` bindings plus O(1)-depth `div-guard` checks, preserving exact trap ordering and state snapshots.
 (def- xal-as-expand-div-batches ((osteps (list vec)) (pend-ds (list str)) (pend-seen (map str bool))
                                  (pend-mslots (list (pair str sym))) (pend-live (map str str))
                                  (acc (list vec))) -> (list vec)
