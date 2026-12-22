@@ -35,6 +35,8 @@ targets:
       - path: GeneratedResources
         buildPhase: resources
         optional: true
+        excludes:
+          - "*.o"
     settings:
       base:
         INFOPLIST_FILE: AlienPicApp/Info.plist
@@ -45,6 +47,12 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/../../../ext/touch/core"
           - "$(SRCROOT)/../../../ext/touch/ios"
+        "OTHER_LDFLAGS[sdk=iphoneos*]":
+          - "$(SRCROOT)/build/am_ios_leaf_s_ios_arm64.o"
+          - "$(inherited)"
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]":
+          - "$(SRCROOT)/build/am_ios_leaf_s_sim_arm64.o"
+          - "$(inherited)"
         GCC_C_LANGUAGE_STANDARD: c11
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
