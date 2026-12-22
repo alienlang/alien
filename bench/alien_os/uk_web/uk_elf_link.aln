@@ -1,0 +1,963 @@
+#!/usr/bin/env alien-run
+;;; Pure-Alien static ELF64 linker for AlienOS and dual-ISA (EM_X86_64 + EM_AARCH64) images.
+;;; Links 1 or more relocatable ELF64 .o files into one static ET_EXEC ELF64 with 3 separate
+;;; 4 KiB-page-aligned, pairwise page-disjoint PT_LOAD segments (.text RX, .rodata RO+NX,
+;;; .data+.bss RW+NX) plus clean .symtab/.strtab/.shstrtab sections.
+
+(import str :as s)
+
+;; Parsed input section metadata for one relocatable ELF64 object.
+(struct InSec
+  (idx i64)
+  (name str)
+  (sh-type i64)
+  (flags int)
+  (offset i64)
+  (size i64)
+  (link i64)
+  (info i64)
+  (align i64)
+  (entsize i64)
+  (bucket i64)
+  (out-off i64))
+
+;; Parsed input symbol from one relocatable ELF64 object's .symtab.
+(struct InSym
+  (idx i64)
+  (name str)
+  (bind i64)
+  (sym-type i64)
+  (shndx i64)
+  (val int)
+  (size int))
+
+;; Parsed ELF64 Rela relocation record.
+(struct InRela
+  (target-shndx i64)
+  (offset i64)
+  (sym-idx i64)
+  (rtype i64)
+  (addend int))
+
+;; Parsed relocatable ELF64 object file.
+(struct ObjFile
+  (path str)
+  (raw str)
+  (machine i64)
+  (secs (vec InSec))
+  (syms (vec InSym))
+  (relas (list InRela)))
+
+;; Resolved symbol entry (global or local) for relocation and output .symtab emission.
+(struct OutSym
+  (name str)
+  (bind i64)
+  (sym-type i64)
+  (out-shndx i64)
+  (va int)
+  (size int)
+  (entry-ok bool))
+
+;; CLI options for the static ELF64 linker.
+(struct LinkOpts
+  (entry str)
+  (out str)
+  (text-va int)
+  (rodata-va int)
+  (data-va int)
+  (inputs (list str)))
+
+;; Round non-negative integer v up to a power-of-two multiple a (>= 1).
+(def- align-up ((v int) (a int)) -> int
+  (let* ((al (if (<= a 1) 1 a))
+         (r (mod v al)))
+    (if (= r 0) v (+ v (- al r)))))
+
+;; Round non-negative i64 v up to a power-of-two multiple a (>= 1).
+(def- align-up-i64 ((v i64) (a i64)) -> i64
+  (let* ((al (if (<= a 1) 1 a))
+         (r (mod v al)))
+    (if (= r 0) v (+ v (- al r)))))
+
+;; Read a little-endian u64 from `raw` at `off`, failing closed unless it fits in [0, 1 GiB].
+(def- read-u64-small ((raw str) (off i64) (ctx str)) -> i64
+  (let ((lo (bytes-u32-at raw off))
+        (hi (bytes-u32-at raw (+ off 4))))
+    (if (or (not (= hi 0)) (> lo 1073741824))
+      (error (cat "uk_elf_link: " ctx " exceeds 1 GiB limit"))
+      lo)))
+
+;; Narrow an exact integer in [0, 2^56 - 1] into an i64, failing closed otherwise.
+(def- int->u56 ((v int) (ctx str)) -> i64
+  (if (or (< v 0) (>= v 72057594037927936))
+    (error (cat "uk_elf_link: " ctx " out of 56-bit unsigned range: " (str v)))
+    (bytes-u56-at (bytes-u64 v) 0)))
+
+;; Return v modulo 2^32 as an unsigned i64 in [0, 2^32 - 1].
+(def- mask-u32 ((v int)) -> i64
+  (bytes-u32-at (bytes-u64 v) 0))
+
+;; Return the 4 KiB page floor of exact integer x.
+(def- page-floor ((x int)) -> int
+  (let ((r (mod x 4096)))
+    (cond
+      ((= r 0) x)
+      ((< r 0) (- x (+ r 4096)))
+      (t (- x r)))))
+
+;; Parse one hexadecimal digit byte into 0..15, or -1 if invalid.
+(def- hex-digit ((c i64)) -> i64
+  (cond
+    ((and (>= c 48) (<= c 57)) (- c 48))
+    ((and (>= c 65) (<= c 70)) (+ 10 (- c 65)))
+    ((and (>= c 97) (<= c 102)) (+ 10 (- c 97)))
+    (t -1)))
+
+;; Parse an unsigned hexadecimal string without prefix, returning -1 on error.
+(def- parse-hex-loop ((txt str) (i i64) (n i64) (acc int)) -> int
+  (if (>= i n)
+    acc
+    (let ((d (hex-digit (byte txt i))))
+      (if (< d 0) -1 (parse-hex-loop txt (+ i 1) n (+ (* acc 16) d))))))
+
+;; Parse an unsigned decimal or 0x-prefixed hexadecimal address, failing closed on error.
+(def- parse-addr ((txt str) (flag str)) -> int
+  (let ((n (len txt)))
+    (cond
+      ((= n 0) (error (cat "uk_elf_link: empty address for " flag)))
+      ((and (>= n 3) (= (byte txt 0) 48) (or (= (byte txt 1) 120) (= (byte txt 1) 88)))
+       (let ((v (parse-hex-loop txt 2 n 0)))
+         (if (< v 0) (error (cat "uk_elf_link: invalid hex address for " flag ": " txt)) v)))
+      (t
+       (let ((v (s/parse-uint txt)))
+         (if (null v) (error (cat "uk_elf_link: invalid address for " flag ": " txt)) v))))))
+
+;; Read a NUL-terminated C string from bytes `raw` starting at `base + off` within `base + limit`.
+(def- read-cstr ((raw str) (base i64) (limit i64) (off i64)) -> str
+  (if (or (< off 0) (>= off limit) (> (+ base limit) (len raw)))
+    (error "uk_elf_link: string table offset out of bounds")
+    (let* ((start (+ base off))
+           (end (+ base limit))
+           (nul (bytes-find-byte-in raw start end 0)))
+      (if (< nul 0) (error "uk_elf_link: unterminated string table entry") (sub raw start nul)))))
+
+;; Classify an input ELF64 section header into bucket 0=.text, 1=.rodata, 2=.data, 3=.bss, or -1=skip.
+(def- classify-section ((sh-type i64) (flags int) (name str)) -> i64
+  (let* ((lo (mask-u32 flags))
+         (alloc (not (= (fxand lo 2) 0)))
+         (write (not (= (fxand lo 1) 0)))
+         (exec (not (= (fxand lo 4) 0))))
+    (cond
+      ((not alloc) -1)
+      ((and write exec) (error (cat "uk_elf_link: W+X input section rejected: " name)))
+      (exec (if (= sh-type 8) (error (cat "uk_elf_link: NOBITS exec section rejected: " name)) 0))
+      ((not write) (if (= sh-type 8) (error (cat "uk_elf_link: NOBITS rodata section rejected: " name)) 1))
+      ((= sh-type 8) 3)
+      (t 2))))
+
+;; Convert a list into an O(1)-indexed vector in one O(N) allocation.
+(def- (list-to-vec a) ((xs (list a))) -> (vec a)
+  (apply vec xs))
+
+;; Parse all ELF64 section headers from `raw` into a vector of InSec.
+(def- parse-shdrs ((raw str) (shoff i64) (shnum i64) (shstr-off i64) (shstr-sz i64) (i i64) (acc (list InSec))) -> (vec InSec)
+  (if (>= i shnum)
+    (list-to-vec (reverse acc))
+    (let* ((o (+ shoff (* i 64)))
+           (nm-off (bytes-u32-at raw o))
+           (sh-type (bytes-u32-at raw (+ o 4)))
+           (flags (bytes-u64-at raw (+ o 8)))
+           (off (read-u64-small raw (+ o 24) "sh_offset"))
+           (sz (read-u64-small raw (+ o 32) "sh_size"))
+           (link (bytes-u32-at raw (+ o 40)))
+           (info (bytes-u32-at raw (+ o 44)))
+           (al (read-u64-small raw (+ o 48) "sh_addralign"))
+           (es (read-u64-small raw (+ o 56) "sh_entsize"))
+           (nm (if (= i 0) "" (read-cstr raw shstr-off shstr-sz nm-off)))
+           (bkt (if (= i 0) -1 (classify-section sh-type flags nm)))
+           (al1 (if (= al 0) 1 al)))
+      (if (and (not (= sh-type 0)) (not (= sh-type 8)) (or (< off 0) (< sz 0) (> (+ off sz) (len raw))))
+        (error (cat "uk_elf_link: section out of file bounds: " nm)))
+      (if (and (>= bkt 0) (or (< al1 1) (> al1 4096) (not (= (fxand al1 (- al1 1)) 0))))
+        (error (cat "uk_elf_link: invalid section alignment " (str al) " for " nm)))
+      (parse-shdrs raw shoff shnum shstr-off shstr-sz (+ i 1)
+        (cons (make-insec i nm sh-type flags off sz link info al1 es bkt 0) acc)))))
+
+;; Find the unique section header matching `want-type`, failing closed if duplicate.
+(def- find-unique-sec-by-type ((secs (vec InSec)) (want-type i64) (i i64) (found (? InSec))) -> (? InSec)
+  (if (>= i (len secs))
+    found
+    (let ((sc (at secs i)))
+      (if (= (insec-sh-type sc) want-type)
+        (if (null found)
+          (find-unique-sec-by-type secs want-type (+ i 1) sc)
+          (error (cat "uk_elf_link: duplicate section of type " (str want-type))))
+        (find-unique-sec-by-type secs want-type (+ i 1) found)))))
+
+;; Parse one ELF64 .symtab section into a vector of InSym.
+(def- parse-symtab ((raw str) (sym-sec InSec) (str-sec InSec) (i i64) (n i64) (acc (list InSym))) -> (vec InSym)
+  (if (>= i n)
+    (list-to-vec (reverse acc))
+    (let* ((o (+ (insec-offset sym-sec) (* i 24)))
+           (nm-off (bytes-u32-at raw o))
+           (info (byte raw (+ o 4)))
+           (shndx (bytes-u16-at raw (+ o 6)))
+           (val (bytes-u64-at raw (+ o 8)))
+           (sz (bytes-u64-at raw (+ o 16)))
+           (bind (fxshr info 4))
+           (stype (fxand info 15))
+           (nm (if (= nm-off 0) "" (read-cstr raw (insec-offset str-sec) (insec-size str-sec) nm-off))))
+      (parse-symtab raw sym-sec str-sec (+ i 1) n
+        (cons (make-insym i nm bind stype shndx val sz) acc)))))
+
+;; Parse one SHT_RELA section's entries targeting `target-shndx` onto `acc`.
+(def- parse-one-rela ((raw str) (sec InSec) (i i64) (n i64) (acc (list InRela))) -> (list InRela)
+  (if (>= i n)
+    acc
+    (let* ((o (+ (insec-offset sec) (* i 24)))
+           (roff (read-u64-small raw o "r_offset"))
+           (rinfo (bytes-u64-at raw (+ o 8)))
+           (radd (bytes-i64-at raw (+ o 16)))
+           (sym-idx (bytes-u32-at raw (+ o 12)))
+           (rtype (bytes-u32-at raw (+ o 8))))
+      (parse-one-rela raw sec (+ i 1) n
+        (cons (make-inrela (insec-info sec) roff sym-idx rtype radd) acc)))))
+
+;; Parse all SHT_RELA sections targeting allocated sections, verifying sh_link == symtab_shndx and rejecting SHT_REL.
+(def- parse-all-relas ((raw str) (secs (vec InSec)) (sym-shndx i64) (i i64) (acc (list InRela))) -> (list InRela)
+  (if (>= i (len secs))
+    (reverse acc)
+    (let* ((sc (at secs i))
+           (st (insec-sh-type sc)))
+      (cond
+        ((= st 9) (error (cat "uk_elf_link: unsupported SHT_REL section: " (insec-name sc))))
+        ((= st 4)
+         (let ((tgt (insec-info sc)))
+           (if (or (< tgt 0) (>= tgt (len secs)))
+             (error (cat "uk_elf_link: RELA targets invalid section index: " (insec-name sc))))
+           (if (>= (insec-bucket (at secs tgt)) 0)
+             (progn
+               (if (not (= (insec-link sc) sym-shndx))
+                 (error (cat "uk_elf_link: RELA sh_link does not reference .symtab: " (insec-name sc))))
+               (if (or (not (= (insec-entsize sc) 24)) (not (= (mod (insec-size sc) 24) 0)))
+                 (error (cat "uk_elf_link: invalid RELA entry size in " (insec-name sc))))
+               (parse-all-relas raw secs sym-shndx (+ i 1) (parse-one-rela raw sc 0 (/ (insec-size sc) 24) acc)))
+             (parse-all-relas raw secs sym-shndx (+ i 1) acc))))
+        (t (parse-all-relas raw secs sym-shndx (+ i 1) acc))))))
+
+;; Parse and validate one ELF64 relocatable object file from disk.
+(def- parse-obj ((path str)) -> ObjFile !fs-ro
+  (let* ((raw (read-file path))
+         (n (len raw)))
+    (if (< n 64) (error (cat "uk_elf_link: truncated ELF64 file: " path)))
+    (if (or (not (= (byte raw 0) 127)) (not (= (byte raw 1) 69)) (not (= (byte raw 2) 76)) (not (= (byte raw 3) 70))
+            (not (= (byte raw 4) 2)) (not (= (byte raw 5) 1)))
+      (error (cat "uk_elf_link: not a little-endian ELF64 file: " path)))
+    (let ((etype (bytes-u16-at raw 16))
+          (mach (bytes-u16-at raw 18))
+          (shoff (read-u64-small raw 40 "e_shoff"))
+          (shent (bytes-u16-at raw 58))
+          (shnum (bytes-u16-at raw 60))
+          (shstrndx (bytes-u16-at raw 62)))
+      (if (not (= etype 1)) (error (cat "uk_elf_link: input is not ET_REL: " path)))
+      (if (and (not (= mach 62)) (not (= mach 183)))
+        (error (cat "uk_elf_link: unsupported e_machine " (str mach) " in " path)))
+      (if (or (not (= shent 64)) (= shnum 0) (>= shstrndx shnum) (> (+ shoff (* shnum 64)) n))
+        (error (cat "uk_elf_link: invalid section header table in " path)))
+      (let* ((str-hdr (+ shoff (* shstrndx 64)))
+             (shstr-type (bytes-u32-at raw (+ str-hdr 4)))
+             (shstr-off (read-u64-small raw (+ str-hdr 24) "shstrtab.sh_offset"))
+             (shstr-sz (read-u64-small raw (+ str-hdr 32) "shstrtab.sh_size")))
+        (if (or (not (= shstr-type 3)) (> (+ shstr-off shstr-sz) n))
+          (error (cat "uk_elf_link: invalid .shstrtab in " path)))
+        (let* ((secs (parse-shdrs raw shoff shnum shstr-off shstr-sz 0 nil))
+               (sym-sec (find-unique-sec-by-type secs 2 0 nil)))
+          (if (null sym-sec)
+            (error (cat "uk_elf_link: missing .symtab in " path))
+            (let ((slink (insec-link sym-sec)))
+              (if (or (not (= (insec-entsize sym-sec) 24)) (not (= (mod (insec-size sym-sec) 24) 0))
+                      (< slink 1) (>= slink (len secs)))
+                (error (cat "uk_elf_link: invalid .symtab metadata in " path)))
+              (let ((str-sec (at secs slink)))
+                (if (not (= (insec-sh-type str-sec) 3))
+                  (error (cat "uk_elf_link: .symtab sh_link is not SHT_STRTAB in " path)))
+                (let* ((syms (parse-symtab raw sym-sec str-sec 0 (/ (insec-size sym-sec) 24) nil))
+                       (relas (parse-all-relas raw secs (insec-idx sym-sec) 0 nil)))
+                  (make-objfile path raw mach secs syms relas))))))))))
+
+;; Parse all input object paths and verify a uniform target e_machine across all inputs.
+(def- load-objs ((paths (list str)) (mach i64) (acc (list ObjFile))) -> (tuple i64 (list ObjFile)) !fs-ro
+  (if (null paths)
+    (vec mach (reverse acc))
+    (let ((obj (parse-obj (car paths))))
+      (if (and (not (= mach 0)) (not (= mach (objfile-machine obj))))
+        (error (cat "uk_elf_link: mixed e_machine inputs (" (str mach) " vs " (str (objfile-machine obj)) ")")))
+      (load-objs (cdr paths) (objfile-machine obj) (cons obj acc)))))
+
+;; Assign merged bucket offsets and track max alignment per bucket; returns (updated-obj offs-vec aligns-vec).
+(def- assign-obj-secs ((obj ObjFile) (offs (vec i64)) (aligns (vec i64)) (i i64) (acc (list InSec)))
+  -> (tuple ObjFile (vec i64) (vec i64))
+  (let ((secs (objfile-secs obj)))
+    (if (>= i (len secs))
+      (vec (make-objfile (objfile-path obj) (objfile-raw obj) (objfile-machine obj)
+             (list-to-vec (reverse acc)) (objfile-syms obj) (objfile-relas obj))
+           offs aligns)
+      (let* ((sc (at secs i))
+             (bkt (insec-bucket sc)))
+        (if (< bkt 0)
+          (assign-obj-secs obj offs aligns (+ i 1) (cons sc acc))
+          (let* ((cur (at offs bkt))
+                 (al (if (< (insec-align sc) 16) 16 (insec-align sc)))
+                 (mal (if (> al (at aligns bkt)) al (at aligns bkt)))
+                 (base (align-up-i64 cur al))
+                 (nxt (+ base (insec-size sc)))
+                 (sc1 (make-insec (insec-idx sc) (insec-name sc) (insec-sh-type sc) (insec-flags sc)
+                        (insec-offset sc) (insec-size sc) (insec-link sc) (insec-info sc)
+                        (insec-align sc) (insec-entsize sc) bkt base)))
+            (assign-obj-secs obj (put offs bkt nxt) (put aligns bkt mal) (+ i 1) (cons sc1 acc))))))))
+
+;; Assign merged bucket offsets and max alignments across all input objects.
+(def- layout-objs ((objs (list ObjFile)) (offs (vec i64)) (aligns (vec i64)) (acc (list ObjFile)))
+  -> (tuple (list ObjFile) (vec i64) (vec i64))
+  (if (null objs)
+    (vec (reverse acc) offs aligns)
+    (let ((r (assign-obj-secs (car objs) offs aligns 0 nil)))
+      (layout-objs (cdr objs) (at r 1) (at r 2) (cons (at r 0) acc)))))
+
+;; Check whether two 4 KiB-page-aligned address ranges [a0, a1) and [b0, b1) overlap.
+(def- ranges-overlap-p ((a0 int) (a1 int) (b0 int) (b1 int)) -> bool
+  (and (< a0 b1) (< b0 a1)))
+
+;; Map bucket index (0=.text, 1=.rodata, 2=.data, 3=.bss) to its output section VA.
+(def- bucket-va ((bkt i64) (vas (vec int))) -> int
+  (at vas bkt))
+
+;; Map bucket index (0..3) to its output ELF64 section header index (1..4).
+(def- bucket-shndx ((bkt i64)) -> i64
+  (+ bkt 1))
+
+;; Placed global symbol result while scanning an object's symbol table.
+(struct SymPlace
+  (bss-cur i64)
+  (osh i64)
+  (va int)
+  (entry-ok bool))
+
+;; Collect SHN_COMMON symbols from one object into .bss and record global definitions.
+;; Validate overflow-safe symbol span [st_value, st_value + st_size] within defining input section `sc`.
+(def- chk-sym-span ((sc InSec) (sv int) (sz int) (nm str) (ctx str)) -> bool
+  (let ((ssz (insec-size sc)))
+    (if (or (< sv 0) (> sv ssz) (< sz 0) (> sz (- ssz sv)))
+      (error (cat "uk_elf_link: " ctx " span out of section bounds: " nm))
+      t)))
+
+;; Pre-scan SHN_COMMON symbol alignments across one object, returning max(cur, validated COMMON align).
+(def- scan-obj-common-align ((obj ObjFile) (i i64) (cur i64)) -> i64
+  (let ((syms (objfile-syms obj)))
+    (if (>= i (len syms))
+      cur
+      (let* ((sy (at syms i))
+             (bind (insym-bind sy))
+             (shndx (insym-shndx sy))
+             (nm (insym-name sy)))
+        (if (and (not (= bind 0)) (= shndx 65522) (> (len nm) 0))
+          (let* ((al0 (insym-val sy))
+                 (al (if (< al0 1) 1 (int->u56 al0 "COMMON align"))))
+            (if (or (> al 4096) (not (= (fxand al (- al 1)) 0)))
+              (error (cat "uk_elf_link: invalid COMMON align for " nm)))
+            (scan-obj-common-align obj (+ i 1) (if (> al cur) al cur)))
+          (scan-obj-common-align obj (+ i 1) cur))))))
+
+;; Pre-scan maximum validated SHN_COMMON alignment across all objects before placing .bss.
+(def- scan-all-common-align ((objs (list ObjFile)) (cur i64)) -> i64
+  (if (null objs)
+    cur
+    (scan-all-common-align (cdr objs) (scan-obj-common-align (car objs) 0 cur))))
+
+;; Collect defined global and common symbols from `obj` into `gmap`, advancing `bss-cur` for SHN_COMMON.
+(def- collect-obj-globals ((obj ObjFile) (vas (vec int)) (bss-cur i64) (gmap any) (i i64)) -> (tuple i64 any)
+  (let ((syms (objfile-syms obj))
+        (secs (objfile-secs obj)))
+    (if (>= i (len syms))
+      (vec bss-cur gmap)
+      (let* ((sy (at syms i))
+             (bind (insym-bind sy))
+             (shndx (insym-shndx sy))
+             (nm (insym-name sy)))
+        (if (or (= bind 0) (= shndx 0) (= (len nm) 0))
+          (collect-obj-globals obj vas bss-cur gmap (+ i 1))
+          (let* ((res (cond
+                        ((= shndx 65521) (make-symplace bss-cur 65521 (insym-val sy) nil))
+                        ((= shndx 65522)
+                         (let* ((al0 (insym-val sy))
+                                (al (if (< al0 1) 1 (int->u56 al0 "COMMON align")))
+                                (_chk (if (or (> al 4096) (not (= (fxand al (- al 1)) 0)))
+                                        (error (cat "uk_elf_link: invalid COMMON align for " nm)) t))
+                                (csz (int->u56 (insym-size sy) "COMMON size"))
+                                (off (align-up-i64 bss-cur al)))
+                           (make-symplace (+ off csz) 4 (+ (at vas 3) off) nil)))
+                        ((< shndx (len secs))
+                         (let* ((sc (at secs shndx))
+                                (bkt (insec-bucket sc))
+                                (sv (insym-val sy))
+                                (sz (insym-size sy)))
+                           (if (< bkt 0)
+                             (make-symplace bss-cur -1 0 nil)
+                             (progn
+                               (chk-sym-span sc sv sz nm "symbol")
+                               (make-symplace bss-cur (bucket-shndx bkt)
+                                 (+ (bucket-va bkt vas) (+ (insec-out-off sc) sv))
+                                 (and (= bkt 0) (= (insec-sh-type sc) 1) (< sv (insec-size sc))))))))
+                        (t (error (cat "uk_elf_link: invalid symbol shndx " (str shndx) " for " nm)))))
+                 (bss1 (symplace-bss-cur res))
+                 (osh (symplace-osh res))
+                 (va (symplace-va res))
+                 (eok (symplace-entry-ok res)))
+            (if (< osh 0)
+              (collect-obj-globals obj vas bss1 gmap (+ i 1))
+              (let ((prev (get-or gmap nm nil)))
+                (cond
+                  ((null prev)
+                   (collect-obj-globals obj vas bss1
+                     (put gmap nm (make-outsym nm bind (insym-sym-type sy) osh va (insym-size sy) eok)) (+ i 1)))
+                  ((and (= (outsym-bind prev) 1) (= bind 1))
+                   (error (cat "uk_elf_link: duplicate global symbol definition: " nm)))
+                  ((and (= (outsym-bind prev) 2) (= bind 1))
+                   (collect-obj-globals obj vas bss1
+                     (put gmap nm (make-outsym nm bind (insym-sym-type sy) osh va (insym-size sy) eok)) (+ i 1)))
+                  (t (collect-obj-globals obj vas bss1 gmap (+ i 1))))))))))))
+
+;; Collect all global/weak symbol definitions across all input objects.
+(def- collect-all-globals ((objs (list ObjFile)) (vas (vec int)) (bss-cur i64) (gmap any)) -> (tuple i64 any)
+  (if (null objs)
+    (vec bss-cur gmap)
+    (let ((r (collect-obj-globals (car objs) vas bss-cur gmap 0)))
+      (collect-all-globals (cdr objs) vas (at r 0) (at r 1)))))
+
+;; Collect named local symbols from one object for output .symtab emission.
+(def- collect-obj-locals ((obj ObjFile) (vas (vec int)) (i i64) (acc (list OutSym))) -> (list OutSym)
+  (let ((syms (objfile-syms obj))
+        (secs (objfile-secs obj)))
+    (if (>= i (len syms))
+      acc
+      (let* ((sy (at syms i))
+             (bind (insym-bind sy))
+             (stype (insym-sym-type sy))
+             (shndx (insym-shndx sy))
+             (nm (insym-name sy)))
+        (cond
+          ((or (not (= bind 0)) (= stype 3) (= stype 4) (= shndx 0) (= (len nm) 0))
+           (collect-obj-locals obj vas (+ i 1) acc))
+          ((= shndx 65521)
+           (collect-obj-locals obj vas (+ i 1)
+             (cons (make-outsym nm 0 stype 65521 (insym-val sy) (insym-size sy) nil) acc)))
+          ((< shndx (len secs))
+           (let* ((sc (at secs shndx))
+                  (bkt (insec-bucket sc))
+                  (sv (insym-val sy))
+                  (sz (insym-size sy)))
+             (if (< bkt 0)
+               (collect-obj-locals obj vas (+ i 1) acc)
+               (progn
+                 (chk-sym-span sc sv sz nm "local symbol")
+                 (collect-obj-locals obj vas (+ i 1)
+                   (cons (make-outsym nm 0 stype (bucket-shndx bkt)
+                           (+ (bucket-va bkt vas) (+ (insec-out-off sc) sv)) sz nil)
+                         acc))))))
+          (t (collect-obj-locals obj vas (+ i 1) acc)))))))
+
+;; Collect named local symbols across all input objects.
+(def- collect-all-locals ((objs (list ObjFile)) (vas (vec int)) (acc (list OutSym))) -> (list OutSym)
+  (if (null objs)
+    (reverse acc)
+    (collect-all-locals (cdr objs) vas (collect-obj-locals (car objs) vas 0 acc))))
+
+;; Resolve symbol `sym-idx` within `obj` against local definitions and the global symbol map.
+(def- resolve-sym-va ((obj ObjFile) (sym-idx i64) (vas (vec int)) (gmap any)) -> int
+  (let ((syms (objfile-syms obj))
+        (secs (objfile-secs obj)))
+    (if (or (< sym-idx 0) (>= sym-idx (len syms)))
+      (error (cat "uk_elf_link: relocation symbol index out of range in " (objfile-path obj))))
+    (let* ((sy (at syms sym-idx))
+           (bind (insym-bind sy))
+           (shndx (insym-shndx sy))
+           (nm (insym-name sy)))
+      (cond
+        ((not (= bind 0))
+         (let ((gs (get-or gmap nm nil)))
+           (if (null gs)
+             (error (cat "uk_elf_link: unresolved external symbol: " nm " (from " (objfile-path obj) ")"))
+             (outsym-va gs))))
+        ((= shndx 0) (error (cat "uk_elf_link: unresolved local symbol: " nm " in " (objfile-path obj))))
+        ((= shndx 65521) (insym-val sy))
+        ((< shndx (len secs))
+         (let* ((sc (at secs shndx))
+                (bkt (insec-bucket sc))
+                (sv (insym-val sy))
+                (sz (insym-size sy)))
+           (if (< bkt 0)
+             (error (cat "uk_elf_link: relocation targets non-alloc section: " (insec-name sc)))
+             (progn
+               (if (= (insym-sym-type sy) 3)
+                 (if (or (not (= sv 0)) (< sz 0) (> sz (insec-size sc)))
+                   (error (cat "uk_elf_link: invalid section symbol extent (st_value=" (str sv)
+                               ", st_size=" (str sz) ", sh_size=" (str (insec-size sc))
+                               ") in " (objfile-path obj))))
+                 (chk-sym-span sc sv sz (if (> (len nm) 0) nm (insec-name sc)) "local reloc symbol"))
+               (+ (bucket-va bkt vas) (+ (insec-out-off sc) sv))))))
+        (t (error (cat "uk_elf_link: invalid local symbol shndx " (str shndx) " in " (objfile-path obj))))))))
+
+;; Verify all undefined global symbols across all objects resolve cleanly, even without relocations.
+(def- verify-undef-syms ((objs (list ObjFile)) (gmap any)) -> bool
+  (if (null objs)
+    t
+    (let ((syms (objfile-syms (car objs))))
+      (verify-obj-undef-loop (objfile-path (car objs)) syms 0 gmap)
+      (verify-undef-syms (cdr objs) gmap))))
+
+;; Scan one object's symbol table to reject unresolved external symbols.
+(def- verify-obj-undef-loop ((path str) (syms (vec InSym)) (i i64) (gmap any)) -> bool
+  (if (>= i (len syms))
+    t
+    (let ((sy (at syms i)))
+      (if (and (= (insym-bind sy) 1) (= (insym-shndx sy) 0) (> (len (insym-name sy)) 0)
+               (null (get-or gmap (insym-name sy) nil)))
+        (error (cat "uk_elf_link: unresolved external symbol: " (insym-name sy) " (from " path ")")))
+      (verify-obj-undef-loop path syms (+ i 1) gmap))))
+
+;; Copy one object's allocated PROGBITS sections for `want-bkt` in place into `!u8-vec`.
+(def- copy-obj-bucket! ((obj ObjFile) (want-bkt i64) (buf !u8-vec) (i i64)) -> !u8-vec
+  (let ((secs (objfile-secs obj))
+        (raw (objfile-raw obj)))
+    (if (>= i (len secs))
+      buf
+      (let* ((sc (at secs i))
+             (bkt (insec-bucket sc))
+             (sz (insec-size sc)))
+        (if (or (not (= bkt want-bkt)) (= sz 0))
+          (copy-obj-bucket! obj want-bkt buf (+ i 1))
+          (let* ((slice-s (sub raw (insec-offset sc) (+ (insec-offset sc) sz)))
+                 ((b1 !u8-vec) (u8-vec-copy-str buf (insec-out-off sc) slice-s)))
+            (copy-obj-bucket! obj want-bkt b1 (+ i 1))))))))
+
+;; Copy all objects' PROGBITS bytes for bucket `want-bkt` into `!u8-vec`.
+(def- copy-all-bucket! ((objs (list ObjFile)) (want-bkt i64) (buf !u8-vec)) -> !u8-vec
+  (if (null objs)
+    buf
+    (copy-all-bucket! (cdr objs) want-bkt (copy-obj-bucket! (car objs) want-bkt buf 0))))
+
+;; Verify signed 32-bit range for a relocation value, failing closed on overflow.
+(def- check-s32 ((v int) (ctx str)) -> i64
+  (if (or (< v -2147483648) (> v 2147483647))
+    (error (cat "uk_elf_link: signed 32-bit relocation overflow (" ctx "): " (str v)))
+    (mask-u32 v)))
+
+;; Verify unsigned 32-bit range for a relocation value, failing closed on overflow.
+(def- check-u32 ((v int) (ctx str)) -> i64
+  (if (or (< v 0) (> v 4294967295))
+    (error (cat "uk_elf_link: unsigned 32-bit relocation overflow (" ctx "): " (str v)))
+    (mask-u32 v)))
+
+;; Patch one EM_X86_64 relocation in place into `!u8-vec` at `off`.
+(def- patch-x64-rela! ((buf !u8-vec) (off i64) (rtype i64) (s-va int) (addend int) (p-va int)) -> !u8-vec
+  (let ((blen (u8-vec-len buf)))
+    (cond
+      ((= rtype 0) buf)
+      ((or (= rtype 1) (= rtype 24))
+       (if (or (< off 0) (> (+ off 8) blen)) (error "uk_elf_link: x86-64 64-bit reloc offset out of bounds"))
+       (u8-vec-set-u64 buf off (if (= rtype 1) (+ s-va addend) (- (+ s-va addend) p-va))))
+      ((or (= rtype 2) (= rtype 4))
+       (if (or (< off 0) (> (+ off 4) blen)) (error "uk_elf_link: x86-64 PC32 reloc offset out of bounds"))
+       (u8-vec-set-u32 buf off (check-s32 (- (+ s-va addend) p-va) "R_X86_64_PC32/PLT32")))
+      ((= rtype 10)
+       (if (or (< off 0) (> (+ off 4) blen)) (error "uk_elf_link: x86-64 R_X86_64_32 offset out of bounds"))
+       (u8-vec-set-u32 buf off (check-u32 (+ s-va addend) "R_X86_64_32")))
+      ((= rtype 11)
+       (if (or (< off 0) (> (+ off 4) blen)) (error "uk_elf_link: x86-64 R_X86_64_32S offset out of bounds"))
+       (u8-vec-set-u32 buf off (check-s32 (+ s-va addend) "R_X86_64_32S")))
+      (t (error (cat "uk_elf_link: unsupported x86-64 relocation type: " (str rtype)))))))
+
+;; Patch an AArch64 12-bit scaled immediate (ADD or LDST8/16/32/64/128) in place into instruction at `off`.
+(def- patch-a64-lo12! ((buf !u8-vec) (off i64) (sa int) (shift i64) (align-mask i64) (ctx str)) -> !u8-vec
+  (if (or (< off 0) (> (+ off 4) (u8-vec-len buf)))
+    (error (cat "uk_elf_link: AArch64 " ctx " offset out of bounds")))
+  (if (not (= (mod sa (+ align-mask 1)) 0))
+    (error (cat "uk_elf_link: AArch64 " ctx " alignment violation: " (str sa))))
+  (let* ((insn (u8-vec-u32-at buf off))
+         (lo12u (fxand (mask-u32 sa) 4095))
+         (imm12 (fxshr lo12u shift))
+         (patched (fxor (fxand insn 4290774015) (fxshl imm12 10))))
+    (u8-vec-set-u32 buf off patched)))
+
+;; Patch one EM_AARCH64 relocation in place into `!u8-vec` at `off`.
+(def- patch-a64-rela! ((buf !u8-vec) (off i64) (rtype i64) (s-va int) (addend int) (p-va int)) -> !u8-vec
+  (let ((blen (u8-vec-len buf))
+        (sa (+ s-va addend)))
+    (cond
+      ((= rtype 0) buf)
+      ((or (= rtype 257) (= rtype 260))
+       (if (or (< off 0) (> (+ off 8) blen)) (error "uk_elf_link: AArch64 64-bit reloc offset out of bounds"))
+       (u8-vec-set-u64 buf off (if (= rtype 257) sa (- sa p-va))))
+      ((= rtype 261)
+       (if (or (< off 0) (> (+ off 4) blen)) (error "uk_elf_link: AArch64 PREL32 offset out of bounds"))
+       (u8-vec-set-u32 buf off (check-s32 (- sa p-va) "R_AARCH64_PREL32")))
+      ((= rtype 275)
+       (if (or (< off 0) (> (+ off 4) blen)) (error "uk_elf_link: AArch64 ADRP offset out of bounds"))
+       (let ((delta (- (page-floor sa) (page-floor p-va))))
+         (if (or (< delta -4294967296) (> delta 4294967295))
+           (error (cat "uk_elf_link: R_AARCH64_ADR_PREL_PG_HI21 overflow: " (str delta))))
+         (let* ((pg (/ delta 4096))
+                (imm21 (fxand (mask-u32 pg) 2097151))
+                (immlo (fxand imm21 3))
+                (immhi (fxand (fxshr imm21 2) 524287))
+                (insn (u8-vec-u32-at buf off))
+                (patched (fxor (fxand insn 2667577375) (fxor (fxshl immlo 29) (fxshl immhi 5)))))
+           (u8-vec-set-u32 buf off patched))))
+      ((= rtype 277) (patch-a64-lo12! buf off sa 0 0 "ADD_ABS_LO12_NC"))
+      ((= rtype 278) (patch-a64-lo12! buf off sa 0 0 "LDST8_ABS_LO12_NC"))
+      ((= rtype 284) (patch-a64-lo12! buf off sa 1 1 "LDST16_ABS_LO12_NC"))
+      ((= rtype 285) (patch-a64-lo12! buf off sa 2 3 "LDST32_ABS_LO12_NC"))
+      ((= rtype 286) (patch-a64-lo12! buf off sa 3 7 "LDST64_ABS_LO12_NC"))
+      ((= rtype 299) (patch-a64-lo12! buf off sa 4 15 "LDST128_ABS_LO12_NC"))
+      ((or (= rtype 282) (= rtype 283))
+       (if (or (< off 0) (> (+ off 4) blen)) (error "uk_elf_link: AArch64 JUMP26/CALL26 offset out of bounds"))
+       (let ((delta (- sa p-va)))
+         (if (or (not (= (mod delta 4) 0)) (< delta -134217728) (> delta 134217724))
+           (error (cat "uk_elf_link: R_AARCH64_JUMP26/CALL26 overflow or misalignment: " (str delta))))
+         (let* ((imm26 (fxand (mask-u32 (/ delta 4)) 67108863))
+                (insn (u8-vec-u32-at buf off))
+                (patched (fxor (fxand insn 4227858432) imm26)))
+           (u8-vec-set-u32 buf off patched))))
+      (t (error (cat "uk_elf_link: unsupported AArch64 relocation type: " (str rtype)))))))
+
+;; Return byte width of a supported relocation (0 for NONE), plus whether AArch64 4-byte instruction alignment is required.
+(def- rela-width-align ((mach i64) (rtype i64)) -> (tuple i64 bool)
+  (cond
+    ((= mach 62)
+     (cond
+       ((= rtype 0) (vec 0 nil))
+       ((or (= rtype 1) (= rtype 24)) (vec 8 nil))
+       ((or (= rtype 2) (= rtype 4) (= rtype 10) (= rtype 11)) (vec 4 nil))
+       (t (error (cat "uk_elf_link: unsupported x86-64 relocation type: " (str rtype))))))
+    ((= rtype 0) (vec 0 nil))
+    ((or (= rtype 257) (= rtype 260)) (vec 8 nil))
+    ((= rtype 261) (vec 4 nil))
+    ((or (= rtype 275) (= rtype 277) (= rtype 278) (= rtype 282) (= rtype 283)
+         (= rtype 284) (= rtype 285) (= rtype 286) (= rtype 299))
+     (vec 4 t))
+    (t (error (cat "uk_elf_link: unsupported AArch64 relocation type: " (str rtype))))))
+
+;; Mark byte span [off, off+w) in occupancy bitmap `occ`, failing closed on duplicate/overlapping relocation patches.
+(def- mark-reloc-span! ((occ !u8-vec) (off i64) (w i64) (i i64)) -> !u8-vec
+  (if (>= i w)
+    occ
+    (let* ((bi (+ off i))
+           (by (fxshr bi 3))
+           (bit (fxshl 1 (fxand bi 7)))
+           (cur (u8-vec-ref occ by)))
+      (if (not (= (fxand cur bit) 0))
+        (error (cat "uk_elf_link: overlapping relocation patch at bucket offset " (str bi)))
+        (mark-reloc-span! (u8-vec-set occ by (fxor cur bit)) off w (+ i 1))))))
+
+;; Validate bounds, alignment, and non-overlapping patch spans for one input object's relocations targeting `want-bkt`.
+(def- check-obj-bucket-relas! ((obj ObjFile) (relas (list InRela)) (want-bkt i64) (occ !u8-vec)) -> !u8-vec
+  (if (null relas)
+    occ
+    (let* ((r (car relas))
+           (sc (at (objfile-secs obj) (inrela-target-shndx r)))
+           (bkt (insec-bucket sc)))
+      (if (or (< bkt 0) (= bkt 3))
+        (error (cat "uk_elf_link: relocation targets non-PROGBITS section: " (insec-name sc))))
+      (if (not (= bkt want-bkt))
+        (check-obj-bucket-relas! obj (cdr relas) want-bkt occ)
+        (let* ((mach (objfile-machine obj))
+               (wa (rela-width-align mach (inrela-rtype r)))
+               (rw (at wa 0))
+               (al4 (at wa 1))
+               (roff (inrela-offset r))
+               (scsz (insec-size sc)))
+          (if (or (< roff 0) (> rw scsz) (> roff (- scsz rw)))
+            (error (cat "uk_elf_link: relocation offset out of section bounds in " (insec-name sc))))
+          (let ((out-off (+ (insec-out-off sc) roff)))
+            (if (and al4 (not (= (fxand out-off 3) 0)))
+              (error (cat "uk_elf_link: misaligned AArch64 instruction relocation in " (insec-name sc))))
+            (let (((occ1 !u8-vec) (if (> rw 0) (mark-reloc-span! occ out-off rw 0) occ)))
+              (check-obj-bucket-relas! obj (cdr relas) want-bkt occ1))))))))
+
+;; Validate relocation bounds, alignment, and non-overlap across all input objects for `want-bkt`.
+(def- check-all-bucket-relas! ((objs (list ObjFile)) (want-bkt i64) (occ !u8-vec)) -> !u8-vec
+  (if (null objs)
+    occ
+    (check-all-bucket-relas! (cdr objs) want-bkt
+      (check-obj-bucket-relas! (car objs) (objfile-relas (car objs)) want-bkt occ))))
+
+;; Apply all validated relocations of one input object targeting `want-bkt` in place into `!u8-vec`.
+(def- apply-obj-bucket! ((obj ObjFile) (relas (list InRela)) (want-bkt i64) (vas (vec int))
+                        (gmap any) (buf !u8-vec)) -> !u8-vec
+  (if (null relas)
+    buf
+    (let* ((r (car relas))
+           (sc (at (objfile-secs obj) (inrela-target-shndx r)))
+           (bkt (insec-bucket sc)))
+      (if (not (= bkt want-bkt))
+        (apply-obj-bucket! obj (cdr relas) want-bkt vas gmap buf)
+        (let* ((out-off (+ (insec-out-off sc) (inrela-offset r)))
+               (p-va (+ (bucket-va bkt vas) out-off))
+               (s-va (resolve-sym-va obj (inrela-sym-idx r) vas gmap))
+               ((b1 !u8-vec)
+                (if (= (objfile-machine obj) 62)
+                  (patch-x64-rela! buf out-off (inrela-rtype r) s-va (inrela-addend r) p-va)
+                  (patch-a64-rela! buf out-off (inrela-rtype r) s-va (inrela-addend r) p-va))))
+          (apply-obj-bucket! obj (cdr relas) want-bkt vas gmap b1))))))
+
+;; Apply all relocations targeting `want-bkt` across all input objects in place.
+(def- apply-all-bucket! ((objs (list ObjFile)) (want-bkt i64) (vas (vec int))
+                        (gmap any) (buf !u8-vec)) -> !u8-vec
+  (if (null objs)
+    buf
+    (apply-all-bucket! (cdr objs) want-bkt vas gmap
+      (apply-obj-bucket! (car objs) (objfile-relas (car objs)) want-bkt vas gmap buf))))
+
+;; Fill `!u8-vec` with AArch64 4-byte NOP (0xD503201F) instructions for `.text` alignment padding.
+(def- fill-a64-nops! ((buf !u8-vec) (i i64) (sz i64)) -> !u8-vec
+  (if (> (+ i 4) sz)
+    buf
+    (fill-a64-nops! (u8-vec-set-u32 buf i 3573751839) (+ i 4) sz)))
+
+;; Build and relocate one merged PROGBITS bucket (0=.text, 1=.rodata, 2=.data) in O(N + R) time.
+(def- build-bucket-bytes ((objs (list ObjFile)) (mach i64) (bkt i64) (sz i64) (vas (vec int)) (gmap any)) -> str
+  (let* ((fill (if (and (= bkt 0) (= mach 62)) 144 0))
+         ((occ0 !u8-vec) (u8-vec-make (+ (fxshr sz 3) 1) 0))
+         ((_occ !u8-vec) (check-all-bucket-relas! objs bkt occ0))
+         ((b0a !u8-vec) (u8-vec-make sz fill))
+         ((b0 !u8-vec) (if (and (= bkt 0) (= mach 183)) (fill-a64-nops! b0a 0 sz) b0a))
+         ((b1 !u8-vec) (copy-all-bucket! objs bkt b0))
+         ((b2 !u8-vec) (apply-all-bucket! objs bkt vas gmap b1)))
+    (bytes-from-tvec b2 0 sz)))
+
+;; Append `n` zero bytes to `!strbuf`.
+(def- sb-push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+  (cond
+    ((<= n 0) sb)
+    ((>= n 8) (sb-push-zeros! (strbuf-push-u64! sb 0) (- n 8)))
+    (t (sb-push-zeros! (strbuf-push-byte! sb 0) (- n 1)))))
+
+;; Append a 64-byte Elf64_Ehdr to `!strbuf`.
+(def- push-ehdr! ((sb !strbuf) (mach i64) (entry int) (shoff i64) (shnum i64) (shstrndx i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-u32! sb 1179403647))
+         ((s2 !strbuf) (strbuf-push-u32! s1 65794))
+         ((s3 !strbuf) (strbuf-push-u64! s2 0))
+         ((s4 !strbuf) (strbuf-push-u16! s3 2))
+         ((s5 !strbuf) (strbuf-push-u16! s4 mach))
+         ((s6 !strbuf) (strbuf-push-u32! s5 1))
+         ((s7 !strbuf) (strbuf-push-u64! s6 entry))
+         ((s8 !strbuf) (strbuf-push-u64! s7 64))
+         ((s9 !strbuf) (strbuf-push-u64! s8 shoff))
+         ((s10 !strbuf) (strbuf-push-u32! s9 0))
+         ((s11 !strbuf) (strbuf-push-u16! s10 64))
+         ((s12 !strbuf) (strbuf-push-u16! s11 56))
+         ((s13 !strbuf) (strbuf-push-u16! s12 3))
+         ((s14 !strbuf) (strbuf-push-u16! s13 64))
+         ((s15 !strbuf) (strbuf-push-u16! s14 shnum)))
+    (strbuf-push-u16! s15 shstrndx)))
+
+;; Append a 56-byte Elf64_Phdr (PT_LOAD) to `!strbuf`.
+(def- push-phdr! ((sb !strbuf) (flags i64) (off i64) (va int) (filesz i64) (memsz i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-u32! sb 1))
+         ((s2 !strbuf) (strbuf-push-u32! s1 flags))
+         ((s3 !strbuf) (strbuf-push-u64! s2 off))
+         ((s4 !strbuf) (strbuf-push-u64! s3 va))
+         ((s5 !strbuf) (strbuf-push-u64! s4 va))
+         ((s6 !strbuf) (strbuf-push-u64! s5 filesz))
+         ((s7 !strbuf) (strbuf-push-u64! s6 memsz)))
+    (strbuf-push-u64! s7 4096)))
+
+;; Append a 64-byte Elf64_Shdr to `!strbuf`.
+(def- push-shdr! ((sb !strbuf) (name-off i64) (stype i64) (flags i64) (addr int) (off i64)
+                  (sz i64) (link i64) (info i64) (align i64) (entsz i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-u32! sb name-off))
+         ((s2 !strbuf) (strbuf-push-u32! s1 stype))
+         ((s3 !strbuf) (strbuf-push-u64! s2 flags))
+         ((s4 !strbuf) (strbuf-push-u64! s3 addr))
+         ((s5 !strbuf) (strbuf-push-u64! s4 off))
+         ((s6 !strbuf) (strbuf-push-u64! s5 sz))
+         ((s7 !strbuf) (strbuf-push-u32! s6 link))
+         ((s8 !strbuf) (strbuf-push-u32! s7 info))
+         ((s9 !strbuf) (strbuf-push-u64! s8 align)))
+    (strbuf-push-u64! s9 entsz)))
+
+;; Append one 24-byte Elf64_Sym entry to `!strbuf`.
+(def- push-sym! ((sb !strbuf) (nm-off i64) (bind i64) (stype i64) (shndx i64) (va int) (sz int)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-u32! sb nm-off))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxor (fxshl bind 4) (fxand stype 15))))
+         ((s3 !strbuf) (strbuf-push-byte! s2 0))
+         ((s4 !strbuf) (strbuf-push-u16! s3 shndx))
+         ((s5 !strbuf) (strbuf-push-u64! s4 va)))
+    (strbuf-push-u64! s5 sz)))
+
+;; Serialize a list of OutSym records into `.symtab` and `.strtab` builders.
+(def- emit-sym-list! ((syms (list OutSym)) (sym-sb !strbuf) (str-sb !strbuf)) -> (tuple str str)
+  (if (null syms)
+    (vec (strbuf-to-str sym-sb) (strbuf-to-str str-sb))
+    (let* ((sy (car syms))
+           (nm (outsym-name sy))
+           (has-nm (> (len nm) 0))
+           (nm-off (if has-nm (strbuf-len str-sb) 0))
+           ((str1 !strbuf) (if has-nm (strbuf-push-byte! (strbuf-push-str! str-sb nm) 0) str-sb))
+           ((sym1 !strbuf) (push-sym! sym-sb nm-off (outsym-bind sy) (outsym-sym-type sy)
+                             (outsym-out-shndx sy) (outsym-va sy) (outsym-size sy))))
+      (emit-sym-list! (cdr syms) sym1 str1))))
+
+;; Collect values from global symbol map in deterministic key order.
+(def- globals-list ((keys (list str)) (gmap any) (acc (list OutSym))) -> (list OutSym)
+  (if (null keys)
+    (reverse acc)
+    (globals-list (cdr keys) gmap (cons (get gmap (car keys)) acc))))
+
+;; Build `.symtab` and `.strtab` byte strings plus the index of the first global symbol.
+(def- build-symtab-and-strtab ((locals (list OutSym)) (gmap any) (vas (vec int))) -> (tuple str str i64)
+  (let* ((sec-syms (list (make-outsym "" 0 0 0 0 0 nil)
+                         (make-outsym "" 0 3 1 (at vas 0) 0 nil)
+                         (make-outsym "" 0 3 2 (at vas 1) 0 nil)
+                         (make-outsym "" 0 3 3 (at vas 2) 0 nil)
+                         (make-outsym "" 0 3 4 (at vas 3) 0 nil)))
+         (globs (globals-list (map-keys gmap) gmap nil))
+         (first-global (+ 5 (length locals)))
+         (all-syms (append sec-syms (append locals globs)))
+         ((sym0 !strbuf) (strbuf-new (* 24 (length all-syms))))
+         ((str0 !strbuf) (strbuf-push-byte! (strbuf-new 256) 0))
+         (pair (emit-sym-list! all-syms sym0 str0)))
+    (vec (at pair 0) (at pair 1) first-global)))
+
+;; Build the NUL-delimited `.shstrtab` bytes for the 8 output sections.
+(def- make-shstrtab () -> str
+  (let ((z (bytes-byte 0)))
+    (bytes-concat (list z ".text" z ".rodata" z ".data" z ".bss" z ".symtab" z ".strtab" z ".shstrtab" z))))
+
+;; Assemble the final static ET_EXEC ELF64 image bytes with 3 page-disjoint PT_LOAD segments.
+(def- emit-exec-elf ((mach i64) (entry int) (vas (vec int)) (aligns (vec i64)) (text-s str) (ro-s str) (data-s str) (bss-sz i64)
+                     (sym-bytes str) (str-bytes str) (first-global i64)) -> str
+  (let* ((text-sz (len text-s))
+         (ro-sz (len ro-s))
+         (data-sz (len data-s))
+         (data-memsz (int->u56 (+ (- (at vas 3) (at vas 2)) bss-sz) "data memsz"))
+         (shstr (make-shstrtab))
+         (text-off 4096)
+         (ro-off (align-up-i64 (+ text-off text-sz) 4096))
+         (data-off (align-up-i64 (+ ro-off ro-sz) 4096))
+         (sym-off (align-up-i64 (+ data-off data-sz) 8))
+         (str-off (+ sym-off (len sym-bytes)))
+         (shstr-off (+ str-off (len str-bytes)))
+         (shoff (align-up-i64 (+ shstr-off (len shstr)) 8))
+         ((s0 !strbuf) (strbuf-new (+ shoff 512)))
+         ((s1 !strbuf) (push-ehdr! s0 mach entry shoff 8 7))
+         ((s2 !strbuf) (push-phdr! s1 5 text-off (at vas 0) text-sz text-sz))
+         ((s3 !strbuf) (push-phdr! s2 4 ro-off (at vas 1) ro-sz ro-sz))
+         ((s4 !strbuf) (push-phdr! s3 6 data-off (at vas 2) data-sz data-memsz))
+         (p4 (- text-off (strbuf-len s4)))
+         ((s5 !strbuf) (sb-push-zeros! s4 p4))
+         ((s6 !strbuf) (strbuf-push-str! s5 text-s))
+         (p6 (- ro-off (strbuf-len s6)))
+         ((s7 !strbuf) (sb-push-zeros! s6 p6))
+         ((s8 !strbuf) (strbuf-push-str! s7 ro-s))
+         (p8 (- data-off (strbuf-len s8)))
+         ((s9 !strbuf) (sb-push-zeros! s8 p8))
+         ((s10 !strbuf) (strbuf-push-str! s9 data-s))
+         (p10 (- sym-off (strbuf-len s10)))
+         ((s11 !strbuf) (sb-push-zeros! s10 p10))
+         ((s12 !strbuf) (strbuf-push-str! s11 sym-bytes))
+         ((s13 !strbuf) (strbuf-push-str! s12 str-bytes))
+         ((s14 !strbuf) (strbuf-push-str! s13 shstr))
+         (p14 (- shoff (strbuf-len s14)))
+         ((s15 !strbuf) (sb-push-zeros! s14 p14))
+         ((s16 !strbuf) (push-shdr! s15 0 0 0 0 0 0 0 0 0 0))
+         ((s17 !strbuf) (push-shdr! s16 1 1 6 (at vas 0) text-off text-sz 0 0 (at aligns 0) 0))
+         ((s18 !strbuf) (push-shdr! s17 7 1 2 (at vas 1) ro-off ro-sz 0 0 (at aligns 1) 0))
+         ((s19 !strbuf) (push-shdr! s18 15 1 3 (at vas 2) data-off data-sz 0 0 (at aligns 2) 0))
+         ((s20 !strbuf) (push-shdr! s19 21 8 3 (at vas 3) (+ data-off (int->u56 (- (at vas 3) (at vas 2)) "bss off")) bss-sz 0 0 (at aligns 3) 0))
+         ((s21 !strbuf) (push-shdr! s20 26 2 0 0 sym-off (len sym-bytes) 6 first-global 8 24))
+         ((s22 !strbuf) (push-shdr! s21 34 3 0 0 str-off (len str-bytes) 0 0 1 0))
+         ((s23 !strbuf) (push-shdr! s22 42 3 0 0 shstr-off (len shstr) 0 0 1 0)))
+    (strbuf-to-str s23)))
+
+;; Link all parsed input objects according to `opts` and return the final ELF64 binary bytes.
+(def- link-objs ((opts LinkOpts) (mach i64) (objs0 (list ObjFile))) -> str
+  (let* ((lay (layout-objs objs0 (vec 0 0 0 0) (vec 16 16 16 16) nil))
+         (objs (at lay 0))
+         (offs (at lay 1))
+         (aligns0 (at lay 2))
+         (text-sz (at offs 0))
+         (ro-sz (if (= (at offs 1) 0) 8 (at offs 1)))
+         (data-sz (at offs 2))
+         (bss-al (scan-all-common-align objs (at aligns0 3)))
+         (aligns (vec (at aligns0 0) (at aligns0 1) (at aligns0 2) bss-al))
+         (bss-va (align-up (+ (linkopts-data-va opts) data-sz) bss-al))
+         (vas (vec (linkopts-text-va opts) (linkopts-rodata-va opts) (linkopts-data-va opts) bss-va)))
+    (if (= text-sz 0) (error "uk_elf_link: linked image has empty .text"))
+    (let* ((gres (collect-all-globals objs vas (at offs 3) (map)))
+           (bss-sz0 (at gres 0))
+           (gmap (at gres 1))
+           (bss-sz (if (and (= data-sz 0) (= bss-sz0 0)) 8 bss-sz0))
+           (data-memsz (+ (- bss-va (linkopts-data-va opts)) bss-sz))
+           (t-end (align-up (+ (at vas 0) text-sz) 4096))
+           (r-end (align-up (+ (at vas 1) ro-sz) 4096))
+           (d-end (align-up (+ (at vas 2) data-memsz) 4096)))
+      (if (or (ranges-overlap-p (at vas 0) t-end (at vas 1) r-end)
+              (ranges-overlap-p (at vas 0) t-end (at vas 2) d-end)
+              (ranges-overlap-p (at vas 1) r-end (at vas 2) d-end))
+        (error "uk_elf_link: PT_LOAD segments overlap on 4 KiB page boundaries"))
+      (verify-undef-syms objs gmap)
+      (let ((esym (get-or gmap (linkopts-entry opts) nil)))
+        (if (null esym) (error (cat "uk_elf_link: entry symbol not found: " (linkopts-entry opts))))
+        (if (or (not (outsym-entry-ok esym))
+                (not (= (outsym-out-shndx esym) 1))
+                (< (outsym-va esym) (at vas 0))
+                (>= (outsym-va esym) (+ (at vas 0) text-sz))
+                (and (= mach 183) (not (= (mod (outsym-va esym) 4) 0))))
+          (error (cat "uk_elf_link: entry symbol is invalid or misaligned in .text: " (linkopts-entry opts))))
+        (let* ((text-s (build-bucket-bytes objs mach 0 text-sz vas gmap))
+               (ro-s (build-bucket-bytes objs mach 1 ro-sz vas gmap))
+               (data-s (build-bucket-bytes objs mach 2 data-sz vas gmap))
+               (locals (collect-all-locals objs vas nil))
+               (st (build-symtab-and-strtab locals gmap vas)))
+          (emit-exec-elf mach (outsym-va esym) vas aligns text-s ro-s data-s bss-sz (at st 0) (at st 1) (at st 2)))))))
+
+;; Parse CLI arguments into a validated LinkOpts record.
+(def- parse-args ((args (list str)) (entry str) (out str) (tva int) (rva int) (dva int)
+                  (in-rev (list str))) -> LinkOpts
+  (if (null args)
+    (progn
+      (if (= (len entry) 0) (error "uk_elf_link: missing --entry <sym>"))
+      (if (= (len out) 0) (error "uk_elf_link: missing --out <path>"))
+      (if (null in-rev) (error "uk_elf_link: at least one input .o file is required"))
+      (if (or (not (= (mod tva 4096) 0)) (not (= (mod rva 4096) 0)) (not (= (mod dva 4096) 0)))
+        (error "uk_elf_link: --text-va, --rodata-va, and --data-va must be 4 KiB aligned"))
+      (make-linkopts entry out tva rva dva (reverse in-rev)))
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal a "--entry")
+         (if (null rest) (error "uk_elf_link: --entry requires a value"))
+         (parse-args (cdr rest) (car rest) out tva rva dva in-rev))
+        ((equal a "--out")
+         (if (null rest) (error "uk_elf_link: --out requires a value"))
+         (parse-args (cdr rest) entry (car rest) tva rva dva in-rev))
+        ((equal a "--text-va")
+         (if (null rest) (error "uk_elf_link: --text-va requires a value"))
+         (parse-args (cdr rest) entry out (parse-addr (car rest) "--text-va") rva dva in-rev))
+        ((equal a "--rodata-va")
+         (if (null rest) (error "uk_elf_link: --rodata-va requires a value"))
+         (parse-args (cdr rest) entry out tva (parse-addr (car rest) "--rodata-va") dva in-rev))
+        ((equal a "--data-va")
+         (if (null rest) (error "uk_elf_link: --data-va requires a value"))
+         (parse-args (cdr rest) entry out tva rva (parse-addr (car rest) "--data-va") in-rev))
+        ((s/starts-with a "-") (error (cat "uk_elf_link: unknown option: " a)))
+        (t (parse-args rest entry out tva rva dva (cons a in-rev)))))))
+
+;; CLI entrypoint: parse flags, link inputs, and write the static ET_EXEC ELF64 with mode 0755.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (let* ((opts (parse-args (cdr (sys-argv)) "" "" 4194304 7340032 8388608 nil))
+         (loaded (load-objs (linkopts-inputs opts) 0 nil))
+         (elf-bytes (link-objs opts (at loaded 0) (at loaded 1))))
+    (bytes-write-file elf-bytes (linkopts-out opts) 493)
+    0))

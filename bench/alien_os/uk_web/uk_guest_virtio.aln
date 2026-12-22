@@ -281,3 +281,31 @@
               (progn (mmio-put-u32! mmio K-M-NOTIFY 1) (cnt! q K-S-KICK) (set! kicked (+ kicked 1)))
               (cnt! q K-S-KSKIP))))
         (return kicked)))))
+
+;; Multi-queue-per-vCPU ring helpers across `ndev` (1..8) contiguous K-QLEN device regions.
+(def uk-multiq-src () -> list
+  '(;; 1 when any of the `ndev` contiguous devices has unconsumed RX completions (or TX completions while blocked).
+    (def vnet_rings_pending ((q (slice u8)) (ndev i64)) -> i64
+      (if (or (< ndev 1) (> ndev 8) (< (len q) (* ndev K-QLEN))) (return (at q -1)))
+      (fence-acq)
+      (let ((d i64 0))
+        (while (< d ndev)
+          (let ((base i64 (* d K-QLEN)))
+            (if (!= (load-u16 q (+ base (+ K-RXU 2))) (load-u64 q (+ base K-H-RXLAST))) (return 1))
+            (if (and (!= (load-u64 q (+ base K-H-TXBLK)) 0)
+                     (!= (load-u16 q (+ base (+ K-TXU 2))) (load-u64 q (+ base K-H-TXLAST))))
+              (return 1)))
+          (set! d (+ d 1))))
+      (return 0))
+
+    ;; Sets (`mute` = 1) or clears (`mute` = 0) VIRTQ_AVAIL_F_NO_INTERRUPT across all `ndev` contiguous devices.
+    (def vnet_irq_set ((q (slice u8 mut)) (ndev i64) (mute i64)) -> i64
+      (if (or (< ndev 1) (> ndev 8) (< (len q) (* ndev K-QLEN))) (return (at q -1)))
+      (let ((d i64 0))
+        (while (< d ndev)
+          (let ((base i64 (* d K-QLEN)))
+            (put-u16! q (+ base K-RXA) mute)
+            (if (or (= mute 1) (!= (load-u64 q (+ base K-H-TXBLK)) 0))
+              (put-u16! q (+ base K-TXA) mute)))
+          (set! d (+ d 1))))
+      (return 0))))

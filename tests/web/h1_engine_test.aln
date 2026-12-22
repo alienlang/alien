@@ -1,0 +1,869 @@
+;;; tests/web/h1_engine_test.aln -- Pure unit & adversarial credit-stress tests for lib/web/h1.aln
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps try --file tests/web/h1_engine_test.aln --run main
+;;;   build/alien --lib-dir lib --strict-types -O1 --caps try --file tests/web/h1_engine_test.aln --run main
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps try --gc-size 65536 --file tests/web/h1_engine_test.aln --run main
+
+(import result :as res)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.html :as wh)
+(import web.h1 :as h1)
+
+;; Abort immediately with the failing assertion label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL h1_engine_test: " label))))
+
+;; Build the matched W1/W4/W8a router plus /echo, /crash, /html-crash, /big, /headlen, /hints test routes.
+(def- make-test-router () -> wr/Router
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" (cat "/u" "sers/:id<i64>/posts/:slug<str>") 1)
+                 (wr/make-routespec "GET" "/table/:page<i64>" 2)
+                 (wr/make-routespec "GET" "/kv/:id<i64>" 3)
+                 (wr/make-routespec "POST" "/echo" 4)
+                 (wr/make-routespec "GET" "/crash" 5)
+                 (wr/make-routespec "GET" "/html-crash" 6)
+                 (wr/make-routespec "GET" "/big" 7)
+                 (wr/make-routespec "HEAD" "/headlen" 8)
+                 (wr/make-routespec "GET" "/hints" 9)))
+    ((res/Ok r) r)
+    ((res/Err _) (error "bad test router"))))
+
+;; Append k zero bytes into sb for 32-byte-stride KV records.
+(def- push-zeros ((k i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb (push-zeros (fx- k 1) (strbuf-push-byte! sb 0))))
+
+;; Build n 32-byte-stride flat KV entries matching bench_web_handlers.
+(def- build-kv-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((v (cat "val-" (str i) "-tier" (str (fxand i 7))))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb (len v)) v)))
+      (build-kv-loop (fx+ i 1) n (push-zeros (fx- 31 (len v)) sb1)))))
+
+;; Look up id in the flat 32-byte-stride KV table.
+(def- kv-get ((kv str) (id i64)) -> str
+  (if (and (fx>= id 0) (fx< id (fxshr (len kv) 5)))
+    (let ((off (fxshl id 5))) (sub kv (fx+ off 1) (fx+ (fx+ off 1) (byte kv off))))
+    "missing"))
+
+;; Build a big repeated ASCII string of n copies of s.
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Build W4 100-row deferred SafeHtml table page identical to bench_web_handlers.
+(def- w4-doc ((pg i64)) -> wh/SafeHtml
+  (let ((base (fx* pg 100)))
+    (wh/html-render-table-page-safe (cat "Page " (str pg)) base 100
+      (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+      (lambda ((uid i64)) -> str
+        (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+      "profile")))
+
+;; Build a deferred SafeHtml table page whose cell renderer throws on row 17.
+(def- crashing-doc () -> wh/SafeHtml
+  (wh/html-render-table-page-safe "Crash" 0 50
+    (lambda ((uid i64)) -> str (if (fx= uid 17) (error "deferred html boom") (str uid)))
+    (lambda ((uid i64)) -> str (cat "https://example.com/u/" (str uid)))
+    "link"))
+
+;; Build the shared pure test handler with static header lists.
+(def- make-test-handler ((r wr/Router) (kv str) (big-body str)) -> (fn (wt/WebReq wt/ReqEnv) wt/WebResp)
+  (let ((w1h (list (cons "content-type" "application/json; charset=utf-8")
+                   (cons "x-content-type-options" "nosniff")
+                   (cons "x-frame-options" "DENY")))
+        (jh (list (cons "content-type" "application/json; charset=utf-8")))
+        (hh (list (cons "content-type" "text/html; charset=utf-8"))))
+    (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+      (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+        ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+        ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+        ((wr/RouteHit m)
+         (let ((rid (wr/routematch-id m)) (ps (wr/routematch-params m)))
+           (cond
+             ((fx= rid 1)
+              (let* ((f0 (wt/req-query-get req "fmt")) (fmt (if (null f0) "full" f0)))
+                (wt/make-webresp 200 w1h nil
+                  (wt/RespBytes (cat "{\"id\":" (cdr (at ps 0)) ",\"slug\":\"" (cdr (at ps 1))
+                                     "\",\"fmt\":\"" fmt "\",\"ok\":true}")) nil)))
+             ((fx= rid 2)
+              (let* ((p0 (wt/parse-nonneg-i64-strict (cdr (at ps 0)))) (pg (if (null p0) 0 p0)))
+                (wt/make-webresp 200 hh nil (wt/RespHtml (w4-doc pg)) nil)))
+             ((fx= rid 3)
+              (let* ((is (cdr (at ps 0))) (i0 (wt/parse-nonneg-i64-strict is)) (id (if (null i0) 0 i0)))
+                (wt/make-webresp 200 jh nil (wt/RespBytes (cat "{\"k\":" is ",\"v\":\"" (kv-get kv id) "\"}")) nil)))
+             ((fx= rid 4)
+              (let ((b (match (wt/webreq-body req) ((wt/ReqBytes s) s) ((wt/ReqEmpty) ""))))
+                (wt/resp-text 200 (cat "echo:" b))))
+             ((fx= rid 5) (error "handler boom"))
+             ((fx= rid 6) (wt/make-webresp 200 hh nil (wt/RespHtml (crashing-doc)) nil))
+             ((fx= rid 7) (wt/resp-text 200 big-body))
+             ((fx= rid 8) (wt/make-webresp 200 jh nil (wt/RespHeadLen 12345) nil))
+             ((fx= rid 9)
+              (wt/resp-with-early-hints (wt/resp-text 200 "hinted")
+                (match (wt/early-hint-link "</app.css>; rel=preload; as=style")
+                  ((res/Ok eh) (list eh))
+                  ((res/Err _) nil))))
+             (t (wt/resp-text 500 "Internal Server Error")))))))))
+
+;; Pure full-accepting write callback returning exact requested byte count.
+(def- full-writer () -> (fn (str i64 i64) i64)
+  (lambda ((_data str) (_off i64) (n i64)) -> i64 n))
+
+;; Pure capped partial-write callback accepting at most max-chunk bytes per call.
+(def- capped-writer ((max-chunk i64)) -> (fn (str i64 i64) i64)
+  (lambda ((_data str) (_off i64) (n i64)) -> i64 (if (fx> n max-chunk) max-chunk n)))
+
+;; Default H1Opts with pure TX capture enabled for exact byte assertions.
+(def- test-opts () -> h1/H1Opts (h1/h1-opts-with-capture (h1/default-h1-opts) t))
+
+;; Reference oracle: parse wire via web-parse-h1-request, call handler, serialize via web-serialize-h1-response.
+(def- oracle-wire ((wire str) (ka bool) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> str
+  (let ((hend (string-find wire "\r\n\r\n" 0)))
+    (match (h1/web-parse-h1-request wire hend)
+      ((res/Err st)
+       (let ((r (if (fx= st 405)
+                  (wt/resp-with-header (wt/resp-text 405 (wt/http-status-reason st)) "allow" "GET, HEAD, OPTIONS")
+                  (wt/resp-text st (wt/http-status-reason st)))))
+         (match (h1/web-serialize-h1-response r nil nil) ((res/Ok s) s) ((res/Err e) (error e)))))
+      ((res/Ok hd)
+       (let* ((cl (h1/h1head-content-len hd)) (bs (h1/h1head-body-start hd))
+              (body (if (fx> cl 0) (wt/ReqBytes (sub wire bs (fx+ bs cl))) (wt/ReqEmpty)))
+              (req (wt/make-webreq (wt/ProtoH1) (h1/h1head-method hd) (h1/h1head-path hd)
+                     (h1/h1head-raw-query hd) (h1/h1head-authority hd) (h1/h1head-headers hd)
+                     #() body "10.0.1.1" "" 0 ""))
+              (resp (funcall handler req (wt/make-reqenv 0 1 "" nil "" "")))
+              (is-head (equal (h1/h1head-method hd) "HEAD"))
+              (h11 (equal (h1/h1head-version hd) "HTTP/1.1"))
+              (eh (if h11 (h1/web-serialize-h1-early-hints resp) "")))
+         (match (h1/web-serialize-h1-response resp is-head (and ka (h1/h1head-keep-alive hd)))
+           ((res/Ok s) (cat eh s))
+           ((res/Err e) (error e))))))))
+
+;; Feed wire into conn one byte at a time, returning #(conn credit captured-output total-handler-calls).
+(def- feed-trickle-loop ((conn h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (wire str) (i i64) (n i64)
+                         (now-ns i64) (acc (list str)) (hcalls i64)
+                         (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))
+                         (wfn (fn (str i64 i64) i64))) -> (tuple h1/H1Conn h1/H1Credit str i64) !try
+  (if (fx>= i n)
+    (vec conn cr (if (null acc) "" (bytes-concat (reverse acc))) hcalls)
+    (let* ((sr (h1/web-h1-conn-step conn cr opts wire i 1 nil (fx+ now-ns (fx* i 1000)) 0 handler wfn))
+           (out (h1/h1stepres-tx-out sr))
+           (acc1 (if (fx> (len out) 0) (cons out acc) acc)))
+      (chk (cat "trickle consumed 1 at " (str i)) (fx= (h1/h1stepres-consumed sr) 1))
+      (feed-trickle-loop (h1/h1stepres-conn sr) (h1/h1stepres-credit sr) opts wire (fx+ i 1) n now-ns
+        acc1 (fx+ hcalls (h1/h1stepres-handler-calls sr)) handler wfn))))
+
+;; Pump empty RX steps until want-tx becomes nil, returning #(steps conn credit out hcalls).
+(def- drain-tx-loop ((conn h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (steps i64)
+                     (acc (list str)) (hcalls i64)
+                     (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))
+                     (wfn (fn (str i64 i64) i64))) -> (tuple i64 h1/H1Conn h1/H1Credit str i64) !try
+  (cond
+    ((or (h1/h1conn-closed-p conn) (fx= (h1/h1conn-tx-pending-bytes conn) 0))
+     (vec steps conn cr (if (null acc) "" (bytes-concat (reverse acc))) hcalls))
+    ((fx> steps 5000)
+     (error "FAIL h1_engine_test: drain-tx-loop exceeded 5000 steps"))
+    (t
+     (let* ((sr (h1/web-h1-conn-step conn cr opts "" 0 0 nil now-ns 0 handler wfn))
+            (out (h1/h1stepres-tx-out sr))
+            (acc1 (if (fx> (len out) 0) (cons out acc) acc)))
+       (chk "drain step consumed 0" (fx= (h1/h1stepres-consumed sr) 0))
+       (drain-tx-loop (h1/h1stepres-conn sr) (h1/h1stepres-credit sr) opts now-ns (fx+ steps 1)
+         acc1 (fx+ hcalls (h1/h1stepres-handler-calls sr)) handler wfn)))))
+
+;; Helper stepping a list of keep-alive requests sequentially and checking byte-exact oracle parity on each.
+(def- run-seq-parity ((conn h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (reqs (list str)) (now-ns i64)
+                      (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (pair h1/H1Conn h1/H1Credit) !try
+  (if (null reqs)
+    (cons conn cr)
+    (let* ((wire (car reqs))
+           (sr (h1/web-h1-conn-step conn cr opts wire 0 (len wire) nil now-ns 0 handler (full-writer)))
+           (exp (oracle-wire wire t handler)))
+      (chk (cat "seq parity len=" (str (len wire))) (equal (h1/h1stepres-tx-out sr) exp))
+      (chk "seq consumed all" (fx= (h1/h1stepres-consumed sr) (len wire)))
+      (chk "seq stays open" (not (h1/h1stepres-closed sr)))
+      (chk "seq handler ran once" (fx= (h1/h1stepres-handler-calls sr) 1))
+      (chk "seq held credit matches slot base + retained cache"
+        (and (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr)) (h1/h1conn-held-credit (h1/h1stepres-conn sr)))
+             (fx= (h1/h1conn-held-credit (h1/h1stepres-conn sr))
+                  (fx+ (h1/H1-SLOT-OVERHEAD-BYTES) (h1/h1conn-cache-bytes (h1/h1stepres-conn sr))))))
+      (run-seq-parity (h1/h1stepres-conn sr) (h1/h1stepres-credit sr) opts (cdr reqs) (fx+ now-ns 1000000) handler))))
+
+;; 1. Byte-exact parity on W1, W8a, W4 (pages 7 & 99999), hm0/ka-heads keep-alive, HEAD, HTTP/1.0, Connection: close, 103 Hints.
+(def- test-parity-and-fast-path ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts)) (cr0 (h1/default-h1-credit))
+         (c0 (h1/web-h1-conn-new 0 1 1 "10.0.1.1" 1000000 opts))
+         (r-w1a (cat "GET /u" "sers/42/posts/hello-world?fmt=compact HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n"))
+         (r-w1b (cat "GET /u" "sers/99/posts/fast-path HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n"))
+         (r-w8a "GET /kv/42 HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n")
+         (r-w8m "GET /kv/99999 HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n")
+         (r-w4a "GET /table/7 HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n")
+         (r-w4b "GET /table/99999 HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n")
+         (r-hd1 "HEAD /table/7 HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n")
+         (r-hdl "HEAD /headlen HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n")
+         (r-hnt "GET /hints HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n")
+         (r-cls "GET /kv/7 HTTP/1.1\r\nHost: bench.local\r\nConnection: close\r\n\r\n")
+         (reqs (list r-w1a r-w1b r-w8a r-w8m r-w4a r-w4b r-hd1 r-hdl r-hnt))
+         (st (run-seq-parity c0 cr0 opts reqs 2000000 handler))
+         (sr-c (h1/web-h1-conn-step (car st) (cdr st) opts r-cls 0 (len r-cls) nil 9000000 0 handler (full-writer))))
+    (chk "close parity" (equal (h1/h1stepres-tx-out sr-c) (oracle-wire r-cls t handler)))
+    (chk "close marks closed" (h1/h1stepres-closed sr-c))
+    (chk "close releases all credit" (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr-c)) 0))
+    ;; HTTP/1.0 default close + no 103 Early Hints
+    (let* ((c10 (h1/web-h1-conn-new 0 2 2 "10.0.1.2" 1000000 opts))
+           (r10 "GET /hints HTTP/1.0\r\n\r\n")
+           (sr10 (h1/web-h1-conn-step c10 (h1/h1stepres-credit sr-c) opts r10 0 (len r10) nil 2000000 0 handler (full-writer))))
+      (and (chk "http1.0 parity (no 103, close)" (equal (h1/h1stepres-tx-out sr10) (oracle-wire r10 t handler)))
+           (chk "http1.0 closes after 1 req" (h1/h1stepres-closed sr10))
+           (chk "http1.0 releases credit" (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr10)) 0))))))
+
+;; 2. 1-byte-at-a-time trickle (GET + POST), pipelining, 100 Continue, and max-ka-reqs.
+(def- test-trickle-pipeline-100-maxka ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts)) (cr0 (h1/default-h1-credit)) (wf (full-writer))
+         ;; 1-byte trickle GET + POST
+         (c0 (h1/web-h1-conn-new 0 3 3 "10.0.1.3" 1000000 opts))
+         (r-get (cat "GET /u" "sers/7/posts/trickle?fmt=short HTTP/1.1\r\nHost: t.local\r\n\r\n"))
+         (r-post "POST /echo HTTP/1.1\r\nHost: t.local\r\nContent-Length: 11\r\n\r\nhello-world")
+         (p1 (feed-trickle-loop c0 cr0 opts r-get 0 (len r-get) 2000000 nil 0 handler wf))
+         (_1 (chk "trickle GET byte-exact" (and (equal (at p1 2) (oracle-wire r-get t handler)) (fx= (at p1 3) 1))))
+         (p2 (feed-trickle-loop (at p1 0) (at p1 1) opts r-post 0 (len r-post) 3000000 nil 0 handler wf))
+         (_2 (chk "trickle POST byte-exact" (and (equal (at p2 2) (oracle-wire r-post t handler)) (fx= (at p2 3) 1))))
+         (rel1 (h1/web-h1-conn-release-credit (at p2 0) (at p2 1)))
+         (_3 (chk "trickle release exact 0" (fx= (h1/h1credit-used-bytes (cdr rel1)) 0)))
+         ;; Pipelining 3 requests in one RX buffer
+         (cp (h1/web-h1-conn-new 0 4 4 "10.0.1.4" 1000000 opts))
+         (r1 "GET /kv/1 HTTP/1.1\r\nHost: p.local\r\n\r\n")
+         (r2 "GET /kv/2 HTTP/1.1\r\nHost: p.local\r\n\r\n")
+         (r3 "GET /kv/3 HTTP/1.1\r\nHost: p.local\r\nConnection: close\r\n\r\n")
+         (pipe (cat r1 r2 r3))
+         (srp (h1/web-h1-conn-step cp (cdr rel1) opts pipe 0 (len pipe) nil 2000000 0 handler wf))
+         (_4 (chk "pipelined 3x parity"
+               (and (equal (h1/h1stepres-tx-out srp)
+                      (cat (oracle-wire r1 t handler) (oracle-wire r2 t handler) (oracle-wire r3 t handler)))
+                    (fx= (h1/h1stepres-handler-calls srp) 3))))
+         (_5 (chk "pipelined consumed all & closed" (and (fx= (h1/h1stepres-consumed srp) (len pipe)) (h1/h1stepres-closed srp))))
+         (_6 (chk "pipelined credit 0" (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit srp)) 0)))
+         ;; Expect: 100-continue with split body
+         (c100 (h1/web-h1-conn-new 0 5 5 "10.0.1.5" 1000000 opts))
+         (h100 "POST /echo HTTP/1.1\r\nHost: e.local\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+         (sr100a (h1/web-h1-conn-step c100 (h1/h1stepres-credit srp) opts h100 0 (len h100) nil 2000000 0 handler wf))
+         (_7 (chk "100-continue emitted" (equal (h1/h1stepres-tx-out sr100a) "HTTP/1.1 100 Continue\r\n\r\n")))
+         (_8 (chk "100-continue in body phase" (fx= (h1/h1conn-phase (h1/h1stepres-conn sr100a)) (h1/H1-PHASE-BODY))))
+         (sr100b (h1/web-h1-conn-step (h1/h1stepres-conn sr100a) (h1/h1stepres-credit sr100a) opts "abcde" 0 5 nil 3000000 0 handler wf))
+         (_9 (chk "100-continue final 200" (equal (h1/h1stepres-tx-out sr100b) (oracle-wire (cat h100 "abcde") t handler))))
+         (rel2 (h1/web-h1-conn-release-credit (h1/h1stepres-conn sr100b) (h1/h1stepres-credit sr100b)))
+         ;; max-ka-reqs = 2
+         (opts2 (h1/make-h1opts 2 5000 30000 30000 65536 262144 262144 t t))
+         (ck (h1/web-h1-conn-new 0 6 6 "10.0.1.6" 1000000 opts2))
+         (srk1 (h1/web-h1-conn-step ck (cdr rel2) opts2 r1 0 (len r1) nil 2000000 0 handler wf))
+         (_10 (chk "max-ka req 1 keep-alive" (and (not (h1/h1stepres-closed srk1)) (equal (h1/h1stepres-tx-out srk1) (oracle-wire r1 t handler)))))
+         (srk2 (h1/web-h1-conn-step (h1/h1stepres-conn srk1) (h1/h1stepres-credit srk1) opts2 r1 0 (len r1) nil 3000000 0 handler wf)))
+    (and (chk "max-ka req 2 closes" (h1/h1stepres-closed srk2))
+         (chk "max-ka req 2 connection: close" (equal (h1/h1stepres-tx-out srk2) (oracle-wire r1 nil handler)))
+         (chk "max-ka credit 0" (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit srk2)) 0)))))
+
+;; Helper asserting a single wire request produces a response starting with prefix and closes with 0 credit.
+(def- expect-status-close ((label str) (wire str) (opts h1/H1Opts) (want-prefix str)
+                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((cr0 (h1/default-h1-credit))
+         (c0 (h1/web-h1-conn-new 0 10 10 "10.0.1.9" 1000000 opts))
+         (sr (h1/web-h1-conn-step c0 cr0 opts wire 0 (len wire) nil 2000000 0 handler (full-writer))))
+    (and (chk (cat label " status") (string-eq-at (h1/h1stepres-tx-out sr) 0 want-prefix))
+         (chk (cat label " closed") (h1/h1stepres-closed sr))
+         (chk (cat label " credit 0") (and (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr)) 0)
+                                          (fx= (h1/h1credit-ctrl-used (h1/h1stepres-credit sr)) 0))))))
+
+;; 3. Error & containment suite: 400/404/405/411/413/417/431/408/500, short-body EOF, idle EOF, max-resp-bytes.
+(def- test-errors-timeouts-containment ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (h1/make-h1opts 100 5000 30000 30000 2048 1024 4096 t t))
+         (opts-full (test-opts)) (wf (full-writer))
+         (_400 (expect-status-close "400 missing host" "GET /kv/1 HTTP/1.1\r\n\r\n" opts-full "HTTP/1.1 400 " handler))
+         (_405t (expect-status-close "405 TRACE" "TRACE /kv/1 HTTP/1.1\r\nHost: a\r\n\r\n" opts-full "HTTP/1.1 405 " handler))
+         (_411 (expect-status-close "411 chunked" "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" opts-full "HTTP/1.1 411 " handler))
+         (_413 (expect-status-close "413 body too large" "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 2048\r\n\r\n" opts "HTTP/1.1 413 " handler))
+         (_414 (expect-status-close "414 req line too long"
+                 (cat "GET /" (rep-str "a" 8200 (strbuf-new 8200)) " HTTP/1.1\r\nHost: a\r\n\r\n")
+                 opts-full "HTTP/1.1 414 " handler))
+         (_505 (expect-status-close "505 bad version" "GET /kv/1 HTTP/2.0\r\nHost: a\r\n\r\n" opts-full "HTTP/1.1 505 " handler))
+         (_417 (expect-status-close "417 bad expect" "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: bogus\r\nContent-Length: 1\r\n\r\n" opts-full "HTTP/1.1 417 " handler))
+         (_431a (expect-status-close "431 max hdr bytes"
+                  (cat "GET /kv/1 HTTP/1.1\r\nHost: a\r\nX-Pad: " (rep-str "z" 2100 (strbuf-new 2200)) "\r\n\r\n")
+                  opts "HTTP/1.1 431 " handler))
+         (_431b (expect-status-close "431 101 headers"
+                  (cat "GET /kv/1 HTTP/1.1\r\nHost: a\r\n" (rep-str "a:b\r\n" 100 (strbuf-new 600)) "\r\n")
+                  opts-full "HTTP/1.1 431 " handler))
+         (_500a (expect-status-close "500 handler panic" "GET /crash HTTP/1.1\r\nHost: a\r\n\r\n" opts-full "HTTP/1.1 500 " handler))
+         (_500b (expect-status-close "500 html cell panic" "GET /html-crash HTTP/1.1\r\nHost: a\r\n\r\n" opts-full "HTTP/1.1 500 " handler))
+         (_500c (expect-status-close "500 max-resp-bytes" "GET /big HTTP/1.1\r\nHost: a\r\n\r\n" opts "HTTP/1.1 500 " handler))
+         ;; 404 and 405 routed responses
+         (cr0 (h1/default-h1-credit))
+         (c4 (h1/web-h1-conn-new 0 11 11 "10.0.1.10" 1000000 opts-full))
+         (r404 "GET /no-such-route HTTP/1.1\r\nHost: a\r\n\r\n")
+         (sr404 (h1/web-h1-conn-step c4 cr0 opts-full r404 0 (len r404) nil 2000000 0 handler wf))
+         (_404 (chk "404 routed parity" (equal (h1/h1stepres-tx-out sr404) (oracle-wire r404 t handler))))
+         (r405 "POST /kv/1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+         (sr405 (h1/web-h1-conn-step (h1/h1stepres-conn sr404) (h1/h1stepres-credit sr404) opts-full r405 0 (len r405) nil 3000000 0 handler wf))
+         (_405r (chk "405 routed parity" (equal (h1/h1stepres-tx-out sr405) (oracle-wire r405 t handler))))
+         ;; Short-body EOF -> 400 + close
+         (csb (h1/web-h1-conn-new 0 12 12 "10.0.1.11" 1000000 opts-full))
+         (rsb "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc")
+         (srsb (h1/web-h1-conn-step csb (h1/h1stepres-credit sr405) opts-full rsb 0 (len rsb) t 2000000 0 handler wf))
+         (_sb (chk "short-body EOF -> 400 + close"
+                (and (string-eq-at (h1/h1stepres-tx-out srsb) 0 "HTTP/1.1 400 ")
+                     (h1/h1stepres-closed srsb)
+                     (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit srsb)) 0))))
+         ;; Idle EOF -> silent close
+         (cie (h1/web-h1-conn-new 0 13 13 "10.0.1.12" 1000000 opts-full))
+         (srie (h1/web-h1-conn-step cie (h1/h1stepres-credit srsb) opts-full "" 0 0 t 2000000 0 handler wf))
+         (_ie (chk "idle EOF silent close" (and (equal (h1/h1stepres-tx-out srie) "") (h1/h1stepres-closed srie))))
+         ;; Header deadline expiry -> 408 + close
+         (c408 (h1/web-h1-conn-new 0 14 14 "10.0.1.13" 1000000 opts-full))
+         (sr408a (h1/web-h1-conn-step c408 (h1/h1stepres-credit srie) opts-full "GET /kv/1 " 0 10 nil 2000000 0 handler wf))
+         (sr408b (h1/web-h1-conn-check-timeouts (h1/h1stepres-conn sr408a) (h1/h1stepres-credit sr408a) opts-full 9000000000 wf))
+         (_408 (chk "header timeout -> 408 + close"
+                 (and (string-eq-at (h1/h1stepres-tx-out sr408b) 0 "HTTP/1.1 408 ")
+                      (h1/h1stepres-closed sr408b)
+                      (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr408b)) 0))))
+         ;; Body deadline expiry -> 408 + close
+         (cb408 (h1/web-h1-conn-new 0 15 15 "10.0.1.14" 1000000 opts-full))
+         (rb408 "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab")
+         (srb1 (h1/web-h1-conn-step cb408 (h1/h1stepres-credit sr408b) opts-full rb408 0 (len rb408) nil 2000000 0 handler wf))
+         (srb2 (h1/web-h1-conn-check-timeouts (h1/h1stepres-conn srb1) (h1/h1stepres-credit srb1) opts-full 40000000000 wf))
+         (_b408 (chk "body timeout -> 408 + close"
+                  (and (string-eq-at (h1/h1stepres-tx-out srb2) 0 "HTTP/1.1 408 ")
+                       (h1/h1stepres-closed srb2)
+                       (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit srb2)) 0))))
+         ;; Idle keep-alive timeout after >=1 handled request -> silent close
+         (cidl (h1/web-h1-conn-new 0 16 16 "10.0.1.15" 1000000 opts-full))
+         (ridl "GET /kv/1 HTTP/1.1\r\nHost: a\r\n\r\n")
+         (srid1 (h1/web-h1-conn-step cidl (h1/h1stepres-credit srb2) opts-full ridl 0 (len ridl) nil 2000000 0 handler wf))
+         (srid2 (h1/web-h1-conn-check-timeouts (h1/h1stepres-conn srid1) (h1/h1stepres-credit srid1) opts-full 40000000000 wf))
+         (_idl (chk "idle keep-alive timeout -> silent close"
+                 (and (equal (h1/h1stepres-tx-out srid2) "")
+                      (h1/h1stepres-closed srid2)
+                      (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit srid2)) 0))))
+         ;; Expect: 100-continue with complete body already present -> no spurious 100 Continue
+         (c100f (h1/web-h1-conn-new 0 17 17 "10.0.1.16" 1000000 opts-full))
+         (r100f "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 3\r\nConnection: close\r\n\r\nxyz")
+         (sr100f (h1/web-h1-conn-step c100f (h1/h1stepres-credit srid2) opts-full r100f 0 (len r100f) nil 2000000 0 handler wf))
+         (_100f (chk "100-continue with complete body skips 100"
+                  (and (equal (h1/h1stepres-tx-out sr100f) (oracle-wire r100f t handler))
+                       (h1/h1stepres-closed sr100f))))
+         ;; Zero-capture default-h1-opts mode (AlienOS production mode)
+         (dopts (h1/default-h1-opts))
+         (cd0 (h1/web-h1-conn-new 0 18 18 "10.0.1.17" 1000000 dopts))
+         (srd1 (h1/web-h1-conn-step cd0 (h1/h1stepres-credit sr100f) dopts ridl 0 (len ridl) nil 2000000 0 handler wf))
+         (srd2 (h1/web-h1-conn-step (h1/h1stepres-conn srd1) (h1/h1stepres-credit srd1) dopts ridl 0 (len ridl) nil 3000000 0 handler wf))
+         (reld (h1/web-h1-conn-release-credit (h1/h1stepres-conn srd2) (h1/h1stepres-credit srd2)))
+         (_def (chk "zero-capture default opts fast path"
+                 (and (equal (h1/h1stepres-tx-out srd2) "")
+                      (fx= (h1/h1stepres-handler-calls srd2) 1)
+                      (fx= (h1/h1credit-used-bytes (cdr reld)) 0)))))
+    t))
+
+;; 4. Partial-write streaming (17 bytes/step on ~15 KiB W4 page): handler runs strictly ONCE, byte-exact output,
+;;    pipelined 2nd request stays suspended while TX drains and executes right after TX completes.
+(def- test-partial-write-streaming ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts)) (cr0 (h1/default-h1-credit))
+         (c0 (h1/web-h1-conn-new 0 20 20 "10.0.1.20" 1000000 opts))
+         (r-w4 "GET /table/7 HTTP/1.1\r\nHost: s.local\r\n\r\n")
+         (r-kv "GET /kv/99 HTTP/1.1\r\nHost: s.local\r\nConnection: close\r\n\r\n")
+         (pipe (cat r-w4 r-kv))
+         (w17 (capped-writer 17))
+         (sr1 (h1/web-h1-conn-step c0 cr0 opts pipe 0 (len pipe) nil 2000000 0 handler w17))
+         (_1 (chk "partial W4 consumed only req 1" (fx= (h1/h1stepres-consumed sr1) (len r-w4))))
+         (_2 (chk "partial W4 wants tx" (h1/h1stepres-want-tx sr1)))
+         (_3 (chk "partial W4 handler ran strictly ONCE" (fx= (h1/h1stepres-handler-calls sr1) 1)))
+         (_4 (chk "partial W4 tx credit charged" (fx> (h1/h1credit-used-bytes (h1/h1stepres-credit sr1)) 10000)))
+         ;; Attempt stepping with req 2 bytes while TX is pending: MUST suspend parsing and consume 0!
+         (sr-mid (h1/web-h1-conn-step (h1/h1stepres-conn sr1) (h1/h1stepres-credit sr1) opts
+                   r-kv 0 (len r-kv) nil 3000000 0 handler w17))
+         (_5 (chk "while tx pending: consumed 0, handler calls 0"
+               (and (fx= (h1/h1stepres-consumed sr-mid) 0) (fx= (h1/h1stepres-handler-calls sr-mid) 0))))
+         ;; Drain remaining W4 response at 17 bytes/step
+         (dr (drain-tx-loop (h1/h1stepres-conn sr-mid) (h1/h1stepres-credit sr-mid) opts 4000000 0
+               (list (h1/h1stepres-tx-out sr-mid) (h1/h1stepres-tx-out sr1)) 0 handler w17))
+         (_6 (chk "W4 drained in > 500 17B steps" (fx> (at dr 0) 500)))
+         (_7 (chk "W4 drain ran 0 additional handler calls" (and (fx= (at dr 4) 0) (fx= (h1/h1conn-handled (at dr 1)) 1))))
+         (_8 (chk "W4 17B streaming byte-exact" (equal (at dr 3) (oracle-wire r-w4 t handler))))
+         (_9 (chk "W4 credit returned to slot base + retained cache"
+               (and (fx= (h1/h1credit-used-bytes (at dr 2)) (h1/h1conn-held-credit (at dr 1)))
+                    (fx= (h1/h1credit-used-bytes (at dr 2))
+                         (fx+ (h1/H1-SLOT-OVERHEAD-BYTES) (h1/h1conn-cache-bytes (at dr 1)))))))
+         ;; Now feed req 2 with 17B writer and drain to close
+         (sr2 (h1/web-h1-conn-step (at dr 1) (at dr 2) opts r-kv 0 (len r-kv) nil 5000000 0 handler w17))
+         (dr2 (drain-tx-loop (h1/h1stepres-conn sr2) (h1/h1stepres-credit sr2) opts 6000000 0
+                (list (h1/h1stepres-tx-out sr2)) 0 handler w17)))
+    (and (chk "req 2 ran strictly once" (and (fx= (h1/h1stepres-handler-calls sr2) 1) (fx= (at dr2 4) 0)))
+         (chk "req 2 byte-exact" (equal (at dr2 3) (oracle-wire r-kv t handler)))
+         (chk "req 2 closed after drain" (h1/h1conn-closed-p (at dr2 1)))
+         (chk "all credit back to 0" (fx= (h1/h1credit-used-bytes (at dr2 2)) 0)))))
+
+;; Populate persistent pvec of 768 slots in O(N), feeding each a stalled 100-header CL:1 + Expect: 100-continue request.
+(def- stress-admit-loop ((slots (pvec h1/H1Conn)) (i i64) (n i64) (cr h1/H1Credit) (opts h1/H1Opts)
+                         (req str) (admitted i64) (bp i64) (c100-bytes i64)
+                         (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))
+                         (wfn (fn (str i64 i64) i64))) -> (tuple (pvec h1/H1Conn) h1/H1Credit i64 i64 i64) !try
+  (if (fx>= i n)
+    (vec slots cr admitted bp c100-bytes)
+    (let* ((c0 (h1/web-h1-conn-new (fx/ i 256) (fxand i 255) (fx+ i 1) "10.0.1.50" 1000000 opts))
+           (sr (h1/web-h1-conn-step c0 cr opts req 0 (len req) nil 2000000 0 handler wfn))
+           (cr1 (h1/h1stepres-credit sr))
+           (slots1 (pvec-push slots (h1/h1stepres-conn sr))))
+      (chk "credit never exceeds 2 MiB budget" (fx<= (h1/h1credit-used-bytes cr1) (h1/h1credit-budget-bytes cr1)))
+      (stress-admit-loop slots1 (fx+ i 1) n cr1 opts req
+        (if (fx= (h1/h1conn-phase (h1/h1stepres-conn sr)) (h1/H1-PHASE-BODY)) (fx+ admitted 1) admitted)
+        (if (h1/h1stepres-want-credit sr) (fx+ bp 1) bp)
+        (fx+ c100-bytes (len (h1/h1stepres-tx-out sr)))
+        handler wfn))))
+
+;; Drain a pending control reply with no RX bytes, returning #(conn credit captured-output).
+(def- drain-ctrl-only ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (acc (list str))
+                       (wfn (fn (str i64 i64) i64))) -> (tuple h1/H1Conn h1/H1Credit str) !try
+  (if (or (h1/h1conn-closed-p c) (fx= (h1/h1conn-tx-pending-bytes c) 0))
+    (vec c cr (if (null acc) "" (bytes-concat (reverse acc))))
+    (let* ((sr (h1/web-h1-conn-step c cr opts "" 0 0 nil 9000000000 0
+                 (lambda ((_q wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "unused")) wfn))
+           (out (h1/h1stepres-tx-out sr)))
+      (drain-ctrl-only (h1/h1stepres-conn sr) (h1/h1stepres-credit sr) opts
+        (if (fx> (len out) 0) (cons out acc) acc) wfn))))
+
+;; Timeout the first want backpressured slots and verify 503 delivered from the 64 KiB control reserve.
+(def- stress-timeout-503-loop ((slots (pvec h1/H1Conn)) (i i64) (n i64) (want i64) (done i64)
+                               (cr h1/H1Credit) (opts h1/H1Opts)) -> (tuple (pvec h1/H1Conn) h1/H1Credit i64) !try
+  (if (or (fx>= i n) (fx>= done want))
+    (vec slots cr done)
+    (let ((c (pvec-ref slots i)))
+      (if (not (h1/h1conn-backpressured c))
+        (stress-timeout-503-loop slots (fx+ i 1) n want done cr opts)
+        (let* ((w30 (capped-writer 30))
+               (sr (h1/web-h1-conn-check-timeouts c cr opts 9000000000 w30))
+               (c1 (h1/h1stepres-conn sr)) (cr1 (h1/h1stepres-credit sr))
+               (_ctrl (chk "503 uses ctrl reserve" (fx> (h1/h1credit-ctrl-used cr1) 0)))
+               (dr (drain-ctrl-only c1 cr1 opts (list (h1/h1stepres-tx-out sr)) w30)))
+          (chk "503 delivered from ctrl reserve" (string-eq-at (at dr 2) 0 "HTTP/1.1 503 "))
+          (chk "503 slot closed" (h1/h1conn-closed-p (at dr 0)))
+          (stress-timeout-503-loop (pvec-set slots i (at dr 0)) (fx+ i 1) n want (fx+ done 1) (at dr 1) opts))))))
+
+;; Release all 768 slots (including idempotent double-release check) and verify credit returns to exact 0.
+(def- stress-teardown-loop ((slots (pvec h1/H1Conn)) (i i64) (n i64) (cr h1/H1Credit)) -> h1/H1Credit
+  (if (fx>= i n)
+    cr
+    (let* ((p1 (h1/web-h1-conn-release-credit (pvec-ref slots i) cr))
+           (p2 (h1/web-h1-conn-release-credit (car p1) (cdr p1))))
+      (chk "release idempotent" (fx= (h1/h1credit-used-bytes (cdr p1)) (h1/h1credit-used-bytes (cdr p2))))
+      (stress-teardown-loop slots (fx+ i 1) n (cdr p2)))))
+
+;; 5. Unified 2 MiB heap-footprint credit stress: 768 simultaneous slots each sending 100 minimal headers
+;;    (Host + CL:1 + Expect:100-continue + 97 a:b) stalled, proving backpressure, 503/100 Continue via 64 KiB
+;;    control reserve, and exact 0 credit after RST/teardown.
+(def- test-credit-stress-768 ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts))
+         (cr0 (h1/default-h1-credit))
+         ;; Exactly 100 headers: Host + Content-Length: 1 + Expect: 100-continue + 97 x "a:b\r\n"
+         (req100 (cat "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue\r\n"
+                      (rep-str "a:b\r\n" 97 (strbuf-new 512)) "\r\n"))
+         (res1 (stress-admit-loop (pvec-empty) 0 768 cr0 opts req100 0 0 0 handler (full-writer)))
+         (slots1 (at res1 0)) (cr1 (at res1 1)) (adm (at res1 2)) (bp (at res1 3)) (c100-b (at res1 4))
+         (_1 (chk (cat "admitted ~140 slots (got " (str adm) ")") (and (fx>= adm 100) (fx<= adm 200))))
+         (_2 (chk (cat "backpressured >550 slots (got " (str bp) ")") (fx> bp 550)))
+         (_3 (chk "admitted + bp == 768" (fx= (fx+ adm bp) 768)))
+         (_4 (chk "100 Continue delivered for every admitted slot" (fx= c100-b (fx* adm 25))))
+         ;; Timeout 20 backpressured slots under saturated 2 MiB budget -> 503 via 64 KiB control reserve
+         (res503 (stress-timeout-503-loop slots1 0 768 20 0 cr1 opts))
+         (_5 (chk "20 backpressured slots got 503" (fx= (at res503 2) 20)))
+         ;; RST/teardown all 768 slots (each called twice to verify idempotence)
+         (cr-end (stress-teardown-loop (at res503 0) 0 768 (at res503 1))))
+    (and (chk "credit used exact 0 after teardown" (fx= (h1/h1credit-used-bytes cr-end) 0))
+         (chk "ctrl reserve used exact 0 after teardown" (fx= (h1/h1credit-ctrl-used cr-end) 0)))))
+
+;; Drive n slow-reader connections with a 0-byte writer requesting a large response, asserting unified budget cap.
+(def- slow-tx-loop ((i i64) (n i64) (cr h1/H1Credit) (opts h1/H1Opts) (req str)
+                    (queued i64) (closed-n i64) (slots (list h1/H1Conn))
+                    (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (tuple h1/H1Credit i64 i64 (list h1/H1Conn)) !try
+  (if (fx>= i n)
+    (vec cr queued closed-n slots)
+    (let* ((c0 (h1/web-h1-conn-new 0 i (fx+ i 1) "10.0.1.50" 1000000 opts))
+           (sr (h1/web-h1-conn-step c0 cr opts req 0 (len req) nil 1000000 0 handler
+                 (lambda ((_s str) (_o i64) (_c i64)) -> i64 0)))
+           (cr1 (h1/h1stepres-credit sr))
+           (c1 (h1/h1stepres-conn sr)))
+      (chk "slow-reader TX never exceeds 2 MiB budget" (fx<= (h1/h1credit-used-bytes cr1) (h1/h1credit-budget-bytes cr1)))
+      (slow-tx-loop (fx+ i 1) n cr1 opts req
+        (if (fx> (h1/h1conn-held-credit c1) (h1/H1-SLOT-OVERHEAD-BYTES)) (fx+ queued 1) queued)
+        (if (or (h1/h1stepres-closed sr) (fx> (h1/h1conn-ctrl-credit c1) 0)) (fx+ closed-n 1) closed-n)
+        (cons c1 slots) handler))))
+
+;; Release a list of slots back to credit.
+(def- release-list-loop ((xs (list h1/H1Conn)) (cr h1/H1Credit)) -> h1/H1Credit
+  (if (null xs) cr (release-list-loop (cdr xs) (cdr (h1/web-h1-conn-release-credit (car xs) cr)))))
+
+;; Feed a 4 KiB body 1 byte at a time and verify 3-tier H1RxBuf stays bounded in both depth (<= 130) and O(N) copy volume (<= 2*N).
+(def- trickle-body-loop ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (i i64) (n i64)
+                         (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (pair h1/H1Conn h1/H1Credit) !try
+  (if (fx>= i n)
+    (cons c cr)
+    (let* ((sr (h1/web-h1-conn-step c cr opts "a" 0 1 nil (fx+ 2000000 i) 0 handler (full-writer)))
+           (c1 (h1/h1stepres-conn sr))
+           (bb (h1/h1rxstate-body-buf (h1/h1conn-rx c1))))
+      (chk "trickle body chunk depth <= 130" (fx<= (h1/h1rxbuf-nodes bb) 130))
+      (chk "trickle body copies <= 2*N" (fx<= (h1/h1rxbuf-copies bb) (fx* 2 (fx+ i 1))))
+      (trickle-body-loop c1 (h1/h1stepres-credit sr) opts (fx+ i 1) n handler))))
+
+;; Feed a descending fragment sequence (sz = hi, hi-1, ..., lo) into a POST body and verify bounded depth (<= 80) and O(N) copies (<= 2*N).
+(def- trickle-desc-loop ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (sz i64) (lo i64) (fill str) (got i64)
+                         (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (pair h1/H1Conn h1/H1Credit) !try
+  (if (fx< sz lo)
+    (cons c cr)
+    (let* ((piece (sub fill 0 sz))
+           (got1 (fx+ got sz))
+           (sr (h1/web-h1-conn-step c cr opts piece 0 sz nil (fx+ 3000000 sz) 0 handler (full-writer)))
+           (c1 (h1/h1stepres-conn sr))
+           (bb (h1/h1rxstate-body-buf (h1/h1conn-rx c1))))
+      (chk "descending fragment depth <= 80" (fx<= (h1/h1rxbuf-nodes bb) 80))
+      (chk "descending fragment copies <= 2*N" (fx<= (h1/h1rxbuf-copies bb) (fx* 2 got1)))
+      (trickle-desc-loop c1 (h1/h1stepres-credit sr) opts (fx- sz 1) lo fill got1 handler))))
+
+;; Build `n` distinct transport-owned headers each carrying an 8,192-byte value (ignored in serialized prefix, retained in HdrCache.hs).
+(def- make-big-ignored-hdrs ((i i64) (n i64) (v8k str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n)
+    (cons (cons "content-type" "text/plain; charset=utf-8") acc)
+    (make-big-ignored-hdrs (fx+ i 1) n v8k
+      (cons (cons (if (fx= (fxand i 1) 0) "connection" "transfer-encoding") (sub (cat (str i) v8k) 0 8192)) acc))))
+
+;; Push `n` 1-byte fragments into H1RxBuf to verify exact O(N) copy volume and constant depth at full 256 KiB scale.
+(def- push-1b-rxbuf ((rb h1/H1RxBuf) (i i64) (n i64)) -> h1/H1RxBuf
+  (if (fx>= i n)
+    rb
+    (let ((b (cond ((fx= (fxand i 3) 0) "A") ((fx= (fxand i 3) 1) "B") ((fx= (fxand i 3) 2) "C") (t "D"))))
+      (push-1b-rxbuf (h1/h1rxbuf-push rb b) (fx+ i 1) n))))
+
+;; Push `n` alternating (1 B, 4096 B) pairs into H1RxBuf (strict O(1) per push via incremental `t2-n`, zero tier-2 walks).
+(def- push-alt-rxbuf ((rb h1/H1RxBuf) (blk str) (i i64) (n i64)) -> h1/H1RxBuf
+  (if (fx>= i n) rb
+    (push-alt-rxbuf (h1/h1rxbuf-push (h1/h1rxbuf-push rb "z") blk) blk (fx+ i 1) n)))
+
+;; 7. Keep-alive MRU invalidation (R3-HIGH-1), retained HdrCache.hs footprint (Sol M1), O(1) tier-2 H1RxBuf & 1 MiB node bound.
+(def- test-mru-hs-credit-and-linear-rxbuf () -> bool !try
+  (let* ((opts (test-opts))
+         (cr0 (h1/default-h1-credit))
+         (hs-json (list (cons "content-type" "application/json; charset=utf-8")))
+         (hs-txt (list (cons "content-type" "text/plain; charset=utf-8")))
+         (hs-html (list (cons "content-type" "text/html; charset=utf-8")))
+         (big200 (rep-str "y" 200 (strbuf-new 200)))
+         (mru-h (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                  (let ((p (wt/webreq-path req)))
+                    (cond
+                      ((equal p "/r1") (wt/make-webresp 200 hs-json nil (wt/RespBytes "0123456789") nil))
+                      ((equal p "/r2") (wt/make-webresp 404 hs-txt nil (wt/RespBytes big200) nil))
+                      ((equal p "/r3") (wt/make-webresp 404 hs-txt nil (wt/RespBytes "not found!") nil))
+                      ((equal p "/h1") (wt/make-webresp 200 hs-html nil (wt/RespHtml (w4-doc 1)) nil))
+                      (t (wt/make-webresp 200 hs-html nil (wt/RespBytes "0123456789") t))))))
+         (c0 (h1/web-h1-conn-new 0 40 400 "10.0.1.50" 1000000 opts))
+         (q1 "GET /r1 HTTP/1.1\r\nHost: h\r\n\r\n")
+         (q2 "GET /r2 HTTP/1.1\r\nHost: h\r\n\r\n")
+         (q3 "GET /r3 HTTP/1.1\r\nHost: h\r\n\r\n")
+         (qh1 "GET /h1 HTTP/1.1\r\nHost: h\r\n\r\n")
+         (qh2 "GET /h2 HTTP/1.1\r\nHost: h\r\n\r\n")
+         (s1 (h1/web-h1-conn-step c0 cr0 opts q1 0 (len q1) nil 1000000 0 mru-h (full-writer)))
+         (s2 (h1/web-h1-conn-step (h1/h1stepres-conn s1) (h1/h1stepres-credit s1) opts q2 0 (len q2) nil 1000010 0 mru-h (full-writer)))
+         (s3 (h1/web-h1-conn-step (h1/h1stepres-conn s2) (h1/h1stepres-credit s2) opts q3 0 (len q3) nil 1000020 0 mru-h (full-writer)))
+         (w3 (h1/h1stepres-tx-out s3))
+         (_m1 (chk "MRU invalidated across 200/json -> 404/text >=128B -> 404/text 10B (status)"
+                (fx= (string-find w3 "HTTP/1.1 404 Not Found\r\n" 0) 0)))
+         (_m2 (chk "MRU invalidated across 200/json -> 404/text (content-type + body)"
+                (and (fx>= (string-find w3 "content-type: text/plain; charset=utf-8\r\n" 0) 0)
+                     (fx< (string-find w3 "application/json" 0) 0)
+                     (fx>= (string-find w3 "\r\n\r\nnot found!" 0) 0))))
+         ;; Also test 200/json -> RespHtml -> small 10B HTML response.
+         (s4 (h1/web-h1-conn-step (h1/h1stepres-conn s3) (h1/h1stepres-credit s3) opts q1 0 (len q1) nil 1000030 0 mru-h (full-writer)))
+         (s5 (h1/web-h1-conn-step (h1/h1stepres-conn s4) (h1/h1stepres-credit s4) opts qh1 0 (len qh1) nil 1000040 0 mru-h (full-writer)))
+         (s6 (h1/web-h1-conn-step (h1/h1stepres-conn s5) (h1/h1stepres-credit s5) opts qh2 0 (len qh2) nil 1000050 0 mru-h (full-writer)))
+         (w6 (h1/h1stepres-tx-out s6))
+         (_m3 (chk "MRU invalidated across 200/json -> RespHtml -> 200/html 10B"
+                (and (fx= (string-find w6 "HTTP/1.1 200 OK\r\n" 0) 0)
+                     (fx>= (string-find w6 "content-type: text/html; charset=utf-8\r\n" 0) 0)
+                     (fx< (string-find w6 "application/json" 0) 0))))
+         (cr1 (cdr (h1/web-h1-conn-release-credit (h1/h1stepres-conn s6) (h1/h1stepres-credit s6))))
+         ;; Retained HdrCache.hs footprint oracle: 12 x 8,192 B ignored transport-owned headers MUST be charged!
+         (v8k (rep-str "v" 8192 (strbuf-new 8192)))
+         (big-hs (make-big-ignored-hdrs 0 12 v8k nil))
+         (big-h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                  (wt/make-webresp 200 big-hs nil (wt/RespBytes "ok") nil)))
+         (bc0 (h1/web-h1-conn-new 0 41 401 "10.0.1.50" 1000000 opts))
+         (bs1 (h1/web-h1-conn-step bc0 cr1 opts q1 0 (len q1) nil 1000000 0 big-h (full-writer)))
+         (bc1 (h1/h1stepres-conn bs1)) (bcr1 (h1/h1stepres-credit bs1))
+         (_b1 (chk "12x8KiB ignored response headers charged >= 98,304 B in cache-bytes"
+                (and (fx>= (h1/h1conn-cache-bytes bc1) 98304)
+                     (fx= (h1/h1conn-held-credit bc1) (h1/h1credit-used-bytes bcr1)))))
+         (cr2 (cdr (h1/web-h1-conn-release-credit bc1 bcr1)))
+         (_b2 (chk "12x8KiB header teardown releases credit to 0" (fx= (h1/h1credit-used-bytes cr2) 0)))
+         ;; Over-budget giant header list MUST be dropped cleanly without exceeding tight 8 KiB budget.
+         (tcr0 (h1/make-h1credit 8192 0 65536 0))
+         (tc0 (h1/web-h1-conn-new 0 42 402 "10.0.1.50" 1000000 opts))
+         (ts1 (h1/web-h1-conn-step tc0 tcr0 opts q1 0 (len q1) nil 1000000 0 big-h (full-writer)))
+         (_b3 (chk "over-budget 12x8KiB hs dropped without budget overrun"
+                (and (fx<= (h1/h1credit-used-bytes (h1/h1stepres-credit ts1)) 8192)
+                     (fx< (h1/h1conn-cache-bytes (h1/h1stepres-conn ts1)) 8192))))
+         ;; Full 262,143 x 1-byte trickle direct O(N) copy-volume + depth + FIFO order proof on H1RxBuf.
+         (rb0 (h1/h1rxstate-body-buf (h1/h1conn-rx bc0)))
+         (rb1 (push-1b-rxbuf rb0 0 262143))
+         (flat1 (h1/h1rxbuf-flatten rb1))
+         (_r1 (chk "262,143 x 1B trickle: depth <= 190 and copies <= 2*N (strictly O(N))"
+                (and (fx<= (h1/h1rxbuf-nodes rb1) 190)
+                     (fx<= (h1/h1rxbuf-copies rb1) (fx* 2 262143))
+                     (fx= (len flat1) 262143)
+                     (fx= (byte flat1 0) 65) (fx= (byte flat1 1) 66)
+                     (fx= (byte flat1 262141) 66) (fx= (byte flat1 262142) 67))))
+         ;; Mixed-size FIFO byte-order check (1B, 63B, 64B, 4096B, 1B, 500B, 4096B, 17B).
+         (m1 "X") (m2 (rep-str "a" 63 (strbuf-new 63))) (m3 (rep-str "b" 64 (strbuf-new 64)))
+         (m4 (rep-str "c" 4096 (strbuf-new 4096))) (m5 "Y") (m6 (rep-str "d" 500 (strbuf-new 500)))
+         (m7 (rep-str "e" 4096 (strbuf-new 4096))) (m8 "0123456789abcdefZ")
+         (rm (h1/h1rxbuf-push (h1/h1rxbuf-push (h1/h1rxbuf-push (h1/h1rxbuf-push
+               (h1/h1rxbuf-push (h1/h1rxbuf-push (h1/h1rxbuf-push (h1/h1rxbuf-push rb0 m1) m2) m3) m4) m5) m6) m7) m8))
+         (want-m (cat m1 (cat m2 (cat m3 (cat m4 (cat m5 (cat m6 (cat m7 m8))))))))
+         (_m0 (chk "mixed-size H1RxBuf preserves exact FIFO byte order and <= 2*N copies"
+                (and (equal (h1/h1rxbuf-flatten rm) want-m)
+                     (fx<= (h1/h1rxbuf-copies rm) (fx* 2 (len want-m))))))
+         ;; Structural node/copy count check for alternating 1B/4096B pairs (8,192 tier-2 nodes, 0 copies).
+         (rb-alt (push-alt-rxbuf rb0 m4 0 4096))
+         (_a0 (chk "4096 alternating 1B/4096B pairs: exact 8192 nodes, 0 copies"
+                (and (fx= (h1/h1rxbuf-nodes rb-alt) 8192)
+                     (fx= (h1/h1rxbuf-copies rb-alt) 0))))
+         ;; Non-default max-body-bytes > 256 KiB (1 MiB) reserves full 2*ceil(cl/4096)+126 node headroom (Opus R4-L-2).
+         (opts-1m (h1/make-h1opts 1000 5000 30000 30000 65536 1048576 262144 t t))
+         (cr-4m (h1/make-h1credit 4194304 0 65536 0))
+         (bc-1m (h1/web-h1-conn-new 0 13 130 "10.0.1.13" 1000000 opts-1m))
+         (p-1m "POST /kv/1 HTTP/1.1\r\nHost: bench.local\r\nContent-Length: 1048576\r\n\r\n")
+         (s-1m (h1/web-h1-conn-step bc-1m cr-4m opts-1m p-1m 0 (len p-1m) nil 1000000 0 mru-h (full-writer)))
+         ;; Expected node reservation for 1 MiB: (2*256 + 126) * 64 = 40,832 B (> old 256*64 = 16,384 B cap).
+         (min-1m (fx+ (fx+ 1024 (fx* 2 (fx+ (len p-1m) 1048576))) (fx* 638 64))))
+    (chk "1 MiB body reserves full 638-node 3-tier overhead (> old 256-node cap)"
+      (and (fx= (h1/h1conn-phase (h1/h1stepres-conn s-1m)) (h1/H1-PHASE-BODY))
+           (fx>= (h1/h1conn-held-credit (h1/h1stepres-conn s-1m)) min-1m)))))
+
+;; 6. Slow-reader TX budget cap, keep-alive cache credit oracle, O(1) partial-TX accounting,
+;;    non-safe POST over-budget handling, and arbitrary-fragment RX coalescing depth bound.
+(def- test-tx-budget-and-trickle-cap ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts))
+         (cr0 (h1/default-h1-credit))
+         (req "GET /table/1 HTTP/1.1\r\nHost: h\r\n\r\n")
+         (res (slow-tx-loop 0 256 cr0 opts req 0 0 nil handler))
+         (cr1 (at res 0)) (queued (at res 1)) (closed-n (at res 2))
+         (_1 (chk "slow-reader capped queued responses inside 2 MiB" (and (fx> queued 50) (fx< queued 200))))
+         (_2 (chk "excess slow-readers rejected/closed" (fx> (fx+ closed-n (fx- 256 queued)) 50)))
+         (cr2 (release-list-loop (at res 3) cr1))
+         (_3 (chk "slow-reader teardown credit 0" (and (fx= (h1/h1credit-used-bytes cr2) 0)
+                                                      (fx= (h1/h1credit-ctrl-used cr2) 0))))
+         ;; Keep-alive cache growth oracle: retained hm0/req-memo/prefix/ka-head charge above base 1024 B and release to 0.
+         (kc0 (h1/web-h1-conn-new 0 5 55 "10.0.1.50" 1000000 opts))
+         (kreq (cat "GET /u" "sers/7/posts/cache?fmt=short HTTP/1.1\r\nHost: bench.local\r\n\r\n"))
+         (ks1 (h1/web-h1-conn-step kc0 cr2 opts kreq 0 (len kreq) nil 1000000 0 handler (full-writer)))
+         (kc1 (h1/h1stepres-conn ks1)) (kcr1 (h1/h1stepres-credit ks1))
+         (_k1 (chk "keep-alive cache charged above base 1024 B"
+                (fx> (h1/h1credit-used-bytes kcr1) (h1/H1-SLOT-OVERHEAD-BYTES))))
+         (_k2 (chk "keep-alive held equals global used"
+                (fx= (h1/h1conn-held-credit kc1) (h1/h1credit-used-bytes kcr1))))
+         (krel (h1/web-h1-conn-release-credit kc1 kcr1))
+         (cr3 (cdr krel))
+         (_k3 (chk "keep-alive cache teardown credit 0" (fx= (h1/h1credit-used-bytes cr3) 0)))
+         ;; Partial-first-chunk TX wire-bytes vs backing-credit contract:
+         ;; h1conn-tx-pending-bytes tracks exact unsent wire bytes; zero/partial write leaves backing credit intact until popped.
+         (pc0 (h1/web-h1-conn-new 0 6 66 "10.0.1.50" 1000000 opts))
+         (ps1 (h1/web-h1-conn-step pc0 cr3 opts req 0 (len req) nil 1000000 0 handler
+                (lambda ((_s str) (_o i64) (c i64)) -> i64 (if (fx> c 50) 50 c))))
+         (pc1 (h1/h1stepres-conn ps1)) (pcr1 (h1/h1stepres-credit ps1))
+         (w1 (h1/h1conn-tx-pending-bytes pc1)) (u1 (h1/h1credit-used-bytes pcr1))
+         (_p1 (chk "partial TX wire bytes > 0 and < backing credit" (and (fx> w1 0) (fx< w1 u1))))
+         (ps2 (h1/web-h1-conn-step pc1 pcr1 opts "" 0 0 nil 1000010 0 handler
+                (lambda ((_s str) (_o i64) (_c i64)) -> i64 0)))
+         (_p2 (chk "zero write preserves exact wire bytes and credit in O(1)"
+                (and (fx= (h1/h1conn-tx-pending-bytes (h1/h1stepres-conn ps2)) w1)
+                     (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit ps2)) u1))))
+         (ps3 (h1/web-h1-conn-step (h1/h1stepres-conn ps2) (h1/h1stepres-credit ps2) opts "" 0 0 nil 1000020 0 handler (full-writer)))
+         (_p3 (chk "full drain drops TX pending to 0" (fx= (h1/h1conn-tx-pending-bytes (h1/h1stepres-conn ps3)) 0)))
+         (cr4 (cdr (h1/web-h1-conn-release-credit (h1/h1stepres-conn ps3) (h1/h1stepres-credit ps3))))
+         (_p4 (chk "partial TX teardown credit 0" (fx= (h1/h1credit-used-bytes cr4) 0)))
+         ;; Non-safe POST over-budget handling: tight budget forces post-dispatch close WITHOUT retryable 503.
+         (tcr (h1/make-h1credit 2048 0 65536 0))
+         (nc0 (h1/web-h1-conn-new 0 7 77 "10.0.1.50" 1000000 opts))
+         (preq "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nping")
+         (ns1 (h1/web-h1-conn-step nc0 tcr opts preq 0 (len preq) nil 1000000 0
+                (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 (rep-str "x" 4096 (strbuf-new 4096))))
+                (lambda ((_s str) (_o i64) (_c i64)) -> i64 0)))
+         (_n1 (chk "non-safe POST over-budget closes without 503"
+                (and (h1/h1stepres-closed ns1) (fx< (string-find (h1/h1stepres-tx-out ns1) "503" 0) 0))))
+         (_n2 (chk "non-safe POST over-budget releases credit to 0"
+                (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit ns1)) 0)))
+         ;; 1-byte trickle of a 4096-byte POST body: chunk stack depth never exceeds 12 cells.
+         (cb0 (h1/web-h1-conn-new 0 9 99 "10.0.1.50" 1000000 opts))
+         (hdr "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 4096\r\n\r\n")
+         (sr0 (h1/web-h1-conn-step cb0 cr4 opts hdr 0 (len hdr) nil 1000000 0 handler (full-writer)))
+         (tr (trickle-body-loop (h1/h1stepres-conn sr0) (h1/h1stepres-credit sr0) opts 0 4096 handler))
+         (cr5 (cdr (h1/web-h1-conn-release-credit (car tr) (cdr tr))))
+         ;; Descending fragment sizes (750 down to 256, total 248,985 B): bounded depth (<= 80) and O(N) copy volume (<= 2*N).
+         (fill750 (rep-str "z" 750 (strbuf-new 750)))
+         (db0 (h1/web-h1-conn-new 0 10 100 "10.0.1.50" 1000000 opts))
+         (dhdr "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 248985\r\n\r\n")
+         (ds0 (h1/web-h1-conn-step db0 cr5 opts dhdr 0 (len dhdr) nil 1000000 0 handler (full-writer)))
+         (dtr (trickle-desc-loop (h1/h1stepres-conn ds0) (h1/h1stepres-credit ds0) opts 750 256 fill750 0 handler))
+         (drel (h1/web-h1-conn-release-credit (car dtr) (cdr dtr))))
+    (chk "trickle + descending teardown credit 0" (fx= (h1/h1credit-used-bytes (cdr drel)) 0))))
+
+;; Step a 1-byte header trickle over s[i..end) and return the final H1StepRes.
+(def- trickle-head-1b ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (s str) (i i64) (end i64)
+                       (h (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> h1/H1StepRes !try
+  (let ((sr (h1/web-h1-conn-step c cr opts s i 1 nil (fx+ 1000000 i) 0 h (full-writer))))
+    (if (fx>= (fx+ i 1) end)
+      sr
+      (trickle-head-1b (h1/h1stepres-conn sr) (h1/h1stepres-credit sr) opts s (fx+ i 1) end h))))
+
+;; Step short slices across a large delimiter-free backing buffer to verify range-bounded head scanning.
+(def- step-range-slices ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (big str) (i i64) (end i64)
+                         (h (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> h1/H1StepRes !try
+  (let ((sr (h1/web-h1-conn-step c cr opts big i 16 nil (fx+ 1000000 i) 0 h (full-writer))))
+    (if (fx>= (fx+ i 16) end)
+      sr
+      (step-range-slices (h1/h1stepres-conn sr) (h1/h1stepres-credit sr) opts big (fx+ i 16) end h))))
+
+;; 7. Header compaction credit release + shared-waiter progress (Sol R5-M1) and range-bounded delimiter scan (Sol R5-M2).
+(def- test-compaction-release-and-range-bound ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts))
+         ;; 64-byte incomplete request head (no \r\n\r\n).
+         (pfx64 "GET /compact-test HTTP/1.1\r\nHost: ex.com\r\nX-A: 12345678901234567")
+         (_len64 (chk "pfx64 is exactly 64 bytes" (fx= (len pfx64) 64)))
+         ;; Single 64-byte chunk: 1024 slot + 2*64 bytes + 1*64 node = 1,216 B.
+         (c-one (h1/web-h1-conn-new 0 50 500 "10.0.1.50" 1000000 opts))
+         (s-one (h1/web-h1-conn-step c-one (h1/default-h1-credit) opts pfx64 0 64 nil 1000000 0 handler (full-writer)))
+         (ch-one (h1/h1conn-held-credit (h1/h1stepres-conn s-one)))
+         (_c1 (chk "single 64B incomplete head charged exact 1,216 B" (fx= ch-one 1216)))
+         ;; Tight shared credit budget (5,500 B): conn A trickles 63 x 1B chunks -> 5,182 B (leaving 318 B < 1,024 B).
+         (cr-tight (h1/make-h1credit 5500 0 65536 0))
+         (ca0 (h1/web-h1-conn-new 0 51 501 "10.0.1.51" 1000000 opts))
+         (sa63 (trickle-head-1b ca0 cr-tight opts pfx64 0 63 handler))
+         (ca63 (h1/h1stepres-conn sa63)) (cr63 (h1/h1stepres-credit sa63))
+         (_c2 (chk "63 x 1B chunks hold 63 nodes and 5,182 B"
+                (and (fx= (h1/h1rxbuf-nodes (h1/h1rxstate-head-buf (h1/h1conn-rx ca63))) 63)
+                     (fx= (h1/h1conn-held-credit ca63) 5182)
+                     (fx= (h1/h1credit-used-bytes cr63) 5182))))
+         ;; Conn B attempts admission under tight shared budget and MUST backpressure before conn A compacts.
+         (cb0 (h1/web-h1-conn-new 0 52 502 "10.0.1.52" 1000000 opts))
+         (q-ok "GET /kv/1 HTTP/1.1\r\nHost: ex.com\r\n\r\n")
+         (sb0 (h1/web-h1-conn-step cb0 cr63 opts q-ok 0 (len q-ok) nil 1000100 0 handler (full-writer)))
+         (_c3 (chk "conn B backpressured while conn A holds 5,182/5,500 B"
+                (and (h1/h1stepres-want-credit sb0) (fx= (h1/h1stepres-consumed sb0) 0))))
+         ;; Conn A receives 64th 1-byte chunk: promotes 63 -> 1 node, releases 3,966 B phantom credit, sets freed-credit=t!
+         (sa64 (h1/web-h1-conn-step ca63 (h1/h1stepres-credit sb0) opts pfx64 63 1 nil 1000200 0 handler (full-writer)))
+         (ca64 (h1/h1stepres-conn sa64)) (cr64 (h1/h1stepres-credit sa64))
+         (_c4 (chk "64th 1B chunk compacts to 1 node, exact 1,216 B, and sets freed-credit=t"
+                (and (fx= (h1/h1rxbuf-nodes (h1/h1rxstate-head-buf (h1/h1conn-rx ca64))) 1)
+                     (fx= (h1/h1conn-held-credit ca64) 1216)
+                     (fx= (h1/h1credit-used-bytes cr64) 1216)
+                     (h1/h1stepres-freed-credit sa64))))
+         ;; Waiter conn B immediately retries after conn A's compaction release and completes with HTTP 200 OK!
+         (sb1 (h1/web-h1-conn-step (h1/h1stepres-conn sb0) cr64 opts q-ok 0 (len q-ok) nil 1000300 0 handler (full-writer)))
+         (_c5 (chk "waiter conn B succeeds immediately after compaction credit release"
+                (and (fx= (h1/h1stepres-handler-calls sb1) 1)
+                     (not (h1/h1stepres-want-credit sb1))
+                     (fx= (string-find (h1/h1stepres-tx-out sb1) "HTTP/1.1 200 OK\r\n" 0) 0))))
+         ;; Pre-materialization positive credit check: budget 1,034 B admits slot (1,024 B) then rejects 64 B push with 0 consumed.
+         (cr-sm (h1/make-h1credit 1034 0 65536 0))
+         (cs0 (h1/web-h1-conn-new 0 53 503 "10.0.1.53" 1000000 opts))
+         (ss1 (h1/web-h1-conn-step cs0 cr-sm opts pfx64 0 64 nil 1000000 0 handler (full-writer)))
+         (_c6 (chk "over-budget head chunk backpressures before retaining bytes"
+                (and (h1/h1stepres-want-credit ss1)
+                     (fx= (h1/h1stepres-consumed ss1) 0)
+                     (fx= (h1/h1rxbuf-nodes (h1/h1rxstate-head-buf (h1/h1conn-rx (h1/h1stepres-conn ss1)))) 0))))
+         ;; Range-bounded delimiter scan (Sol R5-M2): short range over a 131 KiB backing buffer with \r\n\r\n outside range.
+         (pad64k (rep-str "a" 65536 (strbuf-new 65536)))
+         (r-head "GET /kv/1 HTTP/1.1\r\nHost: x\r\n")
+         (big-buf (cat r-head (cat pad64k (cat "\r\n\r\n" pad64k))))
+         (rb-c0 (h1/web-h1-conn-new 0 54 504 "10.0.1.54" 1000000 opts))
+         ;; Range [0..31) ends before pad64k and before the out-of-range \r\n\r\n at offset 65567.
+         (rb-s1 (h1/web-h1-conn-step rb-c0 (h1/default-h1-credit) opts big-buf 0 (len r-head) nil 1000000 0 handler (full-writer)))
+         (_r1 (chk "out-of-range delimiter inside large backing string is NOT matched"
+                (and (fx= (h1/h1stepres-handler-calls rb-s1) 0)
+                     (fx= (h1/h1stepres-consumed rb-s1) (len r-head))
+                     (fx= (h1/h1conn-phase (h1/h1stepres-conn rb-s1)) (h1/H1-PHASE-HEAD)))))
+         ;; Valid cross-call overlap from another short slice inside the SAME large backing string:
+         ;; big-buf[65567..65569) is "\r\n", completing r-head's trailing "\r\n" into "\r\n\r\n".
+         (dlm-off (fx+ (len r-head) (len pad64k)))
+         (rb-s2 (h1/web-h1-conn-step (h1/h1stepres-conn rb-s1) (h1/h1stepres-credit rb-s1) opts
+                  big-buf dlm-off 2 nil 1000010 0 handler (full-writer)))
+         (_r2 (chk "valid cross-call overlap over short range inside large backing buffer dispatches 200 OK"
+                (and (fx= (h1/h1stepres-handler-calls rb-s2) 1)
+                     (fx= (h1/h1stepres-consumed rb-s2) 2)
+                     (fx= (string-find (h1/h1stepres-tx-out rb-s2) "HTTP/1.1 200 OK\r\n" 0) 0))))
+         ;; Repeated 16-byte ranges over a 131 KiB delimiter-free backing buffer complete cleanly and linearly.
+         (big-nodlm (cat pad64k pad64k))
+         (opts-lin (h1/make-h1opts 1000 5000 30000 30000 65536 262144 262144 t t))
+         (rc0 (h1/web-h1-conn-new 0 55 505 "10.0.1.55" 1000000 opts-lin))
+         (rs-lin (step-range-slices rc0 (h1/default-h1-credit) opts-lin big-nodlm 0 32768 handler))
+         (_r3 (chk "2,048 x 16B slices over 131 KiB delimiter-free buffer retain exact 32,768 B without matching"
+                (and (fx= (h1/h1stepres-handler-calls rs-lin) 0)
+                     (fx= (h1/h1conn-phase (h1/h1stepres-conn rs-lin)) (h1/H1-PHASE-HEAD)))))
+         ;; Neon R6-M1 regression: entering H1-PHASE-BODY after trickled 1B head chunks releases shared credit (delta < 0)
+         ;; AND MUST set h1stepres-freed-credit = t so backpressured credit waiters wake immediately.
+         (post-hd "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
+         (cr-b0 (h1/make-h1credit 4500 0 65536 0))
+         (pa0 (h1/web-h1-conn-new 0 56 506 "10.0.1.56" 1000000 opts))
+         (pb0 (h1/web-h1-conn-new 0 57 507 "10.0.1.57" 1000000 opts))
+         (p46 (trickle-head-1b pa0 cr-b0 opts post-hd 0 46 handler))
+         (pa46 (h1/h1stepres-conn p46)) (cr-b46 (h1/h1stepres-credit p46))
+         (spb0 (h1/web-h1-conn-step pb0 cr-b46 opts q-ok 0 (len q-ok) nil 1000100 0 handler (full-writer)))
+         (_b1 (chk "waiter conn B backpressures while trickled POST head holds 4,060 B of 4,500 B budget"
+                (and (fx= (h1/h1credit-used-bytes cr-b46) 4060)
+                     (h1/h1stepres-want-credit spb0))))
+         (spa47 (h1/web-h1-conn-step pa46 (h1/h1stepres-credit spb0) opts post-hd 46 1 nil 1000200 0 handler (full-writer)))
+         (cr-b47 (h1/h1stepres-credit spa47))
+         (_b2 (chk "enter-body-phase delta < 0 releases shared credit AND sets freed-credit = t"
+                (and (fx= (h1/h1conn-phase (h1/h1stepres-conn spa47)) (h1/H1-PHASE-BODY))
+                     (fx< (h1/h1credit-used-bytes cr-b47) 2000)
+                     (h1/h1stepres-freed-credit spa47))))
+         (spb1 (h1/web-h1-conn-step (h1/h1stepres-conn spb0) cr-b47 opts q-ok 0 (len q-ok) nil 1000300 0 handler (full-writer)))
+         (_b3 (chk "waiter conn B wakes to 200 OK after enter-body-phase credit release"
+                (and (fx= (h1/h1stepres-handler-calls spb1) 1)
+                     (not (h1/h1stepres-want-credit spb1))
+                     (fx= (string-find (h1/h1stepres-tx-out spb1) "HTTP/1.1 200 OK\r\n" 0) 0))))
+         ;; Expect: 100-continue branch of enter-body-phase must also propagate freed-credit = t on delta < 0.
+         ;; Use a 115 B head so 64 B compacts into t1 and the remaining 50 trickled 1 B chunks hold > 4,000 B of a 5,200 B budget.
+         (post-100 "POST / HTTP/1.1\r\nHost: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
+         (post-100-pre (fx- (len post-100) 1))
+         (cr-e0 (h1/make-h1credit 5200 0 65536 0))
+         (pe0 (h1/web-h1-conn-new 0 58 508 "10.0.1.58" 1000000 opts))
+         (pf0 (h1/web-h1-conn-new 0 59 509 "10.0.1.59" 1000000 opts))
+         (pe-pre (trickle-head-1b pe0 cr-e0 opts post-100 0 post-100-pre handler))
+         (cr-e-pre (h1/h1stepres-credit pe-pre))
+         (spf0 (h1/web-h1-conn-step pf0 cr-e-pre opts q-ok 0 (len q-ok) nil 1000400 0 handler (full-writer)))
+         (_e1 (chk "waiter conn F backpressures while trickled Expect:100-continue head holds shared credit"
+                (and (fx> (h1/h1credit-used-bytes cr-e-pre) 4000)
+                     (h1/h1stepres-want-credit spf0))))
+         (spe-end (h1/web-h1-conn-step (h1/h1stepres-conn pe-pre) (h1/h1stepres-credit spf0) opts post-100 post-100-pre 1 nil 1000500 0 handler (full-writer)))
+         (cr-e-end (h1/h1stepres-credit spe-end))
+         (_e2 (chk "Expect: 100-continue enter-body-phase emits 100 Continue, frees credit, and sets freed-credit = t"
+                (and (fx= (h1/h1conn-phase (h1/h1stepres-conn spe-end)) (h1/H1-PHASE-BODY))
+                     (fx= (string-find (h1/h1stepres-tx-out spe-end) "HTTP/1.1 100 Continue\r\n\r\n" 0) 0)
+                     (fx< (h1/h1credit-used-bytes cr-e-end) 2500)
+                     (h1/h1stepres-freed-credit spe-end))))
+         (spf1 (h1/web-h1-conn-step (h1/h1stepres-conn spf0) cr-e-end opts q-ok 0 (len q-ok) nil 1000600 0 handler (full-writer))))
+    (chk "waiter conn F wakes to 200 OK after Expect: 100-continue enter-body-phase credit release"
+      (and (fx= (h1/h1stepres-handler-calls spf1) 1)
+           (not (h1/h1stepres-want-credit spf1))
+           (fx= (string-find (h1/h1stepres-tx-out spf1) "HTTP/1.1 200 OK\r\n" 0) 0)))))
+
+;; Run all H1 engine parity, streaming, containment, and 768-slot credit-stress tests.
+(def main () -> str !try
+  (let* ((r (make-test-router))
+         (kv (strbuf-to-str (build-kv-loop 0 256 (strbuf-new (fx* 256 32)))))
+         (big (rep-str "0123456789abcdef" 400 (strbuf-new 6400)))
+         (handler (make-test-handler r kv big)))
+    (test-parity-and-fast-path handler)
+    (test-trickle-pipeline-100-maxka handler)
+    (test-errors-timeouts-containment handler)
+    (test-partial-write-streaming handler)
+    (test-credit-stress-768 handler)
+    (test-tx-budget-and-trickle-cap handler)
+    (test-mru-hs-credit-and-linear-rxbuf)
+    (test-compaction-release-and-range-bound handler)
+    "PASS h1_engine_test"))

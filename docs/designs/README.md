@@ -109,7 +109,7 @@ Canonical live doc: [`../ml.md`](../ml.md)
 - [`ml-architecture-design.md`](ml/ml-architecture-design.md) (formerly `docs/ML.md`)
 - [`ml-infer.md`](ml/ml-infer.md) (formerly `docs/ML-INFER.md`)
 
-## AlienOS, Networking, Storage, Vault & Wireless (`docs/designs/os/`, 29 docs)
+## AlienOS, Networking, Storage, Vault & Wireless (`docs/designs/os/`, 30 docs)
 
 Canonical live doc: [`../os.md`](../os.md)
 
@@ -133,6 +133,7 @@ Canonical live doc: [`../os.md`](../os.md)
 - [`alien-os-playground-design.md`](os/alien-os-playground-design.md) (formerly `docs/ALIEN-OS-PLAYGROUND-DESIGN.md`)
 - [`alien-os-proven-access-composed-design.md`](os/alien-os-proven-access-composed-design.md) (formerly `docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md`)
 - [`alien-os-smp-net.md`](os/alien-os-smp-net.md) (formerly `docs/ALIEN-OS-SMP-NET.md`)
+- [`alien-os-target.md`](os/alien-os-target.md) (Hosted `x86-64-alienos` & `aarch64-alienos` targets, 13-function PAL, and AlienWeb-on-AlienOS Wave 3)
 - [`alien-os-unified-a64-design.md`](os/alien-os-unified-a64-design.md) (formerly `docs/ALIEN-OS-UNIFIED-A64-DESIGN.md`)
 - [`alien-os-vault-design.md`](os/alien-os-vault-design.md) (formerly `docs/ALIEN-OS-VAULT-DESIGN.md`)
 - [`alien-os-vault-v2-design.md`](os/alien-os-vault-v2-design.md) (formerly `docs/ALIEN-OS-VAULT-V2-DESIGN.md`)

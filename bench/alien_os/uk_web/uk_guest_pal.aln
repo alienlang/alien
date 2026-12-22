@@ -1,0 +1,615 @@
+;;; Freestanding Typed Alien-S PAL for AlienOS Ring-0 guests (13 alienos_pal_* C-ABI leaves + uk_fatal_ret).
+;;; Zero C, zero assembly, zero secret stack spills; compiles with --target x86-64-none --allow-priv-isa -O2
+;;; --verify-ir and passes alien-ir-verify --strict-unpriv --allow-priv-isa --target x86-64-none.
+
+;; Core vCPU identity, stack-limit, TC slots, console write, yield, and fatal exits.
+(def uk-pal-core-src () -> list
+  '(;; Validates ctx and sp against PAL_META stack geometry; returns vcpu in [0, ncpu-1] or -1.
+    (def pal_vcpu_from_sp ((ctx (ptr u64 mut)) (sp i64)) -> i64
+      (if (ptr-null? ctx) (return -1))
+      (if (!= (ptr-load-u64 ctx K-PMW-MAGIC) K-PM-MAGIC-VAL) (return -1))
+      (let* ((ncpu i64 (ptr-load-u64 ctx K-PMW-NCPU))
+             (sbase i64 (ptr-load-u64 ctx K-PMW-STACK-BASE))
+             (sshift i64 (ptr-load-u64 ctx K-PMW-STACK-SHIFT)))
+        (if (or (< ncpu 1) (> ncpu 8) (< sshift 13) (> sshift 30)) (return -1))
+        (let* ((stride i64 (shl 1 sshift))
+               (total i64 (* ncpu stride)))
+          (if (u< sp sbase) (return -1))
+          (let ((off i64 (- sp sbase)))
+            (if (u>= off total) (return -1))
+            (if (< (bit-and off (- stride 1)) 4096) (return -1))
+            (return (shr off sshift))))))
+
+    ;; Returns vcpu_id + 1 (>= 1), halting fail-closed via uk_fatal_ret on invalid ctx or sp.
+    (def alienos_pal_tid ((ctx (ptr u64 mut)) (sp i64)) -> i64
+      (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
+        (if (< v 0) (return (call-leaf uk_fatal_ret)))
+        (return (+ v 1))))
+
+    ;; Returns slice_base + 4096 (guard) + 65536 (soft margin), halting fail-closed on invalid ctx or sp.
+    (def alienos_pal_stack_limit ((ctx (ptr u64 mut)) (sp i64)) -> i64
+      (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
+        (if (< v 0) (return (call-leaf uk_fatal_ret)))
+        (let* ((sbase i64 (ptr-load-u64 ctx K-PMW-STACK-BASE))
+               (sshift i64 (ptr-load-u64 ctx K-PMW-STACK-SHIFT)))
+          (return (+ (+ sbase (shl v sshift)) 69632)))))
+
+    ;; Returns this vCPU's Thread Context slot (0 if unattached), halting fail-closed on invalid ctx or sp.
+    (def alienos_pal_tc_get ((ctx (ptr u64 mut)) (sp i64)) -> i64
+      (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
+        (if (< v 0) (return (call-leaf uk_fatal_ret)))
+        (return (ptr-load-u64 ctx (+ K-PMW-TC v)))))
+
+    ;; Sets this vCPU's Thread Context slot; returns 0 or -22 on invalid ctx or sp.
+    (def alienos_pal_tc_set ((ctx (ptr u64 mut)) (sp i64) (tc i64)) -> i64
+      (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
+        (if (< v 0) (return -22))
+        (ptr-put-u64! ctx (+ K-PMW-TC v) tc)
+        (fence-rel)
+        (return 0)))
+
+    ;; Cooperative CPU yield hint.
+    (def alienos_pal_yield ((ctx (ptr u64 mut))) -> i64
+      (if (ptr-null? ctx) (return 0))
+      (fence-acq)
+      (return 0))
+
+    ;; Writes console bytes for fd 1 or 2 to debug I/O port 0xe9; returns bytes written or negative errno.
+    (def alienos_pal_write ((ctx (ptr u64 mut)) (fd i64) (buf (ptr u8)) (n i64)) -> i64
+      (if (or (ptr-null? ctx) (!= (ptr-load-u64 ctx K-PMW-MAGIC) K-PM-MAGIC-VAL)) (return -22))
+      (if (and (!= fd 1) (!= fd 2)) (return -9))
+      (if (< n 0) (return -22))
+      (if (= n 0) (return 0))
+      (if (ptr-null? buf) (return -14))
+      (let ((i i64 0))
+        (while (< i n)
+          (x64-out8! K-DBGPORT (ptr-load-u8 buf i))
+          (set! i (+ i 1))))
+      (return n))
+
+    ;; Reports fatal exit on event port 0xea and halts forever.
+    (def alienos_pal_exit ((ctx (ptr u64 mut)) (code i64) (sp i64)) -> i64
+      (let* ((v i64 (call-leaf pal_vcpu_from_sp ctx sp))
+             (vid i64 (if (< v 0) 0 (bit-and v 255))))
+        (x64-out32! K-EVPORT (+ K-EV-FATAL vid))
+        (while (= 1 1)
+          (x64-hlt))
+        (return code)))
+
+    ;; Zero-spill fatal return landing pad placed at initial stack top by uk_vmm.c.
+    (def uk_fatal_ret () -> i64
+      (x64-out32! K-EVPORT K-EV-FATAL)
+      (while (= 1 1)
+        (x64-hlt))
+      (return 0))))
+
+;; Synchronized monotonic and realtime TSC clocks.
+(def uk-pal-clock-src () -> list
+  '(;; Monotonic nanoseconds since tsc_boot via exact 128-bit Q20 scaling and global monotonic high-water mark.
+    (def alienos_pal_clock_ns ((ctx (ptr u64 mut))) -> i64
+      (if (or (ptr-null? ctx) (!= (ptr-load-u64 ctx K-PMW-MAGIC) K-PM-MAGIC-VAL)) (return -22))
+      (let* ((tsc i64 (x64-rdtsc))
+             (boot i64 (ptr-load-u64 ctx K-PMW-TSC-BOOT))
+             (q20 i64 (ptr-load-u64 ctx K-PMW-NS-Q20))
+             (dt i64 (if (u< tsc boot) 0 (- tsc boot)))
+             (hi i64 (umulh dt q20))
+             (lo i64 (* dt q20))
+             (ns i64 (if (u>= hi 524288) 9223372036854775807 (bit-or (shl hi 44) (shr lo 20))))
+             (prev i64 (ptr-load-u64 ctx K-PMW-MAX-NS)))
+        (if (= (ptr-load-u64 ctx K-PMW-NCPU) 1)
+          (if (> ns prev) (progn (ptr-put-u64! ctx K-PMW-MAX-NS ns) (return ns)) (return prev)))
+        (fence-acq)
+        (while (> ns prev)
+          (let ((old i64 (atomic-cas-u64! ctx K-PMW-MAX-NS prev ns)))
+            (if (= old prev) (return ns))
+            (set! prev old)))
+        (return prev)))
+
+    ;; Wall-clock Unix epoch nanoseconds, or -38 if no synchronized wall_boot_ns was configured or on overflow.
+    (def alienos_pal_realtime_ns ((ctx (ptr u64 mut))) -> i64
+      (if (or (ptr-null? ctx) (!= (ptr-load-u64 ctx K-PMW-MAGIC) K-PM-MAGIC-VAL)) (return -22))
+      (let ((wall i64 (ptr-load-u64 ctx K-PMW-WALL-BOOT)))
+        (if (<= wall 0) (return -38))
+        (let ((mono i64 (call-leaf alienos_pal_clock_ns ctx)))
+          (if (< mono 0) (return -38))
+          (if (> mono (- 9223372036854775807 wall)) (return -38))
+          (return (+ wall mono)))))))
+
+;; 8-vCPU Peterson tournament lock for cross-vCPU shard mutual exclusion using only loads, stores, and fences.
+(def uk-pal-lock-src () -> list
+  '(;; Acquires one 2-thread Peterson node at word base `nb` for `side` (0 or 1).
+    (def pal_peterson_acq ((ctx (ptr u64 mut)) (nb i64) (side i64)) -> i64
+      (let ((other i64 (- 1 side)))
+        (ptr-put-u64! ctx (+ nb side) 1)
+        (ptr-put-u64! ctx (+ nb 2) other)
+        (fence-seq)
+        (while (and (!= (ptr-load-u64 ctx (+ nb other)) 0) (= (ptr-load-u64 ctx (+ nb 2)) other))
+          (fence-acq))
+        (return 0)))
+
+    ;; Acquires shard `s`'s 3-level Peterson tournament lock on behalf of vCPU `v` (0..7).
+    (def pal_shard_lock ((ctx (ptr u64 mut)) (s i64) (v i64)) -> i64
+      (if (> (ptr-load-u64 ctx K-PMW-NCPU) 1)
+        (let* ((base i64 (+ K-PMW-LOCKS (* s 24)))
+               (n0 i64 (+ 3 (shr v 1)))
+               (s0 i64 (bit-and v 1))
+               (n1 i64 (+ 1 (shr v 2)))
+               (s1 i64 (bit-and (shr v 1) 1))
+               (s2 i64 (bit-and (shr v 2) 1)))
+          (call-leaf pal_peterson_acq ctx (+ base (* n0 3)) s0)
+          (call-leaf pal_peterson_acq ctx (+ base (* n1 3)) s1)
+          (call-leaf pal_peterson_acq ctx base s2)))
+      (ptr-put-u64! ctx (+ K-PMW-SHARD-META (* s 8)) (+ v 1))
+      (return 0))
+
+    ;; Releases shard `s`'s 3-level Peterson tournament lock on behalf of vCPU `v` (0..7).
+    (def pal_shard_unlock ((ctx (ptr u64 mut)) (s i64) (v i64)) -> i64
+      (ptr-put-u64! ctx (+ K-PMW-SHARD-META (* s 8)) 0)
+      (fence-rel)
+      (if (> (ptr-load-u64 ctx K-PMW-NCPU) 1)
+        (let* ((base i64 (+ K-PMW-LOCKS (* s 24)))
+               (n0 i64 (+ 3 (shr v 1)))
+               (s0 i64 (bit-and v 1))
+               (n1 i64 (+ 1 (shr v 2)))
+               (s1 i64 (bit-and (shr v 1) 1))
+               (s2 i64 (bit-and (shr v 2) 1)))
+          (ptr-put-u64! ctx (+ base s2) 0)
+          (ptr-put-u64! ctx (+ (+ base (* n1 3)) s1) 0)
+          (ptr-put-u64! ctx (+ (+ base (* n0 3)) s0) 0)))
+      (return 0))))
+
+;; O(log P) hierarchical segment-tree + ctz bitmap helpers for the 64 MiB/vCPU lossless page allocator.
+(def uk-pal-bm-src () -> list
+  '(;; Computes packed (pref | (suff << 16) | (max_run << 32)) free-run summary of one 64-bit bitmap word.
+    (def pal_word_sum ((w i64)) -> i64
+      (if (= w 0) (return 274882101312))
+      (if (= w -1) (return 0))
+      (let* ((pref i64 (ctz w))
+             (suff i64 (clz w))
+             (mx i64 (if (> pref suff) pref suff))
+             (b i64 (+ pref 1)))
+        (while (< b 64)
+          (let ((inv i64 (shr (bit-not w) b)))
+            (if (= inv 0) (break))
+            (let* ((z0 i64 (+ b (ctz inv)))
+                   (ones i64 (shr w z0)))
+              (if (= ones 0)
+                (let ((zlen i64 (- 64 z0)))
+                  (if (> zlen mx) (set! mx zlen))
+                  (break))
+                (let ((zlen i64 (ctz ones)))
+                  (if (> zlen mx) (set! mx zlen))
+                  (set! b (+ (+ z0 zlen) 1)))))))
+        (return (bit-or pref (bit-or (shl suff 16) (shl mx 32))))))
+
+    ;; Merges two packed child segment-tree summaries of width `half` pages each.
+    (def pal_seg_merge ((lv i64) (rv i64) (half i64)) -> i64
+      (let* ((lp i64 (bit-and lv 65535))
+             (ls i64 (bit-and (shr lv 16) 65535))
+             (lm i64 (bit-and (shr lv 32) 65535))
+             (rp i64 (bit-and rv 65535))
+             (rs i64 (bit-and (shr rv 16) 65535))
+             (rm i64 (bit-and (shr rv 32) 65535))
+             (pref i64 (if (= lp half) (+ lp rp) lp))
+             (suff i64 (if (= rs half) (+ rs ls) rs))
+             (mid i64 (+ ls rp))
+             (mx0 i64 (if (> lm rm) lm rm))
+             (mx i64 (if (> mid mx0) mid mx0)))
+        (return (bit-or pref (bit-or (shl suff 16) (shl mx 32))))))
+
+    ;; Lazily initializes the 512-node segment tree at `sbase` for `tpages` initially-free pages.
+    (def pal_seg_init ((ctx (ptr u64 mut)) (sbase i64) (tpages i64)) -> i64
+      (let ((wi i64 0))
+        (while (< wi 256)
+          (let* ((wlo i64 (shl wi 6))
+                 (rem i64 (- tpages wlo))
+                 (v i64 (if (<= rem 0) 0
+                          (if (>= rem 64) 274882101312
+                            (call-leaf pal_word_sum (shl -1 rem))))))
+            (ptr-put-u64! ctx (+ (+ sbase 256) wi) v))
+          (set! wi (+ wi 1))))
+      (let ((n i64 128)
+            (half i64 64))
+        (while (>= n 1)
+          (let ((k i64 n)
+                (end i64 (shl n 1)))
+            (while (< k end)
+              (let ((lc i64 (shl k 1)))
+                (ptr-put-u64! ctx (+ sbase k)
+                  (call-leaf pal_seg_merge (ptr-load-u64 ctx (+ sbase lc)) (ptr-load-u64 ctx (+ (+ sbase lc) 1)) half)))
+              (set! k (+ k 1))))
+          (set! n (shr n 1))
+          (set! half (shl half 1))))
+      (return 0))
+
+    ;; Updates leaves [w0..w1] and propagates only their ancestor spans up 8 tree levels in O((w1-w0+1) + log P).
+    (def pal_seg_update ((ctx (ptr u64 mut)) (bbase i64) (sbase i64) (w0 i64) (w1 i64) (tpages i64)) -> i64
+      (let ((wi i64 w0))
+        (while (<= wi w1)
+          (let* ((w i64 (ptr-load-u64 ctx (+ bbase wi)))
+                 (wlo i64 (shl wi 6))
+                 (rem i64 (- tpages wlo)))
+            (if (< rem 64)
+              (set! w (if (<= rem 0) -1 (bit-or w (shl -1 rem)))))
+            (ptr-put-u64! ctx (+ (+ sbase 256) wi) (call-leaf pal_word_sum w)))
+          (set! wi (+ wi 1))))
+      (let ((lo i64 (+ 256 w0))
+            (hi i64 (+ 256 w1))
+            (half i64 64))
+        (while (> lo 1)
+          (set! lo (shr lo 1))
+          (set! hi (shr hi 1))
+          (let ((k i64 lo))
+            (while (<= k hi)
+              (let ((lc i64 (shl k 1)))
+                (ptr-put-u64! ctx (+ sbase k)
+                  (call-leaf pal_seg_merge (ptr-load-u64 ctx (+ sbase lc)) (ptr-load-u64 ctx (+ (+ sbase lc) 1)) half)))
+              (set! k (+ k 1))))
+          (set! half (shl half 1))))
+      (return 0))
+
+    ;; Finds the leftmost `need` contiguous free pages in O(log P) worst-case time via segment tree; returns start page or -1.
+    (def pal_seg_find ((ctx (ptr u64 mut)) (bbase i64) (sbase i64) (need i64)) -> i64
+      (let ((root i64 (ptr-load-u64 ctx (+ sbase 1))))
+        (if (< (bit-and (shr root 32) 65535) need) (return -1))
+        (let ((node i64 1)
+              (lo i64 0)
+              (span i64 16384))
+          (while (< node 256)
+            (let* ((lc i64 (shl node 1))
+                   (half i64 (shr span 1))
+                   (lv i64 (ptr-load-u64 ctx (+ sbase lc)))
+                   (rv i64 (ptr-load-u64 ctx (+ (+ sbase lc) 1)))
+                   (lm i64 (bit-and (shr lv 32) 65535))
+                   (ls i64 (bit-and (shr lv 16) 65535))
+                   (rp i64 (bit-and rv 65535)))
+              (if (>= lm need)
+                (progn (set! node lc) (set! span half))
+                (if (>= (+ ls rp) need)
+                  (return (- (+ lo half) ls))
+                  (progn (set! node (+ lc 1)) (set! lo (+ lo half)) (set! span half))))))
+          (let* ((wi i64 (- node 256))
+                 (w i64 (ptr-load-u64 ctx (+ bbase wi)))
+                 (b i64 0))
+            (if (= w 0) (return lo))
+            (while (< b 64)
+              (let ((inv i64 (shr (bit-not w) b)))
+                (if (= inv 0) (break))
+                (let* ((z0 i64 (+ b (ctz inv)))
+                       (ones i64 (shr w z0))
+                       (zlen i64 (if (= ones 0) (- 64 z0) (ctz ones))))
+                  (if (>= zlen need) (return (+ lo z0)))
+                  (if (= ones 0) (break))
+                  (set! b (+ (+ z0 zlen) 1)))))
+            (return -1)))))
+
+    ;; Sets all `cnt` bits starting at `start` to 1 in bitmap at `bbase`.
+    (def pal_bm_set_range ((ctx (ptr u64 mut)) (bbase i64) (start i64) (cnt i64)) -> i64
+      (let ((p i64 start)
+            (rem i64 cnt))
+        (while (> rem 0)
+          (let* ((wi i64 (shr p 6))
+                 (bit i64 (bit-and p 63))
+                 (avail i64 (- 64 bit))
+                 (take i64 (if (< rem avail) rem avail))
+                 (mask i64 (if (= take 64) -1 (shl (- (shl 1 take) 1) bit))))
+            (ptr-put-u64! ctx (+ bbase wi) (bit-or (ptr-load-u64 ctx (+ bbase wi)) mask))
+            (set! p (+ p take))
+            (set! rem (- rem take))))
+        (return 0)))
+
+    ;; Returns 1 iff all `cnt` bits starting at `start` are currently 1 in bitmap at `bbase`, else 0.
+    (def pal_bm_check_set ((ctx (ptr u64 mut)) (bbase i64) (start i64) (cnt i64)) -> i64
+      (let ((p i64 start)
+            (rem i64 cnt))
+        (while (> rem 0)
+          (let* ((wi i64 (shr p 6))
+                 (bit i64 (bit-and p 63))
+                 (avail i64 (- 64 bit))
+                 (take i64 (if (< rem avail) rem avail))
+                 (mask i64 (if (= take 64) -1 (shl (- (shl 1 take) 1) bit))))
+            (if (!= (bit-and (ptr-load-u64 ctx (+ bbase wi)) mask) mask) (return 0))
+            (set! p (+ p take))
+            (set! rem (- rem take))))
+        (return 1)))
+
+    ;; Clears all `cnt` bits starting at `start` to 0 in bitmap at `bbase`.
+    (def pal_bm_clr_range ((ctx (ptr u64 mut)) (bbase i64) (start i64) (cnt i64)) -> i64
+      (let ((p i64 start)
+            (rem i64 cnt))
+        (while (> rem 0)
+          (let* ((wi i64 (shr p 6))
+                 (bit i64 (bit-and p 63))
+                 (avail i64 (- 64 bit))
+                 (take i64 (if (< rem avail) rem avail))
+                 (mask i64 (if (= take 64) -1 (shl (- (shl 1 take) 1) bit))))
+            (ptr-put-u64! ctx (+ bbase wi) (bit-and (ptr-load-u64 ctx (+ bbase wi)) (bit-not mask)))
+            (set! p (+ p take))
+            (set! rem (- rem take))))
+        (return 0)))))
+
+;; Lossless sharded page-bitmap mmap, munmap (whole/partial/tail/cross-vCPU), and mprotect.
+(def uk-pal-mm-src () -> list
+  '(;; Zeroes `npages` 4 KiB pages starting at physical address `addr` relative to `ctx`.
+    (def pal_zero_pages ((ctx (ptr u64 mut)) (addr i64) (npages i64)) -> i64
+      (let ((woff i64 (shr (- addr (ptr-addr ctx)) 3))
+            (nwords i64 (shl npages 9))
+            (i i64 0))
+        (while (< i nwords)
+          (let ((b i64 (+ woff i)))
+            (ptr-put-u64! ctx b 0)
+            (ptr-put-u64! ctx (+ b 1) 0)
+            (ptr-put-u64! ctx (+ b 2) 0)
+            (ptr-put-u64! ctx (+ b 3) 0)
+            (ptr-put-u64! ctx (+ b 4) 0)
+            (ptr-put-u64! ctx (+ b 5) 0)
+            (ptr-put-u64! ctx (+ b 6) 0)
+            (ptr-put-u64! ctx (+ b 7) 0))
+          (set! i (+ i 8)))
+        (return 0)))
+
+    ;; Allocates ceil(sz/4096) contiguous 4 KiB zeroed pages from vCPU v's own 64 MiB shard in O(log P); returns addr or -12.
+    (def alienos_pal_mmap ((ctx (ptr u64 mut)) (sz i64) (sp i64)) -> i64
+      (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
+        (if (< v 0) (return -12))
+        (let* ((heap-base i64 (ptr-load-u64 ctx K-PMW-HEAP-BASE))
+               (shard-sz i64 (ptr-load-u64 ctx K-PMW-SHARD-SZ)))
+          (if (or (<= sz 0) (> sz shard-sz) (<= shard-sz 0) (> shard-sz 67108864)
+                  (!= (bit-and shard-sz 4095) 0) (= heap-base 0) (!= (bit-and heap-base 4095) 0)
+                  (u< heap-base (ptr-addr ctx)))
+            (return -12))
+          (let* ((npages i64 (shr (+ sz 4095) 12))
+                 (tpages i64 (shr shard-sz 12))
+                 (mbase i64 (+ K-PMW-SHARD-META (* v 8)))
+                 (bbase i64 (+ K-PMW-BITMAP (* v K-PM-SHARD-WORDS)))
+                 (sbase i64 (+ K-PMW-SEGTREE (* v K-PM-SHARD-NODES))))
+            (call-leaf pal_shard_lock ctx v v)
+            (if (= (ptr-load-u64 ctx (+ mbase 3)) 0)
+              (progn
+                (call-leaf pal_seg_init ctx sbase tpages)
+                (ptr-put-u64! ctx (+ mbase 3) 1)))
+            (let ((p i64 (call-leaf pal_seg_find ctx bbase sbase npages)))
+              (if (< p 0)
+                (progn (call-leaf pal_shard_unlock ctx v v) (return -12)))
+              (call-leaf pal_bm_set_range ctx bbase p npages)
+              (let* ((endp i64 (+ p npages))
+                     (hwm i64 (ptr-load-u64 ctx (+ mbase 1)))
+                     (zero-end i64 (if (< endp hwm) endp hwm))
+                     (nalloc i64 (+ (ptr-load-u64 ctx (+ mbase 2)) npages)))
+                (call-leaf pal_seg_update ctx bbase sbase (shr p 6) (shr (- endp 1) 6) tpages)
+                (if (> endp hwm) (ptr-put-u64! ctx (+ mbase 1) endp))
+                (ptr-put-u64! ctx (+ mbase 2) nalloc)
+                (ptr-put-u64! ctx (+ mbase 4) (+ (ptr-load-u64 ctx (+ mbase 4)) 1))
+                (if (< p zero-end) (ptr-put-u64! ctx (+ mbase 6) (+ (ptr-load-u64 ctx (+ mbase 6)) (- zero-end p))))
+                (if (> nalloc (ptr-load-u64 ctx (+ mbase 7))) (ptr-put-u64! ctx (+ mbase 7) nalloc))
+                (call-leaf pal_shard_unlock ctx v v)
+                (let ((addr i64 (+ (+ heap-base (* v shard-sz)) (shl p 12))))
+                  (if (< p zero-end) (call-leaf pal_zero_pages ctx addr (- zero-end p)))
+                  (return addr))))))))
+
+    ;; Frees ceil(sz/4096) pages starting at `addr` in its owning shard (whole/partial/tail/cross-vCPU); returns 0 or -22.
+    (def alienos_pal_munmap ((ctx (ptr u64 mut)) (addr i64) (sz i64) (sp i64)) -> i64
+      (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
+        (if (< v 0) (return -22))
+        (let* ((ncpu i64 (ptr-load-u64 ctx K-PMW-NCPU))
+               (heap-base i64 (ptr-load-u64 ctx K-PMW-HEAP-BASE))
+               (shard-sz i64 (ptr-load-u64 ctx K-PMW-SHARD-SZ)))
+          (if (or (<= sz 0) (> sz shard-sz) (!= (bit-and addr 4095) 0)
+                  (<= shard-sz 0) (> shard-sz 67108864) (!= (bit-and shard-sz 4095) 0)
+                  (u< addr heap-base))
+            (return -22))
+          (let ((rel i64 (- addr heap-base))
+                (owner i64 0))
+            (if (u>= rel (* ncpu shard-sz)) (return -22))
+            (while (u>= rel shard-sz)
+              (set! rel (- rel shard-sz))
+              (set! owner (+ owner 1)))
+            (let* ((npages i64 (shr (+ sz 4095) 12))
+                   (start i64 (shr rel 12))
+                   (tpages i64 (shr shard-sz 12))
+                   (mbase i64 (+ K-PMW-SHARD-META (* owner 8)))
+                   (bbase i64 (+ K-PMW-BITMAP (* owner K-PM-SHARD-WORDS)))
+                   (sbase i64 (+ K-PMW-SEGTREE (* owner K-PM-SHARD-NODES))))
+              (if (> (+ start npages) tpages) (return -22))
+              (call-leaf pal_shard_lock ctx owner v)
+              (if (= (call-leaf pal_bm_check_set ctx bbase start npages) 0)
+                (progn (call-leaf pal_shard_unlock ctx owner v) (return -22)))
+              (call-leaf pal_bm_clr_range ctx bbase start npages)
+              (call-leaf pal_seg_update ctx bbase sbase (shr start 6) (shr (- (+ start npages) 1) 6) tpages)
+              (ptr-put-u64! ctx (+ mbase 2) (- (ptr-load-u64 ctx (+ mbase 2)) npages))
+              (ptr-put-u64! ctx (+ mbase 5) (+ (ptr-load-u64 ctx (+ mbase 5)) 1))
+              (call-leaf pal_shard_unlock ctx owner v)
+              (return 0))))))
+
+    ;; Rejects PROT_EXEC (-13) and invalid args (-22); unimplemented PTE updates return -38 (-ENOSYS).
+    (def alienos_pal_mprotect ((ctx (ptr u64 mut)) (addr i64) (sz i64) (prot i64)) -> i64
+      (if (or (ptr-null? ctx) (!= (ptr-load-u64 ctx K-PMW-MAGIC) K-PM-MAGIC-VAL)) (return -22))
+      (if (!= (bit-and prot 4) 0) (return -13))
+      (if (or (!= (bit-and prot (bit-not 7)) 0) (<= sz 0) (= addr 0) (!= (bit-and addr 4095) 0)) (return -22))
+      (return -38))))
+
+;; RFC 8439 ChaCha20 block function strictly inside PAL_META scratch (zero secret stack spills).
+(def uk-pal-rng-qr-src () -> list
+  '(;; Pure call-free RFC 8439 ChaCha20 quarter round on state words (a,b,c,d) in PAL_META at `bw`; ab=(a<<8)|b, cd=(c<<8)|d.
+    (def pal_cc20_qr ((ctx (ptr u64 mut)) (bw i64) (ab i64) (cd i64)) -> i64
+      (let ((a i64 0) (b i64 0) (c i64 0) (d i64 0))
+        (let* ((i i64 (shr ab 8)) (w i64 (ptr-load-u64 ctx (+ bw (shr i 1)))))
+          (set! a (if (= (bit-and i 1) 0) (bit-and w 4294967295) (shr w 32))))
+        (let* ((i i64 (bit-and ab 255)) (w i64 (ptr-load-u64 ctx (+ bw (shr i 1)))))
+          (set! b (if (= (bit-and i 1) 0) (bit-and w 4294967295) (shr w 32))))
+        (let* ((i i64 (shr cd 8)) (w i64 (ptr-load-u64 ctx (+ bw (shr i 1)))))
+          (set! c (if (= (bit-and i 1) 0) (bit-and w 4294967295) (shr w 32))))
+        (let* ((i i64 (bit-and cd 255)) (w i64 (ptr-load-u64 ctx (+ bw (shr i 1)))))
+          (set! d (if (= (bit-and i 1) 0) (bit-and w 4294967295) (shr w 32))))
+        (set! a (bit-and (+ a b) 4294967295))
+        (set! d (bit-xor d a))
+        (set! d (+ (bit-and (shl d 16) 4294967295) (shr d 16)))
+        (set! c (bit-and (+ c d) 4294967295))
+        (set! b (bit-xor b c))
+        (set! b (+ (bit-and (shl b 12) 4294967295) (shr b 20)))
+        (set! a (bit-and (+ a b) 4294967295))
+        (set! d (bit-xor d a))
+        (set! d (+ (bit-and (shl d 8) 4294967295) (shr d 24)))
+        (set! c (bit-and (+ c d) 4294967295))
+        (set! b (bit-xor b c))
+        (set! b (+ (bit-and (shl b 7) 4294967295) (shr b 25)))
+        (let* ((i i64 (shr ab 8)) (wi i64 (+ bw (shr i 1))) (w i64 (ptr-load-u64 ctx wi)))
+          (if (= (bit-and i 1) 0)
+            (ptr-put-u64! ctx wi (bit-or (bit-and w -4294967296) a))
+            (ptr-put-u64! ctx wi (bit-or (bit-and w 4294967295) (shl a 32)))))
+        (let* ((i i64 (bit-and ab 255)) (wi i64 (+ bw (shr i 1))) (w i64 (ptr-load-u64 ctx wi)))
+          (if (= (bit-and i 1) 0)
+            (ptr-put-u64! ctx wi (bit-or (bit-and w -4294967296) b))
+            (ptr-put-u64! ctx wi (bit-or (bit-and w 4294967295) (shl b 32)))))
+        (let* ((i i64 (shr cd 8)) (wi i64 (+ bw (shr i 1))) (w i64 (ptr-load-u64 ctx wi)))
+          (if (= (bit-and i 1) 0)
+            (ptr-put-u64! ctx wi (bit-or (bit-and w -4294967296) c))
+            (ptr-put-u64! ctx wi (bit-or (bit-and w 4294967295) (shl c 32)))))
+        (let* ((i i64 (bit-and cd 255)) (wi i64 (+ bw (shr i 1))) (w i64 (ptr-load-u64 ctx wi)))
+          (if (= (bit-and i 1) 0)
+            (ptr-put-u64! ctx wi (bit-or (bit-and w -4294967296) d))
+            (ptr-put-u64! ctx wi (bit-or (bit-and w 4294967295) (shl d 32)))))
+        (return 0)))
+
+    ;; Initializes state_scratch (`d+8..d+15`) and block_scratch (`d+16..d+23`) from key, nonce, and ctr (zero calls).
+    (def pal_cc20_init ((ctx (ptr u64 mut)) (d i64) (ctr i64)) -> i64
+      (let ((sw i64 (+ d 8))
+            (bw i64 (+ d 16)))
+        (ptr-put-u64! ctx sw (bit-or 1634760805 (shl 857760878 32)))
+        (ptr-put-u64! ctx (+ sw 1) (bit-or 2036477234 (shl 1797285236 32)))
+        (ptr-put-u64! ctx (+ sw 2) (ptr-load-u64 ctx d))
+        (ptr-put-u64! ctx (+ sw 3) (ptr-load-u64 ctx (+ d 1)))
+        (ptr-put-u64! ctx (+ sw 4) (ptr-load-u64 ctx (+ d 2)))
+        (ptr-put-u64! ctx (+ sw 5) (ptr-load-u64 ctx (+ d 3)))
+        (let ((n01 i64 (ptr-load-u64 ctx (+ d 4)))
+              (n2 i64 (bit-and (ptr-load-u64 ctx (+ d 5)) 4294967295)))
+          (ptr-put-u64! ctx (+ sw 6) (bit-or (bit-and ctr 4294967295) (shl (bit-and n01 4294967295) 32)))
+          (ptr-put-u64! ctx (+ sw 7) (bit-or (shr n01 32) (shl n2 32))))
+        (let ((i i64 0))
+          (while (< i 8)
+            (ptr-put-u64! ctx (+ bw i) (ptr-load-u64 ctx (+ sw i)))
+            (set! i (+ i 1))))
+        (return 0)))
+
+    ;; Runs 10 double rounds (20 ChaCha20 rounds) on block_scratch at `bw` (holds only ctx, bw, r).
+    (def pal_cc20_rounds ((ctx (ptr u64 mut)) (bw i64)) -> i64
+      (let ((r i64 0))
+        (while (< r 10)
+          (call-leaf pal_cc20_qr ctx bw 4 2060)
+          (call-leaf pal_cc20_qr ctx bw 261 2317)
+          (call-leaf pal_cc20_qr ctx bw 518 2574)
+          (call-leaf pal_cc20_qr ctx bw 775 2831)
+          (call-leaf pal_cc20_qr ctx bw 5 2575)
+          (call-leaf pal_cc20_qr ctx bw 262 2828)
+          (call-leaf pal_cc20_qr ctx bw 519 2061)
+          (call-leaf pal_cc20_qr ctx bw 772 2318)
+          (set! r (+ r 1))))
+      (return 0))
+
+    ;; Adds initial state_scratch and working block_scratch mod 2^32 per u32 lane into out_scratch (zero calls).
+    (def pal_cc20_finish ((ctx (ptr u64 mut)) (d i64)) -> i64
+      (let ((sw i64 (+ d 8))
+            (bw i64 (+ d 16))
+            (ow i64 (+ d 24))
+            (j i64 0))
+        (while (< j 8)
+          (let* ((a i64 (ptr-load-u64 ctx (+ sw j)))
+                 (b i64 (ptr-load-u64 ctx (+ bw j)))
+                 (lo i64 (bit-and (+ (bit-and a 4294967295) (bit-and b 4294967295)) 4294967295))
+                 (hi i64 (bit-and (+ (shr a 32) (shr b 32)) 4294967295)))
+            (ptr-put-u64! ctx (+ ow j) (bit-or lo (shl hi 32))))
+          (set! j (+ j 1))))
+      (return 0))
+
+    ;; Evaluates RFC 8439 ChaCha20(key, nonce, ctr) for drbg slot `d` into out_scratch (`d + 24 .. d + 31`).
+    (def pal_cc20_block ((ctx (ptr u64 mut)) (d i64) (ctr i64)) -> i64
+      (call-leaf pal_cc20_init ctx d ctr)
+      (call-leaf pal_cc20_rounds ctx (+ d 16))
+      (call-leaf pal_cc20_finish ctx d)
+      (return 0))))
+
+;; Fast-key-erasure ChaCha20 DRBG (alienos_pal_getrandom) with seed/scratch wiping and optional RDSEED/RDRAND mix.
+(def uk-pal-rng-src () -> list
+  '(;; Zeroes all 24 scratch u64 words (state/block/out) of drbg slot `d` followed by a full fence.
+    (def pal_cc20_wipe ((ctx (ptr u64 mut)) (d i64)) -> i64
+      (let ((i i64 8))
+        (while (< i 32)
+          (ptr-put-u64! ctx (+ d i) 0)
+          (set! i (+ i 1))))
+      (fence-seq)
+      (return 0))
+
+    ;; Optionally XORs hardware RDSEED/RDRAND entropy into the rekeyed key[0] when advertised by has_rdrand.
+    (def pal_cc20_mix_hw ((ctx (ptr u64 mut)) (d i64)) -> i64
+      (let ((hr i64 (ptr-load-u64 ctx K-PMW-HAS-RDRAND)))
+        (if (= hr 0) (return 0))
+        (let ((tries i64 4))
+          (if (!= (bit-and hr 2) 0)
+            (while (> tries 0)
+              (let-mv ((val i64) (ok i64)) (x64-rdseed)
+                (if (= ok 1)
+                  (progn (ptr-put-u64! ctx d (bit-xor (ptr-load-u64 ctx d) val)) (return 1))))
+              (set! tries (- tries 1)))
+            (while (> tries 0)
+              (let-mv ((val i64) (ok i64)) (x64-rdrand)
+                (if (= ok 1)
+                  (progn (ptr-put-u64! ctx d (bit-xor (ptr-load-u64 ctx d) val)) (return 1))))
+              (set! tries (- tries 1)))))
+        (return 0)))
+
+    ;; Copies `take` bytes (1..64) from PAL_META out_scratch at word `ow` into caller `buf[pos..]`.
+    (def pal_cc20_copy_out ((ctx (ptr u64 mut)) (ow i64) (buf (ptr u8 mut)) (pos i64) (take i64)) -> i64
+      (let ((i i64 0))
+        (while (< i take)
+          (let* ((w i64 (ptr-load-u64 ctx (+ ow (shr i 3))))
+                 (b i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
+            (ptr-put-u8! buf (+ pos i) b))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Fast-key-erasure ChaCha20 DRBG: <= 65536 B/call, 2^48 rekey cap, wipes init_seeds[v] on first key and all scratch.
+    (def alienos_pal_getrandom ((ctx (ptr u64 mut)) (buf (ptr u8 mut)) (n i64) (sp i64)) -> i64
+      (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
+        (if (< v 0) (return -22))
+        (if (= (ptr-load-u64 ctx K-PMW-SEED-READY) 0) (return -12))
+        (if (or (< n 0) (> n 65536)) (return -22))
+        (if (= n 0) (return 0))
+        (if (ptr-null? buf) (return -14))
+        (let ((d i64 (+ K-PMW-DRBG (* v 32))))
+          ;; First call on vCPU v: load init_seeds[v] into drbg[v].key and wipe init_seeds[v] immediately.
+          (if (= (shr (ptr-load-u64 ctx (+ d 5)) 32) 0)
+            (let ((sb i64 (+ K-PMW-SEEDS (* v 4)))
+                  (k i64 0))
+              (while (< k 4)
+                (ptr-put-u64! ctx (+ d k) (ptr-load-u64 ctx (+ sb k)))
+                (ptr-put-u64! ctx (+ sb k) 0)
+                (set! k (+ k 1)))
+              (ptr-put-u64! ctx (+ d 4) 0)
+              (ptr-put-u64! ctx (+ d 5) (shl 1 32))
+              (ptr-put-u64! ctx (+ d 6) 0)
+              (ptr-put-u64! ctx (+ d 7) 0)
+              (fence-seq)))
+          (let ((rc i64 (ptr-load-u64 ctx (+ d 6))))
+            (if (u>= rc K-PM-MAX-REKEY) (return -12))
+            (ptr-put-u64! ctx (+ d 6) (+ rc 1)))
+          ;; Output blocks counter = 1..ceil(n/64).
+          (let ((pos i64 0)
+                (ctr i64 1))
+            (while (< pos n)
+              (let* ((rem i64 (- n pos))
+                     (take i64 (if (> rem 64) 64 rem)))
+                (call-leaf pal_cc20_block ctx d ctr)
+                (call-leaf pal_cc20_copy_out ctx (+ d 24) buf pos take)
+                (set! pos (+ pos take))
+                (set! ctr (+ ctr 1)))))
+          ;; Fast-key-erasure rekey from block 0: overwrite key[32] + nonce[12], keep keyed=1 in high 32 of d+5.
+          (call-leaf pal_cc20_block ctx d 0)
+          (ptr-put-u64! ctx d (ptr-load-u64 ctx (+ d 24)))
+          (ptr-put-u64! ctx (+ d 1) (ptr-load-u64 ctx (+ d 25)))
+          (ptr-put-u64! ctx (+ d 2) (ptr-load-u64 ctx (+ d 26)))
+          (ptr-put-u64! ctx (+ d 3) (ptr-load-u64 ctx (+ d 27)))
+          (ptr-put-u64! ctx (+ d 4) (ptr-load-u64 ctx (+ d 28)))
+          (ptr-put-u64! ctx (+ d 5) (bit-or (bit-and (ptr-load-u64 ctx (+ d 29)) 4294967295) (shl 1 32)))
+          (call-leaf pal_cc20_mix_hw ctx d)
+          (call-leaf pal_cc20_wipe ctx d)
+          (return n))))))

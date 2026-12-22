@@ -1,0 +1,319 @@
+;;; bench/alien_os/uk_web/uk_alienweb.aln -- Real ordinary GC-managed AlienWeb server running on AlienOS
+;;; Compiled with:
+;;;   build/alien --target x86-64-alienos --lib --strict-types -O2 --verify-ir --lib-dir lib
+;;;               --file <staged>/uk_alienweb.aln --out-obj uk_alienweb.o
+;;; Linked by pure-Alien bench/alien_os/uk_web/uk_elf_link.aln with uk_os.o into uk_alienweb.elf.
+;;; Zero C, zero assembly: uses lib/web/{types,router,html,h1}.aln and shared bench/web/bench_web_handlers.aln.
+
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.h1 :as h1)
+(import bench_web_handlers :as bwh)
+
+;; AlienOS Ring-0 kernel C-ABI leaves (provided by uk_os.o).
+(extern-c aos-boot-t0 "aos_boot_t0" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-boot-tkv "aos_boot_tkv" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-boot-dev "aos_boot_dev" ((q-ptr i64) (q-len i64) (m-ptr i64) (m-len i64)) -> i64)
+(extern-c aos-boot-barrier "aos_boot_barrier" ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (m-ptr i64) (m-len i64)) -> i64)
+(extern-c aos-ready "aos_ready" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-fatal "aos_fatal" ((q-ptr i64) (q-len i64) (code i64)) -> i64)
+(extern-c aos-net-poll-dev "aos_net_poll_dev" ((q-ptr i64) (q-len i64) (m-ptr i64) (m-len i64)) -> i64)
+(extern-c aos-idle-halt "aos_idle_halt" ((q-ptr i64) (q-len i64) (ndev i64)) -> i64)
+(extern-c aos-rdy-pop "aos_rdy_pop" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-tcp-rx-ptr "aos_tcp_rx_ptr" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
+(extern-c aos-tcp-rx-info "aos_tcp_rx_info" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
+(extern-c aos-tcp-tx-res-avail "aos_tcp_tx_res_avail" ((q-ptr i64) (q-len i64) (cid i64) (want i64)) -> i64)
+(extern-c aos-tcp-tx-commit "aos_tcp_tx_commit" ((q-ptr i64) (q-len i64) (cid i64) (n i64)) -> i64)
+(extern-c aos-tcp-step-done "aos_tcp_step_done" ((q-ptr i64) (q-len i64) (cid i64) (consumed i64) (hcalls i64) (flags i64)) -> i64)
+(extern-c aos-tcp-peer-ip "aos_tcp_peer_ip" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
+(extern-c aos-tcp-conn-gen "aos_tcp_conn_gen" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
+(extern-c aos-ring-flush "aos_ring_flush" ((q-ptr i64) (q-len i64) (m-ptr i64) (m-len i64)) -> i64)
+(extern-c aos-boot-appmode "aos_boot_appmode" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-boot-ndev "aos_boot_ndev" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-boot-vcpu "aos_boot_vcpu" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-boot-mode "aos_boot_mode" ((q-ptr i64) (q-len i64)) -> i64)
+(extern-c aos-tx-wraps "aos_tx_wraps" ((q-ptr i64) (q-len i64) (ndev i64)) -> i64)
+(extern-c aos-credit-report "aos_credit_report" ((pm-ptr i64) (v i64) (peak i64) (cur i64) (waits i64) (wraps i64)) -> i64)
+
+;; Per-device region stride (8 MiB), MMIO stride (4 KiB), and serve-loop phase tags.
+(def- DEV-Q-LEN () -> i64 8388608)
+(def- MMIO-STRIDE () -> i64 4096)
+(def- PH-POLL () -> i64 0)
+(def- PH-RDY () -> i64 1)
+(def- PH-TMO () -> i64 2)
+(def- PH-CWAIT () -> i64 3)
+
+;; Format a 32-bit network-order IPv4 address (little-endian host load of 4 wire bytes) as dotted decimal.
+(def- fmt-ipv4 ((ip-le i64)) -> str
+  (cat (str (fxand ip-le 255)) "."
+       (str (fxand (fxshr ip-le 8) 255)) "."
+       (str (fxand (fxshr ip-le 16) 255)) "."
+       (str (fxand (fxshr ip-le 24) 255))))
+
+;; Set or clear slot bit `slot` in an affine `!i64-vec` bitmap (32 slots per word, O(1) in-place store).
+(def- bmap-set ((bm !i64-vec) (slot i64) (on bool)) -> !i64-vec
+  (let* ((wi (fxshr slot 5))
+         (mask (fxshl 1 (fxand slot 31)))
+         (old (i64-vec-ref bm wi))
+         (nw (if on (fxor old mask) (fxand old (fxxor mask -1)))))
+    (i64-vec-set bm wi nw)))
+
+;; Write up to `cnt` bytes of `s[off..off+cnt)` into connection `cid`'s circular TX ring (at most 2 spans across wrap).
+(def- tx-write-once ((qp i64) (cid i64) (s str) (off i64) (cnt i64)) -> i64 !ffi
+  (let ((rv (aos-tcp-tx-res-avail qp (DEV-Q-LEN) cid cnt)))
+    (cond
+      ((fx< rv 0) -1)
+      ((fx= rv 0) 0)
+      (t
+       (let* ((dst (fxand rv 68719476735))
+              (take (fxshr rv 36))
+              (chunk (if (and (fx= off 0) (fx= take (len s))) s (sub s off (fx+ off take)))))
+         (ffi-write-bytes dst take chunk)
+         (aos-tcp-tx-commit qp (DEV-Q-LEN) cid take))))))
+
+;; Write across circular TX ring wrap without spurious pending-TX queueing.
+(def- tx-write-slice ((qp i64) (cid i64) (s str) (off i64) (cnt i64)) -> i64 !ffi
+  (if (fx<= cnt 0)
+    0
+    (let ((n1 (tx-write-once qp cid s off cnt)))
+      (if (or (fx<= n1 0) (fx>= n1 cnt))
+        n1
+        (let ((n2 (tx-write-once qp cid s (fx+ off n1) (fx- cnt n1))))
+          (if (fx< n2 0) -1 (fx+ n1 n2)))))))
+
+;; Release credit for a torn-down connection `cur` (idempotent), returning `(new-conn credit freed)`.
+(def- release-stale ((cur (? h1/H1Conn)) (credit h1/H1Credit)) -> (values (? h1/H1Conn) h1/H1Credit bool)
+  (if (null cur)
+    (values nil credit nil)
+    (let* ((had (or (fx> (h1/h1conn-held-credit cur) 0) (fx> (h1/h1conn-ctrl-credit cur) 0)))
+           (p (h1/web-h1-conn-release-credit cur credit)))
+      (values nil (cdr p) had))))
+
+;; Advance one TCP slot `(dev, cid)` given its current `H1Conn`; returns `(next-conn credit live-p want-cr freed)`.
+(def- step-one-slot ((qp i64) (dev i64) (cid i64) (cur (? h1/H1Conn))
+                     (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (wall-off-s i64)
+                     (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) (!ffi !try)
+  (let* ((gen (aos-tcp-conn-gen qp (DEV-Q-LEN) cid))
+         (active (not (fx= (fxand gen 1) 0))))
+    (cond
+      ((not active)
+       (mv-let (_nc cr1 f1) (release-stale cur credit)
+         (values nil cr1 nil nil f1)))
+      ((and (not (null cur)) (not (fx= (h1/h1conn-gen cur) gen)))
+       (mv-let (_nc cr0 f0) (release-stale cur credit)
+         (mv-let (nc1 cr1 lv1 wc1 f1) (step-one-slot qp dev cid nil cr0 opts now-ns wall-off-s handler)
+           (values nc1 cr1 lv1 wc1 (or f0 f1)))))
+      (t
+       (let* ((info (aos-tcp-rx-info qp (DEV-Q-LEN) cid))
+              (rx-len (fxand info 1073741823))
+              (pfin (not (fx= (fxand (fxshr info 30) 1) 0)))
+              (conn0
+                (cond
+                  ((not (null cur)) cur)
+                  ((or (fx> rx-len 0) pfin)
+                   (h1/web-h1-conn-new dev cid gen (fmt-ipv4 (aos-tcp-peer-ip qp (DEV-Q-LEN) cid)) now-ns opts))
+                  (t nil))))
+         (if (null conn0)
+           (values nil credit nil nil nil)
+           (let* ((rx-str (if (fx> rx-len 0) (ffi-read-str (aos-tcp-rx-ptr qp (DEV-Q-LEN) cid) rx-len) ""))
+                  (sr (h1/web-h1-conn-step conn0 credit opts rx-str 0 rx-len pfin now-ns wall-off-s handler
+                        (lambda ((s str) (off i64) (cnt i64)) -> i64 (tx-write-slice qp cid s off cnt))))
+                  (closed (h1/h1stepres-closed sr))
+                  (want-tx (h1/h1stepres-want-tx sr))
+                  (want-cr (h1/h1stepres-want-credit sr))
+                  (fl (fxor (if want-tx 1 0) (if closed 2 0)))
+                  (_dn (aos-tcp-step-done qp (DEV-Q-LEN) cid (h1/h1stepres-consumed sr) (h1/h1stepres-handler-calls sr) fl)))
+             (values (if closed nil (h1/h1stepres-conn sr)) (h1/h1stepres-credit sr)
+               (not closed) (and (not closed) want-cr) (h1/h1stepres-freed-credit sr)))))))))
+
+;; Check timeout expiry on one live slot `(dev, cid)` given `cur`; returns `(next-conn credit live-p clear-cw freed)`.
+(def- check-tmo-one ((qp i64) (mp i64) (cid i64) (cur (? h1/H1Conn))
+                     (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64))
+  -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) !ffi
+  (if (null cur)
+    (values nil credit nil t nil)
+    (let ((gen (aos-tcp-conn-gen qp (DEV-Q-LEN) cid)))
+      (if (or (fx= (fxand gen 1) 0) (not (fx= (h1/h1conn-gen cur) gen)))
+        (mv-let (_nc cr1 f1) (release-stale cur credit)
+          (values nil cr1 nil t f1))
+        (let* ((sr (h1/web-h1-conn-check-timeouts cur credit opts now-ns
+                     (lambda ((s str) (off i64) (cnt i64)) -> i64 (tx-write-slice qp cid s off cnt))))
+               (closed (h1/h1stepres-closed sr))
+               (want-tx (h1/h1stepres-want-tx sr))
+               (changed (or closed want-tx (h1/h1stepres-freed-credit sr)))
+               (fl (fxor (if want-tx 1 0) (if closed 2 0)))
+               (_fl (if changed (progn (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 0 fl) (aos-ring-flush qp (DEV-Q-LEN) mp (MMIO-STRIDE))) 0)))
+          (values (if closed nil (h1/h1stepres-conn sr)) (h1/h1stepres-credit sr)
+            (not closed) closed (h1/h1stepres-freed-credit sr)))))))
+
+;; Boot all contiguous devices `dev..ndev-1` owned by this vCPU; returns 0 on success or negative error.
+(def- boot-devs-loop ((q-base i64) (m-base i64) (dev i64) (ndev i64)) -> i64 !ffi
+  (if (fx>= dev ndev)
+    0
+    (let ((rc (aos-boot-dev (fx+ q-base (fx* dev (DEV-Q-LEN))) (DEV-Q-LEN)
+                (fx+ m-base (fx* dev (MMIO-STRIDE))) (MMIO-STRIDE))))
+      (if (not (fx= rc 0)) rc (boot-devs-loop q-base m-base (fx+ dev 1) ndev)))))
+
+;; Compute initial wall-clock offset `(wall_seconds - monotonic_seconds)` once at startup.
+(def- init-wall-off-s () -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (w0 (sys-wall-seconds)))
+    (if (fx> w0 0) (fx- w0 (fx/ t0 1000000000)) 0)))
+
+;; Single-owner O(1) in-place tail-recursive event loop across all `ndev` devices on this vCPU.
+;; `conns` (`!vec`), `live` (`!i64-vec`), and `cwait` (`!i64-vec`) update strictly in place with zero vector copies.
+(def- serve-loop ((q-base i64) (q-len i64) (m-base i64) (ndev i64) (nw i64) (halt-p bool)
+                  (conns (!vec (? h1/H1Conn))) (live !i64-vec) (cwait !i64-vec)
+                  (credit h1/H1Credit) (peak-cred i64) (cred-waits i64) (opts h1/H1Opts) (wall-off-s i64) (now-ns i64) (next-tmo-ns i64)
+                  (phase i64) (dev i64) (wi i64) (mask i64) (did i64) (work i64) (idle-cnt i64) (freed bool)
+                  (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> i64 (!io !ffi !try)
+  (cond
+    ;; Phase 0: poll device `dev` (or finish round -> timeouts / credit-waiters / idle halt).
+    ((fx= phase (PH-POLL))
+     (cond
+       ((fx< dev ndev)
+        (let* ((qp (fx+ q-base (fx* dev (DEV-Q-LEN))))
+               (mp (fx+ m-base (fx* dev (MMIO-STRIDE))))
+               (w0 (aos-net-poll-dev qp (DEV-Q-LEN) mp (MMIO-STRIDE))))
+          (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+            now-ns next-tmo-ns (PH-RDY) dev 0 0 0 (fx+ work w0) idle-cnt freed handler)))
+       ((fx>= now-ns next-tmo-ns)
+        (let* ((cur (h1/h1credit-used-bytes credit))
+               (pk (if (fx> cur peak-cred) cur peak-cred)))
+          (aos-credit-report 65536 (aos-boot-vcpu q-base (DEV-Q-LEN)) pk cur cred-waits (aos-tx-wraps q-base q-len ndev))
+          (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit pk cred-waits opts wall-off-s
+            now-ns (fx+ now-ns 50000000) (PH-TMO) 0 0 0 0 work 0 freed handler)))
+       (freed
+        (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+          now-ns next-tmo-ns (PH-CWAIT) 0 0 0 0 work 0 nil handler))
+       (t
+        (let* ((cur (h1/h1credit-used-bytes credit))
+               (pk (if (fx> cur peak-cred) cur peak-cred))
+               (_r (if (and halt-p (fx= work 0))
+                     (aos-credit-report 65536 (aos-boot-vcpu q-base (DEV-Q-LEN)) pk cur cred-waits (aos-tx-wraps q-base q-len ndev))
+                     0))
+               (_h (if (and halt-p (fx= work 0)) (aos-idle-halt q-base q-len ndev) 0))
+               (ic1 (if (fx> work 0) 0 (fx+ idle-cnt 1)))
+               (need-clk (or (fx> work 0) halt-p (fx>= ic1 256)))
+               (t1 (if need-clk (sys-time-ns) now-ns))
+               (ic2 (if need-clk 0 ic1)))
+          (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit pk cred-waits opts wall-off-s
+            t1 next-tmo-ns (PH-POLL) 0 0 0 0 0 ic2 nil handler)))))
+
+    ;; Phase 1: drain all ready/teardown bits in device `dev`'s K-H-RDY bitmap, flushing virtio rings once.
+    ((fx= phase (PH-RDY))
+     (let* ((qp (fx+ q-base (fx* dev (DEV-Q-LEN))))
+            (cid (aos-rdy-pop qp (DEV-Q-LEN))))
+       (if (fx< cid 0)
+         (progn
+           (if (fx> did 0) (aos-ring-flush qp (DEV-Q-LEN) (fx+ m-base (fx* dev (MMIO-STRIDE))) (MMIO-STRIDE)))
+           (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+             now-ns next-tmo-ns (PH-POLL) (fx+ dev 1) 0 0 0 (fx+ work did) idle-cnt freed handler))
+         (let ((slot (fx+ (fxshl dev 8) cid)))
+           (mv-let (nc cr1 lv1 wc1 f1)
+             (step-one-slot qp dev cid (vec-ref conns slot) credit opts now-ns wall-off-s handler)
+             (let* ((u1 (h1/h1credit-used-bytes cr1))
+                    (pk1 (if (fx> u1 peak-cred) u1 peak-cred))
+                    (cw1 (if wc1 (fx+ cred-waits 1) cred-waits)))
+               (serve-loop q-base q-len m-base ndev nw halt-p
+                 (vec-set conns slot nc) (bmap-set live slot lv1) (bmap-set cwait slot wc1)
+                 cr1 pk1 cw1 opts wall-off-s now-ns next-tmo-ns (PH-RDY) dev 0 0 (fx+ did 1) work idle-cnt (or freed f1) handler)))))))
+
+    ;; Phase 2: periodic 50 ms HTTP deadline sweep over live bitmap words `0..nw-1`.
+    ((fx= phase (PH-TMO))
+     (cond
+       ((not (fx= mask 0))
+        (let* ((bit (i64-ctz mask))
+               (m-next (fxand mask (fx- mask 1)))
+               (slot (fx+ (fxshl (fx- wi 1) 5) bit))
+               (d (fxshr slot 8))
+               (cid (fxand slot 255))
+               (qp (fx+ q-base (fx* d (DEV-Q-LEN))))
+               (mp (fx+ m-base (fx* d (MMIO-STRIDE)))))
+          (mv-let (nc cr1 lv1 clr-cw f1)
+            (check-tmo-one qp mp cid (vec-ref conns slot) credit opts now-ns)
+            (serve-loop q-base q-len m-base ndev nw halt-p
+              (vec-set conns slot nc) (bmap-set live slot lv1) (if clr-cw (bmap-set cwait slot nil) cwait)
+              cr1 peak-cred cred-waits opts wall-off-s now-ns next-tmo-ns (PH-TMO) 0 wi m-next 0 work 0 (or freed f1) handler))))
+       ((fx< wi nw)
+        (let ((wmask (i64-vec-ref live wi)))
+          (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+            now-ns next-tmo-ns (PH-TMO) 0 (fx+ wi 1) wmask 0 work 0 freed handler)))
+       (freed
+        (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+          now-ns next-tmo-ns (PH-CWAIT) 0 0 0 0 work 0 nil handler))
+       (t
+        (let ((cur (h1/h1credit-used-bytes credit)))
+          (aos-credit-report 65536 (aos-boot-vcpu q-base (DEV-Q-LEN)) peak-cred cur cred-waits (aos-tx-wraps q-base q-len ndev))
+          (if (and halt-p (fx= work 0)) (aos-idle-halt q-base q-len ndev))
+          (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+            (sys-time-ns) next-tmo-ns (PH-POLL) 0 0 0 0 0 0 nil handler)))))
+
+    ;; Phase 3: wake credit-backpressured slots in `cwait` bitmap whenever admission credit was freed.
+    (t
+     (cond
+       ((not (fx= mask 0))
+        (let* ((bit (i64-ctz mask))
+               (m-next (fxand mask (fx- mask 1)))
+               (slot (fx+ (fxshl (fx- wi 1) 5) bit))
+               (d (fxshr slot 8))
+               (cid (fxand slot 255))
+               (qp (fx+ q-base (fx* d (DEV-Q-LEN))))
+               (mp (fx+ m-base (fx* d (MMIO-STRIDE)))))
+          (mv-let (nc cr1 lv1 wc1 f1)
+            (step-one-slot qp d cid (vec-ref conns slot) credit opts now-ns wall-off-s handler)
+            (aos-ring-flush qp (DEV-Q-LEN) mp (MMIO-STRIDE))
+            (let* ((u1 (h1/h1credit-used-bytes cr1))
+                   (pk1 (if (fx> u1 peak-cred) u1 peak-cred))
+                   (cw1 (if wc1 (fx+ cred-waits 1) cred-waits)))
+              (serve-loop q-base q-len m-base ndev nw halt-p
+                (vec-set conns slot nc) (bmap-set live slot lv1) (bmap-set cwait slot wc1)
+                cr1 pk1 cw1 opts wall-off-s now-ns next-tmo-ns (PH-CWAIT) 0 wi m-next 0 (fx+ work 1) 0 (or freed f1) handler)))))
+       ((fx< wi nw)
+        (let ((wmask (i64-vec-ref cwait wi)))
+          (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+            now-ns next-tmo-ns (PH-CWAIT) 0 (fx+ wi 1) wmask 0 work 0 freed handler)))
+       (freed
+        (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+          now-ns next-tmo-ns (PH-CWAIT) 0 0 0 0 work 0 nil handler))
+       (t
+        (let ((cur (h1/h1credit-used-bytes credit)))
+          (aos-credit-report 65536 (aos-boot-vcpu q-base (DEV-Q-LEN)) peak-cred cur cred-waits (aos-tx-wraps q-base q-len ndev))
+          (if (and halt-p (fx= work 0)) (aos-idle-halt q-base q-len ndev))
+          (serve-loop q-base q-len m-base ndev nw halt-p conns live cwait credit peak-cred cred-waits opts wall-off-s
+            (sys-time-ns) next-tmo-ns (PH-POLL) 0 0 0 0 0 0 nil handler)))))))
+
+;; Per-vCPU guest entrypoint exported as C symbol `uk_main` (called by uk_vmm with q/s/mmio slices in rdi..r9).
+(def uk-main ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (m-ptr i64) (m-len i64)) -> i64 (!io !ffi !try)
+  (let* ((_t0 (aos-boot-t0 q-ptr (DEV-Q-LEN)))
+         (ndev (aos-boot-ndev q-ptr (DEV-Q-LEN)))
+         (appmode (aos-boot-appmode q-ptr (DEV-Q-LEN)))
+         (halt-p (fx= (aos-boot-mode q-ptr (DEV-Q-LEN)) 1))
+         (r (bwh/make-bench-router))
+         (kv (if (fx= appmode 1) (bwh/build-kv-table-pure 10000) ""))
+         (w1h (bwh/w1-sec-hdrs))
+         (jh (bwh/json-hdrs))
+         (hh (bwh/html-hdrs))
+         (_tkv (aos-boot-tkv q-ptr (DEV-Q-LEN)))
+         (rc0 (boot-devs-loop q-ptr m-ptr 0 ndev)))
+    (if (not (fx= rc0 0))
+      (aos-fatal q-ptr (DEV-Q-LEN) rc0)
+      (let ((rc1 (aos-boot-barrier q-ptr (DEV-Q-LEN) s-ptr s-len m-ptr (MMIO-STRIDE))))
+        (if (not (fx= rc1 0))
+          (aos-fatal q-ptr (DEV-Q-LEN) rc1)
+          (let* ((_rdy (aos-ready q-ptr (DEV-Q-LEN)))
+                 (total (fxshl ndev 8))
+                 (nw (fxshl ndev 3))
+                 ((conns (!vec (? h1/H1Conn))) (vec-make total nil))
+                 ((live !i64-vec) (i64-vec-make nw 0))
+                 ((cwait !i64-vec) (i64-vec-make nw 0))
+                 (opts (h1/default-h1-opts))
+                 (credit (h1/default-h1-credit))
+                 (wall-off-s (init-wall-off-s))
+                 (now0 (sys-time-ns))
+                 (handler (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                            (bwh/bench-http-handler r kv w1h jh hh req env))))
+            (serve-loop q-ptr q-len m-ptr ndev nw halt-p conns live cwait credit 0 0 opts wall-off-s
+              now0 (fx+ now0 50000000) (PH-POLL) 0 0 0 0 0 0 nil handler)))))))
+
+(export-c "uk_main" uk-main ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (m-ptr i64) (m-len i64)) -> i64)

@@ -1,0 +1,484 @@
+;;; bench/alien_os/uk_web/uk_http_probe.aln -- Pure-Alien HTTP/1.1 conformance, W4 byte-exact oracle,
+;;; differential Linux-vs-AlienOS parity, and credit/concurrency stress probe.
+;;;
+;;; Modes:
+;;;   uk_http_probe -- uk-s <host> <port>
+;;;   uk_http_probe -- diff <host-a> <port-a> <host-b> <port-b> <http|kv>
+;;;   uk_http_probe -- stress <host> <port>
+
+(import acr_net :as net)
+(import json :as js)
+(import web.types :as wt)
+(import web.html :as wh)
+(import bench_web_handlers :as bwh)
+
+;; Differential HTTP probe test case pairing a wire payload with body and JSON comparison flags.
+(struct DiffCase (name str) (wire str) (check-body bool) (check-json bool))
+
+;; Parse a non-negative integer string, returning -1 on invalid input.
+(def- parse-port ((x str)) -> i64
+  (let ((v (wt/parse-nonneg-i64-strict x)))
+    (if (null v) -1 v)))
+
+;; Send raw bytes on one TCP connection, optionally reading until EOF or timeout.
+(def- read-all-loop ((fd i64) (acc (list str)) (reads i64) (tmo i64)) -> str !io
+  (if (fx<= reads 0)
+    (string-join (reverse acc) "")
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 tmo)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        (string-join (reverse acc) "")
+        (read-all-loop fd (cons chunk acc) (fx- reads 1) 150)))))
+
+;; Send one raw wire payload over TCP and return the full response bytes.
+(def- raw-req ((host str) (port i64) (wire str) (tmo i64)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt host port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+             (r (read-all-loop fd nil 64 tmo))
+             (_c (net/acr-tcp-close fd)))
+        r))))
+
+;; Send one raw wire payload byte-by-byte (trickle) over TCP and return the response.
+(def- trickle-loop ((fd i64) (wire str) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (let ((ok (net/acr-tcp-write-opt fd (sub wire i (fx+ i 1)) 2000)))
+      (if ok (trickle-loop fd wire (fx+ i 1) n) nil))))
+
+;; Perform a 1-byte trickle request over TCP.
+(def- trickle-req ((host str) (port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt host port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (trickle-loop fd wire 0 (len wire)))
+             (r (read-all-loop fd nil 64 500))
+             (_c (net/acr-tcp-close fd)))
+        r))))
+
+;; Extract HTTP response body after the first CRLFCRLF.
+(def- resp-body ((resp str)) -> str
+  (let ((i (string-find resp "\r\n\r\n" 0)))
+    (if (fx< i 0) "" (sub resp (fx+ i 4) (len resp)))))
+
+;; Extract HTTP status code integer from status line ("HTTP/1.1 200 ..."), or -1.
+(def- resp-status ((resp str)) -> i64
+  (let ((sp (string-find resp " " 0)))
+    (if (or (fx< sp 0) (fx< (len resp) (fx+ sp 4)))
+      -1
+      (parse-port (sub resp (fx+ sp 1) (fx+ sp 4))))))
+
+;; Render the canonical W4 HTML page `pg` using the shared pure bench_web_handlers oracle.
+(def- oracle-w4-body ((pg i64)) -> str
+  (let ((resp (bwh/w4-page-resp (bwh/html-hdrs) (vec (cons "page" (str pg))))))
+    (match (wt/webresp-body resp)
+      ((wt/RespHtml doc) (wh/safehtml-bytes doc))
+      ((wt/RespBytes x) x)
+      (_ ""))))
+
+;; Print PASS/FAIL line and return updated (pass . fail) counts.
+(def- record ((st (pair i64 i64)) (name str) (ok bool) (detail str)) -> (pair i64 i64) !io
+  (if ok
+    (progn
+      (print (cat "PASS " name))
+      (cons (fx+ (car st) 1) (cdr st)))
+    (progn
+      (print (cat "FAIL " name ": " detail))
+      (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Build a GET request string with Connection: close for clean EOF framing.
+(def- get-close ((path str)) -> str
+  (cat "GET " path " HTTP/1.1\r\nHost: bench.local:18080\r\nConnection: close\r\n\r\n"))
+
+;; Check a list of (name . wire) cases expecting a 400 Bad Request status.
+(def- run-bad-cases ((host str) (port i64) (cases (list (pair str str))) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (if (null cases)
+    st
+    (let* ((c (car cases))
+           (r (raw-req host port (cdr c) 400))
+           (code (resp-status r)))
+      (run-bad-cases host port (cdr cases)
+        (record st (car c) (fx= code 400) (cat "status=" (str code)))))))
+
+;; Bad-request 400 cases migrated from uk_wire_probe.go.
+(def- uk-s-bad-cases () -> (list (pair str str))
+  (list
+    (cons "http/bare-lf-400" "GET /kv/1 HTTP/1.1\nHost: x\n\n\r\n\r\n")
+    (cons "http/missing-host-400" "GET /kv/1 HTTP/1.1\r\nAccept: */*\r\n\r\n")
+    (cons "http/duplicate-host-400" "GET /kv/1 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+    (cons "http/bad-version-400" "GET /kv/1 HTTP/2.0\r\nHost: x\r\n\r\n")
+    (cons "http/obs-fold-400" "GET /kv/1 HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n  folded\r\n\r\n")
+    (cons "http/transfer-encoding-400" "GET /kv/1 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    (cons "http/content-length-body-400" "GET /kv/1 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n")
+    (cons "http/space-before-colon-400" "GET /kv/1 HTTP/1.1\r\nHost : x\r\n\r\n")
+    (cons "http/control-char-in-value-400" (cat "GET /kv/1 HTTP/1.1\r\nHost: x" (bytes-byte 1) "y\r\n\r\n"))
+    (cons "http/relative-target-400" "GET kv/1 HTTP/1.1\r\nHost: x\r\n\r\n")
+    (cons "http/malformed-host-bracket-400" "GET /kv/1 HTTP/1.1\r\nHost: [bad\r\n\r\n")
+    (cons "http/malformed-host-port-400" "GET /kv/1 HTTP/1.1\r\nHost: x:nope\r\n\r\n")
+    (cons "http/empty-authority-400" "GET http:///kv/1 HTTP/1.1\r\nHost: x\r\n\r\n")
+    (cons "http/empty-host-with-port-400" "GET http://:80/kv/1 HTTP/1.1\r\nHost: x\r\n\r\n")
+    (cons "http/bad-ip-literal-400" "GET /kv/1 HTTP/1.1\r\nHost: [.]\r\n\r\n")
+    (cons "http/ipv6-too-few-groups-400" "GET /kv/1 HTTP/1.1\r\nHost: [1:2:3]\r\n\r\n")
+    (cons "http/ipv6-too-many-groups-400" "GET /kv/1 HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8:9]\r\n\r\n")
+    (cons "http/ipv6-bad-dotted-tail-400" "GET http://[::ffff:999.1.1.1]/kv/1 HTTP/1.1\r\nHost: x\r\n\r\n")))
+
+;; Run Wave 2 uk-s-only HTTP/1.1 conformance + W4 byte-exact oracle checks.
+(def- mode-uk-s ((host str) (port i64)) -> i64 !io
+  (let* ((st0 (run-bad-cases host port (uk-s-bad-cases) (cons 0 0)))
+         (r-abs (raw-req host port "\r\n\r\nGET http://10.0.0.22/kv/007 HTTP/1.1\r\nHost: 10.0.0.22\r\nConnection: close\r\n\r\n" 500))
+         (st1 (record st0 "http/leading-crlfs-absolute-form-canonical-id"
+                (equal (resp-body r-abs) "{\"k\":7,\"v\":\"val-7-tier7\"}") (resp-body r-abs)))
+         (r-q (raw-req host port "GET http://evil.example?x=/kv/2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" 500))
+         (st2 (record st1 "http/absolute-form-query-is-not-a-path" (fx= (resp-status r-q) 404) (str (resp-status r-q))))
+         (r-ip (raw-req host port "GET http://[v1.fe]/kv/1 HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8]:18080\r\nConnection: close\r\n\r\n" 500))
+         (st3 (record st2 "http/ipvfuture-and-ipv6-literals-accepted" (fx= (resp-status r-ip) 200) (str (resp-status r-ip))))
+         (r-h400 (raw-req host port "HEAD /kv/1 HTTP/1.1\r\nAccept: x\r\n\r\n" 500))
+         (st4 (record st3 "http/head-400-has-no-body" (and (fx= (resp-status r-h400) 400) (equal (resp-body r-h400) ""))
+                (str (resp-status r-h400))))
+         (r-w4a (raw-req host port (get-close "/table/7") 1000))
+         (want7 (oracle-w4-body 7))
+         (st5 (record st4 "w4/page-7-body-byte-exact" (equal (resp-body r-w4a) want7)
+                (cat "got=" (str (len (resp-body r-w4a))) " want=" (str (len want7)))))
+         (r-w4b (raw-req host port (get-close "/table/99999") 1000))
+         (want99 (oracle-w4-body 99999))
+         (st6 (record st5 "w4/page-99999-body-byte-exact" (equal (resp-body r-w4b) want99)
+                (cat "got=" (str (len (resp-body r-w4b))) " want=" (str (len want99))))))
+    (print (cat "HTTP-PROBE pass=" (str (car st6)) " fail=" (str (cdr st6))))
+    (if (fx= (cdr st6) 0) 0 1)))
+
+;; Repeat a string n times.
+(def- repeat-str ((chunk str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (repeat-str chunk (fx- n 1) (cons chunk acc))))
+
+;; Compare status and body between host-a (Linux AlienWeb) and host-b (AlienOS AlienWeb) on one wire request.
+;; When `check-json` is true, also independently parses `bb` with strict RFC 8259 `lib/json.aln`.
+(def- diff-one ((ha str) (pa i64) (hb str) (pb i64) (name str) (wire str) (check-body bool) (check-json bool)
+                (st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((ra (raw-req ha pa wire 800))
+         (rb (raw-req hb pb wire 800))
+         (sa (resp-status ra))
+         (sb (resp-status rb))
+         (ba (resp-body ra))
+         (bb (resp-body rb))
+         (jok (if check-json (if (car (js/parse bb)) t nil) t))
+         (ok (and (fx> sa 0) (fx= sa sb) (or (not check-body) (equal ba bb)) jok)))
+    (record st name ok
+      (cat "linux=" (str sa) "(" (str (len ba)) "B) alienos=" (str sb) "(" (str (len bb)) "B) json=" (if jok "ok" "BAD")))))
+
+;; Run a list of DiffCase differential cases.
+(def- diff-cases ((ha str) (pa i64) (hb str) (pb i64) (xs (list DiffCase)) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (if (null xs)
+    st
+    (let* ((c (car xs))
+           (st1 (diff-one ha pa hb pb (diffcase-name c) (diffcase-wire c) (diffcase-check-body c) (diffcase-check-json c) st)))
+      (diff-cases ha pa hb pb (cdr xs) st1))))
+
+;; Count non-overlapping occurrences of needle in hay.
+(def- count-substr ((hay str) (needle str) (off i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle off)))
+    (if (fx< i 0) acc (count-substr hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Construct a W1 route path under the two-capture user-posts endpoint.
+(def- u-path ((tail str)) -> str (cat "/u" "sers/" tail))
+
+;; Run differential Linux-vs-AlienOS HTTP/1.1 parity checks.
+(def- mode-diff ((ha str) (pa i64) (hb str) (pb i64) (amode str)) -> i64 !io
+  (let* ((big-uri (cat "/" (repeat-str "a" 9000 nil)))
+         (big-hdr (repeat-str "X-Pad: 0123456789abcdef0123456789abcdef\r\n" 900 nil))
+         (cases
+           (append
+             (if (equal amode "kv")
+               (list
+                 (make-diffcase "diff/w8-kv-1" (get-close "/kv/1") t t)
+                 (make-diffcase "diff/w8-kv-42" (get-close "/kv/42") t t)
+                 (make-diffcase "diff/w8-kv-leading-zero" (get-close "/kv/0042") t t)
+                 (make-diffcase "diff/w8-kv-9999" (get-close "/kv/9999") t t)
+                 (make-diffcase "diff/w8-kv-miss" (get-close "/kv/999999") t t))
+               (list
+                 (make-diffcase "diff/w1-json" (get-close (u-path "7/posts/item3?fmt=short")) t t)
+                 (make-diffcase "diff/w1-leading-zero" (get-close (u-path "007/posts/lz?fmt=short")) t t)
+                 (make-diffcase "diff/w1-json-esc" (get-close (u-path "7/posts/a\"b\\c?fmt=x\"y")) t t)
+                 (make-diffcase "diff/w4-page-1" (get-close "/table/1") t nil)
+                 (make-diffcase "diff/w4-page-7" (get-close "/table/7") t nil)
+                 (make-diffcase "diff/w4-page-99999" (get-close "/table/99999") t nil)))
+             (list
+               (make-diffcase "diff/404-not-found" (get-close "/no-such-route") t nil)
+               (make-diffcase "diff/405-post" (cat "POST " (u-path "1/posts/a") " HTTP/1.1\r\nHost: bench.local\r\nConnection: close\r\n\r\n") t nil)
+               (make-diffcase "diff/head-w1" (cat "HEAD " (u-path "7/posts/item3?fmt=short") " HTTP/1.1\r\nHost: bench.local\r\nConnection: close\r\n\r\n") t nil)
+               (make-diffcase "diff/head-w4" "HEAD /table/7 HTTP/1.1\r\nHost: bench.local\r\nConnection: close\r\n\r\n" t nil)
+               (make-diffcase "diff/http10" (cat "GET " (u-path "3/posts/z?fmt=short") " HTTP/1.0\r\n\r\n") t t)
+               (make-diffcase "diff/400-missing-host" (cat "GET " (u-path "1/posts/a") " HTTP/1.1\r\nAccept: */*\r\n\r\n") nil nil)
+               (make-diffcase "diff/400-dup-host" (cat "GET " (u-path "1/posts/a") " HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") nil nil)
+               (make-diffcase "diff/400-obs-fold" (cat "GET " (u-path "1/posts/a") " HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n fold\r\n\r\n") nil nil)
+               (make-diffcase "diff/400-space-colon" (cat "GET " (u-path "1/posts/a") " HTTP/1.1\r\nHost : x\r\n\r\n") nil nil)
+               (make-diffcase "diff/400-relative" "GET users/1 HTTP/1.1\r\nHost: x\r\n\r\n" nil nil)
+               (make-diffcase "diff/400-bad-port" (cat "GET " (u-path "1/posts/a") " HTTP/1.1\r\nHost: x:bad\r\n\r\n") nil nil)
+               (make-diffcase "diff/505-http2" (cat "GET " (u-path "1/posts/a") " HTTP/2.0\r\nHost: x\r\n\r\n") nil nil)
+               (make-diffcase "diff/414-long-uri" (cat "GET " big-uri " HTTP/1.1\r\nHost: x\r\n\r\n") nil nil)
+               (make-diffcase "diff/431-big-hdrs" (cat "GET " (u-path "1/posts/a") " HTTP/1.1\r\nHost: x\r\n" big-hdr "\r\n") nil nil))))
+         (st0 (diff-cases ha pa hb pb cases (cons 0 0)))
+         ;; 3x pipelining parity
+         (pipe-w (cat "GET " (u-path "1/posts/a?fmt=short") " HTTP/1.1\r\nHost: x\r\n\r\n"
+                      "GET " (u-path "2/posts/b?fmt=short") " HTTP/1.1\r\nHost: x\r\n\r\n"
+                      "GET " (u-path "3/posts/c?fmt=short") " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+         (pa-r (raw-req ha pa pipe-w 800))
+         (pb-r (raw-req hb pb pipe-w 800))
+         (st1 (record st0 "diff/pipelined-3x"
+                (and (fx= (count-substr pa-r "HTTP/1.1 200 OK" 0 0) 3)
+                     (fx= (count-substr pb-r "HTTP/1.1 200 OK" 0 0) 3)
+                     (fx>= (string-find pb-r "\"slug\":\"c\"" 0) 0))
+                (cat "linux=" (str (count-substr pa-r "HTTP/1.1 200 OK" 0 0))
+                     " alienos=" (str (count-substr pb-r "HTTP/1.1 200 OK" 0 0)))))
+         ;; 1-byte trickle parity
+         (tr-w (get-close (u-path "9/posts/trickle?fmt=short")))
+         (ta-r (trickle-req ha pa tr-w))
+         (tb-r (trickle-req hb pb tr-w))
+         (st2 (record st1 "diff/trickle-1byte"
+                (and (fx= (resp-status ta-r) 200) (fx= (resp-status tb-r) 200)
+                     (equal (resp-body ta-r) (resp-body tb-r)))
+                (cat "linux=" (str (resp-status ta-r)) " alienos=" (str (resp-status tb-r))))))
+    (print (cat "DIFF-PROBE pass=" (str (car st2)) " fail=" (str (cdr st2))))
+    (if (fx= (cdr st2) 0) 0 1)))
+
+;; Open n stalled connections holding partial large headers, strictly verifying every write succeeded.
+(def- open-stalled ((host str) (port i64) (n i64) (pad str) (acc (list i64)) (ok i64)) -> (pair (list i64) i64) !io
+  (if (fx<= n 0)
+    (cons acc ok)
+    (let ((fd (net/acr-tcp-connect-opt host port 2000)))
+      (if (null fd)
+        (open-stalled host port (fx- n 1) pad acc ok)
+        (let ((w (net/acr-tcp-write-opt fd pad 1000)))
+          (open-stalled host port (fx- n 1) pad (cons fd acc) (if w (fx+ ok 1) ok)))))))
+
+;; Close every fd in a list.
+(def- close-all ((fds (list i64))) -> i64 !io
+  (if (null fds)
+    0
+    (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; Bounded millisecond pause using monotonic sys-time-ns.
+(def- pause-until-ns ((deadline i64)) -> i64 !io
+  (if (fx>= (sys-time-ns) deadline) 0 (pause-until-ns deadline)))
+;; Busy-wait pause for `ms` milliseconds using monotonic nanosecond clock timestamps.
+(def- pause-ms ((ms i64)) -> i64 !io (pause-until-ns (fx+ (sys-time-ns) (fx* ms 1000000))))
+
+;; Parse Content-Length from an HTTP/1.1 header block starting at `off` ending at `hend`, returning -1 if missing.
+(def- parse-cl-hdr ((raw str) (off i64) (hend i64)) -> i64
+  (let ((i (string-find raw "content-length: " off)))
+    (if (or (fx< i 0) (fx>= i hend))
+      -1
+      (let* ((vs (fx+ i 16))
+             (ve (string-find raw "\r\n" vs)))
+        (if (or (fx< ve vs) (fx> ve hend))
+          -1
+          (let ((v (wt/parse-nonneg-i64-strict (sub raw vs ve))))
+            (if (null v) -1 v)))))))
+
+;; Read from `fd` until `buf` holds at least `need` bytes (bounded reads).
+(def- read-at-least ((fd i64) (buf str) (need i64) (reads i64) (tmo i64)) -> str !io
+  (if (or (fx>= (len buf) need) (fx<= reads 0))
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 tmo)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        buf
+        (read-at-least fd (cat buf chunk) need (fx- reads 1) tmo)))))
+
+;; Read and strictly frame-parse one HTTP/1.1 response from `(fd, buf)`, returning #(ok status body rest-buf).
+(def- read-framed-resp ((fd i64) (buf0 str) (tmo i64)) -> (tuple bool i64 str str) !io
+  (let* ((b1 (if (fx>= (string-find buf0 "\r\n\r\n" 0) 0) buf0
+               (let ((c (net/acr-tcp-read-opt fd 65536 tmo)))
+                 (if (null c) buf0 (cat buf0 c)))))
+         (he (string-find b1 "\r\n\r\n" 0)))
+    (if (fx< he 0)
+      (vec nil 0 "" b1)
+      (let* ((st (resp-status b1))
+             (cl (parse-cl-hdr b1 0 he)))
+        (if (fx< cl 0)
+          (vec nil st "" b1)
+          (let* ((bs (fx+ he 4))
+                 (need (fx+ bs cl))
+                 (b2 (read-at-least fd b1 need 32 tmo)))
+            (if (fx< (len b2) need)
+              (vec nil st "" b2)
+              (vec t st (sub b2 bs need) (sub b2 need (len b2))))))))))
+
+;; Drive `n` pipelined keep-alive rounds where each round pipelines TWO 14 KiB W4 GETs (28 KiB > 16 KiB TX ring)
+;; plus one W1 GET in a single write before reading slowly, forcing live circular TX ring wrap across byte 16384
+;; (empirically asserted via guest `tx_wraps > 0` in `UK_HEAP`), strictly frame-parsing and byte-verifying all 3*n responses.
+(def- partial-ack-rounds ((fd i64) (buf str) (want1 str) (k i64) (n i64)) -> bool !io
+  (if (fx>= k n)
+    t
+    (let* ((req-w4 "GET /table/1 HTTP/1.1\r\nHost: bench.local\r\n\r\n")
+           (slug (cat "p" (str k)))
+           (req-w1 (cat "GET " (u-path (cat "7/posts/" slug "?fmt=short")) " HTTP/1.1\r\nHost: bench.local\r\n"
+                        (if (fx= (fx+ k 1) n) "Connection: close\r\n\r\n" "\r\n")))
+           (want-w1 (cat "{\"id\":7,\"slug\":\"" slug "\",\"fmt\":\"short\",\"ok\":true}"))
+           (batch (cat req-w4 (cat req-w4 req-w1)))
+           (ok1 (net/acr-tcp-write-opt fd batch 2000))
+           (_sl (pause-ms 10))
+           (c1 (if ok1 (net/acr-tcp-read-opt fd 2048 2000) nil)))
+      (if (not (and ok1 (not (null c1)) (fx> (len c1) 0)))
+        nil
+        (let* ((r1 (read-framed-resp fd (cat buf c1) 2000))
+               (ok-r1 (and (at r1 0) (fx= (at r1 1) 200) (equal (at r1 2) want1))))
+          (if (not ok-r1)
+            nil
+            (let* ((r2 (read-framed-resp fd (at r1 3) 2000))
+                   (ok-r2 (and (at r2 0) (fx= (at r2 1) 200) (equal (at r2 2) want1))))
+              (if (not ok-r2)
+                nil
+                (let* ((r3 (read-framed-resp fd (at r2 3) 2000))
+                       (ok-r3 (and (at r3 0) (fx= (at r3 1) 200) (equal (at r3 2) want-w1))))
+                  (if (not ok-r3)
+                    nil
+                    (partial-ack-rounds fd (at r3 3) want1 (fx+ k 1) n)))))))))))
+
+;; Multi-round pipelined 2xW4 + W1 TX-ring-wrap regression (Opus M-1 / Sol M4):
+;; Runs under a netns-bounded tcp_rmem (<= 8 KiB) and pipelines 4 rounds (~113 KiB total, 28 KiB per burst > 16 KiB TX ring)
+;; on one persistent TCP connection, forcing real live `tx_wraps > 0` while strictly frame-parsing all 12 responses.
+(def- test-partial-ack-pipeline ((host str) (port i64) (want1 str)) -> bool !io
+  (let ((fd (net/acr-tcp-connect-opt host port 2000)))
+    (if (null fd)
+      nil
+      (let* ((ok (partial-ack-rounds fd "" want1 0 4))
+             (_cl (net/acr-tcp-close fd)))
+        ok))))
+
+;; Strictly validate one slow-reader HTTP/1.1 response: rejects empty/truncated/malformed frames (0-byte read is BAD),
+;; requiring valid `\r\n\r\n` + Content-Length framing and exact body match for 200 or non-empty framed body for 503.
+(def- valid-slow-resp-p ((r str) (want7 str)) -> bool
+  (let ((he (string-find r "\r\n\r\n" 0)))
+    (if (fx< he 0)
+      nil
+      (let* ((st (resp-status r))
+             (cl (parse-cl-hdr r 0 he))
+             (bs (fx+ he 4)))
+        (if (or (fx< cl 0) (not (fx= (len r) (fx+ bs cl))))
+          nil
+          (let ((body (sub r bs (len r))))
+            (cond
+              ((fx= st 200) (equal body want7))
+              ((fx= st 503) (fx> (len body) 0))
+              (t nil))))))))
+
+;; Verify all slow-reader responses deliver strictly framed HTTP 200 (exact want7) or HTTP 503 (never empty/malformed).
+(def- drain-slow-check ((fds (list i64)) (want7 str) (ok i64) (bad i64)) -> (pair i64 i64) !io
+  (if (null fds)
+    (cons ok bad)
+    (let* ((fd (car fds))
+           (r (read-all-loop fd nil 32 800))
+           (_c (net/acr-tcp-close fd))
+           (good (valid-slow-resp-p r want7)))
+      (drain-slow-check (cdr fds) want7 (if good (fx+ ok 1) ok) (if good bad (fx+ bad 1))))))
+
+;; Issue n sequential W1+W4 requests and return count that succeeded with byte-exact bodies.
+(def- run-healthy ((host str) (port i64) (n i64) (want7 str) (ok i64)) -> i64 !io
+  (if (fx<= n 0)
+    ok
+    (let* ((r1 (raw-req host port (get-close (u-path "5/posts/ok?fmt=short")) 1000))
+           (r4 (raw-req host port (get-close "/table/7") 1000))
+           (good (and (fx= (resp-status r1) 200)
+                      (equal (resp-body r1) "{\"id\":5,\"slug\":\"ok\",\"fmt\":\"short\",\"ok\":true}")
+                      (fx= (resp-status r4) 200)
+                      (equal (resp-body r4) want7))))
+      (run-healthy host port (fx- n 1) want7 (if good (fx+ ok 1) ok)))))
+
+;; Stress credit accounting (saturating 2 MiB budget via 180 stalled partial-header slots -> cred_waits > 0 + 32 slow readers),
+;; exercise live pipelined 2xW4 TX ring wrap (tx_wraps > 0), strictly validate slow-reader outcomes, and verify recovery.
+(def- mode-stress ((host str) (port i64)) -> i64 !io
+  (let* ((pad (cat "GET " (u-path "1/posts/a") " HTTP/1.1\r\nHost: x\r\n"
+                   (repeat-str "X-Stall: 0123456789abcdef0123456789abcdef\r\n" 340 nil)))
+         (want1 (oracle-w4-body 1))
+         (want7 (oracle-w4-body 7))
+         (pack-ok (test-partial-ack-pipeline host port want1))
+         (st-res (open-stalled host port 180 pad nil 0))
+         (stalled (car st-res))
+         (wrote (cdr st-res))
+         (slow-res (open-stalled host port 32 (get-close "/table/7") nil 0))
+         (slows (car slow-res))
+         (slow-w (cdr slow-res))
+         (_sl0 (pause-ms 60))
+         (_cl1 (close-all stalled))
+         (slow-chk (drain-slow-check slows want7 0 0))
+         (_sl1 (pause-ms 80))
+         (after (run-healthy host port 20 want7 0))
+         (pack-after (test-partial-ack-pipeline host port want1))
+         (_sl2 (pause-ms 120))
+         (st0 (record (cons 0 0) "stress/partial-ack-tx-wrap" (and pack-ok pack-after)
+                (cat "before=" (if pack-ok "1" "0") " after=" (if pack-after "1" "0"))))
+         (st1 (record st0 "stress/stalled-180-written" (and (fx= (length stalled) 180) (fx= wrote 180))
+                (cat "open=" (str (length stalled)) " wrote=" (str wrote))))
+         (st2 (record st1 "stress/slow-readers-32-validated"
+                (and (fx= (length slows) 32) (fx= slow-w 32) (fx= (cdr slow-chk) 0))
+                (cat "open=" (str (length slows)) " wrote=" (str slow-w)
+                     " ok=" (str (car slow-chk)) " bad=" (str (cdr slow-chk)))))
+         (st3 (record st2 "stress/healthy-after-recovery" (fx= after 20) (cat (str after) "/20"))))
+    (print (cat "STRESS-PROBE pass=" (str (car st3)) " fail=" (str (cdr st3))))
+    (if (fx= (cdr st3) 0) 0 1)))
+
+;; Read until full HTTP/1.1 headers + exact body `want-body` are received (no trailing EOF timeout).
+(def- read-until-body ((fd i64) (acc str) (want-body str) (reads i64) (tmo i64)) -> str !io
+  (if (fx<= reads 0)
+    acc
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 tmo)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        acc
+        (let* ((nxt (cat acc chunk))
+               (he (string-find nxt "\r\n\r\n" 0)))
+          (if (and (fx>= he 0) (fx>= (len nxt) (fx+ (fx+ he 4) (len want-body))))
+            nxt
+            (read-until-body fd nxt want-body (fx- reads 1) tmo)))))))
+
+;; Run `n` parked-VM warm-wake samples inside one client process (eliminating client reactor startup noise):
+;; sleeps 100 ms between samples so the VM parks in HLT, then times fresh TCP connect -> full W1 HTTP 200 validation.
+(def- wake-series-loop ((host str) (port i64) (wire str) (want str) (rem i64) (ok i64)) -> i64 !io
+  (if (fx<= rem 0)
+    ok
+    (let* ((_sl (pause-ms 100))
+           (t0 (sys-time-ns))
+           (fd (net/acr-tcp-connect-opt host port 2000))
+           (r (if (null fd) ""
+                (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+                       (resp (read-until-body fd "" want 16 2000))
+                       (_c (net/acr-tcp-close fd)))
+                  resp)))
+           (t1 (sys-time-ns)))
+      (if (and (fx= (resp-status r) 200) (equal (resp-body r) want))
+        (progn
+          (print (cat "WAKE_US " (str (fx/ (fx- t1 t0) 1000))))
+          (wake-series-loop host port wire want (fx- rem 1) (fx+ ok 1)))
+        (progn
+          (print (cat "WAKE_FAIL status=" (str (resp-status r))))
+          (wake-series-loop host port wire want (fx- rem 1) ok))))))
+
+;; Parked-VM warm-wake probe: warms ARP + client reactor once, then runs 5 fresh connect->HTTP 200 wakes after 100 ms HLT parks.
+(def- mode-wake ((host str) (port i64)) -> i64 !io
+  (let* ((wire (get-close (u-path "7/posts/wake?fmt=short")))
+         (want "{\"id\":7,\"slug\":\"wake\",\"fmt\":\"short\",\"ok\":true}")
+         (fd0 (net/acr-tcp-connect-opt host port 2000))
+         (r0 (if (null fd0) ""
+               (let* ((_w (net/acr-tcp-write-opt fd0 wire 2000))
+                      (resp (read-until-body fd0 "" want 16 2000))
+                      (_c (net/acr-tcp-close fd0)))
+                 resp))))
+    (cond
+      ((not (and (fx= (resp-status r0) 200) (equal (resp-body r0) want)))
+       (progn (print (cat "WAKE_WARMUP_FAIL status=" (str (resp-status r0)))) 1))
+      ((fx= (wake-series-loop host port wire want 5 0) 5) 0)
+      (t 1))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 !io
+  (let ((args (cli-args)))
+    (cond
+      ((and (fx= (length args) 3) (equal (nth 0 args) "uk-s"))
+       (mode-uk-s (nth 1 args) (parse-port (nth 2 args))))
+      ((and (fx= (length args) 6) (equal (nth 0 args) "diff"))
+       (mode-diff (nth 1 args) (parse-port (nth 2 args)) (nth 3 args) (parse-port (nth 4 args)) (nth 5 args)))
+      ((and (fx= (length args) 3) (equal (nth 0 args) "stress"))
+       (mode-stress (nth 1 args) (parse-port (nth 2 args))))
+      ((and (fx= (length args) 3) (equal (nth 0 args) "wake"))
+       (mode-wake (nth 1 args) (parse-port (nth 2 args))))
+      (t
+       (print "Usage: uk_http_probe -- <uk-s HOST PORT | diff HA PA HB PB MODE | stress HOST PORT | wake HOST PORT>")
+       2))))
