@@ -91,6 +91,10 @@
   (def- check-g56 ((g5 (map str any)) (g6 (map str any))) -> bool
     (let ((ig (get g5 "initG")) (l2 (get g5 "lead200")) (kr (get g5 "kernRej"))
           (uv (get g5 "unshVals")) (wv (get g5 "wrapVals")) (qr (get g5 "qRcs")))
+      (chk (fx= (int (get g5 "maxRelOffset")) 1073741824) "max_rel_offset_exact_boundary")
+      (chk (jtrue g5 "badRegrantNoMut") "bad_regrant_no_ring_push_or_mut")
+      (chk (jtrue g5 "okMaxRelAcc") "max_rel_offset_minus_1_accepted")
+      (chk (jtrue g5 "gcStatNegOk") "gc_stat_strict_validation")
       (chk (and (jtrue g5 "badNan") (jtrue g5 "badInf")) "bad_queue_nan/inf")
       (chk (and (fx= (int (at ig 0)) 1) (eq (at ig 1) '__sjson_true)) "unshared_init_grant")
       (chk (fx= (int (get g5 "rcPgEnq")) 0) "unshared_pg_enq")
@@ -142,10 +146,74 @@
       (chk (and (s/contains psrc "ex.io_in_offset(i) >>> 0") (s/contains psrc "ex.io_out_offset(i) >>> 0")) "u32_io_offsets")
       (chk (and (s/contains psrc "ex.table_stage_offset(t) >>> 0") (s/contains psrc "ex.bank_stage_offset(b) >>> 0")) "u32_stage_offsets")))
 
+  ;; Convert list `xs` into a `vec` in O(N).
+  (def- lst->vec ((xs (list any))) -> (vec any)
+    (lst->vec-go xs 0 (vec-make (len xs) nil)))
+
+  ;; Tail helper writing list items into `vec`.
+  (def- lst->vec-go ((xs (list any)) (i i64) (dst (vec any))) -> (vec any)
+    (if (null xs) dst (lst->vec-go (cdr xs) (fx+ i 1) (vec-set dst i (car xs)))))
+
+  ;; Build one shared-mode event JSON map.
+  (def- ev-w ((k i64) (fl i64) (tgt i64) (wh i64) (grp i64) (val any)) -> (map str any)
+    (map "kind" k "flags" fl "target" tgt "when" wh "group" grp "value" val))
+
+  ;; Build one unshared-mode event JSON map (`offset` instead of `when`).
+  (def- ev-o ((k i64) (fl i64) (tgt i64) (off i64) (grp i64) (val any)) -> (map str any)
+    (map "kind" k "flags" fl "target" tgt "offset" off "group" grp "value" val))
+
+  ;; Build a 6-record `EV_BANK` section unit for base coef index `base` at `when`.
+  (def- mk-sec ((base i64) (wh i64)) -> (list any)
+    (list (ev-w 3 1 0 wh 6 0) (ev-w 4 2 base wh 0 1.0) (ev-w 4 2 (fx+ base 1) wh 0 0.0)
+          (ev-w 4 2 (fx+ base 2) wh 0 0.0) (ev-w 4 2 (fx+ base 3) wh 0 0.0) (ev-w 4 2 (fx+ base 4) wh 0 0.0)))
+
+  ;; Build the full 11-record whole-bank update unit (2 sections, 10 coeffs).
+  (def- mk-whole-full ((j i64) (acc (list any))) -> (list any)
+    (if (fx>= j 10)
+      (cons (ev-w 3 1 0 0 11 0) (reverse acc))
+      (mk-whole-full (fx+ j 1) (cons (ev-w 4 2 j 0 0 (if (fx= (fxmod j 5) 0) 0.5 0.0)) acc))))
+
+  ;; Build JSON conformance test cases for `web_worklet_shim.mjs --functional` in Pure Alien.
+  (def- build-functional-cases ((spec-path str)) -> str !fs-ro
+    (let* ((sdec (j/decode (read-file spec-path)))
+           (sdoc (cdr sdec))
+           (bman-path (j/jget-str (get sdoc "biquad8") "manifest" ""))
+           (bman (cdr (j/decode (read-file bman-path))))
+           (gcap (int (get bman "group_cap")))
+           (good (mk-sec 0 4))
+           (dup (list (ev-w 3 1 0 4 6 0) (ev-w 4 2 0 4 0 1.0) (ev-w 4 2 0 4 0 0.0)
+                      (ev-w 4 2 2 4 0 0.0) (ev-w 4 2 3 4 0 0.0) (ev-w 4 2 4 4 0 0.0)))
+           (dec (list (ev-w 3 1 0 4 6 0) (ev-w 4 2 5 4 0 1.0) (ev-w 4 2 4 4 0 0.0)
+                      (ev-w 4 2 7 4 0 0.0) (ev-w 4 2 8 4 0 0.0) (ev-w 4 2 9 4 0 0.0)))
+           (spl (list (ev-w 3 1 0 4 4 0) (ev-w 4 2 0 4 0 1.0) (ev-w 4 2 1 4 0 0.0) (ev-w 4 2 2 4 0 0.0)))
+           (badf (list (ev-w 3 1 0 4 6 0) (ev-w 4 2 0 4 0 1.0) (ev-w 4 2 1 4 0 0.0)
+                       (ev-w 4 2 2 4 0 0.0) (ev-w 4 2 3 4 0 0.0) (ev-w 4 2 4 9 0 0.0)))
+           (nanb (list (ev-w 3 1 0 8 6 0) (ev-w 4 2 0 8 0 "__NAN__") (ev-w 4 2 1 8 0 0.0)
+                       (ev-w 4 2 2 8 0 0.0) (ev-w 4 2 3 8 0 0.0) (ev-w 4 2 4 8 0 0.0)))
+           (zgrp (cons (ev-w 3 1 0 4 0 0) good))
+           (ogrp (cons (ev-w 3 1 0 4 (fx+ gcap 1) 0) good))
+           (biq-b (vec (lst->vec good) (lst->vec dup) (lst->vec dec) (lst->vec spl)
+                       (lst->vec badf) (lst->vec zgrp) (lst->vec ogrp) (lst->vec nanb)))
+           (null-b (vec (car good) '__sjson_null))
+           (big-b (lst->vec (cons (ev-w 3 1 0 4 6 "__BIGINT__") (cdr good))))
+           (pg3 (vec (ev-w 2 1 0 2 3 0) (ev-w 1 2 0 2 0 0.25) (ev-w 1 2 1 2 0 0.75)))
+           (pg1 (vec (ev-w 2 1 0 2 1 0)))
+           (unsh-pg (vec (ev-o 2 1 0 200 3 0) (ev-o 1 2 0 200 0 0.25) (ev-o 1 2 1 200 0 0.5)))
+           (unsh-u3 (vec (ev-o 2 1 0 0 3 0) (ev-o 1 2 0 0 0 0.5) (ev-o 1 2 1 0 0 0.5)))
+           (bad-rg (vec (vec (ev-o 2 1 0 0 2 0) '__sjson_null)
+                        (vec (ev-o 1 0 0 0 0 "__BIGINT__"))
+                        (vec (ev-o 1 0 0 1073741824 0 0.5))
+                        (vec (ev-o 1 0 0 10 0 0.5) (ev-o 1 0 0 5 0 0.5))))
+           (ok-max (vec (ev-o 1 0 0 1073741823 0 0.5))))
+      (j/encode (map "biqBatches" biq-b "nullBatch" null-b "bigBatch" big-b
+                     "wholeOne" (lst->vec (mk-sec 0 0)) "wholeFull" (lst->vec (mk-whole-full 0 nil))
+                     "pg3" pg3 "pg1" pg1 "unshPg" unsh-pg "unshU3" unsh-u3
+                     "badRegrants" bad-rg "okMaxRel" ok-max))))
+
   ;; Invoke web_worklet_shim.mjs --functional under JS engine `bin` and verify all 7 suites in Pure Alien.
   (def run-functional-checks ((root str) (bin str) (eng-name str) (spec-path str)) -> i64 (!io !fs-ro !exec)
     (let* ((shim (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs"))
-           (r (sh/exec-cmd (list bin shim "--functional" spec-path) ""))
+           (r (sh/exec-cmd (list bin shim "--functional" spec-path) (build-functional-cases spec-path)))
            (rc (at r 0))
            (out (s/trim (at r 1)))
            (err (s/trim (at r 2))))

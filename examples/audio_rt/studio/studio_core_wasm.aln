@@ -1,0 +1,459 @@
+;;; examples/audio_rt/studio/studio_core_wasm.aln -- Pure-Alien Wasm32 core DSP math & synthesis
+;;; engine for AlienAudio DSP Studio (0 Wasm imports, compiled via `--target wasm32-web --lib`).
+;;; Owns Jury-stable EQ biquad design, Schur-Cohn admissibility, 256-point radix-2 FFT,
+;;; 8x256 band-limited wavetable atlas, 4x(nParts*132) partitioned convolver IR synthesis,
+;;; 24-dir spherical-head binaural HRTF atlas synthesis, RMS/dB metering, and demo PCM chord synth.
+
+(import ml.math_pure :as m)
+
+;; True when `x` is finite (not NaN and not +/-Inf).
+(def- f64-finite-p ((x f64)) -> bool
+  (and (f64= x x) (f64< (if (f64< x 0.0) (f64- 0.0 x) x) 1.0e308)))
+
+;; Absolute value of `x`.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Clamp `x` to `[lo, hi]`.
+(def- f64-clamp ((x f64) (lo f64) (hi f64)) -> f64
+  (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+
+;; Return 1 iff 5-coeff biquad section `(b0 b1 b2 a1 a2)` satisfies magnitude <= 100 and Jury margin > 0.0011.
+(def studio-biquad-admissible ((b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)) -> i64
+  (let ((ok (and (f64-finite-p b0) (f64-finite-p b1) (f64-finite-p b2) (f64-finite-p a1) (f64-finite-p a2)
+                 (not (f64> (f64-abs b0) 100.0)) (not (f64> (f64-abs b1) 100.0))
+                 (not (f64> (f64-abs b2) 100.0)) (not (f64> (f64-abs a1) 100.0))
+                 (not (f64> (f64-abs a2) 100.0))
+                 (f64< (f64-abs a2) 0.9989)
+                 (f64< (f64-abs a1) (f64- (f64+ 1.0 a2) 0.0011)))))
+    (if ok 1 0)))
+
+;; Write 5 f64 biquad coefficients into linear memory at `out-ptr + off`.
+(def- wr-biquad5 ((out-ptr any) (off i64) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)) -> i64 !ffi
+  (ffi-write-f64 out-ptr off b0)
+  (ffi-write-f64 out-ptr (fx+ off 8) b1)
+  (ffi-write-f64 out-ptr (fx+ off 16) b2)
+  (ffi-write-f64 out-ptr (fx+ off 24) a1)
+  (ffi-write-f64 out-ptr (fx+ off 32) a2)
+  0)
+
+;; Compute Jury-stable 5-coeff EQ biquad into `out-ptr + off` (sanitizing bad/non-finite args to unity).
+(def- peaking-coeffs-at ((freq f64) (sr f64) (gain-db f64) (q f64) (out-ptr any) (off i64)) -> i64 !ffi
+  (let ((pi 3.141592653589793) (ln10 2.302585092994046))
+    (if (or (not (f64-finite-p freq)) (not (f64-finite-p sr))
+            (not (f64-finite-p gain-db)) (not (f64-finite-p q))
+            (not (f64> freq 0.0)) (not (f64> sr 0.0)) (not (f64> q 0.0))
+            (f64< (f64-abs gain-db) 1.0e-6))
+      (wr-biquad5 out-ptr off 1.0 0.0 0.0 0.0 0.0)
+      (let ((cg (f64-clamp gain-db -24.0 24.0)))
+        (if (f64< freq 500.0)
+          (let* ((g (m/exp (f64* (f64/ cg 20.0) ln10)))
+                 (sr-eff (if (f64> sr 8000.0) sr 8000.0))
+                 (p (f64-clamp (m/exp (f64/ (f64* (f64* -2.0 pi) freq) sr-eff)) 0.5 0.985))
+                 (b0 (f64+ 1.0 (f64* (f64- g 1.0) (f64- 1.0 p))))
+                 (np (f64- 0.0 p)))
+            (if (fx= (studio-biquad-admissible b0 np 0.0 np 0.0) 1)
+              (wr-biquad5 out-ptr off b0 np 0.0 np 0.0)
+              (wr-biquad5 out-ptr off 1.0 0.0 0.0 0.0 0.0)))
+          (let* ((a (m/exp (f64* (f64/ cg 40.0) ln10)))
+                 (fm (let ((cap (f64* sr 0.45))) (if (f64< freq cap) freq cap)))
+                 (w0 (f64/ (f64* (f64* 2.0 pi) fm) sr))
+                 (cw (m/cos w0))
+                 (al (f64/ (m/sin w0) (f64* 2.0 q)))
+                 (a0 (f64+ 1.0 (f64/ al a)))
+                 (b0 (f64/ (f64+ 1.0 (f64* al a)) a0))
+                 (b1 (f64/ (f64* -2.0 cw) a0))
+                 (b2 (f64/ (f64- 1.0 (f64* al a)) a0))
+                 (a1-0 (f64/ (f64* -2.0 cw) a0))
+                 (a2-0 (f64/ (f64- 1.0 (f64/ al a)) a0))
+                 (near-edge (or (not (f64< (f64-abs a2-0) 0.997))
+                                (not (f64> (f64+ (f64+ 1.0 a1-0) a2-0) 0.002))
+                                (not (f64> (f64+ (f64- 1.0 a1-0) a2-0) 0.002))))
+                 (a1 (if near-edge (f64* a1-0 0.99) a1-0))
+                 (a2 (if near-edge (f64* a2-0 0.9801) a2-0)))
+            (if (fx= (studio-biquad-admissible b0 b1 b2 a1 a2) 1)
+              (wr-biquad5 out-ptr off b0 b1 b2 a1 a2)
+              (wr-biquad5 out-ptr off 1.0 0.0 0.0 0.0 0.0))))))))
+
+;; Verify caller-supplied Wasm exchange pointer and byte span against required byte count.
+;; Callers must allocate buffers via `alien_wasm_alloc(bytes)` and release via `alien_wasm_free(ptr, bytes)`.
+(def- span-ok? ((ptr any) (avail i64) (need i64)) -> bool
+  (and (not (ffi-ptr-null? ptr)) (fx> need 0) (fx>= avail need) (fx<= avail 2147483647)))
+
+;; Exported entry: compute 5-coeff peaking EQ (40 bytes) into `out-ptr` with strict bounds checks.
+(def studio-peaking-coeffs ((freq f64) (sr f64) (gain-db f64) (q f64) (out-ptr any) (out-bytes i64)) -> i64 !ffi
+  (if (or (not (span-ok? out-ptr out-bytes 40))
+          (not (f64-finite-p freq)) (not (f64-finite-p sr))
+          (not (f64-finite-p gain-db)) (not (f64-finite-p q))
+          (not (f64> freq 0.0)) (not (f64> sr 0.0)) (not (f64> q 0.0)))
+    -1
+    (peaking-coeffs-at freq sr gain-db q out-ptr 0)))
+
+;; Return the canonical 8-band EQ center frequency in Hz for band `i` (`0..7`).
+(def- eq-freq ((i i64)) -> f64
+  (case i (0 60.0) (1 170.0) (2 350.0) (3 1000.0) (4 2500.0) (5 5000.0) (6 10000.0) (else 14000.0)))
+
+;; Fill all 8 EQ bands (40 f64s) into `out-ptr` reading optional `gains-ptr`.
+(def- eq-bank-loop ((gains-ptr any) (has-g i64) (sr f64) (out-ptr any) (i i64)) -> i64 !ffi
+  (if (fx>= i 8)
+    0
+    (let* ((g (if (and (not (fx= has-g 0)) (not (ffi-ptr-null? gains-ptr)))
+                (ffi-read-f64 gains-ptr (fx* i 8)) 0.0))
+           (g-ok (if (f64-finite-p g) g 0.0)))
+      (peaking-coeffs-at (eq-freq i) sr g-ok 1.2 out-ptr (fx* i 40))
+      (eq-bank-loop gains-ptr has-g sr out-ptr (fx+ i 1)))))
+
+;; Exported entry: build 40-coeff Float64 biquad8 bank image (320 bytes) at `out-ptr`.
+(def studio-eq-bank ((gains-ptr any) (gains-bytes i64) (has-g i64) (sr f64)
+                     (out-ptr any) (out-bytes i64)) -> i64 !ffi
+  (if (or (not (span-ok? out-ptr out-bytes 320))
+          (not (f64-finite-p sr)) (not (f64> sr 0.0))
+          (and (not (fx= has-g 0)) (not (span-ok? gains-ptr gains-bytes 64))))
+    -1
+    (eq-bank-loop gains-ptr has-g sr out-ptr 0)))
+
+;; ---------------------------------------------------------------------------
+;; 256-point Radix-2 Cooley-Tukey Forward FFT (f64-vec)
+;; ---------------------------------------------------------------------------
+
+;; Compute 8-bit bit-reversal of `x` (`0..255`).
+(def- bitrev8 ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx>= k 8) acc (bitrev8 (fxshr x 1) (fx+ k 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+;; Perform in-place bit-reversal permutation on interleaved 256-complex linear `!f64-vec` (length 512).
+(def- fft256-bitrev ((z !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i 256)
+    z
+    (let ((j (bitrev8 i 0 0)))
+      (if (fx< i j)
+        (let* ((ai (fxshl i 1)) (aj (fxshl j 1))
+               (ri (f64-vec-ref z ai)) (ii (f64-vec-ref z (fx+ ai 1)))
+               (rj (f64-vec-ref z aj)) (ij (f64-vec-ref z (fx+ aj 1)))
+               ((z1 !f64-vec) (f64-vec-set (f64-vec-set z ai rj) (fx+ ai 1) ij))
+               ((z2 !f64-vec) (f64-vec-set (f64-vec-set z1 aj ri) (fx+ aj 1) ii)))
+          (fft256-bitrev z2 (fx+ i 1)))
+        (fft256-bitrev z (fx+ i 1))))))
+
+;; Inner butterfly loop across `j = 0..half-1` for block starting at `i` (O(1) in-place on `!f64-vec`).
+(def- fft256-bfly ((z !f64-vec) (i i64) (half i64) (j i64)
+                   (wr f64) (wi f64) (wlr f64) (wli f64)) -> !f64-vec
+  (if (fx>= j half)
+    z
+    (let* ((a (fxshl (fx+ i j) 1)) (b (fxshl (fx+ (fx+ i j) half) 1))
+           (ur (f64-vec-ref z a)) (ui (f64-vec-ref z (fx+ a 1)))
+           (br (f64-vec-ref z b)) (bi (f64-vec-ref z (fx+ b 1)))
+           (vr (f64- (f64* br wr) (f64* bi wi)))
+           (vi (f64+ (f64* br wi) (f64* bi wr)))
+           ((z1 !f64-vec) (f64-vec-set (f64-vec-set z a (f64+ ur vr)) (fx+ a 1) (f64+ ui vi)))
+           ((z2 !f64-vec) (f64-vec-set (f64-vec-set z1 b (f64- ur vr)) (fx+ b 1) (f64- ui vi)))
+           (nwr (f64- (f64* wr wlr) (f64* wi wli)))
+           (nwi (f64+ (f64* wr wli) (f64* wi wlr))))
+      (fft256-bfly z2 i half (fx+ j 1) nwr nwi wlr wli))))
+
+;; Block loop across `i = 0, step, 2*step .. 256-step`.
+(def- fft256-blocks ((z !f64-vec) (step i64) (half i64) (i i64) (wlr f64) (wli f64)) -> !f64-vec
+  (if (fx>= i 256)
+    z
+    (fft256-blocks (fft256-bfly z i half 0 1.0 0.0 wlr wli) step half (fx+ i step) wlr wli)))
+
+;; Stage loop across `step = 2, 4, 8 .. 256`.
+(def- fft256-stages ((z !f64-vec) (step i64)) -> !f64-vec
+  (if (fx> step 256)
+    z
+    (let ((ang (f64/ -6.283185307179586 (f64 step))))
+      (fft256-stages (fft256-blocks z step (fxshr step 1) 0 (m/cos ang) (m/sin ang)) (fxshl step 1)))))
+
+;; Run 256-point forward FFT in-place on interleaved 512-element `!f64-vec`.
+(def- fft256-interleaved ((z !f64-vec)) -> !f64-vec
+  (fft256-stages (fft256-bitrev z 0) 2))
+
+;; Load `(re-ptr, im-ptr)` (256 f64 each) into interleaved 512-element `!f64-vec`.
+(def- load-cplx256 ((re-ptr any) (im-ptr any) (i i64) (dst !f64-vec)) -> !f64-vec !ffi
+  (if (fx>= i 256)
+    dst
+    (let* ((k (fxshl i 1)) (o (fx* i 8))
+           ((d1 !f64-vec) (f64-vec-set dst k (ffi-read-f64 re-ptr o)))
+           ((d2 !f64-vec) (f64-vec-set d1 (fx+ k 1) (ffi-read-f64 im-ptr o))))
+      (load-cplx256 re-ptr im-ptr (fx+ i 1) d2))))
+
+;; Store interleaved 512-element `f64-vec` back into `(re-ptr, im-ptr)`.
+(def- store-cplx256 ((re-ptr any) (im-ptr any) (src f64-vec) (i i64)) -> i64 !ffi
+  (if (fx>= i 256)
+    0
+    (let ((k (fxshl i 1)) (o (fx* i 8)))
+      (ffi-write-f64 re-ptr o (f64-vec-ref src k))
+      (ffi-write-f64 im-ptr o (f64-vec-ref src (fx+ k 1)))
+      (store-cplx256 re-ptr im-ptr src (fx+ i 1)))))
+
+;; Exported entry: in-place 256-point forward FFT over linear-memory `(re-ptr, im-ptr)` (2048 B each).
+(def studio-fft256 ((re-ptr any) (re-bytes i64) (im-ptr any) (im-bytes i64)) -> i64 !ffi
+  (if (or (not (span-ok? re-ptr re-bytes 2048)) (not (span-ok? im-ptr im-bytes 2048)))
+    -1
+    (let* (((z0 !f64-vec) (load-cplx256 re-ptr im-ptr 0 (f64-vec-make 512 0.0)))
+           ((z1 !f64-vec) (fft256-interleaved z0)))
+      (store-cplx256 re-ptr im-ptr z1 0))))
+
+;; ---------------------------------------------------------------------------
+;; Wavetable Atlas (8 x 256 f32), Convolver IR (4 x nParts*132 f32), HRTF Atlas
+;; ---------------------------------------------------------------------------
+
+;; Sum band-limited harmonics `h = 1..max-h` for wavetable frame `f` at phase `ph`.
+(def- wt-harm-sum ((f i64) (ph f64) (h i64) (max-h i64) (acc f64)) -> f64
+  (if (fx> h max-h)
+    acc
+    (let ((w (cond ((fx= (fxand f 1) 0) (f64/ 1.0 (f64 h)))
+                   ((fx= (fxand h 1) 1) (f64/ 1.0 (f64 (fx* h h))))
+                   (t 0.0))))
+      (wt-harm-sum f ph (fx+ h 1) max-h (if (f64= w 0.0) acc (f64+ acc (f64* w (m/sin (f64* (f64 h) ph)))))))))
+
+;; Fill wavetable atlas samples `idx = 0..2047` into `out-f32-ptr`.
+(def- wt-fill-loop ((out-ptr any) (f i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= f 8) 0)
+    ((fx>= i 256) (wt-fill-loop out-ptr (fx+ f 1) 0))
+    (t
+     (let* ((ph (f64/ (f64* 6.283185307179586 (f64 i)) 256.0))
+            (v (wt-harm-sum f ph 1 (fx+ 1 (fx* f 3)) 0.0)))
+       (ffi-write-f32 out-ptr (fx* (fx+ (fx* f 256) i) 4) (f64* v 0.55))
+       (wt-fill-loop out-ptr f (fx+ i 1))))))
+
+;; Exported entry: fill 2048-float (8192-byte) band-limited wavetable atlas into `out-ptr`.
+(def studio-build-wavetable ((out-ptr any) (out-bytes i64)) -> i64 !ffi
+  (if (not (span-ok? out-ptr out-bytes 8192)) -1 (wt-fill-loop out-ptr 0 0)))
+
+;; Pack 129 FFT bins from interleaved linear `z` for partition `p` into transposed linear memory.
+(def- pack-part-bins ((out-ptr any) (re-off i64) (im-off i64) (n-parts i64) (p i64)
+                      (z !f64-vec) (j i64)) -> !f64-vec !ffi
+  (if (fx>= j 33)
+    z
+    (let* ((joff (fx+ (fx* (fx* j 4) n-parts) (fx* p 4)))
+           ((z1 !f64-vec) (pack-part-lanes out-ptr re-off im-off joff (fx* j 4) z 0)))
+      (pack-part-bins out-ptr re-off im-off n-parts p z1 (fx+ j 1)))))
+
+;; Pack up to 4 lanes of bin group `j` (`k <= 128`, zeroing imaginary DC/Nyquist).
+(def- pack-part-lanes ((out-ptr any) (re-off i64) (im-off i64) (joff i64) (k0 i64)
+                       (z !f64-vec) (ln i64)) -> !f64-vec !ffi
+  (if (fx>= ln 4)
+    z
+    (let ((k (fx+ k0 ln)))
+      (if (fx<= k 128)
+        (let ((idx (fx* (fx+ joff ln) 4)) (zk (fxshl k 1)))
+          (ffi-write-f32 out-ptr (fx+ re-off idx) (f64-vec-ref z zk))
+          (ffi-write-f32 out-ptr (fx+ im-off idx) (if (or (fx= k 0) (fx= k 128)) 0.0 (f64-vec-ref z (fx+ zk 1)))))
+        0)
+      (pack-part-lanes out-ptr re-off im-off joff k0 z (fx+ ln 1)))))
+
+;; Load 128 real samples from `src[base + i*stride]` into interleaved `z[0..512)` (zeroing im and tail).
+(def- load-part128-z ((src f64-vec) (base i64) (stride i64) (i i64) (z !f64-vec)) -> !f64-vec
+  (if (fx>= i 256)
+    z
+    (let* ((k (fxshl i 1))
+           (rv (if (fx< i 128) (f64-vec-ref src (fx+ base (fx* i stride))) 0.0))
+           ((z1 !f64-vec) (f64-vec-set (f64-vec-set z k rv) (fx+ k 1) 0.0)))
+      (load-part128-z src base stride (fx+ i 1) z1))))
+
+;; FFT and transpose-pack all `n-parts` partitions of `src` (strided by `stride`, starting at `ch-off`).
+(def- pack-chan-parts ((src f64-vec) (ch-off i64) (stride i64) (out-ptr any) (re-off i64) (im-off i64)
+                       (n-parts i64) (p i64) (z !f64-vec)) -> !f64-vec !ffi
+  (if (fx>= p n-parts)
+    z
+    (let* (((z0 !f64-vec) (load-part128-z src (fx+ ch-off (fx* (fx* p 128) stride)) stride 0 z))
+           ((z1 !f64-vec) (fft256-interleaved z0))
+           ((z2 !f64-vec) (pack-part-bins out-ptr re-off im-off n-parts p z1 0)))
+      (pack-chan-parts src ch-off stride out-ptr re-off im-off n-parts (fx+ p 1) z2))))
+
+;; Synthesize exponential decaying stereo noise tail via recurrence multiply `env *= step` in O(N).
+(def- conv-tail-loop ((ir !f64-vec) (i i64) (tot i64) (env f64) (step f64)
+                      (tg f64) (sl i64) (s-r i64)) -> !f64-vec
+  (if (fx>= i tot)
+    ir
+    (let* ((sl1 (fxand (fx+ (fx* sl 1664525) 1013904223) 4294967295))
+           (sr1 (fxand (fx+ (fx* s-r 1664525) 1013904223) 4294967295))
+           (rl (f64- (f64* (f64/ (f64 sl1) 4294967296.0) 2.0) 1.0))
+           (rr (f64- (f64* (f64/ (f64 sr1) 4294967296.0) 2.0) 1.0))
+           (amp (f64* tg env))
+           (k (fxshl i 1))
+           ((ir1 !f64-vec) (f64-vec-set ir k (f64+ (f64-vec-ref ir k) (f64* amp rl))))
+           ((ir2 !f64-vec) (f64-vec-set ir1 (fx+ k 1) (f64+ (f64-vec-ref ir1 (fx+ k 1)) (f64* amp rr)))))
+      (conv-tail-loop ir2 (fx+ i 1) tot (f64* env step) step tg sl1 sr1))))
+
+;; Add 4 early-reflection taps to interleaved stereo `!f64-vec`.
+(def- conv-add-er ((ir !f64-vec) (taps (list i64)) (tot i64) (t-idx i64)) -> !f64-vec
+  (if (null taps)
+    ir
+    (let ((idx (car taps)))
+      (if (fx< idx tot)
+        (let* ((r-idx (if (fx< (fx+ idx 19) tot) (fx+ idx 19) (fx- tot 1)))
+               (den (f64 (fx+ t-idx 1)))
+               (lk (fxshl idx 1)) (rk (fx+ (fxshl r-idx 1) 1))
+               ((ir1 !f64-vec) (f64-vec-set ir lk (f64+ (f64-vec-ref ir lk) (f64/ 0.22 den))))
+               ((ir2 !f64-vec) (f64-vec-set ir1 rk (f64+ (f64-vec-ref ir1 rk) (f64/ 0.20 den)))))
+          (conv-add-er ir2 (cdr taps) tot (fx+ t-idx 1)))
+        (conv-add-er ir (cdr taps) tot (fx+ t-idx 1))))))
+
+;; Exported entry: synthesize 4 transposed convolver KTables (`4 * n-parts * 132` f32s) at `out-ptr`.
+;; `kind-id`: 0 = hall, 1 = plate, 2 = chamber. Fails closed (`-1`) on invalid bounds or short `out-bytes`.
+(def studio-build-convolver ((kind-id i64) (sr f64) (n-parts i64) (out-ptr any) (out-bytes i64)) -> i64 !ffi
+  (if (or (fx< kind-id 0) (fx> kind-id 2) (fx<= n-parts 0) (fx> n-parts 2048)
+          (not (f64-finite-p sr)) (not (f64> sr 0.0))
+          (not (span-ok? out-ptr out-bytes (fx* (fx* n-parts 528) 4))))
+    -1
+      (let* ((tot (fx* n-parts 128))
+             (sr-eff (if (f64> sr 1.0) sr 1.0))
+             (decay (cond ((fx= kind-id 0) 6.9) ((fx= kind-id 1) 10.2) (t 15.5)))
+             (step (m/exp (f64/ (f64- 0.0 decay) sr-eff)))
+             (tg (cond ((fx= kind-id 0) 0.14) ((fx= kind-id 1) 0.17) (t 0.12)))
+             (sl (cond ((fx= kind-id 0) 13371337) ((fx= kind-id 1) 79197919) (t 42114211)))
+             (s-r (fxxor sl 1515870810))
+             (taps (cond ((fx= kind-id 0) (list 211 479 863 1427))
+                         ((fx= kind-id 1) (list 103 251 521 907))
+                         (t (list 67 173 359 619))))
+             ((ir0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl tot 1) 0.0) 0 0.45) 1 0.45))
+             ((ir1 !f64-vec) (conv-add-er ir0 taps tot 0))
+             (ir2 (conv-tail-loop ir1 1 tot step step tg sl s-r))
+             (tb (fx* (fx* n-parts 132) 4)))
+        (ffi-memset out-ptr 0 (fx* tb 4))
+        (let* (((z1 !f64-vec) (pack-chan-parts ir2 0 2 out-ptr 0 tb n-parts 0 (f64-vec-make 512 0.0)))
+               ((_z2 !f64-vec) (pack-chan-parts ir2 1 2 out-ptr (fx* tb 2) (fx* tb 3) n-parts 0 z1)))
+          0))))
+
+;; Synthesize windowed-sinc ear IR into linear `!f64-vec` of length `tlen` (storing sum in `out[tlen]`).
+(def- hrtf-sinc-pass ((out !f64-vec) (i i64) (tlen i64) (dly f64) (sum f64)) -> !f64-vec
+  (if (fx>= i tlen)
+    (f64-vec-set out tlen sum)
+    (let ((dt (f64- (f64 i) dly)))
+      (if (f64< (f64-abs dt) 10.0)
+        (let* ((pi 3.141592653589793)
+               (sinc (if (f64< (f64-abs dt) 1.0e-9) 1.0 (f64/ (m/sin (f64* pi dt)) (f64* pi dt))))
+               (u (f64/ (f64+ dt 10.0) 20.0))
+               (win (f64+ (f64- 0.42 (f64* 0.5 (m/cos (f64* 6.283185307179586 u))))
+                          (f64* 0.08 (m/cos (f64* 12.566370614359172 u)))))
+               (v (f64* sinc win)))
+          (hrtf-sinc-pass (f64-vec-set out i v) (fx+ i 1) tlen dly (f64+ sum v)))
+        (hrtf-sinc-pass (f64-vec-set out i 0.0) (fx+ i 1) tlen dly sum)))))
+
+;; Normalize and apply 1-pole shadowing lowpass `(1-a)*x + a*y1` in-place on linear `!f64-vec`.
+(def- hrtf-shadow-pass ((v !f64-vec) (i i64) (tlen i64) (inv f64) (a f64) (y1 f64)) -> !f64-vec
+  (if (fx>= i tlen)
+    v
+    (let* ((x (f64* (f64-vec-ref v i) inv))
+           (y (f64+ (f64* (f64- 1.0 a) x) (f64* a y1))))
+      (hrtf-shadow-pass (f64-vec-set v i y) (fx+ i 1) tlen inv a y))))
+
+;; Synthesize and pack all `n-dirs` directions of the spherical-head HRTF atlas into `out-ptr`.
+(def- hrtf-dir-loop ((out-ptr any) (d i64) (n-dirs i64) (n-parts i64) (sr f64)
+                     (cos-el f64) (base-dly f64) (z !f64-vec)) -> i64 !ffi
+  (if (fx>= d n-dirs)
+    0
+    (let* ((pi 3.141592653589793)
+           (tlen (fx* n-parts 128))
+           (az-rad (f64/ (f64* (f64+ -180.0 (f64* (f64 d) (f64/ 360.0 (f64 n-dirs)))) pi) 180.0))
+           (saz (f64* (m/sin az-rad) cos-el))
+           (itd (f64* (f64* 0.00065 sr) saz))
+           (dl (let ((x (f64- base-dly (f64* 0.5 itd)))) (if (f64> x 4.0) x 4.0)))
+           (dr (let ((x (f64+ base-dly (f64* 0.5 itd)))) (if (f64> x 4.0) x 4.0)))
+           (shl (f64-clamp (f64+ 0.18 (f64* 0.32 saz)) 0.02 0.65))
+           (shr (f64-clamp (f64- 0.18 (f64* 0.32 saz)) 0.02 0.65))
+           (sub-b (fx* (fx* n-parts 132) 4))
+           (doff (fx* d (fx* sub-b 4)))
+           ((el0 !f64-vec) (hrtf-sinc-pass (f64-vec-make (fx+ tlen 1) 0.0) 0 tlen dl 0.0))
+           (sl (f64-vec-ref el0 tlen))
+           (el1 (hrtf-shadow-pass el0 0 tlen (if (f64> sl 1.0e-6) (f64/ 1.0 sl) 1.0) shl 0.0))
+           ((z1 !f64-vec) (pack-chan-parts el1 0 1 out-ptr doff (fx+ doff sub-b) n-parts 0 z))
+           ((er0 !f64-vec) (hrtf-sinc-pass (f64-vec-make (fx+ tlen 1) 0.0) 0 tlen dr 0.0))
+           (sr-s (f64-vec-ref er0 tlen))
+           (er1 (hrtf-shadow-pass er0 0 tlen (if (f64> sr-s 1.0e-6) (f64/ 1.0 sr-s) 1.0) shr 0.0))
+           ((z2 !f64-vec) (pack-chan-parts er1 0 1 out-ptr (fx+ doff (fx* sub-b 2)) (fx+ doff (fx* sub-b 3)) n-parts 0 z1)))
+      (hrtf-dir-loop out-ptr (fx+ d 1) n-dirs n-parts sr cos-el base-dly z2))))
+
+;; Exported entry: build `n-dirs * n-parts * 528` float HRTF atlas at `out-ptr` with span check.
+(def studio-build-hrtf ((n-dirs i64) (n-parts i64) (sr f64) (elev-deg f64)
+                        (out-ptr any) (out-bytes i64)) -> i64 !ffi
+  (if (or (fx<= n-dirs 0) (fx> n-dirs 128) (fx<= n-parts 0) (fx> n-parts 64)
+          (not (f64-finite-p sr)) (not (f64> sr 0.0)) (not (f64-finite-p elev-deg)))
+    -1
+    (let ((tot-b (fx* (fx* (fx* n-dirs n-parts) 528) 4)))
+      (if (not (span-ok? out-ptr out-bytes tot-b))
+        -1
+        (let* ((el-rad (f64/ (f64* elev-deg 3.141592653589793) 180.0))
+               (base-dly (f64* 20.0 (f64+ 1.0 (f64* 0.15 (m/sin el-rad))))))
+          (ffi-memset out-ptr 0 tot-b)
+          (hrtf-dir-loop out-ptr 0 n-dirs n-parts sr (m/cos el-rad) base-dly (f64-vec-make 512 0.0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Metering (RMS, dB Reduction) & Demo Cmaj7 Stereo PCM16 Synthesis
+;; ---------------------------------------------------------------------------
+
+;; Accumulate squared finite f32 samples at `in-ptr[0..n)`.
+(def- rms-loop ((in-ptr any) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (let ((v (ffi-read-f32 in-ptr (fx* i 4))))
+      (rms-loop in-ptr (fx+ i 1) n (if (f64-finite-p v) (f64+ acc (f64* v v)) acc)))))
+
+;; Exported entry: compute RMS of `n` f32 samples at `in-ptr` (returns `-1.0` on null/short span).
+(def studio-compute-rms ((in-ptr any) (in-bytes i64) (n i64)) -> f64 !ffi
+  (if (or (fx<= n 0) (fx> n 16777216) (not (span-ok? in-ptr in-bytes (fx* n 4))))
+    -1.0
+    (f64sqrt (f64/ (rms-loop in-ptr 0 n 0.0) (f64 n)))))
+
+;; Exported entry: compute clamped `[0, 60]` dB attenuation from pre/post RMS levels.
+(def studio-compute-db-red ((pre-rms f64) (post-rms f64)) -> f64
+  (if (or (not (f64-finite-p pre-rms)) (not (f64> pre-rms 1.0e-5)))
+    0.0
+    (let* ((sp (if (f64-finite-p post-rms) post-rms 0.0))
+           (den (if (f64> sp 1.0e-6) sp 1.0e-6))
+           (db (f64* 20.0 (f64/ (m/log (f64/ pre-rms den)) 2.302585092994046))))
+      (f64-clamp db 0.0 60.0))))
+
+;; Write little-endian signed 16-bit clamped sample at `ptr + off`.
+(def- wr-i16-clamped ((ptr any) (off i64) (v f64)) -> i64 !ffi
+  (let* ((cl (f64-clamp v -32767.0 32767.0))
+         (iv (f64->int (if (not (f64< cl 0.0)) (f64+ cl 0.5) (f64- cl 0.5))))
+         (u (fxand iv 65535)))
+    (ffi-write-u8 ptr off (fxand u 255))
+    (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr u 8) 255))
+    0))
+
+;; Synthesize `frames` stereo Cmaj7 demo PCM16 samples into `out-ptr`.
+(def- demo-pcm-loop ((out-ptr any) (i i64) (frames i64) (sr f64)) -> i64 !ffi
+  (if (fx>= i frames)
+    0
+    (let* ((t0 (f64/ (f64 i) sr))
+           (a0 (let ((x (f64* t0 25.0))) (if (f64< x 1.0) x 1.0)))
+           (env (f64* a0 (m/exp (f64* -1.4 t0))))
+           (twopi 6.283185307179586)
+           (p0 (f64* (f64* twopi 261.63) t0)) (p1 (f64* (f64* twopi 329.63) t0))
+           (p2 (f64* (f64* twopi 392.0) t0)) (p3 (f64* (f64* twopi 493.88) t0))
+           (l (f64+ (f64+ (f64* (m/sin p0) 0.28) (f64* (m/sin p1) 0.16))
+                    (f64+ (f64* (m/sin p2) 0.28) (f64* (m/sin p3) 0.16))))
+           (r (f64+ (f64+ (f64* (m/sin (f64+ p0 0.35)) 0.16) (f64* (m/sin (f64+ p1 0.35)) 0.28))
+                    (f64+ (f64* (m/sin (f64+ p2 0.35)) 0.16) (f64* (m/sin (f64+ p3 0.35)) 0.28))))
+           (o (fx* i 4)))
+      (wr-i16-clamped out-ptr o (f64* (f64* l env) 22000.0))
+      (wr-i16-clamped out-ptr (fx+ o 2) (f64* (f64* r env) 22000.0))
+      (demo-pcm-loop out-ptr (fx+ i 1) frames sr))))
+
+;; Exported entry: synthesize `frames` stereo Int16 demo chord samples at `out-ptr` with span check.
+(def studio-synth-demo-pcm ((out-ptr any) (frames i64) (sr f64) (out-bytes i64)) -> i64 !ffi
+  (if (or (fx<= frames 0) (fx> frames 2880000)
+          (not (span-ok? out-ptr out-bytes (fx* frames 4)))
+          (not (f64-finite-p sr)) (not (f64> sr 0.0)))
+    -1
+    (demo-pcm-loop out-ptr 0 frames sr)))
+
+(export-c "studio_biquad_admissible" studio-biquad-admissible
+          ((b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)) -> i64)
+(export-c "studio_peaking_coeffs" studio-peaking-coeffs
+          ((freq f64) (sr f64) (gain-db f64) (q f64) (out-ptr c-ptr) (out-bytes i64)) -> i64)
+(export-c "studio_eq_bank" studio-eq-bank
+          ((gains-ptr c-ptr) (gains-bytes i64) (has-g i64) (sr f64) (out-ptr c-ptr) (out-bytes i64)) -> i64)
+(export-c "studio_fft256" studio-fft256
+          ((re-ptr c-ptr) (re-bytes i64) (im-ptr c-ptr) (im-bytes i64)) -> i64)
+(export-c "studio_build_wavetable" studio-build-wavetable ((out-ptr c-ptr) (out-bytes i64)) -> i64)
+(export-c "studio_build_convolver" studio-build-convolver
+          ((kind-id i64) (sr f64) (n-parts i64) (out-ptr c-ptr) (out-bytes i64)) -> i64)
+(export-c "studio_build_hrtf" studio-build-hrtf
+          ((n-dirs i64) (n-parts i64) (sr f64) (elev-deg f64) (out-ptr c-ptr) (out-bytes i64)) -> i64)
+(export-c "studio_compute_rms" studio-compute-rms ((in-ptr c-ptr) (in-bytes i64) (n i64)) -> f64)
+(export-c "studio_compute_db_red" studio-compute-db-red ((pre-rms f64) (post-rms f64)) -> f64)
+(export-c "studio_synth_demo_pcm" studio-synth-demo-pcm ((out-ptr c-ptr) (frames i64) (sr f64) (out-bytes i64)) -> i64)

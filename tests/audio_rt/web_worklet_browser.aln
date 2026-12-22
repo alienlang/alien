@@ -88,9 +88,10 @@
     "  assert(bq.energy > 10.0, \"biquad8 non-zero energy\");\n"
     "  const syn = await runOfflineKernel(\"synth64\", { sr: 48000, frames: 48000, inCh: 0, outCh: 2, sendEvents: (h) => sendParamPairs(h, [{id:0,value:261.63/48000},{id:64,value:0.8},{id:1,value:329.63/48000},{id:65,value:0.7},{id:2,value:392.0/48000},{id:66,value:0.7}]) });\n"
     "  assert(syn.energy > 1.0, \"synth64 polyphonic audio\");\n"
-    "  let rej64 = false; const ctxRec = new OfflineAudioContext(2, 4096, 48000); await ctxRec.audioWorklet.addModule(\"/web/adsp_processor.mjs\");\n"
-    "  try { const a64 = await loadArtifacts(\"gain_mix_64\"); assert(Boolean(detectVariant(a64.wasmShared, a64.wasmUnshared)), \"gain_mix_64 variant\"); await createAdspWorklet(ctxRec, a64.manifest, { wasmShared: a64.wasmShared, wasmUnshared: a64.wasmUnshared }, { processorName: \"adsp-audio-worklet\" }); } catch (_) { rej64 = true; }\n"
-    "  assert(rej64, \"gain_mix_64 rejected\");\n"
+    "  let rej64 = false, rej64Msg = \"\"; const ctxRec = new OfflineAudioContext(2, 4096, 48000); await ctxRec.audioWorklet.addModule(\"/web/adsp_processor.mjs\");\n"
+    "  const a64 = await loadArtifacts(\"gain_mix_64\"); assert(a64.manifest?.max_frames === 64 && Boolean(detectVariant(a64.wasmShared, a64.wasmUnshared)), \"gain_mix_64 fixture valid\");\n"
+    "  try { await createAdspWorklet(ctxRec, a64.manifest, { wasmShared: a64.wasmShared, wasmUnshared: a64.wasmUnshared }, { processorName: \"adsp-audio-worklet\" }); } catch (e) { rej64 = true; rej64Msg = String(e?.message || e); }\n"
+    "  assert(rej64 && rej64Msg.includes(\"[QUANTUM_SIZE]\") && rej64Msg.includes(\"max_frames (64) < renderQuantumSize (128)\"), \"gain_mix_64 rejected with [QUANTUM_SIZE]: \" + rej64Msg);\n"
     "  const aOk = await loadArtifacts(\"gain_mix\"); assert(Boolean(detectVariant(aOk.wasmShared, aOk.wasmUnshared)), \"gain_mix recovery variant\");\n"
     "  const recH = await createAdspWorklet(ctxRec, aOk.manifest, { wasmShared: aOk.wasmShared, wasmUnshared: aOk.wasmUnshared }, { processorName: \"adsp-audio-worklet\" });\n"
     "  recH.node.connect(ctxRec.destination); await ctxRec.startRendering(); await recH.retire();\n"
@@ -134,11 +135,50 @@
            (cat "studio EQ band " (str sct) " coeff mismatch (" fv ")"))
       (verify-eq-bands fv bank adm (cdr freqs) (cdr gains) (fx+ sct 1)))))
 
+;; Generate `n` deterministic f32-rounded LCG noise samples matching `(u32 / 2^32 - 0.5) * 0.5` from `seed = 541`.
+(def- gen-eq-noise ((seed i64) (i i64) (n i64) (dst (vec f64))) -> (vec f64)
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (v (f32-bits->f64 (f64->f32-bits (f64* (f64- (f64/ (f64 s1) 4294967296.0) 0.5) 0.5)))))
+      (gen-eq-noise s1 (fx+ i 1) n (vec-set dst i v)))))
+
+;; Apply one 5-coeff biquad section `(b0 b1 b2 a1 a2)` in f64 across `src[0..n)`.
+(def- biquad-sec-loop ((src (vec f64)) (dst (vec f64)) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)
+                       (x1 f64) (x2 f64) (y1 f64) (y2 f64) (i i64) (n i64)) -> (vec f64)
+  (if (fx>= i n)
+    dst
+    (let* ((x0 (at src i))
+           (y0 (f64- (f64- (f64+ (f64+ (f64* b0 x0) (f64* b1 x1)) (f64* b2 x2)) (f64* a1 y1)) (f64* a2 y2))))
+      (biquad-sec-loop src (vec-set dst i y0) b0 b1 b2 a1 a2 x0 x1 y0 y1 (fx+ i 1) n))))
+
+;; Run all 8 biquad sections from `bank` (40 coeffs) in f64 over `src`.
+(def- biquad-ref-8 ((src (vec f64)) (bank (vec any)) (sct i64)) -> (vec f64)
+  (if (fx>= sct 8)
+    src
+    (let* ((o (fx* sct 5))
+           (nx (biquad-sec-loop src (vec-make (len src) 0.0)
+                                (to-f64 (at bank o)) (to-f64 (at bank (fx+ o 1)))
+                                (to-f64 (at bank (fx+ o 2))) (to-f64 (at bank (fx+ o 3)))
+                                (to-f64 (at bank (fx+ o 4))) 0.0 0.0 0.0 0.0 0 (len src))))
+      (biquad-ref-8 nx bank (fx+ sct 1)))))
+
+;; Compute maximum absolute difference between JSON float vector `got` and f64 vector `want`.
+(def- max-abs-diff ((got (vec any)) (want (vec f64)) (i i64) (acc f64)) -> f64
+  (if (fx>= i (len want))
+    acc
+    (let ((d (f64-abs (f64- (to-f64 (at got i)) (at want i)))))
+      (max-abs-diff got want (fx+ i 1) (if (f64> d acc) d acc)))))
+
 ;; Verify headless studio/cert contract checks for one variant (shared or unshared).
-(def- verify-variant-contract ((fv str) (v (map str any))) -> bool
-  (let ((gmo (get v "gmOut"))
-        (freqs (list 60.0 170.0 350.0 1000.0 2500.0 5000.0 10000.0 14000.0))
-        (gains (list 6.0 -6.0 3.0 -3.0 6.0 -6.0 3.0 -3.0)))
+(def- verify-variant-contract ((fv str) (v (map str any)) (xn (vec f64))) -> bool
+  (let* ((gmo (get v "gmOut"))
+         (freqs (list 60.0 170.0 350.0 1000.0 2500.0 5000.0 10000.0 14000.0))
+         (gains (list 6.0 -6.0 3.0 -3.0 6.0 -6.0 3.0 -3.0))
+         (eq-bank (get v "eqBank"))
+         (flat-diff (max-abs-diff (get v "yFlat") xn 0 0.0))
+         (eq-ref (biquad-ref-8 xn eq-bank 0))
+         (eq-diff (max-abs-diff (get v "yEq") eq-ref 0 0.0)))
     (chk (not (jtrue v "badProcName")) (cat "unexpected processorName (" fv ")"))
     (chk (equal (j/jget-str v "picked" "") fv) (cat "detectVariant mismatch for " fv))
     (chk (jtrue v "gmHasIn") (cat "gain_mix missing inputGains[0] (" fv ")"))
@@ -146,19 +186,143 @@
               (f64le (f64-abs (f64- (to-f64 (at gmo 1)) 0.125)) 1.0e-4))
          (cat "gain_mix setupParams scaling failed (" fv ")"))
     (chk (fx= (int (get v "brc")) 0) (cat "studio sendBankUpdate failed (" fv ")"))
-    (chk (f64le (to-f64 (get v "flatMaxDiff")) 1.0e-6) (cat "studio EQ boot not flat (" fv ")"))
-    (verify-eq-bands fv (get v "eqBank") (get v "eqAdm") freqs gains 0)
-    (chk (and (fx= (int (get v "eqRc")) 0) (f64le (to-f64 (get v "eqMaxDiff")) 1.0e-4))
+    (chk (f64le flat-diff 1.0e-6) (cat "studio EQ boot not flat (" fv ")"))
+    (verify-eq-bands fv eq-bank (get v "eqAdm") freqs gains 0)
+    (chk (and (fx= (int (get v "eqRc")) 0) (f64le eq-diff 1.0e-4))
          (cat "studio EQ sendBankUpdate mismatch (" fv ")"))
     (chk (fx= (int (get v "prc")) 0) (cat "studio sendParamEvents failed (" fv ")"))
     (chk (and (f64= (to-f64 (get v "pkBoot")) 0.0) (f64> (to-f64 (get v "pkNote")) 1.0e-3))
          (cat "studio synth64 boot silence / note audibility failed (" fv ")"))
-    (chk (jtrue v "rej64") (cat "gain_mix_64 must fail closed (" fv ")"))))
+    (let ((r64-msg (j/jget-str v "rej64Msg" "")))
+      (chk (and (jtrue v "rej64")
+                (s/contains r64-msg "[QUANTUM_SIZE]")
+                (s/contains r64-msg "max_frames (64) < renderQuantumSize (128)"))
+           (cat "gain_mix_64 must fail closed with [QUANTUM_SIZE] (" fv "): " r64-msg)))))
 
-;; Verify self-check JSON payload for bundle servers and/or Studio server.
-(def- verify-self-check ((doc (map str any))) -> i64 !io
-  (if (has doc "bundle")
-    (let* ((b (get doc "bundle"))
+;; Exact required 19 Studio DSP module keys.
+(def- req-studio-mods () -> (list str)
+  (list "synth64" "biquad8" "freeverb" "convolver_1s" "ns_48k" "vad_48k"
+        "aec_dual" "rnn_vad" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus"
+        "w8b_neural_ns" "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"))
+
+;; Exact required 3 utility Wasm32 worker/core module keys.
+(def- req-studio-workers () -> (list str) (list "opus_audition.wasm" "audio_export.wasm" "studio_core.wasm"))
+
+;; Exact required 7 static Studio web asset keys.
+(def- req-studio-assets () -> (list str)
+  (list "index.html" "studio.css" "studio_app.mjs" "studio_worker.mjs"
+        "adsp_main.mjs" "adsp_processor.mjs" "adsp_ring.mjs"))
+
+;; True when string `x` is in list `xs`.
+(def- str-in-p ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-p x (cdr xs)))))
+
+;; True when every element of `a` is in `b`.
+(def- str-subset-p ((a (list str)) (b (list str))) -> bool
+  (cond ((null a) t) ((str-in-p (car a) b) (str-subset-p (cdr a) b)) (t nil)))
+
+;; True when lists `a` and `b` represent the exact same set of unique strings.
+(def- str-set-eq-p ((a (list str)) (b (list str))) -> bool
+  (and (fx= (len a) (len b)) (str-subset-p a b) (str-subset-p b a)))
+
+;; Tail-recursive check that all 64 characters of `src` are lowercase hexadecimal digits.
+(def- hex64-loop ((src str) (i i64)) -> bool
+  (if (fx>= i 64) t
+    (let ((c (char-code-at src i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex64-loop src (fx+ i 1)) nil))))
+
+;; True when `s` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+(def- valid-sha256-p ((s str)) -> bool (and (fx= (len s) 64) (hex64-loop s 0)))
+
+;; Validate non-empty artifact filename, valid 64-hex SHA-256, and uniqueness before inserting into `acc`.
+(def- put-unique-sha ((acc (map str str)) (fname str) (sha str)) -> (map str str)
+  (chk (not (equal fname "")) "Studio manifest contains empty artifact filename")
+  (chk (valid-sha256-p sha) (cat "Studio manifest invalid 64-hex SHA-256 for " fname))
+  (chk (not (has acc fname)) (cat "Studio manifest duplicate artifact filename: " fname))
+  (put acc fname sha))
+
+;; Build a validated unique map of `filename -> expected-sha256` from a decoded `studio_manifest.json` modules map.
+(def- collect-mod-shas ((mods (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc
+    (let* ((e (get mods (car ks)))
+           (a1 (put-unique-sha acc (j/jget-str e "manifest" "") (j/jget-str e "manifest_sha256" "")))
+           (a2 (put-unique-sha a1 (j/jget-str e "unshared" "") (j/jget-str e "unshared_sha256" "")))
+           (a3 (put-unique-sha a2 (j/jget-str e "shared" "") (j/jget-str e "shared_sha256" ""))))
+      (collect-mod-shas mods (cdr ks) a3))))
+
+;; Validate and add unique worker module or static asset SHA-256 entries into `acc`.
+(def- collect-entry-shas ((tbl (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc
+    (let* ((k (car ks)) (e (get tbl k)))
+      (collect-entry-shas tbl (cdr ks) (put-unique-sha acc k (j/jget-str e "sha256" ""))))))
+
+;; Verify every fetched Studio HTTP entry returned HTTP 200, valid Wasm magic, and exact non-empty 64-hex SHA-256.
+(def- verify-studio-fetches ((plan (list (pair str bool))) (chks (vec any)) (shas (map str str)) (i i64)) -> bool
+  (if (null plan)
+    t
+    (let* ((fname (car (car plan)))
+           (want-w (cdr (car plan)))
+           (row (at chks i))
+           (got-sha (if (fx> (len row) 2) (str (at row 2)) ""))
+           (want-sha (map-get-or shas fname "")))
+      (chk (eq (at row 0) '__sjson_true) (cat "Studio HTTP fetch failed: " fname))
+      (if want-w (chk (eq (at row 1) '__sjson_true) (cat "Studio invalid wasm magic: " fname)) t)
+      (chk (valid-sha256-p want-sha) (cat "Studio manifest missing valid 64-hex SHA-256 for " fname))
+      (chk (equal got-sha want-sha) (cat "Studio HTTP SHA-256 mismatch for " fname))
+      (verify-studio-fetches (cdr plan) chks shas (fx+ i 1)))))
+
+;; Verify every planned fetch filename is non-empty and unique across all manifest sections.
+(def- check-unique-plan ((plan (list (pair str bool))) (seen (map str bool))) -> bool
+  (if (null plan) t
+    (let ((fname (car (car plan))))
+      (chk (not (equal fname "")) "Studio fetch plan contains empty filename")
+      (chk (not (has seen fname)) (cat "Studio fetch plan duplicate filename: " fname))
+      (check-unique-plan (cdr plan) (put seen fname t)))))
+
+;; Collect `#(mod-count worker-count (list (pair filename want-wasm)))` from `studio_manifest.json` in `sd`.
+(def- studio-fetch-plan ((sd str)) -> (vec any) !fs-ro
+  (let* ((dec (j/decode (read-file (sh/path-join sd "studio_manifest.json"))))
+         (_d (chk (eq (car dec) 'ok) "Studio studio_manifest.json decode failed"))
+         (man (cdr dec))
+         (mods (get man "modules"))
+         (wmods (get man "worker_modules"))
+         (assets (get man "assets"))
+         (mkeys (map-keys mods))
+         (wkeys (map-keys wmods))
+         (akeys (map-keys assets))
+         (s0 (collect-mod-shas mods mkeys (map)))
+         (s1 (collect-entry-shas wmods wkeys s0))
+         (_s2 (collect-entry-shas assets akeys s1))
+         (m-items (collect-mod-fetches mods mkeys nil))
+         (w-items (collect-named-fetches wkeys t nil))
+         (a-items (collect-named-fetches akeys nil nil))
+         (plan (append m-items (append w-items a-items)))
+         (_u (check-unique-plan plan (map))))
+    (vec (len mkeys) (len wkeys) plan)))
+
+;; Append `(manifest, unshared, shared)` fetch pairs for each module key.
+(def- collect-mod-fetches ((mods (map str any)) (ks (list str)) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null ks) (reverse acc)
+    (let ((e (get mods (car ks))))
+      (collect-mod-fetches mods (cdr ks)
+        (cons (cons (j/jget-str e "shared" "") t)
+              (cons (cons (j/jget-str e "unshared" "") t)
+                    (cons (cons (j/jget-str e "manifest" "") nil) acc)))))))
+
+;; Append named fetch pairs with `want-wasm` flag.
+(def- collect-named-fetches ((ks (list str)) (want-w bool) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null ks) (reverse acc) (collect-named-fetches (cdr ks) want-w (cons (cons (car ks) want-w) acc))))
+
+;; Write filename keys from `plan` into a `vec` in O(N).
+(def- plan-names->vec ((plan (list (pair str bool))) (i i64) (dst (vec any))) -> (vec any)
+  (if (null plan) dst (plan-names->vec (cdr plan) (fx+ i 1) (vec-set dst i (car (car plan))))))
+
+;; Verify self-check JSON payload for bundle servers and/or Studio server (failing closed if a requested section is absent).
+(def- verify-self-check ((doc (map str any)) (xn (vec f64)) (want-bundle bool) (want-studio bool)
+                         (mod-cnt i64) (wrk-cnt i64) (splan (list (pair str bool)))) -> i64 !io
+  (if want-bundle
+    (let* ((_hb (chk (has doc "bundle") "Self-check response missing requested bundle section"))
+           (b (get doc "bundle"))
            (html (j/jget-str b "htmlIso" ""))
            (ct (get b "contract"))
            (vs (get ct "variants")))
@@ -170,24 +334,41 @@
       (chk (and (not (s/contains html "adsp-processor")) (not (s/contains html "inputNodes"))
                 (s/contains html "createAdspWorklet(ctx, manifest,") (s/contains html "handle.inputGains[0]"))
            "cert HTML failed worklet API contract check")
-      (verify-variant-contract "shared" (get vs "shared"))
-      (verify-variant-contract "unshared" (get vs "unshared"))
+      (verify-variant-contract "shared" (get vs "shared") xn)
+      (verify-variant-contract "unshared" (get vs "unshared") xn)
       (chk (and (jtrue ct "convOk") (jtrue ct "convMatch")) "convolver_1s setupTables check failed")
       (print "[OK] [BROWSER] local COOP/COEP + MessagePort bundle servers & headless studio/cert contract verified"))
     nil)
-  (if (has doc "studio")
-    (let* ((st (get doc "studio"))
-           (html (j/jget-str st "html" "")))
+  (if want-studio
+    (let* ((_hs (chk (has doc "studio") "Self-check response missing requested studio section"))
+           (st (get doc "studio"))
+           (html (j/jget-str st "html" ""))
+           (mdec (j/decode (j/jget-str st "manifestText" "")))
+           (_md (chk (and (jtrue st "manifestOk") (eq (car mdec) 'ok)) "Studio HTTP studio_manifest.json decode failed"))
+           (hman (cdr mdec))
+           (hmods (get hman "modules"))
+           (hwmods (get hman "worker_modules"))
+           (hassets (get hman "assets"))
+           (hmkeys (map-keys hmods))
+           (hwkeys (map-keys hwmods))
+           (hakeys (map-keys hassets))
+           (shas0 (collect-mod-shas hmods hmkeys (map)))
+           (shas1 (collect-entry-shas hwmods hwkeys shas0))
+           (shas (collect-entry-shas hassets hakeys shas1)))
       (chk (jtrue st "htmlOk") "Studio index.html HTTP check failed")
       (chk (and (s/contains html "Content-Security-Policy") (not (s/contains html "frame-ancestors")))
            "Studio index.html CSP self-check failed")
       (chk (and (equal (j/jget-str st "isoCoop" "") "same-origin")
                 (equal (j/jget-str st "isoCoep" "") "require-corp"))
            "Studio isolated server COOP/COEP header check failed")
-      (chk (and (jtrue st "manOk") (fx= (int (get st "modCount")) 19) (jtrue st "modsOk")
-                (fx= (int (get st "workerCount")) 2) (jtrue st "workersOk"))
-           "Studio 19 audited + 2 worker wasm32 modules self-check failed")
-      (print "[OK] [BROWSER] local Studio server verified (index.html, CSP, 19 audited + 2 worker wasm32 modules)"))
+      (chk (and (fx= mod-cnt 19) (fx= wrk-cnt 3)
+                (str-set-eq-p hmkeys (req-studio-mods))
+                (str-set-eq-p hwkeys (req-studio-workers))
+                (str-set-eq-p hakeys (req-studio-assets)))
+           "Studio HTTP manifest must match exact 19 DSP modules + 3 utility Wasm + 7 static assets")
+      (chk (fx= (len (get st "checks")) (len splan)) "Studio fetch check count mismatch")
+      (verify-studio-fetches splan (get st "checks") shas 0)
+      (print (cat "[OK] [BROWSER] local Studio server verified (index.html, CSP, exact 67-artifact SHA-256, 19 audited + 3 utility wasm32 + 7 assets)")))
     nil)
   0)
 
@@ -261,10 +442,25 @@
          (lambda ((tdir str)) -> i64
            (let* ((ch-path (sh/path-join tdir "cert.html"))
                   (cfg-path (sh/path-join tdir "cfg.json"))
+                  (core-wasm (sh/path-join tdir "studio_core.wasm"))
                   (_w1 (write-file ch-path (cert-html-template)))
+                  (_cw (if (and sc (not (equal sp "")))
+                         (let ((cr (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "wasm32-web"
+                                                      "--lib" "-O1" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                                      "--lib-dir" (sh/path-join root "lib")
+                                                      "--file" (sh/path-join root "examples/audio_rt/studio/studio_core_wasm.aln")
+                                                      "--out-obj" core-wasm) "")))
+                           (chk (fx= (at cr 0) 0) (cat "compile studio_core_wasm.aln failed: " (at cr 1) (at cr 2))))
+                         t))
                   (chrome (if sc "" (find-chrome)))
+                  (xn (if (and sc (not (equal sp ""))) (gen-eq-noise 541 0 4096 (vec-make 4096 0.0)) (vec)))
+                  (sinfo (if (not (equal sd "")) (studio-fetch-plan sd) (vec 0 0 nil)))
+                  (splan (at sinfo 2))
+                  (fnames (plan-names->vec splan 0 (vec-make (len splan) "")))
                   (cfg (j/encode (map "specPath" sp "studioDir" sd "selfCheck" sc "browser" br
-                                      "certHtmlPath" ch-path "chromeBin" chrome)))
+                                      "certHtmlPath" ch-path "chromeBin" chrome
+                                      "studioCoreWasmPath" (if (and sc (not (equal sp ""))) core-wasm "")
+                                      "eqNoise" xn "studioFetchList" fnames)))
                   (_w2 (write-file cfg-path cfg))
                   (shim (sh/path-join root "tests/audio_rt/web_worklet_browser_shim.mjs"))
                   (r (sh/exec-cmd (list node shim cfg-path) ""))
@@ -277,7 +473,7 @@
                       (_d (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec)))))
                       (doc (cdr dec)))
                  (if sc
-                   (verify-self-check doc)
+                   (verify-self-check doc xn (not (equal sp "")) (not (equal sd "")) (int (at sinfo 0)) (int (at sinfo 1)) splan)
                    (if (jtrue doc "ran")
                      (verify-browser-results (get doc "results") 0)
                      (let ((msg "no Playwright or Chrome/Chromium binary found on host (set CHROME_BIN or install playwright to run live AudioWorklet cert)"))
