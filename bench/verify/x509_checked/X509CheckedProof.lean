@@ -149,8 +149,9 @@ private theorem meta_write_indep16 (m1 m2 : List Int) (h1 : m1.length = 16) (h2 
 
 private theorem meta_fail_indep16 (m1 m2 : List Int) (h1 : m1.length = 16) (h2 : m2.length = 16) (err : Int) :
     x509_checked_meta_fail_typed m1 err = x509_checked_meta_fail_typed m2 err ∧
-    (x509_checked_meta_fail_typed m1 err).length = 16 :=
-  meta_write_indep16 m1 m2 h1 h2 err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    (x509_checked_meta_fail_typed m1 err).length = 16 := by
+  unfold x509_checked_meta_fail_typed
+  exact meta_write_indep16 m1 m2 h1 h2 err _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_fail_rc (m : List Int) (hm : 16 ≤ aI64VecLenTyped m) (err : Int) :
     x509_checked_x509_meta_rc_typed (x509_checked_meta_fail_typed m err) = err := by
@@ -160,7 +161,7 @@ private theorem meta_fail_rc (m : List Int) (hm : 16 ≤ aI64VecLenTyped m) (err
              show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped m))) = true by
                simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
   unfold x509_checked_meta_fail_typed
-  exact meta_write_hi_lo_ref m hm err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) 0 (by omega) (by omega)
+  exact meta_write_hi_lo_ref m hm err _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 0 (by omega) (by omega)
 
 /-! ## Section 1b: Structural-Recursion Kernel Evaluators (Extracted Loops) -/
 

@@ -26,7 +26,7 @@
           validate-extract-args find-manifest-roots parse-uint parse-uint-token
           find-thm-span index-thm-spans ThmSpan make-ThmSpan ThmSpan-lo ThmSpan-lo-col ThmSpan-hi ThmSpan-hi-col
           index-thm-col-spans find-thm-col-span extract-lean-defs missing-extracted-defs
-          extract-lean-def-sigs diff-extracted-sigs extract-refute-thms parse-axioms-output
+          extract-lean-def-sigs diff-extracted-sigs diff-extracted-sigs-for-proof extract-refute-thms parse-axioms-output
           check-refute-axioms-ok? diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
           parse-manifest filter-mutants suite-passed? suite-exit-code report->json
@@ -75,22 +75,17 @@
   (def- collect-nonempty ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc)
       (let ((t0 (s/trim (car xs)))) (collect-nonempty (cdr xs) (if (fx> (len t0) 0) (cons t0 acc) acc)))))
-
   ;; Push elements of xs onto rev-acc in O(len xs) without list append.
   (def- push-all-rev ((xs (list str)) (rev-acc (list str))) -> (list str)
     (if (null xs) rev-acc (push-all-rev (cdr xs) (cons (car xs) rev-acc))))
-
   ;; True iff text matches any prefix (sub-p=nil) or substring (sub-p=t) in pats.
   (def- match-any? ((text str) (pats (list str)) (sub-p bool)) -> bool
     (cond ((null pats) nil) ((if sub-p (s/contains text (car pats)) (s/starts-with text (car pats))) t) (t (match-any? text (cdr pats) sub-p))))
-
   ;; True iff xs is a proper nil-terminated list.
   (def- proper-list? ((xs any)) -> bool (cond ((null xs) t) ((pairp xs) (proper-list? (cdr xs))) (t nil)))
-
   ;; True iff byte c is ASCII alpha, digit, or underscore.
   (def- ident-byte? ((c i64) (first-p bool)) -> bool
     (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (not first-p) (fx>= c 48) (fx<= c 57))))
-
   ;; True iff text[i..n) matches kind ('digit, 'ident, or 'upper-ident).
   (def- scan-seg? ((text str) (i i64) (n i64) (kind sym)) -> bool
     (if (fx>= i n) (fx> n 0)
@@ -99,21 +94,17 @@
                    ((eq kind 'upper-ident) (if (fx= i 0) (and (fx>= c 65) (fx<= c 90)) (ident-byte? c nil)))
                    (t (ident-byte? c (fx= i 0))))
              (scan-seg? text (fx+ i 1) n kind)))))
-
   ;; Validate all dot-separated segments satisfy kind.
   (def- all-segs-ok? ((segs (list str)) (kind sym)) -> bool
     (or (null segs) (and (fx> (len (car segs)) 0) (scan-seg? (car segs) 0 (len (car segs)) kind) (all-segs-ok? (cdr segs) kind))))
-
   ;; True iff s is a single non-reserved Lean module identifier `[A-Z][A-Za-z0-9_]*` (Sol M2/M6).
   (def valid-lean-mod? ((s str)) -> bool
     (and (fx> (len s) 0) (scan-seg? s 0 (len s) 'upper-ident)
          (not (member s (list "Oracle" "Refute" "Control" "ControlOracles" "Main" "AlienPrelude"
                               "Init" "Std" "Lean" "Lake" "Batteries" "Mathlib")))))
-
   ;; True iff v is empty (unpinned) or strict semantic version `N.N.N` (no slashes or `..`).
   (def valid-lean-version? ((v str)) -> bool
     (or (fx= (len v) 0) (let ((segs (s/split-str v "."))) (and (fx= (len segs) 3) (all-segs-ok? segs 'digit)))))
-
   ;; Validate relative path segments rejecting empty (`//`), `.`, `..`, backslash, colon, and NUL (Sol H1).
   (def- check-rel-segs ((segs (list str))) -> bool
     (if (null segs) t
@@ -131,7 +122,6 @@
            (if (and (pairp segs) (check-rel-segs segs))
              (values t (string-join segs "/") "")
              (values nil "" (cat "non-canonical or escaping relative path: " raw)))))))
-
   ;; Strict allowlist for Lean flags (Sol H4): forbids skipKernelTC, warningAsError=false, -o/-c/-i/-R/--plugin.
   (def validate-lean-args ((args (list str))) -> str
     (if (null args) ""
@@ -147,20 +137,16 @@
            (let* ((v (sub a 14 (len a))) (n (parse-uint-token v 0)))
              (if (and (fx> n 0) (equal (str n) v)) (validate-lean-args (cdr args)) (cat "invalid -DmaxRecDepth value: " a))))
           (t (cat "disallowed lean-arg (not in allowlist): " a))))))
-
   ;; Strict allowlist for alien --expand-macros flags (Sol H4).
   (def validate-expand-args ((args (list str))) -> str
     (cond ((null args) "")
           ((member (car args) (list "--no-macro-cache" "--strict-types")) (validate-expand-args (cdr args)))
           (t (cat "disallowed expand-arg (not in allowlist): " (car args)))))
-
   ;; Strict allowlist for alien-lean extraction flags (Sol H4/M3/M7).
   (def validate-extract-args ((args (list str))) -> str
     (cond ((null args) "")
-          ((member (car args) (list "--import-prelude" "--aval-partial-vecs"))
-           (validate-extract-args (cdr args)))
+          ((member (car args) (list "--import-prelude" "--aval-partial-vecs")) (validate-extract-args (cdr args)))
           (t (cat "disallowed extract-arg (not in allowlist): " (car args)))))
-
   ;; True iff CLI value operand is missing or looks like another flag (`-*`) (Sol M4).
   (def- bad-flag-val? ((tail (list str))) -> bool
     (or (null tail) (fx= (len (car tail)) 0) (s/starts-with (car tail) "-")))
@@ -278,12 +264,10 @@
       (let ((c (byte ln i)))
         (cond ((fx= c 32) (leading-indent ln (fx+ i 1) n (fx+ acc 1)))
               ((fx= c 9) (leading-indent ln (fx+ i 1) n (fx+ acc 2))) (t acc)))))
-
   ;; True iff byte before index i can belong to an identifier (prevents treating `foo'` or `bar"..."` as char/raw literals).
   (def- prev-ident-byte? ((ln str) (i i64)) -> bool
     (if (fx<= i 0) nil
       (let ((p (byte ln (fx- i 1)))) (or (ident-byte? p nil) (fx= p 39) (fx>= p 128)))))
-
   ;; Scan end index (exclusive) of a Lean character literal (`'"'`, `'\\'`, `'\x22'`, `'\u0022'`), or -1 if none (Opus M1).
   (def- scan-char-lit-end ((ln str) (i i64) (n i64)) -> i64
     (if (or (prev-ident-byte? ln i) (fx>= (fx+ i 2) n)) -1
@@ -295,19 +279,15 @@
              (let ((q (bytes-find-byte ln (fx+ i 3) 39)))
                (if (and (fx>= q 0) (fx<= (fx- q i) 9)) (fx+ q 1) -1))))
           (t -1)))))
-
   ;; Count consecutive `#` bytes starting at index i (for Lean raw string literals `r#"..."#`) (Sol H1).
   (def- count-hashes ((ln str) (i i64) (n i64) (acc i64)) -> i64
     (if (and (fx< i n) (fx= (byte ln i) 35)) (count-hashes ln (fx+ i 1) n (fx+ acc 1)) acc))
-
   ;; True iff ln[i..i+k) consists of k consecutive `#` bytes.
   (def- match-hashes? ((ln str) (i i64) (n i64) (k i64)) -> bool
     (cond ((fx<= k 0) t) ((or (fx>= i n) (not (fx= (byte ln i) 35))) nil) (t (match-hashes? ln (fx+ i 1) n (fx- k 1)))))
-
   ;; Push k space bytes (32) into sb to preserve 1-to-1 column offsets when blanking comments/literals (Sol H1/M2).
   (def- push-spaces ((sb !strbuf) (k i64)) -> !strbuf
     (if (fx<= k 0) sb (push-spaces (strbuf-push-byte! sb 32) (fx- k 1))))
-
   ;; Copy slice ln[i..end) verbatim into sb (used when keep-lits=t preserves literal bytes in signature diff) (Sol M2).
   (def- push-slice ((sb !strbuf) (ln str) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end) sb (push-slice (strbuf-push-byte! sb (byte ln i)) ln (fx+ i 1) end)))
@@ -791,17 +771,59 @@
     (bind ((_sigs (map str str)) (ord (list str)))
       (extract-sigs-loop (s/split-lines text) 0 nil -1 'none "" 0 0 0 0 nil (make-map) nil) ord))
 
-  ;; Return any missing declarations or changed def header signatures between control and mutant extractions (Opus M2).
-  (def- diff-sigs-loop ((ks (list str)) (ctrl (map str str)) (mut (map str str)) (errs (list str))) -> (list str)
+  ;; Strip a leading `(fuel : Nat)` binder solely on non-`_typed` untyped `AVal` wrapper defs.
+  (def- strip-aval-fuel-sig ((k str) (sig str)) -> str
+    (if (or (s/ends-with k "_typed") (s/starts-with k "inductive:") (s/starts-with k "structure:")
+            (not (s/ends-with sig " : AVal")))
+      sig
+      (let ((pf (cat k " (fuel : Nat) ")))
+        (if (s/starts-with sig pf) (cat k " " (sub sig (len pf) (len sig))) sig))))
+  ;; True iff standalone Lean identifier name appears (bare or qualified) in any proof text (Sol H2/Opus L1).
+  (def- any-text-uses-ident? ((texts (list str)) (name str)) -> bool
+    (cond ((null texts) nil) ((has-word-tok? (car texts) name 0) t) (t (any-text-uses-ident? (cdr texts) name))))
+  ;; True iff any standalone Lean identifier in toks appears in code.
+  (def- any-word-tok? ((code str) (toks (list str))) -> bool
+    (and (pairp toks) (or (has-word-tok? code (car toks) 0) (any-word-tok? code (cdr toks)))))
+  ;; Lean metaprogramming/macro/interpolation keywords disabling untyped AVal `(fuel : Nat)` tolerance (Sol H2/Opus L1/L2).
+  (def- lean-macro-keywords () -> (list str)
+    (list "Lean" "macro" "macro_rules" "elab" "elab_rules" "syntax" "mkIdent" "mkIdentFrom"
+          "mkConst" "mkSimple" "mkStr" "mkStr1" "Elab" "run_elab" "run_meta" "run_cmd" "run_tac"
+          "simproc" "dsimproc" "dbg_trace" "s!" "m!" "f!"))
+  ;; True iff raw line ln opens an interpolated string (`!"`, e.g. `s!"..."`, `m!"..."`) outside comments/strings (Sol H2).
+  (def- has-interp-open? ((ln str) (code str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (or (and (fx= (byte code (fx- i 1)) 33) (fx= (byte ln i) 34))
+             (has-interp-open? ln code (fx+ i 1) n))))
+  ;; Scan Lean lines with comments/strings stripped to detect macro/metaprogramming keywords, `#eval`, or string interpolation (Sol H2/Opus L2).
+  (def- lines-use-macro? ((lines (list str)) (kws (list str)) (depth i64) (in-str bool) (raw-h i64)) -> bool
+    (if (null lines) nil
+      (let ((ln (car lines)))
+        (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
+          (strip-lean-line-loop ln 0 (len ln) depth in-str raw-h nil (strbuf-new (len ln)))
+          (or (any-word-tok? code kws) (s/contains code "#eval") (has-interp-open? ln code 1 (len code))
+              (lines-use-macro? (cdr lines) kws depth2 in-str2 raw-h2))))))
+  ;; True iff any proof/sibling/oracle text contains Lean macros/elaborators outside comments/strings (Sol H2).
+  (def- any-text-uses-macro? ((texts (list str)) (kws (list str))) -> bool
+    (and (pairp texts) (or (lines-use-macro? (s/split-lines (car texts)) kws 0 nil -1) (any-text-uses-macro? (cdr texts) kws))))
+  ;; Return any missing declarations or changed def header signatures between control and mutant extractions (Opus M2/Sol H2/Opus L1).
+  (def- diff-sigs-loop ((ks (list str)) (ctrl (map str str)) (mut (map str str)) (ptexts (list str)) (mchk i64) (errs (list str))) -> (list str)
     (if (null ks) (reverse errs)
       (let* ((k (car ks)) (cs (get-or ctrl k "")) (ms (get-or mut k "")))
-        (cond ((not (has mut k)) (diff-sigs-loop (cdr ks) ctrl mut (cons (cat "missing def " k) errs)))
-              ((not (equal cs ms)) (diff-sigs-loop (cdr ks) ctrl mut (cons (cat "signature changed for " k) errs)))
-              (t (diff-sigs-loop (cdr ks) ctrl mut errs))))))
-
-  ;; Compare all control def signatures against mutant def signatures, failing closed on drops or signature drift.
+        (cond ((not (has mut k)) (diff-sigs-loop (cdr ks) ctrl mut ptexts mchk (cons (cat "missing def " k) errs)))
+              ((equal cs ms) (diff-sigs-loop (cdr ks) ctrl mut ptexts mchk errs))
+              ((and (pairp ptexts) (fx> (len (car ptexts)) 0) (fx> (len k) 0) (not (fx= mchk -1))
+                    (equal (strip-aval-fuel-sig k cs) (strip-aval-fuel-sig k ms))
+                    (not (any-text-uses-ident? ptexts k)))
+               (let ((m2 (if (fx= mchk 0) (if (any-text-uses-macro? ptexts (lean-macro-keywords)) -1 1) mchk)))
+                 (if (fx= m2 1) (diff-sigs-loop (cdr ks) ctrl mut ptexts 1 errs)
+                   (diff-sigs-loop (cdr ks) ctrl mut ptexts -1 (cons (cat "signature changed for " k) errs)))))
+              (t (diff-sigs-loop (cdr ks) ctrl mut ptexts mchk (cons (cat "signature changed for " k) errs)))))))
+  ;; Compare control vs mutant def signatures, allowing leading `(fuel : Nat)` drift only on unreferenced AVal wrappers when proof texts contain no Lean macros (Sol H2/Opus L1).
+  (def diff-extracted-sigs-for-proof ((ctrl (map str str)) (mut (map str str)) (proof-texts (list str))) -> (list str)
+    (diff-sigs-loop (map-keys ctrl) ctrl mut proof-texts 0 nil))
+  ;; Compare all control def signatures against mutant def signatures strictly (no fuel exemption without proof context).
   (def diff-extracted-sigs ((ctrl (map str str)) (mut (map str str))) -> (list str)
-    (diff-sigs-loop (map-keys ctrl) ctrl mut nil))
+    (diff-sigs-loop (map-keys ctrl) ctrl mut nil -1 nil))
 
   ;; Build set map from list of strings and return control names missing from mutant names.
   (def- list->set ((xs (list str)) (m (map str bool))) -> (map str bool)
@@ -933,38 +955,89 @@
            (bind ((ok bool) (tbl (map str (list str)))) (parse-axioms-output out)
              (and ok (verify-thms-axioms thms tbl))))))
 
-  ;; Classify a Lean diagnostic header line `:<line>:<col>: (error|warning|info)` as 'error/'other/'none.
-  (def- diag-hdr-kind ((ln str) (pos i64)) -> sym
-    (let ((c1 (bytes-find-byte ln pos 58)))
-      (if (fx< c1 0) 'none
-        (let* ((c2 (if (fx>= (parse-uint ln (fx+ c1 1)) 0) (bytes-find-byte ln (fx+ c1 1) 58) -1))
-               (c3 (if (and (fx>= c2 0) (fx>= (parse-uint ln (fx+ c2 1)) 0)) (bytes-find-byte ln (fx+ c2 1) 58) -1)))
-          (if (fx< c3 0) (diag-hdr-kind ln (fx+ c1 1))
-            (let ((tail (sub ln c3 (len ln))))
-              (cond ((match-any? tail (list ": error:" ": error(") nil) 'error)
-                    ((match-any? tail (list ": warning:" ": warning(" ": info:" ": info(") nil) 'other)
-                    (t (diag-hdr-kind ln (fx+ c1 1))))))))))
+  ;; Single-pass O(L) scan from byte 0 to the first `:` before any ASCII whitespace (`<= 32`), returning its offset or -1 (Sol M2/M3).
+  (def- find-hdr-colon ((ln str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte ln i)))
+        (cond ((fx<= b 32) -1)
+              ((fx= b 58) i)
+              (t (find-hdr-colon ln (fx+ i 1) n))))))
+  ;; Classify a column-0 Lean diagnostic header `<file>:<line>:<col>: (error|warning|info)` in strict O(L) with zero backtracking (Sol M2/M3).
+  (def- diag-hdr-kind ((ln str) (pfx str)) -> sym
+    (let ((n (len ln)))
+      (if (or (fx= n 0) (fx<= (byte ln 0) 32)) 'none
+        (let ((c1 (cond ((and (fx> (len pfx) 0) (s/starts-with ln pfx)) (fx- (len pfx) 1))
+                        (t (let ((k (find-hdr-colon ln 0 n)))
+                             (if (and (fx> k 0) (let ((f (sub ln 0 k))) (or (s/ends-with f ".lean") (equal f "<stdin>")))) k -1))))))
+          (if (fx< c1 0) 'none
+            (bind ((lno i64) (k1 i64)) (parse-uint-scan ln (fx+ c1 1) n 0 0)
+              (if (or (fx< lno 0) (fx>= k1 n) (not (fx= (byte ln k1) 58))) 'none
+                (bind ((col i64) (k2 i64)) (parse-uint-scan ln (fx+ k1 1) n 0 0)
+                  (if (or (fx< col 0) (fx>= k2 n) (not (fx= (byte ln k2) 58))) 'none
+                    (let ((tail (sub ln k2 n)))
+                      (cond ((match-any? tail (list ": error:" ": error(") nil) 'error)
+                            ((match-any? tail (list ": warning:" ": warning(" ": info:" ": info(") nil) 'other)
+                            (t 'none))))))))))))
 
-  ;; Global infra/resolution/parse/resource/sorry poison invalidating ANY kill anywhere in diag (Opus M1 backtick sorry).
+  ;; Global infra/resolution/parse/sorry poison invalidating ANY kill anywhere in diag (Opus M1 backtick sorry).
   (def- global-poison-patterns () -> (list str)
-    (list "unknown module" "no such file" "incompatible header"
-          "unknown identifier" "unknown constant" "unknown namespace" "function expected at"
+    (list "unknown module" "no such file" "incompatible header" "unknown namespace" "function expected at"
           "unknown tactic" "unexpected token" "unexpected identifier" "unexpected end of input"
           "expected '" "expected command" "declaration uses `sorry`" "declaration uses 'sorry'"
-          "uses `sorry`" "uses 'sorry'" "(kernel) deep recursion" "(kernel) deterministic timeout"
-          "maximum number of steps" "heartbeat" "maximum recursion" "error(lean.unknownidentifier)"))
-
-  ;; Linter/unused false-kill patterns checked across an error block's header and all its continuation lines.
+          "uses `sorry`" "uses 'sorry'"))
+  ;; True iff lowercased line lo carries a Lean resource/solver/tactic limit, timeout, or recursion-exhaustion diagnostic (Opus M1/L2/Sol H1).
+  (def- line-timeout-poison? ((lo str)) -> bool
+    (match-any? lo (list "(deterministic) timeout" "deterministic timeout" "timed out"
+                         "maximum number of " "maximum term generation" "heartbeat"
+                         "deep recursion" "maximum recursion" "recursion limit" "depth exceeded"
+                         "specialization limit" "recursively inlined more than"
+                         "step limit" "round limit" "iteration limit" "depth limit"
+                         "search limit" "resource limit" "fuel exhausted") t))
+  ;; Per-error-block poison (linter/unused) preventing that block or span from counting as a kill.
   (def- err-block-poison-patterns () -> (list str)
-    (list "linter." "unusedvariables" "unused" "is not explicitly referenced"))
-
-  ;; Scan continuation lines of one `: error:` block; returns (values global-ok block-clean rest-lines).
-  (def- scan-err-block-cont ((lines (list str)) (gpats (list str)) (epats (list str)) (clean bool))
-      -> (values bool bool (list str))
-    (if (or (null lines) (not (eq (diag-hdr-kind (car lines) 0) 'none))) (values t clean lines)
+    (list "error(linter." "[linter." "note: linter." "this linter can be disabled"
+          "unusedvariables" "unused" "is not explicitly referenced"))
+  ;; True iff lowercased line lo carries an `unknown identifier` diagnostic (Sol H1/Opus M1).
+  (def- line-unknown-ident? ((lo str)) -> bool
+    (or (s/contains lo "unknown identifier") (s/contains lo "error(lean.unknownidentifier)")))
+  ;; Expand proof module names into single-quoted and backtick-quoted kernel private-constant cascade prefixes.
+  (def- mk-priv-const-pats ((mods (list str)) (acc (list str))) -> (list str)
+    (if (null mods) (reverse acc)
+      (let ((m (car mods)))
+        (mk-priv-const-pats (cdr mods)
+          (cons (cat "(kernel) unknown constant `_private." m ".")
+            (cons (cat "(kernel) unknown constant '_private." m ".") acc))))))
+  ;; Build lowercased `(kernel) unknown constant '_private.<ProofMod>.` patterns for proof-file-internal cascades.
+  (def- proof-priv-patterns ((proof-file str)) -> (list str)
+    (let* ((pf (ascii-lower proof-file))
+           (no-ext (if (s/ends-with pf ".lean") (sub pf 0 (fx- (len pf) 5)) pf))
+           (base (sh/basename no-ext))
+           (full (if (and (fx> (len no-ext) 0) (not (fx= (byte no-ext 0) 47)))
+                   (string-join (s/split-str no-ext "/") ".") ""))
+           (mods (cond ((and (fx> (len full) 0) (not (equal full base))) (list full base))
+                       ((and (fx> (len pf) 0) (fx= (byte pf 0) 47) (fx> (len base) 0)) (list base "_stdin"))
+                       ((fx> (len base) 0) (list base))
+                       (t nil))))
+      (mk-priv-const-pats mods nil)))
+  ;; True iff lowercased line lo carries only a proof-file-internal `_private.<ProofMod>` unknown-constant cascade.
+  (def- line-priv-cascade? ((lo str) (ppats (list str))) -> bool
+    (let ((i0 (string-find lo "unknown constant" 0)))
+      (and (fx>= i0 0) (match-any? lo ppats t) (fx< (string-find lo "unknown constant" (fx+ i0 16)) 0))))
+  ;; True iff lowercased diagnostic line lo carries global environment/parse/import/sorry poison.
+  (def- line-global-poison? ((lo str) (gpats (list str)) (ppats (list str))) -> bool
+    (or (match-any? lo gpats t)
+        (and (s/contains lo "unknown constant") (not (line-priv-cascade? lo ppats)))))
+  ;; True iff lowercased diagnostic line lo poisons its own error block (linter/unused/private-cascade).
+  (def- line-err-poison? ((lo str) (epats (list str)) (ppats (list str))) -> bool
+    (or (match-any? lo epats t) (line-priv-cascade? lo ppats)))
+  ;; Scan continuation lines of one `: error:` block; returns (values global-ok block-clean rest-lines) (Sol M3: continuation unknownIdentifier & timeout are always global poison).
+  (def- scan-err-block-cont ((lines (list str)) (pfx str) (gpats (list str)) (epats (list str))
+                             (ppats (list str)) (clean bool)) -> (values bool bool (list str))
+    (if (or (null lines) (not (eq (diag-hdr-kind (car lines) pfx) 'none))) (values t clean lines)
       (let ((lo (ascii-lower (car lines))))
-        (if (match-any? lo gpats t) (values nil nil nil)
-          (scan-err-block-cont (cdr lines) gpats epats (and clean (not (match-any? lo epats t))))))))
+        (if (or (line-global-poison? lo gpats ppats) (line-unknown-ident? lo) (line-timeout-poison? lo))
+          (values nil nil nil)
+          (scan-err-block-cont (cdr lines) pfx gpats epats ppats (and clean (not (line-err-poison? lo epats ppats))))))))
 
   ;; True iff (lno, col) falls inside column-aware ThmSpan sp (Sol H1).
   (def- in-col-span? ((lno i64) (col i64) (sp ThmSpan)) -> bool
@@ -972,50 +1045,41 @@
       (and (fx> lo 0) (fx>= lno lo) (fx<= lno hi)
            (or (not (fx= lno lo)) (fx< lo-c 0) (fx>= col lo-c))
            (or (not (fx= lno hi)) (fx< hi-c 0) (fx< col hi-c)))))
-
   ;; Total order on ThmSpan starts `(lo, lo-col)` for O(S log S) merge sort (Sol M4).
   (def- span-start-lt? ((a ThmSpan) (b ThmSpan)) -> bool
     (or (fx< (ThmSpan-lo a) (ThmSpan-lo b))
         (and (fx= (ThmSpan-lo a) (ThmSpan-lo b)) (fx< (ThmSpan-lo-col a) (ThmSpan-lo-col b)))))
-
   ;; True iff ThmSpan sp has positive start line and non-empty interval.
   (def- valid-span? ((sp ThmSpan)) -> bool
     (let ((lo (ThmSpan-lo sp)) (lc (ThmSpan-lo-col sp)) (hi (ThmSpan-hi sp)) (hc (ThmSpan-hi-col sp)))
       (and (fx> lo 0) (or (fx< lo hi) (and (fx= lo hi) (or (fx< lc 0) (fx< hc 0) (fx< lc hc)))))))
-
   ;; Filter out invalid or empty spans before sorting.
   (def- filter-valid-spans ((xs (list ThmSpan)) (acc (list ThmSpan))) -> (list ThmSpan)
     (if (null xs) (reverse acc)
       (filter-valid-spans (cdr xs) (if (valid-span? (car xs)) (cons (car xs) acc) acc))))
-
   ;; Split span list evenly for O(S log S) merge sort.
   (def- split-spans ((xs (list ThmSpan)) (a (list ThmSpan)) (b (list ThmSpan))) -> (values (list ThmSpan) (list ThmSpan))
     (if (null xs) (values a b) (split-spans (cdr xs) b (cons (car xs) a))))
-
   ;; Merge two sorted ThmSpan lists in O(len a + len b) time.
   (def- merge-spans ((a (list ThmSpan)) (b (list ThmSpan)) (acc (list ThmSpan))) -> (list ThmSpan)
     (cond ((null a) (append (reverse acc) b))
           ((null b) (append (reverse acc) a))
           ((span-start-lt? (car b) (car a)) (merge-spans a (cdr b) (cons (car b) acc)))
           (t (merge-spans (cdr a) b (cons (car a) acc)))))
-
   ;; O(S log S) merge sort on ThmSpan list ordered by `(lo, lo-col)` (Sol M4).
   (def- sort-spans ((xs (list ThmSpan))) -> (list ThmSpan)
     (if (or (null xs) (null (cdr xs))) xs
       (bind ((a (list ThmSpan)) (b (list ThmSpan))) (split-spans xs nil nil)
         (merge-spans (sort-spans a) (sort-spans b) nil))))
-
   ;; True iff sorted span b starts on or before span a ends (`hi-col = -1` means end of line).
   (def- span-overlaps? ((a ThmSpan) (b ThmSpan)) -> bool
     (let ((ah (ThmSpan-hi a)) (ahc (ThmSpan-hi-col a)) (bl (ThmSpan-lo b)) (blc (ThmSpan-lo-col b)))
       (or (fx< bl ah) (and (fx= bl ah) (or (fx< ahc 0) (fx< blc 0) (fx<= blc ahc))))))
-
   ;; True iff span b ends strictly after span a (`hi-col = -1` means end of line).
   (def- span-end-gt? ((b ThmSpan) (a ThmSpan)) -> bool
     (let ((ah (ThmSpan-hi a)) (ahc (ThmSpan-hi-col a)) (bh (ThmSpan-hi b)) (bhc (ThmSpan-hi-col b)))
       (or (fx> bh ah)
           (and (fx= bh ah) (or (and (fx< bhc 0) (fx>= ahc 0)) (and (fx>= bhc 0) (fx>= ahc 0) (fx> bhc ahc)))))))
-
   ;; Merge overlapping or touching sorted spans in O(S) so binary search is exact even on overlapping spans (Sol M4).
   (def- merge-overlapping-spans ((xs (list ThmSpan)) (cur ThmSpan) (acc (list ThmSpan))) -> (list ThmSpan)
     (if (null xs) (reverse (cons cur acc))
@@ -1026,11 +1090,9 @@
                      cur)))
             (merge-overlapping-spans (cdr xs) m acc))
           (merge-overlapping-spans (cdr xs) nxt (cons cur acc))))))
-
   ;; Copy merged sorted ThmSpan list into a contiguous vector in O(S).
   (def- spans->vec-loop ((xs (list ThmSpan)) (v (!vec ThmSpan)) (i i64)) -> (vec ThmSpan)
     (if (null xs) v (spans->vec-loop (cdr xs) (put v i (car xs)) (fx+ i 1))))
-
   ;; Build a sorted, non-overlapping (vec ThmSpan) index in O(S log S) (O(1) fast path for single span) (Sol M4).
   (def- build-span-vec ((spans (list ThmSpan))) -> (vec ThmSpan)
     (let ((vs (filter-valid-spans spans nil)))
@@ -1040,7 +1102,6 @@
         (t (let* ((sd (sort-spans vs))
                   (mg (merge-overlapping-spans (cdr sd) (car sd) nil)))
              (spans->vec-loop mg (vec-make (len mg) (car mg)) 0))))))
-
   ;; Binary search sorted non-overlapping span vector for largest index whose start <= (lno, col) in O(log S) (Sol M4).
   (def- bsearch-span ((sv (vec ThmSpan)) (lo i64) (hi i64) (best i64) (lno i64) (col i64)) -> i64
     (if (fx> lo hi) best
@@ -1049,13 +1110,12 @@
              (le (or (fx< slo lno) (and (fx= slo lno) (or (fx< sc 0) (fx<= sc col))))))
         (if le (bsearch-span sv (fx+ mid 1) hi mid lno col) (bsearch-span sv lo (fx- mid 1) best lno col)))))
 
-  ;; O(log S) containment check against sorted non-overlapping span vector sv (Sol M4).
-  (def- in-spans-vec? ((sv (vec ThmSpan)) (lno i64) (col i64)) -> bool
+  ;; O(log S) span lookup returning matched index in sorted non-overlapping sv, or -1 (Sol M4).
+  (def- find-span-idx ((sv (vec ThmSpan)) (lno i64) (col i64)) -> i64
     (let ((n (len sv)))
-      (if (fx= n 0) nil
+      (if (fx= n 0) -1
         (let ((idx (bsearch-span sv 0 (fx- n 1) -1 lno col)))
-          (and (fx>= idx 0) (in-col-span? lno col (at sv idx)))))))
-
+          (if (and (fx>= idx 0) (in-col-span? lno col (at sv idx))) idx -1)))))
   ;; Parse strict `<line>:<col>:` from ln starting right after `<proof-file>:`, returning (values lno col) or (-1, -1).
   (def- parse-diag-loc ((ln str) (off i64)) -> (values i64 i64)
     (let ((n (len ln)))
@@ -1063,44 +1123,49 @@
         (if (or (fx< lno 0) (fx>= k1 n) (not (fx= (byte ln k1) 58)))
           (values -1 -1)
           (bind ((col i64) (k2 i64)) (parse-uint-scan ln (fx+ k1 1) n 0 0)
-            (if (or (fx< col 0) (fx>= k2 n) (not (fx= (byte ln k2) 58)))
-              (values -1 -1)
-              (values lno col)))))))
-
-  ;; Single-pass O(D log S) scan across ALL diagnostic lines for global poison and first clean error inside sorted span vec sv (Sol H1/M4/M5).
-  (def- diag-scan-spans ((lines (list str)) (pfx str) (sv (vec ThmSpan))
-                         (gpats (list str)) (epats (list str)) (hit str)) -> str
+            (if (or (fx< col 0) (fx>= k2 n) (not (fx= (byte ln k2) 58))) (values -1 -1) (values lno col)))))))
+  ;; Single-pass O(D log S) scan: global/sorry poison always fails; timeout/recursion/step-limit poison fails anywhere before or inside a kill; unknownIdentifier allowed only on post-kill same-span ': error' headers (never continuations) (Sol H1/M3/M4/M5, Opus M1).
+  (def- diag-scan-spans ((lines (list str)) (pfx str) (sv (vec ThmSpan)) (gpats (list str)) (epats (list str))
+                         (ppats (list str)) (hit str) (hit-lno i64) (hit-idx i64) (bad (map i64 bool))) -> str
     (if (null lines) hit
       (let* ((ln (car lines)) (lo-ln (ascii-lower ln)))
         (cond
-          ((match-any? lo-ln gpats t) "")
-          ((and (fx= (len hit) 0) (eq (diag-hdr-kind ln 0) 'error) (s/starts-with ln pfx))
+          ((line-global-poison? lo-ln gpats ppats) "")
+          ((and (fx= (len hit) 0) (line-timeout-poison? lo-ln)) "")
+          ((line-unknown-ident? lo-ln)
+           (if (and (fx> (len hit) 0) (fx>= hit-lno 0) (fx>= hit-idx 0)
+                    (eq (diag-hdr-kind ln pfx) 'error) (s/starts-with ln pfx))
+             (bind ((lno i64) (col i64)) (parse-diag-loc ln (len pfx))
+               (if (and (fx>= col 0) (fx> lno hit-lno) (fx= (find-span-idx sv lno col) hit-idx))
+                 (diag-scan-spans (cdr lines) pfx sv gpats epats ppats hit hit-lno hit-idx bad)
+                 ""))
+             ""))
+          ((and (fx= (len hit) 0) (eq (diag-hdr-kind ln pfx) 'error) (s/starts-with ln pfx))
            (bind ((lno i64) (col i64)) (parse-diag-loc ln (len pfx))
-             (if (and (fx>= col 0) (in-spans-vec? sv lno col) (not (match-any? lo-ln epats t)))
-               (bind ((gok bool) (clean bool) (rest (list str))) (scan-err-block-cont (cdr lines) gpats epats t)
-                 (if (not gok) ""
-                   (let* ((tr (s/trim ln)) (sn (if clean (if (fx> (len tr) 160) (sub tr 0 160) tr) "")))
-                     (diag-scan-spans rest pfx sv gpats epats sn))))
-               (diag-scan-spans (cdr lines) pfx sv gpats epats ""))))
-          (t (diag-scan-spans (cdr lines) pfx sv gpats epats hit))))))
-
+             (let ((idx (if (fx>= col 0) (find-span-idx sv lno col) -1)))
+               (if (fx< idx 0) (diag-scan-spans (cdr lines) pfx sv gpats epats ppats "" -1 -1 bad)
+                 (bind ((gok bool) (clean bool) (rest (list str)))
+                   (scan-err-block-cont (cdr lines) pfx gpats epats ppats (not (line-err-poison? lo-ln epats ppats)))
+                   (cond ((not gok) "")
+                         ((and clean (not (has bad idx)))
+                          (let* ((tr (s/trim ln)) (sn (if (fx> (len tr) 160) (sub tr 0 160) tr)))
+                            (diag-scan-spans rest pfx sv gpats epats ppats sn lno idx bad)))
+                         (t (diag-scan-spans rest pfx sv gpats epats ppats "" -1 -1 (put bad idx t)))))))))
+          (t (diag-scan-spans (cdr lines) pfx sv gpats epats ppats hit hit-lno hit-idx bad))))))
   ;; Single-pass O((D + S) log S) check returning triggering diagnostic snippet when diag hits any span in spans, else "" (Sol H1/M4/M5).
   (def diag-hit-spans-snippet ((diag str) (proof-file str) (spans (list ThmSpan))) -> str
     (if (or (fx= (len proof-file) 0) (null spans)) ""
       (let ((sv (build-span-vec spans)))
         (if (fx= (len sv) 0) ""
           (diag-scan-spans (s/split-lines diag) (cat proof-file ":") sv
-            (global-poison-patterns) (err-block-poison-patterns) "")))))
-
+            (global-poison-patterns) (err-block-poison-patterns) (proof-priv-patterns proof-file) "" -1 -1 (make-map))))))
   ;; Return the triggering diagnostic snippet when diag is a clean kill inside column-aware ThmSpan sp, else "" (Sol H1).
   (def diag-hit-col-snippet ((diag str) (proof-file str) (sp ThmSpan)) -> str
     (if (fx<= (ThmSpan-lo sp) 0) "" (diag-hit-spans-snippet diag proof-file (list sp))))
-
   ;; Return the triggering diagnostic line snippet when diag is a clean target-span kill inside [lo, hi], else "".
   (def diag-hit-snippet ((diag str) (proof-file str) (lo i64) (hi i64)) -> str
     (if (or (fx<= lo 0) (fx< hi lo)) "" (diag-hit-col-snippet diag proof-file (make-ThmSpan lo -1 hi -1))))
-
-  ;; True iff Lean diagnostic text reports a genuine proof error inside [lo, hi] with zero poison anywhere.
+  ;; True iff diag hits a clean proof error inside [lo, hi] with zero global/sorry/foreign-const poison and zero pre-kill/in-block timeout poison (allowing only post-kill cascades: same-span ': error' header unknownIdentifier, proof-internal _private, and post-kill timeout/recursion).
   (def diag-hits-target-error? ((diag str) (proof-file str) (lo i64) (hi i64)) -> bool
     (fx> (len (diag-hit-snippet diag proof-file lo hi)) 0))
 
@@ -1445,7 +1510,6 @@
                       (sub tok 1 (fx- (len tok) 1)) tok))
              (slashed (if (s/ends-with clean ".aln") clean (cat (string-join (s/split-str clean ".") "/") ".aln"))))
         (bind ((ok bool) (norm str) (_e str)) (normalize-rel-path slashed) (if ok norm "")))))
-
   ;; Walk parsed S-expression top-level / `(module ...)` forms collecting `(import <mod> ...)` paths (Sol M3).
   (def- collect-sexp-imports ((forms any) (acc (list str))) -> (list str)
     (if (not (pairp forms)) (reverse acc)
@@ -1458,12 +1522,10 @@
           ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module") (pairp (cdr f)) (pairp (cddr f)))
            (collect-sexp-imports (cdr forms) (push-all-rev (collect-sexp-imports (cddr f) nil) acc)))
           (t (collect-sexp-imports (cdr forms) acc))))))
-
   ;; Extract all `(import ...)` relative module paths using Alien's real S-expression reader (handles multiline, comments, strings) (Sol M3).
   (def- extract-aln-imports ((body str)) -> (list str)
     (let ((parsed (try-parse-lisp body)))
       (if (eq (at parsed 0) 'ok) (collect-sexp-imports (at parsed 1) nil) nil)))
-
   ;; Copy one imported module into dst-dir if not already staged (never overwriting mutated files) (Sol M1).
   (def- stage-one-import ((imp str) (src-dir str) (dst-dir str)) -> bool (!fs !try)
     (let ((dst (sh/path-join dst-dir imp)))
@@ -1474,18 +1536,14 @@
           (if (fx= (len src) 0) t
             (let ((body (sh/read-file-or src "")))
               (and (sh/mkdir-p (sh/dirname dst)) (fx> (len body) 0) (sh/write-atomic dst body 420))))))))
-
   ;; Queue newly discovered imports into BFS queue while updating seen map.
-  (def- enqueue-imports ((imps (list str)) (src-dir str) (dst-dir str) (seen (map str bool)) (q (list str))) -> (values bool (map str bool) (list str)) (!fs !try)
-    (if (null imps)
-      (values t seen q)
+  (def- enqueue-imports ((imps (list str)) (src-dir str) (dst-dir str) (seen (map str bool)) (q (list str)))
+      -> (values bool (map str bool) (list str)) (!fs !try)
+    (if (null imps) (values t seen q)
       (let ((imp (car imps)))
-        (cond
-          ((has seen imp) (enqueue-imports (cdr imps) src-dir dst-dir seen q))
-          ((not (stage-one-import imp src-dir dst-dir)) (values nil seen q))
-          (t
-           (enqueue-imports (cdr imps) src-dir dst-dir (put seen imp t) (cons imp q)))))))
-
+        (cond ((has seen imp) (enqueue-imports (cdr imps) src-dir dst-dir seen q))
+              ((not (stage-one-import imp src-dir dst-dir)) (values nil seen q))
+              (t (enqueue-imports (cdr imps) src-dir dst-dir (put seen imp t) (cons imp q)))))))
   ;; BFS staging all transitively imported regular `.aln` files into dst-dir (zero symlinks; mutated files shadow lib/).
   (def- stage-imports-bfs ((q (list str)) (src-dir str) (dst-dir str) (seen (map str bool))) -> bool (!fs !try)
     (if (null q) t
@@ -1493,11 +1551,9 @@
              (imps (if (sh/file-p p) (extract-aln-imports (sh/read-file-or p "")) nil)))
         (bind ((ok bool) (seen2 (map str bool)) (q2 (list str))) (enqueue-imports imps src-dir dst-dir seen (cdr q))
           (if ok (stage-imports-bfs q2 src-dir dst-dir seen2) nil)))))
-
   ;; Stage transitive imports starting from initial staged relative paths under dst-dir (Sol M1).
   (def- stage-imported-libs ((seeds (list str)) (src-dir str) (dst-dir str)) -> bool (!fs !try)
     (stage-imports-bfs seeds src-dir dst-dir (list->set seeds (make-map))))
-
   ;; Apply all MutantEdit entries inside mlib using exact canonical paths (zero basename fallback) (Sol H1).
   (def- apply-mutant-edits ((edits (list MutantEdit)) (src-dir str) (mlib str) (def-rel str)) -> (values bool str) (!fs !try)
     (if (null edits) (values t "")
@@ -1512,10 +1568,8 @@
                   (if (or (not ok) (not (sh/write-atomic tgt mut 420)))
                     (values nil (cat "non-unique or missing edit needle in " rel))
                     (apply-mutant-edits (cdr edits) src-dir mlib def-rel))))))))))
-
   ;; Append non-overridable `-DwarningAsError=true` at the end of lean flags for integrity-checked invocations (Sol H4).
   (def- strict-lean-args ((largs (list str))) -> (list str) (append largs (list "-DwarningAsError=true")))
-
   ;; True iff positive-control Lean output contains sorry or warning diagnostics (Sol H2).
   (def- ctrl-has-sorry-or-warn? ((out str)) -> bool
     (match-any? (ascii-lower out) (list "declaration uses" "uses `sorry`" "uses 'sorry'" "sorryax" ": warning:" ": warning(") t))
@@ -1649,32 +1703,24 @@
 
   ;; Execute positive control on unmutated source via exact mutant pipeline + isolated per-oracle & refutation-relevance checks.
   (def- run-positive-control ((ctx RunCtx) (ms (list MutantSpec))) -> (values bool (map str (map str str)) str) (!io !fs !exec !actors !try)
-    (let* ((suite (RunCtx-suite ctx))
-           (base (RunCtx-base ctx))
-           (largs (strict-lean-args (MutantSuite-lean-args suite)))
-           (clib (sh/path-join base "ctrl_lib"))
-           (src-dir (sh/dirname (MutantSuite-source suite)))
+    (let* ((suite (RunCtx-suite ctx)) (base (RunCtx-base ctx)) (largs (strict-lean-args (MutantSuite-lean-args suite)))
+           (clib (sh/path-join base "ctrl_lib")) (src-dir (sh/dirname (MutantSuite-source suite)))
            (r0 (sh/exec-timeout 180 (list (cons "LEAN_PATH" base))
                  (append (list (RunCtx-lean ctx) "-R" (sh/dirname (MutantSuite-prelude suite)))
                    (append largs (list "-o" (sh/path-join base "AlienPrelude.olean") (MutantSuite-prelude suite)))) ""))
            (out0 (cat (at r0 1) (at r0 2))))
       (if (or (not (fx= (at r0 0) 0)) (ctrl-has-sorry-or-warn? out0))
         (values nil (make-map) (cat "positive control AlienPrelude failed: " out0))
-        (bind ((dok bool) (def-rel str) (derr str))
-          (canonical-mlib-dest (MutantSuite-source suite) t)
-          (if (not dok)
-            (values nil (make-map) derr)
+        (bind ((dok bool) (def-rel str) (derr str)) (canonical-mlib-dest (MutantSuite-source suite) t)
+          (if (not dok) (values nil (make-map) derr)
             (bind ((cok bool) (cerr str))
               (if (sh/mkdir-p clib)
-                (copy-files-checked (tag-copy-files (MutantSuite-source suite) (MutantSuite-copy-libs suite) nil)
-                  src-dir clib (make-map))
+                (copy-files-checked (tag-copy-files (MutantSuite-source suite) (MutantSuite-copy-libs suite) nil) src-dir clib (make-map))
                 (values nil "mkdir ctrl_lib failed"))
               (if (or (not cok) (not (stage-imported-libs (list def-rel) src-dir clib)))
                 (values nil (make-map) (if cok "stage imported libs failed in ctrl_lib" cerr))
-                (let ((rlist (collect-distinct-roots ms (RunCtx-roots ctx) (make-map) nil))
-                      (entry (sh/path-join clib def-rel)))
-                  (if (null rlist)
-                    (values nil (make-map) "missing extraction roots")
+                (let ((rlist (collect-distinct-roots ms (RunCtx-roots ctx) (make-map) nil)) (entry (sh/path-join clib def-rel)))
+                  (if (null rlist) (values nil (make-map) "missing extraction roots")
                     (bind ((bok bool) (csigs (map str (map str str))) (rdirs (map str str)) (berr str))
                       (build-control-extractions ctx clib entry rlist 0 (make-map) (make-map))
                       (cond
@@ -1682,27 +1728,21 @@
                         ((not (RunCtx-oracle-p ctx))
                          (bind ((pok bool) (perr str)) (check-ctrl-proofs ctx rlist rdirs)
                            (if pok (values t csigs "") (values nil csigs perr))))
-                        (t
-                         (let ((odir (sh/path-join base "ctrl_oracles")))
-                           (if (not (sh/mkdir-p odir))
-                             (values nil csigs "mkdir ctrl_oracles failed")
-                             (bind ((jok bool) (ojobs (list any)) (rjobs (list any)) (rids (list str))
-                                    (rmeta (list (pair str (list ThmSpan)))) (jerr str))
-                               (build-ctrl-oracle-jobs ctx odir rdirs ms 0 nil nil nil nil)
-                               (if (not jok)
-                                 (values nil csigs jerr)
-                                 (let* ((j0 (RunOpts-jobs (RunCtx-opts ctx)))
-                                        (jw (cond ((fx< j0 1) 1) ((fx> j0 16) 16) (t j0)))
-                                        (ores (sh/run-parallel jw ojobs)))
-                                   (bind ((vok bool) (verr str))
-                                     (verify-ctrl-oracles (spec-ids ms nil) ores)
-                                     (cond
-                                       ((not vok) (values nil csigs verr))
-                                       ((null rjobs) (values t csigs ""))
-                                       (t
-                                        (bind ((rok bool) (rerr str))
-                                          (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
-                                          (if rok (values t csigs "") (values nil csigs rerr)))))))))))))))))))))))
+                        (t (let ((odir (sh/path-join base "ctrl_oracles")))
+                             (if (not (sh/mkdir-p odir)) (values nil csigs "mkdir ctrl_oracles failed")
+                               (bind ((jok bool) (ojobs (list any)) (rjobs (list any)) (rids (list str))
+                                      (rmeta (list (pair str (list ThmSpan)))) (jerr str))
+                                 (build-ctrl-oracle-jobs ctx odir rdirs ms 0 nil nil nil nil)
+                                 (if (not jok) (values nil csigs jerr)
+                                   (let* ((j0 (RunOpts-jobs (RunCtx-opts ctx)))
+                                          (jw (cond ((fx< j0 1) 1) ((fx> j0 16) 16) (t j0)))
+                                          (ores (sh/run-parallel jw ojobs)))
+                                     (bind ((vok bool) (verr str)) (verify-ctrl-oracles (spec-ids ms nil) ores)
+                                       (cond ((not vok) (values nil csigs verr))
+                                             ((null rjobs) (values t csigs ""))
+                                             (t (bind ((rok bool) (rerr str))
+                                                  (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
+                                                  (if rok (values t csigs "") (values nil csigs rerr)))))))))))))))))))))))
 
   ;; Prepare isolated scratch workspace for every mutant with transitive regular-file import staging & column-aware ThmSpans (Sol H1/M1).
   (def- prep-workspaces ((dir str) (ctx RunCtx) (pidx (map str ThmSpan)) (ms (list MutantSpec)) (idx i64)
@@ -1793,17 +1833,33 @@
       (if (not ok) (values nil ms-map (fail-remaining preps (cat stage " " err) outs))
         (collect-ok-loop stage preps res ms-map outs nil))))
 
-  ;; Verify every mutated extraction preserved all control `def` names AND full header signatures (Opus M2).
-  (def- check-extracted-sigs-stage ((ctx RunCtx) (preps (list PrepItem)) (ms-map (map str i64))
+  ;; Read sibling `.lean` helper files in pdir alongside proof-file (excluding only proof-file & exact extracted-mod file) (Sol H2/Opus L1).
+  (def- read-sibling-lean-loop ((pdir str) (skip-pf str) (skip-ext str) (ents (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null ents) acc
+      (let ((f (car ents)))
+        (if (and (s/ends-with f ".lean") (not (equal f skip-pf)) (not (equal f skip-ext)))
+          (let ((txt (sh/read-file-or (sh/path-join pdir f) "")))
+            (read-sibling-lean-loop pdir skip-pf skip-ext (cdr ents) (if (fx> (len txt) 0) (cons txt acc) acc)))
+          (read-sibling-lean-loop pdir skip-pf skip-ext (cdr ents) acc)))))
+  ;; Collect proof-file text plus sibling `.lean` helpers in dirname(proof-file) excluding only proof-file and exact emod.lean (Sol H2/Opus L1).
+  (def- collect-proof-texts ((proof-file str) (emod str)) -> (list str) (!fs-ro !try)
+    (let ((pbody (sh/read-file-or proof-file "")))
+      (if (fx= (len pbody) 0) nil
+        (let* ((pdir (sh/dirname proof-file)) (rd (xa-try (lambda () -> (list str) (sys-readdir pdir))))
+               (ents (if (eq (at rd 0) 'ok) (at rd 1) nil)))
+          (cons pbody (read-sibling-lean-loop pdir (sh/basename proof-file) (cat emod ".lean") ents nil))))))
+  ;; Verify every mutated extraction preserved all control `def` names AND full header signatures (Opus M2/Sol H2/Opus L1).
+  (def- check-extracted-sigs-stage ((ctx RunCtx) (ptexts (list str)) (preps (list PrepItem)) (ms-map (map str i64))
                                     (outs (map str MutantOutcome)) (next (list PrepItem)))
       -> (values (list PrepItem) (map str MutantOutcome)) (!fs-ro !try)
     (if (null preps) (values (reverse next) outs)
       (let* ((p (car preps)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp)) (emod (MutantSuite-extracted-mod (RunCtx-suite ctx)))
              (ext (sh/path-join (PrepItem-mdir p) (cat emod ".lean")))
              (ctrl (get-or (RunCtx-ctrl-sigs ctx) (PrepItem-roots p) (make-map)))
-             (diffs (diff-extracted-sigs ctrl (extract-lean-def-sigs (sh/read-file-or ext "")))))
-        (if (null diffs) (check-extracted-sigs-stage ctx (cdr preps) ms-map outs (cons p next))
-          (check-extracted-sigs-stage ctx (cdr preps) ms-map
+             (pts (if (RunCtx-oracle-p ctx) (list (sh/read-file-or (PrepItem-proof-path p) "") (MutantSpec-refute sp)) ptexts))
+             (diffs (diff-extracted-sigs-for-proof ctrl (extract-lean-def-sigs (sh/read-file-or ext "")) pts)))
+        (if (null diffs) (check-extracted-sigs-stage ctx ptexts (cdr preps) ms-map outs (cons p next))
+          (check-extracted-sigs-stage ctx ptexts (cdr preps) ms-map
             (put outs id (make-MutantOutcome id (MutantSpec-target-thm sp) "infra_error" (get-or ms-map id 0)
                            (cat "mutated extraction signature mismatch: " (string-join diffs ", ")))) next)))))
 
@@ -1844,7 +1900,6 @@
     (bind ((ok bool) (err str)) (check-par-ids-loop (prep-ids preps nil) res)
       (if (not ok) (values nil ms-map (fail-remaining preps (cat "proof " err) outs) (make-map))
         (collect-proof-loop ctx preps res ms-map outs nil (make-map)))))
-
   ;; Walk verified refutation results preserving proof kill snippet alongside axiom-checked refutation status (Sol L1).
   (def- collect-refute-loop ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
                              (snips (map str str)) (outs (map str MutantOutcome))) -> (map str MutantOutcome)
@@ -1857,14 +1912,12 @@
                          (make-MutantOutcome id thm "killed" tot (cat "killed in " thm " + refutation proved: " sn))
                          (make-MutantOutcome id thm "infra_error" tot
                            (cat "refutation failed or used non-standard axioms/sorry: " (s/trim out)))))))))
-
   ;; Pre-validate exact parallel count + IDs BEFORE classifying constructive refutation results (Sol M3).
   (def- collect-refute-stage ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
                               (snips (map str str)) (outs (map str MutantOutcome))) -> (map str MutantOutcome)
     (bind ((ok bool) (err str)) (check-par-ids-loop (prep-ids preps nil) res)
       (if (not ok) (fail-remaining preps (cat "refutation " err) outs)
         (collect-refute-loop preps res ms-map snips outs))))
-
   ;; Assemble ordered outcomes and tally killed, survived, and infra_errors in original mutant order.
   (def- tally-outcomes ((ms (list MutantSpec)) (outs (map str MutantOutcome))
                         (acc (list MutantOutcome)) (k i64) (sv i64) (ie i64)) -> (values (list MutantOutcome) i64 i64 i64)
@@ -1875,13 +1928,11 @@
         (tally-outcomes (cdr ms) outs (cons o acc)
           (if (equal st "killed") (fx+ k 1) k) (if (equal st "survived") (fx+ sv 1) sv)
           (if (and (not (equal st "killed")) (not (equal st "survived"))) (fx+ ie 1) ie)))))
-
   ;; Dispatch parallel jobs for stage kind on non-empty preps using ctx worker count.
   (def- run-par ((kind sym) (ctx RunCtx) (preps (list PrepItem))) -> (list any) (!io !fs-ro !exec !actors !try)
     (if (null preps) nil
       (let ((j0 (RunOpts-jobs (RunCtx-opts ctx))))
         (sh/run-parallel (cond ((fx< j0 1) 1) ((fx> j0 16) 16) (t j0)) (build-jobs kind ctx preps nil)))))
-
   ;; Build a fail-closed SuiteReport with exact active mutant total when preflight or control aborts early.
   (def- mk-fail-rep ((suite MutantSuite) (lver str) (tot i64) (t0 i64) (msg str)) -> SuiteReport !io
     (make-SuiteReport (MutantSuite-name suite) lver tot 0 0 1 (fx/ (fx- (sys-time-ns) t0) 1000000) nil nil msg))
@@ -1900,15 +1951,17 @@
                   (collect-ok-stage "expand" p0 (run-par 'expand ctx2 p0) (make-map) o0)
                   (bind ((p2a (list PrepItem)) (m2 (map str i64)) (o2a (map str MutantOutcome)))
                     (collect-ok-stage "extract" p1 (run-par 'extract ctx2 p1) m1 o1)
-                    (bind ((p2 (list PrepItem)) (o2 (map str MutantOutcome))) (check-extracted-sigs-stage ctx2 p2a m2 o2a nil)
-                      (bind ((p3 (list PrepItem)) (m3 (map str i64)) (o3 (map str MutantOutcome)))
-                        (collect-ok-stage "compile mutated extraction" p2 (run-par 'olean ctx2 p2) m2 o2)
-                        (bind ((p4 (list PrepItem)) (m4 (map str i64)) (o4 (map str MutantOutcome)) (snips (map str str)))
-                          (collect-proof-stage ctx2 p3 (run-par 'proof ctx2 p3) m3 o3)
-                          (let ((o5 (if (null p4) o4 (collect-refute-stage p4 (run-par 'refute ctx2 p4) m4 snips o4))))
-                            (bind ((ol (list MutantOutcome)) (k i64) (sv i64) (ie i64)) (tally-outcomes ms o5 nil 0 0 0)
-                              (make-SuiteReport (MutantSuite-name suite) (RunCtx-lver ctx2) tot
-                                k sv ie (fx/ (fx- (sys-time-ns) t0) 1000000) t ol "")))))))))))))))
+                    (let ((ptexts (if (RunCtx-oracle-p ctx2) nil
+                                    (collect-proof-texts (MutantSuite-proof-file suite) (MutantSuite-extracted-mod suite)))))
+                      (bind ((p2 (list PrepItem)) (o2 (map str MutantOutcome))) (check-extracted-sigs-stage ctx2 ptexts p2a m2 o2a nil)
+                        (bind ((p3 (list PrepItem)) (m3 (map str i64)) (o3 (map str MutantOutcome)))
+                          (collect-ok-stage "compile mutated extraction" p2 (run-par 'olean ctx2 p2) m2 o2)
+                          (bind ((p4 (list PrepItem)) (m4 (map str i64)) (o4 (map str MutantOutcome)) (snips (map str str)))
+                            (collect-proof-stage ctx2 p3 (run-par 'proof ctx2 p3) m3 o3)
+                            (let ((o5 (if (null p4) o4 (collect-refute-stage p4 (run-par 'refute ctx2 p4) m4 snips o4))))
+                              (bind ((ol (list MutantOutcome)) (k i64) (sv i64) (ie i64)) (tally-outcomes ms o5 nil 0 0 0)
+                                (make-SuiteReport (MutantSuite-name suite) (RunCtx-lver ctx2) tot
+                                  k sv ie (fx/ (fx- (sys-time-ns) t0) 1000000) t ol ""))))))))))))))))
 
   ;; Run a complete Lean 4 non-vacuity mutation suite with positive control and parallel workers.
   (def run-mutant-suite ((suite MutantSuite) (opts RunOpts)) -> SuiteReport (!io !fs !exec !actors !try)
