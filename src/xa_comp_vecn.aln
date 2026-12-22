@@ -1238,11 +1238,11 @@
       (xa-air-dsb-vbs-by-val (cdr ks) def-m (if (null vv) acc (put acc vv (cons k (get acc vv))))))))
 
 ;; Stamp `key-pfx|<v> -> val` for every variable in `vs` into `m`.
-(def- xa-air-dsb-put-all (vs (pfx str) val m)
+(def xa-air-dsb-put-all (vs (pfx str) val m)
   (if (null vs) m (xa-air-dsb-put-all (cdr vs) pfx val (put m (cat pfx (car vs)) val))))
 
 ;; Stamp `<v>@ge0 -> t` (and optionally `f57|<v> -> t`) for every variable in `vs` into `m`.
-(def- xa-air-dsb-put-ge0-all (vs f57-p m)
+(def xa-air-dsb-put-ge0-all (vs f57-p m)
   (if (null vs) m
     (let* ((v (car vs)) (m1 (put m (cat v "@ge0") t)))
       (xa-air-dsb-put-ge0-all (cdr vs) f57-p (if f57-p (put m1 (cat "f57|" v) t) m1)))))
@@ -1371,7 +1371,7 @@
   (or (fx>= (xa-air-dsb-z8-max v def-m) 0) (xa-air-snn-wl (list (cons v d)) def-m nil nil 32)))
 
 ;; Unwrap a single `(l.fix.word raw)` backedge wrapper if present.
-(def- xa-air-dsb-unwrap-fw (v def-m)
+(def xa-air-dsb-unwrap-fw (v def-m)
   (let ((d (get def-m v)))
     (if (and (pairp d) (equal (car d) "l.fix.word") (fx= (xa-list-len (cdr d)) 1) (eq (xa-air-v-op-tag (nth 1 d)) 'var))
       (xa-air-v-op-arg1 (nth 1 d)) v)))
@@ -1487,7 +1487,7 @@
 
 ;; Match tagged container length bound `hi = (l.shl len 3)`, `(l.sub (l.shl len 3) 8*K)`, or `(l.shl (l.sub len K) 3)`
 ;; where `len` is in `len-m` and `0 <= K <= 512`; returns `(cons canonical-len-key K)` or nil.
-(def- xa-air-dsb-hi-len-t (hi def-m len-m)
+(def xa-air-dsb-hi-len-t (hi def-m len-m)
   (let ((d (get def-m hi)))
     (cond
       ((not (and (pairp d) (fx= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 1 d)) 'var))) nil)
@@ -1591,7 +1591,7 @@
             (if (xa-air-dsb-lo50-p u def-m span-m) (get span-m (cat "ub|" u)) nil)) nil)))))
 
 ;; True when `v` is proven in `[0, lim]` via `(l.and _ imm<=lim)` or `(l.shl (l.and _ imm2) 0..3)` with `(imm2 << k) <= lim`.
-(def- xa-air-dsb-nn-mask-le-p (v def-m lim) -> bool
+(def xa-air-dsb-nn-mask-le-p (v def-m lim) -> bool
   (let ((d (get def-m v)))
     (if (not (pairp d)) nil
       (let ((op (car d)) (as (cdr d)))
@@ -1806,7 +1806,7 @@
     (t nil)))
 
 ;; True when `hdr` dominates `b` along `idom`.
-(def- xa-air-dsb-doms-p ((hdr i64) (b i64) idom (fuel i64)) -> bool
+(def xa-air-dsb-doms-p ((hdr i64) (b i64) idom (fuel i64)) -> bool
   (cond ((fx= b hdr) t) ((or (fx<= b 0) (fx<= fuel 0)) nil)
         (t (let ((p (xa-air-opt-dp-idom-at idom b))) (if (or (null p) (fx= p b)) nil (xa-air-dsb-doms-p hdr p idom (fx- fuel 1)))))))
 
@@ -1908,7 +1908,7 @@
   (xa-air-dsb-le-pos61-def-wl (list (cons (xa-air-vop v) d)) def-m 16))
 
 ;; Worklist search over `l.or` tree `wl` (`d <= 4`) proving `raw >= nonneg` (or `>= -2^40` when `lo40-ok`) when `raw_lo_ok`.
-(def- xa-air-dsb-or-has-ge0-wl (wl raw def-m span-m lo40-ok raw-lo-ok (fuel i64)) -> bool
+(def xa-air-dsb-or-has-ge0-wl (wl raw def-m span-m lo40-ok raw-lo-ok (fuel i64)) -> bool
   (if (or (null wl) (fx<= fuel 0)) nil
     (let* ((it (car wl)) (v (car it)) (d (cdr it)) (rest (cdr wl)))
       (if (equal v raw) t
