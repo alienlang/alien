@@ -4,7 +4,7 @@
 (import power_flow :as ac)
 (import power_opf :as dc)
 (import power_fault :as sc)
-(import stats_num :as num)
+(import stats.num :as num)
 
 ;; Each probe can be run alone against the pre-fix module tree.
 (def- (ok a) ((v (r/Result a str)) (label str)) -> a

@@ -1,10 +1,10 @@
 ;;; Regressions from the adversarial review of the original statistics and tree suite.
 (import result :as res)
-(import stats :as s)
-(import stats_dist :as sd)
-(import stats_num :as n)
+(import stats.core :as s)
+(import stats.dist :as sd)
+(import stats.num :as n)
 (import optim :as o)
-(import trees :as tml)
+(import stats.trees :as tml)
 
 ;; Compares a Result to a finite reference with an absolute tolerance.
 (def- within ((r (res/Result f64 str)) (want f64) (tol f64)) -> bool

@@ -1,10 +1,10 @@
 ;;; Survival oracles: hand-calculated curves, textbook leukemia, direct risk sets, and derivative checks.
 (import result :as r)
-(import survival_core :as c)
-(import survival_km :as km)
-(import survival_cox :as cx)
-(import survival_aft :as a)
-(import stats_num :as n)
+(import stats.survival_core :as c)
+(import stats.survival_km :as km)
+(import stats.survival_cox :as cx)
+(import stats.survival_aft :as a)
+(import stats.num :as n)
 
 ;; Makes an unexpected numerical rejection identify its own reason in the test transcript.
 (def- (must t0) ((v (r/Result t0 str))) -> t0

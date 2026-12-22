@@ -1,0 +1,527 @@
+;;; Exact Euclidean KD tree with Floyd-Rivest build, local-SoA 8-wide ZMM leaf scans, and near-first box search.
+(module stats.trees_kdtree
+  (import result :as res)
+  (import stats.num :as n)
+  (import stats.trees_num :as tnum)
+  (export KDTree Neighbors neighbors-indices neighbors-distance2 kdtree-build kdtree-knn kdtree-radius)
+
+  ;; Stores packed coordinates (local-SoA per leaf when soa=t, else row-major), row count, and hierarchical tight boxes.
+  ;; For dim==8 with boxes, boxes holds 16*nslots box bounds followed by nslots cached internal split thresholds.
+  (struct KDTree (points f64-vec) (order i32-vec) (rows i64) (dimensions i64) (boxes f64-vec) (soa bool))
+
+  ;; Stores result IDs and matching squared distances in ascending (distance, ID) order for k-NN.
+  (struct Neighbors (indices i32-vec) (distance2 f64-vec))
+
+  ;; Compares two row indices using a contiguous column vector and then original row ID.
+  (defmacro before-col (col a b)
+    `(let* ((_ba ,a) (_bb ,b) (_bu (f64-vec-ref ,col _ba)) (_bv (f64-vec-ref ,col _bb)))
+       (or (f64< _bu _bv) (and (f64= _bu _bv) (fx< _ba _bb)))))
+
+  ;; Swaps two slots inline so chained packed-set fusion hoists the writable check.
+  (defmacro swap-ids (v a b)
+    `(let* ((_sa ,a) (_sb ,b))
+       (if (fx= _sa _sb) ,v
+         (let* ((_su (i32-vec-ref ,v _sa)) (_sv (i32-vec-ref ,v _sb))
+                ((_sz !i32-vec) (i32-vec-set ,v _sa _sv)))
+           (i32-vec-set _sz _sb _su)))))
+
+  ;; Moves the next row ID into a sorted small prefix (param 0 enables __pwf).
+  (def- insert ((v !i32-vec) (col f64-vec) (lo i64) (i i64)) -> !i32-vec
+    (let ((j (fx- i 1)))
+      (if (and (fx> i lo) (before-col col (i32-vec-ref v i) (i32-vec-ref v j)))
+        (insert (swap-ids v i j) col lo j) v)))
+
+  ;; Insertion-sorts a small range [lo, hi) in place (param 0 enables __pwf).
+  (def- sort-small ((v !i32-vec) (col f64-vec) (lo i64) (hi i64) (i i64)) -> !i32-vec
+    (if (fx>= i hi) v (sort-small (insert v col lo i) col lo hi (fx+ i 1))))
+
+  ;; Compacts group medians into a prefix to select a pivot with bounded rank (param 0 enables __pwf).
+  (def- group-medians ((v !i32-vec) (col f64-vec) (i i64) (hi i64) (out i64)) -> !i32-vec
+    (if (fx>= i hi) v
+      (let* ((end (if (fx< (fx+ i 5) hi) (fx+ i 5) hi)) (m (fx+ i (fxshr (fx- end i) 1)))
+             ((w !i32-vec) (sort-small v col i end (fx+ i 1))))
+        (group-medians (swap-ids w out m) col end hi (fx+ out 1)))))
+
+  ;; Picks the median index of (a, b, c) inline.
+  (defmacro median3 (col v a b c)
+    `(let* ((_va ,a) (_vb ,b) (_vc ,c)
+            (_ia (i32-vec-ref ,v _va)) (_ib (i32-vec-ref ,v _vb)) (_ic (i32-vec-ref ,v _vc)))
+       (if (before-col ,col _ia _ib)
+         (cond ((before-col ,col _ib _ic) _vb) ((before-col ,col _ia _ic) _vc) (t _va))
+         (cond ((before-col ,col _ia _ic) _va) ((before-col ,col _ib _ic) _vc) (t _vb)))))
+
+  ;; Zero-call 6-GPR + 1-XMM two-way Hoare partition loop (pivot at v[last]; writes split pos to v[len-1]).
+  (def- part-go ((v !i32-vec) (col f64-vec) (i i64) (j i64) (p i64) (held i64) (pivot f64)) -> !i32-vec
+    (cond
+      ((fx< held 0)
+       (if (fx>= i j)
+         (i32-vec-set v (fx- (i32-vec-len v) 1) i)
+         (let* ((id (i32-vec-ref v i)) (u (f64-vec-ref col id)))
+           (cond
+             ((f64< u pivot) (part-go v col (fx+ i 1) j p -1 pivot))
+             ((and (f64= u pivot) (fx< id p)) (part-go v col (fx+ i 1) j p -1 pivot))
+             (t (let* ((j1 (fx- j 1)) (jd (i32-vec-ref v j1)) (w (f64-vec-ref col jd)))
+                  (if (or (f64< w pivot) (and (f64= w pivot) (fx< jd p)))
+                    (part-go (i32-vec-set (i32-vec-set v i jd) j1 id) col (fx+ i 1) j1 p -1 pivot)
+                    (part-go v col i j1 p id pivot))))))))
+      ((fx>= i j) (i32-vec-set v (fx- (i32-vec-len v) 1) i))
+      (t
+       (let* ((j1 (fx- j 1)) (jd (i32-vec-ref v j1)) (w (f64-vec-ref col jd)))
+         (if (or (f64< w pivot) (and (f64= w pivot) (fx< jd p)))
+           (part-go (i32-vec-set (i32-vec-set v i jd) j1 held) col (fx+ i 1) j1 p -1 pivot)
+           (part-go v col i j1 p held pivot))))))
+
+  ;; Gathers m strided sample elements into [lo, lo+m) for Floyd-Rivest target-rank pivot selection.
+  (def- gather-sample ((v !i32-vec) (lo i64) (step i64) (t0 i64) (m i64)) -> !i32-vec
+    (if (fx>= t0 m) v
+      (gather-sample (swap-ids v (fx+ lo t0) (fx+ lo (fx* t0 step))) lo step (fx+ t0 1) m)))
+
+  ;; Linear-time Floyd-Rivest quickselect with target-rank 31-sample / median-of-3 pivots and median-of-medians fallback.
+  (def- select-index ((v !i32-vec) (col f64-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> !i32-vec
+    (let ((size (fx- hi lo)))
+      (cond
+        ((fx<= size 5) (sort-small v col lo hi (fx+ lo 1)))
+        ((fx> budget size)
+         (let* ((last (fx- hi 1))
+                ((w0 !i32-vec)
+                 (if (fx>= size 256)
+                   (let* ((step (fx/ size 31))
+                          (rk0 (fx/ (fx* (fx- k lo) 30) size))
+                          (rk (cond ((fx< rk0 0) 0) ((fx> rk0 30) 30) (t rk0)))
+                          ((ws !i32-vec) (gather-sample v lo step 0 31))
+                          ((wp !i32-vec) (select-index ws col lo (fx+ lo 31) (fx+ lo rk) 128)))
+                     (swap-ids wp (fx+ lo rk) last))
+                   (swap-ids v (median3 col v lo (fx+ lo (fxshr size 1)) last) last)))
+                (p (i32-vec-ref w0 last))
+                ((w1 !i32-vec) (part-go w0 col lo last p -1 (f64-vec-ref col p)))
+                (pos (i32-vec-ref w1 (fx- (i32-vec-len w1) 1)))
+                ((w2 !i32-vec) (swap-ids w1 last pos))
+                (nbud (fx- budget size)))
+           (cond
+             ((fx< k pos) (select-index w2 col lo pos k nbud))
+             ((fx> k pos) (select-index w2 col (fx+ pos 1) hi k nbud))
+             (t w2))))
+        (t
+         (let* ((groups (fx/ (fx+ size 4) 5)) (m (fx+ lo (fx/ groups 2))) (last (fx- hi 1))
+                ((w !i32-vec) (group-medians v col lo hi lo))
+                ((s !i32-vec) (select-index w col lo (fx+ lo groups) m 0))
+                (p (i32-vec-ref s m))
+                ((w1 !i32-vec) (part-go (swap-ids s m last) col lo last p -1 (f64-vec-ref col p)))
+                (pos (i32-vec-ref w1 (fx- (i32-vec-len w1) 1)))
+                ((w2 !i32-vec) (swap-ids w1 last pos)))
+           (cond
+             ((fx< k pos) (select-index w2 col lo pos k 0))
+             ((fx> k pos) (select-index w2 col (fx+ pos 1) hi k 0))
+             (t w2)))))))
+
+  ;; Extracts one column 4-wide into a contiguous L2-resident vector (param 0 enables __pwf).
+  (def- extract-col ((v !f64-vec) (x f64-vec) (src i64) (stride i64) (i i64) (rows i64)) -> f64-vec
+    (cond
+      ((fx<= (fx+ i 4) rows)
+       (let* ((s1 (fx+ src stride)) (s2 (fx+ s1 stride)) (s3 (fx+ s2 stride))
+              ((w0 !f64-vec) (f64-vec-set v i (f64-vec-ref x src)))
+              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64-vec-ref x s1)))
+              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64-vec-ref x s2)))
+              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64-vec-ref x s3))))
+         (extract-col w3 x (fx+ s3 stride) stride (fx+ i 4) rows)))
+      ((fx= i rows) v)
+      (t (extract-col (f64-vec-set v i (f64-vec-ref x src)) x (fx+ src stride) stride (fx+ i 1) rows))))
+
+  ;; Builds per-axis column vectors once so every tree level partitions without stride multiplies.
+  (def- build-cols ((out (!vec f64-vec)) (x f64-vec) (rows i64) (dim i64) (j i64)) -> (vec f64-vec)
+    (if (fx= j dim) out
+      (build-cols (put out j (extract-col (f64-vec-make rows 0.0) x j dim 0 rows)) x rows dim (fx+ j 1))))
+
+  ;; Partitions to contiguous buckets (<= lcap points), keeping internal medians in the same permutation.
+  (def- lay-out ((v !i32-vec) (cols (vec f64-vec)) (dim i64) (lcap i64) (axis i64) (lo i64) (hi i64)) -> !i32-vec
+    (if (fx<= (fx- hi lo) lcap) v
+      (let* ((middle (fx+ lo (fxshr (fx- hi lo) 1))) (j (fx+ axis 1)) (next (if (fx= j dim) 0 j))
+             ((w !i32-vec) (select-index v (at cols axis) lo hi middle (fx* 4 (fx- hi lo))))
+             ((s !i32-vec) (lay-out w cols dim lcap next lo middle)))
+        (lay-out s cols dim lcap next (fx+ middle 1) hi))))
+
+  ;; Initializes the order to original row IDs (param 0 enables __pwf).
+  (def- identity ((v !i32-vec) (i i64) (rows i64)) -> !i32-vec
+    (if (fx= i rows) v (identity (i32-vec-set v i i) (fx+ i 1) rows)))
+
+  ;; Packs one dimension slice of an 8-D local-SoA leaf from L2-hot `col` into `v[dst..dst+m)`.
+  (def- pack-dim-soa ((v !f64-vec) (col f64-vec) (ids i32-vec) (lo i64) (dst i64) (k i64) (m i64)) -> !f64-vec
+    (if (fx>= k m) v
+      (pack-dim-soa (f64-vec-set v (fx+ dst k) (f64-vec-ref col (i32-vec-ref ids (fx+ lo k))))
+        col ids lo dst (fx+ k 1) m)))
+
+  ;; Packs an 8-D leaf [lo, hi) from L2-hot `cols` into local-SoA at v[lo*8..hi*8) (param 0 enables __pwf).
+  (def- pack-leaf-soa-8 ((v !f64-vec) (cols (vec f64-vec)) (ids i32-vec) (lo i64) (m i64) (j i64)) -> !f64-vec
+    (if (fx= j 8) v
+      (pack-leaf-soa-8 (pack-dim-soa v (at cols j) ids lo (fx+ (fxshl lo 3) (fx* j m)) 0 m) cols ids lo m (fx+ j 1))))
+
+  ;; Copies n0 contiguous coordinates from x[src..] to v[dst..] (param 0 enables __pwf).
+  (def- copy-row-n ((v !f64-vec) (x f64-vec) (src i64) (dst i64) (j i64) (n0 i64)) -> !f64-vec
+    (if (fx>= j n0) v (copy-row-n (f64-vec-set v (fx+ dst j) (f64-vec-ref x (fx+ src j))) x src dst (fx+ j 1) n0)))
+
+  ;; Packs an 8-D tree's leaves in local-SoA (from L2-hot cols) and internal medians in row-major at mid*8.
+  (def- pack-tree-soa-8 ((v !f64-vec) (cols (vec f64-vec)) (x f64-vec) (ids i32-vec) (lo i64) (hi i64)) -> !f64-vec
+    (let ((m (fx- hi lo)))
+      (if (fx<= m 64)
+        (pack-leaf-soa-8 v cols ids lo m 0)
+        (let* ((mid (fx+ lo (fxshr m 1)))
+               ((w1 !f64-vec) (copy-row-n v x (fxshl (i32-vec-ref ids mid) 3) (fxshl mid 3) 0 8))
+               ((w2 !f64-vec) (pack-tree-soa-8 w1 cols x ids lo mid)))
+          (pack-tree-soa-8 w2 cols x ids (fx+ mid 1) hi)))))
+
+  ;; Copies each row into its finalized storage order while keeping original IDs in the permutation.
+  (def- pack-points ((v !f64-vec) (x f64-vec) (ids i32-vec) (dim i64) (rows i64) (i i64)) -> f64-vec
+    (if (fx= i rows) v
+      (pack-points (copy-row-n v x (fx* (i32-vec-ref ids i) dim) (fx* i dim) 0 dim) x ids dim rows (fx+ i 1))))
+
+  ;; Allocates only enough heap-indexed box slots to reach the deepest bucket (leaf size <= lcap).
+  (def- box-slots ((rows i64) (lcap i64) (slots i64)) -> i64
+    (if (fx<= rows lcap) slots (box-slots (fxshr rows 1) lcap (fxshl slots 1))))
+
+  ;; Records a tight [min, max] interval for one coordinate with stride `step` (1 for local-SoA, dim for row-major).
+  (def- box-lane ((v !f64-vec) (x f64-vec) (step i64) (src i64) (rows i64) (low f64) (high f64)
+                  (off i64)) -> !f64-vec
+    (if (fx= rows 0) (f64-vec-set (f64-vec-set v off low) (fx+ off 1) high)
+      (let ((p (f64-vec-ref x src)))
+        (box-lane v x step (fx+ src step) (fx- rows 1) (if (f64< p low) p low) (if (f64> p high) p high) off))))
+
+  ;; Computes a leaf's bounding box across all dimensions (dstep = m for local-SoA, 1 for row-major).
+  (def- box-leaf ((v !f64-vec) (x f64-vec) (dstep i64) (pstep i64) (src i64) (size i64)
+                  (i i64) (dim i64) (off i64)) -> !f64-vec
+    (if (fx= i dim) v
+      (let* ((j (fx+ src (fx* i dstep))) (a (f64-vec-ref x j))
+             ((w !f64-vec) (box-lane v x pstep (fx+ j pstep) (fx- size 1) a a off)))
+        (box-leaf w x dstep pstep src size (fx+ i 1) dim (fx+ off 2)))))
+
+  ;; Merges left child box, right child box, and median point into parent slot (param 0 enables __pwf).
+  (def- merge-box ((v !f64-vec) (x f64-vec) (mid-off i64) (dim i64) (i i64)
+                   (dst i64) (lo-off i64) (hi-off i64)) -> !f64-vec
+    (if (fx= i dim) v
+      (let* ((m (f64-vec-ref x (fx+ mid-off i)))
+             (l0 (f64-vec-ref v lo-off)) (l1 (f64-vec-ref v (fx+ lo-off 1)))
+             (r0 (f64-vec-ref v hi-off)) (r1 (f64-vec-ref v (fx+ hi-off 1)))
+             (a0 (if (f64< l0 r0) l0 r0)) (lo (if (f64< m a0) m a0))
+             (b1 (if (f64> l1 r1) l1 r1)) (hi (if (f64> m b1) m b1))
+             ((w !f64-vec) (f64-vec-set (f64-vec-set v dst lo) (fx+ dst 1) hi)))
+        (merge-box w x mid-off dim (fx+ i 1) (fx+ dst 2) (fx+ lo-off 2) (fx+ hi-off 2)))))
+
+  ;; Populates tight bounding boxes (and cached split thresholds at sbase+slot when soa=t).
+  (def- fill-boxes ((v !f64-vec) (x f64-vec) (dim i64) (lo i64) (hi i64) (slot i64)
+                    (axis i64) (sbase i64) (soa bool)) -> !f64-vec
+    (let ((size (fx- hi lo)) (lcap (if soa 64 12)))
+      (if (fx<= size lcap)
+        (if soa
+          (box-leaf v x size 1 (fxshl lo 3) size 0 8 (fxshl slot 4))
+          (box-leaf v x 1 dim (fx* lo dim) size 0 dim (fx* (fxshl dim 1) slot)))
+        (let* ((mid (fx+ lo (fxshr size 1))) (left (fxshl slot 1)) (right (fx+ left 1))
+               (next (fxand (fx+ axis 1) 7)) (moff (fxshl mid 3))
+               ((w0 !f64-vec) (if soa (f64-vec-set v (fx+ sbase slot) (f64-vec-ref x (fx+ moff axis))) v))
+               ((w1 !f64-vec) (fill-boxes w0 x dim lo mid left next sbase soa))
+               ((w2 !f64-vec) (fill-boxes w1 x dim (fx+ mid 1) hi right next sbase soa)))
+          (if soa (merge-box w2 x moff 8 0 (fxshl slot 4) (fxshl left 4) (fxshl right 4)) w2)))))
+
+  ;; Builds a balanced cycle-axis KD tree for a finite, row-major point matrix.
+  (def kdtree-build ((x f64-vec) (rows i64) (dim i64)) -> (res/Result KDTree str)
+    (if (not (and (n/matrix-shape? x rows dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
+      (res/Err "kdtree-build: invalid shape or coordinates")
+      (let* ((soa (and (fx= dim 8) (fx>= rows 256)))
+             (lcap (if soa 64 12))
+             ((v !i32-vec) (i32-vec-make (fx+ rows 1) 0))
+             (cols (if (fx<= rows lcap) (vec-make 0 (f64-vec-make 0 0.0))
+                     (build-cols (vec-make dim (f64-vec-make 0 0.0)) x rows dim 0)))
+             (order (if (fx<= rows lcap) (identity v 0 rows) (lay-out (identity v 0 rows) cols dim lcap 0 0 rows)))
+             ((pbuf !f64-vec) (f64-vec-make (f64-vec-len x) 0.0))
+             (packed (if soa (pack-tree-soa-8 pbuf cols x order 0 rows) (pack-points pbuf x order dim rows 0)))
+             (use-b (and (fx>= rows 256) (fx<= dim 16)))
+             (nslots (if use-b (box-slots rows lcap 2) 0))
+             (boxes (if use-b
+                      (fill-boxes (f64-vec-make (if soa (fx* 17 nslots) (fx* (fxshl dim 1) nslots)) 0.0)
+                        packed dim 0 rows 1 0 (fxshl nslots 4) soa)
+                      (f64-vec-make 0 0.0))))
+        (res/Ok (make-kdtree packed order rows dim boxes soa)))))
+
+  ;; Returns true inline when candidate (a, id) sorts after (b, other).
+  (defmacro worse-pair (a id b other)
+    `(or (f64> ,a ,b) (and (f64= ,a ,b) (f64> ,id ,other))))
+
+  ;; Puts a candidate into the heap after first moving the larger child up the hole (param 0 enables __pwf).
+  (def- sift ((v !f64-vec) (i i64) (size i64) (dist f64) (id f64)) -> !f64-vec
+    (let* ((j (fxshl i 1)) (a (fx+ j 1)) (b (fx+ a 1)))
+      (if (fx>= a size) (f64-vec-set (f64-vec-set v j dist) (fx+ j 1) id)
+        (let* ((ao (fxshl a 1)) (bo (fxshl b 1))
+               (ad (f64-vec-ref v ao)) (ai (f64-vec-ref v (fx+ ao 1)))
+               (bd (if (fx< b size) (f64-vec-ref v bo) ad)) (bi (if (fx< b size) (f64-vec-ref v (fx+ bo 1)) ai))
+               (right (worse-pair bd bi ad ai)) (child (if right b a)) (d (if right bd ad)) (ix (if right bi ai)))
+          (if (worse-pair d ix dist id)
+            (sift (f64-vec-set (f64-vec-set v j d) (fx+ j 1) ix) child size dist id)
+            (f64-vec-set (f64-vec-set v j dist) (fx+ j 1) id))))))
+
+  ;; Materializes a candidate only if its distance can improve the heap.
+  (defmacro try-candidate (sum cutoff order i k heap)
+    `(if (f64> ,sum ,cutoff) ,heap
+       (let ((_rid (i32-vec-ref ,order ,i)))
+         (if (or (f64< ,sum ,cutoff) (f64< (f64 _rid) (f64-vec-ref ,heap 1)))
+           (sift ,heap 0 ,k ,sum (f64 _rid)) ,heap))))
+
+  ;; 8-wide ZMM local-SoA distance kernel for dims 0..3 writing heap[db..db+m) in exact left-to-right order.
+  (def- leaf-dist03-off! ((heap !f64-vec) (x f64-vec) (db i64) (b0 i64) (m i64) (j i64)
+                          (q0 f64) (q1 f64) (q2 f64) (q3 f64)) -> !f64-vec
+    (if (fx>= j m) heap
+      (let* ((p0 (fx+ b0 j)) (p1 (fx+ p0 m)) (p2 (fx+ p1 m)) (p3 (fx+ p2 m))
+             (d0 (f64- (f64-vec-ref x p0) q0)) (d1 (f64- (f64-vec-ref x p1) q1))
+             (d2 (f64- (f64-vec-ref x p2) q2)) (d3 (f64- (f64-vec-ref x p3) q3))
+             (s (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3))))
+        (leaf-dist03-off! (f64-vec-set heap (fx+ db j) s) x db b0 m (fx+ j 1) q0 q1 q2 q3))))
+
+  ;; 8-wide ZMM local-SoA distance kernel for dims 4..7 accumulating into heap[db..db+m) in exact left-to-right order.
+  (def- leaf-dist47-off! ((heap !f64-vec) (x f64-vec) (db i64) (b4 i64) (m i64) (j i64)
+                          (q4 f64) (q5 f64) (q6 f64) (q7 f64)) -> !f64-vec
+    (if (fx>= j m) heap
+      (let* ((p4 (fx+ b4 j)) (p5 (fx+ p4 m)) (p6 (fx+ p5 m)) (p7 (fx+ p6 m))
+             (d4 (f64- (f64-vec-ref x p4) q4)) (d5 (f64- (f64-vec-ref x p5) q5))
+             (d6 (f64- (f64-vec-ref x p6) q6)) (d7 (f64- (f64-vec-ref x p7) q7))
+             (s0 (f64+ (f64-vec-ref heap (fx+ db j)) (f64* d4 d4)))
+             (s (f64+ (f64+ (f64+ s0 (f64* d5 d5)) (f64* d6 d6)) (f64* d7 d7))))
+        (leaf-dist47-off! (f64-vec-set heap (fx+ db j) s) x db b4 m (fx+ j 1) q4 q5 q6 q7))))
+
+  ;; Zero-TLS-spill 6-GPR + 1-XMM 4-wide cutoff scan of heap[db..db+m) (reloads cut only on rare sift hit).
+  (def- leaf-scan-hits ((heap !f64-vec) (order i32-vec) (lo i64) (db i64) (j i64) (mk i64) (cut f64)) -> !f64-vec
+    (let ((m (fxand mk 16777215)) (k (fxshr mk 24)))
+      (cond
+        ((fx<= (fx+ j 4) m)
+         (let ((d0 (f64-vec-ref heap (fx+ db j))) (d1 (f64-vec-ref heap (fx+ db (fx+ j 1))))
+               (d2 (f64-vec-ref heap (fx+ db (fx+ j 2)))) (d3 (f64-vec-ref heap (fx+ db (fx+ j 3)))))
+           (if (and (f64> d0 cut) (f64> d1 cut) (f64> d2 cut) (f64> d3 cut))
+             (leaf-scan-hits heap order lo db (fx+ j 4) mk cut)
+             (let* (((h0 !f64-vec) (try-candidate d0 cut order (fx+ lo j) k heap)) (nc (f64-vec-ref h0 0)))
+               (leaf-scan-hits h0 order lo db (fx+ j 1) mk nc)))))
+        ((fx>= j m) heap)
+        (t (let* ((d0 (f64-vec-ref heap (fx+ db j)))
+                  ((h0 !f64-vec) (try-candidate d0 cut order (fx+ lo j) k heap))
+                  (nc (f64-vec-ref h0 0)))
+             (leaf-scan-hits h0 order lo db (fx+ j 1) mk nc))))))
+
+  ;; Scans a local-SoA 8-D leaf [lo, hi) using two 8-wide ZMM passes (0..3, 4..7) + zero-spill cutoff scan.
+  (def- knn-bucket-soa-8 ((heap !f64-vec) (x f64-vec) (order i32-vec) (q f64-vec) (lo i64) (hi-k i64)) -> !f64-vec
+    (let* ((hi (fxand hi-k 16777215)) (k (fxshr hi-k 24)) (m (fx- hi lo))
+           (db (fxshl k 1)) (b0 (fxshl lo 3))
+           ((h1 !f64-vec) (leaf-dist03-off! heap x db b0 m 0
+                            (f64-vec-ref q 0) (f64-vec-ref q 1) (f64-vec-ref q 2) (f64-vec-ref q 3)))
+           ((h2 !f64-vec) (leaf-dist47-off! h1 x db (fx+ b0 (fxshl m 2)) m 0
+                            (f64-vec-ref q 4) (f64-vec-ref q 5) (f64-vec-ref q 6) (f64-vec-ref q 7)))
+           (cut (f64-vec-ref h2 0)))
+      (leaf-scan-hits h2 order lo db 0 (fxor (fxshl k 24) m) cut)))
+
+  ;; Adds one squared difference to the accumulator, with the original lane order intact.
+  (defmacro add-lane (x off q j sum)
+    `(let ((_delta (f64- (f64-vec-ref ,x (fx+ ,off ,j)) (f64-vec-ref ,q ,j))))
+       (f64+ ,sum (f64* _delta _delta))))
+
+  ;; Evaluates an 8-D internal median row inline with 4+2+2 early rejection.
+  (defmacro offer-8 (x off q order i k heap cut)
+    `(let* ((_s0 (add-lane ,x ,off ,q 0 0.0)) (_s1 (add-lane ,x ,off ,q 1 _s0))
+            (_s2 (add-lane ,x ,off ,q 2 _s1)) (_s3 (add-lane ,x ,off ,q 3 _s2)))
+       (if (f64> _s3 ,cut) ,heap
+         (let* ((_s4 (add-lane ,x ,off ,q 4 _s3)) (_s5 (add-lane ,x ,off ,q 5 _s4)))
+           (if (f64> _s5 ,cut) ,heap
+             (let* ((_s6 (add-lane ,x ,off ,q 6 _s5)) (_s7 (add-lane ,x ,off ,q 7 _s6)))
+               (try-candidate _s7 ,cut ,order ,i ,k ,heap)))))))
+
+  ;; Keeps packed candidate scans in original dimension order with early rejection (param 0 heap enables __pwf).
+  (def- offer ((heap !f64-vec) (x f64-vec) (off i64) (q f64-vec) (j i64) (dim i64) (sum f64)
+               (cutoff f64) (order i32-vec) (i i64) (k i64)) -> !f64-vec
+    (cond ((f64> sum cutoff) heap)
+      ((fx= j dim) (try-candidate sum cutoff order i k heap))
+      (t (let ((d (f64- (f64-vec-ref x (fx+ off j)) (f64-vec-ref q j))))
+           (offer heap x off q (fx+ j 1) dim (f64+ sum (f64* d d)) cutoff order i k)))))
+
+  ;; Branchless box-axis squared distance lowering directly to SSE2/NEON maxsd + mulsd + addsd.
+  (defmacro box-axis (v q off i sum)
+    `(let* ((_p (f64-vec-ref ,q ,i))
+            (_dl (f64- (f64-vec-ref ,v ,off) _p))
+            (_dh (f64- _p (f64-vec-ref ,v (fx+ ,off 1))))
+            (_m0 (if (f64> _dl _dh) _dl _dh))
+            (_d (if (f64> _m0 0.0) _m0 0.0)))
+       (f64+ ,sum (f64* _d _d))))
+
+  ;; Inline branchless 8-D bounding-box check with one midpoint exit and hoisted length guard.
+  (defmacro box-beats-8-inline (v q slot cut)
+    `(let ((_bo (fxshl ,slot 4)))
+       (if (fx> (fx+ _bo 16) (f64-vec-len ,v)) t
+         (let* ((_b0 (box-axis ,v ,q _bo 0 0.0)) (_b1 (box-axis ,v ,q (fx+ _bo 2) 1 _b0))
+                (_b2 (box-axis ,v ,q (fx+ _bo 4) 2 _b1)) (_b3 (box-axis ,v ,q (fx+ _bo 6) 3 _b2)))
+           (if (f64> _b3 ,cut) nil
+             (let* ((_b4 (box-axis ,v ,q (fx+ _bo 8) 4 _b3)) (_b5 (box-axis ,v ,q (fx+ _bo 10) 5 _b4))
+                    (_b6 (box-axis ,v ,q (fx+ _bo 12) 6 _b5)) (_b7 (box-axis ,v ,q (fx+ _bo 14) 7 _b6)))
+               (not (f64> _b7 ,cut))))))))
+
+  ;; Computes a tight componentwise lower bound with exact lane order for general dimensions.
+  (def- box-beats-gen? ((v f64-vec) (q f64-vec) (off i64) (i i64) (dim i64) (sum f64) (cutoff f64)) -> bool
+    (cond ((f64> sum cutoff) nil) ((fx= i dim) t)
+      (t (box-beats-gen? v q (fx+ off 2) (fx+ i 1) dim (box-axis v q off i sum) cutoff))))
+
+  ;; Scans packed rows without doing any tree work inside a bucket (param 0 heap enables __pwf).
+  (def- knn-bucket ((heap !f64-vec) (x f64-vec) (order i32-vec) (q f64-vec) (i i64) (hi i64)
+                    (dim i64) (k i64) (off i64)) -> !f64-vec
+    (if (fx= i hi) heap
+      (let ((cut (f64-vec-ref heap 0)))
+        (knn-bucket (offer heap x off q 0 dim 0.0 cut order i k)
+          x order q (fx+ i 1) hi dim k (fx+ off dim)))))
+
+  ;; Near-first 8-D traversal reading split thresholds from tail of `boxes` (sbase = 16*nslots):
+  ;; expands box-beats-8-inline once (halving code size) and skips `points` whenever plane > cut.
+  (def- knn-visit-8 ((heap !f64-vec) (tree KDTree) (q f64-vec) (p1 i64) (p2 i64) (sbase i64)) -> !f64-vec
+    (let* ((lo (fxshr p1 24))
+           (hi (fxand p1 16777215))
+           (slot (fxshr p2 24))
+           (axis (fxand (fxshr p2 21) 7))
+           (k (fxand p2 2097151))
+           (mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (rlo (fx+ mid 1))
+           (boxes (kdtree-boxes tree))
+           (gap (f64- (f64-vec-ref q axis) (f64-vec-ref boxes (fx+ sbase slot))))
+           (plane (f64* gap gap))
+           (go-l (f64< gap 0.0))
+           (left (fxshl slot 1))
+           (right (fx+ left 1))
+           (na-k (fxor (fxshl (fxand (fx+ axis 1) 7) 21) k))
+           (nlo (if go-l lo rlo))
+           (nhi (if go-l mid hi))
+           (nslot (if go-l left right))
+           (flo (if go-l rlo lo))
+           (fhi (if go-l hi mid))
+           (fslot (if go-l right left))
+           ((w !f64-vec)
+            (if (fx<= (fx- nhi nlo) 64)
+              (knn-bucket-soa-8 heap (kdtree-points tree) (kdtree-order tree) q nlo (fxor (fxshl k 24) nhi))
+              (knn-visit-8 heap tree q (fxor (fxshl nlo 24) nhi) (fxor (fxshl nslot 24) na-k) sbase)))
+           (cw (f64-vec-ref w 0)))
+      (if (f64> plane cw)
+        w
+        (let* ((pts (kdtree-points tree))
+               (ord (kdtree-order tree))
+               ((w1 !f64-vec) (offer-8 pts (fxshl mid 3) q ord mid k w cw)))
+          (cond
+            ((not (box-beats-8-inline boxes q fslot (f64-vec-ref w1 0))) w1)
+            ((fx<= (fx- fhi flo) 64)
+             (knn-bucket-soa-8 w1 pts ord q flo (fxor (fxshl k 24) fhi)))
+            (t
+             (knn-visit-8 w1 tree q (fxor (fxshl flo 24) fhi) (fxor (fxshl fslot 24) na-k) sbase)))))))
+
+  ;; General-dimension traversal with split-plane pruning and leaf-only box check (param 0 heap).
+  (def- knn-visit ((heap !f64-vec) (x f64-vec) (order i32-vec) (q f64-vec) (boxes f64-vec) (slot i64)
+                   (lo i64) (hi i64) (depth i64) (axis i64) (dim i64) (k i64) (bound f64)) -> !f64-vec
+    (let ((cut (f64-vec-ref heap 0)))
+      (cond ((f64> bound cut) heap)
+        ((fx<= (fx- hi lo) 12)
+         (if (or (fx= (f64-vec-len boxes) 0) (box-beats-gen? boxes q (fx* (fxshl dim 1) slot) 0 dim 0.0 cut))
+           (knn-bucket heap x order q lo hi dim k (fx* lo dim)) heap))
+        (t (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (off (fx* mid dim))
+                  (gap (f64- (f64-vec-ref q axis) (f64-vec-ref x (fx+ off axis))))
+                  (plane (f64* gap gap)) (go-l (f64< gap 0.0)) (left (fxshl slot 1)) (right (fx+ left 1))
+                  (d (fx+ depth 1)) (j (fx+ axis 1)) (next (if (fx= j dim) 0 j))
+                  ((h !f64-vec) (offer heap x off q 0 dim 0.0 cut order mid k))
+                  (nlo (if go-l lo (fx+ mid 1))) (nhi (if go-l mid hi)) (nslot (if go-l left right))
+                  (flo (if go-l (fx+ mid 1) lo)) (fhi (if go-l hi mid)) (fslot (if go-l right left))
+                  ((w !f64-vec) (knn-visit h x order q boxes nslot nlo nhi d next dim k bound)))
+             (if (f64> plane (f64-vec-ref w 0)) w
+               (knn-visit w x order q boxes fslot flo fhi d next dim k
+                 (if (fx<= d dim) (f64+ bound plane) bound))))))))
+
+  ;; @opt-hot Single-loop fused heap pop and sift writing ascending (id, dist) directly into ids[0..k) and ds[0..k).
+  (def- unpack ((heap !f64-vec) (ids !i32-vec) (ds !f64-vec) (i i64) (j i64) (dist f64) (id f64)) -> Neighbors
+    (cond
+      ((fx< i 0)
+       (let* ((d0 (f64-vec-ref heap 0)) (id0 (f64->int (f64-vec-ref heap 1)))
+              ((ids1 !i32-vec) (i32-vec-set ids j id0))
+              ((ds1 !f64-vec) (f64-vec-set ds j d0)))
+         (if (fx= j 0)
+           (make-neighbors ids1 ds1)
+           (let* ((off (fxshl j 1))
+                  (ld (f64-vec-ref heap off))
+                  (li (f64-vec-ref heap (fx+ off 1))))
+             (unpack heap ids1 ds1 0 j ld li)))))
+      (t
+       (let* ((a (fx+ (fxshl i 1) 1)) (b (fx+ a 1)) (p (fxshl i 1)))
+         (if (fx>= a j)
+           (unpack (f64-vec-set (f64-vec-set heap p dist) (fx+ p 1) id) ids ds -1 (fx- j 1) 0.0 0.0)
+           (let* ((ao (fxshl a 1)) (bo (fxshl b 1))
+                  (ad (f64-vec-ref heap ao)) (ai (f64-vec-ref heap (fx+ ao 1)))
+                  (bd (if (fx< b j) (f64-vec-ref heap bo) ad)) (bi (if (fx< b j) (f64-vec-ref heap (fx+ bo 1)) ai))
+                  (right (worse-pair bd bi ad ai)) (child (if right b a))
+                  (d (if right bd ad)) (ix (if right bi ai)))
+             (if (worse-pair d ix dist id)
+               (unpack (f64-vec-set (f64-vec-set heap p d) (fx+ p 1) ix) ids ds child j dist id)
+               (unpack (f64-vec-set (f64-vec-set heap p dist) (fx+ p 1) id) ids ds -1 (fx- j 1) 0.0 0.0))))))))
+
+  ;; Returns exactly k neighbors ordered by squared Euclidean distance, then original row ID.
+  (def kdtree-knn ((tree KDTree) (q f64-vec) (k i64)) -> (res/Result Neighbors str)
+    (let ((size (kdtree-rows tree)) (dim (kdtree-dimensions tree)))
+      (if (not (and (fx> k 0) (fx<= k size) (fx= (f64-vec-len q) dim) (tnum/valid-coordinates? q)))
+        (res/Err "kdtree-knn: invalid query shape, coordinates or k")
+        (let* ((pts (kdtree-points tree)) (ord (kdtree-order tree)) (boxes (kdtree-boxes tree))
+               (soa (kdtree-soa tree))
+               ((h0 !f64-vec) (f64-vec-make (if soa (fx+ (fxshl k 1) 64) (fxshl k 1)) (f64/ 1.0 0.0)))
+               ((heap !f64-vec)
+                (if soa
+                  (let ((sbase (fxshl (fx/ (f64-vec-len boxes) 17) 4)))
+                    (if (fx<= size 64)
+                      (knn-bucket-soa-8 h0 pts ord q 0 (fxor (fxshl k 24) size))
+                      (knn-visit-8 h0 tree q size (fxor (fxshl 1 24) k) sbase)))
+                  (knn-visit h0 pts ord q boxes 1 0 size 0 0 dim k 0.0)))
+               ((ids !i32-vec) (i32-vec-make k 0)) ((dist !f64-vec) (n/fresh-f64 k)))
+          (res/Ok (unpack heap ids dist -1 (fx- k 1) 0.0 0.0))))))
+
+  (type Hits (pair (list i64) (list f64)))
+
+  ;; Tests membership at tiny radii with dimension stride `dstep` (1 for row-major, m for local-SoA).
+  (def- within-tiny? ((x f64-vec) (off i64) (dstep i64) (q f64-vec) (r f64) (j i64) (dim i64) (sum f64)) -> bool
+    (if (fx= j dim) t
+      (let ((d (n/abs (f64- (f64-vec-ref x (fx+ off (fx* j dstep))) (f64-vec-ref q j)))))
+        (cond ((f64> d r) nil)
+          ((f64= r 0.0) (within-tiny? x off dstep q r (fx+ j 1) dim sum))
+          (t (let ((next (f64+ sum (n/square (f64/ d r)))))
+               (and (not (f64> next 1.0)) (within-tiny? x off dstep q r (fx+ j 1) dim next))))))))
+
+  ;; Computes exact squared Euclidean distance with dimension stride `dstep` (1 for row-major, m for local-SoA).
+  (def- dist2-strided ((x f64-vec) (off i64) (dstep i64) (q f64-vec) (j i64) (dim i64) (sum f64)) -> f64
+    (if (fx= j dim) sum
+      (let ((d (f64- (f64-vec-ref x (fx+ off (fx* j dstep))) (f64-vec-ref q j))))
+        (dist2-strided x off dstep q (fx+ j 1) dim (f64+ sum (f64* d d))))))
+
+  ;; Tests one candidate at `off` with dimension stride `dstep`, preserving normalized subnormal-radius handling.
+  (def- radius-add ((x f64-vec) (q f64-vec) (off i64) (dstep i64) (dim i64) (r f64) (r2 f64) (id i64) (acc Hits)) -> Hits
+    (let ((d (dist2-strided x off dstep q 0 dim 0.0)))
+      (if (if (f64< r 1e-150) (within-tiny? x off dstep q r 0 dim 0.0) (not (f64> d r2)))
+        (cons (cons id (car acc)) (cons d (cdr acc))) acc)))
+
+  ;; Walks a leaf in positional order (handles both row-major and local-SoA layouts via stride).
+  (def- radius-bucket ((x f64-vec) (order i32-vec) (q f64-vec) (dim i64) (lo i64) (i i64) (hi i64)
+                       (soa bool) (r f64) (r2 f64) (acc Hits)) -> Hits
+    (if (fx= i hi) acc
+      (let ((off (if soa (fx+ (fxshl lo 3) (fx- i lo)) (fx* i dim)))
+            (dstep (if soa (fx- hi lo) 1)))
+        (radius-bucket x order q dim lo (fx+ i 1) hi soa r r2
+          (radius-add x q off dstep dim r r2 (i32-vec-ref order i) acc)))))
+
+  ;; Collects every point in a closed radius, pruning only a provably disjoint far half.
+  (def- radius-visit ((tree KDTree) (q f64-vec) (lo i64) (hi i64) (axis i64) (r f64) (r2 f64) (acc Hits)) -> Hits
+    (let ((soa (kdtree-soa tree)))
+      (if (fx<= (fx- hi lo) (if soa 64 12))
+        (radius-bucket (kdtree-points tree) (kdtree-order tree) q (kdtree-dimensions tree) lo lo hi soa r r2 acc)
+        (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (x (kdtree-points tree)) (dim (kdtree-dimensions tree))
+               (off (fx* mid dim)) (gap (f64- (f64-vec-ref q axis) (f64-vec-ref x (fx+ off axis))))
+               (right (not (f64< gap 0.0))) (j (fx+ axis 1)) (next (if (fx= j dim) 0 j))
+               (a (radius-add x q off 1 dim r r2 (i32-vec-ref (kdtree-order tree) mid) acc))
+               (near (if right (radius-visit tree q (fx+ mid 1) hi next r r2 a) (radius-visit tree q lo mid next r r2 a))))
+          (cond ((f64> (n/abs gap) r) near)
+            (right (radius-visit tree q lo mid next r r2 near))
+            (t (radius-visit tree q (fx+ mid 1) hi next r r2 near)))))))
+
+  ;; Returns neighbors in deterministic bucket traversal order, including points on the radius.
+  (def kdtree-radius ((tree KDTree) (q f64-vec) (radius f64)) -> (res/Result Neighbors str)
+    (if (not (and (n/finite? radius) (not (f64< radius 0.0)) (fx= (f64-vec-len q) (kdtree-dimensions tree))
+                  (tnum/valid-coordinates? q)))
+      (res/Err "kdtree-radius: invalid query shape, coordinates or radius")
+      (let ((hits (radius-visit tree q 0 (kdtree-rows tree) 0 radius (n/square radius) (cons nil nil))))
+        (res/Ok (make-neighbors (i32-vec-from-list (car hits)) (f64-vec-from-list (cdr hits))))))))

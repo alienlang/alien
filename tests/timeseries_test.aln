@@ -4,7 +4,7 @@
 (import series.kalman :as k)
 (import series.kalman_num :as kn)
 (import linalg :as la)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.math_pure :as math)
 (import ml.num :as ieee)
 

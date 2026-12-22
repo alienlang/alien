@@ -4,7 +4,7 @@
 (import echem_eis :as e)
 (import echem_spm :as b)
 (import series.quant_math :as m)
-(import stats_num :as num)
+(import stats.num :as num)
 
 ;; Fixture failures must not be counted as rejections of the actual witness.
 (def- (ok a) ((x (r/Result a str))) -> a

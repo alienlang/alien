@@ -8,7 +8,7 @@
 (import series.timeseries_core :as tc)
 (import audio_pcm :as pcm)
 (import audio :as au)
-(import stats_sample :as st)
+(import stats.sample :as st)
 (import robo_spatial :as rs)
 
 ;; Raises with the failing check name so a broken port names itself.

@@ -3,7 +3,7 @@
 (import optics_ray :as o)
 (import optics_gauss :as g)
 (import optics_zernike :as z)
-(import stats_num :as num)
+(import stats.num :as num)
 
 ;; A raw foreign struct must not be mistaken for a similarly sized optical record.
 (struct Foreign (x f64) (y f64) (z f64))

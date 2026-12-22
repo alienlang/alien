@@ -6,7 +6,7 @@
 (import specfn_bessel :as b)
 (import specfn_elliptic :as e)
 (import specfn_other :as o)
-(import stats_num :as n)
+(import stats.num :as n)
 (import ml.math_pure :as m)
 (import crypto :as hash)
 

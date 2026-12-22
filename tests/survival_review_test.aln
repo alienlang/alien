@@ -1,11 +1,11 @@
 ;;; Regression oracles for false MLE convergence, scale-aware MLE stopping, and dropped rare log-rank contrasts.
 (import result :as r)
 (import macros)
-(import survival_core :as c)
-(import survival_cox :as cx)
-(import survival_aft :as a)
-(import survival_km :as km)
-(import stats_num :as n)
+(import stats.survival_core :as c)
+(import stats.survival_cox :as cx)
+(import stats.survival_aft :as a)
+(import stats.survival_km :as km)
+(import stats.num :as n)
 (import ml.math_pure :as m)
 
 ;; Designs separated between levels, partially separated with a nuisance slope, and censored.

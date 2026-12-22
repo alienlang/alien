@@ -1,6 +1,6 @@
 ;;; Bounded deterministic malformed, wide, nonfinite and valid input trials for the grid package.
 (import result :as r)
-(import stats_num :as num)
+(import stats.num :as num)
 (import power_core :as c)
 (import power_flow :as ac)
 (import power_opf :as dc)

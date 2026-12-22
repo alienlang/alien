@@ -2,7 +2,7 @@
 (import delaunay_pred :as p)
 (import delaunay_tri :as d)
 (import delaunay_voronoi :as v)
-(import stats_num :as n)
+(import stats.num :as n)
 (import result :as r)
 
 ;; Deterministic test generator, shared with the Python Fraction fixture generator.
