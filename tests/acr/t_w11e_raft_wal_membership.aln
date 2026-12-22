@@ -772,7 +772,7 @@
          (e1 (rs/make-walentry 1 (fx+ base 1) 'put "k1" "v1" ""))
          (e2 (rs/make-walentry 1 (fx+ base 2) 'put "k2" "v2" "")))
     (seed-high-idx-node st vs base 0 (list e1 e2))
-    (seed-high-idx-node st vs base 1 nil)
+    (seed-high-idx-node st vs base 1 (list e1 e2))
     (seed-high-idx-node st vs base 2 nil)
     (send st (rs/StoreShutdown me))
     (recv-match ((rs/StoreAck _ _) t) ((:after 2000) nil))
