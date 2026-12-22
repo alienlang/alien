@@ -1,0 +1,166 @@
+;;; ext/ml/serve/as_fsm_json.aln -- Pure-Alien strict RFC 8259 JSON decoder for AlienFSM schemas that preserves the EXACT
+;;; lexeme of every number. The generic decoder (sjson) rounds numbers through IEEE-754 binary64
+;;; (9007199254740993.0 -> 9007199254740992, 0.100000000000000000001 -> 0.1), which would silently change the value a
+;;; const / enum compiles to. Here strings and number lexemes are scanned by the freestanding Typed Alien-S leaves
+;;; (as_fsm_parse_str, as_fsm_scan_num, as_fsm_exact_int, as_fsm_valid_utf8 in as_fsm_leaves.o), matching the legacy
+;;; JParser of as_fsm.h: strict mode, duplicate object keys rejected, nesting depth <= 64, non-finite numbers rejected.
+;;;
+;;; Decoded representation (same as sjson except numbers): object -> map, array -> vec, string -> str,
+;;; true/false/null -> the sjson reserved atoms, number -> the pair (raw-lexeme . exact-integer?). The raw lexeme is the
+;;; verbatim source text; exact-integer? mirrors as_fsm.h is_exact_int (an int64 integer literal, or a lexeme that
+;;; as_fsm_exact_int proves integral such as 3.0 or 1e2). No other decoded node is a pair.
+;;;
+;;; Every member loop is tail-recursive; only value nesting recurses (depth <= 64).
+
+(module as_fsm_json
+  (import as_cuda_ffi :as cu)
+  (import sjson :as sj)
+  (export fsm-json-decode fsm-num-p fsm-num-raw fsm-num-int?)
+
+  ;; Maximum value nesting depth (the top-level value is depth 1), matching the legacy JParser limit.
+  (def- MAX_JSON_DEPTH () -> i64 64)
+
+  ;; True iff v is a decoded number node (raw-lexeme . exact-integer?).
+  (def fsm-num-p ((v any)) -> bool (pairp v))
+
+  ;; The verbatim source lexeme of a decoded number node.
+  (def fsm-num-raw ((v any)) -> str (car v))
+
+  ;; True iff the decoded number node is an exact integer (never decided through binary64).
+  (def fsm-num-int? ((v any)) -> bool (cdr v))
+
+  ;; Parse failure sentinel: next index -1.
+  (def- bad () -> any (cons -1 nil))
+
+  ;; Index of the first non-whitespace byte at or after i (RFC 8259 whitespace: space, tab, LF, CR).
+  (def- skip-ws ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) i
+      (let ((b (ffi-read-u8 p i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws p (fx+ i 1) n) i))))
+
+  ;; True iff the bytes p[i..) start with the keyword w (k = bytes already matched).
+  (def- match-lit ((p int) (i i64) (n i64) (w str) (k i64)) -> bool !ffi
+    (cond
+      ((fx>= k (len w)) t)
+      ((or (fx>= (fx+ i k) n) (not (fx= (ffi-read-u8 p (fx+ i k)) (byte w k)))) nil)
+      (t (match-lit p i n w (fx+ k 1)))))
+
+  ;; Parses the string starting at p[i] into scratch buf (capacity >= n) with the strict leaf; returns (next . str) or
+  ;; the failure sentinel on a syntax / escape / surrogate / UTF-8 error.
+  (def- parse-string ((p int) (i i64) (n i64) (buf int)) -> any !ffi
+    (let ((r (cu/leaf-fsm-parse-str (+ p i) (fx- n i) buf n)))
+      (if (fx< r 0) (bad)
+        (let ((olen (fxand r 4294967295)))
+          (if (fx= (cu/leaf-fsm-valid-utf8 buf olen) 0) (bad)
+            (cons (fx+ i (fxshr r 32)) (ffi-read-str buf olen)))))))
+
+  ;; Decimal value of the digit run s[i..j) (callers bound the run to 18 digits so it fits a fixnum).
+  (def- dig-val ((s str) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx>= i j) acc (dig-val s (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; True iff the pure-integer lexeme raw (-?digits, no fraction / exponent) fits a signed int64 (legacy strtoll without
+  ;; ERANGE): up to 18 digits always, 19 digits compared against 9223372036854775807 / ...808 exactly.
+  (def- int64-lit? ((raw str)) -> bool
+    (let* ((neg (fx= (byte raw 0) 45))
+           (b (if neg 1 0))
+           (nd (fx- (len raw) b)))
+      (cond
+        ((fx< nd 19) t)
+        ((fx> nd 19) nil)
+        (t (let ((hi (dig-val raw b (fx+ b 18) 0))
+                 (lo (fx- (byte raw (fx+ b 18)) 48)))
+             (or (fx< hi 922337203685477580)
+                 (and (fx= hi 922337203685477580) (fx<= lo (if neg 8 7)))))))))
+
+  ;; True iff the lexeme raw converts to a finite binary64 (legacy strict mode rejects inf / NaN lexemes such as 1e999).
+  (def- finite-lexeme? ((raw str)) -> bool
+    (let* ((x (f64 raw)) (d (f64- x x))) (f64= d d)))
+
+  ;; Exact-integer flag of the number lexeme p[i..i+len): an int64 integer literal, else as_fsm_exact_int (writes the
+  ;; 8-byte value into scratch buf). fe != 0 marks a fraction / exponent form.
+  (def- exact-int? ((p int) (i i64) (len i64) (fe i64) (raw str) (buf int)) -> bool !ffi
+    (or (and (fx= fe 0) (int64-lit? raw))
+        (fx= (cu/leaf-fsm-exact-int (+ p i) len buf) 1)))
+
+  ;; Scans one number lexeme at p[i..n); returns (next . (raw . exact-integer?)) or the failure sentinel.
+  (def- parse-number ((p int) (i i64) (n i64) (buf int)) -> any !ffi
+    (let ((r (cu/leaf-fsm-scan-num (+ p i) (fx- n i) 1)))
+      (if (fx<= r 0) (bad)
+        (let* ((len (fxand r 4294967295))
+               (raw (ffi-read-str (+ p i) len)))
+          (if (not (finite-lexeme? raw)) (bad)
+            (cons (fx+ i len) (cons raw (exact-int? p i len (fxshr r 32) raw buf))))))))
+
+  ;; Fills the fresh unique vec dst[0..idx] backwards from the REVERSED element list acc in one in-place O(n) pass
+  ;; (the unique `(!vec any)` type makes each put in place; through plain `any` every put would copy the vec: O(n^2)).
+  (def- fill-rev ((acc (list any)) (dst (!vec any)) (idx i64)) -> (vec any)
+    (if (fx< idx 0)
+      (let ((done dst)) done)
+      (fill-rev (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Parses array items starting at p[i0..) (just before an element); acc holds the reversed elements, cnt their count.
+  (def- array-items ((p int) (i0 i64) (n i64) (buf int) (depth i64) (acc (list any)) (cnt i64)) -> any !ffi
+    (let ((vr (parse-value p i0 n buf (fx+ depth 1))))
+      (if (fx< (car vr) 0) (bad)
+        (let* ((acc2 (cons (cdr vr) acc))
+               (k (skip-ws p (car vr) n)))
+          (cond
+            ((fx>= k n) (bad))
+            ((fx= (ffi-read-u8 p k) 44) (array-items p (fx+ k 1) n buf depth acc2 (fx+ cnt 1)))
+            ((fx= (ffi-read-u8 p k) 93) (cons (fx+ k 1) (fill-rev acc2 (vec-make (fx+ cnt 1) nil) cnt)))
+            (t (bad)))))))
+
+  ;; Parses an array after '[': the empty array or one-or-more comma separated values.
+  (def- parse-array ((p int) (i0 i64) (n i64) (buf int) (depth i64)) -> any !ffi
+    (let ((i (skip-ws p i0 n)))
+      (if (and (fx< i n) (fx= (ffi-read-u8 p i) 93)) (cons (fx+ i 1) (vec-make 0 nil))
+        (array-items p i n buf depth nil 0))))
+
+  ;; Parses object members starting at p[i0..) (just before a key); acc is the map built so far. A duplicate key, a
+  ;; missing colon, or a trailing comma is rejected.
+  (def- object-members ((p int) (i0 i64) (n i64) (buf int) (depth i64) (acc any)) -> any !ffi
+    (let ((i (skip-ws p i0 n)))
+      (if (or (fx>= i n) (not (fx= (ffi-read-u8 p i) 34))) (bad)
+        (let* ((kr (parse-string p i n buf))
+               (j (if (fx< (car kr) 0) n (skip-ws p (car kr) n))))
+          (if (or (fx< (car kr) 0) (fx>= j n) (not (fx= (ffi-read-u8 p j) 58)) (has acc (cdr kr))) (bad)
+            (let ((vr (parse-value p (fx+ j 1) n buf (fx+ depth 1))))
+              (if (fx< (car vr) 0) (bad)
+                (let ((acc2 (put acc (cdr kr) (cdr vr)))
+                      (k (skip-ws p (car vr) n)))
+                  (cond
+                    ((fx>= k n) (bad))
+                    ((fx= (ffi-read-u8 p k) 44) (object-members p (fx+ k 1) n buf depth acc2))
+                    ((fx= (ffi-read-u8 p k) 125) (cons (fx+ k 1) acc2))
+                    (t (bad)))))))))))
+
+  ;; Parses an object after '{': the empty object or one-or-more comma separated members.
+  (def- parse-object ((p int) (i0 i64) (n i64) (buf int) (depth i64)) -> any !ffi
+    (let ((i (skip-ws p i0 n)))
+      (if (and (fx< i n) (fx= (ffi-read-u8 p i) 125)) (cons (fx+ i 1) (map))
+        (object-members p i n buf depth (map)))))
+
+  ;; Parses one JSON value at p[i0..n) at nesting depth (top level = 1); returns (next . value) or the failure sentinel.
+  (def- parse-value ((p int) (i0 i64) (n i64) (buf int) (depth i64)) -> any !ffi
+    (let ((i (skip-ws p i0 n)))
+      (if (or (fx>= i n) (fx> depth (MAX_JSON_DEPTH))) (bad)
+        (let ((c (ffi-read-u8 p i)))
+          (cond
+            ((fx= c 34) (parse-string p i n buf))
+            ((fx= c 123) (parse-object p (fx+ i 1) n buf depth))
+            ((fx= c 91) (parse-array p (fx+ i 1) n buf depth))
+            ((and (fx= c 116) (match-lit p i n "true" 0)) (cons (fx+ i 4) (sj/json-true)))
+            ((and (fx= c 102) (match-lit p i n "false" 0)) (cons (fx+ i 5) (sj/json-false)))
+            ((and (fx= c 110) (match-lit p i n "null" 0)) (cons (fx+ i 4) (sj/json-null)))
+            ((or (fx= c 45) (and (fx>= c 48) (fx<= c 57))) (parse-number p i n buf))
+            (t (bad)))))))
+
+  ;; Decodes the NUL-terminated UTF-8 JSON document p[0..n) with exact number lexemes; returns the root value, or the
+  ;; symbol 'bad on any syntax error, duplicate key, over-deep nesting, non-finite number, trailing content, or OOM.
+  (def fsm-json-decode ((p int) (n i64)) -> any !ffi
+    (let ((buf (cu/c-calloc 1 (fx+ n 16))))
+      (if (= buf 0) 'bad
+        (let* ((r (parse-value p 0 n buf 1))
+               (e (if (fx< (car r) 0) -1 (skip-ws p (car r) n))))
+          (cu/c-free buf)
+          (if (fx= e n) (cdr r) 'bad))))))

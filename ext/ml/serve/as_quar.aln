@@ -1,0 +1,458 @@
+;;; ext/ml/serve/as_quar.aln -- Process-level quarantine of device allocations, pinned host buffers, streams and events
+;;; whose release (cuMemFree / cuMemFreeHost / cuStreamDestroy / cuEventDestroy) FAILED.
+;;;
+;;; Kind-tagged entries. Each 32 B record carries its kind at +24: 0 = device memory (cuMemFree, stale check through
+;;; cuMemGetAddressRange_v2), 1 = pinned host memory (cuMemFreeHost: CUDA_SUCCESS or INVALID_VALUE ends it), 2 = stream
+;;; (cuStreamDestroy) and 3 = event (cuEventDestroy): CUDA_SUCCESS, INVALID_VALUE or INVALID_HANDLE ends them. Every handle
+;;; reserves its record BEFORE it is created (alloc!, host-alloc!, stream-new!, event-new!) and the checked release
+;;; (free-q!, free-host!, stream-del!, event-del!) either gives the record back or moves the handle into it. Only kind 0 adds
+;;; to the device-byte accounting (retained-bytes, as_engine_gpu_mem_used(NULL)); a pinned host entry keeps its size in its
+;;; record and, like every entry, holds the device's primary-context reference until it is released.
+;;;
+;;; An engine (or diagnostic session) that cannot release a device allocation never drops its ownership record: the
+;;; allocation (dptr, exact bytes, device) moves into this process-wide quarantine, its bytes stay accounted, and one
+;;; primary-context reference per device is held for as long as any entry of that device remains (so the allocation is
+;;; never orphaned or invalidated, even after every engine is gone). Every later engine create and destroy on the same
+;;; device retries that device's entries with its primary context current; a confirmed cuMemFree pops the entry.
+;;;
+;;; Zero allocation in teardown (pre-reserved ownership). Everything a failed free needs is reserved BEFORE it can fail, at a
+;;; point where an out-of-memory failure still fails the create / load / verify cleanly:
+;;;   - reserve-dev! (engine create / diagnostic begin, before any GPU allocation) allocates the device's 64 B header and
+;;;     counts one owner reservation on it; release-dev! drops it when the owner is gone;
+;;;   - alloc! (EVERY device allocation) reserves one 32 B quarantine record on the device's header (its spare list), THEN calls
+;;;     cuMemAlloc; an out-of-memory failure of either returns an error and leaves nothing behind.
+;;; free-q! therefore never allocates: a confirmed cuMemFree (or a pointer the driver no longer knows) frees the allocation's
+;;; spare record, a FAILED one moves that same record into the device header's entry list. A teardown that fails EVERY
+;;; cuMemFree AND every calloc still recovers every pointer, its exact size and its context reference. A caller that did not
+;;; reserve (standalone use) falls back to a heap calloc, then to a small static emergency pool inside the registry buffer
+;;; (8 headers + 110 entries); only when ALL of them are exhausted is an entry counted without a node (its bytes stay
+;;; accounted, its device stays pinned, never silently dropped): no engine or diagnostic path can reach that state.
+;;;
+;;; Per-device buckets. The registry keeps ONE header per device ordinal that currently has entries, owner reservations or a
+;;; pending context-reference transition (any ordinal >= 0, no fixed device table). Headers are indexed by a 512-bucket
+;;; table inside the registry buffer (bucket = ordinal & 511, so every ordinal below 512 owns its bucket and a lookup is
+;;; O(1); ordinals that collide chain through the header's next link). A drain, a release or a reservation therefore touches
+;;; ONLY its own device's header: a device with nothing retained costs O(1) however many other devices are active, and a
+;;; drain walks only that device's entries, never another device's backlog, under the registry mutex.
+;;;
+;;; Exact size. Every call site passes the byte size it allocated (known), so a transient cuMemGetAddressRange_v2 error
+;;; never hides live device bytes from as_engine_gpu_mem_used(NULL): the retained size is max(known, driver size).
+;;;
+;;; Exact stale-entry semantics (cuda.h: INVALID_VALUE = 1, NOT_FOUND = 500). cuMemFree is issued for an entry ONLY when
+;;; cuMemGetAddressRange_v2 returns 0 AND the range base is the entry's pointer. 1, 500 (or a base that is not the pointer)
+;;; mean the driver no longer knows the allocation (released with its context): the entry is dropped without a free, and a
+;;; failed cuMemFree of such a pointer counts as released. Any other error (201, 4, 700, ...) leaves the entry queued and
+;;; calls no cuMemFree.
+;;;
+;;; Context-reference state machine. `held` is the number of primary-context references the QUARANTINE owns for the
+;;; device; the target is 1 while count > 0, else 0. Every push and every drain reconciles it: a failed retain leaves
+;;; held < target (retried), a failed release leaves held > target (retried even when count == 0), and neither is ever
+;;; forgotten. An owner (engine / diagnostic session) releases ITS reference through release-ref!: when the quarantine
+;;; holds entries but could not retain its own reference, the owner's reference is TRANSFERRED to it (adopted, not
+;;; released); an owner release that fails is recorded as a pending release. A header is dropped (with its spare records)
+;;; when count == 0, held == 0 and no owner reservation remains.
+;;;
+;;; The only process-level mutable state is the zeroed per-DSO registry buffer of the shared shim (h100_cu_reg_buf, 8 KiB,
+;;; guarded by h100_cu_reg_mu with pthread cancellation masked around every critical section): +0 the 512 device buckets
+;;; (8 B chain heads), +4096 total retained bytes, +4104 / +4112 free lists of the emergency header / entry pools, +4120
+;;; pool-initialised flag, +4160 header pool (8 x 64 B), +4672 entry pool (110 x 32 B, ends at 8192). Header: +0 next in
+;;; bucket, +8 dev, +16 entry list, +24 count, +32 bytes, +40 held, +48 owner reservations, +56 spare record list.
+;;; Entry / spare record: +0 next, +8 handle, +16 bytes, +24 kind. A reserved record is allocated as calloc(4, 8) (four
+;;; 8-byte words), a shape no other allocation of the library uses (the M40 mock tells reservations apart by it).
+
+(module as_quar
+  (import as_cuda_ffi :as cu)
+  (export alloc! host-alloc! stream-new! event-new! unreserve! free-q! free-host! stream-del! event-del!
+          drain! release-ref! reserve-dev! release-dev! retained-bytes)
+
+  ;; Registry offset of the 512 device buckets (8 B chain heads each) and the bucket mask (ordinal & 511).
+  (def- R_BUCKETS () -> i64 0)
+  (def- BUCKET_MASK () -> i64 511)
+  ;; Registry offset of the total retained bytes.
+  (def- R_BYTES () -> i64 4096)
+  ;; Registry offsets of the free lists of the emergency header / entry pools.
+  (def- R_FREE_HDR () -> i64 4104)
+  (def- R_FREE_NODE () -> i64 4112)
+  ;; Registry offset of the pool-initialised flag.
+  (def- R_INIT () -> i64 4120)
+  ;; Emergency pools: 8 x 64 B headers at +4160, 110 x 32 B entries at +4672 (the entry pool ends at the 8192 B buffer end).
+  (def- R_HDR_POOL () -> i64 4160)
+  (def- R_NODE_POOL () -> i64 4672)
+  (def- HDR_BYTES () -> i64 64)
+  (def- NODE_BYTES () -> i64 32)
+  (def- HDR_SLOTS () -> i64 8)
+  (def- NODE_SLOTS () -> i64 110)
+  (def- REG_BYTES () -> i64 8192)
+  ;; cuda.h error codes meaning "not (or no longer) an allocation", and the CUDA_ERROR_OUT_OF_MEMORY alloc! reports.
+  (def- CU_INVALID_VALUE () -> i64 1)
+  (def- CU_INVALID_HANDLE () -> i64 400)
+  (def- CU_NOT_FOUND () -> i64 500)
+  ;; Entry kinds: device memory, pinned host memory, stream, event.
+  (def- K_DEV () -> i64 0)
+  (def- K_HOST () -> i64 1)
+  (def- K_STREAM () -> i64 2)
+  (def- K_EVENT () -> i64 3)
+  (def- CU_OOM () -> i64 2)
+
+  ;; Takes the registry mutex with cancellation masked first; returns the old cancel state for unlock!.
+  (def- lock! () -> i64 !ffi
+    (let ((old (cu/c-cancel-off)))
+      (cu/c-mu-lock (cu/reg-mu))
+      old))
+
+  ;; Releases the registry mutex, THEN restores the cancel state saved by lock!.
+  (def- unlock! ((old i64)) -> i64 !ffi
+    (cu/c-mu-unlock (cu/reg-mu))
+    (cu/c-cancel-on old)
+    0)
+
+  ;; Returns max of two fixnums.
+  (def- fxmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Registry offset of the bucket of device dev.
+  (def- bucket-off ((dev i64)) -> i64 (fx+ (R_BUCKETS) (fx* (fxand dev (BUCKET_MASK)) 8)))
+
+  ;; Pushes the n slots of the given stride starting at buf + base onto the inline free list rooted at registry offset head.
+  (def- link-slots! ((buf int) (head i64) (base i64) (stride i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((slot (+ buf (fx+ base (fx* i stride)))))
+        (ffi-write-u64 slot 0 (ffi-read-u64 buf head))
+        (ffi-write-u64 buf head slot)
+        (link-slots! buf head base stride (fx+ i 1) n))))
+
+  ;; Builds both emergency free lists once (the registry buffer starts zeroed). Called under the lock.
+  (def- init! ((buf int)) -> i64 !ffi
+    (if (not (fx= (ffi-read-i64-fx buf (R_INIT)) 0)) 0
+      (progn
+        (link-slots! buf (R_FREE_HDR) (R_HDR_POOL) (HDR_BYTES) 0 (HDR_SLOTS))
+        (link-slots! buf (R_FREE_NODE) (R_NODE_POOL) (NODE_BYTES) 0 (NODE_SLOTS))
+        (ffi-write-i64 buf (R_INIT) 1)
+        0)))
+
+  ;; Pops a slot of the emergency pool rooted at registry offset head (0 when exhausted).
+  (def- pool-take! ((buf int) (head i64)) -> int !ffi
+    (let ((slot (ffi-read-u64 buf head)))
+      (if (= slot 0) 0
+        (progn (ffi-write-u64 buf head (ffi-read-u64 slot 0)) slot))))
+
+  ;; True iff p is a slot of the emergency pools (inside the registry buffer).
+  (def- inline? ((buf int) (p int)) -> bool (and (>= p buf) (< p (+ buf (REG_BYTES)))))
+
+  ;; Returns a record to its owner: the emergency pool for a registry slot, else the heap.
+  (def- give! ((buf int) (head i64) (p int)) -> i64 !ffi
+    (if (inline? buf p)
+      (progn (ffi-write-u64 p 0 (ffi-read-u64 buf head)) (ffi-write-u64 buf head p) 0)
+      (cu/c-free p)))
+
+  ;; A zeroed sz-byte record for a caller that did not reserve: a heap calloc, or the emergency pool when the heap is
+  ;; exhausted (0 when both are).
+  (def- rec-alloc! ((buf int) (sz i64) (head i64)) -> int !ffi
+    (let ((m (cu/c-calloc 1 sz)))
+      (if (= m 0) (pool-take! buf head) m)))
+
+  ;; The header of device dev in the bucket chain starting at h (0 when none).
+  (def- find-in ((h int) (dev i64)) -> int !ffi
+    (cond ((= h 0) 0)
+          ((fx= (ffi-read-i64-fx h 8) dev) h)
+          (t (find-in (ffi-read-u64 h 0) dev))))
+
+  ;; The header of device dev (0 when none): ONE bucket read, then the (normally empty) chain of colliding ordinals.
+  (def- find-hdr ((buf int) (dev i64)) -> int !ffi
+    (find-in (ffi-read-u64 buf (bucket-off dev)) dev))
+
+  ;; The header of device dev, created when absent: a heap calloc, or (pool = t) the emergency pool when the heap is
+  ;; exhausted; 0 when no record could be allocated. A new header is linked at the head of its bucket.
+  (def- hdr-get! ((buf int) (dev i64) (pool bool)) -> int !ffi
+    (let ((h (find-hdr buf dev)))
+      (if (not (= h 0)) h
+        (let ((n (if pool (rec-alloc! buf (HDR_BYTES) (R_FREE_HDR)) (cu/c-calloc 1 (HDR_BYTES))))
+              (b (bucket-off dev)))
+          (if (= n 0) 0
+            (progn
+              (ffi-write-u64 n 0 (ffi-read-u64 buf b))
+              (ffi-write-i64 n 8 dev)
+              (ffi-write-u64 n 16 0) (ffi-write-i64 n 24 0) (ffi-write-i64 n 32 0)
+              (ffi-write-i64 n 40 0) (ffi-write-i64 n 48 0) (ffi-write-u64 n 56 0)
+              (ffi-write-u64 buf b n)
+              n))))))
+
+  ;; Unlinks header h from its bucket chain (prev = predecessor of cur, 0 at the bucket head b) and recycles it.
+  (def- unlink-hdr! ((buf int) (b i64) (prev int) (cur int) (h int)) -> i64 !ffi
+    (cond
+      ((= cur 0) 0)
+      ((= cur h)
+       (progn
+         (if (= prev 0) (ffi-write-u64 buf b (ffi-read-u64 cur 0)) (ffi-write-u64 prev 0 (ffi-read-u64 cur 0)))
+         (give! buf (R_FREE_HDR) cur)))
+      (t (unlink-hdr! buf b cur (ffi-read-u64 cur 0) h))))
+
+  ;; Returns the whole spare-record chain starting at n to its owners.
+  (def- spare-free! ((buf int) (n int)) -> i64 !ffi
+    (if (= n 0) 0
+      (let ((nx (ffi-read-u64 n 0)))
+        (give! buf (R_FREE_NODE) n)
+        (spare-free! buf nx))))
+
+  ;; Pops one reserved record off header h's spare list (0 when none).
+  (def- spare-take! ((h int)) -> int !ffi
+    (let ((n (ffi-read-u64 h 56)))
+      (if (= n 0) 0
+        (progn (ffi-write-u64 h 56 (ffi-read-u64 n 0)) n))))
+
+  ;; Drops header h (and its spare records) once it holds no entry, no context reference and no owner reservation.
+  (def- reap! ((buf int) (h int)) -> i64 !ffi
+    (if (and (fx= (ffi-read-i64-fx h 24) 0) (fx= (ffi-read-i64-fx h 40) 0) (fx= (ffi-read-i64-fx h 48) 0))
+      (let ((b (bucket-off (ffi-read-i64-fx h 8))))
+        (spare-free! buf (ffi-read-u64 h 56))
+        (unlink-hdr! buf b 0 (ffi-read-u64 buf b) h))
+      0))
+
+  ;; Reconciles the primary-context references the quarantine owns for header h's device with its entries: one while count
+  ;; > 0, none otherwise. One missing reference is retained, surplus references (a transferred or failed owner release,
+  ;; or a drained queue) are released one by one. A retain / release that FAILS leaves `held` unchanged, so the
+  ;; transition is retried by the next push / drain and is never forgotten.
+  (def- settle! ((scr int) (h int)) -> i64 !ffi
+    (let ((dev (ffi-read-i64-fx h 8))
+          (want (if (fx> (ffi-read-i64-fx h 24) 0) 1 0))
+          (held (ffi-read-i64-fx h 40)))
+      (cond
+        ((fx< held want)
+         (progn
+           (if (fx= (car (cu/cu-prim-retain scr dev)) 0) (ffi-write-i64 h 40 (fx+ held 1)) nil)
+           0))
+        ((fx> held want)
+         (if (fx= (cu/cu-prim-release dev) 0)
+           (progn (ffi-write-i64 h 40 (fx- held 1)) (settle! scr h))
+           0))
+        (t 0))))
+
+  ;; Records one failed release of the kind-tagged handle (p, bytes) of device dev under the registry lock: header + entry
+  ;; + accounted device bytes (kind 0 only) + the device's context reference. The header and the entry record were RESERVED
+  ;; at allocation time (spare list), so a reserved caller allocates nothing here. An unreserved caller falls back to the
+  ;; heap, then the emergency pool; with no header record at all the device is pinned for good instead, with a header but
+  ;; no entry record the entry is counted without a node (its bytes stay accounted, the device stays pinned).
+  (def- push! ((scr int) (dev i64) (p int) (bytes i64) (kind i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf))
+           (db (if (fx= kind (K_DEV)) bytes 0)))
+      (init! buf)
+      (let ((h (hdr-get! buf dev t)))
+        (ffi-write-i64 buf (R_BYTES) (fx+ (ffi-read-i64-fx buf (R_BYTES)) db))
+        (if (= h 0)
+          (progn (cu/cu-prim-retain scr dev) 0)
+          (let* ((s (spare-take! h))
+                 (n (if (= s 0) (rec-alloc! buf (NODE_BYTES) (R_FREE_NODE)) s)))
+            (ffi-write-i64 h 24 (fx+ (ffi-read-i64-fx h 24) 1))
+            (ffi-write-i64 h 32 (fx+ (ffi-read-i64-fx h 32) db))
+            (if (= n 0) nil
+              (progn
+                (ffi-write-u64 n 0 (ffi-read-u64 h 16)) (ffi-write-u64 n 8 p) (ffi-write-i64 n 16 bytes)
+                (ffi-write-i64 n 24 kind) (ffi-write-u64 h 16 n)))
+            (settle! scr h))))
+      (unlock! old)))
+
+  ;; Classifies the answer r = (rc . (base . size)) of cuMemGetAddressRange_v2 for the allocation p: 0 = a live allocation
+  ;; based at p; 1 = the driver no longer knows p as an allocation (INVALID_VALUE, NOT_FOUND, or p lies inside another
+  ;; allocation); 2 = unknown (any other error: nothing may be assumed).
+  (def- classify ((r (pair i64 (pair int i64))) (p int)) -> i64 !ffi
+    (let ((rc (car r)))
+      (cond
+        ((fx= rc 0) (if (= (car (cdr r)) p) 0 1))
+        ((or (fx= rc (CU_INVALID_VALUE)) (fx= rc (CU_NOT_FOUND))) 1)
+        (t 2))))
+
+  ;; Reserves ownership for the device allocations of an engine / diagnostic session on dev BEFORE its first GPU allocation
+  ;; (a failure here fails the create cleanly): the device header is allocated now (heap only) and counted as one owner
+  ;; reservation, so release-ref! / push! / drain! never need a header allocation in teardown. 0, or -1 when the header
+  ;; cannot be allocated (nothing is left behind).
+  (def reserve-dev! ((dev i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf)))
+      (init! buf)
+      (let* ((h (hdr-get! buf dev nil))
+             (rc (if (= h 0) -1 (progn (ffi-write-i64 h 48 (fx+ (ffi-read-i64-fx h 48) 1)) 0))))
+        (unlock! old)
+        rc)))
+
+  ;; The owner is done with its reservation of dev (all its allocations are freed or quarantined): the header is dropped
+  ;; once nothing else keeps it (entries, a quarantine / pending context reference, another owner).
+  (def release-dev! ((dev i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf))
+           (h (find-hdr buf dev)))
+      (if (= h 0) nil
+        (progn
+          (if (fx> (ffi-read-i64-fx h 48) 0) (ffi-write-i64 h 48 (fx- (ffi-read-i64-fx h 48) 1)) nil)
+          (reap! buf h)))
+      (unlock! old)
+      0))
+
+  ;; Reserves one 32 B quarantine record for the allocation about to be made on dev (heap only: the emergency pool is never
+  ;; consumed by a reservation); 0, or -1 when the header or the record cannot be allocated (nothing is left behind).
+  (def- reserve-node! ((dev i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf)))
+      (init! buf)
+      (let* ((h (hdr-get! buf dev t))
+             (n (if (= h 0) 0 (cu/c-calloc 4 8))))
+        (if (= n 0)
+          (if (= h 0) nil (reap! buf h))
+          (progn (ffi-write-u64 n 0 (ffi-read-u64 h 56)) (ffi-write-u64 h 56 n)))
+        (unlock! old)
+        (if (= n 0) -1 0))))
+
+  ;; Gives back one reserved record of dev: the allocation it was reserved for was confirmed released (or never made).
+  (def unreserve! ((dev i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf))
+           (h (find-hdr buf dev)))
+      (if (= h 0) nil
+        (let ((n (spare-take! h)))
+          (if (= n 0) nil (give! buf (R_FREE_NODE) n))
+          (reap! buf h)))
+      (unlock! old)
+      0))
+
+  ;; Gives the record reserved on dev back when the creation r = (rc . handle) it was reserved for failed; returns r.
+  (def- settle-new! ((dev i64) (r (pair i64 int))) -> (pair i64 int) !ffi
+    (if (fx= (car r) 0) r (progn (unreserve! dev) r)))
+
+  ;; Allocates sz device bytes on dev (cuMemAlloc_v2, returns (rc . ptr) like cu-alloc) and RESERVES the quarantine record the
+  ;; allocation's later failed free needs, BEFORE the allocation: when the record cannot be allocated nothing is allocated
+  ;; and CUDA_ERROR_OUT_OF_MEMORY is returned; when cuMemAlloc fails the record is given back.
+  (def alloc! ((scr int) (dev i64) (sz i64)) -> (pair i64 int) !ffi
+    (if (not (fx= (reserve-node! dev) 0)) (cons (CU_OOM) 0) (settle-new! dev (cu/cu-alloc scr sz))))
+
+  ;; Same for sz bytes of pinned host memory (cuMemAllocHost_v2) owned by device dev's context.
+  (def host-alloc! ((scr int) (dev i64) (sz i64)) -> (pair i64 int) !ffi
+    (if (not (fx= (reserve-node! dev) 0)) (cons (CU_OOM) 0) (settle-new! dev (cu/cu-host-alloc scr sz))))
+
+  ;; Same for a non-blocking stream (cuStreamCreate) of device dev's context.
+  (def stream-new! ((scr int) (dev i64)) -> (pair i64 int) !ffi
+    (if (not (fx= (reserve-node! dev) 0)) (cons (CU_OOM) 0) (settle-new! dev (cu/cu-stream-new scr))))
+
+  ;; Same for a timing-disabled event (cuEventCreate) of device dev's context.
+  (def event-new! ((scr int) (dev i64)) -> (pair i64 int) !ffi
+    (if (not (fx= (reserve-node! dev) 0)) (cons (CU_OOM) 0) (settle-new! dev (cu/cu-ev-new scr))))
+
+  ;; Checked cuMemFree of the device allocation p (known = the bytes the caller allocated) owned by device dev (NULL-safe):
+  ;; 0 when the driver confirmed the release. A FAILED free never drops a live allocation: it is retained in the process
+  ;; quarantine with its exact size, in the record reserved by alloc!, and 1 is returned (the caller reports -25 and never
+  ;; un-accounts it as freed). A pointer the driver no longer knows as an allocation (already released, e.g. with its
+  ;; destroyed context) has nothing left to retain and counts as released. No path allocates memory for a reserved caller.
+  (def free-q! ((scr int) (dev i64) (p int) (known i64)) -> i64 !ffi
+    (cond
+      ((= p 0) 0)
+      ((fx= (cu/cu-free p) 0) (progn (unreserve! dev) 0))
+      (t (let* ((r (cu/cu-addr-range scr p))
+                (k (classify r p)))
+           (if (fx= k 1) (progn (unreserve! dev) 0)
+             (progn (push! scr dev p (if (fx= (car r) 0) (fxmax known (cdr (cdr r))) known) (K_DEV)) 1))))))
+
+  ;; One driver release of the non-device handle p of kind (pinned host, stream, event); returns its rc.
+  (def- destroy-h ((kind i64) (p int)) -> i64 !ffi
+    (cond ((fx= kind (K_HOST)) (cu/cu-host-free p))
+          ((fx= kind (K_STREAM)) (cu/cu-stream-del p))
+          (t (cu/cu-ev-del p))))
+
+  ;; True iff the release rc ends the life of a non-device handle of kind: success, or a handle the driver no longer knows
+  ;; (INVALID_VALUE for pinned memory; INVALID_VALUE / INVALID_HANDLE for a stream or an event).
+  (def- gone-rc? ((kind i64) (rc i64)) -> bool
+    (or (fx= rc 0) (fx= rc (CU_INVALID_VALUE)) (and (not (fx= kind (K_HOST))) (fx= rc (CU_INVALID_HANDLE)))))
+
+  ;; Checked release of the non-device handle p of kind (bytes = its size, pinned memory only) owned by device dev
+  ;; (NULL-safe): 0 when it ended (its reserved record is given back), else the handle moves into that record in the
+  ;; process quarantine (retried by every later drain of dev, the device stays pinned) and 1 is returned. Never allocates
+  ;; for a reserved caller, never orphans the handle.
+  (def- release-h! ((scr int) (dev i64) (kind i64) (p int) (bytes i64)) -> i64 !ffi
+    (cond ((= p 0) 0)
+          ((gone-rc? kind (destroy-h kind p)) (progn (unreserve! dev) 0))
+          (t (progn (push! scr dev p bytes kind) 1))))
+
+  ;; Checked cuMemFreeHost of the pinned buffer p of sz bytes owned by device dev (see release-h!).
+  (def free-host! ((scr int) (dev i64) (p int) (sz i64)) -> i64 !ffi (release-h! scr dev (K_HOST) p sz))
+
+  ;; Checked cuStreamDestroy of stream st of device dev (see release-h!).
+  (def stream-del! ((scr int) (dev i64) (st int)) -> i64 !ffi (release-h! scr dev (K_STREAM) st 0))
+
+  ;; Checked cuEventDestroy of event ev of device dev (see release-h!).
+  (def event-del! ((scr int) (dev i64) (ev int)) -> i64 !ffi (release-h! scr dev (K_EVENT) ev 0))
+
+  ;; Retries the release of entry n once: kind 0 = a device allocation (dropped without a free when the driver no longer
+  ;; knows it, freed when it is live, kept with NO cuMemFree for an unknown state), other kinds = the handle's destroy call.
+  ;; True iff the entry is done.
+  (def- entry-done? ((scr int) (n int)) -> bool !ffi
+    (let ((p (ffi-read-u64 n 8))
+          (kind (ffi-read-i64-fx n 24)))
+      (if (fx= kind (K_DEV))
+        (let ((k (classify (cu/cu-addr-range scr p) p)))
+          (or (fx= k 1) (and (fx= k 0) (fx= (cu/cu-free p) 0))))
+        (gone-rc? kind (destroy-h kind p)))))
+
+  ;; Walks the entries of header h from n (prev = its predecessor, 0 at the head), retrying each once (entry-done?). Done
+  ;; entries are unlinked and un-accounted (device bytes for kind 0 only); the others stay queued.
+  (def- drain-walk! ((scr int) (buf int) (h int) (prev int) (n int)) -> i64 !ffi
+    (if (= n 0) 0
+      (let ((nx (ffi-read-u64 n 0))
+            (db (if (fx= (ffi-read-i64-fx n 24) (K_DEV)) (ffi-read-i64-fx n 16) 0)))
+        (if (entry-done? scr n)
+          (progn
+            (if (= prev 0) (ffi-write-u64 h 16 nx) (ffi-write-u64 prev 0 nx))
+            (ffi-write-i64 h 24 (fx- (ffi-read-i64-fx h 24) 1))
+            (ffi-write-i64 h 32 (fx- (ffi-read-i64-fx h 32) db))
+            (ffi-write-i64 buf (R_BYTES) (fx- (ffi-read-i64-fx buf (R_BYTES)) db))
+            (give! buf (R_FREE_NODE) n)
+            (drain-walk! scr buf h prev nx))
+          (drain-walk! scr buf h n nx)))))
+
+  ;; Retries one device: reconcile the context references, retry every entry, reconcile again (the last drained entry
+  ;; releases the quarantine's reference), drop the header when nothing is left. Returns the entries still retained.
+  (def- drain-hdr! ((scr int) (buf int) (h int)) -> i64 !ffi
+    (progn
+      (settle! scr h)
+      (drain-walk! scr buf h 0 (ffi-read-u64 h 16))
+      (settle! scr h)
+      (let ((left (ffi-read-i64-fx h 24)))
+        (reap! buf h)
+        left)))
+
+  ;; Retries every retained allocation of device dev (scr = 16 B driver scratch). PRECONDITION: the caller holds its own
+  ;; reference on dev's primary context and that context is current (cuMemFree needs it). Only dev's own header and
+  ;; entries are touched: a device with nothing retained returns 0 after ONE bucket lookup, without walking any other
+  ;; device's header or entry. Returns the number of dev entries still retained (0 = nothing orphaned).
+  (def drain! ((scr int) (dev i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf))
+           (h (find-hdr buf dev))
+           (left (if (= h 0) 0 (drain-hdr! scr buf h))))
+      (unlock! old)
+      left))
+
+  ;; The owner (engine / diagnostic session) is done with ITS primary-context reference of device dev. When the
+  ;; quarantine holds entries of dev but could not retain a reference of its own, the owner's reference is ADOPTED (not
+  ;; released), so the retained allocations are never left without a live context. Otherwise the reference is released;
+  ;; a release the driver rejects is recorded as a pending release of the device header (retried by every later drain,
+  ;; even with an empty queue) and the rc is returned. The owner's reservation keeps that header alive, so the pending
+  ;; release needs no allocation either.
+  (def release-ref! ((dev i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf))
+           (h (find-hdr buf dev))
+           (adopt (and (not (= h 0)) (fx> (ffi-read-i64-fx h 24) 0) (fx= (ffi-read-i64-fx h 40) 0)))
+           (rc (if adopt 0 (cu/cu-prim-release dev))))
+      (init! buf)
+      (cond
+        (adopt (ffi-write-i64 h 40 1))
+        ((not (fx= rc 0))
+         (let ((h2 (hdr-get! buf dev t)))
+           (if (= h2 0) nil (ffi-write-i64 h2 40 (fx+ (ffi-read-i64-fx h2 40) 1)))))
+        (t nil))
+      (unlock! old)
+      rc))
+
+  ;; Total device bytes currently retained by the quarantine across all devices (0 when nothing is retained).
+  (def retained-bytes () -> i64 !ffi
+    (let* ((old (lock!))
+           (v (ffi-read-i64-fx (cu/reg-buf) (R_BYTES))))
+      (unlock! old)
+      v)))

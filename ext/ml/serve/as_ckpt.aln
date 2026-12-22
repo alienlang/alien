@@ -1,0 +1,537 @@
+;;; ext/ml/serve/as_ckpt.aln -- Real Pure-Alien config.json parsing (incl. fail-closed llama3 rope_scaling and
+;;; tie_word_embeddings), RoPE inv_freq, and the per-layer GPU weight loader/repacker over as_st.aln.
+;;;
+;;; Fails closed on nonexistent/corrupt model_dir, unsupported model_type/quantization_config/rope_scaling,
+;;; missing/truncated/mis-shaped/oversized safetensors tensors, untied models without lm_head.weight,
+;;; and invalid AWQ scales. Every tensor is validated for exact dtype, exact shape, and exact byte size.
+
+(module as_ckpt
+  (import as_cuda_ffi :as cu)
+  (import as_quar :as quar)
+  (import as_st :as st)
+  (import sjson :as sj)
+  (import ml.math_pure :as mp)
+  (export as-parse-config as-load-weights as-free-layer-weights)
+
+  ;; Appends one EOS token ID into inf->eos_ids[0..3] if valid and not already present.
+  (def- add-eos! ((inf int) (vocab i64) (eid i64)) -> i64 !ffi
+    (if (or (fx< eid 0) (fx>= eid vocab)) 0
+      (let ((cnt (ffi-read-i32 inf 68)))
+        (cond
+          ((and (fx> cnt 0) (fx= (ffi-read-i32 inf 52) eid)) 0)
+          ((and (fx> cnt 1) (fx= (ffi-read-i32 inf 56) eid)) 0)
+          ((and (fx> cnt 2) (fx= (ffi-read-i32 inf 60) eid)) 0)
+          ((and (fx> cnt 3) (fx= (ffi-read-i32 inf 64) eid)) 0)
+          ((fx>= cnt 4) 0)
+          (t
+           (ffi-write-i32 inf (fx+ 52 (fx* cnt 4)) eid)
+           (ffi-write-i32 inf 68 (fx+ cnt 1))
+           0)))))
+
+  ;; Parses scalar or array eos_token_id elements v[i..n) into inf.
+  (def- parse-eos-vec! ((inf int) (vocab i64) (v any) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((x (at v i)))
+        (if (fixnump x) (add-eos! inf vocab x) nil)
+        (parse-eos-vec! inf vocab v (fx+ i 1) n))))
+
+  ;; Parses eos_token_id (int or array) from JSON map m into inf.
+  (def- parse-eos-map! ((inf int) (vocab i64) (m any)) -> i64 !ffi
+    (if (not (and (mapp m) (has m "eos_token_id"))) 0
+      (let ((ev (get m "eos_token_id")))
+        (cond
+          ((fixnump ev) (add-eos! inf vocab ev))
+          ((vecp ev) (parse-eos-vec! inf vocab ev 0 (len ev)))
+          (t 0)))))
+
+  ;; Reads a positive int32 field from JSON map m, or def-v if absent; returns -1 on invalid/overflow.
+  (def- cfg-pos-i32 ((m any) (k str) (def-v i64)) -> i64
+    (let ((v (if (has m k) (get m k) def-v)))
+      (if (and (fixnump v) (fx> v 0) (fx<= v 2147483647)) v -1)))
+
+  ;; Reads a finite positive f64 field from JSON map m, or def-v if absent; returns -1.0 on invalid.
+  (def- cfg-pos-f64 ((m any) (k str) (def-v f64)) -> f64
+    (if (not (has m k)) def-v
+      (let ((v (get m k)))
+        (cond
+          ((f64p v) (if (and (f64= v v) (f64< 0.0 v) (f64< v 1.0e30)) v -1.0))
+          ((fixnump v) (if (fx> v 0) (f64 v) -1.0))
+          (t -1.0)))))
+
+  ;; Validates optional quantization_config fail-closed: returns 0 (BF16), 1 (AWQ INT4), or -1 (error).
+  (def- parse-quant-cfg ((m any)) -> i64
+    (if (not (has m "quantization_config")) (cu/AS_QUANT_BF16)
+      (let ((qc (get m "quantization_config")))
+        (if (or (sj/json-null-p qc) (not (mapp qc)))
+          (if (sj/json-null-p qc) (cu/AS_QUANT_BF16) -1)
+          (let ((qm (sj/jget-str qc "quant_method" ""))
+                (bits (sj/jget-int qc "bits" 0))
+                (gs (sj/jget-int qc "group_size" 0))
+                (ver (sj/jget-str qc "version" ""))
+                (zp (if (has qc "zero_point") (get qc "zero_point") nil)))
+            (if (and (equal qm "awq") (fx= bits 4) (fx= gs 128) (equal ver "gemm") (sj/json-true-p zp))
+              (cu/AS_QUANT_AWQ_INT4) -1))))))
+
+  ;; Reads finite numeric rope_scaling parameter k; 'bad when MISSING (no silent defaults), non-numeric or non-finite.
+  (def- rope-num ((rs any) (k str)) -> any
+    (if (not (has rs k)) 'bad
+      (let ((v (get rs k)))
+        (cond
+          ((fixnump v) (f64 v))
+          ((and (f64p v) (f64= v v) (f64< (f64- 0.0 1.0e30) v) (f64< v 1.0e30)) v)
+          (t 'bad)))))
+
+  ;; Validates llama3 rope_scaling parameters (ALL four fields explicit; factor>0, low>0, high>low, orig>0) and
+  ;; returns (list factor low high orig) or 'bad.
+  (def- rope-l3-params ((rs any)) -> any
+    (let ((fa (rope-num rs "factor"))
+          (lo (rope-num rs "low_freq_factor"))
+          (hi (rope-num rs "high_freq_factor"))
+          (og (rope-num rs "original_max_position_embeddings")))
+      (if (or (eq fa 'bad) (eq lo 'bad) (eq hi 'bad) (eq og 'bad)
+              (not (f64< 0.0 fa)) (not (f64< 0.0 lo)) (not (f64< lo hi)) (not (f64< 0.0 og)))
+        'bad
+        (list fa lo hi og))))
+
+  ;; Resolves the rope_scaling type tag: "rope_type" and legacy "type" may both appear but must be identical strings
+  ;; (a conflict is never silently resolved in favour of one key); returns the tag, "" when untyped, or 'bad.
+  (def- rope-type-tag ((rs any)) -> any
+    (let ((rt (if (has rs "rope_type") (get rs "rope_type") nil))
+          (ty (if (has rs "type") (get rs "type") nil)))
+      (cond
+        ((and (has rs "rope_type") (not (stringp rt))) 'bad)
+        ((and (has rs "type") (not (stringp ty))) 'bad)
+        ((and (has rs "rope_type") (has rs "type")) (if (equal rt ty) rt 'bad))
+        ((has rs "rope_type") rt)
+        ((has rs "type") ty)
+        (t ""))))
+
+  ;; True iff every key of rs is a type tag (an untyped or "default" scaling object must carry no scaling fields).
+  (def- only-type-keys? ((rs any)) -> bool
+    (map-fold (lambda (acc k _v) (and acc (or (equal k "rope_type") (equal k "type")))) t rs))
+
+  ;; Parses rope_scaling fail-closed: absent/null -> 'none; llama3 (all 4 numeric fields explicit) ->
+  ;; (list factor low high orig); "default" or untyped -> 'none ONLY when no scaling field dangles; else 'bad.
+  (def- parse-rope-scaling ((m any)) -> any
+    (if (not (has m "rope_scaling")) 'none
+      (let ((rs (get m "rope_scaling")))
+        (cond
+          ((sj/json-null-p rs) 'none)
+          ((not (mapp rs)) 'bad)
+          (t
+           (let ((tv (rope-type-tag rs)))
+             (cond
+               ((eq tv 'bad) 'bad)
+               ((equal tv "llama3") (rope-l3-params rs))
+               ((or (equal tv "") (equal tv "default")) (if (only-type-keys? rs) 'none 'bad))
+               (t 'bad))))))))
+
+  ;; Parses tie_word_embeddings: absent/null/false -> 0, true -> 1, anything else -> -1.
+  (def- parse-tie ((m any)) -> i64
+    (if (not (has m "tie_word_embeddings")) 0
+      (let ((v (get m "tie_word_embeddings")))
+        (cond ((sj/json-true-p v) 1) ((or (sj/json-false-p v) (sj/json-null-p v)) 0) (t -1)))))
+
+  ;; Computes exact FP32 RoPE inv_freq[i..64) into host buffer hbuf, applying the Llama-3 smooth
+  ;; wavelength scaling when l3 is (list factor low high orig).
+  (def- fill-inv-freq! ((hbuf int) (theta f64) (l3 any) (i i64)) -> i64 !ffi
+    (if (fx>= i 64) 0
+      (let* ((freq (f64/ 1.0 (mp/exp (f64* (f64/ (f64 (fx* 2 i)) 128.0) (mp/log theta)))))
+             (out (if (eq l3 'none) freq
+                    (let* ((fa (nth 0 l3)) (lo (nth 1 l3)) (hi (nth 2 l3)) (og (nth 3 l3))
+                           (wl (f64/ 6.283185307179586 freq)))
+                      (cond
+                        ((f64< (f64/ og lo) wl) (f64/ freq fa))
+                        ((f64< wl (f64/ og hi)) freq)
+                        (t (let ((sm (f64/ (f64- (f64/ og wl) lo) (f64- hi lo))))
+                             (f64+ (f64* (f64- 1.0 sm) (f64/ freq fa)) (f64* sm freq)))))))))
+        (ffi-write-f32 hbuf (fx* i 4) out)
+        (fill-inv-freq! hbuf theta l3 (fx+ i 1)))))
+
+  ;; Writes parsed geometry + EOS ids + planning estimates into eng's AsModelInfo and stores tie/rope/inv_freq.
+  (def- commit-config! ((eng int) (m any) (mdir str) (arch i64) (quant i64) (h i64) (ffn i64) (nl i64)
+                        (nq i64) (nkv i64) (hd i64) (v i64) (mpos i64) (eps f64) (theta f64)
+                        (max-kv-blks i64) (tie i64) (l3 any)) -> i64 !ffi
+    (let* ((inf (+ eng (cu/ENG_INFO)))
+           (hf (cu/c-calloc 64 4)))
+      (if (= hf 0) -4
+        (progn
+          (fill-inv-freq! hf theta l3 0)
+          (cu/eng-set-u64 eng (cu/ENG_H_INVFREQ) hf)
+          (cu/eng-set-i32 eng (cu/ENG_TIE_EMBED) tie)
+          (cu/eng-set-i32 eng (cu/ENG_ROPE_L3) (if (eq l3 'none) 0 1))
+          (ffi-write-i32 inf 0 arch) (ffi-write-i32 inf 4 quant)
+          (ffi-write-i32 inf 8 h) (ffi-write-i32 inf 12 ffn)
+          (ffi-write-i32 inf 16 nl) (ffi-write-i32 inf 20 nq)
+          (ffi-write-i32 inf 24 nkv) (ffi-write-i32 inf 28 hd)
+          (ffi-write-i32 inf 32 v) (ffi-write-i32 inf 36 mpos)
+          (ffi-write-i32 inf 40 max-kv-blks) (ffi-write-i32 inf 44 0)
+          (ffi-write-i32 inf 48 (if (fx= arch (cu/AS_ARCH_QWEN3)) 1 0))
+          (ffi-write-i32 inf 52 -1) (ffi-write-i32 inf 56 -1)
+          (ffi-write-i32 inf 60 -1) (ffi-write-i32 inf 64 -1)
+          (ffi-write-i32 inf 68 0)
+          (parse-eos-map! inf v m)
+          (let ((gr (st/st-read-file (cat mdir "/generation_config.json") 1048576)))
+            (if (eq (car gr) 'ok)
+              (let ((gdec (sj/decode (cdr gr))))
+                (if (and (eq (car gdec) 'ok) (mapp (cdr gdec))) (parse-eos-map! inf v (cdr gdec)) nil))
+              nil))
+          (if (and (fx= arch (cu/AS_ARCH_LLAMA3)) (fx= (ffi-read-i32 inf 68) 1) (fx= (ffi-read-i32 inf 52) 128009))
+            (progn (add-eos! inf v 128001) (add-eos! inf v 128008)) nil)
+          (ffi-write-f32 inf 72 eps) (ffi-write-f32 inf 76 theta)
+          (ffi-write-u64 inf 80 0) (ffi-write-u64 inf 88 0) (ffi-write-u64 inf 96 0)
+          (ffi-write-f64 inf 104 0.0) (ffi-write-f64 inf 112 0.0)
+          0))))
+
+  ;; Validates the decoded config map m and commits it to eng; returns 0 or a negative fail-closed code.
+  (def- config-from-map! ((eng int) (m any) (mdir str) (max-kv-blks i64) (tp-sz i64)) -> i64 !ffi
+    (let* ((mtype (sj/jget-str m "model_type" ""))
+           (arch (cond ((equal mtype "llama") (cu/AS_ARCH_LLAMA3))
+                       ((equal mtype "qwen3") (cu/AS_ARCH_QWEN3))
+                       (t -1)))
+           (quant (parse-quant-cfg m))
+           (h (cfg-pos-i32 m "hidden_size" -1))
+           (ffn (cfg-pos-i32 m "intermediate_size" -1))
+           (nl (cfg-pos-i32 m "num_hidden_layers" -1))
+           (nq (cfg-pos-i32 m "num_attention_heads" -1))
+           (nkv (cfg-pos-i32 m "num_key_value_heads" nq))
+           (hd (cfg-pos-i32 m "head_dim" (if (and (fx> nq 0) (fx> h 0)) (fx/ h nq) -1)))
+           (v (cfg-pos-i32 m "vocab_size" -1))
+           (mpos (cfg-pos-i32 m "max_position_embeddings" -1))
+           (eps (cfg-pos-f64 m "rms_norm_eps" 0.00001))
+           (theta (cfg-pos-f64 m "rope_theta" 500000.0))
+           (tie (parse-tie m))
+           (l3 (parse-rope-scaling m)))
+      (cond
+        ((or (fx< arch 0) (fx< quant 0) (fx<= h 0) (fx<= ffn 0) (fx<= nl 0) (fx> nl 256)
+             (fx<= nq 0) (fx<= nkv 0) (not (fx= hd 128)) (fx<= v 0) (fx<= mpos 0)
+             (not (f64< 0.0 eps)) (not (f64< 0.0 theta)) (fx< tie 0) (eq l3 'bad)
+             (not (fx= (fxmod v 8) 0)) (not (fx= (fxmod nq nkv) 0))
+             (fx> (fx/ nq nkv) 8) (not (fx= (fxmod h 128) 0)) (not (fx= (fxmod ffn 128) 0))
+             (not (fx= (fxmod nq tp-sz) 0)) (not (fx= (fxmod nkv tp-sz) 0))
+             (not (fx= (fxmod ffn tp-sz) 0)) (not (fx= (fxmod v tp-sz) 0)))
+         -2)
+        (t
+         (let ((pr (cu/leaf-plan-bufs h ffn nl nq nkv v quant max-kv-blks tp-sz (+ eng (cu/ENG_SCR)))))
+           (if (not (fx= pr 0)) -3
+             (commit-config! eng m mdir arch quant h ffn nl nq nkv hd v mpos eps theta max-kv-blks tie l3)))))))
+
+  ;; Parses <model_dir>/config.json (+ optional generation_config.json) into eng's AsModelInfo.
+  ;; Fails closed on nonexistent/invalid config, unsupported model_type/quant/rope_scaling, or bad geometry.
+  (def as-parse-config ((eng int) (mdir str) (max-kv-blks i64) (tp-sz i64)) -> i64 !ffi
+    (let ((raw (st/st-read-file (cat mdir "/config.json") 4194304)))
+      (if (not (eq (car raw) 'ok)) -1
+        (let ((dec (sj/decode (cdr raw))))
+          (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec)))) -1
+            (config-from-map! eng (cdr dec) mdir max-kv-blks tp-sz))))))
+
+  ;; Stores device pointer p (an allocation of exactly sz bytes) in slot off of the layer record rec; its size is mirrored at
+  ;; off + LYR_SZ, so teardown frees it with the exact size.
+  (def- put-slot! ((rec int) (off i64) (p int) (sz i64)) -> i64 !ffi
+    (ffi-write-u64 rec off p) (ffi-write-i64 rec (fx+ off (cu/LYR_SZ)) sz) 0)
+
+  ;; Allocates a GPU weight buffer, tracks exact weight_bytes in eng, and returns device ptr (0 on OOM).
+  (def- alloc-w! ((eng int) (sz i64)) -> int !ffi
+    (let ((r (quar/alloc! (+ eng (cu/ENG_SCR)) (cu/eng-i32 eng (cu/ENG_DEV_ID)) sz)))
+      (if (not (fx= (car r) 0)) 0
+        (progn
+          (cu/eng-set-u64 eng (cu/ENG_REAL_GPU_BYTES) (+ (cu/eng-u64 eng (cu/ENG_REAL_GPU_BYTES)) sz))
+          (ffi-write-u64 (+ eng (cu/ENG_INFO)) 80 (+ (cu/info-u64 eng 80) sz))
+          (cdr r)))))
+
+  ;; Allocates all 6 distinct GPU buffers of one AwqMatrix into layer record rec at field base off.
+  (def- alloc-awq-mat! ((eng int) (rec int) (off i64) (n i64) (k i64)) -> i64 !ffi
+    (let* ((b-qw (fx* (fx* n (fx/ k 8)) 4)) (b-sc (fx* (fx* n (fx/ k 128)) 4)) (b-zr (fx* n (fx/ k 128)))
+           (b-qm (fx* (fx* (fx/ k 32) n) 16)) (b-szc (fx* (fx* (fx/ k 128) n) 4)) (b-szr (fx* (fx* n (fx/ k 128)) 4))
+           (qw (alloc-w! eng b-qw))
+           (sc (if (not (= qw 0)) (alloc-w! eng b-sc) 0))
+           (zr (if (not (= sc 0)) (alloc-w! eng b-zr) 0))
+           (qm (if (not (= zr 0)) (alloc-w! eng b-qm) 0))
+           (szc (if (not (= qm 0)) (alloc-w! eng b-szc) 0))
+           (szr (if (not (= szc 0)) (alloc-w! eng b-szr) 0)))
+      (put-slot! rec off qw b-qw)
+      (put-slot! rec (fx+ off 8) sc b-sc)
+      (put-slot! rec (fx+ off 16) zr b-zr)
+      (put-slot! rec (fx+ off 24) qm b-qm)
+      (put-slot! rec (fx+ off 32) szc b-szc)
+      (put-slot! rec (fx+ off 40) szr b-szr)
+      (if (= szr 0) -1 0)))
+
+  ;; Uploads qweight (I32 [k, n/8]), qzeros (I32 [k/128, n/8]), scales (F16/BF16/F32 [k/128, n]) into temps
+  ;; tq/tz/ts with exact dtype/shape/byte validation; returns 0 or the first negative error. A failed NULL-stream
+  ;; fence of an upload quarantines eng (see cu-htod-sync).
+  (def- upload-awq-temps! ((repo any) (pfx str) (tq int) (tz int) (ts int) (n i64) (k i64) (eng int)) -> i64 !ffi
+    (let* ((n8 (fx/ n 8)) (g (fx/ k 128))
+           (u1 (st/st-upload-raw! repo (cat pfx ".qweight") "I32" (list k n8) tq eng))
+           (u2 (if (fx= u1 0) (st/st-upload-raw! repo (cat pfx ".qzeros") "I32" (list g n8) tz eng) u1)))
+      (if (fx= u2 0) (st/st-upload-scales-f32! repo (cat pfx ".scales") (list g n) ts eng) u2)))
+
+  ;; Quarantine rule: tq/tz/ts are freed only when no kernel or DMA can still touch them (the repack was never enqueued
+  ;; and no upload fence failed, or the repack's stream drain succeeded). An enqueued repack with a failed drain, or an
+  ;; upload whose NULL-stream fence failed (eng quarantined), PARKS them in the engine (never cuMemFree now).
+
+  ;; Releases the three AWQ upload temporaries (exact sizes qb / zb / sb) through the process quarantine: a failed
+  ;; cuMemFree retains the allocation (never orphaned) and is retried by the next engine create / destroy of the device.
+  (def- free-temps! ((eng int) (tq int) (tz int) (ts int) (qb i64) (zb i64) (sb i64)) -> i64 !ffi
+    (let ((scr (+ eng (cu/ENG_SCR))) (dev (cu/eng-i32 eng (cu/ENG_DEV_ID))))
+      (quar/free-q! scr dev tq qb) (quar/free-q! scr dev tz zb) (quar/free-q! scr dev ts sb)
+      0))
+
+  ;; The repack was enqueued and its stream drain FAILED (or an upload fence quarantined eng): a kernel / DMA may still read
+  ;; the temporaries, so they are not freed now. They are PARKED in the engine (accounted as resident), and destroy frees
+  ;; them through the process quarantine after its own confirmed drain, so no byte is lost when a sibling engine keeps
+  ;; the context alive.
+  (def- park-temps! ((eng int) (tq int) (tz int) (ts int) (qb i64) (zb i64) (sb i64)) -> i64 !ffi
+    (cu/eng-park! eng tq qb) (cu/eng-park! eng tz zb) (cu/eng-park! eng ts sb)
+    0)
+
+  ;; Loads one AutoAWQ projection part and launches k_awq_repack into dst slices; a failed enqueued drain returns -7.
+  (def- load-awq-part! ((eng int) (repo any) (pfx str) (d-qw int) (d-sc int) (d-zr int)
+                        (n i64) (k i64) (st int)) -> i64 !ffi
+    (let* ((qw-b (fx* (fx* k (fx/ n 8)) 4))
+           (qz-b (fx* (fx* (fx/ k 128) (fx/ n 8)) 4))
+           (sc-b (fx* (fx* (fx/ k 128) n) 4))
+           (scr (+ eng (cu/ENG_SCR)))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (tq (quar/alloc! scr dev qw-b))
+           (tz (if (fx= (car tq) 0) (quar/alloc! scr dev qz-b) (cons -1 0)))
+           (ts (if (fx= (car tz) 0) (quar/alloc! scr dev sc-b) (cons -1 0))))
+      (if (not (fx= (car ts) 0))
+        (progn (free-temps! eng (cdr tq) (cdr tz) (cdr ts) qw-b qz-b sc-b) -1)
+        (let* ((u (upload-awq-temps! repo pfx (cdr tq) (cdr tz) (cdr ts) n k eng))
+               (lr (if (fx= u 0)
+                     (progn
+                       (cu/karg-u64 eng 0 d-qw) (cu/karg-u64 eng 1 d-sc) (cu/karg-u64 eng 2 d-zr)
+                       (cu/karg-u64 eng 3 (cdr tq)) (cu/karg-u64 eng 4 (cdr tz)) (cu/karg-u64 eng 5 (cdr ts))
+                       (cu/karg-i32 eng 6 n) (cu/karg-i32 eng 7 k)
+                       (cu/klaunch eng (cu/eng-u64 eng (cu/ENG_MOD_PROJ)) "k_awq_repack" n 1 1 256 1 1 0 st))
+                     u))
+               (sr (if (and (fx= u 0) (fx= lr 0)) (cu/cu-stream-sync st) 0)))
+          (if (and (or (not (fx= u 0)) (not (fx= lr 0)) (fx= sr 0)) (not (cu/quarantined? eng)))
+            (free-temps! eng (cdr tq) (cdr tz) (cdr ts) qw-b qz-b sc-b)
+            (park-temps! eng (cdr tq) (cdr tz) (cdr ts) qw-b qz-b sc-b))
+          (cond ((not (fx= u 0)) u) ((not (fx= lr 0)) lr) ((not (fx= sr 0)) -7) (t 0))))))
+
+  ;; Builds Marlin column view (qw_marlin, sz_col, sz_row) for one AwqMatrix via k_awq_build_marlin.
+  (def- build-marlin! ((eng int) (rec int) (off i64) (n i64) (k i64) (st int)) -> i64 !ffi
+    (cu/karg-u64 eng 0 (ffi-read-u64 rec (fx+ off 24)))
+    (cu/karg-u64 eng 1 (ffi-read-u64 rec (fx+ off 32)))
+    (cu/karg-u64 eng 2 (ffi-read-u64 rec (fx+ off 40)))
+    (cu/karg-u64 eng 3 (ffi-read-u64 rec off))
+    (cu/karg-u64 eng 4 (ffi-read-u64 rec (fx+ off 8)))
+    (cu/karg-u64 eng 5 (ffi-read-u64 rec (fx+ off 16)))
+    (cu/karg-i32 eng 6 n) (cu/karg-i32 eng 7 k)
+    (cu/klaunch eng (cu/eng-u64 eng (cu/ENG_MOD_PROJ)) "k_awq_build_marlin" n 1 1 256 1 1 0 st))
+
+  ;; Allocates and uploads the 2 RMSNorm vectors (+ optional QK-Norm vectors) of one layer.
+  (def- load-layer-norms! ((eng int) (repo any) (pfx str) (rec int) (h i64) (has-qkn bool)) -> i64 !ffi
+    (let* ((iln (alloc-w! eng (fx* h 2)))
+           (pln (if (not (= iln 0)) (alloc-w! eng (fx* h 2)) 0)))
+      (put-slot! rec (cu/LYR_IN_LN) iln (fx* h 2))
+      (put-slot! rec (cu/LYR_POST_LN) pln (fx* h 2))
+      (cond
+        ((or (= pln 0)
+             (not (fx= (st/st-upload-bf16! repo (cat pfx ".input_layernorm.weight") (list h) iln eng) 0))
+             (not (fx= (st/st-upload-bf16! repo (cat pfx ".post_attention_layernorm.weight") (list h) pln eng) 0)))
+         -1)
+        ((not has-qkn) 0)
+        (t
+         (let* ((qn (alloc-w! eng 256))
+                (kn (if (not (= qn 0)) (alloc-w! eng 256) 0)))
+           (put-slot! rec (cu/LYR_Q_NORM) qn 256)
+           (put-slot! rec (cu/LYR_K_NORM) kn 256)
+           (if (or (= kn 0)
+                   (not (fx= (st/st-upload-bf16! repo (cat pfx ".self_attn.q_norm.weight") (list 128) qn eng) 0))
+                   (not (fx= (st/st-upload-bf16! repo (cat pfx ".self_attn.k_norm.weight") (list 128) kn eng) 0)))
+             -2 0))))))
+
+  ;; Uploads one BF16 projection weight [rows, cols] at device byte offset off inside dst.
+  (def- up-proj! ((repo any) (name str) (rows i64) (cols i64) (dst int) (off i64) (eng int)) -> bool !ffi
+    (fx= (st/st-upload-bf16! repo name (list rows cols) (+ dst off) eng) 0))
+
+  ;; Loads the 7 BF16 projections of one layer into fused QKV / O / gate_up / down buffers.
+  (def- load-layer-bf16! ((eng int) (repo any) (pfx str) (rec int) (h i64) (qd i64) (kvd i64) (ffn-l i64)) -> i64 !ffi
+    (let* ((qkv-n (fx+ qd (fx* 2 kvd)))
+           (b-qkv (fx* (fx* qkv-n h) 2)) (b-o (fx* (fx* h qd) 2))
+           (b-gu (fx* (fx* (fx* 2 ffn-l) h) 2)) (b-d (fx* (fx* h ffn-l) 2))
+           (wqkv (alloc-w! eng b-qkv))
+           (wo (if (not (= wqkv 0)) (alloc-w! eng b-o) 0))
+           (wgu (if (not (= wo 0)) (alloc-w! eng b-gu) 0))
+           (wd (if (not (= wgu 0)) (alloc-w! eng b-d) 0)))
+      (put-slot! rec (cu/LYR_QKV) wqkv b-qkv) (put-slot! rec (cu/LYR_O) wo b-o)
+      (put-slot! rec (cu/LYR_GATE_UP) wgu b-gu) (put-slot! rec (cu/LYR_DOWN) wd b-d)
+      (if (or (= wd 0)
+              (not (up-proj! repo (cat pfx ".self_attn.q_proj.weight") qd h wqkv 0 eng))
+              (not (up-proj! repo (cat pfx ".self_attn.k_proj.weight") kvd h wqkv (fx* (fx* qd h) 2) eng))
+              (not (up-proj! repo (cat pfx ".self_attn.v_proj.weight") kvd h wqkv (fx* (fx* (fx+ qd kvd) h) 2) eng))
+              (not (up-proj! repo (cat pfx ".self_attn.o_proj.weight") h qd wo 0 eng))
+              (not (up-proj! repo (cat pfx ".mlp.gate_proj.weight") ffn-l h wgu 0 eng))
+              (not (up-proj! repo (cat pfx ".mlp.up_proj.weight") ffn-l h wgu (fx* (fx* ffn-l h) 2) eng))
+              (not (up-proj! repo (cat pfx ".mlp.down_proj.weight") h ffn-l wd 0 eng)))
+        -3 0)))
+
+  ;; Loads the 7 AWQ projections of one layer (distinct raw + Marlin views) and builds Marlin column views.
+  (def- load-layer-awq! ((eng int) (repo any) (pfx str) (rec int) (h i64) (qd i64) (kvd i64) (ffn-l i64) (st int)) -> i64 !ffi
+    (if (or (not (fx= (alloc-awq-mat! eng rec (cu/LYR_QKV) (fx+ qd (fx* 2 kvd)) h) 0))
+            (not (fx= (alloc-awq-mat! eng rec (cu/LYR_O) h qd) 0))
+            (not (fx= (alloc-awq-mat! eng rec (cu/LYR_GATE_UP) (fx* 2 ffn-l) h) 0))
+            (not (fx= (alloc-awq-mat! eng rec (cu/LYR_DOWN) h ffn-l) 0)))
+      -4
+      (let* ((hk8 (fx* (fx/ h 8) 4)) (hg4 (fx* (fx/ h 128) 4)) (hg1 (fx/ h 128))
+             (qqw (ffi-read-u64 rec (cu/LYR_QKV))) (qsc (ffi-read-u64 rec (fx+ (cu/LYR_QKV) 8)))
+             (qzr (ffi-read-u64 rec (fx+ (cu/LYR_QKV) 16)))
+             (gqw (ffi-read-u64 rec (cu/LYR_GATE_UP))) (gsc (ffi-read-u64 rec (fx+ (cu/LYR_GATE_UP) 8)))
+             (gzr (ffi-read-u64 rec (fx+ (cu/LYR_GATE_UP) 16))))
+        (if (or (not (fx= (load-awq-part! eng repo (cat pfx ".self_attn.q_proj") qqw qsc qzr qd h st) 0))
+                (not (fx= (load-awq-part! eng repo (cat pfx ".self_attn.k_proj")
+                            (+ qqw (fx* qd hk8)) (+ qsc (fx* qd hg4)) (+ qzr (fx* qd hg1)) kvd h st) 0))
+                (not (fx= (load-awq-part! eng repo (cat pfx ".self_attn.v_proj")
+                            (+ qqw (fx* (fx+ qd kvd) hk8)) (+ qsc (fx* (fx+ qd kvd) hg4)) (+ qzr (fx* (fx+ qd kvd) hg1)) kvd h st) 0))
+                (not (fx= (load-awq-part! eng repo (cat pfx ".self_attn.o_proj")
+                            (ffi-read-u64 rec (cu/LYR_O)) (ffi-read-u64 rec (fx+ (cu/LYR_O) 8))
+                            (ffi-read-u64 rec (fx+ (cu/LYR_O) 16)) h qd st) 0))
+                (not (fx= (load-awq-part! eng repo (cat pfx ".mlp.gate_proj") gqw gsc gzr ffn-l h st) 0))
+                (not (fx= (load-awq-part! eng repo (cat pfx ".mlp.up_proj")
+                            (+ gqw (fx* ffn-l hk8)) (+ gsc (fx* ffn-l hg4)) (+ gzr (fx* ffn-l hg1)) ffn-l h st) 0))
+                (not (fx= (load-awq-part! eng repo (cat pfx ".mlp.down_proj")
+                            (ffi-read-u64 rec (cu/LYR_DOWN)) (ffi-read-u64 rec (fx+ (cu/LYR_DOWN) 8))
+                            (ffi-read-u64 rec (fx+ (cu/LYR_DOWN) 16)) h ffn-l st) 0))
+                (not (fx= (build-marlin! eng rec (cu/LYR_QKV) (fx+ qd (fx* 2 kvd)) h st) 0))
+                (not (fx= (build-marlin! eng rec (cu/LYR_O) h qd st) 0))
+                (not (fx= (build-marlin! eng rec (cu/LYR_GATE_UP) (fx* 2 ffn-l) h st) 0))
+                (not (fx= (build-marlin! eng rec (cu/LYR_DOWN) h ffn-l st) 0)))
+          -5 0))))
+
+  ;; Loads BF16 or AWQ INT4 projection weights for one transformer layer L into its record.
+  (def- load-one-layer! ((eng int) (repo any) (l i64) (st int)) -> i64 !ffi
+    (let* ((rec (+ (cu/eng-u64 eng (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
+           (pfx (cat "model.layers." (str l)))
+           (h (cu/info-i32 eng 8))
+           (ffn (cu/info-i32 eng 12))
+           (tp (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8))
+           (qd (fx* (fx/ (cu/info-i32 eng 20) tp) 128))
+           (kvd (fx* (fx/ (cu/info-i32 eng 24) tp) 128))
+           (ffn-l (fx/ ffn tp))
+           (nr (load-layer-norms! eng repo pfx rec h (not (fx= (cu/info-i32 eng 48) 0)))))
+      (cond
+        ((not (fx= nr 0)) nr)
+        ((fx= (cu/info-i32 eng 4) (cu/AS_QUANT_BF16)) (load-layer-bf16! eng repo pfx rec h qd kvd ffn-l))
+        (t (load-layer-awq! eng repo pfx rec h qd kvd ffn-l st)))))
+
+  ;; Tail-recursively loads all layers [l..nl).
+  (def- load-layers-loop ((eng int) (repo any) (l i64) (nl i64) (st int)) -> i64 !ffi
+    (if (fx>= l nl) 0
+      (let ((r (load-one-layer! eng repo l st)))
+        (if (not (fx= r 0)) r (load-layers-loop eng repo (fx+ l 1) nl st)))))
+
+  ;; Uploads the host inv_freq table to the device with a SYNCHRONOUS copy (its host source is freed at destroy)
+  ;; and checks the rc.
+  (def- upload-inv-freq! ((eng int) (d-inv int) (st int)) -> i64 !ffi
+    (let* ((hf (cu/eng-u64 eng (cu/ENG_H_INVFREQ)))
+           (fr (if (= hf 0) -1 (cu/cu-htod-sync eng d-inv hf 256))))
+      (if (fx= fr 0) 0 -4)))
+
+  ;; Uploads embed / final norm / lm_head (aliased to embed iff tie_word_embeddings) and all layers.
+  (def- load-globals! ((eng int) (repo any) (d-emb int) (d-fn int) (d-lm int) (nl i64) (st int)) -> i64 !ffi
+    (let* ((h (cu/info-i32 eng 8))
+           (v (cu/info-i32 eng 32))
+           (tie (not (fx= (cu/eng-i32 eng (cu/ENG_TIE_EMBED)) 0)))
+           (u1 (st/st-upload-bf16! repo "model.embed_tokens.weight" (list v h) d-emb eng))
+           (u2 (if (fx= u1 0) (st/st-upload-bf16! repo "model.norm.weight" (list h) d-fn eng) u1))
+           (u3 (if (fx= u2 0)
+                 (if tie 0 (st/st-upload-bf16! repo "lm_head.weight" (list v h) d-lm eng))
+                 u2)))
+      (if (fx= u3 0) (load-layers-loop eng repo 0 nl st) u3)))
+
+  ;; Loads all real weights from <mdir> safetensors into distinct GPU buffers. KV pages are assigned
+  ;; afterwards (memory-budgeted) by the engine. Records weight_bytes and load_time_ms.
+  (def as-load-weights ((eng int) (mdir str) (t0 f64)) -> i64 !ffi
+    (let* ((repo (st/st-open mdir))
+           (r (load-weights-body eng repo t0)))
+      (st/st-close repo)
+      r))
+
+  ;; Body of as-load-weights over an opened repo (nil repo fails closed).
+  (def- load-weights-body ((eng int) (repo any) (t0 f64)) -> i64 !ffi
+    (progn
+      (if (null repo)
+        -1
+        (let* ((st (cu/eng-u64 eng (cu/ENG_STREAM)))
+               (h (cu/info-i32 eng 8))
+               (nl (cu/info-i32 eng 16))
+               (v (cu/info-i32 eng 32))
+               (tp (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8))
+               (tie (not (fx= (cu/eng-i32 eng (cu/ENG_TIE_EMBED)) 0)))
+               (hlyrs (cu/c-calloc nl (cu/AS_LAYER_REC_BYTES))))
+          (cu/eng-set-u64 eng (cu/ENG_H_LAYERS) hlyrs)
+          (ffi-write-u64 (+ eng (cu/ENG_INFO)) 80 0)
+          (if (= hlyrs 0)
+            -2
+            (let* ((b-emb (fx* (fx* v h) 2)) (b-lm (fx* (fx* (fx/ v tp) h) 2))
+                   (d-inv (alloc-w! eng 256))
+                   (d-emb (if (not (= d-inv 0)) (alloc-w! eng b-emb) 0))
+                   (d-fn (if (not (= d-emb 0)) (alloc-w! eng (fx* h 2)) 0))
+                   (d-lm (cond ((= d-fn 0) 0) (tie d-emb) (t (alloc-w! eng b-lm)))))
+              (cu/eng-set-sized! eng (cu/ENG_DINV_FREQ) d-inv 256)
+              (cu/eng-set-sized! eng (cu/ENG_DEMBED) d-emb b-emb)
+              (cu/eng-set-sized! eng (cu/ENG_DFINAL_NORM) d-fn (fx* h 2))
+              (cu/eng-set-sized! eng (cu/ENG_DLM_HEAD) d-lm (if tie b-emb b-lm))
+              (if (= d-lm 0)
+                -3
+                (let* ((fr (upload-inv-freq! eng d-inv st))
+                       (u (if (fx= fr 0) (load-globals! eng repo d-emb d-fn d-lm nl st) fr)))
+                  (cond
+                    ((not (fx= u 0)) u)
+                    ((not (fx= (cu/cu-stream-sync st) 0)) -5)
+                    (t
+                     (progn
+                       (ffi-write-f64 (+ eng (cu/ENG_INFO)) 104 (f64- (cu/c-now-ms (+ eng (cu/ENG_SCR))) t0))
+                       0)))))))))))
+
+  ;; Frees the allocation behind slot off of layer record rec through the process quarantine with its exact recorded size;
+  ;; returns 1 when its cuMemFree FAILED (retained, never orphaned), else 0.
+  (def- free-slot! ((scr int) (dev i64) (rec int) (off i64)) -> i64 !ffi
+    (quar/free-q! scr dev (ffi-read-u64 rec off) (ffi-read-i64-fx rec (fx+ off (cu/LYR_SZ)))))
+
+  ;; Frees 6 GPU pointers of one projection slot inside layer record rec through the process quarantine; returns the
+  ;; number of allocations whose cuMemFree failed (retained, never orphaned).
+  (def- free-proj-slot! ((scr int) (dev i64) (rec int) (off i64)) -> i64 !ffi
+    (fx+ (free-slot! scr dev rec off)
+         (fx+ (free-slot! scr dev rec (fx+ off 8))
+              (fx+ (free-slot! scr dev rec (fx+ off 16))
+                   (fx+ (free-slot! scr dev rec (fx+ off 24))
+                        (fx+ (free-slot! scr dev rec (fx+ off 32))
+                             (free-slot! scr dev rec (fx+ off 40))))))))
+
+  ;; Tail-recursively frees all per-layer GPU weight buffers [l..nl) (KV is freed with ENG_DKV); returns the number of
+  ;; allocations whose cuMemFree failed (acc = count so far).
+  (def- free-layers-loop ((scr int) (dev i64) (hlyrs int) (l i64) (nl i64) (acc i64)) -> i64 !ffi
+    (if (fx>= l nl) acc
+      (let* ((rec (+ hlyrs (fx* l (cu/AS_LAYER_REC_BYTES))))
+             (n0 (fx+ (free-slot! scr dev rec (cu/LYR_IN_LN))
+                      (fx+ (free-slot! scr dev rec (cu/LYR_POST_LN))
+                           (fx+ (free-slot! scr dev rec (cu/LYR_Q_NORM))
+                                (free-slot! scr dev rec (cu/LYR_K_NORM))))))
+             (n1 (fx+ (free-proj-slot! scr dev rec (cu/LYR_QKV)) (free-proj-slot! scr dev rec (cu/LYR_O))))
+             (n2 (fx+ (free-proj-slot! scr dev rec (cu/LYR_GATE_UP)) (free-proj-slot! scr dev rec (cu/LYR_DOWN)))))
+        (free-layers-loop scr dev hlyrs (fx+ l 1) nl (fx+ acc (fx+ n0 (fx+ n1 n2)))))))
+
+  ;; Frees all global and per-layer weight allocations owned by eng (lm_head is skipped when aliased to embed). A failed
+  ;; cuMemFree retains the allocation in the process quarantine; returns the number of such failures.
+  (def as-free-layer-weights ((eng int)) -> i64 !ffi
+    (let* ((hlyrs (cu/eng-u64 eng (cu/ENG_H_LAYERS)))
+           (nl (cu/info-i32 eng 16))
+           (emb (cu/eng-u64 eng (cu/ENG_DEMBED)))
+           (lm (cu/eng-u64 eng (cu/ENG_DLM_HEAD)))
+           (scr (+ eng (cu/ENG_SCR)))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (n-l (if (and (not (= hlyrs 0)) (fx> nl 0)) (free-layers-loop scr dev hlyrs 0 nl 0) 0)))
+      (cu/c-free hlyrs)
+      (cu/eng-set-u64 eng (cu/ENG_H_LAYERS) 0)
+      (let ((n-g (fx+ (quar/free-q! scr dev emb (cu/eng-sized eng (cu/ENG_DEMBED)))
+                      (fx+ (if (= lm emb) 0 (quar/free-q! scr dev lm (cu/eng-sized eng (cu/ENG_DLM_HEAD))))
+                           (fx+ (quar/free-q! scr dev (cu/eng-u64 eng (cu/ENG_DFINAL_NORM)) (cu/eng-sized eng (cu/ENG_DFINAL_NORM)))
+                                (quar/free-q! scr dev (cu/eng-u64 eng (cu/ENG_DINV_FREQ)) (cu/eng-sized eng (cu/ENG_DINV_FREQ))))))))
+        (cu/c-free (cu/eng-u64 eng (cu/ENG_H_INVFREQ)))
+        (cu/eng-set-u64 eng (cu/ENG_H_INVFREQ) 0)
+        (fx+ n-l n-g)))))

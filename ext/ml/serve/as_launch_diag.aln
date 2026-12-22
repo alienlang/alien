@@ -1,0 +1,365 @@
+;;; ext/ml/serve/as_launch_diag.aln -- Self-contained real-GPU AlienServe diagnostics that need no engine handle:
+;;; fused split-K epilogue certification (RMSNorm, SwiGLU->FP16, RoPE+KV scatter with and without QK-Norm) on
+;;; deterministic NON-ZERO asymmetric data, and the adversarial sampler certification.
+;;;
+;;; Each diagnostic saves the caller's CUDA context, retains device 0's primary context, and ALWAYS restores
+;;; the caller's context (a failed restore is reported as -23, never swallowed) and releases every device/host
+;;; allocation on success and on every failure path EXCEPT a failed final stream drain: kernels or DMA may then still
+;;; be running, so the whole session (device buffers, host buffers, stream, primary context) is QUARANTINED (-24).
+;;; Host data moves with SYNCHRONOUS cuMemcpy (never an async copy from/to freeable or caller-owned memory).
+
+(module as_launch_diag
+  (import as_cuda_ffi :as cu)
+  (import as_quar :as quar)
+  (import as_ptx_all :as ptx)
+  (export as-launch-verify-fused-epilogues as-launch-test-sample-rows)
+
+  ;; Scratch-record layout inside the temporary 64B-aligned engine buffer (tmp): +1344 device free-list ptr,
+  ;; +1352 device count, +1360 host free-list ptr, +1368 host count. Each list holds 128 (pointer, exact bytes) records.
+  (def- DG_LIST_CAP () -> i64 128)
+
+  ;; Appends (p, sz) to the free list at slot (list-off, count-off) of tmp; returns p.
+  (def- dg-track! ((tmp int) (loff i64) (coff i64) (p int) (sz i64)) -> int !ffi
+    (let ((lst (ffi-read-u64 tmp loff)) (n (ffi-read-i32 tmp coff)))
+      (if (and (not (= p 0)) (not (= lst 0)) (fx< n (DG_LIST_CAP)))
+        (progn (ffi-write-u64 lst (fx* n 16) p) (ffi-write-i64 lst (fx+ (fx* n 16) 8) sz)
+               (ffi-write-i32 tmp coff (fx+ n 1)) p)
+        p)))
+
+  ;; Allocates a zeroed tracked host buffer (0 on OOM).
+  (def- dg-halloc! ((tmp int) (sz i64)) -> int !ffi
+    (dg-track! tmp 1360 1368 (cu/c-calloc 1 (fx+ sz 8)) sz))
+
+  ;; Allocates a tracked device buffer of sz bytes (0 on failure).
+  (def- dg-dalloc! ((tmp int) (sz i64)) -> int !ffi
+    (let ((r (quar/alloc! (+ tmp (cu/ENG_SCR)) 0 sz)))
+      (if (fx= (car r) 0) (dg-track! tmp 1344 1352 (cdr r) sz) 0)))
+
+  ;; Frees every tracked pointer in the list at (loff, coff) using freer-kind (0 = device through the process quarantine
+  ;; of device 0 with its exact recorded size, so a failed cuMemFree retains the allocation instead of orphaning it,
+  ;; 1 = host).
+  (def- dg-free-list! ((tmp int) (loff i64) (coff i64) (kind i64) (i i64)) -> i64 !ffi
+    (let ((lst (ffi-read-u64 tmp loff)))
+      (if (or (= lst 0) (fx>= i (ffi-read-i32 tmp coff))) (progn (cu/c-free lst) 0)
+        (progn
+          (if (fx= kind 0)
+            (quar/free-q! (+ tmp (cu/ENG_SCR)) 0 (ffi-read-u64 lst (fx* i 16)) (ffi-read-i64-fx lst (fx+ (fx* i 16) 8)))
+            (cu/c-free (ffi-read-u64 lst (fx* i 16))))
+          (dg-free-list! tmp loff coff kind (fx+ i 1))))))
+
+  ;; Returns deterministic asymmetric value ((i*37 + seed*101 + 11) mod 251 - 125) / 64 as f64.
+  (def- dg-val ((i i64) (seed i64)) -> f64
+    (f64/ (f64 (fx- (fxmod (fx+ (fx+ (fx* i 37) (fx* seed 101)) 11) 251) 125)) 64.0))
+
+  ;; Fills host f32[0..n) with dg-val(i, seed) * scale + off.
+  (def- fill-f32! ((hp int) (i i64) (n i64) (seed i64) (scale f64) (off f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f32 hp (fx* i 4) (f64+ (f64* (dg-val i seed) scale) off))
+             (fill-f32! hp (fx+ i 1) n seed scale off))))
+
+  ;; Fills host bf16[0..n) with bf16(dg-val(i, seed) * scale + off).
+  (def- fill-bf16! ((hp int) (scr int) (i i64) (n i64) (seed i64) (scale f64) (off f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-u16 hp (fx* i 2) (cu/f32-to-bf16-u16 scr (f64+ (f64* (dg-val i seed) scale) off)))
+             (fill-bf16! hp scr (fx+ i 1) n seed scale off))))
+
+  ;; Uploads n deterministic asymmetric f32 values (seed) to a fresh tracked device buffer; 0 on failure.
+  (def- up-f32! ((tmp int) (st int) (n i64) (seed i64) (scale f64) (off f64)) -> int !ffi
+    (let ((hp (dg-halloc! tmp (fx* n 4))) (dp (dg-dalloc! tmp (fx* n 4))))
+      (if (or (= hp 0) (= dp 0)) 0
+        (progn (fill-f32! hp 0 n seed scale off)
+               (if (fx= (cu/cu-htod-sync tmp dp hp (fx* n 4)) 0) dp 0)))))
+
+  ;; Uploads n deterministic asymmetric bf16 values (seed) to a fresh tracked device buffer; 0 on failure.
+  (def- up-bf16! ((tmp int) (st int) (n i64) (seed i64) (scale f64) (off f64)) -> int !ffi
+    (let ((hp (dg-halloc! tmp (fx* n 2))) (dp (dg-dalloc! tmp (fx* n 2))))
+      (if (or (= hp 0) (= dp 0)) 0
+        (progn (fill-bf16! hp (+ tmp (cu/ENG_SCR)) 0 n seed scale off)
+               (if (fx= (cu/cu-htod-sync tmp dp hp (fx* n 2)) 0) dp 0)))))
+
+  ;; Allocates a zero-initialized tracked device buffer of sz bytes; 0 on failure.
+  (def- zero-dev! ((tmp int) (st int) (sz i64)) -> int !ffi
+    (let ((dp (dg-dalloc! tmp sz)))
+      (if (or (= dp 0) (not (fx= (cu/cu-memset-async dp 0 sz st) 0))) 0 dp)))
+
+  ;; Uploads a block-table entry list (3 mapped logical blocks -> physical 2,0,1) for seq_slot 0 to a device buffer.
+  (def- up-block-table! ((tmp int) (st int)) -> int !ffi
+    (let ((hp (dg-halloc! tmp 10240)) (dp (dg-dalloc! tmp 10240)))
+      (if (or (= hp 0) (= dp 0)) 0
+        (progn (ffi-write-i32 hp 0 2) (ffi-write-i32 hp 4 0) (ffi-write-i32 hp 8 1)
+               (if (fx= (cu/cu-htod-sync tmp dp hp 10240) 0) dp 0)))))
+
+  ;; Uploads an AsStepDesc with num_tokens = m, token_pos = {0, 17, 33, ...}, token_seq_slot = 0; 0 on failure.
+  (def- up-desc! ((tmp int) (st int) (m i64)) -> int !ffi
+    (let ((hp (dg-halloc! tmp (cu/AS_STEP_DESC_BYTES))) (dp (dg-dalloc! tmp (cu/AS_STEP_DESC_BYTES))))
+      (if (or (= hp 0) (= dp 0)) 0
+        (progn
+          (ffi-write-i32 hp 8 m)
+          (ffi-write-i32 hp 16492 0) (ffi-write-i32 hp 16496 17) (ffi-write-i32 hp 16500 33)
+          (if (fx= (cu/cu-htod-sync tmp dp hp (cu/AS_STEP_DESC_BYTES)) 0) dp 0)))))
+
+  ;; Drains the stream, then copies nbytes from da and db to host with SYNCHRONOUS DtoH and returns 0 iff identical
+  ;; AND da is not all zero; 1 on mismatch, 2 when the data is all zero (dead test data), negative on driver errors.
+  ;; A failed drain returns -4 and touches no host buffer (the session end then quarantines everything).
+  (def- same-nonzero? ((tmp int) (st int) (da int) (db int) (nbytes i64)) -> i64 !ffi
+    (let ((ha (dg-halloc! tmp nbytes)) (hb (dg-halloc! tmp nbytes)))
+      (if (or (= ha 0) (= hb 0)) -3
+        (let* ((c0 (cu/cu-stream-sync st))
+               (c1 (if (fx= c0 0) (cu/cu-dtoh-sync ha da nbytes) c0))
+               (sr (if (fx= c1 0) (cu/cu-dtoh-sync hb db nbytes) c1)))
+          (cond
+            ((not (fx= sr 0)) -4)
+            ((not (fx= (bytes-diff ha hb 0 nbytes) 0)) 1)
+            ((fx= (bytes-nonzero ha 0 nbytes 0) 0) 2)
+            (t 0))))))
+
+  ;; Returns 0 iff host byte buffers a and b are identical over [i..n).
+  (def- bytes-diff ((a int) (b int) (i i64) (n i64)) -> i64 !ffi
+    (cond ((fx>= i n) 0)
+          ((not (fx= (ffi-read-u8 a i) (ffi-read-u8 b i))) 1)
+          (t (bytes-diff a b (fx+ i 1) n))))
+
+  ;; Counts non-zero bytes in a[i..n).
+  (def- bytes-nonzero ((a int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc (bytes-nonzero a (fx+ i 1) n (if (fx= (ffi-read-u8 a i) 0) acc (fx+ acc 1)))))
+
+  ;; Ceil division for positive b.
+  (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Launches the fused split-K reduce + residual add + RMSNorm kernel: BF16 output into o-bf, or FP16 into o-f16 when
+  ;; o-f16 != 0 (the other output pointer is a valid scratch buffer that is never the live one).
+  (def- launch-rms-fused ((tmp int) (mc int) (st int) (m i64) (h i64) (sk i64)
+                          (dr int) (o-bf int) (o-f16 int) (dp int) (dw int) (dd int)) -> i64 !ffi
+    (progn
+      (cu/karg-u64 tmp 0 dr) (cu/karg-u64 tmp 1 o-bf) (cu/karg-u64 tmp 2 o-f16)
+      (cu/karg-u64 tmp 3 dp) (cu/karg-u64 tmp 4 dw) (cu/karg-u64 tmp 5 dd)
+      (cu/karg-i32 tmp 6 m) (cu/karg-i32 tmp 7 h) (cu/karg-i32 tmp 8 sk) (cu/karg-f32 tmp 9 0.00001)
+      (cu/klaunch tmp mc "k_splitk_reduce_add_rmsnorm" m 1 1 256 1 1 0 st)))
+
+  ;; Unfused reference: marlin split-K reduce into dpbf, then k_add_rmsnorm into o-bf / o-f16.
+  (def- launch-rms-unfused ((tmp int) (mc int) (st int) (m i64) (h i64) (sk i64)
+                            (dr int) (o-bf int) (o-f16 int) (dp int) (dpbf int) (dw int) (dd int)) -> i64 !ffi
+    (let ((l2 (progn
+                (cu/karg-u64 tmp 0 dpbf) (cu/karg-u64 tmp 1 dp) (cu/karg-u64 tmp 2 dd)
+                (cu/karg-i32 tmp 3 m) (cu/karg-i32 tmp 4 h) (cu/karg-i32 tmp 5 sk)
+                (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv h 256) m 1 256 1 1 0 st))))
+      (if (not (fx= l2 0)) l2
+        (progn
+          (cu/karg-u64 tmp 0 o-bf) (cu/karg-u64 tmp 1 o-f16) (cu/karg-u64 tmp 2 dr)
+          (cu/karg-u64 tmp 3 dpbf) (cu/karg-u64 tmp 4 dw) (cu/karg-u64 tmp 5 dd)
+          (cu/karg-i32 tmp 6 h) (cu/karg-f32 tmp 7 0.00001)
+          (cu/klaunch tmp mc "k_add_rmsnorm" m 1 1 256 1 1 0 st)))))
+
+  ;; Fused split-K + residual add + RMSNorm vs unfused (marlin reduce -> add_rmsnorm) for hidden size h and a BF16
+  ;; (f16 = nil) or FP16 (f16 = t) normalized output: compares the live norm_out buffer AND the updated residual.
+  (def- chk-add-rmsnorm ((tmp int) (mc int) (st int) (h i64) (f16 bool)) -> i64 !ffi
+    (let* ((m 3) (sk 4) (nb (fx* (fx* m h) 2))
+           (dd (up-desc! tmp st m))
+           (dp (up-f32! tmp st (fx* (fx* sk m) h) 1 1.0 0.0))
+           (dw (up-bf16! tmp st h 2 0.25 1.0))
+           (dr1 (up-bf16! tmp st (fx* m h) 3 1.0 0.3))
+           (dr2 (up-bf16! tmp st (fx* m h) 3 1.0 0.3))
+           (do1 (zero-dev! tmp st nb)) (do2 (zero-dev! tmp st nb))
+           (of1 (zero-dev! tmp st nb)) (of2 (zero-dev! tmp st nb))
+           (dpbf (zero-dev! tmp st nb)))
+      (if (or (= dd 0) (= dp 0) (= dw 0) (= dr1 0) (= dr2 0) (= do1 0) (= do2 0) (= of1 0) (= of2 0) (= dpbf 0)) -10
+        (let* ((l1 (launch-rms-fused tmp mc st m h sk dr1 do1 (if f16 of1 0) dp dw dd))
+               (l3 (if (fx= l1 0) (launch-rms-unfused tmp mc st m h sk dr2 do2 (if f16 of2 0) dp dpbf dw dd) l1)))
+          (if (not (fx= l3 0)) -4
+            (let ((a (if f16 (same-nonzero? tmp st of1 of2 nb) (same-nonzero? tmp st do1 do2 nb))))
+              (if (not (fx= a 0)) a (same-nonzero? tmp st dr1 dr2 nb))))))))
+
+  ;; Fused split-K SwiGLU vs unfused (marlin reduce -> k_silu_mul) for an FP16 (f16 = t) or BF16 (f16 = nil) output.
+  (def- chk-silu ((tmp int) (mc int) (st int) (f16 bool)) -> i64 !ffi
+    (let* ((m 3) (ffn 512) (ffn2 1024) (sk 4) (ob (fx* (fx* m ffn) 2))
+           (dd (up-desc! tmp st m))
+           (dp (up-f32! tmp st (fx* (fx* sk m) ffn2) 5 1.0 0.0))
+           (dgu (zero-dev! tmp st (fx* (fx* m ffn2) 2)))
+           (o1 (zero-dev! tmp st ob))
+           (o2 (zero-dev! tmp st ob)))
+      (if (or (= dd 0) (= dp 0) (= dgu 0) (= o1 0) (= o2 0)) -10
+        (let* ((l1 (progn
+                     (cu/karg-u64 tmp 0 (if f16 0 o1)) (cu/karg-u64 tmp 1 (if f16 o1 0))
+                     (cu/karg-u64 tmp 2 dp) (cu/karg-u64 tmp 3 dd)
+                     (cu/karg-i32 tmp 4 m) (cu/karg-i32 tmp 5 ffn) (cu/karg-i32 tmp 6 sk)
+                     (cu/klaunch tmp mc "k_splitk_reduce_silu_f16" (cdiv ffn 256) m 1 256 1 1 0 st)))
+               (l2 (if (fx= l1 0)
+                     (progn
+                       (cu/karg-u64 tmp 0 dgu) (cu/karg-u64 tmp 1 dp) (cu/karg-u64 tmp 2 dd)
+                       (cu/karg-i32 tmp 3 m) (cu/karg-i32 tmp 4 ffn2) (cu/karg-i32 tmp 5 sk)
+                       (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv ffn2 256) m 1 256 1 1 0 st))
+                     l1))
+               (l3 (if (fx= l2 0)
+                     (progn
+                       (cu/karg-u64 tmp 0 (if f16 0 o2)) (cu/karg-u64 tmp 1 (if f16 o2 0))
+                       (cu/karg-u64 tmp 2 dgu) (cu/karg-u64 tmp 3 dd)
+                       (cu/karg-i32 tmp 4 ffn) (cu/karg-i32 tmp 5 0) (cu/karg-i32 tmp 6 0)
+                       (cu/klaunch tmp mc "k_silu_mul" (cdiv ffn 256) m 1 256 1 1 0 st))
+                     l2)))
+          (if (not (fx= l3 0)) -4 (same-nonzero? tmp st o1 o2 ob))))))
+
+  ;; Fused split-K reduce + (optional) QK-Norm + RoPE + paged-KV scatter vs unfused (marlin reduce ->
+  ;; k_qknorm_rope_kv_scatter); compares q_out AND the whole KV layer. qkn selects QK-Norm weights vs NULL.
+  (def- chk-rope-kv ((tmp int) (mc int) (st int) (qkn bool)) -> i64 !ffi
+    (let* ((m 3) (nq 4) (nkv 2) (sk 4) (qkv-w 1024) (kvb (fx* (fx* 3 nkv) 8192))
+           (dd (up-desc! tmp st m))
+           (bt (up-block-table! tmp st))
+           (dp (up-f32! tmp st (fx* (fx* sk m) qkv-w) 7 1.0 0.0))
+           (qw (if qkn (up-bf16! tmp st 128 8 0.25 1.0) 0))
+           (kw (if qkn (up-bf16! tmp st 128 9 0.25 1.0) 0))
+           (inv (up-f32! tmp st 64 10 0.01 0.02))
+           (q1 (zero-dev! tmp st (fx* (fx* m (fx* nq 128)) 2)))
+           (q2 (zero-dev! tmp st (fx* (fx* m (fx* nq 128)) 2)))
+           (kv1 (zero-dev! tmp st kvb))
+           (kv2 (zero-dev! tmp st kvb))
+           (qkv (zero-dev! tmp st (fx* (fx* m qkv-w) 2))))
+      (if (or (= dd 0) (= bt 0) (= dp 0) (= inv 0) (= q1 0) (= q2 0) (= kv1 0) (= kv2 0) (= qkv 0)
+              (and qkn (or (= qw 0) (= kw 0))))
+        -10
+        (let* ((l1 (progn
+                     (cu/karg-u64 tmp 0 q1) (cu/karg-u64 tmp 1 kv1) (cu/karg-u64 tmp 2 dp) (cu/karg-u64 tmp 3 qw)
+                     (cu/karg-u64 tmp 4 kw) (cu/karg-u64 tmp 5 inv) (cu/karg-u64 tmp 6 bt) (cu/karg-u64 tmp 7 dd)
+                     (cu/karg-i32 tmp 8 m) (cu/karg-i32 tmp 9 nq) (cu/karg-i32 tmp 10 nkv) (cu/karg-i32 tmp 11 sk)
+                     (cu/karg-f32 tmp 12 0.00001)
+                     (cu/klaunch tmp mc "k_splitk_reduce_rope_kv_scatter" m (fx+ nq nkv) 1 64 1 1 0 st)))
+               (l2 (if (fx= l1 0)
+                     (progn
+                       (cu/karg-u64 tmp 0 qkv) (cu/karg-u64 tmp 1 dp) (cu/karg-u64 tmp 2 dd)
+                       (cu/karg-i32 tmp 3 m) (cu/karg-i32 tmp 4 qkv-w) (cu/karg-i32 tmp 5 sk)
+                       (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv qkv-w 256) m 1 256 1 1 0 st))
+                     l1))
+               (l3 (if (fx= l2 0)
+                     (progn
+                       (cu/karg-u64 tmp 0 q2) (cu/karg-u64 tmp 1 kv2) (cu/karg-u64 tmp 2 qkv) (cu/karg-u64 tmp 3 qw)
+                       (cu/karg-u64 tmp 4 kw) (cu/karg-u64 tmp 5 inv) (cu/karg-u64 tmp 6 bt) (cu/karg-u64 tmp 7 dd)
+                       (cu/karg-i32 tmp 8 nq) (cu/karg-i32 tmp 9 nkv) (cu/karg-f32 tmp 10 0.00001) (cu/karg-i32 tmp 11 0)
+                       (cu/klaunch tmp mc "k_qknorm_rope_kv_scatter" m (fx+ nq nkv) 1 64 1 1 0 st))
+                     l2)))
+          (if (not (fx= l3 0)) -4
+            (let ((a (same-nonzero? tmp st q1 q2 (fx* (fx* m (fx* nq 128)) 2))))
+              (if (not (fx= a 0)) a (same-nonzero? tmp st kv1 kv2 kvb))))))))
+
+  ;; Runs every fused-epilogue variant advertised by alien_serve_cuda.h, first failure wins:
+  ;; RMSNorm H=4096 and H=8192 x BF16 and FP16 outputs (4), SwiGLU FP16 and BF16 outputs (2), RoPE+KV scatter
+  ;; with and without QK-Norm (2) -- all on non-zero asymmetric inputs.
+  (def- run-all-checks ((tmp int) (mc int) (st int)) -> i64 !ffi
+    (let* ((r1 (chk-add-rmsnorm tmp mc st 4096 nil))
+           (r2 (if (fx= r1 0) (chk-add-rmsnorm tmp mc st 4096 t) r1))
+           (r3 (if (fx= r2 0) (chk-add-rmsnorm tmp mc st 8192 nil) r2))
+           (r4 (if (fx= r3 0) (chk-add-rmsnorm tmp mc st 8192 t) r3))
+           (r5 (if (fx= r4 0) (chk-silu tmp mc st t) r4))
+           (r6 (if (fx= r5 0) (chk-silu tmp mc st nil) r5))
+           (r7 (if (fx= r6 0) (chk-rope-kv tmp mc st t) r6)))
+      (if (fx= r7 0) (chk-rope-kv tmp mc st nil) r7)))
+
+  ;; Opens a diagnostic session: init, tmp record, free lists, caller-context save, the device-0 quarantine reservation
+  ;; (before any GPU allocation), device-0 primary context, stream (its quarantine record reserved first), and pinned core
+  ;; module. Returns
+  ;; (list tmp prev-ctx mc stream) or nil (fully rolled back).
+  (def- dg-begin () -> any !ffi
+    (if (not (fx= (cu/cu-init) 0)) nil
+      (let ((tmp (cu/c-aligned-alloc64 (cu/ENG_BYTES))))
+        (if (= tmp 0) nil
+          (let* ((scr (+ tmp (cu/ENG_SCR)))
+                 (pg (cu/cu-ctx-get (+ scr (cu/ENG_SCR_GUARD))))
+                 (fl-d (cu/c-calloc (DG_LIST_CAP) 16))
+                 (fl-h (cu/c-calloc (DG_LIST_CAP) 16))
+                 (rsv-r (quar/reserve-dev! 0)))
+            (ffi-write-u64 tmp 1344 fl-d) (ffi-write-u64 tmp 1360 fl-h)
+            (if (or (not (fx= (car pg) 0)) (= fl-d 0) (= fl-h 0) (not (fx= rsv-r 0)))
+              (progn
+                (if (fx= rsv-r 0) (quar/release-dev! 0) nil)
+                (cu/c-free fl-d) (cu/c-free fl-h) (cu/c-free tmp) nil)
+              (let* ((ctx-r (cu/cu-prim-retain scr 0))
+                     (set-r (if (fx= (car ctx-r) 0) (cu/cu-ctx-set (cdr ctx-r)) -1))
+                     (maj-r (if (fx= set-r 0) (cu/cu-dev-attr scr 75 0) (cons -1 0)))
+                     (min-r (if (fx= (car maj-r) 0) (cu/cu-dev-attr scr 76 0) (cons -1 0)))
+                     (st-r (if (fx= (car min-r) 0) (quar/stream-new! scr 0) (cons -1 0))))
+                (if (not (fx= (car st-r) 0))
+                  (let ((rr (if (fx= set-r 0) (cu/cu-ctx-set (cdr pg)) 0)))
+                    ;; The caller's context is restored ONLY when the primary context was installed (set-r == 0); when that
+                    ;; restore fails the primary context may still be current, so its release is forfeited.
+                    (if (and (fx= (car ctx-r) 0) (fx= rr 0)) (quar/release-ref! 0) nil)
+                    (quar/release-dev! 0)
+                    (cu/c-free fl-d) (cu/c-free fl-h) (cu/c-free tmp) nil)
+                  (let* ((is90 (and (fx= (cdr maj-r) 9) (fx= (cdr min-r) 0)))
+                         (mc (cu/as-drv-pin-mod (if is90 4 1) (ptx/as-core-ptx-str (if is90 'sm_90a 'sm_80)) (cdr st-r))))
+                    (list tmp (cdr pg) mc (cdr st-r)))))))))))
+
+  ;; Closes a diagnostic session. The stream is drained FIRST: when the drain fails, or an upload's NULL-stream fence
+  ;; failed (the session record was quarantined by cu-htod-sync), nothing is released (device buffers, host buffers,
+  ;; stream, primary context and the session record are quarantined) and the result is -24.
+  ;; After a clean drain every buffer is freed, the stream destroyed (a failed cuStreamDestroy moves the stream into its reserved
+  ;; quarantine record) and the primary context released, and the
+  ;; caller's context restored: a failed restore forfeits the primary-context release and turns a non-negative result
+  ;; into -23. The caller's context is restored on every path.
+  (def- dg-end ((ses any) (rc i64)) -> i64 !ffi
+    (let* ((tmp (nth 0 ses)) (st (nth 3 ses))
+           (sr (cu/cu-stream-sync st)))
+      (if (or (not (fx= sr 0)) (cu/quarantined? tmp))
+        (progn (cu/cu-ctx-set (nth 1 ses)) -24)
+        (progn
+          (quar/drain! (+ tmp (cu/ENG_SCR)) 0)
+          (dg-free-list! tmp 1344 1352 0 0)
+          (dg-free-list! tmp 1360 1368 1 0)
+          (quar/stream-del! (+ tmp (cu/ENG_SCR)) 0 st)
+          (let ((rr (cu/cu-ctx-set (nth 1 ses))))
+            (if (fx= rr 0) (quar/release-ref! 0) nil)
+            (quar/release-dev! 0)
+            (cu/c-free tmp)
+            (if (and (not (fx= rr 0)) (fx>= rc 0)) -23 rc))))))
+
+  ;; Real Gate A fused epilogue verification: executes each fused split-K epilogue against its unfused
+  ;; reference on deterministic non-zero asymmetric BF16/FP32 data and compares bit-for-bit (0 = all identical).
+  (def as-launch-verify-fused-epilogues () -> i64 !ffi
+    (let ((ses (dg-begin)))
+      (if (null ses) -1
+        (let ((rc (if (<= (nth 2 ses) 0) -2
+                    (run-all-checks (nth 0 ses) (nth 2 ses) (nth 3 ses)))))
+          (dg-end ses rc)))))
+
+  ;; Copies sampling parameters for rows [r..nr) into AsStepDesc host buffer hd.
+  (def- fill-sample-desc! ((hd int) (r i64) (nr i64) (tmp int) (tp int) (tk int) (sd int) (ap int)) -> i64 !ffi
+    (if (fx>= r nr) 0
+      (progn
+        (ffi-write-f32 hd (fx+ 72812 (fx* r 4)) (ffi-read-f32 tmp (fx* r 4)))
+        (ffi-write-f32 hd (fx+ 73836 (fx* r 4)) (ffi-read-f32 tp (fx* r 4)))
+        (ffi-write-i32 hd (fx+ 74860 (fx* r 4)) (ffi-read-i32 tk (fx* r 4)))
+        (ffi-write-u64 hd (fx+ 75888 (fx* r 8)) (ffi-read-u64 sd (fx* r 8)))
+        (ffi-write-i32 hd (fx+ 77936 (fx* r 4)) (ffi-read-i32 ap (fx* r 4)))
+        (fill-sample-desc! hd (fx+ r 1) nr tmp tp tk sd ap))))
+
+  ;; Uploads logits + AsStepDesc, runs k_sample_rows_tp_finite, and copies the sampled ids back (session body).
+  (def- sample-body ((tmp int) (mc int) (st int) (lg int) (nr i64) (v i64) (tmp-p int) (tp-p int) (tk-p int)
+                     (sd-p int) (ap-p int) (out int)) -> i64 !ffi
+    (let* ((lb (fx* (fx* nr v) 2)) (ob (fx* nr 4))
+           (hd (dg-halloc! tmp (cu/AS_STEP_DESC_BYTES)))
+           (dlg (dg-dalloc! tmp lb))
+           (dd (dg-dalloc! tmp (cu/AS_STEP_DESC_BYTES)))
+           (d-out (dg-dalloc! tmp ob)))
+      (if (or (= hd 0) (= dlg 0) (= dd 0) (= d-out 0)) -20
+        (progn
+          (ffi-write-i32 hd 20 nr)
+          (fill-sample-desc! hd 0 nr tmp-p tp-p tk-p sd-p ap-p)
+          ;; The caller-owned logits (lg) and out buffers are only ever touched by SYNCHRONOUS copies, so a failure can
+          ;; never leave a DMA in flight against memory the caller is about to free.
+          (let* ((u0 (cu/cu-htod-sync tmp dlg lg lb))
+                 (u1 (if (fx= u0 0) (cu/cu-htod-sync tmp dd hd (cu/AS_STEP_DESC_BYTES)) u0))
+                 (lr (if (fx= u1 0)
+                       (progn
+                         (cu/karg-u64 tmp 0 d-out) (cu/karg-u64 tmp 1 dlg) (cu/karg-u64 tmp 2 dd) (cu/karg-i32 tmp 3 v)
+                         (cu/klaunch tmp mc "k_sample_rows_tp_finite" nr 1 1 256 1 1 0 st))
+                       u1))
+                 (sr (if (fx= lr 0) (cu/cu-stream-sync st) lr))
+                 (dr (if (fx= sr 0) (cu/cu-dtoh-sync out d-out ob) sr)))
+            (if (fx= dr 0) 0 -20))))))
+
+  ;; Real Gate A adversarial sampler certification: retains ctx on dev 0, uploads logits_bf16 + full AsStepDesc
+  ;; (temp/top_p/top_k/seed/abs_pos), launches k_sample_rows_tp_finite, copies DtoH, and restores the caller's context.
+  (def as-launch-test-sample-rows ((lg int) (nr i64) (v i64) (tmp-p int) (tp-p int) (tk-p int)
+                                   (sd-p int) (ap-p int) (out int)) -> i64 !ffi
+    (let ((ses (dg-begin)))
+      (if (null ses) -21
+        (let ((rc (if (<= (nth 2 ses) 0) -20
+                    (sample-body (nth 0 ses) (nth 2 ses) (nth 3 ses) lg nr v tmp-p tp-p tk-p sd-p ap-p out))))
+          (dg-end ses rc))))))
