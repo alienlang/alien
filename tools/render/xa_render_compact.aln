@@ -1503,6 +1503,441 @@
                 (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
 
+;; Insert a header banner into rendered Alien-H text while keeping any leading `#!` shebang on line 1.
+(def- xar-alien-h-insert-banner ((out str) (hdr str)) -> str
+  (let ((n (len out)))
+    (if (and (fx>= n 2) (fx= (at out 0) 35) (fx= (at out 1) 33))
+      (let ((nl (string-find out "\n" 0)))
+        (if (fx< nl 0)
+          (cat out "\n" hdr)
+          (cat (sub out 0 (fx+ nl 1)) hdr "\n" (sub out (fx+ nl 1) n))))
+      (cat hdr "\n" out))))
+
+;; Register one `(type ...)`, `(struct ...)`, `(defstruct ...)`, or `(data ...)` declaration header into `stbl`
+;; in O(1) without touching variant fields or impl tables (dotted-list-safe).
+(def- xar-alien-h-reg-type-hdr (f (is-alias bool) stbl mod-pfx)
+  (bind (_tsym traw tps) (xar-split-type-hdr (cadr f))
+    (let* ((tlow (string-downcase traw))
+           (key (if (null mod-pfx) tlow (cat mod-pfx "/" tlow)))
+           (st0 (put (put stbl (cat "__type_" key) t)
+                     (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t))
+           (st1 (if (and is-alias (null tps) (pairp (cddr f)))
+                  (put st0 (cat "__type_target_" key) (car (cddr f)))
+                  st0))
+           (st2 (cond
+                  ((null tps) st1)
+                  (is-alias (put st1 (cat "__type_tparams_" key) tps))
+                  (t (xar-add-tparams-map tps (put st1 (cat "__type_tparams_" key) tps))))))
+      (xar-mod-put-def st2 mod-pfx tlow))))
+
+;; Register generated `<struct>-<field>` getters and `<struct>-with-<field>` updaters in an inline
+;; module's definition set (dotted-list-safe).
+(def- xar-alien-h-reg-struct-fields (flds (slow str) mdefs)
+  (if (not (pairp flds))
+    mdefs
+    (let* ((fld (car flds))
+           (fsym (cond
+                   ((symbolp fld) fld)
+                   ((and (pairp fld) (symbolp (car fld))) (car fld))
+                   (t nil))))
+      (if (null fsym)
+        (xar-alien-h-reg-struct-fields (cdr flds) slow mdefs)
+        (let ((fn (string-downcase (str fsym))))
+          (xar-alien-h-reg-struct-fields (cdr flds) slow
+            (put (put mdefs (cat slow "-" fn) t) (cat slow "-with-" fn) t)))))))
+
+;; Register `<variant>-<field>` accessors for one ADT variant in an inline module's definition set
+;; (dotted-list-safe).
+(def- xar-alien-h-reg-var-fields (flds (vlow str) mdefs)
+  (if (not (pairp flds))
+    mdefs
+    (let* ((fld (car flds))
+           (fsym (cond
+                   ((symbolp fld) fld)
+                   ((and (pairp fld) (symbolp (car fld))) (car fld))
+                   (t nil))))
+      (if (null fsym)
+        (xar-alien-h-reg-var-fields (cdr flds) vlow mdefs)
+        (xar-alien-h-reg-var-fields (cdr flds) vlow
+          (put mdefs (cat vlow "-" (string-downcase (str fsym))) t))))))
+
+;; Register each variant name (plus generated `-p` predicate and `<variant>-<field>` accessors in
+;; inline modules) of a `(data ...)` declaration in `stbl` (dotted-list-safe, O(|variants + fields|)).
+(def- xar-alien-h-reg-data-vars (variants stbl mod-pfx)
+  (if (not (pairp variants))
+    stbl
+    (let* ((v (car variants))
+           (vsym (cond
+                   ((symbolp v) v)
+                   ((and (pairp v) (symbolp (car v))) (car v))
+                   (t nil))))
+      (if (null vsym)
+        (xar-alien-h-reg-data-vars (cdr variants) stbl mod-pfx)
+        (let* ((vlow (string-downcase (str vsym)))
+               (key (if (null mod-pfx) vlow (cat mod-pfx "/" vlow)))
+               (s0 (put (put (put stbl key nil) (cat "__type_" key) t)
+                        (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t))
+               (s1 (if (null mod-pfx)
+                     s0
+                     (let* ((md0 (map-get-or s0 (cat "__mod_defs_" mod-pfx) (map)))
+                            (md1 (put (put md0 vlow t) (cat vlow "-p") t))
+                            (md2 (if (pairp v) (xar-alien-h-reg-var-fields (cdr v) vlow md1) md1)))
+                       (put s0 (cat "__mod_defs_" mod-pfx) md2)))))
+          (xar-alien-h-reg-data-vars (cdr variants) s1 mod-pfx))))))
+
+;; Register generated struct constructors/predicates/accessors (supporting both flat `(struct S (x T) ...)`
+;; and grouped `(struct S ((x T) ...))` layouts) or data `-p` predicate in `__mod_defs_<mpfx>` (dotted-list-safe).
+(def- xar-alien-h-reg-mod-type-gen (f (is-struct bool) stbl mod-pfx)
+  (if (null mod-pfx)
+    stbl
+    (bind (_tsym traw _tps) (xar-split-type-hdr (cadr f))
+      (let* ((tlow (string-downcase traw))
+             (md0 (map-get-or stbl (cat "__mod_defs_" mod-pfx) (map)))
+             (md1 (put md0 (cat tlow "-p") t))
+             (md2 (if is-struct
+                    (let* ((r2 (cddr f))
+                           (flds (if (and (pairp r2) (null (cdr r2)) (pairp (car r2)))
+                                   (let ((f0 (car r2)))
+                                     (cond
+                                       ((pairp (car f0)) f0)
+                                       ((xar-proper-list-p f0) (xar-struct-fields f stbl))
+                                       (t r2)))
+                                   r2)))
+                      (xar-alien-h-reg-struct-fields flds tlow (put md1 (cat "make-" tlow) t)))
+                    md1)))
+        (put stbl (cat "__mod_defs_" mod-pfx) md2)))))
+
+;; Index one heavy module's exported/defined member names into the global inverted index `ebys`
+;; (`sym -> (count . mod-list)`) once per module so bare `(import M)` stays O(1) per importer.
+(def- xar-alien-h-index-mod-syms (ks (mpfx str) ebys)
+  (if (not (pairp ks))
+    ebys
+    (let* ((sym (car ks))
+           (prev (get ebys sym))
+           (nentry (if (null prev) (cons 1 (list mpfx)) (cons (fx+ (car prev) 1) (cons mpfx (cdr prev))))))
+      (xar-alien-h-index-mod-syms (cdr ks) mpfx (put ebys sym nentry)))))
+
+;; Single-pass O(N), dotted-list-safe type/module/trait header collector for Alien-H stats so
+;; `xar-split-ret-refinement-tp` has exact type & module resolution context without running `xar-prescan`.
+;; Modules with `<= 64` effective members are tagged `__ah_msmall_` for O(1) direct apply on bare import;
+;; empty modules add nothing; heavy modules (`> 64`) are indexed once in `__ah_ebys`.
+(def- xar-alien-h-type-hdrs (forms stbl mod-pfx)
+  (if (not (pairp forms))
+    stbl
+    (let* ((f (car forms))
+           (rem (cdr forms)))
+      (if (not (and (pairp f) (symbolp (car f))))
+        (xar-alien-h-type-hdrs rem stbl mod-pfx)
+        (let ((hn (str (car f))))
+          (cond
+            ((and (equal hn "module") (pairp (cdr f)) (symbolp (cadr f)))
+             (let* ((mpfx (string-downcase (str (cadr f))))
+                    (mroot (car (xar-split-dot-loop mpfx 0 (len mpfx) 0 nil)))
+                    (s0 (put (put stbl (cat "__inline_mod_" mpfx) t)
+                             (cat "__inline_mod_root_" mroot) t))
+                    (s1 (xar-alien-h-type-hdrs (cddr f) s0 mpfx))
+                    (s2 (xar-prescan-expand-trait-exps s1 mpfx))
+                    (exps (get s2 (cat "__mod_exps_" mpfx)))
+                    (mset (if (not (null exps)) exps (get s2 (cat "__mod_defs_" mpfx))))
+                    (ks (if (null mset) nil (map-keys mset)))
+                    (klen (length ks))
+                    (s3 (cond
+                          ((fx<= klen 0) s2)
+                          ((fx<= klen 64) (put s2 (cat "__ah_msmall_" mpfx) ks))
+                          (t (put (put (put s2 (cat "__ah_msmall_" mpfx) nil) (cat "__ah_mheavy_" mpfx) t) "__ah_ebys"
+                               (xar-alien-h-index-mod-syms ks mpfx (map-get-or s2 "__ah_ebys" (map))))))))
+               (xar-alien-h-type-hdrs rem s3 mod-pfx)))
+            ((and (equal hn "export") (not (null mod-pfx)) (xar-proper-list-p f))
+             (xar-alien-h-type-hdrs rem (xar-prescan-mod-exps (cdr f) stbl mod-pfx) mod-pfx))
+            ((xar-trait-form-p f)
+             (xar-alien-h-type-hdrs rem (xar-prescan-trait f stbl (map) mod-pfx) mod-pfx))
+            ((xar-t21a-newtype-form-p f)
+             (xar-alien-h-type-hdrs rem (xar-t21a-prescan-newtype f stbl (map) mod-pfx) mod-pfx))
+            ((and (not (null mod-pfx))
+                  (or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
+                  (pairp (cdr f)) (xar-fn-hdr-p (cadr f)))
+             (bind (_fs fr _ts) (xar-split-fn-hdr (cadr f))
+               (xar-alien-h-type-hdrs rem (xar-mod-put-def stbl mod-pfx (string-downcase fr)) mod-pfx)))
+            ((and (equal hn "type") (pairp (cdr f)) (pairp (cddr f)) (xar-core-m-type-hdr-p (cadr f)))
+             (xar-alien-h-type-hdrs rem (xar-alien-h-reg-type-hdr f t stbl mod-pfx) mod-pfx))
+            ((and (xar-str-eq2 hn "defstruct" "struct") (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f)))
+             (let* ((s1 (xar-alien-h-reg-type-hdr f nil stbl mod-pfx))
+                    (s2 (xar-alien-h-reg-mod-type-gen f t s1 mod-pfx)))
+               (xar-alien-h-type-hdrs rem s2 mod-pfx)))
+            ((and (equal hn "data") (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f)))
+             (let* ((s1 (xar-alien-h-reg-type-hdr f nil stbl mod-pfx))
+                    (s2 (xar-alien-h-reg-mod-type-gen f nil s1 mod-pfx))
+                    (s3 (xar-alien-h-reg-data-vars (cddr f) s2 mod-pfx)))
+               (xar-alien-h-type-hdrs rem s3 mod-pfx)))
+            (t (xar-alien-h-type-hdrs rem stbl mod-pfx))))))))
+
+;; Record explicitly listed `:only` imported symbols with import sequence `seq` in O(|onlys|),
+;; keeping sequence numbers in a separate nested map `__ah_seq_map` so no identifier can collide with `__uq_`.
+(def- xar-alien-h-add-only (ctx smap (tm str) xs (seq i64))
+  (if (not (pairp xs))
+    (put ctx "__ah_seq_map" smap)
+    (let ((nm (string-downcase (str (car xs)))))
+      (xar-alien-h-add-only
+        (put ctx (cat "__uq_" nm) tm) (put smap nm seq) tm (cdr xs) seq))))
+
+;; Directly record a small module's (`<= 64` members) already-lowercased member strings into `ctx`
+;; and `__ah_seq_map` in O(1) without touching the heavy wildcard epoch or invalidating `__ah_rcache`.
+(def- xar-alien-h-add-small-strs (ctx smap (tm str) ks (seq i64))
+  (if (not (pairp ks))
+    (put ctx "__ah_seq_map" smap)
+    (let ((nm (car ks)))
+      (xar-alien-h-add-small-strs
+        (put ctx (cat "__uq_" nm) tm) (put smap nm seq) tm (cdr ks) seq))))
+
+;; Apply an `(import ...)` form to `mod-ctx`: O(1) direct-apply for light modules (`<= 64`),
+;; O(1) no-op for empty/external modules, O(1) append for heavy modules (`> 64`, deduplicated on
+;; demand before scanning via `xar-alien-h-compact-wlist`), and O(|:only|) for explicit `:only` filters.
+(def- xar-alien-h-apply-import (ctx f stbl)
+  (if (not (and (xar-proper-list-p f) (pairp (cdr f)) (symbolp (cadr f))))
+    ctx
+    (let ((tm (string-downcase (str (cadr f))))
+          (seq (fx+ (map-get-or ctx "__ah_seq" 0) 1)))
+      (bind (has-al alias has-on onlys)
+        (xar-parse-import-opts (cddr f) nil nil nil nil)
+        (let* ((apfx (if has-al (string-downcase (str alias)) tm))
+               (c1 (put (put ctx (cat "__al_" apfx) tm) "__ah_seq" seq)))
+          (cond
+            (has-al c1)
+            ((and has-on (xar-proper-list-p onlys))
+             (xar-alien-h-add-only c1 (map-get-or c1 "__ah_seq_map" (map)) tm onlys seq))
+            (t
+             (let ((sks (get stbl (cat "__ah_msmall_" tm))))
+               (cond
+                 ((not (null sks))
+                  (xar-alien-h-add-small-strs c1 (map-get-or c1 "__ah_seq_map" (map)) tm sks seq))
+                 ((not (has stbl (cat "__ah_mheavy_" tm))) c1)
+                 (t
+                  (let* ((wmap (map-get-or c1 "__ah_wild_map" (map)))
+                         (wlist (map-get-or c1 "__ah_wild_list" nil))
+                         (wuniq (map-get-or c1 "__ah_wild_uniq" 0))
+                         (nwuniq (if (has wmap tm) wuniq (fx+ wuniq 1))))
+                    (put (put (put (put c1 "__ah_wild_map" (put wmap tm seq))
+                                   "__ah_wild_list" (cons (cons tm seq) wlist))
+                              "__ah_wild_uniq" nwuniq)
+                         "__ah_wild_last_seq" seq))))))))))))
+
+;; Compact the newest-first prefix (`seq > cseq`) of `wlist` against `wmap` so every distinct heavy
+;; module appears at most once in the prefix (pass `cseq = 0` for full deduplication down to `wuniq`
+;; entries), returning `(values compacted-wlist kept-count)`.
+(def- xar-alien-h-compact-wlist (wlist wmap (cseq i64) acc (kept i64))
+  (if (or (not (pairp wlist)) (fx<= (cdr (car wlist)) cseq))
+    (values (xar-push-list-rev acc wlist) kept)
+    (let ((item (car wlist)))
+      (if (fx= (cdr item) (map-get-or wmap (car item) -1))
+        (xar-alien-h-compact-wlist (cdr wlist) wmap cseq (cons item acc) (fx+ kept 1))
+        (xar-alien-h-compact-wlist (cdr wlist) wmap cseq acc kept)))))
+
+;; Check whether module `tm` exports (or, absent exports, defines) symbol `nm` in O(1).
+(def- xar-alien-h-mod-exports-p (stbl (tm str) (nm str)) -> bool
+  (let* ((ex (get stbl (cat "__mod_exps_" tm)))
+         (mset (if (not (null ex)) ex (get stbl (cat "__mod_defs_" tm)))))
+    (and (not (null mset)) (has mset nm))))
+
+;; Scan only the newest prefix of `wlist` (`(tm . seq)` pairs) newer than `stop-seq`, falling back
+;; to `prev-hit` if none of the newly added bare imports exports `nm`.
+(def- xar-alien-h-wild-scan-delta (wlist stbl (nm str) (stop-seq i64) prev-hit)
+  (if (not (pairp wlist))
+    prev-hit
+    (let* ((item (car wlist))
+           (tm (car item))
+           (s (cdr item)))
+      (cond
+        ((fx<= s stop-seq) prev-hit)
+        ((xar-alien-h-mod-exports-p stbl tm nm) item)
+        (t
+         (xar-alien-h-wild-scan-delta (cdr wlist) stbl nm stop-seq prev-hit))))))
+
+;; Find the most recent bare-imported module exporting `nm` by scanning `nm`'s exporter list.
+(def- xar-alien-h-wild-scan-exps (emods wmap (best-m any) (best-s i64))
+  (if (not (pairp emods))
+    (if (null best-m) nil (cons best-m best-s))
+    (let* ((tm (car emods))
+           (s (map-get-or wmap tm -1)))
+      (if (fx> s best-s)
+        (xar-alien-h-wild-scan-exps (cdr emods) wmap tm s)
+        (xar-alien-h-wild-scan-exps (cdr emods) wmap best-m best-s)))))
+
+;; Lazily materialize `__uq_<nm>` entries for unqualified symbols in a candidate 2-element compound
+;; return type, caching hits and misses per bare-import epoch in `__ah_rcache` and incrementally
+;; scanning only `min(delta_wild, |exporters(nm)|)` when new bare imports arrive.
+(def- xar-alien-h-resolve-rty-ctx-loop (stk stbl ebys wlist wmap (wcnt i64) (wlen i64) (wlast i64) ctx smap rcache)
+  (if (not (pairp stk))
+    (put (put ctx "__ah_seq_map" smap) "__ah_rcache" rcache)
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((pairp x)
+         (xar-alien-h-resolve-rty-ctx-loop
+           (cons (car x) (cons (cdr x) rem)) stbl ebys wlist wmap wcnt wlen wlast ctx smap rcache))
+        ((and (symbolp x) (not (null x)))
+         (let* ((nm (string-downcase (str x)))
+                (entry (if (fx>= (string-find nm "/" 0) 0) nil (get ebys nm))))
+           (if (null entry)
+             (xar-alien-h-resolve-rty-ctx-loop rem stbl ebys wlist wmap wcnt wlen wlast ctx smap rcache)
+             (let* ((cprev (get rcache nm))
+                    (p-cnt (if (null cprev) 0 (at cprev 0)))
+                    (p-last (if (null cprev) 0 (at cprev 1)))
+                    (p-hit (if (null cprev) nil (at cprev 2)))
+                    (raw-delta (fx- wcnt p-cnt)))
+               (if (fx<= raw-delta 0)
+                 (xar-alien-h-resolve-rty-ctx-loop rem stbl ebys wlist wmap wcnt wlen wlast ctx smap rcache)
+                 (let* ((delta (if (fx< raw-delta wlen) raw-delta wlen))
+                        (hit (if (fx<= delta (car entry))
+                               (xar-alien-h-wild-scan-delta wlist stbl nm p-last p-hit)
+                               (xar-alien-h-wild-scan-exps (cdr entry) wmap nil -1)))
+                        (nrc (put rcache nm (vec wcnt wlast hit)))
+                        (cur-seq (map-get-or smap nm -1)))
+                   (if (and (not (null hit)) (fx> (cdr hit) cur-seq))
+                     (xar-alien-h-resolve-rty-ctx-loop rem stbl ebys wlist wmap wcnt wlen wlast
+                       (put ctx (cat "__uq_" nm) (car hit)) (put smap nm (cdr hit)) nrc)
+                     (xar-alien-h-resolve-rty-ctx-loop rem stbl ebys wlist wmap wcnt wlen wlast ctx smap nrc))))))))
+        (t (xar-alien-h-resolve-rty-ctx-loop rem stbl ebys wlist wmap wcnt wlen wlast ctx smap rcache))))))
+
+;; Resolve return refinement on `rty`, compacting any newly appended heavy bare-import prefix once
+;; (and fully deduplicating `wlist` whenever `wlen > 2 * wuniq`, O(1) amortized per import) before
+;; threading the updated lazy bare-import cache `rctx` back to the caller.
+(def- xar-alien-h-split-ret-ref (rty stbl tpset mod-ctx)
+  (if (and (pairp rty) (xar-proper-list-p rty) (pairp (cdr rty)) (null (cddr rty))
+           (pairp (cadr rty)) (not (eq (cadr rty) 'result)))
+    (let* ((wlast (map-get-or mod-ctx "__ah_wild_last_seq" 0))
+           (ebys (if (fx> wlast 0) (get stbl "__ah_ebys") nil))
+           (rctx (if (or (fx<= wlast 0) (null ebys))
+                   mod-ctx
+                   (let* ((cseq (map-get-or mod-ctx "__ah_wild_cseq" 0))
+                          (wmap (map-get-or mod-ctx "__ah_wild_map" (map)))
+                          (wlist0 (map-get-or mod-ctx "__ah_wild_list" nil))
+                          (wcnt0 (map-get-or mod-ctx "__ah_wild_cnt" 0))
+                          (wlen0 (map-get-or mod-ctx "__ah_wild_len" 0))
+                          (wuniq (map-get-or mod-ctx "__ah_wild_uniq" 0)))
+                     (bind (wlist wcnt wlen ctx0)
+                       (if (fx< cseq wlast)
+                         (bind (plst added) (xar-alien-h-compact-wlist wlist0 wmap cseq nil 0)
+                           (let ((ncnt (fx+ wcnt0 added))
+                                 (nlen0 (fx+ wlen0 added)))
+                             (bind (flst flen)
+                               (if (fx> nlen0 (fx* 2 wuniq))
+                                 (xar-alien-h-compact-wlist plst wmap 0 nil 0)
+                                 (values plst nlen0))
+                               (values flst ncnt flen
+                                 (put (put (put (put mod-ctx "__ah_wild_list" flst) "__ah_wild_cnt" ncnt)
+                                           "__ah_wild_len" flen)
+                                      "__ah_wild_cseq" wlast)))))
+                         (values wlist0 wcnt0 wlen0 mod-ctx))
+                       (xar-alien-h-resolve-rty-ctx-loop (list rty) stbl ebys
+                         wlist wmap wcnt wlen wlast ctx0
+                         (map-get-or ctx0 "__ah_seq_map" (map))
+                         (map-get-or ctx0 "__ah_rcache" (map))))))))
+      (bind (rbase hrp rpred) (xar-split-ret-refinement-tp rty stbl tpset rctx)
+        (values rbase hrp rpred rctx)))
+    (bind (rbase hrp rpred) (xar-split-ret-refinement-tp rty stbl tpset mod-ctx)
+      (values rbase hrp rpred mod-ctx))))
+
+;; Count one `def`/`def-`/`defun`/`defun-local` form in O(|form|), extending pre-indexed parent
+;; `base-tpset`/`base-evset` maps (from an enclosing `impl`) and threading updated `mod-ctx` cache.
+(def- xar-alien-h-count-def (f base-tpset base-evset stbl mod-ctx df ef sx jt sp pm io)
+  (let ((tps0 (if (and (pairp (cdr f)) (xar-fn-hdr-p (cadr f)))
+                (bind (_fs _fr ts) (xar-split-fn-hdr (cadr f)) ts)
+                nil)))
+    (bind (tps evars) (xar-partition-tparams tps0)
+      (let* ((tpset (if (null tps)
+                      base-tpset
+                      (xar-tparam-strs-to-set tps (if (null base-tpset) (map) base-tpset))))
+             (evset (if (null evars)
+                      base-evset
+                      (xar-tparam-strs-to-set evars (if (null base-evset) (map) base-evset))))
+             (rest (if (and (pairp (cdr f)) (pairp (cddr f))) (cdr (cddr f)) nil))
+             (ppreds (if (and (pairp (cdr f)) (pairp (cddr f))) (xar-prescan-param-preds (car (cddr f)) nil) nil)))
+        (bind (hr rty hc cs reqs ens decs body) (xar-split-defun-parts-ev rest evset)
+          (bind (_rbase hrp rpred nctx)
+            (if hr (xar-alien-h-split-ret-ref rty stbl tpset mod-ctx) (values nil nil nil mod-ctx))
+            (let* ((e0 (xar-push-list-rev ppreds (xar-push-list-rev reqs (xar-push-list-rev ens (xar-push-list-rev decs (xar-push-list-rev body nil))))))
+                   (all-e (if hrp (cons rpred e0) e0))
+                   (is-eff (and hc (not (xar-cap-spec-pure-p cs)))))
+              (bind (nsx njt nsp npm nio) (xar-prescan-expr-loop all-e sx jt sp pm io)
+                (values (fx+ df 1) (if is-eff (fx+ ef 1) ef) nsx njt nsp npm nio nctx)))))))))
+
+;; Count all member definitions of one `impl` in O(M + K) by reusing pre-indexed `impl-tpset`/`impl-evset`.
+(def- xar-alien-h-stats-impl-loop (ms impl-tpset impl-evset stbl mod-ctx df ef sx jt sp pm io)
+  (if (not (pairp ms))
+    (values df ef sx jt sp pm io mod-ctx)
+    (bind (ndf nef nsx njt nsp npm nio nctx)
+      (xar-alien-h-count-def (car ms) impl-tpset impl-evset stbl mod-ctx df ef sx jt sp pm io)
+      (xar-alien-h-stats-impl-loop (cdr ms) impl-tpset impl-evset stbl nctx ndf nef nsx njt nsp npm nio))))
+
+;; Linear, dotted-list-safe counter producing the 9-slot stats vector `#(df st ef sx jt sp pm stbl io)`
+;; for Alien-H `--annotate` / `--stats` with O(M + K) parameterized `impl`s, O(1) bare `(import M)`
+;; plus incremental epoch-cached wildcard resolution, `!e` effect vars, inline modules, and return refinements.
+(def- xar-alien-h-stats-loop (forms stbl mod-ctx df st ef sx jt sp pm io)
+  (if (not (pairp forms))
+    (vec df st ef sx jt sp pm stbl io)
+    (let* ((f (car forms))
+           (rem (cdr forms)))
+      (if (not (pairp f))
+        (xar-alien-h-stats-loop rem stbl mod-ctx df st ef sx jt sp pm io)
+        (let ((hd (car f)))
+          (if (not (symbolp hd))
+            (bind (nsx njt nsp npm nio) (xar-prescan-expr-loop (list f) sx jt sp pm io)
+              (xar-alien-h-stats-loop rem stbl mod-ctx df st ef nsx njt nsp npm nio))
+            (let ((hn (str hd)))
+              (cond
+                ((and (equal hn "module") (pairp (cdr f)) (symbolp (cadr f)))
+                 (let* ((mpfx (string-downcase (str (cadr f))))
+                        (mres (xar-alien-h-stats-loop (cddr f) stbl (xar-mod-ctx-empty mpfx) df st ef sx jt sp pm io)))
+                   (xar-alien-h-stats-loop rem stbl mod-ctx (at mres 0) (at mres 1) (at mres 2)
+                     (at mres 3) (at mres 4) (at mres 5) (at mres 6) (at mres 8))))
+                ((equal hn "import")
+                 (xar-alien-h-stats-loop rem stbl (xar-alien-h-apply-import mod-ctx f stbl) df st ef sx jt sp pm io))
+                ((or (equal hn "export") (xar-trait-form-p f))
+                 (xar-alien-h-stats-loop rem stbl mod-ctx df st ef sx jt sp pm io))
+                ((xar-impl-form-p f)
+                 (let ((raw-ps (if (xar-impl-param-p f)
+                                 (xar-tparam-strs (xar-t15-header-params (cons 'impl (cadr f))) nil)
+                                 nil)))
+                   (bind (itps ievars) (xar-partition-tparams raw-ps)
+                     (let ((itpset (if (null itps) nil (xar-tparam-strs-to-set itps (map))))
+                           (ievset (if (null ievars) nil (xar-tparam-strs-to-set ievars (map)))))
+                       (bind (ndf nef nsx njt nsp npm nio nctx)
+                         (xar-alien-h-stats-impl-loop (xar-impl-members f) itpset ievset stbl mod-ctx df ef sx jt sp pm io)
+                         (xar-alien-h-stats-loop rem stbl nctx ndf st nef nsx njt nsp npm nio))))))
+                ((and (equal hn "type") (pairp (cdr f)) (pairp (cddr f)))
+                 (xar-alien-h-stats-loop rem stbl mod-ctx df st ef sx jt sp pm io))
+                ((or (equal hn "defstruct") (equal hn "struct") (equal hn "data"))
+                 (let ((nst (if (and (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f))) (fx+ st 1) st)))
+                   (xar-alien-h-stats-loop rem stbl mod-ctx df nst ef sx jt sp pm io)))
+                ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
+                 (bind (ndf nef nsx njt nsp npm nio nctx)
+                   (xar-alien-h-count-def f nil nil stbl mod-ctx df ef sx jt sp pm io)
+                   (xar-alien-h-stats-loop rem stbl nctx ndf st nef nsx njt nsp npm nio)))
+                (t
+                 (bind (nsx njt nsp npm nio) (xar-prescan-expr-loop (list f) sx jt sp pm io)
+                   (xar-alien-h-stats-loop rem stbl mod-ctx df st ef nsx njt nsp npm nio)))))))))))
+
+;; Render plain Alien-H (`.al`) directly via `surface.alien_h/from-aln` with zero pre-scan or duplicate parse.
+(def xar-render-alien-h-plain ((src str)) -> str
+  (let ((ar (ah/from-aln src)))
+    (if (not (eq (at ar 0) 'ok))
+      (error (cat "alien-h render failed: " (str (at ar 1))))
+      (at ar 1))))
+
+;; Render canonical Alien-H (`.al`) via the pure `surface.alien_h` pretty-printer, using an O(N) stats
+;; counter for `--annotate`/`--stats` and preserving any leading `#!` shebang on line 1.
+(def xar-render-alien-h-src ((src str) forms annotate)
+  (let ((ar (ah/from-aln src)))
+    (if (not (eq (at ar 0) 'ok))
+      (error (cat "alien-h render failed: " (str (at ar 1))))
+      (let* ((raw (at ar 1))
+             (stbl (xar-alien-h-type-hdrs forms (map) nil))
+             (stats (xar-alien-h-stats-loop forms stbl (map) 0 0 0 0 0 0 0 0))
+             (out (if annotate
+                    (xar-alien-h-insert-banner raw (xar-render-banner stats "alien-h"))
+                    raw)))
+        (values out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
+
 ;;; Compiler match semantics for the language renderers: a bare top-level `else` clause head is the non-binding
 ;;; catch-all (rewritten to `_` here), any other `else` in a pattern is an ordinary binder, and an empty `or` or `or`
 ;;; alternatives binding different variables are compile errors (raised here, so no output can read an outer binding).
@@ -1873,12 +2308,16 @@
 ;; Render a parsed program while scanning raw source text first to preserve original type/variant
 ;; casing and positional docblocks across all rendered target languages.
 (def xar-render-program-src (src forms lang annotate)
-  (let ((docmap (if (equal lang "compact")
-                  (map)
-                  (xar-scan-docblocks src))))
-    (xar-render-program-with-cases forms lang annotate (xar-scan-decl-cases src) docmap)))
+  (if (equal lang "alien-h")
+    (xar-render-alien-h-src src forms annotate)
+    (let ((docmap (if (equal lang "compact")
+                    (map)
+                    (xar-scan-docblocks src))))
+      (xar-render-program-with-cases forms lang annotate (xar-scan-decl-cases src) docmap))))
 
 ;; Render a parsed program without raw source casing metadata.
 (def xar-render-program (forms lang annotate)
-  (xar-render-program-with-cases forms lang annotate (map) (map)))
+  (if (equal lang "alien-h")
+    (error "alien-h renderer requires raw source text (use xar-render-program-src)")
+    (xar-render-program-with-cases forms lang annotate (map) (map))))
 

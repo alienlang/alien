@@ -1,6 +1,7 @@
 ;;; xa_render.aln -- 100% Pure-by-Default Native Alien Code-Review Syntax Renderer
 ;;;
 ;;; Projects any Alien .aln file into clean, idiomatic, human-readable:
+;;;   - Alien-H (alien-h / al)
 ;;;   - Python 3 (py)
 ;;;   - JavaScript (js)
 ;;;   - TypeScript (ts)
@@ -26,23 +27,24 @@
 ;; Print CLI usage and flag documentation for `alien-render --help` and return exit code 0.
 (def xar-print-help () !io
   (progn
-    (print "Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Swift / Kotlin / Compact Alien Pure Code-Review Renderer")
+    (print "Alien -> Alien-H / Python / JS / TS / Rust / Go / Erlang / C++20 / Swift / Kotlin / Compact Alien Pure Code-Review Renderer")
     (print "")
     (print "Usage: alien-render [options] [<in.aln>]")
     (print "  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)")
-    (print "  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)")
+    (print "  --lang <L>           Target: alien-h|alien_h|al|py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)")
     (print "  --out <out-file>     Output file path (default: stdout)")
-    (print "  --annotate           Emit # Alien: / // Alien: / % Alien: / ; Alien: comments above top-level defs")
+    (print "  --annotate           Emit summary banner and # Alien: / // Alien: / % Alien: / ; Alien: annotations (banner-only for alien-h)")
     (print "  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)")
-    (print "  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++, Swift, Kotlin & compact self-test suite")
+    (print "  --self-test          Run built-in Alien-H, Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++, Swift, Kotlin & compact self-test suite")
     (print "  --help, -h           Show this help message")
     0))
 
-;; Normalize CLI `--lang` target aliases (`python`->`py`, `javascript`->`js`, `typescript`->`ts`,
-;; `rs`->`rust`, `c++`/`cxx`->`cpp`, `kt`->`kotlin`, `alien`->`compact`).
+;; Normalize CLI `--lang` target aliases (`alien_h`/`al`->`alien-h`, `python`->`py`, `javascript`->`js`,
+;; `typescript`->`ts`, `rs`->`rust`, `c++`/`cxx`->`cpp`, `kt`->`kotlin`, `alien`->`compact`).
 (def xar-norm-lang (raw)
   (let ((low (string-downcase raw)))
     (cond
+      ((or (equal low "alien-h") (equal low "alien_h") (equal low "al")) "alien-h")
       ((xar-str-eq2 low "py" "python") "py")
       ((xar-str-eq2 low "js" "javascript") "js")
       ((xar-str-eq2 low "ts" "typescript") "ts")
@@ -188,6 +190,20 @@
                (cat "--out path is not a regular file: " out-path))
               (t nil)))))))))
 
+;; Write rendered output to `--out` or stdout and emit optional `--stats`, returning exit code 0 or 1.
+(def- xar-emit-rendered-out (out-path (out str) want-stats (st-line str)) -> i64 (!io !fs !try)
+  (if (not (null out-path))
+    (let ((wr (xa-try (lambda () (write-file out-path out)))))
+      (if (not (and (vecp wr) (eq (at wr 0) 'ok)))
+        (xar-err (cat "cannot write output file: " out-path))
+        (progn
+          (if want-stats (print st-line) nil)
+          0)))
+    (progn
+      (xar-write-stdout out)
+      (if want-stats (xar-write-stderr (cat st-line "\n")) nil)
+      0)))
+
 ;; Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 ;; catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
 (def xar-run-render-file ((opts map)) -> i64 (!io !fs !exec !try)
@@ -207,43 +223,29 @@
          (if (not (and (vecp rd) (eq (at rd 0) 'ok)))
            (xar-err (cat "cannot read input file: " in-path))
            (let* ((src (at rd 1))
-                  (pres (xar-parse-lisp src)))
-             (if (null (car pres))
-               (xar-err (cat "parse error in " in-path ": " (cdr pres)))
-               (let* ((lang (get-or opts "lang" "py"))
-                      (out-path (get opts "out"))
-                      (want-ann (get opts "annotate"))
-                      (want-stats (get opts "stats"))
-                      (tr (xa-try
-                            (lambda ()
-                              (bind (out df st ef lines)
-                                  (if (equal lang "compact")
-                                    (xar-render-compact-src src (cdr pres) opts)
-                                    (xar-render-program-src src (cdr pres) lang want-ann))
-                                (vec out df st ef lines))))))
+                  (lang (get-or opts "lang" "py"))
+                  (want-ann (get opts "annotate"))
+                  (want-stats (get opts "stats")))
+             (if (and (equal lang "alien-h") (not want-ann) (not want-stats))
+               (let ((tr (xa-try (lambda () (xar-render-alien-h-plain src)))))
                  (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
                    (xar-err (cat "render error in " in-path ": " (str (if (vecp tr) (at tr 1) tr))))
-                   (let* ((res (at tr 1))
-                          (out (at res 0))
-                          (df (at res 1))
-                          (st (at res 2))
-                          (ef (at res 3))
-                          (lines (at res 4))
-                          (ms (xar-ms-since t0))
-                          (st-line (xar-format-stats lang df st ef lines ms)))
-                     (if (not (null out-path))
-                       (let ((wr (xa-try (lambda () (write-file out-path out)))))
-                         (if (not (and (vecp wr) (eq (at wr 0) 'ok)))
-                           (xar-err (cat "cannot write output file: " out-path))
-                           (progn
-                             (if want-stats (print st-line) nil)
-                             0)))
-                       (progn
-                         (xar-write-stdout out)
-                         (if want-stats
-                           (xar-write-stderr (cat st-line "\n"))
-                           nil)
-                         0)))))))))))))
+                   (xar-emit-rendered-out out-path (at tr 1) nil "")))
+               (let ((pres (xar-parse-lisp src)))
+                 (if (null (car pres))
+                   (xar-err (cat "parse error in " in-path ": " (cdr pres)))
+                   (let ((tr (xa-try
+                               (lambda ()
+                                 (bind (out df st ef lines)
+                                     (if (equal lang "compact")
+                                       (xar-render-compact-src src (cdr pres) opts)
+                                       (xar-render-program-src src (cdr pres) lang want-ann))
+                                   (vec out df st ef lines))))))
+                     (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
+                       (xar-err (cat "render error in " in-path ": " (str (if (vecp tr) (at tr 1) tr))))
+                       (let* ((res (at tr 1))
+                              (st-line (xar-format-stats lang (at res 1) (at res 2) (at res 3) (at res 4) (xar-ms-since t0))))
+                         (xar-emit-rendered-out out-path (at res 0) want-stats st-line))))))))))))))
 
 ;; Check that a non-empty CLI argument contains only ASCII digits before converting it as a `--st-case` index.
 (def xar-digits-only-p ((s str) (i i64) (n i64)) -> bool
@@ -266,8 +268,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 52))
-                (xar-err (cat "invalid --st-case index (expected 1..52): " sidx)))
+               ((or (fx< idx 1) (fx> idx 53))
+                (xar-err (cat "invalid --st-case index (expected 1..53): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t
