@@ -1,0 +1,367 @@
+;;; tests/ml/fuzz/w3_ipc_line_fuzz.aln -- Pure-Alien in-process V1 wire dispatcher
+;;; libFuzzer harness with placeholder expansion, sandbox filter, and strict JSON oracle.
+
+(import str :as s)
+(import w3_json_strict :as wj)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-abort "abort" () -> void)
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((k c-str) (v c-str) (ow i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((k c-str)) -> i32)
+
+(extern-c w3i-rx-take "w3i_rx_take" ((lo c-ptr)) -> c-ptr)
+(extern-c w3i-setup "w3i_setup" ((mc c-str) (mb c-str) (sb c-str) (sess c-str)) -> i32)
+(extern-c w3i-session-open "w3i_session_open" () -> i32)
+(extern-c w3i-session-close "w3i_session_close" () -> void)
+(extern-c w3i-dispatch-line "w3i_dispatch_line" ((line c-ptr)) -> i32)
+(extern-c w3i-poisoned "w3i_poisoned" () -> i32)
+(extern-c w3i-uid "w3i_uid" () -> i32)
+(extern-c w3i-pid "w3i_pid" () -> i32)
+(extern-c w3i-mkdir "w3i_mkdir" ((p c-str)) -> i32)
+(extern-c w3i-realpath "w3i_realpath" ((p c-str) (o c-ptr)) -> i32)
+(extern-c w3i-has-prof "w3i_has_prof" () -> i32)
+(extern-c w3i-final-prof "w3i_final_prof" ((kind i32) (lo c-ptr)) -> c-ptr)
+(extern-c w3i-append-log "w3i_append_log" ((path c-str) (msg c-str)) -> void)
+(extern-c w3i-read-file "w3i_read_file" ((path c-str) (lo c-ptr)) -> c-ptr)
+
+(def- rd-cstr ((p int) (lim i64)) -> str !ffi
+  (if (= p 0) "" (let ((v (ffi-read-cstr p lim))) (if (stringp v) v ""))))
+
+(def- getenv-str ((k str)) -> (? str) !ffi
+  (let ((p (c-getenv k))) (if (= p 0) nil (rd-cstr p 8192))))
+
+(def- die! ((what str) (ctx str)) -> i64 (!io !ffi)
+  (print-err (cat "W3_IPC_LINE_FUZZ FAILURE: " what))
+  (if (fx> (len ctx) 0)
+    (print-err (cat "context (" (str (len ctx)) " bytes): " (sub ctx 0 (if (fx> (len ctx) 400) 400 (len ctx)))))
+    nil)
+  (c-abort) 1)
+
+(def- realpath-str ((p str)) -> (? str) !ffi
+  (let* ((buf (c-calloc 4128 1)) (ok (w3i-realpath p buf))
+         (sv (if (fx= ok 1) (rd-cstr buf 4096) "")))
+    (c-free buf) (if (fx= ok 1) sv nil)))
+
+(def- dirname-of ((p str)) -> str
+  (let ((parts (s/split-str p "/")))
+    (if (fx<= (length parts) 1) "."
+      (let ((d (string-join (reverse (cdr (reverse parts))) "/")))
+        (if (fx= (len d) 0) "/" d)))))
+
+;; Initializes mock CUDA/cuBLAS libs, sandbox, session dir, and JSON oracle selftest.
+(export-c "aln_w3ipc_init" w3ipc-init ((argv0 c-str)) -> i32 :on-error 1)
+(def w3ipc-init ((argv0 str)) -> i64 (!io !ffi)
+  (let* ((ed (dirname-of argv0))
+         (mc0 (getenv-str "W3IPC_MOCK_CUDA"))
+         (mb0 (getenv-str "W3IPC_MOCK_CUBLAS"))
+         (mc (if (stringp mc0) mc0 (cat ed "/libw3cuda.so")))
+         (mb (if (stringp mb0) mb0 (cat ed "/libw3cublas.so")))
+         (sb0 (getenv-str "W3IPC_SANDBOX"))
+         (sbase (if (and (stringp sb0) (fx> (len sb0) 0) (fx= (byte sb0 0) 47)) sb0 "/tmp/w3ipc-sandbox"))
+         (_m1 (if (fx= (w3i-mkdir sbase) 0) (die! "mkdir sandbox base" sbase) 0))
+         (sbp (cat sbase "/" (str (w3i-pid))))
+         (_m2 (if (fx= (w3i-mkdir sbp) 0) (die! "mkdir sandbox pid" sbp) 0))
+         (sbr (realpath-str sbp))
+         (_r0 (if (not (stringp sbr)) (die! "realpath sandbox" sbp) 0))
+         (sb (str sbr))
+         (sess (cat sb "/alien-ml-" (str (w3i-uid)) "-" (str (w3i-pid)) "-fuzz")))
+    (c-setenv "W3IPC_SB_REAL" sb 1)
+    (c-setenv "W3IPC_SESS_REAL" sess 1)
+    (c-setenv "XDG_CACHE_HOME" (cat sb "/xdg") 1)
+    (c-setenv "TMPDIR" sb 1)
+    (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+    (c-setenv "ALIEN_ML_MOCK_NUM_GPUS" "2" 1)
+    (c-unsetenv "ALIEN_ML_PATH_ROOTS")
+    (c-unsetenv "ALIEN_ML_ALLOW_UNSAFE_PATHS")
+    (c-unsetenv "ALIEN_ML_NCCL_LIB")
+    (if (fx= (w3i-setup mc mb sb sess) 0) (die! "w3i_setup failed" mc) 0)
+    (wj/wj-selftest)
+    0))
+
+;; Takes all pending reply bytes from the socketpair rx thread.
+(def- rx-take-str () -> str !ffi
+  (let* ((lp (c-calloc 1 8))
+         (bp (w3i-rx-take lp))
+         (n (ffi-read-i64 lp 0))
+         (s-v (if (and (not (= bp 0)) (fx> n 0)) (ffi-read-str bp n) "")))
+    (c-free lp) (c-free bp) s-v))
+
+;; Sends one line through w3i_dispatch_line and returns (alive . reply-bytes).
+(def- dispatch-and-take ((line str)) -> (pair bool str) !ffi
+  (let* ((n (len line))
+         (buf (c-calloc (fx+ n 1) 1)))
+    (if (fx> n 0) (ffi-write-bytes buf n line) 0)
+    (let* ((alive (not (fx= (w3i-dispatch-line buf) 0)))
+           (r (rx-take-str)))
+      (c-free buf)
+      (cons alive r))))
+
+;; Parses first decimal integer token from payload after leading spaces.
+(def- skip-sp ((s-v str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (byte s-v i) 32)) (skip-sp s-v (fx+ i 1) n) i))
+
+(def- parse-dec-loop ((s-v str) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) acc
+    (let ((c (byte s-v i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (if (> acc 1844674407370955161) 0 (parse-dec-loop s-v (fx+ i 1) n (+ (* acc 10) (fx- c 48))))
+        acc))))
+
+(def- first-number ((payload str)) -> int
+  (let* ((n (len payload)) (i (skip-sp payload 0 n)))
+    (if (or (fx>= i n) (fx< (byte payload i) 48) (fx> (byte payload i) 57)) 0
+      (parse-dec-loop payload i n 0))))
+
+(def- first-handle ((payload str)) -> int
+  (let ((v (first-number payload))) (if (> v 1048576) v 0)))
+
+(def- check-json-doc ((doc str) (what str)) -> i64 (!io !ffi)
+  (let ((pr (wj/wj-parse doc nil)))
+    (if (not (at pr 0))
+      (die! (cat what " is not strict RFC 8259 JSON: " (at pr 2) " at byte " (str (at pr 3))) doc)
+      0)))
+
+;; Allocates the 14 deterministic pool tensors + 1 stale handle; returns (pool16 . stale).
+(def- init-pool-loop ((cmds (list str)) (acc (list int))) -> (list int) (!io !ffi)
+  (if (null cmds) (reverse acc)
+    (let* ((r (cdr (dispatch-and-take (cat "V1 1 " (car cmds)))))
+           (h (if (s/starts-with r "OK 1 ") (first-handle (sub r 5 (len r))) 0)))
+      (if (= h 0) (die! "pool allocation failed" r) 0)
+      (init-pool-loop (cdr cmds) (cons h acc)))))
+
+(def- init-pool () -> (pair (vec int) int) (!io !ffi)
+  (let* ((cmds (list "FILL f32 1 1.0" "FILL f32 64 0.5" "FILL f32 4096 0.25" "FILL bf16 256 1.0"
+                     "FILL f16 256 1.0" "FILL i32 64 1" "FILL i64 64 1" "FILL u8 512 1"
+                     "FILL u32 256 1" "FILL f32 65536 0.0" "FILL f64 64 0.0"
+                     "UPLOAD_INLINE i32 4 00000000030000000700000010000000"
+                     "FILL f32 16384 1.0" "FILL bf16 4096 0.0"))
+         (hs (init-pool-loop cmds nil))
+         (p0 (car hs))
+         (pool (vec (nth 0 hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) (nth 4 hs) (nth 5 hs) (nth 6 hs)
+                    (nth 7 hs) (nth 8 hs) (nth 9 hs) (nth 10 hs) (nth 11 hs) (nth 12 hs) (nth 13 hs) p0))
+         (rs (cdr (dispatch-and-take "V1 1 FILL f32 4 2.0")))
+         (stale (if (s/starts-with rs "OK 1 ") (first-handle (sub rs 5 (len rs))) 0)))
+    (dispatch-and-take (cat "V1 1 FREE " (str stale)))
+    (cons pool stale)))
+
+;; Expands @0..@15, $0..$7, %S, and %T placeholders in raw line bytes.
+(def- expand-loop ((in str) (i i64) (n i64) (pool (vec int)) (stale int) (recent (list int))
+                   (sess str) (sb str) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let ((c (byte in i)))
+      (cond
+        ((and (or (fx= c 64) (fx= c 36)) (fx< (fx+ i 1) n)
+              (fx>= (byte in (fx+ i 1)) 48) (fx<= (byte in (fx+ i 1)) 57))
+         (let* ((k0 (fx- (byte in (fx+ i 1)) 48))
+                (two (and (fx= c 64) (fx< (fx+ i 2) n)
+                          (fx>= (byte in (fx+ i 2)) 48) (fx<= (byte in (fx+ i 2)) 57)
+                          (fx< (fx+ (fx* k0 10) (fx- (byte in (fx+ i 2)) 48)) 16)))
+                (k (if two (fx+ (fx* k0 10) (fx- (byte in (fx+ i 2)) 48)) k0))
+                (used (if two 3 2))
+                (h (if (fx= c 64) (if (fx= k 15) stale (at pool k)) (nth (fxand k 7) recent))))
+           (expand-loop in (fx+ i used) n pool stale recent sess sb (cons (str h) acc))))
+        ((and (fx= c 37) (fx< (fx+ i 1) n) (or (fx= (byte in (fx+ i 1)) 83) (fx= (byte in (fx+ i 1)) 84)))
+         (expand-loop in (fx+ i 2) n pool stale recent sess sb
+                      (cons (if (fx= (byte in (fx+ i 1)) 83) sess sb) acc)))
+        (t (expand-loop in (fx+ i 1) n pool stale recent sess sb (cons (bytes-byte c) acc)))))))
+
+(def- hex-v ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+        ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+        (t -1)))
+
+(def- pct-dec ((s-v str) (i i64) (n i64) (acc (list str))) -> str
+  (cond
+    ((fx>= i n) (string-join (reverse acc) ""))
+    ((and (fx= (byte s-v i) 37) (fx<= (fx+ i 3) n))
+     (let ((h (hex-v (byte s-v (fx+ i 1)))) (l (hex-v (byte s-v (fx+ i 2)))))
+       (if (and (fx>= h 0) (fx>= l 0))
+         (pct-dec s-v (fx+ i 3) n (cons (bytes-byte (fx+ (fx* h 16) l)) acc))
+         (pct-dec s-v (fx+ i 1) n (cons "%" acc)))))
+    (t (pct-dec s-v (fx+ i 1) n (cons (bytes-byte (byte s-v i)) acc)))))
+
+;; Checks whether an absolute path token starting at line[i] leaves the sandbox.
+(def- abs-escapes? ((line str) (i i64) (n i64) (sb str) (sbl i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((c (byte line i)))
+      (if (and (fx= c 47)
+               (or (fx= i 0)
+                   (let ((p (byte line (fx- i 1))))
+                     (or (fx= p 32) (fx= p 9) (fx= p 59) (fx= p 61) (fx= p 58)))))
+        (if (or (not (string-eq-at line i sb))
+                (and (fx< (fx+ i sbl) n)
+                     (not (fx= (byte line (fx+ i sbl)) 47))
+                     (not (fx= (byte line (fx+ i sbl)) 32))))
+          t
+          (abs-escapes? line (fx+ i 1) n sb sbl))
+        (abs-escapes? line (fx+ i 1) n sb sbl)))))
+
+;; Checks percent-encoded tokens for sandbox escapes or "..".
+(def- pct-toks-escape? ((toks (list str)) (sb str) (sbl i64)) -> bool
+  (if (null toks) nil
+    (let ((t0 (car toks)))
+      (if (fx>= (string-find t0 "%" 0) 0)
+        (let ((d (pct-dec t0 0 (len t0) nil)))
+          (if (or (and (fx> (len d) 0) (fx= (byte d 0) 47)
+                       (or (not (s/starts-with d sb))
+                           (and (fx> (len d) sbl) (not (fx= (byte d sbl) 47)))))
+                  (s/contains d ".."))
+            t
+            (pct-toks-escape? (cdr toks) sb sbl)))
+        (pct-toks-escape? (cdr toks) sb sbl)))))
+
+;; Splits s on spaces, tabs, and semicolons (dropping empty tokens).
+(def- split-ws-semi ((s-v str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (if (fx> i st) (cons (sub s-v st i) acc) acc))
+    (let ((c (byte s-v i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 59))
+        (split-ws-semi s-v (fx+ i 1) n (fx+ i 1) (if (fx> i st) (cons (sub s-v st i) acc) acc))
+        (split-ws-semi s-v (fx+ i 1) n st acc)))))
+
+(def- split-ws ((s-v str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (if (fx> i st) (cons (sub s-v st i) acc) acc))
+    (let ((c (byte s-v i)))
+      (if (or (fx= c 32) (fx= c 9))
+        (split-ws s-v (fx+ i 1) n (fx+ i 1) (if (fx> i st) (cons (sub s-v st i) acc) acc))
+        (split-ws s-v (fx+ i 1) n st acc)))))
+
+;; Refuses DIST_*, SHM_*, non-ptx KERNEL_LOAD, and out-of-sandbox paths.
+(def- blocked? ((line str) (sb str)) -> bool
+  (let* ((toks (split-ws line 0 (len line) 0 nil))
+         (v (if (fx>= (length toks) 3) (nth 2 toks) ""))
+         (t3 (if (fx>= (length toks) 4) (nth 3 toks) "")))
+    (cond
+      ((or (s/starts-with v "DIST_") (s/starts-with v "SHM_")) t)
+      ((and (equal v "KERNEL_LOAD") (not (equal t3 "ptx"))) t)
+      ((abs-escapes? line 0 (len line) sb (len sb)) t)
+      ((pct-toks-escape? (split-ws-semi line 0 (len line) 0 nil) sb (len sb)) t)
+      (t nil))))
+
+;; Extracts PROF_EXPORT_CHROME path argument (rest of line after 3rd token).
+(def- chrome-path-arg ((line str)) -> str
+  (let ((toks (split-ws line 0 (len line) 0 nil)))
+    (if (and (fx>= (length toks) 4) (equal (nth 2 toks) "PROF_EXPORT_CHROME"))
+      (let* ((idx (string-find line "PROF_EXPORT_CHROME" 0))
+             (after (if (fx>= idx 0) (sub line (fx+ idx 18) (len line)) "")))
+        (s/trim after))
+      "")))
+
+;; Checks for raw control bytes (<0x20 or 0x7f) inside a reply line.
+(def- check-reply-bytes ((r str) (i i64) (e i64)) -> i64 (!io !ffi)
+  (if (fx>= i e) 0
+    (let ((c (byte r i)))
+      (if (or (fx< c 32) (fx= c 127)) (die! "raw control byte in reply" (sub r i e))
+        (check-reply-bytes r (fx+ i 1) e)))))
+
+;; Validates every newline-terminated OK/ERR reply line and returns the last OK line's first number.
+(def- check-replies ((r str) (p i64) (n i64) (verb str) (path-arg str) (sess str) (lval int)) -> int (!io !ffi)
+  (if (fx>= p n) lval
+    (let ((e (string-find r "\n" p)))
+      (if (fx< e 0) (progn (die! "reply not newline-terminated" r) 0)
+        (let* ((ln (sub r p e))
+               (_1 (if (and (not (s/starts-with ln "OK ")) (not (s/starts-with ln "ERR ")))
+                     (die! "non-protocol reply line" ln) 0))
+               (_2 (check-reply-bytes r p e))
+               (nv (if (s/starts-with ln "OK ")
+                     (let* ((sp (string-find ln " " 3))
+                            (v1 (if (fx>= sp 0)
+                                  (let ((pl (sub ln (fx+ sp 1) (len ln))))
+                                    (if (equal verb "PROF_REPORT") (check-json-doc pl "PROF_REPORT reply") 0)
+                                    (first-number pl))
+                                  lval)))
+                       (if (and (equal verb "PROF_EXPORT_CHROME") (fx> (len path-arg) 0))
+                         (let* ((full (if (fx= (byte path-arg 0) 47) path-arg (cat sess "/" path-arg)))
+                                (lp (c-calloc 1 8))
+                                (dp (w3i-read-file full lp))
+                                (dl (ffi-read-i64 lp 0)))
+                           (c-free lp)
+                           (if (= dp 0) (die! "PROF_EXPORT_CHROME file missing" full) 0)
+                           (let ((doc (if (fx> dl 0) (ffi-read-str dp dl) "")))
+                             (c-free dp)
+                             (check-json-doc doc "PROF_EXPORT_CHROME file")))
+                         0)
+                       v1)
+                     lval)))
+          (check-replies r (fx+ e 1) n verb path-arg sess nv))))))
+
+(def- has-nul? ((data int) (start i64) (ln i64) (k i64)) -> bool !ffi
+  (cond
+    ((fx>= k ln) nil)
+    ((fx= (ffi-read-u8 data (fx+ start k)) 0) t)
+    (t (has-nul? data start ln (fx+ k 1)))))
+
+(def- find-nl ((data int) (pos i64) (sz i64)) -> i64 !ffi
+  (cond
+    ((fx>= pos sz) sz)
+    ((fx= (ffi-read-u8 data pos) 10) pos)
+    (t (find-nl data (fx+ pos 1) sz))))
+
+;; Processes up to 48 newline-separated wire lines from fuzz input.
+(def- fuzz-lines ((data int) (pos i64) (sz i64) (nlines i64) (pool (vec int)) (stale int)
+                  (recent (list int)) (sess str) (sb str) (dbg bool) (plog (? str))) -> i64 (!io !ffi)
+  (if (or (fx>= pos sz) (fx>= nlines 48) (not (fx= (w3i-poisoned) 0))) 0
+    (let* ((nl (find-nl data pos sz))
+           (ln0 (fx- nl pos))
+           (ln (if (fx> ln0 60000) 60000 ln0))
+           (nxt-pos (fx+ nl 1)))
+      (if (has-nul? data pos ln 0)
+        (fuzz-lines data nxt-pos sz nlines pool stale recent sess sb dbg plog)
+        (let* ((raw-in (if (fx> ln 0) (ffi-read-str (+ data pos) ln) ""))
+               (raw (expand-loop raw-in 0 (len raw-in) pool stale recent sess sb nil))
+               (nl2 (fx+ nlines 1))
+               (line (if (s/starts-with raw "V1 ") raw (cat "V1 " (str (fx+ 100 nl2)) " " raw))))
+          (if (blocked? line sb)
+            (fuzz-lines data nxt-pos sz nl2 pool stale recent sess sb dbg plog)
+            (let* ((toks (split-ws line 0 (len line) 0 nil))
+                   (verb (if (fx>= (length toks) 3) (nth 2 toks) ""))
+                   (parg (chrome-path-arg line))
+                   (dr (dispatch-and-take line))
+                   (alive (car dr))
+                   (r (cdr dr))
+                   (lval (check-replies r 0 (len r) verb parg sess 0))
+                   (rec2 (list lval (nth 0 recent) (nth 1 recent) (nth 2 recent)
+                               (nth 3 recent) (nth 4 recent) (nth 5 recent) (nth 6 recent))))
+              (if dbg
+                (print-err (cat ">> " (sub line 0 (if (fx> (len line) 400) 400 (len line)))
+                                "\n<< " (sub r 0 (if (fx> (len r) 2000) 2000 (len r)))))
+                nil)
+              (if (not (fx= (w3i-poisoned) 0))
+                (progn
+                  (if (stringp (getenv-str "W3IPC_ABORT_ON_POISON")) (die! "session poisoned by" line) 0)
+                  (if (stringp plog)
+                    (w3i-append-log plog (cat "POISON verb=" verb " line="
+                                              (sub line 0 (if (fx> (len line) 300) 300 (len line))) "\n"))
+                    0))
+                0)
+              (if alive
+                (fuzz-lines data nxt-pos sz nl2 pool stale rec2 sess sb dbg plog)
+                0))))))))
+
+(export-c "aln_w3ipc_fuzz_one" w3ipc-fuzz-one ((data c-ptr) (size i64)) -> i32 :on-error 1)
+(def w3ipc-fuzz-one ((data int) (size i64)) -> i64 (!io !ffi)
+  (if (fx= (w3i-session-open) 0) (die! "session_open failed" "") 0)
+  (let* ((sb (let ((v (getenv-str "W3IPC_SB_REAL"))) (if (stringp v) v "/tmp")))
+         (sess (let ((v (getenv-str "W3IPC_SESS_REAL"))) (if (stringp v) v "/tmp")))
+         (dbg (stringp (getenv-str "W3IPC_DEBUG")))
+         (plog (getenv-str "W3IPC_POISON_LOG"))
+         (ps (init-pool))
+         (profiled (fx= (fxand size 1) 0)))
+    (if (and profiled (not (fx= (w3i-has-prof) 0)))
+      (dispatch-and-take "V1 1 PROF_ENABLE 1")
+      (cons t ""))
+    (fuzz-lines data 0 size 0 (car ps) (cdr ps) (list 0 0 0 0 0 0 0 0) sess sb dbg plog)
+    (if (and profiled (not (fx= (w3i-has-prof) 0)))
+      (let* ((lp (c-calloc 1 8))
+             (rp (w3i-final-prof 0 lp)) (rl (ffi-read-i64 lp 0)))
+        (if (not (= rp 0)) (progn (check-json-doc (ffi-read-str rp rl) "final PROF_REPORT") (c-free rp)) 0)
+        (let* ((tp (w3i-final-prof 1 lp)) (tl (ffi-read-i64 lp 0)))
+          (if (not (= tp 0)) (progn (check-json-doc (ffi-read-str tp tl) "final Chrome trace") (c-free tp)) 0))
+        (c-free lp))
+      0)
+    (w3i-session-close)
+    0))

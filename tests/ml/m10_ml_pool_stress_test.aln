@@ -55,10 +55,16 @@
     (assert-true (cat label " marker " marker " missing: " out) (s/contains out marker))
     (cat out "\n" err)))
 
-;; Compiles the C11 stress fixture into out-bin with cc and flags, asserting zero warnings/errors.
-(def- build-fixture! ((label str) (cc str) (flags (list str)) (out-bin str)) -> str (!io !exec)
-  (let* ((argv (append (cons cc flags)
-                       (list "-Iext/ml" "tests/ml/fixtures/m10_ml_pool_stress.c"
+;; Compiles the Pure-Alien pool stress harness and thin C11 ABI bridge into out-bin, asserting zero warnings.
+(def- build-fixture! ((label str) (cc str) (flags (list str)) (out-bin str)) -> str (!io !fs-ro !exec)
+  (let* ((alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
+                  (if (stringp w) w "build/alien")))
+         (obj (cat out-bin "_aln.o"))
+         (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
+                                "--file" "tests/ml/fixtures/m10_ml_pool_stress.aln" "--out-obj" obj) ""))
+         (_ao (assert-true (cat label " alien --out-obj failed: " (at ao 2)) (fx= (at ao 0) 0)))
+         (argv (append (cons cc flags)
+                       (list "-Iext/ml" obj "tests/ml/fixtures/m10_ml_pool_stress.c"
                              "-o" out-bin "-pthread" "-ldl" "-lm")))
          (res (sh/exec-cmd argv ""))
          (rc (at res 0)))
@@ -85,6 +91,20 @@
         (run-checked! "native 1 thread" (list bin "200" "--no-idle")
           (list (cons "ALIEN_ML_THREADS" "1")) "PASS m10_ml_pool_stress")
         (print "  [OK] Gate 1: native -O3 -march=native pool stress (default, spin=0, spin=10, 1t, idle CPU ~0%)")
+        (let ((vg (sh/which "valgrind")))
+          (if (null vg)
+            (print "  [SKIP] Gate 1b Valgrind Memcheck pool stress: valgrind not found")
+            (let ((vg-bin (build-fixture! "Valgrind -O1 -g" cc
+                            (list "-std=c11" "-O1" "-g" "-ffp-contract=off"
+                                  "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                            (sh/path-join tmpdir "pool_vg"))))
+              (run-checked! "Valgrind Memcheck pool stress"
+                (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                      "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                      vg-bin "60" "--no-idle")
+                (list (cons "ALIEN_ML_THREADS" "4") (cons "ALIEN_ML_POOL_SPIN_US" "0"))
+                "PASS m10_ml_pool_stress")
+              (print "  [OK] Gate 1b: Valgrind Memcheck pool stress (0 errors, 0 definite/indirect leaks)"))))
         t))))
 
 ;; Runs the C11 pool stress fixture under ASan+UBSan (-fno-sanitize-recover=all).

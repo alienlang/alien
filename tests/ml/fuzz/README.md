@@ -5,7 +5,7 @@ daemon's static functions directly. Nothing here is linked into the daemon.
 
 - **`w3_prof_json_fuzz.c`:**
   - **Target:** `rt_cuda_profile.h`: PROF_MARK validation (`rt_prof_valid_text`, `rt_prof_utf8`, < 128 bytes), raw `rt_prof_begin` names (verb, kernel and extension-op names, cut at 128 bytes), `rt_prof_begin_op` / `_compute` / graph / copy samples, fake CUDA events with fuzzed timings (NaN, Inf, negative, subnormal) and failures, the 8192-sample ring, `rt_prof_report`, `rt_prof_trace`
-  - **Oracle:** strict RFC 8259 parser (`w3_json_strict.h`) on every report (also after the wire's control-byte scrub) and trace; structure, counts, finite numbers, byte-exact name round trip; `rt_prof_utf8` checked differentially against the parser's UTF-8 decoder; no CUDA event leak
+  - **Oracle:** strict RFC 8259 parser (`w3_json_strict.aln`) on every report (also after the wire's control-byte scrub) and trace; structure, counts, finite numbers, byte-exact name round trip; `rt_prof_utf8` checked differentially against the parser's UTF-8 decoder; no CUDA event leak
 - **`w3_ipc_line_fuzz.c`:**
   - **Target:** whole V1 lines through the real `handle_line`, in process, on the mock driver (`w3_mock_cuda_ext.c`): BATCH_INLINE/BATCH_RUN with W2/XFORM/FLASH/LT bridge ops (`rt_w2_bridge_prescan`, `rt_w2_bridge_exec`), SAFETENSORS_* wire verbs, the path guard, jagged/moe/kv_quant/lora/dcn/pretrain/llama3/interact parsers, PROF_*
   - **Oracle:** ASan/UBSan; every reply is one OK/ERR line without raw control bytes; every PROF_REPORT reply, PROF_EXPORT_CHROME file and final profile is strict JSON (no lenient mode: every name is wire-reachable); poisoned sessions are logged
@@ -38,11 +38,13 @@ needed for the regression gate.
 CL=${CL:-clang}   # any clang with libFuzzer + ASan/UBSan (e.g. clang 17+)
 F="-std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -pthread"
 O=/tmp/w3fuzz; mkdir -p $O
-for h in w3_prof_json_fuzz w3_path_guard_fuzz w3_num_parse_fuzz w3_ipc_line_fuzz; do
-  $CL $F tests/ml/fuzz/$h.c -o $O/$h -lm -ldl
+for h in w3_prof_json_fuzz w3_path_guard_fuzz w3_num_parse_fuzz w3_ipc_line_fuzz w5h_stream_tag_fuzz; do
+  ./build/alien --lib --lib-prefix "${h}_" --lib-dir lib -O2 --file tests/ml/fuzz/$h.aln --out-obj $O/${h}_aln.o
+  $CL $F tests/ml/fuzz/$h.c $O/${h}_aln.o -o $O/$h -lm -ldl
 done
 # mock driver + mock cuBLAS for w3_ipc_line_fuzz (found next to the binary, or via W3IPC_MOCK_CUDA / W3IPC_MOCK_CUBLAS)
-$CL -shared -fPIC -O1 -g -fsanitize=address -I ext/ml tests/ml/fuzz/w3_mock_cuda_ext.c -o $O/libw3cuda.so
+./build/alien --lib --lib-prefix w3_mock_cuda_ext_ --lib-dir lib -O2 --file tests/ml/fuzz/w3_mock_cuda_ext.aln --out-obj $O/w3_mock_cuda_ext_aln.o
+$CL -shared -fPIC -O1 -g -fsanitize=address -I ext/ml tests/ml/fuzz/w3_mock_cuda_ext.c $O/w3_mock_cuda_ext_aln.o -o $O/libw3cuda.so -lm -lpthread
 $CL -shared -fPIC -O1 -g -fsanitize=address -w -I ext/ml ext/ml/mock_libcublas.c -o $O/libw3cublas.so
 ```
 

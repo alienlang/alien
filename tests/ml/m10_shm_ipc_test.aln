@@ -359,8 +359,14 @@
     (if (fx= (len cc) 0)
       (progn (sh/rm-rf tmp) (print "[SKIP] m10 SHM ring TSan stress: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)") t)
       (let* ((bin (sh/path-join tmp "shm_ring_tsan"))
+             (obj (sh/path-join tmp "shm_ring_aln.o"))
+             (alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
+                      (if (stringp w) w "build/alien")))
+             (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
+                                    "--file" "tests/ml/fixtures/m10_shm_ring_stress.aln" "--out-obj" obj) ""))
+             (_ao (assert-eq (cat "TSan stress alien --out-obj: " (at ao 2)) 0 (at ao 0)))
              (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fsanitize=thread" "-Wall" "-Wextra" "-Werror"
-                                   "-Iext/ml" "tests/ml/fixtures/m10_shm_ring_stress.c" "-o" bin
+                                   "-Iext/ml" obj "tests/ml/fixtures/m10_shm_ring_stress.c" "-o" bin
                                    "-pthread" "-ldl" "-lm")
                              ""))
              (_b (assert-eq (cat "TSan stress build: " (at b 2)) 0 (at b 0)))
@@ -372,6 +378,39 @@
         (assert-true "TSan stress PASS line" (strx/contains (at r 1) "[stress] PASS"))
         (print "[PASS] SHM ring TSan stress: 60 rounds (timeouts, late responses, parked closes), 0 races")
         t))))
+
+;; Builds m10_shm_ring_stress with plain -O1 -g and runs fail-closed Valgrind Memcheck.
+(def- test-ring-valgrind-stress () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((vg (sh/which "valgrind"))
+         (env-cc (sh/getenv "ALIEN_ML_CC"))
+         (cc (cond
+               ((and (stringp env-cc) (fx> (len env-cc) 0)) env-cc)
+               ((not (null (sh/which "cc"))) (sh/which "cc"))
+               ((not (null (sh/which "clang"))) (sh/which "clang"))
+               (t (sh/which "gcc")))))
+    (cond
+      ((null vg) (progn (print "[SKIP] m10 SHM ring Valgrind Memcheck: valgrind not found") t))
+      ((null cc) (error "m10 SHM ring Valgrind Memcheck: valgrind is available but no C compiler (ALIEN_ML_CC/cc/clang/gcc) was found"))
+      (t
+       (let* ((tmp (sh/mktemp-dir "m10-shm-vg"))
+              (bin (sh/path-join tmp "shm_ring_vg"))
+              (obj (sh/path-join tmp "shm_ring_aln.o"))
+              (alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
+                       (if (stringp w) w "build/alien")))
+              (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
+                                     "--file" "tests/ml/fixtures/m10_shm_ring_stress.aln" "--out-obj" obj) ""))
+              (_ao (assert-eq (cat "Valgrind stress alien --out-obj: " (at ao 2)) 0 (at ao 0)))
+              (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                    "-Iext/ml" obj "tests/ml/fixtures/m10_shm_ring_stress.c" "-o" bin
+                                    "-pthread" "-ldl" "-lm") ""))
+              (_b (assert-eq (cat "Valgrind stress build: " (at b 2)) 0 (at b 0)))
+              (r (sh/exec-cmd (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                                    "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" bin "8") ""))
+              (_rm (sh/rm-rf tmp)))
+         (assert-eq (cat "Valgrind SHM stress rc (stderr: " (at r 2) ")") 0 (at r 0))
+         (assert-true "Valgrind SHM stress PASS line" (strx/contains (at r 1) "[stress] PASS"))
+         (print "[PASS] SHM ring Valgrind Memcheck: 8 rounds, 0 errors, 0 definite/indirect leaks")
+         t)))))
 
 ;; Regression for the timed-out-call reply desync: a reply that arrives after its call timed out was taken as the
 ;; answer to the NEXT call, shifting every later reply by one (binary downloads then returned another request's
@@ -457,6 +496,7 @@
              (_st (assert-ok "rt-stop shm" (rt/rt-stop sess)))
              (_fi (test-fault-injection rt-bin))
              (_ts (test-ring-tsan-stress))
+             (_vg (test-ring-valgrind-stress))
              (shm-ping-ns (car bm-shm))
              (shm-plan-ns (cdr bm-shm))
              (shm-ping-us (fmt-us shm-ping-ns n-ping))

@@ -1,0 +1,360 @@
+;;; tests/ml/fuzz/w3_json_strict.aln -- Pure-Alien strict RFC 8259 JSON parser and UTF-8
+;;; oracle for the alien-ml-rt fuzz harnesses (replaces tests/ml/fuzz/w3_json_strict.h).
+
+(module w3_json_strict
+  (export
+    wj-utf8-len wj-utf8-valid wj-parse wj-get wj-selftest
+    wj-tag wj-num wj-str wj-kids wj-len)
+
+  (import str :as s)
+
+  (extern-c c-strtod "strtod" ((s c-str) (end c-ptr)) -> f64)
+  (extern-c c-abort "abort" () -> void)
+
+  ;; Node accessors: nodes are #(tag val) where tag in ('null 'true 'false 'num 'str 'arr 'obj).
+  (def wj-tag ((v any)) -> sym (if (null v) 'missing (at v 0)))
+  (def wj-num ((v any)) -> f64 (car (at v 1)))
+  (def wj-str ((v any)) -> str (car (at v 1)))
+  (def wj-kids ((v any)) -> (list any) (at v 1))
+  (def wj-len ((v any)) -> i64 (length (at v 1)))
+
+  ;; Returns length (1..4) of a valid UTF-8 sequence starting at s[i..n), or 0 if invalid.
+  (def wj-utf8-len ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((c (byte src i)))
+        (if (fx< c 128)
+          1
+          (let* ((spec (cond
+                         ((and (fx>= c 194) (fx<= c 223)) (vec 2 128 191))
+                         ((fx= c 224) (vec 3 160 191))
+                         ((and (fx>= c 225) (fx<= c 236)) (vec 3 128 191))
+                         ((fx= c 237) (vec 3 128 159))
+                         ((and (fx>= c 238) (fx<= c 239)) (vec 3 128 191))
+                         ((fx= c 240) (vec 4 144 191))
+                         ((and (fx>= c 241) (fx<= c 243)) (vec 4 128 191))
+                         ((fx= c 244) (vec 4 128 143))
+                         (t (vec 0 0 0))))
+                 (need (at spec 0)))
+            (if (or (fx= need 0) (fx> (fx+ i need) n))
+              0
+              (let ((c1 (byte src (fx+ i 1))))
+                (cond
+                  ((or (fx< c1 (at spec 1)) (fx> c1 (at spec 2))) 0)
+                  ((fx= need 2) 2)
+                  ((not (fx= (fxand (byte src (fx+ i 2)) 192) 128)) 0)
+                  ((fx= need 3) 3)
+                  ((not (fx= (fxand (byte src (fx+ i 3)) 192) 128)) 0)
+                  (t 4)))))))))
+
+  ;; Checks whether all bytes in src form valid UTF-8.
+  (def- utf8-valid-at ((src str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((l (wj-utf8-len src i n)))
+        (if (fx= l 0) nil (utf8-valid-at src (fx+ i l) n)))))
+
+  (def wj-utf8-valid ((src str)) -> bool
+    (utf8-valid-at src 0 (len src)))
+
+  ;; Skips RFC 8259 whitespace (SP, HT, LF, CR).
+  (def- skip-ws ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte src i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+          (skip-ws src (fx+ i 1) n)
+          i))))
+
+  ;; Encodes a Unicode scalar value cp into UTF-8 bytes.
+  (def- encode-cp ((cp i64)) -> str
+    (cond
+      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (cat (bytes-byte (fxor 224 (fxshr cp 12)))
+            (cat (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                 (bytes-byte (fxor 128 (fxand cp 63))))))
+      (t
+       (cat (bytes-byte (fxor 240 (fxshr cp 18)))
+            (cat (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+                 (cat (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                      (bytes-byte (fxor 128 (fxand cp 63)))))))))
+
+  ;; Parses one hex digit, returning 0..15 or -1.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+      (t -1)))
+
+  ;; Parses 4 hex digits at src[i..i+4), returning 0..65535 or -1.
+  (def- parse-hex4 ((src str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n) -1
+      (let ((d0 (hex-val (byte src i)))
+            (d1 (hex-val (byte src (fx+ i 1))))
+            (d2 (hex-val (byte src (fx+ i 2))))
+            (d3 (hex-val (byte src (fx+ i 3)))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0)) -1
+          (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3)))))))
+
+  ;; Appends decoded chunks in reverse list and joins at end (O(N), zero quadratic concat).
+  (def- join-rev ((chunks (list str))) -> str
+    (string-join (reverse chunks) ""))
+
+  ;; Parses a \uXXXX escape (and optional low surrogate pair), returning #(ok next-i utf8-str has-nul err).
+  (def- parse-u-esc ((src str) (i i64) (n i64)) -> (tuple bool i64 str bool str)
+    (let ((u (parse-hex4 src i n)))
+      (cond
+        ((fx< u 0) (vec nil i "" nil "bad \\u escape"))
+        ((and (fx>= u 56320) (fx<= u 57343)) (vec nil i "" nil "lone low surrogate escape"))
+        ((and (fx>= u 55296) (fx<= u 56319))
+         (let ((j (fx+ i 4)))
+           (if (or (fx> (fx+ j 2) n) (not (fx= (byte src j) 92)) (not (fx= (byte src (fx+ j 1)) 117)))
+             (vec nil j "" nil "lone high surrogate escape")
+             (let ((lo (parse-hex4 src (fx+ j 2) n)))
+               (if (or (fx< lo 56320) (fx> lo 57343))
+                 (vec nil (fx+ j 2) "" nil "high surrogate without low")
+                 (let ((cp (fx+ 65536 (fx+ (fxshl (fx- u 55296) 10) (fx- lo 56320)))))
+                   (vec t (fx+ j 6) (encode-cp cp) nil "")))))))
+        (t (vec t (fx+ i 4) (encode-cp u) (fx= u 0) "")))))
+
+  ;; Scans string body after opening '"', returning #(ok next-i decoded has-nul err).
+  (def- parse-str-body ((src str) (i i64) (n i64) (lenient bool) (chunks (list str)) (hnul bool))
+      -> (tuple bool i64 str bool str)
+    (if (fx>= i n)
+      (vec nil i "" nil "unterminated string")
+      (let ((c (byte src i)))
+        (cond
+          ((fx= c 34) (vec t (fx+ i 1) (join-rev chunks) hnul ""))
+          ((fx< c 32) (vec nil i "" nil "unescaped control character in string"))
+          ((fx= c 92)
+           (if (fx>= (fx+ i 1) n)
+             (vec nil i "" nil "truncated escape")
+             (let ((e (byte src (fx+ i 1))))
+               (cond
+                 ((fx= e 34)  (parse-str-body src (fx+ i 2) n lenient (cons "\"" chunks) hnul))
+                 ((fx= e 92)  (parse-str-body src (fx+ i 2) n lenient (cons "\\" chunks) hnul))
+                 ((fx= e 47)  (parse-str-body src (fx+ i 2) n lenient (cons "/" chunks) hnul))
+                 ((fx= e 98)  (parse-str-body src (fx+ i 2) n lenient (cons (bytes-byte 8) chunks) hnul))
+                 ((fx= e 102) (parse-str-body src (fx+ i 2) n lenient (cons (bytes-byte 12) chunks) hnul))
+                 ((fx= e 110) (parse-str-body src (fx+ i 2) n lenient (cons "\n" chunks) hnul))
+                 ((fx= e 114) (parse-str-body src (fx+ i 2) n lenient (cons (bytes-byte 13) chunks) hnul))
+                 ((fx= e 116) (parse-str-body src (fx+ i 2) n lenient (cons "\t" chunks) hnul))
+                 ((fx= e 117)
+                  (let ((ur (parse-u-esc src (fx+ i 2) n)))
+                    (if (at ur 0)
+                      (parse-str-body src (at ur 1) n lenient (cons (at ur 2) chunks) (or hnul (at ur 3)))
+                      ur)))
+                 (t (vec nil (fx+ i 1) "" nil "bad escape"))))))
+          ((fx< c 128)
+           ;; Batch plain ASCII run for O(N) speed.
+           (let ((e (scan-ascii-run src (fx+ i 1) n)))
+             (parse-str-body src e n lenient (cons (sub src i e) chunks) hnul)))
+          (t
+           (let ((l (wj-utf8-len src i n)))
+             (cond
+               ((fx> l 0) (parse-str-body src (fx+ i l) n lenient (cons (sub src i (fx+ i l)) chunks) hnul))
+               (lenient (parse-str-body src (fx+ i 1) n lenient (cons (sub src i (fx+ i 1)) chunks) hnul))
+               (t (vec nil i "" nil "invalid UTF-8 in string")))))))))
+
+  ;; Advances past consecutive unescaped printable ASCII bytes inside a string.
+  (def- scan-ascii-run ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte src i)))
+        (if (and (fx>= c 32) (fx< c 128) (not (fx= c 34)) (not (fx= c 92)))
+          (scan-ascii-run src (fx+ i 1) n)
+          i))))
+
+  ;; Parses a JSON string token starting at src[i].
+  (def- parse-str ((src str) (i i64) (n i64) (lenient bool)) -> (tuple bool i64 str bool str)
+    (if (or (fx>= i n) (not (fx= (byte src i) 34)))
+      (vec nil i "" nil "expected string")
+      (parse-str-body src (fx+ i 1) n lenient nil nil)))
+
+  ;; Advances past decimal digits [0-9]*.
+  (def- skip-digits ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte src i) 48) (fx<= (byte src i) 57))
+      (skip-digits src (fx+ i 1) n)
+      i))
+
+  ;; Parses a strict RFC 8259 number literal starting at src[i].
+  (def- parse-num ((src str) (i i64) (n i64)) -> (tuple bool i64 any str) !ffi
+    (let* ((st i)
+           (i1 (if (and (fx< i n) (fx= (byte src i) 45)) (fx+ i 1) i)))
+      (if (fx>= i1 n)
+        (vec nil i1 nil "truncated number")
+        (let* ((c (byte src i1))
+               (i2 (cond
+                     ((fx= c 48) (fx+ i1 1))
+                     ((and (fx>= c 49) (fx<= c 57)) (skip-digits src (fx+ i1 1) n))
+                     (t -1))))
+          (if (fx< i2 0)
+            (vec nil i1 nil "bad number (NaN/Inf/sign/leading char)")
+            (let* ((has-dot (and (fx< i2 n) (fx= (byte src i2) 46)))
+                   (i3 (if has-dot
+                         (let ((d0 (fx+ i2 1)))
+                           (if (or (fx>= d0 n) (fx< (byte src d0) 48) (fx> (byte src d0) 57))
+                             -1
+                             (skip-digits src d0 n)))
+                         i2)))
+              (if (fx< i3 0)
+                (vec nil i2 nil "bad fraction")
+                (let* ((has-exp (and (fx< i3 n) (or (fx= (byte src i3) 101) (fx= (byte src i3) 69))))
+                       (i4 (if has-exp
+                             (let* ((e0 (fx+ i3 1))
+                                    (e1 (if (and (fx< e0 n) (or (fx= (byte src e0) 43) (fx= (byte src e0) 45)))
+                                          (fx+ e0 1) e0)))
+                               (if (or (fx>= e1 n) (fx< (byte src e1) 48) (fx> (byte src e1) 57))
+                                 -1
+                                 (skip-digits src e1 n)))
+                             i3)))
+                  (if (fx< i4 0)
+                    (vec nil i3 nil "bad exponent")
+                    (let* ((k (fx- i4 st))
+                           (is-int (and (not has-dot) (not has-exp)))
+                           (num (if (fx>= k 512)
+                                  (if (fx= (byte src st) 45) (f32-bits->f64 4286578688) (f32-bits->f64 2139095040))
+                                  (c-strtod (sub src st i4) 0))))
+                      (vec t i4 (vec 'num (cons num is-int)) "")))))))))))
+
+  ;; Parses array elements after '[' and optional whitespace.
+  (def- parse-arr-elems ((src str) (i i64) (n i64) (lenient bool) (depth i64) (acc (list any)))
+      -> (tuple bool i64 any str) !ffi
+    (let ((vr (parse-val src i n lenient depth)))
+      (if (not (at vr 0))
+        vr
+        (let* ((j (skip-ws src (at vr 1) n))
+               (acc2 (cons (at vr 2) acc)))
+          (cond
+            ((and (fx< j n) (fx= (byte src j) 44))
+             (parse-arr-elems src (fx+ j 1) n lenient depth acc2))
+            ((and (fx< j n) (fx= (byte src j) 93))
+             (vec t (fx+ j 1) (vec 'arr (reverse acc2)) ""))
+            (t (vec nil j nil "expected ',' or container close")))))))
+
+  ;; Parses object key:value members after '{' with O(1) duplicate-key detection.
+  (def- parse-obj-elems ((src str) (i i64) (n i64) (lenient bool) (depth i64)
+                         (seen any) (acc (list any))) -> (tuple bool i64 any str) !ffi
+    (let* ((i0 (skip-ws src i n))
+           (kr (parse-str src i0 n lenient)))
+      (if (not (at kr 0))
+        (vec nil (at kr 1) nil (at kr 4))
+        (let ((key (at kr 2)))
+          (if (has seen key)
+            (vec nil (at kr 1) nil "duplicate object key")
+            (let ((i1 (skip-ws src (at kr 1) n)))
+              (if (or (fx>= i1 n) (not (fx= (byte src i1) 58)))
+                (vec nil i1 nil "expected ':'")
+                (let ((vr (parse-val src (fx+ i1 1) n lenient depth)))
+                  (if (not (at vr 0))
+                    vr
+                    (let* ((j (skip-ws src (at vr 1) n))
+                           (seen2 (put seen key t))
+                           (acc2 (cons (cons key (at vr 2)) acc)))
+                      (cond
+                        ((and (fx< j n) (fx= (byte src j) 44))
+                         (parse-obj-elems src (fx+ j 1) n lenient depth seen2 acc2))
+                        ((and (fx< j n) (fx= (byte src j) 125))
+                         (vec t (fx+ j 1) (vec 'obj (reverse acc2)) ""))
+                        (t (vec nil j nil "expected ',' or container close")))))))))))))
+
+  ;; Parses one JSON value starting at src[i] with nesting depth cap 64.
+  (def- parse-val ((src str) (i0 i64) (n i64) (lenient bool) (depth i64)) -> (tuple bool i64 any str) !ffi
+    (let ((i (skip-ws src i0 n)))
+      (if (fx>= i n)
+        (vec nil i nil "expected value")
+        (let ((c (byte src i)))
+          (cond
+            ((fx= c 123)
+             (if (fx>= depth 64)
+               (vec nil i nil "nesting too deep")
+               (let ((j (skip-ws src (fx+ i 1) n)))
+                 (if (and (fx< j n) (fx= (byte src j) 125))
+                   (vec t (fx+ j 1) (vec 'obj nil) "")
+                   (parse-obj-elems src j n lenient (fx+ depth 1) (map) nil)))))
+            ((fx= c 91)
+             (if (fx>= depth 64)
+               (vec nil i nil "nesting too deep")
+               (let ((j (skip-ws src (fx+ i 1) n)))
+                 (if (and (fx< j n) (fx= (byte src j) 93))
+                   (vec t (fx+ j 1) (vec 'arr nil) "")
+                   (parse-arr-elems src j n lenient (fx+ depth 1) nil)))))
+            ((fx= c 34)
+             (let ((sr (parse-str src i n lenient)))
+               (if (at sr 0)
+                 (vec t (at sr 1) (vec 'str (cons (at sr 2) (at sr 3))) "")
+                 (vec nil (at sr 1) nil (at sr 4)))))
+            ((and (fx<= (fx+ i 4) n) (string-eq-at src i "true"))
+             (vec t (fx+ i 4) (vec 'true nil) ""))
+            ((and (fx<= (fx+ i 5) n) (string-eq-at src i "false"))
+             (vec t (fx+ i 5) (vec 'false nil) ""))
+            ((and (fx<= (fx+ i 4) n) (string-eq-at src i "null"))
+             (vec t (fx+ i 4) (vec 'null nil) ""))
+            (t (parse-num src i n)))))))
+
+  ;; Parses a complete RFC 8259 JSON document, returning #(ok node err err-at).
+  (def wj-parse ((src str) (lenient bool)) -> (tuple bool any str i64) !ffi
+    (let* ((n (len src))
+           (vr (parse-val src 0 n lenient 0)))
+      (if (not (at vr 0))
+        (vec nil nil (at vr 3) (at vr 1))
+        (let ((end (skip-ws src (at vr 1) n)))
+          (if (fx= end n)
+            (vec t (at vr 2) "" 0)
+            (vec nil nil "trailing garbage after the top-level value" end))))))
+
+  ;; Looks up key in a 'obj node, returning the value node or nil if absent.
+  (def- obj-find ((xs (list any)) (key str)) -> any
+    (cond
+      ((null xs) nil)
+      ((equal (car (car xs)) key) (cdr (car xs)))
+      (t (obj-find (cdr xs) key))))
+
+  (def wj-get ((o any) (key str)) -> any
+    (if (and (not (null o)) (eq (at o 0) 'obj))
+      (obj-find (at o 1) key)
+      nil))
+
+  ;; Checks all bad self-test vectors are rejected under strict mode.
+  (def- check-bad-vecs ((xs (list str)) (idx i64)) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (let ((r (wj-parse (car xs) nil)))
+        (if (at r 0)
+          (progn (print-err (cat "w3_json_strict selftest: accepted invalid vector " (str idx) ": " (car xs)))
+                 (c-abort) 1)
+          (check-bad-vecs (cdr xs) (fx+ idx 1))))))
+
+  ;; Checks all good self-test vectors are accepted under strict mode.
+  (def- check-good-vecs ((xs (list str)) (idx i64)) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (let ((r (wj-parse (car xs) nil)))
+        (if (not (at r 0))
+          (progn (print-err (cat "w3_json_strict selftest: rejected valid vector " (str idx) ": " (car xs)
+                                 " (" (at r 2) ")"))
+                 (c-abort) 1)
+          (check-good-vecs (cdr xs) (fx+ idx 1))))))
+
+  ;; Runs the complete 42-bad + 11-good self-test vector suite from w3_json_strict.h.
+  (def wj-selftest () -> bool (!io !ffi)
+    (let ((bad (list "" " " "nul" "[1,]" "{\"a\":1,}" "{\"a\" 1}" "[NaN]" "[nan]" "[Infinity]" "[-Infinity]" "[inf]"
+                     "[+1]" "[01]" "[1.]" "[.5]" "[1e]" "[1e+]" "[-]" "\"\\x\"" "\"\\u12\"" "\"\\uZZZZ\""
+                     "\"\\ud800\"" "\"\\udc00\"" "\"\\ud800\\u0041\""
+                     (cat "\"a" (bytes-byte 1) "\"") (cat "\"" (bytes-byte 31) "\"")
+                     (cat "\"" (bytes-byte 192) (bytes-byte 175) "\"")
+                     (cat "\"" (bytes-byte 224) (bytes-byte 128) (bytes-byte 175) "\"")
+                     (cat "\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\"")
+                     (cat "\"" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "\"")
+                     (cat "\"" (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) "\"")
+                     (cat "\"" (bytes-byte 195) "\"")
+                     (cat "\"" (bytes-byte 226) (bytes-byte 130) "\"")
+                     (cat "\"" (bytes-byte 128) "\"")
+                     (cat "\"" (bytes-byte 255) "\"")
+                     "{} x" "[] []" "{\"a\":1,\"a\":2}" "\"abc" "[1 2]" "tru" "{1:2}"))
+          (good (list "{}" "[]" "0" "-0" "1.5e-3" "\"\\ud83d\\ude00\""
+                      (cat "\"" (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "\"")
+                      (cat "\"" (bytes-byte 127) "\"")
+                      "{\"a\":[1,{\"b\":null}],\"c\":\"\\u0000\"}\n"
+                      "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"" "1E+2")))
+      (check-bad-vecs bad 0)
+      (check-good-vecs good 0)
+      t)))
