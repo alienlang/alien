@@ -317,6 +317,10 @@
 ;;;            -O1/-O2/GC64K, AArch64 under qemu), live real-world system CA-bundle + OpenSSL + OpenSSH oracle
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without openssl and ssh-keygen), plus pem_checked and
 ;;;            x509_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+;;;   cose_checked RFC 9052/9053/8392 COSE_Sign1, COSE_Mac0, and CWT Claims anti-CVE checked codec conformance across
+;;;            -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+;;;   multipart_checked RFC 7578/2046 multipart/form-data anti-CVE checked codec conformance across
+;;;            -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   automata  strict pure suffix array, FM-index, Aho-Corasick, and trie/Levenshtein oracles across
 ;;;         all modes and AArch64; 50,000 wire mutation trials at -O2 and GC64K.
 ;;;   raft     raft, raft_log and raft_sim pure Sans-IO Raft consensus engine and deterministic chaos
@@ -9082,8 +9086,10 @@
          (coding (if (or all-p (equal section "ecc")) (run-ecc repo-dir alien tmp-dir sch) sch))
          (qnd (if (or all-p (equal section "quad_nd")) (run-quad-nd repo-dir alien tmp-dir coding) coding))
          (qtm (if (or all-p (equal section "quantum")) (run-quantum repo-dir alien tmp-dir qnd) qnd))
-         (art (if (or all-p (equal section "audio_rt")) (run-audio-rt repo-dir alien tmp-dir qtm) qtm)))
-    (if (or all-p (equal section "media")) (run-media repo-dir alien tmp-dir art) art)))
+         (art (if (or all-p (equal section "audio_rt")) (run-audio-rt repo-dir alien tmp-dir qtm) qtm))
+         (cose (if (or all-p (equal section "cose_checked")) (run-cose-checked repo-dir alien tmp-dir art) art))
+         (mp (if (or all-p (equal section "multipart_checked")) (run-multipart-checked repo-dir alien tmp-dir cose) cose)))
+    (if (or all-p (equal section "media")) (run-media repo-dir alien tmp-dir mp) mp)))
 
 ;; Runs tests/x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -9185,6 +9191,30 @@
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir "x509_checked" "tests/x509_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "x509_checked" "tests/x509_checked_test.aln")))
+
+;; Section cose_checked: RFC 9052/9053/8392 COSE_Sign1, COSE_Mac0 & CWT Claims anti-CVE checked codec conformance.
+(def run-cose-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "cose_checked --strict-types --caps none" "tests/cose_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "COSE_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "cose_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/cose_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "cose_checked" "tests/cose_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "cose_checked" "tests/cose_checked_test.aln")))
+
+;; Section multipart_checked: RFC 7578/2046 multipart/form-data anti-CVE checked codec conformance.
+(def run-multipart-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "multipart_checked --strict-types --caps none" "tests/multipart_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "MULTIPART_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "multipart_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/multipart_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "multipart_checked" "tests/multipart_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "multipart_checked" "tests/multipart_checked_test.aln")))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
 (def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -9424,7 +9454,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -9462,7 +9492,7 @@
 
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
-  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt"))
+  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt" "cose_checked" "multipart_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
@@ -9627,7 +9657,7 @@
       ((not (all-valid-sections-p sections))
        (progn
          (print-err "usage: tests/run_pkg_test.aln [all|pv_solar|rheo_poly|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|media|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|epi_pop|survival|econ|sig_stats|gopt|combopt|netflow|queue_rely|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|pelec_motor|comp_lam|mat_constit] ...")
-         (print-err "usage: tests/run_pkg_test.aln [all|pv_solar|rheo_poly|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|media|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|epi_pop|survival|econ|sig_stats|gopt|combopt|netflow|queue_rely|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|pelec_motor|comp_lam|mat_constit|audio_rt] ...")
+         (print-err "usage: tests/run_pkg_test.aln [all|pv_solar|rheo_poly|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|media|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|epi_pop|survival|econ|sig_stats|gopt|combopt|netflow|queue_rely|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|pelec_motor|comp_lam|mat_constit|audio_rt|cose_checked|multipart_checked] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/pkg_test.aln"))))
        (progn
