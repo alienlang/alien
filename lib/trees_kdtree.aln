@@ -428,12 +428,31 @@
                (knn-visit w x order q boxes fslot flo fhi d next dim k
                  (if (fx<= d dim) (f64+ bound plane) bound))))))))
 
-  ;; Pops the heap in reverse order directly into ascending output lanes.
-  (def- unpack ((heap !f64-vec) (k i64) (ids !i32-vec) (ds !f64-vec)) -> Neighbors
-    (let* ((j (fx- k 1)) (off (fxshl j 1)) (id (f64->int (f64-vec-ref heap 1))) (dist (f64-vec-ref heap 0)))
-      (if (fx= j 0) (make-neighbors (i32-vec-set ids 0 id) (f64-vec-set ds 0 dist))
-        (let* ((last (f64-vec-ref heap off)) (idx (f64-vec-ref heap (fx+ off 1))))
-          (unpack (sift heap 0 j last idx) j (i32-vec-set ids j id) (f64-vec-set ds j dist))))))
+  ;; @opt-hot Single-loop fused heap pop and sift writing ascending (id, dist) directly into ids[0..k) and ds[0..k).
+  (def- unpack ((heap !f64-vec) (ids !i32-vec) (ds !f64-vec) (i i64) (j i64) (dist f64) (id f64)) -> Neighbors
+    (cond
+      ((fx< i 0)
+       (let* ((d0 (f64-vec-ref heap 0)) (id0 (f64->int (f64-vec-ref heap 1)))
+              ((ids1 !i32-vec) (i32-vec-set ids j id0))
+              ((ds1 !f64-vec) (f64-vec-set ds j d0)))
+         (if (fx= j 0)
+           (make-neighbors ids1 ds1)
+           (let* ((off (fxshl j 1))
+                  (ld (f64-vec-ref heap off))
+                  (li (f64-vec-ref heap (fx+ off 1))))
+             (unpack heap ids1 ds1 0 j ld li)))))
+      (t
+       (let* ((a (fx+ (fxshl i 1) 1)) (b (fx+ a 1)) (p (fxshl i 1)))
+         (if (fx>= a j)
+           (unpack (f64-vec-set (f64-vec-set heap p dist) (fx+ p 1) id) ids ds -1 (fx- j 1) 0.0 0.0)
+           (let* ((ao (fxshl a 1)) (bo (fxshl b 1))
+                  (ad (f64-vec-ref heap ao)) (ai (f64-vec-ref heap (fx+ ao 1)))
+                  (bd (if (fx< b j) (f64-vec-ref heap bo) ad)) (bi (if (fx< b j) (f64-vec-ref heap (fx+ bo 1)) ai))
+                  (right (worse-pair bd bi ad ai)) (child (if right b a))
+                  (d (if right bd ad)) (ix (if right bi ai)))
+             (if (worse-pair d ix dist id)
+               (unpack (f64-vec-set (f64-vec-set heap p d) (fx+ p 1) ix) ids ds child j dist id)
+               (unpack (f64-vec-set (f64-vec-set heap p dist) (fx+ p 1) id) ids ds -1 (fx- j 1) 0.0 0.0))))))))
 
   ;; Returns exactly k neighbors ordered by squared Euclidean distance, then original row ID.
   (def kdtree-knn ((tree KDTree) (q f64-vec) (k i64)) -> (res/Result Neighbors str)
@@ -451,7 +470,7 @@
                       (knn-visit-8 h0 tree q size (fxor (fxshl 1 24) k) sbase)))
                   (knn-visit h0 pts ord q boxes 1 0 size 0 0 dim k 0.0)))
                ((ids !i32-vec) (i32-vec-make k 0)) ((dist !f64-vec) (n/fresh-f64 k)))
-          (res/Ok (unpack heap k ids dist))))))
+          (res/Ok (unpack heap ids dist -1 (fx- k 1) 0.0 0.0))))))
 
   (type Hits (pair (list i64) (list f64)))
 
