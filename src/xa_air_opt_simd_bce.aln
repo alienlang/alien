@@ -32,8 +32,21 @@
          (t nil))))))
 
 ;; True when integer `c` fits the safe slab offset bound `[-2^30, 2^30]`.
-(def- xa-air-sbce-c-ok-p (c) -> bool
+(def xa-air-sbce-c-ok-p (c) -> bool
   (and (numberp c) (not (f64p c)) (xa-air-s3-fixnum-p c) (fx>= c -1073741824) (fx<= c 1073741824)))
+
+;; Record `nn` in `m0['__n61]` in O(1) when `op` is `(l.sar _ k)` with `3 <= k <= 63` (signed <= 61-bit).
+(def xa-air-sbce-ms-n61-add (m0 nn op args)
+  (if (and (equal (xa-air-opt-licm-opstr op) "l.sar") (fx= (xa-list-len args) 2)
+           (let ((k (xa-air-opt-loop-imm (nth 1 args)))) (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63))))
+    (put m0 '__n61 (put (if (has m0 '__n61) (get m0 '__n61) (map)) nn t))
+    m0))
+
+;; True when `opnd` is proven signed <= 61-bit in O(1) via `fx` or `ms[2]['__n61]` (so `opnd + c` never overflows).
+(def xa-air-sbce-narrow61-ms-p (opnd ms (fx vec)) -> bool
+  (or (xa-air-sbce-narrow61-p opnd fx)
+      (and (vecp ms) (xa-air-opt-licm-var-p opnd)
+           (let ((nm (get (vec-ref ms 2) '__n61))) (and (mapp nm) (has nm (nth 1 opnd)))))))
 
 ;; Target-neutral signed 32-bit integer fit check `[-2^31, 2^31 - 1]`.
 (def- xa-air-sbce-i32-fits-p (n) -> bool

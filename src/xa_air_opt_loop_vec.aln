@@ -2608,12 +2608,19 @@
              (pblk1 (xa-air-mk-blk -1 (xa-air-blk-name pblk) (xa-air-blk-params pblk) (xa-air-blk-insts pblk) (xa-air-opt-loop-jump (xa-air-bref0 dnm)) (xa-air-blk-attrs pblk))))
         (cons (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-air-opt-loop-blk-list blks 0 (vec-len blks) (put (map) pid pblk1) new-blks nil))) dnm)))))
 
+;; True when header `h` (`hn`) was already visited or vectorized (`_lf0`/`_lvd0`/`_lve0`/`_lvs0`/`_vb*`/`_vec0`/`lv-no-unroll`).
+(def- xa-air-opt-lv-hdr-skip-p (h hn (fx vec) done key) -> bool
+  (let ((bi (vec-ref fx 1)))
+    (or (has done key) (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0")) (has bi (cat hn "_lve0")) (has bi (cat hn "_lvs0"))
+        (has bi (cat hn "_vb40")) (has bi (cat hn "_vb20")) (has bi (cat hn "_vec0"))
+        (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) h)) "lv-no-unroll"))))
+
 ;; Tries vectorization on the headers `hdrs` (inner loops first) with optional opt-notes (`on-p`): returns `(fn done real-p ev)` or `(nil ev)`.
 (def- xa-air-opt-lv-try-hdrs-on (hdrs fn (fx vec) done on-p ev)
   (if (null hdrs) (if on-p (list nil done nil ev) nil)
-    (let* ((h (car hdrs)) (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h))) (bi (vec-ref fx 1)) (key (cat "vec:" hn))
+    (let* ((h (car hdrs)) (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h))) (key (cat "vec:" hn))
            (fname (xa-air-fn-name fn)) (vk (xa-on-loop-ver-key hn)) (rk (list 'lv fname (car vk) (cdr vk)))
-           (skip (or (has done key) (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0")) (has bi (cat hn "_lve0")) (has bi (cat hn "_vec0"))))
+           (skip (xa-air-opt-lv-hdr-skip-p h hn fx done key))
            (lp (if skip nil (xa-air-opt-loop-rec-n h fx 48))) (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx))))
       (cond
         (skip (xa-air-opt-lv-try-hdrs-on (cdr hdrs) fn fx (put done key t) on-p ev))
@@ -2643,8 +2650,8 @@
 ;; Witness whether any remaining unvisited header in `hdrs` would still commit SIMD (excluding scalar 2-latch traces!) when `left == 0`.
 (def- xa-on-lv-budget-witness (hdrs fn fx done)
   (if (null hdrs) nil
-    (let* ((h (car hdrs)) (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h))) (bi (vec-ref fx 1)) (key (cat "vec:" hn))
-           (skip (or (has done key) (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0")) (has bi (cat hn "_lve0")) (has bi (cat hn "_vec0"))))
+    (let* ((h (car hdrs)) (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h))) (key (cat "vec:" hn))
+           (skip (xa-air-opt-lv-hdr-skip-p h hn fx done key))
            (lp (if skip nil (xa-air-opt-loop-rec-n h fx 48))) (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx)))
            (r (cond ((or skip (and (null iv) (not (null lp)))) nil) ((and (not (null lp)) (eq (vec-ref lp 4) 'entry)) nil)
                     ((null lp) (xa-air-opt-lv-u-try-on fn fx h 'simd-only)) (t (xa-air-opt-lv-try-loop fn fx lp iv)))))

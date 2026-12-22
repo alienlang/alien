@@ -1570,6 +1570,90 @@
       "OK"
       (error (cat "satsub_spill: missing spilled-dest cmovb+store in " (str ir-f))))))
 
+;; True when `ins` loads an operand into `%r11` (`mov r11, reg` or `mov r11, [rbp/rsp + off]`).
+(def- xa-be-x64-load-r11-p (ins)
+  (and (pairp ins)
+       (or (and (fx= (car ins) 1) (fx= (nth 1 ins) 11))
+           (and (fx= (car ins) 2) (fx= (nth 1 ins) 11) (or (fx= (nth 2 ins) 5) (fx= (nth 2 ins) 4))))))
+
+;; True when `ins` stores `%r11` into a stack spill slot distinct from `tmp0(%rbp)`.
+(def- xa-be-x64-spill-r11-p (ins (tmp0 i64))
+  (and (pairp ins) (fx= (car ins) 3) (fx= (nth 3 ins) 11)
+       (or (and (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0) (not (fx= (nth 2 ins) tmp0)))
+           (and (fx= (nth 1 ins) 4) (fx>= (nth 2 ins) 0)))))
+
+;; True when `xs` (length `rem`) starts with borrowed-reg spilled sat_sub `[save tmp0, load->11, xor rd, sub k, (opt d1-st), cmovb, restore tmp0, spill d2]`.
+(def- xa-be-x64-borrow-satsub-at-p (xs (rem i64) (k i64) (d1-st bool))
+  (let ((n (if d1-st 8 7)))
+    (if (fx< rem n) nil
+      (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (i3 (nth 3 xs))
+             (i4 (if d1-st (nth 5 xs) (nth 4 xs))) (i5 (if d1-st (nth 6 xs) (nth 5 xs)))
+             (i6 (if d1-st (nth 7 xs) (nth 6 xs))) (id1 (if d1-st (nth 4 xs) nil)))
+        (and (pairp i0) (fx= (car i0) 3) (fx= (nth 1 i0) 5) (fx< (nth 2 i0) 0)
+             (let ((tmp0 (nth 2 i0)) (rd (nth 3 i0)))
+               (and (not (fx= rd 4)) (not (fx= rd 5)) (not (fx= rd 11))
+                    (xa-be-x64-load-r11-p i1)
+                    (pairp i2) (fx= (car i2) 163) (fx= (nth 1 i2) rd) (fx= (nth 2 i2) rd)
+                    (pairp i3) (fx= (car i3) 12) (fx= (nth 1 i3) 11) (fx= (nth 2 i3) k)
+                    (or (not d1-st)
+                        (and (pairp id1)
+                             (or (and (fx= (car id1) 1) (not (fx= (nth 1 id1) rd)) (fx= (nth 2 id1) 11))
+                                 (xa-be-x64-spill-r11-p id1 tmp0))))
+                    (pairp i4) (fx= (car i4) 76) (equal (nth 1 i4) "b") (fx= (nth 2 i4) 11) (fx= (nth 3 i4) rd)
+                    (pairp i5) (fx= (car i5) 2) (fx= (nth 1 i5) rd) (fx= (nth 2 i5) 5) (fx= (nth 3 i5) tmp0)
+                    (xa-be-x64-spill-r11-p i6 tmp0))))))))
+
+;; Search compiled x86-64 MIR list `xs` (length `rem`) in O(L) for the borrowed-register spilled sat_sub sequence for `k`.
+(def- xa-be-x64-has-borrow-satsub-p (xs (rem i64) (k i64) (d1-st bool))
+  (cond ((or (null xs) (fx< rem (if d1-st 8 7))) nil)
+        ((xa-be-x64-borrow-satsub-at-p xs rem k d1-st) t)
+        (t (xa-be-x64-has-borrow-satsub-p (cdr xs) (fx- rem 1) k d1-st))))
+
+;; Direct MIR regression pinning Wave-4G `dg < 0` + `g0` conflict borrowed-register save/xor/sub/cmovb/restore/spill sequence.
+(def xa-be-x64-satsub-borrow-spill-selftest ()
+  (let* ((src
+           (cat "(air-module satsub_borrow_spill\n"
+                "  (func sink ((x i64)) -> (i64)\n"
+                "    (attrs (effects) (caps))\n"
+                "    (block entry ((x i64))\n"
+                "      (= (r i64) (l.add x (i 1)))\n"
+                "      (ret r)))\n"
+                "  (func f ((x i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (i64)\n"
+                "    (attrs (effects trap) (caps))\n"
+                "    (block entry ((x i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64))\n"
+                "      (= (v0 i64) (l.add x (i 101))) (= (v1 i64) (l.add a0 (i 102)))\n"
+                "      (= (v2 i64) (l.add a1 (i 103))) (= (v3 i64) (l.add a2 (i 104)))\n"
+                "      (= (v4 i64) (l.add a3 (i 105))) (= (v5 i64) (l.add a4 (i 106)))\n"
+                "      (= (v6 i64) (l.add v0 v1)) (= (v7 i64) (l.add v2 v3)) (= (v8 i64) (l.add v4 v5))\n"
+                "      (= (c0 b1) (l.uge x (i 23)))\n"
+                "      (= (d0 i64) (l.sub x (i 23)))\n"
+                "      (= (s0 i64) (l.select c0 d0 (i 0)))\n"
+                "      (= (c1 b1) (l.uge a0 (i 29)))\n"
+                "      (= (d1 i64) (l.sub a0 (i 29)))\n"
+                "      (= (s1 i64) (l.select c1 d1 (i 0)))\n"
+                "      (= (q0 i64) (l.add v0 v1)) (= (q1 i64) (l.add q0 v2)) (= (q2 i64) (l.add q1 v3))\n"
+                "      (= (q3 i64) (l.add q2 v4)) (= (q4 i64) (l.add q3 v5)) (= (q5 i64) (l.add q4 v6))\n"
+                "      (= (q6 i64) (l.add q5 v7)) (= (q7 i64) (l.add q6 v8)) (= (q8 i64) (l.add q7 x))\n"
+                "      (= (w i64) (call sink q8))\n"
+                "      (= (t0 i64) (l.add a0 a1)) (= (t1 i64) (l.add t0 a2))\n"
+                "      (= (t2 i64) (l.add t1 a3)) (= (t3 i64) (l.add t2 a4))\n"
+                "      (= (u0 i64) (l.add s0 s1)) (= (u1 i64) (l.add u0 d1)) (= (u2 i64) (l.add u1 w))\n"
+                "      (= (r i64) (l.add t3 u2))\n"
+                "      (ret r))))\n"))
+         (pr (xa-air-parse-str src))
+         (m (if (car pr) (cdr pr) (error "satsub_borrow_spill parse failed")))
+         (flm (put (put (map) "sink" (list "xfn_sink" "xclo_sink" 1)) "f" (list "xfn_f" "xclo_f" 6)))
+         (res (xa-be-x64-compile-mod m flm (xa-cmod-new) nil))
+         (fns-ir (if (xa-air-err-p res) (error (cat "satsub_borrow_spill compile failed: " (str res))) (nth 0 (cdr res))))
+         (ir-f (nth 1 fns-ir))
+         (ir-len (xa-list-len ir-f))
+         (ok-ir (xa-be-x64-check-all-fns-ir fns-ir (xa-air-mod-funcs m)))
+         (ok-s0 (xa-be-x64-has-borrow-satsub-p ir-f ir-len 23 nil))
+         (ok-s1 (xa-be-x64-has-borrow-satsub-p ir-f ir-len 29 t)))
+    (if (and ok-ir ok-s0 ok-s1)
+      "OK"
+      (error (cat "satsub_borrow_spill failed ok=" (cat (str (list ok-ir ok-s0 ok-s1)) (cat " ir=" (str ir-f))))))))
+
 ;; Regression pinning compact 4B op 46/47 GAS emission, ELF/A64 arity & integer checks, data-defs sizing, and JIT rejection.
 (def xa-be-x64-compact-data4-selftest () (!try)
   (let* ((gas (xa-emit-gas '((0 "_start") (21))
