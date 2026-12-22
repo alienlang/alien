@@ -405,6 +405,141 @@
                    (str sz2) " B / " (str szs) " B)"))
          f-live)))
 
+;; Build source for section 10: rich `--lib` exercising maps, floats/Ryu, strbuf-push-i64, NaN equality, and arena.
+(def- lib-shake-diet-src () -> str
+  (cat "(def- fill-map ((i i64) (n i64) (m any)) -> any\n"
+       "  (if (fx>= i n) m (fill-map (fx+ i 1) n (map-put m (cat \"k\" (str i)) (fx* i 3)))))\n"
+       "(def- check-diet ((n i64)) -> i64\n"
+       "  (with-arena\n"
+       "    (let* ((m (fill-map 0 n (map)))\n"
+       "           (s0 (str (f64 \"-3.141592653589793\")))\n"
+       "           (s1 (str (f64 \"1e-308\")))\n"
+       "           (sb (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-new 64) 0) \":\") -98765432101234))\n"
+       "           (sbs (strbuf-to-str sb))\n"
+       "           (nan (f64/ 0.0 0.0))\n"
+       "           (vnan (vec (list 1 2) (f64-vec-make 4 nan)))\n"
+       "           (vok (vec (list 1 2) (f64-vec-make 4 1.5)))\n"
+       "           (eq1 (if (equal vnan vnan) 1000 0))\n"
+       "           (eq2 (if (equal vok vok) 1 0))\n"
+       "           (gv (map-get-or m \"k17\" -1))\n"
+       "           (hv (if (map-has m \"k17\") 1 0)))\n"
+       "      (if (and (equal s0 \"-3.141592653589793\") (equal s1 \"1.0e-308\")\n"
+       "               (equal sbs \"0:-98765432101234\") (fx= eq1 0) (fx= eq2 1) (fx= hv 1))\n"
+       "        gv -999))))\n"
+       "(export-c \"check_diet\" check-diet ((n i64)) -> i64)\n"))
+
+;; Check section 10: `--lib` dead-runtime shaking (`-O2` & `-Os`, x64/A64/Wasm32) and live `-O2 == -Os` C parity.
+(def- test-lib-shake-diet-parity ((wd str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat wd "/shake_diet.aln"))
+         (_w (write-file src (lib-shake-diet-src)))
+         (x2 (cat wd "/sd_x64_o2.o")) (xs (cat wd "/sd_x64_os.o"))
+         (a2 (cat wd "/sd_a64_o2.o")) (as (cat wd "/sd_a64_os.o"))
+         (ws (cat wd "/sd_wasm_os.wasm"))
+         (c1 (at (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--verify-ir" "--file" src "--out-obj" x2) "") 0))
+         (c2 (at (sh/exec-cmd (list "./build/alien" "-Os" "--lib" "--verify-ir" "--file" src "--out-obj" xs) "") 0))
+         (c3 (at (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-obj" a2) "") 0))
+         (c4 (at (sh/exec-cmd (list "./build/alien" "-Os" "--lib" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-obj" as) "") 0))
+         (c5 (at (sh/exec-cmd (list "./build/alien" "-Os" "--lib" "--target" "wasm32-unknown-unknown" "--file" src "--out-obj" ws) "") 0))
+         (dead-both (list "rt_w1s_arena_grow_at" "rt_w1s_ring_ok"
+                          "rt_w1s_ring_cap" "rt_w1s_nursery_next_end" "rt_w1s_nursery_lift"
+                          "rt_w1s_nursery_shrink" "rt_w1s_pfree_large_alloc"))
+         (dead-os (list "rt_lib_ext_bytes_register" "rt_w1d_fbip_hnode_put" "rt_f64_parse_fast_raw"
+                        "rt_ryu_shorten_slow" "rt_w1n_fmt_u64_d8" "rt_w1x_skip_ws_avx"
+                        "rt_w1x_json_special_avx" "rt_w1x_eq_bytes_avx_val"))
+         (lx2 (if (fx= c1 0) (string-join (find-leaked-syms (read-sym-map x2) dead-both 32 nil) ",") "compile"))
+         (lxs (if (fx= c2 0) (string-join (find-leaked-syms (read-sym-map xs) (append dead-both dead-os) 32 nil) ",") "compile"))
+         (la2 (if (fx= c3 0) (string-join (find-leaked-syms (read-sym-map a2) dead-both 32 nil) ",") "compile"))
+         (las (if (fx= c4 0) (string-join (find-leaked-syms (read-sym-map as) (append dead-both dead-os) 32 nil) ",") "compile"))
+         (m2 (if (fx= c1 0) (read-sym-map x2) (map)))
+         (ms (if (fx= c2 0) (read-sym-map xs) (map)))
+         (cp-sz (get-or ms "rt_x64_u8_copy_fast" 0))
+         (eb-ok (and (fx> (get-or m2 "alien_ext_bytes_registry_init" 0) 0)
+                     (fx> (get-or m2 "alien_ext_bytes_va_reserve" 0) 0)))
+         (cc (sh/which "cc"))
+         (f-live
+           (if (equal cc "")
+             (progn (print "  [SKIP] lib shake diet live host: cc not found") 0)
+             (let* ((h (cat wd "/sd_host.c"))
+                    (b2 (cat wd "/sd_host_o2")) (bs (cat wd "/sd_host_os"))
+                    (_wh (write-file h
+                           (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                                "extern int alien_lib_init(void);\nextern int alien_lib_thread_detach(void);\n"
+                                "extern int alien_lib_shutdown(void);\nextern int64_t check_diet(int64_t n);\n"
+                                "#ifdef CHECK_EB\nextern int64_t alien_ext_bytes_set_va_cap(uint64_t cap);\n"
+                                "extern int64_t alien_ext_bytes_va_reserve(uint64_t bytes, uint64_t *out_id);\n"
+                                "extern int64_t alien_ext_bytes_va_release(uint64_t id);\n#endif\n"
+                                "int main(void){\n"
+                                "  if(alien_lib_init()!=0)return 2;\n"
+                                "  if(check_diet(32)!=51)return 3;\n"
+                                "#ifdef CHECK_EB\n  uint64_t rid=0;\n"
+                                "  if(alien_ext_bytes_set_va_cap(1048576)!=0)return 4;\n"
+                                "  if(alien_ext_bytes_va_reserve(4096,&rid)!=0||rid==0)return 6;\n"
+                                "  if(alien_ext_bytes_va_release(rid)!=0)return 7;\n#endif\n"
+                                "  if(alien_lib_thread_detach()!=0||alien_lib_shutdown()!=0)return 5;\n"
+                                "  puts(\"SD_OK\"); return 0;\n}\n")))
+                    (l2 (if (fx= c1 0) (sh/exec-cmd (list cc "-DCHECK_EB" "-Wall" "-Wextra" "-Werror" h x2 "-lpthread" "-lm" "-o" b2) "") (vec 1 "" "")))
+                    (ls (if (fx= c2 0) (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" h xs "-lpthread" "-lm" "-o" bs) "") (vec 1 "" "")))
+                    (r2 (if (fx= (at l2 0) 0) (sh/exec-cmd (list b2) "") (vec 1 "" "")))
+                    (rs (if (fx= (at ls 0) 0) (sh/exec-cmd (list bs) "") (vec 1 "" ""))))
+               (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "SD_OK")
+                         (fx= (at rs 0) 0) (s/contains (at rs 1) "SD_OK"))
+                    "live x86-64 --lib -O2 == -Os parity (HAMT + Ryu/f64 + strbuf-i64 + NaN + eb-stub)")))))
+    (fx+ (fx+ (chk (and (fx= c1 0) (fx= c2 0) (fx= c3 0) (fx= c4 0) (fx= c5 0))
+                   "lib-shake-diet fixture compiles across x64/a64 (-O2/-Os --verify-ir) and wasm32 (-Os)")
+              (chk (and (equal lx2 "") (equal lxs "") (equal la2 "") (equal las "") eb-ok (fx<= cp-sz 128))
+                   (cat "lib-shake-diet zero dead-rt leaks (x2=" lx2 " xs=" lxs " a2=" la2 " as=" las " copy=" (str cp-sz) " B)")))
+         f-live)))
+
+;; Check section 11: AArch64 `-O2 --lib --emit-lib-rt` must outline strictly cold init/error routines and never
+;; outline steady-state GC, arena, eq, fmt, intern, type-name, ext_bytes, PAL I/O/spawn, sandbox, export-return, or print helpers.
+(def- a64-o2-check-syms ((od str) (obj str) (syms (list str)) (want-out bool) (acc str)) -> str (!exec)
+  (if (null syms)
+    acc
+    (let* ((sym (car syms))
+           (r (sh/exec-cmd (list od (cat "--disassemble=" sym) obj) ""))
+           (out (at r 1))
+           (has-thk (s/contains out "__xa_a64_"))
+           (bad (or (not (fx= (at r 0) 0)) (not (s/contains out (cat "<" sym ">:")))
+                    (if want-out (not has-thk) has-thk))))
+      (a64-o2-check-syms od obj (cdr syms) want-out
+        (if bad (cat acc sym "(rc=" (str (at r 0)) ") ") acc)))))
+
+(def- pick-a64-objdump ((cands (list str)) (obj str)) -> str (!exec)
+  (if (null cands)
+    ""
+    (let* ((cand (car cands))
+           (pr (sh/exec-cmd (list cand "-d" "--start-address=0" "--stop-address=4" obj) "")))
+      (if (and (fx= (at pr 0) 0) (s/contains (at pr 1) "Disassembly of section .text:"))
+        cand
+        (pick-a64-objdump (cdr cands) obj)))))
+
+(def- test-a64-o2-cold-only-outlining ((wd str)) -> i64 (!io !fs !exec)
+  (let* ((obj (cat wd "/rt_a64_o2.o"))
+         (rc (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64" "--lib" "--emit-lib-rt" "--out-obj" obj) ""))
+         (od (if (fx= (at rc 0) 0)
+               (pick-a64-objdump (list "/usr/local/bin/objdump" "aarch64-linux-gnu-objdump" "llvm-objdump" "objdump") obj)
+               "")))
+    (if (and (fx= (at rc 0) 0) (equal od ""))
+      (progn (print "  [SKIP] AArch64 -O2 --lib disasm check: multiarch objdump unavailable") 0)
+      (let* ((forbidden (list "rt_gc_run" "rt_gc_grow_for" "rt_w1s_fut_weak_sweep" "rt_w1s_arena_maybe_shrink"
+                              "rt_w1s_arena_slab_alloc" "rt_w1d_has_nan_visit" "rt_lib_shared_attach_tc"
+                              "rt_lib_eb_revoke_slot" "rt_lib_ext_bytes_va_reserve" "rt_lib_eb_ensure_f_cap"
+                              "rt_w1d_fmt_inner" "rt_w1n_ryu_ent_cold" "rt_intern_buf_miss" "rt_type_name"
+                              "rt_clo_name" "rt_pal_open" "rt_pal_spawn_thread" "rt_sb_parse_caps"
+                              "rt_lib_exit_maybe_trim_slow" "rt_lib_trim_tc_unused" "rt_pal_trim_region" "rt_print_fd"
+                              "rt_lib_drain_orphans" "rt_pal_auxv_query" "rt_pal_stack_limit_raw"
+                              "rt_w1s_arena_slabs_drop_all" "rt_w1s_fut_weak_release_all" "rt_w1s_los_release_all_tc"
+                              "rt_w1s_old_init_sz" "rt_w1s_old_try_init" "rt_lib_err_active_add"
+                              "rt_lib_init_cancel_disable" "rt_lib_thr_key_set" "rt_lib_last_error"
+                              "rt_lib_shared_init_mod" "rt_lib_init_flush_wait_cur" "rt_lib_ext_bytes_set_va_cap"
+                              "rt_lib_shutdown" "rt_lib_shared_shutdown" "rt_lib_thread_trim"
+                              "rt_lib_do_init" "rt_lib_freeze_mod_range" "rt_lib_leaf_gate_upd"))
+             (required (list "rt_fatal_str" "rt_err_val"))
+             (leaks (if (fx= (at rc 0) 0) (a64-o2-check-syms od obj forbidden nil "") "build-err"))
+             (miss (if (fx= (at rc 0) 0) (a64-o2-check-syms od obj required t "") "build-err")))
+        (chk (and (fx= (at rc 0) 0) (equal leaks "") (equal miss ""))
+             (cat "AArch64 -O2 --lib --emit-lib-rt error/unwind-only outlining verified across 43 non-error + 2 error controls (leaks=" leaks " miss=" miss ")"))))))
+
 ;; Entrypoint executing all Wave S8b `--lib -Os` runtime-floor & dead-literal regression checks.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (print "=== Wave S8b: --lib -Os Dead-Runtime & Literal Floor Regression Suite ===")
@@ -418,7 +553,9 @@
          (f7 (test-bigint-fmt-parity wd))
          (f8 (test-error-nl-parity wd))
          (f9 (test-cstr-leaf-error-str-parity wd))
+         (f10 (test-lib-shake-diet-parity wd))
+         (f11 (test-a64-o2-cold-only-outlining wd))
          (_rm (sh/rm-rf wd))
-         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 (fx+ f8 f9))))))
+         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ (fx+ f7 f8) (fx+ (fx+ f9 f10) f11))))))
     (print (cat "=== lib_os_rt_floor_test: FAIL=" (str tot) " ==="))
     (if (fx= tot 0) 0 (error (cat "lib_os_rt_floor_test failed: " (str tot))))))

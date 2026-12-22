@@ -1044,7 +1044,7 @@
     "ffi-aes256-gcm-ctx-init" "ffi-aes256-gcm-ctx-seal" "ffi-aes256-gcm-ctx-open" "ffi-aes256-gcm-ctx-open-noclobb" "ffi-aes256-gcm-ctx-wipe"
     "ffi-hkdf-sha256-extract" "ffi-hkdf-sha256-expand" "ffi-hkdf-sha256-expand-label" "force" "format-program"
     "format-sexp" "funcall" "functionp" "futurep" "fx*" "fx+" "fx-" "fx/" "fx<" "fx<=" "fx=" "fx>" "fx>=" "fxand"
-    "fxmod" "fxmulhi" "fxor" "fxshl" "fxshr" "fxxor" "get" "has" "hmac-sha256" "i32-vec-add" "i32-vec-dot" "i32-vec-from-list"
+    "fxmod" "fxmulhi" "fxor" "fxshl" "fxshr" "fxxor" "gc-trim!" "get" "has" "hmac-sha256" "i32-vec-add" "i32-vec-dot" "i32-vec-from-list"
     "i32-vec-cms3-add" "i32-vec-cms3-sum" "i32-vec-jpeg-idct8x8" "i32-vec-len" "i32-vec-make" "i32-vec-ref" "i32-vec-set" "i32-vec-simd-batch" "i32-vec-sum" "i32-vec-vp8l-xform" "i32-vecp"
     "i64-clz" "i64-ctz" "i64-popcnt" "i64-vec-from-list" "i64-vec-jpeg-fdct8x8"
     "i64-vec-len" "i64-vec-make" "i64-vec-ref" "i64-vec-set" "i64-vec-sum" "i64-vecp" "int" "integerp" "len" "length"

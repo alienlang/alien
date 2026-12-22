@@ -224,9 +224,25 @@
   (cond
     ((null cmod) acc)
     ((xa-cmod-opt-size-p cmod)
-     (cons '("rt_w1x_xxh64_avx" . "rt_w1d_xxh64_core") (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64")
-       (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad")
-         (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc)))))
+     (xa-append-fast
+       '(("rt_w1x_xxh64_avx" . "rt_w1d_xxh64_core")
+         ("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64")
+         ("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad")
+         ("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop")
+         ("rt_f64_parse_str" . "rt_f64_parse_str_diet")
+         ("rt_ryu_format" . "rt_w1n_ryu_diet")
+         ("rt_w1x_find_byte_avx" . "rt_w1x_find_byte_sse")
+         ("rt_w1x_html_special_avx" . "rt_w1x_html_special_sse")
+         ("rt_w1x_f64_scale_avx" . "rt_w1x_f64_scale_sse")
+         ("rt_w1x_f32_scale_avx" . "rt_w1x_f32_scale_sse")
+         ("rt_w1x_i32_add_avx" . "rt_w1x_i32_add_sse")
+         ("rt_w1x_f64_mul_add1_avx" . "rt_w1x_f64_mul_add1_sse")
+         ("rt_w1x_skip_ws_avx" . "rt_w1d_skip_ws_diet")
+         ("rt_w1x_json_special_avx" . "rt_w1d_json_special_diet")
+         ("rt_w1n_fmt_u64" . "rt_w1n_fmt_u64_long_diet")
+         ("rt_w1n_fmt_u64_d8" . "rt_w1n_fmt_u64_long_diet")
+         ("rt_w1x_eq_bytes_avx_val" . "rt_w1x_eq_bytes_diet"))
+       acc))
     ((or par-p (not (fx= (fxand (xa-air-rt-scan-quos-flags (xa-cmod-xcmquos cmod) 0) 2) 0))) acc)
     (t (xa-air-rt-append-dc-alts-impl cmod r1 r2 no-ext-big-p lib-p acc))))
 
@@ -320,7 +336,11 @@
          (a3c (if clo-p a3b (cons '("rt_err_arity_clo" . "rt_err_arity") a3b)))
          (a3c1 (if (or (xa-air-rt-in-list-p "rt_err_i64_val" u-both) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots))
                  a3c (cons '("rt_err_i64_msg" . "rt_err_type") a3c)))
-         (a3c2 (if arena-p a3c1 (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1)))
+         (arena-real-p (or (xa-air-rt-refs-use-arena-p u-both) (xa-air-rt-refs-use-arena-p extra-roots)))
+         (a3c2 (cond
+                 (arena-real-p a3c1)
+                 (arena-p (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) a3c1))
+                 (t (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1))))
          (ubits0 (xa-air-rt-diet-scan-bits u-both 0))
          (ebits (xa-air-rt-diet-scan-bits extra-roots 0))
          (allb (fxor ubits0 ebits))
@@ -399,7 +419,8 @@
                         (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a5)))
                     a5))
              (a5d (xa-air-rt-append-dc-alts par-p cmod u-both nil (or cli-main-p all-zero-eff) nil a5b))
-             (a6 (xa-air-rt-append-sub-elf-alts bits a5d)))
+             (a5e (xa-air-rt-append-hamt-diet-alts cmod u-both extra-roots par-p a5d))
+             (a6 (xa-air-rt-append-sub-elf-alts bits a5e)))
         (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-eff))
           (xa-append-fast (xa-air-rt-cli-min-elf-alts) a6)
           a6)))))
@@ -414,6 +435,56 @@
     ((null refs) nil)
     ((equal (car refs) "rt_arena_enter") t)
     (t (xa-air-rt-refs-use-arena-p (cdr refs)))))
+
+;; Closed-world `--lib` GC/ring aliases for standalone-only paths unreachable in library mode.
+(def- xa-air-rt-compact-lib-gc-alts (par-p cmod acc)
+  (let ((l0 (xa-append-fast
+              '(("rt_w1s_env_flag1" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_env_old_va_cap" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_env_max_heap" . "rt_ret_neg1")
+                ("rt_w1s_max_heap_cap_tc" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_max_heap_cap" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_clamp_cap" . "rt_cli_noop_id")
+                ("rt_w1s_promote_init_prefix" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_arena_grow_at" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_ring_ok" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_ring_cap" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_gc_ring_mark" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_gc_ring_clr" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_gc_ring_trim" . "rt_lib_stop_threads_nopar")
+                ("rt_w1s_pfree_large_alloc" . "rt_alloc"))
+              (if (and (not (null cmod)) (xa-cmod-opt-size-p cmod))
+                (cons '("rt_w1s_ring_leave" . "rt_lib_stop_threads_nopar") acc) acc))))
+    (if par-p l0
+      (xa-append-fast
+        '(("rt_w1s_nursery_lift" . "rt_lib_stop_threads_nopar")
+          ("rt_w1s_nursery_next_end" . "rt_w1s_nursery_soft_end")
+          ("rt_w1s_nursery_shrink" . "rt_lib_stop_threads_nopar"))
+        l0))))
+
+;; Closed-world compact object aliases for modules with no reachable `with-arena` entry or parallel tasks.
+(def- xa-air-rt-compact-no-arena-obj-alts (acc)
+  (xa-append-fast
+    '(("rt_arena_unwind_to" . "rt_aot_jit_unwind")
+      ("rt_arena_unwind_to_depth" . "rt_aot_jit_unwind")
+      ("rt_w1s_sync_arenas" . "rt_aot_jit_unwind")
+      ("rt_w1s_arena_grow" . "rt_lib_stop_threads_nopar")
+      ("rt_w1d_arena_epoch_get" . "rt_lib_stop_threads_nopar")
+      ("rt_w1d_vec_alloc" . "rt_w1d_vec_alloc_noar")
+      ("rt_w1d_vec_writable" . "rt_w1d_vec_writable_noar")
+      ("rt_w1s_fbip_vec_set_ar" . "rt_b_vec_set")
+      ("rt_w1d_fbip_f64_vec_set_ar" . "rt_b_f64_vec_set")
+      ("rt_w1s_arena_slab_alloc" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_rem_arena_slab" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_slabs_drop_all" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_slabs_adopt" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_los_gc_p" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_mv_gc_ret" . "rt_freeze_noop")
+      ("rt_w1s_arena_mark_range_exit" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_mark_oom_slab" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_sweep_oom_slabs" . "rt_lib_stop_threads_nopar")
+      ("rt_pal_trim_nursery_rewound" . "rt_lib_stop_threads_nopar"))
+    acc))
 
 ;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
 (def xa-air-rt-compact-obj-alts-ext-btbl (u-refs extra-roots lib-p has-ffi all-val-p ffi-flt-p cmod btbl-p)
@@ -450,30 +521,12 @@
                 a1b0
                 (cons '("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
                   (cons '("rt_ffi_slab_free" . "rt_ffi_slab_free_none") a1b0))))
-         (a1c (if (not lib-p) a1b
-                (xa-append-fast
-                  '(("rt_w1s_env_flag1" . "rt_lib_stop_threads_nopar")
-                    ("rt_w1s_env_old_va_cap" . "rt_lib_stop_threads_nopar")
-                    ("rt_w1s_env_max_heap" . "rt_ret_neg1")
-                    ("rt_w1s_promote_init_prefix" . "rt_lib_stop_threads_nopar"))
-                  a1b)))
+         (a1c (if lib-p (xa-air-rt-compact-lib-gc-alts par-p cmod a1b) a1b))
          (a1 (if (and lib-p (not btbl-p)) (cons '("rt_print_backtrace" . "rt_lib_stop_threads_nopar") a1c) a1c))
          (i64-err-p (or (xa-air-rt-in-list-p "rt_err_i64_val" u-refs) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots)))
          (a2 (if clo-p a1 (cons '("rt_err_arity_clo" . "rt_err_arity") a1)))
          (a2a (if i64-err-p a2 (cons '("rt_err_i64_msg" . "rt_err_type") a2)))
-         (a2b0 (if arena-p
-                 a2a
-                 (xa-append-fast
-                   '(("rt_arena_unwind_to" . "rt_aot_jit_unwind")
-                     ("rt_arena_unwind_to_depth" . "rt_aot_jit_unwind")
-                     ("rt_w1s_sync_arenas" . "rt_aot_jit_unwind")
-                     ("rt_w1s_arena_grow" . "rt_lib_stop_threads_nopar")
-                     ("rt_w1d_arena_epoch_get" . "rt_lib_stop_threads_nopar")
-                     ("rt_w1d_vec_alloc" . "rt_w1d_vec_alloc_noar")
-                     ("rt_w1d_vec_writable" . "rt_w1d_vec_writable_noar")
-                     ("rt_w1s_fbip_vec_set_ar" . "rt_b_vec_set")
-                     ("rt_w1d_fbip_f64_vec_set_ar" . "rt_b_f64_vec_set"))
-                   a2a)))
+         (a2b0 (if arena-p a2a (xa-air-rt-compact-no-arena-obj-alts a2a)))
          (bits0 (xa-air-rt-diet-scan-bits extra-roots (xa-air-rt-diet-scan-bits u-refs 0)))
          (a2b1 (if (or (not arena-p) daemon-obj-p (not (fx= (fxand bits0 147456) 0)))
                  a2b0 (cons '("rt_w1d_vec_alloc" . "rt_w1d_vec_alloc_noar") a2b0)))
@@ -547,11 +600,12 @@
                                 (not (xa-air-rt-refs-use-big-p extra-roots))))
                  (a4a (if no-big-p (cons '("rt_w1n_fmt_big" . "rt_err_type") a4) a4))
                  (a4a3 (xa-air-rt-append-dc-alts par-p cmod u-refs extra-roots t lib-p a4a))
+                 (a4a4 (xa-air-rt-append-hamt-diet-alts cmod u-refs extra-roots par-p a4a3))
                  (a4b (if (fx= (fxand bits 508) 0)
                         (cons '("rt_w1d_eq_rec_pack" . "rt_lib_stop_threads_nopar")
                           (cons '("rt_w1d_hash_d_pack" . "rt_lib_stop_threads_nopar")
-                            (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a4a3)))
-                        a4a3)))
+                            (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a4a4)))
+                        a4a4)))
             (xa-air-rt-append-sub-obj-alts bits a4b)))))))
 
 ;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (keeping backtraces live).
@@ -632,6 +686,7 @@
          (sigs (nth 2 maps))
          (err-roots (nth 3 maps))
          (lbl-map (xa-air-rt-add-tramp-lbls (nth 4 maps)))
+         (raw-alts-p (and (pairp link-mode) (eq (car link-mode) 'aliases)))
          (cl-p (or (eq link-mode 'compact-lib) (and (pairp link-mode) (eq (car link-mode) 'compact-lib))))
          (cmp-p (or cl-p (eq link-mode 'compact) (and (pairp link-mode) (eq (car link-mode) 'compact))))
          (cl-clo-p (and cl-p (or (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots))))
@@ -655,9 +710,13 @@
                     (xa-air-rt-standalone-jit-alts)
                     (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-compact-nopar-alts))))
                  (t nil)))
-         (alias-m (if (null alts) alias-m0 (cdr (xa-air-rt-standalone-jit-aliases alts nil alias-m0))))
+         (alias-m (cond
+                    (raw-alts-p (cdr (xa-air-rt-apply-alias-edges (cdr link-mode) nil alias-m0)))
+                    ((null alts) alias-m0)
+                    (t (cdr (xa-air-rt-standalone-jit-aliases alts nil alias-m0)))))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (vis-pr (if link-mode
+         (trim-p (and link-mode (not raw-alts-p)))
+         (vis-pr (if trim-p
                    (xa-air-rt-raw-worklist-indexed-exp wl0 (map) alias-m body-m target bclo-tbl index)
                    (cons (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl) (cons nil nil))))
          (visited (car vis-pr))
@@ -669,7 +728,7 @@
                          (not (null (xa-sb-get "rt_ffi_trap_msg" visited))) nil)
                        kept-forms0))
          (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
-    (list (if link-mode (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map visited)))
+    (list (if trim-p (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map visited)))
 
 ;; Pre-shakes raw merged runtime routines before lowering with `link-mode`, returning `(list rt-mod full-lbl-map visited)`.
 (def xa-air-rt-shaken-mod-lbl-vis-from-refs (target u-refs extra-roots fix-eff-p link-mode)
@@ -1312,20 +1371,137 @@
                      (and (not (null memo1))
                           (xa-air-rt-kara-all-le-p names memo1 (fx- 5 (xa-sb-get-val '__top__ memo1)))))))))))))
 
+;; True when `refs` contains any symbol that can call `rt_fbip_map_put`.
+(def- xa-air-rt-refs-use-fbip-map-p (refs)
+  (xa-air-rt-refs-in-p refs
+    " rt_fbip_map_put rt_b_map_new rt_clo_map_new rt_b_map_from_pairs rt_clo_map_from_pairs rt_b_map_from_list rt_clo_map_from_list rt_b_map_merge rt_clo_map_merge rt_w2p_dec_val rt_wire_decode rt_clo_wire_decode rt_b_xa_jit_sandbox_isolated "))
+
+;; Append `-Os` HAMT/strbuf-i64 diet aliases (same O(log32 N)/O(1) complexity, ~25 KiB smaller) and non-`-Os` dead
+;; FBIP HAMT helper aliases when `rt_fbip_map_put` is statically unreachable.
+(def- xa-air-rt-append-hamt-diet-alts (cmod r1 r2 par-p acc)
+  (cond
+    ((and (not (null cmod)) (xa-cmod-opt-size-p cmod))
+     (xa-append-fast
+       '(("rt_b_map_get_raw" . "rt_b_map_get_raw_diet")
+         ("rt_b_map_has_raw" . "rt_b_map_has_raw_diet")
+         ("rt_b_map_get" . "rt_b_map_get_diet")
+         ("rt_b_map_has" . "rt_b_map_has_diet")
+         ("rt_b_map_get_sym_raw" . "rt_b_map_get_raw_diet")
+         ("rt_b_map_has_sym_raw" . "rt_b_map_has_raw_diet")
+         ("rt_b_map_put" . "rt_b_map_put_diet")
+         ("rt_fbip_map_put" . "rt_b_map_put_diet")
+         ("rt_w1d_map_put_unchecked" . "rt_w1d_map_put_slow")
+         ("rt_w1d_fbip_map_put_h" . "rt_w1d_map_put_h")
+         ("rt_w1d_fbip_map_put_root_split_do" . "rt_w1d_map_put_root_split_do")
+         ("rt_w1d_fbip_map_put_lvl2_split_do" . "rt_w1d_map_put_lvl2_split_do")
+         ("rt_w1d_fbip_map_put_root_upd" . "rt_w1d_map_put_root_upd")
+         ("rt_w1d_fbip_map_put_lvl2_upd" . "rt_w1d_map_put_lvl2_upd")
+         ("rt_w1d_strbuf_push_i64" . "rt_w1d_strbuf_push_i64_diet")
+         ("rt_fbip_strbuf_push_byte" . "rt_fbip_strbuf_push_byte_diet")
+         ("rt_fbip_strbuf_push_str" . "rt_fbip_strbuf_push_str_diet")
+         ("rt_fbip_strbuf_push_slice" . "rt_fbip_strbuf_push_slice_diet")
+         ("rt_fbip_strbuf_push_i64" . "rt_fbip_strbuf_push_i64_diet"))
+       acc))
+    ((and (not par-p) (not (xa-air-rt-refs-use-fbip-map-p r1)) (not (xa-air-rt-refs-use-fbip-map-p r2)))
+     (xa-append-fast
+       '(("rt_w1d_fbip_map_put_h" . "rt_w1d_map_put_h")
+         ("rt_w1d_fbip_map_put_root_split_do" . "rt_w1d_map_put_root_split_do")
+         ("rt_w1d_fbip_map_put_lvl2_split_do" . "rt_w1d_map_put_lvl2_split_do")
+         ("rt_w1d_fbip_map_put_root_upd" . "rt_w1d_map_put_root_upd")
+         ("rt_w1d_fbip_map_put_lvl2_upd" . "rt_w1d_map_put_lvl2_upd"))
+       acc))
+    (t acc)))
+
+;; True when `nm` is a strictly error/abort/OOM/backtrace/profile/EH-unwind/failed-init-rollback routine
+;; eligible for AArch64 `-O2 --lib` epilogue outlining (0 routines execute on any normal or repeated
+;; init/run/shutdown/reinit path).
+(def- xa-obj-a64-lib-o2-cold-rt-p (nm)
+  (and (stringp nm)
+       (or (string-eq-at nm 0 "rt_gc_oom")
+           (string-eq-at nm 0 "rt_err_") (string-eq-at nm 0 "rt_fatal")
+           (string-eq-at nm 0 "rt_print_backtrace") (string-eq-at nm 0 "rt_print_profile")
+           (string-eq-at nm 0 "rt_bt_")
+           (string-eq-at nm 0 "rt_lib_export_eh_") (string-eq-at nm 0 "rt_lib_init_eh_")
+           (string-eq-at nm 0 "rt_lib_init_park_eh_") (string-eq-at nm 0 "rt_lib_shared_attach_eh_")
+           (string-eq-at nm 0 "rt_lib_set_init_err") (string-eq-at nm 0 "rt_lib_copy_err_")
+           (string-eq-at nm 0 "rt_lib_copy_init_err_")
+           (string-eq-at nm 0 "rt_lib_init_rollback") (string-eq-at nm 0 "rt_lib_init_abort_claim_")
+           (string-eq-at nm 0 "rt_w1s_arena_evac_abort") (string-eq-at nm 0 "rt_w1s_arena_unwind"))))
+
+;; Collect skip-set of hot runtime labels in `rt-irs` so AArch64 `-O2 --lib` epilogue outlining touches only cold RT.
+(def- xa-obj-a64-lib-o2-hot-skip-loop (irs m)
+  (if (null irs) m
+    (let* ((ins (car irs)) (f0 (if (pairp ins) (car ins) nil))
+           (nm (if (and (pairp f0) (eq (car f0) 'lbl) (stringp (nth 1 f0))) (nth 1 f0) nil)))
+      (xa-obj-a64-lib-o2-hot-skip-loop (cdr irs)
+        (if (and (stringp nm) (not (xa-obj-a64-lib-o2-cold-rt-p nm))) (put m nm t) m)))))
+
+;; Compact overlap-safe, `rax`-preserving x86-64 `-Os` copy stub (~48 B vs 1,276 B AVX-512/AVX2 copy bundle).
+(def xa-rt-x64-u8-copy-diet-onto (acc)
+  (xa-asm acc
+    (label "rt_x64_u8_copy_fast") (label "rt_x64_u8_copy_avx512")
+    (test-rr 2 2) (jcc "e" ".Lrcd_done")
+    (mov-rr 8 7) (sub-rr 8 6) (cmp-rr 8 2) (jcc "b" ".Lrcd_bwd")
+    (label ".Lrcd_fwd")
+    (cmp-ri 2 8) (jcc "b" ".Lrcd_f1")
+    (mov-rm 9 6 0) (mov-mr 7 0 9) (add-ri 6 8) (add-ri 7 8) (sub-ri 2 8) (jmp ".Lrcd_fwd")
+    (label ".Lrcd_f1")
+    (test-rr 2 2) (jcc "e" ".Lrcd_done")
+    (movzx-rm8 9 6 0) (mov-mr8 7 0 9) (add-ri 6 1) (add-ri 7 1) (sub-ri 2 1) (jmp ".Lrcd_f1")
+    (label ".Lrcd_bwd")
+    (add-rr 6 2) (add-rr 7 2)
+    (label ".Lrcd_b1")
+    (sub-ri 6 1) (sub-ri 7 1) (movzx-rm8 9 6 0) (mov-mr8 7 0 9) (sub-ri 2 1) (jcc "ne" ".Lrcd_b1")
+    (label ".Lrcd_done") (ret)))
+
+;; Dispatch AArch64 epilogue outlining and noreturn trap folding (`-Os`: runtime + user; `-O2 --lib`: cold runtime only).
+(def xa-obj-a64-epi-dispatch (lmod1 cmod0 lib-p uses-jit-p rt-irs u-irs fn-lbl-map)
+  (cond
+    ((and (null (xa-cmod-xcmdbg cmod0))
+          (if (null lmod1) (xa-cmod-opt-size-p cmod0) (xa-obj-lmod-opt-size-p lmod1)))
+     (xa-be-a64-outline-epilogues-pair
+       (if lib-p (xa-be-a64-fold-lib-os-traps rt-irs nil) rt-irs)
+       (if (and lib-p (not (null u-irs))) (xa-be-a64-fold-lib-os-traps u-irs nil) u-irs)
+       (if (null lmod1) (map) (xa-be-a64-epi-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))) "__xa_a64_epi_"))
+    ((and lib-p (not uses-jit-p) (null (xa-cmod-xcmdbg cmod0)) (xa-cmod-o2-strict-p cmod0))
+     (let* ((rt1 (xa-be-a64-fold-lib-os-traps rt-irs nil))
+            (skip-m (xa-obj-a64-lib-o2-hot-skip-loop rt1 (map)))
+            (res (xa-be-a64-outline-epilogues-pair rt1 nil skip-m "__xa_a64_epi_")))
+       (list (nth 0 res) u-irs (nth 2 res))))
+    (t (list rt-irs u-irs nil))))
+
+;; True when `refs` contains no lowered runtime call or indirect call capable of creating a >1-limb (>64-bit) BigInt.
+(def- xa-air-rt-no-big-grow-refs-p (refs)
+  (cond
+    ((null refs) t)
+    ((let ((nm (car refs)))
+       (and (stringp nm)
+            (or (xa-set-has nm
+                  " rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_add rt_b_sub rt_b_mul rt_variadic_add rt_variadic_mul rt_neg rt_div2 rt_mod2 rt_cstr_to_num rt_wire_decode rt_clo_wire_decode rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp rt_b_f64_to_int rt_clo_f64_to_int rt_b_expt rt_clo_expt rt_b_ash rt_clo_ash rt_b_bit_shl rt_clo_bit_shl rt_b_i32_vec_dot rt_b_i32_vec_sum rt_b_i64_vec_sum rt_w1d_i128_to_val rt_b_apply rt_clo_apply rt_b_funcall rt_clo_funcall rt_call_clo rt_call_clo_vec rt_b_map_fold rt_clo_map_fold rt_b_pvec_fold rt_clo_pvec_fold rt_b_eval rt_clo_eval rt_clo_add rt_clo_sub rt_clo_mul rt_clo_neg ")
+                (string-eq-at nm 0 "rt_w1n_add") (string-eq-at nm 0 "rt_w1n_sub")
+                (string-eq-at nm 0 "rt_w1n_mul") (string-eq-at nm 0 "rt_w1n_s2n")
+                (string-eq-at nm 0 "rt_w1n_big_") (string-eq-at nm 0 "rt_big_")
+                (string-eq-at nm 0 "rt_b_xa_jit"))))
+     nil)
+    (t (xa-air-rt-no-big-grow-refs-p (cdr refs)))))
+
 ;; Static reachability body of `xa-air-rt-append-dc-alts` for non-`-Os` builds with no quoted BigInts or parallelism.
 (def- xa-air-rt-append-dc-alts-impl (cmod r1 r2 no-ext-big-p lib-p acc)
   (let* ((bigs (xa-cmod-xcmbigord cmod))
          (s2n-set " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp ")
          (fmt-set " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err ")
          (kara-ban (cat s2n-set "rt_b_f64_to_int rt_clo_f64_to_int rt_call_clo rt_call_clo_vec rt_b_apply rt_clo_apply rt_b_funcall rt_clo_funcall rt_b_map_fold rt_clo_map_fold rt_b_pvec_fold rt_clo_pvec_fold rt_b_xa_try rt_clo_xa_try rt_ffi_state_get rt_clo_ffi_state_get rt_ffi_state_set rt_clo_ffi_state_set rt_ffi_handle_new rt_clo_ffi_handle_new rt_ffi_handle_get rt_clo_ffi_handle_get rt_ffi_handle_set rt_clo_ffi_handle_set rt_ffi_handle_take rt_clo_ffi_handle_take rt_ffi_handle_put rt_clo_ffi_handle_put "))
-         (a1 (if (and (xa-air-rt-bigs-all-small-p bigs 4000) (not (xa-air-rt-refs-in-p r1 s2n-set)) (not (xa-air-rt-refs-in-p r2 s2n-set)))
+         (no-grow (and no-ext-big-p (xa-air-rt-bigs-all-u64-p bigs)
+                       (xa-air-rt-no-big-grow-refs-p r1) (xa-air-rt-no-big-grow-refs-p r2)))
+         (a1 (if (or no-grow (and (xa-air-rt-bigs-all-small-p bigs 4000) (not (xa-air-rt-refs-in-p r1 s2n-set)) (not (xa-air-rt-refs-in-p r2 s2n-set))))
                (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc) acc))
          (tt (xa-cmod-typtbl cmod)) (ft (if (pairp tt) (car tt) nil))
+         (no-kara (or no-grow (and no-ext-big-p (xa-air-rt-no-kara-p cmod r1 r2 kara-ban ft))))
          (no-exp (or lib-p (and (not (null ft)) (not (xa-air-rt-exports-compute-big-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) ft)))))
-         (a2 (if (and no-exp (xa-air-rt-bigs-all-small-p bigs 2300) (not (xa-air-rt-refs-in-p r1 fmt-set)) (not (xa-air-rt-refs-in-p r2 fmt-set)))
+         (a2 (if (or no-kara
+                     (and no-exp (xa-air-rt-bigs-all-small-p bigs 2300) (not (xa-air-rt-refs-in-p r1 fmt-set)) (not (xa-air-rt-refs-in-p r2 fmt-set))))
                (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad") a1) a1)))
-    (if (and no-ext-big-p (xa-air-rt-no-kara-p cmod r1 r2 kara-ban ft))
-      (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64") a2) a2)))
+    (if no-kara (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64") a2) a2)))
 
 ;; Reverse-prepend the proper prefix of `xs` onto `acc`, stopping safely on any non-pair (improper/dotted) tail.
 (def- xa-rev-prepend-safe (xs acc) (if (pairp xs) (xa-rev-prepend-safe (cdr xs) (cons (car xs) acc)) acc))
@@ -1685,3 +1861,9 @@
                          (store val (i64->ptr slot) 0 val_v)
                          (call-void "rt_rem_slot" slot (val->i64 val_v)))
                        (ret v)))))) a2))))
+
+;; Standalone non-JIT ELF alt map: appends `xa-air-rt-no-arena-slab-elf-alts` when `with-arena` is unreachable.
+(def xa-air-rt-standalone-jit-alts-for (u-refs u-all roots)
+  (if (or (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p u-all) (xa-air-rt-refs-use-arena-p roots))
+    (xa-air-rt-standalone-jit-alts)
+    (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) (xa-air-rt-standalone-jit-alts))))
