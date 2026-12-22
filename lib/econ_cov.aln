@@ -62,58 +62,35 @@
       (let ((g (i64-vec-ref codes i)))
         (group-col v codes (fx+ i 1) (f64-vec-set out g (f64+ (f64-vec-ref out g) (f64-vec-ref v i)))))))
 
-  ;; Group sums of v[i..n) with the open run's bin held in a register: every bin receives exactly the additions
-  ;; bin + v[i] of group-col in the same order, but a run of equal codes reads and writes its bin only at the run's
-  ;; ends, so clusters stored contiguously do not chain a store-to-load round trip through every observation. On
-  ;; entry cur = codes[i] and acc holds bin cur.
-  (def- run-col ((v f64-vec) (codes i64-vec) (i i64) (n i64) (cur i64) (acc f64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) (f64-vec-set out cur acc)
-      (let ((c (i64-vec-ref codes i)) (x (f64-vec-ref v i)))
-        (if (fx= c cur) (run-col v codes (fx+ i 1) n cur (f64+ acc x) out)
-          (let (((o !f64-vec) (f64-vec-set out cur acc)))
-            (run-col v codes (fx+ i 1) n c (f64+ (f64-vec-ref o c) x) o))))))
-
-  ;; Number of maximal runs of equal codes in codes[i..), counting from the code prev before i.
-  (def- code-runs ((codes i64-vec) (i i64) (prev i64) (runs i64)) -> i64
-    (if (fx>= i (len codes)) runs
-      (let ((c (i64-vec-ref codes i))) (code-runs codes (fx+ i 1) c (if (fx= c prev) runs (fx+ runs 1))))))
-
-  ;; Sum each score column within groups. Per group the additions follow observation order, as a sequential
-  ;; group loop: codes in runs averaging four or more observations take run-col, others up to 2^20 groups the
-  ;; scatter-add builtin on 32-bit codes; all give the same sums bit for bit.
-  (def- group-cols ((s (vec f64-vec)) (codes i64-vec) (c32 i32-vec) (g i64) (runs i64) (j i64) (out (list f64-vec)))
+  ;; Sum each score column within groups using scatter-add up to 2^20 groups else sequential group-col.
+  (def- group-cols ((s (vec f64-vec)) (codes i64-vec) (c32 i32-vec) (g i64) (j i64) (out (list f64-vec)))
     -> (vec f64-vec)
     (if (fx= j (len s)) (apply vec (reverse out))
-      (let* ((v (at s j)) (n (len v)))
-        (group-cols s codes c32 g runs (fx+ j 1)
-          (cons (cond ((and (fx> n 0) (fx= (len codes) n) (fx<= (fxshl runs 2) n))
-                       (run-col v codes 0 n (i64-vec-ref codes 0) 0.0 (f64-vec-make g 0.0)))
-                      ((fx<= g 1048576) (f64-vec-scatter-add c32 v 0 (len c32) g))
-                      (t (group-col v codes 0 (f64-vec-make g 0.0))))
+      (let ((v (at s j)))
+        (group-cols s codes c32 g (fx+ j 1)
+          (cons (if (fx<= g 1048576) (f64-vec-scatter-add c32 v 0 (len c32) g)
+                  (group-col v codes 0 (f64-vec-make g 0.0)))
             out)))))
 
-  ;; Finds contiguous run boundaries into rg[0..g) and their group ids into rg[g..2g) when runs == g.
-  (def- find-runs-rg ((codes i64-vec) (i i64) (n i64) (cur i64) (r i64) (g i64) (rg !i64-vec)) -> i64-vec
-    (if (fx>= i n) (i64-vec-set rg r n)
-      (let ((c (i64-vec-ref codes i)))
-        (if (fx= c cur) (find-runs-rg codes (fx+ i 1) n cur r g rg)
-          (find-runs-rg codes (fx+ i 1) n c (fx+ r 1) g
-            (i64-vec-set (i64-vec-set rg r i) (fx+ g (fx+ r 1)) c))))))
+  ;; 8-wide %zmm slice product tmp[t] = col[lo+t] * u[lo+t] over [0..nt) into reusable L1 scratch tmp.
+  (def- mul-slice-zmm! ((tmp !f64-vec) (col f64-vec) (u &f64-vec) (lo i64) (t0 i64) (nt i64)) -> !f64-vec
+    (if (fx>= t0 nt) tmp
+      (let ((k (fx+ lo t0)))
+        (mul-slice-zmm! (f64-vec-set tmp t0 (f64* (f64-vec-ref col k) (f64-vec-ref u k))) col u lo (fx+ t0 1) nt))))
 
-  ;; Fused cluster score sums for one column col * u over contiguous runs (when nt > 0, uniform stride nt skips rg!).
-  (def- contig-col-dots ((col f64-vec) (u &f64-vec) (rg i64-vec) (nt i64) (r i64) (g i64) (lo i64) (out !f64-vec)) -> f64-vec
+  ;; 8-wide %zmm uniform-stride cluster score sums using reusable L1 buffer tmp + f64-vec-sum.
+  (def- contig-grid-dots ((col f64-vec) (u &f64-vec) (tmp !f64-vec) (nt i64) (r i64) (g i64) (lo i64) (out !f64-vec))
+      -> f64-vec
     (if (fx>= r g) out
-      (let ((hi (if (fx> nt 0) (fx+ lo nt) (i64-vec-ref rg r)))
-            (gid (if (fx> nt 0) r (i64-vec-ref rg (fx+ g r)))))
-        (contig-col-dots col u rg nt (fx+ r 1) g hi
-          (f64-vec-set out gid (e/econ-dot-range col u lo hi 0.0))))))
+      (let* (((t1 !f64-vec) (mul-slice-zmm! tmp col u lo 0 nt)) (s (f64-vec-sum t1)))
+        (contig-grid-dots col u t1 nt (fx+ r 1) g (fx+ lo nt) (f64-vec-set out r s)))))
 
-  ;; Fused contiguous-cluster score sums across all columns x * u without materializing score-cols.
-  (def- contig-cluster-cols ((x (vec f64-vec)) (u &f64-vec) (rg i64-vec) (nt i64) (g i64) (j i64)
+  ;; Fused uniform-grid cluster score sums across all columns x * u without materializing score-cols.
+  (def- contig-cluster-cols ((x (vec f64-vec)) (u &f64-vec) (nt i64) (g i64) (j i64)
                              (out (list f64-vec))) -> (vec f64-vec)
     (if (fx>= j (len x)) (apply vec (reverse out))
-      (contig-cluster-cols x u rg nt g (fx+ j 1)
-        (cons (contig-col-dots (at x j) u rg nt 0 g 0 (f64-vec-make g 0.0)) out))))
+      (contig-cluster-cols x u nt g (fx+ j 1)
+        (cons (contig-grid-dots (at x j) u (f64-vec-make nt 0.0) nt 0 g 0 (f64-vec-make g 0.0)) out))))
 
   ;; Symmetric cross product of k equal-length columns using L2-tiled 8-wide %zmm Gram.
   (def- gram ((x (vec f64-vec)) (k i64)) -> (r/Result f64-vec str)
@@ -123,7 +100,7 @@
             ((e/econ-cols-finite? x) (r/Err "econ: score cross product overflow"))
             (t (r/Err "econ: nonfinite grouped or weighted scores")))))
 
-  ;; Weighted Gram (diag(u) X)^T (diag(u) X) without allocating k n-lane score vectors (L2-tiled 8-wide %zmm).
+  ;; Weighted Gram (diag(u) X)^T (diag(u) X) via L2-tiled 8-wide %zmm econ-wgram-cols.
   (def- wgram ((x (vec f64-vec)) (u &f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
     (let ((v (e/econ-wgram-cols x u n k)))
       (cond ((m/f64-vec-all-finite-p v) (r/Ok v))
@@ -148,8 +125,7 @@
        (let ((g (cdr enc)))
          (if (or (not (fixnump g)) (fx< g 2)) (r/Err "econ: cluster covariance needs at least two groups")
            (let ((a (group-cols s (car enc)
-                      (if (fx<= g 1048576) (codes32 (car enc) 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g
-                      (code-runs (car enc) 0 -1 0) 0 nil))
+                      (if (fx<= g 1048576) (codes32 (car enc) 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g 0 nil))
                  (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
              (match (gram a k)
                ((r/Err err) (r/Err err))
@@ -194,7 +170,7 @@
            (hac-loop s n k lag a (fx+ b 1) (if (fx= p q) w (put w q v)))))))
 
   ;; Select the meat estimator after all requested workspaces and labels are checked, borrowing u.
-  ;; For hc0/hc1/hac(lag=0), avoids allocating k n-lane score vectors by using L2-tiled 8-wide %zmm wgram directly.
+  ;; For hc0/hc1/hac(lag=0), delegates to L2-tiled 8-wide %zmm wgram.
   (def- (cov-checked a) ((x (vec f64-vec)) (u &f64-vec) (n i64) (k i64) (df i64) (mode sym) (lag i64)
                          (a i64-vec) (b i64-vec) (lim a)) -> (r/Result f64-vec str)
     (cond
@@ -256,38 +232,27 @@
                          (r/Err "econ: invalid covariance inputs"))))
         (r/Err "econ: invalid covariance inputs"))))
 
-  ;; Entry (s, b) of V M for a p-by-p V and a p-by-k M, summed over t in ascending order.
-  (def- vm-cell ((v f64-vec) (mm f64-vec) (p i64) (k i64) (s i64) (b i64) (t0 i64) (acc f64)) -> f64
-    (if (fx= t0 p) acc
-      (vm-cell v mm p k s b (fx+ t0 1)
-        (f64+ acc (f64* (f64-vec-ref v (fx+ (fx* s p) t0)) (f64-vec-ref mm (fx+ (fx* t0 k) b)))))))
-
-  ;; Fill W = V M (p by k).
-  (def- vm-fill ((v f64-vec) (mm f64-vec) (p i64) (k i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (fx* p k)) out
-      (vm-fill v mm p k (fx+ i 1) (f64-vec-set out i (vm-cell v mm p k (fx/ i k) (fxmod i k) 0 0.0)))))
-
-  ;; Entry (a, b) of M^T W, summed over s in ascending order.
-  (def- mw-cell ((mm f64-vec) (w f64-vec) (p i64) (k i64) (a i64) (b i64) (s i64) (acc f64)) -> f64
-    (if (fx= s p) acc
-      (mw-cell mm w p k a b (fx+ s 1)
-        (f64+ acc (f64* (f64-vec-ref mm (fx+ (fx* s k) a)) (f64-vec-ref w (fx+ (fx* s k) b)))))))
-
-  ;; Upper triangle of M^T W mirrored into the lower one.
-  (def- mw-fill ((mm f64-vec) (w f64-vec) (p i64) (k i64) (a i64) (b i64) (out !f64-vec)) -> f64-vec
+  ;; Mirrors upper triangle into lower triangle so M^T V M is bit-identically symmetric.
+  (def- sym-mirror! ((v !f64-vec) (k i64) (i i64) (j i64)) -> f64-vec
     (cond
-      ((fx= a k) out)
-      ((fx= b k) (mw-fill mm w p k (fx+ a 1) (fx+ a 1) out))
-      (t (let* ((x (mw-cell mm w p k a b 0 0.0)) ((o1 !f64-vec) (f64-vec-set out (fx+ (fx* a k) b) x)))
-           (mw-fill mm w p k a (fx+ b 1) (if (fx= a b) o1 (f64-vec-set o1 (fx+ (fx* b k) a) x)))))))
+      ((fx>= i k) v)
+      ((fx>= j k) (sym-mirror! v k (fx+ i 1) (fx+ i 2)))
+      (t (sym-mirror! (f64-vec-set v (fx+ (fx* j k) i) (f64-vec-ref v (fx+ (fx* i k) j))) k i (fx+ j 1)))))
 
-  ;; M^T V M for a p-by-p meat V and a p-by-k map M (row-major): the covariance of influence rows B M from the
-  ;; meat of the basis B, exactly symmetric. With B orthonormal (QR or instrument columns) this replaces the
-  ;; n-by-k influence product by k-by-k work.
+  ;; M^T V M for a p-by-p meat V and a p-by-k map M (row-major) delegating to linalg_core/mat-mul (zero duplicate GEMM!).
   (def econ-sandwich ((v f64-vec) (p int) (mm f64-vec) (k int)) -> f64-vec
     (if (and (fixnump p) (fixnump k) (fx> p 0) (fx> k 0) (fx<= p 4096) (fx<= k 4096)
              (fx= (len v) (fx* p p)) (fx= (len mm) (fx* p k)))
-      (mw-fill mm (vm-fill v mm p k 0 (f64-vec-make (fx* p k) 0.0)) p k 0 0 (f64-vec-make (fx* k k) 0.0))
+      (let ((mmat (m/make-matrix p k mm)))
+        (match (m/mat-mul (m/make-matrix p p v) mmat)
+          ((r/Err _) (f64-vec-make 0 0.0))
+          ((r/Ok w)
+           (match (m/mat-transpose mmat)
+             ((r/Err _) (f64-vec-make 0 0.0))
+             ((r/Ok mt)
+              (match (m/mat-mul mt w)
+                ((r/Err _) (f64-vec-make 0 0.0))
+                ((r/Ok out) (sym-mirror! (f64-vec-scale (m/matrix-data out) 1.0) k 0 1))))))))
       (f64-vec-make 0 0.0)))
 
   ;; Columns C_j = sum_s B_s M[s, j] of B M for a p-by-k row-major map M, accumulated in ascending s with SIMD axpy.
@@ -311,17 +276,16 @@
           (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
       (match (gram h k) ((r/Err err) (r/Err err)) ((r/Ok v) (r/Ok (f64-vec-scale v scale))))))
 
-  ;; One-way clustered covariance of B M on a verified uniform nu x nt grid (skips econ-labels and find-runs-rg!).
+  ;; One-way clustered covariance of B M on a verified uniform nu x nt grid (skips econ-labels!).
   (def econ-cluster-grid-cov ((b (vec f64-vec)) (u &f64-vec) (mm f64-vec) (nu i64) (nt i64) (k i64) (df i64))
       -> (r/Result f64-vec str)
     (let ((p (len b)) (n (len u)))
       (if (not (and (fx>= nu 2) (fx>= nt 1) (fx= (fx* nu nt) n) (fx> p 0) (fx> k 0) (fx> df 0) (fx<= df n)
                     (fx= (len mm) (fx* p k)) (e/econ-cols-len? b n 0 p) (m/f64-vec-all-finite-p mm)))
         (r/Err "econ: invalid covariance inputs")
-        (checked-result (finish-cluster-map (contig-cluster-cols b u (i64-vec-make 0 0) nt nu 0 nil) mm p k nu n df)))))
+        (checked-result (finish-cluster-map (contig-cluster-cols b u nt nu 0 nil) mm p k nu n df)))))
 
-  ;; One-way or two-way clustered covariance of B M directly from basis B and residuals u: fuses contiguous-run
-  ;; B * u group sums when runs == g (zero k*n score-column allocations!).
+  ;; One-way or two-way clustered covariance of B M directly from basis B and residuals u.
   (def- (cluster-map-u a) ((b (vec f64-vec)) (u &f64-vec) (mm f64-vec) (n i64) (k i64) (df i64)
                            (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
     (match (econ-labels ids other lim)
@@ -329,14 +293,8 @@
       ((r/Ok enc)
        (let* ((codes (car enc)) (g (cdr enc)))
          (if (or (not (fixnump g)) (fx< g 2)) (r/Err "econ: cluster covariance needs at least two groups")
-           (let* ((runs (code-runs codes 0 -1 0))
-                  (gs (if (and (fx> n 0) (fx= runs g))
-                        (let ((rg (find-runs-rg codes 1 n (i64-vec-ref codes 0) 0 g
-                                    (i64-vec-set (i64-vec-make (fx* 2 g) 0) g (i64-vec-ref codes 0)))))
-                          (contig-cluster-cols b u rg 0 g 0 nil))
-                        (let ((s (score-cols b u 0 nil)))
-                          (group-cols s codes
-                            (if (fx<= g 1048576) (codes32 codes 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g runs 0 nil)))))
+           (let ((gs (group-cols (score-cols b u 0 nil) codes
+                       (if (fx<= g 1048576) (codes32 codes 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g 0 nil)))
              (finish-cluster-map gs mm (len b) k g n df)))))))
 
   ;; One- or two-way clustered covariance of B M from the basis scores.
