@@ -1371,40 +1371,107 @@
           (progn (print "[PASS] r5_pool_cap_test env matrix: 7 settings verified (fail-closed=1, cap<=2, cap<=4, identical sum/fut)") res)
           res)))))
 
-;; Runs one native C11 SDK test mode under timeout; returns 0 on exit 0 with AMM_SDK_C_TEST_OK and matching case tag.
-(def- sdk-c-run-mode ((bin str) (mode str)) -> i64 (!io !fs-ro !exec)
-  (let* ((cmd (if (fx= (len mode) 0) (list (timeout-path) "120" bin) (list (timeout-path) "120" bin mode)))
-         (r (sh/exec-cmd cmd ""))
+;; Runs one native SDK binary mode (optionally under a wrapper such as valgrind, with extra env) under timeout;
+;; returns 0 on exit 0 with AMM_SDK_C_TEST_OK and the matching case tag.
+(def- sdk-c-run-mode ((pre (list str)) (env (list any)) (bin str) (tag str) (mode str)) -> i64 (!io !fs-ro !exec)
+  (let* ((argv (if (fx= (len mode) 0) (list bin) (list bin mode)))
+         (r (sh/exec-in-dir "." env (append (list (timeout-path) "300") (append pre argv)) ""))
          (out (at r 1))
          (ok-tag (or (fx= (len mode) 0) (fx>= (string-find out (cat "case=" mode ")") 0) 0))))
     (if (and (= (at r 0) 0) (fx>= (string-find out "AMM_SDK_C_TEST_OK" 0) 0) ok-tag)
       0
-      (progn (print (cat "[FAIL] sdk_c_test " (if (fx= (len mode) 0) "default" mode) " (rc=" (str (at r 0)) ")"))
+      (progn (print (cat "[FAIL] sdk_c " tag " " (if (fx= (len mode) 0) "default" mode) " (rc=" (str (at r 0)) ")"))
              (show out (at r 2)) 1))))
 
-;; Loops over C11 SDK test modes, returning total failures.
-(def- sdk-c-run-modes ((bin str) (ms (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
+;; Loops over SDK modes for one binary, returning total failures.
+(def- sdk-c-run-modes ((pre (list str)) (env (list any)) (bin str) (tag str) (ms (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
   (if (null ms)
     fails
-    (sdk-c-run-modes bin (cdr ms) (+ fails (sdk-c-run-mode bin (car ms))))))
+    (sdk-c-run-modes pre env bin tag (cdr ms) (+ fails (sdk-c-run-mode pre env bin tag (car ms))))))
 
-;; Builds one profile (0=decode, 1=full) of amm_core.c + sdk_c_test.c + amm_core_leaf_s.o and runs the given modes.
-(def- sdk-c-check-profile ((alien str) (gcc str) (wdir str) (leaf-obj str) (prof str) (src str) (tag str)
-                           (extra (list str)) (modes (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((obj (sh/path-join wdir (cat "amm_" tag ".o")))
-         (bin (sh/path-join wdir (cat "sdk_c_" tag)))
-         (b (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--out-obj" obj "--lib" "--strict-types"
-                               "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib" "--file" src) "")))
-    (if (not (= (at b 0) 0))
-      (progn (print (cat "[FAIL] sdk_c_test " tag " object build failed")) (show (at b 1) (at b 2)) 1)
-      (let* ((cc-args (append (list (timeout-path) "120" gcc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
-                                    "-Werror" "-Wpedantic" (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core")
-                              (append extra (list "ext/media_mobile/core/amm_core.c" "tests/media/sdk_c_test.c"
-                                                  obj leaf-obj "-lpthread" "-lm" "-o" bin))))
-             (c (sh/exec-cmd cc-args "")))
-        (if (not (= (at c 0) 0))
-          (progn (print (cat "[FAIL] sdk_c_test " tag " C compile failed")) (show (at c 1) (at c 2)) 1)
-          (sdk-c-run-modes bin modes 0))))))
+;; Links amm_core.c and the header/pthread SDK bridge with the Pure-Alien driver, Alien --lib, and Typed Alien-S leaf
+;; objects under -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic; returns the binary path or "" (after a [FAIL]).
+(def- sdk-c-link ((cc str) (wdir str) (objs (list str)) (prof str) (tag str) (flags (list str))) -> str (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join wdir (cat "sdk_c_" tag)))
+         (c (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
+                                       "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core")
+                                 (append flags (append (list "ext/media_mobile/core/amm_core.c" "tests/media/sdk_c_test.c")
+                                                       (append objs (list "-lpthread" "-lm" "-o" bin))))) "")))
+    (if (= (at c 0) 0)
+      bin
+      (progn (print (cat "[FAIL] sdk_c " tag " C compile/link failed")) (show (at c 1) (at c 2)) ""))))
+
+;; One configuration (cfg = tag cc prof flags modes): links and runs every mode; returns failures.
+(def- sdk-c-config ((wdir str) (drv str) (leaf str) (cfg (list any)) (env (list any))) -> i64 (!io !fs-ro !exec)
+  (let* ((prof (nth 2 cfg))
+         (lib-obj (sh/path-join wdir (cat "amm_p" prof ".o")))
+         (bin (sdk-c-link (nth 1 cfg) wdir (list drv lib-obj leaf) prof (nth 0 cfg) (nth 3 cfg))))
+    (if (fx= (len bin) 0) 1 (sdk-c-run-modes nil env bin (nth 0 cfg) (nth 4 cfg) 0))))
+
+;; Sums failures over configurations.
+(def- sdk-c-configs ((wdir str) (drv str) (leaf str) (cfgs (list any)) (env (list any)) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null cfgs)
+    fails
+    (sdk-c-configs wdir drv leaf (cdr cfgs) env (+ fails (sdk-c-config wdir drv leaf (car cfgs) env)))))
+
+;; True when cc builds and runs a trivial C program with the given sanitizer flags (no masking of real build errors).
+(def- sdk-c-san-ok ((cc str) (wdir str) (tag str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wdir (cat "san_probe_" tag ".c")))
+         (bin (sh/path-join wdir (cat "san_probe_" tag)))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (and (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0))))
+
+;; The clang used for clang and sanitizer builds: $ALIEN_CLANG_BIN when set, else clang on PATH ("" when absent).
+(def- sdk-c-clang () -> str (!fs-ro !exec)
+  (let ((v (sh/getenv "ALIEN_CLANG_BIN")))
+    (if (and (stringp v) (fx> (len v) 0)) v (let ((p (sh/which "clang"))) (if (null p) "" p)))))
+
+;; ASan+UBSan and TSan runs of both AMM_TESTING profiles (clang preferred, else gcc); returns (failures skips).
+(def- sdk-c-sanitizers ((wdir str) (drv str) (leaf str) (cc str) (all-m (list str))) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((asan (list "-DAMM_TESTING" "-g" "-fno-omit-frame-pointer" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (tsan (list "-DAMM_TESTING" "-g" "-fsanitize=thread"))
+         (a-ok (sdk-c-san-ok cc wdir "asan" (cdr asan)))
+         (t-ok (sdk-c-san-ok cc wdir "tsan" (cdr tsan)))
+         (fa (if a-ok
+               (sdk-c-configs wdir drv leaf (list (list "asan_p0" cc "0" asan all-m) (list "asan_p1" cc "1" asan all-m))
+                              (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")) 0)
+               (progn (print (cat "[SKIP] sdk_c ASan+UBSan: sanitizer runtime unavailable for " cc)) 0)))
+         (ft (if t-ok
+               (sdk-c-configs wdir drv leaf (list (list "tsan_p0" cc "0" tsan all-m) (list "tsan_p1" cc "1" tsan all-m))
+                              (list (cons "TSAN_OPTIONS" "halt_on_error=1")) 0)
+               (progn (print (cat "[SKIP] sdk_c TSan: sanitizer runtime unavailable for " cc)) 0))))
+    (list (+ fa ft) (+ (if a-ok 0 1) (if t-ok 0 1)))))
+
+;; Valgrind memcheck (errors and definite/indirect/possible leaks fail) over every mode of both gcc AMM_TESTING binaries.
+(def- sdk-c-valgrind ((wdir str) (all-m (list str))) -> (list i64) (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg)
+      (progn (print "[SKIP] sdk_c valgrind: valgrind not found") (list 0 1))
+      (let ((pre (list vg "-q" "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                       "--errors-for-leak-kinds=definite,indirect,possible")))
+        (list (+ (sdk-c-run-modes pre nil (sh/path-join wdir "sdk_c_p0") "valgrind_p0" all-m 0)
+                 (sdk-c-run-modes pre nil (sh/path-join wdir "sdk_c_p1") "valgrind_p1" all-m 0))
+              0)))))
+
+;; Builds the per-profile Alien --lib objects, the Pure-Alien driver, and the Typed Alien-S leaf; returns a failure tag or "".
+(def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
+  (let* ((lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
+                                  "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                  "--file" "lib/media_ffi_decode_native.aln") ""))
+         (lib1 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p1.o") "--lib"
+                                  "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                  "--file" "lib/media_ffi_full_native.aln") ""))
+         (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                 "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
+                                 "--out-obj" (sh/path-join wdir "sdk_c_driver.o")) ""))
+         (leaf (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                  "--file" "lib/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir "amm_core_leaf_s.o")) "")))
+    (cond ((not (= (at lib0 0) 0)) (progn (show (at lib0 1) (at lib0 2)) "amm_p0.o"))
+          ((not (= (at lib1 0) 0)) (progn (show (at lib1 1) (at lib1 2)) "amm_p1.o"))
+          ((not (= (at drv 0) 0)) (progn (show (at drv 1) (at drv 2)) "sdk_c_driver.o"))
+          ((not (= (at leaf 0) 0)) (progn (show (at leaf 1) (at leaf 2)) "amm_core_leaf_s.o"))
+          (t ""))))
 
 ;; Resolves canonical Alien host target for Typed Alien-S linking, or "" on unsupported host OS/arch.
 (def- sdk-host-target () -> str !exec
@@ -1415,7 +1482,27 @@
           ((and (fx>= (string-find os "Linux" 0) 0) (or (fx>= (string-find arch "aarch64" 0) 0) (fx>= (string-find arch "arm64" 0) 0))) "aarch64-linux")
           (t ""))))
 
-;; Verifies native C11 ext/media_mobile SDK (prod + AMM_TESTING profiles 0/1 and -fshort-enums). Returns (failures skips).
+;; gcc matrix (AMM_PROFILE=0/1 AMM_TESTING, -fshort-enums, prod), clang matrix, sanitizers, and valgrind.
+(def- sdk-c-matrix ((wdir str) (gcc str) (clang str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((drv (sh/path-join wdir "sdk_c_driver.o"))
+         (leaf (sh/path-join wdir "amm_core_leaf_s.o"))
+         (all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6" "s7"))
+         (t1 (list "-DAMM_TESTING"))
+         (fg (sdk-c-configs wdir drv leaf
+                            (list (list "p0" gcc "0" t1 all-m) (list "p1" gcc "1" t1 all-m)
+                                  (list "p1_se" gcc "1" (list "-DAMM_TESTING" "-fshort-enums") all-m)
+                                  (list "p1_prod" gcc "1" nil (list ""))) nil 0))
+         (no-clang (fx= (len clang) 0))
+         (fc (if no-clang
+               (progn (print "[SKIP] sdk_c clang matrix: clang not found (set ALIEN_CLANG_BIN)") 0)
+               (sdk-c-configs wdir drv leaf
+                              (list (list "clang_p0" clang "0" t1 all-m) (list "clang_p1" clang "1" t1 all-m)
+                                    (list "clang_p1_prod" clang "1" nil (list ""))) nil 0)))
+         (san (sdk-c-sanitizers wdir drv leaf (if no-clang gcc clang) all-m))
+         (vg (sdk-c-valgrind wdir all-m)))
+    (list (+ fg (+ fc (+ (nth 0 san) (nth 0 vg)))) (+ (if no-clang 1 0) (+ (nth 1 san) (nth 1 vg))))))
+
+;; Verifies the native C11 ext/media_mobile SDK through the Pure-Alien sdk_c_driver.aln caller. Returns (failures skips).
 (def- sdk-c-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let ((gcc (sh/which "gcc"))
         (htgt (sdk-host-target)))
@@ -1427,21 +1514,15 @@
       (t
        (let* ((wdir (sh/path-join tmp "sdk_c"))
               (_ (sh/mkdir-p wdir))
-              (leaf-obj (sh/path-join wdir "amm_core_leaf_s.o"))
-              (lb (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt
-                                     "-O2" "--verify-ir" "--file" "lib/media_core_leaf_s.aln"
-                                     "--out-obj" leaf-obj) "")))
-         (if (not (= (at lb 0) 0))
-           (progn (print "[FAIL] sdk_c_test: amm_core_leaf_s.o build failed") (show (at lb 1) (at lb 2)) (list 1 0))
-           (let* ((all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6" "s7"))
-                  (f0 (sdk-c-check-profile alien gcc wdir leaf-obj "0" "lib/media_ffi_decode_native.aln" "p0" (list "-DAMM_TESTING") all-m))
-                  (f1 (sdk-c-check-profile alien gcc wdir leaf-obj "1" "lib/media_ffi_full_native.aln" "p1" (list "-DAMM_TESTING") all-m))
-                  (f2 (sdk-c-check-profile alien gcc wdir leaf-obj "1" "lib/media_ffi_full_native.aln" "p1_se" (list "-DAMM_TESTING" "-fshort-enums") all-m))
-                  (f3 (sdk-c-check-profile alien gcc wdir leaf-obj "1" "lib/media_ffi_full_native.aln" "p1_prod" nil (list "")))
-                  (tot (+ f0 (+ f1 (+ f2 f3)))))
-             (if (= tot 0)
-               (progn (print "[PASS] sdk_c_test: AMM_PROFILE=0/1, -fshort-enums (all 7 AMM_TESTING modes), and prod build") (list 0 0))
-               (list tot 0)))))))))
+              (bad (sdk-c-objects alien htgt wdir)))
+         (if (fx> (len bad) 0)
+           (progn (print (cat "[FAIL] sdk_c_test: " bad " build failed")) (list 1 0))
+           (let ((r (sdk-c-matrix wdir gcc (sdk-c-clang))))
+             (if (= (nth 0 r) 0)
+               (print (cat "[PASS] sdk_c_test: Pure-Alien driver, gcc AMM_PROFILE=0/1 + -fshort-enums + prod (all 7 AMM_TESTING"
+                           " modes), clang, ASan+UBSan, TSan, valgrind" (if (> (nth 1 r) 0) " (minus the [SKIP] gates above)" "")))
+               nil)
+             r)))))))
 
 ;; Verifies Typed Alien-S media core leaves (7 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind).
 (def- core-leaf-s-check () -> (list i64) (!io !fs-ro !exec)

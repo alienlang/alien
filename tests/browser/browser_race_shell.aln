@@ -1,0 +1,175 @@
+;;; Shell fixtures. Each nested event vector runs in one turn up to an explicit tick.
+(module browser_race_shell
+  (export run)
+  (import browser_race_host :as r)
+  (import sjson :as j)
+
+  ;; Start both attempts synchronously and retain individual AbortSignals.
+  (def- race ((h r/Host) (events (vec any)) (initial str) (parent bool)) -> any !exec
+    (r/rpc h (vec "race" (vec "raw" "jina") events initial (j/json-bool parent))))
+
+  ;; Both requests must be cancelled, not just the loser.
+  (def- aborted ((x any)) -> sym
+    (j/json-bool (equal (get x "aborted") (vec (j/json-true) (j/json-true)))))
+
+  ;; Hold the reader across a tick, reclaim after failure, then race same-turn finishes.
+  (def- races ((h r/Host)) -> (map str any) !exec
+    (let* ((tick (vec "tick")) (partial (vec "partial" "raw" "<p>p"))
+           (ok (vec "ok" "jina" "r")) (fail (vec "fail" "raw" "stream reset"))
+           (a (race h (vec (vec "partial" "raw" "<p>raw") (vec "partial" "jina" "reader") ok tick (vec "ok" "raw" "<p>raw</p>")) "" nil))
+           (b (race h (vec partial ok tick fail) "" nil))
+           (c (race h (vec partial fail tick (vec "partial" "jina" "rp") ok) "" nil))
+           (d (race h (vec (vec "ok" "jina") (vec "ok" "raw")) "" nil))
+           (e (race h (vec (vec "fail" "raw" "raw 429") (vec "fail" "jina" "reader timeout")) "direct blocked" nil))
+           (f (race h (vec (vec "abort")) "" t))
+           (via (lambda ((x any)) (get (get (get x "result") "v") "via"))))
+      (map "r1Via" (funcall via a) "shown1" (get a "shown") "r1Aborted" (aborted a)
+           "r2Via" (funcall via b) "r3Via" (funcall via c) "shown3" (get c "shown") "r4Via" (funcall via d)
+           "r5a" (get e "result") "r5b" (get f "result") "r5bAborted" (aborted f))))
+
+  ;; Each pair specifies the size and fill byte of a ReadableStream chunk.
+  (def- streams ((h r/Host)) -> (map str any) !exec
+    (let* ((a (r/rpc h (vec "stream" 60 (vec (vec 10 1) (vec 20 2) (vec 30 3)))))
+           (v (get (get a "result") "v")) (chunk (vec 40 1))
+           (b (r/rpc h (vec "stream" 60 (vec chunk chunk chunk))))
+           (c (r/rpc h (vec "stream" 1048576 (vec) (vec 65536 65))))
+           (d (r/rpc h (vec "stream" 10 (vec))))
+           (e (r/rpc h (vec "stream" 10 (vec) (j/json-null) 11))))
+      (map "o1Len" (len v) "o1Pts" (vec (at v 0) (at v 10) (at v 59)) "b1Can" (get a "canceled")
+           "o2" (get b "result") "b2Can" (get b "canceled") "b2Pulls" (get b "pulls")
+           "o3" (get c "result") "b3Can" (get c "canceled") "b3Pulls" (get c "pulls")
+           "o4" (get d "result") "o5" (get e "result"))))
+
+  ;; Run one exported guard across an ordered argument matrix.
+  (def- probes ((h r/Host) (name str) (cases (vec any))) -> (vec any) !exec
+    (r/each cases (lambda ((args any)) (r/demo h name args))))
+
+  ;; Retain the live field until different HTML arrives, then inspect the detached input.
+  (def- fields ((h r/Host)) -> (map str any) !exec
+    (let* ((src "<form><input name='user'><input type='password' name='pw'></form>")
+           (field (map "ctl" "n:1:798" "kind" "password" "el" (map "value" "hunter2-SECRET")))
+           (state (map "renderedSrc" src "field" field "formVals" (map "n:1:778" "alice")))
+           (a (r/rpc h (vec "reset" state src))) (same (get a "state"))
+           (html (cat "<head><script src='/app.js'></script></head>" src))
+           (b (r/rpc h (vec "reset" same html))) (next (get b "state"))
+           (bad (j/json-false)) (one (map "n:2:10" "x"))
+           (vals (map "n:13:798" "alice" "n:13:804" "1" "__details:n:13:808" "open" "p:13:810" "secret" "pw" "spoof"))
+           (keys (probes h "rekeyFormValsForGen" (vec (vec vals 15) (vec one 1) (vec one -1) (vec one (j/json-null))))))
+      (map "rfSame" (get a "changed") "rfNew" (get b "changed")
+           "rfSameInfo" (map "closes" (len (get a "closes")) "ctl" (get (get same "field") "ctl") "v" (get (get same "formVals") "n:1:778"))
+           "rfNewInfo" (map "closes" (get b "closes") "fieldNull" (j/json-bool (j/json-null-p (get next "field")))
+                            "elVal" (get (get b "el") "value") "fvLen" (len (map-keys (get next "formVals")))
+                            "srcEq" (j/json-bool (equal (get next "renderedSrc") html)))
+           "unk" (probes h "isUnknownControlReply" (vec (vec (map "ok" bad "error" "unknown control"))
+                   (vec (map "ok" (j/json-true) "action" "update")) (vec (map "ok" bad "error" "form action blocked by URL policy")) (vec (j/json-null))))
+           "rekey1" (at keys 0) "rekey2" (at keys 1) "rekey3" (at keys 2) "rekey4" (at keys 3))))
+
+  ;; Count all frees of a pointer, optionally requiring an exact allocation length.
+  (def- frees ((xs (vec any)) (ptr i64) (size i64) (i i64) (n i64)) -> i64
+    (if (fx= i (len xs)) n
+      (let* ((v (at xs i)) (match (and (fx= (at v 0) ptr) (or (fx= size 0) (fx= (at v 1) size)))))
+        (frees xs ptr size (fx+ i 1) (if match (fx+ n 1) n)))))
+
+  ;; Verify trap cleanup and that failed allocation prevents invoking the export.
+  (def- recovery ((h r/Host)) -> (map str any) !exec
+    (let* ((trap (r/rpc h (vec "mock" 64 (vec "hello") 1024 (j/json-null) "wasm trap")))
+           (oom (r/rpc h (vec "mock" 0 (vec) 1024))))
+      (map "n" (get trap "n") "resetCalls" (get trap "reset") "freed64" (frees (get trap "freed") 64 0 0 0)
+           "oomN" (get oom "n") "fnCalled" (get oom "called") "fatalMsg" (get oom "fatal"))))
+
+  ;; Only trusted events may start a pending resume; capture both generation numbers.
+  (def- begin-play ((h r/Host) (trusted bool) (nav i64) (gen i64)) -> any !exec
+    (if (not trusted) "blocked-untrusted"
+      (progn (r/rpc h (vec "audio" "resume" 48000 64)) (vec nav gen))))
+
+  ;; Revalidate the suspended request against current navigation and live audio state.
+  (def- finish-play ((h r/Host) (pending (vec i64)) (nav i64) (gen i64)) -> str !exec
+    (let ((state (r/rpc h (vec "audio" "resolve"))))
+      (if (or (not (fx= nav (at pending 0))) (not (fx= gen (at pending 1)))
+              (j/json-null-p (get state "buf")) (j/json-null-p (get state "ctx")))
+        "cancelled" (progn (r/rpc h (vec "audio" "start")) "started"))))
+
+  ;; Untrusted events never resume the context; navigation closes it before resolution.
+  (def- audio ((h r/Host)) -> (map str any) !exec
+    (let* ((a (begin-play h nil 1 1)) (pending (begin-play h t 1 1))
+           (_ (r/rpc h (vec "audio" "close"))) (b (finish-play h pending 2 2)) (s (r/rpc h (vec "audio" "counts"))))
+      (map "auUntrusted" a "auCancelled" b "started" (get s "started") "closed" (get s "closed"))))
+
+  ;; Reuse the very same mutable JS click token across the final two calls.
+  (def- v17 ((h r/Host)) -> (map str any) !exec
+    (let* ((rect (map "left" 100 "top" 20 "width" 400 "height" 200))
+           (zero (map "left" 10 "top" 10 "width" 0 "height" 0))
+           (page "https://app.example/login") (yes (j/json-true)) (nan (map "$number" "NaN"))
+           (token (map "deadlineMs" 1000 "navSeq" 3 "inc" 2 "consumed" (j/json-false)))
+           (_ (r/rpc h (vec "remember" "token" token))) (tok (map "$ref" "token")))
+      (map "pIn" (r/demo h "localDevPointFromRect" (vec 150 120 rect 800 400 1))
+           "pOut" (r/demo h "localDevPointFromRect" (vec 600 300 rect 800 400 1))
+           "pZero" (get (r/demo h "localDevPointFromRect" (vec 10 10 zero 100 100)) "inside")
+           "bar" (probes h "v17SameOriginHttpsBarrier" (vec (vec page "/submit" yes) (vec page "https://evil.example/steal" yes)
+                  (vec page "http://app.example/submit" yes) (vec page "/submit" (j/json-false))))
+           "toks" (probes h "v17CheckClickToken" (vec (vec tok nan 3 2) (vec (put token "deadlineMs" nan) 900 3 2)
+                   (vec tok 1001 3 2) (vec tok 900 4 2) (vec tok 900 3 2) (vec tok 900 3 2)))
+           "home" (r/demo h "homeHtml" (vec)))))
+
+  ;; Keep every invalid section, memory flag, import and noncanonical LEB case.
+  (def- ceilings ((h r/Host)) -> (vec any) !exec
+    (let* ((tag (map "$bytes" (vec 0 97 115 109 1 0 0 0 2 8 1 1 97 1 98 4 0 0 5 4 1 1 1 10)))
+           (no (j/json-false)))
+      (probes h "validateWasmMemoryCeiling"
+        (vec (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 5 4 1 5 1 16)) 1024 no)
+             (vec (map "$bytes" (vec 255 255 255 255 1 0 0 0 5 4 1 1 1 10)) 1024 no)
+             (vec tag 1024 (j/json-true)) (vec tag 1024 no)
+             (vec (map "$bytes" (vec 0 0 0 0 0 0 0 0 5 4 1 1 1 1)))
+             (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 2 8 1 1 101 1 109 2 0 1 5 4 1 1 1 1)))
+             (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 5 4 1 5 1 1)))
+             (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 5 5 1 1 208 15 1)))
+             (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 5 9 1 1 1 129 128 128 128 128 0)))
+             (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 5 4 1 1 1 1 5 1 0)))
+             (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 5 4 1 1 1 16)))))))
+
+  ;; Extract actual abort IDs rather than inferring them from the requested frame.
+  (def- aborts ((calls (vec any)) (i i64)) -> (vec any)
+    (cond ((fx= i (len calls)) (vec))
+          ((equal (at (at calls i) 0) "browser_web_abort_frame")
+           (if (fx= (fx+ i 1) (len calls)) (vec (at (at calls i) 1)) (error "call after abort")))
+          (t (aborts calls (fx+ i 1)))))
+
+  ;; Missing exports, successful atomic commit, throwing blit and rejected finalize.
+  (def- commits ((h r/Host)) -> (map str any) !exec
+    (let* ((prep "browser_web_prepare_commit_frame") (fin "browser_web_finalize_commit_frame")
+           (all (map prep 1 fin 1 "browser_web_abort_frame" 1))
+           (a (r/rpc h (vec "commit" 7 (map)))) (b (r/rpc h (vec "commit" 7 (map prep 1))))
+           (c (r/rpc h (vec "commit" 5 all))) (d (r/rpc h (vec "commit" 9 all "putImageData failed")))
+           (e (r/rpc h (vec "commit" 11 (put all fin 0)))))
+      (map "ah1" (get a "ok") "ah2" (get b "ok")
+           "blitRan" (j/json-bool (or (fx> (len (get a "calls")) 0) (fx> (len (get b "calls")) 0)))
+           "ahOk" (get c "ok") "calls" (get c "calls") "ahTh" (get d "ok") "abThrow" (aborts (get d "calls") 0)
+           "ahFn" (get e "ok") "abFin" (aborts (get e "calls") 0))))
+
+  ;; Express bidi controls as escaped JSON so the source itself stays unambiguous.
+  (def- v18 ((h r/Host)) -> (map str any) !exec
+    (let* ((yes (j/json-true)) (base (map "hasFrame" yes "frameInteractive" yes "presentedFrameId" 7))
+           (sc (r/rpc h (vec "mock" 64 (vec "abc") 0 (map "ptr" 128 "cap" 256) "trap"))))
+      (map "bidi" (probes h "stripChromeBidi" (vec (vec (map "$json" "\"pay\\u202Emoc.live\\u202C.com\""))
+             (vec (map "$json" "\"a\\u061Cb\\u200Ec\\u200Fd\\u2066e\\u2067f\\u2068g\\u2069h\"")) (vec (j/json-null))))
+           "disp" (probes h "canDispatchPageInput" (vec (vec base) (vec (put base "blitInFlight" yes))
+             (vec (put base "resizeInFlight" yes)) (vec (put base "navPending" yes)) (vec (put base "modalOpen" yes))
+             (vec (put base "presentedFrameId" 0)) (vec (put base "presentedFrameId" -4294967295)) (vec (del base "frameInteractive"))))
+           "ah" (commits h) "ceil" (ceilings h) "scratchPtr" (get sc "ptr")
+           "scratchFreed" (j/json-bool (fx> (frees (get sc "freed") 128 256 0 0) 0)))))
+
+  ;; Build observations for the existing strict suite assertions.
+  (def run ((h r/Host)) -> (map str any) !exec
+    (let* ((yes (j/json-true)) (doc (map "kind" "html")) (live (map "frame" (map "ptr" 4096)))
+           (imp (map "$bytes" (vec 0 97 115 109 1 0 0 0 1 4 1 96 0 0 2 7 1 1 101 1 102 0 0))))
+      (map "race" (races h) "stream" (streams h)
+           "overlay" (probes h "hasLiveFrame" (vec (vec yes doc live) (vec yes doc (map "frame" (map "ptr" 0)))
+              (vec yes doc (map "framePtr" 4096)) (vec (j/json-false) doc live) (vec yes (j/json-null) live)))
+           "follow" (probes h "resolveFollowHref" (vec (vec "aml://home" "https://evil.example/p") (vec "AML://HOME" "https://evil.example/p")
+              (vec "aml://html-js-demo" "http://evil.example/p") (vec "aml://html-js-demo" "aml://home") (vec "/next" "https://ok.example/a")))
+           "fieldReset" (fields h)
+           "boot" (map "corrupt" (j/json-bool (j/json-false-p (r/validate h "Web" (r/invalid) "")))
+                    "empty" (j/json-bool (j/json-false-p (r/validate h "Web" (r/empty-wasm) "")))
+                    "imp" (j/json-bool (j/json-false-p (r/rpc h (vec "validate" "tryCompileAndValidateWebWasm" imp "" (vec))))))
+           "wasmRec" (recovery h) "audio" (audio h) "v17" (v17 h) "v18" (v18 h))))
+)
