@@ -1,0 +1,962 @@
+;;; ext/ml/kernels/emit_ep8_train.aln -- Top-level Pure-Alien GIR kernel emitter for
+;;; ext/ml/rt_cuda_ep8_train.h (RT_EP8T_PTX[], all 14 .visible .entry kernels, zero .local).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Compiles all 14 EP8 MoE training
+;;; routing, aux loss, bias update, permutation, gather/span/combine/scatter, W4A16
+;;; quant/dequant, and SwiGLU kernels targeting PTX 7.0 sm_80.
+
+(module emit_ep8_train
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+
+  ;; Returns -FLT_MAX (-3.4028234663852886e38f, bits 0xFF7FFFFF) as an f32 GIR expr.
+  (def- ep-neg-flt-max () -> any
+    (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578687)))
+
+  ;; Computes non-FTZ ex2.approx.f32(x * log2(e)) matching ep_expf.
+  (def- ep-expf ((x-e any)) -> any
+    (cg/c-expf-ieee x-e))
+
+  ;; Performs a single 32-lane warp butterfly max.f32 step on f32 variable var.
+  (def- warp-max-f32-step ((var str) (step i64)) -> (list any)
+    (let ((xv (cg/c-var 'f32 var)))
+      (cg/c-set var 'f32
+                (cg/c-binop 'f32 'max xv
+                            (cg/c-shfl 'f32 'bfly xv (cg/c-lit 'u32 step)
+                                       (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))))
+
+  ;; Performs a full 32-lane warp max.f32 reduction on f32 variable var in place.
+  (def- ep-warp-max-f32 ((var str)) -> (list any)
+    (cg/c-seq
+      (list
+        (warp-max-f32-step var 16)
+        (warp-max-f32-step var 8)
+        (warp-max-f32-step var 4)
+        (warp-max-f32-step var 2)
+        (warp-max-f32-step var 1))))
+
+  ;; Performs a single 32-lane warp butterfly max.u64 step on u64 variable var.
+  (def- warp-max-u64-step ((var str) (step i64)) -> (list any)
+    (let* ((xv (cg/c-var 'u64 var))
+           (lo (cg/c-cast 'u32 'u64 xv))
+           (hi (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr xv (cg/c-lit 'u32 32))))
+           (olo (cg/c-shfl 'u32 'bfly lo (cg/c-lit 'u32 step)
+                           (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+           (ohi (cg/c-shfl 'u32 'bfly hi (cg/c-lit 'u32 step)
+                           (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+           (oth (cg/c-binop 'u64 'bit-or
+                            (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 ohi) (cg/c-lit 'u32 32))
+                            (cg/c-cast 'u64 'u32 olo))))
+      (cg/c-set var 'u64 (cg/c-binop 'u64 'max xv oth))))
+
+  ;; Performs a full 32-lane warp max.u64 reduction on u64 variable var in place.
+  (def- ep-warp-max-u64 ((var str)) -> (list any)
+    (cg/c-seq
+      (list
+        (warp-max-u64-step var 16)
+        (warp-max-u64-step var 8)
+        (warp-max-u64-step var 4)
+        (warp-max-u64-step var 2)
+        (warp-max-u64-step var 1))))
+
+  ;; Computes 64-bit tie-broken rank key ((ordered_f32 << 32) | (255 - j)) into dst-var.
+  (def- ep-rank-key-stmts ((dst-var str) (x-e any) (j-e any)) -> (list any)
+    (let ((rk-x (cg/c-var 'f32 "__ep_rk_x"))
+          (rk-b (cg/c-var 'u32 "__ep_rk_b"))
+          (rk-ord (cg/c-var 'u32 "__ep_rk_ord")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__ep_rk_x" 'f32 x-e)
+          (cg/c-set "__ep_rk_x" 'f32
+                    (cg/c-select 'f32 (cg/c-cmp-u 'nan 'f32 rk-x rk-x)
+                                 (ep-neg-flt-max) rk-x))
+          (cg/c-set "__ep_rk_x" 'f32
+                    (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 rk-x (cg/c-lit 'f32 0.0))
+                                 (cg/c-lit 'f32 0.0) rk-x))
+          (cg/c-let "__ep_rk_b" 'u32 (cg/c-bitcast 'u32 'f32 rk-x))
+          (cg/c-let "__ep_rk_ord" 'u32
+                    (cg/c-select 'u32
+                                 (cg/c-cmp 'ne 'u32
+                                           (cg/c-binop 'u32 'bit-and rk-b (cg/c-lit 'u32 2147483648))
+                                           (cg/c-lit 'u32 0))
+                                 (cg/c-unop 'u32 'bit-not rk-b)
+                                 (cg/c-binop 'u32 'bit-xor rk-b (cg/c-lit 'u32 2147483648))))
+          (cg/c-set dst-var 'u64
+                    (cg/c-binop 'u64 'bit-or
+                                (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 rk-ord) (cg/c-lit 'u32 32))
+                                (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'sub (cg/c-lit 'u32 255) j-e))))))))
+
+  ;; Computes byte address base + (idx64 << shift) for a u64 element index.
+  (def- ep-addr-u64 ((base-e any) (idx64-e any) (shift i64)) -> any
+    (if (fx= shift 0)
+      (cg/c-ptr-add base-e idx64-e)
+      (cg/c-ptr-add base-e (cg/c-binop 'u64 'shl idx64-e (cg/c-lit 'u32 shift)))))
+
+  ;; Computes byte address base + (u64(idx32) << shift) for a u32 element index.
+  (def- ep-addr-u32 ((base-e any) (idx32-e any) (shift i64)) -> any
+    (ep-addr-u64 base-e (cg/c-cast 'u64 'u32 idx32-e) shift))
+
+  ;; Computes shared-memory byte address base + (idx32 << shift).
+  (def- ep-smem-off ((base-e any) (idx32-e any) (shift i64)) -> any
+    (if (fx= shift 0)
+      (cg/c-binop 'u32 'add base-e idx32-e)
+      (cg/c-binop 'u32 'add base-e (cg/c-binop 'u32 'shl idx32-e (cg/c-lit 'u32 shift)))))
+
+  ;; Sums 8 f32 warp partials from shared memory array starting at base-e.
+  (def- ep-sum-s8-expr ((base-e any)) -> any
+    (let* ((l0 (cg/c-ld 'f32 'shared base-e))
+           (l1 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add base-e (cg/c-lit 'u32 4))))
+           (l2 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add base-e (cg/c-lit 'u32 8))))
+           (l3 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add base-e (cg/c-lit 'u32 12))))
+           (l4 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add base-e (cg/c-lit 'u32 16))))
+           (l5 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add base-e (cg/c-lit 'u32 20))))
+           (l6 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add base-e (cg/c-lit 'u32 24))))
+           (l7 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add base-e (cg/c-lit 'u32 28)))))
+      (cg/c-binop 'f32 'add
+                  (cg/c-binop 'f32 'add (cg/c-binop 'f32 'add l0 l1) (cg/c-binop 'f32 'add l2 l3))
+                  (cg/c-binop 'f32 'add (cg/c-binop 'f32 'add l4 l5) (cg/c-binop 'f32 'add l6 l7)))))
+
+  ;; Accumulates unrolled statement list for indices i .. n-1.
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      (reverse acc)
+      (unroll-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; Unrolls statement generator f over 0 .. n-1 into a single c-seq node.
+  (def- ep-unroll-n ((n i64) (f any)) -> (list any)
+    (cg/c-seq (unroll-go 0 n f nil)))
+
+  ;; Emits softmax and top-K selection body for one token warp inside ep8t_route_fwd.
+  (def- route-fwd-token-body () -> (list any)
+    (let* ((t (cg/c-var 'u32 "t")) (e (cg/c-var 'u32 "E")) (k (cg/c-var 'u32 "K"))
+           (lane (cg/c-var 'u32 "lane")) (norm (cg/c-var 'u32 "norm_topk"))
+           (logits (cg/c-var 'u64 "logits")) (bias (cg/c-var 'u64 "bias"))
+           (probs (cg/c-var 'u64 "probs")) (tids (cg/c-var 'u64 "topk_ids"))
+           (twts (cg/c-var 'u64 "topk_wts")) (sc (cg/c-var 'u32 "s_cnt_b"))
+           (sp (cg/c-var 'u32 "s_psum_b")) (row (cg/c-var 'u64 "row"))
+           (prow (cg/c-var 'u64 "prow")) (mx (cg/c-var 'f32 "mx"))
+           (esum (cg/c-var 'f32 "esum")) (inv (cg/c-var 'f32 "inv"))
+           (pmask (cg/c-var 'u32 "picked_mask")) (my-id (cg/c-var 'i32 "my_id"))
+           (my-p (cg/c-var 'f32 "my_p")) (sel-sum (cg/c-var 'f32 "sel_sum"))
+           (j (cg/c-var 'u32 "j")) (ki (cg/c-var 'u32 "ki")) (g (cg/c-var 'u32 "g"))
+           (best (cg/c-var 'u64 "best")) (ky (cg/c-var 'u64 "ky"))
+           (we (cg/c-var 'u32 "we")) (wlane (cg/c-var 'u32 "wlane"))
+           (wp-loc (cg/c-var 'f32 "wp_local")) (wp (cg/c-var 'f32 "wp"))
+           (bv (cg/c-var 'f32 "bv")) (has-bias (cg/c-cmp 'ne 'u64 bias (cg/c-lit 'u64 0))))
+      (list
+        (cg/c-let "row" 'u64 (ep-addr-u64 logits (cg/c-mul-wide 'u64 'u32 t e) 2))
+        (cg/c-let "prow" 'u64 (ep-addr-u64 probs (cg/c-mul-wide 'u64 'u32 t e) 2))
+        (cg/c-let "mx" 'f32 (ep-neg-flt-max))
+        (cg/c-for "j" 'u32 lane e (cg/c-lit 'u32 32)
+          (list
+            (cg/c-let "v" 'f32 (cg/c-ld 'f32 'global (ep-addr-u32 row j 2)))
+            (cg/c-set "mx" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "v") mx)
+                                             (cg/c-var 'f32 "v") mx))))
+        (ep-warp-max-f32 "mx")
+        (cg/c-let "esum" 'f32 (cg/c-lit 'f32 0.0))
+        (cg/c-for "j" 'u32 lane e (cg/c-lit 'u32 32)
+          (list
+            (cg/c-set "esum" 'f32
+                      (cg/c-binop 'f32 'add esum
+                                  (ep-expf (cg/c-binop 'f32 'sub
+                                                          (cg/c-ld 'f32 'global (ep-addr-u32 row j 2)) mx))))))
+        (cg/c-warp-sum-f32 "esum")
+        (cg/c-let "inv" 'f32
+                  (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 esum (cg/c-lit 'f32 0.0))
+                               (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) esum) (cg/c-lit 'f32 0.0)))
+        (cg/c-for "j" 'u32 lane e (cg/c-lit 'u32 32)
+          (list
+            (cg/c-let "p" 'f32
+                      (cg/c-binop 'f32 'mul
+                                  (ep-expf (cg/c-binop 'f32 'sub
+                                                          (cg/c-ld 'f32 'global (ep-addr-u32 row j 2)) mx))
+                                  inv))
+            (cg/c-st 'global 'f32 (ep-addr-u32 prow j 2) (cg/c-var 'f32 "p"))
+            (cg/c-red-scoped 'shared 'add 'f32 (ep-smem-off sp j 2) (cg/c-var 'f32 "p"))))
+        (cg/c-let "picked_mask" 'u32 (cg/c-lit 'u32 0))
+        (cg/c-let "my_id" 'i32 (cg/c-lit 'i32 0))
+        (cg/c-let "my_p" 'f32 (cg/c-lit 'f32 0.0))
+        (cg/c-let "sel_sum" 'f32 (cg/c-lit 'f32 0.0))
+        (cg/c-let "best" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-let "ky" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-let "bv" 'f32 (cg/c-lit 'f32 0.0))
+        (cg/c-let "wp_local" 'f32 (cg/c-lit 'f32 0.0))
+        (cg/c-for "ki" 'u32 (cg/c-lit 'u32 0) k (cg/c-lit 'u32 1)
+          (list
+            (cg/c-set "best" 'u64 (cg/c-lit 'u64 0))
+            (cg/c-for "g" 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 8) (cg/c-lit 'u32 1)
+              (list
+                (cg/c-let "jg" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl g (cg/c-lit 'u32 5)) lane))
+                (cg/c-let "unpicked" 'bool
+                          (cg/c-cmp 'eq 'u32
+                                    (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr pmask g) (cg/c-lit 'u32 1))
+                                    (cg/c-lit 'u32 0)))
+                (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "jg") e)
+                                     (cg/c-var 'bool "unpicked"))
+                  (list
+                    (cg/c-pred-ld has-bias "bv" 'global 'f32
+                                  (ep-addr-u32 bias (cg/c-var 'u32 "jg") 2) (cg/c-lit 'f32 0.0))
+                    (ep-rank-key-stmts "ky"
+                                          (cg/c-binop 'f32 'add
+                                                      (cg/c-ld 'f32 'global (ep-addr-u32 prow (cg/c-var 'u32 "jg") 2))
+                                                      bv)
+                                          (cg/c-var 'u32 "jg"))
+                    (cg/c-set "best" 'u64 (cg/c-binop 'u64 'max best ky)))
+                  nil)))
+            (ep-warp-max-u64 "best")
+            (cg/c-let "we" 'u32 (cg/c-binop 'u32 'sub (cg/c-lit 'u32 255)
+                                            (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'bit-and best (cg/c-lit 'u64 255)))))
+            (cg/c-let "wlane" 'u32 (cg/c-binop 'u32 'bit-and we (cg/c-lit 'u32 31)))
+            (cg/c-let "is_wl" 'bool (cg/c-cmp 'eq 'u32 lane wlane))
+            (cg/c-set "picked_mask" 'u32
+                      (cg/c-select 'u32 (cg/c-var 'bool "is_wl")
+                                   (cg/c-binop 'u32 'bit-or pmask
+                                               (cg/c-binop 'u32 'shl (cg/c-lit 'u32 1)
+                                                           (cg/c-binop 'u32 'shr we (cg/c-lit 'u32 5))))
+                                   pmask))
+            (cg/c-pred-ld (cg/c-var 'bool "is_wl") "wp_local" 'global 'f32
+                          (ep-addr-u32 prow we 2) (cg/c-lit 'f32 0.0))
+            (cg/c-let "wp" 'f32 (cg/c-shfl 'f32 'idx wp-loc wlane (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+            (cg/c-set "sel_sum" 'f32 (cg/c-binop 'f32 'add sel-sum wp))
+            (cg/c-if (cg/c-cmp 'eq 'u32 lane ki)
+              (list
+                (cg/c-set "my_id" 'i32 (cg/c-cast 'i32 'u32 we))
+                (cg/c-set "my_p" 'f32 wp)
+                (cg/c-atom "" 'shared 'add 'u32 (ep-smem-off sc we 2) (cg/c-lit 'u32 1)))
+              nil)))
+        (cg/c-if (cg/c-cmp 'lt 'u32 lane k)
+          (list
+            (cg/c-let "oidx" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 t k) (cg/c-cast 'u64 'u32 lane)))
+            (cg/c-st 'global 'i32 (ep-addr-u64 tids (cg/c-var 'u64 "oidx") 2) my-id)
+            (cg/c-let "use_norm" 'bool
+                      (cg/c-binop 'bool 'bit-and
+                                  (cg/c-cmp 'ne 'u32 norm (cg/c-lit 'u32 0))
+                                  (cg/c-cmp 'gt 'f32 sel-sum (cg/c-lit 'f32 0.0))))
+            (cg/c-st 'global 'f32 (ep-addr-u64 twts (cg/c-var 'u64 "oidx") 2)
+                     (cg/c-select 'f32 (cg/c-var 'bool "use_norm")
+                                  (cg/c-binop 'f32 'div my-p sel-sum) my-p)))
+          nil))))
+
+  ;; Builds ep8t_route_fwd: exact FP32 Top-K routing (E <= 256, K <= 16) with optional aux-free bias.
+  (def- k-ep8t-route-fwd () -> cg/CabiKernel
+    (let ((tid (cg/c-var 'u32 "tid")) (e (cg/c-var 'u32 "E"))
+          (sc (cg/c-var 'u32 "s_cnt_b")) (sp (cg/c-var 'u32 "s_psum_b"))
+          (i (cg/c-var 'u32 "i")))
+      (cg/make-cabikernel
+        "ep8t_route_fwd"
+        (list (cg/cparam-ptr "logits") (cg/cparam-ptr "bias") (cg/cparam-ptr "probs")
+              (cg/cparam-ptr "topk_ids") (cg/cparam-ptr "topk_wts")
+              (cg/cparam-ptr "counts") (cg/cparam-ptr "prob_sum")
+              (cg/cparam-scalar "T" 'u32) (cg/cparam-scalar "E" 'u32)
+              (cg/cparam-scalar "K" 'u32) (cg/cparam-scalar "norm_topk" 'u32))
+        128 nil
+        (list (cg/csmem-static "s_cnt" 4 1024) (cg/csmem-static "s_psum" 4 1024))
+        (list
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "s_cnt_b" 'u32 (cg/c-smem-base "s_cnt"))
+          (cg/c-let "s_psum_b" 'u32 (cg/c-smem-base "s_psum"))
+          (cg/c-for "i" 'u32 tid e (cg/c-lit 'u32 128)
+            (list
+              (cg/c-st 'shared 'u32 (ep-smem-off sc i 2) (cg/c-lit 'u32 0))
+              (cg/c-st 'shared 'f32 (ep-smem-off sp i 2) (cg/c-lit 'f32 0.0))))
+          (cg/c-sync 0)
+          (cg/c-let "warp" 'u32 (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)))
+          (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)))
+          (cg/c-let "t" 'u32 (cg/c-binop 'u32 'add
+                                         (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 2))
+                                         (cg/c-var 'u32 "warp")))
+          (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "t") (cg/c-var 'u32 "T"))
+            (route-fwd-token-body) nil)
+          (cg/c-sync 0)
+          (cg/c-for "i" 'u32 tid e (cg/c-lit 'u32 128)
+            (list
+              (cg/c-let "cv" 'u32 (cg/c-ld 'u32 'shared (ep-smem-off sc i 2)))
+              (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "cv") (cg/c-lit 'u32 0))
+                (list (cg/c-red 'add 'u32 (ep-addr-u32 (cg/c-var 'u64 "counts") i 2) (cg/c-var 'u32 "cv")))
+                nil)
+              (cg/c-let "pv" 'f32 (cg/c-ld 'f32 'shared (ep-smem-off sp i 2)))
+              (cg/c-if (cg/c-cmp 'ne 'f32 (cg/c-var 'f32 "pv") (cg/c-lit 'f32 0.0))
+                (list (cg/c-red 'add 'f32 (ep-addr-u32 (cg/c-var 'u64 "prob_sum") i 2) (cg/c-var 'f32 "pv")))
+                nil)))))))
+
+  ;; Emits the per-expert gradient loop for ep8t_route_bwd.
+  (def- route-bwd-grad-loop () -> (list any)
+    (let ((lane (cg/c-var 'u32 "lane")) (e (cg/c-var 'u32 "E")) (k (cg/c-var 'u32 "K"))
+          (prow (cg/c-var 'u64 "prow")) (drow (cg/c-var 'u64 "drow"))
+          (gc (cg/c-var 'u64 "gcounts")) (ac (cg/c-var 'f32 "aux_grad_coeff"))
+          (norm (cg/c-var 'u32 "norm_topk")) (has-aux (cg/c-var 'bool "has_aux"))
+          (s-aux (cg/c-var 'f32 "s_aux")) (dot (cg/c-var 'f32 "dot"))
+          (si-w (cg/c-var 'u32 "s_ids_w")) (sg-w (cg/c-var 'u32 "s_gw_w"))
+          (j (cg/c-var 'u32 "j")) (ki (cg/c-var 'u32 "ki"))
+          (dl (cg/c-var 'f32 "dl")) (gp (cg/c-var 'f32 "gp")))
+      (cg/c-for "j" 'u32 lane e (cg/c-lit 'u32 32)
+        (list
+          (cg/c-let "p" 'f32 (cg/c-ld 'f32 'global (ep-addr-u32 prow j 2)))
+          (cg/c-let "dl" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if (cg/c-cmp 'ne 'u32 norm (cg/c-lit 'u32 0))
+            (list
+              (cg/c-if has-aux
+                (list
+                  (cg/c-let "ga" 'f32
+                            (cg/c-binop 'f32 'mul ac
+                                        (cg/c-cast 'f32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 gc j 2)))))
+                  (cg/c-set "dl" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "p")
+                                                  (cg/c-binop 'f32 'sub (cg/c-var 'f32 "ga") s-aux))))
+                nil)
+              (cg/c-for "ki" 'u32 (cg/c-lit 'u32 0) k (cg/c-lit 'u32 1)
+                (list
+                  (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'shared (ep-smem-off si-w ki 2))) j)
+                    (list (cg/c-set "dl" 'f32
+                                    (cg/c-binop 'f32 'add dl (cg/c-ld 'f32 'shared (ep-smem-off sg-w ki 2)))))
+                    nil))))
+            (list
+              (cg/c-let "gp" 'f32 (cg/c-lit 'f32 0.0))
+              (cg/c-if has-aux
+                (list
+                  (cg/c-set "gp" 'f32
+                            (cg/c-binop 'f32 'mul ac
+                                        (cg/c-cast 'f32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 gc j 2))))))
+                nil)
+              (cg/c-for "ki" 'u32 (cg/c-lit 'u32 0) k (cg/c-lit 'u32 1)
+                (list
+                  (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'shared (ep-smem-off si-w ki 2))) j)
+                    (list (cg/c-set "gp" 'f32
+                                    (cg/c-binop 'f32 'add gp (cg/c-ld 'f32 'shared (ep-smem-off sg-w ki 2)))))
+                    nil)))
+              (cg/c-set "dl" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "p")
+                                              (cg/c-binop 'f32 'sub gp (cg/c-binop 'f32 'add dot s-aux))))))
+          (cg/c-st 'global 'u16 (ep-addr-u32 drow j 1) (cg/c-f32-to-bf16 dl))))))
+
+  ;; Builds ep8t_route_bwd: exact router backward (Top-K renorm/raw + Switch aux gradient) -> BF16.
+  (def- k-ep8t-route-bwd () -> cg/CabiKernel
+    (let ((tid (cg/c-var 'u32 "tid")) (warp (cg/c-var 'u32 "warp")) (lane (cg/c-var 'u32 "lane"))
+          (t (cg/c-var 'u32 "t")) (e (cg/c-var 'u32 "E")) (k (cg/c-var 'u32 "K"))
+          (norm (cg/c-var 'u32 "norm_topk")) (ac (cg/c-var 'f32 "aux_grad_coeff"))
+          (gc (cg/c-var 'u64 "gcounts")) (w-i (cg/c-var 'f32 "w_i")) (dw-i (cg/c-var 'f32 "dw_i"))
+          (id-i (cg/c-var 'i32 "id_i")) (dot (cg/c-var 'f32 "dot"))
+          (si-w (cg/c-var 'u32 "s_ids_w")) (sg-w (cg/c-var 'u32 "s_gw_w"))
+          (s-aux (cg/c-var 'f32 "s_aux")) (j (cg/c-var 'u32 "j")))
+      (cg/make-cabikernel
+        "ep8t_route_bwd"
+        (list (cg/cparam-ptr "probs") (cg/cparam-ptr "topk_ids") (cg/cparam-ptr "topk_wts")
+              (cg/cparam-ptr "d_wts") (cg/cparam-ptr "gcounts") (cg/cparam-ptr "d_logits_bf16")
+              (cg/cparam-scalar "T" 'u32) (cg/cparam-scalar "E" 'u32)
+              (cg/cparam-scalar "K" 'u32) (cg/cparam-scalar "norm_topk" 'u32)
+              (cg/cparam-scalar "aux_grad_coeff" 'f32))
+        128 nil
+        (list (cg/csmem-static "s_ids" 4 256) (cg/csmem-static "s_gw" 4 256))
+        (list
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "warp" 'u32 (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)))
+          (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)))
+          (cg/c-let "t" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 2)) warp))
+          (cg/c-if (cg/c-cmp 'ge 'u32 t (cg/c-var 'u32 "T")) (list (cg/c-return)) nil)
+          (cg/c-let "w_i" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "dw_i" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "id_i" 'i32 (cg/c-lit 'i32 -1))
+          (cg/c-if (cg/c-cmp 'lt 'u32 lane k)
+            (list
+              (cg/c-let "idx" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 t k) (cg/c-cast 'u64 'u32 lane)))
+              (cg/c-set "id_i" 'i32 (cg/c-ld 'i32 'global (ep-addr-u64 (cg/c-var 'u64 "topk_ids") (cg/c-var 'u64 "idx") 2)))
+              (cg/c-set "w_i" 'f32 (cg/c-ld 'f32 'global (ep-addr-u64 (cg/c-var 'u64 "topk_wts") (cg/c-var 'u64 "idx") 2)))
+              (cg/c-set "dw_i" 'f32 (cg/c-ld 'f32 'global (ep-addr-u64 (cg/c-var 'u64 "d_wts") (cg/c-var 'u64 "idx") 2))))
+            nil)
+          (cg/c-let "dot" 'f32 (cg/c-select 'f32 (cg/c-cmp 'lt 'u32 lane k) (cg/c-binop 'f32 'mul w-i dw-i) (cg/c-lit 'f32 0.0)))
+          (cg/c-warp-sum-f32 "dot")
+          (cg/c-let "woff" 'u32 (cg/c-binop 'u32 'shl warp (cg/c-lit 'u32 6)))
+          (cg/c-let "s_ids_w" 'u32 (cg/c-binop 'u32 'add (cg/c-smem-base "s_ids") (cg/c-var 'u32 "woff")))
+          (cg/c-let "s_gw_w" 'u32 (cg/c-binop 'u32 'add (cg/c-smem-base "s_gw") (cg/c-var 'u32 "woff")))
+          (cg/c-if (cg/c-cmp 'lt 'u32 lane k)
+            (list
+              (cg/c-st 'shared 'i32 (ep-smem-off si-w lane 2) id-i)
+              (cg/c-st 'shared 'f32 (ep-smem-off sg-w lane 2)
+                       (cg/c-select 'f32 (cg/c-cmp 'ne 'u32 norm (cg/c-lit 'u32 0))
+                                    (cg/c-binop 'f32 'mul w-i (cg/c-binop 'f32 'sub dw-i dot)) dw-i)))
+            nil)
+          (cg/c-sync-warp (cg/c-lit 'u32 4294967295))
+          (cg/c-let "prow" 'u64 (ep-addr-u64 (cg/c-var 'u64 "probs") (cg/c-mul-wide 'u64 'u32 t e) 2))
+          (cg/c-let "drow" 'u64 (ep-addr-u64 (cg/c-var 'u64 "d_logits_bf16") (cg/c-mul-wide 'u64 'u32 t e) 1))
+          (cg/c-let "has_aux" 'bool
+                    (cg/c-binop 'bool 'bit-and
+                                (cg/c-cmp 'ne 'f32 ac (cg/c-lit 'f32 0.0))
+                                (cg/c-cmp 'ne 'u64 gc (cg/c-lit 'u64 0))))
+          (cg/c-let "s_aux" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if (cg/c-var 'bool "has_aux")
+            (list
+              (cg/c-for "j" 'u32 lane e (cg/c-lit 'u32 32)
+                (list
+                  (cg/c-set "s_aux" 'f32
+                            (cg/c-binop 'f32 'add s-aux
+                                        (cg/c-binop 'f32 'mul
+                                                    (cg/c-ld 'f32 'global (ep-addr-u32 (cg/c-var 'u64 "prow") j 2))
+                                                    (cg/c-binop 'f32 'mul ac
+                                                                (cg/c-cast 'f32 'i32
+                                                                           (cg/c-ld 'i32 'global (ep-addr-u32 gc j 2)))))))))
+              (cg/c-warp-sum-f32 "s_aux"))
+            nil)
+          (route-bwd-grad-loop)))))
+
+  ;; Builds ep8t_aux_loss_calc: Switch-Transformer auxiliary load-balancing loss scalar.
+  (def- k-ep8t-aux-loss-calc () -> cg/CabiKernel
+    (let ((tid (cg/c-var 'u32 "tid")) (e (cg/c-var 'u32 "E"))
+          (tg (cg/c-var 'u32 "T_global")) (k (cg/c-var 'u32 "K"))
+          (sp (cg/c-var 'u32 "sp")))
+      (cg/make-cabikernel
+        "ep8t_aux_loss_calc"
+        (list (cg/cparam-ptr "gcounts") (cg/cparam-ptr "gprob_sum") (cg/cparam-ptr "aux_out")
+              (cg/cparam-scalar "E" 'u32) (cg/cparam-scalar "T_global" 'u32)
+              (cg/cparam-scalar "K" 'u32) (cg/cparam-scalar "aux_alpha" 'f32))
+        256 nil
+        (list (cg/csmem-static "s_part" 4 32))
+        (list
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "sp" 'u32 (cg/c-smem-base "s_part"))
+          (cg/c-let "v" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if (cg/c-binop 'bool 'bit-and
+                               (cg/c-cmp 'lt 'u32 tid e)
+                               (cg/c-binop 'bool 'bit-and
+                                           (cg/c-cmp 'gt 'u32 tg (cg/c-lit 'u32 0))
+                                           (cg/c-cmp 'gt 'u32 k (cg/c-lit 'u32 0))))
+            (list
+              (cg/c-let "fi" 'f32
+                        (cg/c-binop 'f32 'div
+                                    (cg/c-cast 'f32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 (cg/c-var 'u64 "gcounts") tid 2)))
+                                    (cg/c-cast 'f32 'u64 (cg/c-mul-wide 'u64 'u32 tg k))))
+              (cg/c-let "pi" 'f32
+                        (cg/c-binop 'f32 'div
+                                    (cg/c-ld 'f32 'global (ep-addr-u32 (cg/c-var 'u64 "gprob_sum") tid 2))
+                                    (cg/c-cast 'f32 'u32 tg)))
+              (cg/c-set "v" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "fi") (cg/c-var 'f32 "pi"))))
+            nil)
+          (cg/c-warp-sum-f32 "v")
+          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0))
+            (list (cg/c-st 'shared 'f32 (ep-smem-off sp (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)) 2) (cg/c-var 'f32 "v")))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+            (list
+              (cg/c-st 'global 'f32 (cg/c-var 'u64 "aux_out")
+                       (cg/c-binop 'f32 'mul
+                                   (cg/c-binop 'f32 'mul (cg/c-var 'f32 "aux_alpha") (cg/c-cast 'f32 'u32 e))
+                                   (ep-sum-s8-expr sp))))
+            nil)))))
+
+  ;; Builds ep8t_auxfree_bias_upd: DeepSeek-style aux-free dynamic routing bias update.
+  (def- k-ep8t-auxfree-bias-upd () -> cg/CabiKernel
+    (let ((tid (cg/c-var 'u32 "tid")) (e (cg/c-var 'u32 "E"))
+          (sp (cg/c-var 'u32 "sp")) (sm (cg/c-var 'u32 "sm"))
+          (c (cg/c-var 'f32 "c")) (b (cg/c-var 'f32 "b"))
+          (mean (cg/c-var 'f32 "mean")) (gamma (cg/c-var 'f32 "gamma"))
+          (mabs (cg/c-var 'f32 "max_abs")))
+      (cg/make-cabikernel
+        "ep8t_auxfree_bias_upd"
+        (list (cg/cparam-ptr "gcounts") (cg/cparam-ptr "bias")
+              (cg/cparam-scalar "E" 'u32) (cg/cparam-scalar "gamma" 'f32)
+              (cg/cparam-scalar "max_abs" 'f32))
+        256 nil
+        (list (cg/csmem-static "s_part" 4 32) (cg/csmem-static "s_mean" 4 4))
+        (list
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "sp" 'u32 (cg/c-smem-base "s_part"))
+          (cg/c-let "sm" 'u32 (cg/c-smem-base "s_mean"))
+          (cg/c-let "c" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if (cg/c-cmp 'lt 'u32 tid e)
+            (list (cg/c-set "c" 'f32
+                            (cg/c-cast 'f32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 (cg/c-var 'u64 "gcounts") tid 2)))))
+            nil)
+          (cg/c-let "wsum" 'f32 c)
+          (cg/c-warp-sum-f32 "wsum")
+          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0))
+            (list (cg/c-st 'shared 'f32 (ep-smem-off sp (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)) 2) (cg/c-var 'f32 "wsum")))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+            (list
+              (cg/c-st 'shared 'f32 sm
+                       (cg/c-select 'f32 (cg/c-cmp 'gt 'u32 e (cg/c-lit 'u32 0))
+                                    (cg/c-binop 'f32 'div (ep-sum-s8-expr sp) (cg/c-cast 'f32 'u32 e))
+                                    (cg/c-lit 'f32 0.0))))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'lt 'u32 tid e)
+            (list
+              (cg/c-let "b" 'f32 (cg/c-ld 'f32 'global (ep-addr-u32 (cg/c-var 'u64 "bias") tid 2)))
+              (cg/c-let "mean" 'f32 (cg/c-ld 'f32 'shared sm))
+              (cg/c-set "b" 'f32
+                        (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 c mean)
+                                     (cg/c-binop 'f32 'sub b gamma)
+                                     (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 c mean)
+                                                  (cg/c-binop 'f32 'add b gamma) b)))
+              (cg/c-set "b" 'f32 (cg/c-binop 'f32 'min (cg/c-binop 'f32 'max b (cg/c-unop 'f32 'neg mabs)) mabs))
+              (cg/c-st 'global 'f32 (ep-addr-u32 (cg/c-var 'u64 "bias") tid 2) b))
+            nil)))))
+
+  ;; Builds ep8t_build_perm: deterministic (total <= 4096) or atomic expert-sorted permutation.
+  (def- k-ep8t-build-perm () -> cg/CabiKernel
+    (let ((tid (cg/c-var 'u32 "tid")) (tot (cg/c-var 'u32 "total")) (e (cg/c-var 'u32 "E"))
+          (tids (cg/c-var 'u64 "topk_ids")) (soffs (cg/c-var 'u64 "src_offs"))
+          (ppos (cg/c-var 'u64 "perm_pos")) (ipos (cg/c-var 'u64 "inv_pos"))
+          (sc (cg/c-var 'u32 "sc")) (p (cg/c-var 'u32 "p")) (dst (cg/c-var 'u32 "dst")))
+      (cg/make-cabikernel
+        "ep8t_build_perm"
+        (list (cg/cparam-ptr "topk_ids") (cg/cparam-ptr "src_offs")
+              (cg/cparam-ptr "perm_pos") (cg/cparam-ptr "inv_pos")
+              (cg/cparam-scalar "total" 'u32) (cg/cparam-scalar "E" 'u32))
+        256 nil
+        (list (cg/csmem-static "s_cur" 4 1024))
+        (list
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "sc" 'u32 (cg/c-smem-base "s_cur"))
+          (cg/c-if (cg/c-cmp 'le 'u32 tot (cg/c-lit 'u32 4096))
+            (list
+              (cg/c-if (cg/c-cmp 'lt 'u32 tid e)
+                (list
+                  (cg/c-let "dst" 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 soffs tid 2))))
+                  (cg/c-for "p" 'u32 (cg/c-lit 'u32 0) tot (cg/c-lit 'u32 1)
+                    (list
+                      (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 tids p 2))) tid)
+                        (list
+                          (cg/c-if (cg/c-cmp 'lt 'u32 dst tot)
+                            (list
+                              (cg/c-st 'global 'i32 (ep-addr-u32 ppos p 2) (cg/c-cast 'i32 'u32 dst))
+                              (cg/c-st 'global 'i32 (ep-addr-u32 ipos dst 2) (cg/c-cast 'i32 'u32 p)))
+                            nil)
+                          (cg/c-set "dst" 'u32 (cg/c-binop 'u32 'add dst (cg/c-lit 'u32 1))))
+                        nil))))
+                nil)
+              (cg/c-return))
+            nil)
+          (cg/c-if (cg/c-cmp 'lt 'u32 tid e)
+            (list (cg/c-st 'shared 'u32 (ep-smem-off sc tid 2)
+                           (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 soffs tid 2)))))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-let "dst" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-for "p" 'u32 tid tot (cg/c-lit 'u32 256)
+            (list
+              (cg/c-let "ex" 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 tids p 2))))
+              (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "ex") e)
+                (list
+                  (cg/c-atom "dst" 'shared 'add 'u32 (ep-smem-off sc (cg/c-var 'u32 "ex") 2) (cg/c-lit 'u32 1))
+                  (cg/c-if (cg/c-cmp 'lt 'u32 dst tot)
+                    (list
+                      (cg/c-st 'global 'i32 (ep-addr-u32 ppos p 2) (cg/c-cast 'i32 'u32 dst))
+                      (cg/c-st 'global 'i32 (ep-addr-u32 ipos dst 2) (cg/c-cast 'i32 'u32 p)))
+                    nil))
+                nil)))))))
+
+  ;; Builds ep8t_gather_rows_bf16: 128-bit gather of BF16 token rows into expert-sorted buffer.
+  (def- k-ep8t-gather-rows-bf16 () -> cg/CabiKernel
+    (let ((s (cg/c-var 'u32 "s")) (p (cg/c-var 'u32 "p"))
+          (t (cg/c-var 'u32 "t")) (d (cg/c-var 'u32 "D"))
+          (sp (cg/c-var 'u64 "sp")) (dp (cg/c-var 'u64 "dp"))
+          (i (cg/c-var 'u32 "i")))
+      (cg/make-cabikernel
+        "ep8t_gather_rows_bf16"
+        (list (cg/cparam-ptr "src_x") (cg/cparam-ptr "inv_pos") (cg/cparam-ptr "dst_send")
+              (cg/cparam-scalar "total" 'u32) (cg/cparam-scalar "D" 'u32) (cg/cparam-scalar "K" 'u32))
+        256 nil nil
+        (list
+          (cg/c-reg-array "v" 'u32 4)
+          (cg/c-let "s" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-if (cg/c-cmp 'ge 'u32 s (cg/c-var 'u32 "total")) (list (cg/c-return)) nil)
+          (cg/c-let "p" 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'global (ep-addr-u32 (cg/c-var 'u64 "inv_pos") s 2))))
+          (cg/c-if (cg/c-cmp 'ge 'u32 p (cg/c-var 'u32 "total")) (list (cg/c-return)) nil)
+          (cg/c-let "t" 'u32 (cg/c-binop 'u32 'div p (cg/c-var 'u32 "K")))
+          (cg/c-let "vcols" 'u32 (cg/c-binop 'u32 'shr d (cg/c-lit 'u32 3)))
+          (cg/c-let "sp" 'u64 (ep-addr-u64 (cg/c-var 'u64 "src_x") (cg/c-mul-wide 'u64 'u32 t d) 1))
+          (cg/c-let "dp" 'u64 (ep-addr-u64 (cg/c-var 'u64 "dst_send") (cg/c-mul-wide 'u64 'u32 s d) 1))
+          (cg/c-for "i" 'u32 (cg/c-coord 'tid-x) (cg/c-var 'u32 "vcols") (cg/c-lit 'u32 256)
+            (list
+              (cg/c-ldv 'global 'u32 4
+                        (list (cg/c-ra-slot "v" 0) (cg/c-ra-slot "v" 1)
+                              (cg/c-ra-slot "v" 2) (cg/c-ra-slot "v" 3))
+                        (ep-addr-u32 sp i 4))
+              (cg/c-stv 'global 'u32 4 (ep-addr-u32 dp i 4)
+                        (list (cg/c-ra-get 'u32 "v" 0) (cg/c-ra-get 'u32 "v" 1)
+                              (cg/c-ra-get 'u32 "v" 2) (cg/c-ra-get 'u32 "v" 3)))))))))
+
+  ;; Builds ep8t_copy_spans_bf16: 128-bit bidirectional span copy between recv and local buffers.
+  (def- k-ep8t-copy-spans-bf16 () -> cg/CabiKernel
+    (let ((sid (cg/c-var 'u32 "sid")) (spans (cg/c-var 'u64 "spans"))
+          (d (cg/c-var 'u32 "D")) (rp (cg/c-var 'u64 "rp")) (lp (cg/c-var 'u64 "lp"))
+          (i (cg/c-var 'u64 "i")) (s3 (cg/c-var 'u32 "s3")))
+      (cg/make-cabikernel
+        "ep8t_copy_spans_bf16"
+        (list (cg/cparam-ptr "recv_buf") (cg/cparam-ptr "local_buf") (cg/cparam-ptr "spans")
+              (cg/cparam-scalar "n_spans" 'u32) (cg/cparam-scalar "D" 'u32) (cg/cparam-scalar "reverse" 'u32))
+        256 nil nil
+        (list
+          (cg/c-reg-array "v" 'u32 4)
+          (cg/c-let "sid" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-if (cg/c-cmp 'ge 'u32 sid (cg/c-var 'u32 "n_spans")) (list (cg/c-return)) nil)
+          (cg/c-let "s3" 'u32 (cg/c-binop 'u32 'mul sid (cg/c-lit 'u32 3)))
+          (cg/c-let "r0" 'u32 (cg/c-ld 'u32 'global (ep-addr-u32 spans s3 2)))
+          (cg/c-let "l0" 'u32 (cg/c-ld 'u32 'global (ep-addr-u32 spans (cg/c-binop 'u32 'add s3 (cg/c-lit 'u32 1)) 2)))
+          (cg/c-let "nr" 'u32 (cg/c-ld 'u32 'global (ep-addr-u32 spans (cg/c-binop 'u32 'add s3 (cg/c-lit 'u32 2)) 2)))
+          (cg/c-let "vcols" 'u32 (cg/c-binop 'u32 'shr d (cg/c-lit 'u32 3)))
+          (cg/c-let "total_v" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "nr") (cg/c-var 'u32 "vcols")))
+          (cg/c-let "rp" 'u64 (ep-addr-u64 (cg/c-var 'u64 "recv_buf") (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "r0") d) 1))
+          (cg/c-let "lp" 'u64 (ep-addr-u64 (cg/c-var 'u64 "local_buf") (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "l0") d) 1))
+          (cg/c-let "src_p" 'u64 (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "reverse") (cg/c-lit 'u32 0)) rp lp))
+          (cg/c-let "dst_p" 'u64 (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "reverse") (cg/c-lit 'u32 0)) lp rp))
+          (cg/c-for "i" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x)) (cg/c-var 'u64 "total_v") (cg/c-lit 'u64 256)
+            (list
+              (cg/c-ldv 'global 'u32 4
+                        (list (cg/c-ra-slot "v" 0) (cg/c-ra-slot "v" 1)
+                              (cg/c-ra-slot "v" 2) (cg/c-ra-slot "v" 3))
+                        (ep-addr-u64 (cg/c-var 'u64 "src_p") i 4))
+              (cg/c-stv 'global 'u32 4 (ep-addr-u64 (cg/c-var 'u64 "dst_p") i 4)
+                        (list (cg/c-ra-get 'u32 "v" 0) (cg/c-ra-get 'u32 "v" 1)
+                              (cg/c-ra-get 'u32 "v" 2) (cg/c-ra-get 'u32 "v" 3)))))))))
+
+  ;; Builds ep8t_combine_fwd_bf16: weighted combine forward from returned expert rows to BF16 output.
+  (def- k-ep8t-combine-fwd-bf16 () -> cg/CabiKernel
+    (let ((t (cg/c-var 'u32 "t")) (d (cg/c-var 'u32 "D")) (k (cg/c-var 'u32 "K"))
+          (tot (cg/c-var 'u64 "total")) (di (cg/c-var 'u32 "d")) (ki (cg/c-var 'u32 "k"))
+          (acc (cg/c-var 'f32 "acc")) (tk (cg/c-var 'u64 "tk")) (td (cg/c-var 'u64 "td")))
+      (cg/make-cabikernel
+        "ep8t_combine_fwd_bf16"
+        (list (cg/cparam-ptr "ret_buf") (cg/cparam-ptr "perm_pos")
+              (cg/cparam-ptr "topk_wts") (cg/cparam-ptr "out_y")
+              (cg/cparam-scalar "T" 'u32) (cg/cparam-scalar "D" 'u32) (cg/cparam-scalar "K" 'u32))
+        256 nil nil
+        (list
+          (cg/c-let "t" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-if (cg/c-cmp 'ge 'u32 t (cg/c-var 'u32 "T")) (list (cg/c-return)) nil)
+          (cg/c-let "total" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "T") k))
+          (cg/c-let "tk" 'u64 (cg/c-mul-wide 'u64 'u32 t k))
+          (cg/c-let "td" 'u64 (cg/c-mul-wide 'u64 'u32 t d))
+          (cg/c-for "d" 'u32 (cg/c-coord 'tid-x) d (cg/c-lit 'u32 256)
+            (list
+              (cg/c-let "acc" 'f32 (cg/c-lit 'f32 0.0))
+              (cg/c-for "k" 'u32 (cg/c-lit 'u32 0) k (cg/c-lit 'u32 1)
+                (list
+                  (cg/c-let "p" 'u64 (cg/c-binop 'u64 'add tk (cg/c-cast 'u64 'u32 ki)))
+                  (cg/c-let "s" 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'global (ep-addr-u64 (cg/c-var 'u64 "perm_pos") (cg/c-var 'u64 "p") 2))))
+                  (cg/c-if (cg/c-cmp 'lt 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "s")) tot)
+                    (list
+                      (cg/c-let "w" 'f32 (cg/c-ld 'f32 'global (ep-addr-u64 (cg/c-var 'u64 "topk_wts") (cg/c-var 'u64 "p") 2)))
+                      (cg/c-let "ridx" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "s") d) (cg/c-cast 'u64 'u32 di)))
+                      (cg/c-set "acc" 'f32
+                                (cg/c-fma 'f32 (cg/c-var 'f32 "w")
+                                          (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u64 (cg/c-var 'u64 "ret_buf") (cg/c-var 'u64 "ridx") 1)))
+                                          acc)))
+                    nil)))
+              (cg/c-st 'global 'u16
+                       (ep-addr-u64 (cg/c-var 'u64 "out_y") (cg/c-binop 'u64 'add td (cg/c-cast 'u64 'u32 di)) 1)
+                       (cg/c-f32-to-bf16 acc))))))))
+
+  ;; Builds ep8t_combine_bwd_bf16: fused d_ret scaling and d_wts dot-product reduction.
+  (def- k-ep8t-combine-bwd-bf16 () -> cg/CabiKernel
+    (let ((t (cg/c-var 'u32 "t")) (k (cg/c-var 'u32 "k")) (d (cg/c-var 'u32 "D"))
+          (tid (cg/c-var 'u32 "tid")) (p (cg/c-var 'u64 "p")) (s (cg/c-var 'u32 "s"))
+          (sp (cg/c-var 'u32 "sp")) (di (cg/c-var 'u32 "d")) (acc (cg/c-var 'f32 "acc")))
+      (cg/make-cabikernel
+        "ep8t_combine_bwd_bf16"
+        (list (cg/cparam-ptr "d_out") (cg/cparam-ptr "ret_buf") (cg/cparam-ptr "perm_pos")
+              (cg/cparam-ptr "topk_wts") (cg/cparam-ptr "d_ret") (cg/cparam-ptr "d_wts")
+              (cg/cparam-scalar "T" 'u32) (cg/cparam-scalar "D" 'u32) (cg/cparam-scalar "K" 'u32))
+        256 nil
+        (list (cg/csmem-static "s_part" 4 32))
+        (list
+          (cg/c-let "t" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-let "k" 'u32 (cg/c-coord 'bid-y))
+          (cg/c-if (cg/c-binop 'bool 'bit-or
+                               (cg/c-cmp 'ge 'u32 t (cg/c-var 'u32 "T"))
+                               (cg/c-cmp 'ge 'u32 k (cg/c-var 'u32 "K")))
+            (list (cg/c-return)) nil)
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "sp" 'u32 (cg/c-smem-base "s_part"))
+          (cg/c-let "total" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "T") (cg/c-var 'u32 "K")))
+          (cg/c-let "p" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 t (cg/c-var 'u32 "K")) (cg/c-cast 'u64 'u32 k)))
+          (cg/c-let "s" 'u32 (cg/c-cast 'u32 'i32 (cg/c-ld 'i32 'global (ep-addr-u64 (cg/c-var 'u64 "perm_pos") p 2))))
+          (cg/c-if (cg/c-cmp 'ge 'u64 (cg/c-cast 'u64 'u32 s) (cg/c-var 'u64 "total"))
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+                (list (cg/c-st 'global 'f32 (ep-addr-u64 (cg/c-var 'u64 "d_wts") p 2) (cg/c-lit 'f32 0.0)))
+                nil)
+              (cg/c-return))
+            nil)
+          (cg/c-let "w" 'f32 (cg/c-ld 'f32 'global (ep-addr-u64 (cg/c-var 'u64 "topk_wts") p 2)))
+          (cg/c-let "dy_row" 'u64 (ep-addr-u64 (cg/c-var 'u64 "d_out") (cg/c-mul-wide 'u64 'u32 t d) 1))
+          (cg/c-let "ry_row" 'u64 (ep-addr-u64 (cg/c-var 'u64 "ret_buf") (cg/c-mul-wide 'u64 'u32 s d) 1))
+          (cg/c-let "dr_row" 'u64 (ep-addr-u64 (cg/c-var 'u64 "d_ret") (cg/c-mul-wide 'u64 'u32 s d) 1))
+          (cg/c-let "acc" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-for "d" 'u32 tid d (cg/c-lit 'u32 256)
+            (list
+              (cg/c-let "dy" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u32 (cg/c-var 'u64 "dy_row") di 1))))
+              (cg/c-let "ry" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u32 (cg/c-var 'u64 "ry_row") di 1))))
+              (cg/c-st 'global 'u16 (ep-addr-u32 (cg/c-var 'u64 "dr_row") di 1)
+                       (cg/c-f32-to-bf16 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "w") (cg/c-var 'f32 "dy"))))
+              (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "dy") (cg/c-var 'f32 "ry") acc))))
+          (cg/c-warp-sum-f32 "acc")
+          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0))
+            (list (cg/c-st 'shared 'f32 (ep-smem-off sp (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)) 2) acc))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+            (list (cg/c-st 'global 'f32 (ep-addr-u64 (cg/c-var 'u64 "d_wts") p 2) (ep-sum-s8-expr sp)))
+            nil)))))
+
+  ;; Builds ep8t_scatter_dx_bf16: unweighted scatter-add of expert input gradients to BF16 dx_out.
+  (def- k-ep8t-scatter-dx-bf16 () -> cg/CabiKernel
+    (let ((t (cg/c-var 'u32 "t")) (d (cg/c-var 'u32 "D")) (k (cg/c-var 'u32 "K"))
+          (tot (cg/c-var 'u64 "total")) (di (cg/c-var 'u32 "d")) (ki (cg/c-var 'u32 "k"))
+          (acc (cg/c-var 'f32 "acc")) (tk (cg/c-var 'u64 "tk")) (td (cg/c-var 'u64 "td")))
+      (cg/make-cabikernel
+        "ep8t_scatter_dx_bf16"
+        (list (cg/cparam-ptr "d_send") (cg/cparam-ptr "perm_pos") (cg/cparam-ptr "dx_out")
+              (cg/cparam-scalar "T" 'u32) (cg/cparam-scalar "D" 'u32) (cg/cparam-scalar "K" 'u32))
+        256 nil nil
+        (list
+          (cg/c-let "t" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-if (cg/c-cmp 'ge 'u32 t (cg/c-var 'u32 "T")) (list (cg/c-return)) nil)
+          (cg/c-let "total" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "T") k))
+          (cg/c-let "tk" 'u64 (cg/c-mul-wide 'u64 'u32 t k))
+          (cg/c-let "td" 'u64 (cg/c-mul-wide 'u64 'u32 t d))
+          (cg/c-for "d" 'u32 (cg/c-coord 'tid-x) d (cg/c-lit 'u32 256)
+            (list
+              (cg/c-let "acc" 'f32 (cg/c-lit 'f32 0.0))
+              (cg/c-for "k" 'u32 (cg/c-lit 'u32 0) k (cg/c-lit 'u32 1)
+                (list
+                  (cg/c-let "s" 'u32
+                            (cg/c-cast 'u32 'i32
+                                       (cg/c-ld 'i32 'global
+                                                (ep-addr-u64 (cg/c-var 'u64 "perm_pos")
+                                                                (cg/c-binop 'u64 'add tk (cg/c-cast 'u64 'u32 ki)) 2))))
+                  (cg/c-if (cg/c-cmp 'lt 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "s")) tot)
+                    (list
+                      (cg/c-let "ridx" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "s") d) (cg/c-cast 'u64 'u32 di)))
+                      (cg/c-set "acc" 'f32
+                                (cg/c-binop 'f32 'add acc
+                                            (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u64 (cg/c-var 'u64 "d_send") (cg/c-var 'u64 "ridx") 1))))))
+                    nil)))
+              (cg/c-st 'global 'u16
+                       (ep-addr-u64 (cg/c-var 'u64 "dx_out") (cg/c-binop 'u64 'add td (cg/c-cast 'u64 'u32 di)) 1)
+                       (cg/c-f32-to-bf16 acc))))))))
+
+  ;; Extracts one signed 4-bit symmetric nibble (code - 8) * sc from word at bit offset sh.
+  (def- w4-nibble-f32 ((word-e any) (sc-e any) (sh i64)) -> any
+    (let* ((raw (if (fx= sh 0) word-e (cg/c-binop 'u32 'shr word-e (cg/c-lit 'u32 sh))))
+           (nib (cg/c-cast 'i32 'u32 (cg/c-binop 'u32 'bit-and raw (cg/c-lit 'u32 15)))))
+      (cg/c-binop 'f32 'mul (cg/c-cast 'f32 'i32 (cg/c-binop 'i32 'sub nib (cg/c-lit 'i32 8))) sc-e)))
+
+  ;; Builds ep8t_w4_dequant_bf16: vectorized symmetric W4 (group=128, zero=8) -> BF16 dequant.
+  (def- k-ep8t-w4-dequant-bf16 () -> cg/CabiKernel
+    (let ((wpr (cg/c-var 'u32 "wpr")) (gpr (cg/c-var 'u32 "gpr"))
+          (wi (cg/c-var 'u64 "wi")) (word (cg/c-var 'u32 "word")) (sc (cg/c-var 'f32 "sc")))
+      (cg/make-cabikernel
+        "ep8t_w4_dequant_bf16"
+        (list (cg/cparam-ptr "codes") (cg/cparam-ptr "scales") (cg/cparam-ptr "out_bf16")
+              (cg/cparam-scalar "N" 'u32) (cg/cparam-scalar "K" 'u32))
+        256 nil nil
+        (list
+          (cg/c-let "wpr" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "K") (cg/c-lit 'u32 3)))
+          (cg/c-let "gpr" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "K") (cg/c-lit 'u32 7)))
+          (cg/c-let "total" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "N") wpr))
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bdim-x) (cg/c-coord 'gdim-x)))
+          (cg/c-let "wi0" 'u64 (cg/c-binop 'u64 'add
+                                           (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                           (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-for "wi" 'u64 (cg/c-var 'u64 "wi0") (cg/c-var 'u64 "total") (cg/c-var 'u64 "stride")
+            (list
+              (cg/c-let "wpr64" 'u64 (cg/c-cast 'u64 'u32 wpr))
+              (cg/c-let "row" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'div wi (cg/c-var 'u64 "wpr64"))))
+              (cg/c-let "wcol" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'sub wi (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "row") wpr))))
+              (cg/c-let "grp" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "wcol") (cg/c-lit 'u32 4)))
+              (cg/c-let "sidx" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "row") gpr) (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "grp"))))
+              (cg/c-let "sc" 'f32 (cg/c-ld 'f32 'global (ep-addr-u64 (cg/c-var 'u64 "scales") (cg/c-var 'u64 "sidx") 2)))
+              (cg/c-let "word" 'u32 (cg/c-ld 'u32 'global (ep-addr-u64 (cg/c-var 'u64 "codes") wi 2)))
+              (cg/c-stv 'global 'u32 4 (ep-addr-u64 (cg/c-var 'u64 "out_bf16") wi 4)
+                        (list (cg/c-pack-bf16x2 (w4-nibble-f32 word sc 0) (w4-nibble-f32 word sc 4))
+                              (cg/c-pack-bf16x2 (w4-nibble-f32 word sc 8) (w4-nibble-f32 word sc 12))
+                              (cg/c-pack-bf16x2 (w4-nibble-f32 word sc 16) (w4-nibble-f32 word sc 20))
+                              (cg/c-pack-bf16x2 (w4-nibble-f32 word sc 24) (w4-nibble-f32 word sc 28))))))))))
+
+  ;; Builds ep8t_w4_quant_g128: symmetric W4 quantizer (group=128, zero=8) from BF16 or F32.
+  (def- k-ep8t-w4-quant-g128 () -> cg/CabiKernel
+    (let ((lane (cg/c-var 'u32 "lane")) (gpr (cg/c-var 'u32 "gpr"))
+          (warp (cg/c-var 'u64 "warp")) (row (cg/c-var 'u32 "row")) (grp (cg/c-var 'u32 "grp"))
+          (base (cg/c-var 'u64 "base")) (src (cg/c-var 'u64 "src"))
+          (sc (cg/c-var 'f32 "sc")) (nibs (cg/c-var 'u32 "nibs")) (k (cg/c-var 'u32 "K")))
+      (cg/make-cabikernel
+        "ep8t_w4_quant_g128"
+        (list (cg/cparam-ptr "src") (cg/cparam-scalar "is_bf16" 'u32)
+              (cg/cparam-ptr "codes") (cg/cparam-ptr "scales")
+              (cg/cparam-scalar "N" 'u32) (cg/cparam-scalar "K" 'u32))
+        256 nil nil
+        (list
+          (cg/c-reg-array "vs" 'f32 4)
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 31)))
+          (cg/c-let "gpr" 'u32 (cg/c-binop 'u32 'shr k (cg/c-lit 'u32 7)))
+          (cg/c-let "warp" 'u64 (cg/c-binop 'u64 'shr
+                                            (cg/c-binop 'u64 'add
+                                                        (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-lit 'u32 256))
+                                                        (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "tid")))
+                                            (cg/c-lit 'u32 5)))
+          (cg/c-if (cg/c-cmp 'ge 'u64 warp (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "N") gpr)) (list (cg/c-return)) nil)
+          (cg/c-let "gpr64" 'u64 (cg/c-cast 'u64 'u32 gpr))
+          (cg/c-let "row" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'div warp (cg/c-var 'u64 "gpr64"))))
+          (cg/c-let "grp" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'sub warp (cg/c-mul-wide 'u64 'u32 row gpr))))
+          (cg/c-let "base" 'u64 (cg/c-binop 'u64 'add
+                                            (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 row k)
+                                                        (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 grp) (cg/c-lit 'u32 7)))
+                                            (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 lane) (cg/c-lit 'u32 2))))
+          (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "is_bf16") (cg/c-lit 'u32 0))
+            (list (ep-unroll-n 4
+                    (lambda (i)
+                      (cg/c-ra-set "vs" 'f32 i
+                                   (cg/c-bf16-to-f32
+                                     (cg/c-ld 'u16 'global
+                                              (ep-addr-u64 src (cg/c-binop 'u64 'add base (cg/c-lit 'u64 i)) 1)))))))
+            (list (ep-unroll-n 4
+                    (lambda (i)
+                      (cg/c-ra-set "vs" 'f32 i
+                                   (cg/c-ld 'f32 'global
+                                            (ep-addr-u64 src (cg/c-binop 'u64 'add base (cg/c-lit 'u64 i)) 2)))))))
+          (cg/c-let "amax" 'f32
+                    (cg/c-binop 'f32 'max
+                                (cg/c-binop 'f32 'max (cg/c-unop 'f32 'abs (cg/c-ra-get 'f32 "vs" 0))
+                                            (cg/c-unop 'f32 'abs (cg/c-ra-get 'f32 "vs" 1)))
+                                (cg/c-binop 'f32 'max (cg/c-unop 'f32 'abs (cg/c-ra-get 'f32 "vs" 2))
+                                            (cg/c-unop 'f32 'abs (cg/c-ra-get 'f32 "vs" 3)))))
+          (ep-warp-max-f32 "amax")
+          (cg/c-let "sc" 'f32 (cg/c-binop 'f32 'div (cg/c-var 'f32 "amax") (cg/c-lit 'f32 7.0)))
+          (cg/c-let "nibs" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-let "pos0" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and lane (cg/c-lit 'u32 1)) (cg/c-lit 'u32 2)))
+          (ep-unroll-n 4
+            (lambda (i)
+              (let* ((q0 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 sc (cg/c-lit 'f32 0.0))
+                                      (cg/c-cvt-round 'rni 'f32 'f32 (cg/c-binop 'f32 'div (cg/c-ra-get 'f32 "vs" i) sc))
+                                      (cg/c-lit 'f32 0.0)))
+                     (qc (cg/c-binop 'f32 'min (cg/c-binop 'f32 'max q0 (cg/c-lit 'f32 -8.0)) (cg/c-lit 'f32 7.0)))
+                     (code (cg/c-cast 'u32 'i32 (cg/c-binop 'i32 'add (cg/c-cast 'i32 'f32 qc) (cg/c-lit 'i32 8))))
+                     (sh (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'add (cg/c-var 'u32 "pos0") (cg/c-lit 'u32 i)) (cg/c-lit 'u32 2))))
+                (cg/c-set "nibs" 'u32 (cg/c-binop 'u32 'bit-or nibs (cg/c-binop 'u32 'shl code sh))))))
+          (cg/c-set "nibs" 'u32
+                    (cg/c-binop 'u32 'bit-or nibs
+                                (cg/c-shfl 'u32 'bfly nibs (cg/c-lit 'u32 1) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))
+          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and lane (cg/c-lit 'u32 1)) (cg/c-lit 'u32 0))
+            (list
+              (cg/c-let "widx" 'u64
+                        (cg/c-binop 'u64 'add
+                                    (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 row (cg/c-binop 'u32 'shr k (cg/c-lit 'u32 3)))
+                                                (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 grp) (cg/c-lit 'u32 4)))
+                                    (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'shr lane (cg/c-lit 'u32 1)))))
+              (cg/c-st 'global 'u32 (ep-addr-u64 (cg/c-var 'u64 "codes") (cg/c-var 'u64 "widx") 2) nibs))
+            nil)
+          (cg/c-if (cg/c-cmp 'eq 'u32 lane (cg/c-lit 'u32 0))
+            (list (cg/c-st 'global 'f32 (ep-addr-u64 (cg/c-var 'u64 "scales") warp 2) sc))
+            nil)))))
+
+  ;; Builds ep8t_swiglu_fwd_bf16: fused BF16 SwiGLU forward act = silu(gate) * up.
+  (def- k-ep8t-swiglu-fwd-bf16 () -> cg/CabiKernel
+    (let ((i (cg/c-var 'u64 "i")))
+      (cg/make-cabikernel
+        "ep8t_swiglu_fwd_bf16"
+        (list (cg/cparam-ptr "gate") (cg/cparam-ptr "up") (cg/cparam-ptr "act") (cg/cparam-scalar "n" 'u64))
+        256 nil nil
+        (list
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bdim-x) (cg/c-coord 'gdim-x)))
+          (cg/c-let "i0" 'u64 (cg/c-binop 'u64 'add
+                                          (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                          (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-for "i" 'u64 (cg/c-var 'u64 "i0") (cg/c-var 'u64 "n") (cg/c-var 'u64 "stride")
+            (list
+              (cg/c-let "g" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u64 (cg/c-var 'u64 "gate") i 1))))
+              (cg/c-let "u" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u64 (cg/c-var 'u64 "up") i 1))))
+              (cg/c-let "sig" 'f32
+                        (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0)
+                                    (cg/c-binop 'f32 'add (cg/c-lit 'f32 1.0)
+                                                (ep-expf (cg/c-unop 'f32 'neg (cg/c-var 'f32 "g"))))))
+              (cg/c-st 'global 'u16 (ep-addr-u64 (cg/c-var 'u64 "act") i 1)
+                       (cg/c-f32-to-bf16 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g") (cg/c-var 'f32 "sig"))
+                                                     (cg/c-var 'f32 "u"))))))))))
+
+  ;; Builds ep8t_swiglu_bwd_bf16: fused BF16 SwiGLU backward producing dgate and dup.
+  (def- k-ep8t-swiglu-bwd-bf16 () -> cg/CabiKernel
+    (let ((i (cg/c-var 'u64 "i")))
+      (cg/make-cabikernel
+        "ep8t_swiglu_bwd_bf16"
+        (list (cg/cparam-ptr "gate") (cg/cparam-ptr "up") (cg/cparam-ptr "dact")
+              (cg/cparam-ptr "dgate") (cg/cparam-ptr "dup") (cg/cparam-scalar "n" 'u64))
+        256 nil nil
+        (list
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bdim-x) (cg/c-coord 'gdim-x)))
+          (cg/c-let "i0" 'u64 (cg/c-binop 'u64 'add
+                                          (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                          (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-for "i" 'u64 (cg/c-var 'u64 "i0") (cg/c-var 'u64 "n") (cg/c-var 'u64 "stride")
+            (list
+              (cg/c-let "g" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u64 (cg/c-var 'u64 "gate") i 1))))
+              (cg/c-let "u" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u64 (cg/c-var 'u64 "up") i 1))))
+              (cg/c-let "da" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ep-addr-u64 (cg/c-var 'u64 "dact") i 1))))
+              (cg/c-let "sig" 'f32
+                        (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0)
+                                    (cg/c-binop 'f32 'add (cg/c-lit 'f32 1.0)
+                                                (ep-expf (cg/c-unop 'f32 'neg (cg/c-var 'f32 "g"))))))
+              (cg/c-let "silu" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g") (cg/c-var 'f32 "sig")))
+              (cg/c-let "dsilu" 'f32
+                        (cg/c-binop 'f32 'mul (cg/c-var 'f32 "sig")
+                                    (cg/c-binop 'f32 'add (cg/c-lit 'f32 1.0)
+                                                (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g")
+                                                            (cg/c-binop 'f32 'sub (cg/c-lit 'f32 1.0) (cg/c-var 'f32 "sig"))))))
+              (cg/c-st 'global 'u16 (ep-addr-u64 (cg/c-var 'u64 "dgate") i 1)
+                       (cg/c-f32-to-bf16 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul (cg/c-var 'f32 "da") (cg/c-var 'f32 "u"))
+                                                     (cg/c-var 'f32 "dsilu"))))
+              (cg/c-st 'global 'u16 (ep-addr-u64 (cg/c-var 'u64 "dup") i 1)
+                       (cg/c-f32-to-bf16 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "da") (cg/c-var 'f32 "silu"))))))))))
+
+  (export ep8-train-kernels emit-ep8-train-ptx-result emit-ep8-train-ptx emit-ep8-train-ptx-header)
+
+  ;; Returns the ordered list of all 14 EP8 training CabiKernel definitions.
+  (def ep8-train-kernels () -> (list any)
+    (list
+      (k-ep8t-route-fwd)
+      (k-ep8t-route-bwd)
+      (k-ep8t-aux-loss-calc)
+      (k-ep8t-auxfree-bias-upd)
+      (k-ep8t-build-perm)
+      (k-ep8t-gather-rows-bf16)
+      (k-ep8t-copy-spans-bf16)
+      (k-ep8t-combine-fwd-bf16)
+      (k-ep8t-combine-bwd-bf16)
+      (k-ep8t-scatter-dx-bf16)
+      (k-ep8t-w4-dequant-bf16)
+      (k-ep8t-w4-quant-g128)
+      (k-ep8t-swiglu-fwd-bf16)
+      (k-ep8t-swiglu-bwd-bf16)))
+
+  ;; Compiles all 14 EP8 training kernels into a verified (ok . ptx) or (err . msg) result.
+  (def emit-ep8-train-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module 'sm_80 (ep8-train-kernels))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond
+            ((eq (car vr) 'err) vr)
+            ((not (fx= (cdr vr) 14))
+             (cons 'err (cat "expected 14 ep8_train entries, got " (str (cdr vr)))))
+            (t r))))))
+
+  ;; Emits the complete PTX 7.0 sm_80 module string for all 14 RT_EP8T_PTX kernels.
+  (def emit-ep8-train-ptx () -> str
+    (let ((r (emit-ep8-train-ptx-result)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (cat "emit-ep8-train-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the complete C11 overlay header defining static const char RT_EP8T_PTX[].
+  (def emit-ep8-train-ptx-header () -> str
+    (let* ((ptx (emit-ep8-train-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 8192)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_ep8_train.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_EP8_TRAIN_PTX_H\n"
+                   "#define ALIEN_ML_RT_CUDA_EP8_TRAIN_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_EP8T_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_CUDA_EP8_TRAIN_PTX_H */\n")))
+      (strbuf-to-str sb3))))

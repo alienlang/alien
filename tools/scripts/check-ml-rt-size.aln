@@ -35,9 +35,9 @@
         (cons "rt_cuda_nvfp4.h" 131072)
         (cons "rt_cuda_serve_ext.h" 65536)
         (cons "rt_cuda_flash_fa4_sm100.h" 65536)
-        (cons "rt_cuda_flash_fa4_cg2_sm100.h" 524288)
-        (cons "rt_cuda_mxfp4.h" 1310720)
-        (cons "rt_cublaslt_fp4.h" 524288)
+        (cons "rt_cuda_flash_fa4_cg2_sm100.h" 16384)
+        (cons "rt_cuda_mxfp4.h" 65536)
+        (cons "rt_cublaslt_fp4.h" 65536)
         (cons "rt_cublaslt_fp8.h" 131072)
         (cons "rt_cuda_flash_det.h" 8192)))
 ;; Aggregate budget for flat ext/ml/*.h headers.
@@ -47,9 +47,9 @@
 ;; Tight ceiling on embedded PTX string-literal bytes in non-.aln, non-flat-.h files.
 (def- ptx-non-h-lit-budget () -> i64 131072)
 ;; Tight ceiling on total embedded PTX string-literal bytes across all non-.aln ext/ml/** files.
-(def- all-ptx-lit-budget () -> i64 13631488)
-;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (including GIR variable-name literals across 213 modules; raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap, strictly below the 1 MiB `.aln` AST parse ceiling).
-(def- aln-ptx-emitter-budget () -> i64 1048576)
+(def- all-ptx-lit-budget () -> i64 2097152)
+;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (including GIR variable-name literals across 241 modules; raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap).
+(def- aln-ptx-emitter-budget () -> i64 1245184)
 ;; Per-file PTX template ceiling for any single Pure-Alien .aln emitter (blocks smuggling giant raw PTX dumps).
 (def- max-aln-emitter-ptx-budget () -> i64 65536)
 ;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (measured 5,764,441 B).

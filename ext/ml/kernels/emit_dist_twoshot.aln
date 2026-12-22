@@ -1,0 +1,398 @@
+;;; ext/ml/kernels/emit_dist_twoshot.aln -- Pure-Alien GIR kernel emitter for
+;;; ext/ml/rt_dist_twoshot_ptx.h (RT_TS_PTX[], 2 PTX 7.0 sm_80 kernels:
+;;; alien_ts_f32, alien_ts_bf16; host-transport reduce-scatter + all-gather).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local).
+
+(module emit_dist_twoshot
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (export dist-twoshot-kernels emit-dist-twoshot-ptx-result
+          emit-dist-twoshot-ptx emit-dist-twoshot-ptx-header)
+
+  ;; Builds an unrolled list of statements by applying f to 0 .. n-1.
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (unroll-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; Unrolls statement generator f over i = start .. end-1 into a single c-seq node.
+  (def- unroll-range ((start i64) (end i64) (f any)) -> (list any)
+    (cg/c-seq (unroll-go start end f nil)))
+
+  ;; Returns list of reg-array slots ra[base .. base+n-1].
+  (def- ra-slots ((ra str) (base i64) (n i64)) -> (list any)
+    (unroll-go base (fx+ base n) (lambda ((i i64)) (cg/c-ra-slot ra i)) nil))
+
+  ;; Returns list of reg-array read expressions ra[base .. base+n-1].
+  (def- ra-gets ((ty sym) (ra str) (base i64) (n i64)) -> (list any)
+    (unroll-go base (fx+ base n) (lambda ((i i64)) (cg/c-ra-get ty ra i)) nil))
+
+  ;; Computes byte address of flag[par][who][blk] at base + foff + ((par*8 + who)*64 + blk)*8.
+  (def- ts-flag-addr ((base-e any) (foff-e any) (par-e any) (who-e any) (blk-e any)) -> any
+    (let* ((pw (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl par-e (cg/c-lit 'u32 3))
+                           (cg/c-cast 'u64 'u32 who-e)))
+           (pwb (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl pw (cg/c-lit 'u32 6))
+                            (cg/c-cast 'u64 'u32 blk-e)))
+           (boff (cg/c-binop 'u64 'shl pwb (cg/c-lit 'u32 3))))
+      (cg/c-ptr-add base-e (cg/c-binop 'u64 'add foff-e boff))))
+
+  ;; Emits bounded flag spin-wait storing error code (0=ok, 1=abort, 2=timeout, 3=poison) into s_bad.
+  (def- ts-spin-wait ((flag-e any)) -> (list any)
+    (let ((ep (cg/c-var 'u64 "ep"))
+          (hctl (cg/c-var 'u64 "hctl"))
+          (pw (cg/c-var 'u64 "poison_w"))
+          (tmo (cg/c-var 'u64 "tmo"))
+          (sm (cg/c-var 'u32 "sm"))
+          (t0 (cg/c-var 'u64 "__t0"))
+          (it (cg/c-var 'u32 "__it"))
+          (done (cg/c-var 'bool "__sdone"))
+          (ec (cg/c-var 'u32 "__serr")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__fa" 'u64 flag-e)
+          (cg/c-let "__t0" 'u64 (cg/c-globaltimer))
+          (cg/c-let "__it" 'u32 (cg/c-lit 'u32 1))
+          (cg/c-let "__sdone" 'bool (cg/c-lit 'bool nil))
+          (cg/c-let "__serr" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-while (cg/c-unop 'bool 'not done)
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'u64 (cg/c-ld 'u64 'global-acquire-sys (cg/c-var 'u64 "__fa")) ep)
+                (list (cg/c-set "__sdone" 'bool (cg/c-lit 'bool t)))
+                (list
+                  (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and it (cg/c-lit 'u32 15)) (cg/c-lit 'u32 0))
+                    (list
+                      (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-sys hctl) (cg/c-lit 'u32 0))
+                        (list (cg/c-set "__serr" 'u32 (cg/c-lit 'u32 1))
+                              (cg/c-set "__sdone" 'bool (cg/c-lit 'bool t)))
+                        (list
+                          (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-gpu pw) (cg/c-lit 'u32 0))
+                            (list (cg/c-set "__serr" 'u32 (cg/c-lit 'u32 3))
+                                  (cg/c-set "__sdone" 'bool (cg/c-lit 'bool t)))
+                            (list
+                              (cg/c-if (cg/c-cmp 'gt 'u64 (cg/c-binop 'u64 'sub (cg/c-globaltimer) t0) tmo)
+                                (list (cg/c-set "__serr" 'u32 (cg/c-lit 'u32 2))
+                                      (cg/c-set "__sdone" 'bool (cg/c-lit 'bool t)))
+                                nil))))))
+                    nil)
+                  (cg/c-set "__it" 'u32 (cg/c-binop 'u32 'add it (cg/c-lit 'u32 1)))))))
+          (cg/c-if (cg/c-cmp 'ne 'u32 ec (cg/c-lit 'u32 0))
+            (list (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 8)) ec))
+            nil)))))
+
+  ;; Emits step 1 (publish piece b of every chunk q != rank + flag1 post and peer spin-wait).
+  (def- ts-step1-publish () -> (list any)
+    (let ((in-p (cg/c-var 'u64 "in")) (base (cg/c-var 'u64 "base"))
+          (hctl (cg/c-var 'u64 "hctl")) (foff (cg/c-var 'u64 "foff"))
+          (slot (cg/c-var 'u64 "slot")) (data (cg/c-var 'u64 "data"))
+          (ep (cg/c-var 'u64 "ep")) (par (cg/c-var 'u64 "par"))
+          (u-n (cg/c-var 'u32 "U")) (rank (cg/c-var 'u32 "rank"))
+          (w-v (cg/c-var 'u32 "W")) (tid (cg/c-var 'u32 "tid"))
+          (blk (cg/c-var 'u32 "b")) (cu (cg/c-var 'u32 "cu"))
+          (pu (cg/c-var 'u32 "pu")) (poff (cg/c-var 'u32 "poff"))
+          (sm (cg/c-var 'u32 "sm")) (k (cg/c-var 'u32 "k1")))
+      (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "bad") (cg/c-lit 'u32 0))
+        (list
+          (cg/c-let "dst1" 'u64 (cg/c-ptr-add data (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'u32 rank) slot)))
+          (cg/c-let "k1" 'u32 tid)
+          (cg/c-while (cg/c-binop 'bool 'bit-and
+                                  (cg/c-cmp 'lt 'u32 k pu)
+                                  (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add poff k) cu))
+            (list
+              (cg/c-let "pk1" 'u32 (cg/c-binop 'u32 'add poff k))
+              (unroll-range 0 8
+                (lambda ((q i64))
+                  (let* ((u-e (cg/c-binop 'u32 'add (cg/c-binop 'u32 'mul (cg/c-lit 'u32 q) cu) (cg/c-var 'u32 "pk1")))
+                         (cond-q (cg/c-binop 'bool 'bit-and
+                                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 (cg/c-lit 'u32 q) w-v)
+                                                         (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 q) rank))
+                                             (cg/c-cmp 'lt 'u32 u-e u-n))))
+                    (cg/c-if cond-q
+                      (list (cg/c-ldv 'global 'u32 4 (ra-slots "v" (fx* q 4) 4)
+                                      (cg/c-ptr-add in-p (cg/c-idx-u64 u-e 16))))
+                      nil))))
+              (unroll-range 0 8
+                (lambda ((q i64))
+                  (let* ((u-e (cg/c-binop 'u32 'add (cg/c-binop 'u32 'mul (cg/c-lit 'u32 q) cu) (cg/c-var 'u32 "pk1")))
+                         (cond-q (cg/c-binop 'bool 'bit-and
+                                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 (cg/c-lit 'u32 q) w-v)
+                                                         (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 q) rank))
+                                             (cg/c-cmp 'lt 'u32 u-e u-n))))
+                    (cg/c-if cond-q
+                      (list (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (cg/c-var 'u64 "dst1") (cg/c-idx-u64 u-e 16))
+                                      (ra-gets 'u32 "v" (fx* q 4) 4)))
+                      nil))))
+              (cg/c-set "k1" 'u32 (cg/c-binop 'u32 'add k (cg/c-lit 'u32 256)))))
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+            (list
+              (cg/c-if (cg/c-binop 'bool 'bit-and
+                                   (cg/c-cmp 'eq 'u32 blk (cg/c-lit 'u32 0))
+                                   (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-sys hctl) (cg/c-lit 'u32 0)))
+                (list (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 8)) (cg/c-lit 'u32 1)))
+                (list (cg/c-fence 'sc 'sys)
+                      (cg/c-st 'global-relaxed-sys 'u64 (ts-flag-addr base foff par rank blk) ep))))
+            nil)
+          (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 tid w-v) (cg/c-cmp 'ne 'u32 tid rank))
+            (list (ts-spin-wait (ts-flag-addr base foff par tid blk)))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-set "bad" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 8)))))
+        nil)))
+
+  ;; Emits rank-order accumulation of v[q*4..q*4+3] into f32 reg-array acc for sum or max.
+  (def- ts-reduce-acc ((bf16p bool) (red-op sym)) -> (list any)
+    (let ((w-v (cg/c-var 'u32 "W")))
+      (unroll-range 1 8
+        (lambda ((q i64))
+          (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-lit 'u32 q) w-v)
+            (list
+              (unroll-range 0 4
+                (lambda ((i i64))
+                  (let ((w-e (cg/c-ra-get 'u32 "v" (fx+ (fx* q 4) i))))
+                    (if bf16p
+                      (cg/c-seq
+                        (list
+                          (cg/c-ra-set "acc" 'f32 (fx* 2 i)
+                                       (cg/c-binop 'f32 red-op (cg/c-ra-get 'f32 "acc" (fx* 2 i))
+                                                   (cg/c-bf16x2-lo-f32 w-e)))
+                          (cg/c-ra-set "acc" 'f32 (fx+ (fx* 2 i) 1)
+                                       (cg/c-binop 'f32 red-op (cg/c-ra-get 'f32 "acc" (fx+ (fx* 2 i) 1))
+                                                   (cg/c-bf16x2-hi-f32 w-e)))))
+                      (cg/c-ra-set "acc" 'f32 i
+                                   (cg/c-binop 'f32 red-op (cg/c-ra-get 'f32 "acc" i)
+                                               (cg/c-bitcast 'f32 'u32 w-e))))))))
+            nil)))))
+
+  ;; Emits step 2 (reduce piece b of chunk rank in rank order 0..W-1 + flag2 post and spin-wait).
+  (def- ts-step2-reduce ((bf16p bool)) -> (list any)
+    (let ((in-p (cg/c-var 'u64 "in")) (out-p (cg/c-var 'u64 "out"))
+          (base (cg/c-var 'u64 "base")) (f2off (cg/c-var 'u64 "f2off"))
+          (slot (cg/c-var 'u64 "slot")) (cslot (cg/c-var 'u64 "cslot"))
+          (data (cg/c-var 'u64 "data")) (red (cg/c-var 'u64 "red"))
+          (ep (cg/c-var 'u64 "ep")) (par (cg/c-var 'u64 "par"))
+          (u-n (cg/c-var 'u32 "U")) (rank (cg/c-var 'u32 "rank"))
+          (w-v (cg/c-var 'u32 "W")) (tid (cg/c-var 'u32 "tid"))
+          (blk (cg/c-var 'u32 "b")) (cu (cg/c-var 'u32 "cu"))
+          (pu (cg/c-var 'u32 "pu")) (poff (cg/c-var 'u32 "poff"))
+          (sm (cg/c-var 'u32 "sm")) (mx (cg/c-var 'bool "mx"))
+          (u (cg/c-var 'u32 "u2")))
+      (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "bad") (cg/c-lit 'u32 0))
+        (list
+          (cg/c-let "rcu" 'u32 (cg/c-binop 'u32 'mul rank cu))
+          (cg/c-let "lo2" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "rcu") poff))
+          (cg/c-let "hi0" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "rcu")
+                                           (cg/c-binop 'u32 'mul (cg/c-binop 'u32 'add blk (cg/c-lit 'u32 1)) pu)))
+          (cg/c-let "ce2" 'u32 (cg/c-binop 'u32 'mul (cg/c-binop 'u32 'add rank (cg/c-lit 'u32 1)) cu))
+          (cg/c-let "hi2" 'u32 (cg/c-binop 'u32 'min (cg/c-binop 'u32 'min (cg/c-var 'u32 "hi0") (cg/c-var 'u32 "ce2")) u-n))
+          (cg/c-let "rdst" 'u64 (cg/c-ptr-add red (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'u32 rank) cslot)))
+          (cg/c-let "u2" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "lo2") tid))
+          (cg/c-while (cg/c-cmp 'lt 'u32 u (cg/c-var 'u32 "hi2"))
+            (list
+              (cg/c-let "uoff" 'u64 (cg/c-idx-u64 u 16))
+              (cg/c-let "inu" 'u64 (cg/c-ptr-add in-p (cg/c-var 'u64 "uoff")))
+              (unroll-range 0 8
+                (lambda ((q i64))
+                  (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-lit 'u32 q) w-v)
+                    (list
+                      (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-lit 'u32 q) rank)
+                        (list (cg/c-ldv 'global 'u32 4 (ra-slots "v" (fx* q 4) 4) (cg/c-var 'u64 "inu")))
+                        (list (cg/c-ldv 'global-volatile 'u32 4 (ra-slots "v" (fx* q 4) 4)
+                                        (cg/c-ptr-add (cg/c-ptr-add data (cg/c-binop 'u64 'mul (cg/c-lit 'u64 q) slot))
+                                                      (cg/c-var 'u64 "uoff"))))))
+                    nil)))
+              (unroll-range 0 4
+                (lambda ((i i64))
+                  (let ((w0 (cg/c-ra-get 'u32 "v" i)))
+                    (if bf16p
+                      (cg/c-seq
+                        (list (cg/c-ra-set "acc" 'f32 (fx* 2 i) (cg/c-bf16x2-lo-f32 w0))
+                              (cg/c-ra-set "acc" 'f32 (fx+ (fx* 2 i) 1) (cg/c-bf16x2-hi-f32 w0))))
+                      (cg/c-ra-set "acc" 'f32 i (cg/c-bitcast 'f32 'u32 w0))))))
+              (cg/c-if mx (list (ts-reduce-acc bf16p 'max)) (list (ts-reduce-acc bf16p 'add)))
+              (unroll-range 0 4
+                (lambda ((i i64))
+                  (cg/c-ra-set "res" 'u32 i
+                               (if bf16p
+                                 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "acc" (fx* 2 i))
+                                                   (cg/c-ra-get 'f32 "acc" (fx+ (fx* 2 i) 1)))
+                                 (cg/c-bitcast 'u32 'f32 (cg/c-ra-get 'f32 "acc" i))))))
+              (cg/c-stv 'global 'u32 4 (cg/c-ptr-add out-p (cg/c-var 'u64 "uoff")) (ra-gets 'u32 "res" 0 4))
+              (cg/c-stv 'global 'u32 4
+                        (cg/c-ptr-add (cg/c-var 'u64 "rdst")
+                                      (cg/c-idx-u64 (cg/c-binop 'u32 'sub u (cg/c-var 'u32 "rcu")) 16))
+                        (ra-gets 'u32 "res" 0 4))
+              (cg/c-set "u2" 'u32 (cg/c-binop 'u32 'add u (cg/c-lit 'u32 256)))))
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+            (list (cg/c-fence 'sc 'sys)
+                  (cg/c-st 'global-relaxed-sys 'u64 (ts-flag-addr base f2off par rank blk) ep))
+            nil)
+          (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 tid w-v) (cg/c-cmp 'ne 'u32 tid rank))
+            (list (ts-spin-wait (ts-flag-addr base f2off par tid blk)))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-set "bad" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 8)))))
+        nil)))
+
+  ;; Emits step 3 (gather peer reduced chunks into out, advance epoch on last block, or record error).
+  (def- ts-step3-gather () -> (list any)
+    (let ((out-p (cg/c-var 'u64 "out")) (ctl (cg/c-var 'u64 "ctl"))
+          (hctl (cg/c-var 'u64 "hctl")) (cslot (cg/c-var 'u64 "cslot"))
+          (red (cg/c-var 'u64 "red")) (ep (cg/c-var 'u64 "ep"))
+          (pw (cg/c-var 'u64 "poison_w")) (u-n (cg/c-var 'u32 "U"))
+          (rank (cg/c-var 'u32 "rank")) (w-v (cg/c-var 'u32 "W"))
+          (tid (cg/c-var 'u32 "tid")) (nb (cg/c-var 'u32 "nb"))
+          (cu (cg/c-var 'u32 "cu")) (pu (cg/c-var 'u32 "pu"))
+          (poff (cg/c-var 'u32 "poff")) (bad (cg/c-var 'u32 "bad"))
+          (k (cg/c-var 'u32 "k3")))
+      (cg/c-if (cg/c-cmp 'eq 'u32 bad (cg/c-lit 'u32 0))
+        (list
+          (cg/c-let "k3" 'u32 tid)
+          (cg/c-while (cg/c-binop 'bool 'bit-and
+                                  (cg/c-cmp 'lt 'u32 k pu)
+                                  (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add poff k) cu))
+            (list
+              (cg/c-let "pk3" 'u32 (cg/c-binop 'u32 'add poff k))
+              (cg/c-let "pkoff" 'u64 (cg/c-idx-u64 (cg/c-var 'u32 "pk3") 16))
+              (unroll-range 0 8
+                (lambda ((q i64))
+                  (let* ((u-e (cg/c-binop 'u32 'add (cg/c-binop 'u32 'mul (cg/c-lit 'u32 q) cu) (cg/c-var 'u32 "pk3")))
+                         (cond-q (cg/c-binop 'bool 'bit-and
+                                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 (cg/c-lit 'u32 q) w-v)
+                                                         (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 q) rank))
+                                             (cg/c-cmp 'lt 'u32 u-e u-n))))
+                    (cg/c-if cond-q
+                      (list (cg/c-ldv 'global-volatile 'u32 4 (ra-slots "v" (fx* q 4) 4)
+                                      (cg/c-ptr-add (cg/c-ptr-add red (cg/c-binop 'u64 'mul (cg/c-lit 'u64 q) cslot))
+                                                    (cg/c-var 'u64 "pkoff"))))
+                      nil))))
+              (unroll-range 0 8
+                (lambda ((q i64))
+                  (let* ((u-e (cg/c-binop 'u32 'add (cg/c-binop 'u32 'mul (cg/c-lit 'u32 q) cu) (cg/c-var 'u32 "pk3")))
+                         (cond-q (cg/c-binop 'bool 'bit-and
+                                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 (cg/c-lit 'u32 q) w-v)
+                                                         (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 q) rank))
+                                             (cg/c-cmp 'lt 'u32 u-e u-n))))
+                    (cg/c-if cond-q
+                      (list (cg/c-stv 'global 'u32 4 (cg/c-ptr-add out-p (cg/c-idx-u64 u-e 16))
+                                      (ra-gets 'u32 "v" (fx* q 4) 4)))
+                      nil))))
+              (cg/c-set "k3" 'u32 (cg/c-binop 'u32 'add k (cg/c-lit 'u32 256)))))
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+            (list
+              (cg/c-let "prev" 'u32 (cg/c-lit 'u32 0))
+              (cg/c-atom "prev" 'relaxed-gpu-global 'add 'u32
+                         (cg/c-ptr-add ctl (cg/c-lit 'u64 8)) (cg/c-lit 'u32 1))
+              (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "prev") (cg/c-lit 'u32 1)) nb)
+                (list
+                  (cg/c-st 'global-relaxed-gpu 'u32 (cg/c-ptr-add ctl (cg/c-lit 'u64 8)) (cg/c-lit 'u32 0))
+                  (cg/c-st 'global-relaxed-gpu 'u64 ctl (cg/c-binop 'u64 'add ep (cg/c-lit 'u64 1)))
+                  (cg/c-st 'global-relaxed-sys 'u64 (cg/c-ptr-add hctl (cg/c-lit 'u64 72)) ep))
+                nil))
+            nil))
+        (list
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+            (list
+              (cg/c-if (cg/c-cmp 'ne 'u32 bad (cg/c-lit 'u32 3))
+                (list (cg/c-st 'global-relaxed-sys 'u32 (cg/c-ptr-add hctl (cg/c-lit 'u64 4)) bad))
+                nil)
+              (cg/c-st 'global-relaxed-gpu 'u32 pw (cg/c-lit 'u32 1)))
+            nil)))))
+
+  ;; Builds either alien_ts_f32 (bf16p=nil) or alien_ts_bf16 (bf16p=t).
+  (def- k-dist-twoshot ((bf16p bool)) -> cg/CabiKernel
+    (let ((base (cg/c-var 'u64 "base")) (ctl (cg/c-var 'u64 "ctl"))
+          (hctl (cg/c-var 'u64 "hctl")) (slot (cg/c-var 'u64 "slot"))
+          (cslot (cg/c-var 'u64 "cslot")) (roff (cg/c-var 'u64 "roff"))
+          (u-n (cg/c-var 'u32 "U")) (w-v (cg/c-var 'u32 "W"))
+          (op (cg/c-var 'u32 "op")) (tid (cg/c-var 'u32 "tid"))
+          (blk (cg/c-var 'u32 "b")) (nb (cg/c-var 'u32 "nb"))
+          (sm (cg/c-var 'u32 "sm")))
+      (cg/with-minnctapersm
+        (cg/make-cabikernel
+          (if bf16p "alien_ts_bf16" "alien_ts_f32")
+          (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-ptr "base")
+                (cg/cparam-ptr "ctl") (cg/cparam-ptr "hctl") (cg/cparam-scalar "U" 'u32)
+                (cg/cparam-scalar "slot" 'u64) (cg/cparam-scalar "cslot" 'u64)
+                (cg/cparam-scalar "foff" 'u64) (cg/cparam-scalar "roff" 'u64)
+                (cg/cparam-scalar "f2off" 'u64) (cg/cparam-scalar "tmo" 'u64)
+                (cg/cparam-scalar "rank" 'u32) (cg/cparam-scalar "W" 'u32)
+                (cg/cparam-scalar "op" 'u32))
+          '(256 1 1) nil
+          (list (cg/csmem-static "s_ctl" 8 16))
+          (list
+            (cg/c-reg-array "v" 'u32 32)
+            (cg/c-reg-array "acc" 'f32 (if bf16p 8 4))
+            (cg/c-reg-array "res" 'u32 4)
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "b" 'u32 (cg/c-coord 'bid-x))
+            (cg/c-let "nb" 'u32 (cg/c-coord 'gdim-x))
+            (cg/c-let "mx" 'bool (cg/c-cmp 'eq 'u32 op (cg/c-lit 'u32 2)))
+            (cg/c-let "poison_w" 'u64 (cg/c-ptr-add ctl (cg/c-lit 'u64 12)))
+            (cg/c-let "sm" 'u32 (cg/c-smem-base "s_ctl"))
+            (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+              (list
+                (cg/c-let "po0" 'u32 (cg/c-ld 'u32 'global-relaxed-gpu (cg/c-var 'u64 "poison_w")))
+                (cg/c-let "ep0" 'u64 (cg/c-ld 'u64 'global-relaxed-gpu ctl))
+                (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 8))
+                         (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "po0") (cg/c-lit 'u32 0))
+                                      (cg/c-lit 'u32 3) (cg/c-lit 'u32 0)))
+                (cg/c-st 'shared 'u64 sm (cg/c-var 'u64 "ep0")))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "ep" 'u64 (cg/c-ld 'u64 'shared sm))
+            (cg/c-let "bad" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 8))))
+            (cg/c-if (cg/c-binop 'bool 'bit-and
+                                 (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "bad") (cg/c-lit 'u32 0))
+                                 (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+                                             (cg/c-cmp 'eq 'u32 blk (cg/c-lit 'u32 0))))
+              (list (cg/c-st 'global-relaxed-sys 'u64 (cg/c-ptr-add hctl (cg/c-lit 'u64 64)) (cg/c-var 'u64 "ep")))
+              nil)
+            (cg/c-let "par" 'u64 (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "ep") (cg/c-lit 'u64 1)))
+            (cg/c-let "cu" 'u32 (cg/c-binop 'u32 'div (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'add u-n w-v) (cg/c-lit 'u32 1)) w-v))
+            (cg/c-let "pu" 'u32 (cg/c-binop 'u32 'div (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'add (cg/c-var 'u32 "cu") nb) (cg/c-lit 'u32 1)) nb))
+            (cg/c-let "parw" 'u64 (cg/c-binop 'u64 'mul (cg/c-var 'u64 "par") (cg/c-cast 'u64 'u32 w-v)))
+            (cg/c-let "data" 'u64 (cg/c-ptr-add base (cg/c-binop 'u64 'mul (cg/c-var 'u64 "parw") slot)))
+            (cg/c-let "red" 'u64 (cg/c-ptr-add (cg/c-ptr-add base roff)
+                                               (cg/c-binop 'u64 'mul (cg/c-var 'u64 "parw") cslot)))
+            (cg/c-let "poff" 'u32 (cg/c-binop 'u32 'mul blk (cg/c-var 'u32 "pu")))
+            (ts-step1-publish)
+            (ts-step2-reduce bf16p)
+            (ts-step3-gather)))
+        1)))
+
+  ;; Returns the ordered list of both two-shot all-reduce CabiKernel definitions.
+  (def dist-twoshot-kernels () -> (list any)
+    (list (k-dist-twoshot nil) (k-dist-twoshot t)))
+
+  ;; Compiles both two-shot all-reduce kernels into a verified (ok . ptx) or (err . msg) result.
+  (def emit-dist-twoshot-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module-ver 'sm_80 "7.0" (dist-twoshot-kernels))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond
+            ((eq (car vr) 'err) vr)
+            ((not (fx= (cdr vr) 2))
+             (cons 'err (cat "expected 2 dist_twoshot entries, got " (str (cdr vr)))))
+            (t r))))))
+
+  ;; Emits the complete PTX 7.0 sm_80 module string for RT_TS_PTX.
+  (def emit-dist-twoshot-ptx () -> str
+    (let ((r (emit-dist-twoshot-ptx-result)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (cat "emit-dist-twoshot-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the complete C11 overlay header defining static const char RT_TS_PTX[].
+  (def emit-dist-twoshot-ptx-header () -> str
+    (let* ((ptx (emit-dist-twoshot-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 2048)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_dist_twoshot.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_DIST_TWOSHOT_GEN_PTX_H\n"
+                   "#define ALIEN_ML_RT_DIST_TWOSHOT_GEN_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_TS_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_DIST_TWOSHOT_GEN_PTX_H */\n")))
+      (strbuf-to-str sb3))))
