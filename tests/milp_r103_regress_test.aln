@@ -6,7 +6,7 @@
 (import milp_lp :as mlp)
 (import milp_eq_cert :as eqc)
 (import combopt_limits :as cl)
-(import stats_num :as n)
+(import stats.num :as n)
 
 ;; Keeps fixture construction separate from solver failures under test.
 (def- (require-ok a) ((v (r/Result a str))) -> a

@@ -3,7 +3,7 @@
 (import ot_sinkhorn :as s)
 (import ot :as w)
 (import ml.math_pure :as math)
-(import stats_num :as num)
+(import stats.num :as num)
 (import result :as r)
 
 ;; The off-diagonal coupling is uniquely optimal even when every cost is below an absolute pivot threshold.

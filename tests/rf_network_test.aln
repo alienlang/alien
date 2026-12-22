@@ -1,6 +1,6 @@
 ;;; Numerical oracles for network conversion, matching, microwave synthesis and isotropic arrays.
 (import result :as r)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.math_pure :as math)
 (import rf_network :as n)
 (import rf_tline :as l)

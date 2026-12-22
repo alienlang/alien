@@ -1,7 +1,7 @@
 ;;; Regression oracles for scale-free t-SNE perplexity calibration near the subnormal range.
 (import result :as r)
-(import manifold_mds :as m)
-(import manifold_tsne :as tne)
+(import stats.manifold_mds :as m)
+(import stats.manifold_tsne :as tne)
 
 ;; An integer configuration whose rows have a single nearest neighbor or exact ties, so perplexities 5 and 6.9 are
 ;; feasible; integer coordinates keep every scaled square an exact multiple of 2^-1074.

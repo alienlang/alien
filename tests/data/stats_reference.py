@@ -145,11 +145,11 @@ else:
             for j, ref in enumerate(want[1:]):
                 checks.append(("coefficient", f"(f64-vec-ref (s/linearmodel-coefficients {expr}) {j})", ref, 1e-10))
 
-print('''(import result :as res)
-(import stats :as s)
-(import stats_num :as n)
-(def (unwrap a) ((x (res/Result a str))) -> a
-  (match x ((res/Ok v) v) ((res/Err e) (error e))))
+print('''(import result :as r)
+(import stats.core :as s)
+(import stats.num :as n)
+(def (unwrap a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
 (def- check ((label str) (x f64) (want f64) (tol f64) (worst f64)) -> f64
   (let ((delta (n/abs (f64- x want))))
     (if (or (f64< delta tol) (f64= delta tol)) (n/max-f worst delta)

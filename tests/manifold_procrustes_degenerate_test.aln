@@ -1,7 +1,7 @@
 ;;; Regression oracles for degenerate Procrustes inputs: identical rows must be rejected for every sample count.
 (import result :as r)
-(import manifold_mds :as m)
-(import stats_num :as num)
+(import stats.manifold_mds :as m)
+(import stats.num :as num)
 
 ;; Repeats one two-dimensional row n times in packed row-major order.
 (def- repeat-row ((x f64) (y f64) (n i64) (acc (list f64))) -> (list f64)

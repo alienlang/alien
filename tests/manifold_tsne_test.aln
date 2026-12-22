@@ -1,11 +1,11 @@
 ;;; Independent geometric, spectral and probabilistic manifold oracles.
 (import result :as r)
-(import manifold_mds :as m)
-(import manifold_spectral :as sp)
-(import manifold_tsne :as tne)
-(import stats_num :as num)
+(import stats.manifold_mds :as m)
+(import stats.manifold_spectral :as sp)
+(import stats.manifold_tsne :as tne)
+(import stats.num :as num)
 (import ml.math_pure :as math)
-(import trees_kmeans :as km)
+(import stats.trees_kmeans :as km)
 (import crypto :as crypto)
 
 ;; Reports unexpected library errors as process failures, not success markers.

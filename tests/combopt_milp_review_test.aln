@@ -2,7 +2,7 @@
 (import combopt_limits :as lim)
 (import milp :as m)
 (import milp_exact :as ex)
-(import stats_num :as n)
+(import stats.num :as n)
 
 ;; Asserts the returned status and objective without suppressing runtime errors.
 (def- optimum? ((r m/MilpResult) (expected f64) (tol f64)) -> bool

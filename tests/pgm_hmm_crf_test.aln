@@ -1,11 +1,11 @@
 ;;; Independent exhaustive path and factor-assignment oracles for exact graphical inference.
 (import result :as r)
-(import pgm_limits :as l)
-(import pgm_hmm :as h)
-(import pgm_crf :as c)
-(import pgm_factor :as f)
-(import pgm_gaussian :as g)
-(import prob_limits :as p)
+(import stats.pgm_limits :as l)
+(import stats.pgm_hmm :as h)
+(import stats.pgm_crf :as c)
+(import stats.pgm_factor :as f)
+(import stats.pgm_gaussian :as g)
+(import stats.prob_limits :as p)
 (import ml.math_pure :as m)
 (import crypto :as hash)
 

@@ -1,7 +1,7 @@
 ;;; Dense two-phase simplex over one flat affine tableau with zero per-pivot allocations and SLP row elimination.
 (module optim_lp
   (import result :as res)
-  (import stats_num :as n)
+  (import stats.num :as n)
   (export LPSolution lpsolution-x lpsolution-value lp-simplex)
 
   ;; Stores a primal solution and its maximized linear objective.

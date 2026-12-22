@@ -1,7 +1,7 @@
 ;;; Independent numerical oracles and deterministic binary64 transcript for the three opt-in epi modules.
 (import result :as r)
 (import ml.math_pure :as m)
-(import stats_dist :as d)
+(import stats.dist :as d)
 (import ode_core :as oc)
 (import series.epi_comp :as c)
 (import series.epi_pop :as p)

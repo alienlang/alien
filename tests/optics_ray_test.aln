@@ -4,7 +4,7 @@
 (import optics_gauss :as g)
 (import optics_zernike :as z)
 (import sharm_basis :as b)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.math_pure :as math)
 
 ;; Keeps a failed result from substituting a default in a numerical oracle.

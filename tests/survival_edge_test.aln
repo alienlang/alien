@@ -1,10 +1,10 @@
 ;;; Deterministic survival rejection trials and regressions for boundary and forged values.
 (import result :as r)
-(import survival_core :as c)
-(import survival_km :as km)
-(import survival_cox :as cx)
-(import survival_aft :as a)
-(import stats_num :as n)
+(import stats.survival_core :as c)
+(import stats.survival_km :as km)
+(import stats.survival_cox :as cx)
+(import stats.survival_aft :as a)
+(import stats.num :as n)
 
 ;; Makes the exact fixnum/native i64/BigInt boundary independently visible to the checks.
 (def- wide ((k i64)) -> int
@@ -13,8 +13,8 @@
 
 ;; Checks all user-controllable integer fields and dimensions, including parsed raw records.
 (def- wide-rejects ((v int) (ts f64-vec) (e i64-vec) (x f64-vec) (l c/SurvivalLimits)) -> bool
-  (let* ((str-lim (cat "#(__struct_survival_core/survivallimits " (str v) " 80)"))
-         (str-iter (cat "#(__struct_survival_core/survivallimits 128 " (str v) ")"))
+  (let* ((str-lim (cat "#(__struct_stats.survival_core/survivallimits " (str v) " 80)"))
+         (str-iter (cat "#(__struct_stats.survival_core/survivallimits 128 " (str v) ")"))
          (f1 (car (parse-lisp str-lim))) (f2 (car (parse-lisp str-iter))))
     (and (r/err-p (c/surv-limits v 80)) (r/err-p (c/surv-limits 128 v))
          (r/err-p (km/surv-kaplan-meier ts e 0.95 f1)) (r/err-p (km/surv-nelson-aalen ts e f2))
@@ -28,12 +28,12 @@
 
 ;; Exercises raw same-tag shape attacks as well as wrong tag and malformed field types.
 (def- forged ((ts f64-vec) (e i64-vec) (x f64-vec) (l c/SurvivalLimits)) -> bool
-  (let* ((lim0 (car (parse-lisp "#(__struct_survival_core/survivallimits 33554433 80)")))
-         (lim1 (car (parse-lisp "#(__struct_survival_core/survivallimits 128)")))
-         (lim2 (car (parse-lisp "#(__struct_survival_core/survivallimits foo 80)")))
-         (fc (car (parse-lisp "#(__struct_survival_cox/coxfit #(0.0) #() #() #() #() #() #() efron)")))
-         (fa (car (parse-lisp "#(__struct_survival_aft/aftfit lognormal #(0.0 0.0) #(1.0 1.0) #(-1.0))")))
-         (fc-short (car (parse-lisp "#(__struct_survival_cox/coxfit 1152921504606846976)")))
+  (let* ((lim0 (car (parse-lisp "#(__struct_stats.survival_core/survivallimits 33554433 80)")))
+         (lim1 (car (parse-lisp "#(__struct_stats.survival_core/survivallimits 128)")))
+         (lim2 (car (parse-lisp "#(__struct_stats.survival_core/survivallimits foo 80)")))
+         (fc (car (parse-lisp "#(__struct_stats.survival_cox/coxfit #(0.0) #() #() #() #() #() #() efron)")))
+         (fa (car (parse-lisp "#(__struct_stats.survival_aft/aftfit lognormal #(0.0 0.0) #(1.0 1.0) #(-1.0))")))
+         (fc-short (car (parse-lisp "#(__struct_stats.survival_cox/coxfit 1152921504606846976)")))
          (other (car (parse-lisp "#(survival-core-bogus 128 80)"))))
     (and (r/err-p (km/surv-nelson-aalen ts e lim0)) (r/err-p (km/surv-aalen-johansen ts e 2 lim1))
          (r/err-p (cx/surv-cox-fit ts e x 1 'efron 0.0 lim2)) (r/err-p (a/surv-aft-weibull ts e x 1 other))
@@ -61,7 +61,7 @@
       (8 (r/err-p (km/surv-logrank ts e (i64-vec-make size 0) 1 'logrank 0.0 0.0 l)))
       (9 (r/err-p (cx/surv-cox-fit ts e x 1 'efron inf l)))
       (10 (r/err-p (km/surv-kaplan-meier ts (i64-vec-from-list '(1 0 4611686018427387904 0 0 1)) 0.95 l)))
-      (11 (r/err-p (cx/surv-concordance-index ts e x (car (parse-lisp "#(__struct_survival_core/survivallimits 2 20)")))))
+      (11 (r/err-p (cx/surv-concordance-index ts e x (car (parse-lisp "#(__struct_stats.survival_core/survivallimits 2 20)")))))
       (12 (safe-vec? (km/surv-kaplan-meier (f64-vec-set ts idx (f64 (fx+ 1 (fxmod seed 12)))) e 0.9 l)))
       (13 (safe-vec? (km/surv-aalen-johansen ts (i64-vec-set e idx (fxmod seed 3)) 2 l)))
       (else (safe-vec? (km/surv-logrank ts e (i64-vec-set e idx (fxmod seed 2)) 2 'peto 0.0 0.0 l))))))

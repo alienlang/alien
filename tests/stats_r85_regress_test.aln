@@ -16,8 +16,8 @@
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/stats_r85_regress_test.aln --run main
 
 (import result :as res)
-(import stats :as st)
-(import stats_num :as n)
+(import stats.core :as st)
+(import stats.num :as n)
 
 ;; Reads an Ok value or NaN (an Err never satisfies a closeness check).
 (def- val ((r (res/Result f64 str))) -> f64

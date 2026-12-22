@@ -6,7 +6,7 @@
 (import series.kalman_num :as k)
 (import ml.math_pure :as math)
 (import geo_ellipsoid :as geo)
-(import bayes_core :as b)
+(import stats.bayes_core :as b)
 (import prop :as rng)
 (import crypto :as hash)
 

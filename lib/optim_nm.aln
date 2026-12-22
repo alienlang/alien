@@ -1,7 +1,7 @@
 ;;; Derivative-free Nelder-Mead with flat affine simplex storage and dimension-adaptive coefficients.
 (module optim_nm
   (import result :as res)
-  (import stats_num :as n)
+  (import stats.num :as n)
   (import optim_diff :as o)
   (export nelder-mead)
 

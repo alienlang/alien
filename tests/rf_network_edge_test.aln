@@ -1,6 +1,6 @@
 ;;; Deterministic hostile and near-boundary trials for the three pure RF surfaces.
 (import result :as r)
-(import stats_num :as num)
+(import stats.num :as num)
 (import rf_network :as n)
 (import rf_tline :as l)
 (import rf_array :as a)

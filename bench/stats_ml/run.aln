@@ -5,7 +5,7 @@
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
-(import stats_num :as n)
+(import stats.num :as n)
 (import sjson :as sjson)
 
 ;; Keeps process setup out of the algorithms' own monotonic timing windows.

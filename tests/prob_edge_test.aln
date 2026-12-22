@@ -1,11 +1,11 @@
 ;;; Bounded randomized invalid inputs and hand-picked numerical regressions.
-(import hmm :as h)
-(import hmm_lattice :as hl)
-(import hmm_model :as hm)
-(import bayes_net :as b)
-(import bayes_net_graph :as bg)
-(import mcmc :as mc)
-(import prob_limits :as p)
+(import stats.hmm :as h)
+(import stats.hmm_lattice :as hl)
+(import stats.hmm_model :as hm)
+(import stats.bayes_net :as b)
+(import stats.bayes_net_graph :as bg)
+(import stats.mcmc :as mc)
+(import stats.prob_limits :as p)
 (import prop :as rng)
 (import result :as r)
 
@@ -548,7 +548,7 @@
                    (match (b/bn-d-separated? g-imp-ch 0 1 ev2) ((r/Ok v) (not v)) ((r/Err _) nil))
                    (r/err-p (b/bn-query g-bad-ts (list 1) ev2))
                    (not (bg/graph-valid? nil)) (not (bg/graph-valid? 123))
-                   (not (bg/graph-valid? (vec '__struct_bayes_net_graph/bngraph 1 2)))))))
+                   (not (bg/graph-valid? (vec '__struct_stats.bayes_net_graph/bngraph 1 2)))))))
          ;; Subnormal binary graph with linear-safe forged to t
          (let ((tiny (f64-vec-from-list (list 1e-305 (f64- 1.0 1e-305)))))
            (match (b/bn-build (vec (b/bn-node 2 nil tiny) (b/bn-node 2 nil tiny)) (p/prob-limits))
@@ -1402,7 +1402,7 @@
 (def- bn-rev-selfloop-limits-and-compaction-ok? () -> bool
   (let* ((p2 (f64-vec-from-list (list 0.4 0.6))) (p4 (f64-vec-from-list (list 0.2 0.8 0.7 0.3)))
          (p8 (f64-vec-from-list (list 0.1 0.9 0.3 0.7 0.6 0.4 0.8 0.2))) (p16 (f64-vec-make 16 0.5))
-         (g-empty-raw (vec '__struct_bayes_net_graph/bngraph (vec) (i32-vec-make 0 0) (vec) (vec) (p/prob-limits)
+         (g-empty-raw (vec '__struct_stats.bayes_net_graph/bngraph (vec) (i32-vec-make 0 0) (vec) (vec) (p/prob-limits)
                         nil nil (i64-vec-make 0 0) (vec) (i32-vec-make 0 0))))
     (and ;; Forged empty graph (n = 0) rejected by graph-valid?, bn-query, and bn-d-separated?
          (not (bg/graph-valid? g-empty-raw))
@@ -1746,10 +1746,10 @@
          (dsep-large-csr-parity-ok?)
          (bn-rank-bitmask-and-compact-ok?))))
 
-;; Verifies forged ProbLimits records fail closed in prob_limits/limits? without raising.
+;; Verifies forged ProbLimits records fail closed in stats.prob_limits/limits? without raising.
 (def- forged-prob-limits-ok? () -> bool
-  (and (not (p/limits? (vec '__struct_prob_limits/problimits 10)))
-       (not (p/limits? (vec '__struct_prob_limits/problimits "bad" 1 1)))
+  (and (not (p/limits? (vec '__struct_stats.prob_limits/problimits 10)))
+       (not (p/limits? (vec '__struct_stats.prob_limits/problimits "bad" 1 1)))
        (not (p/limits? 123))
        (p/limits? (p/prob-limits))))
 
