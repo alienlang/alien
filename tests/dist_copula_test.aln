@@ -3,7 +3,7 @@
 (import dist_mvn :as d)
 (import dist_copula :as c)
 (import dist_evt :as e)
-(import quant_math :as q)
+(import series.quant_math :as q)
 (import ml.math_pure :as m)
 
 ;; Stops at the exact numerical oracle rather than masking an unexpected Err.

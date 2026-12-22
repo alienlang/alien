@@ -1,7 +1,7 @@
 ;;; Multivariate normal and Student-t densities, box probabilities, and Sobol points.
 (module dist_mvn
   (import result :as r)
-  (import quant_math :as q)
+  (import series.quant_math :as q)
   (import ml.math_pure :as m)
   (import sobol :as s)
   (import stats_dist :as st)
@@ -27,13 +27,13 @@
   ;; Private unboxed |x| preserving NaN without boxing.
   (def- ab ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
 
-  ;; Private unboxed min matching quant_math/min-f (f64+ 0.0 keeps params unboxed).
+  ;; Private unboxed min matching series.quant_math/min-f (f64+ 0.0 keeps params unboxed).
   (def- mn ((x f64) (y f64)) -> f64 (if (f64< x y) (f64+ x 0.0) (f64+ y 0.0)))
 
-  ;; Private unboxed max matching quant_math/max-f (f64+ 0.0 keeps params unboxed).
+  ;; Private unboxed max matching series.quant_math/max-f (f64+ 0.0 keeps params unboxed).
   (def- mx ((x f64) (y f64)) -> f64 (if (f64> x y) (f64+ x 0.0) (f64+ y 0.0)))
 
-  ;; Private unboxed clamp matching quant_math/clamp-f (f64+ 0.0 keeps params unboxed).
+  ;; Private unboxed clamp matching series.quant_math/clamp-f (f64+ 0.0 keeps params unboxed).
   (def- clmp ((x f64) (lo f64) (hi f64)) -> f64
     (cond ((not (f64> x lo)) (f64+ lo 0.0)) ((f64> x hi) (f64+ hi 0.0)) (t (f64+ x 0.0))))
 

@@ -1,7 +1,7 @@
 ;;; Generalized extreme-value and generalized Pareto laws and regular maximum likelihood.
 (module dist_evt
   (import result :as r)
-  (import quant_math :as q)
+  (import series.quant_math :as q)
   (import ml.math_pure :as m)
   (import optim_nm :as nm)
   (import optim_diff :as od)
@@ -28,10 +28,10 @@
   ;; Private unboxed |x| preserving NaN without boxing.
   (def- ab ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
 
-  ;; Private unboxed min matching quant_math/min-f (f64+ 0.0 keeps params unboxed).
+  ;; Private unboxed min matching series.quant_math/min-f (f64+ 0.0 keeps params unboxed).
   (def- mn ((x f64) (y f64)) -> f64 (if (f64< x y) (f64+ x 0.0) (f64+ y 0.0)))
 
-  ;; Private unboxed max matching quant_math/max-f (f64+ 0.0 keeps params unboxed).
+  ;; Private unboxed max matching series.quant_math/max-f (f64+ 0.0 keeps params unboxed).
   (def- mx ((x f64) (y f64)) -> f64 (if (f64> x y) (f64+ x 0.0) (f64+ y 0.0)))
 
   ;; Private unboxed exp(x) delegating to ml.math_pure/exp (128-entry deg-5 frameless kernel, 0 B alloc).

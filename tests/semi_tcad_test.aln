@@ -3,7 +3,7 @@
 (import semi_band :as b)
 (import semi_dd :as d)
 (import semi_mos :as m)
-(import quant_math :as q)
+(import series.quant_math :as q)
 (import crypto :as hash)
 
 ;; Unexpected domain or nonlinear-solver errors fail the oracle directly.

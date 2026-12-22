@@ -2,9 +2,9 @@
 (import result :as r)
 (import macros :as mac)
 (import control_num :as c)
-(import sysid_dmd :as d)
-(import sysid_sindy :as s)
-(import sysid_subspace :as l)
+(import series.sysid_dmd :as d)
+(import series.sysid_sindy :as s)
+(import series.sysid_subspace :as l)
 
 ;; Builds a packed literal without exposing a generic vector to numeric kernels.
 (defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
@@ -18,13 +18,13 @@
 (def- (forged a) ((family i64) (seed i64)) -> (list a)
   (case family
     ((0) (parse-lisp (case (fxmod (fxshr seed 17) 4)
-           ((0) "#(__struct_sysid_dmd/sysidlimits 33554433 4 8 9)")
-           ((1) "#(__struct_sysid_dmd/sysidlimits 140 4611686018427387904 8 9)")
-           ((2) "#(__struct_sysid_dmd/sysidlimits 140)")
-           (else "#(__struct_sysid_dmd/sysidlimits 140 4 bogus 9)"))))
-    ((1) (parse-lisp "#(__struct_sysid_dmd/dmdmodel 1 1 #(1.0) #(0.0) #(1.0) #(0.0) #(2.0) #(0.0))"))
-    ((2) (parse-lisp "#(__struct_sysid_sindy/sindymodel 1 0 2 0 #(0.0 1.0 0.0))"))
-    (else (parse-lisp "#(__struct_sysid_subspace/sysidlti 1 1 1 #(0.5) #(1.0) #(1.0) #(0.0))"))))
+           ((0) "#(__struct_series.sysid_dmd/sysidlimits 33554433 4 8 9)")
+           ((1) "#(__struct_series.sysid_dmd/sysidlimits 140 4611686018427387904 8 9)")
+           ((2) "#(__struct_series.sysid_dmd/sysidlimits 140)")
+           (else "#(__struct_series.sysid_dmd/sysidlimits 140 4 bogus 9)"))))
+    ((1) (parse-lisp "#(__struct_series.sysid_dmd/dmdmodel 1 1 #(1.0) #(0.0) #(1.0) #(0.0) #(2.0) #(0.0))"))
+    ((2) (parse-lisp "#(__struct_series.sysid_sindy/sindymodel 1 0 2 0 #(0.0 1.0 0.0))"))
+    (else (parse-lisp "#(__struct_series.sysid_subspace/sysidlti 1 1 1 #(0.5) #(1.0) #(1.0) #(0.0))"))))
 
 ;; Cycles NaN and the two signed infinities without needing a nonfinite reader literal.
 (def- nonfinite ((seed i64)) -> f64

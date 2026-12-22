@@ -3,7 +3,7 @@
 ;;; centering must survive lanes near both -max and +max and keep extreme scales inside the n + lag + 1 lane budget; PELT
 ;;; must keep its optimum and report accurate costs when prefix sums lose precision. Every group fails on the R74 library.
 (import result :as res)
-(import timeseries :as ts)
+(import series.timeseries :as ts)
 
 ;; 2^-544, the exact factor pow2-scale picks for magnitudes near 1e308.
 (def- down () -> f64 1.7365302730352168e-164)

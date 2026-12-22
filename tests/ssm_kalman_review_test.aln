@@ -1,9 +1,9 @@
 ;;; Regressions for rank decisions, centered EM moments, and representable fitted variances.
 (import result :as r)
 (import control_num :as d)
-(import ssm_kalman :as k)
-(import ssm_smoother :as s)
-(import ssm_fit :as f)
+(import series.ssm_kalman :as k)
+(import series.ssm_smoother :as s)
+(import series.ssm_fit :as f)
 
 ;; Uses a contracting rotated hidden space while H F = H on the observable direction.
 (def- rotated-unobservable ((lim k/SsmLimits)) -> bool

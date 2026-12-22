@@ -1,11 +1,11 @@
 ;;; Numerical review regressions for separation, irrelevant instruments, and scale-sensitive statistics.
 (import result :as r)
-(import econ_core :as e)
-(import econ_cov :as cov)
-(import econ_causal :as c)
-(import econ_scm :as scm)
-(import econ_iv :as iv)
-(import econ_panel :as pn)
+(import series.econ_core :as e)
+(import series.econ_cov :as cov)
+(import series.econ_causal :as c)
+(import series.econ_scm :as scm)
+(import series.econ_iv :as iv)
+(import series.econ_panel :as pn)
 (import linalg_core :as m)
 
 ;; Reject any accidental successful fit when the underlying statistic is undefined.

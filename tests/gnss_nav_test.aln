@@ -3,7 +3,7 @@
 (import gnss_ephem :as ep)
 (import gnss_pos :as pos)
 (import gnss_ins :as ins)
-(import kalman_num :as k)
+(import series.kalman_num :as k)
 (import ml.math_pure :as m)
 
 ;; Packs numerical fixture lanes.
