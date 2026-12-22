@@ -501,7 +501,7 @@
 
 ;; Return the bitmask of GPRs `0..30` written by `ins` (excluding `sp=31`, including `stp-pre`/`ldp-post` base
 ;; writeback and `bl`/`blr` caller-saved `x0..x17` + `x30`).
-(def- xav-a64-gpr-write-mask ((ins list)) -> i64
+(def xav-a64-gpr-write-mask ((ins list)) -> i64
   (let ((op (car ins)))
     (case op
       ;; the most frequent opcodes first (case tests its keys in order)
@@ -873,7 +873,7 @@
 
 ;; Return the index register `Rm` of a register-offset load or store (`ldr-r*`, `ldrs*-r*`, `str-r*`), or -1. The
 ;; address is `Rn + (Rm << s)`, so with `s = 0` the index is as much an address operand as the base.
-(def- xav-a64-dyn-index ((ins list)) -> i64
+(def xav-a64-dyn-index ((ins list)) -> i64
   (case (car ins)
     ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx
              ldr-rd ldr-rs ldr-rq)
@@ -915,7 +915,7 @@
                   (xav-a64-map-bitmask (at st 15)))))))))
 
 ;; Resolve a stack base register (`31`=SP, `29`=FP when framed, or `stk-ptrs`) to its entry-SP-relative offset.
-(def- xav-a64-stk-base-off ((base i64) (st vec)) -> (values bool i64)
+(def xav-a64-stk-base-off ((base i64) (st vec)) -> (values bool i64)
   (cond
     ((fx= base 31) (values t (at st 0)))
     ((and (fx= base 29) (at st 1)) (values t (at st 3)))
@@ -2776,7 +2776,10 @@
                            (mv-wr (if (pairp cfg) (has (at (at ctx 4) 0) fn-name) t)))
                       (bind (ok msg)
                         (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
-                          fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
+                          fn-name 0 (fx+ 256 (fx* nb 32))
+                          (if (and (fx> (vec-len ctx) 13) (not (null (at ctx 13))))
+                            (xav-raw-s-t2-fn-in-bytes "a64" fent t)
+                            (xav-t2-fn-in-bytes fent lmod))
                           (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv
                                (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))
                                (if (and (fx>= (vec-len (at ctx 9)) 19) (mapp (at (at ctx 9) 18))) (get-or (at (at ctx 9) 18) fn-name nil) nil)
@@ -2884,7 +2887,7 @@
                                           (put (xav-a64-csp-prep-form-fix form lmod mir-fns rt-tbls rpfix apfix clofix) 11 (not (null s-sum))))
                                         (if (not ok-m)
                                           (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m) (fx+ nf-h nf-l) mf mi)
-                                          (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)
+                                          (bind (ok-t2 msg-t2) (if (not (null s-sum)) (xav-raw-s-t2-verify-mod "a64" mir-fns v2-p (if (null am1) (xav-a64-arg-masks cfgs) am1) s-sum) (xav-a64-tier2-verify-mod mir-fns lmod v2-p))
                                             (if (not ok-t2)
                                               (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
                                               (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm (xav-rt-strict-noalloc-set) apfix rpfix clofix)

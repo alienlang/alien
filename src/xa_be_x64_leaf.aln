@@ -1315,8 +1315,8 @@
       (if (null attrs)
         (xa-be-x64-tier2-max-insts insts (fx+ i 1) n tgt acc)
         (let* ((op0 (xa-air-inst-op ins))
-               (is-call (or (eq op0 'call) (eq op0 'call.u)
-                            (and (stringp op0) (or (equal op0 "call") (equal op0 "call.u")))))
+               (is-call (or (eq op0 'call) (eq op0 'call.u) (eq op0 'call.rt)
+                            (and (stringp op0) (or (equal op0 "call") (equal op0 "call.u") (equal op0 "call.rt")))))
                (m (if is-call (xa-air-int-tier2-count (xa-air-int-call-layout ins tgt)) 0)))
           (xa-be-x64-tier2-max-insts insts (fx+ i 1) n tgt (if (fx> m acc) m acc)))))))
 
@@ -1549,14 +1549,16 @@
 ;; Root symbol of x86-64 MIR dumps: versioned `-v2` with mandatory `(ev 1 (air-fn ...) (tier2-v1 ...))` evidence.
 (def xa-be-x64-mir-dump-root () "xa-air-mir-dump-v2")
 
-;; Format a list of strings/symbols separated by spaces.
+;; Format a list of strings separated by spaces in O(total bytes) via a single `bytes-concat`.
 (def- xa-be-x64-t2-join (xs acc)
-  (if (null xs) acc (xa-be-x64-t2-join (cdr xs) (if (equal acc "") (car xs) (cat acc (cat " " (car xs)))))))
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (xa-be-x64-t2-join (cdr xs) (if (null acc) (list (car xs)) (cons (car xs) (cons " " acc))))))
 
 ;; Format `(POS REP CLASS LOC)` entries of layout `lay` for parameter reps `preps`.
 (def- xa-be-x64-t2-fmt-layout (preps lay pos acc)
   (if (null preps)
-    (xa-be-x64-t2-join (reverse acc) "")
+    (xa-be-x64-t2-join (reverse acc) nil)
     (let* ((slot (xa-air-int-arg-slot lay pos))
            (cls (str (car slot)))
            (loc (cond
@@ -1580,22 +1582,24 @@
              (if (fx< start 0) idx start) (fx+ idx 1) (cons (list j idx (nth 1 ins)) acc))))
         (t (xa-be-x64-t2-scan-entry (cdr xs) (fx+ idx 1) start end acc))))))
 
-;; Scan x86-64 MIR `ninsts` for Tier-2 call sites: `(call-idx callee (j store-idx) ...)`.
-(def- xa-be-x64-t2-scan-calls (xs idx cur-stores acc)
+;; Scan x86-64 MIR `ninsts` for Tier-2 call sites: `(call-idx callee (j store-idx) ...)` strictly within `[0, ob)`.
+(def- xa-be-x64-t2-scan-calls (xs idx ob cur-stores acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (cond
-        ((and (or (fx= op 3) (fx= op 96)) (pairp (cdr (cdr ins)))
-              (fx= (nth 1 ins) 4) (fx>= (nth 2 ins) 0) (fx= (fxmod (nth 2 ins) 8) 0))
+        ((and (or (fx= op 3) (fx= op 96) (fx= op 142)) (pairp (cdr (cdr ins)))
+              (fx= (nth 1 ins) 4) (fx>= (nth 2 ins) 0) (fx< (nth 2 ins) ob) (fx= (fxmod (nth 2 ins) 8) 0))
          (let ((j (fx/ (nth 2 ins) 8)))
-           (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) (cons (cons j idx) cur-stores) acc)))
+           (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob (cons (cons j idx) cur-stores) acc)))
         ((and (fx= op 9) (pairp (cdr ins)))
-         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) nil
+         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil
            (if (null cur-stores) acc (cons (list idx (str (nth 1 ins)) (reverse cur-stores)) acc))))
-        ((or (fx= op 0) (fx= op 5) (fx= op 7) (fx= op 21) (fx= op 59) (fx= op 60))
-         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) nil acc))
-        (t (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) cur-stores acc))))))
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 18) (fx= op 19) (fx= op 20)
+             (fx= op 21) (fx= op 59) (fx= op 60)
+             (and (or (fx= op 1) (fx= op 11) (fx= op 12)) (pairp (cdr ins)) (equal (nth 1 ins) 4)))
+         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil acc))
+        (t (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob cur-stores acc))))))
 
 ;; Build map `j -> param-name` for incoming Tier-2 slots of `afn` under layout `lay`.
 (def- xa-be-t2-in-vid-map (params lay pos acc)
@@ -1634,7 +1638,7 @@
     acc
     (let* ((ins (vec-ref insts i))
            (op (str (xa-air-inst-op ins)))
-           (lay (if (or (equal op "call") (equal op "call.u")) (xa-air-int-call-layout ins tgt) nil)))
+           (lay (if (or (equal op "call") (equal op "call.u") (equal op "call.rt")) (xa-air-int-call-layout ins tgt) nil)))
       (xa-be-t2-collect-air-calls-i insts (fx+ i 1) n tgt
         (if (and (not (null lay)) (fx> (xa-air-int-tier2-count lay) 0))
           (cons (xa-be-t2-call-vid-map (cdr (xa-air-inst-args ins)) lay 0 (map)) acc)
@@ -1643,32 +1647,31 @@
 ;; Format `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` rows from entry-scan output and `in-vmap`.
 (def- xa-be-x64-t2-fmt-entry-rows (rows in-vmap acc)
   (if (null rows)
-    (xa-be-x64-t2-join (reverse acc) "")
+    (xa-be-x64-t2-join (reverse acc) nil)
     (let* ((r (car rows)) (j (nth 0 r)) (vid (if (has in-vmap j) (get in-vmap j) "_")))
       (xa-be-x64-t2-fmt-entry-rows (cdr rows) in-vmap
-        (cons (cat "(" (cat (str j) (cat " " (cat (xa-ir-sexp-esc vid)
-                (cat " " (cat (str (nth 1 r)) (cat " " (cat (str (nth 2 r)) ")"))))))))
+        (cons (bytes-concat (list "(" (str j) " " (xa-ir-sexp-esc vid) " " (str (nth 1 r)) " " (str (nth 2 r)) ")"))
               acc)))))
 
 ;; Format `(J AIR-VID MACH-IDX)` slot entries of one call using `cvmap`.
 (def- xa-be-x64-t2-fmt-call-slots (ss cvmap acc)
   (if (null ss)
-    (xa-be-x64-t2-join (reverse acc) "")
+    (xa-be-x64-t2-join (reverse acc) nil)
     (let* ((s (car ss)) (j (car s)) (vid (if (and (not (null cvmap)) (has cvmap j)) (get cvmap j) "_")))
       (xa-be-x64-t2-fmt-call-slots (cdr ss) cvmap
-        (cons (cat "(" (cat (str j) (cat " " (cat (xa-ir-sexp-esc vid) (cat " " (cat (str (cdr s)) ")"))))))
+        (cons (bytes-concat (list "(" (str j) " " (xa-ir-sexp-esc vid) " " (str (cdr s)) ")"))
               acc)))))
 
 ;; Format call list entries `(BL-INDEX CALLEE M-CALL (J AIR-VID MACH-IDX) ...)` for `tier2-v1`.
 (def- xa-be-x64-t2-fmt-calls (cs air-cs acc)
   (if (null cs)
-    (xa-be-x64-t2-join (reverse acc) "")
+    (xa-be-x64-t2-join (reverse acc) nil)
     (let* ((c (car cs))
            (ss (nth 2 c))
            (cvmap (if (pairp air-cs) (car air-cs) nil))
            (sstr (xa-be-x64-t2-fmt-call-slots ss cvmap nil))
-           (item (cat "(" (cat (str (nth 0 c)) (cat " \"" (cat (nth 1 c) (cat "\" " (cat (str (xa-list-len ss))
-                   (if (equal sstr "") ")" (cat " " (cat sstr ")")))))))))))
+           (item (bytes-concat (list "(" (str (nth 0 c)) " \"" (nth 1 c) "\" " (str (xa-list-len ss))
+                                     (if (equal sstr "") "" " ") sstr ")"))))
       (xa-be-x64-t2-fmt-calls (cdr cs) (if (pairp air-cs) (cdr air-cs) nil) (cons item acc)))))
 
 ;; Build `(tier2-v1 ...)` text for AIR function `afn`, target `tgt`, out-bytes `ob`, entry-scan `ec` and call-scan `cs`.
@@ -1681,21 +1684,22 @@
          (in-vmap (if (fx> m-in 0) (xa-be-t2-in-vid-map (xa-air-fn-params afn) lay 0 (map)) (map)))
          (blks (xa-air-fn-blocks afn))
          (air-cs (if (fx> ob 0) (xa-be-t2-collect-air-calls blks 0 (vec-len blks) tgt nil) nil))
-         (pstr (xa-be-x64-t2-join (xa-be-t2-str-list preps nil) ""))
-         (rstr (xa-be-x64-t2-join (xa-be-t2-str-list rreps nil) ""))
+         (pstr (xa-be-x64-t2-join (xa-be-t2-str-list preps nil) nil))
+         (rstr (xa-be-x64-t2-join (xa-be-t2-str-list rreps nil) nil))
          (lstr (xa-be-x64-t2-fmt-layout preps lay 0 nil))
          (s0 (if (fx< (nth 0 ec) 0) 0 (nth 0 ec)))
          (e0 (nth 1 ec))
          (erows (xa-be-x64-t2-fmt-entry-rows (nth 2 ec) in-vmap nil))
          (crows (xa-be-x64-t2-fmt-calls cs air-cs nil)))
-    (cat "(tier2-v1 (sig (params" (cat (if (equal pstr "") "" (cat " " pstr))
-      (cat ") (rets" (cat (if (equal rstr "") "" (cat " " rstr))
-        (cat ") " (cat (xa-std-format-sexp conv)
-          (cat ") (layout" (cat (if (equal lstr "") "" (cat " " lstr))
-            (cat ") " (cat (str m-in) (cat " " (cat (str ob)
-              (cat " (entry-copy " (cat (str s0) (cat " " (cat (str e0)
-                (cat (if (equal erows "") "" (cat " " erows))
-                  (cat ") (calls" (cat (if (equal crows "") "" (cat " " crows)) "))")))))))))))))))))))))
+    (bytes-concat
+      (list "(tier2-v1 (sig (params" (if (equal pstr "") "" " ") pstr
+            ") (rets" (if (equal rstr "") "" " ") rstr
+            ") " (xa-std-format-sexp conv)
+            ") (layout" (if (equal lstr "") "" " ") lstr
+            ") " (str m-in) " " (str ob)
+            " (entry-copy " (str s0) " " (str e0)
+            (if (equal erows "") "" " ") erows
+            ") (calls" (if (equal crows "") "" " ") crows "))"))))
 
 ;; Convert rep list `xs` into printable strings.
 (def- xa-be-t2-str-list (xs acc)
@@ -1714,7 +1718,7 @@
 ;; Scan reversed `xcmdata` for immutable 16B rodata pool entries `(50) (0 lbl) (46 lo) (46 hi)` whose `lbl` is in `want`.
 (def- xa-be-x64-t2-rodata-scan (xs want seen acc)
   (if (null xs)
-    acc
+    (bytes-concat acc)
     (let ((d0 (car xs)) (r1 (cdr xs)))
       (if (and (pairp d0) (eq (car d0) 46) (pairp r1) (pairp (car r1)) (eq (car (car r1)) 46) (numberp (cadr (car r1))))
         (let ((r2 (cdr r1)))
@@ -1723,8 +1727,8 @@
                    (pairp (cdr r2)) (equal (car (cdr r2)) '(50)))
             (let* ((lbl (cadr (car r2)))
                    (lo (cadr (car r1)))
-                   (row (cat " (" (cat (xa-ir-sexp-esc lbl) (cat " " (cat (str lo) ")"))))))
-              (xa-be-x64-t2-rodata-scan (cdr r2) want (put seen lbl t) (cat row acc)))
+                   (row (bytes-concat (list " (" (xa-ir-sexp-esc lbl) " " (str lo) ")"))))
+              (xa-be-x64-t2-rodata-scan (cdr r2) want (put seen lbl t) (cons row acc)))
             (xa-be-x64-t2-rodata-scan r1 want seen acc)))
         (xa-be-x64-t2-rodata-scan r1 want seen acc)))))
 
@@ -1735,7 +1739,7 @@
     (let ((want (xa-be-x64-t2-collect-ro-lbls ninsts (map))))
       (if (fx= (map-len want) 0)
         ""
-        (let ((rows (xa-be-x64-t2-rodata-scan xcmdata want (map) "")))
+        (let ((rows (xa-be-x64-t2-rodata-scan xcmdata want (map) nil)))
           (if (equal rows "") "" (cat " (rodata" (cat rows ")"))))))))
 
 ;; Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts`, target `tgt`,
@@ -1744,10 +1748,10 @@
   (let* ((ob (xa-be-x64-tier2-out-bytes-tgt afn tgt))
          (m-in (xa-air-int-tier2-count (xa-air-int-fn-layout afn tgt)))
          (ec (if (fx> m-in 0) (xa-be-x64-t2-scan-entry ninsts 0 -1 0 nil) (list 0 0 nil)))
-         (cs (if (fx> ob 0) (xa-be-x64-t2-scan-calls ninsts 0 nil nil) nil))
+         (cs (if (fx> ob 0) (xa-be-x64-t2-scan-calls ninsts 0 ob nil nil) nil))
          (afn-sec (cat "(air-fn " (cat (xa-ir-sexp-esc (xa-air-fn-name afn)) ") ")))
          (ro-sec (if (fx> ob 0) (xa-be-x64-t2-fmt-rodata ninsts xcmdata) "")))
-    (cat " (ev 1 " (cat afn-sec (cat (xa-be-t2-fmt-section afn tgt ob ec cs) (cat ro-sec ")"))))))
+    (bytes-concat (list " (ev 1 " afn-sec (xa-be-t2-fmt-section afn tgt ob ec cs) ro-sec ")"))))
 
 ;; Text of the evidence element of one x86-64 dump entry for AIR function `afn`, final MIR `ninsts` and `xcmdata`.
 (def xa-be-x64-tier2-dump-ev-data (afn ninsts xcmdata)

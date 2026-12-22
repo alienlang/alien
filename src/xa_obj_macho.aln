@@ -1966,6 +1966,45 @@
          (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm (list 'ptr (car pi) (cdr pi)) acc) (fx+ words 1)))
         (t (error (cat "freestanding: unsupported parameter type in " pnm)))))))
 
+;; True when any AIR-L function in `lfuncs` carries the `"fs-stack"` attribute (>6 flattened ABI words).
+(def xa-fs-lfuncs-has-fs-stack-p (lfuncs)
+  (cond
+    ((null lfuncs) nil)
+    ((xa-air-v-has-attr-p (xa-air-fn-attrs (car lfuncs)) "fs-stack") t)
+    (t (xa-fs-lfuncs-has-fs-stack-p (cdr lfuncs)))))
+
+;; Compute max x86-64 frame bytes allocated below `rbp` across any prologue `(1 5 4) [(20|18)* (12 4 n)*]`,
+;; scanning past shrink-wrapped early-return prefixes.
+(def xa-fs-x64-frame-bytes (ir seen-fp cur best)
+  (if (null ir)
+    (if (fx> cur best) cur best)
+    (let* ((ins (car ir)) (op (car ins)))
+      (cond
+        ((and (not seen-fp) (equal ins '(1 5 4))) (xa-fs-x64-frame-bytes (cdr ir) t 0 best))
+        ((not seen-fp) (xa-fs-x64-frame-bytes (cdr ir) nil 0 best))
+        ((or (fx= op 20) (fx= op 18)) (xa-fs-x64-frame-bytes (cdr ir) t (fx+ cur 8) best))
+        ((and (fx= op 12) (fx= (nth 1 ins) 4) (numberp (nth 2 ins)))
+         (xa-fs-x64-frame-bytes (cdr ir) t (fx+ cur (nth 2 ins)) best))
+        (t (xa-fs-x64-frame-bytes (cdr ir) nil 0 (if (fx> cur best) cur best)))))))
+
+;; Compute max AArch64 frame bytes across any prologue `(stp-pre 29 30 31 -k) (mov-rr 29 31) [(sub-i|sub-i12 31 31 n)*]`,
+;; scanning past shrink-wrapped early-return prefixes and supporting >4095 B `sub-i12` frames.
+(def xa-fs-a64-frame-bytes (ir in-pro cur best)
+  (if (null ir)
+    (if (fx> cur best) cur best)
+    (let* ((ins (car ir)) (op (car ins)))
+      (cond
+        ((and (not in-pro) (eq op 'stp-pre) (fx= (nth 1 ins) 29) (fx= (nth 2 ins) 30)
+              (fx= (nth 3 ins) 31) (fx< (nth 4 ins) 0))
+         (xa-fs-a64-frame-bytes (cdr ir) t (fx* (fx- 0 (nth 4 ins)) 8) best))
+        ((not in-pro) (xa-fs-a64-frame-bytes (cdr ir) nil 0 best))
+        ((equal ins '(mov-rr 29 31)) (xa-fs-a64-frame-bytes (cdr ir) t cur best))
+        ((and (eq op 'sub-i) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+         (xa-fs-a64-frame-bytes (cdr ir) t (fx+ cur (nth 3 ins)) best))
+        ((and (eq op 'sub-i12) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+         (xa-fs-a64-frame-bytes (cdr ir) t (fx+ cur (fxshl (nth 3 ins) 12)) best))
+        (t (xa-fs-a64-frame-bytes (cdr ir) nil 0 (if (fx> cur best) cur best)))))))
+
 ;;; ============================================================================
 ;;; Freestanding `--lib --freestanding` Pure-Scalar Fixnum & Dead-Trap Helpers
 ;;; ============================================================================
