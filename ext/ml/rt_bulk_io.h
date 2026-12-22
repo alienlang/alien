@@ -1084,20 +1084,14 @@ static void rt_bulk_invalidate(RtState *st, const RtBulkBatch *b) {
     ht_dense_invalidate(st);
     if (st->is_cuda || !atomic_load_explicit(&rt_wpack_live, memory_order_relaxed)) return;
     pthread_mutex_lock(&rt_wpack_mu);
-    for (size_t i = 0; i < RT_WPACK_CAP; ++i) {
-        RtWPackEnt *w = &rt_wpack_tab[i];
-        if (w->state != 1 || w->st != st) continue;
-        for (size_t j = 0; j < b->count; ++j) {
-            const RtBulkEntry *e = &b->entries[j];
-            if (w->src_h == e->handle || w->pack_h == e->handle || (w->aux_h && w->aux_h == e->handle) ||
-                (w->aux_ptr && w->aux_ptr == e->slot->host_ptr)) {
-                w->state = 2;
-                atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
-                break;
-            }
-        }
+    int64_t retired = 0;
+    for (size_t j = 0; j < b->count; ++j) {
+        const RtBulkEntry *e = &b->entries[j];
+        RtWPackEnt req = { st, 0, e->handle, 0, 0, NULL, e->slot->host_ptr, 0, 0, 0, 0 };
+        retired += gemm_as_wpack_invalidate((uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg),
+                                            (const uint8_t *)&req, (int64_t)sizeof(req));
     }
-    if (!atomic_load_explicit(&rt_wpack_live, memory_order_relaxed)) memset(rt_wpack_tab, 0, sizeof(rt_wpack_tab));
+    if (retired > 0) atomic_fetch_sub_explicit(&rt_wpack_live, (int)retired, memory_order_relaxed);
     pthread_mutex_unlock(&rt_wpack_mu);
 }
 

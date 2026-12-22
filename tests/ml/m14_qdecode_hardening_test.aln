@@ -112,7 +112,8 @@
   (let* ((shim-vg-o (sh/path-join dir "qd_ffi_leak_shim_vg.o"))
          (fb-vg (sh/path-join dir "qd_ffi_leak_vg"))
          (cb-vg (sh/exec-cmd (list plain-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
-                                   "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                                   "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                                   "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                    "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
                                    "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
                                    "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
@@ -170,7 +171,8 @@
                          (list (harness-job san-cc "address,undefined,float-cast-overflow"
                                             "tests/ml/m14_qdecode_hardening_test.c" w2f hb)
                                (vec shim-c (list san-cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror"
-                                                 "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                                                 "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                                                 "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                                  "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
                                                  "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
                                                  "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
