@@ -4,3 +4,5 @@
 *.manifest.json
 amoe_source_manifest.json
 ptxas_*.log
+.moe_eng_deps.stamp
+.moe_eng_deps.stamp.*

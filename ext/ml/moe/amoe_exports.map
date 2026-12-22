@@ -1,0 +1,16 @@
+{
+  global:
+    alien_moe_workspace_bytes;
+    alien_moe_w4t_bytes;
+    alien_moe_create;
+    alien_moe_set_weights;
+    alien_moe_last_dispatch_flags;
+    alien_moe_forward;
+    alien_moe_forward_routed;
+    alien_moe_query_fault;
+    alien_moe_gate_dispatch;
+    alien_moe_gate_dispatch_args;
+    alien_moe_pack_w4;
+    alien_moe_destroy;
+  local: *;
+};

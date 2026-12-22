@@ -1,292 +1,296 @@
-# AlienMoE (Pure-OSS) Makefile -- A100 (sm_80) and H100 (sm_90a)
+# AlienMoE -- 100% Pure-Alien PTX 7.4/8.5 + Pure-Alien Host Engine + Typed Alien-S Leaves
+# Zero .cu/.cuh, zero CUDA SDK headers, zero C++ runtime, CUDA Driver API only (sm_80 & sm_90a).
 SHELL := /bin/bash
-ifeq ($(filter grouped-target,$(.FEATURES)),)
-  $(error AlienMoE Makefile requires GNU Make >= 4.3 (grouped targets))
-endif
-CUDA_HOME   ?= /usr/local/cuda
-CUDA_INC    ?= $(CUDA_HOME)/include
-CUDA_LIBDIR ?= $(CUDA_HOME)/lib64
-NVCC        ?= $(CUDA_HOME)/bin/nvcc
-CS          ?= $(CUDA_HOME)/bin/compute-sanitizer
+CUDA_ROOT   ?= /usr/local/cuda
+CUDA_INC    ?= $(CUDA_ROOT)/include
+CUDA_LIB    ?= $(CUDA_ROOT)/lib64
+CUDA_STUBS  ?= $(CUDA_LIB)/stubs
+PTXAS       ?= $(CUDA_ROOT)/bin/ptxas
+NVCC        ?= $(CUDA_ROOT)/bin/nvcc
 CC          ?= cc
-ALIEN_BIN   ?= ../../../build/alien
+LD          ?= ld
+OBJCOPY     ?= objcopy
+AR          ?= ar
 ARCH        ?= dual
+EXTRA_LDFLAGS ?=
+CUDA_LIBS   ?= -lcuda
 
-ifeq ($(ARCH),dual)
-  GENCODE_FLAGS := -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a
-else ifeq ($(ARCH),sm_90a)
-  GENCODE_FLAGS := -gencode arch=compute_90a,code=sm_90a
-else
-  GENCODE_FLAGS := -gencode arch=compute_80,code=sm_80
+ALIEN           ?= ../../../build/alien
+ALIEN_RUN       ?= ../../../build/alien-run
+ALIEN_IR_VERIFY ?= ../../../build/alien-ir-verify
+ALIEN_LIB_DIR   ?= ../../../lib
+LEAF_BUILDER    ?= ../kernels/build_fs_leaf_obj.aln
+HOPPER_DRV      ?= ../hopper/h100_cu_driver.c
+
+MOE_PTX_SRCS := moe_ptx_common.aln moe_ptx_router.aln moe_ptx_dispatch.aln \
+                moe_ptx_perm_comb.aln moe_ptx_sm80_bf16.aln \
+                moe_ptx_sm80_gemv_shared.aln moe_ptx_sm80_quant.aln \
+                moe_ptx_sm90.aln moe_ptx_all.aln
+MOE_ENG_SRCS := amoe_cuda_ffi.aln amoe_launch.aln amoe_host_engine.aln amoe_exports.map
+
+# Parser-aware transitive (import ...) closures, computed in O(V + E) by the Pure-Alien walker moe_deps.aln (the compiler's own
+# reader, so multiline imports are seen and comments, strings, quoted and nested forms are ignored; local modules first, then
+# $(ALIEN_LIB_DIR), probed segment by segment with lstat like the loader: only an ABSENT local candidate falls through to lib,
+# while a symlinked or non-regular one, or any failed lstat (EACCES, ELOOP), is a hard error that never does. That last rule is
+# deliberately stricter than `alien --check-only`, which reads a failed lstat as absent and falls back to lib; a build rule must
+# never record a dependency list for a module it could not examine). Under `make -n` / `make -q` the walker runs with
+# `alien-run --no-cache` (no script-cache entry is read or written, so a cold read-only cache is harmless; nothing is created in
+# the tree, and its compile scratch is a private dir under TMPDIR or /tmp, removed at once). `--no-cache` only bypasses the
+# runner's own binary cache: the child `alien` compiler it spawns would still publish its content-addressed module cache
+# (ALIEN_MOD_CACHE). So the walker also gets ALIEN_SCRIPT_NO_CACHE=1, honored by the runner AND that compiler: a dry run writes
+# not a single cache file anywhere. The roots are split per consumer:
+#   MOE_ENG_CLOSURE: walked from amoe_host_engine.aln (the engine object); lib/sh.aln or lib/str.aln, which only the PTX gate
+#                    and the walker itself import, never rebuild amoe_host_engine.o.
+#   MOE_PTX_CLOSURE: walked from emit_moe_ptx.aln and ptxas_check.aln (ptx-check).
+# Editing ANY file in a closure rebuilds its consumer. A file that LEAVES a closure (a local module override deleted so
+# resolution falls back to an older lib file) leaves no newer prerequisite behind, so .moe_eng_deps.stamp records the resolved
+# engine path list and is rewritten (cmp -s + atomic mv, never touched when unchanged) only when that list changes; it is a
+# prerequisite of amoe_host_engine.o with its own recipe, so `make clean all` in ONE invocation recreates it. `make -n` and
+# `make -q` never write it (nor any file in the tree): they only compare it read-only and report a rebuild when it is stale.
+# Goals that never read a closure (clean, check-headers, print-var-*) skip the walks so `make clean` works before alien-run
+# is built; every other goal fails LOUDLY unless the walker output starts with the exact MOE_DEPS_OK marker followed by at
+# least one path (a missing alien-run, a shell failure, an unreadable file, or an unresolvable import is a hard error, never
+# a silently dropped dependency).
+# True (non-empty) under `make -n` / `make -q` (selects `--no-cache` plus ALIEN_SCRIPT_NO_CACHE=1 for the walks and skips the
+# stamp publish): the leading single-letter flag word of MAKEFLAGS carries n or q; the leading "-" keeps a long-option-only
+# MAKEFLAGS (for example --no-print-directory) from matching.
+MOE_NO_WRITE := $(or $(findstring n,$(firstword -$(MAKEFLAGS))),$(findstring q,$(firstword -$(MAKEFLAGS))))
+MOE_ENG_ROOTS := amoe_host_engine.aln
+MOE_PTX_ROOTS := emit_moe_ptx.aln ptxas_check.aln
+MOE_ENG_STAMP := .moe_eng_deps.stamp
+MOE_ENG_GOALS := $(filter-out clean check-headers ptx-check test-moe print-var-%,$(or $(MAKECMDGOALS),all))
+MOE_PTX_GOALS := $(filter ptx-check test-moe,$(MAKECMDGOALS))
+# Shell fragment: walks the roots in $(1); prints MOE_DEPS_OK plus the paths, or MOE_DEPS_FAILED when moe_deps.aln fails.
+define MOE_CLOSURE_SH
+if r=$$($(if $(MOE_NO_WRITE),ALIEN_SCRIPT_NO_CACHE=1 )"$(ALIEN_RUN)" $(if $(MOE_NO_WRITE),--no-cache )--lib-dir "$(ALIEN_LIB_DIR)" moe_deps.aln "$(ALIEN_LIB_DIR)" $(1)); \
+then printf 'MOE_DEPS_OK %s' "$$r"; else printf 'MOE_DEPS_FAILED'; fi
+endef
+MOE_DEPS_ERR = cannot compute the AlienMoE .aln import closure: moe_deps.aln failed under "$(ALIEN_RUN)" or printed no paths (diagnostic above); build alien-run first or fix the reported import
+MOE_ENG_RAW := $(if $(MOE_ENG_GOALS),$(shell $(call MOE_CLOSURE_SH,$(MOE_ENG_ROOTS))))
+MOE_PTX_RAW := $(if $(MOE_PTX_GOALS),$(shell $(call MOE_CLOSURE_SH,$(MOE_PTX_ROOTS))))
+ifneq ($(MOE_ENG_GOALS),)
+ifneq ($(firstword $(MOE_ENG_RAW)),MOE_DEPS_OK)
+$(error $(MOE_DEPS_ERR))
 endif
+ifeq ($(word 2,$(MOE_ENG_RAW)),)
+$(error $(MOE_DEPS_ERR))
+endif
+endif
+ifneq ($(MOE_PTX_GOALS),)
+ifneq ($(firstword $(MOE_PTX_RAW)),MOE_DEPS_OK)
+$(error $(MOE_DEPS_ERR))
+endif
+ifeq ($(word 2,$(MOE_PTX_RAW)),)
+$(error $(MOE_DEPS_ERR))
+endif
+endif
+MOE_ENG_CLOSURE := $(if $(MOE_ENG_GOALS),$(wordlist 2,$(words $(MOE_ENG_RAW)),$(MOE_ENG_RAW)))
+MOE_PTX_CLOSURE := $(if $(MOE_PTX_GOALS),$(wordlist 2,$(words $(MOE_PTX_RAW)),$(MOE_PTX_RAW)))
+# Shell fragment: publishes the engine path list to the stamp only when it differs (cmp -s from a pipe first, so an unchanged
+# list creates no temp file and touches nothing; otherwise same-directory temp + atomic mv), refusing a directory at the stamp
+# path. It is both the parse-time publisher below and the recipe of $(MOE_ENG_STAMP).
+# moe_deps.aln only prints Make-safe bytes, so the unquoted paths below cannot be split or expanded by the shell.
+define MOE_STAMP_SH
+set -eu; if [ -d "$(MOE_ENG_STAMP)" ]; then echo "$(MOE_ENG_STAMP) is a directory" >&2; exit 1; fi; \
+if [ -f "$(MOE_ENG_STAMP)" ] && printf '%s\n' $(MOE_ENG_CLOSURE) | cmp -s - "$(MOE_ENG_STAMP)"; then :; else \
+tmp=$$(mktemp "./$(MOE_ENG_STAMP).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; printf '%s\n' $(MOE_ENG_CLOSURE) > "$$tmp"; chmod 644 "$$tmp"; \
+mv -f -- "$$tmp" "$(MOE_ENG_STAMP)"; trap - EXIT; fi
+endef
+# Publishes at parse time (so a changed list is newer than the object before Make compares mtimes) unless -n/-q was given.
+MOE_STAMP_WRITE := $(if $(MOE_NO_WRITE),,$(MOE_ENG_GOALS))
+MOE_ENG_STAMP_RES := $(if $(MOE_STAMP_WRITE),$(shell $(MOE_STAMP_SH); printf 'MOE_STAMP_OK'))
+ifneq ($(MOE_STAMP_WRITE),)
+ifneq ($(MOE_ENG_STAMP_RES),MOE_STAMP_OK)
+$(error cannot update $(MOE_ENG_STAMP) (diagnostic above); the engine import closure could not be recorded)
+endif
+endif
+# Read-only staleness probe for -n/-q: non-empty when the recorded list differs from the walked one (or the stamp is missing).
+MOE_STAMP_STALE := $(if $(and $(MOE_NO_WRITE),$(MOE_ENG_GOALS)),$(shell printf '%s\n' $(MOE_ENG_CLOSURE) | cmp -s - "$(MOE_ENG_STAMP)" || printf stale))
 
-NVCC_FLAGS := -O3 -std=c++17 -I$(CUDA_INC) $(GENCODE_FLAGS) \
-              --expt-relaxed-constexpr -ftz=false \
-              -Xcompiler -fPIC -Xptxas -v,-O3
+SO_ARCH := libalien_moe_$(ARCH).so
+AR_ARCH := libalien_moe_$(ARCH).a
+OBJS    := amoe_host_engine.o amoe_cu_drv.o moe_plan_leaves.o amoe_gate_abi.o
 
-LDFLAGS      := -L$(CUDA_LIBDIR) -Wl,-rpath,$(CUDA_LIBDIR) -lcudart -lcuda
-NVCC_LDFLAGS := -L$(CUDA_LIBDIR) -Xlinker -rpath,$(CUDA_LIBDIR) -lcudart -lcuda
-OBJ           := amoe_engine_$(ARCH).o
-SO_ARCH       := libalien_moe_$(ARCH).so
-MANIFEST_ARCH := libalien_moe_$(ARCH).manifest.json
-AR_ARCH       := libalien_moe_$(ARCH).a
+ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
+ALIEN_RUN_ABS := $(if $(findstring /,$(ALIEN_RUN)),$(abspath $(ALIEN_RUN)),$(ALIEN_RUN))
+VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
 
-CUH_FILES := $(wildcard *.cuh)
+.PHONY: all check-headers ptx-check test-moe test-moe-gpu cert-moe sanitize-moe bench-moe clean FORCE
 
-.PHONY: all check-loc check-headers check-build-freshness test-moe sanitize-moe bench-moe clean FORCE
+all: check-headers $(SO_ARCH) $(AR_ARCH) libalien_moe.so libalien_moe.a
 
-all: check-loc check-headers $(SO_ARCH) $(MANIFEST_ARCH) $(AR_ARCH) libalien_moe.so amoe_source_manifest.json libalien_moe.a
+check-headers: alien_moe_cuda.h
+	@printf '#include "alien_moe_cuda.h"\nint main(void){return 0;}\n' \
+	  | $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -I. -fsyntax-only -x c -
+	@echo "[PASS] C11 -Wall -Wextra -Werror -pedantic header check (alien_moe_cuda.h)"
 
-check-loc:
-	@for f in $(CUH_FILES); do \
-	  n=$$(wc -l < "$$f"); \
-	  if [ "$$n" -gt 350 ]; then \
-	    echo "FAIL: $$f has $$n lines (> 350 LOC cap)"; exit 1; \
-	  fi; \
-	  echo "OK LOC: $$f ($$n <= 350)"; \
-	done
+moe_plan_leaves.o: moe_plan_leaves.aln $(LEAF_BUILDER) $(ALIEN_DEP) $(VERIFIER_DEP)
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" "$(LEAF_BUILDER)" \
+	  --src moe_plan_leaves.aln --quoted-def xa-amoe-plan-leaves-src --visibility hidden \
+	  --out "$@" --alien "$(ALIEN_DEP)" --verifier "$(VERIFIER_DEP)"
 
-check-headers:
-	@set -euo pipefail; td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-hdr.XXXXXX"); \
-	trap 'rm -rf "$$td"' EXIT; \
-	$(CC) -std=c11 -Wall -Wextra -Werror -fsyntax-only alien_moe_cuda.h; \
-	printf '#include <cuda_runtime.h>\n#include "alien_moe_cuda.h"\n' > "$$td/a.cu"; \
-	printf '#include "alien_moe_cuda.h"\n#include <cuda_runtime.h>\n' > "$$td/b.cu"; \
-	$(NVCC) -std=c++17 -I. -I$(CUDA_INC) -c "$$td/a.cu" -o /dev/null; \
-	$(NVCC) -std=c++17 -I. -I$(CUDA_INC) -c "$$td/b.cu" -o /dev/null; \
-	echo "OK HEADERS: C11 + dual-order NVCC passed"
+amoe_host_engine.o: $(MOE_ENG_SRCS) $(MOE_PTX_SRCS) $(MOE_ENG_CLOSURE) $(MOE_ENG_STAMP) $(ALIEN_DEP)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix amoe_ --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" \
+	  --out-obj "$@" --file amoe_host_engine.aln
 
-SNAPSHOT_STALE := $(shell \
-  if [ ! -f "$(MANIFEST_ARCH)" ] || [ ! -f "$(SO_ARCH)" ]; then echo FORCE; exit 0; fi; \
-  m_src=$$(sed -n 's/^[[:space:]]*"source_manifest_sha256":[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$(MANIFEST_ARCH)" | head -n1); \
-  m_lib=$$(sed -n 's/^[[:space:]]*"library_sha256":[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$(MANIFEST_ARCH)" | head -n1); \
-  l_lib=$$(sha256sum "$(SO_ARCH)" | awk '{print $$1}'); \
-  l_src=$$(for f in $$(printf '%s\n' alien_moe_cuda.h amoe_engine.cu amoe_*.cuh | LC_ALL=C sort -u); do \
-    [ -f "$$f" ] || continue; \
-    h=$$(sha256sum "$$f" | awk '{print $$1}'); \
-    printf '%s:%s\n' "$$f" "$$h"; \
-  done | sha256sum | awk '{print $$1}'); \
-  if [ -z "$$m_src" ] || [ -z "$$m_lib" ] || [ "$$l_src" != "$$m_src" ] || [ "$$l_lib" != "$$m_lib" ]; then echo FORCE; fi)
+# Recreates the stamp when it is missing (`make clean all` deletes the file the parse-time publish just wrote); an existing stamp
+# is never rebuilt here, so its mtime moves only when the path list changes. FORCE appears only for a stale -n/-q comparison.
+$(MOE_ENG_STAMP): $(if $(MOE_STAMP_STALE),FORCE)
+	@$(MOE_STAMP_SH)
 
-$(OBJ) $(SO_ARCH) $(MANIFEST_ARCH) $(AR_ARCH) &: amoe_engine.cu alien_moe_cuda.h $(CUH_FILES) $(SNAPSHOT_STALE)
-	@set -euo pipefail; \
-	snap=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-snap.XXXXXX"); \
-	trap 'chmod -R u+w "$$snap" 2>/dev/null || true; rm -rf "$$snap"' EXIT; \
-	chmod 0700 "$$snap"; \
-	files=$$(printf '%s\n' alien_moe_cuda.h amoe_engine.cu amoe_*.cuh | LC_ALL=C sort -u); \
-	while IFS= read -r f; do \
-	  [ -n "$$f" ] || continue; \
-	  cp -f "$$f" "$$snap/$$f"; \
-	  chmod 0444 "$$snap/$$f"; \
-	done <<< "$$files"; \
-	$(NVCC) $(NVCC_FLAGS) -I"$$snap" -c "$$snap/amoe_engine.cu" -o "$$snap/$(OBJ)" 2>&1 | tee ptxas_$(ARCH).log; \
-	if grep -E '([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill)' ptxas_$(ARCH).log; then \
-	  echo "FAIL: PTXAS register spill or stack frame detected on $(ARCH)!"; exit 1; \
-	fi; \
-	echo "OK PTXAS: 0 bytes stack frame, 0 bytes spill stores/loads on $(ARCH)"; \
-	$(CC) -shared -o "$$snap/$(SO_ARCH)" "$$snap/$(OBJ)" $(LDFLAGS); \
-	ar rcs "$$snap/$(AR_ARCH)" "$$snap/$(OBJ)"; \
-	lib_sha=$$(sha256sum "$$snap/$(SO_ARCH)" | awk '{print $$1}'); \
-	ledger=""; count=0; \
-	while IFS= read -r f; do \
-	  [ -n "$$f" ] || continue; \
-	  h=$$(sha256sum "$$snap/$$f" | awk '{print $$1}'); \
-	  ledger="$${ledger}$${f}:$${h}"$$'\n'; \
-	  count=$$((count + 1)); \
-	done <<< "$$files"; \
-	src_sha=$$(printf '%s' "$$ledger" | sha256sum | awk '{print $$1}'); \
-	{ \
-	  printf '{\n'; \
-	  printf '  "arch": "%s",\n' "$(ARCH)"; \
-	  printf '  "library_name": "%s",\n' "$(SO_ARCH)"; \
-	  printf '  "library_sha256": "%s",\n' "$$lib_sha"; \
-	  printf '  "source_manifest_sha256": "%s",\n' "$$src_sha"; \
-	  printf '  "file_count": %d,\n' "$$count"; \
-	  printf '  "files": {\n'; \
-	  idx=0; \
-	  while IFS= read -r f; do \
-	    [ -n "$$f" ] || continue; \
-	    idx=$$((idx + 1)); \
-	    h=$$(sha256sum "$$snap/$$f" | awk '{print $$1}'); \
-	    if [ "$$idx" -lt "$$count" ]; then \
-	      printf '    "%s": "%s",\n' "$$f" "$$h"; \
-	    else \
-	      printf '    "%s": "%s"\n' "$$f" "$$h"; \
-	    fi; \
-	  done <<< "$$files"; \
-	  printf '  }\n'; \
-	  printf '}\n'; \
-	} > "$$snap/$(MANIFEST_ARCH)"; \
-	mv -f "$$snap/$(OBJ)" "$(OBJ)"; \
-	mv -f "$$snap/$(SO_ARCH)" "$(SO_ARCH)"; \
-	mv -f "$$snap/$(AR_ARCH)" "$(AR_ARCH)"; \
-	mv -f "$$snap/$(MANIFEST_ARCH)" "$(MANIFEST_ARCH)"
+amoe_cu_drv.o: $(HOPPER_DRV)
+	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+	  -DALIEN_H100_DRV_ONLY -c "$(HOPPER_DRV)" -o "$@"
 
-libalien_moe.so: $(SO_ARCH) $(MANIFEST_ARCH) FORCE
-	cp -f $(SO_ARCH) $@
+amoe_gate_abi.o: alien_moe_cuda.h
+	@printf '#include "alien_moe_cuda.h"\n__attribute__((visibility("default"))) int32_t alien_moe_gate_dispatch(AlienMoeEngine *e,const void *x,size_t xb,const void *l,size_t lb,int32_t bf,int32_t nt,float aa,int32_t *ti,size_t tib,float *tw,size_t twb,int32_t *c,size_t cb,int32_t *o,size_t ob,int32_t *sm,size_t smb,float *wp,size_t wpb,void *xp,size_t xpb,float *ax,size_t axb,amoe_stream_t st){AlienMoeGateDispatchArgs a={x,xb,l,lb,bf,nt,aa,0,ti,tib,tw,twb,c,cb,o,ob,sm,smb,wp,wpb,xp,xpb,ax,axb};return alien_moe_gate_dispatch_args(e,&a,st);}\n' \
+	  | $(CC) -std=c11 -O2 -fPIC -Wall -Wextra -Werror -pedantic -I. -x c - -c -o "$@"
 
-amoe_source_manifest.json: $(MANIFEST_ARCH) FORCE
-	cp -f $(MANIFEST_ARCH) $@
+$(AR_ARCH): $(OBJS) amoe_exports.map
+	@set -eu; td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-ar.XXXXXX"); trap 'rm -rf "$$td"' EXIT; \
+	sed -n 's/^[[:space:]]*\(alien_moe_[a-z0-9_]*\);/\1/p' amoe_exports.map > "$$td/keep.syms"; \
+	$(LD) -r $(OBJS) -o "$$td/alien_moe_all.o"; \
+	$(OBJCOPY) --keep-global-symbols="$$td/keep.syms" "$$td/alien_moe_all.o" "$$td/alien_moe_pub.o"; \
+	rm -f "$@"; $(AR) rcs "$@" "$$td/alien_moe_pub.o"
+
+$(SO_ARCH): $(OBJS) amoe_exports.map
+	$(CC) -shared -Wl,-z,nodelete -Wl,-soname,libalien_moe.so \
+	  -Wl,--version-script=amoe_exports.map $(OBJS) \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -L$(CUDA_STUBS) $(CUDA_LIBS) -lpthread -ldl -lm -o $@
+
+# Publishes a build product under its unversioned alias via a same-directory temp file + atomic rename(2), never
+# `cp -f` (which would write THROUGH a pre-existing destination symlink to an unrelated target). An already-identical
+# regular-file alias is left strictly alone (no temp file, no write; only a differing mode is repaired with chmod) so FORCE
+# (needed to follow ARCH switches) never churns its mtime or ctime. Args: src dst mode.
+define publish-alias
+set -eu; src="$(1)"; dst="$(2)"; \
+if [ -d "$$dst" ]; then echo "FAIL: refusing to publish over directory (or symlink to one): $$dst" >&2; exit 1; fi; \
+if [ -f "$$dst" ] && [ ! -L "$$dst" ] && cmp -s -- "$$src" "$$dst"; then \
+  if [ -z "$$(find "$$dst" -perm $(3))" ]; then chmod $(3) "$$dst"; fi; exit 0; fi; \
+tmp=$$(mktemp "./.$$dst.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+cp "$$src" "$$tmp"; chmod $(3) "$$tmp"; mv -f -- "$$tmp" "$$dst"; trap - EXIT
+endef
+
+libalien_moe.so: $(SO_ARCH) FORCE
+	@$(call publish-alias,$(SO_ARCH),$@,755)
 
 libalien_moe.a: $(AR_ARCH) FORCE
-	cp -f $(AR_ARCH) $@
+	@$(call publish-alias,$(AR_ARCH),$@,644)
 
-check-build-freshness:
-	@set -euo pipefail; \
-	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
-	  echo "[SKIP] check-build-freshness: host C compiler ($(CC)) not found"; exit 0; \
+ptx-check: emit_moe_ptx.aln ptxas_check.aln moe_deps.aln $(MOE_PTX_SRCS) $(MOE_PTX_CLOSURE)
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_moe_ptx.aln --verify-all
+	@set -eu; \
+	if [ ! -x "$(PTXAS)" ] && ! command -v "$(PTXAS)" >/dev/null 2>&1; then \
+	  echo "[SKIP] ptxas spill-gate: ptxas not found (static ISA + Oracle 2 + CABI verified)"; exit 0; \
 	fi; \
-	td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-fresh.XXXXXX"); \
-	trap 'rm -rf "$$td"' EXIT; \
-	cp Makefile "$$td/Makefile"; \
-	printf 'int amoe_probe(void);\n' > "$$td/alien_moe_cuda.h"; \
-	printf '#include "amoe_common.cuh"\nint amoe_probe(void) { return AMOE_VAL + AMOE_ARCH_ID; }\n' > "$$td/amoe_engine.cu"; \
-	for f in amoe_*.cuh; do \
-	  if [ "$$f" = "amoe_common.cuh" ]; then printf '#define AMOE_VAL 110\n' > "$$td/$$f"; \
-	  else printf '/* %s */\n' "$$f" > "$$td/$$f"; fi; \
+	td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-ptx.XXXXXX"); trap 'rm -rf "$$td"' EXIT; \
+	i=1; for spec in core:sm_80 sm80_bf16:sm_80 sm80_quant:sm_80 sm90_hopper:sm_90a; do \
+	  mode=$${spec%%:*}; arch=$${spec##*:}; \
+	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_moe_ptx.aln "$$mode" "$$td/m$$i.ptx"; \
+	  "$(PTXAS)" -O3 -arch=$$arch -v "$$td/m$$i.ptx" -o "$$td/m$$i.cubin" > "$$td/m$$i.log" 2>&1; \
+	  i=$$((i + 1)); \
 	done; \
-	printf '#!/usr/bin/env bash\nset -euo pipefail\nsrc=""; out=""; inc=""; aid=1\nwhile [ $$# -gt 0 ]; do case "$$1" in -c) src="$$2"; shift 2;; -o) out="$$2"; shift 2;; -I*) inc="$$inc $$1"; shift;; *compute_90a*) aid=2; shift;; *) shift;; esac; done\n[ "$$out" = "/dev/null" ] && exit 0\ncf="$$(dirname "$$0")/cnt"\nn=$$(cat "$$cf" 2>/dev/null || echo 0); n=$$((n+1)); echo "$$n" > "$$cf"\nif [ "$$n" -eq 1 ]; then printf "#define AMOE_VAL 220\\n" > "$$(dirname "$$0")/amoe_common.cuh"; fi\n$(CC) -O2 -fPIC -DAMOE_ARCH_ID=$$aid -x c $$inc -c "$$src" -o "$$out"\n' > "$$td/fake_nvcc"; \
-	chmod +x "$$td/fake_nvcc"; \
-	mkdir -p "$$td/inc"; touch "$$td/inc/cuda_runtime.h"; \
-	printf '#include <stdio.h>\n#include <dlfcn.h>\nint main(int c,char**v){void*h=dlopen(v[1],RTLD_NOW);int(*fn)(void)=(int(*)(void))dlsym(h,"amoe_probe");printf("%%d\\n",fn());dlclose(h);return 0;}\n' > "$$td/run.c"; \
-	$(CC) -O2 "$$td/run.c" -o "$$td/run" -ldl; \
-	$(MAKE) -s -C "$$td" all ARCH=dual NVCC="$$td/fake_nvcc" CUDA_INC="$$td/inc" LDFLAGS=""; \
-	test "$$("$$td/run" "$$td/libalien_moe_dual.so")" = "112"; \
-	$(MAKE) -s -C "$$td" all ARCH=dual NVCC="$$td/fake_nvcc" CUDA_INC="$$td/inc" LDFLAGS=""; \
-	test "$$("$$td/run" "$$td/libalien_moe_dual.so")" = "222"; \
-	c2=$$(cat "$$td/cnt"); \
-	$(MAKE) -s -C "$$td" all ARCH=dual NVCC="$$td/fake_nvcc" CUDA_INC="$$td/inc" LDFLAGS=""; \
-	c3=$$(cat "$$td/cnt"); test "$$((c3 - c2))" -eq 0; \
-	$(MAKE) -s -C "$$td" all ARCH=sm_80 NVCC="$$td/fake_nvcc" CUDA_INC="$$td/inc" LDFLAGS=""; \
-	test "$$("$$td/run" "$$td/libalien_moe.so")" = "221"; \
-	$(MAKE) -s -C "$$td" all ARCH=dual NVCC="$$td/fake_nvcc" CUDA_INC="$$td/inc" LDFLAGS=""; \
-	test "$$("$$td/run" "$$td/libalien_moe.so")" = "222"; \
-	cmp -s "$$td/amoe_source_manifest.json" "$$td/libalien_moe_dual.manifest.json"; \
-	rm -f "$$td/libalien_moe_dual.manifest.json"; \
-	c4=$$(cat "$$td/cnt"); \
-	$(MAKE) -s -C "$$td" all ARCH=dual NVCC="$$td/fake_nvcc" CUDA_INC="$$td/inc" LDFLAGS=""; \
-	c5=$$(cat "$$td/cnt"); test "$$((c5 - c4))" -eq 1; \
-	echo "OK BUILD-FRESHNESS: mid-compile edit rebuild + no-op + dual->sm_80->dual switch-back + missing-manifest rebuild passed"
+	cat "$$td/m1.log" "$$td/m2.log" "$$td/m3.log" "$$td/m4.log" > "$$td/all.log"; \
+	if grep -iE 'ptxas warning|warning[[:space:]]*:' "$$td/all.log" >/dev/null; then \
+	  echo "FAIL: ptxas emitted warnings:"; grep -iE 'ptxas warning|warning[[:space:]]*:' "$$td/all.log"; exit 1; \
+	fi; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" ptxas_check.aln 62 \
+	  "$$td/m1.ptx" "$$td/m1.log" "$$td/m2.ptx" "$$td/m2.log" "$$td/m3.ptx" "$$td/m3.log" "$$td/m4.ptx" "$$td/m4.log"; \
+	echo "[PASS] ptxas verified all 62 Pure-Alien MoE kernels, each with its own resource line (0 warnings, 0 stack, 0 spills, sm_80 + sm_90a)"
 
-test-moe:
-	@set -euo pipefail; \
-	$(MAKE) check-build-freshness; \
-	if [ ! -x "$(NVCC)" ] || [ ! -f "$(CUDA_INC)/cuda_runtime.h" ]; then \
-	  echo "[SKIP] test-moe: nvcc or cuda_runtime.h not found (set CUDA_HOME)"; exit 0; \
-	fi; \
-	$(MAKE) all ARCH=$(ARCH) CUDA_HOME=$(CUDA_HOME) CUDA_INC=$(CUDA_INC) CUDA_LIBDIR=$(CUDA_LIBDIR) NVCC=$(NVCC); \
-	if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then \
-	  echo "[SKIP] test-moe: CUDA GPU not available on host (build + headers + 0-spill ptxas verified)"; exit 0; \
-	fi; \
-	td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-test.XXXXXX"); \
-	trap 'rm -rf "$$td"' EXIT; \
-	$(NVCC) -O3 -std=c++17 -I. -I$(CUDA_INC) $(GENCODE_FLAGS) \
-	  --expt-relaxed-constexpr -ftz=false -Xcompiler -ffp-contract=off,-fno-fast-math \
-	  ../../../bench/ml/moe/test_alien_moe_cert.cu $(OBJ) \
-	  -o "$$td/test_alien_moe_cert_prod" $(NVCC_LDFLAGS); \
-	$(NVCC) -O3 -std=c++17 -DAMOE_TEST_FAULT_INJECT -I. -I$(CUDA_INC) $(GENCODE_FLAGS) \
-	  --expt-relaxed-constexpr -ftz=false -Xcompiler -fPIC,-ffp-contract=off,-fno-fast-math \
-	  -c amoe_engine.cu -o "$$td/amoe_engine_fi.o"; \
-	$(NVCC) -O3 -std=c++17 -DAMOE_TEST_FAULT_INJECT -I. -I$(CUDA_INC) $(GENCODE_FLAGS) \
-	  --expt-relaxed-constexpr -ftz=false -Xcompiler -ffp-contract=off,-fno-fast-math \
-	  ../../../bench/ml/moe/test_alien_moe_cert.cu "$$td/amoe_engine_fi.o" \
-	  -o "$$td/test_alien_moe_cert_fi" $(NVCC_LDFLAGS); \
-	$(CC) -std=c11 -O2 -Wall -Wextra -I. -I$(CUDA_INC) ../../../bench/ml/moe/test_primary_ctx_interop.c \
-	  $(AR_ARCH) -o "$$td/test_primary_ctx_interop" $(LDFLAGS) -lstdc++ -lm; \
-	$(CC) -std=c11 -O2 -shared -fPIC -pthread -I$(CUDA_INC) ../../../bench/ml/moe/test_zero_alloc_pos_ctrl.c \
-	  -o "$$td/libamoe_pos_ctrl.so" $(LDFLAGS) -lpthread; \
-	$(CC) -std=c11 -O2 -Wall -Wextra -pthread -rdynamic -I. -I$(CUDA_INC) ../../../bench/ml/moe/test_zero_alloc.c \
-	  -L. -Wl,-rpath,"$$(pwd)" -lalien_moe_$(ARCH) -o "$$td/test_zero_alloc" $(LDFLAGS) -ldl -lm -lpthread; \
-	"$$td/test_alien_moe_cert_prod"; \
-	"$$td/test_alien_moe_cert_fi" --only-fi; \
+test-moe: check-headers ptx-check
+	@set -eu; arun="$(ALIEN_RUN_ABS)"; cd ../../.. && "$$arun" --lib-dir lib tests/ml/m39_moe_cuda_pure_aln_test.aln
+
+GENCODE_dual  := -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a
+GENCODE_sm_80 := -gencode arch=compute_80,code=sm_80
+GENCODE_sm_90a := -gencode arch=compute_90a,code=sm_90a
+GENCODE_FLAGS ?= $(GENCODE_$(ARCH))
+BENCH_DIR     := ../../../bench/ml/moe
+CS            ?= $(CUDA_ROOT)/bin/compute-sanitizer
+NVCC_FLAGS    := -O3 -std=c++17 -I. -I"$(CUDA_INC)" $(GENCODE_FLAGS) --expt-relaxed-constexpr -ftz=false \
+                 -Xcompiler -ffp-contract=off,-fno-fast-math
+GPU_LDLIBS    := -L"$(CUDA_LIB)" -L"$(CUDA_STUBS)" $(CUDA_LIBS) -lpthread -ldl -lm
+# The CUDA runtime is linked ONLY into test/bench harnesses that call cuda* runtime APIs, never into libalien_moe.so/.a.
+CUDART_LIBS   ?= -lcudart
+CUDART_LDLIBS := -L"$(CUDA_LIB)" $(CUDART_LIBS)
+ZERO_ALLOC_LDLIBS := $(GPU_LDLIBS) $(CUDART_LDLIBS)
+
+# Prints the value of one Makefile variable (used by tests/ml/m39 to inspect harness link flags without running any recipe).
+print-var-%:
+	@printf '%s\n' '$($*)'
+
+# Shell fragment: cleanly [SKIP] (exit 0, never PASS) when nvcc, cuda_runtime.h, or a CUDA GPU is missing. Arg: target name.
+define gpu-skip-check
+if [ ! -x "$(NVCC)" ] && ! command -v "$(NVCC)" >/dev/null 2>&1; then echo "[SKIP] $(1): nvcc not found"; exit 0; fi; \
+if [ ! -f "$(CUDA_INC)/cuda_runtime.h" ]; then echo "[SKIP] $(1): cuda_runtime.h not found"; exit 0; fi; \
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then echo "[SKIP] $(1): CUDA GPU not available"; exit 0; fi;
+endef
+
+# Shell fragment: builds the live-GPU certification binaries in $$td against the SHIPPED libalien_moe.a and sets cc_maj
+# to logical device 0's compute major. The pure-C interop/zero-alloc tests link only the public C11 ABI.
+define gpu-build-bins
+td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-gpu.XXXXXX"); trap 'rm -rf "$$td"' EXIT; \
+"$(NVCC)" $(NVCC_FLAGS) $(BENCH_DIR)/test_alien_moe_cert.cu libalien_moe.a -o "$$td/test_alien_moe_cert" $(GPU_LDLIBS); \
+$(CC) -std=c11 -O2 -Wall -Wextra -I. -I"$(CUDA_INC)" $(BENCH_DIR)/test_primary_ctx_interop.c libalien_moe.a \
+  -o "$$td/test_primary_ctx_interop" $(GPU_LDLIBS) $(CUDART_LDLIBS); \
+$(CC) -std=c11 -O2 -shared -fPIC -pthread -I"$(CUDA_INC)" $(BENCH_DIR)/test_zero_alloc_pos_ctrl.c \
+  -o "$$td/libamoe_pos_ctrl.so" -L"$(CUDA_LIB)" -L"$(CUDA_STUBS)" $(CUDA_LIBS) $(CUDART_LDLIBS) -lpthread; \
+$(CC) -std=c11 -O2 -Wall -Wextra -pthread -rdynamic -I. -I"$(CUDA_INC)" $(BENCH_DIR)/test_zero_alloc.c \
+  -L. -Wl,-rpath,"$$(pwd)" -lalien_moe_$(ARCH) -o "$$td/test_zero_alloc" $(ZERO_ALLOC_LDLIBS); \
+printf '#include <stdio.h>\n#include <cuda_runtime.h>\nint main(void){int n=0;struct cudaDeviceProp p;if(cudaGetDeviceCount(&n)!=cudaSuccess||n<=0||cudaGetDeviceProperties(&p,0)!=cudaSuccess)return 1;printf("%%d\\n",p.major);return 0;}\n' > "$$td/dev0_cc.c"; \
+$(CC) -std=c11 -O2 -I"$(CUDA_INC)" "$$td/dev0_cc.c" -o "$$td/dev0_cc" $(CUDART_LDLIBS); \
+cc_maj=$$("$$td/dev0_cc"); \
+if [ "$$cc_maj" -ge 9 ]; then \
+  if [ "$(ARCH)" = "sm_80" ]; then echo "FAIL: logical device 0 is Hopper (sm_$${cc_maj}x); use ARCH=dual or ARCH=sm_90a so test_h100_longk_fp8 is not omitted"; exit 1; fi; \
+  "$(NVCC)" -O3 -std=c++17 -I. -I"$(CUDA_INC)" -gencode arch=compute_90a,code=sm_90a --expt-relaxed-constexpr -ftz=false \
+    $(BENCH_DIR)/test_h100_longk_fp8.cu libalien_moe.a -o "$$td/test_h100_longk_fp8" $(GPU_LDLIBS); \
+fi;
+endef
+
+# Live-GPU functional gate: production cert core, primary-context interop, zero-alloc (+ positive control), and on Hopper
+# the H100 Long-K FP8 oracle (K=4096/7168/14336 + within-group cancellation), all against the shipped libalien_moe.
+test-moe-gpu: check-headers
+	@set -euo pipefail; $(call gpu-skip-check,test-moe-gpu) \
+	$(MAKE) all ARCH="$(ARCH)"; \
+	$(call gpu-build-bins) \
+	"$$td/test_alien_moe_cert" --only-core; \
 	"$$td/test_primary_ctx_interop"; \
 	"$$td/test_zero_alloc" "$$td/libamoe_pos_ctrl.so"; \
-	printf '#include <stdio.h>\n#include <cuda_runtime.h>\nint main(void){int n=0;struct cudaDeviceProp p;if(cudaGetDeviceCount(&n)!=cudaSuccess||n<=0||cudaGetDeviceProperties(&p,0)!=cudaSuccess)return 1;printf("%%d\\n",p.major);return 0;}\n' > "$$td/dev0_cc.c"; \
-	$(CC) -std=c11 -O2 -I$(CUDA_INC) "$$td/dev0_cc.c" -o "$$td/dev0_cc" $(LDFLAGS); \
-	cc_maj=$$("$$td/dev0_cc"); \
-	if [ "$$cc_maj" -ge 9 ]; then \
-	  if [ "$(ARCH)" = "sm_80" ]; then \
-	    echo "FAIL: test-moe on Hopper logical device 0 (sm_$${cc_maj}x) requires ARCH=dual or ARCH=sm_90a so test_h100_longk_fp8 is not omitted"; exit 1; \
-	  fi; \
-	  $(NVCC) -O3 -std=c++17 -I. -I$(CUDA_INC) -gencode arch=compute_90a,code=sm_90a \
-	    --expt-relaxed-constexpr -ftz=false ../../../bench/ml/moe/test_h100_longk_fp8.cu \
-	    -L. -Xlinker -rpath,"$$(pwd)" -lalien_moe_$(ARCH) -o "$$td/test_h100_longk_fp8" $(NVCC_LDFLAGS); \
-	  "$$td/test_h100_longk_fp8"; \
-	else \
-	  echo "[SKIP] test_h100_longk_fp8: CUDA logical device 0 is sm_$${cc_maj}x (< sm_90a)"; \
-	fi; \
-	if [ -x "$(ALIEN_BIN)" ]; then \
-	  $(ALIEN_BIN) --lib-dir ../../../lib --file moe_bench.aln \
-	    --link-exe "$$td/moe_bench_aln" --link-lib alien_moe_$(ARCH) --link-lib cudart \
-	    --link-dir . --link-dir "$(CUDA_LIBDIR)"; \
-	  LD_LIBRARY_PATH="$$(pwd):$(CUDA_LIBDIR):$${LD_LIBRARY_PATH:-}" "$$td/moe_bench_aln"; \
-	else \
-	  echo "[SKIP] test-moe (alien FFI): alien binary not found at $(ALIEN_BIN)"; \
-	fi
+	if [ "$$cc_maj" -ge 9 ]; then "$$td/test_h100_longk_fp8"; \
+	else echo "[SKIP] test_h100_longk_fp8: CUDA logical device 0 is sm_$${cc_maj}x (< sm_90a)"; fi; \
+	echo "[PASS] test-moe-gpu (live GPU, shipped libalien_moe.a)"
 
-sanitize-moe:
-	@set -euo pipefail; \
-	if [ ! -x "$(NVCC)" ] || [ ! -f "$(CUDA_INC)/cuda_runtime.h" ] || [ ! -x "$(CS)" ] || ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then \
-	  echo "[SKIP] sanitize-moe: nvcc, cuda_runtime.h, compute-sanitizer, or CUDA GPU not available"; exit 0; \
-	fi; \
-	$(MAKE) all ARCH=$(ARCH) CUDA_HOME=$(CUDA_HOME) CUDA_INC=$(CUDA_INC) CUDA_LIBDIR=$(CUDA_LIBDIR) NVCC=$(NVCC); \
-	td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-cs.XXXXXX"); \
-	trap 'rm -rf "$$td"' EXIT; \
-	$(NVCC) -O3 -std=c++17 -I. -I$(CUDA_INC) $(GENCODE_FLAGS) \
-	  --expt-relaxed-constexpr -ftz=false -Xcompiler -ffp-contract=off,-fno-fast-math \
-	  ../../../bench/ml/moe/test_alien_moe_cert.cu $(OBJ) \
-	  -o "$$td/test_alien_moe_cert_prod" $(NVCC_LDFLAGS); \
-	$(NVCC) -O3 -std=c++17 -DAMOE_TEST_FAULT_INJECT -I. -I$(CUDA_INC) $(GENCODE_FLAGS) \
-	  --expt-relaxed-constexpr -ftz=false -Xcompiler -fPIC,-ffp-contract=off,-fno-fast-math \
-	  -c amoe_engine.cu -o "$$td/amoe_engine_fi.o"; \
-	$(NVCC) -O3 -std=c++17 -DAMOE_TEST_FAULT_INJECT -I. -I$(CUDA_INC) $(GENCODE_FLAGS) \
-	  --expt-relaxed-constexpr -ftz=false -Xcompiler -ffp-contract=off,-fno-fast-math \
-	  ../../../bench/ml/moe/test_alien_moe_cert.cu "$$td/amoe_engine_fi.o" \
-	  -o "$$td/test_alien_moe_cert_fi" $(NVCC_LDFLAGS); \
-	printf '#include <stdio.h>\n#include <cuda_runtime.h>\nint main(void){int n=0;struct cudaDeviceProp p;if(cudaGetDeviceCount(&n)!=cudaSuccess||n<=0||cudaGetDeviceProperties(&p,0)!=cudaSuccess)return 1;printf("%%d\\n",p.major);return 0;}\n' > "$$td/dev0_cc.c"; \
-	$(CC) -std=c11 -O2 -I$(CUDA_INC) "$$td/dev0_cc.c" -o "$$td/dev0_cc" $(LDFLAGS); \
-	cc_maj=$$("$$td/dev0_cc"); \
-	if [ "$$cc_maj" -ge 9 ]; then \
-	  if [ "$(ARCH)" = "sm_80" ]; then \
-	    echo "FAIL: sanitize-moe on Hopper logical device 0 (sm_$${cc_maj}x) requires ARCH=dual or ARCH=sm_90a so test_h100_longk_fp8 is not omitted"; exit 1; \
-	  fi; \
-	  $(NVCC) -O3 -std=c++17 -I. -I$(CUDA_INC) -gencode arch=compute_90a,code=sm_90a \
-	    --expt-relaxed-constexpr -ftz=false ../../../bench/ml/moe/test_h100_longk_fp8.cu \
-	    -L. -Xlinker -rpath,"$$(pwd)" -lalien_moe_$(ARCH) -o "$$td/test_h100_longk_fp8" $(NVCC_LDFLAGS); \
-	fi; \
+# Full live-GPU certification: test-moe-gpu plus the whole production-geometry x dtype x batch cert matrix.
+cert-moe: check-headers
+	@set -euo pipefail; $(call gpu-skip-check,cert-moe) \
+	$(MAKE) all ARCH="$(ARCH)"; \
+	$(call gpu-build-bins) \
+	"$$td/test_alien_moe_cert"; \
+	"$$td/test_primary_ctx_interop"; \
+	"$$td/test_zero_alloc" "$$td/libamoe_pos_ctrl.so"; \
+	if [ "$$cc_maj" -ge 9 ]; then "$$td/test_h100_longk_fp8"; \
+	else echo "[SKIP] test_h100_longk_fp8: CUDA logical device 0 is sm_$${cc_maj}x (< sm_90a)"; fi; \
+	echo "[PASS] cert-moe (live GPU full certification matrix)"
+
+# 4-tool compute-sanitizer sweep (memcheck/racecheck/initcheck/synccheck) over the shipped library; [SKIP] without a sanitizer.
+sanitize-moe: check-headers
+	@set -euo pipefail; $(call gpu-skip-check,sanitize-moe) \
+	if [ ! -x "$(CS)" ] && ! command -v "$(CS)" >/dev/null 2>&1; then echo "[SKIP] sanitize-moe: compute-sanitizer not found"; exit 0; fi; \
+	$(MAKE) all ARCH="$(ARCH)"; \
+	$(call gpu-build-bins) \
 	for tool in memcheck racecheck initcheck synccheck; do \
-	  echo "=== compute-sanitizer --tool $$tool (production libalien_moe_$(ARCH).so) ==="; \
-	  if [ "$$tool" = "racecheck" ] && [ "$$cc_maj" -lt 9 ]; then \
-	    "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_alien_moe_cert_prod" --only-core; \
-	    "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_alien_moe_cert_prod" --prod-model -1 --prod-batch decode; \
-	    for pm in 0 1 2; do \
-	      "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_alien_moe_cert_prod" --prod-model "$$pm" --prod-batch prefill; \
-	    done; \
-	    for pmode in 0 1 2 3 4; do \
-	      "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_alien_moe_cert_prod" --prod-model 3 --prod-batch prefill --prod-mode "$$pmode"; \
-	    done; \
-	  else \
-	    "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_alien_moe_cert_prod"; \
-	  fi; \
-	  echo "=== compute-sanitizer --tool $$tool (fault-inject + barrier-skew) ==="; \
-	  "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_alien_moe_cert_fi" --only-fi; \
-	  if [ "$$cc_maj" -ge 9 ]; then \
-	    echo "=== compute-sanitizer --tool $$tool (H100 Long-K production oracle) ==="; \
-	    "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_h100_longk_fp8"; \
-	  fi; \
-	done
+	  echo "=== compute-sanitizer --tool $$tool (production libalien_moe) ==="; \
+	  "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_alien_moe_cert"; \
+	  if [ "$$cc_maj" -ge 9 ]; then "$(CS)" --tool "$$tool" --error-exitcode 1 "$$td/test_h100_longk_fp8"; fi; \
+	done; \
+	echo "[PASS] sanitize-moe (4 tools, 0 errors)"
 
-bench-moe:
-	@set -euo pipefail; \
-	if [ ! -x "$(NVCC)" ] || [ ! -f "$(CUDA_INC)/cuda_runtime.h" ] || ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then \
-	  echo "[SKIP] bench-moe: nvcc, cuda_runtime.h, or CUDA GPU not available"; exit 0; \
-	fi; \
-	$(MAKE) all ARCH=$(ARCH) CUDA_HOME=$(CUDA_HOME) CUDA_INC=$(CUDA_INC) CUDA_LIBDIR=$(CUDA_LIBDIR) NVCC=$(NVCC); \
-	td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-bench.XXXXXX"); \
-	trap 'rm -rf "$$td"' EXIT; \
-	$(NVCC) -O3 -std=c++17 -I. -I$(CUDA_INC) $(GENCODE_FLAGS) --expt-relaxed-constexpr -ftz=false \
-	  ../../../bench/ml/moe/bench_alien_moe.cu $(OBJ) -o "$$td/bench_alien_moe" $(NVCC_LDFLAGS); \
+bench-moe: check-headers
+	@set -eu; $(call gpu-skip-check,bench-moe) \
+	$(MAKE) all ARCH="$(ARCH)"; \
+	td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-bench.XXXXXX"); trap 'rm -rf "$$td"' EXIT; \
+	"$(NVCC)" $(NVCC_FLAGS) $(BENCH_DIR)/bench_alien_moe.cu libalien_moe.a -o "$$td/bench_alien_moe" $(GPU_LDLIBS); \
 	"$$td/bench_alien_moe"
 
 clean:
-	rm -f *.o *.so *.a ptxas_*.log *.manifest.json amoe_source_manifest.json
+	rm -f *.o *.o.sha256 *.so *.a .moe_plan_leaves.mir .libalien_moe.* $(MOE_ENG_STAMP) $(MOE_ENG_STAMP).*

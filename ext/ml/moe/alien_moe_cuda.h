@@ -143,20 +143,20 @@ enum {
  *    (e.g. cudaDeviceSynchronize() / process teardown) succeeds.
  */
 
-/* Create an AlienMoE engine bound to cfg->device_id primary CUDA context.
- * Workspace clears run on the engine's init stream and synchronize before return;
- * on partial clear failure the init stream is drained before returning AMOE_ERR_CUDA.
- * If draining itself fails, AMOE_ERR_POISONED is returned and the caller must
- * quarantine any external_workspace until confirmed GPU quiescence. */
+/* Create an engine on cfg->device_id's primary CUDA context (retained until destroy). The caller's current context is
+ * restored on every path except: if restoring it (cuCtxSetCurrent) fails, create returns AMOE_ERR_CUDA
+ * (AMOE_ERR_POISONED if the init drain also failed) with no engine, the primary context may stay current, and the caller
+ * must re-establish its own. Engine calls (set_weights, forward, forward_routed, query_fault, gate_dispatch[_args])
+ * return AMOE_ERR_DEVICE_MISMATCH unless the engine's primary context is current and owns any stream; create needs no
+ * current context, last_dispatch_flags never inspects it, destroy binds its own. Init clears drain before return
+ * (AMOE_ERR_CUDA if one fails; if the drain fails AMOE_ERR_POISONED: quarantine external_workspace). */
 int32_t alien_moe_create(
     const AlienMoeConfig *cfg,
     void                 *external_workspace_or_null,
     size_t                workspace_bytes,
     AlienMoeEngine      **out_engine);
 
-/* Bind caller-owned device weight/scale/bias spans (never frees caller buffers).
- * Invalidates previously captured CUDA Graphs referencing old descriptors/spans.
- */
+/* Bind caller-owned device weight/scale/bias spans (never frees caller buffers). */
 int32_t alien_moe_set_weights(
     AlienMoeEngine        *eng,
     const AlienMoeWeights *weights);
@@ -278,7 +278,7 @@ int32_t alien_moe_pack_w4(
     int32_t        in_features,
     amoe_stream_t  stream);
 
-/* Destroy engine, retrying shared_stream quiescence and quarantining on poison. */
+/* Destroy engine; quarantines (leaks) pinned buffers/arena if shared or fault-readback quiescence fails. */
 void alien_moe_destroy(AlienMoeEngine *eng);
 
 #ifdef __cplusplus
