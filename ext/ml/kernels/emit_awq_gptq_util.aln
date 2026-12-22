@@ -1,0 +1,111 @@
+;;; ext/ml/kernels/emit_awq_gptq_util.aln -- Shared Pure-Alien GIR helpers for AWQ/GPTQ W4A16 kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Provides W4T nibble decode via BF16x2 FMA,
+;;; m16n8k16 BF16 tensor-core MMA, NaN-propagating warp max, and OCP FP8-E4M3FN software pack.
+
+(module emit_awq_gptq_util
+  (import ptx_emit_cabi :as cg)
+  (export awq-unroll-n awq-ld-f awq-w4t-decode awq-mma-bf16 awq-warp-max-nan
+          awq-pack-fp8-e4m3fn awq-ldv4-u32 awq-stv4-u32)
+
+  ;; Builds an unrolled list of statements by applying f to indices 0 .. n-1.
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      (reverse acc)
+      (unroll-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; Unrolls statement generator f over 0 .. n-1 into a single c-seq node.
+  (def awq-unroll-n ((n i64) (f any)) -> (list any)
+    (cg/c-seq (unroll-go 0 n f nil)))
+
+  ;; Loads a 128-bit u32x4 vector from global addr-e into reg-array ra[0..3].
+  (def awq-ldv4-u32 ((ra str) (addr-e any)) -> (list any)
+    (cg/c-ldv 'global 'u32 4
+              (list (cg/c-ra-slot ra 0) (cg/c-ra-slot ra 1)
+                    (cg/c-ra-slot ra 2) (cg/c-ra-slot ra 3))
+              addr-e))
+
+  ;; Stores a 128-bit u32x4 vector from reg-array ra[0..3] to global addr-e.
+  (def awq-stv4-u32 ((addr-e any) (ra str)) -> (list any)
+    (cg/c-stv 'global 'u32 4 addr-e
+              (list (cg/c-ra-get 'u32 ra 0) (cg/c-ra-get 'u32 ra 1)
+                    (cg/c-ra-get 'u32 ra 2) (cg/c-ra-get 'u32 ra 3))))
+
+  ;; Loads scalar element idx from ptr-e typed by dt-e (0=f32, 1=bf16, 2=f16) into dst-var.
+  (def awq-ld-f ((dst-var str) (ptr-e any) (idx-e any) (dt-e any)) -> (list any)
+    (cg/c-if (cg/c-cmp 'eq 'u32 dt-e (cg/c-lit 'u32 0))
+      (list (cg/c-set dst-var 'f32
+                      (cg/c-ld 'f32 'global
+                               (cg/c-ptr-add ptr-e (cg/c-binop 'u64 'shl idx-e (cg/c-lit 'u32 2))))))
+      (list
+        (cg/c-let "__ah" 'u16
+                  (cg/c-ld 'u16 'global
+                           (cg/c-ptr-add ptr-e (cg/c-binop 'u64 'shl idx-e (cg/c-lit 'u32 1)))))
+        (cg/c-set dst-var 'f32
+                  (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 dt-e (cg/c-lit 'u32 1))
+                               (cg/c-bf16-to-f32 (cg/c-var 'u16 "__ah"))
+                               (cg/c-f16-to-f32 (cg/c-var 'u16 "__ah")))))))
+
+  ;; Decodes 4 packed 4-bit unsigned nibbles in word-e into two centered (q-8) bf16x2 regs b0, b1.
+  (def awq-w4t-decode ((word-e any) (b0-var str) (b1-var str)) -> (list any)
+    (let* ((m (cg/c-lit 'u32 983055))
+           (c (cg/c-lit 'u32 1124090624))
+           (one (cg/c-lit 'u32 1065369472))
+           (sub8 (cg/c-lit 'u32 3272131336))
+           (t0 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-and word-e m) c))
+           (s (cg/c-binop 'u32 'shr word-e (cg/c-lit 'u32 4)))
+           (t1 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-and s m) c)))
+      (cg/c-seq
+        (list
+          (cg/c-set b0-var 'u32 (cg/c-bf16x2-fma t0 one sub8))
+          (cg/c-set b1-var 'u32 (cg/c-bf16x2-fma t1 one sub8))))))
+
+  ;; Emits mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 accumulating into reg-array ra[base..base+3].
+  (def awq-mma-bf16 ((ra str) (base i64) (a0 any) (a1 any) (a2 any) (a3 any) (b0 any) (b1 any)) -> (list any)
+    (let ((cs (list (cg/c-ra-get 'f32 ra base) (cg/c-ra-get 'f32 ra (fx+ base 1))
+                    (cg/c-ra-get 'f32 ra (fx+ base 2)) (cg/c-ra-get 'f32 ra (fx+ base 3))))
+          (ds (list (cg/c-ra-slot ra base) (cg/c-ra-slot ra (fx+ base 1))
+                    (cg/c-ra-slot ra (fx+ base 2)) (cg/c-ra-slot ra (fx+ base 3)))))
+      (cg/c-mma 'm16n8k16 'bf16 'bf16 'f32 'f32 (list a0 a1 a2 a3) (list b0 b1) cs ds)))
+
+  ;; Reduces f32 variable var across a 32-lane warp with NaN-propagating max.NaN.f32.
+  (def awq-warp-max-nan ((var str)) -> (list any)
+    (let ((xv (cg/c-var 'f32 var)))
+      (cg/c-seq
+        (list
+          (cg/c-set var 'f32 (cg/c-binop 'f32 'max-nan xv (cg/c-shfl 'f32 'bfly xv (cg/c-lit 'u32 16) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))
+          (cg/c-set var 'f32 (cg/c-binop 'f32 'max-nan xv (cg/c-shfl 'f32 'bfly xv (cg/c-lit 'u32 8) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))
+          (cg/c-set var 'f32 (cg/c-binop 'f32 'max-nan xv (cg/c-shfl 'f32 'bfly xv (cg/c-lit 'u32 4) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))
+          (cg/c-set var 'f32 (cg/c-binop 'f32 'max-nan xv (cg/c-shfl 'f32 'bfly xv (cg/c-lit 'u32 2) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))
+          (cg/c-set var 'f32 (cg/c-binop 'f32 'max-nan xv (cg/c-shfl 'f32 'bfly xv (cg/c-lit 'u32 1) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))))))
+
+  ;; Quantizes f32 value x-e by scale sc-e into OCP FP8 E4M3FN byte in u32 dst-var.
+  (def awq-pack-fp8-e4m3fn ((dst-var str) (x-e any) (sc-e any)) -> (list any)
+    (let ((xv (cg/c-var 'f32 "__fp_x")) (vf (cg/c-var 'f32 "__fp_vf"))
+          (u0 (cg/c-var 'u32 "__fp_u0")) (au (cg/c-var 'u32 "__fp_au"))
+          (sg (cg/c-var 'u32 "__fp_sg")) (rn (cg/c-var 'u32 "__fp_rn")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__fp_x" 'f32 x-e)
+          (cg/c-if (cg/c-cmp-u 'nan 'f32 xv xv)
+            (list (cg/c-set dst-var 'u32 (cg/c-lit 'u32 127)))
+            (list
+              (cg/c-let "__fp_vf" 'f32
+                        (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 sc-e (cg/c-lit 'f32 0.0))
+                                     (cg/c-binop 'f32 'div xv sc-e) (cg/c-lit 'f32 0.0)))
+              (cg/c-set "__fp_vf" 'f32 (cg/c-select 'f32 (cg/c-cmp-u 'nan 'f32 vf vf) (cg/c-lit 'f32 0.0) vf))
+              (cg/c-set "__fp_vf" 'f32 (cg/c-binop 'f32 'max (cg/c-lit 'f32 -448.0) (cg/c-binop 'f32 'min (cg/c-lit 'f32 448.0) vf)))
+              (cg/c-let "__fp_u0" 'u32 (cg/c-bitcast 'u32 'f32 vf))
+              (cg/c-let "__fp_sg" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr u0 (cg/c-lit 'u32 24)) (cg/c-lit 'u32 128)))
+              (cg/c-let "__fp_au" 'u32 (cg/c-binop 'u32 'bit-and u0 (cg/c-lit 'u32 2147483647)))
+              (cg/c-let "__fp_sub" 'u32
+                        (cg/c-cvt-round 'rni 'u32 'f32 (cg/c-binop 'f32 'mul (cg/c-bitcast 'f32 'u32 au) (cg/c-lit 'f32 512.0))))
+              (cg/c-let "__fp_rn" 'u32
+                        (cg/c-binop 'u32 'add
+                                    (cg/c-binop 'u32 'add au (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr au (cg/c-lit 'u32 20)) (cg/c-lit 'u32 1)))
+                                    (cg/c-lit 'u32 524287)))
+              (cg/c-let "__fp_nrm" 'u32 (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'sub rn (cg/c-lit 'u32 1006632960)) (cg/c-lit 'u32 20)))
+              (cg/c-set dst-var 'u32
+                        (cg/c-binop 'u32 'bit-or sg
+                                    (cg/c-select 'u32 (cg/c-cmp 'lt 'u32 au (cg/c-lit 'u32 1015021568))
+                                                 (cg/c-var 'u32 "__fp_sub") (cg/c-var 'u32 "__fp_nrm")))))))))))

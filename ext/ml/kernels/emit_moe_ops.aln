@@ -1,0 +1,537 @@
+;;; ext/ml/kernels/emit_moe_ops.aln -- Pure-Alien GIR builders for MoE permute, combine,
+;;; unperm backward, fused SwiGLU forward/backward, and multi-span copy kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Covers 17 of the 24 RT_CUDA_MOE_PTX kernels.
+
+(module emit_moe_ops
+  (import ptx_emit_cabi :as cg)
+  (import emit_moe_util :as mu)
+  (export k-moe-permute k-moe-combine k-moe-unperm-bwd k-moe-swiglu k-moe-swiglu-bwd k-moe-copy-spans)
+
+  ;; Returns suffix string ("f32", "bf16", "f32x4", or "bf16x8") for move kernels.
+  (def- move-suffix ((bf16p bool) (widep bool)) -> str
+    (cond
+      ((and bf16p widep) "bf16x8")
+      (bf16p "bf16")
+      (widep "f32x4")
+      (t "f32")))
+
+  ;; Builds moe_permute_{f32,bf16,f32x4,bf16x8} (token-to-expert permutation scatter).
+  (def k-moe-permute ((bf16p bool) (widep bool)) -> cg/CabiKernel
+    (let* ((w (if widep (if bf16p 8 4) 1))
+           (eb (mu/moe-elem-bytes bf16p))
+           (vb (fx* w eb))
+           (cols (cg/c-var 'u64 "cols")) (i (cg/c-var 'u64 "i"))
+           (r (cg/c-var 'u64 "r")) (c (cg/c-var 'u64 "c"))
+           (dst (cg/c-var 'i32 "dst")) (dim64 (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "dim")))
+           (tk64 (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "topk")))
+           (rts64 (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "routes")))
+           (saddr (cg/c-ptr-add (cg/c-var 'u64 "x")
+                                (cg/c-binop 'u64 'add
+                                            (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'div r tk64) dim64) (cg/c-lit 'u64 eb))
+                                            (cg/c-binop 'u64 'mul c (cg/c-lit 'u64 vb)))))
+           (daddr (cg/c-ptr-add (cg/c-var 'u64 "out")
+                                (cg/c-binop 'u64 'add
+                                            (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 dst) dim64) (cg/c-lit 'u64 eb))
+                                            (cg/c-binop 'u64 'mul c (cg/c-lit 'u64 vb))))))
+      (cg/make-cabikernel
+        (cat "moe_permute_" (move-suffix bf16p widep))
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "map") (cg/cparam-ptr "out")
+              (cg/cparam-scalar "routes" 'i32) (cg/cparam-scalar "topk" 'i32) (cg/cparam-scalar "dim" 'i32))
+        256 nil nil
+        (list
+          (cg/c-reg-array "v" (if bf16p 'u32 'f32) 4)
+          (cg/c-let "cols" 'u64 (cg/c-cast 'u64 'i32 (cg/c-binop 'i32 'div (cg/c-var 'i32 "dim") (cg/c-lit 'i32 w))))
+          (cg/c-let "work" 'u64 (cg/c-binop 'u64 'mul rts64 cols))
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
+          (cg/c-for "i" 'u64
+                    (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x)))
+                    (cg/c-var 'u64 "work") (cg/c-var 'u64 "stride")
+            (list
+              (cg/c-let "r" 'u64 (cg/c-binop 'u64 'div i cols))
+              (cg/c-let "c" 'u64 (cg/c-binop 'u64 'sub i (cg/c-binop 'u64 'mul r cols)))
+              (cg/c-let "dst" 'i32
+                        (cg/c-ld 'i32 'global
+                                 (cg/c-ptr-add (cg/c-var 'u64 "map") (cg/c-binop 'u64 'shl r (cg/c-lit 'u32 2)))))
+              (cg/c-if (cg/c-binop 'bool 'bit-and
+                                   (cg/c-cmp 'ge 'i32 dst (cg/c-lit 'i32 0))
+                                   (cg/c-cmp 'lt 'u64 (cg/c-cast 'u64 'i32 dst) rts64))
+                (if widep
+                  (list (mu/moe-ld-wide bf16p "v" saddr) (mu/moe-st-wide bf16p daddr "v"))
+                  (if bf16p
+                    (list (cg/c-st 'global 'u16 daddr (cg/c-ld 'u16 'global saddr)))
+                    (list (cg/c-st 'global 'f32 daddr (cg/c-ld 'f32 'global saddr)))))
+                nil)))))))
+
+  ;; Emits the inner weighted accumulation step for moe_combine across scalar/wide and f32/bf16.
+  (def- combine-accum-step ((bf16p bool) (widep bool) (saddr any) (wt any)) -> (list any)
+    (cond
+      ((and widep bf16p)
+       (cg/c-seq
+         (list
+           (mu/moe-ld-wide t "v" saddr)
+           (mu/moe-unroll-n 4
+             (lambda ((j i64))
+               (let ((pk (cg/c-ra-get 'u32 "v" j)))
+                 (cg/c-seq
+                   (list
+                     (cg/c-ra-set "acc" 'f32 (fx* 2 j)
+                                  (cg/c-fma 'f32 (cg/c-bf16x2-lo-f32 pk) wt (cg/c-ra-get 'f32 "acc" (fx* 2 j))))
+                     (cg/c-ra-set "acc" 'f32 (fx+ (fx* 2 j) 1)
+                                  (cg/c-fma 'f32 (cg/c-bf16x2-hi-f32 pk) wt (cg/c-ra-get 'f32 "acc" (fx+ (fx* 2 j) 1))))))))))))
+      (widep
+       (cg/c-seq
+         (list
+           (mu/moe-ld-wide nil "v" saddr)
+           (mu/moe-unroll-n 4
+             (lambda ((j i64))
+               (cg/c-ra-set "acc" 'f32 j
+                            (cg/c-fma 'f32 (cg/c-ra-get 'f32 "v" j) wt (cg/c-ra-get 'f32 "acc" j))))))))
+      (t
+       (cg/c-ra-set "acc" 'f32 0
+                    (cg/c-fma 'f32 (mu/moe-load-elem-f32 bf16p saddr) wt (cg/c-ra-get 'f32 "acc" 0))))))
+
+  ;; Emits the final rounded store for moe_combine across scalar/wide and f32/bf16.
+  (def- combine-store-step ((bf16p bool) (widep bool) (daddr any)) -> (list any)
+    (cond
+      ((and widep bf16p)
+       (cg/c-seq
+         (list
+           (mu/moe-unroll-n 4
+             (lambda ((j i64))
+               (cg/c-ra-set "v" 'u32 j
+                            (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "acc" (fx* 2 j))
+                                              (cg/c-ra-get 'f32 "acc" (fx+ (fx* 2 j) 1))))))
+           (mu/moe-st-wide t daddr "v"))))
+      (widep
+       (cg/c-stv 'global 'f32 4 daddr
+                 (list (cg/c-ra-get 'f32 "acc" 0) (cg/c-ra-get 'f32 "acc" 1)
+                       (cg/c-ra-get 'f32 "acc" 2) (cg/c-ra-get 'f32 "acc" 3))))
+      (t (mu/moe-store-elem-f32 bf16p daddr (cg/c-ra-get 'f32 "acc" 0)))))
+
+  ;; Builds moe_combine_{f32,bf16,f32x4,bf16x8} (weighted top-k expert output combine).
+  (def k-moe-combine ((bf16p bool) (widep bool)) -> cg/CabiKernel
+    (let* ((w (if widep (if bf16p 8 4) 1))
+           (eb (mu/moe-elem-bytes bf16p))
+           (vb (fx* w eb))
+           (cols (cg/c-var 'u64 "cols")) (i (cg/c-var 'u64 "i"))
+           (row (cg/c-var 'u64 "row")) (c (cg/c-var 'u64 "c"))
+           (ki (cg/c-var 'i32 "ki")) (r (cg/c-var 'u64 "r"))
+           (src (cg/c-var 'i32 "src")) (wt (cg/c-var 'f32 "wt"))
+           (dim64 (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "dim")))
+           (tk64 (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "topk")))
+           (rts (cg/c-var 'u64 "routes"))
+           (saddr (cg/c-ptr-add (cg/c-var 'u64 "sorted")
+                                (cg/c-binop 'u64 'add
+                                            (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 src) dim64) (cg/c-lit 'u64 eb))
+                                            (cg/c-binop 'u64 'mul c (cg/c-lit 'u64 vb)))))
+           (daddr (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-binop 'u64 'mul i (cg/c-lit 'u64 vb)))))
+      (cg/make-cabikernel
+        (cat "moe_combine_" (move-suffix bf16p widep))
+        (list (cg/cparam-ptr "sorted") (cg/cparam-ptr "map") (cg/cparam-ptr "weights") (cg/cparam-ptr "out")
+              (cg/cparam-scalar "tokens" 'i32) (cg/cparam-scalar "topk" 'i32) (cg/cparam-scalar "dim" 'i32))
+        256 nil nil
+        (list
+          (cg/c-reg-array "acc" 'f32 w)
+          (cg/c-reg-array "v" (if bf16p 'u32 'f32) 4)
+          (cg/c-let "cols" 'u64 (cg/c-cast 'u64 'i32 (cg/c-binop 'i32 'div (cg/c-var 'i32 "dim") (cg/c-lit 'i32 w))))
+          (cg/c-let "routes" 'u64 (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "tokens")) tk64))
+          (cg/c-let "work" 'u64 (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "tokens")) cols))
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
+          (cg/c-for "i" 'u64
+                    (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x)))
+                    (cg/c-var 'u64 "work") (cg/c-var 'u64 "stride")
+            (list
+              (cg/c-let "row" 'u64 (cg/c-binop 'u64 'div i cols))
+              (cg/c-let "c" 'u64 (cg/c-binop 'u64 'sub i (cg/c-binop 'u64 'mul row cols)))
+              (mu/moe-unroll-n w (lambda ((j i64)) (cg/c-ra-set "acc" 'f32 j (cg/c-lit 'f32 0.0))))
+              (cg/c-for "ki" 'i32 (cg/c-lit 'i32 0) (cg/c-var 'i32 "topk") (cg/c-lit 'i32 1)
+                (list
+                  (cg/c-let "r" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul row tk64) (cg/c-cast 'u64 'i32 ki)))
+                  (cg/c-let "src" 'i32
+                            (cg/c-ld 'i32 'global
+                                     (cg/c-ptr-add (cg/c-var 'u64 "map") (cg/c-binop 'u64 'shl r (cg/c-lit 'u32 2)))))
+                  (cg/c-if (cg/c-binop 'bool 'bit-and
+                                       (cg/c-cmp 'ge 'i32 src (cg/c-lit 'i32 0))
+                                       (cg/c-cmp 'lt 'u64 (cg/c-cast 'u64 'i32 src) rts))
+                    (list
+                      (cg/c-let "wt" 'f32 (cg/c-lit 'f32 1.0))
+                      (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "weights") (cg/c-lit 'u64 0))
+                        (list (cg/c-set "wt" 'f32
+                                        (cg/c-ld 'f32 'global
+                                                 (cg/c-ptr-add (cg/c-var 'u64 "weights")
+                                                               (cg/c-binop 'u64 'shl r (cg/c-lit 'u32 2))))))
+                        nil)
+                      (combine-accum-step bf16p widep saddr wt))
+                    nil)))
+              (combine-store-step bf16p widep daddr)))))))
+
+  ;; Emits one vector or scalar column step of moe_unperm_bwd.
+  (def- unperm-bwd-col-step ((bf16p bool) (widep bool) (dy-a any) (xs-a any) (dx-a any) (wt any)) -> (list any)
+    (let ((dot (cg/c-var 'f32 "dot")))
+      (cond
+        ((and widep bf16p)
+         (cg/c-seq
+           (list
+             (mu/moe-ld-wide t "dyv" dy-a)
+             (mu/moe-ld-wide t "xv" xs-a)
+             (mu/moe-unroll-n 4
+               (lambda ((j i64))
+                 (let ((dpk (cg/c-ra-get 'u32 "dyv" j)) (xpk (cg/c-ra-get 'u32 "xv" j)))
+                   (cg/c-seq
+                     (list
+                       (cg/c-let "g0" 'f32 (cg/c-bf16x2-lo-f32 dpk))
+                       (cg/c-let "g1" 'f32 (cg/c-bf16x2-hi-f32 dpk))
+                       (cg/c-set "dot" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "g0") (cg/c-bf16x2-lo-f32 xpk) dot))
+                       (cg/c-set "dot" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "g1") (cg/c-bf16x2-hi-f32 xpk) dot))
+                       (cg/c-ra-set "dxv" 'u32 j
+                                    (cg/c-pack-bf16x2 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g0") wt)
+                                                      (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g1") wt))))))))
+             (mu/moe-st-wide t dx-a "dxv"))))
+        (widep
+         (cg/c-seq
+           (list
+             (mu/moe-ld-wide nil "dyv" dy-a)
+             (mu/moe-ld-wide nil "xv" xs-a)
+             (mu/moe-unroll-n 4
+               (lambda ((j i64))
+                 (let ((gv (cg/c-ra-get 'f32 "dyv" j)))
+                   (cg/c-seq
+                     (list
+                       (cg/c-set "dot" 'f32 (cg/c-fma 'f32 gv (cg/c-ra-get 'f32 "xv" j) dot))
+                       (cg/c-ra-set "dxv" 'f32 j (cg/c-binop 'f32 'mul gv wt)))))))
+             (mu/moe-st-wide nil dx-a "dxv"))))
+        (t
+         (cg/c-seq
+           (list
+             (cg/c-let "g0" 'f32 (mu/moe-load-elem-f32 bf16p dy-a))
+             (cg/c-set "dot" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "g0") (mu/moe-load-elem-f32 bf16p xs-a) dot))
+             (mu/moe-store-elem-f32 bf16p dx-a (cg/c-binop 'f32 'mul (cg/c-var 'f32 "g0") wt))))))))
+
+  ;; Builds moe_unperm_bwd_{f32,bf16,f32x4,bf16x8} (fused dsorted scatter + dweights dot product).
+  (def k-moe-unperm-bwd ((bf16p bool) (widep bool)) -> cg/CabiKernel
+    (let* ((w (if widep (if bf16p 8 4) 1))
+           (eb (mu/moe-elem-bytes bf16p))
+           (vb (fx* w eb))
+           (ty (if bf16p 'u32 'f32))
+           (tid (cg/c-var 'i32 "tid")) (lane (cg/c-var 'i32 "lane"))
+           (warp (cg/c-var 'i32 "warp")) (db (cg/c-var 'u32 "dots_base"))
+           (r (cg/c-var 'i64 "r")) (c (cg/c-var 'i64 "c"))
+           (tgt (cg/c-var 'i32 "target")) (wt (cg/c-var 'f32 "wt"))
+           (tbase (cg/c-var 'u64 "tbase")) (sbase (cg/c-var 'u64 "sbase"))
+           (coff (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i64 c) (cg/c-lit 'u64 vb))))
+      (cg/make-cabikernel
+        (cat "moe_unperm_bwd_" (move-suffix bf16p widep))
+        (list (cg/cparam-ptr "dy") (cg/cparam-ptr "sorted") (cg/cparam-ptr "map")
+              (cg/cparam-ptr "weights") (cg/cparam-ptr "dsorted") (cg/cparam-ptr "dweights")
+              (cg/cparam-scalar "routes" 'i32) (cg/cparam-scalar "topk" 'i32) (cg/cparam-scalar "dim" 'i32))
+        128 nil
+        (list (cg/csmem-static "dots" 4 16))
+        (list
+          (cg/c-reg-array "dyv" ty 4)
+          (cg/c-reg-array "xv" ty 4)
+          (cg/c-reg-array "dxv" ty 4)
+          (cg/c-let "dots_base" 'u32 (cg/c-smem-base "dots"))
+          (cg/c-let "cols" 'i64 (cg/c-cast 'i64 'i32 (cg/c-binop 'i32 'div (cg/c-var 'i32 "dim") (cg/c-lit 'i32 w))))
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-let "lane" 'i32 (cg/c-binop 'i32 'bit-and tid (cg/c-lit 'i32 31)))
+          (cg/c-let "warp" 'i32 (cg/c-binop 'i32 'shr tid (cg/c-lit 'u32 5)))
+          (cg/c-for "r" 'i64 (cg/c-cast 'i64 'u32 (cg/c-coord 'bid-x))
+                    (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "routes"))
+                    (cg/c-cast 'i64 'u32 (cg/c-coord 'gdim-x))
+            (list
+              (cg/c-let "target" 'i32
+                        (cg/c-ld 'i32 'global
+                                 (cg/c-ptr-add (cg/c-var 'u64 "map")
+                                               (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 r) (cg/c-lit 'u32 2)))))
+              (cg/c-let "dot" 'f32 (cg/c-lit 'f32 0.0))
+              (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-cast 'u32 'i32 tgt) (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "routes")))
+                (list
+                  (cg/c-let "wt" 'f32
+                            (cg/c-ld 'f32 'global
+                                     (cg/c-ptr-add (cg/c-var 'u64 "weights")
+                                                   (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 r) (cg/c-lit 'u32 2)))))
+                  (cg/c-let "tbase" 'u64
+                            (cg/c-binop 'u64 'mul
+                                        (cg/c-binop 'u64 'mul
+                                                    (cg/c-cast 'u64 'i64 (cg/c-binop 'i64 'div r (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "topk"))))
+                                                    (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "dim")))
+                                        (cg/c-lit 'u64 eb)))
+                  (cg/c-let "sbase" 'u64
+                            (cg/c-binop 'u64 'mul
+                                        (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 tgt)
+                                                    (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "dim")))
+                                        (cg/c-lit 'u64 eb)))
+                  (cg/c-for "c" 'i64 (cg/c-cast 'i64 'i32 tid) (cg/c-var 'i64 "cols")
+                            (cg/c-cast 'i64 'u32 (cg/c-coord 'bdim-x))
+                    (list (unperm-bwd-col-step bf16p widep
+                                               (cg/c-ptr-add (cg/c-var 'u64 "dy") (cg/c-binop 'u64 'add tbase coff))
+                                               (cg/c-ptr-add (cg/c-var 'u64 "sorted") (cg/c-binop 'u64 'add sbase coff))
+                                               (cg/c-ptr-add (cg/c-var 'u64 "dsorted") (cg/c-binop 'u64 'add sbase coff))
+                                               wt))))
+                nil)
+              (cg/c-warp-sum-f32 "dot")
+              (cg/c-if (cg/c-cmp 'eq 'i32 lane (cg/c-lit 'i32 0))
+                (list (cg/c-st 'shared 'f32
+                               (cg/c-binop 'u32 'add db (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 warp) (cg/c-lit 'u32 2)))
+                               (cg/c-var 'f32 "dot")))
+                nil)
+              (cg/c-sync 0)
+              (cg/c-if (cg/c-cmp 'eq 'i32 tid (cg/c-lit 'i32 0))
+                (list (cg/c-st 'global 'f32
+                               (cg/c-ptr-add (cg/c-var 'u64 "dweights")
+                                             (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 r) (cg/c-lit 'u32 2)))
+                               (cg/c-binop 'f32 'add
+                                           (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared db)
+                                                       (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add db (cg/c-lit 'u32 4))))
+                                           (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add db (cg/c-lit 'u32 8)))
+                                                       (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add db (cg/c-lit 'u32 12)))))))
+                nil)
+              (cg/c-sync 0)))))))
+
+  ;; Computes one SwiGLU forward element: round(round(g / (1 + exp(-g))) * u).
+  (def- swiglu-elem ((bf16p bool) (g-e any) (u-e any)) -> any
+    (let* ((denom (cg/c-binop 'f32 'add (cg/c-lit 'f32 1.0) (cg/c-expf-fast (cg/c-unop 'f32 'neg g-e))))
+           (silu (mu/moe-round-f32 bf16p (cg/c-binop 'f32 'div g-e denom))))
+      (cg/c-binop 'f32 'mul silu u-e)))
+
+  ;; Emits the vectorized SwiGLU forward loop body for index variable iv of type ity ('u32 or 'u64).
+  (def- swiglu-vec-body ((bf16p bool) (ity sym)) -> (list any)
+    (let* ((iv (cg/c-var ity "iv"))
+           (vh (if (eq ity 'u32) (cg/c-var 'u32 "vh") (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "vh"))))
+           (vh64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "vh")))
+           (row (cg/c-var ity "row")) (col (cg/c-var ity "col"))
+           (row64 (if (eq ity 'u32) (cg/c-cast 'u64 'u32 row) row))
+           (col64 (if (eq ity 'u32) (cg/c-cast 'u64 'u32 col) col))
+           (iv64 (if (eq ity 'u32) (cg/c-cast 'u64 'u32 iv) iv))
+           (gidx (cg/c-var 'u64 "gidx"))
+           (ga (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'shl gidx (cg/c-lit 'u32 4))))
+           (ua (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add gidx vh64) (cg/c-lit 'u32 4))))
+           (aa (cg/c-ptr-add (cg/c-var 'u64 "act") (cg/c-binop 'u64 'shl iv64 (cg/c-lit 'u32 4)))))
+      (list
+        (cg/c-let "row" ity (cg/c-binop ity 'div iv vh))
+        (cg/c-let "col" ity (cg/c-binop ity 'sub iv (cg/c-binop ity 'mul row vh)))
+        (cg/c-let "gidx" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul row64 (cg/c-binop 'u64 'shl vh64 (cg/c-lit 'u32 1))) col64))
+        (mu/moe-ld-wide bf16p "gv" ga)
+        (mu/moe-ld-wide bf16p "uv" ua)
+        (mu/moe-unroll-n 4
+          (lambda ((j i64))
+            (if bf16p
+              (let ((gp (cg/c-ra-get 'u32 "gv" j)) (up (cg/c-ra-get 'u32 "uv" j)))
+                (cg/c-ra-set "av" 'u32 j
+                             (cg/c-pack-bf16x2 (swiglu-elem t (cg/c-bf16x2-lo-f32 gp) (cg/c-bf16x2-lo-f32 up))
+                                               (swiglu-elem t (cg/c-bf16x2-hi-f32 gp) (cg/c-bf16x2-hi-f32 up)))))
+              (cg/c-ra-set "av" 'f32 j (swiglu-elem nil (cg/c-ra-get 'f32 "gv" j) (cg/c-ra-get 'f32 "uv" j))))))
+        (mu/moe-st-wide bf16p aa "av"))))
+
+  ;; Builds moe_swiglu_f32 or moe_swiglu_bf16 (128-bit vectorized fast path + scalar fallback).
+  (def k-moe-swiglu ((bf16p bool)) -> cg/CabiKernel
+    (let* ((w (if bf16p 8 4)) (eb (mu/moe-elem-bytes bf16p)) (ty (if bf16p 'u32 'f32))
+           (hid (cg/c-var 'i32 "hidden")) (hid64 (cg/c-cast 'u64 'i32 hid))
+           (tid (cg/c-var 'u64 "tid")) (st (cg/c-var 'u64 "stride"))
+           (nv (cg/c-var 'u64 "nv")) (i (cg/c-var 'u64 "i"))
+           (row (cg/c-var 'u64 "row")) (gate (cg/c-var 'u64 "gate")))
+      (cg/make-cabikernel
+        (if bf16p "moe_swiglu_bf16" "moe_swiglu_f32")
+        (list (cg/cparam-ptr "gu") (cg/cparam-ptr "act")
+              (cg/cparam-scalar "n" 'u64) (cg/cparam-scalar "hidden" 'i32))
+        256 nil nil
+        (list
+          (cg/c-reg-array "gv" ty 4) (cg/c-reg-array "uv" ty 4) (cg/c-reg-array "av" ty 4)
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
+          (cg/c-let "tid" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                           (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-if (cg/c-binop 'bool 'bit-and
+                               (cg/c-cmp 'eq 'i32 (cg/c-binop 'i32 'bit-and hid (cg/c-lit 'i32 (fx- w 1))) (cg/c-lit 'i32 0))
+                               (cg/c-cmp 'eq 'u64
+                                         (cg/c-binop 'u64 'bit-and
+                                                     (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "gu") (cg/c-var 'u64 "act"))
+                                                     (cg/c-lit 'u64 15))
+                                         (cg/c-lit 'u64 0)))
+            (list
+              (cg/c-let "vh" 'u32 (cg/c-cast 'u32 'i32 (cg/c-binop 'i32 'div hid (cg/c-lit 'i32 w))))
+              (cg/c-let "nv" 'u64 (cg/c-binop 'u64 'div (cg/c-var 'u64 "n") (cg/c-lit 'u64 w)))
+              (cg/c-if (cg/c-cmp 'le 'u64 nv (cg/c-lit 'u64 4294967295))
+                (list (cg/c-for "iv" 'u32 (cg/c-cast 'u32 'u64 tid) (cg/c-cast 'u32 'u64 nv) (cg/c-cast 'u32 'u64 st)
+                                (swiglu-vec-body bf16p 'u32)))
+                (list (cg/c-for "iv" 'u64 tid nv st (swiglu-vec-body bf16p 'u64))))
+              (cg/c-return))
+            nil)
+          (cg/c-for "i" 'u64 tid (cg/c-var 'u64 "n") st
+            (list
+              (cg/c-let "row" 'u64 (cg/c-binop 'u64 'div i hid64))
+              (cg/c-let "gate" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul row (cg/c-binop 'u64 'shl hid64 (cg/c-lit 'u32 1)))
+                                                (cg/c-binop 'u64 'sub i (cg/c-binop 'u64 'mul row hid64))))
+              (cg/c-let "gv0" 'f32 (mu/moe-load-elem-f32 bf16p (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'mul gate (cg/c-lit 'u64 eb)))))
+              (cg/c-let "uv0" 'f32 (mu/moe-load-elem-f32 bf16p
+                                     (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'add gate hid64) (cg/c-lit 'u64 eb)))))
+              (mu/moe-store-elem-f32 bf16p
+                                     (cg/c-ptr-add (cg/c-var 'u64 "act") (cg/c-binop 'u64 'mul i (cg/c-lit 'u64 eb)))
+                                     (swiglu-elem bf16p (cg/c-var 'f32 "gv0") (cg/c-var 'f32 "uv0")))))))))
+
+  ;; Computes SwiGLU backward (og, ou) into named f32 vars og-v and ou-v with exact bf16 rounding.
+  (def- swiglu-bwd-elem ((bf16p bool) (g-e any) (u-e any) (dy-e any) (og-v str) (ou-v str)) -> (list any)
+    (let ((gv (cg/c-var 'f32 "__sg_g")) (dyv (cg/c-var 'f32 "__sg_dy"))
+          (den (cg/c-var 'f32 "__sg_den")) (sig (cg/c-var 'f32 "__sg_sig"))
+          (sil (cg/c-var 'f32 "__sg_sil")) (dgs (cg/c-var 'f32 "__sg_dgs")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__sg_g" 'f32 g-e)
+          (cg/c-let "__sg_dy" 'f32 dy-e)
+          (cg/c-let "__sg_den" 'f32 (cg/c-binop 'f32 'add (cg/c-lit 'f32 1.0) (cg/c-expf-fast (cg/c-unop 'f32 'neg gv))))
+          (cg/c-let "__sg_sig" 'f32 (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) den))
+          (cg/c-let "__sg_sil" 'f32 (mu/moe-round-f32 bf16p (cg/c-binop 'f32 'div gv den)))
+          (cg/c-let "__sg_dgs" 'f32 (mu/moe-round-f32 bf16p (cg/c-binop 'f32 'mul dyv u-e)))
+          (cg/c-set og-v 'f32
+                    (cg/c-binop 'f32 'mul dgs
+                                (cg/c-binop 'f32 'mul sig
+                                            (cg/c-fma 'f32 gv (cg/c-binop 'f32 'sub (cg/c-lit 'f32 1.0) sig)
+                                                      (cg/c-lit 'f32 1.0)))))
+          (cg/c-set ou-v 'f32 (cg/c-binop 'f32 'mul dyv sil))))))
+
+  ;; Emits the vectorized SwiGLU backward loop body for index variable iv of type ity ('u32 or 'u64).
+  (def- swiglu-bwd-vec-body ((bf16p bool) (ity sym)) -> (list any)
+    (let* ((iv (cg/c-var ity "iv"))
+           (vh (if (eq ity 'u32) (cg/c-var 'u32 "vh") (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "vh"))))
+           (vh64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "vh")))
+           (row (cg/c-var ity "row")) (col (cg/c-var ity "col"))
+           (row64 (if (eq ity 'u32) (cg/c-cast 'u64 'u32 row) row))
+           (col64 (if (eq ity 'u32) (cg/c-cast 'u64 'u32 col) col))
+           (iv64 (if (eq ity 'u32) (cg/c-cast 'u64 'u32 iv) iv))
+           (gidx (cg/c-var 'u64 "gidx"))
+           (ga (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'shl gidx (cg/c-lit 'u32 4))))
+           (ua (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'add gidx vh64) (cg/c-lit 'u32 4))))
+           (da (cg/c-ptr-add (cg/c-var 'u64 "dact") (cg/c-binop 'u64 'shl iv64 (cg/c-lit 'u32 4)))))
+      (list
+        (cg/c-let "row" ity (cg/c-binop ity 'div iv vh))
+        (cg/c-let "col" ity (cg/c-binop ity 'sub iv (cg/c-binop ity 'mul row vh)))
+        (cg/c-let "gidx" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul row64 (cg/c-binop 'u64 'shl vh64 (cg/c-lit 'u32 1))) col64))
+        (mu/moe-ld-wide bf16p "gv" ga)
+        (mu/moe-ld-wide bf16p "uv" ua)
+        (mu/moe-ld-wide bf16p "dv" da)
+        (mu/moe-unroll-n 4
+          (lambda ((j i64))
+            (if bf16p
+              (let ((gp (cg/c-ra-get 'u32 "gv" j)) (up (cg/c-ra-get 'u32 "uv" j)) (dp (cg/c-ra-get 'u32 "dv" j)))
+                (cg/c-seq
+                  (list
+                    (swiglu-bwd-elem t (cg/c-bf16x2-lo-f32 gp) (cg/c-bf16x2-lo-f32 up) (cg/c-bf16x2-lo-f32 dp) "og0" "ou0")
+                    (swiglu-bwd-elem t (cg/c-bf16x2-hi-f32 gp) (cg/c-bf16x2-hi-f32 up) (cg/c-bf16x2-hi-f32 dp) "og1" "ou1")
+                    (cg/c-ra-set "ogv" 'u32 j (cg/c-pack-bf16x2 (cg/c-var 'f32 "og0") (cg/c-var 'f32 "og1")))
+                    (cg/c-ra-set "ouv" 'u32 j (cg/c-pack-bf16x2 (cg/c-var 'f32 "ou0") (cg/c-var 'f32 "ou1"))))))
+              (cg/c-seq
+                (list
+                  (swiglu-bwd-elem nil (cg/c-ra-get 'f32 "gv" j) (cg/c-ra-get 'f32 "uv" j) (cg/c-ra-get 'f32 "dv" j) "og0" "ou0")
+                  (cg/c-ra-set "ogv" 'f32 j (cg/c-var 'f32 "og0"))
+                  (cg/c-ra-set "ouv" 'f32 j (cg/c-var 'f32 "ou0")))))))
+        (mu/moe-st-wide bf16p ga "ogv")
+        (mu/moe-st-wide bf16p ua "ouv"))))
+
+  ;; Builds moe_swiglu_bwd_f32 or moe_swiglu_bwd_bf16 (in-place SwiGLU gradient on gu).
+  (def k-moe-swiglu-bwd ((bf16p bool)) -> cg/CabiKernel
+    (let* ((w (if bf16p 8 4)) (eb (mu/moe-elem-bytes bf16p)) (ty (if bf16p 'u32 'f32))
+           (hid (cg/c-var 'i32 "hidden")) (hid64 (cg/c-cast 'u64 'i32 hid))
+           (tid (cg/c-var 'u64 "tid")) (st (cg/c-var 'u64 "stride"))
+           (nv (cg/c-var 'u64 "nv")) (i (cg/c-var 'u64 "i"))
+           (row (cg/c-var 'u64 "row")) (gate (cg/c-var 'u64 "gate")))
+      (cg/make-cabikernel
+        (if bf16p "moe_swiglu_bwd_bf16" "moe_swiglu_bwd_f32")
+        (list (cg/cparam-ptr "gu") (cg/cparam-ptr "dact")
+              (cg/cparam-scalar "n" 'u64) (cg/cparam-scalar "hidden" 'i32))
+        256 nil nil
+        (list
+          (cg/c-reg-array "gv" ty 4) (cg/c-reg-array "uv" ty 4) (cg/c-reg-array "dv" ty 4)
+          (cg/c-reg-array "ogv" ty 4) (cg/c-reg-array "ouv" ty 4)
+          (cg/c-let "og0" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "ou0" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "og1" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "ou1" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
+          (cg/c-let "tid" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                           (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-if (cg/c-binop 'bool 'bit-and
+                               (cg/c-cmp 'eq 'i32 (cg/c-binop 'i32 'bit-and hid (cg/c-lit 'i32 (fx- w 1))) (cg/c-lit 'i32 0))
+                               (cg/c-cmp 'eq 'u64
+                                         (cg/c-binop 'u64 'bit-and
+                                                     (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "gu") (cg/c-var 'u64 "dact"))
+                                                     (cg/c-lit 'u64 15))
+                                         (cg/c-lit 'u64 0)))
+            (list
+              (cg/c-let "vh" 'u32 (cg/c-cast 'u32 'i32 (cg/c-binop 'i32 'div hid (cg/c-lit 'i32 w))))
+              (cg/c-let "nv" 'u64 (cg/c-binop 'u64 'div (cg/c-var 'u64 "n") (cg/c-lit 'u64 w)))
+              (cg/c-if (cg/c-cmp 'le 'u64 nv (cg/c-lit 'u64 4294967295))
+                (list (cg/c-for "iv" 'u32 (cg/c-cast 'u32 'u64 tid) (cg/c-cast 'u32 'u64 nv) (cg/c-cast 'u32 'u64 st)
+                                (swiglu-bwd-vec-body bf16p 'u32)))
+                (list (cg/c-for "iv" 'u64 tid nv st (swiglu-bwd-vec-body bf16p 'u64))))
+              (cg/c-return))
+            nil)
+          (cg/c-for "i" 'u64 tid (cg/c-var 'u64 "n") st
+            (list
+              (cg/c-let "row" 'u64 (cg/c-binop 'u64 'div i hid64))
+              (cg/c-let "gate" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul row (cg/c-binop 'u64 'shl hid64 (cg/c-lit 'u32 1)))
+                                                (cg/c-binop 'u64 'sub i (cg/c-binop 'u64 'mul row hid64))))
+              (cg/c-let "ga" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'mul gate (cg/c-lit 'u64 eb))))
+              (cg/c-let "ua" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "gu") (cg/c-binop 'u64 'mul (cg/c-binop 'u64 'add gate hid64) (cg/c-lit 'u64 eb))))
+              (swiglu-bwd-elem bf16p
+                               (mu/moe-load-elem-f32 bf16p (cg/c-var 'u64 "ga"))
+                               (mu/moe-load-elem-f32 bf16p (cg/c-var 'u64 "ua"))
+                               (mu/moe-load-elem-f32 bf16p (cg/c-ptr-add (cg/c-var 'u64 "dact") (cg/c-binop 'u64 'mul i (cg/c-lit 'u64 eb))))
+                               "og0" "ou0")
+              (mu/moe-store-elem-f32 bf16p (cg/c-var 'u64 "ga") (cg/c-var 'f32 "og0"))
+              (mu/moe-store-elem-f32 bf16p (cg/c-var 'u64 "ua") (cg/c-var 'f32 "ou0"))))))))
+
+  ;; Builds moe_copy_spans (by-value RtMoeSpanList schedule copy/zero with 128-bit fast path).
+  (def k-moe-copy-spans () -> cg/CabiKernel
+    (let* ((off (cg/c-var 'u64 "off")) (src (cg/c-var 'u64 "src"))
+           (dst (cg/c-var 'u64 "dst")) (nb (cg/c-var 'u64 "bytes"))
+           (clr (cg/c-var 'bool "clear")) (first (cg/c-var 'u64 "first"))
+           (st (cg/c-var 'u64 "stride")) (i (cg/c-var 'u64 "i"))
+           (src-al (cg/c-select 'u64 clr (cg/c-lit 'u64 0) src))
+           (al16 (cg/c-cmp 'eq 'u64
+                           (cg/c-binop 'u64 'bit-and
+                                       (cg/c-binop 'u64 'bit-or (cg/c-binop 'u64 'bit-or dst nb) src-al)
+                                       (cg/c-lit 'u64 15))
+                           (cg/c-lit 'u64 0))))
+      (cg/make-cabikernel
+        "moe_copy_spans"
+        (list (cg/cparam-struct "list" 8 3168))
+        256 nil nil
+        (list
+          (cg/c-reg-array "v" 'u32 4)
+          (cg/c-let "off" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-y) (cg/c-lit 'u32 24)))
+          (cg/c-let "src" 'u64 (cg/c-param-ld-dyn 'u64 "list" off))
+          (cg/c-let "dst" 'u64 (cg/c-param-ld-dyn 'u64 "list" (cg/c-binop 'u64 'add off (cg/c-lit 'u64 8))))
+          (cg/c-let "bytes" 'u64 (cg/c-param-ld-dyn 'u64 "list" (cg/c-binop 'u64 'add off (cg/c-lit 'u64 16))))
+          (cg/c-let "first" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                                             (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
+          (cg/c-let "clear" 'bool (cg/c-cmp 'eq 'u64 src (cg/c-lit 'u64 (cons 4294967295 4294967295))))
+          (cg/c-if al16
+            (list
+              (cg/c-let "n16" 'u64 (cg/c-binop 'u64 'shr nb (cg/c-lit 'u32 4)))
+              (cg/c-if clr
+                (list
+                  (cg/c-for "i" 'u64 first (cg/c-var 'u64 "n16") st
+                    (list (cg/c-stv 'global 'u32 4
+                                    (cg/c-ptr-add dst (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 4)))
+                                    (list (cg/c-lit 'u32 0) (cg/c-lit 'u32 0)
+                                          (cg/c-lit 'u32 0) (cg/c-lit 'u32 0))))))
+                (list
+                  (cg/c-for "i" 'u64 first (cg/c-var 'u64 "n16") st
+                    (list
+                      (mu/moe-ld-wide t "v" (cg/c-ptr-add src (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 4))))
+                      (mu/moe-st-wide t (cg/c-ptr-add dst (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 4))) "v"))))))
+            (list
+              (cg/c-let "n2" 'u64 (cg/c-binop 'u64 'shr nb (cg/c-lit 'u32 1)))
+              (cg/c-if clr
+                (list
+                  (cg/c-for "i" 'u64 first (cg/c-var 'u64 "n2") st
+                    (list (cg/c-st 'global 'u16
+                                   (cg/c-ptr-add dst (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 1)))
+                                   (cg/c-lit 'u16 0)))))
+                (list
+                  (cg/c-for "i" 'u64 first (cg/c-var 'u64 "n2") st
+                    (list (cg/c-st 'global 'u16
+                                   (cg/c-ptr-add dst (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 1)))
+                                   (cg/c-ld 'u16 'global
+                                            (cg/c-ptr-add src (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 1))))))))))))))))

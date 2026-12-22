@@ -553,7 +553,8 @@
                               (cg/c-cp-commit) (cg/c-cp-wait 1))
                         (list (cg/c-cp-wait 0)))
                       (cg/c-sync 0))
-                    (emit-f8-pv-phase))))
+                    (emit-f8-pv-phase)))
+                (cg/c-cp-wait 0))
               nil))
           (emit-f8-epilogue)))))
 

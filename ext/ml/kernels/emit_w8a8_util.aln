@@ -1,0 +1,375 @@
+;;; ext/ml/kernels/emit_w8a8_util.aln -- Shared Pure-Alien GIR helpers for W8A8 SmoothQuant kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage). Provides typed GIR
+;;; constructors, SmoothQuant rounding/clamping, bf16/i8x4 pack/unpack, warp/CTA reductions,
+;;; swizzled SMEM addressing, and GEMM dequant epilogue helpers shared across emit_w8a8_*.aln.
+
+(module emit_w8a8_util
+  (import ptx_emit_cabi :as cg)
+  (export u32-lit i32-lit u64-lit f32-lit
+          v-u32 v-i32 v-u64 v-f32 v-u16
+          u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-xor u32-shl u32-shr
+          i32-add i32-sub i32-mul u64-add u64-sub u64-mul u64-div u64-rem u64-shl u64-shr
+          f32-add f32-sub f32-mul f32-div f32-fma f32-max f32-abs
+          u32-to-u64 u64-to-u32 i32-to-u32 u32-to-i32 i32-to-f32 u32-to-f32
+          ptr-off flat-stmts unroll-stmts
+          fabs-clean rsqrt-nr-stmts silu-stmts f2i8-clamp-expr pack-i8x4-expr
+          swz64-expr warp-sum-f32 warp-max-f32 warp-sum-i32
+          cta-max-stmts cta-sum-max-256-stmts
+          unpack-bf16x8-stmts load-f32x8-stmts mul-f32x8-scale-stmts
+          update-lmax8-stmts pack-store-i8x8-stmts epilogue-pair-stmts)
+
+  ;; Creates a u32 literal GIR expression.
+  (def u32-lit ((n i64)) -> any (cg/c-lit 'u32 n))
+  ;; Creates an i32 literal GIR expression.
+  (def i32-lit ((n i64)) -> any (cg/c-lit 'i32 n))
+  ;; Creates a u64 literal GIR expression.
+  (def u64-lit ((n i64)) -> any (cg/c-lit 'u64 n))
+  ;; Creates an f32 literal GIR expression.
+  (def f32-lit ((x f64)) -> any (cg/c-lit 'f32 x))
+
+  ;; References a named u32 GIR variable.
+  (def v-u32 ((nm str)) -> any (cg/c-var 'u32 nm))
+  ;; References a named i32 GIR variable.
+  (def v-i32 ((nm str)) -> any (cg/c-var 'i32 nm))
+  ;; References a named u64 GIR variable.
+  (def v-u64 ((nm str)) -> any (cg/c-var 'u64 nm))
+  ;; References a named f32 GIR variable.
+  (def v-f32 ((nm str)) -> any (cg/c-var 'f32 nm))
+  ;; References a named u16 GIR variable.
+  (def v-u16 ((nm str)) -> any (cg/c-var 'u16 nm))
+
+  ;; Emits u32 addition.
+  (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Emits u32 subtraction.
+  (def u32-sub ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Emits u32 low multiplication.
+  (def u32-mul ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Emits u32 unsigned division.
+  (def u32-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  ;; Emits u32 unsigned remainder.
+  (def u32-rem ((a any) (b any)) -> any (cg/c-binop 'u32 'rem a b))
+  ;; Emits u32 bitwise AND.
+  (def u32-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Emits u32 bitwise OR.
+  (def u32-or ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Emits u32 bitwise XOR.
+  (def u32-xor ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Emits u32 left shift.
+  (def u32-shl ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Emits u32 logical right shift.
+  (def u32-shr ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+
+  ;; Emits i32 addition.
+  (def i32-add ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Emits i32 subtraction.
+  (def i32-sub ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Emits i32 low multiplication.
+  (def i32-mul ((a any) (b any)) -> any (cg/c-binop 'i32 'mul a b))
+
+  ;; Emits u64 addition.
+  (def u64-add ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Emits u64 subtraction.
+  (def u64-sub ((a any) (b any)) -> any (cg/c-binop 'u64 'sub a b))
+  ;; Emits u64 low multiplication.
+  (def u64-mul ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Emits u64 unsigned division.
+  (def u64-div ((a any) (b any)) -> any (cg/c-binop 'u64 'div a b))
+  ;; Emits u64 unsigned remainder.
+  (def u64-rem ((a any) (b any)) -> any (cg/c-binop 'u64 'rem a b))
+  ;; Emits u64 left shift.
+  (def u64-shl ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+  ;; Emits u64 logical right shift.
+  (def u64-shr ((a any) (b any)) -> any (cg/c-binop 'u64 'shr a b))
+
+  ;; Emits f32 round-to-nearest addition.
+  (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Emits f32 round-to-nearest subtraction.
+  (def f32-sub ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Emits f32 round-to-nearest multiplication.
+  (def f32-mul ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Emits f32 round-to-nearest division.
+  (def f32-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  ;; Emits f32 fused multiply-add (a * b + c).
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+  ;; Emits ordered f32 max matching CUDA (a >= b) ? a : b.
+  (def f32-max ((a any) (b any)) -> any (cg/c-select 'f32 (cg/c-cmp 'ge 'f32 a b) a b))
+  ;; Emits f32 absolute value.
+  (def f32-abs ((a any)) -> any (cg/c-unop 'f32 'abs a))
+
+  ;; Casts u32 to u64.
+  (def u32-to-u64 ((a any)) -> any (cg/c-cast 'u64 'u32 a))
+  ;; Casts u64 to u32.
+  (def u64-to-u32 ((a any)) -> any (cg/c-cast 'u32 'u64 a))
+  ;; Reinterprets i32 to u32.
+  (def i32-to-u32 ((a any)) -> any (cg/c-cast 'u32 'i32 a))
+  ;; Reinterprets u32 to i32.
+  (def u32-to-i32 ((a any)) -> any (cg/c-cast 'i32 'u32 a))
+  ;; Converts i32 to f32.
+  (def i32-to-f32 ((a any)) -> any (cg/c-cast 'f32 'i32 a))
+  ;; Converts u32 to f32.
+  (def u32-to-f32 ((a any)) -> any (cg/c-cast 'f32 'u32 a))
+
+  ;; Computes global byte address base + idx-u64 * elem-bytes.
+  (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (u64-add base idx-u64))
+      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
+      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
+      ((fx= elem-bytes 8) (u64-add base (u64-shl idx-u64 (u32-lit 3))))
+      ((fx= elem-bytes 16) (u64-add base (u64-shl idx-u64 (u32-lit 4))))
+      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+
+  ;; Flattens a list of statement lists into one flat list in O(N).
+  (def- flat-go ((xss (list any)) (acc (list any))) -> (list any)
+    (if (null xss)
+      (reverse acc)
+      (flat-go (cdr xss) (append (reverse (car xss)) acc))))
+
+  ;; Concatenates a list of statement lists into one flat statement list.
+  (def flat-stmts ((xss (list any))) -> (list any) (flat-go xss nil))
+
+  ;; Unrolls fn(i) for i in [lo, hi) collecting all generated statements.
+  (def- unroll-go ((i i64) (hi i64) (fn any) (acc (list any))) -> (list any)
+    (if (fx>= i hi)
+      (reverse acc)
+      (unroll-go (fx+ i 1) hi fn (append (reverse (fn i)) acc))))
+
+  ;; Builds an unrolled flat statement list for i in [lo, hi).
+  (def unroll-stmts ((lo i64) (hi i64) (fn any)) -> (list any) (unroll-go lo hi fn nil))
+
+  ;; Computes fabs_clean(x): |x| when finite (<= 3.4028234e38f), else 0.0f.
+  (def fabs-clean ((x any)) -> any
+    (let ((ax (f32-abs x)))
+      (cg/c-select 'f32 (cg/c-cmp 'le 'f32 ax (f32-lit 3.4028234e38)) ax (f32-lit 0.0))))
+
+  ;; Computes rsqrt_f32(x) with one Newton-Raphson refinement step into dst-var.
+  (def rsqrt-nr-stmts ((dst-var str) (x-e any)) -> (list any)
+    (let ((xv (v-f32 "__nr_x")) (rv (v-f32 "__nr_r")))
+      (list
+        (cg/c-let "__nr_x" 'f32 x-e)
+        (cg/c-let "__nr_r" 'f32 (cg/c-math 'rsqrt-ftz xv))
+        (cg/c-set dst-var 'f32
+                  (f32-mul rv (f32-sub (f32-lit 1.5)
+                                       (f32-mul (f32-mul (f32-mul (f32-lit 0.5) xv) rv) rv)))))))
+
+  ;; Computes overflow-clamped silu_f32(g) into dst-var (0 for -g > 80, g for -g < -80).
+  (def silu-stmts ((dst-var str) (g-e any)) -> (list any)
+    (let ((gv (v-f32 "__sl_g")) (ng (v-f32 "__sl_ng")))
+      (list
+        (cg/c-let "__sl_g" 'f32 g-e)
+        (cg/c-let "__sl_ng" 'f32 (cg/c-unop 'f32 'neg gv))
+        (cg/c-if (cg/c-cmp 'gt 'f32 ng (f32-lit 80.0))
+          (list (cg/c-set dst-var 'f32 (f32-lit 0.0)))
+          (list (cg/c-if (cg/c-cmp 'lt 'f32 ng (f32-lit -80.0))
+                  (list (cg/c-set dst-var 'f32 gv))
+                  (list (cg/c-set dst-var 'f32
+                                  (f32-div gv (f32-add (f32-lit 1.0) (cg/c-expf-fast ng)))))))))))
+
+  ;; Clamps f32 x to [-127, 127] (NaN -> 0) and rounds nearest-even to i32 via cvt.rni.s32.f32.
+  (def f2i8-clamp-expr ((x any)) -> any
+    (let* ((c0 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 x (f32-lit 127.0)) (f32-lit 127.0)
+                            (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 x (f32-lit -127.0)) (f32-lit -127.0) x)))
+           (c1 (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 c0 c0) c0 (f32-lit 0.0))))
+      (cg/c-cvt-round 'rni 'i32 'f32 c1)))
+
+  ;; Packs four f32 values into one u32 word of four signed int8 lanes via cvt.rni + byte masks.
+  (def pack-i8x4-expr ((v0 any) (v1 any) (v2 any) (v3 any)) -> any
+    (let ((b0 (u32-and (i32-to-u32 (f2i8-clamp-expr v0)) (u32-lit 255)))
+          (b1 (u32-shl (u32-and (i32-to-u32 (f2i8-clamp-expr v1)) (u32-lit 255)) (u32-lit 8)))
+          (b2 (u32-shl (u32-and (i32-to-u32 (f2i8-clamp-expr v2)) (u32-lit 255)) (u32-lit 16)))
+          (b3 (u32-shl (u32-and (i32-to-u32 (f2i8-clamp-expr v3)) (u32-lit 255)) (u32-lit 24))))
+      (u32-or (u32-or b0 b1) (u32-or b2 b3))))
+
+  ;; Computes 64-byte XOR-swizzled SMEM byte offset (row << 6) | ((chunk16 ^ ((row >> 1) & 3)) << 4).
+  (def swz64-expr ((row-e any) (chunk16-e any)) -> any
+    (u32-or (u32-shl row-e (u32-lit 6))
+            (u32-shl (u32-xor chunk16-e (u32-and (u32-shr row-e (u32-lit 1)) (u32-lit 3))) (u32-lit 4))))
+
+  ;; Emits warp butterfly sum reduction on f32 variable vname across all 32 lanes.
+  (def warp-sum-f32 ((vname str)) -> (list any) (list (cg/c-warp-sum-f32 vname)))
+
+  ;; Emits warp butterfly ordered max reduction on f32 variable vname matching CUDA fmax_f32.
+  (def warp-max-f32 ((vname str)) -> (list any)
+    (let ((v (v-f32 vname)) (m (u32-lit 4294967295)) (c (u32-lit 31)))
+      (list
+        (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (u32-lit 16) c m)))
+        (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (u32-lit 8) c m)))
+        (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (u32-lit 4) c m)))
+        (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (u32-lit 2) c m)))
+        (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (u32-lit 1) c m))))))
+
+  ;; Emits warp butterfly sum reduction on i32 variable vname across all 32 lanes.
+  (def warp-sum-i32 ((vname str)) -> (list any)
+    (let ((v (v-i32 vname)) (m (u32-lit 4294967295)) (c (u32-lit 31)))
+      (list
+        (cg/c-set vname 'i32 (i32-add v (cg/c-shfl 'i32 'bfly v (u32-lit 16) c m)))
+        (cg/c-set vname 'i32 (i32-add v (cg/c-shfl 'i32 'bfly v (u32-lit 8) c m)))
+        (cg/c-set vname 'i32 (i32-add v (cg/c-shfl 'i32 'bfly v (u32-lit 4) c m)))
+        (cg/c-set vname 'i32 (i32-add v (cg/c-shfl 'i32 'bfly v (u32-lit 2) c m)))
+        (cg/c-set vname 'i32 (i32-add v (cg/c-shfl 'i32 'bfly v (u32-lit 1) c m))))))
+
+  ;; Reduces lmax-var across nwarps (8 or 16) via smem, writes scale to scale-addr-e, broadcasts qmul.
+  (def cta-max-stmts ((sm-name str) (nwarps i64) (lmax-var str) (scale-addr-e any) (qmul-var str)) -> (list any)
+    (let ((sm-base (cg/c-smem-base sm-name)))
+      (flat-stmts
+        (list
+          (warp-max-f32 lmax-var)
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "lane") (u32-lit 0))
+              (list (cg/c-st 'shared 'f32 (u32-add sm-base (u32-shl (v-u32 "warp") (u32-lit 2)))
+                             (v-f32 lmax-var)))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "bmax" 'f32 (f32-lit 0.0))
+            (cg/c-if (cg/c-cmp 'lt 'u32 (v-u32 "tid") (u32-lit nwarps))
+              (list (cg/c-set "bmax" 'f32
+                              (cg/c-ld 'f32 'shared (u32-add sm-base (u32-shl (v-u32 "tid") (u32-lit 2))))))
+              nil)
+            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "warp") (u32-lit 0))
+              (flat-stmts
+                (list
+                  (warp-max-f32 "bmax")
+                  (list
+                    (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "tid") (u32-lit 0))
+                      (list
+                        (cg/c-st 'global 'f32 scale-addr-e
+                                 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "bmax") (f32-lit 0.0))
+                                              (f32-mul (v-f32 "bmax") (f32-div (f32-lit 1.0) (f32-lit 127.0)))
+                                              (f32-lit 1.0)))
+                        (cg/c-st 'shared 'f32 sm-base
+                                 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "bmax") (f32-lit 0.0))
+                                              (f32-div (f32-lit 127.0) (v-f32 "bmax"))
+                                              (f32-lit 0.0))))
+                      nil))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let qmul-var 'f32 (cg/c-ld 'f32 'shared sm-base)))))))
+
+  ;; Reduces lsum and lmax across 256 threads (8 warps) for RMSNorm+quant, writes x_scale, sets qmul.
+  (def cta-sum-max-256-stmts ((sm-sum str) (sm-max str) (scale-addr-e any) (k-e any) (eps-e any)
+                              (qmul-var str)) -> (list any)
+    (let ((ss (cg/c-smem-base sm-sum)) (sm (cg/c-smem-base sm-max)))
+      (flat-stmts
+        (list
+          (warp-sum-f32 "lsum")
+          (warp-max-f32 "lmax")
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "lane") (u32-lit 0))
+              (list (cg/c-st 'shared 'f32 (u32-add ss (u32-shl (v-u32 "warp") (u32-lit 2))) (v-f32 "lsum"))
+                    (cg/c-st 'shared 'f32 (u32-add sm (u32-shl (v-u32 "warp") (u32-lit 2))) (v-f32 "lmax")))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "bsum" 'f32 (f32-lit 0.0))
+            (cg/c-let "bmax" 'f32 (f32-lit 0.0))
+            (cg/c-if (cg/c-cmp 'lt 'u32 (v-u32 "tid") (u32-lit 8))
+              (list (cg/c-set "bsum" 'f32 (cg/c-ld 'f32 'shared (u32-add ss (u32-shl (v-u32 "tid") (u32-lit 2)))))
+                    (cg/c-set "bmax" 'f32 (cg/c-ld 'f32 'shared (u32-add sm (u32-shl (v-u32 "tid") (u32-lit 2))))))
+              nil)
+            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "warp") (u32-lit 0))
+              (flat-stmts
+                (list
+                  (warp-sum-f32 "bsum")
+                  (warp-max-f32 "bmax")
+                  (list
+                    (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "tid") (u32-lit 0))
+                      (flat-stmts
+                        (list
+                          (list (cg/c-let "inv_rms" 'f32 (f32-lit 0.0)))
+                          (rsqrt-nr-stmts "inv_rms"
+                                          (f32-add (f32-mul (v-f32 "bsum") (f32-div (f32-lit 1.0) (u32-to-f32 k-e)))
+                                                   eps-e))
+                          (list
+                            (cg/c-let "rmax" 'f32 (f32-mul (v-f32 "bmax") (v-f32 "inv_rms")))
+                            (cg/c-st 'global 'f32 scale-addr-e
+                                     (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "rmax") (f32-lit 0.0))
+                                                  (f32-mul (v-f32 "rmax") (f32-div (f32-lit 1.0) (f32-lit 127.0)))
+                                                  (f32-lit 1.0)))
+                            (cg/c-st 'shared 'f32 sm
+                                     (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "bmax") (f32-lit 0.0))
+                                                  (f32-div (f32-lit 127.0) (v-f32 "bmax"))
+                                                  (f32-lit 0.0))))))
+                      nil))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let qmul-var 'f32 (cg/c-ld 'f32 'shared sm)))))))
+
+  ;; Loads 8 bf16 values as u32x4 at addr-e and unpacks them into named f32 variables v0..v7.
+  (def unpack-bf16x8-stmts ((addr-e any) (pfx str)) -> (list any)
+    (let ((p0 (cat pfx "_p0")) (p1 (cat pfx "_p1")) (p2 (cat pfx "_p2")) (p3 (cat pfx "_p3")))
+      (list
+        (cg/c-let p0 'u32 (u32-lit 0)) (cg/c-let p1 'u32 (u32-lit 0))
+        (cg/c-let p2 'u32 (u32-lit 0)) (cg/c-let p3 'u32 (u32-lit 0))
+        (cg/c-ldv 'global 'u32 4 (list p0 p1 p2 p3) addr-e)
+        (cg/c-let (cat pfx "0") 'f32 (cg/c-bf16x2-lo-f32 (v-u32 p0)))
+        (cg/c-let (cat pfx "1") 'f32 (cg/c-bf16x2-hi-f32 (v-u32 p0)))
+        (cg/c-let (cat pfx "2") 'f32 (cg/c-bf16x2-lo-f32 (v-u32 p1)))
+        (cg/c-let (cat pfx "3") 'f32 (cg/c-bf16x2-hi-f32 (v-u32 p1)))
+        (cg/c-let (cat pfx "4") 'f32 (cg/c-bf16x2-lo-f32 (v-u32 p2)))
+        (cg/c-let (cat pfx "5") 'f32 (cg/c-bf16x2-hi-f32 (v-u32 p2)))
+        (cg/c-let (cat pfx "6") 'f32 (cg/c-bf16x2-lo-f32 (v-u32 p3)))
+        (cg/c-let (cat pfx "7") 'f32 (cg/c-bf16x2-hi-f32 (v-u32 p3))))))
+
+  ;; Loads 8 f32 values via two f32x4 vector loads at addr-e into named f32 variables pfx0..pfx7.
+  (def load-f32x8-stmts ((addr-e any) (pfx str)) -> (list any)
+    (let ((v0 (cat pfx "0")) (v1 (cat pfx "1")) (v2 (cat pfx "2")) (v3 (cat pfx "3"))
+          (v4 (cat pfx "4")) (v5 (cat pfx "5")) (v6 (cat pfx "6")) (v7 (cat pfx "7")))
+      (list
+        (cg/c-let v0 'f32 (f32-lit 0.0)) (cg/c-let v1 'f32 (f32-lit 0.0))
+        (cg/c-let v2 'f32 (f32-lit 0.0)) (cg/c-let v3 'f32 (f32-lit 0.0))
+        (cg/c-let v4 'f32 (f32-lit 0.0)) (cg/c-let v5 'f32 (f32-lit 0.0))
+        (cg/c-let v6 'f32 (f32-lit 0.0)) (cg/c-let v7 'f32 (f32-lit 0.0))
+        (cg/c-ldv 'global 'f32 4 (list v0 v1 v2 v3) addr-e)
+        (cg/c-ldv 'global 'f32 4 (list v4 v5 v6 v7) (u64-add addr-e (u64-lit 16))))))
+
+  ;; Multiplies named f32 vars pfx0..pfx7 in-place by 8 f32 scales loaded from s-ptr + c*32 when s-ptr != 0.
+  (def mul-f32x8-scale-stmts ((s-ptr any) (c-u32 any) (pfx str)) -> (list any)
+    (let ((saddr (u64-add s-ptr (u64-shl (u32-to-u64 c-u32) (u32-lit 5)))))
+      (list
+        (cg/c-if (cg/c-cmp 'ne 'u64 s-ptr (u64-lit 0))
+          (flat-stmts
+            (list
+              (load-f32x8-stmts saddr "__sc")
+              (unroll-stmts 0 8
+                            (lambda (i)
+                              (let ((vn (cat pfx (str i))))
+                                (list (cg/c-set vn 'f32 (f32-mul (v-f32 vn) (v-f32 (cat "__sc" (str i)))))))))))
+          nil))))
+
+  ;; Updates lmax-var with fabs_clean of named f32 variables pfx0..pfx7.
+  (def update-lmax8-stmts ((lmax-var str) (pfx str)) -> (list any)
+    (unroll-stmts 0 8
+                  (lambda (i)
+                    (list (cg/c-set lmax-var 'f32 (f32-max (v-f32 lmax-var) (fabs-clean (v-f32 (cat pfx (str i))))))))))
+
+  ;; Packs 8 scaled f32 expressions (fn i) into u32x2 and stores at dst-addr-e.
+  (def pack-store-i8x8-stmts ((dst-addr-e any) (qmul-e any) (fn any)) -> (list any)
+    (list
+      (cg/c-let "__o8x" 'u32
+                (pack-i8x4-expr (f32-mul (fn 0) qmul-e) (f32-mul (fn 1) qmul-e)
+                                (f32-mul (fn 2) qmul-e) (f32-mul (fn 3) qmul-e)))
+      (cg/c-let "__o8y" 'u32
+                (pack-i8x4-expr (f32-mul (fn 4) qmul-e) (f32-mul (fn 5) qmul-e)
+                                (f32-mul (fn 6) qmul-e) (f32-mul (fn 7) qmul-e)))
+      (cg/c-stv 'global 'u32 2 dst-addr-e (list (v-u32 "__o8x") (v-u32 "__o8y")))))
+
+  ;; Stores a pair of dequantized int32 accumulators (a0, a1) at row r-e, col col-e with optional residual.
+  (def epilogue-pair-stmts ((r-e any) (col-e any) (a0-e any) (a1-e any) (xs-e any) (w0-e any) (w1-e any)) -> (list any)
+    (list
+      (cg/c-let "__ep_v0" 'f32 (f32-mul (i32-to-f32 a0-e) (f32-mul xs-e w0-e)))
+      (cg/c-let "__ep_v1" 'f32 (f32-mul (i32-to-f32 a1-e) (f32-mul xs-e w1-e)))
+      (cg/c-let "__ep_idx" 'u64 (u64-add (cg/c-mul-wide 'u64 'u32 r-e (v-u32 "N")) (u32-to-u64 col-e)))
+      (cg/c-if (cg/c-cmp 'ne 'u64 (v-u64 "res") (u64-lit 0))
+        (list
+          (cg/c-let "__ep_rr" 'u32 (cg/c-ld 'u32 'global (ptr-off (v-u64 "res") (v-u64 "__ep_idx") 2)))
+          (cg/c-set "__ep_v0" 'f32 (f32-add (v-f32 "__ep_v0") (cg/c-bf16x2-lo-f32 (v-u32 "__ep_rr"))))
+          (cg/c-set "__ep_v1" 'f32 (f32-add (v-f32 "__ep_v1") (cg/c-bf16x2-hi-f32 (v-u32 "__ep_rr")))))
+        nil)
+      (cg/c-if (cg/c-cmp 'ne 'u32 (v-u32 "out_f32") (u32-lit 0))
+        (list
+          (cg/c-let "__ep_fo" 'u64 (ptr-off (v-u64 "out") (v-u64 "__ep_idx") 4))
+          (cg/c-st 'global 'f32 (v-u64 "__ep_fo") (v-f32 "__ep_v0"))
+          (cg/c-st 'global 'f32 (u64-add (v-u64 "__ep_fo") (u64-lit 4)) (v-f32 "__ep_v1")))
+        (list
+          (cg/c-st 'global 'u32 (ptr-off (v-u64 "out") (v-u64 "__ep_idx") 2)
+                   (cg/c-pack-bf16x2 (v-f32 "__ep_v0") (v-f32 "__ep_v1"))))))))

@@ -1,0 +1,155 @@
+;;; ext/ml/kernels/emit_sparse24_util.aln -- Shared Pure-Alien GIR helpers for 2:4 Sparse Tensor Core kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage). Provides typed literal/var
+;;; constructors, arithmetic/bitwise shorthands, BF16/FP16 conversion helpers, and unroll utilities
+;;; shared across emit_sparse24_codec.aln and emit_sparse24_gemm.aln.
+
+(module emit_sparse24_util
+  (import ptx_emit_cabi :as cg)
+  (export u32-lit u64-lit i32-lit u16-lit f32-lit
+          v-u32 v-u64 v-i32 v-u16 v-f32 v-bool
+          u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-xor u32-shl u32-shr
+          i32-add i32-sub i32-shr
+          u64-add u64-sub u64-mul u64-div u64-shl u64-shr u64-and
+          f32-add
+          u32-to-u64 u64-to-u32 i32-to-u32 i32-to-u64 u64-to-i32 u32-to-u16 u16-to-u32
+          ptr-off smem-off
+          cvt-f32-out pack2-f32-out
+          unroll-stmts flat-stmts)
+
+  ;; Creates a u32 literal GIR expression.
+  (def u32-lit ((n i64)) -> any (cg/c-lit 'u32 n))
+  ;; Creates a u64 literal GIR expression.
+  (def u64-lit ((n i64)) -> any (cg/c-lit 'u64 n))
+  ;; Creates an i32 literal GIR expression.
+  (def i32-lit ((n i64)) -> any (cg/c-lit 'i32 n))
+  ;; Creates a u16 literal GIR expression.
+  (def u16-lit ((n i64)) -> any (cg/c-lit 'u16 n))
+  ;; Creates an f32 literal GIR expression.
+  (def f32-lit ((x f64)) -> any (cg/c-lit 'f32 x))
+
+  ;; References a named u32 GIR variable.
+  (def v-u32 ((nm str)) -> any (cg/c-var 'u32 nm))
+  ;; References a named u64 GIR variable.
+  (def v-u64 ((nm str)) -> any (cg/c-var 'u64 nm))
+  ;; References a named i32 GIR variable.
+  (def v-i32 ((nm str)) -> any (cg/c-var 'i32 nm))
+  ;; References a named u16 GIR variable.
+  (def v-u16 ((nm str)) -> any (cg/c-var 'u16 nm))
+  ;; References a named f32 GIR variable.
+  (def v-f32 ((nm str)) -> any (cg/c-var 'f32 nm))
+  ;; References a named bool GIR predicate variable.
+  (def v-bool ((nm str)) -> any (cg/c-var 'bool nm))
+
+  ;; Emits u32 addition.
+  (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Emits u32 subtraction.
+  (def u32-sub ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Emits u32 low multiplication.
+  (def u32-mul ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Emits u32 unsigned division.
+  (def u32-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  ;; Emits u32 unsigned remainder.
+  (def u32-rem ((a any) (b any)) -> any (cg/c-binop 'u32 'rem a b))
+  ;; Emits u32 bitwise AND.
+  (def u32-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Emits u32 bitwise OR.
+  (def u32-or ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Emits u32 bitwise XOR.
+  (def u32-xor ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Emits u32 left shift.
+  (def u32-shl ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Emits u32 logical right shift.
+  (def u32-shr ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+
+  ;; Emits i32 addition.
+  (def i32-add ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Emits i32 subtraction.
+  (def i32-sub ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Emits i32 arithmetic right shift.
+  (def i32-shr ((a any) (b any)) -> any (cg/c-binop 'i32 'shr a b))
+
+  ;; Emits u64 addition.
+  (def u64-add ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Emits u64 subtraction.
+  (def u64-sub ((a any) (b any)) -> any (cg/c-binop 'u64 'sub a b))
+  ;; Emits u64 low multiplication.
+  (def u64-mul ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Emits u64 unsigned division.
+  (def u64-div ((a any) (b any)) -> any (cg/c-binop 'u64 'div a b))
+  ;; Emits u64 left shift.
+  (def u64-shl ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+  ;; Emits u64 logical right shift.
+  (def u64-shr ((a any) (b any)) -> any (cg/c-binop 'u64 'shr a b))
+  ;; Emits u64 bitwise AND.
+  (def u64-and ((a any) (b any)) -> any (cg/c-binop 'u64 'bit-and a b))
+
+  ;; Emits f32 round-to-nearest addition.
+  (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+
+  ;; Casts u32 to u64.
+  (def u32-to-u64 ((a any)) -> any (cg/c-cast 'u64 'u32 a))
+  ;; Casts u64 to u32.
+  (def u64-to-u32 ((a any)) -> any (cg/c-cast 'u32 'u64 a))
+  ;; Casts i32 to u32.
+  (def i32-to-u32 ((a any)) -> any (cg/c-cast 'u32 'i32 a))
+  ;; Casts i32 to u64 (sign-extending, identical for non-negative dimensions).
+  (def i32-to-u64 ((a any)) -> any (cg/c-cast 'u64 'i32 a))
+  ;; Casts u64 to i32.
+  (def u64-to-i32 ((a any)) -> any (cg/c-cast 'i32 'u64 a))
+  ;; Casts u32 to u16.
+  (def u32-to-u16 ((a any)) -> any (cg/c-cast 'u16 'u32 a))
+  ;; Casts u16 to u32.
+  (def u16-to-u32 ((a any)) -> any (cg/c-cast 'u32 'u16 a))
+
+  ;; Computes global pointer base + idx-u64 * elem-bytes.
+  (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (u64-add base idx-u64))
+      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
+      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
+      ((fx= elem-bytes 8) (u64-add base (u64-shl idx-u64 (u32-lit 3))))
+      ((fx= elem-bytes 16) (u64-add base (u64-shl idx-u64 (u32-lit 4))))
+      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+
+  ;; Computes shared-memory byte address base + elem-idx * elem-bytes.
+  (def smem-off ((base any) (idx-u32 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (u32-add base idx-u32))
+      ((fx= elem-bytes 2) (u32-add base (u32-shl idx-u32 (u32-lit 1))))
+      ((fx= elem-bytes 4) (u32-add base (u32-shl idx-u32 (u32-lit 2))))
+      (t (u32-add base (u32-mul idx-u32 (u32-lit elem-bytes))))))
+
+  ;; Converts an f32 value to u16 BF16 or FP16 depending on fp16-p.
+  (def cvt-f32-out ((fp16-p bool) (x any)) -> any
+    (if fp16-p (cg/c-f32-to-f16 x) (cg/c-f32-to-bf16 x)))
+
+  ;; Packs two f32 values (lo, hi) into one u32 word of bf16x2 or f16x2.
+  (def pack2-f32-out ((fp16-p bool) (lo any) (hi any)) -> any
+    (if fp16-p
+      (cg/c-pack-b32-u16 (cg/c-f32-to-f16 lo) (cg/c-f32-to-f16 hi))
+      (cg/c-pack-bf16x2 lo hi)))
+
+  ;; Tail-recursively reverses xs onto acc.
+  (def- rev-onto ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Tail-recursively flattens a list of statement lists preserving exact order.
+  (def- flat-loop ((chunks (list any)) (acc (list any))) -> (list any)
+    (if (null chunks)
+      (reverse acc)
+      (flat-loop (cdr chunks) (rev-onto (car chunks) acc))))
+
+  ;; Flattens a list of statement lists into one flat list.
+  (def flat-stmts ((chunks (list any))) -> (list any)
+    (flat-loop chunks nil))
+
+  ;; Unrolls fn-i over i = 0..n-1, concatenating returned statement lists.
+  (def- unroll-loop ((i i64) (n i64) (fn-i (fn (i64) (list any))) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      (reverse acc)
+      (unroll-loop (fx+ i 1) n fn-i (rev-onto (funcall fn-i i) acc))))
+
+  ;; Builds an unrolled flat statement list for i = 0..n-1.
+  (def unroll-stmts ((n i64) (fn-i (fn (i64) (list any)))) -> (list any)
+    (unroll-loop 0 n fn-i nil)))

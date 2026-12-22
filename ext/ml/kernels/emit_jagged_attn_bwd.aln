@@ -593,7 +593,8 @@
                             (append (emit-hstu-dpos-reduce bv) (emit-hstu-dts-reduce bv) (list (cg/c-sync 0)))
                             nil))
                         nil)
-                      (list (cg/c-set "buf" 'i32 (u/v-i32 "nbuf_i")))))))))
+                      (list (cg/c-set "buf" 'i32 (u/v-i32 "nbuf_i")))))
+                  (cg/c-cp-wait 0)))))
           nil))))
 
   ;; Emits post-loop dts_w flush (for HSTU dQ) and owned-row epilogue writing dQ or dK/dV.

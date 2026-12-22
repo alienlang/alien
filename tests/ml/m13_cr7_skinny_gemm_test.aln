@@ -4,9 +4,10 @@
 ;;; Run:
 ;;;   /tmp/cr7-w4-test --call main
 ;;; Gates:
-;;;   (1) Extracts RT_CUDA_SKINNY_F32_PTX from ext/ml/rt_cuda_skinny_gemm.h and verifies ptxas -v
-;;;       reports 0 bytes stack, 0 spill stores, 0 spill loads, and 0 warnings on sm_80/86/90/100
-;;;       ([SKIP] if ptxas is absent).
+;;;   (1) Emits rt_cuda_skinny_gemm_ptx.h from Pure-Alien GIR (emit_skinny_gemm.aln), extracts
+;;;       RT_CUDA_SKINNY_F32_PTX, and verifies ptxas -v reports 0 bytes stack, 0 spill stores,
+;;;       0 spill loads, and 0 warnings on sm_80/86/90/100 ([SKIP] if ptxas is absent), plus
+;;;       0-byte deterministic reproducibility across repeated GIR emissions.
 ;;;   (2) Verifies pure CPU reference GEMM sanity and daemon startup.
 ;;;   (3) When a CUDA GPU is available (or ALIEN_ML_CR7_CUDA=1), runs live GPU parity comparing
 ;;;       ALIEN_ML_SKINNY_GEMM=0 (strict FP32 cuBLAS) against ALIEN_ML_SKINNY_GEMM=1 (auto) and
@@ -136,40 +137,105 @@
     (check "write launcher" (sh/write-atomic path body 448))
     path))
 
-;; Extracts RT_CUDA_SKINNY_F32_PTX from ext/ml/rt_cuda_skinny_gemm.h and runs ptxas -v on sm_80..100.
-(def- test-ptxas! ((dir str)) -> bool (!io !fs !exec !try)
-  (let* ((ptxas-w (sh/which "ptxas"))
-         (ptxas
-           (cond
-             ((not (null ptxas-w)) ptxas-w)
-             ((sh/file-p "/usr/local/cuda-12.8/bin/ptxas")
-              "/usr/local/cuda-12.8/bin/ptxas")
-             (t nil))))
-    (if (null ptxas)
-      (let ((_p (print "[SKIP] cr7-w4-ptxas: ptxas not found"))) t)
-      (let* ((hdr (sh/read-file-or "ext/ml/rt_cuda_skinny_gemm.h" ""))
-             (marker "static const char RT_CUDA_SKINNY_F32_PTX[] =")
-             (pos (string-find hdr marker 0)))
-        (check "RT_CUDA_SKINNY_F32_PTX present" (fx>= pos 0))
-        (let* ((tail (sub hdr (fx+ pos (len marker)) (len hdr)))
-               (semi (string-find tail ";\n" 0)))
-          (check "PTX terminator present" (fx>= semi 0))
-          (let* ((raw (sub tail 0 semi))
-                 (lines (s/split-lines raw))
-                 (ptx-txt (extract-ptx-lines lines ""))
-                 (ptx-path (cat dir "/cr7_f32.ptx")))
-            (check "write ptx" (sh/write-atomic ptx-path ptx-txt 384))
-            (check-ptxas-archs! ptxas ptx-path dir '("sm_80" "sm_86" "sm_90" "sm_100"))))))))
+;; Finds the alien-run runner binary for build-time Pure-Alien PTX overlay emission.
+(def- find-alien-run () -> str (!fs-ro !exec !try)
+  (if (sh/file-p "build/alien-run")
+    "./build/alien-run"
+    (let ((w (sh/which "alien-run")))
+      (if (stringp w) w "alien-run"))))
 
-;; Unescapes C string literal lines from the PTX array into raw PTX source text.
-(def- extract-ptx-lines ((lines (list str)) (acc str)) -> str
-  (if (null lines) acc
+;; Emits rt_cuda_skinny_gemm_ptx.h into out-dir via Pure-Alien GIR emitter and returns its text.
+(def- emit-skinny-overlay! ((out-dir str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((ar (find-alien-run))
+         (res (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                 "--out-dir" out-dir "--only" "skinny-gemm") "")))
+    (check (cat "emit_ml_ptx skinny-gemm exit 0: " (at res 1) (at res 2)) (fx= (at res 0) 0))
+    (sh/read-file-or (cat out-dir "/rt_cuda_skinny_gemm_ptx.h") "")))
+
+;; Extracts a named C string-literal PTX array from overlay text hdr into out-path.
+(def- extract-ptx-array! ((hdr str) (arr-name str) (out-path str)) -> bool (!fs !try)
+  (let* ((marker (cat "static const char " arr-name "[] ="))
+         (pos (string-find hdr marker 0)))
+    (check (cat arr-name " present") (fx>= pos 0))
+    (let* ((tail (sub hdr (fx+ pos (len marker)) (len hdr)))
+           (semi (string-find tail ";\n" 0)))
+      (check (cat arr-name " terminator present") (fx>= semi 0))
+      (let* ((raw (sub tail 0 semi))
+             (lines (s/split-lines raw))
+             (ptx-txt (extract-ptx-lines lines nil)))
+        (check (cat "write " arr-name) (sh/write-atomic out-path ptx-txt 384))))))
+
+;; Parses the first decimal integer after needle in s[pos..), or -1 if absent.
+(def- parse-int-after ((s str) (needle str) (pos i64)) -> i64
+  (let ((idx (string-find s needle pos)))
+    (if (fx< idx 0) -1
+      (parse-dec-loop s (fx+ idx (len needle)) (len s) 0 nil))))
+
+;; Accumulates ASCII decimal digits from s[i..n), returning -1 if no digits were seen.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Extracts RT_CUDA_SKINNY_F32_PTX and RT_CUDA_SKINNY_PTX from the Pure-Alien overlay and runs ptxas -v on sm_80..100.
+(def- test-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((hdr (emit-skinny-overlay! dir))
+         (f32-path (cat dir "/cr7_f32.ptx"))
+         (bf16-path (cat dir "/cr7_bf16.ptx")))
+    (extract-ptx-array! hdr "RT_CUDA_SKINNY_F32_PTX" f32-path)
+    (extract-ptx-array! hdr "RT_CUDA_SKINNY_PTX" bf16-path)
+    (let* ((ptxas-w (sh/which "ptxas"))
+           (ptxas
+             (cond
+               ((not (null ptxas-w)) ptxas-w)
+               ((sh/file-p "/usr/local/cuda-12.8/bin/ptxas")
+                "/usr/local/cuda-12.8/bin/ptxas")
+               (t nil))))
+      (if (null ptxas)
+        (let ((_p (print "[SKIP] cr7-w4-ptxas: ptxas not found"))) t)
+        (progn
+          (check-ptxas-archs! ptxas f32-path dir "f32" 6 '("sm_80" "sm_86" "sm_90" "sm_100"))
+          (check-ptxas-archs! ptxas bf16-path dir "bf16" 5 '("sm_80" "sm_86" "sm_90" "sm_100"))
+          (check-bf16-regs! ptxas bf16-path dir '("sm_80" "sm_86" "sm_90" "sm_100")))))))
+
+;; Parses "Used <N> registers" strictly inside the named entry function's ptxas info block, or -1 if absent.
+(def- parse-entry-regs ((msg str) (entry str)) -> i64
+  (let ((p (string-find msg (cat "Compiling entry function '" entry "'") 0)))
+    (if (fx< p 0) -1
+      (let* ((nxt (string-find msg "Compiling entry function '" (fx+ p 26)))
+             (lim (if (fx< nxt 0) (len msg) nxt))
+             (seg (sub msg p lim)))
+        (parse-int-after seg "Used " 0)))))
+
+;; Verifies alien_sk_bf16_w4 and alien_sk_bf16_w8 compile cleanly with <=40 measured registers across all archs.
+(def- check-bf16-regs! ((ptxas str) (bf16-path str) (dir str) (archs (list str))) -> bool (!io !exec !try)
+  (if (null archs)
+    (let ((_p (print "[PASS] cr7-w4-bf16-regs (measured w4<=40 regs, w8<=40 regs on sm_80/86/90/100)"))) t)
+    (let* ((sm (car archs))
+           (r (sh/exec-cmd (list ptxas (cat "-arch=" sm) "-v" bf16-path "-o" (cat dir "/bf16_reg_" sm ".cubin")) nil))
+           (rc (at r 0))
+           (msg (cat (at r 1) (at r 2)))
+           (r4 (if (fx= rc 0) (parse-entry-regs msg "alien_sk_bf16_w4") -1))
+           (r8 (if (fx= rc 0) (parse-entry-regs msg "alien_sk_bf16_w8") -1)))
+      (check (cat "ptxas " sm " exit 0 for bf16 reg check") (fx= rc 0))
+      (check (cat "alien_sk_bf16_w4 " sm " regs <= 40 (got " (str r4) ")") (and (fx> r4 0) (fx<= r4 40)))
+      (check (cat "alien_sk_bf16_w8 " sm " regs <= 40 (got " (str r8) ")") (and (fx> r8 0) (fx<= r8 40)))
+      (check-bf16-regs! ptxas bf16-path dir (cdr archs)))))
+
+;; Unescapes C string literal lines from the PTX array into raw PTX source text in O(N) time.
+(def- extract-ptx-lines ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "")
     (let* ((ln (s/trim (car lines)))
            (n (len ln)))
       (if (and (fx>= n 2) (fx= (byte ln 0) 34) (fx= (byte ln (fx- n 1)) 34))
         (let* ((inner (sub ln 1 (fx- n 1)))
                (unesc (s/replace-all (s/replace-all inner "\\n" "\n") "\\\"" "\"")))
-          (extract-ptx-lines (cdr lines) (cat acc unesc)))
+          (extract-ptx-lines (cdr lines) (cons unesc acc)))
         (extract-ptx-lines (cdr lines) acc)))))
 
 ;; Counts non-overlapping occurrences of needle in hay starting at pos.
@@ -178,90 +244,32 @@
     (if (fx< idx 0) acc
       (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
 
-;; Runs ptxas -v for each target architecture and asserts 0 stack, 0 spills, and 0 warnings.
-(def- check-ptxas-archs! ((ptxas str) (ptx-path str) (dir str) (archs (list str))) -> bool (!io !exec !try)
+;; Runs ptxas -v for each target architecture and asserts 0 stack, 0 spills, and 0 warnings across exp-n kernels.
+(def- check-ptxas-archs! ((ptxas str) (ptx-path str) (dir str) (tag str) (exp-n i64) (archs (list str))) -> bool (!io !exec !try)
   (if (null archs)
-    (let ((_p (print "[PASS] cr7-w4-ptxas (sm_80/sm_86/sm_90/sm_100: 0 stack, 0 spills, 0 warnings)"))) t)
+    (let ((_p (print (cat "[PASS] cr7-w4-ptxas-" tag " (sm_80/sm_86/sm_90/sm_100: " (str exp-n) " kernels, 0 stack, 0 spills, 0 warnings)")))) t)
     (let* ((sm (car archs))
-           (out (cat dir "/out_" sm ".cubin"))
+           (out (cat dir "/out_" tag "_" sm ".cubin"))
            (res (sh/exec-cmd (list ptxas (cat "-arch=" sm) "-v" ptx-path "-o" out) nil))
            (code (at res 0))
            (msg (cat (at res 1) (at res 2)))
            (zero-ok (count-substr msg "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
-      (check (cat "ptxas exit 0 on " sm ": " msg) (fx= code 0))
-      (check (cat "ptxas all 6 kernels 0 stack/spill on " sm " got=" (str zero-ok)) (fx= zero-ok 6))
-      (check (cat "ptxas no warning on " sm) (fx< (string-find msg "ptxas warning" 0) 0))
-      (check-ptxas-archs! ptxas ptx-path dir (cdr archs)))))
+      (check (cat "ptxas exit 0 on " tag "/" sm ": " msg) (fx= code 0))
+      (check (cat "ptxas all " (str exp-n) " kernels 0 stack/spill on " tag "/" sm " got=" (str zero-ok)) (fx= zero-ok exp-n))
+      (check (cat "ptxas no warning on " tag "/" sm) (fx< (string-find msg "ptxas warning" 0) 0))
+      (check-ptxas-archs! ptxas ptx-path dir tag exp-n (cdr archs)))))
 
-;; Normalizes freshly compiled nvcc PTX: pins .version 7.4 and drops // comments and blank lines.
-(def- norm-ptx-lines ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (cat (string-join (reverse acc) "\n") "\n")
-    (let* ((ln (car lines))
-           (tr (s/trim ln)))
-      (cond
-        ((fx= (len tr) 0) (norm-ptx-lines (cdr lines) acc))
-        ((s/starts-with tr "//") (norm-ptx-lines (cdr lines) acc))
-        ((s/starts-with ln ".version ") (norm-ptx-lines (cdr lines) (cons ".version 7.4" acc)))
-        (t (norm-ptx-lines (cdr lines) (cons ln acc)))))))
-
-;; Writes a minimal cuda_runtime.h shim into dir/shim when the CUDA toolkit omits runtime headers.
-(def- write-cuda-shim! ((dir str)) -> str (!fs !try)
-  (let* ((sdir (cat dir "/shim"))
-         (hdr (cat "#pragma once\n"
-                   "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
-                   "#include <crt/host_defines.h>\n"
-                   "struct __align__(16) float4 { float x, y, z, w; };\n"
-                   "struct __align__(8) float2 { float x, y; };\n"
-                   "struct uint3 { unsigned int x, y, z; };\n"
-                   "struct dim3 { unsigned int x, y, z; };\n"
-                   "extern const __device_builtin__ uint3 threadIdx;\n"
-                   "extern const __device_builtin__ uint3 blockIdx;\n"
-                   "extern const __device_builtin__ dim3 blockDim;\n"
-                   "extern const __device_builtin__ dim3 gridDim;\n")))
-    (check "mkdir shim" (sh/mkdir-p sdir))
-    (check "write cuda_runtime.h shim" (sh/write-atomic (cat sdir "/cuda_runtime.h") hdr 384))
-    sdir))
-
-;; Recompiles the embedded CUDA C source with nvcc 12.8.93 and asserts 0-byte diff vs RT_CUDA_SKINNY_F32_PTX.
-(def- test-ptx-repro! ((dir str)) -> bool (!io !fs !exec !try)
-  (let* ((nvcc-w (sh/which "nvcc"))
-         (nvcc
-           (cond
-             ((not (null nvcc-w)) nvcc-w)
-             ((sh/file-p "/usr/local/cuda-12.8/bin/nvcc") "/usr/local/cuda-12.8/bin/nvcc")
-             (t nil))))
-    (if (null nvcc)
-      (let ((_p (print "[SKIP] cr7-w4-ptx-repro: nvcc not found"))) t)
-      (let* ((vr (sh/exec-cmd (list nvcc "--version") nil))
-             (vtxt (cat (at vr 1) (at vr 2))))
-        (if (fx< (string-find vtxt "V12.8.93" 0) 0)
-          (let ((_p (print "[SKIP] cr7-w4-ptx-repro: nvcc version != 12.8.93"))) t)
-          (let* ((hdr (sh/read-file-or "ext/ml/rt_cuda_skinny_gemm.h" ""))
-                 (m0 "/* BEGIN CUDA C SOURCE: RT_CUDA_SKINNY_F32_PTX\n")
-                 (m1 "\nEND CUDA C SOURCE: RT_CUDA_SKINNY_F32_PTX */")
-                 (p0 (string-find hdr m0 0))
-                 (p1 (string-find hdr m1 (if (fx>= p0 0) p0 0))))
-            (check "CUDA C source markers present" (and (fx>= p0 0) (fx> p1 p0)))
-            (let* ((cu-src (cat (sub hdr (fx+ p0 (len m0)) p1) "\n"))
-                   (cu-path (cat dir "/skinny_f32.cu"))
-                   (repro-path (cat dir "/repro.ptx"))
-                   (has-rt (sh/file-p "/usr/local/cuda-12.8/include/cuda_runtime.h"))
-                   (args
-                     (if has-rt
-                       (list nvcc "-arch=sm_80" "-ptx" "-O3" cu-path "-o" repro-path)
-                       (list nvcc "-arch=sm_80" "-ptx" "-O3" (cat "-I" (write-cuda-shim! dir))
-                             cu-path "-o" repro-path))))
-              (check "write skinny_f32.cu" (sh/write-atomic cu-path cu-src 384))
-              (let* ((cr (sh/exec-cmd args nil))
-                     (cmsg (cat (at cr 1) (at cr 2))))
-                (check (cat "nvcc exit 0: " cmsg) (fx= (at cr 0) 0))
-                (let* ((fresh (norm-ptx-lines (s/split-lines (sh/read-file-or repro-path "")) nil))
-                       (checked-in (sh/read-file-or (cat dir "/cr7_f32.ptx") "")))
-                  (check (cat "0-byte diff vs nvcc 12.8.93 (fresh=" (str (len fresh))
-                              " checked_in=" (str (len checked-in)) ")")
-                         (equal fresh checked-in))
-                  (print "[PASS] cr7-w4-ptx-repro (0-byte diff vs nvcc 12.8.93 from embedded CUDA C source)")
-                  t)))))))))
+;; Re-emits rt_cuda_skinny_gemm_ptx.h from Pure-Alien GIR into a fresh directory and asserts 0-byte diff.
+(def- test-ptx-repro! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir2 (cat dir "/repro2"))
+         (_mk (check "mkdir repro2" (sh/mkdir-p dir2)))
+         (hdr1 (sh/read-file-or (cat dir "/rt_cuda_skinny_gemm_ptx.h") ""))
+         (hdr2 (emit-skinny-overlay! dir2)))
+    (check "Pure-Alien skinny-gemm overlay non-empty" (fx> (len hdr1) 0))
+    (check (cat "0-byte diff across Pure-Alien GIR emissions (a=" (str (len hdr1)) " b=" (str (len hdr2)) ")")
+           (equal hdr1 hdr2))
+    (print "[PASS] cr7-w4-ptx-repro (0-byte deterministic Pure-Alien GIR diff)")
+    t))
 
 ;; Runs a single Gcase on one CUDA session and downloads the resulting C buffer.
 (def- run-gemm-case! ((sess rt/RtSession) (tc Gcase) (va f32-vec) (vb f32-vec) (vc f32-vec)) -> f32-vec
