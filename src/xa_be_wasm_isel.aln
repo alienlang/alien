@@ -1654,6 +1654,7 @@
       (("call" "call.u" "call.rt") (xa-be-wasm-emit-call ins bi ii fx mc acc))
       (("call.clo" "h.mv.call") (xa-be-wasm-emit-call-clo ins bi ii fx mc acc))
       (("call.ext" "call.ext.raw") (xa-be-wasm-emit-call-ext ins bi ii fx mc acc))
+      ("call.ext.ind" (xa-be-wasm-emit-call-ext-ind ins bi ii fx mc acc))
       ("h.clo.new" (xa-be-wasm-emit-clo-new ins bi ii fx mc acc))
       ("h.arena.enter"
        (let ((xs (xa-be-wasm-across bi ii fx)))
@@ -1720,7 +1721,7 @@
                    (t (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) rvt fx a1)))))
         (cons (xa-be-wasm-reload-at bi ii xs fx (xa-be-wasm-try-chk fx (cdr r) a2)) (cdr r))))))
 ;; Push extern-call arguments converted to their host valtypes (folding constant i32 directly without i64+wrap).
-(def- xa-be-wasm-ext-args (ops vts fx mc acc)
+(def xa-be-wasm-ext-args (ops vts fx mc acc)
   (cond
     ((or (null ops) (null vts)) (cons acc mc))
     ((and (fx= (car vts) 127) (eq (xa-air-v-op-tag (car ops)) 'imm-i))
@@ -1728,7 +1729,7 @@
     (t (let ((r (xa-be-wasm-op (car ops) (if (fx= (car vts) 127) 126 (car vts)) nil fx mc acc)))
          (xa-be-wasm-ext-args (cdr ops) (cdr vts) fx (cdr r) (if (fx= (car vts) 127) (cons 167 (car r)) (car r)))))))
 ;; Restore caller's O(1) tail-guard globals saved in `tb`/`tc` across a host import call (stack effect 0->0).
-(def- xa-be-wasm-host-leave-tg (fx mc acc)
+(def xa-be-wasm-host-leave-tg (fx mc acc)
   (if (xa-be-wasm-has-tg-p mc)
     (xa-be-wasm-asm acc
       (lget (get fx "tb")) (gset (xa-be-wasm-g-tg-ssp))
@@ -1737,7 +1738,7 @@
 ;; Lazy packed `$g_act == (i32($imp_rec) | act)` host-import exit: inside a pure no-memory `hloop`, checks only
 ;; `$g_act != tb32b` (4 fast-path ops; `$g_act` and `memory.size` resync run once at loop exit); elsewhere uses a
 ;; single fused cold branch (`memory.size != $g_pages || $g_act != ti`) with 0 `$imp_rec` reads and 0 i64 compares.
-(def- xa-be-wasm-host-leave (fx mc acc)
+(def xa-be-wasm-host-leave (fx mc acc)
   (let* ((hl (get fx "hloop")) (in-hl (and (pairp hl) (not (null (get (nth 1 hl) (get fx "cur-bi"))))))
          (gp (xa-be-wasm-g-pages mc)) (ga (xa-be-wasm-g-act))
          (a0 (if in-hl
@@ -1764,7 +1765,7 @@
       a0)))
 ;; Lazy host-import entry: flip packed `$g_act` from `(rec32 | 1)` to `(rec32 | 2)` and cache in `ti` (0 ops inside
 ;; a pure hoisted `hloop` where `$g_act` is already `(rec32 | 2)`). Call arguments remain on the operand stack.
-(def- xa-be-wasm-host-enter (fx mc acc)
+(def xa-be-wasm-host-enter (fx mc acc)
   (let ((hl (get fx "hloop")))
     (if (and (pairp hl) (not (null (get (nth 1 hl) (get fx "cur-bi")))))
       acc

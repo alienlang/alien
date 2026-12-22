@@ -1761,7 +1761,7 @@
                    (chk-i (not (and (fx>= (len op) 2) (equal (sub op 0 2) "l."))))
                    (cn (if (equal op "call.rt") (xa-air-v-callee-name as) nil)))
               (cond
-                ((xa-set-has op " l.alloc l.alloc.fill l.hp.get l.hp.set l.hl.get l.hl.set l.gc.check l.gc.safepoint l.store.wb h.clo.new h.arena.enter h.arena.exit h.mv.call h.catch.enter h.throw call.clo call.ext call.ext.raw l.sys h.global.get h.global.set l.global.get l.global.set l.tc.load l.tc.store l.tc.addr l.cpu.has ")
+                ((xa-set-has op " l.alloc l.alloc.fill l.hp.get l.hp.set l.hl.get l.hl.set l.gc.check l.gc.safepoint l.store.wb h.clo.new h.arena.enter h.arena.exit h.mv.call h.catch.enter h.throw call.clo call.ext call.ext.raw call.ext.ind l.sys h.global.get h.global.set l.global.get l.global.set l.tc.load l.tc.store l.tc.addr l.cpu.has ")
                  (xa-fsc-audit-err (cat "heap/TC/OS op " op) fn))
                 ((and (stringp cn) (not (has fmap cn)) (not (xa-fsc-rt-allowed-p cn pre-p)))
                  (xa-fsc-audit-err (cat "non-freestanding runtime call " cn) fn))

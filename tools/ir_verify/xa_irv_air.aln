@@ -145,15 +145,15 @@
            (values nil nil "invalid '=' destination name")
            (values t (list (cons nm (xav-air-type-str (nth 1 dspec)))) nil)))))))
 
-;; Validate the 2 leading metadata operands `(sym C_NAME) (i nfixed)` for `call.ext` and `call.ext.raw`.
+;; Validate leading metadata operands for `call.ext`, `call.ext.raw`, and `call.ext.ind`.
 (def xav-air-check-call-ext-args (op args)
   (cond
+    ((equal op "call.ext.ind") (xav-air-check-call-ext-ind-args args))
     ((not (or (equal op "call.ext") (equal op "call.ext.raw"))) nil)
     ((fx< (xav-list-len args) 2)
      (cat op " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)"))
     (t
-     (let ((a0 (nth 0 args))
-           (a1 (nth 1 args)))
+     (let ((a0 (nth 0 args)) (a1 (nth 1 args)))
        (cond
          ((not (and (pairp a0) (equal (xav-air-id (car a0)) "sym")
                     (pairp (cdr a0)) (null (cddr a0))
@@ -688,7 +688,7 @@
 ;; These operations safepoint independently of their operands, attributes and callees.
 (def- xav-air-op-always-sp-p ((op str)) -> bool
   (or (equal op "call.clo") (equal op "h.mv.call") (equal op "tailcall.clo")
-      (equal op "call.ext")
+      (equal op "call.ext") (equal op "call.ext.ind")
       (equal op "l.alloc") (equal op "l.alloc.fill")
       (equal op "h.cons") (equal op "h.clo.new")
       (equal op "h.add") (equal op "h.sub") (equal op "h.mul") (equal op "h.div") (equal op "h.mod")
@@ -712,14 +712,14 @@
                (or (get fn-eff-map cn) (xav-air-clauses-has-attr-p cls "safepoint"))
                t))
            t)))
-      ((or (equal op "call.clo") (equal op "h.mv.call") (equal op "call.rt") (equal op "call.ext")) t)
+      ((or (equal op "call.clo") (equal op "h.mv.call") (equal op "call.rt") (equal op "call.ext") (equal op "call.ext.ind")) t)
       ((equal op "call.ext.raw") nil)
       (t (xav-air-op-always-sp-p op)))))
 
-;; Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks.
+;; Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext*`, `h.mv.call`) subject to Rule P1 call-argument checks.
 (def xav-air-is-any-call-p ((op str)) -> bool
   (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.rt")
-      (equal op "call.ext") (equal op "call.ext.raw") (equal op "h.mv.call")))
+      (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind") (equal op "h.mv.call")))
 
 ;; Rule P1 + Alloc->Init->Tag Forward CFG Dataflow
 ;; State at each block: (list defd-ptrs poisoned-ptrs untagged-allocs)
@@ -964,7 +964,7 @@
     ("v.f16.widen" 2 2 nil) ("v.f16.narrow" 2 2 nil) ("l.f16.widen" 1 1 nil) ("l.f16.narrow" 1 1 nil)
     ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.shufb" 2 2 nil) ("v.unpcklq" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.select" 3 3 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
-    ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 66 nil) ("call.ext.raw" 2 66 nil)
+    ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 66 nil) ("call.ext.raw" 2 66 nil) ("call.ext.ind" 3 -1 nil)
     ("jump" 1 -1 nil) ("br" 3 3 nil)
     ("switch" 2 -1 nil) ("ret" 0 -1 nil) ("tailcall" 1 -1 nil) ("tailcall.u" 1 -1 nil) ("tailcall.clo" 1 -1 nil)
     ("tailcall.rt" 1 -1 nil) ("trap" 1 -1 nil) ("unreachable" 0 0 nil))
@@ -1903,11 +1903,11 @@
 ;; xav-air-ext-call-typing-err, and no call.rt whose result types are unchecked may define a raw ptr.
 (def xav-air-call-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map) (sigm (map str any))) -> (? str)
   (cond
-    ((or (equal op "call.ext") (equal op "call.ext.raw")) (xav-air-ext-call-typing-err dsts op args val-ty))
+    ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind"))
+     (if (equal op "call.ext.ind") (xav-air-ext-ind-call-typing-err dsts args val-ty) (xav-air-ext-call-typing-err dsts op args val-ty)))
     ((or (equal op "call") (equal op "call.u"))
      (let ((sig (xav-air-direct-sig op args sigm)))
-       (if (null sig)
-         (cat op " target must be a function of this module (got " (xav-air-ty-name (xav-air-callee-name args)) ")")
+       (if (null sig) (cat op " target must be a function of this module (got " (xav-air-ty-name (xav-air-callee-name args)) ")")
          (or (xav-air-opnds-match-err (cdr args) (car sig) val-ty (cat op " argument") 0 nil)
              (xav-air-dsts-match-err dsts (cdr sig) op)))))
     ((or (equal op "call.clo") (equal op "h.mv.call"))

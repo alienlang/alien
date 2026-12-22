@@ -1230,7 +1230,7 @@
                   (exts (if (pairp ffi) (car ffi) nil))
                   (exps (if (pairp ffi) (cdr ffi) nil))
                   (cbs (xa-ffi-collect-callbacks cmod0b))
-                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
+                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs)) (xa-ffi-cmod-ind-used-p cmod0b)))
                   (htake-p (xa-obj-refs-use-htake-p u-refs bclo-flbls))
                   (eb-roots (if lib-p1 (xa-ffi-eb-rt-roots) nil))
                   (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1

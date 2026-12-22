@@ -1214,6 +1214,7 @@
        (xa-mod-chk-expr-loop (cons (car args) (xa-mod-push-clause-bodies (cdr args) rem)))
        (xa-mod-chk-expr-loop rem)))
     ((equal hn "recv-match") (xa-mod-chk-expr-loop (xa-mod-push-clause-bodies args rem)))
+    ((and (equal hn "call-c-fn") (pairp args)) (xa-mod-chk-expr-loop (xa-mod-push-pairs (cdr args) rem)))
     (t (xa-mod-chk-expr-loop (xa-mod-push-pairs args rem)))))
 
 ;; Explicit-stack check ensuring `(module ...)` and `(import ...)` never appear nested inside expressions or
@@ -1258,6 +1259,7 @@
                  (xa-mod-chk-expr-loop (cons (car args) (xa-mod-push-clause-bodies (cdr args) rem)))
                  (xa-mod-chk-expr-loop rem)))
               (recv-match (xa-mod-chk-expr-loop (xa-mod-push-clause-bodies args rem)))
+              (call-c-fn (xa-mod-chk-expr-loop (if (pairp args) (xa-mod-push-pairs (cdr args) rem) rem)))
               (else
                (let* ((raw (str hd)) (n (len raw)))
                  (if (and (fx> n 0) (not (fx= (at raw 0) 95)) (null (xa-str-has-upper-p raw 0 n)))
@@ -1365,6 +1367,8 @@
                  ((equal hn "__xa_setq")
                   (xa-mod-chk-priv-loop-ex (cons (car args) (cons (nth 1 args) rem)) privmap ownmod chk-types-p))
                  ((equal hn "__xa_uniq") (xa-mod-chk-priv-uniq args rem privmap ownmod chk-types-p))
+                 ((and (equal hn "call-c-fn") (pairp args))
+                  (xa-mod-chk-priv-loop-ex (xa-ffi-push-any (cdr args) rem) privmap ownmod chk-types-p))
                  (t (xa-mod-chk-priv-loop-ex (cons hd (xa-ffi-push-any args rem)) privmap ownmod chk-types-p))))
              (xa-mod-chk-priv-loop-ex (cons hd (xa-ffi-push-any args rem)) privmap ownmod chk-types-p))))))))
 
@@ -2421,6 +2425,8 @@
                (xa-ta-rw-expr-cont expr submap sdmap tamap tlim kstk)))
             ((equal hn "recv-match")
              (xa-ta-rw-expr-clauses args t submap sdmap tamap tlim (cons (list 1 (list hd)) kstk)))
+            ((and (equal hn "call-c-fn") (pairp args))
+             (xa-ta-rw-expr-list (cdr args) submap sdmap tamap tlim (cons (list 1 (list hd (car args))) kstk)))
             (t (xa-ta-rw-expr-list args submap sdmap tamap tlim (cons (list 1 (list hd)) kstk)))))))))
 
 ;; Continuation machine for `xa-ta-rw-expr-eval` reconstructing rewritten expression trees.

@@ -174,7 +174,7 @@
                      ((45 95 98 99 102 105 108 109 112 113 114 117 119)
                       (cond
                         ((fx= lc 105) (fx>= hl 7))
-                        ((fx= lc 99) (fx= hl 4))
+                        ((fx= lc 99) (or (fx= hl 4) (fx= hl 9)))
                         ((fx= lc 102) (fx= hl 6))
                         ((fx= lc 112) (fx= hl 7))
                         ((fx= lc 114) (fx= hl 10))
@@ -204,6 +204,8 @@
                      (xa-mac-rw-list (cdr args) (cons (list 1 (list nhd (car args))) kstk) stbl gid))))
                 ((equal hn "__xa_setq") (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) kstk) stbl gid))
                 ((equal hn "case") (xa-mac-rw-eval (car args) (cons (list 5 hd (cdr args)) kstk) stbl gid))
+                ((and (equal hn "call-c-fn") (pairp args))
+                 (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) kstk) stbl gid))
                 ((equal hn "match") (xa-mac-rw-eval (car args) (cons (list 6 (cdr args)) kstk) stbl gid))
                 ((and (equal hn "__xa_ref_nom_p") (pairp args) (pairp (cdr args))
                       (or (null (cdr (cdr args))) (null (cdr (cdr (cdr args))))) (symbolp (car args)))
@@ -411,28 +413,30 @@
         (let* ((hd (car e))
                (args (cdr e))
                (hn (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) "")))
-          (if (or (equal hn "quote") (equal hn "__xa_vec_lit"))
-            (xa-mac-body-binders rem acc)
-            (let ((nacc
-                    (cond
-                      ((null (pairp args)) acc)
-                      ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
-                       (xa-mac-bnd-names-avl (car args) acc))
-                      ((or (equal hn "lambda") (equal hn "mv-let") (equal hn "bind"))
-                       (xa-mac-param-names-avl (car args) acc))
-                      ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-                         (equal hn "defmacro"))
-                       (xa-mac-param-names-avl (if (pairp (cdr args)) (nth 1 args) nil)
-                         (xa-mac-param-names-avl (list (car args)) acc)))
-                      ((or (equal hn "setq") (equal hn "__xa_setq") (equal hn "defvar"))
-                       (xa-mac-param-names-avl (list (car args)) acc))
-                      ((or (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
-                         (equal hn "for") (equal hn "dotimes") (equal hn "dolist"))
-                       (xa-mac-pat-syms-avl (list (car args)) acc))
-                      ((equal hn "match") (xa-mac-cls-pat-syms-avl (cdr args) acc))
-                      ((equal hn "recv-match") (xa-mac-cls-pat-syms-avl args acc))
-                      (t acc))))
-              (xa-mac-body-binders (xa-ffi-push-any e rem) nacc))))))))
+          (cond
+            ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-mac-body-binders rem acc))
+            ((and (equal hn "call-c-fn") (pairp args)) (xa-mac-body-binders (xa-ffi-push-any (cdr args) rem) acc))
+            (t
+             (let ((nacc
+                     (cond
+                       ((null (pairp args)) acc)
+                       ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                        (xa-mac-bnd-names-avl (car args) acc))
+                       ((or (equal hn "lambda") (equal hn "mv-let") (equal hn "bind"))
+                        (xa-mac-param-names-avl (car args) acc))
+                       ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+                          (equal hn "defmacro"))
+                        (xa-mac-param-names-avl (if (pairp (cdr args)) (nth 1 args) nil)
+                          (xa-mac-param-names-avl (list (car args)) acc)))
+                       ((or (equal hn "setq") (equal hn "__xa_setq") (equal hn "defvar"))
+                        (xa-mac-param-names-avl (list (car args)) acc))
+                       ((or (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+                          (equal hn "for") (equal hn "dotimes") (equal hn "dolist"))
+                        (xa-mac-pat-syms-avl (list (car args)) acc))
+                       ((equal hn "match") (xa-mac-cls-pat-syms-avl (cdr args) acc))
+                       ((equal hn "recv-match") (xa-mac-cls-pat-syms-avl args acc))
+                       (t acc))))
+               (xa-mac-body-binders (xa-ffi-push-any e rem) nacc)))))))))
 
 ;; Collects `name -> raw type` for the typed parameters `(name T ...)` that the body never rebinds.
 (def- xa-mac-typed-params (params rebound acc)
@@ -565,7 +569,7 @@
     "__xa_contract_assert" "__xa_contract_check"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
-    "__xa_ffi_cb" "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta" "__xa_ref_nom_p"))
+    "__xa_ffi_cb" "__xa_ffi_call_ind" "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta" "__xa_ref_nom_p"))
 
 ;; Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
 (def- xa-chk-licm-pfx-p (s)
@@ -1262,6 +1266,9 @@
     ((and istop (or (equal hn "extern-c") (equal hn "export-c")))
      (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any args nil))))
        (xa-check-internal-loop rem allow-stash)))
+    ((and (equal hn "call-c-fn") (pairp args))
+     (let ((_dok (xa-chk-decl-loop (list (car args)))))
+       (xa-check-internal-loop (xa-chk-push-proper-exprs (cdr args) nil rem) allow-stash)))
     ((and istop (equal hn "module") (pairp args) (xa-asm-proper-list-p args))
      (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-push-exprs (cdr args) t rem)) allow-stash))
     (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))

@@ -310,7 +310,7 @@
     need
     (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-inst-op ins)))
       (cond
-        ((or (equal op "call.ext") (equal op "call.ext.raw")) nil)
+        ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind")) nil)
         ((equal op "call.rt")
          (let* ((a0 (car (xa-air-inst-args ins)))
                 (nm (if (and (pairp a0) (eq (car a0) 'imm-sym)) (nth 1 a0) nil)))
@@ -1016,6 +1016,8 @@
     ((equal hn "recv-match")
      (let ((w1 (xa-umac-fmr-clr (reverse (cdr x)) sc 3 (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk))))
        (if (null w1) nil (xa-cl2 1 (car x) w1))))
+    ((and (equal hn "call-c-fn") (pairp (cdr x)))
+     (xa-cl2 1 (car x) (xa-cl2 1 (nth 1 x) (xa-umac-fmr-xs (cdr (cdr x)) sc (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk)))))
     ((xa-str-in hn "if" "and" "or" "progn" "values" "with-arena" "__xa_otel_end" "catch-return" "return-val" "future" "->>" "__xa_while" "__xa_setq")
      (xa-cl3 6 x sc wk))
     (t (xa-cl3 5 x sc wk))))

@@ -1813,7 +1813,10 @@
   (if (not (pairp ps))
     (reverse acc)
     (let* ((p (car ps))
-           (t0 (if (and (pairp p) (pairp (cdr p))) (string-downcase (str (cadr p))) "i64")))
+           (t0 (cond
+                 ((and (pairp p) (pairp (cdr p))) (string-downcase (str (cadr p))))
+                 ((symbolp p) (string-downcase (str p)))
+                 (t "i64"))))
       (xar-ffi-cfn-member-tys (cdr ps) lang kw (cons (if (equal lang "rust") (xar-ffi-rust-ty t0 kw) t0) acc)))))
 
 ;; Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
@@ -1843,6 +1846,10 @@
         ((and (equal hn "ffi-callback") (fx= (xar-proper-list-len e) 5)
               (symbolp (cadr e)) (symbolp (nth 3 e)) (equal (str (nth 3 e)) "->"))
          (list hd (cadr e) (xar-ffi-cb-sig-text (nth 2 e) (nth 4 e))))
+        ((and (equal hn "call-c-fn") (fx>= (xar-proper-list-len e) 3)
+              (xar-ffi-cfn-ty-p (cadr e)) (symbolp (nth 2 (cadr e))) (equal (str (nth 2 (cadr e))) "->"))
+         (let ((cfn (cadr e)))
+           (cons hd (cons (xar-ffi-cb-sig-text (cadr cfn) (nth 3 cfn)) (xar-ffi-cb-norm-list (cddr e) nil)))))
         ((and (or (equal hn "case") (equal hn "match")) (pairp args))
          (cons hd (cons (xar-ffi-cb-norm-expr (car args)) (xar-ffi-cb-norm-items (cdr args) nil))))
         ((equal hn "recv-match") (cons hd (xar-ffi-cb-norm-items args nil)))
@@ -1894,14 +1901,17 @@
 (def xar-ffi-cb-rev-onto (racc tl)
   (if (null racc) tl (xar-ffi-cb-rev-onto (cdr racc) (cons (car racc) tl))))
 
-;; Test whether any `ffi-callback` head occurs in `stk` (iterative), so callback-free programs skip normalization.
+;; Test whether any `ffi-callback` or `call-c-fn` head occurs in `stk` (iterative), so FFI-free programs skip normalization.
 (def xar-ffi-cb-any-p (stk) -> bool
   (if (null stk)
     nil
     (let ((e (car stk)))
       (cond
         ((not (pairp e)) (xar-ffi-cb-any-p (cdr stk)))
-        ((and (symbolp (car e)) (equal (string-downcase (str (car e))) "ffi-callback")) t)
+        ((and (symbolp (car e))
+              (let ((hn (string-downcase (str (car e)))))
+                (or (equal hn "ffi-callback") (equal hn "call-c-fn"))))
+         t)
         (t (xar-ffi-cb-any-p (cons (car e) (cons (cdr e) (cdr stk)))))))))
 
 ;; Normalize `ffi-callback` forms in a whole program before rendering (identity when the program has none).

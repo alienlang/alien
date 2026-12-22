@@ -517,7 +517,7 @@
     (let ((a (car e))) (xa-scan-ffi-cb-spine (cdr e) (if (pairp a) (cons a stk) stk)))
     (xa-scan-has-ffi-cb-p stk)))
 
-;; Fast explicit-stack predicate testing whether any raw `(ffi-callback ...)` form occurs outside quoted data.
+;; Fast explicit-stack predicate testing whether any raw `(ffi-callback ...)` or `(call-c-fn ...)` occurs outside quoted data.
 (def- xa-scan-has-ffi-cb-p (stk)
   (if (null stk)
     nil
@@ -529,14 +529,14 @@
             ((symbolp hd)
              (cond
                ((or (eq hd 'quote) (eq hd '__xa_vec_lit)) (xa-scan-has-ffi-cb-p rem))
-               ((eq hd 'ffi-callback) t)
+               ((or (eq hd 'ffi-callback) (eq hd 'call-c-fn)) t)
                (t
                 (let* ((s (str hd)) (n (len s)))
                   (if (and (fx> n 0) (xa-str-has-upper-p s 0 n))
                     (let ((low (string-downcase s)))
                       (cond
                         ((or (equal low "quote") (equal low "__xa_vec_lit")) (xa-scan-has-ffi-cb-p rem))
-                        ((equal low "ffi-callback") t)
+                        ((or (equal low "ffi-callback") (equal low "call-c-fn")) t)
                         (t (xa-scan-ffi-cb-spine (cdr e) rem))))
                     (xa-scan-ffi-cb-spine (cdr e) rem))))))
             ((pairp hd) (xa-scan-ffi-cb-spine (cdr e) (cons hd rem)))
@@ -567,15 +567,111 @@
        (let ((r (xa-ffi-cb-rewrite-body (list f))))
          (if (null (cdr r)) (cons f nil) (cons (car (car r)) (cdr r))))))))
 
+;; Parse `call-c-fn` parameter specs: accepts bare type tokens `(ty0 ...)` or named pairs `((p0 ty0) ...)`.
+(def- xa-ffi-parse-call-ind-params (ps seen idx acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (cond
+        ((xa-ffi-raw-c-fn-form-p p)
+         (error "FFI error in call-c-fn: nested c-fn parameter types are not supported"))
+        ((pairp p)
+         (if (or (not (fx= (xa-ffi-list-len p) 2)) (null (symbolp (car p))))
+           (error "FFI error in call-c-fn: parameter must be a type or (name type)")
+           (let* ((pnm (str (car p))) (raw-ty (nth 1 p)) (ty (xa-ffi-call-ind-type-tok raw-ty)))
+             (cond
+               ((xa-air-dual-str-mem-p pnm seen)
+                (error (cat "FFI error in call-c-fn: duplicate parameter name " pnm)))
+               ((xa-ffi-raw-c-fn-form-p raw-ty)
+                (error "FFI error in call-c-fn: nested c-fn parameter types are not supported"))
+               ((equal ty "void") (error "FFI error in call-c-fn: void is only allowed as a return type"))
+               ((null (xa-ffi-call-ind-param-type-valid-p ty))
+                (error (cat "FFI error in call-c-fn: invalid FFI parameter type " (str raw-ty))))
+               (t (xa-ffi-parse-call-ind-params (cdr ps) (cons pnm seen) (fx+ idx 1) (cons (cons pnm ty) acc)))))))
+        (t
+         (let ((ty (xa-ffi-call-ind-type-tok p)))
+           (cond
+             ((equal ty "void") (error "FFI error in call-c-fn: void is only allowed as a return type"))
+             ((null (xa-ffi-call-ind-param-type-valid-p ty))
+              (error (cat "FFI error in call-c-fn: invalid FFI parameter type " (str p))))
+             (t (xa-ffi-parse-call-ind-params (cdr ps) seen (fx+ idx 1) (cons (cons (cat "a" (str idx)) ty) acc))))))))))
+
+;; Parse and validate `(call-c-fn (c-fn <params> -> <ret-ty>) ptr-expr arg0 ...)`, returning `(call-c-fn sig ptr args)`.
+(def xa-ffi-parse-call-c-fn (form)
+  (let ((flen (if (pairp form) (xa-ffi-list-len form) -1)))
+    (if (fx< flen 3)
+      (error "FFI error: call-c-fn requires (call-c-fn (c-fn (ty ...) -> ret-ty) ptr-expr arg ...)")
+      (let* ((raw-cfn (nth 1 form)) (ptr-e (nth 2 form)) (arg-es (cdr (cdr (cdr form)))))
+        (if (or (null (xa-ffi-raw-c-fn-form-p raw-cfn)) (not (fx= (xa-ffi-list-len raw-cfn) 4)))
+          (error "FFI error in call-c-fn: first operand must be (c-fn (ty ...) -> ret-ty)")
+          (let ((raw-ps (nth 1 raw-cfn)) (arrow (nth 2 raw-cfn)) (raw-ret (nth 3 raw-cfn)))
+            (cond
+              ((fx< (xa-ffi-list-len raw-ps) 0)
+               (error "FFI error in call-c-fn: c-fn parameter list must be a proper list"))
+              ((fx> (xa-ffi-list-len raw-ps) 16)
+               (error (cat "FFI error in call-c-fn: too many parameters (" (cat (str (xa-ffi-list-len raw-ps)) ", max 16)"))))
+              ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
+               (error "FFI error in call-c-fn: c-fn expected -> before return type"))
+              ((xa-ffi-raw-c-fn-form-p raw-ret)
+               (error "FFI error in call-c-fn: nested c-fn return types are not supported"))
+              (t
+               (let* ((ps (xa-ffi-parse-call-ind-params raw-ps nil 0 nil))
+                      (rty (xa-ffi-call-ind-type-tok raw-ret))
+                      (nexp (xa-ffi-list-len ps))
+                      (ngot (xa-ffi-list-len arg-es)))
+                 (cond
+                   ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
+                    (error (cat "FFI error in call-c-fn: " (cat rty " is param-only and disallowed as return type"))))
+                   ((null (xa-ffi-call-ind-ret-type-valid-p rty))
+                    (error (cat "FFI error in call-c-fn: invalid FFI return type " (str raw-ret))))
+                   ((not (fx= nexp ngot))
+                    (error (cat "FFI error in call-c-fn: arity mismatch (expected "
+                             (cat (str nexp) (cat ", got " (cat (str ngot) ")"))))))
+                   (t (list 'call-c-fn (xa-ffi-sig-type-key ps rty) ptr-e arg-es))))))))))))
+
+;; Validate every param type string in a decoded `call.ext.ind` signature list.
+(def- xa-ffi-call-ind-ptys-ok-p (tys cnt)
+  (cond
+    ((fx> cnt 16) nil)
+    ((null tys) t)
+    ((xa-ffi-call-ind-param-type-valid-p (car tys)) (xa-ffi-call-ind-ptys-ok-p (cdr tys) (fx+ cnt 1)))
+    (t nil)))
+
+;; Decode canonical `call.ext.ind` signature `"t0,t1->ret"` into `(cons param-ty-list ret-ty)`, or nil if malformed.
+(def xa-ffi-call-ind-decode-sig (sig)
+  (if (not (stringp sig))
+    nil
+    (let ((ai (string-find sig "->" 0)))
+      (if (or (null ai) (fx< ai 0))
+        nil
+        (let* ((ps-str (sub sig 0 ai))
+               (rty (sub sig (fx+ ai 2) (len sig)))
+               (tys (xa-ffi-split ps-str 44)))
+          (if (and (xa-ffi-call-ind-ret-type-valid-p rty) (xa-ffi-call-ind-ptys-ok-p tys 0))
+            (cons tys rty)
+            nil))))))
+
+;; Partition callback target strings from `__xa_ffi_ind` markers emitted by `xa-ffi-cb-rewrite-body`.
+(def- xa-scan-cb-split (xs strs has-ind)
+  (cond
+    ((null xs) (cons strs has-ind))
+    ((eq (car xs) '__xa_ffi_ind) (xa-scan-cb-split (cdr xs) strs t))
+    (t (xa-scan-cb-split (cdr xs) (cons (car xs) strs) has-ind))))
+
 ;; Records callback target functions as export roots (kept by tree shaking, excluded from closed-world rewrites)
-;; and sets the `" ?ffi_cb_used"` marker in `stypes` so callback collection can skip callback-free modules.
+;; and sets `" ?ffi_cb_used"` / `" ?ffi_ind_used"` markers in `stypes` so later passes skip FFI-free modules.
 (def- xa-scan-cb-note (afns mod)
-  (let* ((v (cdr (cdr (cdr mod))))
-         (mod1 (xa-cmod-with-v mod (put v 16 (xa-rev-prepend afns (at v 16)))))
+  (let* ((sp (xa-scan-cb-split afns nil nil))
+         (cb-fns (car sp))
+         (has-ind (cdr sp))
+         (v (cdr (cdr (cdr mod))))
+         (mod1 (if (null cb-fns) mod (xa-cmod-with-v mod (put v 16 (xa-rev-prepend cb-fns (at v 16))))))
          (tt (xa-cmod-typtbl mod1))
          (ft (if (null tt) nil (car tt)))
-         (st (if (null tt) nil (car (cdr tt)))))
-    (xa-cmod-set-typtbl mod1 (list ft (xa-sb-put " ?ffi_cb_used" t st)))))
+         (st0 (if (null tt) nil (car (cdr tt))))
+         (st1 (if (null cb-fns) st0 (xa-sb-put " ?ffi_cb_used" t st0)))
+         (st2 (if has-ind (xa-sb-put " ?ffi_ind_used" t st1) st1)))
+    (xa-cmod-set-typtbl mod1 (list ft st2))))
 
 ;; Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
 (def- xa-scan-ffi-param-norms (ps acc)
@@ -936,9 +1032,13 @@
          (isgenfn (pairp hdr))
          (hinfo (if isgenfn (xa-parse-fn-hdr hdr "Function error") nil))
          (fname (if isgenfn (str (car hdr)) (str hdr)))
-         (_fok (if (and (fx= (len fname) 12) (equal (string-downcase fname) "ffi-callback"))
-                 (error "Cannot define ffi-callback: it is a reserved form")
-                 t))
+         (_fok (let ((n (len fname)))
+                 (cond
+                   ((and (fx= n 12) (equal (string-downcase fname) "ffi-callback"))
+                    (error "Cannot define ffi-callback: it is a reserved form"))
+                   ((and (fx= n 9) (equal (string-downcase fname) "call-c-fn"))
+                    (error "Cannot define call-c-fn: it is a reserved form"))
+                   (t t))))
          (fntparams (if isgenfn (nth 2 hinfo) nil))
          (fneffparams (if isgenfn (nth 3 hinfo) nil))
          (fntpset (if (null fntparams) nil (xa-str-list-to-avl fntparams nil)))
@@ -1306,7 +1406,7 @@
     (if (fx< n 4)
       nil
       (case (at nm 0)
-        (95 (xa-cap-decode (xa-kv-code nm " __xa_recv_stash_take:a __xa_recv_stash_put:a __xa_recv_deadline:a __xa_recv_mbox_raw:a __xa_ffi_cb:f __xa_otel_span_enter:T __xa_otel_span_commit:T __xa_otel_ctx_enter:T __xa_otel_ctx_install_root:T __xa_otel_sync_op_enter:I ")))
+        (95 (xa-cap-decode (xa-kv-code nm " __xa_recv_stash_take:a __xa_recv_stash_put:a __xa_recv_deadline:a __xa_recv_mbox_raw:a __xa_ffi_cb:f __xa_ffi_call_ind:f __xa_otel_span_enter:T __xa_otel_span_commit:T __xa_otel_ctx_enter:T __xa_otel_ctx_install_root:T __xa_otel_sync_op_enter:I ")))
         (97 (if (equal nm "append-file") "fs-rw" nil))
         (98 (if (equal nm "bytes-write-file") "fs-rw" nil))
         (99 (if (equal nm "cli-args") "io" nil))

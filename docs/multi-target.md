@@ -223,7 +223,30 @@ Static validation rules:
 
 A native `extern-c` parameter can declare a callback pointer with `(c-fn ((arg i32)) -> i64)` and pass `(ffi-callback handler ((arg i32)) -> i64)` for a matching top-level Alien function. This emits a C-callable trampoline (not a capturing closure) and is unsupported on `wasm32`.
 
-**x86-64 host `gs:` around `extern-c` calls and standalone callbacks:**
+### Direct Indirect C Function Pointer Calls (`call-c-fn`)
+
+Under `--out-obj` (including `--lib --caps ffi` and `--strict-c-abi`), Alien code can call a C function pointer passed dynamically from C (as a `c-ptr` parameter, read from a C struct with `ffi-read-ptr`, or returned from `extern-c`) directly without an external C wrapper trampoline per signature:
+
+```lisp
+;; Accepts bare type tokens `(ty ...)` or named pairs `((p ty) ...)`, 0..16 parameters
+(def invoke-op ((cb int) (a i64) (b f64)) -> f64 !ffi
+  (call-c-fn (c-fn (i32 f64) -> f64) cb a b))
+
+(export-c "invoke_op" invoke-op ((cb c-ptr) (a i32) (b f64)) -> f64)
+```
+
+Safety, capability, and cross-target ABI contract:
+- Requires `!ffi` and `--out-obj` (rejected fail-closed under `--caps none`, static `--out-elf`, `--freestanding`, and `--wasm-minimal-abi`, as well as inside Tier-1 sandboxes via the runtime sandbox gate).
+- Null function-pointer check: `ptr == 0` traps cleanly with the structured Alien runtime error `"FFI: null function pointer"` before allocating any `c-str` temporary buffers. In-module `xa-try` catches it on all targets (including `--wasm-no-eh`). Across an `--lib` `export-c` boundary:
+  - **Native targets and Wasm32 with Wasm EH (default):** uncaught null-pointer traps return the `export-c :on-error` (or `--strict-c-abi` default) sentinel directly and record the error in `alien_last_error()`.
+  - **Wasm32 with `--wasm-no-eh` (including `--wasm-embedded`):** uncaught null-pointer traps record `"FFI: null function pointer"` in `alien_last_error()` and throw a Wasm trap (`unreachable`) to the host rather than returning an `:on-error` sentinel; the host must catch the exception, optionally inspect `alien_last_error()`, and call `alien_wasm_reset()` before reusing the instance.
+- Supported parameter types (`0..16` arguments): `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64` (alias `int`), `u64`, `f32`, `f64`, `bool`, `c-ptr` (alias `ptr`), and `c-str` (param-only; NUL-checked with automatic LIFO cleanup on return or unwind). Supported return types: all scalar/pointer types above plus `void` (narrow integer and `bool` returns mask/sign-extend their ABI-defined low bits). Nested `c-fn` types are rejected fail-closed.
+- Cross-target lowering via AIR `call.ext.ind`:
+  - **x86-64 SysV & Win64:** full 0..16-arg register + 16B-aligned stack/shadow frame, host `gs:` swap on default Linux `--lib` (`--lib-tc=r15`, Android x86-64, and Win64 emit zero `%gs:`), FP-segment chaining and `hp`/`hl` flush/reload for GC-safe reentrant C-to-Alien callbacks, invoked via `call *%r11`.
+  - **AArch64 Linux & Apple Darwin/iOS:** full 0..16-arg register + 16B-aligned stack frame (naturally aligned packed `sturb`/`sturh`/`stur w` fixed stack args on Apple arm64; zero `x18` touches), FP-segment chaining and `x27`/`x26` flush/reload, invoked via `blr x16`.
+  - **Wasm32:** exports a growable funcref table 0 as `__indirect_function_table` when `call-c-fn` is present (shared with internal closure slots; hosts must `table.grow` and populate their own slots rather than overwriting reserved entries), checks `ptr != 0` (`"FFI: null function pointer"`) and `ptr <= 0xFFFFFFFF` (trapping with `"Memory access out of bounds"` on `> 0xFFFFFFFF`), spills/reloads shadow-stack GC roots, wraps host re-entry state (`$g_act` / `$g_pages`), and invokes `call_indirect <sig> 0` (leaving non-`call-c-fn` modules byte-for-byte unchanged). Supplying a valid nonzero table index matching the declared Wasm signature is a host precondition; an engine signature-mismatch or uninitialized-slot trap throws a host `WebAssembly.RuntimeError` (distinct from Alien's null-pointer error).
+
+**x86-64 host `gs:` around `extern-c` / `call-c-fn` calls and standalone callbacks:**
 
 - Because default `gs`-mode x86-64 Alien addresses its Thread Context through `gs:`, default `gs`-mode `--lib` objects and standalone `--out-obj` programs whose host initialized `gs:` swap the host `gs:` base back in across every `extern-c` call (register or stack args, via `wrgsbase` or `arch_prctl(ARCH_SET_GS)`) on main and spawned threads.
 - Opt-in Linux `--lib-tc=r15` `--lib` objects (like Android x86-64 and Win64) pin `r15` as the TC base instead, compiling runtime helpers live (bypassing the precompiled `gs:` runtime templates) and emitting zero `%gs:`, `rdgsbase`/`wrgsbase`, or `arch_prctl` GS syscalls across exports, `extern-c` calls, and spawned threads.
@@ -238,7 +261,7 @@ A native `extern-c` parameter can declare a callback pointer with `(c-fn ((arg i
 - Alien enforces null checks (`ptr != 0`), length bounds (`0 <= len <= 256 MiB`), 64-bit pointer arithmetic overflow checks, and interior-NUL checks on outbound `c-str`.
 - Validity, mappedness, alignment, and lifetime of foreign C pointers are C-side preconditions. Passing a dangling or unmapped pointer from C can fault the host process outside `xa-try` containment.
 - `--caps none` rejects `!ffi`. Sandboxes (`xa-jit-sandbox*`) unconditionally reject `"ffi"` (sandbox `"all"` stays `191`, never including `!ffi`).
-- Pure `def` functions targeted by `export-c` keep full Lean 4 (`--verify`) and native (`--verify-native`) proof extraction because `export-c` wraps them separately without tainting the pure target. Functions calling `extern-c` or `ffi-*` are treated as opaque `!ffi` effects.
+- Pure `def` functions targeted by `export-c` keep full Lean 4 (`--verify`) and native (`--verify-native`) proof extraction because `export-c` wraps them separately without tainting the pure target. Functions calling `extern-c`, `call-c-fn`, or `ffi-*` are treated as opaque `!ffi` effects.
 
 ### FFI Scalar Types
 
