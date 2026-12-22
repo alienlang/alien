@@ -368,7 +368,6 @@
 ;; Links assembly and freestanding C to the emitted Alien-S code at the checked virtual address.
 (def- build-guest ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((src (boot-src))
-         (guest (cat work "/guest.o"))
          (entry (cat work "/boot_entry.o"))
          (leaves (cat work "/kernel-leaves.o"))
          (isa (cat work "/boot-isa.o"))
@@ -379,7 +378,6 @@
          (verify-dump verifier (cat work "/boot-extra-leaves.a64.mir") 140 "extra AArch64")
          (verify-dump-opts verifier (cat work "/boot-hal-isa.x64.airdump") nil 7 "HAL ISA x86-64")
          (verify-isa-unpriv-reject verifier (cat work "/boot-hal-isa.x64.airdump"))
-         (boot-cc cc "guest.c" guest nil)
          (r0/emit-guest-core-obj (cat work "/guest-core.o"))
          (boot-cc cc "user_domain.c" (cat work "/user-domain.o") nil)
          (ud0/emit-ud-core-obj (cat work "/ud-core.o"))
@@ -392,7 +390,7 @@
          (boot-command (list as "--64" "-I" work "-o" hal (cat work "/boot-hal-isa.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" extra (cat work "/boot-extra-leaves.S")) 120)
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                             "-T" (cat src "kernel.ld") "-o" out entry guest (cat work "/guest-core.o")
+                             "-T" (cat src "kernel.ld") "-o" out entry (cat work "/guest-core.o")
                              leaves isa hal extra (cat work "/user-entry.o")
                              (cat work "/user-images.o") (cat work "/user-domain.o")
                              (cat work "/ud-core.o") (cat work "/alienfs.o"))

@@ -411,22 +411,19 @@
 
   ;; Test-only external symbols for x64_kcap_test2.o (eb = 4: 0=null, 1=cap_test_apply_sys_hook,
   ;; 2=v21_run_post_tests, 3=kcap_s1_test_cb).
-  ;; +0=g_kcap_test_env +1=kcs +2=s1 +3=doms +4=st +5=g_v21_fc +6=g_tpm_io +7=frame_lock
+  ;; +0=g_test_hst +1=kcs +2=s1 +3=doms +4=st +5=g_v21_fc +6=g_tpm_io +7=frame_lock
   ;; +8=permit_lock +9=lifecycle_lock +10=g_reaper_lock +11=g_reaper_q +12=g_lifecycle_lock_owner
   ;; +13=k4_test +14=k4_misc2 +15=kdom_dir +16=spin_lock +17=spin_lock_irqsave
   ;; +18=spin_unlock_irqrestore +19=v21_drv +20=kcap_test_v21_loop2 +21=kkeystore_test_q
   ;; +22=kkeystore_op +23=kcap_test_all_op +24=capstone_reaper_step +25=v21_cut1_fault
-  ;; +26=kkeystore_test_mint_files_cap +27=kkeystore_syscall +28=cap_fsm +29=cap_find_live_slot_by_dom_id
-  ;; +30=cap_sys_call +31=cpu_id +32=dom_pt +33=upt_lookup +34=uart_write +35=uk_in8
-  ;; +36=memset +37=ktpm_run_w1_test +38=boot_err_id +39=kkeystore_run_v21_test
-  ;; +40=kkeystore_r3_inflight_count
-  ;; g_kcap_test_env[11]:
-  ;; [0]=g_test_hst [1]=&g_test_afs_picker_reqs [2]=&g_test_force_tlb_fail
-  ;; [3]=&g_v21_init_saw_files_ready [4]=&g_v21_reg_id
-  ;; [5]=capstone_run_w1_test [6]=capstone_run_w2_test [7]=capstone_run_w3_test
-  ;; [8]=capstone_run_afs_test [9]=spin_unlock_test_cb? (no, spin_unlock is release store + sched_lock_seq)
+  ;; +26=kkeystore_syscall +27=cap_fsm +28=cap_find_live_slot_by_dom_id +29=cap_sys_call
+  ;; +30=cpu_id +31=dom_pt +32=upt_lookup +33=uart_write +34=uk_in8 +35=memset
+  ;; +36=ktpm_run_w1_test +37=boot_err_id +38=kkeystore_run_v21_test
+  ;; +39=g_test_afs_picker_reqs +40=g_test_force_tlb_fail +41=g_v21_init_saw_files_ready
+  ;; +42=g_v21_reg_id +43=capstone_run_w1_test +44=capstone_run_w2_test
+  ;; +45=capstone_run_w3_test +46=capstone_run_afs_test
   (def- kcap-test2-exts () -> (list (pair str bool))
-    (list (cons "g_kcap_test_env" t) (cons "kcs" t) (cons "s1" t) (cons "doms" t) (cons "st" t)
+    (list (cons "g_test_hst" t) (cons "kcs" t) (cons "s1" t) (cons "doms" t) (cons "st" t)
           (cons "g_v21_fc" t) (cons "g_tpm_io" t) (cons "frame_lock" t) (cons "permit_lock" t)
           (cons "lifecycle_lock" t) (cons "g_reaper_lock" t) (cons "g_reaper_q" t)
           (cons "g_lifecycle_lock_owner" t)
@@ -440,7 +437,11 @@
           (cons "cap_sys_call" nil) (cons "cpu_id" nil) (cons "dom_pt" nil)
           (cons "upt_lookup" nil) (cons "uart_write" nil) (cons "uk_in8" nil)
           (cons "memset" nil) (cons "ktpm_run_w1_test" nil) (cons "boot_err_id" nil)
-          (cons "kkeystore_run_v21_test" nil)))
+          (cons "kkeystore_run_v21_test" nil)
+          (cons "g_test_afs_picker_reqs" t) (cons "g_test_force_tlb_fail" t)
+          (cons "g_v21_init_saw_files_ready" t) (cons "g_v21_reg_id" t)
+          (cons "capstone_run_w1_test" nil) (cons "capstone_run_w2_test" nil)
+          (cons "capstone_run_w3_test" nil) (cons "capstone_run_afs_test" nil)))
 
   ;; Test-only cap_test_apply_sys_hook(edi=d, rsi=f, rdx=kind) and v21_run_post_tests().
   (def- kcap-test2-part1 ((eb i64)) -> (list any)
@@ -451,21 +452,21 @@
       (a/x-mov32-rr (a/R12) (a/RDI)) (a/x-mov-rr (a/R13) (a/RSI)) (a/x-mov-rr (a/R14) (a/RDX))
       (a/x-imul-rri (a/RAX) (a/R12) 1256) (a/x-lea-rip (a/RCX) (fx+ eb 3) 0)
       (a/x-ld32-idx (a/R8) (a/RCX) (a/RAX) 1 368)
-      (a/x-ld64-rip (a/RDI) eb 0) (a/x-mov-imm (a/RSI) 48)
+      (a/x-lea-rip (a/RDI) eb 0) (a/x-mov-imm (a/RSI) 48)
       (a/x-mov-rr (a/RDX) (a/R13)) (a/x-mov-imm (a/RCX) 176)
       (a/x-mov-rr (a/R9) (a/R14)) (a/x-st64-imm (a/RSP) 0 4)
       (a/x-call-sym (fx+ eb 13)) (a/x-mov-rr (a/RBX) (a/RAX))
       (a/x-test-rr (a/R14) (a/R14)) (a/x-jne "th_ret")
       (a/x-cmp-ri (a/RBX) 1) (a/x-jne "th_c3")
-      (a/x-ld64-rip (a/RCX) eb 0) (a/x-ld64 (a/RAX) (a/RCX) 16)
+      (a/x-lea-rip (a/RCX) eb 0) (a/x-ld64 (a/RAX) (a/RCX) 16)
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "th_ret")
       (a/x-mov-imm (a/RDX) 1520) (a/x-outw)
       (a/x-st64-imm (a/RCX) 16 0) (a/x-jmp "th_ret")
       (a/lbl "th_c3")
       (a/x-cmp-ri (a/RBX) 3) (a/x-jne "th_ret")
-      (a/x-ld64-rip (a/RCX) eb 8) (a/x-ld32 (a/RAX) (a/RCX) 0)
-      (a/x-add-ri (a/RAX) 1) (a/x-st32 (a/RCX) 0 (a/RAX))
-      (a/x-ld64-rip (a/RCX) eb 0) (a/x-ld64 (a/RAX) (a/RCX) 24)
+      (a/x-ld32-rip (a/RAX) (fx+ eb 39) 0)
+      (a/x-add-ri (a/RAX) 1) (a/x-st32-rip (fx+ eb 39) 0 (a/RAX))
+      (a/x-lea-rip (a/RCX) eb 0) (a/x-ld64 (a/RAX) (a/RCX) 24)
       (a/x-cmp-ri (a/RAX) 1) (a/x-jne "th_ret")
       (a/x-mov-imm (a/RDI) 4) (a/x-mov-rr (a/RSI) (a/R12))
       (a/x-ld64 (a/RDX) (a/R13) 88) (a/x-add-ri (a/RDX) 72)
@@ -474,7 +475,7 @@
       (a/x-lea-rip (a/RDI) (fx+ eb 8) 0) (a/x-call-sym (fx+ eb 17)) (a/x-st64 (a/RSP) 8 (a/RAX))
       (a/x-mov-imm (a/RDI) 5) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-zero (a/RCX))
       (a/x-call-sym (fx+ eb 19)) (a/x-cmp-ri (a/RAX) 1) (a/x-jne "th_u")
-      (a/x-ld64-rip (a/RCX) eb 0) (a/x-st64-imm (a/RCX) 24 2)
+      (a/x-lea-rip (a/RCX) eb 0) (a/x-st64-imm (a/RCX) 24 2)
       (a/lbl "th_u")
       (a/x-lea-rip (a/RDI) (fx+ eb 8) 0) (a/x-ld64 (a/RSI) (a/RSP) 8) (a/x-call-sym (fx+ eb 18))
       (a/lbl "th_ret")
@@ -578,7 +579,7 @@
       (a/x-mov-imm (a/RAX) -1) (a/x-st32-rip (fx+ eb 12) 0 (a/RAX))
       (a/x-zero (a/RAX)) (a/x-st32-rip (fx+ eb 9) 0 (a/RAX)) (a/x-jmp "v21_l")
       (a/lbl "v21_8")
-      (a/x-ld64-rip (a/RCX) eb 16) (a/x-st32-imm (a/RCX) 0 1)
+      (a/x-mov-imm (a/RAX) 1) (a/x-st32-rip (fx+ eb 40) 0 (a/RAX))
       (a/x-lea-rip (a/RDI) (fx+ eb 10) 0) (a/x-call-sym (fx+ eb 17)) (a/x-st64 (a/RSP) 40 (a/RAX))
       (a/x-mov-rr (a/RDI) (a/R13)) (a/x-mov-imm (a/RSI) 336)
       (a/x-lea-rip (a/RDX) (fx+ eb 11) 0) (a/x-mov-imm (a/RCX) 512)
@@ -621,7 +622,7 @@
       ;; Phase 0: COM1 tag read + init vt[0..12]
       (a/lbl "cb_p0")
       (a/x-lea (a/RDI) (a/RSP) 32) (a/x-zero (a/RAX)) (a/x-mov-imm (a/RCX) 6) (a/x-rep-stosq)
-      (a/x-ld64-rip (a/RCX) eb 32) (a/x-st64-imm (a/RCX) 0 0)
+      (a/x-zero (a/RAX)) (a/x-st64-rip (fx+ eb 42) 0 (a/RAX))
       (a/x-mov-imm (a/RDI) 1021) (a/x-call-sym (fx+ eb 34)) (a/x-test-ri (a/RAX) 1) (a/x-je "cb_p0v")
       (a/x-mov-imm (a/RDI) 1016) (a/x-call-sym (fx+ eb 34)) (a/x-st8 (a/RSP) 32 (a/RAX))
       (a/x-and-ri (a/RAX) 255) (a/x-cmp-ri (a/RAX) 118) (a/x-jne "cb_p0v")
@@ -636,11 +637,11 @@
       (a/lbl "cb_p0k")
       (a/x-lea (a/RDI) (a/RSP) 32) (a/x-mov-imm (a/RSI) 48) (a/x-zero (a/RDX)) (a/x-zero (a/RCX))
       (a/x-zero (a/R8)) (a/x-zero (a/R9)) (a/x-st64-imm (a/RSP) 0 0) (a/x-call-sym (fx+ eb 13))
-      (a/x-ld64-rip (a/RCX) eb 32) (a/x-st64 (a/RCX) 0 (a/RAX))
+      (a/x-st64-rip (fx+ eb 42) 0 (a/RAX))
       (a/lbl "cb_p0v")
       (a/x-lea (a/RDI) (a/R12) 256) (a/x-zero (a/RSI)) (a/x-mov-imm (a/RDX) 104) (a/x-call-sym (fx+ eb 35))
       (a/x-ld32 (a/RAX) (a/R14) 12) (a/x-test-ri (a/RAX) 4) (a/x-je "cb_ret")
-      (a/x-ld64-rip (a/RCX) eb 32) (a/x-ld64 (a/RAX) (a/RCX) 0) (a/x-st64 (a/R12) 256 (a/RAX)) (a/x-jmp "cb_ret")
+      (a/x-ld64-rip (a/RAX) (fx+ eb 42) 0) (a/x-st64 (a/R12) 256 (a/RAX)) (a/x-jmp "cb_ret")
       ;; Phase 1: bi->test_mode == 201/202/206 with TPM flag
       (a/lbl "cb_p1")
       (a/x-ld32 (a/RAX) (a/R14) 12) (a/x-test-ri (a/RAX) 4) (a/x-je "cb_ret")
@@ -657,7 +658,7 @@
       ;; Phase 3: v21_drv(8, 0, test_mode, g_v21_reg_id)
       (a/lbl "cb_p3")
       (a/x-mov-imm (a/RDI) 8) (a/x-zero (a/RSI)) (a/x-ld64 (a/RDX) (a/R14) 56)
-      (a/x-ld64-rip (a/RCX) eb 32) (a/x-ld64 (a/RCX) (a/RCX) 0) (a/x-call-sym (fx+ eb 19))
+      (a/x-ld64-rip (a/RCX) (fx+ eb 42) 0) (a/x-call-sym (fx+ eb 19))
       (a/x-cmp-ri (a/RAX) 1) (a/x-jne "cb_p3b")
       (a/x-ld64 (a/RDI) (a/R12) 200) (a/x-lea-rip (a/RSI) (fx+ eb 2) 74344)
       (a/x-ld32-rip (a/RDX) (fx+ eb 2) 76416) (a/x-call-sym (fx+ eb 36)) (a/x-jmp "cb_ret")
@@ -671,18 +672,19 @@
       (a/x-ld64 (a/R8) (a/R14) 56) (a/x-zero (a/R9)) (a/x-st64-imm (a/RSP) 0 1)
       (a/x-call-sym (fx+ eb 13))
       (a/x-cmp-ri (a/RAX) 4) (a/x-jne "cb_p4w")
-      (a/x-ld64-rip (a/RCX) eb 0) (a/x-st64-imm (a/RCX) 24 1) (a/x-jmp "cb_ret")
+      (a/x-lea-rip (a/RCX) eb 0) (a/x-st64-imm (a/RCX) 24 1) (a/x-jmp "cb_ret")
       (a/lbl "cb_p4w")
-      (a/x-cmp-ri (a/RAX) 1) (a/x-jl "cb_ret") (a/x-cmp-ri (a/RAX) 5) (a/x-jg "cb_ret")
-      (a/x-sub-ri (a/RAX) 1) (a/x-lea-rip (a/RCX) eb 40) (a/x-ld64-idx (a/RAX) (a/RCX) (a/RAX) 8 0)
-      (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "cb_ret")
-      (a/x-ld64 (a/RDI) (a/R14) 56) (a/x-call-reg (a/RAX)) (a/x-jmp "cb_ret")
+      (a/x-ld64 (a/RDI) (a/R14) 56)
+      (a/x-cmp-ri (a/RAX) 1) (a/x-jne "cb_p4w2") (a/x-call-sym (fx+ eb 43)) (a/x-jmp "cb_ret")
+      (a/lbl "cb_p4w2") (a/x-cmp-ri (a/RAX) 2) (a/x-jne "cb_p4w3") (a/x-call-sym (fx+ eb 44)) (a/x-jmp "cb_ret")
+      (a/lbl "cb_p4w3") (a/x-cmp-ri (a/RAX) 3) (a/x-jne "cb_p4w5") (a/x-call-sym (fx+ eb 45)) (a/x-jmp "cb_ret")
+      (a/lbl "cb_p4w5") (a/x-cmp-ri (a/RAX) 5) (a/x-jne "cb_ret") (a/x-call-sym (fx+ eb 46)) (a/x-jmp "cb_ret")
       ;; Phase 5: act == 16 vt[0] in 4..6
       (a/lbl "cb_p5")
       (a/x-ld64 (a/RAX) (a/R12) 256) (a/x-cmp-ri (a/RAX) 4) (a/x-jb "cb_ret")
       (a/x-cmp-ri (a/RAX) 6) (a/x-ja "cb_ret")
       (a/x-mov-imm (a/RDI) 7) (a/x-zero (a/RSI))
-      (a/x-ld64-rip (a/RCX) eb 24) (a/x-ld32s (a/RDX) (a/RCX) 0) (a/x-zero (a/RCX))
+      (a/x-ld32s-rip (a/RDX) (fx+ eb 41) 0) (a/x-zero (a/RCX))
       (a/x-call-sym (fx+ eb 19))
       (a/x-lea-rip (a/RDI) (fx+ eb 3) 0) (a/x-mov-imm (a/RSI) 20096)
       (a/x-lea-rip (a/RDX) (fx+ eb 4) 0) (a/x-mov-imm (a/RCX) 8192)
@@ -721,8 +723,8 @@
       (a/lbl "cb_p7")
       (a/x-ld64 (a/RAX) (a/R14) 56) (a/x-cmp-ri (a/RAX) 207) (a/x-jne "cb_ret")
       (a/x-mov-imm (a/RDI) 4) (a/x-zero (a/RSI))
-      (a/x-ld64-rip (a/RCX) eb 8) (a/x-ld32 (a/RDX) (a/RCX) 0)
-      (a/x-ld64-rip (a/RCX) eb 0) (a/x-ld64 (a/RCX) (a/RCX) 24)
+      (a/x-ld32-rip (a/RDX) (fx+ eb 39) 0)
+      (a/x-lea-rip (a/RCX) eb 0) (a/x-ld64 (a/RCX) (a/RCX) 24)
       (a/x-call-sym (fx+ eb 19)) (a/x-cmp-ri (a/RAX) 0) (a/x-jle "cb_ret")
       (a/x-mov-rr (a/RDI) (a/R12)) (a/x-mov-rr (a/RSI) (a/RAX)) (a/x-call-sym (fx+ eb 33))
       (a/lbl "cb_ret")

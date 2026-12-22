@@ -30,58 +30,45 @@ static inline int boot_io_payload_valid(const struct kvm_run *run, size_t map_si
 }
 
 /* All resets use a half-open [start, end) page-aligned interior hot RW slot strictly
- * above WARM_GUEST_LOW_GPA and ending at or below WARM_GUEST_HIGH_GPA (exclusive),
- * leaving non-empty dirty-logged Slots 1 and 2 covering both witness regions. */
+ * above WARM_GUEST_LOW_GPA and ending at or below WARM_GUEST_HIGH_GPA (exclusive). */
 static inline int boot_hybrid_span_valid(uint64_t start, uint64_t end) {
   return start > WARM_GUEST_LOW_GPA && end <= WARM_GUEST_HIGH_GPA && start < end &&
          ((start | end) & (GUEST_PAGE_SIZE - 1u)) == 0u;
 }
 
-/* KVM's in-memory bitmap contains slot-relative pages; validated by Typed Alien-S
- * bw_dirty_bitmap_valid_s. */
-static inline int boot_dirty_bitmap_valid(uint64_t base_page, uint64_t pages, const uint64_t *bits,
+/* Dirty-bitmap, snapshot-RAM, and CLI path guards validated by boot-warm-vmm.bin. */
+static inline int boot_dirty_bitmap_valid(uint64_t base, uint64_t pages, const uint64_t *bits,
                                           size_t words) {
-  return ((int (*)(uint64_t, uint64_t, const uint64_t *, size_t))boot_warm_fn(12u))(
-      base_page, pages, bits, words);
+  return ((int (*)(uint64_t, uint64_t, const uint64_t *, size_t))boot_warm_fn(12u))(base, pages,
+                                                                                    bits, words);
 }
-
-/* Checkpoint RAM and CLI path guards validated by Typed Alien-S in boot_warm_leaves.aln. */
-static inline int boot_snapshot_ram_valid(const void *guest, const void *clean,
-                                          size_t clean_bytes) {
-  return ((int (*)(const void *, const void *, size_t))boot_warm_fn(15u))(guest, clean,
-                                                                          clean_bytes);
+static inline int boot_snapshot_ram_valid(const void *g, const void *c, size_t n) {
+  return ((int (*)(const void *, const void *, size_t))boot_warm_fn(15u))(g, c, n);
 }
-
 static inline int boot_path_arg_valid(const char *path) {
   return ((int (*)(const char *))boot_warm_fn(16u))(path);
 }
 
 #ifdef ALIEN_OS_KVM_BOOT_POLICY_EXPORT
-int boot_policy_io_allowed(uint32_t port, uint32_t dir, uint32_t size, uint32_t count,
-                           int packed_tx, int dlab) {
-  return boot_io_allowed((uint16_t)port, (uint8_t)dir, (uint8_t)size, count, packed_tx, dlab);
+uint64_t boot_policy_test(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  if (op == 0)
+    return (uint64_t)boot_io_allowed((uint16_t)a, (uint8_t)b, (uint8_t)c, (uint32_t)d,
+                                     (int)((a >> 16) & 1u), (int)((a >> 24) & 1u));
+  if (op == 1)
+    return (uint64_t)sizeof(struct kvm_run);
+  if (op == 2) {
+    struct kvm_run r = {.io = {.size = (uint8_t)a, .count = (uint32_t)b, .data_offset = c}};
+    return (uint64_t)boot_io_payload_valid(&r, (size_t)d);
+  }
+  if (op == 3)
+    return (uint64_t)boot_hybrid_span_valid(a, b);
+  if (op == 4)
+    return (uint64_t)boot_dirty_bitmap_valid(a, b, (const uint64_t *)(uintptr_t)c, (size_t)d);
+  if (op == 5)
+    return (uint64_t)boot_snapshot_ram_valid((const void *)(uintptr_t)a, (const void *)(uintptr_t)b,
+                                             (size_t)c);
+  return (uint64_t)boot_path_arg_valid((const char *)(uintptr_t)a);
 }
-uint64_t boot_policy_kvm_run_size(void) { return (uint64_t)sizeof(struct kvm_run); }
-int boot_policy_io_payload_valid(uint32_t size, uint32_t count, uint64_t off, uint64_t map_size) {
-  struct kvm_run run;
-  memset(&run, 0, sizeof run);
-  run.io.size = (uint8_t)size;
-  run.io.count = count;
-  run.io.data_offset = off;
-  return boot_io_payload_valid(&run, (size_t)map_size);
-}
-int boot_policy_hybrid_span_valid(uint64_t start, uint64_t end) {
-  return boot_hybrid_span_valid(start, end);
-}
-int boot_policy_dirty_bitmap_valid(uint64_t base_page, uint64_t pages, const uint64_t *bits,
-                                   uint64_t words) {
-  return boot_dirty_bitmap_valid(base_page, pages, bits, (size_t)words);
-}
-int boot_policy_snapshot_ram_valid(uint64_t guest_addr, uint64_t clean_addr, uint64_t clean_bytes) {
-  return boot_snapshot_ram_valid((const void *)(uintptr_t)guest_addr,
-                                 (const void *)(uintptr_t)clean_addr, (size_t)clean_bytes);
-}
-int boot_policy_path_arg_valid(const char *path) { return boot_path_arg_valid(path); }
 #endif
 
 #endif /* ALIEN_OS_KVM_BOOT_POLICY_H */

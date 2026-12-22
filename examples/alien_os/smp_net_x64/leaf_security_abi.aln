@@ -32,9 +32,11 @@
   (extern-c c-close "close" ((fd i32)) -> i32)
   (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
   (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+  (extern-c c-readlink "readlink" ((path c-str) (buf c-ptr) (sz u64)) -> i64)
+  (extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
   (extern-c c-call-raw "lsec_call_raw"
     ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
-  (extern-c c-arm-ill "lsec_arm_ill" ((impl i32) (aos-lo u64) (aos-hi u64)) -> void)
   (extern-c c-fflush "fflush" ((stream c-ptr)) -> i32)
   (extern-c c-fork "fork" () -> i32)
   (extern-c c-prctl "prctl" ((opt i32) (a2 u64) (a3 u64) (a4 u64) (a5 u64)) -> i32)
@@ -269,15 +271,29 @@
         ((fx= lid 20) (c-tlb-ack a0 x1 a2 x3 x4 x5))
         (t -9999))))
 
-  ;; Return the 23-slot AOS leaf pointer table allocated in Pure Alien via ffi-state-get/set.
+  ;; Return the 24-slot AOS leaf + SIGILL stub table allocated in Pure Alien via ffi-state-get/set.
   (def- aos-table () -> int !ffi
     (let ((p (ffi-state-get)))
       (if (and (not (null p)) (not (= p 0)))
         p
-        (let ((b (ffi-alloc-buf 184)))
-          (ffi-memset b 0 184)
+        (let ((b (ffi-alloc-buf 192)))
+          (ffi-memset b 0 192)
           (ffi-state-set b)
           b))))
+
+  ;; Arm the Pure-Alien async-signal-safe SIGILL ud2 verifier stub for impl (0=AOS, 1=C).
+  (def- arm-ill ((impl i64)) -> bool !ffi
+    (let* ((tbl (aos-table))
+           (stub-page (ffi-read-u64 tbl 184))
+           (sa (ffi-alloc-buf 152)))
+      (if (or (= stub-page 0) (= sa 0)) nil
+        (progn
+          (ffi-memset sa 0 152)
+          (ffi-write-u64 sa 0 (+ stub-page (if (fx= impl 0) 0 128)))
+          (ffi-write-i32 sa 136 4)
+          (c-sigaction 4 sa 0)
+          (ffi-free-buf sa 152)
+          t))))
 
   ;; Dispatch one leaf call across impl 0 (Alien-S) or 1 (C twin).
   (def call-leaf ((impl i64) (lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> int !ffi
@@ -296,13 +312,12 @@
         (let ((pid (c-fork)))
           (cond
             ((fx= pid 0)
-             (let ((tbl (aos-table)))
-               (c-prctl 4 0 0 0 0)
-               (c-arm-ill impl (ffi-read-u64 tbl 168) (ffi-read-u64 tbl 176))
-               (c-alarm 10)
-               (call-leaf impl lid a0 a1 a2 a3 a4 a5)
-               (c-exit 0)
-               0))
+             (c-prctl 4 0 0 0 0)
+             (arm-ill impl)
+             (c-alarm 10)
+             (call-leaf impl lid a0 a1 a2 a3 a4 a5)
+             (c-exit 0)
+             0)
             ((fx< pid 0) -2)
             (t
              (let ((stb (ffi-alloc-buf 8)))
@@ -534,6 +549,71 @@
                     nil
                     (fill-aos-table (aos-table) offs (+ m base-off) (+ m fsz) 0))))))))))
 
+  ;; Parse unsigned hexadecimal integer from s[i..end), or -1 on invalid digit.
+  (def- parse-hex ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end) acc
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (parse-hex s (fx+ i 1) end (+ (* acc 16) (fx- c 48))))
+          ((and (fx>= c 97) (fx<= c 102)) (parse-hex s (fx+ i 1) end (+ (* acc 16) (fx- c 87))))
+          ((and (fx>= c 65) (fx<= c 70)) (parse-hex s (fx+ i 1) end (+ (* acc 16) (fx- c 55))))
+          (t -1)))))
+
+  ;; Find the executable r-xp range #(lo hi) of exe-path inside /proc/self/maps text.
+  (def- scan-maps-loop ((txt str) (pos i64) (exe str)) -> (vec int)
+    (let ((n (len txt)))
+      (if (fx>= pos n) (vec 0 0)
+        (let* ((nl (string-find txt "\n" pos))
+               (end (if (fx< nl 0) n nl))
+               (ln (sub txt pos end))
+               (dash (string-find ln "-" 0))
+               (sp (if (fx>= dash 0) (string-find ln " " dash) -1)))
+          (if (and (fx> dash 0) (fx> sp dash) (fx>= (string-find ln " r-xp " sp) 0)
+                   (fx>= (len ln) (len exe))
+                   (equal (sub ln (fx- (len ln) (len exe)) (len ln)) exe))
+            (let ((lo (parse-hex ln 0 dash 0))
+                  (hi (parse-hex ln (fx+ dash 1) sp 0)))
+              (if (and (> lo 0) (> hi lo)) (vec lo hi) (scan-maps-loop txt (fx+ end 1) exe)))
+            (scan-maps-loop txt (fx+ end 1) exe))))))
+
+  ;; Write the 59-byte async-signal-safe SIGILL ud2 verifier stub + [lo, hi) bounds at base.
+  (def- write-ill-stub ((base int) (lo int) (hi int)) -> bool !ffi
+    (let ((ops (list 72 139 70 16 72 59 5 53 0 0 0 114 32 72 141 72 2 72 57 193 114 23
+                     72 59 13 43 0 0 0 119 14 102 129 56 15 11 117 7 191 42 0 0 0 235 5
+                     191 43 0 0 0 184 231 0 0 0 15 5 15 11)))
+      (write-bytes-list base 0 ops)
+      (ffi-write-u64 base 64 (u64 lo))
+      (ffi-write-u64 base 72 (u64 hi))
+      t))
+
+  ;; Write a list of raw bytes to base starting at offset i.
+  (def- write-bytes-list ((base int) (i i64) (xs (list i64))) -> bool !ffi
+    (if (null xs) t
+      (progn (ffi-write-u8 base i (car xs)) (write-bytes-list base (fx+ i 1) (cdr xs)))))
+
+  ;; Build W^X PROT_READ|PROT_EXEC SIGILL stubs for both impl 0 (AOS) and impl 1 (C).
+  (def- init-ill-stubs ((tbl int) (aos-lo int) (aos-hi int)) -> bool (!fs-ro !ffi !try)
+    (let ((eb (ffi-alloc-buf 4096)))
+      (if (= eb 0) nil
+        (let* ((el (as-fx (c-readlink "/proc/self/exe" eb 4095)))
+               (_ (if (and (fx> el 0) (fx< el 4096)) (ffi-write-u8 eb el 0) nil))
+               (ex0 (if (and (fx> el 0) (fx< el 4096)) (ffi-read-cstr eb 4096) ""))
+               (exe (if (stringp ex0) ex0 ""))
+               (_ (ffi-free-buf eb 4096))
+               (mr (if (fx> (len exe) 0) (xa-try (lambda () (read-file "/proc/self/maps"))) (vec 'err ""))))
+          (if (not (and (eq (at mr 0) 'ok) (stringp (at mr 1)))) nil
+            (let* ((rng (scan-maps-loop (at mr 1) 0 exe))
+                   (clo (at rng 0))
+                   (chi (at rng 1))
+                   (pg (if (and (> clo 0) (> chi clo)) (c-mmap 0 4096 3 34 -1 0) 0)))
+              (if (or (= pg 0) (= pg -1) (= pg (u64-max))) nil
+                (progn
+                  (ffi-memset pg 0 4096)
+                  (write-ill-stub pg aos-lo aos-hi)
+                  (write-ill-stub (ffi-ptr-add pg 128) clo chi)
+                  (if (not (fx= (as-fx (c-mprotect pg 4096 5)) 0)) nil
+                    (progn (ffi-write-u64 tbl 184 pg) t))))))))))
+
   ;; Parse smp-net-leaves.S and map smp-net-leaves.elf executable directly in Pure Alien.
   (def map-aos-wrapper ((elf str) (wrap-path str)) -> bool (!fs-ro !io !ffi !try)
     (let ((rr (xa-try (lambda () (read-file wrap-path)))))
@@ -545,8 +625,10 @@
                (base-off (if (fx< comma 0) -1 (scan-u64 wrap (fx+ comma 2) 0 nil))))
           (if (< base-off 0) nil
             (let* ((offs (ffi-alloc-buf 168))
+                   (tbl (aos-table))
                    (ok (and (parse-sym-offs wrap (leaf-names) 0 offs)
-                            (map-aos-elf elf base-off offs))))
+                            (map-aos-elf elf base-off offs)
+                            (init-ill-stubs tbl (ffi-read-u64 tbl 168) (ffi-read-u64 tbl 176)))))
               (ffi-free-buf offs 168)
               ok))))))
 

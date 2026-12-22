@@ -11,16 +11,19 @@
 (import sh :as sh)
 (import str :as s)
 (import x64_el0_emit :as el0)
+(import x64_fspol_emit :as fspol)
 (import x64_kshim_emit :as kshim)
 (import x64_kcore_emit :as kcore)
 (import x64_kcap_emit :as kcap)
 (import x64_kcap2_emit :as kcap2)
+(import x64_kcap3_emit :as kcap3)
 (import x64_kdev_emit :as kdev)
 (import x64_kdom_emit :as kdom)
 (import x64_kern_emit :as kern)
 (import x64_kks_fsm_emit :as kks)
 (import x64_knb_emit :as knb)
 (import x64_ktest_emit :as ktest)
+(import x64_kvm_emit :as kvm)
 (import x64_ufiles_emit :as ufiles)
 
 ;; Keeps source paths relative to the checkout, independent of the output directory.
@@ -671,6 +674,7 @@
            (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
                                  "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
                            (cond (files (list (cat work "/x64_uapp_rt.o") (cat work "/x64_ufiles.o")
+                                              (cat work "/x64_fspol.o")
                                               (cat work "/capstone-fs-cabi.o")
                                               (cat work "/capstone-fs-leaves.o")
                                               (cat work "/capstone-fspol-leaves.o")
@@ -719,18 +723,17 @@
         "capstone-uprog-leaves.x64.airdump" "capstone-uprog-leaves.a64.airdump" "capstone-uprog-leaves.o"
         "kvm-vmm-leaves.elf" "kvm-vmm-leaves.elf.map" "kvm-vmm-leaves.S"
         "kvm-vmm-leaves.x64.airdump" "kvm-vmm-leaves.a64.airdump" "kvm-vmm-leaves.o"
-        "capstone-fs-cabi.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
-        "x64_kcap2.o" "x64_kcap_test2.o"
+        "capstone-fs-cabi.o" "x64_fspol.o" "x64_kvm_shims.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
+        "x64_kcap2.o" "x64_kcap_test2.o" "x64_kcap3.o" "x64_kcap_test3.o"
         "x64_kks_shims.o" "x64_kks_test_shims.o" "x64_kks_v21_test.o"
         "x64_kcap_test_shims.o" "x64_knb_shims.o" "x64_knb_test_shims.o"
         "x64_ktpm.o" "x64_ktpm_test.o" "x64_ktpm_pq_test.o"
         "x64_kdev_fsm.o" "k_kdev_c.o" "k_kdev_c_test.o"
-        "x64_kern_fsm.o" "k_kernel_c.o"
         "x64_kdom_fsm.o" "x64_kks_fsm.o" "x64_kks_fsm_test.o"
         "x64_knb_fsm.o" "x64_knb_fsm_test.o"
         "k_knetbroker_c.o" "k_knetbroker_c_test.o" "k_ktpm_c.o" "k_ktpm_c_test.o"
         "k_ktpm_c_pq.o" "k_ktpm_c_pq_test.o" "k_kkeystore_c.o" "k_kkeystore_c_test.o"
-        "k_kcapstone_c_test.o" "k_kcapstone_c_pq_test.o" "k_kdomain_c.o"))
+        "k_kcapstone_c_test.o" "k_kcapstone_c_pq_test.o"))
 
 ;; Concatenated source text for the auxiliary freestanding Typed Alien-S leaf modules.
 (def- aux-emit-srcs () -> str !fs-ro
@@ -1551,14 +1554,14 @@
                        (cat work "/capstone-kcap-test-leaves.S"))
                  120)
          (kcore/emit-kcore-shims-obj (cat work "/x64_kcore_shims.o"))
-         (kern/emit-kern-obj (cat work "/x64_kern_fsm.o"))
-         (build-unit-with-leaves work cc ld "kernel" "k_kernel_c.o"
-                                 (list "x64_kern_fsm.o") "k_kernel.o" nil)
+         (kern/emit-kern-obj (cat work "/k_kernel.o"))
          (kdev/emit-kdev-obj (cat work "/x64_kdev_fsm.o"))
          (kdom/emit-kdom-obj (cat work "/x64_kdom_fsm.o"))
          (kcap/emit-kcap-shims-obj (cat work "/x64_kcap_shims.o"))
          (kcap2/emit-kcap2-obj (cat work "/x64_kcap2.o"))
          (kcap2/emit-kcap-test2-obj (cat work "/x64_kcap_test2.o"))
+         (kcap3/emit-kcap3-obj (cat work "/x64_kcap3.o"))
+         (kcap3/emit-kcap-test3-obj (cat work "/x64_kcap_test3.o"))
          (kcap/emit-kks-shims-obj (cat work "/x64_kks_shims.o") nil)
          (kcap/emit-kks-shims-obj (cat work "/x64_kks_test_shims.o") t)
          (kks/emit-kks-fsm-obj (cat work "/x64_kks_fsm.o") nil)
@@ -1567,12 +1570,12 @@
          (kcap/emit-knb-shims-obj (cat work "/x64_knb_test_shims.o") t)
          (knb/emit-knb-fsm-obj (cat work "/x64_knb_fsm.o") nil)
          (knb/emit-knb-fsm-obj (cat work "/x64_knb_fsm_test.o") t)
-         (build-unit-with-leaves work cc ld "kdomain" "k_kdomain_c.o"
-                                 (list "capstone-kcore-leaves.o" "capstone-kcap-leaves.o"
-                                       "capstone-fspol-leaves.o" "capstone-fs-cabi.o"
-                                       "x64_kcore_shims.o" "x64_kdom_fsm.o"
-                                       "x64_kcap_shims.o" "x64_kcap2.o")
-                                 "k_kdomain.o" nil)
+         (run-ok (append (list ld "-m" "elf_x86_64" "-r" "-o" (cat work "/k_kdomain.o"))
+                         (work-paths work (list "capstone-kcore-leaves.o" "capstone-kcap-leaves.o"
+                                                "capstone-fspol-leaves.o" "capstone-fs-cabi.o"
+                                                "x64_fspol.o" "x64_kcore_shims.o" "x64_kdom_fsm.o"
+                                                "x64_kcap_shims.o" "x64_kcap2.o" "x64_kcap3.o")))
+                 120)
          (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c.o"
                                  (list "x64_knb_shims.o" "x64_knb_fsm.o" "capstone-nb-leaves.o")
                                  "k_knetbroker.o" nil)
@@ -1592,7 +1595,7 @@
          (ktest/emit-kcap-test-shims-obj (cat work "/x64_kcap_test_shims.o"))
          (ktest/emit-kks-v21-test-obj (cat work "/x64_kks_v21_test.o"))
          (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_test.o"
-                                 (list "x64_kcap_test_shims.o" "x64_kcap_test2.o"
+                                 (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
                                        "capstone-kcap-test-leaves.o")
                                  "k_kcapstone_test.o" (list "-DCAPSTONE_W1_TESTS"))
          (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c_test.o"
@@ -2030,7 +2033,7 @@
                                  (list "x64_ktpm.o" "capstone-tpm-leaves.o") "k_ktpm_pq.o"
                                  (list "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_pq_test.o"
-                                 (list "x64_kcap_test_shims.o" "x64_kcap_test2.o"
+                                 (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
                                        "capstone-kcap-test-leaves.o")
                                  "k_kcapstone_pq_test.o" (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (build-unit-with-leaves work cc ld "ktpm" "k_ktpm_c_pq_test.o"
@@ -2151,15 +2154,18 @@
         t))))
 
 ;; Host programs: Pure-Alien VMM + verified freestanding VMM leaves linked with thin KVM/CRB C shims, and Linux baseline.
-(def- build-host ((work str) (cc str) (as str) (req-simd bool)) -> bool (!fs-ro !io !exec)
+(def- build-host ((work str) (cc str) (as str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
   (let ((aln-o (cat work "/kvm_unified_aln.o"))
-        (vmm-o (cat work "/kvm-vmm-leaves.o")))
+        (vmm-o (cat work "/kvm-vmm-leaves.o"))
+        (shm-o (cat work "/x64_kvm_shims.o")))
     (and (run-ok (list as "--64" "-I" work "-o" vmm-o (cat work "/kvm-vmm-leaves.S")) 120)
          (check-zero-simd-target vmm-o "" "vmm.leaf" t req-simd)
+         (kvm/emit-kvm-shims-obj shm-o)
+         (check-zero-simd-target shm-o "" "kvm.shims" t req-simd)
          (run-ok (list "build/alien" "--lib" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/unified_x64"
                        "--out-obj" aln-o "--file" (src "kvm_unified_main.aln"))
                  120)
-         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o vmm-o
+         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o vmm-o shm-o
                        (src "kvm_unified.c") "-lm" "-o" (cat work "/kvm_unified"))
                  120)
          (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
@@ -2209,6 +2215,8 @@
                     120)
             (build-user work ld (user-kinds) 0)
             (el0/emit-uapp-rt-obj (cat work "/x64_uapp_rt.o"))
+            (fspol/emit-fspol-obj (cat work "/x64_fspol.o"))
+            (check-zero-simd-target (cat work "/x64_fspol.o") "" "fspol" t req-simd)
             (ufiles/emit-ufiles-obj (cat work "/x64_ufiles.o"))
             (check-zero-simd-target (cat work "/x64_ufiles.o") "" "ufiles" t req-simd)
             (run-ok (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-Os"

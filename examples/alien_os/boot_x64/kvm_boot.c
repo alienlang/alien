@@ -1,11 +1,6 @@
-/* Minimal /dev/kvm VMM C boundary shim for booting an AlienOS x86-64 ELF64 kernel.
- *
- * Host CLI parsing, polled 16550A COM1 UART, VirtIO-MMIO block emulation, warm vCPU/MSR/XSAVE/TSC
- * capture & replay, KVM/POSIX syscall orchestration, CPUID/flat32 vCPU configuration, KVM_RUN loop,
- * hybrid dirty-page restore, SHA-256 isolation audit, and benchmarks live in Pure Alien
- * (kvm_boot_{main,cli,com1,sys,virtio,vmm,warm,warm_cpu,bench,bench_fmt}.aln). This file retains
- * only the formal-model KVM anchors, async stop-signal handler, async-signal-safe fork/clone exec,
- * and thin variadic/RDTSC/CPUID shims. */
+/* Minimal /dev/kvm VMM C boundary shim: formal-model KVM anchors and Linux UAPI ABI locks.
+ * Host CLI, COM1, VirtIO-blk, warm vCPU/MSR/XSAVE/TSC, KVM/POSIX syscalls, KVM_RUN loop,
+ * ELF slot buffers, and benchmarks live in Pure Alien (kvm_boot_*.aln, boot_host_emit.aln). */
 #define _GNU_SOURCE
 #include "boot_bench_protocol.h"
 #include "kvm_boot_virtio.h"
@@ -15,10 +10,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stddef.h>
-#include <stdlib.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <termios.h>
 #include <time.h>
@@ -34,7 +26,6 @@
 #define PVH_CMDLINE_ADDR UINT64_C(0x6080)
 #define PVH_LOW_END UINT64_C(0x7000)
 #define WARM_LOW_CANARY (PVH_LOW_END - sizeof(uint64_t))
-#define WARM_NMODES 3
 
 typedef struct {
   int32_t packed_tx;
@@ -53,6 +44,10 @@ typedef struct {
 } Vm;
 
 _Static_assert(GUEST_RAM_SIZE == 8388608u && GUEST_PAGE_SIZE == 4096u &&
+                   sizeof(ALIENFS_DEFER_CMDLINE) == 14u &&
+                   sizeof(ALIENOS_KVM_BENCH_CMDLINE) == 34u && WARM_GUEST_LOW_GPA == 0x7000u &&
+                   WARM_GUEST_HIGH_GPA == 0x7fe000u &&
+                   WARM_GUEST_CANARY == UINT64_C(0x13579bdf2468ace0) &&
                    WARM_LOW_CANARY >= PVH_CMDLINE_ADDR + sizeof ALIENOS_KVM_BENCH_CMDLINE,
                "guest RAM and PVH canary geometry must match kvm_boot_vmm.aln");
 _Static_assert(sizeof(Vm) == 496u && offsetof(Vm, kvm_fd) == 0u && offsetof(Vm, vm_fd) == 4u &&
@@ -137,8 +132,6 @@ _Static_assert(KVM_CAP_ENFORCE_PV_FEATURE_CPUID == 190, "KVM_CAP_ENFORCE_PV_FEAT
 #include "kvm_boot_elf.h"
 #include "kvm_boot_policy.h"
 
-static ElfImage g_warm_elfs[WARM_NMODES], g_tmp_elf;
-
 static int vm_register_slot(Vm *vm, unsigned slot, unsigned flags, uint64_t start, uint64_t end) {
   struct kvm_userspace_memory_region region = {
       .slot = slot,
@@ -153,25 +146,7 @@ static int vm_register_slot(Vm *vm, unsigned slot, unsigned flags, uint64_t star
   return -1;
 }
 
-/* Initial ELF segments are copied before warm checkpoint capture; capture-slot-state in
- * kvm_boot_warm.aln clears host_dirty after snapshotting clean_ram, and hybrid slots (1/2)
- * never re-copy ELF segments after capture (slot 0 does a full 8 MiB memset + ELF copy). */
-static int vm_register_ram(Vm *vm, const ElfImage *image, int hybrid) {
-  if (!hybrid)
-    return vm_register_slot(vm, 0u, 0u, 0u, GUEST_RAM_SIZE);
-  vm->rw_start = image->rw_start;
-  vm->rw_end = image->rw_end;
-  if (vm_register_slot(vm, 0u, 0u, vm->rw_start, vm->rw_end) != 0 ||
-      vm_register_slot(vm, 1u, KVM_MEM_LOG_DIRTY_PAGES, 0u, vm->rw_start) != 0 ||
-      vm_register_slot(vm, 2u, KVM_MEM_LOG_DIRTY_PAGES, vm->rw_end, GUEST_RAM_SIZE) != 0)
-    return -1;
-  return 0;
-}
-
-/* ---- C-ABI boundary shims called from Pure-Alien kvm_boot_*.aln ---- */
-int kb_vm_prep_elf(const char *kern, int slot, int hybrid, uint64_t *out_entry) {
-  ElfImage *image = (slot >= 0 && slot < WARM_NMODES) ? &g_warm_elfs[slot] : &g_tmp_elf;
-  memset(image, 0, sizeof *image);
+int kb_vm_load_elf(const char *kern, ElfImage *image, int hybrid) {
   if (elf64_load_image(kern, GUEST_RAM_SIZE, image) != 0)
     return -1;
   if (hybrid &&
@@ -180,21 +155,19 @@ int kb_vm_prep_elf(const char *kern, int slot, int hybrid, uint64_t *out_entry) 
     elf64_image_destroy(image);
     return -1;
   }
-  *out_entry = image->entry;
   return 0;
 }
 
-int kb_vm_elf_op(int slot, int op, void *arg) {
-  ElfImage *image = (slot >= 0 && slot < WARM_NMODES) ? &g_warm_elfs[slot] : &g_tmp_elf;
-  if (op == 0 || op == 1) {
-    Vm *vm = arg;
-    elf64_image_copy_to_ram(image, vm->ram);
-    return vm_register_ram(vm, image, op);
-  }
-  if (op == 2)
-    elf64_image_copy_to_ram(image, arg);
-  else
-    elf64_image_destroy(image);
+int kb_vm_register_ram(Vm *vm, const ElfImage *image, int hybrid) {
+  elf64_image_copy_to_ram(image, vm->ram);
+  if (!hybrid)
+    return vm_register_slot(vm, 0u, 0u, 0u, GUEST_RAM_SIZE);
+  vm->rw_start = image->rw_start;
+  vm->rw_end = image->rw_end;
+  if (vm_register_slot(vm, 0u, 0u, vm->rw_start, vm->rw_end) != 0 ||
+      vm_register_slot(vm, 1u, KVM_MEM_LOG_DIRTY_PAGES, 0u, vm->rw_start) != 0 ||
+      vm_register_slot(vm, 2u, KVM_MEM_LOG_DIRTY_PAGES, vm->rw_end, GUEST_RAM_SIZE) != 0)
+    return -1;
   return 0;
 }
 
@@ -221,10 +194,3 @@ uint64_t kb_check_io(Vm *vm) {
   uint8_t *data = (uint8_t *)vm->run + vm->run->io.data_offset;
   return (uint64_t)(uintptr_t)data;
 }
-#ifdef ALIEN_OS_KVM_BOOT_POLICY_EXPORT
-uint64_t kb_stop_ctl(int op, uint64_t val) {
-  (void)op;
-  (void)val;
-  return 0;
-}
-#endif

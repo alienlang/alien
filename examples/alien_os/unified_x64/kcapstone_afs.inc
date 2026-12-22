@@ -73,14 +73,14 @@ struct afs_resv {
     u8 dev_failed;        /* a submission or completion of this reservation failed */
 };
 
-static struct afs_resv g_afs_resv;   /* frame_lock (+ permit_lock for epoch/fence transitions) */
+struct afs_resv g_afs_resv;   /* frame_lock (+ permit_lock for epoch/fence transitions) */
 static u8 g_afs_fence;               /* kernel-owned store halt */
 static u64 g_afs_fence_gen;          /* Files generation whose authority the fence revoked (never recovers) */
 static u64 g_afs_store_gen;          /* committed AOSB.sb_seq installed by SVC_READY and END */
 static u64 g_afs_recover_gen;        /* replacement generation that staged RECOVER under the fence */
 static u64 g_afs_frontier_gen;       /* Files generation whose recovery flush settled the device frontier */
 static u8 g_afs_frontier_clean = 1;  /* no Files generation has died or been fenced since boot */
-static u8 g_afs_frontier_poison;     /* an orphaned device request expired: drain unprovable until driver reset */
+u8 g_afs_frontier_poison;     /* an orphaned device request expired: drain unprovable until driver reset */
 static u8 g_afs_policy_aosp1[32], g_afs_policy_aosbs1[32];
 static u8 g_afs_sha_scratch[512];    /* request digests at admission (frame_lock) */
 static u8 g_afs_root3[32];           /* committed Space-3 root installed by SVC_READY and a client END */
@@ -174,7 +174,7 @@ static u64 afs_live_blk_gen(void) {
 
 /* Latches the store fence (frame_lock + permit_lock held): all three Spaces odd and needs-reconcile, the reservation
  * revoked, the device frontier unsettled, and the live Files readiness revoked. `fenced_gen` can never recover. */
-static void afs_fence_latch_locked(u64 fenced_gen) {
+void afs_fence_latch_locked(u64 fenced_gen) {
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
     for (unsigned sid = 1; sid <= 3; ++sid) {
@@ -203,7 +203,7 @@ static void afs_fence_latch_locked(u64 fenced_gen) {
 
 /* Cut-1 halt for Files / blk_drv death (sched_lock held): the sticky Cut-1 bit and the fence close every gate at once;
  * Cut 2 latches the epochs, the reservation and readiness under frame_lock + permit_lock, then drops the bit. */
-static void afs_cut1_halt(unsigned d, u32 dom_id) {
+void afs_cut1_halt(unsigned d, u32 dom_id) {
     if (dom_id != DOM_FILES && dom_id != DOM_BLK_DRV) return;
     __atomic_or_fetch(&g_afs_cut1_mask, 1u << d, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_afs_fence, 1, __ATOMIC_SEQ_CST);
@@ -213,7 +213,7 @@ static void afs_cut1_halt(unsigned d, u32 dom_id) {
 }
 
 /* Cut 2 of slot d latched the fence (frame_lock + permit_lock held): its Cut-1 halt is now carried by the fence. */
-static void afs_cut1_latched_locked(unsigned d) {
+void afs_cut1_latched_locked(unsigned d) {
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
     __atomic_and_fetch(&g_afs_cut1_mask, ~(1u << d), __ATOMIC_SEQ_CST);
@@ -263,7 +263,7 @@ static int afs_is_v21_ks_attach(u32 src, const struct dom *dst, u16 opcode, u64 
 }
 
 /* Records the AlienFS binding of a freshly admitted ticket (frame_lock + permit_lock held). */
-static void afs_ticket_admit_locked(struct reply_ticket *nt, unsigned d, const struct dom *dst, u64 moved_pa, u64 msg,
+void afs_ticket_admit_locked(struct reply_ticket *nt, unsigned d, const struct dom *dst, u64 moved_pa, u64 msg,
                                     u16 opcode) {
     if (dst->dom_id == DOM_FILES) {
         u64 sid = moved_pa ? g64(pa_ptr(moved_pa), 72) : 0;
@@ -332,7 +332,7 @@ static i64 afs_client_admit_locked(const struct dom *dst, u64 va, int own) {
  * keeps its page): client backpressure and fence on Files, and the device frontier / reservation rules on Files' block
  * submissions. `commit` 1 (Step 3, permit_lock also held) revalidates the writer, ticket and deadline of a ticketed
  * reservation at issue and records an issued write. Returns 0 or an AOS_* error. */
-static i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode, u64 msg, u64 va, u64 moved_pa,
+i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode, u64 msg, u64 va, u64 moved_pa,
                                    int commit) {
     AFS_HELD(frame_lock);
     u32 src = doms[d].dom_id;
@@ -509,7 +509,7 @@ struct afs_fold {
 };
 
 /* Freeze: a delivery that would change the reserved writer's provenance is refused until END. */
-static int afs_writer_frozen_locked(int dst_slot, const struct dom *dst, u32 hwm, u32 fhwm, u32 sinks) {
+int afs_writer_frozen_locked(int dst_slot, const struct dom *dst, u32 hwm, u32 fhwm, u32 sinks) {
     if (!g_afs_resv.active || g_afs_resv.writer_slot != dst_slot || g_afs_resv.writer_gen != dst->dom_gen) return 0;
     return hwm > dst->dom_hwm || fhwm > dst->dom_fhwm || (dst->dom_sinks_ceil & sinks) != dst->dom_sinks_ceil;
 }
@@ -545,7 +545,7 @@ static int afs_bound_reply_ok(const struct reply_ticket *t, u64 msg, u64 moved_p
 /* Gate of a reply send (frame_lock + permit_lock held) for Files replies to clients and driver replies to Files.
  * `desc` is the R8 policy descriptor, `moved_pa` the reply page. Fills `fo` with the provenance fold to apply at
  * commit. Returns 0 or AOS_*. */
-static i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst, const struct reply_ticket *t, u64 msg,
+i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst, const struct reply_ticket *t, u64 msg,
                                  u64 desc, u64 moved_pa, struct afs_fold *fo) {
     memset(fo, 0, sizeof *fo);
     u16 err = (u16)((msg >> 16) & 0xffffu);
@@ -603,7 +603,7 @@ static i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst
 }
 
 /* NetBroker fetch replies to the kernel: a success is admitted only from the ready, unfenced Files generation. */
-static i64 afs_kernel_reply_gate_locked(unsigned d, u64 msg) {
+i64 afs_kernel_reply_gate_locked(unsigned d, u64 msg) {
     if (((msg >> 16) & 0xffffu) != 0) return 0;
     if (__atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) != 1 || afs_halted() ||
         (g_afs_fence_gen != 0 && g_afs_fence_gen == doms[d].dom_gen))
@@ -614,7 +614,7 @@ static i64 afs_kernel_reply_gate_locked(unsigned d, u64 msg) {
 /* Commits a gated send (prov_lock + frame_lock + permit_lock held): a queued read reply keeps its checked provenance
  * fold on its ticket, applied only when the caller receives it (a reply discarded at receipt never taints its
  * recipient), and a verified recovery flush settles the frontier. */
-static void afs_commit_locked(struct reply_ticket *t, const struct afs_fold *fo) {
+void afs_commit_locked(struct reply_ticket *t, const struct afs_fold *fo) {
     AFS_HELD(prov_lock);
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
@@ -643,7 +643,7 @@ static void afs_commit_locked(struct reply_ticket *t, const struct afs_fold *fo)
  * CAP_ERR_STALE). A delivered read keeps its ticket queued with `*fold_ti` set so its provenance fold is applied
  * atomically inside the same prov_lock -> frame_lock transaction right after page mapping succeeds. Returns 0 to
  * deliver, else the synthetic page-less completion. */
-static u64 afs_recv_gate_prov_framelocked(unsigned d, const u8 *desc, int *fold_ti) {
+u64 afs_recv_gate_prov_framelocked(unsigned d, const u8 *desc, int *fold_ti) {
     AFS_HELD(prov_lock);
     AFS_HELD(frame_lock);
     AFS_HELD(sched_lock);
@@ -715,7 +715,7 @@ static u64 afs_recv_gate_prov_framelocked(unsigned d, const u8 *desc, int *fold_
 /* Applies a delivered read reply's provenance fold to its receiving caller and frees the ticket atomically inside the
  * same prov_lock -> frame_lock critical section as page mapping (no concurrent egress check can observe pre-delivery
  * provenance after the page is mapped, and a failed map never invokes this). */
-static void afs_recv_fold_prov_framelocked(unsigned d, int ti, u64 tok) {
+void afs_recv_fold_prov_framelocked(unsigned d, int ti, u64 tok) {
     AFS_HELD(prov_lock);
     AFS_HELD(frame_lock);
     AFS_HELD(sched_lock);
@@ -734,13 +734,13 @@ static void afs_recv_fold_prov_framelocked(unsigned d, int ti, u64 tok) {
 }
 
 /* Timer expiry of a LIVE ticket and orphan expiry (frame_lock held). */
-static void afs_ticket_expired_framelocked(struct reply_ticket *t) {
+void afs_ticket_expired_framelocked(struct reply_ticket *t) {
     if (t->afs_resv && g_afs_resv.active && g_afs_resv.rtok == t->reply_tok) afs_resv_authority_lost_framelocked();
 }
 
 /* Cut-2 Step 1 ticket disposition for a dying domain (frame_lock held). Returns 1 when the ticket was retained as an
  * orphaned device request of a dying Files generation. */
-static int afs_reap_ticket_framelocked(struct reply_ticket *t, u32 dying_id) {
+int afs_reap_ticket_framelocked(struct reply_ticket *t, u32 dying_id) {
     if (t->afs_resv && g_afs_resv.active && g_afs_resv.rtok == t->reply_tok) afs_resv_authority_lost_framelocked();
     if (dying_id == DOM_FILES && t->state == TICKET_LIVE && t->dst_dom_id == DOM_BLK_DRV && afs_is_dev_io(t->opcode)) {
         t->state = TICKET_ORPHAN;
@@ -751,7 +751,7 @@ static int afs_reap_ticket_framelocked(struct reply_ticket *t, u32 dying_id) {
 
 /* Cut-2 Step 4 (frame_lock held): an unread request of the dying Files generation retired from the driver's ring never
  * reached the device, so its orphan is released instead of being drained or poisoning recovery. */
-static void afs_unread_request_retired_framelocked(u32 dying_id, u64 dying_gen, u64 tok) {
+void afs_unread_request_retired_framelocked(u32 dying_id, u64 dying_gen, u64 tok) {
     if (dying_id != DOM_FILES) return;
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
         struct reply_ticket *t = &g_tickets[i];
@@ -764,7 +764,7 @@ static void afs_unread_request_retired_framelocked(u32 dying_id, u64 dying_gen, 
 }
 
 /* Driver death drains the device (reset path): orphans of that driver generation retire and the poison clears. */
-static void afs_blk_reset_framelocked(u64 blk_gen) {
+void afs_blk_reset_framelocked(u64 blk_gen) {
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
         struct reply_ticket *t = &g_tickets[i];
         if (t->state == TICKET_ORPHAN && t->dst_dom_gen == blk_gen) {
@@ -979,7 +979,7 @@ static i64 afs_recover_locked(unsigned d, u32 mask) {
  * frontier or an unstaged recovery; otherwise atomically reopens every marked Space, clears the fence and installs
  * store_gen and the mounted Space-3 root that the next client plan must be built on. A Cut 1 ordered after the commit
  * raises the halt again; the commit never clears the Cut-1 bit. */
-static int afs_ready_commit_locked(unsigned d, u64 store_gen, const u8 root3[32]) {
+int afs_ready_commit_locked(unsigned d, u64 store_gen, const u8 root3[32]) {
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
     u64 gen = doms[d].dom_gen;
@@ -1013,7 +1013,7 @@ static int afs_ready_commit_locked(unsigned d, u64 store_gen, const u8 root3[32]
 }
 
 /* CAP32_OP_TICKET_PROV: copies the admission snapshot of a live client ticket addressed to this Files generation. */
-static i64 afs_ticket_prov(unsigned d, u64 rtok, u64 out_va) {
+i64 afs_ticket_prov(unsigned d, u64 rtok, u64 out_va) {
     if (out_va < U_HEAP || out_va >= U_HEAP_END || sizeof(struct afs_ticket_prov) > U_HEAP_END - out_va) return AOS_EINVAL;
     struct afs_ticket_prov o;
     memset(&o, 0, sizeof o);
@@ -1042,7 +1042,7 @@ static i64 afs_ticket_prov(unsigned d, u64 rtok, u64 out_va) {
 }
 
 /* CAP32_OP_POLICY_INFO: the signed AOSP1 / AOSBS1 digests verified at boot and the policy version. */
-static i64 afs_policy_info(unsigned d, u64 out_va) {
+i64 afs_policy_info(unsigned d, u64 out_va) {
     if (out_va < U_HEAP || out_va >= U_HEAP_END || sizeof(struct afs_policy_info) > U_HEAP_END - out_va) return AOS_EINVAL;
     struct afs_policy_info o;
     memset(&o, 0, sizeof o);
@@ -1055,7 +1055,7 @@ static i64 afs_policy_info(unsigned d, u64 out_va) {
 
 /* SYS_CAP32_OP Space-epoch family for Files (BEGIN / END / RECOVER / SNAPSHOT_SPACE_EPOCH / PLAN) under the strict
  * order prov_lock -> frame_lock -> permit_lock (BEGIN-side provenance revalidation reads the writer's labels). */
-static i64 afs_space_op(unsigned d, u64 op, u64 arg, u64 aux) {
+i64 afs_space_op(unsigned d, u64 op, u64 arg, u64 aux) {
     u32 mask = afs_space_mask(arg);
     if (mask == 0 || (op == CAP32_OP_SNAPSHOT_SPACE_EPOCH && !(arg >= 1 && arg <= 3))) return AOS_EINVAL;
     struct afs_mut_plan plan;
@@ -1087,7 +1087,7 @@ static i64 afs_space_op(unsigned d, u64 op, u64 arg, u64 aux) {
 }
 
 /* CAP32_OP_STORE_FENCE: Files latches the kernel store fence (frame_lock -> permit_lock). */
-static i64 afs_store_fence_op(unsigned d) {
+i64 afs_store_fence_op(unsigned d) {
     u64 rf = spin_lock_irqsave(&frame_lock);
     u64 prf = spin_lock_irqsave(&permit_lock);
     afs_fence_latch_locked(doms[d].dom_gen);
@@ -1098,7 +1098,7 @@ static i64 afs_store_fence_op(unsigned d) {
 
 /* Section 2.2 kernel authority gate for Ring-3 DOM_FILES SYS_KEYSTORE_OP calls (strictly non-crypto reservation,
  * frontier, writer-authority and fence enforcement before entering kkeystore_syscall). */
-static i64 afs_keystore_gate(unsigned d, u64 op) {
+i64 afs_keystore_gate(unsigned d, u64 op) {
     if (op == KS_OP_AOSK_ABORT) return 0; /* aborting a pending tx is cleanup, even after fence */
     u64 rf = spin_lock_irqsave(&frame_lock);
     u64 gen = doms[d].dom_gen;

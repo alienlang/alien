@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/virtio_config.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -20,11 +21,9 @@
 #define VBLK_MMIO_BASE UINT64_C(0xfeb00000)
 #define VBLK_MMIO_SIZE UINT64_C(0x1000)
 #define VBLK_QUEUE_MAX UINT32_C(8)
-#define VBLK_SECTOR_SIZE UINT64_C(512)
-#define VBLK_STATUS_FEAT_READY                                                                     \
-  (VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER | VIRTIO_CONFIG_S_FEATURES_OK)
-#define VBLK_STATUS_LIVE (VBLK_STATUS_FEAT_READY | VIRTIO_CONFIG_S_DRIVER_OK)
-#define VBLK_STATUS_DRIVER_MASK (VBLK_STATUS_LIVE | VIRTIO_CONFIG_S_FAILED)
+#define VBLK_STATUS_LIVE                                                                           \
+  (VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER | VIRTIO_CONFIG_S_FEATURES_OK |            \
+   VIRTIO_CONFIG_S_DRIVER_OK)
 
 _Static_assert(VBLK_QUEUE_MAX <= 64u, "virtio descriptor visited mask capacity");
 
@@ -65,7 +64,6 @@ static inline uint64_t vblk_rd64(const uint8_t *p) {
   return v;
 }
 static inline void vblk_wr64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
-
 static inline int vblk_ranges_overlap(uint64_t a0, uint64_t alen, uint64_t b0, uint64_t blen) {
   return alen && blen && ((a0 < b0) ? ((b0 - a0) < alen) : ((a0 - b0) < blen));
 }
@@ -104,7 +102,6 @@ static inline uintptr_t boot_warm_fn(unsigned idx) {
 static inline int pread_exact(int fd, void *buf, size_t len, uint64_t off) {
   return ((int (*)(int, void *, size_t, uint64_t))boot_warm_fn(0u))(fd, buf, len, off);
 }
-
 static inline int vblk_open_disk(const char *path, int read_only, int *out_fd, uint64_t *out_size) {
   int rc = ((int (*)(const char *, int, int *, uint64_t *))boot_warm_fn(1u))(path, read_only,
                                                                              out_fd, out_size);

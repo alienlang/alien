@@ -1,6 +1,6 @@
 /* examples/alien_os/desktop_hw/desktop_hw_guest_r3.c -- 1280x800 Alien compositor pixel-leaf
- * boundary (dhw_dispatch_draw_eff lives in desktop_hw_r0_emit.aln; Ring-3 .user_text lives in
- * desktop_hw_el0_emit.aln). */
+ * boundary (draw BSS & dhw_dispatch_draw_eff live in desktop_hw_r0_emit.aln; Ring-3 .user_text
+ * lives in desktop_hw_el0_emit.aln). */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -8,11 +8,11 @@
 #include "desktop_hw_guest_leaves.elf.h"
 
 /* ---- Freestanding Alien Compositor & Strip Dispatch (1280x800, ZERO C11 TCB pixel loops) ---- */
-uint64_t g_dhw_font_bits[95] __attribute__((aligned(8)));
-uint8_t g_tcb_strip_state[5632] __attribute__((aligned(8)));
-uint8_t g_canon_strip_state[5632] __attribute__((aligned(8)));
-uint8_t g_draw_ops[2048] __attribute__((aligned(8)));
-uint64_t g_draw_dc[16] __attribute__((aligned(8)));
+extern uint64_t g_dhw_font_bits[95];
+extern uint8_t g_tcb_strip_state[5632];
+extern uint8_t g_canon_strip_state[5632];
+extern uint8_t g_draw_ops[2048];
+extern uint64_t g_draw_dc[16];
 
 _Static_assert(sizeof(g_dhw_font_bits) == 760u && sizeof(g_tcb_strip_state) == 5632u &&
                    sizeof(g_canon_strip_state) == 5632u && sizeof(g_draw_ops) == 2048u &&
