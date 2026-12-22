@@ -36,7 +36,7 @@
           "os_enter_user" "boot_wrmsr" "hal_cpuid_decode" "hal_init_msrs" "hal_read_arch_msrs"
           "ud5_buf_op" "ud5_note_flags" "ud5_fs_copy"
           "ud5_syscall_step" "ud5_cmd_init" "ud5_cmd_step"
-          "ud_user_span" "ud_valid_return"))
+          "user_span" "valid_return"))
 
   ;; Emit ud_cr3, ud_invlpg, ud_init_phase1, ud_init_phase2, ud_arch_probe.
   ;; sym 2 = .bss (16 B: amd_syscall at +0, sep at +8).
@@ -197,11 +197,26 @@
           (a/x-mov-imm32 191 1) (a/bs (list 49 246 49 210)) (a/x-mov-imm32 185 3)
           (a/x-jmp "os_user_fault")))
 
-  ;; Emit ud_syscall_tail(p=rdi, r=rsi, op=rdx, smeta=rcx, bad=r8) -> int.
+  ;; Emit ud_syscall_enter(r=rdi) -> struct process * and ud_syscall_tail(p, r, op, smeta, bad) -> int.
   (def- ud-syscall-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
     ;; Stack (sub $392, %rsp after 6 pushes -> rsp%16==0): [0..56)=args[7], [64..384)=kr(320 B)
     ;; rbx=p, rbp=r, r12=op, r13=smeta, r14=id(p), r15=u
-    (list (a/lbl "ud_syscall_tail")
+    (list ;; ud_syscall_enter(r=rdi): check supervisor AC/DF, check ud_running != NULL, note dirty trap.
+          (a/lbl "ud_syscall_enter")
+          (a/bs (list 83 72 137 251                           ;; push rbx (rsp%16==0); rbx=r
+                      156 88 72 169 0 4 4 0))                 ;; pushfq; pop rax; test $0x40400, rax
+          (a/x-je "use_p")
+          (a/rel32 (list 232) "os_note_entry_flag_leak")
+          (lea-ro 72 61 rm "syscall entry flags") (a/x-jmp-sym (get sm "os_panic"))
+          (a/lbl "use_p")
+          (a/x-lea-rip-sym 72 5 (get sm "ud_running"))
+          (a/bs (list 72 139 0 72 133 192)) (a/x-jne "use_dt")
+          (lea-ro 72 61 rm "syscall outside user dispatch") (a/x-jmp-sym (get sm "os_panic"))
+          (a/lbl "use_dt")
+          (a/bs (list 72 139 123 112 72 137 195))             ;; rdi=r->flags(112), rbx=ud_running
+          (a/rel32 (list 232) "os_note_dirty_trap")
+          (a/bs (list 72 137 216 91 195))                     ;; return ud_running
+          (a/lbl "ud_syscall_tail")
           (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 129 236 136 1 0 0))
           (a/bs (list 72 137 251 72 137 245 73 137 212 73 137 205
                       73 137 206 65 129 230 255 0 0 0))       ;; r14 = smeta & 255 = id(p)
@@ -220,7 +235,7 @@
           (a/x-cmp-r64-i8 72 248 1) (a/x-jne "sc_a2")
           ;; act == 1: console write
           (a/bs (list 72 137 223 72 139 117 24 72 139 85 16 49 201)) ;; user_span(p, r->rsi, r->rdx, 0)
-          (a/x-call-sym (get sm "ud_user_span"))
+          (a/x-call-sym (get sm "user_span"))
           (a/bs (list 72 133 192)) (a/x-je "sc_a1e")
           (a/bs (list 72 137 199 72 139 117 16)) (a/x-call-sym (get sm "os_write"))
           (a/bs (list 72 139 69 16 72 137 69 0)) (a/x-jmp "sc_fin")
@@ -252,7 +267,7 @@
           (a/lbl "sc_a3")
           (a/x-cmp-r64-i8 72 248 3) (a/x-jne "sc_fin")
           (a/bs (list 72 137 223 72 139 117 24)) (a/x-mov-imm32 186 320) (a/x-mov-imm32 185 2)
-          (a/x-call-sym (get sm "ud_user_span"))
+          (a/x-call-sym (get sm "user_span"))
           (a/bs (list 73 137 199 72 133 192)) (a/x-jne "sc_a3c")
           (a/bs (list 72 199 192 242 255 255 255)) (a/x-jmp "sc_a3s")
           (a/lbl "sc_a3c")
@@ -425,7 +440,7 @@
           (a/bs (list 72 139 119 120))                        ;; proc[3].regs.rip (16+104=120)
           (a/lbl "ur_vr")
           (cat (a/bs (list 73 139 148 36)) (a/u32le 184))     ;; rdx = a[3]
-          (a/x-call-sym (get sm "ud_valid_return"))
+          (a/x-call-sym (get sm "valid_return"))
           (a/bs (list 72 99 192)) (cat (a/bs (list 73 137 132 36)) (a/u32le 168)) (a/x-jmp "ur_lp")
           ;; UD_ACT_BOX (8)
           (a/lbl "ur_a8")
@@ -435,7 +450,7 @@
           (a/x-mov-imm32 190 1073774592)                      ;; USER_PRIVATE
           (cat (a/bs (list 73 139 148 36)) (a/u32le 192))     ;; a[4]
           (cat (a/bs (list 73 139 140 36)) (a/u32le 200))     ;; a[5]
-          (a/x-call-sym (get sm "ud_user_span"))
+          (a/x-call-sym (get sm "user_span"))
           (a/bs (list 72 137 195 72 133 192 15 149 192 15 182 192))
           (cat (a/bs (list 73 137 132 36)) (a/u32le 168))
           (a/bs (list 72 133 219)) (a/x-je "ur_lp")
@@ -513,6 +528,8 @@
            (ro-pr (build-rodata-loop
                     (list "kv-svc" "mover-worker" "rogue-fault"
                           "debug boundary outside user dispatch"
+                          "syscall entry flags"
+                          "syscall outside user dispatch"
                           "elf fault: invalid syscall return state\n"
                           "move ownership" "ud buf index"
                           "CPU lacks extended features" "CPU lacks NX or SYSCALL"
@@ -531,7 +548,7 @@
            (exps (list "ud_cr3" "ud_invlpg" "ud_init_phase1" "ud_init_phase2" "ud_arch_probe"
                        "os_note_entry_flag_leak" "os_note_dirty_trap" "ud_buf_op"
                        "ud_release_pages" "os_user_fault" "os_user_debug_entry_fault"
-                       "ud_syscall_tail" "ud_run" "os_kv_start" "os_kv_call" "os_user_command"))
+                       "ud_syscall_enter" "ud_syscall_tail" "ud_run" "os_kv_start" "os_kv_call" "os_user_command"))
            (s0 (list (vec "" 0 3 3 0 0) (vec "" 0 3 2 0 0) (vec "" 0 0 0 0 0)))
            (syms (reverse (push-exp-syms exps (at lnk 2) (len tx) (push-ext-syms ext s0)))))
       (a/write-elf-obj out-path tx ro 16 8 ".bss.cold" 0 1 rt syms 3))))

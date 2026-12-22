@@ -1035,6 +1035,60 @@
         (xa-bpk-s1-asm-symbols (cdr names) sym labels base size
           (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
 
+;; Pure-Alien x86-64 guest shell (kernel_entry in .kernel.entry + stage1_main in .text, 0 SIMD/x87).
+(def xa-bpk-s1-guest-shell-asm ()
+  (cat ".section .kernel.entry,\"ax\",@progbits\n"
+       ".balign 16\n.globl kernel_entry\n.type kernel_entry, @function\nkernel_entry:\n"
+       "  pushq %rbx\n  pushq %r12\n  subq $280, %rsp\n"
+       "  movq %rdi, %rbx\n  movq %rsi, %r12\n"
+       "  movq %rsp, %rdi\n  xorl %eax, %eax\n  movl $32, %ecx\n  rep stosq\n"
+       "  movb $0, 256(%rsp)\n"
+       "  movl $0x050000, %edi\n  movl $0x040000, %esi\n  leaq 256(%rsp), %rdx\n"
+       "  xorl %ecx, %ecx\n  movq %rdx, %r8\n  xorl %r9d, %r9d\n  call s1_guest_op\n"
+       "  movq %rax, (%rsp)\n"
+       "  movl $0xFED40080, %edi\n  movl $3968, %esi\n  leaq 256(%rsp), %rdx\n"
+       "  xorl %ecx, %ecx\n  movq %rdx, %r8\n  xorl %r9d, %r9d\n  call s1_guest_op\n"
+       "  shlq $1, %rax\n  orq %rax, (%rsp)\n"
+       "  movq %rbx, %rdi\n  movl $80, %esi\n  movq %r12, %rdx\n"
+       "  movl $40, %ecx\n  movq %rsp, %r8\n  movl $256, %r9d\n  call s1_guest_op\n"
+       "  xorl %ecx, %ecx\n  movw $0x3f8, %dx\n"
+       "1: cmpq %rax, %rcx\n  jge 2f\n  movq %rax, %r8\n"
+       "  movzbl (%rsp,%rcx), %eax\n  outb %al, %dx\n  movq %r8, %rax\n"
+       "  incq %rcx\n  jmp 1b\n"
+       "2: hlt\n  jmp 2b\n.size kernel_entry, .-kernel_entry\n"
+       ".section .text,\"ax\",@progbits\n"
+       ".weak __data_start\n.weak __data_end\n.weak __bss_start\n.weak __bss_end\n"
+       ".weak stage1_scrub_and_enter\n"
+       ".balign 16\n.globl stage1_main\n.type stage1_main, @function\nstage1_main:\n"
+       "  movq %rsp, %rax\n  pushq %rbx\n  pushq %r12\n  subq $8, %rsp\n"
+       "  movl $0x061000, %ebx\n  leaq 83904(%rbx), %r12\n"
+       "  movq $0, (%r12)\n  xorl %ecx, %ecx\n  cmpq $0x081200, %rax\n  jbe 1f\n"
+       "  subq $0x081200, %rax\n  movq %rax, %rcx\n"
+       "1: movq %rcx, 8(%r12)\n  leaq kernel_entry(%rip), %rax\n  movq %rax, 16(%r12)\n"
+       "  leaq __data_end(%rip), %rax\n  leaq __data_start(%rip), %rcx\n  subq %rcx, %rax\n"
+       "  leaq __bss_end(%rip), %rdx\n  leaq __bss_start(%rip), %rcx\n  subq %rcx, %rdx\n"
+       "  addq %rdx, %rax\n  movq %rax, 24(%r12)\n  movq %rdi, 40(%r12)\n"
+       "  xorl %edx, %edx\n"
+       "2: movq %rbx, %rdi\n  movl $0x020000, %esi\n  call s1_guest_step\n"
+       "  testq %rax, %rax\n  jne 3f\n"
+       "  leaq kernel_entry(%rip), %rdi\n  movl $0x180000, %esi\n  movl $0x181000, %edx\n"
+       "  movl $0x050000, %ecx\n  movl $0x040000, %r8d\n  movl $0x17F000, %r9d\n"
+       "  leaq stage1_scrub_and_enter(%rip), %rax\n  testq %rax, %rax\n  jz 7f\n"
+       "  call stage1_scrub_and_enter\n7: ud2\n"
+       "3: testq %rax, %rax\n  jns 6f\n  negq %rax\n  movq %rax, %r12\n"
+       "  testq $65536, %r12\n  je 4f\n"
+       "  movl $0xFED40000, %edi\n  movl $4096, %esi\n  movq %rbx, %rdx\n"
+       "  xorl %ecx, %ecx\n  movq %rbx, %r8\n  movl $1, %r9d\n  call s1_guest_op\n"
+       "4: andq $65535, %r12\n  xorl %ecx, %ecx\n  movw $0x3f8, %dx\n"
+       "5: cmpq %r12, %rcx\n  jge 9f\n  movzbl (%rbx,%rcx), %eax\n"
+       "  outb %al, %dx\n  incq %rcx\n  jmp 5b\n"
+       "6: cmpq $1, %rax\n  jne 9f\n"
+       "  movq 48(%r12), %rdi\n  movq 56(%r12), %rsi\n  movq 64(%r12), %rdx\n"
+       "  movq 72(%r12), %rcx\n  movq 80(%r12), %r8\n  movq 88(%r12), %r9\n"
+       "  call s1_guest_op\n  movq %rax, %rdx\n  jmp 2b\n"
+       "9: addq $8, %rsp\n  popq %r12\n  popq %rbx\n  ret\n"
+       ".size stage1_main, .-stage1_main\n"))
+
 ;; Lowers, AIR-verifies, optimizes, and emits x86-64 machine code + assembler wrapper + MIR dump.
 ;; Note: xa-os-il-mod inlining is intentionally omitted on the combined 26-leaf guest blob so shared
 ;; helpers (s1_be32_at, s1_crb_exec, s1_fmt_w) stay compact well inside the 16 KiB K10 leaf budget.
@@ -1062,10 +1116,11 @@
       (error "bpk-s1 x86-64 shipped ELF code span differs from two-base parity encoding"))
     (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
     (write-file wrapper
-      (xa-bpk-s1-asm-symbols (xa-bpk-s1-names routines nil) "bpk_s1_leaves" tbl base codesz
-        (cat ".section .alien.bpk_s1,\"ax\",@progbits\nbpk_s1_leaves:\n"
-             ".incbin \"" (xa-sn-basename raw) "\"," (str off) "," (str codesz) "\n"
-             ".section .note.GNU-stack,\"\",@progbits\n")))
+      (cat (xa-bpk-s1-asm-symbols (xa-bpk-s1-names routines nil) "bpk_s1_leaves" tbl base codesz
+             (cat ".section .alien.bpk_s1,\"ax\",@progbits\nbpk_s1_leaves:\n"
+                  ".incbin \"" (xa-sn-basename raw) "\"," (str off) "," (str codesz) "\n"))
+           (xa-bpk-s1-guest-shell-asm)
+           ".section .note.GNU-stack,\"\",@progbits\n"))
     "ok"))
 
 ;; Emits AArch64 Typed Alien-S MIR dump for cross-architecture alien-ir-verify --strict-unpriv.

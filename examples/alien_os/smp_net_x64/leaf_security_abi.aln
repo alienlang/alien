@@ -28,14 +28,13 @@
           lid-vnet-reset lid-sched-tick lid-sched-fault lid-lapic-eoi lid-lapic-timer
           lid-ipi-send lid-tlb-map lid-tlb-unmap lid-tlb-shoot lid-tlb-wait lid-tlb-ack)
 
-  (extern-c c-aos-table "lsec_aos_table" () -> c-ptr)
-  (extern-c c-open-ro "lsec_open_ro" ((path c-str)) -> i32)
+  (extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
   (extern-c c-close "close" ((fd i32)) -> i32)
   (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
   (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
   (extern-c c-call-raw "lsec_call_raw"
     ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
-  (extern-c c-arm-ill "lsec_arm_ill" ((impl i32)) -> void)
+  (extern-c c-arm-ill "lsec_arm_ill" ((impl i32) (aos-lo u64) (aos-hi u64)) -> void)
   (extern-c c-fflush "fflush" ((stream c-ptr)) -> i32)
   (extern-c c-fork "fork" () -> i32)
   (extern-c c-prctl "prctl" ((opt i32) (a2 u64) (a3 u64) (a4 u64) (a5 u64)) -> i32)
@@ -270,11 +269,21 @@
         ((fx= lid 20) (c-tlb-ack a0 x1 a2 x3 x4 x5))
         (t -9999))))
 
+  ;; Return the 23-slot AOS leaf pointer table allocated in Pure Alien via ffi-state-get/set.
+  (def- aos-table () -> int !ffi
+    (let ((p (ffi-state-get)))
+      (if (and (not (null p)) (not (= p 0)))
+        p
+        (let ((b (ffi-alloc-buf 184)))
+          (ffi-memset b 0 184)
+          (ffi-state-set b)
+          b))))
+
   ;; Dispatch one leaf call across impl 0 (Alien-S) or 1 (C twin).
   (def call-leaf ((impl i64) (lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> int !ffi
     (cond
       ((and (fx= impl 0) (fx>= lid 0) (fx< lid 21))
-       (let ((fn (ffi-read-u64 (c-aos-table) (fx* lid 8))))
+       (let ((fn (ffi-read-u64 (aos-table) (fx* lid 8))))
          (c-call-raw fn (u64->i64 a0) (u64->i64 a1) (u64->i64 a2) (u64->i64 a3) (u64->i64 a4) (u64->i64 a5))))
       ((fx= impl 1) (call-c-leaf lid a0 a1 a2 a3 a4 a5))
       (t -9999)))
@@ -287,12 +296,13 @@
         (let ((pid (c-fork)))
           (cond
             ((fx= pid 0)
-             (c-prctl 4 0 0 0 0)
-             (c-arm-ill impl)
-             (c-alarm 10)
-             (call-leaf impl lid a0 a1 a2 a3 a4 a5)
-             (c-exit 0)
-             0)
+             (let ((tbl (aos-table)))
+               (c-prctl 4 0 0 0 0)
+               (c-arm-ill impl (ffi-read-u64 tbl 168) (ffi-read-u64 tbl 176))
+               (c-alarm 10)
+               (call-leaf impl lid a0 a1 a2 a3 a4 a5)
+               (c-exit 0)
+               0))
             ((fx< pid 0) -2)
             (t
              (let ((stb (ffi-alloc-buf 8)))
@@ -505,9 +515,9 @@
         (ffi-write-u64 tbl (fx* i 8) (+ code-base (ffi-read-u64 offs (fx* i 8))))
         (fill-aos-table tbl offs code-base code-end (fx+ i 1)))))
 
-  ;; Open, fstat, bounds-check, and PROT_READ|PROT_EXEC mmap smp-net-leaves.elf into g_aos_table.
+  ;; Open, fstat, bounds-check, and PROT_READ|PROT_EXEC mmap smp-net-leaves.elf into aos-table.
   (def- map-aos-elf ((elf str) (base-off int) (offs int)) -> bool !ffi
-    (let ((fd (c-open-ro elf)))
+    (let ((fd (c-open elf 524288)))
       (if (fx< fd 0) nil
         (let ((st (ffi-alloc-buf 144)))
           (if (= st 0)
@@ -522,7 +532,7 @@
                   (c-close fd)
                   (if (or (= m 0) (= m -1) (= m (u64-max)))
                     nil
-                    (fill-aos-table (c-aos-table) offs (+ m base-off) (+ m fsz) 0))))))))))
+                    (fill-aos-table (aos-table) offs (+ m base-off) (+ m fsz) 0))))))))))
 
   ;; Parse smp-net-leaves.S and map smp-net-leaves.elf executable directly in Pure Alien.
   (def map-aos-wrapper ((elf str) (wrap-path str)) -> bool (!fs-ro !io !ffi !try)
