@@ -111,7 +111,8 @@
                 (let ((cdir (if (equal cdir0 "") (xal-path-join (xal-path-dirname out-elf) ".xao_cache") cdir0)))
                   (bind (st berr) (xal-build-manifest-target-tc man out-elf comp cdir (cons workers bss-sz) target mode)
                     (if berr
-                      (progn (print (cat "ERROR: " berr)) 1)
+                      ;; Reserved exit status 3 = typed `--stdlib-cache` bypass/fallback outcome (the CLI never parses text).
+                      (progn (print (cat "ERROR: " berr)) (if (or (string-eq-at berr 0 "stdlib-cache-bypass:") (string-eq-at berr 0 "stdlib-cache-fallback:")) 3 1))
                       (progn
                         (if as-json (xal-print-build-json st) (xal-print-build-text st))
                         0)))))))))))))

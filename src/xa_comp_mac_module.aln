@@ -960,26 +960,36 @@
         (xa-mod-filter-pub-defs (cdr defs) privmap dacc nset)
         (xa-mod-filter-pub-defs (cdr defs) privmap (cons f dacc) (if (null fn0) nset (xa-avl-put low t nset)))))))
 
-;; Checks whether any public generated function name in `ks` has prefix `pfx` (`"<struct>-"`).
-(def- xa-mod-any-key-prefix-p (ks pfx plen)
-  (cond
-    ((null ks) nil)
-    ((and (>= (len (car ks)) plen) (equal (sub (car ks) 0 plen) pfx)) t)
-    (t (xa-mod-any-key-prefix-p (cdr ks) pfx plen))))
+;; Byte-lexicographically sorted vector of the public keys `ks`, built ONCE (O(P log P) compares, zero substring copies), so
+;; "some public key starts with `<pref>`" is one `xa-mod-pub-has-pfx-p` binary search instead of an O(P) scan per name.
+(def xa-mod-pub-sorted-vec (ks) (apply vec (xa-xao6-sort-str-list ks)))
+
+;; Whether some key of sorted vector `sv` starts with `pref`: the least key `>= pref` (lower bound) must be such a key.
+(def xa-mod-pub-has-pfx-p (sv pref)
+  (let* ((n (if (null sv) 0 (vec-len sv))) (lo (xa-mod-pub-lb sv pref 0 n)))
+    (and (fx< lo n) (string-eq-at (vec-ref sv lo) 0 pref))))
+
+;; Least index in `[lo, hi)` whose key is not byte-lexicographically below `pref` (`hi` when none).
+(def- xa-mod-pub-lb (sv pref lo hi)
+  (if (fx>= lo hi)
+    lo
+    (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+      (if (xa-xao6-str< (vec-ref sv mid) pref) (xa-mod-pub-lb sv pref (fx+ mid 1) hi) (xa-mod-pub-lb sv pref lo mid)))))
 
 ;; Checks whether any variant constructor, predicate, or field accessor of a `data` meta is publicly exported in `pub-set`.
-(def- xa-mod-any-vmeta-pub-p (vmeta pub-set pub-keys)
+(def- xa-mod-any-vmeta-pub-p (vmeta pub-set pub-pfx)
   (if (null vmeta)
     nil
-    (let* ((vname (string-downcase (car (car vmeta)))) (vpfx (cat vname "-")))
+    (let ((vname (string-downcase (car (car vmeta)))))
       (if (or (not (null (xa-sb-has-p vname pub-set))) (not (null (xa-sb-has-p (cat vname "-p") pub-set)))
-              (xa-mod-any-key-prefix-p pub-keys vpfx (len vpfx)))
+              (xa-mod-pub-has-pfx-p pub-pfx (cat vname "-")))
         t
-        (xa-mod-any-vmeta-pub-p (cdr vmeta) pub-set pub-keys)))))
+        (xa-mod-any-vmeta-pub-p (cdr vmeta) pub-set pub-pfx)))))
 
 ;; Filters XIF1 metas to omit completely private module types unless referenced in an exported function's signature (`sig-types`),
 ;; keeping `(__xa_data_base name base)` reservations for private `data` ADTs so whole-program tag-base allocation never collides.
-(def xa-mod-filter-pub-metas (metas privmap pub-set pub-keys sig-types acc)
+;; `pub-pfx` is the `xa-mod-pub-sorted-vec` of the public keys.
+(def xa-mod-filter-pub-metas (metas privmap pub-set pub-pfx sig-types acc)
   (cond
     ((null privmap) metas)
     ((null metas) (reverse acc))
@@ -995,15 +1005,14 @@
                  (if (or (null (xa-sb-has-p nm privmap)) in-sig)
                    t
                    (let* ((mp (xa-split-mod-prefix nm))
-                          (mk (cat (car mp) (cat "make-" (cdr mp))))
-                          (spfx (cat nm "-")))
+                          (mk (cat (car mp) (cat "make-" (cdr mp)))))
                      (or (not (null (xa-sb-has-p mk pub-set))) (not (null (xa-sb-has-p (cat nm "-p") pub-set)))
-                         (xa-mod-any-key-prefix-p pub-keys spfx (len spfx))))))
+                         (xa-mod-pub-has-pfx-p pub-pfx (cat nm "-"))))))
                 ((equal mh "__xa_data_meta")
                  (if (or (null (xa-sb-has-p nm privmap)) in-sig)
                    t
                    (or (not (null (xa-sb-has-p (cat nm "-p") pub-set)))
-                       (and (pairp (cdr (cdr (cdr m)))) (xa-mod-any-vmeta-pub-p (nth 3 m) pub-set pub-keys)))))
+                       (and (pairp (cdr (cdr (cdr m)))) (xa-mod-any-vmeta-pub-p (nth 3 m) pub-set pub-pfx)))))
                 (t t)))
             (acc1
               (cond
@@ -1011,7 +1020,54 @@
                 ((and (equal mh "__xa_data_meta") (pairp (cdr (cdr m))))
                  (cons (list '__xa_data_base nm (nth 2 m)) acc))
                 (t acc))))
-       (xa-mod-filter-pub-metas (cdr metas) privmap pub-set pub-keys sig-types acc1)))))
+       (xa-mod-filter-pub-metas (cdr metas) privmap pub-set pub-pfx sig-types acc1)))))
+
+;; Close signature-type set `st` over the private metas it reaches with ONE classification pass and a name-indexed
+;; worklist: O(N + P + E) instead of re-filtering all N metas once per newly exposed private type, same set as the fixpoint.
+(def xa-mod-sig-close (metas privmap pub-set pub-pfx st)
+  (let ((cl (xa-mod-sig-split metas privmap pub-set pub-pfx st st nil nil nil)))
+    (xa-mod-sig-drain (xa-mod-sig-seed (nth 3 cl) st (nth 1 cl)) (nth 2 cl) (nth 0 cl) nil)))
+
+;; Classify each meta once (`xa-mod-filter-pub-metas` alone, empty `st`): unconditional keeps (and the data-base stand-ins of
+;; withheld data metas not named in `st0`) feed `st`, name-conditional keeps go to `idx`. A meta named in `st0` is kept
+;; outright (exactly what seeding its conditional entry would do) without classifying it. Returns `(st q idx conds)`.
+(def- xa-mod-sig-split (metas privmap pub-set pub-pfx st0 st q idx conds)
+  (if (null metas)
+    (list st q idx conds)
+    (let* ((m (car metas))
+           (nm (if (and (pairp m) (pairp (cdr m)) (stringp (nth 1 m))) (string-downcase (nth 1 m)) ""))
+           (hit (not (null (xa-sb-has-p nm st0))))
+           (r (if hit (list m) (xa-mod-filter-pub-metas (list m) privmap pub-set pub-pfx nil nil))))
+      (cond
+        ((and (pairp r) (eq (car r) m))
+         (let ((a (xa-mod-sig-add (list m) st q))) (xa-mod-sig-split (cdr metas) privmap pub-set pub-pfx st0 (car a) (cdr a) idx conds)))
+        (t (let ((a (if (pairp r) (xa-mod-sig-add r st q) (cons st q))))
+             (xa-mod-sig-split (cdr metas) privmap pub-set pub-pfx st0 (car a) (cdr a)
+               (xa-avl-put nm (cons m (xa-sb-get-val nm idx)) idx) (cons nm conds))))))))
+
+;; Add each symbol of tree stack `stk` to set `st`, pushing every newly added name onto worklist `q`: `(st . q)`.
+(def- xa-mod-sig-add (stk st q)
+  (if (null stk)
+    (cons st q)
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x)))
+         (let ((k (string-downcase (str x))))
+           (if (xa-sb-has-p k st) (xa-mod-sig-add rem st q) (xa-mod-sig-add rem (xa-avl-put k t st) (cons k q)))))
+        ((pairp x) (xa-mod-sig-add (cons (car x) (cons (cdr x) rem)) st q))
+        (t (xa-mod-sig-add rem st q))))))
+
+;; Seed the worklist with every conditional meta name already in the initial set `st0`.
+(def- xa-mod-sig-seed (conds st0 q)
+  (cond ((null conds) q) ((xa-sb-has-p (car conds) st0) (xa-mod-sig-seed (cdr conds) st0 (cons (car conds) q))) (t (xa-mod-sig-seed (cdr conds) st0 q))))
+
+;; Pop each reachable name ONCE (`done`), keeping every name-conditional meta indexed under it and pushing its new names.
+(def- xa-mod-sig-drain (q idx st done)
+  (cond
+    ((null q) st)
+    ((xa-sb-has-p (car q) done) (xa-mod-sig-drain (cdr q) idx st done))
+    (t (let ((a (xa-mod-sig-add (xa-sb-get-val (car q) idx) st (cdr q))))
+         (xa-mod-sig-drain (cdr a) idx (car a) (xa-avl-put (car q) t done))))))
 
 ;; Collects XIF type names for field parsing without treating them as local module members.
 (def xa-mod-ifm-types (ifm acc)
