@@ -75,6 +75,11 @@ Changes on positive ratio metrics are scored with exact additive log ratios (`g 
   - Cost: `compile.mini_o2_x64.insns` grows `+1.20%` (`c = ln(1.012) = 0.01193`, hurdle `H = 4.0`, `dmult = 1`).
   - Score: `ROI_norm = 0.08774 / (4.0 * 0.01193) = 1.84n`. Because `1.84n >= 1.50n`, with zero budget raises, zero red-line waivers, `dmult = 1`, and final Gate 1/2 green, this qualifies for **Tier A (`AUTO_APPROVE`)**.
 
+- **Metric domains and zero-capable rows:**
+  - Report counts are exact JSON integer tokens. A fraction or exponent token (`1e-400`, `1000.00000000000001`, `1000.5`, `-0.0`) fails closed with exit `2` in the `--score-tradeoff` report loader, in Step 0, and in the compiler-size amendment.
+  - `runtime.leaf_cabi.insns` is `nonneg_num` (zero-capable, because it records `max(0, Alien - C)`), so `0` is a valid value; every other `runtime_tail` row (`runtime.*.insns`) stays `pos_num`.
+  - A zero-capable Rule 5 row rising from `0` has no finite log ratio and is never priced. `runtime.leaf_cabi.insns` `0 -> positive` is rejected in Step 2 and Step 3, even with a confirmed metric- or `runtime_tail`-scoped `Perf-Exempt:` (`0 -> 0` and `positive -> 0` pass). `mem.*.alloc_bytes` and `mem.*.peak_live_bytes` `0 -> positive` is a Step 1 Layer 2 `REJECT_RED_LINE`, exempted or not, and Step 3 rejects it too. Only `0 -> positive` `.loc` creation may pass Step 2, and only with a confirmed exemption.
+
 ## Layer 4: Cumulative Debt Bank (Anti-Boiling-Frog)
 
 Small individually rational regressions cannot silently compound forever. `bench_history.aln` replays cumulative drift against each metric's effective best (`eff_best`) across 5 buckets (`o2_compile_time`, `compiler_size`, `o2_emitted_size`, `peak_rss`, `gc_alloc`):
@@ -96,6 +101,7 @@ Live now for [`bench/perf_guard/budgets.json`](../bench/perf_guard/budgets.json)
 - **No compile-time regression:** Zero `-O0`/`-O1` regression (Rule 3 holds) and `<= +0.10%` `-O2` compile-time regression introduced by those commits. Pre-existing unrelated Gate 2 compile-speed `FAIL`s stay untouched as visible `FAIL`s on their own budgets (provided their budgets are unchanged, Gate 1 passes, and they did not regress vs the matched baseline).
 - **No runtime regression:** Zero `runtime.*.insns` regression and zero `#1` surrenders introduced by those commits.
 - **No copy-pasta bloat:** Every `src/*.aln` module stays `<= 3,000` LOC, every function stays `<= 150` LOC, and `Stage-2 == Stage-3` holds.
+- **Mechanical enforcement (`--score-tradeoff --budget-raise`):** A `compiler-size-policy:` raise fails closed with exit `2` unless `--reviewed-by` carries the designated 3-LLM panel (the `check_pre_push.aln` seat rule, so a same-family substitute such as `claude-sonnet-5-5` fills no seat), the raise set contains no ordinary raise, and the full protected-to-head `budgets.json` diff loosens nothing else: every other `sizes`, `abs_limit_bytes`, `tolerance_bp`, and host-profile ceiling on every registered host (WARN-only rows included) stays present and does not rise, no key or profile is added or dropped (a duplicate host entry fails closed), and no effective `ratchet_floor_bp` rises (an omitted key counts as its category default). The amendment then requires the host profile's runtime, Rule 3, and `-O2` compile rows as exact integer counts in both reports and compares every valid pair, zeros included.
 - **Strictly excluded from this carve-out:** All emitted user-program sizes (`-Os`, mobile `*_a64`, Wasm32 `*_wasm32`, `hello_*`, `-Os` `app_media_full_x64`, `-O2` `deltablue_*`/`symbolic_lisp_*`/`app_*_x64`, `size.rt_templates.bytes`) and all compile-time and runtime budgets (`-Os`/mobile/Wasm32/`hello_*`/`app_media_full_x64` and `-O0`/`-O1` compile remain strictly downward-only `+0`; `-O2` compile/runtime/emitted-size require an explicitly reviewed Layer 3 Tradeoff gate).
 
 ## Practical Developer Cheatsheet
