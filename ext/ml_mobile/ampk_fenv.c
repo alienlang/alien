@@ -5,43 +5,24 @@
 #include "ampk_fenv.h"
 #define AMPK_BARRIER() __asm__ __volatile__("" ::: "memory")
 #if defined(__aarch64__)
-static uint64_t read_fpcr(void) { uint64_t v; __asm__ __volatile__("mrs %0, fpcr" : "=r"(v)); return v; }
-static uint64_t read_fpsr(void) { uint64_t v; __asm__ __volatile__("mrs %0, fpsr" : "=r"(v)); return v; }
-static void write_fpcr(uint64_t v) { __asm__ __volatile__("msr fpcr, %0" ::"r"(v) : "memory"); }
-static void write_fpsr(uint64_t v) { __asm__ __volatile__("msr fpsr, %0" ::"r"(v) : "memory"); }
-void ampk_fenv_enter(ampk_fenv_saved *s) {
-    AMPK_BARRIER(); s->control = read_fpcr(); s->status = read_fpsr();
-    if (s->control != 0u) write_fpcr(0u);
-    AMPK_BARRIER();
-}
-void ampk_fenv_leave(const ampk_fenv_saved *s) {
-    AMPK_BARRIER();
-    if (read_fpcr() != s->control) write_fpcr(s->control);
-    if (read_fpsr() != s->status) write_fpsr(s->status);
-    AMPK_BARRIER();
-}
-void ampk_fenv_read(uint64_t *c, uint64_t *st) { AMPK_BARRIER(); *c = read_fpcr(); *st = read_fpsr(); }
+static uint64_t rd_fpcr(void) { uint64_t v; __asm__ __volatile__("mrs %0, fpcr" : "=r"(v)); return v; }
+static uint64_t rd_fpsr(void) { uint64_t v; __asm__ __volatile__("mrs %0, fpsr" : "=r"(v)); return v; }
+static void wr_fpcr(uint64_t v) { __asm__ __volatile__("msr fpcr, %0" ::"r"(v) : "memory"); }
+static void wr_fpsr(uint64_t v) { __asm__ __volatile__("msr fpsr, %0" ::"r"(v) : "memory"); }
+void ampk_fenv_enter(ampk_fenv_saved *s) { AMPK_BARRIER(); s->control = rd_fpcr(); s->status = rd_fpsr(); if (s->control) wr_fpcr(0u); AMPK_BARRIER(); }
+void ampk_fenv_leave(const ampk_fenv_saved *s) { AMPK_BARRIER(); if (rd_fpcr() != s->control) wr_fpcr(s->control); if (rd_fpsr() != s->status) wr_fpsr(s->status); AMPK_BARRIER(); }
+void ampk_fenv_read(uint64_t *c, uint64_t *st) { AMPK_BARRIER(); *c = rd_fpcr(); *st = rd_fpsr(); }
 #elif defined(__x86_64__)
-static uint32_t read_mxcsr(void) { uint32_t v; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
-static void write_mxcsr(uint32_t v) { __asm__ __volatile__("ldmxcsr %0" ::"m"(v) : "memory"); }
-void ampk_fenv_enter(ampk_fenv_saved *s) {
-    AMPK_BARRIER(); s->control = read_mxcsr(); s->status = 0;
-    if ((uint32_t)s->control != 0x1F80u) write_mxcsr(0x1F80u);
-    AMPK_BARRIER();
-}
-void ampk_fenv_leave(const ampk_fenv_saved *s) {
-    AMPK_BARRIER();
-    if (read_mxcsr() != (uint32_t)s->control) write_mxcsr((uint32_t)s->control);
-    AMPK_BARRIER();
-}
-void ampk_fenv_read(uint64_t *c, uint64_t *st) { AMPK_BARRIER(); *c = read_mxcsr(); *st = 0; }
+static uint32_t rd_mxcsr(void) { uint32_t v; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
+static void wr_mxcsr(uint32_t v) { __asm__ __volatile__("ldmxcsr %0" ::"m"(v) : "memory"); }
+void ampk_fenv_enter(ampk_fenv_saved *s) { AMPK_BARRIER(); s->control = rd_mxcsr(); s->status = 0; if ((uint32_t)s->control != 0x1F80u) wr_mxcsr(0x1F80u); AMPK_BARRIER(); }
+void ampk_fenv_leave(const ampk_fenv_saved *s) { AMPK_BARRIER(); if (rd_mxcsr() != (uint32_t)s->control) wr_mxcsr((uint32_t)s->control); AMPK_BARRIER(); }
+void ampk_fenv_read(uint64_t *c, uint64_t *st) { AMPK_BARRIER(); *c = rd_mxcsr(); *st = 0; }
 #elif defined(__wasm__)
-void ampk_fenv_enter(ampk_fenv_saved *s) { s->control = 0; s->status = 0; }
+void ampk_fenv_enter(ampk_fenv_saved *s) { s->control = s->status = 0; }
 void ampk_fenv_leave(const ampk_fenv_saved *s) { (void)s; }
-void ampk_fenv_read(uint64_t *c, uint64_t *st) { *c = 0; *st = 0; }
+void ampk_fenv_read(uint64_t *c, uint64_t *st) { *c = *st = 0; }
 #else
 #error "ampk_fenv.c supports AArch64, x86-64 and WebAssembly only"
 #endif
-int ampk_fenv_call(int (*fn)(void *ctx), void *ctx) {
-    ampk_fenv_saved env; ampk_fenv_enter(&env); int rc = fn(ctx); ampk_fenv_leave(&env); return rc;
-}
+int ampk_fenv_call(int (*fn)(void *ctx), void *ctx) { ampk_fenv_saved e; ampk_fenv_enter(&e); int rc = fn(ctx); ampk_fenv_leave(&e); return rc; }

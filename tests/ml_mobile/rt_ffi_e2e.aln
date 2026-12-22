@@ -539,10 +539,12 @@
                  (base-emb (if (fx> dim1 0) (collect-embed-bits hv 0 dim1 nil) nil))
                  (bad-hex
                    (list (make-hexcase "112233" 0 1) (make-hexcase "112233" 1 0) (make-hexcase "112233" -1 1)
+                         (make-hexcase "112233" -1 -1) (make-hexcase "112233" 2000000000 2000000000)
                          (make-hexcase "112233" 4097 1) (make-hexcase nil 1 1) (make-hexcase "11223g" 1 1)
                          (make-hexcase "11223" 1 1) (make-hexcase "1122334" 1 1) (make-hexcase "112233" 2 1)))
                  (bad-raw
-                   (list (make-rawcase t 3 0 1) (make-rawcase t 3 1 0) (make-rawcase t 3 -1 1) (make-rawcase t 3 4097 1)
+                   (list (make-rawcase t 3 0 1) (make-rawcase t 3 1 0) (make-rawcase t 3 -1 1) (make-rawcase t 3 -1 -1)
+                         (make-rawcase t 0 -1 -1) (make-rawcase t 3 2000000000 2000000000) (make-rawcase t 3 4097 1)
                          (make-rawcase nil 3 1 1) (make-rawcase t 2 1 1) (make-rawcase t 4 1 1) (make-rawcase t -3 1 1)))
                  (hex-ok (and (not (null base-emb)) (check-bad-hex-cases hv base-emb bad-hex 0)))
                  (raw-ok (and hex-ok (check-bad-raw-cases hv buf base-emb bad-raw 0)))

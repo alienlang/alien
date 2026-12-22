@@ -283,10 +283,10 @@
 
 ;; Wave E5 host FFI slice-bounds leaf (atom-safe, 0 OOB traps, 0 FP/SIMD).
 (def- xa-mlm-host-e5 ()
-  '(;; FFI bounds-checked token/f32-bits/image-dim slice query (0 OOB traps, 0 FP/SIMD):
+  '(;; FFI bounds-checked token/f32-bits slice query (0 OOB traps, 0 FP/SIMD):
     ;; mode 0 = ffi_token_query(buf=tok_bytes, a=idx, b=want_byte, c=rc): len (b==0) or byte (b!=0), else -1.
     ;; mode 1 = bounds-checked u32 load (ffi_read_f32_bits & ampk_ffi_tok_out): buf[4*a..4*a+4) for 0<=a<b, else -1.
-    ;; mode 2 = ffi_image_embed dim/len check (a=w, b=h, c=is_hex): returns 6*w*h (hex) or 3*w*h (raw), else -1.
+    ;; unknown modes return -1.
     (def ampk_ffi_e5_tok_slice ((buf (slice u8)) (a i64) (b i64) (c i64) (mode i64)) -> i64
       (let ((bn i64 (len buf)))
         (if (= mode 0)
@@ -299,12 +299,6 @@
             (if (or (<= b 0) (> b 536870912) (< a 0) (>= a b)) (return -1))
             (let ((off i64 (shl a 2)))
               (return (if (<= (+ off 4) bn) (load-u32 buf off) -1)))))
-        (if (= mode 2)
-          (progn
-            (if (or (< a 1) (> a 4096) (< b 1) (> b 4096)) (return -1))
-            (let ((px i64 (* a b)))
-              (if (!= c 0) (return (if (> bn 0) (* 6 px) -1)))
-              (return (if (= bn (* 3 px)) (* 3 px) -1)))))
         (return -1)))))
 
 ;; Wave E6 host open leaf (atom-safe, 0 div, 0 OOB traps, 0 FP/SIMD).
@@ -373,7 +367,42 @@
           (set! cur (- cur 1)))
         (return (if (> cur dlen) (- cur 1) cur))))))
 
+;; Wave E8 open & FFI leaves: 64 KiB/64 B open prep sizing and unified media cap/arg validator (0 div, 0 traps).
+(def- xa-mlm-host-e8 ()
+  '(;; Compute 64 KiB-aligned stack_b (io16@0) and 64 B-aligned r0_struct (io16@8) with 0 divisions.
+    ;; Reads mt=io16@0, rt=io16@8; clamps eff=(rt==0||rt>mt)?mt:rt; fails closed (0) on short io16 or u64 wrap.
+    (def ampk_open_e8_prep_sizing ((pmin i64) (base-stack i64) (m-sz i64) (pool-sz i64)
+                                   (io16 (slice u8 mut))) -> i64
+      (if (< (len io16) 16) (return 0))
+      (let ((smin i64 (if (u< base-stack pmin) pmin base-stack))
+            (mt i64 (load-u64 io16 0))
+            (rt i64 (load-u64 io16 8)))
+        (if (or (u< -65536 smin) (u< -64 m-sz) (u< -64 pool-sz)) (return 0))
+        (let ((stack-b i64 (bit-and (+ smin 65535) -65536))
+              (eff i64 (if (or (= rt 0) (u< mt rt)) mt rt))
+              (m-al i64 (bit-and (+ m-sz 63) -64))
+              (p-al i64 (bit-and (+ pool-sz 63) -64)))
+          (let ((r0 i64 (+ m-al (if (u< 1 eff) p-al 0))))
+            (if (u< r0 m-al) (return 0))
+            (put-u64! io16 0 stack-b)
+            (put-u64! io16 8 r0)
+            (return 1)))))
+
+    ;; Validate media capability & argument bounds (0=OK, 1=UNSUPPORTED, 2=ARG; 0 divisions):
+    ;; mode 0 = Whisper (kind==2, flag1=pcm_in, ptr_nz=hex, 1<=n<=lim),
+    ;; mode 1 = VAD (kind==3, ptr_nz=hex),
+    ;; mode 2 = Vision (kind==4, flag1=vis_ready, ptr_nz=buf, 1<=n<=4096, 1<=lim<=4096).
+    (def ampk_ffi_e8_media_arg ((mode i64) (kind i64) (flag1 i64) (ptr-nz i64) (n i64) (lim i64)) -> i64
+      (if (u< 2 mode) (return 2))
+      (if (or (!= kind (+ mode 2)) (and (!= mode 1) (= flag1 0))) (return 1))
+      (if (= ptr-nz 0) (return 2))
+      (if (= mode 1) (return 0))
+      (let ((bad i64 (if (= mode 0)
+                       (if (or (<= n 0) (> n lim)) 1 0)
+                       (if (or (u< 4095 (- n 1)) (u< 4095 (- lim 1))) 1 0))))
+        (return (shl bad 1))))))
+
 ;; Combined freestanding Typed Alien-S source compiled via build_fs_leaf_obj.aln into host_e3_native.o.
 (def xa-mlm-host-e3-src ()
   (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open)
-          (xa-mlm-host-e5) (xa-mlm-host-e6) (xa-mlm-host-e7)))
+          (xa-mlm-host-e5) (xa-mlm-host-e6) (xa-mlm-host-e7) (xa-mlm-host-e8)))
