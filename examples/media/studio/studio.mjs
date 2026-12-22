@@ -1,1131 +1,431 @@
 /**
- * Alien Mobile Media Studio -- Zero-dependency browser app powered by alien_media_full.wasm.
- * Exports pure helpers so e2e_test.mjs exercises the exact same sample, decode-fallback, and
- * pixel-conversion paths without requiring ./dist/index.mjs at module import time.
+ * Alien Mobile Media Studio -- Thin DOM/Canvas/File/Wasm32 mount shim.
+ * All pure image/pixel/EXIF/XMP/geometry/formatting/validation logic runs in zero-import
+ * studio_core.wasm (examples/media/studio/studio_core_wasm.aln) alongside alien_media_full.wasm.
  */
 
-// Frozen C11 / Wasm32 ABI constants (matching ext/media_mobile/web/index.mjs).
-const AMM_ERR_UNSUPPORTED_FORMAT = 2;
-const AMM_PIX_GRAY8 = 1;
-const AMM_PIX_RGB8 = 2;
-const AMM_PIX_RGBA8 = 3;
-const AMM_FMT_PNG = 1;
-const AMM_FMT_WEBP_LL = 2;
-const AMM_FMT_WEBP_VP8 = 3;
-const AMM_FMT_JPEG = 4;
-const AMM_FMT_GIF = 5;
-const AMM_FMT_BMP = 6;
-const AMM_FMT_WEBP_ANIM = 7;
+const AMM_ERR_UNSUPPORTED_FORMAT = 2, AMM_PIX_GRAY8 = 1, AMM_PIX_RGB8 = 2, AMM_PIX_RGBA8 = 3;
+const AMM_FMT_PNG = 1, AMM_FMT_WEBP_LL = 2, AMM_FMT_WEBP_VP8 = 3, AMM_FMT_JPEG = 4, AMM_FMT_GIF = 5, AMM_FMT_BMP = 6, AMM_FMT_WEBP_ANIM = 7;
 
-export const PROBE_FORMAT_NAMES = Object.freeze({
-  [AMM_FMT_PNG]: 'PNG',
-  [AMM_FMT_WEBP_LL]: 'WebP (VP8L)',
-  [AMM_FMT_WEBP_VP8]: 'WebP (VP8)',
-  [AMM_FMT_JPEG]: 'JPEG',
-  [AMM_FMT_GIF]: 'GIF',
-  [AMM_FMT_BMP]: 'BMP',
-  [AMM_FMT_WEBP_ANIM]: 'WebP (Anim)',
-});
-
+export const PROBE_FORMAT_NAMES = Object.freeze({ [AMM_FMT_PNG]: 'PNG', [AMM_FMT_WEBP_LL]: 'WebP (VP8L)', [AMM_FMT_WEBP_VP8]: 'WebP (VP8)', [AMM_FMT_JPEG]: 'JPEG', [AMM_FMT_GIF]: 'GIF', [AMM_FMT_BMP]: 'BMP', [AMM_FMT_WEBP_ANIM]: 'WebP (Anim)' });
 export const THUMB_SCALES = Object.freeze([1, 2, 4, 8]);
-
-export const CROP_PRESETS = Object.freeze([
-  { id: 'full', name: 'Full Frame' },
-  { id: 'center50', name: 'Center 50%' },
-  { id: 'tl50', name: 'Top-Left 50%' },
-  { id: 'br50', name: 'Bottom-Right 50%' },
-]);
-
-export const EXIF_LABELS = Object.freeze({
-  1: '1 (Normal)',
-  2: '2 (Flip H)',
-  3: '3 (Rotate 180)',
-  4: '4 (Flip V)',
-  5: '5 (Transpose)',
-  6: '6 (Rotate 90 CW)',
-  7: '7 (Transverse)',
-  8: '8 (Rotate 270 CW)',
-});
-
-export const PRESETS = Object.freeze([
-  { id: 0, name: 'Original' },
-  { id: 1, name: 'Warm Film' },
-  { id: 2, name: 'Crisp Mono' },
-  { id: 3, name: 'Vivid' },
-  { id: 4, name: 'Vignette' },
-  { id: 5, name: '3D LUT Cinema' },
-]);
-
+export const CROP_PRESETS = Object.freeze([{ id: 'full', name: 'Full Frame' }, { id: 'center50', name: 'Center 50%' }, { id: 'tl50', name: 'Top-Left 50%' }, { id: 'br50', name: 'Bottom-Right 50%' }]);
+export const EXIF_LABELS = Object.freeze({ 1: '1 (Normal)', 2: '2 (Flip H)', 3: '3 (Rotate 180)', 4: '4 (Flip V)', 5: '5 (Transpose)', 6: '6 (Rotate 90 CW)', 7: '7 (Transverse)', 8: '8 (Rotate 270 CW)' });
+export const PRESETS = Object.freeze([{ id: 0, name: 'Original' }, { id: 1, name: 'Warm Film' }, { id: 2, name: 'Crisp Mono' }, { id: 3, name: 'Vivid' }, { id: 4, name: 'Vignette' }, { id: 5, name: '3D LUT Cinema' }]);
 export const FORMAT_META = Object.freeze({
   [AMM_FMT_JPEG]: { name: 'JPEG', ext: 'jpg', mime: 'image/jpeg', lossy: true },
   [AMM_FMT_WEBP_VP8]: { name: 'WebP VP8', ext: 'webp', mime: 'image/webp', lossy: true },
   [AMM_FMT_WEBP_LL]: { name: 'WebP VP8L', ext: 'webp', mime: 'image/webp', lossy: false },
   [AMM_FMT_PNG]: { name: 'PNG', ext: 'png', mime: 'image/png', lossy: false },
 });
+export const STUDIO_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
+export const STUDIO_WASM_OPTS = { expectedProfile: 1, inCap: 64 * 1024 * 1024, outCap: 64 * 1024 * 1024 };
+export const studioDecodeLimits = (autoOrient) => ({
+  maxWidth: 4096, maxHeight: 4096, maxPixels: 16_777_216, maxBytes: 64 * 1024 * 1024,
+  maxInputBytes: 16 * 1024 * 1024, maxOutputBytes: 64 * 1024 * 1024, autoOrient: Boolean(autoOrient),
+});
 
-/**
- * Validates positive integer image dimensions and RGBA/RGB/GRAY buffer byte length.
- */
-function assertDimsAndBuf(buf, w, h, bpp, fnName) {
-  if (!(buf instanceof Uint8Array)) {
-    throw new TypeError(`${fnName}: pixel buffer must be a Uint8Array`);
+const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { ignoreBOM: true });
+const CORE_EXPORTS = (
+  'alien_lib_init alien_wasm_alloc alien_wasm_free sc_abi_version sc_make_exif_tiff sc_inject_jpeg_exif ' +
+  'sc_inject_jpeg_xmp sc_to_rgba8 sc_rgba_to_rgb8 sc_rgba_to_nv21 sc_preserve_alpha sc_fill_rgba ' +
+  'sc_gen_sample_rgba sc_gen_fixture_bytes sc_preset_digest sc_check_magic sc_compute_thumb_bounds ' +
+  'sc_compute_crop_rect sc_format_bytes sc_format_encode_stats sc_format_probe_summary sc_format_exif_readout ' +
+  'sc_format_decode_mode sc_format_frame_vm sc_sanitize_xmp sc_e2e_validate_json sc_self_test sc_self_test_mem'
+).split(' ');
+
+let _core = null, _liveAllocs = 0;
+
+function instantiateCore(src) {
+  const mod = src instanceof WebAssembly.Module ? src : new WebAssembly.Module(src);
+  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('studio_core.wasm must have 0 host imports');
+  const e = new WebAssembly.Instance(mod, {}).exports;
+  if (!(e.memory instanceof WebAssembly.Memory)) throw new Error('studio_core.wasm missing memory');
+  for (const sym of CORE_EXPORTS) if (typeof e[sym] !== 'function') throw new Error(`studio_core missing ${sym}`);
+  const rc = e.alien_lib_init();
+  if (rc !== 0 && rc !== 0n) throw new Error(`studio_core init failed (${rc})`);
+  if (e.sc_abi_version() !== 1) throw new Error('studio_core ABI mismatch');
+  return { mod, e };
+}
+
+export function initStudioCore(src) { _core = src ? instantiateCore(src) : null; _liveAllocs = 0; return _core !== null; }
+export const disposeStudioCore = () => { _core = null; };
+export const getCoreAllocBalance = () => _liveAllocs;
+
+function getCore() {
+  if (_core) return _core;
+  const proc = globalThis.process;
+  if (proc?.getBuiltinModule) {
+    const fs = proc.getBuiltinModule('node:fs'), url = proc.getBuiltinModule('node:url'), path = proc.getBuiltinModule('node:path');
+    const p = path.join(path.dirname(url.fileURLToPath(import.meta.url)), 'dist', 'studio_core.wasm');
+    if (fs.existsSync(p)) { _core = instantiateCore(new Uint8Array(fs.readFileSync(p))); return _core; }
   }
-  if (!Number.isSafeInteger(w) || w <= 0 || !Number.isSafeInteger(h) || h <= 0) {
-    throw new RangeError(`${fnName}: invalid dimensions ${w}x${h}`);
-  }
-  const need = w * h * bpp;
-  if (buf.byteLength < need) {
-    throw new RangeError(`${fnName}: buffer too small (${buf.byteLength} < ${need})`);
+  throw new Error('studio_core.wasm not initialized');
+}
+
+// Wasm32 span contract (see span-ok? in studio_core_wasm.aln): every pointer passed to studio_core is a live
+// alien_wasm_alloc span with ptr > 0 && ptr + n <= memory.buffer.byteLength, re-checked here before use.
+function withBuf(c, byteCount, fn) {
+  if (!Number.isSafeInteger(byteCount) || byteCount <= 0 || byteCount > 0x7fffffff) throw new RangeError(`invalid buffer size ${byteCount}`);
+  const ptr = Number(c.e.alien_wasm_alloc(byteCount)) >>> 0;
+  if (!ptr) throw new Error(`studio_core alien_wasm_alloc(${byteCount}) returned null`);
+  _liveAllocs += 1;
+  try {
+    if (ptr + byteCount > c.e.memory.buffer.byteLength) throw new RangeError('studio_core span exceeds linear memory');
+    return fn(ptr);
+  } finally { try { c.e.alien_wasm_free(ptr, byteCount); } finally { _liveAllocs -= 1; } }
+}
+
+function coreRun(fn) {
+  const c = getCore();
+  try { return fn(c); } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError) {
+      const mod = c.mod; _core = null;
+      try { _core = instantiateCore(mod); } catch { _core = null; }
+    }
+    throw err;
   }
 }
 
-/**
- * Builds a minimal valid little-endian TIFF IFD0 orientation payload.
- * @param {number} ori Orientation 1..8
- * @returns {Uint8Array}
- */
+function readOut(c, op, oc, rc, label) {
+  if (typeof rc !== 'number' || rc < 0 || rc > oc) throw new RangeError(`${label}: rejected (rc=${rc})`);
+  return new Uint8Array(c.e.memory.buffer, op, rc).slice();
+}
+
+function withIn(c, buf, fn) {
+  return withBuf(c, Math.max(1, buf.byteLength), (p) => {
+    if (buf.byteLength > 0) new Uint8Array(c.e.memory.buffer, p, buf.byteLength).set(buf);
+    return fn(p, buf.byteLength);
+  });
+}
+const coreOut = (cap, call, lbl) => coreRun((c) => withBuf(c, cap, (op) => readOut(c, op, cap, call(c.e, op, cap), lbl)));
+const coreOutJson = (cap, call, lbl) => JSON.parse(TD.decode(coreOut(cap, call, lbl)));
+const coreInOut = (buf, cap, call, lbl) => coreRun((c) => withIn(c, buf, (ip, il) =>
+  withBuf(c, cap, (op) => readOut(c, op, cap, call(c.e, ip, il, op, cap), lbl))));
+const coreIn2Out = (b1, b2, cap, call, lbl) => coreRun((c) => withIn(c, b1, (p1, l1) =>
+  withIn(c, b2, (p2, l2) => withBuf(c, cap, (op) => readOut(c, op, cap, call(c.e, p1, l1, p2, l2, op, cap), lbl)))));
+const coreInScalar = (buf, call, lbl) => {
+  assertU8(buf, lbl);
+  return coreRun((c) => withIn(c, buf, (ip, il) => call(c.e, ip, il)));
+};
+const u32Le = (b, off) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(off, true);
+
+const assertU8 = (b, fn) => { if (!(b instanceof Uint8Array)) throw new TypeError(`${fn}: Uint8Array required`); };
+// Every i32 Wasm argument must be an in-range integer; never let JS ToInt32 silently wrap mod 2^32.
+const assertInt = (v, fn, k) => { if (!Number.isInteger(v) || v < -0x80000000 || v > 0x7fffffff) throw new RangeError(`${fn}: invalid ${k}`); };
+const assertBool = (v, fn, k) => { if (typeof v !== 'boolean') throw new TypeError(`${fn}: ${k} must be a boolean`); };
+const assertObj = (v, fn, k) => { if (!v || typeof v !== 'object') throw new TypeError(`${fn}: ${k} object required`); };
+function assertDims(buf, w, h, bpp, fn) {
+  assertU8(buf, fn); assertInt(w, fn, 'width'); assertInt(h, fn, 'height');
+  if (w <= 0 || h <= 0 || buf.byteLength < w * h * bpp) throw new RangeError(`${fn}: invalid dims/buffer`);
+}
+
 export function makeExifTiff(ori) {
-  if (!Number.isInteger(ori) || ori < 1 || ori > 8) {
-    throw new RangeError(`makeExifTiff: orientation must be an integer in 1..8 (got ${ori})`);
-  }
-  const b = new Uint8Array(26);
-  const dv = new DataView(b.buffer);
-  b[0] = 0x49;
-  b[1] = 0x49;
-  dv.setUint16(2, 42, true);
-  dv.setUint32(4, 8, true);
-  dv.setUint16(8, 1, true);
-  dv.setUint16(10, 0x0112, true);
-  dv.setUint16(12, 3, true);
-  dv.setUint32(14, 1, true);
-  dv.setUint16(18, ori, true);
-  dv.setUint32(22, 0, true);
-  return b;
+  assertInt(ori, 'makeExifTiff', 'ori');
+  return coreOut(26, (e, op, oc) => e.sc_make_exif_tiff(ori, op, oc), 'makeExifTiff');
 }
-
-/**
- * Injects an APP1 Exif segment right after the JPEG SOI marker (FF D8).
- * @param {Uint8Array} jpegBytes
- * @param {number} ori
- * @returns {Uint8Array}
- */
 export function injectJpegExif(jpegBytes, ori) {
-  if (!(jpegBytes instanceof Uint8Array) || jpegBytes.byteLength < 2 ||
-      jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
-    throw new RangeError('injectJpegExif: input must be a JPEG starting with SOI (FF D8)');
-  }
-  const tiff = makeExifTiff(ori);
-  const segLen = 2 + 6 + tiff.length;
-  const out = new Uint8Array(2 + 2 + segLen + (jpegBytes.length - 2));
-  out[0] = 0xff;
-  out[1] = 0xd8;
-  out[2] = 0xff;
-  out[3] = 0xe1;
-  out[4] = (segLen >> 8) & 0xff;
-  out[5] = segLen & 0xff;
-  out.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 6);
-  out.set(tiff, 12);
-  out.set(jpegBytes.subarray(2), 12 + tiff.length);
-  return out;
+  assertU8(jpegBytes, 'injectJpegExif'); assertInt(ori, 'injectJpegExif', 'ori');
+  if (jpegBytes.byteLength < 2) throw new RangeError('injectJpegExif: truncated JPEG');
+  return coreInOut(jpegBytes, jpegBytes.byteLength + 36, (e, ip, il, op, oc) => e.sc_inject_jpeg_exif(ip, il, ori, op, oc), 'injectJpegExif');
 }
-
-/**
- * Injects an APP1 XMP segment right after the JPEG SOI marker (FF D8).
- * @param {Uint8Array} jpegBytes
- * @param {string} xmpXml
- * @returns {Uint8Array}
- */
 export function injectJpegXmp(jpegBytes, xmpXml) {
-  if (!(jpegBytes instanceof Uint8Array) || jpegBytes.byteLength < 2 ||
-      jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
-    throw new RangeError('injectJpegXmp: input must be a JPEG starting with SOI (FF D8)');
-  }
-  const enc = new TextEncoder();
-  const ns = enc.encode('http://ns.adobe.com/xap/1.0/\0');
-  const payload = enc.encode(String(xmpXml));
-  const segLen = 2 + ns.length + payload.length;
-  if (segLen > 65535) {
-    throw new RangeError('injectJpegXmp: XMP segment exceeds 65535 bytes');
-  }
-  const out = new Uint8Array(2 + 2 + segLen + (jpegBytes.length - 2));
-  out[0] = 0xff;
-  out[1] = 0xd8;
-  out[2] = 0xff;
-  out[3] = 0xe1;
-  out[4] = (segLen >> 8) & 0xff;
-  out[5] = segLen & 0xff;
-  out.set(ns, 6);
-  out.set(payload, 6 + ns.length);
-  out.set(jpegBytes.subarray(2), 6 + ns.length + payload.length);
-  return out;
+  assertU8(jpegBytes, 'injectJpegXmp');
+  if (typeof xmpXml !== 'string') throw new TypeError('injectJpegXmp: xmpXml must be a string');
+  if (jpegBytes.byteLength < 2) throw new RangeError('injectJpegXmp: truncated JPEG');
+  const xmp = TE.encode(xmpXml);
+  return coreIn2Out(jpegBytes, xmp, jpegBytes.byteLength + 33 + xmp.byteLength,
+    (e, ip, il, xp, xl, op, oc) => e.sc_inject_jpeg_xmp(ip, il, xp, xl, op, oc), 'injectJpegXmp');
 }
-
-/**
- * Computes thumbnail target bounds (maxW, maxH) from probed dimensions, scale divisor, and EXIF auto-orient.
- * @param {{ width: number, height: number, orientation: number }} probe
- * @param {number} scale
- * @param {boolean} autoOrient
- * @returns {{ maxW: number, maxH: number }}
- */
 export function computeThumbnailBounds(probe, scale, autoOrient) {
-  if (!probe || !Number.isSafeInteger(probe.width) || !Number.isSafeInteger(probe.height) ||
-      probe.width <= 0 || probe.height <= 0) {
-    throw new RangeError('computeThumbnailBounds: invalid probe dimensions');
-  }
-  if (!THUMB_SCALES.includes(scale)) {
-    throw new RangeError(`computeThumbnailBounds: unsupported scale ${scale}`);
-  }
-  const swaps = Boolean(autoOrient) && probe.orientation >= 5 && probe.orientation <= 8;
-  const dispW = swaps ? probe.height : probe.width;
-  const dispH = swaps ? probe.width : probe.height;
-  return {
-    maxW: Math.max(1, Math.floor(dispW / scale)),
-    maxH: Math.max(1, Math.floor(dispH / scale)),
-  };
+  if (!probe || typeof probe !== 'object') throw new RangeError('computeThumbnailBounds: invalid probe');
+  assertInt(probe.width, 'computeThumbnailBounds', 'w'); assertInt(probe.height, 'computeThumbnailBounds', 'h');
+  assertInt(scale, 'computeThumbnailBounds', 'scale'); assertInt(probe.orientation, 'computeThumbnailBounds', 'orientation');
+  const ori = probe.orientation;
+  const b = coreOut(8, (e, op, oc) => e.sc_compute_thumb_bounds(probe.width, probe.height, ori, scale, autoOrient ? 1 : 0, op, oc), 'computeThumbnailBounds');
+  return { maxW: u32Le(b, 0), maxH: u32Le(b, 4) };
 }
-
-/**
- * Computes a stored-orientation crop rectangle for decodeRegion.
- * @param {number} width
- * @param {number} height
- * @param {string} cropId
- * @returns {{ x: number, y: number, w: number, h: number }}
- */
 export function computeCropRect(width, height, cropId) {
-  if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) {
-    throw new RangeError(`computeCropRect: invalid dimensions ${width}x${height}`);
-  }
-  if (cropId === 'full') return { x: 0, y: 0, w: width, h: height };
-  const w = Math.max(1, Math.floor(width / 2));
-  const h = Math.max(1, Math.floor(height / 2));
-  if (cropId === 'center50') {
-    return { x: Math.floor((width - w) / 2), y: Math.floor((height - h) / 2), w, h };
-  }
-  if (cropId === 'tl50') {
-    return { x: 0, y: 0, w, h };
-  }
-  if (cropId === 'br50') {
-    return { x: width - w, y: height - h, w, h };
-  }
-  throw new RangeError(`computeCropRect: unsupported crop preset ${cropId}`);
+  assertInt(width, 'computeCropRect', 'w'); assertInt(height, 'computeCropRect', 'h');
+  if (typeof cropId !== 'string' || !cropId.length) throw new RangeError(`computeCropRect: bad preset ${cropId}`);
+  const b = coreInOut(TE.encode(cropId), 16, (e, cp, cl, op, oc) => e.sc_compute_crop_rect(width, height, cp, cl, op, oc), 'computeCropRect');
+  return { x: u32Le(b, 0), y: u32Le(b, 4), w: u32Le(b, 8), h: u32Le(b, 12) };
 }
-
-/**
- * Formats a concise probe readout string from sdk.probe() output.
- * @param {{ format: number, width: number, height: number, channels: number, interlaced: boolean, progressive: boolean, orientation: number }} probe
- * @returns {{ pill: string, detail: string, formatName: string, hasAlpha: boolean, isAnimated: boolean }}
- */
-export function formatProbeSummary(probe) {
-  const formatName = PROBE_FORMAT_NAMES[probe.format] || `Fmt ${probe.format}`;
-  const hasAlpha = probe.channels === 4 || probe.channels === 2;
-  const isAnimated = probe.format === AMM_FMT_WEBP_ANIM || probe.format === AMM_FMT_GIF;
-  const flags = [];
-  if (hasAlpha) flags.push('Alpha');
-  if (isAnimated) flags.push('Anim');
-  if (probe.progressive) flags.push('Prog');
-  if (probe.interlaced) flags.push('Interlaced');
-  const flagStr = flags.length > 0 ? ` ${flags.join('/')}` : '';
-  return {
-    formatName,
-    hasAlpha,
-    isAnimated,
-    pill: `Probe: ${formatName} ${probe.width}x${probe.height} ${probe.channels}ch${flagStr} EXIF-${probe.orientation}`,
-    detail: `${formatName} ${probe.width}x${probe.height} (${probe.channels}ch${flagStr})`,
-  };
+export function formatProbeSummary(p) {
+  const fn = 'formatProbeSummary';
+  assertObj(p, fn, 'probe'); for (const k of ['format', 'width', 'height', 'channels', 'orientation']) assertInt(p[k], fn, k);
+  assertBool(p.progressive, fn, 'progressive'); assertBool(p.interlaced, fn, 'interlaced');
+  return coreOutJson(512, (e, op, oc) => e.sc_format_probe_summary(p.format, p.width, p.height, p.channels,
+    (p.progressive ? 1 : 0) | (p.interlaced ? 2 : 0), p.orientation, op, oc), fn);
 }
-
-/**
- * Sanitizes UTF-8 XMP text for safe textContent preview (strips control chars and bounds length).
- * @param {string | null | undefined} xmpText
- * @param {number} [maxChars=512]
- * @returns {string}
- */
+export function formatExifReadout(p, d, isRoi) {
+  const fn = 'formatExifReadout';
+  assertObj(p, fn, 'probe'); assertObj(d, fn, 'decoded'); assertInt(p.orientation, fn, 'probe.orientation');
+  assertInt(d.orientation, fn, 'decoded.orientation'); assertBool(d.orientationApplied, fn, 'orientationApplied'); assertBool(isRoi, fn, 'isRoi');
+  return coreOutJson(512, (e, op, oc) => e.sc_format_exif_readout(p.orientation, d.orientation, d.orientationApplied ? 1 : 0, isRoi ? 1 : 0, op, oc), fn);
+}
+// Matches base JS fmtBytes for every finite n (String(n) B below 1 KiB, KiB 1dp, MiB 2dp); non-finite n shows '0 B'.
+export const fmtBytes = (n) => (typeof n === 'number' && Number.isFinite(n))
+  ? TD.decode(coreOut(64, (e, op, oc) => e.sc_format_bytes(n, op, oc), 'fmtBytes')) : '0 B';
+export const formatEncodeStats = (rawB, encB, ms) => coreOutJson(256, (e, op, oc) =>
+  e.sc_format_encode_stats(rawB, encB, ms, op, oc), 'formatEncodeStats');
+// Strips control chars, trims the JS String.prototype.trim Unicode whitespace set, and truncates to maxChars Unicode
+// scalars + '...' (scalar-safe: sanitizeXmpPreview('\u{1F600}AB', 2) === '\u{1F600}A...'); accepts XMP up to 1 MiB.
 export function sanitizeXmpPreview(xmpText, maxChars = 512) {
-  if (typeof xmpText !== 'string' || xmpText.trim().length === 0) return 'None';
-  const cleaned = xmpText.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim();
-  if (cleaned.length === 0) return 'None';
-  if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, maxChars)}...`;
+  if (typeof xmpText !== 'string' || !xmpText.length) return 'None';
+  assertInt(maxChars, 'sanitizeXmpPreview', 'maxChars');
+  const raw = TE.encode(xmpText), cap = Math.max(64, Math.min(raw.byteLength, maxChars * 4) + 16);
+  return TD.decode(coreInOut(raw, cap, (e, ip, il, op, oc) => e.sc_sanitize_xmp(ip, il, maxChars, op, oc), 'sanitizeXmpPreview'));
 }
-
-/**
- * Normalizes decoded GRAY8/RGB8/RGBA8 pixels into a contiguous RGBA8 Uint8Array.
- * @param {{ pixels: Uint8Array, width: number, height: number, pixelFormat: number }} decoded
- * @returns {Uint8Array}
- */
+// Metadata drawer XMP preview that can never throw, so preview formatting never blanks a valid rendered image.
+export function safeXmpPreview(meta) {
+  try { return meta?.totalBytes ? sanitizeXmpPreview(meta.xmpText) : 'None'; } catch (_) { return 'Preview unavailable'; }
+}
 export function toRgba8(decoded) {
-  if (!decoded || typeof decoded !== 'object') {
-    throw new TypeError('toRgba8: decoded frame object is required');
-  }
+  if (!decoded || typeof decoded !== 'object') throw new TypeError('toRgba8: decoded frame required');
   const { pixels, width, height, pixelFormat } = decoded;
-  const count = width * height;
-  if (pixelFormat === AMM_PIX_RGBA8) {
-    assertDimsAndBuf(pixels, width, height, 4, 'toRgba8');
-    return pixels;
-  }
-  if (pixelFormat === AMM_PIX_RGB8) {
-    assertDimsAndBuf(pixels, width, height, 3, 'toRgba8');
-    const out = new Uint8Array(count * 4);
-    for (let i = 0, j = 0; i < count; i++, j += 4) {
-      const k = i * 3;
-      out[j] = pixels[k];
-      out[j + 1] = pixels[k + 1];
-      out[j + 2] = pixels[k + 2];
-      out[j + 3] = 255;
-    }
-    return out;
-  }
-  if (pixelFormat === AMM_PIX_GRAY8) {
-    assertDimsAndBuf(pixels, width, height, 1, 'toRgba8');
-    const out = new Uint8Array(count * 4);
-    for (let i = 0, j = 0; i < count; i++, j += 4) {
-      const g = pixels[i];
-      out[j] = g;
-      out[j + 1] = g;
-      out[j + 2] = g;
-      out[j + 3] = 255;
-    }
-    return out;
-  }
-  throw new RangeError(`toRgba8: unsupported pixelFormat ${pixelFormat}`);
+  const bpp = pixelFormat === AMM_PIX_GRAY8 ? 1 : pixelFormat === AMM_PIX_RGB8 ? 3 : pixelFormat === AMM_PIX_RGBA8 ? 4 : 0;
+  if (!bpp) throw new RangeError(`toRgba8: unsupported pixelFormat ${pixelFormat}`);
+  assertDims(pixels, width, height, bpp, 'toRgba8');
+  return pixelFormat === AMM_PIX_RGBA8 ? pixels
+    : coreInOut(pixels, width * height * 4, (e, ip, il, op, oc) => e.sc_to_rgba8(ip, il, width, height, pixelFormat, op, oc), 'toRgba8');
 }
-
-/**
- * Converts RGBA8 to BT.601 NV21 (Y plane followed by interleaved VU chroma plane).
- * Supports both even and odd image dimensions matching amm_wasm_camera_grade layout.
- * @param {Uint8Array} rgba
- * @param {number} w
- * @param {number} h
- * @returns {{ nv21: Uint8Array, yStride: number, uvStride: number }}
- */
+export function rgbaToRgb8(rgba, w, h) {
+  assertDims(rgba, w, h, 4, 'rgbaToRgb8');
+  return coreInOut(rgba, w * h * 3, (e, ip, il, op, oc) => e.sc_rgba_to_rgb8(ip, il, w, h, op, oc), 'rgbaToRgb8');
+}
 export function rgbaToNv21(rgba, w, h) {
-  assertDimsAndBuf(rgba, w, h, 4, 'rgbaToNv21');
-  const uvW = (w + 1) >> 1;
-  const uvH = (h + 1) >> 1;
-  const yStride = w;
-  const uvStride = uvW * 2;
-  const yBytes = h * yStride;
-  const uvBytes = uvH * uvStride;
-  const nv21 = new Uint8Array(yBytes + uvBytes);
-
-  for (let y = 0; y < h; y++) {
-    const rowOff = y * w;
-    for (let x = 0; x < w; x++) {
-      const p = (rowOff + x) * 4;
-      const r = rgba[p];
-      const g = rgba[p + 1];
-      const b = rgba[p + 2];
-      const yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-      nv21[rowOff + x] = yv < 0 ? 0 : yv > 255 ? 255 : yv;
-    }
-  }
-
-  for (let cy = 0; cy < uvH; cy++) {
-    const y0 = cy * 2;
-    const y1 = Math.min(y0 + 1, h - 1);
-    for (let cx = 0; cx < uvW; cx++) {
-      const x0 = cx * 2;
-      const x1 = Math.min(x0 + 1, w - 1);
-      const p00 = (y0 * w + x0) * 4;
-      const p01 = (y0 * w + x1) * 4;
-      const p10 = (y1 * w + x0) * 4;
-      const p11 = (y1 * w + x1) * 4;
-      const r = (rgba[p00] + rgba[p01] + rgba[p10] + rgba[p11] + 2) >> 2;
-      const g = (rgba[p00 + 1] + rgba[p01 + 1] + rgba[p10 + 1] + rgba[p11 + 1] + 2) >> 2;
-      const b = (rgba[p00 + 2] + rgba[p01 + 2] + rgba[p10 + 2] + rgba[p11 + 2] + 2) >> 2;
-      const u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-      const v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-      const dst = yBytes + cy * uvStride + cx * 2;
-      nv21[dst] = v < 0 ? 0 : v > 255 ? 255 : v;
-      nv21[dst + 1] = u < 0 ? 0 : u > 255 ? 255 : u;
-    }
-  }
-
+  assertDims(rgba, w, h, 4, 'rgbaToNv21');
+  const uvW = (w + 1) >> 1, uvH = (h + 1) >> 1, yStride = w, uvStride = uvW * 2;
+  const nv21 = coreInOut(rgba, h * yStride + uvH * uvStride, (e, ip, il, op, oc) => e.sc_rgba_to_nv21(ip, il, w, h, op, oc), 'rgbaToNv21');
   return { nv21, yStride, uvStride };
 }
-
-/**
- * Generates a 192x128 scene stored sideways (90 deg CCW) so EXIF-6 (Rotate 90 CW)
- * restores an upright 128x192 portrait sunset + mountain + sky badge.
- */
-function makePortraitSidewaysRgba() {
-  const sw = 192;
-  const sh = 128;
-  const buf = new Uint8Array(sw * sh * 4);
-  // Upright coordinates (ux in 0..127, uy in 0..191) map to stored (sx = uy, sy = 127 - ux)
-  // so that Rotate 90 CW (EXIF-6) restores (ux, uy) upright.
-  for (let uy = 0; uy < 192; uy++) {
-    for (let ux = 0; ux < 128; ux++) {
-      let r = 18;
-      let g = 34;
-      let b = 76;
-      // Sunset sky gradient
-      if (uy < 118) {
-        const t = uy / 118;
-        r = Math.round(24 + 218 * t * t);
-        g = Math.round(48 + 110 * t);
-        b = Math.round(112 + 40 * (1 - t));
-      } else {
-        // Foreground lake reflection
-        const t = (uy - 118) / 74;
-        r = Math.round(38 + 30 * (1 - t));
-        g = Math.round(62 + 24 * (1 - t));
-        b = Math.round(98 - 25 * t);
-      }
-      // Bright sun disc in upper-right
-      const dx = ux - 86;
-      const dy = uy - 54;
-      if (dx * dx + dy * dy <= 18 * 18) {
-        r = 255;
-        g = 228;
-        b = 124;
-      }
-      // Mountain silhouette
-      const ridge = 118 - Math.max(0, 48 - Math.abs(ux - 44)) - Math.max(0, 34 - Math.abs(ux - 96));
-      if (uy >= ridge && uy < 118) {
-        r = 28;
-        g = 42;
-        b = 68;
-      }
-      // Crisp cyan UP chevron near top center so orientation is unmistakable
-      const adx = Math.abs(ux - 64);
-      if (uy >= 14 && uy <= 28 && adx <= (uy - 14) && adx >= (uy - 19)) {
-        r = 56;
-        g = 216;
-        b = 252;
-      }
-      const sx = uy;
-      const sy = 127 - ux;
-      const idx = (sy * sw + sx) * 4;
-      buf[idx] = r;
-      buf[idx + 1] = g;
-      buf[idx + 2] = b;
-      buf[idx + 3] = 255;
-    }
-  }
-  return { pixels: buf, width: sw, height: sh };
+export function encodeRgbaFrame(media, rgba, w, h, dstFormat, quality) {
+  const lim = studioDecodeLimits(false);
+  return (dstFormat === AMM_FMT_JPEG || dstFormat === AMM_FMT_WEBP_VP8)
+    ? media.encode(rgbaToRgb8(rgba, w, h), w, h, AMM_PIX_RGB8, dstFormat, quality, lim)
+    : media.encode(rgba, w, h, AMM_PIX_RGBA8, dstFormat, quality, lim);
 }
-
-/**
- * Generates a 160x160 transparent RGBA sticker with smooth anti-aliased alpha ring.
- */
-function makeAlphaStickerRgba() {
-  const w = 160;
-  const h = 160;
-  const buf = new Uint8Array(w * h * 4);
-  const cx = 80;
-  const cy = 80;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const dx = x - cx;
-      const dy = y - cy;
-      const dist = Math.hypot(dx, dy);
-      const idx = (y * w + x) * 4;
-      if (dist > 70) {
-        buf[idx + 3] = 0;
-        continue;
-      }
-      const edgeAlpha = dist > 66 ? Math.round(((70 - dist) / 4) * 255) : 255;
-      if (dist > 56) {
-        // Emerald outer ring
-        buf[idx] = 52;
-        buf[idx + 1] = 211;
-        buf[idx + 2] = 153;
-        buf[idx + 3] = edgeAlpha;
-      } else {
-        // Vibrant cyan-to-violet badge interior with geometric star diamond
-        const t = (x + y) / (w + h);
-        const diamond = Math.abs(dx) + Math.abs(dy) < 30;
-        buf[idx] = diamond ? 250 : Math.round(30 + 140 * t);
-        buf[idx + 1] = diamond ? 245 : Math.round(180 - 70 * t);
-        buf[idx + 2] = diamond ? 170 : Math.round(248 - 30 * t);
-        buf[idx + 3] = edgeAlpha;
-      }
-    }
-  }
-  return { pixels: buf, width: w, height: h };
-}
-
-/**
- * Generates a 192x144 colorful landscape gradient photo for WebP VP8 sample.
- */
-function makeGradientPhotoRgba() {
-  const w = 192;
-  const h = 144;
-  const buf = new Uint8Array(w * h * 4);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const tx = x / (w - 1);
-      const ty = y / (h - 1);
-      let r = Math.round(28 + 210 * tx * (1 - ty * 0.45));
-      let g = Math.round(68 + 145 * (1 - Math.abs(tx - 0.5) * 1.4) * (1 - ty * 0.3));
-      let b = Math.round(190 - 110 * tx + 55 * ty);
-      // Geometric rolling hills + horizon band
-      const hill = 94 + Math.round(14 * Math.sin(x * 0.055) + 8 * Math.cos(x * 0.11));
-      if (y >= hill) {
-        r = Math.round(18 + 38 * (1 - ty));
-        g = Math.round(92 + 65 * (1 - ty));
-        b = Math.round(78 + 40 * tx);
-      }
-      const idx = (y * w + x) * 4;
-      buf[idx] = r;
-      buf[idx + 1] = g;
-      buf[idx + 2] = b;
-      buf[idx + 3] = 255;
-    }
-  }
-  return { pixels: buf, width: w, height: h };
-}
-
-/**
- * Strips alpha from RGBA8 into contiguous RGB8 (for JPEG and WebP VP8 encoders).
- * @param {Uint8Array} rgba
- * @param {number} w
- * @param {number} h
- * @returns {Uint8Array}
- */
-export function rgbaToRgb8(rgba, w, h) {
-  assertDimsAndBuf(rgba, w, h, 4, 'rgbaToRgb8');
-  const count = w * h;
-  const out = new Uint8Array(count * 3);
-  for (let i = 0, j = 0; i < count; i++, j += 4) {
-    const k = i * 3;
-    out[k] = rgba[j];
-    out[k + 1] = rgba[j + 1];
-    out[k + 2] = rgba[j + 2];
-  }
-  return out;
-}
-
-/**
- * Encodes an RGBA8 frame to JPEG/WebP-VP8 (via RGB8) or PNG/WebP-VP8L (via RGBA8).
- * @param {AlienMediaWasm} media
- * @param {Uint8Array} rgba
- * @param {number} width
- * @param {number} height
- * @param {number} dstFormat
- * @param {number} quality
- * @returns {Uint8Array}
- */
-export function encodeRgbaFrame(media, rgba, width, height, dstFormat, quality) {
-  const limits = studioDecodeLimits(false);
-  if (dstFormat === AMM_FMT_JPEG || dstFormat === AMM_FMT_WEBP_VP8) {
-    const rgb = rgbaToRgb8(rgba, width, height);
-    return media.encode(rgb, width, height, AMM_PIX_RGB8, dstFormat, quality, limits);
-  }
-  return media.encode(rgba, width, height, AMM_PIX_RGBA8, dstFormat, quality, limits);
-}
-
-/**
- * Generates all 3 built-in samples using the live Wasm32 encoder itself.
- * @param {AlienMediaWasm} media
- */
+const genSample = (id, sz) => coreOut(sz, (e, op, oc) => e.sc_gen_sample_rgba(id, op, oc), 'genSample');
 export function generateBuiltinSamples(media) {
-  const p = makePortraitSidewaysRgba();
-  const rawJpeg = encodeRgbaFrame(media, p.pixels, p.width, p.height, AMM_FMT_JPEG, 88);
-  const exif6Jpeg = injectJpegXmp(
-    injectJpegExif(rawJpeg, 6),
-    '<x:xmpmeta xmlns:x="adobe:ns:meta/">Alien Mobile Media Studio v2 (EXIF-6 Portrait)</x:xmpmeta>',
-  );
-
-  const s = makeAlphaStickerRgba();
-  const stickerPng = encodeRgbaFrame(media, s.pixels, s.width, s.height, AMM_FMT_PNG, 90);
-
-  const g = makeGradientPhotoRgba();
-  const gradWebp = encodeRgbaFrame(media, g.pixels, g.width, g.height, AMM_FMT_WEBP_VP8, 84);
-
+  const rawJpg = encodeRgbaFrame(media, genSample(0, 192 * 128 * 4), 192, 128, AMM_FMT_JPEG, 88);
+  const exif6 = injectJpegXmp(injectJpegExif(rawJpg, 6), '<x:xmpmeta xmlns:x="adobe:ns:meta/">Alien Mobile Media Studio v2 (EXIF-6 Portrait)</x:xmpmeta>');
   return {
-    exif6: { name: 'portrait-exif6.jpg', format: 'JPEG (EXIF-6)', bytes: exif6Jpeg },
-    sticker: { name: 'alpha-sticker.png', format: 'PNG (RGBA)', bytes: stickerPng },
-    webp: { name: 'gradient-photo.webp', format: 'WebP (VP8)', bytes: gradWebp },
+    exif6: { name: 'portrait-exif6.jpg', format: 'JPEG (EXIF-6)', bytes: exif6 },
+    sticker: { name: 'alpha-sticker.png', format: 'PNG (RGBA)', bytes: encodeRgbaFrame(media, genSample(1, 160 * 160 * 4), 160, 160, AMM_FMT_PNG, 90) },
+    webp: { name: 'gradient-photo.webp', format: 'WebP (VP8)', bytes: encodeRgbaFrame(media, genSample(2, 192 * 144 * 4), 192, 144, AMM_FMT_WEBP_VP8, 84) },
   };
 }
-
-/**
- * Applies a Wasm32 camera grade preset (0..5) to RGBA8 pixels, preserving source alpha.
- * @param {AlienMediaWasm} media
- * @param {Uint8Array} rgba
- * @param {number} width
- * @param {number} height
- * @param {number} presetId
- * @returns {Uint8Array}
- */
-export function applyCameraPreset(media, rgba, width, height, presetId) {
-  assertDimsAndBuf(rgba, width, height, 4, 'applyCameraPreset');
-  if (!Number.isInteger(presetId) || presetId < 0 || presetId > 5) {
-    throw new RangeError(`applyCameraPreset: presetId must be an integer in 0..5 (got ${presetId})`);
-  }
+export function applyCameraPreset(media, rgba, w, h, presetId) {
+  assertDims(rgba, w, h, 4, 'applyCameraPreset'); assertInt(presetId, 'applyCameraPreset', 'presetId');
+  if (presetId < 0 || presetId > 5) throw new RangeError(`applyCameraPreset: bad presetId ${presetId}`);
   if (presetId === 0) return rgba;
-  const { nv21, yStride, uvStride } = rgbaToNv21(rgba, width, height);
-  const graded = media.cameraGrade(nv21, width, height, yStride, uvStride, width, height, presetId, 42);
-  // Preserve original alpha channel so transparent PNG stickers stay crisp.
-  for (let i = 3; i < graded.length; i += 4) {
-    graded[i] = rgba[i];
-  }
-  return graded;
+  const { nv21, yStride, uvStride } = rgbaToNv21(rgba, w, h);
+  const graded = media.cameraGrade(nv21, w, h, yStride, uvStride, w, h, presetId, 42);
+  return coreRun((c) => withIn(c, graded, (dp, dl) => withIn(c, rgba, (sp, sl) =>
+    readOut(c, dp, dl, c.e.sc_preserve_alpha(dp, dl, sp, sl), 'preserveAlpha'))));
 }
-
-function fmtBytes(n) {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+export const genFixtureBytes = (id) => { assertInt(id, 'genFixtureBytes', 'id'); return coreOut(256, (e, op, oc) => e.sc_gen_fixture_bytes(id, op, oc), 'genFixtureBytes'); };
+export function fillRgba(w, h, r, g, b, a) {
+  for (const [k, v] of Object.entries({ w, h, r, g, b, a })) assertInt(v, 'fillRgba', k);
+  if (w <= 0 || h <= 0) throw new RangeError('fillRgba: invalid dims');
+  return coreOut(w * h * 4, (e, op, oc) => e.sc_fill_rgba(op, oc, w, h, r, g, b, a), 'fillRgba');
 }
-
-export const STUDIO_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
-
-export const STUDIO_WASM_OPTS = {
-  expectedProfile: 1,
-  inCap: 64 * 1024 * 1024,
-  outCap: 64 * 1024 * 1024,
+export const checkMagic = (buf, fmtId) => { assertInt(fmtId, 'checkMagic', 'fmtId'); return coreInScalar(buf, (e, ip, il) => e.sc_check_magic(ip, il, fmtId), 'checkMagic') === 1; };
+export const presetDigest = (buf) => {
+  const d = coreInScalar(buf, (e, ip, il) => e.sc_preset_digest(ip, il), 'presetDigest');
+  if (d < 0n) throw new RangeError(`presetDigest failed (${d})`);
+  return Number(d);
 };
+export const runCoreSelfTest = () => coreRun((c) => {
+  const r1 = c.e.sc_self_test();
+  return r1 < 0 ? r1 : withBuf(c, 4096, (sp) => c.e.sc_self_test_mem(sp, 4096));
+});
+export const validateE2eJson = (obs) => coreRun((c) => withIn(c, TE.encode(JSON.stringify(obs)), (ip, il) =>
+  withBuf(c, 2048, (op) => {
+    const rc = c.e.sc_e2e_validate_json(ip, il, op, 2048);
+    if (rc < 0) throw new Error(rc < -1 ? TD.decode(new Uint8Array(c.e.memory.buffer, op, -rc)) : `E2E error ${rc}`);
+    return TD.decode(new Uint8Array(c.e.memory.buffer, op, rc));
+  })));
 
-export function studioDecodeLimits(autoOrient) {
-  return {
-    maxWidth: 4096,
-    maxHeight: 4096,
-    maxPixels: 16_777_216,
-    maxBytes: 64 * 1024 * 1024,
-    maxInputBytes: 16 * 1024 * 1024,
-    maxOutputBytes: 64 * 1024 * 1024,
-    autoOrient: Boolean(autoOrient),
-  };
-}
-
-/**
- * Formats EXIF orientation readouts, preserving probed EXIF orientation in stored-orientation
- * region-crop mode so the EXIF readout never contradicts the probe pill.
- * @param {{ orientation: number }} probe
- * @param {{ orientation: number, orientationApplied: boolean }} decoded
- * @param {boolean} isRegionCrop
- * @returns {{ displayOrientation: number, metaExif: string, exifDetail: string }}
- */
-export function formatExifReadout(probe, decoded, isRegionCrop) {
-  const useStoredProbe = Boolean(isRegionCrop) && Boolean(probe) && probe.orientation > 1;
-  const displayOrientation = useStoredProbe ? probe.orientation : decoded.orientation;
-  const oriLabel = EXIF_LABELS[displayOrientation] || String(displayOrientation);
-  if (useStoredProbe) {
-    return {
-      displayOrientation,
-      metaExif: `${oriLabel} (Stored orientation)`,
-      exifDetail: `Detected orientation: ${oriLabel} | Applied: No (Stored orientation)`,
-    };
-  }
-  const applied = Boolean(decoded.orientationApplied);
-  return {
-    displayOrientation,
-    metaExif: `${oriLabel}${applied ? ' [Applied]' : ' [Raw]'}`,
-    exifDetail: `Detected orientation: ${oriLabel} | Applied: ${applied ? 'Yes' : 'No'}`,
-  };
-}
-
-/**
- * Runs the Studio probe -> extractMeta -> decode/thumbnail/region pipeline with graceful
- * fallbacks for formats whose metadata, thumbnail, or ROI paths are unsupported (e.g. GIF/BMP).
- * @param {object} media AlienMediaWasm instance
- * @param {Uint8Array} bytes
- * @param {{ autoOrient?: boolean, thumbScale?: number, crop?: string }} [opts]
- */
 export function decodeStudioSource(media, bytes, opts = {}) {
-  const autoOrient = Boolean(opts.autoOrient);
-  const thumbScale = Number.isInteger(opts.thumbScale) ? opts.thumbScale : 1;
-  const crop = typeof opts.crop === 'string' ? opts.crop : 'full';
-
-  const probe = media.probe(bytes);
-  const probeSummary = formatProbeSummary(probe);
-
-  let meta = null;
-  try {
-    meta = media.extractMeta(bytes);
-  } catch (_) {
-    meta = null;
-  }
-
-  let decoded;
-  let decodeMs;
-  let modeLabel = 'Full';
-  let statusPrefix = 'Decode';
-  let thumbDetail = 'Scale: Full (1:1 native decode)';
-  let cropDetail = 'Crop: Full Frame';
-  let isRegionCrop = false;
-  let thumbFallback = false;
-  let cropFallback = false;
-
-  if (thumbScale > 1) {
-    const bounds = computeThumbnailBounds(probe, thumbScale, autoOrient);
-    const t0 = performance.now();
-    try {
-      decoded = media.decodeThumbnail(bytes, bounds.maxW, bounds.maxH, { autoOrient });
-      decodeMs = performance.now() - t0;
-      modeLabel = `Thumb 1/${thumbScale}`;
-      statusPrefix = `Thumb 1/${thumbScale} (${decoded.width}x${decoded.height})`;
-      thumbDetail = `Scale 1/${thumbScale}: ${decoded.width}x${decoded.height} in ${decodeMs.toFixed(1)} ms`;
-    } catch (thumbErr) {
-      if (thumbErr && thumbErr.code === AMM_ERR_UNSUPPORTED_FORMAT) {
-        const tFallback = performance.now();
-        decoded = media.decode(bytes, studioDecodeLimits(autoOrient));
-        decodeMs = performance.now() - tFallback;
-        thumbFallback = true;
-        modeLabel = 'Full (Thumb N/A)';
-        statusPrefix = 'Decode (Thumb N/A)';
-        thumbDetail = 'Thumbnail decode unsupported for this format; showing full frame';
-      } else {
-        throw thumbErr;
-      }
-    }
+  const autoOrient = Boolean(opts.autoOrient), scale = opts.thumbScale === undefined ? 1 : opts.thumbScale;
+  assertInt(scale, 'decodeStudioSource', 'thumbScale');
+  const crop = typeof opts.crop === 'string' ? opts.crop : 'full', probe = media.probe(bytes), probeSummary = formatProbeSummary(probe);
+  let meta = null, decoded, decodeMs, mode = 0, rx = 0, ry = 0, isRegionCrop = false, thumbFallback = false, cropFallback = false;
+  try { meta = media.extractMeta(bytes); } catch (_) {}
+  const decFull = () => { const t0 = performance.now(); decoded = media.decode(bytes, studioDecodeLimits(autoOrient)); decodeMs = performance.now() - t0; };
+  if (scale > 1) {
+    const b = computeThumbnailBounds(probe, scale, autoOrient), t0 = performance.now();
+    try { decoded = media.decodeThumbnail(bytes, b.maxW, b.maxH, { autoOrient }); decodeMs = performance.now() - t0; mode = 1; }
+    catch (e) { if (e?.code !== AMM_ERR_UNSUPPORTED_FORMAT) throw e; decFull(); thumbFallback = true; mode = 2; }
   } else if (crop !== 'full') {
-    const rect = computeCropRect(probe.width, probe.height, crop);
-    const t0 = performance.now();
-    try {
-      decoded = media.decodeRegion(bytes, rect.x, rect.y, rect.w, rect.h);
-      decodeMs = performance.now() - t0;
-      isRegionCrop = true;
-      const cropName = CROP_PRESETS.find((c) => c.id === crop)?.name ?? crop;
-      modeLabel = `${cropName} (Stored orientation)`;
-      statusPrefix = `Crop (${rect.x},${rect.y} ${decoded.width}x${decoded.height})`;
-      cropDetail = `ROI (${rect.x}, ${rect.y}) ${decoded.width}x${decoded.height} (Stored orientation) in ${decodeMs.toFixed(1)} ms`;
-    } catch (cropErr) {
-      if (cropErr && cropErr.code === AMM_ERR_UNSUPPORTED_FORMAT) {
-        const tFallback = performance.now();
-        decoded = media.decode(bytes, studioDecodeLimits(autoOrient));
-        decodeMs = performance.now() - tFallback;
-        cropFallback = true;
-        modeLabel = 'Full (ROI N/A)';
-        cropDetail = 'Region decode supports JPEG/PNG/WebP; showing full frame';
-      } else {
-        throw cropErr;
-      }
-    }
-  } else {
-    const t0 = performance.now();
-    decoded = media.decode(bytes, studioDecodeLimits(autoOrient));
-    decodeMs = performance.now() - t0;
-  }
-
-  const exifReadout = formatExifReadout(probe, decoded, isRegionCrop);
-  return {
-    probe,
-    probeSummary,
-    meta,
-    decoded,
-    decodeMs,
-    modeLabel,
-    statusPrefix,
-    thumbDetail,
-    cropDetail,
-    isRegionCrop,
-    thumbFallback,
-    cropFallback,
-    exifReadout,
-  };
+    const r = computeCropRect(probe.width, probe.height, crop), t0 = performance.now();
+    try { decoded = media.decodeRegion(bytes, r.x, r.y, r.w, r.h); decodeMs = performance.now() - t0; rx = r.x; ry = r.y; isRegionCrop = true; mode = 3; }
+    catch (e) { if (e?.code !== AMM_ERR_UNSUPPORTED_FORMAT) throw e; decFull(); cropFallback = true; mode = 4; }
+  } else decFull();
+  const labels = JSON.parse(TD.decode(coreInOut(TE.encode(crop), 512,
+    (e, cp, cl, op, oc) => e.sc_format_decode_mode(mode, scale, rx, ry, decoded.width, decoded.height, cp, cl, decodeMs, op, oc), 'formatDecodeMode')));
+  return { probe, probeSummary, meta, decoded, decodeMs, ...labels, isRegionCrop, thumbFallback, cropFallback, exifReadout: formatExifReadout(probe, decoded, isRegionCrop) };
 }
 
-function fmtErr(err) {
-  if (err && typeof err.message === 'string' && err.message.trim().length > 0) {
-    return err.message;
-  }
-  if (err && typeof err.code === 'number') {
-    return `AMM error ${err.code}`;
-  }
-  return String(err || 'Unknown Wasm32 media error');
-}
+const fmtErr = (e) => (e?.message?.trim() ? e.message : typeof e?.code === 'number' ? `AMM error ${e.code}` : String(e || 'Unknown Wasm32 media error'));
 
 function initStudioDom() {
-  const statusEl = document.getElementById('wasm-status');
-  const probeBadgeEl = document.getElementById('probe-badge');
-  const latencyEl = document.getElementById('latency-badge');
-  const canvas = document.getElementById('preview-canvas');
-  const ctx = canvas.getContext('2d');
-  const dropZone = document.getElementById('drop-zone');
-  const fileInput = document.getElementById('file-input');
-  const autoOrientEl = document.getElementById('auto-orient-toggle');
-  const exifDetailEl = document.getElementById('exif-detail');
-  const thumbDetailEl = document.getElementById('thumb-detail');
-  const cropDetailEl = document.getElementById('crop-detail');
-  const metaSourceEl = document.getElementById('meta-source');
-  const metaProbeEl = document.getElementById('meta-probe');
-  const metaDimsEl = document.getElementById('meta-dims');
-  const metaExifEl = document.getElementById('meta-exif');
-  const metaModeEl = document.getElementById('meta-mode');
-  const metaGradeEl = document.getElementById('meta-grade');
-  const metaSummaryBadgeEl = document.getElementById('meta-summary-badge');
-  const metaExifBytesEl = document.getElementById('meta-exif-bytes');
-  const metaIccBytesEl = document.getElementById('meta-icc-bytes');
-  const metaXmpBytesEl = document.getElementById('meta-xmp-bytes');
-  const metaXmpPreviewEl = document.getElementById('meta-xmp-preview');
-  const formatEl = document.getElementById('encode-format');
-  const qualityRowEl = document.getElementById('quality-row');
-  const qualitySliderEl = document.getElementById('quality-slider');
-  const qualityValueEl = document.getElementById('quality-value');
-  const encodeBtn = document.getElementById('encode-btn');
-  const downloadBtn = document.getElementById('download-btn');
-  const encBytesEl = document.getElementById('enc-bytes');
-  const encRatioEl = document.getElementById('enc-ratio');
-  const encTimeEl = document.getElementById('enc-time');
-  const errorBannerEl = document.getElementById('error-banner');
-  const sampleBtns = Array.from(document.querySelectorAll('.sample-btn'));
-  const presetBtns = Array.from(document.querySelectorAll('.preset-btn'));
-  const thumbBtns = Array.from(document.querySelectorAll('.thumb-btn'));
-  const cropBtns = Array.from(document.querySelectorAll('.crop-btn'));
+  const $ = (id) => document.getElementById(id), canvas = $('preview-canvas'), ctx = canvas.getContext('2d');
+  const setTexts = (m) => { for (const [id, v] of Object.entries(m)) $(id).textContent = v; };
+  const sampleBtns = [...document.querySelectorAll('.sample-btn')], presetBtns = [...document.querySelectorAll('.preset-btn')];
+  const thumbBtns = [...document.querySelectorAll('.thumb-btn')], cropBtns = [...document.querySelectorAll('.crop-btn')];
+  let MediaCtor = null, wasmMod = null, wasmSize = 0, media = null, samples = null, bootPromise = null, ready = false;
+  let curSrc = null, curDec = null, curRgba = null, curPreset = 0, curScale = 1, curCrop = 'full', lastEnc = null, dlUrl = null, loadSeq = 0;
 
-  let AlienMediaWasmCtor = null;
-  let wasmModule = null;
-  let wasmByteLength = 0;
-  let media = null;
-  let samples = null;
-  let currentSource = null;
-  let currentDecoded = null;
-  let currentGradedRgba = null;
-  let currentPreset = 0;
-  let currentThumbScale = 1;
-  let currentCrop = 'full';
-  let lastEncoded = null;
-  let lastDownloadUrl = null;
-  let loadSeq = 0;
+  const setErr = (m) => { $('error-banner').textContent = m; $('error-banner').hidden = !m; };
+  const revokeDl = () => { if (dlUrl) { URL.revokeObjectURL(dlUrl); dlUrl = null; } };
+  const setPill = (t, cls) => { $('wasm-status').textContent = t; $('wasm-status').className = `pill ${cls}`; };
 
   function ensureMedia() {
     if (media && !media.disposed && !media.trapped) return media;
-    if (!wasmModule || !AlienMediaWasmCtor) return null;
-    if (media) {
-      try { media.dispose(); } catch (_) { /* ignore */ }
-    }
-    media = new AlienMediaWasmCtor(wasmModule, STUDIO_WASM_OPTS);
-    statusEl.textContent = `Wasm32 Ready (${fmtBytes(wasmByteLength)}, 0 imports)`;
-    statusEl.className = 'pill pill-ready';
+    if (!wasmMod || !MediaCtor) return null;
+    if (media) try { media.dispose(); } catch (_) {}
+    media = new MediaCtor(wasmMod, STUDIO_WASM_OPTS);
+    if (ready) setPill(`Wasm32 Ready (${fmtBytes(wasmSize)}, 0 imports)`, 'pill-ready');
     return media;
   }
 
-  function clearEncodeStats() {
-    encBytesEl.textContent = '--';
-    encRatioEl.textContent = '--';
-    encTimeEl.textContent = '--';
+  // Drop every partially booted piece so the next ensureBooted() re-fetches, re-instantiates, and regenerates samples.
+  function resetBoot() {
+    ready = false; bootPromise = null; samples = null; wasmMod = null; MediaCtor = null; wasmSize = 0;
+    if (media) { try { media.dispose(); } catch (_) {} media = null; }
+    disposeStudioCore();
   }
 
-  function resetPreviewState() {
-    currentDecoded = null;
-    currentGradedRgba = null;
-    lastEncoded = null;
-    downloadBtn.disabled = true;
-    revokeDownloadUrl();
-    canvas.width = 1;
-    canvas.height = 1;
-    ctx.clearRect(0, 0, 1, 1);
-    metaSourceEl.textContent = '--';
-    metaProbeEl.textContent = '--';
-    metaDimsEl.textContent = '--';
-    metaExifEl.textContent = '--';
-    metaModeEl.textContent = '--';
-    metaGradeEl.textContent = '--';
-    exifDetailEl.textContent = 'Detected orientation: --';
-    thumbDetailEl.textContent = 'Scale: Full (1:1 native decode)';
-    cropDetailEl.textContent = 'Crop: Full Frame';
-    probeBadgeEl.textContent = 'Probe: --';
-    latencyEl.textContent = 'Decode: -- ms';
-    metaSummaryBadgeEl.textContent = 'None';
-    metaExifBytesEl.textContent = 'None';
-    metaIccBytesEl.textContent = 'None';
-    metaXmpBytesEl.textContent = 'None';
-    metaXmpPreviewEl.textContent = 'None';
-    clearEncodeStats();
-  }
-
-  function showError(msg) {
-    errorBannerEl.textContent = msg;
-    errorBannerEl.hidden = false;
-  }
-
-  function clearError() {
-    errorBannerEl.hidden = true;
-    errorBannerEl.textContent = '';
-  }
-
-  function revokeDownloadUrl() {
-    if (lastDownloadUrl) {
-      URL.revokeObjectURL(lastDownloadUrl);
-      lastDownloadUrl = null;
+  // Readiness is published only after both Wasm modules load AND the built-in samples are generated.
+  async function ensureBooted() {
+    if (ready && _core) return ensureMedia();
+    if (ready) resetBoot(); // studio_core trap recovery failed: re-boot from scratch
+    if (!bootPromise) {
+      bootPromise = (async () => {
+        const [sdk, mResp, cResp] = await Promise.all([import('./dist/index.mjs'), fetch('./dist/alien_media_full.wasm'), fetch('./dist/studio_core.wasm')]);
+        if (!mResp.ok) throw new Error(`HTTP ${mResp.status} loading ./dist/alien_media_full.wasm`);
+        if (!cResp.ok) throw new Error(`HTTP ${cResp.status} loading ./dist/studio_core.wasm`);
+        const [mB, cB] = await Promise.all([mResp.arrayBuffer(), cResp.arrayBuffer()]);
+        initStudioCore(new Uint8Array(cB)); MediaCtor = sdk.AlienMediaWasm;
+        wasmSize = mB.byteLength + cB.byteLength; wasmMod = new WebAssembly.Module(new Uint8Array(mB));
+        const m = ensureMedia(); samples = generateBuiltinSamples(m); ready = true;
+        setPill(`Wasm32 Ready (${fmtBytes(wasmSize)}, 0 imports)`, 'pill-ready'); setErr('');
+        return m;
+      })().catch((err) => { resetBoot(); setPill('Wasm32 Load Failed', 'pill-error'); setErr(fmtErr(err)); return null; });
     }
+    return bootPromise;
   }
 
-  function recoverIfTrapped() {
-    if (media && (media.trapped || media.disposed)) {
-      try {
-        ensureMedia();
-      } catch (_) {
-        statusEl.textContent = 'Wasm32 Trapped';
-        statusEl.className = 'pill pill-error';
-      }
-    }
-  }
-
-  function syncModeButtons() {
-    thumbBtns.forEach((b) => b.classList.toggle('active', Number(b.dataset.scale) === currentThumbScale));
-    cropBtns.forEach((b) => b.classList.toggle('active', b.dataset.crop === currentCrop));
-  }
-
-  function updateMetadataInspector(meta) {
-    if (!meta || meta.totalBytes === 0) {
-      metaSummaryBadgeEl.textContent = 'None';
-      metaExifBytesEl.textContent = 'None';
-      metaIccBytesEl.textContent = 'None';
-      metaXmpBytesEl.textContent = 'None';
-      metaXmpPreviewEl.textContent = 'None';
-      return;
-    }
-    metaSummaryBadgeEl.textContent = fmtBytes(meta.totalBytes);
-    metaExifBytesEl.textContent = meta.hasExif ? fmtBytes(meta.exif.byteLength) : 'None';
-    metaIccBytesEl.textContent = meta.hasIcc ? fmtBytes(meta.icc.byteLength) : 'None';
-    metaXmpBytesEl.textContent = meta.hasXmp ? fmtBytes(meta.xmp.byteLength) : 'None';
-    metaXmpPreviewEl.textContent = sanitizeXmpPreview(meta.xmpText);
-  }
-
-  function renderActiveFrame() {
-    if (!currentSource) return;
-    clearError();
-    try {
-      const m = ensureMedia();
-      if (!m) return;
-      const autoOrient = Boolean(autoOrientEl.checked);
-      const res = decodeStudioSource(m, currentSource.bytes, {
-        autoOrient,
-        thumbScale: currentThumbScale,
-        crop: currentCrop,
-      });
-
-      probeBadgeEl.textContent = res.probeSummary.pill;
-      metaProbeEl.textContent = res.probeSummary.detail;
-      updateMetadataInspector(res.meta);
-      thumbDetailEl.textContent = res.thumbDetail;
-      cropDetailEl.textContent = res.cropDetail;
-
-      const { decoded, decodeMs, modeLabel, statusPrefix, exifReadout } = res;
-      const rgba = toRgba8(decoded);
-
-      const t1 = performance.now();
-      const graded = applyCameraPreset(m, rgba, decoded.width, decoded.height, currentPreset);
-      const gradeMs = performance.now() - t1;
-
-      currentDecoded = decoded;
-      currentGradedRgba = graded;
-
-      canvas.width = decoded.width;
-      canvas.height = decoded.height;
-      const imgData = new ImageData(new Uint8ClampedArray(graded), decoded.width, decoded.height);
-      ctx.putImageData(imgData, 0, 0);
-
-      const presetName = PRESETS[currentPreset]?.name ?? 'Original';
-      metaSourceEl.textContent = `${currentSource.name} (${fmtBytes(currentSource.bytes.byteLength)})`;
-      metaDimsEl.textContent = `${decoded.width} x ${decoded.height}`;
-      metaExifEl.textContent = exifReadout.metaExif;
-      metaModeEl.textContent = modeLabel;
-      metaGradeEl.textContent = `${presetName} (${gradeMs.toFixed(1)} ms)`;
-      exifDetailEl.textContent = exifReadout.exifDetail;
-      latencyEl.textContent = `${statusPrefix}: ${decodeMs.toFixed(1)} ms | Grade: ${gradeMs.toFixed(1)} ms`;
-
-      runEncode();
-    } catch (err) {
-      resetPreviewState();
-      recoverIfTrapped();
-      showError(fmtErr(err));
-    }
+  function resetPreview() {
+    curDec = curRgba = lastEnc = null; $('download-btn').disabled = true; revokeDl();
+    canvas.width = canvas.height = 1; ctx.clearRect(0, 0, 1, 1);
+    setTexts({
+      'meta-source': '--', 'meta-probe': '--', 'meta-dims': '--', 'meta-exif': '--', 'meta-mode': '--', 'meta-grade': '--',
+      'meta-summary-badge': 'None', 'meta-exif-bytes': 'None', 'meta-icc-bytes': 'None', 'meta-xmp-bytes': 'None', 'meta-xmp-preview': 'None',
+      'exif-detail': 'Detected orientation: --', 'thumb-detail': 'Scale: Full (1:1 native decode)', 'crop-detail': 'Crop: Full Frame',
+      'probe-badge': 'Probe: --', 'latency-badge': 'Decode: -- ms', 'enc-bytes': '--', 'enc-ratio': '--', 'enc-time': '--',
+    });
   }
 
   function runEncode() {
-    if (!currentDecoded || !currentGradedRgba) return;
-    clearError();
+    if (!curDec || !curRgba) return;
+    setErr('');
+    try {
+      const m = ensureMedia(), dstFmt = Number($('encode-format').value), meta = FORMAT_META[dstFmt];
+      if (!m) return;
+      if (!meta) throw new Error(`Unsupported output format: ${dstFmt}`);
+      $('quality-row').style.opacity = meta.lossy ? '1' : '0.5'; $('quality-slider').disabled = !meta.lossy;
+      const t0 = performance.now(), enc = encodeRgbaFrame(m, curRgba, curDec.width, curDec.height, dstFmt, Number($('quality-slider').value));
+      const st = formatEncodeStats(curDec.width * curDec.height * 4, enc.byteLength, performance.now() - t0);
+      lastEnc = { bytes: enc, meta };
+      setTexts({ 'enc-bytes': st.size, 'enc-ratio': st.ratio, 'enc-time': st.time }); $('download-btn').disabled = false;
+    } catch (err) {
+      lastEnc = null; $('download-btn').disabled = true;
+      setTexts({ 'enc-bytes': '--', 'enc-ratio': '--', 'enc-time': '--' }); setErr(fmtErr(err));
+    }
+  }
+
+  function renderFrame() {
+    if (!curSrc) return;
+    setErr('');
     try {
       const m = ensureMedia();
       if (!m) return;
-      const dstFmt = Number(formatEl.value);
-      const meta = FORMAT_META[dstFmt];
-      if (!meta) throw new Error(`Unsupported output format: ${formatEl.value}`);
-      const quality = Number(qualitySliderEl.value);
-      qualityRowEl.style.opacity = meta.lossy ? '1' : '0.5';
-      qualitySliderEl.disabled = !meta.lossy;
-
-      const t0 = performance.now();
-      const encoded = encodeRgbaFrame(
-        m,
-        currentGradedRgba,
-        currentDecoded.width,
-        currentDecoded.height,
-        dstFmt,
-        quality,
-      );
-      const encMs = performance.now() - t0;
-      const rawBytes = currentDecoded.width * currentDecoded.height * 4;
-      const ratio = (rawBytes / Math.max(1, encoded.byteLength)).toFixed(1);
-
-      lastEncoded = { bytes: encoded, meta };
-      encBytesEl.textContent = fmtBytes(encoded.byteLength);
-      encRatioEl.textContent = `${ratio}x smaller`;
-      encTimeEl.textContent = `${encMs.toFixed(1)} ms`;
-      downloadBtn.disabled = false;
-    } catch (err) {
-      lastEncoded = null;
-      downloadBtn.disabled = true;
-      clearEncodeStats();
-      recoverIfTrapped();
-      showError(fmtErr(err));
-    }
-  }
-
-  function selectSample(key) {
-    if (!samples || !samples[key]) return;
-    loadSeq += 1;
-    sampleBtns.forEach((b) => b.classList.toggle('active', b.dataset.sample === key));
-    currentSource = samples[key];
-    renderActiveFrame();
-  }
-
-  function loadUserFile(file) {
-    if (!file) return;
-    const seq = ++loadSeq;
-    sampleBtns.forEach((b) => b.classList.remove('active'));
-    if (file.size === 0) {
-      currentSource = null;
-      resetPreviewState();
-      showError('Selected file is empty (0 B).');
-      return;
-    }
-    if (file.size > STUDIO_MAX_UPLOAD_BYTES) {
-      currentSource = null;
-      resetPreviewState();
-      showError(`Selected file (${fmtBytes(file.size)}) exceeds the ${fmtBytes(STUDIO_MAX_UPLOAD_BYTES)} Studio input limit.`);
-      return;
-    }
-    file.arrayBuffer().then((buf) => {
-      if (seq !== loadSeq) return;
-      currentSource = {
-        name: file.name || 'uploaded-image',
-        format: file.type || 'Custom',
-        bytes: new Uint8Array(buf),
-      };
-      renderActiveFrame();
-    }).catch((err) => {
-      if (seq !== loadSeq) return;
-      resetPreviewState();
-      showError(`Failed to read file: ${err?.message ?? String(err)}`);
-    });
-  }
-
-  sampleBtns.forEach((btn) => {
-    btn.addEventListener('click', () => selectSample(btn.dataset.sample));
-  });
-
-  presetBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      currentPreset = Number(btn.dataset.preset);
-      presetBtns.forEach((b) => b.classList.toggle('active', b === btn));
-      renderActiveFrame();
-    });
-  });
-
-  thumbBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      currentThumbScale = Number(btn.dataset.scale);
-      if (currentThumbScale > 1) currentCrop = 'full';
-      syncModeButtons();
-      renderActiveFrame();
-    });
-  });
-
-  cropBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      currentCrop = btn.dataset.crop || 'full';
-      if (currentCrop !== 'full') currentThumbScale = 1;
-      syncModeButtons();
-      renderActiveFrame();
-    });
-  });
-
-  autoOrientEl.addEventListener('change', () => renderActiveFrame());
-  formatEl.addEventListener('change', () => runEncode());
-  qualitySliderEl.addEventListener('input', () => {
-    qualityValueEl.textContent = qualitySliderEl.value;
-  });
-  qualitySliderEl.addEventListener('change', () => runEncode());
-  encodeBtn.addEventListener('click', () => runEncode());
-
-  downloadBtn.addEventListener('click', () => {
-    if (!lastEncoded) return;
-    revokeDownloadUrl();
-    const blob = new Blob([lastEncoded.bytes], { type: lastEncoded.meta.mime });
-    lastDownloadUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = lastDownloadUrl;
-    a.download = `alien-studio-output.${lastEncoded.meta.ext}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  });
-
-  fileInput.addEventListener('change', (ev) => {
-    const file = ev.target.files?.[0];
-    if (file) loadUserFile(file);
-    fileInput.value = '';
-  });
-
-  ['dragenter', 'dragover'].forEach((evt) => {
-    dropZone.addEventListener(evt, (ev) => {
-      ev.preventDefault();
-      dropZone.classList.add('drag-active');
-    });
-  });
-
-  ['dragleave', 'drop'].forEach((evt) => {
-    dropZone.addEventListener(evt, (ev) => {
-      ev.preventDefault();
-      dropZone.classList.remove('drag-active');
-    });
-  });
-
-  dropZone.addEventListener('drop', (ev) => {
-    const file = ev.dataTransfer?.files?.[0];
-    if (file) loadUserFile(file);
-  });
-
-  window.addEventListener('pageshow', (ev) => {
-    if (ev.persisted && wasmModule) {
+      const res = decodeStudioSource(m, curSrc.bytes, { autoOrient: Boolean($('auto-orient-toggle').checked), thumbScale: curScale, crop: curCrop });
+      const rgba = toRgba8(res.decoded), t1 = performance.now();
+      const graded = applyCameraPreset(m, rgba, res.decoded.width, res.decoded.height, curPreset), gradeMs = performance.now() - t1, mt = res.meta;
+      curDec = res.decoded; curRgba = graded; canvas.width = curDec.width; canvas.height = curDec.height;
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(graded), curDec.width, curDec.height), 0, 0);
+      setTexts({
+        'probe-badge': res.probeSummary.pill, 'meta-probe': res.probeSummary.detail, 'thumb-detail': res.thumbDetail, 'crop-detail': res.cropDetail,
+        'meta-exif': res.exifReadout.metaExif, 'meta-mode': res.modeLabel, 'exif-detail': res.exifReadout.exifDetail, 'meta-xmp-preview': safeXmpPreview(mt),
+      });
+      // Metadata/telemetry formatting runs after the image is on screen, so it can never blank a valid frame.
       try {
-        ensureMedia();
-      } catch (err) {
-        statusEl.textContent = 'Wasm32 Trapped';
-        statusEl.className = 'pill pill-error';
-        showError(fmtErr(err));
-      }
-    }
-  });
-
-  window.addEventListener('pagehide', () => {
-    revokeDownloadUrl();
-    if (media) {
-      try { media.dispose(); } catch (_) { /* ignore */ }
-      media = null;
-    }
-  });
-
-  (async () => {
-    try {
-      const sdkMod = await import('./dist/index.mjs');
-      AlienMediaWasmCtor = sdkMod.AlienMediaWasm;
-      const resp = await fetch('./dist/alien_media_full.wasm');
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} loading ./dist/alien_media_full.wasm (run build_studio.aln first)`);
-      }
-      const wasmBytes = new Uint8Array(await resp.arrayBuffer());
-      wasmByteLength = wasmBytes.byteLength;
-      wasmModule = new WebAssembly.Module(wasmBytes);
-      const m = ensureMedia();
-
-      samples = generateBuiltinSamples(m);
-      selectSample('exif6');
+        const vm = coreOutJson(512, (e, op, oc) => e.sc_format_frame_vm(
+          curSrc.bytes.byteLength, res.decoded.width, res.decoded.height, curPreset, mt?.totalBytes || 0,
+          mt?.hasExif ? mt.exif.byteLength : 0, mt?.hasIcc ? mt.icc.byteLength : 0, mt?.hasXmp ? mt.xmp.byteLength : 0,
+          res.decodeMs, gradeMs, op, oc), 'formatFrameVm');
+        setTexts({
+          'meta-summary-badge': vm.metaSummary, 'meta-exif-bytes': vm.metaExifBytes, 'meta-icc-bytes': vm.metaIccBytes, 'meta-xmp-bytes': vm.metaXmpBytes,
+          'meta-source': `${curSrc.name} (${vm.srcSize})`, 'meta-dims': vm.dims, 'meta-grade': vm.grade,
+          'latency-badge': `${res.statusPrefix}: ${vm.decMs} ms | Grade: ${vm.gradeMs} ms`,
+        });
+      } catch (err) { setErr(`Metadata readout unavailable: ${fmtErr(err)}`); }
+      runEncode();
     } catch (err) {
-      statusEl.textContent = 'Wasm32 Load Failed';
-      statusEl.className = 'pill pill-error';
-      showError(fmtErr(err));
+      resetPreview(); if (media && (media.trapped || media.disposed)) try { ensureMedia(); } catch (_) {} setErr(fmtErr(err));
     }
-  })();
+  }
+
+  async function selectSample(key) {
+    if (!await ensureBooted() || !samples?.[key]) return;
+    loadSeq += 1; sampleBtns.forEach((b) => b.classList.toggle('active', b.dataset.sample === key));
+    curSrc = samples[key]; renderFrame();
+  }
+
+  async function loadUserFile(file) {
+    if (!file || !await ensureBooted()) return;
+    const seq = ++loadSeq; sampleBtns.forEach((b) => b.classList.remove('active'));
+    if (file.size === 0 || file.size > STUDIO_MAX_UPLOAD_BYTES) {
+      curSrc = null; resetPreview();
+      return setErr(file.size === 0 ? 'Selected file is empty (0 B).' : `File (${fmtBytes(file.size)}) exceeds ${fmtBytes(STUDIO_MAX_UPLOAD_BYTES)} limit.`);
+    }
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      if (seq === loadSeq) { curSrc = { name: file.name || 'uploaded-image', format: file.type || 'Custom', bytes: buf }; renderFrame(); }
+    } catch (err) { if (seq === loadSeq) { resetPreview(); setErr(`Failed to read file: ${fmtErr(err)}`); } }
+  }
+
+  const syncModes = () => {
+    thumbBtns.forEach((b) => b.classList.toggle('active', Number(b.dataset.scale) === curScale));
+    cropBtns.forEach((b) => b.classList.toggle('active', b.dataset.crop === curCrop));
+  };
+  const on = (id, ev, fn) => $(id).addEventListener(ev, fn);
+  sampleBtns.forEach((b) => b.addEventListener('click', () => selectSample(b.dataset.sample)));
+  presetBtns.forEach((b) => b.addEventListener('click', () => { curPreset = Number(b.dataset.preset); presetBtns.forEach((x) => x.classList.toggle('active', x === b)); renderFrame(); }));
+  thumbBtns.forEach((b) => b.addEventListener('click', () => { curScale = Number(b.dataset.scale); if (curScale > 1) curCrop = 'full'; syncModes(); renderFrame(); }));
+  cropBtns.forEach((b) => b.addEventListener('click', () => { curCrop = b.dataset.crop || 'full'; if (curCrop !== 'full') curScale = 1; syncModes(); renderFrame(); }));
+  on('auto-orient-toggle', 'change', renderFrame); on('encode-format', 'change', runEncode);
+  on('quality-slider', 'input', () => { $('quality-value').textContent = $('quality-slider').value; });
+  on('quality-slider', 'change', runEncode); on('encode-btn', 'click', runEncode);
+  on('download-btn', 'click', () => {
+    if (!lastEnc) return;
+    revokeDl(); dlUrl = URL.createObjectURL(new Blob([lastEnc.bytes], { type: lastEnc.meta.mime }));
+    const a = Object.assign(document.createElement('a'), { href: dlUrl, download: `alien-studio-output.${lastEnc.meta.ext}` });
+    document.body.appendChild(a); a.click(); a.remove();
+  });
+  on('file-input', 'change', (ev) => { if (ev.target.files?.[0]) loadUserFile(ev.target.files[0]); ev.target.value = ''; });
+  const dz = $('drop-zone');
+  for (const [ev, add] of [['dragenter', 1], ['dragover', 1], ['dragleave', 0], ['drop', 0]]) {
+    dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.toggle('drag-active', Boolean(add)); if (ev === 'drop' && e.dataTransfer?.files?.[0]) loadUserFile(e.dataTransfer.files[0]); });
+  }
+  window.addEventListener('pageshow', (e) => { if (e.persisted && wasmMod) try { ensureMedia(); } catch (err) { setErr(fmtErr(err)); } });
+  window.addEventListener('pagehide', () => { revokeDl(); if (media) { try { media.dispose(); } catch (_) {} media = null; } });
+  selectSample('exif6');
 }
 
-if (typeof document !== 'undefined') {
-  initStudioDom();
-}
+if (typeof document !== 'undefined') initStudioDom();
