@@ -4,6 +4,18 @@
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
 
+#define FA_META(m, k) ampk_meta32(&(m)->pi, (k))
+#if defined(__aarch64__)
+#define FA_MC 6u
+#else
+#define FA_MC 4u
+#endif
+
+typedef struct {
+    const ampk_model *m; const float *q_fixed; const uint8_t *q_base, *k_base, *v_base; uint8_t *o_base;
+    uint32_t q_stride, k_stride, v_stride, o_stride, rows, t_src; float scale;
+} full_attn_ctx;
+
 /* Resolve validated buffer view once into base pointer and row stride. */
 AMPK_COLD_OP static uint8_t *fa_view_base(const ampk_model *m, uint32_t vid, uint32_t *out_stride) {
     const uint8_t *v = ampk_plan_view(m, vid); *out_stride = ampk_le32(v + AMPK_V_STRIDE);
@@ -11,18 +23,11 @@ AMPK_COLD_OP static uint8_t *fa_view_base(const ampk_model *m, uint32_t vid, uin
     return m->r2_static + ampk_le64(b + AMPK_B_OFFSET) + ampk_le64(v + AMPK_V_OFFSET);
 }
 
-typedef struct {
-    const ampk_model *m; const float *q_fixed;
-    const uint8_t *q_base, *k_base, *v_base; uint8_t *o_base;
-    uint32_t q_stride, k_stride, v_stride, o_stride, rows, t_src; float scale;
-} full_attn_ctx;
-
 /* Vectorized 0-ULP P*V accumulation for F32 value row: ot[d] += ej * vp[d] (zero FMA). */
 static inline void attn_acc_v_f32(float *ot, const float *vp, float ej, uint32_t hd) {
     uint32_t d = 0u;
 #if defined(AMPK_HAVE_V4)
-    ampk_v4f vej = ampk_v4f_splat(ej);
-    for (; d + 4u <= hd; d += 4u) ampk_v4f_st(ot + d, ampk_v4f_add(ampk_v4f_ld(ot + d), ampk_v4f_mul(vej, ampk_v4f_ld(vp + d))));
+    for (ampk_v4f vej = ampk_v4f_splat(ej); d + 4u <= hd; d += 4u) ampk_v4f_st(ot + d, ampk_v4f_add(ampk_v4f_ld(ot + d), ampk_v4f_mul(vej, ampk_v4f_ld(vp + d))));
 #endif
     for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
 }
@@ -31,64 +36,29 @@ static inline void attn_acc_v_f32(float *ot, const float *vp, float ej, uint32_t
 AMPK_COLD_OP static int full_attn_norm_row(float *dst, float lval, uint32_t hd) {
     uint32_t d = 0u;
 #if defined(AMPK_HAVE_V4)
-    ampk_v4f vl = ampk_v4f_splat(lval); ampk_v4u exp_m = ampk_v4u_splat(0x7F800000u);
-    for (; d + 4u <= hd; d += 4u) {
-        ampk_v4f ov = ampk_v4f_div(ampk_v4f_ld(dst + d), vl);
-        if (__builtin_expect(ampk_v4u_any(ampk_v4u_eq(ampk_v4u_and(ampk_v4f_bits(ov), exp_m), exp_m)), 0)) break;
-        ampk_v4f_st(dst + d, ov);
+    for (ampk_v4f vl = ampk_v4f_splat(lval); d + 4u <= hd; d += 4u) {
+        ampk_v4f ov = ampk_v4f_div(ampk_v4f_ld(dst + d), vl); if (__builtin_expect(ampk_v4u_any(ampk_v4f_nonfinite(ov)), 0)) break; ampk_v4f_st(dst + d, ov);
     }
 #endif
     for (; d < hd; d++) { float ov = dst[d] / lval; if (!ampk_is_finite(ov)) return AMPK_ERR_NONFINITE; dst[d] = ov; }
     return AMPK_OK;
 }
 
-#if defined(__aarch64__)
-#define FA_MC 6u
-#else
-#define FA_MC 4u
-#endif
-
 #if defined(__aarch64__) || defined(__wasm_simd128__)
-/* Exact 4-partial pairwise reduction of 4 dots into one ampk_v4f (half of Section 5.5 tree). */
-static inline ampk_v4f fa_reduce4x4(ampk_v4f c0, ampk_v4f c1, ampk_v4f c2, ampk_v4f c3) {
-#if defined(__aarch64__)
-    return vpaddq_f32(vpaddq_f32(c0, c1), vpaddq_f32(c2, c3));
-#else
-    v128_t s01 = wasm_f32x4_add(wasm_i32x4_shuffle(c0, c1, 0, 2, 4, 6), wasm_i32x4_shuffle(c0, c1, 1, 3, 5, 7));
-    v128_t s23 = wasm_f32x4_add(wasm_i32x4_shuffle(c2, c3, 0, 2, 4, 6), wasm_i32x4_shuffle(c2, c3, 1, 3, 5, 7));
-    return wasm_f32x4_add(wasm_i32x4_shuffle(s01, s23, 0, 2, 4, 6), wasm_i32x4_shuffle(s01, s23, 1, 3, 5, 7));
-#endif
-}
-
-/* Shared 8-dim online-softmax store or fused rescale dst[0..7] = dst*a + c*b (0-ULP, zero FMA). */
 #if defined(__wasm_simd128__)
-AMPK_COLD_OP static void
+AMPK_COLD_OP static void fa_store8(float *dst, ampk_v4f c0, ampk_v4f c1, float a, float b, int is_first) { ampk_v4f_store8_rescale(dst, c0, c1, a, b, is_first); }
 #else
-static inline __attribute__((always_inline)) void
+#define fa_store8 ampk_v4f_store8_rescale
 #endif
-fa_store8(float *dst, ampk_v4f c0, ampk_v4f c1, float a, float b, int is_first) {
-    if (!is_first) {
-        ampk_v4f va = ampk_v4f_splat(a), vb = ampk_v4f_splat(b);
-        c0 = ampk_v4f_add(ampk_v4f_mul(ampk_v4f_ld(dst), va), ampk_v4f_mul(c0, vb));
-        c1 = ampk_v4f_add(ampk_v4f_mul(ampk_v4f_ld(dst + 4u), va), ampk_v4f_mul(c1, vb));
-    }
-    ampk_v4f_st(dst, c0); ampk_v4f_st(dst + 4u, c1);
-}
 
 /* Two-half 8-wide 2-key x FA_MC-query F32 Q*K^T tile (zero spills, Section 5.5 order, hd >= 8 && (hd & 7) == 0). */
-__attribute__((noinline))
-static int full_attn_qk_2xmc(const full_attn_ctx *c, const uint8_t *k_head, const float *const q_ptrs[FA_MC],
+__attribute__((noinline)) static int full_attn_qk_2xmc(const full_attn_ctx *c, const uint8_t *k_head, const float *const q_ptrs[FA_MC],
                              uint32_t hd, uint32_t t0, uint32_t tlen, float sc[FA_MC][64], float m_t[FA_MC]) {
-    size_t k_stride = c->k_stride;
-    ampk_v4f vscale = ampk_v4f_splat(c->scale);
-    ampk_v4u exp_m = ampk_v4u_splat(0x7F800000u), sgn_m = ampk_v4u_splat(0x80000000u);
+    size_t k_stride = c->k_stride; ampk_v4f vscale = ampk_v4f_splat(c->scale); ampk_v4u sgn_m = ampk_v4u_splat(0x80000000u);
     for (uint32_t j = 0u; j + 2u <= tlen; j += 2u) {
         const uint8_t *kb = k_head + (size_t)(t0 + j) * k_stride;
 #if defined(__aarch64__)
-        if (t0 + j + 5u < c->t_src) {
-            const uint8_t *nk = kb + 4u * k_stride;
-            __builtin_prefetch(nk, 0, 0); __builtin_prefetch(nk + k_stride, 0, 0);
-        }
+        if (t0 + j + 5u < c->t_src) { __builtin_prefetch(kb + 4u * k_stride, 0, 0); __builtin_prefetch(kb + 5u * k_stride, 0, 0); }
 #endif
         const float *k0 = (const float *)(const void *)kb, *k1 = (const float *)(const void *)(kb + k_stride);
         ampk_v4f s0 = ampk_v4f_splat(0.0f), s1 = s0;
@@ -99,75 +69,55 @@ static int full_attn_qk_2xmc(const full_attn_ctx *c, const uint8_t *k_head, cons
             ampk_v4f z = ampk_v4f_splat(0.0f), c0[FA_MC], c1[FA_MC];
             for (uint32_t r = 0u; r < FA_MC; r++) { c0[r] = z; c1[r] = z; }
             uint32_t e = half * 4u;
-            AMPK_NO_UNROLL do {
-                ampk_v4f vk0 = ampk_v4f_ld(k0 + e), vk1 = ampk_v4f_ld(k1 + e);
-                for (uint32_t r = 0u; r < FA_MC; r++) {
-                    ampk_v4f qv = ampk_v4f_ld(q_ptrs[r] + e);
-                    c0[r] = ampk_v4f_add(c0[r], ampk_v4f_mul(vk0, qv));
-                    c1[r] = ampk_v4f_add(c1[r], ampk_v4f_mul(vk1, qv));
-                }
-                e += 8u;
-            } while (e < hd);
-            ampk_v4f r0 = fa_reduce4x4(c0[0], c0[1], c0[2], c0[3]), r1 = fa_reduce4x4(c1[0], c1[1], c1[2], c1[3]);
+            AMPK_NO_UNROLL do { ampk_v4f vk0 = ampk_v4f_ld(k0 + e), vk1 = ampk_v4f_ld(k1 + e);
+                for (uint32_t r = 0u; r < FA_MC; r++) { ampk_v4f qv = ampk_v4f_ld(q_ptrs[r] + e); c0[r] = ampk_v4f_add(c0[r], ampk_v4f_mul(vk0, qv)); c1[r] = ampk_v4f_add(c1[r], ampk_v4f_mul(vk1, qv)); }
+            } while ((e += 8u) < hd);
+            ampk_v4f r0 = ampk_v4f_reduce4x4(c0[0], c0[1], c0[2], c0[3]), r1 = ampk_v4f_reduce4x4(c1[0], c1[1], c1[2], c1[3]);
             s0 = (half == 0u) ? r0 : ampk_v4f_add(s0, r0); s1 = (half == 0u) ? r1 : ampk_v4f_add(s1, r1);
 #if defined(__aarch64__)
-            ampk_v4f r2 = fa_reduce4x4(c0[4], c0[5], c1[4], c1[5]);
-            s01_hi = (half == 0u) ? r2 : ampk_v4f_add(s01_hi, r2);
+            ampk_v4f r2 = ampk_v4f_reduce4x4(c0[4], c0[5], c1[4], c1[5]); s01_hi = (half == 0u) ? r2 : ampk_v4f_add(s01_hi, r2);
 #endif
         }
         s0 = ampk_v4f_mul(s0, vscale); s1 = ampk_v4f_mul(s1, vscale);
-        ampk_v4u bad = ampk_v4u_or(ampk_v4u_eq(ampk_v4u_and(ampk_v4f_bits(s0), exp_m), exp_m),
-                                   ampk_v4u_eq(ampk_v4u_and(ampk_v4f_bits(s1), exp_m), exp_m));
+        ampk_v4u bad = ampk_v4u_or(ampk_v4f_nonfinite(s0), ampk_v4f_nonfinite(s1));
 #if defined(__aarch64__)
-        s01_hi = ampk_v4f_mul(s01_hi, vscale);
-        bad = ampk_v4u_or(bad, ampk_v4u_eq(ampk_v4u_and(ampk_v4f_bits(s01_hi), exp_m), exp_m));
+        s01_hi = ampk_v4f_mul(s01_hi, vscale); bad = ampk_v4u_or(bad, ampk_v4f_nonfinite(s01_hi));
 #endif
         if (__builtin_expect(ampk_v4u_any(bad), 0)) return AMPK_ERR_NONFINITE;
         ampk_v4f bm = ampk_v4f_fmax_finite(s0, s1, sgn_m);
         ampk_v4f_st(m_t, (j == 0u) ? bm : ampk_v4f_fmax_finite(ampk_v4f_ld(m_t), bm, sgn_m));
 #if defined(__aarch64__)
-        float32x4_t bm_hi = ampk_v4f_fmax_finite(s01_hi, vextq_f32(s01_hi, s01_hi, 2), sgn_m);
-        float32x2_t mh = vld1_f32(m_t + 4u);
+        float32x4_t bm_hi = ampk_v4f_fmax_finite(s01_hi, vextq_f32(s01_hi, s01_hi, 2), sgn_m); float32x2_t mh = vld1_f32(m_t + 4u);
         vst1_f32(m_t + 4u, vget_low_f32((j == 0u) ? bm_hi : ampk_v4f_fmax_finite(vcombine_f32(mh, mh), bm_hi, sgn_m)));
         float32x4_t t0v = vtrn1q_f32(s0, s1), t1v = vtrn2q_f32(s0, s1);
-        vst1_f32(sc[0] + j, vget_low_f32(t0v)); vst1_f32(sc[2] + j, vget_high_f32(t0v));
-        vst1_f32(sc[1] + j, vget_low_f32(t1v)); vst1_f32(sc[3] + j, vget_high_f32(t1v));
-        vst1_f32(sc[4] + j, vuzp1_f32(vget_low_f32(s01_hi), vget_high_f32(s01_hi)));
-        vst1_f32(sc[5] + j, vuzp2_f32(vget_low_f32(s01_hi), vget_high_f32(s01_hi)));
+        vst1_f32(sc[0] + j, vget_low_f32(t0v)); vst1_f32(sc[2] + j, vget_high_f32(t0v)); vst1_f32(sc[1] + j, vget_low_f32(t1v)); vst1_f32(sc[3] + j, vget_high_f32(t1v));
+        vst1_f32(sc[4] + j, vuzp1_f32(vget_low_f32(s01_hi), vget_high_f32(s01_hi))); vst1_f32(sc[5] + j, vuzp2_f32(vget_low_f32(s01_hi), vget_high_f32(s01_hi)));
 #else
         v128_t t0v = wasm_i32x4_shuffle(s0, s1, 0, 4, 1, 5), t1v = wasm_i32x4_shuffle(s0, s1, 2, 6, 3, 7);
-        wasm_v128_store64_lane(sc[0] + j, t0v, 0); wasm_v128_store64_lane(sc[1] + j, t0v, 1);
-        wasm_v128_store64_lane(sc[2] + j, t1v, 0); wasm_v128_store64_lane(sc[3] + j, t1v, 1);
+        wasm_v128_store64_lane(sc[0] + j, t0v, 0); wasm_v128_store64_lane(sc[1] + j, t0v, 1); wasm_v128_store64_lane(sc[2] + j, t1v, 0); wasm_v128_store64_lane(sc[3] + j, t1v, 1);
 #endif
     }
     return AMPK_OK;
 }
 
 /* Register-resident FA_MC-query x 8-dim outer-d P*V + fused online-softmax rescale into o_ptrs (0-ULP). */
-__attribute__((noinline))
-static void full_attn_pv_mc(const uint8_t *v_t0, size_t v_stride, const float sc[FA_MC][64],
-                            uint32_t tlen, uint32_t hd, float *const o_ptrs[FA_MC],
-                            const float a_sc[FA_MC], const float b_sc[FA_MC], int is_first) {
+__attribute__((noinline)) static void full_attn_pv_mc(const uint8_t *v_t0, size_t v_stride, const float sc[FA_MC][64],
+                            uint32_t tlen, uint32_t hd, float *const o_ptrs[FA_MC], const float a_sc[FA_MC], const float b_sc[FA_MC], int is_first) {
     float sc_t[64][FA_MC]; uint32_t jt = 0u;
 #if defined(__aarch64__)
     for (; jt + 4u <= tlen; jt += 4u) {
-        float32x4_t r0 = vld1q_f32(sc[0] + jt), r1 = vld1q_f32(sc[1] + jt), r2 = vld1q_f32(sc[2] + jt);
-        float32x4_t r3 = vld1q_f32(sc[3] + jt), r4 = vld1q_f32(sc[4] + jt), r5 = vld1q_f32(sc[5] + jt);
-        float32x4_t t0 = vtrn1q_f32(r0, r1), t1 = vtrn2q_f32(r0, r1), t2 = vtrn1q_f32(r2, r3);
-        float32x4_t t3 = vtrn2q_f32(r2, r3), t4 = vtrn1q_f32(r4, r5), t5 = vtrn2q_f32(r4, r5);
-        vst1q_f32(sc_t[jt + 0u], vcombine_f32(vget_low_f32(t0), vget_low_f32(t2))); vst1_f32(sc_t[jt + 0u] + 4u, vget_low_f32(t4));
-        vst1q_f32(sc_t[jt + 1u], vcombine_f32(vget_low_f32(t1), vget_low_f32(t3))); vst1_f32(sc_t[jt + 1u] + 4u, vget_low_f32(t5));
-        vst1q_f32(sc_t[jt + 2u], vcombine_f32(vget_high_f32(t0), vget_high_f32(t2))); vst1_f32(sc_t[jt + 2u] + 4u, vget_high_f32(t4));
-        vst1q_f32(sc_t[jt + 3u], vcombine_f32(vget_high_f32(t1), vget_high_f32(t3))); vst1_f32(sc_t[jt + 3u] + 4u, vget_high_f32(t5));
+        float32x4_t r[6], t[6]; for (int k = 0; k < 6; k++) r[k] = vld1q_f32(sc[k] + jt);
+        for (int k = 0; k < 3; k++) { t[2 * k] = vtrn1q_f32(r[2 * k], r[2 * k + 1]); t[2 * k + 1] = vtrn2q_f32(r[2 * k], r[2 * k + 1]); }
+        vst1q_f32(sc_t[jt + 0u], vcombine_f32(vget_low_f32(t[0]), vget_low_f32(t[2])));   vst1_f32(sc_t[jt + 0u] + 4u, vget_low_f32(t[4]));
+        vst1q_f32(sc_t[jt + 1u], vcombine_f32(vget_low_f32(t[1]), vget_low_f32(t[3])));   vst1_f32(sc_t[jt + 1u] + 4u, vget_low_f32(t[5]));
+        vst1q_f32(sc_t[jt + 2u], vcombine_f32(vget_high_f32(t[0]), vget_high_f32(t[2]))); vst1_f32(sc_t[jt + 2u] + 4u, vget_high_f32(t[4]));
+        vst1q_f32(sc_t[jt + 3u], vcombine_f32(vget_high_f32(t[1]), vget_high_f32(t[3]))); vst1_f32(sc_t[jt + 3u] + 4u, vget_high_f32(t[5]));
     }
 #endif
-    AMPK_NO_UNROLL_VEC for (; jt < tlen; jt++) {
-        AMPK_NO_UNROLL_VEC for (uint32_t rk = 0u; rk < FA_MC; rk++) sc_t[jt][rk] = sc[rk][jt];
-    }
+    AMPK_NO_UNROLL_VEC for (; jt < tlen; jt++) { AMPK_NO_UNROLL_VEC for (uint32_t rk = 0u; rk < FA_MC; rk++) sc_t[jt][rk] = sc[rk][jt]; }
     uint32_t d = 0u;
     for (; d + 8u <= hd; d += 8u) {
-        const uint8_t *vd = v_t0 + (size_t)d * sizeof(float);
-        ampk_v4f zf = ampk_v4f_splat(0.0f), o0[FA_MC], o1[FA_MC];
+        const uint8_t *vd = v_t0 + (size_t)d * sizeof(float); ampk_v4f zf = ampk_v4f_splat(0.0f), o0[FA_MC], o1[FA_MC];
         for (uint32_t rk = 0u; rk < FA_MC; rk++) { o0[rk] = zf; o1[rk] = zf; }
         AMPK_NO_UNROLL for (uint32_t jv = 0u; jv < tlen; jv++) {
 #if defined(__aarch64__)
@@ -178,21 +128,17 @@ static void full_attn_pv_mc(const uint8_t *v_t0, size_t v_stride, const float sc
 #if defined(__aarch64__)
             float32x2_t e45 = vld1_f32(sc_t[jv] + 4u);
 #define FA_PV_N(r, fn, ev, ln) do { o0[r] = vaddq_f32(o0[r], fn(v0, ev, ln)); o1[r] = vaddq_f32(o1[r], fn(v1, ev, ln)); } while (0)
-            FA_PV_N(0, vmulq_laneq_f32, e03, 0); FA_PV_N(1, vmulq_laneq_f32, e03, 1);
-            FA_PV_N(2, vmulq_laneq_f32, e03, 2); FA_PV_N(3, vmulq_laneq_f32, e03, 3);
-            FA_PV_N(4, vmulq_lane_f32,  e45, 0); FA_PV_N(5, vmulq_lane_f32,  e45, 1);
+            FA_PV_N(0, vmulq_laneq_f32, e03, 0); FA_PV_N(1, vmulq_laneq_f32, e03, 1); FA_PV_N(2, vmulq_laneq_f32, e03, 2);
+            FA_PV_N(3, vmulq_laneq_f32, e03, 3); FA_PV_N(4, vmulq_lane_f32, e45, 0);  FA_PV_N(5, vmulq_lane_f32, e45, 1);
 #undef FA_PV_N
 #else
-#define FA_PV_W(r) do { v128_t _e = wasm_i32x4_shuffle(e03, e03, r, r, r, r); \
-                        o0[r] = ampk_v4f_add(o0[r], ampk_v4f_mul(v0, _e)); \
-                        o1[r] = ampk_v4f_add(o1[r], ampk_v4f_mul(v1, _e)); } while (0)
+#define FA_PV_W(r) do { v128_t _e = wasm_i32x4_shuffle(e03, e03, r, r, r, r); o0[r] = ampk_v4f_add(o0[r], ampk_v4f_mul(v0, _e)); o1[r] = ampk_v4f_add(o1[r], ampk_v4f_mul(v1, _e)); } while (0)
             FA_PV_W(0); FA_PV_W(1); FA_PV_W(2); FA_PV_W(3);
 #undef FA_PV_W
 #endif
         }
 #if defined(__aarch64__)
-        if (is_first) { for (uint32_t rk = 0u; rk < FA_MC; rk++) fa_store8(o_ptrs[rk] + d, o0[rk], o1[rk], 0.0f, 0.0f, 1); }
-        else { for (uint32_t rk = 0u; rk < FA_MC; rk++) fa_store8(o_ptrs[rk] + d, o0[rk], o1[rk], a_sc[rk], b_sc[rk], 0); }
+        for (uint32_t rk = 0u; rk < FA_MC; rk++) { if (is_first) fa_store8(o_ptrs[rk] + d, o0[rk], o1[rk], 0.0f, 0.0f, 1); else fa_store8(o_ptrs[rk] + d, o0[rk], o1[rk], a_sc[rk], b_sc[rk], 0); }
 #else
         for (uint32_t rk = 0u; rk < FA_MC; rk++) fa_store8(o_ptrs[rk] + d, o0[rk], o1[rk], a_sc[rk], b_sc[rk], is_first);
 #endif
@@ -201,8 +147,7 @@ static void full_attn_pv_mc(const uint8_t *v_t0, size_t v_stride, const float sc
     AMPK_NO_UNROLL_VEC for (; d < hd; d++) {
         const uint8_t *vd = v_t0 + (size_t)d * sizeof(float);
         AMPK_NO_UNROLL_VEC for (uint32_t rk = 0u; rk < FA_MC; rk++) {
-            float acc = 0.0f;
-            for (uint32_t jv = 0u; jv < tlen; jv++) acc = acc + sc_t[jv][rk] * (*(const float *)(const void *)(vd + (size_t)jv * v_stride));
+            float acc = 0.0f; for (uint32_t jv = 0u; jv < tlen; jv++) acc = acc + sc_t[jv][rk] * (*(const float *)(const void *)(vd + (size_t)jv * v_stride));
             o_ptrs[rk][d] = is_first ? acc : (o_ptrs[rk][d] * a_sc[rk] + acc * b_sc[rk]);
         }
     }
@@ -212,41 +157,29 @@ static void full_attn_pv_mc(const uint8_t *v_t0, size_t v_stride, const float sc
 
 /* Score mc-query x tlen KV tile into sc and row maxima m_t (0-ULP). */
 #if defined(__wasm__) || defined(__aarch64__)
-AMPK_COLD_OP
+#define FA_QK_ATTR AMPK_COLD_OP
 #else
-__attribute__((noinline))
+#define FA_QK_ATTR __attribute__((noinline))
 #endif
-static int full_attn_qk_tile(const full_attn_ctx *c, const uint8_t *k_head, const float *const q_ptrs[FA_MC],
+FA_QK_ATTR static int full_attn_qk_tile(const full_attn_ctx *c, const uint8_t *k_head, const float *const q_ptrs[FA_MC],
                              uint32_t mc, uint32_t hd, uint32_t t0, uint32_t tlen, float sc[FA_MC][64], float m_t[FA_MC]) {
     uint32_t j = 0u;
 #if defined(__aarch64__) || defined(__wasm_simd128__)
-    if (mc == FA_MC && hd >= 8u && (hd & 7u) == 0u && tlen >= 2u) {
-        int rc = full_attn_qk_2xmc(c, k_head, q_ptrs, hd, t0, tlen, sc, m_t);
-        if (rc != AMPK_OK) return rc;
-        j = tlen & ~1u;
-    }
+    if (mc == FA_MC && hd >= 8u && (hd & 7u) == 0u && tlen >= 2u) { int rc = full_attn_qk_2xmc(c, k_head, q_ptrs, hd, t0, tlen, sc, m_t); if (rc != AMPK_OK) return rc; j = tlen & ~1u; }
 #endif
     for (uint32_t nj; j < tlen; j += nj) {
-        nj = (mc >= 2u && mc <= 4u && j + 4u <= tlen) ? 4u : 1u;
-        float dots16[16]; const uint8_t *k0 = k_head + (uint64_t)(t0 + j) * c->k_stride;
-        if (nj == 4u) {
-            const float *k_ptrs[4];
-            for (uint32_t kj = 0u; kj < 4u; kj++) k_ptrs[kj] = (const float *)(const void *)(k0 + (uint64_t)kj * c->k_stride);
-            ampk_dot_f32_4x4(k_ptrs, q_ptrs, hd, dots16);
-        } else {
+        nj = (mc >= 2u && mc <= 4u && j + 4u <= tlen) ? 4u : 1u; float dots16[16]; const uint8_t *k0 = k_head + (uint64_t)(t0 + j) * c->k_stride;
+        if (nj == 4u) { const float *kp[4]; for (uint32_t kj = 0u; kj < 4u; kj++) kp[kj] = (const float *)(const void *)(k0 + (uint64_t)kj * c->k_stride); ampk_dot_f32_4x4(kp, q_ptrs, hd, dots16); }
+        else {
 #if defined(__aarch64__)
             if (t0 + j + 1u < c->t_src) __builtin_prefetch(k0 + c->k_stride, 0, 0);
 #endif
             const float *kp = (const float *)(const void *)k0;
-            if (mc == 1u) dots16[0] = c->m->tier->dot_f32(kp, q_ptrs[0], hd);
-            else ampk_dot_f32_mt(kp, q_ptrs, mc, hd, dots16);
+            if (mc == 1u) dots16[0] = c->m->tier->dot_f32(kp, q_ptrs[0], hd); else ampk_dot_f32_mt(kp, q_ptrs, mc, hd, dots16);
         }
-        AMPK_NO_UNROLL for (uint32_t kj = 0u; kj < nj; kj++) {
-            AMPK_NO_UNROLL for (uint32_t rk = 0u; rk < mc; rk++) {
-                float sj = dots16[kj * 4u + rk] * c->scale;
-                if (!ampk_is_finite(sj)) return AMPK_ERR_NONFINITE;
-                sc[rk][j + kj] = sj; m_t[rk] = (j + kj == 0u) ? sj : ampk_fmax(m_t[rk], sj);
-            }
+        AMPK_NO_UNROLL for (uint32_t kj = 0u; kj < nj; kj++) AMPK_NO_UNROLL for (uint32_t rk = 0u; rk < mc; rk++) {
+            float sj = dots16[kj * 4u + rk] * c->scale; if (!ampk_is_finite(sj)) return AMPK_ERR_NONFINITE;
+            sc[rk][j + kj] = sj; m_t[rk] = (j + kj == 0u) ? sj : ampk_fmax(m_t[rk], sj);
         }
     }
     return AMPK_OK;
@@ -255,56 +188,41 @@ static int full_attn_qk_tile(const full_attn_ctx *c, const uint8_t *k_head, cons
 /* Full-mode F32 self-attention worker (Section 5.6, 64-pos KV tiles, FA_MC-query K/V sharing). */
 AMPK_COLD_OP static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     const full_attn_ctx *c = (const full_attn_ctx *)p; const ampk_model *m = c->m;
-    uint32_t heads = ampk_meta32(&m->pi, AMPK_M_HEADS), kvh = ampk_meta32(&m->pi, AMPK_M_KV_HEADS);
-    uint32_t hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM), qpk = heads / kvh;
+    uint32_t heads = FA_META(m, AMPK_M_HEADS), kvh = FA_META(m, AMPK_M_KV_HEADS), hd = FA_META(m, AMPK_M_HEAD_DIM), qpk = heads / kvh;
     float sc[FA_MC][64], ot1[256];
     if (m->record_sp && m->pool && tid > 0u) m->record_sp(m->pool, tid, (uintptr_t)&ot1[0]);
-
     for (uint32_t item = begin; item < end; item++) {
         uint32_t r0 = (item / kvh) * FA_MC, kh = item % kvh, mc = (c->rows - r0 < FA_MC) ? (c->rows - r0) : FA_MC;
-        size_t koff_b = (size_t)kh * hd * sizeof(float);
-        const uint8_t *k_head = c->k_base + koff_b, *v_head = c->v_base + koff_b;
+        size_t koff_b = (size_t)kh * hd * sizeof(float); const uint8_t *k_head = c->k_base + koff_b, *v_head = c->v_base + koff_b;
         for (uint32_t qi = 0u; qi < qpk; qi++) {
             size_t qoff_b = (size_t)(kh * qpk + qi) * hd * sizeof(float);
             const float *q_ptrs[FA_MC]; float *o_ptrs[FA_MC], M[FA_MC], L[FA_MC];
             for (uint32_t rk = 0u; rk < mc; rk++) {
                 const uint8_t *qr = c->q_fixed ? (const uint8_t *)c->q_fixed : (c->q_base + (uint64_t)(r0 + rk) * c->q_stride);
-                q_ptrs[rk] = (const float *)(const void *)(qr + qoff_b);
-                o_ptrs[rk] = (float *)(void *)(c->o_base + (uint64_t)(r0 + rk) * c->o_stride + qoff_b);
+                q_ptrs[rk] = (const float *)(const void *)(qr + qoff_b); o_ptrs[rk] = (float *)(void *)(c->o_base + (uint64_t)(r0 + rk) * c->o_stride + qoff_b);
                 M[rk] = 0.0f; L[rk] = 0.0f;
             }
             for (uint32_t rk = mc; rk < FA_MC; rk++) q_ptrs[rk] = q_ptrs[0];
             for (uint32_t t0 = 0u; t0 < c->t_src; t0 += 64u) {
                 uint32_t tlen = (c->t_src - t0 < 64u) ? (c->t_src - t0) : 64u;
-                float m_t[FA_MC] = {0.0f}, a_sc[FA_MC], b_sc[FA_MC];
-                int rc = full_attn_qk_tile(c, k_head, q_ptrs, mc, hd, t0, tlen, sc, m_t), is_first = (t0 == 0u);
-                if (rc != AMPK_OK) return rc;
+                float m_t[FA_MC] = {0.0f}, a_sc[FA_MC], b_sc[FA_MC]; int is_first = (t0 == 0u);
+                int rc = full_attn_qk_tile(c, k_head, q_ptrs, mc, hd, t0, tlen, sc, m_t); if (rc != AMPK_OK) return rc;
                 for (uint32_t rk = 0u; rk < mc; rk++) {
-                    ampk_expdiff_row_f32(sc[rk], m_t[rk], tlen);
-                    float lt = ampk_sum_f32(sc[rk], tlen);
+                    ampk_expdiff_row_f32(sc[rk], m_t[rk], tlen); float lt = ampk_sum_f32(sc[rk], tlen);
                     if (is_first) { M[rk] = m_t[rk]; L[rk] = lt; a_sc[rk] = 0.0f; b_sc[rk] = 1.0f; }
-                    else {
-                        float m_new = ampk_fmax(M[rk], m_t[rk]), ab[2] = {M[rk], m_t[rk]};
-                        ampk_expdiff_row_f32(ab, m_new, 2u);
-                        a_sc[rk] = ab[0]; b_sc[rk] = ab[1]; L[rk] = L[rk] * ab[0] + lt * ab[1]; M[rk] = m_new;
-                    }
+                    else { float mn = ampk_fmax(M[rk], m_t[rk]), ab[2] = {M[rk], m_t[rk]}; ampk_expdiff_row_f32(ab, mn, 2u);
+                           a_sc[rk] = ab[0]; b_sc[rk] = ab[1]; L[rk] = L[rk] * ab[0] + lt * ab[1]; M[rk] = mn; }
                 }
                 const uint8_t *v_t0 = v_head + (uint64_t)t0 * c->v_stride;
 #if defined(__aarch64__)
-                if (mc == FA_MC) { full_attn_pv_mc(v_t0, c->v_stride, sc, tlen, hd, o_ptrs, a_sc, b_sc, is_first); }
-                else
+                if (mc == FA_MC) { full_attn_pv_mc(v_t0, c->v_stride, sc, tlen, hd, o_ptrs, a_sc, b_sc, is_first); continue; }
 #elif defined(__wasm_simd128__)
-                if (mc == FA_MC && (hd & 7u) == 0u) { full_attn_pv_mc(v_t0, c->v_stride, sc, tlen, hd, o_ptrs, a_sc, b_sc, is_first); }
-                else
+                if (mc == FA_MC && (hd & 7u) == 0u) { full_attn_pv_mc(v_t0, c->v_stride, sc, tlen, hd, o_ptrs, a_sc, b_sc, is_first); continue; }
 #endif
-                {
-                    for (uint32_t rk = 0u; rk < mc; rk++) {
-                        float *dst = is_first ? o_ptrs[rk] : ot1;
-                        AMPK_MEMSET(dst, 0, (size_t)hd * sizeof(float));
-                        for (uint32_t jv = 0u; jv < tlen; jv++)
-                            attn_acc_v_f32(dst, (const float *)(const void *)(v_t0 + (uint64_t)jv * c->v_stride), sc[rk][jv], hd);
-                        if (!is_first) ampk_attn_rescale_f32(o_ptrs[rk], ot1, a_sc[rk], b_sc[rk], hd);
-                    }
+                for (uint32_t rk = 0u; rk < mc; rk++) {
+                    float *dst = is_first ? o_ptrs[rk] : ot1; AMPK_MEMSET(dst, 0, (size_t)hd * sizeof(float));
+                    for (uint32_t jv = 0u; jv < tlen; jv++) attn_acc_v_f32(dst, (const float *)(const void *)(v_t0 + (uint64_t)jv * c->v_stride), sc[rk][jv], hd);
+                    if (!is_first) ampk_attn_rescale_f32(o_ptrs[rk], ot1, a_sc[rk], b_sc[rk], hd);
                 }
             }
             for (uint32_t rk = 0u; rk < mc; rk++) { int rc = full_attn_norm_row(o_ptrs[rk], L[rk], hd); if (rc != AMPK_OK) return rc; }
@@ -316,8 +234,8 @@ AMPK_COLD_OP static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, 
 /* Full-mode F32 attention of `rows` query rows (or fixed query q_fixed) over T_src K/V views. */
 AMPK_COLD_OP int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v,
                                 uint32_t v_out, uint32_t rows, float scale) {
-    full_attn_ctx c = {m, q_fixed, NULL, NULL, NULL, NULL, 0u, 0u, 0u, 0u, rows, ampk_meta32(&m->pi, AMPK_M_T_SRC), scale};
+    full_attn_ctx c = {m, q_fixed, NULL, NULL, NULL, NULL, 0u, 0u, 0u, 0u, rows, FA_META(m, AMPK_M_T_SRC), scale};
     c.q_base = q_fixed ? NULL : fa_view_base(m, v_q, &c.q_stride); c.k_base = fa_view_base(m, v_k, &c.k_stride);
     c.v_base = fa_view_base(m, v_v, &c.v_stride); c.o_base = fa_view_base(m, v_out, &c.o_stride);
-    return ampk_run_par(m, ((rows + FA_MC - 1u) / FA_MC) * ampk_meta32(&m->pi, AMPK_M_KV_HEADS), full_attn_worker, &c);
+    return ampk_run_par(m, ((rows + FA_MC - 1u) / FA_MC) * FA_META(m, AMPK_M_KV_HEADS), full_attn_worker, &c);
 }
