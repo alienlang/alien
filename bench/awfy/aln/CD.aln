@@ -192,40 +192,56 @@
        (rbt-rot t2 rt-slot xpp 0)))))
 
 ;; Restore RB-tree invariants after inserting red node `x` under known-red parent `xp` (4-arg __pwf).
-;; Caller guarantees `xp != 0 && color[xp] == 1` (so `xpp != 0`); Case 1 checks `xppp` before recursing,
-;; eliminating redundant entry checks, extra tail-calls, and unnecessary root reloads/writes.
+;; Caller guarantees `xp != 0 && color[xp] == 1` (so `xpp != 0`); binds `xppl`/`xpl` once, updates `y+3` before `xp+3`
+;; to eliminate duplicate bounds checks, and handles both left and right Case 3 rotations inline.
 (def- rbt-ins-fixup ((tr !i32-vec) (rt-slot i64) (x i64) (xp i64)) -> !i32-vec
-  (let ((xpp (i32-vec-ref tr (fx+ xp 2))))
-    (if (fx= xp (i32-vec-ref tr xpp))
-      (let ((y (i32-vec-ref tr (fx+ xpp 1))))
-        (if (and (not (fx= y 0)) (fx= (i32-vec-ref tr (fx+ y 3)) 1))
-          (let* ((xppp (i32-vec-ref tr (fx+ xpp 2)))
-                 ((t1 !i32-vec) (i32-vec-set tr (fx+ xp 3) 0))
-                 ((t2 !i32-vec) (i32-vec-set t1 (fx+ y 3) 0)))
-            (if (fx= xppp 0)
-              t2
-              (let (((t3 !i32-vec) (i32-vec-set t2 (fx+ xpp 3) 1)))
-                (if (fx= (i32-vec-ref t3 (fx+ xppp 3)) 1)
-                  (rbt-ins-fixup t3 rt-slot xpp xppp)
-                  t3))))
-          (rbt-ins-case23 tr rt-slot x xp xpp 0)))
-      (let ((y (i32-vec-ref tr xpp)))
-        (cond
-          ((and (not (fx= y 0)) (fx= (i32-vec-ref tr (fx+ y 3)) 1))
+  (let* ((xpp (i32-vec-ref tr (fx+ xp 2)))
+         (xppl (i32-vec-ref tr xpp)))
+    (cond
+      ((fx= xp xppl)
+       (let ((y (i32-vec-ref tr (fx+ xpp 1))))
+         (cond
+           ((and (not (fx= y 0)) (fx= (i32-vec-ref tr (fx+ y 3)) 1))
+            (let* ((xppp (i32-vec-ref tr (fx+ xpp 2)))
+                   ((t1 !i32-vec) (i32-vec-set tr (fx+ y 3) 0))
+                   ((t2 !i32-vec) (i32-vec-set t1 (fx+ xp 3) 0)))
+              (if (fx= xppp 0)
+                t2
+                (let (((t3 !i32-vec) (i32-vec-set t2 (fx+ xpp 3) 1)))
+                  (if (fx= (i32-vec-ref t3 (fx+ xppp 3)) 1)
+                    (rbt-ins-fixup t3 rt-slot xpp xppp)
+                    t3)))))
+           ((fx= x (i32-vec-ref tr (fx+ xp 1)))
+            (rbt-ins-case23 tr rt-slot x xp xpp 0))
+           (t
+            (let* ((xpr (i32-vec-ref tr (fx+ xp 1)))
+                   (xppp (i32-vec-ref tr (fx+ xpp 2)))
+                   ((t1 !i32-vec) (i32-vec-set tr (fx+ xp 3) 0))
+                   ((t2 !i32-vec) (i32-vec-set t1 (fx+ xpp 3) 1))
+                   ((t3 !i32-vec) (i32-vec-set t2 xpp xpr))
+                   ((t4 !i32-vec) (if (not (fx= xpr 0)) (i32-vec-set t3 (fx+ xpr 2) xpp) t3))
+                   ((t5 !i32-vec) (i32-vec-set t4 (fx+ xp 1) xpp))
+                   ((t6 !i32-vec) (i32-vec-set t5 (fx+ xpp 2) xp))
+                   ((t7 !i32-vec) (i32-vec-set t6 (fx+ xp 2) xppp)))
+              (cond
+                ((fx= xppp 0) (i32-vec-set t7 rt-slot xp))
+                ((fx= xpp (i32-vec-ref t7 xppp)) (i32-vec-set t7 xppp xp))
+                (t (i32-vec-set t7 (fx+ xppp 1) xp))))))))
+      ((and (not (fx= xppl 0)) (fx= (i32-vec-ref tr (fx+ xppl 3)) 1))
+       (let* ((xppp (i32-vec-ref tr (fx+ xpp 2)))
+              ((t1 !i32-vec) (i32-vec-set tr (fx+ xppl 3) 0))
+              ((t2 !i32-vec) (i32-vec-set t1 (fx+ xp 3) 0)))
+         (if (fx= xppp 0)
+           t2
+           (let (((t3 !i32-vec) (i32-vec-set t2 (fx+ xpp 3) 1)))
+             (if (fx= (i32-vec-ref t3 (fx+ xppp 3)) 1)
+               (rbt-ins-fixup t3 rt-slot xpp xppp)
+               t3)))))
+      (t
+       (let ((xpl (i32-vec-ref tr xp)))
+         (if (fx= x xpl)
+           (rbt-ins-case23 tr rt-slot x xp xpp 1)
            (let* ((xppp (i32-vec-ref tr (fx+ xpp 2)))
-                  ((t1 !i32-vec) (i32-vec-set tr (fx+ xp 3) 0))
-                  ((t2 !i32-vec) (i32-vec-set t1 (fx+ y 3) 0)))
-             (if (fx= xppp 0)
-               t2
-               (let (((t3 !i32-vec) (i32-vec-set t2 (fx+ xpp 3) 1)))
-                 (if (fx= (i32-vec-ref t3 (fx+ xppp 3)) 1)
-                   (rbt-ins-fixup t3 rt-slot xpp xppp)
-                   t3)))))
-          ((fx= x (i32-vec-ref tr xp))
-           (rbt-ins-case23 tr rt-slot x xp xpp 1))
-          (t
-           (let* ((xpl (i32-vec-ref tr xp))
-                  (xppp (i32-vec-ref tr (fx+ xpp 2)))
                   ((t1 !i32-vec) (i32-vec-set tr (fx+ xp 3) 0))
                   ((t2 !i32-vec) (i32-vec-set t1 (fx+ xpp 3) 1))
                   ((t3 !i32-vec) (i32-vec-set t2 (fx+ xpp 1) xpl))
@@ -261,7 +277,7 @@
 
 ;; Search non-empty int-keyed RBT subtree at `cur != 0` for `key`, emitting 1 compare per hop.
 (def- irbt-find-nn ((tr &i32-vec) (cur i64) (key i64)) -> i64
-  (let ((ck (i32-vec-ref tr (fx+ cur 4))))
+  (let ((ck (i32-vec-ref tr (fx+ cur 6))))
     (cond
       ((fx< key ck)
        (let ((l (i32-vec-ref tr cur)))
@@ -287,8 +303,8 @@
          ((t2 !i32-vec) (i32-vec-set t1 (fx+ z 1) 0))
          ((t3 !i32-vec) (i32-vec-set t2 (fx+ z 2) p))
          ((t4 !i32-vec) (i32-vec-set t3 (fx+ z 3) (if (fx= p 0) 0 1)))
-         ((t5 !i32-vec) (i32-vec-set t4 (fx+ z 4) key))
-         ((t6 !i32-vec) (i32-vec-set t5 (fx+ z 5) val))
+         ((t5 !i32-vec) (i32-vec-set t4 (fx+ z 5) val))
+         ((t6 !i32-vec) (i32-vec-set t5 (fx+ z 6) key))
          ((t7 !i32-vec) (if (fx= p 0) (i32-vec-set t6 0 z) (i32-vec-set t6 (fx+ p side) z)))
          ((t8 !i32-vec) (i32-vec-set t7 4 1))
          ((t9 !i32-vec) (i32-vec-set t8 5 z)))
@@ -299,7 +315,7 @@
 ;; Pure read-only leaf 3-arg int-RBT probe returning stride-8 node offset `x` on hit (`(x & 3) == 0`),
 ;; `(parent | 1)` on left miss, or `(parent | 2)` on right miss for direct O(1) attachment via `irbt-link`.
 (def- irbt-probe ((tr &i32-vec) (x i64) (key i64)) -> i64
-  (let ((xk (i32-vec-ref tr (fx+ x 4))))
+  (let ((xk (i32-vec-ref tr (fx+ x 6))))
     (cond
       ((fx< key xk)
        (let ((l (i32-vec-ref tr x)))
@@ -544,83 +560,80 @@
                     (hiy (if (f64< yv 0.0) ay by)))
                (and (f64<= loy 1.0) (f64<= 0.0 hiy) (f64<= loy hix) (f64<= lox hiy))))))))))
 
-;; Call-free leaf loop (`vm = 0`, finite `xv > 0, yv > 0`): pops offset-2 22-bit keys from `imem[b-stk..sptr)` until one
-;; passes exact IEEE-754 `isInVoxel` (`>= b-stk`), or `-1` if stack empties. Tests `ex` (`2..1002`) before decoding `ey`.
-(def- pop-iiv-pp ((imem &i32-vec) (b-stk i64) (sptr i64) (x0 f64) (y0 f64) (xv f64) (yv f64)) -> i64
-  (if (fx<= sptr b-stk)
+;; Call-free leaf loop (`vm = 0`, finite `xv > 0, yv > 0`): pops offset-2 22-bit keys from `imem[b-stk..ns]` downward
+;; until one passes exact IEEE-754 `isInVoxel` (`>= b-stk`), or `-1` if stack empties. Takes `ns = sptr - 1` so `ns` & `b-stk` unbox at entry.
+(def- pop-iiv-pp ((imem &i32-vec) (b-stk i64) (ns i64) (x0 f64) (y0 f64) (xv f64) (yv f64)) -> i64
+  (if (fx< ns b-stk)
     -1
-    (let* ((ns (fx- sptr 1))
-           (vkey (i32-vec-ref imem ns))
+    (let* ((vkey (i32-vec-ref imem ns))
            (ex (fxshr vkey 11)))
-      (if (fx< (fxor (fx- ex 2) (fx- 1002 ex)) 0)
-        (pop-iiv-pp imem b-stk ns x0 y0 xv yv)
+      (if (or (fx< ex 2) (fx> ex 1002))
+        (pop-iiv-pp imem b-stk (fx- ns 1) x0 y0 xv yv)
         (let* ((vx (f64 ex))
                (dx0 (f64- (f64- vx 2.5) x0)))
           (if (f64> dx0 xv)
-            (pop-iiv-pp imem b-stk ns x0 y0 xv yv)
+            (pop-iiv-pp imem b-stk (fx- ns 1) x0 y0 xv yv)
             (let ((dx1 (f64- (f64+ vx 0.5) x0)))
               (if (f64< dx1 0.0)
-                (pop-iiv-pp imem b-stk ns x0 y0 xv yv)
+                (pop-iiv-pp imem b-stk (fx- ns 1) x0 y0 xv yv)
                 (let ((ey (fxand vkey 2047)))
-                  (if (fx< (fxor (fx- ey 2) (fx- 1002 ey)) 0)
-                    (pop-iiv-pp imem b-stk ns x0 y0 xv yv)
+                  (if (or (fx< ey 2) (fx> ey 1002))
+                    (pop-iiv-pp imem b-stk (fx- ns 1) x0 y0 xv yv)
                     (let* ((vy (f64 ey))
                            (dy0 (f64- (f64- vy 2.5) y0)))
                       (if (f64> dy0 yv)
-                        (pop-iiv-pp imem b-stk ns x0 y0 xv yv)
+                        (pop-iiv-pp imem b-stk (fx- ns 1) x0 y0 xv yv)
                         (let ((dy1 (f64- (f64+ vy 0.5) y0)))
                           (if (and (not (f64< dy1 0.0))
                                    (or (and (f64< dx0 0.0) (f64< dy0 0.0))
                                        (and (f64> dx1 xv) (f64> dy1 yv))
-                                       (and (f64<= (f64/ dy0 yv) (f64/ dx1 xv))
-                                            (f64<= (f64/ dx0 xv) (f64/ dy1 yv)))))
+                                       (and (not (f64> (f64/ dy0 yv) (f64/ dx1 xv)))
+                                            (not (f64> (f64/ dx0 xv) (f64/ dy1 yv))))))
                             ns
-                            (pop-iiv-pp imem b-stk ns x0 y0 xv yv)))))))))))))))
+                            (pop-iiv-pp imem b-stk (fx- ns 1) x0 y0 xv yv)))))))))))))))
 
-;; Call-free leaf loop (`vm = 1`, finite `xv > 0, yv < 0`): pops offset-2 22-bit keys until one passes exact IEEE-754 `isInVoxel`.
-(def- pop-iiv-pn ((imem &i32-vec) (b-stk i64) (sptr i64) (x0 f64) (y0 f64) (xv f64) (yv f64)) -> i64
-  (if (fx<= sptr b-stk)
+;; Call-free leaf loop (`vm = 1`, finite `xv > 0, yv < 0`): pops offset-2 22-bit keys from `imem[b-stk..ns]` downward until one passes exact IEEE-754 `isInVoxel`.
+(def- pop-iiv-pn ((imem &i32-vec) (b-stk i64) (ns i64) (x0 f64) (y0 f64) (xv f64) (yv f64)) -> i64
+  (if (fx< ns b-stk)
     -1
-    (let* ((ns (fx- sptr 1))
-           (vkey (i32-vec-ref imem ns))
+    (let* ((vkey (i32-vec-ref imem ns))
            (ex (fxshr vkey 11)))
-      (if (fx< (fxor (fx- ex 2) (fx- 1002 ex)) 0)
-        (pop-iiv-pn imem b-stk ns x0 y0 xv yv)
+      (if (or (fx< ex 2) (fx> ex 1002))
+        (pop-iiv-pn imem b-stk (fx- ns 1) x0 y0 xv yv)
         (let* ((vx (f64 ex))
                (dx0 (f64- (f64- vx 2.5) x0)))
           (if (f64> dx0 xv)
-            (pop-iiv-pn imem b-stk ns x0 y0 xv yv)
+            (pop-iiv-pn imem b-stk (fx- ns 1) x0 y0 xv yv)
             (let ((dx1 (f64- (f64+ vx 0.5) x0)))
               (if (f64< dx1 0.0)
-                (pop-iiv-pn imem b-stk ns x0 y0 xv yv)
+                (pop-iiv-pn imem b-stk (fx- ns 1) x0 y0 xv yv)
                 (let ((ey (fxand vkey 2047)))
-                  (if (fx< (fxor (fx- ey 2) (fx- 1002 ey)) 0)
-                    (pop-iiv-pn imem b-stk ns x0 y0 xv yv)
+                  (if (or (fx< ey 2) (fx> ey 1002))
+                    (pop-iiv-pn imem b-stk (fx- ns 1) x0 y0 xv yv)
                     (let* ((vy (f64 ey))
                            (dy1 (f64- (f64+ vy 0.5) y0)))
                       (if (f64< dy1 yv)
-                        (pop-iiv-pn imem b-stk ns x0 y0 xv yv)
+                        (pop-iiv-pn imem b-stk (fx- ns 1) x0 y0 xv yv)
                         (let ((dy0 (f64- (f64- vy 2.5) y0)))
                           (if (and (not (f64> dy0 0.0))
                                    (or (and (f64< dx0 0.0) (f64> dy1 0.0))
                                        (and (f64> dx1 xv) (f64< dy0 yv))
-                                       (and (f64<= (f64/ dy1 yv) (f64/ dx1 xv))
-                                            (f64<= (f64/ dx0 xv) (f64/ dy0 yv)))))
+                                       (and (not (f64> (f64/ dy1 yv) (f64/ dx1 xv)))
+                                            (not (f64> (f64/ dx0 xv) (f64/ dy0 yv))))))
                             ns
-                            (pop-iiv-pn imem b-stk ns x0 y0 xv yv)))))))))))))))
+                            (pop-iiv-pn imem b-stk (fx- ns 1) x0 y0 xv yv)))))))))))))))
 
-;; Cold general loop (`vm = 2`, 0/neg/NaN/Inf velocities): pops offset-2 22-bit keys using exact `is-in-voxel-slow?`.
-(def- pop-iiv-gen ((imem &i32-vec) (fmem &f64-vec) (b-stk i64) (sptr i64)) -> i64
-  (if (fx<= sptr b-stk)
+;; Cold general loop (`vm = 2`, 0/neg/NaN/Inf velocities): pops offset-2 22-bit keys from `imem[b-stk..ns]` using exact `is-in-voxel-slow?`.
+(def- pop-iiv-gen ((imem &i32-vec) (fmem &f64-vec) (b-stk i64) (ns i64)) -> i64
+  (if (fx< ns b-stk)
     -1
-    (let* ((ns (fx- sptr 1))
-           (vkey (i32-vec-ref imem ns))
+    (let* ((vkey (i32-vec-ref imem ns))
            (ex (fxshr vkey 11))
            (ey (fxand vkey 2047)))
       (if (and (fx>= ex 2) (fx<= ex 1002) (fx>= ey 2) (fx<= ey 1002)
                (is-in-voxel-slow? fmem (f64 (fx- ex 2)) (f64 (fx- ey 2))))
         ns
-        (pop-iiv-gen imem fmem b-stk ns)))))
+        (pop-iiv-gen imem fmem b-stk (fx- ns 1))))))
 
 ;; Classify motion velocity quadrant once per motion: `0` for finite `(+,+)`, `1` for finite `(+,-)`, `2` for general/NaN/Inf.
 (def- motion-vel-mode ((xv f64) (yv f64)) -> i64
@@ -668,44 +681,51 @@
          ((a6 !i32-vec) (i32-vec-set a5 (fx+ b-sn 3) 0)))
     (i32-vec-set a6 (fx+ b-sn 6) vkey)))
 
-;; Canonical Stefan Marr AWFY DFS flood-fill (`recurse`) for one motion (`sn-rt != 0` after root passes `isInVoxel`):
-;; pops via call-free leaf `pop-iiv-*` (exact IEEE-754 `isInVoxel` first), then probes/inserts `seen` RBT, `voxelMap` RBT, and pushes all 8 neighbors.
-(def- draw-one-motion ((imem !i32-vec) (fmem &f64-vec) (mid i64) (b-stk i64) (sptr i64) (vm i64)) -> !i32-vec
-  (let ((ns
-          (cond
-            ((fx= vm 0)
-             (pop-iiv-pp imem b-stk sptr (f64-vec-ref fmem 0) (f64-vec-ref fmem 1)
-                         (f64-vec-ref fmem 2) (f64-vec-ref fmem 3)))
-            ((fx= vm 1)
-             (pop-iiv-pn imem b-stk sptr (f64-vec-ref fmem 0) (f64-vec-ref fmem 1)
-                         (f64-vec-ref fmem 2) (f64-vec-ref fmem 3)))
-            (t (pop-iiv-gen imem fmem b-stk sptr)))))
-    (if (fx< ns 0)
-      imem
-      (let* ((vkey (i32-vec-ref imem ns))
-             (sn-rt (i32-vec-ref imem 3)))
-        (if (fx= vkey (i32-vec-ref imem (fx+ sn-rt 6)))
-          (draw-one-motion imem fmem mid b-stk ns vm)
-          (let* ((pr (vrbt-probe imem sn-rt vkey))
-                 (ps (fxand pr 3)))
-            (if (fx= ps 0)
-              (draw-one-motion imem fmem mid b-stk ns vm)
-              (let* (((i1 !i32-vec) (vrbt-link imem 3 (fxand pr -4) (fx- ps 1) vkey)))
-                (if (not (fx= (i32-vec-ref i1 12) 0))
-                  i1
-                  (let* ((vm-rt (i32-vec-ref i1 0))
-                         (vpr (if (fx= vm-rt 0) 1 (vrbt-probe i1 vm-rt vkey)))
-                         (vps (fxand vpr 3))
-                         ((i2 !i32-vec) (if (fx= vps 0) i1 (vrbt-link i1 0 (fxand vpr -4) (fx- vps 1) vkey))))
-                    (if (not (fx= (i32-vec-ref i2 12) 0))
-                      i2
-                      (let* ((vid (if (fx= vps 0) vpr (i32-vec-ref i2 14)))
-                             ((i3 !i32-vec) (vmap-append i2 vid mid))
-                             (end-s (fx+ ns 8)))
-                        (cond
-                          ((not (fx= (i32-vec-ref i3 12) 0)) i3)
-                          ((fx> (fx- end-s b-stk) (i32-vec-ref i3 11)) (i32-vec-set i3 12 4))
-                          (t (draw-one-motion (push-8-keys i3 ns vkey) fmem mid b-stk end-s vm)))))))))))))))
+;; Shared canonical Stefan Marr AWFY DFS flood-fill (`recurse`) body parameterized by its specialized `pop-iiv-*` call.
+(defmacro draw-one-motion-body (self-fn pop-expr)
+  `(let ((ns ,pop-expr))
+     (if (fx< ns 0)
+       imem
+       (let* ((vkey (i32-vec-ref imem ns))
+              (sn-rt (i32-vec-ref imem 3)))
+         (if (fx= vkey (i32-vec-ref imem (fx+ sn-rt 6)))
+           (,self-fn imem fmem mid b-stk ns)
+           (let* ((pr (vrbt-probe imem sn-rt vkey))
+                  (ps (fxand pr 3)))
+             (if (fx= ps 0)
+               (,self-fn imem fmem mid b-stk ns)
+               (let* (((i1 !i32-vec) (vrbt-link imem 3 (fxand pr -4) (fx- ps 1) vkey)))
+                 (if (not (fx= (i32-vec-ref i1 12) 0))
+                   i1
+                   (let* ((vm-rt (i32-vec-ref i1 0))
+                          (vpr (if (fx= vm-rt 0) 1 (vrbt-probe i1 vm-rt vkey)))
+                          (vps (fxand vpr 3))
+                          ((i2 !i32-vec) (if (fx= vps 0) i1 (vrbt-link i1 0 (fxand vpr -4) (fx- vps 1) vkey))))
+                     (if (not (fx= (i32-vec-ref i2 12) 0))
+                       i2
+                       (let* ((vid (if (fx= vps 0) vpr (i32-vec-ref i2 14)))
+                              ((i3 !i32-vec) (vmap-append i2 vid mid))
+                              (end-s (fx+ ns 8)))
+                         (cond
+                           ((not (fx= (i32-vec-ref i3 12) 0)) i3)
+                           ((fx> (fx- end-s b-stk) (i32-vec-ref i3 11)) (i32-vec-set i3 12 4))
+                           (t (,self-fn (push-8-keys i3 ns vkey) fmem mid b-stk end-s)))))))))))))))
+
+;; Canonical Stefan Marr AWFY DFS flood-fill (`recurse`) specialized for finite `(+,+)` motions (5-arg __pwf).
+(def- draw-one-motion-pp ((imem !i32-vec) (fmem &f64-vec) (mid i64) (b-stk i64) (sptr i64)) -> !i32-vec
+  (draw-one-motion-body draw-one-motion-pp
+    (pop-iiv-pp imem b-stk (fx- sptr 1) (f64-vec-ref fmem 0) (f64-vec-ref fmem 1)
+                (f64-vec-ref fmem 2) (f64-vec-ref fmem 3))))
+
+;; Canonical Stefan Marr AWFY DFS flood-fill (`recurse`) specialized for finite `(+,-)` motions (5-arg __pwf).
+(def- draw-one-motion-pn ((imem !i32-vec) (fmem &f64-vec) (mid i64) (b-stk i64) (sptr i64)) -> !i32-vec
+  (draw-one-motion-body draw-one-motion-pn
+    (pop-iiv-pn imem b-stk (fx- sptr 1) (f64-vec-ref fmem 0) (f64-vec-ref fmem 1)
+                (f64-vec-ref fmem 2) (f64-vec-ref fmem 3))))
+
+;; Cold canonical DFS flood-fill (`recurse`) for general/0/neg/NaN/Inf velocities using exact `pop-iiv-gen`.
+(def- draw-one-motion-gen ((imem !i32-vec) (fmem &f64-vec) (mid i64) (b-stk i64) (sptr i64)) -> !i32-vec
+  (draw-one-motion-body draw-one-motion-gen (pop-iiv-gen imem fmem b-stk (fx- sptr 1))))
 
 ;; Exact IEEE-754 `isInVoxel` predicate on the starting voxel `(ivx, ivy)` already in XMM registers (100% canonical).
 (def- is-in-voxel-root? ((fmem &f64-vec) (vm i64) (ivx f64) (ivy f64)) -> bool
@@ -769,7 +789,13 @@
                     ((not (fx= (i32-vec-ref i3 12) 0)) i3)
                     ((fx> 8 (i32-vec-ref i3 11)) (i32-vec-set i3 12 4))
                     (t
-                     (let (((i4 !i32-vec) (draw-one-motion (push-8-keys i3 b-stk vkey) f1 mid b-stk (fx+ b-stk 8) vm)))
+                     (let* (((i3p !i32-vec) (push-8-keys i3 b-stk vkey))
+                            (sp1 (fx+ b-stk 8))
+                            ((i4 !i32-vec)
+                             (cond
+                               ((fx= vm 0) (draw-one-motion-pp i3p f1 mid b-stk sp1))
+                               ((fx= vm 1) (draw-one-motion-pn i3p f1 mid b-stk sp1))
+                               (t (draw-one-motion-gen i3p f1 mid b-stk sp1)))))
                        (if (not (fx= (i32-vec-ref i4 12) 0))
                          i4
                          (draw-all-fast i4 f1 mpos (fx+ mid 1) n))))))))))))))
@@ -791,16 +817,10 @@
       ((fx= gf 3) (draw-all-checked mpos n vcap scap (fx* lcap 2) stk-cap))
       (t (draw-all-checked mpos n vcap scap lcap (fx* stk-cap 2))))))
 
-;; Exact AWFY Motion.findIntersection: returns `t` iff motions `m1` and `m2` collide within `[0, 1000]^2 x [0, 10]`.
-(def- find-intersection? ((mpos &f64-vec) (m1 i64) (m2 i64)) -> bool
-  (let* ((b1 (fx* m1 6))
-         (b2 (fx* m2 6))
-         (i1x (f64-vec-ref mpos b1))
-         (i1y (f64-vec-ref mpos (fx+ b1 1)))
-         (i1z (f64-vec-ref mpos (fx+ b1 2)))
-         (v1x (f64- (f64-vec-ref mpos (fx+ b1 3)) i1x))
-         (v1y (f64- (f64-vec-ref mpos (fx+ b1 4)) i1y))
-         (v1z (f64- (f64-vec-ref mpos (fx+ b1 5)) i1z))
+;; Exact AWFY Motion.findIntersection with `m1` position/velocity hoisted into XMM registers across `detect-e2-loop`.
+(def- find-intersection-m1? ((mpos &f64-vec) (m2 i64)
+                             (i1x f64) (i1y f64) (i1z f64) (v1x f64) (v1y f64) (v1z f64)) -> bool
+  (let* ((b2 (fx* m2 6))
          (i2x (f64-vec-ref mpos b2))
          (i2y (f64-vec-ref mpos (fx+ b2 1)))
          (i2z (f64-vec-ref mpos (fx+ b2 2)))
@@ -869,7 +889,7 @@
 (def- collect-missing-loop ((st &i32-vec) (seen &i32-vec) (cur i64) (rm !i32-vec) (rcnt i64)) -> !i32-vec
   (if (fx= cur 0)
     (i32-vec-set rm 0 rcnt)
-    (let* ((k (i32-vec-ref st (fx+ cur 4)))
+    (let* ((k (i32-vec-ref st (fx+ cur 6)))
            (nxt (rbt-succ st cur)))
       (if (fx= (irbt-find-loop seen (i32-vec-ref seen 0) k) 0)
         (let* ((slot (fx+ rcnt 1))
@@ -895,16 +915,17 @@
         (collect-reduced-voxels vm nxt (i32-vec-set red end-i cur) (fx+ end-i 1))
         (collect-reduced-voxels vm nxt red end-i)))))
 
-;; Inner pure read-only pairwise collision check for one motion `m1` against remaining list `e2..`.
-(def- detect-e2-loop ((vm &i32-vec) (mpos &f64-vec) (m1 i64) (e2 i64) (ccnt i64)) -> i64
+;; Inner pure read-only pairwise collision check for hoisted motion `m1` against remaining list `e2..`.
+(def- detect-e2-loop ((vm &i32-vec) (mpos &f64-vec) (e2 i64) (ccnt i64)
+                      (i1x f64) (i1y f64) (i1z f64) (v1x f64) (v1y f64) (v1z f64)) -> i64
   (if (fx= e2 0)
     ccnt
     (let* ((m2 (i32-vec-ref vm e2))
            (nxt2 (i32-vec-ref vm (fx+ e2 1)))
-           (nc (if (find-intersection? mpos m1 m2) (fx+ ccnt 1) ccnt)))
-      (detect-e2-loop vm mpos m1 nxt2 nc))))
+           (nc (if (find-intersection-m1? mpos m2 i1x i1y i1z v1x v1y v1z) (fx+ ccnt 1) ccnt)))
+      (detect-e2-loop vm mpos nxt2 nc i1x i1y i1z v1x v1y v1z))))
 
-;; Outer pure read-only loop over one reduced voxel's motion list `e1..`.
+;; Outer pure read-only loop over one reduced voxel's motion list `e1..`, hoisting `m1` into XMM registers once per `e1`.
 (def- detect-e1-loop ((vm &i32-vec) (mpos &f64-vec) (e1 i64) (ccnt i64)) -> i64
   (if (fx= e1 0)
     ccnt
@@ -912,8 +933,14 @@
       (if (fx= nxt1 0)
         ccnt
         (let* ((m1 (i32-vec-ref vm e1))
-               (nc (detect-e2-loop vm mpos m1 nxt1 ccnt)))
-          (detect-e1-loop vm mpos nxt1 nc))))))
+               (b1 (fx* m1 6))
+               (i1x (f64-vec-ref mpos b1))
+               (i1y (f64-vec-ref mpos (fx+ b1 1)))
+               (i1z (f64-vec-ref mpos (fx+ b1 2)))
+               (v1x (f64- (f64-vec-ref mpos (fx+ b1 3)) i1x))
+               (v1y (f64- (f64-vec-ref mpos (fx+ b1 4)) i1y))
+               (v1z (f64- (f64-vec-ref mpos (fx+ b1 5)) i1z)))
+          (detect-e1-loop vm mpos nxt1 (detect-e2-loop vm mpos nxt1 ccnt i1x i1y i1z v1x v1y v1z)))))))
 
 ;; Traverse reduced voxels `red[ri..end-i)` and return total collisions detected.
 (def- detect-all-voxels ((vm &i32-vec) (mpos &f64-vec) (red &i32-vec) (ri i64) (end-i i64) (ccnt i64)) -> i64
