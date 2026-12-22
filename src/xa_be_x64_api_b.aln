@@ -2328,11 +2328,13 @@
 ;; fan out over parallel chunk workers whose deterministic merge yields the sequential loop's IRs and module tables up
 ;; to label names (so the linked package bytes are identical); sandbox units and smaller lists stay sequential.
 (def xa-be-x64-jit-compile-irs (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
-  (let ((n (if (and (null acc) (null (xa-cmod-sandbox-p cmod))) (xa-list-len funcs) 0)))
-    (if (fx>= n 24)
-      (xa-be-x64-jit-par-compile-irs funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
-      (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target
-        (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target) acc))))
+  (if (null funcs)
+    (cons (reverse acc) cmod)
+    (let ((n (if (and (null acc) (null (xa-cmod-sandbox-p cmod))) (xa-list-len funcs) 0)))
+      (if (fx>= n 24)
+        (xa-be-x64-jit-par-compile-irs funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
+        (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target
+          (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target) acc)))))
 ;; Compile lowered AIR-L user and top-level function lists to x86-64 IR and emit the W^X JIT image; tail-called from
 ;; `xa-be-x64-compile-jit-from-cmod` so dead AST / AIR-H / AIR-L structures drop out of GC roots before codegen.
 (def- xa-be-x64-compile-jit-lfuncs (f-sp fn-lbl-map data-map cmod0b sb top-fn symalist jitvbase)
@@ -2357,7 +2359,7 @@
          (pre-set (xa-air-fn-name-set (xa-air-mod-funcs hmod) (map)))
          (sb (not (null (xa-cmod-sandbox-p cmod0)))))
     (xa-be-x64-compile-jit-lmod cmod0 top-fn fn-lbl-map0 data-map pre-set sb mscratch-p
-      (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod nil hmod))
+      (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod-jit hmod))
       symalist jitvbase)))
 ;; Lower a prepared cmod through AIR to x86-64 and link a W^X JIT package, passing `mscratch-p` for macro-scratch JIT.
 (def- xa-be-x64-compile-jit-from-cmod-ex (cmod0 symalist jitvbase mscratch-p)
