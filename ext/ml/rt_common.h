@@ -1577,6 +1577,11 @@ typedef struct {
     uint64_t arena_slot_reuses;
     size_t arena_total_bytes;
     /* CR1-W3 end */
+    /* CUDA Graph capture interval-packing scratch arena binding (256B-aligned). */
+    CUdeviceptr cuda_arena_bind_ptr;
+    size_t cuda_arena_bind_nbytes;
+    RtDtype cuda_arena_bind_dtype;
+    uint64_t cuda_slot_allocs;
     /* In-process library session (libalien_ml_rt.so): handle_line refuses every SHM_* verb, since the
      * SHM capture fields point at the caller's response buffer rather than a ring. */
     bool is_inproc;

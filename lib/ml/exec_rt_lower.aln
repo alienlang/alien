@@ -15,9 +15,11 @@
           lowerstate-is-cuda lowerstate-has-cublas lowerstate-has-cublas-gemm-ex
           lowerstate-cuda-arch lowerstate-kcache lowerstate-klist
           lowerstate-kcache-synced lowerstate-fz lowerstate-plan-memory lowerstate-ln-warp-row
+          lowerstate-plan-p
           emit-op memo-get memo-bind memo-has-p memo-plan-input-p
           memo-put emit-op-memo memo-put-temp kcache-put kcache-set-synced with-fz
-          alloc-all memo-all numels-of map-handles seed-plan-inputs cpu-fallback-lower
+          alloc-all memo-all numels-of map-handles seed-plan-inputs
+          cpu-fallback-lower cpu-plan-fallback-lower
           lower-op-node cse-outputs cse-outputs-with-inputs)
   ;; Lowering state and 120-bit ID memoization
   ;; Mutable-style threaded state for lowering lazy Tensor DAGs into BATCH_RUN ops.
@@ -38,6 +40,9 @@
     (fz any) ;; CUDA use-counts, 'cpu-fused for negotiated eager CPU lowering, or nil.
     (plan-memory any) ;; nil = BATCH_RUN, 'plan = PLAN_CREATE (VIEW ok), t = alias-ready memory plan.
     (ln-warp-row bool)) ;; Cached ALIEN_ML_LN_WARP_ROW=1 opt-in gate (read once per batch/plan).
+  ;; True iff LowerState targets PLAN_CREATE lowering.
+  (def lowerstate-plan-p ((st LowerState)) -> bool
+    (eq (lowerstate-plan-memory st) 'plan))
   ;; Bottom-up O(N) structural CSE over unrealized lazy Tensor DAG nodes (eliminates duplicate
   ;; forward subgraphs when callers build loss and ag/grad separately). Leaves and materialized
   ;; tensors keep their own identity.
@@ -381,21 +386,64 @@
                 (d (ew/list-nth-i64 tsh 1))
                 (b (car (ten/tensor-shape tn)))
                 (mode-code (car attrs))
-                (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
-           (cons 'ok (emit-op st (cat "EMBEDDING_BAG " (car in-refs) " " (car (cdr in-refs)) " "
-                                      (car (cdr (cdr in-refs))) " " w-ref " "
-                                      (str v) " " (str b) " " (str d) " " (str mode-code))))))
+                (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none"))
+                (half-p (or (eq dt 'f16) (eq dt 'bf16))))
+           (if (and half-p (lowerstate-is-cuda st) (lowerstate-plan-p st))
+             ;; CUDA compiled plans lower half EmbeddingBag via EMB_BAG_MULTI 1 in O(L*D + B*D)
+             ;; (reads f16/bf16 directly, accumulates in f32, narrows once; never casts the [V, D] table).
+             (let* ((ea (emit-op st (cat "ALLOC " (str dt) " " (str (fx* b d)) " UNINIT")))
+                    (ms (if (fx= mode-code 1) "mean" "sum"))
+                    (el (emit-op (cdr ea) (cat "EMB_BAG_MULTI 1 " ms " " (car in-refs) " " (car (cdr in-refs)) " "
+                                               (car (cdr (cdr in-refs))) " " w-ref " " (car ea) " "
+                                               (str v) " " (str d) " -1 " (str b)))))
+               (cons 'ok (cons (car ea) (cdr el))))
+             ;; All CPU EmbeddingBag (eager and compiled plan, f32/f64/f16/bf16) and CUDA f32 emit EMBEDDING_BAG directly.
+             (cons 'ok (emit-op st (cat "EMBEDDING_BAG " (car in-refs) " " (car (cdr in-refs)) " "
+                                        (car (cdr (cdr in-refs))) " " w-ref " "
+                                        (str v) " " (str b) " " (str d) " " (str mode-code)))))))
         ((eq op 'embedding-bag-bwd)
          (let* ((gout (car ins))
+                (vals (car (cdr ins)))
+                (l (ten/tensor-numel vals))
                 (gsh (ten/tensor-shape gout))
                 (b (car gsh))
                 (d (ew/list-nth-i64 gsh 1))
                 (v (car attrs))
                 (mode-code (car (cdr attrs)))
-                (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
-           (cons 'ok (emit-op st (cat "EMBEDDING_BAG_BWD " (car in-refs) " " (car (cdr in-refs)) " "
-                                      (car (cdr (cdr in-refs))) " " w-ref " "
-                                      (str v) " " (str b) " " (str d) " " (str mode-code))))))
+                (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none"))
+                (half-p (or (eq dt 'f16) (eq dt 'bf16))))
+           ;; 16-bit CUDA plans always lower via EMB_BAG_BWD_MULTI 1 with an f32 dtable: small/medium tables
+           ;; (V <= 8192 and L <= 8192) read half go/w directly (coalesced, always deterministic), while large tables
+           ;; (V > 8192 or L > 8192) cast go/w to f32 so the daemon dynamically dispatches between parallel
+           ;; fn_plan_emb_bag_bwd and deterministic fn_plan_emb_bag_bwd_multi on SET_DETERMINISTIC without recompile.
+           (cond
+             ((and half-p (lowerstate-is-cuda st) (lowerstate-plan-p st) (fx<= v 8192) (fx<= l 8192))
+              (let* ((ea (emit-op st (cat "ALLOC f32 " (str (fx* v d)) " UNINIT")))
+                     (ms (if (fx= mode-code 1) "mean" "sum"))
+                     (el (emit-op (cdr ea) (cat "EMB_BAG_BWD_MULTI 1 " ms " " (car in-refs) " " (car (cdr in-refs)) " "
+                                                (car (cdr (cdr in-refs))) " " w-ref " " (car ea) " "
+                                                (str v) " " (str d) " " (str l) " " (str b)))))
+                (cons 'ok (emit-op (cdr el) (cat "CAST " (str dt) " " (car ea))))))
+             ((and half-p (lowerstate-is-cuda st) (lowerstate-plan-p st))
+              (let* ((eg (emit-op st (cat "CAST f32 " (car in-refs))))
+                     (ew (if (equal w-ref "none") (cons "none" (cdr eg)) (emit-op (cdr eg) (cat "CAST f32 " w-ref))))
+                     (ea (emit-op (cdr ew) (cat "ALLOC f32 " (str (fx* v d)) " UNINIT")))
+                     (ms (if (fx= mode-code 1) "mean" "sum"))
+                     (el (emit-op (cdr ea) (cat "EMB_BAG_BWD_MULTI 1 " ms " " (car eg) " " (car (cdr in-refs)) " "
+                                                (car (cdr (cdr in-refs))) " " (car ew) " " (car ea) " "
+                                                (str v) " " (str d) " " (str l) " " (str b)))))
+                (cons 'ok (emit-op (cdr el) (cat "CAST " (str dt) " " (car ea))))))
+             (half-p
+              (let* ((eg (emit-op st (cat "CAST f32 " (car in-refs))))
+                     (ew (if (equal w-ref "none") (cons "none" (cdr eg)) (emit-op (cdr eg) (cat "CAST f32 " w-ref))))
+                     (eb (emit-op (cdr ew) (cat "EMBEDDING_BAG_BWD " (car eg) " " (car (cdr in-refs)) " "
+                                                (car (cdr (cdr in-refs))) " " (car ew) " "
+                                                (str v) " " (str b) " " (str d) " " (str mode-code)))))
+                (cons 'ok (emit-op (cdr eb) (cat "CAST " (str dt) " " (car eb))))))
+             (t
+              (cons 'ok (emit-op st (cat "EMBEDDING_BAG_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                         (car (cdr (cdr in-refs))) " " w-ref " "
+                                         (str v) " " (str b) " " (str d) " " (str mode-code))))))))
         ((eq op 'rowwise-adagrad-state)
          (let* ((wsh (ten/tensor-shape (car ins)))
                 (v (car wsh))
@@ -683,9 +731,9 @@
         (if (not (null (memo-get memo is-cuda (ten/tensor-id-lo x) (ten/tensor-id-hi x))))
           (cons 'err "ml-plan-compile!: duplicate input tensor in input list")
           (seed-plan-inputs (cdr ins) (fx+ idx 1) (memo-bind memo is-cuda (ten/tensor-id x) (cat "p:" (str idx))) is-cuda)))))
-  ;; Generic per-op CPU lowering behind ml.cpu_lower's specialized-op fallback (RecSys, HSTU, TopK, ...).
-  (def cpu-fallback-lower ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
-                           (attrs any) (ops (list str)) (nr i64)) -> any
+  ;; Shared generic per-op CPU lowering behind ml.cpu_lower's fallback (plan-mem = nil for eager, 'plan for PLAN_CREATE).
+  (def- cpu-fallback-lower-ex ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
+                               (attrs any) (ops (list str)) (nr i64) (plan-mem any)) -> any
     (if (or (eq op 'topk-values) (eq op 'topk-indices))
       (let* ((scores (car ins)) (sh (ten/tensor-shape scores)) (k (car attrs)))
         (cond
@@ -705,9 +753,17 @@
                                                        (list (cons sib-t (if is-val idx-ref val-ref)))))))
                  (vec ref-res (cons op2 (cons op1 ops)) (fx+ nr 2))))))))
       (let ((r (lower-op-node tn op ins in-refs attrs
-                              (make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil nil nil))))
+                              (make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil plan-mem nil))))
         (if (eq (car r) 'err)
           (cons 'err (cadr r))
           (vec (cadr r) (lowerstate-ops (cddr r)) (lowerstate-next-reg (cddr r)))))))
+  ;; Generic per-op CPU eager lowering behind ml.cpu_lower's specialized-op fallback (RecSys, HSTU, TopK, ...).
+  (def cpu-fallback-lower ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
+                           (attrs any) (ops (list str)) (nr i64)) -> any
+    (cpu-fallback-lower-ex tn op ins in-refs attrs ops nr nil))
+  ;; Generic per-op CPU compiled-plan lowering behind ml.cpu_lower's specialized-op fallback.
+  (def cpu-plan-fallback-lower ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
+                                (attrs any) (ops (list str)) (nr i64)) -> any
+    (cpu-fallback-lower-ex tn op ins in-refs attrs ops nr 'plan))
   (def- last-i64 ((xs (list i64))) -> i64
     (if (null (cdr xs)) (car xs) (last-i64 (cdr xs)))))

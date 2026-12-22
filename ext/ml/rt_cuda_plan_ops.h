@@ -1933,19 +1933,26 @@ typedef struct {
     int64_t  V, D, L, B;
     uint64_t flags, rsv[6]; /* flags: bit0=mean, bit1=has_w, bit2=idx_i64, bit3=off_i64 */
 } RtPlanEmbMultiDesc;
-_Static_assert(sizeof(RtPlanEmbMultiDesc) == 128, "RtPlanEmbMultiDesc must be 128 B");
+_Static_assert(sizeof(RtPlanEmbMultiDesc) == 128 && offsetof(RtPlanEmbMultiDesc, V) == 40 &&
+               offsetof(RtPlanEmbMultiDesc, D) == 48 && offsetof(RtPlanEmbMultiDesc, L) == 56 &&
+               offsetof(RtPlanEmbMultiDesc, B) == 64, "RtPlanEmbMultiDesc ABI");
 
 typedef struct {
     uint64_t p_w, p_g, p_acc;
     int64_t  V, D;
     uint64_t flags, sr_seed, rsv0; /* flags: bit0=lr_from_state, bit1=w_is_f16_sr */
 } RtPlanRwadMultiDesc;
-_Static_assert(sizeof(RtPlanRwadMultiDesc) == 64, "RtPlanRwadMultiDesc must be 64 B");
+_Static_assert(sizeof(RtPlanRwadMultiDesc) == 64 && offsetof(RtPlanRwadMultiDesc, V) == 24 &&
+               offsetof(RtPlanRwadMultiDesc, D) == 32, "RtPlanRwadMultiDesc ABI");
+extern int64_t w5a_cp_emb_blk(const uint8_t *d, int64_t dl, int64_t k, int64_t bwd, uint8_t *b, int64_t bl);
+extern int64_t w5a_cp_rwad_blk(const uint8_t *d, int64_t dl, int64_t k, uint8_t *b, int64_t bl);
+extern int64_t w5a_cp_philox(int64_t c0, int64_t c1, int64_t c2, int64_t c3, int64_t k0, int64_t k1);
 
 #define RT_PLAN_EMB_F_MEAN      1ULL
 #define RT_PLAN_EMB_F_HAS_W     2ULL
 #define RT_PLAN_EMB_F_IDX_I64   4ULL
 #define RT_PLAN_EMB_F_OFF_I64   8ULL
+/* flags bits 4..5 / 6..7 / 8..9: p0 / out / w dtype code (0 f32, 1 f16, 2 bf16); bwd out must be f32. */
 #define RT_PLAN_RWAD_F_LR_STATE 1ULL
 #define RT_PLAN_RWAD_F_F16_SR   2ULL
 
@@ -1963,41 +1970,36 @@ static bool rt_cuda_plan_multi_get_fns(RtState *st, CUfunction *fwd, CUfunction 
     return true;
 }
 
+static inline bool rt_cuda_plan_ops_ready(RtState *st, char *ec, char *eb, size_t esz) {
+    return rt_cuda_plan_multi_get_fns(st, &st->cu.fn_plan_emb_bag_multi, &st->cu.fn_plan_emb_bag_bwd_multi,
+                                      &st->cu.fn_plan_rwad_multi, ec, eb, esz);
+}
+static inline int rt_plan_emb_dt_code(RtDtype dt) { return dt == DT_F32 ? 0 : dt == DT_F16 ? 1 : dt == DT_BF16 ? 2 : -1; }
+/* Takes the one-shot CUDA Graph arena binding when (dt, nbytes) match; any allocation clears it. */
+static inline bool rt_cuda_arena_take(RtState *st, RtDtype dt, size_t nb, CUdeviceptr *p) {
+    bool hit = st->cuda_arena_bind_ptr && nb && dt == st->cuda_arena_bind_dtype && nb == st->cuda_arena_bind_nbytes;
+    if (hit) { *p = st->cuda_arena_bind_ptr; st->arena_slot_reuses++; }
+    st->cuda_arena_bind_ptr = 0; st->cuda_arena_bind_nbytes = 0;
+    return hit;
+}
+
 __attribute__((unused))
 static bool rt_plan_emb_multi_build_blk(const RtPlanEmbMultiDesc *d, int K, bool is_bwd,
                                         uint64_t *blk, uint32_t *out_nblk, uint32_t *out_gy) {
-    if (K < 0 || K > 65535 || (K > 0 && !d) || !out_nblk) return false;
-    uint64_t tot = 0;
-    for (int t = 0; t < K; ++t) {
-        if (d[t].V < 0 || d[t].D < 0 || d[t].L < 0 || d[t].B < 0) return false;
-        if (d[t].D == 0 || (is_bwd ? d[t].V == 0 : d[t].B == 0)) continue;
-        uint64_t ct = ((uint64_t)d[t].D + 63ULL) / 64ULL;
-        if (!is_bwd && (ct > 65535ULL || (uint64_t)d[t].B > (uint64_t)UINT32_MAX)) return false;
-        uint64_t cnt = is_bwd ? ct : (uint64_t)d[t].B * ct;
-        if (cnt > (uint64_t)INT32_MAX || tot > (uint64_t)INT32_MAX - cnt) return false;
-        if (blk) {
-            if (is_bwd) { for (uint64_t i = 0; i < ct; ++i) blk[tot + i] = ((uint64_t)(uint32_t)t << 32) | i; }
-            else { for (uint64_t b = 0, p = tot; b < (uint64_t)d[t].B; ++b) for (uint64_t c = 0; c < ct; ++c) blk[p++] = ((uint64_t)(uint16_t)t << 48) | ((uint64_t)(uint16_t)c << 32) | (uint32_t)b; }
-        }
-        tot += cnt;
-    }
-    *out_nblk = (uint32_t)tot; if (out_gy) *out_gy = 1u;
+    if (K < 0 || (K > 0 && !d) || !out_nblk) return false;
+    int64_t dl = (int64_t)((size_t)K * sizeof(*d)), bw = is_bwd ? 1 : 0;
+    int64_t n = w5a_cp_emb_blk((const uint8_t *)d, dl, K, bw, NULL, 0);
+    if (n < 0 || (blk && n > 0 && w5a_cp_emb_blk((const uint8_t *)d, dl, K, bw, (uint8_t *)blk, n * 8) < 0)) return false;
+    *out_nblk = (uint32_t)n; if (out_gy) *out_gy = 1u;
     return true;
 }
 
 __attribute__((unused))
 static bool rt_plan_rwad_multi_build_blk(const RtPlanRwadMultiDesc *d, int K, uint64_t *blk, uint32_t *out_nblk) {
     if (K < 0 || (K > 0 && !d) || !out_nblk) return false;
-    uint64_t tot = 0;
-    for (int t = 0; t < K; ++t) {
-        if (d[t].V < 0 || d[t].D < 0) return false;
-        if (d[t].V == 0 || d[t].D == 0) continue;
-        uint64_t ng = ((uint64_t)d[t].V + 3ULL) / 4ULL;
-        if (ng > (uint64_t)UINT32_MAX || tot > (uint64_t)UINT32_MAX - ng) return false;
-        if (blk) { for (uint64_t g = 0; g < ng; ++g) blk[tot + g] = ((uint64_t)(uint32_t)t << 32) | g; }
-        tot += ng;
-    }
-    *out_nblk = (uint32_t)tot;
+    int64_t dl = (int64_t)((size_t)K * sizeof(*d)), n = w5a_cp_rwad_blk((const uint8_t *)d, dl, K, NULL, 0);
+    if (n < 0 || (blk && n > 0 && w5a_cp_rwad_blk((const uint8_t *)d, dl, K, (uint8_t *)blk, n * 8) < 0)) return false;
+    *out_nblk = (uint32_t)n;
     return true;
 }
 
@@ -2027,13 +2029,7 @@ static bool rt_cuda_launch_rwad_multi_dev(RtState *st, CUfunction fn, CUdevicept
 
 static inline uint32_t rt_plan_philox4x32_u32(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
                                               uint32_t k0, uint32_t k1) {
-    for (int r = 0; r < 10; ++r) {
-        uint64_t p0 = (uint64_t)UINT32_C(0xD2511F53) * c0, p1 = (uint64_t)UINT32_C(0xCD9E8D57) * c2;
-        c0 = (uint32_t)(p1 >> 32) ^ c1 ^ k0; c1 = (uint32_t)p1;
-        c2 = (uint32_t)(p0 >> 32) ^ c3 ^ k1; c3 = (uint32_t)p0;
-        k0 += UINT32_C(0x9E3779B9); k1 += UINT32_C(0xBB67AE85);
-    }
-    return c0;
+    return (uint32_t)w5a_cp_philox(c0, c1, c2, c3, k0, k1);
 }
 
 static inline uint16_t rt_plan_f32_to_f16_sr(float f, uint32_t rnd) {
@@ -2055,15 +2051,26 @@ static inline uint16_t rt_plan_f32_to_f16_sr(float f, uint32_t rnd) {
     return (uint16_t)(s16 | (uint16_t)q);
 }
 
+static inline float rt_plan_emb_ld_fp(uint64_t ptr, int64_t idx, uint64_t dt_code) {
+    if (dt_code == 1ULL) return rt_f16_to_f32(((const uint16_t *)(uintptr_t)ptr)[idx]);
+    if (dt_code == 2ULL) return rt_bf16_to_f32(((const uint16_t *)(uintptr_t)ptr)[idx]);
+    return ((const float *)(uintptr_t)ptr)[idx];
+}
+
+static inline void rt_plan_emb_st_fp(uint64_t ptr, int64_t idx, float v, uint64_t dt_code) {
+    if (dt_code == 1ULL) ((uint16_t *)(uintptr_t)ptr)[idx] = rt_f32_to_f16(v);
+    else if (dt_code == 2ULL) ((uint16_t *)(uintptr_t)ptr)[idx] = rt_f32_to_bf16(v);
+    else ((float *)(uintptr_t)ptr)[idx] = v;
+}
+
 __attribute__((unused))
 static void rt_cpu_emb_bag_multi_f32(const RtPlanEmbMultiDesc *d, int K) {
     for (int ti = 0; ti < K; ++ti) {
         const RtPlanEmbMultiDesc *t = &d[ti];
         if (t->B <= 0 || t->D <= 0) continue;
-        const float *tbl = (const float *)(uintptr_t)t->p0, *wt = (const float *)(uintptr_t)t->p_w;
-        float *out = (float *)(uintptr_t)t->p_out;
         bool mean = (t->flags & RT_PLAN_EMB_F_MEAN) != 0, hw = (t->flags & RT_PLAN_EMB_F_HAS_W) != 0;
         bool i64 = (t->flags & RT_PLAN_EMB_F_IDX_I64) != 0, o64 = (t->flags & RT_PLAN_EMB_F_OFF_I64) != 0;
+        uint64_t p0_dt = (t->flags >> 4) & 3ULL, out_dt = (t->flags >> 6) & 3ULL, w_dt = (t->flags >> 8) & 3ULL;
         for (int64_t b = 0; b < t->B; ++b) {
             int64_t s = o64 ? ((const int64_t *)(uintptr_t)t->p_offs)[b] : ((const int32_t *)(uintptr_t)t->p_offs)[b];
             int64_t e = o64 ? ((const int64_t *)(uintptr_t)t->p_offs)[b + 1] : ((const int32_t *)(uintptr_t)t->p_offs)[b + 1];
@@ -2072,11 +2079,11 @@ static void rt_cpu_emb_bag_multi_f32(const RtPlanEmbMultiDesc *d, int K) {
                 if (s >= 0 && e <= t->L && s < e) {
                     for (int64_t p = s; p < e; ++p) {
                         int64_t ix = i64 ? ((const int64_t *)(uintptr_t)t->p_vals)[p] : ((const int32_t *)(uintptr_t)t->p_vals)[p];
-                        if (ix >= 0 && ix < t->V) { float v = tbl[ix * t->D + c]; if (hw) v *= wt[p]; acc += v; }
+                        if (ix >= 0 && ix < t->V) { float v = rt_plan_emb_ld_fp(t->p0, ix * t->D + c, p0_dt); if (hw) v *= rt_plan_emb_ld_fp(t->p_w, p, w_dt); acc += v; }
                     }
                     if (mean && (e - s) > 1) acc *= (1.0f / (float)(e - s));
                 }
-                out[b * t->D + c] = acc;
+                rt_plan_emb_st_fp(t->p_out, b * t->D + c, acc, out_dt);
             }
         }
     }
@@ -2086,10 +2093,10 @@ __attribute__((unused))
 static void rt_cpu_emb_bag_bwd_multi_f32(const RtPlanEmbMultiDesc *d, int K) {
     for (int ti = 0; ti < K; ++ti) {
         const RtPlanEmbMultiDesc *t = &d[ti];
-        const float *dout = (const float *)(uintptr_t)t->p0, *wt = (const float *)(uintptr_t)t->p_w;
-        float *dtbl = (float *)(uintptr_t)t->p_out;
         bool mean = (t->flags & RT_PLAN_EMB_F_MEAN) != 0, hw = (t->flags & RT_PLAN_EMB_F_HAS_W) != 0;
         bool i64 = (t->flags & RT_PLAN_EMB_F_IDX_I64) != 0, o64 = (t->flags & RT_PLAN_EMB_F_OFF_I64) != 0;
+        uint64_t p0_dt = (t->flags >> 4) & 3ULL, w_dt = (t->flags >> 8) & 3ULL;
+        float *dtbl = (float *)(uintptr_t)t->p_out; /* exact f32 accumulators */
         if (t->V > 0 && t->D > 0) memset(dtbl, 0, (size_t)t->V * (size_t)t->D * sizeof(float));
         if (t->V <= 0 || t->D <= 0 || t->L <= 0 || t->B <= 0) continue;
         for (int64_t b = 0; b < t->B; ++b) {
@@ -2100,9 +2107,9 @@ static void rt_cpu_emb_bag_bwd_multi_f32(const RtPlanEmbMultiDesc *d, int K) {
             for (int64_t p = s; p < e; ++p) {
                 int64_t ix = i64 ? ((const int64_t *)(uintptr_t)t->p_vals)[p] : ((const int32_t *)(uintptr_t)t->p_vals)[p];
                 if (ix < 0 || ix >= t->V) continue;
-                float pw = hw ? wt[p] : 1.0f;
+                float pw = hw ? rt_plan_emb_ld_fp(t->p_w, p, w_dt) : 1.0f;
                 for (int64_t c = 0; c < t->D; ++c) {
-                    float g = dout[b * t->D + c]; if (mean && (e - s) > 1) g *= inv; if (hw) g *= pw;
+                    float g = rt_plan_emb_ld_fp(t->p0, b * t->D + c, p0_dt); if (mean && (e - s) > 1) g *= inv; if (hw) g *= pw;
                     dtbl[ix * t->D + c] += g;
                 }
             }

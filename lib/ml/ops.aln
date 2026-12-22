@@ -1004,8 +1004,8 @@
       (cond
         ((not (fx= (ten/tensor-rank table) 2))
          (error "t-embedding-bag: table must have rank 2 (V, D)"))
-        ((not (or (eq dt 'f32) (eq dt 'f64)))
-         (error "t-embedding-bag: table must have f32 or f64 dtype"))
+        ((not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'f16) (eq dt 'bf16)))
+         (error "t-embedding-bag: table must have f32, f64, f16, or bf16 dtype"))
         ((or (not (fx= (ten/tensor-rank values) 1)) (not (int-index-dtype-p vdt)))
          (error "t-embedding-bag: values must be 1D i32/i64"))
         ((or (not (fx= (ten/tensor-rank offsets) 1)) (not (int-index-dtype-p odt)) (fx< (car osh) 2))
@@ -1038,8 +1038,8 @@
       (cond
         ((not (fx= (ten/tensor-rank grad-out) 2))
          (error "t-embedding-bag-bwd: grad-out must have rank 2 (B, D)"))
-        ((not (or (eq dt 'f32) (eq dt 'f64)))
-         (error "t-embedding-bag-bwd: grad-out must have f32 or f64 dtype"))
+        ((not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'f16) (eq dt 'bf16)))
+         (error "t-embedding-bag-bwd: grad-out must have f32, f64, f16, or bf16 dtype"))
         ((or (not (fx= (ten/tensor-rank values) 1)) (not (int-index-dtype-p vdt)))
          (error "t-embedding-bag-bwd: values must be 1D i32/i64"))
         ((or (not (fx= (ten/tensor-rank offsets) 1)) (not (int-index-dtype-p odt))

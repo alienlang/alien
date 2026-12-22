@@ -446,20 +446,24 @@
 ;; C-ABI export: dlp_as_can_direct_output_op.
 (export-c "dlp_as_can_direct_output_op" dlp-can-direct-output-op ((k i32)) -> i32)
 
-;; Scans plan op kinds[0..n-ops) and accumulates module-need bitmask (1=ops, 2=recsys, 4=bmm_ex).
+;; Scans plan op kinds[0..n-ops) and accumulates module-need bitmask (1=ops, 2=recsys, 4=bmm_ex, 8=optim).
 (def- classify-ops-loop ((kinds int) (i i64) (n i64) (mask i64)) -> i64 !ffi
   (if (fx>= i n)
     mask
     (let* ((k (ffi-read-i32 kinds (fx* i 4)))
-           (b0 (if (or (fx= k 15) (fx= k 16) (fx= k 17) (fx= k 18) (fx= k 19) (fx= k 21) (fx= k 22)) 1 0))
+           (b0 (if (or (fx= k 15) (fx= k 16) (fx= k 17) (fx= k 18) (fx= k 19) (fx= k 21) (fx= k 22)
+                       (fx= k 54) (fx= k 55) (fx= k 56))
+                 1
+                 0))
            (b1 (if (or (fx= k 41) (fx= k 26) (fx= k 27) (fx= k 28) (fx= k 24) (fx= k 25)
                        (fx= k 29) (fx= k 30) (fx= k 32) (fx= k 20) (fx= k 43))
                  2
                  0))
-           (b2 (if (fx= k 11) 4 0)))
-      (classify-ops-loop kinds (fx+ i 1) n (fxor mask (fxor b0 (fxor b1 b2)))))))
+           (b2 (if (fx= k 11) 4 0))
+           (b3 (if (or (fx= k 50) (fx= k 51) (fx= k 52)) 8 0)))
+      (classify-ops-loop kinds (fx+ i 1) n (fxor mask (fxor b0 (fxor b1 (fxor b2 b3))))))))
 
-;; Classifies plan op kinds into bitmask (bit0=need_ops, bit1=need_recsys, bit2=need_bmm_ex).
+;; Classifies plan op kinds into bitmask (bit0=need_ops, bit1=need_recsys, bit2=need_bmm_ex, bit3=need_optim).
 (def dlp-classify-plan-ops ((kinds int) (n-ops i64)) -> i64 !ffi
   (if (or (u64= kinds (u64 0)) (fx<= n-ops 0))
     0
