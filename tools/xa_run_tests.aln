@@ -1784,7 +1784,7 @@
     (xrt-lib-cmd-jobs repo env wd (exp-manifest/xrt-compression-manifest) nil)))
 
 ;; Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
-(def xrt-mt-ml-jobs (cfg)
+(def xrt-mt-ml-jobs (cfg) (!fs-ro !exec)
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
