@@ -1,6 +1,6 @@
 # Mobile Media Benchmark and Oracle Job
 
-The Wave 1 harness of the [mobile media design](../../docs/ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves):
+The Wave 1 harness of the [mobile media design](../../docs/designs/media/alien-mobile-media-design.md#102-waves):
 
 - pinned C reference arms and the frozen W1 scored set;
 - the differential oracle job with its divergence manifest;

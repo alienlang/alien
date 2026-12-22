@@ -1,6 +1,6 @@
 # AlienOS Unified AArch64 (`examples/alien_os/unified_a64/`)
 
-Dual-tier AArch64 bring-up for AlienOS Capstone (`CAPSTONE-A64-V1`), implementing [`docs/ALIEN-OS-UNIFIED-A64-DESIGN.md`](../../../docs/ALIEN-OS-UNIFIED-A64-DESIGN.md).
+Dual-tier AArch64 bring-up for AlienOS Capstone (`CAPSTONE-A64-V1`), implementing [`docs/designs/os/alien-os-unified-a64-design.md`](../../../docs/designs/os/alien-os-unified-a64-design.md).
 
 ## Layout
 

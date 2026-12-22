@@ -1,6 +1,6 @@
 # AlienTouch clean compilation benchmarks
 
-[Results](results_clean_aot_compile.json) and [native codegen guide](../../docs/TOUCH-NATIVE-CODEGEN.md#clean-aot-compile-time-zero-hot-reload-and-real-app-stripped-binary-sizes).
+[Results](results_clean_aot_compile.json) and [native codegen guide](../../docs/designs/touch/touch-native-codegen.md#clean-aot-compile-time-zero-hot-reload-and-real-app-stripped-binary-sizes).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/touch-clean-aot-dark.svg">

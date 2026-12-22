@@ -148,13 +148,17 @@
         ((fx= b 124) (md-table-sep-loop s (fx+ i 1) n dashes (fx+ pipes 1)))
         ((or (fx= b 58) (fx= b 32) (fx= b 9)) (md-table-sep-loop s (fx+ i 1) n dashes pipes)) (t nil)))))
 ;; True when a Markdown added line introduces a GFM pipe table separator or HTML <table>. For README.md, `<table` is validated contextually on the full blob (mirroring sync_doc_tables.aln 1-for-1).
-(def- md-table-line-p ((ln str) (is-readme bool)) -> bool (let* ((t0 (s/trim ln)) (lo (ascii-lower t0)))
-    (or (and (not is-readme) (s/contains lo "<table")) (md-table-sep-loop t0 0 (len t0) 0 0))))
-;; True when byte `b` is HTML ASCII whitespace (` `, `\t`, `\r`, `\f`, `\n`).
 (def- html-ws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 12) (fx= b 10)))
 ;; True when lowercased `lo` has HTML tag `tag` at index `lt` followed by '>', '/', HTML whitespace, or EOL.
 (def- html-tag-at-p ((lo str) (lt i64) (n i64) (tag str)) -> bool (let ((tlen (len tag))) (and (fx<= (fx+ lt tlen) n) (equal (sub lo lt (fx+ lt tlen)) tag)
          (or (fx= (fx+ lt tlen) n) (let ((c (at lo (fx+ lt tlen)))) (or (fx= c 62) (fx= c 47) (html-ws-p c)))))))
+;; Strictly fail-closed HTML table tag detector (matches `<table` followed by '>', '/', whitespace, or EOL anywhere on the line; ignores non-HTML `<table_dir>` placeholders and is immune to backtick/HTML-block/attribute-quote bypasses).
+(def- html-table-raw-loop ((lo str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil)
+    ((and (fx= (at lo i) 60) (html-tag-at-p lo i n "<table")) t)
+    (t (html-table-raw-loop lo (fx+ i 1) n))))
+(def- md-table-line-p ((ln str) (is-readme bool)) -> bool (let* ((t0 (s/trim ln)) (lo (ascii-lower t0)))
+    (or (and (not is-readme) (html-table-raw-loop lo 0 (len lo))) (md-table-sep-loop t0 0 (len t0) 0 0))))
 ;; True when byte `b` is an ASCII letter ('a'..'z' or 'A'..'Z').
 (def- ascii-alpha-p ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
 ;; Advances past an HTML tag name in `lo[i..n)` until whitespace, '>', '/', or EOL.
@@ -620,6 +624,45 @@
     (or (s/ends-with p ".aln") (s/ends-with lo ".lean") (s/starts-with lo "lib/") (s/starts-with lo "bench/verify/")
         (frozen-convertible-non-aln-p p) (s/starts-with lo "bench/perf_guard/") (bench-data-doc-p p) (s/ends-with lo ".md"))))
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!): binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
+(def- kebab-stem-ok-loop ((s str) (i i64) (n i64) (prev-dash bool)) -> bool
+  (if (fx>= i n) (not prev-dash)
+    (let ((c (at s i)))
+      (cond ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))) (kebab-stem-ok-loop s (fx+ i 1) n nil))
+        ((and (fx= c 45) (fx> i 0) (not prev-dash)) (kebab-stem-ok-loop s (fx+ i 1) n t))
+        (t nil)))))
+(def- kebab-md-name-p ((bn str)) -> bool
+  (and (s/ends-with bn ".md") (fx> (len bn) 3) (kebab-stem-ok-loop bn 0 (fx- (len bn) 3) nil)))
+(def- has-version-seg-loop ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx> (fx+ i 3) n) nil)
+    ((and (fx= (at s i) 45) (fx= (at s (fx+ i 1)) 118) (let ((d (at s (fx+ i 2)))) (and (fx>= d 48) (fx<= d 57)))) t)
+    (t (has-version-seg-loop s (fx+ i 1) n))))
+(def- design-domain-ok-p ((d str)) -> bool
+  (equal-any-p d (list "audio" "compiler" "crypto" "db" "games" "media" "ml" "os" "touch" "web")))
+(def- doc-root-violation-msg ((p str)) -> str
+  (let ((lo (ascii-lower p)))
+    (if (or (not (s/starts-with lo "docs/")) (not (s/ends-with lo ".md"))) ""
+      (let ((rest (sub p 5 (len p))))
+        (cond ((or (equal p "docs/README.md") (equal p "docs/CHANGELOG.md") (equal p "docs/designs/README.md")
+                   (equal p "docs/agents/README.md") (equal p "docs/rendered/README.md")
+                   (s/starts-with p "docs/rendered/") (s/starts-with p "docs/changelog/") (s/starts-with p "docs/agents/")) "")
+          ((s/starts-with p "docs/designs/")
+           (let* ((subp (sub p 13 (len p))) (sl (bytes-find-byte-in subp 0 (len subp) 47)))
+             (if (fx<= sl 0) (cat "design doc must live under docs/designs/<domain>/<kebab>.md: " p)
+               (let ((dom (sub subp 0 sl)) (bn (sub subp (fx+ sl 1) (len subp))))
+                 (cond ((s/contains bn "/") (cat "nested subfolder under docs/designs/<domain>/ forbidden: " p))
+                   ((not (design-domain-ok-p dom)) (cat "unknown docs/designs/ domain '" dom "' in: " p))
+                   ((not (kebab-md-name-p bn)) (cat "non-kebab-case design doc filename (use lowercase kebab-case .md): " p))
+                   (t ""))))))
+          ((s/contains rest "/") (cat "unrecognized docs/ subfolder (use docs/designs/<domain>/ for design specs or docs/<kebab>.md for canonical guides): " p))
+          ((not (kebab-md-name-p rest))
+           (cat "top-level docs/*.md must use lowercase kebab-case .md (except README.md/CHANGELOG.md): " p))
+          ((or (s/starts-with rest "wave") (s/starts-with rest "phase")
+               (s/ends-with rest "-design.md") (s/ends-with rest "-addendum.md") (s/ends-with rest "-plan.md")
+               (s/ends-with rest "-audit.md") (s/ends-with rest "-audit-scope.md") (s/ends-with rest "-spec.md")
+               (s/contains rest "-wave") (s/contains rest "-phase")
+               (has-version-seg-loop rest 0 (len rest)))
+           (cat "point-in-time/versioned design doc forbidden at docs/ root (place under docs/designs/<domain>/): " p))
+          (t ""))))))
 (def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (errs (list str))) -> (list str)
   (if (null paths) errs (let* ((p (car paths)) (e1 (if (binary-blob-p p) (cons (cat "binary blob forbidden in git: " p) errs) errs)) (has-m (has modes p))
            (mode (if has-m (get modes p) "")) (e1b (if (not has-m) (cons (cat "cannot verify git file mode (fail-closed) for: " p) e1) e1))
@@ -630,9 +673,11 @@
                        e2)) (cons (cat "cannot read git blob " head-sha ":" p " for LOC check") e2)) e2))
            (e4 (if (and (equal p "README.md") has-m (not is-sym)) (if (has blobs p) (check-readme-tables (s/split-lines (get blobs p)) e3)
                    (cons (cat "cannot read git blob " head-sha ":README.md for table check") e3)) e3))
+           (dmsg (doc-root-violation-msg p))
+           (e4b (if (fx> (len dmsg) 0) (cons dmsg e4) e4))
            (e5 (if (and (bench-data-doc-p p) has-m (not is-sym)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
-                     (cons (cat "binary/non-UTF-8/control byte forbidden in exempt bench data/doc blob: " p) e4) e4)
-                   (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4)) e4)))
+                     (cons (cat "binary/non-UTF-8/control byte forbidden in exempt bench data/doc blob: " p) e4b) e4b)
+                   (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4b)) e4b)))
       (check-blob-paths-loop head-sha (cdr paths) modes blobs e5))))
 ;; Verifies `bench/perf_guard/budgets.json` exists as a regular Git blob (`100644`/`100755`, NOT symlink `120000`) at commit `rev-sha` (or staged index when `rev-sha == ""`). Returns t iff verified regular blob.
 (def- verify-regular-budget-blob-p ((rev-sha str)) -> bool (!io !fs-ro !exec !try)
@@ -988,19 +1033,52 @@
 (def- check-budget-struct-one ((sha str) (pol any) (pol-ok bool) (pt (vec any)) (ct (vec any)) (pbr-map (map str str)) (used-pbr (map str bool))
                                (del-set (map str bool)) (wl-set (map str bool)) (ren-map (map str str))
                                (pc-map (map str any)) (ma-waived (map str bool)) (ma-pfields (map str bool)) (has-3llm bool)
-                               (bud-raised bool) (errs (list str))) -> (vec any) (let* ((pr (at pt 4)) (cr (at ct 4))
-         (ps (js/jget-str pr "schema" "")) (cs (js/jget-str cr "schema" ""))
+                               (bud-raised bool) (errs (list str))) -> (vec any)
+  (let* ((pr (at pt 4))
+         (cr (at ct 4))
+         (ps (js/jget-str pr "schema" ""))
+         (cs (js/jget-str cr "schema" ""))
          (e0 (if (and (equal ps "alien-perf-guard/v3") (not (equal cs "alien-perf-guard/v3")))
                (cons (cat "commit " sha ": budgets.json schema downgraded from " ps " to " cs) errs) errs))
-         (ptol (js/jget-map pr "tolerance_bp" (make-map))) (ctol (js/jget-map cr "tolerance_bp" (make-map)))
+         (ptol (js/jget-map pr "tolerance_bp" (make-map)))
+         (ctol (js/jget-map cr "tolerance_bp" (make-map)))
          (cats (list "compile_insns" "runtime_insns" "cycles" "branches" "branch_misses" "cachegrind" "size" "mem" "rss" "wall" "invariant"))
          (e1 (check-tol-struct-loop sha cats ptol ctol e0))
-         (pflr (js/jget-map pr "ratchet_floor_bp" (make-map))) (cflr (js/jget-map cr "ratchet_floor_bp" (make-map)))
-         (fl-r (check-floor-struct-loop sha cats pflr cflr pbr-map used-pbr bud-raised e1)) (u1 (at fl-r 0)) (br1 (at fl-r 1)) (e2 (at fl-r 2))
-         (pwl (js/jget-map pr "workloads" (make-map))) (cwl (js/jget-map cr "workloads" (make-map)))
-         (e3 (check-wl-struct-loop sha (map-keys pwl) pwl cwl del-set wl-set e2))
-         (e4 (check-int-sec-presence sha pol pol-ok "sizes" "budgets." (at pt 1) (js/jget-map cr "sizes" (make-map)) del-set pc-map ma-waived ma-pfields has-3llm e3))
-         (e5 (check-prof-struct-loop sha pol pol-ok (at pt 3) (at ct 3) (at ct 5) del-set ren-map pc-map ma-waived ma-pfields has-3llm (make-map) e4))) (vec u1 br1 e5)))
+         (pflr (js/jget-map pr "ratchet_floor_bp" (make-map)))
+         (cflr (js/jget-map cr "ratchet_floor_bp" (make-map)))
+         (fl-r (check-floor-struct-loop sha cats pflr cflr pbr-map used-pbr bud-raised e1))
+         (u1 (at fl-r 0))
+         (br1 (at fl-r 1))
+         (e2 (at fl-r 2))
+         (pwl (js/jget-map pr "workloads" (make-map)))
+         (cwl (js/jget-map cr "workloads" (make-map))))
+    (->> (check-wl-struct-loop sha (map-keys pwl) pwl cwl del-set wl-set e2)
+      (check-int-sec-presence sha
+        pol
+        pol-ok
+        "sizes"
+        "budgets."
+        (at pt 1)
+        (js/jget-map cr "sizes" (make-map))
+        del-set
+        pc-map
+        ma-waived
+        ma-pfields
+        has-3llm)
+      (check-prof-struct-loop sha
+        pol
+        pol-ok
+        (at pt 3)
+        (at ct 3)
+        (at ct 5)
+        del-set
+        ren-map
+        pc-map
+        ma-waived
+        ma-pfields
+        has-3llm
+        (make-map))
+      (vec u1 br1))))
 ;; Checks `tolerance_bp` keys (never waivable: rejects non-int, negative, ceiling breach, or increase).
 (def- check-tol-struct-loop ((sha str) (cs (list str)) (pm any) (cm any) (errs (list str))) -> (list str) (if (null cs) errs
     (let* ((c (car cs)) (bv (if (and (mapp pm) (has pm c) (fixnump (get pm c))) (get pm c) (def-tol-bp c)))
@@ -1795,7 +1873,7 @@
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6-luna (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
-         (f9 (st-chk-legacy-archive (st-chk-tradeoff f8)))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff f8b)))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
 ;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.
 (def- st-chk-cat-enroll ((fails i64)) -> i64 !io
   (let* ((base-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\")))\n")

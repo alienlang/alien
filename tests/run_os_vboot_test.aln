@@ -2,7 +2,7 @@
 ;;; tests/run_os_vboot_test.aln -- AlienOS boot control (AOSC): codec, scan, selection, BCB-RESET, steps and crash cuts
 ;;;
 ;;; Verifies lib/os_boot_ctl.aln, lib/os_keystore_be.aln and lib/os_keystore_sim.aln (track bpk-3,
-;;; docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 6.2 step 7, 6.6, 7.2, 7.3, 7.4, 7.5, 8.1, 8.6 and Appendix B.7):
+;;; docs/designs/os/alien-os-boot-pkg-keystore-design.md Sections 6.2 step 7, 6.6, 7.2, 7.3, 7.4, 7.5, 8.1, 8.6 and Appendix B.7):
 ;;;   1. Appendix C items 10 and 18: the demo record and the reset record decode, re-encode byte for byte and carry
 ;;;      their CRCs; R_c computed from the demo envelopes equals item 18, its Stage 1 step 7 successor equals the item
 ;;;      18 successor, and the flag-only mutation is not a legal successor.
@@ -62,7 +62,7 @@
 
 ;; The Appendix C fenced blocks of the design document, as raw bytes.
 (def- appc-blocks () -> (list str) (!io !fs-ro)
-  (let* ((doc (read-file "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md"))
+  (let* ((doc (read-file "docs/designs/os/alien-os-boot-pkg-keystore-design.md"))
          (a (string-find doc "\n## Appendix C" 0)) (b (string-find doc "\n## Appendix D" a)))
     (if (or (fx< a 0) (fx< b 0)) nil (unhex-all (fenced (s/split-lines (sub doc a b)) nil "" nil) nil))))
 

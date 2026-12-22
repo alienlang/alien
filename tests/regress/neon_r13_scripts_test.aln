@@ -859,7 +859,7 @@
                   "cp \"$root/bench/crypto/results.json\" \"$dst/bench/crypto/results.json\"; "
                   "cp \"$root/bench/touch/gen_clean_aot_chart.aln\" \"$dst/bench/touch/gen_clean_aot_chart.aln\"; "
                   "cp \"$root/bench/touch/results_clean_aot_compile.json\" \"$dst/bench/touch/results_clean_aot_compile.json\"; "
-                  "cp \"$root/docs/ML-GUIDE.md\" \"$dst/docs/ML-GUIDE.md\"; "
+                  "cp \"$root/docs/ml.md\" \"$dst/docs/ml.md\"; "
                   "cp \"$root/README.md\" \"$dst/README.md\"; "
                   "cp \"$root/docs/benchmarks.md\" \"$dst/docs/benchmarks.md\"; "
                   "cp \"$root/docs/concurrency-guide.md\" \"$dst/docs/concurrency-guide.md\"")
@@ -871,7 +871,7 @@
          (r-cmp
            (r13-sh
              (cat "set -eu; root=$1; dst=$2; "
-                  "for f in README.md docs/benchmarks.md docs/concurrency-guide.md docs/ML-GUIDE.md "
+                  "for f in README.md docs/benchmarks.md docs/concurrency-guide.md docs/ml.md "
                   "docs/assets/bench-compile-time.svg docs/assets/bench-steady-state.svg "
                   "docs/assets/bench-concurrency.svg docs/assets/bench-ml.svg docs/assets/bench-ml-inference.svg "
                   "docs/assets/bench-ml-a100.svg docs/assets/bench-db.svg docs/assets/bench-web.svg docs/assets/bench-dw.svg "
@@ -1830,7 +1830,7 @@
                        "- See [Docs](docs/README.md).\n")))
          (_wdr1 (write-file (cat repo "/docs/README.md")
                   "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (4 core modules plus 1 opt-in ACR modules).\n"))
-         (_wac1 (write-file (cat repo "/docs/ACR.md")
+         (_wac1 (write-file (cat repo "/docs/acr.md")
                   "# ACR\n\n- Modules (`src/`, 1 of 5 `COMPILER_MODULES`).\n"))
          (_wcl1 (write-file (cat repo "/docs/cli-and-tooling.md")
                   "# CLI\n\n- Re-assembles from the 4 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
@@ -1845,7 +1845,7 @@
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] README.md:4: stale core compiler module count '4'")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale core compiler module count '4'")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale ACR compiler module count '1'")
-                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/ACR.md:3: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/acr.md:3: stale ACR compiler module count '1'")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/cli-and-tooling.md:3: stale compiler module count '4'")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:3: stale compiler module count '4'")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:4: stale compiler module count '4'")
@@ -1864,7 +1864,7 @@
                        "- See [Docs](docs/README.md).\n")))
          (_wdr2 (write-file (cat repo "/docs/README.md")
                   "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (3 core modules plus 2 opt-in ACR modules).\n"))
-         (_wac2 (write-file (cat repo "/docs/ACR.md")
+         (_wac2 (write-file (cat repo "/docs/acr.md")
                   "# ACR\n\n- Modules (`src/`, 2 of 5 `COMPILER_MODULES`).\n"))
          (_wcl2 (write-file (cat repo "/docs/cli-and-tooling.md")
                   "# CLI\n\n- Re-assembles from the 5 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
@@ -1905,9 +1905,9 @@
                  "# Docs\n\n- [DB Guide](ALIEN-DB-GUIDE.md)\n- [DB Design](ALIEN-DB-DESIGN.md)\n"))
          (_wrm (write-file (cat repo "/README.md")
                  "# Demo\n\nSee [Docs](docs/README.md).\n"))
-         (_wdes (write-file (cat repo "/docs/ALIEN-DB-DESIGN.md")
+         (_wdes (write-file (cat repo "/docs/designs/db/alien-db-design.md")
                   "# AlienDB Design\n\nWave 14, Phase 6, and Cycle 10 design history stay allowed here.\n"))
-         (_wbad (write-file (cat repo "/docs/ALIEN-DB-GUIDE.md")
+         (_wbad (write-file (cat repo "/docs/db.md")
                   (cat "# AlienDB Guide\n\n"
                        "Added in Wave 14 for WAL tuning.\n"
                        "Hardened in Phase 6 benchmarks.\n"
@@ -1919,15 +1919,15 @@
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (e-bad (nth 2 r-bad))
          (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
-                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:3: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
-                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:4: sprint/wave label 'Phase 6' in user guide prose (describe only the latest state per AGENTS.md)")
-                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:5: sprint/wave label 'Cycle 10' in user guide prose (describe only the latest state per AGENTS.md)")
-                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:7: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
-                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:9: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
-                              (not (r13-contains e-bad "docs/ALIEN-DB-DESIGN.md")))
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/db.md:3: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/db.md:4: sprint/wave label 'Phase 6' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/db.md:5: sprint/wave label 'Cycle 10' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/db.md:7: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/db.md:9: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (not (r13-contains e-bad "docs/designs/db/alien-db-design.md")))
                "sync-doc-hygiene [GUIDE-TIMELESS] catches Wave/Phase/Cycle prose including inside BENCH blocks and '<a ... Wave 14 >' while skipping design docs"
                (cat (nth 1 r-bad) e-bad)))
-         (_wok (write-file (cat repo "/docs/ALIEN-DB-GUIDE.md")
+         (_wok (write-file (cat repo "/docs/db.md")
                  (cat "# AlienDB Guide\n\n"
                       "Artifact `results_wasm_wal_w14.json` and inline `Wave 14` / `Phase 6` / `Cycle 10` stay allowed.\n\n"
                       "<img src=\"a.svg\" alt=\"Wave 14 > 0\" width=\"440\">\n\n"
@@ -1989,7 +1989,7 @@
                      "- **ML (`lib/ml/`, 2 modules)**\n"
                      "- **OS (`lib/os*.aln`, **1** modules)**\n"
                      "- Overflow (`lib/ml/`, 999999999999999999999999 modules)\n")))
-         (_mg (write-file (cat repo "/docs/ML-GUIDE.md")
+         (_mg (write-file (cat repo "/docs/ml.md")
                 "# ML\n\n- Library (`lib/ml/`, 2 `.aln` modules total)\n"))
          (_ag (write-file (cat repo "/AGENTS.md")
                 "# Agents\n\n- All 4 compiler modules (the 3 core modules and the 1 opt-in ACR modules)\n"))
@@ -2002,7 +2002,7 @@
                               (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:4: stale `lib/db_mobile/` module count '5' (live lib/ has 2)")
                               (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:5: stale `lib/db_mobile/` module count '4' (live lib/ has 2)")
                               (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:6: stale `lib/db_mobile/` module count '6' (live lib/ has 2)")
-                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/ML-GUIDE.md:3: stale `lib/ml/` module count '2' (live lib/ has 3)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/ml.md:3: stale `lib/ml/` module count '2' (live lib/ has 3)")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale compiler module count '4'")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale core compiler module count '3'"))
                "sync-doc-hygiene catches stale subsystem module counts and AGENTS.md compiler module counts"
@@ -2023,7 +2023,7 @@
                       "<!-- (`lib/ml/`, 99 modules) -->\n\n"
                       "    (`lib/ml/`, 88 modules)\n\n"
                       "```md\n(`lib/ml/`, 77 modules)\n```\n")))
-         (_mg2 (write-file (cat repo "/docs/ML-GUIDE.md")
+         (_mg2 (write-file (cat repo "/docs/ml.md")
                  "# ML\n\n- Library (`lib/ml/`, 3 `.aln` modules total)\n"))
          (_ag2 (write-file (cat repo "/AGENTS.md")
                  "# Agents\n\n- All 3 compiler modules (the 2 core modules and the 1 opt-in ACR modules)\n"))
@@ -2138,7 +2138,7 @@
                          "- **9** theorems ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))\n"
                          "- **9 public (9 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)\n"
                          "- **1** public (**1** total) Layer-0 and **9** public (**9** total) extracted S1, unified_x64, and SMP proofs\n")))
-         (_ox-bad (write-file (cat repo "/docs/ALIEN-OS-FORMAL-EXTRACT.md")
+         (_ox-bad (write-file (cat repo "/docs/designs/os/alien-os-formal-extract.md")
                     "# OS Extract\n\n- (0 across S1, plus 9 in `UnifiedRefinementProofs.lean`: 9 public total).\n"))
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (e-bad (nth 2 r-bad))
@@ -2210,7 +2210,7 @@
                         "- **2 public (3 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)\n"
                         "- **1** public (**1** total) Layer-0 and **1** public (**2** total) extracted S1, unified_x64, and SMP proofs\n"
                         "<!-- **99 public (99 total)** Init-only Lean 4.36.0 AlienOS proofs -->\n")))
-         (_ox-ok (write-file (cat repo "/docs/ALIEN-OS-FORMAL-EXTRACT.md")
+         (_ox-ok (write-file (cat repo "/docs/designs/os/alien-os-formal-extract.md")
                    "# OS Extract\n\n- (0 across S1, plus 1 in `UnifiedRefinementProofs.lean`: 1 public total).\n"))
          (r-ok (r13-exec (list runner script "--root" repo "--check")))
          (_2 (r13-assert (fx= (nth 0 r-ok) 0)
@@ -2409,7 +2409,7 @@
                      "- **Total:**\n  - **Directory / Files:** `bench/verify/**/*.lean`\n"
                      "  - **Files:** **4**\n  - **Public Theorems:** **6**\n  - **Total Theorems:** **8**\n")))
          (_rm-b (write-file (cat repo "/README.md")
-                  "# Repo\n\n- [Media](docs/MEDIA-GUIDE.md), `9` public (`10` total) Lean 4 proofs.\n"))
+                  "# Repo\n\n- [Media](docs/media.md), `9` public (`10` total) Lean 4 proofs.\n"))
          (_dr-b (write-file (cat repo "/docs/README.md")
                   (cat "# Docs\n\n- [Verify](verification-and-security.md)\n- [CLI](cli-and-tooling.md)\n"
                        "- [Media](MEDIA-GUIDE.md): 9 public (10 total) Lean 4 proofs.\n"
@@ -2418,13 +2418,13 @@
                        "- [Fast](WHY-ALIEN-IS-FAST.md)\n")))
          (_cl-b (write-file (cat repo "/docs/cli-and-tooling.md")
                   "# CLI\n\n- **`make verify-os-ui`:**\n  - Verifies 2 modules (**9 public / 10 total** theorems).\n"))
-         (_mg-b (write-file (cat repo "/docs/MEDIA-GUIDE.md")
+         (_mg-b (write-file (cat repo "/docs/media.md")
                   "# Media\n\n- **9** public (**10** total) Lean 4 proofs.\n"))
-         (_wf-b (write-file (cat repo "/docs/WHY-ALIEN-IS-FAST.md")
+         (_wf-b (write-file (cat repo "/docs/why-alien-is-fast.md")
                   "# Fast\n\n- Zero-import decode-only Wasm32 SDK: backed by **9 public / 10 total** Lean 4 proofs.\n"))
-         (_dg-b (write-file (cat repo "/docs/ALIEN-OS-DESKTOP-GUIDE.md")
+         (_dg-b (write-file (cat repo "/docs/os-desktop.md")
                   "# Desktop\n\n  - **9** public theorems\n  - **10** total theorems\n"))
-         (_wd (write-file (cat repo "/docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md") "# Whole\n"))
+         (_wd (write-file (cat repo "/docs/designs/os/alien-os-proven-access-composed-design.md") "# Whole\n"))
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (eb (nth 2 r-bad))
          (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
@@ -2433,14 +2433,14 @@
                               (r13-contains eb "docs/README.md:6: stale AlienOS Desktop (verify-os-ui) public theorem count '9' (live has 2)")
                               (r13-contains eb "docs/README.md:7: stale AlienOS Whole-OS V1 public/total theorem count '9' (live has 2 public / 2 total)")
                               (r13-contains eb "docs/cli-and-tooling.md:4: stale AlienOS Desktop (verify-os-ui) public theorem count '9' (live has 2)")
-                              (r13-contains eb "docs/MEDIA-GUIDE.md:3: stale bench/verify/media/ total theorem count '10' (live has 3)")
-                              (r13-contains eb "docs/WHY-ALIEN-IS-FAST.md:3: stale bench/verify/media/ public theorem count '9' (live has 2)")
-                              (r13-contains eb "docs/ALIEN-OS-DESKTOP-GUIDE.md:3: stale AlienOS Desktop (verify-os-ui) public theorem count '9' (live has 2)")
-                              (r13-contains eb "docs/ALIEN-OS-DESKTOP-GUIDE.md:4: stale AlienOS Desktop (verify-os-ui) total theorem count '10' (live has 3)"))
+                              (r13-contains eb "docs/media.md:3: stale bench/verify/media/ total theorem count '10' (live has 3)")
+                              (r13-contains eb "docs/why-alien-is-fast.md:3: stale bench/verify/media/ public theorem count '9' (live has 2)")
+                              (r13-contains eb "docs/os-desktop.md:3: stale AlienOS Desktop (verify-os-ui) public theorem count '9' (live has 2)")
+                              (r13-contains eb "docs/os-desktop.md:4: stale AlienOS Desktop (verify-os-ui) total theorem count '10' (live has 3)"))
                "sync-doc-lean catches stale Mobile Media, AlienOS Desktop, and Whole-OS V1 counts"
                (cat (nth 1 r-bad) eb)))
          (_rm-o (write-file (cat repo "/README.md")
-                  "# Repo\n\n- [Media](docs/MEDIA-GUIDE.md), `2` public (`3` total) Lean 4 proofs.\n"))
+                  "# Repo\n\n- [Media](docs/media.md), `2` public (`3` total) Lean 4 proofs.\n"))
          (_dr-o (write-file (cat repo "/docs/README.md")
                   (cat "# Docs\n\n- [Verify](verification-and-security.md)\n- [CLI](cli-and-tooling.md)\n"
                        "- [Media](MEDIA-GUIDE.md): 2 public (3 total) Lean 4 proofs.\n"
@@ -2449,11 +2449,11 @@
                        "- [Fast](WHY-ALIEN-IS-FAST.md)\n")))
          (_cl-o (write-file (cat repo "/docs/cli-and-tooling.md")
                   "# CLI\n\n- **`make verify-os-ui`:**\n  - Verifies 2 modules (**2 public / 3 total** theorems).\n"))
-         (_mg-o (write-file (cat repo "/docs/MEDIA-GUIDE.md")
+         (_mg-o (write-file (cat repo "/docs/media.md")
                   "# Media\n\n- **2** public (**3** total) Lean 4 proofs.\n"))
-         (_wf-o (write-file (cat repo "/docs/WHY-ALIEN-IS-FAST.md")
+         (_wf-o (write-file (cat repo "/docs/why-alien-is-fast.md")
                   "# Fast\n\n- Zero-import decode-only Wasm32 SDK: backed by **2 public / 3 total** Lean 4 proofs.\n"))
-         (_dg-o (write-file (cat repo "/docs/ALIEN-OS-DESKTOP-GUIDE.md")
+         (_dg-o (write-file (cat repo "/docs/os-desktop.md")
                   "# Desktop\n\n  - **2** public theorems\n  - **3** total theorems\n"))
          (r-ok (r13-exec (list runner script "--root" repo "--check")))
          (_1 (r13-assert (fx= (nth 0 r-ok) 0)
@@ -2570,16 +2570,16 @@
                      "# Internals\n\nEncoder supports opcodes  **`0..242`** and lanes 0..7.\n"))
          (_cli-bad (write-file (cat repo "/docs/cli-and-tooling.md")
                      "# CLI\n\nThe `0..242` opcode size check runs even when optional tools are absent.\n"))
-         (_ng-bad (write-file (cat repo "/docs/NEW-SUBSYS-GUIDE.md")
+         (_ng-bad (write-file (cat repo "/docs/new-subsys.md")
                     "# New Guide\n\nWave 3 added a new storage tier.\n"))
-         (_ws-ok (write-file (cat repo "/docs/WRITING-STYLE-GUIDE.md")
+         (_ws-ok (write-file (cat repo "/docs/writing-style-guide.md")
                    "# Writing Style Guide\n\nAvoid sprint labels such as Wave 3 in user guides.\n"))
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (e-bad (nth 2 r-bad))
          (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
                               (r13-contains e-bad "[X64-OPCODE-MAX] docs/internals.md:3: stale x86-64 opcode ceiling '0..242' (live src/xa_ir_asm.aln max is '0..244')")
                               (r13-contains e-bad "[X64-OPCODE-MAX] docs/cli-and-tooling.md:3: stale x86-64 opcode ceiling '0..242' (live src/xa_ir_asm.aln max is '0..244')")
-                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/NEW-SUBSYS-GUIDE.md:3:")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/new-subsys.md:3:")
                               (not (r13-contains e-bad "WRITING-STYLE-GUIDE.md")))
                "sync-doc-links flags stale 0..N x86-64 opcode ceilings and auto-guards new docs/*-GUIDE.md"
                (cat (nth 1 r-bad) e-bad)))
@@ -2587,7 +2587,7 @@
                     "# Internals\n\nEncoder supports opcodes `0..244`.\n<!--\nopcodes 0..99\n-->\n```text\nopcodes 0..10\n```\n"))
          (_cli-ok (write-file (cat repo "/docs/cli-and-tooling.md")
                     "# CLI\n\nThe `0..244` opcode size check runs even when optional tools are absent.\n"))
-         (_ng-ok (write-file (cat repo "/docs/NEW-SUBSYS-GUIDE.md")
+         (_ng-ok (write-file (cat repo "/docs/new-subsys.md")
                    "# New Guide\n\nThe storage tier supports durable commits.\n"))
          (r-ok (r13-exec (list runner script "--root" repo "--check")))
          (_1 (r13-assert (fx= (nth 0 r-ok) 0)
@@ -2710,7 +2710,7 @@
                   "{\n  \"wasm32_bytes\": { \"full_exports\": 53 },\n  \"verification\": { \"verification_gates\": 21, \"security_assertions\": 1185 },\n  \"mobile_touch_w21c_bytes\": { \"ios_arm64_macho_raw\": 37454 }\n}\n"))
          (_bm-bad (write-file (cat repo "/docs/benchmarks.md")
                     "# Benchmarks\n\n## 5. Other Pillar\n\nDirect iOS `arm64` Mach-O **12,345 B** (`4,000 B` gz9).\n\n## 8. AlienBrowser Benchmarks\n\nDirect iOS `arm64` Mach-O **35,922 B** (`14,290 B` gz9); `53` Full exports.\n"))
-         (_g-bad (write-file (cat repo "/docs/ALIEN-BROWSER-GUIDE.md")
+         (_g-bad (write-file (cat repo "/docs/browser.md")
                    "# Browser\n\nExporting **46 C-ABI functions**, **18-gate** verification suite, **816/816** adversarial security assertions, and Direct native iOS `arm64` Mach-O **`34,514 B`**.\n"))
          (_ex-bad (write-file (cat repo "/examples/alien_browser/README.md")
                     "# Examples\n\nUnified Full with **46 C-ABI exports**, **816/1,185** security assertions, direct iOS `arm64` Mach-O `34,514 B`, and **18/21 unified verification gates**.\n"))
@@ -2718,10 +2718,10 @@
                      "# Mobile\n\nDirect Native iOS `arm64` Mach-O (`ios-arm64.o`): **34,514 bytes** raw.\n"))
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
-                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/ALIEN-BROWSER-GUIDE.md:3: stale AlienBrowser Full C-ABI export count '46'")
-                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/ALIEN-BROWSER-GUIDE.md:3: stale AlienBrowser verification gate count '18'")
-                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/ALIEN-BROWSER-GUIDE.md:3: stale AlienBrowser security assertion count '816'")
-                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/ALIEN-BROWSER-GUIDE.md:3: stale AlienBrowser iOS arm64 Mach-O raw size '34514 B'")
+                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/browser.md:3: stale AlienBrowser Full C-ABI export count '46'")
+                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/browser.md:3: stale AlienBrowser verification gate count '18'")
+                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/browser.md:3: stale AlienBrowser security assertion count '816'")
+                              (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] docs/browser.md:3: stale AlienBrowser iOS arm64 Mach-O raw size '34514 B'")
                               (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] examples/alien_browser/README.md:3: stale AlienBrowser Full C-ABI export count '46'")
                               (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] examples/alien_browser/README.md:3: stale AlienBrowser security assertion count '816'")
                               (r13-contains (nth 2 r-bad) "[BROWSER-BENCH-SYNC] examples/alien_browser/README.md:3: stale AlienBrowser verification gate count '18'")
@@ -2732,7 +2732,7 @@
                (cat (nth 1 r-bad) (nth 2 r-bad))))
          (_bm-ok (write-file (cat repo "/docs/benchmarks.md")
                    "# Benchmarks\n\n## 5. Other Pillar\n\nDirect iOS `arm64` Mach-O **12,345 B** (`4,000 B` gz9).\n\n## 8. AlienBrowser Benchmarks\n\nDirect iOS `arm64` Mach-O **37,454 B** (`14,390 B` gz9); `53` Full exports.\n"))
-         (_g-ok (write-file (cat repo "/docs/ALIEN-BROWSER-GUIDE.md")
+         (_g-ok (write-file (cat repo "/docs/browser.md")
                   "# Browser\n\nExporting **53 C-ABI functions**, **21-gate** verification suite, **1,185/1,185** adversarial security assertions, and Direct native iOS `arm64` Mach-O **`37,454 B`**.\n<!-- 46 C-ABI functions -->\n```\nDirect iOS arm64 Mach-O 34,514 B\n```\n"))
          (_ex-ok (write-file (cat repo "/examples/alien_browser/README.md")
                    "# Examples\n\nUnified Full with **53 C-ABI exports**, **1,185/1,185** security assertions, direct iOS `arm64` Mach-O `37,454 B`, and **21 unified verification gates**.\n"))
