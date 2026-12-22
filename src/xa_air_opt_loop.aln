@@ -272,13 +272,13 @@
 
 ;; Fresh materialization state over the `taken` name map.
 (def xa-air-opt-loop-ms (taken) (vec nil taken (map)))
-;; Appends `(= (fresh dty) (op args...))` to `ms` (folding constant `l.sar`; `'__fc` symbol cursors in `ms[2]`, O(1) probes).
+;; Appends `(= (fresh dty) (op args...))` to `ms` (folds const `l.sar`; tracks `'__fc` cursors & `'__n61` sar>=3 vars in `ms[2]`).
 (def xa-air-opt-loop-emit (ms base dty op args fx)
   (let ((kf (if (equal op "l.sar") (xa-air-opt-loop-fold-sar op args) nil)))
     (if (not (null kf)) (cons kf ms)
       (let* ((m0 (vec-ref ms 2)) (fc (if (has m0 '__fc) (get m0 '__fc) (map)))
              (r (xa-air-opt-licm-fresh-k base "_lv" (if (has fc base) (get fc base) 0) (vec-ref fx 2) (vec-ref ms 1))) (nn (cdr r)))
-        (cons (xa-air-vop nn) (vec (cons (xa-air-mk-i1 nn dty op args) (vec-ref ms 0)) (put (vec-ref ms 1) nn t) (put m0 '__fc (put fc base (car r)))))))))
+        (cons (xa-air-vop nn) (vec (cons (xa-air-mk-i1 nn dty op args) (vec-ref ms 0)) (put (vec-ref ms 1) nn t) (xa-air-sbce-ms-n61-add (put m0 '__fc (put fc base (car r))) nn op args)))))))
 ;; Emit a loop-optimizer AIR instruction with 1-argument list `(list a)`.
 (def xa-air-opt-le1 (ms base dty op a fx) (xa-air-opt-loop-emit ms base dty op (list a) fx))
 ;; Emit a loop-optimizer AIR instruction with 2-argument list `(list a b)`.
@@ -1152,8 +1152,8 @@
                 (xa-air-opt-loop-ovf "l.mul.ovf" (cdr (car ts)) (xa-air-iop (car (car ts))) st fx)))
            (s (if (null acc) p (xa-air-opt-loop-ovf "l.add.ovf" acc (car p) (cdr p) fx))))
       (xa-air-opt-loop-tsum (cdr ts) (car s) (cdr s) fx))))
-;; Group endpoint s*W + T + c (W the IV endpoint already times the stride, T the term sum or nil), shifted right by 3
-;; under `sar`, overflow-checked: returns (operand . state), an immediate when s = 0 and T is nil.
+;; Group endpoint s*W + T + c (optional `sar 3`) -> (op . st): immediate when s=0 & T=nil; `c == 0` returns `q`
+;; directly; proven narrow61 with `|c| <= 2^30` emits plain `l.add`; otherwise overflow-checked `l.add.ovf`.
 (def xa-air-opt-loop-gend (w (s i64) tt (c i64) sar st fx)
   (let* ((p (if (or (fx= s 0) (fx= s 1))
               (cons (if (fx= s 0) nil w) st)
@@ -1161,9 +1161,12 @@
          (q (if (or (null (car p)) (null tt))
               (cons (if (null (car p)) tt (car p)) (cdr p))
               (xa-air-opt-loop-ovf "l.add.ovf" (car p) tt (cdr p) fx)))
-         (e (if (null (car q))
-              (cons (xa-air-iop (cond ((not sar) c) ((fx< c 0) -1) (t (fx/ c 8)))) (cdr q))
-              (xa-air-opt-loop-ovf "l.add.ovf" (car q) (xa-air-iop c) (cdr q) fx))))
+         (e (cond
+              ((null (car q)) (cons (xa-air-iop (cond ((not sar) c) ((fx< c 0) -1) (t (fx/ c 8)))) (cdr q)))
+              ((fx= c 0) q)
+              ((and (xa-air-sbce-c-ok-p c) (xa-air-sbce-narrow61-ms-p (car q) (vec-ref (cdr q) 2) fx))
+               (xa-air-opt-loop-semit (cdr q) "lv_e" "i64" "l.add" (list (car q) (xa-air-iop c)) fx))
+              (t (xa-air-opt-loop-ovf "l.add.ovf" (car q) (xa-air-iop c) (cdr q) fx)))))
     (if (and sar (not (null (car q))))
       (xa-air-opt-loop-semit (cdr e) "lv_ix" "i64" "l.sar" (list (car e) (xa-air-iop 3)) fx)
       e)))
