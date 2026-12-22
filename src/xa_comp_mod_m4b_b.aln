@@ -566,7 +566,7 @@
         t
         (xa-air-m4b-blks-jit-p blks (fx+ i 1) n)))))
 ;; Exact JIT-requirement check over already-lowered AIR-H functions (exits on first JIT reference).
-(def- xa-air-m4b-hfuncs-jit-p (fns)
+(def xa-air-m4b-hfuncs-jit-p (fns)
   (if (null fns)
     nil
     (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
@@ -1618,9 +1618,11 @@
          (cw-ok (xa-air-cwclo-cmod-ok-p cmod0))
          (par-small (and (not o0-p) (null verify-ir) (null (xa-cmod-sandbox-p cmod0)) (fx>= (xa-list-len hfuncs1) 4)))
          (no-inl-arg (cond ((eq no-inl 'h-done) 'h-done) ((not (null no-inl)) t) (inline-p 'h-done) (t nil)))
+         (use-small (and par-small (not (xa-pgo-active-p (xa-cmod-pgo cmod0)))))
+         (cw-ctx (if use-small (xa-air-ptw-cw-mk-ctx cmod0 hmod1 top-fn prof o0-p (xa-cmod-o2-strict-p cmod0)) nil))
          (opt-res
-           (if (and par-small (not (xa-pgo-active-p (xa-cmod-pgo cmod0))))
-             (xa-air-m4b-opt-hmod-par-small-on hmod1 no-inl-arg (xa-cmod-o2-p cmod0) cw-ok chk on-p)
+           (if use-small
+             (xa-air-m4b-opt-hmod-par-small-on hmod1 no-inl-arg (xa-cmod-o2-p cmod0) cw-ok chk cw-ctx on-p)
              (let* ((_c (xa-air-run-deferred-chk chk))
                     (rl (xa-air-opt-compile-hmod-cw-on-pgo o0-p hmod1 no-inl-arg cw-ok on-p (xa-cmod-pgo cmod0))))
                (if on-p (list (car rl) nil (cdr rl)) (cons rl nil)))))
@@ -2840,12 +2842,9 @@
   (if (null fns) (xa-on-ret (reverse acc) ev on-p)
     (let ((r (xa-air-m4b-opt-l-fn-post-ro-lp-on (car fns) ro-fns nil on-p)))
       (xa-air-m4b-seq-lpost-loop-on (cdr fns) ro-fns (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p)) on-p))))
-;; Collect `n` bucket `(pairs . ev)` results from `rv[0..n)` into `(sorted-pairs . ev)`.
-(def- xa-air-m4b-merge-pairs-on (rv (i i64) (n i64) runs ev)
-  (if (fx>= i n) (cons (xa-air-opt-par-merge-runs-idx (reverse runs)) ev)
-    (let* ((r (vec-ref rv i)) (ps (car r)))
-      (xa-air-m4b-merge-pairs-on rv (fx+ i 1) n (if (null ps) runs (cons ps runs)) (xa-on-cat ev (cdr r))))))
-;; Merge `n` bucket `(pairs . ev)` results from `rv[0..n)` into `(fns-in-order . ev)`.
+;; Collect `n` bucket `(pairs . ev-pairs)` results from `rv[0..n)` via stable-ordinal scatter in `xa_air_opt_twin.aln`.
+(def- xa-air-m4b-merge-pairs-on (rv (i i64) (n i64) runs ev) (xa-air-m4b-merge-pairs-ord-on rv i n runs ev))
+;; Merge `n` bucket `(pairs . ev-pairs)` results from `rv[0..n)` into `(fns-in-order . ev)`.
 (def- xa-air-m4b-merge-ord-on (rv (i i64) (n i64) runs ev) (let ((mp (xa-air-m4b-merge-pairs-on rv i n runs ev))) (cons (xa-air-opt-par-strip-idx (car mp) nil) (cdr mp))))
 ;; Apply a pure bucket worker `tag` across `fns` in `k`-way LPT buckets (sparse edits for `lpre`/`lpost`/`r2post`, pre-filtered for `r2post`).
 (def- xa-air-m4b-par-map-ord-core (fns tag shared (max-k i64) on-p)
@@ -2857,7 +2856,7 @@
           ((and is-r2 (fx< n 4))
            (let* ((sr (xa-air-m4b-par-wave-loop 'r2post (xa-air-opt-par-strip-idx witems nil) nil nil nil on-p))
                   (eds (cond (on-p (car sr)) ((null sr) nil) (t (cdr sr)))))
-             (xa-on-ret (if (null eds) fns (xa-air-opt-par-patch-fns fns 0 eds nil)) (if on-p (cdr sr) nil) on-p)))
+             (xa-on-ret (if (null eds) fns (xa-air-opt-par-patch-fns fns 0 eds nil)) (if on-p (xa-air-twin-flatten-ev-ord (cdr sr) nil) nil) on-p)))
           (t (let* ((k (if (fx< n max-k) n max-k)) (ts (xa-air-opt-par-mk-tasks (xa-air-opt-par-lpt-buckets witems k) shared nil)) (nt (vec-len ts))
                     (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop ts tag (fx- nt 1) nil)))))
                (cond ((and on-p sparse-p) (let ((mp (xa-air-m4b-merge-pairs-on rv 0 nt nil nil))) (cons (if (null (car mp)) fns (xa-air-opt-par-patch-fns fns 0 (car mp) nil)) (cdr mp))))
@@ -2868,8 +2867,8 @@
 (def- xa-air-m4b-par-map-ord (fns tag shared (max-k i64)) (xa-air-m4b-par-map-ord-core fns tag shared max-k nil))
 ;; Apply a pure `-on` bucket worker `tag` across `fns` returning `(fns . ev)`.
 (def- xa-air-m4b-par-map-ord-on (fns tag shared (max-k i64)) (xa-air-m4b-par-map-ord-core fns tag shared max-k t))
-;; Single implementation of order-preserving parallel small-module optimizer with optional inline opt-notes (`on-p`).
-(def- xa-air-m4b-opt-hmod-par-small-on (hmod no-inline-p o2-p cw-ok chk on-p)
+;; Single implementation of order-preserving parallel small-module optimizer with optional `cw-ctx` and opt-notes (`on-p`).
+(def- xa-air-m4b-opt-hmod-par-small-on (hmod no-inline-p o2-p cw-ok chk cw-ctx on-p)
   (let* ((hmod0 (if (and (not no-inline-p) o2-p cw-ok) (xa-air-cwclo-mod hmod) hmod))
          (rh1 (if no-inline-p (xa-on-ret hmod0 nil on-p) (xa-air-opt-h-inline-mod-on hmod0 on-p)))
          (hmod1 (xa-on-v rh1 on-p)) (ev1 (xa-on-e rh1 on-p))
@@ -2895,7 +2894,8 @@
          (f0 (xa-air-wproof-l-check-pre-ipa mid nil))
          (f1 (xa-air-ipa-len-range-l-mod f0 mod-data))
          (r1b (xa-air-opt-l-inline-ro-loop-fns-on f1 on-p))
-         (f1b (if o2-p (xa-air-opt-l-inline-vsdot-fast-fns (xa-on-v r1b on-p)) (xa-on-v r1b on-p))) (ev3 (xa-on-cat ev2b (xa-on-e r1b on-p)))
+         (f1a (let ((v (xa-on-v r1b on-p))) (if (eq v f1) v (xa-air-ptw-prune-dead-callees v mod-data cw-ctx))))
+         (f1b (if o2-p (xa-air-opt-l-inline-vsdot-fast-fns f1a) f1a)) (ev3 (xa-on-cat ev2b (xa-on-e r1b on-p)))
          (f2a (if (and o2-p (xa-air-any-o2-non-size-p f1b)) (xa-air-ipa-svnm-promote-x64 f1b) f1b))
          (f2 (xa-air-ipa-svnm-tag-clean-x64 f2a))
          (ro-fns (if (xa-air-m4b-any-probe-fns-p f2) (xa-air-pwf-ro-fns f2 (map)) nil))
@@ -2906,17 +2906,20 @@
          (rsl0 (xa-air-opt-l-inline-straight-mod-on f2p on-p ev4))
          (no-l-inl-p (and (not (null no-inline-p)) (not (eq no-inline-p 'h-done))))
          (rsl (if (and o2-p (not no-l-inl-p)) (xa-lvf-inline-sl-mod-on (xa-on-v rsl0 on-p) on-p (xa-on-e rsl0 on-p)) rsl0))
-         (f3 (xa-on-v rsl on-p)) (ev5 (if on-p (xa-on-e rsl on-p) nil))
+         (f3 (let ((v (xa-on-v rsl on-p))) (if (eq v f2p) v (xa-air-ptw-prune-dead-callees v mod-data cw-ctx)))) (ev5 (if on-p (xa-on-e rsl on-p) nil))
          (r4 (cond
                ((not o2-p) (xa-on-ret f3 nil on-p))
-               ((not (xa-air-any-o2-non-size-p f3)) (xa-air-opt-r2-post-mod-data-on f3 mod-data on-p))
+               ((not (xa-air-any-o2-non-size-p f3)) (xa-air-opt-r2-post-mod-data-cw-on f3 mod-data cw-ctx on-p))
                ((fx>= (xa-list-len f3) 8)
-                (let* ((ri (xa-air-opt-r3-inl-pwf-fns-on f3 on-p)) (f3i (xa-on-v ri on-p)) (evi (xa-on-e ri on-p))
+                (let* ((ri (xa-air-opt-r3-inl-pwf-fns-gw-on f3 cw-ctx mod-data (map) on-p)) (f3i (nth 0 ri)) (evi (nth 1 ri)) (gw1 (nth 2 ri))
                        (f3a (xa-air-opt-r3-prop-len-ret-fns-data (xa-air-opt-r3-ipa-i32-pwf-fns-data f3i mod-data) mod-data))
-                       (rm (if on-p (xa-air-m4b-par-map-ord-on f3a 'r2post-on nil k-lim) (xa-air-m4b-par-map-ord f3a 'r2post nil k-lim)))
-                       (r4p (xa-air-opt-r4-post-mod-data-on (xa-on-v rm on-p) mod-data on-p)))
-                  (xa-on-ret (xa-on-v r4p on-p) (xa-on-cat (xa-on-cat evi (xa-on-e rm on-p)) (xa-on-e r4p on-p)) on-p)))
-               (t (xa-air-opt-r2-post-mod-data-on f3 mod-data on-p))))
+                       (sp (xa-air-twin-r2p-split f3a gw1 on-p)) (sub (if (null sp) f3a (cdr sp)))
+                       (rm0 (if on-p (xa-air-m4b-par-map-ord-on sub 'r2post-on nil k-lim) (xa-air-m4b-par-map-ord sub 'r2post nil k-lim)))
+                       (rm (if (null sp) (list (xa-on-v rm0 on-p) (xa-on-e rm0 on-p) gw1)
+                             (xa-air-twin-r2p-join f3a sp (xa-on-v rm0 on-p) (xa-on-e rm0 on-p) gw1)))
+                       (r4p (xa-air-opt-r4-post-mod-data-gw-on (nth 0 rm) mod-data cw-ctx (nth 2 rm) on-p)))
+                  (xa-on-ret (xa-on-v r4p on-p) (xa-on-cat (xa-on-cat evi (nth 1 rm)) (xa-on-e r4p on-p)) on-p)))
+               (t (xa-air-opt-r2-post-mod-data-cw-on f3 mod-data cw-ctx on-p))))
          (f4 (xa-on-v r4 on-p)) (ev6 (xa-on-cat ev5 (xa-on-e r4 on-p)))
          (f4b (if o2-p (xa-air-opt-affrec-mod (xa-air-opt-lv-tile-rep-fns f4) nil) f4))
          (f5 (xa-air-wproof-l-check-pre-ipa f4b nil))

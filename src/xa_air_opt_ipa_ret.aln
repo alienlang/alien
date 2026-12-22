@@ -1510,7 +1510,7 @@
          (xa-air-opt-ll-facts-cover-p (cdr need) have) nil)))
     (t nil)))
 ;; Verify call arguments satisfy callee parameter type and fact requirements (optionally relaxing range facts).
-(def- xa-air-opt-ll-args-ok-ex-p (cargs cparams valtbl blocks relax-rng-p)
+(def xa-air-opt-ll-args-ok-ex-p (cargs cparams valtbl blocks relax-rng-p)
   (cond ((and (null cargs) (null cparams)) t) ((or (null cargs) (null cparams)) nil)
     (t (let* ((a (car cargs)) (p (car cparams)) (aty (xa-air-v-op-type a valtbl))
               (pfs0 (xa-air-v-param-facts p)) (pfs (if relax-rng-p (xa-air-opt-ll-strip-rng-fs pfs0 nil) pfs0)))
@@ -1603,7 +1603,7 @@
 
 ;; Enforce effect-mask subsumption when inlining a callee with write/alloc/move/hp bits (bits 2|4|8|16 = 30):
 ;; every effect bit of `cfn` must already be present in the caller's effect mask `ceff` (which also runs `ll-merge-eff`).
-(def- xa-air-opt-ll-eff-ok-p (cfn (ceff i64))
+(def xa-air-opt-ll-eff-ok-p (cfn (ceff i64))
   (let ((e (let ((v (xa-air-fn-effects cfn))) (if (numberp v) v 0))))
     (or (fx= (fxand e 30) 0) (fx= (fxand e ceff) e))))
 

@@ -1645,13 +1645,13 @@
           (cons gb (nth 1 g))
           (cons (xa-air-opt-h-pre-apply gb 0 nb (nth 0 pr) (nth 1 pr) (nth 2 pr) nil) t))))))
 
-;; GVN + jump-threading with explicit `vtrack-p` control (disabled on `-O1` to keep fast-compile overhead zero).
+;; GVN + jump-threading with explicit `vtrack-p` control (off on `-O1`); a threaded result appends the pre-jt GVN blocks.
 (def xa-air-opt-gvn-jt-v (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p vtrack-p)
   (let* ((g (xa-air-opt-gvn-opt-aux-v blocks blkidx rr-opt hi valtbl has-hnd scan-body-p vtrack-p))
          (gb (nth 0 g))
          (aux (nth 4 g))
          (jb (if (null aux) nil (xa-air-opt-jt gb blkidx aux hi valtbl))))
-    (if (null jb) (list gb (nth 1 g) (nth 2 g) (nth 3 g)) (list jb t t nil))))
+    (if (null jb) (list gb (nth 1 g) (nth 2 g) (nth 3 g)) (list jb t t nil gb))))
 
 ;; GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair).
 (def xa-air-opt-gvn-jt (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p)
@@ -2519,8 +2519,8 @@
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; a single conservative 1-pass
 ;; op-feature prescan gates optional passes (`unbox-locals`, `strbuf-len`, `kind-guard-fold`, `kb-f64`, `cse-addc`,
-;; `sb-pos`) so absent features cost zero extra walks.
-(def xa-air-opt-l-fn-core (fn0)
+;; `sb-pos`) so absent features cost zero extra walks; non-nil `tk` (`-pk`) returns `(list out pk-blks pk-insts)`.
+(def xa-air-opt-l-fn-core-tk (fn0 tk)
   (let* ((attrs0 (xa-air-fn-attrs fn0)) (blks0 (xa-air-fn-blocks fn0)) (nb0 (vec-len blks0))
          (o2-p0 (xa-air-v-has-attr-p attrs0 "loop-opt"))
          (feat (if (fx= nb0 0) 0
@@ -2530,8 +2530,8 @@
          (f0b (if (fx= (fxand feat 1) 0) f0a (xa-air-opt-l-inline-strbuf-len-fn f0a)))
          (f0c (if (or (fx<= nb0 1) (fx= (fxand feat 2) 0)) f0b (xa-air-opt-l-kind-guard-fold f0b)))
          (f0d (if (or (not o2-p0) (fx= (fxand feat 4) 0)) f0c (xa-air-opt-kb-f64-fn f0c)))
-         (f0k (xa-air-opt-kb-fn f0d))
-         (dpr (xa-air-opt-l-dom-prop-fn-rr (if o2-p0 (xa-air-opt-kd-fn f0k) f0k)))
+         (kbr (xa-air-opt-kb-fn-tk f0d tk)) (f0k (if tk (xa-air-twin-tk-out kbr) kbr)) (kdr (if o2-p0 (xa-air-opt-kd-fn-seeded-ex f0k nil nil tk) f0k)) (f0e (if tk (xa-air-twin-tk-out kdr) kdr))
+         (dpt (xa-air-opt-l-dom-prop-fn-rr f0e tk)) (dpr (if tk (cons (car dpt) (nth 1 dpt)) dpt))
          (fn (if (fx= (fxand feat 8) 0) (car dpr) (xa-word-l-cse-addc-fn (car dpr))))
          (rr-dp (if (eq fn (car dpr)) (cdr dpr) nil))
          (blocks0 (xa-air-fn-blocks fn)) (valtbl0 (xa-air-fn-valtbl fn)) (blkidx0 (xa-air-fn-blkidx fn))
@@ -2575,7 +2575,7 @@
                 (list (car tr0) blkidx2 nil (if (fx= sp2-nb 1) (cons (list 0) (put (map) 0 0)) nil))
                 (xa-air-opt-l-simp-cfg-core (car tr0) vt-blks2 blkidx2 valtbl2 rr1 (or has-hnd has-hcase) has-hcase)))
          (sc (if (and o2-p (nth 2 sc0) (fx> (vec-len (nth 0 sc0)) 1))
-               (xa-air-opt-l-sc-sr-cascade-tgt (nth 0 sc0) (nth 1 sc0) valtbl2 (nth 3 sc0) has-hnd jt-opt t 6 wasm-p)
+               (xa-air-opt-l-sc-sr-cascade-lp (nth 0 sc0) nil (nth 1 sc0) valtbl2 (nth 3 sc0) has-hnd jt-opt t 6 wasm-p tk)
                sc0))
          (sc-blks0 (nth 0 sc)) (sc-blkidx0 (nth 1 sc)) (sc-chg0 (nth 2 sc)) (sc-rr0 (nth 3 sc))
          (sc-vt0 (if (eq sc sc0) valtbl2 (car (cddr (cddr sc)))))
@@ -2585,8 +2585,8 @@
                          (let ((vr3 (xa-air-opt-rebuild-vt-loop sc-blks0 0 (vec-len sc-blks0) (map) nil 0)))
                            (if (null vr3) valtbl2 (nth 0 vr3)))))))
          (brs (if (and (not o2-p) (not wasm-p) (fx> (vec-len sc-blks0) 16))
-                (xa-air-opt-l-pre-brs fn sc-blks0 sc-blkidx0 valtbl3a)
-                (list nil sc-blks0 sc-blkidx0 valtbl3a)))
+                (xa-air-opt-l-pre-brs fn sc-blks0 sc-blkidx0 valtbl3a (if tk (cons 0 0) nil))
+                (list nil sc-blks0 sc-blkidx0 valtbl3a nil)))
          (brs-chg (nth 0 brs)) (sc-blks (nth 1 brs)) (sc-blkidx (nth 2 brs))
          (sc-chg (or sc-chg0 brs-chg)) (sc-rr (if brs-chg nil sc-rr0)) (valtbl3 (nth 3 brs))
          (gv (xa-air-opt-gvn-jt-v sc-blks sc-blkidx sc-rr nil valtbl3 has-hnd has-hcase o2-p))
@@ -2602,20 +2602,23 @@
                 (list (car dr0) (nth 1 pr) nil)))
          (dr (cons (nth 0 pr2) (or (cdr dr0) (cdr tr2) (nth 2 pr2))))
          (pc (if (and o2-p (nth 2 gv) (cdr dr) (xa-air-opt-l-can-cascade-p (car dr) 1 (vec-len (car dr))))
-               (xa-air-opt-l-post-dce-cascade (car dr) (nth 1 pr2) nil has-hnd jt-opt 2)
-               (list (car dr) (nth 1 pr2) nil)))
-         (cr (xa-air-opt-l-coalesce-blks (nth 0 pc) 0 (vec-len (nth 0 pc)) nil nil)))
-    (cond
-      ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) brs-chg sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
-       (let ((nfn (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc))))
-         (if (and o2-p (or sr-chg (nth 2 gv) (nth 2 pc)))
-           (xa-air-opt-l-dp-post-clean nfn has-hnd has-hcase)
-           nfn)))
-      ((cdr cr)
-       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-         (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-         (car cr) valtbl0 (xa-air-fn-valord fn) blkidx0 (xa-air-fn-attrs fn)))
-      (t fn))))
+               (xa-air-opt-l-post-dce-cascade (car dr) (nth 1 pr2) nil has-hnd jt-opt 2 (if tk (cons 0 0) nil))
+               (list (car dr) (nth 1 pr2) nil nil)))
+         (cr (xa-air-opt-l-coalesce-blks (nth 0 pc) 0 (vec-len (nth 0 pc)) nil nil))
+         (pk0 (if tk (xa-air-twin-pk-fold (list fn0 f0a f0b f0c f0d (xa-air-twin-tk-pre kbr) f0k (xa-air-twin-tk-pre kdr) f0e (nth 2 dpt) (nth 3 dpt) (car dpr) fn sr-blks (car tr) sp-blks sp-blks2a
+                                                sp-blks2 (car tr0) (nth 0 sc0) sc-blks0 sc-blks (nth 4 gv) (car gv) (car tr1) (car fd) (nth 0 pr) (nth 4 brs) (car dr0) (car tr2) (nth 0 pr2) (nth 3 pc) (nth 0 pc) (car cr)) (if (eq sc sc0) nil (nth 5 sc))) nil))
+         (res (cond
+                ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) brs-chg sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
+                 (let ((nfn (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc))))
+                   (if (and o2-p (or sr-chg (nth 2 gv) (nth 2 pc)))
+                     (xa-air-opt-l-dp-post-clean nfn has-hnd has-hcase pk0)
+                     nfn)))
+                ((cdr cr)
+                 (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                   (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+                   (car cr) valtbl0 (xa-air-fn-valord fn) blkidx0 (xa-air-fn-attrs fn)))
+                (t fn))))
+    (if tk (xa-air-twin-core-pk-ret res pk0) res)))
 
 ;; Applies the per-function AIR-L optimization pipeline across a module's function list.
 (def xa-air-opt-l-fns-loop (fns acc)

@@ -1980,8 +1980,8 @@
 (def xa-air-r2u-facts-clean-p (fn blocks defset)
   (xa-air-r2-no-frefs-p (map-keys defset) (xa-air-uiv-fact-refs fn blocks 0 (vec-len blocks) (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map)))))
 
-;; Attempt constant-trip R2 loop unrolling on header block `hbid` (skipping `"lv-no-unroll"` / handler headers).
-(def xa-air-r2u-try-header (fn (blocks vec) (hbid i64) preds-m idom inst-tgts def-m vt)
+;; Attempt constant-trip R2 loop unrolling on header `hbid` (optionally pre-gated by budget vector `bud`).
+(def xa-air-r2u-try-header-bud (fn (blocks vec) (hbid i64) preds-m idom inst-tgts def-m vt bud)
   (let* ((nb (vec-len blocks)) (hblk (vec-ref blocks hbid)) (hname (str (xa-air-blk-name hblk)))
          (ps (get preds-m hbid)))
     (if (or (not (xa-air-v-has-attr-p (xa-air-blk-attrs hblk) "loop-header"))
@@ -2023,7 +2023,9 @@
                                        (and (fx<= (xa-list-len lbids) 22) (fx<= nins 205))))))
                     (if (or (not sz-ok) (not (xa-air-r2u-no-esc blocks 0 nb esc-set1 defset))
                             (not (xa-air-r2u-facts-clean-p fn blocks defset))) nil
-                      (xa-air-r2u-match-iv fn blocks hbid pre-bid lbids lset0 defset max-t def-m vt))))))))))))
+                      (xa-air-r2u-match-iv-bud fn blocks hbid pre-bid lbids lset0 defset max-t def-m vt nins bud))))))))))))
+;; Attempt constant-trip R2 loop unrolling on header block `hbid` (unbudgeted wrapper).
+(def xa-air-r2u-try-header (fn (blocks vec) (hbid i64) preds-m idom inst-tgts def-m vt) (xa-air-r2u-try-header-bud fn blocks hbid preds-m idom inst-tgts def-m vt nil))
 
 (def- xa-air-r2u-lset-names (lbids blocks m)
   (if (null lbids) m
@@ -2040,13 +2042,14 @@
       (if (and (xa-air-r2-sfx-free-p vkeys sfx vt) (xa-air-r2-sfx-free-p bkeys sfx bi))
         (xa-air-r2u-base-free-p (fx+ j 1) lim pfx vkeys bkeys vt bi) nil))))
 
-(def xa-air-r2u-emit (fn (blocks vec) (hbid i64) (pre-bid i64) lbids lset defset (trip i64) (pos i64) ic (stp i64) iv-bits exit-on-true (hexit i64) vt)
+;; Emit the `trip`-times unrolled loop and clean it up (`xa-air-twin-r2u-clean`); non-nil `tk` returns `(cons out peak)`.
+(def xa-air-r2u-emit (fn (blocks vec) (hbid i64) (pre-bid i64) lbids lset defset (trip i64) (pos i64) ic (stp i64) iv-bits exit-on-true (hexit i64) vt tk)
   (let* ((nb (vec-len blocks)) (bi (xa-air-fn-blkidx fn))
          (hblk (vec-ref blocks hbid)) (hname (str (xa-air-blk-name hblk)))
          (pblk (vec-ref blocks pre-bid)) (ptm (xa-air-blk-term pblk))
          (lset-n (xa-air-r2u-lset-names lbids blocks (map)))
-         (he-blk (if (and (fx>= hexit 0) (not (has lset hexit))) (vec-ref blocks hexit) nil))
-         (he-clone-p (and (not (null he-blk)) (not (xa-air-r2u-no-esc blocks hexit (fx+ hexit 1) (map) defset))))
+         (he-blk (xa-air-r2u-he-clone-blk blocks hexit lset defset))
+         (he-clone-p (not (null he-blk)))
          (defkeys (map-keys defset))
          (pfx (xa-air-r2u-pick-base defkeys (map-keys lset-n) vt bi hbid trip))
          (tsfx (cat pfx (number-to-string trip)))
@@ -2085,7 +2088,7 @@
          (drop-m (if he-clone-p (put lset hexit t) lset))
          (blks1 (xa-air-r2u-keep-blks blocks 0 nb pre-bid npblk drop-m nil))
          (blks2 (xa-air-opt-l-append-blks blks1 0 (vec-len blks1) (xa-append-fast clones (cons ht-blk he-cl)) nil)))
-    (xa-air-opt-l-fn-core (xa-air-opt-l-alg-fold-fn (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn blks2))))))
+    (xa-air-twin-r2u-clean (xa-air-opt-rebuild-fn fn blks2) tk)))
 
 (def- xa-air-r2u-keep-blks ((blocks vec) (b i64) (nb i64) (pre-bid i64) npblk drop-m acc)
   (cond
