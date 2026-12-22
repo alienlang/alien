@@ -2630,29 +2630,30 @@
              (xa-cl3 (fx+ j 1) idx (nth 2 ins) (xa-cl3 j idx (nth 1 ins) acc)))))
         (t (xa-be-a64-t2-scan-entry (cdr xs) (fx+ idx 1) start end acc))))))
 
-;; Scan AArch64 MIR `ir-list` for Tier-2 call sites: `(bl-idx callee (j store-idx) ...)` (single or paired stores).
-(def- xa-be-a64-t2-scan-calls (xs idx cur-stores acc)
+;; Scan AArch64 MIR `ir-list` for Tier-2 call sites: `(bl-idx callee (j store-idx) ...)` strictly within `[0, ob)`.
+(def- xa-be-a64-t2-scan-calls (xs idx ob cur-stores acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
       (cond
         ((and (or (eq op 'str-d) (eq op 'str-x)) (pairp (cdr (cdr (cdr ins))))
-              (fx= (nth 2 ins) 31) (fx>= (nth 3 ins) 0) (fx= (fxmod (nth 3 ins) 8) 0))
+              (fx= (nth 2 ins) 31) (fx>= (nth 3 ins) 0) (fx< (nth 3 ins) ob) (fx= (fxmod (nth 3 ins) 8) 0))
          (let ((j (fx/ (nth 3 ins) 8)))
-           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) (cons (cons j idx) cur-stores) acc)))
+           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob (cons (cons j idx) cur-stores) acc)))
         ((and (or (eq op 'stp-d-off) (eq op 'stp-off)) (pairp (cdr (cdr (cdr (cdr ins)))))
-              (fx= (nth 3 ins) 31) (fx>= (nth 4 ins) 0))
+              (fx= (nth 3 ins) 31) (fx>= (nth 4 ins) 0) (fx< (fx* 8 (fx+ (nth 4 ins) 1)) ob))
          (let ((j (nth 4 ins)))
-           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1)
+           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob
              (cons (cons (fx+ j 1) idx) (cons (cons j idx) cur-stores)) acc)))
         ((and (eq op 'bl) (pairp (cdr ins)))
-         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) nil
+         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil
            (if (null cur-stores) acc (xa-cl3 idx (str (nth 1 ins)) (reverse cur-stores) acc))))
-        ((or (eq op 'lbl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'blr) (eq op 'ret)
-             (and (or (eq op 'sub-i) (eq op 'add-i) (eq op 'sub-r) (eq op 'add-r) (eq op 'mov-rr))
+        ((or (case op ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+                        blr br ret brk stp-pre ldp-post) t) (else nil))
+             (and (case op ((sub-i sub-i12 add-i add-i12 sub-r add-r mov-rr) t) (else nil))
                   (pairp (cdr ins)) (fx= (nth 1 ins) 31)))
-         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) nil acc))
-        (t (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) cur-stores acc))))))
+         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil acc))
+        (t (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob cur-stores acc))))))
 
 ;; Text of the `(air-fn ...) (tier2-v1 ...)` sections of one AArch64 dump entry for AIR function `afn` and `ir-list`.
 (def xa-be-a64-tier2-dump-ev (afn ir-list)
@@ -2660,7 +2661,7 @@
          (ob (xa-be-a64-tier2-out-bytes afn))
          (m-in (xa-air-int-tier2-count (xa-air-int-fn-layout afn tgt)))
          (ec (if (fx> m-in 0) (xa-be-a64-t2-scan-entry ir-list 0 -1 0 nil) (list 0 0 nil)))
-         (cs (if (fx> ob 0) (xa-be-a64-t2-scan-calls ir-list 0 nil nil) nil))
+         (cs (if (fx> ob 0) (xa-be-a64-t2-scan-calls ir-list 0 ob nil nil) nil))
          (afn-sec (cat "(air-fn " (cat (xa-ir-sexp-esc (xa-air-fn-name afn)) ") "))))
     (cat afn-sec (xa-be-t2-fmt-section afn tgt ob ec cs))))
 
