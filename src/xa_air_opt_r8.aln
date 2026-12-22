@@ -1543,81 +1543,23 @@
 ;;; ============================================================================
 ;;; Pure Bitfield-Extract Sinking (`(l.shr x K) + (l.and _ M)` into exclusive use blocks)
 ;;; ============================================================================
-;; Collect all block indices `b` where variable `vn` is referenced in `blocks[i..nb)` (stopping once `> 2`).
-(def- xa-r8se-use-blks ((blocks vec) (i i64) (nb i64) vn acc)
-  (cond
-    ((fx>= i nb) acc)
-    ((fx> (xa-list-len acc) 2) acc)
-    (t
-     (let* ((blk (vec-ref blocks i)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-            (hit (or (xa-r8ml-insts-use-p iv 0 (vec-len iv) vn)
-                     (and (not (null tm)) (xa-r8ml-ops-use-p (xa-air-term-args tm) vn)))))
-       (xa-r8se-use-blks blocks (fx+ i 1) nb vn (if hit (cons i acc) acc))))))
-;; Count total instruction+terminator occurrences of `vn` in `wl` (including `blk-ref` and `sw-arm` args).
-(def- xa-r8se-cnt-ops (wl vn (c i64))
-  (if (null wl) c
-    (let* ((a (car wl)) (r (cdr wl)) (tg (if (pairp a) (xa-air-v-op-tag a) nil)))
-      (cond
-        ((and (eq tg 'var) (equal (xa-air-v-op-arg1 a) vn)) (xa-r8se-cnt-ops r vn (fx+ c 1)))
-        ((eq tg 'blk-ref) (xa-r8se-cnt-ops (xa-append-fast (xa-air-v-op-arg2 a) r) vn c))
-        ((eq tg 'sw-arm) (xa-r8se-cnt-ops (cons (nth 2 a) r) vn c))
-        (t (xa-r8se-cnt-ops r vn c))))))
-;; Count uses of `vn` across `blocks[i..nb)`.
-(def- xa-r8se-uses ((blocks vec) (i i64) (nb i64) vn (c i64))
-  (if (or (fx>= i nb) (fx> c 2)) c
-    (let* ((blk (vec-ref blocks i)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (c1 (xa-r8se-uses-insts iv 0 (vec-len iv) vn c))
-           (c2 (if (null tm) c1 (xa-r8se-cnt-ops (xa-air-term-args tm) vn c1))))
-      (xa-r8se-uses blocks (fx+ i 1) nb vn c2))))
-;; Count uses of `vn` in `insts[i..n)`.
-(def- xa-r8se-uses-insts ((insts vec) (i i64) (n i64) vn (c i64))
-  (if (fx>= i n) c
-    (xa-r8se-uses-insts insts (fx+ i 1) n vn (xa-r8se-cnt-ops (xa-air-inst-args (vec-ref insts i)) vn c))))
-;; Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
-;; Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
-(def- xa-r8se-splice-into ((blocks vec) (ub i64) i-shr i-and shr-nm and-nm (tag i64) vt taken)
-  (let* ((blk (vec-ref blocks ub)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-         (fs (xa-r8-fresh-var (cat shr-nm "_sk") tag vt taken))
-         (ns (nth 0 fs))
-         (fa (xa-r8-fresh-var (cat and-nm "_sk") tag vt (nth 2 fs)))
-         (na (nth 0 fa))
-         (nt (if (fx> (nth 1 fs) (nth 1 fa)) (nth 1 fs) (nth 1 fa)))
-         (i1 (xa-air-mk-i1 ns "i64" "l.shr" (xa-air-inst-args i-shr)))
-         (i2 (xa-air-mk-i2 na "i64" "l.and" (xa-air-vop ns) (nth 1 (xa-air-inst-args i-and))))
-         (sm (put (map) and-nm (xa-air-vop na)))
-         (niv (xa-r8se-rw-insts iv 0 (vec-len iv) sm (list i2 i1)))
-         (ntm (if (null tm) nil (xa-air-opt-subst-term tm sm)))
-         (at (xa-air-blk-attrs blk))
-         (nat (if (xa-air-v-has-attr-p at "cold") at (cons "cold" at))))
-    (list (vec-set blocks ub
-            (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm nat))
-      nt (nth 2 fa))))
-;; Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
-(def- xa-r8se-rw-insts ((insts vec) (i i64) (n i64) sm acc)
-  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
-    (xa-r8se-rw-insts insts (fx+ i 1) n sm (cons (xa-air-opt-subst-inst (vec-ref insts i) sm) acc))))
-;; True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
-(def xa-r8se-ubs-ok-p (ubs (src-b i64) (blocks vec) pc-m)
-  (cond
-    ((null ubs) t)
-    ((or (fx<= (car ubs) 0) (fx= (car ubs) src-b)
-         (let ((b (vec-ref blocks (car ubs))))
-           (or (xa-r8ml-lh-p b) (not (fx= (xa-r8ml-pc pc-m (xa-air-blk-name b)) 1)))))
-     nil)
-    (t (xa-r8se-ubs-ok-p (cdr ubs) src-b blocks pc-m))))
-;; Scan block `b` for a leading `(l.shr x K); (l.and shr M)` pair unused in `b` and used only in 1..2 single-pred
-;; non-loop descendant blocks; sink it into those blocks so the hot non-matching branch skips the extract.
-(def- xa-r8se-scan (fn (blocks vec) (b i64) (nb i64) pc-m (tag i64))
-  (if (fx>= b nb)
-    fn
+;; Count predecessor edges across `blocks[i..n)` into `pc-m` in O(B+E) without building a def map.
+(def- xa-r8se-pc-blks ((blocks vec) (i i64) (n i64) pc-m)
+  (if (fx>= i n) pc-m
+    (let ((tm (xa-air-blk-term (vec-ref blocks i))))
+      (xa-r8se-pc-blks blocks (fx+ i 1) n (if (null tm) pc-m (xa-r8ml-count-term-preds (xa-air-term-args tm) pc-m))))))
+;; Collect all leading `(l.shr x K); (l.and sn M)` candidate blocks in `blocks[b..nb)`.
+(def- xa-r8se-find-cands ((blocks vec) (b i64) (nb i64) acc)
+  (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
       (if (or (fx< ni 3) (xa-r8ml-lh-p blk))
-        (xa-r8se-scan fn blocks (fx+ b 1) nb pc-m tag)
+        (xa-r8se-find-cands blocks (fx+ b 1) nb acc)
         (let* ((i0 (vec-ref iv 0)) (i1 (vec-ref iv 1))
                (d0 (xa-air-inst-dsts i0)) (d1 (xa-air-inst-dsts i1))
                (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1))
                (ok0 (and (equal (str (xa-air-inst-op i0)) "l.shr") (equal (str (xa-air-inst-op i1)) "l.and")
                          (null (xa-air-inst-attrs i0)) (null (xa-air-inst-attrs i1))
+                         (null (xa-air-inst-facts i0)) (null (xa-air-inst-facts i1))
                          (pairp d0) (null (cdr d0)) (pairp d1) (null (cdr d1))
                          (equal (str (xa-air-v-param-type (car d0))) "i64")
                          (equal (str (xa-air-v-param-type (car d1))) "i64")
@@ -1626,32 +1568,93 @@
                          (equal (xa-air-v-op-arg1 (nth 0 a1)) (xa-air-v-dst-name (car d0)))
                          (eq (xa-air-v-op-tag (nth 1 a1)) 'imm-i))))
           (if (not ok0)
-            (xa-r8se-scan fn blocks (fx+ b 1) nb pc-m tag)
-            (let* ((sn (xa-air-v-dst-name (car d0))) (an (xa-air-v-dst-name (car d1)))
-                   (ubs (if (fx= (xa-r8se-uses blocks 0 nb sn 0) 1) (xa-r8se-use-blks blocks 0 nb an nil) nil)))
-              (if (or (null ubs) (fx> (xa-list-len ubs) 2) (not (xa-r8se-ubs-ok-p ubs b blocks pc-m)))
-                (xa-r8se-scan fn blocks (fx+ b 1) nb pc-m tag)
-                (let* ((niv (xa-r8se-rw-insts iv 2 ni (map) nil))
-                       (b0 (vec-set blocks b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                               niv (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
-                       (sr (xa-r8se-splice-all ubs b0 i0 i1 sn an tag (xa-air-fn-valtbl fn) (map)))
-                       (nfn (xa-air-opt-rebuild-fn fn (nth 0 sr))))
-                  (xa-r8se-scan nfn (xa-air-fn-blocks nfn) (fx+ b 1) nb pc-m (nth 1 sr)))))))))))
-;; Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`.
-(def- xa-r8se-splice-all (ubs (blocks vec) i0 i1 sn an (tag i64) vt taken)
-  (if (null ubs) (list blocks tag taken)
-    (let ((r (xa-r8se-splice-into blocks (car ubs) i0 i1 sn an tag vt taken)))
-      (xa-r8se-splice-all (cdr ubs) (nth 0 r) i0 i1 sn an (nth 1 r) vt (nth 2 r)))))
-;; General-purpose pass sinking unused leading bitfield extracts out of branch headers into exclusive cold children.
+            (xa-r8se-find-cands blocks (fx+ b 1) nb acc)
+            (let ((sn (xa-air-v-dst-name (car d0))) (an (xa-air-v-dst-name (car d1))))
+              (xa-r8se-find-cands blocks (fx+ b 1) nb (cons (list b sn an i0 i1) acc)))))))))
+;; Seed `!map` `idx` with initial `sn -> 0` and `an -> 'empty` entries for all candidates in `cands`.
+(def- xa-r8se-seed-idx (cands (idx !map)) -> !map
+  (if (null cands) idx
+    (let ((c (car cands)))
+      (xa-r8se-seed-idx (cdr cands) (put (put idx (nth 1 c) 0) (nth 2 c) 'empty)))))
+;; Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
+(def- xa-r8se-rw-insts ((insts vec) (i i64) (n i64) sm acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (xa-r8se-rw-insts insts (fx+ i 1) n sm (cons (xa-air-opt-subst-inst (vec-ref insts i) sm) acc))))
+;; Copy `insts[i..n)` unchanged into a new vector.
+(def- xa-r8se-slice-iv ((insts vec) (i i64) (n i64) acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (xa-r8se-slice-iv insts (fx+ i 1) n (cons (vec-ref insts i) acc))))
+;; True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
+(def xa-r8se-ubs-ok-p (ubs (src-b i64) (blocks vec) pc-m)
+  (cond
+    ((null ubs) t)
+    ((or (fx<= (car ubs) 0) (fx= (car ubs) src-b)
+         (let ((b (vec-ref blocks (car ubs)))) (or (xa-r8ml-lh-p b) (not (fx= (xa-r8ml-pc pc-m (xa-air-blk-name b)) 1)))))
+     nil)
+    (t (xa-r8se-ubs-ok-p (cdr ubs) src-b blocks pc-m))))
+;; Plan freshly-named `(l.shr, l.and)` copies and local substitutions for each target block in `ubs`.
+(def- xa-r8se-plan-ubs (ubs i0 i1 sn an (tag i64) vt taken spl-m sub-m)
+  (if (null ubs) (list tag taken spl-m sub-m)
+    (let* ((ub (car ubs))
+           (fs (xa-r8-fresh-var (cat sn "_sk") tag vt taken)) (ns (nth 0 fs))
+           (fa (xa-r8-fresh-var (cat an "_sk") tag vt (nth 2 fs))) (na (nth 0 fa))
+           (nt (if (fx> (nth 1 fs) (nth 1 fa)) (nth 1 fs) (nth 1 fa)))
+           (ni0 (xa-air-mk-i1 ns "i64" "l.shr" (xa-air-inst-args i0)))
+           (ni1 (xa-air-mk-i2 na "i64" "l.and" (xa-air-vop ns) (nth 1 (xa-air-inst-args i1))))
+           (sm0 (let ((m (get sub-m ub))) (if (null m) (map) m)))
+           (spl1 (put spl-m ub (cons ni1 (cons ni0 (get spl-m ub)))))
+           (sub1 (put sub-m ub (put sm0 an (xa-air-vop na)))))
+      (xa-r8se-plan-ubs (cdr ubs) i0 i1 sn an nt vt (nth 2 fa) spl1 sub1))))
+;; Select independent valid shift/mask candidates in one O(C) pass, returning `(list drop-m spl-m sub-m)`.
+(def- xa-r8se-plan (cands ok-m frefs idx vt drop-m spl-m sub-m sunk-m pin-m (tag i64) taken)
+  (if (null cands) (list drop-m spl-m sub-m)
+    (let* ((c (car cands)) (b (nth 0 c)) (sn (nth 1 c)) (an (nth 2 c)) (i0 (nth 3 c)) (i1 (nth 4 c))
+           (a00 (car (xa-air-inst-args i0)))
+           (x0 (if (eq (xa-air-v-op-tag a00) 'var) (xa-air-v-op-arg1 a00) nil))
+           (ubs (get idx an))
+           (ok (and (not (has frefs sn)) (not (has frefs an)) (equal (get idx sn) 1) (pairp ubs)
+                    (xa-r8se-ubs-ok-m-p ubs b ok-m)
+                    (or (null x0) (not (has sunk-m x0))) (not (has pin-m an)))))
+      (if (not ok)
+        (xa-r8se-plan (cdr cands) ok-m frefs idx vt drop-m spl-m sub-m sunk-m pin-m tag taken)
+        (let* ((pr (xa-r8se-plan-ubs ubs i0 i1 sn an tag vt taken spl-m sub-m))
+               (pin1 (if (null x0) pin-m (put pin-m x0 t))))
+          (xa-r8se-plan (cdr cands) ok-m frefs idx vt (put drop-m b t) (nth 2 pr) (nth 3 pr)
+            (put sunk-m an t) pin1 (nth 0 pr) (nth 1 pr)))))))
+;; Apply all batched R8 drop/splice/substitution edits across `blocks[b..nb)` in ONE O(N) pass.
+(def- xa-r8se-apply-blks ((blocks vec) (b i64) (nb i64) drop-m spl-m sub-m acc)
+  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b)) (drp (has drop-m b)) (spl (get spl-m b)))
+      (if (and (not drp) (null spl))
+        (xa-r8se-apply-blks blocks (fx+ b 1) nb drop-m spl-m sub-m (cons blk acc))
+        (let* ((iv (xa-air-blk-insts blk)) (ni (vec-len iv)) (st (if drp 2 0)) (tm (xa-air-blk-term blk))
+               (at (xa-air-blk-attrs blk)))
+          (if (null spl)
+            (xa-r8se-apply-blks blocks (fx+ b 1) nb drop-m spl-m sub-m
+              (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                      (xa-r8se-slice-iv iv st ni nil) tm at) acc))
+            (let* ((sm (get sub-m b))
+                   (niv0 (xa-r8se-rw-insts iv st ni sm nil))
+                   (niv (xa-air-r1-prepend-vec (reverse spl) niv0 0 (vec-len niv0) nil))
+                   (ntm (if (null tm) nil (xa-air-opt-subst-term tm sm)))
+                   (nat (if (xa-air-v-has-attr-p at "cold") at (cons "cold" at))))
+              (xa-r8se-apply-blks blocks (fx+ b 1) nb drop-m spl-m sub-m
+                (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                        niv ntm nat) acc)))))))))
+;; General-purpose O(N) pass sinking unused leading bitfield extracts out of branch headers into exclusive cold children.
 (def xa-air-opt-r8-sink-extract-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
-         (at (xa-air-fn-attrs fn)))
-    (if (or (fx< nb 4) (not (xa-air-v-has-attr-p at "noguard"))
-            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "isr")
-            (xa-air-opt-has-handler-p blocks 0 nb))
-      fn
-      (let ((pc-m (cdr (xa-r8ml-scan-blks blocks 0 nb (map) (map)))))
-        (xa-r8se-scan fn blocks 0 nb pc-m 0)))))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (at (xa-air-fn-attrs fn)))
+    (if (or (fx< nb 4) (not (xa-air-v-has-attr-p at "noguard")) (xa-air-v-has-attr-p at "opt-size")
+            (xa-air-v-has-attr-p at "isr") (xa-air-opt-has-handler-p blocks 0 nb)) fn
+      (let ((cands (xa-r8se-find-cands blocks 0 nb nil)))
+        (if (null cands) fn
+          (let* ((pc-m (xa-r8se-pc-blks blocks 0 nb (map)))
+                 (ok-m (xa-r8se-ok-blks blocks 1 nb pc-m (map)))
+                 (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
+                 (idx (xa-r8se-idx-blks blocks 0 nb (xa-r8se-seed-idx cands (map))))
+                 (pl (xa-r8se-plan cands ok-m frefs idx (xa-air-fn-valtbl fn) (map) (map) (map) (map) (map) 0 (map))))
+            (if (fx= (map-len (nth 0 pl)) 0) fn
+              (xa-air-opt-rebuild-fn fn (xa-r8se-apply-blks blocks 0 nb (nth 0 pl) (nth 1 pl) (nth 2 pl) nil)))))))))
 ;;; ---- R8 Pass 5: Merge & cold-sink duplicate constant-return exit blocks in loopy functions ----
 ;; True when `blk` is an empty zero-param non-header block whose terminator is `(ret (i K))`, returning `K` or nil.
 (def- xa-r8cr-ret-const (blk)

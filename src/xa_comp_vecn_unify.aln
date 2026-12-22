@@ -2852,6 +2852,26 @@
               ((and (equal hd "len-of") (pairp (cdr f)) (stringp (cadr f))) (put m (cadr f) t))
               ((and (equal hd "len-lin") (pairp (cdr f))) (xa-air-mark-ll-terms (cddr f) m))
               (t m))))))))
+;; Collect all SSA var names appearing in fact S-expression worklist `wl` into `acc`.
+(def- xa-air-r1-sexp-collect-wl (wl acc)
+  (cond
+    ((null wl) acc)
+    ((pairp (car wl)) (xa-air-r1-sexp-collect-wl (cons (car (car wl)) (cons (cdr (car wl)) (cdr wl))) acc))
+    ((or (stringp (car wl)) (symbolp (car wl))) (xa-air-r1-sexp-collect-wl (cdr wl) (put acc (str (car wl)) t)))
+    (t (xa-air-r1-sexp-collect-wl (cdr wl) acc))))
+;; Collect all SSA var names referenced by operand list `ops` (direct `var` or `imm-fact`) into `acc`.
+(def- xa-air-r1-ops-collect-vars (ops acc)
+  (if (null ops) acc
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (cond
+        ((eq tg 'var) (xa-air-r1-ops-collect-vars (cdr ops) (put acc (xa-air-v-op-arg1 a) t)))
+        ((eq tg 'imm-fact) (xa-air-r1-ops-collect-vars (cdr ops) (xa-air-r1-sexp-collect-wl (list (xa-air-v-op-arg1 a)) acc)))
+        (t (xa-air-r1-ops-collect-vars (cdr ops) acc))))))
+;; Collect all SSA var names referenced by leading pinned ops in `v[i..n)` into `acc` (`O(P)`).
+(def xa-air-r1-pinned-vars ((v vec) (i i64) (n i64) acc)
+  (if (or (fx>= i n) (not (xa-air-r1-pinned-inst-p (vec-ref v i)))) acc
+    (let* ((ins (vec-ref v i)) (a1 (xa-air-r1-ops-collect-vars (xa-air-inst-args ins) acc)))
+      (xa-air-r1-pinned-vars v (fx+ i 1) n (xa-air-r1-sexp-collect-wl (xa-air-inst-facts ins) a1)))))
 ;; Mark peer SSA variable names from `imm-fact` operands of leading pinned `h.refine` ops in `insts[i..n)` into `m`.
 (def xa-air-mark-refine-frefs ((insts vec) (i i64) (n i64) m)
   (if (fx>= i n) m
@@ -2861,10 +2881,7 @@
         (let* ((as (vec-ref ins 3))
                (a1 (if (and (pairp as) (pairp (cdr as))) (cadr as) nil))
                (m1 (if (and (pairp a1) (eq (car a1) 'imm-fact))
-                     (let ((f (cadr a1)))
-                       (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
-                         (put m (cadr f) t) m))
-                     m)))
+                     (xa-air-mark-peer-facts (list (cadr a1)) m) m)))
           (xa-air-mark-refine-frefs insts (fx+ i 1) n m1))))))
 ;; Push `(list 'var peer)` entries for `(len-of ...)` facts in `fs` onto worklist `wl`.
 (def xa-air-opt-dce-facts-wl (fs wl)

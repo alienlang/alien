@@ -898,6 +898,132 @@
                   (and (= (at cc2 0) 0) (aos-run-eq (list cb2) "CD_IEEE_OK")))))
     (and ok-h1 ok-h2 ok-cd)))
 
+;; Parse unsigned decimal digits starting at `pos` in `txt`, returning `-1` if none.
+(def- aos-parse-dec ((txt str) (pos i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= pos (len txt))
+    (if seen acc -1)
+    (let ((b (byte txt pos)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (aos-parse-dec txt (fx+ pos 1) (fx+ (fx* acc 10) (fx- b 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Extract integer following `key` in `txt`, returning `-1` if absent.
+(def- aos-kv-i64 ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0) -1 (aos-parse-dec txt (fx+ p (len key)) 0 nil))))
+
+;; Verify exact `gc:len\n<guest-bytes>` frame against `want + "\n"` with `gc > 0`.
+(def- aos-wasm-gc-stress-ok-p ((raw str) (want str)) -> bool
+  (let* ((nl (string-find raw "\n" 0))
+         (hdr (if (fx> nl 0) (sub raw 0 nl) ""))
+         (col (string-find hdr ":" 0))
+         (gcn (if (fx> col 0) (aos-parse-dec hdr 0 0 nil) -1))
+         (exp (cat want "\n")))
+    (and (fx> nl 0) (fx> col 0) (fx> gcn 0)
+         (equal hdr (cat (str gcn) ":" (str (len exp))))
+         (equal (sub raw (fx+ nl 1) (len raw)) exp))))
+
+;; Pin Wasm GC-stress frame checker against every malformed/spoofed output variant.
+(def- aos-wasm-gc-stress-pins-ok-p ((want str)) -> bool
+  (let* ((el (str (fx+ (len want) 1)))
+         (ok-ex (aos-wasm-gc-stress-ok-p (cat "32002:" el "\n" want "\n") want))
+         (r-body (aos-wasm-gc-stress-ok-p (cat "32002:" el "\n" want "\r") want))
+         (r-emp (aos-wasm-gc-stress-ok-p "32002:0\n" want))
+         (r-prt (aos-wasm-gc-stress-ok-p "32002:4\n9524" want))
+         (r-nlf (aos-wasm-gc-stress-ok-p (cat "32002:" (str (len want)) "\n" want) want))
+         (r-spc (aos-wasm-gc-stress-ok-p
+                  (cat "32002:" (str (fx+ (len want) 2)) "\n" want " \n") want))
+         (r-enl (aos-wasm-gc-stress-ok-p
+                  (cat "32002:" (str (fx+ (len want) 2)) "\n" want "\n\n") want))
+         (r-cr (aos-wasm-gc-stress-ok-p
+                 (cat "32002:" (str (fx+ (len want) 2)) "\n" want "\r\n") want))
+         (r-gc1 (aos-wasm-gc-stress-ok-p
+                  (cat "32002:" (str (fx+ (len want) 6)) "\n" want "|GC=1\n") want))
+         (r-gc2 (aos-wasm-gc-stress-ok-p
+                  (cat "0:" (str (fx+ (len want) 12)) "\n" want "|GC=1\nextra\n") want))
+         (r-gc3 (aos-wasm-gc-stress-ok-p
+                  (cat "5:" (str (fx+ (len want) 12)) "\n" want "|GC=1\nextra\n") want))
+         (r-xln (aos-wasm-gc-stress-ok-p
+                  (cat "32002:" (str (fx+ (len want) 7)) "\n" want "\nextra\n") want))
+         (r-gc0 (aos-wasm-gc-stress-ok-p (cat "0:" el "\n" want "\n") want))
+         (r-bad (aos-wasm-gc-stress-ok-p (cat "NaN:" el "\n" want "\n") want)))
+    (and ok-ex (not r-body) (not r-emp) (not r-prt) (not r-nlf) (not r-spc) (not r-enl)
+         (not r-cr) (not r-gc1) (not r-gc2) (not r-gc3) (not r-xln)
+         (not r-gc0) (not r-bad))))
+
+;; Run Wasm32 module under Node with `alien_wasm_gc_stress(1)` and verify full output + GC.
+(def- aos-run-wasm-gc-stress ((node-bin str) (wasm-path str) (want str)) -> bool
+  (!fs-ro !exec !try)
+  (let* ((js (cat "const fs=require('fs'),b=fs.readFileSync('" wasm-path "'),"
+                  "i=new WebAssembly.Instance(new WebAssembly.Module(b),{});"
+                  "i.exports.alien_wasm_gc_stress(1);"
+                  "i.exports.main();"
+                  "const out=Buffer.from(new Uint8Array(i.exports.memory.buffer,"
+                  "i.exports.alien_out_ptr(),i.exports.alien_out_len()));"
+                  "const gc=i.exports.alien_wasm_gc_stress_count();"
+                  "process.stdout.write(String(gc)+':'+String(out.length)+'\\n');"
+                  "process.stdout.write(out);"))
+         (r (sh/exec-cmd (list node-bin "-e" js) "")))
+    (and (= (at r 0) 0) (aos-wasm-gc-stress-ok-p (at r 1) want))))
+
+;; Verify W154 cold-sink `h.refine` prefix + native GC-stress parity across x86-64, AArch64,
+;; and Wasm32 under `-O2 --verify-ir` (all 3 fail before the fix on unpatched W154).
+(def- aos-check-w154-cold-sink ((tmp str) (q (? str)) (nd (? str))) -> bool
+  (!io !fs !exec !try)
+  (let* ((src "tests/regress/w154_cold_sink_hrefine_soundness.aln")
+         (want (aos-line1
+                 (sh/read-file-or
+                   "tests/regress/w154_cold_sink_hrefine_soundness.expected" "")))
+         (bx (cat tmp "/w154_x64"))
+         (ba (cat tmp "/w154_a64"))
+         (bw (cat tmp "/w154_o2.wasm"))
+         (cx (sh/exec-cmd
+               (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" bx) ""))
+         (rx (if (= (at cx 0) 0)
+               (sh/exec-cmd
+                 (list bx "--gc-size" "65536" "--gc-stats" "--call" "main") "")
+               (list 1 "" "")))
+         (gcx (aos-kv-i64 (cat (at rx 1) "\n" (at rx 2)) "GC_COLLECTIONS="))
+         (ok-x (aos-check
+                 (cat "W154 cold-sink x86-64 -O2 --verify-ir + GC64K (GC_COLLECTIONS="
+                      (str gcx) ")")
+                 (and (= (at cx 0) 0) (= (at rx 0) 0)
+                      (equal (aos-line1 (at rx 1)) want) (fx> gcx 0))))
+         (ca (sh/exec-cmd
+               (list "./build/alien" "-O2" "--verify-ir" "--target" "aarch64-linux"
+                     "--file" src "--bin" ba) ""))
+         (ok-a (if (null q)
+                 (and (aos-check "W154 cold-sink AArch64 -O2 --verify-ir build"
+                        (= (at ca 0) 0))
+                      (aos-skip "W154 cold-sink AArch64 run" "qemu-aarch64"))
+                 (let* ((ra (if (= (at ca 0) 0)
+                              (sh/exec-cmd
+                                (list q ba "--gc-size" "65536" "--gc-stats"
+                                      "--call" "main") "")
+                              (list 1 "" "")))
+                        (gca (aos-kv-i64 (cat (at ra 1) "\n" (at ra 2))
+                               "GC_COLLECTIONS=")))
+                   (aos-check
+                     (cat "W154 cold-sink AArch64 -O2 --verify-ir + qemu GC64K ("
+                          (str gca) " GCs)")
+                     (and (= (at ca 0) 0) (= (at ra 0) 0)
+                          (equal (aos-line1 (at ra 1)) want) (fx> gca 0))))))
+         (cw (sh/exec-cmd
+               (list "./build/alien" "-O2" "--verify-ir" "--target" "wasm32"
+                     "--file" src "--out-obj" bw) ""))
+         (ok-w (if (null nd)
+                 (and (aos-check "W154 cold-sink Wasm32 -O2 --verify-ir build"
+                        (= (at cw 0) 0))
+                      (aos-skip "W154 cold-sink Wasm32 run" "node"))
+                 (aos-check "W154 cold-sink Wasm32 -O2 --verify-ir + node + GC stress"
+                   (and (= (at cw 0) 0)
+                        (aos-wasm-gc-stress-pins-ok-p want)
+                        (aos-run-wasm nd bw want)
+                        (aos-run-wasm-gc-stress nd bw want))))))
+    (and ok-x ok-a ok-w)))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/awfy_opt_soundness.aln")
@@ -965,8 +1091,11 @@
          (ok-cd4 (aos-check-compact-data4 tmp))
          (ok-vlin (aos-check-vlin-fbip tmp (sh/which "objdump") q nd))
          (ok-ch (aos-check-cd-havlak-invariants tmp))
-         (ok-crp (aos-check-acr-crp-scope tmp)))
-    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch ok-crp)))
+         (ok-crp (aos-check-acr-crp-scope tmp))
+         (ok-w154 (aos-check-w154-cold-sink tmp q nd)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx
+         ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch ok-crp
+         ok-w154)))
 
 ;; Helper extracting the leading `GC_COLLECTIONS=<N>` token from `--gc-stats` stderr.
 (def- aos-gc-coll-tok ((s str)) -> str
