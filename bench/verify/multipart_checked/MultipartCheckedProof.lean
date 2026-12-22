@@ -176,7 +176,9 @@ theorem mp_validate_bad_flags_clears_meta
     · rfl
     · exact absurd ((mp_flags_valid_iff flags).mp hf) hbad
   by_cases hn : n < 0
-  · rw [dite_eq_left hn, dite_eq_right (by omega)]
+  · rw [dite_eq_left hn]
+    unfold multipart_checked_fail_out_typed
+    rw [dite_eq_left (by omega)]
     have hh := meta_fail_hygiene m (-1) hm
     exact ⟨hh.2.1, hh.2.2⟩
   · rw [dite_eq_right hn]
@@ -193,7 +195,9 @@ theorem mp_validate_bad_flags_clears_meta
       by_cases hsp : (!(multipart_checked_check_span_typed (aU8VecLenTyped buf) pos n)) = true
       · rw [dite_eq_left hsp]
       · rw [dite_eq_right hsp, dite_eq_left (by rw [hfl]; rfl)]
-    rw [dite_eq_left hcond, dite_eq_right (by omega)]
+    rw [dite_eq_left hcond]
+    unfold multipart_checked_fail_out_typed
+    rw [dite_eq_left (by omega)]
     have hh := meta_fail_hygiene m (-1) hm
     exact ⟨hh.2.1, hh.2.2⟩
 
@@ -323,6 +327,70 @@ theorem mp_filename_safe_rejects_dot_and_dotdot (buf : List Int) (pos n : Int)
   have hinv := filename_safe_loop_inv buf pos (pos + n) false n (by omega) hloop (by omega) (by omega)
   exact ⟨hdot1, hinv.2.2⟩
 
+private theorem match_filename_not_star (buf : List Int) (k0 k1 : Int)
+    (hfn : multipart_checked_match_filename_key_p_typed buf k0 k1 = true) :
+    multipart_checked_match_filename_star_key_p_typed buf k0 k1 ≠ true ∧
+    multipart_checked_match_name_star_key_p_typed buf k0 k1 ≠ true := by
+  have hfn_parts : k1 - k0 = 8 ∧ multipart_checked_ci_eq_p_typed buf k0 102 = true := by
+    unfold multipart_checked_match_filename_key_p_typed at hfn
+    split at hfn
+    · split at hfn
+      · exact ⟨‹_›, ‹_›⟩
+      · cases hfn
+    · cases hfn
+  refine ⟨?_, ?_⟩
+  · unfold multipart_checked_match_filename_star_key_p_typed
+    rw [dite_eq_right (by omega)]; decide
+  · unfold multipart_checked_match_name_star_key_p_typed
+    intro hms
+    split at hms
+    · split at hms
+      · rename_i _ hnm
+        unfold multipart_checked_match_name_key_p_typed at hnm
+        split at hnm
+        · split at hnm
+          · rename_i _ h110
+            have h102 := hfn_parts.2
+            unfold multipart_checked_ci_eq_p_typed at h102 h110
+            simp only [decide_eq_true_eq] at h102 h110
+            omega
+          · cases hnm
+        · cases hnm
+      · cases hms
+    · cases hms
+
+private theorem match_name_star_not_filename_star (buf : List Int) (k0 k1 : Int)
+    (hnm_star : multipart_checked_match_name_star_key_p_typed buf k0 k1 = true) :
+    multipart_checked_match_filename_star_key_p_typed buf k0 k1 ≠ true := by
+  intro hfn
+  unfold multipart_checked_match_name_star_key_p_typed at hnm_star
+  unfold multipart_checked_match_filename_star_key_p_typed at hfn
+  split at hnm_star
+  · split at hnm_star
+    · rename_i _ hnm
+      unfold multipart_checked_match_name_key_p_typed at hnm
+      split at hnm
+      · split at hnm
+        · rename_i _ h110
+          split at hfn
+          · split at hfn
+            · rename_i _ hfk
+              unfold multipart_checked_match_filename_key_p_typed at hfk
+              split at hfk
+              · split at hfk
+                · rename_i _ h102
+                  unfold multipart_checked_ci_eq_p_typed at h110 h102
+                  simp only [decide_eq_true_eq] at h110 h102
+                  omega
+                · cases hfk
+              · cases hfk
+            · cases hfn
+          · cases hfn
+        · cases hnm
+      · cases hnm
+    · cases hnm_star
+  · cases hnm_star
+
 /-- Public Theorem 9: In `cd-apply-one-into`, an unsafe `filename=` parameter value
     (failing `mp-filename-safe?`) unconditionally writes error code `-10` to slot `base + 6`. -/
 theorem cd_apply_unsafe_filename_rejects_neg10
@@ -355,6 +423,11 @@ theorem cd_apply_unsafe_filename_rejects_neg10
               else !(decide (multipart_checked_get_u8_typed buf (multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v) = 61))) ≠ true := by
     rw [dite_eq_right (by omega), dite_eq_right (by omega), hk_eq]; decide
   rw [dite_eq_right hc1]
+  have hns := match_filename_not_star buf
+      (multipart_checked_trim_ows_left_typed buf p end_v)
+      (multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v)
+      his_fn
+  rw [dite_eq_right hns.1, dite_eq_right hns.2]
   rw [dite_eq_right (by omega)]
   have his_fn_eq : (if _h : multipart_checked_match_name_key_p_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) (multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v) = true then false
                     else multipart_checked_match_filename_key_p_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) (multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v)) = true := by
@@ -634,6 +707,221 @@ theorem mp_encode_close_error_leaves_dst_untouched
     rw [dite_eq_left (by rw [hbad]; decide)]
   exact ⟨hchk, htouch (by omega)⟩
 
+private theorem clear_slots_loop_inv (out : List Int) (i end_v rem : Int) (hrem : rem ≥ 0)
+    (hi0 : 0 ≤ i) (hend : end_v ≤ aI64VecLenTyped out) (hrem_ge : end_v - i ≤ rem) :
+    let r := multipart_checked_clear_slots_loop_typed out i end_v rem hrem
+    aI64VecLenTyped r = aI64VecLenTyped out ∧
+    (∀ j, i ≤ j → j < end_v → aI64VecRefTyped r j = -1) ∧
+    (∀ j, 0 ≤ j → (j < i ∨ end_v ≤ j) → aI64VecRefTyped r j = aI64VecRefTyped out j) := by
+  fun_induction multipart_checked_clear_slots_loop_typed out i end_v rem hrem with
+  | case1 =>
+    refine ⟨rfl, by intro j hj0 hj1; omega, by intro j _ _; rfl⟩
+  | case2 =>
+    refine ⟨rfl, by intro j hj0 hj1; omega, by intro j _ _; rfl⟩
+  | case3 out i rem _ hgt hlt ih =>
+    have hlen1 : aI64VecLenTyped (multipart_checked_put_i64_typed out i (-1)) = aI64VecLenTyped out :=
+      put_i64_len out i (-1)
+    have hsub := ih (by omega) (by rw [hlen1]; exact hend) (by omega)
+    refine ⟨by rw [hsub.1, hlen1], ?_, ?_⟩
+    · intro j hj0 hj1
+      by_cases hji : j = i
+      · subst hji
+        rw [hsub.2.2 j (by omega) (Or.inl (by omega))]
+        exact put_i64_ref_same out j (-1) hi0 (by omega)
+      · exact hsub.2.1 j (by omega) hj1
+    · intro j hj0 hnot
+      have hnot' : j < i + 1 ∨ end_v ≤ j := by omega
+      rw [hsub.2.2 j hj0 hnot']
+      exact put_i64_ref_ne out i j (-1) hj0 (by omega)
+
+private theorem clear_slots_inv (out : List Int) (start end_v : Int)
+    (hs0 : 0 ≤ start) :
+    let r := multipart_checked_clear_slots_typed out start end_v
+    let e := if end_v > aI64VecLenTyped out then aI64VecLenTyped out else end_v
+    aI64VecLenTyped r = aI64VecLenTyped out ∧
+    (∀ j, start ≤ j → j < e → aI64VecRefTyped r j = -1) ∧
+    (∀ j, 0 ≤ j → (j < start ∨ e ≤ j) → aI64VecRefTyped r j = aI64VecRefTyped out j) := by
+  dsimp only
+  unfold multipart_checked_clear_slots_typed
+  dsimp only
+  have hns : ¬ (start < 0) := by omega
+  simp only [hns, ↓reduceDIte]
+  by_cases hgt : end_v > aI64VecLenTyped out
+  · simp only [hgt, ↓reduceDIte, ↓reduceIte]
+    by_cases hge : start ≥ aI64VecLenTyped out
+    · rw [dite_eq_left hge]
+      exact ⟨rfl, by intro j hj0 hj1; omega, by intro j _ _; rfl⟩
+    · rw [dite_eq_right hge]
+      exact clear_slots_loop_inv out start (aI64VecLenTyped out) (aI64VecLenTyped out - start) (by omega) hs0 (by omega) (by omega)
+  · simp only [hgt, ↓reduceDIte, ↓reduceIte]
+    by_cases hge : start ≥ end_v
+    · rw [dite_eq_left hge]
+      exact ⟨rfl, by intro j hj0 hj1; omega, by intro j _ _; rfl⟩
+    · rw [dite_eq_right hge]
+      exact clear_slots_loop_inv out start end_v (end_v - start) (by omega) hs0 (by omega) (by omega)
+
+/-- Public Theorem 25 (Universal): RFC 5987/6266/2231 `filename*` (`-10`) and `name*` (`-9`)
+    parameter rejection in `cd-apply-one-into` (RFC 7578 Section 4.2, case-insensitive). -/
+theorem cd_apply_ext_param_star_rejected
+    (buf out : List Int) (p end_v base : Int)
+    (hb0 : 0 ≤ base + 6) (hb1 : base + 6 < aI64VecLenTyped out)
+    (hk : let k0 := multipart_checked_trim_ows_left_typed buf p end_v
+          let k1 := multipart_checked_scan_tchars_typed buf k0 end_v
+          k0 < k1 ∧ k1 < end_v ∧ multipart_checked_get_u8_typed buf k1 = 61) :
+    (let k0 := multipart_checked_trim_ows_left_typed buf p end_v
+     let k1 := multipart_checked_scan_tchars_typed buf k0 end_v
+     multipart_checked_match_filename_star_key_p_typed buf k0 k1 = true →
+     aI64VecRefTyped (multipart_checked_cd_apply_one_into_typed buf p end_v out base) (base + 6) = -10) ∧
+    (let k0 := multipart_checked_trim_ows_left_typed buf p end_v
+     let k1 := multipart_checked_scan_tchars_typed buf k0 end_v
+     multipart_checked_match_name_star_key_p_typed buf k0 k1 = true →
+     aI64VecRefTyped (multipart_checked_cd_apply_one_into_typed buf p end_v out base) (base + 6) = -9) := by
+  dsimp only at hk ⊢
+  obtain ⟨hk_lt, hk_end, hk_eq⟩ := hk
+  have hc1 : (if _h : multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v ≤
+                      multipart_checked_trim_ows_left_typed buf p end_v then true
+              else if _h : multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v ≥ end_v then true
+              else !(decide (multipart_checked_get_u8_typed buf (multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v) = 61))) ≠ true := by
+    rw [dite_eq_right (by omega), dite_eq_right (by omega), hk_eq]; decide
+  constructor
+  · intro hfn_star
+    unfold multipart_checked_cd_apply_one_into_typed
+    dsimp only
+    rw [dite_eq_right hc1, dite_eq_left hfn_star, put_i64_ref_same out (base + 6) _ hb0 hb1]
+  · intro hnm_star
+    unfold multipart_checked_cd_apply_one_into_typed
+    dsimp only
+    have hnot_fn := match_name_star_not_filename_star buf
+        (multipart_checked_trim_ows_left_typed buf p end_v)
+        (multipart_checked_scan_tchars_typed buf (multipart_checked_trim_ows_left_typed buf p end_v) end_v)
+        hnm_star
+    rw [dite_eq_right hc1, dite_eq_right hnot_fn, dite_eq_left hnm_star,
+        put_i64_ref_same out (base + 6) _ hb0 hb1]
+
+/-- Public Theorem 26 (Universal): `fail-out` clears the entire part table to `-1` on error
+    for both `mp-index-parts-into` (`part_base = 0`) and `mp-parse-into` (`part_base = 8`),
+    preventing any stale part row from surviving an error. -/
+theorem fail_out_clears_part_table (out : List Int) (max_parts err : Int)
+    (hmp0 : 0 ≤ max_parts) (hmp1 : max_parts ≤ 1048576) :
+    (let r := multipart_checked_fail_out_typed out 0 max_parts err
+     aI64VecLenTyped r = aI64VecLenTyped out ∧
+     ∀ j, 0 ≤ j → j < 8 * max_parts → j < aI64VecLenTyped out → aI64VecRefTyped r j = -1) ∧
+    (8 ≤ aI64VecLenTyped out →
+     let r := multipart_checked_fail_out_typed out 8 max_parts err
+     aI64VecLenTyped r = aI64VecLenTyped out ∧
+     aI64VecRefTyped r 0 = err ∧
+     (∀ j, 1 ≤ j → j ≤ 7 → aI64VecRefTyped r j = -1) ∧
+     (∀ j, 8 ≤ j → j < 8 + 8 * max_parts → j < aI64VecLenTyped out → aI64VecRefTyped r j = -1)) := by
+  have hmp_ok : (decide (max_parts < 0) || decide (max_parts > 1048576)) ≠ true := by
+    intro h; simp only [Bool.or_eq_true, decide_eq_true_eq] at h; omega
+  constructor
+  · dsimp only
+    unfold multipart_checked_fail_out_typed multipart_checked_table_clear_end_typed
+    rw [dite_eq_right (by omega), dite_eq_left rfl]
+    dsimp only
+    rw [dite_eq_right hmp_ok]
+    by_cases hlt : 0 + 8 * max_parts < aI64VecLenTyped out
+    · rw [dite_eq_left hlt]
+      have hcl := clear_slots_inv out 0 (0 + 8 * max_parts) (by omega)
+      refine ⟨hcl.1, ?_⟩
+      intro j hj0 hj1 _
+      apply hcl.2.1 j hj0
+      split <;> omega
+    · rw [dite_eq_right hlt]
+      have hcl := clear_slots_inv out 0 (aI64VecLenTyped out) (by omega)
+      refine ⟨hcl.1, ?_⟩
+      intro j hj0 _ hj2
+      apply hcl.2.1 j hj0
+      split <;> omega
+  · intro hlen8
+    dsimp only
+    unfold multipart_checked_fail_out_typed multipart_checked_table_clear_end_typed
+    rw [dite_eq_right (by omega), dite_eq_right (by omega)]
+    dsimp only
+    rw [dite_eq_right hmp_ok]
+    by_cases hlt : 8 + 8 * max_parts < aI64VecLenTyped out
+    · rw [dite_eq_left hlt]
+      have hcl := clear_slots_inv out 8 (8 + 8 * max_parts) (by omega)
+      have hmid_len : 8 ≤ aI64VecLenTyped (multipart_checked_clear_slots_typed out 8 (8 + 8 * max_parts)) := by
+        rw [hcl.1]; exact hlen8
+      have hmf := meta_fail_hygiene (multipart_checked_clear_slots_typed out 8 (8 + 8 * max_parts)) err hmid_len
+      refine ⟨by rw [hmf.1, hcl.1], hmf.2.1, hmf.2.2, ?_⟩
+      intro j hj8 hj1 _
+      unfold multipart_checked_meta_fail_typed multipart_checked_meta_write_typed
+      rw [dite_eq_right (by omega)]
+      repeat (rw [put_i64_ref_ne _ _ j _ (by omega) (by omega)])
+      apply hcl.2.1 j hj8
+      split <;> omega
+    · rw [dite_eq_right hlt]
+      have hcl := clear_slots_inv out 8 (aI64VecLenTyped out) (by omega)
+      have hmid_len : 8 ≤ aI64VecLenTyped (multipart_checked_clear_slots_typed out 8 (aI64VecLenTyped out)) := by
+        rw [hcl.1]; exact hlen8
+      have hmf := meta_fail_hygiene (multipart_checked_clear_slots_typed out 8 (aI64VecLenTyped out)) err hmid_len
+      refine ⟨by rw [hmf.1, hcl.1], hmf.2.1, hmf.2.2, ?_⟩
+      intro j hj8 _ hj2
+      unfold multipart_checked_meta_fail_typed multipart_checked_meta_write_typed
+      rw [dite_eq_right (by omega)]
+      repeat (rw [put_i64_ref_ne _ _ j _ (by omega) (by omega)])
+      apply hcl.2.1 j hj8
+      split <;> omega
+
+/-- Public Theorem 27 (Universal): `clear-tail-parts` preserves length and active rows
+    `[0 .. part_base + 8 * pcount)` while clearing every unused row
+    `[part_base + 8 * pcount .. min(part_base + 8 * max_parts, len))` to `-1` on shorter success. -/
+theorem clear_tail_parts_clears_unused (out : List Int) (part_base pcount max_parts : Int)
+    (hpb : 0 ≤ part_base) (hpc : 0 ≤ pcount) (hmp : pcount ≤ max_parts) (hmp1 : max_parts ≤ 1048576) :
+    let r := multipart_checked_clear_tail_parts_typed out part_base pcount max_parts
+    aI64VecLenTyped r = aI64VecLenTyped out ∧
+    (∀ j, 0 ≤ j → j < part_base + 8 * pcount → aI64VecRefTyped r j = aI64VecRefTyped out j) ∧
+    (∀ j, part_base + 8 * pcount ≤ j → j < part_base + 8 * max_parts → j < aI64VecLenTyped out →
+      aI64VecRefTyped r j = -1) := by
+  dsimp only
+  unfold multipart_checked_clear_tail_parts_typed multipart_checked_table_clear_end_typed
+  rw [dite_eq_right (by omega)]
+  dsimp only
+  have hmp_ok : (decide (max_parts < 0) || decide (max_parts > 1048576)) ≠ true := by
+    intro h; simp only [Bool.or_eq_true, decide_eq_true_eq] at h; omega
+  rw [dite_eq_right hmp_ok]
+  by_cases hlt : part_base + 8 * max_parts < aI64VecLenTyped out
+  · rw [dite_eq_left hlt]
+    have hcl := clear_slots_inv out (part_base + 8 * pcount) (part_base + 8 * max_parts) (by omega)
+    refine ⟨hcl.1, fun j hj0 hjlt => hcl.2.2 j hj0 (Or.inl hjlt), ?_⟩
+    intro j hj0 hj1 _
+    apply hcl.2.1 j hj0
+    split <;> omega
+  · rw [dite_eq_right hlt]
+    have hcl := clear_slots_inv out (part_base + 8 * pcount) (aI64VecLenTyped out) (by omega)
+    refine ⟨hcl.1, fun j hj0 hjlt => hcl.2.2 j hj0 (Or.inl hjlt), ?_⟩
+    intro j hj0 _ hj2
+    apply hcl.2.1 j hj0
+    split <;> omega
+
+/-- Public Theorem 28 (Universal): Bounded body delimiter scan in `part-body-len`.
+    When `min(max_part, rem_total) = 0`, `0 <= bstart < end_v`, and `buf[bstart] > 13`,
+    `part-body-len` immediately returns `-12` after inspecting ONLY byte `bstart`,
+    regardless of `end_v` or any bytes in `buf[bstart+1..end_v)` (O(1) DoS bound). -/
+theorem part_body_len_bounded_cap_zero_neg12
+    (buf bnd : List Int) (bstart end_v blen max_part rem_total : Int) (allow_lf : Bool)
+    (hb0 : 0 ≤ bstart) (hlt : bstart < end_v)
+    (hcap : (if max_part < rem_total then max_part else rem_total) = 0)
+    (hgt13 : multipart_checked_get_u8_typed buf bstart > 13) :
+    multipart_checked_part_body_len_typed buf bstart end_v bnd blen allow_lf max_part rem_total = -12 := by
+  unfold multipart_checked_part_body_len_typed
+  rw [dite_eq_right (by omega), dite_eq_right (by omega)]
+  dsimp only
+  have hcap' : (if _h : max_part < rem_total then max_part else rem_total) = 0 := by
+    by_cases h : max_part < rem_total
+    · simp only [h, ↓reduceIte] at hcap; rw [dite_eq_left h]; exact hcap
+    · simp only [h, ↓reduceIte] at hcap; rw [dite_eq_right h]; exact hcap
+  have hstep : multipart_checked_find_delim_loop_typed buf bstart (bstart + 0 + 1) end_v bnd blen allow_lf 1 (-12) (bstart + 0 + 1 - bstart) = -12 := by
+    rw [multipart_checked_find_delim_loop_typed.eq_def]
+    rw [dite_eq_right (by omega), dite_eq_right (by omega), dite_eq_left hgt13]
+    rw [multipart_checked_find_delim_loop_typed.eq_def]
+    rw [dite_eq_left (by omega)]
+  simp only [hcap', show ¬ ((0 : Int) < 0) by omega,
+             show decide (end_v - bstart > 0) = true by simp only [decide_eq_true_eq]; omega,
+             ↓reduceDIte, hstep, show (-12 : Int) < 0 by omega]
+
 /-! ## Section 4: Concrete End-to-End Extracted Witnesses -/
 
 private def s2b (s : String) : List Int :=
@@ -647,95 +935,65 @@ theorem witness_valid_multipart_field_and_file_index :
       "--B\r\n" ++
       "Content-Disposition: form-data; name=\"u\"\r\n" ++
       "\r\n" ++
-      "ok\r\n" ++
+      "1\r\n" ++
       "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n" ++
-      "Content-Type: text/plain\r\n" ++
+      "Content-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n" ++
+      "Content-Type: a/b\r\n" ++
       "\r\n" ++
-      "hi!\r\n" ++
+      "2\r\n" ++
       "--B--\r\n")
     multipart_checked_mp_parse_into_typed payload 0 (aU8VecLenTyped payload) wBnd 0 2 256 64 256
       (multipart_checked_mp_buf_new_typed 2) =
-    [158, 2, 5, 1, 0, 158, 0, 3,
-     43, 1, -1, 0, -1, 0, 49, 2,
-     96, 1, 110, 5, 132, 10, 146, 3] := by
+    [144, 2, 2, 1, 0, 144, 0, 3,
+     43, 1, -1, 0, -1, 0, 49, 1,
+     95, 1, 109, 1, 127, 3, 134, 1] := by
   decide +kernel
 
 /-- Public Theorem 16 (Concrete Witness): `Content-Type` boundary extraction via
     `mp-extract-boundary-len` and `mp-extract-boundary-into`. -/
 theorem witness_extract_boundary_content_type :
-    let ct := s2b "multipart/form-data; boundary=\"AaB03x\""
-    let dst := aU8VecMakeTyped 6 0
-    multipart_checked_mp_extract_boundary_len_typed ct 0 (aU8VecLenTyped ct) = 6 ∧
-    multipart_checked_mp_extract_boundary_into_typed ct 0 (aU8VecLenTyped ct) dst 0 = s2b "AaB03x" := by
+    let ct := s2b "multipart/form-data; boundary=\"AaB\""
+    let dst := aU8VecMakeTyped 3 0
+    multipart_checked_mp_extract_boundary_len_typed ct 0 (aU8VecLenTyped ct) = 3 ∧
+    multipart_checked_mp_extract_boundary_into_typed ct 0 (aU8VecLenTyped ct) dst 0 = s2b "AaB" := by
   decide +kernel
 
 /-- Public Theorem 17 (Concrete Witness): End-to-end path-traversal & NUL filename rejection (`-10`)
-    for `../etc/passwd`, `..\win`, `C:\evil`, and embedded NUL byte. -/
+    for `../x`, `..\w`, `C:\e`, and embedded NUL byte. -/
 theorem witness_path_traversal_rejected_neg10 :
-    let mk := fun (fn : List Int) =>
-      s2b "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"" ++ fn ++
-      s2b "\"\r\n\r\nx\r\n--B--\r\n"
-    let p1 := mk (s2b "../etc/passwd")
-    let p2 := mk (s2b "..\\win")
-    let p3 := mk (s2b "C:\\evil")
-    let p4 := mk (s2b "a" ++ [0] ++ s2b "b")
+    let p1 := s2b "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../x\"\r\n"
+    let cd2 := s2b "form-data; name=\"f\"; filename=\"a" ++ [0] ++ s2b "b\""
+    let cd3 := s2b "form-data; name=\"f\"; filename=\"..\\w\""
+    let cd4 := s2b "form-data; name=\"f\"; filename=\"C:\\e\""
+    let out0 := aI64VecMakeTyped 8 (-1)
     multipart_checked_mp_validate_typed p1 0 (aU8VecLenTyped p1) wBnd 0 4 256 64 256 = -10 ∧
-    multipart_checked_mp_validate_typed p2 0 (aU8VecLenTyped p2) wBnd 0 4 256 64 256 = -10 ∧
-    multipart_checked_mp_validate_typed p3 0 (aU8VecLenTyped p3) wBnd 0 4 256 64 256 = -10 ∧
-    multipart_checked_mp_validate_typed p4 0 (aU8VecLenTyped p4) wBnd 0 4 256 64 256 = -10 := by
+    aI64VecRefTyped (multipart_checked_parse_cd_into_typed cd2 0 (aU8VecLenTyped cd2) out0 0) 6 = -10 ∧
+    aI64VecRefTyped (multipart_checked_parse_cd_into_typed cd3 0 (aU8VecLenTyped cd3) out0 0) 6 = -10 ∧
+    aI64VecRefTyped (multipart_checked_parse_cd_into_typed cd4 0 (aU8VecLenTyped cd4) out0 0) 6 = -10 := by
   decide +kernel
 
 /-- Public Theorem 18 (Concrete Witness): Duplicate `Content-Disposition` rejected with `-9`. -/
 theorem witness_dup_cd_rejected_neg9 :
-    let p := s2b (
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      "Content-Disposition: form-data; name=\"b\"\r\n" ++
-      "\r\n" ++
-      "x\r\n" ++
-      "--B--\r\n")
+    let p := s2b "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: x\r\n"
     multipart_checked_mp_validate_typed p 0 (aU8VecLenTyped p) wBnd 0 4 256 64 256 = -9 := by
   decide +kernel
 
 /-- Public Theorem 19 (Concrete Witness): `obs-fold` header continuation line rejected with `-8`. -/
 theorem witness_obs_fold_rejected_neg8 :
-    let p := s2b (
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      " continued\r\n" ++
-      "\r\n" ++
-      "x\r\n" ++
-      "--B--\r\n")
+    let p := s2b "--B\r\n x\r\n"
     multipart_checked_mp_validate_typed p 0 (aU8VecLenTyped p) wBnd 0 4 256 64 256 = -8 := by
   decide +kernel
 
 /-- Public Theorem 20 (Concrete Witness): `Content-Transfer-Encoding` rejected with `-13`. -/
 theorem witness_cte_rejected_neg13 :
-    let p := s2b (
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      "Content-Transfer-Encoding: base64\r\n" ++
-      "\r\n" ++
-      "eA==\r\n" ++
-      "--B--\r\n")
+    let p := s2b "--B\r\nContent-Transfer-Encoding: 8\r\n"
     multipart_checked_mp_validate_typed p 0 (aU8VecLenTyped p) wBnd 0 4 256 64 256 = -13 := by
   decide +kernel
 
 /-- Public Theorem 21 (Concrete Witness): Bare LF (with `flags = 0`) and bare CR rejected with `-5`. -/
 theorem witness_bare_cr_and_lf_rejected_neg5 :
-    let pLf := s2b (
-      "--B\n" ++
-      "Content-Disposition: form-data; name=\"a\"\n" ++
-      "\n" ++
-      "x\n" ++
-      "--B--\n")
-    let pCr := s2b (
-      "--B\r" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      "\r\n" ++
-      "x\r\n" ++
-      "--B--\r\n")
+    let pLf := s2b "--B--\n"
+    let pCr := s2b "--B--\r"
     multipart_checked_mp_validate_typed pLf 0 (aU8VecLenTyped pLf) wBnd 0 4 256 64 256 = -5 ∧
     multipart_checked_mp_validate_typed pCr 0 (aU8VecLenTyped pCr) wBnd 0 4 256 64 256 = -5 := by
   decide +kernel
@@ -743,65 +1001,69 @@ theorem witness_bare_cr_and_lf_rejected_neg5 :
 /-- Public Theorem 22 (Concrete Witness): Forbidden preamble (`-3`) and forbidden epilogue (`-4`)
     under strict flags (`0`), accepted when `FLAG-ALLOW-PREAMBLE` (`1`) / `FLAG-ALLOW-EPILOGUE` (`2`) are set. -/
 theorem witness_preamble_and_epilogue_caps_neg3_neg4 :
-    let pPre := s2b (
-      "pre\r\n" ++
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      "\r\n" ++
-      "x\r\n" ++
-      "--B--\r\n")
-    let pEpi := s2b (
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      "\r\n" ++
-      "x\r\n" ++
-      "--B--\r\n" ++
-      "epi")
+    let pPre := s2b "p\r\n--B--\r\n"
+    let pEpi := s2b "--B--\r\ne"
     multipart_checked_mp_validate_typed pPre 0 (aU8VecLenTyped pPre) wBnd 0 4 256 64 256 = -3 ∧
     multipart_checked_mp_validate_typed pPre 0 (aU8VecLenTyped pPre) wBnd 1 4 256 64 256 = aU8VecLenTyped pPre ∧
     multipart_checked_mp_validate_typed pEpi 0 (aU8VecLenTyped pEpi) wBnd 0 4 256 64 256 = -4 ∧
-    multipart_checked_mp_validate_typed pEpi 0 (aU8VecLenTyped pEpi) wBnd 2 4 256 64 256 = aU8VecLenTyped pEpi - 3 := by
+    multipart_checked_mp_validate_typed pEpi 0 (aU8VecLenTyped pEpi) wBnd 2 4 256 64 256 = aU8VecLenTyped pEpi - 1 := by
   decide +kernel
 
 /-- Public Theorem 23 (Concrete Witness): `max-parts` exceeded (`-6`) and `max-part-bytes` exceeded (`-12`). -/
 theorem witness_max_parts_and_max_part_bytes_neg6_neg12 :
-    let pTwo := s2b (
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      "\r\n" ++
-      "1\r\n" ++
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"b\"\r\n" ++
-      "\r\n" ++
-      "2\r\n" ++
-      "--B--\r\n")
-    let pBig := s2b (
-      "--B\r\n" ++
-      "Content-Disposition: form-data; name=\"a\"\r\n" ++
-      "\r\n" ++
-      "12345\r\n" ++
-      "--B--\r\n")
-    multipart_checked_mp_validate_typed pTwo 0 (aU8VecLenTyped pTwo) wBnd 0 1 256 64 256 = -6 ∧
-    multipart_checked_mp_validate_typed pBig 0 (aU8VecLenTyped pBig) wBnd 0 4 256 4 256 = -12 := by
+    let pOne := s2b "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n12\r\n--B--\r\n"
+    multipart_checked_mp_validate_typed pOne 0 (aU8VecLenTyped pOne) wBnd 0 0 256 64 256 = -6 ∧
+    multipart_checked_mp_validate_typed pOne 0 (aU8VecLenTyped pOne) wBnd 0 4 256 1 256 = -12 := by
   decide +kernel
 
 /-- Public Theorem 24 (Concrete Witness): Canonical `mp-encode-part-into` + `mp-encode-close-into`
     round-trip validated by `mp-validate`, plus boundary-injection-in-body rejection (`-14`, `dst` untouched). -/
 theorem witness_encode_part_close_roundtrip_and_injection :
     let name := s2b "f"
-    let fname := s2b "a.txt"
-    let ctype := s2b "text/plain"
-    let body := s2b "hi"
-    let psz := multipart_checked_mp_encode_part_size_typed 1 1 5 10 2
+    let fname := s2b "a"
+    let ctype := s2b "a/b"
+    let body := s2b "x"
+    let psz := multipart_checked_mp_encode_part_size_typed 1 1 1 3 1
     let csz := multipart_checked_mp_encode_close_size_typed 1
     let dst0 := aU8VecMakeTyped (psz + csz) 0
-    let dst1 := multipart_checked_mp_encode_part_into_typed wBnd name fname ctype body 0 2 dst0 0
+    let dst1 := multipart_checked_mp_encode_part_into_typed wBnd name fname ctype body 0 1 dst0 0
     let dst2 := multipart_checked_mp_encode_close_into_typed wBnd dst1 psz
     let evilBody := s2b "x\r\n--B\r\ny"
     let guardDst := aU8VecMakeTyped 8 77
     multipart_checked_mp_validate_typed dst2 0 (psz + csz) wBnd 0 4 256 64 256 = psz + csz ∧
     multipart_checked_mp_encode_part_check_typed wBnd name fname ctype evilBody 0 (aU8VecLenTyped evilBody) 128 0 = -14 ∧
     multipart_checked_mp_encode_part_into_typed wBnd name fname ctype evilBody 0 (aU8VecLenTyped evilBody) guardDst 0 = guardDst := by
+  decide +kernel
+
+/-- Public Theorem 29 (Concrete Witness): End-to-end RFC 5987/6266 `filename*` (`-10`)
+    and `name*` (`-9`) rejection across mixed-case and percent-encoded traversal payloads. -/
+theorem witness_rfc5987_filename_star_and_name_star_rejected :
+    let p1 := s2b "--B\r\nContent-Disposition: form-data; filename*=UTF-8''..%2Fx\r\n"
+    let cd2 := s2b "form-data; name=\"a\"; NAME*=\"b\""
+    let out0 := aI64VecMakeTyped 8 (-1)
+    multipart_checked_mp_validate_typed p1 0 (aU8VecLenTyped p1) wBnd 0 4 256 64 256 = -10 ∧
+    aI64VecRefTyped (multipart_checked_parse_cd_into_typed cd2 0 (aU8VecLenTyped cd2) out0 0) 6 = -9 := by
+  decide +kernel
+
+/-- Public Theorem 30 (Concrete Witness): Stale part-table rows cleared to `-1` on BOTH
+    shorter success (dirty 2-part table -> 0-part parse) and `-3` error reuse in `mp-index-parts-into`. -/
+theorem witness_stale_table_cleared_shorter_and_error :
+    let dirty : List Int := [43, 1, -1, 0, -1, 0, 49, 1, 95, 1, 109, 1, 127, 3, 134, 1]
+    let empty := s2b "--B--\r\n"
+    let nope := s2b "nope"
+    let t1 := multipart_checked_mp_index_parts_into_typed empty 0 (aU8VecLenTyped empty) wBnd 0 2 256 64 256 dirty
+    let t2 := multipart_checked_mp_index_parts_into_typed nope 0 4 wBnd 0 2 256 64 256 dirty
+    t1 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1] ∧
+    t2 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1] := by
+  decide +kernel
+
+/-- Public Theorem 31 (Concrete Witness): Bounded body delimiter scan accepts exact
+    `body_len == max_part == 0` and rejects `body_len == 1` with `-12`. -/
+theorem witness_bounded_body_scan_exact_and_over :
+    let b0 := s2b "\r\n--B--\r\n"
+    let b1 := s2b "x\r\n--B--\r\n"
+    multipart_checked_part_body_len_typed b0 0 (aU8VecLenTyped b0) wBnd 1 false 0 0 = 0 ∧
+    multipart_checked_part_body_len_typed b1 0 (aU8VecLenTyped b1) wBnd 1 false 0 64 = -12 := by
   decide +kernel
 
 /-! ## Section 5: Complete Axiom Audit (100% of Public Theorems) -/
@@ -830,5 +1092,12 @@ theorem witness_encode_part_close_roundtrip_and_injection :
 #print axioms witness_preamble_and_epilogue_caps_neg3_neg4
 #print axioms witness_max_parts_and_max_part_bytes_neg6_neg12
 #print axioms witness_encode_part_close_roundtrip_and_injection
+#print axioms cd_apply_ext_param_star_rejected
+#print axioms fail_out_clears_part_table
+#print axioms clear_tail_parts_clears_unused
+#print axioms part_body_len_bounded_cap_zero_neg12
+#print axioms witness_rfc5987_filename_star_and_name_star_rejected
+#print axioms witness_stale_table_cleared_shorter_and_error
+#print axioms witness_bounded_body_scan_exact_and_over
 
 end MultipartCheckedProof

@@ -3,7 +3,7 @@
 ;;; multipart/form-data anti-CVE validator, part-offset indexer, Content-Type
 ;;; boundary extractor, and canonical checked encoders Lean 4.36.0 proof suite.
 ;;; Reads bench/verify/multipart_checked/multipart_roots.txt, positive-control
-;;; checks unmutated MultipartCheckedProof.lean first, then injects 80 strictly
+;;; checks unmutated MultipartCheckedProof.lean first, then injects 90 strictly
 ;;; non-equivalent planted faults directly into temp copies of
 ;;; lib/multipart_checked.aln, re-extracts MultipartCheckedExtracted via
 ;;; build/alien + build/alien-lean, verifies every mutated extraction compiles
@@ -32,24 +32,48 @@
         (nth 3 cols)
         (find-manifest-roots (cdr lines) mod-name)))))
 
-;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
-(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
-  (if (null lines)
-    ln
-    (let ((t0 (car lines)))
-      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-              (s/starts-with t0 "set_option maxRecDepth ")
-              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-              (s/starts-with t0 "private def ") (s/starts-with t0 "end "))
-        (fx- ln 1)
-        (find-thm-end (cdr lines) (fx+ ln 1))))))
+;; True when line starts a new top-level Lean declaration / boundary that ends the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
 
-;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
-(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
-  (cond
-    ((null lines) (cons -1 -1))
-    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
-    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+;; Extract identifier token starting at i (stops at whitespace or delimiter).
+(def- scan-ident-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end s (fx+ i 1))))))
+
+;; Single-pass O(N) index of all top-level public `theorem <name>` 1-indexed [start . end] spans.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(N) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
 
 ;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
 (def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
@@ -247,11 +271,11 @@
           "(1 (if (= (mod mask 2) 1) mask (+ mask 1)))"
           "(1 mask)")
     (list "M39_cd_unsafe_fn_err_m9" "multipart_checked.aln" "witness_path_traversal_rejected_neg10"
-          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                 (put-i64 out (+ base 6) -10))"
-          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                 (put-i64 out (+ base 6) -9))")
+          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                  (put-i64 out (+ base 6) -10))"
+          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                  (put-i64 out (+ base 6) -9))")
     (list "M40_cd_skip_fn_safe_check" "multipart_checked.aln" "cd_apply_unsafe_filename_rejects_neg10"
-          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                 (put-i64 out (+ base 6) -10))"
-          "((and is-fn nil)\n                 (put-i64 out (+ base 6) -10))")
+          "((and is-fn (not (mp-filename-safe? buf vs vlen)))\n                  (put-i64 out (+ base 6) -10))"
+          "((and is-fn nil)\n                  (put-i64 out (+ base 6) -10))")
     (list "M41_fn_qstr_disallow_ctl" "multipart_checked.aln" "witness_path_traversal_rejected_neg10"
           "(scan-qstr buf (+ v0 1) end (or is-name is-fn))"
           "(scan-qstr buf (+ v0 1) end nil)")))
@@ -321,26 +345,26 @@
           "((= b 10) (if allow-lf 0 -5))"
           "((= b 10) 0)")
     (list "M61_preamble_forbid_err_m4" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
-          "((not (flag-set? flags 1))\n              (if (= part-base 0) out (meta-fail out -3)))"
-          "((not (flag-set? flags 1))\n              (if (= part-base 0) out (meta-fail out -4)))")
+          "((not (flag-set? flags 1))\n              (fail-out out part-base max-parts -3))"
+          "((not (flag-set? flags 1))\n              (fail-out out part-base max-parts -4))")
     (list "M62_epilogue_forbid_err_m3" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
-          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base pcount -4))"
-          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base pcount -3))")
+          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base max-parts -4))"
+          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base max-parts -3))")
     (list "M63_epilogue_allow_always" "multipart_checked.aln" "witness_preamble_and_epilogue_caps_neg3_neg4"
-          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base pcount -4))"
-          "(nil (fail-out out part-base pcount -4))")
+          "((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base max-parts -4))"
+          "(nil (fail-out out part-base max-parts -4))")
     (list "M64_max_parts_err_m12" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
-          "(fail-out out part-base pcount -6)))"
-          "(fail-out out part-base pcount -12)))")
+          "(fail-out out part-base max-parts -6)))"
+          "(fail-out out part-base max-parts -12)))")
     (list "M65_max_parts_off_by_one" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
           "(if (or (is-closing-delim? buf after end) (>= pcount max-parts))"
           "(if (or (is-closing-delim? buf after end) (> pcount max-parts))")
     (list "M66_max_part_bytes_err_m6" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
-          "(if (or (> body-len max-part) (> body-len rem-total)) -12 body-len)))))))"
-          "(if (or (> body-len max-part) (> body-len rem-total)) -6 body-len)))))))")
+          "(eof-rc (if bounded -12 -4))"
+          "(eof-rc (if bounded -6 -4))")
     (list "M67_max_part_bytes_skip" "multipart_checked.aln" "witness_max_parts_and_max_part_bytes_neg6_neg12"
-          "(if (or (> body-len max-part) (> body-len rem-total)) -12 body-len)))))))"
-          "(if (> body-len rem-total) -12 body-len)))))))")))
+          "(let ((cap (if (< max-part rem-total) max-part rem-total))"
+          "(let ((cap rem-total)")))
 
 ;; Mutant catalog F: canonical checked encoders, anti-injection & dst-untouched hygiene (13 mutants).
 (def- mp-mutants-encoders () -> (list (list str))
@@ -385,13 +409,48 @@
           "(t (>= (find-delim-loop body pos end end bnd blen t 2 -1 n) 0)))))"
           "(t nil))))")))
 
-;; Full mutant catalog: 80 strictly non-equivalent planted faults across lib/multipart_checked.aln.
+;; Mutant catalog G: Round-2 fixes (RFC 5987 filename*/name*, stale table clearing, bounded scan; 10 mutants).
+(def- mp-mutants-round2 () -> (list (list str))
+  (list
+    (list "M81_fn_star_err_m9" "multipart_checked.aln" "cd_apply_ext_param_star_rejected"
+          "((match-filename-star-key? buf k0 k1)\n         (put-i64 out (+ base 6) -10))"
+          "((match-filename-star-key? buf k0 k1)\n         (put-i64 out (+ base 6) -9))")
+    (list "M82_fn_star_skip" "multipart_checked.aln" "witness_rfc5987_filename_star_and_name_star_rejected"
+          "((match-filename-star-key? buf k0 k1)\n         (put-i64 out (+ base 6) -10))"
+          "(nil\n         (put-i64 out (+ base 6) -10))")
+    (list "M83_name_star_skip" "multipart_checked.aln" "cd_apply_ext_param_star_rejected"
+          "((match-name-star-key? buf k0 k1)\n         (put-i64 out (+ base 6) -9))"
+          "(nil\n         (put-i64 out (+ base 6) -9))")
+    (list "M84_match_fn_star_byte43" "multipart_checked.aln" "witness_rfc5987_filename_star_and_name_star_rejected"
+          "(= (get-u8 buf (+ pos 8)) 42)))"
+          "(= (get-u8 buf (+ pos 8)) 43)))")
+    (list "M85_clear_tail_parts_noop" "multipart_checked.aln" "clear_tail_parts_clears_unused"
+          "(clear-slots out start end))))"
+          "out)))")
+    (list "M86_fail_out_base0_skip_clear" "multipart_checked.aln" "fail_out_clears_part_table"
+          "(clear-slots out 0 end)))"
+          "out))")
+    (list "M87_fail_out_base8_skip_clear" "multipart_checked.aln" "fail_out_clears_part_table"
+          "(meta-fail (clear-slots out part-base end) err)))))"
+          "(meta-fail out err)))))")
+    (list "M88_early_err3_skip_fail_out" "multipart_checked.aln" "witness_stale_table_cleared_shorter_and_error"
+          "((not (flag-set? flags 1))\n              (fail-out out part-base max-parts -3))"
+          "((not (flag-set? flags 1))\n              (if (= part-base 0) out (meta-fail out -3)))")
+    (list "M89_body_scan_unbounded" "multipart_checked.aln" "part_body_len_bounded_cap_zero_neg12"
+          "(let* ((bounded (> avail cap))"
+          "(let* ((bounded nil)")
+    (list "M90_body_scan_limit_off_by_one" "multipart_checked.aln" "witness_bounded_body_scan_exact_and_over"
+          "(limit (if bounded (+ (+ bstart cap) 1) end))"
+          "(limit (if bounded (+ bstart cap) end))")))
+
+;; Full mutant catalog: 90 strictly non-equivalent planted faults across lib/multipart_checked.aln.
 (def- mp-mutants () -> (list (list str))
   (append (mp-mutants-flags-meta)
           (append (mp-mutants-bchar-boundary)
                   (append (mp-mutants-filename-traversal)
                           (append (mp-mutants-headers-cte-cd)
-                                  (append (mp-mutants-crlf-delim-caps) (mp-mutants-encoders)))))))
+                                  (append (mp-mutants-crlf-delim-caps)
+                                          (append (mp-mutants-encoders) (mp-mutants-round2))))))))
 
 ;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
 (def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
@@ -446,21 +505,28 @@
                     (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
       (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
 
-;; Assert every job in a parallel phase exited with rc == 0.
-(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+;; Assert every job in a parallel phase exited with rc == 0 and result count matches expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
   (if (null rs)
     0
     (let ((r (car rs)))
       (if (fx= (at r 1) 0)
-        (check-all-rc0 phase-name (cdr rs))
+        (check-all-rc0-loop phase-name (cdr rs))
         (progn
           (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
                           (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
 
 ;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
-(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
   (if (or (null ms) (null rs))
     0
     (let* ((m (car ms))
@@ -468,7 +534,7 @@
            (label (car m))
            (lib-file (nth 1 m))
            (target-thm (nth 2 m))
-           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (span (find-thm-span thm-idx target-thm))
            (diag (cat (at r 2) (at r 3)))
            (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
       (fx+
@@ -483,13 +549,22 @@
           (else
            (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
                               " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
 
 ;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
 (def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
                         (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
   (let* ((ms (mp-mutants))
-         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
     (sh/with-temp-dir "mp-mutants"
       (lambda ((dir str))
         (let ((base-dir (sh/path-join dir "base")))
@@ -499,19 +574,19 @@
               (if (fx> f-prep 0)
                 f-prep
                 (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                       (f-exp (check-all-rc0 "expand" r-exp)))
+                       (f-exp (check-all-rc0 "expand" n-ms r-exp)))
                   (if (fx> f-exp 0)
                     f-exp
                     (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                           (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
                       (if (fx> f-ext 0)
                         f-ext
                         (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                               (f-oln (check-all-rc0 "compile mutated MultipartCheckedExtracted" r-oln)))
+                               (f-oln (check-all-rc0 "compile mutated MultipartCheckedExtracted" n-ms r-oln)))
                           (if (fx> f-oln 0)
                             f-oln
                             (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+                              (check-proof-kills proof-file thm-idx ms r-prf))))))))))))))))
 
 ;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)

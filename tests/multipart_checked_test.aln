@@ -130,6 +130,15 @@
          (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; filename=\"x\"; filename=\"y\"") "B" 0) -9)
          (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"") "B" 0) -9)
          (fx= (mp/mp-validate nm257 0 (u8-vec-len nm257) bnd 0 16 4096 65536 1048576) -9)
+         ;; RFC 5987 / 6266 / 2231 `name*` (-9) and `filename*` (-10) rejection (case-insensitive)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name*=UTF-8''field") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; NAME*=UTF-8''b") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; Name*=\"b\"") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename*=\"../../etc/passwd\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; FILENAME*=UTF-8''ok.txt") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; FileName*0=\"..\"; filename*1=\"/x\"") "B" 0) -10)
+         (fx> (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; filenames=\"ok\"; names=\"ok\"") "B" 0) 0)
          ;; -10: path traversal & injection CVEs on filename and name
          (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"../etc/passwd\"") "B" 0) -10)
          (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"..\\win\"") "B" 0) -10)
@@ -223,9 +232,69 @@
          (fx= (u8-vec-ref e1 0) 90) (fx= (u8-vec-ref e2 0) 90) (fx= (u8-vec-ref e3 0) 90)
          (fx= (u8-vec-ref e4 0) 90) (fx= (u8-vec-ref e5 0) 90))))
 
+(def- slots-all-neg1? ((v &i64-vec) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) -1)) nil)
+    (t (slots-all-neg1? v (fx+ i 1) end))))
+
+(def- spin-bounded-zero ((i i64) (buf &u8-vec) (n i64) (bnd &u8-vec) (meta !i64-vec) (ok bool)) -> bool
+  (if (fx>= i 1000)
+    ok
+    (let* (((m1 !i64-vec) (mp/mp-validate-into buf 0 n bnd 0 4 4096 0 1048576 meta))
+           (rc (i64-vec-ref m1 0)))
+      (spin-bounded-zero (fx+ i 1) buf n bnd m1 (and ok (fx= rc -12))))))
+
+;; 4. Round-2 regressions: stale table clearing on shorter success & errors, plus bounded body scan.
+(def- test-round2-table-clear-and-bounded-scan () -> bool
+  (let* ((bnd (u8-str "B"))
+         (two (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1234\r\n--B\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n5678\r\n--B--\r\n"))
+         (one (u8-str "--B\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nhi\r\n--B--\r\n"))
+         (zero-body (u8-str "--B\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\n\r\n--B--\r\n"))
+         (one-body (u8-str "--B\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\nx\r\n--B--\r\n"))
+         (nope (u8-str "nope"))
+         (bad-p2 (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../x\"\r\n\r\nno\r\n--B--\r\n"))
+         ;; (a) `mp-index-parts-into`: 2-part -> 1-part clears row 1 [8..16); valid -> -3 clears [0..16)
+         ((t0 !i64-vec) (mp/mp-index-parts-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 (mp/mp-parts-new 2)))
+         (row1-was-set (fx>= (i64-vec-ref t0 8) 0))
+         ((t1 !i64-vec) (mp/mp-index-parts-into one 0 (u8-vec-len one) bnd 0 2 4096 65536 1048576 t0))
+         (shorter-cleared (and (fx>= (i64-vec-ref t1 0) 0) (slots-all-neg1? t1 8 16)))
+         ((t2 !i64-vec) (mp/mp-index-parts-into nope 0 4 bnd 0 2 4096 65536 1048576 t1))
+         (err3-cleared (slots-all-neg1? t2 0 16))
+         ;; (b) `mp-parse-into`: 2-part -> 1-part clears [16..24); valid -> -3 clears [8..24); mid-parse -10 clears [8..24)
+         ((b0 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 (mp/mp-buf-new 2)))
+         (buf-row1-set (and (fx= (i64-vec-ref b0 1) 2) (fx>= (i64-vec-ref b0 16) 0)))
+         ((b1 !i64-vec) (mp/mp-parse-into one 0 (u8-vec-len one) bnd 0 2 4096 65536 1048576 b0))
+         (buf-shorter-ok (and (fx= (i64-vec-ref b1 1) 1) (fx>= (i64-vec-ref b1 8) 0) (slots-all-neg1? b1 16 24)))
+         ((b2 !i64-vec) (mp/mp-parse-into nope 0 4 bnd 0 2 4096 65536 1048576 b1))
+         (buf-err3-ok (and (fx= (i64-vec-ref b2 0) -3) (slots-all-neg1? b2 1 24)))
+         ((b3 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 b2))
+         ((b4 !i64-vec) (mp/mp-parse-into bad-p2 0 (u8-vec-len bad-p2) bnd 0 2 4096 65536 1048576 b3))
+         (buf-err10-ok (and (fx= (i64-vec-ref b4 0) -10) (slots-all-neg1? b4 1 24)))
+         ((b5 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 b4))
+         ((b6 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) (u8-str "") 0 2 4096 65536 1048576 b5))
+         (buf-err2-ok (and (fx= (mp/mp-meta-rc b6) -2) (slots-all-neg1? b6 1 24)))
+         ;; (c) Bounded body scan: exact cap succeeds, cap+1 fails, 1 MiB body w/ max-part=0 & max-total=0 rejects O(1)
+         (big-pre (u8-str "--B\r\nContent-Disposition: form-data; name=\"big\"\r\n\r\n"))
+         (big-suf (u8-str "\r\n--B--\r\n"))
+         (big-body (u8-vec-make 1048576 65))
+         (big-wire (u8-cat big-pre (u8-cat big-body big-suf)))
+         (big-len (u8-vec-len big-wire)))
+    (and row1-was-set shorter-cleared err3-cleared
+         buf-row1-set buf-shorter-ok buf-err3-ok buf-err10-ok buf-err2-ok
+         (fx= (mp/mp-validate zero-body 0 (u8-vec-len zero-body) bnd 0 4 4096 0 0) (u8-vec-len zero-body))
+         (fx= (mp/mp-validate one-body 0 (u8-vec-len one-body) bnd 0 4 4096 0 100) -12)
+         (fx= (mp/mp-validate one-body 0 (u8-vec-len one-body) bnd 0 4 4096 100 0) -12)
+         (fx= (mp/mp-validate two 0 (u8-vec-len two) bnd 0 4 4096 4 8) (u8-vec-len two))
+         (fx= (mp/mp-validate two 0 (u8-vec-len two) bnd 0 4 4096 4 4) -12)
+         (fx= (mp/mp-validate big-wire 0 big-len bnd 0 4 4096 0 1048576) -12)
+         (fx= (mp/mp-validate big-wire 0 big-len bnd 0 4 4096 1048576 0) -12)
+         (spin-bounded-zero 0 big-wire big-len bnd (mp/mp-meta-new) t))))
+
 (def main () -> str
   (cond
     ((not (test-boundary-and-framing)) (error "multipart_checked_test: boundary/framing failed"))
     ((not (test-headers-and-cves)) (error "multipart_checked_test: headers/cves failed"))
     ((not (test-indexing-encoders-and-spin)) (error "multipart_checked_test: indexing/encoders/spin failed"))
+    ((not (test-round2-table-clear-and-bounded-scan)) (error "multipart_checked_test: round2 regressions failed"))
     (t "MULTIPART_CHECKED_OK ALL_TESTS_PASSED")))
