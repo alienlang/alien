@@ -197,13 +197,37 @@
 ;; Gate 0: --caps none --no-shake purity probe
 ;; ---------------------------------------------------------------------------
 
-;; Collects lib/ml/recsys_serve*.aln: the public module plus every internal helper sub-module it imports.
-(def- recsys-serve-sources ((names (list str)) (acc (list str))) -> (list str)
+;; Conses onto acc the lib path of each ml.recsys_serve* module named by an import form,
+;; descending into module bodies.
+(def- serve-imports ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((not (pairp f)) (serve-imports (cdr forms) acc))
+        ((eq (car f) 'module) (serve-imports (cdr forms) (serve-imports (cdr (cdr f)) acc)))
+        ((and (eq (car f) 'import) (strx/starts-with (str (car (cdr f))) "ml.recsys_serve"))
+         (let ((m (str (car (cdr f)))))
+           (serve-imports (cdr forms) (cons (cat "lib/ml/" (sub m 3 (len m)) ".aln") acc))))
+        (t (serve-imports (cdr forms) acc))))))
+
+;; Collects the todo sources plus every ml.recsys_serve* module in their import closure;
+;; shells such as recsys_serve_cli that lib/ml/recsys_serve.aln never imports stay out.
+(def- recsys-serve-sources ((todo (list str)) (seen (map str bool)) (acc (list str)))
+  -> (list str) (!fs-ro !try)
   (cond
-    ((null names) (reverse acc))
-    ((and (strx/starts-with (car names) "recsys_serve") (strx/ends-with (car names) ".aln"))
-     (recsys-serve-sources (cdr names) (cons (cat "lib/ml/" (car names)) acc)))
-    (t (recsys-serve-sources (cdr names) acc))))
+    ((null todo) acc)
+    ((has seen (car todo)) (recsys-serve-sources (cdr todo) seen acc))
+    (t (recsys-serve-sources (serve-imports (parse-lisp (read-file (car todo))) (cdr todo))
+                             (put seen (car todo) t) (cons (car todo) acc)))))
+
+;; Counts !dyn symbol tokens in the parsed forms x (comments and strings never match, and
+;; case-folded spellings such as !DYN do).
+(def- dyn-token-count ((x any) (n i64)) -> i64
+  (cond
+    ((pairp x) (dyn-token-count (cdr x) (dyn-token-count (car x) n)))
+    ((eq x '!dyn) (fx+ n 1))
+    (t n)))
 
 ;; Returns t iff x is equal to an element of xs.
 (def- has-str-p ((xs (list str)) (x str)) -> bool
@@ -217,7 +241,8 @@
   (if (null paths)
     n
     (progn
-      (assert-true (cat (car paths) " has 0 !dyn") (fx< (string-find (read-file (car paths)) "!dyn" 0) 0))
+      (assert-true (cat (car paths) " has 0 !dyn")
+                   (fx= (dyn-token-count (parse-lisp (read-file (car paths))) 0) 0))
       (assert-no-dyn (cdr paths) (fx+ n 1)))))
 
 ;; Compiles and runs a probe calling every new entry point of ml.recsys_serve (and ml.serve_pool)
@@ -248,10 +273,10 @@
          (_c (assert-eq (cat "caps-none --no-shake compile: " (at rc 2)) 0 (at rc 0)))
          (rr (sh/exec-cmd (list bin "--call" "main") ""))
          (_r (assert-eq (cat "caps-none probe run: " (at rr 2)) 0 (at rr 0))))
-    (let ((srcs (recsys-serve-sources (sys-readdir "lib/ml") nil)))
+    (let ((srcs (recsys-serve-sources (list "lib/ml/recsys_serve.aln") (map) nil)))
       (assert-true "recsys_serve.aln is among the scanned sources" (has-str-p srcs "lib/ml/recsys_serve.aln"))
       (assert-true "recsys_serve helper sub-modules are scanned" (fx> (assert-no-dyn srcs 0) 1)))
-    (assert-true "serve_pool.aln has 0 !dyn" (fx< (string-find (read-file "lib/ml/serve_pool.aln") "!dyn" 0) 0))
+    (assert-no-dyn (list "lib/ml/serve_pool.aln") 0)
     (print (cat "[PASS] Gate 0: recsys_serve + serve_pool compile and run under --caps none --no-shake with 0 !dyn"
                 " (recsys_serve*.aln incl. helper sub-modules)"))
     t))
@@ -874,7 +899,8 @@
          (_s3 (assert-ok "save d3" (mdata/save-infer-bundle d3 "DLRM" 2 (rs/dlrm-cfg-to-config-map cfg3) (flatten-dlrm (rec/init-dlrm cfg3 (cons 43 144))))))
          (pf (sh/path-join tmpdir "srv.port"))
          (ph (proc-spawn (list srv "--bundle" d4 "--rt-bin" rt-bin "--workers" "2" "--max-batch" "32" "--max-wait-ms" "100"
-                               "--engine" "fused" "--health-interval-ms" "0" "--port" "0" "--port-file" pf)))
+                               "--engine" "fused" "--health-interval-ms" "0" "--port" "0" "--port-file" pf
+                               "--enable-admin")))
          (port (wait-port! pf 600))
          (sport (str port))
          (tr (xa-try
