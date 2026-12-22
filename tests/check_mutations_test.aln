@@ -508,10 +508,381 @@
                       (and ok (fx= (len ts) 1) (equal (car ts) "tail_after_checks")))) st)))
     st))
 
+;; Pure regressions for W2B fixes: Bug 1 (tacticCheckInstances note vs real linter errors),
+;; Bug 2 (fail-closed pre-kill/in-block timeout/recursion/steps poison vs post-kill cascades & proof-internal `_private`),
+;; and Bug 3 (`diff-extracted-sigs-for-proof` leading `(fuel : Nat)` tolerance disabled on macros/used wrappers).
+(def- test-w2b-diag-and-fuel-fixes ((st (pair (list str) i64))) -> (pair (list str) i64)
+  (let* ((pf "bench/verify/Proof.lean")
+         (rw-tci (cat pf ":10:6: error: Tactic `rewrite` failed: Did not find an occurrence\n"
+                      "Note: The target expression is not type-correct. Use `set_option linter.tacticCheckInstances true` to investigate."))
+         (lint-disable (cat pf ":10:2: error: Some custom lint triggered\n"
+                            "Note: This linter can be disabled with `set_option linter.custom false`"))
+         (lint-brack (cat pf ":10:2: error: unused binding [linter.unusedVariables]"))
+         (lint-code (cat pf ":10:2: error(linter.unusedVariables): binding x"))
+         (st (chk "W2B Bug 1: accepts tacticCheckInstances note on genuine rewrite kill; rejects real linter errors"
+               (and (vm/diag-hits-target-error? rw-tci pf 9 12)
+                    (not (vm/diag-hits-target-error? lint-disable pf 9 12))
+                    (not (vm/diag-hits-target-error? lint-brack pf 9 12))
+                    (not (vm/diag-hits-target-error? lint-code pf 9 12))) st))
+         (clean-plus-hb (cat pf ":10:2: error: unsolved goals\n|- False\n"
+                             pf ":50:2: error: (deterministic) timeout, maximum number of heartbeats reached"))
+         (helper-hb-then-rfl (cat pf ":2:28: error: (deterministic) timeout at `whnf`, maximum number of heartbeats (1) has been reached\n"
+                                  pf ":10:2: error: Tactic `rfl` failed"))
+         (clean-plus-rec (cat pf ":10:2: error: Type mismatch\n"
+                              pf ":60:2: error: (kernel) deep recursion detected"))
+         (clean-plus-maxrec (cat pf ":10:2: error: Type mismatch\n"
+                                 pf ":70:2: error: maximum recursion depth reached"))
+         (clean-plus-steps (cat pf ":10:2: error: Type mismatch\n"
+                                pf ":80:2: error: step limit reached"))
+         (helper-rec-then-rfl (cat pf ":2:10: error: (kernel) deep recursion detected\n"
+                                   pf ":10:2: error: Tactic `rfl` failed"))
+         (helper-maxrec-then-rfl (cat pf ":2:10: error: maximum recursion depth reached\n"
+                                      pf ":10:2: error: Tactic `rfl` failed"))
+         (helper-steps-then-rfl (cat pf ":2:10: error: step limit reached\n"
+                                     pf ":10:2: error: Tactic `rfl` failed"))
+         (clean-cont-hb (cat pf ":10:2: error: unsolved goals\n"
+                             "  (deterministic) timeout at whnf"))
+         (bv-round-lim (cat pf ":10:2: error: bv_decide reached its round limit, consider increasing it via the `cegarRounds` config option"))
+         (sat-timed-out (cat pf ":10:2: error: The SAT solver timed out while solving the problem."))
+         (grind-lim (cat pf ":10:2: error: maximum number of ring steps has been reached"))
+         (backtrack-lim (cat pf ":10:2: error: Backtrack exceeded the recursion limit"))
+         (inj-lim (cat pf ":10:2: error: tactic 'injections' failed, recursion depth exceeded"))
+         (spec-lim (cat pf ":10:2: error: Exceeded recursive specialization limit (10)"))
+         (colon-flood (cat pf ":10:2: error: tactic failed\n" (s/repeat "a:b:" 2500) "\n"))
+         (indented-hdr-hb (cat pf ":10:2: error: tactic failed\n"
+                               "  " pf ":10:2: error: (deterministic) timeout at whnf"))
+         (prefixed-hdr-hb (cat pf ":10:2: error: tactic failed\n"
+                               "note: " pf ":10:2: error: (deterministic) timeout at whnf"))
+         (clean-plus-priv (cat pf ":10:2: error: Tactic `decide` proved false\n"
+                               pf ":55:0: error: (kernel) unknown constant '_private.bench.verify.Proof.0.eval_helper'"))
+         (clean-plus-priv-base (cat pf ":10:2: error: 'simp' made no progress\n"
+                                    pf ":55:0: error: (kernel) unknown constant '_private.Proof.0.helper'"))
+         (clean-plus-ident (cat pf ":10:2: error: too many variable names provided\n"
+                                pf ":11:4: error(lean.unknownIdentifier): Unknown identifier `hmod`"))
+         (poison-then-clean (cat pf ":9:2: error: (kernel) unknown constant '_private.bench.verify.Proof.0.h'\n"
+                                 pf ":11:2: error: unsolved goals\n|- False"))
+         (priv-only (cat pf ":10:2: error: (kernel) unknown constant '_private.bench.verify.Proof.0.eval_helper'"))
+         (foreign-const (cat pf ":10:2: error: Tactic `rfl` failed\n"
+                             pf ":55:0: error: (kernel) unknown constant 'OtherMod.bar'"))
+         (foreign-priv (cat pf ":10:2: error: Tactic `rfl` failed\n"
+                            pf ":55:0: error: (kernel) unknown constant '_private.OtherProof.0.helper'"))
+         (smuggled-const (cat pf ":10:2: error: Tactic `rfl` failed\n"
+                              pf ":55:0: error: (kernel) unknown constant '_private.Proof.0.h' and unknown constant 'Bad.x'"))
+         (st (chk "W2B Bug 2 + R3-R5 Fix #1/#3 (Opus M1/L2, Sol H1/M2/M3): tactic/solver limits, indented/prefixed continuations, and O(L) colon-flood header check"
+               (and (not (vm/diag-hits-target-error? helper-hb-then-rfl pf 9 12))
+                    (not (vm/diag-hits-target-error? helper-rec-then-rfl pf 9 12))
+                    (not (vm/diag-hits-target-error? helper-maxrec-then-rfl pf 9 12))
+                    (not (vm/diag-hits-target-error? helper-steps-then-rfl pf 9 12))
+                    (not (vm/diag-hits-target-error? clean-cont-hb pf 9 12))
+                    (not (vm/diag-hits-target-error? bv-round-lim pf 9 12))
+                    (not (vm/diag-hits-target-error? sat-timed-out pf 9 12))
+                    (not (vm/diag-hits-target-error? grind-lim pf 9 12))
+                    (not (vm/diag-hits-target-error? backtrack-lim pf 9 12))
+                    (not (vm/diag-hits-target-error? inj-lim pf 9 12))
+                    (not (vm/diag-hits-target-error? spec-lim pf 9 12))
+                    (vm/diag-hits-target-error? colon-flood pf 9 12)
+                    (not (vm/diag-hits-target-error? indented-hdr-hb pf 9 12))
+                    (not (vm/diag-hits-target-error? prefixed-hdr-hb pf 9 12))
+                    (vm/diag-hits-target-error? clean-plus-hb pf 9 12)
+                    (vm/diag-hits-target-error? clean-plus-rec pf 9 12)
+                    (vm/diag-hits-target-error? clean-plus-maxrec pf 9 12)
+                    (vm/diag-hits-target-error? clean-plus-steps pf 9 12)
+                    (vm/diag-hits-target-error? clean-plus-priv pf 9 12)
+                    (vm/diag-hits-target-error? clean-plus-priv-base pf 9 12)
+                    (vm/diag-hits-target-error? clean-plus-ident pf 9 12)
+                    (not (vm/diag-hits-target-error? poison-then-clean pf 9 12))
+                    (not (vm/diag-hits-target-error? priv-only pf 9 12))
+                    (not (vm/diag-hits-target-error? foreign-const pf 9 12))
+                    (not (vm/diag-hits-target-error? foreign-priv pf 9 12))
+                    (not (vm/diag-hits-target-error? smuggled-const pf 9 12))) st))
+         (f-ctrl (cat "def m_fn (fuel : Nat) (x : AVal) : AVal := x\n"
+                      "def m_zero (fuel : Nat) : AVal := AVal.nil\n"
+                      "def m_fn_typed (x : Int) : Int := x\n"
+                      "def m_int (fuel : Nat) (x : Int) : Int := x\n"
+                      "def m_t_fuel_typed (fuel : Nat) (x : AVal) : AVal := x\n"))
+         (f-drop-ok (cat "def m_fn (x : AVal) : AVal := x\n"
+                         "def m_zero : AVal := AVal.nil\n"
+                         "def m_fn_typed (x : Int) : Int := x\n"
+                         "def m_int (fuel : Nat) (x : Int) : Int := x\n"
+                         "def m_t_fuel_typed (fuel : Nat) (x : AVal) : AVal := x\n"))
+         (f-bad-typed (cat "def m_fn (fuel : Nat) (x : AVal) : AVal := x\n"
+                           "def m_zero (fuel : Nat) : AVal := AVal.nil\n"
+                           "def m_fn_typed (x : Int) : Int := x\n"
+                           "def m_int (fuel : Nat) (x : Int) : Int := x\n"
+                           "def m_t_fuel_typed (x : AVal) : AVal := x\n"))
+         (f-bad-ret (cat "def m_fn (fuel : Nat) (x : AVal) : AVal := x\n"
+                         "def m_zero (fuel : Nat) : AVal := AVal.nil\n"
+                         "def m_fn_typed (x : Int) : Int := x\n"
+                         "def m_int (x : Int) : Int := x\n"
+                         "def m_t_fuel_typed (fuel : Nat) (x : AVal) : AVal := x\n"))
+         (f-bad-param (cat "def m_fn (x : Int) : AVal := AVal.nil\n"
+                           "def m_zero (fuel : Nat) : AVal := AVal.nil\n"
+                           "def m_fn_typed (x : Int) : Int := x\n"
+                           "def m_int (fuel : Nat) (x : Int) : Int := x\n"
+                           "def m_t_fuel_typed (fuel : Nat) (x : AVal) : AVal := x\n"))
+         (fcs (vm/extract-lean-def-sigs f-ctrl))
+         (fdok (vm/extract-lean-def-sigs f-drop-ok))
+         (p-typed-only (list "theorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-uses-bare (list "theorem t : m_fn 5 (AVal.int 0) = AVal.int 0 := by rfl"))
+         (p-uses-qual (list "theorem t : Extracted.m_fn 5 (AVal.int 0) = AVal.int 0 := by rfl"))
+         (p-macro (list "macro \"go\" : tactic => `(tactic| rfl)\ntheorem t : m_fn_typed 0 = 0 := by go"))
+         (p-elab (list "elab \"go\" : term => Lean.Elab.Term.elabTerm (Lean.mkIdent `x) none\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-syntax (list "syntax \"go\" : term\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-mrules (list "macro_rules | `(go) => `(0)\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-mkident (list "def mk := Lean.mkIdent `a\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-interp (list "def x : String := s!\"{by run_tac pure ()}\"\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-interp-sp (list "def x : String := s! \"{m_fn_typed 0}\"\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-dbg (list "def x := dbg_trace \"{m_fn_typed 0}\"; 0\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-eval (list "#eval 1 + 1\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-lean (list "import Lean\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-simproc (list "simproc sp (_) := fun _ => pure .continue\ntheorem t : m_fn_typed 0 = 0 := by rfl"))
+         (p-comment-ok (list "/-- RFC 8259 JSON syntax & macro notes -/\ndef syntax_ok := \"hello world! elab macro\"\ntheorem t (xs : List Nat) : xs.getElem! 0 = xs.getElem! 0 := by rfl"))
+         (st (chk "W2B Bug 3 + R3-R5 Fix #2 (Sol H2/Opus L1/L2): fuel drop/add disabled on macros/interp/dbg_trace/#eval/Lean/simproc; getElem!/plain strings/comments ok"
+               (and (fx= (len (vm/diff-extracted-sigs fcs fdok)) 2)
+                    (fx= (len (vm/diff-extracted-sigs fdok fcs)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok nil)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok (list ""))) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-uses-bare)) 1)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fdok fcs p-uses-bare)) 1)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-uses-qual)) 1)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fdok fcs p-uses-qual)) 1)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-macro)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-elab)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-syntax)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-mrules)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-mkident)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-interp)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-interp-sp)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-dbg)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-eval)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-lean)) 2)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs fdok p-simproc)) 2)
+                    (null (vm/diff-extracted-sigs-for-proof fcs fdok p-typed-only))
+                    (null (vm/diff-extracted-sigs-for-proof fdok fcs p-typed-only))
+                    (null (vm/diff-extracted-sigs-for-proof fcs fdok p-comment-ok))
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs (vm/extract-lean-def-sigs f-bad-typed) p-typed-only)) 1)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs (vm/extract-lean-def-sigs f-bad-ret) p-typed-only)) 1)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof fcs (vm/extract-lean-def-sigs f-bad-param) p-typed-only)) 1)) st)))
+    st))
+
+;; Pure regressions for W2B final hardening (Sol H1/M3, Opus M1, post-kill out-of-span/same-line/diff-span/cont-poison, timeout).
+(def- test-w2b-hardening ((st (pair (list str) i64))) -> (pair (list str) i64)
+  (let* ((pf "Probe.lean")
+         (sol-h1 (cat pf ":4:10: error(lean.unknownIdentifier): Unknown identifier `bad_helper`\n"
+                      pf ":10:2: error: type mismatch"))
+         (sol-h1-rev (cat pf ":10:2: error: type mismatch\n"
+                          pf ":4:10: error(lean.unknownIdentifier): Unknown identifier `bad_helper`"))
+         (opus-m1 (cat pf ":13:13: error(lean.unknownIdentifier): Unknown identifier `no_such_lemma`\n"
+                       pf ":12:52: error: unsolved goals"))
+         (post-in-span (cat pf ":10:2: error: too many variable names provided\n"
+                            pf ":11:4: error(lean.unknownIdentifier): Unknown identifier `hmod`"))
+         (post-hdr-cont-ui (cat pf ":10:2: error: too many variable names provided\n"
+                                pf ":11:4: error(lean.unknownIdentifier): Unknown identifier `hmod`\n"
+                                "  Unknown identifier `second_bad`"))
+         (post-same-line (cat pf ":10:2: error: too many variable names provided\n"
+                              pf ":10:20: error(lean.unknownIdentifier): Unknown identifier `hmod`"))
+         (post-out-span (cat pf ":10:2: error: unsolved goals\n"
+                             pf ":50:4: error(lean.unknownIdentifier): Unknown identifier `foo`"))
+         (post-diff-span (cat pf ":10:2: error: unsolved goals\n"
+                              pf ":22:4: error(lean.unknownIdentifier): Unknown identifier `foo`"))
+         (post-cont-sorry (cat pf ":10:2: error: too many variable names provided\n"
+                               pf ":11:4: error(lean.unknownIdentifier): Unknown identifier `hmod`\n"
+                               "declaration uses 'sorry'"))
+         (cont-ui-in-clean (cat pf ":10:2: error: tactic failed\n"
+                                "nested Unknown identifier `bad`"))
+         (pre-hit-timeout (cat pf ":9:2: error: (deterministic) timeout, maximum number of heartbeats reached\n"
+                               pf ":11:2: error: unsolved goals"))
+         (two-spans (list (vm/make-ThmSpan 9 -1 12 -1) (vm/make-ThmSpan 20 -1 25 -1)))
+         (st (chk "W2B Hardening (Sol H1/M3 + Opus M1): fail-closed unknownIdentifier (incl. continuation lines) & global timeout poison"
+               (and (not (vm/diag-hits-target-error? sol-h1 pf 9 12))
+                    (not (vm/diag-hits-target-error? sol-h1-rev pf 9 12))
+                    (not (vm/diag-hits-target-error? opus-m1 pf 11 14))
+                    (vm/diag-hits-target-error? post-in-span pf 9 12)
+                    (not (vm/diag-hits-target-error? post-hdr-cont-ui pf 9 12))
+                    (not (vm/diag-hits-target-error? post-same-line pf 9 12))
+                    (not (vm/diag-hits-target-error? post-out-span pf 9 12))
+                    (fx= (len (vm/diag-hit-spans-snippet post-diff-span pf two-spans)) 0)
+                    (not (vm/diag-hits-target-error? post-cont-sorry pf 9 12))
+                    (not (vm/diag-hits-target-error? cont-ui-in-clean pf 9 12))
+                    (not (vm/diag-hits-target-error? pre-hit-timeout pf 9 12))) st)))
+    st))
+
 ;; Run pure unit suite returning (fails . count).
 (def- run-pure-suite () -> (pair (list str) i64)
   (->> (cons nil 0) (test-core-helpers) (test-thm-spans) (test-same-line-and-scopes)
-       (test-diagnostics-and-soundness) (test-manifest-and-report) (test-round6-seal)))
+       (test-diagnostics-and-soundness) (test-manifest-and-report) (test-round6-seal)
+       (test-w2b-diag-and-fuel-fixes) (test-w2b-hardening)))
+
+;; Live Lean 4.36.0 soundness regressions for W2B Round 3 seal:
+;; Fix #1 (Opus M1/Sol H1 helper maxHeartbeats timeout before target rfl -> infra_error),
+;; Fix #2 (Sol H2 Lean elab/mkIdent macro & sibling HelperExtracted.lean -> infra_error),
+;; and Fix #3 (Sol M3 continuation-line Unknown identifier after live clean hit -> rejected).
+(def- run-lean-w2b-r3-seal ((dir str) (lean-bin str) (st (pair (list str) i64)))
+    -> (pair (list str) i64) (!io !fs !exec !actors !try)
+  (let* ((d-hb (sh/path-join dir "r3_hb"))
+         (d-ma (sh/path-join dir "r3_macro_add"))
+         (d-md (sh/path-join dir "r3_macro_drop"))
+         (d-sb (sh/path-join dir "r3_sib_ext"))
+         (_ (and (sh/mkdir-p d-hb) (sh/mkdir-p d-ma) (sh/mkdir-p d-md) (sh/mkdir-p d-sb)))
+         (hb-probe (sh/path-join d-hb "HbProbe.lean"))
+         (_ (sh/write-atomic hb-probe
+              (cat "set_option maxHeartbeats 1 in\n"
+                   "def earlier_helper : Nat := List.sum (List.range 200)\n"
+                   "theorem target : earlier_helper = 0 := by rfl\n") 420))
+         (rhbp (sh/exec-cmd (list lean-bin hb-probe) ""))
+         (dhbp (cat (at rhbp 1) (at rhbp 2)))
+         (st (chk "R3 Fix #1 live Lean 4.36.0 probe: helper maxHeartbeats 1 timeout before target rfl rejected"
+               (and (fx= (at rhbp 0) 1) (s/contains dhbp "maximum number of heartbeats")
+                    (s/contains dhbp "rfl") (not (vm/diag-hits-target-error? dhbp hb-probe 3 3))) st))
+         (hb-src (sh/path-join d-hb "hb_m1.aln"))
+         (hb-prf (sh/path-join d-hb "HbM1Proof.lean"))
+         (_ (sh/write-atomic hb-src "(module hb_m1 (export steps)\n  (def steps ((x i64)) -> i64 (+ x 1)))\n" 420))
+         (_ (sh/write-atomic hb-prf
+              (cat "import AlienPrelude\nimport HbM1Extracted\nopen HbM1Extracted\n"
+                   "def burn : Nat -> Nat -> Nat\n  | 0, acc => acc\n  | n + 1, acc => burn n (acc + 1)\n"
+                   "set_option maxHeartbeats 500 in\n"
+                   "def earlier_helper : Nat := (by exact (rfl : burn (Int.toNat (hb_m1_steps_typed 0)) 0 = Int.toNat (hb_m1_steps_typed 0)) : burn (Int.toNat (hb_m1_steps_typed 0)) 0 = Int.toNat (hb_m1_steps_typed 0)).symm.rec 1\n"
+                   "theorem target : earlier_helper = 1 := by rfl\n") 420))
+         (hb-suite (vm/make-MutantSuite "r3-hb-m1" "4.36.0" "bench/verify/AlienPrelude.lean" hb-src nil "" ""
+                     "hb_m1/steps" "HbM1Extracted" hb-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
+                     (list (vm/make-mutant "HB_M1" "target" "(+ x 1)" "(+ x 400)"))))
+         (r-hb (vm/run-mutant-suite hb-suite (vm/default-run-opts)))
+         (st (chk "R3 Fix #1 live Lean 4.36.0 suite: helper maxHeartbeats timeout before target rfl -> infra_error (killed=0, rc=1)"
+               (and (vm/SuiteReport-positive-ok r-hb) (fx= (vm/SuiteReport-killed r-hb) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-hb) 1) (fx= (vm/suite-exit-code r-hb) 1)) st))
+         (ma-src (sh/path-join d-ma "aval_madd.aln"))
+         (ma-prf (sh/path-join d-ma "MacroAddProof.lean"))
+         (md-src (sh/path-join d-md "aval_mdrp.aln"))
+         (md-prf (sh/path-join d-md "MacroDropProof.lean"))
+         (_ (sh/write-atomic ma-src "(module aval_madd (export f)\n  (def f (x) (if (null x) 1 (cons x nil))))\n" 420))
+         (_ (sh/write-atomic ma-prf
+              (cat "import Lean\nimport AlienPrelude\nimport AvalMaddExtracted\nopen AlienPrelude\n"
+                   "elab \"call_hidden_add\" : term =>\n"
+                   "  Lean.Elab.Term.elabTerm (Lean.mkIdent (Lean.Name.mkStr2 \"AvalMaddExtracted\" (\"aval_madd_\" ++ \"f\"))) none\n"
+                   "theorem t_madd : call_hidden_add AVal.nil = AVal.int 1 := by rfl\n") 420))
+         (_ (sh/write-atomic md-src "(module aval_mdrp (export g)\n  (def g (x) (if (null x) 1 (g (cons x nil)))))\n" 420))
+         (_ (sh/write-atomic md-prf
+              (cat "import Lean\nimport AlienPrelude\nimport AvalMdrpExtracted\nopen AlienPrelude\n"
+                   "elab \"call_hidden_drop\" : term =>\n"
+                   "  Lean.Elab.Term.elabTerm (Lean.mkIdent (Lean.Name.mkStr2 \"AvalMdrpExtracted\" (\"aval_mdrp_\" ++ \"g\"))) none\n"
+                   "theorem t_mdrp : call_hidden_drop 10 AVal.nil = AVal.int 1 := by rfl\n") 420))
+         (ma-suite (vm/make-MutantSuite "r3-macro-add" "4.36.0" "bench/verify/AlienPrelude.lean" ma-src nil "" ""
+                     "aval_madd/f" "AvalMaddExtracted" ma-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
+                     (list (vm/make-mutant "M_ADD" "t_madd" "(cons x nil)" "(if (= 0 1) (f x) (cons x nil))"))))
+         (md-suite (vm/make-MutantSuite "r3-macro-drop" "4.36.0" "bench/verify/AlienPrelude.lean" md-src nil "" ""
+                     "aval_mdrp/g" "AvalMdrpExtracted" md-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
+                     (list (vm/make-mutant "M_DRP" "t_mdrp" "(g (cons x nil))" "2"))))
+         (r-ma (vm/run-mutant-suite ma-suite (vm/default-run-opts)))
+         (r-md (vm/run-mutant-suite md-suite (vm/default-run-opts)))
+         (st (chk "R3 Fix #2A live Lean 4.36.0: elab/mkIdent referencing AVal wrapper with added/dropped fuel -> infra_error (killed=0, rc=1)"
+               (and (vm/SuiteReport-positive-ok r-ma) (fx= (vm/SuiteReport-killed r-ma) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-ma) 1) (fx= (vm/suite-exit-code r-ma) 1)
+                    (vm/SuiteReport-positive-ok r-md) (fx= (vm/SuiteReport-killed r-md) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-md) 1) (fx= (vm/suite-exit-code r-md) 1)) st))
+         (sb-src (sh/path-join d-sb "aval_sib.aln"))
+         (sb-prf (sh/path-join d-sb "SibProof.lean"))
+         (sb-hlp (sh/path-join d-sb "HelperExtracted.lean"))
+         (_ (sh/write-atomic sb-src "(module aval_sib (export f)\n  (def f ((x i64)) -> i64 (if (= x 0) 1 2)))\n" 420))
+         (_ (sh/write-atomic sb-prf
+              (cat "import AlienPrelude\nimport AvalSibExtracted\nopen AvalSibExtracted\n"
+                   "theorem t_sib : aval_sib_f_typed 1 = 2 := by rfl\n") 420))
+         (_ (sh/write-atomic sb-hlp "-- handwritten sibling ending in Extracted.lean\ndef sib_ref := aval_sib_f\n" 420))
+         (sb-suite (vm/make-MutantSuite "r3-sib-ext" "4.36.0" "bench/verify/AlienPrelude.lean" sb-src nil "" ""
+                     "aval_sib/f" "AvalSibExtracted" sb-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
+                     (list (vm/make-mutant "SIB_ADD" "t_sib" "2" "(if (= x 99) (f x) 3)"))))
+         (r-sb (vm/run-mutant-suite sb-suite (vm/default-run-opts)))
+         (st (chk "R3 Fix #2B live Lean 4.36.0: handwritten sibling HelperExtracted.lean referencing AVal wrapper -> infra_error (killed=0, rc=1)"
+               (and (vm/SuiteReport-positive-ok r-sb) (fx= (vm/SuiteReport-killed r-sb) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-sb) 1) (fx= (vm/suite-exit-code r-sb) 1)) st))
+         (m3-p (sh/path-join d-hb "SolM3Probe.lean"))
+         (_ (sh/write-atomic m3-p "theorem t_m3 : 1 = 2 := by\n  rfl\n  -- span line 3\n" 420))
+         (rm3 (sh/exec-cmd (list lean-bin m3-p) ""))
+         (dm3 (cat (at rm3 1) (at rm3 2)))
+         (dm3-hdr (cat dm3 "\n" m3-p ":3:2: error(lean.unknownIdentifier): Unknown identifier `post_ok`\n"))
+         (st (chk "R3/R4 Fix #3 live Lean 4.36.0: continuation-line Unknown identifier & indented header-shaped timeout poison live clean kill"
+               (and (fx= (at rm3 0) 1)
+                    (vm/diag-hits-target-error? dm3 m3-p 1 3)
+                    (vm/diag-hits-target-error? dm3-hdr m3-p 1 3)
+                    (not (vm/diag-hits-target-error? (cat dm3 "\n  Unknown identifier `cont_bad`\n") m3-p 1 3))
+                    (not (vm/diag-hits-target-error? (cat dm3-hdr "  Unknown identifier `cont_bad`\n") m3-p 1 3))
+                    (not (vm/diag-hits-target-error? (cat dm3 "\n  " m3-p ":1:2: error: (deterministic) timeout at whnf\n") m3-p 1 3))) st))
+         (d-in (sh/path-join dir "r4_interp"))
+         (_ (sh/mkdir-p d-in))
+         (in-src (sh/path-join d-in "aval_interp.aln"))
+         (in-prf (sh/path-join d-in "InterpProof.lean"))
+         (_ (sh/write-atomic in-src "(module aval_interp (export f)\n  (def f ((x i64)) -> i64 (if (= x 0) 1 2)))\n" 420))
+         (_ (sh/write-atomic in-prf
+              (cat "import AlienPrelude\nimport AvalInterpExtracted\nopen AvalInterpExtracted\n"
+                   "def tag : String := s!\"{aval_interp_f_typed 0}\"\n"
+                   "theorem t_in : aval_interp_f_typed 1 = 2 := by rfl\n") 420))
+         (in-suite (vm/make-MutantSuite "r4-interp" "4.36.0" "bench/verify/AlienPrelude.lean" in-src nil "" ""
+                     "aval_interp/f" "AvalInterpExtracted" in-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
+                     (list (vm/make-mutant "IN_ADD" "t_in" "2" "(if (= x 99) (f x) 3)"))))
+         (r-in (vm/run-mutant-suite in-suite (vm/default-run-opts)))
+         (st (chk "R4 Fix #2 live Lean 4.36.0 (Sol H2): string interpolation `s!\"...\"` disables AVal fuel tolerance -> infra_error (killed=0, rc=1)"
+               (and (vm/SuiteReport-positive-ok r-in) (fx= (vm/SuiteReport-killed r-in) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-in) 1) (fx= (vm/suite-exit-code r-in) 1)) st))
+         (bv-p (sh/path-join d-in "BvLimitProbe.lean"))
+         (_ (sh/write-atomic bv-p "import Std.Tactic.BVDecide\ntheorem t_bv (f : BitVec 8 -> BitVec 8) (a b : BitVec 8) (h : a = b) : f a = f b := by\n  bv_decide (config := { uf := true, cegarRounds := 0 })\n" 420))
+         (rbv (sh/exec-cmd (list lean-bin bv-p) ""))
+         (dbv (cat (at rbv 1) (at rbv 2)))
+         (st (chk "R4 Fix #1 live Lean 4.36.0 (Sol H1): `bv_decide` CEGAR round limit rejected as poison (NOT killed)"
+               (and (fx= (at rbv 0) 1) (s/contains dbv "round limit")
+                    (not (vm/diag-hits-target-error? dbv bv-p 2 3))) st)))
+    st))
+
+;; Live Lean 4.36.0 soundness regressions for Sol H1, Opus M1, Sol H2, and Opus L1.
+(def- run-lean-w2b-hardening ((dir str) (lean-bin str) (st (pair (list str) i64)))
+    -> (pair (list str) i64) (!io !fs !exec !actors !try)
+  (let* ((d-add (sh/path-join dir "w2b_add"))
+         (d-drp (sh/path-join dir "w2b_drp"))
+         (_ (and (sh/mkdir-p d-add) (sh/mkdir-p d-drp)))
+         (h1-p (sh/path-join dir "SolH1Probe.lean"))
+         (m1-p (sh/path-join dir "OpusM1Probe.lean"))
+         (_ (sh/write-atomic h1-p
+              (cat "def earlier_helper : Nat := no_such_ident\n"
+                   "theorem target : (earlier_helper : Int) = 0 := by\n"
+                   "  rfl\n") 420))
+         (_ (sh/write-atomic m1-p
+              (cat "theorem target (x : Nat) : x + 0 = x := by\n"
+                   "  rw [no_such_lemma]\n") 420))
+         (rh1 (sh/exec-cmd (list lean-bin h1-p) ""))
+         (rm1 (sh/exec-cmd (list lean-bin m1-p) ""))
+         (dh1 (cat (at rh1 1) (at rh1 2)))
+         (dm1 (cat (at rm1 1) (at rm1 2)))
+         (st (chk "Sol H1 live Lean 4.36.0: unknownIdentifier in earlier helper + target type mismatch rejected"
+               (and (fx= (at rh1 0) 1) (s/contains dh1 "unknownIdentifier")
+                    (s/contains dh1 "rfl") (not (vm/diag-hits-target-error? dh1 h1-p 2 3))) st))
+         (st (chk "Opus M1 live Lean 4.36.0: rw unknownIdentifier before unsolved goals rejected"
+               (and (fx= (at rm1 0) 1) (s/contains dm1 "unknownIdentifier")
+                    (s/contains dm1 "unsolved goals") (not (vm/diag-hits-target-error? dm1 m1-p 1 2))) st))
+         (s-add (sh/path-join d-add "aval_add.aln"))
+         (p-add (sh/path-join d-add "AvalAddProof.lean"))
+         (s-drp (sh/path-join d-drp "aval_drop.aln"))
+         (p-drp (sh/path-join d-drp "AvalDropProof.lean"))
+         (_ (sh/write-atomic s-add "(module aval_add (export f)\n  (def f (x) (if (null x) 1 (cons x nil))))\n" 420))
+         (_ (sh/write-atomic p-add
+              (cat "import AlienPrelude\nimport AvalAddExtracted\nopen AlienPrelude AvalAddExtracted\n"
+                   "theorem t_add : aval_add_f AVal.nil = AVal.int 1 := by rfl\n") 420))
+         (_ (sh/write-atomic s-drp "(module aval_drop (export g)\n  (def g (x) (if (null x) 1 (g (cons x nil)))))\n" 420))
+         (_ (sh/write-atomic p-drp
+              (cat "import AlienPrelude\nimport AvalDropExtracted\nopen AlienPrelude AvalDropExtracted\n"
+                   "theorem t_drop : aval_drop_g 10 AVal.nil = AVal.int 1 := by rfl\n") 420))
+         (add-suite (vm/make-MutantSuite "sol-h2-add" "4.36.0" "bench/verify/AlienPrelude.lean" s-add nil "" ""
+                      "aval_add/f" "AvalAddExtracted" p-add "" (list "--no-macro-cache") (list "--import-prelude") nil
+                      (list (vm/make-mutant "H2_ADD_FUEL" "t_add" "(cons x nil)" "(if (= 0 1) (f x) (cons x nil))"))))
+         (drp-suite (vm/make-MutantSuite "opus-l1-drop" "4.36.0" "bench/verify/AlienPrelude.lean" s-drp nil "" ""
+                      "aval_drop/g" "AvalDropExtracted" p-drp "" (list "--no-macro-cache") (list "--import-prelude") nil
+                      (list (vm/make-mutant "L1_DROP_FUEL" "t_drop" "(g (cons x nil))" "2"))))
+         (r-add (vm/run-mutant-suite add-suite (vm/default-run-opts)))
+         (r-drp (vm/run-mutant-suite drp-suite (vm/default-run-opts)))
+         (st (chk "Sol H2 live Lean 4.36.0: adding `(fuel : Nat)` to proof-called AVal wrapper -> infra_error (NOT killed)"
+               (and (vm/SuiteReport-positive-ok r-add) (fx= (vm/SuiteReport-killed r-add) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-add) 1) (fx= (vm/suite-exit-code r-add) 1)) st))
+         (st (chk "Opus L1 live Lean 4.36.0: dropping `(fuel : Nat)` on proof-called AVal wrapper -> infra_error (NOT killed)"
+               (and (vm/SuiteReport-positive-ok r-drp) (fx= (vm/SuiteReport-killed r-drp) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-drp) 1) (fx= (vm/suite-exit-code r-drp) 1)) st)))
+    (run-lean-w2b-r3-seal dir lean-bin st)))
 
 ;; Execute live Lean 4 soundness tests: --self-test, multiline `(import\n dep)` multi-file mutation, same-line `#guard` block (Sol H1),
 ;; positive-control `sorry` rejection (Sol H2), dropped `_typed` (H1), cross-oracle isolation (H2),
@@ -649,10 +1020,10 @@
                           (fx= (at r-c2 0) 2) (fx= (at r-jerr 0) 2) (eq (car j-mj) 'ok) (eq (car j-oj) 'ok)
                           (eq (car j-dup0) 'ok) (eq (car j-dup1) 'ok) (eq (car j-hbj) 'ok)
                           (eq (car j-c1) 'ok) (eq (car j-err) 'ok)) st)))
-          (bind ((lok bool) (_lp str) (_lv str)) (vm/discover-lean "" "4.36.0")
+          (bind ((lok bool) (lp str) (_lv str)) (vm/discover-lean "" "4.36.0")
             (let* ((skipped (not lok))
                    (st (if lok
-                         (run-lean-live-tests dir arun cli st)
+                         (run-lean-w2b-hardening dir lp (run-lean-live-tests dir arun cli st))
                          (progn
                            (print "[SKIP] check_mutations_test: Lean 4.36.0 not found; skipping live Lean 4 CLI checks")
                            st)))
