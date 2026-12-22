@@ -791,7 +791,7 @@ It also serves a `StaticBundle` hosting `/app.js`, `/wasm_bridge.mjs` and `/wasm
 ./fullstack --serve --port 0 --wasm-path wasm_rpc.wasm --bridge-path lib/web/wasm_bridge.mjs
 ```
 
-[`tests/web/browser_e2e_test.aln`](../tests/web/browser_e2e_test.aln) (+ thin [`browser_e2e_shim.mjs`](../tests/web/browser_e2e_shim.mjs)) drives the same binary end to end:
+[`tests/web/browser_e2e_test.aln`](../tests/web/browser_e2e_test.aln) (driving [`browser_e2e_ops.aln`](../tests/web/browser_e2e_ops.aln) + shared thin [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)) drives the same binary end to end:
 
 - **Default Node.js 24 mode (native `fetch`, `WebSocket` and `WebAssembly`):** compiles the server and `wasm32-web` client, then checks SSR escaping, the CSP, `StaticBundle` ETag/`304` and Wasm serving.
   - Also checks 105 live Wasm `ALNR` calls (61-bit BigInt boundaries and fail-closed `412`/`415`/`400` errors), WebSocket and SSE fan-out with Origin gating, and clean `SIGTERM` shutdown.

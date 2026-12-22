@@ -3,7 +3,7 @@
 ;;; Builds release + dev alien_touch_vm.wasm, runs all Wasm binary audit rejections, bundled toolchain
 ;;; preference check, LP64 C11 counter AMBP parity, ABI state machine, profile events, effects, depth,
 ;;; memory lifecycle, poison boundary, dev tape, 120 Hz physics, AMBS v2, and VarList/gesture checks
-;;; via the thin Node shim tests/web/slice_w_wasm_shim.mjs.
+;;; via the shared thin Node bridge tests/web/desktop_e2e_shim.mjs (tests/web/slice_w_wasm_ops.aln).
 
 (import touch.bc_emit :as bc)
 (import slice_w_host_wire :as w)
@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import web_test_helpers :as h)
+(import slice_w_wasm_ops :as ops)
 
 ;; Protocol/ABI integer constants: turn states & error codes.
 (def- UNINIT () -> i64 0)
@@ -220,9 +221,9 @@
 ;; Build Wasm function body calling function id with arity local.gets.
 (def- self-call ((id i64) (arity i64)) -> str
   (cat (bytes-byte 0) (self-call-args 0 arity "") (bytes-byte 16) (enc-uleb id) (bytes-byte 11)))
-;; Invoke tests/web/slice_w_wasm_shim.mjs with JSON command array.
+;; Invoke tests/web/desktop_e2e_shim.mjs via slice_w_wasm_ops with JSON command array.
 (def- run-shim ((node-bin str) (cmds (list str))) -> (vec any) !exec
-  (h/run-json-shim (list node-bin "tests/web/slice_w_wasm_shim.mjs") (cat "[" (string-join cmds ",") "]") "slice_w_wasm_shim"))
+  (ops/run-sw-cmds node-bin cmds))
 ;; Build JSON call command with optional snapshot immutability check.
 (def- c-call ((fn str) (args (vec any)) (chk-snap bool)) -> str
   (cat "{\"op\":\"call\",\"fn\":" (j/encode fn) ",\"args\":" (j/encode args) ",\"chk\":" (if chk-snap "true" "false") "}"))

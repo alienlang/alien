@@ -1,0 +1,566 @@
+;;; tests/web/alienpic_e2e_ops.aln -- Pure-Alien scenario step builders for tests/web/alienpic_e2e_test.aln.
+
+(module alienpic_e2e_ops
+  (export build-ap-init build-ap-flows)
+
+  (import sh :as sh)
+  (import web_bridge :as b)
+
+  ;; Flush async microtasks, RAF queue, and host.drain().
+  (def- flush-steps ((ms i64)) -> (list any)
+    (list
+      (b/s-sleep ms)
+      (b/s-while (b/jgt (b/jlen (b/r "rafQ")) 0)
+        (list (b/s-call "rfn" (list "rafQ" "shift") nil)
+              (b/s-call0 "rfn" nil)
+              (b/s-sleep 0)))
+      (b/s-call0 (list "host" "drain") nil)
+      (b/s-sleep 0)))
+
+  ;; Collect a FakeDOM snapshot via node_bridge dom_snap helper and merge into output.
+  (def- snap-out ((root-expr any) (want str) (extra-pairs (list any))) -> (list any)
+    (list
+      (b/s-mk "sn" "dom_snap" (b/jmap (list (cons "root" root-expr) (cons "host" (b/r "host")) (cons "faults" (b/r "faults")) (cons "want" want))))
+      (b/s-out-merge (b/r "sn"))
+      (b/s-outs (cons (cons "ok" (b/jt)) extra-pairs))))
+
+  ;; Find first [id, rec] in host.rec.els matching pred on variable "ent" (ent[0]=id, ent[1]=rec, node via committed).
+  (def- find-node-by-el ((as str) (el-expr any)) -> any
+    (b/s-let as (b/jfind (b/jentries (b/rp (list "host" "rec" "els"))) "ent"
+                  (b/jeq (b/rp (list "ent" 1 "el")) el-expr))))
+
+  ;; Find first [id, rec] whose committed node matches pred over (id, rec, node).
+  (def- find-node-by-bind ((as str) (bk i64) (bv i64) (bmin i64) (bmax i64) (nk i64)) -> (list any)
+    (let* ((bk-s (str bk))
+           (v-expr (b/jor (list (b/ropt (list "ent" 1 "node" "b" bk-s)) 0)))
+           (b-pred (if (fx>= bmin 0)
+                     (b/jand (list (b/jge v-expr bmin) (b/jlt v-expr bmax)))
+                     (b/jeq v-expr bv)))
+           (k-pred (if (fx>= nk 0) (b/jeq (b/ropt (list "ent" 1 "node" "kind")) nk) (b/jt))))
+      (list
+        (b/s-let "ents" (b/jmap-arr (b/jentries (b/rp (list "host" "rec" "els"))) "p"
+                          (b/jlist (list (b/rp (list "p" 0))
+                                         (b/jspread (list (b/rp (list "p" 1))
+                                                          (b/jmap (list (cons "node" (b/jraw (b/jn)))))))))))
+        (b/s-each "e" (b/r "ents")
+          (list (b/s-call "nd" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "e" 0))))
+                (b/s-set (list "e" 1) "node" (b/r "nd"))))
+        (b/s-let as (b/jfind (b/r "ents") "ent" (b/jand (list k-pred b-pred)))))))
+
+  ;; Find first IMG descendant inside el-expr and store its transform in as.
+  (def- img-tf-steps ((as str) (el-expr any)) -> (list any)
+    (list
+      (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" el-expr))))
+      (b/s-let "_im" (b/jfind (b/r "_wl") "x" (b/jeq (b/rp (list "x" "tagName")) "IMG")))
+      (b/s-let as (b/jor (list (b/ropt (list "_im" "style" "transform")) "")))))
+
+  ;; Step sequence for tap_btn on env.mount (or layer index >= 0).
+  (def- step-tap-btn ((txt str) (hid i64) (layer i64) (direct bool) (wait-ms i64) (want str)) -> (list any)
+    (let* ((rt (if (fx>= layer 0) (b/rp (list "host" "rec" "layers" layer)) (b/rp (list "env" "mount"))))
+           (rt-out (if (fx>= layer 0) (b/jor (list (b/rp (list "host" "rec" "layers" layer)) (b/rp (list "env" "mount")))) (b/rp (list "env" "mount"))))
+           (hid-expr (if (fx>= hid 0) hid (b/jor (list (b/ropt (list "_nd" "b" "2")) 0)))))
+      (append
+        (list
+          (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" rt))))
+          (b/s-let "_btn" (b/jfind (b/r "_wl") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) txt)))))
+          (find-node-by-el "_ent" (b/r "_btn"))
+          (b/s-call "_nd" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "_ent" 0))))
+          (b/s-call "_ep" (list "host" "epoch") nil)
+          (b/s-let "_ev" (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_ent" 0))) (cons "handler" hid-expr) (cons "arg3" (b/r "_ep"))))))
+        (if direct
+          (append (list (b/s-call0 (list "host" "emitDirect") (list (b/r "_ev") (b/jmap (list (cons "type" "pointerup") (cons "isTrusted" (b/jt)) (cons "eventPhase" 2))))))
+                  (flush-steps 10))
+          (append (list (b/s-call0 (list "host" "enqueue") (list (b/r "_ev"))))
+                  (flush-steps wait-ms)
+                  (if (fx> wait-ms 0) (flush-steps 0) nil)))
+        (snap-out rt-out want (list (cons "shared" (b/jslice (b/rp (list "env" "shared")) 0 (b/jundef)))
+                                    (cons "copied" (b/jslice (b/rp (list "env" "copied")) 0 (b/jundef))))))))
+
+  ;; Step sequence for enq_by_bind.
+  (def- step-enq ((nk i64) (bk i64) (bv i64) (bmin i64) (bmax i64) (kind i64) (hid i64) (a0 i64) (a1 i64) (a2 i64) (a4 i64) (sv (? str)) (wait-ms i64) (want str)) -> (list any)
+    (let* ((bk-s (str bk))
+           (hid-expr (if (fx>= hid 0) hid (b/rp (list "_ent" 1 "node" "b" bk-s))))
+           (ev-ps (list (cons "kind" kind) (cons "target" (b/rp (list "_ent" 0))) (cons "handler" hid-expr)
+                        (cons "arg0" a0) (cons "arg1" a1) (cons "arg2" a2) (cons "arg3" (b/r "_ep")) (cons "arg4" a4)))
+           (ev-all (if (null sv) ev-ps (append ev-ps (list (cons "str" sv))))))
+      (append
+        (find-node-by-bind "_ent" bk bv bmin bmax nk)
+        (list (b/s-call "_ep" (list "host" "epoch") nil)
+              (b/s-call0 (list "host" "enqueue") (list (b/jmap ev-all))))
+        (flush-steps wait-ms)
+        (if (fx> wait-ms 0) (flush-steps 0) nil)
+        (img-tf-steps "_tf" (b/rp (list "_ent" 1 "el")))
+        (snap-out (b/rp (list "env" "mount")) want (list (cons "hid" hid-expr) (cons "imgTf" (b/r "_tf")))))))
+
+  ;; Step sequence for fire_timers.
+  (def- step-fire-timers () -> (list any)
+    (append
+      (list (b/s-each "_t" (b/r "timerQ")
+              (list (b/s-if (b/jnot (b/rp (list "_t" "done")))
+                      (list (b/s-set "_t" "done" (b/jt))
+                            (b/s-call0 (list "_t" "fn") nil))))))
+      (flush-steps 0)
+      (snap-out (b/rp (list "env" "mount")) "full" nil)))
+
+  ;; Step sequence for nav_pop.
+  (def- step-nav-pop ((want str)) -> (list any)
+    (append
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (snap-out (b/rp (list "env" "mount")) want nil)))
+
+  ;; Step sequence for touch_photo_and_wc.
+  (def- step-touch-photo-wc () -> (list any)
+    (append
+      (find-node-by-bind "_pe" 2 400001 -1 -1 -1)
+      (list
+        (b/s-call0 (list "_pe" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "pointerdown") (cons "pointerType" "touch") (cons "pointerId" 7) (cons "isPrimary" (b/jt)) (cons "isTrusted" (b/jt)) (cons "eventPhase" 2) (cons "clientX" 180) (cons "clientY" 320)))))
+        (b/s-call0 (list "_pe" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "pointerup") (cons "pointerType" "touch") (cons "pointerId" 7) (cons "isPrimary" (b/jt)) (cons "isTrusted" (b/jt)) (cons "eventPhase" 2) (cons "clientX" 182) (cons "clientY" 321))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_st1" (b/jlen (b/rp (list "host" "rec" "committed" "stack"))))
+        (b/s-call0 (list "_pe" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "click") (cons "isTrusted" (b/jt)) (cons "eventPhase" 2) (cons "clientX" 182) (cons "clientY" 321))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_st2" (b/jlen (b/rp (list "host" "rec" "committed" "stack"))))
+        (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_wc" (b/jfind (b/r "_wl") "e" (b/jeq (b/rp (list "e" "className")) "ap-wc")))
+        (b/s-mk "_ww" "walk" (b/jmap (list (cons "root" (b/r "_wc")))))
+        (b/s-let "heldSaveBtn" (b/jor (list (b/jfind (b/r "_ww") "e" (b/jeq (b/rp (list "e" "tagName")) "BUTTON")) (b/jn)))))
+      (snap-out (b/rp (list "env" "mount")) "full"
+        (list (cons "st1" (b/r "_st1")) (cons "st2" (b/r "_st2"))
+              (cons "wcText" (b/jor (list (b/ropt (list "_wc" "textContent")) "")))
+              (cons "beforeSave" (b/jor (list (b/ropt (list "heldSaveBtn" "textContent")) "")))))))
+
+  ;; Step sequence for lightbox_flow (double-tap zoom 2.5x, pan, verify frame, reset 1.0x).
+  (def- step-lightbox () -> (list any)
+    (append
+      (find-node-by-bind "_lb" 15 24 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 17) (cons "target" (b/rp (list "_lb" 0))) (cons "handler" 26) (cons "arg0" 1600) (cons "arg2" 960) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (img-tf-steps "_zTf" (b/rp (list "_lb" 1 "el")))
+      (list
+        (b/s-mk "_wl1" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_r25" (b/sbool (b/jfind (b/r "_wl1") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) "Reset 2.5x"))))))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 16) (cons "target" (b/rp (list "_lb" 0))) (cons "handler" 25) (cons "arg0" 0) (cons "arg1" 0) (cons "arg2" 0) (cons "arg3" (b/r "_ep")) (cons "arg4" 0))))))
+      (flush-steps 0)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 16) (cons "target" (b/rp (list "_lb" 0))) (cons "handler" 25) (cons "arg0" -320) (cons "arg1" 0) (cons "arg2" -160) (cons "arg3" (b/r "_ep")) (cons "arg4" 1))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_ents" (b/jmap-arr (b/jentries (b/rp (list "host" "rec" "els"))) "p" (b/jlist (list (b/rp (list "p" 0)) (b/jspread (list (b/rp (list "p" 1)) (b/jmap (list (cons "node" (b/jn))))))))))
+        (b/s-each "e" (b/r "_ents") (list (b/s-call "nd" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "e" 0)))) (b/s-set (list "e" 1) "node" (b/r "nd"))))
+        (b/s-let "_pan" (b/jfind (b/r "_ents") "x" (b/jand (list (b/jeq (b/ropt (list "x" 1 "node" "kind")) 7) (b/jeq (b/ropt (list "x" 1 "node" "p" "24")) -320) (b/jeq (b/ropt (list "x" 1 "node" "p" "25")) -160)))))
+        (b/s-mk "_wl2" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_rb" (b/jfind (b/r "_wl2") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) "Reset 2.5x")))))
+        (find-node-by-el "_re" (b/r "_rb"))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_re" 0))) (cons "handler" 27) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-mk "_wl3" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_r10" (b/sbool (b/jfind (b/r "_wl3") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) "Reset 1.0x"))))))
+        (b/s-outs (list
+          (cons "ok" (b/jt)) (cons "lbFound" (b/sbool (b/r "_lb"))) (cons "hasReset25" (b/r "_r25")) (cons "zTf" (b/r "_zTf"))
+          (cons "panFound" (b/sbool (b/r "_pan")))
+          (cons "domW" (b/jpf (b/ropt (list "_pan" 1 "el" "style" "width"))))
+          (cons "domH" (b/jpf (b/ropt (list "_pan" 1 "el" "style" "height"))))
+          (cons "f2" (b/jor (list (b/ropt (list "_pan" 1 "node" "f" 2)) 0)))
+          (cons "f3" (b/jor (list (b/ropt (list "_pan" 1 "node" "f" 3)) 0)))
+          (cons "fit" (b/jor (list (b/ropt (list "_pan" 1 "el" "style" "objectFit")) "")))
+          (cons "hasReset10" (b/r "_r10")))))))
+
+  ;; Step sequence for viewport_kbd.
+  (def- step-viewport-kbd () -> (list any)
+    (append
+      (list
+        (b/s-set (list "env" "mount") "clientWidth" 375) (b/s-set (list "env" "mount") "clientHeight" 812)
+        (b/s-set (list "env" "win") "innerWidth" 980) (b/s-set (list "env" "win") "innerHeight" 1400)
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-call "_rn0" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "host" "rec" "committed" "root"))))
+        (b/s-let "_r0" (b/jslice (b/rp (list "_rn0" "f")) 0 (b/jundef))))
+      (find-node-by-bind "_p0" 2 400001 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_p0" 0))) (cons "handler" 400001) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_lb0" (b/rp (list "host" "rec" "layers" 0)))
+        (b/s-let "_pos" (b/rp (list "_lb0" "style" "position")))
+        (b/s-set (list "env" "mount") "getBoundingClientRect"
+                 (b/jfn nil nil (b/jmap (list (cons "left" 0) (cons "top" 0) (cons "width" (b/rp (list "env" "mount" "clientWidth"))) (cons "height" (b/rp (list "env" "mount" "clientHeight")))))))
+        (b/s-set (list "env" "win") "visualViewport" (b/jmap (list (cons "width" 375) (cons "height" 470) (cons "offsetTop" 0))))
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-let "_same1" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_lb0")))
+        (b/s-call "_rn1" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "host" "rec" "committed" "root"))))
+        (b/s-let "_r1" (b/jslice (b/rp (list "_rn1" "f")) 0 (b/jundef)))
+        (b/s-let "_bot1" (b/rp (list "host" "rec" "layers" 0 "style" "bottom")))
+        (b/s-set (list "env" "mount") "clientHeight" 760)
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-let "_same2" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_lb0")))
+        (b/s-let "_bot2" (b/rp (list "host" "rec" "layers" 0 "style" "bottom")))
+        (b/s-set (list "env" "win") "visualViewport" (b/jmap (list (cons "width" 187) (cons "height" 380) (cons "offsetTop" 40) (cons "scale" 2))))
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-let "_bot3" (b/rp (list "host" "rec" "layers" 0 "style" "bottom")))
+        (b/s-call "_rn3" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "host" "rec" "committed" "root"))))
+        (b/s-let "_r3" (b/jslice (b/rp (list "_rn3" "f")) 0 (b/jundef)))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list (b/s-outs (list (cons "ok" (b/jt)) (cons "r0" (b/r "_r0")) (cons "pos" (b/r "_pos")) (cons "same1" (b/r "_same1"))
+                            (cons "r1" (b/r "_r1")) (cons "bot1" (b/r "_bot1")) (cons "same2" (b/r "_same2"))
+                            (cons "bot2" (b/r "_bot2")) (cons "bot3" (b/r "_bot3")) (cons "r3" (b/r "_r3")))))))
+
+  ;; Step sequence for transitions (slide, settle, like, push profile, pop x2, reduced-motion).
+  (def- step-transitions () -> (list any)
+    (append
+      (find-node-by-bind "_p0" 2 400001 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_p0" 0))) (cons "handler" 400001) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_pl" (b/rp (list "host" "rec" "layers" 0)))
+        (b/s-let "_tx0" (b/rp (list "_pl" "dataset" "amTx")))
+        (b/s-let "_cls0" (b/rp (list "_pl" "className")))
+        (b/s-let "_main0" (b/rp (list "host" "rec" "main" "className")))
+        (b/s-call0 (list "_pl" "dispatchEvent") (list (b/jmap (list (cons "type" "animationend")))))
+        (b/s-let "_clsSet" (b/rp (list "_pl" "className"))))
+      (find-node-by-bind "_lk" 2 100001 -1 -1 -1)
+      (list
+        (b/s-let "_lkSame" (b/jt)) (b/s-let "_lkCls" (b/rp (list "_pl" "className")))
+        (b/s-if (b/r "_lk")
+          (append (list (b/s-call "_ep" (list "host" "epoch") nil)
+                        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_lk" 0))) (cons "handler" 100001) (cons "arg3" (b/r "_ep")))))))
+                  (flush-steps 0)
+                  (list (b/s-let "_lkSame" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_pl")))
+                        (b/s-let "_lkCls" (b/rp (list "host" "rec" "layers" 0 "className")))))))
+      (find-node-by-bind "_pb" 2 0 50 62 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_pb" 0))) (cons "handler" (b/rp (list "_pb" 1 "node" "b" "2"))) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_len2" (b/jlen (b/rp (list "host" "rec" "layers"))))
+        (b/s-let "_sameU" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_pl")))
+        (b/s-let "_uCls" (b/rp (list "_pl" "className")))
+        (b/s-let "_l1Tx" (b/rp (list "host" "rec" "layers" 1 "dataset" "amTx")))
+        (b/s-let "_l1Cls" (b/rp (list "host" "rec" "layers" 1 "className")))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_len1" (b/jlen (b/rp (list "host" "rec" "layers"))))
+        (b/s-let "_sPop1" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_pl")))
+        (b/s-let "_p1Cls" (b/rp (list "_pl" "className")))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_len0" (b/jlen (b/rp (list "host" "rec" "layers"))))
+        (b/s-let "_mRest" (b/rp (list "host" "rec" "main" "className")))
+        (b/s-let "_origMM" (b/rp (list "env" "win" "matchMedia")))
+        (b/s-set (list "env" "win") "matchMedia"
+                 (b/jfn (list "q") nil (b/jmap (list (cons "matches" (b/jinc (b/r "q") "prefers-reduced-motion"))
+                                                     (cons "addEventListener" (b/jfn nil nil (b/jundef)))
+                                                     (cons "removeEventListener" (b/jfn nil nil (b/jundef))))))))
+      (find-node-by-bind "_p2" 2 400001 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_p2" 0))) (cons "handler" 400001) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_rmCls" (b/rp (list "host" "rec" "layers" 0 "className")))
+        (b/s-set (list "env" "win") "matchMedia" (b/r "_origMM"))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list (b/s-outs (list
+        (cons "ok" (b/jt)) (cons "tx0" (b/r "_tx0")) (cons "cls0" (b/r "_cls0")) (cons "main0" (b/r "_main0"))
+        (cons "clsSettled" (b/r "_clsSet")) (cons "likeSame" (b/r "_lkSame")) (cons "likeCls" (b/r "_lkCls"))
+        (cons "len2" (b/r "_len2")) (cons "sameUnder" (b/r "_sameU")) (cons "underCls" (b/r "_uCls"))
+        (cons "l1Tx" (b/r "_l1Tx")) (cons "l1Cls" (b/r "_l1Cls")) (cons "len1" (b/r "_len1"))
+        (cons "samePop1" (b/r "_sPop1")) (cons "pop1Cls" (b/r "_p1Cls")) (cons "len0" (b/r "_len0"))
+        (cons "mainRest" (b/r "_mRest")) (cons "rmCls" (b/r "_rmCls")))))))
+
+  ;; Step sequence for offline_store (outbox, reload, gap resync, cursor validation).
+  (def- step-offline-store () -> (list any)
+    (let ((sk "alienpic:offline:v1"))
+      (list
+        (b/s-mk "_ls" "mock_ls" (b/jmap nil))
+        (b/s-call "_s1" (list "apw" "createOfflineStore") (list (b/rp (list "_ls" "storage"))))
+        (b/s-call "_e1" (list "_s1" "enqueue") (list "op-like-1" (b/jmap (list (cons "k" "like") (cons "p" 1)))))
+        (b/s-call "_e2" (list "_s1" "enqueue") (list "op-like-1" (b/jmap (list (cons "k" "like") (cons "p" 1)))))
+        (b/s-call "_e3" (list "_s1" "enqueue") (list "op-save-1" (b/jmap (list (cons "k" "save") (cons "p" 1)))))
+        (b/s-call "_s2" (list "apw" "createOfflineStore") (list (b/rp (list "_ls" "storage"))))
+        (b/s-call "_st2a" (list "_s2" "state") nil)
+        (b/s-let "_app" (b/jvec))
+        (b/s-call "_rep1" (list "_s2" "replay") (list (b/jfn (list "x") (list (b/s-push "_app" (b/rp (list "x" "id")))) (b/jt))))
+        (b/s-call "_st2b" (list "_s2" "state") nil)
+        (b/s-call "_gapAck" (list "_s2" "ack") (list "op-gap" 5))
+        (b/s-call "_st2c" (list "_s2" "state") nil)
+        (b/s-call "_e4" (list "_s2" "enqueue") (list "op-after-gap" (b/jmap (list (cons "k" "like") (cons "p" 2)))))
+        (b/s-let "_rsApp" (b/jvec))
+        (b/s-call "_repRs" (list "_s2" "replay") (list (b/jfn (list "x") (list (b/s-push "_rsApp" (b/rp (list "x" "id")))) (b/jt))))
+        (b/s-call "_ackRs" (list "_s2" "ack") (list "op-after-gap" 3))
+        (b/s-call "_st2d" (list "_s2" "state") nil)
+        (b/s-call "_rBad1" (list "_s2" "resynced") (list 1))
+        (b/s-call "_rBad2" (list "_s2" "resynced") (list (b/jnan)))
+        (b/s-call "_st2e" (list "_s2" "state") nil)
+        (b/s-call "_rGood" (list "_s2" "resynced") (list 5))
+        (b/s-call "_st2f" (list "_s2" "state") nil)
+        (b/s-call "_rep2" (list "_s2" "replay") (list (b/jfn nil nil (b/jt))))
+        (b/s-call "_s2R" (list "apw" "createOfflineStore") (list (b/rp (list "_ls" "storage"))))
+        (b/s-call "_st2R" (list "_s2R" "state") nil)
+        (b/s-mk "_lsH" "mock_ls" (b/jmap nil))
+        (b/s-call "_sH" (list "apw" "createOfflineStore") (list (b/rp (list "_lsH" "storage"))))
+        (b/s-call0 (list "_sH" "enqueue") (list "h1" 1))
+        (b/s-call0 (list "_sH" "enqueue") (list "h2" 2))
+        (b/s-call "_hBad" (list "_sH" "ack") (list "h1" (b/jundef)))
+        (b/s-call "_stHa" (list "_sH" "state") nil)
+        (b/s-call "_hOk" (list "_sH" "ack") (list "h2" 1))
+        (b/s-call "_stHb" (list "_sH" "state") nil)
+        (b/s-mk "_lsBig" "mock_ls" (b/jmap (list (cons "init" (b/jmap (list (cons sk "{\"v\":1,\"c\":2147483648,\"r\":0,\"q\":[]}")))))))
+        (b/s-call "_sBig" (list "apw" "createOfflineStore") (list (b/rp (list "_lsBig" "storage"))))
+        (b/s-call "_stBig" (list "_sBig" "state") nil)
+        (b/s-let "_bads" (b/jvec))
+        (b/s-each "_bc" (b/jlist (list 2.5 "7" 9007199254740992 -1))
+          (list
+            (b/s-mk "_lbc" "mock_ls" (b/jmap (list (cons "init" (b/jmap (list (cons sk (b/jstr (b/jmap (list (cons "v" 1) (cons "c" (b/r "_bc")) (cons "r" 0) (cons "q" (b/jlist (list (b/jmap (list (cons "id" "keep-me") (cons "ev" 1))))))))))))))))
+            (b/s-call "_sbc" (list "apw" "createOfflineStore") (list (b/rp (list "_lbc" "storage"))))
+            (b/s-call "_stbc" (list "_sbc" "state") nil)
+            (b/s-push "_bads" (b/jmap (list (cons "c" (b/rp (list "_stbc" "cursor"))) (cons "r" (b/rp (list "_stbc" "resync"))) (cons "n" (b/jlen (b/rp (list "_stbc" "outbox")))))))))
+        (b/s-outs (list
+          (cons "ok" (b/jt)) (cons "e1" (b/r "_e1")) (cons "e2" (b/r "_e2")) (cons "e3" (b/r "_e3"))
+          (cons "obReload" (b/jlen (b/rp (list "_st2a" "outbox")))) (cons "rep1" (b/r "_rep1")) (cons "applied" (b/r "_app"))
+          (cons "c1" (b/rp (list "_st2b" "cursor"))) (cons "gapAck" (b/r "_gapAck")) (cons "rs1" (b/rp (list "_st2c" "resync")))
+          (cons "e4" (b/r "_e4")) (cons "repRs" (b/r "_repRs")) (cons "rsApp" (b/r "_rsApp")) (cons "ackRs" (b/r "_ackRs"))
+          (cons "obRs" (b/jlen (b/rp (list "_st2d" "outbox")))) (cons "rBad1" (b/r "_rBad1")) (cons "rBad2" (b/r "_rBad2"))
+          (cons "rsStill" (b/rp (list "_st2e" "resync"))) (cons "rGood" (b/r "_rGood")) (cons "rsClr" (b/rp (list "_st2f" "resync")))
+          (cons "c2" (b/rp (list "_st2f" "cursor"))) (cons "rep2" (b/r "_rep2"))
+          (cons "r2Rs" (b/rp (list "_st2R" "resync"))) (cons "r2Ob" (b/jlen (b/rp (list "_st2R" "outbox"))))
+          (cons "hBad" (b/r "_hBad")) (cons "hRs" (b/rp (list "_stHa" "resync"))) (cons "hOk" (b/r "_hOk"))
+          (cons "hOb" (b/jlen (b/rp (list "_stHb" "outbox")))) (cons "bigC" (b/rp (list "_stBig" "cursor")))
+          (cons "bads" (b/r "_bads")))))))
+
+  ;; Step sequence for db_cold_restart (torn-tail WAL append + fresh Wasm host & DB attach).
+  (def- step-db-cold-restart ((assets-rel str)) -> (list any)
+    (list
+      (b/s-call "_wal" (list "dbLS" "storage" "getItem") (list "alienpic:adml:v1"))
+      (b/s-call0 (list "dbLS" "storage" "setItem") (list "alienpic:adml:v1" (b/jcat (list (b/r "_wal") "deadbeef01020304"))))
+      (b/s-mk "_env2" "fake_env" (b/jmap nil))
+      (b/s-call "_wasm2" (list "apw" "instantiateAlienPicAot") (list (b/r "coreBytes") (b/r "appBytes")))
+      (b/s-let "_raf2" (b/jvec))
+      (b/s-new "_m2" (list "atw" "TextMeasurer")
+               (list (b/jmap (list (cons "ctx" (b/jmap (list (cons "font" "") (cons "measureText" (b/jfn (list "s") nil (b/jmap (list (cons "width" (b/jmul (b/jlen (b/r "s")) 7.5)))))))))
+                                   (cons "segmenter" (b/rp (list "_env2" "fakeSeg")))))))
+      (b/s-call "_h2" (list "apw" "createAlienPicHost")
+                (list (b/jmap (list
+                  (cons "wasm" (b/r "_wasm2")) (cons "mount" (b/rp (list "_env2" "mount")))
+                  (cons "win" (b/rp (list "_env2" "win"))) (cons "doc" (b/rp (list "_env2" "doc")))
+                  (cons "navigator" (b/rp (list "_env2" "nav"))) (cons "history" (b/rp (list "_env2" "history")))
+                  (cons "assetBase" assets-rel) (cons "measurer" (b/r "_m2"))
+                  (cons "raf" (b/jfn (list "fn") (list (b/s-push "_raf2" (b/r "fn"))) (b/jlen (b/r "_raf2"))))
+                  (cons "timers" (b/jmap (list (cons "setTimeout" (b/jfn nil nil 1)) (cons "clearTimeout" (b/jfn nil nil (b/jundef))))))))))
+      (b/s-call "_rc2" (list "_h2" "start") (list (b/u8 0)))
+      (b/s-call "_ds2" (list "dbm" "attachAlienPicDb") (list (b/jmap (list (cons "host" (b/r "_h2")) (cons "wasmBytes" (b/r "dbBytes")) (cons "storage" (b/rp (list "dbLS" "storage")))))))
+      (b/s-while (b/jgt (b/jlen (b/r "_raf2")) 0)
+        (list (b/s-call "_rf" (list "_raf2" "shift") nil) (b/s-call0 "_rf" (list 16))))
+      (b/s-mk "_wl2" "walk" (b/jmap (list (cons "root" (b/rp (list "_env2" "mount"))))))
+      (b/s-let "_txts2" (b/jfilter (b/jmap-arr (b/r "_wl2") "e" (b/rp (list "e" "_text"))) "t" (b/sbool (b/r "t"))))
+      (b/s-call "_st2" (list "_ds2" "state") nil)
+      (b/s-call "_wal2" (list "_ds2" "walHex") nil)
+      (b/s-call0 (list "_h2" "destroy") nil)
+      (b/s-outs (list (cons "ok" (b/jt)) (cons "rc2" (b/r "_rc2")) (cons "st2" (b/r "_st2"))
+                      (cons "wal2" (b/r "_wal2")) (cons "walOrig" (b/r "_wal")) (cons "texts2" (b/r "_txts2"))))))
+
+  ;; Build init steps loading AlienPic web/touch/db modules and instantiating the AOT host.
+  (def build-ap-init ((vdir str) (assets-rel str)) -> (list any)
+    (list
+      (b/s-imp "apw" (sh/path-join vdir "alienpic_web.mjs"))
+      (b/s-imp "atw" (sh/path-join vdir "alien_touch_web.mjs"))
+      (b/s-imp "dbm" (sh/path-join vdir "db.mjs"))
+      (b/s-read "coreBytes" (sh/path-join vdir "alien_touch_core.wasm") "bin")
+      (b/s-read "appBytes" (sh/path-join vdir "alienpic.aot.wasm") "bin")
+      (b/s-read "dbBytes" (sh/path-join vdir "alienpic_db.wasm") "bin")
+      (b/s-call "wasm" (list "apw" "instantiateAlienPicAot") (list (b/r "coreBytes") (b/r "appBytes")))
+      (b/s-mk "env" "fake_env" (b/jmap nil))
+      (b/s-let "rafQ" (b/jvec)) (b/s-let "timerQ" (b/jvec)) (b/s-let "faults" (b/jvec))
+      (b/s-new "meas" (list "atw" "TextMeasurer")
+               (list (b/jmap (list (cons "ctx" (b/jmap (list (cons "font" "") (cons "measureText" (b/jfn (list "s") nil (b/jmap (list (cons "width" (b/jmul (b/jlen (b/r "s")) 7.5)))))))))
+                                   (cons "segmenter" (b/rp (list "env" "fakeSeg")))))))
+      (b/s-call "host" (list "apw" "createAlienPicHost")
+                (list (b/jmap (list
+                  (cons "wasm" (b/r "wasm")) (cons "mount" (b/rp (list "env" "mount")))
+                  (cons "win" (b/rp (list "env" "win"))) (cons "doc" (b/rp (list "env" "doc")))
+                  (cons "navigator" (b/rp (list "env" "nav"))) (cons "history" (b/rp (list "env" "history")))
+                  (cons "assetBase" assets-rel) (cons "measurer" (b/r "meas"))
+                  (cons "raf" (b/jfn (list "fn") (list (b/s-push "rafQ" (b/r "fn"))) (b/jlen (b/r "rafQ"))))
+                  (cons "timers" (b/jmap (list
+                    (cons "setTimeout" (b/jfn (list "fn" "ms")
+                                         (list (b/s-let "_tid" (b/jadd (b/jlen (b/r "timerQ")) 1))
+                                               (b/s-push "timerQ" (b/jmap (list (cons "id" (b/r "_tid")) (cons "fn" (b/r "fn")) (cons "ms" (b/r "ms")) (cons "done" (b/jf))))))
+                                         (b/r "_tid")))
+                    (cons "clearTimeout" (b/jfn nil nil (b/jundef))))))))))
+      (b/s-set "host" "onFault" (b/jpush-fn "faults"))
+      (b/s-let "dbSess" (b/jn)) (b/s-let "heldSaveBtn" (b/jn))
+      (b/s-mk "dbLS" "mock_ls" (b/jmap nil))))
+
+  ;; Helper: db_state step sequence.
+  (def- step-db-state () -> (list any)
+    (list
+      (b/s-call "_st" (list "dbSess" "state") nil)
+      (b/s-call "_wh" (list "dbSess" "walHex") nil)
+      (b/s-call "_wl" (list "dbLS" "storage" "getItem") (list "alienpic:adml:v1"))
+      (b/s-outs (list (cons "ok" (b/jt)) (cons "st" (b/r "_st")) (cons "walHex" (b/r "_wh")) (cons "walLs" (b/jor (list (b/r "_wl") "")))))))
+
+  ;; Build Flows 0..27 (boot through device_shell).
+  (def- flows-part-a ((alien-txt str) (fire-txt str)) -> (list any)
+    (list
+      ;; 0: boot
+      (append (list (b/s-call "_rc" (list "host" "start") (list (b/u8 0)))
+                    (b/s-wasm-val "_cv" (b/r "coreBytes")) (b/s-wasm-val "_av" (b/r "appBytes")))
+              (flush-steps 0)
+              (snap-out (b/rp (list "env" "mount")) "full" (list (cons "rc" (b/r "_rc")) (cons "coreValid" (b/r "_cv")) (cons "appValid" (b/r "_av")))))
+      ;; 1..4: Light, Mars, Refresh, fire_timers
+      (step-tap-btn "Light" 1 -1 nil 0 "full")
+      (step-tap-btn "Mars" 5 -1 nil 0 "full")
+      (step-tap-btn "Refresh" 2 -1 nil 0 "full")
+      (step-fire-timers)
+      ;; 5: inspect_node 400001
+      (append (find-node-by-bind "_ent" 2 400001 -1 -1 -1)
+              (img-tf-steps "_tf" (b/ropt (list "_ent" 1 "el")))
+              (list (b/s-outs (list (cons "ok" (b/jt)) (cons "found" (b/sbool (b/r "_ent")))
+                                    (cons "b" (b/jor (list (b/ropt (list "_ent" 1 "node" "b")) (b/jmap nil)))) (cons "imgTf" (b/r "_tf"))))))
+      ;; 6..10: like, fire_timers, pinch start/update/end
+      (step-enq -1 2 100001 -1 -1 2 -1 0 0 0 0 nil 0 "full")
+      (step-fire-timers)
+      (step-enq -1 2 400001 -1 -1 15 300001 256 2400 1200 0 nil 0 "full")
+      (step-enq -1 2 400001 -1 -1 15 300001 512 2400 1200 1 nil 0 "full")
+      (step-enq -1 2 400001 -1 -1 15 300001 512 2400 1200 2 nil 0 "full")
+      ;; 11..15: touch_photo_and_wc, reactions, comment input, Post
+      (step-touch-photo-wc)
+      (step-tap-btn alien-txt 30 -1 nil 0 "full")
+      (step-tap-btn fire-txt 31 -1 nil 0 "full")
+      (step-enq 6 4 28 -1 -1 4 28 0 2 0 0 "Epic Martian rover sunset!" 0 "full")
+      (step-tap-btn "Post" 29 -1 nil 0 "full")
+      ;; 16: click_wc_save
+      (append (list (b/s-let "_bef" (b/jor (list (b/ropt (list "heldSaveBtn" "textContent")) "")))
+                    (b/s-if (b/r "heldSaveBtn") (append (list (b/s-call0 (list "heldSaveBtn" "dispatchEvent") (list (b/jmap (list (cons "type" "click") (cons "isTrusted" (b/jt))))))) (flush-steps 0))))
+              (snap-out (b/rp (list "env" "mount")) "full" (list (cons "beforeSave" (b/r "_bef")) (cons "afterSave" (b/jor (list (b/ropt (list "heldSaveBtn" "textContent")) ""))))))
+      ;; 17..20: lightbox, Share, Copy Link, Profile
+      (step-lightbox)
+      (step-tap-btn "Share" 21 -1 t 0 "full")
+      (step-tap-btn "Copy Link" 22 -1 t 0 "full")
+      (step-tap-btn "Profile: @xen" 51 -1 nil 0 "full")
+      ;; 21: profile_layer_imgs
+      (list (b/s-let "_l1" (b/rp (list "host" "rec" "layers" 1)))
+            (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/r "_l1")))))
+            (b/s-let "_imgs" (b/jmap-arr (b/jfilter (b/r "_wl") "e" (b/jeq (b/rp (list "e" "tagName")) "IMG")) "e"
+                               (b/jor (list (b/ropt (list "e" "src")) (b/jraw "")))))
+            (b/s-let "_imgs2" (b/jvec))
+            (b/s-each "_im" (b/jfilter (b/r "_wl") "e" (b/jeq (b/rp (list "e" "tagName")) "IMG"))
+              (list (b/s-call "_as" (list "_im" "attrs" "get") (list "src"))
+                    (b/s-push "_imgs2" (b/jor (list (b/r "_as") (b/rp (list "_im" "src")) "")))))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "imgs" (b/r "_imgs2")))))
+      ;; 22..26: avatar tap, Follow on layer 1, photo 400013, nav_pop x2
+      (step-enq 7 2 51 -1 -1 2 51 0 0 0 0 nil 0 "full")
+      (step-tap-btn "Follow" 40 1 nil 0 "full")
+      (step-enq -1 2 400013 -1 -1 2 400013 0 0 0 0 nil 0 "full")
+      (step-nav-pop "meta")
+      (step-nav-pop "full")
+      ;; 27: device_shell
+      (list (b/s-let "_sw" 0)
+            (b/s-call "_sh" (list "apw" "installDeviceShell")
+                      (list (b/jmap (list (cons "doc" (b/rp (list "env" "doc")))
+                                          (cons "win" (b/jmap (list (cons "innerWidth" 1024) (cons "location" (b/jmap (list (cons "search" "")))))))
+                                          (cons "mount" (b/rp (list "env" "mount")))
+                                          (cons "onSwitch" (b/jinc-fn "_sw"))))))
+            (b/s-let "_is" (b/rp (list "_sh" "stage" "dataset" "amPlatform")))
+            (b/s-let "_im" (b/rp (list "env" "mount" "dataset" "amPlatform")))
+            (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/rp (list "_sh" "stage"))))))
+            (b/s-let "_ab" (b/jfind (b/r "_wl") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jeq (b/ropt (list "e" "dataset" "os")) "android")))))
+            (b/s-call0 (list "_ab" "dispatchEvent") (list (b/jmap (list (cons "type" "click")))))
+            (b/s-let "_as" (b/rp (list "_sh" "stage" "dataset" "amPlatform")))
+            (b/s-let "_am" (b/rp (list "env" "mount" "dataset" "amPlatform")))
+            (b/s-call "_ar" (list "_ab" "getAttribute") (list "aria-pressed"))
+            (b/s-call0 (list "_sh" "setMode") (list "full"))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "initStage" (b/r "_is")) (cons "initMount" (b/r "_im"))
+                            (cons "andStage" (b/r "_as")) (cons "andMount" (b/r "_am")) (cons "aria" (b/r "_ar"))
+                            (cons "fullStage" (b/rp (list "_sh" "stage" "dataset" "amPlatform"))) (cons "switches" (b/r "_sw")))))))
+
+  ;; Build Flows 28..60 (viewport/kbd through AlienDB + destroy).
+  (def- flows-part-b ((assets-rel str)) -> (list any)
+    (list
+      ;; 28..33: viewport_kbd, transitions, offline_store, snap, LTR, RTL
+      (step-viewport-kbd)
+      (step-transitions)
+      (step-offline-store)
+      (snap-out (b/rp (list "env" "mount")) "full" nil)
+      (step-tap-btn "LTR" 10 -1 nil 0 "full")
+      (step-tap-btn "RTL" 10 -1 nil 0 "full")
+      ;; 34: db_attach
+      (append
+        (list (b/s-call "dbSess" (list "dbm" "attachAlienPicDb")
+                        (list (b/jmap (list (cons "host" (b/r "host")) (cons "wasmBytes" (b/r "dbBytes")) (cons "storage" (b/rp (list "dbLS" "storage"))))))))
+        (flush-steps 0)
+        (list (b/s-wasm-val "_dv" (b/r "dbBytes"))
+              (b/s-call "_st" (list "dbSess" "state") nil)
+              (b/s-call "_p5" (list "dbSess" "photos") (list 0 5))
+              (b/s-outs (list (cons "ok" (b/jt)) (cons "dbValid" (b/r "_dv")) (cons "st" (b/r "_st")) (cons "p5" (b/jlen (b/r "_p5")))))))
+      ;; 35..44: like -> db_state -> cold restart -> All -> db_state -> swipes -> sheet
+      (step-enq -1 2 0 100000 200000 2 -1 0 0 0 0 nil 15 "full")
+      (step-db-state)
+      (step-db-cold-restart assets-rel)
+      (step-tap-btn "All" 3 -1 nil 0 "full")
+      (step-db-state)
+      (step-enq -1 11 0 500000 600000 11 -1 -1200 1 0 120 nil 15 "full")
+      (step-db-state)
+      (step-enq -1 11 0 500000 600000 11 -1 1200 2 0 120 nil 15 "meta")
+      (step-db-state)
+      (step-enq -1 2 0 600000 700000 2 -1 0 0 0 0 nil 0 "full")
+      ;; 45..54: sheet comment -> db_state -> Post -> db_state -> dismiss -> BM25 -> Clear -> db_state -> Refresh -> db_state
+      (step-enq 6 4 28 -1 -1 4 28 0 2 0 0 "Sheet comment via AlienDB!" 0 "meta")
+      (step-db-state)
+      (step-tap-btn "Post" 29 -1 nil 15 "full")
+      (step-db-state)
+      (step-enq -1 11 20 -1 -1 11 20 0 4 1200 120 nil 0 "full")
+      (step-enq 6 4 11 -1 -1 4 11 0 2 0 0 "Sheet comment" 15 "full")
+      (step-tap-btn "Clear" 12 -1 nil 0 "full")
+      (step-db-state)
+      (step-tap-btn "Refresh" 2 -1 nil 15 "full")
+      (step-db-state)
+      ;; 55: db_open_fresh
+      (list (b/s-call "_dbf" (list "dbm" "instantiateAlienPicDb") (list (b/r "dbBytes")))
+            (b/s-call "_wh" (list "dbSess" "walHex") nil)
+            (b/s-call "_st" (list "_dbf" "open") (list (b/r "_wh")))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "st" (b/r "_st")))))
+      ;; 56..58: BM25 Kepler -> Top # -> nav_pop
+      (step-enq 6 4 11 -1 -1 4 11 0 4 0 0 "Kepler" 15 "full")
+      (step-tap-btn "Top #" -1 -1 nil 0 "full")
+      (step-nav-pop "meta")
+      ;; 59: db_apply_and_search
+      (list (b/s-call "_bef" (list "dbSess" "state") nil)
+            (b/s-call "_ar" (list "dbSess" "applyFlatJson") (list "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"sync_remote:like:0:0:1700000000001:2\"}"))
+            (b/s-call "_aft" (list "dbSess" "state") nil)
+            (b/s-call "_k1" (list "dbSess" "search") (list "Kepler" 12))
+            (b/s-call "_k2" (list "dbSess" "search") (list "kepler" 12))
+            (b/s-call "_emp" (list "dbSess" "search") (list "" 12))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "before" (b/r "_bef")) (cons "ar" (b/r "_ar"))
+                            (cons "after" (b/r "_aft")) (cons "k1" (b/r "_k1")) (cons "k2" (b/r "_k2")) (cons "empty" (b/r "_emp")))))
+      ;; 60: destroy
+      (list (b/s-let "_f" (b/jlen (b/r "faults")))
+            (b/s-call0 (list "host" "destroy") nil)
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "faults" (b/r "_f")))))))
+
+  ;; Build complete 61-block sequential flow plan for alienpic_e2e_test.aln.
+  (def build-ap-flows ((assets-rel str) (alien-txt str) (fire-txt str)) -> (list any)
+    (append (flows-part-a alien-txt fire-txt) (flows-part-b assets-rel)))
+)
