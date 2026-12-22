@@ -1,0 +1,199 @@
+;;; ext/ml/serve/as_engine_step.aln -- AlienServe pipeline-slot lifecycle: transactional launch (full descriptor
+;;; validation, persistent FSM binding table, KV page mapping/ownership validation with exact delta rollback),
+;;; wait (checked DtoH + sync), and poll. Callers hold the engine's primary CUDA context (see as_host_engine).
+
+(module as_engine_step
+  (import as_cuda_ffi :as cu)
+  (import as_launch :as ln)
+  (export valid-slot? slot-state set-slot-state set-slot-bad slot-bad? hdesc-ptr hres-ptr poison-slot! poison-engine!
+          step-launch step-wait step-poll)
+
+  ;; Returns t iff pipeline slot is in {0, 1}.
+  (def valid-slot? ((slot int)) -> bool (or (= slot 0) (= slot 1)))
+
+  ;; Reads pipeline slot lifecycle state (0=IDLE, 1=IN_FLIGHT, 2=DONE, 3=ABORTED).
+  (def slot-state ((eng int) (slot int)) -> i64 !ffi
+    (cu/eng-i32 eng (if (= slot 0) (cu/ENG_SLOT_ST0) (cu/ENG_SLOT_ST1))))
+
+  ;; Updates pipeline slot lifecycle state for slot 0 or 1.
+  (def set-slot-state ((eng int) (slot int) (st i64)) -> i64 !ffi
+    (cu/eng-set-i32 eng (if (= slot 0) (cu/ENG_SLOT_ST0) (cu/ENG_SLOT_ST1)) st))
+
+  ;; Marks or clears the slot_bad sticky validation flag for slot 0 or 1.
+  (def set-slot-bad ((eng int) (slot int) (v i64)) -> i64 !ffi
+    (cu/eng-set-i32 eng (if (= slot 0) (cu/ENG_SLOT_BAD0) (cu/ENG_SLOT_BAD1)) v))
+
+  ;; Reads the slot_bad flag for slot 0 or 1.
+  (def slot-bad? ((eng int) (slot int)) -> bool !ffi
+    (not (fx= (cu/eng-i32 eng (if (= slot 0) (cu/ENG_SLOT_BAD0) (cu/ENG_SLOT_BAD1))) 0)))
+
+  ;; Returns pointer to the pinned host descriptor buffer for slot 0 or 1.
+  (def hdesc-ptr ((eng int) (slot int)) -> int !ffi
+    (cu/eng-u64 eng (if (= slot 0) (cu/ENG_HDESC0) (cu/ENG_HDESC1))))
+
+  ;; Returns pointer to the pinned host result buffer for slot 0 or 1.
+  (def hres-ptr ((eng int) (slot int)) -> int !ffi
+    (cu/eng-u64 eng (if (= slot 0) (cu/ENG_HRES0) (cu/ENG_HRES1))))
+
+  ;; Poisons eng (every later launch / wait / diagnostic fails closed with -301) and returns err-code.
+  (def poison-engine! ((eng int) (err-code i64)) -> i64 !ffi (cu/eng-poison! eng err-code))
+
+  ;; Poisons eng and sets slot state to AS_SLOT_ABORTED, returning err-code.
+  (def poison-slot! ((eng int) (slot int) (err-code i64)) -> i64 !ffi
+    (poison-engine! eng err-code)
+    (set-slot-state eng slot (cu/AS_SLOT_ABORTED))
+    err-code)
+
+  ;; Applies the step's FSM bind records hdesc.fsm_binds[i..n) onto the staged effective table eff[256]
+  ;; (value = schema_id + 1, 0 = unbound).
+  (def- apply-binds! ((hdesc int) (eff int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((off (fx+ 177264 (fx* i 8)))
+             (slot (ffi-read-u16 hdesc off))
+             (sid-u (ffi-read-u16 hdesc (fx+ off 2)))
+             (sid (if (fx>= sid-u 32768) (fx- sid-u 65536) sid-u)))
+        (if (fx< slot 256) (ffi-write-u8 eff slot (if (fx< sid 0) 0 (fx+ sid 1))) nil)
+        (apply-binds! hdesc eff (fx+ i 1) n))))
+
+  ;; Counts the non-zero entries of eff[i..256).
+  (def- count-bound ((eff int) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i 256) acc
+      (count-bound eff (fx+ i 1) (if (fx= (ffi-read-u8 eff i) 0) acc (fx+ acc 1)))))
+
+  ;; Rejects two logits rows of one FSM-bound sequence in a step (they would race on one FSM state).
+  (def- dup-fsm-rows ((hdesc int) (eff int) (seen int) (i i64) (nlog i64)) -> i64 !ffi
+    (if (fx>= i nlog)
+      0
+      (let* ((ti (ffi-read-i32 hdesc (fx+ 71788 (fx* i 4))))
+             (ss (ffi-read-i32 hdesc (fx+ 32876 (fx* ti 4))))
+             (bo (fxshr ss 3))
+             (bm (fxshl 1 (fxand ss 7))))
+        (cond
+          ((fx= (ffi-read-u8 eff ss) 0)
+           (dup-fsm-rows hdesc eff seen (fx+ i 1) nlog))
+          ((not (fx= (fxand (ffi-read-u8 seen bo) bm) 0)) -11)
+          (t
+           (progn (ffi-write-u8 seen bo (fxor (ffi-read-u8 seen bo) bm))
+                  (dup-fsm-rows hdesc eff seen (fx+ i 1) nlog)))))))
+
+  ;; Stages the effective per-seq_slot FSM binding table (persistent table + this step's binds), sets
+  ;; hdesc.fsm_active from it, and enforces: FSM-bound sequences never join speculative steps, and at most
+  ;; one logits row per bound sequence. Returns 0 or a negative code; the staged table commits on success.
+  (def- fsm-plan! ((eng int) (hdesc int) (vs int)) -> i64 !ffi
+    (let* ((eff (+ vs (cu/VS_EFF)))
+           (seen (+ vs (cu/VS_SEEN)))
+           (nfsm (ffi-read-i32 hdesc 32))
+           (speck (ffi-read-i32 hdesc 40))
+           (nlog (ffi-read-i32 hdesc 20)))
+      (cu/c-memcpy eff (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)) 256)
+      (apply-binds! hdesc eff 0 nfsm)
+      (let ((cnt (count-bound eff 0 0)))
+        (ffi-write-i32 hdesc 36 (if (or (fx> cnt 0) (fx> nfsm 0)) 1 0))
+        (cond
+          ((and (fx> speck 0) (not (fx= (ffi-read-u8 eff (ffi-read-i32 hdesc 67692)) 0))) -6)
+          ((and (fx> cnt 0) (fx= speck 0))
+           (progn (cu/c-memset seen 0 32) (dup-fsm-rows hdesc eff seen 0 nlog)))
+          (t 0)))))
+
+  ;; Enqueues all kernels for a fully validated step, records the completion event, and commits the staged FSM
+  ;; table + produced-sample count; poisons the engine on any enqueue failure.
+  (def- run-step ((eng int) (slot int) (hdesc int) (vs int)) -> i64 !ffi
+    (let* ((s-i64 (if (= slot 0) 0 1))
+           (ntok (ffi-read-i32 hdesc 8))
+           (nlog (ffi-read-i32 hdesc 20))
+           (ti (+ eng (cu/ENG_TP_INFO)))
+           (sched (cu/leaf-sel-tp-sched (+ eng (cu/ENG_SCR)) ntok (cu/info-i32 eng 8)
+                    (ffi-read-i32 ti 8) (ffi-read-i32 ti 16) (ffi-read-i32 ti 24)
+                    (ffi-read-i32 ti 28) (ffi-read-i32 ti 32)))
+           (lr (ln/as-launch-step-kernels eng s-i64))
+           (ev (cu/eng-u64 eng (if (fx= s-i64 0) (cu/ENG_EV0) (cu/ENG_EV1))))
+           (er (if (fx= lr 0) (cu/cu-ev-rec ev (cu/eng-u64 eng (cu/ENG_STREAM))) lr)))
+      (if (not (fx= er 0))
+        (poison-slot! eng slot -500)
+        (progn
+          (cu/tp-store! eng 44 sched)
+          (cu/c-memcpy (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)) (+ vs (cu/VS_EFF)) 256)
+          (cu/eng-set-i32 eng (if (fx= s-i64 0) (cu/ENG_SLOT_NLOG0) (cu/ENG_SLOT_NLOG1)) nlog)
+          ;; Always raw stream launches: enable_graphs != 0 fails closed at creation, so no graph ever executes.
+          (cu/eng-set-i32 eng (cu/ENG_LAST_GRAPH) 0)
+          (cu/eng-set-i32 eng (cu/ENG_LAST_LSLOT) (fx+ s-i64 1))
+          (set-slot-state eng slot (cu/AS_SLOT_IN_FLIGHT))
+          0))))
+
+  ;; Validates the staged step against KV page mapping/ownership after applying its block deltas; a failed
+  ;; check rolls the host mirror + phys_ref back exactly, so rejected steps never mutate engine state.
+  (def- apply-and-run ((eng int) (slot int) (hdesc int) (vs int) (mkb i64)) -> i64 !ffi
+    (let* ((bt (cu/eng-u64 eng (cu/ENG_H_BT_MIRROR)))
+           (pr (cu/eng-u64 eng (cu/ENG_H_PHYS_REF)))
+           (dr (cu/leaf-apply-deltas bt pr hdesc mkb)))
+      (if (not (fx= dr 0)) dr
+        (let ((kr (cu/leaf-val-kv-pages hdesc bt pr mkb)))
+          (if (not (fx= kr 0))
+            (progn (cu/leaf-undo-deltas bt pr hdesc mkb) kr)
+            (run-step eng slot hdesc vs))))))
+
+  ;; as_engine_launch_step core (caller holds the primary context): validate -> stage FSM -> apply deltas ->
+  ;; validate KV pages -> enqueue.
+  (def step-launch ((eng int) (slot int)) -> i64 !ffi
+    (cond
+      ((or (= eng 0) (not (valid-slot? slot))) -1)
+      ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
+      ((slot-bad? eng slot) -16)
+      ((fx= (slot-state eng slot) (cu/AS_SLOT_IN_FLIGHT)) -12)
+      (t
+       (let* ((hdesc (hdesc-ptr eng slot))
+              (vs (cu/eng-u64 eng (cu/ENG_H_VSCRATCH)))
+              (mkb (cu/info-i32 eng 40))
+              (mpos0 (cu/info-i32 eng 36))
+              (mpos (if (fx< mpos0 40960) mpos0 40960))
+              (prev (cu/eng-i32 eng (if (= slot 0) (cu/ENG_SLOT_NLOG1) (cu/ENG_SLOT_NLOG0))))
+              (vr (cu/leaf-val-desc hdesc (+ eng (cu/ENG_SCR)) mkb (cu/info-i32 eng 32) mpos prev
+                                    (+ eng (cu/ENG_H_FSM_USED)) vs)))
+         (if (not (fx= vr 0)) vr
+           (let ((fr (fsm-plan! eng hdesc vs)))
+             (if (not (fx= fr 0)) fr (apply-and-run eng slot hdesc vs mkb))))))))
+
+  ;; as_engine_wait_step core (caller holds the primary context) -- fails closed on ev_sync, DtoH, or stream_sync error.
+  (def step-wait ((eng int) (slot int)) -> i64 !ffi
+    (cond
+      ((or (= eng 0) (not (valid-slot? slot))) -1)
+      ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
+      ((not (fx= (slot-state eng slot) (cu/AS_SLOT_IN_FLIGHT))) 0)
+      (t
+       (let* ((s-i64 (if (= slot 0) 0 1))
+              (ev (cu/eng-u64 eng (if (fx= s-i64 0) (cu/ENG_EV0) (cu/ENG_EV1))))
+              (st (cu/eng-u64 eng (cu/ENG_STREAM)))
+              (sr (cu/cu-ev-sync ev)))
+         (if (not (fx= sr 0))
+           (poison-slot! eng slot -501)
+           (let* ((hdesc (hdesc-ptr eng slot))
+                  (hres (hres-ptr eng slot))
+                  (ntok (ffi-read-i32 hdesc 8))
+                  (nlog (ffi-read-i32 hdesc 20))
+                  (speck (ffi-read-i32 hdesc 40))
+                  (dsamp (cu/eng-u64 eng (if (fx= s-i64 0) (cu/ENG_DSAMP0) (cu/ENG_DSAMP1))))
+                  (dspec (cu/eng-u64 eng (if (fx= s-i64 0) (cu/ENG_DSPEC0) (cu/ENG_DSPEC1))))
+                  (c1 (if (fx> nlog 0) (cu/cu-dtoh-async (+ hres 4) dsamp (fx* nlog 4) st) 0))
+                  (c2 (cond ((not (fx= c1 0)) c1)
+                            ((fx> speck 0) (cu/cu-dtoh-async (+ hres 1028) dspec (fx* (fx+ speck 2) 4) st))
+                            (t (ffi-write-i32 hres 1028 0) 0)))
+                  (sy (if (fx= c2 0) (cu/cu-stream-sync st) c2)))
+             (if (not (fx= sy 0))
+               (poison-slot! eng slot (if (not (fx= c2 0)) -503 -504))
+               (progn
+                 (ffi-write-i32 hres 0 nlog)
+                 (cu/eng-set-i32 eng (cu/ENG_LAST_TOKS) ntok)
+                 (cu/eng-set-i32 eng (cu/ENG_LAST_LOGS) nlog)
+                 (cu/eng-set-i32 eng (cu/ENG_LAST_WSLOT) (fx+ s-i64 1))
+                 (set-slot-state eng slot (cu/AS_SLOT_DONE))
+                 0))))))))
+
+  ;; as_engine_poll_step core (caller holds the primary context): 1 complete, 0 running, <0 error.
+  (def step-poll ((eng int) (slot int)) -> i64 !ffi
+    (cond
+      ((or (= eng 0) (not (valid-slot? slot))) -1)
+      ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
+      ((not (fx= (slot-state eng slot) (cu/AS_SLOT_IN_FLIGHT))) 1)
+      (t
+       (let ((qr (cu/cu-ev-query (cu/eng-u64 eng (if (= slot 0) (cu/ENG_EV0) (cu/ENG_EV1))))))
+         (cond ((fx= qr 0) 1) ((fx= qr 600) 0) (t -502)))))))

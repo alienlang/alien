@@ -1,0 +1,233 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/serve/emit_serve_ptx.aln -- Build-time CLI emitting & statically verifying all
+;;; 76 AlienServe PTX kernels across sm_80 (PTX 7.4) and sm_90a (PTX 8.0 + Hopper 8.5),
+;;; plus optional ptxas -O3 --verbose zero-spill/zero-stack/zero-warning gate when ptxas is present.
+
+(import as_ptx_setup :as setup)
+(import as_ptx_signals :as sig)
+(import as_ptx_all :as ap)
+(import ptx_emit_cabi :as cg)
+(import sh :as sh)
+(import str :as s)
+
+;; Resolves optional ptxas executable from PATH or $CUDA_HOME/bin/ptxas.
+(def- find-ptxas () -> any (!fs-ro !exec)
+  (let* ((cuda-home (sh/getenv-or "CUDA_HOME" "/usr/local/cuda"))
+         (def-p (sh/path-join cuda-home "bin/ptxas")))
+    (or (sh/which "ptxas") (if (sh/exec-p def-p) def-p nil))))
+
+;; The exact ptxas --verbose properties line of a kernel with no stack frame and no spills.
+(def- ZERO_STACK_LINE () -> str "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+
+;; True iff the trimmed ptxas line ln is EXACTLY the zero stack/spill line (optionally after a `<prefix>: `): a longer frame
+;; such as `40 bytes stack frame` or `160 bytes stack frame` ends in the same digits and must never match.
+(def- zero-stack-line? ((ln str)) -> bool
+  (or (equal ln (ZERO_STACK_LINE)) (s/ends-with ln (cat ": " (ZERO_STACK_LINE)))))
+
+;; Validates ptxas --verbose output: rejects any warning and any non-zero stack/spill line.
+(def- check-ptxas-lines ((lines (list str)) (cnt i64)) -> i64 !io
+  (if (null lines) cnt
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((fx>= (string-find ln "warning" 0) 0)
+         (print-err (cat "FAIL ptxas warning: " ln)) -1)
+        ((fx< (string-find ln "bytes stack frame" 0) 0)
+         (check-ptxas-lines (cdr lines) cnt))
+        ((not (zero-stack-line? ln))
+         (print-err (cat "FAIL ptxas non-zero stack/spill: " ln)) -1)
+        (t (check-ptxas-lines (cdr lines) (fx+ cnt 1)))))))
+
+;; Runs ptxas -O3 --verbose on ptx for arch when ptxas is available; fails closed on warnings/spills.
+(def- run-ptxas-gate ((mode str) (arch-s str) (ptx str) (want i64)) -> i64 (!io !fs !exec !try)
+  (let ((exe (find-ptxas)))
+    (if (null exe) 0
+      (sh/with-temp-dir "as-ptxas-gate"
+        (lambda ((td str))
+          (let* ((pfile (sh/path-join td (cat mode "_" arch-s ".ptx")))
+                 (cfile (cat pfile ".cubin")))
+            (write-file pfile ptx)
+            (let* ((r (sh/exec-timeout 180 nil
+                        (list exe "-O3" "--verbose" (cat "-arch=" arch-s) pfile "-o" cfile) ""))
+                   (log (cat (at r 1) "\n" (at r 2))))
+              (if (not (fx= (at r 0) 0))
+                (progn (print-err (cat "FAIL ptxas " mode " [" arch-s "]: " log)) 1)
+                (let ((n-ok (check-ptxas-lines (s/split-lines log) 0)))
+                  (if (or (fx< n-ok 0) (not (fx= n-ok want)))
+                    (progn (print-err (cat "FAIL ptxas spill-gate " mode " [" arch-s "]: ok=" (str n-ok) " want=" (str want))) 1)
+                    (progn (print (cat "PTXAS-ZERO-SPILL " mode " [" arch-s "] (" (str n-ok) "/" (str want) " entries, 0 stack, 0 spills)")) 0)))))))))))
+
+;; Returns expected kernel entry count for named AlienServe PTX module mode.
+(def- expected-entries ((mode str)) -> i64
+  (cond
+    ((equal mode "setup_tp") 18)
+    ((equal mode "norms_sample") 16)
+    ((equal mode "gemv") 13)
+    ((equal mode "awq") 18)
+    ((equal mode "attn") 8)
+    ((equal mode "hopper") 3)
+    (t 0)))
+
+;; Emits and statically verifies one named AlienServe PTX module for arch, optionally writing out.
+(def- emit-mod ((mode str) (arch-s str) (out str) (do-ptxas bool)) -> i64 (!io !fs !exec !try)
+  (let* ((arch (if (equal arch-s "sm_90a") 'sm_90a 'sm_80))
+         (is90 (equal arch-s "sm_90a"))
+         (is-hop (equal mode "hopper"))
+         (ptx (cond
+                ((equal mode "setup_tp") (ap/as-setup-tp-ptx-str arch))
+                ((equal mode "norms_sample") (ap/as-norms-sample-ptx-str arch))
+                ((equal mode "gemv") (ap/as-gemv-ptx-str arch))
+                ((equal mode "awq") (ap/as-awq-ptx-str arch))
+                ((equal mode "attn") (ap/as-attn-ptx-str arch))
+                (is-hop (ap/as-hopper-ptx-str))
+                (t ""))))
+    (if (fx= (len ptx) 0)
+      (progn (print-err (cat "FAIL: empty or unknown mode: " mode " (" arch-s ")")) 1)
+      (let ((vr (if is-hop (ap/verify-serve-hopper-ptx ptx)
+                  (ap/verify-serve-cabi-ptx ptx is90))))
+        (if (not (eq (car vr) 'ok))
+          (progn (print-err (cat "FAIL verify " mode " (" arch-s "): " (str (cdr vr)))) 1)
+          (let ((pr (if do-ptxas (run-ptxas-gate mode arch-s ptx (expected-entries mode)) 0)))
+            (if (not (fx= pr 0)) pr
+              (progn
+                (if (fx> (len out) 0) (write-file out ptx) nil)
+                (print (cat "VERIFIED " mode " [" arch-s "] (" (str (len ptx)) " B)"
+                            (if (fx> (len out) 0) (cat " -> " out) "")))
+                0))))))))
+
+;; Verifies all 5 C-ABI modules for arch-s in sequence, failing closed on first error.
+(def- verify-arch-mods ((arch-s str) (do-ptxas bool)) -> i64 (!io !fs !exec !try)
+  (let* ((r1 (emit-mod "setup_tp" arch-s "" do-ptxas))
+         (r2 (if (fx= r1 0) (emit-mod "norms_sample" arch-s "" do-ptxas) r1))
+         (r3 (if (fx= r2 0) (emit-mod "gemv" arch-s "" do-ptxas) r2))
+         (r4 (if (fx= r3 0) (emit-mod "awq" arch-s "" do-ptxas) r3)))
+    (if (fx= r4 0) (emit-mod "attn" arch-s "" do-ptxas) r4)))
+
+;; Legacy 11-kernel setup+signals emission mode for m40_serve_ptx_setup_test.aln.
+(def- emit-legacy-setup ((arch str) (out str)) -> i64 (!io !fs)
+  (let ((r (cg/emit-cabi-module-ver (sym arch) (if (equal arch "sm_80") "7.0" "8.0")
+             (append (setup/setup-kernels) (sig/signal-kernels)))))
+    (if (eq (car r) 'ok)
+      (progn (write-file out (cdr r)) 0)
+      (progn (print-err (cat "AlienServe PTX emission failed: " (cdr r))) 1))))
+
+;; True iff every byte of s[i..e) is a C identifier byte ([A-Za-z0-9_]).
+(def- ident-bytes? ((s str) (i i64) (e i64)) -> bool
+  (cond
+    ((fx>= i e) t)
+    ((let ((b (byte s i)))
+       (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+     (ident-bytes? s (fx+ i 1) e))
+    (t nil)))
+
+;; True iff nm is a plain C identifier: non-empty, [A-Za-z0-9_] only, and not starting with a digit.
+(def- c-ident? ((nm str)) -> bool
+  (and (fx> (len nm) 0)
+       (not (and (fx>= (byte nm 0) 48) (fx<= (byte nm 0) 57)))
+       (ident-bytes? nm 0 (len nm))))
+
+;; True iff form f is a non-empty list whose head is the symbol head.
+(def- head-form? ((f any) (head any)) -> bool (and (pairp f) (eq (car f) head)))
+
+;; The NAME of the `(export-c "NAME" ...)` form f when NAME is a string that is a valid C identifier, else nil.
+(def- export-form-name ((f any)) -> any
+  (let ((r (cdr f)))
+    (if (and (pairp r) (stringp (car r)) (c-ident? (car r))) (car r) nil)))
+
+;; A bounded rendering of form f for diagnostics.
+(def- form-text ((f any)) -> str
+  (let ((t (str f))) (if (fx> (len t) 120) (cat (sub t 0 120) "...") t)))
+
+;; Collects (reversed onto acc) the NAME of every DIRECT child `(export-c "NAME" ...)` of one module body kids; any other
+;; child (a quoted / quasi-quoted / `#(...)` datum, a nested expression, a string) is data, never an export. Returns
+;; (ok . names) or (err . message) for an export-c child whose NAME is not a string C identifier.
+(def- module-names ((kids any) (acc (list str))) -> any
+  (cond
+    ((not (pairp kids)) (cons 'ok acc))
+    ((not (head-form? (car kids) 'export-c)) (module-names (cdr kids) acc))
+    (t (let ((nm (export-form-name (car kids))))
+         (if (null nm)
+           (cons 'err (cat "malformed export-c form (NAME must be a string C identifier): " (form-text (car kids))))
+           (module-names (cdr kids) (cons nm acc)))))))
+
+;; Walks the top-level forms read by the Alien reader and collects the export names of every top-level `(module NAME ...)`
+;; form (reversed onto acc); (err . message) as module-names. A quoted `'(module ...)`, a `(quote ...)` and any other
+;; top-level form is data. A REAL bare top-level `(export-c ...)` outside every module fails closed (the compiler accepts it
+;; as one more C symbol that the module-only map would silently hide), even next to 48 module exports.
+(def- top-names ((forms any) (acc (list str))) -> any
+  (cond
+    ((not (pairp forms)) (cons 'ok acc))
+    ((head-form? (car forms) 'module)
+     (let ((r (module-names (cdr (car forms)) acc)))
+       (if (eq (car r) 'ok) (top-names (cdr forms) (cdr r)) r)))
+    ((head-form? (car forms) 'export-c)
+     (cons 'err (cat "bare top-level export-c outside a (module ...) form: " (form-text (car forms)))))
+    (t (top-names (cdr forms) acc))))
+
+;; The C symbol names of every direct-child `(export-c "NAME" ...)` of every top-level `(module ...)` form of the source text
+;; src, in source order, read with Alien's REAL S-expression reader (try-parse-lisp: `;` comments anywhere, quote prefixes
+;; with or without whitespace, `(quote ...)`, quasi-quote, `#(...)` vectors, `|sym|` and string escapes all behave exactly as
+;; in the compiler). Returns (ok . names), or (err . message) for a reader error or a malformed export-c form.
+(def- export-names ((src str)) -> any
+  (let ((pr (try-parse-lisp src)))
+    (if (not (eq (vec-ref pr 0) 'ok))
+      (cons 'err (cat "reader error: " (str (vec-ref pr 1))))
+      (let ((r (top-names (vec-ref pr 1) nil)))
+        (if (eq (car r) 'ok) (cons 'ok (reverse (cdr r))) r)))))
+
+;; Set (map name -> t) of the symbols in names.
+(def- name-set ((names (list str)) (seen any)) -> any
+  (if (null names) seen (name-set (cdr names) (put seen (car names) t))))
+
+;; Renders the GNU ld version script that exports exactly the given symbols and hides every other one.
+(def- exports-map-text ((names (list str))) -> str
+  (cat "{\n  global:\n"
+       (string-join (reverse (export-lines names nil)) "")
+       "  local: *;\n};\n"))
+
+;; Maps every symbol name to its `    name;` version-script line (reversed accumulation).
+(def- export-lines ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (export-lines (cdr names) (cons (cat "    " (car names) ";\n") acc))))
+
+;; Generates the linker version script of the 48 public C11 ABI exports from the export-c forms of the host engine
+;; source src-path and writes it to out; fails closed unless the Alien reader accepts the source and exactly 48 export-c
+;; forms (direct children of top-level module forms) name 48 DISTINCT C identifiers (quoted / commented / string data never
+;; counts, duplicates, malformed names and bare top-level export-c forms are rejected).
+(def- emit-exports-map ((out str) (src-path str)) -> i64 (!io !fs !try)
+  (let ((rr (xa-try (lambda () (read-file src-path)))))
+    (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+      (progn (print-err (cat "FAIL: cannot read " src-path)) 1)
+      (let ((r (export-names (at rr 1))))
+        (if (eq (car r) 'err)
+          (progn (print-err (cat "FAIL: " src-path ": " (cdr r))) 1)
+          (let* ((names (cdr r))
+                 (nd (map-len (name-set names (map)))))
+            (if (not (and (fx= (len names) 48) (fx= nd 48)))
+              (progn (print-err (cat "FAIL: expected exactly 48 DISTINCT export-c symbols, found " (str (len names))
+                                     " forms / " (str nd) " distinct")) 1)
+              (progn (write-file out (exports-map-text names))
+                     (print (cat "EXPORTS-MAP 48 symbols -> " out))
+                     0))))))))
+
+;; CLI entry: --verify-all | --emit-exports-map <out> <host-engine.aln> | (sm_80|sm_90a) <out> | <mode> (sm_80|sm_90a) <out>.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((args (sys-argv)))
+    (cond
+      ((and (fx>= (len args) 2) (equal (at args 1) "--verify-all"))
+       (let* ((has-ptxas (not (null (find-ptxas))))
+              (_skip (if (not has-ptxas) (print "[SKIP] ptx-check ptxas -O3 --verbose spill-gate: ptxas not found") nil))
+              (r80 (verify-arch-mods "sm_80" has-ptxas))
+              (r90 (if (fx= r80 0) (verify-arch-mods "sm_90a" has-ptxas) r80))
+              (rh (if (fx= r90 0) (emit-mod "hopper" "sm_90a" "" has-ptxas) r90)))
+         (if (fx= rh 0)
+           (progn (print "PASS: all 76 AlienServe kernels verified on sm_80 (73) + sm_90a (73 C-ABI + 3 Hopper WGMMA/TMA)") 0)
+           rh)))
+      ((and (fx= (len args) 4) (equal (at args 1) "--emit-exports-map"))
+       (emit-exports-map (at args 2) (at args 3)))
+      ((and (fx= (len args) 3) (or (equal (at args 1) "sm_80") (equal (at args 1) "sm_90a")))
+       (emit-legacy-setup (at args 1) (at args 2)))
+      ((fx>= (len args) 4)
+       (emit-mod (at args 1) (at args 2) (at args 3) nil))
+      (t
+       (print-err "usage: emit_serve_ptx.aln (--verify-all | --emit-exports-map <out> <host-engine.aln> | (sm_80|sm_90a) <out> | <mode> (sm_80|sm_90a) <out>)")
+       1))))

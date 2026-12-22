@@ -1,0 +1,89 @@
+;;; ext/ml/serve/as_ptx_all.aln -- Pure-Alien (--caps none) 6-module AlienServe PTX bundle.
+;;;
+;;; Covers all 76 AlienServe GPU kernels (73 sm_80/sm_90a C-ABI + 3 sm_90a Hopper WGMMA+TMA):
+;;;   Mod 1 (setup_tp,     18 kernels): setup(5) + signals(6) + tp(7)
+;;;   Mod 2 (norms_sample, 16 kernels): norms/epilogues(10) + sample/fsm/spec(6)
+;;;   Mod 3 (gemv,         13 kernels): bf16 gemv(8) + awq repack/dequant(5)
+;;;   Mod 4 (awq,          18 kernels): awq gemv(6) + marlin v4/v7/outer128(12)
+;;;   Mod 5 (attn,          8 kernels): decode(5) + prefill(3)
+;;;   Mod 6 (hopper,        3 kernels): sm_90a Hopper WGMMA+TMA AWQ(3)
+;;; Zero raw PTX strings, zero .local, zero bra.uni.
+
+(module as_ptx_all
+  (import ptx_emit_cabi :as cg)
+  (import as_ptx_setup :as setup)
+  (import as_ptx_signals :as sig)
+  (import as_ptx_tp :as tp)
+  (import as_ptx_norms :as norms)
+  (import as_ptx_sample_fsm :as sf)
+  (import as_ptx_gemv :as gemv)
+  (import as_ptx_awq :as awq)
+  (import as_ptx_attn :as attn)
+  (import as_ptx_hopper :as hop)
+  (import ml.ptx_verify_o2 :as o2)
+  (import ptx_emit_cabi_verify :as cv)
+  (export as-setup-tp-ptx-str as-norms-sample-ptx-str as-gemv-ptx-str
+          as-awq-ptx-str as-attn-ptx-str as-hopper-ptx-str
+          as-core-ptx-str as-proj-ptx-str
+          verify-serve-cabi-ptx verify-serve-hopper-ptx)
+
+  ;; Unwraps an (ok . str) emission result, returning "" on error so callers fail closed.
+  (def- unwrap-ptx ((r (pair sym any))) -> str
+    (if (and (eq (car r) 'ok) (stringp (cdr r))) (cdr r) ""))
+
+  ;; Emits a C-ABI module for target arch ('sm_80 with PTX 7.4 or 'sm_90a with PTX 8.0).
+  (def- emit-cabi-arch ((arch sym) (ks (list any))) -> str
+    (unwrap-ptx (cg/emit-cabi-module-ver arch (if (eq arch 'sm_90a) "8.0" "7.4") ks)))
+
+  ;; Emits Module 1 (setup_tp, 18 kernels) for arch ('sm_80 or 'sm_90a).
+  (def as-setup-tp-ptx-str ((arch sym)) -> str
+    (emit-cabi-arch arch (append (setup/setup-kernels) (append (sig/signal-kernels) (tp/tp-kernels)))))
+
+  ;; Emits Module 2 (norms_sample, 16 kernels) for arch ('sm_80 or 'sm_90a).
+  (def as-norms-sample-ptx-str ((arch sym)) -> str
+    (emit-cabi-arch arch (append (norms/norm-kernels) (sf/sample-fsm-kernels))))
+
+  ;; Emits Module 3 (gemv, 13 kernels) for arch ('sm_80 or 'sm_90a).
+  (def as-gemv-ptx-str ((arch sym)) -> str
+    (emit-cabi-arch arch (gemv/gemv-kernels arch)))
+
+  ;; Emits Module 4 (awq, 18 kernels) for arch ('sm_80 or 'sm_90a).
+  (def as-awq-ptx-str ((arch sym)) -> str
+    (emit-cabi-arch arch (awq/awq-kernels)))
+
+  ;; Emits Module 5 (attn, 8 kernels) for arch ('sm_80 or 'sm_90a).
+  (def as-attn-ptx-str ((arch sym)) -> str
+    (emit-cabi-arch arch (attn/attn-kernels)))
+
+  ;; Emits combined core module (setup_tp + norms_sample, 34 kernels <= 48) for arch-keyed pinning.
+  (def as-core-ptx-str ((arch sym)) -> str
+    (emit-cabi-arch arch
+      (append (setup/setup-kernels)
+        (append (sig/signal-kernels)
+          (append (tp/tp-kernels)
+            (append (norms/norm-kernels) (sf/sample-fsm-kernels)))))))
+
+  ;; Emits combined projections module (gemv + awq, 31 kernels <= 48) for arch-keyed pinning.
+  (def as-proj-ptx-str ((arch sym)) -> str
+    (emit-cabi-arch arch (append (gemv/gemv-kernels arch) (awq/awq-kernels))))
+
+  ;; Emits Module 6 (hopper, 3 sm_90a WGMMA+TMA kernels).
+  (def as-hopper-ptx-str () -> str
+    (unwrap-ptx (hop/emit-sm90-serve-module)))
+
+  ;; Verifies a C-ABI PTX module with ptx_emit_cabi_verify + Oracle 2 + ISA + ptx_parse.
+  (def verify-serve-cabi-ptx ((ptx str) (is90 bool)) -> (pair sym any)
+    (let ((r1 (cv/verify-cabi-ptx ptx)))
+      (if (not (eq (car r1) 'ok))
+        r1
+        (let ((r2 (o2/verify-lowered-ptx-isa ptx)))
+          (cond
+            ((not (eq (car r2) 'ok)) r2)
+            (is90 (o2/verify-lowered-ptx-structure-sm90a ptx))
+            (t (o2/verify-lowered-ptx-structure ptx)))))))
+
+  ;; Verifies the sm_90a Hopper WGMMA+TMA PTX module via Oracle 2 Hopper + ISA + ptx_parse.
+  (def verify-serve-hopper-ptx ((ptx str)) -> (pair sym any)
+    (let ((r1 (o2/verify-lowered-ptx-isa ptx)))
+      (if (not (eq (car r1) 'ok)) r1
+        (hop/verify-sm90-serve-ptx ptx)))))
