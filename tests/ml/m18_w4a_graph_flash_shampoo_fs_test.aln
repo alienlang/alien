@@ -434,7 +434,7 @@
                                "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
                                "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
-                               "-DALIEN_ML_HAVE_W4E_LEAVES" "-c" c-path "-o" o-path) ""))
+                               "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-c" c-path "-o" o-path) ""))
          (diag (cat (at r 1) (at r 2))))
     (chk! (cat "expected #error on PTX build without -DALIEN_ML_HAVE_W4A_LEAVES for " tag ", got rc=" (str (at r 0)) " diag=" diag)
           (and (not (fx= (at r 0) 0))
