@@ -470,12 +470,12 @@
       (list "f64_bench" "bench/f64_bench.aln" (list "--call" "parse"))
       (list "mini_alien_eval" "bench/mini_alien.aln" (list "eval-symbolic" "bench/workload_eval.aln"))
       (list "mini_alien_parse" "bench/mini_alien.aln" (list "parse-audit" "examples/hello_pure.aln"))
-      (list "adv5_df1_i64vec_sum_overflow" "tests/regress/adv5_df1_i64vec_sum_overflow.aln" (list "--call" "main"))
-      (list "adv5_df4_le_ge_f64" "tests/regress/adv5_df4_le_ge_f64.aln" (list "--call" "main"))
-      (list "adv5_rtdata2_number_to_string_f64" "tests/regress/adv5_rtdata2_number_to_string_f64.aln" (list "--call" "main"))
-      (list "adv5_rtdata4_at_map" "tests/regress/adv5_rtdata4_at_map.aln" (list "--call" "main"))
-      (list "adv5_df5_format_deep" "tests/regress/adv5_df5_format_deep.aln" (list "--call" "main"))
-      (list "adv5_df7_error_messages" "tests/regress/adv5_df7_error_messages.aln" (list "--call" "main")))
+      (list "adv5_df1_i64vec_sum_overflow" "tests/regress/audit/adv5_df1_i64vec_sum_overflow.aln" (list "--call" "main"))
+      (list "adv5_df4_le_ge_f64" "tests/regress/audit/adv5_df4_le_ge_f64.aln" (list "--call" "main"))
+      (list "adv5_rtdata2_number_to_string_f64" "tests/regress/audit/adv5_rtdata2_number_to_string_f64.aln" (list "--call" "main"))
+      (list "adv5_rtdata4_at_map" "tests/regress/audit/adv5_rtdata4_at_map.aln" (list "--call" "main"))
+      (list "adv5_df5_format_deep" "tests/regress/audit/adv5_df5_format_deep.aln" (list "--call" "main"))
+      (list "adv5_df7_error_messages" "tests/regress/audit/adv5_df7_error_messages.aln" (list "--call" "main")))
     pass))
 
 ;; ============================================================================
@@ -3366,10 +3366,10 @@ send_wire_file \"done.bin\" 0
 
 ;; Section 16: Opus O2 audit m4b -O2 & a64 -O2 parity for F1 (mlin with-arena) and P5 (self-TCO param guards).
 (def- sec-16-o2audit-o2 (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((f1-src "tests/regress/o2audit_f1_mlin_with_arena.aln")
-         (f1-exp (s/trim-right (read-file "tests/regress/o2audit_f1_mlin_with_arena.expected")))
-         (p5-src "tests/regress/o2audit_p5_air_self_tco_pguards.aln")
-         (p5-exp (s/trim-right (read-file "tests/regress/o2audit_p5_air_self_tco_pguards.expected")))
+  (let* ((f1-src "tests/regress/o/o2audit_f1_mlin_with_arena.aln")
+         (f1-exp (s/trim-right (read-file "tests/regress/o/o2audit_f1_mlin_with_arena.expected")))
+         (p5-src "tests/regress/o/o2audit_p5_air_self_tco_pguards.aln")
+         (p5-exp (s/trim-right (read-file "tests/regress/o/o2audit_p5_air_self_tco_pguards.expected")))
          (r1 (check-o2audit-case ctx "F1 m4b -O2" "xa-compile-air-m4b-elf-full" f1-src f1-exp "f1_m4b_o2" nil))
          (r2 (if (car r1)
                (check-o2audit-case ctx "P5 m4b -O2" "xa-compile-air-m4b-elf-full" p5-src p5-exp "p5_m4b_o2" nil)
@@ -3728,12 +3728,12 @@ send_wire_file \"done.bin\" 0
 
 ;; Section 17: W3 m4b -O2 & a64 -O2 parity for struct/ADT mutual TCO, raw struct ret guards, and rt_tail_guard O(1) TCO.
 (def- sec-17-w3-air-tco-o2 (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((s1 "tests/regress/w3_struct_adt_mutual_tco.aln")
-         (e1 (s/trim-right (read-file "tests/regress/w3_struct_adt_mutual_tco.expected")))
-         (s2 "tests/regress/w3_raw_struct_ret_guard.aln")
-         (e2 (s/trim-right (read-file "tests/regress/w3_raw_struct_ret_guard.expected")))
-         (s3 "tests/regress/w3_typed_funcall_apply_tco.aln")
-         (e3 (s/trim-right (read-file "tests/regress/w3_typed_funcall_apply_tco.expected")))
+  (let* ((s1 "tests/regress/w/w3_struct_adt_mutual_tco.aln")
+         (e1 (s/trim-right (read-file "tests/regress/w/w3_struct_adt_mutual_tco.expected")))
+         (s2 "tests/regress/w/w3_raw_struct_ret_guard.aln")
+         (e2 (s/trim-right (read-file "tests/regress/w/w3_raw_struct_ret_guard.expected")))
+         (s3 "tests/regress/w/w3_typed_funcall_apply_tco.aln")
+         (e3 (s/trim-right (read-file "tests/regress/w/w3_typed_funcall_apply_tco.expected")))
          (r1 (check-o2audit-case ctx "W3 struct/ADT m4b -O2" "xa-compile-air-m4b-elf-full" s1 e1 "w3_s1_m4b_o2" nil))
          (r2 (if (car r1)
                (check-o2audit-case ctx "W3 raw-struct m4b -O2" "xa-compile-air-m4b-elf-full" s2 e2 "w3_s2_m4b_o2" nil)
@@ -3823,7 +3823,7 @@ send_wire_file \"done.bin\" 0
 ;; (clean LispError on bad ones, no heap dump or SIGSEGV) under m4b and a64 at -O1/-O2, and an f64 loop-header
 ;; parameter fed by a conditional edge is never unboxed ahead of the branch.
 (def- sec-18-export-def-guards (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((src "tests/regress/opus_p4_cw_export.aln")
+  (let* ((src "tests/regress/opus_topics/opus_p4_cw_export.aln")
          (probes (list (list (list "--call" "add1" "--args" "(\"bad\")") "LispError: Type error: expected i64, got string" nil)
                        (list (list "--call" "read-pt" "--args" "(0)") "LispError: Runtime type error" nil)
                        (list (list "--call" "add1" "--args" "(41)") "42" t)
@@ -4148,7 +4148,7 @@ send_wire_file \"done.bin\" 0
 ;; A standalone xa-jit-call must keep its error path but not drag in the reflective export table.
 ;; A real compiler hook (even a mock one) must opt back in. Use a relative size check to allow runtime growth.
 (def- check-runtime-treeshake (ctx pass) (!fs-ro !fs !exec)
-  (let* ((src "tests/regress/sol_r15_rt_treeshake_unbacked_jit.aln")
+  (let* ((src "tests/regress/sol/sol_r15_rt_treeshake_unbacked_jit.aln")
          (host (write-src ctx "m4b-treeshake-host.aln"
                  (cat (read-file src) "\n(def xa-jit-compile (forms syms base) nil)\n")))
          (small (compile-alien ctx nil src "m4b-treeshake-static"))

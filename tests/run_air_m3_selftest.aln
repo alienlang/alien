@@ -1262,7 +1262,7 @@
 
 ;; Check both emitted AIR dialects against each source fixture and its native expected value.
 (def check-air-eval-fixture (w comp alien eval-bin name mode error-case) (!io !fs-ro !exec)
-  (let* ((base (cat "tests/regress/" name))
+  (let* ((base (cat "tests/regress/sol/" name))
          (air (sh/path-join w (cat name mode)))
          (expected (read-file (cat base ".expected")))
          (em (sh/exec-cmd (list alien "--compiler" comp mode "--file" (cat base ".aln") "--out" air) "")))
@@ -1308,9 +1308,11 @@
   (if (fx>= i (len txt))
     (if got acc -1)
     (let ((c (at txt i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (m3-parse-u64-at txt (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t)
-        (if got acc -1)))))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (m3-parse-u64-at txt (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (got acc)
+        (t -1)))))
 
 ;; Extract `ALLOC_BYTES=<u64>` from `--gc-stats` combined stdout/stderr, returning `-1` when absent.
 (def m3-gc-alloc-bytes (txt)

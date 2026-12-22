@@ -21,10 +21,28 @@
         (not (equal (xat-t21c-air-func air worker) ""))
         (< (string-find fn "__struct_t21guardbox" 0) 0)))))
 
+;; Chooses the canonical nested `<dir>/<bucket>/<file>` unless only a flat `<dir>/<file>` exists (custom flat
+;; --regress-dir override).
+(def xat-t21c-rg-pick (nested-ok flat-ok nested flat)
+  (if (and (not nested-ok) flat-ok) flat nested))
+
+;; Resolves `file` of bucket `bucket` under regress dir `dir`: nested first, flat-override fallback.
+(def xat-t21c-rg-path (dir bucket file) !fs-ro
+  (let ((nested (cat dir (cat "/" (cat bucket (cat "/" file)))))
+        (flat (cat dir (cat "/" file))))
+    (xat-t21c-rg-pick (xat-stat-exists nested) (xat-stat-exists flat) nested flat)))
+
+;; Unit check of the nested-first / flat-fallback choice over all four presence combinations.
+(def xat-t21c-rg-pick-selfcheck ()
+  (if (and (equal (xat-t21c-rg-pick t t "n" "f") "n") (equal (xat-t21c-rg-pick t nil "n" "f") "n")
+        (equal (xat-t21c-rg-pick nil t "n" "f") "f") (equal (xat-t21c-rg-pick nil nil "n" "f") "n"))
+    nil
+    "regress nested-first/flat-fallback path self-check failed"))
+
 ;; Inspects the live -O2 AIR of one guard fixture before relying on its runtime result.
-(def xat-t21c-guard-case (cfg dual) !exec
+(def xat-t21c-guard-case (cfg dual) (!fs-ro !exec)
   (let* ((stem (if dual "dual" "cw_rewrap"))
-         (src (cat (get cfg "regress-dir") (cat "/t21c_ret_only_guard_" (cat stem "_trap.aln"))))
+         (src (xat-t21c-rg-path (get cfg "regress-dir") "t21b-t21d" (cat "t21c_ret_only_guard_" (cat stem "_trap.aln"))))
          (argv (list (get cfg "cli") "--compiler" (get cfg "compiler") "-O2" "--emit-air" "--file" src))
          (ex (sys-exec argv "")))
     (cond
@@ -33,8 +51,8 @@
       (t nil))))
 
 ;; Both paths must retain the return-only entry precondition after closed-world rewriting.
-(def xat-t21c-ret-guards (cfg) !exec
-  (or (xat-t21c-guard-case cfg nil) (xat-t21c-guard-case cfg t)))
+(def xat-t21c-ret-guards (cfg) (!fs-ro !exec)
+  (or (xat-t21c-rg-pick-selfcheck) (xat-t21c-guard-case cfg nil) (xat-t21c-guard-case cfg t)))
 
 ;; Identifies the vector length slots whose compound syntax Stage-0 may only skip in declarations.
 (def xat-t21c-compound-type-p (ty)

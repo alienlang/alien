@@ -2031,7 +2031,8 @@
         (let ((out (nth 1 (at tr 1))))
           (cons t (xav-index-regress-nul out 0 (len out) (map))))))))
 
-;; Rewrite a single verifier self-test job's `tests/regress/<name>.aln` path using validated index `idx`.
+;; Rewrite a verifier self-test job's `tests/regress/[<bucket>/]<name>.aln` path using validated index `idx`: a flat
+;; target resolves by basename; a nested target resolves only when the indexed path matches it exactly.
 (def- xav-resolve-regress-job (job idx)
   (let ((tag (at job 0)))
     (if (not (or (eq tag 'air) (eq tag 'air-o2)))
@@ -2039,20 +2040,37 @@
       (let* ((p (at job 2)) (pn (len p)))
         (if (or (fx<= pn 14) (not (equal (sub p 0 14) "tests/regress/")))
           job
-          (let* ((bn (sub p 14 pn))
+          (let* ((rel (sub p 14 pn))
+                 (rn (len rel))
+                 (sl (xav-rg-last-slash rel 0 rn -1))
+                 (bn (if (fx< sl 0) rel (sub rel (fx+ sl 1) rn)))
                  (rp (if (not (car idx))
-                       (cat "<" (cdr idx) ": " bn ">")
+                       (cat "<" (cdr idx) ": " rel ">")
                        (let ((ent (get (cdr idx) bn)))
-                         (if (and (pairp ent) (eq (car ent) 'ok)) (cdr ent)
-                           (cat "<unresolved regress fixture: " bn ">"))))))
+                         (if (and (pairp ent) (eq (car ent) 'ok) (or (fx< sl 0) (equal (cdr ent) p))) (cdr ent)
+                           (cat "<unresolved regress fixture: " rel ">"))))))
             (if (eq tag 'air) (vec 'air (at job 1) rp (at job 3) (at job 4))
               (vec 'air-o2 (at job 1) rp (at job 3)))))))))
 
-;; Resolve all `tests/regress/*.aln` targets in `jobs` via one validated recursive corpus index.
+;; Resolver unit check on a synthetic index: the exact indexed nested path and the flat basename both resolve,
+;; while the same basename under a wrong bucket stays unresolved. Returns nil or an error string.
+(def- xav-resolve-regress-unit-err () -> (? str)
+  (let* ((want "tests/regress/b1/u.aln")
+         (idx (cons t (put (map) "u.aln" (cons 'ok want))))
+         (at2 (lambda (p) (at (xav-resolve-regress-job (vec 'air-o2 "u" p "u") idx) 2))))
+    (cond
+      ((not (equal (at2 want) want)) "exact nested path not resolved")
+      ((not (equal (at2 "tests/regress/u.aln") want)) "flat basename not resolved")
+      ((equal (at2 "tests/regress/wrongbucket/u.aln") want) "wrong-bucket nested path resolved")
+      (t nil))))
+
+;; Resolve all `tests/regress/**` targets in `jobs` via one validated recursive corpus index.
 (def xav-resolve-regress-jobs-loop ((jobs list) idx (acc list)) -> list
   (if (null jobs) (reverse acc)
     (xav-resolve-regress-jobs-loop (cdr jobs) idx (cons (xav-resolve-regress-job (car jobs) idx) acc))))
 
-;; Build one validated recursive `tests/regress/**` corpus index and resolve all `tests/regress/*.aln` targets in `jobs`.
+;; Build one validated recursive `tests/regress/**` corpus index and resolve all `tests/regress/**` targets in `jobs`;
+;; a failing resolver unit check marks every target unresolved so the self-test fails closed.
 (def xav-resolve-regress-jobs ((jobs list)) -> list (!fs-ro !exec !try)
-  (xav-resolve-regress-jobs-loop jobs (xav-build-regress-index) nil))
+  (let ((ue (xav-resolve-regress-unit-err)))
+    (xav-resolve-regress-jobs-loop jobs (if ue (cons nil (cat "resolver unit check failed: " ue)) (xav-build-regress-index)) nil)))

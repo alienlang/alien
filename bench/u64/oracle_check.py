@@ -2,7 +2,7 @@
 """Independent Python arbitrary-precision exact-integer oracle for Alien's 25 u64 ALU builtins.
 
 Verifies:
-  1. Every value in tests/regress/u64_alu_test.expected against independent mod-2^64 arithmetic.
+  1. Every value in tests/regress/codegen/u64_alu_test.expected vs independent mod-2^64 arithmetic.
   2. Live execution of bench/u64/u64_wasm_values.aln (via build/alien-eval) against exact oracle output.
   3. Every stored median, IQR, speedup, ratio, and cross-arm checksum in bench/u64/results.json.
 
@@ -268,9 +268,9 @@ def check_regress_expected():
         ],
     ]
     want = sexp(expected_val)
-    got = (ROOT / "tests/regress/u64_alu_test.expected").read_text().strip()
+    got = (ROOT / (exp := "tests/regress/codegen/u64_alu_test.expected")).read_text().strip()
     if got != want:
-        sys.exit(f"[FAIL] tests/regress/u64_alu_test.expected mismatch:\n  want: {want}\n  got:  {got}")
+        sys.exit(f"[FAIL] {exp} mismatch:\n  want: {want}\n  got:  {got}")
 
 
 def check_wasm_values_corpus():
@@ -352,7 +352,7 @@ def main():
     check_results_json()
     print(
         "[PASS] u64 Python exact-integer oracle: "
-        "tests/regress/u64_alu_test.expected=EXACT, "
+        "tests/regress/codegen/u64_alu_test.expected=EXACT, "
         "bench/u64/u64_wasm_values.aln (61 op + 5 interop + loops)=EXACT, "
         "bench/u64/results.json summaries=EXACT"
     )

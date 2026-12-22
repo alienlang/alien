@@ -636,7 +636,7 @@ Section 12.2).
   - **Net:** +20
 - **W13-C:**
   - **File:** `src/xa_air_opt_selftest.aln`
-  - **Change:** fact and proof-checker selftests, forged-fact negatives (larger corpora in `tests/regress/w13c_*`)
+  - **Change:** fact and proof-checker selftests, forged-fact negatives (larger corpora in `tests/regress/w/w13c_*`)
   - **Net:** +160
 - **W13-D:**
   - **File:** `src/xa_air_opt_loop_vec.aln`
@@ -792,7 +792,7 @@ definition with its before and after length.
   - **Now -> projected:** 1,640 -> 1,672
 - **`src/xa_air_opt_selftest.aln`:**
   - **Owners:** W13-C
-  - **Now -> projected:** 2,768 -> 2,928 (further corpora go to `tests/regress/w13c_*`)
+  - **Now -> projected:** 2,768 -> 2,928 (further corpora go to `tests/regress/w/w13c_*`)
 - **`src/xa_air_opt_loop_vec.aln`:**
   - **Owners:** W13-D
   - **Now -> projected:** 2,439 -> 2,819
@@ -1063,7 +1063,7 @@ definition with its before and after length.
 - **`tests/air_m4b_gen_templates.aln`:**
   - **Owners:** W13-D
   - **Now -> projected:** 942 -> about 962 (whole-runtime `fpre` table in the plan context, per-member records)
-- **`tests/compiler/w13*_*`, `tests/multi_target/w13*_*`, `tests/regress/w13c_*`, `tests/compiler/w14a_*`, `tests/multi_target/w14*_*`:**
+- **`tests/compiler/w13*_*`, `tests/multi_target/w13*_*`, `tests/regress/w/w13c_*`, `tests/compiler/w14a_*`, `tests/multi_target/w14*_*`:**
   - **Owners:** owning track
   - **Now -> projected:** new files
 
@@ -1318,7 +1318,7 @@ ops, facts, records or flags yet):
 - **W13-C**: `src/xa_air_verify.aln`, `src/xa_air_fmt.aln`, `src/xa_air_lower.aln`, `src/xa_air_lower_mod.aln`,
   `src/xa_air_lower_tvec.aln`, `src/xa_air_lower_h2l_flow.aln`, `src/xa_air_opt_airl_b.aln`,
   `src/xa_air_opt_selftest.aln`, `src/xa_comp_mod_iface.aln`, `tools/xao_linker/xa_xao_abi_entry.aln`,
-  `tools/air_eval/xa_air_eval_core.aln`, `tests/compiler/w13c_*`, `tests/regress/w13c_*`. Overflow file:
+  `tools/air_eval/xa_air_eval_core.aln`, `tests/compiler/w13c_*`, `tests/regress/w/w13c_*`. Overflow file:
   `src/xa_air_lower_tvec.aln`. W13-C does **not** edit `src/xa_air.aln` (all of its fact-table arms are in W13-0).
 - **W13-D**: `src/xa_air_opt_loop_vec.aln`, `src/xa_air_opt_loop_slp.aln`, `src/xa_air_rt.aln`,
   `src/xa_air_rt_w1_num.aln`, `src/xa_air_lower_h2l_ops.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_x64.aln`,
@@ -2654,7 +2654,7 @@ Until a function's checker run succeeds, its callers keep calling the checked en
 
 ### 7.6 Tests and gates
 
-- Fixtures (`tests/regress/w13c_*`), each with two expectations: at the wave base (Pillar C alone, whose relations
+- Fixtures (`tests/regress/w/w13c_*`), each with two expectations: at the wave base (Pillar C alone, whose relations
   stay inside one function, so a closed-world callee loop keeps its checks) and with W13-C (certified cross-call
   facts):
   - SpMV row loop: zero in-loop bounds checks with W13-C (coefficient 1), checks kept in the callee at the wave base.
