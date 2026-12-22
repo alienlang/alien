@@ -756,8 +756,8 @@
                    (let ((mr (xa-try (lambda () -> bool
                                        (equal (s/trim (read-file side)) (cat key ":" (file-sha256 out) ":" minos-opt))))))
                      (if (and (eq (at mr 0) 'ok) (at mr 1))
-                       (let ((r (sh/exec-cmd (list "touch" "--" side out) "")))
-                         (if (fx= (at r 0) 0)
+                       (let ((r (sh/exec-cmd (list "touch" "-c" "-h" "--" side out) "")))
+                         (if (and (fx= (at r 0) 0) (regular-file-p out) (regular-file-p side))
                            t
                            (error (cat "build_fs_leaf_obj: touch failed for " out ": " (at r 2)))))
                        nil)))))))
@@ -836,16 +836,39 @@
                        (progn (sys-unlink tmp-out) (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
                        (publish-pair-locked! tmp-out out-bytes out in-hash minos-opt)))))))))))))
 
+;; Collects top-level `(def xa-*-src ...)` symbol names from parsed forms in source order.
+(def- collect-xa-src-defs ((forms (list any)) (acc (list str))) -> (list str)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'def) (pairp (cdr f)) (symbolp (car (cdr f))))
+        (let ((nm (str (car (cdr f)))))
+          (if (and (s/starts-with nm "xa-") (s/ends-with nm "-src"))
+            (collect-xa-src-defs (cdr forms) (cons nm acc))
+            (collect-xa-src-defs (cdr forms) acc)))
+        (collect-xa-src-defs (cdr forms) acc)))))
+
+;; Resolves --quoted-def: explicit comma-separated names, or auto-discovered `xa-*-src` defs from src.
+(def- resolve-quoted-def ((src str) (qdef str)) -> str (!fs-ro)
+  (if (and (fx> (len qdef) 0) (not (equal qdef "auto")))
+    qdef
+    (let* ((forms (parse-lisp (read-file src)))
+           (defs (collect-xa-src-defs (if (pairp forms) forms nil) nil)))
+      (if (null defs)
+        (error (cat "build_fs_leaf_obj: auto-discovery found no (def xa-*-src ...) in " src))
+        (string-join defs ",")))))
+
 ;; Compiles, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes one leaf object + SHA-256 sidecar.
 ;; Reuses an existing regular out file ONLY when its sidecar cryptographically matches inputs, output bytes, and minos.
-(def- build-one-leaf! ((src str) (qdef str) (out str) (prelude str) (stamp-key str)
+(def- build-one-leaf! ((src str) (qdef-raw str) (out str) (prelude str) (stamp-key str)
                        (alien str) (comp str) (verifier str) (tgt str)
                        (fmt str) (hidden bool) (plat-id i64) (minos-opt str) (minos-u32 i64) (meta-key str)) -> i64 (!fs !fs-ro !exec !try)
   (if (not (reg-stat-p (sys-lstat src)))
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
   (if (and (fx> (len prelude) 0) (not (reg-stat-p (sys-lstat prelude))))
     (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)))
-  (let* ((sc-path (cat out ".sha256"))
+  (let* ((qdef (resolve-quoted-def src qdef-raw))
+         (sc-path (cat out ".sha256"))
          (out-st (sys-lstat out))
          (sc-st (sys-lstat sc-path))
          (_dc (cond
@@ -1021,7 +1044,24 @@
                     nil)))
     (append d-specs e-specs)))
 
-;; Returns all selected Wave 2 + Wave 5A + Wave 3 + Wave 4 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name [rel-prelude]).
+;; Wave 1B freestanding Typed Alien-S leaf specs (NEON/GEMM, QDecode, PathGuard/FP8/AsyncCkpt/RecSys).
+(def- w1b-leaf-specs ((sel str)) -> (list (list str))
+  (let* ((all-1b (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w1b") (equal sel "fs-leaves")))
+         (ng (if (or all-1b (equal sel "neon-gemm"))
+               (list (list "ext/ml/kernels/rt_gemm_leaves.aln" "auto" "rt_gemm_leaves.o")
+                     (list "ext/ml/kernels/rt_neon_leaves.aln" "auto" "rt_neon_leaves.o"))
+               nil))
+         (qd (if (or all-1b (equal sel "qdecode"))
+               (list (list "ext/ml/kernels/rt_qdecode_leaves.aln" "auto" "rt_qdecode_leaves.o")
+                     (list "ext/ml/kernels/rt_qdecode_loop_leaves.aln" "auto" "rt_qdecode_loop_leaves.o"))
+               nil))
+         (wc (if (or all-1b (equal sel "w2c"))
+               (list (list "ext/ml/kernels/rt_path_wire_leaves.aln" "auto" "rt_path_wire_leaves.o")
+                     (list "ext/ml/kernels/rt_ckpt_e2e_leaves.aln" "auto" "rt_ckpt_e2e_leaves.o"))
+               nil)))
+    (append ng (append qd wc))))
+
+;; Returns all selected Wave 1B + Wave 2 + Wave 5A + Wave 3 + Wave 4 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name [rel-prelude]).
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
          (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
@@ -1048,7 +1088,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (w4-leaf-specs sel))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (w4-leaf-specs sel)))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1086,11 +1126,15 @@
 
 ;; Returns preprocessor define flags for named W2 / W5A / W3 / W4 batch selector sel.
 (def- batch-define-flags ((sel str)) -> (list str)
-  (let ((w2-all (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")))
+  (let ((w1b-all (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4") (equal sel "w1b") (equal sel "fs-leaves")))
+        (w2-all (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")))
         (w3-all (or (equal sel "w2") (equal sel "all") (equal sel "w3") (equal sel "w2+w4")))
         (w4b2-all (or (equal sel "w2") (equal sel "all") (equal sel "w4") (equal sel "w4-leaves") (equal sel "w2+w4")))
         (w4-all (or (equal sel "w4-batch1") (equal sel "w4-batch1-spirv") (equal sel "w2+w4"))))
     (append
+      (if (or w1b-all (equal sel "neon-gemm")) (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES") nil)
+      (if (or w1b-all (equal sel "qdecode")) (list "-DALIEN_ML_HAVE_QDECODE_LEAVES") nil)
+      (if (or w1b-all (equal sel "w2c")) (list "-DALIEN_ML_HAVE_W2C_LEAVES") nil)
       (if (or w2-all (equal sel "w2b2") (equal sel "w2d")) (list "-DALIEN_ML_HAVE_W2D_LEAVES") nil)
       (if (or w2-all (equal sel "w2b2") (equal sel "w2g")) (list "-DALIEN_ML_HAVE_W2G_LEAVES") nil)
       (if (or w2-all (equal sel "w2b1") (equal sel "w2e")) (list "-DALIEN_ML_HAVE_W2E_LEAVES") nil)

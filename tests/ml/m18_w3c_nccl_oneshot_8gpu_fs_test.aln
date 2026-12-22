@@ -148,6 +148,7 @@
          (obj (sh/path-join tmp "w3c_no_flag.o"))
          (_w (write-file csrc "#include \"ext/ml/alien_ml_rt.c\"\n"))
          (r (sh/exec-cmd (list cc "-std=c11" "-I." "-Iext/ml"
+                               "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
                                "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                "-DALIEN_ML_HAVE_W5A_LEAVES"

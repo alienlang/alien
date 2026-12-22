@@ -275,16 +275,17 @@
          (r-b1 (if (fx= (at r-rt 0) 0) (rb/emit-ptx-overlays-into "." tmp "w2b1") (cons 'err "")))
          (r-b2 (if (eq (car r-b1) 'ok) (rb/emit-ptx-overlays-into "." tmp "w2b2") (cons 'err "")))
          (r-w3 (if (eq (car r-b2) 'ok) (rb/emit-ptx-overlays-into "." tmp "w3") (cons 'err "")))
+         (r-1b (if (eq (car r-w3) 'ok) (rb/emit-ptx-overlays-into "." tmp "w1b") (cons 'err "")))
          (dl-o (sh/path-join tmp "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
          (lib-so (sh/path-join tmp (if (darwin-p) "libalien_ml_rt_test.dylib" "libalien_ml_rt_test.so"))))
     (cond
       ((not (fx= (at r-rt 0) 0))
        (print-err (cat "[FAIL] Gate 2 private rt_lib leaves build: " (at r-rt 2))) nil)
-      ((or (not (eq (car r-b1) 'ok)) (not (eq (car r-b2) 'ok)) (not (eq (car r-w3) 'ok)))
-       (print-err (cat "[FAIL] Gate 2 private W2/W3 leaves build: " (str (cdr r-b1)) " " (str (cdr r-b2)) " " (str (cdr r-w3)))) nil)
+      ((or (not (eq (car r-b1) 'ok)) (not (eq (car r-b2) 'ok)) (not (eq (car r-w3) 'ok)) (not (eq (car r-1b) 'ok)))
+       (print-err (cat "[FAIL] Gate 2 private W2/W3/W1B leaves build: " (str (cdr r-b1)) " " (str (cdr r-b2)) " " (str (cdr r-w3)) " " (str (cdr r-1b)))) nil)
       (t
-       (let* ((w2-all (append (cdr r-b1) (append (cdr r-b2) (cdr r-w3))))
+       (let* ((w2-all (append (cdr r-b1) (append (cdr r-b2) (append (cdr r-w3) (cdr r-1b)))))
               (w2-defs (split-def-flags w2-all t nil))
               (w2-objs (split-def-flags w2-all nil nil))
               (leaf-objs (append (list dl-o dw-o) (append w2-objs w5a-objs)))
@@ -305,6 +306,17 @@
                                                 leaf-objs
                                                 (list "-Wl,-unexported_symbol,_dlp_as_*"
                                                       "-Wl,-unexported_symbol,_dw_fs_*"
+                                                      "-Wl,-unexported_symbol,_gemm_*"
+                                                      "-Wl,-unexported_symbol,_gm_*"
+                                                      "-Wl,-unexported_symbol,_neon_*"
+                                                      "-Wl,-unexported_symbol,_nn_*"
+                                                      "-Wl,-unexported_symbol,_qd_*"
+                                                      "-Wl,-unexported_symbol,_qdl_*"
+                                                      "-Wl,-unexported_symbol,_pg_*"
+                                                      "-Wl,-unexported_symbol,_dw_*"
+                                                      "-Wl,-unexported_symbol,_fp8_*"
+                                                      "-Wl,-unexported_symbol,_ckpt_*"
+                                                      "-Wl,-unexported_symbol,_rse_*"
                                                       "-Wl,-unexported_symbol,_ck_*"
                                                       "-Wl,-unexported_symbol,_xf_*"
                                                       "-Wl,-unexported_symbol,_w2gf_*"
