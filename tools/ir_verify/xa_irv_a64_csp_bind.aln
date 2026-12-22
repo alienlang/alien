@@ -924,6 +924,9 @@
       ((and (eq op 'bcond) (fx> (fx- pe 1) ps))
        (let ((prev (at v (fx- pe 2))) (cc (xav-i1 li)))
          (cond
+           ((and fall (or (equal cc "lo") (equal cc "cc") (equal cc "b"))
+                 (or (eq (car prev) 'cmp-i) (eq (car prev) 'cmp-i12)))
+            (xav-a64-csp-zinit-edge st v cfg p b ax))
            ((and (eq (car prev) 'cmp-i) (fixnump (xav-i1 prev)) (fixnump (xav-i2 prev))
                  (or (and taken (equal cc "eq")) (and fall (equal cc "ne"))))
             (let* ((r (xav-i1 prev))
@@ -1244,7 +1247,10 @@
   (let* ((op (car ins))
          (ls (xav-a64-csp-load-span ins))
          (w (fx+ o (car (cdr ls))))
-         (wt (lambda ((k i64)) -> any (get-or (at st 64) k (if (fx>= k 16) (list 'f j 0) (at st 65))))))
+         (sp (and (fx>= (vec-len cx) 12) (not (null (at cx 11)))))
+         (wt (lambda ((k i64)) -> any
+               (let ((t0 (get-or (at st 64) k (if (fx>= k 16) (list 'f j 0) (at st 65)))))
+                 (if (and sp (eq t0 'undef) (xav-a64-csp-zinit-hit-p (at st 64) k (fx+ k 8))) (cons 'ni j) t0)))))
     (case op
       ((ldur-x ldr-x) (xav-a64-csp-gset st (xav-i1 ins) (funcall wt w)))
       ((ldur-d ldr-d) (put st (fx+ 32 (xav-i1 ins)) (funcall wt w)))
@@ -1522,20 +1528,6 @@
            (let ((t1 (xav-a64-csp-gtok st r sp-p)))
              (or (xav-a64-csp-frame-tok-p t1) (xav-a64-csp-tc-tok-p t1))))))
 
-;; Diagnostic when a register-offset (`ldr-r*`/`str-r*`) or atomic store (`stlr-*`/`stlxr-*`/LSE) instruction uses a
-;; frame, stack, or thread-context address register, or nil.
-(def- xav-a64-csp-dyn-addr-err ((st vec) (ins list) (j i64)) -> (? str)
-  (let ((di (xav-a64-dyn-index ins))
-        (dsb (xav-a64-dyn-store-base ins)))
-    (cond
-      ((and (fx>= di 0)
-            (or (xav-a64-csp-addr-reg-p st (xav-i2 ins) t)
-                (xav-a64-csp-addr-reg-p st di nil)))
-       (cat "@" (str j) ": register-offset memory access through frame/stack/TC"))
-      ((and (fx>= dsb 0) (fx< di 0) (xav-a64-csp-addr-reg-p st dsb t))
-       (cat "@" (str j) ": atomic store through frame/stack/TC"))
-      (t nil))))
-
 ;; Drop tracked TC extra-argument keys in `[512, 8704)` whose 8-byte word overlaps `[lo, hi)`.
 (def- xav-a64-csp-tc-drop-ov ((fm map) (lo i64) (hi i64)) -> map
   (if (fx>= lo hi)
@@ -1592,7 +1584,11 @@
          (di (xav-a64-dyn-index ins)))
     (cond
       ((and (fx>= di 0) (or (xav-a64-csp-addr-reg-p st (xav-i2 ins) t) (xav-a64-csp-addr-reg-p st di nil)))
-       (xav-a64-csp-fresh-loop (xav-a64-csp-fresh-loop st (xav-a64-gpr-write-mask ins) 0 31 0 'stale) (xav-a64-fp-dest-mask ins) 0 32 32 'stale))
+       (let* ((s-al (and (fx>= (vec-len cx) 12) (not (null (at cx 11))) (fx= (at cx 3) 0) (null (at cx 2))
+                         (not (xav-a64-csp-addr-reg-p st di nil)) (fx= (xav-a64-fp-dest-mask ins) 0)
+                         (xav-a64-csp-alloca-base-p st (xav-i2 ins))))
+              (tok (if s-al (cons 'ni j) 'stale)))
+         (xav-a64-csp-fresh-loop (xav-a64-csp-fresh-loop st (xav-a64-gpr-write-mask ins) 0 31 0 tok) (xav-a64-fp-dest-mask ins) 0 32 32 'stale)))
       ((and (pairp ss) (fixnump fo)) (xav-a64-csp-step-store st ins j fo cx))
       ((and (pairp ss) (fixnump tco) (fx< (fx+ tco (car (cdr ss))) 8704) (fx> (fx+ tco (cdr (cdr ss))) 512))
        (xav-a64-csp-step-tc-store st ins (fx+ tco (car (cdr ss))) (fx+ tco (cdr (cdr ss)))))

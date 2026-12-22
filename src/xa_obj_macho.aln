@@ -1107,39 +1107,84 @@
 (def- xa-fs-macho-cstr-end (s i n)
   (if (or (fx>= i n) (fx= (char-code-at s i) 0)) i (xa-fs-macho-cstr-end s (fx+ i 1) n)))
 
-;; Walk Mach-O64 `LC_SEGMENT_64` sections locating `__TEXT,__text` as `#(off size align reloff nreloc)`.
-(def- xa-fs-macho-find-text-sec (bs pos rem)
+;; Walk Mach-O64 `LC_SEGMENT_64` sections locating `__TEXT,__text` as `#(off size-lo align reloff nreloc ord addr-lo addr-hi size-hi)`.
+(def- xa-fs-macho-find-text-sec (bs pos ord rem)
   (cond
-    ((fx<= rem 0) nil)
+    ((or (fx<= rem 0) (fx> (fx+ pos 80) (len bs))) nil)
     ((and (equal (sub bs pos (xa-fs-macho-cstr-end bs pos (fx+ pos 16))) "__text")
           (equal (sub bs (fx+ pos 16) (xa-fs-macho-cstr-end bs (fx+ pos 16) (fx+ pos 32))) "__TEXT"))
      (vec (xa-macho-u32-at bs (fx+ pos 48)) (xa-macho-u32-at bs (fx+ pos 40))
           (xa-macho-u32-at bs (fx+ pos 52)) (xa-macho-u32-at bs (fx+ pos 56))
-          (xa-macho-u32-at bs (fx+ pos 60))))
-    (t (xa-fs-macho-find-text-sec bs (fx+ pos 80) (fx- rem 1)))))
+          (xa-macho-u32-at bs (fx+ pos 60)) ord
+          (xa-macho-u32-at bs (fx+ pos 32)) (xa-macho-u32-at bs (fx+ pos 36))
+          (xa-macho-u32-at bs (fx+ pos 44)) (xa-macho-u32-at bs (fx+ pos 64))))
+    (t (xa-fs-macho-find-text-sec bs (fx+ pos 80) (fx+ ord 1) (fx- rem 1)))))
 
-;; Walk Mach-O64 load commands collecting `#(tsec seg-fo bv-v sym-v)`.
-(def- xa-fs-macho-walk-lcs (bs pos rem tsec seg-fo bv sym-v)
-  (if (fx<= rem 0)
-    (vec tsec seg-fo bv sym-v)
-    (let ((cmd (xa-macho-u32-at bs pos)) (csz (xa-macho-u32-at bs (fx+ pos 4))))
-      (cond
-        ((fx= cmd 25)
-         (let ((ts (xa-fs-macho-find-text-sec bs (fx+ pos 72) (xa-macho-u32-at bs (fx+ pos 64))))
-               (fo (xa-macho-u32-at bs (fx+ pos 40))))
-           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) (if (null ts) tsec ts) fo bv sym-v)))
-        ((fx= cmd 50)
-         (let ((bvv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
-                         (xa-macho-u32-at bs (fx+ pos 16)))))
-           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bvv sym-v)))
-        ((fx= cmd 2)
-         (let ((sv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
-                        (xa-macho-u32-at bs (fx+ pos 16)) (xa-macho-u32-at bs (fx+ pos 20)))))
-           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bv sv)))
-        (t (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bv sym-v))))))
+;; Walk Mach-O64 load commands strictly bounded by `lim = 32 + sizeofcmds`, enforcing `cmdsize` alignment/bounds,
+;; `LC_SEGMENT_64` `nsects` bounds, `LC_BUILD_VERSION` `ntools` bounds, and uniqueness of segment/version/symtab commands.
+;; Returns `#(tsec seg-fo bv-v sym-v seg-pos nsec)`.
+(def- xa-fs-macho-walk-lcs (bs pos lim rem tsec seg-fo bv sym-v seg-pos nsec)
+  (cond
+    ((fx<= rem 0)
+     (if (fx> pos lim)
+       (error "freestanding Mach-O audit: load commands exceed sizeofcmds")
+       (vec tsec seg-fo bv sym-v seg-pos nsec)))
+    ((fx> (fx+ pos 8) lim)
+     (error "freestanding Mach-O audit: truncated load command header"))
+    (t
+     (let ((cmd (xa-macho-u32-at bs pos)) (csz (xa-macho-u32-at bs (fx+ pos 4))))
+       (cond
+         ((or (fx< csz 8) (not (fx= (fxand csz 3) 0)) (fx> (fx+ pos csz) lim))
+          (error "freestanding Mach-O audit: malformed load command size"))
+         ((and (fx= cmd 25) (fx>= seg-fo 0))
+          (error "freestanding Mach-O audit: unexpected multiple LC_SEGMENT_64 commands"))
+         ((fx= cmd 25)
+          (if (fx< csz 72)
+            (error "freestanding Mach-O audit: truncated LC_SEGMENT_64 command")
+            (let ((ns (xa-macho-u32-at bs (fx+ pos 64))))
+              (if (fx> (fx+ 72 (fx* ns 80)) csz)
+                (error "freestanding Mach-O audit: LC_SEGMENT_64 section table exceeds cmdsize")
+                (let ((ts (xa-fs-macho-find-text-sec bs (fx+ pos 72) 1 ns))
+                      (fo (xa-macho-u32-at bs (fx+ pos 40)))
+                      (fo-hi (xa-macho-u32-at bs (fx+ pos 44))))
+                  (if (not (fx= fo-hi 0))
+                    (error "freestanding Mach-O audit: LC_SEGMENT_64 fileoff exceeds 32-bit range")
+                    (xa-fs-macho-walk-lcs bs (fx+ pos csz) lim (fx- rem 1) (if (null ts) tsec ts) fo bv sym-v pos ns)))))))
+         ((and (fx= cmd 50) (vecp bv))
+          (error "freestanding Mach-O audit: unexpected multiple LC_BUILD_VERSION commands"))
+         ((fx= cmd 50)
+          (cond
+            ((fx< csz 24) (error "freestanding Mach-O audit: truncated LC_BUILD_VERSION command"))
+            ((fx> (fx+ 24 (fx* (xa-macho-u32-at bs (fx+ pos 20)) 8)) csz)
+             (error "freestanding Mach-O audit: LC_BUILD_VERSION ntools exceeds cmdsize"))
+            (t
+             (let ((bvv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
+                             (xa-macho-u32-at bs (fx+ pos 16)))))
+               (xa-fs-macho-walk-lcs bs (fx+ pos csz) lim (fx- rem 1) tsec seg-fo bvv sym-v seg-pos nsec)))))
+         ((and (fx= cmd 2) (vecp sym-v))
+          (error "freestanding Mach-O audit: unexpected multiple LC_SYMTAB commands"))
+         ((and (fx= cmd 2) (fx< csz 24))
+          (error "freestanding Mach-O audit: truncated LC_SYMTAB command"))
+         ((fx= cmd 2)
+          (let ((sv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
+                         (xa-macho-u32-at bs (fx+ pos 16)) (xa-macho-u32-at bs (fx+ pos 20)))))
+            (xa-fs-macho-walk-lcs bs (fx+ pos csz) lim (fx- rem 1) tsec seg-fo bv sv seg-pos nsec)))
+         (t (xa-fs-macho-walk-lcs bs (fx+ pos csz) lim (fx- rem 1) tsec seg-fo bv sym-v seg-pos nsec)))))))
 
-;; Scan Mach-O64 `nlist_64` table verifying `_`-prefixed external defs and exact undefined symbol list.
-(def- xa-fs-macho-scan-syms (bs symoff stroff strend i n undefs idx-m)
+;; Validate Mach-O64 header `sizeofcmds` (`32 + sizeofcmds <= len(bs)`) and run the single bounded load-command walk.
+(def- xa-fs-macho-parse-lcs (bs)
+  (if (fx< (len bs) 32)
+    (error "freestanding Mach-O audit: truncated Mach-O64 header")
+    (let* ((ncmds (xa-macho-u32-at bs 16))
+           (szcmds (xa-macho-u32-at bs 20))
+           (lim (fx+ 32 szcmds)))
+      (if (or (fx< szcmds 0) (fx> lim (len bs)))
+        (error "freestanding Mach-O audit: sizeofcmds exceeds file length")
+        (xa-fs-macho-walk-lcs bs 32 lim ncmds nil -1 nil nil -1 0)))))
+
+;; Scan Mach-O64 `nlist_64` table verifying `_`-prefixed external defs, pure undefined symbols (`n_value == 0`, `n_desc == 0`),
+;; optional primary `__TEXT,__text` atom-root membership in `roots-m`, and exact undefined list.
+(def- xa-fs-macho-scan-syms (bs symoff stroff strend i n roots-m undefs idx-m)
   (if (fx>= i n)
     (cons (reverse undefs) idx-m)
     (let* ((e (fx+ symoff (fx* i 16)))
@@ -1150,37 +1195,21 @@
            (ext-p (fx= (fxand nty 1) 1))
            (und-p (and ext-p (fx= (fxand nty 14) 0) (fx= nsc 0)))
            (_pfx (if (and ext-p (or (fx= (len nm) 0) (not (fx= (char-code-at nm 0) 95))))
-                   (error (cat "freestanding Mach-O audit: external symbol missing '_' prefix: " nm)) t)))
-      (xa-fs-macho-scan-syms bs symoff stroff strend (fx+ i 1) n
+                   (error (cat "freestanding Mach-O audit: external symbol missing '_' prefix: " nm)) t))
+           (_und (if (and und-p
+                          (or (not (fx= nty 1))
+                              (not (fx= (char-code-at bs (fx+ e 6)) 0))
+                              (not (fx= (char-code-at bs (fx+ e 7)) 0))
+                              (not (fx= (xa-macho-u32-at bs (fx+ e 8)) 0))
+                              (not (fx= (xa-macho-u32-at bs (fx+ e 12)) 0))))
+                   (error (cat "freestanding Mach-O audit: malformed or common undefined symbol: " nm)) t))
+           (_rt (if (and (mapp roots-m) (fx= (fxand nty 238) 14) (fx= nsc 1)
+                         (fx= (fxand (char-code-at bs (fx+ e 7)) 2) 0)
+                         (or (not (fx= (xa-macho-u32-at bs (fx+ e 12)) 0))
+                             (not (has roots-m (xa-macho-u32-at bs (fx+ e 8))))))
+                  (error (cat "freestanding Mach-O audit: unexpected primary __TEXT,__text atom root symbol: " nm)) t)))
+      (xa-fs-macho-scan-syms bs symoff stroff strend (fx+ i 1) n roots-m
         (if und-p (cons nm undefs) undefs) (put idx-m i nm)))))
-
-;; Collect all external `ARM64_RELOC_BRANCH26` relocations targeting `want-sym` into map `r_address -> t`.
-(def- xa-fs-macho-ext-reloc-map (bs reloff i n idx-m want-sym m)
-  (if (fx>= i n)
-    m
-    (let* ((p (fx+ reloff (fx* i 8)))
-           (ra (xa-macho-u32-at bs p))
-           (w1 (xa-macho-u32-at bs (fx+ p 4)))
-           (sidx (fxand w1 16777215))
-           (pcrel (fxand (fxshr w1 24) 1))
-           (rlen (fxand (fxshr w1 25) 3))
-           (ext (fxand (fxshr w1 27) 1))
-           (rtype (fxand (fxshr w1 28) 15))
-           (snm (get idx-m sidx)))
-      (if (and (fx= rtype 2) (fx= ext 1) (fx= pcrel 1) (fx= rlen 2) (equal snm want-sym))
-        (xa-fs-macho-ext-reloc-map bs reloff (fx+ i 1) n idx-m want-sym (put m ra t))
-        (xa-fs-macho-ext-reloc-map bs reloff (fx+ i 1) n idx-m want-sym m)))))
-
-;; Verify every expected external trap relocation in `r4s` appears in `rmap` with exact `bl #0` + `brk #0` bytes.
-(def- xa-fs-macho-chk-trap-r4s (r4s rmap code)
-  (if (null r4s)
-    t
-    (let* ((r (car r4s)) (off (nth 0 r)))
-      (if (and (has rmap off) (fx<= (fx+ off 8) (len code))
-               (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))
-               (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))
-        (xa-fs-macho-chk-trap-r4s (cdr r4s) rmap code)
-        (error "freestanding Mach-O audit: external trap BRANCH26 relocation binding failed")))))
 
 ;; Decode all Mach-O64 `__TEXT,__text` `relocation_info` entries (descending file order) into ascending 4-tuples
 ;; `(r_offset r_type target_sym r_addend)` for `--emit-symmap` parity with the emitted `.o`.
@@ -1206,9 +1235,9 @@
 
 ;; Extract `(cons text-bytes reloc-r4s)` directly from an emitted Mach-O64 `.o` so `--emit-symmap` matches `.o` bytes and relocs.
 (def xa-fs-macho-extract-symmap-info (obj-bytes)
-  (let* ((lc (xa-fs-macho-walk-lcs obj-bytes 32 (xa-macho-u32-at obj-bytes 16) nil -1 nil nil))
+  (let* ((lc (xa-fs-macho-parse-lcs obj-bytes))
          (tsec (at lc 0)) (sv (at lc 3))
-         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) nil (map)))
+         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) nil nil (map)))
          (idx-m (cdr sr))
          (tbytes (sub obj-bytes (at tsec 0) (fx+ (at tsec 0) (at tsec 1))))
          (r4s (xa-fs-macho-parse-all-relocs obj-bytes (at tsec 3) 0 (at tsec 4) idx-m 0 nil)))
@@ -1230,18 +1259,603 @@
           " * base + idx * sizeof(T) for non-negative idx (negative/overflowing idx traps). */\n\n"))
     (t (xa-fs-ptr-hdr-note (cdr leaves)))))
 
-;; Parse ACTUAL emitted Mach-O64 `.o` bytes and verify header, alignment, LC_BUILD_VERSION, `_` symbols, UND, and trap relocs.
-(def- xa-fs-verify-emitted-macho-obj (obj-bytes r4s has-oob trap-mode trap-sym leaf-align os minos-v sdk-v)
+;; Filter `.rodata` entries `(sym align raw)` matching alignment `want-al`.
+(def- xa-fs-ro-pick-al (xs want-al acc)
+  (if (null xs) (reverse acc)
+    (xa-fs-ro-pick-al (cdr xs) want-al (if (fx= (nth 1 (car xs)) want-al) (cons (car xs) acc) acc))))
+
+;; Pack sorted `.rodata` entries (descending alignment 8 -> 4 -> 2 -> 1, zero padding gaps) into
+;; `(list ro-bytes ro-ldefs ro-off-m ro-set)`.
+(def- xa-fs-pack-ro-loop (xs cur chunks ldefs off-m ro-set)
+  (if (null xs)
+    (list (bytes-concat (reverse chunks)) (reverse ldefs) off-m ro-set)
+    (let* ((e (car xs)) (sym (nth 0 e)) (al (nth 1 e)) (raw (nth 2 e)) (sz (len raw))
+           (rem (if (fx> al 1) (mod cur al) 0))
+           (pad (if (fx= rem 0) 0 (fx- al rem)))
+           (off (fx+ cur pad))
+           (ch1 (if (fx> pad 0) (cons (xa-obj-elf-zeros-str pad) chunks) chunks)))
+      (xa-fs-pack-ro-loop (cdr xs) (fx+ off sz) (cons raw ch1)
+        (cons (xa-obj-mk-sym sym 'data off sz 'obj) ldefs)
+        (put off-m sym off) (put ro-set sym t)))))
+
+;; Pack `(list (sym align raw) ...)` into contiguous aligned `.rodata` bytes + local defs + offset/name maps.
+(def xa-fs-pack-rodata (ro-entries)
+  (if (null ro-entries)
+    (list "" nil (map) (map))
+    (let ((ordered (xa-append-fast (xa-fs-ro-pick-al ro-entries 8 nil)
+                     (xa-append-fast (xa-fs-ro-pick-al ro-entries 4 nil)
+                       (xa-append-fast (xa-fs-ro-pick-al ro-entries 2 nil)
+                         (xa-fs-ro-pick-al ro-entries 1 nil))))))
+      (xa-fs-pack-ro-loop ordered 0 nil nil (map) (map)))))
+
+;; Insert `.rodata` symbol offsets shifted by `ro-base` into `lbls` map in O(K), order-independent, for flat `--out-bin`/`--out-elf` encoding.
+(def- xa-fs-add-ro-lbls (ro-off-m ro-base lbls)
+  (map-fold (lambda (acc k off) (put acc k (fx+ ro-base off))) lbls ro-off-m))
+
+;; Encode x86-64 `lea r64, [rip + 0]` (7 bytes: REX.W 0x8D ModRM 0x00000000) for `.rodata` PC32 relocation.
+(def- xa-fs-x64-lea-rip0 (reg)
+  (bytes-concat (list (bytes-byte (fxor 72 (if (fx>= reg 8) 4 0)))
+                      (bytes-byte 141)
+                      (bytes-byte (fxor 5 (fxshl (fxand reg 7) 3)))
+                      (bytes-u32 0))))
+
+;; Encode x86-64 flattened stream emitting relocations for external traps (`x64-plt32`) and `.rodata` `lea-rip` (`x64-pc32`).
+(def xa-fs-x64-enc-reloc-loop (xs pos lbls ext-p trap-sym ro-off-m chunks-acc trels-acc r4-acc)
+  (if (null xs)
+    (list (xa-obj-chunks-str chunks-acc) (reverse trels-acc) (reverse r4-acc))
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((fx= op 0) (xa-fs-x64-enc-reloc-loop r1 pos lbls ext-p trap-sym ro-off-m chunks-acc trels-acc r4-acc))
+        ((fx= op 48)
+         (let ((s (nth 1 ins)))
+           (xa-fs-x64-enc-reloc-loop r1 (fx+ pos (len s)) lbls ext-p trap-sym ro-off-m (cons s chunks-acc) trels-acc r4-acc)))
+        ((and ext-p (fx= op 9) (equal (nth 1 ins) "rt_prim_oob"))
+         (if (not (and (pairp r1) (equal (car r1) '(75))))
+           (error "freestanding: external call rt_prim_oob missing trailing (75) trap tail at encode")
+           (let* ((off (fx+ pos 1))
+                  (call-ud2 (bytes-concat (list (bytes-byte 232) (bytes-u32 0) (bytes-byte 15) (bytes-byte 11))))
+                  (tr (xa-obj-mk-treloc off 'x64-plt32 'ext trap-sym 0 (fx+ pos 5)))
+                  (r4 (list off 4 trap-sym -4)))
+             (xa-fs-x64-enc-reloc-loop (cdr r1) (fx+ pos 7) lbls ext-p trap-sym ro-off-m
+               (cons call-ud2 chunks-acc) (cons tr trels-acc) (cons r4 r4-acc)))))
+        ((and (fx= op 15) (stringp (nth 2 ins)) (has ro-off-m (nth 2 ins)))
+         (let* ((reg (nth 1 ins)) (sym (nth 2 ins)) (off (fx+ pos 3))
+                (ro-off (get ro-off-m sym))
+                (tr (xa-obj-mk-treloc off 'x64-pc32 'data sym 0 (fx+ pos 7)))
+                (r4 (list off 2 "" (fx- ro-off 4))))
+           (xa-fs-x64-enc-reloc-loop r1 (fx+ pos 7) lbls ext-p trap-sym ro-off-m
+             (cons (xa-fs-x64-lea-rip0 reg) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
+        (t
+         (let ((sz (xa-inst-size ins pos)))
+           (xa-fs-x64-enc-reloc-loop r1 (fx+ pos sz) lbls ext-p trap-sym ro-off-m
+             (xa-pass2-raw-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
+
+;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on x86-64 trap (`PLT32`) and `.rodata` (`PC32`) bytes.
+(def xa-fs-x64-verify-relocs (r4s code trap-sym)
+  (if (null r4s)
+    t
+    (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
+      (cond
+        ((and (fx= rt 4) (equal sym trap-sym) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 6) (len code))
+              (fx= (char-code-at code (fx- off 1)) 232)
+              (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
+              (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0)
+              (fx= (char-code-at code (fx+ off 4)) 15) (fx= (char-code-at code (fx+ off 5)) 11))
+         (xa-fs-x64-verify-relocs (cdr r4s) code trap-sym))
+        ((and (fx= rt 2) (fx>= off 3) (fx<= (fx+ off 4) (len code))
+              (let ((rex (char-code-at code (fx- off 3)))) (or (fx= rex 72) (fx= rex 76)))
+              (fx= (char-code-at code (fx- off 2)) 141)
+              (fx= (fxand (char-code-at code (fx- off 1)) 199) 5)
+              (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
+              (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0))
+         (xa-fs-x64-verify-relocs (cdr r4s) code trap-sym))
+        (t (error "freestanding: x86-64 relocation site-opcode binding check failed"))))))
+
+;; Encode AArch64 flattened stream emitting relocations for external traps (`CALL26`) and `.rodata` `adr-lbl` (`ADRP`+`ADD_LO12`).
+(def xa-fs-a64-enc-reloc-loop (xs pos lbls ext-p trap-sym ro-off-m chunks-acc trels-acc r4-acc)
+  (if (null xs)
+    (list (xa-obj-chunks-str chunks-acc) (reverse trels-acc) (reverse r4-acc))
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((eq op 'lbl) (xa-fs-a64-enc-reloc-loop (cdr xs) pos lbls ext-p trap-sym ro-off-m chunks-acc trels-acc r4-acc))
+        ((and ext-p (eq op 'bl) (equal (nth 1 ins) "rt_prim_oob"))
+         (let* ((tr (xa-obj-mk-treloc pos 'a64-call26 'ext trap-sym 0 (fx+ pos 4)))
+                (r4 (list pos 283 trap-sym 0)))
+           (xa-fs-a64-enc-reloc-loop (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m
+             (cons (bytes-u32 2483027968) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
+        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (has ro-off-m (nth 2 ins)))
+         (let* ((rd (fxand (nth 1 ins) 31)) (sym (nth 2 ins)) (ro-off (get ro-off-m sym))
+                (w0 (bytes-u32 (fxor 2415919104 rd)))
+                (w1 (bytes-u32 (fxor 2432696320 (fxor (fxshl rd 5) rd))))
+                (tr0 (xa-obj-mk-treloc pos 'a64-adrp 'data sym 0 (fx+ pos 4)))
+                (tr1 (xa-obj-mk-treloc (fx+ pos 4) 'a64-add-lo12 'data sym 0 (fx+ pos 8)))
+                (r40 (list pos 275 "" ro-off))
+                (r41 (list (fx+ pos 4) 277 "" ro-off)))
+           (xa-fs-a64-enc-reloc-loop (cdr xs) (fx+ pos 8) lbls ext-p trap-sym ro-off-m
+             (cons w1 (cons w0 chunks-acc)) (cons tr1 (cons tr0 trels-acc)) (cons r41 (cons r40 r4-acc)))))
+        (t (let ((isz (case op (lbl 0) ((b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far adr-lbl) 8) (else 4))))
+             (xa-fs-a64-enc-reloc-loop (cdr xs) (fx+ pos isz) lbls ext-p trap-sym ro-off-m
+               (xa-be-a64-encode-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
+
+;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on AArch64 trap (`CALL26`) and `.rodata` (`ADRP`/`ADD_LO12`) bytes.
+(def xa-fs-a64-verify-relocs (r4s code trap-sym)
+  (if (null r4s)
+    t
+    (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
+      (cond
+        ((and (fx= rt 283) (equal sym trap-sym) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 8) (len code))
+              (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))
+              (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))
+         (xa-fs-a64-verify-relocs (cdr r4s) code trap-sym))
+        ((and (fx= rt 275) (fx>= off 0) (fx<= (fx+ off 4) (len code))
+              (fx= (fxand (xa-macho-u32-at code off) 4294967264) 2415919104))
+         (xa-fs-a64-verify-relocs (cdr r4s) code trap-sym))
+        ((and (fx= rt 277) (fx>= off 0) (fx<= (fx+ off 4) (len code))
+              (fx= (fxand (xa-macho-u32-at code off) 4294966272) 2432696320))
+         (xa-fs-a64-verify-relocs (cdr r4s) code trap-sym))
+        (t (error "freestanding: AArch64 relocation site-opcode binding check failed"))))))
+
+;; Build descending 4 KiB x86-64 stack-clash probes `[rbp - 4096]`, `[rbp - 8192]`, ..., down to `[rsp]`.
+(def- xa-fs-x64-probe-insts (off tot acc)
+  (if (fx<= off (fx- 0 tot))
+    (reverse (cons '(142 4 0 0) acc))
+    (xa-fs-x64-probe-insts (fx- off 4096) tot (cons (list 142 5 off 0) acc))))
+
+;; Insert top-down 4 KiB stack-clash probes after prologue saves on x86-64 frames exceeding 4096 bytes.
+(def- xa-fs-x64-probe-scan (xs phase tot acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (fx= phase 0) (fx= op 0)) (xa-fs-x64-probe-scan r1 0 0 (cons ins acc)))
+        ((and (fx= phase 0) (equal ins '(18 5))) (xa-fs-x64-probe-scan r1 1 0 (cons ins acc)))
+        ((and (fx= phase 1) (equal ins '(1 5 4))) (xa-fs-x64-probe-scan r1 2 0 (cons ins acc)))
+        ((and (fx= phase 2) (or (fx= op 20) (fx= op 18))) (xa-fs-x64-probe-scan r1 2 (fx+ tot 8) (cons ins acc)))
+        ((and (fx= phase 2) (fx= op 12) (fx= (nth 1 ins) 4) (numberp (nth 2 ins)))
+         (xa-fs-x64-probe-scan r1 2 (fx+ tot (nth 2 ins)) (cons ins acc)))
+        ((and (fx= phase 2) (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
+         (xa-fs-x64-probe-scan r1 2 tot (cons ins acc)))
+        ((and (fx= phase 2) (fx> tot 4096))
+         (xa-append-fast (reverse acc) (xa-append-fast (xa-fs-x64-probe-insts -4096 tot nil) xs)))
+        (t (xa-append-fast (reverse acc) xs))))))
+
+;; Insert top-down 4 KiB stack-clash probing into an x86-64 freestanding leaf when frame size exceeds 4096 B.
+(def xa-fs-x64-insert-clash-probe (ir) (xa-fs-x64-probe-scan ir 0 0 nil))
+
+;; Build descending 4 KiB AArch64 stack-clash probes touching `[x29 - 4096]`, `[x29 - 8192]`, ..., down to `[sp]`.
+(def- xa-fs-a64-probe-insts (cur tot first acc)
+  (if (fx>= cur tot)
+    (reverse (cons '(stur-x 31 31 0) acc))
+    (let ((sub-ins (if first '(sub-i12 16 29 1) '(sub-i12 16 16 1))))
+      (xa-fs-a64-probe-insts (fx+ cur 4096) tot nil (cons '(stur-x 31 16 0) (cons sub-ins acc))))))
+
+;; Insert top-down 4 KiB stack-clash probes after prologue saves on AArch64 frames exceeding 4096 bytes.
+(def- xa-fs-a64-probe-scan (xs phase tot acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (fx= phase 0) (eq op 'lbl)) (xa-fs-a64-probe-scan r1 0 0 (cons ins acc)))
+        ((and (fx= phase 0) (equal ins '(stp-pre 29 30 31 -2))) (xa-fs-a64-probe-scan r1 1 0 (cons ins acc)))
+        ((and (fx= phase 1) (equal ins '(mov-rr 29 31))) (xa-fs-a64-probe-scan r1 2 0 (cons ins acc)))
+        ((and (fx= phase 2) (eq op 'sub-i12) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+         (xa-fs-a64-probe-scan r1 2 (fx+ tot (fxshl (nth 3 ins) 12)) (cons ins acc)))
+        ((and (fx= phase 2) (eq op 'sub-i) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+         (xa-fs-a64-probe-scan r1 2 (fx+ tot (nth 3 ins)) (cons ins acc)))
+        ((and (fx= phase 2) (or (and (eq op 'stp-off) (fx= (nth 3 ins) 29))
+                                (and (eq op 'stur-x) (fx= (nth 2 ins) 29))))
+         (xa-fs-a64-probe-scan r1 2 tot (cons ins acc)))
+        ((and (fx= phase 2) (fx> tot 4096))
+         (xa-append-fast (reverse acc) (xa-append-fast (xa-fs-a64-probe-insts 4096 tot t nil) xs)))
+        (t (xa-append-fast (reverse acc) xs))))))
+
+;; Insert top-down 4 KiB stack-clash probing into an AArch64 freestanding leaf when frame size exceeds 4096 B.
+(def xa-fs-a64-insert-clash-probe (ir) (xa-fs-a64-probe-scan ir 0 0 nil))
+
+;; Encode AArch64 flat PIC stream using byte-accurate PC-relative `ADR + NOP` for `.rodata` `adr-lbl` (< 1 MiB, fail-closed).
+(def- xa-fs-a64-enc-flat-adr-loop (xs pos base lbls ro-off-m acc)
+  (if (null xs)
+    (xa-obj-chunks-str acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((eq op 'lbl) (xa-fs-a64-enc-flat-adr-loop (cdr xs) pos base lbls ro-off-m acc))
+        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (has ro-off-m (nth 2 ins)))
+         (let* ((rd (fxand (nth 1 ins) 31))
+                (tgt (get lbls (nth 2 ins)))
+                (delta (- tgt (+ base pos)))
+                (_rng (if (and (>= delta -1048576) (<= delta 1048575)) t
+                        (error (cat "freestanding: AArch64 flat --out-bin .rodata ADR offset out of +/-1 MiB range: " (str delta)))))
+                (imm21 (fxand delta 2097151))
+                (adr-w (fxor 268435456
+                         (fxor (fxshl (fxand imm21 3) 29)
+                           (fxor (fxshl (fxand (fxshr imm21 2) 524287) 5) rd)))))
+           (xa-fs-a64-enc-flat-adr-loop (cdr xs) (fx+ pos 8) base lbls ro-off-m
+             (cons (bytes-u32 3573751839) (cons (bytes-u32 adr-w) acc)))))
+        (t (let ((isz (case op (lbl 0) ((b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far adr-lbl) 8) (else 4))))
+             (xa-fs-a64-enc-flat-adr-loop (cdr xs) (fx+ pos isz) base lbls ro-off-m
+               (xa-be-a64-encode-loop (list ins) pos base lbls acc))))))))
+
+;; Encode closed flat PIC image (code + optional 16B-aligned `.rodata` tail) with non-page-aligned two-base PIC check.
+(def- xa-fs-enc-flat-pic (full-ir exp-sz is-x64 leaf-align ro-bytes ro-off-m)
+  (let* ((has-ro (fx> (len ro-bytes) 0))
+         (ro-rel (if has-ro (xa-macho-align-up exp-sz 16) exp-sz))
+         (ro-pad (fx- ro-rel exp-sz))
+         (b1 33554432)
+         (b2 (fx+ 1107296256 leaf-align)))
+    (if is-x64
+      (let* ((p1 (xa-pass1-loop full-ir 0 b1 (map)))
+             (p2 (xa-pass1-loop full-ir 0 b2 (map)))
+             (l1 (if has-ro (xa-fs-add-ro-lbls ro-off-m (fx+ b1 ro-rel) (cdr p1)) (cdr p1)))
+             (l2 (if has-ro (xa-fs-add-ro-lbls ro-off-m (fx+ b2 ro-rel) (cdr p2)) (cdr p2)))
+             (c1 (xa-obj-chunks-str (xa-pass2-raw-loop full-ir 0 b1 l1 nil)))
+             (c2 (xa-obj-chunks-str (xa-pass2-raw-loop full-ir 0 b2 l2 nil))))
+        (cond
+          ((not (equal c1 c2)) (error "freestanding: x86-64 two-base position-independence parity mismatch"))
+          ((not (fx= (len c1) exp-sz)) (error "freestanding: x86-64 encoded code length diverged from layout"))
+          (has-ro (bytes-concat (list c1 (xa-obj-elf-zeros-str ro-pad) ro-bytes)))
+          (t c1)))
+      (let* ((l1 (xa-be-a64-layout-code-fixpoint full-ir 0 b1))
+             (l2 (xa-be-a64-layout-code-fixpoint full-ir 0 b2))
+             (_nd (if (and (equal full-ir (nth 2 l1)) (equal full-ir (nth 2 l2))) t
+                    (error "freestanding: AArch64 branch relaxation drifted from verified MIR")))
+             (m1 (if has-ro (xa-fs-add-ro-lbls ro-off-m (fx+ b1 ro-rel) (nth 1 l1)) (nth 1 l1)))
+             (m2 (if has-ro (xa-fs-add-ro-lbls ro-off-m (fx+ b2 ro-rel) (nth 1 l2)) (nth 1 l2)))
+             (c1 (if has-ro (xa-fs-a64-enc-flat-adr-loop full-ir 0 b1 m1 ro-off-m nil)
+                   (xa-obj-chunks-str (xa-be-a64-encode-loop full-ir 0 b1 m1 nil))))
+             (c2 (if has-ro (xa-fs-a64-enc-flat-adr-loop full-ir 0 b2 m2 ro-off-m nil)
+                   (xa-obj-chunks-str (xa-be-a64-encode-loop full-ir 0 b2 m2 nil)))))
+        (cond
+          ((not (equal c1 c2)) (error "freestanding: AArch64 two-base position-independence parity mismatch"))
+          ((not (fx= (len c1) exp-sz)) (error "freestanding: AArch64 encoded code length diverged from layout"))
+          (has-ro (bytes-concat (list c1 (xa-obj-elf-zeros-str ro-pad) ro-bytes)))
+          (t c1))))))
+
+;; Encode authoritative freestanding stream for BOTH relocatable `.o` (trap + `.rodata` relocs) and flat PIC images.
+;; Returns `(list obj-code trelocs r4-relocs oob-off-or-nil flat-bytes)`.
+(def xa-fs-encode-authoritative-ro (flat-ir total-sz isa leaf-align has-oob trap-mode trap-sym ro-pack need-flat)
+  (let* ((is-x64 (equal isa "x86-64"))
+         (ext-p (and has-oob (not (eq trap-mode 'inline))))
+         (ro-bytes (nth 0 ro-pack)) (ro-off-m (nth 2 ro-pack)) (has-ro (fx> (len ro-bytes) 0))
+         (oob-off (if (and has-oob (eq trap-mode 'inline)) total-sz nil))
+         (full-ir (if (and has-oob (eq trap-mode 'inline))
+                    (xa-append-fast flat-ir
+                      (if is-x64
+                        (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11))))
+                        '((lbl "rt_prim_oob") (brk 1))))
+                    flat-ir))
+         (exp-sz (if (null oob-off) total-sz (fx+ total-sz (if is-x64 2 4)))))
+    (if (and (not ext-p) (not has-ro))
+      (let ((c1 (xa-fs-enc-flat-pic full-ir exp-sz is-x64 leaf-align "" ro-off-m)))
+        (list c1 nil nil oob-off c1))
+      (let* ((flat-b (if (and need-flat (not ext-p))
+                       (xa-fs-enc-flat-pic full-ir exp-sz is-x64 leaf-align ro-bytes ro-off-m)
+                       nil))
+             (er (if is-x64
+                   (let ((p0 (xa-pass1-loop full-ir 0 0 (map))))
+                     (xa-fs-x64-enc-reloc-loop full-ir 0 (cdr p0) ext-p trap-sym ro-off-m nil nil nil))
+                   (let* ((l0 (xa-be-a64-layout-code-fixpoint full-ir 0 0))
+                          (_nd (if (equal full-ir (nth 2 l0)) t
+                                 (error "freestanding: AArch64 reloc branch relaxation drifted from verified MIR"))))
+                     (xa-fs-a64-enc-reloc-loop full-ir 0 (nth 1 l0) ext-p trap-sym ro-off-m nil nil nil))))
+             (c1 (nth 0 er)))
+        (if (not (fx= (len c1) exp-sz))
+          (error "freestanding: relocatable encoded code length diverged from layout")
+          (let ((_v (if is-x64
+                      (xa-fs-x64-verify-relocs (nth 2 er) c1 trap-sym)
+                      (xa-fs-a64-verify-relocs (nth 2 er) c1 trap-sym))))
+            (list c1 (nth 1 er) (nth 2 er) oob-off (if (null flat-b) c1 flat-b))))))))
+
+;; Locate a Mach-O64 section by `(sectname, segname)` inside `LC_SEGMENT_64`, returning `#(off size-lo align reloff nreloc ord addr-lo addr-hi size-hi flags)` or nil.
+(def- xa-fs-macho-find-sec-named (bs pos ord rem want-sect want-seg)
+  (cond
+    ((or (fx<= rem 0) (fx> (fx+ pos 80) (len bs))) nil)
+    ((and (equal (sub bs pos (xa-fs-macho-cstr-end bs pos (fx+ pos 16))) want-sect)
+          (equal (sub bs (fx+ pos 16) (xa-fs-macho-cstr-end bs (fx+ pos 16) (fx+ pos 32))) want-seg))
+     (vec (xa-macho-u32-at bs (fx+ pos 48)) (xa-macho-u32-at bs (fx+ pos 40))
+          (xa-macho-u32-at bs (fx+ pos 52)) (xa-macho-u32-at bs (fx+ pos 56))
+          (xa-macho-u32-at bs (fx+ pos 60)) ord
+          (xa-macho-u32-at bs (fx+ pos 32)) (xa-macho-u32-at bs (fx+ pos 36))
+          (xa-macho-u32-at bs (fx+ pos 44)) (xa-macho-u32-at bs (fx+ pos 64))))
+    (t (xa-fs-macho-find-sec-named bs (fx+ pos 80) (fx+ ord 1) (fx- rem 1) want-sect want-seg))))
+
+;; Require every section other than ordinal-1 `__TEXT,__text` in `LC_SEGMENT_64` to carry `nreloc == 0`.
+(def- xa-fs-macho-chk-non-text-relocs (bs pos ord rem)
+  (cond
+    ((fx<= rem 0) t)
+    ((fx> (fx+ pos 80) (len bs))
+     (error "freestanding Mach-O audit: truncated LC_SEGMENT_64 section table"))
+    (t
+     (let ((sn (sub bs pos (xa-fs-macho-cstr-end bs pos (fx+ pos 16))))
+           (sg (sub bs (fx+ pos 16) (xa-fs-macho-cstr-end bs (fx+ pos 16) (fx+ pos 32))))
+           (nr (xa-macho-u32-at bs (fx+ pos 60))))
+       (cond
+         ((and (fx= ord 1) (equal sn "__text") (equal sg "__TEXT"))
+          (xa-fs-macho-chk-non-text-relocs bs (fx+ pos 80) (fx+ ord 1) (fx- rem 1)))
+         ((and (equal sn "__const") (equal sg "__TEXT") (not (fx= nr 0)))
+          (error "freestanding Mach-O audit: __TEXT,__const must have 0 relocations"))
+         ((not (fx= nr 0))
+          (error (cat "freestanding Mach-O audit: unexpected relocations outside __TEXT,__text in " sg "," sn)))
+         (t (xa-fs-macho-chk-non-text-relocs bs (fx+ pos 80) (fx+ ord 1) (fx- rem 1))))))))
+
+;; Verify `LC_SEGMENT_64` section table: zero non-text relocs, exact `__TEXT,__const` size (`== ro-sz`), and empty `__DATA,__data`.
+(def- xa-fs-macho-check-seg-secs (bs sec-pos nsec ro-sz)
+  (let* ((_nr (xa-fs-macho-chk-non-text-relocs bs sec-pos 1 nsec))
+         (csec (xa-fs-macho-find-sec-named bs sec-pos 1 nsec "__const" "__TEXT"))
+         (dsec (xa-fs-macho-find-sec-named bs sec-pos 1 nsec "__data" "__DATA")))
+    (cond
+      ((and (fx> ro-sz 0) (or (not (vecp csec)) (not (fx= (at csec 1) ro-sz))
+                              (not (fx= (at csec 7) 0)) (not (fx= (at csec 8) 0)) (not (fx= (at csec 9) 0))))
+       (error "freestanding Mach-O audit: missing or size-mismatched __TEXT,__const for const-table"))
+      ((and (fx= ro-sz 0) (vecp csec) (or (fx> (at csec 1) 0) (not (fx= (at csec 8) 0))))
+       (error "freestanding Mach-O audit: unexpected non-empty __TEXT,__const"))
+      ((and (vecp dsec) (or (fx> (at dsec 1) 0) (not (fx= (at dsec 8) 0)) (not (fx= (at dsec 4) 0))))
+       (error "freestanding Mach-O audit: writable __DATA,__data must remain empty (0 bytes, 0 relocs)"))
+      (t csec))))
+
+;; Verify `nlist_64` entry `sidx` is a defined non-STAB `N_SECT` symbol in section `want-ord` with exact `n_value == want-val`.
+(def- xa-fs-macho-sym-at-p (bs symoff nsyms sidx want-ord want-val)
+  (if (or (fx< sidx 0) (fx>= sidx nsyms))
+    nil
+    (let ((e (fx+ symoff (fx* sidx 16))))
+      (and (fx<= (fx+ e 16) (len bs))
+           (fx= (fxand (char-code-at bs (fx+ e 4)) 238) 14)
+           (fx= (char-code-at bs (fx+ e 5)) want-ord)
+           (fx= (xa-macho-u32-at bs (fx+ e 12)) 0)
+           (fx= (xa-macho-u32-at bs (fx+ e 8)) want-val)))))
+
+;; Verify `nlist_64` entry `sidx` is an external undefined (`N_UNDF|N_EXT`, `n_sect == 0`, `n_desc == 0`, `n_value == 0`) symbol.
+(def- xa-fs-macho-sym-und-p (bs symoff nsyms sidx)
+  (if (or (fx< sidx 0) (fx>= sidx nsyms))
+    nil
+    (let ((e (fx+ symoff (fx* sidx 16))))
+      (and (fx<= (fx+ e 16) (len bs))
+           (fx= (char-code-at bs (fx+ e 4)) 1)
+           (fx= (char-code-at bs (fx+ e 5)) 0)
+           (fx= (char-code-at bs (fx+ e 6)) 0)
+           (fx= (char-code-at bs (fx+ e 7)) 0)
+           (fx= (xa-macho-u32-at bs (fx+ e 8)) 0)
+           (fx= (xa-macho-u32-at bs (fx+ e 12)) 0)))))
+
+;; Index all Mach-O64 `__TEXT,__text` relocations (`BRANCH26`, `PAGE21`, `PAGEOFF12`), rejecting `ARM64_RELOC_ADDEND` (`10`) and duplicates.
+(def- xa-fs-macho-index-relocs (bs reloff i n idx-m m)
+  (if (fx>= i n)
+    m
+    (let ((p (fx+ reloff (fx* i 8))))
+      (if (or (fx< p 0) (fx> (fx+ p 8) (len bs)))
+        (error "freestanding Mach-O audit: __TEXT,__text relocation table out of bounds")
+        (let* ((ra (xa-macho-u32-at bs p))
+               (w1 (xa-macho-u32-at bs (fx+ p 4)))
+               (sidx (fxand w1 16777215))
+               (pcrel (fxand (fxshr w1 24) 1))
+               (rlen (fxand (fxshr w1 25) 3))
+               (ext (fxand (fxshr w1 27) 1))
+               (rtype (fxand (fxshr w1 28) 15))
+               (snm (if (fx= ext 1) (get idx-m sidx) "")))
+          (cond
+            ((fx= rtype 10)
+             (error "freestanding Mach-O audit: unexpected ARM64_RELOC_ADDEND in __TEXT,__text"))
+            ((has m ra)
+             (error "freestanding Mach-O audit: duplicate relocation address in __TEXT,__text"))
+            (t
+             (xa-fs-macho-index-relocs bs reloff (fx+ i 1) n idx-m
+               (put m ra (list rtype pcrel rlen ext (if (stringp snm) snm "") sidx))))))))))
+
+;; Verify every expected relocation in `r4s` (`283` BRANCH26, `275` PAGE21, `277` PAGEOFF12) 1-to-1 against `rmap`,
+;; exact symbol/offset binding in `__TEXT,__const`, and `__text` opcodes, returning `rmap` with each verified offset deleted.
+(def- xa-fs-macho-chk-all-r4s (r4s rmap code want-trap-sym bs symoff nsyms csec ro-sz)
+  (if (null r4s)
+    rmap
+    (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (add (nth 3 r))
+           (re (if (has rmap off) (get rmap off) nil)))
+      (cond
+        ((null re) (error "freestanding Mach-O audit: missing expected __TEXT,__text relocation"))
+        ((and (fx= rt 283) (fx= (nth 0 re) 2) (fx= (nth 1 re) 1) (fx= (nth 2 re) 2) (fx= (nth 3 re) 1)
+              (equal (nth 4 re) want-trap-sym)
+              (xa-fs-macho-sym-und-p bs symoff nsyms (nth 5 re))
+              (fx<= (fx+ off 8) (len code))
+              (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))
+              (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))
+         (xa-fs-macho-chk-all-r4s (cdr r4s) (del rmap off) code want-trap-sym bs symoff nsyms csec ro-sz))
+        ((and (fx= rt 275) (fx= (nth 0 re) 3) (fx= (nth 1 re) 1) (fx= (nth 2 re) 2) (fx= (nth 3 re) 1)
+              (vecp csec) (numberp add) (fx>= add 0) (fx< add ro-sz)
+              (xa-fs-macho-sym-at-p bs symoff nsyms (nth 5 re) (at csec 5) (fx+ (at csec 6) add))
+              (fx<= (fx+ off 4) (len code))
+              (fx= (fxand (xa-macho-u32-at code off) 4294967264) 2415919104))
+         (xa-fs-macho-chk-all-r4s (cdr r4s) (del rmap off) code want-trap-sym bs symoff nsyms csec ro-sz))
+        ((and (fx= rt 277) (fx= (nth 0 re) 4) (fx= (nth 1 re) 0) (fx= (nth 2 re) 2) (fx= (nth 3 re) 1)
+              (vecp csec) (numberp add) (fx>= add 0) (fx< add ro-sz)
+              (xa-fs-macho-sym-at-p bs symoff nsyms (nth 5 re) (at csec 5) (fx+ (at csec 6) add))
+              (fx<= (fx+ off 4) (len code))
+              (fx= (fxand (xa-macho-u32-at code off) 4294966272) 2432696320))
+         (xa-fs-macho-chk-all-r4s (cdr r4s) (del rmap off) code want-trap-sym bs symoff nsyms csec ro-sz))
+        (t (error "freestanding Mach-O audit: __TEXT,__text relocation/opcode 1-to-1 binding check failed"))))))
+
+;; Collect known `__TEXT,__text` function-root offsets from `defs` into map `m` matching `xa-obj-macho-emit`'s candidate predicate.
+(def- xa-fs-macho-text-offs (defs is-glob m)
+  (if (null defs)
+    m
+    (let* ((d (car defs)) (nm (xa-obj-sym-name d)))
+      (xa-fs-macho-text-offs (cdr defs) is-glob
+        (if (and (eq (xa-obj-sym-sec d) 'text)
+                 (if is-glob (xa-dw-fn-label-p nm) (xa-be-a64-fn-root-lbl-p nm)))
+          (put m (xa-obj-sym-off d) t)
+          m)))))
+
+;; Mark 4-byte-aligned in-range offsets from `ks` in `!i64-vec` `flags` with bit `bit` (`1` = candidate, `2` = r4 reloc) in O(|ks|).
+(def- xa-fs-macho-mark-offs (ks lim bit (flags !i64-vec)) -> !i64-vec
+  (if (null ks)
+    flags
+    (let ((k (car ks)))
+      (xa-fs-macho-mark-offs (cdr ks) lim bit
+        (if (and (numberp k) (fx>= k 0) (fx< k lim) (fx= (fxand k 3) 0))
+          (let ((w (fxshr k 2))) (i64-vec-set flags w (fxor (i64-vec-ref flags w) bit)))
+          flags)))))
+
+;; Mark 4-byte-aligned in-range relocation offsets from `r4s` in `!i64-vec` `flags` with bit `2` in O(R).
+(def- xa-fs-macho-mark-r4s (r4s lim (flags !i64-vec)) -> !i64-vec
+  (if (null r4s)
+    flags
+    (let ((k (nth 0 (car r4s))))
+      (xa-fs-macho-mark-r4s (cdr r4s) lim
+        (if (and (numberp k) (fx>= k 0) (fx< k lim) (fx= (fxand k 3) 0))
+          (let ((w (fxshr k 2))) (i64-vec-set flags w (fxor (i64-vec-ref flags w) 2)))
+          flags)))))
+
+;; Record merge span `[min(pos, tgt), max(pos, tgt)]` into `!i64-vec` `span-end` in O(1) when `lo < hi`.
+(def- xa-fs-macho-put-span ((span-end !i64-vec) pos tgt) -> !i64-vec
+  (let ((lo (if (fx< pos tgt) pos tgt)) (hi (if (fx> pos tgt) pos tgt)))
+    (if (fx< lo hi)
+      (let ((lw (fxshr lo 2)))
+        (if (fx> hi (i64-vec-ref span-end lw)) (i64-vec-set span-end lw hi) span-end))
+      span-end)))
+
+;; Record fall-through merge span `(pos - 4, pos)` into `!i64-vec` `span-end` when candidate word `w > 0` follows a non-terminal.
+(def- xa-fs-macho-ft-span ((span-end !i64-vec) w pos fl prev-w) -> !i64-vec
+  (if (and (fx> w 0) (not (fx= (fxand fl 1) 0)) (not (xa-macho-a64-term-p prev-w)))
+    (xa-fs-macho-put-span span-end (fx- pos 4) pos)
+    span-end))
+
+;; Decode one non-relocated AArch64 word at `pos` and update `!i64-vec` `span-end` in O(1) using indexed `flags` (zero binary search).
+(def- xa-fs-macho-word-span-v (inst pos end (flags i64-vec) (span-end !i64-vec)) -> !i64-vec
+  (let ((op6 (fxand inst 4227858432)))
+    (cond
+      ((or (fx= op6 335544320) (fx= op6 2483027968))
+       (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand inst 67108863) 33554432 67108864) 4))))
+         (if (and (fx>= tgt 0) (fx< tgt end) (fx= (fxand (i64-vec-ref flags (fxshr tgt 2)) 1) 0))
+           (xa-fs-macho-put-span span-end pos tgt)
+           span-end)))
+      ((or (fx= (fxand inst 4278190080) 1409286144)
+           (fx= (fxand inst 2113929216) 872415232)
+           (fx= (fxand inst 989855744) 402653184))
+       (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand (fxshr inst 5) 524287) 262144 524288) 4))))
+         (if (and (fx>= tgt 0) (fx< tgt end)) (xa-fs-macho-put-span span-end pos tgt) span-end)))
+      ((fx= (fxand inst 2113929216) 905969664)
+       (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand (fxshr inst 5) 16383) 8192 16384) 4))))
+         (if (and (fx>= tgt 0) (fx< tgt end)) (xa-fs-macho-put-span span-end pos tgt) span-end)))
+      ((fx= (fxand inst 2667577344) 268435456)
+       (let* ((imm21 (fxor (fxshl (fxand (fxshr inst 5) 524287) 2) (fxand (fxshr inst 29) 3)))
+              (tgt (fx+ pos (xa-macho-sext imm21 1048576 2097152))))
+         (if (and (fx>= tgt 0) (fx< tgt end)) (xa-fs-macho-put-span span-end pos tgt) span-end)))
+      (t span-end))))
+
+;; Populate `!i64-vec` `span-end` in one strict O(T) left-to-right pass over `__TEXT,__text` (fall-through + branch spans, zero sorting).
+(def- xa-fs-macho-fill-spans (code w nw end (flags i64-vec) prev-w (span-end !i64-vec)) -> !i64-vec
+  (if (fx>= w nw)
+    span-end
+    (let* ((pos (fxshl w 2))
+           (fl (i64-vec-ref flags w))
+           (inst (xa-macho-u32-at code pos)))
+      (xa-fs-macho-fill-spans code (fx+ w 1) nw end flags inst
+        (if (fx= (fxand fl 2) 0)
+          (xa-fs-macho-word-span-v inst pos end flags (xa-fs-macho-ft-span span-end w pos fl prev-w))
+          (xa-fs-macho-ft-span span-end w pos fl prev-w))))))
+
+;; Sweep `!i64-vec` `span-end` left-to-right in strict O(T) in-place FBIP, overwriting each slot with its owning atom root offset.
+(def- xa-fs-macho-sweep-owner (w nw (flags i64-vec) (owner !i64-vec) max-hi cur-root n-roots roots-m)
+  (if (fx>= w nw)
+    (list owner n-roots roots-m)
+    (let* ((pos (fxshl w 2))
+           (se (i64-vec-ref owner w))
+           (is-root (and (not (fx= (fxand (i64-vec-ref flags w) 1) 0)) (or (fx= w 0) (fx> pos max-hi))))
+           (cr1 (if is-root pos cur-root))
+           (rm1 (if is-root (put roots-m pos t) roots-m))
+           (nr1 (if is-root (fx+ n-roots 1) n-roots))
+           (mh1 (if (fx> se max-hi) se max-hi)))
+      (xa-fs-macho-sweep-owner (fx+ w 1) nw flags (i64-vec-set owner w cr1) mh1 cr1 nr1 rm1))))
+
+;; Scan `code` in strict O(T) collecting every required cross-atom internal `BRANCH26` offset via indexed `flags` + `owner`.
+(def- xa-fs-macho-scan-req-b26 (code w nw end (flags i64-vec) (owner i64-vec) acc)
+  (cond
+    ((fx>= w nw) (reverse acc))
+    ((not (fx= (fxand (i64-vec-ref flags w) 2) 0))
+     (xa-fs-macho-scan-req-b26 code (fx+ w 1) nw end flags owner acc))
+    (t
+     (let* ((pos (fxshl w 2))
+            (inst (xa-macho-u32-at code pos))
+            (op6 (fxand inst 4227858432))
+            (hit (and (or (fx= op6 335544320) (fx= op6 2483027968))
+                      (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand inst 67108863) 33554432 67108864) 4))))
+                        (and (fx>= tgt 0) (fx< tgt end)
+                             (let ((tw (fxshr tgt 2)))
+                               (and (not (fx= (fxand (i64-vec-ref flags tw) 1) 0))
+                                    (not (fx= (i64-vec-ref owner w) (i64-vec-ref owner tw))))))))))
+       (xa-fs-macho-scan-req-b26 code (fx+ w 1) nw end flags owner (if hit (cons pos acc) acc))))))
+
+;; Compute `(cons roots-map req-b26-offs)` from authoritative `code-bytes`, `ok-m`, and `r4s`, matching
+;; `xa-macho-analyze-text-core` + `xa-macho-stream-b26-back` identically in strict O(T + S + R) via `!i64-vec` FBIP.
+(def- xa-fs-macho-req-b26 (code-bytes ok-m r4s)
+  (let ((text-sz (len code-bytes)))
+    (if (or (fx<= text-sz 0) (not (fx= (fxand text-sz 3) 0)))
+      (cons (put (map) 0 t) nil)
+      (let* ((nw (fxshr text-sz 2))
+             (flags (xa-fs-macho-mark-r4s r4s text-sz
+                      (xa-fs-macho-mark-offs (map-fold (lambda (acc k _v) (cons k acc)) (list 0) ok-m) text-sz 1
+                        (i64-vec-make nw 0))))
+             (sw (xa-fs-macho-sweep-owner 0 nw flags
+                   (xa-fs-macho-fill-spans code-bytes 0 nw text-sz flags 0 (i64-vec-make nw -1))
+                   -1 0 0 (map)))
+             (owner (nth 0 sw)) (n-roots (nth 1 sw)) (roots-m (nth 2 sw)))
+        (if (fx<= n-roots 1)
+          (cons roots-m nil)
+          (cons roots-m (xa-fs-macho-scan-req-b26 code-bytes 0 nw text-sz flags owner nil)))))))
+
+;; Verify exact 1-to-1 bijection between required cross-atom internal `BRANCH26` offsets (`req`, ascending) and
+;; remaining emitted relocations (`rmap`), verifying exact target binding and every non-relocated byte of `tbytes`.
+(def- xa-fs-macho-chk-rem-relocs (req cur rmap tbytes code-bytes bs symoff nsyms ok-m)
+  (if (null req)
+    (cond
+      ((not (fx= (map-len rmap) 0))
+       (error (cat "freestanding Mach-O audit: unexpected __TEXT,__text relocation at offset "
+                   (str (map-fold (lambda (m k _v) (if (or (fx< m 0) (fx< k m)) k m)) -1 rmap)))))
+      ((equal (sub tbytes cur (len tbytes)) (sub code-bytes cur (len code-bytes))) t)
+      (t (error "freestanding Mach-O audit: __TEXT,__text bytes diverged from authoritative encoding")))
+    (let ((off (car req)))
+      (if (not (has rmap off))
+        (error (cat "freestanding Mach-O audit: missing required cross-atom BRANCH26 relocation at offset " (str off)))
+        (let* ((re (get rmap off)) (sidx (nth 5 re)))
+          (if (and (fx>= off cur) (fx= (fxand off 3) 0) (fx<= (fx+ off 4) (len code-bytes))
+                   (equal (sub tbytes cur off) (sub code-bytes cur off))
+                   (fx= (nth 0 re) 2) (fx= (nth 1 re) 1) (fx= (nth 2 re) 2) (fx= (nth 3 re) 1))
+            (let* ((w-emit (xa-macho-u32-at tbytes off))
+                   (w-orig (xa-macho-u32-at code-bytes off))
+                   (op6 (fxand w-orig 4227858432))
+                   (want-tgt (fx+ off (fx* (xa-macho-sext (fxand w-orig 67108863) 33554432 67108864) 4))))
+              (if (and (or (fx= op6 335544320) (fx= op6 2483027968))
+                       (fx= w-emit op6)
+                       (has ok-m want-tgt)
+                       (xa-fs-macho-sym-at-p bs symoff nsyms sidx 1 want-tgt))
+                (xa-fs-macho-chk-rem-relocs (cdr req) (fx+ off 4) (del rmap off) tbytes code-bytes bs symoff nsyms ok-m)
+                (error (cat "freestanding Mach-O audit: BRANCH26 target mismatch at offset " (str off)))))
+            (error (cat "freestanding Mach-O audit: unexpected __TEXT,__text relocation at offset " (str off)))))))))
+
+;; Parse ACTUAL emitted Mach-O64 `.o` bytes and verify header, bounded load commands, alignment, LC_BUILD_VERSION,
+;; `_` symbols, UND, exact rodata contents/0-relocs, and bidirectional 1-to-1 relocs (`ro-spec`: bytes string or size int).
+(def xa-fs-verify-emitted-macho-obj (obj-bytes code-bytes r4s has-oob trap-mode trap-sym leaf-align os minos-v sdk-v ro-spec ok-offs)
   (let* ((_hdr (if (and (fx>= (len obj-bytes) 32)
                         (fx= (xa-macho-u32-at obj-bytes 0) 4277009103)
                         (fx= (xa-macho-u32-at obj-bytes 4) 16777228)
                         (fx= (xa-macho-u32-at obj-bytes 12) 1))
                  t
                  (error "freestanding Mach-O audit: invalid ARM64 MH_OBJECT header")))
-         (lc (xa-fs-macho-walk-lcs obj-bytes 32 (xa-macho-u32-at obj-bytes 16) nil -1 nil nil))
-         (tsec (at lc 0)) (seg-fo (at lc 1)) (bv (at lc 2)) (sv (at lc 3))
-         (_lcs (if (and (vecp tsec) (fx>= seg-fo 0) (vecp bv) (vecp sv)) t
+         (ro-bytes (if (stringp ro-spec) ro-spec nil))
+         (ro-sz (if (stringp ro-spec) (len ro-spec) ro-spec))
+         (lc (xa-fs-macho-parse-lcs obj-bytes))
+         (tsec (at lc 0)) (seg-fo (at lc 1)) (bv (at lc 2)) (sv (at lc 3)) (seg-pos (at lc 4)) (nsec (at lc 5))
+         (_lcs (if (and (vecp tsec) (fx= (at tsec 5) 1) (fx= (at tsec 6) 0)
+                        (fx= (at tsec 7) 0) (fx= (at tsec 8) 0) (fx= (at tsec 9) 2147484672)
+                        (fx>= seg-fo 0) (fx>= seg-pos 0) (vecp bv) (vecp sv))
+                 t
                  (error "freestanding Mach-O audit: missing LC_SEGMENT_64 __TEXT,__text, LC_BUILD_VERSION, or LC_SYMTAB")))
+         (csec (xa-fs-macho-check-seg-secs obj-bytes (fx+ seg-pos 72) nsec ro-sz))
+         (_cbo (if (or (null csec)
+                       (and (fx= (at csec 0) (fx+ seg-fo (at csec 6)))
+                            (fx<= (fx+ (at csec 0) (at csec 1)) (len obj-bytes))))
+                 t
+                 (error "freestanding Mach-O audit: __TEXT,__const fileoff/addr mismatch")))
+         (_cbd (if (or (null ro-bytes) (fx= ro-sz 0)
+                       (equal (sub obj-bytes (at csec 0) (fx+ (at csec 0) ro-sz)) ro-bytes))
+                 t
+                 (error "freestanding Mach-O audit: __TEXT,__const bytes diverged from authoritative const-table")))
          (want-plat (xa-macho-platform-id os))
          (want-minos (if (and (numberp minos-v) (fx> minos-v 0)) minos-v (xa-macho-default-minos os)))
          (want-sdk (if (and (numberp sdk-v) (fx> sdk-v 0)) sdk-v 0))
@@ -1253,20 +1867,26 @@
                         (fx= (mod toff leaf-align) 0) (fx= (mod seg-fo leaf-align) 0))
                  t
                  (error "freestanding Mach-O audit: __text alignment or fileoff violates --leaf-align")))
-         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) nil (map)))
+         (_tsz (if (and (fx= (at tsec 1) (len code-bytes)) (fx<= (fx+ toff (at tsec 1)) (len obj-bytes))) t
+                 (error "freestanding Mach-O audit: __TEXT,__text size mismatch")))
+         (_sb (if (and (fx<= (fx+ (at sv 0) (fx* (at sv 1) 16)) (len obj-bytes))
+                       (fx<= (fx+ (at sv 2) (at sv 3)) (len obj-bytes)))
+                t
+                (error "freestanding Mach-O audit: LC_SYMTAB bounds out of range")))
+         (ok-m (if (mapp ok-offs) ok-offs (xa-macho-list-to-map ok-offs (map))))
+         (b26-info (xa-fs-macho-req-b26 code-bytes ok-m r4s))
+         (roots-m (car b26-info)) (req-b26 (cdr b26-info))
+         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) roots-m nil (map)))
          (undefs (car sr)) (idx-m (cdr sr))
          (ext-p (and has-oob (not (eq trap-mode 'inline))))
          (want-und (if ext-p (list (cat "_" trap-sym)) nil))
          (_und (if (equal undefs want-und) t
-                 (error (cat "freestanding Mach-O audit: unexpected undefined symbols: " (str undefs))))))
-    (if (not ext-p)
-      obj-bytes
-      (let* ((tbytes (sub obj-bytes toff (fx+ toff (at tsec 1))))
-             (rmap (xa-fs-macho-ext-reloc-map obj-bytes (at tsec 3) 0 (at tsec 4) idx-m (cat "_" trap-sym) (map)))
-             (_cnt (if (fx= (map-len rmap) (xa-list-len r4s)) t
-                     (error "freestanding Mach-O audit: external trap relocation count mismatch")))
-             (_v (xa-fs-macho-chk-trap-r4s r4s rmap tbytes)))
-        obj-bytes))))
+                 (error (cat "freestanding Mach-O audit: unexpected undefined symbols: " (str undefs)))))
+         (tbytes (sub obj-bytes toff (fx+ toff (at tsec 1))))
+         (rmap (xa-fs-macho-index-relocs obj-bytes (at tsec 3) 0 (at tsec 4) idx-m (map)))
+         (rem-m (xa-fs-macho-chk-all-r4s r4s rmap tbytes (if ext-p (cat "_" trap-sym) "") obj-bytes (at sv 0) (at sv 1) csec ro-sz))
+         (_rem (xa-fs-macho-chk-rem-relocs req-b26 0 rem-m tbytes code-bytes obj-bytes (at sv 0) (at sv 1) ok-m)))
+    obj-bytes))
 
 ;; True when target descriptor `td` has `--hidden` object symbol visibility enabled.
 (def- xa-tgt-hidden-p (td)
@@ -1308,14 +1928,19 @@
   (if (xa-tgt-hidden-p td) (xa-obj-mark-hidden-gdefs gdefs nil) gdefs))
 
 ;; Emit and verify an ARM64 Mach-O64 relocatable `.o` for Typed Alien-S (`aarch64-apple-{none,darwin,ios,ios-sim}`).
-(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym ldefs0 gdefs leaf-align minos-v sdk-v)
-  (let* ((ldefs (if (null oob-off) ldefs0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func) ldefs0)))
+(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym ldefs0 gdefs leaf-align minos-v sdk-v ro-pack)
+  (let* ((ro-bytes (nth 0 ro-pack)) (ro-ldefs (nth 1 ro-pack)) (ro-sz (len ro-bytes)) (has-ro (fx> ro-sz 0))
+         (ld1 (if (null oob-off) ldefs0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func) ldefs0)))
+         (ldefs (xa-append-fast ld1 ro-ldefs))
          (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
          (b0 (xa-obj-mk-bundle "aarch64" (xa-tgt-os td) "macho64" nil "" minos-v sdk-v
-               code-bytes "" 0 trelocs nil ldefs gdefs exts))
-         (bundle (xa-obj-set-gc-roots b0 (cons (list 'macho-al (xa-fs-macho-align-log2 leaf-align)) nil)))
-         (obj-bytes (xa-obj-macho-emit bundle)))
-    (xa-fs-verify-emitted-macho-obj obj-bytes r4s has-oob trap-mode trap-sym leaf-align (xa-tgt-os td) minos-v sdk-v)))
+               code-bytes ro-bytes 0 trelocs nil ldefs gdefs exts))
+         (b1 (xa-obj-set-gc-roots b0 (cons (list 'macho-al (xa-fs-macho-align-log2 leaf-align)) nil)))
+         (bundle (if has-ro (xa-obj-mark-ro-ok b1) b1))
+         (obj-bytes (xa-obj-macho-emit bundle))
+         (ok0 (xa-fs-macho-text-offs ldefs0 nil (xa-fs-macho-text-offs gdefs t (map))))
+         (ok-offs (if (and has-oob (eq trap-mode 'inline) (numberp oob-off)) (put ok0 oob-off t) ok0)))
+    (xa-fs-verify-emitted-macho-obj obj-bytes code-bytes r4s has-oob trap-mode trap-sym leaf-align (xa-tgt-os td) minos-v sdk-v ro-bytes ok-offs)))
 
 ;; Format a Typed Alien-S `(ptr elem mut)` parameter spec as its C99/C++20 pointer type prefix.
 (def xa-fs-hdr-ptr-ctype (pk)
@@ -1325,7 +1950,7 @@
                      ((eq elem 'u32) "uint32_t *") ((eq elem 'u64) "uint64_t *") (t "int64_t *"))))
     (if mut-p base (cat "const " base))))
 
-;; Parse Typed Alien-S `(def name (params...) -> i64 ...)` parameter list into `(cons param-specs abi-words)`.
+;; Parse Typed Alien-S `(def name (params...) -> i64|u64 ...)` parameter list into `(cons param-specs abi-words)`.
 (def xa-fs-parse-params-meta (ps acc words)
   (if (null ps)
     (cons (reverse acc) words)
@@ -1333,6 +1958,7 @@
            (pi (xa-air-rt-s-ptr-ty-info ty)))
       (cond
         ((eq ty 'i64) (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm 'i64 acc) (fx+ words 1)))
+        ((eq ty 'u64) (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm 'u64 acc) (fx+ words 1)))
         ((and (pairp ty) (eq (car ty) 'slice) (pairp (cdr ty)) (eq (nth 1 ty) 'u8))
          (let ((mut-p (and (pairp (cdr (cdr ty))) (eq (nth 2 ty) 'mut))))
            (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm (if mut-p 'slice-mut 'slice-ro) acc) (fx+ words 2))))

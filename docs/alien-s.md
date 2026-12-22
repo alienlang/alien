@@ -91,13 +91,18 @@ The expander ([`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)) is a strict
 - **`(let* ((x i64 init) ...) body...)`:** Binds scalar `i64` locals sequentially.
 - **`(let-mv ((r0 i64) (r1 i64) ...) <mv-isa-intrinsic> body...)`:** Binds all `i64` outputs of a multi-result ISA intrinsic in parallel.
 - **`(set! x expr)`:** Mutates a scalar `i64` local in place.
-- **`(if cond then [else])`:** Statement conditional; as an `i64` expression, requires both `then` and `else` `i64` branches. Conditions must be boolean expressions (`bool`), never integer truthiness.
-- **`(while cond body...)` and `(break)`:** Structured loop (`break` exits the innermost enclosing `while`).
-- **`(progn stmt...)` and `(return expr)`:** Sequential grouping and `i64` routine return.
+- **`(if cond then [else])` and `(cond (test1 body1...) ... [(else|t fallback...)])`:** Statement conditionals (`cond` also works in expression position when ending with `(else ...)` or `(t ...)`). Conditions must be boolean expressions (`bool`), never integer truthiness.
+- **`(while cond body...)`, `(break)`, and `(continue)`:** Structured loop (including empty-body spin loops `(while cond)`). `(break)` exits the innermost enclosing `while`; `(continue)` jumps to the loop condition header and propagates backedge bounds facts soundly.
+- **`(local-buf name N)`:** Allocates a 16-byte-aligned, zero-initialized fixed stack byte buffer of compile-time constant size `1 <= N <= 65536` bytes (per-leaf total `<= 65536` bytes; frames exceeding 4096 bytes emit top-down 4 KiB stack-clash probes from `[fp - 4096]` down to `[sp]`) and binds `name` as a non-escaping `(slice u8 mut)` for the remainder of the enclosing block.
+- **`(slice-sub name src off len)`:** Bounds-checks `0 <= off <= len(src)` and `0 <= len <= len(src) - off` without overflow and binds `name` as a borrowed subslice preserving `src`'s mutability and alias root (also accepted inside `(let ((name (slice u8 [mut]) (slice-sub src off len))) ...)`).
+- **`(secure-wipe! dst)`:** Non-elidable volatile byte-zeroing loop (`l.store.vol`) over a `(slice u8 mut)` (`[0..len)`), retained across `-O2` and `-Os` even on dead `(local-buf ...)` scratch buffers.
+- **`(progn stmt...)`, statement-position `(call-leaf fn args...)`, and `(return expr)`:** Sequential grouping, void leaf calls, and `i64`/`u64` routine return.
 
-### Arithmetic, Bit Manipulation, and Comparisons
+### Arithmetic, Bit Manipulation, Hardware CRC32C, and Comparisons
 
-- **64-bit wrapping arithmetic:** `+`, `-`, `*`, unary `(neg x)`, plus 64x64->128 high-word multiplies `(umulh a b)` (unsigned) and `(mulh a b)` (signed).
+- **64-bit wrapping arithmetic & hex literals:** `+`, `-`, `*`, unary `(neg x)`, 64x64->128 high-word multiplies `(umulh a b)` and `(mulh a b)`, plus `0x...` / `-0x...` hex literals (including full unsigned 64-bit values up to `0xffffffffffffffff`).
+- **Checked 64-bit integer division & remainder (`udiv`, `urem`, `sdiv`, `srem`):** Uniformly trap `bounds` (`rt_prim_oob`, zero `rt_div_zero` undefined symbols) on `divisor == 0` across all targets and on `INT64_MIN / -1` for signed `sdiv`/`srem`, while constant non-zero divisors strength-reduce automatically at `-O2`.
+- **Hardware Castagnoli CRC32C (fail-closed CPU-feature baseline):** `(crc32c-u8 crc b)`, `(crc32c-u16 crc h)`, `(crc32c-u32 crc w)`, `(crc32c-u64 crc q)` lower directly to SSE4.2 `crc32` / ARMv8.1 `crc32c{b,h,w,x}`, and `(crc32c-slice seed s)` runs an inline bounds-checked 8B/4B/2B/1B incremental Castagnoli CRC32C loop with zero external symbols. Architectural on Apple ARM64 (`aarch64-apple-none`, `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 17`); generic `x86-64-none` and `aarch64-none` fail closed in both compiler and `alien-ir-verify` unless `--allow-crc32` is explicitly passed.
 - **64-bit bitwise operations:** `bit-and`, `bit-or`, `bit-xor`, and unary `(bit-not x)`.
 - **64-bit shifts (count masked modulo 64, `0..63`):** `shl`, `shr` (logical unsigned), and `sar` (arithmetic signed).
 - **Bit counting and byte swapping:**
@@ -106,7 +111,7 @@ The expander ([`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)) is a strict
   - `(popcnt x)`: population count (`0..64`; uses hardware `POPCNT` on x86-64 and FP/SIMD `cnt` on AArch64, so it is normal-context only and rejected in `(attrs isr)` leaves).
   - `(popcnt-swar x)`: branchless 64-bit SWAR Hamming weight using pure integer ALU instructions only (zero CPUID `POPCNT`, zero FP/SIMD, 100% ISR-safe on both x86-64 and AArch64).
 - **Comparisons and boolean logic (producing `bool`):**
-  - Signed comparisons: `=`, `!=`, `<`, `<=`, `>`, `>=`.
+  - Signed comparisons: `=`, `!=`, `<`, `<=`, `>`, `>=` (always signed two's-complement even on `u64`-typed parameters/locals; use `u<`, `u<=`, `u>`, `u>=` for unsigned 64-bit ordering).
   - Unsigned comparisons: `u<`, `u<=`, `u>`, `u>=`.
   - Short-circuit connectives: `and`, `or`, `not`.
 
@@ -114,12 +119,17 @@ The expander ([`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)) is a strict
 
 All multi-byte slice accesses are unaligned little-endian and fail closed with a `bounds` trap (`rt_prim_oob`) on out-of-range indices or negative slice lengths:
 
-- **`(len s)`:** Returns the supplied signed byte length of `s`.
+- **`(len s)` / `(slice-len s)`:** Returns the supplied signed byte length of `s` (or element count for a typed `const-table`).
 - **`(slice-null? s)`:** Returns `bool` (`t` iff the base pointer word of slice `s` is `0` / `NULL`). Accepts a borrowed `(slice u8)` or `(slice u8 mut)` parameter in a single compare instruction without exposing raw pointer addresses, allowing freestanding C-ABI leaves to fail closed on hostile `(NULL, non_zero_len)` inputs natively.
-- **`(at s i)`:** Checks `0 <= i < len` and returns the zero-extended byte (`0..255`).
+- **`(at s i)` / `(slice-ref s i)` / `(table-ref t i)`:** Checks `0 <= i < len` and returns the zero-extended byte (`0..255`), or the bounds-checked element of a read-only `const-table`.
 - **`(load-u16 s i)`, `(load-u32 s i)`, `(load-u64 s i)`:** Check `len >= w` and `0 <= i <= len - w` without wraparound; `load-u16` and `load-u32` zero-extend to `i64`, while `load-u64` returns the raw 64-bit word.
-- **`(put! dst i val)`, `(put-u16! dst i val)`, `(put-u32! dst i val)`, `(put-u64! dst i val)`:** Require a `(slice u8 mut)` parameter, verify the `w`-byte index range, and for sub-64-bit widths (`1`, `2`, `4` bytes) also verify `0 <= val < 2^(8*w)` before storing.
+- **`(put! dst i val)` / `(slice-set! dst i val)`, `(put-u16! dst i val)`, `(put-u32! dst i val)`, `(put-u64! dst i val)`:** Require a `(slice u8 mut)` binding, verify the `w`-byte index range, and for sub-64-bit widths (`1`, `2`, `4` bytes) also verify `0 <= val < 2^(8*w)` before storing.
 - **`(at-unchecked s i)`:** Unchecked byte load reserved strictly for trusted runtime code that has already proven the bound externally (avoid in OS/HAL leaves; checked `at` with BCE eliminates the guard automatically when provable).
+
+### Read-Only `.rodata` Constant Tables and Static Byte Literals
+
+- **Module-level constant tables:** `(const-table Name (array u8|u16|u32|u64|i64 N) (v0 v1 ...))` and `(const-bytes Name "literal")` emit aligned, immutable bytes into `.rodata` (ELF64 `x86-64-none` / `aarch64-none`) and `__TEXT,__const` (Mach-O64 `aarch64-apple-none`) with PC-relative `R_X86_64_PC32` or `ADRP+ADD` (`R_AARCH64_ADR_PREL_PG_HI21`/`ADD_ABS_LO12_NC`, `ARM64_RELOC_PAGE21`/`PAGEOFF12`) addressing, zero writable `.data` relocations, and zero undefined symbols.
+- **Inline static byte literals:** `(bytes "...")` evaluates to an immutable `(slice u8)` backed by deduplicated `.rodata` / `__TEXT,__const` storage and can be indexed or passed directly to read-only `call-leaf` parameters. Any mutation attempt on a constant table or `(bytes ...)` literal is rejected at compile time.
 
 ---
 
