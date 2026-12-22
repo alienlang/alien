@@ -922,7 +922,7 @@
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
            (rr (xa-air-psl-rewrite-iv iv 0 (vec-len iv) l2shl nil nil))
            (iv1 (if (and (fx= b 0) (pairp pre-ins))
-                  (xa-air-list-to-vec (xa-append-fast pre-ins (xa-be-x64-vec-to-list (car rr)))) (car rr)))
+                  (xa-air-r1-prepend-vec pre-ins (car rr) 0 (vec-len (car rr)) nil) (car rr)))
            (nblk (if (or (cdr rr) (and (fx= b 0) (pairp pre-ins)))
                    (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
       (xa-air-psl-rewrite-blks blks (fx+ b 1) nb l2shl pre-ins (cons nblk acc) (or chg (cdr rr))))))
@@ -934,7 +934,7 @@
            (ins (xa-air-mk-inst (list (list lv "i64")) "l.load" (list (xa-air-top "i64") (xa-air-vop snm) '(imm-i 6)) nil nil nil)))
       (xa-air-psl-prep-loads (cdr prs) ps vt (cdr fr) (put l2shl lnm lv) (cons ins pre-acc)))))
 ;; Apply proven `(si . li)` string-length rewrites to `fn` when entry block 0 has zero incoming CFG edges.
-(def- xa-air-psl-apply-fn (fn prs)
+(def xa-air-psl-apply-fn (fn prs)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (ps (xa-air-fn-params fn)) (vt (xa-air-fn-valtbl fn)))
     (if (or (fx< nb 1) (not (null (xa-air-uiv-in-edges blks 0 nb (xa-air-blk-name (vec-ref blks 0)) 0 nil)))) fn
       (let* ((pl (xa-air-psl-prep-loads prs ps vt 0 (map) nil))
@@ -2619,7 +2619,7 @@
                (ok-sar (and (not (null d)) (null (xa-air-inst-facts ins)) (not (has frefs d)))))
           (xa-air-r9um-use-iv iv (fx+ i 1) n b cold-p cset frefs
             (if (eq st 'bad) um (put um v (if ok-sar (cons (fx+ (if (null st) 0 (car st)) 1) (if (null st) (map) (cdr st))) 'bad)))))
-        (xa-air-r9um-use-iv iv (fx+ i 1) n b cold-p cset frefs (xa-air-r9um-mark-ops as b cold-p cset um))))))
+        (xa-air-r9um-use-iv iv (fx+ i 1) n b cold-p cset frefs (xa-air-r9um-mark-ops as b (and cold-p (not (xa-air-r1-pinned-inst-p ins))) cset um))))))
 ;; Single O(N) pass over `blks` collecting untag-use and other-use maps for all `r9um` candidate params.
 (def xa-air-r9um-use-blks ((blks vec) (b i64) (nb i64) cset frefs um)
   (if (fx>= b nb) um

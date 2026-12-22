@@ -375,7 +375,7 @@
                (csub (put (map) pnm (xa-air-vop rt)))
                (rti (xa-air-mk-i2 rt "i64" "l.shl" (xa-air-vop pnm) (xa-air-iop 3)))
                (iv3 (xa-air-r2rl-sub-insts iv2 csub))
-               (iv4 (xa-air-list-to-vec (cons rti (reverse (xa-air-opt-gvn-prefix iv3 0 (vec-len iv3) nil)))))
+               (iv4 (xa-air-r1-prepend-vec (list rti) iv3 0 (vec-len iv3) nil))
                (tm2 (if (null tm1) nil
                       (xa-air-mk-term (xa-air-term-op tm1) (xa-air-opt-subst-ops (xa-air-term-args tm1) csub nil)
                         (xa-air-term-src tm1) (xa-air-term-attrs tm1)))))
@@ -403,7 +403,7 @@
                        (f1 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn b2))))
                   (xa-air-r9um-rounds-cx f1 (fx- rem 1) nil))))))))))
 ;; Context-sharing entry for `r9-untag-mparam`, returning `(cons fn1 cx1)`.
-(def- xa-air-opt-r9-untag-mparam-cx (fn cx)
+(def xa-air-opt-r9-untag-mparam-cx (fn cx)
   (if (not (xa-air-opt-loop-enabled-p fn)) (cons fn cx)
     (let ((r (xa-air-r9um-rounds-cx fn 6 cx))) (if (eq (car r) fn) r (cons (xa-air-opt-l-fn-core-light (car r)) nil)))))
 ;; ============================================================================
@@ -649,21 +649,21 @@
     (t (let ((a (vec-ref (car argvs) pidx)))
          (if (and (eq (xa-air-v-op-tag a) 'var) (has fw-m (xa-air-v-op-arg1 a)))
            (xa-air-r10fm-check-argss (cdr argvs) pidx fw-m (fx+ cnt 1)) -1)))))
-;; Collect all eligible `val` merge-param candidates in `(cons cands cset)` and pick first with a `l.val.bits` use.
-(def- xa-air-r10fm-cands-ps ((mb i64) (mnm str) ps (pidx i64) fw-m frefs argvs acc cs)
+;; Collect all eligible `val` merge-param candidates in `(cons cands cset)` (`O(1)` pinned-use check via `pin-m`).
+(def- xa-air-r10fm-cands-ps ((mb i64) (mnm str) ps (pidx i64) fw-m frefs pin-m argvs acc cs)
   (if (null ps) (cons acc cs)
     (let* ((p (car ps)) (pnm (xa-air-v-param-name p))
            (ok (and (equal (str (xa-air-v-param-type p)) "val") (null (xa-air-v-param-facts p))
-                    (not (has frefs pnm)) (fx>= (xa-air-r10fm-check-argss argvs pidx fw-m 0) 2))))
-      (xa-air-r10fm-cands-ps mb mnm (cdr ps) (fx+ pidx 1) fw-m frefs argvs (if ok (cons (list mb mnm pidx pnm) acc) acc) (if ok (put cs pnm t) cs)))))
-;; Collect candidate fixed-width `val` merge parameters across blocks `b..nb`.
+                    (not (has frefs pnm)) (or (null pin-m) (not (has pin-m pnm))) (fx>= (xa-air-r10fm-check-argss argvs pidx fw-m 0) 2))))
+      (xa-air-r10fm-cands-ps mb mnm (cdr ps) (fx+ pidx 1) fw-m frefs pin-m argvs (if ok (cons (list mb mnm pidx pnm) acc) acc) (if ok (put cs pnm t) cs)))))
+;; Collect candidate fixed-width `val` merge parameters across blocks `b..nb` (building `pin-m` once per merge block).
 (def- xa-air-r10fm-cands ((blks vec) (b i64) (nb i64) pc it fw-m frefs jb-m acc cs)
   (if (fx>= b nb) (cons (reverse acc) cs)
     (let* ((blk (vec-ref blks b)) (bnm (str (xa-air-blk-name blk))) (at (xa-air-blk-attrs blk))
            (ps (xa-air-blk-params blk)) (k (let ((c (xa-air-opt-dp-pc-at pc b))) (if (null c) 0 c))) (argss (get jb-m bnm)))
       (if (or (null ps) (fx< k 2) (eq argss 'bad) (null argss) (xa-air-v-has-attr-p at "loop-header") (xa-air-v-has-attr-p at "handler") (has it bnm))
         (xa-air-r10fm-cands blks (fx+ b 1) nb pc it fw-m frefs jb-m acc cs)
-        (let ((r (xa-air-r10fm-cands-ps b bnm ps 0 fw-m frefs (xa-air-r9um-argss-to-vecs argss nil) acc cs)))
+        (let* ((iv (xa-air-blk-insts blk)) (ni (vec-len iv)) (r (xa-air-r10fm-cands-ps b bnm ps 0 fw-m frefs (if (and (fx> ni 0) (xa-air-r1-pinned-inst-p (vec-ref iv 0))) (xa-air-r1-pinned-vars iv 0 ni (map)) nil) (xa-air-r9um-argss-to-vecs argss nil) acc cs)))
           (xa-air-r10fm-cands blks (fx+ b 1) nb pc it fw-m frefs jb-m (car r) (cdr r)))))))
 ;; Pick the first eligible `r10fm` candidate parameter using precomputed O(1) use maps.
 (def- xa-air-r10fm-pick (cands vb-m ot-m)
@@ -698,7 +698,7 @@
                                 (list sh-i (xa-air-mk-inst (list (list pnm "val")) "l.fix.word" (list (xa-air-vop psh))
                                              nil nil (list (list "tag0" t))))
                                 (list sh-i))))
-                    (xa-air-list-to-vec (xa-append-fast hdr (reverse (xa-air-opt-gvn-prefix iv1 0 (vec-len iv1) nil)))))))
+                    (xa-air-r1-prepend-vec hdr iv1 0 (vec-len iv1) nil))))
            (tm0 (xa-air-blk-term blk))
            (tm1 (if (null tm0) nil
                   (let ((top (str (xa-air-term-op tm0))) (tas (xa-air-term-args tm0)))
@@ -753,7 +753,7 @@
                        (f1 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn b2))))
                   (xa-air-r10fm-rounds-cx f1 (fx- rem 1) t nil))))))))))
 ;; Context-sharing entry for `r10-unbox-fix-mparam`, returning `(cons fn1 cx1)`.
-(def- xa-air-opt-r10-unbox-fix-mparam-cx (fn cx)
+(def xa-air-opt-r10-unbox-fix-mparam-cx (fn cx)
   (if (not (xa-air-opt-loop-enabled-p fn)) (cons fn cx)
     (let ((r (xa-air-r10fm-rounds-cx fn 8 nil cx)))
       (if (not (nth 1 r)) (cons fn (nth 2 r))
@@ -1841,8 +1841,8 @@
                            (ains (vec-ref iv ai))
                            (sins (vec-ref iv si))
                            (anm (xa-air-sroa-dst1 ains))
-                           (wg-df (xa-air-r13sg-wg-direct-p blks b tb fb pc))
-                           (sink-s (if (and wg-df (not (equal (get uc-m anm) 1))) nil (nth 12 hit)))
+                           (wg-df (and (xa-air-r13sg-wg-direct-p blks b tb fb pc) (or (equal (get uc-m anm) 1) (not (xa-air-r1-blk-pinned-uses-p blks fb anm)))))
+                           (sink-s (if (or (and wg-df (not (equal (get uc-m anm) 1))) (null (nth 12 hit)) (xa-air-r1-blk-pinned-uses-p blks tb (xa-air-sroa-dst1 sins))) nil (nth 12 hit)))
                            (need-nn (and (not wg-df) (equal (get uc-m anm) 1) (fx>= kv 1) (fx<= kv 1048576) (fx>= sk 1) (fx<= sk 16)))
                            (sx32
                              (cond
@@ -1913,7 +1913,7 @@
                            (ed0 (if (and direct-f (not (equal (get uc-m anm) 1))) (xa-air-r13sg-sink-a-fb (put (map) b nblk) blks fb ains) (put (map) b nblk)))
                            (ed1 (if (not sink-s) ed0
                                   (let* ((tblk (vec-ref blks tb)) (tiv (xa-air-blk-insts tblk))
-                                         (ntiv (xa-air-list-to-vec (cons sins (reverse (xa-air-opt-gvn-prefix tiv 0 (vec-len tiv) nil))))))
+                                         (ntiv (xa-air-r1-prepend-vec (list sins) tiv 0 (vec-len tiv) nil)))
                                     (put ed0 tb (xa-air-mk-blk tb (xa-air-blk-name tblk) (xa-air-blk-params tblk) ntiv (xa-air-blk-term tblk) (xa-air-blk-attrs tblk))))))
                            (ed2 (if (or (fx< hdb 0) (null his)) ed1
                                   (let* ((dblk (vec-ref blks hdb)) (div (xa-air-blk-insts dblk))

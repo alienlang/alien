@@ -796,7 +796,8 @@
               "ipa-drop-bmask"))
           (append (xa-air-ipa-ret-selftest)
             (append (xa-air-opt-ipa-inc-parity-selftest)
-              (append (xa-air-opt-vt-budget-multi-dst-selftest) (xa-air-opt-r3-r5-guard-pins-selftest)))))))))
+              (append (xa-air-opt-vt-budget-multi-dst-selftest)
+                (append (xa-air-opt-r3-r5-guard-pins-selftest) (xa-air-opt-hrefine-prefix-selftest))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -2993,7 +2994,486 @@
              (fx>= (string-find t-r5 "v.store" 0) 0) (fx< (string-find t-r5 "lv-avx2" 0) 0)
              (fx>= (string-find t-r8 "v.store" 0) 0) (fx>= (string-find t-r8 "lv-avx2" 0) 0))))))
 
-;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, `vec-alias`, `dom-span-bce` signed-underflow guards, `r2m-off-key` i64 width guards, and Wave-4B R4 `xa-lvf` guards.
+;; Apply `xa-air-opt-w154-fn` to every function in `fs` preserving order.
+(def- xa-air-opt-w154-run-fns (fs acc)
+  (if (null fs) (reverse acc)
+    (xa-air-opt-w154-run-fns (cdr fs) (cons (xa-air-opt-w154-fn (car fs)) acc))))
+
+;; Helper running `xa-air-opt-w154-fn` on parsed AIR-L `src` and verifying the output module.
+;; Returns `(cons ok? printed-air)`.
+(def- xa-air-opt-w154-run-verify ((src str))
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) (cons nil "")
+      (let* ((m0 (cdr pr))
+             (fs (xa-air-opt-w154-run-fns (xa-air-mod-funcs m0) nil))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                   fs (xa-air-mod-attrs m0)))
+             (v1 (xa-air-verify-mod-opts m1 t)))
+        (cons (car v1) (xa-air-print-mod m1))))))
+
+;; Pin W154 cold-sink guards: pinned `h.refine` prefix preservation + pinned-use blocking,
+;; `no-reg-p` arena gate, `frefs` `(len-of)` gate, and `raw-m` dst/arg GC-safepoint gates.
+(def- xa-air-opt-w154-sink-sound-ok-p () -> bool
+  (let* ((r-hr-ok (xa-air-opt-w154-run-verify
+                    (cat "(air-module m (func f ((x val) (i i64) (fl b1)) -> (i64)"
+                         " (attrs (effects read write alloc move hp trap) loop-opt)"
+                         " (block e ((x val) (i i64) (fl b1)) (= (y i64) (l.add i (i 1)))"
+                         "   (br fl cold_u hot_u))"
+                         " (block cold_u () (attrs cold)"
+                         "   (= (r val) (h.refine x (fact (tag 5))))"
+                         "   (= (z i64) (l.xor y (i 3))) (ret z))"
+                         " (block hot_u () (ret i))))")))
+         (t1 (cdr r-hr-ok)) (p-cu (string-find t1 "(block cold_u" 0))
+         (p-hr (if (fx>= p-cu 0) (string-find t1 "h.refine" p-cu) -1))
+         (p-ad (if (fx>= p-cu 0) (string-find t1 "l.add" p-cu) -1))
+         (r-hr-use (xa-air-opt-w154-run-verify
+                     (cat "(air-module m (func f ((i i64) (fl b1)) -> (val)"
+                          " (attrs (effects read write alloc move hp trap) loop-opt)"
+                          " (block e ((i i64) (fl b1)) (= (v val) (l.fix.word i))"
+                          "   (br fl cold_u hot_u))"
+                          " (block cold_u () (attrs cold)"
+                          "   (= (r val) (h.refine v (fact fix))) (ret r))"
+                          " (block hot_u () (= (z val) (h.const (i 0))) (ret z))))")))
+         (t2 (cdr r-hr-use)) (p-c2 (string-find t2 "(block cold_u" 0))
+         (r-ar (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl b1)) (h.arena.enter)"
+                      "   (= (y i64) (l.add i (i 1))) (= (z val) (h.const (i 0)))"
+                      "   (= (o val) (h.arena.exit z)) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret y))"
+                      " (block hot_u () (ret i))))")))
+         (t3 (cdr r-ar)) (p-c3 (string-find t3 "(block cold_u" 0))
+         (r-fr (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((n i64) (fl b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((n i64) (fl b1)) (= (v val) (l.fix.word n))"
+                      "   (= (k i64) (l.add (i 1) (i 2)) (facts (len-of v)))"
+                      "   (br fl cold1 cold2))"
+                      " (block cold1 () (attrs cold) (ret v))"
+                      " (block cold2 () (attrs cold) (ret v))))")))
+         (t4 (cdr r-fr)) (p-c4 (string-find t4 "(block cold1" 0))
+         (r-rd (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((v val) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((v val) (fl b1)) (= (w i64) (l.val.bits v))"
+                      "   (= (g i64) (call (sym gc_fn))) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret w))"
+                      " (block hot_u () (ret g)))"
+                      " (func gc_fn () -> (i64)"
+                      "   (attrs (effects read write alloc move hp trap))"
+                      "   (block e () (ret (i 0)))))")))
+         (t5 (cdr r-rd)) (p-c5 (string-find t5 "(block cold_u" 0))
+         (r-ra (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((v val) (fl b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((v val) (fl b1)) (= (w i64) (l.val.bits v))"
+                      "   (= (fw val) (l.fix.word w)) (= (g i64) (call (sym gc_fn)))"
+                      "   (= (k i64) (l.add w g)) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret fw))"
+                      " (block hot_u () (= (z val) (h.const (i 0))) (ret z)))"
+                      " (func gc_fn () -> (i64)"
+                      "   (attrs (effects read write alloc move hp trap))"
+                      "   (block e () (ret (i 0)))))")))
+         (t6 (cdr r-ra)) (p-c6 (string-find t6 "(block cold_u" 0)))
+    (and (car r-hr-ok) (fx>= p-hr 0) (fx> p-ad p-hr)
+         (car r-hr-use) (fx>= p-c2 0) (fx< (string-find t2 "l.fix.word" p-c2) 0)
+         (car r-ar) (fx>= p-c3 0) (fx< (string-find t3 "l.add" p-c3) 0)
+         (car r-fr) (fx>= p-c4 0) (fx< (string-find t4 "l.fix.word" p-c4) 0)
+         (car r-rd) (fx>= p-c5 0) (fx< (string-find t5 "l.val.bits" p-c5) 0)
+         (car r-ra) (fx>= p-c6 0) (fx< (string-find t6 "l.fix.word" p-c6) 0))))
+
+;; Pin multi-target pinned-use recursion (both block orders) and last-block `frefs`.
+(def- xa-air-opt-w154-sink-pin-frefs-ok-p () -> bool
+  (let* ((mp-hdr
+           (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (val)"
+                " (attrs (effects read write alloc move hp trap) loop-opt)"
+                " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                "   (= (v val) (l.fix.word i)) (br fl1 cold1 m1))"
+                " (block m1 () (br fl2 cold2 hot_u))"))
+         (mp-end " (block hot_u () (= (z val) (h.const (i 0))) (ret z))))")
+         (r-mp1 (xa-air-opt-w154-run-verify
+                  (cat mp-hdr
+                       " (block cold1 () (attrs cold)"
+                       "   (= (r val) (h.refine v (fact fix))) (ret r))"
+                       " (block cold2 () (attrs cold) (ret v))" mp-end)))
+         (t1 (cdr r-mp1)) (p1 (string-find t1 "(block cold1" 0))
+         (r-mp2 (xa-air-opt-w154-run-verify
+                  (cat mp-hdr
+                       " (block cold1 () (attrs cold) (ret v))"
+                       " (block cold2 () (attrs cold)"
+                       "   (= (r val) (h.refine v (fact fix))) (ret r))" mp-end)))
+         (t2 (cdr r-mp2)) (p2 (string-find t2 "(block cold1" 0))
+         (r-li (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((n i64) (fl1 b1) (fl2 b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((n i64) (fl1 b1) (fl2 b1))"
+                      "   (= (v val) (l.fix.word n)) (br fl1 m1 hot_last))"
+                      " (block m1 () (br fl2 cold1 cold2))"
+                      " (block cold1 () (attrs cold) (ret v))"
+                      " (block cold2 () (attrs cold) (ret v))"
+                      " (block hot_last ()"
+                      "   (= (k i64) (l.add (i 1) (i 2)) (facts (len-of v)))"
+                      "   (= (z val) (h.const (i 0))) (ret z))))")))
+         (t3 (cdr r-li)) (p3 (string-find t3 "(block cold1" 0))
+         (r-lp (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((n i64) (fl1 b1) (fl2 b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((n i64) (fl1 b1) (fl2 b1))"
+                      "   (= (v val) (l.fix.word n)) (br fl1 m1 (hot_last (i 1))))"
+                      " (block m1 () (br fl2 cold1 cold2))"
+                      " (block cold1 () (attrs cold) (ret v))"
+                      " (block cold2 () (attrs cold) (ret v))"
+                      " (block hot_last ((p i64 (len-of v)))"
+                      "   (= (z val) (h.const (i 0))) (ret z))))")))
+         (t4 (cdr r-lp)) (p4 (string-find t4 "(block cold1" 0)))
+    (and (car r-mp1) (fx>= p1 0) (fx< (string-find t1 "l.fix.word" p1) 0)
+         (car r-mp2) (fx>= p2 0) (fx< (string-find t2 "l.fix.word" p2) 0)
+         (car r-li) (fx>= p3 0) (fx< (string-find t3 "l.fix.word" p3) 0)
+         (car r-lp) (fx>= p4 0) (fx< (string-find t4 "l.fix.word" p4) 0))))
+
+;; Pin non-entry `raw-m`, 2-target positive clone vs `opt-size` hold, 1-target `opt-size`
+;; move, and last-block (`nb - 1`) `no-reg-p` arena gate.
+(def- xa-air-opt-w154-sink-raw-optsz-ok-p () -> bool
+  (let* ((r-r2 (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((v val) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((v val) (fl b1)) (jump b1))"
+                      " (block b1 () (= (w i64) (l.val.bits v))"
+                      "   (= (g i64) (call (sym gc_fn))) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret w))"
+                      " (block hot_u () (ret g)))"
+                      " (func gc_fn () -> (i64)"
+                      "   (attrs (effects read write alloc move hp trap))"
+                      "   (block e () (ret (i 0)))))")))
+         (t1 (cdr r-r2)) (p1 (string-find t1 "(block cold_u" 0))
+         (c2-body
+           (cat " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                "   (= (y i64) (l.add i (i 1))) (br fl1 cold1 m1))"
+                " (block m1 () (br fl2 cold2 hot_u))"
+                " (block cold1 () (attrs cold)"
+                "   (= (z1 i64) (l.xor y (i 3))) (ret z1))"
+                " (block cold2 () (attrs cold) (ret y))"
+                " (block hot_u () (ret i))))"))
+         (r-cl (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      c2-body)))
+         (t2 (cdr r-cl)) (p2a (string-find t2 "(block cold1" 0))
+         (p2b (string-find t2 "(block cold2" 0))
+         (a2a (if (fx>= p2a 0) (string-find t2 "l.add" p2a) -1))
+         (a2b (if (fx>= p2b 0) (string-find t2 "l.add" p2b) -1))
+         (r-os (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt opt-size)"
+                      c2-body)))
+         (t3 (cdr r-os)) (p3 (string-find t3 "(block cold1" 0))
+         (r-os1 (xa-air-opt-w154-run-verify
+                  (cat "(air-module m (func f ((i i64) (fl b1)) -> (i64)"
+                       " (attrs (effects read write alloc move hp trap) loop-opt opt-size)"
+                       " (block e ((i i64) (fl b1))"
+                       "   (= (y i64) (l.add i (i 1))) (br fl cold_u hot_u))"
+                       " (block cold_u () (attrs cold) (ret y))"
+                       " (block hot_u () (ret i))))")))
+         (t4 (cdr r-os1)) (p4 (string-find t4 "(block cold_u" 0))
+         (a4 (string-find t4 "l.add" 0))
+         (r-la (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl b1))"
+                      "   (= (y i64) (l.add i (i 1))) (br fl cold_u last_ar))"
+                      " (block cold_u () (attrs cold) (ret y))"
+                      " (block last_ar () (h.arena.enter)"
+                      "   (= (z val) (h.const (i 0)))"
+                      "   (= (o val) (h.arena.exit z)) (ret i))))")))
+         (t5 (cdr r-la)) (p5 (string-find t5 "(block cold_u" 0)))
+    (and (car r-r2) (fx>= p1 0) (fx< (string-find t1 "l.val.bits" p1) 0)
+         (car r-cl) (fx>= p2a 0) (fx> p2b p2a)
+         (fx>= (string-find t2 "l.add" 0) p2a) (fx>= a2a p2a) (fx< a2a p2b) (fx>= a2b p2b)
+         (car r-os) (fx>= p3 0) (fx< (string-find t3 "l.add" p3) 0)
+         (car r-os1) (fx>= p4 0) (fx>= a4 p4)
+         (car r-la) (fx>= p5 0) (fx< (string-find t5 "l.add" p5) 0))))
+
+;; Pin W154 `ult-dom` and `cold-call-arm` `h.case` guards.
+(def- xa-air-opt-w154-hcase-sound-ok-p () -> bool
+  (let* ((ud-tail
+           (cat " (block b1 () (= (c b1) (l.ult x (i 10))) (br c t1 f1))"
+                " (block t1 () (jump t2))"
+                " (block t2 () (= (g b1) (l.ge x (i 0))) (br g pos neg))"
+                " (block pos () (ret (i 1))) (block neg () (ret (i 2)))"
+                " (block f1 () (ret (i 3)))))"))
+         (r-ud-hc (xa-air-opt-w154-run-verify
+                    (cat "(air-module m (func f ((u val) (x i64) (lim i64)) -> (i64)"
+                         " (attrs (effects read write alloc move hp trap) loop-opt)"
+                         " (block e ((u val) (x i64) (lim i64))"
+                         "   (h.case u (foo (t2)) (default (b1))) (jump b1))" ud-tail)))
+         (r-ud-ok (xa-air-opt-w154-run-verify
+                    (cat "(air-module m (func f ((u val) (x i64) (lim i64)) -> (i64)"
+                         " (attrs (effects read write alloc move hp trap) loop-opt)"
+                         " (block e ((u val) (x i64) (lim i64)) (jump b1))" ud-tail)))
+         (cca-tail
+           (cat " (block hdr ((k i64)) (attrs loop-header)"
+                "   (= (c0 b1) (l.lt k n)) (br c0 b_body done))"
+                " (block b_body () (= (c1 b1) (l.eq k (i 5)))"
+                "   (br c1 fast_arm slow_arm))"
+                " (block fast_arm () (= (k1 i64) (l.add k (i 1))) (jump hdr k1))"
+                " (block slow_arm () (= (g i64) (call (sym helper) k)) (jump c_sub g))"
+                " (block c_sub ((cv i64)) (= (k2 i64) (l.add cv (i 1))) (jump hdr k2))"
+                " (block done () (ret k)))"
+                " (func helper ((x i64)) -> (i64)"
+                "   (attrs (effects read write alloc move hp trap))"
+                "   (block e ((x i64)) (ret x))))"))
+         (r-cca-hc (xa-air-opt-w154-run-verify
+                     (cat "(air-module m (func f ((u val) (i i64) (n i64)) -> (i64)"
+                          " (attrs (effects read write alloc move hp trap div) loop-opt)"
+                          " (block e ((u val) (i i64) (n i64))"
+                          "   (h.case u (foo (c_sub i)) (default (hdr i)))"
+                          "   (jump hdr i))" cca-tail)))
+         (r-cca-ok (xa-air-opt-w154-run-verify
+                     (cat "(air-module m (func f ((u val) (i i64) (n i64)) -> (i64)"
+                          " (attrs (effects read write alloc move hp trap div) loop-opt)"
+                          " (block e ((u val) (i i64) (n i64)) (jump hdr i))" cca-tail))))
+    (and (car r-ud-hc) (fx>= (string-find (cdr r-ud-hc) "l.ge" 0) 0)
+         (car r-ud-ok) (fx< (string-find (cdr r-ud-ok) "l.ge" 0) 0)
+         (car r-cca-hc) (fx< (string-find (cdr r-cca-hc) "(attrs cold)" 0) 0)
+         (car r-cca-ok) (fx>= (string-find (cdr r-cca-ok) "(attrs cold)" 0) 0))))
+
+;; Insert a chain of `n` distinct blocks without changing the cold diamond.
+(def- xa-air-opt-w154-cca-pad ((prefix str) (n i64) (next str) acc) -> str
+  (if (fx= n 0) (xa-join-rev acc)
+    (let ((p (cat prefix (str n))))
+      (xa-air-opt-w154-cca-pad prefix (fx- n 1) p
+        (cons (cat " (block " p " () (jump " next "))") acc)))))
+
+;; Verify the cold mark and how many distinct blocks discovery actually visits.
+(def- xa-air-opt-w154-cca-limit-check-p ((src str) (visited i64) (marked bool)) -> bool
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil
+      (let* ((m (cdr pr)) (fs (xa-air-mod-funcs m)) (f (car fs))
+             (blks (xa-air-fn-blocks f)) (bi (xa-air-fn-blkidx f))
+             (pri (xa-air-opt-blks-pri-iv blks bi))
+             (preds (nth 0 pri)) (rpo (nth 1 pri))
+             (hm (xa-air-opt-licm-backedges rpo blks bi (nth 2 pri) (map)))
+             (h (get bi "hdr")) (rn (xa-air-opt-build-rpo-num rpo 0 (map)))
+             (body (xa-air-w154-cca-body-wl (get hm h) (put (map) h t) preds rn 96))
+             (f1 (xa-air-w154-cold-call-arm-fn f))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (cons f1 (cdr fs)) (xa-air-mod-attrs m)))
+             (slow (vec-ref (xa-air-fn-blocks f1) (get bi "slow"))))
+        (and (car (xa-air-verify-mod-opts m t)) (car (xa-air-verify-mod-opts m1 t))
+             (fx= (map-len body) visited)
+             (eq marked (xa-air-v-has-attr-p (xa-air-blk-attrs slow) "cold")))))))
+
+;; Pad a single loop to the requested size and check the limit behavior.
+(def- xa-air-opt-w154-cca-limit-case-p ((size i64) (visited i64) (marked bool)) -> bool
+  (xa-air-opt-w154-cca-limit-check-p
+    (cat "(air-module m (func f ((i i64) (n i64)) -> (i64)"
+         " (attrs (effects read write alloc move hp trap div) loop-opt)"
+         " (block e ((i i64) (n i64)) (jump hdr i))"
+         " (block hdr ((k i64)) (attrs loop-header)"
+         "   (= (c0 b1) (l.lt k n)) (br c0 fork done))"
+         " (block fork () (= (c1 b1) (l.eq k (i 5))) (br c1 fast slow))"
+         " (block fast () (= (k1 i64) (l.add k (i 1))) (jump pad1))"
+         (xa-air-opt-w154-cca-pad "pad" (fx- size 5) "hdr k1" nil)
+         " (block slow () (= (g i64) (call (sym helper) k)) (jump latch g))"
+         " (block latch ((cv i64)) (= (k2 i64) (l.add cv (i 1))) (jump hdr k2))"
+         " (block done () (ret k)))"
+         " (func helper ((x i64)) -> (i64)"
+         "   (attrs (effects read write alloc move hp trap))"
+         "   (block e ((x i64)) (ret x))))")
+    visited marked))
+
+;; Build a 201-block reverse loop chain and poison the overflow block's predecessors.
+(def- xa-air-opt-w154-cca-limit-chain ((i i64) preds)
+  (if (fx= i 200) (put preds i (list 0))
+    (xa-air-opt-w154-cca-limit-chain (fx+ i 1)
+      (put preds i (if (fx= i 96) 1 (list (fx+ i 1)))))))
+
+;; Pin the caller's bound: examining the overflow block's predecessor list must trap.
+(def- xa-air-opt-w154-cca-limit-caller-p () -> bool
+  (let ((preds (xa-air-opt-w154-cca-limit-chain 1 (put (map) 0 nil))))
+    (fx= (map-len (xa-air-w154-cca-loops (list 0) (put (map) 0 (list 1))
+                    (vec) (map) preds preds (map) (map))) 0)))
+
+;; A duplicate header at exactly 96 must not end discovery or falsely mark the slow arm.
+(def- xa-air-opt-w154-cca-limit-dup-p () -> bool
+  (xa-air-opt-w154-cca-limit-check-p
+    (cat "(air-module m (func f ((x i64) (c b1)) -> (i64)"
+         " (attrs (effects read write alloc move hp trap div) loop-opt)"
+         " (block e ((x i64) (c b1)) (jump hdr))"
+         " (block hdr () (attrs loop-header) (br c lead1 done))"
+         (xa-air-opt-w154-cca-pad "lead" 45 "fork" nil)
+         " (block fork () (br c fast slow))"
+         " (block fast () (jump join))"
+         " (block slow () (= (g i64) (call (sym helper) x)) (jump join))"
+         " (block join () (br c short1 long1))"
+         (xa-air-opt-w154-cca-pad "long" 45 "hdr" nil)
+         (xa-air-opt-w154-cca-pad "short" 5 "hdr" nil)
+         " (block done () (ret x)))"
+         " (func helper ((x i64)) -> (i64)"
+         "   (attrs (effects read write alloc move hp trap))"
+         "   (block e ((x i64)) (ret x))))")
+    97 nil))
+
+;; Accept exactly 96, skip 97, and stop at 97 even when the loop is much larger.
+(def- xa-air-opt-w154-cca-limit-ok-p () -> bool
+  (and (xa-air-opt-w154-cca-limit-case-p 96 96 t)
+       (xa-air-opt-w154-cca-limit-case-p 97 97 nil)
+       (xa-air-opt-w154-cca-limit-case-p 128 97 nil)
+       (xa-air-opt-w154-cca-limit-caller-p)
+       (xa-air-opt-w154-cca-limit-dup-p)))
+
+;; Pin W154 cold-source skip, non-cold target rejection, 2nd-`h.refine` last-block pin
+;; index, 2-round sinking, and round-2 pin blocking.
+(def- xa-air-opt-w154-sink-extra-ok-p () -> bool
+  (let* ((r-cs (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                      "   (= (d i64) (l.add i (i 1))) (br fl1 u1 u2))"
+                      " (block u1 () (attrs cold)"
+                      "   (= (e2 i64) (l.add d (i 2))) (br fl2 c1 h1))"
+                      " (block u2 () (attrs cold) (ret d))"
+                      " (block c1 () (attrs cold) (ret e2))"
+                      " (block h1 () (ret i))))")))
+         (t1 (cdr r-cs)) (p-u1 (string-find t1 "(block u1" 0))
+         (p-c1 (string-find t1 "(block c1" 0))
+         (r-nc (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                      "   (= (d i64) (l.add i (i 1))) (br fl1 u1 u2))"
+                      " (block u1 () (= (e2 i64) (l.add d (i 2))) (br fl2 c1 h1))"
+                      " (block u2 () (ret d))"
+                      " (block c1 () (attrs cold) (ret e2))"
+                      " (block h1 () (ret i))))")))
+         (t2 (cdr r-nc)) (p-nc (string-find t2 "(block u1" 0))
+         (r-p2 (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((x val) (i i64) (fl b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((x val) (i i64) (fl b1))"
+                      "   (= (v val) (l.fix.word i)) (br fl hot_u cold_last))"
+                      " (block hot_u () (= (z val) (h.const (i 0))) (ret z))"
+                      " (block cold_last () (attrs cold)"
+                      "   (= (r0 val) (h.refine x (fact (tag 5))))"
+                      "   (= (r1 val) (h.refine v (fact fix))) (ret r1))))")))
+         (t3 (cdr r-p2)) (p-cl (string-find t3 "(block cold_last" 0))
+         (r-2r (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((x val) (i i64) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((x val) (i i64) (fl b1))"
+                      "   (= (y1 i64) (l.shl i (i 1))) (= (y2 i64) (l.add y1 (i 3)))"
+                      "   (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold)"
+                      "   (= (r val) (h.refine x (fact (tag 5)))) (ret y2))"
+                      " (block hot_u () (ret i))))")))
+         (t4 (cdr r-2r)) (p-c4 (string-find t4 "(block cold_u" 0))
+         (p-hr4 (if (fx>= p-c4 0) (string-find t4 "h.refine" p-c4) -1))
+         (p-sh4 (if (fx>= p-c4 0) (string-find t4 "l.shl" p-c4) -1))
+         (p-ad4 (if (fx>= p-c4 0) (string-find t4 "l.add" p-c4) -1))
+         (r-r2p (xa-air-opt-w154-run-verify
+                  (cat "(air-module m (func f ((i i64) (fl b1)) -> (i64)"
+                       " (attrs (effects read write alloc move hp trap) loop-opt)"
+                       " (block e ((i i64) (fl b1))"
+                       "   (= (t0 i64) (l.add i (i 1)))"
+                       "   (= (v val) (l.fix.word t0))"
+                       "   (= (w i64) (l.xor t0 (i 3)))"
+                       "   (br fl cold_u hot_u))"
+                       " (block cold_u () (attrs cold)"
+                       "   (= (r val) (h.refine v (fact fix))) (ret w))"
+                       " (block hot_u () (ret i))))")))
+         (t5 (cdr r-r2p)) (p-c5 (string-find t5 "(block cold_u" 0)))
+    (and (car r-cs) (fx>= p-u1 0) (fx> p-c1 p-u1)
+         (fx< (string-find t1 "l.add" p-c1) 0)
+         (car r-nc) (fx>= p-nc 0) (fx< (string-find t2 "l.add" 0) p-nc)
+         (car r-p2) (fx>= p-cl 0) (fx< (string-find t3 "l.fix.word" p-cl) 0)
+         (car r-2r) (fx>= p-hr4 0) (fx> p-sh4 p-hr4) (fx> p-ad4 p-sh4)
+         (car r-r2p) (fx>= p-c5 0) (fx< (string-find t5 "l.fix.word" p-c5) 0)
+         (fx>= (string-find t5 "l.xor" p-c5) 0))))
+
+;; Build `n` producer-consumer chains in `e` and `n` `h.refine` + uses per cold block.
+(def- xa-air-opt-w154-2r-parts ((k i64) (n i64) ea r1a u1a r2a u2a)
+  (if (fx>= k n)
+    (list (xa-join-rev ea)
+          (cat (xa-join-rev r1a) (xa-join-rev u1a))
+          (cat (xa-join-rev r2a) (xa-join-rev u2a)))
+    (let* ((ks (str k)) (kp (str (fx+ k 1)))
+           (pe (cat " (= (p" ks " i64) (l.add i (i " kp ")))"
+                    " (= (c" ks " i64) (l.xor p" ks " (i 3)))"))
+           (prev1 (if (fx= k 0) "i" (cat "a1_" (str (fx- k 1)))))
+           (prev2 (if (fx= k 0) "i" (cat "a2_" (str (fx- k 1)))))
+           (r1 (cat " (= (r1_" ks " val) (h.refine x (fact (tag 5))))"))
+           (u1 (cat " (= (a1_" ks " i64) (l.or " prev1 " c" ks "))"))
+           (r2 (cat " (= (r2_" ks " val) (h.refine x (fact (tag 5))))"))
+           (u2 (cat " (= (a2_" ks " i64) (l.or " prev2 " c" ks "))")))
+      (xa-air-opt-w154-2r-parts (fx+ k 1) n (cons pe ea)
+        (cons r1 r1a) (cons u1 u1a) (cons r2 r2a) (cons u2 u2a)))))
+
+;; Pin 2-target 2-round multi-chain cloning past `h.refine` prefixes and monotone `seq`.
+(def- xa-air-opt-w154-sink-2r-clone-ok-p () -> bool
+  (let* ((n 16)
+         (ep (xa-air-opt-w154-2r-parts 0 n nil nil nil nil nil))
+         (ls (str (fx- n 1)))
+         (r-2r2t (xa-air-opt-w154-run-verify
+                   (cat "(air-module m (func f ((x val) (i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                        " (attrs (effects read write alloc move hp trap) loop-opt)"
+                        " (block e ((x val) (i i64) (fl1 b1) (fl2 b1))" (nth 0 ep)
+                        "   (br fl1 cold1 m1))"
+                        " (block m1 () (br fl2 cold2 hot_u))"
+                        " (block cold1 () (attrs cold)" (nth 1 ep) " (ret a1_" ls "))"
+                        " (block cold2 () (attrs cold)" (nth 2 ep) " (ret a2_" ls "))"
+                        " (block hot_u () (ret i))))")))
+         (t1 (cdr r-2r2t))
+         (p-c1 (string-find t1 "(block cold1" 0))
+         (p-c2 (string-find t1 "(block cold2" 0))
+         (p-r1 (if (fx>= p-c1 0) (string-find t1 (cat "r1_" ls) p-c1) -1))
+         (p-r2 (if (fx>= p-c2 0) (string-find t1 (cat "r2_" ls) p-c2) -1))
+         (p-a1 (if (fx>= p-c1 0) (string-find t1 "l.add" p-c1) -1))
+         (p-x1 (if (fx>= p-c1 0) (string-find t1 "l.xor" p-c1) -1))
+         (p-a2 (if (fx>= p-c2 0) (string-find t1 "l.add" p-c2) -1))
+         (p-x2 (if (fx>= p-c2 0) (string-find t1 "l.xor" p-c2) -1))
+         (r-mono (xa-air-opt-w154-run-verify
+                   (cat "(air-module m"
+                        " (func f ((i i64) (fl1 b1) (fl2 b1) (fl3 b1)) -> (i64)"
+                        " (attrs (effects read write alloc move hp trap) loop-opt)"
+                        " (block e ((i i64) (fl1 b1) (fl2 b1) (fl3 b1))"
+                        "   (= (_w154s_0 i64) (l.add i (i 7)))"
+                        "   (= (p i64) (l.shl i (i 1)))"
+                        "   (= (_w154s_1 i64) (l.xor p (i 3)))"
+                        "   (br fl1 cold1 m1))"
+                        " (block m1 () (= (q i64) (l.sub i (i 5))) (br fl2 cold2 m2))"
+                        " (block m2 () (br fl3 cold3 hot_u))"
+                        " (block cold1 () (attrs cold) (ret _w154s_1))"
+                        " (block cold2 () (attrs cold)"
+                        "   (= (z2 i64) (l.add _w154s_1 q)) (ret z2))"
+                        " (block cold3 () (attrs cold) (ret q))"
+                        " (block hot_u () (ret _w154s_0))))")))
+         (tm (cdr r-mono)) (p-m1 (string-find tm "(block cold1" 0))
+         (r-move (xa-air-opt-w154-run-verify
+                   (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                        " (attrs (effects read write alloc move hp trap) loop-opt)"
+                        " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                        "   (= (a i64) (l.add i (i 1)))"
+                        "   (= (b i64) (l.add i (i 2)))"
+                        "   (= (c i64) (l.add i (i 3))) (br fl1 cold1 m1))"
+                        " (block m1 () (br fl2 cold2 hot_u))"
+                        " (block cold1 () (attrs cold) (= (s1 i64) (l.or a b))"
+                        "   (= (v1 i64) (l.xor s1 c)) (ret v1))"
+                        " (block cold2 () (attrs cold) (= (v2 i64) (l.xor a c)) (ret v2))"
+                        " (block hot_u () (ret i))))")))
+         (tv (cdr r-move)) (p-v1 (string-find tv "(block cold1" 0))
+         (p-v2 (string-find tv "(block cold2" 0))
+         (p-b (string-find tv "l.add i (i 2)" 0)))
+    (and (car r-2r2t) (fx>= p-c1 0) (fx> p-c2 p-c1)
+         (fx>= (string-find t1 "l.add" 0) p-c1) (fx>= (string-find t1 "l.xor" 0) p-c1)
+         (fx> p-a1 p-r1) (fx< p-a1 p-c2) (fx> p-x1 p-r1) (fx< p-x1 p-c2)
+         (fx> p-a2 p-r2) (fx> p-x2 p-r2)
+         (car r-mono) (fx>= p-m1 0) (fx< (string-find tm "_w154s_1" 0) 0)
+         (fx>= (string-find tm "l.shl" 0) p-m1) (fx>= (string-find tm "l.sub" 0) p-m1)
+         (car r-move) (fx>= p-v1 0) (fx> p-b p-v1) (fx< p-b p-v2)
+         (fx>= (string-find tv "(_w154s_3 i64)" 0) 0))))
+
+;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, `vec-alias`, `dom-span-bce` signed-underflow guards, `r2m-off-key` i64 width guards, Wave-4B R4 `xa-lvf` guards, and W154 cold-sink/CCA guards.
 (def xa-air-opt-core-guards-selftest ()
   (xa-air-opt-licm-st-fails
     (list (xa-air-opt-licm-st-check (xa-air-opt-cg-sink-ok-p) "r3sb-entry0-arena-pinned-guards")
@@ -3003,7 +3483,14 @@
           (xa-air-opt-licm-st-check (xa-air-opt-cg-r2m-i64-off-ok-p) "r2m-off-key-i64-width-distinct-vload")
           (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-h1-ok-p) "lvf-r4-i32-shift-and-i64-fit-guards")
           (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-shl-ok-p) "lvf-r4-aligned8-shl-3-63-guards")
-          (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-e2e-ok-p) "lvf-r4-snan-quiet-and-raw-dist-gates"))
+          (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-e2e-ok-p) "lvf-r4-snan-quiet-and-raw-dist-gates")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-sound-ok-p) "w154-sink-hrefine-arena-frefs-raw")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-pin-frefs-ok-p) "w154-sink-multi-pinned-and-last-frefs")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-raw-optsz-ok-p) "w154-sink-nonentry-raw-optsz-last-arena")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-extra-ok-p) "w154-sink-cold-src-pin-idx-and-2round")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-2r-clone-ok-p) "w154-sink-2r-clone-monotone-seq")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-hcase-sound-ok-p) "w154-ult-dom-cca-hcase-guards")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-cca-limit-ok-p) "w154-cca-natural-loop-limit"))
     nil))
 
 ;; Direct AIR-L text harness for `xa-air-opt-dom-stride-bce-fn`.
@@ -6087,3 +6574,943 @@
 ;; CLI probe baseline: 2,000 direct sparse-solver runs on the same candidate.
 (def xa-air-opt-dense-sparse-base-cli () (!io)
   (progn (print (cat "DENSE_SPARSE_HITS=" (str (xa-dense-st-sparse-loop 2000 (vec (xa-dense-st-sparse-blk)) t 0)))) 0))
+
+;; Helper for `xa-air-opt-hrefine-prefix-selftest`: parse & verify input AIR module `src`,
+;; run `pass` on fn 0, verify output, and return `(ok . fn1)` (requiring BOTH input & output valid).
+(def- xa-air-opt-hrp-run (src pass priv-p)
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr)
+      (cons nil nil)
+      (let* ((m0 (cdr pr))
+             (mat (if priv-p (list "privileged") (xa-air-mod-attrs m0)))
+             (m0v (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-mod-funcs m0) mat))
+             (v0 (xa-air-verify-mod-opts m0v priv-p)))
+        (if (null (car v0))
+          (cons nil nil)
+          (let* ((f0 (car (xa-air-mod-funcs m0)))
+                 (f1 (pass f0))
+                 (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (cons f1 (cdr (xa-air-mod-funcs m0))) mat))
+                 (vr (xa-air-verify-mod-opts m1 priv-p)))
+            (cons (not (null (car vr))) f1)))))))
+
+;; Return instruction vector of named block `bnm` in `fn`.
+(def- xa-air-opt-hrp-blk-iv (fn (bnm str))
+  (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) (get (xa-air-fn-blkidx fn) bnm))))
+
+;; True when `iv[i..n)` contains an instruction whose op string equals `op`.
+(def- xa-air-opt-hrp-has-op-p ((iv vec) (i i64) (n i64) (op str)) -> bool
+  (cond ((fx>= i n) nil)
+        ((equal (str (xa-air-inst-op (vec-ref iv i))) op) t)
+        (t (xa-air-opt-hrp-has-op-p iv (fx+ i 1) n op))))
+
+;; True when block `bnm` in `fn` contains an instruction whose op string equals `op`.
+(def- xa-air-opt-hrp-blk-has-op-p (fn (bnm str) (op str)) -> bool
+  (let ((iv (xa-air-opt-hrp-blk-iv fn bnm)))
+    (xa-air-opt-hrp-has-op-p iv 0 (vec-len iv) op)))
+
+;; Pin R1 cold-sinking fact-only SSA deps (`len-of` in sibling cold arm) and O(1) pinned-use checks.
+(def- xa-air-opt-hrp-r1-ok-p () -> bool
+  (let* (;; 1. Fact-only SSA dep: `z = h.const "abc"` used in `cold2` while `cold1` has `(len-of z)` fact.
+         (m-fact
+           (cat "(air-module m_r1f"
+                " (func f ((c b1) (n i64)) -> (val) (attrs loop-opt)"
+                "  (block entry ((c b1) (n i64))"
+                "   (= (z val) (h.const \"abc\")) (br c cold1 cold2))"
+                "  (block cold1 () (attrs cold)"
+                "   (= (r i64) (h.refine n (fact (len-of z))) (facts (len-of z)))"
+                "   (= (w val) (l.fix.word r)) (ret w))"
+                "  (block cold2 () (attrs cold) (ret z))))"))
+         (rf (xa-air-opt-hrp-run m-fact xa-air-opt-r1-sink-cold-fn nil))
+         (ok-f (and (car rf) (xa-air-opt-hrp-blk-has-op-p (cdr rf) "entry" "h.const")))
+         ;; 2. Single-target cold pinned use of `y` must block sinking `y`.
+         (m-p1
+           (cat "(air-module m_r1p1"
+                " (func f ((w i64) (c b1)) -> (i64) (attrs loop-opt)"
+                "  (block entry ((w i64) (c b1))"
+                "   (= (y i64) (l.add w (i 5))) (br c hot c1))"
+                "  (block hot () (ret w))"
+                "  (block c1 () (attrs cold)"
+                "   (= (ry i64) (h.refine y (fact nonzero))) (ret ry))))"))
+         (r1 (xa-air-opt-hrp-run m-p1 xa-air-opt-r1-sink-cold-fn nil))
+         (ok-p1 (and (car r1) (xa-air-opt-hrp-blk-has-op-p (cdr r1) "entry" "l.add")))
+         ;; 3. Two-target cold pinned use in second target must block sinking `y`.
+         (m-p2
+           (cat "(air-module m_r1p2"
+                " (func f ((w i64) (c1 b1) (c2 b1)) -> (i64) (attrs loop-opt)"
+                "  (block entry ((w i64) (c1 b1) (c2 b1))"
+                "   (= (y i64) (l.add w (i 5))) (br c1 k1 m1))"
+                "  (block m1 () (br c2 k2 hot))"
+                "  (block k1 () (attrs cold) (ret y))"
+                "  (block k2 () (attrs cold)"
+                "   (= (ry i64) (h.refine y (fact nonzero))) (ret ry))"
+                "  (block hot () (ret w))))"))
+         (r2 (xa-air-opt-hrp-run m-p2 xa-air-opt-r1-sink-cold-fn nil))
+         (ok-p2 (and (car r2) (xa-air-opt-hrp-blk-has-op-p (cdr r2) "entry" "l.add")))
+         ;; 4. Positive R1 sink into cold block with unrelated `h.refine` lands AFTER `h.refine`.
+         (m-ok
+           (cat "(air-module m_r1ok"
+                " (func f ((w i64) (p val (fix)) (c b1)) -> (i64) (attrs loop-opt)"
+                "  (block entry ((w i64) (p val (fix)) (c b1))"
+                "   (= (y i64) (l.add w (i 5))) (br c hot c1))"
+                "  (block hot () (ret w))"
+                "  (block c1 () (attrs cold)"
+                "   (= (rp val) (h.refine p (fact fix)))"
+                "   (= (b i64) (l.val.bits rp)) (= (o i64) (l.add b y)) (ret o))))"))
+         (ro (xa-air-opt-hrp-run m-ok xa-air-opt-r1-sink-cold-fn nil))
+         (iv-o (if (car ro) (xa-air-opt-hrp-blk-iv (cdr ro) "c1") (vec)))
+         (ok-o (and (car ro) (fx>= (vec-len iv-o) 4)
+                    (equal (str (xa-air-inst-op (vec-ref iv-o 0))) "h.refine")
+                    (equal (str (xa-air-inst-op (vec-ref iv-o 1))) "l.add"))))
+    (and ok-f ok-p1 ok-p2 ok-o)))
+
+;; Pin R8 `r8-sink-extract` `frefs` (`sn` and sibling `an`), pinned-use guard, and prepend.
+(def- xa-air-opt-hrp-r8se-ok-p () -> bool
+  (let* (;; 1. Sinking into child leading with unrelated `h.refine` places `l.shr`+`l.and` after `h.refine`.
+         (m-pre
+           (cat "(air-module m_r8p"
+                " (func f ((w i64) (p val (fix))) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64) (p val (fix)))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c hot mid))"
+                "  (block hot () (ret w))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (= (rp val) (h.refine p (fact fix)))"
+                "   (= (b i64) (l.val.bits rp)) (= (o i64) (l.add b a)) (ret o))))"))
+         (rp (xa-air-opt-hrp-run m-pre xa-air-opt-r8-sink-extract-fn t))
+         (ivp (if (car rp) (xa-air-opt-hrp-blk-iv (cdr rp) "c1") (vec)))
+         (ok-p (and (car rp) (fx>= (vec-len ivp) 5)
+                    (equal (str (xa-air-inst-op (vec-ref ivp 0))) "h.refine")
+                    (equal (str (xa-air-inst-op (vec-ref ivp 1))) "l.shr")
+                    (equal (str (xa-air-inst-op (vec-ref ivp 2))) "l.and")))
+         ;; 2. `ubs-ok-p` pinned use of `a` in `c1` must block sinking `a`.
+         (m-pin
+           (cat "(air-module m_r8pin"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c hot mid))"
+                "  (block hot () (ret w))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (= (ra i64) (h.refine a (fact nonzero))) (ret ra))))"))
+         (rpin (xa-air-opt-hrp-run m-pin xa-air-opt-r8-sink-extract-fn t))
+         (ok-pin (and (car rpin) (xa-air-opt-hrp-blk-has-op-p (cdr rpin) "entry" "l.shr")))
+         ;; 3. Fact-only reference to `s` in sibling block must prevent deleting `s`.
+         (m-fs
+           (cat "(air-module m_r8fs"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c hot mid))"
+                "  (block hot () (= (rs i64) (h.refine w (fact (len-of s)))) (ret rs))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (ret a))))"))
+         (rfs (xa-air-opt-hrp-run m-fs xa-air-opt-r8-sink-extract-fn t))
+         (ok-fs (and (car rfs) (xa-air-opt-hrp-blk-has-op-p (cdr rfs) "entry" "l.shr")))
+         ;; 4. Fact-only reference to `a` in sibling block outside `ubs` must prevent deleting `a`.
+         (m-fa
+           (cat "(air-module m_r8fa"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c hot mid))"
+                "  (block hot () (= (ra i64) (h.refine w (fact (len-of a)))) (ret ra))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (ret a))))"))
+         (rfa (xa-air-opt-hrp-run m-fa xa-air-opt-r8-sink-extract-fn t))
+         (ok-fa (and (car rfa) (xa-air-opt-hrp-blk-has-op-p (cdr rfa) "entry" "l.and"))))
+    (and ok-p ok-pin ok-fs ok-fa)))
+
+;; Pin `sink-hdr-shl3` (`blk-ref`, `sw-arm`, pinned use, prepend), `r3us-hvb`,
+;; `r8-len-root-cse`, and `psl-apply` `h.refine` prefix preservation.
+(def- xa-air-opt-hrp-shs-hoist-ok-p ()
+  (let* (;; 1. `shs` prepend: sink `l.shl` into use block leading with `h.refine` strictly AFTER `h.refine`.
+         (m-shs-pre
+           (cat "(air-module m_shsp"
+                " (func f ((n i64) (x val (fix))) -> (i64) (attrs (effects div) loop-opt)"
+                "  (block e ((n i64) (x val (fix))) (jump hdr (i 0)))"
+                "  (block hdr ((i i64)) (attrs loop-header)"
+                "   (= (s i64) (l.shl i (i 3))) (= (c b1) (l.lt i n)) (br c body ex))"
+                "  (block body () (= (i1 i64) (l.add i (i 1))) (jump hdr i1))"
+                "  (block ex () (= (rx val) (h.refine x (fact fix)))"
+                "   (= (b i64) (l.val.bits rx)) (= (o i64) (l.add b s)) (ret o))))"))
+         (rs1 (xa-air-opt-hrp-run m-shs-pre xa-air-opt-sink-hdr-shl3-fn nil))
+         (iv1 (if (car rs1) (xa-air-opt-hrp-blk-iv (cdr rs1) "ex") (vec)))
+         (ok-s1 (and (car rs1) (fx>= (vec-len iv1) 4)
+                     (equal (str (xa-air-inst-op (vec-ref iv1 0))) "h.refine")
+                     (equal (str (xa-air-inst-op (vec-ref iv1 1))) "l.shl")))
+         ;; 2. `shs` pinned-use guard: loop1's `s1` is pinned-used in `ex1` (must stay in `hdr1` and be skipped),
+         ;;    while loop2's `s2` is NOT pinned-used in `ex2` (must sink into `ex2`).
+         (m-shs-pin
+           (cat "(air-module m_shspin"
+                " (func f ((n i64) (k b1)) -> (i64) (attrs (effects div) loop-opt)"
+                "  (block e ((n i64) (k b1)) (br k (hdr1 (i 0)) (hdr2 (i 0))))"
+                "  (block hdr1 ((i i64)) (attrs loop-header)"
+                "   (= (s1 i64) (l.shl i (i 3))) (= (c1 b1) (l.lt i n)) (br c1 b1 ex1))"
+                "  (block b1 () (= (i1 i64) (l.add i (i 1))) (jump hdr1 i1))"
+                "  (block ex1 () (= (rs i64) (h.refine s1 (fact nonzero))) (ret rs))"
+                "  (block hdr2 ((j i64)) (attrs loop-header)"
+                "   (= (s2 i64) (l.shl j (i 3))) (= (c2 b1) (l.lt j n)) (br c2 b2 ex2))"
+                "  (block b2 () (= (j1 i64) (l.add j (i 1))) (jump hdr2 j1))"
+                "  (block ex2 () (= (o i64) (l.add s2 (i 1))) (ret o))))"))
+         (rs2 (xa-air-opt-hrp-run m-shs-pin xa-air-opt-sink-hdr-shl3-fn nil))
+         (ok-s2 (and (car rs2)
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rs2) "hdr1" "l.shl")
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rs2) "ex2" "l.shl")))
+         ;; 3. `shs` `blk-ref` fix: `s` passed ONLY as a `blk-ref` arg from `body` -> `out` must sink & rewrite cleanly.
+         (m-shs-br
+           (cat "(air-module m_shsbr"
+                " (func f ((n i64)) -> (i64) (attrs (effects div) loop-opt)"
+                "  (block e ((n i64)) (jump hdr (i 0)))"
+                "  (block hdr ((i i64)) (attrs loop-header)"
+                "   (= (s i64) (l.shl i (i 3))) (= (c b1) (l.lt i n)) (br c body done))"
+                "  (block body () (= (c2 b1) (l.eq i (i 3))) (br c2 (out s) next))"
+                "  (block next () (= (i1 i64) (l.add i (i 1))) (jump hdr i1))"
+                "  (block out ((v i64)) (ret v))"
+                "  (block done () (ret (i 0)))))"))
+         (rs3 (xa-air-opt-hrp-run m-shs-br xa-air-opt-sink-hdr-shl3-fn nil))
+         (ok-s3 (and (car rs3)
+                     (let ((ivb (xa-air-opt-hrp-blk-iv (cdr rs3) "body")))
+                       (xa-air-opt-hrp-has-op-p ivb 0 (vec-len ivb) "l.shl"))))
+         ;; 3b. `shs` `sw-arm` fix: `s` passed ONLY as a `switch` arm arg in `body` (leading with `h.refine`)
+         ;;     must sink AFTER `h.refine` AND rewrite the `sw-arm` edge argument to the fresh var.
+         (m-shs-sw
+           (cat "(air-module m_shssw"
+                " (func f ((n i64) (x val (fix))) -> (i64) (attrs (effects div) loop-opt)"
+                "  (block e ((n i64) (x val (fix))) (jump hdr (i 0)))"
+                "  (block hdr ((i i64)) (attrs loop-header)"
+                "   (= (s i64) (l.shl i (i 3))) (= (c b1) (l.lt i n)) (br c body done))"
+                "  (block body () (= (rx val) (h.refine x (fact fix)))"
+                "   (= (b i64) (l.val.bits rx)) (switch b ((i 0) (out s)) (default next)))"
+                "  (block next () (= (i1 i64) (l.add i (i 1))) (jump hdr i1))"
+                "  (block out ((v i64)) (ret v))"
+                "  (block done () (ret (i 0)))))"))
+         (rs4 (xa-air-opt-hrp-run m-shs-sw xa-air-opt-sink-hdr-shl3-fn nil))
+         (ok-s4
+           (if (not (car rs4)) nil
+             (let* ((f4 (cdr rs4))
+                    (bdy (vec-ref (xa-air-fn-blocks f4) (get (xa-air-fn-blkidx f4) "body")))
+                    (iv4 (xa-air-blk-insts bdy))
+                    (tm4 (xa-air-blk-term bdy))
+                    (as4 (if (null tm4) nil (xa-air-term-args tm4)))
+                    (arm0 (if (and (pairp as4) (pairp (cdr as4))) (nth 1 as4) nil))
+                    (br0 (if (and (pairp arm0) (eq (xa-air-v-op-tag arm0) 'sw-arm)) (nth 2 arm0) nil))
+                    (ba0 (if (and (pairp br0) (eq (xa-air-v-op-tag br0) 'blk-ref)) (xa-air-v-op-arg2 br0) nil))
+                    (i1 (if (fx>= (vec-len iv4) 3) (vec-ref iv4 1) nil))
+                    (nn (if (and (not (null i1)) (pairp (xa-air-inst-dsts i1)))
+                          (xa-air-v-dst-name (car (xa-air-inst-dsts i1))) "")))
+               (and (not (xa-air-opt-hrp-blk-has-op-p f4 "hdr" "l.shl"))
+                    (fx>= (vec-len iv4) 3)
+                    (equal (str (xa-air-inst-op (vec-ref iv4 0))) "h.refine")
+                    (equal (str (xa-air-inst-op i1)) "l.shl")
+                    (not (equal nn "s")) (not (equal nn ""))
+                    (pairp ba0) (eq (xa-air-v-op-tag (car ba0)) 'var)
+                    (equal (xa-air-v-op-arg1 (car ba0)) nn)))))
+         ;; 4. `r3us-hvb`: pure loop header starting with `h.refine` hoists `l.val.bits` AFTER `h.refine`.
+         (m-hvb
+           (cat "(air-module m_hvb"
+                " (func f ((n i64) (p val (fix)) (s val (fix))) -> (i64) (attrs (effects div) loop-opt)"
+                "  (block e ((n i64) (p val (fix)) (s val (fix))) (jump hdr (i 0) p))"
+                "  (block hdr ((i i64) (pv val (fix))) (attrs loop-header)"
+                "   (= (rs val) (h.refine s (fact fix))) (= (c b1) (l.lt i n)) (br c body done))"
+                "  (block body () (= (b i64) (l.val.bits pv))"
+                "   (= (i1 i64) (l.add i b)) (jump hdr i1 pv))"
+                "  (block done () (= (rb i64) (l.val.bits rs)) (= (o i64) (l.add i rb)) (ret o))))"))
+         (rh (xa-air-opt-hrp-run m-hvb xa-air-r3us-hoist-vb-fn nil))
+         (ivh (if (car rh) (xa-air-opt-hrp-blk-iv (cdr rh) "hdr") (vec)))
+         (ok-h (and (car rh) (fx>= (vec-len ivh) 3)
+                    (equal (str (xa-air-inst-op (vec-ref ivh 0))) "h.refine")
+                    (equal (str (xa-air-inst-op (vec-ref ivh 1))) "l.val.bits")))
+         ;; 5. `r8-len-root-cse`: entry block 0 starting with `h.refine` hoists `l.load` AFTER `h.refine`.
+         (m-lrc
+           (cat "(air-module m_lrc"
+                " (func f ((v val ((kind i64-vec))) (c b1)) -> (i64) (attrs (effects read) loop-opt)"
+                "  (block e ((v val ((kind i64-vec))) (c b1))"
+                "   (= (rv val) (h.refine v (fact (kind i64-vec))))"
+                "   (= (l1 i64) (l.load (type i64) v (i 3))) (br c b1 b2))"
+                "  (block b1 () (= (l2 i64) (l.load (type i64) v (i 3)))"
+                "   (= (rb i64) (l.val.bits rv)) (= (s i64) (l.add l1 l2)) (= (o i64) (l.add s rb)) (ret o))"
+                "  (block b2 () (ret l1))))"))
+         (rl (xa-air-opt-hrp-run m-lrc (lambda (fn) (xa-air-r8-len-root-cse-fn fn (map))) t))
+         (ivl (if (car rl) (xa-air-opt-hrp-blk-iv (cdr rl) "e") (vec)))
+         (ok-l (and (car rl) (fx>= (vec-len ivl) 2)
+                    (equal (str (xa-air-inst-op (vec-ref ivl 0))) "h.refine")
+                    (equal (str (xa-air-inst-op (vec-ref ivl 1))) "l.load")))
+         ;; 6. `psl-apply`: entry block 0 starting with `h.refine` hoists string `l.load` AFTER `h.refine`.
+         (m-psl
+           (cat "(air-module m_psl"
+                " (func f ((s val ((kind string))) (n val (fix))) -> (i64) (attrs (effects read) loop-opt)"
+                "  (block e ((s val ((kind string))) (n val (fix)))"
+                "   (= (rs val) (h.refine s (fact (kind string))))"
+                "   (= (rb i64) (l.val.bits rs)) (= (b i64) (l.val.bits n)) (= (o i64) (l.add b rb)) (ret o))))"))
+         (rp (xa-air-opt-hrp-run m-psl (lambda (fn) (xa-air-psl-apply-fn fn (list (cons 0 1)))) t))
+         (ivp (if (car rp) (xa-air-opt-hrp-blk-iv (cdr rp) "e") (vec)))
+         (ok-p (and (car rp) (fx>= (vec-len ivp) 4)
+                    (equal (str (xa-air-inst-op (vec-ref ivp 0))) "h.refine")
+                    (equal (str (xa-air-inst-op (vec-ref ivp 1))) "l.load"))))
+    (list (xa-air-opt-licm-st-check ok-s1 "hrp-shs-prepend")
+          (xa-air-opt-licm-st-check ok-s2 "hrp-shs-pinned-guard")
+          (xa-air-opt-licm-st-check ok-s3 "hrp-shs-blk-ref-rewrite")
+          (xa-air-opt-licm-st-check ok-s4 "hrp-shs-sw-arm-rewrite")
+          (xa-air-opt-licm-st-check ok-h "hrp-r3us-hvb-prepend")
+          (xa-air-opt-licm-st-check ok-l "hrp-r8-lrcse-prepend")
+          (xa-air-opt-licm-st-check ok-p "hrp-psl-apply-prepend"))))
+
+;; Pin sibling passes `r3ss`, `r4-sink-b0-cmp` (tid/fid guards + both prepends), and `r5ua` (guard + prepend).
+(def- xa-air-opt-hrp-r345-ok-p ()
+  (let* (;; 1. `r3ss`: both `bt` and `bf` lead with `h.refine`; cloned prefix ops MUST land AFTER `h.refine`.
+         (m-r3ss
+           (cat "(air-module m_r3ss"
+                " (func f ((n i64) (x val (fix))) -> (i64) (attrs (effects div) loop-opt)"
+                "  (block e ((n i64) (x val (fix))) (jump hdr (i 0) (i 0)))"
+                "  (block hdr ((st i64) (acc i64)) (attrs loop-header)"
+                "   (= (p i64) (l.add acc (i 1)))"
+                "   (= (c b1) (l.eq st (i 0))) (br c bt bf))"
+                "  (block bt () (= (r1 val) (h.refine x (fact fix)))"
+                "   (= (b1 i64) (l.val.bits r1)) (= (p1 i64) (l.add p b1))"
+                "   (= (d1 b1) (l.lt p1 n)) (br d1 bt_l (done p1)))"
+                "  (block bt_l () (jump hdr (i 1) p1))"
+                "  (block bf () (= (r2 val) (h.refine x (fact fix)))"
+                "   (= (b2 i64) (l.val.bits r2)) (= (p2 i64) (l.add p b2))"
+                "   (= (d2 b1) (l.lt p2 n)) (br d2 bf_l (done p2)))"
+                "  (block bf_l () (jump hdr (i 0) p2))"
+                "  (block done ((rv i64)) (ret rv))))"))
+         (r3 (xa-air-opt-hrp-run m-r3ss xa-air-opt-r3-state-split-fn nil))
+         (iv3t (if (car r3) (xa-air-opt-hrp-blk-iv (cdr r3) "bt") (vec)))
+         (iv3f (if (car r3) (xa-air-opt-hrp-blk-iv (cdr r3) "bf") (vec)))
+         (ok-r3 (and (car r3) (fx>= (vec-len iv3t) 3) (fx>= (vec-len iv3f) 3)
+                     (equal (str (xa-air-inst-op (vec-ref iv3t 0))) "h.refine")
+                     (equal (str (xa-air-inst-op (vec-ref iv3t 1))) "l.add")
+                     (equal (str (xa-air-inst-op (vec-ref iv3f 0))) "h.refine")
+                     (equal (str (xa-air-inst-op (vec-ref iv3f 1))) "l.add")))
+         ;; 2a. `r4-sink-b0-cmp` BOTH prepends (`tid` and `fid` lead with unrelated `h.refine`).
+         (m-r4-pre
+           (cat "(air-module m_r4p"
+                " (func f ((a i32) (b i32) (x val (fix))) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (x val (fix)))"
+                "   (= (sa i64) (l.sext (type i64) a)) (= (c2 b1) (l.eq sa (i 5)))"
+                "   (= (sb i64) (l.sext (type i64) b)) (= (c1 b1) (l.eq sb (i 0))) (br c1 bt bf))"
+                "  (block bt () (= (r1 val) (h.refine x (fact fix)))"
+                "   (= (v1 i64) (l.select c2 sa (i 1))) (ret v1))"
+                "  (block bf () (= (r2 val) (h.refine x (fact fix)))"
+                "   (= (v2 i64) (l.select c2 sa (i 2))) (ret v2))))"))
+         (r4p (xa-air-opt-hrp-run m-r4-pre xa-air-opt-r4-sink-b0-cmp-fn nil))
+         (iv4t (if (car r4p) (xa-air-opt-hrp-blk-iv (cdr r4p) "bt") (vec)))
+         (iv4f (if (car r4p) (xa-air-opt-hrp-blk-iv (cdr r4p) "bf") (vec)))
+         (ok-4p (and (car r4p) (fx>= (vec-len iv4t) 4) (fx>= (vec-len iv4f) 4)
+                     (equal (str (xa-air-inst-op (vec-ref iv4t 0))) "h.refine")
+                     (equal (str (xa-air-inst-op (vec-ref iv4t 1))) "l.sext")
+                     (equal (str (xa-air-inst-op (vec-ref iv4f 0))) "h.refine")
+                     (equal (str (xa-air-inst-op (vec-ref iv4f 1))) "l.sext")))
+         ;; 2b. `r4` `tid` pinned-use guard (`bt` leads with `(h.refine sa (fact nonzero))` -> MUST NOT sink).
+         (m-r4-gt
+           (cat "(air-module m_r4gt"
+                " (func f ((a i32) (b i32)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32))"
+                "   (= (sa i64) (l.sext (type i64) a)) (= (c2 b1) (l.eq sa (i 5)))"
+                "   (= (sb i64) (l.sext (type i64) b)) (= (c1 b1) (l.eq sb (i 0))) (br c1 bt bf))"
+                "  (block bt () (= (rs i64) (h.refine sa (fact nonzero)))"
+                "   (= (v1 i64) (l.select c2 rs (i 1))) (ret v1))"
+                "  (block bf () (= (v2 i64) (l.select c2 sa (i 2))) (ret v2))))"))
+         (r4gt (xa-air-opt-hrp-run m-r4-gt xa-air-opt-r4-sink-b0-cmp-fn nil))
+         (ok-4gt (and (car r4gt) (fx= (vec-len (xa-air-opt-hrp-blk-iv (cdr r4gt) "e")) 4)))
+         ;; 2c. `r4` `fid` pinned-use guard (`bf` leads with `(h.refine sa (fact nonzero))` -> MUST NOT sink).
+         (m-r4-gf
+           (cat "(air-module m_r4gf"
+                " (func f ((a i32) (b i32)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32))"
+                "   (= (sa i64) (l.sext (type i64) a)) (= (c2 b1) (l.eq sa (i 5)))"
+                "   (= (sb i64) (l.sext (type i64) b)) (= (c1 b1) (l.eq sb (i 0))) (br c1 bt bf))"
+                "  (block bt () (= (v1 i64) (l.select c2 sa (i 1))) (ret v1))"
+                "  (block bf () (= (rs i64) (h.refine sa (fact nonzero)))"
+                "   (= (v2 i64) (l.select c2 rs (i 2))) (ret v2))))"))
+         (r4gf (xa-air-opt-hrp-run m-r4-gf xa-air-opt-r4-sink-b0-cmp-fn nil))
+         (ok-4gf (and (car r4gf) (fx= (vec-len (xa-air-opt-hrp-blk-iv (cdr r4gf) "e")) 4)))
+         ;; 3a. `r5ua` prepend: cold block leads with unrelated `h.refine` -> remat `l.shl` lands AFTER `h.refine`.
+         (m-r5-pre
+           (cat "(air-module m_r5p"
+                " (func f ((a i32) (b i32) (c b1) (p val (fix))) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1) (p val (fix)))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (sum i64) (l.add sa sb)) (= (s i64) (l.sar sum (i 3))) (br c hot cld))"
+                "  (block hot () (ret s))"
+                "  (block cld () (attrs cold) (= (rp val) (h.refine p (fact fix)))"
+                "   (= (rb i64) (l.val.bits rp)) (= (o i64) (l.add sum rb)) (ret o))))"))
+         (r5p (xa-air-opt-hrp-run m-r5-pre xa-air-opt-r5-untag-affine-fn nil))
+         (iv5p (if (car r5p) (xa-air-opt-hrp-blk-iv (cdr r5p) "cld") (vec)))
+         (ok-5p (and (car r5p) (fx>= (vec-len iv5p) 3)
+                     (equal (str (xa-air-inst-op (vec-ref iv5p 0))) "h.refine")
+                     (equal (str (xa-air-inst-op (vec-ref iv5p 1))) "l.shl")))
+         ;; 3b. `r5ua` pinned-use guard: cold block leads with `(h.refine sum (fact nonzero))` -> MUST NOT remat `sum`.
+         (m-r5-pin
+           (cat "(air-module m_r5pin"
+                " (func f ((a i32) (b i32) (c b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (sum i64) (l.add sa sb)) (= (s i64) (l.sar sum (i 3))) (br c hot cld))"
+                "  (block hot () (ret s))"
+                "  (block cld () (attrs cold) (= (rs i64) (h.refine sum (fact nonzero))) (ret rs))))"))
+         (r5g (xa-air-opt-hrp-run m-r5-pin xa-air-opt-r5-untag-affine-fn nil))
+         (iv5g (if (car r5g) (xa-air-opt-hrp-blk-iv (cdr r5g) "cld") (vec)))
+         (ok-5g (and (car r5g) (fx= (vec-len iv5g) 1)
+                     (equal (str (xa-air-inst-op (vec-ref iv5g 0))) "h.refine"))))
+    (list (xa-air-opt-licm-st-check ok-r3 "hrp-r3ss-bt-bf-prepend")
+          (xa-air-opt-licm-st-check ok-4p "hrp-r4-tid-fid-prepend")
+          (xa-air-opt-licm-st-check ok-4gt "hrp-r4-tid-pinned-guard")
+          (xa-air-opt-licm-st-check ok-4gf "hrp-r4-fid-pinned-guard")
+          (xa-air-opt-licm-st-check ok-5p "hrp-r5ua-prepend")
+          (xa-air-opt-licm-st-check ok-5g "hrp-r5ua-pinned-guard"))))
+
+;; Pin `r9um`, `r10fm` (O(N) `pin-m` guard + prepend), and `r13sg` (`wg-df` guard, `sink-a-fb` prepend,
+;; `sink-s` guard, `ed1` prepend).
+(def- xa-air-opt-hrp-r91013-ok-p ()
+  (let* (;; 1a. `r9um` prepend: cold block leads with unrelated `h.refine` -> `rt = l.shl p 3` lands AFTER `h.refine`.
+         (m-r9-pre
+           (cat "(air-module m_r9p"
+                " (func f ((a i32) (b i32) (c b1) (c2 b1) (x val (fix))) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1) (c2 b1) (x val (fix))) (br c p1 p2))"
+                "  (block p1 () (= (ua i64) (l.sext (type i64) a)) (= (sa i64) (l.shl ua (i 3))) (jump m sa))"
+                "  (block p2 () (= (ub i64) (l.sext (type i64) b)) (= (sb i64) (l.shl ub (i 3))) (jump m sb))"
+                "  (block m ((p i64)) (= (u i64) (l.sar p (i 3))) (br c2 hot cld))"
+                "  (block hot () (ret u))"
+                "  (block cld () (attrs cold) (= (rx val) (h.refine x (fact fix)))"
+                "   (= (rb i64) (l.val.bits rx)) (= (o i64) (l.add p rb)) (ret o))))"))
+         (r9p (xa-air-opt-hrp-run m-r9-pre (lambda (fn) (car (xa-air-opt-r9-untag-mparam-cx fn nil))) nil))
+         (iv9p (if (car r9p) (xa-air-opt-hrp-blk-iv (cdr r9p) "cld") (vec)))
+         (ok-9p (and (car r9p) (fx>= (vec-len iv9p) 3)
+                     (equal (str (xa-air-inst-op (vec-ref iv9p 0))) "h.refine")
+                     (equal (str (xa-air-inst-op (vec-ref iv9p 1))) "l.shl")))
+         ;; 1b. `r9um` pinned-use guard: cold block leads with `(h.refine p (fact nonzero))` -> MUST NOT unbox `p`.
+         (m-r9-pin
+           (cat "(air-module m_r9pin"
+                " (func f ((a i32) (b i32) (c b1) (c2 b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1) (c2 b1)) (br c p1 p2))"
+                "  (block p1 () (= (ua i64) (l.sext (type i64) a)) (= (sa i64) (l.shl ua (i 3))) (jump m sa))"
+                "  (block p2 () (= (ub i64) (l.sext (type i64) b)) (= (sb i64) (l.shl ub (i 3))) (jump m sb))"
+                "  (block m ((p i64)) (= (u i64) (l.sar p (i 3))) (br c2 hot cld))"
+                "  (block hot () (ret u))"
+                "  (block cld () (attrs cold) (= (rp i64) (h.refine p (fact nonzero))) (ret rp))))"))
+         (r9g (xa-air-opt-hrp-run m-r9-pin (lambda (fn) (car (xa-air-opt-r9-untag-mparam-cx fn nil))) nil))
+         (ok-9g (and (car r9g) (xa-air-opt-hrp-blk-has-op-p (cdr r9g) "m" "l.sar")))
+         ;; 2a. `r10fm` prepend: merge block leads with unrelated `h.refine` -> `l.shl` lands AFTER `h.refine`.
+         (m-r10-pre
+           (cat "(air-module m_r10p"
+                " (func f ((a i32) (b i32) (c b1) (x val (fix))) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1) (x val (fix))) (br c p1 p2))"
+                "  (block p1 () (= (ua i64) (l.sext (type i64) a)) (= (sa i64) (l.shl ua (i 3)))"
+                "   (= (fa val) (l.fix.word sa) (attr tag0 t)) (jump m fa))"
+                "  (block p2 () (= (ub i64) (l.sext (type i64) b)) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (fb val) (l.fix.word sb) (attr tag0 t)) (jump m fb))"
+                "  (block m ((p val)) (= (rx val) (h.refine x (fact fix)))"
+                "   (= (rb i64) (l.val.bits rx)) (= (vb i64) (l.val.bits p))"
+                "   (= (o i64) (l.add vb rb)) (ret o))))"))
+         (r10p (xa-air-opt-hrp-run m-r10-pre (lambda (fn) (car (xa-air-opt-r10-unbox-fix-mparam-cx fn nil))) nil))
+         (iv10p (if (car r10p) (xa-air-opt-hrp-blk-iv (cdr r10p) "m") (vec)))
+         (ok-10p (and (car r10p) (fx>= (vec-len iv10p) 2)
+                      (equal (str (xa-air-inst-op (vec-ref iv10p 0))) "h.refine")
+                      (equal (str (xa-air-inst-op (vec-ref iv10p 1))) "l.shl")))
+         ;; 2b. `r10fm` O(N) `pin-m` guard: merge block leads with `(h.refine p (fact fix))` -> MUST NOT unbox `p`.
+         (m-r10-pin
+           (cat "(air-module m_r10pin"
+                " (func f ((a i32) (b i32) (c b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1)) (br c p1 p2))"
+                "  (block p1 () (= (ua i64) (l.sext (type i64) a)) (= (sa i64) (l.shl ua (i 3)))"
+                "   (= (fa val) (l.fix.word sa) (attr tag0 t)) (jump m fa))"
+                "  (block p2 () (= (ub i64) (l.sext (type i64) b)) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (fb val) (l.fix.word sb) (attr tag0 t)) (jump m fb))"
+                "  (block m ((p val)) (= (rp val) (h.refine p (fact fix)))"
+                "   (= (vb i64) (l.val.bits p)) (= (vb2 i64) (l.val.bits rp))"
+                "   (= (o i64) (l.add vb vb2)) (ret o))))"))
+         (r10g (xa-air-opt-hrp-run m-r10-pin (lambda (fn) (car (xa-air-opt-r10-unbox-fix-mparam-cx fn nil))) nil))
+         (ok-10g (and (car r10g)
+                      (equal (str (xa-air-v-param-type (car (xa-air-blk-params (vec-ref (xa-air-fn-blocks (cdr r10g)) (get (xa-air-fn-blkidx (cdr r10g)) "m")))))) "val")))
+         ;; 3a. `r13sg` `sink-a-fb` prepend into `fb` leading with unrelated `h.refine`.
+         (m-13fb-p
+           (cat "(air-module m_13fbp"
+                " (func f ((v i64) (x val (fix))) -> (i64) (attrs loop-opt)"
+                "  (block e ((v i64) (x val (fix))) (jump b1))"
+                "  (block b1 () (attrs r3wg-done) (= (s i64) (l.shl v (i 3))) (= (a i64) (l.add (i 8) s))"
+                "   (= (c b1) (l.ult a (i 100))) (br c tb fb))"
+                "  (block tb () (ret v))"
+                "  (block fb () (attrs cold r3wg-done) (= (rx val) (h.refine x (fact fix)))"
+                "   (= (o i64) (l.add a (i 1))) (ret o))))"))
+         (r13a (xa-air-opt-hrp-run m-13fb-p xa-air-opt-r13-scale-guard-fn nil))
+         (iv13a (if (car r13a) (xa-air-opt-hrp-blk-iv (cdr r13a) "fb") (vec)))
+         (ok-13a (and (car r13a) (fx>= (vec-len iv13a) 3)
+                      (equal (str (xa-air-inst-op (vec-ref iv13a 0))) "h.refine")
+                      (equal (str (xa-air-inst-op (vec-ref iv13a 1))) "l.add")))
+         ;; 3b. `r13sg` `wg-df` pinned-use guard on `fb`: `fb` leads with `(h.refine a (fact nonzero))`.
+         (m-13fb-g
+           (cat "(air-module m_13fbg"
+                " (func f ((v i64)) -> (i64) (attrs loop-opt)"
+                "  (block e ((v i64)) (jump b1))"
+                "  (block b1 () (attrs r3wg-done) (= (s i64) (l.shl v (i 3))) (= (a i64) (l.add (i 8) s))"
+                "   (= (c b1) (l.ult a (i 100))) (br c tb fb))"
+                "  (block tb () (ret v))"
+                "  (block fb () (attrs cold r3wg-done) (= (ra i64) (h.refine a (fact nonzero))) (ret ra))))"))
+         (r13b (xa-air-opt-hrp-run m-13fb-g xa-air-opt-r13-scale-guard-fn nil))
+         (ok-13b (and (car r13b) (fx= (vec-len (xa-air-opt-hrp-blk-iv (cdr r13b) "fb")) 1)))
+         ;; 3c. `r13sg` `ed1` `sink-s` prepend into `tb` leading with unrelated `h.refine`.
+         (m-13tb-p
+           (cat "(air-module m_13tbp"
+                " (func f ((v i64) (x val (fix))) -> (i64) (attrs loop-opt)"
+                "  (block e ((v i64) (x val (fix))) (jump b1))"
+                "  (block b1 () (= (s i64) (l.shl v (i 3))) (= (a i64) (l.add (i 8) s))"
+                "   (= (c b1) (l.ult a (i 100))) (br c tb fb))"
+                "  (block tb () (= (rx val) (h.refine x (fact fix)))"
+                "   (= (o i64) (l.add s (i 1))) (ret o))"
+                "  (block fb () (attrs cold r3wg-done) (ret v))))"))
+         (r13c (xa-air-opt-hrp-run m-13tb-p xa-air-opt-r13-scale-guard-fn nil))
+         (iv13c (if (car r13c) (xa-air-opt-hrp-blk-iv (cdr r13c) "tb") (vec)))
+         (ok-13c (and (car r13c) (fx>= (vec-len iv13c) 3)
+                      (equal (str (xa-air-inst-op (vec-ref iv13c 0))) "h.refine")
+                      (equal (str (xa-air-inst-op (vec-ref iv13c 1))) "l.shl")))
+         ;; 3d. `r13sg` `sink-s` pinned-use guard on `tb`: `tb` leads with `(h.refine s (fact nonzero))`.
+         (m-13tb-g
+           (cat "(air-module m_13tbg"
+                " (func f ((v i64)) -> (i64) (attrs loop-opt)"
+                "  (block e ((v i64)) (jump b1))"
+                "  (block b1 () (= (s i64) (l.shl v (i 3))) (= (a i64) (l.add (i 8) s))"
+                "   (= (c b1) (l.ult a (i 100))) (br c tb fb))"
+                "  (block tb () (= (rs i64) (h.refine s (fact nonzero))) (ret rs))"
+                "  (block fb () (attrs cold r3wg-done) (ret v))))"))
+         (r13d (xa-air-opt-hrp-run m-13tb-g xa-air-opt-r13-scale-guard-fn nil))
+         (ok-13d (and (car r13d) (fx= (vec-len (xa-air-opt-hrp-blk-iv (cdr r13d) "tb")) 1))))
+    (list (xa-air-opt-licm-st-check ok-9p "hrp-r9um-prepend")
+          (xa-air-opt-licm-st-check ok-9g "hrp-r9um-pinned-guard")
+          (xa-air-opt-licm-st-check ok-10p "hrp-r10fm-prepend")
+          (xa-air-opt-licm-st-check ok-10g "hrp-r10fm-pinned-guard")
+          (xa-air-opt-licm-st-check ok-13a "hrp-r13sg-sink-a-fb-prepend")
+          (xa-air-opt-licm-st-check ok-13b "hrp-r13sg-wg-df-pinned-guard")
+          (xa-air-opt-licm-st-check ok-13c "hrp-r13sg-sink-s-tb-prepend")
+          (xa-air-opt-licm-st-check ok-13d "hrp-r13sg-sink-s-pinned-guard"))))
+
+;; Pin R8 batched planner/indexer soundness guards (`sunk-m`, `pin-m`, `sn==1`, shared-target `sub-m`, `blk-ref`).
+(def- xa-air-opt-hrp-r8se-guards-a ()
+  (let* (;; 1. Forward chain (`sunk-m` guard): `entry` mask `a1` is shift operand of `b1`.
+         (m-cf
+           (cat "(air-module m_r8cf"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s1 i64) (l.shr w (i 3))) (= (a1 i64) (l.and s1 (i 255)))"
+                "   (= (c1 b1) (l.eq w (i 0))) (br c1 hot b1))"
+                "  (block hot () (ret w))"
+                "  (block b1 ()"
+                "   (= (s2 i64) (l.shr a1 (i 1))) (= (a2 i64) (l.and s2 (i 15)))"
+                "   (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 b2))"
+                "  (block hot2 () (ret w))"
+                "  (block b2 () (ret a2))))"))
+         (rcf (xa-air-opt-hrp-run m-cf xa-air-opt-r8-sink-extract-fn t))
+         (ok-cf (and (car rcf)
+                     (not (xa-air-opt-hrp-blk-has-op-p (cdr rcf) "entry" "l.shr"))
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rcf) "b1" "l.shr")))
+         ;; 2. Reverse chain (`pin-m` guard): dependent `b1` has lower block index than dominator `bdom`.
+         (m-cr
+           (cat "(air-module m_r8cr"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64)) (= (c0 b1) (l.eq w (i 0))) (br c0 hot bdom))"
+                "  (block b1 ()"
+                "   (= (s2 i64) (l.shr a1 (i 1))) (= (a2 i64) (l.and s2 (i 15)))"
+                "   (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 b2))"
+                "  (block bdom ()"
+                "   (= (s1 i64) (l.shr w (i 3))) (= (a1 i64) (l.and s1 (i 255)))"
+                "   (= (c1 b1) (l.eq w (i 2))) (br c1 hot3 b1))"
+                "  (block hot () (ret w)) (block hot2 () (ret w)) (block hot3 () (ret w))"
+                "  (block b2 () (ret a2))))"))
+         (rcr (xa-air-opt-hrp-run m-cr xa-air-opt-r8-sink-extract-fn t))
+         (ok-cr (and (car rcr)
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rcr) "bdom" "l.shr")
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rcr) "b2" "l.shr")))
+         ;; 3. Shift result `s` used elsewhere (`idx[sn] == 1` and terminator var indexing guard).
+         (m-sn
+           (cat "(air-module m_r8sn"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c hot mid))"
+                "  (block hot () (ret s))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (ret a))))"))
+         (rsn (xa-air-opt-hrp-run m-sn xa-air-opt-r8-sink-extract-fn t))
+         (ok-sn (and (car rsn) (xa-air-opt-hrp-blk-has-op-p (cdr rsn) "entry" "l.shr")))
+         ;; 4. Shared target block (`sub-m` merge guard): two pairs sink into one target `c1`.
+         (m-sh
+           (cat "(air-module m_r8sh"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s1 i64) (l.shr w (i 3))) (= (a1 i64) (l.and s1 (i 255)))"
+                "   (= (c1 b1) (l.eq w (i 0))) (br c1 hot mid))"
+                "  (block hot () (ret w))"
+                "  (block mid ()"
+                "   (= (s2 i64) (l.shr w (i 5))) (= (a2 i64) (l.and s2 (i 63)))"
+                "   (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (= (o i64) (l.add a1 a2)) (ret o))))"))
+         (rsh (xa-air-opt-hrp-run m-sh xa-air-opt-r8-sink-extract-fn t))
+         (ok-sh (and (car rsh)
+                     (not (xa-air-opt-hrp-blk-has-op-p (cdr rsh) "entry" "l.shr"))
+                     (not (xa-air-opt-hrp-blk-has-op-p (cdr rsh) "mid" "l.shr"))
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rsh) "c1" "l.shr")))
+         ;; 5. Terminator `blk-ref` edge argument use of `a` (`idx` terminator + `blk-ref` guard).
+         (m-tu
+           (cat "(air-module m_r8tu"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c (join a) mid))"
+                "  (block join ((v i64)) (ret v))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (= (o i64) (l.add a (i 1))) (ret o))))"))
+         (rtu (xa-air-opt-hrp-run m-tu xa-air-opt-r8-sink-extract-fn t))
+         (ok-tu (and (car rtu) (xa-air-opt-hrp-blk-has-op-p (cdr rtu) "entry" "l.shr"))))
+    (list (xa-air-opt-licm-st-check ok-cf "hrp-r8-chain-fwd")
+          (xa-air-opt-licm-st-check ok-cr "hrp-r8-chain-rev")
+          (xa-air-opt-licm-st-check ok-sn "hrp-r8-snuse")
+          (xa-air-opt-licm-st-check ok-sh "hrp-r8-shared")
+          (xa-air-opt-licm-st-check ok-tu "hrp-r8-termuse"))))
+
+;; Pin R8 `sw-arm` indexing and non-pinned instruction/param `frefs` guards (`an` and `sn`).
+(def- xa-air-opt-hrp-r8se-guards-b ()
+  (let* (;; 6. Terminator `sw-arm` edge argument use of `a` (`idx` `sw-arm` guard).
+         (m-sw
+           (cat "(air-module m_r8sw"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (k i64) (l.and w (i 3))) (switch k ((i 0) (join a)) (default mid)))"
+                "  (block join ((v i64)) (ret v))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (= (o i64) (l.add a (i 1))) (ret o))))"))
+         (rsw (xa-air-opt-hrp-run m-sw xa-air-opt-r8-sink-extract-fn t))
+         (ok-sw (and (car rsw) (xa-air-opt-hrp-blk-has-op-p (cdr rsw) "entry" "l.shr")))
+         ;; 7. Non-pinned instruction `(facts (len-of a))` (`frefs` guard for `an`).
+         (m-fnp
+           (cat "(air-module m_r8fnp"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c hot mid))"
+                "  (block hot () (= (k i64) (l.add w (i 1)) (facts (len-of a))) (ret k))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (ret a))))"))
+         (rfnp (xa-air-opt-hrp-run m-fnp xa-air-opt-r8-sink-extract-fn t))
+         (ok-fnp (and (car rfnp)
+                      (xa-air-opt-hrp-blk-has-op-p (cdr rfnp) "entry" "l.shr")
+                      (xa-air-opt-hrp-blk-has-op-p (cdr rfnp) "entry" "l.and")))
+         ;; 8. Block-param `((len-of a))` fact (`frefs` guard for `an`).
+         (m-fp
+           (cat "(air-module m_r8fp"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c (hot w) mid))"
+                "  (block hot ((v i64 ((len-of a)))) (ret v))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (ret a))))"))
+         (rfp (xa-air-opt-hrp-run m-fp xa-air-opt-r8-sink-extract-fn t))
+         (ok-fp (and (car rfp)
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rfp) "entry" "l.shr")
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rfp) "entry" "l.and")))
+         ;; 9. Non-pinned instruction `(facts (len-of s))` (`frefs` guard for `sn`).
+         (m-fnps
+           (cat "(air-module m_r8fnps"
+                " (func f ((w i64)) -> (i64) (attrs loop-opt noguard)"
+                "  (block entry ((w i64))"
+                "   (= (s i64) (l.shr w (i 3))) (= (a i64) (l.and s (i 255)))"
+                "   (= (c b1) (l.eq w (i 0))) (br c hot mid))"
+                "  (block hot () (= (k i64) (l.add w (i 1)) (facts (len-of s))) (ret k))"
+                "  (block mid () (= (c2 b1) (l.eq w (i 1))) (br c2 hot2 c1))"
+                "  (block hot2 () (ret w))"
+                "  (block c1 () (ret a))))"))
+         (rfnps (xa-air-opt-hrp-run m-fnps xa-air-opt-r8-sink-extract-fn t))
+         (ok-fnps (and (car rfnps)
+                       (xa-air-opt-hrp-blk-has-op-p (cdr rfnps) "entry" "l.shr")
+                       (xa-air-opt-hrp-blk-has-op-p (cdr rfnps) "entry" "l.and"))))
+    (list (xa-air-opt-licm-st-check ok-sw "hrp-r8-swuse")
+          (xa-air-opt-licm-st-check ok-fnp "hrp-r8-fact-np")
+          (xa-air-opt-licm-st-check ok-fp "hrp-r8-fact-param")
+          (xa-air-opt-licm-st-check ok-fnps "hrp-r8-fact-np-s"))))
+
+;; Pin R5 cold-remat dominance/fresh-seq guards (`dom-all-p` full walk, intra/inter-block `seq`)
+;; plus dense hot-prefix name collisions (`_r5us_`, `_r5hb_`, `_r5hs_`, `_r5ua_`) and depth-4 preflight.
+(def- xa-air-opt-hrp-r5ua-guards ()
+  (let* (;; 10. Sibling cold block not dominated by hot `l.sar` block (`dom-all-p` guard).
+         (m-nd
+           (cat "(air-module m_r5nd"
+                " (func f ((a i32) (b i32) (c b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (sum i64) (l.add sa sb)) (br c hot cld))"
+                "  (block hot () (= (s i64) (l.sar sum (i 3))) (ret s))"
+                "  (block cld () (attrs cold) (= (o i64) (l.add sum (i 1))) (ret o))))"))
+         (rnd (xa-air-opt-hrp-run m-nd xa-air-opt-r5-untag-affine-fn nil))
+         (ok-nd (and (car rnd) (not (xa-air-opt-hrp-blk-has-op-p (cdr rnd) "cld" "l.shl"))))
+         ;; 11. Mixed dominance: `cld_sib` (idx 1, non-dom) before `cld_dom` (idx 4, dom) -> `car ubs` is dom, `cadr ubs` is non-dom.
+         (m-md
+           (cat "(air-module m_r5md"
+                " (func f ((a i32) (b i32) (c1 b1) (c2 b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c1 b1) (c2 b1))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (sum i64) (l.add sa sb)) (br c1 hot cld_sib))"
+                "  (block cld_sib () (attrs cold) (= (o1 i64) (l.add sum (i 1))) (ret o1))"
+                "  (block hot () (= (s i64) (l.sar sum (i 3))) (br c2 done cld_dom))"
+                "  (block done () (ret s))"
+                "  (block cld_dom () (attrs cold) (= (o2 i64) (l.add sum (i 2))) (ret o2))))"))
+         (rmd (xa-air-opt-hrp-run m-md xa-air-opt-r5-untag-affine-fn nil))
+         (ok-md (and (car rmd)
+                     (not (xa-air-opt-hrp-blk-has-op-p (cdr rmd) "cld_sib" "l.shl"))
+                     (not (xa-air-opt-hrp-blk-has-op-p (cdr rmd) "cld_dom" "l.shl"))))
+         ;; 12. Two candidates rematerialized into ONE cold block (intra-block `seq` advance guard).
+         (m-two
+           (cat "(air-module m_r5two"
+                " (func f ((a i32) (b i32) (c b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (sum1 i64) (l.add sa sb)) (= (sum2 i64) (l.sub sa sb))"
+                "   (= (s1 i64) (l.sar sum1 (i 3))) (= (s2 i64) (l.sar sum2 (i 3)))"
+                "   (= (hs i64) (l.add s1 s2)) (br c hot cld))"
+                "  (block hot () (ret hs))"
+                "  (block cld () (attrs cold) (= (o i64) (l.add sum1 sum2)) (ret o))))"))
+         (rtwo (xa-air-opt-hrp-run m-two xa-air-opt-r5-untag-affine-fn nil))
+         (ok-two (and (car rtwo)
+                      (not (xa-air-opt-hrp-blk-has-op-p (cdr rtwo) "e" "l.sar"))
+                      (xa-air-opt-hrp-blk-has-op-p (cdr rtwo) "cld" "l.shl")))
+         ;; 13. Candidate rematerialized into TWO cold blocks (inter-block `seq` threading guard).
+         (m-mul
+           (cat "(air-module m_r5mul"
+                " (func f ((a i32) (b i32) (c1 b1) (c2 b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c1 b1) (c2 b1))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (sum i64) (l.add sa sb)) (= (s i64) (l.sar sum (i 3))) (br c1 m1 cld1))"
+                "  (block m1 () (br c2 hot cld2))"
+                "  (block hot () (ret s))"
+                "  (block cld1 () (attrs cold) (= (o1 i64) (l.add sum (i 1))) (ret o1))"
+                "  (block cld2 () (attrs cold) (= (o2 i64) (l.add sum (i 2))) (ret o2))))"))
+         (rmul (xa-air-opt-hrp-run m-mul xa-air-opt-r5-untag-affine-fn nil))
+         (ok-mul (and (car rmul)
+                      (not (xa-air-opt-hrp-blk-has-op-p (cdr rmul) "e" "l.sar"))
+                      (xa-air-opt-hrp-blk-has-op-p (cdr rmul) "cld1" "l.shl")
+                      (xa-air-opt-hrp-blk-has-op-p (cdr rmul) "cld2" "l.shl")))
+         ;; 14. Dense name collision across all 4 hot prefixes (`_r5us_`, `_r5hb_`, `_r5hs_`, `_r5ua_`) + depth-4 preflight.
+         (m-coll
+           (cat "(air-module m_r5coll"
+                " (func f ((n i64) (a i32) (b i32) (p val (fix (range -1000 1000)))) -> (i64) (attrs (effects div) loop-opt)"
+                "  (block e ((n i64) (a i32) (b i32) (p val (fix (range -1000 1000))))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (_r5us_0 i64) (l.xor n ua)) (= (_r5us_1 i64) (l.xor _r5us_0 ub))"
+                "   (= (_r5hb_0 i64) (l.xor _r5us_1 ua)) (= (_r5hb_1 i64) (l.xor _r5hb_0 ub))"
+                "   (= (_r5hs_0 i64) (l.xor _r5hb_1 ua)) (= (_r5hs_1 i64) (l.xor _r5hs_0 ub))"
+                "   (= (_r5ua_0 i64) (l.xor _r5hs_1 ua)) (= (_r5ua_1 i64) (l.xor _r5ua_0 ub))"
+                "   (jump hdr (i 0) _r5ua_1 p))"
+                "  (block hdr ((iv i64) (acc i64) (pv val (fix (range -1000 1000)))) (attrs loop-header)"
+                "   (= (c b1) (l.lt iv n)) (br c body done))"
+                "  (block body ()"
+                "   (= (vb i64) (l.val.bits pv)) (= (sh i64) (l.shl ua (i 4))) (= (sh2 i64) (l.shl ub (i 4)))"
+                "   (= (d1 i64) (l.add vb sh)) (= (d2 i64) (l.add d1 sh2))"
+                "   (= (d3 i64) (l.add d2 sh)) (= (d4 i64) (l.add d3 sh2))"
+                "   (= (sd4 i64) (l.sar d4 (i 3)))"
+                "   (= (t1 i64) (l.add vb sh)) (= (t2 i64) (l.add t1 sh2))"
+                "   (= (st2 i64) (l.sar t2 (i 3)))"
+                "   (= (o0 i64) (l.add sd4 st2)) (= (a1 i64) (l.add acc o0))"
+                "   (= (iv1 i64) (l.add iv (i 1))) (jump hdr iv1 a1 pv))"
+                "  (block done () (ret acc))))"))
+         (rcoll (xa-air-opt-hrp-run m-coll xa-air-opt-r5-untag-affine-fn nil))
+         (vtc (if (car rcoll) (xa-air-fn-valtbl (cdr rcoll)) (map)))
+         (ok-coll (and (car rcoll) (xa-air-opt-hrp-blk-has-op-p (cdr rcoll) "e" "l.val.bits")
+                       (has vtc "_r5hb_2") (has vtc "_r5hs_3") (has vtc "_r5us_4") (has vtc "_r5ua_5"))))
+    (list (xa-air-opt-licm-st-check ok-nd "hrp-r5-nondom")
+          (xa-air-opt-licm-st-check ok-md "hrp-r5-mixdom")
+          (xa-air-opt-licm-st-check ok-two "hrp-r5-two")
+          (xa-air-opt-licm-st-check ok-mul "hrp-r5-multi")
+          (xa-air-opt-licm-st-check ok-coll "hrp-r5-dense-coll-all4"))))
+
+;; Pin all remaining R5 hot-temp monotone cursor threading sites (`emit-d1` leaf/ua starts & return,
+;; `emit-sub` return, `rw-iv` r1-alloc & success carry, `rw-blks` per-block carry) plus per-block `hot-p`.
+(def- xa-air-opt-hrp-r5ua-cursor-hotp ()
+  (let* (;; 15. `emit-d1` return cursor (`n10a`): `x = ((sa + sb) + (sc + 8)) + sa`.
+         (m-d1
+           (cat "(air-module m_r5cd1"
+                " (func f ((a i32) (b i32) (c i32)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c i32))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b)) (= (uc i64) (l.sext (type i64) c))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3))) (= (sc i64) (l.shl uc (i 3)))"
+                "   (= (p1 i64) (l.add sa sb)) (= (p2 i64) (l.add sc (i 8)))"
+                "   (= (p3 i64) (l.add p1 p2)) (= (x i64) (l.add p3 sa))"
+                "   (= (s i64) (l.sar x (i 3))) (ret s))))"))
+         (rd1 (xa-air-opt-hrp-run m-d1 xa-air-opt-r5-untag-affine-fn nil))
+         (vtd1 (if (car rd1) (xa-air-fn-valtbl (cdr rd1)) (map)))
+         (ok-d1 (and (car rd1) (not (xa-air-opt-hrp-blk-has-op-p (cdr rd1) "e" "l.sar"))
+                     (has vtd1 "_r5ua_0") (has vtd1 "_r5ua_1") (has vtd1 "_r5ua_2")))
+         ;; 16. `emit-sub` return cursor (`n10b`): `x = (sa + sb) + (sc + 16)`.
+         (m-sub
+           (cat "(air-module m_r5csub"
+                " (func f ((a i32) (b i32) (c i32)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c i32))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b)) (= (uc i64) (l.sext (type i64) c))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3))) (= (sc i64) (l.shl uc (i 3)))"
+                "   (= (p1 i64) (l.add sa sb)) (= (p2 i64) (l.add sc (i 16)))"
+                "   (= (x i64) (l.add p1 p2)) (= (s i64) (l.sar x (i 3))) (ret s))))"))
+         (rsub (xa-air-opt-hrp-run m-sub xa-air-opt-r5-untag-affine-fn nil))
+         (vtsub (if (car rsub) (xa-air-fn-valtbl (cdr rsub)) (map)))
+         (ok-sub (and (car rsub) (not (xa-air-opt-hrp-blk-has-op-p (cdr rsub) "e" "l.sar"))
+                      (has vtsub "_r5ua_0") (has vtsub "_r5ua_1")))
+         ;; 17. `rw-iv` success carry (`n11`): two same-block candidates `x1=(sa+sb)+sc`, `x2=(sb-sc)+sa`.
+         (m-iv
+           (cat "(air-module m_r5civ"
+                " (func f ((a i32) (b i32) (c i32)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c i32))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b)) (= (uc i64) (l.sext (type i64) c))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3))) (= (sc i64) (l.shl uc (i 3)))"
+                "   (= (p1 i64) (l.add sa sb)) (= (x1 i64) (l.add p1 sc))"
+                "   (= (p2 i64) (l.sub sb sc)) (= (x2 i64) (l.add p2 sa))"
+                "   (= (s1 i64) (l.sar x1 (i 3))) (= (s2 i64) (l.sar x2 (i 3)))"
+                "   (= (o i64) (l.add s1 s2)) (ret o))))"))
+         (riv (xa-air-opt-hrp-run m-iv xa-air-opt-r5-untag-affine-fn nil))
+         (vtiv (if (car riv) (xa-air-fn-valtbl (cdr riv)) (map)))
+         (ok-iv (and (car riv) (not (xa-air-opt-hrp-blk-has-op-p (cdr riv) "e" "l.sar"))
+                     (has vtiv "_r5ua_0") (has vtiv "_r5ua_1")))
+         ;; 18. `rw-blks` per-block carry (`n12`): same pair with second `l.sar` in successor block `b2`.
+         (m-blks
+           (cat "(air-module m_r5cblks"
+                " (func f ((a i32) (b i32) (c i32) (k b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c i32) (k b1))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b)) (= (uc i64) (l.sext (type i64) c))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3))) (= (sc i64) (l.shl uc (i 3)))"
+                "   (= (p1 i64) (l.add sa sb)) (= (x1 i64) (l.add p1 sc))"
+                "   (= (p2 i64) (l.sub sb sc)) (= (x2 i64) (l.add p2 sa))"
+                "   (= (s1 i64) (l.sar x1 (i 3))) (br k b2 alt))"
+                "  (block alt () (ret s1))"
+                "  (block b2 () (= (s2 i64) (l.sar x2 (i 3))) (= (o i64) (l.add s1 s2)) (ret o))))"))
+         (rblks (xa-air-opt-hrp-run m-blks xa-air-opt-r5-untag-affine-fn nil))
+         (vtblks (if (car rblks) (xa-air-fn-valtbl (cdr rblks)) (map)))
+         (ok-blks (and (car rblks)
+                       (not (xa-air-opt-hrp-blk-has-op-p (cdr rblks) "e" "l.sar"))
+                       (not (xa-air-opt-hrp-blk-has-op-p (cdr rblks) "b2" "l.sar"))
+                       (has vtblks "_r5ua_0") (has vtblks "_r5ua_1")))
+         ;; 19. Per-block `hot-p` guard (`n5`): cold-block `l.sar` whose operand has one hot use in sibling block.
+         (m-hp
+           (cat "(air-module m_r5hotp"
+                " (func f ((a i32) (b i32) (c b1)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c b1))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3)))"
+                "   (= (sum i64) (l.add sa sb)) (br c hot cld))"
+                "  (block hot () (= (o i64) (l.add sum (i 1))) (ret o))"
+                "  (block cld () (attrs cold) (= (s i64) (l.sar sum (i 3))) (ret s))))"))
+         (rhp (xa-air-opt-hrp-run m-hp xa-air-opt-r5-untag-affine-fn nil))
+         (ok-hp (and (car rhp)
+                     (xa-air-opt-hrp-blk-has-op-p (cdr rhp) "cld" "l.sar")
+                     (not (xa-air-opt-hrp-blk-has-op-p (cdr rhp) "cld" "l.shl"))))
+         ;; 20. `rw-iv` right-alloc carry (`n11_r0`): `x1=(sa+sb)+(sc+16)`, `x2=(sb-sc)+sa`.
+         (m-ivr1
+           (cat "(air-module m_r5civr1"
+                " (func f ((a i32) (b i32) (c i32)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c i32))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b)) (= (uc i64) (l.sext (type i64) c))"
+                "   (= (sa i64) (l.shl ua (i 3))) (= (sb i64) (l.shl ub (i 3))) (= (sc i64) (l.shl uc (i 3)))"
+                "   (= (p1 i64) (l.add sa sb)) (= (p2 i64) (l.add sc (i 16))) (= (x1 i64) (l.add p1 p2))"
+                "   (= (p3 i64) (l.sub sb sc)) (= (x2 i64) (l.add p3 sa))"
+                "   (= (s1 i64) (l.sar x1 (i 3))) (= (s2 i64) (l.sar x2 (i 3)))"
+                "   (= (o i64) (l.add s1 s2)) (ret o))))"))
+         (rivr1 (xa-air-opt-hrp-run m-ivr1 xa-air-opt-r5-untag-affine-fn nil))
+         (vtivr1 (if (car rivr1) (xa-air-fn-valtbl (cdr rivr1)) (map)))
+         (ok-ivr1 (and (car rivr1) (not (xa-air-opt-hrp-blk-has-op-p (cdr rivr1) "e" "l.sar"))
+                       (has vtivr1 "_r5ua_0") (has vtivr1 "_r5ua_1") (has vtivr1 "_r5ua_2")))
+         ;; 21. `emit-d1` leaf/ua starts (`e_d1_r1_start`, `e_d1_ua_start`): `x=((a4+b4)+c4)+sd`.
+         (m-d1ls
+           (cat "(air-module m_r5cd1ls"
+                " (func f ((a i32) (b i32) (c i32) (d i32)) -> (i64) (attrs loop-opt)"
+                "  (block e ((a i32) (b i32) (c i32) (d i32))"
+                "   (= (ua i64) (l.sext (type i64) a)) (= (ub i64) (l.sext (type i64) b))"
+                "   (= (uc i64) (l.sext (type i64) c)) (= (ud i64) (l.sext (type i64) d))"
+                "   (= (a4 i64) (l.shl ua (i 4))) (= (b4 i64) (l.shl ub (i 4)))"
+                "   (= (c4 i64) (l.shl uc (i 4))) (= (sd i64) (l.shl ud (i 3)))"
+                "   (= (p1 i64) (l.add a4 b4)) (= (p2 i64) (l.add p1 c4)) (= (x i64) (l.add p2 sd))"
+                "   (= (s i64) (l.sar x (i 3))) (ret s))))"))
+         (rd1ls (xa-air-opt-hrp-run m-d1ls xa-air-opt-r5-untag-affine-fn nil))
+         (vtd1ls (if (car rd1ls) (xa-air-fn-valtbl (cdr rd1ls)) (map)))
+         (ok-d1ls (and (car rd1ls) (not (xa-air-opt-hrp-blk-has-op-p (cdr rd1ls) "e" "l.sar"))
+                       (has vtd1ls "_r5us_0") (has vtd1ls "_r5us_1") (has vtd1ls "_r5us_3"))))
+    (list (xa-air-opt-licm-st-check ok-d1 "hrp-r5-cursor-d1-ret")
+          (xa-air-opt-licm-st-check ok-sub "hrp-r5-cursor-sub-ret")
+          (xa-air-opt-licm-st-check ok-iv "hrp-r5-cursor-rwiv")
+          (xa-air-opt-licm-st-check ok-blks "hrp-r5-cursor-rwblks")
+          (xa-air-opt-licm-st-check ok-hp "hrp-r5-hotp")
+          (xa-air-opt-licm-st-check ok-ivr1 "hrp-r5-cursor-rwiv-r1-alloc")
+          (xa-air-opt-licm-st-check ok-d1ls "hrp-r5-cursor-d1-leaf-starts"))))
+
+;; Verify that ALL hardened `-O2` AIR-L sinking/hoisting/remat/unboxing passes preserve the AIR
+;; verifier invariant that pinned `h.refine` ops stay strictly in the leading prefix of their block
+;; and that fact-only SSA dependencies (`len-of`/`len-lin`) are never broken.
+(def xa-air-opt-hrefine-prefix-selftest ()
+  (let* ((m-w154-dep
+           (cat "(air-module m_hrp1\n"
+                "  (func f ((w i64) (p val (fix))) -> (val)\n"
+                "    (attrs loop-opt)\n"
+                "    (block entry ((w i64) (p val (fix)))\n"
+                "      (= (r1 val) (l.fix.word w) (attr tag0 t))\n"
+                "      (= (c b1) (l.eq w (i 0)))\n"
+                "      (br c hot c1))\n"
+                "    (block hot () (ret p))\n"
+                "    (block c1 () (attrs cold)\n"
+                "      (= (r2 val) (h.refine r1 (fact fix)) (facts fix))\n"
+                "      (ret r2))))\n"))
+         (ok1 (car (xa-air-opt-hrp-run m-w154-dep xa-air-opt-w154-fn nil)))
+         (m-w154-indep
+           (cat "(air-module m_hrp2\n"
+                "  (func f ((w i64) (p val (fix))) -> (i64)\n"
+                "    (attrs loop-opt)\n"
+                "    (block entry ((w i64) (p val (fix)))\n"
+                "      (= (z i64) (l.add w (i 7)))\n"
+                "      (= (c b1) (l.eq w (i 0)))\n"
+                "      (br c hot c1))\n"
+                "    (block hot () (ret w))\n"
+                "    (block c1 () (attrs cold)\n"
+                "      (= (rp val) (h.refine p (fact fix)) (facts fix))\n"
+                "      (= (b i64) (l.val.bits rp))\n"
+                "      (= (s i64) (l.add b z)) (ret s))))\n"))
+         (r2 (xa-air-opt-hrp-run m-w154-indep xa-air-opt-w154-fn nil))
+         (iv2 (if (car r2) (xa-air-opt-hrp-blk-iv (cdr r2) "c1") (vec)))
+         (ok2 (and (car r2) (fx>= (vec-len iv2) 3)
+                   (equal (str (xa-air-inst-op (vec-ref iv2 0))) "h.refine")
+                   (equal (str (xa-air-inst-op (vec-ref iv2 1))) "l.add")))
+         (ins-rf (xa-air-mk-inst (list (list "d0" "val")) "h.refine"
+                   (list (xa-air-vop "v0") (list 'imm-fact (list "len-of" "pv0")))
+                   (list (list "len-lin" 0 (list 1 "fv0"))) nil nil))
+         (blk-rf (vec (xa-air-mk-blk 0 "b0" nil (vec ins-rf) nil nil)))
+         (pvm (xa-air-r1-pinned-vars (vec ins-rf) 0 1 (map)))
+         (ok4 (and (xa-air-r1-blk-pinned-uses-p blk-rf 0 "v0")
+                   (xa-air-r1-blk-pinned-uses-p blk-rf 0 "pv0")
+                   (not (xa-air-r1-blk-pinned-uses-p blk-rf 0 "other"))
+                   (xa-air-r1-blk-pinned-uses-any-p blk-rf 0 (put (map) "pv0" t))
+                   (not (xa-air-r1-blk-pinned-uses-any-p blk-rf 0 (put (map) "other" t)))
+                   (has pvm "v0") (has pvm "pv0") (has pvm "fv0") (not (has pvm "other")))))
+    (xa-air-opt-licm-st-fails
+      (append
+        (list (xa-air-opt-licm-st-check ok1 "hrefine-prefix-w154-no-sink-pinned-use")
+              (xa-air-opt-licm-st-check ok2 "hrefine-prefix-w154-sink-after-refine")
+              (xa-air-opt-licm-st-check (xa-air-opt-hrp-r8se-ok-p) "hrefine-prefix-r8se-guards-and-prepend")
+              (xa-air-opt-licm-st-check ok4 "hrefine-prefix-pinned-uses-and-vars-index")
+              (xa-air-opt-licm-st-check (xa-air-opt-hrp-r1-ok-p) "hrefine-prefix-r1-frefs-and-pinned"))
+        (append (xa-air-opt-hrp-shs-hoist-ok-p)
+          (append (xa-air-opt-hrp-r345-ok-p)
+            (append (xa-air-opt-hrp-r91013-ok-p)
+              (append (xa-air-opt-hrp-r8se-guards-a)
+                (append (xa-air-opt-hrp-r8se-guards-b)
+                  (append (xa-air-opt-hrp-r5ua-guards) (xa-air-opt-hrp-r5ua-cursor-hotp))))))))
+      nil)))
+

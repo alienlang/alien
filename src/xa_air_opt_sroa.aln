@@ -2627,7 +2627,7 @@
   (if (fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) sub-m chg)
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
            (r (xa-air-r8-lrcse-drop-iv iv 0 (vec-len iv) rm lvar-m sub-m nil nil))
-           (iv1 (if (fx= b 0) (xa-air-list-to-vec (xa-append-fast h-ins (xa-be-x64-vec-to-list (nth 0 r)))) (nth 0 r)))
+           (iv1 (if (fx= b 0) (xa-air-r1-prepend-vec h-ins (nth 0 r) 0 (vec-len (nth 0 r)) nil) (nth 0 r)))
            (nbk (if (or (fx= b 0) (nth 2 r))
                   (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
       (xa-air-r8-lrcse-drop-blks blks (fx+ b 1) nb rm lvar-m h-ins (nth 1 r) (cons nbk acc) (or chg (nth 2 r))))))

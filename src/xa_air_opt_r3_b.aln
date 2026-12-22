@@ -974,9 +974,11 @@
 ;; Map redundant `(l.val.bits p)` dsts in `ds` to `kn`.
 (def- xa-air-r3us-hvb-subs (ds kn sub-m) (if (null ds) sub-m (let ((dn (car (cdr (car ds))))) (xa-air-r3us-hvb-subs (cdr ds) kn (if (equal dn kn) sub-m (put sub-m dn (xa-air-vop kn)))))))
 ;; Apply hoisted/CSE'd `(l.val.bits p)` edits across `blocks`.
-(def- xa-air-r3us-hvb-apply ((blocks vec) (b i64) (nb i64) prep-m sub-m drop-m acc) (if (fx>= b nb) (xa-air-list-to-vec (reverse acc)) (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (pr (get prep-m b)) (kept (xa-air-r3us-hvb-flt iv 0 (vec-len iv) sub-m drop-m nil))) (xa-air-r3us-hvb-apply blocks (fx+ b 1) nb prep-m sub-m drop-m (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec (if (null pr) kept (xa-append-fast (reverse pr) kept))) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc)))))
+(def- xa-air-r3us-hvb-apply ((blocks vec) (b i64) (nb i64) prep-m sub-m drop-m acc) (if (fx>= b nb) (xa-air-list-to-vec (reverse acc)) (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (pr (get prep-m b)) (kept (xa-air-r3us-hvb-flt iv 0 (vec-len iv) sub-m drop-m nil))) (xa-air-r3us-hvb-apply blocks (fx+ b 1) nb prep-m sub-m drop-m (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec (if (null pr) kept (xa-air-r1-prepend-list (reverse pr) kept))) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc)))))
 ;; Filter out hoisted or CSE'd `(l.val.bits p)` instructions.
 (def- xa-air-r3us-hvb-flt ((iv vec) (i i64) (n i64) sub-m drop-m acc) (if (fx>= i n) (reverse acc) (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) ""))) (xa-air-r3us-hvb-flt iv (fx+ i 1) n sub-m drop-m (if (or (has sub-m dn) (has drop-m dn)) acc (cons ins acc))))))
+;; Public `(l.val.bits p)` hoist/CSE entry (never across exit calls or safepoints).
+(def xa-air-r3us-hoist-vb-fn (fn) (xa-air-r3us-hoist-vb-ex fn nil nil))
 ;; Internal Pass 1 entry reusing optional precomputed `(pri0 hm0)`: `l.val.bits` hoist, multi-latch `uiv2`, and `shl3` unwrap.
 (def- xa-air-opt-r3-ml-unbox-iv-ex (fn pri0 hm0) (if (not (xa-air-opt-loop-enabled-p fn)) fn (let* ((f1 (xa-air-r3us-hoist-vb-ex fn pri0 hm0)) (b1 (xa-air-fn-blocks f1)) (nb1 (vec-len b1)) (f2a (if (or (xa-air-opt-sf-has-uiv-cand-p b1 1 nb1) (xa-air-opt-sf-has-join-val-p b1 1 nb1)) (car (xa-air-opt-uiv2-fn-ex f1)) f1)) (f2 (if (or (eq f2a f1) (fx> (xa-air-r3ml-scan-blks (xa-air-fn-blocks f2a) 0 (vec-len (xa-air-fn-blocks f2a)) 'uivx 0) 0)) f1 f2a))) (xa-air-r3us-rounds (if (eq f2 f1) f1 (xa-air-opt-l-fn-core f2)) 3))))
 ;; Public Pass 1 entry: safepoint-free `l.val.bits` hoist, multi-latch `uiv2` (skipping `call.rt` rebox `uiv2xv_`), and `shl3` unwrap.
@@ -1075,7 +1077,7 @@
   (if (fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) ht-ed hf-ed)
     (let* ((blk (vec-ref blocks b)) (iv0 (xa-air-blk-insts blk)) (tm0 (xa-air-blk-term blk)) (h (vec-ref st 0)) (bt (vec-ref st 2)) (bf (vec-ref st 4))
            (lsm (cond ((has (vec-ref st 10) b) (vec-ref st 16)) ((has (vec-ref st 11) b) (vec-ref st 17)) (t nil)))
-           (iv0b (cond ((fx= b h) (xa-air-list-to-vec (list (vec-ref iv0 (fx- (vec-len iv0) 1))))) ((and (fx= b bt) (pairp (vec-ref st 23))) (xa-air-list-to-vec (xa-append-fast (vec-ref st 23) (reverse (xa-air-opt-gvn-prefix iv0 0 (vec-len iv0) nil))))) ((and (fx= b bf) (pairp (vec-ref st 24))) (xa-air-list-to-vec (xa-append-fast (vec-ref st 24) (reverse (xa-air-opt-gvn-prefix iv0 0 (vec-len iv0) nil))))) (t iv0)))
+           (iv0b (cond ((fx= b h) (xa-air-list-to-vec (list (vec-ref iv0 (fx- (vec-len iv0) 1))))) ((and (fx= b bt) (pairp (vec-ref st 23))) (xa-air-r1-prepend-vec (vec-ref st 23) iv0 0 (vec-len iv0) nil)) ((and (fx= b bf) (pairp (vec-ref st 24))) (xa-air-r1-prepend-vec (vec-ref st 24) iv0 0 (vec-len iv0) nil)) (t iv0)))
            (iv1 (if (null lsm) iv0b (xa-air-opt-subst-insts-if-changed iv0b 0 (vec-len iv0b) lsm))) (tm1 (if (or (null tm0) (null lsm)) tm0 (xa-air-opt-subst-term tm0 lsm)))
            (tr (cond ((fx= b h) (let ((hvs (xa-air-sroa-param-vars (xa-air-blk-params blk) nil))) (list (xa-air-mk-term "br" (list (car (xa-air-term-args tm0)) (xa-air-bref (vec-ref st 3) (xa-air-r3ss-flt hvs 0 (vec-ref st 12) nil nil)) (xa-air-bref (vec-ref st 5) (xa-air-r3ss-flt hvs 0 (vec-ref st 13) nil nil))) (xa-air-term-src tm0) (xa-air-term-attrs tm0)) ht-ed hf-ed)))
                      ((null tm1) (list nil ht-ed hf-ed)) (t (let ((rr (xa-air-r3ss-rw-ops (xa-air-term-args tm1) b st ht-ed hf-ed nil))) (list (xa-air-mk-term (xa-air-term-op tm1) (nth 0 rr) (xa-air-term-src tm1) (xa-air-term-attrs tm1)) (nth 1 rr) (nth 2 rr))))))
@@ -1145,7 +1147,7 @@
                  (hit (xa-air-r3ss-scan hdrs fn blocks nb preds-m hm bi idom pc rn it frefs def-m ucnt-m sw2 dm vt)))
             (if (null hit) fn (xa-air-r3ss-rounds (xa-air-r3ss-elim-inv hit 4) (fx- rem 1)))))))))
 ;; Public Pass 2 entry: state-machine loop-header dispatch splitting (gated off under -Os / wasm-compact).
-(def- xa-air-opt-r3-state-split-fn (fn)
+(def xa-air-opt-r3-state-split-fn (fn)
   (let ((at (xa-air-fn-attrs fn)))
     (if (or (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact"))
       fn (xa-air-r3ss-rounds (xa-air-r3ss-elim-inv fn 4) 4))))

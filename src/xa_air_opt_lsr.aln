@@ -1806,3 +1806,153 @@
           (map-fold (lambda (m k _v)
                       (if (and (not (has base k)) (xa-air-pwf-live-at-p k rb da)) (put m k t) m))
             acc s))))))
+
+;;; ============================================================================
+;;; R18 Loop-Header `(l.shl p (i 3))` Sinking (strictly O(N) per round)
+;;; ============================================================================
+
+;; Zero-alloc O(n) precheck: true iff `iv[i..n)` contains any `l.shl` instruction.
+(def- xa-air-shs-has-shl3-p ((iv vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (xa-r23-op (vec-ref iv i)) "l.shl") t)
+    (t (xa-air-shs-has-shl3-p iv (fx+ i 1) n))))
+
+;; Build an O(1)-lookup `!map` of block-parameter names in `ps`.
+(def- xa-air-shs-pset (ps (m !map)) -> !map
+  (if (null ps) m (xa-air-shs-pset (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
+
+;; Record every variable referenced in operand worklist `wl` (`var`, `blk-ref`, `sw-arm`) into `!map` `m`.
+(def- xa-air-shs-mark-ops (wl (m !map)) -> !map
+  (if (null wl) m
+    (let* ((a (car wl)) (r (cdr wl)) (tg (if (pairp a) (xa-air-v-op-tag a) nil)))
+      (cond
+        ((eq tg 'var) (xa-air-shs-mark-ops r (put m (xa-air-v-op-arg1 a) t)))
+        ((eq tg 'blk-ref) (xa-air-shs-mark-ops (xa-append-fast (xa-air-v-op-arg2 a) r) m))
+        ((eq tg 'sw-arm) (xa-air-shs-mark-ops (cons (nth 2 a) r) m))
+        (t (xa-air-shs-mark-ops r m))))))
+
+;; Backward O(N) header scan tracking suffix+terminator uses in `!map` `used`; returns earliest eligible `(dn . pv)`.
+(def- xa-air-shs-hdr-rev ((iv vec) (i i64) pset frefs (used !map) best)
+  (if (fx< i 0) best
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+           (dn (if (and (equal (xa-r23-op ins) "l.shl") (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins))
+                        (pairp ds) (null (cdr ds)) (equal (str (nth 1 (car ds))) "i64") (xa-r23-2p as)
+                        (equal (xa-r23-i (cadr as)) 3) (stringp (xa-r23-v (car as))))
+                 (xa-air-v-dst-name (car ds)) nil))
+           (pv (if (stringp dn) (xa-r23-v (car as)) nil))
+           (ok (and (stringp dn) (not (has frefs dn)) (has pset pv) (not (has used dn))))
+           (best1 (if ok (cons dn pv) best)))
+      (xa-air-shs-hdr-rev iv (fx- i 1) pset frefs (xa-air-shs-mark-ops as used) best1))))
+
+;; Find the first eligible `(l.shl p (i 3))` in loop header `iv[0..n)` unused locally in `iv` or `tm`, in O(|ps|+|iv|+|tm|).
+(def- xa-air-shs-hdr-iv ((iv vec) (n i64) ps tm frefs)
+  (if (or (fx<= n 0) (not (xa-air-shs-has-shl3-p iv 0 n))) nil
+    (let* ((pset (xa-air-shs-pset ps (map)))
+           ((u0 !map) (if (null tm) (map) (xa-air-shs-mark-ops (xa-air-term-args tm) (map)))))
+      (xa-air-shs-hdr-rev iv (fx- n 1) pset frefs u0 nil))))
+
+;; Collect all loop-header `b > 0` `(l.shl p (i 3))` candidates unused in `b` into `(cons cand-m cand-list)`.
+(def- xa-air-shs-cands ((blks vec) (b i64) (nb i64) frefs cm cl)
+  (if (fx>= b nb) (cons cm (reverse cl))
+    (let* ((blk (vec-ref blks b)) (ps (xa-air-blk-params blk)))
+      (if (or (fx= b 0) (null ps) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")))
+        (xa-air-shs-cands blks (fx+ b 1) nb frefs cm cl)
+        (let* ((iv (xa-air-blk-insts blk))
+               (hit (xa-air-shs-hdr-iv iv (vec-len iv) ps (xa-air-blk-term blk) frefs)))
+          (if (null hit) (xa-air-shs-cands blks (fx+ b 1) nb frefs cm cl)
+            (xa-air-shs-cands blks (fx+ b 1) nb frefs (put cm (car hit) b) (cons (list b (car hit) (cdr hit)) cl))))))))
+
+;; Record any candidate var in `ops` as used in block `b` (marking `'bad` if `lh-p` or count > 48).
+(def- xa-air-shs-rec-ops (ops (b i64) lh-p cm um)
+  (if (null ops) um
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'var)
+         (let* ((v (xa-air-v-op-arg1 op)) (hb (get cm v)))
+           (if (or (null hb) (fx= hb b)) (xa-air-shs-rec-ops (cdr ops) b lh-p cm um)
+             (let ((cur (get um v)))
+               (cond
+                 ((eq cur 'bad) (xa-air-shs-rec-ops (cdr ops) b lh-p cm um))
+                 (lh-p (xa-air-shs-rec-ops (cdr ops) b lh-p cm (put um v 'bad)))
+                 ((and (pairp cur) (fx= (car (cdr cur)) b)) (xa-air-shs-rec-ops (cdr ops) b lh-p cm um))
+                 ((and (pairp cur) (fx>= (car cur) 48)) (xa-air-shs-rec-ops (cdr ops) b lh-p cm (put um v 'bad)))
+                 (t (xa-air-shs-rec-ops (cdr ops) b lh-p cm
+                      (put um v (if (pairp cur) (cons (fx+ (car cur) 1) (cons b (cdr cur))) (cons 1 (list b)))))))))))
+        ((eq tg 'blk-ref) (xa-air-shs-rec-ops (xa-append-fast (nth 2 op) (cdr ops)) b lh-p cm um))
+        ((eq tg 'sw-arm) (xa-air-shs-rec-ops (cons (nth 2 op) (cdr ops)) b lh-p cm um))
+        (t (xa-air-shs-rec-ops (cdr ops) b lh-p cm um))))))
+
+;; Scan one block's instructions once to populate candidate use-block map `um`.
+(def- xa-air-shs-scan-iv ((iv vec) (i i64) (n i64) (b i64) lh-p cm um)
+  (if (fx>= i n) um
+    (let ((ins (vec-ref iv i)))
+      (xa-air-shs-scan-iv iv (fx+ i 1) n b lh-p cm
+        (xa-air-shs-rec-ops (xa-air-inst-args ins) b (or lh-p (xa-air-r1-pinned-inst-p ins)) cm um)))))
+
+;; Scan all blocks in `blks[b..nb)` to build candidate use-block map `um`.
+(def- xa-air-shs-use-map ((blks vec) (b i64) (nb i64) cm um)
+  (if (fx>= b nb) um
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (lh-p (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
+           (u1 (xa-air-shs-scan-iv iv 0 (vec-len iv) b lh-p cm um))
+           (u2 (if (null tm) u1 (xa-air-shs-rec-ops (xa-air-term-args tm) b lh-p cm u1))))
+      (xa-air-shs-use-map blks (fx+ b 1) nb cm u2))))
+
+;; Pick first eligible candidate from `cl` whose use-map entry has `1..48` non-header use blocks.
+(def- xa-air-shs-pick (cl um)
+  (if (null cl) nil
+    (let* ((c (car cl)) (u (get um (nth 1 c))))
+      (if (pairp u) (list (nth 0 c) (nth 1 c) (nth 2 c) (cdr u)) (xa-air-shs-pick (cdr cl) um)))))
+
+;; Single-pass O(N) finder for an eligible loop-header `(l.shl p (i 3))` to sink into <=48 non-header use blocks.
+(def- xa-air-shs-find ((blks vec) (b i64) (nb i64) frefs)
+  (let ((cs (xa-air-shs-cands blks b nb frefs (map) nil)))
+    (if (null (cdr cs)) nil (xa-air-shs-pick (cdr cs) (xa-air-shs-use-map blks 0 nb (car cs) (map))))))
+
+;; Drop `sn` from header `hbid` and materialize local `(l.shl pv (i 3))` after the pinned prefix of each block in `ub-m`.
+(def- xa-air-shs-rw ((blks vec) (b i64) (nb i64) (hbid i64) sn pv ub-m vt (tid i64) acc)
+  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)))
+      (cond
+        ((fx= b hbid)
+         (let ((niv (xa-air-shs-drop-iv iv 0 (vec-len iv) sn nil)))
+           (xa-air-shs-rw blks (fx+ b 1) nb hbid sn pv ub-m vt tid
+             (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) niv (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc))))
+        ((has ub-m b)
+         (let* ((fr (xa-air-opt-fresh-var "_shs_" tid vt)) (nn (car fr)) (lsub (put (map) sn (xa-air-vop nn)))
+                (i1 (xa-air-mk-i2 nn "i64" "l.shl" (xa-air-vop pv) '(imm-i 3)))
+                (niv (xa-air-list-to-vec (xa-air-r1-prepend-list (list i1) (xa-air-shs-sub-iv iv 0 (vec-len iv) lsub nil))))
+                (ntm (if (null (xa-air-blk-term blk)) nil (xa-air-opt-subst-term (xa-air-blk-term blk) lsub))))
+           (xa-air-shs-rw blks (fx+ b 1) nb hbid sn pv ub-m vt (cdr fr)
+             (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm (xa-air-blk-attrs blk)) acc))))
+        (t (xa-air-shs-rw blks (fx+ b 1) nb hbid sn pv ub-m vt tid (cons blk acc)))))))
+
+;; Drop the instruction defining `sn` from instruction vector `iv[i..n)`.
+(def- xa-air-shs-drop-iv ((iv vec) (i i64) (n i64) sn acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)))
+      (xa-air-shs-drop-iv iv (fx+ i 1) n sn
+        (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) sn)) acc (cons ins acc))))))
+
+;; Substitute `lsub` across instruction vector `iv[i..n)` returning a list.
+(def- xa-air-shs-sub-iv ((iv vec) (i i64) (n i64) lsub acc)
+  (if (fx>= i n) (reverse acc) (xa-air-shs-sub-iv iv (fx+ i 1) n lsub (cons (xa-air-opt-subst-inst (vec-ref iv i) lsub) acc))))
+
+;; Convert list `xs` into a membership map `m`.
+(def- xa-air-shs-list-set (xs m) (if (null xs) m (xa-air-shs-list-set (cdr xs) (put m (car xs) t))))
+
+;; Sink loop-header `(l.shl p (i 3))` (unused in header) into its <=48 non-header use blocks (up to `rem` rounds).
+(def- xa-air-shs-rounds (fn (rem i64))
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+    (if (or (fx<= rem 0) (not (xa-air-opt-loop-enabled-p fn)) (fx< nb 3) (xa-air-opt-has-handler-p blks 0 nb)) fn
+      (let* ((frefs (xa-air-uiv-fact-refs fn blks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
+             (hit (xa-air-shs-find blks 1 nb frefs)))
+        (if (null hit) fn
+          (let ((nfn (xa-air-opt-rebuild-fn fn
+                       (xa-air-shs-rw blks 0 nb (nth 0 hit) (nth 1 hit) (nth 2 hit)
+                         (xa-air-shs-list-set (nth 3 hit) (map)) (xa-air-fn-valtbl fn) 0 nil))))
+            (if (xa-air-opt-loop-fn-ok-p nfn) (xa-air-shs-rounds nfn (fx- rem 1)) fn)))))))
+
+;; Sink unused loop-header `(l.shl p (i 3))` defs into their non-header use blocks.
+(def xa-air-opt-sink-hdr-shl3-fn (fn) (xa-air-shs-rounds fn 6))
