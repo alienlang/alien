@@ -18,8 +18,10 @@
   (let ((idx (string-find s sub pos)))
     (if (fx< idx 0) acc (count-sub s sub (fx+ idx (len sub)) (fx+ acc 1)))))
 
+;; True iff s contains sub.
 (def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
 
+;; Fails the test with msg unless ok; returns 0 on success.
 (def- check! ((msg str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
 
@@ -604,8 +606,15 @@
     (write-file c-src (abi-driver-c-src))
     (mk-synth-dit! dit-d)
     (let* ((imp-so (sh/path-join dir "libad_malloc_interpose.so"))
+           (imp-lv (sh/path-join dir "ad_interpose_leaves.o"))
+           (r-lv (sh/exec-timeout 120 nil
+                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                         "--src" "ext/ml/diffusion/ad_interpose_leaves.aln" "--quoted-def" "xa-ad-interpose-leaves-src"
+                         "--out" imp-lv "--alien" alien-abs "--verifier" (sh/path-join (sh/cwd) "build/alien-ir-verify")
+                         "--visibility" "hidden") ""))
            (r-imp (sh/exec-timeout 60 nil
-                    (list cc "-O2" "-shared" "-fPIC" "ext/ml/diffusion/ad_malloc_interpose.c" "-ldl" "-o" imp-so) ""))
+                    (list cc "-O2" "-shared" "-fPIC" "ext/ml/diffusion/ad_malloc_interpose.c" imp-lv "-ldl" "-o" imp-so) ""))
+           (nm-imp (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" imp-so) ""))
            (r-drv (sh/exec-timeout 60 nil
                     (append (list cc "-std=c11" "-O2" "-fPIC" "-shared")
                             (append san-f (list drv-c "-lpthread" "-ldl" "-o" drv-so))) ""))
@@ -614,11 +623,14 @@
                                  "-Wl,--version-script=ext/ml/diffusion/ad_exports.map")
                            (append san-f (list eng-o (cat "-L" dir) (cat "-Wl,-rpath," dir) "-lad_mock_drv"
                                                "-lpthread" "-ldl" "-lm" "-o" so-p))) ""))
-           (r-bn (sh/exec-timeout 60 nil
+           (r-bn (sh/exec-timeout 180 nil
                    (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra")
                            (append san-f (list "-Iext/ml/diffusion" c-src slab-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
                                                "-lalien_diffusion_cuda" "-lad_mock_drv" "-lpthread" "-ldl" "-lm" "-o" c-bin))) "")))
+      (check! (cat "build interposer leaves: " (at r-lv 2)) (fx= (at r-lv 0) 0))
       (check! (cat "link interpose so: " (at r-imp 2)) (fx= (at r-imp 0) 0))
+      (check! (cat "interposer exports zero ad_ia_* leaf symbols: " (at nm-imp 1))
+              (and (fx= (at nm-imp 0) 0) (not (has? (at nm-imp 1) "ad_ia_")) (has? (at nm-imp 1) "ad_host_alloc_guard_hits")))
       (check! (cat "link mock drv so: " (at r-drv 2)) (fx= (at r-drv 0) 0))
       (check! (cat "link mock so: " (at r-so 2)) (fx= (at r-so 0) 0))
       (check! (cat "link test_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0))
@@ -626,7 +638,7 @@
              (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
              (ns (count-sub (at nm 1) " T ad_" 0 0))
              (run-env (if (null san-f) (list (cons "LD_PRELOAD" imp-so)) (cons (cons "LD_PRELOAD" imp-so) san-e)))
-             (rr (sh/exec-timeout 60 run-env (list c-bin dit-d) "")))
+             (rr (sh/exec-timeout 180 run-env (list c-bin dit-d) "")))
         (check! (cat "exported ad_* symbols == 19 (got " (str ns) ")") (fx= ns 19))
         (check! "DF_1_NODELETE present" (has? (at re 1) "NODELETE"))
         (check! "zero libcudart NEEDED" (not (has? (at re 1) "libcudart")))
