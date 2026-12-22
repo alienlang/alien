@@ -485,14 +485,14 @@
                    "const fakeSelf = { location: { origin: 'https://example.test' }, registration: { scope }, skipWaiting: async () => {}, clients: { claim: async () => {} }, addEventListener: (k, f) => { evs[k] = f; } };\n"
                    "const fakeCaches = {\n"
                    "  open: async () => ({ addAll: async (urls) => { if (urls.some((u) => u.includes('web_core'))) throw new Error('404'); written.push(...urls); }, add: async (u) => { written.push(u); } }),\n"
-                   "  keys: async () => ['alien-games-pwa-v6', 'alien-games-pwa-v6::' + scope, 'alien-games-pwa-v7::' + scope, 'alien-games-pwa-v6::https://example.test/other/', 'alien-games-pwa-v7::https://example.test/other/::' + scope, 'other-app-cache'],\n"
+                   "  keys: async () => ['alien-games-pwa-v7', 'alien-games-pwa-v7::' + scope, 'alien-games-pwa-v8::' + scope, 'alien-games-pwa-v7::https://example.test/other/', 'alien-games-pwa-v8::https://example.test/other/::' + scope, 'other-app-cache'],\n"
                    "  delete: async (k) => { deleted.push(k); return true; }\n"
                    "};\n"
                    "new Function('self', 'caches', swCode)(fakeSelf, fakeCaches);\n"
                    "let pInst; evs.install({ waitUntil: (p) => { pInst = p; } });\n"
                    "await assert.rejects(pInst, /404/); assert.equal(written.length, 0);\n"
                    "let pAct; evs.activate({ waitUntil: (p) => { pAct = p; } }); await pAct;\n"
-                   "assert.deepEqual(deleted, ['alien-games-pwa-v6', 'alien-games-pwa-v6::' + scope]);\n"
+                   "assert.deepEqual(deleted, ['alien-games-pwa-v7', 'alien-games-pwa-v7::' + scope]);\n"
                    "console.log('OK_R2_TITAN_SW');\n"))
          (js2 (cat "import assert from 'node:assert/strict';\n"
                    "import { readFileSync } from 'node:fs';\n"
@@ -524,7 +524,152 @@
                           (list node-bin "--input-type=module" "-e" js2) ""))
          (_ (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "OK_R2_NOWASM"))
                  (cat "R2 no-wasm fail-closed regression failed: " (at r2 2)))))
-    (print "[PASS] r2-web-regressions: webCore deadline/Content-Length + no-Wasm fail-closed + u32/10k/fail-restore rollback + radix + Titan turret + SW v7")
+    (print "[PASS] r2-web-regressions: webCore deadline/Content-Length + no-Wasm fail-closed + u32/10k/fail-restore rollback + radix + Titan turret + SW v8")
+    t))
+
+;; Verify Pure-Alien AGDL v1 WebGL2 decode (pass sizes, halo/capsule/rotation/z/star/ring/light goldens) and the
+;; Canvas2D depth-batch order (stable far-to-near, NaN keep-open, cmdCount cap) with and without webCore.
+(def- run-r12-agdl-decode ((node-bin str)) -> bool (!io !exec)
+  (let* ((js (cat
+                 "import assert from 'node:assert/strict';\n"
+                 "import { readFileSync } from 'node:fs';\n"
+                 "import { webCore } from './ext/game/web/game_share.mjs';\n"
+                 "import { AlienCompositeRenderer, AlienWebGL2Renderer, renderAgdlToCanvas2D } from './ext/game/web/game_render_gl.mjs';\n"
+                 "const expectWc = process.env.ALIEN_DISABLE_WEB_CORE !== '1';\n"
+                 "assert.equal(!!webCore, expectWc, 'webCore must be loaded iff ALIEN_DISABLE_WEB_CORE !== 1');\n"
+                 "// Partial PWA upgrade safety: render/audio modules only import pre-existing v7 game_share exports.\n"
+                 "const v7Exports = new Set(['agdlRecBytes', 'rgbaCss', 'webCore']);\n"
+                 "for (const fp of ['./ext/game/web/game_render_gl.mjs', './ext/game/web/game_audio.mjs']) {\n"
+                 "  const m = readFileSync(fp, 'utf8').match(/import\\s*\\{([^}]+)\\}\\s*from\\s*'\\.\\/game_share\\.mjs'/);\n"
+                 "  assert.ok(m, fp + ' must import from game_share.mjs');\n"
+                 "  for (const name of m[1].split(',').map((s) => s.trim()).filter(Boolean)) assert.ok(v7Exports.has(name), fp + ' imported non-v7 symbol ' + name);\n"
+                 "}\n"
+                 "const F = (v) => ['f', v], U = (v) => ['u', v >>> 0];\n"
+                 "const mkFrame = (list, cc) => {\n"
+                 "  const parts = list.map(([op, a, b, ws]) => { const d = new DataView(new ArrayBuffer(4 + ws.length * 4)); d.setUint32(0, (op | (a << 8) | (b << 16)) >>> 0, true); ws.forEach(([t, v], i) => (t === 'f' ? d.setFloat32(4 + i * 4, v, true) : d.setUint32(4 + i * 4, v, true))); return new Uint8Array(d.buffer); });\n"
+                 "  const total = 40 + parts.reduce((s, p) => s + p.length, 0), bytes = new Uint8Array(total), dv = new DataView(bytes.buffer), offs = [];\n"
+                 "  dv.setUint32(0, 0x4c444741, true); dv.setUint16(4, 1, true); dv.setUint32(8, list.length, true); dv.setUint32(12, total, true); dv.setUint32(16, 360, true); dv.setUint32(20, 640, true);\n"
+                 "  let o = 40; for (const p of parts) { offs.push(o); bytes.set(p, o); o += p.length; }\n"
+                 "  return { frame: { dv, bytes, cmdCount: cc ?? list.length, totalBytes: total, vw: 360, vh: 640, tick: 1, commitSeq: 1 }, offs };\n"
+                 "};\n"
+                 "const tri = (a, z, x0, col, y = 0) => [5, a, z, [F(x0), F(y), F(x0 + 10), F(y), F(x0), F(y + 10), U(col)]];\n"
+                 "const noopCtx = () => new Proxy({}, { get: (t, k) => (k in t ? t[k] : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n"
+                 "// First Canvas2D call aliasing webCore Wasm memory before scratch alloc must not detach dv, and must allocate only the 263 KiB C2D slab.\n"
+                 "if (webCore) {\n"
+                 "  const { frame: cf } = mkFrame([[1, 0, 0, [U(0x000000ff)]], tri(0, 100, 1, 0xffffffff), tri(0, 300, 2, 0xffffffff)]);\n"
+                 "  new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr, cf.totalBytes).set(cf.bytes);\n"
+                 "  const adv = new DataView(webCore.ex.memory.buffer, webCore.bufPtr, cf.totalBytes);\n"
+                 "  renderAgdlToCanvas2D(noopCtx(), { ...cf, dv: adv, bytes: new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr, cf.totalBytes) });\n"
+                 "  assert.ok(webCore.ex.memory.buffer.byteLength <= 1572864, 'Canvas2D-only path must not reserve the 2.3 MiB WebGL2 slab: ' + webCore.ex.memory.buffer.byteLength);\n"
+                 "}\n"
+                 "// Canvas2D order: opaque z16 > 0 batches sort far-to-near (stable, both <=64 insertion & >64 radix); NaN keeps batch open; others flush.\n"
+                 "const { frame: zf } = mkFrame([[1, 0, 0, [U(0x000000ff)]], tri(0, 100, 1, 0xffffffff), tri(0, 300, 2, 0xffffffff),\n"
+                 "  tri(0, 200, NaN, 0xffffffff), tri(0, 300, 3, 0xffffffff), tri(0, 50, 4, 0xffffff80), tri(0, 900, 5, 0xffffffff), tri(1, 10, 6, 0xffffffff)]);\n"
+                 "const drawOrder = (f) => { const xs = []; const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'moveTo' ? (x) => xs.push(x) : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } }); renderAgdlToCanvas2D(ctx, f); return xs; };\n"
+                 "assert.deepEqual(drawOrder(zf), [2, 3, 1, 4, 5, 6], 'Canvas2D depth batch order (<=64)');\n"
+                 "assert.deepEqual(drawOrder({ ...zf, cmdCount: 3 }), [2, 1], 'Canvas2D cmdCount-limited order');\n"
+                 "const big80 = []; for (let i = 0; i < 80; i++) big80.push(tri(0, ((i * 7) % 19) + 1, i, 0xffffffff));\n"
+                 "const exp80 = big80.map((_, i) => i).sort((a, b) => (((b * 7) % 19) - ((a * 7) % 19)) || (a - b));\n"
+                 "assert.deepEqual(drawOrder(mkFrame(big80).frame), exp80, 'Canvas2D depth batch order (>64 radix)');\n"
+                 "// Large-batch (>bufCap) JS radix fallback must handle 130,000 depth triangles without RangeError.\n"
+                 "{ const N = 130000, tot = 40 + N * 32, b = new Uint8Array(tot), d = new DataView(b.buffer);\n"
+                 "  d.setUint32(0, 0x4c444741, true); d.setUint16(4, 1, true); d.setUint32(8, N, true); d.setUint32(12, tot, true); d.setUint32(16, 360, true); d.setUint32(20, 640, true);\n"
+                 "  for (let i = 0, o = 40; i < N; i++, o += 32) { d.setUint32(o, (5 | (((i & 255) + 1) << 16)) >>> 0, true); d.setFloat32(o + 4, i, true); d.setUint32(o + 28, 0xffffffff, true); }\n"
+                 "  let seen = 0, prevZ = 65536;\n"
+                 "  const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'moveTo' ? (x) => { const z = ((x & 255) + 1); assert.ok(z <= prevZ); prevZ = z; seen++; } : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n"
+                 "  renderAgdlToCanvas2D(ctx, { dv: d, bytes: b, cmdCount: N, totalBytes: tot, vw: 360, vh: 640, tick: 1, commitSeq: 2 });\n"
+                 "  assert.equal(seen, N, '130k depth batch must complete without stack overflow');\n"
+                 "}\n"
+                 "// WebGL2 shell: one Pure-Alien decode per frame when webCore is present, Canvas2D fallback (false) otherwise.\n"
+                 "const { frame: gf } = mkFrame([[12, 0, 0, [U(0x11223344), U(0x55667788), U(0x99aabbcc), U(0xddeeff00)]], [1, 0, 0, [U(0x010203ff)]],\n"
+                 "  [2, 0, 32, [F(10), F(20), F(30), F(40), U(0xff0000ff), U(0x00ff0080)]], [3, 1, 0, [F(100), F(200), F(10), U(0x00ff00ff), U(0)]],\n"
+                 "  [4, 0, 0, [F(0), F(0), F(3), F(4), F(1), U(0xffffffff)]], tri(0, 32768, 0, 0xffffffff), tri(0, 0, 0, 0xffffffff), tri(1, 0, 0, 0xffffffff),\n"
+                 "  [9, 0, 0, [F(50), F(60), F(8), F(6), F(0.5), U(0x123456ff), U(0), U(0)]], [7, 0, 3, [U(7), F(0), F(0), U(0xffffffff)]],\n"
+                 "  [8, 0, 0, [F(5), F(5), F(2), F(4), U(0xabcdefff), U(0)]]]);\n"
+                 "const calls = [];\n"
+                 "const gl = new Proxy({}, { get: (_, k) => (/^[A-Z_0-9]+$/.test(k) ? k : (...a) => { calls.push([k, a]); return k === 'checkFramebufferStatus' ? 'FRAMEBUFFER_COMPLETE' : (k.startsWith('get') && k.endsWith('Parameter')) ? true : {}; }) });\n"
+                 "const r = new AlienWebGL2Renderer({ width: 360, height: 640, getContext: () => gl, addEventListener() {} }, { bloom: false });\n"
+                 "assert.equal(r.ready, true);\n"
+                 "calls.length = 0;\n"
+                 "const ok = r.renderAgdl(gf);\n"
+                 "assert.equal(ok, expectWc, 'renderAgdl must decode via webCore and decline (Canvas2D fallback) without it');\n"
+                 "if (webCore) {\n"
+                 "  const sub = calls.filter(([k]) => k === 'bufferSubData').map(([, a]) => a[2]);\n"
+                 "  assert.deepEqual(sub.map((x) => x.length), [30, 30, 48, 30, 60], 'depth/alpha/inst/add-tri/add-inst pass sizes');\n"
+                 "  const f32 = (x) => Math.fround(x), inst = sub[2], add = sub[4], dep = sub[0];\n"
+                 "  assert.deepEqual(Array.from(inst.subarray(0, 12)), [25, 40, 16, 21, 0, 1, 0, f32(128 / 255), 0, 1, 0, 2], 'rect stroke halo instance');\n"
+                 "  assert.deepEqual(Array.from(inst.subarray(24, 36)), [1.5, 2, 2.5, f32(0.9), 1, 1, 1, 1, 0, f32(0.6), f32(0.8), 0], 'line capsule instance');\n"
+                 "  assert.deepEqual(Array.from(inst.subarray(36, 48)), [50, 60, 4, 3, f32(0x12 / 255), f32(0x34 / 255), f32(0x56 / 255), 1, 1, f32(Math.cos(f32(0.5))), f32(Math.sin(f32(0.5))), 0], 'op=9 rotation fixup');\n"
+                 "  assert.equal(dep[2], f32((32768 / 65535) * 1.96 - 0.98), 'opaque depth z');\n"
+                 "  assert.deepEqual(Array.from(add.subarray(0, 12)), [100, 200, 10, 10, 0, 1, 0, 1, 4, 1, 0, 0], 'additive glow disc');\n"
+                 "  let s = 7; s = (Math.imul(s, 1664525) + 1013904223) >>> 0; const sx = ((s >>> 8) % 3600) * 0.1; s = (Math.imul(s, 1664525) + 1013904223) >>> 0;\n"
+                 "  assert.deepEqual([add[12], add[13], add[14]], [f32(sx), f32((((s >>> 8) % 6400) * 0.1) % 640), f32(2.4)], 'first LCG star');\n"
+                 "  assert.deepEqual(Array.from(add.subarray(48, 60)), [5, 5, 4, 4, f32(0xab / 255), f32(0xcd / 255), f32(0xef / 255), 1, 2, 1, 0, 0.5], 'op=8 ring');\n"
+                 "  const u = (k) => calls.find(([n, a]) => n === 'uniform2f' && a[0] === r[k])?.[1];\n"
+                 "  assert.deepEqual(u('uTriLightPos').slice(1).map(f32), [f32(100 / 360), f32(200 / 640)], 'point light from largest additive disc');\n"
+                 "  assert.ok(!calls.some(([k]) => k === 'clearColor'), 'theme backdrop replaces clear');\n"
+                 "}\n"
+                 "console.log('OK_R12_AGDL');\n"))
+         (r1 (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) ""))
+         (_ (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "OK_R12_AGDL"))
+                 (cat "R12 webCore AGDL GL decode / Canvas2D order regression failed: " (at r1 2))))
+         (r2 (sh/exec-env (list (cons "ALIEN_DISABLE_WEB_CORE" "1"))
+                          (list node-bin "--input-type=module" "-e" js) ""))
+         (_ (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "OK_R12_AGDL"))
+                 (cat "R12 no-webCore Canvas2D order / GL fallback regression failed: " (at r2 2))))
+         (js-grow (cat
+                    "import assert from 'node:assert/strict';\n"
+                    "import { webCore } from './ext/game/web/game_share.mjs';\n"
+                    "import { AlienCompositeRenderer, renderAgdlToCanvas2D } from './ext/game/web/game_render_gl.mjs';\n"
+                    "assert.ok(webCore, 'webCore required for growth alias test');\n"
+                    "const mode = process.env.R12_GROW_MODE;\n"
+                    "const mkAliased = (x0, ptr) => {\n"
+                    "  const txt = new TextEncoder().encode('HI'), tot = 40 + 8 + 32 + 28 + 20, b = new Uint8Array(tot), d = new DataView(b.buffer);\n"
+                    "  d.setUint32(0, 0x4c444741, true); d.setUint16(4, 1, true); d.setUint32(8, 4, true); d.setUint32(12, tot, true); d.setUint32(16, 360, true); d.setUint32(20, 640, true);\n"
+                    "  d.setUint32(40, 1, true); d.setUint32(44, 0x010203ff, true);\n"
+                    "  d.setUint32(48, (5 | (100 << 16)) >>> 0, true); d.setFloat32(52, x0, true); d.setFloat32(60, x0 + 10, true); d.setFloat32(72, 17, true); d.setUint32(76, 0xffffffff, true);\n"
+                    "  d.setUint32(80, (6 | (2 << 16)) >>> 0, true); d.setFloat32(84, 10, true); d.setFloat32(88, 20, true); d.setFloat32(92, 14, true); d.setUint32(96, 0xffffffff, true); b.set(txt, 104);\n"
+                    "  d.setUint32(108, (10 | (3 << 8)) >>> 0, true); d.setFloat32(112, 0.5, true); d.setFloat32(116, 0.8, true); d.setFloat32(120, 0, true);\n"
+                    "  const p = ptr ?? webCore.bufPtr, mem = webCore.ex.memory.buffer;\n"
+                    "  new Uint8Array(mem, p, tot).set(b);\n"
+                    "  return { dv: new DataView(mem, p, tot), bytes: new Uint8Array(mem, p, tot), cmdCount: 4, totalBytes: tot, vw: 360, vh: 640, tick: 1, commitSeq: 9 };\n"
+                    "};\n"
+                    "if (mode === 'c2d') {\n"
+                    "  webCore.ex.alien_wasm_alloc(131072); webCore.ex.alien_wasm_alloc(131072);\n"
+                    "  const gPtr = webCore.ex.alien_wasm_alloc(256) >>> 0, m0 = webCore.ex.memory.buffer.byteLength;\n"
+                    "  const f = mkAliased(99, webCore.bufPtr), g = mkAliased(7, gPtr), seen = { mv: [], tx: [], sfx: 0 };\n"
+                    "  const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'moveTo' ? (x) => { seen.mv.push(x); } : k === 'fillText' ? (s) => { seen.tx.push(s); } : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n"
+                    "  const comp = new AlienCompositeRenderer({ width: 360, height: 640, style: {}, getContext: () => ctx }, { webgl2: false });\n"
+                    "  comp.render(f, renderAgdlToCanvas2D, { trigger: () => { seen.sfx++; } }, false, { seq: -1 }, g);\n"
+                    "  assert.ok(webCore.ex.memory.buffer.byteLength > m0, 'C2D scratch alloc must actually grow memory');\n"
+                    "  assert.deepEqual(seen.mv, [99, 7], 'live frame and ghost must both render without detach or clobber');\n"
+                    "  assert.deepEqual(seen.tx, ['HI']); assert.equal(seen.sfx, 1);\n"
+                    "} else {\n"
+                    "  const fPtr = webCore.ex.alien_wasm_alloc(256) >>> 0, m0 = webCore.ex.memory.buffer.byteLength;\n"
+                    "  const f = mkAliased(99, fPtr), g = mkAliased(7, webCore.bufPtr), seen = { tx: [], sfx: 0, ghostX: [] };\n"
+                    "  const gl = new Proxy({}, { get: (_, k) => (/^[A-Z_0-9]+$/.test(k) ? k : () => (k === 'checkFramebufferStatus' ? 'FRAMEBUFFER_COMPLETE' : (k.startsWith('get') && k.endsWith('Parameter')) ? true : {})) });\n"
+                    "  const hudCtx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'fillText' ? (s) => { seen.tx.push(s); } : k === 'moveTo' ? (x) => { seen.ghostX.push(x); } : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n"
+                    "  const parent = { style: {}, insertBefore() {} };\n"
+                    "  const hudCanvas = { width: 360, height: 640, style: {}, parentElement: parent, getContext: () => hudCtx };\n"
+                    "  globalThis.getComputedStyle = () => ({ position: 'relative' });\n"
+                    "  globalThis.document = { createElement: () => ({ width: 0, height: 0, style: {}, getContext: () => gl, addEventListener() {}, remove() {} }) };\n"
+                    "  const comp = new AlienCompositeRenderer(hudCanvas, { bloom: false });\n"
+                    "  assert.equal(comp.usingWebGL2, true);\n"
+                    "  comp.render(f, () => { throw new Error('unexpected fallback'); }, { trigger: () => { seen.sfx++; } }, false, { seq: -1 }, g);\n"
+                    "  assert.ok(webCore.ex.memory.buffer.byteLength > m0, 'GL scratch alloc must actually grow memory');\n"
+                    "  assert.ok(seen.tx.includes('HI'), 'HUD text rendered after GL memory.grow');\n"
+                    "  assert.equal(seen.sfx, 1); assert.deepEqual(seen.ghostX, [7], 'ghost at bufPtr must not be overwritten by live frame x=99');\n"
+                    "}\n"
+                    "console.log('OK_R12_GROW_' + mode);\n"))
+         (r3 (sh/exec-env (list (cons "R12_GROW_MODE" "c2d"))
+                          (list node-bin "--input-type=module" "-e" js-grow) ""))
+         (_ (chk (and (fx= (at r3 0) 0) (s/contains (at r3 1) "OK_R12_GROW_c2d"))
+                 (cat "R12 aliased-frame C2D memory.grow regression failed: " (at r3 2))))
+         (r4 (sh/exec-env (list (cons "R12_GROW_MODE" "gl"))
+                          (list node-bin "--input-type=module" "-e" js-grow) ""))
+         (_ (chk (and (fx= (at r4 0) 0) (s/contains (at r4 1) "OK_R12_GROW_gl"))
+                 (cat "R12 aliased-frame GL composite memory.grow regression failed: " (at r4 2)))))
+    (print "[PASS] r12-agdl-decode: Pure-Alien GL decode goldens + Canvas2D depth order + aliased memory.grow (C2D & GL composite)")
     t))
 
 ;; CLI entry point: runs full Wasm32 Games E2E suite, or `--only hotreload` for alien-games check-reload.
@@ -545,5 +690,6 @@
          (run-subsystems-and-rollback node-bin)
          (run-html-vm-suite node-bin)
          (run-r2-web-regressions node-bin)
-         (print "[PASS] test_games_wasm_e2e: all 9 Wasm32 games + hot-reload + rollback + audio/store/Ed25519 + HTML VM + R2 regressions verified")
+         (run-r12-agdl-decode node-bin)
+         (print "[PASS] test_games_wasm_e2e: all 9 Wasm32 games + hot-reload + rollback + audio/store/Ed25519 + HTML VM + R2/R12 regressions verified")
          0)))))
