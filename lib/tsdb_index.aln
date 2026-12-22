@@ -12,7 +12,7 @@
   (export Label make-label label-p label-name label-value labels-canonical labels-key labels-get
           Matcher MEq MNeq MRe MNre MPrefix MGlob matcher-name matcher-eq matcher-neq matcher-re matcher-nre
           matcher-prefix matcher-glob matcher-match-p matchers-match-p matcher-empty-p parse-selector glob-match-p
-          str-cmp Index make-index index-p index-empty index-add index-candidates index-values)
+          str-cmp Index make-index index-p index-empty index-add index-candidates index-candidates-rem index-values)
 
   ;; ---------------------------------------------------------------------------
   ;; Label sets
@@ -121,12 +121,17 @@
   (def labels-key ((xs (list Label))) -> str
     (key-loop xs (strbuf-new 64)))
 
+  ;; Scans xs for a label matching name (length-checked string-eq-at avoids polymorphic rt_b_equal).
+  (def- labels-get-len ((xs (list Label)) (name str) (nlen i64)) -> str
+    (if (null xs) ""
+      (let* ((l (car xs)) (ln (label-name l)))
+        (if (and (fx= (len ln) nlen) (string-eq-at ln 0 name))
+          (label-value l)
+          (labels-get-len (cdr xs) name nlen)))))
+
   ;; The value of label name in xs, or "" when absent.
   (def labels-get ((xs (list Label)) (name str)) -> str
-    (cond
-      ((null xs) "")
-      ((equal (label-name (car xs)) name) (label-value (car xs)))
-      (t (labels-get (cdr xs) name))))
+    (labels-get-len xs name (len name)))
 
   ;; ---------------------------------------------------------------------------
   ;; Matchers
@@ -221,8 +226,8 @@
   ;; True when label value v (absent labels read as "") satisfies m.
   (def- value-match-p ((m Matcher) (v str)) -> bool
     (match m
-      ((MEq _ x) (equal v x))
-      ((MNeq _ x) (not (equal v x)))
+      ((MEq _ x) (and (fx= (len v) (len x)) (string-eq-at v 0 x)))
+      ((MNeq _ x) (not (and (fx= (len v) (len x)) (string-eq-at v 0 x))))
       ((MRe _ _ re) (rx/regex-full-match-p re v))
       ((MNre _ _ re) (not (rx/regex-full-match-p re v)))
       ((MPrefix _ x) (and (fx>= (len v) (len x)) (string-eq-at v 0 x)))
@@ -390,31 +395,178 @@
           ((MEq _ v) (let ((pv (get-or vm v (pvec-empty)))) (values t (pvec-list pv (fx- (pvec-len pv) 1) nil))))
           (_ (values t (union-values m vm)))))))
 
-  ;; Narrowest equality matcher across ms (fewest postings in ix), or nil when ms has no non-empty MEq matcher.
-  (def- best-eq-matcher ((ix Index) (ms (list Matcher)) (best (? Matcher)) (best-len i64)) -> (? Matcher)
-    (if (null ms) best
+  ;; Binary search for the smallest index in [lo, hi) with (pvec-ref pv k) >= target.
+  (def- pvec-bsearch-ge ((pv (pvec i64)) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (pvec-ref pv mid) target)
+          (pvec-bsearch-ge pv (fx+ mid 1) hi target)
+          (pvec-bsearch-ge pv lo mid target)))))
+
+  ;; Exponential gallop in sorted pv[lo..n) to bracket target in O(log delta), then binary search.
+  (def- pvec-gallop-ge ((pv (pvec i64)) (lo i64) (step i64) (n i64) (target i64)) -> i64
+    (let ((hi (fx+ lo step)))
+      (if (or (fx>= hi n) (fx>= (pvec-ref pv hi) target))
+        (pvec-bsearch-ge pv lo (if (fx< hi n) (fx+ hi 1) n) target)
+        (pvec-gallop-ge pv (fx+ hi 1) (fxshl step 1) n target))))
+
+  ;; Two-pointer intersection of ascending list xs with comparable-size sorted pv[j..n); returns (values ids count).
+  (def- intersect-list-merge ((xs (list i64)) (pv (pvec i64)) (j i64) (n i64) (acc (list i64)) (cnt i64))
+      -> (values (list i64) i64)
+    (if (or (null xs) (fx>= j n))
+      (values (reverse acc) cnt)
+      (let ((a (car xs)) (b (pvec-ref pv j)))
+        (cond
+          ((fx= a b) (intersect-list-merge (cdr xs) pv (fx+ j 1) n (cons a acc) (fx+ cnt 1)))
+          ((fx< a b) (intersect-list-merge (cdr xs) pv j n acc cnt))
+          (t (intersect-list-merge xs pv (fx+ j 1) n acc cnt))))))
+
+  ;; Galloping intersection of small ascending list xs into much larger sorted pv[j..n) in O(|xs| log(n/|xs|)).
+  (def- intersect-list-gallop ((xs (list i64)) (pv (pvec i64)) (j i64) (n i64) (acc (list i64)) (cnt i64))
+      -> (values (list i64) i64)
+    (if (or (null xs) (fx>= j n))
+      (values (reverse acc) cnt)
+      (let ((a (car xs)) (b (pvec-ref pv j)))
+        (cond
+          ((fx= a b) (intersect-list-gallop (cdr xs) pv (fx+ j 1) n (cons a acc) (fx+ cnt 1)))
+          ((fx< a b) (intersect-list-gallop (cdr xs) pv j n acc cnt))
+          (t (let ((j2 (pvec-gallop-ge pv (fx+ j 1) 1 n a)))
+               (cond
+                 ((fx>= j2 n) (values (reverse acc) cnt))
+                 ((fx= (pvec-ref pv j2) a) (intersect-list-gallop (cdr xs) pv (fx+ j2 1) n (cons a acc) (fx+ cnt 1)))
+                 (t (intersect-list-gallop (cdr xs) pv j2 n acc cnt)))))))))
+
+  ;; Adaptively intersects ascending list xs (length nx) with sorted posting pv (galloping when n > 4 * nx).
+  (def- intersect-list-pvec ((xs (list i64)) (nx i64) (pv (pvec i64))) -> (values (list i64) i64)
+    (let ((n (pvec-len pv)))
+      (if (fx> n (fxshl nx 2))
+        (intersect-list-gallop xs pv 0 n nil 0)
+        (intersect-list-merge xs pv 0 n nil 0))))
+
+  ;; Two-pointer intersection of comparable-size sorted pvecs a and b; returns (values ids count).
+  (def- intersect-two-merge ((a (pvec i64)) (i i64) (na i64) (b (pvec i64)) (j i64) (nb i64) (acc (list i64)) (cnt i64))
+      -> (values (list i64) i64)
+    (if (or (fx>= i na) (fx>= j nb))
+      (values (reverse acc) cnt)
+      (let ((x (pvec-ref a i)) (y (pvec-ref b j)))
+        (cond
+          ((fx= x y) (intersect-two-merge a (fx+ i 1) na b (fx+ j 1) nb (cons x acc) (fx+ cnt 1)))
+          ((fx< x y) (intersect-two-merge a (fx+ i 1) na b j nb acc cnt))
+          (t (intersect-two-merge a i na b (fx+ j 1) nb acc cnt))))))
+
+  ;; Galloping intersection of small sorted pvec a[i..na) into much larger sorted pvec b[j..nb) in O(na log(nb/na)).
+  (def- intersect-two-gallop ((a (pvec i64)) (i i64) (na i64) (b (pvec i64)) (j i64) (nb i64) (acc (list i64)) (cnt i64))
+      -> (values (list i64) i64)
+    (if (or (fx>= i na) (fx>= j nb))
+      (values (reverse acc) cnt)
+      (let ((x (pvec-ref a i)) (y (pvec-ref b j)))
+        (cond
+          ((fx= x y) (intersect-two-gallop a (fx+ i 1) na b (fx+ j 1) nb (cons x acc) (fx+ cnt 1)))
+          ((fx< x y) (intersect-two-gallop a (fx+ i 1) na b j nb acc cnt))
+          (t (let ((j2 (pvec-gallop-ge b (fx+ j 1) 1 nb x)))
+               (cond
+                 ((fx>= j2 nb) (values (reverse acc) cnt))
+                 ((fx= (pvec-ref b j2) x) (intersect-two-gallop a (fx+ i 1) na b (fx+ j2 1) nb (cons x acc) (fx+ cnt 1)))
+                 (t (intersect-two-gallop a (fx+ i 1) na b j2 nb acc cnt)))))))))
+
+  ;; Adaptively intersects two sorted posting pvecs directly into (values ascending-ids count).
+  (def- intersect-two-pvecs ((a (pvec i64)) (b (pvec i64))) -> (values (list i64) i64)
+    (let ((na (pvec-len a)) (nb (pvec-len b)))
+      (cond
+        ((fx> nb (fxshl na 2)) (intersect-two-gallop a 0 na b 0 nb nil 0))
+        ((fx> na (fxshl nb 2)) (intersect-two-gallop b 0 nb a 0 na nil 0))
+        (t (intersect-two-merge a 0 na b 0 nb nil 0)))))
+
+  ;; Intersects ascending id list ids (length nids) with each posting pvec in pvs.
+  (def- intersect-all-pvecs ((ids (list i64)) (nids i64) (pvs (list (pair i64 (pvec i64))))) -> (list i64)
+    (if (or (fx= nids 0) (null pvs)) ids
+      (bind ((ids2 (list i64)) (n2 i64)) (intersect-list-pvec ids nids (cdr (car pvs)))
+        (intersect-all-pvecs ids2 n2 (cdr pvs)))))
+
+  ;; Merges two ascending-length lists of (len . pvec) pairs in O(|a| + |b|) time, O(1) stack.
+  (def- merge-pv-two ((a (list (pair i64 (pvec i64)))) (b (list (pair i64 (pvec i64))))
+                      (acc (list (pair i64 (pvec i64))))) -> (list (pair i64 (pvec i64)))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (car (car a)) (car (car b))) (merge-pv-two (cdr a) b (cons (car a) acc)))
+      (t (merge-pv-two a (cdr b) (cons (car b) acc)))))
+
+  ;; One bottom-up pass merging adjacent sorted runs of (len . pvec) pairs.
+  (def- merge-pv-pairs ((rs (list (list (pair i64 (pvec i64))))) (acc (list (list (pair i64 (pvec i64))))))
+      -> (list (list (pair i64 (pvec i64))))
+    (cond
+      ((null rs) (reverse acc))
+      ((null (cdr rs)) (reverse (cons (car rs) acc)))
+      (t (merge-pv-pairs (cddr rs) (cons (merge-pv-two (car rs) (cadr rs) nil) acc)))))
+
+  ;; Repeatedly merges adjacent runs until one sorted list remains (O(M log M) time, O(1) stack).
+  (def- merge-pv-all ((rs (list (list (pair i64 (pvec i64)))))) -> (list (pair i64 (pvec i64)))
+    (cond
+      ((null rs) nil)
+      ((null (cdr rs)) (car rs))
+      (t (merge-pv-all (merge-pv-pairs rs nil)))))
+
+  ;; Wraps each (len . pvec) entry as a singleton sorted run for bottom-up merge sort.
+  (def- wrap-pv-runs ((xs (list (pair i64 (pvec i64)))) (acc (list (list (pair i64 (pvec i64))))))
+      -> (list (list (pair i64 (pvec i64))))
+    (if (null xs) acc (wrap-pv-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Sorts (len . pvec) pairs by ascending length in O(M log M) time (O(1) fast paths for M <= 2).
+  (def- sort-pvs-by-len ((pvs (list (pair i64 (pvec i64))))) -> (list (pair i64 (pvec i64)))
+    (cond
+      ((or (null pvs) (null (cdr pvs))) pvs)
+      ((null (cddr pvs))
+       (let ((a (car pvs)) (b (cadr pvs)))
+         (if (fx<= (car a) (car b)) pvs (list b a))))
+      (t (merge-pv-all (wrap-pv-runs pvs nil)))))
+
+  ;; Partitions ms into deduplicated exact non-empty MEq (len . pvec) pairs and non-MEq/empty-MEq residuals;
+  ;; tracks empty-string MEq in seen to drop duplicate (name "") matchers and reject contradictions in O(1).
+  (def- split-eq-postings ((ix Index) (ms (list Matcher)) (seen (!map str str))
+                           (pvs (list (pair i64 (pvec i64)))) (rem (list Matcher))) -> (values bool (list (pair i64 (pvec i64))) (list Matcher))
+    (if (null ms)
+      (values t (sort-pvs-by-len pvs) (reverse rem))
       (let ((m (car ms)))
         (match m
           ((MEq nm val)
-           (if (equal val "")
-             (best-eq-matcher ix (cdr ms) best best-len)
-             (let* ((vm (get-or (index-postings ix) nm (map)))
-                    (pv (get-or vm val (pvec-empty)))
-                    (n (pvec-len pv)))
-               (if (fx< n best-len)
-                 (best-eq-matcher ix (cdr ms) m n)
-                 (best-eq-matcher ix (cdr ms) best best-len)))))
-          (_ (best-eq-matcher ix (cdr ms) best best-len))))))
+            (cond
+              ((has seen nm)
+               (if (equal (get seen nm) val)
+                 (split-eq-postings ix (cdr ms) seen pvs rem)
+                 (values nil nil nil)))
+              ((fx= (len val) 0)
+               (split-eq-postings ix (cdr ms) (put seen nm "") pvs (cons m rem)))
+              (t
+               (let* ((vm (get-or (index-postings ix) nm (map)))
+                      (pv (get-or vm val (pvec-empty)))
+                      (npv (pvec-len pv)))
+                 (if (fx= npv 0)
+                   (values nil nil nil)
+                   (split-eq-postings ix (cdr ms) (put seen nm val) (cons (cons npv pv) pvs) rem))))))
+          (_ (split-eq-postings ix (cdr ms) seen pvs (cons m rem)))))))
 
-  ;; The narrowest candidate list from the most selective equality matcher (fewest postings), else the first
+  ;; Intersects all exact non-empty MEq postings in ix and returns (values candidate-ids remaining-matchers);
+  ;; callers only need to evaluate remaining-matchers on each candidate.
+  (def index-candidates-rem ((ix Index) (ms (list Matcher))) -> (values (list i64) (list Matcher))
+    (bind ((ok bool) (pvs (list (pair i64 (pvec i64)))) (rem (list Matcher))) (split-eq-postings ix ms (make-map) nil nil)
+      (cond
+        ((not ok) (values nil nil))
+        ((pairp pvs)
+         (let ((p0 (cdr (car pvs))) (rest (cdr pvs)))
+           (if (null rest)
+             (values (pvec-list p0 (fx- (pvec-len p0) 1) nil) rem)
+             (bind ((ids0 (list i64)) (n0 i64)) (intersect-two-pvecs p0 (cdr (car rest)))
+               (values (intersect-all-pvecs ids0 n0 (cdr rest)) rem)))))
+        (t (let ((other (first-narrowing rem nil)))
+             (if (null other)
+               (values (_cu/all-ids (fx- (index-count ix) 1) nil) rem)
+               (bind ((_ok bool) (ids (list i64))) (matcher-ids ix other) (values ids rem))))))))
+
+  ;; The narrowest candidate list intersecting all exact non-empty MEq matchers, else the first
   ;; non-empty-matching matcher, else every id; callers still check each candidate against all matchers.
   (def index-candidates ((ix Index) (ms (list Matcher))) -> (list i64)
-    (let ((eqm (best-eq-matcher ix ms nil 1152921504606846975)))
-      (if (not (null eqm))
-        (bind ((ok bool) (ids (list i64))) (matcher-ids ix eqm) ids)
-        (let ((other (first-narrowing ms nil)))
-          (if (null other) (_cu/all-ids (fx- (index-count ix) 1) nil)
-            (bind ((ok bool) (ids (list i64))) (matcher-ids ix other) ids))))))
+    (bind ((ids (list i64)) (_rem (list Matcher))) (index-candidates-rem ix ms) ids))
 
   ;; The first matcher of ms that rejects the empty value (only equalities when eq-only).
   (def- first-narrowing ((ms (list Matcher)) (eq-only bool)) -> (? Matcher)
