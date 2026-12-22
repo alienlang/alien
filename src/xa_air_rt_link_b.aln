@@ -147,7 +147,7 @@
            (xa-air-rt-diet-has-sub-p nm "fd_size") (xa-air-rt-diet-has-sub-p nm "fd_mmap")
            (xa-air-rt-diet-has-sub-p nm "fd_write") (xa-air-rt-diet-has-sub-p nm "uring")
            (xa-air-rt-diet-has-sub-p nm "proc_spawn") (xa-air-rt-diet-has-sub-p nm "shm_ring")
-           (xa-air-rt-diet-has-sub-p nm "xxh64") (xa-air-rt-diet-has-sub-p nm "i128")
+           (xa-air-rt-diet-has-sub-p nm "xxh64") (xa-air-rt-diet-has-sub-p nm "i128") (xa-air-rt-diet-has-sub-p nm "fd_fstat")
            (xa-set-has nm " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_variadic_add rt_variadic_mul rt_b_add rt_b_sub rt_b_mul rt_b_int rt_clo_add rt_clo_sub rt_clo_mul rt_clo_div rt_clo_mod rt_clo_int rt_b_i32_vec_dot rt_clo_i32_vec_dot rt_b_i32_vec_sum rt_clo_i32_vec_sum rt_vref_i64s rt_b_pfold rt_clo_pfold "))))
 
 ;; True when any symbol in `refs` can construct a tag-6 BigInt value.

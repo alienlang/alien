@@ -1240,11 +1240,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L531):**
+- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L558):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L539):**
+- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L566):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -2454,7 +2454,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Cap:** `!fs`
   - **Description:** Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`).
 
-### File-Descriptor & Read-Only `mmap` I/O (`27`)
+### File-Descriptor & Read-Only `mmap` I/O (`28`)
 
 Low-level positional file-descriptor operations and generation-pinned read-only `mmap` handles for zero-copy storage engines (`db.*`, `dw.*`):
 
@@ -2474,6 +2474,10 @@ Low-level positional file-descriptor operations and generation-pinned read-only 
   - **Signature:** `(fd-fstat fd)`
   - **Cap:** `!fs-ro`
   - **Description:** Query metadata of open `fd` via `EINTR`-retrying `fstat(2)` and return a 6-element vector `#[dev ino uid mode size mtime_ns]` with lossless signed 128-bit `mtime_ns` (`st_mtime * 10^9 + st_mtime_nsec`, promoting to exact BigInt outside fixnum/i64 range), or `-errno` (`-9` `-EBADF` for invalid/closed `fd`); traps on non-fixnum `fd`. Supported on Linux and Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`.
+- **`fd-fstatat`:**
+  - **Signature:** `(fd-fstatat dirfd relpath flags)`
+  - **Cap:** `!fs-ro`
+  - **Description:** Query metadata of `relpath` relative to directory fd `dirfd` (`0 <= dirfd < 2^31`, or `-100` for `AT_FDCWD`) via `EINTR`-retrying `fstatat(2)`/`newfstatat(2)` and return the same 6-element vector `#[dev ino uid mode size mtime_ns]` as `fd-fstat` with lossless signed 128-bit `mtime_ns`, or `-errno`. Portable `flags` accepts `0` (follow symlinks) or `1` (`AT_SYMLINK_NOFOLLOW`, translated in the PAL to Linux `0x100` / Apple Darwin `0x20`); any other `flags` value or an embedded NUL byte in `relpath` returns `-22` (`-EINVAL`) upfront on all targets, out-of-range `dirfd` (`< 0` other than `-100`, or `>= 2^31`) returns `-9` (`-EBADF`), and wrong argument types trap. Supported on Linux and Apple Darwin; validates `dirfd`/`flags`/NUL upfront and returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`.
 - **`fd-close`:**
   - **Signature:** `(fd-close fd)`
   - **Cap:** `!fs`
