@@ -2671,19 +2671,28 @@
 
 ;; Evaluate relational comparisons (`l.ult` + `"rel?"` `le:`/`ge:`/`gt:`/`lt:`/`ule:`/`uge:`) to `'true`, `'false`, or nil.
 (def xa-air-opt-dp-eval-rel-cmp (op a0 a1 ptr-m)
-  (cond
-    ((and (equal op "l.ult") (xa-air-opt-dp-eval-rel-ult a0 a1 ptr-m)) 'true)
-    ((not (and (fx> (map-len ptr-m) 0) (has ptr-m "rel?")
-               (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var))) nil)
-    (t (let ((va (xa-air-v-op-arg1 a0)) (vb (xa-air-v-op-arg1 a1)))
-         (cond
-           ((and (or (equal op "l.le") (and (equal op "l.ule") (has ptr-m (cat "ge0:" va)) (has ptr-m (cat "ge0:" vb))))
-                 (has ptr-m (xa-air-opt-dp-pair-key "le:" va vb))) 'true)
-           ((and (or (equal op "l.ge") (and (equal op "l.uge") (has ptr-m (cat "ge0:" va)) (has ptr-m (cat "ge0:" vb))))
-                 (has ptr-m (xa-air-opt-dp-pair-key "le:" vb va))) 'true)
-           ((and (equal op "l.gt") (has ptr-m (xa-air-opt-dp-pair-key "le:" va vb))) 'false)
-           ((and (equal op "l.lt") (has ptr-m (xa-air-opt-dp-pair-key "le:" vb va))) 'false)
-           (t nil))))))
+  (if (or (not (stringp op)) (fx< (len op) 4)) nil
+    (let ((c2 (byte op 2)))
+      (cond
+        ((and (fx= c2 117) (equal op "l.ult")) (if (xa-air-opt-dp-eval-rel-ult a0 a1 ptr-m) 'true nil))
+        ((not (and (or (fx= c2 108) (fx= c2 103) (fx= c2 117))
+                   (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var)
+                   (has ptr-m "rel?"))) nil)
+        (t (let ((va (xa-air-v-op-arg1 a0)) (vb (xa-air-v-op-arg1 a1)))
+             (cond
+               ((fx= c2 108)
+                (cond ((and (equal op "l.le") (has ptr-m (xa-air-opt-dp-pair-key "le:" va vb))) 'true)
+                      ((and (equal op "l.lt") (has ptr-m (xa-air-opt-dp-pair-key "le:" vb va))) 'false)
+                      (t nil)))
+               ((fx= c2 103)
+                (cond ((and (equal op "l.ge") (has ptr-m (xa-air-opt-dp-pair-key "le:" vb va))) 'true)
+                      ((and (equal op "l.gt") (has ptr-m (xa-air-opt-dp-pair-key "le:" va vb))) 'false)
+                      (t nil)))
+               ((and (equal op "l.ule") (has ptr-m (cat "ge0:" va)) (has ptr-m (cat "ge0:" vb))
+                     (has ptr-m (xa-air-opt-dp-pair-key "le:" va vb))) 'true)
+               ((and (equal op "l.uge") (has ptr-m (cat "ge0:" va)) (has ptr-m (cat "ge0:" vb))
+                     (has ptr-m (xa-air-opt-dp-pair-key "le:" vb va))) 'true)
+               (t nil))))))))
 
 ;; Match `sum` as `base + d1` or `(base + d1) + d2` with `d1, d2` small non-negative var or `0..4096` imm.
 (def xa-air-dsb-inc-of-ext-p (sum base def-m (d i64)) -> bool
