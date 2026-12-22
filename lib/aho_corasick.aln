@@ -152,9 +152,9 @@
         (complete tree code links w (fx+ node 1) n
           (overlay tree code links (tr/first-child tree node) (tr/end-child tree node) base w a)))))
 
-  ;; Maps a 5-byte little-endian word (0..2^40-1) to a 21-bit bitmap index in 0..2097151 without fixnum overflow.
-  (defmacro wm-hash21 (w5)
-    `(let* ((w# ,w5) (x# (fxxor (fxand w# 16777215) (fxshr w# 20))))
+  ;; Maps the low 40 bits of a 56-bit word directly to a 21-bit bitmap index (avoids 64-bit movabs 0xffffffffff mask).
+  (defmacro wm-hash21-56 (w56)
+    `(let* ((w# ,w56) (x# (fxxor (fxand w# 16777215) (fxand (fxshr w# 20) 1048575))))
        (fxand (fxshr (fx* x# 2654435761) 11) 2097151)))
 
   ;; Maps a 4-byte little-endian word to a 16-bit bucket in 0..65535 without 61-bit fixnum overflow.
@@ -178,7 +178,7 @@
       (let* ((p (car (at xs i))) (lim (fx- wl 5)))
         (if (fx> j lim)
           (wm-fill-bits xs (fx+ i 1) 0 wl bits)
-          (let* ((h (wm-hash21 (read-u40 p (fx+ (fx- (len p) wl) j)))) (idx (fxshr h 3)))
+          (let* ((h (wm-hash21-56 (read-u40 p (fx+ (fx- (len p) wl) j)))) (idx (fxshr h 3)))
             (wm-fill-bits xs i (fx+ j 1) wl (u8-vec-set bits idx (fxor (u8-vec-ref bits idx) (fxshl 1 (fxand h 7))))))))))
 
   ;; Counts set bits in bits[0..n) to reject dense bitmaps.
@@ -301,12 +301,33 @@
       (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i))))
         (count-sparse m s (fx+ i 1) next (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))))
 
-  ;; Compact stride-S 5-gram 256 KiB bitmap scanner advancing pos until a 5-gram hits or pos > n.
+  ;; 4x-unrolled stride-S 5-gram 256 KiB bitmap scanner using single-load bytes-u56-at and 4-way L2 MLP.
   (def- wm-advance ((wbits u8-vec) (s str) (n i64) (st i64) (pos i64)) -> i64
-    (if (fx> pos n) pos
-      (let* ((h (wm-hash21 (read-u40 s (fx- pos 5))))
-             (hit (fxand (u8-vec-ref wbits (fxshr h 3)) (fxshl 1 (fxand h 7)))))
-        (if (not (fx= hit 0)) pos (wm-advance wbits s n st (fx+ pos st))))))
+    (let ((st4 (fxshl st 2)))
+      (cond
+        ((fx<= (fx+ (fx+ pos st4) 2) n)
+         (let* ((p1 (fx+ pos st))
+                (p2 (fx+ p1 st))
+                (p3 (fx+ p2 st))
+                (h0 (wm-hash21-56 (bytes-u56-at s (fx- pos 5))))
+                (h1 (wm-hash21-56 (bytes-u56-at s (fx- p1 5))))
+                (h2 (wm-hash21-56 (bytes-u56-at s (fx- p2 5))))
+                (h3 (wm-hash21-56 (bytes-u56-at s (fx- p3 5))))
+                (b0 (fxand (u8-vec-ref wbits (fxshr h0 3)) (fxshl 1 (fxand h0 7))))
+                (b1 (fxand (u8-vec-ref wbits (fxshr h1 3)) (fxshl 1 (fxand h1 7))))
+                (b2 (fxand (u8-vec-ref wbits (fxshr h2 3)) (fxshl 1 (fxand h2 7))))
+                (b3 (fxand (u8-vec-ref wbits (fxshr h3 3)) (fxshl 1 (fxand h3 7)))))
+           (cond
+             ((fx= (fxor (fxor b0 b1) (fxor b2 b3)) 0)
+              (wm-advance wbits s n st (fx+ pos st4)))
+             ((not (fx= b0 0)) pos)
+             ((not (fx= b1 0)) p1)
+             ((not (fx= b2 0)) p2)
+             (t p3))))
+        ((fx> pos n) pos)
+        (t (let* ((h (wm-hash21-56 (read-u40 s (fx- pos 5))))
+                  (hit (fxand (u8-vec-ref wbits (fxshr h 3)) (fxshl 1 (fxand h 7)))))
+             (if (not (fx= hit 0)) pos (wm-advance wbits s n st (fx+ pos st))))))))
 
   ;; Verifies candidates in hash bucket cur (length <= 8) ending at e, emitting hits in descending length order.
   (def- wm-verify-bkt ((bkt i32-vec) (entries (vec (pair str (list i64)))) (s str) (e i64) (wt i64)
