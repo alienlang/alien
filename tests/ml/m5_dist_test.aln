@@ -2,6 +2,7 @@
 
 (import str :as strx)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import ml.num :as num)
 (import ml.philox :as ph)
 (import ml.tensor :as ten)
@@ -893,9 +894,15 @@
          (tr (xa-try
                (lambda ()
                  (let* ((rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+                        (mock-fs-o (sh/path-join tmpdir "mock_libnccl_fs.o"))
+                        (fs-res (sh/exec-cmd (list "build/alien" "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2"
+                                                   "--caps" "ffi" "--verify-ir" "--lib-dir" "lib"
+                                                   "--out-obj" mock-fs-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln")
+                                             ""))
+                        (_fs (assert-eq (cat "build mock_libnccl_fs.o failed: " (at fs-res 2)) 0 (at fs-res 0)))
                         (mock-so (sh/path-join tmpdir "mock_libnccl.so"))
                         (cc-res (sh/exec-cmd (list "cc" "-O2" "-fPIC" "-shared"
-                                                   "-o" mock-so "ext/ml/mock_libnccl.c")
+                                                   "-o" mock-so "ext/ml/mock_libnccl.c" mock-fs-o)
                                              ""))
                         (_cc (assert-eq (cat "build mock_libnccl.so failed: " (at cc-res 2)) 0 (at cc-res 0)))
                         (worker-bin (sh/path-join tmpdir "m5_dist_worker"))

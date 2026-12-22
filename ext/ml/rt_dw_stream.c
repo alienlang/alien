@@ -8,7 +8,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fenv.h>
-#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -22,7 +21,6 @@
 #include "rt_dw_stream_ptx.h"
 
 #define DW_ALIGN 256u
-#define DW_MAX_TENSOR_BYTES (UINT64_C(64) << 30)
 
 typedef struct { size_t at[RT_DW_COLUMNS], bytes; } DwLayout;
 typedef struct { uint8_t *data; size_t sparse_ids, uhm_ids; } DwHost;
@@ -95,139 +93,89 @@ struct rt_dw_stream {
     int input_status, final_status;
 };
 
-/* Match the PTX range reduction and Horner sequence. The atanh argument is
- * at most 0.2 in magnitude, including the unreduced small-input branch. */
-static double dw_log1p(double x) {
-    double t;
-    int exponent = 0;
-    if (x < 0.5) t = x / (2.0 + x);
-    else {
-        double m = 2.0 * frexp(1.0 + x, &exponent);
-        --exponent;
-        if (m > 0x1.6a09e667f3bcdp0) { m *= 0.5; ++exponent; }
-        t = (m - 1.0) / (m + 1.0);
-    }
-    double t2 = t * t;
-    static const double coeff[] = {1.0/17, 1.0/15, 1.0/13, 1.0/11, 1.0/9, 1.0/7, 1.0/5, 1.0/3, 1.0};
-    double sum = 1.0/19;
-    for (size_t i = 0; i < sizeof(coeff) / sizeof(*coeff); ++i) sum = fma(sum, t2, coeff[i]);
-    return fma(exponent, 0x1.62e42fefa39efp-1, (2.0 * t) * sum);
-}
+/* Freestanding zero-UND Alien leaves (ext/ml/kernels/rt_dw_stream_leaves.aln). */
+extern uint32_t dw_fs_dense_bits(uint32_t xb, uint32_t mb, uint32_t ib);
+extern uint64_t dw_fs_hash_ref(uint64_t id, uint64_t seed, uint64_t rows);
+extern int32_t dw_fs_uhm_ref(int64_t *out, uint64_t max_len, const int64_t *ids, uint64_t ilen);
+extern uint64_t dw_fs_options_bytes(uint32_t d_dense, uint32_t n_tables);
+extern int32_t dw_fs_pack_options(uint8_t *options, const rt_dw_stream_config_t *cfg);
+extern int32_t dw_fs_plan(void *plan, const rt_dw_stream_config_t *cfg);
+extern int32_t dw_fs_init_slots(const void *plan, void *host_ring, uint64_t slab_base, uint32_t backend,
+                                DwHost *hosts, DwOutput *outputs, uint64_t out_stride);
+extern int32_t dw_fs_decode_column(uint8_t *dst, uint64_t count, uint32_t width, uint32_t tag,
+                                   int32_t is_float, const uint8_t *src, uint64_t n);
+extern int32_t dw_fs_decode(const void *plan, const rt_dw_stream_config_t *cfg, uint8_t *indices,
+                            DwHost *host, const uint8_t *p, uint64_t n);
+extern int32_t dw_fs_bind_view(const void *plan, int32_t sparse_dtype, const DwHost *host,
+                               rt_dw_gpu_slab_t *view, uint64_t seq);
+extern int32_t dw_fs_cpu_transform(const void *plan, const rt_dw_stream_config_t *cfg,
+                                   const uint8_t *options, const DwHost *host, const rt_dw_gpu_slab_t *view);
+
+/* C-ABI layout pins matching ext/ml/kernels/rt_dw_stream_leaves.aln. */
+_Static_assert(sizeof(size_t) == 8 && sizeof(void *) == 8, "64-bit LP64 ABI");
+_Static_assert(sizeof(rt_dw_stream_config_t) == 96 && offsetof(rt_dw_stream_config_t, batch_size) == 0 &&
+               offsetof(rt_dw_stream_config_t, d_dense) == 4 && offsetof(rt_dw_stream_config_t, n_tables) == 8 &&
+               offsetof(rt_dw_stream_config_t, n_uhm_seqs) == 12 && offsetof(rt_dw_stream_config_t, uhm_max_len) == 16 &&
+               offsetof(rt_dw_stream_config_t, n_task_labels) == 20 && offsetof(rt_dw_stream_config_t, backend) == 24 &&
+               offsetof(rt_dw_stream_config_t, repeat) == 28 && offsetof(rt_dw_stream_config_t, sparse_offset_dtype) == 32 &&
+               offsetof(rt_dw_stream_config_t, max_sparse_ids) == 40 && offsetof(rt_dw_stream_config_t, max_uhm_ids) == 48 &&
+               offsetof(rt_dw_stream_config_t, max_frame_bytes) == 56 && offsetof(rt_dw_stream_config_t, table_rows) == 64 &&
+               offsetof(rt_dw_stream_config_t, hash_seed) == 72 && offsetof(rt_dw_stream_config_t, mean) == 80 &&
+               offsetof(rt_dw_stream_config_t, inv_std) == 88, "rt_dw_stream_config_t layout");
+_Static_assert(sizeof(DwLayout) == 64 && offsetof(DwLayout, bytes) == 56 &&
+               sizeof(DwHost) == 24 && offsetof(DwHost, sparse_ids) == 8 && offsetof(DwHost, uhm_ids) == 16 &&
+               offsetof(DwOutput, view) == 0, "DwLayout/DwHost/DwOutput layout");
+_Static_assert(sizeof(RtDlPtrArg) == 24 && offsetof(RtDlPtrArg, numel) == 8 &&
+               offsetof(RtDlPtrArg, dtype) == 16 && offsetof(RtDlPtrArg, flags) == 20 &&
+               sizeof(rt_dw_gpu_slab_t) == 272 && offsetof(rt_dw_gpu_slab_t, bytes) == 8 &&
+               offsetof(rt_dw_gpu_slab_t, sequence) == 16 && offsetof(rt_dw_gpu_slab_t, d_dense_bf16) == 24 &&
+               offsetof(rt_dw_gpu_slab_t, d_weights) == 64 && offsetof(rt_dw_gpu_slab_t, offsets) == 72 &&
+               offsetof(rt_dw_gpu_slab_t, args) == 120 && offsetof(rt_dw_gpu_slab_t, backend) == 264,
+               "rt_dw_gpu_slab_t layout");
+_Static_assert(offsetof(rt_dw_stream_t, output_layout) - offsetof(rt_dw_stream_t, input_layout) == 64 &&
+               offsetof(rt_dw_stream_t, stage_layout) - offsetof(rt_dw_stream_t, input_layout) == 128 &&
+               offsetof(rt_dw_stream_t, dense) - offsetof(rt_dw_stream_t, input_layout) == 192 &&
+               offsetof(rt_dw_stream_t, sparse_rows) - offsetof(rt_dw_stream_t, input_layout) == 200 &&
+               offsetof(rt_dw_stream_t, uhm_rows) - offsetof(rt_dw_stream_t, input_layout) == 208 &&
+               offsetof(rt_dw_stream_t, uhm_cells) - offsetof(rt_dw_stream_t, input_layout) == 216 &&
+               offsetof(rt_dw_stream_t, labels) - offsetof(rt_dw_stream_t, input_layout) == 224 &&
+               offsetof(rt_dw_stream_t, offset_width) - offsetof(rt_dw_stream_t, input_layout) == 232 &&
+               offsetof(rt_dw_stream_t, scratch) - offsetof(rt_dw_stream_t, input_layout) >= 240,
+               "rt_dw_stream plan block layout");
+_Static_assert(RT_DW_OK == 0 && RT_DW_INVALID == -1 && RT_DW_FORMAT == -3 && RT_DW_LIMIT == -4 &&
+               RT_DW_HEADER_BYTES == 120 && RT_DW_COLUMNS == 7 && RT_DW_ARGS == 6 &&
+               RT_DW_HOST_SLOTS == 3 && RT_DW_SLAB_SLOTS == 2 &&
+               RT_FFI_F32 == 0 && RT_FFI_I32 == 2 && RT_FFI_I64 == 4 && RT_FFI_BF16 == 8,
+               "ALDW constants");
+
+static void *dw_plan_ptr(rt_dw_stream_t *st) { return (uint8_t *)st + offsetof(rt_dw_stream_t, input_layout); }
+static const void *dw_plan_cptr(const rt_dw_stream_t *st) { return (const uint8_t *)st + offsetof(rt_dw_stream_t, input_layout); }
 
 uint16_t rt_dw_dense_ref(float x, float mean, float inv_std) {
-    if (!isfinite(x)) x = 0.0f;
-    float logged = (float)dw_log1p(fminf(fmaxf(x, 0.0f), 1000000.0f));
-    float diff = logged - mean, scaled = diff * inv_std;
-    float clipped = fminf(fmaxf(scaled, -10.0f), 10.0f);
-    uint32_t bits;
-    memcpy(&bits, &clipped, sizeof(bits));
-    return (uint16_t)((bits + UINT32_C(0x7fff) + ((bits >> 16) & 1)) >> 16);
+    uint32_t xb, mb, ib;
+    memcpy(&xb, &x, 4); memcpy(&mb, &mean, 4); memcpy(&ib, &inv_std, 4);
+    return (uint16_t)dw_fs_dense_bits(xb, mb, ib);
 }
 
-uint64_t rt_dw_hash_ref(uint64_t id, uint64_t seed, uint64_t rows) {
-    uint64_t x = id ^ seed;
-    x = (x ^ (x >> 33)) * UINT64_C(0xff51afd7ed558ccd);
-    x = (x ^ (x >> 33)) * UINT64_C(0xc4ceb9fe1a85ec53);
-    /* rows == 0 has no bucket; stream configs reject it, but this exported reference must not
-     * trap (an integer division by zero kills the calling process, e.g. a ctypes host). */
-    return rows ? (x ^ (x >> 33)) % rows : 0;
-}
+uint64_t rt_dw_hash_ref(uint64_t id, uint64_t seed, uint64_t rows) { return dw_fs_hash_ref(id, seed, rows); }
 
 void rt_dw_uhm_ref(int64_t *out, size_t max_len, const int64_t *ids, size_t len) {
-    size_t take = len < max_len ? len : max_len;
-    if (take) memcpy(out, ids + (len - take), take * sizeof(*out));
-    if (take < max_len) memset(out + take, 0, (max_len - take) * sizeof(*out));
-}
-
-static bool dw_u64_to_size(uint64_t x, size_t *out) {
-    if (x > (uint64_t)SIZE_MAX) return false;
-    *out = (size_t)x;
-    return true;
-}
-
-static bool dw_mul(size_t a, size_t b, size_t *out) {
-    if (a && b > SIZE_MAX / a) return false;
-    *out = a * b;
-    return true;
-}
-
-static bool dw_mul_u64_to_size(uint64_t a, uint64_t b, size_t *out) {
-    if (a && b > UINT64_MAX / a) return false;
-    return dw_u64_to_size(a * b, out);
-}
-
-static bool dw_layout_add(DwLayout *l, unsigned col, size_t count, unsigned width) {
-    size_t n;
-    if (!dw_mul(count, width, &n) || n > DW_MAX_TENSOR_BYTES ||
-        l->bytes > (size_t)PTRDIFF_MAX - DW_ALIGN ||
-        n > (size_t)PTRDIFF_MAX - DW_ALIGN - l->bytes)
-        return false;
-    l->at[col] = l->bytes;
-    l->bytes += (n + DW_ALIGN - 1) & ~(size_t)(DW_ALIGN - 1);
-    return true;
-}
-
-static int dw_plan(rt_dw_stream_t *st, const rt_dw_stream_config_t *c) {
-    if (!c->batch_size || c->backend > RT_DW_CUDA || c->repeat > 1 ||
-        (c->sparse_offset_dtype != RT_FFI_I32 && c->sparse_offset_dtype != RT_FFI_I64) ||
-        (c->d_dense && (!c->mean || !c->inv_std)) || (c->n_tables && !c->table_rows) ||
-        (!c->n_tables && c->max_sparse_ids) || (!c->n_uhm_seqs && c->max_uhm_ids) ||
-        c->max_frame_bytes < RT_DW_HEADER_BYTES) return RT_DW_INVALID;
-    st->offset_width = c->sparse_offset_dtype == RT_FFI_I32 ? 4 : 8;
-    size_t max_sparse_sz = 0, max_uhm_sz = 0;
-    if (c->max_frame_bytes > (size_t)PTRDIFF_MAX || c->max_uhm_ids > DW_MAX_TENSOR_BYTES / 8 ||
-        c->max_sparse_ids > DW_MAX_TENSOR_BYTES / 8 ||
-        !dw_u64_to_size(c->max_sparse_ids, &max_sparse_sz) ||
-        !dw_u64_to_size(c->max_uhm_ids, &max_uhm_sz) ||
-        max_sparse_sz > SIZE_MAX / 8 || max_uhm_sz > SIZE_MAX / 8 ||
-        ((uint64_t)c->d_dense + (uint64_t)c->n_tables) > (uint64_t)(SIZE_MAX / 8) ||
-        ((uint64_t)c->d_dense + (uint64_t)c->n_tables) > DW_MAX_TENSOR_BYTES / 8 ||
-        (st->offset_width == 4 && c->max_sparse_ids > INT32_MAX) ||
-        !dw_mul_u64_to_size(c->batch_size, c->d_dense, &st->dense) ||
-        !dw_mul_u64_to_size(c->batch_size, c->n_tables, &st->sparse_rows) || st->sparse_rows == SIZE_MAX ||
-        !dw_mul_u64_to_size(c->batch_size, c->n_uhm_seqs, &st->uhm_rows) || st->uhm_rows == SIZE_MAX ||
-        !dw_mul_u64_to_size(st->uhm_rows, c->uhm_max_len, &st->uhm_cells) ||
-        !dw_mul_u64_to_size(c->batch_size, c->n_task_labels, &st->labels)) return RT_DW_LIMIT;
-    size_t in_counts[] = {st->dense, st->sparse_rows + 1, max_sparse_sz,
-                          st->uhm_rows + 1, max_uhm_sz, st->labels, st->labels};
-    unsigned in_width[] = {4, st->offset_width, 8, 8, 8, 4, 4};
-    for (unsigned i = 0; i < RT_DW_COLUMNS; ++i) {
-        if (!dw_layout_add(&st->input_layout, i, in_counts[i], in_width[i])) return RT_DW_LIMIT;
-        if ((i == RT_DW_DENSE || i == RT_DW_SPARSE_IDS || i == RT_DW_UHM_LENGTHS || i == RT_DW_UHM_IDS) &&
-            !dw_layout_add(&st->stage_layout, i, in_counts[i], in_width[i])) return RT_DW_LIMIT;
-    }
-    size_t out_counts[] = {st->dense, st->sparse_rows + 1, max_sparse_sz,
-                           st->uhm_cells, st->labels, st->labels};
-    unsigned out_width[] = {2, st->offset_width, 8, 8, 4, 4};
-    for (unsigned i = 0; i < RT_DW_ARGS; ++i)
-        if (!dw_layout_add(&st->output_layout, i, out_counts[i], out_width[i])) return RT_DW_LIMIT;
-    if (st->input_layout.bytes > (size_t)PTRDIFF_MAX / RT_DW_HOST_SLOTS ||
-        st->output_layout.bytes > (size_t)PTRDIFF_MAX / RT_DW_SLAB_SLOTS) return RT_DW_LIMIT;
-    for (uint32_t i = 0; i < c->n_tables; ++i)
-        if (!c->table_rows[i] || c->table_rows[i] > INT64_MAX) return RT_DW_INVALID;
-    for (uint32_t i = 0; i < c->d_dense; ++i)
-        if (!isfinite(c->mean[i]) || !isfinite(c->inv_std[i])) return RT_DW_INVALID;
-    return RT_DW_OK;
+    (void)dw_fs_uhm_ref(out, max_len, ids, len);
 }
 
 static size_t dw_options_bytes(const rt_dw_stream_t *st) {
-    return ((size_t)st->cfg.d_dense + st->cfg.n_tables) * 8;
+    return (size_t)dw_fs_options_bytes(st->cfg.d_dense, st->cfg.n_tables);
 }
 
 static int dw_setup_host(rt_dw_stream_t *st) {
     size_t size = dw_options_bytes(st);
-    const size_t d = (size_t)st->cfg.d_dense * 4;
     st->options = malloc(size ? size : 1);
     st->indices = malloc(st->input_layout.at[RT_DW_SPARSE_IDS] - st->input_layout.at[RT_DW_SPARSE_OFFSETS] +
                          (st->uhm_rows + 1) * 8);
     bool scratch_needed = st->source.read_batch != dw_read_batch || ((DwSource *)st->source.ctx)->kind != DW_MEM;
     if (scratch_needed) st->scratch = malloc(st->cfg.max_frame_bytes);
     if (!st->options || !st->indices || (scratch_needed && !st->scratch)) return RT_DW_NOMEM;
-    if (d) {
-        memcpy(st->options, st->cfg.mean, d);
-        memcpy(st->options + d, st->cfg.inv_std, d);
-    }
-    if (st->cfg.n_tables) memcpy(st->options + 2 * d, st->cfg.table_rows, (size_t)st->cfg.n_tables * 8);
+    (void)dw_fs_pack_options(st->options, &st->cfg);
     return RT_DW_OK;
 }
 
@@ -235,131 +183,7 @@ static uint8_t *dw_input(const rt_dw_stream_t *st, const DwHost *h, unsigned col
     return h->data + st->input_layout.at[col];
 }
 
-/* Validate numerically on cached memory before publishing write-combined
- * staging. Expand UHM lengths backwards into a prefix array in place. */
-static bool dw_indices(rt_dw_stream_t *st, DwHost *h, size_t sparse, size_t uhm) {
-    const unsigned width = st->offset_width;
-    uint64_t prev = dw_native(st->indices, width);
-    if (prev) return false;
-    for (size_t i = 1; i <= st->sparse_rows; ++i) {
-        uint64_t next = dw_native(st->indices + i * width, width);
-        if (next < prev || next > sparse) return false;
-        prev = next;
-    }
-    if (prev != sparse) return false;
-    size_t n = (st->sparse_rows + 1) * width;
-    uint8_t *lens = st->indices + n;
-    uint64_t left = uhm;
-    for (size_t i = st->uhm_rows; i; --i) {
-        uint64_t len = dw_native(lens + (i - 1) * 4, 4);
-        if (len > INT32_MAX || len > left) return false;
-        dw_store(lens + i * 8, 8, left);
-        left -= len;
-    }
-    if (left) return false;
-    dw_store(lens, 8, 0);
-    memcpy(dw_input(st, h, RT_DW_SPARSE_OFFSETS), st->indices, n);
-    memcpy(dw_input(st, h, RT_DW_UHM_LENGTHS), lens, (st->uhm_rows + 1) * 8);
-    return true;
-}
-
-static int dw_decode(rt_dw_stream_t *st, DwHost *h, const uint8_t *p, size_t n) {
-    size_t expected;
-    if (!p || n < RT_DW_HEADER_BYTES) return RT_DW_FORMAT;
-    if (n > st->cfg.max_frame_bytes) return RT_DW_LIMIT;
-    int rc = dw_frame_size(p, n, &expected);
-    if (rc != RT_DW_OK || expected != n) return RT_DW_FORMAT;
-    uint32_t flags = (uint32_t)dw_le(p + 12, 4);
-    if ((flags & ~(RT_DW_OFFSET_I32 | ((1u << (3u * RT_DW_COLUMNS)) - 1))) ||
-        !!(flags & RT_DW_OFFSET_I32) != (st->offset_width == 4)) return RT_DW_FORMAT;
-    const uint32_t shape[] = {st->cfg.batch_size, st->cfg.d_dense, st->cfg.n_tables, st->cfg.n_uhm_seqs,
-                              st->cfg.uhm_max_len, st->cfg.n_task_labels};
-    for (unsigned i = 0; i < sizeof(shape) / sizeof(*shape); ++i)
-        if (dw_le(p + 16 + 4 * i, 4) != shape[i]) return RT_DW_FORMAT;
-    uint64_t sparse = dw_le(p + 40, 8), uhm = dw_le(p + 48, 8);
-    if (sparse > st->cfg.max_sparse_ids || uhm > st->cfg.max_uhm_ids) return RT_DW_LIMIT;
-    size_t sparse_sz = 0, uhm_sz = 0;
-    if (!dw_u64_to_size(sparse, &sparse_sz) || !dw_u64_to_size(uhm, &uhm_sz)) return RT_DW_LIMIT;
-    const size_t count[] = {st->dense, st->sparse_rows + 1, sparse_sz, st->uhm_rows,
-                            uhm_sz, st->labels, st->labels};
-    const unsigned widths[] = {4, st->offset_width, 8, 4, 8, 4, 4};
-    size_t off = RT_DW_HEADER_BYTES;
-    if (dw_le(p + 64, 8) != off) return RT_DW_FORMAT;
-    for (unsigned i = 0; i < RT_DW_COLUMNS; ++i) {
-        uint64_t end = i + 1 == RT_DW_COLUMNS ? (uint64_t)n : dw_le(p + 64 + 8 * (i + 1), 8);
-        if (end < (uint64_t)off || end > (uint64_t)n) return RT_DW_FORMAT;
-        uint8_t *dst = i == RT_DW_SPARSE_OFFSETS ? st->indices : i == RT_DW_UHM_LENGTHS ?
-                       st->indices + (st->sparse_rows + 1) * st->offset_width : dw_input(st, h, i);
-        bool is_float = i == RT_DW_DENSE || i == RT_DW_LABELS || i == RT_DW_WEIGHTS;
-        if (!dw_decode_column(dst, count[i], widths[i], (flags >> (i * 3)) & 7, is_float,
-                              p + off, (size_t)end - off)) return RT_DW_FORMAT;
-        off = (size_t)end;
-    }
-    if (!dw_indices(st, h, sparse_sz, uhm_sz)) return RT_DW_FORMAT;
-    h->sparse_ids = sparse_sz;
-    h->uhm_ids = uhm_sz;
-    return RT_DW_OK;
-}
-
 #include "rt_dw_stream_cuda.h"
-
-static void dw_bind_view(rt_dw_stream_t *st, DwOutput *o, const DwHost *h, uint64_t sequence) {
-    rt_dw_gpu_slab_t *v = &o->view;
-    int64_t count[] = {(int64_t)st->dense, (int64_t)(st->sparse_rows + 1), (int64_t)h->sparse_ids,
-                       (int64_t)st->uhm_cells, (int64_t)st->labels, (int64_t)st->labels};
-    int32_t dtype[] = {RT_FFI_BF16, st->cfg.sparse_offset_dtype, RT_FFI_I64, RT_FFI_I64, RT_FFI_F32, RT_FFI_F32};
-    for (unsigned i = 0; i < RT_DW_ARGS; ++i) {
-        v->offsets[i] = st->output_layout.at[i];
-        v->args[i] = (RtDlPtrArg){v->base + v->offsets[i], count[i], dtype[i], 0};
-    }
-    v->d_dense_bf16 = v->args[RT_DW_ARG_DENSE].dev_ptr;
-    v->d_sparse_offsets = v->args[RT_DW_ARG_SPARSE_OFFSETS].dev_ptr;
-    v->d_sparse_ids = v->args[RT_DW_ARG_SPARSE_IDS].dev_ptr;
-    v->d_uhm_ids = v->args[RT_DW_ARG_UHM_IDS].dev_ptr;
-    v->d_labels = v->args[RT_DW_ARG_LABELS].dev_ptr;
-    v->d_weights = v->args[RT_DW_ARG_WEIGHTS].dev_ptr;
-    v->sequence = sequence;
-}
-
-static float dw_float(const uint8_t *p) {
-    float v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static void dw_cpu_transform(const rt_dw_stream_t *st, const DwHost *h, const rt_dw_gpu_slab_t *v) {
-    const uint8_t *dense = dw_input(st, h, RT_DW_DENSE);
-    uint16_t *bf16 = (void *)(uintptr_t)v->d_dense_bf16;
-    size_t d = st->cfg.d_dense;
-    for (size_t i = 0; i < st->dense; ++i) {
-        size_t col = i % d;
-        bf16[i] = rt_dw_dense_ref(dw_float(dense + i * 4), dw_float(st->options + col * 4),
-                                  dw_float(st->options + (d + col) * 4));
-    }
-    const uint8_t *offs = dw_input(st, h, RT_DW_SPARSE_OFFSETS);
-    const uint8_t *ids = dw_input(st, h, RT_DW_SPARSE_IDS);
-    uint64_t *buckets = (void *)(uintptr_t)v->d_sparse_ids;
-    unsigned w = st->offset_width;
-    memcpy((void *)(uintptr_t)v->d_sparse_offsets, offs, (st->sparse_rows + 1) * w);
-    size_t j = 0;
-    for (uint32_t t = 0; t < st->cfg.n_tables; ++t) {
-        size_t end = dw_native(offs + ((size_t)t + 1) * st->cfg.batch_size * w, w);
-        uint64_t rows = dw_native(st->options + (d + t) * 8, 8);
-        for (; j < end; ++j) buckets[j] = rt_dw_hash_ref(dw_native(ids + j * 8, 8), st->cfg.hash_seed, rows);
-    }
-    if (st->uhm_cells) {
-        const uint8_t *prefix = dw_input(st, h, RT_DW_UHM_LENGTHS);
-        const int64_t *events = (const void *)dw_input(st, h, RT_DW_UHM_IDS);
-        int64_t *out = (void *)(uintptr_t)v->d_uhm_ids;
-        size_t len = st->cfg.uhm_max_len;
-        for (size_t i = 0; i < st->uhm_rows; ++i) {
-            size_t start = dw_native(prefix + i * 8, 8), end = dw_native(prefix + (i + 1) * 8, 8);
-            rt_dw_uhm_ref(out + i * len, len, events + start, end - start);
-        }
-    }
-    memcpy((void *)(uintptr_t)v->d_labels, dw_input(st, h, RT_DW_LABELS), st->labels * 4);
-    memcpy((void *)(uintptr_t)v->d_weights, dw_input(st, h, RT_DW_WEIGHTS), st->labels * 4);
-}
 
 static void dw_notify(rt_dw_stream_t *st) { pthread_cond_broadcast(&st->change); }
 
@@ -396,7 +220,7 @@ static void *dw_produce(void *arg) {
             if (rc > 0) rc = RT_DW_IO;
             break;
         }
-        if (rc == RT_DW_OK) rc = dw_decode(st, h, frame, len);
+        if (rc == RT_DW_OK) rc = dw_fs_decode(dw_plan_cptr(st), &st->cfg, st->indices, h, frame, len);
         else if (rc > 0 && rc != RT_DW_EOF) rc = RT_DW_IO;
         pthread_mutex_lock(&st->mutex);
         if (rc != RT_DW_OK || st->stopping) break;
@@ -429,9 +253,9 @@ static void *dw_upload(void *arg) {
         DwHost *h = &st->host[st->host_done % RT_DW_HOST_SLOTS];
         o->state = OUT_FILL;
         pthread_mutex_unlock(&st->mutex);
-        dw_bind_view(st, o, h, st->published);
+        (void)dw_fs_bind_view(dw_plan_cptr(st), st->cfg.sparse_offset_dtype, h, &o->view, st->published);
         if (gpu) rc = dw_cuda_submit(st, h, o);
-        else dw_cpu_transform(st, h, &o->view);
+        else (void)dw_fs_cpu_transform(dw_plan_cptr(st), &st->cfg, st->options, h, &o->view);
         pthread_mutex_lock(&st->mutex);
         if (rc != RT_DW_OK) break;
         o->state = OUT_READY;
@@ -525,7 +349,7 @@ int rt_dw_stream_create(rt_dw_stream_t **out, rt_dw_source_t source, const rt_dw
     if (pthread_cond_init(&st->change, NULL)) { pthread_mutex_destroy(&st->mutex); free(st); return RT_DW_IO; }
     st->cfg = *config;
     st->source = source;
-    int rc = dw_plan(st, config);
+    int rc = dw_fs_plan(dw_plan_ptr(st), config);
     if (rc == RT_DW_OK && dw_cancel_pipe(st->cancel)) rc = RT_DW_IO;
     if (rc == RT_DW_OK) rc = dw_setup_host(st);
     if (rc == RT_DW_OK && config->backend != RT_DW_CPU) {
@@ -542,14 +366,8 @@ int rt_dw_stream_create(rt_dw_stream_t **out, rt_dw_source_t source, const rt_dw
         if (!st->host_ring || !st->cpu_slabs) rc = RT_DW_NOMEM;
     }
     if (rc != RT_DW_OK) { dw_free(st); return rc; }
-    for (unsigned i = 0; i < RT_DW_HOST_SLOTS; ++i)
-        st->host[i].data = (uint8_t *)st->host_ring + st->input_layout.bytes * i;
-    for (unsigned i = 0; i < RT_DW_SLAB_SLOTS; ++i) {
-        uint64_t base = st->cu.slabs ? st->cu.slabs : (uintptr_t)st->cpu_slabs;
-        st->output[i].view.base = base + st->output_layout.bytes * i;
-        st->output[i].view.bytes = st->output_layout.bytes;
-        st->output[i].view.backend = st->cfg.backend;
-    }
+    (void)dw_fs_init_slots(dw_plan_cptr(st), st->host_ring, st->cu.slabs ? st->cu.slabs : (uintptr_t)st->cpu_slabs,
+                           st->cfg.backend, st->host, st->output, sizeof(DwOutput));
     *out = st;
     return RT_DW_OK;
 }

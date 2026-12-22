@@ -1,0 +1,1106 @@
+;;; ext/ml/kernels/rt_dlpack_leaves.aln -- Zero-UND --lib --freestanding Typed Alien-S
+;;; leaves for ext/ml/alien_ml_dlpack.c (zero GC, zero libc, zero TC, safe on any OS thread).
+;;;
+;;; All loops manipulate 64-bit unsigned addresses and byte counts as unboxed 32-bit fixnum
+;;; limb pairs (hi32, lo32) via ffi-read-u32 / ffi-write-i32 so zero stack-arena boxing
+;;; occurs even for unbounded N at UINT64_MAX.
+;;;
+;;; Struct layouts pinned by _Static_assert in ext/ml/alien_ml_dlpack.c:
+;;;   RtDlpInterval (24 B): +0 lo (u64), +8 last (u64), +16 out_idx (i32)
+;;;   RtDlPtrArg    (24 B): +0 dev_ptr (u64), +8 numel (i64), +16 dtype (i32), +20 flags (u32)
+;;;   RtDLDataType   (4 B): +0 code (u8), +1 bits (u8), +2 lanes (u16)
+;;;   RtDLTensor    (48 B): +0 data (ptr), +8 dev_type (i32), +12 dev_id (i32), +16 ndim (i32),
+;;;                         +20 dtype (4 B), +24 shape (ptr), +32 strides (ptr), +40 byte_offset (u64)
+
+;; ---------------------------------------------------------------------------
+;; Unboxed (hi32, lo32) 64-bit unsigned helpers (0 bytes stack-arena allocation)
+;; ---------------------------------------------------------------------------
+
+;; Returns low 32 bits of u64 x as unboxed i64 in [0, 4294967295].
+(def- u64-lo32 ((x int)) -> i64
+  (let ((v (u64->i64 (u64-and x (u64 4294967295)))))
+    (if (fixnump v) v 0)))
+
+;; Returns high 32 bits of u64 x as unboxed i64 in [0, 4294967295].
+(def- u64-hi32 ((x int)) -> i64
+  (let ((v (u64->i64 (u64-shr x (u64 32)))))
+    (if (fixnump v) v 0)))
+
+;; Returns UINT64_MAX (0xFFFFFFFFFFFFFFFF).
+(def- u64-max () -> int
+  (u64-not (u64 0)))
+
+;; True iff 64-bit unsigned (ah, al) == 0.
+(def- hl-zero-p ((ah i64) (al i64)) -> bool
+  (and (fx= ah 0) (fx= al 0)))
+
+;; True iff 64-bit unsigned (ah, al) == (bh, bl).
+(def- hl-eq-p ((ah i64) (al i64) (bh i64) (bl i64)) -> bool
+  (and (fx= ah bh) (fx= al bl)))
+
+;; True iff 64-bit unsigned (ah, al) < (bh, bl).
+(def- hl-lt-p ((ah i64) (al i64) (bh i64) (bl i64)) -> bool
+  (or (fx< ah bh) (and (fx= ah bh) (fx< al bl))))
+
+;; True iff 64-bit unsigned (ah, al) <= (bh, bl).
+(def- hl-le-p ((ah i64) (al i64) (bh i64) (bl i64)) -> bool
+  (or (fx< ah bh) (and (fx= ah bh) (fx<= al bl))))
+
+;; True iff 64-bit unsigned (ah, al) > (bh, bl).
+(def- hl-gt-p ((ah i64) (al i64) (bh i64) (bl i64)) -> bool
+  (or (fx> ah bh) (and (fx= ah bh) (fx> al bl))))
+
+;; True iff 64-bit unsigned (ah, al) >= (bh, bl).
+(def- hl-ge-p ((ah i64) (al i64) (bh i64) (bl i64)) -> bool
+  (or (fx> ah bh) (and (fx= ah bh) (fx>= al bl))))
+
+;; Writes little-endian 64-bit (hi, lo) to memory at p+off using two unboxed 32-bit stores.
+(def- write-hl! ((p int) (off i64) (hi i64) (lo i64)) -> i64 !ffi
+  (ffi-write-i32 p off lo)
+  (ffi-write-i32 p (fx+ off 4) hi)
+  0)
+
+;; Returns high 32 bits of saturating inclusive end (base + nbytes - 1) for non-empty range.
+(def- hl-last-hi ((bh i64) (bl i64) (nh i64) (nl i64)) -> i64
+  (let* ((sl (if (fx> nl 0) (fx- nl 1) 4294967295))
+         (sh (if (fx> nl 0) nh (fx- nh 1)))
+         (lo-sum (fx+ bl sl))
+         (hi-sum (fx+ (fx+ bh sh) (fxshr lo-sum 32))))
+    (if (fx> hi-sum 4294967295) 4294967295 hi-sum)))
+
+;; Returns low 32 bits of saturating inclusive end (base + nbytes - 1) for non-empty range.
+(def- hl-last-lo ((bh i64) (bl i64) (nh i64) (nl i64)) -> i64
+  (let* ((sl (if (fx> nl 0) (fx- nl 1) 4294967295))
+         (sh (if (fx> nl 0) nh (fx- nh 1)))
+         (lo-sum (fx+ bl sl))
+         (hi-sum (fx+ (fx+ bh sh) (fxshr lo-sum 32))))
+    (if (fx> hi-sum 4294967295) 4294967295 (fxand lo-sum 4294967295))))
+
+;; True iff (bh, bl) - (ah, al) < (nh, nl) given (ah, al) <= (bh, bl).
+(def- hl-diff-lt-p ((ah i64) (al i64) (bh i64) (bl i64) (nh i64) (nl i64)) -> bool
+  (let* ((borrow (if (fx< bl al) 1 0))
+         (dlo (if (fx= borrow 1) (fx- (fx+ bl 4294967296) al) (fx- bl al)))
+         (dhi (fx- (fx- bh ah) borrow)))
+    (hl-lt-p dhi dlo nh nl)))
+
+;; True iff non-empty non-null 64-bit ranges [(ah,al), +(nah,nal)) and [(bh,bl), +(nbh,nbl)) overlap.
+(def- hl-overlap-p ((ah i64) (al i64) (nah i64) (nal i64)
+                    (bh i64) (bl i64) (nbh i64) (nbl i64)) -> bool
+  (cond
+    ((or (hl-zero-p nah nal) (hl-zero-p nbh nbl) (hl-zero-p ah al) (hl-zero-p bh bl))
+     nil)
+    ((hl-le-p ah al bh bl) (hl-diff-lt-p ah al bh bl nah nal))
+    (t (hl-diff-lt-p bh bl ah al nbh nbl))))
+
+;; True iff non-empty [(ah,al), +(nh,nl)) fits inside [0, (lh,ll)] without address wraparound.
+(def- hl-range-ok-p ((ah i64) (al i64) (nh i64) (nl i64) (lh i64) (ll i64)) -> bool
+  (cond
+    ((hl-zero-p nh nl) t)
+    ((not (hl-le-p ah al lh ll)) nil)
+    (t
+     (let* ((borrow (if (fx< ll al) 1 0))
+            (rlo (if (fx= borrow 1) (fx- (fx+ ll 4294967296) al) (fx- ll al)))
+            (rhi (fx- (fx- lh ah) borrow)))
+       (hl-le-p nh nl rhi rlo)))))
+
+;; ---------------------------------------------------------------------------
+;; Scalar dtype, alignment, range, overlap, and interval_last exports
+;; ---------------------------------------------------------------------------
+
+;; Returns element byte size for RtDtype (0..9), or 0 for unknown dtype.
+(def- dtype-elem-bytes ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) 4)
+    ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8)
+    ((or (fx= dt 7) (fx= dt 8)) 2)
+    ((or (fx= dt 6) (fx= dt 9)) 1)
+    (t 0)))
+
+;; Maps legacy DLPack (code, bits, lanes) to RtDtype (0..9), or -1 if unsupported.
+(def dlp-dtype-from-dlpack ((code i64) (bits i64) (lanes i64)) -> i64
+  (cond
+    ((not (fx= lanes 1)) -1)
+    ((and (fx= code 2) (fx= bits 32)) 0)
+    ((and (fx= code 2) (fx= bits 64)) 1)
+    ((and (fx= code 0) (fx= bits 32)) 2)
+    ((and (fx= code 1) (fx= bits 32)) 3)
+    ((and (fx= code 0) (fx= bits 64)) 4)
+    ((and (fx= code 1) (fx= bits 64)) 5)
+    ((and (fx= code 6) (fx= bits 8)) 6)
+    ((and (fx= code 2) (fx= bits 16)) 7)
+    ((and (fx= code 4) (fx= bits 16)) 8)
+    ((and (fx= code 1) (fx= bits 8)) 9)
+    (t -1)))
+
+;; C-ABI export: dlp_as_dtype_from_dlpack.
+(export-c "dlp_as_dtype_from_dlpack" dlp-dtype-from-dlpack ((code u32) (bits u32) (lanes u32)) -> i32)
+
+;; Returns 1 iff non-empty buffer address addr is aligned to elem bytes.
+(def dlp-ptr-aligned ((addr int) (nbytes int) (elem int)) -> i64
+  (cond
+    ((or (u64= nbytes (u64 0)) (u64<= elem (u64 1))) 1)
+    ((u64= (u64-rem addr elem) (u64 0)) 1)
+    (t 0)))
+
+;; C-ABI export: dlp_as_ptr_aligned.
+(export-c "dlp_as_ptr_aligned" dlp-ptr-aligned ((addr u64) (nbytes u64) (elem u64)) -> i32)
+
+;; Returns 1 iff [addr, addr + nbytes) fits inside [0, limit] without address wraparound.
+(def dlp-ptr-range-ok ((addr int) (nbytes int) (limit int)) -> i64
+  (cond
+    ((u64= nbytes (u64 0)) 1)
+    ((and (u64<= addr limit) (u64<= nbytes (u64- limit addr))) 1)
+    (t 0)))
+
+;; C-ABI export: dlp_as_ptr_range_ok.
+(export-c "dlp_as_ptr_range_ok" dlp-ptr-range-ok ((addr u64) (nbytes u64) (limit u64)) -> i32)
+
+;; Returns 1 iff non-empty non-null byte ranges [a, a+na) and [b, b+nb) share at least one byte.
+(def dlp-ranges-overlap ((a int) (na int) (b int) (nb int)) -> i64
+  (cond
+    ((or (u64= na (u64 0)) (u64= nb (u64 0)) (u64= a (u64 0)) (u64= b (u64 0)))
+     0)
+    ((u64<= a b) (if (u64< (u64- b a) na) 1 0))
+    ((u64< (u64- a b) nb) 1)
+    (t 0)))
+
+;; C-ABI export: dlp_as_ranges_overlap.
+(export-c "dlp_as_ranges_overlap" dlp-ranges-overlap ((a u64) (na u64) (b u64) (nb u64)) -> i32)
+
+;; Returns inclusive end address of non-empty [base, base + nbytes), saturating at UINT64_MAX.
+(def dlp-interval-last ((base int) (nbytes int)) -> int
+  (if (u64= nbytes (u64 0))
+    base
+    (let* ((span-m1 (u64- nbytes (u64 1)))
+           (umax (u64-max))
+           (rem (u64- umax base)))
+      (if (u64<= span-m1 rem) (u64+ base span-m1) umax))))
+
+;; C-ABI export: dlp_as_interval_last.
+(export-c "dlp_as_interval_last" dlp-interval-last ((base u64) (nbytes u64)) -> u64)
+
+;; ---------------------------------------------------------------------------
+;; Zero-arena O(n) MSD radix sort, O(n) merge, O(n) overlap sweep, O(log m) bsearch
+;; ---------------------------------------------------------------------------
+
+;; Byte offset of RtDlpInterval element idx (24 bytes per element).
+(def- iv-off ((idx i64)) -> i64
+  (fx* idx 24))
+
+;; Swaps RtDlpInterval entries at indices i and j using unboxed 32-bit limbs (0 arena bytes).
+(def- iv-swap! ((iv int) (i i64) (j i64)) -> i64 !ffi
+  (let* ((oi (iv-off i))
+         (oj (iv-off j))
+         (i0 (ffi-read-u32 iv oi))
+         (i1 (ffi-read-u32 iv (fx+ oi 4)))
+         (i2 (ffi-read-u32 iv (fx+ oi 8)))
+         (i3 (ffi-read-u32 iv (fx+ oi 12)))
+         (i4 (ffi-read-i32 iv (fx+ oi 16)))
+         (j0 (ffi-read-u32 iv oj))
+         (j1 (ffi-read-u32 iv (fx+ oj 4)))
+         (j2 (ffi-read-u32 iv (fx+ oj 8)))
+         (j3 (ffi-read-u32 iv (fx+ oj 12)))
+         (j4 (ffi-read-i32 iv (fx+ oj 16))))
+    (ffi-write-i32 iv oi j0)
+    (ffi-write-i32 iv (fx+ oi 4) j1)
+    (ffi-write-i32 iv (fx+ oi 8) j2)
+    (ffi-write-i32 iv (fx+ oi 12) j3)
+    (ffi-write-i32 iv (fx+ oi 16) j4)
+    (ffi-write-i32 iv oj i0)
+    (ffi-write-i32 iv (fx+ oj 4) i1)
+    (ffi-write-i32 iv (fx+ oj 8) i2)
+    (ffi-write-i32 iv (fx+ oj 12) i3)
+    (ffi-write-i32 iv (fx+ oj 16) i4)
+    0))
+
+;; Copies RtDlpInterval entry from src-idx to dst-idx inside array iv (0 arena bytes).
+(def- iv-copy! ((iv int) (dst-idx i64) (src-idx i64)) -> i64 !ffi
+  (let ((od (iv-off dst-idx))
+        (os (iv-off src-idx)))
+    (ffi-write-i32 iv od (ffi-read-u32 iv os))
+    (ffi-write-i32 iv (fx+ od 4) (ffi-read-u32 iv (fx+ os 4)))
+    (ffi-write-i32 iv (fx+ od 8) (ffi-read-u32 iv (fx+ os 8)))
+    (ffi-write-i32 iv (fx+ od 12) (ffi-read-u32 iv (fx+ os 12)))
+    (ffi-write-i32 iv (fx+ od 16) (ffi-read-i32 iv (fx+ os 16)))
+    0))
+
+;; Writes one RtDlpInterval ((lo-hi, lo-lo), (la-hi, la-lo), out-idx) at index idx.
+(def- iv-store-hl! ((iv int) (idx i64) (lo-hi i64) (lo-lo i64) (la-hi i64) (la-lo i64) (ox i64)) -> i64 !ffi
+  (let ((o (iv-off idx)))
+    (ffi-write-i32 iv o lo-lo)
+    (ffi-write-i32 iv (fx+ o 4) lo-hi)
+    (ffi-write-i32 iv (fx+ o 8) la-lo)
+    (ffi-write-i32 iv (fx+ o 12) la-hi)
+    (ffi-write-i32 iv (fx+ o 16) ox)
+    0))
+
+;; Shifts elements in iv[a..j) with lo > (kh, kl) right by 1; returns insertion index.
+(def- iv-shift-right! ((iv int) (a i64) (j i64) (kh i64) (kl i64)) -> i64 !ffi
+  (if (fx<= j a)
+    j
+    (let* ((op (iv-off (fx- j 1)))
+           (pl (ffi-read-u32 iv op))
+           (ph (ffi-read-u32 iv (fx+ op 4))))
+      (if (hl-le-p ph pl kh kl)
+        j
+        (progn
+          (iv-copy! iv j (fx- j 1))
+          (iv-shift-right! iv a (fx- j 1) kh kl))))))
+
+;; In-place insertion sort on small subarray iv[a..b) (called only for b - a <= 16).
+(def- iv-isort-loop! ((iv int) (a i64) (i i64) (b i64)) -> i64 !ffi
+  (if (fx>= i b)
+    0
+    (let* ((oi (iv-off i))
+           (kl (ffi-read-u32 iv oi))
+           (kh (ffi-read-u32 iv (fx+ oi 4)))
+           (al (ffi-read-u32 iv (fx+ oi 8)))
+           (ah (ffi-read-u32 iv (fx+ oi 12)))
+           (ox (ffi-read-i32 iv (fx+ oi 16)))
+           (pos (iv-shift-right! iv a i kh kl)))
+      (if (not (fx= pos i))
+        (iv-store-hl! iv pos kh kl ah al ox)
+        0)
+      (iv-isort-loop! iv a (fx+ i 1) b))))
+
+;; Returns highest set bit index in 0..bit of 32-bit word w, or -1 if none.
+(def- u32-top-bit ((w i64) (bit i64)) -> i64
+  (cond
+    ((fx< bit 0) -1)
+    ((not (fx= (fxand w (fxshl 1 bit)) 0)) bit)
+    (t (u32-top-bit w (fx- bit 1)))))
+
+;; Computes bitwise OR of XOR differences against ref limb across iv[i..b) at byte offset loff (0 or 4).
+(def- iv-diff-limb ((iv int) (i i64) (b i64) (loff i64) (ref i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i b)
+    acc
+    (let ((v (ffi-read-u32 iv (fx+ (iv-off i) loff))))
+      (iv-diff-limb iv (fx+ i 1) b loff ref (fxor acc (fxxor v ref))))))
+
+;; Returns highest bit index <= bit that is set in 64-bit mask (dh, dl), or -1 if none.
+(def- mask-next-bit ((dh i64) (dl i64) (bit i64)) -> i64
+  (if (fx< bit 0)
+    -1
+    (let ((bh (if (fx>= bit 32) (u32-top-bit dh (fx- bit 32)) -1)))
+      (if (fx>= bh 0)
+        (fx+ bh 32)
+        (u32-top-bit dl (if (fx>= bit 32) 31 bit))))))
+
+;; In-place 2-way partition of iv[l..r) by bit mask at limb byte offset loff (0 or 4); returns split index.
+(def- iv-part-loop! ((iv int) (l i64) (r i64) (loff i64) (mask i64)) -> i64 !ffi
+  (cond
+    ((fx>= l r) l)
+    ((fx= (fxand (ffi-read-u32 iv (fx+ (iv-off l) loff)) mask) 0)
+     (iv-part-loop! iv (fx+ l 1) r loff mask))
+    ((not (fx= (fxand (ffi-read-u32 iv (fx+ (iv-off (fx- r 1)) loff)) mask) 0))
+     (iv-part-loop! iv l (fx- r 1) loff mask))
+    (t
+     (iv-swap! iv l (fx- r 1))
+     (iv-part-loop! iv (fx+ l 1) (fx- r 1) loff mask))))
+
+;; Strict worst-case O(64*n) = O(n) in-place binary MSD radix sort of iv[a..b) by 64-bit unsigned lo.
+;; Uses precomputed differing-bit mask (dh, dl) to skip shared prefix & alignment bits in a single pass per bit,
+;; and tail-recurses on the larger half (stack depth <= min(64, log2 n)).
+(def- iv-radix-sort! ((iv int) (a i64) (b i64) (bit i64) (dh i64) (dl i64)) -> i64 !ffi
+  (let ((cnt (fx- b a)))
+    (cond
+      ((fx<= cnt 1) 0)
+      ((fx<= cnt 16) (iv-isort-loop! iv a (fx+ a 1) b))
+      ((fx< bit 0) 0)
+      (t
+       (let* ((loff (if (fx>= bit 32) 4 0))
+              (mask (fxshl 1 (if (fx>= bit 32) (fx- bit 32) bit)))
+              (mid (iv-part-loop! iv a b loff mask))
+              (nb (mask-next-bit dh dl (fx- bit 1))))
+         (cond
+           ((fx< nb 0) 0)
+           ((or (fx= mid a) (fx= mid b)) (iv-radix-sort! iv a b nb dh dl))
+           ((fx<= (fx- mid a) (fx- b mid))
+            (iv-radix-sort! iv a mid nb dh dl)
+            (iv-radix-sort! iv mid b nb dh dl))
+           (t
+            (iv-radix-sort! iv mid b nb dh dl)
+            (iv-radix-sort! iv a mid nb dh dl))))))))
+
+;; Deterministic in-place O(n) MSD radix sort of RtDlpInterval[0..n) by 64-bit lo (0 arena bytes).
+(def dlp-sort-intervals ((iv int) (n i64)) -> i64 !ffi
+  (cond
+    ((or (u64= iv (u64 0)) (fx< n 2)) 0)
+    ((fx<= n 16) (iv-isort-loop! iv 0 1 n))
+    (t
+     (let* ((dh (iv-diff-limb iv 1 n 4 (ffi-read-u32 iv 4) 0))
+            (dl (iv-diff-limb iv 1 n 0 (ffi-read-u32 iv 0) 0))
+            (bit (mask-next-bit dh dl 63)))
+       (if (fx< bit 0) 0 (iv-radix-sort! iv 0 n bit dh dl))))))
+
+;; C-ABI export: dlp_as_sort_intervals.
+(export-c "dlp_as_sort_intervals" dlp-sort-intervals ((iv c-ptr) (n i64)) -> i32)
+
+;; Tail-recursive merge loop over lo-sorted iv[i..n) into iv[0..m) (0 arena bytes).
+(def- iv-merge-loop! ((iv int) (i i64) (n i64) (m i64)) -> i64 !ffi
+  (if (fx>= i n)
+    m
+    (let* ((oi (iv-off i))
+           (om (iv-off (fx- m 1)))
+           (lo-il (ffi-read-u32 iv oi))
+           (lo-ih (ffi-read-u32 iv (fx+ oi 4)))
+           (la-il (ffi-read-u32 iv (fx+ oi 8)))
+           (la-ih (ffi-read-u32 iv (fx+ oi 12)))
+           (la-ml (ffi-read-u32 iv (fx+ om 8)))
+           (la-mh (ffi-read-u32 iv (fx+ om 12))))
+      (if (hl-le-p lo-ih lo-il la-mh la-ml)
+        (progn
+          (if (hl-gt-p la-ih la-il la-mh la-ml)
+            (write-hl! iv (fx+ om 8) la-ih la-il)
+            0)
+          (iv-merge-loop! iv (fx+ i 1) n m))
+        (progn
+          (iv-copy! iv m i)
+          (iv-merge-loop! iv (fx+ i 1) n (fx+ m 1)))))))
+
+;; Merges overlapping intervals in lo-sorted iv[0..n) in place; returns merged count m.
+(def dlp-merge-sorted-intervals ((iv int) (n i64)) -> i64 !ffi
+  (if (or (u64= iv (u64 0)) (fx<= n 0))
+    0
+    (iv-merge-loop! iv 1 n 1)))
+
+;; C-ABI export: dlp_as_merge_sorted_intervals.
+(export-c "dlp_as_merge_sorted_intervals" dlp-merge-sorted-intervals ((iv c-ptr) (n i64)) -> i64)
+
+;; Linear sweep over lo-sorted iv[0..n-iv) writing mark-val into out-arr[out_idx] on overlap.
+(def- iv-sweep-mark! ((iv int) (i i64) (n-iv i64) (out-arr int) (n-out i64)
+                      (mark-val i64) (have-prev bool) (max-h i64) (max-l i64)) -> i64 !ffi
+  (if (fx>= i n-iv)
+    0
+    (let* ((oi (iv-off i))
+           (lo-l (ffi-read-u32 iv oi))
+           (lo-h (ffi-read-u32 iv (fx+ oi 4)))
+           (la-l (ffi-read-u32 iv (fx+ oi 8)))
+           (la-h (ffi-read-u32 iv (fx+ oi 12)))
+           (ox (ffi-read-i32 iv (fx+ oi 16)))
+           (hit-prev (and have-prev (hl-ge-p max-h max-l lo-h lo-l)))
+           (hit-next (and (fx< (fx+ i 1) n-iv)
+                          (let ((on (iv-off (fx+ i 1))))
+                            (hl-ge-p la-h la-l (ffi-read-u32 iv (fx+ on 4)) (ffi-read-u32 iv on)))))
+           (_m (if (and (fx>= ox 0) (fx< ox n-out) (or hit-prev hit-next))
+                 (progn (ffi-write-u8 out-arr ox mark-val) 1)
+                 0))
+           (grow (or (not have-prev) (hl-gt-p la-h la-l max-h max-l))))
+      (iv-sweep-mark! iv (fx+ i 1) n-iv out-arr n-out mark-val t
+                      (if grow la-h max-h) (if grow la-l max-l)))))
+
+;; Marks out-hit[j] = 1 for every output j whose interval overlaps any input or other output.
+(def dlp-mark-overlapping-outputs ((iv int) (n-iv i64) (out-hit int) (n-out i64)) -> i64 !ffi
+  (if (and (not (u64= out-hit (u64 0))) (fx> n-out 0))
+    (ffi-memset out-hit 0 n-out)
+    nil)
+  (if (or (u64= iv (u64 0)) (u64= out-hit (u64 0)) (fx< n-iv 2) (fx<= n-out 0))
+    0
+    (progn
+      (dlp-sort-intervals iv n-iv)
+      (iv-sweep-mark! iv 0 n-iv out-hit n-out 1 nil 0 0)
+      0)))
+
+;; C-ABI export: dlp_as_mark_overlapping_outputs.
+(export-c "dlp_as_mark_overlapping_outputs" dlp-mark-overlapping-outputs
+  ((iv c-ptr) (n-iv i64) (out-hit c-ptr) (n-out i32)) -> i32)
+
+;; Binary search loop finding first merged[idx] with last >= (lo-h, lo-l) in [l, r).
+(def- bsearch-hl-loop ((merged int) (l i64) (r i64) (lo-h i64) (lo-l i64)) -> i64 !ffi
+  (if (fx>= l r)
+    l
+    (let* ((mid (fx+ l (fxshr (fx- r l) 1)))
+           (om (fx+ (iv-off mid) 8))
+           (la-l (ffi-read-u32 merged om))
+           (la-h (ffi-read-u32 merged (fx+ om 4))))
+      (if (hl-lt-p la-h la-l lo-h lo-l)
+        (bsearch-hl-loop merged (fx+ mid 1) r lo-h lo-l)
+        (bsearch-hl-loop merged l mid lo-h lo-l)))))
+
+;; Unboxed O(log m) binary search over disjoint sorted merged[0..m) against [(lo-h,lo-l), (la-h,la-l)].
+(def- bsearch-hl-p ((merged int) (m i64) (lo-h i64) (lo-l i64) (la-h i64) (la-l i64)) -> bool !ffi
+  (if (or (u64= merged (u64 0)) (fx<= m 0))
+    nil
+    (let ((idx (bsearch-hl-loop merged 0 m lo-h lo-l)))
+      (if (fx>= idx m)
+        nil
+        (let ((o (iv-off idx)))
+          (hl-le-p (ffi-read-u32 merged (fx+ o 4)) (ffi-read-u32 merged o) la-h la-l))))))
+
+;; Returns 1 iff any disjoint sorted interval in merged[0..m) overlaps inclusive [lo, last].
+(def dlp-ranges-bsearch-overlap ((merged int) (m i64) (lo int) (last int)) -> i64 !ffi
+  (if (bsearch-hl-p merged m (u64-hi32 lo) (u64-lo32 lo) (u64-hi32 last) (u64-lo32 last)) 1 0))
+
+;; C-ABI export: dlp_as_ranges_bsearch_overlap.
+(export-c "dlp_as_ranges_bsearch_overlap" dlp-ranges-bsearch-overlap
+  ((merged c-ptr) (m i64) (lo u64) (last u64)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Plan op classification & direct-output eligibility
+;; ---------------------------------------------------------------------------
+
+;; Returns 1 iff RtPlanOpKind allocates its single output tensor as its first CUDA alloc.
+(def dlp-can-direct-output-op ((k i64)) -> i64
+  (if (or (fx= k 40) (fx= k 9) (fx= k 10) (fx= k 11) (fx= k 43) (fx= k 32) (fx= k 1)) 1 0))
+
+;; C-ABI export: dlp_as_can_direct_output_op.
+(export-c "dlp_as_can_direct_output_op" dlp-can-direct-output-op ((k i32)) -> i32)
+
+;; Scans plan op kinds[0..n-ops) and accumulates module-need bitmask (1=ops, 2=recsys, 4=bmm_ex).
+(def- classify-ops-loop ((kinds int) (i i64) (n i64) (mask i64)) -> i64 !ffi
+  (if (fx>= i n)
+    mask
+    (let* ((k (ffi-read-i32 kinds (fx* i 4)))
+           (b0 (if (or (fx= k 15) (fx= k 16) (fx= k 17) (fx= k 18) (fx= k 19) (fx= k 21) (fx= k 22)) 1 0))
+           (b1 (if (or (fx= k 41) (fx= k 26) (fx= k 27) (fx= k 28) (fx= k 24) (fx= k 25)
+                       (fx= k 29) (fx= k 30) (fx= k 32) (fx= k 20) (fx= k 43))
+                 2
+                 0))
+           (b2 (if (fx= k 11) 4 0)))
+      (classify-ops-loop kinds (fx+ i 1) n (fxor mask (fxor b0 (fxor b1 b2)))))))
+
+;; Classifies plan op kinds into bitmask (bit0=need_ops, bit1=need_recsys, bit2=need_bmm_ex).
+(def dlp-classify-plan-ops ((kinds int) (n-ops i64)) -> i64 !ffi
+  (if (or (u64= kinds (u64 0)) (fx<= n-ops 0))
+    0
+    (classify-ops-loop kinds 0 n-ops 0)))
+
+;; C-ABI export: dlp_as_classify_plan_ops.
+(export-c "dlp_as_classify_plan_ops" dlp-classify-plan-ops ((kinds c-ptr) (n-ops i32)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; MiB env-string parsing & CUDA pool-trim decision math (0 arena bytes)
+;; ---------------------------------------------------------------------------
+
+;; Returns true iff byte c is C ASCII whitespace (space, tab, LF, VT, FF, CR).
+(def- c-isspace-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+;; Skips leading ASCII whitespace in NUL-terminated string p starting at off.
+(def- skip-ws ((p int) (off i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (if (and (not (fx= c 0)) (c-isspace-p c))
+      (skip-ws p (fx+ off 1))
+      off)))
+
+;; Scans decimal digits at p+off up to NUL in unboxed (hi, lo) limbs against (cap-h, cap-l).
+;; Writes parsed (hi, lo) to out-val; returns 0=bad syntax, 1=ok, 2=overflow.
+(def- parse-dec-hl ((p int) (off i64) (ah i64) (al i64) (digits i64) (ovf bool)
+                    (ch i64) (cl i64) (out-val int)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (cond
+      ((fx= c 0)
+       (cond
+         ((fx= digits 0) 0)
+         (ovf 2)
+         (t (progn (write-hl! out-val 0 ah al) 1))))
+      ((and (fx>= c 48) (fx<= c 57))
+       (let* ((d (fx- c 48))
+              (lo10 (fx+ (fx* al 10) d))
+              (nl (fxand lo10 4294967295))
+              (nh0 (fx+ (fx* ah 10) (fxshr lo10 32)))
+              (novf (or ovf (fx> nh0 4294967295) (hl-gt-p nh0 nl ch cl))))
+         (parse-dec-hl p (fx+ off 1) (if novf ah nh0) (if novf al nl) (fx+ digits 1) novf ch cl out-val)))
+      (t 0))))
+
+;; Left-shifts 64-bit (hi, lo) by 20 bits (multiplying MiB by 1048576) and writes to out-ptr.
+(def- write-shl20! ((out-ptr int) (hi i64) (lo i64)) -> i64 !ffi
+  (let ((nh (fxand (fxor (fxshl hi 20) (fxshr lo 12)) 4294967295))
+        (nl (fxand (fxshl lo 20) 4294967295)))
+    (write-hl! out-ptr 0 nh nl)))
+
+;; Parses decimal MiB string matching C strtoll(env, &end, 10) with default fallback.
+;; Returns 1 on enabled (writing bytes to *out-bytes), 0 if negative, overflow, or null out-bytes.
+(def dlp-parse-mb-str ((env int) (default-mb int) (max-bytes int) (out-bytes int) (out-exp int)) -> i64 !ffi
+  (if (not (u64= out-exp (u64 0))) (ffi-write-u8 out-exp 0 0) nil)
+  (if (u64= out-bytes (u64 0))
+    0
+    (let ((dh (u64-hi32 default-mb))
+          (dl (u64-lo32 default-mb)))
+      (if (or (u64= env (u64 0)) (fx= (ffi-read-u8 env 0) 0))
+        (progn (write-shl20! out-bytes dh dl) 1)
+        (let* ((o0 (skip-ws env 0))
+               (c0 (ffi-read-u8 env o0))
+               (neg (fx= c0 45))
+               (ds (if (or neg (fx= c0 43)) (fx+ o0 1) o0))
+               (mh (u64-hi32 max-bytes))
+               (ml (u64-lo32 max-bytes))
+               (ch (fxshr mh 20))
+               (cl (fxand (fxor (fxshl mh 12) (fxshr ml 20)) 4294967295))
+               (st (parse-dec-hl env ds 0 0 0 nil ch cl out-bytes)))
+          (cond
+            ((fx= st 0) (write-shl20! out-bytes dh dl) 1)
+            (t
+             (if (not (u64= out-exp (u64 0))) (ffi-write-u8 out-exp 0 1) nil)
+             (if (fx= st 2)
+               0
+               (let ((ml0 (ffi-read-u32 out-bytes 0))
+                     (mh0 (ffi-read-u32 out-bytes 4)))
+                 (if (and neg (not (hl-zero-p mh0 ml0)))
+                   0
+                   (progn (write-shl20! out-bytes mh0 ml0) 1)))))))))))
+
+;; C-ABI export: dlp_as_parse_mb_str.
+(export-c "dlp_as_parse_mb_str" dlp-parse-mb-str
+  ((env c-ptr) (default-mb u64) (max-bytes u64) (out-bytes c-ptr) (out-exp c-ptr)) -> i32)
+
+;; Evaluates CUDA pool-trim policy without calling CUDA driver.
+;; out-caps[0]=soft_cap, out-caps[1]=min_free. Returns 0=no trim, 1=trim now, 2=check free VRAM < min_free.
+(def dlp-pool-trim-decision ((pool-bytes int) (max-mb-env int) (min-free-env int)
+                             (max-bytes int) (out-caps int)) -> i64 !ffi
+  (if (u64= out-caps (u64 0))
+    0
+    (let* ((exp-ptr (u64+ out-caps (u64 16)))
+           (ok-max (dlp-parse-mb-str max-mb-env (u64 2048) max-bytes out-caps exp-ptr)))
+      (if (fx= ok-max 0)
+        0
+        (let ((sl (ffi-read-u32 out-caps 0))
+              (sh (ffi-read-u32 out-caps 4))
+              (pl (u64-lo32 pool-bytes))
+              (ph (u64-hi32 pool-bytes))
+              (exp-max (ffi-read-u8 exp-ptr 0)))
+          (cond
+            ((hl-le-p ph pl sh sl) 0)
+            ((and (not (fx= exp-max 0)) (hl-zero-p sh sl)) 1)
+            (t
+             (let* ((min-ptr (u64+ out-caps (u64 8)))
+                    (ok-min (dlp-parse-mb-str min-free-env (u64 4096) max-bytes min-ptr (u64 0)))
+                    (mnl (if (fx= ok-min 0) 0 (ffi-read-u32 min-ptr 0)))
+                    (mnh (if (fx= ok-min 0) 0 (ffi-read-u32 min-ptr 4)))
+                    (mlim (u64-div max-bytes (u64 6)))
+                    (lh (u64-hi32 mlim))
+                    (ll (u64-lo32 mlim))
+                    (mxh (u64-hi32 max-bytes))
+                    (mxl (u64-lo32 max-bytes))
+                    (s6l0 (fx* sl 6))
+                    (h0h (if (hl-le-p sh sl lh ll) (fx+ (fx* sh 6) (fxshr s6l0 32)) mxh))
+                    (h0l (if (hl-le-p sh sl lh ll) (fxand s6l0 4294967295) mxl))
+                    (use-fl (and (fx= exp-max 0) (hl-lt-p h0h h0l 4 0)))
+                    (hch (if use-fl 4 h0h))
+                    (hcl (if use-fl 0 h0l)))
+               (write-hl! min-ptr 0 mnh mnl)
+               (cond
+                 ((hl-gt-p ph pl hch hcl) 1)
+                 ((hl-zero-p mnh mnl) 1)
+                 (t 2))))))))))
+
+;; C-ABI export: dlp_as_pool_trim_decision.
+(export-c "dlp_as_pool_trim_decision" dlp-pool-trim-decision
+  ((pool-bytes u64) (max-mb-env c-ptr) (min-free-env c-ptr) (max-bytes u64) (out-caps c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Buffer, pointer-arg array, and DLPack tensor validators (0 arena bytes)
+;; ---------------------------------------------------------------------------
+
+;; Unboxed single-buffer validator operating on (nh, nl) numel, (ah, al) addr, (lh, ll) limit.
+;; Writes nbytes to out-nb+off if non-null; returns 0 ok, -1..-5 error.
+(def- validate-buf-hl ((dt i64) (nh i64) (nl i64) (ah i64) (al i64)
+                      (lh i64) (ll i64) (out-nb int) (out-off i64)) -> i64 !ffi
+  (let ((es (dtype-elem-bytes dt)))
+    (cond
+      ((or (fx= es 0) (fx>= nh 2147483648)) -1)
+      ((fx> nh 16) -2)
+      (t
+       (let* ((numel (fx+ (fxshl nh 32) nl))
+              (nb (fx* numel es))
+              (nbh (fxshr nb 32))
+              (nbl (fxand nb 4294967295)))
+         (cond
+           ((fx> nb 68719476736) -2)
+           ((and (fx> nb 0) (hl-zero-p ah al)) -3)
+           ((and (fx> nb 0) (fx> es 1) (not (fx= (fxand al (fx- es 1)) 0))) -4)
+           ((not (hl-range-ok-p ah al nbh nbl lh ll)) -5)
+           (t
+            (if (not (u64= out-nb (u64 0))) (write-hl! out-nb out-off nbh nbl) 0)
+            0)))))))
+
+;; Validates single buffer (dtype, numel, addr, addr-limit) and writes nbytes to *out-nb.
+(def dlp-validate-buf ((dt i64) (numel int) (addr int) (limit int) (out-nb int)) -> i64 !ffi
+  (validate-buf-hl dt (u64-hi32 numel) (u64-lo32 numel) (u64-hi32 addr) (u64-lo32 addr)
+                   (u64-hi32 limit) (u64-lo32 limit) out-nb 0))
+
+;; C-ABI export: dlp_as_validate_buf.
+(export-c "dlp_as_validate_buf" dlp-validate-buf
+  ((dt i32) (numel u64) (addr u64) (limit u64) (out-nb c-ptr)) -> i32)
+
+;; Validates RtDlPtrArg[i..n) loop using unboxed limbs; stores nbytes in out-nb[i].
+(def- validate-args-loop ((args int) (i i64) (n i64) (lh i64) (ll i64)
+                          (out-nb int) (out-bad int)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((o (fx* i 24))
+           (al (ffi-read-u32 args o))
+           (ah (ffi-read-u32 args (fx+ o 4)))
+           (nl (ffi-read-u32 args (fx+ o 8)))
+           (nh (ffi-read-u32 args (fx+ o 12)))
+           (dt (ffi-read-i32 args (fx+ o 16)))
+           (rc (validate-buf-hl dt nh nl ah al lh ll out-nb (fx* i 8))))
+      (if (not (fx= rc 0))
+        (progn
+          (if (not (u64= out-bad (u64 0))) (ffi-write-i32 out-bad 0 i) nil)
+          rc)
+        (validate-args-loop args (fx+ i 1) n lh ll out-nb out-bad)))))
+
+;; Validates array of n RtDlPtrArg descriptors, populating out-nbytes[0..n).
+(def dlp-validate-ptr-args ((args int) (n i64) (limit int) (out-nb int) (out-bad int)) -> i64 !ffi
+  (cond
+    ((fx<= n 0) 0)
+    ((or (u64= args (u64 0)) (u64= out-nb (u64 0))) -1)
+    (t (validate-args-loop args 0 n (u64-hi32 limit) (u64-lo32 limit) out-nb out-bad))))
+
+;; C-ABI export: dlp_as_validate_ptr_args.
+(export-c "dlp_as_validate_ptr_args" dlp-validate-ptr-args
+  ((args c-ptr) (n i32) (limit u64) (out-nb c-ptr) (out-bad c-ptr)) -> i32)
+
+;; Multiplies non-negative signed 64-bit (ah, al) * (dh, dl) via 16-bit limbs; returns 1 ok / 0 overflow.
+;; Guards cross-terms against 61-bit fixnum wraparound before multiplication and writes (ph, pl) into out-p[0..7].
+(def- mul-i64-hl! ((ah i64) (al i64) (dh i64) (dl i64) (out-p int)) -> i64 !ffi
+  (if (or (and (not (fx= ah 0)) (not (fx= dh 0)))
+          (and (fx> ah 0) (fx> dl 0) (fx> ah (fx/ 2147483647 dl)))
+          (and (fx> dh 0) (fx> al 0) (fx> dh (fx/ 2147483647 al))))
+    0
+    (let* ((a0 (fxand al 65535))
+           (a1 (fxshr al 16))
+           (d0 (fxand dl 65535))
+           (d1 (fxshr dl 16))
+           (p00 (fx* a0 d0))
+           (p01 (fx* a0 d1))
+           (p10 (fx* a1 d0))
+           (p11 (fx* a1 d1))
+           (mid (fx+ (fx+ (fxshr p00 16) (fxand p01 65535)) (fxand p10 65535)))
+           (lo (fxor (fxand p00 65535) (fxshl (fxand mid 65535) 16)))
+           (hi0 (fx+ (fx+ (fx+ p11 (fxshr p01 16)) (fxshr p10 16)) (fxshr mid 16)))
+           (hi (fx+ hi0 (fx+ (fx* ah dl) (fx* dh al)))))
+      (if (fx>= hi 2147483648)
+        0
+        (progn (write-hl! out-p 0 hi lo) 1)))))
+
+;; Computes checked signed int64_t product of shape[i..ndim); writes result to out-numel, returns 1/0.
+(def- shape-prod-loop ((shp int) (i i64) (ndim i64) (ah i64) (al i64) (out-numel int)) -> i64 !ffi
+  (if (fx>= i ndim)
+    (progn (write-hl! out-numel 0 ah al) 1)
+    (let ((dl (ffi-read-u32 shp (fx* i 8)))
+          (dh (ffi-read-u32 shp (fx+ (fx* i 8) 4))))
+      (cond
+        ((fx>= dh 2147483648) 0)
+        ((fx= (mul-i64-hl! ah al dh dl out-numel) 0) 0)
+        (t
+         (shape-prod-loop shp (fx+ i 1) ndim
+                          (ffi-read-u32 out-numel 4) (ffi-read-u32 out-numel 0) out-numel))))))
+
+;; Checks compact row-major strides[0..i] backwards against expected stride (eh, el); returns 1/0.
+(def- strides-contig-loop ((shp int) (strd int) (i i64) (eh i64) (el i64) (tmp int)) -> i64 !ffi
+  (if (fx< i 0)
+    1
+    (let ((dl (ffi-read-u32 shp (fx* i 8)))
+          (dh (ffi-read-u32 shp (fx+ (fx* i 8) 4)))
+          (sl (ffi-read-u32 strd (fx* i 8)))
+          (sh (ffi-read-u32 strd (fx+ (fx* i 8) 4))))
+      (if (and (hl-gt-p dh dl 0 1) (not (hl-eq-p sh sl eh el)))
+        0
+        (let ((fh (if (hl-gt-p dh dl 0 0) dh 0))
+              (fl (if (hl-gt-p dh dl 0 0) dl 1)))
+          (if (fx= (mul-i64-hl! eh el fh fl tmp) 0)
+            0
+            (strides-contig-loop shp strd (fx- i 1)
+                                 (ffi-read-u32 tmp 4) (ffi-read-u32 tmp 0) tmp)))))))
+
+;; Pre-ffi_enter DLPack tensor validation: ndim/shape (-1), dtype (-2), shape prod (-3), strides (-4).
+;; Writes out-meta[0]=RtDtype and out-meta[1]=numel on rc == 0.
+(def dlp-validate-dlpack-pre ((tensor int) (out-meta int)) -> i64 !ffi
+  (if (or (u64= tensor (u64 0)) (u64= out-meta (u64 0)))
+    -1
+    (let ((ndim (ffi-read-i32 tensor 16))
+          (shp (ffi-read-ptr tensor 24))
+          (strd (ffi-read-ptr tensor 32)))
+      (if (or (fx< ndim 0) (fx> ndim 8) (and (fx> ndim 0) (u64= shp (u64 0))))
+        -1
+        (let ((dt (dlp-dtype-from-dlpack (ffi-read-u8 tensor 20)
+                                         (ffi-read-u8 tensor 21)
+                                         (ffi-read-u16 tensor 22))))
+          (if (fx< dt 0)
+            -2
+            (let ((numel-ptr (u64+ out-meta (u64 8))))
+              (if (fx= (shape-prod-loop shp 0 ndim 0 1 numel-ptr) 0)
+                -3
+                (let ((nl (ffi-read-u32 numel-ptr 0))
+                      (nh (ffi-read-u32 numel-ptr 4)))
+                  (if (and (not (u64= strd (u64 0)))
+                           (not (hl-zero-p nh nl))
+                           (fx= (strides-contig-loop shp strd (fx- ndim 1) 0 1 out-meta) 0))
+                    -4
+                    (progn
+                      (write-hl! out-meta 0 0 dt)
+                      0)))))))))))
+
+;; C-ABI export: dlp_as_validate_dlpack_pre.
+(export-c "dlp_as_validate_dlpack_pre" dlp-validate-dlpack-pre ((tensor c-ptr) (out-meta c-ptr)) -> i32)
+
+;; Validates DLPack base + byte_offset and alignment: -1 null/neg, -2 offset ovf, -3 misaligned/bad dt, 0 ok.
+(def dlp-validate-dlpack-addr ((base int) (byte-off int) (dt i64) (numel int) (out-addr int)) -> i64 !ffi
+  (let* ((es (dtype-elem-bytes dt))
+         (nh (u64-hi32 numel))
+         (nl (u64-lo32 numel))
+         (nz (not (hl-zero-p nh nl)))
+         (bh (u64-hi32 base))
+         (bl (u64-lo32 base))
+         (oh (u64-hi32 byte-off))
+         (ol (u64-lo32 byte-off)))
+    (cond
+      ((or (fx>= nh 2147483648) (and nz (hl-zero-p bh bl))) -1)
+      ((fx= es 0) -3)
+      (t
+       (let* ((sum-lo (fx+ bl ol))
+              (sum-hi (fx+ (fx+ bh oh) (fxshr sum-lo 32)))
+              (al (fxand sum-lo 4294967295)))
+         (cond
+           ((fx> sum-hi 4294967295) -2)
+           ((and nz (fx> es 1) (not (fx= (fxand al (fx- es 1)) 0))) -3)
+           (t
+            (if (not (u64= out-addr (u64 0))) (write-hl! out-addr 0 sum-hi al) 0)
+            0)))))))
+
+;; C-ABI export: dlp_as_validate_dlpack_addr.
+(export-c "dlp_as_validate_dlpack_addr" dlp-validate-dlpack-addr
+  ((base u64) (byte-off u64) (dt i32) (numel u64) (out-addr c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Unified candidate overlap planner, ref filter, static-input planner, ref compact (0 arena bytes)
+;; ---------------------------------------------------------------------------
+
+;; Normalizes cand-mask[0..n-out) requiring non-null, non-empty, 256B-aligned; returns count or sole idx.
+(def- norm-cand-loop ((out-r int) (cm int) (j i64) (n-out i64) (cnt i64) (sole i64)) -> i64 !ffi
+  (if (fx>= j n-out)
+    (cond
+      ((fx= cnt 0) -1)
+      ((fx= cnt 1) sole)
+      (t -2))
+    (let* ((o (fxshl j 4))
+           (ok0 (not (fx= (ffi-read-u8 cm j) 0)))
+           (bl (ffi-read-u32 out-r o))
+           (bh (ffi-read-u32 out-r (fx+ o 4)))
+           (nl (ffi-read-u32 out-r (fx+ o 8)))
+           (nh (ffi-read-u32 out-r (fx+ o 12)))
+           (ok (and ok0 (not (hl-zero-p bh bl)) (not (hl-zero-p nh nl)) (fx= (fxand bl 255) 0))))
+      (ffi-write-u8 cm j (if ok 1 0))
+      (if ok
+        (norm-cand-loop out-r cm (fx+ j 1) n-out (fx+ cnt 1) (if (fx= cnt 0) j sole))
+        (norm-cand-loop out-r cm (fx+ j 1) n-out cnt sole)))))
+
+;; Checks if [(bh,bl), +(nbh,nbl)) overlaps any range in arr[i..n), optionally skipping index skip-idx.
+(def- any-rng-overlap-p ((arr int) (i i64) (n i64) (skip-idx i64)
+                         (bh i64) (bl i64) (nbh i64) (nbl i64)) -> bool !ffi
+  (if (fx>= i n)
+    nil
+    (let ((o (fxshl i 4)))
+      (if (and (not (fx= i skip-idx))
+               (hl-overlap-p bh bl nbh nbl
+                             (ffi-read-u32 arr (fx+ o 4)) (ffi-read-u32 arr o)
+                             (ffi-read-u32 arr (fx+ o 12)) (ffi-read-u32 arr (fx+ o 8))))
+        t
+        (any-rng-overlap-p arr (fx+ i 1) n skip-idx bh bl nbh nbl)))))
+
+;; Appends non-empty ranges from arr[i..n) into iv starting at pos, tagged with -1 or i.
+(def- append-rng-ivs! ((arr int) (i i64) (n i64) (tag-idx bool) (iv int) (pos i64)) -> i64 !ffi
+  (if (fx>= i n)
+    pos
+    (let* ((o (fxshl i 4))
+           (bl (ffi-read-u32 arr o))
+           (bh (ffi-read-u32 arr (fx+ o 4)))
+           (nl (ffi-read-u32 arr (fx+ o 8)))
+           (nh (ffi-read-u32 arr (fx+ o 12))))
+      (if (and (not (hl-zero-p bh bl)) (not (hl-zero-p nh nl)))
+        (progn
+          (iv-store-hl! iv pos bh bl (hl-last-hi bh bl nh nl) (hl-last-lo bh bl nh nl) (if tag-idx i -1))
+          (append-rng-ivs! arr (fx+ i 1) n tag-idx iv (fx+ pos 1)))
+        (append-rng-ivs! arr (fx+ i 1) n tag-idx iv pos)))))
+
+;; Returns true iff any byte in cm[i..n) is non-zero.
+(def- any-mask-set-p ((cm int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) nil)
+    ((not (fx= (ffi-read-u8 cm i) 0)) t)
+    (t (any-mask-set-p cm (fx+ i 1) n))))
+
+;; Plans eligible 256B-aligned non-overlapping output candidates across inputs and outputs.
+;; Returns -1 (0 survivors), >= 0 (sole survivor j, 0-sort O(n) path), or -2 (>= 2 candidates).
+(def dlp-plan-candidates ((in-r int) (n-in i64) (out-r int) (n-out i64) (cm int) (ov-iv int)) -> i64 !ffi
+  (if (or (fx<= n-out 0) (u64= out-r (u64 0)) (u64= cm (u64 0)))
+    -1
+    (let ((mode (norm-cand-loop out-r cm 0 n-out 0 -1)))
+      (cond
+        ((fx= mode -1) -1)
+        ((fx>= mode 0)
+         (let* ((o (fxshl mode 4))
+                (bl (ffi-read-u32 out-r o))
+                (bh (ffi-read-u32 out-r (fx+ o 4)))
+                (nl (ffi-read-u32 out-r (fx+ o 8)))
+                (nh (ffi-read-u32 out-r (fx+ o 12))))
+           (if (or (and (fx> n-in 0) (not (u64= in-r (u64 0)))
+                        (any-rng-overlap-p in-r 0 n-in -1 bh bl nh nl))
+                   (any-rng-overlap-p out-r 0 n-out mode bh bl nh nl))
+             (progn (ffi-write-u8 cm mode 0) -1)
+             mode)))
+        (t
+         (if (u64= ov-iv (u64 0))
+           -1
+           (let* ((p1 (if (and (fx> n-in 0) (not (u64= in-r (u64 0))))
+                        (append-rng-ivs! in-r 0 n-in nil ov-iv 0)
+                        0))
+                  (n-iv (append-rng-ivs! out-r 0 n-out t ov-iv p1)))
+             (if (fx>= n-iv 2)
+               (progn
+                 (dlp-sort-intervals ov-iv n-iv)
+                 (iv-sweep-mark! ov-iv 0 n-iv cm n-out 0 nil 0 0))
+               nil)
+             (if (any-mask-set-p cm 0 n-out) -2 -1))))))))
+
+;; C-ABI export: dlp_as_plan_candidates.
+(export-c "dlp_as_plan_candidates" dlp-plan-candidates
+  ((in-r c-ptr) (n-in i32) (out-r c-ptr) (n-out i32) (cm c-ptr) (ov-iv c-ptr)) -> i32)
+
+;; Appends surviving output candidates (cm[j] != 0) into dst[pos..], tagging out_idx = j (6 GPR args).
+(def- append-cand-ivs! ((out-r int) (cm int) (i i64) (n-out i64) (dst int) (pos i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n-out) pos)
+    ((fx= (ffi-read-u8 cm i) 0)
+     (append-cand-ivs! out-r cm (fx+ i 1) n-out dst pos))
+    (t
+     (let* ((o (fxshl i 4))
+            (bl (ffi-read-u32 out-r o))
+            (bh (ffi-read-u32 out-r (fx+ o 4)))
+            (nl (ffi-read-u32 out-r (fx+ o 8)))
+            (nh (ffi-read-u32 out-r (fx+ o 12))))
+       (iv-store-hl! dst pos bh bl (hl-last-hi bh bl nh nl) (hl-last-lo bh bl nh nl) i)
+       (append-cand-ivs! out-r cm (fx+ i 1) n-out dst (fx+ pos 1))))))
+
+;; Appends active non-empty static inputs (sm[i] != 0, base != 0, nbytes != 0) into dst[pos..] (6 GPR args).
+(def- append-static-ivs! ((in-r int) (sm int) (i i64) (n-in i64) (dst int) (pos i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n-in) pos)
+    ((fx= (ffi-read-u8 sm i) 0)
+     (append-static-ivs! in-r sm (fx+ i 1) n-in dst pos))
+    (t
+     (let* ((o (fxshl i 4))
+            (bl (ffi-read-u32 in-r o))
+            (bh (ffi-read-u32 in-r (fx+ o 4)))
+            (nl (ffi-read-u32 in-r (fx+ o 8)))
+            (nh (ffi-read-u32 in-r (fx+ o 12))))
+       (if (or (hl-zero-p bh bl) (hl-zero-p nh nl))
+         (append-static-ivs! in-r sm (fx+ i 1) n-in dst pos)
+         (progn
+           (iv-store-hl! dst pos bh bl (hl-last-hi bh bl nh nl) (hl-last-lo bh bl nh nl) i)
+           (append-static-ivs! in-r sm (fx+ i 1) n-in dst (fx+ pos 1))))))))
+
+;; Linear O(n_o + n_ref) two-pointer sweep clearing cm[out_idx] for every sorted oiv overlapping sorted merged riv.
+;; Packs (i << 20) | n-o into i-no (supports up to 2^20 - 1 outputs within 6 GPR args).
+(def- filter-refs-sweep! ((oiv int) (riv int) (cm int) (i-no i64) (r i64) (n-r i64)) -> i64 !ffi
+  (let ((i (fxshr i-no 20))
+        (n-o (fxand i-no 1048575)))
+    (if (or (fx>= i n-o) (fx>= r n-r))
+      0
+      (let* ((oo (iv-off i))
+             (ro (iv-off r))
+             (ol (ffi-read-u32 oiv oo))
+             (oh (ffi-read-u32 oiv (fx+ oo 4)))
+             (oal (ffi-read-u32 oiv (fx+ oo 8)))
+             (oah (ffi-read-u32 oiv (fx+ oo 12)))
+             (ox (ffi-read-i32 oiv (fx+ oo 16)))
+             (rl (ffi-read-u32 riv ro))
+             (rh (ffi-read-u32 riv (fx+ ro 4)))
+             (ral (ffi-read-u32 riv (fx+ ro 8)))
+             (rah (ffi-read-u32 riv (fx+ ro 12))))
+        (cond
+          ((hl-lt-p rah ral oh ol)
+           (filter-refs-sweep! oiv riv cm i-no (fx+ r 1) n-r))
+          ((hl-lt-p oah oal rh rl)
+           (filter-refs-sweep! oiv riv cm (fx+ i-no 1048576) r n-r))
+          (t
+           (ffi-write-u8 cm ox 0)
+           (filter-refs-sweep! oiv riv cm (fx+ i-no 1048576) r n-r)))))))
+
+;; Fallback per-candidate binary search when caller passes NULL filt-iv scratch (or singleton fast path).
+(def- filter-refs-loop ((out-r int) (cm int) (ref-iv int) (n-ref i64) (j i64) (n-out i64) (kept i64)) -> i64 !ffi
+  (cond
+    ((fx>= j n-out) kept)
+    ((fx= (ffi-read-u8 cm j) 0)
+     (filter-refs-loop out-r cm ref-iv n-ref (fx+ j 1) n-out kept))
+    (t
+     (let* ((o (fxshl j 4))
+            (bl (ffi-read-u32 out-r o))
+            (bh (ffi-read-u32 out-r (fx+ o 4)))
+            (nl (ffi-read-u32 out-r (fx+ o 8)))
+            (nh (ffi-read-u32 out-r (fx+ o 12))))
+       (if (and (fx> n-ref 0)
+                (bsearch-hl-p ref-iv n-ref bh bl (hl-last-hi bh bl nh nl) (hl-last-lo bh bl nh nl)))
+         (progn
+           (ffi-write-u8 cm j 0)
+           (filter-refs-loop out-r cm ref-iv n-ref (fx+ j 1) n-out kept))
+         (filter-refs-loop out-r cm ref-iv n-ref (fx+ j 1) n-out (fx+ kept 1)))))))
+
+;; Filters surviving output candidates against merged sorted REF_HANDLE ranges.
+;; Uses O(log n_ref) singleton fast path for 1 survivor and O(n_out + n_ref) MSD radix + two-pointer sweep for >= 2.
+(def dlp-filter-refs ((out-r int) (n-out i64) (cm int) (ref-iv int) (n-ref i64) (filt-iv int)) -> i64 !ffi
+  (cond
+    ((or (fx<= n-out 0) (u64= out-r (u64 0)) (u64= cm (u64 0))) 0)
+    ((or (fx<= n-ref 0) (u64= ref-iv (u64 0))) (count-mask-loop cm 0 n-out 0))
+    ((or (u64= filt-iv (u64 0)) (fx>= n-out 1048576))
+     (filter-refs-loop out-r cm ref-iv n-ref 0 n-out 0))
+    (t
+     (let ((n-o (append-cand-ivs! out-r cm 0 n-out filt-iv 0)))
+       (cond
+         ((fx= n-o 0) 0)
+         ((fx= n-o 1)
+          (let* ((bl (ffi-read-u32 filt-iv 0))
+                 (bh (ffi-read-u32 filt-iv 4))
+                 (al (ffi-read-u32 filt-iv 8))
+                 (ah (ffi-read-u32 filt-iv 12))
+                 (ox (ffi-read-i32 filt-iv 16)))
+            (if (bsearch-hl-p ref-iv n-ref bh bl ah al)
+              (progn (ffi-write-u8 cm ox 0) 0)
+              1)))
+         (t
+          (dlp-sort-intervals filt-iv n-o)
+          (filter-refs-sweep! filt-iv ref-iv cm n-o 0 n-ref)
+          (count-mask-loop cm 0 n-out 0)))))))
+
+;; C-ABI export: dlp_as_filter_refs.
+(export-c "dlp_as_filter_refs" dlp-filter-refs
+  ((out-r c-ptr) (n-out i32) (cm c-ptr) (ref-iv c-ptr) (n-ref i64) (filt-iv c-ptr)) -> i32)
+
+;; Counts non-empty static inputs in sm[0..n-in): returns -1 (none), >= 0 (sole index), or -2 (>= 2).
+(def- count-static-loop ((in-r int) (sm int) (i i64) (n-in i64) (cnt i64) (sole i64)) -> i64 !ffi
+  (if (fx>= i n-in)
+    (cond
+      ((fx= cnt 0) -1)
+      ((fx= cnt 1) sole)
+      (t -2))
+    (let* ((o (fxshl i 4))
+           (active (and (not (fx= (ffi-read-u8 sm i) 0))
+                        (not (hl-zero-p (ffi-read-u32 in-r (fx+ o 4)) (ffi-read-u32 in-r o)))
+                        (not (hl-zero-p (ffi-read-u32 in-r (fx+ o 12)) (ffi-read-u32 in-r (fx+ o 8)))))))
+      (if active
+        (count-static-loop in-r sm (fx+ i 1) n-in (fx+ cnt 1) (if (fx= cnt 0) i sole))
+        (count-static-loop in-r sm (fx+ i 1) n-in cnt sole)))))
+
+;; True iff iv[a].la > iv[b].la (unboxed 32-bit limbs).
+(def- iv-la-gt-p ((iv int) (a i64) (b i64)) -> bool !ffi
+  (let ((oa (iv-off a))
+        (ob (iv-off b)))
+    (hl-gt-p (ffi-read-u32 iv (fx+ oa 12)) (ffi-read-u32 iv (fx+ oa 8))
+             (ffi-read-u32 iv (fx+ ob 12)) (ffi-read-u32 iv (fx+ ob 8)))))
+
+;; True iff iv[a].lo <= iv[b].la (unboxed 32-bit limbs).
+(def- iv-lo-le-la-p ((iv int) (a i64) (b i64)) -> bool !ffi
+  (let ((oa (iv-off a))
+        (ob (iv-off b)))
+    (hl-le-p (ffi-read-u32 iv (fx+ oa 4)) (ffi-read-u32 iv oa)
+             (ffi-read-u32 iv (fx+ ob 12)) (ffi-read-u32 iv (fx+ ob 8)))))
+
+;; Forward linear pass over lo-sorted mixed outputs (out_idx < 0) and static inputs (out_idx >= 0):
+;; clears sm[ox] whenever any preceding output j < k satisfies o[j].la >= s[k].lo (5 GPR args).
+(def- sweep-stat-fwd! ((iv int) (k i64) (n i64) (sm int) (best-o i64)) -> i64 !ffi
+  (if (fx>= k n)
+    0
+    (let ((ox (ffi-read-i32 iv (fx+ (iv-off k) 16))))
+      (if (fx< ox 0)
+        (let ((nb (if (or (fx< best-o 0) (iv-la-gt-p iv k best-o)) k best-o)))
+          (sweep-stat-fwd! iv (fx+ k 1) n sm nb))
+        (progn
+          (if (and (fx>= best-o 0) (iv-lo-le-la-p iv k best-o))
+            (ffi-write-u8 sm ox 0)
+            nil)
+          (sweep-stat-fwd! iv (fx+ k 1) n sm best-o))))))
+
+;; Backward linear pass over lo-sorted mixed outputs (out_idx < 0) and static inputs (out_idx >= 0):
+;; clears sm[ox] whenever the nearest following output j > k (min o.lo) satisfies o[j].lo <= s[k].la (4 GPR args).
+(def- sweep-stat-bwd! ((iv int) (k i64) (sm int) (next-o i64)) -> i64 !ffi
+  (if (fx< k 0)
+    0
+    (let ((ox (ffi-read-i32 iv (fx+ (iv-off k) 16))))
+      (if (fx< ox 0)
+        (sweep-stat-bwd! iv (fx- k 1) sm k)
+        (progn
+          (if (and (fx>= next-o 0) (iv-lo-le-la-p iv next-o k))
+            (ffi-write-u8 sm ox 0)
+            nil)
+          (sweep-stat-bwd! iv (fx- k 1) sm next-o))))))
+
+;; Counts surviving non-zero entries in mask sm[0..n).
+(def- count-mask-loop ((sm int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (count-mask-loop sm (fx+ i 1) n (if (fx= (ffi-read-u8 sm i) 0) acc (fx+ acc 1)))))
+
+;; Pre-arms static inputs in static-mask[0..n-in), clearing any non-empty input overlapping an output.
+;; Uses O(n_out) scan for 1 non-empty static input and O(n_in + n_out) MSD radix + 2-pass linear sweep for >= 2.
+(def dlp-plan-static-inputs ((in-r int) (n-in i64) (out-r int) (n-out i64) (sm int) (ov-iv int)) -> i64 !ffi
+  (if (or (fx<= n-in 0) (u64= in-r (u64 0)) (u64= sm (u64 0)))
+    0
+    (let ((mode (count-static-loop in-r sm 0 n-in 0 -1)))
+      (cond
+        ((or (fx= mode -1) (fx<= n-out 0) (u64= out-r (u64 0)))
+         (count-mask-loop sm 0 n-in 0))
+        ((fx>= mode 0)
+         (let* ((o (fxshl mode 4))
+                (il (ffi-read-u32 in-r o))
+                (ih (ffi-read-u32 in-r (fx+ o 4)))
+                (nl (ffi-read-u32 in-r (fx+ o 8)))
+                (nh (ffi-read-u32 in-r (fx+ o 12))))
+           (if (any-rng-overlap-p out-r 0 n-out -1 ih il nh nl)
+             (ffi-write-u8 sm mode 0)
+             nil)
+           (count-mask-loop sm 0 n-in 0)))
+        (t
+         (if (u64= ov-iv (u64 0))
+           0
+           (let ((n-o (append-rng-ivs! out-r 0 n-out nil ov-iv 0)))
+             (if (fx> n-o 0)
+               (let ((n-tot (append-static-ivs! in-r sm 0 n-in ov-iv n-o)))
+                 (dlp-sort-intervals ov-iv n-tot)
+                 (sweep-stat-fwd! ov-iv 0 n-tot sm -1)
+                 (sweep-stat-bwd! ov-iv (fx- n-tot 1) sm -1))
+               nil)
+             (count-mask-loop sm 0 n-in 0))))))))
+
+;; Compacts iv[0..*io-n) via sort+merge when full and decides next byte allocation for dlp_push_ref_interval.
+;; Writes compacted count to *io-n; returns 0 (no grow), >0 (bytes = new_cap*24 to alloc), or UINT64_MAX (overflow).
+(def dlp-ref-compact-cap ((iv int) (io-n int) (cap int) (out-ncap int)) -> int !ffi
+  (if (or (u64= io-n (u64 0)) (u64= out-ncap (u64 0)))
+    (u64-max)
+    (let ((n0l (ffi-read-u32 io-n 0))
+          (n0h (ffi-read-u32 io-n 4))
+          (cl (u64-lo32 cap))
+          (ch (u64-hi32 cap)))
+      (if (hl-lt-p n0h n0l ch cl)
+        (u64 0)
+        (let* ((_s (if (and (not (u64= iv (u64 0))) (hl-gt-p n0h n0l 0 1) (fx< n0h 65536))
+                     (let* ((ni (fx+ (fxshl n0h 32) n0l))
+                            (_so (dlp-sort-intervals iv ni))
+                            (m (dlp-merge-sorted-intervals iv ni)))
+                       (write-hl! io-n 0 (fxshr m 32) (fxand m 4294967295)))
+                     0))
+               (n1l (ffi-read-u32 io-n 0))
+               (n1h (ffi-read-u32 io-n 4))
+               (thr (u64- cap (u64-shr cap (u64 2)))))
+          (if (and (hl-lt-p n1h n1l ch cl)
+                   (or (hl-le-p ch cl 0 1) (hl-le-p n1h n1l (u64-hi32 thr) (u64-lo32 thr))))
+            (u64 0)
+            (let* ((bcap (if (hl-zero-p ch cl) (u64 16) cap))
+                   (hi1 (u64-mulhi bcap (u64 2)))
+                   (ncap (u64* bcap (u64 2)))
+                   (hi2 (u64-mulhi ncap (u64 24)))
+                   (bytes (u64* ncap (u64 24))))
+              (if (or (not (u64= hi1 (u64 0))) (not (u64= hi2 (u64 0))) (u64= bytes (u64 0)))
+                (u64-max)
+                (progn
+                  (write-hl! out-ncap 0 (u64-hi32 ncap) (u64-lo32 ncap))
+                  bytes)))))))))
+
+;; C-ABI export: dlp_as_ref_compact_cap.
+(export-c "dlp_as_ref_compact_cap" dlp-ref-compact-cap
+  ((iv c-ptr) (io-n c-ptr) (cap u64) (out-ncap c-ptr)) -> u64)
+
+;; C-ABI export: dlp_as_plan_static_inputs.
+(export-c "dlp_as_plan_static_inputs" dlp-plan-static-inputs
+  ((in-r c-ptr) (n-in i32) (out-r c-ptr) (n-out i32) (sm c-ptr) (ov-iv c-ptr)) -> i32)

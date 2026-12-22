@@ -54,6 +54,9 @@
          (obj (sh/path-join tmp "m15_tf32_adamw_dlpack_cabi_test.o"))
          (bin (sh/path-join tmp "m15_tf32_adamw_dlpack_cabi_test"))
          (ptx-dir (sh/realpath tmp))
+         (hsoc-leaf-o (sh/path-join ptx-dir "rt_hopper_soc_leaves.o"))
+         (dlp-leaf-o (sh/path-join ptx-dir "rt_dlpack_leaves.o"))
+         (dw-leaf-o (sh/path-join ptx-dir "rt_dw_stream_leaves.o"))
          (ok-ptx
            (if (and (fx> (len env-ld) 0) (sh/exists-p libso))
              t
@@ -63,7 +66,11 @@
                   (run-cmd! "emit Hopper SoC PTX overlay"
                             (list ar "--lib-dir" "lib" "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c"
                                   (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c"))
-                            (list (cons "TMPDIR" ptx-dir))))))
+                            (list (cons "TMPDIR" ptx-dir)))
+                  (run-cmd! "compile freestanding rt_lib leaves"
+                            (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--alien" alien "--out-dir" ptx-dir "--with-hsoc")
+                            nil))))
          (ok-lib
            (if (and (fx> (len env-ld) 0) (sh/exists-p libso))
              t
@@ -75,6 +82,7 @@
                                   "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
                                   "-Wall" "-Wextra" "-Werror"
                                   "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_cuda_hopper_soc.c"
+                                  dlp-leaf-o dw-leaf-o hsoc-leaf-o
                                   "-o" libso "-lm" "-ldl" "-lpthread")
                             nil))))
          (ok-obj

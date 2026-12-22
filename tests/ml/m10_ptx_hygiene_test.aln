@@ -758,11 +758,7 @@
 ;; Gate 4: CPU self-tests of the standalone ext/ml C ABIs whose PTX Gate 2 extracts standalone
 ;; ---------------------------------------------------------------------------
 
-;; Return the (label source run-arg) C harnesses still retained in ext/ml/ (recsys_e2e).
-(def- standalone-c-harnesses () -> (list (list str))
-  (list (list "recsys_e2e" "ext/ml/alien_recsys_e2e.c" "--self-test-cpu")))
-
-;; Return the standalone Alien FFI suites replacing retired ext/ml/test_rt_*.c harnesses:
+;; Return the standalone Alien FFI suites replacing all retired ext/ml C selftest harnesses:
 ;; each entry is (label script pass-marker skip-prefix extra-env-key).
 (def- standalone-aln-ffi-suites () -> (list (list str))
   (list (list "cabi_harness" "tests/ml/m17_cabi_harness_test.aln"
@@ -778,7 +774,11 @@
         (list "dw_stream" "tests/ml/m15_dw_stream_ffi_test.aln"
               "M15_DW_STREAM_FFI_OK" "[SKIP] m15_dw_stream_ffi_test:" "")
         (list "rt_public" "tests/ml/m17_ffi_rt_public_ffi_test.aln"
-              "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:" "")))
+              "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:" "")
+        (list "recsys_e2e" "tests/ml/m18_recsys_e2e_ffi_test.aln"
+              "[PASS] m18_recsys_e2e_cabi_test:" "[SKIP] m18_recsys_e2e_ffi_test:" "")
+        (list "rt_cpu_selftest" "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
+              "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" "")))
 
 ;; Report whether either captured child stream emitted a [SKIP] diagnostic.
 (def- output-has-skip? ((out str) (err str)) -> bool
@@ -794,10 +794,16 @@
            (script (at s 1))
            (ptx-key (at s 4))
            (env0 (if (fx> (len ptx-key) 0) (list (cons ptx-key ptx-dir)) nil))
-           (env1 (if (equal label "rt_public")
-                   (cons (cons "RT_PUBLIC_VALGRIND" "")
-                         (cons (cons "RT_PUBLIC_TIMEOUT_SEC" "120") env0))
-                   env0))
+           (env1 (cond
+                   ((equal label "rt_public")
+                    (cons (cons "RT_PUBLIC_VALGRIND" "")
+                          (cons (cons "RT_PUBLIC_TIMEOUT_SEC" "120") env0)))
+                   ((equal label "recsys_e2e")
+                    (cons (cons "RECSYS_VALGRIND" "") env0))
+                   ((equal label "rt_cpu_selftest")
+                    (cons (cons "RT_CPU_ST_VALGRIND" "")
+                          (cons (cons "RT_CPU_ST_TIMEOUT_SEC" "120") env0)))
+                   (t env0)))
            (env (if (fx> (len m10-cc) 0) (cons (cons "CC" m10-cc) env1) env1)))
       (cons (vec label (list "./build/alien-run" "--lib-dir" "lib" script) env nil 300)
             (build-aln-ffi-specs ptx-dir m10-cc (cdr ss))))))
@@ -838,90 +844,40 @@
          (res (sh/run-parallel 4 specs)))
     (check-aln-ffi-results ss res passed0 partial0 0)))
 
-;; Build and --strict-unpriv verify the freestanding Typed Alien-S object for recsys_e2e.
-(def- build-recsys-leaves ((td str)) -> str (!fs !exec !try)
-  (let* ((obj (sh/path-join td "rt_recsys_e2e_leaves.o"))
-         (ar (cond ((sh/file-p "build/alien-run") "./build/alien-run")
-                   ((sh/which "alien-run") (sh/which "alien-run"))
-                   (t "alien-run")))
-         (alien (cond ((sh/file-p "build/alien") "./build/alien")
-                      ((sh/which "alien") (sh/which "alien"))
-                      (t "alien")))
-         (verifier (cond ((sh/file-p "build/alien-ir-verify") "./build/alien-ir-verify")
-                         ((sh/which "alien-ir-verify") (sh/which "alien-ir-verify"))
-                         (t "alien-ir-verify")))
-         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" "ext/ml/rt_recsys_e2e_leaves.aln"
-                               "--quoted-def" "xa-rs-e2e-leaves-src"
-                               "--out" obj "--alien" alien "--verifier" verifier) "")))
-    (if (fx= (at r 0) 0)
-      obj
-      (error (cat "ALIEN-S LEAF BUILD FAIL (rt_recsys_e2e_leaves.aln): " (at r 1) "\n" (at r 2))))))
-
-;; Build one harness into td with the ml-runtime warning flags and run it, raising on any failure.
-(def- run-c-harness ((cc-cmd (list str)) (td str) (ptx-dir str) (h (list str))) -> bool (!fs !exec !try)
-  (let* ((label (car h))
-         (src (car (cdr h)))
-         (arg (car (cdr (cdr h))))
-         (bin (sh/path-join td (cat "harness_" label)))
-         (extra-objs (if (equal label "recsys_e2e") (list (build-recsys-leaves td)) nil))
-         (cmd (append cc-cmd
-                      (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
-                            "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
-                            "-Iext/ml" src)
-                      extra-objs
-                      (list "-o" bin "-pthread" "-ldl" "-lm")))
-         (comp (sh/exec-cmd cmd "")))
-    (if (not (fx= (at comp 0) 0))
-      (error (cat "C HARNESS BUILD FAIL (" src "): " (at comp 2)))
-      (let ((run (sh/exec-cmd (if (fx= (len arg) 0) (list bin) (list bin arg)) "")))
-        (if (fx= (at run 0) 0)
-          (output-has-skip? (at run 1) (at run 2))
-          (error (cat "C HARNESS FAIL (" (string-join (cons src (if (fx= (len arg) 0) nil (list arg))) " ")
-                      " rc=" (str (at run 0)) "): " (at run 1) "\n" (at run 2))))))))
-
-;; Build and run every C harness in order, returning (passed . partial-skipped).
-(def- run-c-harnesses ((cc-cmd (list str)) (td str) (ptx-dir str) (hs (list (list str))) (n i64) (sk i64))
-    -> (pair i64 i64) (!fs !exec !try)
-  (if (null hs)
-    (cons n sk)
-    (let ((had-sk (run-c-harness cc-cmd td ptx-dir (car hs))))
-      (run-c-harnesses cc-cmd td ptx-dir (cdr hs) (fx+ n 1) (if had-sk (fx+ sk 1) sk)))))
-
 ;; Gate 4: Verify the standalone C ABI harnesses build warning-free and pass their CPU self-tests.
 (def- test-gate4-standalone-c-abi () -> bool (!io !fs !fs-ro !exec !actors !try)
-  (match (ch/resolve-cc-cmd "M10")
-    ((ch/CcErr msg) (error (cat "gate4_standalone_c_abi: " msg)))
-    ((ch/CcMissing reason)
-     (progn (print (cat "[SKIP] gate4_standalone_c_abi: " reason)) t))
-    ((ch/CcOk cc-cmd)
-     (let* ((raw-td (sh/mktemp-dir "alien_m10_cabi_"))
-            (td (canonical-temp-dir raw-td))
-            (ptx-dir (sh/path-join td "ptx"))
-            (r (xa-try (lambda ()
-                         (let ((gen (sh/exec-env (list (cons "TMPDIR" td))
-                                                 (list "./build/alien-run" "--lib-dir" "lib"
-                                                       "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir
-                                                       "--only" "jagged-bmm-attn") "")))
-                           (if (not (fx= (at gen 0) 0))
-                             (error (cat "EMIT PTX FAIL: " (at gen 2)))
-                             (let* ((m10-cc (or (sh/getenv "M10_CC") ""))
-                                    (c-res (run-c-harnesses cc-cmd td ptx-dir (standalone-c-harnesses) 0 0)))
-                               (run-aln-ffi-suites ptx-dir m10-cc (standalone-aln-ffi-suites)
-                                                   (car c-res) (cdr c-res))))))))
-            (_rm (sh/rm-rf td)))
-       (if (eq (at r 0) 'ok)
-         (let* ((counts (at r 1))
-                (passed (at counts 0))
-                (partial-sk (at counts 1))
-                (full-sk (at counts 2)))
-           (if (or (fx> full-sk 0) (fx> partial-sk 0))
-             (print (cat "[PASSED-WITH-SKIPS] gate4_standalone_c_abi: " (str passed) " passed ("
-                         (str partial-sk) " with partial [SKIP]), " (str full-sk) " skipped"))
-             (print (cat "[PASS] gate4_standalone_c_abi: " (str passed)
-                         " standalone C ABI harnesses (-Wall -Wextra -Werror)")))
-           t)
-         (error (str (at r 1))))))))
+  (if (null (sh/sys-which "timeout"))
+    (progn (print "[SKIP] gate4_standalone_c_abi: timeout binary not found") t)
+    (match (ch/resolve-cc-cmd "M10")
+      ((ch/CcErr msg) (error (cat "gate4_standalone_c_abi: " msg)))
+      ((ch/CcMissing reason)
+       (progn (print (cat "[SKIP] gate4_standalone_c_abi: " reason)) t))
+      ((ch/CcOk _cc-cmd)
+       (let* ((raw-td (sh/mktemp-dir "alien_m10_cabi_"))
+              (td (canonical-temp-dir raw-td))
+              (ptx-dir (sh/path-join td "ptx"))
+              (r (xa-try (lambda ()
+                           (let ((gen (sh/exec-env (list (cons "TMPDIR" td))
+                                                   (list "./build/alien-run" "--lib-dir" "lib"
+                                                         "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir
+                                                         "--only" "jagged-bmm-attn") "")))
+                             (if (not (fx= (at gen 0) 0))
+                               (error (cat "EMIT PTX FAIL: " (at gen 2)))
+                               (let ((m10-cc (or (sh/getenv "M10_CC") "")))
+                                 (run-aln-ffi-suites ptx-dir m10-cc (standalone-aln-ffi-suites) 0 0)))))))
+              (_rm (sh/rm-rf td)))
+         (if (eq (at r 0) 'ok)
+           (let* ((counts (at r 1))
+                  (passed (at counts 0))
+                  (partial-sk (at counts 1))
+                  (full-sk (at counts 2)))
+             (if (or (fx> full-sk 0) (fx> partial-sk 0))
+               (print (cat "[PASSED-WITH-SKIPS] gate4_standalone_c_abi: " (str passed) " passed ("
+                           (str partial-sk) " with partial [SKIP]), " (str full-sk) " skipped"))
+               (print (cat "[PASS] gate4_standalone_c_abi: " (str passed)
+                           " standalone C ABI harnesses (-Wall -Wextra -Werror)")))
+             t)
+           (error (str (at r 1)))))))))
 
 ;; Run all 4 M10 hygiene, built-in PTX, --strict-types, and standalone C ABI verification gates.
 (def main () -> str (!io !fs !fs-ro !exec !actors !try)

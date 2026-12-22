@@ -640,9 +640,13 @@
   (let* ((out (sh/path-join dir "libalien_ml_rt.so"))
          (ov (rb/emit-ptx-overlays-into "." dir "all"))
          (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir) ""))
+         (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
          (r (sh/exec-cmd (append (list cc "-std=c11" "-O1")
                                  (cdr ov)
                                  (list "-fPIC" "-shared" "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
+                                       (sh/path-join dir "rt_dlpack_leaves.o")
+                                       (sh/path-join dir "rt_dw_stream_leaves.o")
                                        "-o" out "-pthread" "-ldl" "-lm")) "")))
     (check (cat "build libalien_ml_rt.so: " (at r 2)) (fx= (at r 0) 0))
     out))
