@@ -1,0 +1,229 @@
+;;; tests/elf_checked_test.aln -- System V gABI ELF64 anti-CVE validator & checked encoder
+;;; test suite covering all 13 error codes (-1..-13), W^X & exec-stack, overlapping PT_LOAD,
+;;; page congruence, e_entry containment, PT_INTERP traversal, PT_TLS/PT_PHDR, SHDRs,
+;;; big-endian, USER-VA, 64-bit overflow, 1000-iter reused-meta spin, and encoder round-trips
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import elf_checked :as elf)
+
+(def- u8-copy-loop ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (u8-copy-loop src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+(def- clone ((b u8-vec)) -> !u8-vec
+  (u8-copy-loop b (u8-vec-make (u8-vec-len b) 0) 0 (u8-vec-len b)))
+
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+(def- put16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxmod v 256)) (fx+ o 1) (fxmod (fx/ v 256) 256)))
+
+(def- put32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (put16 (put16 b o (fxmod v 65536)) (fx+ o 2) (fx/ v 65536)))
+
+(def- put64 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (put32 (put32 b o (fxmod v 4294967296)) (fx+ o 4) (fx/ v 4294967296)))
+
+(def- put-str-loop ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) b (put-str-loop (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
+
+(def- put-shdr ((b !u8-vec) (o i64) (ty i64) (off i64) (sz i64) (al i64)) -> !u8-vec
+  (put64 (put64 (put64 (put32 b (fx+ o 4) ty) (fx+ o 24) off) (fx+ o 32) sz) (fx+ o 48) al))
+
+(def- v-ok ((b u8-vec) (fl i64)) -> i64
+  (elf/elf64-validate b 0 (u8-vec-len b) fl 64 64))
+
+(def- make-code () -> u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 144) 0 184) 1 60) 3 195))
+
+(def- make-min ((mach i64) (base i64) (fl i64)) -> u8-vec
+  (let ((c (make-code)))
+    (elf/elf64-encode-minimal-exec-into mach base c 0 4 fl (u8-vec-make 124 0) 0)))
+
+;; Synthesize realistic 9-PHDR + 3-SHDR multi-segment ELF64 (864 B, all 7 seg-flags bits = 127).
+(def- make-rich () -> u8-vec
+  (let* (((b0 !u8-vec) (elf/elf64-encode-ehdr-into 3 62 4198996 64 9 672 3 2 0 (u8-vec-make 864 0) 0))
+         ((b1 !u8-vec) (elf/elf64-encode-phdr-into 6 4 64 4194368 4194368 504 504 8 0 b0 64))
+         ((b2 !u8-vec) (elf/elf64-encode-phdr-into 3 4 568 4194872 4194872 28 28 1 0 b1 120))
+         ((b3 !u8-vec) (elf/elf64-encode-phdr-into 1 4 0 4194304 4194304 596 596 4096 0 b2 176))
+         ((b4 !u8-vec) (elf/elf64-encode-phdr-into 1 5 596 4198996 4198996 32 32 4096 0 b3 232))
+         ((b5 !u8-vec) (elf/elf64-encode-phdr-into 1 6 628 4203124 4203124 32 96 4096 0 b4 288))
+         ((b6 !u8-vec) (elf/elf64-encode-phdr-into 2 6 628 4203124 4203124 32 32 8 0 b5 344))
+         ((b7 !u8-vec) (elf/elf64-encode-phdr-into 7 4 628 4203124 4203124 16 32 16 0 b6 400))
+         ((b8 !u8-vec) (elf/elf64-encode-phdr-into 1685382481 6 0 0 0 0 0 16 0 b7 456))
+         ((b9 !u8-vec) (elf/elf64-encode-phdr-into 1685382482 4 628 4203124 4203124 32 32 1 0 b8 512))
+         ((ba !u8-vec) (put-str-loop b9 568 "/lib64/ld-linux-x86-64.so.2" 0))
+         ((bb !u8-vec) (put-shdr ba 736 8 660 4096 32)))
+    (put-shdr bb 800 3 568 28 1)))
+
+(def- test-primitives-and-rich () -> bool
+  (let* ((rich (make-rich))
+         ((m !i64-vec) (elf/elf64-validate-into rich 0 864 4 64 64 (elf/elf64-meta-new)))
+         (u64b (u8-vec-set (u8-vec-make 8 0) 7 15))
+         (u64hi (u8-vec-set (u8-vec-make 8 0) 7 16))
+         (u64be (u8-vec-set (u8-vec-make 8 0) 0 16))
+         (be-exec (make-min 183 65536 12))
+         (rv-exec (make-min 243 4096 4))
+         (rel-b (elf/elf64-encode-ehdr-into 1 62 0 0 0 0 0 0 2 (u8-vec-make 64 0) 0)))
+    (and
+      (elf/elf64-pow2? 1) (elf/elf64-pow2? 4096) (elf/elf64-pow2? 65536) (elf/elf64-pow2? 1073741824)
+      (not (elf/elf64-pow2? 0)) (not (elf/elf64-pow2? -4)) (not (elf/elf64-pow2? 3)) (not (elf/elf64-pow2? 6000))
+      (fx= (elf/elf64-read-u64-safe u64b 0 8 nil) 1080863910568919040)
+      (fx= (elf/elf64-read-u64-safe u64hi 0 8 nil) -1)
+      (fx= (elf/elf64-read-u64-safe u64be 0 8 t) -1)
+      (fx= (elf/elf64-read-u64-safe u64b 0 7 nil) -1)
+      ;; Rich 9-PHDR + 3-SHDR ELF metadata slots 0..13
+      (fx= (elf/elf64-meta-rc m) 864) (fx= (i64-vec-ref m 1) 3) (fx= (i64-vec-ref m 2) 62)
+      (fx= (i64-vec-ref m 3) 4198996) (fx= (i64-vec-ref m 4) 64) (fx= (i64-vec-ref m 5) 9)
+      (fx= (i64-vec-ref m 6) 672) (fx= (i64-vec-ref m 7) 3) (fx= (i64-vec-ref m 8) 3)
+      (fx= (i64-vec-ref m 9) 4194304) (fx= (i64-vec-ref m 10) 4203220)
+      (fx= (i64-vec-ref m 11) 127) (fx= (i64-vec-ref m 12) 568) (fx= (i64-vec-ref m 13) 27)
+      ;; Big-endian AArch64 + RISC-V + ET_REL (FLAG-ALLOW-ET-REL=2)
+      (fx= (v-ok be-exec 12) 124) (fx= (v-ok be-exec 4) -2)
+      (fx= (v-ok rv-exec 4) 124) (elf/elf64-valid? rv-exec 0 124 4 8 8)
+      (fx= (v-ok rel-b 0) -3) (fx= (v-ok rel-b 2) 64)
+      (res/ok-p (elf/elf64-validate-checked rich 0 864 4 64 64))
+      (res/err-p (elf/elf64-validate-checked rel-b 0 64 0 8 8)))))
+
+(def- test-errors-1-to-7 () -> bool
+  (let ((b (make-min 62 4194304 0))
+        (rich (make-rich)))
+    (and
+      ;; -1 bad args / flags / caps / OOB / undersized meta
+      (fx= (elf/elf64-validate b 0 124 -1 8 8) -1) (fx= (elf/elf64-validate b 0 124 16 8 8) -1)
+      (fx= (elf/elf64-validate b -1 124 0 8 8) -1) (fx= (elf/elf64-validate b 0 125 0 8 8) -1)
+      (fx= (elf/elf64-validate b 0 124 0 -1 8) -1) (fx= (elf/elf64-validate b 0 124 0 65536 8) -1)
+      (fx= (elf/elf64-validate b 0 124 0 8 65536) -1)
+      (fx= (elf/elf64-meta-rc (elf/elf64-validate-into b 0 124 0 8 8 (i64-vec-make 10 0))) -1)
+      ;; -2 truncated / bad ident / EI_CLASS / EI_DATA / EI_VERSION / EI_PAD
+      (fx= (elf/elf64-validate b 0 63 0 8 8) -2)
+      (fx= (v-ok (u8-vec-set (clone b) 0 0) 0) -2)
+      (fx= (v-ok (u8-vec-set (clone b) 4 1) 0) -2)
+      (fx= (v-ok (u8-vec-set (clone b) 5 2) 0) -2)
+      (fx= (v-ok (u8-vec-set (clone b) 6 2) 0) -2)
+      (fx= (v-ok (u8-vec-set (clone b) 9 1) 0) -2)
+      (fx= (v-ok (u8-vec-set (clone b) 15 1) 0) -2)
+      ;; -3 unsupported e_type / e_machine / e_version
+      (fx= (v-ok (put16 (clone b) 16 4) 0) -3)
+      (fx= (v-ok (put16 (clone b) 18 3) 0) -3)
+      (fx= (v-ok (put32 (clone b) 20 2) 0) -3)
+      ;; -4 bad header sizes / counts / reserved PN_XNUM / zero-num nonzero-off
+      (fx= (v-ok (put16 (clone b) 52 63) 0) -4)
+      (fx= (v-ok (put16 (clone b) 54 55) 0) -4)
+      (fx= (v-ok (put16 (clone rich) 58 63) 0) -4)
+      (fx= (elf/elf64-validate b 0 124 0 0 8) -4)
+      (fx= (elf/elf64-validate rich 0 864 0 64 2) -4)
+      (fx= (v-ok (put16 (clone b) 56 65535) 0) -4)
+      (fx= (v-ok (put16 (clone b) 56 0) 0) -4)
+      (fx= (v-ok (put64 (clone b) 40 64) 0) -4)
+      ;; -5 PHDR/SHDR OOB, e_shstrndx OOB, header u64 >= 2^60
+      (fx= (v-ok (put64 (clone b) 32 32) 0) -5)
+      (fx= (v-ok (put64 (clone b) 32 100) 0) -5)
+      (fx= (v-ok (put64 (clone rich) 40 800) 0) -5)
+      (fx= (v-ok (put16 (clone b) 62 1) 0) -5)
+      (fx= (v-ok (put16 (clone rich) 62 3) 0) -5)
+      (fx= (v-ok (u8-vec-set (clone b) 31 16) 0) -5)
+      ;; -6 segment bounds/overflow / memsz==0 / USER-VA > 2^47 / PHDR u64 >= 2^60
+      (fx= (v-ok (put64 (clone b) 104 60) 0) -6)
+      (fx= (v-ok (put64 (clone b) 96 200) 0) -6)
+      (fx= (v-ok (put64 (put64 (clone b) 96 0) 104 0) 0) -6)
+      (fx= (v-ok (put64 (put64 (clone b) 80 1152921504606846900) 88 1152921504606846900) 0) -6)
+      (fx= (v-ok (u8-vec-set (clone b) 79 16) 0) -6)
+      (fx= (v-ok (make-min 62 140737488351232 0) 4) 124)
+      (fx= (v-ok (make-min 62 140737488355328 0) 4) -6)
+      ;; -7 W+X on PT_LOAD / PT_GNU_RELRO, exec PT_GNU_STACK, unknown p_flags > 7
+      (fx= (v-ok (put32 (clone b) 68 7) 0) -7)
+      (fx= (v-ok (put32 (clone b) 68 7) 1) 124)
+      (fx= (v-ok (put32 (clone b) 68 8) 1) -7)
+      (fx= (v-ok (put32 (clone rich) 460 7) 0) -7)
+      (fx= (v-ok (put32 (clone rich) 460 7) 1) 864)
+      (fx= (v-ok (put32 (clone rich) 460 8) 1) -7)
+      (fx= (v-ok (put32 (clone rich) 516 7) 0) -7))))
+
+(def- spin-validate ((i i64) (buf u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i 1000)
+    meta
+    (spin-validate (fx+ i 1) buf (elf/elf64-validate-into buf 0 (u8-vec-len buf) 4 64 64 meta))))
+
+(def- test-errors-8-to-13-and-encoders () -> bool
+  (let* ((b (make-min 62 4194304 0))
+         (rich (make-rich))
+         (dup-interp (put32 (clone rich) 344 3))
+         (dup-tls (put32 (clone rich) 344 7))
+         (bad-dotdot (put-str-loop (clone rich) 568 "/lib/../etc/ld-linux-x86.so" 0))
+         ((bad-enddot !u8-vec) (put-str-loop (clone rich) 568 "/lib64/ld-linux-x86-64/.." 0))
+         (enddot2 (put64 (put64 (u8-vec-set bad-enddot 593 0) 152 26) 160 26))
+         (sp-interp (u8-vec-set (clone rich) 572 32))
+         (inul-interp (u8-vec-set (clone rich) 572 0))
+         (nonul-interp (u8-vec-set (clone rich) 595 65))
+         (zero-load (put64 (put16 (clone b) 56 0) 32 0))
+         (unsorted-load (put64 (put64 (clone rich) 240 0) 248 4194304))
+         (overlap-load (put64 (clone rich) 216 8192))
+         ;; 1000-iter reused-meta zero-alloc spin + meta-fail stale-slot clear
+         ((m0 !i64-vec) (elf/elf64-meta-new))
+         ((m1 !i64-vec) (spin-validate 0 rich m0))
+         (rc1 (elf/elf64-meta-rc m1))
+         ((m2 !i64-vec) (elf/elf64-validate-into b 0 32 0 8 8 m1))
+         (rc2 (elf/elf64-meta-rc m2)) (s11 (i64-vec-ref m2 11))
+         ;; Encoder error-untouched dst checks
+         (sent (u8-vec-make 128 77))
+         (e1 (elf/elf64-encode-ehdr-into 9 62 0 0 0 0 0 0 0 (clone sent) 0))
+         (e2 (elf/elf64-encode-phdr-into 1 7 0 4096 4096 64 64 4096 0 (clone sent) 0))
+         (e3 (elf/elf64-encode-minimal-exec-into 62 4097 (make-code) 0 4 0 (clone sent) 0)))
+    (and
+      ;; -8 invalid p_align (non-pow2, <4096, >2^30, congruence mismatch) + valid align 0/1
+      (fx= (v-ok (put64 (clone b) 112 2048) 0) -8)
+      (fx= (v-ok (put64 (clone b) 112 6000) 0) -8)
+      (fx= (v-ok (put64 (clone b) 112 2147483648) 0) -8)
+      (fx= (v-ok (put64 (clone b) 80 4194305) 0) -8)
+      (fx= (v-ok (put64 (clone b) 112 0) 0) 124)
+      (fx= (v-ok (put64 (clone b) 112 1) 0) 124)
+      ;; -9 overlapping / unsorted PT_LOAD
+      (fx= (v-ok unsorted-load 0) -9)
+      (fx= (v-ok overlap-load 0) -9)
+      ;; -10 missing PT_LOAD / e_entry outside RX PT_LOAD
+      (fx= (v-ok zero-load 0) -10)
+      (fx= (v-ok (put64 (clone b) 24 4194500) 0) -10)
+      (fx= (v-ok (put32 (clone b) 68 4) 0) -10)
+      ;; -11 malformed PT_INTERP (dup, len<2, len>4096, no NUL, interior NUL, space, ..)
+      (fx= (v-ok dup-interp 0) -11)
+      (fx= (v-ok (put64 (put64 (clone rich) 152 1) 160 1) 0) -11)
+      (fx= (v-ok (put64 (put64 (clone rich) 152 4097) 160 4097) 0) -11)
+      (fx= (v-ok nonul-interp 0) -11) (fx= (v-ok inul-interp 0) -11) (fx= (v-ok sp-interp 0) -11)
+      (fx= (v-ok bad-dotdot 0) -11) (fx= (v-ok enddot2 0) -11)
+      ;; -12 malformed PT_TLS (dup, filesz>memsz, bad align) & PT_PHDR (offset/filesz)
+      (fx= (v-ok dup-tls 0) -12)
+      (fx= (v-ok (put64 (clone rich) 440 8) 0) -12)
+      (fx= (v-ok (put64 (clone rich) 448 6) 0) -12)
+      (fx= (v-ok (put64 (clone rich) 72 65) 0) -12)
+      (fx= (v-ok (put64 (clone rich) 96 500) 0) -12)
+      ;; -13 malformed SHDR (shdr[0] non-zero, non-NOBITS OOB, non-pow2 align, u64 >= 2^60)
+      (fx= (v-ok (put32 (clone rich) 676 1) 0) -13)
+      (fx= (v-ok (put64 (clone rich) 696 8) 0) -13)
+      (fx= (v-ok (put64 (clone rich) 832 500) 0) -13)
+      (fx= (v-ok (put64 (clone rich) 848 6) 0) -13)
+      (fx= (v-ok (u8-vec-set (clone rich) 831 16) 0) -13)
+      ;; 1000-iter spin + meta-fail clear + encoder checks & error-untouched dst
+      (fx= rc1 864) (fx= rc2 -2) (fx= s11 -1)
+      (fx= (elf/elf64-encode-minimal-exec-size 4) 124)
+      (fx= (elf/elf64-encode-minimal-exec-size 0) -1)
+      (fx= (elf/elf64-encode-ehdr-check 9 62 0 0 0 0 0 0 0 128 0) -3)
+      (fx= (elf/elf64-encode-phdr-check 1 7 0 4096 4096 64 64 4096 0 128 0) -7)
+      (fx= (elf/elf64-encode-minimal-exec-check 62 4097 (make-code) 0 4 0 128 0) -8)
+      (u8-eq? e1 sent) (u8-eq? e2 sent) (u8-eq? e3 sent))))
+
+(def main () -> str
+  (cond
+    ((not (test-primitives-and-rich)) (error "elf_checked_test: primitives/rich failed"))
+    ((not (test-errors-1-to-7)) (error "elf_checked_test: errors -1..-7 failed"))
+    ((not (test-errors-8-to-13-and-encoders)) (error "elf_checked_test: errors -8..-13/encoders failed"))
+    (t "ELF_CHECKED_OK ALL_TESTS_PASSED")))
