@@ -9,7 +9,7 @@
     agc2-standalone w9-aec w10b-voice-chain)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_vad_resamp :as vr)
   (import audio_rt.nodes_vad :as nvad)
@@ -17,15 +17,6 @@
   (import audio_rt.nodes_ns :as nns)
   (import audio_rt.nodes_agc :as nagc)
   (import audio_rt.nodes_aec :as naec)
-
-  ;; Exact f32 constant expression.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Signed 32-bit integer constant expression.
-  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
-
-  ;; Guarded + denormal-flushed scalar f32 expression.
-  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
 
   ;; Standalone WebRTC AGC2 component kernel (`sr` in `{16000, 32000, 48000}`).
   (def agc2-standalone ((sr i64) (fused bool)) -> sc/Program (nagc/agc2-program sr fused))
@@ -45,14 +36,14 @@
            (kname (cat "adsp_w10b_voice_" (str (fx/ sr 1000)) "k"))
            (mode-e (ir/XCvt (ir/CvtFI32) f32 i32
                             (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
-                                                               (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 0)) (kf32 0.0))
-                                                               (kf32 0.0))
-                                      (kf32 3.0))))
+                                                               (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 0)) (fc/kf32 0.0))
+                                                               (fc/kf32 0.0))
+                                      (fc/kf32 3.0))))
            (lvl-e (ir/XCvt (ir/CvtFI32) f32 i32
                            (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
-                                                              (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 1)) (kf32 2.0))
-                                                              (kf32 0.0))
-                                     (kf32 3.0))))
+                                                              (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 1)) (fc/kf32 2.0))
+                                                              (fc/kf32 0.0))
+                                     (fc/kf32 3.0))))
            (vad-extra
              (case sr
                (16000 (list (ir/make-region "vad_in" (ir/EI32) 160 16 (ir/KState) "vc")
@@ -73,7 +64,7 @@
                (else (append (vr/emit-float-blk-to-pcm16 480 "vad_in")
                              (vr/emit-resamp-48-to-8 "vad_in" "vad_nb" "vad_r48" "vad_r48_tmp")))))
            (ns-in
-             (let* ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))) (z4 (ir/XSplat v4 (kf32 0.0)))
+             (let* ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))) (z4 (ir/XSplat v4 (fc/kf32 0.0)))
                     (i0 q4) (i1 (ir/IAdd q4 (ir/IConst 1)))
                     (i2 (ir/IAdd q4 (ir/IConst 2))) (i3 (ir/IAdd q4 (ir/IConst 3)))
                     (load4 (lambda ((dst-rn str) (n4 i64)) -> ir/Stmt
@@ -90,7 +81,7 @@
                                  (ir/SStore v4 dst-rn q4
                                             (ir/XFUn (ir/FFlush) v4
                                               (ir/XGuard v4
-                                                (ir/XFBin (ir/FMul) v4 (ir/XVar "xv") (ir/XSplat v4 (kf32 32768.0)))
+                                                (ir/XFBin (ir/FMul) v4 (ir/XVar "xv") (ir/XSplat v4 (fc/kf32 32768.0)))
                                                 z4))))))))
                (if (fx= nb 1)
                  (list (load4 "ns_b0" 40))
@@ -118,18 +109,18 @@
                    (list (ir/SStore v4 "vc_out" q4
                                     (ir/XFUn (ir/FFlush) v4
                                       (ir/XGuard v4
-                                        (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 agc-rn q4) (ir/XSplat v4 (kf32 (f64/ 1.0 32768.0))))
-                                        (ir/XSplat v4 (kf32 0.0))))))))
-               (ir/SStore i32 "agc_i" (ir/IConst 10) (ki32 0))))
+                                        (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 agc-rn q4) (ir/XSplat v4 (fc/kf32 (f64/ 1.0 32768.0))))
+                                        (ir/XSplat v4 (fc/kf32 0.0))))))))
+               (ir/SStore i32 "agc_i" (ir/IConst 10) (fc/ki32 0))))
            (fr-body (list
-                      (ir/SLet "vout" f32 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XLoad i32 "vad_meta" (ir/IConst 3)))
-                                                      (kf32 1.0) (kf32 0.0)))
+                      (ir/SLet "vout" f32 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XLoad i32 "vad_meta" (ir/IConst 3)))
+                                                      (fc/kf32 1.0) (fc/kf32 0.0)))
                       (ir/SLet "ri" i32 (ir/XLoad i32 "agc_i" (ir/IConst 10)))
                       (ir/SOut 0 (ir/XLoad f32 "vc_out" (ir/IClamp 0 (fx- blk 1) (ir/IVar "ri"))))
                       (ir/SOut 1 (ir/XVar "vout"))
-                      (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ki32 1)))
+                      (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (fc/ki32 1)))
                       (ir/SStore i32 "agc_i" (ir/IConst 10)
-                                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ki32 blk)) (ir/XVar "rn") (ki32 0)))))
+                                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (fc/ki32 blk)) (ir/XVar "rn") (fc/ki32 0)))))
            (consts (append (nvad/vad-const-inits) (append (nns/ns-const-inits sr) (nagc/agc-const-inits))))
            (resets (append (nvad/vad-resets) (append (nns/ns-resets) (nagc/agc-resets))))
            (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")

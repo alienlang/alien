@@ -18,16 +18,11 @@
     fft-test-program)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import ml.math_pure :as mp)
-
-  ;; Exact f32 constant expression from an f64 literal.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Exact TF32x4 splat constant expression from an f64 literal.
-  (def- kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
 
   ;; 2 * pi in f64.
   (def- two-pi () -> f64 6.283185307179586476925286766559)
@@ -113,9 +108,6 @@
     (list (sc/make-constinit (cat pfx "_perm") (fft-perm-values n))
           (sc/make-constinit (cat pfx "_tw") (fft-twiddle-values n))))
 
-  ;; Guarded + denormal-flushed scalar f32 expression for `KState` table unpack stores.
-  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
-
   ;; Build `(n/4 + 1)`-entry quarter-wave `cos(2*pi*k/n)` table (exact `0.0` at `k = n/4`).
   (def- qcos-loop ((k i64) (q i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
     (if (fx> k q) (reverse acc)
@@ -152,7 +144,7 @@
                                        (ir/XIBin (ir/ISubW) i32 (ir/XInt i32 h) (ir/XVar "cd")) (ir/XVar "cd")))
         (ir/SLet "cv0" f32 (ir/XLoad f32 qcos-rn (ir/IClamp 0 q (ir/IVar "cix"))))
         (ir/SStore f32 dst-rn (ir/IClamp 0 dst-max (ir/IVar dst-c-v))
-                   (safe-f (ir/XSelect f32 (ir/XVar "cneg") (ir/XFUn (ir/FNeg) f32 (ir/XVar "cv0")) (ir/XVar "cv0"))))
+                   (fc/safe-f (ir/XSelect f32 (ir/XVar "cneg") (ir/XFUn (ir/FNeg) f32 (ir/XVar "cv0")) (ir/XVar "cv0"))))
         (ir/SLet "sneg" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 h) (ir/XVar a-v)))
         (ir/SLet "sd" i32 (ir/XSelect i32 (ir/XVar "sneg")
                                       (ir/XIBin (ir/ISubW) i32 (ir/XVar a-v) (ir/XInt i32 h)) (ir/XVar a-v)))
@@ -161,7 +153,7 @@
                                        (ir/XIBin (ir/ISubW) i32 (ir/XInt i32 q) (ir/XVar "sd"))))
         (ir/SLet "sv0" f32 (ir/XLoad f32 qcos-rn (ir/IClamp 0 q (ir/IVar "six"))))
         (ir/SStore f32 dst-rn (ir/IClamp 0 dst-max (ir/IVar dst-s-v))
-                   (safe-f (ir/XSelect f32 (ir/XVar "sneg") (ir/XFUn (ir/FNeg) f32 (ir/XVar "sv0")) (ir/XVar "sv0")))))))
+                   (fc/safe-f (ir/XSelect f32 (ir/XVar "sneg") (ir/XFUn (ir/FNeg) f32 (ir/XVar "sv0")) (ir/XVar "sv0")))))))
 
   ;; Unpack `<pfx>_perm` (pure bit reversal) and `<pfx>_tw` (from `<pfx>_qcos`) into `KState` once on frame 0.
   (def emit-unpack-fft-qcos ((pfx str) (n i64)) -> (list ir/Stmt)
@@ -221,12 +213,6 @@
                 (ir/SSet "fq" (ir/XIBin (ir/IShl) i32 (ir/XVar "fq") (ir/XInt i32 2)))
                 (ir/SSet "fs" (ir/XIBin (ir/IShrU) i32 (ir/XVar "fs") (ir/XInt i32 2))))))))))
 
-  ;; Complex fused/unfused multiply-add helper (`a * b + c` or `c - a * b` when `sub-p`).
-  (def- fmac ((fused bool) (ty ir/Ty) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused
-      (ir/XFma ty (if sub-p (ir/XFUn (ir/FNeg) ty a) a) b c)
-      (ir/XFBin (if sub-p (ir/FSub) (ir/FAdd)) ty c (ir/XFBin (ir/FMul) ty a b))))
-
   ;; Emit permuted `N`-sample gather loop writing expressions `(vr, vi)` into `re-rn`/`im-rn`.
   (def- emit-fft-perm-loop ((n i64) (perm-rn str) (re-rn str) (im-rn str) (vr ir/Expr) (vi ir/Expr)) -> (list ir/Stmt)
     (list (ir/SFor "i" n
@@ -238,22 +224,22 @@
   (def emit-fft-perm-load-blk ((n i64) (perm-rn str) (re-rn str) (im-rn str) (pt-re i64) (pt-im i64)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (pidx (ir/IMask (fft-size-log2 n) (ir/IVar "p"))))
       (emit-fft-perm-loop n perm-rn re-rn im-rn
-        (ir/XGuard f32 (ir/XBlockIn pt-re pidx) (kf32 0.0))
-        (if (fx>= pt-im 0) (ir/XGuard f32 (ir/XBlockIn pt-im pidx) (kf32 0.0)) (kf32 0.0)))))
+        (ir/XGuard f32 (ir/XBlockIn pt-re pidx) (fc/kf32 0.0))
+        (if (fx>= pt-im 0) (ir/XGuard f32 (ir/XBlockIn pt-im pidx) (fc/kf32 0.0)) (fc/kf32 0.0)))))
 
   ;; Gather `N` samples from slab regions (`src-re`, optional `src-im` non-empty) through `perm` into `re`/`im`.
   (def emit-fft-perm-load-bufs ((n i64) (perm-rn str) (src-re str) (src-im str) (re-rn str) (im-rn str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (pidx (ir/IMask (fft-size-log2 n) (ir/IVar "p"))))
       (emit-fft-perm-loop n perm-rn re-rn im-rn
-        (ir/XGuard f32 (ir/XLoad f32 src-re pidx) (kf32 0.0))
-        (if (fx> (len src-im) 0) (ir/XGuard f32 (ir/XLoad f32 src-im pidx) (kf32 0.0)) (kf32 0.0)))))
+        (ir/XGuard f32 (ir/XLoad f32 src-re pidx) (fc/kf32 0.0))
+        (if (fx> (len src-im) 0) (ir/XGuard f32 (ir/XLoad f32 src-im pidx) (fc/kf32 0.0)) (fc/kf32 0.0)))))
 
   ;; Gather real `src-re` multiplied by `win-rn` through `perm` into `re`/`im` (zeroing `im`).
   (def emit-fft-perm-load-win ((n i64) (perm-rn str) (src-re str) (win-rn str) (re-rn str) (im-rn str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (pidx (ir/IMask (fft-size-log2 n) (ir/IVar "p"))))
       (emit-fft-perm-loop n perm-rn re-rn im-rn
-        (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 (ir/XLoad f32 src-re pidx) (kf32 0.0)) (ir/XLoad f32 win-rn pidx))
-        (kf32 0.0))))
+        (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 (ir/XLoad f32 src-re pidx) (fc/kf32 0.0)) (ir/XLoad f32 win-rn pidx))
+        (fc/kf32 0.0))))
 
   ;; Emit the radix-2 base stage (`q = 1`, zero twiddle multiplies) for odd `log2(n)`.
   (def- emit-r2-stage ((n i64) (re-rn str) (im-rn str)) -> ir/Stmt
@@ -314,7 +300,7 @@
   (def- emit-r4-q2-j1 ((n i64) (inv bool) (re-rn str) (im-rn str)) -> ir/Stmt
     (let* ((f32 (ir/TF32))
            (b (ir/IMulc 8 (ir/IVar "g")))
-           (r2 (kf32 (inv-sqrt2)))
+           (r2 (fc/kf32 (inv-sqrt2)))
            (j0 (ir/IAdd b (ir/IConst 1))) (j1 (ir/IAdd b (ir/IConst 3)))
            (j2 (ir/IAdd b (ir/IConst 5))) (j3 (ir/IAdd b (ir/IConst 7)))
            (op-sum (if inv (ir/FSub) (ir/FAdd)))
@@ -366,9 +352,9 @@
         (ir/SLet c v4 (ir/XLoad v4 tw-rn c-ix))
         (ir/SLet s v4 (ir/XLoad v4 tw-rn s-ix))
         (ir/SLet (cat "t" k "r") v4
-                 (fmac fused v4 inv (ir/XVar xm) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xr) (ir/XVar c))))
+                 (fc/fmac fused v4 inv (ir/XVar xm) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xr) (ir/XVar c))))
         (ir/SLet (cat "t" k "m") v4
-                 (fmac fused v4 (not inv) (ir/XVar xr) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xm) (ir/XVar c)))))))
+                 (fc/fmac fused v4 (not inv) (ir/XVar xr) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xm) (ir/XVar c)))))))
 
   ;; Emit one SIMD128 `TF32x4` radix-4 stage of quarter-stride `q >= 4` reading twiddles from `tw-off`.
   (def- emit-r4-simd-stage ((n i64) (q i64) (tw-off i64) (inv bool) (fused bool)
@@ -426,9 +412,9 @@
             (ir/SLet "r0" f32 (ir/XLoad f32 src-re p0))
             (ir/SLet "r1" f32 (ir/XLoad f32 src-re p1))
             (ir/SStore f32 re-rn i0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "r0") (ir/XVar "r1")))
-            (ir/SStore f32 im-rn i0 (kf32 0.0))
+            (ir/SStore f32 im-rn i0 (fc/kf32 0.0))
             (ir/SStore f32 re-rn i1 (ir/XFBin (ir/FSub) f32 (ir/XVar "r0") (ir/XVar "r1")))
-            (ir/SStore f32 im-rn i1 (kf32 0.0))))
+            (ir/SStore f32 im-rn i1 (fc/kf32 0.0))))
         (emit-r4-q2 n inv re-rn im-rn))))
 
   ;; Fused bit-reversal gather + `q = 1` radix-4 stage for even `log2(n)` (eliminates intermediate `re`/`im`
@@ -454,9 +440,9 @@
               (ir/SLet "a2" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "r1") (ir/XVar "r3")))
               (ir/SLet "a3" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "r1") (ir/XVar "r3")))
               (ir/SStore f32 re-rn i0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "a0") (ir/XVar "a2")))
-              (ir/SStore f32 im-rn i0 (kf32 0.0))
+              (ir/SStore f32 im-rn i0 (fc/kf32 0.0))
               (ir/SStore f32 re-rn i2 (ir/XFBin (ir/FSub) f32 (ir/XVar "a0") (ir/XVar "a2")))
-              (ir/SStore f32 im-rn i2 (kf32 0.0))
+              (ir/SStore f32 im-rn i2 (fc/kf32 0.0))
               (ir/SStore f32 re-rn i1 (ir/XVar "a1"))
               (ir/SStore f32 im-rn i1 (if inv (ir/XVar "a3") (ir/XFUn (ir/FNeg) f32 (ir/XVar "a3"))))
               (ir/SStore f32 re-rn i3 (ir/XVar "a1"))
@@ -493,7 +479,7 @@
     (if (fx= (fft-size-log2 n) 0)
       nil
       (let* ((v4 (ir/TF32x4))
-             (sc (kf32x4 (f64/ 1.0 (f64 n))))
+             (sc (fc/kf32x4 (f64/ 1.0 (f64 n))))
              (ix (ir/IMulc 4 (ir/IVar "i"))))
         (list
           (ir/SFor "i" (fxshr n 2)
@@ -507,8 +493,8 @@
     (let* ((f32 (ir/TF32))
            (half (fxshr n 1))
            (half-m1 (fx- half 1))
-           (h (kf32 0.5))
-           (z (kf32 0.0))
+           (h (fc/kf32 0.5))
+           (z (fc/kf32 0.0))
            (k (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
            (nk (ir/IAdd (ir/IConst (fx- n 1)) (ir/IMulc -1 (ir/IVar "k0")))))
       (list
