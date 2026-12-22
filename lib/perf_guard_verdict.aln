@@ -2,7 +2,7 @@
 (module perf_guard_verdict
   (export category-names metric-cat host-metric-p mt-par-rss-p max-tol default-tol default-floor tol-of floor-of row-floor
           mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
-          build-rows make-row verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err
+          build-rows make-row verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet)
   (import sh :as sh)
@@ -333,6 +333,23 @@
   ;; True when raw examples_loc_scope field is absent (legacy pre-examples report) or one of "tracked-v1" / "walk-v1".
   (def- valid-examples-loc-scope-p ((root any)) -> bool (if (not (has root "examples_loc_scope")) t
       (let ((v (get root "examples_loc_scope"))) (and (stringp v) (or (equal v "tracked-v1") (equal v "walk-v1"))))))
+  ;; True when raw ext_loc_scope field is absent (legacy pre-non-aln-93 report) or "non-aln-93-v1".
+  (def- valid-ext-loc-scope-p ((root any)) -> bool (if (not (has root "ext_loc_scope")) t
+      (let ((v (get root "ext_loc_scope"))) (and (stringp v) (equal v "non-aln-93-v1")))))
+  ;; The 7 ext/* LOC metrics governed by ext-source-p and versioned by ext_loc_scope.
+  (def- ext-loc-metric-ids () -> (list str)
+    (list "size.ext_touch.loc" "size.ext_db_mobile.loc" "size.ext_ml_mobile.loc" "size.ext_other.loc"
+          "size.ext_ml_h.loc" "size.ext_ml_cu.loc" "size.ext_ml_c.loc"))
+  ;; True when map m contains any key in ks.
+  (def- map-has-any-p ((m any) (ks (list str))) -> bool
+    (cond ((null ks) nil) ((has m (car ks)) t) (t (map-has-any-p m (cdr ks)))))
+  ;; True when maps a and b both contain at least one shared key in ks.
+  (def- maps-share-any-p ((a any) (b any) (ks (list str))) -> bool
+    (cond ((null ks) nil) ((and (has a (car ks)) (has b (car ks))) t) (t (maps-share-any-p a b (cdr ks)))))
+  ;; True when map m contains any ext/* LOC metric governed by ext_loc_scope.
+  (def has-ext-loc-metric-p ((m any)) -> bool (and (mapp m) (map-has-any-p m (ext-loc-metric-ids))))
+  ;; True when maps a and b share at least one ext/* LOC metric governed by ext_loc_scope.
+  (def shared-ext-loc-metric-p ((a any) (b any)) -> bool (and (mapp a) (mapp b) (maps-share-any-p a b (ext-loc-metric-ids))))
   ;; Checks that every non-INFO measured row has a baseline entry when --baseline was supplied. Allows size.tests_non_aln.loc to be absent only on recognized legacy .aln-only baseline reports, and allows size.examples_non_aln.loc to be absent only on pre-examples legacy reports (reports containing size.tests.loc with absent examples_loc_scope), failing closed if any modern report (tracked-v1 or walk-v1) omits size.examples_non_aln.loc.
   (def check-baseline-coverage ((base-m any) (rows (list any)) (acc (list str))) -> (list str) (cond ((or (null base-m) (null rows)) (reverse acc))
       ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 5) "INFO")) (check-baseline-coverage base-m (cdr rows) acc))
@@ -354,6 +371,16 @@
                (if (equal bs "") "legacy/unmarked" bs) " vs "
                (if (equal cur-scope "") "legacy/unmarked" cur-scope)
                "); regenerate baseline with matching examples_loc_scope")))))
+  ;; Returns a diagnostic error string when both `--baseline` and the current run evaluate any `size.ext_*.loc` metric under incompatible `ext_loc_scope` modes (e.g. legacy/unmarked vs `non-aln-93-v1`), else `""`.
+  (def baseline-ext-scope-err ((base-m any) (cur-samples any) (cur-scope str)) -> str
+    (if (not (shared-ext-loc-metric-p base-m cur-samples)) ""
+      (let ((bs (if (and (has base-m "__ext_loc_scope__") (stringp (get base-m "__ext_loc_scope__")))
+                  (get base-m "__ext_loc_scope__") "")))
+        (if (equal bs cur-scope) ""
+          (cat "--baseline: incompatible size.ext_*.loc scope ("
+               (if (equal bs "") "legacy/unmarked" bs) " vs "
+               (if (equal cur-scope "") "legacy/unmarked" cur-scope)
+               "); regenerate baseline with matching ext_loc_scope")))))
   ;; Reads the validated stage2_rss_mode captured from the single-read baseline snapshot ("" for legacy reports).
   (def baseline-mode-of ((base-m any)) -> str (if (and (mapp base-m) (has base-m "__stage2_rss_mode__") (stringp (get base-m "__stage2_rss_mode__")))
       (get base-m "__stage2_rss_mode__") ""))
@@ -371,7 +398,8 @@
                  ((and (has (cdr d) "pc_lib_os_rss_solo") (not (js/json-bool-p (get (cdr d) "pc_lib_os_rss_solo"))))
                   (map "error" (cat path ": malformed pc_lib_os_rss_solo in baseline report"))) ((not (valid-tools-loc-scope-p (cdr d)))
                   (map "error" (cat path ": malformed or unknown tools_loc_scope in baseline report"))) ((not (valid-examples-loc-scope-p (cdr d)))
-                  (map "error" (cat path ": malformed or unknown examples_loc_scope in baseline report"))) ((not (equal (js/jget-str (cdr d) "status" "") "PASS"))
+                  (map "error" (cat path ": malformed or unknown examples_loc_scope in baseline report"))) ((not (valid-ext-loc-scope-p (cdr d)))
+                  (map "error" (cat path ": malformed or unknown ext_loc_scope in baseline report"))) ((not (equal (js/jget-str (cdr d) "status" "") "PASS"))
                   (map "error" (cat path ": baseline report status must be PASS (got " (js/jget-str (cdr d) "status" "<missing>") ")"))) ((and (has (cdr d) "errors")
                        (or (not (vecp (get (cdr d) "errors"))) (fx> (len (get (cdr d) "errors")) 0)))
                   (map "error" (cat path ": baseline report has non-empty or malformed errors")))
@@ -380,13 +408,16 @@
                  (t (let ((vm (rows-to-val-map path (vec-to-list (get (cdr d) "rows")) (make-map)))) (if (has vm "error") vm
                         (let ((s2m (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") "")) (pcs (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil))
                               (tls (if (has (cdr d) "tools_loc_scope") (get (cdr d) "tools_loc_scope") ""))
-                              (els (if (has (cdr d) "examples_loc_scope") (get (cdr d) "examples_loc_scope") "")))
-                          (put (put (put (put vm "__stage2_rss_mode__" s2m) "__pc_lib_os_rss_solo__" pcs) "__tools_loc_scope__" tls)
-                               "__examples_loc_scope__" els))))))))))))
+                              (els (if (has (cdr d) "examples_loc_scope") (get (cdr d) "examples_loc_scope") ""))
+                              (exs (if (has (cdr d) "ext_loc_scope") (get (cdr d) "ext_loc_scope") "")))
+                          (put (put (put (put (put vm "__stage2_rss_mode__" s2m) "__pc_lib_os_rss_solo__" pcs) "__tools_loc_scope__" tls)
+                                    "__examples_loc_scope__" els)
+                               "__ext_loc_scope__" exs))))))))))))
   ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, reserved, negative, failing, or duplicate rows. Missing "samples" in legacy v1 reports defaults fail-closed to 1.
   (def- rows-to-val-map ((path str) (rs (list any)) (acc any)) -> any (if (null rs) acc (let ((r (car rs))) (cond ((or (not (mapp r)) (not (stringp (get r "id")))
                (equal (get r "id") "__stage2_rss_mode__") (equal (get r "id") "__pc_lib_os_rss_solo__")
                (equal (get r "id") "__tools_loc_scope__") (equal (get r "id") "__examples_loc_scope__")
+               (equal (get r "id") "__ext_loc_scope__")
                (not (fixnump (get r "value"))) (fx< (get r "value") 0)) (map "error" (cat path ": malformed or negative row value in baseline report")))
           ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
            (map "error" (cat path ": malformed samples count in baseline report")))

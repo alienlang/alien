@@ -204,7 +204,8 @@
     (let* ((p (if (mapp prov) prov (make-map))) (fl (if (has p "flags") (get p "flags") nil)) (s2m (js/jget-str p "stage2_rss_mode" ""))
            (has-s2r (has p "stage2_rss_ratchet_ok")) (s2r (if (and has-s2r (not (null (get p "stage2_rss_ratchet_ok")))) "true" "false"))
            (has-pcs (has p "pc_lib_os_rss_solo")) (pcs (if (and has-pcs (not (null (get p "pc_lib_os_rss_solo")))) "true" "false"))
-           (tls (js/jget-str p "tools_loc_scope" "")) (els (js/jget-str p "examples_loc_scope" "")) (htsha (js/jget-str p "host_toolchain_sha" ""))
+           (tls (js/jget-str p "tools_loc_scope" "")) (els (js/jget-str p "examples_loc_scope" "")) (exs (js/jget-str p "ext_loc_scope" ""))
+           (htsha (js/jget-str p "host_toolchain_sha" ""))
            (has-wlv (has p "workloads_verified")) (wlv-ok (and has-wlv (not (null (get p "workloads_verified")))))
            (wls (if (and (or (not has-wlv) wlv-ok) (has p "workloads") (mapp (get p "workloads"))) (get p "workloads") (make-map)))
            (wl-idx (build-workload-sha-index wls))
@@ -218,7 +219,8 @@
            (if (equal s2m "") "" (cat ",\"stage2_rss_mode\":" (jstr s2m)))
            (if has-s2r (cat ",\"stage2_rss_ratchet_ok\":" s2r) "") (if has-pcs (cat ",\"pc_lib_os_rss_solo\":" pcs) "")
            (if (equal tls "") "" (cat ",\"tools_loc_scope\":" (jstr tls)))
-           (if (equal els "") "" (cat ",\"examples_loc_scope\":" (jstr els))) ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
+           (if (equal els "") "" (cat ",\"examples_loc_scope\":" (jstr els)))
+           (if (equal exs "") "" (cat ",\"ext_loc_scope\":" (jstr exs))) ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
            ",\"expected_count\":" (str (js/jget-int p "expected_count" 0)) ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
            ",\"status\":" (jstr status) ",\"errors\":" (emit-str-vec errs "") ",\"rows\":[" (rows-json ordered wl-idx "") "]}\n")))
   ;; Atomically writes an ERROR v2 JSON report to json-out so exit 2 never leaves a stale PASS report.
@@ -247,6 +249,8 @@
                       (not (and (stringp tv) (equal tv "multi-lang"))))) (map "error" (cat path ": malformed or unknown tools_loc_scope")))
               ((and (has (cdr d) "examples_loc_scope") (let ((ev (get (cdr d) "examples_loc_scope")))
                       (not (and (stringp ev) (or (equal ev "tracked-v1") (equal ev "walk-v1")))))) (map "error" (cat path ": malformed or unknown examples_loc_scope")))
+              ((and (has (cdr d) "ext_loc_scope") (let ((xv (get (cdr d) "ext_loc_scope")))
+                      (not (and (stringp xv) (equal xv "non-aln-93-v1"))))) (map "error" (cat path ": malformed or unknown ext_loc_scope")))
               ((not (or (equal (js/jget-str (cdr d) "status" "") "PASS") (equal (js/jget-str (cdr d) "status" "") "FAIL")))
                (map "error" (cat path ": cannot compare report with status " (js/jget-str (cdr d) "status" "<missing>")))) ((and (has (cdr d) "errors")
                     (or (not (vecp (get (cdr d) "errors"))) (fx> (len (get (cdr d) "errors")) 0)))
@@ -260,7 +264,8 @@
                              "stage2-ratchet-ok" (js/jget-bool (cdr d) "stage2_rss_ratchet_ok" t)
                              "pc-lib-os-solo" (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil)
                              "tools-loc-scope" (if (has (cdr d) "tools_loc_scope") (get (cdr d) "tools_loc_scope") "")
-                             "examples-loc-scope" (if (has (cdr d) "examples_loc_scope") (get (cdr d) "examples_loc_scope") ""))))))))))))
+                             "examples-loc-scope" (if (has (cdr d) "examples_loc_scope") (get (cdr d) "examples_loc_scope") "")
+                             "ext-loc-scope" (if (has (cdr d) "ext_loc_scope") (get (cdr d) "ext_loc_scope") ""))))))))))))
   ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
   (def- fold-report-rows ((path str) (rs (list any)) (seen any) (acc any)) -> any (if (null rs) acc (let ((r (car rs))) (cond
           ((or (not (mapp r)) (not (stringp (get r "id"))) (not (fixnump (get r "value"))) (fx< (get r "value") 0))
@@ -340,6 +345,12 @@
                    (if (equal (get br "examples-loc-scope") "") "legacy/unmarked" (get br "examples-loc-scope")) " vs "
                    (if (equal (get hr "examples-loc-scope") "") "legacy/unmarked" (get hr "examples-loc-scope"))
                    "); re-measure both snapshots with matching examples_loc_scope")))
+        ((and (pgv/shared-ext-loc-metric-p (get br "vals") (get hr "vals"))
+              (not (equal (get br "ext-loc-scope") (get hr "ext-loc-scope"))))
+         (vec 2 nil nil nil nil nil (cat "compare-reports: incompatible size.ext_*.loc scope ("
+                   (if (equal (get br "ext-loc-scope") "") "legacy/unmarked" (get br "ext-loc-scope")) " vs "
+                   (if (equal (get hr "ext-loc-scope") "") "legacy/unmarked" (get hr "ext-loc-scope"))
+                   "); re-measure both snapshots with matching ext_loc_scope")))
         (t (let* ((bm (get br "vals")) (hm (get hr "vals")) (both-perf (and (get br "perf") (get hr "perf")))
                   (s2-rat-ok (and (get br "stage2-ratchet-ok") (get hr "stage2-ratchet-ok")))
                   (d (classify-diff (union-keys bm hm) bm hm both-perf s2-rat-ok nil nil nil nil nil)))
