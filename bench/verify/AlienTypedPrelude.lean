@@ -1329,4 +1329,108 @@ theorem alien_aOfOpt_pair_tuple4 [AValModel] (a b : Option (Prod Int Int)) :
         (match a, b with | some p, some q => some (p.1, p.2, q.1, q.2) | _, _ => none) := by
   cases a <;> cases b <;> rfl
 
+/-! ## Section 9: Shared Typed `u8-vec`, `i64-vec`, `Int.fdiv`/`fmod`, and Guard Lemmas -/
+
+theorem alien_u8Wrap_of_range {b : Int} (h0 : 0 <= b) (h1 : b <= 255) : aU8Wrap b = b := by
+  unfold aU8Wrap; exact Int.emod_eq_of_lt h0 (by omega)
+
+theorem alien_u8Wrap_bounds (b : Int) : 0 <= aU8Wrap b /\ aU8Wrap b <= 255 := by
+  unfold aU8Wrap; omega
+
+theorem alien_u8Wrap_idemp (b : Int) : aU8Wrap (aU8Wrap b) = aU8Wrap b :=
+  alien_u8Wrap_of_range (alien_u8Wrap_bounds b).1 (alien_u8Wrap_bounds b).2
+
+theorem alien_u8Len_nonneg (xs : List Int) : 0 <= aU8VecLenTyped xs :=
+  Int.natCast_nonneg xs.length
+
+theorem alien_u8Len_set (xs : List Int) (i v : Int) :
+    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by
+  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only
+  split
+  case isTrue => split <;> first | rfl | simp only [List.length_set]
+  case isFalse => simp only [List.length_set]
+
+theorem alien_u8Len_make (n v : Int) (hn : 0 <= n) :
+    aU8VecLenTyped (aU8VecMakeTyped n v) = n := by
+  unfold aU8VecLenTyped aU8VecMakeTyped
+  simp only [show Not (n < 0) by omega, reduceIte, List.length_replicate, Int.ofNat_eq_natCast]; omega
+
+theorem alien_u8Ref_bounds (xs : List Int) (i : Int) :
+    0 <= aU8VecRefTyped xs i /\ aU8VecRefTyped xs i <= 255 := by
+  unfold aU8VecRefTyped aU8Wrap; dsimp only; split <;> (try split) <;> omega
+
+theorem alien_u8Ref_set_same (xs : List Int) (i v : Int) (hi0 : 0 <= i)
+    (hi1 : i < aU8VecLenTyped xs) (hv0 : 0 <= v) (hv1 : v <= 255) :
+    aU8VecRefTyped (aU8VecSetTyped xs i v) i = v := by
+  rw [show aU8VecLenTyped xs = (xs.length : Int) from Int.ofNat_eq_natCast _] at hi1
+  unfold aU8VecRefTyped aU8VecSetTyped; have hlt : i.toNat < xs.length := by omega
+  simp only [show Not (i < 0) by omega, reduceIte, List.getElem?_set_self hlt, Option.getD_some]
+  rw [alien_u8Wrap_of_range hv0 hv1, alien_u8Wrap_of_range hv0 hv1]
+
+theorem alien_u8Ref_set_same_wrap (xs : List Int) (i v : Int) (hi0 : 0 <= i)
+    (hi1 : i < aU8VecLenTyped xs) :
+    aU8VecRefTyped (aU8VecSetTyped xs i v) i = aU8Wrap v := by
+  rw [show aU8VecLenTyped xs = (xs.length : Int) from Int.ofNat_eq_natCast _] at hi1
+  unfold aU8VecRefTyped aU8VecSetTyped; have hlt : i.toNat < xs.length := by omega
+  simp only [show Not (i < 0) by omega, reduceIte, List.getElem?_set_self hlt, Option.getD_some]
+  exact alien_u8Wrap_idemp v
+
+theorem alien_u8Ref_set_ne (xs : List Int) (i j v : Int) (hi0 : 0 <= i) (hj0 : 0 <= j) (hne : Ne j i) :
+    aU8VecRefTyped (aU8VecSetTyped xs i v) j = aU8VecRefTyped xs j := by
+  unfold aU8VecRefTyped aU8VecSetTyped
+  simp only [show Not (i < 0) by omega, show Not (j < 0) by omega, reduceIte,
+             List.getElem?_set_ne (show Ne i.toNat j.toNat by omega)]
+
+theorem alien_u8Ref_make (n v i : Int) (hi0 : 0 <= i) (hi1 : i < n) :
+    aU8VecRefTyped (aU8VecMakeTyped n v) i = aU8Wrap v := by
+  unfold aU8VecRefTyped aU8VecMakeTyped
+  have hlt : i.toNat < n.toNat := by omega
+  simp only [show Not (n < 0) by omega, show Not (i < 0) by omega, reduceIte,
+             List.getElem?_replicate, hlt, Option.getD_some]
+  exact alien_u8Wrap_idemp v
+
+theorem alien_i64Len_nonneg (xs : List Int) : 0 <= aI64VecLenTyped xs :=
+  Int.natCast_nonneg xs.length
+
+theorem alien_i64Len_set (xs : List Int) (i v : Int) :
+    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by
+  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only
+  split
+  case isTrue => split <;> first | rfl | simp only [List.length_set]
+  case isFalse => simp only [List.length_set]
+
+theorem alien_i64Len_make (n v : Int) (hn : 0 <= n) :
+    aI64VecLenTyped (aI64VecMakeTyped n v) = n := by
+  unfold aI64VecLenTyped aI64VecMakeTyped
+  simp only [show Not (n < 0) by omega, reduceIte, List.length_replicate, Int.ofNat_eq_natCast]; omega
+
+theorem alien_i64Ref_set_same (xs : List Int) (i v : Int) (hi0 : 0 <= i)
+    (hi1 : i < aI64VecLenTyped xs) :
+    aI64VecRefTyped (aI64VecSetTyped xs i v) i = v := by
+  rw [show aI64VecLenTyped xs = (xs.length : Int) from Int.ofNat_eq_natCast _] at hi1
+  unfold aI64VecRefTyped aI64VecSetTyped; have hlt : i.toNat < xs.length := by omega
+  simp only [show Not (i < 0) by omega, reduceIte, List.getElem?_set_self hlt, Option.getD_some]
+
+theorem alien_i64Ref_set_ne (xs : List Int) (i j v : Int) (hi0 : 0 <= i) (hj0 : 0 <= j) (hne : Ne j i) :
+    aI64VecRefTyped (aI64VecSetTyped xs i v) j = aI64VecRefTyped xs j := by
+  unfold aI64VecRefTyped aI64VecSetTyped
+  simp only [show Not (i < 0) by omega, show Not (j < 0) by omega, reduceIte,
+             List.getElem?_set_ne (show Ne i.toNat j.toNat by omega)]
+
+theorem alien_i64Ref_make (n v i : Int) (hi0 : 0 <= i) (hi1 : i < n) :
+    aI64VecRefTyped (aI64VecMakeTyped n v) i = v := by
+  unfold aI64VecRefTyped aI64VecMakeTyped
+  have hlt : i.toNat < n.toNat := by omega
+  simp only [show Not (n < 0) by omega, show Not (i < 0) by omega, reduceIte,
+             List.getElem?_replicate, hlt, Option.getD_some]
+
+theorem alien_fdiv_pos_eq (v m : Int) (hm : 0 <= m) : Int.fdiv v m = v / m := by
+  rw [Int.fdiv_eq_ediv]; simp only [hm, true_or, reduceIte, Int.sub_zero]
+
+theorem alien_fmod_pos_eq (v m : Int) (hm : 0 <= m) : Int.fmod v m = v % m := by
+  rw [Int.fmod_eq_emod]; simp only [hm, true_or, reduceIte, Int.add_zero]
+
+theorem alien_not_bang_eq_true (b : Bool) : (!b) = true <-> b = false := by
+  cases b <;> decide
+
 end AlienTypedPrelude
