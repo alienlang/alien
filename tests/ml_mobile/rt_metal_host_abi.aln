@@ -17,6 +17,7 @@
     e3-prims-probe e3-buf-view e3-ten-view e3-op-p1 e3-op-p2 e3-logits-args e3-fill-probe
     e4-fill-math e4-verify-math e4-probe-op-a e4-probe-op-b
     e5-encode-argmax e5-post-step e5-prep-op-meta
+    e6-prep-logits e6-span-slice e6-plan-slice e6-fill-probe-common
     set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
@@ -106,6 +107,14 @@
   (extern-c c-e5-post-step "ampk_mtl_e5_post_step" ((c c-ptr) (cl i64) (io c-ptr) (il i64) (fl i64)) -> i64)
   (extern-c c-e5-prep-op-meta "ampk_mtl_e5_prep_op_meta"
             ((m c-ptr) (ml i64) (o c-ptr) (ol i64) (d c-ptr) (dl i64)) -> i64)
+  (extern-c c-e6-prep-logits "ampk_mtl_e6_prep_logits"
+            ((v c-ptr) (vl i64) (t c-ptr) (tl i64) (io c-ptr) (il i64)) -> i64)
+  (extern-c c-e6-span-slice "ampk_mtl_e6_span_slice"
+            ((t c-ptr) (tl i64) (idx i64) (o c-ptr) (ol i64)) -> i64)
+  (extern-c c-e6-plan-slice "ampk_mtl_e6_plan_slice"
+            ((p c-ptr) (pl i64) (f i64) (c i64) (o c-ptr) (ol i64)) -> i64)
+  (extern-c c-e6-fill-probe-common "ampk_mtl_e6_fill_probe_common"
+            ((wb c-ptr) (wl i64) (sb c-ptr) (sl i64)) -> i64)
 
   ;; AMPK_OK status code.
   (def k-ok () -> i64 0)
@@ -282,6 +291,18 @@
   ;; Wave E5 Apple host leaf: populate op-descriptor metadata fields and copy 64-byte PLAN op record.
   (def e5-prep-op-meta ((m int) (ml i64) (o int) (ol i64) (d int) (dl i64)) -> i64 (!ffi)
     (c-e5-prep-op-meta m ml o ol d dl))
+  ;; Wave E6 Apple host leaf: resolve logits tensor view and emit both QUANT_A8 and MATMUL_DECODE op_args.
+  (def e6-prep-logits ((v int) (vl i64) (t int) (tl i64) (io int) (il i64)) -> i64 (!ffi)
+    (c-e6-prep-logits v vl t tl io il))
+  ;; Wave E6 Apple host leaf: extract validated span (soff, ssz) from TENSORS section.
+  (def e6-span-slice ((t int) (tl i64) (idx i64) (o int) (ol i64)) -> i64 (!ffi)
+    (c-e6-span-slice t tl idx o ol))
+  ;; Wave E6 Apple host leaf: compute validated PLAN views_off, views_len, and first_op_off.
+  (def e6-plan-slice ((p int) (pl i64) (f i64) (c i64) (o int) (ol i64)) -> i64 (!ffi)
+    (c-e6-plan-slice p pl f c o ol))
+  ;; Wave E6 Apple host leaf: initialize common open-probe w_q8, cos_t, sin_t, and sb[128..132).
+  (def e6-fill-probe-common ((wb int) (wl i64) (sb int) (sl i64)) -> i64 (!ffi)
+    (c-e6-fill-probe-common wb wl sb sl))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
   ;; Validate qualification table tab of cnt entries for prefix/profile invariants.
