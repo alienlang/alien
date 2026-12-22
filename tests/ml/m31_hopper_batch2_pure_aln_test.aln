@@ -16,6 +16,7 @@
 ;;;      & 2048 churn calls), pinned-ctx free_async + ctx-restore proof, 709 arch purge, & alloc error.
 
 (import sh :as sh)
+(import str :as s)
 
 ;; True when needle occurs in hay.
 (def- has? ((hay str) (needle str)) -> bool
@@ -45,28 +46,117 @@
        (check! (cat tag " zero reserved %pm0") (fx= (count-occ ptx "%pm0" 0 0) 0))
        (check! (cat tag " zero reserved %pm1") (fx= (count-occ ptx "%pm1" 0 0) 0))))
 
+;; Splits comma-separated operands from a PTX line matching prefix pfx, or nil.
+(def- b2-line-ops ((ln str) (pfx str)) -> (list str)
+  (let ((tln (s/trim ln)))
+    (if (not (s/starts-with tln pfx))
+      nil
+      (let* ((rest (sub tln (len pfx) (len tln)))
+             (semi (string-find rest ";" 0))
+             (body (if (fx>= semi 0) (sub rest 0 semi) rest)))
+        (s/split-str body ", ")))))
+
+;; Returns t iff list ls has at least k elements in O(k) time (never O(N) length).
+(def- has-k-p ((ls (list str)) (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null ls) nil) (t (has-k-p (cdr ls) (fx- k 1)))))
+
+;; Counts exact W4A16 subwarp width-4 shuffle chains:
+;;   mov.u32 Rc, 7171; mov.u32 Rm, 4294967295; mov.b32 Rs, ...; shfl.sync.idx.b32 Rd, Rs, Rl, Rc, Rm;
+(def- count-w4-shfl-7171 ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 4))
+    acc
+    (let* ((mc (b2-line-ops (nth 0 ls) "mov.u32 "))
+           (mm (b2-line-ops (nth 1 ls) "mov.u32 "))
+           (ms (b2-line-ops (nth 2 ls) "mov.b32 "))
+           (sh (b2-line-ops (nth 3 ls) "shfl.sync.idx.b32 "))
+           (ok (and (fx= (length mc) 2) (equal (nth 1 mc) "7171")
+                    (fx= (length mm) 2) (equal (nth 1 mm) "4294967295")
+                    (fx= (length ms) 2)
+                    (fx= (length sh) 5) (equal (nth 1 sh) (nth 0 ms))
+                    (equal (nth 3 sh) (nth 0 mc)) (equal (nth 4 sh) (nth 0 mm)))))
+      (count-w4-shfl-7171 (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Counts exact W4A16 non-contracted pairwise mul.rn.f32 P0 + mul.rn.f32 P1 -> add.rn.f32 S, P0, P1 chains.
+(def- count-w4-pairwise-tree ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 7))
+    acc
+    (let* ((m0 (b2-line-ops (nth 0 ls) "mul.rn.f32 "))
+           (m1 (b2-line-ops (nth 5 ls) "mul.rn.f32 "))
+           (ad (b2-line-ops (nth 6 ls) "add.rn.f32 "))
+           (ok (and (fx= (length m0) 3) (fx= (length m1) 3) (fx= (length ad) 3)
+                    (equal (nth 1 ad) (nth 0 m0)) (equal (nth 2 ad) (nth 0 m1)))))
+      (count-w4-pairwise-tree (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Counts exact W8A16 signed int8 extraction chains:
+;;   shl.b32 T0, W, Lsh; mov.b32 T1, T0; shr.s32 T2, T1, 24; cvt.rn.f32.s32 F, T2;
+(def- count-w8-s8-ext ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 4))
+    acc
+    (let* ((sl (b2-line-ops (nth 0 ls) "shl.b32 "))
+           (mv (b2-line-ops (nth 1 ls) "mov.b32 "))
+           (sr (b2-line-ops (nth 2 ls) "shr.s32 "))
+           (cv (b2-line-ops (nth 3 ls) "cvt.rn.f32.s32 "))
+           (ok (and (fx= (length sl) 3)
+                    (fx= (length mv) 2) (equal (nth 1 mv) (nth 0 sl))
+                    (fx= (length sr) 3) (equal (nth 1 sr) (nth 0 mv)) (equal (nth 2 sr) "24")
+                    (fx= (length cv) 2) (equal (nth 1 cv) (nth 0 sr)))))
+      (count-w8-s8-ext (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Extracts one .visible .entry block for kname from PTX module ptx.
+(def- b2-entry-body ((ptx str) (kname str)) -> str
+  (let ((i (string-find ptx (cat ".visible .entry " kname "(") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((nx (string-find ptx ".visible .entry " (fx+ i 16))))
+        (sub ptx i (if (fx< nx 0) (len ptx) nx))))))
+
+;; Checks exact per-entry bar.red.or.pred and ld.volatile.shared.u16 counts across all 7 embed entries.
+(def- check-embed-entry-counts ((emb str) (specs (list any))) -> bool
+  (if (null specs)
+    t
+    (let* ((sp (car specs)) (nm (nth 0 sp)) (want-br (nth 1 sp)) (want-lv (nth 2 sp))
+           (b (b2-entry-body emb nm)))
+      (and (fx> (len b) 0)
+           (fx= (count-occ b "bar.red.or.pred" 0 0) want-br)
+           (fx= (count-occ b "ld.volatile.shared.u16" 0 0) want-lv)
+           (check-embed-entry-counts emb (cdr specs))))))
+
 ;; Checks suite-specific PTX invariants across all 4 Batch 2 modules (30 entries).
 (def- check-emitted-b2 ((moe str) (emb str) (w4 str) (w8 str)) -> bool
-  (and (check-mod-common "moe" moe 11)
-       (check-mod-common "embed" emb 7)
-       (check-mod-common "w4a16" w4 5)
-       (check-mod-common "w8a16_rms" w8 7)
-       (check! "moe topk entry" (has? moe ".visible .entry k_h100_moe_topk_softmax_bf16("))
-       (check! "moe scatter match.any.sync" (has? moe "match.any.sync.b32"))
-       (check! "moe combine entry" (has? moe ".visible .entry k_h100_moe_combine_bf16("))
-       (check! "embed validate bar.red.or.pred" (has? emb "bar.red.or.pred"))
-       (check! "embed varlen cp.async.cg" (has? emb "cp.async.cg.shared.global.L2::128B"))
-       (check! "embed varlen m16n8k16" (has? emb "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
-       (check! "embed outlined fp64 helper" (has? emb ".func f_h100_embed_varlen_exact_row_f64("))
-       (check! "embed degree-13 fp64 exp coeff 1/13!" (has? emb "0d3DE6124613A86D09"))
-       (check! "embed qkv rope d64 entry" (has? emb ".visible .entry k_h100_qkv_rope_d64_bf16("))
-       (check! "w4a16 subwarp shfl 7171 operand" (fx>= (count-occ w4 ", 7171, 0xffffffff;" 0 0) 32))
-       (check! "w4a16 pairwise tree mul.rn+add.rn" (and (has? w4 "mul.rn.f32 %ft0,") (has? w4 "add.rn.f32 %ft2, %ft2, %ft0;")))
-       (check! "w4a16 m16n8k16" (has? w4 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
-       (check! "w8a16 signed bfe.s32" (has? w8 "bfe.s32"))
-       (check! "w8a16 rmsnorm add0/add1"
-               (and (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add0(")
-                    (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add1(")))))
+  (let ((w4-ls (split-lines w4)) (w8-ls (split-lines w8)))
+    (and (check-mod-common "moe" moe 11)
+         (check-mod-common "embed" emb 7)
+         (check-mod-common "w4a16" w4 5)
+         (check-mod-common "w8a16_rms" w8 7)
+         (check! "moe topk entry" (has? moe ".visible .entry k_h100_moe_topk_softmax_bf16("))
+         (check! "moe scatter hardware match.any.sync.b32" (has? moe "match.any.sync.b32"))
+         (check! "moe combine entry" (has? moe ".visible .entry k_h100_moe_combine_bf16("))
+         (check! "embed per-entry hardware bar.red.or.pred & ld.volatile.shared.u16 counts + zero sm_bad"
+                 (and (not (has? emb "sm_bad"))
+                      (check-embed-entry-counts emb
+                        '(("k_h100_embed_validate_cu" 1 0)
+                          ("k_h100_embed_pool_l2norm_bf16" 1 0)
+                          ("k_h100_qkv_rope_d64_bf16" 0 0)
+                          ("k_h100_embed_varlen_fa_bf16_d128_c0" 1 0)
+                          ("k_h100_embed_varlen_fa_bf16_d128_c1" 3 256)
+                          ("k_h100_embed_varlen_fa_bf16_d64_c0" 1 0)
+                          ("k_h100_embed_varlen_fa_bf16_d64_c1" 3 256)))))
+         (check! "embed varlen cp.async.cg" (has? emb "cp.async.cg.shared.global.L2::128B"))
+         (check! "embed varlen m16n8k16" (has? emb "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
+         (check! "embed causal masked ld.volatile.shared.u16" (has? emb "ld.volatile.shared.u16"))
+         (check! "embed exact fp64 row fallback" (has? emb "cvt.rni.f64.f64"))
+         (check! "embed degree-13 fp64 exp coeff 1/13!" (has? emb "0d3DE6124613A86D09"))
+         (check! "embed qkv rope d64 entry" (has? emb ".visible .entry k_h100_qkv_rope_d64_bf16("))
+         (check! "w4a16 subwarp shfl 7171 operand flow (>= 64 exact chains)"
+                 (fx>= (count-w4-shfl-7171 w4-ls 0) 64))
+         (check! "w4a16 pairwise tree mul.rn+mul.rn->add.rn operand flow"
+                 (fx>= (count-w4-pairwise-tree w4-ls 0) 16))
+         (check! "w4a16 m16n8k16" (has? w4 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
+         (check! "w8a16 signed int8 shl->shr.s32(24)->cvt.rn.f32.s32 operand flow"
+                 (fx>= (count-w8-s8-ext w8-ls 0) 32))
+         (check! "w8a16 rmsnorm add0/add1"
+                 (and (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add0(")
+                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add1("))))))
 
 ;; Splits s on newline characters in O(N) without quadratic appends.
 (def- split-lines-loop ((s str) (i i64) (acc (list str))) -> (list str)
@@ -117,10 +207,10 @@
     (if (not (stringp ptxas))
       (progn (print "[SKIP] m31 ptxas not on PATH") t)
       (and (check-ptxas-one ptxas dir "h100_b2_moe" 11 11)
-           (check-ptxas-one ptxas dir "h100_b2_embed" 7 11)
+           (check-ptxas-one ptxas dir "h100_b2_embed" 7 7)
            (check-ptxas-one ptxas dir "h100_b2_w4a16" 5 5)
            (check-ptxas-one ptxas dir "h100_b2_w8a16_rms" 7 7)
-           (progn (print "[PASS] m31 ptxas -arch=sm_90a -v (30 entries + 4 outlined f64, 0 spills, 0 stack)") t)))))
+           (progn (print "[PASS] m31 ptxas -arch=sm_90a -v (30 entries, 0 spills, 0 stack)") t)))))
 
 ;; Verifies all 11 pure Batch 2 modules compile under --caps none.
 (def- check-caps-none ((alien-bin str) (mods (list str))) -> bool (!io !fs-ro !exec !try)

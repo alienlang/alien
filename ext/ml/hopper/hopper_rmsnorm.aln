@@ -1,226 +1,241 @@
-;;; ext/ml/hopper/hopper_rmsnorm.aln -- Pure-Alien Hopper sm_90a Streaming BF16 Residual+RMSNorm PTX.
+;;; ext/ml/hopper/hopper_rmsnorm.aln -- Pure-Alien Hopper sm_90a Streaming BF16 Residual+RMSNorm GIR.
 ;;;
-;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Programmatically emits both zero-spill
-;;; Hopper sm_90a kernels:
+;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Emits both zero-spill
+;;; Hopper sm_90a PTX 8.5 kernels via lib/ptx_emit_cabi.aln (zero .local, zero bra.uni):
 ;;;   * alien_hopper_res_rmsnorm_bf16_d8192 (512T, 16-warp single-barrier, register-resident s[16])
 ;;;   * alien_hopper_res_rmsnorm_bf16_gen   (256T, 8-warp single-barrier, D in [2048..8192])
 
 (module hopper_rmsnorm
-  (import ml.cuda_ptx_util :as pu)
-  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (import ptx_emit_cabi :as cg)
   (export hopper-rmsnorm-ptx)
 
-  ;; Emits add+sq+pack for one uint4 (4 bf16x2 words -> 8 f32 s-regs + 4 packed bf16x2 sv-regs) in O(N).
-  (def- emit-add-v4 ((x-pfx str) (r-pfx str) (sv-pfx str) (s-base i64)) -> (list str)
-    (pu/for-n 4
-              (lambda ((i i64))
-                (let ((s0 (cat "%fs" (str (fx+ s-base (fx* i 2)))))
-                      (s1 (cat "%fs" (str (fx+ s-base (fx+ (fx* i 2) 1)))))
-                      (xr (cat x-pfx (str i)))
-                      (rr (cat r-pfx (str i)))
-                      (sv (cat sv-pfx (str i))))
-                  (pu/cat-lines (list (h90/bf16x2-unpack xr "%fx0" "%fx1" "%rt0" "%rt1")
-                                      (h90/bf16x2-unpack rr "%fr0" "%fr1" "%rt2" "%rt3")
-                                      (list (pu/ins (cat "add.f32 " s0 ", %fx0, %fr0"))
-                                            (pu/ins (cat "add.f32 " s1 ", %fx1, %fr1"))
-                                            (pu/ins (cat "fma.rn.f32 %fssq, " s0 ", " s0 ", %fssq"))
-                                            (pu/ins (cat "fma.rn.f32 %fssq, " s1 ", " s1 ", %fssq"))
-                                            (h90/bf16x2-pack sv s0 s1))))))))
+  ;; Shorthand u32 literal.
+  (def- u32l ((n i64)) -> (list any) (cg/c-lit 'u32 n))
+  ;; Shorthand u64 literal.
+  (def- u64l ((n i64)) -> (list any) (cg/c-lit 'u64 n))
+  ;; Returns the 4 reg-array slots for a 16-byte v4.u32 array named nm.
+  (def- v4-slots ((nm str)) -> (list any)
+    (list (cg/c-ra-slot nm 0) (cg/c-ra-slot nm 1) (cg/c-ra-slot nm 2) (cg/c-ra-slot nm 3)))
+  ;; Returns the 4 reg-array read expressions for a 16-byte v4.u32 array named nm.
+  (def- v4-gets ((nm str)) -> (list any)
+    (list (cg/c-ra-get 'u32 nm 0) (cg/c-ra-get 'u32 nm 1)
+          (cg/c-ra-get 'u32 nm 2) (cg/c-ra-get 'u32 nm 3)))
 
-  ;; Emits normalize+weight+pack for one uint4 (8 f32 s-regs * inv * w -> 4 packed bf16x2 y-regs) in O(N).
-  (def- emit-norm-v4 ((w-pfx str) (y-pfx str) (s-base i64)) -> (list str)
-    (pu/for-n 4
-              (lambda ((i i64))
-                (let ((s0 (cat "%fs" (str (fx+ s-base (fx* i 2)))))
-                      (s1 (cat "%fs" (str (fx+ s-base (fx+ (fx* i 2) 1)))))
-                      (wr (cat w-pfx (str i)))
-                      (yr (cat y-pfx (str i))))
-                  (pu/cat-lines (list (h90/bf16x2-unpack wr "%fw0" "%fw1" "%rt0" "%rt1")
-                                      (list (pu/ins (cat "mul.f32 %fx0, " s0 ", %finv"))
-                                            (pu/ins (cat "mul.f32 %fx1, " s1 ", %finv"))
-                                            (pu/ins "mul.f32 %fx0, %fx0, %fw0")
-                                            (pu/ins "mul.f32 %fx1, %fx1, %fw1")
-                                            (h90/bf16x2-pack yr "%fx0" "%fx1"))))))))
+  ;; Emits add+sq+pack for one uint4 (4 bf16x2 words -> 8 f32 s[s-base..s-base+7] + 4 sv words).
+  (def- add-v4-stmts ((s-base i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i 4)
+      (reverse acc)
+      (let* ((xr (cg/c-ra-get 'u32 "xv" i))
+             (rr (cg/c-ra-get 'u32 "rv" i))
+             (s0-idx (fx+ s-base (fx* i 2)))
+             (s1-idx (fx+ s0-idx 1))
+             (blk
+               (cg/c-seq
+                 (list
+                   (cg/c-let "s0" 'f32 (cg/c-binop 'f32 'add (cg/c-bf16x2-lo-f32 xr) (cg/c-bf16x2-lo-f32 rr)))
+                   (cg/c-let "s1" 'f32 (cg/c-binop 'f32 'add (cg/c-bf16x2-hi-f32 xr) (cg/c-bf16x2-hi-f32 rr)))
+                   (cg/c-ra-set "s" 'f32 s0-idx (cg/c-var 'f32 "s0"))
+                   (cg/c-ra-set "s" 'f32 s1-idx (cg/c-var 'f32 "s1"))
+                   (cg/c-set "ssq" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "s0") (cg/c-var 'f32 "s0") (cg/c-var 'f32 "ssq")))
+                   (cg/c-set "ssq" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "s1") (cg/c-var 'f32 "s1") (cg/c-var 'f32 "ssq")))
+                   (cg/c-ra-set "sv" 'u32 i (cg/c-pack-bf16x2 (cg/c-var 'f32 "s0") (cg/c-var 'f32 "s1")))))))
+        (add-v4-stmts s-base (fx+ i 1) (cons blk acc)))))
 
-  ;; Emits butterfly warp sum reduction across deltas in ds in O(N).
-  (def- emit-shfl-sum ((reg str) (ds (list i64)) (acc (list (list str)))) -> (list str)
+  ;; Emits normalize+weight+pack for one uint4 (8 f32 s-regs * inv * w -> 4 packed bf16x2 yv words).
+  (def- norm-v4-stmts ((w-arr str) (s-base i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i 4)
+      (reverse acc)
+      (let* ((wr (cg/c-ra-get 'u32 w-arr i))
+             (s0 (cg/c-ra-get 'f32 "s" (fx+ s-base (fx* i 2))))
+             (s1 (cg/c-ra-get 'f32 "s" (fx+ s-base (fx+ (fx* i 2) 1))))
+             (inv (cg/c-var 'f32 "inv"))
+             (y0 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul s0 inv) (cg/c-bf16x2-lo-f32 wr)))
+             (y1 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul s1 inv) (cg/c-bf16x2-hi-f32 wr))))
+        (norm-v4-stmts w-arr s-base (fx+ i 1)
+                       (cons (cg/c-ra-set "yv" 'u32 i (cg/c-pack-bf16x2 y0 y1)) acc)))))
+
+  ;; Emits butterfly warp sum reduction on f32 var nm across deltas ds.
+  (def- shfl-sum-stmts ((nm str) (ds (list i64)) (acc (list any))) -> (list any)
     (if (null ds)
-      (pu/cat-lines (reverse acc))
-      (emit-shfl-sum reg (cdr ds)
-                     (cons (list (h90/shfl-bfly-f32 "%ft0" reg (car ds))
-                                 (pu/ins (cat "add.f32 " reg ", " reg ", %ft0")))
-                           acc))))
+      (reverse acc)
+      (let* ((d (car ds))
+             (v (cg/c-var 'f32 nm))
+             (sh (cg/c-shfl 'f32 'bfly v (u32l d) (u32l 31) (u32l 4294967295))))
+        (shfl-sum-stmts nm (cdr ds) (cons (cg/c-set nm 'f32 (cg/c-binop 'f32 'add v sh)) acc)))))
 
-  ;; Emits single-barrier block reduction over nw warps (nw in {8, 16}) into %finv.
-  (def- emit-block-inv-rms ((nw i64) (sm-sym str)) -> (list str)
-    (let ((wdeltas (if (fx= nw 16) (list 8 4 2 1) (list 4 2 1))))
-      (append (emit-shfl-sum "%fssq" (list 16 8 4 2 1) nil)
-              (list (pu/ins "and.b32 %rlane, %rt, 31")
-                    (pu/ins "shr.u32 %rwarp, %rt, 5")
-                    (pu/ins "setp.eq.u32 %p1, %rlane, 0")
-                    (pu/ins (cat "mov.u32 %rsm, " sm-sym))
-                    (pu/ins "shl.b32 %rt0, %rwarp, 2")
-                    (pu/ins "add.u32 %rt0, %rsm, %rt0")
-                    (pu/ins "@%p1 st.shared.f32 [%rt0], %fssq")
-                    (h90/bar-sync 0 (fx* nw 32))
-                    (pu/ins (cat "setp.lt.u32 %p2, %rlane, " (str nw)))
-                    (pu/ins "shl.b32 %rt1, %rlane, 2")
-                    (pu/ins "add.u32 %rt1, %rsm, %rt1")
-                    (pu/ins "mov.f32 %fval, 0f00000000")
-                    (pu/ins "@%p2 ld.shared.f32 %fval, [%rt1]"))
-              (emit-shfl-sum "%fval" wdeltas nil)
-              (list (h90/shfl-idx-f32 "%fval" "%fval" 0)
-                    (pu/ins "fma.rn.f32 %fval, %fval, %finvd, %feps")
-                    (pu/ins "rsqrt.approx.f32 %finv, %fval")))))
+  ;; Emits single-barrier block inv-RMS reduction over nw warps (nw in {8, 16}) into f32 var inv.
+  (def- block-inv-rms-stmts ((nw i64) (sm-sym str)) -> (list any)
+    (let* ((wdeltas (if (fx= nw 16) '(8 4 2 1) '(4 2 1)))
+           (tid (cg/c-var 'u32 "tid"))
+           (lane (cg/c-var 'u32 "lane"))
+           (warp (cg/c-var 'u32 "warp"))
+           (sm (cg/c-var 'u32 "sm_p")))
+      (append
+        (shfl-sum-stmts "ssq" '(16 8 4 2 1) nil)
+        (list
+          (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and tid (u32l 31)))
+          (cg/c-let "warp" 'u32 (cg/c-binop 'u32 'shr tid (u32l 5)))
+          (cg/c-let "sm_p" 'u32 (cg/c-smem-base sm-sym))
+          (cg/c-if (cg/c-cmp 'eq 'u32 lane (u32l 0))
+                   (list (cg/c-st 'shared 'f32
+                                  (cg/c-binop 'u32 'add sm (cg/c-binop 'u32 'shl warp (u32l 2)))
+                                  (cg/c-var 'f32 "ssq")))
+                   nil)
+          (cg/c-sync 0)
+          (cg/c-let "wval" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if (cg/c-cmp 'lt 'u32 lane (u32l nw))
+                   (list (cg/c-set "wval" 'f32
+                                   (cg/c-ld 'f32 'shared
+                                            (cg/c-binop 'u32 'add sm (cg/c-binop 'u32 'shl lane (u32l 2))))))
+                   nil))
+        (shfl-sum-stmts "wval" wdeltas nil)
+        (list
+          (cg/c-set "wval" 'f32 (cg/c-shfl 'f32 'idx (cg/c-var 'f32 "wval") (u32l 0) (u32l 31) (u32l 4294967295)))
+          (cg/c-let "inv" 'f32
+                    (cg/c-math 'rsqrt-approx
+                               (cg/c-fma 'f32 (cg/c-var 'f32 "wval") (cg/c-var 'f32 "invd") (cg/c-var 'f32 "eps"))))))))
 
-  ;; Emits one 16-byte pass of the D==8192 streaming load/add/store sequence at byte offset off.
-  (def- emit-d8192-pass ((s-base i64) (off i64)) -> (list str)
-    (let ((add-off (if (fx= off 0)
-                     (list (pu/ins "add.u64 %rdpx, %rdx, %rdoff")
-                           (pu/ins "add.u64 %rdpr, %rdr, %rdoff")
-                           (pu/ins "add.u64 %rdps, %rdxs, %rdoff"))
-                     (list (pu/ins (cat "add.u64 %rdpx, %rdx, %rdoff"))
-                           (pu/ins (cat "add.u64 %rdpx, %rdpx, " (str off)))
-                           (pu/ins (cat "add.u64 %rdpr, %rdr, %rdoff"))
-                           (pu/ins (cat "add.u64 %rdpr, %rdpr, " (str off)))
-                           (pu/ins (cat "add.u64 %rdps, %rdxs, %rdoff"))
-                           (pu/ins (cat "add.u64 %rdps, %rdps, " (str off)))))))
-      (append add-off
-              (list (h90/ld-stream-v4 "%rx0" "%rx1" "%rx2" "%rx3" "%rdpx")
-                    (h90/ld-stream-v4 "%rr0" "%rr1" "%rr2" "%rr3" "%rdpr"))
-              (emit-add-v4 "%rx" "%rr" "%rsv" s-base)
-              (list (h90/st-stream-v4 "%rdps" "%rsv0" "%rsv1" "%rsv2" "%rsv3")))))
+  ;; Emits one 16-byte pass of the D==8192 load+add+store sequence at byte offset off.
+  (def- d8192-pass-stmts ((s-base i64) (off i64)) -> (list any)
+    (let* ((roff (if (fx= off 0)
+                   (cg/c-var 'u64 "roff")
+                   (cg/c-binop 'u64 'add (cg/c-var 'u64 "roff") (u64l off)))))
+      (append
+        (list
+          (cg/c-ldv 'global-evict-first-l2-256 'u32 4 (v4-slots "xv") (cg/c-binop 'u64 'add (cg/c-var 'u64 "x") roff))
+          (cg/c-ldv 'global-evict-first-l2-256 'u32 4 (v4-slots "rv") (cg/c-binop 'u64 'add (cg/c-var 'u64 "r") roff)))
+        (add-v4-stmts s-base 0 nil)
+        (list
+          (cg/c-stv 'global-cs 'u32 4 (cg/c-binop 'u64 'add (cg/c-var 'u64 "xs") roff) (v4-gets "sv"))))))
 
-  ;; Emits alien_hopper_res_rmsnorm_bf16_d8192 (512T, 16-warp, 1 barrier, 0 spills).
-  (def- emit-rmsnorm-d8192 () -> (list str)
-    (append (h90/entry-hdr "alien_hopper_res_rmsnorm_bf16_d8192"
-                           (list ".param .u64 p_x" ".param .u64 p_r" ".param .u64 p_w"
-                                 ".param .u64 p_xs" ".param .u64 p_y" ".param .u32 p_m"
-                                 ".param .f32 p_eps" ".param .f32 p_invd")
-                           512 nil)
-            (list (pu/ins ".shared .align 4 .b8 sm8[64]")
-                  (pu/ins ".reg .pred %p<4>")
-                  (pu/ins ".reg .u32 %rt, %rm, %rrow, %rlane, %rwarp, %rsm, %rt<4>")
-                  (pu/ins ".reg .b32 %rx<4>, %rr<4>, %rsv<4>, %rwa<4>, %rwb<4>, %ry<4>")
-                  (pu/ins ".reg .u64 %rdx, %rdr, %rdw, %rdxs, %rdy, %rdoff, %rdwt, %rdpx, %rdpr, %rdps, %rdpy")
-                  (pu/ins ".reg .f32 %feps, %finvd, %fssq, %fval, %finv, %ft0, %fx<2>, %fr<2>, %fw<2>, %fs<16>")
-                  (pu/ins "ld.param.u32 %rm, [p_m]")
-                  (pu/ins "mov.u32 %rrow, %ctaid.x")
-                  (pu/ins "setp.ge.s32 %p0, %rrow, %rm")
-                  (pu/ins "@%p0 bra L_D8_END")
-                  (pu/ins "ld.param.u64 %rdx, [p_x]")
-                  (pu/ins "ld.param.u64 %rdr, [p_r]")
-                  (pu/ins "ld.param.u64 %rdw, [p_w]")
-                  (pu/ins "ld.param.u64 %rdxs, [p_xs]")
-                  (pu/ins "ld.param.u64 %rdy, [p_y]")
-                  (pu/ins "ld.param.f32 %feps, [p_eps]")
-                  (pu/ins "ld.param.f32 %finvd, [p_invd]")
-                  (pu/ins "mov.u32 %rt, %tid.x")
-                  (pu/ins "cvt.u64.u32 %rdwt, %rt")
-                  (pu/ins "shl.b64 %rdwt, %rdwt, 4")
-                  (pu/ins "add.u64 %rdpx, %rdw, %rdwt")
-                  (h90/ld-nc-v4 "%rwa0" "%rwa1" "%rwa2" "%rwa3" "%rdpx")
-                  (pu/ins "add.u64 %rdpr, %rdpx, 8192")
-                  (h90/ld-nc-v4 "%rwb0" "%rwb1" "%rwb2" "%rwb3" "%rdpr")
-                  (pu/ins "cvt.u64.u32 %rdoff, %rrow")
-                  (pu/ins "shl.b64 %rdoff, %rdoff, 14")
-                  (pu/ins "add.u64 %rdoff, %rdoff, %rdwt")
-                  (pu/ins "mov.f32 %fssq, 0f00000000"))
-            (emit-d8192-pass 0 0)
-            (emit-d8192-pass 8 8192)
-            (emit-block-inv-rms 16 "sm8")
-            (emit-norm-v4 "%rwa" "%ry" 0)
-            (list (pu/ins "add.u64 %rdpy, %rdy, %rdoff")
-                  (h90/st-stream-v4 "%rdpy" "%ry0" "%ry1" "%ry2" "%ry3"))
-            (emit-norm-v4 "%rwb" "%ry" 8)
-            (list (pu/ins "add.u64 %rdpy, %rdpy, 8192")
-                  (h90/st-stream-v4 "%rdpy" "%ry0" "%ry1" "%ry2" "%ry3")
-                  "L_D8_END:"
-                  (pu/ins "ret")
-                  "}")))
+  ;; Builds alien_hopper_res_rmsnorm_bf16_d8192 (512T, 16-warp, 1 barrier, 0 spills).
+  (def- k-rmsnorm-d8192 () -> cg/CabiKernel
+    (let* ((ps (list (cg/cparam-ptr "x") (cg/cparam-ptr "r") (cg/cparam-ptr "w")
+                     (cg/cparam-ptr "xs") (cg/cparam-ptr "y")
+                     (cg/cparam-scalar "m" 'u32) (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "invd" 'f32)))
+           (row (cg/c-var 'u32 "row"))
+           (tid (cg/c-var 'u32 "tid"))
+           (wt (cg/c-var 'u64 "wt"))
+           (roff (cg/c-var 'u64 "roff")))
+      (cg/make-cabikernel "alien_hopper_res_rmsnorm_bf16_d8192" ps '(512 1 1) nil
+        (list (cg/csmem-static "sm8" 4 64))
+        (append
+          (list
+            (cg/c-reg-array "s" 'f32 16) (cg/c-reg-array "wa" 'u32 4) (cg/c-reg-array "wb" 'u32 4)
+            (cg/c-reg-array "xv" 'u32 4) (cg/c-reg-array "rv" 'u32 4)
+            (cg/c-reg-array "sv" 'u32 4) (cg/c-reg-array "yv" 'u32 4)
+            (cg/c-let "row" 'u32 (cg/c-coord 'bid-x))
+            (cg/c-if (cg/c-cmp 'ge 's32 (cg/c-bitcast 's32 'u32 row) (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "m")))
+                     (list (cg/c-return)) nil)
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "wt" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 tid) (u32l 4)))
+            (cg/c-let "wp0" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "w") wt))
+            (cg/c-ldv 'global-nc 'u32 4 (v4-slots "wa") (cg/c-var 'u64 "wp0"))
+            (cg/c-ldv 'global-nc 'u32 4 (v4-slots "wb") (cg/c-binop 'u64 'add (cg/c-var 'u64 "wp0") (u64l 8192)))
+            (cg/c-let "roff" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 row) (u32l 14)) wt))
+            (cg/c-let "ssq" 'f32 (cg/c-lit 'f32 0.0)))
+          (d8192-pass-stmts 0 0)
+          (d8192-pass-stmts 8 8192)
+          (block-inv-rms-stmts 16 "sm8")
+          (norm-v4-stmts "wa" 0 0 nil)
+          (list (cg/c-let "yp0" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "y") roff))
+                (cg/c-stv 'global-cs 'u32 4 (cg/c-var 'u64 "yp0") (v4-gets "yv")))
+          (norm-v4-stmts "wb" 8 0 nil)
+          (list (cg/c-stv 'global-cs 'u32 4 (cg/c-binop 'u64 'add (cg/c-var 'u64 "yp0") (u64l 8192)) (v4-gets "yv")))))))
 
-  ;; Emits unrolled passes k in 0..3 of the general 256T load+add+optional-xsum phase in O(N).
-  (def- emit-gen-add-loop () -> (list str)
-    (pu/for-n 4
-              (lambda ((k i64))
-                (let ((lbl (cat "L_GA_" (str k)))
-                      (lbl-xs (cat "L_GXS_" (str k)))
-                      (col-off (fx* k 256)))
-                  (pu/cat-lines
-                    (list (list (pu/ins (cat "add.u32 %rcol, %rt, " (str col-off)))
-                                (pu/ins "setp.ge.s32 %p1, %rcol, %rw")
-                                (pu/ins (cat "@%p1 bra " lbl))
-                                (pu/ins "cvt.u64.u32 %rdcol, %rcol")
-                                (pu/ins "add.u64 %rdoff, %rdbase, %rdcol")
-                                (pu/ins "shl.b64 %rdoff, %rdoff, 4")
-                                (pu/ins "add.u64 %rdpx, %rdx, %rdoff")
-                                (pu/ins "add.u64 %rdpr, %rdr, %rdoff")
-                                (h90/ld-stream-v4 "%rx0" "%rx1" "%rx2" "%rx3" "%rdpx")
-                                (h90/ld-stream-v4 "%rr0" "%rr1" "%rr2" "%rr3" "%rdpr"))
-                          (emit-add-v4 "%rx" "%rr" "%rsv" (fx* k 8))
-                          (list (pu/ins (cat "@!%p3 bra " lbl-xs))
-                                (pu/ins "add.u64 %rdps, %rdxs, %rdoff")
-                                (h90/st-stream-v4 "%rdps" "%rsv0" "%rsv1" "%rsv2" "%rsv3")
-                                (cat lbl-xs ":")
-                                (cat lbl ":"))))))))
+  ;; Emits unrolled passes k in 0..3 of the general 256T load+add+optional-xsum phase.
+  (def- gen-add-passes ((k i64) (acc (list any))) -> (list any)
+    (if (fx>= k 4)
+      (reverse acc)
+      (let* ((col-e (cg/c-binop 'u32 'add (cg/c-var 'u32 "tid") (u32l (fx* k 256))))
+             (blk
+               (cg/c-seq
+                 (list
+                   (cg/c-let "col" 'u32 col-e)
+                   (cg/c-if (cg/c-cmp 'lt 's32 (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "col"))
+                                      (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "w_u4")))
+                            (append
+                              (list
+                                (cg/c-let "off" 'u64
+                                          (cg/c-binop 'u64 'shl
+                                                      (cg/c-binop 'u64 'add (cg/c-var 'u64 "rbase")
+                                                                  (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "col")))
+                                                      (u32l 4)))
+                                (cg/c-ldv 'global-evict-first-l2-256 'u32 4 (v4-slots "xv")
+                                          (cg/c-binop 'u64 'add (cg/c-var 'u64 "x") (cg/c-var 'u64 "off")))
+                                (cg/c-ldv 'global-evict-first-l2-256 'u32 4 (v4-slots "rv")
+                                          (cg/c-binop 'u64 'add (cg/c-var 'u64 "r") (cg/c-var 'u64 "off"))))
+                              (add-v4-stmts (fx* k 8) 0 nil)
+                              (list
+                                (cg/c-if (cg/c-var 'bool "has_xs")
+                                         (list (cg/c-stv 'global-cs 'u32 4
+                                                         (cg/c-binop 'u64 'add (cg/c-var 'u64 "xs") (cg/c-var 'u64 "off"))
+                                                         (v4-gets "sv")))
+                                         nil)))
+                            nil)))))
+        (gen-add-passes (fx+ k 1) (cons blk acc)))))
 
-  ;; Emits unrolled passes k in 0..3 of the general 256T weight-load+norm+store phase in O(N).
-  (def- emit-gen-norm-loop () -> (list str)
-    (pu/for-n 4
-              (lambda ((k i64))
-                (let ((lbl (cat "L_GN_" (str k)))
-                      (col-off (fx* k 256)))
-                  (pu/cat-lines
-                    (list (list (pu/ins (cat "add.u32 %rcol, %rt, " (str col-off)))
-                                (pu/ins "setp.ge.s32 %p1, %rcol, %rw")
-                                (pu/ins (cat "@%p1 bra " lbl))
-                                (pu/ins "cvt.u64.u32 %rdcol, %rcol")
-                                (pu/ins "shl.b64 %rdwt, %rdcol, 4")
-                                (pu/ins "add.u64 %rdpx, %rdw, %rdwt")
-                                (h90/ld-nc-v4 "%rwv0" "%rwv1" "%rwv2" "%rwv3" "%rdpx"))
-                          (emit-norm-v4 "%rwv" "%ry" (fx* k 8))
-                          (list (pu/ins "add.u64 %rdoff, %rdbase, %rdcol")
-                                (pu/ins "shl.b64 %rdoff, %rdoff, 4")
-                                (pu/ins "add.u64 %rdpy, %rdy, %rdoff")
-                                (h90/st-stream-v4 "%rdpy" "%ry0" "%ry1" "%ry2" "%ry3")
-                                (cat lbl ":"))))))))
+  ;; Emits unrolled passes k in 0..3 of the general 256T weight-load+norm+store phase.
+  (def- gen-norm-passes ((k i64) (acc (list any))) -> (list any)
+    (if (fx>= k 4)
+      (reverse acc)
+      (let* ((col-e (cg/c-binop 'u32 'add (cg/c-var 'u32 "tid") (u32l (fx* k 256))))
+             (blk
+               (cg/c-seq
+                 (list
+                   (cg/c-let "col" 'u32 col-e)
+                   (cg/c-if (cg/c-cmp 'lt 's32 (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "col"))
+                                      (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "w_u4")))
+                            (append
+                              (list
+                                (cg/c-let "c64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "col")))
+                                (cg/c-ldv 'global-nc 'u32 4 (v4-slots "wv")
+                                          (cg/c-binop 'u64 'add (cg/c-var 'u64 "w")
+                                                      (cg/c-binop 'u64 'shl (cg/c-var 'u64 "c64") (u32l 4)))))
+                              (norm-v4-stmts "wv" (fx* k 8) 0 nil)
+                              (list
+                                (cg/c-stv 'global-cs 'u32 4
+                                          (cg/c-binop 'u64 'add (cg/c-var 'u64 "y")
+                                                      (cg/c-binop 'u64 'shl
+                                                                  (cg/c-binop 'u64 'add (cg/c-var 'u64 "rbase")
+                                                                              (cg/c-var 'u64 "c64"))
+                                                                  (u32l 4)))
+                                          (v4-gets "yv"))))
+                            nil)))))
+        (gen-norm-passes (fx+ k 1) (cons blk acc)))))
 
-  ;; Emits alien_hopper_res_rmsnorm_bf16_gen (256T, 8-warp, 1 barrier, D <= 8192, optional xsum).
-  (def- emit-rmsnorm-gen () -> (list str)
-    (append (h90/entry-hdr "alien_hopper_res_rmsnorm_bf16_gen"
-                           (list ".param .u64 p_x" ".param .u64 p_r" ".param .u64 p_w"
-                                 ".param .u64 p_xs" ".param .u64 p_y" ".param .u32 p_m"
-                                 ".param .u32 p_w_u4" ".param .f32 p_eps" ".param .f32 p_invd")
-                           256 nil)
-            (list (pu/ins ".shared .align 4 .b8 smg[32]")
-                  (pu/ins ".reg .pred %p<4>")
-                  (pu/ins ".reg .u32 %rt, %rm, %rw, %rrow, %rcol, %rlane, %rwarp, %rsm, %rt<4>")
-                  (pu/ins ".reg .b32 %rx<4>, %rr<4>, %rsv<4>, %rwv<4>, %ry<4>")
-                  (pu/ins ".reg .u64 %rdx, %rdr, %rdw, %rdxs, %rdy, %rdbase, %rdcol, %rdoff, %rdwt, %rdpx, %rdpr, %rdps, %rdpy")
-                  (pu/ins ".reg .f32 %feps, %finvd, %fssq, %fval, %finv, %ft0, %fx<2>, %fr<2>, %fw<2>, %fs<32>")
-                  (pu/ins "ld.param.u32 %rm, [p_m]")
-                  (pu/ins "mov.u32 %rrow, %ctaid.x")
-                  (pu/ins "setp.ge.s32 %p0, %rrow, %rm")
-                  (pu/ins "@%p0 bra L_DG_END")
-                  (pu/ins "ld.param.u64 %rdx, [p_x]")
-                  (pu/ins "ld.param.u64 %rdr, [p_r]")
-                  (pu/ins "ld.param.u64 %rdw, [p_w]")
-                  (pu/ins "ld.param.u64 %rdxs, [p_xs]")
-                  (pu/ins "ld.param.u64 %rdy, [p_y]")
-                  (pu/ins "ld.param.u32 %rw, [p_w_u4]")
-                  (pu/ins "ld.param.f32 %feps, [p_eps]")
-                  (pu/ins "ld.param.f32 %finvd, [p_invd]")
-                  (pu/ins "setp.ne.u64 %p3, %rdxs, 0")
-                  (pu/ins "mov.u32 %rt, %tid.x")
-                  (pu/ins "mul.wide.u32 %rdbase, %rrow, %rw")
-                  (pu/ins "mov.f32 %fssq, 0f00000000"))
-            (emit-gen-add-loop)
-            (emit-block-inv-rms 8 "smg")
-            (emit-gen-norm-loop)
-            (list "L_DG_END:" (pu/ins "ret") "}")))
+  ;; Builds alien_hopper_res_rmsnorm_bf16_gen (256T, 8-warp, 1 barrier, D <= 8192, optional xsum).
+  (def- k-rmsnorm-gen () -> cg/CabiKernel
+    (let* ((ps (list (cg/cparam-ptr "x") (cg/cparam-ptr "r") (cg/cparam-ptr "w")
+                     (cg/cparam-ptr "xs") (cg/cparam-ptr "y")
+                     (cg/cparam-scalar "m" 'u32) (cg/cparam-scalar "w_u4" 'u32)
+                     (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "invd" 'f32)))
+           (row (cg/c-var 'u32 "row")))
+      (cg/make-cabikernel "alien_hopper_res_rmsnorm_bf16_gen" ps '(256 1 1) nil
+        (list (cg/csmem-static "smg" 4 32))
+        (append
+          (list
+            (cg/c-reg-array "s" 'f32 32) (cg/c-reg-array "wv" 'u32 4)
+            (cg/c-reg-array "xv" 'u32 4) (cg/c-reg-array "rv" 'u32 4)
+            (cg/c-reg-array "sv" 'u32 4) (cg/c-reg-array "yv" 'u32 4)
+            (cg/c-let "row" 'u32 (cg/c-coord 'bid-x))
+            (cg/c-if (cg/c-cmp 'ge 's32 (cg/c-bitcast 's32 'u32 row) (cg/c-bitcast 's32 'u32 (cg/c-var 'u32 "m")))
+                     (list (cg/c-return)) nil)
+            (cg/c-let "has_xs" 'bool (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "xs") (u64l 0)))
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "rbase" 'u64 (cg/c-mul-wide 'u64 'u32 row (cg/c-var 'u32 "w_u4")))
+            (cg/c-let "ssq" 'f32 (cg/c-lit 'f32 0.0)))
+          (gen-add-passes 0 nil)
+          (block-inv-rms-stmts 8 "smg")
+          (gen-norm-passes 0 nil)))))
 
   ;; Returns complete PTX 8.5 sm_90a module containing both Hopper residual_rmsnorm BF16 kernels.
   (def hopper-rmsnorm-ptx () -> str
-    (h90/emit-lines (list (h90/ptx85-hdr nil)
-                          (emit-rmsnorm-d8192)
-                          (emit-rmsnorm-gen)))))
+    (let ((res (cg/emit-cabi-module-ver 'sm_90a "8.5" (list (k-rmsnorm-d8192) (k-rmsnorm-gen)))))
+      (if (eq (car res) 'ok)
+        (let* ((ptx (cdr res))
+               (vr (cg/verify-cabi-ptx ptx)))
+          (if (eq (car vr) 'ok)
+            ptx
+            (error (cat "hopper_rmsnorm verify-cabi-ptx failed: " (str (cdr vr))))))
+        (error (cat "hopper_rmsnorm emit-cabi-module failed: " (str (cdr res))))))))

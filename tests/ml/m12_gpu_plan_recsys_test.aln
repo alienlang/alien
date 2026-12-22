@@ -1137,18 +1137,86 @@
 (def- r16-all-have ((segs (list str)) (needle str)) -> bool
   (cond ((null segs) t) ((fx< (string-find (car segs) needle 0) 0) nil) (t (r16-all-have (cdr segs) needle))))
 
+;; Total occurrences of needle across all segments in segs.
+(def- r16-count-segs ((segs (list str)) (needle str) (acc i64)) -> i64
+  (if (null segs) acc (r16-count-segs (cdr segs) needle (fx+ acc (count-sub (car segs) needle 0 0)))))
+
+;; Splits a comma-separated PTX operand list after prefix op (trimming trailing ';').
+(def- r16-ops ((ln str) (pfx str)) -> (list str)
+  (let ((tln (s/trim ln)))
+    (if (not (s/starts-with tln pfx))
+      nil
+      (let* ((rest (sub tln (len pfx) (len tln)))
+             (semi (string-find rest ";" 0))
+             (body (if (fx>= semi 0) (sub rest 0 semi) rest)))
+        (s/split-str body ", ")))))
+
+;; Returns t iff list ls has at least k elements in O(k) time (never O(N) length).
+(def- r16-has-k-p ((ls (list str)) (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null ls) nil) (t (r16-has-k-p (cdr ls) (fx- k 1)))))
+
+;; Verifies exact 12-instruction GIR 64-bit dense-bias widening chain into bias address in seg:
+;;   mul.wide.u32 Rw, Rb, RH; cvt.u64.u32 Rh64, Rh; add.u64 Rsum, Rw, Rh64; mov.u64 Rbh, Rsum;
+;;   mul.lo.s64 Rsq0, RN, RN; mov.s64 Rsq, Rsq0; mov.b64 R3, Rbh; mul.lo.s64 R4, R3, Rsq;
+;;   mov.b64 R5, R4; shl.b64 R6, R5, 2; mov.u64 Roff, R6; add.u64 Rptr, Rbias, Roff;
+(def- r16-has-bh2-chain-loop ((ls (list str))) -> bool
+  (if (not (r16-has-k-p ls 12))
+    nil
+    (let* ((mw (r16-ops (nth 0 ls) "mul.wide.u32 "))
+           (cv (r16-ops (nth 1 ls) "cvt.u64.u32 "))
+           (ad (r16-ops (nth 2 ls) "add.u64 "))
+           (mv (r16-ops (nth 3 ls) "mov.u64 "))
+           (sq (r16-ops (nth 4 ls) "mul.lo.s64 "))
+           (sm (r16-ops (nth 5 ls) "mov.s64 "))
+           (b1 (r16-ops (nth 6 ls) "mov.b64 "))
+           (ml (r16-ops (nth 7 ls) "mul.lo.s64 "))
+           (b2 (r16-ops (nth 8 ls) "mov.b64 "))
+           (sh (r16-ops (nth 9 ls) "shl.b64 "))
+           (mo (r16-ops (nth 10 ls) "mov.u64 "))
+           (pa (r16-ops (nth 11 ls) "add.u64 ")))
+      (if (and (fx= (length mw) 3) (s/starts-with (nth 1 mw) "%") (s/starts-with (nth 2 mw) "%")
+               (fx= (length cv) 2) (fx= (length ad) 3) (fx= (length mv) 2)
+               (equal (nth 1 ad) (nth 0 mw)) (equal (nth 2 ad) (nth 0 cv)) (equal (nth 1 mv) (nth 0 ad))
+               (fx= (length sq) 3) (equal (nth 1 sq) (nth 2 sq))
+               (fx= (length sm) 2) (equal (nth 1 sm) (nth 0 sq))
+               (fx= (length b1) 2) (equal (nth 1 b1) (nth 0 mv))
+               (fx= (length ml) 3) (equal (nth 1 ml) (nth 0 b1)) (equal (nth 2 ml) (nth 0 sm))
+               (fx= (length b2) 2) (equal (nth 1 b2) (nth 0 ml))
+               (fx= (length sh) 3) (equal (nth 1 sh) (nth 0 b2)) (equal (nth 2 sh) "2")
+               (fx= (length mo) 2) (equal (nth 1 mo) (nth 0 sh))
+               (fx= (length pa) 3) (equal (nth 2 pa) (nth 0 mo)))
+        t
+        (r16-has-bh2-chain-loop (cdr ls))))))
+
+;; True when every HSTU segment has the exact 12-instruction 64-bit bh2 dense-bias widening chain.
+(def- r16-all-bh2-chains ((segs (list str))) -> bool
+  (cond
+    ((null segs) t)
+    ((not (r16-has-bh2-chain-loop (s/split-lines (car segs)))) nil)
+    (t (r16-all-bh2-chains (cdr segs)))))
+
 ;; MEDIUM-5: the HSTU forward, dQ and dK / dV kernels index the dense bias block b * H + h in 64 bits.
 (def- r16-ptx-audit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/which "cc")))
     (if (null cc)
       (let ((_m (print "[SKIP] R16-5 HSTU dense-bias PTX audit: cc not found"))) t)
       (let* ((txt (extract-ptx! cc dir (sh/path-join dir "r16_recsys.ptx")))
-             (narrow (count-sub txt "mad.lo.s32 %r24, %r24, %r21, %r23" 0 0))
-             (wide "mul.wide.u32 %rd15, %r24, %r21; cvt.u64.u32 %rd16, %r23; add.u64 %rd15, %rd15, %rd16;")
-             (segs (r16-entry-segs txt (list "alien_pr_hstu_fwd(" "alien_pr_hstu_dq(" "alien_pr_hstu_dkv(") nil)))
+             (segs (r16-entry-segs txt (list "alien_pr_hstu_fwd(" "alien_pr_hstu_dq(" "alien_pr_hstu_dkv(") nil))
+             (narrow (r16-count-segs segs "mad.lo.s32 " 0))
+             (tail11 (cat "cvt.u64.u32 %trdu1, %vru19;\nadd.u64 %trdu2, %trdu0, %trdu1;\nmov.u64 %vrdu12, %trdu2;\n"
+                          "mul.lo.s64 %trd0, %vrd6, %vrd6;\nmov.s64 %vrd9, %trd0;\nmov.b64 %trd0, %vrdu12;\n"
+                          "mul.lo.s64 %trd1, %trd0, %vrd9;\nmov.b64 %trdu0, %trd1;\nshl.b64 %trdu1, %trdu0, 2;\n"
+                          "mov.u64 %vrdu13, %trdu1;\nadd.u64 %trdu0, %vrdu4, %vrdu13;\n"))
+             (good-12 (cat "mul.wide.u32 %trdu0, %vru20, %vru18;\n" tail11))
+             (bad-mut (cat "mul.lo.u32 %trdu0, %vru20, %vru18;\n" tail11)))
         (check (cat "R16-5: " (str narrow) " HSTU kernels still compute b * H + h with 32-bit mad.lo.s32") (fx= narrow 0))
-        (check "R16-5: every HSTU kernel computes b * H + h with mul.wide.u32 + add.u64" (r16-all-have segs wide))
-        (print "[M12] R16-5 HSTU fwd / dQ / dK-dV dense-bias index b * H + h is 64-bit (mul.wide.u32 + add.u64) PASS")
+        (check "R16-5: every HSTU kernel computes exact 64-bit bh2 dense-bias chain (mul.wide.u32 -> add.u64 -> mul.lo.s64 -> shl.b64 2)"
+               (r16-all-bh2-chains segs))
+        (check "R16-5 positive self-test: accepts exact 12-line widening chain"
+               (r16-all-bh2-chains (list good-12)))
+        (check "R16-5 negative self-test: rejects 12-line chain with line 0 mutated to truncating 32-bit mul.lo.u32"
+               (not (r16-all-bh2-chains (list bad-mut))))
+        (print "[M12] R16-5 HSTU fwd / dQ / dK-dV dense-bias index b * H + h is 64-bit (mul.wide.u32 -> add.u64 -> mul.lo.s64) PASS")
         t))))
 
 ;; Runs each R16 unit scenario and requires its pass marker.
