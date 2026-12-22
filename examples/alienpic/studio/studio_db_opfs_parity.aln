@@ -1,0 +1,138 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/studio/studio_db_opfs_parity.aln -- Pure-Alien Opt-in AlienPic Studio v10
+;;; cross-language Native vs Web OPFS SDK CRC32C & ADMF wire-byte parity plus JS ADMQ/ADMR/ADMF
+;;; codec round-trip, I61/U60 integer-bound, DB-name guard, and 1-bit tamper verification.
+;;;
+;;; Usage: studio_db_opfs_parity.aln <node_bin> <admp_codec.mjs> [native_out.txt]
+
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; Minimal ESM probe invoking ext/db_mobile/web/admp_codec.mjs APIs and emitting JSON observations.
+(def- web-codec-probe-js () -> str
+  (cat
+    "import path from 'node:path'; import { pathToFileURL } from 'node:url';\n"
+    "const c = await import(pathToFileURL(path.resolve(process.argv[1])).href);\n"
+    "const te = new TextEncoder();\n"
+    "const h8 = (u) => (u >>> 0).toString(16).padStart(8, '0');\n"
+    "const hx = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');\n"
+    "const thr = (f) => { try { f(); return false; } catch { return true; } };\n"
+    "const eqU8 = (a, b) => a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((v, i) => v === b[i]);\n"
+    "const reqP = ['alienpic_photos', 'feed_search', 10n, ['mars', 'olympus'], te.encode('crc')];\n"
+    "const rawReq = c.admqEncode(c.OP.INSPECT, reqP); const dReq = c.admqDecode(rawReq);\n"
+    "const reqBad = new Uint8Array(rawReq); reqBad[reqBad.length - 1] ^= 1;\n"
+    "const reqOk = dReq.code === c.OP.INSPECT && Array.isArray(dReq.body) && dReq.body.length === 5 && dReq.body[0] === reqP[0] && dReq.body[1] === reqP[1] && dReq.body[2] === 10n && Array.isArray(dReq.body[3]) && dReq.body[3].length === 2 && dReq.body[3][0] === 'mars' && dReq.body[3][1] === 'olympus' && eqU8(dReq.body[4], reqP[4]);\n"
+    "const respP = [true, 42n, 1n, 'olympus_mons'];\n"
+    "const rawResp = c.admrEncode(c.STATUS.OK, respP); const dResp = c.admrDecode(rawResp);\n"
+    "const respBad = new Uint8Array(rawResp); respBad[respBad.length - 1] ^= 1;\n"
+    "const respOk = dResp.code === c.STATUS.OK && Array.isArray(dResp.body) && dResp.body.length === 4 && dResp.body[0] === true && dResp.body[1] === 42n && dResp.body[2] === 1n && dResp.body[3] === 'olympus_mons';\n"
+    "const encN = c.encodeDbName('alienpic_photos-v10'); const ed = '0123456789abcdef';\n"
+    "const admfB = c.admfEncode({ bootKnown: true, bootId: 'boot-studio-v10', edId: ed, encName: encN });\n"
+    "const admfD = c.admfDecode(admfB, ed, encN); const admfBad = new Uint8Array(admfB); admfBad[admfBad.length - 1] ^= 1;\n"
+    "console.log(JSON.stringify({\n"
+    "  rfc: h8(c.crc32c(te.encode('123456789'))),\n"
+    "  ap: h8(c.crc32c(te.encode('alienpic:mars:photo_1:olympus_mons'))),\n"
+    "  admfHex: hx(admfB),\n"
+    "  reqOk, reqTamper: thr(() => c.admqDecode(reqBad)),\n"
+    "  respOk, respTamper: thr(() => c.admrDecode(respBad)),\n"
+    "  bounds: [c.isI61(c.I61_MIN), c.isI61(c.I61_MIN - 1n), c.isI61(c.I61_MAX), c.isI61(c.I61_MAX + 1n),\n"
+    "           c.isU60(0n), c.isU60(c.U60_MAX), c.isU60(-1n), c.isU60(c.U60_MAX + 1n)],\n"
+    "  wireGtMax: thr(() => c.admqEncode(c.OP.INSPECT, [c.I61_MAX + 1n])),\n"
+    "  wireLtMin: thr(() => c.admqEncode(c.OP.INSPECT, [c.I61_MIN - 1n])),\n"
+    "  names: [c.isValidDbName('alienpic_photos'), c.isValidDbName('alienpic.photos'),\n"
+    "          c.isValidDbName('../escape'), c.isValidDbName('a'.repeat(121)), c.isValidEncodedName(encN)],\n"
+    "  admfOk: !!(admfD && admfD.bootKnown === true && admfD.bootId === 'boot-studio-v10'),\n"
+    "  admfTamperNull: c.admfDecode(admfBad, ed, encN) === null\n"
+    "}));\n"))
+
+;; True when JSON map m has key k equal to strict JSON true.
+(def- jtrue ((m (map str any)) (k str)) -> bool
+  (and (has m k) (eq (get m k) '__sjson_true)))
+
+;; True when JSON boolean vector xs matches expected boolean list bs element-for-element.
+(def- jbools-eq ((xs (vec any)) (bs (list bool)) (i i64)) -> bool
+  (cond
+    ((null bs) (fx= i (len xs)))
+    ((fx>= i (len xs)) nil)
+    (t (let ((want (if (car bs) '__sjson_true '__sjson_false)))
+         (if (eq (at xs i) want)
+           (jbools-eq xs (cdr bs) (fx+ i 1))
+           nil)))))
+
+;; Raise a formatted failure message when ok is false.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "[FAIL] studio_db_opfs_parity: " msg))))
+
+;; Find the value after `prefix` on a matching line of lines, or nil when absent.
+(def- find-kv-line ((lines (list str)) (prefix str)) -> (? str)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) prefix) (s/trim (sub (car lines) (len prefix) (len (car lines)))))
+    (t (find-kv-line (cdr lines) prefix))))
+
+;; True when s is non-empty and consists solely of lowercase hex digits [0-9a-f].
+(def- lower-hex-p ((sv str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    (t (let ((b (byte sv i)))
+         (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+           (lower-hex-p sv (fx+ i 1) n)
+           nil)))))
+
+;; Verify all Web OPFS SDK assertions and optional Native-vs-Web fixture equality.
+(def- verify-report ((doc (map str any)) (native-path (? str))) -> str !fs-ro
+  (let ((rfc-web (j/jget-str doc "rfc" ""))
+        (ap-web (j/jget-str doc "ap" ""))
+        (admf-hex (j/jget-str doc "admfHex" "")))
+    (chk (equal rfc-web "e3069283") (cat "Web OPFS SDK RFC 3720 CRC32C mismatch: " rfc-web))
+    (chk (equal ap-web "cb3e393e") (cat "Web OPFS SDK AlienPic caption CRC32C mismatch: " ap-web))
+    (chk (jtrue doc "reqOk") "ADMQ op/payload round-trip")
+    (chk (jtrue doc "reqTamper") "ADMQ 1-bit CRC tamper must fail closed")
+    (chk (jtrue doc "respOk") "ADMR status/payload round-trip")
+    (chk (jtrue doc "respTamper") "ADMR 1-bit CRC tamper must fail closed")
+    (chk (jbools-eq (get doc "bounds") (list t nil t nil t t nil nil) 0)
+         "strict BigInt I61/U60 edge bounds mismatch")
+    (chk (jtrue doc "wireGtMax") "wire path must reject > I61_MAX")
+    (chk (jtrue doc "wireLtMin") "wire path must reject < I61_MIN")
+    (chk (jbools-eq (get doc "names") (list t nil nil nil t) 0) "DB name / encoded-name guards mismatch")
+    (chk (jtrue doc "admfOk") "ADMF round-trip")
+    (chk (jtrue doc "admfTamperNull") "ADMF 1-bit CRC tamper must fail closed")
+    (if (null native-path)
+      (cat "[PASS] studio db_mobile v10 (JS-codec-only + JS ADMQ/ADMR/ADMF round-trip, I61 wire bounds, U60 range guards & tamper): CRC32C="
+           ap-web)
+      (let* ((_ne (chk (fx> (len native-path) 0) "native_out.txt path must be non-empty when supplied"))
+             (lines (s/split-lines (read-file native-path)))
+             (n-rfc (find-kv-line lines "CRC32C_RFC="))
+             (n-ap (find-kv-line lines "CRC32C_AP="))
+             (n-admf (find-kv-line lines "ADMF_HEX=")))
+        (chk (and (not (null n-rfc)) (fx= (len n-rfc) 8) (lower-hex-p n-rfc 0 8)
+                  (not (null n-ap)) (fx= (len n-ap) 8) (lower-hex-p n-ap 0 8)
+                  (not (null n-admf)) (lower-hex-p n-admf 0 (len n-admf)))
+             (cat "missing native CRC32C/ADMF fixtures in " native-path))
+        (chk (equal rfc-web n-rfc) "Native == Web OPFS SDK RFC 3720 CRC32C")
+        (chk (equal ap-web n-ap) "Native == Web OPFS SDK AlienPic caption CRC32C")
+        (chk (equal admf-hex n-admf) "Native == Web OPFS SDK exact ADMF wire bytes")
+        (cat "[PASS] studio db_mobile v10 (Native-C11==Web-OPFS (CRC32C + exact ADMF wire bytes) + JS ADMQ/ADMR/ADMF round-trip, I61 wire bounds, U60 range guards & tamper): CRC32C="
+             ap-web)))))
+
+;; CLI entrypoint: run Web OPFS codec probe and verify cross-language parity in Pure Alien.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (or (fx< (len args) 2) (fx> (len args) 3))
+      (progn (print-err "usage: studio_db_opfs_parity.aln <node_bin> <admp_codec.mjs> [native_out.txt]") 2)
+      (let* ((node (nth 0 args))
+             (codec-path (nth 1 args))
+             (native-path (if (fx= (len args) 3) (nth 2 args) nil))
+             (nr (sh/exec-cmd (list node "--input-type=module" "-e" (web-codec-probe-js) "--" codec-path) "")))
+        (if (not (fx= (at nr 0) 0))
+          (progn (print-err (cat "[FAIL] studio_db_opfs_parity: node probe failed: " (at nr 2))) 1)
+          (let ((tr (xa-try
+                      (lambda () -> str
+                        (let ((dec (j/decode (s/trim (at nr 1)))))
+                          (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec))))
+                          (verify-report (cdr dec) native-path))))))
+            (if (eq (at tr 0) 'ok)
+              (progn (print (at tr 1)) 0)
+              (progn (print-err (str (at tr 1))) 1))))))))

@@ -1,0 +1,150 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/studio/studio_ml_wasm_parity.aln -- Pure-Alien Wave 3 ml_mobile Wasm32 SIMD128
+;;; vs Native bit-exact parity verifier across Llama 3.2, Qwen3, and Family-3 SmolLM2 sparse-byte BPE.
+;;; Parses native golden JSON and verifies every token, 2-step KV-cached greedy decode, 0-ULP IEEE-754
+;;; logit hex word, SmolLM2 KV reset replay, and 0 B memory growth in Pure Alien.
+;;;
+;;; Usage: studio_ml_wasm_parity.aln NODE_BIN LOADER_JS SIMD_WASM GOLDEN_JSON LLAMA_AMPK QWEN3_AMPK SMOL_AMPK
+
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; Minimal Node probe executing ext/ml_mobile/ampk_wasm_loader.js on the 3 AMPK packages and emitting JSON.
+(def- ml-wasm-probe-js () -> str
+  (cat
+    "const fs = require('node:fs'), path = require('node:path');\n"
+    "const [lp, wp, lmp, qwp, smp] = process.argv.slice(1);\n"
+    "const AmpkWasm = require(path.resolve(lp));\n"
+    "const lhex = (ls, i) => { const d = new DataView(new ArrayBuffer(4)); d.setFloat32(0, ls[i], true); return d.getUint32(0, true).toString(16).padStart(8, '0'); };\n"
+    "async function runFam(rt, bytes, promptB, preN, seed, replay) {\n"
+    "  const mb = rt.e.memory.buffer.byteLength;\n"
+    "  await rt.open(bytes, { ctxLen: 64, nThreads: 1 });\n"
+    "  const toks = Array.from(rt.tokenize(promptB, true));\n"
+    "  rt.prefill(toks.slice(0, preN));\n"
+    "  const samp = { temperature: 0, topK: 1, topP: 1.0, minP: 0.0, repetitionPenalty: 1.0, seed };\n"
+    "  const t1 = rt.decode(samp), l1 = lhex(rt.logits(), t1);\n"
+    "  const t2 = rt.decode(samp), l2 = lhex(rt.logits(), t2);\n"
+    "  const out = { toks, t1, l1, t2, l2, memBefore: mb };\n"
+    "  if (replay) {\n"
+    "    const f1b = new Uint8Array([...Buffer.from('<|im_start|>'), 0xF1, 0x80, 0x80, 0x80, ...Buffer.from('<|im_end|>')]);\n"
+    "    out.f1_toks = Array.from(rt.tokenize(f1b, true));\n"
+    "    rt.reset(2); rt.append(259);\n"
+    "    out.r1 = rt.decode(samp); out.rl1 = lhex(rt.logits(), out.r1);\n"
+    "    out.r2 = rt.decode(samp); out.rl2 = lhex(rt.logits(), out.r2);\n"
+    "  }\n"
+    "  rt.close(); out.retained = rt.retainedBytes(); out.memAfter = rt.e.memory.buffer.byteLength;\n"
+    "  return out;\n"
+    "}\n"
+    "(async () => {\n"
+    "  const rt = await AmpkWasm.instantiate({ simd128: new Uint8Array(fs.readFileSync(wp)) }, { memoryCeiling: 128 * 1024 * 1024 });\n"
+    "  const smolP = new Uint8Array([...Buffer.from('<|im_start|>!'), 0x04, ...Buffer.from('!Mars<|im_end|>')]);\n"
+    "  const res = {\n"
+    "    tier: rt.tier,\n"
+    "    llama: await runFam(rt, new Uint8Array(fs.readFileSync(lmp)), Buffer.from('<|begin_of_text|>Mars Mars<|eot_id|>'), 3, 42, false),\n"
+    "    qwen3: await runFam(rt, new Uint8Array(fs.readFileSync(qwp)), Buffer.from('<|im_start|>Europa<|im_end|>'), 2, 7, false),\n"
+    "    smollm2: await runFam(rt, new Uint8Array(fs.readFileSync(smp)), smolP, 3, 19, true)\n"
+    "  };\n"
+    "  console.log(JSON.stringify(res));\n"
+    "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Raise a formatted failure message when ok is false.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "[FAIL] studio_ml_wasm_parity: " msg))))
+
+;; Require JSON value v to be a strict fixnum integer (rejecting strings, floats, booleans, or nil).
+(def- j-exact-int ((v any) (ctx str)) -> i64
+  (if (fixnump v)
+    v
+    (error (cat "[FAIL] studio_ml_wasm_parity: " ctx ": expected integer, got " (str v)))))
+
+;; Read required strict integer field k from JSON object m (no string/float coercion).
+(def- jget-exact-int ((m (map str any)) (k str) (ctx str)) -> i64
+  (if (has m k)
+    (j-exact-int (get m k) (cat ctx "." k))
+    (error (cat "[FAIL] studio_ml_wasm_parity: " ctx "." k ": missing integer field"))))
+
+;; True when two JSON vectors have identical lengths and strict integer equality at every index.
+(def- jvec-ints-eq ((a any) (b any) (i i64)) -> bool
+  (cond
+    ((or (not (vecp a)) (not (vecp b))) nil)
+    ((not (fx= (len a) (len b))) nil)
+    ((fx>= i (len a)) t)
+    ((and (fixnump (at a i)) (fixnump (at b i)) (fx= (at a i) (at b i)))
+     (jvec-ints-eq a b (fx+ i 1)))
+    (t nil)))
+
+;; Verify one model family's Wasm32 SIMD128 observations against the native golden JSON section.
+(def- verify-family ((name str) (got (map str any)) (want (map str any))
+                     (pre-n i64) (check-replay bool)) -> bool
+  (let* ((w-toks (get want "toks"))
+         (g-toks (get got "toks"))
+         (wt1 (jget-exact-int want "t1" (cat name ".want")))
+         (wl1 (j/jget-str want "l1" ""))
+         (wt2 (jget-exact-int want "t2" (cat name ".want")))
+         (wl2 (j/jget-str want "l2" ""))
+         (gt1 (jget-exact-int got "t1" (cat name ".got")))
+         (gl1 (j/jget-str got "l1" ""))
+         (gt2 (jget-exact-int got "t2" (cat name ".got")))
+         (gl2 (j/jget-str got "l2" ""))
+         (mb (jget-exact-int got "memBefore" (cat name ".got")))
+         (ret (jget-exact-int got "retained" (cat name ".got")))
+         (ma (jget-exact-int got "memAfter" (cat name ".got"))))
+    (chk (and (vecp w-toks) (fx>= (len w-toks) pre-n)) (cat name ": missing native toks golden"))
+    (chk (and (fx= (len wl1) 8) (fx= (len wl2) 8)) (cat name ": missing native 2-step decode golden"))
+    (chk (jvec-ints-eq g-toks w-toks 0)
+         (cat name ": tokenize Native vs Wasm32 mismatch got=" (str g-toks) " want=" (str w-toks)))
+    (chk (and (fx= gt1 wt1) (equal gl1 wl1))
+         (cat name ": step-1 Native vs Wasm32 mismatch got=(" (str gt1) ",0x" gl1 ") want=(" (str wt1) ",0x" wl1 ")"))
+    (chk (and (fx= gt2 wt2) (equal gl2 wl2))
+         (cat name ": step-2 Native vs Wasm32 mismatch got=(" (str gt2) ",0x" gl2 ") want=(" (str wt2) ",0x" wl2 ")"))
+    (if check-replay
+      (let* ((wf1 (get want "f1_toks"))
+             (gf1 (get got "f1_toks"))
+             (r1 (jget-exact-int got "r1" (cat name ".got")))
+             (rl1 (j/jget-str got "rl1" ""))
+             (r2 (jget-exact-int got "r2" (cat name ".got")))
+             (rl2 (j/jget-str got "rl2" "")))
+        (chk (and (vecp wf1) (fx= (len wf1) 5)) (cat name ": missing native f1_toks golden"))
+        (chk (jvec-ints-eq gf1 wf1 0)
+             (cat name ": U+40000 sparse-byte Native vs Wasm32 mismatch got=" (str gf1) " want=" (str wf1)))
+        (chk (and (fx= r1 gt1) (equal rl1 gl1) (fx= r2 gt2) (equal rl2 gl2))
+             (cat name ": reset(2)+append(259) Wasm32 replay diverged got=((" (str r1) ",0x" rl1 "),("
+                  (str r2) ",0x" rl2 ")) want=((" (str gt1) ",0x" gl1 "),(" (str gt2) ",0x" gl2 "))")))
+      t)
+    (chk (fx= ret mb) (cat name ": retainedBytes=" (str ret) " != baseline=" (str mb) " after close()"))
+    (chk (fx= ma mb) (cat name ": unexpected memory growth " (str mb) " -> " (str ma)))))
+
+;; CLI entrypoint: run Wasm32 SIMD128 probe and assert 0-ULP bit-exact parity across all 3 families.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 7))
+      (progn (print-err "usage: studio_ml_wasm_parity.aln NODE LOADER SIMD_WASM GOLDEN_JSON LLAMA QWEN3 SMOL") 2)
+      (let* ((node (nth 0 args))
+             (loader (nth 1 args))
+             (simd-w (nth 2 args))
+             (golden-p (nth 3 args))
+             (llama-p (nth 4 args))
+             (qwen3-p (nth 5 args))
+             (smol-p (nth 6 args))
+             (nr (sh/exec-cmd (list node "-e" (ml-wasm-probe-js) "--" loader simd-w llama-p qwen3-p smol-p) "")))
+        (if (not (fx= (at nr 0) 0))
+          (progn (print-err (cat "[FAIL] studio_ml_wasm_parity: node probe failed: " (at nr 2))) 1)
+          (let ((tr (xa-try
+                      (lambda () -> bool
+                        (let* ((dg (j/decode (read-file golden-p)))
+                               (_1 (chk (eq (car dg) 'ok) (cat "golden JSON decode failed: " (str (cdr dg)))))
+                               (dr (j/decode (s/trim (at nr 1))))
+                               (_2 (chk (eq (car dr) 'ok) (cat "probe JSON decode failed: " (str (cdr dr)))))
+                               (gold (cdr dg))
+                               (got (cdr dr))
+                               (tier (j/jget-str got "tier" "")))
+                          (chk (equal tier "wasm_simd128") (cat "expected wasm_simd128 tier, got " tier))
+                          (verify-family "Llama-3.2" (get got "llama") (get gold "llama") 3 nil)
+                          (verify-family "Qwen3" (get got "qwen3") (get gold "qwen3") 2 nil)
+                          (verify-family "SmolLM2" (get got "smollm2") (get gold "smollm2") 3 t))))))
+            (if (eq (at tr 0) 'ok)
+              (progn
+                (print "[PASS] studio ml_mobile Wave 3 Wasm32 SIMD128 vs C11 bit-exact parity (Llama 3.2 + Qwen3 + SmolLM2: native toks + 2-step decode/logits 0 ULP, SmolLM2 KV reset replay, 0 B growth)")
+                0)
+              (progn (print-err (str (at tr 1))) 1))))))))

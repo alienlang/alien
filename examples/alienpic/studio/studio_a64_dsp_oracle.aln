@@ -1,0 +1,228 @@
+;;; examples/alienpic/studio/studio_a64_dsp_oracle.aln -- Pure-Alien AArch64 NEON
+;;; differential oracle linked directly against Alien-emitted `studio_delay_fb_a64.o`
+;;; (`audio_rt.emit_a64/emit-a64-elf`), `studio_a64_fp.o` (`studio_a64_fp_emit.aln`), and
+;;; freestanding `studio_a64_fp_hdr.o` (wrapping production `ext/audio_rt/adsp_fp_a64.h`),
+;;; executed live under `qemu-aarch64` with zero libc dependency.
+;;;
+;;; Prints all 64 raw IEEE-754 f32 impulse output hex words (`%08x\n`) so the caller
+;;; verifies 3-way 0-ULP bit-exact parity across C11 UBSan-trap, Wasm32 SIMD128 (Node),
+;;; and Direct AArch64 NEON (`qemu-aarch64`), verifies real production `adsp_a64_fp_enter`/
+;;; `adsp_a64_fp_leave` full 64-bit FPCR/FPSR isolation (RMode=RTZ|FZ|DN + sticky flags +
+;;; subnormal positive/guarded controls), and verifies the exact L=8 binary32 in-loop bank
+;;; crossfade (0.40625, 0.34375, 0.31250, 0.25000).
+
+(extern-c c-slab-bytes "adsp_studio_delay_fb_slab_bytes" () -> u32)
+(extern-c c-init "adsp_studio_delay_fb_init" ((slab c-ptr) (sr u32)) -> i32)
+(extern-c c-position "adsp_studio_delay_fb_position" ((slab c-ptr) (out-pos c-ptr)) -> i32)
+(extern-c c-ring-push-n "adsp_studio_delay_fb_ring_push_n" ((slab c-ptr) (evs c-ptr) (n u32)) -> i32)
+(extern-c c-process "adsp_studio_delay_fb_process"
+          ((slab c-ptr) (ins c-ptr) (outs c-ptr) (frames u32)) -> i32)
+
+(extern-c c-fpcr-clear-mask "studio_a64_fpcr_clear_mask" () -> u64)
+(extern-c c-read-fpcr "studio_a64_read_fpcr" () -> u64)
+(extern-c c-write-fpcr "studio_a64_write_fpcr" ((v u64)) -> void)
+(extern-c c-read-fpsr "studio_a64_read_fpsr" () -> u64)
+(extern-c c-write-fpsr "studio_a64_write_fpsr" ((v u64)) -> void)
+(extern-c c-fp-state-bytes "studio_a64_fp_state_bytes" () -> u64)
+(extern-c c-fp-enter "studio_a64_fp_enter" ((out-st c-ptr)) -> void)
+(extern-c c-fp-leave "studio_a64_fp_leave" ((st c-ptr)) -> void)
+(extern-c c-fmul-u32 "studio_a64_fmul_u32" ((a u32) (b u32)) -> u32)
+
+;; Hostile FPCR bits: RMode=RTZ (3<<22) | FZ (1<<24) | DN (1<<25) = 0x03C00000.
+(def- fpcr-hostile-bits () -> i64 62914560)
+
+;; Convert nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-digit ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Format unsigned 32-bit word as 8 lowercase hex digits.
+(def- u32-hex8 ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte! (strbuf-new 8) (hex-digit (fxand (fxshr v 28) 15)))
+                  (hex-digit (fxand (fxshr v 24) 15)))
+                (hex-digit (fxand (fxshr v 20) 15)))
+              (hex-digit (fxand (fxshr v 16) 15)))
+            (hex-digit (fxand (fxshr v 12) 15)))
+          (hex-digit (fxand (fxshr v 8) 15)))
+        (hex-digit (fxand (fxshr v 4) 15)))
+      (hex-digit (fxand v 15)))))
+
+;; Fill 64-sample impulse input (1.0f at frame 0, 0.0f elsewhere) and qNaN sentinel output.
+(def- fill-impulse! ((din int) (dout int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    0
+    (progn
+      (ffi-write-i32 din (fx* i 4) (if (fx= i 0) 1065353216 0))
+      (ffi-write-i32 dout (fx* i 4) 2143289344)
+      (fill-impulse! din dout (fx+ i 1)))))
+
+;; Fill 64-sample crossfade probe input (impulses at frames 2, 4, 5, 7) and qNaN sentinel output.
+(def- fill-xfade-in! ((din int) (dout int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    0
+    (let ((imp (or (fx= i 2) (fx= i 4) (fx= i 5) (fx= i 7))))
+      (ffi-write-i32 din (fx* i 4) (if imp 1065353216 0))
+      (ffi-write-i32 dout (fx* i 4) 2143289344)
+      (fill-xfade-in! din dout (fx+ i 1)))))
+
+;; Copy 64 f32 output words from dout into golden and print each as 8-char lowercase hex.
+(def- dump-and-save-golden! ((dout int) (golden int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 64)
+    0
+    (let ((u (ffi-read-u32 dout (fx* i 4))))
+      (ffi-write-i32 golden (fx* i 4) u)
+      (print (u32-hex8 u))
+      (dump-and-save-golden! dout golden (fx+ i 1)))))
+
+;; Return 0 iff all 64 f32 words in dout match golden bit-for-bit, else 25.
+(def- verify-golden-eq ((dout int) (golden int) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i 64) 0)
+    ((not (fx= (ffi-read-u32 dout (fx* i 4)) (ffi-read-u32 golden (fx* i 4)))) 25)
+    (t (verify-golden-eq dout golden (fx+ i 1)))))
+
+;; Write one 24-byte struct adsp_event at evs + idx * 24.
+(def- write-event! ((evs int) (idx i64) (kind i64) (flags i64)
+                    (target i64) (when i64) (grp i64) (val f64)) -> i64 !ffi
+  (let ((off (fx* idx 24)))
+    (ffi-write-u16 evs off kind)
+    (ffi-write-u16 evs (fx+ off 2) flags)
+    (ffi-write-i32 evs (fx+ off 4) target)
+    (ffi-write-i32 evs (fx+ off 8) when)
+    (ffi-write-i32 evs (fx+ off 12) grp)
+    (ffi-write-f64 evs (fx+ off 16) val)
+    0))
+
+;; Run step 1b: exercise production ext/audio_rt/adsp_fp_a64.h adsp_a64_fp_enter/leave with full
+;; 64-bit FPCR (RMode=RTZ|FZ|DN) & FPSR sticky-flag isolation and subnormal controls.
+(def- run-hostile-fp-check ((slab int) (din int) (dout int) (dins int) (douts int) (golden int)) -> i64 !ffi
+  (let* ((st-sz-u (c-fp-state-bytes))
+         (st-sz (if (fixnump st-sz-u) st-sz-u 0))
+         (cmask (c-fpcr-clear-mask)))
+    (cond
+      ((or (fx< st-sz 16) (fx> st-sz 64)) 32)
+      ((not (u64= cmask 130596615)) 33)
+      ((not (fx= (c-init slab 48000) 0)) 18)
+      (t
+       (let ((fp-st (ffi-alloc-buf st-sz)))
+         (if (= fp-st 0)
+           34
+           (progn
+             (fill-impulse! din dout 0)
+             (let* ((orig-fpcr (c-read-fpcr))
+                    (orig-fpsr (c-read-fpsr))
+                    (hbits (fpcr-hostile-bits))
+                    (_w1 (c-write-fpcr (u64-or orig-fpcr hbits)))
+                    (_w2 (c-write-fpsr (u64-or orig-fpsr 31)))
+                    (a-fpcr0 (c-read-fpcr))
+                    (a-fpsr0 (c-read-fpsr))
+                    (rc
+                      (cond
+                        ((not (u64= (u64-and a-fpcr0 hbits) hbits)) 26)
+                        ((not (u64= (u64-and a-fpsr0 31) 31)) 27)
+                        ;; Positive control: under unguarded FZ, subnormal 0x00000001 * 1.0f flushes to 0.0f.
+                        ((not (fx= (c-fmul-u32 1 1065353216) 0)) 28)
+                        (t
+                         ;; Snapshot full 64-bit FPCR/FPSR immediately before real adsp_a64_fp_enter.
+                         (let* ((armed-fpcr (c-read-fpcr))
+                                (armed-fpsr (c-read-fpsr))
+                                (_ent (c-fp-enter fp-st))
+                                (in-fpcr (c-read-fpcr))
+                                (g-sub (c-fmul-u32 1 1065353216))
+                                (prc (c-process slab dins douts 64))
+                                (_lv (c-fp-leave fp-st))
+                                (after-fpcr (c-read-fpcr))
+                                (after-fpsr (c-read-fpsr))
+                                (keep-mask (u64-not cmask)))
+                           (cond
+                             ((not (u64= (u64-and in-fpcr cmask) 0)) 29)
+                             ((not (u64= (u64-and in-fpcr keep-mask) (u64-and armed-fpcr keep-mask))) 35)
+                             ;; Guarded control: under adsp_a64_fp_enter, subnormal 0x00000001 * 1.0f is preserved.
+                             ((not (fx= g-sub 1)) 30)
+                             ((not (fx= prc 0)) 19)
+                             ((not (u64= after-fpcr armed-fpcr)) 20)
+                             ((not (u64= after-fpsr armed-fpsr)) 31)
+                             (t (verify-golden-eq dout golden 0))))))))
+               (c-write-fpcr orig-fpcr)
+               (c-write-fpsr orig-fpsr)
+               (ffi-free-buf fp-st st-sz)
+               rc))))))))
+
+;; Run step 2: exact L=8 binary32 in-loop bank crossfade verification directly on AArch64 NEON.
+(def- run-xfade-check ((slab int) (din int) (dout int) (dins int) (douts int)) -> i64 !ffi
+  (if (not (fx= (c-init slab 48000) 0))
+    14
+    (let* ((pos-buf (ffi-alloc-buf 8))
+           (evs (ffi-alloc-buf 144)))
+      (if (or (= pos-buf 0) (= evs 0))
+        15
+        (let ((rc
+                (if (not (fx= (c-position slab pos-buf) 0))
+                  15
+                  (let* ((dpos (ffi-read-u32 pos-buf 0))
+                         (when (fx+ dpos 4)))
+                    (write-event! evs 0 3 1 0 when 6 0.0)
+                    (write-event! evs 1 4 2 0 when 0 0.25)
+                    (write-event! evs 2 4 2 1 when 0 0.0)
+                    (write-event! evs 3 4 2 2 when 0 0.0)
+                    (write-event! evs 4 4 2 3 when 0 0.0)
+                    (write-event! evs 5 4 2 4 when 0 0.0)
+                    (if (not (fx= (c-ring-push-n slab evs 6) 0))
+                      16
+                      (progn
+                        (fill-xfade-in! din dout 0)
+                        (cond
+                          ((not (fx= (c-process slab dins douts 64) 0)) 17)
+                          ;; Exact binary32 bits of 0.40625, 0.34375, 0.31250, 0.25000.
+                          ((not (fx= (ffi-read-u32 dout 24) 1053818880)) 21)
+                          ((not (fx= (ffi-read-u32 dout 32) 1051721728)) 22)
+                          ((not (fx= (ffi-read-u32 dout 36) 1050673152)) 23)
+                          ((not (fx= (ffi-read-u32 dout 44) 1048576000)) 24)
+                          (t 0))))))))
+          (ffi-free-buf evs 144)
+          (ffi-free-buf pos-buf 8)
+          rc)))))
+
+;; Entrypoint: runs impulse dump, production adsp_fp_a64.h FPCR/FPSR isolation, and L=8 crossfade on AArch64 NEON.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((sb (c-slab-bytes)))
+    (if (or (fx< sb 64) (fx> sb 4194304))
+      10
+      (let* ((slab-sz (fxand (fx+ sb 4095) -4096))
+             (slab (ffi-alloc-buf slab-sz))
+             (din (ffi-alloc-buf 256))
+             (dout (ffi-alloc-buf 256))
+             (golden (ffi-alloc-buf 256))
+             (dins (ffi-alloc-buf 8))
+             (douts (ffi-alloc-buf 8)))
+        (if (or (= slab 0) (= din 0) (= dout 0) (= golden 0) (= dins 0) (= douts 0))
+          11
+          (progn
+            (ffi-write-ptr dins 0 din)
+            (ffi-write-ptr douts 0 dout)
+            (let ((rc (cond
+                        ((not (fx= (c-init slab 48000) 0)) 12)
+                        (t
+                         (fill-impulse! din dout 0)
+                         (if (not (fx= (c-process slab dins douts 64) 0))
+                           13
+                           (progn
+                             (dump-and-save-golden! dout golden 0)
+                             (let ((r1 (run-hostile-fp-check slab din dout dins douts golden)))
+                               (if (not (fx= r1 0))
+                                 r1
+                                 (run-xfade-check slab din dout dins douts)))))))))
+              (ffi-free-buf douts 8)
+              (ffi-free-buf dins 8)
+              (ffi-free-buf golden 256)
+              (ffi-free-buf dout 256)
+              (ffi-free-buf din 256)
+              (ffi-free-buf slab slab-sz)
+              rc)))))))
