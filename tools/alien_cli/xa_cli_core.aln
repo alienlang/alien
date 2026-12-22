@@ -1181,7 +1181,7 @@
     (print "                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     (print "                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1),")
     (print "                            x86-64-none (x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf),")
-    (print "                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf)")
+    (print "                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf), aarch64-apple-none, wasm32-none")
     (print "  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 26)")
     (print "  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
     (print "  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)")
@@ -1477,7 +1477,7 @@
         (list "wasm32-wasi" "wasm32-wasip1")
         (list "x86-64-none" "x86_64-none" "x86_64-unknown-none" "x86-64-unknown-none" "x86_64-none-elf")
         (list "aarch64-none" "arm64-none" "aarch64-unknown-none" "aarch64-none-elf") (list "aarch64-apple-none" "arm64-apple-none" "aarch64-apple-none-macho")
-        (list "x86-64-alienos" "x86_64-alienos" "x86-64-unikernel") (list "aarch64-alienos" "arm64-alienos" "aarch64-unikernel")))
+        (list "x86-64-alienos" "x86_64-alienos" "x86-64-unikernel") (list "aarch64-alienos" "arm64-alienos" "aarch64-unikernel") (list "wasm32-none" "wasm32-unknown-none")))
 
 ;; Scan the target table for a row whose canonical name or alias equals tgt, returning the canonical triple or nil.
 (def xac-normalize-target-loop ((rows any) (tgt str)) -> any
@@ -1490,9 +1490,9 @@
 (def xac-normalize-target ((tgt str)) -> any
   (xac-normalize-target-loop (xac-target-table) tgt))
 
-;; Human-readable list of the 15 canonical --target triples for diagnostics.
+;; Human-readable list of the 16 canonical --target triples for diagnostics.
 (def xac-target-expected-msg () -> str
-  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, aarch64-none, aarch64-apple-none, x86-64-alienos, or aarch64-alienos")
+  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, aarch64-none, aarch64-apple-none, x86-64-alienos, aarch64-alienos, or wasm32-none")
 
 ;; Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 (def xac-take-target ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1533,11 +1533,10 @@
   (or (equal (get opts "target") "wasm32-unknown-unknown")
       (equal (get opts "target") "wasm32-wasi")))
 
-;; Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none, aarch64-none, or aarch64-apple-none).
+;; Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none, aarch64-none, aarch64-apple-none, or wasm32-none).
 (def xac-freestanding-target-p ((opts xac-Opts)) -> bool
-  (or (equal (get opts "target") "x86-64-none")
-      (equal (get opts "target") "aarch64-none")
-      (equal (get opts "target") "aarch64-apple-none")))
+  (let ((t0 (get opts "target")))
+    (or (equal t0 "x86-64-none") (equal t0 "aarch64-none") (equal t0 "aarch64-apple-none") (equal t0 "wasm32-none"))))
 
 ;; Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
 ;; -import-memory/-min-pages/-max-pages/-stack-size) is set.

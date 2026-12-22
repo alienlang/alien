@@ -46,14 +46,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install optional host tools (clang/LLVM, qemu-aarch64, node)
+      - name: Install optional host tools (clang/LLVM/lld, qemu-aarch64, node)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential bubblewrap clang llvm qemu-user strace
+          sudo apt-get install -y -qq build-essential bubblewrap clang lld llvm qemu-user strace
           ./tools/scripts/setup-deps.sh --check || true
-          # The Apple / Android suites resolve these through PATH (llvm-nm, llvm-nm-18, /usr/bin, /opt/llvm/bin).
+          # The Apple / Android / Wasm32 suites resolve these through PATH (llvm-nm, wasm-ld/ld.lld, versioned -18..-22, /usr/bin, /opt/llvm/bin).
           command -v qemu-aarch64 && command -v clang && command -v node && node -v
           command -v llvm-nm || command -v llvm-nm-18
+          command -v wasm-ld || command -v ld.lld
           ndk=''
           usable_ndk() {
             [ -d "$1" ] && [ -x "$1/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]
