@@ -1,0 +1,698 @@
+;;; Pure, zero-alloc, bounded 2-pass linear O(n) XZ v1.0.4 Stream Header/Footer, Exact IEEE CRC-32,
+;;; Forward LZMA2 Chunk-Header Walk, Lockstep Index, Block Header / Filter Chain & Stream Padding
+;;; Anti-CVE Checked Codec + Canonical Uncompressed-LZMA2 Single-Block Encoder
+;;; (`--caps none --strict-types`, ZERO imports).
+;;; Honest Scope: validates XZ v1.0.4 Stream Header (magic, flags, check type, exact CRC-32),
+;;; every Block forward (Header CRC-32, flags, 1..4 filters with final LZMA2 0x21 + dict cap,
+;;; Delta 0x03, BCJ 0x04..0x09 with s5.3.2 start_offset alignment, forward LZMA2 chunk-header
+;;; walk without range decoding, header/block pad, optional size cross-checks), Index (VLI bounds,
+;;; record count, bomb caps, pad, exact CRC-32), Stream Footer (magic, matching flags, exact
+;;; Backward_Size, exact CRC-32), Stream Padding (4B-aligned zeros + trailing policy), AND Pass-2
+;;; lockstep Block-vs-Index record verification. XZ 5.4+ filters ARM64 (0x0A) and RISC-V (0x0B)
+;;; are intentionally rejected under XZ File Format v1.0.4 (-8). Full LZMA2 range-decoder
+;;; decompression and SHA-256/CRC-64 payload checks remain in `lib/xz.aln`.
+;;; Errors (-1..-12): -1 args/bounds/flags/caps/<10-slot meta (clears 0..len(meta) to -1),
+;;;   -2 Header Magic / <32B / Footer Magic, -3 Header/Footer Flags or CRC-32, -4 Backward_Size/Idx0,
+;;;   -5 Index VLI/pad/len/CRC-32, -6 Index/LZMA2 bomb caps/sum mismatch, -7 Block Header size/flags/VLI/CRC/pad,
+;;;   -8 Filter Chain/BCJ alignment/dict bomb/FORBID-BCJ (BCJ 0x04..0x09 only; Delta 0x03 allowed),
+;;;   -9 LZMA2 chunk framing/Block-Index desync/block pad, -10 REQUIRE-CHECK w/ None,
+;;;   -11 Stream Padding/trailing without ALLOW-TRAILING, -12 undersized dst in encoder (dst untouched).
+;;; Flags (0..7): 1=FLAG-ALLOW-TRAILING, 2=FLAG-REQUIRE-CHECK, 4=FLAG-FORBID-BCJ.
+;;; 10-Slot meta: [0]=rc, [1]=check_type, [2]=block_count, [3]=total_uncomp_bytes,
+;;;   [4]=max_dict_bytes_seen, [5]=index_offset, [6]=footer_end_pos, [7]=check_size,
+;;;   [8]=has_bcj, [9]=flags_seen (1=stream_pad, 2=blk_csize, 4=blk_usize, 8=delta, 16=bcj).
+;;; Clean-room pattern inspired by anthropics/rattle (https://github.com/anthropics/rattle, Apache-2.0).
+(module xz_checked
+  (export xz-flags-valid? xz-meta-new xz-meta-rc xz-crc32 xz-dict-size xz-check-size
+          xz-validate-header-into xz-validate-into xz-validate xz-valid?
+          xz-encode-raw-size xz-encode-raw-check xz-encode-raw-into)
+
+  ;; 1. Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff 0 <= pos <= end <= n for non-negative buffer length n.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+  ;; True iff span [pos, pos + k) fits within [0, n) without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+  ;; Total bounds-checked byte load returning 0 if out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  ;; Total bounds-checked byte store leaving out unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+  ;; Total bounds-checked i64-vec load returning -1 if out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  ;; Total bounds-checked i64-vec store leaving m unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  ;; Zero padding bytes needed to round non-negative x up to a multiple of 4 (0..3).
+  (def- pad4-len ((x i64)) -> i64 (fxand (fx- 4 (fxand x 3)) 3))
+  ;; Read big-endian unsigned 16-bit integer at buf[p..p+2).
+  (def- get-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+  ;; Read little-endian unsigned 32-bit integer at buf[p..p+4).
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+  ;; Write little-endian unsigned 32-bit integer v into dst[p..p+4).
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255))
+                    (+ p 2) (fxand (fxshr v 16) 255)) (+ p 3) (fxand (fxshr v 24) 255)))
+  ;; Write big-endian unsigned 16-bit integer v into dst[p..p+2).
+  (def- put-be16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255)))
+  ;; True when flags only sets known bits 0..2 (0 <= flags <= 7).
+  (def xz-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 7)))
+  ;; Allocate a fresh reusable 10-slot !i64-vec metadata buffer.
+  (def xz-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Read status / next_pos from meta[0] without consuming meta (-1 if < 10 slots).
+  (def xz-meta-rc ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+  ;; Tail-recursively clear all available slots 0..len(meta) to -1.
+  (def- clear-short-meta ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+  ;; Overwrite all 10 metadata slots cleanly in-place (clears < 10-slot meta to -1).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (let ((ml (i64-vec-len meta)))
+      (if (< ml 10)
+        (clear-short-meta meta 0 (if (< ml 0) 0 ml))
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5 s5) 6 s6) 7 s7) 8 s8) 9 s9))))
+  ;; Record negative error code err in meta[0] and clear stale slots meta[1..9] to -1.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Pure Zero-Alloc Branchless IEEE CRC-32 & XZ Primitives
+  ;; Branchless 1-byte IEEE CRC-32 step using the exact 8-bit GF(2) reflected basis for 0xEDB88320.
+  (def- crc32-step-byte ((c i64) (b i64)) -> i64
+    (let* ((x (fxand (fxxor c b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 1996959894))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 3993919788))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 124634137))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 249268274))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 498536548))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 997073096))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 1994146192))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 3988292384))
+           (t0 (fxxor (fxxor m0 m1) (fxxor m2 m3)))
+           (t1 (fxxor (fxxor m4 m5) (fxxor m6 m7))))
+      (fxxor (fxshr c 8) (fxxor t0 t1))))
+  ;; Tail-recursive zero-alloc branchless IEEE CRC-32 loop over buf[i..end).
+  (def- crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (fxxor c 4294967295))
+      ((<= rem 0) (fxxor c 4294967295))
+      (t (crc32-loop buf (+ i 1) end (crc32-step-byte c (get-u8 buf i)) (- rem 1)))))
+  ;; Compute IEEE 802.3 CRC-32 over buf[pos..pos+clen), or -1 on invalid span.
+  (def xz-crc32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos clen)) -1 (crc32-loop buf pos (+ pos clen) 4294967295 clen)))
+  ;; Map XZ Check Type ID to byte length ({0->0, 1->4, 4->8, 10->32}), or -1 if unsupported.
+  (def xz-check-size ((check-type i64)) -> i64
+    (cond ((= check-type 0) 0) ((= check-type 1) 4) ((= check-type 4) 8) ((= check-type 10) 32) (t -1)))
+  ;; Decode LZMA2 dictionary size property byte (0..40) per XZ v1.0.4 s5.3.1, or -1 if invalid.
+  (def xz-dict-size ((prop i64)) -> i64
+    (cond ((or (< prop 0) (> prop 40)) -1) ((= prop 40) 4294967295)
+          (t (fxshl (fx+ 2 (fxand prop 1)) (fx+ 11 (fxshr prop 1))))))
+  ;; True iff buf[i..end) contains only zero bytes.
+  (def- zeros-range? ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) (>= i end)) ((>= i end) t) ((not (= (get-u8 buf i) 0)) nil)
+          (t (zeros-range? buf (+ i 1) end (- rem 1)))))
+  ;; Bounds-checked wrapper verifying buf[p..end) is all zero bytes.
+  (def- zeros-ok? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (if (or (< p 0) (> p end) (> end (u8-vec-len buf))) nil (zeros-range? buf p end (- end p))))
+  ;; Decode XZ VLI next cursor (> p) at buf[p..end), rejecting truncation, > 9B, non-minimal, or >= 2^60.
+  (def- vli-next ((buf &u8-vec) (p i64) (end i64) (step i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((or (< p 0) (>= p end) (> step 8)) -1)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= step 8) (if (or (>= b 128) (= b 0) (> b 15)) -1 (+ p 1)))
+           ((< b 128) (if (and (= b 0) (> step 0)) -1 (+ p 1)))
+           (t (vli-next buf (+ p 1) end (+ step 1) (- rem 1))))))))
+  ;; Decode XZ VLI value (0 .. 2^60-1) at buf[p..end), returning -1 on any VLI error.
+  (def- vli-val ((buf &u8-vec) (p i64) (end i64) (step i64) (shift i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((or (< p 0) (>= p end) (> step 8)) -1)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= step 8) (if (or (>= b 128) (= b 0) (> b 15)) -1 (fxor acc (fxshl b 56))))
+           ((< b 128) (if (and (= b 0) (> step 0)) -1 (fxor acc (fxshl b shift))))
+           (t (vli-val buf (+ p 1) end (+ step 1) (+ shift 7)
+                       (fxor acc (fxshl (fxand b 127) shift)) (- rem 1))))))))
+
+  ;; 3. Stream Header, Stream Footer & Stream Padding Validation
+  ;; Validate the 12-byte XZ Stream Header at buf[pos..pos+12); returns check_type or -2/-3/-10.
+  (def- check-stream-header ((buf &u8-vec) (pos i64) (flags i64)) -> i64
+    (if (not (and (= (get-u8 buf pos) 253) (= (get-u8 buf (+ pos 1)) 55)
+                  (= (get-u8 buf (+ pos 2)) 122) (= (get-u8 buf (+ pos 3)) 88)
+                  (= (get-u8 buf (+ pos 4)) 90) (= (get-u8 buf (+ pos 5)) 0)))
+      -2
+      (let ((f0 (get-u8 buf (+ pos 6)))
+            (f1 (get-u8 buf (+ pos 7)))
+            (crc (get-le32 buf (+ pos 8))))
+        (cond
+          ((or (not (= f0 0)) (not (= (fxand f1 240) 0)) (< (xz-check-size f1) 0)) -3)
+          ((not (= (xz-crc32 buf (+ pos 6) 2) crc)) -3)
+          ((and (= f1 0) (not (= (fxand flags 2) 0))) -10)
+          (t f1)))))
+  ;; Zero-alloc Stream Header validator populating caller's 10-slot meta (clears < 10 slots to -1).
+  ;; On success sets meta[0]=pos+12, meta[1]=check_type, meta[7]=check_size; on error -1/-2/-3/-10.
+  (def xz-validate-header-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (meta-fail meta -1))
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (not (xz-flags-valid? flags))) (meta-fail meta -1))
+      ((< (- end pos) 12) (meta-fail meta -2))
+      (t
+       (let ((ct (check-stream-header buf pos flags)))
+         (if (< ct 0)
+           (meta-fail meta ct)
+           (meta-write meta (+ pos 12) ct 0 0 0 0 0 (xz-check-size ct) 0 0))))))
+  ;; Count valid 4-byte-aligned zero Stream Padding bytes starting at footer-end up to end.
+  (def- scan-stream-pad ((buf &u8-vec) (k i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) k)
+      ((< (- end k) 4) k)
+      ((zeros-range? buf k (+ k 4) 4) (scan-stream-pad buf (+ k 4) end (- rem 1)))
+      (t k)))
+
+  ;; Scan 4B-aligned zero Stream Padding from k up to end with clamped fuel.
+  (def- scan-stream-pad-from ((buf &u8-vec) (k i64) (end i64)) -> i64
+    (scan-stream-pad buf k end (if (< (- end k) 0) 0 (- end k))))
+
+  ;; 4. Forward LZMA2 Chunk-Header Scanner & Block Filter Chain Validation
+  ;; Parse one non-zero LZMA2 chunk header at buf[cur..end) without range decoding.
+  ;; Returns next_cur (> cur) on valid chunk, or -9 on invalid control byte / lc/lp/pb >= 225 / truncation.
+  (def- lzma2-chunk-next ((buf &u8-vec) (cur i64) (end i64)) -> i64
+    (let ((ctrl (get-u8 buf cur)))
+      (cond
+        ((or (= ctrl 1) (= ctrl 2))
+         (if (< (- end cur) 3)
+           -9
+           (let ((u-len (+ (get-be16 buf (+ cur 1)) 1)))
+             (if (> u-len (- (- end cur) 3)) -9 (+ (+ cur 3) u-len)))))
+        ((>= ctrl 128)
+         (let* ((has-props (>= ctrl 192))
+                (hdr (if has-props 6 5)))
+           (cond
+             ((< (- end cur) hdr) -9)
+             ((and has-props (>= (get-u8 buf (+ cur 5)) 225)) -9)
+             (t
+              (let ((c-len (+ (get-be16 buf (+ cur 3)) 1)))
+                (if (> c-len (- (- end cur) hdr)) -9 (+ (+ cur hdr) c-len)))))))
+        (t -9))))
+  ;; Uncompressed byte count (1..2097152) of a validated non-zero LZMA2 chunk at buf[cur].
+  (def- lzma2-chunk-ulen ((buf &u8-vec) (cur i64)) -> i64
+    (let ((ctrl (get-u8 buf cur)))
+      (if (< ctrl 128)
+        (+ (get-be16 buf (+ cur 1)) 1)
+        (+ (+ (* (fxand ctrl 31) 65536) (get-be16 buf (+ cur 1))) 1))))
+  ;; Walk LZMA2 chunk headers forward from cur (bounded by end) without range decoding.
+  ;; Enforces uncompressed budget rem-u (-6) and chunk header framing (-9).
+  ;; On 0x00 end-of-stream writes meta[0] = next_cur (cur+1) and meta[3] = acc_uncomp.
+  (def- scan-lzma2-chunks ((buf &u8-vec) (cur i64) (end i64) (acc-u i64) (rem-u i64)
+                           (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (meta-fail meta -9))
+      ((>= cur end) (meta-fail meta -9))
+      ((= (get-u8 buf cur) 0) (put-i64 (put-i64 meta 0 (+ cur 1)) 3 acc-u))
+      (t
+       (let ((nxt (lzma2-chunk-next buf cur end)))
+         (if (< nxt 0)
+           (meta-fail meta -9)
+           (let ((u-len (lzma2-chunk-ulen buf cur)))
+             (if (> u-len rem-u)
+               (meta-fail meta -6)
+               (scan-lzma2-chunks buf nxt end (+ acc-u u-len) (- rem-u u-len) (- rem 1) meta))))))))
+  ;; Walk LZMA2 chunk headers forward from dstart to end with clamped fuel.
+  (def- scan-lzma2-from ((buf &u8-vec) (dstart i64) (end i64) (rem-u i64) (meta !i64-vec)) -> !i64-vec
+    (scan-lzma2-chunks buf dstart end 0 rem-u (if (< (- end dstart) 0) 0 (- end dstart)) meta))
+  ;; True iff BCJ filter fid (0x04..0x09) has valid 32-bit LE start_offset alignment per XZ v1.0.4 s5.3.2.
+  ;; x86 (4): any; PPC (5)/ARM (7)/SPARC (9): 4B; ARMThumb (8): 2B; IA64 (6): 16B.
+  (def- bcj-offset-aligned? ((fid i64) (off i64)) -> bool
+    (cond
+      ((= fid 4) t)
+      ((= fid 8) (= (fxand off 1) 0))
+      ((= fid 6) (= (fxand off 15) 0))
+      ((or (= fid 5) (= fid 7) (= fid 9)) (= (fxand off 3) 0))
+      (t nil)))
+  ;; Validate one non-final prefilter (Delta 0x03 or BCJ 0x04..0x09) at buf[cur..hdr-crc).
+  ;; FLAG-FORBID-BCJ (4) rejects BCJ (0x04..0x09) only, allowing Delta (0x03).
+  ;; XZ 5.4+ filters ARM64 (0x0A) and RISC-V (0x0B) are intentionally rejected under XZ v1.0.4 (-8).
+  ;; Returns (next_pos * 4) + tag (tag 1=Delta, 2=BCJ), or -8 on error / alignment / FORBID-BCJ.
+  (def- validate-prefilter ((buf &u8-vec) (cur i64) (hdr-crc i64) (flags i64)) -> i64
+    (let ((fn (vli-next buf cur hdr-crc 0 9)))
+      (if (< fn 0)
+        -8
+        (let ((fid (vli-val buf cur hdr-crc 0 0 0 9))
+              (pn (vli-next buf fn hdr-crc 0 9)))
+          (if (< pn 0)
+            -8
+            (let ((plen (vli-val buf fn hdr-crc 0 0 0 9)))
+              (cond
+                ((> plen (- hdr-crc pn)) -8)
+                ((and (= fid 3) (= plen 1)) (+ (* (+ pn 1) 4) 1))
+                ((and (>= fid 4) (<= fid 9))
+                 (cond
+                   ((not (= (fxand flags 4) 0)) -8)
+                   ((= plen 0) (+ (* pn 4) 2))
+                   ((and (= plen 4) (bcj-offset-aligned? fid (get-le32 buf pn)))
+                    (+ (* (+ pn 4) 4) 2))
+                   (t -8)))
+                (t -8))))))))
+  ;; Validate final LZMA2 (0x21) filter at buf[cur..hdr-crc) and write meta[0,4,8,9] once.
+  (def- validate-lzma2-final ((buf &u8-vec) (cur i64) (hdr-crc i64) (max-dict i64)
+                               (max-d i64) (has-b i64) (fseen i64) (meta !i64-vec)) -> !i64-vec
+    (let ((fn (vli-next buf cur hdr-crc 0 9)))
+      (if (< fn 0)
+        (meta-fail meta -8)
+        (let ((fid (vli-val buf cur hdr-crc 0 0 0 9))
+              (pn (vli-next buf fn hdr-crc 0 9)))
+          (if (< pn 0)
+            (meta-fail meta -8)
+            (let ((plen (vli-val buf fn hdr-crc 0 0 0 9)))
+              (if (or (not (= fid 33)) (not (= plen 1)) (> 1 (- hdr-crc pn)))
+                (meta-fail meta -8)
+                (let ((dsz (xz-dict-size (get-u8 buf pn))))
+                  (if (or (< dsz 0) (> dsz max-dict))
+                    (meta-fail meta -8)
+                    (let ((nd (if (> dsz max-d) dsz max-d)))
+                      (put-i64 (put-i64 (put-i64 (put-i64 meta 0 (+ pn 1)) 4 nd) 8 has-b) 9 fseen)))))))))))
+  ;; Validate 1..4 filter chain (0..3 prefilters + final LZMA2) without recursion or mid-loop writes.
+  (def- validate-filters ((buf &u8-vec) (cur i64) (hdr-crc i64) (num-f i64) (flags i64)
+                          (max-dict i64) (max-d i64) (has-b i64) (fseen i64) (meta !i64-vec)) -> !i64-vec
+    (if (= num-f 1)
+      (validate-lzma2-final buf cur hdr-crc max-dict max-d has-b fseen meta)
+      (let ((r1 (validate-prefilter buf cur hdr-crc flags)))
+        (if (< r1 0)
+          (meta-fail meta -8)
+          (let ((p1 (fxshr r1 2)) (b1 (if (= (fxand r1 3) 2) 1 has-b))
+                (f1 (fxor fseen (if (= (fxand r1 3) 1) 8 16))))
+            (if (= num-f 2)
+              (validate-lzma2-final buf p1 hdr-crc max-dict max-d b1 f1 meta)
+              (let ((r2 (validate-prefilter buf p1 hdr-crc flags)))
+                (if (< r2 0)
+                  (meta-fail meta -8)
+                  (let ((p2 (fxshr r2 2)) (b2 (if (= (fxand r2 3) 2) 1 b1))
+                        (f2 (fxor f1 (if (= (fxand r2 3) 1) 8 16))))
+                    (if (= num-f 3)
+                      (validate-lzma2-final buf p2 hdr-crc max-dict max-d b2 f2 meta)
+                      (let ((r3 (validate-prefilter buf p2 hdr-crc flags)))
+                        (if (< r3 0)
+                          (meta-fail meta -8)
+                          (validate-lzma2-final buf (fxshr r3 2) hdr-crc max-dict max-d
+                                                (if (= (fxand r3 3) 2) 1 b2)
+                                                (fxor f2 (if (= (fxand r3 3) 1) 8 16)) meta)))))))))))))
+
+  ;; 5. Pass-1 Forward Block Walk, Index/Footer & Pass-2 Lockstep Verification
+  ;; Validate one XZ Block forward at buf[bcur..end): Block Header, filter chain, LZMA2 chunks,
+  ;; optional Compressed_Size/Uncompressed_Size cross-check, Block Padding, and Check span.
+  ;; Returns meta[0] = next_bcur and meta[3] = block_uncomp_len on success.
+  (def- validate-block-fwd ((buf &u8-vec) (bcur i64) (end i64) (check-sz i64) (flags i64)
+                            (max-dict i64) (rem-u i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((b0 (get-u8 buf bcur))
+           (hsz (* (+ b0 1) 4))
+           (hcrc (+ bcur (- hsz 4))))
+      (if (or (= b0 0) (> hsz (- end bcur))
+              (not (= (xz-crc32 buf bcur (- hsz 4)) (get-le32 buf hcrc))))
+        (meta-fail meta -7)
+        (let* ((bf (get-u8 buf (+ bcur 1)))
+               (num-f (+ (fxand bf 3) 1))
+               (has-c (not (= (fxand bf 64) 0)))
+               (has-u (not (= (fxand bf 128) 0))))
+          (if (not (= (fxand bf 60) 0))
+            (meta-fail meta -7)
+            (let* ((p0 (+ bcur 2))
+                   (c-next (if has-c (vli-next buf p0 hcrc 0 9) p0))
+                   (c-val (if has-c (vli-val buf p0 hcrc 0 0 0 9) -1)))
+              (if (or (< c-next 0) (and has-c (<= c-val 0)))
+                (meta-fail meta -7)
+                (let* ((u-next (if has-u (vli-next buf c-next hcrc 0 9) c-next))
+                       (u-val (if has-u (vli-val buf c-next hcrc 0 0 0 9) -1)))
+                  (if (< u-next 0)
+                    (meta-fail meta -7)
+                    (let* ((fseen (fxor (get-i64 meta 9) (fx+ (if has-c 2 0) (if has-u 4 0))))
+                           ((m1 !i64-vec) (validate-filters buf u-next hcrc num-f flags max-dict
+                                                            (get-i64 meta 4) (get-i64 meta 8) fseen meta))
+                           (fend (xz-meta-rc m1)))
+                      (cond
+                        ((< fend 0) m1)
+                        ((not (zeros-ok? buf fend hcrc)) (meta-fail m1 -7))
+                        (t
+                         (let* ((dstart (+ bcur hsz))
+                                ((m2 !i64-vec) (scan-lzma2-from buf dstart end rem-u m1))
+                                (dend (xz-meta-rc m2)))
+                           (if (< dend 0)
+                             m2
+                             (let* ((comp-len (- dend dstart))
+                                    (uncomp-len (get-i64 m2 3))
+                                    (bpad (pad4-len (+ hsz comp-len)))
+                                    (tail-sz (+ bpad check-sz)))
+                               (if (or (and has-c (not (= c-val comp-len)))
+                                       (and has-u (not (= u-val uncomp-len)))
+                                       (> tail-sz (- end dend))
+                                       (not (zeros-ok? buf dend (+ dend bpad))))
+                                 (meta-fail m2 -9)
+                                 (put-i64 m2 0 (+ dend tail-sz))))))))))))))))))
+  ;; Pass 1: walk all Blocks forward from p until buf[p] == 0x00 (exact Index offset).
+  ;; On success writes meta[0]=idx_off, meta[2]=blocks_seen, meta[3]=tot_uncomp.
+  (def- scan-blocks-fwd ((buf &u8-vec) (p i64) (end i64) (blocks-seen i64) (tot-u i64)
+                         (max-blocks i64) (max-u i64) (check-sz i64) (flags i64)
+                         (max-dict i64) (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (meta-fail meta -4))
+      ((>= p end) (meta-fail meta -4))
+      ((= (get-u8 buf p) 0) (put-i64 (put-i64 (put-i64 meta 0 p) 2 blocks-seen) 3 tot-u))
+      ((>= blocks-seen max-blocks) (meta-fail meta -6))
+      (t
+       (let* (((m1 !i64-vec) (validate-block-fwd buf p end check-sz flags max-dict (- max-u tot-u) meta))
+              (nxt (xz-meta-rc m1)))
+         (if (< nxt 0)
+           m1
+           (scan-blocks-fwd buf nxt end (+ blocks-seen 1) (+ tot-u (get-i64 m1 3))
+                            max-blocks max-u check-sz flags max-dict (- rem 1) m1))))))
+  ;; Walk all Blocks forward from bstart to end with clamped fuel.
+  (def- scan-blocks-from ((buf &u8-vec) (bstart i64) (end i64) (max-blocks i64) (max-u i64)
+                          (check-sz i64) (flags i64) (max-dict i64) (meta !i64-vec)) -> !i64-vec
+    (scan-blocks-fwd buf bstart end 0 0 max-blocks max-u check-sz flags max-dict
+                     (if (< (- end bstart) 0) 0 (- end bstart)) meta))
+  ;; Walk record_count Index records at buf[cur..end), verifying VLI syntax (-5) and bomb
+  ;; caps (-6): unpadded >= 5, sum_padded == avail, total_uncomp <= max-uncomp (overflow-safe).
+  ;; Writes total_uncomp into meta[3] and final record cursor into meta[0] on success.
+  (def- scan-index-records ((buf &u8-vec) (cur i64) (end i64) (rem-rec i64)
+                            (avail i64) (sum-pad i64) (tot-u i64) (max-u i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem-rec 0))
+    (decreases rem-rec)
+    (if (<= rem-rec 0)
+      (if (not (= sum-pad avail))
+        (meta-fail meta -6)
+        (put-i64 (put-i64 meta 0 cur) 3 tot-u))
+      (let ((n1 (vli-next buf cur end 0 9)))
+        (if (< n1 0)
+          (meta-fail meta -5)
+          (let ((unp (vli-val buf cur end 0 0 0 9))
+                (n2 (vli-next buf n1 end 0 9)))
+            (if (< n2 0)
+              (meta-fail meta -5)
+              (let ((unc (vli-val buf n1 end 0 0 0 9)))
+                (if (or (< unp 5) (> unp avail))
+                  (meta-fail meta -6)
+                  (let ((pad-sz (+ unp (pad4-len unp))))
+                    (if (or (> pad-sz (- avail sum-pad)) (> unc (- max-u tot-u)))
+                      (meta-fail meta -6)
+                      (scan-index-records buf n2 end (- rem-rec 1)
+                                          avail (+ sum-pad pad-sz) (+ tot-u unc) max-u meta)))))))))))
+  ;; Validate Index at exact idx-off, Stream Footer at exact foot-off, and Stream Padding.
+  ;; On success writes meta[0]=first_rec_off, meta[5]=idx_off, meta[6]=fend, meta[9]|=spad_bit.
+  ;; Validate Stream Footer at exact foff and 4B-aligned zero Stream Padding up to end.
+  ;; On success writes meta[0]=c-next, meta[5]=idx-off, meta[6]=fend, meta[9]|=spad_bit.
+  (def- validate-footer-fwd ((buf &u8-vec) (end i64) (idx-off i64) (foff i64) (c-next i64)
+                             (ct i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (- end foff) 12) (meta-fail meta -2))
+      ((or (not (= (get-u8 buf (+ foff 10)) 89)) (not (= (get-u8 buf (+ foff 11)) 90)))
+       (meta-fail meta -2))
+      ((or (not (= (get-u8 buf (+ foff 8)) 0)) (not (= (get-u8 buf (+ foff 9)) ct))
+           (not (= (get-le32 buf foff) (xz-crc32 buf (+ foff 4) 6))))
+       (meta-fail meta -3))
+      (t
+       (let ((real-bs (* (+ (get-le32 buf (+ foff 4)) 1) 4))
+             (fend (+ foff 12)))
+         (if (or (< real-bs 8) (not (= real-bs (- foff idx-off))))
+           (meta-fail meta -4)
+           (let* ((next-pos (scan-stream-pad-from buf fend end))
+                  (spad-bit (if (> next-pos fend) 1 0))
+                  (fseen (fxor (get-i64 meta 9) spad-bit)))
+             (if (and (< next-pos end) (= (fxand flags 1) 0))
+               (meta-fail meta -11)
+               (put-i64 (put-i64 (put-i64 (put-i64 meta 0 c-next) 5 idx-off) 6 fend) 9 fseen))))))))
+  ;; Validate Index at exact idx-off, then Stream Footer & Stream Padding via validate-footer-fwd.
+  ;; On success writes meta[0]=first_rec_off, meta[5]=idx-off, meta[6]=fend, meta[9]|=spad_bit.
+  (def- validate-index-and-footer ((buf &u8-vec) (pos i64) (end i64) (idx-off i64)
+                                   (blocks-seen i64) (ct i64) (flags i64) (max-blocks i64)
+                                   (max-uncomp i64) (meta !i64-vec)) -> !i64-vec
+    (if (not (= (get-u8 buf idx-off) 0))
+      (meta-fail meta -4)
+      (let ((c-next (vli-next buf (+ idx-off 1) end 0 9)))
+        (if (< c-next 0)
+          (meta-fail meta -5)
+          (let ((cnt (vli-val buf (+ idx-off 1) end 0 0 0 9)))
+            (cond
+              ((< cnt 0) (meta-fail meta -5))
+              ((> cnt max-blocks) (meta-fail meta -6))
+              ((not (= cnt blocks-seen)) (meta-fail meta -9))
+              (t
+               (let* ((avail (- idx-off (+ pos 12)))
+                      ((m1 !i64-vec) (scan-index-records buf c-next end cnt avail 0 0 max-uncomp meta))
+                      (rec-end (xz-meta-rc m1)))
+                 (if (< rec-end 0)
+                   m1
+                   (let* ((ipad (pad4-len (- rec-end idx-off)))
+                          (crc-pos (+ rec-end ipad))
+                          (foff (+ crc-pos 4)))
+                     (if (or (> foff end) (not (zeros-ok? buf rec-end crc-pos))
+                             (not (= (xz-crc32 buf idx-off (- crc-pos idx-off)) (get-le32 buf crc-pos))))
+                       (meta-fail m1 -5)
+                       (validate-footer-fwd buf end idx-off foff c-next ct flags m1))))))))))))
+  ;; Verify one Block at bcur against one Index record at rcur; returns meta[0]=next_bcur,
+  ;; meta[3]=next_rcur on match, or meta-fail -9 on any LZMA2/Index mismatch.
+  (def- verify-one-block-lockstep ((buf &u8-vec) (bcur i64) (rcur i64) (idx-off i64)
+                                   (crc-pos i64) (check-sz i64) (max-u i64)
+                                   (meta !i64-vec)) -> !i64-vec
+    (let* ((b0 (get-u8 buf bcur))
+           (hsz (* (+ b0 1) 4))
+           (dstart (+ bcur hsz))
+           ((m1 !i64-vec) (scan-lzma2-from buf dstart idx-off max-u meta))
+           (dend (xz-meta-rc m1)))
+      (if (< dend 0)
+        m1
+        (let* ((comp-len (- dend dstart))
+               (uncomp-len (get-i64 m1 3))
+               (n1 (vli-next buf rcur crc-pos 0 9))
+               (unp (vli-val buf rcur crc-pos 0 0 0 9))
+               (n2 (vli-next buf n1 crc-pos 0 9))
+               (unc (vli-val buf n1 crc-pos 0 0 0 9))
+               (exp-unp (+ (+ hsz comp-len) check-sz))
+               (bpad (pad4-len (+ hsz comp-len)))
+               (next-bcur (+ (+ dend bpad) check-sz)))
+          (if (or (not (= unp exp-unp)) (not (= unc uncomp-len)))
+            (meta-fail m1 -9)
+            (put-i64 (put-i64 m1 0 next-bcur) 3 n2))))))
+  ;; Pass 2: verify every Block's exact (hsz + comp_len + check_sz, uncomp_len) against its
+  ;; Index record (unp, unc) in simultaneous O(n) lockstep with zero allocation.
+  (def- verify-blocks-lockstep ((buf &u8-vec) (bcur i64) (rcur i64) (idx-off i64) (crc-pos i64)
+                                (rem-blocks i64) (check-sz i64) (max-u i64)
+                                (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem-blocks 0))
+    (decreases rem-blocks)
+    (if (<= rem-blocks 0)
+      (if (= bcur idx-off) (put-i64 meta 0 0) (meta-fail meta -9))
+      (let* (((m1 !i64-vec) (verify-one-block-lockstep buf bcur rcur idx-off crc-pos check-sz max-u meta))
+             (next-bcur (xz-meta-rc m1)))
+        (if (< next-bcur 0)
+          m1
+          (verify-blocks-lockstep buf next-bcur (get-i64 m1 3) idx-off crc-pos (- rem-blocks 1)
+                                  check-sz max-u m1)))))
+
+  ;; 6. Full Single-Stream Validator Entry Points
+  ;; Core single-stream XZ v1.0.4 validator after initial argument and length checks.
+  (def- validate-stream-core ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                              (max-blocks i64) (max-uncomp i64) (max-dict i64)
+                              (meta !i64-vec)) -> !i64-vec
+    (let ((ct (check-stream-header buf pos flags)))
+      (if (< ct 0)
+        (meta-fail meta ct)
+        (let* ((csz (xz-check-size ct))
+               (bstart (+ pos 12))
+               ((m0 !i64-vec) (meta-write meta 0 ct 0 0 0 0 0 csz 0 0))
+               ((m1 !i64-vec) (scan-blocks-from buf bstart end max-blocks max-uncomp
+                                                csz flags max-dict m0))
+               (idx-off (xz-meta-rc m1)))
+          (if (< idx-off 0)
+            m1
+            (let* ((cnt (get-i64 m1 2))
+                   (tot-u (get-i64 m1 3))
+                   ((m2 !i64-vec) (validate-index-and-footer buf pos end idx-off cnt ct flags
+                                                             max-blocks max-uncomp m1))
+                   (rec0 (xz-meta-rc m2)))
+              (cond
+                ((< rec0 0) m2)
+                ((< cnt 0) (meta-fail m2 -5))
+                (t
+                 (let* ((fend (get-i64 m2 6))
+                        (crc-pos (- fend 16))
+                        (next-pos (scan-stream-pad-from buf fend end))
+                        ((m3 !i64-vec) (verify-blocks-lockstep buf bstart rec0 idx-off crc-pos
+                                                               cnt csz max-uncomp m2)))
+                   (if (< (xz-meta-rc m3) 0)
+                     m3
+                     (put-i64 (put-i64 m3 0 next-pos) 3 tot-u)))))))))))
+  ;; Zero-alloc full XZ v1.0.4 single-stream validator populating caller's 10-slot meta.
+  ;; Validates Stream Header, Footer, Padding, Index, and every Block Header + Filter Chain.
+  ;; On undersized (< 10-slot) meta, clears all available slots 0..len(meta) to -1.
+  (def xz-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                         (max-blocks i64) (max-uncomp-bytes i64) (max-dict-bytes i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (meta-fail meta -1))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (xz-flags-valid? flags))
+           (< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))
+       (meta-fail meta -1))
+      ((< (- end pos) 32) (meta-fail meta -2))
+      (t (validate-stream-core buf pos end flags max-blocks max-uncomp-bytes max-dict-bytes meta))))
+  ;; Convenience full XZ v1.0.4 single-stream validator returning next_pos > 0 or -1..-11.
+  (def xz-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-blocks i64) (max-uncomp-bytes i64) (max-dict-bytes i64)) -> i64
+    (xz-meta-rc (xz-validate-into buf pos end flags max-blocks max-uncomp-bytes max-dict-bytes (xz-meta-new))))
+  ;; Boolean convenience predicate returning true iff xz-validate returns > 0.
+  (def xz-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                  (max-blocks i64) (max-uncomp-bytes i64) (max-dict-bytes i64)) -> bool
+    (> (xz-validate buf pos end flags max-blocks max-uncomp-bytes max-dict-bytes) 0))
+
+  ;; 7. Canonical Pure-Alien Uncompressed-LZMA2 Single-Block XZ v1.0.4 Encoder
+  ;; Exact XZ VLI byte length (1..9) for non-negative v.
+  (def- vli-enc-len ((v i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) acc) ((< v 0) acc) ((< v 128) (+ acc 1))
+          (t (vli-enc-len (fxshr v 7) (+ acc 1) (- rem 1)))))
+  ;; Write non-negative v as an XZ VLI into dst starting at wp.
+  (def- put-vli-loop ((dst !u8-vec) (wp i64) (v i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) dst) ((< v 128) (put-u8 dst wp v))
+          (t (put-vli-loop (put-u8 dst wp (fxor (fxand v 127) 128)) (+ wp 1) (fxshr v 7) (- rem 1)))))
+  ;; Copy n bytes from src[soff..soff+n) into dst[doff..doff+n) (zero-alloc).
+  (def- copy-u8-loop ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) dst) ((>= i n) dst)
+          (t (copy-u8-loop (put-u8 dst (+ doff i) (get-u8 src (+ soff i)))
+                           doff src soff (+ i 1) n (- rem 1)))))
+  ;; Write 0..3 zero padding bytes into dst[wp..wp+k).
+  (def- put-pad-zeros ((dst !u8-vec) (wp i64) (k i64)) -> !u8-vec
+    (cond ((= k 1) (put-u8 dst wp 0))
+          ((= k 2) (put-u8 (put-u8 dst wp 0) (+ wp 1) 0))
+          ((= k 3) (put-u8 (put-u8 (put-u8 dst wp 0) (+ wp 1) 0) (+ wp 2) 0))
+          (t dst)))
+  ;; Exact encoded byte length of canonical uncompressed-LZMA2 single-block XZ stream (CRC-32),
+  ;; or -1 if src-len < 0 or src-len > 1073741824.
+  (def xz-encode-raw-size ((src-len i64)) -> i64
+    (if (or (< src-len 0) (> src-len 1073741824))
+      -1
+      (let* ((chunks (if (= src-len 0) 0 (fxshr (fx+ src-len 65535) 16)))
+             (lzma-len (+ (+ src-len (* chunks 3)) 1))
+             (bpad (pad4-len lzma-len))
+             (unp (+ 16 lzma-len))
+             (ibody (+ (+ 2 (vli-enc-len unp 0 9)) (vli-enc-len src-len 0 9)))
+             (idx-len (+ (+ ibody (pad4-len ibody)) 4)))
+        (+ (+ (+ 40 lzma-len) bpad) idx-len))))
+  ;; Pre-validate xz-encode-raw-into args and dst[wp..dst-len) capacity.
+  ;; Returns exact encoded size on success, -1 on invalid args/bounds, or -12 on undersized dst.
+  (def xz-encode-raw-check ((src-len i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (xz-encode-raw-size src-len)))
+      (cond
+        ((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+        ((< (- dst-len wp) sz) -12)
+        (t sz))))
+  ;; Write uncompressed LZMA2 chunks (0x01 first, 0x02 rest, <= 65536 B each) + 0x00 end marker.
+  (def- write-lzma2-raw-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (soff i64)
+                              (left i64) (first bool) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (put-u8 dst wp 0))
+      ((<= left 0) (put-u8 dst wp 0))
+      (t
+       (let* ((clen (if (> left 65536) 65536 left))
+              (ctrl (if first 1 2))
+              ((d0 !u8-vec) (put-be16 (put-u8 dst wp ctrl) (+ wp 1) (- clen 1)))
+              ((d1 !u8-vec) (copy-u8-loop d0 (+ wp 3) src soff 0 clen clen)))
+         (write-lzma2-raw-loop d1 (+ (+ wp 3) clen) src (+ soff clen) (- left clen) nil (- rem 1))))))
+  ;; Feed VLI encoding of non-negative v into running CRC-32 state c.
+  (def- crc32-vli ((c i64) (v i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) c) ((< v 128) (crc32-step-byte c v))
+          (t (crc32-vli (crc32-step-byte c (fxor (fxand v 127) 128)) (fxshr v 7) (- rem 1)))))
+  ;; Feed 0..3 zero padding bytes into running CRC-32 state c.
+  (def- crc32-pad ((c i64) (k i64)) -> i64
+    (cond ((= k 1) (crc32-step-byte c 0))
+          ((= k 2) (crc32-step-byte (crc32-step-byte c 0) 0))
+          ((= k 3) (crc32-step-byte (crc32-step-byte (crc32-step-byte c 0) 0) 0))
+          (t c)))
+  ;; Write fixed 12-byte Stream Header (CRC-32) + 12-byte Block Header (LZMA2 dict=4096 B).
+  (def- write-xz-headers ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((hc1 (fxxor (crc32-step-byte (crc32-step-byte 4294967295 0) 1) 4294967295))
+           (hc2 (fxxor (crc32-pad (crc32-step-byte (crc32-step-byte (crc32-step-byte
+                         (crc32-step-byte (crc32-step-byte 4294967295 2) 0) 33) 1) 0) 3) 4294967295))
+           ((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 253) (+ wp 1) 55)
+                                                         (+ wp 2) 122) (+ wp 3) 88) (+ wp 4) 90) (+ wp 5) 0))
+           ((d1 !u8-vec) (put-le32 (put-u8 (put-u8 d0 (+ wp 6) 0) (+ wp 7) 1) (+ wp 8) hc1))
+           (bp (+ wp 12))
+           ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d1 bp 2) (+ bp 1) 0)
+                                                 (+ bp 2) 33) (+ bp 3) 1) (+ bp 4) 0))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 d2 (+ bp 5) 0) (+ bp 6) 0) (+ bp 7) 0)))
+      (put-le32 d3 (+ bp 8) hc2)))
+  ;; Zero-alloc canonical XZ v1.0.4 single-block encoder into caller-owned dst[wp..).
+  ;; Uses uncompressed LZMA2 chunks (0x01/0x02 + BE16 len-1 + raw + 0x00) and Check Type 1 (CRC-32).
+  ;; Leaves dst completely untouched on any invalid argument (-1) or undersized dst (-12).
+  (def xz-encode-raw-into ((src &u8-vec) (src-off i64) (src-len i64)
+                           (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len src) src-off src-len))
+            (< (xz-encode-raw-check src-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* ((chunks (if (= src-len 0) 0 (fxshr (fx+ src-len 65535) 16)))
+             (lzma-len (+ (+ src-len (* chunks 3)) 1))
+             (bpad (pad4-len lzma-len))
+             (unp (+ 16 lzma-len))
+             (u-vlen (vli-enc-len unp 0 9))
+             (s-vlen (vli-enc-len src-len 0 9))
+             (ibody (fx+ (fx+ 2 u-vlen) s-vlen))
+             (ipad (pad4-len ibody))
+             (idx-len (fx+ (fx+ ibody ipad) 4))
+             (bs-raw (fx- (fxshr idx-len 2) 1))
+             (payload-crc (xz-crc32 src src-off src-len))
+             (ic0 (crc32-step-byte (crc32-step-byte 4294967295 0) 1))
+             (icrc (fxxor (crc32-pad (crc32-vli (crc32-vli ic0 unp 9) src-len 9) ipad) 4294967295))
+             (fc0 (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte 4294967295 (fxand bs-raw 255))
+                                                                     (fxand (fxshr bs-raw 8) 255))
+                                                    (fxand (fxshr bs-raw 16) 255))
+                                   (fxand (fxshr bs-raw 24) 255)))
+             (fcrc (fxxor (crc32-step-byte (crc32-step-byte fc0 0) 1) 4294967295))
+             ((d0 !u8-vec) (write-xz-headers dst wp))
+             ((d1 !u8-vec) (write-lzma2-raw-loop d0 (+ wp 24) src src-off src-len t 16385))
+             (p-pad (+ (+ wp 24) lzma-len))
+             ((d2 !u8-vec) (put-le32 (put-pad-zeros d1 p-pad bpad) (+ p-pad bpad) payload-crc))
+             (ioff (+ (+ p-pad bpad) 4))
+             ((d3 !u8-vec) (put-u8 (put-u8 d2 ioff 0) (+ ioff 1) 1))
+             ((d4 !u8-vec) (put-vli-loop (put-vli-loop d3 (+ ioff 2) unp 9) (+ (+ ioff 2) u-vlen) src-len 9))
+             ((d5 !u8-vec) (put-le32 (put-pad-zeros d4 (+ ioff ibody) ipad) (+ (+ ioff ibody) ipad) icrc))
+             (foff (+ ioff idx-len))
+             ((d6 !u8-vec) (put-le32 (put-le32 d5 foff fcrc) (+ foff 4) bs-raw))
+             ((d7 !u8-vec) (put-u8 (put-u8 d6 (+ foff 8) 0) (+ foff 9) 1)))
+        (put-u8 (put-u8 d7 (+ foff 10) 89) (+ foff 11) 90)))))

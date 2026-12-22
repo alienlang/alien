@@ -3742,6 +3742,9 @@
     (vec "Bzip2CheckedExtracted" 'extracted "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean"
          "lib/bzip2_checked.aln"
          "@manifest:bench/verify/bzip2_checked/bzip2_roots.txt")
+    (vec "XzCheckedExtracted" 'extracted "bench/verify/xz_checked/XzCheckedExtracted.lean"
+         "lib/xz_checked.aln"
+         "@manifest:bench/verify/xz_checked/xz_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11599,6 +11602,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict bzip2_checked Init-only allowlist")))
          ((null (member "Bzip2CheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import Bzip2CheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "XzCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "XzCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict xz_checked Init-only allowlist")))
+         ((null (member "XzCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import XzCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
