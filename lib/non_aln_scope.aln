@@ -1,0 +1,272 @@
+;;; lib/non_aln_scope.aln -- Shared pure non-.aln source/script/shebang classifier for check_pre_push and Perf-Guard.
+;;;
+;;; Zero imports outside lib/ so .githooks/ `git archive -- lib tools/scripts/check_pre_push.aln` stays self-contained.
+(module non_aln_scope
+  (export ascii-lower non-aln-code-exts non-aln-code-ext-p shebang-non-aln-p frozen-vendor-build-path-p)
+  (import str :as s)
+
+  ;; Lowercases one ASCII byte ('A'..'Z' -> 'a'..'z').
+  (def- lc-byte ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s[i..n) in O(N) using !strbuf.
+  (def- ascii-lower-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (ascii-lower-loop s0 (fx+ i 1) n (strbuf-push-byte! sb (lc-byte (at s0 i))))))
+
+  ;; Returns an ASCII-lowercased copy of s0 in O(N).
+  (def ascii-lower ((s0 str)) -> str (ascii-lower-loop s0 0 (len s0) (strbuf-new (len s0))))
+
+  ;; Canonical 93-extension list of convertible non-.aln source, script, assembly, shader, IR, build-script, and web-code files (lowercase).
+  (def non-aln-code-exts () -> (list str)
+    (list ".c" ".h" ".inc" ".inl" ".hh" ".hxx" ".cxx" ".cpp" ".cc" ".hpp" ".c++" ".ino" ".tpp" ".ipp" ".ixx"
+          ".cu" ".cuh" ".ptx" ".metal" ".wgsl" ".glsl" ".hlsl" ".vert" ".frag" ".comp" ".geom" ".cl"
+          ".m" ".mm" ".swift" ".java" ".kt" ".kts" ".cs" ".scala" ".dart" ".rs" ".go" ".zig" ".nim" ".d"
+          ".erl" ".ex" ".exs" ".hs" ".ml" ".mli" ".f90" ".f95" ".r" ".jl"
+          ".py" ".pyw" ".sh" ".bash" ".zsh" ".fish" ".ksh" ".csh" ".tcsh" ".ps1" ".bat" ".cmd"
+          ".rb" ".pl" ".lua" ".php" ".tcl" ".awk" ".sed" ".mk" ".cmake" ".groovy" ".gradle"
+          ".js" ".mjs" ".cjs" ".ts" ".mts" ".cts" ".jsx" ".tsx" ".vue" ".svelte"
+          ".s" ".asm" ".sx" ".wat" ".wast" ".ll" ".html" ".htm" ".xhtml"))
+
+  ;; Scans backwards from i for the last '.' in path strictly after the last '/', returning its index or -1.
+  (def- last-ext-dot ((p str) (i i64)) -> i64
+    (cond ((fx< i 0) -1)
+      ((fx= (at p i) 47) -1)
+      ((fx= (at p i) 46) i)
+      (t (last-ext-dot p (fx- i 1)))))
+
+  ;; Zero-allocation case-insensitive slice compare: true when lowercase p[d+i..d+m) equals lowercase literal lit[i..m).
+  (def- ext-eq-p ((p str) (d i64) (lit str) (i i64) (m i64)) -> bool
+    (cond ((fx>= i m) t)
+      ((fx= (lc-byte (at p (fx+ d i))) (at lit i)) (ext-eq-p p d lit (fx+ i 1) m))
+      (t nil)))
+
+  ;; Zero-alloc O(1) dispatch for 2-byte extensions (".x").
+  (def- ext2-p ((c1 i64)) -> bool
+    (or (fx= c1 99) (fx= c1 100) (fx= c1 104) (fx= c1 109) (fx= c1 114) (fx= c1 115)))
+
+  ;; Zero-alloc O(1) dispatch for 3-byte extensions (".xx"), <= 4 compares per bucket.
+  (def- ext3-p ((p str) (d i64) (c1 i64)) -> bool
+    (cond
+      ((fx= c1 99) (or (ext-eq-p p d ".cc" 2 3) (ext-eq-p p d ".cl" 2 3) (ext-eq-p p d ".cs" 2 3) (ext-eq-p p d ".cu" 2 3)))
+      ((fx= c1 101) (ext-eq-p p d ".ex" 2 3))
+      ((fx= c1 103) (ext-eq-p p d ".go" 2 3))
+      ((fx= c1 104) (or (ext-eq-p p d ".hh" 2 3) (ext-eq-p p d ".hs" 2 3)))
+      ((fx= c1 106) (or (ext-eq-p p d ".jl" 2 3) (ext-eq-p p d ".js" 2 3)))
+      ((fx= c1 107) (ext-eq-p p d ".kt" 2 3))
+      ((fx= c1 108) (ext-eq-p p d ".ll" 2 3))
+      ((fx= c1 109) (or (ext-eq-p p d ".mk" 2 3) (ext-eq-p p d ".ml" 2 3) (ext-eq-p p d ".mm" 2 3)))
+      ((fx= c1 112) (or (ext-eq-p p d ".pl" 2 3) (ext-eq-p p d ".py" 2 3)))
+      ((fx= c1 114) (or (ext-eq-p p d ".rb" 2 3) (ext-eq-p p d ".rs" 2 3)))
+      ((fx= c1 115) (or (ext-eq-p p d ".sh" 2 3) (ext-eq-p p d ".sx" 2 3)))
+      ((fx= c1 116) (ext-eq-p p d ".ts" 2 3))
+      (t nil)))
+
+  ;; Zero-alloc O(1) dispatch for 4-byte extensions (".xxx"), <= 4 compares per bucket.
+  (def- ext4-p ((p str) (d i64) (c1 i64)) -> bool
+    (cond
+      ((fx= c1 97) (or (ext-eq-p p d ".asm" 2 4) (ext-eq-p p d ".awk" 2 4)))
+      ((fx= c1 98) (ext-eq-p p d ".bat" 2 4))
+      ((fx= c1 99) (if (fx<= (lc-byte (at p (fx+ d 2))) 112)
+                     (or (ext-eq-p p d ".c++" 2 4) (ext-eq-p p d ".cjs" 2 4) (ext-eq-p p d ".cmd" 2 4) (ext-eq-p p d ".cpp" 2 4))
+                     (or (ext-eq-p p d ".csh" 2 4) (ext-eq-p p d ".cts" 2 4) (ext-eq-p p d ".cuh" 2 4) (ext-eq-p p d ".cxx" 2 4))))
+      ((fx= c1 101) (or (ext-eq-p p d ".erl" 2 4) (ext-eq-p p d ".exs" 2 4)))
+      ((fx= c1 102) (or (ext-eq-p p d ".f90" 2 4) (ext-eq-p p d ".f95" 2 4)))
+      ((fx= c1 104) (or (ext-eq-p p d ".hpp" 2 4) (ext-eq-p p d ".htm" 2 4) (ext-eq-p p d ".hxx" 2 4)))
+      ((fx= c1 105) (if (fx= (lc-byte (at p (fx+ d 2))) 110)
+                      (or (ext-eq-p p d ".inc" 2 4) (ext-eq-p p d ".inl" 2 4) (ext-eq-p p d ".ino" 2 4))
+                      (or (ext-eq-p p d ".ipp" 2 4) (ext-eq-p p d ".ixx" 2 4))))
+      ((fx= c1 106) (ext-eq-p p d ".jsx" 2 4))
+      ((fx= c1 107) (or (ext-eq-p p d ".ksh" 2 4) (ext-eq-p p d ".kts" 2 4)))
+      ((fx= c1 108) (ext-eq-p p d ".lua" 2 4))
+      ((fx= c1 109) (or (ext-eq-p p d ".mjs" 2 4) (ext-eq-p p d ".mli" 2 4) (ext-eq-p p d ".mts" 2 4)))
+      ((fx= c1 110) (ext-eq-p p d ".nim" 2 4))
+      ((fx= c1 112) (or (ext-eq-p p d ".php" 2 4) (ext-eq-p p d ".ps1" 2 4) (ext-eq-p p d ".ptx" 2 4) (ext-eq-p p d ".pyw" 2 4)))
+      ((fx= c1 115) (ext-eq-p p d ".sed" 2 4))
+      ((fx= c1 116) (or (ext-eq-p p d ".tcl" 2 4) (ext-eq-p p d ".tpp" 2 4) (ext-eq-p p d ".tsx" 2 4)))
+      ((fx= c1 118) (ext-eq-p p d ".vue" 2 4))
+      ((fx= c1 119) (ext-eq-p p d ".wat" 2 4))
+      ((fx= c1 122) (or (ext-eq-p p d ".zig" 2 4) (ext-eq-p p d ".zsh" 2 4)))
+      (t nil)))
+
+  ;; Zero-alloc O(1) dispatch for 5-byte extensions (".xxxx"), <= 2 compares per bucket.
+  (def- ext5-p ((p str) (d i64) (c1 i64)) -> bool
+    (cond
+      ((fx= c1 98) (ext-eq-p p d ".bash" 2 5))
+      ((fx= c1 99) (ext-eq-p p d ".comp" 2 5))
+      ((fx= c1 100) (ext-eq-p p d ".dart" 2 5))
+      ((fx= c1 102) (or (ext-eq-p p d ".fish" 2 5) (ext-eq-p p d ".frag" 2 5)))
+      ((fx= c1 103) (or (ext-eq-p p d ".geom" 2 5) (ext-eq-p p d ".glsl" 2 5)))
+      ((fx= c1 104) (or (ext-eq-p p d ".hlsl" 2 5) (ext-eq-p p d ".html" 2 5)))
+      ((fx= c1 106) (ext-eq-p p d ".java" 2 5))
+      ((fx= c1 116) (ext-eq-p p d ".tcsh" 2 5))
+      ((fx= c1 118) (ext-eq-p p d ".vert" 2 5))
+      ((fx= c1 119) (or (ext-eq-p p d ".wast" 2 5) (ext-eq-p p d ".wgsl" 2 5)))
+      (t nil)))
+
+  ;; Zero-alloc O(1) dispatch for 6-byte and 7-byte extensions, <= 2 compares per bucket.
+  (def- ext67-p ((p str) (d i64) (elen i64) (c1 i64)) -> bool
+    (cond
+      ((fx= elen 6)
+       (cond
+         ((fx= c1 99) (ext-eq-p p d ".cmake" 2 6))
+         ((fx= c1 109) (ext-eq-p p d ".metal" 2 6))
+         ((fx= c1 115) (or (ext-eq-p p d ".scala" 2 6) (ext-eq-p p d ".swift" 2 6)))
+         ((fx= c1 120) (ext-eq-p p d ".xhtml" 2 6))
+         (t nil)))
+      ((fx= c1 103) (or (ext-eq-p p d ".gradle" 2 7) (ext-eq-p p d ".groovy" 2 7)))
+      ((fx= c1 115) (ext-eq-p p d ".svelte" 2 7))
+      (t nil)))
+
+  ;; True when path has any of the 93 convertible non-.aln code/script/assembly/shader/html extensions (case-insensitive, zero-alloc O(len(ext))).
+  (def non-aln-code-ext-p ((path str)) -> bool
+    (let* ((n (len path)) (d (last-ext-dot path (fx- n 1))) (elen (if (fx>= d 0) (fx- n d) 0)))
+      (if (or (fx< elen 2) (fx> elen 7)) nil
+        (let ((c1 (lc-byte (at path (fx+ d 1)))))
+          (cond ((fx= elen 2) (ext2-p c1))
+            ((fx= elen 3) (ext3-p path d c1))
+            ((fx= elen 4) (ext4-p path d c1))
+            ((fx= elen 5) (ext5-p path d c1))
+            (t (ext67-p path d elen c1)))))))
+
+  ;; Zero-alloc exact byte comparison of slice `s0[off..n)` against literal `lit`.
+  (def- slice-eq-loop ((s0 str) (off i64) (lit str) (i i64) (ll i64)) -> bool
+    (cond ((fx>= i ll) t)
+      ((fx= (at s0 (fx+ off i)) (at lit i)) (slice-eq-loop s0 off lit (fx+ i 1) ll))
+      (t nil)))
+
+  (def- slice-eq-p ((s0 str) (off i64) (n i64) (lit str)) -> bool
+    (let ((ll (len lit))) (and (fx= (fx- n off) ll) (slice-eq-loop s0 off lit 0 ll))))
+
+  ;; Zero-alloc prefix check of slice `s0[off..n)` against literal `pfx`.
+  (def- slice-pfx-p ((s0 str) (off i64) (n i64) (pfx str)) -> bool
+    (let ((pl (len pfx))) (and (fx>= (fx- n off) pl) (slice-eq-loop s0 off pfx 0 pl))))
+
+  ;; Zero-alloc check that basename of slice `s0[off..n)` (component after last '/') equals literal `lit`.
+  (def- base-eq-at-loop ((s0 str) (off i64) (i i64) (n i64) (lit str)) -> bool
+    (cond ((fx< i off) (slice-eq-p s0 off n lit))
+      ((fx= (at s0 i) 47) (slice-eq-p s0 (fx+ i 1) n lit))
+      (t (base-eq-at-loop s0 off (fx- i 1) n lit))))
+
+  (def- base-eq-at-p ((s0 str) (off i64) (n i64) (lit str)) -> bool
+    (and (fx< off n) (base-eq-at-loop s0 off (fx- n 1) n lit)))
+
+  ;; True when byte b is ASCII space or horizontal tab.
+  (def- hws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; Bounded EOL search for `#!` line 1: scans strictly for LF (10) or EOF within `<= 256` bytes (Linux BINPRM_BUF_SIZE). Only trims ONE trailing CR (13) immediately before LF (true CRLF); fails closed (`-1`) if line 1 exceeds 256 bytes before LF/EOF OR contains any bare CR (13) not immediately followed by LF.
+  (def- find-shebang-eol ((s0 str) (i i64) (limit i64) (n i64)) -> i64
+    (cond ((fx>= i n) i)
+      ((fx= (at s0 i) 10) i)
+      ((fx>= i limit) -1)
+      ((fx= (at s0 i) 13)
+       (if (and (fx< (fx+ i 1) n) (fx= (at s0 (fx+ i 1)) 10)) i -1))
+      (t (find-shebang-eol s0 (fx+ i 1) limit n))))
+
+  ;; Advances from i to first space/tab or n.
+  (def- scan-non-hws ((s0 str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n)
+      ((hws-p (at s0 i)) i)
+      (t (scan-non-hws s0 (fx+ i 1) n))))
+
+  ;; Splits bounded line s0[i..n) on ASCII space/tab into non-empty tokens in O(N).
+  (def- split-hws ((s0 str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (cond ((fx>= i n) (reverse acc))
+      ((hws-p (at s0 i)) (split-hws s0 (fx+ i 1) n acc))
+      (t (let ((e (scan-non-hws s0 i n))) (split-hws s0 e n (cons (sub s0 i e) acc))))))
+
+  ;; True when byte b is an ASCII identifier char [A-Za-z0-9_].
+  (def- env-ident-char-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+  ;; True when s0[i..n) contains no env -S metachars (quotes, backslash, '$').
+  (def- safe-env-val-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (at s0 i)))
+        (if (or (fx= b 34) (fx= b 39) (fx= b 92) (fx= b 36)) nil (safe-env-val-p s0 (fx+ i 1) n)))))
+
+  (def- safe-env-name-p ((s0 str) (i i64) (eq-i i64)) -> bool
+    (cond ((fx>= i eq-i) t)
+      ((env-ident-char-p (at s0 i)) (safe-env-name-p s0 (fx+ i 1) eq-i))
+      (t nil)))
+
+  ;; True when slice t0[off..n) is a plain unquoted `NAME=VAL` env assignment safe to skip before the command token (zero allocation).
+  (def- safe-env-assign-at-p ((t0 str) (off i64) (n i64)) -> bool
+    (let ((eq-i (bytes-find-byte-in t0 off n 61)))
+      (if (fx<= eq-i off) nil
+        (let ((b0 (at t0 off)))
+          (and (or (and (fx>= b0 65) (fx<= b0 90)) (and (fx>= b0 97) (fx<= b0 122)) (fx= b0 95))
+               (safe-env-name-p t0 (fx+ off 1) eq-i)
+               (safe-env-val-p t0 (fx+ eq-i 1) n))))))
+
+  ;; Parses short-option cluster `t0[i..n)` against explicit `env` allowlist (`i`, `0`, `v`, `u[arg]`, `C[arg]`, `S[rest]`) in strictly linear O(n) time with ZERO substring allocations; returns `t` iff the resolved command basename is `alien-run`.
+  (def- parse-short-env-opt ((t0 str) (i i64) (n i64) (rest (list str))) -> bool
+    (if (fx>= i n)
+      (env-cmd-alien-run-p rest nil)
+      (let ((b (at t0 i)))
+        (cond
+          ((or (fx= b 105) (fx= b 48) (fx= b 118)) (parse-short-env-opt t0 (fx+ i 1) n rest))
+          ((or (fx= b 117) (fx= b 67))
+           (cond
+             ((fx< (fx+ i 1) n) (env-cmd-alien-run-p rest nil))
+             ((pairp rest) (env-cmd-alien-run-p (cdr rest) nil))
+             (t nil)))
+          ((fx= b 83)
+           (if (fx< (fx+ i 1) n) (env-cmd-at-p t0 (fx+ i 1) n rest nil)
+             (env-cmd-alien-run-p rest nil)))
+          (t nil)))))
+
+  ;; Zero-alloc linear step over token slice `t0[off..n)` followed by `rest`; handles glued `-S<rest>` and `--split-string=<rest>` by advancing integer offset `off` (zero `sub` copies). Returns `t` iff resolved command basename is `alien-run`.
+  (def- env-cmd-at-p ((t0 str) (off i64) (n i64) (rest (list str)) (after-dd bool)) -> bool
+    (cond
+      ((fx>= off n) nil)
+      (after-dd (if (safe-env-assign-at-p t0 off n) (env-cmd-alien-run-p rest t) (base-eq-at-p t0 off n "alien-run")))
+      ((slice-eq-p t0 off n "--") (env-cmd-alien-run-p rest t))
+      ((or (slice-eq-p t0 off n "-i") (slice-eq-p t0 off n "--ignore-environment")
+           (slice-eq-p t0 off n "-0") (slice-eq-p t0 off n "--null")
+           (slice-eq-p t0 off n "-v") (slice-eq-p t0 off n "--debug")
+           (slice-eq-p t0 off n "-S") (slice-eq-p t0 off n "--split-string"))
+       (env-cmd-alien-run-p rest nil))
+      ((or (slice-eq-p t0 off n "-u") (slice-eq-p t0 off n "--unset")
+           (slice-eq-p t0 off n "-C") (slice-eq-p t0 off n "--chdir"))
+       (if (pairp rest) (env-cmd-alien-run-p (cdr rest) nil) nil))
+      ((or (slice-pfx-p t0 off n "--unset=") (slice-pfx-p t0 off n "--chdir="))
+       (env-cmd-alien-run-p rest nil))
+      ((slice-pfx-p t0 off n "--split-string=")
+       (if (fx>= (fx+ off 15) n) nil (env-cmd-at-p t0 (fx+ off 15) n rest nil)))
+      ((and (fx= (at t0 off) 45) (fx> (fx- n off) 1) (not (fx= (at t0 (fx+ off 1)) 45)))
+       (parse-short-env-opt t0 (fx+ off 1) n rest))
+      ((fx= (at t0 off) 45) nil)
+      ((safe-env-assign-at-p t0 off n) (env-cmd-alien-run-p rest nil))
+      (t (base-eq-at-p t0 off n "alien-run"))))
+
+  ;; Resolves the command token following `env` using an explicit allowlist of standalone & glued `env` options; fails closed (`nil`) on any unrecognized `-` flag before the command.
+  (def- env-cmd-alien-run-p ((toks (list str)) (after-dd bool)) -> bool
+    (if (null toks) nil
+      (let ((t0 (car toks))) (env-cmd-at-p t0 0 (len t0) (cdr toks) after-dd))))
+
+  ;; True when s0[i..n) contains any `env -S` metacharacter (single/double quote, backslash, or '$') that could shift token boundaries.
+  (def- has-env-meta-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (at s0 i)))
+        (if (or (fx= b 34) (fx= b 39) (fx= b 92) (fx= b 36)) t (has-env-meta-p s0 (fx+ i 1) n)))))
+
+  ;; True when blob starts with a `#!` shebang whose line exceeds 256 bytes (Linux BINPRM_BUF_SIZE) or whose resolved interpreter basename is NOT `alien-run` (linear O(1)-bounded time & zero-alloc env parsing; fail-closed on empty/malformed `#!`, unrecognized `env` flags, or `env` quote/escape/`$` metachars; immune to `# alien-run` comments).
+  (def shebang-non-aln-p ((blob str)) -> bool
+    (let ((n (len blob)))
+      (if (or (fx< n 2) (not (fx= (at blob 0) 35)) (not (fx= (at blob 1) 33))) nil
+        (let ((eol (find-shebang-eol blob 2 256 n)))
+          (if (fx< eol 0) t
+            (let ((toks (split-hws blob 2 eol nil)))
+              (if (null toks) t
+                (let ((t0 (car toks)))
+                  (if (base-eq-at-p t0 0 (len t0) "env")
+                    (if (has-env-meta-p blob 2 eol) t (not (env-cmd-alien-run-p (cdr toks) nil)))
+                    (not (base-eq-at-p t0 0 (len t0) "alien-run")))))))))))
+
+  ;; True when path p is inside a frozen top-level tree and contains a `/node_modules/` or `/build/` path segment (case-insensitive).
+  (def frozen-vendor-build-path-p ((path str)) -> bool
+    (let ((lo (ascii-lower path)))
+      (and (or (s/starts-with lo "ext/") (s/starts-with lo "examples/") (s/starts-with lo "tests/")
+               (s/starts-with lo "lib/") (s/starts-with lo "tools/") (s/starts-with lo "src/")
+               (s/starts-with lo "bench/"))
+           (or (s/contains lo "/node_modules/") (s/contains lo "/build/"))))))
