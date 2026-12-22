@@ -14,6 +14,7 @@
 (import os_ui_profiles :as prof)
 (import t3_hw_profile_vector :as profv)
 (import desktop_hw_el0_emit :as el0)
+(import desktop_hw_r0_emit :as r0)
 
 ;; Required bare-metal artifacts emitted into the output directory.
 (def- required-artifacts () -> (list str)
@@ -589,10 +590,12 @@
     (t
      (let* ((src-dir "examples/alien_os/desktop_hw")
             (vmm-aln-o (cat out-dir "/desktop_hw_vmm_aln.o"))
+            (vmm-sh-o (cat out-dir "/desktop_hw_vmm_shims.o"))
             (vmm-out (cat out-dir "/desktop_hw_vmm"))
             (ent-o (cat out-dir "/desktop_hw_entry.o"))
             (g1-o (cat out-dir "/desktop_hw_guest.o"))
             (g2-o (cat out-dir "/desktop_hw_guest_r3.o"))
+            (r0c-o (cat out-dir "/desktop_hw_r0_core.o"))
             (r3e-o (cat out-dir "/desktop_hw_r3_entry.o"))
             (gst-out (cat out-dir "/desktop_hw_guest.elf"))
             (r-vmm-atom (build-vmm-atomics-obj out-dir))
@@ -604,15 +607,16 @@
                                  "--file" (cat src-dir "/desktop_hw_vmm_main.aln"))
                            "")
                          (vec 1 "" (res/err-err r-vmm-atom))))
+            (_vsh (if (fx= (at r-vmm-aln 0) 0) (r0/emit-vmm-shims-obj vmm-sh-o) nil))
             (r-vmm (if (fx= (at r-vmm-aln 0) 0)
                      (sh/exec-timeout 60 nil
                        (list "cc" "-O2" "-std=c11" "-pthread" "-Wall" "-Wextra" "-Werror"
-                             vmm-aln-o vmm-atom-o
+                             vmm-aln-o vmm-atom-o vmm-sh-o
                              (cat src-dir "/desktop_hw_vmm.c")
                              "-lm" "-o" vmm-out)
                        "")
                      r-vmm-aln)))
-       (sh/exec-timeout 10 nil (list "rm" "-f" "--" vmm-aln-o vmm-atom-o) "")
+       (sh/exec-timeout 10 nil (list "rm" "-f" "--" vmm-aln-o vmm-atom-o vmm-sh-o) "")
        (if (not (fx= (at r-vmm 0) 0))
          (progn
            (print-err (cat "FAIL [build_desktop_hw]: VMM compile failed rc=" (str (at r-vmm 0))
@@ -625,6 +629,7 @@
                 (r-ent (if (res/ok-p r-r3) (compile-guest-unit (cat src-dir "/desktop_hw_entry.S") ent-o out-dir) r-r3))
                 (r-g1 (if (res/ok-p r-ent) (compile-guest-unit (cat src-dir "/desktop_hw_guest.c") g1-o out-dir) r-ent))
                 (r-g2 (if (res/ok-p r-g1) (compile-guest-unit (cat src-dir "/desktop_hw_guest_r3.c") g2-o out-dir) r-g1))
+                (_r0c (if (res/ok-p r-g2) (r0/emit-r0-core-obj r0c-o) nil))
                 (_r3e (if (res/ok-p r-g2) (el0/emit-r3-entry-obj r3e-o) nil))
                 (aln-o (if (res/ok-p r-aln) (at (res/ok-val r-aln) 0) ""))
                 (galn-o (if (res/ok-p r-aln) (at (res/ok-val r-aln) 1) ""))
@@ -634,12 +639,12 @@
                 (r-ld (if (res/ok-p r-g2)
                         (sh/exec-timeout 60 nil
                           (list "ld" "-nostdlib" "-T" (cat src-dir "/desktop_hw_guest.ld")
-                                ent-o g1-o g2-o r3e-o aln-o galn-o hal-o isa-o r3-o "-o" gst-out)
+                                ent-o g1-o g2-o r0c-o r3e-o aln-o galn-o hal-o isa-o r3-o "-o" gst-out)
                           "")
                         (vec 1 "" (res/err-err r-g2)))))
            (progn
              (sh/exec-timeout 10 nil
-               (list "rm" "-f" "--" ent-o g1-o g2-o r3e-o aln-o hal-o isa-o r3-o
+               (list "rm" "-f" "--" ent-o g1-o g2-o r0c-o r3e-o aln-o hal-o isa-o r3-o
                      (cat out-dir "/desktop_hw_guest_leaves.elf.h")
                      (cat out-dir "/desktop_hw_hal_leaves.h") (cat out-dir "/desktop_hw_isa_leaves.h")
                      (cat out-dir "/desktop_hw_r3_leaves.h"))
