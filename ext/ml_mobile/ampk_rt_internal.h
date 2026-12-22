@@ -107,6 +107,17 @@ typedef struct {
     int32_t byte_tok[256];
 } ampk_tok_info;
 
+/* Incremental Whisper grammar & timestamp summary synchronized with TOKEN_HISTORY[0..len-1],
+ * eliminating O(T^2) history rescans across sequential decode steps (Section 7.2). */
+typedef struct {
+    uint32_t len;
+    uint32_t st;
+    uint32_t hdr_len;
+    uint32_t last_ts; /* last sampled token strictly > wm.first_ts, or 0 if none */
+    int has_nots;
+    int valid;
+} ampk_wpg_cache;
+
 /* Runtime model instance stored at the start of Region 0 (64 KiB aligned). */
 struct ampk_model {
     uint32_t state;
@@ -155,6 +166,8 @@ struct ampk_model {
     uint32_t image_op_count;
     uint32_t enc_state;
     ampk_whisper_meta wm;
+    ampk_wpg_cache wpg;
+    ampk_wpg_cache wpg_tent;
     uint8_t *wasm_ingress_ptr;
     uint32_t wasm_ingress_cap;
     uint32_t wasm_max_input;
@@ -246,10 +259,15 @@ typedef struct {
     const uint8_t *s;
 } ampk_ten_ref;
 
+/* Return the 32-byte PLAN view descriptor for validated view `vid`. */
+static inline const uint8_t *ampk_plan_view(const ampk_model *m, uint32_t vid) {
+    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
+    return m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * vid;
+}
+
 /* Resolve a validated buffer view `vid` to its byte pointer at row `r`. */
 static inline uint8_t *ampk_view_buf_row(const ampk_model *m, uint32_t vid, uint32_t r) {
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
-    const uint8_t *v = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * vid;
+    const uint8_t *v = ampk_plan_view(m, vid);
     uint32_t bid = ampk_le32(v + AMPK_V_TARGET);
     uint64_t voff = ampk_le64(v + AMPK_V_OFFSET);
     uint32_t stride = ampk_le32(v + AMPK_V_STRIDE);
@@ -258,8 +276,53 @@ static inline uint8_t *ampk_view_buf_row(const ampk_model *m, uint32_t vid, uint
     return m->r2_static + boff + voff + (uint64_t)r * stride;
 }
 
+/* Resolve a validated F32 buffer view `vid` to its float pointer at row `r`. */
+static inline float *ampk_view_f32_row(const ampk_model *m, uint32_t vid, uint32_t r) {
+    return (float *)(void *)ampk_view_buf_row(m, vid, r);
+}
+
+/* Static row count of a validated non-STEP buffer view (mode ONE -> 1, mode CONST -> rows). */
+static inline uint32_t ampk_view_rows_static(const ampk_model *m, uint32_t vid) {
+    const uint8_t *v = ampk_plan_view(m, vid);
+    return (ampk_le32(v + AMPK_V_MODE) == AMPK_ROWS_ONE) ? 1u : ampk_le32(v + AMPK_V_ROWS);
+}
+
+/* Decoded 64-byte PLAN op record shared across program executors. */
+typedef struct {
+    uint32_t op, fl, n_ops;
+    uint32_t v[6];
+    uint32_t i[6];
+    float f0;
+} ampk_op_rec;
+
+/* Base pointer of the validated PLAN op-record array. */
+static inline const uint8_t *ampk_plan_ops_base(const ampk_model *m) {
+    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
+    uint32_t nv = ampk_le32(m->plan_sec + AMPK_P_VIEWS);
+    return m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * nv;
+}
+
+/* Decode one 64-byte PLAN op record at `o` into `r`. */
+static inline void ampk_decode_op_rec(const uint8_t *o, ampk_op_rec *r) {
+    r->op = ampk_le16(o + AMPK_O_OPCODE);
+    r->fl = ampk_le16(o + AMPK_O_FLAGS);
+    r->n_ops = o[AMPK_O_OPERANDS];
+    for (uint32_t k = 0u; k < 6u; k++) {
+        r->v[k] = ampk_le32(o + AMPK_O_VIEWS + 4u * k);
+        r->i[k] = ampk_le32(o + AMPK_O_INTS + 4u * k);
+    }
+    r->f0 = ampk_bits_f32(ampk_le32(o + AMPK_O_F32));
+}
+
 /* Text STEP executor & shared op helpers (ampk_ops_text.c). */
 void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out);
+
+/* Resolve a validated F32 tensor view `vid` directly to its read-only float pointer. */
+static inline const float *ampk_view_ten_f32(const ampk_model *m, uint32_t vid) {
+    ampk_ten_ref t;
+    ampk_view_ten(m, vid, &t);
+    return (const float *)(const void *)t.q;
+}
 void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen);
 void ampk_dot_f16_f32_mt(const uint8_t *w_f16, const float *const *x_ptrs, size_t m, size_t n, float *out);
 void ampk_dot_f16_f32_4x3(const uint8_t *w_base, size_t w_stride, const float *const x_ptrs[3], size_t n, float out[12]);
@@ -293,9 +356,78 @@ int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len);
 int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n);
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
-/* Full-mode F32 attention shared by the speech and vision executors (ampk_ops_full_attn.c, no weak fallback). */
+/* Full-mode F32 attention & encoder helpers shared by speech and vision (ampk_ops_full_attn.c, no weak fallback). */
 int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v,
                    uint32_t v_out, uint32_t rows, float scale);
+/* Verify every binary32 value in x[0..n-1] is finite (shared by speech and vision executors). */
+static inline int ampk_check_finite_f32(const float *x, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (!ampk_is_finite(x[i])) return AMPK_ERR_NONFINITE;
+    }
+    return AMPK_OK;
+}
+/* Shared 4x4 weight-reusing F32 GEMM tile used by MEL_LOG, CONV1D, and PATCH_EMBED:
+ * iterates o = o_begin..o_end OUTER and tk = 0..mt INNER so each 4 weight rows stay L1D-hot across
+ * up to 32 input vectors, cutting weight traffic up to 8x-32x (0-ULP bit-exact). */
+static inline int ampk_gemm_f32_4x4_tile(const ampk_model *m, const float *w, const float *bias,
+                                         const float *const *xptrs, float *const *outs,
+                                         uint32_t mt, uint32_t o_begin, uint32_t o_end,
+                                         uint32_t kdim, float mel_min) {
+    for (uint32_t o = o_begin; o < o_end; ) {
+        uint32_t nr = (mt >= 4u && o + 4u <= o_end) ? 4u : 1u;
+        const float *wptrs[4];
+        for (uint32_t ri = 0u; ri < nr; ri++) wptrs[ri] = w + (size_t)(o + ri) * kdim;
+        for (uint32_t tk = 0u; tk < mt; ) {
+            uint32_t nt = (mt - tk >= 4u) ? 4u : (mt - tk);
+            float y16[16];
+            if (nr == 4u && nt == 4u) {
+                ampk_dot_f32_4x4(wptrs, xptrs + tk, kdim, y16);
+            } else {
+                for (uint32_t ri = 0u; ri < nr; ri++) {
+                    if (nt == 1u) y16[ri * nt] = m->tier->dot_f32(wptrs[ri], xptrs[tk], kdim);
+                    else ampk_dot_f32_mt(wptrs[ri], xptrs + tk, nt, kdim, y16 + ri * nt);
+                }
+            }
+            for (uint32_t ri = 0u; ri < nr; ri++) {
+                float bv = bias ? bias[o + ri] : 0.0f;
+                for (uint32_t j = 0u; j < nt; j++) {
+                    float acc = y16[ri * nt + j];
+                    if (bias) acc = acc + bv;
+                    if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
+                    if (mel_min > 0.0f) {
+                        acc = ampk_log10_f32(ampk_fmax(acc, mel_min));
+                        if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
+                    }
+                    outs[tk + j][o + ri] = acc;
+                }
+            }
+            tk += nt;
+        }
+        o += nr;
+    }
+    return AMPK_OK;
+}
+/* Shared non-STEP transformer-encoder op dispatch used by AUDIO_ENCODE and IMAGE_ENCODE. */
+static inline int ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op_rec *r) {
+    switch (r->op) {
+        case AMPK_OP_LAYERNORM:
+            return ampk_op_norm(m, r->op, r->fl, r->v, r->i[0], r->f0, ampk_view_rows_static(m, r->v[0]));
+        case AMPK_OP_QUANT_A8:
+            return ampk_op_quant_a8(m, r->fl, r->v, r->i[0], ampk_view_rows_static(m, r->v[0]));
+        case AMPK_OP_MATMUL:
+            return ampk_op_matmul(m, r->fl, r->v, ampk_view_rows_static(m, r->v[1]));
+        case AMPK_OP_ADD:
+        case AMPK_OP_GELU:
+        case AMPK_OP_POS_EMBED:
+            return ampk_op_elem(m, r->op, r->fl, r->v, r->i[0], r->i[1], 0u, ampk_view_rows_static(m, r->v[0]));
+        case AMPK_OP_ATTN:
+            return (r->i[1] == 1u)
+                ? ampk_full_attn(m, r->v[0], NULL, r->v[1], r->v[2], r->v[3],
+                                 ampk_meta32(&m->pi, AMPK_M_T_SRC), r->f0)
+                : AMPK_ERR_UNSUPPORTED;
+        default: return AMPK_ERR_UNSUPPORTED;
+    }
+}
 
 /* Vision (ampk_ops_vision.c; weak fallbacks in ampk_run.c for builds without AMPK_VISION_STRONG). A row provider
  * returns source row y (3 * w bytes), decoding it into `scratch` (3 * 4096 bytes) when it has no direct pointer;
@@ -366,6 +498,8 @@ AMPK_INTERNAL int64_t ampk_open_e4_slab_align(int64_t raw_p, int64_t slab_sz, vo
 AMPK_INTERNAL int64_t ampk_pool_e4_init_cfg(int64_t mem_addr, int64_t eff_t, int64_t stack_b,
                                             int64_t avail_cpus, void *out16, int64_t olen);
 AMPK_INTERNAL int64_t ampk_ffi_e4_sampling_bits(const void *in28, int64_t ilen, void *out48, int64_t olen);
+AMPK_INTERNAL int64_t ampk_ffi_e5_tok_slice(const void *buf, int64_t blen, int64_t a, int64_t b,
+                                            int64_t c, int64_t mode);
 #endif
 
 #endif /* AMPK_RT_INTERNAL_H */

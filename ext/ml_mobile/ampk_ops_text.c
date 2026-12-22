@@ -62,85 +62,47 @@ static float text_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) {
     return ampk_dot_f16_f32(w_f16, x, n);
 }
 
-#if defined(__aarch64__)
-AMPK_COLD_OP
-static float32x4_t text_exp_f32x4_fast(float32x4_t x) { return ampk_exp_f32x4_fast(x); }
-static inline float32x4_t text_sigmoid_f32x4_fast(float32x4_t x) {
-    float32x4_t neg_ax = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000u)));
-    float32x4_t e = text_exp_f32x4_fast(neg_ax);
-    float32x4_t one = vdupq_n_f32(1.0f);
-    return vdivq_f32(vbslq_f32(vcltq_f32(x, vdupq_n_f32(0.0f)), e, one), vaddq_f32(one, e));
-}
-#elif defined(__wasm_simd128__)
-AMPK_COLD_OP
-static v128_t text_exp_f32x4_fast(v128_t x) { return ampk_exp_f32x4_fast(x); }
-static inline v128_t text_sigmoid_f32x4_fast(v128_t x) {
-    v128_t neg_ax = wasm_v128_or(x, wasm_i32x4_splat((int32_t)0x80000000u));
-    v128_t e = text_exp_f32x4_fast(neg_ax);
-    v128_t one = wasm_f32x4_splat(1.0f);
-    return wasm_f32x4_div(wasm_v128_bitselect(e, one, wasm_f32x4_lt(x, wasm_f32x4_splat(0.0f))), wasm_f32x4_add(one, e));
-}
-#elif defined(AMPK_X64_SIMD)
+#if defined(AMPK_HAVE_V4)
+#if defined(AMPK_X64_SIMD)
 __attribute__((noinline))
-static ampk_vf32x4 text_exp_f32x4_fast(ampk_vf32x4 x) { return ampk_exp_f32x4_fast(x); }
-static inline ampk_vf32x4 text_sigmoid_f32x4_fast(ampk_vf32x4 x) {
-    ampk_vf32x4 neg_ax = ampk_x64_u2f(ampk_x64_f2u(x) | ampk_x64_splat_u32(0x80000000u));
-    ampk_vf32x4 e = text_exp_f32x4_fast(neg_ax);
-    ampk_vf32x4 one = ampk_x64_splat(1.0f);
-    return ampk_x64_bsl((ampk_vu32x4)(x < ampk_x64_splat(0.0f)), e, one) / (one + e);
+#else
+AMPK_COLD_OP
+#endif
+static ampk_v4f text_exp_f32x4_fast(ampk_v4f x) { return ampk_exp_f32x4_fast(x); }
+static inline ampk_v4f text_sigmoid_f32x4_fast(ampk_v4f x) {
+    ampk_v4f e = text_exp_f32x4_fast(ampk_v4u_f32(ampk_v4u_or(ampk_v4f_bits(x), ampk_v4u_splat(0x80000000u))));
+    ampk_v4f one = ampk_v4f_splat(1.0f);
+    return ampk_v4f_div(ampk_v4f_bsl(ampk_v4f_lt(x, ampk_v4f_splat(0.0f)), e, one), ampk_v4f_add(one, e));
 }
 #endif
 
-/* Shared noinline 2x4-wide (8 floats/iter) 0-ULP in-place expdiff(sc[j], m_t) across tlen scores
- * (inlined ampk_exp_f32x4_fast, zero FMA, two independent chains to hide polynomial latency). */
+/* Shared noinline 2x4-wide (4-wide on Wasm32 SIMD128) 0-ULP in-place expdiff(sc[j], m_t) across tlen scores
+ * (inlined ampk_exp_f32x4_fast, zero FMA, two independent chains on native targets to hide latency). */
 __attribute__((noinline))
 void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen) {
     uint32_t j = 0u;
-#if defined(__aarch64__)
-    float32x4_t vm = vdupq_n_f32(m_t);
-    uint32x4_t abs_m = vdupq_n_u32(0x7FFFFFFFu), lim = vdupq_n_u32(0x42AE0000u);
-    for (; j + 8u <= tlen; j += 8u) {
-        float32x4_t d0 = vsubq_f32(vld1q_f32(sc + j), vm);
-        float32x4_t d1 = vsubq_f32(vld1q_f32(sc + j + 4u), vm);
-        uint32x4_t bad0 = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(d0), abs_m), lim);
-        uint32x4_t bad1 = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(d1), abs_m), lim);
-        if (__builtin_expect(vmaxvq_u32(vorrq_u32(bad0, bad1)) != 0u, 0)) {
-            text_expdiff_scalar_n(sc + j, m_t, 8u);
-            continue;
-        }
-        float32x4_t e0 = ampk_exp_f32x4_fast(d0);
-        float32x4_t e1 = ampk_exp_f32x4_fast(d1);
-        vst1q_f32(sc + j, e0);
-        vst1q_f32(sc + j + 4u, e1);
-    }
-#elif defined(__wasm_simd128__)
-    v128_t vm = wasm_f32x4_splat(m_t);
-    v128_t abs_m = wasm_i32x4_splat(0x7FFFFFFF), lim = wasm_i32x4_splat(0x42AE0000);
+#if defined(AMPK_HAVE_V4)
+    ampk_v4f vm = ampk_v4f_splat(m_t);
+    ampk_v4u abs_m = ampk_v4u_splat(0x7FFFFFFFu), lim = ampk_v4u_splat(0x42AE0000u);
+#if defined(__wasm_simd128__)
     for (; j + 4u <= tlen; j += 4u) {
-        v128_t d = wasm_f32x4_sub(wasm_v128_load(sc + j), vm);
-        if (__builtin_expect(wasm_v128_any_true(wasm_u32x4_ge(wasm_v128_and(d, abs_m), lim)), 0)) {
+        ampk_v4f d = ampk_v4f_sub(ampk_v4f_ld(sc + j), vm);
+        if (__builtin_expect(ampk_v4u_any(ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(d), abs_m), lim)), 0)) {
             text_expdiff_scalar_n(sc + j, m_t, 4u);
             continue;
         }
-        wasm_v128_store(sc + j, ampk_exp_f32x4_fast(d));
+        ampk_v4f_st(sc + j, ampk_exp_f32x4_fast(d));
     }
-#elif defined(AMPK_X64_SIMD)
-    ampk_vf32x4 vm = ampk_x64_splat(m_t);
-    ampk_vu32x4 abs_m = ampk_x64_splat_u32(0x7FFFFFFFu), lim = ampk_x64_splat_u32(0x42AE0000u);
+#else
     for (; j + 8u <= tlen; j += 8u) {
-        ampk_vf32x4 d0 = ampk_x64_ld4(sc + j) - vm;
-        ampk_vf32x4 d1 = ampk_x64_ld4(sc + j + 4u) - vm;
-        ampk_vu32x4 bad0 = (ampk_vu32x4)((ampk_x64_f2u(d0) & abs_m) >= lim);
-        ampk_vu32x4 bad1 = (ampk_vu32x4)((ampk_x64_f2u(d1) & abs_m) >= lim);
-        if (__builtin_expect(ampk_x64_any_u4(bad0 | bad1) != 0u, 0)) {
-            text_expdiff_scalar_n(sc + j, m_t, 8u);
-            continue;
-        }
-        ampk_vf32x4 e0 = ampk_exp_f32x4_fast(d0);
-        ampk_vf32x4 e1 = ampk_exp_f32x4_fast(d1);
-        ampk_x64_st4(sc + j, e0);
-        ampk_x64_st4(sc + j + 4u, e1);
+        ampk_v4f d0 = ampk_v4f_sub(ampk_v4f_ld(sc + j), vm), d1 = ampk_v4f_sub(ampk_v4f_ld(sc + j + 4u), vm);
+        ampk_v4u bad = ampk_v4u_or(ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(d0), abs_m), lim),
+                                   ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(d1), abs_m), lim));
+        if (__builtin_expect(ampk_v4u_any(bad), 0)) { text_expdiff_scalar_n(sc + j, m_t, 8u); continue; }
+        ampk_v4f e0 = ampk_exp_f32x4_fast(d0), e1 = ampk_exp_f32x4_fast(d1);
+        ampk_v4f_st(sc + j, e0); ampk_v4f_st(sc + j + 4u, e1);
     }
+#endif
 #endif
     if (j < tlen) text_expdiff_scalar_n(sc + j, m_t, tlen - j);
 }
@@ -1112,56 +1074,25 @@ __attribute__((noinline))
 #endif
 static int exec_silu_swiglu_row(const float *gate, const float *up, float *dst, uint32_t n) {
     uint32_t j = 0u;
-#if defined(__aarch64__)
-    const uint32x4_t abs_m = vdupq_n_u32(0x7FFFFFFFu);
-    const uint32x4_t lim_g = vdupq_n_u32(0x42AE0000u), lim_u = vdupq_n_u32(0x7F800000u);
+#if defined(AMPK_HAVE_V4)
+    const ampk_v4u abs_m = ampk_v4u_splat(0x7FFFFFFFu);
+    const ampk_v4u lim_g = ampk_v4u_splat(0x42AE0000u), lim_u = ampk_v4u_splat(0x7F800000u);
     for (; j + 4u <= n; j += 4u) {
-        float32x4_t vg = vld1q_f32(gate + j);
-        float32x4_t vu = up ? vld1q_f32(up + j) : vdupq_n_f32(1.0f);
-        uint32x4_t bad = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(vg), abs_m), lim_g);
-        if (up) bad = vorrq_u32(bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(vu), abs_m), lim_u));
-        if (__builtin_expect(vmaxvq_u32(bad) != 0u, 0)) {
+        ampk_v4f vg = ampk_v4f_ld(gate + j), vu = up ? ampk_v4f_ld(up + j) : ampk_v4f_splat(1.0f);
+        ampk_v4u bad = ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(vg), abs_m), lim_g);
+        if (up) bad = ampk_v4u_or(bad, ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(vu), abs_m), lim_u));
+        if (__builtin_expect(ampk_v4u_any(bad), 0)) {
             int rc = text_silu_swiglu_scalar_n(gate + j, up ? (up + j) : NULL, dst + j, 4u);
             if (rc != AMPK_OK) return rc;
             continue;
         }
-        float32x4_t ys = vmulq_f32(vg, ampk_sigmoid_f32x4_fast(vg));
-        if (up) ys = vmulq_f32(ys, vu);
-        vst1q_f32(dst + j, ys);
-    }
-#elif defined(__wasm_simd128__)
-    const v128_t abs_m = wasm_i32x4_splat(0x7FFFFFFF);
-    const v128_t lim_g = wasm_i32x4_splat(0x42AE0000), lim_u = wasm_i32x4_splat(0x7F800000);
-    for (; j + 4u <= n; j += 4u) {
-        v128_t vg = wasm_v128_load(gate + j);
-        v128_t vu = up ? wasm_v128_load(up + j) : wasm_f32x4_splat(1.0f);
-        v128_t bad = wasm_u32x4_ge(wasm_v128_and(vg, abs_m), lim_g);
-        if (up) bad = wasm_v128_or(bad, wasm_u32x4_ge(wasm_v128_and(vu, abs_m), lim_u));
-        if (__builtin_expect(wasm_v128_any_true(bad), 0)) {
-            int rc = text_silu_swiglu_scalar_n(gate + j, up ? (up + j) : NULL, dst + j, 4u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        v128_t ys = wasm_f32x4_mul(vg, text_sigmoid_f32x4_fast(vg));
-        if (up) ys = wasm_f32x4_mul(ys, vu);
-        wasm_v128_store(dst + j, ys);
-    }
-#elif defined(AMPK_X64_SIMD)
-    const ampk_vu32x4 abs_m = ampk_x64_splat_u32(0x7FFFFFFFu);
-    const ampk_vu32x4 lim_g = ampk_x64_splat_u32(0x42AE0000u), lim_u = ampk_x64_splat_u32(0x7F800000u);
-    for (; j + 4u <= n; j += 4u) {
-        ampk_vf32x4 vg = ampk_x64_ld4(gate + j);
-        ampk_vf32x4 vu = up ? ampk_x64_ld4(up + j) : ampk_x64_splat(1.0f);
-        ampk_vu32x4 bad = (ampk_vu32x4)((ampk_x64_f2u(vg) & abs_m) >= lim_g);
-        if (up) bad = bad | (ampk_vu32x4)((ampk_x64_f2u(vu) & abs_m) >= lim_u);
-        if (__builtin_expect(ampk_x64_any_u4(bad) != 0u, 0)) {
-            int rc = text_silu_swiglu_scalar_n(gate + j, up ? (up + j) : NULL, dst + j, 4u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        ampk_vf32x4 ys = vg * ampk_sigmoid_f32x4_fast(vg);
-        if (up) ys = ys * vu;
-        ampk_x64_st4(dst + j, ys);
+#if defined(__wasm_simd128__)
+        ampk_v4f ys = ampk_v4f_mul(vg, text_sigmoid_f32x4_fast(vg));
+#else
+        ampk_v4f ys = ampk_v4f_mul(vg, ampk_sigmoid_f32x4_fast(vg));
+#endif
+        if (up) ys = ampk_v4f_mul(ys, vu);
+        ampk_v4f_st(dst + j, ys);
     }
 #endif
     if (j < n) return text_silu_swiglu_scalar_n(gate + j, up ? (up + j) : NULL, dst + j, n - j);
@@ -1218,82 +1149,30 @@ static int gelu_scalar_n(const float *x, float *dst, uint32_t count, uint32_t va
 AMPK_COLD_OP
 static int exec_gelu_erf_row(const float *x, float *dst, uint32_t n) {
     uint32_t j = 0u;
-#if defined(__aarch64__)
-    const uint32x4_t abs_m = vdupq_n_u32(0x7FFFFFFFu), sgn_m = vdupq_n_u32(0x80000000u);
-    const uint32x4_t inf_u = vdupq_n_u32(0x7F800000u), sat_u = vdupq_n_u32(0x40800000u);
-    const float32x4_t one = vdupq_n_f32(1.0f), half = vdupq_n_f32(0.5f), zero = vdupq_n_f32(0.0f);
+#if defined(AMPK_HAVE_V4)
+    const ampk_v4u abs_m = ampk_v4u_splat(0x7FFFFFFFu), sgn_m = ampk_v4u_splat(0x80000000u);
+    const ampk_v4u inf_u = ampk_v4u_splat(0x7F800000u), sat_u = ampk_v4u_splat(0x40800000u);
+    const ampk_v4f one = ampk_v4f_splat(1.0f), half = ampk_v4f_splat(0.5f), zero = ampk_v4f_splat(0.0f);
     for (; j + 4u <= n; j += 4u) {
-        float32x4_t vx = vld1q_f32(x + j);
-        float32x4_t arg = vmulq_n_f32(vx, 0.7071067811865475f);
-        uint32x4_t ux = vandq_u32(vreinterpretq_u32_f32(vx), abs_m);
-        uint32x4_t ua = vreinterpretq_u32_f32(arg), ax_u = vandq_u32(ua, abs_m);
-        if (__builtin_expect(vmaxvq_u32(vorrq_u32(vcgeq_u32(ux, inf_u), vcgeq_u32(ax_u, inf_u))) != 0u, 0)) {
+        ampk_v4f vx = ampk_v4f_ld(x + j), arg = ampk_v4f_mul(vx, ampk_v4f_splat(0.7071067811865475f));
+        ampk_v4u ux = ampk_v4u_and(ampk_v4f_bits(vx), abs_m);
+        ampk_v4u ua = ampk_v4f_bits(arg), ax_u = ampk_v4u_and(ua, abs_m);
+        if (__builtin_expect(ampk_v4u_any(ampk_v4u_or(ampk_v4u_ge(ux, inf_u), ampk_v4u_ge(ax_u, inf_u))), 0)) {
             int rc = gelu_scalar_n(x + j, dst + j, 4u, 0u);
             if (rc != AMPK_OK) return rc;
             continue;
         }
-        uint32x4_t sat = vcgeq_u32(ax_u, sat_u);
-        float32x4_t ax = vbslq_f32(sat, zero, vreinterpretq_f32_u32(ax_u));
-        float32x4_t t = vdivq_f32(one, vaddq_f32(one, vmulq_n_f32(ax, 0.3275911f)));
-        float32x4_t p = vsubq_f32(vmulq_f32(vdupq_n_f32(1.061405429f), t), vdupq_n_f32(1.453152027f));
-        p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(1.421413741f));
-        p = vsubq_f32(vmulq_f32(p, t), vdupq_n_f32(0.284496736f));
-        p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(0.254829592f));
-        float32x4_t e = text_exp_f32x4_fast(vnegq_f32(vmulq_f32(ax, ax)));
-        float32x4_t y = vbslq_f32(sat, one, vsubq_f32(one, vmulq_f32(vmulq_f32(p, t), e)));
-        float32x4_t erf_v = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(y), vandq_u32(ua, sgn_m)));
-        vst1q_f32(dst + j, vmulq_f32(vmulq_f32(half, vx), vaddq_f32(one, erf_v)));
-    }
-#elif defined(__wasm_simd128__)
-    const v128_t abs_m = wasm_i32x4_splat(0x7FFFFFFF), sgn_m = wasm_i32x4_splat((int32_t)0x80000000u);
-    const v128_t inf_u = wasm_i32x4_splat(0x7F800000), sat_u = wasm_i32x4_splat(0x40800000);
-    const v128_t one = wasm_f32x4_splat(1.0f), half = wasm_f32x4_splat(0.5f), zero = wasm_f32x4_splat(0.0f);
-    for (; j + 4u <= n; j += 4u) {
-        v128_t vx = wasm_v128_load(x + j);
-        v128_t arg = wasm_f32x4_mul(vx, wasm_f32x4_splat(0.7071067811865475f));
-        v128_t ux = wasm_v128_and(vx, abs_m), ax_u = wasm_v128_and(arg, abs_m);
-        if (__builtin_expect(wasm_v128_any_true(wasm_v128_or(wasm_u32x4_ge(ux, inf_u), wasm_u32x4_ge(ax_u, inf_u))), 0)) {
-            int rc = gelu_scalar_n(x + j, dst + j, 4u, 0u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        v128_t sat = wasm_u32x4_ge(ax_u, sat_u);
-        v128_t ax = wasm_v128_bitselect(zero, ax_u, sat);
-        v128_t t = wasm_f32x4_div(one, wasm_f32x4_add(one, wasm_f32x4_mul(ax, wasm_f32x4_splat(0.3275911f))));
-        v128_t p = wasm_f32x4_sub(wasm_f32x4_mul(wasm_f32x4_splat(1.061405429f), t), wasm_f32x4_splat(1.453152027f));
-        p = wasm_f32x4_add(wasm_f32x4_mul(p, t), wasm_f32x4_splat(1.421413741f));
-        p = wasm_f32x4_sub(wasm_f32x4_mul(p, t), wasm_f32x4_splat(0.284496736f));
-        p = wasm_f32x4_add(wasm_f32x4_mul(p, t), wasm_f32x4_splat(0.254829592f));
-        v128_t e = text_exp_f32x4_fast(wasm_f32x4_neg(wasm_f32x4_mul(ax, ax)));
-        v128_t y = wasm_v128_bitselect(one, wasm_f32x4_sub(one, wasm_f32x4_mul(wasm_f32x4_mul(p, t), e)), sat);
-        v128_t erf_v = wasm_v128_xor(y, wasm_v128_and(arg, sgn_m));
-        wasm_v128_store(dst + j, wasm_f32x4_mul(wasm_f32x4_mul(half, vx), wasm_f32x4_add(one, erf_v)));
-    }
-#elif defined(AMPK_X64_SIMD)
-    const ampk_vu32x4 abs_m = ampk_x64_splat_u32(0x7FFFFFFFu), sgn_m = ampk_x64_splat_u32(0x80000000u);
-    const ampk_vu32x4 inf_u = ampk_x64_splat_u32(0x7F800000u), sat_u = ampk_x64_splat_u32(0x40800000u);
-    const ampk_vf32x4 one = ampk_x64_splat(1.0f), half = ampk_x64_splat(0.5f), zero = ampk_x64_splat(0.0f);
-    for (; j + 4u <= n; j += 4u) {
-        ampk_vf32x4 vx = ampk_x64_ld4(x + j);
-        ampk_vf32x4 arg = vx * ampk_x64_splat(0.7071067811865475f);
-        ampk_vu32x4 ux = ampk_x64_f2u(vx) & abs_m;
-        ampk_vu32x4 ua = ampk_x64_f2u(arg), ax_u = ua & abs_m;
-        if (__builtin_expect(ampk_x64_any_u4((ampk_vu32x4)(ux >= inf_u) | (ampk_vu32x4)(ax_u >= inf_u)) != 0u, 0)) {
-            int rc = gelu_scalar_n(x + j, dst + j, 4u, 0u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        ampk_vu32x4 sat = (ampk_vu32x4)(ax_u >= sat_u);
-        ampk_vf32x4 ax = ampk_x64_bsl(sat, zero, ampk_x64_u2f(ax_u));
-        ampk_vf32x4 t = one / (one + ax * ampk_x64_splat(0.3275911f));
-        ampk_vf32x4 p = ampk_x64_splat(1.061405429f) * t - ampk_x64_splat(1.453152027f);
-        p = p * t + ampk_x64_splat(1.421413741f);
-        p = p * t - ampk_x64_splat(0.284496736f);
-        p = p * t + ampk_x64_splat(0.254829592f);
-        ampk_vf32x4 e = ampk_exp_f32x4_fast(-(ax * ax));
-        ampk_vf32x4 y = ampk_x64_bsl(sat, one, one - (p * t) * e);
-        ampk_vf32x4 erf_v = ampk_x64_u2f(ampk_x64_f2u(y) ^ (ua & sgn_m));
-        ampk_x64_st4(dst + j, (half * vx) * (one + erf_v));
+        ampk_v4u sat = ampk_v4u_ge(ax_u, sat_u);
+        ampk_v4f ax = ampk_v4f_bsl(sat, zero, ampk_v4u_f32(ax_u));
+        ampk_v4f t = ampk_v4f_div(one, ampk_v4f_add(one, ampk_v4f_mul(ax, ampk_v4f_splat(0.3275911f))));
+        ampk_v4f p = ampk_v4f_sub(ampk_v4f_mul(ampk_v4f_splat(1.061405429f), t), ampk_v4f_splat(1.453152027f));
+        p = ampk_v4f_add(ampk_v4f_mul(p, t), ampk_v4f_splat(1.421413741f));
+        p = ampk_v4f_sub(ampk_v4f_mul(p, t), ampk_v4f_splat(0.284496736f));
+        p = ampk_v4f_add(ampk_v4f_mul(p, t), ampk_v4f_splat(0.254829592f));
+        ampk_v4f e = text_exp_f32x4_fast(ampk_v4f_neg(ampk_v4f_mul(ax, ax)));
+        ampk_v4f y = ampk_v4f_bsl(sat, one, ampk_v4f_sub(one, ampk_v4f_mul(ampk_v4f_mul(p, t), e)));
+        ampk_v4f erf_v = ampk_v4u_f32(ampk_v4u_xor(ampk_v4f_bits(y), ampk_v4u_and(ua, sgn_m)));
+        ampk_v4f_st(dst + j, ampk_v4f_mul(ampk_v4f_mul(half, vx), ampk_v4f_add(one, erf_v)));
     }
 #endif
     if (j < n) return gelu_scalar_n(x + j, dst + j, n - j, 0u);
@@ -1304,73 +1183,28 @@ static int exec_gelu_erf_row(const float *x, float *dst, uint32_t n) {
 AMPK_COLD_OP
 static int exec_gelu_tanh_row(const float *x, float *dst, uint32_t n) {
     uint32_t j = 0u;
-#if defined(__aarch64__)
-    const uint32x4_t abs_m = vdupq_n_u32(0x7FFFFFFFu), sgn_m = vdupq_n_u32(0x80000000u);
-    const uint32x4_t inf_u = vdupq_n_u32(0x7F800000u);
-    const float32x4_t one = vdupq_n_f32(1.0f), half = vdupq_n_f32(0.5f), zero = vdupq_n_f32(0.0f);
-    const float32x4_t sat_lim = vdupq_n_f32(9.0109138f);
+#if defined(AMPK_HAVE_V4)
+    const ampk_v4u abs_m = ampk_v4u_splat(0x7FFFFFFFu), sgn_m = ampk_v4u_splat(0x80000000u);
+    const ampk_v4u inf_u = ampk_v4u_splat(0x7F800000u);
+    const ampk_v4f one = ampk_v4f_splat(1.0f), half = ampk_v4f_splat(0.5f), zero = ampk_v4f_splat(0.0f);
+    const ampk_v4f sat_lim = ampk_v4f_splat(9.0109138f);
     for (; j + 4u <= n; j += 4u) {
-        float32x4_t vx = vld1q_f32(x + j);
-        float32x4_t x3 = vmulq_f32(vmulq_f32(vx, vx), vx);
-        float32x4_t inner = vmulq_n_f32(vaddq_f32(vx, vmulq_n_f32(x3, 0.044715f)), 0.7978845608f);
-        uint32x4_t ux = vandq_u32(vreinterpretq_u32_f32(vx), abs_m);
-        uint32x4_t ui = vreinterpretq_u32_f32(inner), ax_u = vandq_u32(ui, abs_m);
-        if (__builtin_expect(vmaxvq_u32(vorrq_u32(vcgeq_u32(ux, inf_u), vcgeq_u32(ax_u, inf_u))) != 0u, 0)) {
+        ampk_v4f vx = ampk_v4f_ld(x + j), x3 = ampk_v4f_mul(ampk_v4f_mul(vx, vx), vx);
+        ampk_v4f inner = ampk_v4f_mul(ampk_v4f_add(vx, ampk_v4f_mul(x3, ampk_v4f_splat(0.044715f))),
+                                      ampk_v4f_splat(0.7978845608f));
+        ampk_v4u ux = ampk_v4u_and(ampk_v4f_bits(vx), abs_m);
+        ampk_v4u ui = ampk_v4f_bits(inner), ax_u = ampk_v4u_and(ui, abs_m);
+        if (__builtin_expect(ampk_v4u_any(ampk_v4u_or(ampk_v4u_ge(ux, inf_u), ampk_v4u_ge(ax_u, inf_u))), 0)) {
             int rc = gelu_scalar_n(x + j, dst + j, 4u, 1u);
             if (rc != AMPK_OK) return rc;
             continue;
         }
-        float32x4_t ax = vreinterpretq_f32_u32(ax_u);
-        uint32x4_t sat = vcgeq_f32(ax, sat_lim);
-        float32x4_t e2 = text_exp_f32x4_fast(vmulq_n_f32(vbslq_f32(sat, zero, ax), -2.0f));
-        float32x4_t r = vbslq_f32(sat, one, vdivq_f32(vsubq_f32(one, e2), vaddq_f32(one, e2)));
-        float32x4_t tv = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(r), vandq_u32(ui, sgn_m)));
-        vst1q_f32(dst + j, vmulq_f32(vmulq_f32(half, vx), vaddq_f32(one, tv)));
-    }
-#elif defined(__wasm_simd128__)
-    const v128_t abs_m = wasm_i32x4_splat(0x7FFFFFFF), sgn_m = wasm_i32x4_splat((int32_t)0x80000000u);
-    const v128_t inf_u = wasm_i32x4_splat(0x7F800000);
-    const v128_t one = wasm_f32x4_splat(1.0f), half = wasm_f32x4_splat(0.5f), zero = wasm_f32x4_splat(0.0f);
-    const v128_t sat_lim = wasm_f32x4_splat(9.0109138f);
-    for (; j + 4u <= n; j += 4u) {
-        v128_t vx = wasm_v128_load(x + j);
-        v128_t x3 = wasm_f32x4_mul(wasm_f32x4_mul(vx, vx), vx);
-        v128_t inner = wasm_f32x4_mul(wasm_f32x4_add(vx, wasm_f32x4_mul(x3, wasm_f32x4_splat(0.044715f))),
-                                      wasm_f32x4_splat(0.7978845608f));
-        v128_t ux = wasm_v128_and(vx, abs_m), ax = wasm_v128_and(inner, abs_m);
-        if (__builtin_expect(wasm_v128_any_true(wasm_v128_or(wasm_u32x4_ge(ux, inf_u), wasm_u32x4_ge(ax, inf_u))), 0)) {
-            int rc = gelu_scalar_n(x + j, dst + j, 4u, 1u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        v128_t sat = wasm_f32x4_ge(ax, sat_lim);
-        v128_t e2 = text_exp_f32x4_fast(wasm_f32x4_mul(wasm_v128_bitselect(zero, ax, sat), wasm_f32x4_splat(-2.0f)));
-        v128_t r = wasm_v128_bitselect(one, wasm_f32x4_div(wasm_f32x4_sub(one, e2), wasm_f32x4_add(one, e2)), sat);
-        v128_t tv = wasm_v128_xor(r, wasm_v128_and(inner, sgn_m));
-        wasm_v128_store(dst + j, wasm_f32x4_mul(wasm_f32x4_mul(half, vx), wasm_f32x4_add(one, tv)));
-    }
-#elif defined(AMPK_X64_SIMD)
-    const ampk_vu32x4 abs_m = ampk_x64_splat_u32(0x7FFFFFFFu), sgn_m = ampk_x64_splat_u32(0x80000000u);
-    const ampk_vu32x4 inf_u = ampk_x64_splat_u32(0x7F800000u);
-    const ampk_vf32x4 one = ampk_x64_splat(1.0f), half = ampk_x64_splat(0.5f), zero = ampk_x64_splat(0.0f);
-    const ampk_vf32x4 sat_lim = ampk_x64_splat(9.0109138f);
-    for (; j + 4u <= n; j += 4u) {
-        ampk_vf32x4 vx = ampk_x64_ld4(x + j);
-        ampk_vf32x4 x3 = (vx * vx) * vx;
-        ampk_vf32x4 inner = ampk_x64_splat(0.7978845608f) * (vx + ampk_x64_splat(0.044715f) * x3);
-        ampk_vu32x4 ux = ampk_x64_f2u(vx) & abs_m;
-        ampk_vu32x4 ui = ampk_x64_f2u(inner), ax_u = ui & abs_m;
-        if (__builtin_expect(ampk_x64_any_u4((ampk_vu32x4)(ux >= inf_u) | (ampk_vu32x4)(ax_u >= inf_u)) != 0u, 0)) {
-            int rc = gelu_scalar_n(x + j, dst + j, 4u, 1u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        ampk_vf32x4 ax = ampk_x64_u2f(ax_u);
-        ampk_vu32x4 sat = (ampk_vu32x4)(ax >= sat_lim);
-        ampk_vf32x4 e2 = text_exp_f32x4_fast(ampk_x64_bsl(sat, zero, ax) * ampk_x64_splat(-2.0f));
-        ampk_vf32x4 r = ampk_x64_bsl(sat, one, (one - e2) / (one + e2));
-        ampk_vf32x4 tv = ampk_x64_u2f(ampk_x64_f2u(r) ^ (ui & sgn_m));
-        ampk_x64_st4(dst + j, (half * vx) * (one + tv));
+        ampk_v4f ax = ampk_v4u_f32(ax_u);
+        ampk_v4u sat = ampk_v4f_ge(ax, sat_lim);
+        ampk_v4f e2 = text_exp_f32x4_fast(ampk_v4f_mul(ampk_v4f_bsl(sat, zero, ax), ampk_v4f_splat(-2.0f)));
+        ampk_v4f r = ampk_v4f_bsl(sat, one, ampk_v4f_div(ampk_v4f_sub(one, e2), ampk_v4f_add(one, e2)));
+        ampk_v4f tv = ampk_v4u_f32(ampk_v4u_xor(ampk_v4f_bits(r), ampk_v4u_and(ui, sgn_m)));
+        ampk_v4f_st(dst + j, ampk_v4f_mul(ampk_v4f_mul(half, vx), ampk_v4f_add(one, tv)));
     }
 #endif
     if (j < n) return gelu_scalar_n(x + j, dst + j, n - j, 1u);
@@ -1381,41 +1215,16 @@ static int exec_gelu_tanh_row(const float *x, float *dst, uint32_t n) {
 AMPK_COLD_OP
 static int exec_gelu_quick_row(const float *x, float *dst, uint32_t n) {
     uint32_t j = 0u;
-#if defined(__aarch64__)
-    const uint32x4_t abs_m = vdupq_n_u32(0x7FFFFFFFu), lim = vdupq_n_u32(0x42AE0000u);
+#if defined(AMPK_HAVE_V4)
+    const ampk_v4u abs_m = ampk_v4u_splat(0x7FFFFFFFu), lim = ampk_v4u_splat(0x42AE0000u);
     for (; j + 4u <= n; j += 4u) {
-        float32x4_t vx = vld1q_f32(x + j);
-        float32x4_t arg = vmulq_n_f32(vx, 1.702f);
-        if (__builtin_expect(vmaxvq_u32(vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(arg), abs_m), lim)) != 0u, 0)) {
+        ampk_v4f vx = ampk_v4f_ld(x + j), arg = ampk_v4f_mul(vx, ampk_v4f_splat(1.702f));
+        if (__builtin_expect(ampk_v4u_any(ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(arg), abs_m), lim)), 0)) {
             int rc = gelu_scalar_n(x + j, dst + j, 4u, 2u);
             if (rc != AMPK_OK) return rc;
             continue;
         }
-        vst1q_f32(dst + j, vmulq_f32(vx, text_sigmoid_f32x4_fast(arg)));
-    }
-#elif defined(__wasm_simd128__)
-    const v128_t abs_m = wasm_i32x4_splat(0x7FFFFFFF), lim = wasm_i32x4_splat(0x42AE0000);
-    for (; j + 4u <= n; j += 4u) {
-        v128_t vx = wasm_v128_load(x + j);
-        v128_t arg = wasm_f32x4_mul(vx, wasm_f32x4_splat(1.702f));
-        if (__builtin_expect(wasm_v128_any_true(wasm_u32x4_ge(wasm_v128_and(arg, abs_m), lim)), 0)) {
-            int rc = gelu_scalar_n(x + j, dst + j, 4u, 2u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        wasm_v128_store(dst + j, wasm_f32x4_mul(vx, text_sigmoid_f32x4_fast(arg)));
-    }
-#elif defined(AMPK_X64_SIMD)
-    const ampk_vu32x4 abs_m = ampk_x64_splat_u32(0x7FFFFFFFu), lim = ampk_x64_splat_u32(0x42AE0000u);
-    for (; j + 4u <= n; j += 4u) {
-        ampk_vf32x4 vx = ampk_x64_ld4(x + j);
-        ampk_vf32x4 arg = vx * ampk_x64_splat(1.702f);
-        if (__builtin_expect(ampk_x64_any_u4((ampk_vu32x4)((ampk_x64_f2u(arg) & abs_m) >= lim)) != 0u, 0)) {
-            int rc = gelu_scalar_n(x + j, dst + j, 4u, 2u);
-            if (rc != AMPK_OK) return rc;
-            continue;
-        }
-        ampk_x64_st4(dst + j, vx * text_sigmoid_f32x4_fast(arg));
+        ampk_v4f_st(dst + j, ampk_v4f_mul(vx, text_sigmoid_f32x4_fast(arg)));
     }
 #endif
     if (j < n) return gelu_scalar_n(x + j, dst + j, n - j, 2u);
