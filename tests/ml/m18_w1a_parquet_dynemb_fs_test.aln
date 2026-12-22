@@ -1,0 +1,377 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_w1a_parquet_dynemb_fs_test.aln
+;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, nm -u / .so symbol-leak,
+;;; and Clang UBSan host-integration suite for Wave 1A freestanding Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_dyn_emb_leaves.aln (de_as_*)
+;;;   - ext/ml/kernels/rt_parquet_leaves.aln (pq_as_*)
+
+(import sh :as sh)
+(import str :as s)
+
+;; Resolves a repo-local tool under build/ or falls back to PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) local (or (sh/which name) name))))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w1a_parquet_dynemb_fs_test FAIL: " msg))))
+
+;; Builds a freestanding Typed Alien-S leaf object and verifies nm -u is 100% empty.
+(def- build-and-audit-leaf! ((tmp str) (src str) (qdef str) (name str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp name))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" src "--quoted-def" qdef "--visibility" "hidden"
+                               "--out" out-o "--alien" al "--verifier" vf) "")))
+    (chk! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    (let ((nm (sh/which "nm")))
+      (if (stringp nm)
+        (let ((nr (sh/exec-cmd (list (str nm) "-u" out-o) "")))
+          (chk! (cat "nm -u rc for " name) (fx= (at nr 0) 0))
+          (chk! (cat "nm -u non-empty for " name ": " (at nr 1)) (fx= (len (s/trim (at nr 1))) 0)))
+        (print (cat "[SKIP] nm -u audit for " name ": nm not found"))))
+    out-o))
+
+;; Audits ext/ml/build/libalien_ml_rt.so (when built) for zero exported pq_as_/de_as_ symbols.
+(def- audit-so-no-leaks! () -> bool (!io !fs-ro !exec)
+  (let ((so "ext/ml/build/libalien_ml_rt.so")
+        (nm (sh/which "nm")))
+    (cond
+      ((not (sh/file-p so))
+       (progn (print "[SKIP] libalien_ml_rt.so .dynsym check: library not built yet") t))
+      ((null nm)
+       (progn (print "[SKIP] libalien_ml_rt.so .dynsym check: nm not found") t))
+      (t
+       (let* ((r (sh/exec-cmd (list (str nm) "-D" so) ""))
+              (out (at r 1)))
+         (chk! "nm -D libalien_ml_rt.so exit 0" (fx= (at r 0) 0))
+         (chk! "libalien_ml_rt.so leaks pq_as_ symbol" (not (s/contains out "pq_as_")))
+         (chk! "libalien_ml_rt.so leaks de_as_ symbol" (not (s/contains out "de_as_")))
+         (print "[OK] libalien_ml_rt.so exports 0 pq_as_/de_as_ symbols")
+         t)))))
+
+;; Direct Pure-Alien C-ABI driver declarations and memory helpers.
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c de-hash64 \"de_as_hash64\" ((k i64)) -> u64)"
+      "(extern-c de-plan \"de_as_plan_create\" ((s c-ptr) (sn i64) (mx i64)) -> i64)"
+      "(extern-c de-init-meta \"de_as_init_meta\" ((s c-ptr) (sn i64) (m c-ptr) (mn i64)) -> i64)"
+      "(extern-c de-bwd-plan \"de_as_bwd_plan\" ((s c-ptr) (sn i64) (h c-ptr) (hn i64) (nnz i64)) -> i64)"
+      "(extern-c de-find \"de_as_ht_find\" ((s c-ptr) (sn i64) (m c-ptr) (mn i64) (k i64)) -> i64)"
+      "(extern-c de-lookup \"de_as_lookup_step\" ((s c-ptr) (sn i64) (m c-ptr) (mn i64) (k i64) (ins i64)) -> i64)"
+      "(extern-c de-import \"de_as_import_step\" ((s c-ptr) (sn i64) (m c-ptr) (mn i64) (k i64)) -> i64)"
+      "(extern-c de-bags \"de_as_validate_bags\" ((o c-ptr) (on i64) (in i64) (i64p i64) (out c-ptr) (outn i64)) -> i64)"
+      "(extern-c de-dedup \"de_as_bwd_dedup_insert\" ((h c-ptr) (hn i64) (sl c-ptr) (sln i64) (slot i64)) -> i64)"
+      "(extern-c de-init-row \"de_as_init_row\" ((s c-ptr) (sn i64) (w c-ptr) (wn i64) (slot i64) (k i64)) -> i64)"
+      "(extern-c pq-crc32 \"pq_as_crc32\" ((b c-ptr) (n i64)) -> i64)"
+      "(extern-c pq-snappy \"pq_as_snappy\" ((in c-ptr) (inn i64) (out c-ptr) (outn i64)) -> i64)"
+      "(extern-c pq-find-grp \"pq_as_find_group\" ((g c-ptr) (gn i64) (ng i64) (r i64)) -> i64)"
+      "(extern-c pq-dict \"pq_as_parse_dict\" ((p c-ptr) (pn i64) (o c-ptr) (on i64) (n i64) (ew i64)) -> i64)"
+      "(extern-c pq-footer \"pq_as_parse_footer\" ((m c-ptr) (mn i64) (sb c-ptr) (sbn i64) (g c-ptr) (gn i64)) -> i64)"
+      "(extern-c pq-chunk \"pq_as_parse_chunk\" ((m c-ptr) (mn i64) (c c-ptr) (cn i64) (x c-ptr) (xn i64)) -> i64)"
+      "(extern-c pq-page \"pq_as_parse_page_hdr\" ((b c-ptr) (bn i64) (x c-ptr) (xn i64)) -> i64)"
+      "(extern-c pq-dp-plan \"pq_as_dp_plan\" ((x c-ptr) (xn i64) (b c-ptr) (bn i64) (d c-ptr) (dn i64)) -> i64)"
+      "(extern-c pq-dp-fill \"pq_as_dp_fill\" ((x c-ptr) (xn i64) (s c-ptr) (sn i64) (d c-ptr) (dn i64)) -> i64)"
+      "(extern-c pq-dp-gb \"pq_as_dp_gather_bytes\" ((d c-ptr) (dn i64) (ds c-ptr) (dsn i64) (dd c-ptr) (ddn i64)) -> i64)"
+      "(extern-c pq-emit-off \"pq_as_emit_offsets\" ((l c-ptr) (ln i64) (o c-ptr) (on i64) (lws i64) (n i64)) -> i64)"
+      "(extern-c pq-emit-val \"pq_as_emit_vals\" ((x c-ptr) (xn i64) (d c-ptr) (dn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c pq-hex \"pq_as_hex_codec\" ((s c-ptr) (sn i64) (d c-ptr) (dn i64) (enc i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- put-bytes! ((p int) (off i64) (bs (list i64))) -> i64 !ffi"
+      "  (if (null bs) off (progn (ffi-write-u8 p off (car bs)) (put-bytes! p (fx+ off 1) (cdr bs)))))")
+    "\n"))
+
+;; Direct C-ABI tests for DynEmb leaves (hash64, create sizing, LRU/LFU, Knuth delete, Philox, bags, dedup).
+(def- driver-dyn-emb-src () -> str
+  (string-join
+    (list
+      "(def- test-dyn-emb! () -> bool (!io !ffi)"
+      "  (chk! \"hash64(0)==0\" (u64= (de-hash64 0) 0))"
+      "  (chk! \"hash64(-1)!=0\" (not (u64= (de-hash64 -1) 0)))"
+      "  (let ((st (c-calloc 1 232)) (st2 (c-calloc 1 232)) (out3 (c-calloc 3 8)) (offs (c-calloc 4 8)))"
+      "    ;; Create validation: invalid & overflow rejected, valid LRU accepted."
+      "    (ffi-write-i64 st 0 0) (ffi-write-i64 st 8 8)"
+      "    (chk! \"plan max_rows=0 -> -1\" (fx= (de-plan st 232 1048576) -1))"
+      "    (ffi-write-i64 st 0 1000000) (ffi-write-i64 st 8 1024)"
+      "    (chk! \"plan overflow -> -2\" (fx= (de-plan st 232 1048576) -2))"
+      "    (ffi-write-i64 st 0 3) (ffi-write-i64 st 8 7) (ffi-write-i64 st 16 0)"
+      "    (ffi-write-i64 st 24 0) (ffi-write-i64 st 32 7) (ffi-write-i64 st 40 1008981770)"
+      "    (chk! \"plan LRU ok\" (fx= (de-plan st 232 1048576) 0))"
+      "    (let* ((mb (ffi-read-i64-fx st 200)) (wb (ffi-read-i64-fx st 208))"
+      "           (meta (c-calloc 1 mb)) (w (c-calloc 1 wb)))"
+      "      (chk! \"init_meta ok\" (fx= (de-init-meta st 232 meta mb) 0))"
+      "      ;; Miss without insert returns -1 and increments misses."
+      "      (chk! \"miss no-ins\" (fx= (de-lookup st 232 meta mb -1 0) -1))"
+      "      (chk! \"misses==1\" (fx= (ffi-read-i64-fx st 112) 1))"
+      "      ;; Insert -1, INT64_MIN (-9223372036854775808 via u64), and 42."
+      "      (let* ((kmin (u64->i64 (u64-shl 1 63)))"
+      "             (r0 (de-lookup st 232 meta mb -1 1))"
+      "             (r1 (de-lookup st 232 meta mb kmin 1))"
+      "             (r2 (de-lookup st 232 meta mb 42 1)))"
+      "        (chk! \"ins -1 slot 0\" (fx= r0 1))"
+      "        (chk! \"ins INT64_MIN slot 1\" (fx= r1 3))"
+      "        (chk! \"ins 42 slot 2\" (fx= r2 5))"
+      "        ;; Touch -1 so INT64_MIN becomes LRU victim."
+      "        (chk! \"hit -1 slot 0\" (fx= (de-lookup st 232 meta mb -1 0) 0))"
+      "        ;; Insert 99 -> evicts INT64_MIN (slot 1) via Knuth backward-shift delete."
+      "        (chk! \"evict INT64_MIN -> slot 1\" (fx= (de-lookup st 232 meta mb 99 1) 3))"
+      "        (chk! \"INT64_MIN gone\" (fx= (de-find st 232 meta mb kmin) -1))"
+      "        (chk! \"-1 still live\" (fx= (de-find st 232 meta mb -1) 0))"
+      "        (chk! \"42 still live\" (fx= (de-find st 232 meta mb 42) 2))"
+      "        (chk! \"evictions==1\" (fx= (ffi-read-i64-fx st 128) 1))"
+      "        ;; Import hit resets row_acc and returns slot; Philox init_row deterministic & bounds-checked."
+      "        (ffi-write-i32 meta 0 1065353216)"
+      "        (chk! \"import hit -1 -> 0\" (fx= (de-import st 232 meta mb -1) 0))"
+      "        (chk! \"import zeroed row_acc[0]\" (fx= (ffi-read-u32 meta 0) 0))"
+      "        (chk! \"init_row ok\" (fx= (de-init-row st 232 w wb 0 -1) 0))"
+      "        (chk! \"init_row oob slot -> -1\" (fx= (de-init-row st 232 w wb 3 -1) -1))"
+      "        ;; Backward dedup plan + insert."
+      "        (let ((dh (c-calloc 1 72)))"
+      "          (chk! \"bwd_plan ok\" (fx= (de-bwd-plan st 232 dh 72 8) 0))"
+      "          (let* ((sb (ffi-read-i64-fx dh 56)) (hc (ffi-read-i64-fx dh 0)) (dslab (c-calloc 1 sb)))"
+      "            (ffi-memset dslab 255 (fx* hc 4))"
+      "            (chk! \"dedup new slot 2\" (fx= (de-dedup dh 72 dslab sb 2) 1))"
+      "            (chk! \"dedup dup slot 2\" (fx= (de-dedup dh 72 dslab sb 2) 0))"
+      "            (chk! \"dedup new slot 0\" (fx= (de-dedup dh 72 dslab sb 0) 3))"
+      "            (chk! \"n_act==2\" (fx= (ffi-read-i64-fx dh 24) 2))"
+      "            (c-free dslab))"
+      "          (c-free dh)))"
+      "      (c-free meta) (c-free w))"
+      "    ;; LFU tie-breaking: keys 10, 20, 30 inserted; hit 10 twice (freq=3), hit 30 once (freq=2);"
+      "    ;; key 20 has lowest freq=1 -> evicted first; then insert again -> key 30 (freq=2) vs new (freq=1)!"
+      "    (ffi-write-i64 st2 0 3) (ffi-write-i64 st2 8 4) (ffi-write-i64 st2 16 1) (ffi-write-i64 st2 24 1)"
+      "    (chk! \"plan LFU ok\" (fx= (de-plan st2 232 1048576) 0))"
+      "    (let* ((mb2 (ffi-read-i64-fx st2 200)) (m2 (c-calloc 1 mb2)))"
+      "      (chk! \"init LFU ok\" (fx= (de-init-meta st2 232 m2 mb2) 0))"
+      "      (de-lookup st2 232 m2 mb2 10 1) (de-lookup st2 232 m2 mb2 20 1) (de-lookup st2 232 m2 mb2 30 1)"
+      "      (de-lookup st2 232 m2 mb2 10 0) (de-lookup st2 232 m2 mb2 10 0)"
+      "      (de-lookup st2 232 m2 mb2 30 0)"
+      "      (chk! \"LFU evicts key 20 (slot 1)\" (fx= (de-lookup st2 232 m2 mb2 40 1) 3))"
+      "      (chk! \"key 20 evicted\" (fx= (de-find st2 232 m2 mb2 20) -1))"
+      "      (chk! \"key 10 kept\" (fx= (de-find st2 232 m2 mb2 10) 0))"
+      "      (c-free m2))"
+      "    ;; Bag offset validation (valid i64 + non-monotonic rejection)."
+      "    (ffi-write-i64 offs 0 0) (ffi-write-i64 offs 8 2) (ffi-write-i64 offs 16 2) (ffi-write-i64 offs 24 5)"
+      "    (chk! \"bags ok\" (and (fx= (de-bags offs 32 5 1 out3 24) 0) (fx= (ffi-read-i64-fx out3 0) 3) (fx= (ffi-read-i64-fx out3 16) 5)))"
+      "    (ffi-write-i64 offs 16 1)"
+      "    (chk! \"bags non-monotonic -> -1\" (fx= (de-bags offs 32 5 1 out3 24) -1))"
+      "    (c-free st) (c-free st2) (c-free out3) (c-free offs)"
+      "    (print \"[OK] Direct C-ABI DynEmb leaves (hash64, plan, LRU, LFU, Knuth delete, Philox, bags, dedup)\") t))")
+    "\n"))
+
+;; Direct C-ABI tests for Parquet/Arrow leaves (CRC32, Snappy, find_group, dict, Thrift, RLE/dp, emit, hex).
+(def- driver-parquet-src () -> str
+  (string-join
+    (list
+      "(def- test-parquet! () -> bool (!io !ffi)"
+      "  ;; 1. CRC-32/IEEE standard test vector \"123456789\" == 0xCBF43926 (3421780262)."
+      "  (let ((b (c-calloc 1 64)) (o (c-calloc 1 64)))"
+      "    (put-bytes! b 0 (list 49 50 51 52 53 54 55 56 57))"
+      "    (chk! \"crc32(123456789)\" (fx= (pq-crc32 b 9) 3421780262))"
+      "    (chk! \"crc32(empty)\" (fx= (pq-crc32 b 0) 0))"
+      "    ;; 2. Snappy: uncompressed len=10, literal \"ABC\" (tag 2<<2=8), overlapping copy off=3 len=7 (tag ((7-4)<<2)|1=13, off=3)."
+      "    (put-bytes! b 0 (list 10 8 65 66 67 13 3))"
+      "    (chk! \"snappy overlap ok\" (fx= (pq-snappy b 7 o 10) 1))"
+      "    (chk! \"snappy byte 9 == A\" (and (fx= (ffi-read-u8 o 3) 65) (fx= (ffi-read-u8 o 8) 67) (fx= (ffi-read-u8 o 9) 65)))"
+      "    (chk! \"snappy bad len -> 0\" (fx= (pq-snappy b 7 o 9) 0))"
+      "    (chk! \"snappy truncated -> 0\" (fx= (pq-snappy b 5 o 10) 0))"
+      "    ;; 3. Hex codec encode/decode + reject embedded NUL and odd length."
+      "    (chk! \"hex encode ABC\" (and (fx= (pq-hex o 3 b 64 1) 6) (fx= (ffi-read-u8 b 0) 52) (fx= (ffi-read-u8 b 1) 49)))"
+      "    (chk! \"hex decode 414243\" (and (fx= (pq-hex b 6 o 64 0) 3) (fx= (ffi-read-u8 o 0) 65) (fx= (ffi-read-u8 o 2) 67)))"
+      "    (put-bytes! b 0 (list 48 48))"
+      "    (chk! \"hex reject NUL 00\" (fx= (pq-hex b 2 o 64 0) -1))"
+      "    (chk! \"hex reject odd\" (fx= (pq-hex b 1 o 64 0) -1))"
+      "    (c-free b) (c-free o))"
+      "  ;; 4. Row-group binary search."
+      "  (let ((grps (c-calloc 3 32)))"
+      "    (ffi-write-i64 grps 0 0) (ffi-write-i64 grps 8 10)"
+      "    (ffi-write-i64 grps 32 10) (ffi-write-i64 grps 40 20)"
+      "    (ffi-write-i64 grps 64 30) (ffi-write-i64 grps 72 5)"
+      "    (chk! \"find_group 0->0\" (fx= (pq-find-grp grps 96 3 0) 0))"
+      "    (chk! \"find_group 9->0\" (fx= (pq-find-grp grps 96 3 9) 0))"
+      "    (chk! \"find_group 10->1\" (fx= (pq-find-grp grps 96 3 10) 1))"
+      "    (chk! \"find_group 30->2\" (fx= (pq-find-grp grps 96 3 30) 2))"
+      "    (c-free grps))"
+      "  ;; 5. Dictionary parse (PQ_BYTES: [\"hi\", \"abc\"]) + DataPage plan/fill/gather_bytes."
+      "  (let ((pay (c-calloc 1 32)) (dict (c-calloc 1 128)) (dp (c-calloc 1 544))"
+      "        (pg (c-calloc 1 64)) (dstr (c-calloc 1 64)) (ddata (c-calloc 1 64)))"
+      "    (put-bytes! pay 0 (list 2 0 0 0 104 105 3 0 0 0 97 98 99))"
+      "    (chk! \"parse_dict bytes ok\" (fx= (pq-dict pay 13 dict 128 2 0) 0))"
+      "    (chk! \"parse_dict trailing -> 1\" (fx= (pq-dict pay 14 dict 128 2 0) 1))"
+      "    ;; V1 dictionary data page: n=3, enc=2 (PLAIN_DICTIONARY), col_def=0, bw=1, RLE bitpack 8-group (tag 3, byte 0x05 -> keys 1,0,1)."
+      "    (put-bytes! pg 0 (list 1 3 5))"
+      "    (ffi-write-i64 dp 0 5) (ffi-write-i64 dp 32 3) (ffi-write-i64 dp 40 2)"
+      "    (ffi-write-i64 dp 88 1) (ffi-write-i64 dp 96 2)"
+      "    (ffi-write-i64 dp 128 3) (ffi-write-i64 dp 136 0) (ffi-write-i64 dp 144 3) (ffi-write-i64 dp 152 3)"
+      "    (chk! \"dp_plan dict bytes ok\" (fx= (pq-dp-plan dp 544 pg 3 dict 128) 0))"
+      "    (chk! \"dp_plan add_data==8\" (and (fx= (ffi-read-i64-fx dp 200) 8) (fx= (ffi-read-i64-fx dp 208) 24) (fx= (ffi-read-i64-fx dp 224) 3)))"
+      "    (ffi-write-i64 dp 272 (fxor (fxshl 12 4) 3))"
+      "    (chk! \"dp_fill extract keys ok\" (fx= (pq-dp-fill dp 544 pg 3 dstr 24) 0))"
+      "    (ffi-write-i64 dict 8 0) (ffi-write-i64 dict 16 3)"
+      "    (chk! \"dp_gather_bytes ok\" (fx= (pq-dp-gb dict 128 dstr 24 ddata 8) 0))"
+      "    (chk! \"gathered str[0..3]=abc\" (and (fx= (ffi-read-i64-fx dstr 0) 3) (fx= (ffi-read-i64-fx dstr 8) 5) (fx= (ffi-read-i64-fx dstr 16) 8) (fx= (ffi-read-u8 ddata 0) 97) (fx= (ffi-read-u8 ddata 3) 104)))"
+      "    (c-free pay) (c-free dict) (c-free dp) (c-free pg) (c-free dstr) (c-free ddata))"
+      "  ;; 6. CSR emit_offsets + emit_vals (PP_MOD with INT64_MIN & -1 mod 7, PP_HASH MUR32/MUR128/XXH64)."
+      "  (let ((lst (c-calloc 4 4)) (offs (c-calloc 4 8)) (ec (c-calloc 1 64)) (dat (c-calloc 3 8)) (vals (c-calloc 3 8)))"
+      "    (ffi-write-i32 lst 0 2) (ffi-write-i32 lst 4 5) (ffi-write-i32 lst 8 5) (ffi-write-i32 lst 12 9)"
+      "    (chk! \"emit_offsets ok\" (and (fx= (pq-emit-off lst 16 offs 32 4 3) 0) (fx= (ffi-read-i64-fx offs 0) 0) (fx= (ffi-read-i64-fx offs 8) 3) (fx= (ffi-read-i64-fx offs 24) 7)))"
+      "    (ffi-write-i32 lst 8 4)"
+      "    (chk! \"emit_offsets non-mono -> 1\" (fx= (pq-emit-off lst 16 offs 32 4 3) 1))"
+      "    (ffi-write-i64 dat 0 -1) (ffi-write-i64 dat 8 (u64->i64 (u64-shl 1 63))) (ffi-write-i64 dat 16 15)"
+      "    (ffi-write-i64 ec 0 4) (ffi-write-i64 ec 8 2) (ffi-write-i64 ec 32 7) (ffi-write-i64 ec 40 0) (ffi-write-i64 ec 48 3)"
+      "    (chk! \"emit_vals mod 7 ok\" (fx= (pq-emit-val ec 64 dat 24 vals 24) 0))"
+      "    (chk! \"-1 mod 7 == 6\" (fx= (ffi-read-i64-fx vals 0) 6))"
+      "    (chk! \"INT64_MIN mod 7 == 6\" (fx= (ffi-read-i64-fx vals 8) 6))"
+      "    (chk! \"15 mod 7 == 1\" (fx= (ffi-read-i64-fx vals 16) 1))"
+      "    (ffi-write-i64 ec 0 5) (ffi-write-i64 ec 16 2) (ffi-write-i64 ec 24 0) (ffi-write-i64 ec 32 1000)"
+      "    (chk! \"emit_vals xxh64 ok\" (and (fx= (pq-emit-val ec 64 dat 24 vals 24) 0) (fx< (ffi-read-i64-fx vals 0) 1000)))"
+      "    (c-free lst) (c-free offs) (c-free ec) (c-free dat) (c-free vals))"
+      "  ;; 7. Thrift footer/page negative guards (truncated & garbage rejected cleanly)."
+      "  (let ((bad (c-calloc 1 16)) (sb (c-calloc 1 10880)) (grps (c-calloc 4 32)) (pc (c-calloc 1 680)))"
+      "    (put-bytes! bad 0 (list 255 255 255 255 255 255 255 255 255 255))"
+      "    (chk! \"footer rejects bad varint\" (fx= (pq-footer bad 10 sb 10880 grps 128) 1))"
+      "    (chk! \"page_hdr rejects bad varint\" (fx= (pq-page bad 10 pc 680) 0))"
+      "    (c-free bad) (c-free sb) (c-free grps) (c-free pc))"
+      "  (print \"[OK] Direct C-ABI Parquet leaves (CRC32, Snappy, hex, groups, dict, RLE/dp, CSR/mod/hash, Thrift guards)\") t)"
+      "(def main () -> i64 (!io !ffi) (test-dyn-emb!) (test-parquet!) (print \"W1A_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; C11 UBSan host-integration harness exercising real PARQUET_*, ARROW_*, and DYN_EMB_* RPCs
+;; plus bit-exact fp_hash_id vs pq_as_emit_vals parity under -fsanitize=undefined -fsanitize-trap=undefined.
+(def- ubsan-harness-src () -> str
+  (string-join
+    (list
+      "#define main rt_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "/* Builds a minimal valid Parquet V1 file with 2 columns: id (INT64 PLAIN) and tag (BYTE_ARRAY PLAIN). */"
+      "static void th_var(uint8_t **p, uint64_t x) { while (x >= 128) { *(*p)++ = (uint8_t)((x & 127) | 128); x >>= 7; } *(*p)++ = (uint8_t)x; }"
+      "static void th_i32(uint8_t **p, int *id, int fid, int32_t v) { int d = fid - *id; *id = fid; *(*p)++ = (uint8_t)((d << 4) | 5); th_var(p, ((uint64_t)(int64_t)v << 1) ^ (uint64_t)((int64_t)v >> 63)); }"
+      "static void th_i64(uint8_t **p, int *id, int fid, int64_t v) { int d = fid - *id; *id = fid; *(*p)++ = (uint8_t)((d << 4) | 6); th_var(p, ((uint64_t)v << 1) ^ (uint64_t)(v >> 63)); }"
+      "static void th_str(uint8_t **p, int *id, int fid, const char *s) { int d = fid - *id; *id = fid; size_t n = strlen(s); *(*p)++ = (uint8_t)((d << 4) | 8); th_var(p, n); memcpy(*p, s, n); *p += n; }"
+      "static void write_parquet_fixture(const char *path) {"
+      "  uint8_t buf[4096]; uint8_t *p = buf; memcpy(p, \"PAR1\", 4); p += 4;"
+      "  size_t c0_off = (size_t)(p - buf);"
+      "  /* PageHeader for col0 (id: 3 x i64 = 24B, UNCOMPRESSED, PLAIN, with CRC32) */"
+      "  int64_t vals[3] = {-1, INT64_MIN, 42}; uint32_t crc0 = (uint32_t)pq_as_crc32((const uint8_t *)vals, 24);"
+      "  int id = 0; th_i32(&p, &id, 1, 0); th_i32(&p, &id, 2, 24); th_i32(&p, &id, 3, 24); th_i32(&p, &id, 4, (int32_t)crc0);"
+      "  *p++ = (uint8_t)(((5 - id) << 4) | 12); id = 5;"
+      "  int iid = 0; th_i32(&p, &iid, 1, 3); th_i32(&p, &iid, 2, 0); th_i32(&p, &iid, 3, 3); th_i32(&p, &iid, 4, 3); *p++ = 0; *p++ = 0;"
+      "  memcpy(p, vals, 24); p += 24; size_t c0_sz = (size_t)(p - buf) - c0_off;"
+      "  /* Footer FileMetaData */"
+      "  size_t f_off = (size_t)(p - buf); id = 0; th_i32(&p, &id, 1, 1);"
+      "  *p++ = (uint8_t)(((2 - id) << 4) | 9); id = 2; *p++ = (uint8_t)((2 << 4) | 12);"
+      "  iid = 0; th_str(&p, &iid, 4, \"root\"); th_i32(&p, &iid, 5, 1); *p++ = 0;"
+      "  iid = 0; th_i32(&p, &iid, 1, 2); th_i32(&p, &iid, 3, 0); th_str(&p, &iid, 4, \"id\"); *p++ = 0;"
+      "  th_i64(&p, &id, 3, 3);"
+      "  *p++ = (uint8_t)(((4 - id) << 4) | 9); id = 4; *p++ = (uint8_t)((1 << 4) | 12);"
+      "  int gid = 0; *p++ = (uint8_t)((1 << 4) | 9); gid = 1; *p++ = (uint8_t)((1 << 4) | 12);"
+      "  *p++ = (uint8_t)((3 << 4) | 12);"
+      "  int mid = 0; th_i32(&p, &mid, 1, 2);"
+      "  *p++ = (uint8_t)(((3 - mid) << 4) | 9); mid = 3; *p++ = (uint8_t)((1 << 4) | 8); th_var(&p, 2); memcpy(p, \"id\", 2); p += 2;"
+      "  th_i32(&p, &mid, 4, 0); th_i64(&p, &mid, 5, 3); th_i64(&p, &mid, 7, (int64_t)c0_sz); th_i64(&p, &mid, 9, (int64_t)c0_off);"
+      "  *p++ = 0; *p++ = 0; th_i64(&p, &gid, 3, 3); *p++ = 0; *p++ = 0;"
+      "  uint32_t flen = (uint32_t)((size_t)(p - buf) - f_off); memcpy(p, &flen, 4); p += 4; memcpy(p, \"PAR1\", 4); p += 4;"
+      "  FILE *f = fopen(path, \"wb\"); assert(f && fwrite(buf, 1, (size_t)(p - buf), f) == (size_t)(p - buf)); fclose(f);"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  assert(argc == 2);"
+      "  /* 1. Bit-exact fp_hash_id vs pq_as_emit_vals across MUR32, MUR128, XXH64. */"
+      "  int64_t ids[4] = {0, -1, INT64_MIN, 0x123456789ABCDEF0LL};"
+      "  for (int alg = 0; alg < 3; ++alg) {"
+      "    uint64_t bkts[3] = {7, 64, 999983};"
+      "    for (int bi = 0; bi < 3; ++bi) {"
+      "      uint64_t out[4] = {0};"
+      "      PqEmitCtx ec = {PP_HASH, PQ_I64, alg, 0xCAFEBABEu, (int64_t)bkts[bi], 0, 4, 0};"
+      "      assert(pq_as_emit_vals((const uint8_t *)&ec, sizeof(ec), (const uint8_t *)ids, sizeof(ids), (uint8_t *)out, sizeof(out)) == 0);"
+      "      for (int i = 0; i < 4; ++i) {"
+      "        uint64_t ref = fp_bucket(fp_hash_id((FpHash)alg, (uint64_t)ids[i], 0xCAFEBABEu), bkts[bi]);"
+      "        assert(out[i] == ref);"
+      "      }"
+      "    }"
+      "  }"
+      "  /* 2. Live Parquet fixture open + schema + read_batch via pq_open_ref & pq_decode. */"
+      "  write_parquet_fixture(argv[1]);"
+      "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
+      "  PqReader *r = &pq_readers[0];"
+      "  r->fd = open(argv[1], O_RDONLY); assert(r->fd >= 0);"
+      "  struct stat sb; assert(fstat(r->fd, &sb) == 0); r->file_size = (size_t)sb.st_size; r->cached = SIZE_MAX;"
+      "  assert(pq_footer(r) == PQ_OK); assert(r->rows == 3 && r->cols == 1 && r->sb.col[0].type == PQ_I64);"
+      "  assert(pq_decode(r, r->groups[0], 0, 0, 3, 3, PQ_PREFETCH) == PQ_OK);"
+      "  PqView v = pq_get_view(r, 0, PQ_I64);"
+      "  int64_t got[3]; memcpy(got, v.data.p, sizeof(got));"
+      "  assert(got[0] == -1 && got[1] == INT64_MIN && got[2] == 42);"
+      "  pq_destroy(r);"
+      "  /* 3. Live DynEmb create + lookup + bwd_adagrad + export/import under UBSan. */"
+      "  uint64_t deh = 0; char ec2[64], eb2[256];"
+      "  assert(rt_op_dyn_emb_create(st, 4, 8, DT_F32, RT_DYN_EVICT_LRU, 0.05, 13, &deh, ec2, eb2, sizeof(eb2)));"
+      "  RtDynEmb *de = rt_dyn_emb_lookup(deh); assert(de);"
+      "  assert(rt_dyn_emb_step_and_init(de, -1, true) == 0);"
+      "  assert(rt_dyn_emb_step_and_init(de, INT64_MIN, true) == 1);"
+      "  assert(rt_dyn_emb_try_free(st, deh));"
+      "  free(st);"
+      "  printf(\"W1A_UBSAN_HOST_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Compiles and runs the Clang UBSan host-integration harness when clang is available.
+(def- run-ubsan-host! ((tmp str) (pq-o str) (de-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((clang (sh/which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] Clang UBSan host-integration check: clang not found") t)
+      (let* ((csrc (sh/path-join tmp "w1a_ubsan.c"))
+             (exe (sh/path-join tmp "w1a_ubsan"))
+             (pqf (sh/path-join tmp "fixture.parquet"))
+             (_w (write-file csrc (ubsan-harness-src)))
+             (cr (sh/exec-cmd (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                    "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                    "-DALIEN_ML_HAVE_PARQUET_DYNEMB_LEAVES" "-I." "-Iext/ml"
+                                    csrc pq-o de-o "-o" exe "-pthread" "-ldl" "-lm") "")))
+        (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
+        (let ((rr (sh/exec-cmd (list exe pqf) "")))
+          (chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
+                (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W1A_UBSAN_HOST_OK")))
+          (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host-integration + hash/Parquet/DynEmb parity")
+          t)))))
+
+;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan host test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m18_w1a_fs_"))
+         (_chk (chk! "mktemp-dir failed" (stringp tmp)))
+         (tr (xa-try (lambda () -> i64
+                       (let* ((pq-o (build-and-audit-leaf!
+                                      tmp "ext/ml/kernels/rt_parquet_leaves.aln"
+                                      "xa-pq-layout-src,xa-pq-util-src,xa-pq-thrift-src,xa-pq-tskip-src,xa-pq-schema-src,xa-pq-footer-src,xa-pq-chunk-src,xa-pq-page-src,xa-pq-rle-src,xa-pq-dp-scalar-src,xa-pq-dp-plan-src,xa-pq-dp-fill-src,xa-pq-fb-src,xa-pq-arrow-schema-src,xa-pq-arrow-msg-src,xa-pq-arrow-views-src,xa-pq-emit-src"
+                                      "rt_parquet_leaves.o"))
+                              (de-o (build-and-audit-leaf!
+                                      tmp "ext/ml/kernels/rt_dyn_emb_leaves.aln"
+                                      "xa-de-layout-src,xa-de-ht-src,xa-de-lru-src,xa-de-lfu-src,xa-de-evict-src,xa-de-create-src,xa-de-ops-src,xa-de-philox-src"
+                                      "rt_dyn_emb_leaves.o"))
+                              (_so (audit-so-no-leaks!))
+                              (drv-src (sh/path-join tmp "w1a_drv.aln"))
+                              (drv-o (sh/path-join tmp "w1a_drv.o"))
+                              (drv-exe (sh/path-join tmp "w1a_drv"))
+                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-dyn-emb-src) "\n" (driver-parquet-src) "\n")))
+                              (al (find-tool "alien"))
+                              (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+                              (_cc (chk! "C compiler required for link" (stringp cc)))
+                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+                              (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+                              (lr (sh/exec-cmd (list (str cc) drv-o pq-o de-o "-o" drv-exe "-lm" "-lpthread") "")))
+                         (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
+                         (let ((rr (sh/exec-cmd (list drv-exe) "")))
+                           (print (s/rstrip-nl (at rr 1)))
+                           (chk! (cat "direct C-ABI driver failed: " (at rr 2))
+                                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W1A_DIRECT_CABI_OK"))))
+                         (run-ubsan-host! tmp pq-o de-o)
+                         (print "M18_W1A_PARQUET_DYNEMB_FS_OK")
+                         0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

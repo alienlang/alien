@@ -356,32 +356,49 @@
     (let ((local (sh/path-join (sh/path-join repo-root "build") name)))
       (if (sh/exec-p local) local (sh/which name))))
 
-  ;; Builds the freestanding Typed Alien-S SPIR-V verifier object into out-dir/vulkan_spirv_leaves.o.
-  (def- build-spirv-leaf-obj ((repo-root str) (ar str) (lib-dir str) (ptx-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+  ;; Builds a freestanding Typed Alien-S leaf object into ptx-dir/out-name with hidden symbol visibility.
+  (def- build-fs-leaf-obj ((repo-root str) (ar str) (lib-dir str) (ptx-dir str) (src-rel str) (qdef str) (out-name str))
+    -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((al (find-leaf-tool repo-root "alien"))
            (vf (find-leaf-tool repo-root "alien-ir-verify"))
            (builder (sh/path-join repo-root "ext/ml/kernels/build_fs_leaf_obj.aln"))
-           (leaf-src (sh/path-join repo-root "ext/ml/kernels/vulkan_spirv_leaves.aln"))
-           (out-o (sh/path-join ptx-dir "vulkan_spirv_leaves.o")))
+           (leaf-src (sh/path-join repo-root src-rel))
+           (out-o (sh/path-join ptx-dir out-name)))
       (cond
         ((or (null al) (null vf))
-         (cons 'err "emit-ptx-overlays: alien and alien-ir-verify required for vulkan_spirv_leaves.o"))
+         (cons 'err (cat "emit-ptx-overlays: alien and alien-ir-verify required for " out-name)))
         (t
          (let ((res (sh/exec-env (list (cons "TMPDIR" ptx-dir))
                                  (list ar "--lib-dir" lib-dir builder
-                                       "--src" leaf-src "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                                       "--src" leaf-src "--quoted-def" qdef "--visibility" "hidden"
                                        "--out" out-o "--alien" (str al) "--verifier" (str vf))
                                  "")))
            (if (fx= (at res 0) 0)
              (cons 'ok out-o)
-             (cons 'err (cat "emit-ptx-overlays: vulkan_spirv_leaves.o build failed: " (at res 2)))))))))
+             (cons 'err (cat "emit-ptx-overlays: " out-name " build failed: " (at res 2)))))))))
+
+  ;; Builds Parquet + DynEmb freestanding Typed Alien-S leaf objects when present in repo-root.
+  (def- build-pq-de-leaves ((repo-root str) (ar str) (lib-dir str) (ptx-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (if (not (sh/file-p (sh/path-join repo-root "ext/ml/kernels/rt_parquet_leaves.aln")))
+      (cons 'ok nil)
+      (let ((pq (build-fs-leaf-obj repo-root ar lib-dir ptx-dir "ext/ml/kernels/rt_parquet_leaves.aln"
+                                   "xa-pq-layout-src,xa-pq-util-src,xa-pq-thrift-src,xa-pq-tskip-src,xa-pq-schema-src,xa-pq-footer-src,xa-pq-chunk-src,xa-pq-page-src,xa-pq-rle-src,xa-pq-dp-scalar-src,xa-pq-dp-plan-src,xa-pq-dp-fill-src,xa-pq-fb-src,xa-pq-arrow-schema-src,xa-pq-arrow-msg-src,xa-pq-arrow-views-src,xa-pq-emit-src"
+                                   "rt_parquet_leaves.o")))
+        (if (not (eq (car pq) 'ok))
+          pq
+          (let ((de (build-fs-leaf-obj repo-root ar lib-dir ptx-dir "ext/ml/kernels/rt_dyn_emb_leaves.aln"
+                                       "xa-de-layout-src,xa-de-ht-src,xa-de-lru-src,xa-de-lfu-src,xa-de-evict-src,xa-de-create-src,xa-de-ops-src,xa-de-philox-src"
+                                       "rt_dyn_emb_leaves.o")))
+            (if (not (eq (car de) 'ok))
+              de
+              (cons 'ok (list "-DALIEN_ML_HAVE_PARQUET_DYNEMB_LEAVES" (str (cdr pq)) (str (cdr de))))))))))
 
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir.
   ;; Returns (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-I<canon-dir>" ...)) or (cons 'err msg).
   (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((src-dir (sh/path-join repo-root "ext/ml"))
            (emit-script (sh/path-join (sh/path-join src-dir "kernels") "emit_ml_ptx.aln")))
-      (if (not (sh/file-p emit-script))
+      (if (and (not (equal only "pq-de")) (not (sh/file-p emit-script)))
         (cons 'err (cat "emit-ptx-overlays: missing Pure-Alien PTX emitter: " emit-script))
         (let ((ar (find-alien-run repo-root)))
           (if (null ar)
@@ -390,37 +407,43 @@
               (if (null ptx-dir)
                 (cons 'err (cat "emit-ptx-overlays: out-dir missing, symlinked, or invalid: " out-dir))
                 (let* ((lib-dir (sh/path-join repo-root "lib"))
-                       (argv (if (or (fx= (len only) 0) (equal only "all"))
-                               (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)
-                               (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir "--only" only)))
-                       (res (sh/exec-env (list (cons "TMPDIR" ptx-dir)) argv ""))
-                       (need-spv-o (or (equal only "vulkan-spirv") (equal only "shaders")
-                                       (equal only "ptx-spirv") (equal only "all") (fx= (len only) 0))))
-                  (cond
-                    ((not (fx= (at res 0) 0))
-                     (cons 'err (cat "emit-ptx-overlays: emit_ml_ptx.aln failed: " (at res 2))))
-                    ((not (overlay-headers-regular-p ptx-dir (sys-readdir ptx-dir)))
-                     (cons 'err (cat "emit-ptx-overlays: symlinked or non-regular overlay header in " ptx-dir)))
-                    (need-spv-o
-                     (let ((lo (build-spirv-leaf-obj repo-root (str ar) lib-dir ptx-dir)))
-                       (if (not (eq (car lo) 'ok))
-                         lo
-                         (let ((obj (str (cdr lo))))
-                           (cond
-                             ((equal only "vulkan-spirv")
-                              (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" ptx-dir) obj)))
-                             ((equal only "shaders")
-                              (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir) obj)))
-                             ((equal only "ptx-spirv")
-                              (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" ptx-dir) obj)))
-                             (t
-                              (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir) obj))))))))
-                    ((equal only "metal-msl")
-                     (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir))))
-                    ((equal only "ptx-msl")
-                     (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir))))
-                    (t
-                     (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)))))))))))))
+                       (pq-de (build-pq-de-leaves repo-root (str ar) lib-dir ptx-dir)))
+                  (if (or (not (eq (car pq-de) 'ok)) (equal only "pq-de"))
+                    pq-de
+                    (let* ((pd-flags (cdr pq-de))
+                           (argv (if (or (fx= (len only) 0) (equal only "all"))
+                                   (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)
+                                   (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir "--only" only)))
+                           (res (sh/exec-env (list (cons "TMPDIR" ptx-dir)) argv ""))
+                           (need-spv-o (or (equal only "vulkan-spirv") (equal only "shaders")
+                                           (equal only "ptx-spirv") (equal only "all") (fx= (len only) 0))))
+                      (cond
+                        ((not (fx= (at res 0) 0))
+                         (cons 'err (cat "emit-ptx-overlays: emit_ml_ptx.aln failed: " (at res 2))))
+                        ((not (overlay-headers-regular-p ptx-dir (sys-readdir ptx-dir)))
+                         (cons 'err (cat "emit-ptx-overlays: symlinked or non-regular overlay header in " ptx-dir)))
+                        (need-spv-o
+                         (let ((lo (build-fs-leaf-obj repo-root (str ar) lib-dir ptx-dir
+                                                      "ext/ml/kernels/vulkan_spirv_leaves.aln"
+                                                      "xa-vulkan-spirv-leaves-src" "vulkan_spirv_leaves.o")))
+                           (if (not (eq (car lo) 'ok))
+                             lo
+                             (let ((obj (str (cdr lo))))
+                               (cond
+                                 ((equal only "vulkan-spirv")
+                                  (cons 'ok (append (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" ptx-dir) obj) pd-flags)))
+                                 ((equal only "shaders")
+                                  (cons 'ok (append (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir) obj) pd-flags)))
+                                 ((equal only "ptx-spirv")
+                                  (cons 'ok (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" ptx-dir) obj) pd-flags)))
+                                 (t
+                                  (cons 'ok (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir) obj) pd-flags))))))))
+                        ((equal only "metal-msl")
+                         (cons 'ok (append (list "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir)) pd-flags)))
+                        ((equal only "ptx-msl")
+                         (cons 'ok (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_GENERATED_MSL" (cat "-I" ptx-dir)) pd-flags)))
+                        (t
+                         (cons 'ok (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)) pd-flags))))))))))))))
 
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into a canonicalized private temp dir.
   ;; Resolves the freshly created private temp dir physically so symlinked system TMPDIR roots (e.g. macOS
@@ -454,15 +477,13 @@
                   ((and gen-spirv-p gen-msl-p) "shaders")
                   (gen-spirv-p "vulkan-spirv")
                   (gen-msl-p "metal-msl")
-                  (t "")))
-           (no-msl (if gen-msl-p nil (list "-DALIEN_ML_NO_GEN_MSL=1"))))
-      (if (fx= (len sel) 0)
-        (cons 'ok (cons nil no-msl))
-        (let ((r (emit-ptx-overlays repo-root sel)))
-          (if (eq (car r) 'ok)
-            (cons 'ok (cons (car (cdr r)) (append (cdr (cdr r)) no-msl)))
-            (cons 'err (cat "rt-build-daemon: " (str (cdr r))
-                            " (set ALIEN_ML_NO_GEN_PTX=1, ALIEN_ML_NO_GEN_SPIRV=1, and/or ALIEN_ML_NO_GEN_MSL=1 to opt out)")))))))
+                  (t "pq-de")))
+           (no-msl (if gen-msl-p nil (list "-DALIEN_ML_NO_GEN_MSL=1")))
+           (r (emit-ptx-overlays repo-root sel)))
+      (if (eq (car r) 'ok)
+        (cons 'ok (cons (car (cdr r)) (append (cdr (cdr r)) no-msl)))
+        (cons 'err (cat "rt-build-daemon: " (str (cdr r))
+                        " (set ALIEN_ML_NO_GEN_PTX=1, ALIEN_ML_NO_GEN_SPIRV=1, and/or ALIEN_ML_NO_GEN_MSL=1 to opt out)")))))
 
   ;; Computes the lowercase SHA-256 hex digest of an existing file on disk.
   (def- file-sha256-hex ((path str)) -> str !fs-ro

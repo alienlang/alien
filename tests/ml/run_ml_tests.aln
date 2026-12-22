@@ -1877,6 +1877,9 @@
       (run-marker-check repo-dir "Packed-PTX size diet: make ml-runtime sizes, size ratchet, codec round trip & fail-closed, mock-CUDA, live GPU (CPU / GPU)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_ptx_diet_test.aln") nil
         "[PASS] m15_ptx_diet_test")
+      (run-marker-check repo-dir "W1A Parquet + DynEmb freestanding Typed Alien-S leaves (nm -u, .so leak, direct C-ABI, parity, UBSan)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_w1a_parquet_dynemb_fs_test.aln") nil
+        "M18_W1A_PARQUET_DYNEMB_FS_OK")
       (run-marker-check repo-dir "A100 2,000-step BF16 training soak, checkpoint replay & 4-GPU lockstep (JSON audit; --live-full on GPUs)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_a100_long_horizon_train_test.aln") nil
         "[PASS] m15_a100_long_horizon_train_test (CPU JSON audit)")
