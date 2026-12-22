@@ -883,8 +883,20 @@
                                              (i32-vec-make 0 0) (i32-vec-make 0 0)))
          (inf-ok (match (bm25/bm25-score-doc inf-idx "a" 0)
                    ((res/Ok sc0) (and (f64> sc0 1.0) (not (f64< (f64-vec-ref (bcore/bm25index-blk-max-score inf-idx) 0) sc0))))
-                   (_ nil))))
-    (and z-ok r-ok b-ok lev-ok qt-ok inf-ok)))
+                   (_ nil)))
+         (pos-inf-cfg (bcore/make-bm25config (f64/ 1.0 0.0) 1.0 (bm25/default-tok-opts) nil (bm25/default-search-limits)))
+         (pos-inf-idx (bcore/build-derived-index pos-inf-cfg 1 1 2 (i32-vec-from-list '(2))
+                                                 "a" (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0 1))
+                                                 (i32-vec-from-list '(0)) (i32-vec-from-list '(2))
+                                                 (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         (zero-k1-cfg (bcore/make-bm25config 0.0 1.0 (bm25/default-tok-opts) nil (bm25/default-search-limits)))
+         (zero-k1-idx (bcore/build-derived-index zero-k1-cfg 1 1 3 (i32-vec-from-list '(3))
+                                                 "a" (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0 1))
+                                                 (i32-vec-from-list '(0)) (i32-vec-from-list '(3))
+                                                 (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         (mtf-ok (and (fx= (i32-vec-ref (bcore/bm25index-blk-max-tf pos-inf-idx) 0) 2)
+                      (fx= (i32-vec-ref (bcore/bm25index-blk-max-tf zero-k1-idx) 0) 3))))
+    (and z-ok r-ok b-ok lev-ok qt-ok inf-ok mtf-ok)))
 
 ;; Regressions for 61-bit fixnum / i32 overflow on large k and max-d boundaries.
 (def- test-fixmax-regressions? () -> bool

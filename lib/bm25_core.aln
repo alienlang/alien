@@ -232,30 +232,31 @@
       ((f64> x 131000.0) 2147483647)
       (t (fx+ (f64->int (f64* x 16384.0)) 1))))
 
-  ;; Single-pass 6-GPR+3-XMM read-only leaf computing exact (max-tf, max-bm25-score) over one block [p..pe).
-  ;; Defers tf==1 postings via min-dn1 (+Inf sentinel; zero f64/ on 96% of postings) and scores tf>=2 exactly.
-  (def- scan-blk-leaf ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (pe i64)
-                       (mtf i64) (ik1 f64) (best f64) (min-dn1 f64)) -> (values i64 f64)
+  ;; Tight 4-GPR read-only max-tf scan over L1-hot ptfs[p..pe) (independent of score sign/finiteness).
+  (def- scan-blk-mtf ((ptfs i32-vec) (p i64) (pe i64) (mtf i64)) -> i64
     (if (fx>= p pe)
-      (let ((sc (if (and (f64> ik1 0.0) (f64< min-dn1 (f64/ 1.0 0.0)))
-                  (let ((sc1 (f64/ ik1 (f64+ 1.0 min-dn1))))
-                    (if (f64> sc1 best) sc1 best))
-                  best)))
-        (values mtf sc))
+      mtf
+      (let ((tf (i32-vec-ref ptfs p)))
+        (scan-blk-mtf ptfs (fx+ p 1) pe (if (fx> tf mtf) tf mtf)))))
+
+  ;; Read-only unboxed-f64 leaf computing exact max BM25 score over [p..pe) for ik1 > 0.0 (zero l.alloc, ro-fns!).
+  ;; Defers tf==1 postings via min-dn1 (+Inf sentinel; zero f64/ on 96% of postings) and scores tf>=2 exactly.
+  (def- scan-blk-score ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (pe i64)
+                        (ik1 f64) (best f64) (min-dn1 f64)) -> f64
+    (if (fx>= p pe)
+      (if (f64< min-dn1 (f64/ 1.0 0.0))
+        (let ((sc1 (f64/ ik1 (f64+ 1.0 min-dn1))))
+          (if (f64> sc1 best) sc1 best))
+        best)
       (let ((tf (i32-vec-ref ptfs p))
             (dn (f64-vec-ref dnorms (i32-vec-ref pdocs p))))
         (if (fx= tf 1)
-          (scan-blk-leaf pdocs ptfs dnorms (fx+ p 1) pe mtf ik1 best (if (f64< dn min-dn1) dn min-dn1))
-          (let* ((nmtf (if (fx> tf mtf) tf mtf))
-                 (nbest (if (f64> ik1 0.0)
-                          (let* ((ftf (f64 tf))
-                                 (sc (f64/ (f64* ik1 ftf) (f64+ ftf dn))))
-                            (if (f64> sc best) sc best))
-                          best)))
-            (scan-blk-leaf pdocs ptfs dnorms (fx+ p 1) pe nmtf ik1 nbest min-dn1))))))
+          (scan-blk-score pdocs ptfs dnorms (fx+ p 1) pe ik1 best (if (f64< dn min-dn1) dn min-dn1))
+          (let* ((ftf (f64 tf))
+                 (sc (f64/ (f64* ik1 ftf) (f64+ ftf dn))))
+            (scan-blk-score pdocs ptfs dnorms (fx+ p 1) pe ik1 (if (f64> sc best) sc best) min-dn1))))))
 
-  ;; Single-pass fused Block-Max WAND metadata builder filling bdoc, btf, bsc, bq, tmax, and tmq in one traversal
-  ;; over all terms and 64-posting blocks (O(1) Wasm32 stack; zero redundant scans of pdocs/ptfs/bsc).
+  ;; @opt-hot Single-pass fused Block-Max WAND metadata builder filling bdoc, btf, bsc, bq, tmax, and tmq with zero PWF kills.
   (def- fill-derived-blks ((po i32-vec) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (ik1s f64-vec)
                            (nt i64) (tid i64) (p i64) (p1 i64) (bi i64) (ik1 f64) (tbest f64)
                            (bdoc !i32-vec) (btf !i32-vec) (bsc !f64-vec) (bq !i32-vec)
@@ -264,15 +265,16 @@
     (cond
       ((fx< p p1)
        (let* ((pe0 (fx+ p 64))
-              (pe (if (fx< pe0 p1) pe0 p1)))
-         (bind ((mtf i64) (sc f64)) (scan-blk-leaf pdocs ptfs dnorms p pe 1 ik1 0.0 (f64/ 1.0 0.0))
-           (let* ((ntb (if (f64> sc tbest) sc tbest))
-                  ((bdoc1 !i32-vec) (i32-vec-set bdoc bi (i32-vec-ref pdocs (fx- pe 1))))
-                  ((btf1 !i32-vec) (i32-vec-set btf bi mtf))
-                  ((bsc1 !f64-vec) (f64-vec-set bsc bi sc))
-                  ((bq1 !i32-vec) (i32-vec-set bq bi (quant-upper-q14 sc))))
-             (fill-derived-blks po pdocs ptfs dnorms ik1s nt tid pe p1 (fx+ bi 1) ik1 ntb
-                                bdoc1 btf1 bsc1 bq1 tmax tmq)))))
+              (pe (if (fx< pe0 p1) pe0 p1))
+              (sc (if (f64> ik1 0.0) (scan-blk-score pdocs ptfs dnorms p pe ik1 0.0 (f64/ 1.0 0.0)) 0.0))
+              (mtf (scan-blk-mtf ptfs p pe 1))
+              (ntb (if (f64> sc tbest) sc tbest))
+              ((bdoc1 !i32-vec) (i32-vec-set bdoc bi (i32-vec-ref pdocs (fx- pe 1))))
+              ((btf1 !i32-vec) (i32-vec-set btf bi mtf))
+              ((bsc1 !f64-vec) (f64-vec-set bsc bi sc))
+              ((bq1 !i32-vec) (i32-vec-set bq bi (quant-upper-q14 sc))))
+         (fill-derived-blks po pdocs ptfs dnorms ik1s nt tid pe p1 (fx+ bi 1) ik1 ntb
+                            bdoc1 btf1 bsc1 bq1 tmax tmq)))
       ((fx>= tid 0)
        (let* (((tmax1 !f64-vec) (f64-vec-set tmax tid tbest))
               ((tmq1 !i32-vec) (i32-vec-set tmq tid (quant-upper-q14 tbest)))
