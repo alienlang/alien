@@ -1,0 +1,169 @@
+;;; Structured GIR for the AlienServe setup and data-movement kernels.
+
+(module as_ptx_setup
+  (import ptx_emit_cabi :as cg)
+  (export setup-kernels)
+
+  ;; Constructs the GIR nodes for a fixed group of named operands.
+  (def- map-names ((f (fn (str) any)) (names (list str))) -> (list any)
+    (if (null names) nil (cons (funcall f (car names)) (map-names f (cdr names)))))
+
+  ;; Reads a signed 32-bit field from the frozen AsStepDesc device copy.
+  (def- desc-i32 ((off any)) -> any
+    (cg/c-ld 'i32 'global (cg/c-ptr-add (cg/c-var 'u64 "desc") off)))
+
+  ;; Widens a validated nonnegative i32 index before scaling it by the element size.
+  (def- idx-i32 ((i any) (bytes i64)) -> any
+    (cg/c-idx-u64 (cg/c-bitcast 'u32 'i32 i) bytes))
+
+  ;; Addresses an i32 array field of AsStepDesc using a row index.
+  (def- desc-row ((base i64) (row any)) -> any
+    (desc-i32 (cg/c-binop 'u64 'add (idx-i32 row 4) (cg/c-lit 'u64 base))))
+
+  ;; Computes the linear index of an x-axis thread using CUDA's 32-bit arithmetic.
+  (def- linear-i32 () -> any
+    (cg/c-bitcast 'i32 'u32
+      (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x) (cg/c-coord 'tid-x))))
+
+  ;; Gets the first byte of a BF16 row, widening before the row-stride multiply.
+  (def- bf16-row ((base any) (row any) (cols any)) -> any
+    (cg/c-ptr-add base (cg/c-binop 'u64 'shl
+      (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 row) (cg/c-cast 'u64 'i32 cols))
+      (cg/c-lit 'u32 1))))
+
+  ;; Emits a block-strided loop over full 16-byte vectors in a BF16 row.
+  (def- for-vectors ((body (list any))) -> any
+    (cg/c-for "i" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)) (cg/c-var 'i32 "vecs")
+              (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)) body))
+
+  ;; Zeroes the vector portion of a padded row without touching its scalar tail.
+  (def- zero-vectors () -> any
+    (let ((zero (cg/c-lit 'u32 0)))
+      (for-vectors (list (cg/c-stv 'global 'u32 4
+        (cg/c-ptr-add (cg/c-var 'u64 "dst") (idx-i32 (cg/c-var 'i32 "i") 16))
+        (list zero zero zero zero))))))
+
+  ;; Copies the vector portion of an embedding row with aligned uint4 loads and stores.
+  (def- copy-embedding () -> (list any)
+    (let* ((names '("v0" "v1" "v2" "v3"))
+           (zero (cg/c-lit 'u32 0))
+           (off (idx-i32 (cg/c-var 'i32 "i") 16)))
+      (append (map-names (lambda ((n str)) (cg/c-let n 'u32 zero)) names)
+              (list (for-vectors
+                (list (cg/c-ldv 'global 'u32 4 names (cg/c-ptr-add (cg/c-var 'u64 "src") off))
+                      (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (cg/c-var 'u64 "dst") off)
+                        (map-names (lambda ((n str)) (cg/c-var 'u32 n)) names))))))))
+
+  ;; Applies bounded block-table deltas with the original descriptor offsets and grid stride.
+  (def- block-deltas () -> any
+    (let* ((i (cg/c-var 'i32 "i")) (seq (cg/c-var 'i32 "seq")) (blk (cg/c-var 'i32 "blk"))
+           (base (cg/c-ptr-add (cg/c-var 'u64 "desc") (cg/c-lit 'u64 78960)))
+           (d (cg/c-var 'u64 "delta"))
+           (stride (cg/c-binop 'u32 'mul (cg/c-coord 'bdim-x) (cg/c-coord 'gdim-x)))
+           (index (cg/c-mad 'u32 (cg/c-bitcast 'u32 'i32 seq) (cg/c-lit 'u32 2560)
+                          (cg/c-bitcast 'u32 'i32 blk))))
+      (cg/make-cabikernel "k_apply_block_deltas"
+        (list (cg/cparam-ptr "block_table") (cg/cparam-ptr "desc")) nil nil nil
+        (list (cg/c-let "n" 'i32 (desc-i32 (cg/c-lit 'u64 24)))
+              (cg/c-for "i" 'i32 (linear-i32) (cg/c-var 'i32 "n") (cg/c-bitcast 'i32 'u32 stride)
+                (list (cg/c-let "delta" 'u64 (cg/c-ptr-add base (idx-i32 i 12)))
+                      (cg/c-let "seq" 'i32 (cg/c-ld 'i32 'global d))
+                      (cg/c-let "blk" 'i32 (cg/c-ld 'i32 'global (cg/c-ptr-add d (cg/c-lit 'u64 4))))
+                      (cg/c-if (cg/c-binop 'bool 'bit-and
+                                 (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 'i32 seq) (cg/c-lit 'u32 256))
+                                 (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 'i32 blk) (cg/c-lit 'u32 2560)))
+                        (list (cg/c-st 'global 'i32
+                                (cg/c-ptr-add (cg/c-var 'u64 "block_table") (cg/c-idx-u64 index 4))
+                                (cg/c-ld 'i32 'global (cg/c-ptr-add d (cg/c-lit 'u64 8))))) nil)))))))
+
+  ;; Looks up an input or previous sampled token and zeroes graph-padding rows when requested.
+  (def- embed-tokens () -> any
+    (let* ((row (cg/c-var 'i32 "row")) (h (cg/c-var 'i32 "H")) (tok (cg/c-var 'i32 "tok"))
+           (prev (cg/c-var 'i32 "prev")) (m (cg/c-var 'i32 "M_eff")) (zero (cg/c-lit 'i32 0)))
+      (cg/make-cabikernel "k_embed_tokens"
+        (append (map-names cg/cparam-ptr '("out" "embed" "desc" "prev_sampled"))
+                (map-names (lambda ((n str)) (cg/cparam-scalar n 'i32)) '("H" "vocab_size" "row_offset" "M_eff"))) nil nil nil
+        (append
+          (list (cg/c-let "row" 'i32
+                  (cg/c-binop 'i32 'add (cg/c-var 'i32 "row_offset") (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x))))
+                (cg/c-let "vecs" 'i32 (cg/c-binop 'i32 'shr h (cg/c-lit 'u32 3)))
+                (cg/c-let "dst" 'u64 (bf16-row (cg/c-var 'u64 "out") row h))
+                (cg/c-if (cg/c-cmp 'ge 'i32 row (desc-i32 (cg/c-lit 'u64 8)))
+                  (list (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'i32 m zero) (cg/c-cmp 'lt 'i32 row m))
+                          (list (zero-vectors)) nil) (cg/c-return)) nil)
+                (cg/c-let "prev" 'i32 (desc-row 49260 row))
+                (cg/c-let "tok" 'i32 zero)
+                (cg/c-if (cg/c-cmp 'ge 'i32 prev zero)
+                  (list (cg/c-set "tok" 'i32 (cg/c-ld 'i32 'global
+                    (cg/c-ptr-add (cg/c-var 'u64 "prev_sampled") (idx-i32 prev 4)))))
+                  (list (cg/c-set "tok" 'i32 (desc-row 108 row))))
+                (cg/c-set "tok" 'i32
+                  (cg/c-select 'i32 (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 'i32 tok)
+                    (cg/c-bitcast 'u32 'i32 (cg/c-var 'i32 "vocab_size"))) tok zero))
+                (cg/c-let "src" 'u64 (bf16-row (cg/c-var 'u64 "embed") tok h)))
+          (copy-embedding)))))
+
+  ;; Zeroes padded rows and their scalar tails. Like CUDA, rows with a full
+  ;; vector must start at a 16-byte-aligned address.
+  (def- zero-bf16-rows () -> any
+    (let* ((row (cg/c-var 'i32 "row")) (cols (cg/c-var 'i32 "cols")) (desc (cg/c-var 'u64 "desc"))
+           (valid (cg/c-var 'i32 "valid")) (vecs (cg/c-var 'i32 "vecs")) (zero (cg/c-lit 'i32 0)))
+      (cg/make-cabikernel "k_zero_bf16_rows"
+        (list (cg/cparam-ptr "buf") (cg/cparam-ptr "desc") (cg/cparam-scalar "valid_rows_ovr" 'i32)
+              (cg/cparam-scalar "M_eff" 'i32) (cg/cparam-scalar "cols" 'i32)) nil nil nil
+        (list (cg/c-let "valid" 'i32 (cg/c-var 'i32 "valid_rows_ovr"))
+              (cg/c-if (cg/c-cmp 'lt 'i32 valid zero)
+                (list (cg/c-pred-ld (cg/c-cmp 'ne 'u64 desc (cg/c-lit 'u64 0)) "valid" 'global 'i32
+                        (cg/c-ptr-add desc (cg/c-lit 'u64 8)) zero)) nil)
+              (cg/c-let "row" 'i32 (cg/c-binop 'i32 'add valid (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x))))
+              (cg/c-if (cg/c-cmp 'ge 'i32 row (cg/c-var 'i32 "M_eff")) (list (cg/c-return)) nil)
+              (cg/c-let "dst" 'u64 (bf16-row (cg/c-var 'u64 "buf") row cols))
+              (cg/c-let "vecs" 'i32 (cg/c-binop 'i32 'shr cols (cg/c-lit 'u32 3)))
+              (zero-vectors)
+              (cg/c-for "c" 'i32 (cg/c-binop 'i32 'add (cg/c-binop 'i32 'shl vecs (cg/c-lit 'u32 3))
+                                    (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x))) cols
+                        (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x))
+                (list (cg/c-st 'global 'u16
+                        (cg/c-ptr-add (cg/c-var 'u64 "dst") (idx-i32 (cg/c-var 'i32 "c") 2))
+                        (cg/c-lit 'u16 0))))))))
+
+  ;; Converts one FP16 element per thread using the size_t index of the CUDA kernel.
+  (def- f16-to-bf16 () -> any
+    (let ((off (cg/c-binop 'u64 'shl (cg/c-var 'u64 "i") (cg/c-lit 'u32 1))))
+      (cg/make-cabikernel "k_f16_to_bf16"
+        (list (cg/cparam-ptr "dst") (cg/cparam-ptr "src") (cg/cparam-scalar "n" 'u64)) nil nil nil
+        (list (cg/c-let "i" 'u64 (cg/c-binop 'u64 'add
+                (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+              (cg/c-if (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "i") (cg/c-var 'u64 "n"))
+                (list (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "dst") off)
+                        (cg/c-f32-to-bf16 (cg/c-f16-to-f32 (cg/c-ld 'u16 'global
+                          (cg/c-ptr-add (cg/c-var 'u64 "src") off)))))) nil)))))
+
+  ;; Packs the two BF16 lanes in a word as FP16 with round-to-nearest-even.
+  (def- convert-word ((name str)) -> any
+    (let ((v (cg/c-var 'u32 name)))
+      (cg/c-pack-f16x2 (cg/c-bf16x2-lo-f32 v) (cg/c-bf16x2-hi-f32 v))))
+
+  ;; Keeps the aligned eight-element vector path and the bounded scalar tail.
+  (def- bf16-to-f16-vec () -> any
+    (let* ((names '("x0" "x1" "x2" "x3"))
+           (i (cg/c-var 'i32 "first")) (n (cg/c-var 'i32 "n_elem"))
+           (off (idx-i32 i 2)) (tail (idx-i32 (cg/c-var 'i32 "j") 2))
+           (src (cg/c-var 'u64 "src")) (dst (cg/c-var 'u64 "dst"))
+           (end (cg/c-binop 'i32 'add i (cg/c-lit 'i32 8))))
+      (cg/make-cabikernel "k_bf16_to_f16_vec"
+        (list (cg/cparam-ptr "dst") (cg/cparam-ptr "src") (cg/cparam-scalar "n_elem" 'i32)) nil nil nil
+        (list (cg/c-let "first" 'i32 (cg/c-binop 'i32 'shl (linear-i32) (cg/c-lit 'u32 3)))
+              (cg/c-if (cg/c-cmp 'lt 'i32 (cg/c-binop 'i32 'add i (cg/c-lit 'i32 7)) n)
+                (append (map-names (lambda ((name str)) (cg/c-let name 'u32 (cg/c-lit 'u32 0))) names)
+                        (list (cg/c-ldv 'global 'u32 4 names (cg/c-ptr-add src off))
+                              (cg/c-stv 'global 'u32 4 (cg/c-ptr-add dst off) (map-names convert-word names))))
+                (list (cg/c-for "j" 'i32 i (cg/c-binop 'i32 'min n end) (cg/c-lit 'i32 1)
+                        (list (cg/c-st 'global 'u16 (cg/c-ptr-add dst tail)
+                                (cg/c-f32-to-f16 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global
+                                  (cg/c-ptr-add src tail)))))))))))))
+
+  ;; Returns the five setup kernels shared by the Ampere and Hopper engines.
+  (def setup-kernels () -> (list any)
+    (list (block-deltas) (embed-tokens) (zero-bf16-rows) (f16-to-bf16) (bf16-to-f16-vec))))

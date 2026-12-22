@@ -1,0 +1,590 @@
+;;; ext/ml/serve/as_plan_leaves.aln -- Freestanding Typed Alien-S planning, validation,
+;;; block-table mirror, split-K/TP schedule selection, and finite-only BF16 argmax leaves.
+;;; Compiled via `ext/ml/kernels/build_fs_leaf_obj.aln --quoted-def xa-as-plan-leaves-src --visibility hidden`
+;;; and gated by `build/alien-ir-verify --strict-unpriv`. Zero GC, zero libc, zero FPU/SIMD.
+
+;; Returns byte-slice little-endian I/O and IEEE f32 bit-predicate Typed Alien-S leaf forms.
+(def xa-as-plan-io-src ()
+  '(
+    ;; Reads a little-endian unsigned 16-bit integer from immutable byte slice s at offset off.
+    (def as_rd_u16 ((s (slice u8)) (off i64)) -> i64
+      (return (bit-or (at s off) (shl (at s (+ off 1)) 8))))
+
+    ;; Reads a little-endian signed 16-bit integer from immutable byte slice s at offset off.
+    (def as_rd_i16 ((s (slice u8)) (off i64)) -> i64
+      (let ((u i64 (call-leaf as_rd_u16 s off)))
+        (if (>= u 32768) (return (- u 65536)))
+        (return u)))
+
+    ;; Reads a little-endian unsigned 32-bit integer from immutable byte slice s at offset off.
+    (def as_rd_u32 ((s (slice u8)) (off i64)) -> i64
+      (let ((b0 i64 (at s off))
+            (b1 i64 (at s (+ off 1)))
+            (b2 i64 (at s (+ off 2)))
+            (b3 i64 (at s (+ off 3))))
+        (return (bit-or b0 (bit-or (shl b1 8) (bit-or (shl b2 16) (shl b3 24)))))))
+
+    ;; Reads a little-endian signed 32-bit integer from immutable byte slice s at offset off.
+    (def as_rd_i32 ((s (slice u8)) (off i64)) -> i64
+      (let ((u i64 (call-leaf as_rd_u32 s off)))
+        (if (>= u 2147483648) (return (- u 4294967296)))
+        (return u)))
+
+    ;; Reads a little-endian signed 32-bit integer from mutable byte slice s at offset off.
+    (def as_rd_i32_mut ((s (slice u8 mut)) (off i64)) -> i64
+      (let ((b0 i64 (at s off))
+            (b1 i64 (at s (+ off 1)))
+            (b2 i64 (at s (+ off 2)))
+            (b3 i64 (at s (+ off 3))))
+        (let ((u i64 (bit-or b0 (bit-or (shl b1 8) (bit-or (shl b2 16) (shl b3 24))))))
+          (if (>= u 2147483648) (return (- u 4294967296)))
+          (return u))))
+
+    ;; Writes a little-endian 32-bit integer v into mutable byte slice s at offset off.
+    (def as_wr_u32 ((s (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put! s off (bit-and v 255))
+      (put! s (+ off 1) (bit-and (shr v 8) 255))
+      (put! s (+ off 2) (bit-and (shr v 16) 255))
+      (put! s (+ off 3) (bit-and (shr v 24) 255))
+      (return 0))
+
+    ;; Writes a little-endian 64-bit integer v into mutable byte slice s at offset off.
+    (def as_wr_u64 ((s (slice u8 mut)) (off i64) (v i64)) -> i64
+      (let ((d0 i64 (call-leaf as_wr_u32 s off (bit-and v 4294967295)))
+            (d1 i64 (call-leaf as_wr_u32 s (+ off 4) (bit-and (shr v 32) 4294967295))))
+        (return (+ d0 d1))))
+
+    ;; Aligns byte size sz upward to 256-byte GPU alignment boundary.
+    (def as_align256 ((sz i64)) -> i64
+      (return (bit-and (+ sz 255) -256)))
+
+    ;; Returns 1 iff IEEE f32 bit pattern u represents a finite float >= 0.0f.
+    (def as_f32_finite_nonneg ((u i64)) -> i64
+      (let ((sgn i64 (bit-and (shr u 31) 1))
+            (mag i64 (bit-and u 2147483647)))
+        (if (and (= sgn 0) (< mag 2139095040)) (return 1))
+        (if (= mag 0) (return 1))
+        (return 0)))
+
+    ;; Returns 1 iff IEEE f32 bit pattern u represents a finite float in (0.0f, 1.0f].
+    (def as_f32_unit_open_hi ((u i64)) -> i64
+      (let ((sgn i64 (bit-and (shr u 31) 1))
+            (mag i64 (bit-and u 2147483647)))
+        (if (and (= sgn 0) (and (> mag 0) (<= mag 1065353216))) (return 1))
+        (return 0)))))
+
+;; Returns guard-page safe AsTpConfig and AsStepDesc validation Typed Alien-S leaf forms.
+(def xa-as-plan-val-src ()
+  '(
+    ;; Guard-page safe AsTpConfig (64 B) validation: checks struct_size (first 4 B) BEFORE reading body.
+    (def as_leaf_validate_tp_cfg ((cfg (slice u8))) -> i64
+      (if (< (len cfg) 4) (return -1))
+      (let ((sz i64 (call-leaf as_rd_u32 cfg 0)))
+        (if (!= sz 64) (return -2)))
+      (if (< (len cfg) 64) (return -1))
+      (let ((ver i64 (call-leaf as_rd_u32 cfg 4))
+            (tp i64 (call-leaf as_rd_i32 cfg 8))
+            (tm i64 (call-leaf as_rd_i32 cfg 12))
+            (mb i64 (call-leaf as_rd_i32 cfg 16))
+            (nd i64 (call-leaf as_rd_i32 cfg 20))
+            (cut i64 (call-leaf as_rd_i32 cfg 56))
+            (tmo i64 (call-leaf as_rd_i32 cfg 60)))
+        (if (!= ver 1) (return -3))
+        (if (and (!= tp 1) (!= tp 2)) (return -4))
+        (if (or (< tm 0) (> tm 3)) (return -5))
+        (if (or (< mb -1) (> mb 1)) (return -6))
+        (if (and (!= nd 0) (!= nd tp)) (return -7))
+        (if (< cut 0) (return -8))
+        (if (and (!= tmo 0) (or (< tmo 100) (> tmo 600000))) (return -8))
+        (if (> nd 0)
+          (let ((i i64 0))
+            (while (< i nd)
+              (let ((di i64 (call-leaf as_rd_i32 cfg (+ 24 (* i 4)))))
+                (if (or (< di 0) (>= di 64)) (return -9))
+                (let ((j i64 0))
+                  (while (< j i)
+                    (if (= di (call-leaf as_rd_i32 cfg (+ 24 (* j 4)))) (return -10))
+                    (set! j (+ j 1)))))
+              (set! i (+ i 1)))))
+        (return 0)))
+
+    ;; Validates speculative-decoding cross-field invariants when spec_k > 0.
+    (def as_val_spec_fields ((desc (slice u8)) (vocab_size i64)) -> i64
+      (let ((ntok i64 (call-leaf as_rd_i32 desc 8))
+            (ndec i64 (call-leaf as_rd_i32 desc 12))
+            (npref i64 (call-leaf as_rd_i32 desc 16))
+            (nlog i64 (call-leaf as_rd_i32 desc 20))
+            (speck i64 (call-leaf as_rd_i32 desc 40)))
+        (if (= speck 0) (return 0))
+        (if (or (!= ntok (+ speck 1)) (or (!= nlog (+ speck 1)) (or (!= ndec 0) (!= npref 1)))) (return -30))
+        (if (or (!= (call-leaf as_rd_i32 desc 68716) 0) (!= (call-leaf as_rd_i32 desc 69740) (+ speck 1))) (return -31))
+        (let ((ss i64 (call-leaf as_rd_i32 desc 67692))
+              (pos0 i64 (call-leaf as_rd_i32 desc 16492))
+              (i i64 0))
+          (if (or (< ss 0) (>= ss 256)) (return -32))
+          (while (< i ntok)
+            (let ((tss i64 (call-leaf as_rd_i32 desc (+ 32876 (* i 4))))
+                  (lti i64 (call-leaf as_rd_i32 desc (+ 71788 (* i 4))))
+                  (tpos i64 (call-leaf as_rd_i32 desc (+ 16492 (* i 4))))
+                  (tpo i64 (call-leaf as_rd_i32 desc (+ 49260 (* i 4))))
+                  (tmp i64 (call-leaf as_rd_u32 desc (+ 72812 (* i 4))))
+                  (tp i64 (call-leaf as_rd_u32 desc (+ 73836 (* i 4))))
+                  (tk i64 (call-leaf as_rd_i32 desc (+ 74860 (* i 4)))))
+              (if (or (!= tss ss) (or (!= lti i) (or (!= tpos (+ pos0 i)) (>= tpo 0)))) (return -33))
+              (if (and (> (bit-and tmp 2147483647) 925353388)
+                       (or (> tk 0) (< (bit-and tp 2147483647) 1065351538)))
+                (return -34)))
+            (set! i (+ i 1)))
+          (let ((j i64 0))
+            (while (< j speck)
+              (let ((dt i64 (call-leaf as_rd_i32 desc (+ 44 (* j 4))))
+                    (dp i64 (call-leaf as_rd_u32 desc (+ 76 (* j 4))))
+                    (tid i64 (call-leaf as_rd_i32 desc (+ 108 (* (+ j 1) 4)))))
+                (if (or (< dt 0) (or (>= dt vocab_size) (or (!= tid dt) (!= dp 1065353216)))) (return -35)))
+              (set! j (+ j 1)))))
+        (return 0)))
+
+    ;; Validates prefill sequence contiguity, non-overlap (O(S + T) token-coverage bitmap at work[81920..82432)),
+    ;; and token-sum == ntok - ndec.
+    (def as_val_prefill_fields ((desc (slice u8)) (max_pos i64) (work (slice u8 mut))) -> i64
+      (let ((ntok i64 (call-leaf as_rd_i32 desc 8))
+            (ndec i64 (call-leaf as_rd_i32 desc 12))
+            (npref i64 (call-leaf as_rd_i32 desc 16))
+            (sum i64 0) (i i64 0) (z i64 81920))
+        (if (< (len work) 82464) (return -17))
+        (while (< z 82432)
+          (put! work z 0)
+          (set! z (+ z 1)))
+        (while (< i npref)
+          (let ((ss i64 (call-leaf as_rd_i32 desc (+ 67692 (* i 4))))
+                (to i64 (call-leaf as_rd_i32 desc (+ 68716 (* i 4))))
+                (tl i64 (call-leaf as_rd_i32 desc (+ 69740 (* i 4))))
+                (kl i64 (call-leaf as_rd_i32 desc (+ 70764 (* i 4)))))
+            (if (or (< ss 0) (>= ss 256)) (return -16))
+            (if (or (< to ndec) (or (<= tl 0) (> (+ to tl) ntok))) (return -17))
+            (if (or (< kl tl) (> kl max_pos)) (return -18))
+            (let ((bpos i64 (- kl tl)) (tk i64 0))
+              (while (< tk tl)
+                (let ((ti i64 (+ to tk)))
+                  (let ((bo i64 (+ 81920 (shr ti 3))) (bm i64 (shl 1 (bit-and ti 7))))
+                    (if (!= (bit-and (at work bo) bm) 0) (return -17))
+                    (put! work bo (bit-or (at work bo) bm)))
+                  (if (or (!= (call-leaf as_rd_i32 desc (+ 32876 (* ti 4))) ss)
+                          (!= (call-leaf as_rd_i32 desc (+ 16492 (* ti 4))) (+ bpos tk)))
+                    (return -18)))
+                (set! tk (+ tk 1))))
+            (set! sum (+ sum tl)))
+          (set! i (+ i 1)))
+        (if (!= sum (- ntok ndec)) (return -18))
+        (return 0)))))
+
+;; Returns duplicate-delta and unique-seq-slot validation Typed Alien-S leaf forms.
+(def xa-as-plan-val3-src ()
+  '(
+    ;; Rejects duplicate (seq_slot, logical_block) updates within one step using the 81920 B bitmap work[0..81920)
+    ;; (cleared again before returning so the scratch stays zeroed); deltas are range-checked by the caller.
+    (def as_val_delta_dups ((desc (slice u8)) (work (slice u8 mut))) -> i64
+      (if (< (len work) 82464) (return -27))
+      (let ((ndel i64 (call-leaf as_rd_i32 desc 24)) (i i64 0) (rc i64 0))
+        (while (and (< i ndel) (= rc 0))
+          (let ((off i64 (+ 78960 (* i 12))))
+            (let ((bit i64 (+ (* (call-leaf as_rd_i32 desc off) 2560) (call-leaf as_rd_i32 desc (+ off 4)))))
+              (let ((bo i64 (shr bit 3)) (bm i64 (shl 1 (bit-and bit 7))))
+                (if (!= (bit-and (at work bo) bm) 0)
+                  (set! rc -27)
+                  (put! work bo (bit-or (at work bo) bm))))))
+          (set! i (+ i 1)))
+        (let ((j i64 0))
+          (while (< j i)
+            (let ((off i64 (+ 78960 (* j 12))))
+              (let ((bit i64 (+ (* (call-leaf as_rd_i32 desc off) 2560) (call-leaf as_rd_i32 desc (+ off 4)))))
+                (put! work (shr bit 3) (bit-and (at work (shr bit 3)) (bit-xor 255 (shl 1 (bit-and bit 7)))))))
+            (set! j (+ j 1))))
+        (return rc)))
+
+    ;; Zeroes the 512 B (4096-bit) token bitmap work[81920..82432).
+    (def as_val_clear_tok_bits ((work (slice u8 mut))) -> i64
+      (let ((z i64 81920))
+        (while (< z 82432)
+          (put! work z 0)
+          (set! z (+ z 1)))
+        (return 0)))
+
+    ;; Sets token bit ti in the token bitmap; returns 1 when it was already set (duplicate), else 0.
+    (def as_val_mark_tok_once ((work (slice u8 mut)) (ti i64)) -> i64
+      (let ((bo i64 (+ 81920 (shr ti 3))) (bm i64 (shl 1 (bit-and ti 7))))
+        (if (!= (bit-and (at work bo) bm) 0) (return 1))
+        (put! work bo (bit-or (at work bo) bm))
+        (return 0)))
+
+    ;; Rejects duplicate seq_slot across all decode rows and prefill sequences (bitmap at work[82432..82464)).
+    (def as_val_unique_seqs ((desc (slice u8)) (work (slice u8 mut))) -> i64
+      (if (< (len work) 82464) (return -28))
+      (let ((ndec i64 (call-leaf as_rd_i32 desc 12)) (npref i64 (call-leaf as_rd_i32 desc 16)) (z i64 82432))
+        (while (< z 82464)
+          (put! work z 0)
+          (set! z (+ z 1)))
+        (let ((i i64 0))
+          (while (< i (+ ndec npref))
+            (let ((ss i64 0))
+              (if (< i ndec)
+                (set! ss (call-leaf as_rd_i32 desc (+ 65644 (* i 4))))
+                (set! ss (call-leaf as_rd_i32 desc (+ 67692 (* (- i ndec) 4)))))
+              (let ((bo i64 (+ 82432 (shr ss 3))) (bm i64 (shl 1 (bit-and ss 7))))
+                (if (!= (bit-and (at work bo) bm) 0) (return -28))
+                (put! work bo (bit-or (at work bo) bm))))
+            (set! i (+ i 1))))
+        (return 0)))))
+
+;; Returns top-level AsStepDesc cross-field validator Typed Alien-S leaf forms.
+(def xa-as-plan-val2-src ()
+  '(
+    ;; Validates AsStepDesc (179312 B) fail-closed with full cross-field invariants before launch.
+    ;; aux[0..16) = limits {max_kv_blocks, vocab_size, max_pos, prev_step_sample_rows} (4 x i32);
+    ;; aux[16..144) = fsm_used[32*i32] schema active flags; work = >= 82464 B validation scratch
+    ;; (delta bitmap | token bitmap | seq-slot bitmap).
+    (def as_leaf_validate_step_desc ((desc (slice u8)) (aux (slice u8)) (work (slice u8 mut))) -> i64
+      (if (or (< (len desc) 179312) (or (< (len aux) 144) (< (len work) 82464))) (return -1))
+      (let ((max_kv_blocks i64 (call-leaf as_rd_i32 aux 0))
+            (vocab_size i64 (call-leaf as_rd_i32 aux 4))
+            (max_pos i64 (call-leaf as_rd_i32 aux 8))
+            (prev_rows i64 (call-leaf as_rd_i32 aux 12))
+            (slot i64 (call-leaf as_rd_i32 desc 0))
+            (ntok i64 (call-leaf as_rd_i32 desc 8))
+            (ndec i64 (call-leaf as_rd_i32 desc 12))
+            (npref i64 (call-leaf as_rd_i32 desc 16))
+            (nlog i64 (call-leaf as_rd_i32 desc 20))
+            (ndel i64 (call-leaf as_rd_i32 desc 24))
+            (nfsm i64 (call-leaf as_rd_i32 desc 32))
+            (speck i64 (call-leaf as_rd_i32 desc 40)))
+        (if (or (< slot 0) (>= slot 2)) (return -2))
+        (if (or (<= ntok 0) (> ntok 4096)) (return -3))
+        (if (or (< ndec 0) (or (> ndec 256) (> ndec ntok))) (return -4))
+        (if (or (< npref 0) (> npref 256)) (return -5))
+        (if (or (< nlog 0) (> nlog 256)) (return -6))
+        (if (or (< ndel 0) (> ndel 8192)) (return -7))
+        (if (or (< nfsm 0) (> nfsm 256)) (return -8))
+        (if (or (< speck 0) (> speck 8)) (return -9))
+        (let ((i i64 0))
+          (while (< i nfsm)
+            (let ((off i64 (+ 177264 (* i 8))))
+              (let ((fs i64 (call-leaf as_rd_i16 desc off))
+                    (sid i64 (call-leaf as_rd_i16 desc (+ off 2))))
+                (if (or (< fs 0) (or (>= fs 256) (or (< sid -1) (>= sid 32)))) (return -25))
+                (if (and (>= sid 0) (= (call-leaf as_rd_i32 aux (+ 16 (* sid 4))) 0)) (return -26))))
+            (set! i (+ i 1))))
+        (let ((sr i64 (call-leaf as_val_spec_fields desc vocab_size)))
+          (if (!= sr 0) (return sr)))
+        (let ((i i64 0))
+          (while (< i ntok)
+            (let ((ss i64 (call-leaf as_rd_i32 desc (+ 32876 (* i 4))))
+                  (pos i64 (call-leaf as_rd_i32 desc (+ 16492 (* i 4))))
+                  (po i64 (call-leaf as_rd_i32 desc (+ 49260 (* i 4))))
+                  (tid i64 (call-leaf as_rd_i32 desc (+ 108 (* i 4)))))
+              (if (or (< ss 0) (>= ss 256)) (return -10))
+              (if (or (< pos 0) (>= pos max_pos)) (return -11))
+              (if (or (< po -1) (or (>= po 256) (>= po prev_rows))) (return -12))
+              (if (and (< po 0) (or (< tid 0) (>= tid vocab_size))) (return -13)))
+            (set! i (+ i 1))))
+        (let ((i i64 0))
+          (while (< i ndec)
+            (let ((ss i64 (call-leaf as_rd_i32 desc (+ 65644 (* i 4))))
+                  (kl i64 (call-leaf as_rd_i32 desc (+ 66668 (* i 4))))
+                  (tss i64 (call-leaf as_rd_i32 desc (+ 32876 (* i 4))))
+                  (tpos i64 (call-leaf as_rd_i32 desc (+ 16492 (* i 4)))))
+              (if (or (< ss 0) (or (>= ss 256) (!= tss ss))) (return -14))
+              (if (or (<= kl 0) (or (> kl max_pos) (!= (- kl 1) tpos))) (return -15)))
+            (set! i (+ i 1))))
+        (let ((pr i64 (call-leaf as_val_prefill_fields desc max_pos work)))
+          (if (!= pr 0) (return pr)))
+        (let ((ur i64 (call-leaf as_val_unique_seqs desc work)))
+          (if (!= ur 0) (return ur)))
+        (let ((cz i64 (call-leaf as_val_clear_tok_bits work)) (i i64 0))
+          (while (< i nlog)
+            (let ((ti i64 (call-leaf as_rd_i32 desc (+ 71788 (* i 4))))
+                  (tmp i64 (call-leaf as_rd_u32 desc (+ 72812 (* i 4))))
+                  (tp i64 (call-leaf as_rd_u32 desc (+ 73836 (* i 4)))))
+              (if (or (< ti 0) (>= ti ntok)) (return -19))
+              ;; Two logits rows naming one token would race in-place on that token's residual (O(ntok) bitmap).
+              (if (!= (call-leaf as_val_mark_tok_once work ti) 0) (return -29))
+              (if (= (call-leaf as_f32_finite_nonneg tmp) 0) (return -20))
+              (if (= (call-leaf as_f32_unit_open_hi tp) 0) (return -21)))
+            (set! i (+ i 1))))
+        (let ((i i64 0))
+          (while (< i ndel)
+            (let ((off i64 (+ 78960 (* i 12))))
+              (let ((ss i64 (call-leaf as_rd_i32 desc off))
+                    (lb i64 (call-leaf as_rd_i32 desc (+ off 4)))
+                    (pb i64 (call-leaf as_rd_i32 desc (+ off 8))))
+                (if (or (< ss 0) (>= ss 256)) (return -22))
+                (if (or (< lb 0) (>= lb 2560)) (return -23))
+                (if (or (< pb 0) (>= pb max_kv_blocks)) (return -24))))
+            (set! i (+ i 1))))
+        (return (call-leaf as_val_delta_dups desc work))))))
+
+;; Returns TP-sharded buffer planning, split-K/TP scheduling, block-table mirror, and argmax leaves.
+(def xa-as-plan-sched-src ()
+  '(
+    ;; Computes 256B-aligned per-rank TP-sharded weight, KV-cache, and scratch byte budgets.
+    (def as_leaf_plan_buffers ((params (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len params) 72) (< (len out) 40)) (return -1))
+      (let ((h i64 (call-leaf as_rd_i32 params 0))
+            (ffn i64 (call-leaf as_rd_i32 params 8))
+            (nl i64 (call-leaf as_rd_i32 params 16))
+            (nq i64 (call-leaf as_rd_i32 params 24))
+            (nkv i64 (call-leaf as_rd_i32 params 32))
+            (v i64 (call-leaf as_rd_i32 params 40))
+            (quant i64 (call-leaf as_rd_i32 params 48))
+            (kv_blks i64 (call-leaf as_rd_i32 params 56))
+            (tp i64 (call-leaf as_rd_i32 params 64)))
+        (if (or (<= h 0) (or (<= ffn 0) (or (<= nl 0) (or (<= nq 0) (or (<= nkv 0) (<= v 0)))))) (return -2))
+        (if (and (!= tp 1) (!= tp 2)) (return -3))
+        (let ((eff_blks i64 kv_blks) (tp_sh i64 (- tp 1)))
+          (let ((nkv_l i64 (shr nkv tp_sh)) (nq_l i64 (shr nq tp_sh))
+                (ffn_l i64 (shr ffn tp_sh)) (v_l i64 (shr v tp_sh)))
+            (if (<= eff_blks 0) (set! eff_blks 256))
+            (if (or (<= nkv_l 0) (or (<= nq_l 0) (or (<= ffn_l 0) (<= v_l 0)))) (return -4))
+            (let ((repl_el i64 (+ (* v h) (+ h (* nl (* 2 h)))))
+                  (shard_lin i64 (* nl (+ (* h (+ (* nq_l 128) (* 2 (* nkv_l 128)))) (+ (* h (* nq_l 128)) (* 3 (* h ffn_l))))))
+                  (lm_el i64 (* v_l h))
+                  (kv_per_blk i64 (* (* (* nkv_l 16) 128) 4)))
+              (let ((lin_bytes i64 (* shard_lin 2)))
+                (if (= quant 1) (set! lin_bytes (+ (shr shard_lin 1) (shr shard_lin 4))))
+                (let ((w_bytes i64 (call-leaf as_align256 (+ (* (+ repl_el lm_el) 2) lin_bytes)))
+                      (kv_bytes i64 (call-leaf as_align256 (* (* nl eff_blks) kv_per_blk)))
+                      (scr_bytes i64 (call-leaf as_align256 (+ (* 4096 (* h 4)) (+ (* 4096 (* ffn_l 4)) (* 256 (* v_l 2)))))))
+                  (let ((per_rank i64 (call-leaf as_align256 (+ (+ w_bytes kv_bytes) scr_bytes))))
+                    (let ((w0 i64 (call-leaf as_wr_u64 out 0 w_bytes))
+                          (w1 i64 (call-leaf as_wr_u64 out 8 kv_bytes))
+                          (w2 i64 (call-leaf as_wr_u64 out 16 scr_bytes))
+                          (w3 i64 (call-leaf as_wr_u64 out 24 per_rank))
+                          (w4 i64 (call-leaf as_wr_u64 out 32 eff_blks)))
+                      (return (+ w0 (+ w1 (+ w2 (+ w3 w4))))))))))))))
+
+    ;; Selects split-K factor in {1, 2, 4, 8} for BF16/AWQ decode or prefill GEMM.
+    (def as_leaf_select_splitk ((m i64) (n i64) (k i64) (quant i64) (is_sm90 i64)) -> i64
+      (if (< k 1024) (return 1))
+      (if (<= m 4)
+        (let ()
+          (if (= quant 1)
+            (let () (if (>= k 4096) (return 8)) (return 4)))
+          (return 4)))
+      (if (<= m 32)
+        (let () (if (!= is_sm90 0) (return 2)) (return 4)))
+      (if (<= m 128) (return 2))
+      (return 1))
+
+    ;; Selects TP per-step collective schedule from params[7*i32].
+    (def as_leaf_select_tp_sched ((params (slice u8))) -> i64
+      (if (< (len params) 28) (return 0))
+      (let ((m i64 (call-leaf as_rd_i32 params 0))
+            (h i64 (call-leaf as_rd_i32 params 4))
+            (tp i64 (call-leaf as_rd_i32 params 8))
+            (transport i64 (call-leaf as_rd_i32 params 12))
+            (mb_ov i64 (call-leaf as_rd_i32 params 16))
+            (ar_cut i64 (call-leaf as_rd_i32 params 20))
+            (p2p_ok i64 (call-leaf as_rd_i32 params 24)))
+        (if (<= tp 1) (return 0))
+        (if (= transport 2) (return 4))
+        (let ((payload i64 (* (* m h) 2)))
+          (if (and (!= p2p_ok 0) (and (<= m 64) (<= payload ar_cut)))
+            (return 1))
+          (if (and (!= mb_ov 0) (>= m 32)) (return 3))
+          (return 2))))))
+
+;; Returns host block-table mirror and exact finite-only BF16 argmax Typed Alien-S leaf forms.
+(def xa-as-plan-bt-src ()
+  '(
+    ;; Applies step block deltas to host block-table mirror (256*2560*i32) & phys_ref, logging each previous
+    ;; physical block (i32 per delta, stored after the table at bt[2621440..2654208)) so a failed step can
+    ;; be rolled back exactly.
+    (def as_leaf_apply_block_deltas ((bt (slice u8 mut)) (pref (slice u8 mut)) (desc (slice u8))) -> i64
+      (let ((max_kv_blocks i64 (shr (len pref) 2)))
+        (if (< (len desc) 179312) (return -1))
+        (if (< (len bt) 2654208) (return -2))
+        (if (<= max_kv_blocks 0) (return -3))
+        (let ((ndel i64 (call-leaf as_rd_i32 desc 24)) (i i64 0))
+          (if (or (< ndel 0) (> ndel 8192)) (return -4))
+          (while (< i ndel)
+            (let ((off i64 (+ 78960 (* i 12))))
+              (let ((ss i64 (call-leaf as_rd_i32 desc off))
+                    (lb i64 (call-leaf as_rd_i32 desc (+ off 4)))
+                    (pb i64 (call-leaf as_rd_i32 desc (+ off 8))))
+                (if (or (< ss 0) (>= ss 256)) (return -5))
+                (if (or (< lb 0) (>= lb 2560)) (return -6))
+                (if (or (< pb 0) (>= pb max_kv_blocks)) (return -7))
+                (let ((bt_off i64 (* (+ (* ss 2560) lb) 4)))
+                  (let ((old_pb i64 (call-leaf as_rd_i32_mut bt bt_off)))
+                    (let ((du i64 (call-leaf as_wr_u32 bt (+ 2621440 (* i 4)) old_pb)))
+                      (set! du du))
+                    (if (!= old_pb pb)
+                      (let ()
+                        (if (and (>= old_pb 0) (< old_pb max_kv_blocks))
+                          (let ((rc i64 (call-leaf as_rd_i32_mut pref (* old_pb 4))))
+                            (if (> rc 0)
+                              (let ((d0 i64 (call-leaf as_wr_u32 pref (* old_pb 4) (- rc 1))))
+                                (set! d0 d0)))))
+                        (let ((d1 i64 (call-leaf as_wr_u32 bt bt_off pb))
+                              (nrc i64 (call-leaf as_rd_i32_mut pref (* pb 4))))
+                          (let ((d2 i64 (call-leaf as_wr_u32 pref (* pb 4) (+ nrc 1))))
+                            (set! d2 (+ d1 d2))))))))))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Clears retired seq_slot in host block-table mirror and decrements phys_ref counts.
+    (def as_leaf_clear_seq_slot ((bt (slice u8 mut)) (pref (slice u8 mut)) (seq_slot i64)) -> i64
+      (let ((max_kv_blocks i64 (shr (len pref) 2)))
+        (if (or (< seq_slot 0) (>= seq_slot 256)) (return -1))
+        (if (< (len bt) 2621440) (return -2))
+        (if (<= max_kv_blocks 0) (return -3))
+        (let ((base i64 (* (* seq_slot 2560) 4)) (lb i64 0))
+          (while (< lb 2560)
+            (let ((off i64 (+ base (* lb 4))))
+              (let ((pb i64 (call-leaf as_rd_i32_mut bt off)))
+                (if (and (>= pb 0) (< pb max_kv_blocks))
+                  (let ((rc i64 (call-leaf as_rd_i32_mut pref (* pb 4))))
+                    (if (> rc 0)
+                      (let ((d0 i64 (call-leaf as_wr_u32 pref (* pb 4) (- rc 1))))
+                        (set! d0 d0)))
+                    (let ((d1 i64 (call-leaf as_wr_u32 bt off -1)))
+                      (set! d1 d1))))))
+            (set! lb (+ lb 1)))
+          (return 0))))
+
+    ;; Exact IEEE BF16 finite-only deterministic argmax over row_idx of [num_rows, vocab_size].
+    ;; Excludes NaN/+Inf/-Inf; lowest-index tie-break; returns -1 when all logits are non-finite.
+    (def as_leaf_bf16_argmax_finite ((logits (slice u8)) (vocab_size i64) (row_idx i64)) -> i64
+      (if (or (<= vocab_size 0) (< row_idx 0)) (return -1))
+      (let ((base i64 (* (* row_idx vocab_size) 2)))
+        (if (< (len logits) (+ base (* vocab_size 2))) (return -1))
+        (let ((best_id i64 -1) (best_key i64 -1000000) (v i64 0))
+          (while (< v vocab_size)
+            (let ((off i64 (+ base (* v 2))))
+              (let ((u i64 (bit-or (at logits off) (shl (at logits (+ off 1)) 8))))
+                (if (!= (bit-and u 32640) 32640)
+                  (let ((key i64 (bit-and u 32767)))
+                    (if (!= (bit-and u 32768) 0) (set! key (- 0 key)))
+                    (if (or (< best_id 0) (> key best_key))
+                      (let () (set! best_key key) (set! best_id v)))))))
+            (set! v (+ v 1)))
+          (return best_id))))))
+
+;; Returns block-delta rollback and KV page mapping/ownership validation Typed Alien-S leaf forms.
+(def xa-as-plan-kv-src ()
+  '(
+    ;; Reverts a previously applied delta set exactly (reverse order) using the undo log written by apply.
+    (def as_leaf_undo_block_deltas ((bt (slice u8 mut)) (pref (slice u8 mut)) (desc (slice u8))) -> i64
+      (let ((max_kv_blocks i64 (shr (len pref) 2)))
+        (if (or (< (len desc) 179312) (< (len bt) 2654208)) (return -1))
+        (let ((ndel i64 (call-leaf as_rd_i32 desc 24)) (i i64 0))
+          (if (or (< ndel 0) (> ndel 8192)) (return -2))
+          (set! i (- ndel 1))
+          (while (>= i 0)
+            (let ((off i64 (+ 78960 (* i 12))))
+              (let ((ss i64 (call-leaf as_rd_i32 desc off))
+                    (lb i64 (call-leaf as_rd_i32 desc (+ off 4)))
+                    (pb i64 (call-leaf as_rd_i32 desc (+ off 8)))
+                    (old_pb i64 (call-leaf as_rd_i32_mut bt (+ 2621440 (* i 4)))))
+                (let ((bt_off i64 (* (+ (* ss 2560) lb) 4)))
+                  (if (and (!= old_pb pb) (= (call-leaf as_rd_i32_mut bt bt_off) pb))
+                    (let ()
+                      (let ((rc i64 (call-leaf as_rd_i32_mut pref (* pb 4))))
+                        (if (> rc 0)
+                          (let ((d0 i64 (call-leaf as_wr_u32 pref (* pb 4) (- rc 1))))
+                            (set! d0 d0))))
+                      (if (and (>= old_pb 0) (< old_pb max_kv_blocks))
+                        (let ((rc2 i64 (call-leaf as_rd_i32_mut pref (* old_pb 4))))
+                          (let ((d1 i64 (call-leaf as_wr_u32 pref (* old_pb 4) (+ rc2 1))))
+                            (set! d1 d1))))
+                      (let ((d2 i64 (call-leaf as_wr_u32 bt bt_off old_pb)))
+                        (set! d2 d2)))))))
+            (set! i (- i 1)))
+          (return 0))))
+
+    ;; Returns 0 iff logical blocks [lo, hi] of seq_slot ss are all mapped (pb in [0, max)); else -40.
+    (def as_kv_mapped ((bt (slice u8)) (ss i64) (lo i64) (hi i64) (max_kv i64)) -> i64
+      (let ((lb i64 lo))
+        (while (<= lb hi)
+          (let ((pb i64 (call-leaf as_rd_i32 bt (* (+ (* ss 2560) lb) 4))))
+            (if (or (< pb 0) (>= pb max_kv)) (return -40)))
+          (set! lb (+ lb 1)))
+        (return 0)))
+
+    ;; Returns 0 iff every mapped block in [lo, hi] of seq_slot ss is private (refcount == 1); else -42.
+    ;; span packs the inclusive range as lo * 65536 + hi.
+    (def as_kv_private ((bt (slice u8)) (pref (slice u8)) (ss i64) (span i64)) -> i64
+      (let ((lb i64 (shr span 16)) (hi i64 (bit-and span 65535)))
+        (while (<= lb hi)
+          (let ((pb i64 (call-leaf as_rd_i32 bt (* (+ (* ss 2560) lb) 4))))
+            (if (!= (call-leaf as_rd_i32 pref (* pb 4)) 1) (return -42)))
+          (set! lb (+ lb 1)))
+        (return 0)))
+
+    ;; Validates (AFTER the step's block deltas were applied) that every KV page read by every decode row and
+    ;; prefill sequence is mapped and every page written (new decode token page / prefill chunk pages) is private.
+    (def as_leaf_validate_kv_pages ((desc (slice u8)) (bt (slice u8)) (pref (slice u8))) -> i64
+      (let ((max_kv i64 (shr (len pref) 2)))
+        (if (or (< (len desc) 179312) (or (< (len bt) 2621440) (<= max_kv 0))) (return -1))
+        (let ((ndec i64 (call-leaf as_rd_i32 desc 12)) (npref i64 (call-leaf as_rd_i32 desc 16)) (i i64 0))
+          (while (< i ndec)
+            (let ((ss i64 (call-leaf as_rd_i32 desc (+ 65644 (* i 4))))
+                  (kl i64 (call-leaf as_rd_i32 desc (+ 66668 (* i 4)))))
+              (let ((nb i64 (shr (+ kl 15) 4)))
+                (let ((mr i64 (call-leaf as_kv_mapped bt ss 0 (- nb 1) max_kv)))
+                  (if (!= mr 0) (return mr)))
+                (let ((pr i64 (call-leaf as_kv_private bt pref ss (+ (shl (- nb 1) 16) (- nb 1)))))
+                  (if (!= pr 0) (return pr)))))
+            (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i npref)
+            (let ((ss i64 (call-leaf as_rd_i32 desc (+ 67692 (* i 4))))
+                  (tl i64 (call-leaf as_rd_i32 desc (+ 69740 (* i 4))))
+                  (kl i64 (call-leaf as_rd_i32 desc (+ 70764 (* i 4)))))
+              (let ((nb i64 (shr (+ kl 15) 4)))
+                (let ((mr i64 (call-leaf as_kv_mapped bt ss 0 (- nb 1) max_kv)))
+                  (if (!= mr 0) (return mr)))
+                (let ((pr i64 (call-leaf as_kv_private bt pref ss (+ (shl (shr (- kl tl) 4) 16) (- nb 1)))))
+                  (if (!= pr 0) (return pr)))))
+            (set! i (+ i 1)))
+          (return 0))))))
+
+;; Returns the lock-free AsTpInfo publication leaves: every field as_engine_get_tp_info / as_ffi_get_tp_info read while the
+;; owner thread runs steps or poisons the engine is written with a RELEASE store and read with an ACQUIRE load (AsTpInfo:
+;; 12 x i32 at 0..44, i64 total_gpu_mem_bytes at 48, 8-byte aligned inside the 64 B aligned engine record).
+(def xa-as-plan-tp-src ()
+  '(
+    ;; Release-stores the 32-bit value v at byte offset off of s (a lock-prefixed compare-exchange loop, which also orders
+    ;; as a release store); returns 0.
+    (def as_leaf_tp_store_u32 ((s (slice u8 mut)) (off i64) (v i64)) -> i64
+      (let ((old i64 (atomic-load-acq-u32 s off)))
+        (while (!= (atomic-cas-u32! s off old v) old)
+          (set! old (atomic-load-acq-u32 s off))))
+      (return 0))
+
+    ;; Release-stores the 64-bit value v at byte offset off of s (lock-prefixed compare-exchange loop); returns 0.
+    (def as_leaf_tp_store_u64 ((s (slice u8 mut)) (off i64) (v i64)) -> i64
+      (let ((old i64 (atomic-load-acq-u64 s off)))
+        (while (!= (atomic-cas-u64! s off old v) old)
+          (set! old (atomic-load-acq-u64 s off))))
+      (return 0))
+
+    ;; Acquire-loads the 32-bit field at byte offset off of s (w = 4) or the 64-bit one (w = 8).
+    (def as_leaf_tp_load ((s (slice u8 mut)) (off i64) (w i64)) -> i64
+      (if (= w 8) (return (atomic-load-acq-u64 s off)))
+      (return (atomic-load-acq-u32 s off)))
+
+    ;; Lock-free snapshot of a 56 B AsTpInfo src into the caller's dst: each of the 12 i32 fields and the i64 field is
+    ;; ACQUIRE-loaded (never a plain copy racing the owner's release stores); 0, or -1 when a slice is too short.
+    (def as_leaf_tp_snapshot ((src (slice u8 mut)) (dst (slice u8 mut))) -> i64
+      (if (or (< (len src) 56) (< (len dst) 56)) (return -1))
+      (let ((i i64 0))
+        (while (< i 48)
+          (call-leaf as_wr_u32 dst i (atomic-load-acq-u32 src i))
+          (set! i (+ i 4))))
+      (call-leaf as_wr_u64 dst 48 (atomic-load-acq-u64 src 48))
+      (return 0))))
+
+;; Composes all bounded Typed Alien-S planning/validation leaf chunks into one module list.
+(def xa-as-plan-leaves-src ()
+  (append (xa-as-plan-io-src) (xa-as-plan-val-src) (xa-as-plan-val3-src) (xa-as-plan-val2-src)
+          (xa-as-plan-sched-src) (xa-as-plan-bt-src) (xa-as-plan-kv-src) (xa-as-plan-tp-src)))
