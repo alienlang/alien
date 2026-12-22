@@ -324,7 +324,12 @@
       (list "bench/verify/jpeg_checked/JpegCheckedExtracted.lean")
       (list "lib/jpeg_checked.aln" "bench/verify/jpeg_checked/jpeg_roots.txt")
       (list "bench/verify/jpeg_checked/JpegCheckedProof.lean")
-      "./bench/verify/jpeg_checked/check-jpeg-extraction.aln --update")))
+      "./bench/verify/jpeg_checked/check-jpeg-extraction.aln --update")
+    (script-entry "bzip2-checked" "bench/verify/bzip2_checked/check-bzip2-extraction.aln" (list "--check")
+      (list "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean")
+      (list "lib/bzip2_checked.aln" "bench/verify/bzip2_checked/bzip2_roots.txt")
+      (list "bench/verify/bzip2_checked/Bzip2CheckedProof.lean")
+      "./bench/verify/bzip2_checked/check-bzip2-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
