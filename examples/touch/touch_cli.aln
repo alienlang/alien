@@ -297,21 +297,39 @@
   (let* ((lib (cat pack "/lib/arm64-v8a/libalien_touch_jni.so"))
          (c (cat dir "/apk-aot.c"))
          (leaf-o (cat dir "/am_jni_leaf_s.o"))
+         (sdk-o (cat dir "/am_sdk_leaf_s.o"))
+         (sdk-h (cat dir "/am_sdk_leaf_s.h"))
+         (sdk-c (cat dir "/am_sdk_jni.c"))
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
-         (ok-leaf (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                                  "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o))
-                       (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                                  "-O2" "--verify-ir" "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
-                       (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                                  "-O2" "--verify-ir" "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
-                       (or release
-                           (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                                      "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)))))
-         (args (append (list cc "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined")
-                       (cflags release) (core) (list "ext/touch/android/am_jni_bridge.c" leaf-o core-o aot-o "-o" lib))))
+         (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+         (ok-leaf
+           (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+                           "--android-api" "29" "-O2" "--verify-ir"
+                           "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o))
+                (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+                           "--android-api" "29" "-O2" "--verify-ir" "--emit-header" sdk-h
+                           "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-o))
+                (run (list alien-run "--lib-dir" "lib"
+                           "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-c))
+                (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+                           "--android-api" "29" "-O2" "--verify-ir"
+                           "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
+                (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+                           "--android-api" "29" "-O2" "--verify-ir"
+                           "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
+                (or release
+                    (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+                               "--android-api" "29" "-O2" "--verify-ir"
+                               "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)))))
+         (args
+           (append (list cc "-shared" "-fPIC" "-Wl,-z,max-page-size=16384"
+                         "-Wl,--no-undefined" (cat "-I" dir))
+                   (cflags release) (core)
+                   (list "ext/touch/android/am_jni_bridge.c" sdk-c
+                         leaf-o sdk-o core-o aot-o "-o" lib))))
     (cond
       ((not ok-leaf) nil)
       ((not release) (run (append args (list "ext/touch/core/am_reload.c" rl-o))))
