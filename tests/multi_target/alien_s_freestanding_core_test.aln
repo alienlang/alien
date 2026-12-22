@@ -893,6 +893,195 @@
           (fs-check "mem32-fuse C99 -O1 == -O2 == ref parity"
             (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (equal (at p1 1) "OK\n") (equal (at p2 1) "OK\n"))))))))
 
+;; Return true iff `s` is a non-empty ASCII decimal index followed by `:` (e.g. `2:`).
+(def- fs-re-num-tok-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx< n 2) nil)
+    ((fx= i (fx- n 1)) (fx= (at s i) 58))
+    ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (fs-re-num-tok-p s (fx+ i 1) n))
+    (t nil)))
+
+;; Skip ASCII spaces/tabs/CR starting at `i` in `s[0..n)`.
+(def- fs-re-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (or (fx= (at s i) 32) (fx= (at s i) 9) (fx= (at s i) 13))))
+    i
+    (fs-re-skip-ws s (fx+ i 1) n)))
+
+;; Scan non-whitespace token end starting at `i` in `s[0..n)`.
+(def- fs-re-scan-tok ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (at s i) 32) (fx= (at s i) 9) (fx= (at s i) 13))
+    i
+    (fs-re-scan-tok s (fx+ i 1) n)))
+
+;; Split one `readelf -sW` line into whitespace-delimited tokens in O(len) time.
+(def- fs-re-split-ws ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((lo (fs-re-skip-ws s i n)))
+    (if (fx>= lo n)
+      (reverse acc)
+      (let ((hi (fs-re-scan-tok s lo n)))
+        (fs-re-split-ws s hi n (cons (sub s lo hi) acc))))))
+
+;; Return the last element of a non-empty string list in O(len) time.
+(def- fs-re-last ((xs (list str))) -> str
+  (if (null (cdr xs)) (car xs) (fs-re-last (cdr xs))))
+
+;; Check one tokenized `readelf -sW` row against `sym`: 0 unrelated, 1 exact bind/vis/defined match, -1 mismatch.
+(def- fs-re-check-row ((toks (list str)) (sym str) (want-bind str) (want-vis str)) -> i64
+  (cond
+    ((or (null toks) (not (fs-re-num-tok-p (car toks) 0 (len (car toks))))) 0)
+    ((not (equal (fs-re-last toks) sym)) 0)
+    (t
+     (let* ((r1 (cdr toks))
+            (r2 (if (null r1) nil (cdr r1)))
+            (r3 (if (null r2) nil (cdr r2)))
+            (r4 (if (null r3) nil (cdr r3)))
+            (r5 (if (null r4) nil (cdr r4)))
+            (r6 (if (null r5) nil (cdr r5)))
+            (r7 (if (null r6) nil (cdr r6))))
+       (if (and (not (null r7)) (null (cdr r7))
+                (equal (car r4) want-bind)
+                (equal (car r5) want-vis)
+                (not (equal (car r6) "UND"))
+                (equal (car r7) sym))
+         1
+         -1)))))
+
+;; Scan all lines of `readelf -sW` output `out` in O(len) time, asserting `sym` appears once with exact `want-bind`/`want-vis`.
+(def- fs-readelf-sym-bind-loop ((out str) (i i64) (n i64) (sym str) (want-bind str) (want-vis str) (hits i64)) -> bool
+  (if (fx>= i n)
+    (fx= hits 1)
+    (let* ((nl (bytes-find-byte out i 10))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (toks (fs-re-split-ws (sub out i end) 0 (fx- end i) nil))
+           (st (fs-re-check-row toks sym want-bind want-vis)))
+      (if (fx< st 0)
+        nil
+        (fs-readelf-sym-bind-loop out nxt n sym want-bind want-vis (fx+ hits st))))))
+
+;; Return true iff `readelf -sW` output `out` defines `sym` exactly once with exact `want-bind` and `want-vis`.
+(def- fs-readelf-sym-bind-p ((out str) (sym str) (want-bind str) (want-vis str)) -> bool
+  (fs-readelf-sym-bind-loop out 0 (len out) sym want-bind want-vis 0))
+
+;; Regression suite for AArch64 x28 MIR audit (1-param slice load-u32@16 + 4-byte cmp across -O1/-O2/-Os),
+;; freestanding local (def-) visibility without --hidden, and (slice-null? s) lowering + BCE across all 3 targets.
+(def- fs-test-a64-x28-def-slicenull ((comp str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/p1_bundle"))
+         (_mk (sh/mkdir-p d))
+         (src (cat d "/p1_mod.aln"))
+         (hdr (cat d "/p1_mod.h"))
+         (readelf (sh/which "readelf")))
+    (write-file src
+      (cat "(def- priv_read_u32_16 ((env (slice u8))) -> i64\n"
+           "  (if (or (slice-null? env) (< (len env) 28)) (return -1))\n"
+           "  (return (load-u32 env 16)))\n"
+           "(def leaf_u32_16 ((env (slice u8))) -> i64\n"
+           "  (if (< (len env) 28) (return -1))\n"
+           "  (return (load-u32 env 16)))\n"
+           "(def leaf_u32_16_direct ((env (slice u8))) -> i64\n"
+           "  (return (load-u32 env 16)))\n"
+           "(def leaf_cmp4_bytes ((env (slice u8))) -> i64\n"
+           "  (if (or (slice-null? env) (< (len env) 4)) (return -1))\n"
+           "  (if (!= (load-u8 env 0) 65) (return 0))\n"
+           "  (if (!= (load-u8 env 1) 77) (return 0))\n"
+           "  (if (!= (at env 2) 80) (return 0))\n"
+           "  (if (!= (at env 3) 28) (return 0))\n"
+           "  (return 1))\n"
+           "(def leaf_null_ro_mut ((env (slice u8)) (out (slice u8 mut))) -> i64\n"
+           "  (if (slice-null? env) (return -10))\n"
+           "  (if (or (slice-null? out) (< (len out) 4)) (return -11))\n"
+           "  (let ((v i64 (call-leaf priv_read_u32_16 env)))\n"
+           "    (if (< v 0) (return v))\n"
+           "    (put-u32! out 0 v)\n"
+           "    (return v)))\n"))
+    (let* ((tgts (list (list "aarch64-none" "aarch64")
+                       (list "aarch64-apple-none" "aarch64")
+                       (list "x86-64-none" "x86-64")))
+           (opts (list "-O1" "-O2" "-Os")))
+      (fs-test-p1-matrix comp irv d src tgts opts))
+    ;; Verify default (no --hidden) header omits def- helper and ELF64 .o binds def- as STB_LOCAL.
+    (let ((o-x64 (cat d "/p1_x86-64-none_-O2.o"))
+          (o-a64 (cat d "/p1_aarch64-none_-O2.o"))
+          (m-a64 (read-file (cat d "/p1_aarch64-none_-O2.mir"))))
+      (fs-expect-ok comp "p1-bundle: emit-header omits def- helper"
+        (list "--target" "x86-64-none" "-O2" "--file" src "--out-obj" o-x64 "--emit-header" hdr))
+      (let ((htxt (read-file hdr)))
+        (fs-check "p1-bundle: C header exports public defs and omits def- priv_read_u32_16"
+          (and (fx>= (string-find htxt "leaf_null_ro_mut" 0) 0)
+               (fx< (string-find htxt "priv_read_u32_16" 0) 0))))
+      (fs-check "p1-bundle: aarch64-none slice-null? lowers to single-compare cbz"
+        (fx>= (string-find m-a64 "(cbz 0 " 0) 0))
+      (fs-check "p1-bundle: slice-null? + len check preserves BCE (priv_read_u32_16 has zero rt_prim_oob)"
+        (let ((s0 (string-find m-a64 "(\"priv_read_u32_16\"" 0))
+              (s1 (string-find m-a64 "(\"leaf_u32_16\"" 0)))
+          (and (fx>= s0 0) (fx> s1 s0)
+               (fx< (string-find (sub m-a64 s0 s1) "rt_prim_oob" 0) 0))))
+      (fs-test-slicenull-negatives comp d)
+      (let ((fake-base (cat "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND\n"
+                            "     1: 0000000000000000     0 SECTION LOCAL  DEFAULT    1 .text\n")))
+        (fs-check "p1-bundle: readelf row parser rejects WEAK/GLOBAL priv_read_u32_16 even alongside LOCAL rows"
+          (and (not (fs-readelf-sym-bind-p
+                      (cat fake-base "     2: 0000000000000000    24 FUNC    WEAK   DEFAULT    1 priv_read_u32_16\n")
+                      "priv_read_u32_16" "LOCAL" "DEFAULT"))
+               (not (fs-readelf-sym-bind-p
+                      (cat fake-base "     2: 0000000000000000    24 FUNC    GLOBAL DEFAULT    1 priv_read_u32_16\n")
+                      "priv_read_u32_16" "LOCAL" "DEFAULT"))
+               (fs-readelf-sym-bind-p
+                 (cat fake-base "     2: 0000000000000000    24 FUNC    LOCAL  DEFAULT    1 priv_read_u32_16\n")
+                 "priv_read_u32_16" "LOCAL" "DEFAULT"))))
+      (if (stringp readelf)
+        (let ((rx (sys-exec (list readelf "-sW" o-x64) ""))
+              (ra (sys-exec (list readelf "-sW" o-a64) "")))
+          (fs-check "p1-bundle: x86-64-none def- priv_read_u32_16 is exact STB_LOCAL DEFAULT (leaf_null_ro_mut GLOBAL)"
+            (and (fx= (at rx 0) 0)
+                 (fs-readelf-sym-bind-p (at rx 1) "priv_read_u32_16" "LOCAL" "DEFAULT")
+                 (fs-readelf-sym-bind-p (at rx 1) "leaf_null_ro_mut" "GLOBAL" "DEFAULT")))
+          (fs-check "p1-bundle: aarch64-none def- priv_read_u32_16 is exact STB_LOCAL DEFAULT (leaf_null_ro_mut GLOBAL)"
+            (and (fx= (at ra 0) 0)
+                 (fs-readelf-sym-bind-p (at ra 1) "priv_read_u32_16" "LOCAL" "DEFAULT")
+                 (fs-readelf-sym-bind-p (at ra 1) "leaf_null_ro_mut" "GLOBAL" "DEFAULT"))))
+        (progn (print "[SKIP] p1-bundle readelf LOCAL check: readelf not found") t)))))
+
+;; Verify fail-closed rejection of invalid (slice-null? ...) types, return context, and arity.
+(def- fs-test-slicenull-negatives ((comp str) (d str)) -> bool (!io !fs !exec)
+  (let* ((f1 (cat d "/sn_neg1.aln")) (f2 (cat d "/sn_neg2.aln")) (f3 (cat d "/sn_neg3.aln"))
+         (f4 (cat d "/sn_neg4.aln")) (f5 (cat d "/sn_neg5.aln")) (o (cat d "/sn_neg.o")))
+    (write-file f1 "(def f ((a i64)) -> i64 (if (slice-null? a) (return -1)) (return 0))\n")
+    (write-file f2 "(def f ((p (ptr u8))) -> i64 (if (slice-null? p) (return -1)) (return 0))\n")
+    (write-file f3 "(def f ((s (slice u8))) -> i64 (return (slice-null? s)))\n")
+    (write-file f4 "(def f ((s (slice u8))) -> i64 (if (slice-null?) (return -1)) (return 0))\n")
+    (write-file f5 "(def f ((s (slice u8))) -> i64 (if (slice-null? s s) (return -1)) (return 0))\n")
+    (fs-expect-fail comp "slice-null? neg: i64 arg rejected" "expected a (slice u8) parameter"
+      (list "--target" "aarch64-none" "--file" f1 "--out-obj" o))
+    (fs-expect-fail comp "slice-null? neg: (ptr u8) arg rejected" "expected a (slice u8) parameter"
+      (list "--target" "aarch64-none" "--file" f2 "--out-obj" o))
+    (fs-expect-fail comp "slice-null? neg: bool in i64 return rejected" "expected i64, got bool"
+      (list "--target" "aarch64-none" "--file" f3 "--out-obj" o))
+    (fs-expect-fail comp "slice-null? neg: 0-arg arity rejected" "wrong operand count"
+      (list "--target" "aarch64-none" "--file" f4 "--out-obj" o))
+    (fs-expect-fail comp "slice-null? neg: 2-arg arity rejected" "wrong operand count"
+      (list "--target" "aarch64-none" "--file" f5 "--out-obj" o))))
+
+;; Compile and strictly MIR-verify `src` across all `(target arch)` x `opts` combinations.
+(def- fs-test-p1-matrix ((comp str) (irv str) (d str) (src str) (tgts (list (list str))) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts)
+    t
+    (let* ((t0 (car tgts)) (tgt (nth 0 t0)) (arch (nth 1 t0)))
+      (fs-test-p1-opts comp irv d src tgt arch opts)
+      (fs-test-p1-matrix comp irv d src (cdr tgts) opts))))
+
+;; Inner loop over optimization flags for `fs-test-p1-matrix`.
+(def- fs-test-p1-opts ((comp str) (irv str) (d str) (src str) (tgt str) (arch str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts)
+    t
+    (let* ((opt (car opts))
+           (obj (cat d "/p1_" tgt "_" opt ".o"))
+           (mir (cat d "/p1_" tgt "_" opt ".mir"))
+           (lbl (cat "p1-bundle: " tgt " " opt)))
+      (fs-expect-ok comp lbl (list "--target" tgt opt "--file" src "--out-obj" obj "--emit-mir" mir))
+      (fs-verify-mir irv arch mir (cat lbl " --strict-unpriv MIR"))
+      (fs-test-p1-opts comp irv d src tgt arch (cdr opts)))))
+
 ;; Main test entrypoint invoked by `alien-run` or `alien-runner`.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((comp (fs-bin "COMPILER" "build/alien-compiler"))
@@ -911,6 +1100,7 @@
     (fs-test-r17-bt-rr comp irv dir)
     (fs-test-r8-ssa-hygiene comp irv dir)
     (fs-test-mem32-fuse comp irv dir)
+    (fs-test-a64-x28-def-slicenull comp irv dir)
     (sh/rm-rf dir)
     (print "[OK] Wave 1 freestanding core test suite passed!")
     0))
