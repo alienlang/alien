@@ -1134,37 +1134,38 @@
                (cat (nth 1 r-sp-no) (nth 2 r-sp-no)))))
     t))
 
-;; Verify render-src defaults to all 9 human target languages when --langs is omitted and honors $RENDER_LANGS overrides.
+;; Verify render-src defaults to all 10 human target languages (with alien-h first) when --langs is omitted and honors $RENDER_LANGS overrides.
 (def- test-render-src-default-langs ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
          (script (cat root "/tools/scripts/render-src.aln"))
          (rbin (cat root "/build/alien-render"))
-         (mini (cat work "/mini_render9"))
-         (out9 (cat mini "/out9"))
-         (st9 (cat mini "/stamps9"))
+         (mini (cat work "/mini_render10"))
+         (out10 (cat mini "/out10"))
+         (st10 (cat mini "/stamps10"))
          (out-env (cat mini "/out_env"))
          (st-env (cat mini "/stamps_env"))
          (_d0 (sys-mkdir mini))
          (_d1 (sys-mkdir (cat mini "/src")))
          (_w1 (write-file (cat mini "/src/xa_mini.aln") "(def xa-mini (x) (+ x 1))\n"))
-         ;; Default run with no --langs and unset RENDER_LANGS must emit all 9 language targets.
+         ;; Default run with no --langs and unset RENDER_LANGS must emit all 10 language targets (including alien-h).
          (r-all
            (r13-sh "cd \"$1\" && unset RENDER_LANGS && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 4"
-             (list mini runner script rbin out9 st9)))
+             (list mini runner script rbin out10 st10)))
          (_1 (r13-assert (and (fx= (nth 0 r-all) 0)
-                              (r13-contains (nth 1 r-all) "updated=1 skipped=0 total=1 (9 langs)")
-                              (not (null (sys-lstat (cat out9 "/py/src/xa_mini.py"))))
-                              (not (null (sys-lstat (cat out9 "/js/src/xa_mini.js"))))
-                              (not (null (sys-lstat (cat out9 "/ts/src/xa_mini.ts"))))
-                              (not (null (sys-lstat (cat out9 "/rust/src/xa_mini.rs"))))
-                              (not (null (sys-lstat (cat out9 "/go/src/xa_mini.go"))))
-                              (not (null (sys-lstat (cat out9 "/erlang/src/xa_mini.erl"))))
-                              (not (null (sys-lstat (cat out9 "/cpp/src/xa_mini.cpp"))))
-                              (not (null (sys-lstat (cat out9 "/swift/src/xa_mini.swift"))))
-                              (not (null (sys-lstat (cat out9 "/kotlin/src/xa_mini.kt")))))
-               "render-src default renders all 9 target languages"
+                              (r13-contains (nth 1 r-all) "updated=1 skipped=0 total=1 (10 langs)")
+                              (not (null (sys-lstat (cat out10 "/alien-h/src/xa_mini.al"))))
+                              (not (null (sys-lstat (cat out10 "/py/src/xa_mini.py"))))
+                              (not (null (sys-lstat (cat out10 "/js/src/xa_mini.js"))))
+                              (not (null (sys-lstat (cat out10 "/ts/src/xa_mini.ts"))))
+                              (not (null (sys-lstat (cat out10 "/rust/src/xa_mini.rs"))))
+                              (not (null (sys-lstat (cat out10 "/go/src/xa_mini.go"))))
+                              (not (null (sys-lstat (cat out10 "/erlang/src/xa_mini.erl"))))
+                              (not (null (sys-lstat (cat out10 "/cpp/src/xa_mini.cpp"))))
+                              (not (null (sys-lstat (cat out10 "/swift/src/xa_mini.swift"))))
+                              (not (null (sys-lstat (cat out10 "/kotlin/src/xa_mini.kt")))))
+               "render-src default renders all 10 target languages"
                (cat (nth 1 r-all) (nth 2 r-all))))
-         ;; $RENDER_LANGS="cpp swift" overrides the 9-language default cleanly.
+         ;; $RENDER_LANGS="cpp swift" overrides the 10-language default cleanly.
          (r-env
            (r13-sh "cd \"$1\" && RENDER_LANGS='cpp swift' \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 2"
              (list mini runner script rbin out-env st-env)))
