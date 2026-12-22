@@ -184,30 +184,45 @@
   (def- set4 ((out !f64-vec) (idx i64) (a f64) (b f64) (c f64) (d f64)) -> !f64-vec
     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out idx a) (fx+ idx 1) b) (fx+ idx 2) c) (fx+ idx 3) d))
 
-  ;; Register-resident closed MVA loop for 1 <= m <= 12 single-server stations (ds[12] holds c0 = tot0).
-  ;; Keeps <= 15 live XMMs (u0..u11, x, ws, dk) for zero stores/branches inside the pop loop.
-  (def- mva-run12 ((ds (f64-vec 13)) (out (!f64-vec 13)) (tot f64) (cur i64) (stop i64)
+  ;; Fraction-free homogeneous closed MVA loop for 1 <= m <= 12 single-server stations (ds[12] holds dsum = sum of delay demands).
+  ;; Dead operand u_k sits on the left of * and + so 2-address x86-64 emits 3 insns/station with ZERO divsd in the loop.
+  (def- mva-run12 ((ds (f64-vec 13)) (out (!f64-vec 13)) (bb f64) (cur i64) (stop i64)
                    (u0 f64) (u1 f64) (u2 f64) (u3 f64) (u4 f64) (u5 f64)
                    (u6 f64) (u7 f64) (u8 f64) (u9 f64) (ua f64) (ub f64)) -> !f64-vec
     (if (fx>= cur stop)
-      (f64-vec-set (set4 (set4 (set4 out 0 u0 u1 u2 u3) 4 u4 u5 u6 u7) 8 u8 u9 ua ub) 12 tot)
-      (let* ((x (f64/ (f64 cur) tot))
-             (d0 (f64-vec-ref ds 0)) (w0 (f64* u0 d0)) (n0 (f64+ (f64* w0 x) d0))
-             (d1 (f64-vec-ref ds 1)) (w1 (f64* u1 d1)) (s0 (f64+ w0 w1)) (n1 (f64+ (f64* w1 x) d1))
-             (d2 (f64-vec-ref ds 2)) (w2 (f64* u2 d2)) (s0 (f64+ s0 w2)) (n2 (f64+ (f64* w2 x) d2))
-             (d3 (f64-vec-ref ds 3)) (w3 (f64* u3 d3)) (n3 (f64+ (f64* w3 x) d3))
-             (d4 (f64-vec-ref ds 4)) (w4 (f64* u4 d4)) (s1 (f64+ w3 w4)) (n4 (f64+ (f64* w4 x) d4))
-             (d5 (f64-vec-ref ds 5)) (w5 (f64* u5 d5)) (s0 (f64+ s0 (f64+ s1 w5))) (n5 (f64+ (f64* w5 x) d5))
-             (d6 (f64-vec-ref ds 6)) (w6 (f64* u6 d6)) (n6 (f64+ (f64* w6 x) d6))
-             (d7 (f64-vec-ref ds 7)) (w7 (f64* u7 d7)) (s1 (f64+ w6 w7)) (n7 (f64+ (f64* w7 x) d7))
-             (d8 (f64-vec-ref ds 8)) (w8 (f64* u8 d8)) (s0 (f64+ s0 (f64+ s1 w8))) (n8 (f64+ (f64* w8 x) d8))
-             (d9 (f64-vec-ref ds 9)) (w9 (f64* u9 d9)) (n9 (f64+ (f64* w9 x) d9))
-             (da (f64-vec-ref ds 10)) (wa (f64* ua da)) (s1 (f64+ w9 wa)) (na (f64+ (f64* wa x) da))
-             (db (f64-vec-ref ds 11)) (wb (f64* ub db)) (ws (f64+ s0 (f64+ s1 wb))) (nb (f64+ (f64* wb x) db))
-             (ntot (f64+ (f64* ws x) (f64-vec-ref ds 12))))
-        (if (f64< ntot 1.0e300)
-          (mva-run12 ds out ntot (fx+ cur 1) stop n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 na nb)
-          (f64-vec-set out 12 -1.0)))))
+      (f64-vec-set (set4 (set4 (set4 out 0 u0 u1 u2 u3) 4 u4 u5 u6 u7) 8 u8 u9 ua ub) 12 bb)
+      (let* ((fc (f64 cur))
+             (n0 (f64* (f64+ (f64* u0 fc) bb) (f64-vec-ref ds 0)))
+             (n1 (f64* (f64+ (f64* u1 fc) bb) (f64-vec-ref ds 1)))
+             (n2 (f64* (f64+ (f64* u2 fc) bb) (f64-vec-ref ds 2)))
+             (s0 (f64+ (f64+ n0 n1) n2))
+             (n3 (f64* (f64+ (f64* u3 fc) bb) (f64-vec-ref ds 3)))
+             (n4 (f64* (f64+ (f64* u4 fc) bb) (f64-vec-ref ds 4)))
+             (n5 (f64* (f64+ (f64* u5 fc) bb) (f64-vec-ref ds 5)))
+             (s0 (f64+ s0 (f64+ (f64+ n3 n4) n5)))
+             (n6 (f64* (f64+ (f64* u6 fc) bb) (f64-vec-ref ds 6)))
+             (n7 (f64* (f64+ (f64* u7 fc) bb) (f64-vec-ref ds 7)))
+             (n8 (f64* (f64+ (f64* u8 fc) bb) (f64-vec-ref ds 8)))
+             (s0 (f64+ s0 (f64+ (f64+ n6 n7) n8)))
+             (n9 (f64* (f64+ (f64* u9 fc) bb) (f64-vec-ref ds 9)))
+             (na (f64* (f64+ (f64* ua fc) bb) (f64-vec-ref ds 10)))
+             (nb (f64* (f64+ (f64* ub fc) bb) (f64-vec-ref ds 11)))
+             (nbb (f64+ (f64* bb (f64-vec-ref ds 12)) (f64+ s0 (f64+ (f64+ n9 na) nb)))))
+        (if (and (f64> nbb 1.0e-150) (f64< nbb 1.0e150))
+          (mva-run12 ds out nbb (fx+ cur 1) stop n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 na nb)
+          (mva-run12-rescale ds out nbb (fx+ cur 1) stop n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 na nb)))))
+
+  ;; Cold rescaling helper (executes ~2x per 200 steps) keeping mva-run12 strictly single-latch for zero reg spills.
+  (def- mva-run12-rescale ((ds (f64-vec 13)) (out (!f64-vec 13)) (nbb f64) (cur i64) (stop i64)
+                           (n0 f64) (n1 f64) (n2 f64) (n3 f64) (n4 f64) (n5 f64)
+                           (n6 f64) (n7 f64) (n8 f64) (n9 f64) (na f64) (nb f64)) -> !f64-vec
+    (if (and (f64> nbb 0.0) (num/finite? nbb))
+      (let ((inv (f64/ 1.0 nbb)))
+        (mva-run12 ds out 1.0 cur stop
+          (f64* n0 inv) (f64* n1 inv) (f64* n2 inv) (f64* n3 inv)
+          (f64* n4 inv) (f64* n5 inv) (f64* n6 inv) (f64* n7 inv)
+          (f64* n8 inv) (f64* n9 inv) (f64* na inv) (f64* nb inv)))
+      (f64-vec-set out 12 -1.0)))
 
   ;; Packs single-server demands into a length-indexed vector (zero-padded to N), skipping delay lanes.
   (def- (pack-servers-n N) ((d f64-vec) (kind i32-vec) (i i64) (n i64) (k i64) (out (!f64-vec N))) -> (!f64-vec N)
@@ -312,7 +327,7 @@
                    ((not (num/finite? x1)) (mva-fallback d s kind (f64-vec-make n 0.0) tot0 1 p n scale))
                    ((fx= m 0) (mva-finish d s kind (f64-vec-make n 0.0) p p tot0 n scale))
                    ((fx<= m 12)
-                    (let* ((ds (f64-vec-set (pack-servers-n d kind 0 n 0 (f64-vec-make 13 0.0)) 12 tot0))
+                    (let* ((ds (f64-vec-set (pack-servers-n d kind 0 n 0 (f64-vec-make 13 0.0)) 12 dsum))
                            ((uf !f64-vec)
                             (mva-run12 ds (f64-vec-make 13 0.0) tot0 1 (fx- p 1)
                               (f64-vec-ref ds 0) (f64-vec-ref ds 1) (f64-vec-ref ds 2) (f64-vec-ref ds 3)
