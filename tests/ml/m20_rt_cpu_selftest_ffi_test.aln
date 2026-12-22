@@ -1,0 +1,938 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m20_rt_cpu_selftest_ffi_test.aln
+;;; Standalone Pure-Alien FFI runner for the Wave C6A CPU/whitebox rt_lib selftest retirement suites:
+;;;   tests/ml/m20_rt_cpu_dma_cabi_test.aln   (DMA / control-page / host-reduce guards)
+;;;   tests/ml/m20_rt_cpu_ws_cabi_test.aln    (cuBLASLt graph-workspace lease, PR1 invariants, ZERO_ONCE, BF16 workspace)
+;;;   tests/ml/m20_rt_cpu_sess_cabi_test.aln  (multi-session concurrency, scratch OOM, small stacks, fork/ext ownership)
+;;; Builds the freestanding Alien-S rt_lib leaves (including rt_hopper_soc_leaves.o and every W2 / W3 / W4 / W5A leaf object, with each -D macro
+;;; the leaf builder reports forwarded to the shim compile), compiles mock_libcuda.so, and
+;;; generates ONE minimal C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST +
+;;; ALIEN_ML_RT_FFI_WHITEBOX_ONLY): a sorted name -> value bridge table (struct offsets, field sizes, sizeofs, constants,
+;;; global addresses, hook function pointers) plus thin forwarders, driver hook callbacks that only record raw observations,
+;;; fork-child / pthread trampolines that report raw return codes, reply text and recorded bytes through shared memory, and a
+;;; thread-safe export ring. No oracle or verdict lives in C (the fake-driver callbacks only mimic driver entry points and record
+;;; raw observations): every test loop, expected value, and assertion is in the Pure-Alien suites linked against that shim.
+;;; Environment: M20_CC / M20_CPPFLAGS / M20_CFLAGS / M20_LDFLAGS / M20_LDLIBS (compiler and flags; sanitizer runs pass
+;;; their -fsanitize flags through M20_CFLAGS and M20_LDFLAGS), M20_VALGRIND=1 (x86_64: -mno-avx512f + valgrind with
+;;; --errors-for-leak-kinds=definite,indirect,possible), M20_TIMEOUT_SEC (per-suite run timeout), M20_PTX_DIR (reuse pre-emitted
+;;; PTX overlay headers instead of re-emitting). Every run generates two suppression files naming ONLY Alien's unjoined actor-thread
+;;; spawn site (rt_pal_spawn_thread): a Valgrind actor-TLS suppression and a TSan `thread:` suppression (merged into TSAN_OPTIONS).
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
+
+;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins ABI facts, and defines the bridge table macros.
+(def- shim-head-src () -> str
+  (string-join
+    (list
+      "#if !defined(__APPLE__)"
+      "#define _POSIX_C_SOURCE 200809L"
+      "#endif"
+      "#define ALIEN_ML_RT_FFI_SELFTEST 1"
+      "#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY 1"
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic push"
+      "#pragma GCC diagnostic ignored \"-Wunused-function\""
+      "#pragma GCC diagnostic ignored \"-Wunused-variable\""
+      "#endif"
+      "#if defined(__GNUC__) && !defined(__clang__)"
+      "#pragma GCC diagnostic ignored \"-Wmaybe-uninitialized\""
+      "#endif"
+      "#include \"alien_ml_rt_lib.c\""
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic pop"
+      "#endif"
+      "typedef struct RtCublasLt RtCublasLt;"
+      "#include <fcntl.h>"
+      "#include <sched.h>"
+      "#include <sys/mman.h>"
+      "#include <sys/stat.h>"
+      "#include <sys/wait.h>"
+      "_Static_assert(sizeof(bool) == 1, \"bool must be 1 byte\");"
+      "_Static_assert(RT_FFI_OK == 0 && RT_FFI_E_OOM == -6 && RT_FFI_E_INVAL == -1, \"RT_FFI status ABI mismatch\");"
+      "_Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(CUdeviceptr) == 8, \"LP64 pointer width required\");"
+      "_Static_assert(sizeof(RtDlPtrArg) == 24 && offsetof(RtDlPtrArg, dev_ptr) == 0 && offsetof(RtDlPtrArg, numel) == 8 &&"
+      "               offsetof(RtDlPtrArg, dtype) == 16 && offsetof(RtDlPtrArg, flags) == 20, \"RtDlPtrArg ABI mismatch\");"
+      "_Static_assert(RT_FFI_F32 == DT_F32, \"RT_FFI dtype codes must match RtDtype\");"
+      "_Static_assert(sizeof(((RtDmaCtl *)0)->cp_dkv_dn[0]) == 64, \"cp_dkv_dn row stride\");"
+      "typedef struct { const char *n; uint64_t v; const void *p; } C6aK;"
+      "#define C6A_N(a) (sizeof(a) / sizeof((a)[0]))"
+      "#define KC(c) { #c, (uint64_t)(c), NULL }"
+      "#define KS(e) { \"sizeof(\" #e \")\", (uint64_t)sizeof(e), NULL }"
+      "#define KA(g) { \"&\" #g, 0u, (const void *)&(g) }"
+      "#define KF(f) { \"fn:\" #f, 0u, (const void *)(f) }"
+      "#define KO(T, f) { #T \".\" #f, (uint64_t)offsetof(T, f), NULL }, { #T \".\" #f \"#\", (uint64_t)sizeof(((T *)0)->f), NULL }"
+      "#define KG(g, f) { #g \".\" #f, (uint64_t)offsetof(__typeof__(g), f), NULL }, \\"
+      "                 { #g \".\" #f \"#\", (uint64_t)sizeof(((__typeof__(g) *)0)->f), NULL }")
+    "\n"))
+
+;; Shim driver hooks and forwarders for the DMA / control-page / process-group dispatch fixtures.
+(def- shim-dma-a-src () -> str
+  (string-join
+    (list
+      "void *c6a_owner_get(void) { return (void *)(uintptr_t)g_rt_reg_owner; }"
+      "void c6a_owner_set(void *p) { g_rt_reg_owner = p; }"
+      "uint64_t c6a_make_handle(int32_t idx, uint32_t gen) { return rt_make_handle((int)idx, gen); }"
+      "static CUresult c6a_noop_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,"
+      "                                unsigned bz, unsigned sh, CUstream s, void **p, void **e) {"
+      "  (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)sh; (void)s; (void)p; (void)e;"
+      "  return 0;"
+      "}"
+      "static uint8_t *g_c6a_cp_lo, *g_c6a_cp_hi;"
+      "static int g_c6a_cp_reg_fail;"
+      "static bool c6a_cp_host(CUdeviceptr p, size_t n) {"
+      "  uint8_t *q = (uint8_t *)(uintptr_t)p;"
+      "  return q >= g_c6a_cp_lo && q + n <= g_c6a_cp_hi;"
+      "}"
+      "static CUresult c6a_cp_h2d(CUdeviceptr d, const void *s, size_t n, CUstream st) {"
+      "  (void)st; if (c6a_cp_host(d, n)) memcpy((void *)(uintptr_t)d, s, n); return 0;"
+      "}"
+      "static CUresult c6a_cp_d2h(void *d, CUdeviceptr s, size_t n, CUstream st) {"
+      "  (void)st; if (c6a_cp_host(s, n)) memcpy(d, (const void *)(uintptr_t)s, n); return 0;"
+      "}"
+      "static CUresult c6a_cp_sync(CUstream s) { (void)s; return 0; }"
+      "static CUresult c6a_cp_reg(void *p, size_t n, unsigned f) { (void)p; (void)n; (void)f; return g_c6a_cp_reg_fail ? (CUresult)2 : (CUresult)0; }"
+      "static CUresult c6a_cp_unreg(void *p) { (void)p; return 0; }"
+      "static ncclResult_t c6a_cp_allgather(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclComm_t comm, CUstream s) {"
+      "  (void)dt; (void)comm; (void)s;"
+      "  memcpy(rb, sb, n); memcpy((uint8_t *)rb + n, sb, n);"
+      "  ((RtDmaRec *)((uint8_t *)rb + n))->rank = 1;"
+      "  return ncclSuccess;"
+      "}"
+      "int32_t c6a_dma_dispatch(void *st, const char *verb, char **toks, int32_t n, char *pay, size_t pcap, char *code, char *err, size_t ecap) {"
+      "  return rt_dma_try_dispatch((RtState *)st, verb, toks, (int)n, pay, pcap, code, err, ecap);"
+      "}"
+      "int32_t c6a_rl_rec_toks(void *st, void *cx, char **a, int32_t na, char *code, char *err, size_t sz) {"
+      "  return rt_rl_dispatch_op((RtState *)st, (RtRlCtx *)cx, 11 /* RL_RECORD_TOKS op index */, a, (int)na, code, err, sz);"
+      "}"
+      "int32_t c6a_dma_cp_prepare(void *st, int32_t pg, uint64_t kv, uint64_t dkv, int32_t *ready, char *code, char *err, size_t sz) {"
+      "  int r = 0; bool ok = rt_dma_cp_prepare((RtState *)st, (int)pg, (size_t)kv, (size_t)dkv, &r, code, err, sz); *ready = (int32_t)r; return ok ? 1 : 0;"
+      "}"
+      "void c6a_dma_cp_free(void *st, void *c, int32_t rel) { rt_dma_cp_free((RtState *)st, (RtDmaChan *)c, rel != 0); }"
+      "void c6a_dma_free(void *st, void *c) { rt_dma_free((RtState *)st, (RtDmaChan *)c); }"
+      "int32_t c6a_dma_ensure_chan(void *st, void *pg, void **out, char *code, char *err, size_t sz) {"
+      "  return rt_dma_ensure_chan((RtState *)st, (RtDistGroup *)pg, (RtDmaChan **)out, code, err, sz) ? 1 : 0;"
+      "}"
+      "int32_t c6a_shm_name_ok(const char *nm, const char *pfx) { return rt_dma_shm_name_ok(nm, pfx) ? 1 : 0; }"
+      "int32_t c6a_shm_create_sized(const char *nm, uint64_t bytes, uint64_t pre, uint8_t *linked) {"
+      "  bool l = false; bool ok = rt_dma_shm_create_sized(nm, (size_t)bytes, (size_t)pre, &l); *linked = l ? 1u : 0u; return ok ? 1 : 0;"
+      "}"
+      "int32_t c6a_shm_open_verified(const char *nm, const char *pfx, uint64_t bytes) { return (int32_t)rt_dma_shm_open_verified(nm, pfx, (size_t)bytes); }")
+    "\n"))
+
+;; Shim forwarders for the DMA pool, host-reduce channel, and CPU-affinity probes.
+(def- shim-dma-b-src () -> str
+  (string-join
+    (list
+      "void c6a_dma_pool_init(void *p, int32_t node) { rt_dma_pool_init((RtDmaPool *)p, (int)node); }"
+      "void c6a_dma_pool_destroy(void *p) { rt_dma_pool_destroy((RtDmaPool *)p); }"
+      "static float c6a_f32(uint32_t b) { float f; memcpy(&f, &b, 4u); return f; }"
+      "void c6a_dma_pool_reduce(void *p, const uint8_t *const *srcs, int32_t w, uint8_t *dst, uint64_t n, int32_t bf, uint32_t scale) {"
+      "  rt_dma_pool_reduce((RtDmaPool *)p, srcs, (int)w, dst, (size_t)n, bf != 0, c6a_f32(scale));"
+      "}"
+      "int64_t c6a_hr_avail(void) { return (int64_t)rt_hr_capture_avail_cpus(); }"
+      "void c6a_hr_numa_place(void *p, uint64_t len, int32_t node) { rt_hr_numa_place(p, (size_t)len, (int)node); }"
+      "void c6a_hr_pool_start(int32_t w, int64_t avail) { rt_hr_pool_start((int)w, (long)avail); }"
+      "void c6a_hr_pool_destroy(void) { rt_hr_pool_destroy(); }"
+      "void c6a_hr_cleanup_all(void) { rt_hr_cleanup_all(NULL); }"
+      "void c6a_hr_par_reduce(void *c, uint64_t j, int32_t bf, uint32_t scale, uint64_t e0, uint64_t e1) {"
+      "  rt_hr_par_reduce((RtHrChan *)c, j, bf != 0, c6a_f32(scale), (size_t)e0, (size_t)e1);"
+      "}"
+      "uint64_t c6a_hr_slot_off(const void *c, int32_t r, uint64_t j) { return (uint64_t)rt_hr_slot_off((const RtHrChan *)c, (int)r, j); }"
+      "uint64_t c6a_hr_out_off(const void *c, uint64_t j) { return (uint64_t)rt_hr_out_off((const RtHrChan *)c, j); }"
+      "uint32_t c6a_hr_f2bf(uint32_t bits) { return (uint32_t)rt_hr_f2bf(c6a_f32(bits)); }"
+      "int32_t c6a_getaff(void *buf, uint64_t sz) {"
+      "#if defined(__linux__)"
+      "  return (int32_t)sched_getaffinity(0, (size_t)sz, (cpu_set_t *)buf);"
+      "#else"
+      "  (void)buf; (void)sz; return -1;"
+      "#endif"
+      "}"
+      "int32_t c6a_setaff(void *buf, uint64_t sz) {"
+      "#if defined(__linux__)"
+      "  return (int32_t)sched_setaffinity(0, (size_t)sz, (cpu_set_t *)buf);"
+      "#else"
+      "  (void)buf; (void)sz; return -1;"
+      "#endif"
+      "}")
+    "\n"))
+
+;; Shim forwarders and fake CUDA / cuBLASLt / CUDA-graph hooks for the workspace-lease suite.
+(def- shim-ws-src () -> str
+  (string-join
+    (list
+      "static uint64_t g_c6a_ws_next_ptr = 0x10000000u;"
+      "static int g_c6a_ws_allocs, g_c6a_ws_frees, g_c6a_ws_live, g_c6a_ws_fail_alloc;"
+      "CUresult c6a_ws_alloc(CUdeviceptr *dptr, size_t bytes) {"
+      "  if (g_c6a_ws_fail_alloc) return (CUresult)2;"
+      "  if (!dptr || bytes == 0) return (CUresult)1;"
+      "  uint64_t step = (uint64_t)(bytes < 4096u ? 4096u : bytes);"
+      "  g_c6a_ws_next_ptr += step; *dptr = (CUdeviceptr)g_c6a_ws_next_ptr; g_c6a_ws_allocs++; g_c6a_ws_live++;"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6a_ws_free(CUdeviceptr p) { if (p == 0) return (CUresult)1; g_c6a_ws_frees++; g_c6a_ws_live--; return CUDA_SUCCESS; }"
+      "static cublasStatus_t c6a_ws_set_ws(cublasHandle_t h, void *ws, size_t bytes) { (void)h; (void)ws; (void)bytes; return CUBLAS_STATUS_SUCCESS; }"
+      "static cublasStatus_t c6a_lt_op_set(RtLtOp op, RtLtOpAttr attr, const void *buf, size_t sz) { (void)op; (void)attr; (void)buf; (void)sz; return CUBLAS_STATUS_SUCCESS; }"
+      "static cublasStatus_t c6a_lt_transform(RtLtHandle h, RtLtTransform tr, const void *a, const void *A, RtLtLayout Ad, const void *b,"
+      "                                       const void *B, RtLtLayout Bd, void *C, RtLtLayout Cd, CUstream s) {"
+      "  (void)h; (void)tr; (void)a; (void)A; (void)Ad; (void)b; (void)B; (void)Bd; (void)C; (void)Cd; (void)s; return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "static cublasStatus_t c6a_lt_matmul(RtLtHandle h, RtLtOp op, const void *a, const void *A, RtLtLayout Ad, const void *B, RtLtLayout Bd,"
+      "                                    const void *b, const void *C, RtLtLayout Cd, void *D, RtLtLayout Dd, const RtLtAlgo *al, void *ws,"
+      "                                    size_t wsz, CUstream s) {"
+      "  (void)h; (void)op; (void)a; (void)A; (void)Ad; (void)B; (void)Bd; (void)b; (void)C; (void)Cd; (void)D; (void)Dd; (void)al; (void)ws; (void)wsz; (void)s;"
+      "  return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "static CUresult c6a_cg_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+      "static CUresult c6a_cg_begin(CUstream s, CUstreamCaptureMode m) { (void)s; (void)m; return CUDA_SUCCESS; }"
+      "static CUresult c6a_cg_end(CUstream s, CUgraph *g) { (void)s; *g = (CUgraph)(uintptr_t)0x6001u; return CUDA_SUCCESS; }"
+      "static CUresult c6a_cg_inst(CUgraphExec *e, CUgraph g, unsigned long long f) { (void)g; (void)f; *e = (CUgraphExec)(uintptr_t)0x7001u; return CUDA_SUCCESS; }"
+      "static CUresult c6a_cg_destroy(CUgraph g) { (void)g; return CUDA_SUCCESS; }"
+      "static CUresult c6a_cg_exec_destroy(CUgraphExec e) { (void)e; return CUDA_SUCCESS; }"
+      "static CUresult c6a_cg_launch(CUgraphExec e, CUstream s) { (void)e; (void)s; return CUDA_SUCCESS; }"
+      "static CUresult c6a_cg_xchg_mode(CUstreamCaptureMode *m) { (void)m; return CUDA_SUCCESS; }"
+      "void c6a_lt_warm_graph_workspace(void *st) { rt_lt_warm_graph_workspace((RtState *)st); }"
+      "uint64_t c6a_lt_claim_graph_workspace(void *st) { return (uint64_t)rt_lt_claim_graph_workspace((RtState *)st); }"
+      "void c6a_lt_ensure_cgraph_workspace(void *st) { rt_lt_ensure_cgraph_workspace((RtState *)st); }"
+      "uint64_t c6a_lt_recycle_workspace(void *st) { return (uint64_t)rt_lt_recycle_workspace((RtState *)st); }"
+      "void c6a_lt_on_cgraph_free(void *st, int32_t gid) { rt_cublaslt_on_cgraph_free((RtState *)st, (int)gid); }"
+      "void c6a_lt_reap_retired(void *st) { rt_cublaslt_reap_retired((RtState *)st); }"
+      "void c6a_lt_drain_reclaimable(void *st) { rt_cublaslt_drain_reclaimable((RtState *)st); }"
+      "void c6a_lt_shutdown(void *st) { rt_cublaslt_shutdown((RtState *)st); }"
+      "void c6a_lt_free_bufs(void *st, void *b) { rt_lt_free_bufs((RtState *)st, (RtLtStreamBufs *)b); }"
+      "void c6a_lt_free_scratch(void *st, void *sc) { rt_lt_free_scratch((RtState *)st, (RtLtScratch *)sc); }"
+      "int32_t c6a_lt_prepare_graph_transposes(void *st, uint64_t bytes, char *eb, size_t ecap) {"
+      "  return rt_lt_prepare_graph_transposes((RtState *)st, (size_t)bytes, eb, ecap) ? 1 : 0;"
+      "}"
+      "void *c6a_lt_claim_graph_transpose(void *st, uint64_t bytes) { return rt_lt_claim_graph_transpose((RtState *)st, (size_t)bytes); }"
+      "void *c6a_lt_pop_reclaimable_transpose(void *st, uint64_t bytes) { return rt_lt_pop_reclaimable_transpose((RtState *)st, (size_t)bytes); }"
+      "int32_t c6a_lt_graphs_live(void *st) { return rt_lt_graphs_live((const RtState *)st) ? 1 : 0; }"
+      "int32_t c6a_lt_exec_ex(void *st, const void *key, int32_t prep, void *a, void *b, void *cin, void *d, void *bias, void *aux,"
+      "                       int32_t bg, int32_t ag, uint8_t *launched, char *ec, char *eb, size_t ecap) {"
+      "  bool l = false;"
+      "  int rc = rt_cublaslt_exec_ex((RtState *)st, *(const RtLtKey *)key, prep != 0, (RtSlot *)a, (RtSlot *)b, (RtSlot *)cin, (RtSlot *)d,"
+      "                               (RtSlot *)bias, (RtSlot *)aux, bg != 0, ag != 0, &l, ec, eb, ecap);"
+      "  *launched = l ? 1u : 0u;"
+      "  return (int32_t)rc;"
+      "}"
+      "int32_t c6a_cgraph_discard(void *st, int32_t gid) { return rt_cgraph_discard((RtState *)st, (int)gid) ? 1 : 0; }"
+      "int32_t c6a_cgraph_end(void *st, char *ec, char *eb, size_t ecap) { return (int32_t)rt_cgraph_end((RtState *)st, ec, eb, ecap); }"
+      "int32_t c6a_cgraph_begin(void *st, char *ec, char *eb, size_t ecap) { return rt_cgraph_begin((RtState *)st, ec, eb, ecap) ? 1 : 0; }"
+      "void c6a_cgraph_shutdown_all(void *st) { rt_cgraph_shutdown_all((RtState *)st); }"
+      "int32_t c6a_streams_capture_count(void *st) { return (int32_t)rt_streams_capture_count((const RtState *)st); }"
+      "void c6a_plan_cg_set_exec(void *st, void *pl, uint64_t ex) { rt_plan_cg_set_exec((RtState *)st, (RtCompiledPlan *)pl, (CUgraphExec)(uintptr_t)ex); }"
+      "void c6a_plan_cg_quarantine(void *st, void *pl) { rt_plan_cg_quarantine((RtState *)st, (RtCompiledPlan *)pl); }"
+      "int32_t c6a_plan_cg_destroy(void *st, void *pl) { return rt_plan_cg_destroy((RtState *)st, (RtCompiledPlan *)pl) ? 1 : 0; }")
+    "\n"))
+
+;; Shim hooks and forwarders for the deadline-drain and packed IEEE TF32 checks.
+(def- shim-pr1-src () -> str
+  (string-join
+    (list
+      "static int g_c6a_lt_ev_rec_calls, g_c6a_lt_ev_sync_calls, g_c6a_lt_ev_query_calls, g_c6a_lt_matmul_calls;"
+      "static int g_c6a_lt_stream_sync_calls, g_c6a_lt_quarantine_allocs, g_c6a_lt_quarantine_frees;"
+      "static CUresult g_c6a_lt_ev_sync_rc = CUDA_SUCCESS, g_c6a_lt_stream_sync_rc = CUDA_SUCCESS;"
+      "static CUresult c6a_lt_ev_record(CUevent ev, CUstream s) { (void)ev; (void)s; g_c6a_lt_ev_rec_calls++; return CUDA_SUCCESS; }"
+      "static CUresult c6a_lt_ev_sync(CUevent ev) { (void)ev; g_c6a_lt_ev_sync_calls++; return g_c6a_lt_ev_sync_rc; }"
+      "static CUresult c6a_lt_stream_sync(CUstream s) { (void)s; g_c6a_lt_stream_sync_calls++; return g_c6a_lt_stream_sync_rc; }"
+      "static CUresult c6a_lt_ev_query_ready(CUevent ev) { (void)ev; g_c6a_lt_ev_query_calls++; return CUDA_SUCCESS; }"
+      "static void c6a_sleep_75ms(void) { struct timespec ts = {0, 75000000}; (void)nanosleep(&ts, NULL); }"
+      "static CUresult c6a_lt_ev_sync_slow(CUevent ev) { (void)ev; g_c6a_lt_ev_sync_calls++; c6a_sleep_75ms(); return CUDA_SUCCESS; }"
+      "static CUresult c6a_lt_ev_query_slow(CUevent ev) { (void)ev; g_c6a_lt_ev_query_calls++; c6a_sleep_75ms(); return CUDA_SUCCESS; }"
+      "static CUresult c6a_lt_quarantine_alloc(CUdeviceptr *p, size_t n) {"
+      "  (void)n; g_c6a_lt_quarantine_allocs++; *p = (CUdeviceptr)(0x99000000u + (uintptr_t)g_c6a_lt_quarantine_allocs * 0x1000u); return CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6a_lt_quarantine_free(CUdeviceptr p) { (void)p; g_c6a_lt_quarantine_frees++; return CUDA_SUCCESS; }"
+      "static CUresult c6a_lt_ev_elapsed(float *ms, CUevent a, CUevent b) { (void)a; (void)b; if (ms) *ms = 1.0f; return CUDA_SUCCESS; }"
+      "static cublasStatus_t c6a_lt_matmul_slow(RtLtHandle h, RtLtOp op, const void *al, const void *a, RtLtLayout la, const void *b, RtLtLayout lb,"
+      "                                         const void *be, const void *c, RtLtLayout lc, void *d, RtLtLayout ld, const RtLtAlgo *algo, void *ws,"
+      "                                         size_t wss, CUstream s) {"
+      "  (void)h; (void)op; (void)al; (void)a; (void)la; (void)b; (void)lb; (void)be; (void)c; (void)lc; (void)d; (void)ld; (void)algo; (void)ws; (void)wss; (void)s;"
+      "  g_c6a_lt_matmul_calls++; c6a_sleep_75ms(); return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "static cublasStatus_t c6a_lt_matmul_fast(RtLtHandle h, RtLtOp op, const void *al, const void *a, RtLtLayout la, const void *b, RtLtLayout lb,"
+      "                                         const void *be, const void *c, RtLtLayout lc, void *d, RtLtLayout ld, const RtLtAlgo *algo, void *ws,"
+      "                                         size_t wss, CUstream s) {"
+      "  (void)h; (void)op; (void)al; (void)a; (void)la; (void)b; (void)lb; (void)be; (void)c; (void)lc; (void)d; (void)ld; (void)algo; (void)ws; (void)wss; (void)s;"
+      "  g_c6a_lt_matmul_calls++; return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "static RtState *g_c6a_xf_gemm_st;"
+      "static int g_c6a_xf_sgemm_calls, g_c6a_xf_gemm_ex_calls;"
+      "static bool g_c6a_xf_observed_tf32 = true;"
+      "static cublasComputeType_t g_c6a_xf_observed_compute;"
+      "static cublasStatus_t c6a_xf_set_math(cublasHandle_t h, cublasMath_t mode) { (void)h; (void)mode; return CUBLAS_STATUS_SUCCESS; }"
+      "static cublasStatus_t c6a_xf_sgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const float *alpha,"
+      "                                   const float *a, int lda, const float *b, int ldb, const float *beta, float *c, int ldc) {"
+      "  (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)lda; (void)b; (void)ldb; (void)beta; (void)c; (void)ldc;"
+      "  g_c6a_xf_sgemm_calls++; if (g_c6a_xf_gemm_st) g_c6a_xf_observed_tf32 = g_c6a_xf_gemm_st->tf32; return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "static cublasStatus_t c6a_xf_gemm_ex(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const void *alpha,"
+      "                                     const void *a, cudaDataType_t at, int lda, const void *b, cudaDataType_t bt, int ldb, const void *beta,"
+      "                                     void *c, cudaDataType_t ct, int ldc, cublasComputeType_t compute, cublasGemmAlgo_t algo) {"
+      "  (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)at; (void)lda; (void)b; (void)bt; (void)ldb; (void)beta;"
+      "  (void)c; (void)ct; (void)ldc; (void)algo;"
+      "  g_c6a_xf_gemm_ex_calls++; if (g_c6a_xf_gemm_st) g_c6a_xf_observed_tf32 = g_c6a_xf_gemm_st->tf32; g_c6a_xf_observed_compute = compute;"
+      "  return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "uint64_t c6a_lt_confirm_reserve_ns(uint64_t b) { return rt_lt_confirm_reserve_ns(b); }"
+      "uint64_t c6a_lt_monotonic_ns(void) { return rt_lt_monotonic_ns(); }"
+      "int32_t c6a_lt_wait_event_deadline(void *st, void *lt, uint64_t dl) {"
+      "  return (int32_t)rt_lt_wait_event_deadline(&((RtState *)st)->cu, (const struct RtCublasLt *)lt, dl);"
+      "}"
+      "uint32_t c6a_lt_measure_bits(void *st, void *bufs, void *ent, void *a, void *b, void *out, void *cand, uint64_t dl) {"
+      "  float r = rt_lt_measure((RtState *)st, (const RtLtStreamBufs *)bufs, (const RtLtEntry *)ent, (const RtSlot *)a, (const RtSlot *)b, NULL, out,"
+      "                          (const RtLtHeuristic *)cand, INFINITY, dl);"
+      "  uint32_t bits; memcpy(&bits, &r, sizeof(bits)); return bits;"
+      "}"
+      "int32_t c6a_lt_select_algo(void *st, void *bufs, void *ent, void *a, void *b, void *cands, int32_t first, int32_t cnt) {"
+      "  return (int32_t)rt_lt_select_algo((RtState *)st, (const RtLtStreamBufs *)bufs, (const RtLtEntry *)ent, (const RtSlot *)a, (const RtSlot *)b,"
+      "                                    NULL, (const RtLtHeuristic *)cands, (int)first, (int)cnt, NULL, NULL, NULL);"
+      "}"
+      "int32_t c6a_xf_gemm_packed(void *st, const void *args, int64_t m, int64_t n, int64_t k, int32_t ta, int32_t tb, int32_t ieee, char *ec,"
+      "                           char *eb, size_t ecap) {"
+      "  return rt_xf_gemm_packed((RtState *)st, (const XfArg *)args, m, n, k, ta != 0, tb != 0, ieee != 0, ec, eb, ecap) ? 1 : 0;"
+      "}")
+    "\n"))
+
+;; Shim hooks and forwarders for the ZERO_ONCE plan allocator and BF16 session workspace checks.
+(def- shim-zo-src () -> str
+  (string-join
+    (list
+      "static int g_c6a_zo_allocs, g_c6a_zo_frees, g_c6a_zo_memsets;"
+      "static CUdeviceptr g_c6a_zo_next_ptr = (CUdeviceptr)0x20000000u;"
+      "static CUresult c6a_zo_mem_alloc(CUdeviceptr *p, size_t bytes) {"
+      "  g_c6a_zo_allocs++; *p = g_c6a_zo_next_ptr; g_c6a_zo_next_ptr += (CUdeviceptr)(((bytes + 255u) & ~(size_t)255u) + 256u); return CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6a_zo_mem_free(CUdeviceptr p) { if (p) g_c6a_zo_frees++; return CUDA_SUCCESS; }"
+      "static CUresult c6a_zo_memset_d8(CUdeviceptr p, unsigned char v, size_t n, CUstream s) { (void)p; (void)v; (void)n; (void)s; g_c6a_zo_memsets++; return CUDA_SUCCESS; }"
+      "static CUresult c6a_zo_stream_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+      "int32_t c6a_plan_parse_alloc(void *st, char **toks, int32_t n, void *op, char *eb, size_t ecap) {"
+      "  return rt_plan_parse_alloc((const RtState *)st, toks, (int)n, (RtPlanOp *)op, eb, ecap) ? 1 : 0;"
+      "}"
+      "int32_t c6a_plan_create_buf(void *st, const char *raw, uint64_t len, int32_t *pid, int32_t *failed, char *ec, char *eb, size_t ecap) {"
+      "  int p = 0, f = 0;"
+      "  bool ok = rt_plan_create_buf((RtState *)st, raw, (size_t)len, &p, &f, ec, eb, ecap);"
+      "  *pid = (int32_t)p; *failed = (int32_t)f; return ok ? 1 : 0;"
+      "}"
+      "void *c6a_plan_lookup(void *st, int32_t pid) { return rt_plan_lookup((RtState *)st, (int)pid); }"
+      "int32_t c6a_plan_exec_alloc(void *st, const void *op, uint64_t *out, char *ec, char *eb, size_t ecap) {"
+      "  return rt_plan_exec_alloc((RtState *)st, (const RtPlanOp *)op, out, ec, eb, ecap) ? 1 : 0;"
+      "}"
+      "void c6a_free_slot_idx(void *st, int32_t idx) { rt_free_slot_idx((RtState *)st, (int)idx); }"
+      "int32_t c6a_handle_slot(uint64_t h) { return (int32_t)rt_handle_slot(h); }"
+      "int32_t c6a_plan_zero_once_reset(void *st, void *pl) { return rt_plan_zero_once_reset((RtState *)st, (RtCompiledPlan *)pl) ? 1 : 0; }"
+      "void c6a_plan_scratch_mark_dirty(void *pl) { rt_plan_scratch_mark_dirty((RtCompiledPlan *)pl); }"
+      "int32_t c6a_plan_has_dirty_zero_once(void *pl) { return rt_plan_has_dirty_zero_once((RtCompiledPlan *)pl) ? 1 : 0; }"
+      "int32_t c6a_plan_free_with_cg(void *st, void *pl) { return rt_plan_free_with_cg((RtState *)st, (RtCompiledPlan *)pl) ? 1 : 0; }"
+      "void c6a_plan_pool_trim(void *st, int32_t keep) { rt_plan_pool_trim((RtState *)st, (int)keep); }"
+      "void c6a_session_scratch_free(void *st) { rt_session_scratch_free((RtState *)st); }"
+      "void *c6a_bf16_ws_acquire(void *st, uint64_t bytes, uint8_t *owned) {"
+      "  bool o = *owned != 0u; void *p = rt_bf16_ws_acquire((RtState *)st, (size_t)bytes, &o); *owned = o ? 1u : 0u; return p;"
+      "}"
+      "void c6a_bf16_ws_release(void *st, void *p, int32_t owned) { rt_bf16_ws_release((RtState *)st, p, owned != 0); }"
+      "void c6a_bf16_ws_free(void *st) { rt_bf16_ws_free((RtState *)st); }"
+      "void c6a_bf16_ws_fail_above_set(uint64_t v) { atomic_store(&g_rt_bf16_ws_fail_above, (size_t)v); }")
+    "\n"))
+
+;; Shim forwarders for session scratch, direct handle_line, and the mock CG-patch graph hooks.
+(def- shim-sess-a-src () -> str
+  (string-join
+    (list
+      "void c6a_ffi_lock(void) { ffi_lock(); }"
+      "void c6a_ffi_unlock(void) { ffi_unlock(); }"
+      "void *c6a_find_rt(void *h) { FfiCtxSlot *s = ffi_find_slot((RtFfiState *)h); return s ? s->st : NULL; }"
+      "void *c6a_raw_state(void *h) { ffi_lock(); void *r = c6a_find_rt(h); ffi_unlock(); return r; }"
+      "void c6a_oom_mask_set(uint32_t m) { atomic_store(&g_rt_scratch_oom_mask, m); }"
+      "int32_t c6a_san_active(void) {"
+      "#if defined(RT_HAS_ASAN) || defined(RT_HAS_TSAN) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)"
+      "  return 1;"
+      "#elif defined(__has_feature)"
+      "#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)"
+      "  return 1;"
+      "#else"
+      "  return 0;"
+      "#endif"
+      "#else"
+      "  return 0;"
+      "#endif"
+      "}"
+      "uint64_t c6a_handle_line_direct(void *handle, const char *line, char *buf, uint32_t cap, uint8_t *overflow) {"
+      "  RtState *st = NULL;"
+      "  if (ffi_enter((RtFfiState *)handle, false, &st) != RT_FFI_OK) return 0;"
+      "  char tmp[256];"
+      "  snprintf(tmp, sizeof(tmp), \"%s\", line);"
+      "  ffi_capture_begin(st, buf, cap);"
+      "  (void)handle_line(st, -1, tmp);"
+      "  *overflow = st->shm_resp_overflow ? 1u : 0u;"
+      "  size_t n = st->shm_resp_pos;"
+      "  ffi_capture_end(st);"
+      "  (void)ffi_leave(RT_FFI_OK);"
+      "  return (uint64_t)n;"
+      "}"
+      "void *c6a_plan_ensure_capture_scratch(void *st) { return rt_plan_ensure_capture_scratch((RtState *)st); }"
+      "int32_t c6a_bulk_fused_plan(void *st, uint64_t id, char **toks, int32_t n, char *code_buf) {"
+      "  const char *code = NULL, *msg = NULL; int at = -1;"
+      "  bool ok = rt_bulk_fused_plan((RtState *)st, id, toks, (int)n, &code, &msg, &at);"
+      "  snprintf(code_buf, 64u, \"%s\", code ? code : \"\");"
+      "  return ok ? 1 : 0;"
+      "}"
+      "void *c6a_bulk_ensure_scratch(void *st) { return rt_bulk_ensure_scratch((RtState *)st); }"
+      "static CUresult c6a_cgp_get_nodes(CUgraph graph, RtCgNode *nodes, size_t *n) {"
+      "  (void)graph; if (!n) return CUDA_ERROR_UNKNOWN;"
+      "  if (!nodes) { *n = 2; return CUDA_SUCCESS; }"
+      "  if (*n < 2) return CUDA_ERROR_UNKNOWN;"
+      "  nodes[0] = (RtCgNode)(uintptr_t)0x1001; nodes[1] = (RtCgNode)(uintptr_t)0x1002; *n = 2; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6a_cgp_node_type(RtCgNode node, int *type) { (void)node; if (!type) return CUDA_ERROR_UNKNOWN; *type = RT_CGN_EMPTY; return CUDA_SUCCESS; }"
+      "int32_t c6a_cgp_scan_graph_mock(void *cg, uint64_t graph) { return rt_cgp_scan_graph((RtCgPatch *)cg, (CUgraph)(uintptr_t)graph) ? 1 : 0; }")
+    "\n"))
+
+;; Shim batch-copy launch hook and the dirty-stack helper feeding rt_cuda_copy_many.
+(def- shim-sess-b-src () -> str
+  (string-join
+    (list
+      "#define C6A_BC_BYTES ((size_t)RT_CUDA_BCOPY_MAX * sizeof(RtCudaCopy))"
+      "static int g_c6a_bcopy_launches, g_c6a_bcopy_bad_params;"
+      "static uint32_t g_c6a_bcopy_seen_m[4];"
+      "static uint8_t g_c6a_bcopy_rec[4][C6A_BC_BYTES];"
+      "static CUresult c6a_bcopy_launch(CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz, unsigned int bx, unsigned int by,"
+      "                                 unsigned int bz, unsigned int smem, CUstream stream, void **params, void **extra) {"
+      "  (void)fn; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)stream; (void)extra;"
+      "  if (!params || !params[0] || !params[1]) { g_c6a_bcopy_bad_params++; return CUDA_ERROR_UNKNOWN; }"
+      "  if (g_c6a_bcopy_launches < 4) {"
+      "    g_c6a_bcopy_seen_m[g_c6a_bcopy_launches] = *(const uint32_t *)params[1];"
+      "    memcpy(g_c6a_bcopy_rec[g_c6a_bcopy_launches], params[0], C6A_BC_BYTES);"
+      "  }"
+      "  g_c6a_bcopy_launches++;"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "__attribute__((noinline))"
+      "#endif"
+      "static uint8_t c6a_dirty_stack(uint8_t fill) {"
+      "  volatile uint8_t buf[4096];"
+      "  for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = (uint8_t)(fill ^ (uint8_t)i);"
+      "  return buf[sizeof(buf) - 1];"
+      "}"
+      "int32_t c6a_cuda_copy_many(void *st, const void *copies, int32_t n, int32_t allow, uint64_t *batches, int32_t dirty) {"
+      "  if (dirty) (void)c6a_dirty_stack((uint8_t)dirty);"
+      "  return rt_cuda_copy_many((RtState *)st, (const RtCudaCopy *)copies, (int)n, allow != 0, batches) ? 1 : 0;"
+      "}")
+    "\n"))
+
+;; Shim small-stack pthread worker, fork probe, child wait, and fork-child body.
+(def- shim-sess-c-src () -> str
+  (string-join
+    (list
+      "typedef struct { int32_t rc[3]; uint32_t rn[3]; int32_t pad; char resp[3][512]; } C6aSsOut;"
+      "typedef struct { int32_t created; int32_t destroy_rc; char err[512]; } C6aForkRep;"
+      "typedef struct { const char *cmd[3]; C6aSsOut *out; RtFfiState *st; } C6aSsArg;"
+      "void *c6a_shared_new(uint64_t bytes) {"
+      "  void *p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);"
+      "  return p == MAP_FAILED ? NULL : p;"
+      "}"
+      "void c6a_shared_free(void *p, uint64_t bytes) { (void)munmap(p, (size_t)bytes); }"
+      "static void *c6a_ss_worker(void *arg) {"
+      "  C6aSsArg *a = (C6aSsArg *)arg;"
+      "  for (int i = 0; i < 3; ++i) {"
+      "    uint64_t rn = 0;"
+      "    a->out->rc[i] = alien_ml_ffi_rpc(a->st, a->cmd[i], strlen(a->cmd[i]), a->out->resp[i], sizeof(a->out->resp[i]) - 1u, &rn);"
+      "    a->out->rn[i] = (uint32_t)rn;"
+      "  }"
+      "  return NULL;"
+      "}"
+      "int32_t c6a_wait_child(int32_t pid) {"
+      "  int w = 0;"
+      "  while (waitpid((pid_t)pid, &w, 0) < 0) { if (errno != EINTR) return -1; }"
+      "  return WIFEXITED(w) ? (int32_t)WEXITSTATUS(w) : (WIFSIGNALED(w) ? 256 + (int32_t)WTERMSIG(w) : -2);"
+      "}"
+      "int32_t c6a_small_stack_probe(uint64_t stack_bytes, const char *c0, const char *c1, const char *c2, void *shared) {"
+      "  C6aSsOut *o = (C6aSsOut *)shared;"
+      "  size_t stack_sz = (size_t)stack_bytes;"
+      "#ifdef PTHREAD_STACK_MIN"
+      "  if ((size_t)PTHREAD_STACK_MIN > stack_sz) stack_sz = (size_t)PTHREAD_STACK_MIN;"
+      "#endif"
+      "  for (int i = 0; i < 3; ++i) o->rc[i] = INT32_MIN;"
+      "  fflush(stdout); fflush(stderr);"
+      "  pid_t pid = fork();"
+      "  if (pid < 0) return -1;"
+      "  if (pid == 0) {"
+      "    RtFfiState *cst = alien_ml_ffi_gpu_create(\"cpu\", -1, 1);"
+      "    if (!cst) _exit(2);"
+      "    pthread_attr_t attr;"
+      "    if (pthread_attr_init(&attr) != 0) _exit(3);"
+      "    if (pthread_attr_setstacksize(&attr, stack_sz) != 0) { pthread_attr_destroy(&attr); _exit(4); }"
+      "    C6aSsArg a = { { c0, c1, c2 }, o, cst };"
+      "    pthread_t th;"
+      "    bool created = (pthread_create(&th, &attr, c6a_ss_worker, &a) == 0);"
+      "    pthread_attr_destroy(&attr);"
+      "    if (created) pthread_join(th, NULL);"
+      "    _exit((created && alien_ml_ffi_destroy(cst) == RT_FFI_OK) ? 0 : 1);"
+      "  }"
+      "  return c6a_wait_child((int32_t)pid);"
+      "}"
+      "void c6a_fork_child(int32_t mode, void *rep) {"
+      "  C6aForkRep *r = (C6aForkRep *)rep;"
+      "  alarm(10);"
+      "  RtFfiState *c = alien_ml_ffi_gpu_create(\"cpu\", 0, 1);"
+      "  r->created = c != NULL ? 1 : 0;"
+      "  snprintf(r->err, sizeof(r->err), \"%s\", alien_ml_ffi_last_error());"
+      "  if (mode == 0) _exit(0);"
+      "  r->destroy_rc = c != NULL ? (int32_t)alien_ml_ffi_destroy(c) : INT32_MIN;"
+      "  exit(0);"
+      "}")
+    "\n"))
+
+;; Shim pthread trampolines (mutex holder, idle-writer release) plus ackpt / mig / cuda forwarders.
+(def- shim-sess-d-src () -> str
+  (string-join
+    (list
+      "typedef struct { pthread_mutex_t *mu; _Atomic bool locked; _Atomic bool release; pthread_t th; } C6aHold;"
+      "static C6aHold g_c6a_hold;"
+      "static void *c6a_hold_worker(void *varg) {"
+      "  C6aHold *a = (C6aHold *)varg;"
+      "  pthread_mutex_lock(a->mu);"
+      "  atomic_store_explicit(&a->locked, true, memory_order_release);"
+      "  while (!atomic_load_explicit(&a->release, memory_order_acquire)) { struct timespec sl = { 0, 1000000L }; nanosleep(&sl, NULL); }"
+      "  pthread_mutex_unlock(a->mu);"
+      "  return NULL;"
+      "}"
+      "int32_t c6a_hold_mutex_start(void *mu) {"
+      "  g_c6a_hold.mu = (pthread_mutex_t *)mu;"
+      "  atomic_store(&g_c6a_hold.locked, false);"
+      "  atomic_store(&g_c6a_hold.release, false);"
+      "  if (pthread_create(&g_c6a_hold.th, NULL, c6a_hold_worker, &g_c6a_hold) != 0) return 0;"
+      "  while (!atomic_load_explicit(&g_c6a_hold.locked, memory_order_acquire)) { struct timespec sl = { 0, 1000000L }; nanosleep(&sl, NULL); }"
+      "  return 1;"
+      "}"
+      "void c6a_hold_mutex_finish(void) {"
+      "  atomic_store_explicit(&g_c6a_hold.release, true, memory_order_release);"
+      "  pthread_join(g_c6a_hold.th, NULL);"
+      "}"
+      "typedef struct { RtAsyncCkptState *ackpt; bool cleared; pthread_t th; } C6aIdle;"
+      "static C6aIdle g_c6a_idle;"
+      "static void *c6a_idle_release_worker(void *varg) {"
+      "  C6aIdle *a = (C6aIdle *)varg;"
+      "  struct timespec sl = { 0, 15000000L };"
+      "  nanosleep(&sl, NULL);"
+      "  pthread_mutex_lock(&a->ackpt->mu);"
+      "  a->ackpt->writer_busy = false;"
+      "  a->cleared = true;"
+      "  pthread_cond_broadcast(&a->ackpt->cv_done);"
+      "  pthread_mutex_unlock(&a->ackpt->mu);"
+      "  return NULL;"
+      "}"
+      "int32_t c6a_idle_release_start(void *ack) {"
+      "  g_c6a_idle.ackpt = (RtAsyncCkptState *)ack; g_c6a_idle.cleared = false;"
+      "  return pthread_create(&g_c6a_idle.th, NULL, c6a_idle_release_worker, &g_c6a_idle) == 0 ? 1 : 0;"
+      "}"
+      "int32_t c6a_idle_release_cleared(void) { return g_c6a_idle.cleared ? 1 : 0; }"
+      "void c6a_idle_release_join(void) { pthread_join(g_c6a_idle.th, NULL); }"
+      "int32_t c6a_ackpt_alloc_pinned(void *st, void *a, uint64_t bytes, char *ec, char *eb, size_t ecap) {"
+      "  return rt_ackpt_alloc_pinned((RtState *)st, (RtAsyncCkptState *)a, (size_t)bytes, ec, eb, ecap) ? 1 : 0;"
+      "}"
+      "void *c6a_mig_state(void *st) { return rt_mig_state((RtState *)st, true); }"
+      "void c6a_cuda_shutdown(void *st) { rt_cuda_shutdown((RtState *)st); }"
+      "void c6a_session_ext_states_free_host(void *st) { rt_session_ext_states_free_host((RtState *)st); }"
+      "static int g_c6a_ab_wgmma_freed;"
+      "static void c6a_ab_wgmma_free_cb(void *vp_st, void *vp_ctx) { (void)vp_st; g_c6a_ab_wgmma_freed++; free(vp_ctx); }")
+    "\n"))
+
+;; Shim export ring (mutex + condvar, capacity chosen by the suite) plus the instrumented tensor touch + deleter call.
+(def- shim-sess-e-src () -> str
+  (string-join
+    (list
+      "#define C6A_DLQ_MAX 64"
+      "typedef struct { pthread_mutex_t mu; pthread_cond_t cv; void *q[C6A_DLQ_MAX]; int cap, head, tail; bool done; } C6aDlq;"
+      "static C6aDlq g_c6a_dlq = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .cap = C6A_DLQ_MAX };"
+      "int32_t c6a_dlq_reset(int32_t cap) {"
+      "  if (cap < 1 || cap > C6A_DLQ_MAX) return 0;"
+      "  pthread_mutex_lock(&g_c6a_dlq.mu); g_c6a_dlq.cap = (int)cap; g_c6a_dlq.head = g_c6a_dlq.tail = 0; g_c6a_dlq.done = false;"
+      "  pthread_mutex_unlock(&g_c6a_dlq.mu);"
+      "  return 1;"
+      "}"
+      "void c6a_dlq_push(void *mt) {"
+      "  pthread_mutex_lock(&g_c6a_dlq.mu);"
+      "  while (g_c6a_dlq.tail - g_c6a_dlq.head >= g_c6a_dlq.cap) pthread_cond_wait(&g_c6a_dlq.cv, &g_c6a_dlq.mu);"
+      "  g_c6a_dlq.q[g_c6a_dlq.tail % g_c6a_dlq.cap] = mt; g_c6a_dlq.tail++;"
+      "  pthread_cond_broadcast(&g_c6a_dlq.cv); pthread_mutex_unlock(&g_c6a_dlq.mu);"
+      "}"
+      "void *c6a_dlq_pop(void) {"
+      "  pthread_mutex_lock(&g_c6a_dlq.mu);"
+      "  while (g_c6a_dlq.head == g_c6a_dlq.tail && !g_c6a_dlq.done) pthread_cond_wait(&g_c6a_dlq.cv, &g_c6a_dlq.mu);"
+      "  if (g_c6a_dlq.head == g_c6a_dlq.tail) { pthread_mutex_unlock(&g_c6a_dlq.mu); return NULL; }"
+      "  void *mt = g_c6a_dlq.q[g_c6a_dlq.head % g_c6a_dlq.cap]; g_c6a_dlq.head++;"
+      "  pthread_cond_broadcast(&g_c6a_dlq.cv); pthread_mutex_unlock(&g_c6a_dlq.mu);"
+      "  return mt;"
+      "}"
+      "void c6a_dlq_finish(void) {"
+      "  pthread_mutex_lock(&g_c6a_dlq.mu); g_c6a_dlq.done = true; pthread_cond_broadcast(&g_c6a_dlq.cv); pthread_mutex_unlock(&g_c6a_dlq.mu);"
+      "}"
+      "void c6a_dlq_delete(void *vp) {"
+      "  RtDLManagedTensor *mt = (RtDLManagedTensor *)vp;"
+      "  const float *p = (const float *)mt->dl_tensor.data;"
+      "  volatile float sink = p[0] + p[63];"
+      "  (void)sink;"
+      "  mt->deleter(mt);"
+      "}")
+    "\n"))
+
+;; Bridge table part A: opens the table and registers DMA / host-reduce names.
+(def- shim-tbl-a-src () -> str
+  (string-join
+    (list
+      "static C6aK g_c6a_k[] = {"
+      "  KS(RtState), KS(RtSlot), KS(RtRlCtx), KS(RtHrChan), KS(RtDmaPool), KS(g_nccl), KS(g_osg), KS(g_dma[0]), KS(g_dist_groups[0]),"
+      "  KS(g_dist_close_gen[0]),"
+      "#if defined(__linux__)"
+      "  KS(cpu_set_t),"
+      "#else"
+      "  { \"sizeof(cpu_set_t)\", 128u, NULL },"
+      "#endif"
+      "  KC(RT_DMA_CTL_BYTES), KC(RT_DMA_READY), KC(RT_DMA_FAILED), KC(RT_DMA_MAX_W), KC(RL_FN_REC_TOKS), KC(DT_F32), KC(DT_I32),"
+      "  KC(RT_HR_CTL), KC(RT_HR_DEPTH), KC(RT_HR_MAX_CHUNK), KC(O_RDWR), KC(O_CREAT), KC(O_EXCL), KC(PROT_READ), KC(PROT_WRITE), KC(MAP_SHARED),"
+      "  KA(g_nccl), KA(g_osg), KA(g_dma[0]), KA(g_dist_groups[0]), KA(g_dist_close_gen), KA(g_hrp),"
+      "  KA(g_c6a_cp_lo), KA(g_c6a_cp_hi), KA(g_c6a_cp_reg_fail),"
+      "  KF(c6a_noop_launch), KF(c6a_cp_h2d), KF(c6a_cp_d2h), KF(c6a_cp_sync), KF(c6a_cp_reg), KF(c6a_cp_unreg), KF(c6a_cp_allgather),"
+      "  KO(RtState, is_cuda), KO(RtState, cu.loaded), KO(RtState, cu.is_mock), KO(RtState, cu.cuLaunchKernel), KO(RtState, sm_arch),"
+      "  KO(RtState, slots), KO(RtState, cu.is_capturing), KO(RtState, streams_state),"
+      "  KO(RtState, cu.cuMemcpyHtoDAsync_v2), KO(RtState, cu.cuMemcpyDtoHAsync_v2), KO(RtState, cu.cuStreamSynchronize),"
+      "  KO(RtSlot, in_use), KO(RtSlot, gen), KO(RtSlot, dtype), KO(RtSlot, numel), KO(RtSlot, nbytes), KO(RtSlot, is_cuda), KO(RtSlot, dev_ptr),"
+      "  KO(RtDistGroup, active), KO(RtDistGroup, is_nccl), KO(RtDistGroup, owner), KO(RtDistGroup, world_size), KO(RtDistGroup, rank),"
+      "  KO(RtDistGroup, nccl_comm), KO(RtDistGroup, pg_id), KO(RtDistGroup, timeout_ms), KO(RtDistGroup, aborted),"
+      "  KO(RtDmaChan, map), KO(RtDmaChan, dev), KO(RtDmaChan, scratch), KO(RtDmaChan, stage), KO(RtDmaChan, state), KO(RtDmaChan, gen),"
+      "  KO(RtDmaChan, st), KO(RtDmaChan, W), KO(RtDmaChan, rank), KO(RtDmaChan, node), KO(RtDmaChan, cp_state), KO(RtDmaChan, cp_kv_gen),"
+      "  KO(RtDmaChan, cp_dkv_job_gen), KO(RtDmaChan, cp_fault), KO(RtDmaChan, bytes),"
+      "  KO(RtDmaCtl, cp_dkv_rdy), KO(RtDmaCtl, cp_dkv_dn), KO(RtDmaCtl, ag_up), KO(RtDmaCtl, ag_dn), KO(RtDmaCtl, rs_go_up), KO(RtDmaCtl, rs_go_dn),"
+      "  KO(RtRlCtx, mod), KO(RtRlCtx, fn), KO(RtHrChan, W), KO(RtHrChan, map),"
+      "  KG(g_nccl, loaded), KG(g_nccl, ncclAllGather), KG(g_osg, cuMemHostRegister), KG(g_osg, cuMemHostUnregister),"
+      "  KG(g_hrp, started), KG(g_hrp, n),")
+    "\n"))
+
+;; Bridge table part B: registers workspace-lease, cuBLASLt, ZERO_ONCE, and BF16 names.
+(def- shim-tbl-b-src () -> str
+  (string-join
+    (list
+      "  KS(RtCublasLt), KS(RtCudaGraph), KS(RtLtGraphWsSlot), KS(RtLtStreamBufs), KS(RtLtScratch), KS(RtLtEntry), KS(RtLtKey),"
+      "  KS(RtLtHeuristic), KS(RtCompiledPlan), KS(RtCudaStreamsState), KS(RtPlanOp), KS(XfArg),"
+      "  KC(RT_LT_GRAPH_RESERVES), KC(RT_LT_MAX_GRAPH_STREAMS), KC(RT_LT_WORKSPACE_BYTES), KC(RT_LT_BGRADB), KC(RT_LT_NONE),"
+      "  KC(RT_CU_CARVEOUT_MIN_SMEM_BYTES), KC(RT_LT_SELECT_BUDGET_NS), KC(RT_LT_ACC_F32_SWEEP_BUDGET_NS), KC(RT_MAX_PLANS),"
+      "  KC(CUBLAS_COMPUTE_32F_FAST_TF32),"
+      "  KA(g_st_ws_graph_scans), KA(g_c6a_ws_next_ptr), KA(g_c6a_ws_allocs), KA(g_c6a_ws_frees), KA(g_c6a_ws_live), KA(g_c6a_ws_fail_alloc),"
+      "  KA(g_c6a_lt_ev_rec_calls), KA(g_c6a_lt_ev_sync_calls), KA(g_c6a_lt_ev_query_calls), KA(g_c6a_lt_matmul_calls),"
+      "  KA(g_c6a_lt_stream_sync_calls), KA(g_c6a_lt_quarantine_allocs), KA(g_c6a_lt_quarantine_frees), KA(g_c6a_lt_ev_sync_rc),"
+      "  KA(g_c6a_lt_stream_sync_rc), KA(g_c6a_xf_gemm_st), KA(g_c6a_xf_sgemm_calls), KA(g_c6a_xf_gemm_ex_calls),"
+      "  KA(g_c6a_xf_observed_tf32), KA(g_c6a_xf_observed_compute), KA(g_c6a_zo_allocs), KA(g_c6a_zo_frees), KA(g_c6a_zo_memsets),"
+      "  KA(g_c6a_zo_next_ptr),"
+      "  KF(c6a_ws_alloc), KF(c6a_ws_free), KF(c6a_ws_set_ws), KF(c6a_lt_op_set), KF(c6a_lt_transform), KF(c6a_lt_matmul),"
+      "  KF(c6a_cg_sync), KF(c6a_cg_begin), KF(c6a_cg_end), KF(c6a_cg_inst), KF(c6a_cg_destroy), KF(c6a_cg_exec_destroy),"
+      "  KF(c6a_cg_launch), KF(c6a_cg_xchg_mode), KF(c6a_lt_ev_record), KF(c6a_lt_ev_sync), KF(c6a_lt_ev_query_ready),"
+      "  KF(c6a_lt_matmul_slow), KF(c6a_lt_ev_sync_slow), KF(c6a_lt_ev_query_slow), KF(c6a_lt_ev_elapsed), KF(c6a_lt_stream_sync),"
+      "  KF(c6a_lt_quarantine_alloc), KF(c6a_lt_quarantine_free), KF(c6a_lt_matmul_fast), KF(c6a_xf_set_math), KF(c6a_xf_sgemm),"
+      "  KF(c6a_xf_gemm_ex), KF(c6a_zo_mem_alloc), KF(c6a_zo_mem_free), KF(c6a_zo_memset_d8), KF(c6a_zo_stream_sync),"
+      "  KO(RtState, cu.cuMemAlloc_v2), KO(RtState, cu.cuMemFree_v2), KO(RtState, cublas.cublasSetWorkspace_v2), KO(RtState, cublaslt),"
+      "  KO(RtState, cu.cuGraphExecDestroy), KO(RtState, cu.cuThreadExchangeStreamCaptureMode), KO(RtState, cu.capturing_gid),"
+      "  KO(RtState, cu.stream), KO(RtState, cu.aux_stream), KO(RtState, has_user_streams), KO(RtState, cu.cuStreamBeginCapture_v2),"
+      "  KO(RtState, cu.cuStreamEndCapture), KO(RtState, cu.cuGraphInstantiateWithFlags), KO(RtState, cu.cuGraphDestroy),"
+      "  KO(RtState, cu.cuGraphLaunch), KO(RtState, live_plan_cgraph_count), KO(RtState, live_cgraph_count), KO(RtState, cu.half_mod),"
+      "  KO(RtState, cgraphs), KO(RtState, poisoned), KO(RtState, cu.has_batch_events), KO(RtState, cu.cuEventElapsedTime),"
+      "  KO(RtState, cu.cuEventRecord), KO(RtState, cu.cuEventSynchronize), KO(RtState, tf32), KO(RtState, cublas.loaded),"
+      "  KO(RtState, cublas.handle), KO(RtState, cublas.cublasSetMathMode), KO(RtState, cublas.cublasSgemm_v2),"
+      "  KO(RtState, cublas.cublasGemmEx), KO(RtState, handle_seed), KO(RtState, cu.cuMemsetD8Async), KO(RtState, plan_warmup_dry),"
+      "  KO(RtState, plan_own_capture), KO(RtState, active_handles), KO(RtState, plans), KO(RtState, bf16_ws), KO(RtState, bf16_ws_cap),"
+      "  KO(RtState, bf16_ws_busy),"
+      "  KO(RtCudaGraph, in_use), KO(RtCudaGraph, id),"
+      "  KO(RtCublasLt, n_spare_graph_ws), KO(RtCublasLt, reclaimable_graph_ws), KO(RtCublasLt, n_reclaimable_gids),"
+      "  KO(RtCublasLt, reclaimable_queued), KO(RtCublasLt, n_graph_ws), KO(RtCublasLt, graph_ws), KO(RtCublasLt, spare_transpose),"
+      "  KO(RtCublasLt, spare_graph_ws), KO(RtCublasLt, reap_pending), KO(RtCublasLt, max_transpose_bytes), KO(RtCublasLt, total_graph_slots),"
+      "  KO(RtCublasLt, live_graph_ws_total), KO(RtCublasLt, bufs), KO(RtCublasLt, n_bufs), KO(RtCublasLt, entries), KO(RtCublasLt, handle),"
+      "  KO(RtCublasLt, transpose), KO(RtCublasLt, op_set), KO(RtCublasLt, transform), KO(RtCublasLt, matmul),"
+      "  KO(RtCublasLt, tbkt.reclaimable_graph_scratch), KO(RtCublasLt, tbkt.tbkt_mask), KO(RtCublasLt, event_query), KO(RtCublasLt, tune_start),"
+      "  KO(RtCublasLt, tune_stop),"
+      "  KO(RtLtGraphWsSlot, stream), KO(RtLtGraphWsSlot, ws), KO(RtLtGraphWsSlot, scratch), KO(RtLtStreamBufs, scratch),"
+      "  KO(RtLtScratch, ptr), KO(RtLtScratch, bytes), KO(RtLtScratch, previous),"
+      "  KO(RtLtEntry, used), KO(RtLtEntry, key), KO(RtLtEntry, tune_done), KO(RtLtEntry, workspace_size), KO(RtLtEntry, has_no_workspace_algo),"
+      "  KO(RtLtKey, ep), KO(RtLtKey, dtype), KO(RtLtKey, m), KO(RtLtKey, n), KO(RtLtKey, k), KO(RtLtKey, lda), KO(RtLtKey, ldb),"
+      "  KO(RtLtKey, ldc), KO(RtLtKey, ta), KO(RtLtKey, tb), KO(RtLtKey, acc),"
+      "  KO(RtSlot, is_external),"
+      "  KO(RtCudaStreamsState, default_stream), KO(RtCudaStreamsState, has_comm_stream), KO(RtCudaStreamsState, comm_stream),"
+      "  KO(RtCudaStreamsState, stream_used), KO(RtCudaStreamsState, streams),"
+      "  KO(RtCompiledPlan, id), KO(RtCompiledPlan, cg_exec), KO(RtCompiledPlan, has_zero_once), KO(RtCompiledPlan, zero_once_dirty), KO(RtCompiledPlan, ops),"
+      "  KO(RtPlanOp, dscratch), KO(RtCudaScratch, dirty), KO(RtCudaScratch, ptr), KO(XfArg, dt), KO(XfArg, avail), KO(XfArg, ptr),")
+    "\n"))
+
+;; Bridge table part C: registers session names, closes the table, and defines the sorted bsearch lookup c6a_k.
+(def- shim-tbl-c-src () -> str
+  (string-join
+    (list
+      "  KS(RtCgPatch), KS(RtCudaCopy), KS(RtSm90WgmmaState), KC(RT_CUDA_BCOPY_MAX), KC(RT_FFI_PLAN_REUSE_OUTS), KC(RTLD_LAZY),"
+      "  KA(g_c6a_bcopy_launches), KA(g_c6a_bcopy_bad_params), KA(g_c6a_bcopy_seen_m), KA(g_c6a_bcopy_rec),"
+      "  KS(C6aSsOut), KS(C6aForkRep), KO(C6aSsOut, rc), KO(C6aSsOut, rn), KO(C6aSsOut, resp), KO(C6aForkRep, created),"
+      "  KO(C6aForkRep, destroy_rc), KO(C6aForkRep, err),"
+      "  KA(g_c6a_ab_wgmma_freed), KA(g_ackpt_tmp_seq),"
+      "  KF(c6a_cgp_get_nodes), KF(c6a_cgp_node_type), KF(c6a_bcopy_launch), KF(c6a_ab_wgmma_free_cb),"
+      "  KO(RtState, plan_scratch), KO(RtState, disp_scratch), KO(RtState, ffi_scratch), KO(RtState, batch_scratch), KO(RtState, dlp_scratch),"
+      "  KO(RtState, plan_capture_scratch), KO(RtState, bulk_scratch), KO(RtState, cu.plan_recsys_mod), KO(RtState, cu.fn_pr_bcopy),"
+      "  KO(RtState, cu.bcopy_probe_state), KO(RtState, ackpt_state), KO(RtState, cu.sm90a_wgmma), KO(RtState, cu.hsoc_rms_state),"
+      "  KO(RtState, cu.hsoc_rms_mod), KO(RtState, cu.hsoc_rms_d8192), KO(RtState, cu.hsoc_rms_gen), KO(RtState, cu.sm90a_wgmma_free),"
+      "  KO(RtState, cu.sm90a_tried), KO(RtState, cu.dl_handle), KO(RtState, scale8_state), KO(RtState, q3ep_state), KO(RtState, q3vl_state),"
+      "  KO(RtState, ds_state), KO(RtState, km_state), KO(RtState, l4_state), KO(RtState, mx_state), KO(RtState, mw_state), KO(RtState, wh_state),"
+      "  KO(RtState, tts_state), KO(RtState, omni_state), KO(RtState, ot_state), KO(RtState, mig_state),"
+      "  KO(RtCgPatch, api.get_nodes), KO(RtCgPatch, api.node_type), KO(RtCudaCopy, dst), KO(RtCudaCopy, src), KO(RtCudaCopy, nbytes),"
+      "  KO(RtAsyncCkptState, mu), KO(RtAsyncCkptState, mu_init), KO(RtAsyncCkptState, writer_busy), KO(RtAsyncCkptState, pinned_cap),"
+      "};"
+      "static int c6a_k_cmp(const void *a, const void *b) { return strcmp(((const C6aK *)a)->n, ((const C6aK *)b)->n); }"
+      "static pthread_once_t g_c6a_k_once = PTHREAD_ONCE_INIT;"
+      "static void c6a_k_init(void) {"
+      "  qsort(g_c6a_k, C6A_N(g_c6a_k), sizeof(g_c6a_k[0]), c6a_k_cmp);"
+      "  for (size_t i = 1; i < C6A_N(g_c6a_k); ++i) {"
+      "    if (strcmp(g_c6a_k[i - 1].n, g_c6a_k[i].n) == 0) {"
+      "      fprintf(stderr, \"c6a_k: duplicate bridge table entry %s\\n\", g_c6a_k[i].n);"
+      "      abort();"
+      "    }"
+      "  }"
+      "}"
+      "uint64_t c6a_k(const char *name) {"
+      "  pthread_once(&g_c6a_k_once, c6a_k_init);"
+      "  C6aK key = { name, 0u, NULL };"
+      "  const C6aK *hit = (const C6aK *)bsearch(&key, g_c6a_k, C6A_N(g_c6a_k), sizeof(g_c6a_k[0]), c6a_k_cmp);"
+      "  return hit ? (hit->p ? (uint64_t)(uintptr_t)hit->p : hit->v) : UINT64_MAX;"
+      "}")
+    "\n"))
+
+;; Concatenates all C whitebox bridge shim sections into one C11 translation unit.
+(def- build-shim-src () -> str
+  (string-join
+    (list (shim-head-src) (shim-dma-a-src) (shim-dma-b-src) (shim-ws-src) (shim-pr1-src) (shim-zo-src) (shim-sess-a-src) (shim-sess-b-src) (shim-sess-c-src) (shim-sess-d-src) (shim-sess-e-src)
+          (shim-tbl-a-src) (shim-tbl-b-src) (shim-tbl-c-src))
+    "\n"))
+
+;; The three Pure-Alien C-ABI suites linked against the one whitebox shim object: #(label source).
+(def- suites () -> (list (vec str))
+  (list (vec "dma" "tests/ml/m20_rt_cpu_dma_cabi_test.aln")
+        (vec "ws" "tests/ml/m20_rt_cpu_ws_cabi_test.aln")
+        (vec "sess" "tests/ml/m20_rt_cpu_sess_cabi_test.aln")))
+
+;; Alien's runtime spawns every `spawn`ed actor with rt_pal_spawn_thread and never joins it, so a finished actor thread keeps its
+;; glibc DTV block "possibly lost" (Valgrind) and shows up as a thread leak (TSan). These two suppressions name ONLY that spawn site;
+;; a possibly-lost block or leaked thread created anywhere else (the C runtime's own threads included) still fails the run.
+(def- valgrind-supp-src () -> str
+  (string-join
+    (list "{" "   alien_actor_thread_tls_dtv" "   Memcheck:Leak" "   match-leak-kinds: possible" "   fun:calloc" "   ..."
+          "   fun:allocate_dtv" "   ..." "   fun:pthread_create*" "   fun:rt_pal_spawn_thread" "}" "")
+    "\n"))
+
+;; TSan suppression file body: thread-leak reports whose creation stack contains the Alien actor spawn symbol.
+(def- tsan-supp-src () -> str "thread:rt_pal_spawn_thread\n")
+
+;; Names of the generated suppression files (written into the whitespace-free private fixture dir).
+(def- valgrind-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m20_actor_tls.supp"))
+(def- tsan-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m20_actor_threads.tsan.supp"))
+
+;; Returns true on x86_64 Linux hosts (for Valgrind -mno-avx512f and native AVX-512 default flags).
+(def- x86-64-host? () -> bool !exec
+  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64"))))
+
+;; Returns true when the host path contains ASCII whitespace (RPC checkpoint paths must be whitespace-free).
+(def- has-ws? ((sv str)) -> bool
+  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
+
+;; Resolves optional M20_TIMEOUT_SEC (positive integer); defaults to 300s (normal) or 900s (Valgrind).
+(def- resolve-timeout-sec ((want-vg bool)) -> i64 !exec
+  (let ((raw (sh/getenv "M20_TIMEOUT_SEC")))
+    (if (or (null raw) (fx= (len raw) 0))
+      (if want-vg 900 300)
+      (let ((v (s/parse-int-strict raw)))
+        (if (and (not (null v)) (fx> v 0)) v -1)))))
+
+;; Resolves effective C flags: Valgrind on x86_64 disables AVX-512; the default is -O3 (plus -march=native on x86_64).
+(def- resolve-eff-cf ((cf (list str)) (want-vg bool) (is-x64 bool)) -> (list str)
+  (cond
+    ((and want-vg is-x64) (append (if (null cf) (list "-O2") cf) (list "-mno-avx512f")))
+    ((not (null cf)) cf)
+    (is-x64 (list "-O3" "-march=native"))
+    (t (list "-O3"))))
+
+;; Allocates a private whitespace-free fixture directory (checkpoint files land here); falls back to mktemp under /tmp.
+(def- make-fix-dir! ((tmp str)) -> (pair str bool) (!io !fs !exec)
+  (if (not (has-ws? tmp))
+    (let ((d (sh/path-join tmp "fix")))
+      (sh/mkdir-p d)
+      (cons d nil))
+    (let ((r (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_m20_fix_XXXXXX") "")))
+      (if (fx= (at r 0) 0) (cons (s/trim (at r 1)) t) (cons "" nil)))))
+
+;; Writes the Valgrind and TSan actor-thread suppression files into the private fixture dir.
+(def- write-supps! ((fix-dir str)) -> any (!io !fs)
+  (write-file (valgrind-supp-path fix-dir) (valgrind-supp-src))
+  (write-file (tsan-supp-path fix-dir) (tsan-supp-src)))
+
+;; Runs one compiled suite binary (optionally under Valgrind) with the mock-CUDA env, a fixture dir argv, and a hard timeout.
+(def- run-test-bin! ((label str) (test-bin str) (mock-so str) (fix-dir str) (vg (? str)) (tmo i64))
+    -> bool (!io !fs-ro !exec !try)
+  (let* ((tsan-cur (or (sh/getenv "TSAN_OPTIONS") ""))
+         (tsan-opts (cat tsan-cur (if (fx> (len tsan-cur) 0) ":" "") "suppressions=" (tsan-supp-path fix-dir)))
+         (base-env (list (cons "ALIEN_ML_FFI_SELFTEST_CUDA" "1") (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" mock-so)
+                         (cons "TSAN_OPTIONS" tsan-opts)))
+         (env (if (null vg) base-env (cons (cons "ALIEN_ML_VALGRIND" "1") base-env)))
+         (argv (if (null vg)
+                 (list test-bin fix-dir)
+                 (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
+                       (cat "--suppressions=" (valgrind-supp-path fix-dir)) test-bin fix-dir)))
+         (r (xa-try (lambda () (sh/exec-timeout tmo env argv "")))))
+    (if (not (eq (at r 0) 'ok))
+      (progn (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: " label ": exec error: " (str (at r 1)))) nil)
+      (let* ((run (at r 1))
+             (rc (at run 0))
+             (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
+        (if (or (fx= rc 124) (fx= rc 137))
+          (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: " label " timed out after " (str tmo) "s (rc=" (str rc) ")"))
+          nil)
+        (and (fx= rc 0) io-ok)))))
+
+;; Compiles one Pure-Alien suite to an object, links it with the shared shim object and leaves, and runs it.
+(def- build-and-run-suite! ((cc-cmd (list str)) (alien str) (eff-cf (list str)) (ldf (list str)) (ldlibs (list str))
+                            (tmp str) (shim-o str) (leaves (list str)) (suite (vec str))
+                            (mock-so str) (fix-dir str) (vg (? str)) (tmo i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((label (at suite 0))
+         (src (at suite 1))
+         (test-o (sh/path-join tmp (cat "m20_" label "_cabi_test.o")))
+         (test-bin (sh/path-join tmp (cat "m20_" label "_cabi_test")))
+         (ok-aln (ch/run-step! (cat "compile " src)
+                               (list alien "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" src "--out-obj" test-o)))
+         (link-cmd (append cc-cmd
+                           (append eff-cf
+                                   (append ldf
+                                           (append (list test-o shim-o)
+                                                   (append leaves (append (list "-o" test-bin "-pthread" "-ldl" "-lm") ldlibs))))))))
+    (and ok-aln
+         (ch/run-step! (cat "link " test-bin) link-cmd)
+         (run-test-bin! label test-bin mock-so fix-dir vg tmo))))
+
+;; Runs every suite in order, stopping at the first failure.
+(def- run-suites! ((cc-cmd (list str)) (alien str) (eff-cf (list str)) (ldf (list str)) (ldlibs (list str))
+                   (tmp str) (shim-o str) (leaves (list str)) (ss (list (vec str)))
+                   (mock-so str) (fix-dir str) (vg (? str)) (tmo i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null ss)
+    t
+    (and (build-and-run-suite! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (car ss) mock-so fix-dir vg tmo)
+         (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (cdr ss) mock-so fix-dir vg tmo))))
+
+;; Splits the leaf-builder output into (defs . objs): every "-D..." macro goes to the shim compile line (so W2D..W2H, W3A..W3D,
+;; W4A..W4E, W5A and any later wave are forwarded automatically), every object path goes to the link line; any other flag fails closed.
+(def- split-leaf-flags ((fs (list str)) (defs (list str)) (objs (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null fs) (cons (reverse defs) (reverse objs)))
+    ((s/starts-with (car fs) "-D") (split-leaf-flags (cdr fs) (cons (car fs) defs) objs))
+    ((s/starts-with (car fs) "-") (error (cat "m20_rt_cpu_selftest: unexpected W2 leaf flag: " (car fs))))
+    (t (split-leaf-flags (cdr fs) defs (cons (car fs) objs)))))
+
+;; Builds every freestanding Alien-S leaf object the runtime needs into tmp (selector "w2+w4": W2, W3, W4, W5A) and returns the
+;; (defs . objs) split of the flags the leaf builder reports; a failed leaf build is an error.
+(def- build-leaf-flags ((tmp str)) -> (pair (list str) (list str)) (!fs !fs-ro !exec)
+  (let ((r (rb/emit-ptx-overlays-into "." tmp "w2+w4")))
+    (if (eq (car r) 'ok)
+      (split-leaf-flags (cdr r) nil nil)
+      (error (cat "m20_rt_cpu_selftest: leaf build failed: " (str (cdr r)))))))
+
+;; Builds the freestanding rt_lib + W2 leaves, PTX overlays, mock_libcuda.so, and the one whitebox shim object;
+;; returns (ok . leaf-objects) where leaf-objects are the objects every suite binary links.
+(def- build-prereqs! ((cc-cmd (list str)) (alien str) (alien-run str) (cppf (list str)) (eff-cf (list str))
+                      (ldf (list str)) (ldlibs (list str)) (tmp str) (shim-o str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+  (let* ((ok-leaves (ch/run-step! "build rt_lib freestanding leaves (--with-hsoc)"
+                                  (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                        "--out-dir" tmp "--alien" alien "--with-hsoc")))
+         (env-ptx (or (sh/getenv "M20_PTX_DIR") ""))
+         (ptx-dir (if (fx> (len env-ptx) 0) env-ptx tmp))
+         (ok-ptx (and ok-leaves
+                      (or (fx> (len env-ptx) 0)
+                          (ch/run-step! "emit Pure-Alien PTX overlay headers"
+                                        (list alien-run "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                              "--out-dir" tmp "--only" "ptx")))))
+         (ok-mock-fs (and ok-ptx
+                          (ch/run-step! "build mock_libcuda_fs.o"
+                                        (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                              "--out-dir" tmp "--alien" alien "--leaf" "mock_libcuda_fs"))))
+         (sh-flag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
+         (mock-cmd (append cc-cmd
+                           (append cppf
+                                   (append eff-cf
+                                           (append (list "-std=c11" "-fPIC" sh-flag "-Iext/ml" "-DALIEN_ML_MOCK_WITH_HOST_ALLOC")
+                                                   (append ldf (append (list "ext/ml/mock_libcuda.c" (sh/path-join tmp "mock_libcuda_fs.o")
+                                                                             "-o" (sh/path-join tmp "mock_libcuda.so") "-ldl" "-lm")
+                                                                       ldlibs)))))))
+         (w2f (if ok-ptx (build-leaf-flags tmp) (cons nil nil)))
+         (shim-c (sh/path-join tmp "m20_wb_shim.c"))
+         (shim-cmd (append cc-cmd
+                           (append cppf
+                                   (append eff-cf
+                                           (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                                         "-DALIEN_ML_HAVE_GENERATED_PTX=1")
+                                                   (append (car w2f)
+                                                           (list (cat "-I" ptx-dir) "-Iext/ml" "-c" shim-c "-o" shim-o)))))))
+         (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")
+                               (sh/path-join tmp "rt_hopper_soc_leaves.o"))
+                         (cdr w2f))))
+    (write-file shim-c (build-shim-src))
+    (cons (and ok-ptx ok-mock-fs
+               (ch/run-step! "build mock_libcuda.so" mock-cmd)
+               (ch/run-step! "compile m20 whitebox shim (alien_ml_rt_lib.c whitebox-only)" shim-cmd))
+          leaves)))
+
+;; Builds shared fixtures once, then compiles, links, and runs the three Pure-Alien C-ABI suites.
+(def- run-suite! ((cc-cmd (list str)) (alien str) (alien-run str) (want-vg bool) (tmo i64)
+                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (raw-tmp str))
+    -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tmp (ch/canonical-temp-dir raw-tmp)))
+    (if (null tmp)
+      (progn (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: cannot canonicalize temp dir: " raw-tmp)) nil)
+      (let ((vg (if want-vg (sh/which "valgrind") nil)))
+        (if (and want-vg (null vg))
+          (progn (print-err "[FAIL] m20_rt_cpu_selftest_ffi_test: M20_VALGRIND=1 requested but valgrind not found") nil)
+          (let* ((eff-cf (resolve-eff-cf cf want-vg (x86-64-host?)))
+                 (shim-o (sh/path-join tmp "m20_wb_shim.o"))
+                 (fp (make-fix-dir! tmp))
+                 (_supp (if (equal (car fp) "") nil (write-supps! (car fp))))
+                 (pre (if (equal (car fp) "")
+                        (cons nil nil)
+                        (build-prereqs! cc-cmd alien alien-run cppf eff-cf ldf ldlibs tmp shim-o)))
+                 (ok (and (car pre)
+                          (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o (cdr pre) (suites)
+                                       (sh/path-join tmp "mock_libcuda.so") (car fp) vg tmo))))
+            (if (cdr fp) (sh/rm-rf (car fp)) nil)
+            ok))))))
+
+;; Entrypoint: runs the Pure-Alien CPU/whitebox rt_lib selftest suites (DMA, workspace, session) against alien_ml_rt_lib.c.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((want-vg (equal (or (sh/getenv "M20_VALGRIND") "") "1"))
+         (tmo (resolve-timeout-sec want-vg)))
+    (cond
+      ((fx<= tmo 0)
+       (progn (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: invalid M20_TIMEOUT_SEC: " (or (sh/getenv "M20_TIMEOUT_SEC") ""))) 1))
+      ((null (sh/sys-which "timeout"))
+       (progn (print "[SKIP] m20_rt_cpu_selftest_ffi_test: timeout binary not found") 0))
+      (t (run-with-toolchain! want-vg tmo)))))
+
+;; Resolves the C compiler, flag quad, and Alien tools, then runs run-suite! inside a private temp dir.
+(def- run-with-toolchain! ((want-vg bool) (tmo i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "M20")
+    ((ch/CcErr msg) (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: " msg)) 1)
+    ((ch/CcMissing reason) (print (cat "[SKIP] m20_rt_cpu_selftest_ffi_test: " reason)) 0)
+    ((ch/CcOk cc-cmd)
+     (match (ch/resolve-flag-quad "M20")
+       ((ch/FlagsErr msg) (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: " msg)) 1)
+       ((ch/FlagsOk cppf cf ldf ldlibs)
+        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+              (alien-run (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+          (cond
+            ((null alien) (print "[SKIP] m20_rt_cpu_selftest_ffi_test: alien not found") 0)
+            ((null alien-run) (print "[SKIP] m20_rt_cpu_selftest_ffi_test: alien-run not found") 0)
+            (t
+             (let ((ok (sh/with-temp-dir "alien_m20_rtcs_"
+                                         (lambda (tmp) (run-suite! cc-cmd alien alien-run want-vg tmo cppf cf ldf ldlibs tmp)))))
+               (if ok
+                 (progn (print "[PASS] m20_rt_cpu_selftest: dma, ws, sess") 0)
+                 1))))))))))
