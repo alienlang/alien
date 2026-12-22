@@ -410,15 +410,6 @@
         (verify-scripts-loop clean lo 0 0)
         t))))
 
-;; Check that an HTML element with id=id-val carries the disabled attribute in its opening tag.
-(def- verify-tag-disabled ((lo str) (id-val str)) -> bool
-  (let ((idx (string-find lo (cat "id=\"" id-val "\"") 0)))
-    (need (fx>= idx 0) (cat "missing element id=" id-val " in index.html"))
-    (let ((gt (find-tag-end lo idx (len lo) 0)))
-      (need (fx> gt idx) (cat "unclosed tag for id=" id-val))
-      (need (s/contains (sub lo idx gt) "disabled") (cat "button #" id-val " must start disabled"))
-      t)))
-
 ;; Collapse runs of ASCII whitespace in s into single spaces for whitespace-tolerant CSS contract matching.
 (def- collapse-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (sb any)) -> str
   (if (fx>= i n)
@@ -498,9 +489,9 @@
        (let* ((clean (strip-html-comments raw))
               (clo (ascii-lower clean)))
          (need (s/contains clo "<noscript>") "index.html must include a <noscript> notice")
-         (need (s/contains clean "Top-k:") "Panel 1 must label result count as Top-k")
-         (verify-tag-disabled clo "btn-seal-write")
-         (verify-tag-disabled clo "btn-tamper-test")))
+         (need (and (s/contains clo "id=\"pg-top\"") (s/contains clo "id=\"pg-main\""))
+               "index.html must provide the #pg-top and #pg-main core layout mount slots")
+         (need (s/contains clo "id=\"error-banner\"") "index.html must provide a static #error-banner")))
       ((equal fname "playground.css") (verify-css-contracts raw))
       (t t))))
 
