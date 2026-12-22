@@ -31,7 +31,8 @@
   ;; A compact 56-byte (single 64B cache-line) rope node:
   ;;   hnc  = h (6b) | (n << 6) (27b) | (c << 33) (27b)   [60 bits, positive fixnum; n,c <= 64 MiB, h <= 63]
   ;;   l    = newline count
-  ;;   naca = na (27b) | (ca << 27) (27b) on interior nodes (0 on leaves)
+  ;;   naca = na (27b) | (ca << 27) (27b) on interior nodes;
+  ;;          on non-ASCII leaves >= 64B: 3 SWAR-updatable 10-bit (byte,char) checkpoints (b1,c1,b2,c2,b3,c3) in 60 bits!
   (struct Rope (hnc i64) (l i64) (naca i64) (s str) (a (? Rope)) (b (? Rope)))
 
   ;; Field accessors over packed hnc and naca (zero extra heap bytes; 100% inline shift/mask).
@@ -42,6 +43,8 @@
   (defmacro rope-ca (r) `(fxshr (rope-naca ,r) 27))
   (defmacro pack-hnc (h n c) `(fxor ,h (fxor (fxshl ,n 6) (fxshl ,c 33))))
   (defmacro pack-naca (na ca) `(fxor ,na (fxshl ,ca 27)))
+  (defmacro pack-qidx (b1 c1 b2 c2 b3 c3)
+    `(fxor ,b1 (fxor (fxshl ,c1 10) (fxor (fxshl ,b2 20) (fxor (fxshl ,c2 30) (fxor (fxshl ,b3 40) (fxshl ,c3 50)))))))
 
   ;; Resource limit: the largest byte length a rope may reach (clamped to the 64 MiB string cap); a zero-cost
   ;; nominal newtype, so a limit is a plain fixnum at run time and never allocates.
@@ -76,7 +79,11 @@
   (def rope-empty () -> Rope
     (make-rope 1 0 0 "" nil nil))
 
-  ;; Private leaf constructor with precomputed byte, char and newline counts.
+  ;; Private leaf constructor with precomputed byte, char, newline counts and 60-bit 3-checkpoint index.
+  (def- mk-leaf-q ((s str) (n i64) (c i64) (l i64) (q i64)) -> Rope
+    (make-rope (pack-hnc 1 n c) l q s nil nil))
+
+  ;; Private leaf constructor with precomputed byte, char and newline counts (no checkpoint index).
   (def- mk-leaf ((s str) (n i64) (c i64) (l i64)) -> Rope
     (make-rope (pack-hnc 1 n c) l 0 s nil nil))
 
@@ -162,11 +169,66 @@
           (values (fx- m cc) nl))
         (values (chars-in s i e) (nls-in s i e 0)))))
 
-  ;; Leaf holding s with its counts.
+  ;; Builds 60-bit 3-checkpoint (b1,c1,b2,c2,b3,c3) index on a valid UTF-8 leaf s[0..n) when n >= 64; 0 if pure ASCII/short.
+  (def- leaf-build-q ((s str) (n i64)) -> (values i64 i64 i64)
+    (if (fx< n 64)
+      (bind ((c i64) (l i64)) (span-counts s 0 n) (values c l 0))
+      (let* ((b1 (back-to-boundary s (fxshr n 2)))
+             (b2 (back-to-boundary s (fxshr n 1)))
+             (b3 (back-to-boundary s (fxshr (fx* n 3) 2)))
+             (c1 (chars-in s 0 b1))
+             (c2 (fx+ c1 (chars-in s b1 b2)))
+             (c3 (fx+ c2 (chars-in s b2 b3)))
+             (c (fx+ c3 (chars-in s b3 n)))
+             (l (nls-in s 0 n 0)))
+        (values c l (if (fx= c n) 0 (pack-qidx b1 c1 b2 c2 b3 c3))))))
+
+  ;; Rebuilds 60-bit 3-checkpoint index for s[0..n) with known char count c (cold <2% fallback when delete hits a boundary).
+  (def- qidx-rebuild ((s str) (n i64) (c i64)) -> i64
+    (if (or (fx< n 64) (fx= c n))
+      0
+      (let* ((b1 (back-to-boundary s (fxshr n 2)))
+             (b2 (back-to-boundary s (fxshr n 1)))
+             (b3 (back-to-boundary s (fxshr (fx* n 3) 2)))
+             (c1 (chars-in s 0 b1))
+             (c2 (fx+ c1 (chars-in s b1 b2)))
+             (c3 (fx+ c2 (chars-in s b2 b3))))
+        (pack-qidx b1 c1 b2 c2 b3 c3))))
+
+  ;; O(1) SWAR update of 60-bit leaf checkpoints after inserting (ns bytes, cs chars) at offset i (nw <= 1024).
+  (def- qidx-ins ((q i64) (s str) (nw i64) (nc i64) (i i64) (ns i64) (cs i64)) -> i64
+    (if (fx= q 0)
+      (if (and (fx>= nw 64) (not (fx= nc nw))) (qidx-rebuild s nw nc) 0)
+      (let ((d (fxor ns (fxshl cs 10)))
+            (b1 (fxand q 1023))
+            (b2 (fxand (fxshr q 20) 1023))
+            (b3 (fxand (fxshr q 40) 1023)))
+        (cond
+          ((fx<= i b1) (fx+ q (fx+ d (fx+ (fxshl d 20) (fxshl d 40)))))
+          ((fx<= i b2) (fx+ q (fx+ (fxshl d 20) (fxshl d 40))))
+          ((fx<= i b3) (fx+ q (fxshl d 40)))
+          (t q)))))
+
+  ;; O(1) SWAR update of 60-bit leaf checkpoints after deleting [i, j) (dn bytes, dc chars); rebuilds only on boundary hit.
+  (def- qidx-del ((q i64) (s str) (m i64) (nc i64) (i i64) (j i64) (dn i64) (dc i64)) -> i64
+    (if (or (fx= q 0) (fx< m 64) (fx= nc m))
+      0
+      (let ((d (fxor dn (fxshl dc 10)))
+            (b1 (fxand q 1023))
+            (b2 (fxand (fxshr q 20) 1023))
+            (b3 (fxand (fxshr q 40) 1023)))
+        (cond
+          ((fx< j b1) (fx- q (fx+ d (fx+ (fxshl d 20) (fxshl d 40)))))
+          ((and (fx> i b1) (fx< j b2)) (fx- q (fx+ (fxshl d 20) (fxshl d 40))))
+          ((and (fx> i b2) (fx< j b3)) (fx- q (fxshl d 40)))
+          ((fx> i b3) q)
+          (t (qidx-rebuild s m nc))))))
+
+  ;; Leaf holding s with its counts and 60-bit 3-checkpoint index (single pass over s).
   (def- leaf ((s str)) -> Rope
     (let ((n (len s)))
-      (bind ((c i64) (l i64)) (span-counts s 0 n)
-        (mk-leaf s n c l))))
+      (bind ((c i64) (l i64) (q i64)) (leaf-build-q s n)
+        (mk-leaf-q s n c l q))))
 
   ;; Length of the UTF-8 sequence led by b, or 0 when b cannot lead one.
   (def- seq-len ((b i64)) -> i64
@@ -220,16 +282,10 @@
   (def- sum-lanes ((lsbs i64)) -> i64
     (fxand (fxshr (fx* lsbs 282578800148737) 48) 255))
 
-  ;; Byte offset of char ci when a UTF-8 leaf is scanned from the left (56-byte, 28-byte and 7-byte SWAR strides).
+  ;; Byte offset of char ci when a UTF-8 leaf segment is scanned from the left (28-byte and 7-byte SWAR strides).
   (def- char-off ((s str) (i i64) (n i64) (ci i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((and (fx>= ci 56) (fx<= (fx+ i 56) n))
-       (let ((c (sum-lanes (fx+ (fx+ (fx+ (conts-lanes (bytes-u56-at s i)) (conts-lanes (bytes-u56-at s (fx+ i 7))))
-                                     (fx+ (conts-lanes (bytes-u56-at s (fx+ i 14))) (conts-lanes (bytes-u56-at s (fx+ i 21)))))
-                                (fx+ (fx+ (conts-lanes (bytes-u56-at s (fx+ i 28))) (conts-lanes (bytes-u56-at s (fx+ i 35))))
-                                     (fx+ (conts-lanes (bytes-u56-at s (fx+ i 42))) (conts-lanes (bytes-u56-at s (fx+ i 49)))))))))
-         (char-off s (fx+ i 56) n (fx- ci (fx- 56 c)))))
       ((and (fx>= ci 28) (fx<= (fx+ i 28) n))
        (let ((c (sum-lanes (fx+ (fx+ (conts-lanes (bytes-u56-at s i)) (conts-lanes (bytes-u56-at s (fx+ i 7))))
                                 (fx+ (conts-lanes (bytes-u56-at s (fx+ i 14))) (conts-lanes (bytes-u56-at s (fx+ i 21))))))))
@@ -240,16 +296,9 @@
       ((fx= ci 0) i)
       (t (char-off s (fx+ i 1) n (fx- ci 1)))))
 
-  ;; Byte offset of the k-th char start before i, for 1 <= k <= chars before i (56-byte, 28-byte and 7-byte SWAR strides).
+  ;; Byte offset of the k-th char start before i, for 1 <= k <= chars before i (28-byte and 7-byte SWAR strides).
   (def- char-off-back ((s str) (i i64) (k i64)) -> i64
     (cond
-      ((and (fx> k 56) (fx>= i 56))
-       (let* ((p (fx- i 56))
-              (c (sum-lanes (fx+ (fx+ (fx+ (conts-lanes (bytes-u56-at s p)) (conts-lanes (bytes-u56-at s (fx+ p 7))))
-                                      (fx+ (conts-lanes (bytes-u56-at s (fx+ p 14))) (conts-lanes (bytes-u56-at s (fx+ p 21)))))
-                                 (fx+ (fx+ (conts-lanes (bytes-u56-at s (fx+ p 28))) (conts-lanes (bytes-u56-at s (fx+ p 35))))
-                                      (fx+ (conts-lanes (bytes-u56-at s (fx+ p 42))) (conts-lanes (bytes-u56-at s (fx+ p 49)))))))))
-         (char-off-back s p (fx- k (fx- 56 c)))))
       ((and (fx> k 28) (fx>= i 28))
        (let* ((p (fx- i 28))
               (c (sum-lanes (fx+ (fx+ (conts-lanes (bytes-u56-at s p)) (conts-lanes (bytes-u56-at s (fx+ p 7))))
@@ -462,14 +511,41 @@
   (def rope-char-boundary-p ((r Rope) (i i64)) -> bool
     (char-boundary-p r i))
 
-  ;; Byte offset of char ci (0 <= ci <= chars) plus acc; touches only the child descended into.
-  (def- c2b ((r Rope) (ci i64) (acc i64)) -> i64
-    (if (fx= (rope-h r) 1)
+  ;; Leaf char->byte within bracket [lo..hi) holding [clo..chi) chars (scans from closer end!).
+  (def- char-in-seg ((s str) (lo i64) (hi i64) (clo i64) (chi i64) (ci i64)) -> i64
+    (let ((dl (fx- ci clo)) (dr (fx- chi ci)))
+      (cond
+        ((fx= dl 0) lo)
+        ((fx= dr 0) hi)
+        ((fx= (fx- hi lo) (fx- chi clo)) (fx+ lo dl))
+        ((fx<= dl dr) (char-off s lo hi dl))
+        (t (char-off-back s hi dr)))))
+
+  ;; Non-inlined leaf char->byte resolver using the 60-bit 3-checkpoint index (keeps c2b's 12-level TCO loop spill-free!).
+  (def- c2b-leaf ((r Rope) (ci i64) (acc i64)) -> i64
+    (if (fx< ci 0) (c2b-leaf r 0 acc)
       (let ((s (rope-s r)) (n (rope-n r)) (c (rope-c r)))
         (fx+ acc (cond ((fx= c n) ci)
                        ((fx= ci c) n)
-                       ((fx<= ci (fxshr c 1)) (char-off s 0 n ci))
-                       (t (char-off-back s n (fx- c ci))))))
+                       ((fx= ci 0) 0)
+                       (t (let ((q (rope-naca r)))
+                            (if (fx= q 0)
+                              (if (fx<= ci (fxshr c 1)) (char-off s 0 n ci) (char-off-back s n (fx- c ci)))
+                              (let ((c2 (fxand (fxshr q 30) 1023)))
+                                (if (fx< ci c2)
+                                  (let ((c1 (fxand (fxshr q 10) 1023)) (b1 (fxand q 1023)))
+                                    (if (fx< ci c1)
+                                      (char-in-seg s 0 b1 0 c1 ci)
+                                      (char-in-seg s b1 (fxand (fxshr q 20) 1023) c1 c2 ci)))
+                                  (let ((c3 (fxshr q 50)) (b3 (fxand (fxshr q 40) 1023)))
+                                    (if (fx< ci c3)
+                                      (char-in-seg s (fxand (fxshr q 20) 1023) b3 c2 c3 ci)
+                                      (char-in-seg s b3 n c3 c ci)))))))))))))
+
+  ;; Byte offset of char ci (0 <= ci <= chars) plus acc; touches only the child descended into.
+  (def- c2b ((r Rope) (ci i64) (acc i64)) -> i64
+    (if (fx= (rope-h r) 1)
+      (c2b-leaf r ci acc)
       (let ((ca (rope-ca r)))
         (if (fx< ci ca)
           (let ((a (rope-a r))) (if (null a) acc (c2b a ci acc)))
@@ -638,7 +714,8 @@
           (values 0 r)
           (let ((nw (fx+ nt ns)))
             (if (fx<= nw (leaf-max))
-              (values 1 (mk-leaf (splice-insert t0 nt i s ns) nw (fx+ (rope-c r) cs) (fx+ (rope-l r) ls)))
+              (let* ((ns0 (splice-insert t0 nt i s ns)) (nc (fx+ (rope-c r) cs)))
+                (values 1 (mk-leaf-q ns0 nw nc (fx+ (rope-l r) ls) (qidx-ins (rope-naca r) ns0 nw nc i ns cs))))
               (values 2 (of-str (splice-insert t0 nt i s ns)))))))
       (let ((na (rope-na r)))
         (if (fx< i na)
@@ -710,8 +787,9 @@
                 (if (and (fx= nt rc) (fx= rl 0))
                   (values (fxor (fxshl dn 22) 1) (mk-leaf (splice-delete t0 nt i j m) m (fx- rc dn) 0))
                   (bind ((dc i64) (dl i64)) (span-counts t0 i j)
-                    (values (fxor (fxshl dc 22) (fxor (fxshl dl 2) 1))
-                      (mk-leaf (splice-delete t0 nt i j m) m (fx- rc dc) (fx- rl dl))))))
+                    (let ((ns0 (splice-delete t0 nt i j m)) (nc (fx- rc dc)))
+                      (values (fxor (fxshl dc 22) (fxor (fxshl dl 2) 1))
+                        (mk-leaf-q ns0 m nc (fx- rl dl) (qidx-del (rope-naca r) ns0 m nc i j dn dc)))))))
               (values 0 r)))))
       (let ((na (rope-na r)))
         (cond
@@ -870,6 +948,16 @@
       ((and (not fst) (fx< (len (car xs)) (leaf-min))) "interior leaf under 256 bytes")
       (t (check-interior (cdr xs) nil))))
 
+  ;; True when a leaf's 60-bit 3-checkpoint index q (0 = unindexed) agrees with s.
+  (def- qidx-ok? ((s str) (n i64) (q i64)) -> bool
+    (if (fx= q 0) t
+      (let ((b1 (fxand q 1023)) (c1 (fxand (fxshr q 10) 1023))
+            (b2 (fxand (fxshr q 20) 1023)) (c2 (fxand (fxshr q 30) 1023))
+            (b3 (fxand (fxshr q 40) 1023)) (c3 (fxshr q 50)))
+        (and (fx> b1 0) (fx< b1 b2) (fx< b2 b3) (fx< b3 n)
+             (not (cont-p (byte s b1))) (not (cont-p (byte s b2))) (not (cont-p (byte s b3)))
+             (fx= c1 (chars-in s 0 b1)) (fx= c2 (chars-in s 0 b2)) (fx= c3 (chars-in s 0 b3))))))
+
   ;; Violation in r's balance, metrics, chunk sizes or UTF-8, or nil.
   (def- check-node ((r Rope)) -> (? str)
     (if (fx= (rope-h r) 1)
@@ -880,6 +968,7 @@
           ((not (utf8-from s 0 (len s))) "leaf is not valid UTF-8")
           ((not (fx= (rope-c r) (chars-in s 0 (len s)))) "leaf char count")
           ((not (fx= (rope-l r) (nls-in s 0 (len s) 0))) "leaf newline count")
+          ((not (qidx-ok? s (len s) (rope-naca r))) "leaf checkpoint index")
           (t nil)))
       (let* ((a (child-a r)) (b (child-b r)) (ea (check-node a)) (eb (check-node b)))
         (cond
