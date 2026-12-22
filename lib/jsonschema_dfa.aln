@@ -11,7 +11,7 @@
 
 (module jsonschema_dfa
   (export Pat PRe PDfa PFixed PClassRun PSeg3 PFSwar2 PFSwar3 PFSwarN PRangeRun
-          pattern-compile pat-search pat-search-n pat-dfa?)
+          pattern-compile pat-search pat-search-n pat-dfa? build-prop-ph)
   (import result :as res)
   (import regex :as rx)
   (import jsonschema_format :as fmt)
@@ -842,4 +842,34 @@
   (def- acc-flags ((states (map i64 i64)) (fin i64) (i i64) (out !strbuf)) -> str
     (if (fx>= i (len states))
       (strbuf-to-str (strbuf-push-byte! out 0))
-      (acc-flags states fin (fx+ i 1) (strbuf-push-byte! out (if (fx= (fxand (get states i) fin) 0) 0 1))))))
+      (acc-flags states fin (fx+ i 1) (strbuf-push-byte! out (if (fx= (fxand (get states i) fin) 0) 0 1)))))
+
+  ;; True when every string in names[i..nn) is non-empty.
+  (def- all-nonempty? ((names (vec str)) (i i64) (nn i64)) -> bool
+    (or (fx>= i nn) (and (fx> (string-length (at names i)) 0) (all-nonempty? names (fx+ i 1) nn))))
+
+  ;; Attempts to fill perfect-hash table dst[1..sz] for names[i..nn) using (a, b, mask); nil on collision.
+  (def- ph-fill ((names (vec str)) (i i64) (nn i64) (a i64) (b i64) (mask i64) (dst !i64-vec)) -> (? i64-vec)
+    (if (fx>= i nn)
+      (let ((done dst)) done)
+      (let* ((s (at names i)) (sn (string-length s))
+             (sl (fx+ 1 (fxand (fxxor (fx* sn a) (fxxor (byte s 0) (fxshl (byte s (fx- sn 1)) b))) mask))))
+        (if (fx>= (i64-vec-ref dst sl) 0)
+          nil
+          (ph-fill names (fx+ i 1) nn a b mask (i64-vec-set dst sl i))))))
+
+  ;; Searches (a in 0..31, b in 0..4) for a collision-free perfect hash of names[0..nn); empty i64-vec if none.
+  (def- ph-search ((names (vec str)) (nn i64) (sz i64) (a i64) (b i64)) -> i64-vec
+    (cond
+      ((fx> b 4) (i64-vec-make 0 0))
+      ((fx> a 31) (ph-search names nn sz 0 (fx+ b 1)))
+      (t (let* ((mask (fx- sz 1))
+                ((t0 !i64-vec) (i64-vec-set (i64-vec-make (fx+ sz 1) -1) 0 (fxor mask (fxor (fxshl a 8) (fxshl b 16)))))
+                (hit (ph-fill names 0 nn a b mask t0)))
+           (if (null hit) (ph-search names nn sz (fx+ a 1) b) hit)))))
+
+  ;; Compiles an O(1) 3-op perfect-hash table for 2..16 non-empty strings (for string enums), or empty i64-vec.
+  (def build-prop-ph ((names (vec str)) (nn i64)) -> i64-vec
+    (if (or (fx< nn 2) (fx> nn 16) (not (all-nonempty? names 0 nn)))
+      (i64-vec-make 0 0)
+      (ph-search names nn (if (fx<= nn 8) 16 32) 0 0))))

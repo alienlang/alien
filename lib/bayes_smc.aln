@@ -261,15 +261,21 @@
                                   (fill-wts-safe! w2 lls peak (f64- b1 beta) 0 k 0.0 0.0))))
               (f64-vec-set w3 (fx+ k 2) b1)))))))
 
-  ;; Computes systematic resampling ancestor indices idx[0..k) in one O(k) __pwf pass over cached weights wts.
+  ;; Computes systematic resampling ancestor indices idx[0..k) in one O(k) __pwf pass (hoisted pos -> 0 i->f64/mul in j-loop!).
+  (def- resample-idx-go! ((idx !i32-vec) (wts &f64-vec) (k1 i64) (spacing f64) (sum f64) (u f64)
+                          (i i64) (j i64) (cdf f64) (pos f64)) -> !i32-vec
+    (if (and (fx< j k1) (f64< cdf sum) (ge? pos cdf))
+      (let ((j1 (fx+ j 1)))
+        (resample-idx-go! idx wts k1 spacing sum u i j1 (f64+ cdf (f64-vec-ref wts j1)) pos))
+      (let (((idx1 !i32-vec) (i32-vec-set idx i j)) (i1 (fx+ i 1)))
+        (if (fx> i1 k1) idx1
+          (resample-idx-go! idx1 wts k1 spacing sum u i1 j cdf (f64* (f64+ (f64 i1) u) spacing))))))
+
+  ;; Entry wrapper for systematic resampling ancestor indices idx[0..k).
   (def- resample-idx! ((idx !i32-vec) (wts &f64-vec) (k i64) (spacing f64) (sum f64) (u f64)
                        (i i64) (j i64) (cdf f64)) -> !i32-vec
-    (cond
-      ((fx>= i k) idx)
-      ((and (fx< (fx+ j 1) k) (f64< cdf sum) (ge? (f64* (f64+ (f64 i) u) spacing) cdf))
-       (let ((j1 (fx+ j 1)))
-         (resample-idx! idx wts k spacing sum u i j1 (f64+ cdf (f64-vec-ref wts j1)))))
-      (t (resample-idx! (i32-vec-set idx i j) wts k spacing sum u (fx+ i 1) j cdf))))
+    (if (fx>= i k) idx
+      (resample-idx-go! idx wts (fx- k 1) spacing sum u i j cdf (f64* (f64+ (f64 i) u) spacing))))
 
   ;; Gathers scalar lanes dst[i] = src[idx[i]] (param-0 __pwf, zero bounds check inside loop).
   (def- gather-f64! ((dst !f64-vec) (src &f64-vec) (idx &i32-vec) (i i64) (k i64)) -> !f64-vec
