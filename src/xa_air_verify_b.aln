@@ -2118,3 +2118,66 @@
          (cin-m (xa-air-v-consume-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
                   (xa-sb-put 0 (map) (map)) valtbl ordered-vars)))
     (xa-air-v-consume-emit-blks blocks 0 nb rpo-num rstack-m cin-m valtbl blkidx uses-m fn-name errs)))
+
+;; Walks only as far as the requested index, stopping at the end or an improper tail.
+(def- xa-air-v-list-at (xs (i i64))
+  (cond ((not (pairp xs)) nil)
+        ((fx= i 0) (car xs))
+        (t (xa-air-v-list-at (cdr xs) (fx- i 1)))))
+
+;; Checks an untrusted index without counting a list or passing a BigInt to vec-ref.
+(def xa-air-v-at-or-nil (xs i)
+  (cond ((not (and (numberp i) (>= i 0))) nil)
+        ((vecp xs) (if (< i (vec-len xs)) (vec-ref xs i) nil))
+        ((< i 1152921504606846976) (xa-air-v-list-at xs i))
+        (t nil)))
+
+;; Resolves an instruction from untrusted block and instruction indices in a valtbl entry.
+(def xa-air-v-def-inst-at (blocks entry)
+  (let ((blk (xa-air-v-at-or-nil blocks (nth 3 entry))))
+    (if (null blk) nil (xa-air-v-at-or-nil (xa-air-blk-insts blk) (nth 4 entry)))))
+
+;; For an SSA value defined by h.refine, returns (parent-var . refined-fact)
+;; for refinement-chain walks.
+(def xa-air-v-refine-info (vname valtbl blocks)
+  (let* ((ve (xa-air-v-val-entry vname valtbl))
+         (inst (if (equal (str (nth 5 ve)) "h.refine")
+                 (xa-air-v-def-inst-at blocks ve) nil)))
+    (if (null inst)
+      nil
+      (let* ((args (xa-air-inst-args inst))
+             (p-op (if (pairp args) (car args) nil))
+             (f-op (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+             (pname (if (eq (xa-air-v-op-tag p-op) 'var) (xa-air-v-op-arg1 p-op) nil))
+             (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact) (xa-air-v-op-arg1 f-op) nil)))
+        (cons pname rfact)))))
+
+;; Inserts each element of a proper list into a map, returning nil on an improper tail.
+(def- xa-air-v-facts-to-set (fs acc)
+  (cond
+    ((null fs) acc)
+    ((not (pairp fs)) nil)
+    (t (xa-air-v-facts-to-set (cdr fs) (put acc (car fs) t)))))
+
+;; Verifies that a proper fact list has the exact same distinct elements as set `m1`.
+(def- xa-air-v-facts-match-set (fs m1 seen)
+  (cond
+    ((null fs) (fx= (map-len seen) (map-len m1)))
+    ((not (pairp fs)) nil)
+    ((not (has m1 (car fs))) nil)
+    (t (xa-air-v-facts-match-set (cdr fs) m1 (put seen (car fs) t)))))
+
+;; Tests order-independent set equality between two proper refinement fact lists in O(N).
+(def xa-air-v-facts-eq-p (f1 f2)
+  (let ((m1 (xa-air-v-facts-to-set f1 (map))))
+    (and (not (null m1)) (xa-air-v-facts-match-set f2 m1 (map)))))
+
+;; Checks that a variable order is a duplicate-free proper list covering every valtbl key.
+(def xa-air-v-valord-ok-p (vo valtbl seen n) -> bool
+  (cond
+    ((null vo) (fx= n (if (mapp valtbl) (map-len valtbl) 0)))
+    ((not (pairp vo)) nil)
+    (t (let ((v (car vo)))
+         (if (or (has seen v) (not (xa-sb-has-p v valtbl)))
+           nil
+           (xa-air-v-valord-ok-p (cdr vo) valtbl (put seen v t) (fx+ n 1)))))))
