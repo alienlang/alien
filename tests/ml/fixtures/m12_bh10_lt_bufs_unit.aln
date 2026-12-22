@@ -1,0 +1,86 @@
+;;; tests/ml/fixtures/m12_bh10_lt_bufs_unit.aln -- Pure-Alien unit test for per-stream cuBLASLt
+;;; buffers in ext/ml/rt_cublaslt.h (retires tests/ml/fixtures/m12_bh10_lt_bufs_unit.c).
+
+(extern-c bh10-init "bh10_shim_init" () -> c-ptr)
+(extern-c bh10-free-state "bh10_shim_free_state" ((st c-ptr)) -> void)
+(extern-c bh10-set-stream "bh10_shim_set_stream" ((st c-ptr) (s u64)) -> void)
+(extern-c bh10-set-capturing "bh10_shim_set_capturing" ((st c-ptr) (v i32)) -> void)
+(extern-c bh10-set-cgraph1 "bh10_shim_set_cgraph1" ((st c-ptr) (in-use i32) (id i32)) -> void)
+(extern-c bh10-stream-bufs "bh10_shim_stream_bufs" ((st c-ptr)) -> c-ptr)
+(extern-c bh10-bufs-ws "bh10_shim_bufs_ws" ((bufs c-ptr)) -> u64)
+(extern-c bh10-prep-tr "bh10_shim_prep_transpose" ((st c-ptr) (bufs c-ptr) (nb u64)) -> i32)
+(extern-c bh10-on-free "bh10_shim_on_stream_free" ((st c-ptr) (s u64)) -> void)
+(extern-c bh10-cg-discard "bh10_shim_cgraph_discard" ((st c-ptr) (id i32)) -> i32)
+(extern-c bh10-shutdown "bh10_shim_shutdown" ((st c-ptr)) -> void)
+(extern-c bh10-stat "bh10_shim_stat" ((st c-ptr) (which i32)) -> i64)
+
+;; Fails closed with diagnostic message when cond is false.
+(def- check! ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "BH10_LT_UNIT FAILED: " msg)) (error msg))))
+
+;; Phase 1: 25 cycles on one recycled stream address free workspace + scratch every time.
+(def- phase1-recycled! ((st int) (recycled i64) (cycle i64)) -> bool (!io !ffi)
+  (if (fx>= cycle 25)
+    t
+    (progn
+      (bh10-set-stream st recycled)
+      (let ((bufs (bh10-stream-bufs st)))
+        (check! (not (= bufs 0)) "phase1 bufs != NULL")
+        (check! (not (fx= (bh10-prep-tr st bufs 4096) 0)) "phase1 prepare_transpose")
+        (check! (fx= (bh10-stat st 0) 2) "phase1 live_allocs == 2")
+        (bh10-on-free st recycled)
+        (check! (and (fx= (bh10-stat st 1) 0) (fx= (bh10-stat st 2) 0) (fx= (bh10-stat st 0) 0))
+                "phase1 post-free clean")
+        (phase1-recycled! st recycled (fx+ cycle 1))))))
+
+;; Phase 2: 25 distinct streams created and freed one at a time never fill the 20-entry table.
+(def- phase2-distinct! ((st int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 25)
+    (check! (and (fx= (bh10-stat st 1) 0) (fx= (bh10-stat st 0) 0)) "phase2 post-loop clean")
+    (let ((s (fx+ 8192 (fx* 16 i))))
+      (bh10-set-stream st s)
+      (check! (not (= (bh10-stream-bufs st) 0)) "phase2 bufs != NULL")
+      (bh10-on-free st s)
+      (phase2-distinct! st (fx+ i 1)))))
+
+;; Phases 3-5: live graph retirement, cold-stream capture refusal, discard reap, and shutdown.
+(def- phases3-to-5! ((st int) (recycled i64)) -> bool (!io !ffi)
+  ;; 3. A live CUDA Graph keeps a freed stream's buffers alive, detached from the table.
+  (bh10-set-stream st recycled)
+  (let ((old-bufs (bh10-stream-bufs st)))
+    (check! (not (= old-bufs 0)) "phase3 old_bufs != NULL")
+    (let ((old-ws (bh10-bufs-ws old-bufs)))
+      (bh10-set-cgraph1 st 1 0)
+      (bh10-on-free st recycled)
+      (check! (and (fx= (bh10-stat st 1) 0) (fx= (bh10-stat st 2) 1) (fx= (bh10-stat st 0) 1))
+              "phase3 retired under live graph")
+      (let ((fresh (bh10-stream-bufs st)))
+        (check! (and (not (= fresh 0)) (not (= (bh10-bufs-ws fresh) old-ws)) (fx= (bh10-stat st 0) 2))
+                "phase3 fresh workspace on recycled address")
+        ;; 4. During capture a cold stream is refused and nothing is allocated or reaped.
+        (bh10-set-capturing st 1)
+        (bh10-set-stream st 12288)
+        (check! (= (bh10-stream-bufs st) 0) "phase4 cold stream refused during capture")
+        (bh10-set-stream st recycled)
+        (check! (= (bh10-stream-bufs st) fresh) "phase4 warm stream returned during capture")
+        (check! (fx= (bh10-prep-tr st fresh 4096) 0) "phase4 transpose alloc refused during capture")
+        (check! (and (fx= (bh10-stat st 0) 2) (fx= (bh10-stat st 2) 1)) "phase4 no alloc or reap")
+        (bh10-set-capturing st 0)
+        ;; 5. Destroying the last graph reaps retired buffers; shutdown frees the rest.
+        (bh10-set-cgraph1 st 1 1)
+        (check! (not (fx= (bh10-cg-discard st 1) 0)) "phase5 rt_cgraph_discard")
+        (check! (and (fx= (bh10-stat st 2) 0) (fx= (bh10-stat st 0) 1)) "phase5 retired reaped")
+        (bh10-shutdown st)
+        (check! (and (fx= (bh10-stat st 3) 0) (fx= (bh10-stat st 0) 0)) "phase5 shutdown clean")
+        t))))
+
+;; Runs all five per-stream cuBLASLt buffer lifecycle phases.
+(def main () -> i64 (!io !ffi)
+  (let ((st (bh10-init)))
+    (check! (not (= st 0)) "bh10_shim_init")
+    (phase1-recycled! st 4096 0)
+    (phase2-distinct! st 0)
+    (phases3-to-5! st 4096)
+    (bh10-free-state st)
+    (print "BH10_LT_UNIT_PASSED")
+    0))

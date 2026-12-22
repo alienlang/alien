@@ -1,0 +1,496 @@
+;;; tests/ml/fixtures/m13_bp_bug8_driver.aln -- Pure-Alien BP-Bug8 CPU RecSys kernel probes
+;;; (TBE_QUANT_FWD and Hybrid RowWiseAdagrad; retires tests/ml/fixtures/m13_bp_bug8_driver.c).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-nextafterf "nextafterf" ((x f32) (y f32)) -> f32)
+(extern-c c-sqrtf "sqrtf" ((x f32)) -> f32)
+(extern-c bp8-has-avx512 "bp8_shim_has_avx512" () -> i32)
+(extern-c bp8-arm-traps "bp8_shim_arm_traps" () -> i32)
+(extern-c bp8-q-stride "bp8_shim_tbe_stride" ((bits i32) (d i64)) -> i64)
+(extern-c bp8-tbe-run "bp8_shim_tbe_run"
+  ((q c-ptr) (params c-ptr) (idx c-ptr) (bags c-ptr) (out c-ptr)
+   (d i64) (stride i64) (bits i32) (mode i32) (route i32)) -> void)
+(extern-c bp8-ht-bwd "bp8_shim_ht_bwd"
+  ((dim u32) (bf16 i32) (w-io c-ptr) (acc-io c-ptr) (g c-ptr) (lr f32) (eps f32)) -> void)
+(extern-c bp8-f32-bf16-rt "bp8_shim_bf16_round" ((u u32)) -> u32)
+
+;; Allocates zeroed memory failing closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (progn (print "[FAIL] calloc failed") (c-fflush 0) (c-exit 2) 0) p)))
+
+;; Writes an unsigned 32-bit pattern little-endian at ptr+off.
+(def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
+  (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; True iff binary32 bit pattern u is NaN.
+(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
+
+;; True iff binary32 bit pattern u is finite.
+(def- finite32? ((u i64)) -> bool (fx< (fxand u 2147483647) 2139095040))
+
+;; Bitwise equality with every NaN equal to every NaN (trap-safe).
+(def- same32? ((a i64) (b i64)) -> bool
+  (if (or (nan32? a) (nan32? b)) (and (nan32? a) (nan32? b)) (fx= a b)))
+
+;; Rounds finite f64 to binary32 bits via scratch.
+(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
+  (ffi-write-f32 scr 0 v)
+  (ffi-read-u32 scr 0))
+
+;; Reads binary32 bits u as f64 via scratch.
+(def- u32->f64 ((scr int) (u i64)) -> f64 !ffi
+  (wr-u32! scr 0 u)
+  (ffi-read-f32 scr 0))
+
+;; Records one failed expectation into fp.
+(def- fail! ((fp int) (cs str) (what str)) -> nil (!io !ffi)
+  (print (cat "[FAIL] " cs ": " what))
+  (ffi-write-i32 fp 0 (fx+ (ffi-read-i32 fp 0) 1))
+  nil)
+
+;; Independent dequantization contract returning binary32 bits (trap-safe).
+(def- ref-deq-bits ((scr int) (q i64) (sb i64) (bb i64) (bits i64)) -> i64 !ffi
+  (if (or (nan32? sb) (nan32? bb))
+    2143289344
+    (let* ((sd (u32->f64 scr sb))
+           (bd (u32->f64 scr bb))
+           (qmax (if (fx= bits 8) 255.0 15.0))
+           (mp (f64* qmax (if (f64< sd 0.0) (f64- 0.0 sd) sd))))
+      (if (f64> mp 3.4028234663852886e38)
+        (f64->u32 scr (f64+ (f64* (f64 q) sd) bd))
+        (let* ((prod-u (f64->u32 scr (f64* (f64 q) sd)))
+               (prod-f (u32->f64 scr prod-u)))
+          (f64->u32 scr (f64+ prod-f bd)))))))
+
+;; Extracts code at (row, d) from quantized table q with stride and bits (4 or 8).
+(def- tbe-code ((q int) (stride i64) (bits i64) (row i64) (d i64)) -> i64 !ffi
+  (let ((base (fx* row stride)))
+    (if (fx= bits 8)
+      (ffi-read-u8 q (fx+ base d))
+      (let ((b (ffi-read-u8 q (fx+ base (fxshr d 1)))))
+        (if (not (fx= (fxand d 1) 0)) (fxand (fxshr b 4) 15) (fxand b 15))))))
+
+;; Fills one quantized row's codes deterministically, returning updated seed.
+(def- init-row-codes! ((q int) (base i64) (bits i64) (qmax i64) (d i64) (dim i64) (seed i64)) -> i64 !ffi
+  (if (fx>= d dim)
+    seed
+    (let* ((ns (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (code (cond ((fx= d 0) qmax) ((fx= d 1) 0) (t (fxmod (fxshr ns 24) (fx+ qmax 1))))))
+      (if (fx= bits 8)
+        (ffi-write-u8 q (fx+ base d) code)
+        (let* ((off (fx+ base (fxshr d 1)))
+               (cur (ffi-read-u8 q off)))
+          (ffi-write-u8 q off (if (not (fx= (fxand d 1) 0)) (fxor cur (fxshl code 4)) (fxor cur code)))))
+      (init-row-codes! q base bits qmax (fx+ d 1) dim ns))))
+
+;; Fills all 8 rows of quantized table q.
+(def- init-all-rows! ((q int) (stride i64) (bits i64) (dim i64) (r i64) (seed i64)) -> nil !ffi
+  (if (fx>= r 8)
+    nil
+    (let ((ns (init-row-codes! q (fx* r stride) bits (if (fx= bits 8) 255 15) 0 dim seed)))
+      (init-all-rows! q stride bits dim (fx+ r 1) ns))))
+
+;; Initializes indices and bag offsets for two bags of sizes n0 and n1.
+(def- init-bags! ((idx int) (bags int) (k i64) (tot i64) (n0 i64)) -> nil !ffi
+  (if (fx>= k tot)
+    (progn
+      (ffi-write-i64 bags 0 0)
+      (ffi-write-i64 bags 8 n0)
+      (ffi-write-i64 bags 16 tot))
+    (progn
+      (ffi-write-i64 idx (fx* k 8) (fxmod (fx+ (fx* k 3) 1) 8))
+      (init-bags! idx bags (fx+ k 1) tot n0))))
+
+;; Sets every row's (scale_bits, bias_bits) in params.
+(def- set-rows! ((params int) (sb i64) (bb i64) (r i64)) -> nil !ffi
+  (if (fx>= r 8)
+    nil
+    (progn
+      (wr-u32! params (fx* (fx* 2 r) 4) sb)
+      (wr-u32! params (fx* (fx+ (fx* 2 r) 1) 4) bb)
+      (set-rows! params sb bb (fx+ r 1)))))
+
+;; Sums dequantized elements for bag range [k, s1) in F32 (trap-safe on NaN).
+(def- sum-bag-lane ((scr int) (q int) (params int) (idx int) (stride i64) (bits i64)
+                    (d i64) (k i64) (s1 i64) (acc-u i64)) -> i64 !ffi
+  (if (fx>= k s1)
+    acc-u
+    (let* ((row (ffi-read-i64-fx idx (fx* k 8)))
+           (code (tbe-code q stride bits row d))
+           (sb (ffi-read-u32 params (fx* (fx* 2 row) 4)))
+           (bb (ffi-read-u32 params (fx* (fx+ (fx* 2 row) 1) 4)))
+           (term (ref-deq-bits scr code sb bb bits))
+           (next-u (if (or (nan32? acc-u) (nan32? term))
+                     2143289344
+                     (f64->u32 scr (f64+ (u32->f64 scr acc-u) (u32->f64 scr term))))))
+      (sum-bag-lane scr q params idx stride bits d (fx+ k 1) s1 next-u))))
+
+;; Reference pooled value of out[b, d] as binary32 bits.
+(def- ref-tbe-out ((scr int) (q int) (params int) (idx int) (bags int) (stride i64) (bits i64)
+                   (mode i64) (b i64) (d i64)) -> i64 !ffi
+  (let* ((s0 (ffi-read-i64-fx bags (fx* b 8)))
+         (s1 (ffi-read-i64-fx bags (fx* (fx+ b 1) 8)))
+         (cnt (fx- s1 s0)))
+    (if (fx= cnt 0)
+      0
+      (let ((acc (sum-bag-lane scr q params idx stride bits d s0 s1 0)))
+        (if (and (fx= mode 1) (fx> cnt 1) (not (nan32? acc)))
+          (let ((inv (u32->f64 scr (f64->u32 scr (f64/ 1.0 (f64 cnt))))))
+            (f64->u32 scr (f64* (u32->f64 scr acc) inv)))
+          acc)))))
+
+;; Compares one route's TBE output against ref-tbe-out across both bags.
+(def- cmp-tbe-lanes! ((fp int) (scr int) (cs str) (what str) (q int) (params int) (idx int) (bags int) (out int)
+                      (dim i64) (stride i64) (bits i64) (mode i64) (route i64) (b i64) (d i64)) -> nil (!io !ffi)
+  (cond
+    ((fx>= b 2) nil)
+    ((fx>= d dim) (cmp-tbe-lanes! fp scr cs what q params idx bags out dim stride bits mode route (fx+ b 1) 0))
+    (t (let ((want (ref-tbe-out scr q params idx bags stride bits mode b d))
+             (got (ffi-read-u32 out (fx* (fx+ (fx* b dim) d) 4))))
+         (if (not (same32? want got))
+           (fail! fp cs (cat what ", " (if (fx= route 0) "worker" "per-bag")
+                             " route, D=" (str dim) " bits=" (str bits) " mode=" (str mode)
+                             " out[" (str b) "," (str d) "]"))
+           (cmp-tbe-lanes! fp scr cs what q params idx bags out dim stride bits mode route b (fx+ d 1)))))))
+
+;; Runs both dispatch routes (worker and per-bag) and checks every output lane.
+(def- tbe-check! ((fp int) (scr int) (cs str) (what str) (q int) (params int) (idx int) (bags int) (out int)
+                  (dim i64) (stride i64) (bits i64) (mode i64)) -> nil (!io !ffi)
+  (ffi-memset out 90 1600)
+  (bp8-tbe-run q params idx bags out dim stride bits mode 0)
+  (cmp-tbe-lanes! fp scr cs what q params idx bags out dim stride bits mode 0 0 0)
+  (ffi-memset out 90 1600)
+  (bp8-tbe-run q params idx bags out dim stride bits mode 1)
+  (cmp-tbe-lanes! fp scr cs what q params idx bags out dim stride bits mode 1 0 0))
+
+;; Checks all D lanes of bag 0 are finite (for tbe-neg-scale).
+(def- check-all-finite! ((fp int) (cs str) (out int) (d i64) (dim i64)) -> nil (!io !ffi)
+  (cond
+    ((fx>= d dim) nil)
+    ((not (finite32? (ffi-read-u32 out (fx* d 4))))
+     (fail! fp cs "finite row dequantized to a non-finite value"))
+    (t (check-all-finite! fp cs out (fx+ d 1) dim))))
+
+;; Sweeps (dim, bits) for tbe-trap, tbe-qnan, or tbe-neg-scale.
+(def- tbe-basic-loop! ((fp int) (scr int) (kind i64) (dims (list i64)) (bits i64)
+                       (q int) (params int) (idx int) (bags int) (out int)) -> nil (!io !ffi)
+  (cond
+    ((null dims) nil)
+    ((fx> bits 8) (tbe-basic-loop! fp scr kind (cdr dims) 4 q params idx bags out))
+    (t (let* ((dim (car dims))
+              (stride (bp8-q-stride bits dim))
+              (qmax (if (fx= bits 8) 255.0 15.0)))
+         (ffi-memset q 0 1600)
+         (init-all-rows! q stride bits dim 0 (cond ((fx= kind 0) 7) ((fx= kind 1) 5) (t 11)))
+         (init-bags! idx bags 0 (if (fx= kind 1) 3 2) 1)
+         (cond
+           ((fx= kind 0)
+            (set-rows! params (f64->u32 scr (f64/ 6.0e38 qmax)) (f64->u32 scr -3.0e38) 0)
+            (tbe-check! fp scr "tbe-trap" "extreme positive scale" q params idx bags out dim stride bits 0)
+            (set-rows! params (f64->u32 scr (f64/ -6.0e38 qmax)) (f64->u32 scr 3.0e38) 0)
+            (tbe-check! fp scr "tbe-trap" "extreme negative scale" q params idx bags out dim stride bits 0))
+           ((fx= kind 1)
+            (set-rows! params 2143289344 (f64->u32 scr 1.0) 0)
+            (tbe-check! fp scr "tbe-qnan" "quiet-NaN scale" q params idx bags out dim stride bits 0)
+            (set-rows! params 4290772992 (f64->u32 scr -2.0) 0)
+            (tbe-check! fp scr "tbe-qnan" "negative quiet-NaN scale, mean" q params idx bags out dim stride bits 1))
+           (t
+            (set-rows! params (f64->u32 scr (f64/ -6.0e38 qmax)) (f64->u32 scr 3.0e38) 0)
+            (tbe-check! fp scr "tbe-neg-scale" "negative scale row is finite" q params idx bags out dim stride bits 0)
+            (check-all-finite! fp "tbe-neg-scale" out 0 dim)))
+         (tbe-basic-loop! fp scr kind dims (fx+ bits 4) q params idx bags out)))))
+
+;; Runs tbe-trap (0), tbe-qnan (1), or tbe-neg-scale (2).
+(def- run-tbe-basic! ((fp int) (kind i64)) -> nil (!io !ffi)
+  (if (fx< kind 2) (bp8-arm-traps) nil)
+  (let ((scr (alloc! 16 1)) (q (alloc! 1600 1)) (params (alloc! 16 4))
+        (idx (alloc! 16 8)) (bags (alloc! 3 8)) (out (alloc! 400 4)))
+    (tbe-basic-loop! fp scr kind (list 32 17 160 200) 4 q params idx bags out)
+    (c-free out) (c-free bags) (c-free idx) (c-free params) (c-free q) (c-free scr)))
+
+;; Inner sweep over dims for one (bits, scale, bias, shape) in tbe-sweep.
+(def- sweep-dims! ((fp int) (scr int) (q int) (params int) (idx int) (bags int) (out int)
+                   (bits i64) (sb i64) (bb i64) (n0 i64) (n1 i64) (mode i64) (seed i64) (dims (list i64)))
+  -> nil (!io !ffi)
+  (if (or (null dims) (not (fx= (ffi-read-i32 fp 0) 0)))
+    nil
+    (let* ((dim (car dims))
+           (stride (bp8-q-stride bits dim)))
+      (ffi-memset q 0 1600)
+      (init-all-rows! q stride bits dim 0 seed)
+      (init-bags! idx bags 0 (fx+ n0 n1) n0)
+      (set-rows! params sb bb 0)
+      (wr-u32! params 8 (f64->u32 scr 0.25))
+      (wr-u32! params 12 (f64->u32 scr -1.0))
+      (tbe-check! fp scr "tbe-sweep" "boundary sweep" q params idx bags out dim stride bits mode)
+      (sweep-dims! fp scr q params idx bags out bits sb bb n0 n1 mode seed (cdr dims)))))
+
+;; Loops over shapes, biases, scales for one bitwidth in tbe-sweep.
+(def- sweep-sbs! ((fp int) (scr int) (q int) (params int) (idx int) (bags int) (out int)
+                  (bits i64) (scales (list i64)) (si i64) (biases (list i64)) (bi i64) (sh i64)) -> nil (!io !ffi)
+  (cond
+    ((or (null scales) (not (fx= (ffi-read-i32 fp 0) 0))) nil)
+    ((null biases)
+     (sweep-sbs! fp scr q params idx bags out bits (cdr scales) (fx+ si 1)
+                 (list 0 (f64->u32 scr -3.0e38) (f64->u32 scr 3.0e38) (f64->u32 scr 1.5) 2147483648) 0 0))
+    ((fx>= sh 3) (sweep-sbs! fp scr q params idx bags out bits scales si (cdr biases) (fx+ bi 1) 0))
+    (t (let ((n0 (cond ((fx= sh 0) 1) ((fx= sh 1) 3) (t 0)))
+             (n1 (cond ((fx= sh 0) 1) ((fx= sh 1) 2) (t 4))))
+         (sweep-dims! fp scr q params idx bags out bits (car scales) (car biases)
+                      n0 n1 (fxand sh 1) (fx+ (fx* si 31) bi) (list 32 17 160 200))
+         (sweep-sbs! fp scr q params idx bags out bits scales si biases bi (fx+ sh 1))))))
+
+;; Case 4: tbe-sweep across scales straddling +-FLT_MAX/qmax, biases, shapes, and dims.
+(def- case-tbe-sweep! ((fp int)) -> nil (!io !ffi)
+  (let* ((scr (alloc! 16 1)) (q (alloc! 1600 1)) (params (alloc! 16 4))
+         (idx (alloc! 16 8)) (bags (alloc! 3 8)) (out (alloc! 400 4))
+         (flt-max (u32->f64 scr 2139095039))
+         (inf (u32->f64 scr 2139095040))
+         (biases (list 0 (f64->u32 scr -3.0e38) (f64->u32 scr 3.0e38) (f64->u32 scr 1.5) 2147483648)))
+    (let* ((e4 (u32->f64 scr (f64->u32 scr (f64/ flt-max 15.0))))
+           (s4 (list (f64->u32 scr (c-nextafterf e4 0.0)) (f64->u32 scr e4)
+                     (f64->u32 scr (c-nextafterf e4 inf)) 2139095039
+                     (fxor (f64->u32 scr (c-nextafterf e4 0.0)) 2147483648)
+                     (fxor (f64->u32 scr e4) 2147483648)
+                     (fxor (f64->u32 scr (c-nextafterf e4 inf)) 2147483648) 4286578687)))
+      (sweep-sbs! fp scr q params idx bags out 4 s4 0 biases 0 0))
+    (let* ((e8 (u32->f64 scr (f64->u32 scr (f64/ flt-max 255.0))))
+           (s8 (list (f64->u32 scr (c-nextafterf e8 0.0)) (f64->u32 scr e8)
+                     (f64->u32 scr (c-nextafterf e8 inf)) 2139095039
+                     (fxor (f64->u32 scr (c-nextafterf e8 0.0)) 2147483648)
+                     (fxor (f64->u32 scr e8) 2147483648)
+                     (fxor (f64->u32 scr (c-nextafterf e8 inf)) 2147483648) 4286578687)))
+      (sweep-sbs! fp scr q params idx bags out 8 s8 0 biases 0 0))
+    (c-free out) (c-free bags) (c-free idx) (c-free params) (c-free q) (c-free scr)))
+
+;; Sums g[d]^2 sequentially in binary32 and checks whether any g[d] is nonzero (trap-safe on zero/NaN).
+(def- ref-adagrad-ss ((scr int) (g int) (d i64) (dim i64) (ss-u i64) (act? bool)) -> (pair i64 bool) !ffi
+  (if (fx>= d dim)
+    (cons ss-u act?)
+    (let* ((gu (ffi-read-u32 g (fx* d 4)))
+           (nz? (not (fx= (fxand gu 2147483647) 0)))
+           (sq-u (cond ((not nz?) 0)
+                       ((nan32? gu) 2143289344)
+                       (t (let ((gf (u32->f64 scr gu))) (f64->u32 scr (f64* gf gf))))))
+           (ns-u (cond ((or (nan32? ss-u) (nan32? sq-u)) 2143289344)
+                       ((fx= sq-u 0) ss-u)
+                       (t (f64->u32 scr (f64+ (u32->f64 scr ss-u) (u32->f64 scr sq-u)))))))
+      (ref-adagrad-ss scr g (fx+ d 1) dim ns-u (or act? nz?)))))
+
+;; Updates want_w[0..dim) according to the Hybrid RowWiseAdagrad reference.
+(def- ref-adagrad-upd! ((scr int) (ww int) (g int) (d i64) (dim i64) (bf16? bool)
+                        (lr f64) (denom-u i64) (scale-u i64) (fast? bool)) -> nil !ffi
+  (if (fx>= d dim)
+    nil
+    (let ((gu (ffi-read-u32 g (fx* d 4))))
+      (if (fx= (fxand gu 2147483647) 0)
+        nil
+        (let* ((wu (ffi-read-u32 ww (fx* d 4)))
+               (vu (if (or (nan32? wu) (nan32? gu) (nan32? denom-u) (and fast? (nan32? scale-u)))
+                     2143289344
+                     (let* ((gf (u32->f64 scr gu))
+                            (wf (u32->f64 scr wu))
+                            (step (if fast?
+                                    (u32->f64 scr (f64->u32 scr (f64* gf (u32->f64 scr scale-u))))
+                                    (let ((q (u32->f64 scr (f64->u32 scr (f64/ gf (u32->f64 scr denom-u))))))
+                                      (u32->f64 scr (f64->u32 scr (f64* lr q)))))))
+                       (f64->u32 scr (f64- wf step)))))
+               (final-u (if bf16? (bp8-f32-bf16-rt vu) vu)))
+          (wr-u32! ww (fx* d 4) final-u)))
+      (ref-adagrad-upd! scr ww g (fx+ d 1) dim bf16? lr denom-u scale-u fast?))))
+
+;; Pure reference Hybrid RowWiseAdagrad returning updated acc bits and mutating ww bits.
+(def- ref-adagrad! ((scr int) (ww int) (acc0-u i64) (g int) (dim i64) (bf16? bool) (lr-u i64) (eps-u i64)) -> i64 !ffi
+  (let* ((sa (ref-adagrad-ss scr g 0 dim 0 nil))
+         (ss-u (car sa))
+         (act? (cdr sa))
+         (inv-dim (u32->f64 scr (f64->u32 scr (f64/ 1.0 (f64 dim)))))
+         (inc-u (cond ((fx= ss-u 0) 0)
+                      ((nan32? ss-u) 2143289344)
+                      (t (f64->u32 scr (f64* (u32->f64 scr ss-u) inv-dim)))))
+         (acc-u (cond ((or (nan32? acc0-u) (nan32? inc-u)) 2143289344)
+                      ((fx= inc-u 0) acc0-u)
+                      (t (f64->u32 scr (f64+ (u32->f64 scr acc0-u) (u32->f64 scr inc-u)))))))
+    (if (not act?)
+      acc-u
+      (let* ((lr (u32->f64 scr lr-u))
+             (eps (u32->f64 scr eps-u))
+             (sq-u (if (or (nan32? acc-u) (not (fx= (fxshr acc-u 31) 0)))
+                     2143289344
+                     (f64->u32 scr (c-sqrtf (u32->f64 scr acc-u)))))
+             (denom-u (if (nan32? sq-u) 2143289344 (f64->u32 scr (f64+ (u32->f64 scr sq-u) eps))))
+             (scale-u (if (nan32? denom-u) 2143289344 (f64->u32 scr (f64/ lr (u32->f64 scr denom-u)))))
+             (fast? (and (finite32? scale-u) (not (fx= (fxand scale-u 2147483647) 0)))))
+        (ref-adagrad-upd! scr ww g 0 dim bf16? lr denom-u scale-u fast?)
+        acc-u))))
+
+;; Copies initial weights into ww (rounding to bf16 when bf16?) and got_w.
+(def- copy-init-w! ((w0 int) (ww int) (gw int) (d i64) (dim i64) (bf16? bool)) -> nil !ffi
+  (if (fx>= d dim)
+    nil
+    (let* ((u (ffi-read-u32 w0 (fx* d 4)))
+           (ru (if bf16? (bp8-f32-bf16-rt u) u)))
+      (wr-u32! ww (fx* d 4) ru)
+      (wr-u32! gw (fx* d 4) ru)
+      (copy-init-w! w0 ww gw (fx+ d 1) dim bf16?))))
+
+;; Compares got_w against want_w across dim lanes.
+(def- cmp-hybrid-w! ((fp int) (cs str) (what str) (dim i64) (bf16? bool) (gw int) (ww int) (d i64)) -> nil (!io !ffi)
+  (cond
+    ((fx>= d dim) nil)
+    ((not (same32? (ffi-read-u32 gw (fx* d 4)) (ffi-read-u32 ww (fx* d 4))))
+     (fail! fp cs (cat what " (dim=" (str dim) (if bf16? " bf16" " f32") "): w[" (str d) "] differs")))
+    (t (cmp-hybrid-w! fp cs what dim bf16? gw ww (fx+ d 1)))))
+
+;; Runs ht_bwd_row against ref-adagrad! and reports first differing accumulator or weight.
+(def- hybrid-check! ((fp int) (scr int) (cs str) (what str) (dim i64) (bf16? bool)
+                     (w0 int) (acc0-u i64) (g int) (lr-u i64) (eps-u i64)) -> nil (!io !ffi)
+  (let ((ww (alloc! 64 4)) (gw (alloc! 64 4)) (acc-io (alloc! 1 4)))
+    (copy-init-w! w0 ww gw 0 dim bf16?)
+    (let ((want-acc (ref-adagrad! scr ww acc0-u g dim bf16? lr-u eps-u)))
+      (wr-u32! acc-io 0 acc0-u)
+      (bp8-ht-bwd dim (if bf16? 1 0) gw acc-io g (u32->f64 scr lr-u) (u32->f64 scr eps-u))
+      (let ((got-acc (ffi-read-u32 acc-io 0)))
+        (if (not (same32? got-acc want-acc))
+          (fail! fp cs (cat what " (dim=" (str dim) (if bf16? " bf16" " f32") "): acc differs"))
+          (cmp-hybrid-w! fp cs what dim bf16? gw ww 0))))
+    (c-free acc-io) (c-free gw) (c-free ww)))
+
+;; Fills w[0..dim) with base + 0.125 * d.
+(def- fill-w! ((w int) (d i64) (dim i64) (base f64)) -> nil !ffi
+  (if (fx>= d dim) nil (progn (ffi-write-f32 w (fx* d 4) (f64+ base (f64* 0.125 (f64 d)))) (fill-w! w (fx+ d 1) dim base))))
+
+;; Fills zero gradient with alternating +0.0 / -0.0.
+(def- fill-zero-g! ((g int) (d i64) (dim i64)) -> nil !ffi
+  (if (fx>= d dim) nil (progn (wr-u32! g (fx* d 4) (if (fx= (fxand d 1) 0) 0 2147483648)) (fill-zero-g! g (fx+ d 1) dim))))
+
+;; Fills sparse active gradient.
+(def- fill-act-g! ((g int) (d i64) (dim i64)) -> nil !ffi
+  (if (fx>= d dim)
+    nil
+    (progn
+      (ffi-write-f32 g (fx* d 4) (if (fx= (fxmod d 3) 0) 0.0 (f64* 0.01 (f64 (fx+ d 1)))))
+      (fill-act-g! g (fx+ d 1) dim))))
+
+;; Sweeps hybrid-zero across hdims x {f32, bf16}.
+(def- hybrid-zero-loop! ((fp int) (scr int) (w int) (g int) (dims (list i64)) (bf i64)) -> nil (!io !ffi)
+  (cond
+    ((null dims) nil)
+    ((fx>= bf 2) (hybrid-zero-loop! fp scr w g (cdr dims) 0))
+    (t (let ((dim (car dims)) (bf? (not (fx= bf 0)))
+             (lr01 (f64->u32 scr 0.1)) (lr05 (f64->u32 scr 0.5)) (eps8 (f64->u32 scr 1.0e-8)))
+         (fill-w! w 0 dim -1.0)
+         (fill-zero-g! g 0 dim)
+         (hybrid-check! fp scr "hybrid-zero" "zero grad, negative accumulator" dim bf? w (f64->u32 scr -1.0) g lr01 eps8)
+         (hybrid-check! fp scr "hybrid-zero" "zero grad, zero accumulator, subnormal eps" dim bf? w 0 g lr05 1)
+         (hybrid-check! fp scr "hybrid-zero" "zero grad, -Inf accumulator" dim bf? w 4286578688 g lr01 eps8)
+         (hybrid-check! fp scr "hybrid-zero" "zero grad, quiet-NaN accumulator" dim bf? w 2143289344 g lr01 eps8)
+         (hybrid-check! fp scr "hybrid-zero" "zero grad, lr 0" dim bf? w 0 g 0 1)
+         (hybrid-zero-loop! fp scr w g dims (fx+ bf 1))))))
+
+;; Sweeps hybrid-active across hdims x {f32, bf16}.
+(def- hybrid-act-loop! ((fp int) (scr int) (w int) (g int) (dims (list i64)) (bf i64)) -> nil (!io !ffi)
+  (cond
+    ((null dims) nil)
+    ((fx>= bf 2) (hybrid-act-loop! fp scr w g (cdr dims) 0))
+    (t (let ((dim (car dims)) (bf? (not (fx= bf 0)))
+             (lr01 (f64->u32 scr 0.1)) (lr05 (f64->u32 scr 0.5)) (eps8 (f64->u32 scr 1.0e-8)))
+         (fill-w! w 0 dim 0.5)
+         (fill-act-g! g 0 dim)
+         (hybrid-check! fp scr "hybrid-active" "ordinary sparse row" dim bf? w (f64->u32 scr 0.25) g lr01 eps8)
+         (ffi-write-f32 g (fx* (fx- dim 1) 4) 2.0e19)
+         (hybrid-check! fp scr "hybrid-active" "g^2 overflow" dim bf? w 0 g lr01 eps8)
+         (ffi-write-f32 g (fx* (fx- dim 1) 4) 1.0)
+         (hybrid-check! fp scr "hybrid-active" "accumulator overflow" dim bf? w 2139095039 g lr01 eps8)
+         (hybrid-check! fp scr "hybrid-active" "step underflow" dim bf? w (f64->u32 scr 1.0e38) g (f64->u32 scr 1.0e-30) eps8)
+         (ffi-memset g 0 256)
+         (ffi-write-f32 g 4 1.0e-25)
+         (hybrid-check! fp scr "hybrid-active" "underflowing square, subnormal eps" dim bf? w 0 g lr05 1)
+         (wr-u32! g 8 2143289344)
+         (hybrid-check! fp scr "hybrid-active" "NaN lane" dim bf? w 0 g lr01 eps8)
+         (wr-u32! g 8 4286578688)
+         (hybrid-check! fp scr "hybrid-active" "-Inf lane" dim bf? w 0 g lr01 eps8)
+         (hybrid-check! fp scr "hybrid-active" "-Inf lane, lr 0" dim bf? w 0 g 0 eps8)
+         (hybrid-act-loop! fp scr w g dims (fx+ bf 1))))))
+
+;; Runs hybrid-zero (zero?=t) or hybrid-active (zero?=nil).
+(def- run-hybrid! ((fp int) (zero? bool)) -> nil (!io !ffi)
+  (if zero? (bp8-arm-traps) nil)
+  (let ((scr (alloc! 16 1)) (w (alloc! 64 4)) (g (alloc! 64 4))
+        (hdims (list 16 32 37 64)))
+    (if zero? (hybrid-zero-loop! fp scr w g hdims 0) (hybrid-act-loop! fp scr w g hdims 0))
+    (c-free g) (c-free w) (c-free scr)))
+
+;; Dispatches one case by id inside a forked child.
+(def- run-case-body! ((id i64) (fp int)) -> nil (!io !ffi)
+  (cond
+    ((fx= id 0) (run-tbe-basic! fp 0))
+    ((fx= id 1) (run-tbe-basic! fp 1))
+    ((fx= id 2) (run-tbe-basic! fp 2))
+    ((fx= id 3) (case-tbe-sweep! fp))
+    ((fx= id 4) (run-hybrid! fp t))
+    (t (run-hybrid! fp nil))))
+
+;; Runs one case in a forked child so SIGFPE isolates to that case.
+(def- run-one-case! ((name str) (id i64)) -> bool (!io !ffi)
+  (c-fflush 0)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (print (cat "[FAIL] " name ": fork failed")) nil)
+      ((fx= pid 0)
+       (let ((fp (alloc! 1 4)))
+         (run-case-body! id fp)
+         (c-fflush 0)
+         (c-exit (if (fx= (ffi-read-i32 fp 0) 0) 0 1))
+         nil))
+      (t
+       (let* ((st-p (alloc! 1 4))
+              (wp (c-waitpid pid st-p 0))
+              (st (ffi-read-i32 st-p 0))
+              (_f (c-free st-p)))
+         (if (not (fx= wp pid))
+           (progn (print (cat "[FAIL] " name ": waitpid failed")) nil)
+           (let ((sig (fxand st 127))
+                 (code (fxand (fxshr st 8) 255)))
+             (cond
+               ((not (fx= sig 0))
+                (print (cat "[FAIL] " name ": killed by signal " (str sig)
+                            (if (fx= sig 8) " (SIGFPE: an armed FP trap fired)" "")))
+                nil)
+               ((not (fx= code 0))
+                (print (cat "[FAIL] " name ": exit status " (str code)))
+                nil)
+               (t (print (cat "[PASS] " name)) t)))))))))
+
+;; True iff name appears in args.
+(def- selected? ((name str) (args (list str))) -> bool
+  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
+
+;; Runs all selected cases and returns failure count.
+(def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (bad i64)) -> i64 (!io !ffi)
+  (if (null cases)
+    bad
+    (let* ((c (car cases))
+           (run? (or all? (selected? (car c) args)))
+           (ok (if run? (run-one-case! (car c) (cdr c)) t)))
+      (run-cases! (cdr cases) args all? (if ok bad (fx+ bad 1))))))
+
+;; Entrypoint: runs selected BP-Bug8 cases and prints M13_BP_BUG8_DRIVER_OK on success.
+(def main () -> i64 (!io !ffi)
+  (print (if (not (fx= (bp8-has-avx512) 0))
+           "[INFO] AVX-512F kernels compiled in (the D == 32 fast path is covered)"
+           "[INFO] no AVX-512F kernels in this build (scalar paths only)"))
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (cases (list (cons "tbe-trap" 0) (cons "tbe-qnan" 1) (cons "tbe-neg-scale" 2)
+                      (cons "tbe-sweep" 3) (cons "hybrid-zero" 4) (cons "hybrid-active" 5)))
+         (bad (run-cases! cases args (null args) 0)))
+    (if (fx> bad 0)
+      (progn (print (cat (str bad) " case(s) failed")) 1)
+      (progn (print "M13_BP_BUG8_DRIVER_OK") 0))))

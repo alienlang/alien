@@ -1,0 +1,224 @@
+;;; tests/ml/fixtures/m12_bh5_cuda_driver.aln -- Pure-Alien fault-injected host-side CUDA ordering
+;;; and resource ownership suite (15 cases; retires tests/ml/fixtures/m12_bh5_cuda_driver.c).
+
+(import str :as s)
+
+(extern-c c-setenv "setenv" ((k c-str) (v c-str) (ov i32)) -> i32)
+(extern-c bh5-new "bh5_shim_new" () -> c-ptr)
+(extern-c bh5-teardown "bh5_shim_teardown" ((st c-ptr)) -> void)
+(extern-c bh5-free "bh5_shim_free" ((st c-ptr)) -> void)
+(extern-c bh5-get "bh5_shim_get" ((st c-ptr) (k i32)) -> i64)
+(extern-c bh5-set "bh5_shim_set" ((st c-ptr) (k i32) (v i64)) -> void)
+(extern-c bh5-code "bh5_shim_code" () -> c-ptr)
+(extern-c bh5-msg "bh5_shim_msg" () -> c-ptr)
+(extern-c bh5-call "bh5_shim_call" ((st c-ptr) (op i32) (a i64) (b i64)) -> i64)
+
+;; Fails closed with message when ok is false.
+(def- check! ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "BH5_CUDA_DRIVER FAIL: " msg)) (error msg))))
+
+;; Returns current error code string from the C shim.
+(def- err-code () -> str !ffi
+  (or (ffi-read-cstr (bh5-code) 63) ""))
+
+;; Returns current error message string from the C shim.
+(def- err-msg () -> str !ffi
+  (or (ffi-read-cstr (bh5-msg) 255) ""))
+
+;; Captures one graph with a freed allocation and asserts pool/live counts.
+(def- capture! ((st int)) -> i64 (!io !ffi)
+  (check! (fx= (bh5-call st 1 0 0) 1) "rt_cgraph_begin")
+  (let ((slot (bh5-call st 6 8 0)))
+    (check! (fx> slot 0) "rt_alloc_slot")
+    (bh5-call st 7 slot 0)
+    (let ((id (bh5-call st 2 0 0)))
+      (check! (and (fx> id 0) (fx= (bh5-get st 22) 0) (fx= (bh5-get st 12) 1)) "capture end state")
+      id)))
+
+;; Cases: graph-free (fail?=nil) and graph-free-sync-error (fail?=t).
+(def- test-graph-free! ((st int) (fail? bool)) -> bool (!io !ffi)
+  (let ((id (capture! st)))
+    (check! (fx= (bh5-call st 3 id 0) 1) "run on primary")
+    (check! (fx= (bh5-call st 8 1 0) 1) "STREAM_SET 1")
+    (check! (fx= (bh5-call st 3 id 0) 1) "run on side")
+    (check! (fx= (bh5-call st 8 0 0) 1) "STREAM_SET 0")
+    (bh5-set st 2 (if fail? 1 0))
+    (check! (fx= (bh5-call st 4 id 0) (if fail? 0 1)) "rt_cgraph_free return")
+    (if fail?
+      (progn
+        (check! (and (fx= (bh5-get st 20) 1) (equal (err-code) "ERR_SESSION_POISONED")) "poisoned")
+        (check! (and (fx= (bh5-get st 15) 0) (fx= (bh5-get st 22) 0)) "deferred destroy on sync error")
+        (bh5-set st 2 0)
+        (bh5-set st 20 0)
+        t)
+      (check! (and (fx= (bh5-get st 15) 1) (fx= (bh5-get st 22) 1)) "destroy and pool reuse"))))
+
+;; Cases: graph-begin (fail?=nil) and graph-begin-sync-error (fail?=t).
+(def- test-graph-begin! ((st int) (fail? bool)) -> bool (!io !ffi)
+  (if fail?
+    (progn (bh5-set st 1 1) (bh5-set st 2 1))
+    (progn (bh5-set st 0 1) (check! (fx= (bh5-call st 8 1 0) 1) "STREAM_SET 1")))
+  (check! (fx= (bh5-call st 1 0 0) (if fail? 0 1)) "rt_cgraph_begin return")
+  (if fail?
+    (progn
+      (check! (and (fx= (bh5-get st 20) 1) (fx= (bh5-get st 21) 0)) "poisoned not capturing")
+      (bh5-set st 2 0)
+      (bh5-set st 20 0)
+      t)
+    (check! (fx= (bh5-call st 5 0 0) 1) "rt_cgraph_abort_capture")))
+
+;; Cases: graph-destroy-error (mode?=nil) and graph-capture-mode-error (mode?=t).
+(def- test-graph-destroy-err! ((st int) (mode? bool)) -> bool (!io !ffi)
+  (let ((id (capture! st)))
+    (if mode?
+      (progn
+        (check! (fx= (bh5-call st 1 0 0) 1) "begin capture")
+        (bh5-call st 16 0 0)
+        (bh5-set st 8 1))
+      (bh5-set st 3 1))
+    (check! (fx= (bh5-call st 4 id 0) 0) "rt_cgraph_free fails")
+    (check! (and (fx= (bh5-get st 20) 1) (fx= (bh5-get st 22) 0)
+                 (fx= (bh5-get st 15) (if mode? 0 1))) "destroy error state")
+    (bh5-set st 8 0)
+    (bh5-set st 3 0)
+    (bh5-call st 17 0 0)
+    (check! (fx= (bh5-get st 15) 1) "only deferred destroy attempted at shutdown")))
+
+;; Case: graph-comm-timeout.
+(def- test-graph-comm-timeout! ((st int)) -> bool (!io !ffi)
+  (let ((id (capture! st)))
+    (bh5-call st 9 1 0)
+    (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "1" 1) 0) "setenv")
+    (bh5-set st 11 1)
+    (check! (fx= (bh5-call st 1 0 0) 0) "begin fails on comm timeout")
+    (check! (and (equal (err-code) "ERR_DIST_TIMEOUT") (fx= (bh5-get st 20) 0) (fx= (bh5-get st 21) 0))
+            "begin timeout clean")
+    (check! (fx= (bh5-call st 4 id 0) 0) "free fails on comm timeout")
+    (check! (and (equal (err-code) "ERR_DIST_TIMEOUT") (fx= (bh5-get st 20) 0) (fx= (bh5-get st 22) 0))
+            "free timeout clean")
+    (check! (and (fx= (bh5-get st 17) 0) (fx= (bh5-get st 27) 1)) "comm not aborted")
+    (bh5-set st 11 0)
+    (check! (fx= (bh5-call st 4 id 0) 1) "free succeeds after comm idle")))
+
+;; Case: stream-bind.
+(def- test-stream-bind! ((st int)) -> bool (!io !ffi)
+  (bh5-call st 18 0 0)
+  (bh5-set st 7 1)
+  (check! (fx< (bh5-call st 8 1 0) 0) "STREAM_SET 1 fails on blas error")
+  (check! (and (fx= (bh5-get st 23) 2) (fx= (bh5-get st 24) 0)) "stays on exact PRIMARY")
+  (bh5-set st 7 0)
+  (check! (fx= (bh5-call st 8 1 0) 1) "STREAM_SET 1 succeeds")
+  (check! (and (fx= (bh5-get st 23) 1) (fx= (bh5-get st 24) 1)) "bound to side"))
+
+;; Case: ring-retry.
+(def- test-ring-retry! ((st int)) -> bool (!io !ffi)
+  (bh5-set st 5 1)
+  (check! (fx= (bh5-call st 10 0 0) 0) "meta ring alloc fails")
+  (bh5-set st 5 0)
+  (check! (fx= (bh5-call st 10 0 0) 1) "meta ring retry succeeds")
+  (let ((ring (bh5-get st 28)))
+    (check! (and (fx= (bh5-get st 12) ring) (fx= (bh5-get st 13) ring) (fx= (bh5-get st 14) ring))
+            "all ring resources allocated")))
+
+;; Cases: ring-pack-error, ring-event-error, ring-event-timeout.
+(def- test-ring-fence! ((st int) (rec-err? bool) (timeout? bool)) -> bool (!io !ffi)
+  (bh5-call st 9 (if timeout? 2 0) 0)
+  (if timeout?
+    (progn (bh5-set st 11 1) (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "1" 1) 0) "setenv"))
+    nil)
+  (bh5-set st 4 (if rec-err? 1 0))
+  (let ((h0 (bh5-call st 19 4 0))
+        (h1 (bh5-call st 19 4 0)))
+    (check! (and (not (= h0 0)) (not (= h1 0))) "alloc two slots")
+    (check! (fx= (bh5-call st 11 h0 h1) 0) "bucket allreduce fails")
+    (cond
+      (timeout?
+       (check! (and (fx= (bh5-get st 16) 0) (fx= (bh5-get st 18) 1)
+                    (fx= (bh5-get st 17) 0) (fx= (bh5-get st 20) 0)) "timeout phase 1")
+       (check! (fx= (bh5-call st 11 h0 h1) 0) "second call times out")
+       (check! (and (fx= (bh5-get st 16) 0) (fx= (bh5-get st 17) 0)
+                    (equal (err-code) "ERR_DIST_TIMEOUT")) "timeout phase 2")
+       (bh5-call st 12 0 0)
+       (bh5-set st 4 0)
+       (check! (fx= (bh5-call st 11 h0 h1) 0) "third call reaches pack error")
+       (check! (and (fx= (bh5-get st 16) 1) (fx= (bh5-get st 26) 1)) "meta_in_flight[1]"))
+      (rec-err?
+       (check! (and (fx= (bh5-get st 16) 0) (fx= (bh5-get st 18) 0) (fx= (bh5-get st 25) 0)) "record error state")
+       (check! (and (equal (err-code) "ERR_CUDA") (s/contains (err-msg) "event record")) "record error msg"))
+      (t
+       (check! (and (fx= (bh5-get st 16) 1) (fx= (bh5-get st 18) 1) (fx= (bh5-get st 25) 1)) "pack error state")))
+    (bh5-call st 20 h0 0)
+    (bh5-call st 20 h1 0)
+    t))
+
+;; Loop for ring-pageable-fallback across RT_BUCKET_RING + 1 iterations.
+(def- fallback-loop! ((st int) (h0 int) (h1 int) (i i64) (limit i64)) -> bool (!io !ffi)
+  (if (fx> i limit)
+    t
+    (progn
+      (check! (fx= (bh5-call st 11 h0 h1) 1) "fallback bucket allreduce")
+      (check! (and (fx= (bh5-get st 10) 0) (fx= (bh5-get st 11) 1)) "legacy drained, comm pending")
+      (fallback-loop! st h0 h1 (fx+ i 1) limit))))
+
+;; Case: ring-pageable-fallback.
+(def- test-ring-fallback! ((st int)) -> bool (!io !ffi)
+  (bh5-call st 9 3 0)
+  (bh5-set st 9 1)
+  (let ((h0 (bh5-call st 19 4 0))
+        (h1 (bh5-call st 19 4 0))
+        (ring (bh5-get st 28)))
+    (check! (and (not (= h0 0)) (not (= h1 0))) "alloc two slots")
+    (fallback-loop! st h0 h1 0 ring)
+    (check! (fx= (bh5-get st 16) (fx* 2 (fx+ ring 1))) "pack_calls == 2*(ring+1)")
+    (bh5-call st 20 h0 0)
+    (bh5-call st 20 h1 0)
+    t))
+
+;; Case: paged-workspace-retry.
+(def- test-paged-ws-retry! ((st int)) -> bool (!io !ffi)
+  (check! (fx= (bh5-call st 13 4096 0) 1) "initial 4096 ws")
+  (bh5-set st 6 1)
+  (check! (fx= (bh5-call st 13 2097152 0) 0) "large ws OOM")
+  (check! (and (equal (err-code) "ERR_OOM") (fx= (bh5-get st 29) 0) (fx= (bh5-get st 12) 0)) "OOM released old ws")
+  (check! (fx= (bh5-call st 13 4096 0) 1) "retry 4096 ws succeeds")
+  (check! (and (not (fx= (bh5-get st 29) 0)) (fx>= (bh5-get st 30) 4096) (fx= (bh5-get st 12) 1)) "ws live")
+  (bh5-call st 14 0 0)
+  t)
+
+;; Case: rep-history-bound.
+(def- test-rep-history! ((st int)) -> bool (!io !ffi)
+  (check! (fx= (bh5-call st 15 2147483393 0) 0) "hist INT32_MAX-254 rejected")
+  (check! (and (fx= (bh5-get st 16) 0) (equal (err-code) "ERR_INVALID_ARG")) "rejected before launch")
+  (check! (fx= (bh5-call st 15 2147483392 0) 0) "hist INT32_MAX-255 reaches launch")
+  (check! (and (fx= (bh5-get st 16) 1) (equal (err-code) "ERR_CUDA")) "reached launch stub"))
+
+;; Dispatches one named case and checks leak-free teardown.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (tname (if (and (not (null av)) (not (null (cdr av))) (null (cdr (cdr av)))) (car (cdr av)) "")))
+    (check! (fx> (len tname) 0) "argc == 2")
+    (let ((st (bh5-new)))
+      (check! (not (= st 0)) "state_new")
+      (cond
+        ((equal tname "graph-free") (test-graph-free! st nil))
+        ((equal tname "graph-free-sync-error") (test-graph-free! st t))
+        ((equal tname "graph-begin") (test-graph-begin! st nil))
+        ((equal tname "graph-begin-sync-error") (test-graph-begin! st t))
+        ((equal tname "graph-destroy-error") (test-graph-destroy-err! st nil))
+        ((equal tname "graph-capture-mode-error") (test-graph-destroy-err! st t))
+        ((equal tname "graph-comm-timeout") (test-graph-comm-timeout! st))
+        ((equal tname "stream-bind") (test-stream-bind! st))
+        ((equal tname "ring-retry") (test-ring-retry! st))
+        ((equal tname "ring-pack-error") (test-ring-fence! st nil nil))
+        ((equal tname "ring-event-error") (test-ring-fence! st t nil))
+        ((equal tname "ring-event-timeout") (test-ring-fence! st t t))
+        ((equal tname "ring-pageable-fallback") (test-ring-fallback! st))
+        ((equal tname "paged-workspace-retry") (test-paged-ws-retry! st))
+        ((equal tname "rep-history-bound") (test-rep-history! st))
+        (t (check! nil (cat "unknown test case: " tname))))
+      (bh5-teardown st)
+      (check! (and (fx= (bh5-get st 19) 0) (fx= (bh5-get st 12) 0)
+                   (fx= (bh5-get st 13) 0) (fx= (bh5-get st 14) 0))
+              "state_free leak check")
+      (bh5-free st)
+      0)))

@@ -1,0 +1,81 @@
+;;; tests/ml/fixtures/m12_opus_r16_fptrap_driver.aln -- Pure-Alien FE_INVALID | FE_OVERFLOW probes
+;;; for IVF-PQ ADC padding lanes and TBE_QUANT_FWD max_prod guard (retires m12_opus_r16_fptrap_driver.c).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c r16-arm-traps "r16_shim_arm_traps" () -> i32)
+(extern-c r16-pq-ksub "r16_shim_pq_ksub" () -> i64)
+(extern-c r16-adc-pad "r16_shim_adc_pad" ((codes c-ptr) (lut c-ptr) (out c-ptr)) -> void)
+(extern-c r16-tbe-quant "r16_shim_tbe_quant_fwd" ((q c-ptr) (params c-ptr) (idx c-ptr) (dst c-ptr) (d i64)) -> void)
+
+;; Fails closed on allocation failure.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (error "r16 calloc failed") p)))
+
+;; Initializes one sub-quantizer LUT row with code-0 overflow bait and code-1 zero.
+(def- init-lut! ((lut int) (ksub i64) (m i64)) -> nil !ffi
+  (if (fx>= m 2)
+    nil
+    (let ((base (fx* (fx* m ksub) 4)))
+      (ffi-write-f32 lut base 1.96e38)
+      (ffi-write-f32 lut (fx+ base 4) 0.0)
+      (init-lut! lut ksub (fx+ m 1)))))
+
+;; IVF-PQ ADC with one live lane out of sixteen; returns 0 iff out[0] == 0.0f.
+(def- probe-adc-pad! () -> i64 (!io !ffi)
+  (let* ((ksub (r16-pq-ksub))
+         (lut (alloc! (fx* 2 ksub) 4))
+         (codes (alloc! 32 1))
+         (out (alloc! 16 4)))
+    (init-lut! lut ksub 0)
+    (ffi-write-u8 codes 0 1)
+    (ffi-write-u8 codes 16 1)
+    (r16-adc-pad codes lut out)
+    (let* ((bits (ffi-read-u32 out 0))
+           (ok (fx= (fxand bits 2147483647) 0)))
+      (c-free out)
+      (c-free codes)
+      (c-free lut)
+      (if ok 0 1))))
+
+;; Fills D bytes of q with 128.
+(def- fill-u8! ((p int) (i i64) (n i64) (v i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn (ffi-write-u8 p i v) (fill-u8! p (fx+ i 1) n v))))
+
+;; TBE_QUANT_FWD over an extreme finite row whose range forces the double-precision path.
+(def- probe-max-prod! () -> i64 (!io !ffi)
+  (let* ((d 17)
+         (q (alloc! d 1))
+         (params (alloc! 2 4))
+         (dst (alloc! d 4))
+         (idx (alloc! 1 8))
+         (scale (f64/ 6.0e38 255.0)))
+    (fill-u8! q 0 d 128)
+    (ffi-write-f32 params 0 scale)
+    (ffi-write-f32 params 4 -3.0e38)
+    (ffi-write-i64 idx 0 0)
+    (r16-tbe-quant q params idx dst d)
+    ;; Check isfinite(dst[0]) via IEEE-754 exponent bits (safe under armed FP traps).
+    (let* ((bits (ffi-read-u32 dst 0))
+           (exp (fxand bits 2139095040))
+           (ok (not (fx= exp 2139095040))))
+      (c-free idx)
+      (c-free dst)
+      (c-free params)
+      (c-free q)
+      (if ok 0 1))))
+
+;; Arms FE_INVALID | FE_OVERFLOW trapping and runs both probes.
+(def main () -> i64 (!io !ffi)
+  (if (fx< (r16-arm-traps) 0)
+    (progn (print "FAIL arm_traps") 1)
+    (let ((rc1 (probe-adc-pad!)))
+      (if (not (fx= rc1 0))
+        (progn (print "FAIL adc_pad") rc1)
+        (let ((rc2 (probe-max-prod!)))
+          (if (not (fx= rc2 0))
+            (progn (print "FAIL max_prod") rc2)
+            (progn (print "M12_OPUS_R16_FPTRAP_DRIVER_OK") 0)))))))
