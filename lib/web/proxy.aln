@@ -37,6 +37,7 @@
   (import common_util :as _cu)
   (import acr_net :as net)
   (import acr_http_parse :as hp)
+  (import http1_checked :as h1c)
   (import acr_supervisor :as sup)
   (import web.types :as wt)
   (import web.mw :as mw)
@@ -1089,8 +1090,9 @@
                    (let* ((plen (len probe)) (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
                      (upstream-read-head fd chunks1 ntail tot1 max-bytes dl-ns)))))))))))
 
-  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, optional SP +
-  ;; CTL-free reason phrase), or -1 when the line is malformed.
+  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, mandatory SP
+  ;; per RFC 9112 section 4 enforced by http1_checked: empty reason "HTTP/1.1 200 \r\n" is allowed while bare
+  ;; "HTTP/1.1 200\r\n" is rejected with 502; optional CTL-free reason phrase), or -1 when malformed.
   (def- resp-status-code ((raw str) (eol i64)) -> i64
     (if (or (fx< eol 12)
             (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 ")))
@@ -1103,9 +1105,14 @@
   (def- parse-resp-status-line ((raw str) (eol i64)) -> (res/Result i64 i64)
     (let ((st (resp-status-code raw eol))) (if (wt/resp-status-final-p st) (res/Ok st) (res/Err 502))))
 
+  ;; Copy s[0..n) into dst[0..n) without allocating an intermediate substring.
+  (def- copy-prefix-u8 ((s str) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n) dst (copy-prefix-u8 s (fx+ i 1) n (u8-vec-set dst i (byte s i)))))
+
   ;; Read upstream response heads from pre and fd until a final one, skipping at most left interim 1xx responses
-  ;; (RFC 9110 15.2: 100/103, never 101) inside one header byte budget shared by every head; enforces strict CRLF
-  ;; framing (no bare CR/LF/NUL) and rejects forbidden Content-Length or Transfer-Encoding on 1xx (RFC 9112 6.1/6.3).
+  ;; (RFC 9110 15.2: 100/103, never 101) inside one header byte budget shared by every head; pre-validates every
+  ;; head fail-closed via Lean-verified http1_checked (allowing HTTP/1.0 + RFC 9110 obs-text while sealing CL+TE
+  ;; smuggling, dup CL/TE, obs-fold, bare CR/LF/CTL, HTTP/1.0 TE, and forbidden 1xx/204 CL/TE).
   (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (left i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
     (let* ((n (len pre)) (hit (string-find pre "\r\n\r\n" 0))
            (hr (cond
@@ -1117,23 +1124,19 @@
       (match hr
         ((res/Err st) (res/Err st))
         ((res/Ok hp)
-         (let ((raw (car hp)) (hend (cdr hp)))
-           (if (not (hp/http-head-framing-ok-p (sub raw 0 hend)))
-             (res/Err 502)
-             ;; Only a status code starting with 1 can be interim, so final heads skip the status parse.
-             (let ((eol (if (and (fx>= hend 12) (fx= (byte raw 9) 49)) (string-find raw "\r\n" 0) -1)))
-               (if (and (fx>= eol 12)
-                        (let ((st (resp-status-code raw eol))) (and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))))
-                 (if (fx<= left 0)
-                   (res/Err 502)
-                   (match (parse-resp-hdrs raw (fx+ eol 2) hend 0 nil nil 0 nil)
-                     ((res/Err st) (res/Err st))
-                     ((res/Ok hi)
-                      (if (or (at hi 1) (at hi 3))
-                        (res/Err 502)
-                        (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw))
-                          (fx- budget (fx+ hend 4)) (fx- left 1) dl-ns)))))
-                 hr))))))))
+         (let* ((raw (car hp)) (hend (cdr hp)) (hlen (fx+ hend 4))
+                (ub (if (fx= (len raw) hlen) (u8-vec-copy-str (u8-vec-make hlen 0) 0 raw)
+                      (copy-prefix-u8 raw 0 hlen (u8-vec-make hlen 0))))
+                (flags (fxor (h1c/http1-flag-allow-http10) (h1c/http1-flag-allow-obs-text)))
+                ((m !i64-vec) (h1c/http1-validate-response-into ub 0 hlen flags
+                                (wt/WEB-MAX-HEADERS) hlen 1152921504606846975 (h1c/http1-meta-new)))
+                (rc (h1c/http1-meta-rc m)) (st (h1c/http1-meta-status-or-mlen m)))
+           (cond
+             ((not (fx= rc hlen)) (res/Err 502))
+             ((and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))
+              (if (fx<= left 0) (res/Err 502)
+                (upstream-read-final-head fd (sub raw hlen (len raw)) (fx- budget hlen) (fx- left 1) dl-ns)))
+             (t hr)))))))
 
   ;; Parse upstream response headers strictly: detects content-length and chunked transfer-encoding, rejects smuggling.
   (def- parse-resp-hdrs ((raw str) (pos i64) (hend i64) (cnt i64) (acc (list (pair str str)))

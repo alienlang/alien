@@ -17,7 +17,9 @@
   (import x509_ext :as xext)
   (import x509_pqc :as pqc)
   (import x509_verify :as xverify)
+  (import x509_checked :as x509c)
   (export x509-default-limits x509-parse-der x509-parse-der-opts
+          x509-parse-strict x509-parse-strict-opts
           x509-parse-pem x509-parse-pem-opts x509-parse-pem-bundle x509-parse-pem-bundle-opts
           x509-parse-spki-der
           X509PrivateKey PrivEd25519 PrivEcdsaP256 PrivRsa PrivMldsa
@@ -796,6 +798,38 @@
   ;; Parse an RFC 5280 DER X.509 v1/v2/v3 certificate under default X509Limits.
   (def x509-parse-der ((der str)) -> (r/Result xext/X509Cert str)
     (x509-parse-der-opts der (xext/x509-default-limits)))
+
+  ;; Opt-in strict RFC 5280 DER X.509 parser under explicit X509Limits (existing x509-parse-der* unchanged).
+  ;; Pre-validates fail-closed via Lean-verified x509_checked with flags=0 (permits v1/v2/v3 while rejecting zero
+  ;; serials and trailing bytes), sealing CVE-2009-2408 NUL-in-SAN, alg-substitution, shadow BasicConstraints,
+  ;; non-minimal/indefinite DER, explicit default critical=FALSE, KeyUsage/cA coherence, and unknown critical
+  ;; extensions. Strict-profile bounds: 20-octet serial cap, pathLenConstraint <= 64, effective extension cap
+  ;; min(x509limits-max-extensions, 32), and critical-extension allowlist {BasicConstraints, KeyUsage, SAN, EKU}
+  ;; (critical NameConstraints returns -14).
+  (def x509-parse-strict-opts ((der str) (lim xext/X509Limits)) -> (r/Result xext/X509Cert str)
+    (let ((n (len der)))
+      (cond
+        ((not (xext/x509limits-valid? lim)) (r/Err "x509: invalid X509Limits"))
+        ((fx= n 0) (r/Err "x509: empty DER certificate"))
+        ((fx> n (xext/x509limits-max-der-bytes lim))
+         (r/Err "x509: DER certificate exceeds max-der-bytes"))
+        (t
+         (let* ((me0 (xext/x509limits-max-extensions lim))
+                (me (if (fx> me0 32) 32 me0))
+                (ub (u8-vec-copy-str (u8-vec-make n 0) 0 der))
+                ((meta !i64-vec) (x509c/x509-validate-into ub 0 n 0 (xext/x509limits-max-der-bytes lim) me
+                                   (x509c/x509-meta-new)))
+                (rc (x509c/x509-meta-rc meta)))
+           (if (not (fx= rc n))
+             (r/Err (cat "x509-strict: rejected by checked X.509 validator (code " (str rc) ")"))
+             (x509-parse-der-opts der lim)))))))
+
+  ;; Opt-in strict RFC 5280 DER X.509 parser under default X509Limits (existing x509-parse-der* unchanged).
+  ;; Enforces the x509_checked strict profile: flags=0 (v1/v2/v3 permitted, zero serials and trailing bytes rejected),
+  ;; 20-octet serial cap, pathLenConstraint <= 64, effective extension cap min(x509limits-max-extensions, 32),
+  ;; and critical-extension allowlist {BasicConstraints, KeyUsage, SAN, EKU} (critical NameConstraints returns -14).
+  (def x509-parse-strict ((der str)) -> (r/Result xext/X509Cert str)
+    (x509-parse-strict-opts der (xext/x509-default-limits)))
 
   ;; Parse a single PEM CERTIFICATE block under explicit X509Limits.
   (def x509-parse-pem-opts ((pem-text str) (lim xext/X509Limits)) -> (r/Result xext/X509Cert str)

@@ -19,6 +19,7 @@
   (import result :as res)
   (import crypto :as crypto)
   (import json :as json)
+  (import jwt_checked :as jwtc)
   (import webauth :as webauth)
   (import web.types :as wt)
   (import web.mw :as mw)
@@ -36,30 +37,36 @@
   ;; 2. HS256 Signed JWT & Session Tokens (Fail-Closed)
   ;; ---------------------------------------------------------------------------
 
-  ;; Sign a JSON claims object as a compact HS256 JWT, rejecting secrets shorter than 32 bytes.
+  ;; Sign a JSON claims object as a compact HS256 JWT, rejecting secrets shorter than 32 bytes or JSON depth > 60.
   (def jwt-sign-hs256 ((secret str) (payload-json str)) -> (res/Result str str)
-    (if (fx< (len secret) 32)
-      (res/Err "auth-jwt: HS256 secret must be at least 32 bytes")
-      (webauth/jwt-sign-hs256 secret payload-json)))
+    (let ((pn (len payload-json)))
+      (cond
+        ((fx< (len secret) 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
+        ((fx> pn 8192) (res/Err "auth-jwt: payload exceeds 8192 bytes"))
+        ((fx< (jwtc/jwt-validate-json-object (u8-vec-copy-str (u8-vec-make pn 0) 0 payload-json) 0 pn 60 nil nil 0) 0)
+         (res/Err "auth-jwt: invalid JWT claims JSON or depth exceeds 60"))
+        (t (webauth/jwt-sign-hs256 secret payload-json)))))
 
-  ;; Strictly verify a compact HS256 JWT, enforcing alg==HS256, canonical base64url, secret>=32B, required exp, nbf, and iss/aud.
+  ;; Strictly verify a compact HS256 JWT, enforcing Lean-verified jwt_checked pre-validation (flags=12, alg-mask=1,
+  ;; depth<=60), alg==HS256, canonical base64url, secret>=32B, required exp, nbf, and iss/aud.
   (def jwt-verify-hs256 ((secret str) (token str) (now-unix i64)
                          (expected-iss (? str)) (expected-aud (? str))) -> (res/Result str str)
-    (cond
-      ((fx< (len secret) 32)
-       (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
-      ((fx<= now-unix 0)
-       (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
-      (t
-       (let ((opts (webauth/make-jwtverifyopts now-unix 0 expected-iss nil expected-aud nil 8192)))
-         (match (webauth/jwt-verify-hs256-opts secret token opts)
-           ((res/Err e) (res/Err e))
-           ((res/Ok payload)
-            (let* ((parsed (json/parse-unique payload))
-                   (claims (cdr parsed)))
-              (if (and (car parsed) (mapp claims) (has claims "exp"))
-                (res/Ok payload)
-                (res/Err "auth-jwt: missing required exp claim")))))))))
+    (let ((n (len token)))
+      (cond
+        ((fx< (len secret) 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
+        ((fx<= now-unix 0) (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
+        ((fx> n 8192) (res/Err "auth-jwt: token exceeds 8192 bytes"))
+        (t
+         (let* ((tb (u8-vec-copy-str (u8-vec-make n 0) 0 token))
+                ((sc !u8-vec) (jwtc/jwt-validate-into tb 0 n 12 1 8192 8192 8192 60 (jwtc/jwt-scratch-new n))))
+           (if (fx<= (jwtc/jwt-scratch-rc sc) 0) (res/Err "auth-jwt: rejected by checked JWT validator")
+             (match (webauth/jwt-verify-hs256-opts secret token
+                      (webauth/make-jwtverifyopts now-unix 0 expected-iss nil expected-aud nil 8192))
+               ((res/Err e) (res/Err e))
+               ((res/Ok payload)
+                (let* ((parsed (json/parse-unique payload)) (claims (cdr parsed)))
+                  (if (and (car parsed) (mapp claims) (has claims "exp"))
+                    (res/Ok payload) (res/Err "auth-jwt: missing required exp claim")))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Fail-Closed Double-Submit + Signed Synchronizer CSRF Protection

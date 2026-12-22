@@ -547,10 +547,72 @@
                 (equal (resp-hdr-get (wt/webresp-headers r405-put) "allow") "GET, HEAD")))
          (chk "prec-404-before-precond" (fx= (wt/webresp-status r404-im) 404)))))
 
+;; Decode all coalesced frames from buf[pos..end) using bounded <= 64-byte slice windows (strictly O(N)).
+(def- decode-coalesced-loop ((buf str) (pos i64) (end i64) (cnt i64)) -> i64
+  (if (fx>= pos end)
+    cnt
+    (let ((w (if (fx< (fx+ pos 64) end) (fx+ pos 64) end)))
+      (match (ws/ws-decode-frame (sub buf pos w) t 65536)
+        ((ws/WsFrame d c)
+         (if (and (fx= (ws/wsframedata-opcode d) (ws/WS-OP-TEXT)) (equal (ws/wsframedata-payload d) "hi"))
+           (decode-coalesced-loop buf (fx+ pos c) end (fx+ cnt 1))
+           -1))
+        (_ -1)))))
+
+;; Wave 8C ws_checked regressions: non-minimal 16/64-bit lengths, 64-bit MSB=1, invalid IANA close codes, bad UTF-8 text,
+;; truncated masked 1-byte CLOSE, partial header WsNeedMore exact byte counts, max-frame >= 2^32, and 1000 coalesced frames.
+(def- test-ws-checked-cve-regress () -> bool
+  (let* ((z (bytes-byte 0))
+         (mk (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))
+         (nonmin16 (cat (bytes-byte 130) (bytes-byte 254) z (bytes-byte 5) mk "abcde"))
+         (nonmin64 (cat (bytes-byte 130) (bytes-byte 255) z z z z z z z (bytes-byte 5) mk "abcde"))
+         (msb64 (cat (bytes-byte 130) (bytes-byte 255) (bytes-byte 128) z z z z z z z mk))
+         (bad-close (lambda ((hi i64) (lo i64)) -> bool
+                      (match (ws/ws-decode-frame (cat (bytes-byte 136) (bytes-byte 2) (bytes-byte hi) (bytes-byte lo)) nil 65536)
+                        ((ws/WsErr 1002 _) t) (_ nil))))
+         (bad-utf8 (cat (bytes-byte 129) (bytes-byte 2) (bytes-byte 192) (bytes-byte 175)))
+         (trunc-close-1 (cat (bytes-byte 136) (bytes-byte 129)))
+         (trunc-over-max (cat (bytes-byte 130) (bytes-byte 138)))
+         (part-hdr-7 (cat (bytes-byte 130) (bytes-byte 132)))
+         (part-hdr-16 (cat (bytes-byte 130) (bytes-byte 254) z))
+         (part-body (cat (bytes-byte 130) (bytes-byte 132) mk "ab"))
+         (hdr-5g (cat (bytes-byte 130) (bytes-byte 255) z z z (bytes-byte 1) z z z z mk))
+         (ff (bytes-byte 255))
+         (hdr-maxfx (cat (bytes-byte 130) (bytes-byte 127) (bytes-byte 15) ff ff ff ff ff ff ff))
+         (one-f (ok-str "enc-hi" (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) mk "hi")))
+         (coal (repeat-str one-f 1000)))
+    (and
+      (chk "w8c-ws-nonmin-16" (match (ws/ws-decode-frame nonmin16 t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+      (chk "w8c-ws-nonmin-64" (match (ws/ws-decode-frame nonmin64 t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+      (chk "w8c-ws-msb1-64" (match (ws/ws-decode-frame msb64 t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+      (chk "w8c-ws-close-1004" (funcall bad-close 3 236))
+      (chk "w8c-ws-close-1005" (funcall bad-close 3 237))
+      (chk "w8c-ws-close-1006" (funcall bad-close 3 238))
+      (chk "w8c-ws-close-1015" (funcall bad-close 3 247))
+      (chk "w8c-ws-close-5000" (funcall bad-close 19 136))
+      (chk "w8c-ws-bad-utf8-text" (match (ws/ws-decode-frame bad-utf8 nil 65536) ((ws/WsErr 1007 _) t) (_ nil)))
+      (chk "w8c-ws-trunc-close-1b-1002" (match (ws/ws-decode-frame trunc-close-1 t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+      (chk "w8c-ws-trunc-over-max-1009" (match (ws/ws-decode-frame trunc-over-max t 4) ((ws/WsErr 1009 _) t) (_ nil)))
+      (chk "w8c-ws-needmore-hdr-6" (match (ws/ws-decode-frame part-hdr-7 t 65536) ((ws/WsNeedMore 6) t) (_ nil)))
+      (chk "w8c-ws-needmore-hdr-8" (match (ws/ws-decode-frame part-hdr-16 t 65536) ((ws/WsNeedMore 8) t) (_ nil)))
+      (chk "w8c-ws-needmore-body-10" (match (ws/ws-decode-frame part-body t 65536) ((ws/WsNeedMore 10) t) (_ nil)))
+      (chk "w8c-ws-max-frame-ge-4g-needmore"
+        (match (ws/ws-decode-frame hdr-5g t 5000000000) ((ws/WsNeedMore 4294967310) t) (_ nil)))
+      (chk "w8c-ws-max-frame-ge-4g-1009"
+        (match (ws/ws-decode-frame hdr-5g t 4294967295) ((ws/WsErr 1009 _) t) (_ nil)))
+      (chk "w8c-ws-max-fixnum-overflow-1009"
+        (match (ws/ws-decode-server-frame hdr-maxfx 1152921504606846975) ((ws/WsErr 1009 _) t) (_ nil)))
+      (chk "w8c-ws-coalesced-1000-first-o1"
+        (match (ws/ws-decode-frame coal t 65536)
+          ((ws/WsFrame d c) (and (fx= c (len one-f)) (equal (ws/wsframedata-payload d) "hi")))
+          (_ nil)))
+      (chk "w8c-ws-coalesced-1000" (fx= (decode-coalesced-loop coal 0 (len coal) 0) 1000)))))
+
 ;; Run all RFC 6455 WebSocket, SSE, and Wasm dev-host tests.
 (def main () -> i64 (!io !actors)
   (if (and (test-ws-sha1-handshake)
            (test-ws-frames)
+           (test-ws-checked-cve-regress)
            (test-sse)
            (test-dev-host-live)
            (test-dev-host-defaults-and-security)
