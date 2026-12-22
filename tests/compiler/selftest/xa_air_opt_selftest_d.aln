@@ -4174,7 +4174,8 @@
             (xa-air-opt-licm-st-check ok-a64 "pass2-align64-text-nop-exp3-and-data-zero"))
       nil)))
 
-;;; ============================================================================
+;;; =====================================================================
+
 ;;; Lane A (src/xa_air_opt_twin.aln) White-Box Selftest Suite (A2a/A2b/A3)
 ;;; ============================================================================
 
@@ -5453,3 +5454,418 @@
              (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
         (xa-air-print-mod m1)))))
 
+;;; ============================================================================
+;;; Lane B Dense AIR-L White-Box Selftests (`xa-air-opt-dense-selftest`)
+;;; ============================================================================
+
+;; Sets every bit ID in list `ids` into `!i64-vec` bitset `bs`.
+(def- xa-dense-st-bs-set-all (ids (bs !i64-vec)) -> !i64-vec
+  (if (null ids) bs (xa-dense-st-bs-set-all (cdr ids) (xa-dense-bs-set bs (car ids)))))
+
+;; True iff bitset `bs` has `want` at every ID in `ids`.
+(def- xa-dense-st-bs-all-eq (ids (bs i64-vec) want) -> bool
+  (cond ((null ids) t)
+        ((not (eq (xa-dense-bs-test-p bs (car ids)) want)) nil)
+        (t (xa-dense-st-bs-all-eq (cdr ids) bs want))))
+
+;; Linear chain `b0 -> ... -> b{nb-1}`; the last block jumps back to block `back` when `back >= 0`, else returns.
+(def- xa-dense-st-mk-chain ((b i64) (nb i64) (back i64) acc) (xa-dense-st-mk-chain-h b nb back nil acc))
+
+;; `xa-dense-st-mk-chain` marking the block ids in map `hs` with the `lv-bce-fh` + `loop-header` attributes.
+(def- xa-dense-st-mk-chain-h ((b i64) (nb i64) (back i64) hs acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let ((tm (cond ((fx< (fx+ b 1) nb) (xa-air-mk-term "jump" (list (list 'blk-ref (cat "b" (str (fx+ b 1))) nil)) nil nil))
+                    ((fx>= back 0) (xa-air-mk-term "jump" (list (list 'blk-ref (cat "b" (str back)) nil)) nil nil))
+                    (t (xa-air-mk-term "ret" nil nil nil)))))
+      (xa-dense-st-mk-chain-h (fx+ b 1) nb back hs
+        (cons (xa-air-mk-blk b (cat "b" (str b)) nil (vec) tm (if (and (not (null hs)) (has hs b)) (list "lv-bce-fh" "loop-header") nil)) acc)))))
+
+;; Block index map `"b<i>" -> i` over `b..nb-1`.
+(def- xa-dense-st-mk-bidx ((b i64) (nb i64) (m !map)) -> !map
+  (if (fx>= b nb) m (xa-dense-st-mk-bidx (fx+ b 1) nb (put m (cat "b" (str b)) b))))
+
+;; Dense chain `idom` table (`idom[k] = k - 1`, root 0) of `nb + 2` slots.
+(def- xa-dense-st-chain-idom ((k i64) (nb i64) (iv !i64-vec)) -> !i64-vec
+  (if (fx>= k nb) iv (xa-dense-st-chain-idom (fx+ k 1) nb (i64-vec-set iv k (if (fx= k 0) 0 (fx- k 1))))))
+
+;; Bitsets: word counts, boundary set/test, and plane offsets.
+(def- xa-dense-st-bs-check ()
+  (let* ((ids '(0 1 30 31 32 33 63 64 127 128 255 256 257 1023 1024 1025))
+         (other '(2 29 34 62 65 126 129 254 258 1022 1026))
+         (nw (xa-dense-bs-words 1030))
+         (a1 (xa-dense-st-bs-set-all ids (i64-vec-make nw 0)))
+         (pl (xa-dense-bs-plane-set (xa-dense-bs-plane-set (i64-vec-make 6 0) 3 3 33) 0 3 95)))
+    (list
+      (xa-air-opt-licm-st-check (and (fx= nw 33) (fx= (xa-dense-bs-words 0) 0) (fx= (xa-dense-bs-words 32) 1) (fx= (xa-dense-bs-words 33) 2)
+                                     (xa-dense-st-bs-all-eq ids a1 t) (xa-dense-st-bs-all-eq other a1 nil)
+                                     (not (xa-dense-bs-test-p a1 -1)) (not (xa-dense-bs-test-p a1 2000)))
+        "dense-bs-boundaries")
+      (xa-air-opt-licm-st-check (and (fx= (i64-vec-ref pl 4) 2) (fx= (i64-vec-ref pl 2) (fxshl 1 31)) (fx= (i64-vec-ref pl 0) 0)) "dense-bs-planes"))))
+
+;; Fills a plan's slot-indexed name table from name list `ns`.
+(def- xa-dense-st-plan-fill-all (ns (plan vec) (s2n !vec)) -> !vec
+  (if (null ns) s2n (xa-dense-st-plan-fill-all (cdr ns) plan (xa-dense-plan-fill plan (car ns) s2n))))
+
+;; Marks the distinct canonical slots of name list `ns` in a plan bitset.
+(def- xa-dense-st-plan-bits-all (ns (plan vec) (bits !i64-vec)) -> !i64-vec
+  (if (null ns) bits (xa-dense-st-plan-bits-all (cdr ns) plan (xa-dense-plan-bits-note plan (car ns) bits))))
+
+;; Builds `#(plan s2n bits)` for names `ns` exactly as LSR does (scan, overflow ordinals, open, fill, distinct-slot
+;; bitset), or nil when the plan is rejected.
+(def- xa-dense-st-plan-of (ns)
+  (let* ((mx (xa-dense-st-plan-scan ns (xa-dense-plan-scan-new)))
+         (ov (if (fx= (i64-vec-ref mx 9) 0) nil (xa-dense-st-plan-ov ns (map))))
+         (plan (xa-dense-plan-open mx ov)))
+    (if (null plan) nil
+      (vec plan (xa-dense-st-plan-fill-all ns plan (vec-make (vec-ref plan 3) nil))
+           (xa-dense-st-plan-bits-all ns plan (xa-dense-plan-bits-new plan))))))
+
+;; Plan scan over name list `ns`.
+(def- xa-dense-st-plan-scan (ns (mx !i64-vec)) -> !i64-vec
+  (if (null ns) mx (xa-dense-st-plan-scan (cdr ns) (xa-dense-plan-note (car ns) mx))))
+
+;; Overflow ordinals over name list `ns`.
+(def- xa-dense-st-plan-ov (ns (ov !map)) -> !map
+  (if (null ns) ov (xa-dense-st-plan-ov (cdr ns) (xa-dense-plan-ov-note (car ns) ov))))
+
+;; True when plan record `pr` exists and its distinct-slot bitset passes the strict occupancy gate.
+(def- xa-dense-st-plan-dense-p (pr) -> bool (and (vecp pr) (xa-dense-plan-dense-p (vec-ref pr 0) (vec-ref pr 2))))
+
+;; Slot plans: canonical parse, strict occupancy at every width (a lone `v63` is 1/64: rejected before allocation;
+;; sixteen `v63` uses pass the occurrence pre-gate but stay 1/64 distinct), overflow slots in first-occurrence order
+;; inside `[width, cap)`, slot-indexed enumeration, the overflow room pre-gate, and mutable-cap rejection.
+(def- xa-dense-st-plan-check ()
+  (let* ((n1 '("v0" "v1" "v2" "l_3" "_r0" "ll9#v1" "ptw_p0" "ll9#v1" "v1"))
+         (p1 (xa-dense-st-plan-of n1)) (pl1 (vec-ref p1 0)) (s1 (vec-ref p1 1))
+         (m1 (xa-dense-st-plan-scan n1 (xa-dense-plan-scan-new)))
+         (p63 (xa-dense-st-plan-of '("v63")))
+         (p1d (xa-dense-st-plan-of '("v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63" "v63")))
+         (p16 (xa-dense-st-plan-of '("v0" "v5" "v10" "v15")))
+         (m63 (xa-dense-st-plan-scan '("v63") (xa-dense-plan-scan-new)))
+         (pbig (xa-dense-st-plan-of '("v1" "v1000000")))
+         (pwide (xa-dense-st-plan-of '("v0" "v40000"))))
+    (list
+      (xa-air-opt-licm-st-check (and (fx= (xa-dense-parse-ssa "v12") (fxor (fxshl 12 3) 1)) (fx= (xa-dense-parse-ssa "l_0") 0)
+                                     (fx= (xa-dense-parse-ssa "_t7") (fxor (fxshl 7 3) 6)) (fx< (xa-dense-parse-ssa "v012") 0)
+                                     (fx< (xa-dense-parse-ssa "ll9#v1") 0) (fx< (xa-dense-parse-ssa "v") 0) (fx< (xa-dense-parse-ssa 7) 0))
+        "dense-plan-parse")
+      (xa-air-opt-licm-st-check (and (vecp pl1) (fx= (vec-ref pl1 2) 8) (fx= (vec-ref pl1 3) 10)
+                                     (fx= (xa-dense-slot-of pl1 "ll9#v1") 8) (fx= (xa-dense-slot-of pl1 "ptw_p0") 9)
+                                     (fx< (xa-dense-slot-of pl1 "q9") 0) (fx< (xa-dense-slot-of pl1 "v3") 0)
+                                     (equal (vec-ref s1 8) "ll9#v1") (equal (vec-ref s1 9) "ptw_p0")
+                                     (equal (vec-ref s1 (xa-dense-slot-of pl1 "_r0")) "_r0") (xa-dense-st-plan-dense-p p1))
+        "dense-plan-overflow-cursor")
+      (xa-air-opt-licm-st-check (and (null p63) (vecp p1d) (not (xa-dense-st-plan-dense-p p1d)) (xa-dense-st-plan-dense-p p16))
+        "dense-plan-strict-occupancy-all-widths")
+      (xa-air-opt-licm-st-check (and (fx= (xa-dense-plan-ov-room m1 10) 2) (fx= (xa-dense-plan-ov-room m1 9) 1)
+                                     (fx= (xa-dense-plan-ov-room m1 8) -1) (fx= (xa-dense-plan-ov-room m63 1000) -1)
+                                     (fx= (xa-dense-plan-ov-room m1 100000000) (fx- (xa-dense-mut-cap) 8)))
+        "dense-plan-ov-room-pregate")
+      (xa-air-opt-licm-st-check (and (null pbig) (null pwide)) "dense-plan-cap-reject"))))
+
+;; Euler dominance (LB-O-1): an `nb`-block chain answers identically through `xa-air-v-dom-p`, the checked handle,
+;; `xa-dense-i64-at`, and the real consumers `xa-air-lvb-collect-hdrs` / `xa-lrt-ur-dom-p` (`!map` timestamps above
+;; the cap: `nb = 33,000` native, `nb = 257` Stage-0).
+(def- xa-dense-st-euler-at ((nb i64) (name str))
+  (let* ((idom (xa-dense-st-chain-idom 0 nb (i64-vec-make (fx+ nb 2) -1)))
+         (eu (xa-air-v-dom-euler idom nb)) (tin (car eu)) (tout (cdr eu))
+         (map-p (not (xa-dense-alloc-ok-p nb)))
+         (dh (xa-air-dense-dom-euler idom nb 0))
+         (last (fx- nb 1)) (mid (fxshr nb 1))
+         (blks (xa-dense-st-mk-chain-h 0 nb -1 (put (put (put (map) 1 t) mid t) last t) nil))
+         (bt (xa-air-lvb-collect-hdrs blks 1 nb tin (map))))
+    (xa-air-opt-licm-st-check
+      (and (eq (mapp tin) map-p) (eq (mapp (vec-ref dh 1)) map-p) (fx= (vec-ref dh 3) nb)
+           (fx= (xa-dense-i64-at tin last -1) last) (fx= (xa-dense-i64-at tout 0 -1) nb) (fx= (xa-dense-i64-at tin nb -1) -1)
+           (xa-air-v-dom-p 0 last eu) (xa-air-v-dom-p mid last eu) (not (xa-air-v-dom-p last mid eu))
+           (xa-air-dense-dom-p 0 last dh) (xa-air-dense-dom-p mid mid dh) (not (xa-air-dense-dom-p last 0 dh)) (not (xa-air-dense-dom-p 0 nb dh))
+           (xa-lrt-ur-dom-p mid last tin tout) (not (xa-lrt-ur-dom-p last mid tin tout))
+           (fx= (map-len bt) 3) (equal (get bt 1) 1) (equal (get bt mid) mid) (equal (get bt last) last))
+      name)))
+
+;; Synthetic-root Euler handle: `root >= nb` covers `nn = root + 1` nodes, so the root itself passes the bounds check.
+(def- xa-dense-st-euler-root-check ()
+  (let* ((iv (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 -1) 3 3) 0 3) 1 0)) (dh (xa-air-dense-dom-euler iv 3 3)))
+    (xa-air-opt-licm-st-check (and (fx= (vec-ref dh 3) 4) (fx= (vec-ref dh 4) 3) (xa-air-dense-dom-p 3 1 dh) (xa-air-dense-dom-p 0 1 dh)
+                                   (not (xa-air-dense-dom-p 1 0 dh)) (not (xa-air-dense-dom-p 3 2 dh)))
+      "dense-euler-synthetic-root-nn")))
+
+;; Euler dominance at the native map boundary (`nb = 33,000`) and a small dense CFG.
+(def- xa-dense-st-euler-check ()
+  (list (xa-dense-st-euler-at 64 "dense-euler-consumers-dense")
+        (xa-dense-st-euler-at (if (xa-stage0-p) 257 33000) "dense-euler-consumers-map")
+        (xa-dense-st-euler-root-check)))
+
+;; RPO rank / cyclic precheck at `nb` (LB-S-1): a looping chain must yield a full RPO, one header, one latch; an
+;; acyclic chain returns nil in BOTH representations (the sparse precheck runs before any dominator table).
+(def- xa-dense-st-cyclic-at ((nb i64))
+  (let* ((blks (xa-dense-st-mk-chain 0 nb 0 nil)) (bi (xa-dense-st-mk-bidx 0 nb (map)))
+         (pri (xa-air-opt-pri-if-cyclic blks bi))
+         (hm (if (null pri) (map) (xa-air-opt-licm-backedges (nth 1 pri) blks bi (nth 2 pri) (map)))))
+    (and (pairp pri) (fx= (xa-list-len (nth 1 pri)) nb) (fx= (map-len hm) 1) (equal (get hm 0) (list (fx- nb 1)))
+         (null (xa-air-opt-pri-if-cyclic (xa-dense-st-mk-chain 0 nb -1 nil) bi))
+         (equal (xa-air-opt-blks-rpo-only blks bi) (nth 1 pri)))))
+
+;; True when `xa-dense-st-cyclic-at` holds for every size in `ns`.
+(def- xa-dense-st-cyclic-all-p (ns) -> bool
+  (cond ((null ns) t) ((not (xa-dense-st-cyclic-at (car ns))) nil) (t (xa-dense-st-cyclic-all-p (cdr ns)))))
+
+;; `nb`-block fixture for the EH edge policies: `b0` holds `h.case (blk b1)` and jumps to `b2`, `b1` joins `b2`, the
+;; chain returns at `b{nb-2}` (which, with `back-p`, also holds `h.case (blk b1)`: an `h.case`-only back edge), and
+;; `b{nb-1}` is an unreachable `"handler"` root (so `has-hnd` holds).
+(def- xa-dense-st-hc-blks ((nb i64) back-p)
+  (let* ((ch (xa-dense-st-mk-chain 0 (fx- nb 1) -1 nil)) (hc (xa-air-mk-inst nil "h.case" (list (list 'blk-ref "b1" nil)) nil nil nil))
+         (lst (fx- nb 2)) (b0 (xa-air-mk-blk 0 "b0" nil (vec hc) (xa-air-mk-term "jump" (list (list 'blk-ref "b2" nil)) nil nil) nil))
+         (bl (if back-p (xa-air-mk-blk lst (cat "b" (str lst)) nil (vec hc) (xa-air-mk-term "ret" nil nil nil) nil) (vec-ref ch lst))))
+    (xa-air-list-to-vec
+      (append (xa-dense-st-v2l (vec-set (vec-set ch 0 b0) lst bl) 0 (fx- nb 1) nil)
+              (list (xa-air-mk-blk (fx- nb 1) "hb" nil (vec) (xa-air-mk-term "ret" nil nil nil) (list "handler")))))))
+
+;; Elements `v[i..n)` as a list.
+(def- xa-dense-st-v2l ((v vec) (i i64) (n i64) acc) (if (fx>= i n) (reverse acc) (xa-dense-st-v2l v (fx+ i 1) n (cons (vec-ref v i) acc))))
+
+;; Edge policies agree across representations at `nb`: the cyclicity precheck ignores `h.case` edges (an `h.case`-only
+;; back edge is acyclic, so nil) exactly like the dense builder, and RPO-only reachability follows `h.case` targets
+;; whenever `has-hnd` holds (`b1` reached only through `h.case`; the handler root stays unreachable).
+(def- xa-dense-st-hc-policy-at ((nb i64)) -> bool
+  (let* ((bi (put (xa-dense-st-mk-bidx 0 (fx- nb 1) (map)) "hb" (fx- nb 1)))
+         (cy (xa-dense-st-hc-blks nb t)) (ro (xa-air-opt-blks-rpo-only (xa-dense-st-hc-blks nb nil) bi)))
+    (and (null (xa-air-opt-pri-if-cyclic cy bi)) (fx= (xa-list-len ro) (fx- nb 1)) (fx= (car ro) 0) (not (null (member 1 ro))))))
+
+;; LB-S-1 boundaries: native `nb = 32,766 .. 32,769`, Stage-0 `nb = 253 .. 257` (every listed size), and the shared EH
+;; edge policies on both sides of the cap.
+(def- xa-dense-st-cap-boundary-check ()
+  (let ((ns (if (xa-stage0-p) '(253 254 255 256 257) '(32766 32767 32768 32769))))
+    (list (xa-air-opt-licm-st-check (xa-dense-st-cyclic-all-p ns) "dense-cyclic-rank-boundaries")
+          (xa-air-opt-licm-st-check (and (xa-dense-st-hc-policy-at 64) (xa-dense-st-hc-policy-at (if (xa-stage0-p) 257 33000)))
+            "dense-eh-edge-policy-both-reps")
+          (xa-air-opt-licm-st-check (fx= (xa-air-opt-dense-cap) (fx- (xa-dense-mut-cap) 2)) "dense-cap-consistent")
+          (xa-air-opt-licm-st-check (and (xa-dense-alloc-ok-p (xa-dense-mut-cap)) (not (xa-dense-alloc-ok-p (fx+ (xa-dense-mut-cap) 1))))
+            "dense-alloc-ok-cap-parity"))))
+
+;; `nb`-block chain whose entry also holds `h.catch.enter (blk b1)` and whose `b1` is a `"handler"` root.
+(def- xa-dense-st-pc-blks ((nb i64))
+  (let ((ch (xa-dense-st-mk-chain 0 nb -1 nil)) (tm0 (xa-air-mk-term "jump" (list (list 'blk-ref "b1" nil)) nil nil)))
+    (vec-set (vec-set ch 0 (xa-air-mk-blk 0 "b0" nil (vec (xa-air-mk-inst nil "h.catch.enter" (list (list 'blk-ref "b1" nil)) nil nil nil)) tm0 nil))
+      1 (xa-air-mk-blk 1 "b1" nil (vec) (vec-ref (vec-ref ch 1) 5) (list "handler")))))
+
+;; Edge counts honor one explicit policy in both representations: `-v` adds `h.catch.enter` edges and pins handlers
+;; exactly when `has-hnd`; `-noh-v` counts terminators only (`nb = 64` dense, `33,000` / `257` map).
+(def- xa-dense-st-pc-at ((nb i64))
+  (let* ((bs (xa-dense-st-pc-blks nb)) (bi (xa-dense-st-mk-bidx 0 nb (map)))
+         (c0 (xa-air-opt-l-dp-pred-counts-v bs nb bi nil)) (c1 (xa-air-opt-l-dp-pred-counts-v bs nb bi t))
+         (cn (xa-air-opt-l-dp-pred-counts-noh-v bs nb bi)) (k (fx- nb 1)))
+    (and (fx= (xa-air-opt-dp-pc-at c0 0) 2) (fx= (xa-air-opt-dp-pc-at c0 1) 2) (fx= (xa-air-opt-dp-pc-at c1 1) 4)
+         (fx= (xa-air-opt-dp-pc-at cn 1) 1) (fx= (xa-air-opt-dp-pc-at cn 0) 2) (fx= (xa-air-opt-dp-pc-at c0 k) 1)
+         (fx= (xa-air-opt-dp-pc-at cn k) 1) (eq (i64-vecp c0) (xa-dense-alloc-ok-p nb)))))
+
+;; LB-S-2 twins: edge-count policy, word-proof successor tables, and PWF effective ranks agree across representations.
+(def- xa-dense-st-twin-check ()
+  (let* ((nbig (if (xa-stage0-p) 257 33000)) (ch (xa-dense-st-mk-chain 0 6 2 nil)) (bi (xa-dense-st-mk-bidx 0 6 (map)))
+         (rr (xa-air-opt-blks-rpo ch bi))
+         (pp (put (put (put (put (put (map) 1 (list (list 0 nil nil))) 2 (list (list 1 nil nil) (list 5 nil nil)))
+                        3 (list (list 2 nil nil))) 4 (list (list 3 nil nil))) 5 (list (list 4 nil nil))))
+         (pw (put (put (put (map) 1 (list 0)) 2 (list 1 5)) 3 (list 2))))
+    (list
+      (xa-air-opt-licm-st-check (and (xa-dense-st-pc-at 64) (xa-dense-st-pc-at nbig)) "dense-pred-count-policy-both-reps")
+      (xa-air-opt-licm-st-check (and (equal (xa-air-wproof-succs-tbl pw 6) (xa-air-wproof-succs-v pw 0 6 (xa-air-mk-vec-fill 6 nil)))
+                                     (equal (xa-dense-m2v (xa-air-wproof-succs-m pw 0 6 (map)) 6) (xa-air-wproof-succs-v pw 0 6 (xa-air-mk-vec-fill 6 nil)))
+                                     (fx= (vec-len (xa-air-wproof-succs-tbl pw nbig)) nbig))
+        "dense-wproof-succs-twin")
+      (xa-air-opt-licm-st-check (and (equal (xa-air-pwf-eff (car rr) pp (cdr rr) 6 t) (i64-vec-from-list (list 0 1 5 5 5 5)))
+                                     (equal (xa-air-pwf-eff (car rr) pp (cdr rr) 6 nil) (i64-vec-from-list (list 0 1 5 5 5 5))))
+        "dense-pwf-eff-twin"))))
+
+;; `h.case` retarget fixture: entry `b0` holds `(h.case (blk p))` and jumps to `q`; passthrough `p` jumps to `q`.
+(def- xa-dense-st-hcase-blks ()
+  (vec (xa-air-mk-blk 0 "b0" nil (vec (xa-air-mk-inst nil "h.case" (list (list 'blk-ref "p" nil)) nil nil nil))
+         (xa-air-mk-term "jump" (list (list 'blk-ref "q" nil)) nil nil) nil)
+       (xa-air-mk-blk 1 "p" nil (vec) (xa-air-mk-term "jump" (list (list 'blk-ref "q" nil)) nil nil) nil)
+       (xa-air-mk-blk 2 "q" nil (vec) (xa-air-mk-term "ret" nil nil nil) nil)))
+
+;; `h.catch.enter` fixture: entry `b0` enters handler `h`, then jumps to `b3`; handler `h1` joins `b3`, `h2` returns.
+(def- xa-dense-st-catch-b0 (h)
+  (xa-air-mk-blk 0 "b0" nil (vec (xa-air-mk-inst nil "h.catch.enter" (list (list 'blk-ref h nil)) nil nil nil))
+    (xa-air-mk-term "jump" (list (list 'blk-ref "b3" nil)) nil nil) nil))
+
+;; Full `h.catch.enter` fixture targeting handler `h1`.
+(def- xa-dense-st-catch-blks ()
+  (vec (xa-dense-st-catch-b0 "h1")
+       (xa-air-mk-blk 1 "h1" nil (vec) (xa-air-mk-term "jump" (list (list 'blk-ref "b3" nil)) nil nil) (list "handler"))
+       (xa-air-mk-blk 2 "h2" nil (vec) (xa-air-mk-term "ret" nil nil nil) (list "handler"))
+       (xa-air-mk-blk 3 "b3" nil (vec) (xa-air-mk-term "ret" nil nil nil) nil)))
+
+;; `b3` of the catch fixture with one added non-transfer instruction (a fact-only edit).
+(def- xa-dense-st-b3f ()
+  (xa-air-mk-blk 3 "b3" nil (vec (xa-air-mk-inst (list (list "v9" "i64")) "l.add" (list (list 'imm-i 1) (list 'imm-i 2)) nil nil nil))
+    (xa-air-mk-term "ret" nil nil nil) nil))
+
+;; True when context `cx` carries exactly `(fn-id cfg-rev fact-rev graph-kind)`.
+(def- xa-dense-st-ctx-is (cx fn-id (cr i64) (fr i64) gk) -> bool
+  (and (vecp cx) (fx= (vec-len cx) 6) (equal (vec-ref cx 0) fn-id) (fx= (vec-ref cx 1) cr) (fx= (vec-ref cx 2) fr) (eq (vec-ref cx 3) gk)))
+
+;; `b0` of the `h.case` fixture with its transfer opcode replaced by `op` (same position and target).
+(def- xa-dense-st-hc-b0-op ((op str))
+  (xa-air-mk-blk 0 "b0" nil (vec (xa-air-mk-inst nil op (list (list 'blk-ref "p" nil)) nil nil nil))
+    (xa-air-mk-term "jump" (list (list 'blk-ref "q" nil)) nil nil) nil))
+
+;; Opcode swaps at the same position and target are CFG edits in both directions; a `'with-handlers` context upgrades
+;; to `'full-eh` when an edited block gains an `h.case`, and EH kinds never downgrade (both fail closed).
+(def- xa-dense-st-ctx-opcode-check ()
+  (let* ((hb (xa-dense-st-hcase-blks)) (cb (vec (xa-dense-st-hc-b0-op "h.catch.enter") (vec-ref hb 1) (vec-ref hb 2)))
+         (c1 (xa-dense-cfg-ctx-step (xa-dense-cfg-ctx-new "o" 'with-handlers (cons (list 0) nil)) cb hb nil))
+         (c2 (xa-dense-cfg-ctx-step (xa-dense-cfg-ctx-new "o" 'full-eh (cons (list 0) nil)) hb cb nil)))
+    (xa-air-opt-licm-st-check (and (fx= (xa-dense-cfg-edit-kind hb cb 'full-eh) 2) (fx= (xa-dense-cfg-edit-kind cb hb 'with-handlers) 2)
+                                   (xa-dense-st-ctx-is c1 "o" 1 1 'full-eh) (null (xa-dense-cfg-ctx-rr c1))
+                                   (xa-dense-st-ctx-is c2 "o" 1 1 'full-eh) (null (xa-dense-cfg-ctx-rr c2)))
+      "dense-ctx-eh-opcode-swap")))
+
+;; cfg-ctx retargets (LB-S-3): an `h.case` retarget by the real jump threader and an `h.catch.enter` retarget are CFG
+;; edits in every graph kind, drop the cached RPO (which differs from a freshly built RPO of the edited blocks), and
+;; reclassify the kind; EH contexts never serve a dominance handle.
+(def- xa-dense-st-ctx-retarget-check ()
+  (let* ((hb (xa-dense-st-hcase-blks)) (tr (xa-air-opt-l-jump-thread-core-opt hb t)) (hb2 (car tr))
+         (hi (put (put (put (map) "b0" 0) "p" 1) "q" 2)) (rr0 (xa-air-opt-blks-rpo-opt hb hi t))
+         (cf1 (xa-dense-cfg-ctx-step (xa-dense-cfg-ctx-new "f" 'full-eh rr0) hb hb2 nil))
+         (cb (xa-dense-st-catch-blks)) (bi (put (put (put (put (map) "b0" 0) "h1" 1) "h2" 2) "b3" 3))
+         (cb2 (vec (xa-dense-st-catch-b0 "h2") (vec-ref cb 1) (vec-ref cb 2) (vec-ref cb 3)))
+         (rc0 (xa-air-opt-blks-rpo-opt cb bi t))
+         (cw1 (xa-dense-cfg-ctx-step (xa-dense-cfg-ctx-new "g" 'with-handlers rc0) cb cb2 nil)))
+    (list
+      (xa-air-opt-licm-st-check (and (cdr tr) (fx= (xa-dense-cfg-edit-kind hb hb2 'full-eh) 2) (fx= (xa-dense-cfg-edit-kind hb hb2 'normal) 2)
+                                     (xa-dense-st-ctx-is cf1 "f" 1 1 'full-eh) (null (xa-dense-cfg-ctx-rr cf1))
+                                     (not (equal (car rr0) (car (xa-air-opt-blks-rpo-opt hb2 hi t))))
+                                     (null (cdr (xa-dense-cfg-ctx-dom cf1 hb2 hi))))
+        "dense-ctx-hcase-retarget-real-jump-thread")
+      (xa-air-opt-licm-st-check (and (fx= (xa-dense-cfg-edit-kind cb cb2 'with-handlers) 2) (fx= (xa-dense-cfg-edit-kind cb cb2 'normal) 2)
+                                     (xa-dense-st-ctx-is cw1 "g" 1 1 'with-handlers) (null (xa-dense-cfg-ctx-rr cw1))
+                                     (not (equal (car rc0) (car (xa-air-opt-blks-rpo-opt cb2 bi t))))
+                                     (null (cdr (xa-dense-cfg-ctx-dom cw1 cb2 bi))))
+        "dense-ctx-catch-retarget-fresh-analysis")
+      (xa-dense-st-ctx-opcode-check))))
+
+;; cfg-ctx revisions (LB-S-3): keys, fact-only edits keeping analyses, handler-root edits, the first transfer of a
+;; `'normal` graph (CFG edit + kind reclassification), both revisions on CFG edits, and contexts never mutated in place.
+(def- xa-dense-st-ctx-check ()
+  (let* ((cb (xa-dense-st-catch-blks)) (bi (put (put (put (put (map) "b0" 0) "h1" 1) "h2" 2) "b3" 3))
+         (cw0 (xa-dense-cfg-ctx-new "g" 'with-handlers (cons (list 0) nil)))
+         (cw2 (xa-dense-cfg-ctx-step cw0 cb (vec (vec-ref cb 0) (vec-ref cb 1) (vec-ref cb 2) (xa-dense-st-b3f)) nil))
+         (cw3 (xa-dense-cfg-ctx-step cw0 cb (vec (vec-ref cb 0) (vec-ref cb 1) (xa-air-mk-blk 2 "h2" nil (vec) (xa-air-mk-term "ret" nil nil nil) nil) (vec-ref cb 3)) nil))
+         (nb0 (xa-dense-st-mk-chain 0 4 -1 nil)) (ni (xa-dense-st-mk-bidx 0 4 (map)))
+         (cn0 (car (xa-dense-cfg-ctx-dom (xa-dense-cfg-ctx-new "n" 'normal (xa-air-opt-blks-rpo-opt nb0 ni nil)) nb0 ni)))
+         (nb1 (vec (xa-air-mk-blk 0 "b0" nil (vec (xa-air-mk-inst nil "h.catch.enter" (list (list 'blk-ref "b2" nil)) nil nil nil)) (vec-ref (vec-ref nb0 0) 5) nil)
+                   (vec-ref nb0 1) (vec-ref nb0 2) (vec-ref nb0 3)))
+         (cn1 (xa-dense-cfg-ctx-step cn0 nb0 nb1 (cons (list 0 1 2 3) nil)))
+         (nb2 (vec (vec-ref nb0 0) (vec-ref nb0 1) (xa-air-mk-blk 2 "b2" nil (vec) (vec-ref (vec-ref nb0 2) 5) (list "handler")) (vec-ref nb0 3)))
+         (cn2 (xa-dense-cfg-ctx-step cn0 nb0 nb2 nil))
+         (cn3 (xa-dense-cfg-ctx-step cn0 nb0 (vec (vec-ref nb0 0) (vec-ref nb0 1) (vec-ref nb0 2)) nil)))
+    (list
+      (xa-air-opt-licm-st-check (and (eq (xa-dense-graph-kind nil nil) 'normal) (eq (xa-dense-graph-kind t nil) 'with-handlers)
+                                     (eq (xa-dense-graph-kind t t) 'full-eh) (eq (xa-dense-graph-kind nil t) 'full-eh)
+                                     (xa-dense-st-ctx-is cw0 "g" 0 0 'with-handlers) (eq (xa-dense-cfg-ctx-step cw0 cb cb nil) cw0))
+        "dense-ctx-keys")
+      (xa-air-opt-licm-st-check (and (xa-dense-st-ctx-is cw2 "g" 0 1 'with-handlers) (equal (xa-dense-cfg-ctx-rr cw2) (list (list 0)))
+                                     (xa-dense-st-ctx-is cw3 "g" 1 1 'with-handlers) (null (xa-dense-cfg-ctx-rr cw3)))
+        "dense-ctx-fact-vs-handler-root")
+      (xa-air-opt-licm-st-check (and (vecp (vec-ref cn0 5)) (xa-dense-st-ctx-is cn0 "n" 0 0 'normal)
+                                     (xa-dense-st-dom-handle-eq-p (vec-ref cn0 5) (xa-air-dense-dom-euler (nth 2 (xa-air-opt-blks-pri-v nb0 ni)) 4 0))
+                                     (fx= (xa-dense-cfg-edit-kind nb0 nb1 'normal) 2) (xa-dense-st-ctx-is cn1 "n" 1 1 'with-handlers)
+                                     (null (xa-dense-cfg-ctx-rr cn1)) (null (vec-ref cn1 5)) (null (cdr (xa-dense-cfg-ctx-dom cn1 nb1 ni)))
+                                     (xa-dense-st-ctx-is cn2 "n" 1 1 'with-handlers) (null (vec-ref cn2 5))
+                                     (xa-dense-st-ctx-is cn3 "n" 1 1 'normal))
+        "dense-ctx-first-eh-reclassifies")
+      (xa-air-opt-licm-st-check (and (xa-dense-st-ctx-is cw0 "g" 0 0 'with-handlers) (equal (xa-dense-cfg-ctx-rr cw0) (list (list 0)))
+                                     (xa-dense-st-ctx-is cn0 "n" 0 0 'normal) (vecp (vec-ref cn0 5))
+                                     (null (vec-ref (xa-dense-cfg-ctx-with-dom cw0 (vec-ref cn0 5)) 5)) (null (vec-ref cw0 5)))
+        "dense-ctx-no-in-place-update"))))
+
+;; True when two checked dominance handles carry identical node counts, roots, and timestamps.
+(def- xa-dense-st-dom-handle-eq-p (d1 d2) -> bool
+  (and (fx= (vec-ref d1 3) (vec-ref d2 3)) (equal (vec-ref d1 4) (vec-ref d2 4))
+       (equal (vec-ref d1 1) (vec-ref d2 1)) (equal (vec-ref d1 2) (vec-ref d2 2))))
+
+;; LSR chain region `r0 -> ... -> r{n-1}` whose last block returns `v0` (liveness moves one block per forward sweep).
+(def- xa-dense-st-lsr-chain ((b i64) (n i64) acc)
+  (if (fx>= b n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-dense-st-lsr-chain (fx+ b 1) n
+      (cons (xa-air-mk-blk b (cat "r" (str b)) nil (vec)
+              (if (fx< (fx+ b 1) n) (xa-air-mk-term "jump" (list (list 'blk-ref (cat "r" (str (fx+ b 1))) nil)) nil nil)
+                (xa-air-mk-term "ret" (list (list 'var "v0")) nil nil)) nil)
+            acc))))
+
+;; Successor map and ascending block list of an `n`-block LSR chain: `(cons succ-m rbids)`.
+(def- xa-dense-st-lsr-cfg ((b i64) (n i64) (sm !map) acc)
+  (if (fx< b 0) (cons sm acc)
+    (xa-dense-st-lsr-cfg (fx- b 1) n (put sm b (if (fx< (fx+ b 1) n) (list (fx+ b 1)) nil)) (cons b acc))))
+
+;; True when dense and sparse LSR liveness of an `n`-block chain agree (same set, or both overflowing at 32 sweeps).
+(def- xa-dense-st-lsr-agree-p ((n i64))
+  (let* ((blks (xa-dense-st-lsr-chain 0 n nil)) (cf (xa-dense-st-lsr-cfg (fx- n 1) n (map) nil))
+         (rd (xa-air-opt-loop-lsr-live-run 0 (cdr cf) blks (car cf))) (rs (xa-air-opt-lsr-live-sparse 0 (cdr cf) blks (car cf))))
+    (and (eq (car rd) 'dense) (eq (car rs) 'sparse) (equal (cdr rd) (cdr rs)))))
+
+;; LSR (LB-S-8): identical seeding gives bit-exact sets and overflow decisions across the 32-sweep boundary, and the
+;; strict occupancy gate sends a sparse high-ID candidate to the sparse solver.
+(def- xa-dense-st-lsr-check ()
+  (let* ((b0 (xa-air-mk-blk 0 "b0" (list (list "v0" "i64"))
+               (vec (xa-air-mk-inst (list (list "v1" "i64")) "l.add" (list (list 'var "v0") (list 'var "v500")) nil nil nil))
+               (xa-air-mk-term "ret" (list (list 'var "v1")) nil nil) nil))
+         (rs (xa-air-opt-loop-lsr-live-run 0 (list 0) (vec b0) (map)))
+         (c31 (xa-dense-st-lsr-chain 0 31 nil)) (f31 (xa-dense-st-lsr-cfg 30 31 (map) nil))
+         (c34 (xa-dense-st-lsr-chain 0 34 nil)) (f34 (xa-dense-st-lsr-cfg 33 34 (map) nil)))
+    (list
+      (xa-air-opt-licm-st-check (and (xa-dense-st-lsr-agree-p 31) (xa-dense-st-lsr-agree-p 32) (xa-dense-st-lsr-agree-p 33) (xa-dense-st-lsr-agree-p 34)
+                                     (mapp (cdr (xa-air-opt-lsr-live-sparse 0 (cdr f31) c31 (car f31))))
+                                     (eq (cdr (xa-air-opt-lsr-live-sparse 0 (cdr f34) c34 (car f34))) 'overflow))
+        "dense-lsr-bit-exact-sweeps")
+      (xa-air-opt-licm-st-check (and (eq (car rs) 'sparse) (mapp (cdr rs)) (has (cdr rs) "v500") (not (has (cdr rs) "v0"))) "dense-lsr-occupancy-sparse"))))
+
+;; Runs all Lane B dense AIR-L white-box compiler selftests (native or Stage-0-sim mode), returning nil on pass or the
+;; list of failed check names.
+(def xa-air-opt-dense-selftest ()
+  (xa-air-opt-licm-st-fails
+    (xa-append-fast (xa-dense-st-bs-check)
+      (xa-append-fast (xa-dense-st-plan-check)
+        (xa-append-fast (xa-dense-st-euler-check)
+          (xa-append-fast (xa-dense-st-cap-boundary-check)
+            (xa-append-fast (xa-dense-st-twin-check)
+              (xa-append-fast (xa-dense-st-ctx-check)
+                (xa-append-fast (xa-dense-st-ctx-retarget-check) (xa-dense-st-lsr-check))))))))
+    nil))
+
+;; CLI entrypoint for `alien-compiler-selftest --call xa-air-opt-dense-selftest-cli` (prints the mode and verdict).
+(def xa-air-opt-dense-selftest-cli () (!io)
+  (let ((fs (xa-air-opt-dense-selftest)))
+    (if (null fs)
+      (progn (print (cat "DENSE_SELFTEST_OK stage0=" (if (xa-stage0-p) "t" "nil") " cap=" (str (xa-dense-mut-cap)))) 0)
+      (progn (print (cat "DENSE_SELFTEST_FAIL: " (format-sexp fs))) (error "xa-air-opt-dense-selftest failed")))))
+
+;; CLI entrypoint timing LICM backedge discovery on a 40,000-block looping chain (`!map` Euler, O(1) queries).
+(def xa-air-opt-dense-chain-cli () (!io)
+  (let* ((nb 40000) (blks (xa-dense-st-mk-chain 0 nb 0 nil)) (bi (xa-dense-st-mk-bidx 0 nb (map)))
+         (pri (xa-air-opt-pri-if-cyclic blks bi)) (t0 (sys-time-ns))
+         (hm (xa-air-opt-licm-backedges (nth 1 pri) blks bi (nth 2 pri) (map))) (t1 (sys-time-ns)))
+    (progn (print (cat "DENSE_CHAIN_NS=" (str (fx- t1 t0)) " HEADERS=" (str (map-len hm)) " LATCH=" (str (car (get hm 0))))) 0)))
+
+;; Sparse high-ID LSR candidate (`v0`, `v1`, `v5000`: 3 of 5001 slots) used by the paired allocation probes.
+(def- xa-dense-st-sparse-blk ()
+  (xa-air-mk-blk 0 "b0" (list (list "v0" "i64"))
+    (vec (xa-air-mk-inst (list (list "v1" "i64")) "l.add" (list (list 'var "v0") (list 'var "v5000")) nil nil nil))
+    (xa-air-mk-term "ret" (list (list 'var "v1")) nil nil) nil))
+
+;; Runs the planner-gated LSR liveness (`base-p` nil) or the sparse solver directly (`base-p` t) `k` times.
+(def- xa-dense-st-sparse-loop ((k i64) (bs0 vec) base-p (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (let ((r (if base-p (xa-air-opt-lsr-live-sparse 0 (list 0) bs0 (map)) (xa-air-opt-loop-lsr-live-run 0 (list 0) bs0 (map)))))
+      (xa-dense-st-sparse-loop (fx- k 1) bs0 base-p (fx+ acc (if (and (eq (car r) 'sparse) (has (cdr r) "v5000")) 1 0))))))
+
+;; CLI probe: 2,000 planner-gated LSR runs on the sparse candidate (paired against `xa-air-opt-dense-sparse-base-cli`).
+(def xa-air-opt-dense-sparse-cli () (!io)
+  (progn (print (cat "DENSE_SPARSE_HITS=" (str (xa-dense-st-sparse-loop 2000 (vec (xa-dense-st-sparse-blk)) nil 0)))) 0))
+
+;; CLI probe baseline: 2,000 direct sparse-solver runs on the same candidate.
+(def xa-air-opt-dense-sparse-base-cli () (!io)
+  (progn (print (cat "DENSE_SPARSE_HITS=" (str (xa-dense-st-sparse-loop 2000 (vec (xa-dense-st-sparse-blk)) t 0)))) 0))

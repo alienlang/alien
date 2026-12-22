@@ -158,13 +158,13 @@
 ;; Adds the backedges `b -> s` (s dominates b) of one block to the header -> latches map.
 (def- xa-air-opt-licm-be-succs (ss b idom hm)
   (cond ((null ss) hm)
-    ((xa-air-v-dom-p (car ss) b idom)
+    ((if (vecp idom) (xa-air-dense-dom-p (car ss) b idom) (xa-air-v-dom-p (car ss) b idom))
      (let ((h (car ss))) (xa-air-opt-licm-be-succs (cdr ss) b idom (put hm h (cons b (get hm h))))))
     (t (xa-air-opt-licm-be-succs (cdr ss) b idom hm))))
-;; Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
+;; Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) checked Euler dominance when `nb > 4`).
 (def xa-air-opt-licm-backedges (rpo blocks blkidx idom hm)
   (if (null rpo) hm
-    (let* ((dom (if (and (or (mapp idom) (i64-vecp idom)) (vecp blocks) (fx> (vec-len blocks) 4)) (xa-air-v-dom-euler idom (vec-len blocks)) idom))
+    (let* ((dom (if (and (or (mapp idom) (i64-vecp idom)) (vecp blocks) (fx> (vec-len blocks) 4)) (xa-air-dense-dom-euler idom (vec-len blocks) 0) idom))
            (b (car rpo)))
       (xa-air-opt-licm-backedges (cdr rpo) blocks blkidx dom
         (xa-air-opt-licm-be-succs (xa-air-opt-blk-succs-opt (vec-ref blocks b) blkidx nil) b dom hm)))))
@@ -174,6 +174,8 @@
     ((null rpo) acc)
     ((has hm (car rpo)) (xa-air-opt-licm-headers (cdr rpo) hm (cons (car rpo) acc)))
     (t (xa-air-opt-licm-headers (cdr rpo) hm acc))))
+;; Prepends reachable predecessors from `ks` (dense or map RPO rank `rn`) onto `acc` (shared with the bitset body walk).
+(def xa-air-opt-licm-rn-seeds (ks rn acc) (if (null ks) acc (xa-air-opt-licm-rn-seeds (cdr ks) rn (if (xa-air-opt-rn-has rn (car ks)) (cons (car ks) acc) acc))))
 ;; Grows a loop body backwards from its latches, stopping at blocks already in the body (the header first).
 (def xa-air-opt-licm-body-wl (wl body preds-m rn)
   (cond
@@ -181,19 +183,19 @@
     ((has body (car wl)) (xa-air-opt-licm-body-wl (cdr wl) body preds-m rn))
     (t
      (let ((b (car wl)))
-       (xa-air-opt-licm-body-wl (xa-air-sroa-bx-seeds (get preds-m b) rn (cdr wl))
+       (xa-air-opt-licm-body-wl (xa-air-opt-licm-rn-seeds (xa-air-opt-dp-preds-at preds-m b) rn (cdr wl))
          (put body b t) preds-m rn)))))
-;; Body blocks in RPO order.
+;; Body blocks in RPO order (accepts either a 32-bit/word `xa-dense-bs` bitset or a map).
 (def xa-air-opt-licm-body-order (rpo body acc)
   (cond
     ((null rpo) (reverse acc))
-    ((has body (car rpo)) (xa-air-opt-licm-body-order (cdr rpo) body (cons (car rpo) acc)))
+    ((xa-air-opt-licm-body-has-p body (car rpo)) (xa-air-opt-licm-body-order (cdr rpo) body (cons (car rpo) acc)))
     (t (xa-air-opt-licm-body-order (cdr rpo) body acc))))
 ;; Predecessors of the header that lie outside the loop body (reachable or not).
 (def xa-air-opt-licm-outside-preds (ps body acc)
   (cond
     ((null ps) acc)
-    ((has body (car ps)) (xa-air-opt-licm-outside-preds (cdr ps) body acc))
+    ((xa-air-opt-licm-body-has-p body (car ps)) (xa-air-opt-licm-outside-preds (cdr ps) body acc))
     (t (xa-air-opt-licm-outside-preds (cdr ps) body (cons (car ps) acc)))))
 ;;; ============================================================================
 ;;; 3. Loop Summary & Invariant Header Parameters
@@ -357,7 +359,7 @@
                (let ((iv (vec-ref blk 4))) (and (fx< i (vec-len iv)) (xa-air-opt-licm-param-has-p (vec-ref (vec-ref iv i) 1) vn) bi))))))))
 ;; True when `vn` is defined outside the loop body.
 (def- xa-air-opt-licm-outside-p (vn cx)
-  (let ((db (xa-air-opt-licm-dblk vn cx))) (and (numberp db) (not (has (vec-ref cx 0) db)))))
+  (let ((db (xa-air-opt-licm-dblk vn cx))) (and (numberp db) (not (xa-air-opt-licm-body-has-p (vec-ref cx 0) db)))))
 ;; True when the instruction defining `vn` yields a non-pointer word (see xa-air-opt-licm-nonptr-def-p).
 (def- xa-air-opt-licm-nonptr-vn-p (vn (cx vec))
   (let* ((site (xa-air-opt-licm-site vn (vec-ref cx 3) (vec-ref cx 4)))
@@ -560,23 +562,21 @@
 ;; Loop analysis for header `h` (9-arg wrapper without dominator-guard fact recovery).
 (def xa-air-opt-licm-loop-info (h hm preds-m rn rpo bm blocks blkidx valtbl)
   (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo nil bm blocks blkidx valtbl))
-;; Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)`.
+;; Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)` (map `body` when `idom` nil).
 (def- xa-air-opt-licm-loop-info-dom (h hm preds-m rn rpo idom bm blocks blkidx valtbl)
-  (let* ((body (xa-air-opt-licm-body-wl (get hm h) (put (map) h t) preds-m rn))
+  (let* ((nb (vec-len blocks))
+         (body (if (and (not (null idom)) (xa-dense-alloc-ok-p nb))
+                 (xa-air-opt-licm-body-bs-wl (get hm h) (xa-dense-bs-set (i64-vec-make (xa-dense-bs-words nb) 0) h) preds-m rn)
+                 (xa-air-opt-licm-body-wl (get hm h) (put (map) h t) preds-m rn)))
          (bids (xa-air-opt-licm-body-order rpo body nil))
-         (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil))
+         (outs (xa-air-opt-licm-outside-preds (xa-air-opt-dp-preds-at preds-m h) body nil))
          (entry-p (fx= h 0))
-         (pre (cond
-                (entry-p (if (null outs) 'entry nil))
-                ((and (pairp outs) (null (cdr outs))) (car outs))
-                (t nil)))
+         (pre (cond (entry-p (if (null outs) 'entry nil)) ((and (pairp outs) (null (cdr outs))) (car outs)) (t nil)))
          (sum (xa-air-opt-licm-summary bids bm blocks (list nil nil nil nil nil)))
-         (hblk (vec-ref blocks h))
-         (hname (xa-air-blk-name hblk))
+         (hblk (vec-ref blocks h)) (hname (xa-air-blk-name hblk))
          (latch-args (xa-air-opt-licm-edge-args (get hm h) blocks hname nil))
          (pre-args (if (numberp pre) (xa-air-opt-licm-edge-args (list pre) blocks hname nil) nil))
-         (ps (if (or (null pre) (nth 2 sum))
-               (map)
+         (ps (if (or (null pre) (nth 2 sum)) (map)
                (xa-air-opt-licm-inv-params (xa-air-blk-params hblk) 0 latch-args pre-args entry-p pre blocks blkidx preds-m idom valtbl (map)))))
     (list body bids (if (nth 2 sum) nil pre) ps (nth 0 sum) (nth 1 sum) (nth 3 sum) (nth 4 sum))))
 ;; True when the preheader's terminator is an unconditional `jump` (so its only successor is the header).
@@ -748,17 +748,19 @@
 ;; Converts a vector to a list.
 (def xa-air-opt-licm-vec-to-list (v (i i64) acc)
   (if (fx< i 0) acc (xa-air-opt-licm-vec-to-list v (fx- i 1) (cons (vec-ref v i) acc))))
-;; Full LICM analysis and rewrite of a multi-block function with optional opt-notes (`on-p`), skipping acyclic CFGs before `idom`.
+;; Full LICM analysis and rewrite of a multi-block function with optional opt-notes (`on-p`), skipping acyclic CFGs before `idom`;
+;; backedge discovery reads the checked Euler dominance of the function's revision-0 `'normal` `cfg-ctx` (O(1) queries).
 (def- xa-air-opt-licm-run-on (fn blocks blkidx valtbl on-p)
   (let* ((nb (vec-len blocks)) (pri (xa-air-opt-pri-if-cyclic blocks blkidx)))
     (if (null pri)
       (xa-on-ret fn nil on-p)
-      (let* ((pv (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
-             (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
+      (let* ((pv (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)) (rn (nth 3 pri))
+             (cx (xa-dense-cfg-ctx-with-dom (xa-dense-cfg-ctx-new (xa-air-fn-name fn) 'normal (cons rpo rn))
+                   (xa-air-dense-dom-euler idom nb 0)))
+             (hm (xa-air-opt-licm-backedges rpo blocks blkidx (cdr (xa-dense-cfg-ctx-dom cx blocks blkidx)) (map))))
         (if (fx= (map-len hm) 0)
           (xa-on-ret fn nil on-p)
-          (let* ((preds-m (if (vecp pv) (xa-air-opt-pv-to-map pv 0 nb (map)) pv))
-                 (rn (xa-air-opt-build-rpo-num rpo 0 (map)))
+          (let* ((preds-m pv)
                  (at (xa-air-fn-attrs fn))
                  (sv (or (xa-air-v-has-attr-p at "sv-nomv")
                          (and (xa-air-v-has-attr-p at "tgt-a64") (xa-air-v-has-attr-p at "sv-nomv-a64"))))
@@ -922,7 +924,7 @@
 (def- xa-air-opt-licm-lv-split (ss body in-p acc)
   (cond
     ((null ss) acc)
-    ((eq (has body (car ss)) in-p) (xa-air-opt-licm-lv-split (cdr ss) body in-p (cons (car ss) acc)))
+    ((eq (xa-air-opt-licm-body-has-p body (car ss)) in-p) (xa-air-opt-licm-lv-split (cdr ss) body in-p (cons (car ss) acc)))
     (t (xa-air-opt-licm-lv-split (cdr ss) body in-p acc))))
 ;; Liveness summaries of the body blocks `bids` (map id -> summary), plus the exit blocks' read-before-definition
 ;; sets under 'exit keys (map id -> uses), one level of the code after the loop.
@@ -2996,4 +2998,3 @@
                                   (ts (xa-air-v-edges-to-succs tedges nil)))
                              (if (null it-eds) ts (xa-air-v-dedup-ints (xa-append-fast ts (reverse it-eds))))))))
              (xa-air-opt-pri-pc-loop-v blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc) (xa-air-opt-add-preds-v b succs pv) (if (null term) pc0 (xa-air-opt-dp-pc-term-v term blkidx pc0)) saw1)))))))
-

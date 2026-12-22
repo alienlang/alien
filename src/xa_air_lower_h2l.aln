@@ -2036,25 +2036,36 @@
     m
     (let* ((b (car rpo)) (d (i64-vec-ref idv b)))
       (xa-air-opt-idom-d-tomap (cdr rpo) idv (if (fx>= d 0) (put m b d) m)))))
-;; Computes the exact CHK immediate-dominator table directly as a dense `!i64-vec` (`idv[b] = idom(b)` or `-1`).
-(def xa-air-opt-idom-dense-pv-v (rpo (pv vec) (nb i64) rnv) -> !i64-vec
+;; Computes the exact CHK immediate-dominator table directly as a dense `!i64-vec` (`nb + 2 <= xa-dense-mut-cap`),
+;; falling back to map-based `xa-air-v-compute-idom-loop` when `nb + 2` exceeds the Stage-0 or native cap.
+(def xa-air-opt-idom-dense-pv-v (rpo (pv vec) (nb i64) rnv)
   (cond
+    ((fx<= nb 0) (i64-vec-make 0 0))
+    ((not (xa-dense-idom-ok-p nb))
+     (xa-air-v-compute-idom-loop rpo (xa-air-opt-pv-to-map pv 0 nb (map)) (put (map) 0 0)
+       (if (mapp rnv) rnv (xa-air-opt-build-rpo-num rpo 0 (map)))))
     ((null rpo) (i64-vec-make (fx+ nb 2) -1))
     ((and (null (cdr rpo)) (fx= (car rpo) 0)) (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0))
     (t (xa-air-opt-idom-d-fix rpo pv nb (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0) rnv))))
 ;; Computes the exact CHK immediate-dominator map directly from dense predecessor vector `pv` (zero `preds-m` copy).
-(def xa-air-opt-idom-dense-pv (rpo (pv vec) (nb i64) rnv) -> !map
+(def xa-air-opt-idom-dense-pv (rpo (pv vec) (nb i64) rnv)
   (cond
     ((null rpo) (map))
     ((and (null (cdr rpo)) (fx= (car rpo) 0)) (put (map) 0 0))
+    ((not (xa-dense-idom-ok-p nb))
+     (xa-air-v-compute-idom-loop rpo (xa-air-opt-pv-to-map pv 0 nb (map)) (put (map) 0 0)
+       (if (mapp rnv) rnv (xa-air-opt-build-rpo-num rpo 0 (map)))))
     (t
      (let (((idv !i64-vec) (xa-air-opt-idom-d-fix rpo pv nb (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0) rnv)))
        (xa-air-opt-idom-d-tomap rpo idv (map))))))
 ;; Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
-(def xa-air-opt-idom-dense (rpo preds-m (nb i64) rnv) -> !map
+(def xa-air-opt-idom-dense (rpo preds-m (nb i64) rnv)
   (cond
     ((null rpo) (map))
     ((and (null (cdr rpo)) (fx= (car rpo) 0)) (put (map) 0 0))
+    ((not (xa-dense-idom-ok-p nb))
+     (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0)
+       (if (mapp rnv) rnv (xa-air-opt-build-rpo-num rpo 0 (map)))))
     (t (xa-air-opt-idom-dense-pv rpo (xa-air-opt-idom-pv-loop preds-m 0 nb (xa-air-mk-vec-fill nb nil)) nb rnv))))
 ;; True when every successor in `ss` has strictly greater RPO rank than `ru`.
 (def- xa-air-wproof-dag-succs-p (ss (ru i64) (rnv i64-vec)) -> bool
@@ -2081,7 +2092,7 @@
     (if (fx> nb (xa-air-opt-dense-cap))
       (let* ((cr (xa-air-opt-blks-cfg-rpo blocks blkidx)) (preds (nth 2 (nth 0 cr))))
         (vec fn blocks valtbl subst lenof preds (nth 1 cr) (nth 3 cr) -1 (map)
-          (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil)) nil))
+          (xa-air-wproof-succs-tbl preds nb) nil))
       (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb))
              (sp (xa-air-opt-pri-loop blocks (fx- nb 1) blkidx has-hnd nil (map)))
              (preds (cdr sp))

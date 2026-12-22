@@ -2952,7 +2952,7 @@
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)) (at (xa-air-fn-attrs fn)))
     (if (or (not (xa-air-opt-loop-enabled-p fn)) (fx< nb 4) (xa-air-v-has-attr-p at "tgt-wasm") (xa-air-v-has-attr-p at "opt-size")
             (not (xa-air-r2-has-lh-p blks 0 nb)) (not (xa-air-r5ss-has-sel-p blks 0 nb 0)) (not (xa-air-r4-no-reg-p blks 0 nb))) (list fn nil nil nil nil)
-      (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)))
+      (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri-iv blks bi)) (rpo (nth 1 pri)))
         (if (not (fx= (xa-list-len rpo) nb)) (list fn pri nil nil nil)
           (let* ((def-m (xa-air-r4d3-all-defs blks 0 nb (map))) (lm (xa-air-r2h-vlen-rpo rpo blks def-m vt (map)))
                  (sat-m (if (fx= (map-len lm) 0) nil (xa-air-r5ss-sat-blks blks 0 nb def-m lm (map))))
