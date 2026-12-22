@@ -2,6 +2,8 @@
 ;;; for `audio_rt.nodes_*` and `audio_rt.opus_dsp_kernels`. Pure (`--caps none --strict-types`).
 (module audio_rt.fft_common
   (export
+    kf32 kf32x4 ki32 safe-f safe-v4 safe-t denan clamp-f clamp-guard-f ld-param fmac-f32 fmac-v4 hsum4
+    vf-list vi-list
     make-regions fmac tw-vec-loop tw-radix-loop emit-cmul-v4 emit-r4-finish scale-clamp-s16 emit-log10
     concat-stmts build-slide4-body)
 
@@ -11,7 +13,64 @@
   (import ml.math_pure :as mp)
 
   ;; Exact f32 constant expression from an f64 literal.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+  (def kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Exact `TF32x4` splat constant expression from an f64 literal.
+  (def kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+
+  ;; Constant `TI32` expression.
+  (def ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Guarded + denormal-flushed scalar f32 expression (`safe32`).
+  (def safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Guarded + denormal-flushed `TF32x4` expression (`safe32`).
+  (def safe-v4 ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kf32x4 0.0))))
+
+  ;; Guarded + denormal-flushed scalar f32 or `TF32x4` expression.
+  (def safe-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
+    (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u (if (equal ty (ir/TF32x4)) (kf32x4 0.0) (kf32 0.0)))))
+
+  ;; Replace NaN with `fb` while preserving finite and infinite values for clamping.
+  (def denan ((x ir/Expr) (fb ir/Expr)) -> ir/Expr
+    (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FEq) (ir/TF32) x x) x fb))
+
+  ;; Clamp scalar f32 `x` (with NaN fallback `fb` via `denan`) to `[lo, hi]`.
+  (def clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
+    (let ((f32 (ir/TF32)))
+      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan x (kf32 fb)) (kf32 lo)) (kf32 hi))))
+
+  ;; Clamp scalar f32 `x` (with non-finite fallback `fb` via `XGuard`) to `[lo, hi]`.
+  (def clamp-guard-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
+    (let ((f32 (ir/TF32)))
+      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 x (kf32 fb)) (kf32 lo)) (kf32 hi))))
+
+  ;; Load parameter `pid` from `"g_params"`.
+  (def ld-param ((pid i64)) -> ir/Expr (ir/XLoad (ir/TF32) "g_params" (ir/IConst pid)))
+
+  ;; Fused/unfused scalar f32 multiply-add (`a * b + c`).
+  (def fmac-f32 ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused (ir/XFma (ir/TF32) a b c) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
+
+  ;; Fused/unfused `TF32x4` multiply-add (`a * b + c`).
+  (def fmac-v4 ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (let ((v4 (ir/TF32x4)))
+      (if fused (ir/XFma v4 a b c) (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FMul) v4 a b) c))))
+
+  ;; Exact binary-tree horizontal sum of 4 lanes of `TF32x4` variable `vn`.
+  (def hsum4 ((vn str)) -> ir/Expr
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)))
+      (ir/XFBin (ir/FAdd) f32
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XVar vn)) (ir/XExtract v4 1 (ir/XVar vn)))
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 2 (ir/XVar vn)) (ir/XExtract v4 3 (ir/XVar vn))))))
+
+  ;; Convert f64 list into `ev/Val` f32 list (tail-recursive with accumulator `acc`).
+  (def vf-list ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (vf-list (cdr xs) (cons (ev/VF (fe/f32-round (car xs))) acc))))
+
+  ;; Convert i64 list into `ev/Val` i32 list (tail-recursive with accumulator `acc`).
+  (def vi-list ((xs (list i64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (vi-list (cdr xs) (cons (ev/VI (car xs)) acc))))
 
   ;; Tail-recursive accumulator helper for `make-regions`.
   (def- make-regions-acc ((el ir/Elem) (al i64) (kd ir/RKind) (owner str)
