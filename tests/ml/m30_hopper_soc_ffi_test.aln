@@ -153,11 +153,12 @@
              (eff-cf (if (null cf) (list "-O2") cf))
              (repo-root (if in-ext "../.." "."))
              (w2r (rb/emit-ptx-overlays-into repo-root tmp "common"))
-             (w2-ok (eq (car w2r) 'ok))
-             (w2-objs (if w2-ok (keep-non-flags (cdr w2r) nil) nil))
+             (w4r (if (eq (car w2r) 'ok) (rb/emit-ptx-overlays-into repo-root tmp "w4e") w2r))
+             (w2-ok (eq (car w4r) 'ok))
+             (w2-objs (if w2-ok (keep-non-flags (append (cdr w2r) (cdr w4r)) nil) nil))
              (c-defs (list "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
                            "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
-                           (cat "-I" ptx-dir) inc-ml))
+                           "-DALIEN_ML_HAVE_W4E_LEAVES" (cat "-I" ptx-dir) inc-ml))
              (hsoc-cmd (append cc-cmd
                                (append cppf
                                        (append eff-cf

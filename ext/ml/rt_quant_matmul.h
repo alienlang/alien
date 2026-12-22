@@ -24,6 +24,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,10 +86,63 @@ typedef struct {
     uint64_t lt_clock;
 } RtQuantMatmulState;
 
+typedef struct {
+    uint64_t present;
+    uint64_t dtype;
+    int64_t numel;
+    uint64_t flags;
+} W4dQmSlot;
+
+typedef struct {
+    uint64_t mode;
+    int64_t m;
+    int64_t n;
+    int64_t k;
+    uint64_t out_dt;
+    uint64_t st_cuda;
+} W4dQmReq;
+
+typedef struct {
+    uint64_t mk;
+    uint64_t nk;
+    uint64_t mn;
+    uint64_t gx;
+    uint64_t gy;
+    uint64_t dq_gx;
+} W4dQmPlan;
+
+_Static_assert(sizeof(W4dQmSlot) == 32 && offsetof(W4dQmSlot, present) == 0 && offsetof(W4dQmSlot, dtype) == 8 &&
+               offsetof(W4dQmSlot, numel) == 16 && offsetof(W4dQmSlot, flags) == 24, "W4dQmSlot layout");
+_Static_assert(sizeof(W4dQmReq) == 48 && offsetof(W4dQmReq, mode) == 0 && offsetof(W4dQmReq, m) == 8 &&
+               offsetof(W4dQmReq, n) == 16 && offsetof(W4dQmReq, k) == 24 && offsetof(W4dQmReq, out_dt) == 32 &&
+               offsetof(W4dQmReq, st_cuda) == 40, "W4dQmReq layout");
+_Static_assert(sizeof(W4dQmPlan) == 48 && offsetof(W4dQmPlan, mk) == 0 && offsetof(W4dQmPlan, nk) == 8 &&
+               offsetof(W4dQmPlan, mn) == 16 && offsetof(W4dQmPlan, gx) == 24 && offsetof(W4dQmPlan, gy) == 32 &&
+               offsetof(W4dQmPlan, dq_gx) == 40, "W4dQmPlan layout");
+_Static_assert(DT_F32 == 0 && DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9, "QM RtDtype pin");
+
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
+extern int64_t w4d_qm_parse_mode(const uint8_t *s, int64_t len);
+extern int64_t w4d_qm_validate_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
+                                  uint8_t *out, int64_t olen);
+extern int64_t w4d_qm_lt_plan(int64_t m, int64_t n, int64_t k, int64_t aq_ptr, int64_t wq_ptr);
+extern int64_t w4d_qm_lru_pick(const uint8_t *stamps, int64_t slen, int64_t count);
+extern int64_t w4d_qm_align256(int64_t need);
+#endif
+
 /* Parses a QUANT_MATMUL mode token ("w8a16", "w8a8"/"w8a8_static", "w8a8_dyn"/"w8a8_dynamic"). */
 static inline bool rt_qm_parse_mode(const char *s, uint32_t *out_mode) {
     if (!s || !out_mode) return false;
-    if (strcmp(s, "w8a16") == 0) { *out_mode = RT_QM_MODE_W8A16; return true; }
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
+    int64_t m = w4d_qm_parse_mode((const uint8_t *)s, (int64_t)strlen(s));
+    if (m < 0) return false;
+    *out_mode = (uint32_t)m;
+    return true;
+#else
+    if (strcmp(s, "w8a16") == 0) {
+        *out_mode = RT_QM_MODE_W8A16;
+        return true;
+    }
     if (strcmp(s, "w8a8") == 0 || strcmp(s, "w8a8_static") == 0) {
         *out_mode = RT_QM_MODE_W8A8_STATIC;
         return true;
@@ -98,14 +152,7 @@ static inline bool rt_qm_parse_mode(const char *s, uint32_t *out_mode) {
         return true;
     }
     return false;
-}
-
-/* Overflow-checked non-negative int64 multiplication. */
-static inline bool rt_qm_mul_i64(int64_t a, int64_t b, int64_t *out) {
-    if (a < 0 || b < 0) return false;
-    if (a > 0 && b > INT64_MAX / a) return false;
-    *out = a * b;
-    return true;
+#endif
 }
 
 /* Loads one F32, F16, or BF16 activation element from a CPU slot buffer as float. */
@@ -251,6 +298,7 @@ static inline bool rt_qm_is_per_thread_stream(const RtState *st) {
     return st && st->is_cuda && ((uintptr_t)st->cu.stream == (uintptr_t)2u);
 }
 
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
 /* Returns the per-stream scratch record for st->cu.stream, evicting LRU after quiescing on churn. */
 static RtQmStreamWs *rt_qm_stream_ws(RtState *st, RtQuantMatmulState *qs) {
     CUstream stream = st->cu.stream;
@@ -264,10 +312,11 @@ static RtQmStreamWs *rt_qm_stream_ws(RtState *st, RtQuantMatmulState *qs) {
     if (qs->n_sw < RT_QM_MAX_STREAMS) {
         sw = &qs->sw[qs->n_sw++];
     } else {
-        int oldest = 0;
-        for (int i = 1; i < qs->n_sw; ++i) {
-            if (qs->sw[i].used < qs->sw[oldest].used) oldest = i;
+        uint64_t stamps[RT_QM_MAX_STREAMS];
+        for (int i = 0; i < qs->n_sw; ++i) {
+            stamps[i] = qs->sw[i].used;
         }
+        int oldest = (int)w4d_qm_lru_pick((const uint8_t *)stamps, (int64_t)sizeof(stamps), qs->n_sw);
         sw = &qs->sw[oldest];
         if (sw->aq_buf) (void)rt_cuda_free_quiesced(st, sw->aq_buf);
         if (sw->as_buf) (void)rt_cuda_free_quiesced(st, sw->as_buf);
@@ -285,8 +334,7 @@ static bool rt_qm_ensure_buf(RtState *st, CUdeviceptr *buf, size_t *cap, size_t 
     if (need == 0) return true;
     if (*cap >= need && *buf != 0) return true;
     if (rt_qm_stream_is_capturing(st)) return rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "QUANT_MATMUL %s scratch cannot grow during CUDA Graph capture", label);
-    size_t alloc_b = (need + 255u) & ~(size_t)255u;
-    if (alloc_b < need) alloc_b = need;
+    size_t alloc_b = (size_t)w4d_qm_align256((int64_t)need);
     CUdeviceptr p = 0;
     CUresult r = rt_cuda_mem_alloc_cap_safe(st, &p, alloc_b);
     r = rt_cuda_retry_oom(st, &p, alloc_b, r);
@@ -297,6 +345,7 @@ static bool rt_qm_ensure_buf(RtState *st, CUdeviceptr *buf, size_t *cap, size_t 
     st->cuda_allocs++;
     return true;
 }
+#endif
 
 /* Preloads the quant matmul PTX module before CUDA Graph capture begins. */
 static void rt_quant_matmul_prepare_capture(RtState *st) {
@@ -305,6 +354,7 @@ static void rt_quant_matmul_prepare_capture(RtState *st) {
     (void)rt_qm_ensure_cuda(st, ec, eb, sizeof(eb));
 }
 
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
 /* Returns true when st->cublaslt has a live handle and every symbol required for INT8 matmul. */
 static bool rt_qm_lt_ready(const struct RtCublasLt *lt) {
     return lt && lt->handle && lt->op_create && lt->op_set && lt->op_destroy &&
@@ -318,10 +368,11 @@ static int rt_qm_try_cublaslt_w8a8(RtState *st, RtQuantMatmulState *qs,
                                    CUdeviceptr aq_ptr, CUdeviceptr wq_ptr,
                                    CUdeviceptr as_ptr, CUdeviceptr ws_ptr,
                                    CUdeviceptr bias_ptr, CUdeviceptr out_ptr,
-                                   int m, int n, int k, uint32_t as_len, uint32_t out_dt,
+                                   int m, int n, int k, uint32_t as_len, uint32_t out_dt, uint64_t dq_gx,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_mock || rt_qm_stream_is_capturing(st) || rt_qm_is_per_thread_stream(st)) return 0;
-    if ((k & 3) != 0 || (n & 3) != 0 || m < 16 || ((aq_ptr | wq_ptr) & 15u) != 0) return 0;
+    size_t i32_bytes = (size_t)w4d_qm_lt_plan(m, n, k, (int64_t)aq_ptr, (int64_t)wq_ptr);
+    if (i32_bytes == 0u) return 0;
     if (!st->cublaslt) {
         char lteb[256] = {0};
         (void)rt_cublaslt_init(st, lteb, sizeof(lteb));
@@ -329,21 +380,26 @@ static int rt_qm_try_cublaslt_w8a8(RtState *st, RtQuantMatmulState *qs,
     struct RtCublasLt *lt = st->cublaslt;
     if (!rt_qm_lt_ready(lt)) return 0;
 
-    uint64_t mn = (uint64_t)m * (uint64_t)n;
-    if (mn > (UINT64_MAX / 4u)) return 0;
-    size_t i32_bytes = (size_t)(mn * 4u);
-
-    RtQmLtEntry *hit = NULL, *oldest = &qs->lt_cache[0];
+    RtQmLtEntry *hit = NULL;
+    uint64_t lt_stamps[RT_QM_LT_CACHE];
     for (int i = 0; i < RT_QM_LT_CACHE; ++i) {
         RtQmLtEntry *e = &qs->lt_cache[i];
-        if (e->used && e->m == m && e->n == n && e->k == k) { hit = e; break; }
-        if (e->used < oldest->used) oldest = e;
+        lt_stamps[i] = e->used;
+        if (e->used && e->m == m && e->n == n && e->k == k) {
+            hit = e;
+            break;
+        }
     }
     if (!hit) {
+        int oi = (int)w4d_qm_lru_pick((const uint8_t *)lt_stamps, (int64_t)sizeof(lt_stamps), RT_QM_LT_CACHE);
+        RtQmLtEntry *oldest = &qs->lt_cache[oi];
         RtQmLtEntry fresh;
         memset(&fresh, 0, sizeof(fresh));
-        fresh.m = m; fresh.n = n; fresh.k = k;
-        int32_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        fresh.m = m;
+        fresh.n = n;
+        fresh.k = k;
+        int32_t ta = CUBLAS_OP_T;
+        int32_t tb = CUBLAS_OP_N;
         cublasStatus_t cst = lt->op_create(&fresh.op, CUBLAS_COMPUTE_32I, CUDA_R_32I);
         if (cst == CUBLAS_STATUS_SUCCESS) cst = lt->op_set(fresh.op, RT_LT_DESC_TRANSA, &ta, sizeof(ta));
         if (cst == CUBLAS_STATUS_SUCCESS) cst = lt->op_set(fresh.op, RT_LT_DESC_TRANSB, &tb, sizeof(tb));
@@ -396,13 +452,19 @@ static int rt_qm_try_cublaslt_w8a8(RtState *st, RtQuantMatmulState *qs,
     if (cst != CUBLAS_STATUS_SUCCESS) return 0; /* Fall back cleanly to dp4a PTX kernel. */
     st->cublas_calls++;
 
-    uint32_t um = (uint32_t)m, un = (uint32_t)n;
-    uint64_t gx64 = (mn + 255u) / 256u;
-    if (gx64 == 0u || gx64 > 0x7fffffffULL) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL dequant grid overflow"); return -1; }
+    uint32_t um = (uint32_t)m;
+    uint32_t un = (uint32_t)n;
+    if (dq_gx == 0u || dq_gx > 0x7fffffffULL) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL dequant grid overflow");
+        return -1;
+    }
     void *params[] = { &sw->i32_buf, &as_ptr, &ws_ptr, &bias_ptr, &out_ptr, &um, &un, &as_len, &out_dt };
-    CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_DEQUANT], (unsigned)gx64, 1u, 1u, 256u, 1u, 1u, 0u,
+    CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_DEQUANT], (unsigned)dq_gx, 1u, 1u, 256u, 1u, 1u, 0u,
                                        st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL dequant launch failed: %d", (int)r); return -1; }
+    if (r != CUDA_SUCCESS) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL dequant launch failed: %d", (int)r);
+        return -1;
+    }
     st->cuda_launches++;
     return 1;
 }
@@ -523,13 +585,15 @@ static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *s
                             uint32_t mode, const RtSlot *sa, const RtSlot *sw,
                             const RtSlot *sws, const RtSlot *sas, const RtSlot *sbias,
                             const RtSlot *out, int64_t m, int64_t n, int64_t k,
-                            char *errcode, char *errbuf, size_t errsz) {
-    uint32_t um = (uint32_t)m, un = (uint32_t)n, uk = (uint32_t)k;
+                            const W4dQmPlan *pl, char *errcode, char *errbuf, size_t errsz) {
+    uint32_t um = (uint32_t)m;
+    uint32_t un = (uint32_t)n;
+    uint32_t uk = (uint32_t)k;
     uint32_t a_dt = (uint32_t)sa->dtype;
     uint32_t out_dt = (uint32_t)out->dtype;
     CUdeviceptr bias_ptr = sbias ? sbias->dev_ptr : 0;
-    unsigned gx = (unsigned)((un + 15u) / 16u);
-    unsigned gy = (unsigned)((um + 15u) / 16u);
+    unsigned gx = (unsigned)pl->gx;
+    unsigned gy = (unsigned)pl->gy;
 
     if (mode == RT_QM_MODE_W8A16) {
         CUdeviceptr pa = sa->dev_ptr, pw = sw->dev_ptr, pws = sws->dev_ptr, pout = out->dev_ptr;
@@ -562,7 +626,7 @@ static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *s
     }
 
     int lt_res = rt_qm_try_cublaslt_w8a8(st, qs, aq_ptr, sw->dev_ptr, as_ptr, sws->dev_ptr,
-                                         bias_ptr, out->dev_ptr, (int)m, (int)n, (int)k, as_len, out_dt,
+                                         bias_ptr, out->dev_ptr, (int)m, (int)n, (int)k, as_len, out_dt, pl->dq_gx,
                                          errcode, errbuf, errsz);
     if (lt_res != 0) return lt_res > 0;
 
@@ -574,44 +638,7 @@ static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *s
     st->cuda_launches++;
     return true;
 }
-
-/* Rejects mmap, KV-pool, Metal, and backend-mismatched slots uniformly across FFI, RPC, and plans. */
-static bool rt_qm_check_slot(const RtState *st, const RtSlot *s, const char *name,
-                             char *errcode, char *errbuf, size_t errsz) {
-    if (!s) return true;
-    if (s->is_mmap || s->is_kv_pool || s->is_metal) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL %s cannot be mmap, kv_pool, or Metal tensor", name);
-    if (s->is_cuda != st->is_cuda) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL %s backend mismatch", name);
-    return true;
-}
-
-/* Validates mode-specific operand dtypes and element counts for QUANT_MATMUL. */
-static bool rt_qm_validate_operands(uint32_t mode, const RtSlot *sa, const RtSlot *sw,
-                                    const RtSlot *sws, const RtSlot *sas, const RtSlot *sbias,
-                                    int64_t m, int64_t n, int64_t mk, int64_t nk, RtDtype out_dtype,
-                                    char *errcode, char *errbuf, size_t errsz) {
-    if (sw->dtype != DT_U8 || sw->numel != nk) {
-        strcpy(errcode, "ERR_SHAPE");
-        snprintf(errbuf, errsz, "QUANT_MATMUL W must be u8[N*K] (expected %" PRId64 ", got dtype=%d numel=%" PRId64 ")",
-                 nk, (int)sw->dtype, sw->numel);
-        return false;
-    }
-    if (sws->dtype != DT_F32 || sws->numel != n) return rt_op_errf(errcode, errbuf, errsz, "ERR_SHAPE", "QUANT_MATMUL w_scale must be f32[N]");
-    if (sbias && (sbias->dtype != DT_F32 || sbias->numel != n)) return rt_op_errf(errcode, errbuf, errsz, "ERR_SHAPE", "QUANT_MATMUL bias must be f32[N]");
-    if (mode == RT_QM_MODE_W8A16) {
-        if ((sa->dtype != DT_F32 && sa->dtype != DT_F16 && sa->dtype != DT_BF16) || sa->numel != mk) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a16 A must be f32/f16/bf16[M*K]");
-        if (sas != NULL) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL w8a16 does not accept a_scale");
-        if (out_dtype != DT_F32 && out_dtype != DT_F16 && out_dtype != DT_BF16) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a16 out_dtype must be f32, f16, or bf16");
-    } else if (mode == RT_QM_MODE_W8A8_STATIC) {
-        if (sa->dtype != DT_U8 || sa->numel != mk) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8 A must be u8[M*K]");
-        if (!sas || sas->dtype != DT_F32 || (sas->numel != m && sas->numel != 1)) return rt_op_errf(errcode, errbuf, errsz, "ERR_SHAPE", "QUANT_MATMUL w8a8 a_scale must be f32[M] or f32[1]");
-        if (out_dtype != DT_F32 && out_dtype != DT_BF16) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8 out_dtype must be f32 or bf16");
-    } else {
-        if ((sa->dtype != DT_F32 && sa->dtype != DT_F16 && sa->dtype != DT_BF16) || sa->numel != mk) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8_dyn A must be f32/f16/bf16[M*K]");
-        if (sas != NULL) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL w8a8_dyn does not accept a_scale");
-        if (out_dtype != DT_F32 && out_dtype != DT_BF16) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8_dyn out_dtype must be f32 or bf16");
-    }
-    return true;
-}
+#endif
 
 /* Unified entrypoint for FFI, RPC, BATCH, and compiled PLAN_RUN (POP_QUANT_MATMUL). */
 static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
@@ -621,26 +648,69 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
                                uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!st || !out_h) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL invalid state or output pointer");
     *out_h = 0;
-    if (mode > RT_QM_MODE_W8A8_DYNAMIC) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL unknown mode %u", mode);
-    int64_t k_max = (mode == RT_QM_MODE_W8A16) ? RT_QM_MAX_K : RT_QM_MAX_K_S8;
-    if (m <= 0 || n <= 0 || k <= 0 || m > RT_QM_MAX_MN || n > RT_QM_MAX_MN || k > k_max) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "QUANT_MATMUL dims (%" PRId64 ", %" PRId64 ", %" PRId64 ") out of range", m, n, k);
-        return false;
+#ifndef ALIEN_ML_HAVE_W4D_LEAVES
+    (void)mode;
+    (void)sa;
+    (void)sw;
+    (void)sws;
+    (void)sas;
+    (void)sbias;
+    (void)m;
+    (void)n;
+    (void)k;
+    (void)out_dtype;
+    return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "QUANT_MATMUL requires -DALIEN_ML_HAVE_W4D_LEAVES");
+#else
+    const RtSlot *sarr[5] = { sa, sw, sws, sas, sbias };
+    W4dQmSlot sm[5];
+    memset(sm, 0, sizeof(sm));
+    for (int i = 0; i < 5; ++i) {
+        if (!sarr[i]) continue;
+        sm[i].present = 1u;
+        sm[i].dtype = (uint64_t)sarr[i]->dtype;
+        sm[i].numel = sarr[i]->numel;
+        sm[i].flags = (sarr[i]->is_mmap ? 1u : 0u) |
+                      (sarr[i]->is_kv_pool ? 2u : 0u) |
+                      (sarr[i]->is_metal ? 4u : 0u) |
+                      (sarr[i]->is_cuda ? 8u : 0u);
     }
-    int64_t mk = 0, nk = 0, mn = 0;
-    if (!rt_qm_mul_i64(m, k, &mk) || !rt_qm_mul_i64(n, k, &nk) || !rt_qm_mul_i64(m, n, &mn)) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL dimension product overflow");
-    if (!sa || !sw || !sws) return rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "QUANT_MATMUL missing required input handle");
-    if (!rt_qm_check_slot(st, sa, "A", errcode, errbuf, errsz) ||
-        !rt_qm_check_slot(st, sw, "W", errcode, errbuf, errsz) ||
-        !rt_qm_check_slot(st, sws, "w_scale", errcode, errbuf, errsz) ||
-        !rt_qm_check_slot(st, sas, "a_scale", errcode, errbuf, errsz) ||
-        !rt_qm_check_slot(st, sbias, "bias", errcode, errbuf, errsz)) {
-        return false;
-    }
-    if (!rt_qm_validate_operands(mode, sa, sw, sws, sas, sbias, m, n, mk, nk, out_dtype,
-                                 errcode, errbuf, errsz)) {
-        return false;
+    W4dQmReq req = { (uint64_t)mode, m, n, k, (uint64_t)out_dtype, st->is_cuda ? 1u : 0u };
+    W4dQmPlan pl;
+    memset(&pl, 0, sizeof(pl));
+    int64_t vrc = w4d_qm_validate_op((const uint8_t *)&req, (int64_t)sizeof(req),
+                                     (const uint8_t *)sm, (int64_t)sizeof(sm),
+                                     (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (vrc != 0) {
+        static const char *const qm_err_codes[13] = {
+            "ERR_INVALID_ARG", "ERR_INVALID_ARG", "ERR_INVALID_ARG", "ERR_STALE_HANDLE",
+            "ERR_INVALID_ARG", "ERR_INVALID_ARG", "ERR_SHAPE", "ERR_SHAPE",
+            "ERR_SHAPE", "ERR_DTYPE", "ERR_INVALID_ARG", "ERR_DTYPE", "ERR_SHAPE"
+        };
+        static const char *const qm_err_msgs[13] = {
+            "QUANT_MATMUL unknown mode",
+            "QUANT_MATMUL dims out of range",
+            "QUANT_MATMUL dimension product overflow",
+            "QUANT_MATMUL missing required input handle",
+            "QUANT_MATMUL operand cannot be mmap, kv_pool, or Metal tensor",
+            "QUANT_MATMUL operand backend mismatch",
+            "QUANT_MATMUL W must be u8[N*K]",
+            "QUANT_MATMUL w_scale must be f32[N]",
+            "QUANT_MATMUL bias must be f32[N]",
+            "QUANT_MATMUL A dtype or shape mismatch",
+            "QUANT_MATMUL mode does not accept a_scale",
+            "QUANT_MATMUL unsupported out_dtype for mode",
+            "QUANT_MATMUL a_scale must be f32[M] or f32[1]"
+        };
+        int idx = (vrc <= -1 && vrc >= -13) ? (int)(-vrc - 1) : 0;
+        return rt_op_errf(errcode, errbuf, errsz, qm_err_codes[idx],
+                          "%s (M=%" PRId64 " N=%" PRId64 " K=%" PRId64 " out_dt=%d A:%d[%" PRId64 "] W:%d[%" PRId64
+                          "] ws:%d[%" PRId64 "] as:%d[%" PRId64 "] b:%d[%" PRId64 "])",
+                          qm_err_msgs[idx], m, n, k, (int)out_dtype,
+                          sa ? (int)sa->dtype : -1, sa ? sa->numel : -1,
+                          sw ? (int)sw->dtype : -1, sw ? sw->numel : -1,
+                          sws ? (int)sws->dtype : -1, sws ? sws->numel : -1,
+                          sas ? (int)sas->dtype : -1, sas ? sas->numel : -1,
+                          sbias ? (int)sbias->dtype : -1, sbias ? sbias->numel : -1);
     }
 
     RtQuantMatmulState *qs = NULL;
@@ -664,7 +734,7 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
         if (!qs) return false;
         if (mode == RT_QM_MODE_W8A8_DYNAMIC) {
             sw_ws = rt_qm_stream_ws(st, qs);
-            if (!rt_qm_ensure_buf(st, &sw_ws->aq_buf, &sw_ws->aq_cap, (size_t)mk, "aq",
+            if (!rt_qm_ensure_buf(st, &sw_ws->aq_buf, &sw_ws->aq_cap, (size_t)pl.mk, "aq",
                                   errcode, errbuf, errsz) ||
                 !rt_qm_ensure_buf(st, &sw_ws->as_buf, &sw_ws->as_cap, (size_t)m * 4u, "as",
                                   errcode, errbuf, errsz)) {
@@ -673,7 +743,7 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
         }
     }
 
-    int out_slot = rt_alloc_slot_ex(st, out_dtype, mn, false, out_h, errbuf, errsz);
+    int out_slot = rt_alloc_slot_ex(st, out_dtype, (int64_t)pl.mn, false, out_h, errbuf, errsz);
     if (out_slot < 0) {
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
@@ -683,7 +753,7 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
     bool ok;
     if (st->is_cuda) {
         ok = rt_qm_exec_cuda(st, qs, sw_ws, mode, sa, sw, sws, sas, sbias, out, m, n, k,
-                             errcode, errbuf, errsz);
+                             &pl, errcode, errbuf, errsz);
     } else {
         ok = rt_qm_exec_cpu(mode, sa, sw, sws, sas, sbias, out, m, n, k, errcode, errbuf, errsz);
     }
@@ -693,6 +763,7 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
         return false;
     }
     return true;
+#endif
 }
 
 #endif /* ALIEN_ML_RT_QUANT_MATMUL_H */

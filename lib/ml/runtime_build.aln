@@ -79,12 +79,14 @@
     (let ((e (if (stringp p) (hash-file-entry k (str p)) nil)))
       (if (stringp e) (cons (str e) acc) acc)))
 
-  ;; Hashes resolved real leaf toolchain binaries (alien, sibling/PATH compiler, sibling/PATH verifier).
+  ;; Hashes resolved real leaf toolchain binaries (alien, sibling/PATH/verifier-sibling compiler, sibling/PATH verifier).
   (def- leaf-tool-entries ((repo-root str)) -> (list str) (!fs-ro !exec)
-    (let* ((al (find-leaf-tool repo-root "alien"))
-           (ral (if (stringp al) (resolve-real-file (str al) 32) nil))
-           (rc (if (stringp ral) (resolve-leaf-bin ral repo-root (list "alien-compiler" "xa_stage2")) nil))
-           (rvf (resolve-leaf-bin ral repo-root (list "alien-ir-verify"))))
+    (let* ((al (find-leaf-tool repo-root "alien")) (ral (if (stringp al) (resolve-real-file (str al) 32) nil))
+           (rvf (resolve-leaf-bin ral repo-root (list "alien-ir-verify"))) (cns (list "alien-compiler" "xa_stage2"))
+           (rc (if (stringp ral)
+                 (or (resolve-leaf-bin ral repo-root cns)
+                     (if (stringp rvf) (probe-bin-names (sh/dirname (str rvf)) cns) nil))
+                 nil)))
       (cons-tool-entry "tool:alien" ral (cons-tool-entry "tool:compiler" rc (cons-tool-entry "tool:verifier" rvf nil)))))
 
   ;; True when environment variable k is set to "1".
@@ -114,11 +116,9 @@
 
   ;; Returns the first cpuinfo line listing CPU flags (x86 "flags", AArch64 "Features"), or "".
   (def- cpuinfo-flags-line ((lines (list str))) -> str
-    (cond
-      ((null lines) "")
-      ((or (s/starts-with (car lines) "flags") (s/starts-with (car lines) "Features"))
-       (car lines))
-      (t (cpuinfo-flags-line (cdr lines)))))
+    (cond ((null lines) "")
+          ((or (s/starts-with (car lines) "flags") (s/starts-with (car lines) "Features")) (car lines))
+          (t (cpuinfo-flags-line (cdr lines)))))
 
   ;; Fingerprints the host's ISA extensions to avoid reusing a native daemon that could SIGILL.
   (def- host-isa-tag () -> str !fs-ro
@@ -149,8 +149,8 @@
                        nil))
            (lib-deps (append base-deps ptx-deps))
            (mode-tag (cat (if asan-p
-                            "rt-v5:asan=1:no-recover:-march=native-ffp-contract=off"
-                            "rt-v5:asan=0:-O3-march=native-ffp-contract=off")
+                            "rt-v6:asan=1:no-recover:-march=native-ffp-contract=off"
+                            "rt-v6:asan=0:-O3-march=native-ffp-contract=off")
                           (if gen-ptx-p ":gen_ptx=1" ":gen_ptx=0")
                           (if gen-spirv-p ":gen_spirv=1" ":gen_spirv=0")
                           (if gen-msl-p ":gen_msl=1:" ":gen_msl=0:")
@@ -370,7 +370,7 @@
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir.
   (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((emit-script (sh/path-join repo-root "ext/ml/kernels/emit_ml_ptx.aln"))
-           (leaf-only-p (not (null (member only (list "w2" "w2only" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a" "w3" "w3a" "w3b" "w3c" "w3d")))))
+           (leaf-only-p (not (null (member only (list "w2" "w2only" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a" "w3" "w3a" "w3b" "w3c" "w3d" "w4" "w4d" "w4e" "w4-leaves")))))
            (ar (find-alien-run repo-root)))
       (cond
         ((and (not leaf-only-p) (not (sh/file-p emit-script)))

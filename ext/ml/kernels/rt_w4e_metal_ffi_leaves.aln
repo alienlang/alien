@@ -1,0 +1,872 @@
+;;; ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln -- Freestanding Typed Alien-S C-ABI leaf modules for:
+;;;   - ext/ml/rt_metal_dispatch.h (device-name parsing, verb lookup, 14-op validation/planning,
+;;;     3D copy bounds, embed ID checks, and bit-exact IEEE-754 f32<->f16 / embed CPU ops)
+;;;   - ext/ml/rt_ffi_jagged.h (format/slot/disjoint/CSR-offset-scan/grid/attn/bmm planners)
+;;;   - ext/ml/rt_cuda_sm90a_wgmma.h (smem/dim/jagged-attn/dense-bshd/grouped-gemm TMA planners)
+;;;   - ext/ml/rt_cuda_flash_b128.h (BF16/GQA-decode/FP8-fwd validation, overlap, retire-cap planners)
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --visibility hidden
+;;; (zero undefined symbols, zero relocations, zero libc calls, zero dynamic allocation).
+
+;; Returns the Typed Alien-S module forms for Metal dispatch, JBA FFI, SM90A WGMMA, and FlashB128 leaves.
+(def xa-w4e-metal-ffi-leaves-src ()
+  '(
+    ;; Shared 40-byte slot descriptor pinned by _Static_assert in C headers.
+    ;; flags: bit0=present, bit1=is_cuda, bit2=readonly_or_ext, bit3=is_mmap, bit4=is_kv_pool, bit5=in_use.
+    (struct-layout W4eSlot
+      (dev_ptr u64) (numel i64) (nbytes u64) (alloc_bytes u64) (dtype u32) (flags u32))
+
+    ;; RtMetalCopy3D layout (64 bytes, 8-byte aligned).
+    (struct-layout MtlCopy3D
+      (n0 u32) (n1 u32) (n2 u32) (pad u32)
+      (src_off u64) (src_s0 u64) (src_s1 u64)
+      (dst_off u64) (dst_s0 u64) (dst_s1 u64))
+
+    ;; Metal verb plan request (192 bytes: 24 x u64) and plan output (48 bytes: 6 x u64).
+    (struct-layout MtlPlanReq
+      (op u64) (dt u64)
+      (s0_id u64) (s1_id u64) (s2_id u64) (s3_id u64)
+      (s0_dt u64) (s1_dt u64) (s2_dt u64) (s3_dt u64)
+      (s0_n u64) (s1_n u64) (s2_n u64) (s3_n u64)
+      (p0 u64) (p1 u64) (p2 u64) (p3 u64) (p4 u64) (p5 u64) (p6 u64) (p7 u64) (p8 u64) (p9 u64))
+    (struct-layout MtlPlanOut
+      (n_a u64) (n_b u64) (n_c u64) (n_o u64) (aux0 u64) (aux1 u64))
+
+    ;; JBA CSR offset scan state (40 bytes) and attn/bmm request/output layouts.
+    (struct-layout JbaScan
+      (count i64) (total i64) (prev i64) (max_len i64) (is_first i64))
+    (struct-layout JbaAttnReq
+      (bwd i64) (in_fmt i64) (out_fmt i64) (h i64) (hkv i64) (d i64) (mode i64))
+    (struct-layout JbaBmmReq
+      (in_fmt i64) (out_fmt i64) (k i64) (n i64) (trans i64) (silu i64))
+    (struct-layout JbaPlanOut
+      (v0 i64) (v1 i64) (v2 i64) (err_slot i64))
+
+    ;; SM90A WGMMA request (144 bytes) and TMA/fallback plan output (144 bytes).
+    (struct-layout Sm90Req
+      (kind u64) (flags u64) (in_dt u64) (out_dt u64)
+      (p0 u64) (p1 u64) (p2 u64) (p3 u64) (p4 u64) (p5 u64) (p6 u64)
+      (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (d5 i64) (d6 i64))
+    (struct-layout Sm90Plan
+      (mode u64) (ti u64) (di u64) (tdt u64) (swz0 u64) (swz1 u64)
+      (gx u64) (gy u64) (bx u64) (smem u64) (fb_gx u64) (fb_gy u64) (fb_bx u64) (fb_smem u64)
+      (aux0 u64) (aux1 u64) (aux2 u64) (aux3 u64))
+
+    ;; FlashB128 BF16/GQA/FP8 request (112 bytes) and plan output (56 bytes).
+    (struct-layout Fb128Req
+      (mode i64) (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
+      (causal i64) (flags i64) (cc_maj i64) (ptr_or u64) (ptr_or2 u64) (has_lse i64) (has_vt i64))
+    (struct-layout Fb128Plan
+      (gx u64) (gy u64) (tgx u64) (tgz u64) (groups u64) (qn u64) (kn u64))
+
+    ;; -----------------------------------------------------------------------
+    ;; Shared trap-free unsigned arithmetic helpers
+    ;; -----------------------------------------------------------------------
+
+    ;; Shared pure-integer helpers spliced by build_fs_leaf_obj.aln (zero duplication, 0 UND).
+    ;; @fs-helpers: w4e_ udiv divides umul_le f16_to_f32_bits f32_to_f16
+
+    ;; Element byte width for RtDtype (0=f32,1=f64,2=i32,3=u32,4=i64,5=u64,6=bool,7=f16,8=bf16,9=u8).
+    (def- w4e_dt_width ((dt i64)) -> i64
+      (if (or (= dt 0) (or (= dt 2) (= dt 3))) (return 4))
+      (if (or (= dt 1) (or (= dt 4) (= dt 5))) (return 8))
+      (if (or (= dt 7) (= dt 8)) (return 2))
+      (if (or (= dt 6) (= dt 9)) (return 1))
+      (return 0))
+
+    ;; -----------------------------------------------------------------------
+    ;; Part A: rt_metal_dispatch.h freestanding leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Parses named --device value ("cpu"->0, "auto"->1, "cuda"->2, "metal"->3, "vulkan"->4) + optional :ordinal<=INT_MAX.
+    (def w4e_as_mtl_parse_dev ((s (slice u8)) (out_ord (slice u8 mut))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (< n 3) (< (len out_ord) 8)) (return -1))
+        (let ((id i64 -1) (plen i64 0) (b0 i64 (at s 0)) (b1 i64 (at s 1)) (b2 i64 (at s 2)))
+          (if (and (= b0 99) (and (= b1 112) (= b2 117))) (let () (set! id 0) (set! plen 3)))
+          (if (and (>= n 4) (and (= b0 97) (and (= b1 117) (and (= b2 116) (= (at s 3) 111)))))
+            (let () (set! id 1) (set! plen 4)))
+          (if (and (>= n 4) (and (= b0 99) (and (= b1 117) (and (= b2 100) (= (at s 3) 97)))))
+            (let () (set! id 2) (set! plen 4)))
+          (if (and (>= n 5) (and (= b0 109) (and (= b1 101) (and (= b2 116) (and (= (at s 3) 97) (= (at s 4) 108))))))
+            (let () (set! id 3) (set! plen 5)))
+          (if (and (>= n 6) (and (= b0 118) (and (= b1 117) (and (= b2 108)
+                   (and (= (at s 3) 107) (and (= (at s 4) 97) (= (at s 5) 110)))))))
+            (let () (set! id 4) (set! plen 6)))
+          (if (< id 0) (return -1))
+          (if (= n plen) (let () (put-u64! out_ord 0 0) (return id)))
+          (if (or (< id 2) (or (!= (at s plen) 58) (= (+ plen 1) n))) (return -1))
+          (let ((i i64 (+ plen 1)) (acc i64 0))
+            (while (< i n)
+              (let ((c i64 (at s i)))
+                (if (or (< c 48) (> c 57)) (return -1))
+                (set! acc (+ (* acc 10) (- c 48)))
+                (if (> acc 2147483647) (return -1)))
+              (set! i (+ i 1)))
+            (put-u64! out_ord 0 acc)
+            (return id)))))
+
+    ;; Sanitizes a NUL-terminated device name in place (bytes <= 32, > 126, or '=' become '_').
+    (def w4e_as_mtl_sanitize_name ((buf (slice u8 mut))) -> i64
+      (let ((n i64 (len buf)) (i i64 0))
+        (while (< i n)
+          (let ((c i64 (at buf i)))
+            (if (= c 0) (return i))
+            (if (or (<= c 32) (or (> c 126) (= c 61))) (put! buf i 95)))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Classifies MTL_<name> suffix into (expected_nargs << 8) | verb_id (0..13), or -1 if unknown.
+    (def w4e_as_mtl_verb_id ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (= n 3)
+          (if (and (= (at s 0) 65) (and (= (at s 1) 68) (= (at s 2) 68))) (return (bit-or (shl 4 8) 9))))
+        (if (= n 4)
+          (let ((w i64 (load-u32 s 0)))
+            (if (= w 1296909639) (return (bit-or (shl 9 8) 0)))  ;; GEMM
+            (if (= w 1447904583) (return (bit-or (shl 7 8) 1)))  ;; GEMV
+            (if (= w 1162891090) (return (bit-or (shl 9 8) 5)))  ;; ROPE
+            (if (= w 1095779411) (return (bit-or (shl 13 8) 8))) ;; SDPA
+            (if (= w 1414742339) (return (bit-or (shl 3 8) 11))) ;; CAST
+            (if (= w 1498435395) (return (bit-or (shl 11 8) 12))))) ;; COPY
+        (if (= n 5)
+          (if (and (= (load-u32 s 0) 1161973061) (= (at s 4) 68)) (return (bit-or (shl 6 8) 10)))) ;; EMBED
+        (if (= n 6)
+          (if (and (= (load-u32 s 0) 1195988819) (= (load-u16 s 4) 21836)) (return (bit-or (shl 4 8) 7)))) ;; SWIGLU
+        (if (= n 7)
+          (let ((w0 i64 (load-u32 s 0)) (w1 i64 (load-u16 s 4)) (b6 i64 (at s 6)))
+            (if (and (= w0 1314082130) (and (= w1 21071) (= b6 77))) (return (bit-or (shl 6 8) 4)))  ;; RMSNORM
+            (if (and (= w0 1413893971) (and (= w1 16717) (= b6 88))) (return (bit-or (shl 4 8) 6))))) ;; SOFTMAX
+        (if (= n 9)
+          (let ((w0 i64 (load-u64 s 0)) (b8 i64 (at s 8)))
+            (if (and (= w0 5567934988472498257) (= b8 86)) (return (bit-or (shl 6 8) 2)))  ;; Q8_0_GEMV
+            (if (and (= w0 6147222482426087763) (= b8 80)) (return (bit-or (shl 1 8) 13))))) ;; SIMDGROUP
+        (if (= n 11)
+          (if (and (= (load-u64 s 0) 5142884495302538321)
+                   (and (= (load-u16 s 8) 19781) (= (at s 10) 86)))
+            (return (bit-or (shl 7 8) 3)))) ;; Q4_G32_GEMV
+        (return -1)))
+
+    ;; Validates T token IDs (kind: 0=U32, 1=I32, 2=I64) in [0, vocab). Returns 1 valid, 0 invalid.
+    (def w4e_as_mtl_embed_ids_ok ((ids (slice u8)) (t_cnt i64) (vocab i64) (kind i64)) -> i64
+      (if (< t_cnt 0) (return 0))
+      (if (= t_cnt 0) (return 1))
+      (if (or (< vocab 0) (u> vocab 4294967295)) (return 0))
+      (let ((n i64 (len ids)) (idx i64 0))
+        (if (< n 0) (return 0))
+        (if (= kind 2)
+          (let ()
+            (if (u> t_cnt (shr n 3)) (return 0))
+            (while (< idx t_cnt)
+              (let ((v i64 (load-u64 ids (shl idx 3))))
+                (if (or (< v 0) (>= v vocab)) (return 0)))
+              (set! idx (+ idx 1)))
+            (return 1)))
+        (if (u> t_cnt (shr n 2)) (return 0))
+        (if (= kind 1)
+          (let ()
+            (while (< idx t_cnt)
+              (let ((v i64 (load-u32 ids (shl idx 2))))
+                (if (or (>= v 2147483648) (u>= v vocab)) (return 0)))
+              (set! idx (+ idx 1)))
+            (return 1)))
+        (while (< idx t_cnt)
+          (if (u>= (load-u32 ids (shl idx 2)) vocab) (return 0))
+          (set! idx (+ idx 1)))
+        (return 1)))
+
+    ;; Checks RtMetalCopy3D bounds, u64 overflows, and non-overlapping destination. Returns 0, -2, or -7.
+    (def w4e_as_mtl_copy3d_check ((c (slice u8)) (src_elems i64) (dst_elems i64)) -> i64
+      (if (< (len c) 64) (return -2))
+      (let ((n0 i64 (field-get MtlCopy3D n0 c 0))
+            (n1 i64 (field-get MtlCopy3D n1 c 0))
+            (n2 i64 (field-get MtlCopy3D n2 c 0))
+            (so i64 (field-get MtlCopy3D src_off c 0))
+            (ss0 i64 (field-get MtlCopy3D src_s0 c 0))
+            (ss1 i64 (field-get MtlCopy3D src_s1 c 0))
+            (dof i64 (field-get MtlCopy3D dst_off c 0))
+            (ds0 i64 (field-get MtlCopy3D dst_s0 c 0))
+            (ds1 i64 (field-get MtlCopy3D dst_s1 c 0)))
+        (if (or (= n0 0) (or (= n1 0) (= n2 0))) (return 0))
+        (if (or (u> n0 4294966783) (or (u> n1 4294966783) (u> n2 4294966783))) (return -7))
+        (if (or (!= (umulh (- n0 1) ss0) 0) (!= (umulh (- n1 1) ss1) 0)) (return -7))
+        (let* ((sa i64 (* (- n0 1) ss0)) (sb i64 (* (- n1 1) ss1))
+               (sl1 i64 (+ so sa)) (sl2 i64 (+ sl1 sb)) (sl3 i64 (+ sl2 (- n2 1))))
+          (if (or (u< sl1 so) (or (u< sl2 sl1) (u< sl3 sl2))) (return -7))
+          (if (u>= sl3 src_elems) (return -2)))
+        (if (or (!= (umulh (- n0 1) ds0) 0) (!= (umulh (- n1 1) ds1) 0)) (return -7))
+        (let* ((da i64 (* (- n0 1) ds0)) (db i64 (* (- n1 1) ds1))
+               (dl1 i64 (+ dof da)) (dl2 i64 (+ dl1 db)) (dl3 i64 (+ dl2 (- n2 1))))
+          (if (or (u< dl1 dof) (or (u< dl2 dl1) (u< dl3 dl2))) (return -7))
+          (if (u>= dl3 dst_elems) (return -2))
+          (if (and (> n1 1) (u< ds1 n2)) (return -2))
+          (if (and (> n0 1) (u< ds0 (+ db n2))) (return -2)))
+        (return 0)))
+
+    ;; Helper: verifies slot extent slot_n >= x * y without overflow (returns 1 ok, 0 fail).
+    (def- w4e_mtl_need ((slot_n i64) (x i64) (y i64)) -> i64
+      (if (or (< slot_n 0) (!= (umulh x y) 0)) (return 0))
+      (return (if (u>= slot_n (* x y)) 1 0)))
+
+    ;; Validates Metal verbs op in {0..7} (GEMM, GEMV, Q8, Q4, RMSNORM, ROPE, SOFTMAX, SWIGLU).
+    (def- w4e_mtl_plan_a ((op i64) (req (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((id0 i64 (field-get MtlPlanReq s0_id req 0)) (id1 i64 (field-get MtlPlanReq s1_id req 0))
+            (id2 i64 (field-get MtlPlanReq s2_id req 0)) (id3 i64 (field-get MtlPlanReq s3_id req 0))
+            (n0 i64 (field-get MtlPlanReq s0_n req 0)) (n1 i64 (field-get MtlPlanReq s1_n req 0))
+            (n2 i64 (field-get MtlPlanReq s2_n req 0)) (n3 i64 (field-get MtlPlanReq s3_n req 0))
+            (p0 i64 (field-get MtlPlanReq p0 req 0)) (p1 i64 (field-get MtlPlanReq p1 req 0))
+            (p2 i64 (field-get MtlPlanReq p2 req 0)) (p3 i64 (field-get MtlPlanReq p3 req 0)))
+        (if (= op 0) ;; GEMM: p0=M p1=N p2=K; dst=s2 vs s0,s1
+          (let ()
+            (if (or (= id2 id0) (= id2 id1)) (return -3))
+            (if (or (= (call-leaf w4e_mtl_need n0 p0 p2) 0)
+                    (or (= (call-leaf w4e_mtl_need n1 p2 p1) 0) (= (call-leaf w4e_mtl_need n2 p0 p1) 0))) (return -2))
+            (field-put! MtlPlanOut n_a out 0 (* p0 p2))
+            (field-put! MtlPlanOut n_b out 0 (* p2 p1))
+            (field-put! MtlPlanOut n_o out 0 (* p0 p1))
+            (return 0)))
+        (if (= op 1) ;; GEMV: p0=N p1=K; dst=s2 vs s0,s1
+          (let ()
+            (if (or (= id2 id0) (= id2 id1)) (return -3))
+            (if (or (= (call-leaf w4e_mtl_need n0 1 p1) 0)
+                    (or (= (call-leaf w4e_mtl_need n1 p0 p1) 0) (= (call-leaf w4e_mtl_need n2 1 p0) 0))) (return -2))
+            (field-put! MtlPlanOut n_a out 0 p1)
+            (field-put! MtlPlanOut n_b out 0 (* p0 p1))
+            (field-put! MtlPlanOut n_o out 0 p0)
+            (return 0)))
+        (if (= op 2) ;; Q8_0_GEMV: p0=N p1=K; dst=s3 vs s0,s1,s2
+          (let ()
+            (if (or (= id3 id0) (or (= id3 id1) (= id3 id2))) (return -3))
+            (if (or (= (call-leaf w4e_mtl_need n0 1 p1) 0)
+                    (or (= (call-leaf w4e_mtl_need n1 p0 p1) 0)
+                        (or (= (call-leaf w4e_mtl_need n2 1 p0) 0) (= (call-leaf w4e_mtl_need n3 1 p0) 0)))) (return -2))
+            (field-put! MtlPlanOut n_a out 0 p1) (field-put! MtlPlanOut n_b out 0 (* p0 p1))
+            (field-put! MtlPlanOut n_c out 0 p0) (field-put! MtlPlanOut n_o out 0 p0)
+            (return 0)))
+        (if (= op 3) ;; Q4_G32_GEMV: p0=N p1=K p2=gs; dst=s3 vs s0,s1,s2
+          (let ()
+            (if (or (= p2 0) (or (!= (bit-and p2 1) 0) (= (call-leaf w4e_divides p1 p2) 0))) (return -4))
+            (let ((ng i64 (call-leaf w4e_udiv p1 p2)) (hk i64 (shr p1 1)))
+              (if (or (= (call-leaf w4e_mtl_need n0 1 p1) 0)
+                      (or (= (call-leaf w4e_mtl_need n1 p0 hk) 0)
+                          (or (= (call-leaf w4e_mtl_need n2 p0 ng) 0) (= (call-leaf w4e_mtl_need n3 1 p0) 0)))) (return -2))
+              (if (or (= id3 id0) (or (= id3 id1) (= id3 id2))) (return -3))
+              (field-put! MtlPlanOut n_a out 0 p1) (field-put! MtlPlanOut n_b out 0 (* p0 hk))
+              (field-put! MtlPlanOut n_c out 0 (* p0 ng)) (field-put! MtlPlanOut n_o out 0 p0)
+              (return 0))))
+        (if (= op 4) ;; RMSNORM: p0=rows p1=D; optional w in s1 (id1!=0); dst=s2 vs s1
+          (let ()
+            (if (or (= (call-leaf w4e_mtl_need n0 p0 p1) 0)
+                    (or (= (call-leaf w4e_mtl_need n2 p0 p1) 0)
+                        (and (!= id1 0) (= (call-leaf w4e_mtl_need n1 1 p1) 0)))) (return -2))
+            (if (and (!= id1 0) (= id2 id1)) (return -3))
+            (if (or (= p0 0) (= p1 0)) (return 1))
+            (field-put! MtlPlanOut n_a out 0 (* p0 p1)) (field-put! MtlPlanOut n_b out 0 p1)
+            (field-put! MtlPlanOut n_o out 0 (* p0 p1))
+            (return 0)))
+        (if (= op 5) ;; ROPE: p0=rows p1=Sn p2=D p3=pos; dst=s3 vs s1,s2
+          (let ((ps i64 (+ p3 p1)) (hd i64 (shr p2 1)))
+            (if (or (= p1 0) (or (!= (bit-and p2 1) 0) (or (u< ps p3) (u> ps 4294966783)))) (return -4))
+            (if (or (= (call-leaf w4e_mtl_need n0 p0 p2) 0)
+                    (or (= (call-leaf w4e_mtl_need n3 p0 p2) 0)
+                        (or (= (call-leaf w4e_mtl_need n1 ps hd) 0) (= (call-leaf w4e_mtl_need n2 ps hd) 0)))) (return -2))
+            (if (or (= id3 id1) (= id3 id2)) (return -3))
+            (if (or (= p0 0) (= p2 0)) (return 1))
+            (field-put! MtlPlanOut n_a out 0 (* p0 p2)) (field-put! MtlPlanOut n_b out 0 (* p1 hd))
+            (field-put! MtlPlanOut aux0 out 0 (* p3 hd)) (field-put! MtlPlanOut n_o out 0 (* p0 p2))
+            (return 0)))
+        (if (= op 6) ;; SOFTMAX: p0=rows p1=D
+          (let ()
+            (if (or (= (call-leaf w4e_mtl_need n0 p0 p1) 0) (= (call-leaf w4e_mtl_need n1 p0 p1) 0)) (return -2))
+            (if (or (= p0 0) (= p1 0)) (return 1))
+            (field-put! MtlPlanOut n_a out 0 (* p0 p1)) (field-put! MtlPlanOut n_o out 0 (* p0 p1))
+            (return 0)))
+        (if (= op 7) ;; SWIGLU: p0=n
+          (let ()
+            (if (or (= (call-leaf w4e_mtl_need n0 1 p0) 0)
+                    (or (= (call-leaf w4e_mtl_need n1 1 p0) 0) (= (call-leaf w4e_mtl_need n2 1 p0) 0))) (return -2))
+            (field-put! MtlPlanOut n_a out 0 p0) (field-put! MtlPlanOut n_o out 0 p0)
+            (return 0)))
+        (return -2)))
+
+    ;; Validates Metal verbs op in {8..12} (SDPA, ADD, EMBED, CAST, COPY) and exec_compute op in {14, 15}.
+    (def- w4e_mtl_plan_b ((op i64) (req (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((id0 i64 (field-get MtlPlanReq s0_id req 0)) (id1 i64 (field-get MtlPlanReq s1_id req 0))
+            (id2 i64 (field-get MtlPlanReq s2_id req 0)) (id3 i64 (field-get MtlPlanReq s3_id req 0))
+            (dt0 i64 (field-get MtlPlanReq s0_dt req 0)) (dt1 i64 (field-get MtlPlanReq s1_dt req 0))
+            (n0 i64 (field-get MtlPlanReq s0_n req 0)) (n1 i64 (field-get MtlPlanReq s1_n req 0))
+            (n2 i64 (field-get MtlPlanReq s2_n req 0)) (n3 i64 (field-get MtlPlanReq s3_n req 0))
+            (p0 i64 (field-get MtlPlanReq p0 req 0)) (p1 i64 (field-get MtlPlanReq p1 req 0))
+            (p2 i64 (field-get MtlPlanReq p2 req 0)))
+        (if (= op 8) ;; SDPA: p0=B p1=H p2=Hkv p3=Sq p4=Sk p5=Skcap p6=D
+          (let ((sq i64 (field-get MtlPlanReq p3 req 0)) (sk i64 (field-get MtlPlanReq p4 req 0))
+                (skc i64 (field-get MtlPlanReq p5 req 0)) (d i64 (field-get MtlPlanReq p6 req 0)))
+            (if (or (= p2 0) (or (= (call-leaf w4e_divides p1 p2) 0) (u> sk skc))) (return -4))
+            (if (or (= (call-leaf w4e_umul_le p0 p1 4294966783) 0) (= (call-leaf w4e_umul_le p0 p2 4294967295) 0)) (return -4))
+            (let ((bh i64 (* p0 p1)) (bkv i64 (* p0 p2)))
+              (if (or (= (call-leaf w4e_umul_le bh sq 4294967295) 0) (= (call-leaf w4e_umul_le bkv skc 4294967295) 0)) (return -4))
+              (let ((bhq i64 (* bh sq)) (bhkv i64 (* bkv skc)))
+                (if (or (= (call-leaf w4e_mtl_need n0 bhq d) 0)
+                        (or (= (call-leaf w4e_mtl_need n3 bhq d) 0)
+                            (or (= (call-leaf w4e_mtl_need n1 bhkv d) 0) (= (call-leaf w4e_mtl_need n2 bhkv d) 0)))) (return -2))
+                (if (or (= id3 id0) (or (= id3 id1) (= id3 id2))) (return -3))
+                (if (or (= p0 0) (or (= p1 0) (or (= sq 0) (= d 0)))) (return 1))
+                (field-put! MtlPlanOut n_a out 0 (* bhq d)) (field-put! MtlPlanOut n_b out 0 (* bhkv d))
+                (field-put! MtlPlanOut n_o out 0 (* bhq d))
+                (return 0)))))
+        (if (= op 9) ;; ADD: p0=n
+          (let ()
+            (if (or (= (call-leaf w4e_mtl_need n0 1 p0) 0)
+                    (or (= (call-leaf w4e_mtl_need n1 1 p0) 0) (= (call-leaf w4e_mtl_need n2 1 p0) 0))) (return -2))
+            (field-put! MtlPlanOut n_a out 0 p0) (field-put! MtlPlanOut n_o out 0 p0)
+            (return 0)))
+        (if (= op 10) ;; EMBED: p0=T p1=D p2=V; ids slot is s1 (dt1 in {3=U32,2=I32,4=I64})
+          (let ((kind i64 -1))
+            (if (= dt1 3) (set! kind 0))
+            (if (= dt1 2) (set! kind 1))
+            (if (= dt1 4) (set! kind 2))
+            (if (< kind 0) (return -5))
+            (if (or (= (call-leaf w4e_mtl_need n0 p2 p1) 0)
+                    (or (= (call-leaf w4e_mtl_need n1 1 p0) 0) (= (call-leaf w4e_mtl_need n2 p0 p1) 0))) (return -2))
+            (if (or (= id2 id0) (= id2 id1)) (return -3))
+            (if (= (call-leaf w4e_umul_le p0 p1 4294966783) 0) (return -4))
+            (field-put! MtlPlanOut aux0 out 0 kind)
+            (field-put! MtlPlanOut n_a out 0 (* p2 p1)) (field-put! MtlPlanOut n_b out 0 p0)
+            (field-put! MtlPlanOut n_o out 0 (* p0 p1))
+            (return (if (= p0 0) 1 0))))
+        (if (= op 11) ;; CAST: p0=n; s0->s1
+          (let ()
+            (if (or (= (call-leaf w4e_mtl_need n0 1 p0) 0) (= (call-leaf w4e_mtl_need n1 1 p0) 0)) (return -2))
+            (if (= id1 id0) (return -3))
+            (let ((to16 i64 (if (and (= dt0 0) (= dt1 7)) 1 0))
+                  (to32 i64 (if (and (= dt0 7) (= dt1 0)) 1 0)))
+              (if (and (= to16 0) (= to32 0)) (return -5))
+              (field-put! MtlPlanOut aux0 out 0 to16) (field-put! MtlPlanOut n_o out 0 p0)
+              (return 0))))
+        (if (= op 14) ;; exec_compute GEMM: p0=M p1=N p2=K (signed i64), n0=sa.numel, n1=sb.numel
+          (let ()
+            (if (or (< p0 0) (or (< p1 0) (< p2 0))) (return -2))
+            (if (or (u> p0 4294966783) (or (u> p1 4294966783) (u> p2 4294966783))) (return -2))
+            (if (or (= (call-leaf w4e_umul_le p0 p2 9223372036854775807) 0)
+                    (or (= (call-leaf w4e_umul_le p2 p1 9223372036854775807) 0)
+                        (= (call-leaf w4e_umul_le p0 p1 9223372036854775807) 0))) (return -2))
+            (if (or (< n0 (* p0 p2)) (< n1 (* p2 p1))) (return -2))
+            (field-put! MtlPlanOut n_o out 0 (* p0 p1))
+            (return 0)))
+        (return -2)))
+
+    ;; Unified Metal verb planner entrypoint.
+    ;; Returns: 0 (execute), 1 (valid zero-work no-op), -2 (extent/oob), -3 (alias), -4 (shape), -5 (dtype).
+    (def w4e_as_mtl_plan_op ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 192) (< (len out) 48)) (return -2))
+      (let ((op i64 (field-get MtlPlanReq op req 0)) (rc i64 -2))
+        (if (and (>= op 0) (<= op 7))
+          (set! rc (call-leaf w4e_mtl_plan_a op req out))
+          (set! rc (call-leaf w4e_mtl_plan_b op req out)))
+        (field-put! MtlPlanOut aux1 out 0 (if (= rc 0) op 0))
+        (return rc)))
+
+    ;; CPU cast loop: to16 != 0 converts n f32 -> f16; to16 == 0 converts n f16 -> f32.
+    (def w4e_as_mtl_cpu_cast ((src (slice u8)) (dst (slice u8 mut)) (n i64) (to16 i64)) -> i64
+      (if (or (< n 0) (or (< (len src) 0) (< (len dst) 0))) (return 0))
+      (if (= n 0) (return 1))
+      (if (!= to16 0)
+        (let ((i i64 0))
+          (if (or (u> n (shr (len src) 2)) (u> n (shr (len dst) 1))) (return 0))
+          (while (< i n)
+            (let ((h i64 (call-leaf w4e_f32_to_f16 (load-u32 src (shl i 2)))))
+              (put-u16! dst (shl i 1) h))
+            (set! i (+ i 1)))
+          (return 1)))
+      (let ((i i64 0))
+        (if (or (u> n (shr (len src) 1)) (u> n (shr (len dst) 2))) (return 0))
+        (while (< i n)
+          (let ((u i64 (call-leaf w4e_f16_to_f32_bits (load-u16 src (shl i 1)))))
+            (put-u32! dst (shl i 2) u))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; CPU embed gather (32-bit U32/I32 ids): copies T=len(ids)/4 rows of D=(len(out)/4)/T f32 elems.
+    (def w4e_as_mtl_cpu_embed4 ((tbl (slice u8)) (ids (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len tbl) 0) (or (< (len ids) 0) (< (len out) 0))) (return 0))
+      (let ((t_cnt i64 (shr (len ids) 2)) (on i64 (shr (len out) 2)) (tn i64 (len tbl)))
+        (if (or (= t_cnt 0) (= on 0)) (return 1))
+        (if (= (call-leaf w4e_divides on t_cnt) 0) (return 0))
+        (let ((d i64 (call-leaf w4e_udiv on t_cnt)))
+          (let ((row_b i64 (shl d 2)) (ti i64 0))
+            (while (< ti t_cnt)
+              (let ((id i64 (load-u32 ids (shl ti 2))))
+                (if (!= (umulh id row_b) 0) (return 0))
+                (let ((so i64 (* id row_b)) (doff i64 (* ti row_b)) (j i64 0))
+                  (if (or (u< (+ so row_b) so) (u> (+ so row_b) tn)) (return 0))
+                  (while (<= (+ j 8) row_b)
+                    (put-u64! out (+ doff j) (load-u64 tbl (+ so j)))
+                    (set! j (+ j 8)))
+                  (if (< j row_b) (put-u32! out (+ doff j) (load-u32 tbl (+ so j))))))
+              (set! ti (+ ti 1)))
+            (return 1)))))
+
+    ;; CPU embed gather (64-bit I64 ids): copies T=len(ids)/8 rows of D=(len(out)/4)/T f32 elems.
+    (def w4e_as_mtl_cpu_embed8 ((tbl (slice u8)) (ids (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len tbl) 0) (or (< (len ids) 0) (< (len out) 0))) (return 0))
+      (let ((t_cnt i64 (shr (len ids) 3)) (on i64 (shr (len out) 2)) (tn i64 (len tbl)))
+        (if (or (= t_cnt 0) (= on 0)) (return 1))
+        (if (= (call-leaf w4e_divides on t_cnt) 0) (return 0))
+        (let ((d i64 (call-leaf w4e_udiv on t_cnt)))
+          (let ((row_b i64 (shl d 2)) (ti i64 0))
+            (while (< ti t_cnt)
+              (let ((id i64 (load-u64 ids (shl ti 3))))
+                (if (or (< id 0) (!= (umulh id row_b) 0)) (return 0))
+                (let ((so i64 (* id row_b)) (doff i64 (* ti row_b)) (j i64 0))
+                  (if (or (u< (+ so row_b) so) (u> (+ so row_b) tn)) (return 0))
+                  (while (<= (+ j 8) row_b)
+                    (put-u64! out (+ doff j) (load-u64 tbl (+ so j)))
+                    (set! j (+ j 8)))
+                  (if (< j row_b) (put-u32! out (+ doff j) (load-u32 tbl (+ so j))))))
+              (set! ti (+ ti 1)))
+            (return 1)))))
+
+    ;; -----------------------------------------------------------------------
+    ;; Part B: rt_ffi_jagged.h freestanding leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Matches JBA format string ("bf16"->0, "e4m3"->1, "e5m2"->2, else -1).
+    (def w4e_as_jba_fmt_id ((s (slice u8))) -> i64
+      (if (!= (len s) 4) (return -1))
+      (let ((w i64 (load-u32 s 0)))
+        (if (= w 909207138) (return 0)) ;; "bf16"
+        (if (= w 862794853) (return 1)) ;; "e4m3"
+        (if (= w 846017893) (return 2)) ;; "e5m2"
+        (return -1)))
+
+    ;; Validates one W4eSlot at byte offset off inside slots for JBA compact CUDA rules.
+    ;; Returns 0 ok, -1 stale, -2 wrong dtype, -3 non-compact/invalid.
+    (def- w4e_jba_check_slot ((slots (slice u8)) (off i64) (want_dt i64) (opt i64)) -> i64
+      (let ((fl i64 (field-get W4eSlot flags slots off)))
+        (if (= (bit-and fl 1) 0) (return (if (!= opt 0) 0 -1)))
+        (if (!= (field-get W4eSlot dtype slots off) want_dt) (return -2))
+        (let ((w i64 (call-leaf w4e_dt_width want_dt))
+              (ptr i64 (field-get W4eSlot dev_ptr slots off))
+              (num i64 (field-get W4eSlot numel slots off))
+              (nb i64 (field-get W4eSlot nbytes slots off))
+              (ab i64 (field-get W4eSlot alloc_bytes slots off)))
+          (if (or (= (bit-and fl 2) 0) (!= (bit-and fl 28) 0)) (return -3))
+          (if (or (= ptr 0) (or (= w 0) (!= (bit-and ptr (- w 1)) 0))) (return -3))
+          (if (or (< num 0) (!= (umulh num w) 0)) (return -3))
+          (if (or (!= nb (* num w)) (or (u> nb ab) (u> nb (- -1 ptr)))) (return -3))
+          (return 0))))
+
+    ;; Checks pairwise byte-range disjointness for W4eSlot[0..count) against write_mask (skipping !present or nbytes==0).
+    (def- w4e_jba_disjoint ((slots (slice u8)) (count i64) (wmask i64)) -> i64
+      (let ((i i64 0))
+        (while (< i count)
+          (let* ((io i64 (* i 40)) (fi i64 (field-get W4eSlot flags slots io))
+                 (an i64 (field-get W4eSlot nbytes slots io)))
+            (if (and (!= (bit-and fi 1) 0) (!= an 0))
+              (let* ((a0 i64 (field-get W4eSlot dev_ptr slots io))
+                     (a1r i64 (+ a0 an)) (a1 i64 (if (u< a1r a0) -1 a1r))
+                     (j i64 (+ i 1)))
+                (while (< j count)
+                  (if (!= (bit-and wmask (bit-or (shl 1 i) (shl 1 j))) 0)
+                    (let* ((jo i64 (* j 40)) (fj i64 (field-get W4eSlot flags slots jo))
+                           (bn i64 (field-get W4eSlot nbytes slots jo)))
+                      (if (and (!= (bit-and fj 1) 0) (!= bn 0))
+                        (let* ((b0 i64 (field-get W4eSlot dev_ptr slots jo))
+                               (b1r i64 (+ b0 bn)) (b1 i64 (if (u< b1r b0) -1 b1r)))
+                          (if (and (u< a0 b1) (u< b0 a1)) (return 0))))))
+                  (set! j (+ j 1))))))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Checks JBA CUDA grid limit: (batch == 0 || cols * batch <= INT32_MAX) && len_v <= 65535 * tile.
+    (def w4e_as_jba_grid_ok ((batch i64) (cols i64) (len_v i64) (tile i64)) -> i64
+      (if (or (< batch 0) (or (< cols 0) (or (< len_v 0) (<= tile 0)))) (return 0))
+      (if (and (> batch 0) (= (call-leaf w4e_umul_le batch cols 2147483647) 0)) (return 0))
+      (if (or (!= (umulh 65535 tile) 0) (u> len_v (* 65535 tile))) (return 0))
+      (return 1))
+
+    ;; Scans one chunk of i32 CSR offsets in buf[0..count*4), updating JbaScan state (prev, max_len).
+    ;; Returns 0 ok, 1 non-zero first offset, 2 decreasing or > total.
+    (def w4e_as_jba_scan_chunk ((buf (slice u8)) (st (slice u8 mut))) -> i64
+      (if (or (< (len st) 40) (< (len buf) 0)) (return 2))
+      (let ((cnt i64 (field-get JbaScan count st 0)) (tot i64 (field-get JbaScan total st 0))
+            (prev i64 (field-get JbaScan prev st 0)) (ml i64 (field-get JbaScan max_len st 0))
+            (is0 i64 (field-get JbaScan is_first st 0)) (i i64 0))
+        (if (or (< cnt 0) (u> cnt (shr (len buf) 2))) (return 2))
+        (while (< i cnt)
+          (let* ((raw i64 (load-u32 buf (shl i 2)))
+                 (v i64 (if (>= raw 2147483648) (- raw 4294967296) raw)))
+            (if (and (!= is0 0) (and (= i 0) (!= v 0))) (return 1))
+            (if (or (< v prev) (> v tot)) (return 2))
+            (let ((seg i64 (- v prev)))
+              (if (> seg ml) (set! ml seg)))
+            (set! prev v))
+          (set! i (+ i 1)))
+        (field-put! JbaScan prev st 0 prev)
+        (field-put! JbaScan max_len st 0 ml)
+        (return 0)))
+
+    ;; Validates JBA_ATTN_FWD / JBA_ATTN_BWD formats, dims, all 7/12 slots, sizes, grid width, and disjointness.
+    (def w4e_as_jba_plan_attn ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 56) (or (< (len slots) 480) (< (len out) 32))) (return -6))
+      (let ((bwd i64 (field-get JbaAttnReq bwd req 0)) (in_f i64 (field-get JbaAttnReq in_fmt req 0))
+            (out_f i64 (field-get JbaAttnReq out_fmt req 0)) (h i64 (field-get JbaAttnReq h req 0))
+            (hkv i64 (field-get JbaAttnReq hkv req 0)) (d i64 (field-get JbaAttnReq d req 0))
+            (mode i64 (field-get JbaAttnReq mode req 0)))
+        (if (or (< in_f 0) (or (> in_f 1) (and (= bwd 0) (and (!= out_f 0) (not (and (= in_f 1) (= out_f 1))))))) (return -1))
+        (if (or (and (!= d 32) (and (!= d 64) (!= d 128)))
+                (or (u> mode 3) (or (<= h 0) (or (> h 2147483647) (or (<= hkv 0) (= (call-leaf w4e_divides h hkv) 0))))))
+          (return -2))
+        (let ((in_dt i64 (if (= in_f 0) 8 9)) (out_dt i64 (if (= out_f 0) 8 9))
+              (hstu i64 (bit-and mode 2)) (cnt i64 (if (!= bwd 0) 12 7)) (i i64 0))
+          (while (< i cnt)
+            (let ((wdt i64 (if (or (= i 0) (or (= i 1) (or (= i 2) (= i 7)))) in_dt
+                            (if (or (= i 3) (= i 4)) 2
+                              (if (= i 5) out_dt (if (or (= i 6) (= i 8)) 0 8)))))
+                  (opt i64 (if (!= bwd 0) (if (and (!= hstu 0) (or (= i 5) (or (= i 6) (= i 8)))) 1 0) (if (= i 6) 1 0))))
+              (let ((rc i64 (call-leaf w4e_jba_check_slot slots (* i 40) wdt opt)))
+                (if (!= rc 0)
+                  (let ()
+                    (field-put! JbaPlanOut err_slot out 0 i)
+                    (return (if (= rc -1) -3 (if (= rc -2) -4 -5)))))))
+            (set! i (+ i 1)))
+          (let* ((qw i64 (* h d)) (kw i64 (* hkv d))
+                 (qe i64 (field-get W4eSlot numel slots 0)) (ke i64 (field-get W4eSlot numel slots 40))
+                 (offs i64 (field-get W4eSlot numel slots 120)) (offs_k i64 (field-get W4eSlot numel slots 160)))
+            (if (or (= (call-leaf w4e_divides qe qw) 0) (= (call-leaf w4e_divides ke kw) 0)) (return -6))
+            (let ((tq i64 (call-leaf w4e_udiv qe qw)) (tk i64 (call-leaf w4e_udiv ke kw)) (batch i64 (- offs 1)))
+              (if (or (> tq 2147483647) (or (> tk 2147483647) (or (< offs 1) (or (> batch 2147483647) (!= offs_k offs)))))
+                (return -6))
+              (let ((rows i64 (call-leaf w4e_udiv qe d))
+                    (ok i64 1) (k i64 2))
+                (while (< k cnt)
+                  (let ((fl i64 (field-get W4eSlot flags slots (* k 40)))
+                        (kn i64 (field-get W4eSlot numel slots (* k 40)))
+                        (exp i64 (if (or (= k 2) (or (= k 10) (= k 11))) ke
+                                  (if (or (= k 5) (or (= k 7) (= k 9))) qe
+                                    (if (or (= k 6) (= k 8)) rows -1)))))
+                    (if (and (>= exp 0) (and (!= (bit-and fl 1) 0) (!= kn exp))) (set! ok 0)))
+                  (set! k (+ k 1)))
+                (if (= ok 0) (return -7))
+                (if (= (call-leaf w4e_as_jba_grid_ok batch h 0 64) 0) (return -8))
+                (let ((wmask i64 (if (!= bwd 0) (bit-or 3584 (if (!= hstu 0) 0 256)) 96)))
+                  (if (= (call-leaf w4e_jba_disjoint slots cnt wmask) 0) (return -9)))
+                (field-put! JbaPlanOut v0 out 0 batch) (field-put! JbaPlanOut v1 out 0 tq)
+                (field-put! JbaPlanOut v2 out 0 tk)
+                (return 0)))))))
+
+    ;; Validates JBA_DENSE_BMM formats, dims, flags, all 4 slots, sizes, grid width, and disjointness.
+    (def w4e_as_jba_plan_bmm ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 48) (or (< (len slots) 160) (< (len out) 32))) (return -6))
+      (let ((in_f i64 (field-get JbaBmmReq in_fmt req 0)) (out_f i64 (field-get JbaBmmReq out_fmt req 0))
+            (k i64 (field-get JbaBmmReq k req 0)) (n i64 (field-get JbaBmmReq n req 0))
+            (tr i64 (field-get JbaBmmReq trans req 0)) (si i64 (field-get JbaBmmReq silu req 0)))
+        (if (or (< k 0) (or (> k 2147483647) (or (<= n 0) (or (> n 2147483647) (or (u> tr 1) (u> si 1)))))) (return -2))
+        (let ((fmt_ok i64 0))
+          (if (= in_f 0) (if (and (= out_f 0) (not (and (!= tr 0) (!= si 0)))) (set! fmt_ok 1)))
+          (if (= in_f 1) (if (and (= si 0) (or (= out_f 0) (and (= tr 0) (= out_f 1)))) (set! fmt_ok 1)))
+          (if (= in_f 2) (if (and (= out_f 0) (and (= tr 0) (= si 0))) (set! fmt_ok 1)))
+          (if (= fmt_ok 0) (return -1)))
+        (let ((in_dt i64 (if (= in_f 0) 8 9)) (out_dt i64 (if (= out_f 0) 8 9)) (i i64 0))
+          (while (< i 4)
+            (let* ((wdt i64 (if (< i 2) in_dt (if (= i 2) 2 out_dt)))
+                   (rc i64 (call-leaf w4e_jba_check_slot slots (* i 40) wdt 0)))
+              (if (!= rc 0)
+                (let ()
+                  (field-put! JbaPlanOut err_slot out 0 i)
+                  (return (if (= rc -1) -3 (if (= rc -2) -4 -5))))))
+            (set! i (+ i 1))))
+        (let* ((batch i64 (- (field-get W4eSlot numel slots 80) 1))
+               (n3 i64 (field-get W4eSlot numel slots 120))
+               (tot i64 (call-leaf w4e_udiv n3 n))
+               (kn i64 (* k n)))
+          (if (or (< batch 0) (or (> batch 2147483647) (or (> tot 2147483647) (= (call-leaf w4e_divides n3 n) 0)))) (return -7))
+          (if (= (call-leaf w4e_umul_le batch kn 9223372036854775807) 0) (return -7))
+          (if (or (!= (field-get W4eSlot numel slots 0) (* tot k))
+                  (!= (field-get W4eSlot numel slots 40) (* batch kn))) (return -7))
+          (let ((tiles i64 (shr (+ n 63) 6)))
+            (if (= (call-leaf w4e_as_jba_grid_ok batch tiles 0 64) 0) (return -8))
+            (if (= (call-leaf w4e_jba_disjoint slots 4 8) 0) (return -9))
+            (field-put! JbaPlanOut v0 out 0 batch) (field-put! JbaPlanOut v1 out 0 tot)
+            (field-put! JbaPlanOut v2 out 0 tiles)
+            (return 0)))))
+
+    ;; -----------------------------------------------------------------------
+    ;; Part C: rt_cuda_sm90a_wgmma.h freestanding leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Computes SM90A dim_idx (kind=0), sm90_attn_smem (kind=1), fb_attn_smem (kind=2), ggemm_smem (kind=3).
+    (def w4e_as_sm90_smem ((kind i64) (flag i64) (hd i64)) -> i64
+      (if (= kind 0)
+        (return (if (= hd 64) 0 (if (= hd 128) 1 (if (= hd 192) 2 (if (= hd 256) 3 -1))))))
+      (if (= kind 3) (return 148480))
+      (if (= kind 1)
+        (let ()
+          (if (= hd 128) (return (if (!= flag 0) 148480 230400)))
+          (let ((ns i64 (shr hd 6)) (sb i64 (if (!= flag 0) 4096 8192)))
+            (return (+ (* (if (!= flag 0) (+ (shl ns 2) 1) (shl ns 2)) sb) 1024)))))
+      (if (= kind 2)
+        (let* ((qb i64 (if (!= flag 0) (* 64 (+ hd 16)) (* 128 (+ hd 8))))
+               (kb i64 (if (!= flag 0) (* 32 (+ hd 16)) (* 64 (+ hd 8))))
+               (vb i64 (if (!= flag 0) (* hd 48) (* hd 80)))
+               (kv i64 (if (> kb vb) kb vb)))
+          (return (shl (shr (+ (+ qb kv) 127) 7) 7))))
+      (return -1))
+
+    ;; Plans P1 Jagged Attention Forward (sm_90a 3D-TMA fast path vs sm_89/sm_80 fallback).
+    ;; Returns 1 (dispatch), 0 (valid zero-work no-op), -1 (EINVAL).
+    (def w4e_as_sm90_plan_jagged ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 144) (< (len out) 144)) (return -1))
+      (let ((fl i64 (field-get Sm90Req flags req 0)) (in_dt i64 (field-get Sm90Req in_dt req 0))
+            (out_dt i64 (field-get Sm90Req out_dt req 0))
+            (q i64 (field-get Sm90Req p0 req 0)) (k i64 (field-get Sm90Req p1 req 0))
+            (v i64 (field-get Sm90Req p2 req 0)) (cu_q i64 (field-get Sm90Req p3 req 0))
+            (cu_k i64 (field-get Sm90Req p4 req 0)) (o i64 (field-get Sm90Req p5 req 0))
+            (lse i64 (field-get Sm90Req p6 req 0))
+            (b i64 (field-get Sm90Req d0 req 0)) (tq i64 (field-get Sm90Req d1 req 0))
+            (tk i64 (field-get Sm90Req d2 req 0)) (mq i64 (field-get Sm90Req d3 req 0))
+            (h i64 (field-get Sm90Req d4 req 0)) (hkv i64 (field-get Sm90Req d5 req 0))
+            (hd_mode i64 (field-get Sm90Req d6 req 0)))
+        (let* ((hd i64 (bit-and hd_mode 4294967295)) (amode i64 (shr hd_mode 32))
+               (di i64 (call-leaf w4e_as_sm90_smem 0 0 hd)))
+          (if (or (< di 0) (or (= q 0) (or (= k 0) (or (= v 0) (or (= cu_q 0) (or (= cu_k 0) (= o 0))))))) (return -1))
+          (if (or (<= h 0) (or (<= hkv 0) (or (= (call-leaf w4e_divides h hkv) 0)
+                  (or (< b 0) (or (< tq 0) (or (< tk 0) (or (< mq 0) (u> amode 3)))))))) (return -1))
+          (if (!= (bit-and (bit-or cu_q (bit-or cu_k lse)) 3) 0) (return -1))
+          (if (and (= in_dt 0) (!= (bit-and (bit-or q (bit-or k v)) 1) 0)) (return -1))
+          (if (and (= out_dt 0) (!= (bit-and o 1) 0)) (return -1))
+          (let ((ti i64 -1))
+            (if (and (= in_dt 0) (= out_dt 0)) (set! ti 0))
+            (if (and (= in_dt 1) (= out_dt 0)) (set! ti 1))
+            (if (and (= in_dt 1) (= out_dt 1)) (set! ti 2))
+            (if (< ti 0) (return -1))
+            (if (or (= b 0) (or (= tq 0) (= mq 0))) (return 0))
+            (let ((qt i64 (shr (+ mq 63) 6)) (is_fp8 i64 (if (= in_dt 1) 1 0))
+                  (has90 i64 (bit-and fl 1)) (has89 i64 (bit-and (shr fl 1) 1)))
+              (if (or (= (call-leaf w4e_umul_le b h 2147483647) 0) (> qt 65535)) (return -1))
+              (let* ((d128 i64 (if (= hd 128) 1 0)) (qt128 i64 (shr (+ mq 127) 7))
+                     (gqa i64 (call-leaf w4e_udiv h hkv))
+                     (d128_ok i64 (if (= d128 0) 1
+                                    (if (and (= (call-leaf w4e_umul_le b hkv 65535) 1)
+                                             (= (call-leaf w4e_umul_le gqa qt128 2147483647) 1)) 1 0)))
+                     (use90 i64 (if (and (!= has90 0) (and (!= d128_ok 0) (and (> tk 0)
+                                      (and (= (bit-and (bit-or q (bit-or k v)) 15) 0)
+                                           (and (<= tq 2147483647) (<= tk 2147483647)))))) 1 0)))
+                (field-put! Sm90Plan mode out 0 use90) (field-put! Sm90Plan ti out 0 ti)
+                (field-put! Sm90Plan di out 0 di) (field-put! Sm90Plan tdt out 0 (if (!= is_fp8 0) 0 9))
+                (field-put! Sm90Plan swz0 out 0 (if (!= is_fp8 0) 2 3))
+                (field-put! Sm90Plan swz1 out 0 (if (!= is_fp8 0) 0 3))
+                (field-put! Sm90Plan gx out 0 (if (!= d128 0) (* gqa qt128) (* b h)))
+                (field-put! Sm90Plan gy out 0 (if (!= d128 0) (* b hkv) qt))
+                (field-put! Sm90Plan bx out 0 (if (!= d128 0) 384 128))
+                (field-put! Sm90Plan smem out 0 (call-leaf w4e_as_sm90_smem 1 is_fp8 hd))
+                (field-put! Sm90Plan fb_gx out 0 (* b h)) (field-put! Sm90Plan fb_gy out 0 qt)
+                (field-put! Sm90Plan fb_bx out 0 (if (= hd 256) 256 128))
+                (field-put! Sm90Plan fb_smem out 0 (call-leaf w4e_as_sm90_smem 2 (if (and (!= has89 0) (!= is_fp8 0)) 1 0) hd))
+                (field-put! Sm90Plan aux0 out 0 (if (!= is_fp8 0) 1 2))
+                (field-put! Sm90Plan aux1 out 0 (if (!= d128 0) 128 64))
+                (return 1)))))))
+
+    ;; Plans dense BSHD Hopper sm_90a FA3 (BF16 kind=0, FP8 kind=1).
+    ;; Returns 2 (4D HSoC FA3), 1 (legacy 3D TMA), or -1 (INELIGIBLE).
+    (def w4e_as_sm90_plan_dense ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 144) (< (len out) 144)) (return -1))
+      (let ((is_fp8 i64 (field-get Sm90Req kind req 0)) (fl i64 (field-get Sm90Req flags req 0))
+            (q i64 (field-get Sm90Req p0 req 0)) (k i64 (field-get Sm90Req p1 req 0))
+            (v i64 (field-get Sm90Req p2 req 0)) (o i64 (field-get Sm90Req p3 req 0))
+            (lse i64 (field-get Sm90Req p4 req 0)) (nrm i64 (field-get Sm90Req p5 req 0))
+            (b i64 (field-get Sm90Req d0 req 0)) (sq i64 (field-get Sm90Req d1 req 0))
+            (sk i64 (field-get Sm90Req d2 req 0)) (h i64 (field-get Sm90Req d3 req 0))
+            (hkv i64 (field-get Sm90Req d4 req 0)) (sms i64 (field-get Sm90Req d5 req 0))
+            (causal i64 (field-get Sm90Req d6 req 0)))
+        (let ((hsoc_ok i64 (bit-and fl 1)) (leg_fn_ok i64 (bit-and (shr fl 1) 1)) (pos_sc i64 (bit-and (shr fl 2) 1)))
+          (if (or (= q 0) (or (= k 0) (or (= v 0) (= o 0)))) (return -1))
+          (if (or (<= b 0) (or (<= sq 0) (or (<= sk 0) (or (<= h 0) (or (<= hkv 0) (= (call-leaf w4e_divides h hkv) 0)))))) (return -1))
+          (if (and (!= is_fp8 0) (or (< sq 128) (or (< sk 128) (or (= pos_sc 0) (and (!= causal 0) (!= sq sk)))))) (return -1))
+          (if (or (!= (bit-and (bit-or q (bit-or k v)) 15) 0)
+                  (or (!= (bit-and o 1) 0) (or (!= (bit-and lse 3) 0) (and (= is_fp8 0) (!= (bit-and nrm 7) 0))))) (return -1))
+          (if (or (= (call-leaf w4e_umul_le b sq 2147483647) 0)
+                  (or (= (call-leaf w4e_umul_le b sk 2147483647) 0)
+                      (or (= (call-leaf w4e_umul_le b hkv 65535) 0) (= (call-leaf w4e_umul_le b h 2147483647) 0)))) (return -1))
+          (let* ((tq i64 (* b sq)) (tk i64 (* b sk)) (qt128 i64 (shr (+ sq 127) 7))
+                 (gqa i64 (call-leaf w4e_udiv h hkv)) (bh i64 (* b h)))
+            (if (or (= (call-leaf w4e_umul_le gqa qt128 2147483647) 0)
+                    (= (call-leaf w4e_umul_le bh qt128 2147483647) 0)) (return -1))
+            (let* ((nwork i64 (* bh qt128)) (smv i64 (if (> sms 0) sms 132))
+                   (gxp i64 (if (< nwork smv) nwork smv))
+                   (lim_q i64 4294967295) ;; ((1<<40)-1)/256
+                   (lim_k i64 (if (!= is_fp8 0) 8589934591 4294967295))
+                   (tma4_ok i64 (if (and (= (call-leaf w4e_umul_le sq h lim_q) 1)
+                                         (= (call-leaf w4e_umul_le sk hkv lim_k) 1)) 1 0))
+                   (leg3d i64 (if (or (= b 1) (and (= (bit-and sk 127) 0) (= (bit-and sq 63) 0))) 1 0)))
+              (field-put! Sm90Plan gx out 0 (if (!= is_fp8 0) (* gqa qt128) gxp))
+              (field-put! Sm90Plan gy out 0 (if (!= is_fp8 0) (* b hkv) 1))
+              (field-put! Sm90Plan bx out 0 384)
+              (field-put! Sm90Plan smem out 0 (call-leaf w4e_as_sm90_smem 1 is_fp8 128))
+              (field-put! Sm90Plan aux0 out 0 tq) (field-put! Sm90Plan aux1 out 0 tk)
+              (field-put! Sm90Plan aux2 out 0 gxp)
+              (if (and (!= tma4_ok 0) (and (!= hsoc_ok 0) (and (!= pos_sc 0)
+                       (and (not (and (!= causal 0) (!= sq sk)))
+                            (and (>= sq 128) (and (>= sk 128) (or (<= sk 4096) (= leg3d 0))))))))
+                (return 2))
+              (if (or (= leg3d 0) (and (!= is_fp8 0) (= leg_fn_ok 0))) (return -1))
+              (return 1))))))
+
+    ;; Plans P1.5 Persistent Grouped GEMM (sm_90a 2D/3D-TMA + optional HSoC/tmo vs fallback).
+    ;; Returns 2 (HSoC TMA), 1 (legacy 90a TMA), 3 (fallback), 0 (zero-work no-op), or -1 (EINVAL).
+    (def w4e_as_sm90_plan_ggemm ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 144) (< (len out) 144)) (return -1))
+      (let ((fl i64 (field-get Sm90Req flags req 0)) (in_dt i64 (field-get Sm90Req in_dt req 0))
+            (out_dt i64 (field-get Sm90Req out_dt req 0))
+            (x i64 (field-get Sm90Req p0 req 0)) (w i64 (field-get Sm90Req p1 req 0))
+            (offs i64 (field-get Sm90Req p2 req 0)) (bias i64 (field-get Sm90Req p3 req 0))
+            (alp i64 (field-get Sm90Req p4 req 0)) (o i64 (field-get Sm90Req p5 req 0))
+            (g i64 (field-get Sm90Req d0 req 0)) (tm i64 (field-get Sm90Req d1 req 0))
+            (k i64 (field-get Sm90Req d2 req 0)) (n i64 (field-get Sm90Req d3 req 0))
+            (epi i64 (field-get Sm90Req d4 req 0)) (sms i64 (field-get Sm90Req d5 req 0)))
+        (let ((has90 i64 (bit-and fl 1)) (bf32 i64 (bit-and (shr fl 1) 1)) (hsoc_ok i64 (bit-and (shr fl 2) 1)))
+          (if (or (= x 0) (or (= w 0) (or (= offs 0) (or (= o 0) (or (< g 0) (or (< tm 0) (or (< k 0) (or (< n 0) (u> epi 3))))))))) (return -1))
+          (if (and (= in_dt 0) (!= (bit-and (bit-or x w) 1) 0)) (return -1))
+          (if (!= (bit-and (bit-or offs alp) 3) 0) (return -1))
+          (if (and (!= bf32 0) (!= (bit-and bias 3) 0)) (return -1))
+          (if (and (= bf32 0) (!= (bit-and bias 1) 0)) (return -1))
+          (if (and (= out_dt 2) (!= (bit-and o 3) 0)) (return -1))
+          (if (and (= out_dt 0) (!= (bit-and o 1) 0)) (return -1))
+          (let ((ti i64 -1))
+            (if (and (= in_dt 0) (= out_dt 0)) (set! ti 0))
+            (if (and (= in_dt 0) (= out_dt 2)) (set! ti 1))
+            (if (and (= in_dt 1) (= out_dt 0)) (set! ti 2))
+            (if (and (= in_dt 1) (= out_dt 2)) (set! ti 3))
+            (if (and (= in_dt 1) (= out_dt 1)) (set! ti 4))
+            (if (< ti 0) (return -1))
+            (if (or (= g 0) (or (= tm 0) (= n 0))) (return 0))
+            (let* ((is_fp8 i64 (if (= in_dt 1) 1 0)) (eb i64 (if (!= is_fp8 0) 1 2))
+                   (smv i64 (if (> sms 0) sms 108))
+                   (ke i64 (* k eb)) (ne i64 (* n eb))
+                   (tma_ok i64 (if (and (!= has90 0) (and (> k 0) (and (<= k 2147483647)
+                                    (and (= (bit-and (bit-or x w) 15) 0) (and (= (bit-and ke 15) 0)
+                                    (and (<= tm 2147483647) (and (<= n 2147483647) (and (<= g 2147483647)
+                                         (= (call-leaf w4e_umul_le k ne 1099511627775) 1))))))))) 1 0))
+                   (odc i64 (if (= out_dt 0) 0 (if (= out_dt 2) 1 2)))
+                   (hfl i64 (bit-or (if (> n 8192) 2 0) (shl odc 2)))
+                   (tmo_ok i64 (if (and (= out_dt 0) (and (= (bit-and (bit-or o (shl n 1)) 15) 0)
+                                    (and (>= n 64) (>= tm 64)))) 1 0)))
+              (field-put! Sm90Plan ti out 0 ti) (field-put! Sm90Plan tdt out 0 (if (!= is_fp8 0) 0 9))
+              (field-put! Sm90Plan gx out 0 smv) (field-put! Sm90Plan bx out 0 384)
+              (field-put! Sm90Plan smem out 0 148480)
+              (field-put! Sm90Plan fb_gx out 0 (shl smv 1)) (field-put! Sm90Plan fb_bx out 0 256)
+              (field-put! Sm90Plan aux0 out 0 eb) (field-put! Sm90Plan aux1 out 0 (if (!= is_fp8 0) 128 64))
+              (field-put! Sm90Plan aux2 out 0 hfl) (field-put! Sm90Plan aux3 out 0 tmo_ok)
+              (if (= tma_ok 0) (return 3))
+              (return (if (!= hsoc_ok 0) 2 1)))))))
+
+    ;; -----------------------------------------------------------------------
+    ;; Part D: rt_cuda_flash_b128.h freestanding leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Saturating byte-range overlap for two FlashB128 slots (matches rt_flash_b128_overlap).
+    (def- w4e_fb128_overlap ((slots (slice u8)) (i i64) (j i64)) -> i64
+      (let* ((io i64 (* i 40)) (jo i64 (* j 40))
+             (fi i64 (field-get W4eSlot flags slots io)) (fj i64 (field-get W4eSlot flags slots jo)))
+        (if (or (= (bit-and fi 1) 0) (= (bit-and fj 1) 0)) (return 0))
+        (if (= i j) (return 1))
+        (let* ((a0 i64 (field-get W4eSlot dev_ptr slots io)) (b0 i64 (field-get W4eSlot dev_ptr slots jo))
+               (na i64 (field-get W4eSlot nbytes slots io)) (nb i64 (field-get W4eSlot nbytes slots jo))
+               (as i64 (if (!= na 0) na (field-get W4eSlot alloc_bytes slots io)))
+               (bs i64 (if (!= nb 0) nb (field-get W4eSlot alloc_bytes slots jo)))
+               (a1r i64 (+ a0 as)) (b1r i64 (+ b0 bs))
+               (a1 i64 (if (u< a1r a0) -1 a1r)) (b1 i64 (if (u< b1r b0) -1 b1r)))
+          (return (if (and (u< a0 b1) (u< b0 a1)) 1 0)))))
+
+    ;; Validates FlashB128 BF16 fwd (mode=0) or GQA-8/16 decode (mode=1) eligibility and grid.
+    ;; Returns 1 (eligible) or 0 (skip).
+    (def w4e_as_fb128_plan_bf16 ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 112) (< (len out) 56)) (return 0))
+      (let ((mode i64 (field-get Fb128Req mode req 0)) (b i64 (field-get Fb128Req b req 0))
+            (hq i64 (field-get Fb128Req hq req 0)) (hkv i64 (field-get Fb128Req hkv req 0))
+            (sq i64 (field-get Fb128Req sq req 0)) (sk i64 (field-get Fb128Req sk req 0))
+            (d i64 (field-get Fb128Req d req 0)) (causal i64 (field-get Fb128Req causal req 0))
+            (fl i64 (field-get Fb128Req flags req 0)) (cc i64 (field-get Fb128Req cc_maj req 0))
+            (por i64 (field-get Fb128Req ptr_or req 0)))
+        (if (or (< b 1) (or (< hq 1) (or (< hkv 1) (or (= (call-leaf w4e_divides hq hkv) 0) (!= d 128))))) (return 0))
+        (let ((grp i64 (call-leaf w4e_udiv hq hkv)))
+          (if (= mode 0)
+            (let ((gx i64 (shr (+ sq 127) 7)))
+              (if (or (< sq 128) (or (< sk 1) (!= (bit-and por 15) 0))) (return 0))
+              (if (> cc 0)
+                (let ()
+                  (if (or (< cc 10) (or (= (call-leaf w4e_umul_le b hq 65535) 0) (> gx 2147483647)))
+                    (return 0))
+                  (field-put! Fb128Plan gx out 0 gx)
+                  (field-put! Fb128Plan gy out 0 (* b hq))))
+              (field-put! Fb128Plan groups out 0 grp)
+              (return 1)))
+          (let ((bshd i64 (bit-and fl 1)) (force_on i64 (bit-and (shr fl 1) 1)))
+            (if (or (!= causal 0) (or (!= bshd 0) (or (< sk 64) (and (!= grp 8) (!= grp 16))))) (return 0))
+            (if (or (!= (bit-and por 7) 0)
+                    (or (= (call-leaf w4e_umul_le b hq 2147483647) 0)
+                        (= (call-leaf w4e_umul_le b hkv 2147483647) 0))) (return 0))
+            (let ((bhkv i64 (* b hkv)))
+              (if (and (> cc 0) (or (< cc 10) (and (= force_on 0) (< bhkv 32)))) (return 0))
+              (field-put! Fb128Plan gx out 0 bhkv) (field-put! Fb128Plan gy out 0 1)
+              (field-put! Fb128Plan groups out 0 grp)
+              (return 1))))))
+
+    ;; Validates FLASH_ATTN_FP8_FWD dims, overflows, all 5/6 slots (bshd or bhsd), alignments, and overlaps.
+    ;; slots[0..5]: q, k, v, o, lse, vt. Returns 0 ok, -1 bad shape, -2 overflow, -3 bad slot/align/alias.
+    (def w4e_as_fb128_plan_fp8 ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 112) (or (< (len slots) 240) (< (len out) 56))) (return -1))
+      (let ((is_bshd i64 (field-get Fb128Req mode req 0)) (b i64 (field-get Fb128Req b req 0))
+            (hq i64 (field-get Fb128Req hq req 0)) (hkv i64 (field-get Fb128Req hkv req 0))
+            (sq i64 (field-get Fb128Req sq req 0)) (sk i64 (field-get Fb128Req sk req 0))
+            (d i64 (field-get Fb128Req d req 0)) (causal i64 (field-get Fb128Req causal req 0))
+            (hlse i64 (field-get Fb128Req has_lse req 0)) (hvt i64 (field-get Fb128Req has_vt req 0)))
+        (if (or (< b 1) (or (< hq 1) (or (< hkv 1) (or (= (call-leaf w4e_divides hq hkv) 0)
+                (or (< sq 1) (or (< sk 16) (or (!= (bit-and sk 15) 0) (or (!= d 128) (u> causal 1))))))))) (return -1))
+        (let ((tgx i64 (shr (+ sk 31) 5)) (gx i64 (shr (+ sq 127) 7)))
+          (if (or (= (call-leaf w4e_umul_le b hq 65535) 0)
+                  (or (= (call-leaf w4e_umul_le b hkv 65535) 0)
+                      (or (> tgx 2147483647) (> gx 2147483647)))) (return -2))
+          (let ((bhq i64 (* b hq)) (bhkv i64 (* b hkv)))
+            (if (or (= (call-leaf w4e_umul_le bhq sq -1) 0) (= (call-leaf w4e_umul_le bhkv sk -1) 0)) (return -2))
+            (let ((ln i64 (* bhq sq)) (kn0 i64 (* bhkv sk)))
+              (if (or (= (call-leaf w4e_umul_le ln 128 -1) 0) (= (call-leaf w4e_umul_le kn0 128 -1) 0)) (return -2))
+              (let ((qn i64 (shl ln 7)) (kn i64 (shl kn0 7)) (i i64 0))
+                ;; Check slots 0..5: present, cuda, dev_ptr, readonly (bshd outputs), dtype, numel, align.
+                (while (< i 6)
+                  (let* ((off i64 (* i 40)) (fl i64 (field-get W4eSlot flags slots off))
+                         (pres i64 (bit-and fl 1)) (reqd i64 (if (< i 4) 1 (if (= i 4) (if (!= is_bshd 0) hlse 1) hvt))))
+                    (if (!= reqd 0)
+                      (let ((dt i64 (field-get W4eSlot dtype slots off))
+                            (num i64 (field-get W4eSlot numel slots off))
+                            (ptr i64 (field-get W4eSlot dev_ptr slots off))
+                            (wdt i64 (if (= i 3) 8 (if (= i 4) 0 9)))
+                            (need i64 (if (or (= i 0) (= i 3)) qn (if (= i 4) ln kn)))
+                            (am i64 (if (= i 4) 3 (if (and (= i 3) (!= is_bshd 0)) 1 15))))
+                        (if (or (= pres 0) (or (= (bit-and fl 2) 0) (or (!= dt wdt) (or (< num 0) (u< num need))))) (return -3))
+                        (if (and (!= is_bshd 0) (or (= ptr 0) (and (or (= i 3) (= i 4)) (!= (bit-and fl 4) 0)))) (return -3))
+                        (if (!= (bit-and ptr am) 0) (return -3)))))
+                  (set! i (+ i 1)))
+                ;; Pairwise overlap: o(3) vs q(0),k(1),v(2),lse(4),vt(5); lse(4) vs q(0),k(1),v(2),vt(5).
+                (if (or (!= (call-leaf w4e_fb128_overlap slots 3 0) 0)
+                        (or (!= (call-leaf w4e_fb128_overlap slots 3 1) 0)
+                            (or (!= (call-leaf w4e_fb128_overlap slots 3 2) 0)
+                                (or (!= (call-leaf w4e_fb128_overlap slots 3 4) 0)
+                                    (!= (call-leaf w4e_fb128_overlap slots 3 5) 0))))) (return -3))
+                (if (or (!= (call-leaf w4e_fb128_overlap slots 4 0) 0)
+                        (or (!= (call-leaf w4e_fb128_overlap slots 4 1) 0)
+                            (or (!= (call-leaf w4e_fb128_overlap slots 4 2) 0)
+                                (!= (call-leaf w4e_fb128_overlap slots 4 5) 0)))) (return -3))
+                (field-put! Fb128Plan gx out 0 gx) (field-put! Fb128Plan gy out 0 bhq)
+                (field-put! Fb128Plan tgx out 0 tgx) (field-put! Fb128Plan tgz out 0 bhkv)
+                (field-put! Fb128Plan groups out 0 (call-leaf w4e_udiv hq hkv))
+                (field-put! Fb128Plan qn out 0 qn) (field-put! Fb128Plan kn out 0 kn)
+                (return 0)))))))
+
+    ;; Overflow-safe doubling of vt_retired_cap (returns new cap or 0 on overflow).
+    (def w4e_as_fb128_retire_cap ((cur i64)) -> i64
+      (if (or (< cur 0) (> cur 1073741823)) (return 0))
+      (let ((ncap i64 (if (= cur 0) 8 (shl cur 1))))
+        (if (!= (umulh ncap 8) 0) (return 0))
+        (return ncap)))
+  ))
