@@ -1361,13 +1361,14 @@
         (or rel-ok (and (fx>= lo (at st 0)) (fx> cap 0) (fx>= wreq 0) (fx<= (fxand wreq 2097151) cap) (fx>= rreq 0) (fx<= rm cap)
                         (or (not need-l) (fx>= ml 0)) (or (fx= rm 0) (not (xav-us-hit-p us lo (fx+ hi rm))))
                         (or (fx= (fxand rreq 2097152) 0) (fx= ml 0) (not (xav-us-hit-p us lo (fx+ hi ml))))))))))
-;; Reject live frame/stack/TC/rodata pointers in caller callee-saved `x19..x28` when `tgt` is `cs-tainted` (`a64-alien-s`).
+;; Reject live frame/stack/rodata pointers in caller callee-saved `x19..x27` (`0x0ff80000` = 267911168) when `tgt` is
+;; `cs-tainted` (`a64-alien-s`); excludes `x28` because `a64-alien-s` is `no-tc` and `xav-a64-raw-s-ins-ok-p` forbids `x28`.
 (def xav-a64-s-cs-call-err ((st vec) (tgt str) (sm vec) (fn-name str) (idx i64)) -> str
   (let* ((esc (get-or (at sm 0) tgt 511))
          (pv (if (and (fx> (vec-len sm) 2) (has (at sm 2) tgt)) (get (at sm 2) tgt) nil))
          (rv (if (and (fx> (vec-len sm) 3) (has (at sm 3) tgt)) (get (at sm 3) tgt) nil))
          (cs-bad (or (not (fx= (fxand esc 256) 0)) (not (and (vecp pv) (fx> (vec-len pv) 8) (fx= (at pv 8) 0))) (not (and (vecp rv) (fx> (vec-len rv) 8) (fx= (at rv 8) 0)))))
-         (bad-cs (if cs-bad (fxand (fxor (xav-a64-all-ptr-mask st) (fxor (fxand (at st 33) 2147483647) (at st 25))) 536346624) 0)))
+         (bad-cs (if cs-bad (fxand (fxor (xav-a64-all-ptr-mask st) (fxor (fxand (at st 33) 2147483647) (at st 25))) 267911168) 0)))
     (if (fx= bad-cs 0) "" (cat fn-name "@" (str idx) ": frame/stack/TC pointer in callee-saved x" (str (fx+ 19 (xav-first-bit-loop (fxshr bad-cs 19) 0))) " live across call to " tgt))))
 ;; Clear bits in `bad` (`x0..x7`) holding a non-escaping, write/read-bounded `l.alloca` pointer on a direct `bl` call (never tail `b`).
 (def xav-a64-s-alloca-arg-filter ((bad i64) (r i64) (st vec) (tgt str) (sm vec) (ctx vec) (fn-name str) (acc i64)) -> i64
