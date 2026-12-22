@@ -133,12 +133,12 @@
          (ok7b (check-stdout-lines "Lesson 7 ACR green actors (--acr 07_actors.aln)"
                  (list alien "--acr" "--strict-types" "--file" "examples/tutorial/07_actors.aln" "--run" "main")
                  (list "Actor ledger total: 4035" "0")))
-         (langs (list (cons "py" ".py") (cons "js" ".js") (cons "ts" ".ts")
+         (langs (list (cons "alien-h" ".al") (cons "py" ".py") (cons "js" ".js") (cons "ts" ".ts")
                       (cons "rust" ".rs") (cons "go" ".go") (cons "erlang" ".erl")
                       (cons "cpp" ".cpp") (cons "swift" ".swift") (cons "kotlin" ".kt")))
          (stems (list "01_hello_ledger" "02_data_and_match" "03_types_and_result"
                       "04_effects_and_caps" "05_parallel_and_unique" "06_prove_it" "07_actors"))
          (ok7 (check-rendered-loop render langs stems)))
     (if (and ok1a ok1b ok2 ok3 ok4 ok4b ok5 ok6 ok6v ok7a ok7b ok7)
-      (progn (print "[PASS] tutorial_examples_test: all 7 lessons (exact lines, incl. stock + --acr actors), --caps none, --verify-native, and 63/63 byte-exact rendered views verified") 0)
+      (progn (print "[PASS] tutorial_examples_test: all 7 lessons (exact lines, incl. stock + --acr actors), --caps none, --verify-native, and 70/70 byte-exact rendered views verified") 0)
       (fail-msg "one or more tutorial checks failed"))))

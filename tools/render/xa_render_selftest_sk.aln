@@ -489,3 +489,150 @@
                       (if ok
                         "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI/regressions balanced and deterministic"
                         (cat (xar-st-m-flags ("det" det) ("bal" bal) ("core" core-ok) ("edge" edge-ok) ("reg" reg-ok) ("ann" ann-ok) ("mob" mob-ok) ("tool" tool-ok) ("out" out-ok)))))))))))))))
+
+;; Verify an Alien-H rendered string parses back to the exact same canonical S-expression AST as `orig-src`.
+(def- xar-st-ah-rt-ok-p ((orig-src str) (al-src str)) -> bool
+  (let ((tr (ah/to-aln al-src)))
+    (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
+      nil
+      (let ((p1 (xar-parse-lisp orig-src))
+            (p2 (xar-parse-lisp (at tr 1))))
+        (and (car p1) (car p2)
+             (sx/ast-exact-eq (cdr p1) (cdr p2)))))))
+
+;; Fixture exercising concrete `!exec`/`!fs-ro` impls, parameterized impls, effect-polymorphic
+;; `!e` top-level defs, refined type-alias return types, and return-refinement effect expressions.
+(def- xar-st-ah-stats-src () -> str
+  (cat "(struct Box (v i64))\n"
+       "(type Positive (i64 (> result 0)))\n"
+       "(trait (Run a) (run ((x a)) -> i64 !exec))\n"
+       "(trait (Store s !e) (load ((x s)) -> i64 !e))\n"
+       "(impl (Run Box) (def run ((x Box)) -> i64 !exec (car (sys-exec (list \"/bin/true\") \"\"))))\n"
+       "(impl (Store Box !fs-ro) (def load ((x Box)) -> i64 !fs-ro (len (read-file \"/etc/hostname\"))))\n"
+       "(impl ((a Run)) (Run (list a)) (def run ((x (list a))) -> i64 !exec 0))\n"
+       "(def (wrap a !e :where (Store a !e)) ((x a)) -> i64 !e (load x))\n"
+       "(def pos-list () -> (list Positive) nil)\n"
+       "(def ref-chk ((x i64)) -> (i64 (not (null (spawn (lambda () x))))) x)\n"))
+
+;; Fixture verifying bare-imported refined aliases, `:only` + `seq_*` non-collision, interleaved
+;; bare/`:only`/empty-import cache epochs, and export-less flat & grouped struct/def shadowing match Python.
+(def- xar-st-ah-alias-ret-src () -> str
+  (cat "(module m (export Positive foo spawn sys-exec) (type Positive (i64 (not (null (spawn (lambda () result)))))) (type foo i64) (type (spawn a) (list a)) (type (sys-exec a) (list a)))\n"
+       "(module noexp (struct sys ((exec i64) (y i64))) (def spawn ((x i64)) x))\n"
+       "(module empty)\n"
+       "(module m2 (export foo-p) (type (foo-p a) (list a)))\n"
+       "(module noexp-flat (struct foo (x i64)))\n"
+       "(import m)\n"
+       "(def pos-list () -> (list Positive) nil)\n"
+       "(def sp-type () -> (list (spawn i64)) nil)\n"
+       "(def sx-type () -> (list (sys-exec i64)) nil)\n"
+       "(import m :only (foo))\n"
+       "(def seq-only () -> (list (seq_foo i64)) nil)\n"
+       "(def seq-bare () -> (list (map foo seq_foo)) nil)\n"
+       "(import empty)\n"
+       "(import m2)\n"
+       "(def fp-type () -> (list (foo-p i64)) nil)\n"
+       "(import noexp)\n"
+       "(import noexp-flat)\n"
+       "(def sx-grouped-shadow () -> (list (sys-exec i64)) nil)\n"
+       "(def fp-flat-shadow () -> (list (foo-p (spawn (lambda () 1)))) nil)\n"
+       "(def sp-shadow () -> (list (spawn i64)) nil)\n"))
+
+;; Fixture verifying a parameterized `impl` declaring an effect variable `!e` counts its `!e` method
+;; as effectful (`defuns=1, effectful=1`).
+(def- xar-st-ah-param-eff-impl-src () -> str
+  (cat "(trait (Store s !e) (load ((x s)) -> i64 !e))\n"
+       "(impl (s !e :where (Store s !e)) (Store (list s) !e) (def load ((x (list s))) -> i64 !e 1))\n"))
+
+;; Extract the first `effects:` banner tail from rendered `--annotate` text, or `""` when absent.
+(def- xar-st-banner-eff-line ((txt str)) -> str
+  (let ((i (string-find txt "effects: " 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((s (fx+ i 9))
+             (nl (string-find txt "\n" s)))
+        (if (fx< nl 0) (sub txt s (len txt)) (sub txt s nl))))))
+
+;; Self-test case 53: Alien-H renderer (`--lang alien-h` / `alien_h` / `al`) canonical delegation,
+;; determinism, exact AST round-trip via `surface.alien_h/to-aln`, LF/CRLF `#!` `--annotate`, dotted safety,
+;; exact impl/`!e`/refinement/type-alias stats & banner parity against Python, and alias norm.
+(def xar-st-alien-h (td) (!io !fs !exec !try)
+  (let* ((_td td)
+         (csrc (xar-st-sk-standalone-src))
+         (esrc (xar-st-sk-edge-src))
+         (msrc (xar-st-sk-touch-src))
+         (shsrc "#!/usr/bin/env alien-run\n;; Shebang probe.\n(def hi () -> i64 42)\n")
+         (crlfsrc "#!/usr/bin/env alien-run\r\n(def hi () -> i64 42)\r\n")
+         (dotsrc "(data . x)\n(struct . y)\n")
+         (ssrc (xar-st-ah-stats-src))
+         (asrc (xar-st-ah-alias-ret-src))
+         (psrc (xar-st-ah-param-eff-impl-src))
+         (cp (xar-parse-lisp csrc))
+         (ep (xar-parse-lisp esrc))
+         (mp (xar-parse-lisp msrc))
+         (sp (xar-parse-lisp shsrc))
+         (clp (xar-parse-lisp crlfsrc))
+         (dp (xar-parse-lisp dotsrc))
+         (stp (xar-parse-lisp ssrc))
+         (alp (xar-parse-lisp asrc))
+         (pp (xar-parse-lisp psrc)))
+    (if (or (null (car cp)) (null (car ep)) (null (car mp)) (null (car sp)) (null (car clp)) (null (car dp)) (null (car stp)) (null (car alp)) (null (car pp)))
+      (xar-st-report "alien-h-renderer" nil "self-test source parse error")
+      (bind (ah1 _d1 _s1 _e1 _l1) (xar-render-program-src csrc (cdr cp) "alien-h" nil)
+        (bind (ah2 _d2 _s2 _e2 _l2) (xar-render-program-src csrc (cdr cp) "alien-h" nil)
+          (bind (ah-ann _d3 _s3 _e3 _l3) (xar-render-program-src csrc (cdr cp) "alien-h" t)
+            (bind (ah-edge _d4 _s4 _e4 _l4) (xar-render-program-src esrc (cdr ep) "alien-h" nil)
+              (bind (ah-mob _d5 _s5 _e5 _l5) (xar-render-program-src msrc (cdr mp) "alien-h" nil)
+                (bind (ah-sh _d6 _s6 _e6 _l6) (xar-render-program-src shsrc (cdr sp) "alien-h" t)
+                  (bind (ah-crlf _d7 _s7 _e7 _l7) (xar-render-program-src crlfsrc (cdr clp) "alien-h" t)
+                    (bind (ah-dot _d8 _s8 _e8 _l8) (xar-render-program-src dotsrc (cdr dp) "alien-h" t)
+                      (bind (ah-st ds ss es _ls) (xar-render-program-src ssrc (cdr stp) "alien-h" t)
+                        (bind (py-st dp0 sp0 ep0 _lp) (xar-render-program-src ssrc (cdr stp) "py" t)
+                          (bind (ah-al da sa ea _la) (xar-render-program-src asrc (cdr alp) "alien-h" t)
+                            (bind (py-al dap sap eap _lap) (xar-render-program-src asrc (cdr alp) "py" t)
+                              (bind (ah-pe dpe spe epe _lpe) (xar-render-program-src psrc (cdr pp) "alien-h" t)
+                                (let* ((canon (ah/from-aln csrc))
+                                       (canon-ok (and (vecp canon) (eq (at canon 0) 'ok) (equal ah1 (at canon 1))
+                                                      (equal ah1 (xar-render-alien-h-plain csrc))))
+                                       (det (equal ah1 ah2))
+                                       (norm-ok (and (equal (xar-norm-lang "alien-h") "alien-h")
+                                                     (equal (xar-norm-lang "alien_h") "alien-h")
+                                                     (equal (xar-norm-lang "al") "alien-h")
+                                                     (equal (xar-norm-lang "ALIEN-H") "alien-h")))
+                                       (core-ok (xar-has-all ah1
+                                                  "struct state {"
+                                                  "enum tree {"
+                                                  "enum option<a> {"
+                                                  "match "
+                                                  "pub fn init()"
+                                                  "where "))
+                                       (rt-ok (and (xar-st-ah-rt-ok-p csrc ah1)
+                                                   (xar-st-ah-rt-ok-p csrc ah-ann)
+                                                   (xar-st-ah-rt-ok-p esrc ah-edge)
+                                                   (xar-st-ah-rt-ok-p msrc ah-mob)
+                                                   (xar-st-ah-rt-ok-p shsrc ah-sh)
+                                                   (xar-st-ah-rt-ok-p crlfsrc ah-crlf)
+                                                   (xar-st-ah-rt-ok-p dotsrc ah-dot)))
+                                       (ann-ok (and (xar-str-contains-p ah-ann "// [Alien pure view (alien-h) |")
+                                                    (not (xar-str-contains-p ah1 "// [Alien pure view (alien-h) |"))))
+                                       (st-ok (and (fx= ds 6) (fx= ss 1) (fx= es 4)
+                                                   (fx= ds dp0) (fx= ss sp0) (fx= es ep0)
+                                                   (xar-str-contains-p ah-st "// [Alien pure view (alien-h) | 6 fns, 1 structs | 4 effectful]")
+                                                   (equal (xar-st-banner-eff-line ah-st) "sys-exec=1, spawn=1")
+                                                   (equal (xar-st-banner-eff-line ah-st) (xar-st-banner-eff-line py-st))
+                                                   (fx= da dap) (fx= sa sap) (fx= ea eap)
+                                                   (equal (xar-st-banner-eff-line ah-al) "sys-exec=1, spawn=2")
+                                                   (equal (xar-st-banner-eff-line ah-al) (xar-st-banner-eff-line py-al))
+                                                   (fx= dpe 1) (fx= spe 0) (fx= epe 1)
+                                                   (xar-str-contains-p ah-pe "// [Alien pure view (alien-h) | 1 fns, 0 structs | 1 effectful]")))
+                                       (sh-ok (and (fx= (string-find ah-sh "#!/usr/bin/env alien-run\n" 0) 0)
+                                                   (xar-str-contains-p ah-sh "// [Alien pure view (alien-h) |")
+                                                   (fx= (string-find ah-crlf "#!/usr/bin/env alien-run" 0) 0)
+                                                   (xar-str-contains-p ah-crlf "// [Alien pure view (alien-h) |")))
+                                       (bad-tr (xa-try (lambda () (xar-render-program-src "(def broken (" nil "alien-h" nil))))
+                                       (fc-ok (and (vecp bad-tr) (not (eq (at bad-tr 0) 'ok))))
+                                       (ok (and canon-ok det norm-ok core-ok rt-ok ann-ok st-ok sh-ok fc-ok)))
+                                  (xar-st-report "alien-h-renderer" ok
+                                    (if ok
+                                      "alien-h canonical surface.alien_h parity, exact AST round-trip, LF/CRLF shebang, dotted safety, impl/!e/refinement/alias banner parity, alias norm & fail-closed passed"
+                                      (cat (xar-st-m-flags ("canon" canon-ok) ("det" det) ("norm" norm-ok) ("core" core-ok) ("rt" rt-ok) ("ann" ann-ok) ("st" st-ok) ("sh" sh-ok) ("fc" fc-ok))))))))))))))))))))))
