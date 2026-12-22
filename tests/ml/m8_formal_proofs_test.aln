@@ -19,6 +19,7 @@
 (import ml.kernels :as kr)
 (import ml.tensor :as ten)
 (import ml.pytree_uniq :as ptu)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and utility helpers
@@ -816,7 +817,10 @@
                 "  return 0;\n"
                 "}\n"))
          (_wc (write-file c-path c-src))
-         (r-cc (sh/exec-cmd (list "cc" "-O2" "-I" "ext/ml" c-path "-o" bin-path "-lm" "-lpthread" "-ldl") ""))
+         (w2r (rb/emit-ptx-overlays-into "." tmp-dir "common"))
+         (_w2 (assert-true (cat "emit common leaf: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+         (r-cc (sh/exec-cmd (append (list "cc" "-O2" "-I" "ext/ml" c-path)
+                                    (append (cdr w2r) (list "-o" bin-path "-lm" "-lpthread" "-ldl"))) ""))
          (_cc-ok (assert-eq "compile C11 rt_common.h oracle" 0 (at r-cc 0)))
          (r-run (sh/exec-cmd (list bin-path f16-f32-path f16-rt-path bf16-f32-path
                                    bf16-rt-path edge-f16-path edge-bf16-path) ""))

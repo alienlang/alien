@@ -113,7 +113,8 @@
          (fb-vg (sh/path-join dir "qd_ffi_leak_vg"))
          (cb-vg (sh/exec-cmd (list plain-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                    "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
-                                   "-Iext/ml" "-c" shim-c "-o" shim-vg-o) ""))
+                                   "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
+                                   "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml" "-c" shim-c "-o" shim-vg-o) ""))
          (_cvg (check (cat "build qd_ffi_leak shim (plain/valgrind): " (at cb-vg 2)) (fx= (at cb-vg 0) 0)))
          (lk-vg (sh/exec-cmd (append (list plain-cc "-O1" "-g" cabi-o shim-vg-o)
                                      (append leaves (list "-o" fb-vg "-pthread" "-ldl" "-lm"))) ""))
@@ -165,8 +166,9 @@
                                             "tests/ml/m14_qdecode_hardening_test.c" w2f hb)
                                (vec shim-c (list san-cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror"
                                                  "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
-                                                 "-Iext/ml" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
-                                                 "-c" shim-c "-o" shim-o) nil nil 1800))))
+                                                 "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
+                                                 "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml" "-fsanitize=address,undefined"
+                                                 "-fno-sanitize-recover=all" "-c" shim-c "-o" shim-o) nil nil 1800))))
             (let ((lk (sh/exec-cmd (append (list san-cc "-O1" "-g" "-fsanitize=address,undefined"
                                                  "-fno-sanitize-recover=all" cabi-o shim-o)
                                            (append leaves (list "-o" fb "-pthread" "-ldl" "-lm"))) "")))

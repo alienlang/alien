@@ -1497,7 +1497,7 @@ def merge_scorecard(
             "pt_headline_baseline": "gpt-fast style: module-buffer KV caches + torch.compile(mode=default) captured inside manual CUDA Graph; W8A16 uses autotuned Triton Tensor-Core (M<=64) + explicit cast/cuBLAS BF16 (M>64); W4A16 uses non-zero 0x99 weights",
             "ld_library_path_note": "On CUDA hosts where libcublas.so/libcuda.so live outside default loader paths, export LD_LIBRARY_PATH=<cuda_lib_dir>:$LD_LIBRARY_PATH for alien-ml-rt only (never for PyTorch, whose own RUNPATH libraries must win). Point it at the cuBLAS/cuBLASLt build PyTorch loads so aln_cublas_version == pt_cublas_version.",
             "reproduce_commands": {
-                "build_rt": "gcc -std=c11 -O3 -march=native -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Iext/ml -o build/alien-ml-rt ext/ml/alien_ml_rt.c -lm -lpthread -ldl",
+                "build_rt": "make ml-runtime",
                 "build_aln_bench": "./build/alien --file bench/ml/bench_a100_pt_vs_aln_infer.aln --lib-dir lib --bin build/bench_a100_aln -O2",
                 "parity_dump": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode dump-parity --parity-dir $TMPDIR/a100_parity",
                 "parity_aln": "./build/bench_a100_aln --call main -- --mode parity --parity-dir $TMPDIR/a100_parity --rt build/alien-ml-rt",

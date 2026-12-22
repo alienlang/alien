@@ -1,17 +1,11 @@
 /* In-process shared-library build of the Alien-ML runtime: libalien_ml_rt.so.
- *
- * This file compiles the daemon translation unit itself (alien_ml_rt.c with ALIEN_ML_RT_LIBRARY, which
- * only removes main()), then adds the C ABI declared in rt_ffi_api.h on top of the daemon's own RtState,
- * handle_line dispatcher, BATCH/PLAN executors, rt_op_* kernels and worker pool. No kernel, parser or
- * executor code is duplicated: alien_ml_ffi_rpc answers through the same send_all capture path the SHM ring
- * uses (shm_resp_capture), pointed at the caller's buffer instead of a shared mapping.
- *
- * Build with Vulkan support: make ml-runtime. For a standalone CPU/CUDA build:
+ * Compiles alien_ml_rt.c (ALIEN_ML_RT_LIBRARY) plus rt_ffi_api.h C ABI on the same RtState/dispatch path.
+ * Build: make ml-runtime (with Vulkan), or standalone CPU/CUDA:
  *   ./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir ext/ml/build
- *   cc -std=c11 -O3 -march=native -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
- *      -fPIC -shared -fvisibility=hidden ext/ml/alien_ml_rt_lib.c \
- *      ext/ml/build/rt_dlpack_leaves.o ext/ml/build/rt_dw_stream_leaves.o \
- *      -o ext/ml/build/libalien_ml_rt.so -pthread -ldl -lm
+ *   W2=$(./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --batch-w2 all --out-dir ext/ml/build --cache)
+ *   cc -std=c11 -O3 -march=native -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -fPIC -shared \
+ *      -fvisibility=hidden ext/ml/alien_ml_rt_lib.c $W2 ext/ml/build/rt_dlpack_leaves.o \
+ *      ext/ml/build/rt_dw_stream_leaves.o -o ext/ml/build/libalien_ml_rt.so -pthread -ldl -lm
  */
 
 #define ALIEN_ML_RT_LIBRARY 1
