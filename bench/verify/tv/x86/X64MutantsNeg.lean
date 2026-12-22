@@ -2073,8 +2073,41 @@ theorem exploit_tier2_lock_mod3_and_pmovmskb_mem_neg :
     checkStubTemplate badMinorFastLoop = false ∧
     encodeInstRaw (.shiftRI64_1 .shl Reg64.rax) = [0x48, 0xD1, 0xE0] ∧
     encodeInstRaw (.shiftRI64_1 .shr Reg64.rax) = [0x48, 0xD1, 0xE8] ∧
-    encodeInstRaw (.shiftRI64_1 .sar Reg64.rax) = [0x48, 0xD1, 0xF8] :=
-  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    And (encodeInstRaw (.shiftRI64_1 .sar Reg64.rax) = [0x48, 0xD1, 0xF8])
+    (let okGcRingTrim : GroundedRuntimeStub :=
+       { sym := "rt_w1s_gc_ring_trim", codeVA := 0x400180#64
+       , expectedBytes := [0x48, 0x3B, 0x75, 0xE8, 0xC3] }
+     let badGcRingTrim : GroundedRuntimeStub :=
+       { sym := "rt_w1s_gc_ring_trim", codeVA := 0x400180#64
+       , expectedBytes := [0x50, 0xC3] }
+     let okRingTrimOne : GroundedRuntimeStub :=
+       { sym := "rt_w1s_ring_trim_one", codeVA := 0x400180#64
+       , expectedBytes := [0x48, 0x3B, 0x75, 0xE8, 0xC3] }
+     let badRingTrimOne : GroundedRuntimeStub :=
+       { sym := "rt_w1s_ring_trim_one", codeVA := 0x400180#64
+       , expectedBytes := [0x50, 0xC3] }
+     let okSlabPoolNoar : GroundedRuntimeStub :=
+       { sym := "rt_w1s_slab_pool_op_noar", codeVA := 0x400180#64
+       , expectedBytes := [0x48, 0x3B, 0x75, 0xE8, 0xC3] }
+     let badSlabPoolNoar : GroundedRuntimeStub :=
+       { sym := "rt_w1s_slab_pool_op_noar", codeVA := 0x400180#64
+       , expectedBytes := [0x50, 0xC3] }
+     And ((lookupRuntimeTemplate "rt_w1s_gc_ring_trim").tier = .tier2Contracted)
+     (And ((lookupRuntimeTemplate "rt_w1s_ring_trim_one").tier = .tier2Contracted)
+     (And ((lookupRuntimeTemplate "rt_w1s_slab_pool_op_noar").tier = .tier2Contracted)
+     (And (checkStubTemplate okGcRingTrim = true)
+     (And (checkStubTemplate badGcRingTrim = false)
+     (And (checkStubTemplate okRingTrimOne = true)
+     (And (checkStubTemplate badRingTrimOne = false)
+     (And (checkStubTemplate okSlabPoolNoar = true)
+          (checkStubTemplate badSlabPoolNoar = false))))))))) :=
+  And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+  (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+  (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+  (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+  (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+  (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+  rfl)))))))))))))))))))))))))))))
 
 -- R7-11 (Claude M-1): Stack-imbalance and return-address-overwrite gadgets (`push rax; ret`,
 -- `push r11; ret`, `add rsp, 8; ret`, and `mov [rsp], rax; ret`) MUST ALL be rejected on both
