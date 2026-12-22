@@ -32,23 +32,24 @@
     adms-v2-block-count adms-v2-file-len adms-v2-extra-bytes adms-envelope-version-ext
     compute-feat-flags seg-vers-update-for-segs
     adms-encode adms-encode-v2 adms-header-decode adms-decode adms-header-decode-ext adms-decode-ext
-    adms-v2-verify-footer-ext)
+    adms-v2-verify-footer-ext
+    U60-MAX u60-valid-p read-u60 read-u60-ext push-zeros! all-zero-p
+    check-structs push-structs! push-segs! dec-structs dec-segs)
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
 
   ;; Unsigned 60-bit fixnum upper bound (2^60 - 1 = 1152921504606846975).
-  (def- U60-MAX () -> i64 1152921504606846975)
+  (def U60-MAX () -> i64 1152921504606846975)
 
   ;; True iff n lies in the unsigned 60-bit domain [0, 2^60 - 1] without importing db.types.
-  (def- u60-valid-p ((n i64)) -> bool
+  (def u60-valid-p ((n i64)) -> bool
     (and (fx>= n 0) (fx<= n (U60-MAX))))
 
   ;; Manifest format version and fixed sizes.
   (def ADMN-VERSION () -> i64 1)
   (def ADMN-SLOT-BYTES () -> i64 65536)
   (def- ADMN-HEADER-BYTES () -> i64 96)
-  (def- ADMN-TRAILER-BYTES () -> i64 4)
   (def ADMN-MAX-STRUCTS () -> i64 64)
   (def ADMN-MAX-SEGS () -> i64 448)
   (def ADMN-MAX-LOGS () -> i64 16)
@@ -68,7 +69,6 @@
   (def ADMS-MAX-PAYLOAD-BYTES () -> i64 67108864)
   (def ADMS-MAX-FILE-BYTES () -> i64 67108948)
   (def ADMS-V2-BLOCK-BYTES () -> i64 65536)
-  (def- ADMS-V2-FOOTER-FIXED-BYTES () -> i64 20)
   (def ADMS-V2-MIN-BYTES () -> i64 100)
   (def ADMS-V2-MAX-FILE-BYTES () -> i64 67113060)
 
@@ -224,7 +224,7 @@
              (or (fx= cls (DUR-CLASS-TERM)) (fx= cls (DUR-CLASS-POWER))))))
 
   ;; Decode an unsigned 60-bit little-endian integer at off, returning -1 if the top 4 bits are nonzero.
-  (def- read-u60 ((raw str) (off i64)) -> i64
+  (def read-u60 ((raw str) (off i64)) -> i64
     (let* ((lo (bytes-u32-at raw off))
            (hi (bytes-u32-at raw (fx+ off 4))))
       (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))
@@ -238,7 +238,7 @@
     (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
 
   ;; Push n zero bytes into sb (28 B/iter unrolled via strbuf-push-u56!).
-  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+  (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (cond
       ((fx>= n 28)
        (push-zeros! (strbuf-push-u56! (strbuf-push-u56! (strbuf-push-u56! (strbuf-push-u56! sb 0) 0) 0) 0)
@@ -248,7 +248,7 @@
       (t (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1)))))
 
   ;; True iff every byte of raw[i..end) is 0x00 (28 B/iter unrolled via bytes-u56-at).
-  (def- all-zero-p ((raw str) (i i64) (end i64)) -> bool
+  (def all-zero-p ((raw str) (i i64) (end i64)) -> bool
     (cond
       ((fx<= (fx+ i 28) end)
        (if (fx= (fxor (fxor (bytes-u56-at raw i) (bytes-u56-at raw (fx+ i 7)))
@@ -344,15 +344,8 @@
   (def admn-slot-header ((slot str)) -> (res/Result SlotHeader SegErr)
     (if (not (fx= (len slot) (ADMN-SLOT-BYTES))) (res/Err (SegBadLength)) (admn-slot-header-at slot 0)))
 
-  ;; True iff x is in xs.
-  (def- i64-mem-p ((x i64) (xs (list i64))) -> bool
-    (and (not (null xs)) (or (fx= x (car xs)) (i64-mem-p x (cdr xs)))))
-
-  ;; True iff s is in xs.
-  (def- str-mem-p ((s str) (xs (list str))) -> bool (sl/dbm-str-mem-p s xs))
-
   ;; Validate local structure entries for encoding or decoding (unique positive IDs, def-version >= 1, kind 1..3).
-  (def- check-structs ((xs (list StructEntry)) (seen (list i64))) -> (? SegErr)
+  (def check-structs ((xs (list StructEntry)) (seen (map i64 bool))) -> (? SegErr)
     (if (null xs)
       nil
       (let* ((e (car xs))
@@ -361,12 +354,12 @@
              (k (structentry-kind e)))
         (cond
           ((or (fx< id 1) (fx> id 4294967295) (fx< dv 1) (fx> dv 4294967295) (fx< k 1) (fx> k 3)) (SegBadStruct))
-          ((i64-mem-p id seen) (SegDupEntry))
-          (t (check-structs (cdr xs) (cons id seen)))))))
+          ((has seen id) (SegDupEntry))
+          (t (check-structs (cdr xs) (put seen id t)))))))
 
   ;; Validate segment entries (valid kind/filename/version-aware length cap/crc/cut <= manifest-cut/owner, unique
   ;; filenames, genesis.adms present; ADMS v2 67,113,060 B cap gated strictly on feat-flags bit 0 && SEG-KIND-ROWS).
-  (def- check-segs ((xs (list SegEntry)) (manifest-cut i64) (feat-flags i64) (seen (list str))
+  (def- check-segs ((xs (list SegEntry)) (manifest-cut i64) (feat-flags i64) (seen (map str bool))
                     (has-gen bool) (has-rows bool)) -> (? SegErr)
     (if (null xs)
       (cond
@@ -392,8 +385,8 @@
                (and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295)))
                (and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))))
            (SegBadSeg))
-          ((str-mem-p nm seen) (SegDupEntry))
-          (t (check-segs (cdr xs) manifest-cut feat-flags (cons nm seen)
+          ((has seen nm) (SegDupEntry))
+          (t (check-segs (cdr xs) manifest-cut feat-flags (put seen nm t)
                          (or has-gen (fx= k (SEG-KIND-GENESIS)))
                          (or has-rows (and (fx= k (SEG-KIND-ROWS)) (fx>= ln (ADMS-V2-MIN-BYTES))))))))))
 
@@ -434,10 +427,10 @@
          (SegBadHeader))
         ((or (fx> ns (ADMN-MAX-STRUCTS)) (fx> ng (ADMN-MAX-SEGS)) (fx< nl 1) (fx> nl (ADMN-MAX-LOGS)))
          (SegBadCounts))
-        (t (let ((e1 (check-structs (manifest-structs m) nil)))
+        (t (let ((e1 (check-structs (manifest-structs m) (map))))
              (if (not (null e1))
                e1
-               (let ((e2 (check-segs (manifest-segs m) cut ff nil nil nil)))
+               (let ((e2 (check-segs (manifest-segs m) cut ff (map) nil nil)))
                  (if (not (null e2))
                    e2
                    (let ((e3 (check-logs (manifest-logs m) aseq 0 0 0)))
@@ -447,7 +440,7 @@
                        (t nil)))))))))))
 
   ;; Push local structure entries into sb (12 bytes each).
-  (def- push-structs! ((sb !strbuf) (xs (list StructEntry))) -> !strbuf
+  (def push-structs! ((sb !strbuf) (xs (list StructEntry))) -> !strbuf
     (if (null xs)
       sb
       (let* ((e (car xs))
@@ -457,7 +450,7 @@
         (push-structs! (push-u16! s2 0) (cdr xs)))))
 
   ;; Push segment entries into sb (72 bytes each).
-  (def- push-segs! ((sb !strbuf) (xs (list SegEntry))) -> !strbuf
+  (def push-segs! ((sb !strbuf) (xs (list SegEntry))) -> !strbuf
     (if (null xs)
       sb
       (let* ((e (car xs))
@@ -517,7 +510,7 @@
           (res/Ok (strbuf-to-str (strbuf-push-u32! s5 crc)))))))
 
   ;; Decode n StructEntry records starting at off.
-  (def- dec-structs ((raw str) (off i64) (n i64) (acc (list StructEntry))) -> (res/Result (list StructEntry) SegErr)
+  (def dec-structs ((raw str) (off i64) (n i64) (acc (list StructEntry))) -> (res/Result (list StructEntry) SegErr)
     (if (fx<= n 0)
       (res/Ok (reverse acc))
       (let ((id (bytes-u32-at raw off)) (dv (bytes-u32-at raw (fx+ off 4)))
@@ -529,7 +522,7 @@
                           (cons (make-structentry id dv k (fx= av 1)) acc)))))))
 
   ;; Decode n SegEntry records starting at off.
-  (def- dec-segs ((raw str) (off i64) (n i64) (acc (list SegEntry))) -> (res/Result (list SegEntry) SegErr)
+  (def dec-segs ((raw str) (off i64) (n i64) (acc (list SegEntry))) -> (res/Result (list SegEntry) SegErr)
     (if (fx<= n 0)
       (res/Ok (reverse acc))
       (let ((k (at raw off)) (nlen (read-u16 raw (fx+ off 4))) (pad2 (read-u16 raw (fx+ off 38)))
@@ -847,7 +840,7 @@
            (res/Ok (make-segment (segmentext-header seg) (ext-bytes-to-str pay 0 (ext-bytes-len pay)))))))))
 
   ;; Decode an unsigned 60-bit little-endian integer at off in an ext-bytes view, returning -1 if top 4 bits nonzero.
-  (def- read-u60-ext ((raw ext-bytes) (off i64)) -> i64
+  (def read-u60-ext ((raw ext-bytes) (off i64)) -> i64
     (let* ((lo (ext-bytes-u32-at raw off))
            (hi (ext-bytes-u32-at raw (fx+ off 4))))
       (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))

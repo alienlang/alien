@@ -48,11 +48,6 @@
   ;; Decoded ADRG v1 register checkpoint payload: bind-kind (0=unbound, 1=pending, 2=confirmed), group-id, HLC, rows.
   (struct RegCkptPayload (bind-kind i64) (group-id i64) (hlc i64) (rows (list (pair i64 sy/SyncRow))))
 
-  ;; Read u60 from an 8-byte LE lane at off; returns -1 if top 4 bits are non-zero.
-  (def- u60-at ((s str) (off i64)) -> i64
-    (let ((lo (bytes-u32-at s off)) (hi (bytes-u32-at s (fx+ off 4))))
-      (if (fx> hi 268435455) -1 (fxor lo (fxshl hi 32)))))
-
   ;; Encode ADGP v1 payload for ADML-OP-GROUP: "ADGP"(4) ver:u32(4) group-id:u64(8).
   (def adgp-encode ((group-id i64)) -> (res/Result str SyncPersistErr)
     (if (or (fx< group-id 1) (fx> group-id (dbt/DB-U60-MAX)))
@@ -68,7 +63,7 @@
   (def- adgp-decode ((raw str)) -> (res/Result GroupFramePayload SyncPersistErr)
     (if (or (not (fx= (len raw) 16)) (not (string-eq-at raw 0 "ADGP")) (not (fx= (bytes-u32-at raw 4) (ADGP-VERSION))))
       (sp-err (SpBadPayload))
-      (let ((gid (u60-at raw 8)))
+      (let ((gid (sg/read-u60 raw 8)))
         (if (fx< gid 1) (sp-err (SpBadPayload)) (res/Ok (make-groupframepayload gid))))))
 
   ;; Group (tid . SyncRow) pairs into batched ReqPush items (at most 1 item per table per run, never hitting 4,096).
@@ -177,7 +172,7 @@
     (let ((n (len raw)))
       (if (or (fx< n 24) (not (string-eq-at raw 0 "ADSM")))
         (sp-err (SpBadPayload))
-        (let ((ver (bytes-u32-at raw 4)) (pt (u60-at raw 8))
+        (let ((ver (bytes-u32-at raw 4)) (pt (sg/read-u60 raw 8))
               (al (bytes-u32-at raw 16)) (cfield (bytes-u32-at raw 20)))
           (if (or (fx< pt 0) (fx> (fx+ 24 al) n)
                   (and (not (fx= ver (ADSM-VERSION))) (not (fx= ver (ADSM-VERSION-V2)))))
@@ -240,7 +235,7 @@
               (not (fx= (char-code-at raw 11) 0)))
         (sp-err (SpBadPayload))
         (let ((ver (bytes-u32-at raw 4)) (bk (char-code-at raw 8)) (cfield (bytes-u32-at raw 12))
-              (gid (u60-at raw 16)) (hlc (u60-at raw 24)))
+              (gid (sg/read-u60 raw 16)) (hlc (sg/read-u60 raw 24)))
           (if (or (fx< bk 0) (fx> bk 2) (fx< gid 0) (fx< hlc 0)
                   (and (fx= bk 0) (not (fx= gid 0))) (and (fx> bk 0) (fx< gid 1))
                   (and (not (fx= ver (ADRG-VERSION))) (not (fx= ver (ADRG-VERSION-V2)))))

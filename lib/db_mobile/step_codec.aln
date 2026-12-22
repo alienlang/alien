@@ -58,8 +58,6 @@
   (def STATUS-DURABILITY-UNAVAILABLE () -> i64 905)
   ;; Stored schema version exceeds the application's expected schema version (section 6.9).
   (def STATUS-SCHEMA-TOO-NEW () -> i64 906)
-  ;; Stored schema version is older than expected and migrations did not complete (section 6.9).
-  (def- STATUS-SCHEMA-OLDER () -> i64 907)
   ;; Search or vector index is unavailable on this handle (read-only open or re-index pending).
   (def STATUS-INDEX-UNAVAILABLE () -> i64 908)
   ;; Handle has been poisoned by an earlier persistence failure.

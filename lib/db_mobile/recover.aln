@@ -185,11 +185,6 @@
   ;; Genesis Segment Creation-Parameters Payload (section 6.10 S7)
   ;; ---------------------------------------------------------------------------
 
-  ;; Read u60 from 8-byte LE lane at off; returns -1 if top 4 bits are non-zero.
-  (def- u60-at ((s str) (off i64)) -> i64
-    (let ((lo (bytes-u32-at s off)) (hi (bytes-u32-at s (fx+ off 4))))
-      (if (fx> hi 268435455) -1 (fxor lo (fxshl hi 32)))))
-
   ;; Encode ADMG v1 genesis payload (sections 6.5, 6.10 S7, 9.3):
   ;; "ADMG"(4) ver(4) mode(1) cls(1) pad(2) heap-budget(8) replica-id(8) schema-len(4) pad2(4) init-schema(schema-len).
   (def genesis-payload-encode ((gp GenesisParams)) -> (res/Result str RecErr)
@@ -223,8 +218,8 @@
              (not (fx= (bytes-u32-at b 32) 0))) (res/Err (RecSegmentCorrupt)))
         (t (let ((m (char-code-at b 8))
                  (c (char-code-at b 9))
-                 (hb (u60-at b 12))
-                 (rid (u60-at b 20))
+                 (hb (sg/read-u60 b 12))
+                 (rid (sg/read-u60 b 20))
                  (slen (bytes-u32-at b 28)))
              (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (fx< rid 1) (fx< slen 1)
                      (not (fx= n (fx+ (GENESIS-PAYLOAD-HEADER-BYTES) slen))))
@@ -320,7 +315,7 @@
   (def- scan-any-valid-frame-p ((b str) (off i64) (n i64) (salt str) (first-lsn i64)) -> bool
     (if (fx> (fx+ off (lg/ADML-FRAME-OVERHEAD)) n)
       nil
-      (let ((cand-lsn (u60-at b (fx+ off 8))))
+      (let ((cand-lsn (sg/read-u60 b (fx+ off 8))))
         (if (and (fx>= cand-lsn first-lsn) (dbt/db-u60-valid-p cand-lsn))
           (match (lg/adml-next b off salt cand-lsn)
             ((lg/NextFrame _) t)

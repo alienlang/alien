@@ -298,28 +298,8 @@
                ec
                (let* ((p0 (sl/ffislot-payload slot))
                       (fast (try-r1-open-select-ptr p0 req-ptr len-rc open-sel-fn))
-                      (out (if (not (null fast)) fast (funcall step-fn p0 (ffi-read-str req-ptr len-rc))))
-                      (new-p (car out))
-                      (resp (car (cdr out)))
-                      (pois (cdr (cdr out)))
-                      (rlen (len resp)))
-                 (cond
-                   ((or (fx< rlen (pr/ADMP-MIN-BYTES)) (fx> rlen (pr/ADMR-MAX-BYTES)))
-                    (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
-                   ((fx< cap-rc rlen)
-                    (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-                      (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS)))
-                      (sl/ADM-ABI-ERR-POISONED)))
-                   ((and (fx> rlen 0) (ffi-ptr-null? dst))
-                    (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-                      (sl/ADM-ABI-ERR-SPAN)
-                      (sl/ADM-ABI-ERR-POISONED)))
-                   (t
-                    (ffi-write-bytes dst rlen resp)
-                    (cond
-                      (pois (progn (ffi-handle-poison h) rlen))
-                      ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) rlen)
-                      (t (sl/ADM-ABI-ERR-POISONED)))))))))))))
+                      (out (if (not (null fast)) fast (funcall step-fn p0 (ffi-read-str req-ptr len-rc)))))
+                 (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out)))))))))))
 
   ;; Shared completion helper for r1-adm-exec-into* once step output (new-p, resp, pois) is produced.
   (def- (r1-finish-exec-into s) ((h i64) (dst int) (cap-rc i64) (new-p s) (resp str) (pois bool)) -> i64 !ffi
