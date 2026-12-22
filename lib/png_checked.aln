@@ -1,0 +1,595 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 2083 / ISO 15948 PNG Image Header & Chunk
+;;; Anti-CVE Validator, IEEE CRC-32 & Minimal 1x1 RGBA Encoder
+;;; (`--caps none --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes:
+;;;   -1 bad bounds/flags/caps/meta/args,
+;;;   -2 missing or invalid 8-byte PNG signature (`89 50 4E 47 0D 0A 1A 0A`),
+;;;   -3 invalid chunk header (length > 0x7FFFFFFF, non-ASCII-letter chunk type, or RFC 2083 s3.3 reserved bit set on 3rd type byte),
+;;;   -4 truncated chunk header/payload/CRC or missing IEND at EOF,
+;;;   -5 IEEE CRC-32 mismatch over `type || data`,
+;;;   -6 IHDR structural error (first chunk not IHDR, duplicate IHDR, or length != 13),
+;;;   -7 IHDR content/bomb error (dims, max-dim, max-pixels, max-decoded-bytes/overflow,
+;;;      invalid (color-type, bit-depth), compression != 0, filter != 0, bad/forbidden interlace),
+;;;   -8 chunk ordering/length error (IEND len != 0, missing IDAT, non-consecutive IDAT,
+;;;      PLTE forbidden/dup/after-IDAT/after-tRNS/missing-for-indexed/bad-len/over-palette,
+;;;      tRNS forbidden/dup/after-IDAT/before-PLTE/bad-len),
+;;;   -9 unknown critical chunk (`(byte0 & 32) == 0` outside {IHDR, PLTE, IDAT, IEND}),
+;;;   -10 DoS cap exceeded (`chunk_count > max-chunks` or `idat_bytes > max-idat-bytes`),
+;;;   -11 ancillary decompression-bomb cap exceeded (`iCCP`/`zTXt`/`iTXt` forbidden or > cap),
+;;;   -12 trailing bytes after IEND without `FLAG-ALLOW-TRAILING`,
+;;;   -13 destination buffer `dst` too small in `png-encode-1x1-rgba-into` (`dst` untouched).
+;;; Flags (`0..31`):
+;;;   1=FLAG-ALLOW-TRAILING, 2=FLAG-FORBID-INTERLACE, 4=FLAG-FORBID-ANCILLARY-BOMBS,
+;;;   8=FLAG-SKIP-CRC (opt-out), 16=FLAG-VERIFY-CRC (overrides SKIP-CRC; CRC on by default).
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on both success and error):
+;;;   [0]=rc/next_pos, [1]=width, [2]=height, [3]=bit_depth, [4]=color_type,
+;;;   [5]=interlace, [6]=decoded_bytes, [7]=chunk_count, [8]=idat_bytes,
+;;;   [9]=plte_entries + (has_trns ? 1024 : 0).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module png_checked
+  (import result :as res)
+  (export png-flags-valid? png-crc-enabled? png-has-sig?
+          png-ct-bd-valid? png-bpp png-decoded-bytes
+          png-crc32 png-meta-new png-meta-rc
+          png-parse-ihdr-into
+          png-validate-into png-validate png-valid? png-validate-checked
+          png-encode-1x1-rgba-size png-encode-1x1-rgba-check
+          png-encode-1x1-rgba-into png-encode-1x1-rgba-checked)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Maximum signed 61-bit Alien fixnum (`2^60 - 1`).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Read big-endian unsigned 32-bit integer at `buf[p..p+4)` (total via `get-u8`).
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+
+  ;; Write big-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand (fxshr v 24) 255))
+          (+ p 1) (fxand (fxshr v 16) 255))
+        (+ p 2) (fxand (fxshr v 8) 255))
+      (+ p 3) (fxand v 255)))
+
+  ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def png-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8, 16}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; True iff strict IEEE CRC-32 verification is active for `flags` (on by default;
+  ;; disabled only when `FLAG-SKIP-CRC=8` is set and `FLAG-VERIFY-CRC=16` is unset).
+  (def png-crc-enabled? ((flags i64)) -> bool
+    (or (flag-set? flags 16) (not (flag-set? flags 8))))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer for `png-validate-into`.
+  (def png-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def png-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Update final summary slots `meta[0,7,8,9]` on `IEND` success (slots `1..6` hold IHDR).
+  (def- meta-finish ((meta !i64-vec) (next-pos i64) (chunks i64) (idat-bytes i64)
+                     (plte-entries i64) (has-trns bool)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64 (put-i64 meta 0 next-pos) 7 chunks)
+          8 idat-bytes)
+        9 (+ plte-entries (if has-trns 1024 0)))))
+
+  ;; 2. Pure Zero-Alloc Branchless IEEE 802.3 / RFC 2083 CRC-32 (8-Bit GF(2) Basis)
+  ;; Branchless 1-byte IEEE CRC-32 step using the exact 8-bit GF(2) reflected basis for `0xEDB88320`.
+  (def- crc32-step-byte ((c i64) (b i64)) -> i64
+    (let* ((x (fxand (fxxor c b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 1996959894))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 3993919788))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 124634137))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 249268274))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 498536548))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 997073096))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 1994146192))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 3988292384))
+           (t0 (fxxor (fxxor m0 m1) (fxxor m2 m3)))
+           (t1 (fxxor (fxxor m4 m5) (fxxor m6 m7))))
+      (fxxor (fxshr c 8) (fxxor t0 t1))))
+
+  ;; Tail-recursive zero-alloc branchless IEEE CRC-32 loop over `buf[i..end)`.
+  (def- crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (fxxor c 4294967295))
+      ((<= rem 0) (fxxor c 4294967295))
+      (t (crc32-loop buf (+ i 1) end (crc32-step-byte c (get-u8 buf i)) (- rem 1)))))
+
+  ;; Compute IEEE 802.3 / RFC 2083 CRC-32 over `buf[pos..pos+clen)`, or `-1` on invalid span.
+  (def png-crc32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos clen))
+      -1
+      (crc32-loop buf pos (+ pos clen) 4294967295 clen)))
+
+  ;; 3. PNG Signature, Chunk-Type & IHDR / RFC 2083 s11.2.2 Validators
+  ;; True iff `buf[pos..pos+8)` equals the exact 8-byte PNG signature `89 50 4E 47 0D 0A 1A 0A`.
+  (def png-has-sig? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 8)
+         (= (get-u8 buf pos) 137)
+         (= (get-u8 buf (+ pos 1)) 80)
+         (= (get-u8 buf (+ pos 2)) 78)
+         (= (get-u8 buf (+ pos 3)) 71)
+         (= (get-u8 buf (+ pos 4)) 13)
+         (= (get-u8 buf (+ pos 5)) 10)
+         (= (get-u8 buf (+ pos 6)) 26)
+         (= (get-u8 buf (+ pos 7)) 10)))
+
+  ;; True iff byte `b` is an ASCII letter `[A-Za-z]` required by RFC 2083 chunk type codes.
+  (def- ascii-alpha? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))))
+
+  ;; True iff `(ct, bd)` is a valid RFC 2083 s11.2.2 `(color-type, bit-depth)` combination.
+  (def png-ct-bd-valid? ((ct i64) (bd i64)) -> bool
+    (case ct
+      (0 (or (= bd 1) (= bd 2) (= bd 4) (= bd 8) (= bd 16)))
+      (2 (or (= bd 8) (= bd 16)))
+      (3 (or (= bd 1) (= bd 2) (= bd 4) (= bd 8)))
+      (4 (or (= bd 8) (= bd 16)))
+      (6 (or (= bd 8) (= bd 16)))
+      (else nil)))
+
+  ;; Bits per pixel for valid `(ct, bd)` (`1..64`), or `-1` on invalid `(color-type, bit-depth)`.
+  (def png-bpp ((ct i64) (bd i64)) -> i64
+    (if (not (png-ct-bd-valid? ct bd))
+      -1
+      (case ct
+        (0 bd)
+        (2 (* 3 bd))
+        (3 bd)
+        (4 (* 2 bd))
+        (6 (* 4 bd))
+        (else -1))))
+
+  ;; Maximum palette entries `2^bd` permitted for indexed color type `3` (`0` otherwise).
+  (def- indexed-max-plte ((bd i64)) -> i64
+    (case bd
+      (1 2)
+      (2 4)
+      (4 16)
+      (8 256)
+      (else 0)))
+
+  ;; Safe integer division by a positive divisor (`0` when `den <= 0`, enabling typed Lean extraction).
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Overflow-safe raw scanline byte count for one rectangular pass `pw x ph` at `bpp` bits/pixel.
+  ;; Returns `0` for an empty pass (`pw <= 0` or `ph <= 0`), `-1` on 61-bit fixnum overflow,
+  ;; or exact `ph * (1 + ceil(pw * bpp / 8))` in `[1, max-fixnum]`.
+  (def- pass-decoded-bytes ((pw i64) (ph i64) (bpp i64)) -> i64
+    (if (or (<= pw 0) (<= ph 0))
+      0
+      (let ((row-bytes (+ 1 (/ (+ (* pw bpp) 7) 8))))
+        (if (> ph (div-pos (max-fixnum) row-bytes))
+          -1
+          (* ph row-bytes)))))
+
+  ;; Add one RFC 2083 Adam7 pass `(x0, dx, y0, dy)` byte count to running total `acc`,
+  ;; propagating `-1` on any 61-bit fixnum overflow (`acc + pb > max-fixnum`).
+  (def- add-adam7-pass ((acc i64) (w i64) (h i64) (bpp i64)
+                        (x0 i64) (dx i64) (y0 i64) (dy i64)) -> i64
+    (if (< acc 0)
+      -1
+      (let* ((pw (if (<= w x0) 0 (+ 1 (div-pos (- (- w 1) x0) dx))))
+             (ph (if (<= h y0) 0 (+ 1 (div-pos (- (- h 1) y0) dy))))
+             (pb (pass-decoded-bytes pw ph bpp)))
+        (if (or (< pb 0) (> pb (- (max-fixnum) acc)))
+          -1
+          (+ acc pb)))))
+
+  ;; Overflow-safe decoded raw scanline byte count for non-interlaced (`interlace = 0`:
+  ;; `h * (1 + ceil(w * bpp / 8))`) or RFC 2083 Adam7 interlaced (`interlace = 1`: exact
+  ;; O(1) sum over all 7 passes), guaranteed `<= 2^60 - 1`, or `-1` on invalid fields/overflow.
+  (def png-decoded-bytes ((w i64) (h i64) (ct i64) (bd i64) (interlace i64)) -> i64
+    (let ((bpp (png-bpp ct bd)))
+      (cond
+        ((or (< w 1) (> w 2147483647) (< h 1) (> h 2147483647) (< bpp 1)) -1)
+        ((= interlace 0) (pass-decoded-bytes w h bpp))
+        ((= interlace 1)
+         (let* ((a1 (add-adam7-pass 0 w h bpp 0 8 0 8))
+                (a2 (add-adam7-pass a1 w h bpp 4 8 0 8))
+                (a3 (add-adam7-pass a2 w h bpp 0 4 4 8))
+                (a4 (add-adam7-pass a3 w h bpp 2 4 0 4))
+                (a5 (add-adam7-pass a4 w h bpp 0 2 2 4))
+                (a6 (add-adam7-pass a5 w h bpp 1 2 0 2)))
+           (add-adam7-pass a6 w h bpp 0 1 1 2)))
+        (t -1))))
+
+  ;; Validate parsed 13-byte IHDR payload at `buf[off..off+13)` and populate `meta[0..9]`.
+  (def- parse-ihdr-core ((buf &u8-vec) (off i64) (flags i64)
+                         (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (let ((w (get-be32 buf off))
+          (h (get-be32 buf (+ off 4)))
+          (bd (get-u8 buf (+ off 8)))
+          (ct (get-u8 buf (+ off 9)))
+          (cm (get-u8 buf (+ off 10)))
+          (fm (get-u8 buf (+ off 11)))
+          (im (get-u8 buf (+ off 12))))
+      (cond
+        ((or (< w 1) (> w 2147483647) (< h 1) (> h 2147483647)) (meta-fail meta -7))
+        ((or (> w max-dim) (> h max-dim) (> h (div-pos max-pixels w))) (meta-fail meta -7))
+        ((or (not (png-ct-bd-valid? ct bd)) (not (= cm 0)) (not (= fm 0))) (meta-fail meta -7))
+        ((or (and (not (= im 0)) (not (= im 1))) (and (= im 1) (flag-set? flags 2)))
+         (meta-fail meta -7))
+        (t
+         (let ((dec (png-decoded-bytes w h ct bd im)))
+           (if (or (< dec 1) (> dec max-decoded-bytes))
+             (meta-fail meta -7)
+             (meta-write meta (+ off 13) w h bd ct im dec 1 0 0)))))))
+
+  ;; Zero-alloc standalone IHDR 13-byte payload validator populating caller's 10-slot `meta`.
+  ;; Returns `meta` with `meta[0] = off + 13` on success, or `-1`/`-6`/`-7` with `meta[1..9] = -1`.
+  (def png-parse-ihdr-into ((buf &u8-vec) (off i64) (clen i64) (flags i64)
+                            (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) meta)
+      ((or (not (check-span (u8-vec-len buf) off clen))
+           (not (png-flags-valid? flags))
+           (< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))
+       (meta-fail meta -1))
+      ((not (= clen 13)) (meta-fail meta -6))
+      (t (parse-ihdr-core buf off flags max-dim max-pixels max-decoded-bytes meta))))
+
+  ;; 4. Strict Chunk Framing, Ordering & Anti-CVE State Machine
+  ;; Validate one chunk header, span, and optional IEEE CRC-32 at `buf[cur..end)`.
+  ;; Returns `clen >= 0` on success, or exact error `-3` (bad len/type), `-4` (truncated), `-5` (bad CRC).
+  (def- check-chunk-frame ((buf &u8-vec) (cur i64) (end i64) (flags i64)) -> i64
+    (if (< (- end cur) 12)
+      -4
+      (let ((clen (get-be32 buf cur))
+            (t0 (get-u8 buf (+ cur 4)))
+            (t1 (get-u8 buf (+ cur 5)))
+            (t2 (get-u8 buf (+ cur 6)))
+            (t3 (get-u8 buf (+ cur 7))))
+        (cond
+          ((> clen 2147483647) -3)
+          ((not (and (ascii-alpha? t0) (ascii-alpha? t1) (ascii-alpha? t2) (ascii-alpha? t3)
+                     (= (fxand t2 32) 0))) -3)
+          ((> clen (- (- end cur) 12)) -4)
+          ((and (png-crc-enabled? flags)
+                (not (= (png-crc32 buf (+ cur 4) (+ 4 clen)) (get-be32 buf (+ (+ cur 8) clen)))))
+           -5)
+          (t clen)))))
+
+  ;; True iff 32-bit chunk tag is a zlib-compressed ancillary bomb vector (`iCCP`/`zTXt`/`iTXt`).
+  (def- ancillary-bomb-tag? ((tag i64)) -> bool
+    (or (= tag 1766015824) (= tag 2052348020) (= tag 1767135348)))
+
+  ;; Validate one `PLTE` chunk against RFC 2083 ordering, color-type, and `2^bit-depth` rules.
+  ;; Returns `plte-entries` (`1..256`) on success, or `-8` on violation.
+  (def- check-plte ((ct i64) (bd i64) (clen i64) (idat-state i64) (plte-entries i64) (has-trns bool)) -> i64
+    (cond
+      ((or (= ct 0) (= ct 4) (> plte-entries 0) (> idat-state 0) has-trns) -8)
+      ((or (< clen 3) (> clen 768) (not (= (mod clen 3) 0))) -8)
+      (t
+       (let ((entries (/ clen 3)))
+         (if (and (= ct 3) (> entries (indexed-max-plte bd))) -8 entries)))))
+
+  ;; Validate one `tRNS` chunk against RFC 2083 ordering, color-type, and exact length rules.
+  ;; Returns `0` on success, or `-8` on violation.
+  (def- check-trns ((ct i64) (clen i64) (idat-state i64) (plte-entries i64) (has-trns bool)) -> i64
+    (cond
+      ((or has-trns (> idat-state 0) (= ct 4) (= ct 6)) -8)
+      ((= ct 0) (if (= clen 2) 0 -8))
+      ((= ct 2) (if (= clen 6) 0 -8))
+      ((= ct 3) (if (and (> plte-entries 0) (>= clen 1) (<= clen plte-entries)) 0 -8))
+      (t -8)))
+
+  ;; Validate one non-`IDAT`, non-`IEND` post-`IHDR` chunk, returning packed next state or `-6..-11`:
+  ;; `0` = ancillary ok, `1..256` = new `plte-entries`, `1024` = set `has-trns`.
+  (def- check-other-chunk ((tag i64) (t0 i64) (clen i64) (flags i64) (ct i64) (bd i64)
+                           (max-ancillary-bytes i64) (idat-state i64)
+                           (plte-entries i64) (has-trns bool)) -> i64
+    (cond
+      ((= tag 1229472850) -6)
+      ((= tag 1347179589) (check-plte ct bd clen idat-state plte-entries has-trns))
+      ((= tag 1951551059)
+       (let ((tr (check-trns ct clen idat-state plte-entries has-trns)))
+         (if (< tr 0) tr 1024)))
+      ((ancillary-bomb-tag? tag)
+       (if (or (flag-set? flags 4) (> clen max-ancillary-bytes)) -11 0))
+      ((= (fxand t0 32) 0) -9)
+      (t 0)))
+
+  ;; Tail-recursive post-`IHDR` PNG chunk scanner enforcing RFC 2083 ordering, CRC-32, and DoS caps.
+  (def- scan-chunks-loop ((buf &u8-vec) (cur i64) (end i64) (flags i64) (ct i64) (bd i64)
+                          (max-chunks i64) (max-idat-bytes i64) (max-ancillary-bytes i64)
+                          (chunks i64) (idat-state i64) (idat-bytes i64)
+                          (plte-entries i64) (has-trns bool)
+                          (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) (meta-fail meta -4))
+      ((<= rem 0) (meta-fail meta -4))
+      ((< (- end cur) 12) (meta-fail meta -4))
+      ((>= chunks max-chunks) (meta-fail meta -10))
+      (t
+       (let ((clen (check-chunk-frame buf cur end flags)))
+         (if (< clen 0)
+           (meta-fail meta clen)
+           (let* ((t0 (get-u8 buf (+ cur 4)))
+                  (tag (get-be32 buf (+ cur 4)))
+                  (next-pos (+ (+ cur 12) clen))
+                  (nchunks (+ chunks 1)))
+             (cond
+               ((= tag 1229278788)
+                (cond
+                  ((or (not (= clen 0)) (= idat-state 0) (<= idat-bytes 0)) (meta-fail meta -8))
+                  ((and (not (flag-set? flags 1)) (< next-pos end)) (meta-fail meta -12))
+                  (t (meta-finish meta next-pos nchunks idat-bytes plte-entries has-trns))))
+               ((= tag 1229209940)
+                (cond
+                  ((or (= idat-state 2) (and (= ct 3) (= plte-entries 0))) (meta-fail meta -8))
+                  ((> clen (- max-idat-bytes idat-bytes)) (meta-fail meta -10))
+                  (t (scan-chunks-loop buf next-pos end flags ct bd
+                                       max-chunks max-idat-bytes max-ancillary-bytes
+                                       nchunks 1 (+ idat-bytes clen) plte-entries has-trns
+                                       meta (- rem 1)))))
+               (t
+                (let* ((nis (if (= idat-state 1) 2 idat-state))
+                       (ores (check-other-chunk tag t0 clen flags ct bd max-ancillary-bytes
+                                                nis plte-entries has-trns)))
+                  (if (< ores 0)
+                    (meta-fail meta ores)
+                    (let ((nplte (if (and (>= ores 1) (<= ores 256)) ores plte-entries))
+                          (ntrns (or (= ores 1024) has-trns)))
+                      (scan-chunks-loop buf next-pos end flags ct bd
+                                        max-chunks max-idat-bytes max-ancillary-bytes
+                                        nchunks nis idat-bytes nplte ntrns
+                                        meta (- rem 1)))))))))))))
+
+  ;; Start post-`IHDR` chunk scanning from `p1` with guaranteed non-negative fuel `rem`.
+  (def- scan-chunks-start ((buf &u8-vec) (p1 i64) (end i64) (flags i64) (ct i64) (bd i64)
+                           (max-chunks i64) (max-idat-bytes i64) (max-ancillary-bytes i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (if (or (< p1 0) (> p1 end))
+      (meta-fail meta -4)
+      (scan-chunks-loop buf p1 end flags ct bd
+                        max-chunks max-idat-bytes max-ancillary-bytes
+                        1 0 0 0 nil meta (+ (- end p1) 1))))
+
+  ;; Zero-alloc RFC 2083 PNG validator writing all 10 metadata/status slots into caller's `meta`.
+  ;; Steady-state reuse performs `0` GC allocations and overwrites all 10 slots on success or error.
+  (def png-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                          (max-chunks i64) (max-idat-bytes i64) (max-ancillary-bytes i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) meta)
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (png-flags-valid? flags))
+           (< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0)
+           (< max-chunks 0) (< max-idat-bytes 0) (< max-ancillary-bytes 0))
+       (meta-fail meta -1))
+      ((not (png-has-sig? buf pos end)) (meta-fail meta -2))
+      (t
+       (let ((p0 (+ pos 8)))
+         (cond
+           ((< (- end p0) 12) (meta-fail meta -4))
+           ((<= max-chunks 0) (meta-fail meta -10))
+           (t
+            (let ((clen (check-chunk-frame buf p0 end flags)))
+              (cond
+                ((< clen 0) (meta-fail meta clen))
+                ((or (not (= (get-be32 buf (+ p0 4)) 1229472850)) (not (= clen 13)))
+                 (meta-fail meta -6))
+                (t
+                 (let* (((m1 !i64-vec) (parse-ihdr-core buf (+ p0 8) flags
+                                                        max-dim max-pixels max-decoded-bytes meta))
+                        (rc (png-meta-rc m1)))
+                   (if (< rc 0)
+                     m1
+                     (let ((bd (get-i64 m1 3))
+                           (ct (get-i64 m1 4)))
+                       (scan-chunks-start buf (+ p0 25) end flags ct bd
+                                          max-chunks max-idat-bytes max-ancillary-bytes m1)))))))))))))
+
+  ;; Convenience RFC 2083 PNG validator returning `next_pos > 0` or exact error `-1..-12`.
+  (def png-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                     (max-chunks i64) (max-idat-bytes i64) (max-ancillary-bytes i64)) -> i64
+    (png-meta-rc
+      (png-validate-into buf pos end flags max-dim max-pixels max-decoded-bytes
+                         max-chunks max-idat-bytes max-ancillary-bytes (png-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` is a valid PNG under limits.
+  (def png-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                   (max-chunks i64) (max-idat-bytes i64) (max-ancillary-bytes i64)) -> bool
+    (> (png-validate buf pos end flags max-dim max-pixels max-decoded-bytes
+                     max-chunks max-idat-bytes max-ancillary-bytes)
+       0))
+
+  ;; Human-readable diagnostic message for error codes `-1..-13`.
+  (def- png-err-msg ((r i64)) -> str
+    (case r
+      (-1 "png: bad bounds/flags/caps/args")
+      (-2 "png: invalid 8-byte PNG signature")
+      (-3 "png: invalid chunk length or type")
+      (-4 "png: truncated chunk or missing IEND")
+      (-5 "png: chunk CRC-32 mismatch")
+      (-6 "png: missing, duplicate, or bad-length IHDR")
+      (-7 "png: invalid IHDR fields or pixel/decoded-size bomb")
+      (-8 "png: invalid chunk ordering or PLTE/tRNS/IEND rule")
+      (-9 "png: unknown critical chunk")
+      (-10 "png: max-chunks or max-idat-bytes cap exceeded")
+      (-11 "png: ancillary decompression-bomb cap exceeded")
+      (-12 "png: trailing bytes after IEND")
+      (-13 "png: destination buffer too small")
+      (else "png: malformed")))
+
+  ;; Checked Result-returning RFC 2083 PNG validator with human-readable error strings.
+  (def png-validate-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                             (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                             (max-chunks i64) (max-idat-bytes i64)
+                             (max-ancillary-bytes i64)) -> (res/Result i64 str)
+    (let ((r (png-validate buf pos end flags max-dim max-pixels max-decoded-bytes
+                           max-chunks max-idat-bytes max-ancillary-bytes)))
+      (if (> r 0) (res/Ok r) (res/Err (png-err-msg r)))))
+
+  ;; 5. Zero-Alloc Minimal 1x1 RGBA8 PNG Encoder (`73` Bytes, Real CRC-32 & Valid Zlib/DEFLATE)
+  ;; Exact encoded byte length of a minimal valid 1x1 RGBA8 PNG (`8 + 25 + 28 + 12 = 73`).
+  (def png-encode-1x1-rgba-size () -> i64 73)
+
+  ;; Validate RGBA channel bytes `0..255` and `dst[dst-off..dst-len)` capacity BEFORE encoding.
+  ;; Returns `73` on success, `-1` on invalid RGBA/bounds, or `-13` if `dst` is too small.
+  (def png-encode-1x1-rgba-check ((r i64) (g i64) (b i64) (a i64)
+                                  (dst-len i64) (dst-off i64)) -> i64
+    (cond
+      ((or (< r 0) (> r 255) (< g 0) (> g 255) (< b 0) (> b 255) (< a 0) (> a 255)
+           (< dst-len 0) (< dst-off 0) (> dst-off dst-len))
+       -1)
+      ((< (- dst-len dst-off) 73) -13)
+      (t 73)))
+
+  ;; Compute IEEE CRC-32 of a 4-byte big-endian word starting from running state `c`.
+  (def- crc32-be32 ((c i64) (v i64)) -> i64
+    (crc32-step-byte
+      (crc32-step-byte
+        (crc32-step-byte
+          (crc32-step-byte c (fxand (fxshr v 24) 255))
+          (fxand (fxshr v 16) 255))
+        (fxand (fxshr v 8) 255))
+      (fxand v 255)))
+
+  ;; Compute real IEEE CRC-32 of the 17-byte `IHDR` type+data for a 1x1 RGBA8 PNG.
+  (def- crc32-ihdr-1x1-rgba () -> i64
+    (let* ((c0 (crc32-be32 4294967295 1229472850))
+           (c1 (crc32-be32 (crc32-be32 c0 1) 1))
+           (c2 (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte c1 8) 6) 0) 0) 0)))
+      (fxxor c2 4294967295)))
+
+  ;; Compute real IEEE CRC-32 of the 20-byte `IDAT` type+zlib+pixel+Adler32 for 1x1 RGBA8.
+  (def- crc32-idat-1x1-rgba ((r i64) (g i64) (b i64) (a i64) (adler i64)) -> i64
+    (let* ((c0 (crc32-be32 4294967295 1229209940))
+           (c1 (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte c0 120) 1) 1) 5) 0))
+           (c2 (crc32-step-byte (crc32-step-byte (crc32-step-byte c1 250) 255) 0))
+           (c3 (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte c2 r) g) b) a)))
+      (fxxor (crc32-be32 c3 adler) 4294967295)))
+
+  ;; Compute real IEEE CRC-32 of the 4-byte `IEND` chunk type.
+  (def- crc32-iend () -> i64
+    (fxxor (crc32-be32 4294967295 1229278788) 4294967295))
+
+  ;; Write the 8-byte PNG signature and 25-byte 1x1 RGBA8 IHDR chunk (with real CRC-32) at `dst[p..)`.
+  (def- write-sig-and-ihdr ((dst !u8-vec) (p i64)) -> !u8-vec
+    (let* ((crc (crc32-ihdr-1x1-rgba))
+           ((d0 !u8-vec) (put-be32 (put-be32 dst p 2303741511) (+ p 4) 218765834))
+           ((d1 !u8-vec) (put-be32 (put-be32 d0 (+ p 8) 13) (+ p 12) 1229472850))
+           ((d2 !u8-vec) (put-be32 (put-be32 d1 (+ p 16) 1) (+ p 20) 1))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d2 (+ p 24) 8)
+                                                         (+ p 25) 6) (+ p 26) 0)
+                                         (+ p 27) 0) (+ p 28) 0)))
+      (put-be32 d3 (+ p 29) crc)))
+
+  ;; Write the 28-byte IDAT chunk (valid RFC 1950 zlib + stored DEFLATE + Adler-32 + CRC-32)
+  ;; and 12-byte IEND chunk (with real CRC-32) at `dst[p+33..p+73)`.
+  (def- write-idat-and-iend ((dst !u8-vec) (p i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+    (let* ((s1 (+ (+ (+ (+ 1 r) g) b) a))
+           (s2 (+ (+ (+ (+ 5 (* 4 r)) (* 3 g)) (* 2 b)) a))
+           (adler (+ (* s2 65536) s1))
+           (icrc (crc32-idat-1x1-rgba r g b a adler))
+           (ecrc (crc32-iend))
+           ((d0 !u8-vec) (put-be32 (put-be32 dst (+ p 33) 16) (+ p 37) 1229209940))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ p 41) 120)
+                                                         (+ p 42) 1) (+ p 43) 1)
+                                         (+ p 44) 5) (+ p 45) 0))
+           ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 d1 (+ p 46) 250) (+ p 47) 255) (+ p 48) 0))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d2 (+ p 49) r) (+ p 50) g)
+                                         (+ p 51) b) (+ p 52) a))
+           ((d4 !u8-vec) (put-be32 (put-be32 d3 (+ p 53) adler) (+ p 57) icrc))
+           ((d5 !u8-vec) (put-be32 (put-be32 d4 (+ p 61) 0) (+ p 65) 1229278788)))
+      (put-be32 d5 (+ p 69) ecrc)))
+
+  ;; Zero-alloc minimal valid 1x1 RGBA8 PNG encoder writing 73 bytes into `dst[dst-off..dst-off+73)`.
+  ;; Leaves `dst` completely untouched on invalid RGBA/bounds (`-1`) or undersized `dst` (`-13`).
+  (def png-encode-1x1-rgba-into ((r i64) (g i64) (b i64) (a i64)
+                                 (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (png-encode-1x1-rgba-check r g b a (u8-vec-len dst) dst-off) 0)
+      dst
+      (let (((d0 !u8-vec) (write-sig-and-ihdr dst dst-off)))
+        (write-idat-and-iend d0 dst-off r g b a))))
+
+  ;; Checked Result-returning minimal 1x1 RGBA8 PNG encoder (`Ok png-bytes` or `Err msg`).
+  (def png-encode-1x1-rgba-checked ((r i64) (g i64) (b i64) (a i64)) -> (res/Result u8-vec str)
+    (let ((rc (png-encode-1x1-rgba-check r g b a 73 0)))
+      (if (< rc 0)
+        (res/Err (png-err-msg rc))
+        (res/Ok (png-encode-1x1-rgba-into r g b a (u8-vec-make 73 0) 0))))))
