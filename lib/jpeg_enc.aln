@@ -319,14 +319,15 @@
                 ((k4 !i64-vec) (i64-vec-set k3 (fx+ 1028 j) vj)))
            (adjust-bits! k4 i)))))
 
-  ;; Fills HUFFVAL in ascending (codesize, symbol) order for the m real symbols (excluding pseudo-symbol 256).
+  ;; @opt-hot Fills HUFFVAL in ascending (codesize, symbol) order for the m real symbols (excluding pseudo-symbol 256).
   (def- fill-huffval! ((kw !i64-vec) (i i64) (m i64) (hv !i64-vec)) -> i64-vec
     (if (fx>= i m)
       hv
-      (let* ((d (i64-vec-ref kw (fx+ 514 i)))
-             (p (i64-vec-ref kw (fx+ 1092 d)))
-             (sv (i64-vec-ref kw i))
-             ((k1 !i64-vec) (i64-vec-set kw (fx+ 1092 d) (fx+ p 1))))
+      (let* ((d (fx+ (i64-vec-ref kw (fx+ 514 i)) 0))
+             (slot (fx+ 1092 d))
+             (p (fx+ (i64-vec-ref kw slot) 0))
+             (sv (fx+ (i64-vec-ref kw i) 0))
+             ((k1 !i64-vec) (i64-vec-set kw slot (fx+ p 1))))
         (fill-huffval! k1 (fx+ i 1) m (i64-vec-set hv p sv)))))
 
   ;; Builds an optimal length-limited (<= 16 bit) canonical Huffman table from Pass 1 frequencies via Annex K.2.
@@ -1018,7 +1019,7 @@
                      (tok (fxor (fxor (fxshl (fx+ ac-base sym-v) 16) (fxshl cat 12)) amp)))
                 (tok-ac-loop! ws (fx+ k 1) lnz 0 cat-lut ac-base (tok-push! t1 tok)))))))))
 
-  ;; Fast unchecked AC token emitter with 16 KiB i32-vec AC LUT (zero imulq*8/jo).
+  ;; @opt-hot Fast unchecked AC token emitter with 16 KiB i32-vec AC LUT (zero imulq*8/jo).
   (def- tok-ac-fast! ((ws &i64-vec) (k i64) (end i64) (run i64) (cat-lut i32-vec)
                       (ac-sh i64) (n i64) (tb !i32-vec)) -> !i32-vec
     (if (fx> k end)
@@ -1037,7 +1038,7 @@
            (let ((tok (fxor ac-sh (fxor (fxshl run 20) (i32-vec-ref cat-lut (fx+ v 3072))))))
              (tok-ac-fast! ws (fx+ k 1) end 0 cat-lut ac-sh (fx+ n 1) (i32-vec-set tb n tok))))))))
 
-  ;; Encodes DC + AC tokens for quantized block ws[64..127] (last-nz in ws[0]) into affine tb.
+  ;; @opt-hot Encodes DC + AC tokens for quantized block ws[64..127] (last-nz in ws[0]) into affine tb.
   (def- tok-block! ((ws &i64-vec) (comp i64) (cat-lut i32-vec) (tb !i32-vec)) -> !i32-vec
     (if (not (fx= (i32-vec-ref tb 2) 0))
       tb
@@ -1064,7 +1065,7 @@
   (def- tok-dummy! ((tb !i32-vec)) -> !i32-vec
     (tok-push! (tok-push! tb 0) (fxshl 512 16)))
 
-  ;; Applies DRI restart check after an MCU in a band, emitting RST token 67108864 and resetting predictors.
+  ;; @opt-hot Applies DRI restart check after an MCU in a band, emitting RST token 67108864 and resetting predictors.
   (def- tok-step-dri! ((dri i64) (mrem i64) (tb !i32-vec)) -> !i32-vec
     (if (or (fx<= dri 0) (fx<= mrem 0) (not (fx= (i32-vec-ref tb 2) 0)))
       tb
@@ -1074,68 +1075,50 @@
           (let (((t1 !i32-vec) (tok-push! tb 67108864)))
             (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set t1 12 dri) 3 0) 4 0) 5 0))))))
 
-  ;; Tokenizes one MCU row for Gray8 or Y444 into affine tb.
-  (def- tok-row-1x1! ((cfg EncCfg) (strip &u8-vec) (mx i64) (mcu-idx i64)
-                      (ws !i64-vec) (tb !i32-vec)) -> !i32-vec
+  ;; @opt-hot Tokenizes one MCU row (Gray8, Y444, or Y420) block-by-block into affine tb (single fdct + tok-block site).
+  (def- tok-row! ((cfg EncCfg) (strip &u8-vec) (my i64) (mx i64) (bi i64) (mcu-idx i64)
+                  (ws !i64-vec) (tb !i32-vec)) -> !i32-vec
     (if (or (fx>= mx (enccfg-mcu-cols cfg)) (not (fx= (i32-vec-ref tb 2) 0)))
       tb
-      (let* ((pw (enccfg-pad-w cfg))
-             (x0 (fxshl mx 3))
-             (cat (enccfg-cat-lut cfg))
-             ((w1 !i64-vec) (fdct/fdct-block-quant-zz! ws strip x0 pw (enccfg-qp0 cfg)))
-             ((t1 !i32-vec) (tok-block! w1 0 cat tb))
-             (mrem (fx- (fx- (i32-vec-ref t1 13) 1) mcu-idx)))
-        (if (fx= (enccfg-ncomp cfg) 1)
-          (tok-row-1x1! cfg strip (fx+ mx 1) (fx+ mcu-idx 1) w1 (tok-step-dri! (enccfg-dri cfg) mrem t1))
-          (let* ((qp1 (enccfg-qp1 cfg))
-                 ((w2 !i64-vec) (fdct/fdct-block-quant-zz! w1 strip (fx+ (fx* 8 pw) x0) pw qp1))
-                 ((t2 !i32-vec) (tok-block! w2 1 cat t1))
-                 ((w3 !i64-vec) (fdct/fdct-block-quant-zz! w2 strip (fx+ (fx* 16 pw) x0) pw qp1))
-                 ((t3 !i32-vec) (tok-block! w3 2 cat t2)))
-            (tok-row-1x1! cfg strip (fx+ mx 1) (fx+ mcu-idx 1) w3 (tok-step-dri! (enccfg-dri cfg) mrem t3)))))))
-
-  ;; Tokenizes one MCU row for Y420 into affine tb.
-  (def- tok-row-y420! ((cfg EncCfg) (strip &u8-vec) (my i64) (mx i64) (mcu-idx i64)
-                       (ws !i64-vec) (tb !i32-vec)) -> !i32-vec
-    (if (or (fx>= mx (enccfg-mcu-cols cfg)) (not (fx= (i32-vec-ref tb 2) 0)))
-      tb
-      (let* ((pw (enccfg-pad-w cfg))
-             (cw (fxshr pw 1))
-             (w (enccfg-w cfg))
-             (h (enccfg-h cfg))
-             (x0 (fxshl mx 4))
+      (let* ((y420 (eq (enccfg-sub cfg) 'y420))
+             (nblk (cond (y420 6) ((fx= (enccfg-ncomp cfg) 1) 1) (t 3)))
+             (pw (enccfg-pad-w cfg))
+             (x0 (fxshl mx (if y420 4 3)))
              (y0 (fxshl my 4))
-             (cat (enccfg-cat-lut cfg))
-             (qp0 (enccfg-qp0 cfg))
-             (qp1 (enccfg-qp1 cfg))
-             ((w0 !i64-vec) (fdct/fdct-block-quant-zz! ws strip x0 pw qp0))
-             ((t0 !i32-vec) (tok-block! w0 0 cat tb))
-             (in1 (fx< (fx+ x0 8) w))
-             ((w1 !i64-vec) (if in1 (fdct/fdct-block-quant-zz! w0 strip (fx+ x0 8) pw qp0) w0))
-             ((t1 !i32-vec) (if in1 (tok-block! w1 0 cat t0) (tok-dummy! t0)))
-             (in2 (fx< (fx+ y0 8) h))
-             ((w2 !i64-vec) (if in2 (fdct/fdct-block-quant-zz! w1 strip (fx+ (fx* 8 pw) x0) pw qp0) w1))
-             ((t2 !i32-vec) (if in2 (tok-block! w2 0 cat t1) (tok-dummy! t1)))
-             (in3 (and in1 in2))
-             ((w3 !i64-vec) (if in3 (fdct/fdct-block-quant-zz! w2 strip (fx+ (fx* 8 pw) (fx+ x0 8)) pw qp0) w2))
-             ((t3 !i32-vec) (if in3 (tok-block! w3 0 cat t2) (tok-dummy! t2)))
+             (cw (fxshr pw 1))
              (cx (fxshl mx 3))
-             ((w4 !i64-vec) (fdct/fdct-block-quant-zz! w3 strip (fx+ (fx* 16 pw) cx) cw qp1))
-             ((t4 !i32-vec) (tok-block! w4 1 cat t3))
-             ((w5 !i64-vec) (fdct/fdct-block-quant-zz! w4 strip (fx+ (fx* 20 pw) cx) cw qp1))
-             ((t5 !i32-vec) (tok-block! w5 2 cat t4))
-             (mrem (fx- (fx- (i32-vec-ref t5 13) 1) mcu-idx)))
-        (tok-row-y420! cfg strip my (fx+ mx 1) (fx+ mcu-idx 1) w5 (tok-step-dri! (enccfg-dri cfg) mrem t5)))))
+             (in1 (fx< (fx+ x0 8) (enccfg-w cfg)))
+             (in2 (fx< (fx+ y0 8) (enccfg-h cfg)))
+             (do-fdct
+               (cond
+                 ((not y420) t)
+                 ((fx= bi 1) in1)
+                 ((fx= bi 2) in2)
+                 ((fx= bi 3) (and in1 in2))
+                 (t t)))
+             (off (if y420
+                    (cond ((fx= bi 0) x0) ((fx= bi 1) (fx+ x0 8)) ((fx= bi 2) (fx+ (fx* 8 pw) x0))
+                          ((fx= bi 3) (fx+ (fx* 8 pw) (fx+ x0 8)))
+                          ((fx= bi 4) (fx+ (fx* 16 pw) cx)) (t (fx+ (fx* 20 pw) cx)))
+                    (fx+ (fx* (fxshl bi 3) pw) x0)))
+             (strd (if (and y420 (fx>= bi 4)) cw pw))
+             (comp (if y420 (if (fx< bi 4) 0 (fx- bi 3)) bi))
+             (qp (if (fx= comp 0) (enccfg-qp0 cfg) (enccfg-qp1 cfg)))
+             ((w1 !i64-vec) (if do-fdct (fdct/fdct-block-quant-zz! ws strip off strd qp) ws))
+             ((t1 !i32-vec) (if do-fdct (tok-block! w1 comp (enccfg-cat-lut cfg) tb) (tok-dummy! tb)))
+             (bi1 (fx+ bi 1)))
+        (if (fx< bi1 nblk)
+          (tok-row! cfg strip my mx bi1 mcu-idx w1 t1)
+          (let ((mrem (fx- (fx- (i32-vec-ref t1 13) 1) mcu-idx)))
+            (tok-row! cfg strip my (fx+ mx 1) 0 (fx+ mcu-idx 1) w1 (tok-step-dri! (enccfg-dri cfg) mrem t1)))))))
 
-  ;; Tokenizes MCU rows [my .. my1) in one band into affine tb.
+  ;; @opt-hot Tokenizes MCU rows [my .. my1) in one band into affine tb.
   (def- tok-band-rows! ((cfg EncCfg) (my i64) (my1 i64) (mcu-idx i64)
                         (strip !u8-vec) (tb !i32-vec)) -> !i32-vec
     (if (or (fx>= my my1) (not (fx= (i32-vec-ref tb 2) 0)))
       tb
       (let* (((s1 !u8-vec) (prep-cfg-strip! cfg my strip))
-             ((t1 !i32-vec) (if (eq (enccfg-sub cfg) 'y420)
-                              (tok-row-y420! cfg s1 my 0 mcu-idx (i64-vec-make 128 0) tb)
-                              (tok-row-1x1! cfg s1 0 mcu-idx (i64-vec-make 128 0) tb))))
+             ((t1 !i32-vec) (tok-row! cfg s1 my 0 0 mcu-idx (i64-vec-make 128 0) tb)))
         (tok-band-rows! cfg (fx+ my 1) my1 (fx+ mcu-idx (enccfg-mcu-cols cfg)) s1 t1))))
 
   ;; Increments one histogram bucket for token tok when tok in [0, 67108864).
@@ -1322,9 +1305,7 @@
            ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set b0 3 (fx- (u8-vec-u32-at state 28) 2048))
                                                     4 (fx- (u8-vec-u32-at state 32) 2048))
                                        5 (fx- (u8-vec-u32-at state 36) 2048))))
-      (freeze-i32-enc (if (eq (enccfg-sub cfg1) 'y420)
-                        (tok-row-y420! cfg1 strip my start-mx gidx (i64-vec-make 128 0) b1)
-                        (tok-row-1x1! cfg1 strip start-mx gidx (i64-vec-make 128 0) b1)))))
+      (freeze-i32-enc (tok-row! cfg1 strip my start-mx 0 gidx (i64-vec-make 128 0) b1))))
 
   ;; Writes updated DC predictors from frozen token buffer ft[3..5] back into state[28..36].
   (def- sync-dc-from-ft! ((state !u8-vec) (ft i32-vec)) -> !u8-vec
@@ -1365,7 +1346,7 @@
             ((res/Err _) strip)
             ((res/Ok imt) (prep-strip-im! subm imt w nr rb pw 0 strip)))))))
 
-  ;; Direct 1-pass MCU-row loop calling R5 flt=15 (1-call whole-image batch for contiguous Gray8 / RGB24 4:2:0 & 4:4:4!).
+  ;; @opt-hot Direct 1-pass MCU-row loop calling R5 flt=15 (1-call whole-image batch for contiguous Gray8 / RGB24 4:2:0 & 4:4:4!).
   (def- encode-fast-rows-r5! ((cfg EncCfg) (my i64) (mrows i64) (mode i64) (etab u8-vec)
                               (htab i32-vec) (hu8 u8-vec) (strip !u8-vec) (out !u8-vec)) -> !u8-vec
     (if (or (fx>= my mrows) (not (fx= (u8-vec-u32-at out 24) 0)))
@@ -1404,12 +1385,13 @@
                           ((s1 !u8-vec) (prep-strip-any! cfg1 mode (fxshl my1 sh) sb0))
                           ((o3 !u8-vec) (encode-row-fallback! cfg1 s1 my1 done htab hu8 o2)))
                      (encode-fast-rows-r5! cfg1 (fx+ my1 1) mrows mode etab htab hu8 s1 o3)))))
-              (let* (((sb0 !u8-vec) (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg) pw) strip))
+              (let* (((o1a !u8-vec) (if has-rsv o1 (u8-vec-set-u32 o1 56 0)))
+                     ((sb0 !u8-vec) (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg) pw) strip))
                      ((s1 !u8-vec) (prep-strip-any! cfg mode y0 sb0))
                      (half-y420 (and (fx= mode 1) (fx>= (fx+ y0 8) (enccfg-h cfg))))
                      ((o2 !u8-vec) (if has-rsv
-                                     (call-r5-enc-rows (if half-y420 14 mode) o1 pw s1 0 etab 0 mc)
-                                     (u8-vec-set-u32 o1 56 0)))
+                                     (call-r5-enc-rows (if half-y420 14 mode) o1a pw s1 0 etab 0 mc)
+                                     o1a))
                      (done (u8-vec-u32-at o2 56)) (e2 (u8-vec-u32-at o2 24)))
                 (cond
                   ((not (fx= e2 0)) o2)

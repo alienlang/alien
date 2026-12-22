@@ -1199,7 +1199,7 @@
   (def- steqr-abs ((x f64)) -> f64
     (if (f64< x 0.0) (f64- 0.0 x) x))
 
-  ;; Scans forward from k to hi for first negligible off-diagonal |e[k]| <= eps*|d[k]| + eps*|d[k+1]| (overflow-safe).
+  ;; @opt-hot Scans forward from k to hi for first negligible off-diagonal |e[k]| <= eps*|d[k]| + eps*|d[k+1]| (overflow-safe).
   (def- steqr-split-fwd ((d &f64-vec) (e &f64-vec) (k i64) (hi i64)) -> i64
     (if (fx>= k hi)
       hi
@@ -1210,7 +1210,7 @@
           k
           (steqr-split-fwd d e (fx+ k 1) hi)))))
 
-  ;; Scans backward from k to lo for largest negligible off-diagonal |e[k-1]| <= eps*|d[k]| + eps*|d[k-1]| (overflow-safe).
+  ;; @opt-hot Scans backward from k to lo for largest negligible off-diagonal |e[k-1]| <= eps*|d[k]| + eps*|d[k-1]| (overflow-safe).
   (def- steqr-split-bwd ((d &f64-vec) (e &f64-vec) (k i64) (lo i64)) -> i64
     (if (fx<= k lo)
       lo
@@ -1222,7 +1222,7 @@
           k
           (steqr-split-bwd d e km1 lo)))))
 
-  ;; Maximum magnitude of d[k..hi] and e[k..hi-1] inside one irreducible tridiagonal subblock.
+  ;; @opt-hot Maximum magnitude of d[k..hi] and e[k..hi-1] inside one irreducible tridiagonal subblock.
   (def- steqr-block-max ((d &f64-vec) (e &f64-vec) (k i64) (hi i64) (mx f64)) -> f64
     (if (fx> k hi)
       mx
@@ -1242,13 +1242,13 @@
           (steqr-min-e-idx e (fx+ k 1) hi k ae)
           (steqr-min-e-idx e (fx+ k 1) hi bk bv)))))
 
-  ;; Scales d[k..hi] in place by exact two-step power-of-two factors (s1, s2).
+  ;; @opt-hot Scales d[k..hi] in place by exact two-step power-of-two factors (s1, s2).
   (def- steqr-scale-d! ((d !f64-vec) (k i64) (hi i64) (s1 f64) (s2 f64)) -> !f64-vec
     (if (fx> k hi)
       d
       (steqr-scale-d! (f64-vec-set d k (f64* (f64* (f64-vec-ref d k) s1) s2)) (fx+ k 1) hi s1 s2)))
 
-  ;; Scales e[k..hi-1] in place by exact two-step power-of-two factors (s1, s2).
+  ;; @opt-hot Scales e[k..hi-1] in place by exact two-step power-of-two factors (s1, s2).
   (def- steqr-scale-e! ((e !f64-vec) (k i64) (hi i64) (s1 f64) (s2 f64)) -> !f64-vec
     (if (fx>= k hi)
       e
@@ -1278,14 +1278,11 @@
       (steqr-shift (f64-vec-ref d l) (f64-vec-ref d (fx+ l 1))
         (f64-vec-ref e l) (if (fx< (fx+ l 1) lend) (f64-vec-ref e (fx+ l 1)) 0.0) iter)))
 
-  ;; Pending irreducible block frame (l, lend, u1, u2) carrying per-block inverse power-of-two unscaling factors.
-  (struct SteqrBlk (l i64) (lend i64) (u1 f64) (u2 f64))
-
-  ;; Unscales d[k] by (u1, u2) when the current block was rescaled.
-  (def- steqr-unscale-one ((d !f64-vec) (k i64) (u1 f64) (u2 f64)) -> !f64-vec
-    (if (and (f64= u1 1.0) (f64= u2 1.0))
-      d
-      (f64-vec-set d k (f64* (f64* (f64-vec-ref d k) u1) u2))))
+  ;; Pure read-only unscaling of one eigenvalue by 2^(-exp) via exact split IEEE-754 powers of two.
+  (def- steqr-unscale-val ((v f64) (exp i64)) -> f64
+    (let* ((e1 (fx/ exp 2)) (e2 (fx- exp e1)))
+      (f64* (f64* v (bits->f64 (u64-shl (u64+ (fx- 0 e1) 1023) 52)))
+            (bits->f64 (u64-shl (u64+ (fx- 0 e2) 1023) 52)))))
 
   ;; Borrows v to verify every lane in [i, n) is finite without consuming unique !f64-vec ownership.
   (def- steqr-all-finite? ((v &f64-vec) (i i64) (n i64)) -> bool
@@ -1326,37 +1323,59 @@
     (fxor (fxshl iter 3) mode))
 
   ;; Expands the body of the symmetric tridiagonal QR/QL engine for vecs or vals-only mode.
+  ;; Pending blocks live in a flat pre-allocated !i64-vec stack stk (stk[0]=n, frames (lr, exp) at top-2, top-1);
+  ;; pushing the larger sub-block first bounds stack depth to <= log2(n)+2 <= 30 frames with zero heap allocations.
   (defmacro steqr-loop-body (name with-vecs?)
     (let* ((wv (not (eq with-vecs? 'nil)))
-           (rec (lambda (dd ee qq cc ss ll mm ii sg x y)
-                  (if wv `(,name ,dd ,ee ,qq ,cc ,ss ,ll ,mm ,ii ,sg ,x ,y) `(,name ,dd ,ee ,ss ,ll ,mm ,ii ,sg ,x ,y))))
+           (rec (lambda (dd ee qq cc ss tp ll mm ii sg x y)
+                  (if wv `(,name ,dd ,ee ,qq ,cc ,ss ,tp ,ll ,mm ,ii ,sg ,x ,y)
+                    `(,name ,dd ,ee ,ss ,tp ,ll ,mm ,ii ,sg ,x ,y))))
+           (unsc (lambda (dd kk ex)
+                   `(if (fx= ,ex 0) ,dd (f64-vec-set ,dd ,kk (steqr-unscale-val (f64-vec-ref ,dd ,kk) ,ex)))))
+           (push-split
+             (lambda (lo sp hi ex)
+               `(let* (((e1 !f64-vec) (f64-vec-set e ,sp 0.0))
+                       (sp1 (fx+ ,sp 1))
+                       (l-small (fx<= (fx- ,sp ,lo) (fx- ,hi sp1)))
+                       (lr-bot (if l-small (steqr-pack-lr sp1 ,hi) (steqr-pack-lr ,lo ,sp)))
+                       (lr-top (if l-small (steqr-pack-lr ,lo ,sp) (steqr-pack-lr sp1 ,hi)))
+                       ((stk1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set stk (fx- top 2) lr-bot) top lr-top) (fx+ top 1) ,ex)))
+                  ,(rec 'd 'e1 'q 'cur 'stk1 '(fx+ top 2) 0 0 0 0.0 0.0 0.0))))
+           (done-expr
+             (if wv
+               `(let ((n0 (fx+ (i64-vec-ref stk 0) 0)))
+                  (if (steqr-all-finite? d 0 n0) (res/Ok (steqr-sort-asc d q 0 n0)) (res/Err "")))
+               `(res/Ok d)))
            (mode0-body
-             `(let* ((blk (car stk)) (rest (cdr stk))
-                     (bl (steqrblk-l blk)) (bh (steqrblk-lend blk)) (bu1 (steqrblk-u1 blk)) (bu2 (steqrblk-u2 blk)))
-                (cond
-                  ,@(if wv `(((fx< bh 0) (if (steqr-all-finite? d 0 bl) (res/Ok (steqr-sort-asc d q 0 bl)) (res/Err "")))) nil)
-                  ((fx>= bl bh) ,(rec '(steqr-unscale-one d bl bu1 bu2) 'e 'q 'cur 'rest 0 0 0 0.0 0.0 0.0))
-                  (t
-                   (let ((sp (steqr-split-fwd d e bl bh)))
-                     (if (fx< sp bh)
-                       (let ((s1 (cons (make-steqrblk bl sp bu1 bu2) (cons (make-steqrblk (fx+ sp 1) bh bu1 bu2) rest))))
-                         ,(rec 'd '(f64-vec-set e sp 0.0) 'q 'cur 's1 0 0 0 0.0 0.0 0.0))
-                       (let ((bmax (steqr-block-max d e bl bh 0.0)))
-                         (if (and (f64= bu1 1.0) (f64= bu2 1.0) (or (f64< bmax 1.0e-60) (f64> bmax 1.0e60)))
-                           (let* ((sf (pow2-unit-factors bmax))
-                                  ((d1 !f64-vec) (steqr-scale-d! d bl bh (at sf 0) (at sf 1)))
-                                  ((e1 !f64-vec) (steqr-scale-e! e bl bh (at sf 0) (at sf 1)))
-                                  (s1 (cons (make-steqrblk bl bh (at sf 2) (at sf 3)) rest))
-                                  (m0 (if (steqr-use-qr? d1 e1 bl bh) 2 1)))
-                             ,(rec 'd1 'e1 'q 'cur 's1 '(steqr-pack-lr bl bh) 'm0 0 0.0 0.0 0.0))
-                           (let ((m0 (if (steqr-use-qr? d e bl bh) 2 1)))
-                             ,(rec 'd 'e 'q 'cur 'stk '(steqr-pack-lr bl bh) 'm0 0 0.0 0.0 0.0)))))))))))
+             `(if (fx<= top 1)
+                ,done-expr
+                (let* ((blr (fx+ (i64-vec-ref stk (fx- top 2)) 0))
+                       (bl (fxshr blr 28)) (bh (fxand blr 268435455))
+                       (bexp (fx+ (i64-vec-ref stk (fx- top 1)) 0)))
+                  (if (fx>= bl bh)
+                    ,(rec (unsc 'd 'bl 'bexp) 'e 'q 'cur 'stk '(fx- top 2) 0 0 0 0.0 0.0 0.0)
+                    (let ((sp (steqr-split-fwd d e bl bh)))
+                      (if (fx< sp bh)
+                        ,(push-split 'bl 'sp 'bh 'bexp)
+                        (let ((bmax (steqr-block-max d e bl bh 0.0)))
+                          (if (and (fx= bexp 0) (f64-finite-p bmax) (f64> bmax 0.0)
+                                   (or (f64< bmax 1.0e-60) (f64> bmax 1.0e60)))
+                            (let* ((se (find-pow2-exp bmax 0)) (e1 (fx/ se 2)) (e2 (fx- se e1))
+                                   (s1 (bits->f64 (u64-shl (u64+ e1 1023) 52)))
+                                   (s2 (bits->f64 (u64-shl (u64+ e2 1023) 52)))
+                                   ((stk1 !i64-vec) (i64-vec-set stk (fx- top 1) se))
+                                   ((d1 !f64-vec) (steqr-scale-d! d bl bh s1 s2))
+                                   ((e1v !f64-vec) (steqr-scale-e! e bl bh s1 s2))
+                                   (m0 (if (steqr-use-qr? d1 e1v bl bh) 2 1)))
+                              ,(rec 'd1 'e1v 'q 'cur 'stk1 'top '(steqr-pack-lr bl bh) 'm0 0 0.0 0.0 0.0))
+                            (let ((m0 (if (steqr-use-qr? d e bl bh) 2 1)))
+                              ,(rec 'd 'e 'q 'cur 'stk 'top '(steqr-pack-lr bl bh) 'm0 0 0.0 0.0 0.0)))))))))))
       `(let ((mode (fxand mi 7)))
          (cond
            ((fx>= mode 3)
             (let* ((qr-p (fx= mode 4)) (l (fxshr lr 28)) (lend (fxand lr 268435455)))
               (if (if qr-p (fx>= i lend) (fx< i l))
-                ,(rec 'd 'e '(vec-set q (if qr-p lend l) cur) 'cur 'stk 'lr '(steqr-pack-mi (fx+ (fxshr mi 3) 1) (if qr-p 2 1)) 0 0.0 0.0 0.0)
+                ,(rec 'd 'e '(vec-set q (if qr-p lend l) cur) 'cur 'stk 'top 'lr '(steqr-pack-mi (fx+ (fxshr mi 3) 1) (if qr-p 2 1)) 0 0.0 0.0 0.0)
                 (let* ((r2 (f64+ (f64* gx gx) (f64* gy gy)))
                        (fast-p (f64> r2 1.0e-280))
                        (zero-p (and (not fast-p) (f64= gx 0.0) (f64= gy 0.0)))
@@ -1385,61 +1404,63 @@
                        ,@(if wv '((qp (vec-ref q p))) nil))
                   ,(if wv
                      `(if (and (f64= s 0.0) (f64= c 1.0))
-                        ,(rec 'd1 'e3 '(vec-set q m cur) 'qp 'stk 'lr 'mi '(fx+ i step) 'sigma 'bp 'ny)
+                        ,(rec 'd1 'e3 '(vec-set q m cur) 'qp 'stk 'top 'lr 'mi '(fx+ i step) 'sigma 'bp 'ny)
                         (let ((nm (f64-vec-axpy s qp (f64-vec-scale cur c)))
                               (np (f64-vec-axpy (f64- 0.0 s) cur (f64-vec-scale qp c))))
-                          ,(rec 'd1 'e3 '(vec-set q m nm) 'np 'stk 'lr 'mi '(fx+ i step) 'sigma 'bp 'ny)))
-                     (rec 'd1 'e3 'q 'cur 'stk 'lr 'mi '(fx+ i step) 'sigma 'bp 'ny))))))
-           ((fx= mode 0) ,(if wv mode0-body `(if (null stk) (res/Ok d) ,mode0-body)))
+                          ,(rec 'd1 'e3 '(vec-set q m nm) 'np 'stk 'top 'lr 'mi '(fx+ i step) 'sigma 'bp 'ny)))
+                     (rec 'd1 'e3 'q 'cur 'stk 'top 'lr 'mi '(fx+ i step) 'sigma 'bp 'ny))))))
+           ((fx= mode 0) ,mode0-body)
            (t
             (let* ((qr-p (fx= mode 2)) (l (fxshr lr 28)) (lend (fxand lr 268435455)) (iter (fxshr mi 3))
-                   (blk (car stk)) (rest (cdr stk)) (u1 (steqrblk-u1 blk)) (u2 (steqrblk-u2 blk))
+                   (bexp (fx+ (i64-vec-ref stk (fx- top 1)) 0))
                    (sp (if qr-p (steqr-split-bwd d e lend l) (steqr-split-fwd d e l lend))))
               (cond
                 ((and (not qr-p) (fx= sp l))
-                 (let* (((d1 !f64-vec) (steqr-unscale-one d l u1 u2)) ((e1 !f64-vec) (f64-vec-set e l 0.0)) (nl (fx+ l 1)))
-                   (if (fx>= nl lend) ,(rec '(steqr-unscale-one d1 lend u1 u2) 'e1 'q 'cur 'rest 0 0 0 0.0 0.0 0.0)
+                 (let* (((d1 !f64-vec) ,(unsc 'd 'l 'bexp)) ((e1 !f64-vec) (f64-vec-set e l 0.0)) (nl (fx+ l 1)))
+                   (if (fx>= nl lend) ,(rec (unsc 'd1 'lend 'bexp) 'e1 'q 'cur 'stk '(fx- top 2) 0 0 0 0.0 0.0 0.0)
                      (let ((m0 (if (steqr-use-qr? d1 e1 nl lend) 2 1)))
-                       ,(rec 'd1 'e1 'q 'cur 'stk '(steqr-pack-lr nl lend) 'm0 0 0.0 0.0 0.0)))))
+                       ,(rec 'd1 'e1 'q 'cur 'stk 'top '(steqr-pack-lr nl lend) 'm0 0 0.0 0.0 0.0)))))
                 ((and qr-p (fx= sp lend))
-                 (let* (((d1 !f64-vec) (steqr-unscale-one d lend u1 u2)) (nh (fx- lend 1)) ((e1 !f64-vec) (f64-vec-set e nh 0.0)))
-                   (if (fx>= l nh) ,(rec '(steqr-unscale-one d1 l u1 u2) 'e1 'q 'cur 'rest 0 0 0 0.0 0.0 0.0)
+                 (let* (((d1 !f64-vec) ,(unsc 'd 'lend 'bexp)) (nh (fx- lend 1)) ((e1 !f64-vec) (f64-vec-set e nh 0.0)))
+                   (if (fx>= l nh) ,(rec (unsc 'd1 'l 'bexp) 'e1 'q 'cur 'stk '(fx- top 2) 0 0 0 0.0 0.0 0.0)
                      (let ((m0 (if (steqr-use-qr? d1 e1 l nh) 2 1)))
-                       ,(rec 'd1 'e1 'q 'cur 'stk '(steqr-pack-lr l nh) 'm0 0 0.0 0.0 0.0)))))
+                       ,(rec 'd1 'e1 'q 'cur 'stk 'top '(steqr-pack-lr l nh) 'm0 0 0.0 0.0 0.0)))))
                 ((and (not qr-p) (fx< sp lend))
-                 (let ((s1 (cons (make-steqrblk l sp u1 u2) (cons (make-steqrblk (fx+ sp 1) lend u1 u2) rest))))
-                   ,(rec 'd '(f64-vec-set e sp 0.0) 'q 'cur 's1 0 0 0 0.0 0.0 0.0)))
+                 ,(push-split 'l 'sp 'lend 'bexp))
                 ((and qr-p (fx> sp l))
-                 (let ((s1 (cons (make-steqrblk l (fx- sp 1) u1 u2) (cons (make-steqrblk sp lend u1 u2) rest))))
-                   ,(rec 'd '(f64-vec-set e (fx- sp 1) 0.0) 'q 'cur 's1 0 0 0 0.0 0.0 0.0)))
+                 (let ((sp0 (fx- sp 1)))
+                   ,(push-split 'l 'sp0 'lend 'bexp)))
                 ((or (fx= iter 25) (fx= iter 50))
                  (let* ((bmax (steqr-block-max d e l lend 0.0)) (mk (steqr-min-e-idx e l lend -1 0.0))
                         (mv (steqr-abs (f64-vec-ref e mk))))
                    (if (not (f64> mv (f64* 2.220446049250313e-16 bmax)))
-                     (let ((s1 (cons (make-steqrblk l mk u1 u2) (cons (make-steqrblk (fx+ mk 1) lend u1 u2) rest))))
-                       ,(rec 'd '(f64-vec-set e mk 0.0) 'q 'cur 's1 0 0 0 0.0 0.0 0.0))
+                     ,(push-split 'l 'mk 'lend 'bexp)
                      (let* ((nqr (not qr-p)) (niter (fx+ iter 1)) (sig (steqr-end-shift d e l lend nqr niter))
                             (st-i (if nqr l (fx- lend 1)))
                             ,@(if wv '((ncur (vec-ref q (if nqr l lend)))) nil)
                             (ngx (f64- (f64-vec-ref d (if nqr l lend)) sig)) (ngy (f64-vec-ref e st-i)))
-                       ,(rec 'd 'e 'q 'ncur 'stk 'lr '(steqr-pack-mi niter (if nqr 4 3)) 'st-i 'sig 'ngx 'ngy)))))
+                       ,(rec 'd 'e 'q 'ncur 'stk 'top 'lr '(steqr-pack-mi niter (if nqr 4 3)) 'st-i 'sig 'ngx 'ngy)))))
                 ((fx>= iter 80) (res/Err ""))
                 (t
                  (let* ((sig (steqr-end-shift d e l lend qr-p iter)) (st-i (if qr-p l (fx- lend 1)))
                         ,@(if wv '((ncur (vec-ref q (if qr-p l lend)))) nil)
                         (ngx (f64- (f64-vec-ref d (if qr-p l lend)) sig)) (ngy (f64-vec-ref e st-i)))
-                   ,(rec 'd 'e 'q 'ncur 'stk 'lr '(steqr-pack-mi iter (if qr-p 4 3)) 'st-i 'sig 'ngx 'ngy))))))))))
+                   ,(rec 'd 'e 'q 'ncur 'stk 'top 'lr '(steqr-pack-mi iter (if qr-p 4 3)) 'st-i 'sig 'ngx 'ngy))))))))))
 
-  ;; Strictly self-tail-recursive symmetric tridiagonal QR/QL engine with eigenvectors (8 GPR + 3 FPR, O(1) stack).
-  (def- steqr-vecs-loop ((d !f64-vec) (e !f64-vec) (q (!vec f64-vec)) (cur f64-vec) (stk (list SteqrBlk))
+  ;; @opt-hot Strictly self-tail-recursive symmetric tridiagonal QR/QL engine with eigenvectors (9 GPR + 3 FPR, O(1) stack).
+  (def- steqr-vecs-loop ((d !f64-vec) (e !f64-vec) (q (!vec f64-vec)) (cur f64-vec) (stk !i64-vec) (top i64)
                          (lr i64) (mi i64) (i i64) (sigma f64) (gx f64) (gy f64))
       -> (res/Result (pair f64-vec (vec f64-vec)) str)
     (steqr-loop-body steqr-vecs-loop t))
 
-  ;; Strictly self-tail-recursive symmetric tridiagonal QR/QL engine for eigenvalues only (6 GPR + 3 FPR, O(1) stack).
-  (def- steqr-vals-loop ((d !f64-vec) (e !f64-vec) (stk (list SteqrBlk))
+  ;; @opt-hot Strictly self-tail-recursive symmetric tridiagonal QR/QL engine for eigenvalues only (7 GPR + 3 FPR, O(1) stack).
+  (def- steqr-vals-loop ((d !f64-vec) (e !f64-vec) (stk !i64-vec) (top i64)
                          (lr i64) (mi i64) (i i64) (sigma f64) (gx f64) (gy f64)) -> (res/Result f64-vec str)
     (steqr-loop-body steqr-vals-loop nil))
+
+  ;; Initializes the flat 128-slot STEQR block stack with stk[0]=n and initial frame [0..n-1] (exp=0).
+  (def- steqr-init-stk ((n i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-make 128 0) 0 n) 1 (steqr-pack-lr 0 (fx- n 1))))
 
   ;; Solves symmetric tridiagonal (d, e) with eigenvectors in q, sorted ascending by eigenvalue.
   ;; Validates dimension bounds, vector lengths (>= n / >= n-1), input finiteness, and output finiteness.
@@ -1453,8 +1474,7 @@
        (res/Err (cat "" err-msg)))
       ((fx<= n 1) (res/Ok (cons d q)))
       (t
-       (match (steqr-vecs-loop d e q (f64-vec-make 0 0.0)
-                (list (make-steqrblk 0 (fx- n 1) 1.0 1.0) (make-steqrblk n -1 1.0 1.0)) 0 0 0 0.0 0.0 0.0)
+       (match (steqr-vecs-loop d e q (f64-vec-make 0 0.0) (steqr-init-stk n) 3 0 0 0 0.0 0.0 0.0)
          ((res/Err _) (res/Err (cat "" err-msg)))
          ((res/Ok pr) (res/Ok pr))))))
 
@@ -1469,6 +1489,6 @@
        (res/Err (cat "" err-msg)))
       ((fx<= n 1) (res/Ok d))
       (t
-       (match (steqr-vals-loop d e (list (make-steqrblk 0 (fx- n 1) 1.0 1.0)) 0 0 0 0.0 0.0 0.0)
+       (match (steqr-vals-loop d e (steqr-init-stk n) 3 0 0 0 0.0 0.0 0.0)
          ((res/Err _) (res/Err (cat "" err-msg)))
          ((res/Ok dv) (if (steqr-all-finite? dv 0 n) (res/Ok dv) (res/Err (cat "" err-msg)))))))))
