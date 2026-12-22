@@ -1,0 +1,321 @@
+;;; examples/db_mobile/playground/pg_act.aln -- Pure-Alien UI action scripts for the AlienDB Mobile playground: every
+;;; core action id (preset chips, typing, search modes, scale, note add / edit, sync, reset, seal toggle / write /
+;;; tamper, bench, and the post-boot render) is a token script run by the `act` step machine. Busy labels, controller
+;;; calls, result patches, replica refreshes, and the online auto-sync are sequenced here. The bridge feeds ANY failed
+;;; op back, after which only the cleanup tokens run (restoring exactly the buttons this action made busy, plus the
+;;; error patches) before the bridge rethrows the original error. Seal plaintext and decrypted readback never enter:
+;;; the bridge reads the secret input and writes the readback itself.
+
+(module pg_act
+  (export act-str)
+  (import json :as json)
+  (import pg_fmt)
+  (import pg_step)
+
+  ;; One script token: kind k, element / view / method id, value v, and gate (0 = normal, 1 = always, 2 = only after
+  ;; a failed call, 3 = normal unless the last call was cancelled).
+  (struct Tok
+    (k str)
+    (id str)
+    (v str)
+    (gate i64))
+
+  ;; Evolving act state: token index i and sub-step j, failure / cancelled / sealed / sealed-envelope flags of the
+  ;; last call (failure text stays on the host), the current query, note title and body, and edited note pk, and
+  ;; the "|id|" set of buttons this action marked busy.
+  (struct Act
+    (i i64)
+    (j i64)
+    (err bool)
+    (cnc bool)
+    (sealed bool)
+    (env bool)
+    (q str)
+    (t str)
+    (b str)
+    (pk i64)
+    (bz str))
+
+  ;; Load the act state from state map s.
+  (def- (act-load a) ((s a)) -> Act
+    (make-act (jint s "i" 0) (jint s "j" 0) (jtrue s "err") (jtrue s "cnc") (jtrue s "sealed") (jtrue s "env")
+              (jstr s "q") (jstr s "t") (jstr s "b") (jn s "pk" 0) (jstr s "bz")))
+
+  ;; Serialize the act state as state delta members.
+  (def- act-ms ((x Act)) -> (list str)
+    (list (ki "i" (act-i x)) (ki "j" (act-j x)) (kb "err" (act-err x)) (kb "cnc" (act-cnc x))
+          (kb "sealed" (act-sealed x)) (kb "env" (act-env x)) (kt "q" (act-q x))
+          (kt "t" (act-t x)) (kt "b" (act-b x)) (kis "pk" (act-pk x)) (kt "bz" (act-bz x))))
+
+  ;; Emit op o with act state x.
+  (def- act-go ((x Act) (o str)) -> str
+    (step-go 1 (act-ms x) o))
+
+  ;; Advance x to sub-step 0 of the token n positions ahead.
+  (def- act-skip ((x Act) (n i64)) -> Act
+    (act-with-j (act-with-i x (fx+ (act-i x) n)) 0))
+
+  ;; Advance x to the next token.
+  (def- act-next ((x Act)) -> Act
+    (act-skip x 1))
+
+  ;; Construct a token.
+  (def- tok ((k str) (id str) (v str) (gate i64)) -> Tok
+    (make-tok k id v gate))
+
+  ;; Tokens restoring button id from busy state (always run, so failures restore it too).
+  (def- unbusy ((id str)) -> Tok
+    (tok "busy" id "off" 1))
+
+  ;; The Panel 3 sync flow: busy sync button, sync, outcome patch, replica refresh, and restore.
+  (def- sync-toks () -> (list Tok)
+    (list (tok "busy" "btn-sync-replicas" "" 0) (tok "call" "sync" "" 0) (tok "show" "sync" "latencyMs" 0)
+          (tok "notes" "" "" 0) (unbusy "btn-sync-replicas")))
+
+  ;; The post-note-write flow: diverged refresh, then the sync flow unless the offline toggle is checked.
+  (def- after-note-toks () -> (list Tok)
+    (cons (tok "notes" "" "Diverged" 0) (cons (tok "online" "" "" 0) (sync-toks))))
+
+  ;; Search flow token for Panel 1 (BM25) or Panel 2 (current mode), optionally committing preset query q first.
+  (def- (search-toks a) ((s a) (panel str) (input str)) -> (list Tok)
+    (if (and (mapp s) (has s "x") (stringp (get s "x")))
+      (list (tok "setv" input (jstr s "x") 0) (tok "search" panel "" 0))
+      (list (tok "search" panel "" 0))))
+
+  ;; Note add flow for replica w (A or B): read the form, add, clear it, refresh, and auto-sync while online.
+  (def- add-toks ((w str)) -> (list Tok)
+    (let ((p (if (equal w "A") "rep-a" "rep-b")))
+      (if (not (or (equal w "A") (equal w "B")))
+        nil
+        (append (list (tok "read" p "" 0) (tok "busy" (cat "btn-" p "-submit") "" 0) (tok "call" "add" "" 0)
+                      (tok "setv" (cat p "-title") "" 0) (tok "setv" (cat p "-body") "" 0))
+                (after-note-toks) (list (unbusy (cat "btn-" p "-submit")))))))
+
+  ;; Seal flows: toggle (patch with the tamper prompt, readback, plain patch on failure), write, and tamper check.
+  (def- seal-toks ((a str)) -> (list Tok)
+    (cond
+      ((equal a "seal")
+       (list (tok "busy" "seal-toggle" "" 0) (tok "call" "seal" "" 0) (tok "show" "seal" "" 0) (tok "readback" "" "" 0)
+             (tok "show" "seal0" "" 2) (unbusy "seal-toggle")))
+      ((equal a "write")
+       (list (tok "busy" "btn-seal-write" "" 0) (tok "call" "write" "" 0) (tok "show" "sealw" "" 0)
+             (tok "readback" "" "" 0) (unbusy "btn-seal-write")))
+      (t
+       (list (tok "busy" "btn-tamper-test" "" 0) (tok "call" "tamper" "" 0) (tok "show" "tamper" "" 0)
+             (tok "show" "tamper-err" "" 2) (unbusy "btn-tamper-test")))))
+
+  ;; Return the token script of action a (unknown actions run nothing).
+  (def- (script a) ((s a)) -> (list Tok)
+    (let ((act (jstr s "a")))
+      (cond
+        ((equal act "p1") (search-toks s "p1" "search-input"))
+        ((equal act "p2") (search-toks s "p2" "hybrid-input"))
+        ((equal act "mode") (list (tok "search" "p2" "" 0)))
+        ((equal act "scale")
+         (list (tok "busy" "btn-scale-10k" "" 0) (tok "call" "scale" "" 0) (tok "show" "scale-final" "" 3)
+               (unbusy "btn-scale-10k") (tok "search" "p1" "" 3)))
+        ((equal act "add") (add-toks (jstr s "x")))
+        ((equal act "edit") (cons (tok "note" "" "" 0) (cons (tok "call" "edit" "" 0) (after-note-toks))))
+        ((equal act "sync") (sync-toks))
+        ((equal act "reset")
+         (list (tok "busy" "btn-reset-playground" "" 0) (tok "call" "reset" "" 0) (tok "show" "reset" "" 0)
+               (tok "show" "seal0" "" 0) (tok "search" "p1" "" 0) (tok "search" "p2" "" 0)
+               (tok "notes" "" "Diverged (Reset)" 0) (unbusy "btn-reset-playground")))
+        ((or (equal act "seal") (equal act "write") (equal act "tamper")) (seal-toks act))
+        ((equal act "bench")
+         (list (tok "busy" "btn-run-bench" "" 0) (tok "call" "bench" "" 0) (tok "show" "tel" "rrfMs" 0)
+               (unbusy "btn-run-bench")))
+        ((equal act "boot")
+         (list (tok "call" "boot" "" 0) (tok "show" "seal0" "" 0) (tok "search" "p1" "" 0) (tok "search" "p2" "" 0)
+               (tok "notes" "" "Ready to Sync" 0) (tok "show" "boot" "" 0)))
+        (t nil))))
+
+  ;; True when token tk runs given the last call outcome in x.
+  (def- gate-open ((tk Tok) (x Act)) -> bool
+    (let ((g (tok-gate tk)))
+      (cond
+        ((fx= g 1) t)
+        ((fx= g 2) (act-err x))
+        ((fx= g 3) (not (or (act-err x) (act-cnc x))))
+        (t (not (act-err x))))))
+
+  ;; Return the byte length of an ECMAScript whitespace sequence at s[i..n), or 0.
+  (def- ws-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (byte s i))
+          (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
+          (b2 (if (fx< (fx+ i 2) n) (byte s (fx+ i 2)) 0)))
+      (cond
+        ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13))) 1)
+        ((and (fx= b0 194) (fx= b1 160)) 2)
+        ((or (and (fx= b0 225) (fx= b1 154) (fx= b2 128)) (and (fx= b0 227) (fx= b1 128) (fx= b2 128))
+             (and (fx= b0 239) (fx= b1 187) (fx= b2 191)) (and (fx= b0 226) (fx= b1 129) (fx= b2 159))
+             (and (fx= b0 226) (fx= b1 128)
+                  (or (and (fx>= b2 128) (fx<= b2 138)) (fx= b2 168) (fx= b2 169) (fx= b2 175))))
+         3)
+        (t 0))))
+
+  ;; True when s[i..) holds only ECMAScript whitespace (JS `!s.trim()`).
+  (def- blank-from ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((fx= (ws-len s i (len s)) 0) nil)
+      (t (blank-from s (fx+ i (ws-len s i (len s)))))))
+
+  ;; Serialize a busy patch request for button id: busy label on, or restored (with the controller snapshot, and
+  ;; the scale label kept after a completed scale).
+  (def- busy-op ((tk Tok) (x Act)) -> str
+    (let ((id (tok-id tk)))
+      (if (equal (tok-v tk) "off")
+        (step-op "show" (list (kt "v" "busy") (ki "snap" 1)
+                              (kr "st" (cat "{" (join-c (list (kt "id" id) (kb "on" nil)
+                                                              (kb "keep" (and (equal id "btn-scale-10k")
+                                                                              (not (act-err x)) (not (act-cnc x))))))
+                                            "}"))))
+        (step-op "show" (list (kt "v" "busy") (kr "st" (cat "{" (kt "id" id) ",\"on\":true}")))))))
+
+  ;; Serialize a result patch request for view token tk (res = last call result, snap = controller snapshot).
+  (def- show-op ((tk Tok) (x Act)) -> str
+    (let ((id (tok-id tk)))
+      (cond
+        ((equal id "seal")
+         (step-op "show" (list (kt "v" "seal") (ki "res" 1) (ki "snap" 1) (if (act-env x) (kt "ms" "latencyMs") "")
+                               (if (act-sealed x) "\"st\":{\"tamper\":\"Ready to verify\"}" ""))))
+        ((equal id "sealw") (step-op "show" (list (kt "v" "seal") (ki "res" 1) (ki "snap" 1) (kt "ms" "latencyMs"))))
+        ((equal id "seal0") (step-op "show" (list (kt "v" "seal") (ki "snap" 1))))
+        ((equal id "tamper-err")
+         (step-op "show" (list (kt "v" "tamper") (ki "err" 1))))
+        ((equal id "scale-final") (step-op "show" (list (kt "v" "scale") (ki "res" 1) "\"st\":{\"final\":true}")))
+        ((equal id "boot") (step-op "show" (list (kt "v" "boot") (kt "res" "boot"))))
+        (t (step-op "show" (list (kt "v" id) (ki "res" 1) (if (equal (tok-v tk) "") "" (kt "ms" (tok-v tk)))))))))
+
+  ;; Record the outcome of a call result r into x (failure message, or cancelled / sealed / envelope flags).
+  (def- (call-done b) ((x Act) (r b)) -> Act
+    (let ((e (rerr r)))
+      (if (equal e "")
+        (act-with-env (act-with-sealed (act-with-cnc x (jtrue r "cancelled")) (jtrue r "sealed")) (jtrue r "env"))
+        (act-with-err x t))))
+
+  ;; Serialize the arguments of controller call m for action state s and act state x.
+  (def- (call-args a) ((s a) (m str) (x Act)) -> (list str)
+    (cond
+      ((equal m "add") (list (kt "w" (jstr s "x")) (kt "t" (act-t x)) (kt "b" (act-b x))))
+      ((equal m "edit") (list (kt "w" (jstr s "x")) (kbi "pk" (act-pk x)) (kt "body" (act-b x))))
+      ((or (equal m "p1") (equal m "p2"))
+       (list (kt "q" (act-q x)) (if (equal (jstr s "a") "mode") (kt "mode" (jstr s "x")) "")))
+      (t nil)))
+
+  ;; Serialize a flagged (failure fed back) controller call op for method m.
+  (def- (call-op a) ((s a) (m str) (x Act)) -> str
+    (step-op "call" (append (list (kt "m" m) (ki "c" 1)) (call-args s m x))))
+
+  ;; Run a search token (p1 / p2): read the query input, run the coordinated search, and patch unless stale.
+  (def- (search-tok a b) ((s a) (toks (list Tok)) (tk Tok) (x Act) (r b)) -> str
+    (let ((panel (tok-id tk))
+          (j (act-j x)))
+      (cond
+        ((fx= j 0)
+         (let ((input (if (equal panel "p1") "search-input" "hybrid-input")))
+           (act-go (act-with-j x 1) (step-op "val" (list (kt "id" input))))))
+        ((fx= j 1) (let ((x1 (act-with-j (act-with-q x (if (stringp r) r "")) 2))) (act-go x1 (call-op s panel x1))))
+        (t
+         (let ((x1 (call-done (act-next x) r)))
+           (if (or (act-err x1) (jtrue r "stale"))
+             (act-run s toks x1 r)
+             (act-go x1 (step-op "show" (list (kt "v" panel) (ki "res" 1) (kt "ms" "latencyMs"))))))))))
+
+  ;; Run the note-add form read for prefix p: title then body; a blank title ends the action silently.
+  (def- (read-tok a b) ((s a) (toks (list Tok)) (tk Tok) (x Act) (r b)) -> str
+    (let ((p (tok-id tk))
+          (j (act-j x))
+          (v (if (stringp r) r "")))
+      (cond
+        ((fx= j 0) (act-go (act-with-j x 1) (step-op "val" (list (kt "id" (cat p "-title"))))))
+        ((fx= j 1) (act-go (act-with-j (act-with-t x v) 2) (step-op "val" (list (kt "id" (cat p "-body"))))))
+        ((blank-from (act-t x) 0) (step-fin nil))
+        (t (act-run s toks (act-next (act-with-b x v)) r)))))
+
+  ;; Run the note-edit lookup: fetch note y of replica x (missing notes end the action), then stamp its body.
+  (def- (note-tok a b) ((s a) (toks (list Tok)) (x Act) (r b)) -> str
+    (let ((j (act-j x))
+          (w (jstr s "x")))
+      (cond
+        ((fx= j 0) (act-go (act-with-j x 1) (step-op "note" (list (kt "w" w) (kt "i" (jstr s "y"))))))
+        ((and (fx= j 1) (not (mapp r))) (step-fin nil))
+        ((and (fx= j 1) (not (int-in r "pk" (fx- 0 (fx+ (max-fix) 1)) (max-fix))))
+         (step-go 99 nil (fail-op "bad-argument" "note pk outside the i61 fixnum range")))
+        ((fx= j 1)
+         (act-go (act-with-j (act-with-b (act-with-pk x (jn r "pk" 0)) (jstr r "body")) 2) (step-op "time" nil)))
+        (t
+         (let* ((body (act-b x))
+                (cut (string-find body " [edited" 0))
+                (keep (if (fx< cut 0) body (sub body 0 cut))))
+           (act-run s toks (act-next (act-with-b x (cat keep " [edited on " w " @ " (if (stringp r) r "") "]"))) r))))))
+
+  ;; Return busy set bz without the "|id|" marker mark found at index at.
+  (def- bz-drop ((bz str) (mark str) (at i64)) -> str
+    (cat (sub bz 0 at) (sub bz (fx+ at (len mark)) (len bz))))
+
+  ;; Run a busy token: mark button id busy (recording it in the action's busy set), or restore it only when this
+  ;; action marked it (a failed note add never restores a sync button that another action holds busy). The marker
+  ;; is dropped only once the restore patch succeeds; otherwise the finish fallback re-enables the button directly.
+  (def- (busy-tok a b) ((s a) (toks (list Tok)) (tk Tok) (x Act) (r b)) -> str
+    (let* ((mark (cat "|" (tok-id tk) "|"))
+           (bz (act-bz x))
+           (at (string-find bz mark 0)))
+      (cond
+        ((not (equal (tok-v tk) "off")) (act-go (act-with-bz (act-next x) (cat bz mark)) (busy-op tk x)))
+        ((fx< at 0) (act-run s toks (act-next x) r))
+        ((fx= (act-j x) 0) (act-go (act-with-j x 1) (busy-op tk x)))
+        ((equal (rerr r) "") (act-run s toks (act-with-bz (act-next x) (bz-drop bz mark at)) r))
+        (t (act-run s toks (act-next x) r)))))
+
+  ;; Finish the script: re-enable (render-free) every button still in the busy set, then rethrow the kept failure or
+  ;; finish.
+  (def- (act-finish a) ((x Act)) -> str
+    (let* ((bz (act-bz x))
+           (end (if (fx> (len bz) 1) (string-find bz "|" 1) -1)))
+      (cond
+        ((fx> end 0)
+         (act-go (act-with-bz x (sub bz (fx+ end 1) (len bz))) (step-op "enable" (list (kt "id" (sub bz 1 end))))))
+        ((act-err x) (step-go 99 nil (rethrow)))
+        (t (step-fin nil)))))
+
+  ;; Run one active token tk of script toks.
+  (def- (tok-step a b) ((s a) (toks (list Tok)) (tk Tok) (x Act) (r b)) -> str
+    (let ((k (tok-k tk)))
+      (cond
+        ((equal k "busy") (busy-tok s toks tk x r))
+        ((equal k "show") (act-go (act-next x) (show-op tk x)))
+        ((and (equal k "call") (fx= (act-j x) 0)) (act-go (act-with-j x 1) (call-op s (tok-id tk) x)))
+        ((equal k "call") (act-run s toks (call-done (act-next x) r) r))
+        ((equal k "search") (search-tok s toks tk x r))
+        ((equal k "setv") (act-go (act-next x) (step-op "setv" (list (kt "id" (tok-id tk)) (kt "v" (tok-v tk))))))
+        ((equal k "notes")
+         (act-go (act-next x) (step-op "notes" (list (if (equal (tok-v tk) "") "" (kt "st" (tok-v tk)))))))
+        ((and (equal k "online") (fx= (act-j x) 0))
+         (act-go (act-with-j x 1) (step-op "chk" (list (kt "id" "offline-toggle")))))
+        ((equal k "online") (act-run s toks (act-skip x (if (json/json-true-p r) 6 1)) r))
+        ((and (equal k "readback") (act-sealed x) (act-env x)) (act-go (act-next x) (step-op "readback" nil)))
+        ((equal k "readback") (act-run s toks (act-next x) r))
+        ((equal k "read") (read-tok s toks tk x r))
+        ((equal k "note") (note-tok s toks x r))
+        (t (step-go 99 nil (fail-op "protocol-error" (cat "unknown act token " k)))))))
+
+  ;; Run script toks from act state x: skip gated-off tokens, emit the next op, or finish (rethrowing a failure).
+  (def- (act-run a b) ((s a) (toks (list Tok)) (x Act) (r b)) -> str
+    (let ((i (act-i x)))
+      (cond
+        ((fx>= i (len toks)) (act-finish x))
+        ((not (gate-open (at toks i) x)) (act-run s toks (act-next x) r))
+        (t (tok-step s toks (at toks i) x r)))))
+
+  ;; Advance act message m {p: "act", s, r}: resume action s.a (args s.x / s.y) with the last op result r, or "" for a
+  ;; malformed message (searches read the live Panel 2 mode on the host unless the action is a mode switch).
+  (def (act-str a) ((m a)) -> str
+    (if (not (and (mapp m) (has m "s") (mapp (get m "s"))))
+      ""
+      (let* ((s (get m "s"))
+             (r (if (has m "r") (get m "r") (json/json-null)))
+             (x (act-load s))
+             (e (rerr r)))
+        (act-run s (script s) (if (equal e "") x (act-with-err x t)) r)))))

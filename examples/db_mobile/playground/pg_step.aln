@@ -1,0 +1,659 @@
+;;; examples/db_mobile/playground/pg_step.aln -- Pure-Alien resumable step machines for the AlienDB Mobile playground
+;;; controller: catalog seeding, replica bootstrap with PK-lane recovery, cursor scans, corpus scaling, bounded
+;;; two-replica sync passes, BM25 / HNSW / hybrid RRF search with row hydration, the sealed-database open, and the
+;;; live micro-benchmark. Each call maps {p, s, r} (plan, state, last op result) to exactly {s, op} (a step whose op
+;;; the JS bridge runs before resuming) or exactly {done} (terminal). State stays O(1): rows, sync wires, embeddings,
+;;; and latency samples live in the bridge's per-run register, and ops flagged "c" feed failures back as {"$err"}.
+
+(module pg_step
+  (export step-str step-go step-op step-fin kr ki kis kbi rethrow fail-op jn jn-bad int-in rnum rint rerr max-fix)
+  (import json :as json)
+  (import pg_fmt)
+  (import pg_data)
+
+  ;; Return the fixed database name of the catalog, Replica A, Replica B, or sealed demo store.
+  (def- db-name ((db str)) -> str
+    (cond
+      ((equal db "cat") "aliendb_playground_v1_catalog")
+      ((equal db "A") "aliendb_playground_v1_rep_a")
+      ((equal db "B") "aliendb_playground_v1_rep_b")
+      (t "aliendb_playground_v1_sealed_ephemeral")))
+
+  ;; Return the smaller of two integers.
+  (def- min-i64 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Clamp integer v into [lo, hi].
+  (def- clamp ((v i64) (lo i64) (hi i64)) -> i64
+    (max-i64 lo (min-i64 v hi)))
+
+  ;; Return the largest i61 fixnum (2^60 - 1); the smallest is (- 0 (max-fix) 1).
+  (def max-fix () -> i64
+    1152921504606846975)
+
+  ;; True when s[i..n) is 1..19 ASCII digits whose magnitude is at most the 19-digit decimal bound lim.
+  (def- digits-p ((s str) (i i64) (n i64) (lim str)) -> bool
+    (cond
+      ((or (fx>= i n) (fx> (fx- n i) 19) (not (digits-loop s i n))) nil)
+      ((fx< (fx- n i) 19) t)
+      (t (digits-le s i lim 0))))
+
+  ;; True when the 19 digits of s from i compare <= the 19-digit bound lim from j (lexicographic on equal lengths).
+  (def- digits-le ((s str) (i i64) (lim str) (j i64)) -> bool
+    (cond
+      ((fx>= j 19) t)
+      ((fx< (byte s i) (byte lim j)) t)
+      ((fx> (byte s i) (byte lim j)) nil)
+      (t (digits-le s (fx+ i 1) lim (fx+ j 1)))))
+
+  ;; True when every byte of s[i..n) is an ASCII digit.
+  (def- digits-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when s is a decimal integer inside the exact signed i61 fixnum range [-2^60, 2^60 - 1] (BigInts cross the
+  ;; bridge as digit strings), so (int s) never leaves the fixnum range.
+  (def- int-text-p ((s str)) -> bool
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 45))
+      (digits-p s 1 (len s) "1152921504606846976")
+      (digits-p s 0 (len s) "1152921504606846975")))
+
+  ;; True when field k of m is present and non-null (JSON null and a missing member both mean absent).
+  (def- (has-val a) ((m a) (k str)) -> bool
+    (and (mapp m) (has m k) (not (json/json-null-p (get m k)))))
+
+  ;; True when v is a JSON integer or an in-range decimal BigInt string.
+  (def- (int-val-p a) ((v a)) -> bool
+    (or (fixnump v) (and (stringp v) (int-text-p v))))
+
+  ;; Read integer field k of m from a JSON integer or an in-range decimal BigInt string, else dflt (callers reject a
+  ;; present but invalid field with jn-bad first, so dflt only ever stands in for an absent one).
+  (def (jn a) ((m a) (k str) (dflt i64)) -> i64
+    (if (not (and (mapp m) (has m k)))
+      dflt
+      (let ((v (get m k)))
+        (cond
+          ((fixnump v) v)
+          ((and (stringp v) (int-text-p v)) (int v))
+          (t dflt)))))
+
+  ;; True when integer field k of m is present but not an in-range i61 integer (fail closed instead of defaulting).
+  (def (jn-bad a) ((m a) (k str)) -> bool
+    (and (mapp m) (has m k) (not (json/json-null-p (get m k))) (not (int-val-p (get m k)))))
+
+  ;; True when integer field k of m is present, an in-range i61 integer, and within [lo, hi].
+  (def (int-in a) ((m a) (k str) (lo i64) (hi i64)) -> bool
+    (and (has-val m k) (not (jn-bad m k)) (fx>= (jn m k 0) lo) (fx<= (jn m k 0) hi)))
+
+  ;; Return the largest i32 count accepted for document, vector, round, and budget arguments.
+  (def- max-count () -> i64
+    2147483647)
+
+  ;; Serialize the fail-closed op rejecting argument what (missing, non-integer, or out of range).
+  (def- bad-arg ((what str)) -> str
+    (step-go 99 nil (fail-op "bad-argument" (cat what " must be an integer in range"))))
+
+  ;; Read a bare JSON number result r as f64 (NaN when r is not numeric, serialized as null).
+  (def (rnum a) ((r a)) -> f64
+    (cond
+      ((fixnump r) (f64 r))
+      ((f64p r) r)
+      (t (f64-nan))))
+
+  ;; Read a bare JSON integer result r, else dflt.
+  (def (rint a) ((r a) (dflt i64)) -> i64
+    (if (fixnump r) r dflt))
+
+  ;; Return the error code of a fed-back op failure {"$err": code}, or "" for a successful result.
+  (def (rerr a) ((r a)) -> str
+    (if (and (mapp r) (has r "$err")) (let ((e (jstr r "$err"))) (if (equal e "") "error" e)) ""))
+
+  ;; Serialize a finite f64 as JSON (null for NaN or infinities, which JSON cannot carry).
+  (def- fj ((x f64)) -> str
+    (if (and (f64= x x) (f64= (f64- x x) 0.0)) (f64->str x) "null"))
+
+  ;; Serialize one "key":raw-JSON member.
+  (def kr ((k str) (raw str)) -> str
+    (cat (jq k) ":" raw))
+
+  ;; Serialize one "key":integer member.
+  (def ki ((k str) (v i64)) -> str
+    (kr k (str v)))
+
+  ;; Serialize one "key":BigInt member.
+  (def kbi ((k str) (v i64)) -> str
+    (kr k (jbig v)))
+
+  ;; Append the BigInt JSON of xs comma-separated into sb.
+  (def- bis-loop! ((sb !strbuf) (xs (list i64)) (first bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (bis-loop! (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) (jbig (car xs))) (cdr xs) nil)))
+
+  ;; Serialize a JSON array of BigInt values.
+  (def- bis ((xs (list i64))) -> str
+    (strbuf-to-str (strbuf-push-byte! (bis-loop! (strbuf-push-byte! (strbuf-new 64) 91) xs t) 93)))
+
+  ;; Serialize an op {"o": name, members...} for the bridge.
+  (def step-op ((name str) (ms (list str))) -> str
+    (cat "{" (join-c (cons (kt "o" name) ms)) "}"))
+
+  ;; Serialize "key":"<v>" holding a pk-range integer as decimal text (JS numbers lose precision above 2^53).
+  (def kis ((k str) (v i64)) -> str
+    (kt k (str v)))
+
+  ;; Serialize a step: the state delta (program counter pc plus members ms, which the bridge merges over the
+  ;; previous state) and the op to run before resuming.
+  (def step-go ((pc i64) (ms (list str)) (o str)) -> str
+    (cat "{\"s\":{" (join-c (cons (ki "pc" pc) ms)) "},\"op\":" o "}"))
+
+  ;; Serialize a terminal result from pre-serialized members.
+  (def step-fin ((ms (list str))) -> str
+    (cat "{\"done\":{" (join-c ms) "}}"))
+
+  ;; Serialize the op rethrowing the bridge's saved original failure.
+  (def rethrow () -> str
+    (step-op "rethrow" nil))
+
+  ;; Serialize a fail-closed op raising AlienDBError(code, msg) in the bridge.
+  (def fail-op ((code str) (msg str)) -> str
+    (step-op "fail" (list (kt "code" code) (kt "msg" msg))))
+
+  ;; Serialize an open op for db (caught when c so not-found can trigger creation; w requests a writable handle).
+  (def- op-open ((db str) (c bool) (w bool)) -> str
+    (step-op "open" (list (kt "db" db) (kt "name" (db-name db)) (if c (ki "c" 1) "")
+                     (if w "\"x\":{\"requireWritable\":true}" ""))))
+
+  ;; Serialize a create op for db with schema which, durability mode, heap MiB, and replica id (0 = none).
+  (def- op-create ((db str) (which i64) (dur str) (heap i64) (rid i64)) -> str
+    (step-op "create" (list (kt "db" db)
+                       (kr "cfg" (cat "{" (join-c (list (kt "name" (db-name db)) (kr "tables" (schema-json which))
+                                                        (kt "durabilityMode" dur)
+                                                        (kbi "heapBudget" (fx* heap 1048576))
+                                                        (if (fx> rid 0) (kbi "replicaId" rid) "")))
+                                      "}")))))
+
+  ;; Serialize a maintain op for db with raw JSON argument array args.
+  (def- op-maint ((db str) (args str)) -> str
+    (step-op "maint" (list (kt "db" db) (kr "a" args))))
+
+  ;; Serialize a write op of raw JSON write ops (the bridge keeps up to keep rows; opts is raw JSON or "").
+  (def- op-write ((db str) (ops str) (keep i64) (opts str)) -> str
+    (step-op "write" (list (kt "db" db) (kr "ops" ops) (ki "keep" keep) (if (equal opts "") "" (kr "opts" opts)))))
+
+  ;; Serialize a pk-cursor scan page op continuing after cursor (has, after) (the bridge keeps up to keep rows).
+  (def- op-scan ((db str) (limit i64) (keep i64) (has bool) (after i64)) -> str
+    (step-op "scan" (list (kt "db" db) (kbi "limit" limit) (ki "keep" keep) (kr "after" (if has (jbig after) "null")))))
+
+  ;; Members resetting the scan cursor of a state.
+  (def- scan-reset () -> (list str)
+    (list (ki "has" 0) (kis "after" 0) (ki "tot" 0) (kis "max" 0) (ki "sdone" 0)))
+
+  ;; Fold one scan page result r {n, more, last, next, kept} into the cursor of state s as overlay members; "sdone"
+  ;; is set once the table is exhausted or the cursor stops advancing (a stalled nextPk can never loop forever).
+  (def- (scan-fold a b) ((s a) (r b)) -> (list str)
+    (let* ((n (jint r "n" 0))
+           (last (jn r "last" (jn s "after" 0)))
+           (nxt (max-i64 (jn r "next" last) last))
+           (mx (if (fx> n 0) (max-i64 (jn s "max" 0) last) (jn s "max" 0)))
+           (stop (or (fx= n 0) (not (jtrue r "more")) (and (fx= (jint s "has" 0) 1) (fx<= nxt (jn s "after" 0))))))
+      (list (ki "tot" (fx+ (jint s "tot" 0) n)) (ki "kept" (jint r "kept" 0)) (kis "max" mx) (ki "sdone" (if stop 1 0))
+            (if stop "" (ki "has" 1)) (if stop "" (kis "after" nxt)))))
+
+  ;; True when a scan page result r carries a present but out-of-range (or non-integer) last / next cursor pk, or a
+  ;; non-empty page lacks its last pk (the next cursor stays optional).
+  (def- (scan-bad a) ((r a)) -> bool
+    (or (jn-bad r "last") (jn-bad r "next") (and (fx> (jint r "n" 0) 0) (not (has-val r "last")))))
+
+  ;; Serialize the fail-closed op for a scan cursor pk outside the i61 fixnum range.
+  (def- scan-fail () -> str
+    (step-go 99 nil (fail-op "capacity-exceeded" "scan cursor pk outside the i61 fixnum range")))
+
+  ;; True when the scan-fold members ms finished the scan.
+  (def- sdone-p ((ms (list str))) -> bool
+    (cond
+      ((null ms) nil)
+      ((equal (car ms) "\"sdone\":1") t)
+      (t (sdone-p (cdr ms)))))
+
+  ;; Read the folded cursor field k ("has" or "after") from members ms, else dflt.
+  (def- fold-int ((ms (list str)) (k str) (dflt i64)) -> i64
+    (cond
+      ((null ms) dflt)
+      ((string-eq-at (car ms) 0 (cat (jq k) ":"))
+       (let ((pr (json/parse (cat "{" (car ms) "}")))) (if (car pr) (jn (cdr pr) k dflt) dflt)))
+      (t (fold-int (cdr ms) k dflt))))
+
+  ;; Serialize the scan op continuing the cursor produced by fold members ms.
+  (def- next-page ((ms (list str)) (db str) (limit i64) (keep i64)) -> str
+    (op-scan db limit keep (fx= (fold-int ms "has" 0) 1) (fold-int ms "after" 0)))
+
+  ;; Generic scan plan: page through table db (limit rows per page) into the bridge register; done {n}.
+  (def- (scan-step a b) ((s a) (pc i64) (r b)) -> str
+    (let ((db (jstr s "db"))
+          (lim (clamp (jn s "limit" 64) 1 4096))
+          (keep (jint s "keep" 0)))
+      (if (fx= pc 0)
+        (step-go 1 (scan-reset) (op-scan db lim keep nil 0))
+        (let ((ms (scan-fold s r)))
+          (cond
+            ((scan-bad r) (scan-fail))
+            ((sdone-p ms) (step-fin (list (ki "n" (fx+ (jint s "tot" 0) (jint r "n" 0))))))
+            (t (step-go 1 ms (next-page ms db lim keep))))))))
+
+  ;; Return the BM25 (action 10) or HNSW (action 20) catalog maintain argument array.
+  (def- index-cfg ((hnsw bool)) -> str
+    (if hnsw
+      (bis (list 20 100 2 32 8388608 1))
+      (cat "[" (jbig 10) "," (jbig 1) "," (jbig 1) ",[[" (jbig 1) ",3.0],[" (jbig 2) ",1.5],[" (jbig 3) ",1.0]],true,"
+           (jbig 4) ",true]")))
+
+  ;; Serialize the catalog search-delta flush maintain op.
+  (def- flush-op () -> str
+    (op-maint "cat" (bis (list 11 1))))
+
+  ;; Continue filling a catalog: write the next deterministic 200-doc batch of a new catalog, scan an existing one,
+  ;; or flush the search delta once every document is in (the bridge keeps the first "vec" rows for embedding).
+  (def- (catalog-fill a) ((s a) (kept i64)) -> str
+    (let ((n (jn s "docs" 0))
+          (i (jn s "i" 0))
+          (v (jn s "vec" 0)))
+      (cond
+        ((fx= (jint s "new" 0) 0) (step-go 6 (scan-reset) (op-scan "cat" 512 v nil 0)))
+        ((fx< i n)
+         (let ((c (min-i64 200 (fx- n i))))
+           (step-go 6 (list (ki "i" (fx+ i c)) (ki "kept" kept)) (op-write "cat" (catalog-ops-json i c) v ""))))
+        (t (step-go 7 (list (ki "tot" n) (ki "kept" kept)) (flush-op))))))
+
+  ;; Embed kept row i into the HNSW sidecar, or build the index once every kept row is in.
+  (def- (catalog-vadd a) ((s a) (i i64)) -> str
+    (if (fx< i (jint s "kept" 0))
+      (step-go 8 (list (ki "i" i)) (step-op "vadd" (list (kt "db" "cat") (ki "i" i) (kbi "seq" (fx+ i 1)))))
+      (step-go 9 nil (op-maint "cat" (bis (list 23 100))))))
+
+  ;; Fold a catalog fill result: a write result (kept row count) or a scan page continuing until exhausted.
+  (def- (catalog-filled a b) ((s a) (r b)) -> str
+    (if (fx= (jint s "new" 0) 1)
+      (catalog-fill s (rint r 0))
+      (let ((ms (scan-fold s r)))
+        (cond
+          ((scan-bad r) (scan-fail))
+          ((sdone-p ms) (step-go 7 ms (flush-op)))
+          (t (step-go 6 ms (next-page ms "cat" 512 (jn s "vec" 0))))))))
+
+  ;; Catalog plan: open (create on not-found), configure BM25 + HNSW, fill, flush, embed, and index; done {docs, vecs}.
+  (def- (catalog-step a b) ((s a) (pc i64) (r b)) -> str
+    (cond
+      ((and (fx= pc 0) (not (and (int-in s "docs" 0 (max-count)) (int-in s "vec" 0 (max-count)))))
+       (bad-arg "initialDocs / initialVecDocs"))
+      ((fx= pc 0) (step-go 1 (list (ki "new" 0)) (op-open "cat" t nil)))
+      ((fx= pc 1)
+       (let ((e (rerr r)))
+         (cond
+           ((equal e "") (step-go 4 nil (op-maint "cat" (index-cfg nil))))
+           ((equal e "not-found") (step-go 2 (list (ki "new" 1)) (op-create "cat" 0 "normal" 16 0)))
+           (t (step-go 99 nil (rethrow))))))
+      ((fx= pc 2) (step-go 3 nil (op-open "cat" nil nil)))
+      ((fx= pc 3) (step-go 4 nil (op-maint "cat" (index-cfg nil))))
+      ((fx= pc 4) (step-go 5 nil (op-maint "cat" (index-cfg t))))
+      ((fx= pc 5) (catalog-fill s 0))
+      ((fx= pc 6) (catalog-filled s r))
+      ((fx= pc 7) (catalog-vadd s 0))
+      ((fx= pc 8) (catalog-vadd s (fx+ (jn s "i" 0) 1)))
+      (t (step-fin (list (ki "docs" (jint s "tot" 0)) (ki "vecs" (jint s "kept" 0)))))))
+
+  ;; Return the replica db key for replica index w (0 = A, 1 = B).
+  (def- rep-db ((w i64)) -> str
+    (if (fx= w 0) "A" "B"))
+
+  ;; Move on after replica w is open: open Replica B next, else scan Replica A for PK-lane recovery.
+  (def- (replica-next a) ((s a)) -> str
+    (if (fx= (jint s "w" 0) 0)
+      (step-go 1 (list (ki "w" 1)) (op-open "B" t nil))
+      (step-go 10 (cons (ki "w" 0) (scan-reset)) (op-scan "A" 64 0 nil 0))))
+
+  ;; Finish PK-lane recovery from the highest pk max-pk across both replicas; done {a, b} or fail closed.
+  (def- (recover-lanes a) ((s a) (max-pk i64)) -> str
+    (let ((lane (pg-recover-pk-lane-a max-pk)))
+      (if (fx< lane 0)
+        (step-go 99 nil (fail-op "capacity-exceeded" "replica note PK lane exhausted"))
+        (step-fin (list (kbi "a" lane) (kbi "b" (fx+ lane 1)))))))
+
+  ;; Fold a PK-recovery scan page of Replica A then B; lanes are recovered past the highest pk of both.
+  (def- (replica-scanned a b) ((s a) (r b)) -> str
+    (let* ((w (jint s "w" 0))
+           (ms (scan-fold s r))
+           (mx (max-i64 (jn s "max" 0) (if (fx> (jint r "n" 0) 0) (jn r "last" 0) 0))))
+      (cond
+        ((scan-bad r) (scan-fail))
+        ((not (sdone-p ms)) (step-go 10 ms (next-page ms (rep-db w) 64 0)))
+        ((fx= w 0) (step-go 10 (append (scan-reset) (list (ki "w" 1) (kis "m0" mx))) (op-scan "B" 64 0 nil 0)))
+        (t (recover-lanes s (max-i64 98 (max-i64 (jn s "m0" 0) mx)))))))
+
+  ;; Replica plan: open or create + join + seed both replicas, then scan both for the highest note pk.
+  (def- (replicas-step a b) ((s a) (pc i64) (r b)) -> str
+    (let* ((w (jint s "w" 0))
+           (db (rep-db w)))
+      (cond
+        ((fx= pc 0) (step-go 1 (list (ki "w" 0)) (op-open "A" t nil)))
+        ((fx= pc 1)
+         (let ((e (rerr r)))
+           (cond
+             ((equal e "") (replica-next s))
+             ((equal e "not-found") (step-go 2 nil (op-create db 1 "normal" 8 (if (fx= w 0) 101 202))))
+             (t (step-go 99 nil (rethrow))))))
+        ((fx= pc 2) (step-go 3 nil (op-open db nil nil)))
+        ((fx= pc 3) (step-go 4 nil (step-op "join" (list (kt "db" db) (kb "create" (fx= w 0)) (kbi "g" 888)))))
+        ((fx= pc 4) (step-go 5 nil (op-write db (replica-seeds-json w) 0
+                                          (cat "{" (kbi "physicalTimeMs" (fx+ 1000 (fx* w 5))) "}"))))
+        ((fx= pc 5) (replica-next s))
+        (t (replica-scanned s r)))))
+
+  ;; Serialize the scale flush: the catalog search-delta flush flagged so the bridge clears its unflushed count only
+  ;; once the flush succeeds (a failed flush stays pending for the next scale run).
+  (def- scale-flush-op () -> str
+    (step-op "maint" (list (kt "db" "cat") (kr "a" (bis (list 11 1))) (ki "f" 1))))
+
+  ;; Write the next deterministic catalog batch (up to 250 docs) toward "to", or flush a pending delta and finish.
+  (def- (scale-next a) ((s a) (i i64) (since i64)) -> str
+    (let ((to (jn s "to" 0)))
+      (cond
+        ((fx< i to)
+         (let ((c (min-i64 250 (fx- to i))))
+           (step-go 1 (list (ki "i" i) (ki "since" since) (ki "c" c)) (op-write "cat" (catalog-ops-json i c) 0 ""))))
+        ((fx> since 0) (step-go 2 (list (ki "i" i) (ki "since" 0)) (scale-flush-op)))
+        (t (step-fin (list (ki "docs" i)))))))
+
+  ;; Scale plan: grow the catalog from "i" to "to" docs in 250-doc batches starting with "since" docs already
+  ;; unflushed. Each committed batch publishes its count (and unflushed total) at once, the search delta is flushed
+  ;; every 1,000 docs and after the final batch, and progress fires only after any flush due for that batch
+  ;; succeeds; done {docs}. A failed flush thus leaves the count committed (a retry never re-inserts rows) and the
+  ;; flush pending, and progress never reports the target before its flush lands.
+  (def- (scale-step a) ((s a) (pc i64)) -> str
+    (let ((i (jn s "i" 0))
+          (since (jn s "since" 0))
+          (progress (step-op "progress" (list (ki "n" (jn s "i" 0)) (ki "to" (jn s "to" 0))))))
+      (cond
+        ((and (fx= pc 0) (not (and (int-in s "i" 0 (max-count)) (int-in s "to" 0 (max-count))
+                                   (int-in s "since" 0 (max-count)))))
+         (bad-arg "scale target"))
+        ((fx= pc 0) (scale-next s i since))
+        ((fx= pc 1)
+         (let ((i2 (fx+ i (jint s "c" 0)))
+               (since2 (fx+ since (jint s "c" 0))))
+           (step-go 5 (list (ki "i" i2) (ki "since" since2))
+                    (step-op "docs" (list (ki "n" i2) (ki "unflushed" since2))))))
+        ((and (fx= pc 5) (or (fx>= since 1000) (fx>= i (jn s "to" 0))))
+         (step-go 4 (list (ki "since" 0)) (scale-flush-op)))
+        ((or (fx= pc 5) (fx= pc 4)) (step-go 3 nil progress))
+        ((fx= pc 3) (scale-next s i since))
+        (t (step-fin (list (ki "docs" i)))))))
+
+  ;; Serialize a Replica A sync-pass op with the next bounded round budget after rounds completed rounds.
+  (def- (op-pass a) ((s a) (rounds i64)) -> str
+    (step-op "pass" (list (kbi "pass" (jn s "pass" 1))
+                     (kbi "budget" (pg-sync-next-budget (jn s "budget" 16) (jn s "max" 128) rounds)))))
+
+  ;; Finish the sync rounds after Replica A step kind k: paused when Replica A asked to resume or rounds hit the cap.
+  ;; The bridge commits the paused pass id (or clears it) before the fallible replica listing, so a listing failure
+  ;; can never lose a paused pass.
+  (def- (sync-finish a) ((s a) (k i64) (ms (list str))) -> str
+    (let ((paused (or (fx= k 3) (and (fx= k 1) (fx>= (jint s "rounds" 0) (jn s "max" 128))))))
+      (step-go 4 (append ms (list (ki "kind" k) (ki "paused" (if paused 1 0))))
+               (step-op "pause" (list (kr "pass" (if paused (jbig (jn s "pass" 1)) "null")))))))
+
+  ;; Advance the sync loop from Replica A step result r {kind, wire}: ship a non-empty wire to Replica B, resume a
+  ;; paused pass, or finish.
+  (def- (sync-loop a b) ((s a) (r b)) -> str
+    (let ((k (jint r "kind" 0))
+          (w (jint r "wire" -1))
+          (rounds (jint s "rounds" 0)))
+      (cond
+        ((fx>= rounds (jn s "max" 128)) (sync-finish s k nil))
+        ((and (fx= k 1) (fx> w 0))
+         (step-go 3 (list (ki "kind" k) (ki "wire" (fx+ (jint s "wire" 0) w))) (step-op "sb" nil)))
+        ((fx= k 3) (step-go 2 (list (ki "kind" k)) (op-pass s rounds)))
+        (t (sync-finish s k nil)))))
+
+  ;; Serialize the sync outcome from state s and the converged-rows flag eq.
+  (def- (sync-done a) ((s a) (eq bool)) -> str
+    (let* ((code (pg-sync-status-code (jint s "paused" 0) (jint s "kind" 0) (if eq 1 0)))
+           (lat (fj (jnum s "lat"))))
+      (step-fin (list (kt "status" (cond ((fx= code 1) "converged") ((fx= code 2) "paused") (t "diverged")))
+                 (kb "converged" (fx= code 1)) (kb "paused" (fx= code 2)) (kbi "passId" (jn s "pass" 1))
+                 (ki "rounds" (jint s "rounds" 0)) (ki "wireBytes" (jint s "wire" 0)) (kr "latencyMs" lat)
+                 (kr "tm" (cat "{" (kr "syncMs" lat) "}"))))))
+
+  ;; Sync plan: one bounded bidirectional pass (Replica A pass / B step / A step rounds, resuming paused passes),
+  ;; the paused-pass commit, then the latency (null when the clock is not numeric) and a converged-rows check over
+  ;; both replica listings.
+  (def- (sync-step a b) ((s a) (pc i64) (r b)) -> str
+    (cond
+      ((and (fx= pc 0) (not (and (int-in s "max" 0 (max-count)) (int-in s "budget" 0 (max-count))
+                                 (int-in s "pass" 1 (max-fix)))))
+       (bad-arg "maxRounds / roundBudget / pass"))
+      ((fx= pc 0) (step-go 1 (list (ki "rounds" 0) (ki "wire" 0)) (step-op "now" nil)))
+      ((fx= pc 1) (step-go 2 (list (kr "t0" (fj (rnum r)))) (op-pass s 0)))
+      ((fx= pc 2) (sync-loop s r))
+      ((fx= pc 3)
+       (let ((w (rint r -1)))
+         (if (fx< w 0)
+           (sync-finish s (jint s "kind" 0) nil)
+           (step-go 2 (list (ki "wire" (fx+ (jint s "wire" 0) w)) (ki "rounds" (fx+ (jint s "rounds" 0) 1)))
+                    (step-op "sa" nil)))))
+      ((fx= pc 4) (step-go 5 nil (step-op "now" nil)))
+      ((fx= pc 5) (step-go 6 (list (kr "lat" (fj (f64- (rnum r) (jnum s "t0"))))) (step-op "notes" nil)))
+      (t (sync-done s (json/json-true-p r)))))
+
+  ;; Serialize a BM25 search op over the register's query whose raw {pk, score} hits replace the register's (t0
+  ;; restarts the latency clock; lap >= 0 records the elapsed clock as a sample in register lane lap).
+  (def- bm25-op ((k i64) (t0 bool) (lap i64)) -> str
+    (step-op "bm25" (list (kt "db" "cat") (kbi "k" k) (if t0 (ki "t0" 1) "")
+                          (if (fx>= lap 0) (ki "lap" lap) ""))))
+
+  ;; Serialize an HNSW search op over the registered query embedding (rrf fuses the register's current raw BM25 pks;
+  ;; t0 and lap as for bm25-op).
+  (def- vec-op ((k i64) (rrf bool) (t0 bool) (lap i64)) -> str
+    (step-op "vec" (list (kt "db" "cat") (kbi "k" k) (if rrf (ki "rrf" 1) "") (if t0 (ki "t0" 1) "")
+                         (if (fx>= lap 0) (ki "lap" lap) ""))))
+
+  ;; Hydrate register raw hit i of tot (the bridge appends found rows to its register hits), or finish the search.
+  (def- (search-hydrate a) ((s a) (i i64) (lat f64) (tot i64)) -> str
+    (if (fx< i tot)
+      (step-go 3 (list (ki "i" i) (kr "lat" (fj lat)) (ki "tot" tot)) (step-op "get" (list (kt "db" "cat") (ki "i" i))))
+      (search-done s lat tot)))
+
+  ;; Serialize the search result metadata (the bridge attaches its register query and hits): Panel 1 BM25
+  ;; {totalReturned, latencyMs} or Panel 2 {mode, latencyMs}.
+  (def- (search-done a) ((s a) (lat-ms f64) (tot i64)) -> str
+    (let* ((mode (jstr s "mode"))
+           (lat (fj lat-ms))
+           (slot (cond ((equal mode "vector") "vecMs") ((equal mode "hybrid") "rrfMs") (t "bm25Ms"))))
+      (step-fin (list (if (equal mode "p1") "" (kt "mode" mode)) (if (equal mode "p1") (ki "totalReturned" tot) "")
+                      (kr "latencyMs" lat)
+                      (kr "tm" (cat "{" (kr slot lat) "}"))))))
+
+  ;; Start a search on one continuous latency clock: Panel 1 BM25 (an empty query short-circuits), Panel 2 BM25, or
+  ;; vector / hybrid via an embedding (the clock starts before embedding, like the pre-core playground). The query
+  ;; itself never crosses the boundary: it stays in the host register, so per-search traffic is O(query + k).
+  (def- (search-start a) ((s a)) -> str
+    (let ((mode (jstr s "mode"))
+          (empty (jtrue s "empty"))
+          (k (jn s "k" 0)))
+      (cond
+        ((not (int-in s "k" 1 (max-fix))) (bad-arg "search k"))
+        ((and (equal mode "p1") empty) (step-fin (list (ki "totalReturned" 0) (ki "latencyMs" 0))))
+        ((and (equal mode "bm25") empty) (step-fin (list (kt "mode" mode) (ki "latencyMs" 0) "\"tm\":{\"bm25Ms\":0}")))
+        ((or (equal mode "p1") (equal mode "bm25")) (step-go 2 (list (kis "k" k)) (bm25-op k t -1)))
+        ((or (equal mode "vector") (equal mode "hybrid"))
+         (step-go 1 (list (kis "k" k)) (step-op "embed" (list (ki "t0" 1)))))
+        (t (step-go 99 nil (fail-op "bad-argument" (cat "unknown search mode " mode)))))))
+
+  ;; Search plan: BM25 and / or HNSW search into the register, then hydrate each raw hit's row (missing rows are
+  ;; skipped). State stays O(1) and total bridge work O(k): raw and hydrated hits live in the register.
+  (def- (search-step a b) ((s a) (pc i64) (r b)) -> str
+    (let ((k (jn s "k" 1)))
+      (cond
+        ((fx= pc 0) (search-start s))
+        ((fx= pc 1)
+         (cond
+           ((equal (jstr s "mode") "vector") (step-go 2 nil (vec-op k nil nil -1)))
+           ((jtrue s "empty") (step-go 2 nil (vec-op k t nil -1)))
+           (t (step-go 5 nil (bm25-op 20 nil -1)))))
+        ((fx= pc 5) (step-go 2 nil (vec-op k t nil -1)))
+        ((fx= pc 2) (search-hydrate s 0 (jnum r "ms") (max-i64 0 (jint r "n" 0))))
+        ((fx= pc 3) (search-hydrate s (fx+ (jn s "i" 0) 1) (jnum s "lat") (jint s "tot" 0)))
+        (t (step-go 99 nil (fail-op "protocol-error" "search step out of range"))))))
+
+  ;; True when every sample of xs[i..n) is a finite JSON number.
+  (def- (finite-from a) ((xs a) (i i64) (n i64)) -> bool
+    (cond
+      ((or (fx>= i n) (not (vecp xs))) t)
+      ((fixnump (at xs i)) (finite-from xs (fx+ i 1) n))
+      ((and (f64p (at xs i)) (f64= (f64- (rnum (at xs i)) (rnum (at xs i))) 0.0)) (finite-from xs (fx+ i 1) n))
+      (t nil)))
+
+  ;; Copy the numeric samples xs[i..n) into !f64-vec v.
+  (def- (lane-fill! a) ((v !f64-vec) (xs a) (i i64) (n i64)) -> !f64-vec
+    (if (or (fx>= i n) (not (vecp xs))) v (lane-fill! (f64-vec-set v i (rnum (at xs i))) xs (fx+ i 1) n)))
+
+  ;; Upper median of register lane j of the laps result r (NaN when absent, empty, or over 4,096 samples).
+  (def- (lane-median a) ((r a) (j i64)) -> f64
+    (if (not (and (vecp r) (fx< j (len r))))
+      (f64-nan)
+      (lane-median-of (at r j))))
+
+  ;; Upper median of the sample array xs: NaN (serialized null) unless it holds 1..4,096 finite JSON numbers.
+  (def- (lane-median-of a) ((xs a)) -> f64
+    (if (not (vecp xs))
+      (f64-nan)
+      (let ((n (len xs)))
+        (if (or (fx< n 1) (fx> n 4096) (not (finite-from xs 0 n)))
+          (f64-nan)
+          (median-f64-vec (lane-fill! (f64-vec-make n 0.0) xs 0 n) n)))))
+
+  ;; Serialize the bench result from the laps result r (register lanes 0..2 = BM25, HNSW, hybrid RRF).
+  (def- (bench-done a) ((r a)) -> str
+    (let ((b (fj (lane-median r 0)))
+          (v (fj (lane-median r 1)))
+          (f (fj (lane-median r 2))))
+      (step-fin (list (kr "bm25Ms" b) (kr "vecMs" v) (kr "rrfMs" f)
+                      (kr "tm" (cat "{" (join-c (list (kr "bm25Ms" b) (kr "vecMs" v) (kr "rrfMs" f))) "}"))))))
+
+  ;; Bench plan: iters x (BM25 k=6, HNSW k=5, and hybrid RRF = BM25 k=20 + HNSW on ONE continuous clock interval)
+  ;; timed into register lanes 0..2, then the worst-case O(N) BFPRT median of each lane; fails closed unless iters
+  ;; is an integer in [1, 4096].
+  (def- (bench-step a b) ((s a) (pc i64) (r b)) -> str
+    (let ((n (jn s "iters" 0))
+          (i (jn s "i" 0)))
+      (cond
+        ((and (fx= pc 0) (not (int-in s "iters" 1 4096)))
+         (step-go 99 nil (fail-op "bad-argument" "iters must be an integer in [1, 4096]")))
+        ((fx= pc 0) (step-go 1 (list (ki "i" 0)) (step-op "embed" nil)))
+        ((fx= pc 1) (if (fx< i n) (step-go 2 nil (bm25-op 6 t 0)) (step-go 9 nil (step-op "laps" nil))))
+        ((fx= pc 2) (step-go 3 nil (vec-op 5 nil t 1)))
+        ((fx= pc 3) (step-go 4 nil (bm25-op 20 t -1)))
+        ((fx= pc 4) (step-go 1 (list (ki "i" (fx+ i 1))) (vec-op 5 t nil 2)))
+        (t (bench-done r)))))
+
+  ;; Sealed-store plan: create the full-durability secrets table in the bridge's seal transport, then open it writable.
+  (def- seal-step ((pc i64)) -> str
+    (cond
+      ((fx= pc 0) (step-go 1 nil (op-create "seal" 2 "full" 8 0)))
+      ((fx= pc 1) (step-go 2 nil (op-open "seal" nil t)))
+      (t (step-fin nil))))
+
+  ;; Serialize the note write op: an insert of {pk, title t, body b} or (edit) a body + author patch of pk.
+  (def- note-write ((db str) (edit bool) (pk i64) (t0 str) (b str) (clock i64)) -> str
+    (let ((author (cat "Replica " db)))
+      (step-op "write" (list (kt "db" db) (ki "keep" 0) (kr "opts" (cat "{" (kbi "physicalTimeMs" clock) "}"))
+                             (kr "ops" (if edit (note-update pk b author) (note-insert pk t0 b author)))))))
+
+  ;; Serialize the one-op JSON array updating note pk's body to b and its author to "<author> (edited)".
+  (def- note-update ((pk i64) (b str) (author str)) -> str
+    (cat "[{\"kind\":\"update\",\"tableId\":" (jbig 1) "," (kbi "pk" pk) ",\"patches\":[[" (jbig 2) "," (jq b)
+         "],[" (jbig 3) "," (jq (cat author " (edited)")) "]]}]"))
+
+  ;; Serialize the one-op JSON array inserting note row [pk, title t0, body b, author].
+  (def- note-insert ((pk i64) (t0 str) (b str) (author str)) -> str
+    (cat "[{\"kind\":\"insert\",\"tableId\":" (jbig 1) ",\"row\":{" (kbi "pk" pk) ",\"values\":[" (jbig pk) ","
+         (jq t0) "," (jq b) "," (jq author) "]}}]"))
+
+  ;; Note plan: insert a validated note on replica w's parity lane (or edit pk) one sync-clock tick later; done
+  ;; {pk, next, clock} where next advances by 2 after an insert and is null once the lane is exhausted (2^60 - 1).
+  ;; A replica other than exactly A or B and a present but out-of-range pk fail closed with bad-argument; an
+  ;; exhausted or invalid lane and a clock that would pass 2^60 - 1 fail closed with capacity-exceeded, all before
+  ;; anything is written.
+  (def- (note-step a) ((s a) (pc i64)) -> str
+    (let* ((w (jstr s "w"))
+           (db (if (equal w "A") "A" "B"))
+           (edit (and (mapp s) (has s "pk")))
+           (pk (if edit (jn s "pk" 0) (jn s "next" 0)))
+           (clock (jn s "clock" 0))
+           (lane-ok (and (not (jn-bad s "next")) (or edit (has-val s "next")))))
+      (cond
+        ((not (or (equal w "A") (equal w "B"))) (step-go 99 nil (fail-op "bad-argument" "replica must be A or B")))
+        ((and edit (or (jn-bad s "pk") (not (has-val s "pk"))))
+         (step-go 99 nil (fail-op "bad-argument" "note pk outside the i61 fixnum range")))
+        ((not lane-ok) (step-go 99 nil (fail-op "capacity-exceeded" "replica note PK lane exhausted")))
+        ((not (int-in s "clock" 0 (fx- (max-fix) 10)))
+         (step-go 99 nil (fail-op "capacity-exceeded" "replica sync clock exhausted")))
+        ((fx= pc 0) (step-go 1 nil (note-write db edit pk (jstr s "t") (jstr s "b") (fx+ clock 10))))
+        (t (step-fin (list (kbi "pk" pk) (note-next s edit pk) (kbi "clock" (fx+ clock 10))))))))
+
+  ;; Serialize the next lane pk after a note write: unchanged for an edit, pk + 2 after an insert, or null once the
+  ;; lane would pass 2^60 - 1.
+  (def- (note-next a) ((s a) (edit bool) (pk i64)) -> str
+    (cond
+      ((and edit (has-val s "next")) (kbi "next" (jn s "next" 0)))
+      (edit "\"next\":null")
+      ((fx> pk (fx- (max-fix) 2)) "\"next\":null")
+      (t (kbi "next" (fx+ pk 2)))))
+
+  ;; Tamper plan: open a last-byte-flipped copy of the sealed envelope; only a strict AlienDBError auth-failed counts
+  ;; as rejected, an accepted envelope is reported, and any other failure is rethrown. Only the verdict crosses the
+  ;; boundary: the bridge keeps the rejection's diagnostic text on the host.
+  (def- (tamper-step a) ((pc i64) (r a)) -> str
+    (let ((e (rerr r)))
+      (cond
+        ((fx= pc 0) (step-go 1 nil (step-op "topen" (list (kt "db" "seal") (ki "c" 1)))))
+        ((equal e "auth-failed") (step-fin (list (kb "rejected" t) (kt "code" e))))
+        ((equal e "") (step-fin (list (kb "rejected" nil) (kt "code" "unexpected-accept")
+                                      (kt "message" "Tampered envelope was accepted"))))
+        (t (step-go 99 nil (rethrow))))))
+
+  ;; Wipe plan: destroy the catalog and both replicas (an already missing database is fine); done {}.
+  (def- (wipe-step a) ((pc i64) (r a)) -> str
+    (let ((e (if (fx= pc 0) "" (rerr r))))
+      (cond
+        ((not (or (equal e "") (equal e "not-found"))) (step-go 99 nil (rethrow)))
+        ((fx< pc 3)
+         (let ((db (cond ((fx= pc 0) "cat") ((fx= pc 1) "A") (t "B"))))
+           (step-go (fx+ pc 1) nil (step-op "destroy" (list (kt "name" (db-name db)) (ki "c" 1))))))
+        (t (step-fin nil)))))
+
+  ;; Dispatch plan p at program counter pc.
+  (def- (plan-step a b) ((p str) (s a) (pc i64) (r b)) -> str
+    (cond
+      ((equal p "catalog") (catalog-step s pc r))
+      ((equal p "replicas") (replicas-step s pc r))
+      ((equal p "scan") (scan-step s pc r))
+      ((equal p "scale") (scale-step s pc))
+      ((equal p "sync") (sync-step s pc r))
+      ((equal p "search") (search-step s pc r))
+      ((equal p "bench") (bench-step s pc r))
+      ((equal p "seal") (seal-step pc))
+      ((equal p "wipe") (wipe-step pc r))
+      ((equal p "tamper") (tamper-step pc r))
+      ((equal p "note") (note-step s pc))
+      (t "")))
+
+  ;; Advance step machine message m {p, s, r}: "" for a malformed message or unknown plan, else exactly {s, op} or
+  ;; {done} (refused inputs surface as fail ops, so the bridge fails closed).
+  (def (step-str a) ((m a)) -> str
+    (if (not (and (mapp m) (has m "p") (stringp (get m "p")) (has m "s") (mapp (get m "s"))))
+      ""
+      (let ((s (get m "s")))
+        (plan-step (jstr m "p") s (jint s "pc" 0) (if (has m "r") (get m "r") (json/json-null)))))))
