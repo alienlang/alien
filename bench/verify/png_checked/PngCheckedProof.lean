@@ -85,14 +85,12 @@ private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
     png_checked_png_meta_rc_typed (png_checked_meta_fail_typed mt e) = e := by
-  have hlen : aI64VecLenTyped (png_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-    meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
-  unfold png_checked_png_meta_rc_typed png_checked_get_i64_typed
-  rw [hlen]
+  unfold png_checked_meta_fail_typed png_checked_png_meta_rc_typed png_checked_get_i64_typed
+  rw [meta_write_len]
   simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte,
              show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped mt))) = true by
                simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
-  exact meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) 0 (by omega) (by omega)
+  exact meta_write_ref mt hm e _ _ _ _ _ _ _ _ _ 0 (by omega) (by omega)
 
 private theorem get_u8_bounds (buf : List Int) (i : Int) :
     0 ≤ png_checked_get_u8_typed buf i ∧ png_checked_get_u8_typed buf i ≤ 255 := by
@@ -1991,23 +1989,23 @@ private theorem valid_ct_bd_bpp_mem (ct bd : Int) (hvalid : png_checked_png_ct_b
   unfold png_checked_png_ct_bd_valid_p_typed at hvalid
   by_cases h0 : ct = 0
   · subst h0; simp only [↓reduceDIte, Bool.or_eq_true, decide_eq_true_eq] at hvalid ⊢
-    rcases hvalid with (((h | h) | h) | h) | h <;> subst h <;> omega
+    omega
   · by_cases h2 : ct = 2
     · subst h2; simp only [show ¬ ((2 : Int) = 0) by omega, ↓reduceDIte, Bool.or_eq_true, decide_eq_true_eq] at hvalid ⊢
-      rcases hvalid with h | h <;> subst h <;> omega
+      omega
     · by_cases h3 : ct = 3
       · subst h3; simp only [show ¬ ((3 : Int) = 0) by omega, show ¬ ((3 : Int) = 2) by omega,
                              ↓reduceDIte, Bool.or_eq_true, decide_eq_true_eq] at hvalid ⊢
-        rcases hvalid with ((h | h) | h) | h <;> subst h <;> omega
+        omega
       · by_cases h4 : ct = 4
         · subst h4; simp only [show ¬ ((4 : Int) = 0) by omega, show ¬ ((4 : Int) = 2) by omega,
                                show ¬ ((4 : Int) = 3) by omega, ↓reduceDIte, Bool.or_eq_true, decide_eq_true_eq] at hvalid ⊢
-          rcases hvalid with h | h <;> subst h <;> omega
+          omega
         · by_cases h6 : ct = 6
           · subst h6; simp only [show ¬ ((6 : Int) = 0) by omega, show ¬ ((6 : Int) = 2) by omega,
                                  show ¬ ((6 : Int) = 3) by omega, show ¬ ((6 : Int) = 4) by omega,
                                  ↓reduceDIte, Bool.or_eq_true, decide_eq_true_eq] at hvalid ⊢
-            rcases hvalid with h | h <;> subst h <;> omega
+            omega
           · simp only [h0, h2, h3, h4, h6, ↓reduceDIte] at hvalid; cases hvalid
 
 /-- Universal Theorem 20: exact equivalence between `png-decoded-bytes w h ct bd 1` and the
