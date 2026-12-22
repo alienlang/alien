@@ -335,12 +335,13 @@
   ;; Default exact maximum growth overrides for isolated single-codec targets, size.tools.loc (0 extra .aln headroom),
   ;; and strict +0 non-.aln freeze rails.
   (def abs-limit-defaults () -> (map str i64)
-    (put (put (put (put (put (put (put (put (map)
-                                            "size.codec_webp_only_a64.bytes" 4096)
-                                       "size.codec_jpeg_only_a64.bytes" 4096)
-                                  "size.codec_png_only_a64.bytes" 4096)
-                             "size.codec_gif_only_a64.bytes" 4096)
-                        "size.codec_yuv_only_a64.bytes" 4096)
+    (put (put (put (put (put (put (put (put (put (map)
+                                                 "size.codec_webp_only_a64.bytes" 4096)
+                                            "size.codec_jpeg_only_a64.bytes" 4096)
+                                       "size.codec_png_only_a64.bytes" 4096)
+                                  "size.codec_gif_only_a64.bytes" 4096)
+                             "size.codec_yuv_only_a64.bytes" 4096)
+                        "size.examples_non_aln.loc" 0)
                    "size.tests_non_aln.loc" 0)
               "size.tools.loc" 9749)
          "size.tools_non_aln.loc" 0))
@@ -575,14 +576,15 @@
           "size.lib_db_mobile.loc" "size.lib_db.loc" "size.lib_mvc.loc"
           "size.lib_web.loc" "size.lib_crypto.loc" "size.lib_ml_mobile.loc"))
 
-  ;; Twelve non-lib repo component anti-bloat budget ids (ext/ml single-TU bytes, ext/*, tools/, tests/).
+  ;; Thirteen non-lib repo component anti-bloat budget ids (ext/ml single-TU bytes, ext/*, tools/, tests/, examples/).
   (def ext-component-ids () -> (list str)
     (list "size.ext_ml.tu_bytes" "size.ext_ml_h.loc" "size.ext_ml_cu.loc" "size.ext_ml_c.loc"
           "size.ext_touch.loc" "size.ext_db_mobile.loc"
           "size.ext_ml_mobile.loc" "size.ext_other.loc"
-          "size.tools.loc" "size.tools_non_aln.loc" "size.tests.loc" "size.tests_non_aln.loc"))
+          "size.tools.loc" "size.tools_non_aln.loc" "size.tests.loc" "size.tests_non_aln.loc"
+          "size.examples_non_aln.loc"))
 
-  ;; All 24 repo-wide component anti-bloat size budget ids registered in Perf-Guard.
+  ;; All 25 repo-wide component anti-bloat size budget ids registered in Perf-Guard.
   (def repo-bloat-size-ids () -> (list str)
     (append (ext-component-ids) (lib-subsystem-ids)))
 

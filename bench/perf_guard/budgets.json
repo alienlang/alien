@@ -35,6 +35,7 @@
     "size.codec_png_only_a64.bytes": 4096,
     "size.codec_webp_only_a64.bytes": 4096,
     "size.codec_yuv_only_a64.bytes": 4096,
+    "size.examples_non_aln.loc": 0,
     "size.ext_ml_c.loc": 1,
     "size.ext_ml_cu.loc": 1,
     "size.ext_ml_h.loc": 1,
@@ -78,7 +79,7 @@
     "bench/symbolic_lisp/symbolic_lisp.aln": "c80a3c7ed8f7b0fb59ce446ff9e7d258c9da7189643a8384b54208dfe4e41f6f",
     "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tools/scripts/perf_guard/catalog.aln": "30e2f31bb1a20ff15578e318dd8fe53ab3c380a239b2360f76e1a5571b632ca2"
+    "tools/scripts/perf_guard/catalog.aln": "4f8aea8decefd43aecb2cefac4c46877c57e96eb3cca4842cf8e64529482847a"
   },
   "debts": [],
   "raises": [
@@ -511,6 +512,7 @@
     "size.deltablue_o2_x64.rodata": 0,
     "size.deltablue_o2_x64.text": 152545,
     "size.deltablue_os_a64.bytes": 64680,
+    "size.examples_non_aln.loc": 36795,
     "size.ext_db_mobile.loc": 20704,
     "size.ext_ml.tu_bytes": 10364571,
     "size.ext_ml_c.loc": 36690,
