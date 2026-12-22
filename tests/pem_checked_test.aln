@@ -172,6 +172,14 @@
          (res/ok-p dec-r)
          (u8-eq? (res/ok-val dec-r) der))))
 
+(def- bad-16b-group-ok? ((lbl u8-vec) (ch i64) (p1 i64)) -> bool
+  (let* ((b0 (pem/pem-encode-into lbl (u8-vec-make 48 0) 0 48 (u8-vec-make 119 0) 0))
+         (b (u8-vec-set (u8-vec-set b0 28 ch) (fx+ 28 p1) ch))
+         (m (pem/pem-validate-into b 0 119 12 511 4096 4096 (pem/pem-meta-new)))
+         (d (pem/pem-decode-into b 0 119 12 511 4096 4096 (u8-vec-make 48 170) 0)))
+    (and (fx= (pem/pem-meta-rc m) -9)
+         (u8-eq? d (u8-vec-make 48 170)))))
+
 (def- test-chain-decode-encode-overflow () -> bool
   (let* ((lbl1 (u8-str "CERTIFICATE"))
          (lbl2 (u8-str "PRIVATE KEY"))
@@ -215,6 +223,10 @@
       (roundtrip-len? lbl1 47) (roundtrip-len? lbl1 48) (roundtrip-len? lbl1 49)
       (roundtrip-len? lbl2 100)
       (roundtrip-len? (u8-str "A-B") 5)
+      ;; 2 invalid bytes inside the same 4B word (pos 0,1) and 16B SWAR group (pos 0,4):
+      ;; `fxor` is bitwise OR (never cancels), so validate-into -> -9 and decode-into leaves 0xAA dst untouched
+      (bad-16b-group-ok? lbl1 64 1) (bad-16b-group-ok? lbl1 64 4)
+      (bad-16b-group-ok? lbl1 61 1) (bad-16b-group-ok? lbl1 61 4)
       ;; 61-bit fixnum boundary overflow checks (`max-fixnum = 1152921504606846975`, zero crash)
       (fx= (pem/b64-decoded-len 1152921504606846972 0) 864691128455135229)
       (fx= (pem/b64-decoded-len 1152921504606846972 2) 864691128455135227)
