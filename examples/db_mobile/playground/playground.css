@@ -108,6 +108,16 @@ code {
   color: var(--muted);
 }
 
+/* Shell mount slots for the core-rendered layout stay transparent to the .pg-shell flex column. */
+.pg-mount {
+  display: contents;
+}
+
+.pg-loading {
+  margin: 0;
+  color: var(--muted);
+}
+
 .pg-shell {
   width: 100%;
   max-width: 1280px;
