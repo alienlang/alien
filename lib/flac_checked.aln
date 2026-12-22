@@ -1,0 +1,619 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 9639 FLAC Lossless Audio Framing,
+;;; Metadata Block Chain & CRC-8 Frame-Sync Header Checked Codec + Canonical Silent Encoder
+;;; (`--caps none --strict-types`, ZERO imports, Wasm32 `--wasm-no-tail-call` safe).
+;;; Vulnerability classes mitigated:
+;;;   oversized STREAMINFO block/sample bombs, duplicate/missing STREAMINFO, forbidden metadata
+;;;   block type 127, truncated metadata TLV chain / metadata block storm DoS, malformed SEEKTABLE /
+;;;   non-monotonic seekpoint sample offsets, VORBIS_COMMENT count/length overflows, PICTURE TLV /
+;;;   dimension / payload truncation, invalid audio frame sync header / forbidden reserved bits /
+;;;   illegal UTF-8 frame-number coding / header CRC-8 mismatch.
+;;; Honest framing scope:
+;;;   `flac_checked` validates the `"fLaC"` stream marker, mandatory first 34-byte `STREAMINFO`,
+;;;   complete metadata block chain (through `LAST_METADATA_BLOCK`), and the first audio frame sync
+;;;   header including exact CRC-8 (`poly 0x07`) checksum (when audio frame data follows or under
+;;;   `FLAG-REQUIRE-FRAME`). Full multi-frame subframe LPC/Rice decompression, MD5 verification,
+;;;   and per-frame CRC-16 remain the downstream decoder's responsibility (`lib/flac.aln`).
+;;;   `CUESHEET` checks the 396-byte header, `num_tracks >= 1`, and per-track 36 B + `12 * nidx` B
+;;;   truncation bounds (without validating CD-DA/ISRC/index-point contents or rejecting trailing
+;;;   bytes after the track table). Rejecting `sample_rate == 0` (`STREAMINFO`) and
+;;;   `frame_samples == 0` (`SEEKTABLE`) are strict audio-only policies beyond RFC 9639.
+;;; Error codes:
+;;;   -1  invalid args/bounds/flags/caps or undersized `< 10`-slot `meta` (all slots cleared to `-1`),
+;;;   -2  missing `"fLaC"` magic (`66 4C 61 43`) or `< 42 B` truncated stream,
+;;;   -3  first metadata block is not `STREAMINFO` (type 0), length != 34, or duplicate `STREAMINFO`,
+;;;   -4  invalid `STREAMINFO` fields (block sizes, frame sizes, sample rate, channels, bps, total samples),
+;;;   -5  malformed metadata block header/framing (type 127, reserved > 6 without flag, non-zero PADDING,
+;;;       truncated, no LAST),
+;;;   -6  metadata block count exceeds `max-meta-blocks` (metadata storm DoS),
+;;;   -7  invalid or duplicate `SEEKTABLE` (`len % 18 != 0`, non-monotonic non-placeholder, or `frame_samples == 0`),
+;;;   -8  invalid or duplicate `VORBIS_COMMENT` (truncated/trailing bytes, count > `max-comments`, or forbidden),
+;;;   -9  invalid `PICTURE` (type > 20, truncated/trailing TLV, `data_len > max-picture-bytes`, or forbidden),
+;;;   -10 missing or malformed first audio frame header (bad sync, reserved bits/codes, non-zero or
+;;;       illegal first frame/sample number, zero extended sample rate, `frame_bs > STREAMINFO.max_block_size`,
+;;;       extended field truncation, channel mismatch, or CRC-8 mismatch; `bp_code == 7` / 32-bit PCM accepted),
+;;;   -11 unexpected trailing/frame bytes under `FLAG-METADATA-ONLY`, bad `APPLICATION` (< 4 B), or
+;;;       bad `CUESHEET` (< 396 B, `num_tracks < 1`, or truncated track/index table),
+;;;   -12 undersized `dst` in `flac-encode-silent-into` (`dst` untouched on `-1`/`-12`).
+;;; Flags (`0..31`, bits 0 and 1 mutually exclusive):
+;;;   1=FLAG-REQUIRE-FRAME, 2=FLAG-METADATA-ONLY, 4=FLAG-FORBID-VORBIS,
+;;;   8=FLAG-FORBID-PICTURE, 16=FLAG-ALLOW-RESERVED-BLOCKS.
+;;; Meta `!i64-vec` layout (minimum length 10; `>= 10`-slot `meta` overwrites slots `0..9` on both
+;;; success and error while leaving slots `>= 10` untouched; `< 10`-slot `meta` clears slots
+;;; `0..len-1` to `-1`):
+;;;   [0]=rc (frame_hdr_end or audio_offset on success, negative error code on failure),
+;;;   [1]=sample_rate, [2]=channels, [3]=bits_per_sample, [4]=total_samples,
+;;;   [5]=min_block_size, [6]=max_block_size, [7]=meta_block_count,
+;;;   [8]=audio_offset, [9]=flags_seen.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module flac_checked
+  (export flac-flags-valid? flac-has-magic? flac-crc8 flac-crc16
+          flac-meta-new flac-meta-rc
+          flac-parse-streaminfo-into
+          flac-validate-into flac-validate flac-valid?
+          flac-encode-silent-size flac-encode-silent-check flac-encode-silent-into)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` (check-bounds) or `[pos, pos+k) <= [0, n)` (check-span).
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte and i64-vec loads/stores.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Read big-endian unsigned 16/24/32-bit and little-endian 32-bit integers.
+  (def- get-be16 ((buf &u8-vec) (p i64)) -> i64 (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+  (def- get-be24 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 65536) (* (get-u8 buf (+ p 1)) 256)) (get-u8 buf (+ p 2))))
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Write big-endian unsigned 16/24/32-bit integers into `dst[p..)`.
+  (def- put-be16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255)))
+  (def- put-be24 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-be16 dst p (fxshr v 8)) (+ p 2) (fxand v 255)))
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-be16 (put-be16 dst p (fxshr v 16)) (+ p 2) (fxand v 65535)))
+
+  ;; Zero-fill `dst[p..p+n)` tail-recursively.
+  (def- zero-u8-loop ((dst !u8-vec) (p i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= n 0) dst)
+      ((<= rem 0) dst)
+      (t (zero-u8-loop (put-u8 dst p 0) (+ p 1) (- n 1) (- rem 1)))))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8, 16}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (= (fxand flags bit) bit))
+
+  ;; True when `flags` is in `0..31` and does not set both `FLAG-REQUIRE-FRAME` (1) and `FLAG-METADATA-ONLY` (2).
+  (def flac-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)
+         (not (and (flag-set? flags 1) (flag-set? flags 2)))))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer for `flac-validate-into`.
+  (def flac-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `rc` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def flac-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Clear all available slots `0..n` of an undersized `meta` (`< 10` slots) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec) (i i64) (n i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) meta)
+      ((<= rem 0) meta)
+      (t (clear-short-meta (put-i64 meta i -1) (+ i 1) n (- rem 1)))))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (let ((mlen (i64-vec-len meta)))
+      (if (< mlen 10)
+        (clear-short-meta meta 0 mlen mlen)
+        (let* (((m0 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)))
+          (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 m0 5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`
+  ;; (and clear all available slots `0..len(meta)` to `-1` when `len(meta) < 10`).
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (let ((mlen (i64-vec-len meta)))
+      (if (< mlen 10)
+        (clear-short-meta meta 0 mlen mlen)
+        (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))))
+
+  ;; 2. Pure Zero-Alloc Branchless RFC 9639 CRC-8 (poly 0x07) & CRC-16 (poly 0x8005)
+  ;; Branchless 1-byte MSB-first CRC-8 step (`x^8 + x^2 + x + 1`, poly `0x07`).
+  (def- crc8-step-byte ((c i64) (b i64)) -> i64
+    (let* ((x (fxand (fxxor c b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 7))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 14))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 28))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 56))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 112))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 224))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 199))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 137)))
+      (fxxor (fxxor (fxxor m0 m1) (fxxor m2 m3))
+             (fxxor (fxxor m4 m5) (fxxor m6 m7)))))
+
+  ;; Tail-recursive zero-alloc CRC-8 loop over `buf[i..end)`.
+  (def- crc8-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) c)
+      ((<= rem 0) c)
+      (t (crc8-loop buf (+ i 1) end (crc8-step-byte c (get-u8 buf i)) (- rem 1)))))
+
+  ;; Compute RFC 9639 s9.1.8 CRC-8 (`poly 0x07`, init `0`) over `buf[pos..pos+clen)`, or `-1` on bad span.
+  (def flac-crc8 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (cond
+      ((< clen 0) -1)
+      ((not (check-span (u8-vec-len buf) pos clen)) -1)
+      (t (crc8-loop buf pos (+ pos clen) 0 clen))))
+
+  ;; Branchless 1-byte MSB-first CRC-16 step (`x^16 + x^15 + x^2 + 1`, poly `0x8005`).
+  (def- crc16-step-byte ((c i64) (b i64)) -> i64
+    (let* ((x (fxand (fxxor (fxshr c 8) b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 32773))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 32783))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 32795))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 32819))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 32867))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 32963))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 33155))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 33539))
+           (t0 (fxxor (fxxor m0 m1) (fxxor m2 m3)))
+           (t1 (fxxor (fxxor m4 m5) (fxxor m6 m7))))
+      (fxxor (fxand (fxshl c 8) 65535) (fxxor t0 t1))))
+
+  ;; Tail-recursive zero-alloc CRC-16 loop over `buf[i..end)`.
+  (def- crc16-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) c)
+      ((<= rem 0) c)
+      (t (crc16-loop buf (+ i 1) end (crc16-step-byte c (get-u8 buf i)) (- rem 1)))))
+
+  ;; Compute RFC 9639 s9.3 CRC-16 (`poly 0x8005`, init `0`) over `buf[pos..pos+clen)`, or `-1` on bad span.
+  (def flac-crc16 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (cond
+      ((< clen 0) -1)
+      ((not (check-span (u8-vec-len buf) pos clen)) -1)
+      (t (crc16-loop buf pos (+ pos clen) 0 clen))))
+
+  ;; 3. Magic & STREAMINFO (RFC 9639 s8.2) Validation
+  ;; True iff `buf[pos..pos+4)` equals the exact `"fLaC"` stream marker (`66 4C 61 43`).
+  (def flac-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 4)
+         (= (get-u8 buf pos) 102)
+         (= (get-u8 buf (+ pos 1)) 76)
+         (= (get-u8 buf (+ pos 2)) 97)
+         (= (get-u8 buf (+ pos 3)) 67)))
+
+  ;; True iff STREAMINFO resource caps are valid.
+  (def- streaminfo-caps-ok? ((max-rate i64) (max-ch i64) (max-bs i64) (max-samples i64)) -> bool
+    (and (>= max-rate 1) (<= max-rate 1048575)
+         (>= max-ch 1) (<= max-ch 8)
+         (>= max-bs 16) (<= max-bs 65535)
+         (>= max-samples 0)))
+
+  ;; Validate `"fLaC"` magic + first 34-byte `STREAMINFO` block at `buf[pos..end)`, writing slots `0..9`.
+  ;; Scope: validates magic, first block header (type 0, len 34), and STREAMINFO field bounds only.
+  (def flac-parse-streaminfo-into ((buf &u8-vec) (pos i64) (end i64)
+                                   (max-sample-rate i64) (max-channels i64)
+                                   (max-block-size i64) (max-samples i64)
+                                   (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (< (i64-vec-len meta) 10)
+           (not (check-bounds (u8-vec-len buf) pos end))
+           (not (streaminfo-caps-ok? max-sample-rate max-channels max-block-size max-samples)))
+       (meta-fail meta -1))
+      ((or (< (- end pos) 42) (not (flac-has-magic? buf pos end)))
+       (meta-fail meta -2))
+      (t
+       (let* ((h0 (get-u8 buf (+ pos 4)))
+              (ty (fxand h0 127))
+              (blen (get-be24 buf (+ pos 5)))
+              (si (+ pos 8)))
+         (if (or (not (= ty 0)) (not (= blen 34)))
+           (meta-fail meta -3)
+           (let* ((minb (get-be16 buf si))
+                  (maxb (get-be16 buf (+ si 2)))
+                  (minf (get-be24 buf (+ si 4)))
+                  (maxf (get-be24 buf (+ si 7)))
+                  (w (get-be32 buf (+ si 10)))
+                  (rate (fxshr w 12))
+                  (ch (+ (fxand (fxshr w 9) 7) 1))
+                  (bps (+ (fxand (fxshr w 4) 31) 1))
+                  (total (+ (* (fxand w 15) 4294967296) (get-be32 buf (+ si 14)))))
+             (if (or (< minb 16) (< maxb minb) (> maxb max-block-size)
+                     (and (> maxf 0) (> minf maxf))
+                     (= rate 0) (> rate max-sample-rate)
+                     (< ch 1) (> ch max-channels)
+                     (< bps 4) (> bps 32)
+                     (> total max-samples))
+               (meta-fail meta -4)
+               (meta-write meta (+ pos 42) rate ch bps total minb maxb 1 (+ pos 42) 1))))))))
+
+  ;; 4. Metadata Block Validators: PADDING, SEEKTABLE, VORBIS_COMMENT, CUESHEET, PICTURE
+  ;; True iff `rem` bytes starting at `buf[p..)` are all `0x00` (RFC 9639 s8.3 PADDING check).
+  (def- all-zero-loop ((buf &u8-vec) (p i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf p) 0)) nil)
+      (t (all-zero-loop buf (+ p 1) (- rem 1)))))
+
+  ;; True iff `rem` bytes starting at `buf[p..)` are all `0xFF` (SEEKTABLE placeholder check).
+  (def- all-ff-loop ((buf &u8-vec) (p i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf p) 255)) nil)
+      (t (all-ff-loop buf (+ p 1) (- rem 1)))))
+
+  ;; True iff big-endian `rem`-byte unsigned integer at `buf[a..)` > `buf[b..)` (exact 64-bit safe).
+  (def- be-gt-loop ((buf &u8-vec) (a i64) (b i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) nil)
+      ((> (get-u8 buf a) (get-u8 buf b)) t)
+      ((< (get-u8 buf a) (get-u8 buf b)) nil)
+      (t (be-gt-loop buf (+ a 1) (+ b 1) (- rem 1)))))
+
+  ;; Validate `SEEKTABLE` entries in `buf[cur..blk-end)`, enforcing strictly ascending non-placeholder
+  ;; 64-bit sample numbers and non-zero `frame_samples`.
+  (def- check-seektable-loop ((buf &u8-vec) (cur i64) (blk-end i64) (prev-cur i64)
+                              (seen-ph i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur blk-end) 0)
+      ((<= rem 0) -7)
+      ((< (- blk-end cur) 18) -7)
+      (t
+       (let ((ph (all-ff-loop buf cur 8)))
+         (if (and (not ph)
+                  (or (= (get-be16 buf (+ cur 16)) 0)
+                      (not (= seen-ph 0))
+                      (and (>= prev-cur 0) (not (be-gt-loop buf cur prev-cur 8)))))
+           -7
+           (check-seektable-loop buf (+ cur 18) blk-end (if ph prev-cur cur) (if ph 1 0) (- rem 1)))))))
+
+  ;; Validate `SEEKTABLE` block body `buf[body..blk-end)` (`0` on ok, `-7` on error).
+  (def- check-seektable ((buf &u8-vec) (body i64) (blen i64)) -> i64
+    (cond
+      ((< blen 0) -7)
+      ((not (= (mod blen 18) 0)) -7)
+      (t (check-seektable-loop buf body (+ body blen) -1 0 blen))))
+
+  ;; Walk `count` little-endian length-prefixed comment entries in `buf[cur..blk-end)`,
+  ;; rejecting trailing garbage bytes (`cur != blk-end -> -8`).
+  (def- check-vorbis-entries ((buf &u8-vec) (cur i64) (blk-end i64) (count i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= count 0) (if (= cur blk-end) 0 -8))
+      ((<= rem 0) -8)
+      ((< (- blk-end cur) 4) -8)
+      (t
+       (let ((clen (get-le32 buf cur))
+             (next (+ cur 4)))
+         (if (> clen (- blk-end next))
+           -8
+           (check-vorbis-entries buf (+ next clen) blk-end (- count 1) (- rem 1)))))))
+
+  ;; Validate `VORBIS_COMMENT` block body `buf[body..body+blen)` (`0` on ok, `-8` on error).
+  (def- check-vorbis ((buf &u8-vec) (body i64) (blen i64) (flags i64) (max-comments i64)) -> i64
+    (let* ((blk-end (+ body blen))
+           (vlen (get-le32 buf body))
+           (p1 (+ body 4))
+           (q (+ p1 vlen))
+           (p2 (+ q 4)))
+      (cond
+        ((or (flag-set? flags 4) (< blen 8) (> vlen (- blk-end p1)) (< (- blk-end q) 4)) -8)
+        (t
+         (let ((cnt (get-le32 buf q)))
+           (cond
+             ((< cnt 0) -8)
+             ((or (> cnt max-comments) (> cnt (/ (- blk-end p2) 4))) -8)
+             (t (check-vorbis-entries buf p2 blk-end cnt cnt))))))))
+
+  ;; Walk `tracks` CUESHEET track entries in `buf[cur..blk-end)` (`0` on ok, `-11` on truncation).
+  (def- check-cuesheet-tracks ((buf &u8-vec) (cur i64) (blk-end i64) (tracks i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= tracks 0) 0)
+      ((<= rem 0) -11)
+      ((< (- blk-end cur) 36) -11)
+      (t
+       (let* ((nidx (get-u8 buf (+ cur 35)))
+              (idx-bytes (* nidx 12))
+              (after-trk (+ cur 36)))
+         (if (> idx-bytes (- blk-end after-trk))
+           -11
+           (check-cuesheet-tracks buf (+ after-trk idx-bytes) blk-end (- tracks 1) (- rem 1)))))))
+
+  ;; Validate `CUESHEET` block body `buf[body..body+blen)` (`0` on ok, `-11` on error).
+  ;; Scope: checks header/min-length/`num_tracks >= 1`/track-table truncation (not full CD-DA/ISRC rules).
+  (def- check-cuesheet ((buf &u8-vec) (body i64) (blen i64)) -> i64
+    (if (< blen 396)
+      -11
+      (let ((ntracks (get-u8 buf (+ body 395))))
+        (if (< ntracks 1) -11 (check-cuesheet-tracks buf (+ body 396) (+ body blen) ntracks ntracks)))))
+
+  ;; Validate `PICTURE` block body `buf[body..body+blen)` (`0` on ok, `-9` on error, no trailing bytes).
+  (def- check-picture ((buf &u8-vec) (body i64) (blen i64) (flags i64) (max-pic-bytes i64)) -> i64
+    (let* ((blk-end (+ body blen))
+           (ptype (get-be32 buf body))
+           (mlen (get-be32 buf (+ body 4)))
+           (p1 (+ body 8))
+           (p2 (+ p1 mlen)))
+      (cond
+        ((or (flag-set? flags 8) (< blen 32) (> ptype 20) (> mlen (- blk-end p1)) (< (- blk-end p2) 4)) -9)
+        (t
+         (let* ((dlen (get-be32 buf p2))
+                (p3 (+ p2 4))
+                (p4 (+ p3 dlen)))
+           (if (or (> dlen (- blk-end p3)) (< (- blk-end p4) 20))
+             -9
+             (let ((datalen (get-be32 buf (+ p4 16))))
+               (if (or (> datalen max-pic-bytes) (not (= datalen (- blk-end (+ p4 20))))) -9 0))))))))
+
+  ;; Validate one non-STREAMINFO metadata block body `buf[body..body+blen)` of type `ty`,
+  ;; enforcing RFC 9639 ss8.3/8.5/8.6 zero PADDING and singleton SEEKTABLE / VORBIS_COMMENT.
+  (def- check-meta-block ((buf &u8-vec) (ty i64) (body i64) (blen i64) (seen i64)
+                          (flags i64) (max-comments i64) (max-pic-bytes i64)) -> i64
+    (cond
+      ((= ty 0) -3)
+      ((= ty 1)
+       (cond
+         ((< blen 0) -5)
+         ((all-zero-loop buf body blen) 0)
+         (t -5)))
+      ((= ty 2) (if (< blen 4) -11 0))
+      ((= ty 3) (if (flag-set? seen 8) -7 (check-seektable buf body blen)))
+      ((= ty 4) (if (flag-set? seen 16) -8 (check-vorbis buf body blen flags max-comments)))
+      ((= ty 5) (check-cuesheet buf body blen))
+      ((= ty 6) (check-picture buf body blen flags max-pic-bytes))
+      ((= ty 127) -5)
+      ((flag-set? flags 16) 0)
+      (t -5)))
+
+  ;; Bit mask contribution to `meta[9]` (`flags_seen`) for metadata block type `ty`.
+  (def- block-seen-bit ((ty i64)) -> i64
+    (if (and (>= ty 0) (<= ty 6)) (fxshl 1 ty) 128))
+
+  ;; Walk remaining metadata blocks from `cur` until `LAST_METADATA_BLOCK` is set.
+  ;; Updates `meta[7]` (`meta_block_count`), `meta[8]` (`audio_offset`), `meta[9]` (`flags_seen`),
+  ;; and sets `meta[0]` to `audio_offset` on success or negative error code on failure.
+  (def- walk-meta-blocks ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                          (max-blocks i64) (max-comments i64) (max-pic-bytes i64)
+                          (count i64) (seen i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (meta-fail meta -5))
+      ((< (- end cur) 4) (meta-fail meta -5))
+      ((>= count max-blocks) (meta-fail meta -6))
+      (t
+       (let* ((h (get-u8 buf cur))
+              (is-last (>= h 128))
+              (ty (fxand h 127))
+              (blen (get-be24 buf (+ cur 1)))
+              (body (+ cur 4)))
+         (if (> blen (- end body))
+           (meta-fail meta -5)
+           (let ((rc (check-meta-block buf ty body blen seen flags max-comments max-pic-bytes)))
+             (if (< rc 0)
+               (meta-fail meta rc)
+               (let ((next-cur (+ body blen))
+                     (ncount (+ count 1))
+                     (nseen (fxor seen (block-seen-bit ty))))
+                 (if is-last
+                   (put-i64 (put-i64 (put-i64 (put-i64 meta 0 next-cur) 7 ncount) 8 next-cur) 9 nseen)
+                   (walk-meta-blocks buf next-cur end flags max-blocks max-comments max-pic-bytes
+                                     ncount nseen meta (- rem 1)))))))))))
+
+  ;; 5. First Audio Frame Sync Header & Exact CRC-8 Validator (RFC 9639 s9.1)
+  ;; Decode RFC 9639 Table 14 frame block size for `bs-code` in `1..15` (with extended value at `q0`).
+  (def- frame-block-size ((buf &u8-vec) (bs-code i64) (q0 i64)) -> i64
+    (case bs-code
+      (1 192) (2 576) (3 1152) (4 2304) (5 4608)
+      (6 (+ (get-u8 buf q0) 1))
+      (7 (+ (get-be16 buf q0) 1))
+      (8 256) (9 512) (10 1024) (11 2048)
+      (12 4096) (13 8192) (14 16384) (15 32768)
+      (else 0)))
+
+  ;; Validate the first audio frame sync header at `buf[p..end)` including exact CRC-8 (`poly 0x07`).
+  ;; Accepts `bp_code == 7` (32-bit PCM, RFC 9639 Table 17), enforces first frame/sample number `== 0`
+  ;; (minimal UTF-8 `0x00`), non-zero extended sample rate, and `frame_bs <= si_max_bs`.
+  ;; Returns offset immediately after the CRC-8 byte (`> p`) on success, or `-10` on any error.
+  (def- check-first-frame-hdr ((buf &u8-vec) (p i64) (end i64) (si-ch i64) (si-max-bs i64)) -> i64
+    (if (< (- end p) 6)
+      -10
+      (let* ((b0 (get-u8 buf p))
+             (b1 (get-u8 buf (+ p 1)))
+             (b2 (get-u8 buf (+ p 2)))
+             (b3 (get-u8 buf (+ p 3)))
+             (b4 (get-u8 buf (+ p 4)))
+             (bs-code (fxshr b2 4))
+             (rt-code (fxand b2 15))
+             (ch-code (fxshr b3 4))
+             (bp-code (fxand (fxshr b3 1) 7))
+             (res-bit (fxand b3 1))
+             (nch (if (>= ch-code 8) 2 (+ ch-code 1))))
+        (if (or (not (= b0 255)) (not (= (fxand b1 254) 248))
+                (= bs-code 0) (= rt-code 15) (>= ch-code 11)
+                (= bp-code 3) (not (= res-bit 0))
+                (not (= nch si-ch)) (not (= b4 0)))
+          -10
+          (let* ((q0 (+ p 5))
+                 (nb (cond ((= bs-code 6) 1) ((= bs-code 7) 2) (t 0)))
+                 (nr (cond ((= rt-code 12) 1) ((or (= rt-code 13) (= rt-code 14)) 2) (t 0)))
+                 (crcp (+ (+ q0 nb) nr)))
+            (cond
+              ((>= crcp end) -10)
+              ((< crcp p) -10)
+              ((> (frame-block-size buf bs-code q0) si-max-bs) -10)
+              ((and (= rt-code 12) (= (get-u8 buf (+ q0 nb)) 0)) -10)
+              ((and (or (= rt-code 13) (= rt-code 14)) (= (get-be16 buf (+ q0 nb)) 0)) -10)
+              ((not (= (crc8-loop buf p crcp 0 (- crcp p)) (get-u8 buf crcp))) -10)
+              (t (+ crcp 1))))))))
+
+  ;; 6. Public Single-Pass FLAC Framing Validator
+  ;; Validate an RFC 9639 FLAC stream in `buf[pos..end)` into caller-owned 10-slot `meta`.
+  ;; Scope: validates `"fLaC"` magic, mandatory first 34-byte `STREAMINFO`, full metadata block
+  ;; chain through `LAST_METADATA_BLOCK`, and the first audio frame sync header + exact CRC-8
+  ;; (when audio frame data follows or `FLAG-REQUIRE-FRAME` is set). Loop fuel is derived strictly
+  ;; from input buffer length (`(+ (/ (- end pos) 4) 1)`), so arbitrary 61-bit `max-meta-blocks`
+  ;; values (up to `2^60 - 1`) never overflow. Full subframe decompression and frame CRC-16 remain
+  ;; the downstream decoder's responsibility (`lib/flac.aln`).
+  (def flac-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-meta-blocks i64) (max-sample-rate i64)
+                           (max-channels i64) (max-block-size i64)
+                           (max-samples i64) (max-comments i64)
+                           (max-picture-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (if (or (< (i64-vec-len meta) 10)
+            (not (check-bounds (u8-vec-len buf) pos end))
+            (not (flac-flags-valid? flags))
+            (< max-meta-blocks 1)
+            (< max-comments 0)
+            (< max-picture-bytes 0)
+            (not (streaminfo-caps-ok? max-sample-rate max-channels max-block-size max-samples)))
+      (meta-fail meta -1)
+      (let* (((m0 !i64-vec) (flac-parse-streaminfo-into buf pos end max-sample-rate max-channels
+                                                        max-block-size max-samples meta))
+             (rc0 (flac-meta-rc m0)))
+        (if (< rc0 0)
+          m0
+          (let* ((si-last (>= (get-u8 buf (+ pos 4)) 128))
+                 (meta-rem (if (<= end pos) 1 (+ (/ (- end pos) 4) 1)))
+                 ((m1 !i64-vec)
+                  (if si-last
+                    m0
+                    (walk-meta-blocks buf (+ pos 42) end flags max-meta-blocks max-comments
+                                      max-picture-bytes 1 1 m0 meta-rem)))
+                 (rc1 (flac-meta-rc m1)))
+            (if (< rc1 0)
+              m1
+              (let ((audio-off (get-i64 m1 8))
+                    (si-ch (get-i64 m1 2))
+                    (si-max-bs (get-i64 m1 6))
+                    (seen (get-i64 m1 9)))
+                (cond
+                  ((and (flag-set? flags 2) (< audio-off end)) (meta-fail m1 -11))
+                  ((and (flag-set? flags 1) (= audio-off end)) (meta-fail m1 -10))
+                  ((= audio-off end) m1)
+                  (t
+                   (let ((fend (check-first-frame-hdr buf audio-off end si-ch si-max-bs)))
+                     (if (< fend 0)
+                       (meta-fail m1 fend)
+                       (put-i64 (put-i64 m1 0 fend) 9 (fxor seen 256)))))))))))))
+
+  ;; Convenience wrapper returning `rc` (`>= 0` next offset on success, `-1..-11` on error).
+  ;; Scope: identical to `flac-validate-into` (framing, metadata chain, first audio frame CRC-8).
+  (def flac-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-meta-blocks i64) (max-sample-rate i64)
+                      (max-channels i64) (max-block-size i64)
+                      (max-samples i64) (max-comments i64)
+                      (max-picture-bytes i64)) -> i64
+    (let (((m !i64-vec) (flac-validate-into buf pos end flags max-meta-blocks max-sample-rate
+                                            max-channels max-block-size max-samples max-comments
+                                            max-picture-bytes (flac-meta-new))))
+      (flac-meta-rc m)))
+
+  ;; Boolean wrapper returning `t` iff `flac-validate` succeeds (`rc >= 0`).
+  ;; Scope: identical to `flac-validate-into` (framing, metadata chain, first audio frame CRC-8).
+  (def flac-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-meta-blocks i64) (max-sample-rate i64)
+                    (max-channels i64) (max-block-size i64)
+                    (max-samples i64) (max-comments i64)
+                    (max-picture-bytes i64)) -> bool
+    (>= (flac-validate buf pos end flags max-meta-blocks max-sample-rate max-channels
+                       max-block-size max-samples max-comments max-picture-bytes)
+        0))
+
+  ;; 7. Canonical Pure-Alien Silent FLAC Encoder (Bit-Exact `lib/flac.aln` Interop)
+  ;; Exact encoded byte length of a 1-frame silent RFC 9639 FLAC stream (`-1` on invalid params).
+  ;; Layout: 4 B `"fLaC"` + 4 B LAST STREAMINFO hdr + 34 B STREAMINFO + 8 B frame hdr (with CRC-8)
+  ;;         + `ceil(channels * (8 + bits-per-sample) / 8)` B zero CONSTANT subframes + 2 B CRC-16.
+  (def flac-encode-silent-size ((sample-rate i64) (channels i64)
+                                (bits-per-sample i64) (block-size i64)) -> i64
+    (if (or (< sample-rate 1) (> sample-rate 1048575)
+            (< channels 1) (> channels 8)
+            (< bits-per-sample 4) (> bits-per-sample 32)
+            (< block-size 16) (> block-size 65535))
+      -1
+      (+ 52 (/ (+ (* channels (+ 8 bits-per-sample)) 7) 8))))
+
+  ;; Pre-validate silent FLAC encoder args and `dst[wp..dst-len)` capacity.
+  ;; Returns exact encoded size on success, `-1` on invalid args/bounds, or `-12` on undersized `dst`.
+  (def flac-encode-silent-check ((sample-rate i64) (channels i64) (bits-per-sample i64)
+                                 (block-size i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (flac-encode-silent-size sample-rate channels bits-per-sample block-size)))
+      (cond
+        ((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+        ((< (- dst-len wp) sz) -12)
+        (t sz))))
+
+  ;; Write `"fLaC"` marker + LAST `STREAMINFO` block (42 B total) at `dst[wp..wp+42)`.
+  (def- write-streaminfo ((dst !u8-vec) (wp i64) (sample-rate i64) (channels i64)
+                          (bits-per-sample i64) (block-size i64) (frame-size i64)) -> !u8-vec
+    (let* ((w (+ (+ (* sample-rate 4096) (* (- channels 1) 512)) (* (- bits-per-sample 1) 16)))
+           ((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst wp 102) (+ wp 1) 76) (+ wp 2) 97) (+ wp 3) 67))
+           ((d1 !u8-vec) (put-be24 (put-u8 d0 (+ wp 4) 128) (+ wp 5) 34))
+           ((d2 !u8-vec) (put-be16 (put-be16 d1 (+ wp 8) block-size) (+ wp 10) block-size))
+           ((d3 !u8-vec) (put-be24 (put-be24 d2 (+ wp 12) frame-size) (+ wp 15) frame-size))
+           ((d4 !u8-vec) (put-be32 (put-be32 d3 (+ wp 18) w) (+ wp 22) block-size)))
+      (zero-u8-loop d4 (+ wp 26) 16 16)))
+
+  ;; Zero-alloc canonical RFC 9639 minimal silent FLAC encoder into caller-owned `dst[wp..)`.
+  ;; Encodes `"fLaC"` + LAST `STREAMINFO` + 1 valid CONSTANT-0 subframe audio frame with exact
+  ;; header CRC-8 (`0x07`) and exact frame footer CRC-16 (`0x8005`) so `lib/flac.aln` decodes it
+  ;; bit-for-bit to exact zero samples. Leaves `dst` completely untouched on `-1` or `-12`.
+  (def flac-encode-silent-into ((sample-rate i64) (channels i64) (bits-per-sample i64)
+                                (block-size i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< (flac-encode-silent-check sample-rate channels bits-per-sample block-size (u8-vec-len dst) wp) 0)
+      dst
+      (let* ((sub-bytes (/ (+ (* channels (+ 8 bits-per-sample)) 7) 8))
+             (frame-size (+ 10 sub-bytes))
+             (fp (+ wp 42))
+             (b3 (* (- channels 1) 16))
+             (bsm1 (- block-size 1))
+             ((d0 !u8-vec) (write-streaminfo dst wp sample-rate channels bits-per-sample block-size frame-size))
+             ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d0 fp 255) (+ fp 1) 248) (+ fp 2) 112) (+ fp 3) b3))
+             ((d2 !u8-vec) (put-be16 (put-u8 d1 (+ fp 4) 0) (+ fp 5) bsm1))
+             (c8 (crc8-loop d2 fp (+ fp 7) 0 7))
+             (sb (if (< sub-bytes 0) 0 sub-bytes))
+             ((d3 !u8-vec) (zero-u8-loop (put-u8 d2 (+ fp 7) c8) (+ fp 8) sb sb))
+             (c16 (crc16-loop d3 fp (+ (+ fp 8) sb) 0 (+ 8 sb))))
+        (put-be16 d3 (+ (+ fp 8) sb) c16)))))
