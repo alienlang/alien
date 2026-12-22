@@ -79,40 +79,14 @@
     (list 'let (list (list name expr))
       (list 'if (list 'integerp name) body (list 'r/Err "cas: coefficient bit limit"))))
 
-  ;; Checked a + b on coefficients that every path here keeps canonical and in range (validated at the public
-  ;; boundary, preserved by these checked operations): the value and failure of p/rat-add without revalidating
-  ;; both operands. Integer operands skip the denominator gcds.
-  (def- rsum ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
-    (let ((c (ring-caps g)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
-      (if (and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1))
-        (cap-let n (cap-plus (q/rat-num a) (q/rat-num b) c) (r/Ok (q/rat-from-int n)))
-        (let* ((g0 (q/igcd d1 d2)) (u (/ d1 g0)) (v (/ d2 g0)))
-          (cap-let x (cap-times (q/rat-num a) v c)
-            (cap-let y (cap-times (q/rat-num b) u c)
-              (cap-let n (cap-plus x y c)
-                (let ((h (q/igcd n g0)))
-                  (cap-let d (cap-times u (/ d2 h) c) (q/rat-make (/ n h) d))))))))))
+  ;; Checked a + b on canonical in-range operands delegating directly to cas_poly's cached-Bounds rat-sum-b.
+  (def- rsum ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str) (p/rat-sum-b a b (ring-caps g)))
 
-  ;; Checked a * b with cross-cancellation, the value and failure of p/rat-mul on canonical in-range operands.
-  (def- rtimes ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
-    (let ((c (ring-caps g)) (n1 (q/rat-num a)) (n2 (q/rat-num b)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
-      (cond ((or (= n1 0) (= n2 0)) (r/Ok (q/rat-zero)))
-            ((and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1)) (cap-let n (cap-times n1 n2 c) (r/Ok (q/rat-from-int n))))
-            (t (let ((g1 (q/igcd n1 d2)) (h (q/igcd n2 d1)))
-                 (cap-let n (cap-times (/ n1 g1) (/ n2 h) c)
-                   (cap-let d (cap-times (/ d1 h) (/ d2 g1) c) (q/rat-make n d))))))))
+  ;; Checked a * b on canonical in-range operands delegating directly to cas_poly's cached-Bounds rat-times-b.
+  (def- rtimes ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str) (p/rat-times-b a b (ring-caps g)))
 
-  ;; Checked a / b for a nonzero canonical divisor, with fast integer fast paths avoiding rat-inv/gcd when b divides a.
-  (def- rquot ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
-    (let ((d1 (q/rat-den a)) (d2 (q/rat-den b)))
-      (if (and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1))
-        (let ((n1 (q/rat-num a)) (n2 (q/rat-num b)))
-          (cond
-            ((and (fixnump n2) (fx= n2 1)) (r/Ok a))
-            ((and (fixnump n2) (fx= n2 -1)) (cap-let v (cap-times n1 -1 (ring-caps g)) (r/Ok (q/rat-from-int v))))
-            ((and (fixnump n1) (fixnump n2) (fx= (fxmod n1 n2) 0)) (r/Ok (q/rat-from-int (fx/ n1 n2))))
-            (t (ok-let ((inv (q/rat-inv b))) (rtimes g a inv)))))
-        (ok-let ((inv (q/rat-inv b))) (rtimes g a inv)))))
+  ;; Checked a / b on canonical in-range operands delegating directly to cas_poly's cached-Bounds rat-quot-b.
+  (def- rquot ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str) (p/rat-quot-b a b (ring-caps g)))
 
   ;; Validates the number of variables and the two supported well-orders.
   (def- (ring a b c) ((lim a) (n b) (order c)) -> (r/Result Ring str)
@@ -200,20 +174,9 @@
   (def- rev-terms ((xs Terms) (acc Terms)) -> Terms
     (if (null xs) acc (rev-terms (cdr xs) (cons (car xs) acc))))
 
-  ;; Merges signed ordered terms, cancelling only equal monomials and charging each output slot.
+  ;; Merges signed ordered terms via merge-shifted with dd=0 and unit scale (zero monomial allocation when dd=0).
   (def- merge-terms ((xs Terms) (ys Terms) (g Ring) (left i64) (acc Terms)) -> (r/Result Terms str)
-    (cond ((and (null xs) (null ys)) (r/Ok (reverse acc)))
-          ((null xs) (if (fx<= (length ys) left) (r/Ok (rev-terms acc ys)) (r/Err "cas: term limit")))
-          ((null ys) (if (fx<= (length xs) left) (r/Ok (rev-terms acc xs)) (r/Err "cas: term limit")))
-          (t (let* ((x (car xs)) (y (car ys)) (d (mcmp (car x) (car y) g)))
-               (cond ((fx= d 0)
-                      (ok-let ((v (rsum g (cdr x) (cdr y))))
-                        (cond ((q/rat-zero-p v) (merge-terms (cdr xs) (cdr ys) g left acc))
-                              ((fx= left 0) (r/Err "cas: term limit"))
-                              (t (merge-terms (cdr xs) (cdr ys) g (fx- left 1) (cons (cons (car x) v) acc))))))
-                     ((fx= left 0) (r/Err "cas: term limit"))
-                     ((fx> d 0) (merge-terms (cdr xs) ys g (fx- left 1) (cons x acc)))
-                     (t (merge-terms xs (cdr ys) g (fx- left 1) (cons y acc))))))))
+    (merge-shifted xs ys (vec) 0 (q/rat-one) g left acc))
 
   ;; Validates and inserts input terms, merging duplicates in source order.
   (def- (from-vec a) ((xs (vec a)) (i i64) (g Ring) (acc Terms)) -> (r/Result MPoly str)
@@ -260,65 +223,39 @@
              (d (case op (0 (fx+ x y)) (1 (fx- x y)) (else (if (fx> x y) x y)))))
         (mono-op-vec a b (fx- i 1) op (put out i d)))))
 
-  ;; Combines monomial exponents: add (0), subtract (1), or lcm (2), with zero-list inline fast paths for n=2 and n=4.
+  ;; Combines monomial exponents: add (0), subtract (1), or lcm (2) into a unique !vec.
   (def- mono-op ((a Mono) (b Mono) (i i64) (op i64) (_acc (list i64))) -> Mono
-    (cond
-      ((fx= i 3)
-       (case op
-         (0 (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1)) (fx+ (at a 2) (at b 2)) (fx+ (at a 3) (at b 3))))
-         (1 (vec (fx- (at a 0) (at b 0)) (fx- (at a 1) (at b 1)) (fx- (at a 2) (at b 2)) (fx- (at a 3) (at b 3))))
-         (else (vec (let ((x (at a 0)) (y (at b 0))) (if (fx> x y) x y))
-                    (let ((x (at a 1)) (y (at b 1))) (if (fx> x y) x y))
-                    (let ((x (at a 2)) (y (at b 2))) (if (fx> x y) x y))
-                    (let ((x (at a 3)) (y (at b 3))) (if (fx> x y) x y))))))
-      ((fx= i 1)
-       (case op
-         (0 (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1))))
-         (1 (vec (fx- (at a 0) (at b 0)) (fx- (at a 1) (at b 1))))
-         (else (vec (let ((x (at a 0)) (y (at b 0))) (if (fx> x y) x y))
-                    (let ((x (at a 1)) (y (at b 1))) (if (fx> x y) x y))))))
-      (t (mono-op-vec a b i op (vec-make (fx+ i 1) 0)))))
+    (mono-op-vec a b i op (vec-make (fx+ i 1) 0)))
 
-  ;; Tests monomial divisibility without constructing an intermediate quotient (inline fast paths for n=2 and n=4).
+  ;; Tests monomial divisibility without constructing an intermediate quotient.
   (def- divides? ((a Mono) (b Mono) (i i64)) -> bool
-    (cond
-      ((fx= i 3) (and (fx<= (at a 0) (at b 0)) (fx<= (at a 1) (at b 1)) (fx<= (at a 2) (at b 2)) (fx<= (at a 3) (at b 3))))
-      ((fx= i 1) (and (fx<= (at a 0) (at b 0)) (fx<= (at a 1) (at b 1))))
-      ((fx< i 0) t)
-      (t (and (fx<= (at a i) (at b i)) (divides? a b (fx- i 1))))))
+    (or (fx< i 0) (and (fx<= (at a i) (at b i)) (divides? a b (fx- i 1)))))
 
-  ;; Scales a term coefficient by c, skipping rtimes on c = 1 and c = -1.
+  ;; Scales a term coefficient by c, skipping rtimes on c = 1.
   (def- scale-coeff ((g Ring) (a p/Rat) (c p/Rat)) -> (r/Result p/Rat str)
-    (let ((d (q/rat-den c)))
-      (if (and (fixnump d) (fx= d 1))
-        (let ((n (q/rat-num c)))
-          (cond
-            ((and (fixnump n) (fx= n 1)) (r/Ok a))
-            ((and (fixnump n) (fx= n -1))
-             (cap-let v (cap-times (q/rat-num a) -1 (ring-caps g))
-               (let ((da (q/rat-den a)))
-                 (r/Ok (if (and (fixnump da) (fx= da 1)) (q/rat-from-int v) (q/rat-neg a))))))
-            (t (rtimes g a c))))
-        (rtimes g a c))))
+    (if (q/rat-eq c (q/rat-one)) (r/Ok a) (rtimes g a c)))
 
-  ;; Fused translate + merge: merges xs with (delta * c * ys) in one pass, avoiding intermediate list & reverse allocs.
+  ;; Fused translate + merge: merges xs with (delta * c * ys) in one pass; skips monomial allocation when dd = 0.
   (def- merge-shifted ((xs Terms) (ys Terms) (delta Mono) (dd i64) (c p/Rat) (g Ring) (left i64) (acc Terms)) -> (r/Result Terms str)
     (let ((j (fx- (ring-vars g) 1)))
       (cond
         ((and (null xs) (null ys)) (r/Ok (reverse acc)))
         ((null ys) (if (fx<= (length xs) left) (r/Ok (rev-terms acc xs)) (r/Err "cas: term limit")))
+        ((and (null xs) (fx= dd 0) (q/rat-eq c (q/rat-one)))
+         (if (fx<= (length ys) left) (r/Ok (rev-terms acc ys)) (r/Err "cas: term limit")))
         ((null xs)
          (let* ((y (car ys)) (ym (car y)))
            (cond
-             ((fx> (fx+ dd (md ym j 0)) (ring-deg g)) (r/Err "cas: monomial degree limit"))
+             ((and (fx> dd 0) (fx> (fx+ dd (md ym j 0)) (ring-deg g))) (r/Err "cas: monomial degree limit"))
              ((fx= left 0) (r/Err "cas: term limit"))
              (t (ok-let ((v (scale-coeff g (cdr y) c)))
-                  (merge-shifted nil (cdr ys) delta dd c g (fx- left 1) (cons (cons (mono-op ym delta j 0 nil) v) acc)))))))
+                  (merge-shifted nil (cdr ys) delta dd c g (fx- left 1)
+                    (cons (cons (if (fx= dd 0) ym (mono-op ym delta j 0 nil)) v) acc)))))))
         (t
          (let* ((x (car xs)) (y (car ys)) (ym (car y)))
-           (if (fx> (fx+ dd (md ym j 0)) (ring-deg g))
+           (if (and (fx> dd 0) (fx> (fx+ dd (md ym j 0)) (ring-deg g)))
              (r/Err "cas: monomial degree limit")
-             (let* ((sm (mono-op ym delta j 0 nil)) (d (mcmp (car x) sm g)))
+             (let* ((sm (if (fx= dd 0) ym (mono-op ym delta j 0 nil))) (d (mcmp (car x) sm g)))
                (cond
                  ((fx= d 0)
                   (ok-let ((sv (scale-coeff g (cdr y) c)) (v (rsum g (cdr x) sv)))
@@ -682,12 +619,18 @@
       (let ((x (car xs)))
         (pack-terms (cdr xs) nv lex (cons (cons (pack-mono (car x) nv lex) (q/rat-num (cdr x))) acc)))))
 
+  ;; Checks that a freshly reduced canonical Rat fits within Caps without re-running cas-limits-view or igcd.
+  (def- rat-fits-caps? ((r0 p/Rat) (c Caps)) -> bool
+    (let ((n (q/rat-num r0)) (d (q/rat-den r0)))
+      (if (and (fixnump n) (fixnump d) (not (fixnump (at c 2)))) t
+        (and (<= (q/iabs-int n) (at c 0)) (<= d (at c 0))))))
+
   ;; Converts packed integer PTerms into monic canonical public Terms (dividing every coeff by lead).
   (def- unpack-monic ((xs PTerms) (lead int) (nv i64) (lex bool) (g Ring) (acc Terms)) -> (r/Result Terms str)
     (if (null xs) (r/Ok (reverse acc))
       (let* ((x (car xs)) (v (car x)) (c (cdr x)))
         (ok-let ((r0 (q/rat-make c lead)))
-          (if (p/rat-valid? (ring-limits g) r0)
+          (if (rat-fits-caps? r0 (ring-caps g))
             (unpack-monic (cdr xs) lead nv lex g (cons (cons (unpack-mono v nv lex) r0) acc))
             (r/Err "__fallback__"))))))
 
@@ -700,11 +643,13 @@
     (if (null xs) (reverse acc)
       (let ((x (car xs))) (p-div-all (cdr xs) c (cons (cons (car x) (/ (cdr x) c)) acc)))))
 
-  ;; Primitive positive-leading integer associate of PTerms (zero denominator LCM work).
+  ;; Primitive positive-leading integer associate of PTerms (O(1) fast path when lead == 1!).
   (def- p-prim ((xs PTerms)) -> PTerms
     (if (null xs) nil
-      (let* ((c0 (p-content xs 0)) (c (if (< (cdr (car xs)) 0) (- 0 c0) c0)))
-        (if (= c 1) xs (p-div-all xs c nil)))))
+      (let ((lc (cdr (car xs))))
+        (if (and (fixnump lc) (fx= lc 1)) xs
+          (let* ((c0 (p-content xs 0)) (c (if (< lc 0) (- 0 c0) c0)))
+            (if (= c 1) xs (p-div-all xs c nil)))))))
 
   ;; Reverses acc onto tail.
   (def- prev-terms ((acc PTerms) (tail PTerms)) -> PTerms
@@ -721,12 +666,11 @@
            (if (integerp v) (p-scale-tail (cdr xs) mx caps (fx- left 1) (cons (cons (car x) v) acc))
              (r/Err "__fallback__"))))))
 
-  ;; Fused scaled merge: computes mx * xs + my * (delta + ys) in pure packed integers (zero Mono/Rat allocs!).
+  ;; Compact fused scaled merge: mx * xs + my * (delta + ys) with inline fixnum fast path and single pdeg(sm).
   (def- p-merge-scaled ((xs PTerms) (ys PTerms) (mx int) (my int) (delta i64) (dd i64)
                         (g Ring) (left i64) (acc PTerms)) -> (r/Result PTerms str)
-    (let ((caps (ring-caps g))
-          (lex (ring-lex g))
-          (mdeg (ring-deg g)))
+    (let* ((caps (ring-caps g)) (lex (ring-lex g)) (mdeg (ring-deg g))
+           (mx1 (and (fixnump mx) (fx= mx 1))))
       (cond
         ((null ys) (p-scale-tail xs mx caps left acc))
         ((null xs)
@@ -739,15 +683,14 @@
                     (p-merge-scaled nil (cdr ys) mx my delta dd g (fx- left 1) (cons (cons sm sv) acc))
                     (r/Err "__fallback__")))))))
         (t
-         (let* ((x (car xs))
-                (y (car ys))
-                (sm (fx+ (car y) delta)))
-           (if (fx> (pdeg sm) mdeg)
+         (let* ((x (car xs)) (y (car ys)) (xm (car x)) (sm (fx+ (car y) delta)) (dsm (pdeg sm)))
+           (if (fx> dsm mdeg)
              (r/Err "cas: monomial degree limit")
-             (let ((d (pcmp (car x) sm lex)))
+             (let ((d (if lex (fx- xm sm)
+                        (let ((dd0 (fx- (pdeg xm) dsm))) (if (fx= dd0 0) (fx- sm xm) dd0)))))
                (cond
                  ((fx= d 0)
-                  (let ((vx (cap-times (cdr x) mx caps))
+                  (let ((vx (if mx1 (cdr x) (cap-times (cdr x) mx caps)))
                         (vy (cap-times (cdr y) my caps)))
                     (if (not (and (integerp vx) (integerp vy)))
                       (r/Err "__fallback__")
@@ -756,12 +699,12 @@
                           ((not (integerp v)) (r/Err "__fallback__"))
                           ((= v 0) (p-merge-scaled (cdr xs) (cdr ys) mx my delta dd g left acc))
                           ((fx= left 0) (r/Err "cas: term limit"))
-                          (t (p-merge-scaled (cdr xs) (cdr ys) mx my delta dd g (fx- left 1) (cons (cons (car x) v) acc))))))))
+                          (t (p-merge-scaled (cdr xs) (cdr ys) mx my delta dd g (fx- left 1) (cons (cons xm v) acc))))))))
                  ((fx= left 0) (r/Err "cas: term limit"))
                  ((fx> d 0)
-                  (let ((vx (if (and (fixnump mx) (fx= mx 1)) (cdr x) (cap-times (cdr x) mx caps))))
+                  (let ((vx (if mx1 (cdr x) (cap-times (cdr x) mx caps))))
                     (if (integerp vx)
-                      (p-merge-scaled (cdr xs) ys mx my delta dd g (fx- left 1) (cons (cons (car x) vx) acc))
+                      (p-merge-scaled (cdr xs) ys mx my delta dd g (fx- left 1) (cons (cons xm vx) acc))
                       (r/Err "__fallback__"))))
                  (t
                   (let ((vy (cap-times (cdr y) my caps)))
@@ -769,11 +712,11 @@
                       (p-merge-scaled xs (cdr ys) mx my delta dd g (fx- left 1) (cons (cons sm vy) acc))
                       (r/Err "__fallback__"))))))))))))
 
-  ;; Finds first packed basis row whose leading monomial divides mon (4-insn SWAR check per row).
-  (def- p-divisor ((bs (vec PEntry)) (mon i64) (i i64) (skip i64)) -> i64
-    (cond ((fx= i (len bs)) -1)
-          ((and (not (fx= skip i)) (pdivides? (car (car (pentry-terms (at bs i)))) mon)) i)
-          (t (p-divisor bs mon (fx+ i 1) skip))))
+  ;; Scans flat unboxed L1D leads[0..nb) for the first leading monomial dividing mon (zero pointer chasing!).
+  (def- p-divisor ((leads &i64-vec) (nb i64) (mon i64) (i i64) (skip i64)) -> i64
+    (cond ((fx>= i nb) -1)
+          ((and (not (fx= skip i)) (pdivides? (i64-vec-ref leads i) mon)) i)
+          (t (p-divisor leads nb mon (fx+ i 1) skip))))
 
   ;; Scales accumulated remainder terms by mx when pseudo-reduction clears a leading denominator.
   (def- p-scale-rem ((rem PTerms) (mx int) (caps Caps) (acc PTerms)) -> (r/Result PTerms str)
@@ -783,31 +726,38 @@
       (t (let* ((x (car rem)) (v (cap-times (cdr x) mx caps)))
            (if (integerp v) (p-scale-rem (cdr rem) mx caps (cons (cons (car x) v) acc)) (r/Err "__fallback__"))))))
 
-  ;; Exact integer pseudo-division of packed PTerms against primitive integer basis bs (preserves fuel & sugar).
-  (def- p-divide ((xs PTerms) (bs (vec PEntry)) (skip i64) (g Ring) (rem PTerms)
+  ;; Exact integer pseudo-division of packed PTerms against primitive basis bs + flat leads (fast cl == 1/-1 path).
+  (def- p-divide ((xs PTerms) (bs (vec PEntry)) (leads &i64-vec) (nb i64) (skip i64) (g Ring) (rem PTerms)
                   (room i64) (sug i64) (fuel i64)) -> (r/Result PDiv str)
     (cond ((null xs) (r/Ok (make-pdiv (reverse rem) sug fuel)))
           ((fx= fuel 0) (r/Err "cas: multivariate reduction step limit"))
-          (t (let* ((head (car xs)) (i (p-divisor bs (car head) 0 skip)))
+          (t (let* ((head (car xs)) (i (p-divisor leads nb (car head) 0 skip)))
                (if (fx< i 0)
                  (if (fx= room 0) (r/Err "cas: remainder term limit")
-                   (p-divide (cdr xs) bs skip g (cons head rem) (fx- room 1) sug (fx- fuel 1)))
+                   (p-divide (cdr xs) bs leads nb skip g (cons head rem) (fx- room 1) sug (fx- fuel 1)))
                  (let* ((row (at bs i)) (ys (pentry-terms row)) (lead (car ys))
                         (delta (fx- (car head) (car lead))) (dd (pdeg delta))
                         (s (fx+ dd (pentry-sugar row))) (sug2 (if (fx> s sug) s sug))
-                        (ch (cdr head)) (cl (cdr lead)) (g0 (q/igcd ch cl))
-                        (mx0 (/ cl g0)) (my0 (- 0 (/ ch g0)))
-                        (mx (if (< mx0 0) (- 0 mx0) mx0)) (my (if (< mx0 0) (- 0 my0) my0)))
-                   (ok-let ((next (p-merge-scaled (cdr xs) (cdr ys) mx my delta dd g (ring-cap g) nil))
-                            (rem2 (if (or (null rem) (and (fixnump mx) (fx= mx 1))) (r/Ok rem)
-                                    (p-scale-rem rem mx (ring-caps g) nil))))
-                     (p-divide next bs skip g rem2 room sug2 (fx- fuel 1)))))))))
+                        (ch (cdr head)) (cl (cdr lead)))
+                   (if (and (fixnump cl) (fx= cl 1))
+                     (ok-let ((next (p-merge-scaled (cdr xs) (cdr ys) 1 (- 0 ch) delta dd g (ring-cap g) nil)))
+                       (p-divide next bs leads nb skip g rem room sug2 (fx- fuel 1)))
+                     (let* ((g0 (q/igcd ch cl))
+                            (mx0 (/ cl g0)) (my0 (- 0 (/ ch g0)))
+                            (mx (if (< mx0 0) (- 0 mx0) mx0)) (my (if (< mx0 0) (- 0 my0) my0)))
+                       (ok-let ((next (p-merge-scaled (cdr xs) (cdr ys) mx my delta dd g (ring-cap g) nil))
+                                (rem2 (if (or (null rem) (and (fixnump mx) (fx= mx 1))) (r/Ok rem)
+                                        (p-scale-rem rem mx (ring-caps g) nil))))
+                         (p-divide next bs leads nb skip g rem2 room sug2 (fx- fuel 1)))))))))))
 
-  ;; Primitive packed S-polynomial using fused shift-merge.
+  ;; Primitive packed S-polynomial using fused shift-merge (O(1) gcd skip when u == 1 or v == 1).
   (def- p-spoly ((xs PTerms) (ys PTerms) (lcm i64) (g Ring)) -> (r/Result PTerms str)
-    (let* ((a (car xs)) (b (car ys)) (u (cdr a)) (v (cdr b)) (d (q/igcd u v))
+    (let* ((a (car xs)) (b (car ys)) (u (cdr a)) (v (cdr b))
+           (unit? (or (and (fixnump u) (fx= u 1)) (and (fixnump v) (fx= v 1))))
+           (d (if unit? 1 (q/igcd u v)))
            (alpha (fx- lcm (car a))) (beta (fx- lcm (car b)))
-           (da (pdeg alpha)) (db (pdeg beta)) (vx (/ v d)) (ux (- 0 (/ u d))))
+           (da (pdeg alpha)) (db (pdeg beta))
+           (vx (if unit? v (/ v d))) (ux (if unit? (- 0 u) (- 0 (/ u d)))))
       (ok-let ((x (p-merge-scaled nil (cdr xs) 1 vx alpha da g (ring-cap g) nil))
                (z (p-merge-scaled x (cdr ys) 1 ux beta db g (ring-cap g) nil)))
         (r/Ok (p-prim z)))))
@@ -861,13 +811,13 @@
              ((qh1 !i64-vec) (pheap-push qh qn i j m (if (fx> s h) s h))))
         (p-schedule bs (fx+ i 1) j qh1 (fx+ qn 1)))))
 
-  ;; Buchberger chain criterion on packed monomials using 4-insn SWAR divisibility + O(1) bitset.
-  (def- p-chain? ((bs (vec PEntry)) (done (&map i64 bool)) (bits &i64-vec) (ji i64) (jj i64) (jlcm i64) (n i64)) -> bool
-    (if (fx= n (len bs)) nil
+  ;; Buchberger chain criterion on flat unboxed leads[0..nb) using 4-insn SWAR divisibility + O(1) bitset.
+  (def- p-chain? ((leads &i64-vec) (nb i64) (done (&map i64 bool)) (bits &i64-vec) (ji i64) (jj i64) (jlcm i64) (n i64)) -> bool
+    (if (fx>= n nb) nil
       (or (and (not (fx= n ji)) (not (fx= n jj))
-               (pdivides? (car (car (pentry-terms (at bs n)))) jlcm)
+               (pdivides? (i64-vec-ref leads n) jlcm)
                (pair-done? done bits n ji) (pair-done? done bits n jj))
-          (p-chain? bs done bits ji jj jlcm (fx+ n 1)))))
+          (p-chain? leads nb done bits ji jj jlcm (fx+ n 1)))))
 
   ;; Appends one PEntry to a packed basis vector.
   (def- p-copy-entries ((src (vec PEntry)) (dst (!vec PEntry)) (i i64) (n i64)) -> (vec PEntry)
@@ -877,70 +827,82 @@
   (def- p-append ((bs (vec PEntry)) (e PEntry)) -> (vec PEntry)
     (let ((n (len bs))) (p-copy-entries bs (vec-make (fx+ n 1) e) 0 n)))
 
+  ;; Builds flat unboxed leads vector from a minimal packed basis.
+  (def- p-build-leads ((bs (vec PEntry)) (i i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i (len bs)) out
+      (p-build-leads bs (fx+ i 1) (i64-vec-set out i (car (car (pentry-terms (at bs i))))))))
+
   ;; Marks packed leading monomials subsumed by another row.
-  (def- p-subsumed? ((bs (vec PEntry)) (m i64) (i i64) (j i64)) -> bool
-    (if (fx= j (len bs)) nil
-      (let ((n (car (car (pentry-terms (at bs j))))))
+  (def- p-subsumed? ((leads &i64-vec) (nb i64) (m i64) (i i64) (j i64)) -> bool
+    (if (fx>= j nb) nil
+      (let ((n (i64-vec-ref leads j)))
         (or (and (not (fx= i j)) (pdivides? n m) (or (fx< j i) (not (fx= n m))))
-            (p-subsumed? bs m i (fx+ j 1))))))
+            (p-subsumed? leads nb m i (fx+ j 1))))))
 
   ;; Minimal packed leading-monomial basis.
-  (def- p-minimal ((bs (vec PEntry)) (i i64) (acc (list PEntry))) -> (vec PEntry)
+  (def- p-minimal ((bs (vec PEntry)) (leads &i64-vec) (nb i64) (i i64) (acc (list PEntry))) -> (vec PEntry)
     (if (fx< i 0) (apply vec acc)
       (let ((x (at bs i)))
-        (p-minimal bs (fx- i 1) (if (p-subsumed? bs (car (car (pentry-terms x))) i 0) acc (cons x acc))))))
+        (p-minimal bs leads nb (fx- i 1) (if (p-subsumed? leads nb (i64-vec-ref leads i) i 0) acc (cons x acc))))))
 
   ;; Inter-reduces packed minimal basis rows and publishes canonical monic MPolys.
-  (def- p-reduced ((bs (vec PEntry)) (i i64) (g Ring) (fuel i64) (acc (list MPoly))) -> (r/Result (vec MPoly) str)
-    (if (fx= i (len bs)) (r/Ok (apply vec acc))
+  (def- p-reduced ((bs (vec PEntry)) (leads &i64-vec) (nb i64) (i i64) (g Ring) (fuel i64) (acc (list MPoly))) -> (r/Result (vec MPoly) str)
+    (if (fx= i nb) (r/Ok (apply vec acc))
       (let ((x (at bs i)))
-        (ok-let ((d (p-divide (pentry-terms x) bs i g nil (ring-cap g) (pentry-sugar x) fuel))
+        (ok-let ((d (p-divide (pentry-terms x) bs leads nb i g nil (ring-cap g) (pentry-sugar x) fuel))
                  (rem (r/Ok (p-prim (pdiv-rem d))))
                  (row (unpack-monic rem (cdr (car rem)) (ring-vars g) (ring-lex g) g nil)))
-          (p-reduced bs (fx+ i 1) g (pdiv-fuel d) (insert-poly (publish g row) acc g nil))))))
+          (p-reduced bs leads nb (fx+ i 1) g (pdiv-fuel d) (insert-poly (publish g row) acc g nil))))))
 
-  ;; Packed-monomial integer Buchberger loop with unboxed O(log Q) sugar min-heap, O(1) bitset, and SWAR divisibility
-  ;; (strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- p-buchberger ((bs (vec PEntry)) (qh !i64-vec) (qn i64) (done (!map i64 bool)) (bits !i64-vec)
+  ;; Packed-monomial integer Buchberger loop with flat unboxed leads, O(log Q) sugar min-heap, and SWAR divisibility.
+  (def- p-buchberger ((bs (vec PEntry)) (leads !i64-vec) (qh !i64-vec) (qn i64) (done (!map i64 bool)) (bits !i64-vec)
                       (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
-    (cond ((fx<= qn 0) (p-reduced (p-minimal bs (fx- (len bs) 1) nil) 0 g fuel nil))
-          ((fx= fuel 0) (r/Err "cas: critical pair step limit"))
-          (t (let* ((jsug (i64-vec-ref qh 0)) (jij (i64-vec-ref qh 1)) (l (i64-vec-ref qh 2)) (qn1 (fx- qn 1))
-                    ((qh1 !i64-vec)
-                     (if (fx<= qn1 0) qh
-                       (let* ((lo (fx* qn1 3)) (ls (i64-vec-ref qh lo))
-                              (lij (i64-vec-ref qh (fx+ lo 1))) (ll (i64-vec-ref qh (fx+ lo 2))))
-                         (pheap-down qh 0 qn1 ls lij ll))))
-                    (ji (fxand jij 1048575)) (jj (fxshr jij 20))
-                    (x (pentry-terms (at bs ji))) (y (pentry-terms (at bs jj)))
-                    (a (car (car x))) (b (car (car y)))
-                    (skip (or (fx= (fx+ (pdeg a) (pdeg b)) (pdeg l)) (p-chain? bs done bits ji jj l 0)))
-                    ((bits1 !i64-vec) (mark-pair-bits bits ji jj))
-                    ((next (!map i64 bool)) (if (and (fx< ji 60) (fx< jj 60)) done (put done (key-pair ji jj) t)))
-                    (left (fx- fuel 1)))
-               (if skip
-                 (p-buchberger bs qh1 qn1 next bits1 g slots left)
-                 (ok-let ((s (p-spoly x y l g))
-                          (d (p-divide s bs -1 g nil (ring-cap g) jsug left)))
-                   (let ((rem (pdiv-rem d)) (fuel2 (pdiv-fuel d)))
-                     (if (null rem)
-                       (p-buchberger bs qh1 qn1 next bits1 g slots fuel2)
-                       (let ((nb (len bs)) (m (car (car rem))))
-                         (cond ((fx= m 0) (unit-basis g (unpack-mono 0 (ring-vars g) (ring-lex g))))
-                               ((or (fx>= nb (ring-cap g)) (fx> nb slots)) (r/Err "cas: basis row or critical pair limit"))
-                               (t (let ((bs1 (p-append bs (make-pentry (p-prim rem) (pdiv-sugar d)))))
-                                    (p-buchberger bs1 (p-schedule bs1 0 nb qh1 qn1) (fx+ qn1 nb)
-                                      next bits1 g (fx- slots nb) fuel2)))))))))))))
+    (let ((nb (len bs)))
+      (cond ((fx<= qn 0)
+             (let* ((mb (p-minimal bs leads nb (fx- nb 1) nil))
+                    (mn (len mb))
+                    ((ml !i64-vec) (p-build-leads mb 0 (i64-vec-make mn 0))))
+               (p-reduced mb ml mn 0 g fuel nil)))
+            ((fx= fuel 0) (r/Err "cas: critical pair step limit"))
+            (t (let* ((jsug (i64-vec-ref qh 0)) (jij (i64-vec-ref qh 1)) (l (i64-vec-ref qh 2)) (qn1 (fx- qn 1))
+                      ((qh1 !i64-vec)
+                       (if (fx<= qn1 0) qh
+                         (let* ((lo (fx* qn1 3)) (ls (i64-vec-ref qh lo))
+                                (lij (i64-vec-ref qh (fx+ lo 1))) (ll (i64-vec-ref qh (fx+ lo 2))))
+                           (pheap-down qh 0 qn1 ls lij ll))))
+                      (ji (fxand jij 1048575)) (jj (fxshr jij 20))
+                      (a (i64-vec-ref leads ji)) (b (i64-vec-ref leads jj))
+                      (skip (or (fx= (fx+ (pdeg a) (pdeg b)) (pdeg l)) (p-chain? leads nb done bits ji jj l 0)))
+                      ((bits1 !i64-vec) (mark-pair-bits bits ji jj))
+                      ((next (!map i64 bool)) (if (and (fx< ji 60) (fx< jj 60)) done (put done (key-pair ji jj) t)))
+                      (left (fx- fuel 1)))
+                 (if skip
+                   (p-buchberger bs leads qh1 qn1 next bits1 g slots left)
+                   (let ((x (pentry-terms (at bs ji))) (y (pentry-terms (at bs jj))))
+                     (ok-let ((s (p-spoly x y l g))
+                              (d (p-divide s bs leads nb -1 g nil (ring-cap g) jsug left)))
+                       (let ((rem (pdiv-rem d)) (fuel2 (pdiv-fuel d)))
+                         (if (null rem)
+                           (p-buchberger bs leads qh1 qn1 next bits1 g slots fuel2)
+                           (let ((m (car (car rem))))
+                             (cond ((fx= m 0) (unit-basis g (unpack-mono 0 (ring-vars g) (ring-lex g))))
+                                   ((or (fx>= nb (ring-cap g)) (fx> nb slots)) (r/Err "cas: basis row or critical pair limit"))
+                                   (t (let* ((bs1 (p-append bs (make-pentry (p-prim rem) (pdiv-sugar d))))
+                                             ((leads1 !i64-vec) (i64-vec-set leads nb m)))
+                                        (p-buchberger bs1 leads1 (p-schedule bs1 0 nb qh1 qn1) (fx+ qn1 nb)
+                                          next bits1 g (fx- slots nb) fuel2)))))))))))))))
 
   ;; Seeds the packed integer Buchberger engine from validated generators.
-  (def- p-seed ((src (vec Entry)) (i i64) (bs (vec PEntry)) (qh !i64-vec) (qn i64) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
-    (if (fx= i (len src)) (p-buchberger bs qh qn (map) (i64-vec-make 60 0) g slots (ring-steps g))
+  (def- p-seed ((src (vec Entry)) (i i64) (bs (vec PEntry)) (leads !i64-vec) (qh !i64-vec) (qn i64) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
+    (if (fx= i (len src)) (p-buchberger bs leads qh qn (map) (i64-vec-make 60 0) g slots (ring-steps g))
       (let* ((row (at src i)) (ts (entry-terms row)) (nv (ring-vars g)) (lex (ring-lex g)) (k (fx- nv 1)))
         (cond ((fx= (md (car (car ts)) k 0) 0) (unit-basis g (car (car ts))))
               ((fx> i slots) (r/Err "cas: critical pair limit"))
               (t (ok-let ((p0 (primitive ts g)))
-                   (let ((next (p-append bs (make-pentry (pack-terms p0 nv lex nil) (entry-sugar row)))))
-                     (p-seed src (fx+ i 1) next (p-schedule next 0 i qh qn) (fx+ qn i) g (fx- slots i)))))))))
+                   (let* ((pts (pack-terms p0 nv lex nil))
+                          (next (p-append bs (make-pentry pts (entry-sugar row))))
+                          ((leads1 !i64-vec) (i64-vec-set leads i (car (car pts)))))
+                     (p-seed src (fx+ i 1) next leads1 (p-schedule next 0 i qh qn) (fx+ qn i) g (fx- slots i)))))))))
 
   ;; Builds a reduced basis in a ring already validated at the public boundary; uses the packed-monomial integer
   ;; fast engine whenever vars <= 4 and max-deg <= 4095, falling back to rational buchberger on any pseudo-overflow.
@@ -948,7 +910,7 @@
     (ok-let ((gs (divisors gens g t)))
       (let ((j0 (make-job 0 0 (vec) 0)))
         (if (and (fx<= (ring-vars g) 4) (fx<= (ring-deg g) 4095))
-          (match (p-seed gs 0 (vec) (i64-vec-make 768 0) 0 g (ring-steps g))
+          (match (p-seed gs 0 (vec) (i64-vec-make (fx+ (fx+ (len gs) (ring-cap g)) 1) 0) (i64-vec-make 768 0) 0 g (ring-steps g))
             ((r/Ok v) (r/Ok v))
             ((r/Err e) (if (equal e "__fallback__") (seed gs 0 (vec) (vec-make 256 j0) 0 g (ring-steps g)) (r/Err e))))
           (seed gs 0 (vec) (vec-make 256 j0) 0 g (ring-steps g))))))
