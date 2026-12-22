@@ -609,6 +609,46 @@
          (fw2-wm (cdr fw2-rw))
          (fw2-an (get fw2-ref "an"))
          (fw2-km (xa-be-leaf-ub-keep-w2-map fw2-ref))
+         ;; Dual-witness compare `d = x - 1; br (l.ule d 100) in_hot out_cold`: `out_cold` is R8-eligible (trap),
+         ;; `in_hot` is non-cold (not eligible). Division by `x` in `in_hot` checks `out_cold` -> kept; division by `d`
+         ;; in `out_cold` checks `in_hot` -> NOT kept.
+         (fdw-fused-km
+           (xa-be-leaf-ub-keep-w2-map
+             (xa-be-leaf-rw-of-fn
+               (xa-be-leaf-st-fn
+                 "(air-module m (func f ((n val)) -> (val) (attrs (effects read div trap noreturn))
+                    (block entry ((n val)) (= (x i64) (l.val.bits n)) (= (d i64) (l.sub x (i 1))) (= (c b1) (l.ule d (i 100))) (br c in_hot out_cold))
+                    (block in_hot () (= (q i64) (l.udiv x x)) (ret n))
+                    (block out_cold () (attrs cold) (trap (sym int)))))" "f")
+               '(("n" . "i64")) "i64")))
+         (fdw-dir-km
+           (xa-be-leaf-ub-keep-w2-map
+             (xa-be-leaf-rw-of-fn
+               (xa-be-leaf-st-fn
+                 "(air-module m (func f ((n val)) -> (val) (attrs (effects read div trap noreturn))
+                    (block entry ((n val)) (= (x i64) (l.val.bits n)) (= (d i64) (l.sub x (i 1))) (= (c b1) (l.ule d (i 100))) (br c in_hot out_cold))
+                    (block in_hot () (ret n))
+                    (block out_cold () (attrs cold) (= (q i64) (l.udiv d d)) (trap (sym int)))))" "f")
+               '(("n" . "i64")) "i64")))
+         ;; Single-function dual-witness check exercising edge-specific `wseen` (`sole:1` vs `sole:2`):
+         ;; `out_cold` is R8-eligible (`call.rt rt_add2` -- returning, so `out_div` is reachable -- + `jump out_div`);
+         ;; `out_div` (ineligible direct `d` witness, opposite arm `in_hot` non-cold) is visited FIRST in block order,
+         ;; followed by `in_hot` (eligible fused `x` witness, opposite arm `out_cold` R8-eligible). Both divisions
+         ;; resolve `"entry"` as their sole W2 witness, and `"entry"` MUST still be kept once `in_hot` is visited.
+         (fdw-both-rw
+           (xa-be-leaf-rw-w2m
+             (xa-be-leaf-rw-of-fn
+               (xa-be-leaf-st-fn
+                 "(air-module m (func f ((n val)) -> (val) (attrs (effects read div trap noreturn))
+                    (block entry ((n val)) (= (x i64) (l.val.bits n)) (= (d i64) (l.sub x (i 1))) (= (c b1) (l.ule d (i 100))) (br c in_hot out_cold))
+                    (block out_cold () (attrs cold) (= (r val) (call.rt (sym rt_add2) n n)) (jump out_div))
+                    (block out_div () (attrs cold) (= (q1 i64) (l.udiv d d)) (trap (sym int)))
+                    (block in_hot () (= (q2 i64) (l.udiv x x)) (ret n))))" "f")
+               '(("n" . "i64")) "i64")))
+         (fdw-both-ref (car fdw-both-rw))
+         (fdw-both-wm (cdr fdw-both-rw))
+         (fdw-both-an (get fdw-both-ref "an"))
+         (fdw-both-km (xa-be-leaf-ub-keep-w2-map fdw-both-ref))
          (fr9g-ref0 (xa-be-leaf-rw-of-fn
                       (xa-be-leaf-st-fn
                         "(air-module m (func f ((n val) (m val)) -> (val) (attrs (effects read div trap noreturn))
@@ -661,6 +701,11 @@
          (not (has fw2-km "nz1"))
          (not (has fw2-km "rej1"))
          (not (has fw2-km "rej2"))
+         (has fdw-fused-km "entry")
+         (not (has fdw-dir-km "entry"))
+         (equal (xa-be-leaf-rw-w2-sole-wm fdw-both-ref fdw-both-an fdw-both-wm "out_div" "d") "entry")
+         (equal (xa-be-leaf-rw-w2-sole-wm fdw-both-ref fdw-both-an fdw-both-wm "in_hot" "x") "entry")
+         (has fdw-both-km "entry")
          (xa-be-leaf-rw-r9g-w2-doms-sar-p fw2-ref fw2-an fw2-wm (xa-be-leaf-iv-bidx fw2-an "nz2") "jn_dm" "d" "w")
          (not (xa-be-leaf-rw-r9g-w2-doms-sar-p fw2-ref fw2-an fw2-wm (xa-be-leaf-iv-bidx fw2-an "entry") "nzs" "d" "w"))
          (xa-be-leaf-rw-r9g-w2-doms-sar-p fw2-ref fw2-an fw2-wm (xa-be-leaf-iv-bidx fw2-an "nzs") "nzs" "d" "w")

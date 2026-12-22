@@ -1066,7 +1066,7 @@
           "(air-module m (data d0 \"string\" \"hi\") (func f () -> (i64) (attrs (effects write)) (block entry () (l.storex (type i64) (data d0) (i 0) (i 8) (i 0) (i 42)) (ret (i 0)))))"
           "immutable static data")
     (list "l.cas on immutable static data"
-          "(air-module m (data d0 \"string\" \"hi\") (func f () -> (i64) (attrs (effects read write sync)) (block entry () (= (r i64) (l.cas (type i64) (data d0) (i 0) (i 1) (i 2))) (ret r))))"
+          "(air-module m (data d0 \"string\" \"hi\") (func f () -> (i64) (attrs (effects read write sync)) (block entry () (= (r i64) (l.cas (type i64) (ord sc) (data d0) (i 0) (i 1) (i 2))) (ret r))))"
           "immutable static data")))
 
 ;; Run negative AIR soundness cases against standalone alien-ir-verify --air-file.

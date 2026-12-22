@@ -374,11 +374,11 @@
                     (t hi))))
     (cons lo1 hi1)))
 
-;; Build refined abstract value from original `x-av` and tightened interval `(lo . hi)`, or `'empty` when empty.
+;; Build refined abstract value from original `x-av` and tightened interval `(lo . hi)` (snapping to multiples of 8 when `m & 7 == 0`), or `'empty`.
 (def- xa-air-opt-kb-mk-ref (x-av lo hi)
-  (cond ((> lo hi) 'empty)
-        ((= lo hi) (xa-air-opt-kb-k lo))
-        (t (xa-air-opt-kb-mk nil 0 (xa-air-opt-kb-m x-av) lo hi))))
+  (let* ((m (xa-air-opt-kb-m x-av)) (z8 (= (xa-air-opt-kb-and m 7) 0)) (r (if z8 (mod lo 8) 0))
+         (lo1 (if (and z8 (not (= r 0))) (+ lo (- 8 r)) lo)) (hi1 (if z8 (- hi (mod hi 8)) hi)))
+    (cond ((> lo1 hi1) 'empty) ((= lo1 hi1) (xa-air-opt-kb-k lo1)) (t (xa-air-opt-kb-mk nil 0 m lo1 hi1)))))
 
 ;; Extract `(list x true-av false-av)` refining `x`'s known interval under comparison `cond-op`, else nil.
 (def- xa-air-opt-kb-cond-ref (cond-op av-m valtbl blocks)

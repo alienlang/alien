@@ -659,10 +659,54 @@
               (t nil))))
     (if (xa-be-a64-leaf-gpr-p r) r nil)))
 
+;; Find straight-line AArch64 `sub-i` / `sub-i12` defining `tr = (src - lo)` (`1 <= lo <= 16773120`) before index `q`,
+;; returning `(list qd src lo)` (`src = -1` when `src == tr` in-place so caller checks `tr == cur` before `qd`).
+(def- xa-be-a64-leaf-sub-def (code q tr)
+  (if (fx< q 0)
+    nil
+    (let* ((ins (vec-ref code q)) (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((or (eq op 'lbl) (xa-be-x64-leaf-in-p op '(b bcond cbz cbnz tbz tbnz ret br bl blr))) nil)
+        ((not (xa-be-a64-leaf-writes-p ins tr)) (xa-be-a64-leaf-sub-def code (fx- q 1) tr))
+        ((and (or (eq op 'sub-i) (eq op 'sub-i12)) (equal (nth 1 ins) tr) (xa-be-a64-leaf-gpr-p (nth 2 ins))
+              (numberp (nth 3 ins)) (fx>= (nth 3 ins) 1) (fx<= (nth 3 ins) 4095))
+         (list q (if (equal (nth 2 ins) tr) -1 (nth 2 ins))
+               (if (eq op 'sub-i12) (fx* (nth 3 ins) 4096) (nth 3 ins))))
+        (t nil)))))
+
+;; True when reaching AArch64 compare `(q . ti)` + `cc`/`taken-p` forms a fused unsigned range check
+;; `u(cur - lo) <= hi_u` (`1 <= lo <= 16773120`, `0 <= hi_u <= 2^62`), proving 64-bit `cur != 0`.
+(def- xa-be-a64-leaf-nz-urange-p (code p q ti cc taken-p cur)
+  (let* ((ecc (if taken-p cc (xa-be-a64-leaf-inv-cc cc)))
+         (op (if (pairp ti) (car ti) nil))
+         (tr (if (and (pairp ti) (pairp (cdr ti)) (xa-be-a64-leaf-gpr-p (nth 1 ti))) (nth 1 ti) nil))
+         (span (cond
+                 ((not (and tr (or (equal ecc "ls") (equal ecc "lo") (equal ecc "cc")))) nil)
+                 ((and (eq op 'cmp-i) (numberp (nth 2 ti)) (fx>= (nth 2 ti) 0) (fx<= (nth 2 ti) 4095)) (nth 2 ti))
+                 ((and (eq op 'cmp-i12) (numberp (nth 2 ti)) (fx>= (nth 2 ti) 1) (fx<= (nth 2 ti) 4095)) (fx* (nth 2 ti) 4096))
+                 ((and (eq op 'cmp-r) (xa-be-a64-leaf-gpr-p (nth 2 ti)) (not (equal (nth 2 ti) tr)))
+                  (xa-be-a64-leaf-imm-word code (fx- q 1) (nth 2 ti) nil))
+                 (t nil)))
+         (hiu
+           (cond
+             ((null span) -1)
+             ((equal ecc "ls") span)
+             (t (- span 1))))
+         (sd (if (and (>= hiu 0) (<= hiu 4611686018427387904) (xa-be-a64-leaf-no-write-in code (fx+ q 1) p tr))
+               (xa-be-a64-leaf-sub-def code (fx- q 1) tr) nil)))
+    (if (null sd)
+      nil
+      (let ((qd (nth 0 sd)) (src (nth 1 sd)))
+        (if (fx>= src 0)
+          (and (xa-be-a64-leaf-no-write-in code (fx+ qd 1) p src)
+               (xa-be-a64-leaf-same-val-p code (fx- p 1) src cur))
+          (and (not (equal tr cur))
+               (xa-be-a64-leaf-no-write-in code qd p cur)
+               (xa-be-a64-leaf-same-val-p code (fx- qd 1) tr cur)))))))
+
 ;; True when reaching NZCV chain ending before `p` under condition `cc` (satisfied when `taken-p`, else falsified)
-;; proves 64-bit `cur != 0` at `p`: handles direct `cmp-i`/`cmn-i`/`cmp-r xzr` (with straight-line copy alias via
-;; `same-val-p`) AND peephole-fused `ccmp-i` chains (`cmp x0, #0; ccmp x1, #0, #4, gt; b.le exit` -> on fallthrough,
-;; `nzcv=4` satisfies `"le"`, proving BOTH `x1 > 0` AND `gt` held on `cmp x0, #0` -> `x0 > 0`).
+;; proves 64-bit `cur != 0` at `p`: handles direct `cmp-i`/`cmn-i`/`cmp-r xzr`, peephole-fused `ccmp-i` chains,
+;; and fused unsigned range checks `sub-i tr, cur, #lo; cmp tr, #span; b.hi/b.ls`.
 (def- xa-be-a64-leaf-nz-at-p (code p cc taken-p cur fuel)
   (if (fx<= fuel 0)
     nil
@@ -688,11 +732,12 @@
                       (xa-be-a64-leaf-nz-at-p code q cc1 t cur (fx- fuel 1))))
              nil)))
         (t
-         (let ((tr (xa-be-a64-leaf-cmp-reg ti)))
-           (and tr
-                (xa-be-a64-leaf-no-write-in code (fx+ q 1) p tr)
-                (xa-be-a64-leaf-nz-bcond-p ti cc taken-p tr)
-                (xa-be-a64-leaf-same-val-p code (fx- p 1) tr cur))))))))
+         (or (let ((tr (xa-be-a64-leaf-cmp-reg ti)))
+               (and tr
+                    (xa-be-a64-leaf-no-write-in code (fx+ q 1) p tr)
+                    (xa-be-a64-leaf-nz-bcond-p ti cc taken-p tr)
+                    (xa-be-a64-leaf-same-val-p code (fx- p 1) tr cur)))
+             (xa-be-a64-leaf-nz-urange-p code p q ti cc taken-p cur)))))))
 
 ;; True when AArch64 `test-ins` feeding `bcond cc` (taken when `taken-p`, else fallthrough) proves 64-bit `cur != 0`:
 ;; `cmp-i`/`cmp-i12`/`cmp-r cur xzr`, `cmn-i`/`cmn-i12` (comparing against negative immediate), or `cmp-r xzr cur`.
