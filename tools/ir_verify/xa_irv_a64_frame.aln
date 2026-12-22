@@ -504,7 +504,7 @@
          ((xav-a64-forged-val-p st) (cat fn-name "@" (str idx) ": forged tagged constant in x0 passed to " tgt))
          (t "")))
       ((and (fx>= (len tgt) 10) (string-eq-at tgt 0 "rt_otel_"))
-       (let* ((ar (xav-amir-rt-arity-otel tgt))
+       (let* ((ar (let ((k (xav-amir-rt-arity-otel tgt))) (if (fx< k 0) 8 k)))
               (bad (if (fx<= ar 0) 0 (fxand pm8 (fx- (fxshl 1 ar) 1)))))
          (cond
            ((not (fx= bad 0)) (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))

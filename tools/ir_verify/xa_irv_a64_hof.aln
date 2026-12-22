@@ -1813,20 +1813,23 @@
          (kw (fxand (fxxor wmask 65535) 65535))
          (ct (fxand t0 kw))
          (cu (fxand u0 kw))
-         (s1 (xav-amir-utv-step-slots ins op mkind base disp width rsp framed fpm u0 s0)))
+         (s1 (if (and (fx= s0 0) (not (fx= op 3)) (not (fx= op 142))) 0
+               (xav-amir-utv-step-slots ins op mkind base disp width rsp framed fpm u0 s0))))
     (bind (t1 u1)
       (case op
         (1 (let ((db (xav-bitm (xav-i1 ins))) (sb (xav-bitm (xav-i2 ins))))
              (values (if (fx= (fxand t0 sb) 0) ct (fxor ct db))
                      (if (fx= (fxand u0 sb) 0) cu (fxor cu db)))))
-        (2 (let* ((d (xav-i1 ins)) (b (xav-i2 ins)) (off (xav-i3 ins))
-                  (be (xav-fp-base-ea b rsp framed fpm))
-                  (ok (and (null (xav-fpm-tc-prov fpm b))
-                           framed (numberp be)
-                           (let ((roff (fx+ (fx+ be off) 8)))
-                             (and (fx= (fxand roff 7) 0) (fx<= roff -16) (fx>= roff -232)
-                                  (not (fx= (fxand s0 (xav-bit (fxshr (fx- -16 roff) 3))) 0)))))))
-             (values ct (if ok (fxor cu (xav-bitm d)) cu))))
+        (2 (if (or (fx= s0 0) (not framed))
+             (values ct cu)
+             (let* ((d (xav-i1 ins)) (b (xav-i2 ins)) (off (xav-i3 ins))
+                    (be (xav-fp-base-ea b rsp framed fpm))
+                    (ok (and (null (xav-fpm-tc-prov fpm b)) (numberp be)
+                             (let ((roff (fx+ (fx+ be off) 8)))
+                               (and (fx= (fxand roff 7) 0) (fx<= roff -16) (fx>= roff -232)
+                                    (not (fx= (fxand s0 (xav-bit (fxshr (fx- -16 roff) 3)))
+                                              0)))))))
+               (values ct (if ok (fxor cu (xav-bitm d)) cu)))))
         (4 (let ((imm (xav-i2 ins)))
              (values ct (if (or (equal imm 7) (and (fixnump imm) (fx= (fxand imm 7) 0))) (fxor cu (xav-bitm (xav-i1 ins))) cu))))
         (11 (let ((d (xav-i1 ins)) (imm (xav-i2 ins)))
@@ -1865,18 +1868,22 @@
       (let ((w1 (fxor (fxand t1 65487) (fxor (fxshl (fxand u1 65487) 16) (fxshl (fxand s1 268435455) 32)))))
         (if (and (eq fpm-out fpm) (fx= w1 w0)) fpm-out (xav-fpm-t2-put fpm-out w1))))))
 
-;; Advance packed `fpm[45]` (`t2 | (utv << 16) | (utv_slots << 32)`) across a call: keeps callee-saved `keep-m` GPRs,
-;; preserves `utv_slots`, sets `t2`/`utv` bit 0 on `rt_b_strbuf_to_str`, and sets `utv` on exact `val` return lanes `ret-u`.
-(def xav-amir-t2-step-call ((keep-m i64) tgt (ret-u i64) (fpm-in xai-fp-map) (fpm-out xai-fp-map)) -> xai-fp-map
-  (let* ((w0 (xav-fpm-t2-raw fpm-in))
+;; Advance `fpm[45]`, `nz`, `hp` across a call (6 GPR args) and clear transient keys 43/44.
+(def xav-amir-t2-step-call ((keep-m i64) tgt (is-t2 bool) (ret-u i64)
+                            (fpm-in xai-fp-map) (nfpm0 xai-fp-map)) -> xai-fp-map
+  (let* ((fpm-out (xav-amir-nz-step-call keep-m fpm-in
+                    (xav-amir-hp-step-call tgt fpm-in nfpm0)))
+         (w0 (xav-fpm-t2-raw fpm-in))
          (t0 (fxand w0 65535))
          (u0 (fxand (fxshr w0 16) 65535))
          (s0 (fxand (fxshr w0 32) 268435455))
-         (is-sbs (equal tgt "rt_b_strbuf_to_str"))
-         (t1 (fxor (fxand t0 keep-m) (if is-sbs 1 0)))
-         (u1 (fxor (fxand u0 keep-m) (fxor ret-u (if is-sbs 1 0))))
-         (w1 (fxor (fxand t1 65487) (fxor (fxshl (fxand u1 65487) 16) (fxshl s0 32)))))
-    (if (and (eq fpm-out fpm-in) (fx= w1 w0)) fpm-out (xav-fpm-t2-put fpm-out w1))))
+         (b0 (if is-t2 1 0))
+         (t1 (fxor (fxand t0 keep-m) b0))
+         (u1 (fxor (fxand u0 keep-m) (fxor ret-u b0)))
+         (w1 (fxor (fxand t1 65487) (fxor (fxshl (fxand u1 65487) 16) (fxshl s0 32))))
+         (f1 (if (and (eq fpm-out fpm-in) (fx= w1 w0)) fpm-out (xav-fpm-t2-put fpm-out w1)))
+         (f2 (if (has f1 43) (del f1 43) f1)))
+    (if (has f2 44) (del f2 44) f2)))
 
 ;; Extended `xav-a64-sa-call-ret-sh` also propagating caller shifted inputs (`sp-off[395]`), `sv[0]` bit 53/54/55/56
 ;; (`x0-gpr-in-sh`, `tc-in-sh`, `x0-tc-in-sh`, `tc-to-tc-sh`) across indirect calls (`not dir-p`), gating ONLY the GPR
@@ -2735,7 +2742,8 @@
                     (v0 (fxand (fxshr st 16) 65535))
                     (obs (fxor (fxand t0 966) (fxshl (fxand v0 966) 16)))
                     (km (if (equal tgt "rt_x64_wr_slow") 62463 49160))
-                    (ret-s (if (equal tgt "rt_b_strbuf_to_str") 1 0))
+                    (rreq (xav-amir-rt-t2-req tgt))
+                    (ret-s (if (and (fx>= rreq 0) (fx= (fxand v0 rreq) rreq)) 1 0))
                     (nst (fxor (fxor (fxand t0 km) ret-s) (fxshl (fxor (fxand v0 km) ret-s) 16))))
                (if (and (stringp tgt) (has elig tgt))
                  (bind (c1 qb1 inq1) (xav-fxpar-shrink tgt obs cand has-ec qb inq)
@@ -2855,13 +2863,13 @@
            (xav-strpar-mod-wl qf1 qb1 inq2 fmap icache edges elig val-m code-lbls has-ec c1
              (if (pairp lts) (put live-e u lts) (del live-e u)) (fx- steps 1))))))))
 
-;; Compute MIR-verified interprocedural tag-2 string & unshifted tagged-val parameter masks (`t2 | (utv << 16)`,
-;; subset of `966 | (966 << 16)`) for x86-64 functions: eligible internal callees keep the caller-shrunk `utv` mask,
-;; and absent AIR-L fails closed to `(map)` (zero unproven `utv` provenance on SysV argument GPRs).
-(def xav-amir-compute-strpar ((fents list) (raw-fns list) (icache map) lmod (code-lbls xai-str-set)) -> xai-str-int-map
-  (let ((afns (if (pairp lmod) (xav-t2-lmod-funcs lmod) nil)))
-    (if (or (null fents) (null afns))
-      (map)
+;; Compute MIR-verified interprocedural tag-2 string & unshifted tagged-val parameter masks.
+(def xav-amir-compute-strpar ((fents list) (raw-fns list) (icache map) lmod
+                              (code-lbls xai-str-set)) -> any
+  (xav-amir-merge-strret fents
+    (let ((afns (if (pairp lmod) (xav-t2-lmod-funcs lmod) nil)))
+      (if (or (null fents) (null afns))
+        (map)
       (let* ((known (xav-list-fold (lambda ((m xai-str-set) fe) -> xai-str-set
                                      (if (and (pairp fe) (stringp (nth 0 fe))) (put m (nth 0 fe) t) m))
                       (map) fents))
@@ -2916,4 +2924,4 @@
                                               (t 0)))
                                        (w (fxor t2 (fxshl utv 16))))
                                   (if (fx= w 0) m (put m k w))))
-                      (map) val-m)))))))))))
+                      (map) val-m))))))))))))
