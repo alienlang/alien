@@ -447,19 +447,34 @@
     (reverse acc)
     (core-objs wd t0 (cdr us) (cons (art wd t0 (cat (car us) ".o")) acc))))
 
+;; True when Touch harness h is a Pure-Alien FFI suite linked with touch_test_abi.c.
+(def- touch-aln-harness-p ((h str)) -> bool
+  (or (equal h "test_wave1b_core") (equal h "test_ui_v1_core")))
+
+;; Compile job for one Pure-Alien Touch harness object (shared across sanitizer tiers).
+(def- touch-aln-spec ((wd str) (h str)) -> any !exec
+  (vec (cat "touch " h ".o build")
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io" "-O2"
+             "--file" (cat "tests/touch/" h ".aln") "--out-obj" (sh/path-join wd (cat "touch_" h ".o")))
+       nil nil 300))
+
 ;; Link jobs of one tier: each Touch harness against the tier's prebuilt core objects.
 (def- link-specs ((wd str) (t0 Tier) (hs (list (list str))) (acc (list any))) -> (list any)
   (if (null hs)
     (reverse acc)
-    (let ((h (car (car hs))))
+    (let* ((h (car (car hs)))
+           (aln-p (touch-aln-harness-p h))
+           (extra (if (equal h "test_wave1b_core") (list "-DAM_TEST_WITH_PTHREAD") nil))
+           (srcs (if aln-p
+                   (list (sh/path-join wd (cat "touch_" h ".o")) "tests/touch/touch_test_abi.c")
+                   (list (cat "tests/touch/" h ".c")))))
       (link-specs wd t0 (cdr hs)
         (cons (vec (cat (tier-name t0) " touch " h " build")
                    (append (tier-base t0)
-                           (cons "-Iext/touch/core"
-                                 (cons "-pthread"
-                                       (cons (cat "tests/touch/" h ".c")
-                                             (append (core-objs wd t0 (touch-core) nil)
-                                                     (list "-o" (art wd t0 h)))))))
+                           (append (cons "-Iext/touch/core" (cons "-pthread" extra))
+                                   (append srcs
+                                           (append (core-objs wd t0 (touch-core) nil)
+                                                   (list "-lm" "-o" (art wd t0 h))))))
                    nil nil 300)
               acc)))))
 
@@ -780,7 +795,10 @@
                                (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd)
                                (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd)
                                (cons (mlm-rt-fenv-spec wd) (cons (mlm-rt-vision-spec wd)
-                               (cons (mlm-rt-speech-spec wd) (tier-jobs wd tiers 'compile nil))))))))))))))))))))
+                               (cons (mlm-rt-speech-spec wd)
+                               (cons (touch-aln-spec wd "test_wave1b_core")
+                               (cons (touch-aln-spec wd "test_ui_v1_core")
+                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
