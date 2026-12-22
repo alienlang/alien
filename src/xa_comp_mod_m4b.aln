@@ -1544,10 +1544,11 @@
 ;; Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 (def xa-air-m4b-worker-cmod (mod prof)
   (let* ((o2-p (xa-cmod-o2-p mod))
-         (otel-p (xa-cmod-otel-p mod)) (pgo (xa-cmod-pgo mod))
+         (otel-p (xa-cmod-otel-p mod)) (pgo (xa-cmod-pgo mod)) (host-p (xa-cmod-compiler-host-p mod))
          (wcf0 (if otel-p (xa-cflags-put12 nil 0 t nil) nil))
-         (wcf (if pgo (xa-cflags-put13 wcf0 0 pgo nil) wcf0))
-         (o2-slot (if (or otel-p pgo) (list o2-p nil nil wcf nil nil) o2-p))
+         (wcf1 (if pgo (xa-cflags-put13 wcf0 0 pgo nil) wcf0))
+         (wcf (if host-p (xa-cflags-put14 wcf1 0 t nil) wcf1))
+         (o2-slot (if (or otel-p pgo host-p) (list o2-p nil nil wcf nil nil) o2-p))
          (w (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
               nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
               nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
