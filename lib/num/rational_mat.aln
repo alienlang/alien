@@ -1,0 +1,589 @@
+;;; num.rational_mat -- exact rational linear algebra over num.rational.
+;;; Determinants, linear solves and inverses run Bareiss fraction-free elimination on rows scaled to integers
+;;; (every division is exact, entries stay bounded by Hadamard's bound), with back substitution in canonical
+;;; rationals; rat-mat-rref is Gauss-Jordan over Rat. Ill-conditioned systems such as Hilbert matrices are
+;;; solved with zero rounding error. Dimensions are checked against MatLimits before any allocation; before an
+;;; elimination starts, Hadamard's bound on the minors of the integer-scaled rows gives the largest entry it can
+;;; produce and the arithmetic it needs, and either past MatLimits' digit limit or the work budget (about a
+;;; second) is an Err. A singular or ill-shaped input is an (Err "rational: ..."). Pure (--caps none --strict-types).
+(module num.rational_mat
+  (import result :as r)
+  (import num.rational :as q)
+  (export RatMat ratmat-rows ratmat-cols MatLimits matlimits-max-digits mat-limits mat-limits-default rat-mat-from-rows rat-mat-ref
+          rat-mat-row rat-mat-to-rows rat-mat-identity rat-mat-hilbert rat-mat-mul rat-mat-vec rat-mat-add
+          rat-mat-sub rat-mat-scale rat-mat-transpose rat-mat-eq rat-vec-eq rat-mat-det rat-mat-solve rat-mat-inv
+          rat-mat-rref rat-mat-rank)
+
+  ;; A rows x cols matrix of canonical rationals in row-major order.
+  (struct RatMat (rows i64) (cols i64) (cells (vec q/Rat)))
+
+  ;; Bounds checked before work grows: largest dimension, largest cell count and the most decimal digits any
+  ;; entry produced by an elimination may have.
+  (struct MatLimits (max-dim i64) (max-cells i64) (max-digits i64))
+
+  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs) body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
+                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
+  ;; Limits brought into range (dimension 1..4096, cells 1..16M, digits 16..1M).
+  (def mat-limits ((max-dim i64) (max-cells i64) (max-digits i64)) -> MatLimits
+    (make-matlimits (if (fx< max-dim 1) 1 (if (fx> max-dim 4096) 4096 max-dim))
+                    (if (fx< max-cells 1) 1 (if (fx> max-cells 16777216) 16777216 max-cells))
+                    (if (fx< max-digits 16) 16 (if (fx> max-digits 1000000) 1000000 max-digits))))
+
+  ;; Default limits: dimensions up to 512, 65,536 cells and 20,000-digit entries.
+  (def mat-limits-default () -> MatLimits (make-matlimits 512 65536 20000))
+
+  ;; The arithmetic one elimination may spend, in products of 9-digit words (about a second).
+  (def- work-budget () -> int 300000000)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Construction and access
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when every row of xs has length n.
+  (def- rect-p ((xs (list (list q/Rat))) (n i64)) -> bool
+    (or (null xs) (and (fx= (length (car xs)) n) (rect-p (cdr xs) n))))
+
+  ;; Fill row cells into flat !vec from index k.
+  (def- fill-row-list ((xs (list q/Rat)) (k i64) (out (!vec q/Rat))) -> (!vec q/Rat)
+    (if (null xs) out (fill-row-list (cdr xs) (fx+ k 1) (put out k (car xs)))))
+
+  ;; Fill list of equal-length rows into flat !vec.
+  (def- fill-rows-list ((rows (list (list q/Rat))) (n i64) (off i64) (out (!vec q/Rat))) -> (vec q/Rat)
+    (if (null rows) out (fill-rows-list (cdr rows) n (fx+ off n) (fill-row-list (car rows) off out))))
+
+  ;; A matrix from a list of equal-length rows; Err when ragged, empty or past the limits.
+  (def rat-mat-from-rows ((lim MatLimits) (rows (list (list q/Rat)))) -> (r/Result RatMat str)
+    (let ((m (length rows)))
+      (cond
+        ((or (fx= m 0) (null (car rows))) (r/Err "rational: matrix must be non-empty"))
+        ((fx> m (matlimits-max-dim lim)) (r/Err "rational: limit: too many rows"))
+        (t (let ((n (length (car rows))))
+             (cond
+               ((fx> n (matlimits-max-dim lim)) (r/Err "rational: limit: too many columns"))
+               ((fx> (fx* m n) (matlimits-max-cells lim)) (r/Err "rational: limit: too many cells"))
+               ((not (rect-p rows n)) (r/Err "rational: matrix rows must have equal length"))
+               (t (r/Ok (make-ratmat m n (fill-rows-list rows n 0 (vec-make (fx* m n) (q/rat-zero))))))))))))
+
+  ;; The entry at row i, column j (0 when out of range).
+  (def rat-mat-ref ((a RatMat) (i i64) (j i64)) -> q/Rat
+    (if (or (fx< i 0) (fx< j 0) (fx>= i (ratmat-rows a)) (fx>= j (ratmat-cols a))) (q/rat-zero)
+      (vec-ref (ratmat-cells a) (fx+ (fx* i (ratmat-cols a)) j))))
+
+  ;; Builds a list of k canonical zeros for out-of-range row queries (matching rat-mat-ref).
+  (def- zero-row ((k i64) (acc (list q/Rat))) -> (list q/Rat)
+    (if (fx<= k 0) acc (zero-row (fx- k 1) (cons (q/rat-zero) acc))))
+
+  ;; Row i as a list (returns a zero row when i is out of range, matching rat-mat-ref).
+  (def rat-mat-row ((a RatMat) (i i64)) -> (list q/Rat)
+    (let ((c (ratmat-cols a)))
+      (if (or (fx< i 0) (fx>= i (ratmat-rows a)))
+        (zero-row c nil)
+        (row-loop (ratmat-cells a) (fx* i c) (fx- c 1) nil))))
+
+  ;; Collects row i from column j down to 0 directly from flat cells.
+  (def- row-loop ((cells (vec q/Rat)) (off i64) (j i64) (acc (list q/Rat))) -> (list q/Rat)
+    (if (fx< j 0) acc (row-loop cells off (fx- j 1) (cons (vec-ref cells (fx+ off j)) acc))))
+
+  ;; The rows as lists.
+  (def rat-mat-to-rows ((a RatMat)) -> (list (list q/Rat)) (rows-loop a (fx- (ratmat-rows a) 1) nil))
+
+  ;; Collects rows from i down to 0.
+  (def- rows-loop ((a RatMat) (i i64) (acc (list (list q/Rat)))) -> (list (list q/Rat))
+    (if (fx< i 0) acc (rows-loop a (fx- i 1) (cons (rat-mat-row a i) acc))))
+
+  ;; True when a size is within the limits.
+  (def- size-ok ((lim MatLimits) (m i64) (n i64)) -> bool
+    (and (fx>= m 1) (fx>= n 1) (fx<= m (matlimits-max-dim lim)) (fx<= n (matlimits-max-dim lim))
+         (fx<= (fx* m n) (matlimits-max-cells lim))))
+
+  ;; Fill diagonal entries of an n x n identity matrix in place.
+  (def- fill-ident ((n i64) (i i64) (one q/Rat) (out (!vec q/Rat))) -> (vec q/Rat)
+    (if (fx>= i n) out (fill-ident n (fx+ i 1) one (put out (fx* i (fx+ n 1)) one))))
+
+  ;; The n x n identity.
+  (def rat-mat-identity ((lim MatLimits) (n i64)) -> (r/Result RatMat str)
+    (if (not (size-ok lim n n)) (r/Err "rational: limit: bad dimension")
+      (r/Ok (make-ratmat n n (fill-ident n 0 (q/rat-one) (vec-make (fx* n n) (q/rat-zero)))))))
+
+  ;; Fill n x n Hilbert entries H[i][j] = 1 / (i + j + 1) directly into flat !vec.
+  (def- fill-hilbert ((n i64) (i i64) (j i64) (out (!vec q/Rat))) -> (vec q/Rat)
+    (cond
+      ((fx>= i n) out)
+      ((fx>= j n) (fill-hilbert n (fx+ i 1) 0 out))
+      (t (let ((v (match (q/rat-make 1 (fx+ (fx+ i j) 1)) ((r/Ok x) x) ((r/Err _e) (q/rat-zero)))))
+           (fill-hilbert n i (fx+ j 1) (put out (fx+ (fx* i n) j) v))))))
+
+  ;; The n x n Hilbert matrix H[i][j] = 1 / (i + j + 1).
+  (def rat-mat-hilbert ((lim MatLimits) (n i64)) -> (r/Result RatMat str)
+    (if (not (size-ok lim n n)) (r/Err "rational: limit: bad dimension")
+      (r/Ok (make-ratmat n n (fill-hilbert n 0 0 (vec-make (fx* n n) (q/rat-zero)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Elementwise and product operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when either numerator or denominator of v exceeds dcap decimal digits.
+  (def- rat-digits-over ((v q/Rat) (dcap i64)) -> bool
+    (or (q/idigits-over (q/rat-num v) dcap) (q/idigits-over (q/rat-den v) dcap)))
+
+  ;; The dot product of row i of a and column j of b over k = 0 .. mid-1, enforcing max-digits.
+  (def- dot ((ac (vec q/Rat)) (bc (vec q/Rat)) (aoff i64) (bcols i64) (j i64) (k i64) (mid i64)
+             (dcap i64) (acc q/Rat)) -> (r/Result q/Rat str)
+    (if (fx>= k mid) (r/Ok acc)
+      (let ((p (q/rat-mul (vec-ref ac (fx+ aoff k)) (vec-ref bc (fx+ (fx* k bcols) j)))))
+        (if (rat-digits-over p dcap)
+          (r/Err "rational: limit: product exceeds the digit limit")
+          (let ((s (q/rat-add acc p)))
+            (if (rat-digits-over s dcap)
+              (r/Err "rational: limit: product exceeds the digit limit")
+              (dot ac bc aoff bcols j (fx+ k 1) mid dcap s)))))))
+
+  ;; Fill matrix product a * b into flat !vec, returning Err if any intermediate or final entry exceeds dcap digits.
+  (def- mul-loop ((ac (vec q/Rat)) (bc (vec q/Rat)) (ar i64) (mid i64) (bc0 i64) (i i64) (j i64)
+                  (dcap i64) (out (!vec q/Rat))) -> (r/Result (vec q/Rat) str)
+    (cond
+      ((fx>= i ar) (r/Ok out))
+      ((fx>= j bc0) (mul-loop ac bc ar mid bc0 (fx+ i 1) 0 dcap out))
+      (t (ok-let ((v (dot ac bc (fx* i mid) bc0 j 0 mid dcap (q/rat-zero))))
+           (mul-loop ac bc ar mid bc0 i (fx+ j 1) dcap (put out (fx+ (fx* i bc0) j) v))))))
+
+  ;; a * b; Err on mismatched shapes or a product past the limits.
+  (def rat-mat-mul ((lim MatLimits) (a RatMat) (b RatMat)) -> (r/Result RatMat str)
+    (let ((ar (ratmat-rows a)) (ac (ratmat-cols a)) (br (ratmat-rows b)) (bc (ratmat-cols b)))
+      (cond
+        ((not (fx= ac br)) (r/Err "rational: matrix shapes do not match"))
+        ((not (size-ok lim ar bc)) (r/Err "rational: limit: product too large"))
+        (t (ok-let ((cells (mul-loop (ratmat-cells a) (ratmat-cells b) ar ac bc 0 0 (matlimits-max-digits lim)
+                             (vec-make (fx* ar bc) (q/rat-zero)))))
+             (r/Ok (make-ratmat ar bc cells)))))))
+
+  ;; a * x for a column vector x; Err on a length mismatch.
+  (def rat-mat-vec ((a RatMat) (x (list q/Rat))) -> (r/Result (list q/Rat) str)
+    (if (not (fx= (length x) (ratmat-cols a))) (r/Err "rational: vector length does not match")
+      (r/Ok (mv-loop (ratmat-cells a) (ratmat-cols a) (apply vec x) (fx- (ratmat-rows a) 1) nil))))
+
+  ;; Row-by-row products from row i down to 0.
+  (def- mv-loop ((ac (vec q/Rat)) (cols i64) (x (vec q/Rat)) (i i64) (acc (list q/Rat))) -> (list q/Rat)
+    (if (fx< i 0) acc (mv-loop ac cols x (fx- i 1) (cons (mv-dot ac (fx* i cols) x 0 cols (q/rat-zero)) acc))))
+
+  ;; Row i of a dotted with x.
+  (def- mv-dot ((ac (vec q/Rat)) (off i64) (x (vec q/Rat)) (k i64) (cols i64) (acc q/Rat)) -> q/Rat
+    (if (fx>= k cols) acc (mv-dot ac off x (fx+ k 1) cols (q/rat-add acc (q/rat-mul (vec-ref ac (fx+ off k)) (vec-ref x k))))))
+
+  ;; True when a and b have the same shape.
+  (def- same-shape ((a RatMat) (b RatMat)) -> bool
+    (and (fx= (ratmat-rows a) (ratmat-rows b)) (fx= (ratmat-cols a) (ratmat-cols b))))
+
+  ;; Elementwise add/sub into flat !vec.
+  (def- elem-add-loop ((ac (vec q/Rat)) (bc (vec q/Rat)) (k i64) (n i64) (sub? bool) (out (!vec q/Rat))) -> (vec q/Rat)
+    (if (fx>= k n) out
+      (let ((v (if sub? (q/rat-sub (vec-ref ac k) (vec-ref bc k)) (q/rat-add (vec-ref ac k) (vec-ref bc k)))))
+        (elem-add-loop ac bc (fx+ k 1) n sub? (put out k v)))))
+
+  ;; a + b; Err on mismatched shapes.
+  (def rat-mat-add ((a RatMat) (b RatMat)) -> (r/Result RatMat str)
+    (if (not (same-shape a b)) (r/Err "rational: matrix shapes do not match")
+      (let* ((r0 (ratmat-rows a)) (c0 (ratmat-cols a)) (n (fx* r0 c0)))
+        (r/Ok (make-ratmat r0 c0 (elem-add-loop (ratmat-cells a) (ratmat-cells b) 0 n nil (vec-make n (q/rat-zero))))))))
+
+  ;; a - b; Err on mismatched shapes.
+  (def rat-mat-sub ((a RatMat) (b RatMat)) -> (r/Result RatMat str)
+    (if (not (same-shape a b)) (r/Err "rational: matrix shapes do not match")
+      (let* ((r0 (ratmat-rows a)) (c0 (ratmat-cols a)) (n (fx* r0 c0)))
+        (r/Ok (make-ratmat r0 c0 (elem-add-loop (ratmat-cells a) (ratmat-cells b) 0 n t (vec-make n (q/rat-zero))))))))
+
+  ;; Elementwise scale loop into flat !vec.
+  (def- scale-loop ((s q/Rat) (ac (vec q/Rat)) (k i64) (n i64) (out (!vec q/Rat))) -> (vec q/Rat)
+    (if (fx>= k n) out (scale-loop s ac (fx+ k 1) n (put out k (q/rat-mul s (vec-ref ac k))))))
+
+  ;; s * a.
+  (def rat-mat-scale ((s q/Rat) (a RatMat)) -> RatMat
+    (let* ((r0 (ratmat-rows a)) (c0 (ratmat-cols a)) (n (fx* r0 c0)))
+      (make-ratmat r0 c0 (scale-loop s (ratmat-cells a) 0 n (vec-make n (q/rat-zero))))))
+
+  ;; Transpose loop into flat !vec.
+  (def- transpose-loop ((ac (vec q/Rat)) (r0 i64) (c0 i64) (i i64) (j i64) (out (!vec q/Rat))) -> (vec q/Rat)
+    (cond
+      ((fx>= i r0) out)
+      ((fx>= j c0) (transpose-loop ac r0 c0 (fx+ i 1) 0 out))
+      (t (transpose-loop ac r0 c0 i (fx+ j 1) (put out (fx+ (fx* j r0) i) (vec-ref ac (fx+ (fx* i c0) j)))))))
+
+  ;; The transpose.
+  (def rat-mat-transpose ((a RatMat)) -> RatMat
+    (let ((r0 (ratmat-rows a)) (c0 (ratmat-cols a)))
+      (make-ratmat c0 r0 (transpose-loop (ratmat-cells a) r0 c0 0 0 (vec-make (fx* r0 c0) (q/rat-zero))))))
+
+  ;; Exact equality of shape and entries.
+  (def rat-mat-eq ((a RatMat) (b RatMat)) -> bool
+    (and (same-shape a b) (cells-eq (ratmat-cells a) (ratmat-cells b) 0)))
+
+  ;; Entrywise equality from index k.
+  (def- cells-eq ((x (vec q/Rat)) (y (vec q/Rat)) (k i64)) -> bool
+    (or (fx>= k (vec-len x)) (and (q/rat-eq (vec-ref x k) (vec-ref y k)) (cells-eq x y (fx+ k 1)))))
+
+  ;; Exact equality of two vectors.
+  (def rat-vec-eq ((x (list q/Rat)) (y (list q/Rat))) -> bool
+    (cond ((null x) (null y)) ((null y) nil) (t (and (q/rat-eq (car x) (car y)) (rat-vec-eq (cdr x) (cdr y))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Flat in-place Bareiss fraction-free elimination
+  ;; ---------------------------------------------------------------------------
+
+  ;; Largest initial integer-matrix entry digit count that can pass elim-check-flat for k steps, or -1 if none.
+  (def- elim-dcap ((ml MatLimits) (k i64)) -> i64
+    (fx- (fx- (fx/ (matlimits-max-digits ml) k) (q/rat-digits k)) 1))
+
+  ;; Digit-bounded LCM step for one non-zero entry e=(num/den): returns (values acc2 dmin2) with acc2=0 on limit hit.
+  (def- lcm-step-cap ((e q/Rat) (acc int) (dmin int) (dcap i64) (lcap i64) (l-is-entry bool)) -> (values int int)
+    (let ((num (q/rat-num e)))
+      (cond
+        ((= num 0) (values acc dmin))
+        ((fx> (q/idigits num) dcap) (values 0 dmin))
+        (t
+         (let ((d (q/rat-den e)))
+           (cond
+             ((= d 1)
+              (if (and (not (= acc 1)) (fx> (q/idigits acc) dcap)) (values 0 1) (values acc 1)))
+             ((= dmin 0)
+              (let ((dd (q/idigits d)))
+                (if (or (and l-is-entry (fx> dd dcap)) (and (fx> lcap 0) (fx> dd lcap)))
+                  (values 0 d)
+                  (values d d))))
+             (t
+              (let* ((dmin2 (if (< d dmin) d dmin))
+                     (g (q/igcd acc d))
+                     (q (/ d g)))
+                (if (= q 1)
+                  (if (and (< d dmin) (fx> (q/idigits (/ acc dmin2)) dcap)) (values 0 dmin2) (values acc dmin2))
+                  (let* ((da (q/idigits acc)) (dq (q/idigits q)) (dm (q/idigits dmin2)))
+                    (cond
+                      ((and l-is-entry (fx>= (fx- (fx+ da dq) 2) dcap)) (values 0 dmin2))
+                      ((and (fx> lcap 0) (fx>= (fx- (fx+ da dq) 2) lcap)) (values 0 dmin2))
+                      ((fx>= (fx- (fx+ da dq) (fx+ dm 2)) dcap) (values 0 dmin2))
+                      (t (let* ((acc2 (* acc q)) (da2 (q/idigits acc2)))
+                           (if (or (and l-is-entry (fx> da2 dcap)) (and (fx> lcap 0) (fx> da2 lcap)))
+                             (values 0 dmin2)
+                             (values acc2 dmin2)))))))))))))))
+
+  ;; LCM of denominators across cells[off..off+cols), aborting with 0 before any BigInt exceeds the digit caps.
+  (def- cell-row-lcm-cap ((cells (vec q/Rat)) (off i64) (j i64) (cols i64) (acc int) (dmin int)
+                          (dcap i64) (lcap i64) (l-is-entry bool)) -> (values int int)
+    (if (fx>= j cols)
+      (values acc dmin)
+      (bind ((acc2 int) (dmin2 int))
+        (lcm-step-cap (vec-ref cells (fx+ off j)) acc dmin dcap lcap l-is-entry)
+        (if (= acc2 0)
+          (values 0 dmin2)
+          (cell-row-lcm-cap cells off (fx+ j 1) cols acc2 dmin2 dcap lcap l-is-entry)))))
+
+  ;; Scale row i of cells[aoff..aoff+acols) by l into mat[doff..doff+acols), returning empty vec if any entry > dcap.
+  (def- scale-row-into-cap ((cells (vec q/Rat)) (aoff i64) (doff i64) (j i64) (acols i64) (l int)
+                            (dcap i64) (mat (!vec int))) -> (!vec int)
+    (if (fx>= j acols)
+      mat
+      (let* ((e (vec-ref cells (fx+ aoff j)))
+             (v (if (= l 1) (q/rat-num e) (* (q/rat-num e) (/ l (q/rat-den e))))))
+        (if (fx> (q/idigits v) dcap)
+          (vec-make 0 0)
+          (scale-row-into-cap cells aoff doff (fx+ j 1) acols l dcap (put mat (fx+ doff j) v))))))
+
+  ;; Scale all rows of a into flat integer matrix mat[0..rows*cols), storing sprod in mat[rows*cols] when need-sprod.
+  ;; Returns an empty vec before huge LCM/sprod/scaling work when entries or sprod cannot fit within MatLimits.
+  (def- build-int-mat-cap ((cells (vec q/Rat)) (rows i64) (cols i64) (i i64) (sprod int) (dcap i64)
+                           (lcap i64) (need-sprod bool) (mat (!vec int))) -> (!vec int)
+    (if (fx>= i rows)
+      (put mat (fx* rows cols) sprod)
+      (let ((off (fx* i cols)))
+        (bind ((l int) (_dm int)) (cell-row-lcm-cap cells off 0 cols 1 0 dcap lcap nil)
+          (if (= l 0)
+            (vec-make 0 0)
+            (let ((sprod2 (if (not need-sprod)
+                            1
+                            (let ((ds (q/idigits sprod)) (dl (q/idigits l)))
+                              (if (fx>= (fx- (fx+ ds dl) 2) lcap)
+                                0
+                                (let ((p (* sprod l))) (if (fx> (q/idigits p) lcap) 0 p)))))))
+              (if (= sprod2 0)
+                (vec-make 0 0)
+                (let (((m1 (!vec int)) (scale-row-into-cap cells off off 0 cols l dcap mat)))
+                  (if (fx= (vec-len m1) 0)
+                    m1
+                    (build-int-mat-cap cells rows cols (fx+ i 1) sprod2 dcap lcap need-sprod m1))))))))))
+
+  ;; Build flat integer matrix for [A | b] (n x (n+1)) scaling each augmented row by its bounded LCM.
+  (def- build-aug-vec-cap ((cells (vec q/Rat)) (b (list q/Rat)) (n i64) (m i64) (i i64) (dcap i64)
+                           (mat (!vec int))) -> (!vec int)
+    (if (fx>= i n)
+      mat
+      (let ((aoff (fx* i n)) (doff (fx* i m)) (bi (car b)))
+        (bind ((l0 int) (dm0 int)) (cell-row-lcm-cap cells aoff 0 n 1 0 dcap 0 nil)
+          (if (= l0 0)
+            (vec-make 0 0)
+            (bind ((l int) (_dm int)) (lcm-step-cap bi l0 dm0 dcap 0 nil)
+              (if (= l 0)
+                (vec-make 0 0)
+                (let (((m1 (!vec int)) (scale-row-into-cap cells aoff doff 0 n l dcap mat)))
+                  (if (fx= (vec-len m1) 0)
+                    m1
+                    (let ((bv (if (= l 1) (q/rat-num bi) (* (q/rat-num bi) (/ l (q/rat-den bi))))))
+                      (if (fx> (q/idigits bv) dcap)
+                        (vec-make 0 0)
+                        (build-aug-vec-cap cells (cdr b) n m (fx+ i 1) dcap (put m1 (fx+ doff n) bv)))))))))))))
+
+  ;; Build flat integer matrix for [A | I_n] (n x 2n) scaling each row by bounded LCM (l enters column n+i directly).
+  (def- build-aug-id-cap ((cells (vec q/Rat)) (n i64) (m i64) (i i64) (dcap i64) (mat (!vec int))) -> (!vec int)
+    (if (fx>= i n)
+      mat
+      (let ((aoff (fx* i n)) (doff (fx* i m)))
+        (bind ((l int) (_dm int)) (cell-row-lcm-cap cells aoff 0 n 1 0 dcap 0 t)
+          (if (= l 0)
+            (vec-make 0 0)
+            (let (((m1 (!vec int)) (scale-row-into-cap cells aoff doff 0 n l dcap mat)))
+              (if (fx= (vec-len m1) 0)
+                m1
+                (build-aug-id-cap cells n m (fx+ i 1) dcap (put m1 (fx+ (fx+ doff n) i) l)))))))))
+
+  ;; Maximum decimal digits of any entry in flat integer vector mat[0..len).
+  (def- flat-digits ((mat (&vec int)) (k i64) (n i64) (acc i64)) -> i64
+    (if (fx>= k n) acc
+      (let ((d (q/idigits (vec-ref mat k))))
+        (flat-digits mat (fx+ k 1) n (if (fx> d acc) d acc)))))
+
+  ;; Words of a d-digit integer.
+  (def- words ((d int)) -> int (+ 1 (/ d 9)))
+
+  ;; Estimated work of eliminating k columns of an nr x m integer matrix whose entries have d0 digits.
+  (def- elim-work ((nr i64) (m i64) (k i64) (d0 i64) (rhs i64) (factor i64) (s i64) (acc int)) -> int
+    (if (fx> s k) (+ acc (* (* rhs (* k k)) (* 10 (* (words (* k (+ d0 2))) (words (* k (+ d0 2)))))))
+      (let ((w (words (* s (+ d0 2)))))
+        (elim-work nr m k d0 rhs factor (fx+ s 1) (+ acc (* (* factor (* (fx- nr s) (fx- m s))) (* w w)))))))
+
+  ;; nil when eliminating k columns of flat nr x m integer matrix stays within digit limit and work budget, else Err msg.
+  (def- elim-check-flat ((ml MatLimits) (mat (&vec int)) (nr i64) (m i64) (k i64) (rhs i64) (factor i64)) -> (? str)
+    (let* ((d0 (flat-digits mat 0 (fx* nr m) 0)) (dk (* k (+ d0 (q/rat-digits k) 1))))
+      (cond ((> dk (matlimits-max-digits ml)) "rational: limit: elimination entries would exceed the digit limit")
+            ((> (elim-work nr m k d0 rhs factor 1 0) (work-budget)) "rational: limit: elimination needs too much arithmetic")
+            (t nil))))
+
+  ;; Find first row r in [s..nr) with mat[r*m + s] != 0, or -1 if singular.
+  (def- find-piv-flat ((mat (&vec int)) (m i64) (s i64) (r i64) (nr i64)) -> i64
+    (cond ((fx>= r nr) -1)
+          ((not (= (vec-ref mat (fx+ (fx* r m) s)) 0)) r)
+          (t (find-piv-flat mat m s (fx+ r 1) nr))))
+
+  ;; Swap rows r1 and r2 across columns [c..m) in place inside mat.
+  (def- swap-irows ((mat (!vec int)) (o1 i64) (o2 i64) (c i64) (m i64)) -> (!vec int)
+    (if (fx>= c m) mat
+      (let ((a (vec-ref mat (fx+ o1 c))) (b (vec-ref mat (fx+ o2 c))))
+        (swap-irows (put (put mat (fx+ o1 c) b) (fx+ o2 c) a) o1 o2 (fx+ c 1) m))))
+
+  ;; Update one row r of flat Bareiss matrix across columns [j..m) in place: (mat[ro+j]*p0 - r0*mat[po+j]) / prev.
+  (def- bareiss-row-flat ((mat (!vec int)) (po i64) (ro i64) (p0 int) (r0 int) (prev int) (j i64) (m i64)) -> (!vec int)
+    (if (fx>= j m) mat
+      (let* ((a (vec-ref mat (fx+ ro j)))
+             (num (if (= r0 0) (* a p0) (- (* a p0) (* r0 (vec-ref mat (fx+ po j))))))
+             (v (if (and (fixnump prev) (fx= prev 1)) num (/ num prev))))
+        (bareiss-row-flat (put mat (fx+ ro j) v) po ro p0 r0 prev (fx+ j 1) m))))
+
+  ;; Update all rows r in [r..nr) below pivot row s in place.
+  (def- bareiss-rows-flat ((mat (!vec int)) (m i64) (s i64) (po i64) (p0 int) (prev int) (r i64) (nr i64)) -> (!vec int)
+    (if (fx>= r nr) mat
+      (let* ((ro (fx* r m)) (r0 (vec-ref mat (fx+ ro s)))
+             ((m1 (!vec int)) (bareiss-row-flat mat po ro p0 r0 prev (fx+ s 1) m)))
+        (bareiss-rows-flat m1 m s po p0 prev (fx+ r 1) nr))))
+
+  ;; In-place Bareiss elimination of leading k columns of flat nr x m matrix; returns (mat . sign) or nil if singular.
+  (def- bareiss-flat ((mat (!vec int)) (nr i64) (m i64) (k i64) (s i64) (prev int) (sign i64)) -> (? (pair (vec int) i64))
+    (if (fx>= s k) (cons mat sign)
+      (let ((p (find-piv-flat mat m s s nr)))
+        (if (fx< p 0) nil
+          (let* ((swapped (not (fx= p s)))
+                 ((m1 (!vec int)) (if swapped (swap-irows mat (fx* s m) (fx* p m) s m) mat))
+                 (po (fx* s m))
+                 (p0 (vec-ref m1 (fx+ po s)))
+                 ((m2 (!vec int)) (bareiss-rows-flat m1 m s po p0 prev (fx+ s 1) nr)))
+            (bareiss-flat m2 nr m k (fx+ s 1) p0 (if swapped (fx- 0 sign) sign)))))))
+
+  ;; The exact determinant of a square matrix (0 when singular); Err past the digit limit or work budget.
+  (def rat-mat-det ((ml MatLimits) (a RatMat)) -> (r/Result q/Rat str)
+    (let ((n (ratmat-rows a)))
+      (cond
+        ((not (fx= n (ratmat-cols a))) (r/Err "rational: determinant needs a square matrix"))
+        ((not (size-ok ml n n)) (r/Err "rational: limit: bad dimension"))
+        (t
+         (let ((dcap (elim-dcap ml n)))
+           (if (fx< dcap 0)
+             (r/Err "rational: limit: elimination entries would exceed the digit limit")
+             (let* ((sz (fx* n n))
+                    ((imat (!vec int)) (build-int-mat-cap (ratmat-cells a) n n 0 1 dcap (matlimits-max-digits ml) t (vec-make (fx+ sz 1) 0))))
+               (if (fx= (vec-len imat) 0)
+                 (r/Err "rational: limit: elimination entries would exceed the digit limit")
+                 (let ((sprod (vec-ref imat sz)) (chk (elim-check-flat ml imat n n n 0 3)))
+                   (if (not (null chk))
+                     (r/Err chk)
+                     (let ((b (bareiss-flat imat n n n 0 1 1)))
+                       (if (null b)
+                         (r/Ok (q/rat-zero))
+                         (let ((last (vec-ref (car b) (fx- sz 1))))
+                           (q/rat-make (* (cdr b) last) sprod))))))))))))))
+
+  ;; Subtract sum_{j=i+1..n-1} mat[ro+j] * x[j] from acc for flat back substitution, fast-pathing integer x[j].
+  (def- back-sub-dot ((mat (vec int)) (ro i64) (j i64) (n i64) (xs (list q/Rat)) (acc q/Rat)) -> q/Rat
+    (if (fx>= j n) acc
+      (let* ((xj (car xs)) (mj (vec-ref mat (fx+ ro j)))
+             (acc1 (if (and (q/rat-is-int acc) (q/rat-is-int xj))
+                     (q/rat-from-int (- (q/rat-num acc) (* mj (q/rat-num xj))))
+                     (q/rat-sub acc (q/rat-mul (q/rat-from-int mj) xj)))))
+        (back-sub-dot mat ro (fx+ j 1) n (cdr xs) acc1))))
+
+  ;; Back substitution over upper-triangular flat Bareiss matrix [A | B] for right-hand column c (0-based past n).
+  (def- back-sub-flat ((mat (vec int)) (n i64) (m i64) (c i64) (i i64) (xs (list q/Rat))) -> (r/Result (list q/Rat) str)
+    (if (fx< i 0) (r/Ok xs)
+      (let* ((ro (fx* i m)) (head (vec-ref mat (fx+ ro i)))
+             (rhs (vec-ref mat (fx+ ro (fx+ n c))))
+             (acc (back-sub-dot mat ro (fx+ i 1) n xs (q/rat-from-int rhs))))
+        (if (q/rat-is-int acc)
+          (ok-let ((xi (q/rat-make (q/rat-num acc) head)))
+            (back-sub-flat mat n m c (fx- i 1) (cons xi xs)))
+          (ok-let ((xi (q/rat-div acc (q/rat-from-int head))))
+            (back-sub-flat mat n m c (fx- i 1) (cons xi xs)))))))
+
+  ;; Store solved column c into column c of flat n x n result cells.
+  (def- store-col ((xs (list q/Rat)) (n i64) (c i64) (i i64) (out (!vec q/Rat))) -> (!vec q/Rat)
+    (if (null xs) out (store-col (cdr xs) n c (fx+ i 1) (put out (fx+ (fx* i n) c) (car xs)))))
+
+  ;; Solve all n identity columns directly into flat n x n inverse matrix (zero intermediate transpose).
+  (def- inv-cols-flat ((mat (vec int)) (n i64) (m i64) (c i64) (out (!vec q/Rat))) -> (r/Result (vec q/Rat) str)
+    (if (fx>= c n) (r/Ok out)
+      (ok-let ((col (back-sub-flat mat n m c (fx- n 1) nil)))
+        (inv-cols-flat mat n m (fx+ c 1) (store-col col n c 0 out)))))
+
+  ;; The unique solution x of a x = b for square nonsingular a; Err when singular, mis-shaped, or past limits.
+  (def rat-mat-solve ((ml MatLimits) (a RatMat) (b (list q/Rat))) -> (r/Result (list q/Rat) str)
+    (let ((n (ratmat-rows a)))
+      (cond
+        ((not (fx= n (ratmat-cols a))) (r/Err "rational: solve needs a square matrix"))
+        ((not (fx= (length b) n)) (r/Err "rational: right-hand side length does not match"))
+        ((not (size-ok ml n n)) (r/Err "rational: limit: bad dimension"))
+        (t
+         (let ((dcap (elim-dcap ml n)))
+           (if (fx< dcap 0)
+             (r/Err "rational: limit: elimination entries would exceed the digit limit")
+             (let* ((m (fx+ n 1))
+                    ((imat (!vec int)) (build-aug-vec-cap (ratmat-cells a) b n m 0 dcap (vec-make (fx* n m) 0))))
+               (if (fx= (vec-len imat) 0)
+                 (r/Err "rational: limit: elimination entries would exceed the digit limit")
+                 (let ((chk (elim-check-flat ml imat n m n 1 3)))
+                   (if (not (null chk))
+                     (r/Err chk)
+                     (let ((bb (bareiss-flat imat n m n 0 1 1)))
+                       (if (null bb)
+                         (r/Err "rational: singular matrix")
+                         (back-sub-flat (car bb) n m 0 (fx- n 1) nil)))))))))))))
+
+  ;; The exact inverse of a square nonsingular matrix; Err when singular or past the digit limit or work budget.
+  (def rat-mat-inv ((lim MatLimits) (a RatMat)) -> (r/Result RatMat str)
+    (let ((n (ratmat-rows a)))
+      (cond
+        ((not (fx= n (ratmat-cols a)))
+         (r/Err "rational: inverse needs a square matrix"))
+        ((not (size-ok lim n n)) (r/Err "rational: limit: bad dimension"))
+        (t
+         (let ((dcap (elim-dcap lim n)))
+           (if (fx< dcap 0)
+             (r/Err "rational: limit: elimination entries would exceed the digit limit")
+             (let* ((m (fx* 2 n))
+                    ((imat (!vec int)) (build-aug-id-cap (ratmat-cells a) n m 0 dcap (vec-make (fx* n m) 0))))
+               (if (fx= (vec-len imat) 0)
+                 (r/Err "rational: limit: elimination entries would exceed the digit limit")
+                 (let ((chk (elim-check-flat lim imat n m n n 3)))
+                   (if (not (null chk))
+                     (r/Err chk)
+                     (let ((bb (bareiss-flat imat n m n 0 1 1)))
+                       (if (null bb)
+                         (r/Err "rational: singular matrix")
+                         (ok-let ((inv-cells (inv-cols-flat (car bb) n m 0 (vec-make (fx* n n) (q/rat-zero)))))
+                           (r/Ok (make-ratmat n n inv-cells)))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Flat in-place Reduced Row Echelon Form (Gauss-Jordan over Rat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clone immutable (vec q/Rat) into mutable (!vec q/Rat).
+  (def- clone-rvec ((src (vec q/Rat)) (i i64) (n i64) (dst (!vec q/Rat))) -> (!vec q/Rat)
+    (if (fx>= i n) dst (clone-rvec src (fx+ i 1) n (put dst i (vec-ref src i)))))
+
+  ;; Find first row r in [r..nr) with mat[r*cols + j] != 0, or -1.
+  (def- find-rref-piv ((mat (&vec q/Rat)) (cols i64) (j i64) (r i64) (nr i64)) -> i64
+    (cond ((fx>= r nr) -1)
+          ((not (q/rat-zero-p (vec-ref mat (fx+ (fx* r cols) j)))) r)
+          (t (find-rref-piv mat cols j (fx+ r 1) nr))))
+
+  ;; Swap rational rows r1 and r2 across all columns in place.
+  (def- swap-rrows ((mat (!vec q/Rat)) (o1 i64) (o2 i64) (c i64) (cols i64)) -> (!vec q/Rat)
+    (if (fx>= c cols) mat
+      (let ((a (vec-ref mat (fx+ o1 c))) (b (vec-ref mat (fx+ o2 c))))
+        (swap-rrows (put (put mat (fx+ o1 c) b) (fx+ o2 c) a) o1 o2 (fx+ c 1) cols))))
+
+  ;; Scale row at offset po across columns [c..cols) by inv in place.
+  (def- scale-rrow ((mat (!vec q/Rat)) (po i64) (inv q/Rat) (c i64) (cols i64)) -> (!vec q/Rat)
+    (if (fx>= c cols) mat
+      (scale-rrow (put mat (fx+ po c) (q/rat-mul (vec-ref mat (fx+ po c)) inv)) po inv (fx+ c 1) cols)))
+
+  ;; Subtract f * mat[po + c] from mat[ro + c] for c in [c..cols) in place.
+  (def- axpy-rrow ((mat (!vec q/Rat)) (ro i64) (po i64) (f q/Rat) (c i64) (cols i64)) -> (!vec q/Rat)
+    (if (fx>= c cols) mat
+      (let ((v (q/rat-sub (vec-ref mat (fx+ ro c)) (q/rat-mul f (vec-ref mat (fx+ po c))))))
+        (axpy-rrow (put mat (fx+ ro c) v) ro po f (fx+ c 1) cols))))
+
+  ;; Eliminate column j from every row r != piv-r in place.
+  (def- elim-rref-rows ((mat (!vec q/Rat)) (nr i64) (cols i64) (piv-r i64) (po i64) (j i64) (r i64)) -> (!vec q/Rat)
+    (cond
+      ((fx>= r nr) mat)
+      ((fx= r piv-r) (elim-rref-rows mat nr cols piv-r po j (fx+ r 1)))
+      (t (let* ((ro (fx* r cols)) (f (vec-ref mat (fx+ ro j))))
+           (if (q/rat-zero-p f)
+             (elim-rref-rows mat nr cols piv-r po j (fx+ r 1))
+             (elim-rref-rows (axpy-rrow mat ro po f j cols) nr cols piv-r po j (fx+ r 1)))))))
+
+  ;; In-place Gauss-Jordan RREF loop over flat nr x cols rational matrix.
+  (def- rref-flat ((mat (!vec q/Rat)) (nr i64) (cols i64) (r i64) (j i64) (pivots (list i64)))
+    -> (pair (vec q/Rat) (list i64))
+    (if (or (fx>= r nr) (fx>= j cols)) (cons mat (reverse pivots))
+      (let ((p (find-rref-piv mat cols j r nr)))
+        (if (fx< p 0) (rref-flat mat nr cols r (fx+ j 1) pivots)
+          (let* (((m1 (!vec q/Rat)) (if (fx= p r) mat (swap-rrows mat (fx* r cols) (fx* p cols) 0 cols)))
+                 (po (fx* r cols))
+                 (pv (vec-ref m1 (fx+ po j)))
+                 ((m2 (!vec q/Rat)) (match (q/rat-inv pv) ((r/Ok inv) (scale-rrow m1 po inv j cols)) ((r/Err _e) m1)))
+                 ((m3 (!vec q/Rat)) (elim-rref-rows m2 nr cols r po j 0)))
+            (rref-flat m3 nr cols (fx+ r 1) (fx+ j 1) (cons j pivots)))))))
+
+  ;; The reduced row echelon form of a and its pivot columns; Err past the digit limit or work budget.
+  (def rat-mat-rref ((ml MatLimits) (a RatMat)) -> (r/Result (pair RatMat (list i64)) str)
+    (let ((nr (ratmat-rows a)) (nc (ratmat-cols a)))
+      (if (not (size-ok ml nr nc))
+        (r/Err "rational: limit: bad dimension")
+        (let* ((k (if (fx< nr nc) nr nc)) (dcap (elim-dcap ml k)))
+          (if (fx< dcap 0)
+            (r/Err "rational: limit: elimination entries would exceed the digit limit")
+            (let (((imat (!vec int)) (build-int-mat-cap (ratmat-cells a) nr nc 0 1 dcap 0 nil (vec-make (fx+ (fx* nr nc) 1) 0))))
+              (if (fx= (vec-len imat) 0)
+                (r/Err "rational: limit: elimination entries would exceed the digit limit")
+                (let ((chk (elim-check-flat ml imat nr nc k 0 10)))
+                  (if (not (null chk))
+                    (r/Err chk)
+                    (let ((res (rref-flat (clone-rvec (ratmat-cells a) 0 (fx* nr nc) (vec-make (fx* nr nc) (q/rat-zero)))
+                                          nr nc 0 0 nil)))
+                      (r/Ok (cons (make-ratmat nr nc (car res)) (cdr res)))))))))))))
+
+  ;; The rank of a; Err past the digit limit or work budget.
+  (def rat-mat-rank ((ml MatLimits) (a RatMat)) -> (r/Result i64 str)
+    (match (rat-mat-rref ml a) ((r/Ok pr) (r/Ok (length (cdr pr)))) ((r/Err e) (r/Err e)))))

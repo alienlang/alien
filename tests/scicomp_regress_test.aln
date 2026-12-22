@@ -1,4 +1,4 @@
-;;; tests/scicomp_regress_test.aln -- Regressions from the adversarial review of sparse, ode and interp
+;;; tests/scicomp_regress_test.aln -- Regressions from the adversarial review of num.sparse, num.ode and num.interp
 ;;;
 ;;; Pure (`--strict-types --caps none`). One check per review finding (C1-C3, H1-H7, M1-M6); each reproduces the
 ;;; reported input and asserts the corrected outcome, and each one fails (or raises) on the reviewed revision.
@@ -6,17 +6,17 @@
 ;;; is also callable on its own with `--call`.
 
 (import result :as res)
-(import sparse :as sp)
-(import sparse_core :as sc)
-(import ode :as ode)
-(import ode_core :as oc)
-(import ode_rk :as ork)
-(import ode_stiff :as ost)
-(import interp :as ip)
-(import interp_grid :as ig)
-(import interp_nd :as ind)
-(import interp_quad :as iq)
-(import interp_spline :as is)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
+(import num.ode :as ode)
+(import num.ode_core :as oc)
+(import num.ode_rk :as ork)
+(import num.ode_stiff :as ost)
+(import num.interp :as ip)
+(import num.interp_grid :as ig)
+(import num.interp_nd :as ind)
+(import num.interp_quad :as iq)
+(import num.interp_spline :as is)
 
 ;; Positive infinity.
 (def- inf () -> f64 (f64/ 1.0 0.0))
@@ -200,7 +200,7 @@
                                     (f64-vec-make n 1.0) (f64-vec-make 0 0.0) (ode/ode-opts-full 1.0e-6 1.0e-9 1 (inf) 1.0 0.0))))
     (match r ((res/Ok o) (ode/oderesult-nfev o)) ((res/Err _e) -1))))
 
-;; H5: the linalg LU path (n >= 5) detects a zero pivot before any stage, like the packed path (n <= 4).
+;; H5: the num.linalg LU path (n >= 5) detects a zero pivot before any stage, like the packed path (n <= 4).
 (def reg-h5 () -> bool
   (let ((small (singular-nfev 4)))
     (and (fx> small 0) (fx= (singular-nfev 5) small))))
@@ -453,7 +453,7 @@
             (x-nan (f64-vec-set (f64-vec-make n 1.0) 7 (f64/ 0.0 0.0)))
             (bad-col (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 9)) (f64-vec-from-list '(1.0 1.0))))
             (stolen (raw-slot p 6))
-            (forged-v (vec '__struct_sparse_core/csrrec 2 2 (i32-vec-from-list '(0 1 2))
+            (forged-v (vec '__struct_num.sparse_core/csrrec 2 2 (i32-vec-from-list '(0 1 2))
                            (i32-vec-from-list '(0 99)) (f64-vec-from-list '(1.0 1.0)) stolen))
             (forged-m (if (eq 0 1) 0 forged-v)))
        (and (fx> (sp/csr-nnz p) 32768)
@@ -479,7 +479,7 @@
                    (v2 (ip/spline-eval-vec-into sp q (f64-vec-make 8 0.0)))
                    (bad-out (ip/spline-eval-vec-into sp q (f64-vec-make 3 0.0)))
                    (stolen (raw-slot sp 8))
-                   (forged-v (vec '__struct_interp_spline/spline1d bad-x (raw-slot sp 2) (raw-slot sp 3)
+                   (forged-v (vec '__struct_num.interp_spline/spline1d bad-x (raw-slot sp 2) (raw-slot sp 3)
                                   (raw-slot sp 4) y (raw-slot sp 6) (raw-slot sp 7) stolen))
                    (forged (if (eq 0 1) 0 forged-v)))
               (and (equal v1 v2) (fx= (f64-vec-len bad-out) 0)
@@ -810,9 +810,9 @@
             (ai-neg (i32-copy-with ai (i32-vec-make nnz 0) 0 nnz 0 -1))
             (ai-bad30k (i32-copy-with ai (i32-vec-make nnz 0) 0 nnz 30000 999999))
             (ap-nm (i32-copy-with2 ap (i32-vec-make (fx+ n 1) 0) 0 (fx+ n 1) 10 30000 11 30005))
-            (f-hi (if (eq 0 1) 0 (vec '__struct_sparse_core/csrrec n n ap ai-hi ad stolen)))
-            (f-neg (if (eq 0 1) 0 (vec '__struct_sparse_core/csrrec n n ap ai-neg ad stolen)))
-            (f-nm (if (eq 0 1) 0 (vec '__struct_sparse_core/csrrec n n ap-nm ai-bad30k ad stolen))))
+            (f-hi (if (eq 0 1) 0 (vec '__struct_num.sparse_core/csrrec n n ap ai-hi ad stolen)))
+            (f-neg (if (eq 0 1) 0 (vec '__struct_num.sparse_core/csrrec n n ap ai-neg ad stolen)))
+            (f-nm (if (eq 0 1) 0 (vec '__struct_num.sparse_core/csrrec n n ap-nm ai-bad30k ad stolen))))
        (and (fx> nnz 32768)
             (equal y-seq y-raw) (equal y-seq y-par) (equal y-seq y-in1) (equal y-seq y-in8)
             (res/err-p (sp/csr-spmv f-hi x)) (res/err-p (sp/csr-spmv-par f-hi x))
@@ -1061,7 +1061,7 @@
                (fx= (f64-vec-len (is/interp-axis-solve! (forge-put ax 11 1000000000) ya (f64-vec-make 4 0.0))) 0))))
     (and grid-ok axis-ok)))
 
-;; Verifies ode_core check-teval rejects dim<=0 and non-finite endpoints, and rms-norm/err-norm guard mismatched lengths.
+;; Verifies num.ode_core check-teval rejects dim<=0 and non-finite endpoints, and rms-norm/err-norm guard mismatched lengths.
 (def reg-ode-core-guards () -> bool
   (let ((v5 (f64-vec-make 5 1.0)) (v1 (f64-vec-make 1 1.0)) (v0 (f64-vec-make 0 0.0)))
     (and (res/err-p (oc/check-teval v1 0.0 1.0 0))
@@ -1072,7 +1072,7 @@
          (let ((en (oc/err-norm v1 v5 v1 1.0e-3 1.0e-6))) (not (f64= en en)))
          (f64= (oc/err-norm v0 v0 v0 1.0e-3 1.0e-6) 0.0))))
 
-;; Verifies interp_quad exported GK15 and headered-heap helpers fail closed on out-of-bounds and bad-header inputs.
+;; Verifies num.interp_quad exported GK15 and headered-heap helpers fail closed on out-of-bounds and bad-header inputs.
 (def reg-interp-quad-guards () -> bool
   (let* ((s2 (f64-vec-make 2 1.0))
          (v (iq/gk15-val-at s2 0))
@@ -1094,7 +1094,7 @@
   (if ok acc (cons name acc)))
 
 ;; Runs every regression check, returning the pass markers or the failing check names.
-;; Verifies ode_core (rows-flatten, lincomb, hermite-eval) and sparse_core (spmv-raw, spmv-into, fast-spmv-inner,
+;; Verifies num.ode_core (rows-flatten, lincomb, hermite-eval) and num.sparse_core (spmv-raw, spmv-into, fast-spmv-inner,
 ;; build-spop, spop-apply-into, spop-apply-fresh) reject hostile/forged inputs without OOB, OOM, or negative aliasing.
 (def reg-ode-sparse-core-guards () -> bool
   (let* ((forged (sc/make-csrmatrix 5 5 (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
@@ -1128,7 +1128,7 @@
                 (match (ost/ros-2d-init rhs 0.0 1.0 (f64-vec-make 1 1.0) opts) ((res/Err _) t) (_ nil))
                 (f64= (f64-vec-ref (ode/rk45-3d-ext-loop rhs (f64-vec-make 0 0.0) nil 0 0 10 0 0.0 0.1 1.0 2.0 3.0 0.0 0.0 0.0) 11) 3.0))))))
 
-;; Verifies ode_core fast-pow remains accurate across extreme normal/subnormal exponents where |y*ln(x)| > 700.
+;; Verifies num.ode_core fast-pow remains accurate across extreme normal/subnormal exponents where |y*ln(x)| > 700.
 (def reg-ode-fast-pow-extreme () -> bool
   (let* ((a (oc/fast-pow 1.0e306 1.0))
          (b (oc/fast-pow 1.0e308 0.999))
@@ -1238,11 +1238,11 @@
 (ode/define-rk45-3d reg-clamp-x4-3d (tt a b c)
   ((if (and (f64> a -1.0e308) (f64< a 1.0e308)) 0.16e308 0.0) 0.0 0.0))
 
-;; Same clamped Stage-4 overflow RHS using ode_rk/define-rk45-3d directly.
+;; Same clamped Stage-4 overflow RHS using num.ode_rk/define-rk45-3d directly.
 (ork/define-rk45-3d reg-clamp-x4-ork (tt a b c)
   ((if (and (f64> a -1.0e308) (f64< a 1.0e308)) 0.16e308 0.0) 0.0 0.0))
 
-;; Verifies define-rk45-3d and ode_rk/define-rk45-3d reject steps whose intermediate stages x1..x4 overflow, matching ode-rk45.
+;; Verifies define-rk45-3d and num.ode_rk/define-rk45-3d reject steps whose intermediate stages x1..x4 overflow, matching ode-rk45.
 (def reg-ode-3d-stage-finiteness () -> bool
   (let* ((y0 (f64-vec-from-list (list 0.0 0.0 0.0)))
          (te (f64-vec-from-list (list 1.0)))
@@ -1281,7 +1281,7 @@
      0.0)
    0.0 0.0))
 
-;; Same x1 hot-path band RHS via ode_rk/define-rk45-3d directly.
+;; Same x1 hot-path band RHS via num.ode_rk/define-rk45-3d directly.
 (ork/define-rk45-3d reg-x1-hot-ork (tt a b c)
   ((if (f64= (f64- a a) 0.0)
      (if (f64< a -1.0e307) -7956829514446289.0
@@ -1308,7 +1308,7 @@
      0.0)
    0.0 0.0))
 
-;; Same x3 hot-path band RHS via ode_rk/define-rk45-3d directly.
+;; Same x3 hot-path band RHS via num.ode_rk/define-rk45-3d directly.
 (ork/define-rk45-3d reg-x3-hot-ork (tt a b c)
   ((if (f64= (f64- a a) 0.0)
      (if (f64< a -1.0e307) -4.1828788394899697e18
@@ -1344,7 +1344,7 @@
        ((res/Err _) nil)))
     ((res/Err _) nil)))
 
-;; Compares status and nfev parity between ode_rk/define-rk45-3d and generic ode-rk45 on extreme step witnesses.
+;; Compares status and nfev parity between num.ode_rk/define-rk45-3d and generic ode-rk45 on extreme step witnesses.
 (def- ode-res-st-nfev-eq ((a (res/Result oc/OdeResult str)) (b (res/Result oc/OdeResult str))
                           (st i64) (nf i64)) -> bool
   (match a
@@ -1619,11 +1619,11 @@
   ((f64* -1.0e10 y0) 0.0)
   (-1.0e10 0.0 0.0 0.0))
 
-;; Direct ode_rk/define-rk45-3d witness with stiff scale and h ~ 1e-161 where unscaled (ee/s)^2 overflows.
+;; Direct num.ode_rk/define-rk45-3d witness with stiff scale and h ~ 1e-161 where unscaled (ee/s)^2 overflows.
 (ork/define-rk45-3d reg-ork3d-scale (t y0 y1 y2)
   ((f64* -1.0e159 y0) 0.0 0.0))
 
-;; Direct ode_rk/define-rk45-3d witness whose third lane decays into subnormals under atol = 0.
+;; Direct num.ode_rk/define-rk45-3d witness whose third lane decays into subnormals under atol = 0.
 (ork/define-rk45-3d reg-ork3d-subdecay (t y0 y1 y2)
   ((f64- 0.0 y0) 0.0 (f64* -1000.0 y2)))
 
@@ -1759,7 +1759,7 @@
                     (fx= (ode/oderesult-njev om) (ode/oderesult-njev og))
                     (fx= (ode/oderesult-nlu om) (ode/oderesult-nlu og))))))))))
 
-;; Verifies exported ode_stiff/ros-cbrt handles zero (preserving -0.0 sign), negatives, infinities and NaN.
+;; Verifies exported num.ode_stiff/ros-cbrt handles zero (preserving -0.0 sign), negatives, infinities and NaN.
 (def reg-rodas-cbrt-domain () -> bool
   (let ((pinf (inf)) (ninf (f64- 0.0 (inf))) (nan (f64/ 0.0 0.0)))
     (and (f64= (ost/ros-cbrt 0.0) 0.0)
@@ -1773,7 +1773,7 @@
          (f64= (ost/ros-cbrt ninf) ninf)
          (let ((cn (ost/ros-cbrt nan))) (not (f64= cn cn))))))
 
-;; Verifies exported ode_rk/rk45-3d-err2 and ode_rk/define-rk45-3d handle extreme scales and atol = 0 subnormal decay.
+;; Verifies exported num.ode_rk/rk45-3d-err2 and num.ode_rk/define-rk45-3d handle extreme scales and atol = 0 subnormal decay.
 (def reg-ork-3d-err2-scale () -> bool
   (let* ((y0 (f64-vec-from-list (list 1.0 0.0 0.0)))
          (te (f64-vec-from-list (list 1.0e-160)))
@@ -1975,7 +1975,7 @@
          (ge (match (ig/interp2d-bilinear xs ys zs t) ((res/Ok v) v) ((res/Err _e) (error "bilinear build failed"))))
          (nan? (lambda ((v f64)) -> bool (not (f64= v v))))
          (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)) (q1 (f64-vec-make 1 1.5))
-         (g-fab (fab-grid2d g '__struct_interp_grid/grid2dproof))
+         (g-fab (fab-grid2d g '__struct_num.interp_grid/grid2dproof))
          (g-ftag (ftag-grid2d g g))
          (g-arity (forge-put g 9 (lambda () 7)))
          (g-spin (forge-put g 9 spin-seal))
@@ -2097,7 +2097,7 @@
          (pt (f64-vec-from-list '(1.5 1.5))) (d0 (i64-vec-from-list '(0 0)))
          (pt-end (f64-vec-from-list '(3.0 1.5))) (pt-yend (f64-vec-from-list '(1.5 3.0)))
          (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)) (ax2 (f64-vec-from-list '(0.0 3.0)))
-         (g-fab (fab-interpnd g '__struct_interp_nd/interpgridproof))
+         (g-fab (fab-interpnd g '__struct_num.interp_nd/interpgridproof))
          (g-ftag (ftag-interpnd g g))
          (g-arity (forge-put g 7 (lambda () 7)))
          (g-spin (forge-put g 7 spin-seal))
@@ -2141,7 +2141,7 @@
     (and (match (ind/interp-grid-at g pt d0) ((res/Ok v) (f64= v 3.5)) ((res/Err _e) nil))
          (match (ind/interp-grid-at gl pt d0) ((res/Ok v) (f64= v 3.5)) ((res/Err _e) nil))
          (res/err-p (ind/interp-grid-at 5 pt d0))
-         (res/err-p (ind/interp-grid-at (vec '__struct_interp_nd/interpgrid 1 2) pt d0))
+         (res/err-p (ind/interp-grid-at (vec '__struct_num.interp_nd/interpgrid 1 2) pt d0))
          (res/err-p (ind/interp-grid-at g-ftag-out pt d0))
          (res/err-p (ind/interp-grid-at g-arity pt d0))
          (res/err-p (ind/interp-grid-batch g-arity pt d0))
@@ -2195,7 +2195,7 @@
          (pv (if (eq 0 1) (vec) (forge-get p100 6)))
          (nr0 (sp/csrmatrix-nrows p100)) (nc0 (sp/csrmatrix-ncols p100))
          (ap0 (sp/csrmatrix-indptr p100)) (ai0 (sp/csrmatrix-indices p100)) (ad0 (sp/csrmatrix-data p100))
-         (fab-csr-ok (forge-put p100 6 (vec '__struct_sparse_core/csrproof 0 nr0 nc0 ap0 ai0 ad0 (i32-vec-make 16 0))))
+         (fab-csr-ok (forge-put p100 6 (vec '__struct_num.sparse_core/csrproof 0 nr0 nc0 ap0 ai0 ad0 (i32-vec-make 16 0))))
          (fab-csr-st (forge-put p100 6 (vec (vec-ref pv 0) (vec-ref pv 1) nr0 nc0 ap0 ai0 ad0 0)))
          (fab-csr-ft (forge-put p100 6 (vec '__struct_other/csrproof (vec-ref pv 1) nr0 nc0 ap0 ai0 ad0 (vec-ref pv 7))))
          (bad-plan-csr (forge-put p100 6 0))
@@ -2239,7 +2239,7 @@
          (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
          (q1 (f64-vec-make 1 1.5))
          (lim2 (match (is/interp-limits 2048) ((res/Ok v) v) ((res/Err _e) (error "limits failed"))))
-         (fab-sp (forge-put sp1 8 (vec '__struct_interp_spline/splineproof 0 (forge-get sp1 1) (forge-get sp1 2)
+         (fab-sp (forge-put sp1 8 (vec '__struct_num.interp_spline/splineproof 0 (forge-get sp1 1) (forge-get sp1 2)
                                        (forge-get sp1 3) (forge-get sp1 4) (forge-get sp1 5) (forge-get sp1 6) (forge-get sp1 7))))
          (ft-sp (forge-put sp1 8 (vec '__struct_other/splineproof (vec-ref pv 1) (forge-get sp1 1) (forge-get sp1 2)
                                       (forge-get sp1 3) (forge-get sp1 4) (forge-get sp1 5) (forge-get sp1 6) (forge-get sp1 7))))
@@ -2270,7 +2270,7 @@
          (sp-ftag-out (forge-put sp1 0 '__struct_other/sp)))
     (and (f64= (is/spline-eval sp1 1.5) 2.25)
          (nan? (is/spline-eval 5 1.5))
-         (nan? (is/spline-eval (vec '__struct_interp_spline/spline1d 1 2) 1.5))
+         (nan? (is/spline-eval (vec '__struct_num.interp_spline/spline1d 1 2) 1.5))
          (nan? (is/spline-eval sp-ftag-out 1.5))
          (nan? (is/spline-eval fab-sp 1.5)) (res/err-p (is/interp-spline-at fab-sp 1.5 0))
          (fx= (f64-vec-len (is/spline1d-x fab-sp)) 0)
@@ -2333,7 +2333,7 @@
          (nan? (lambda ((v f64)) -> bool (not (f64= v v))))
          (dr-lc (drelay-spline1d sp-ext (forge-put sp-ext 2 (f64-vec-make 16 0.0))))
          (dr-ly (drelay-spline1d sp-ext (forge-put sp-ext 5 (f64-vec-make 5 0.0))))
-         (sp-10 (vec '__struct_interp_spline/spline1d (forge-get sp-ext 1) (forge-get sp-ext 2) (forge-get sp-ext 3)
+         (sp-10 (vec '__struct_num.interp_spline/spline1d (forge-get sp-ext 1) (forge-get sp-ext 2) (forge-get sp-ext 3)
                      (forge-get sp-ext 4) (forge-get sp-ext 5) (forge-get sp-ext 6) (forge-get sp-ext 7) (forge-get sp-ext 8) 0))
          (dr-eok1 (drelay-spline1d sp-ext (forge-put (forge-put sp-ext 6 -1152) 7 1152)))
          (dr-eok2 (drelay-spline1d sp-ext (forge-put (forge-put sp-ext 6 1152) 7 -1152)))
@@ -2426,7 +2426,7 @@
                 ((res/Ok v) v) ((res/Err _e) (error "g6d failed"))))
          (pt (f64-vec-from-list '(1.5 1.5))) (d0 (i64-vec-from-list '(0 0)))
          (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
-         (g-9slot (vec '__struct_interp_nd/interpgrid (forge-get g 1) (forge-get g 2) (forge-get g 3)
+         (g-9slot (vec '__struct_num.interp_nd/interpgrid (forge-get g 1) (forge-get g 2) (forge-get g 3)
                        (forge-get g 4) (forge-get g 5) (forge-get g 6) (forge-get g 7) 0))
          (g-tf1 (drelay-interpnd g (forge-put g 2 (vec zs 5 zs zs))))
          (g-tf2 (drelay-interpnd g (forge-put g 2 (vec zs zs 5 zs))))

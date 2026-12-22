@@ -1,8 +1,8 @@
 ;;; Exact analytical, SciPy solve_bvp, dense-LU ABD, convergence-order, and cross-target parity oracles.
 (import result :as r)
-(import bvp_abd :as abd)
-(import bvp_lobatto :as lob)
-(import bvp_solve :as bvp)
+(import num.bvp_abd :as abd)
+(import num.bvp_lobatto :as lob)
+(import num.bvp_solve :as bvp)
 (import ml.math_pure :as m)
 (import crypto :as hash)
 

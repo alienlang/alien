@@ -1,11 +1,11 @@
-;;; Adversarial-review regressions for sobol, pde_fd and quant (review of 18724c6d9): one check per
+;;; Adversarial-review regressions for num.sobol, num.pde_fd and quant (review of 18724c6d9): one check per
 ;;; reproducer, each asserting the corrected behaviour. On 18724c6d9 every check hangs, raises or returns the wrong
 ;;; value; each is also callable on its own (`--call check-<id>`) so that can be shown case by case.
 (import result :as res)
 (import series.quant :as qt)
 (import series.quant_mc :as mc)
-(import sobol :as sb)
-(import pde_fd :as pde)
+(import num.sobol :as sb)
+(import num.pde_fd :as pde)
 (import series.quant_math :as qm)
 
 ;; Fails with a labelled message unless ok holds.

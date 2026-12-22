@@ -81,8 +81,8 @@ def summary_stats(t):
 def make_stft_inputs(n_fft, hop, sig_len):
     t = np.arange(sig_len, dtype=np.float64)
     sig = np.sin(t * 0.013) + 0.5 * np.cos(t * 0.037)
-    win = np.hanning(n_fft + 1)[:-1].astype(np.float64)  # periodic Hann matching lib/fft hann-window
-    # Match lib/fft center=True STFT (reflect pad n_fft//2 on both sides)
+    win = np.hanning(n_fft + 1)[:-1].astype(np.float64)  # periodic Hann (lib/num/fft hann-window)
+    # Match lib/num/fft center=True STFT (reflect pad n_fft//2 per side)
     sig_t = torch.from_numpy(sig)
     win_t = torch.from_numpy(win)
     spec_f64 = torch.stft(

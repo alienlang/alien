@@ -5,9 +5,9 @@
           nlsqresult-evals nlsqresult-accepted nlsqresult-rejected
           ResidualFn JacobianFn nlsq-solve nlsq-solve-jac)
   (import result :as res)
-  (import autodiff_rules :as ad)
-  (import autodiff :as fwd)
-  (import autodiff_rev :as rev)
+  (import num.autodiff_rules :as ad)
+  (import num.autodiff :as fwd)
+  (import num.autodiff_rev :as rev)
   (import nlsq_linear :as lin)
 
   ;; IEEE-754 less-than-or-equal (nil on NaN), keeping nlsq independent of raster_math.

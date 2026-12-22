@@ -6,8 +6,8 @@
 (import fem_elastic :as e)
 (import fem_assemble :as a)
 (import fem_solve :as s)
-(import sparse :as sp)
-(import sparse_core :as sc)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
 (import ml.math_pure :as math)
 (import geo_ellipsoid :as geo)
 

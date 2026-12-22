@@ -1,8 +1,8 @@
 ;;; Analytic and independent numerical oracles; raw binary64 metrics form the parity transcript.
 (import result :as res)
-(import cheb :as ch)
-(import cheb_ops :as ops)
-(import poly_roots :as p)
+(import num.cheb :as ch)
+(import num.cheb_ops :as ops)
+(import num.poly_roots :as p)
 (import ml.math_pure :as m)
 (import ml.num :as num)
 (import series.quant_math :as q)

@@ -1,7 +1,7 @@
 ;;; Round-2/3 vector Wengert tape regression suite: 256-bit SipHash/ARX+Mul graph & value collision witnesses,
 ;;; O(K) nested partial slices with sparse active-range CoW, and exact 0 B/pass allocation checks.
-(import autodiff :as ad)
-(import autodiff_vec :as vrev)
+(import num.autodiff :as ad)
+(import num.autodiff_vec :as vrev)
 (import ml.math_pure :as math)
 
 ;; Absolute value helper for f64 comparisons.
@@ -1321,7 +1321,7 @@
          (f64= (vrev/ad-vtape-adj-at ad-p mp 0 3) -3.5)
          (u64= (f64->bits (vrev/ad-vtape-val-at vz mz 1 0)) (u64-shl (u64 1) 63)))))
 
-;; Runs all autodiff_vec tests and returns AUTODIFF_VEC_OK on full pass.
+;; Runs all num.autodiff_vec tests and returns AUTODIFF_VEC_OK on full pass.
 (def main () -> str
   (let ((lim (ad/ad-limits)))
     (if (and (h1-collision-check)

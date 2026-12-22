@@ -4,7 +4,7 @@
 (import struct_frame :as f)
 (import struct_modal :as m)
 (import struct_buckling :as b)
-(import linalg_core :as lc)
+(import num.linalg_core :as lc)
 
 ;; Reports setup failures before starting the trial count.
 (def- (ok a) ((x (r/Result a str))) -> a (match x ((r/Ok v) v) ((r/Err msg) (error msg))))

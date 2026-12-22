@@ -1,7 +1,7 @@
 ;;; Regression cases for endpoint conditioning, near-multiple roots and adaptive resolution.
 (import result :as r)
-(import cheb :as c)
-(import cheb_ops :as o)
+(import num.cheb :as c)
+(import num.cheb_ops :as o)
 (import ml.math_pure :as m)
 (import ml.num :as num)
 (import series.quant_math :as q)

@@ -1,10 +1,10 @@
 ;;; Independent dense identities and recovery oracles for Tucker, CP and TT.
 (import result :as r)
 (import macros :as m)
-(import linalg_core :as l)
-(import tensor_core :as c)
-(import tensor_tucker :as tk)
-(import tensor_tt :as tt)
+(import num.linalg_core :as l)
+(import num.tensor_core :as c)
+(import num.tensor_tucker :as tk)
+(import num.tensor_tt :as tt)
 
 ;; Creates packed shape vectors without making the test depend on compiler literal inference.
 (def- shape ((xs (list i64))) -> i64-vec (i64-vec-from-list xs))

@@ -1,4 +1,4 @@
-;;; tests/linalg_fft_oracle_test.aln -- Live NumPy differential oracle for fft and linalg
+;;; tests/linalg_fft_oracle_test.aln -- Live NumPy differential oracle for num.fft and num.linalg
 ;;; Usage: [ALIEN_PYTHON_BIN=...] build/alien -O2 --lib-dir lib --file tests/linalg_fft_oracle_test.aln --run main
 ;;;
 ;;; Generates deterministic signals and matrices (power-of-two, prime, composite, 2D, Hilbert, SPD,
@@ -6,10 +6,10 @@
 ;;; exact IEEE-754 little-endian binary dumps, and verifies every output directly against numpy.fft
 ;;; and numpy.linalg. Prints [SKIP] and LINALG_FFT_ORACLE_SKIP only when Python + NumPy is absent.
 
-(import fft :as fft)
-(import fft_plan :as fp)
-(import linalg :as la)
-(import linalg_core :as lc)
+(import num.fft :as fft)
+(import num.fft_plan :as fp)
+(import num.linalg :as la)
+(import num.linalg_core :as lc)
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)

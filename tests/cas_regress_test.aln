@@ -1,17 +1,17 @@
-;;; tests/cas_regress_test.aln -- Regression checks for the adversarial review of decimal, rational
-;;; and cas: one group per finding (C1-C3, H1-H7, M1-M4), each built from the review's own trigger.
+;;; tests/cas_regress_test.aln -- Regression checks for the adversarial review of num.decimal, num.rational
+;;; and num.cas: one group per finding (C1-C3, H1-H7, M1-M4), each built from the review's own trigger.
 ;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/cas_regress_test.aln --run main
 ;;;        [-- ID [BOUND-MS]]
 ;;; Every check runs under xa-try with a wall-clock bound (default 5,000 ms): a raise, a wrong value or a slower
 ;;; run fails it. With ID only that finding's group runs (all for "all"). Before the fixes each group raised
 ;;; (Stack overflow), hung far past its bound or returned a value that differs from Python's.
 
-(import decimal :as d)
-(import rational :as q)
-(import rational_mat :as qm)
-(import cas :as c)
-(import cas_expr :as cx)
-(import cas_calc :as cc)
+(import num.decimal :as d)
+(import num.rational :as q)
+(import num.rational_mat :as qm)
+(import num.cas :as c)
+(import num.cas_expr :as cx)
+(import num.cas_calc :as cc)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -412,7 +412,7 @@
   (if (fx< i 0) acc
     (mk-bigdiag-rows (fx- i 1) n base (cons (mk-bigdiag-row i (fx- n 1) n base nil) acc))))
 
-;; Verifies rational_mat enforces MatLimits (size-ok, sprod digit cap, and early LCM/scaling cap without CPU bomb).
+;; Verifies num.rational_mat enforces MatLimits (size-ok, sprod digit cap, and early LCM/scaling cap without CPU bomb).
 (def- m8-checks () -> (list (pair str bool))
   (let* ((ml-def (qm/mat-limits-default))
          (ml-16 (qm/mat-limits 512 65536 16))
