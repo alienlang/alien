@@ -82,14 +82,12 @@ private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
     gzip_checked_gzip_meta_rc_typed (gzip_checked_meta_fail_typed mt e) = e := by
-  have hlen : aI64VecLenTyped (gzip_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-    meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
-  unfold gzip_checked_gzip_meta_rc_typed gzip_checked_get_i64_typed
-  rw [hlen]
+  unfold gzip_checked_gzip_meta_rc_typed gzip_checked_get_i64_typed gzip_checked_meta_fail_typed
+  rw [meta_write_len]
   simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte,
              show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped mt))) = true by
                simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
-  exact meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) 0 (by omega) (by omega)
+  exact meta_write_ref mt hm _ _ _ _ _ _ _ _ _ _ 0 (by omega) (by omega)
 
 private theorem meta_write_rc_typed (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
@@ -1361,7 +1359,7 @@ theorem gzip_header_optional_propagation_and_slots_universal
     simp only [hid1, hid2, hcm, hflg, hxfl_f, Int.not_lt.mpr hp1, Int.not_lt.mpr hp2,
                Int.not_lt.mpr hp3, Int.not_lt.mpr hp4,
                decide_true, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceDIte]
-    split <;> rfl
+    split <;> with_reducible rfl
 #print axioms gzip_header_optional_propagation_and_slots_universal
 
 /-- Universal Theorem 20: `gzip-validate-single-into` propagates header errors (`-2..-8`),
